@@ -5,13 +5,21 @@
 
 use bytes::BytesMut;
 
+use super::import::pcr;
+
 /// A drift budget no test timeline comes close to, so the reader sees every group.
 ///
-/// The media track's full retention window, so a reader started after importing can
-/// still read every retained group. These tests import a whole file first, which the default
+/// The media track's full max age, so a reader started after importing can
+/// still read every fresh group. These tests import a whole file first, which the default
 /// [`std::time::Duration::ZERO`](std::time::Duration::ZERO) budget collapses to the live edge:
 /// completeness has to be asked for.
 const RECORDING_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long a drain waits for the next frame: past the recording delay, the mux-ahead
+/// window a multiplex rate adds on top of it, and the clip, so the first frame goes out,
+/// and then until output stops.
+const DRAIN: std::time::Duration = RECORDING_MAX_AGE
+	.saturating_mul(3)
+	.saturating_add(std::time::Duration::from_secs(1));
 
 /// Decode a whole TS buffer into a fresh broadcast and return the catalog.
 fn import_ts(data: &[u8]) -> crate::catalog::hang::Catalog {
@@ -21,7 +29,7 @@ fn import_ts(data: &[u8]) -> crate::catalog::hang::Catalog {
 	let mut import = crate::container::ts::Import::new(broadcast, catalog.reserve());
 	let buf = BytesMut::from(data);
 	import.decode(&buf).unwrap();
-	import.finish().unwrap();
+	let _finished = import.finish().unwrap();
 
 	catalog.snapshot()
 }
@@ -38,7 +46,7 @@ fn import_ts_ext(data: &[u8]) -> crate::catalog::hang::Catalog<crate::container:
 
 	let mut import = crate::container::ts::Import::new(broadcast, catalog.reserve());
 	import.decode(data).unwrap();
-	import.finish().unwrap();
+	let _finished = import.finish().unwrap();
 
 	catalog.snapshot()
 }
@@ -79,18 +87,16 @@ async fn public_container_preserves_loc_for_ts() {
 	let reserved = catalog.reserve();
 	let mut import = super::Import::new(broadcast, reserved).with_container(hang::catalog::Container::Loc);
 	import.decode(data).unwrap();
-	import.finish().unwrap();
+	let _finished = import.finish().unwrap();
 
 	let snapshot = catalog.snapshot();
 	let (name, config) = snapshot.video.renditions.iter().next().unwrap();
 	assert_eq!(config.container, hang::catalog::Container::Loc);
 
 	let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
-	let mut media = crate::container::Consumer::new(
-		track,
-		crate::catalog::hang::Container::Loc(crate::container::Kind::Data),
-	);
-	let frame = tokio::time::timeout(std::time::Duration::from_secs(1), media.read())
+	let mut media =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::loc(crate::container::Kind::Data));
+	let frame = kio::clock::timeout(std::time::Duration::from_secs(1), media.read_frame())
 		.await
 		.unwrap()
 		.unwrap()
@@ -234,7 +240,7 @@ async fn import_opus_frames() {
 	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 	let mut import = crate::container::ts::Import::new(broadcast, catalog.reserve());
 	import.decode(&BytesMut::from(&data[..])).unwrap();
-	import.finish().unwrap();
+	let _finished = import.finish().unwrap();
 
 	let name = catalog
 		.snapshot()
@@ -248,15 +254,20 @@ async fn import_opus_frames() {
 	let track = consumer
 		.track(&name)
 		.unwrap()
-		.subscribe(moq_net::track::Subscription::default().with_max_age(RECORDING_MAX_AGE))
+		.subscribe(
+			moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+				moq_net::track::Start::Live {
+					min: Some(RECORDING_MAX_AGE),
+					max: Some(RECORDING_MAX_AGE),
+				},
+			)]),
+		)
 		.await
 		.unwrap();
-	let mut reader = crate::container::Consumer::new(
-		track,
-		crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
-	);
+	let mut reader =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 	let mut frames = Vec::new();
-	while let Ok(res) = tokio::time::timeout(std::time::Duration::from_millis(50), reader.read()).await {
+	while let Ok(res) = kio::clock::timeout(std::time::Duration::from_millis(50), reader.read_frame()).await {
 		let Some(frame) = res.unwrap() else { break };
 		frames.push(frame.payload);
 	}
@@ -267,6 +278,36 @@ async fn import_opus_frames() {
 		// The Opus-in-TS control header starts with 0x7f; a stripped packet must not.
 		assert_ne!(frame[0], 0x7f, "control header was not stripped");
 	}
+}
+
+/// An Opus config comes from the PMT, before any PES, yet the catalog is first published at the
+/// first PES, carrying the clock it anchors rather than a provisional one a copy-once reader
+/// would keep.
+#[tokio::test]
+async fn opus_catalog_carries_the_anchored_clock() {
+	// An hour in, so the anchored clock lands far from the provisional one.
+	let data = shift_clock(include_bytes!("test_data/opus.ts"), 3_600 * 90_000);
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let provisional = catalog.snapshot().sync.clock.expect("a clock");
+	let mut clocks = crate::container::test_util::Clocks::subscribe(&consumer).await;
+	let mut import = crate::container::ts::Import::new(broadcast, catalog.reserve());
+
+	// Packet by packet, so a snapshot published at the PMT is seen before the PES replaces it.
+	let mut published = Vec::new();
+	for pkt in data.chunks(188) {
+		import.decode(pkt).unwrap();
+		published.extend(clocks.drain());
+	}
+	let _finished = import.finish().unwrap();
+	published.extend(clocks.drain());
+
+	let anchored = catalog.snapshot().sync.clock.expect("a clock");
+	assert_ne!(anchored, provisional, "the first PES anchors the clock");
+	assert!(!published.is_empty(), "the catalog publishes");
+	assert!(published.iter().all(|clock| *clock == Some(anchored)), "{published:?}");
 }
 
 /// `eac3.ts` is an ffmpeg-authored audio-only ATSC E-AC-3 program (stream_type
@@ -294,18 +335,12 @@ fn import_eac3_catalog() {
 /// PCR PID, ATSC PSIP tables, and a dirty mid-stream start. Audio surfaces as
 /// two typed renditions; MPEG-2 video is clock-only, so no video rendition.
 ///
-/// `kyrion_mpeg2av_ac3_tsduck.txt` holds two TSDuck dumps of the capture, with
-/// the regen command above each: the three splice_inserts (CRC32 OK; cues only
-/// document the capture, the audio path is what's under test) and the PMT,
-/// which evidences that the Kyrion itself pairs stream_type 0x81 with the
+/// The capture's PMT shows the Kyrion itself pairs stream_type 0x81 with the
 /// 'AC-3' registration descriptor, the same announcement our export writes.
-/// `bbb_cbr.ts` is `scte35/bbb5s.ts` remuxed at a constant 400 kb/s (`ffmpeg -i
-/// scte35/bbb5s.ts -t 2.8 -c copy -muxrate 400000 -f mpegts bbb_cbr.ts`): ffmpeg
-/// byte-locks the PCR to the mux rate and fills the rest with null packets, so the
-/// whole-multiplex rate lands in the catalog exactly.
+/// [`BBB_CBR`](super::fixture::BBB_CBR) is constant-rate, so its mux rate lands in the catalog exactly.
 #[test]
 fn import_records_the_cbr_mux_rate() {
-	let data = include_bytes!("test_data/bbb_cbr.ts");
+	let data = super::fixture::BBB_CBR;
 	let catalog = import_ts_ext(data);
 
 	let rate = catalog.ext.mpegts.mux_rate.expect("a CBR source records its mux rate");
@@ -367,19 +402,6 @@ fn import_kyrion_ac3_mp2_catalog() {
 }
 
 #[test]
-fn import_resyncs_after_byte_misalignment() {
-	let data = include_bytes!("test_data/bbb.ts");
-	// Prepend stray bytes so the stream no longer starts on a packet boundary. A
-	// byte-wise resync still finds the first sync byte and demuxes; a 188-stride
-	// resync would never re-align and the catalog would come back empty.
-	let mut misaligned = vec![0x00, 0x11, 0x22];
-	misaligned.extend_from_slice(data);
-	let catalog = import_ts(&misaligned);
-	assert_eq!(catalog.video.renditions.len(), 1, "resync failed: no video track");
-	assert_eq!(catalog.audio.renditions.len(), 1, "resync failed: no audio track");
-}
-
-#[test]
 fn resyncs_past_false_sync_byte() {
 	let data = include_bytes!("test_data/bbb.ts");
 	// Lead with a non-sync byte so demux enters resync, then a stray 0x47 (payload-like)
@@ -408,7 +430,7 @@ fn resyncs_across_chunk_boundaries() {
 	for chunk in misaligned.chunks(100) {
 		import.decode(&BytesMut::from(chunk)).unwrap();
 	}
-	import.finish().unwrap();
+	let _finished = import.finish().unwrap();
 
 	let snapshot = catalog.snapshot();
 	assert_eq!(
@@ -434,16 +456,17 @@ async fn import_export_import_roundtrip() {
 	let mut import = crate::container::ts::Import::new(broadcast, catalog.reserve());
 	let buf = BytesMut::from(&data[..]);
 	import.decode(&buf).unwrap();
-	import.finish().unwrap();
+	let _finished = import.finish().unwrap();
 
 	// Re-export to TS. `import` and `catalog` stay alive so the exporter can
 	// subscribe to the finished, retained tracks.
-	let mut exporter = crate::container::ts::Export::new(crate::source::announced(&consumer))
-		.await
-		.unwrap()
-		.with_max_age(RECORDING_MAX_AGE);
+	let mut exporter =
+		crate::container::ts::export_test::open_export(crate::source::announced(&consumer).await, RECORDING_MAX_AGE)
+			.await
+			.unwrap()
+			.with_replay();
 	let mut out = BytesMut::new();
-	while let Ok(res) = tokio::time::timeout(std::time::Duration::from_secs(1), exporter.next()).await {
+	while let Ok(res) = kio::clock::timeout(DRAIN, exporter.next()).await {
 		match res.expect("exporter error") {
 			Some(frame) => out.extend_from_slice(&frame.payload),
 			None => break,
@@ -485,7 +508,7 @@ async fn survives_midstream_join() {
 	import
 		.decode(&BytesMut::from(&buf[..]))
 		.expect("a mid-stream join must not abort the demux");
-	import.finish().unwrap();
+	let _finished = import.finish().unwrap();
 
 	let snapshot = catalog.snapshot();
 	assert_eq!(snapshot.video.renditions.len(), 1, "video track lost across the join");
@@ -496,15 +519,21 @@ async fn survives_midstream_join() {
 	let track = consumer
 		.track(&name)
 		.unwrap()
-		.subscribe(moq_net::track::Subscription::default().with_max_age(RECORDING_MAX_AGE))
+		.subscribe(
+			moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+				moq_net::track::Start::Live {
+					min: Some(RECORDING_MAX_AGE),
+					max: Some(RECORDING_MAX_AGE),
+				},
+			)]),
+		)
 		.await
 		.unwrap();
-	let mut reader = crate::container::Consumer::new(
-		track,
-		crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
-	);
+	let mut reader =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 	let mut frames = Vec::new();
-	while let Ok(Ok(Some(frame))) = tokio::time::timeout(std::time::Duration::from_millis(50), reader.read()).await {
+	while let Ok(Ok(Some(frame))) = kio::clock::timeout(std::time::Duration::from_millis(50), reader.read_frame()).await
+	{
 		frames.push(frame);
 	}
 	assert_eq!(frames.len(), 1, "expected only the post-join IDR, got {}", frames.len());
@@ -515,8 +544,7 @@ async fn survives_midstream_join() {
 /// the first packet is a video continuation (PUSI=0) and hundreds of media packets
 /// arrive before the first PAT/PMT. The importer must survive the join (gate +
 /// keyframe wait) AND extract the six SCTE-35 cues the encoder emitted. TSDuck
-/// decodes all six as splice_inserts, CRC32 OK; that decode is checked in alongside
-/// as `kyrion_dirtystart_tsduck.txt` (regen: `tsp -I file kyrion_dirtystart.ts
+/// decodes all six as splice_inserts, CRC32 OK (`tsp -I file kyrion_dirtystart.ts
 /// -P tables --pid 0x14d -O drop`).
 #[tokio::test(start_paused = true)]
 async fn kyrion_dirtystart_extracts_real_cues() {
@@ -533,7 +561,7 @@ async fn kyrion_dirtystart_extracts_real_cues() {
 	import
 		.decode(&BytesMut::from(&data[..]))
 		.expect("a dirty mid-stream join must not abort the demux");
-	import.finish().unwrap();
+	let _finished = import.finish().unwrap();
 
 	let snap = catalog.snapshot();
 	assert_eq!(snap.video.renditions.len(), 1, "video track lost across the dirty join");
@@ -550,15 +578,21 @@ async fn kyrion_dirtystart_extracts_real_cues() {
 	let track = consumer
 		.track(&name)
 		.unwrap()
-		.subscribe(moq_net::track::Subscription::default().with_max_age(RECORDING_MAX_AGE))
+		.subscribe(
+			moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+				moq_net::track::Start::Live {
+					min: Some(RECORDING_MAX_AGE),
+					max: Some(RECORDING_MAX_AGE),
+				},
+			)]),
+		)
 		.await
 		.unwrap();
-	let mut reader = crate::container::Consumer::new(
-		track,
-		crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
-	);
+	let mut reader =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 	let mut cues = Vec::new();
-	while let Ok(Ok(Some(frame))) = tokio::time::timeout(std::time::Duration::from_millis(50), reader.read()).await {
+	while let Ok(Ok(Some(frame))) = kio::clock::timeout(std::time::Duration::from_millis(50), reader.read_frame()).await
+	{
 		cues.push((frame.payload.to_vec(), frame.timestamp));
 	}
 	assert_eq!(cues.len(), 6, "expected the six real splice_inserts");
@@ -574,149 +608,122 @@ async fn kyrion_dirtystart_extracts_real_cues() {
 	assert_eq!(distinct.len(), 6, "six distinct cue sections");
 	assert!(
 		cues.iter().all(|(_, ts)| *ts != moq_net::Timestamp::ZERO),
-		"cues stamped with the video PTS, not zero"
+		"cues stamped with their PCR placement"
 	);
 }
 
-#[test]
-fn import_handles_unaligned_chunks() {
-	// Feed the fixture in 100-byte chunks so most `decode` calls end mid-packet,
-	// exercising the partial-packet retention across calls.
-	let data = include_bytes!("test_data/bbb.ts");
-
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
-	let mut import = crate::container::ts::Import::new(broadcast, catalog.reserve());
-
-	for chunk in data.chunks(100) {
-		let buf = BytesMut::from(chunk);
-		import.decode(&buf).unwrap();
+/// `data` with every PES PTS/DTS and PCR base moved `ticks` later on the 90 kHz clock, as an
+/// encoder that had been running that much longer would stamp it.
+fn shift_clock(data: &[u8], ticks: u64) -> Vec<u8> {
+	const FIELD: u64 = (1 << 33) - 1;
+	let mut out = data.to_vec();
+	for pkt in out.as_chunks_mut::<188>().0 {
+		assert_eq!(pkt[0], 0x47, "an aligned TS packet");
+		let mut payload = 4;
+		if pkt[3] & 0x20 != 0 {
+			let len = pkt[4] as usize;
+			if len >= 7 && pkt[5] & 0x10 != 0 {
+				let pcr = &mut pkt[6..11];
+				let base = (pcr[0] as u64) << 25
+					| (pcr[1] as u64) << 17
+					| (pcr[2] as u64) << 9
+					| (pcr[3] as u64) << 1
+					| (pcr[4] as u64) >> 7;
+				let base = (base + ticks) & FIELD;
+				pcr[0] = (base >> 25) as u8;
+				pcr[1] = (base >> 17) as u8;
+				pcr[2] = (base >> 9) as u8;
+				pcr[3] = (base >> 1) as u8;
+				pcr[4] = (pcr[4] & 0x7F) | ((base as u8 & 1) << 7);
+			}
+			payload += 1 + len;
+		}
+		// Only a payload-unit start with a payload can open a PES header.
+		if pkt[1] & 0x40 == 0 || pkt[3] & 0x10 == 0 || payload + 9 > 188 {
+			continue;
+		}
+		let pes = &mut pkt[payload..];
+		if pes[..3] != [0, 0, 1] {
+			continue;
+		}
+		let flags = pes[7] >> 6;
+		let mut at = 9;
+		for present in [flags & 0b10 != 0, flags == 0b11] {
+			if !present {
+				continue;
+			}
+			let t = &mut pes[at..at + 5];
+			let v = ((t[0] as u64 >> 1) & 0x07) << 30
+				| (t[1] as u64) << 22
+				| (t[2] as u64 >> 1) << 15
+				| (t[3] as u64) << 7
+				| t[4] as u64 >> 1;
+			let v = (v + ticks) & FIELD;
+			t[0] = (t[0] & 0xF1) | (((v >> 30) as u8 & 0x07) << 1);
+			t[1] = (v >> 22) as u8;
+			t[2] = ((((v >> 15) & 0x7F) as u8) << 1) | 1;
+			t[3] = (v >> 7) as u8;
+			t[4] = (((v & 0x7F) as u8) << 1) | 1;
+			at += 5;
+		}
 	}
-	import.finish().unwrap();
-
-	let snapshot = catalog.snapshot();
-	assert_eq!(snapshot.video.renditions.len(), 1);
-	assert_eq!(snapshot.audio.renditions.len(), 1);
+	out
 }
 
-/// What a TS import published, plus the broadcast clock's reading around the first chunk.
-struct LiveImport {
+/// What a TS import published, and the wall-clock window it arrived in.
+struct Imported {
 	published: std::collections::BTreeMap<String, Vec<u128>>,
-	before: u128,
-	after: u128,
+	/// The root clock the catalog advertised.
+	clock: hang::catalog::Clock,
+	arrival: std::ops::RangeInclusive<kio::clock::Wall>,
 }
 
-/// Import `chunks` in order, idling `idle` between them, on a clock that began `ago` earlier.
-/// `live` translates onto that clock; otherwise the unwrapped PTS publishes verbatim.
-async fn live_import(chunks: &[&[u8]], live: bool, ago: std::time::Duration, idle: std::time::Duration) -> LiveImport {
+/// Import `data` on a catalog with the default clock.
+async fn import_stream(data: &[u8]) -> Imported {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let consumer = broadcast.consume();
-	let config = crate::catalog::Config::default().with_clock(crate::container::test_util::late_clock(ago));
-	let catalog = crate::catalog::Producer::new(&mut broadcast, config).unwrap();
-	let clock = catalog.clock();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 	let mut import = crate::container::ts::Import::new(broadcast, catalog.reserve());
-	if live {
-		import = import.live();
-	}
 
-	let before = clock.now().as_micros();
-	let mut after = before;
-	for (i, chunk) in chunks.iter().enumerate() {
-		if i > 0 {
-			std::thread::sleep(idle);
-		}
-		import.decode(chunk).unwrap();
-		if i == 0 {
-			after = clock.now().as_micros();
-		}
-	}
-	import.finish().unwrap();
+	let before = kio::clock::wall();
+	import.decode(data).unwrap();
+	let after = kio::clock::wall();
+	let _finished = import.finish().unwrap();
 
-	LiveImport {
-		published: crate::container::test_util::published(&consumer, &catalog.snapshot()).await,
-		before,
-		after,
+	let snapshot = catalog.snapshot();
+	Imported {
+		published: crate::container::test_util::published(&consumer, &snapshot).await,
+		clock: snapshot.sync.clock.expect("the catalog advertises a clock"),
+		arrival: before..=after,
 	}
 }
 
-/// A TS feed arriving 30s after the broadcast began publishes on the broadcast clock rather than
-/// its own PTS: the stream is live on arrival, and H.264 and AAC keep the one offset their PES
-/// headers gave them.
+/// A feed ten hours into its own PTS publishes those timestamps verbatim, H.264 and AAC keeping
+/// the offset their PES headers gave them, and the catalog clock maps it to the arrival time.
 #[tokio::test]
-async fn live_import_anchors_a_late_first_frame() {
-	let data: &[u8] = include_bytes!("test_data/bbb_cbr.ts");
-	let ago = std::time::Duration::from_secs(30);
-	let verbatim = live_import(&[data], false, ago, std::time::Duration::ZERO).await;
-	let live = live_import(&[data], true, ago, std::time::Duration::ZERO).await;
+async fn import_publishes_stream_pts_on_an_arrival_clock() {
+	let data: &[u8] = super::fixture::BBB_CBR;
+	let hours = std::time::Duration::from_secs(10 * 3600);
+	let original = import_stream(data).await;
+	let shifted = import_stream(&shift_clock(data, hours.as_secs() * 90_000)).await;
 
-	let offset = crate::container::test_util::common_offset(&verbatim.published, &live.published);
-	// The earliest PES anchors at its arrival, which frames muxed ahead of it may precede.
-	let earliest = verbatim.published.values().map(|t| t[0]).min().unwrap() as i128 + offset;
-	let skew = std::time::Duration::from_secs(2).as_micros() as i128;
+	let offset = crate::container::test_util::common_offset(&original.published, &shifted.published);
 	assert!(
-		live.before as i128 - skew <= earliest && earliest <= live.after as i128,
-		"the stream is live on arrival: {earliest} not near {}..={}",
-		live.before,
-		live.after
+		(offset - hours.as_micros() as i128).abs() <= 1_000,
+		"the source's own PTS: moved {offset}us"
 	);
-}
 
-/// The same feed played twice, as when an encoder restarts its PTS, continues forward after the
-/// real idle gap instead of rewinding.
-#[tokio::test]
-async fn live_import_restarts_forward_after_idle() {
-	let data: &[u8] = include_bytes!("test_data/bbb_cbr.ts");
-	let once = live_import(&[data], false, std::time::Duration::ZERO, std::time::Duration::ZERO).await;
-
-	// How much source time one pass covers, across every stream.
-	let starts = once.published.values().map(|t| *t.iter().min().unwrap());
-	let ends = once.published.values().map(|t| *t.iter().max().unwrap());
-	let span = (ends.max().unwrap() - starts.min().unwrap()) as i128;
-
-	for idle in [std::time::Duration::ZERO, std::time::Duration::from_millis(300)] {
-		let live = live_import(&[data, data], true, std::time::Duration::from_secs(30), idle).await;
-
-		// Each pass lands on one mapping for every stream: the first frames on the first, the last
-		// frames on the second.
-		let offset = |pick: fn(&Vec<u128>) -> u128| {
-			let deltas: Vec<i128> = live
-				.published
-				.iter()
-				.map(|(name, t)| pick(t) as i128 - pick(&once.published[name]) as i128)
-				.collect();
-			assert!(
-				deltas.iter().all(|d| (d - deltas[0]).abs() <= 1_000),
-				"every stream shares one mapping: {deltas:?}"
-			);
-			deltas[0]
-		};
-		let first = offset(|t| t[0]);
-		let second = offset(|t| *t.last().unwrap());
-
-		// The second pass continues after the first plus the real idle gap, not on top of it.
-		let shift = second - first;
-		assert!(
-			shift >= span + idle.as_micros() as i128,
-			"the restart resumes after the first pass and the idle gap: {shift} < {span} + {idle:?}"
-		);
-		assert!(
-			shift < span + (idle + std::time::Duration::from_secs(5)).as_micros() as i128,
-			"the restart is not pushed further: {shift}"
-		);
-	}
-}
-
-/// The PCR a packet's adaptation field carries, in 27 MHz ticks.
-fn pcr(pkt: &[u8]) -> Option<u64> {
-	if pkt[3] & 0x20 == 0 || pkt[4] < 7 || pkt[5] & 0x10 == 0 {
-		return None;
-	}
-	let base = (u64::from(pkt[6]) << 25)
-		| (u64::from(pkt[7]) << 17)
-		| (u64::from(pkt[8]) << 9)
-		| (u64::from(pkt[9]) << 1)
-		| (u64::from(pkt[10]) >> 7);
-	Some(base * 300 + ((u64::from(pkt[10] & 0x01) << 8) | u64::from(pkt[11])))
+	// The first PES anchors at its arrival, which frames muxed ahead of it may precede.
+	let earliest = shifted.published.values().map(|t| t[0]).min().unwrap();
+	let wall = shifted
+		.clock
+		.wall_clock(moq_net::Timestamp::from_micros(earliest as u64).unwrap())
+		.unwrap();
+	let skew = std::time::Duration::from_secs(2);
+	assert!(
+		*shifted.arrival.start() - skew <= wall && wall <= *shifted.arrival.end(),
+		"the stream is live on arrival"
+	);
 }
 
 fn packet_pid(pkt: &[u8]) -> u16 {
@@ -788,13 +795,7 @@ fn suppress(ts: &[u8], pid: u16, from: std::time::Duration, to: std::time::Durat
 /// not one continuity error the fixture didn't already have.
 fn assert_legal(ts: &[u8], stimulus: &[u8]) {
 	assert_eq!(ts.len(), stimulus.len(), "the mux rate moved");
-	let clocks = |ts: &[u8]| {
-		ts.as_chunks::<188>()
-			.0
-			.iter()
-			.filter_map(|pkt| pcr(pkt))
-			.collect::<Vec<_>>()
-	};
+	let clocks = |ts: &[u8]| ts.as_chunks::<188>().0.iter().filter_map(pcr).collect::<Vec<_>>();
 	assert_eq!(clocks(ts), clocks(stimulus), "a PCR went missing");
 	let errors = |ts: &[u8]| {
 		let mut last = std::collections::HashMap::new();
@@ -816,7 +817,7 @@ fn assert_legal(ts: &[u8], stimulus: &[u8]) {
 
 /// Import `ts` with an `mpegts` catalog, snapshotting the stats once the program clock
 /// reaches each of `at`, and once more at the end of the input.
-fn sample(ts: &[u8], at: &[std::time::Duration]) -> Vec<crate::container::ts::Stats> {
+fn sample(ts: &[u8], at: &[std::time::Duration]) -> Vec<crate::container::ts::stats::Snapshot> {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let _catalog = crate::catalog::Producer::new(
 		&mut broadcast,
@@ -911,24 +912,44 @@ fn import_reports_a_silent_scte35_pid() {
 	assert_stalls(data, 0x14d, ".ts", 0x100, 2.5, 3.5);
 }
 
-/// Every elementary stream the importer carries reports a row, decoded, clock-only, and
-/// verbatim alike, and every row has delivered.
+/// Every PID reports a row: each elementary stream the importer carries, decoded, whole PES
+/// (MPEG-2 video among them) and sections alike, has delivered, and each PID no table claims
+/// (an ATSC capture's CAT, PSIP base PID and its private PIDs) counts what it dropped. An SI
+/// PID has a row only for the sections it sent before the program clock could place them, as
+/// ffmpeg leads with its SDT.
 #[test]
 fn import_reports_every_elementary_stream() {
 	for (data, rows) in [
 		(
 			&include_bytes!("test_data/kyrion_mpeg2av_ac3.ts")[..],
-			&[(0x100, ""), (0x101, ".ac3"), (0x102, ".mp2"), (0x14d, ".ts")][..],
+			&[
+				(0x0001, ""),
+				(0x100, ".ts"),
+				(0x101, ".ac3"),
+				(0x102, ".mp2"),
+				(0x14d, ".ts"),
+				(0x1fd0, ""),
+				(0x1fd1, ""),
+				(0x1ffb, ""),
+			][..],
 		),
 		(
 			&include_bytes!("test_data/scte35/bbb5s.ts")[..],
-			&[(0x21, ".ts"), (0x100, ".hev1"), (0x101, ".opus")][..],
+			&[(0x11, ".si"), (0x21, ".ts"), (0x100, ".hev1"), (0x101, ".opus")][..],
 		),
 	] {
-		let stats = sample(data, &[]).pop().unwrap();
-		let tracks: Vec<(u16, &str)> = stats.streams.iter().map(|(&pid, s)| (pid, s.track)).collect();
+		let mut stats = sample(data, &[]).pop().unwrap();
+		let tracks: Vec<(u16, &str)> = stats.streams.iter().map(|(&pid, s)| (pid, s.track.as_str())).collect();
 		assert_eq!(tracks, rows);
+		if let Some(sdt) = stats.streams.remove(&0x11) {
+			assert_eq!((sdt.units, sdt.unplaced), (0, 1), "{sdt:?}");
+		}
 		for (pid, stream) in &stats.streams {
+			if stream.track.is_empty() {
+				assert_eq!(stream.class, super::stats::Class::Data, "{pid:#x}: {stream:?}");
+				assert!(stream.refused > 0 && stream.units == 0, "{pid:#x}: {stream:?}");
+				continue;
+			}
 			assert!(stream.units > 0, "{pid:#x} delivered nothing: {stream:?}");
 			assert!(stream.quiet.is_some(), "{pid:#x} has no program clock: {stream:?}");
 		}

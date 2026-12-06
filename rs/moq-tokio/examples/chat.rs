@@ -1,6 +1,7 @@
 // cargo run --example chat
 
 use anyhow::Context;
+use moq_net::frame::Frame;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -30,7 +31,7 @@ async fn run_session(origin: moq_net::origin::Producer) -> anyhow::Result<()> {
 
 	// Establish a WebTransport/QUIC connection and MoQ handshake.
 	// The connection automatically redials with backoff if it drops.
-	let connection = client.with_publisher(&origin).connect(url);
+	let connection = client.with_publisher(&origin).connect(url).await?;
 
 	// Wait until the connection gives up for good.
 	connection.closed().await?;
@@ -39,52 +40,55 @@ async fn run_session(origin: moq_net::origin::Producer) -> anyhow::Result<()> {
 
 // Produce a broadcast and publish it to the origin.
 async fn run_broadcast(origin: moq_net::origin::Producer) -> anyhow::Result<()> {
-	// Create a broadcast on the origin. A broadcast is a collection of tracks,
-	// but in this example we'll only create one. The live route announces it.
+	// Create a route on the origin, which announces a new broadcast. A broadcast is a
+	// collection of tracks, but in this example we'll only create one.
 	// NOTE: The path is empty because we're using the URL to scope the broadcast.
 	// If you put "alice" here, it would be published as "anon/chat-example/alice".
-	let broadcast = origin.create_broadcast("").context("failed to create broadcast")?;
-	broadcast
-		.announce(Default::default())
+	// Dropping the route withdraws the broadcast, so keep it for as long as it should be live.
+	let route = origin
+		.route("", moq_net::origin::RouteOptions::default())
 		.context("failed to announce broadcast")?;
 
 	// Create a track that we'll insert into the broadcast.
 	// A track is a series of groups representing a live stream.
-	let mut track = broadcast.create_track("chat", None)?;
+	// Frames are stamped with this host's wall clock in milliseconds, so the track declares that
+	// timescale.
+	let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
+	let mut track = route
+		.broadcast()
+		.create_track("chat", info)
+		.context("the track already exists")?;
 
-	// Create a group.
+	// Create a group, which starts at its first frame's timestamp.
 	// Each group is independent and the newest group(s) will be prioritized.
-	let mut group = track.append_group()?;
+	let hello = now()?;
+	// The group opens with its first frame.
+	let mut group = track.append_group(Frame::new(hello, bytes::Bytes::from_static(b"Hello")))?;
 
-	// Write frames to the group.
 	// Each frame is dependent on the previous frame, so older frames are prioritized.
-	group.write_frame(
-		moq_tokio::moq_net::Timestamp::now(),
-		bytes::Bytes::from_static(b"Hello"),
-	)?;
-	group.write_frame(
-		moq_tokio::moq_net::Timestamp::now(),
-		bytes::Bytes::from_static(b"World"),
-	)?;
+	group.write_frame(Frame::new(hello, bytes::Bytes::from_static(b"World")))?;
 	group.finish()?;
 
 	tracing::info!("wrote hello + world");
 
 	// Sleep before sending our next message.
-	tokio::time::sleep(tokio::time::Duration::from_secs(10)).await;
+	kio::clock::sleep(tokio::time::Duration::from_secs(10)).await;
 
 	// There's also a helper method to create a group with a single frame.
-	track.write_frame(
-		moq_tokio::moq_net::Timestamp::now(),
-		bytes::Bytes::from_static(b"foobarbaz"),
-	)?;
+	track.write_frame(Frame::new(now()?, bytes::Bytes::from_static(b"foobarbaz")))?;
 	tracing::info!("wrote foobarbaz");
 
 	// Sleep before exiting and closing the broadcast.
-	tokio::time::sleep(tokio::time::Duration::from_secs(10)).await;
+	kio::clock::sleep(tokio::time::Duration::from_secs(10)).await;
 
-	// End the broadcast. Dropping the producer does the same; closing is explicit.
-	broadcast.close();
+	// End the broadcast. Dropping the route withdraws it; closing ends it for good.
+	route.broadcast().close();
 
 	Ok(())
+}
+
+/// Milliseconds since the Unix epoch on this host's wall clock: the track's timescale.
+fn now() -> anyhow::Result<moq_net::Timestamp> {
+	let elapsed = kio::clock::wall().saturating_duration_since(kio::clock::Wall::UNIX_EPOCH);
+	Ok(moq_net::Timestamp::from_millis(u64::try_from(elapsed.as_millis())?)?)
 }

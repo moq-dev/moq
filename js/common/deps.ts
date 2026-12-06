@@ -1,9 +1,12 @@
-// Verifies that every workspace package declares the `@moq/*` packages it imports.
+// Verifies that every workspace package declares the `@moq/*` packages it imports, that no
+// published package depends on a private one, and that every workspace whose tests can reach
+// `@moq/clock` loads its test preload.
 //
 // A bundler resolves an undeclared import through hoisting, so the tree builds and
 // the tests pass while a published consumer with a stricter resolver gets `undefined`.
+// Without the preload, a test that waits on the host clock passes silently.
 
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse } from "@babel/parser";
@@ -11,10 +14,12 @@ import { parse } from "@babel/parser";
 /** A package.json, narrowed to the fields this script reads. */
 type Manifest = {
 	name?: string;
+	private?: boolean;
 	dependencies?: Record<string, string>;
 	peerDependencies?: Record<string, string>;
 	optionalDependencies?: Record<string, string>;
 	devDependencies?: Record<string, string>;
+	scripts?: Record<string, string>;
 	workspaces?: string[];
 };
 
@@ -97,7 +102,7 @@ function visit(value: unknown, found: string[]) {
 	for (const child of Object.values(value)) visit(child, found);
 }
 
-/** The module specifiers referenced by JavaScript or TypeScript source. */
+/** The module specifiers referenced by JavaScript or TypeScript source, declarations included. */
 export function specifiers(source: string): string[] {
 	const ast = parse(source, {
 		createImportExpressions: true,
@@ -116,14 +121,64 @@ function packageName(specifier: string): string | undefined {
 	return name ? `${scope}/${name}` : undefined;
 }
 
+const PRELOAD = join(root, "js", "clock", "src", "preload.ts");
+
+/** Every package a manifest depends on, followed through the workspace manifests. */
+function reachable(pkg: Manifest, manifests: Map<string, Manifest>, found = new Set<string>()): Set<string> {
+	for (const list of [pkg.dependencies, pkg.peerDependencies, pkg.optionalDependencies, pkg.devDependencies]) {
+		for (const name of Object.keys(list ?? {})) {
+			if (found.has(name)) continue;
+			found.add(name);
+			const next = manifests.get(name);
+			if (next) reachable(next, manifests, found);
+		}
+	}
+	return found;
+}
+
+/** Whether `bun test` in this directory loads the clock guard preload. */
+function preloaded(dir: string): boolean {
+	const path = join(dir, "bunfig.toml");
+	if (!existsSync(path)) return false;
+	const config = Bun.TOML.parse(readFileSync(path, "utf8")) as { test?: { preload?: string | string[] } };
+	const preload = config.test?.preload ?? [];
+	return (Array.isArray(preload) ? preload : [preload]).some((entry) => resolve(dir, entry) === PRELOAD);
+}
+
 function main() {
 	const problems = new Set<string>();
 
-	for (const workspace of manifest(root).workspaces ?? []) {
+	const workspaces = (manifest(root).workspaces ?? []).map((workspace) => ({
+		workspace,
+		pkg: manifest(join(root, workspace)),
+	}));
+	const manifests = new Map(workspaces.flatMap(({ pkg }) => (pkg.name ? [[pkg.name, pkg] as const] : [])));
+
+	for (const { workspace, pkg } of workspaces) {
 		const dir = join(root, workspace);
-		const pkg = manifest(dir);
+
+		const tested = Object.values(pkg.scripts ?? {}).some((script) => /\bbun\s+test\b/.test(script));
+		const clock = pkg.name === "@moq/clock" || reachable(pkg, manifests).has("@moq/clock");
+		if (tested && clock && !preloaded(dir)) {
+			problems.add(
+				`${workspace}/bunfig.toml: tests reach @moq/clock, missing [test] preload of js/clock/src/preload.ts`,
+			);
+		}
 
 		const runtime = new Set([...Object.keys(pkg.dependencies ?? {}), ...Object.keys(pkg.peerDependencies ?? {})]);
+		// A private package is never published, so a published one bundles it (common/package.ts)
+		// from its devDependencies instead of depending on it.
+		const bundled = new Set(Object.keys(pkg.devDependencies ?? {}).filter((name) => manifests.get(name)?.private));
+		if (pkg.scripts?.release) {
+			for (const name of [...runtime, ...Object.keys(pkg.optionalDependencies ?? {})]) {
+				if (manifests.get(name)?.private) {
+					problems.add(
+						`${workspace}/package.json: depends on the private ${name}, which only devDependencies may bundle`,
+					);
+				}
+			}
+		}
+		const shipping = new Set([...runtime, ...bundled]);
 		const dev = new Set([
 			...runtime,
 			...Object.keys(pkg.optionalDependencies ?? {}),
@@ -134,25 +189,27 @@ function main() {
 			// Only files that ship need a runtime dependency; configs, examples, and
 			// tests may lean on a devDependency instead.
 			const shipped = relative(dir, file).startsWith(`src${sep}`) && !TEST.test(file);
-			const declared = shipped ? runtime : dev;
+			const declared = shipped ? shipping : dev;
 
 			for (const specifier of specifiers(readFileSync(file, "utf8"))) {
 				const name = packageName(specifier);
 				if (!name || name === pkg.name || declared.has(name)) continue;
 
-				const where = shipped ? "dependencies or peerDependencies" : "any dependency list";
+				const where = shipped
+					? "dependencies, peerDependencies, or bundled devDependencies"
+					: "any dependency list";
 				problems.add(`${relative(root, file)}: imports ${name}, missing from ${pkg.name} ${where}`);
 			}
 		}
 	}
 
 	if (problems.size > 0) {
-		console.error(`❌ ${problems.size} undeclared @moq dependencies:`);
+		console.error(`❌ ${problems.size} workspace dependency problems:`);
 		for (const problem of [...problems].sort()) console.error(`   ${problem}`);
 		process.exit(1);
 	}
 
-	console.log("✅ every imported @moq package is declared");
+	console.log("✅ every imported @moq package is declared and every clock test is guarded");
 }
 
 if (Bun.main === fileURLToPath(import.meta.url)) main();

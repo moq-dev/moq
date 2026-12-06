@@ -3,7 +3,7 @@
 //! A thin wrapper over [`moq_audio::encode::Producer`], which resamples to
 //! 48 kHz, encodes Opus, and anchors timestamps to a wall clock so audio stays
 //! in sync with video. `push_samples` stamps each buffer with the shared
-//! emulator clock; `reset_epoch` re-anchors on pause/resume so the gap lands in
+//! emulator clock; `reanchor` re-anchors on pause/resume so the gap lands in
 //! the PTS.
 
 use std::time::Duration;
@@ -21,7 +21,7 @@ pub struct AudioEncoder {
 
 impl AudioEncoder {
 	pub fn new(
-		mut broadcast: moq_net::broadcast::Producer,
+		broadcast: moq_net::broadcast::Producer,
 		catalog: moq_mux::catalog::Producer,
 		input_sample_rate: u32,
 	) -> Result<Self> {
@@ -29,10 +29,10 @@ impl AudioEncoder {
 		input.format = moq_audio::Format::S16;
 		let mut options = moq_audio::encode::Options::default();
 		options.track = Some("audio".to_string());
-		options.settings = moq_audio::encode::Settings::from_input(moq_audio::encode::Codec::Opus, &input);
-		options.settings.bitrate = Some(OPUS_BITRATE);
+		options.config = moq_audio::encode::Config::from_input(moq_audio::encode::Codec::Opus, &input);
+		options.config.bitrate = Some(OPUS_BITRATE);
 
-		let producer = moq_audio::encode::Producer::new(&mut broadcast, catalog, input, &options)?;
+		let producer = moq_audio::encode::Producer::new(&broadcast, catalog, input, &options)?;
 		Ok(Self { producer })
 	}
 
@@ -41,11 +41,11 @@ impl AudioEncoder {
 	}
 
 	/// Re-anchor the timeline so a pause gap shows up in the audio PTS.
-	pub fn reset_epoch(&mut self) {
-		self.producer.reset_epoch();
+	pub fn reanchor(&mut self) {
+		self.producer.reanchor();
 	}
 
-	/// Publish a marker group marking the pause, so the gap the re-anchored epoch is about
+	/// Publish a marker group marking the pause, so the gap the reanchor is about
 	/// to open reads as a break rather than one very long packet.
 	pub fn discontinuity(&mut self) -> Result<()> {
 		self.producer.discontinuity()?;
@@ -60,8 +60,8 @@ impl AudioEncoder {
 			data.extend_from_slice(&sample.to_le_bytes());
 		}
 		let frame = moq_audio::Frame::new(
-			Bytes::from(data),
 			moq_net::Timestamp::from_micros(elapsed.as_micros() as u64)?,
+			Bytes::from(data),
 		);
 		self.producer.write(&frame)?;
 		Ok(())

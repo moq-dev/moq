@@ -11,28 +11,25 @@
  * @module
  */
 
-export * as Hang from "@moq/hang";
-export * as Net from "@moq/net";
-export * as Publish from "@moq/publish";
-export * as Signals from "@moq/signals";
-export * as Watch from "@moq/watch";
+/** Re-export of {@link https://www.npmjs.com/package/@moq/clock | @moq/clock}, the time units this package's signatures take. */
+export * as Clock from "@moq/clock";
 
+/** Chat messages exchanged in the room. */
 export * as Chat from "./chat.ts";
-export { Local, type LocalProps } from "./local.ts";
+export { Local, type LocalInput, type LocalOutput, type LocalProps } from "./local.ts";
+/** The `hang/*.json` user and presence tracks each participant serves, for apps that publish or read them directly. */
+export * as Metadata from "./metadata.ts";
+/** The room path convention, `{identity}/{camera|screen}.hang`, for apps that parse announcements themselves. */
+export * as Paths from "./path.ts";
 export {
-	consume,
-	type ExtendedCatalog,
-	type HangCatalog,
-	PRIORITY,
-	type Preview,
-	serve,
-	TRACK,
-	type User,
-	type UserFields,
-	type UserProps,
-	userFields,
-} from "./metadata.ts";
-export { broadcastPath, isKind, KIND, type Kind, kindFromSegment, type Parsed, parse } from "./path.ts";
-export { Member, Remote, type RemoteProps } from "./remote.ts";
-export { Room, type RoomProps } from "./room.ts";
+	Member,
+	type MemberInput,
+	type MemberOutput,
+	type MemberProps,
+	Remote,
+	type RemoteInput,
+	type RemoteOutput,
+	type RemoteProps,
+} from "./remote.ts";
+export { Room, type RoomInput, type RoomOutput, type RoomProps } from "./room.ts";
 export { type Claims, claims } from "./token.ts";

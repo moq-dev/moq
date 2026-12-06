@@ -17,12 +17,14 @@
 //!
 //! let mut sink = engine.sink(input)?;
 //!
-//! while let Some(frame) = audio.read().await? {
+//! while let Some(event) = audio.read().await? {
+//!     let moq_audio::decode::Read::Frame(frame) = event else { continue };
 //!     let write = sink.write(&frame.data)?;
 //!     if write.dropped_sample_frames > 0 {
 //!         eprintln!("dropped {} live audio frames", write.dropped_sample_frames);
 //!     }
 //! }
+//! sink.finish().await;
 //! # Ok(())
 //! # }
 //! ```
@@ -40,16 +42,18 @@
 mod device;
 mod driver;
 mod mixer;
+mod observe;
 mod sink;
 
 use std::sync::Arc;
 
 pub use device::{Device, devices};
-pub use sink::{Control, Input, Sink, Write};
+pub use observe::{Gap, Observation, Observer, Stall};
+pub use sink::{Control, Drain, Input, Sink, Stats, Write};
 
-#[cfg(feature = "aec")]
+#[cfg(all(feature = "capture", feature = "playback"))]
 pub(crate) use driver::Shared;
-#[cfg(feature = "aec")]
+#[cfg(all(feature = "capture", feature = "playback"))]
 pub(crate) use mixer::REFERENCE_CHANNELS;
 
 use crate::Error;
@@ -108,9 +112,11 @@ impl Engine {
 		let (opened, ready) = tokio::sync::oneshot::channel();
 
 		let shared = Arc::new(driver::Shared::default());
+		// The audio thread cannot wake the observer itself, so it asks the driver to.
+		shared.observe.wake_with(commands.clone());
 		// A canceller holds no `Handle`, so `Shared` is where it reaches the
 		// driver to ask for a retry.
-		#[cfg(feature = "aec")]
+		#[cfg(all(feature = "capture", feature = "playback"))]
 		shared.wake_with(commands.clone());
 
 		let engine = Self {
@@ -152,6 +158,14 @@ impl Engine {
 		Ok(sink)
 	}
 
+	/// Watch what this engine plays: every buffer the device pulls, counted in
+	/// 128-frame quanta on the audio thread without blocking it.
+	///
+	/// Returns [`Error::Busy`] while another observer from this engine is alive.
+	pub fn observe(&self) -> Result<Observer, Error> {
+		Observer::new(self.shared.observe.clone())
+	}
+
 	/// Build echo-cancellation controls for this engine and one microphone.
 	///
 	/// Hand a clone to [`capture::Config::aec`](crate::capture::Config::aec) and
@@ -159,8 +173,8 @@ impl Engine {
 	/// reference; a second call returns [`Error::Busy`] until every control and
 	/// microphone attachment from the first is dropped.
 	///
-	/// Requires the `aec` feature.
-	#[cfg(feature = "aec")]
+	/// Requires the `capture` and `playback` features.
+	#[cfg(all(feature = "capture", feature = "playback"))]
 	pub fn canceller(&self, config: crate::aec::Config) -> Result<crate::aec::Control, Error> {
 		crate::aec::Control::new(self.shared.clone(), config)
 	}

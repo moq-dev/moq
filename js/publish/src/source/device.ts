@@ -1,55 +1,81 @@
-import { type Dispose, Effect, readonlys, Signal } from "@moq/signals";
+import { type Dispose, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
+
+/** Signals the device list reads. */
+export type DeviceInput = {
+	// Whether to discover devices. Defaults to true. When false the device and permission listeners
+	// are removed and the outputs keep their last values.
+	enabled: Getter<boolean>;
+};
 
 /** Constructor options for {@link Device}. */
-export interface DeviceProps {
+export interface DeviceProps extends Inputs<DeviceInput> {
 	/** Seed the preferred device; also live-editable via `device.preferred`. */
 	preferred?: string | Signal<string | undefined>;
 }
 
-type DeviceOutput = {
-	// The devices that are available, or undefined without permission to enumerate them.
-	available: Signal<MediaDeviceInfo[] | undefined>;
+/** Signals the device list derives. */
+export type DeviceOutput = {
+	// The enumerated devices, or undefined when their identities are unavailable.
+	// An empty inventory can be reported before capture permission is granted.
+	available: Getter<MediaDeviceInfo[] | undefined>;
 	// The device the platform names as its default, or undefined when it names none.
 	// Informational only: it never pins a capture.
-	default: Signal<string | undefined>;
+	default: Getter<string | undefined>;
 	// The device to pin the next capture to, or undefined to let the browser choose.
-	requested: Signal<string | undefined>;
+	requested: Getter<string | undefined>;
 	// The device backing the live capture, as reported by the owner via capture().
-	active: Signal<string | undefined>;
-	// Whether we have permission to enumerate devices.
-	permission: Signal<boolean>;
+	active: Getter<string | undefined>;
+	// Whether capture permission has been established.
+	permission: Getter<boolean>;
 };
+
+/**
+ * Report the device backing a live capture, granting permission as a side effect, for the source
+ * that owns `device`.
+ *
+ * Call it with the deviceId once `getUserMedia` succeeds, even if no track came back (the grant
+ * still happened). Dispose the returned handle when the capture stops to clear `out.active`.
+ */
+export let captureDevice: (device: Device<"audio" | "video">, deviceId: string | undefined) => Dispose;
 
 /**
  * The available capture devices of one {@link kind}, and which of them to use.
  *
  * Owned by a source ({@link Camera}, {@link Microphone}), which reports the device backing its live
- * capture via {@link capture}. Set {@link preferred} to choose one; leave it unset and the capture
+ * capture. Set {@link preferred} to choose one; leave it unset and the capture
  * omits the `deviceId` constraint, following the browser and OS.
  */
 export class Device<Kind extends "audio" | "video"> {
 	/** Whether this tracks audio inputs or video inputs. */
 	readonly kind: Kind;
 
-	/** The deviceId to capture from, or undefined to let the browser and OS choose. Only the app writes this. */
-	preferred: Signal<string | undefined>;
+	/** The wired inputs, read-only. */
+	readonly in: Readonlys<DeviceInput>;
 
-	readonly #out: DeviceOutput = {
+	/** The deviceId to capture from, or undefined to let the browser and OS choose. Only the app writes this. */
+	readonly preferred: Signal<string | undefined>;
+
+	readonly #out = {
 		available: new Signal<MediaDeviceInfo[] | undefined>(undefined),
 		default: new Signal<string | undefined>(undefined),
 		requested: new Signal<string | undefined>(undefined),
 		active: new Signal<string | undefined>(undefined),
 		permission: new Signal<boolean>(false),
 	};
-	readonly out = readonlys(this.#out);
+	/** The derived outputs, read-only. */
+	readonly out: Readonlys<DeviceOutput> = this.#out;
 
 	#signals = new Effect();
 
 	constructor(kind: Kind, props?: DeviceProps) {
 		this.kind = kind;
+		this.in = {
+			enabled: getter(props?.enabled ?? true),
+		};
 		this.preferred = Signal.from(props?.preferred);
 
 		this.#signals.run((effect) => {
+			if (!effect.get(this.in.enabled)) return;
 			effect.spawn(this.#run.bind(this, effect));
 			effect.event(navigator.mediaDevices, "devicechange", () => this.#out.permission.mutate(() => {}));
 		});
@@ -59,6 +85,7 @@ export class Device<Kind extends "audio" | "video"> {
 		// A grant after an explicit denial is new information. The capture source listens to this
 		// permission signal while stopped and reopens without requiring a page reload.
 		this.#signals.run((effect) => {
+			if (!effect.get(this.in.enabled)) return;
 			effect.spawn(async () => {
 				const status = await navigator.permissions
 					?.query({ name: (kind === "video" ? "camera" : "microphone") as PermissionName })
@@ -71,13 +98,11 @@ export class Device<Kind extends "audio" | "video"> {
 		});
 	}
 
-	/**
-	 * Report the device backing a live capture, granting permission as a side effect.
-	 *
-	 * Call it with the deviceId once `getUserMedia` succeeds, even if no track came back (the grant
-	 * still happened). Dispose the returned handle when the capture stops to clear `out.active`.
-	 */
-	capture(deviceId: string | undefined): Dispose {
+	static {
+		captureDevice = (device, deviceId) => device.#capture(deviceId);
+	}
+
+	#capture(deviceId: string | undefined): Dispose {
 		this.#out.permission.set(true);
 		this.#out.active.set(deviceId);
 
@@ -92,7 +117,7 @@ export class Device<Kind extends "audio" | "video"> {
 		effect.get(this.out.permission);
 
 		// Ignore permission errors for now.
-		let devices = await effect.race(navigator.mediaDevices.enumerateDevices().catch(() => undefined));
+		let devices = await effect.race([navigator.mediaDevices.enumerateDevices().catch(() => undefined)]);
 		if (!devices) return; // cancelled, keep stale values
 
 		devices = devices.filter((d) => d.kind === `${this.kind}input`);
@@ -105,11 +130,10 @@ export class Device<Kind extends "audio" | "video"> {
 			return;
 		}
 
-		// Assume we have permission now.
-		this.#out.permission.set(true);
-
-		// No devices found, but we have permission I think?
-		if (!devices.length) {
+		// Only exposed device IDs are evidence of permission.
+		if (devices.length > 0) {
+			this.#out.permission.set(true);
+		} else {
 			console.warn(`no ${this.kind} devices found`);
 		}
 
@@ -139,6 +163,7 @@ export class Device<Kind extends "audio" | "video"> {
 	}
 
 	/** Manually request permission for the device, ignoring the result. */
+	// fallow-ignore-next-line unused-class-member
 	requestPermission() {
 		if (this.out.permission.peek()) return;
 

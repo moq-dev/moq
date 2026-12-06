@@ -24,6 +24,12 @@ if [ "$spec_obs" != "$flake_obs" ]; then
     echo "obs-studio is $spec_obs in buildspec.json but $flake_obs in flake.nix (libobs-headers)" >&2
     exit 1
 fi
+# @moq/obs names this version when a page finds the plugin missing on an older OBS.
+js_obs=$(sed -n 's/^const PLUGIN_OBS = "\([^"]*\)";.*/\1/p' ../../js/obs/src/obs.ts)
+if [ "$spec_obs" != "$js_obs" ]; then
+    echo "obs-studio is $spec_obs in buildspec.json but '$js_obs' as PLUGIN_OBS in js/obs/src/obs.ts" >&2
+    exit 1
+fi
 # And a third: `just obs ci` links against nixpkgs' obs-studio, the one OBS
 # this repo doesn't pick. Without this the released macOS/Windows binaries
 # could be a whole libobs API apart from what CI ever compiles. Patch
@@ -32,11 +38,11 @@ fi
 # the change that opens the gap and so the one that should fail.
 # OBS_LINKED_VERSION comes from the dev shell (see flake.nix), so this leg
 # is skipped outside it, where there is no nixpkgs obs-studio to compare.
-# MOQ_STRICT turns that skip into an error for the same reason it turns a
+# CI_STRICT turns that skip into an error for the same reason it turns a
 # missing tool into one: in CI a leg that checks nothing still reports green.
 if [ -z "${OBS_LINKED_VERSION:-}" ]; then
-    if [ -n "${MOQ_STRICT:-}" ]; then
-        echo "MOQ_STRICT is set but OBS_LINKED_VERSION is unset; run inside 'nix develop', which exports it" >&2
+    if [ -n "${CI_STRICT:-}" ]; then
+        echo "CI_STRICT is set but OBS_LINKED_VERSION is unset; run inside 'nix develop', which exports it" >&2
         exit 1
     fi
 else
@@ -55,10 +61,34 @@ if command -v cmake >/dev/null; then
         echo "CMake accepted a release build without MOQ_VERSION" >&2
         exit 1
     fi
-    if ! grep -Fq "MOQ_VERSION is required when MOQ_LOCAL does not contain rs/libmoq" "$build_dir/configure.log"; then
+    if ! grep -Fq "MOQ_VERSION is required when MOQ_LOCAL does not contain cpp/moq" "$build_dir/configure.log"; then
         cat "$build_dir/configure.log" >&2
         exit 1
     fi
+    archive="$build_dir/moq-cpp-0.0.0-x86_64-unknown-linux-gnu.tar.gz"
+    touch "$archive"
+    for scenario in conflict missing mismatch; do
+        args=("-DMOQ_ARCHIVE_FILE=$archive" -DMOQ_VERSION=0.0.0 -DMOQ_TARGET=x86_64-unknown-linux-gnu -DMOQ_ARCHIVE=tar.gz)
+        case "$scenario" in
+            conflict) expected="MOQ_ARCHIVE_FILE requires an empty MOQ_LOCAL" ;;
+            missing)
+                args+=(-DMOQ_LOCAL= "-DMOQ_ARCHIVE_FILE=$build_dir/missing.tar.gz")
+                expected="moq-cpp archive not found"
+                ;;
+            mismatch)
+                args+=(-DMOQ_LOCAL= -DMOQ_TARGET=aarch64-apple-darwin)
+                expected="moq-cpp archive does not match"
+                ;;
+        esac
+        if cmake -S . -B "$build_dir/$scenario" "${args[@]}" >"$build_dir/configure.log" 2>&1; then
+            echo "CMake accepted invalid archive input: $scenario" >&2
+            exit 1
+        fi
+        if ! grep -Fq "$expected" "$build_dir/configure.log"; then
+            cat "$build_dir/configure.log" >&2
+            exit 1
+        fi
+    done
 fi
 if command -v clang-format >/dev/null; then
     git ls-files 'src/*.cpp' 'src/*.h' 'test/*.cpp' | xargs clang-format --dry-run --Werror

@@ -8,5 +8,10 @@
 		"@cloudflare/workers-types": "^5",
 		"typescript": "7.0.2",
 		"wrangler": "^4"
+	},
+	"//overrides": "Drop this when upstream stops pinning vulnerable undici and ws.",
+	"overrides": {
+		"undici@7": "^7.30.1",
+		"ws@8": "^8.23.0"
 	}
 }

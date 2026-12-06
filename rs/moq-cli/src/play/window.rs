@@ -3,11 +3,11 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use kio::clock::Instant;
 
 use anyhow::Context;
-use hang::moq_net;
-use moq_video::render::wgpu;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, WindowEvent};
@@ -15,11 +15,13 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
+use hang::catalog::Orientation;
+
 use super::args::Args;
 use super::layout::fit;
 use super::media::Media;
 use super::output::Output;
-use super::timeline::Presentation;
+use moq_mux::sync::{Consumer, Producer as Presentation};
 
 /// How early a frame may be shown rather than waiting another wakeup for it.
 /// Under a display's frame interval, so it can't be seen, but enough that timer
@@ -33,13 +35,25 @@ const MAX_PRESENT_RETRIES: u32 = 8;
 
 /// What the media, transport, and signal tasks tell the event loop.
 pub(super) enum Event {
+	/// The rendition whose pictures are reaching the screen.
+	VideoReport(Option<Arc<moq_mux::report::Received>>),
 	/// New media is queued; redraw.
 	Wake,
 	/// Stop now: Ctrl-C, or the transport is gone and there is nothing more coming.
 	Finished,
-	/// Every track reached its end. Present what is still queued, then stop.
+	/// The origin closed, so the broadcast can never come back. Present what is
+	/// still queued, then stop.
 	Ended,
 	Failed(String),
+	/// Audio resumed after a declared silence, starting at this media timestamp.
+	Utterance(Duration),
+	/// Received audio the player discarded rather than played to bound its
+	/// delay: skipped at the fast threshold, or refused by a full sink. `skip`
+	/// marks the first frame of a spell, one jump however many frames it spans.
+	Trimmed {
+		audio: Duration,
+		skip: bool,
+	},
 }
 
 /// Run native playback on the calling thread until the window closes.
@@ -51,6 +65,7 @@ pub fn run(
 	origin: moq_net::origin::Consumer,
 	broadcast: String,
 	args: Args,
+	echo: Option<crate::report::EchoTarget>,
 	network: tokio::task::JoinSet<anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
 	let event_loop = EventLoop::<Event>::with_user_event()
@@ -58,20 +73,31 @@ pub fn run(
 		.context("failed to create the playback event loop")?;
 	let proxy = event_loop.create_proxy();
 	let video = Arc::new(Mutex::new(VecDeque::new()));
-	let presentation = Arc::new(Mutex::new(Presentation::new(args.delay.into_std())));
+	let presentation = Presentation::new(args.video_delay());
 	// Signals the decoder that the presenter took a frame, so it can hand over
 	// the next one instead of dropping it.
 	let drained = Arc::new(tokio::sync::Notify::new());
+	// Set once the window's device opens. The media task starts now anyway, so
+	// the broadcast resolves while the window does, and waits for it only to
+	// pick and open a video rendition.
+	let render = Arc::new(tokio::sync::SetOnce::new());
+	let (viewport, viewed) = tokio::sync::watch::channel(None);
 
 	let media = tokio::spawn(
 		Media {
+			echo,
 			origin,
 			broadcast: broadcast.clone(),
 			args,
 			video: video.clone(),
 			presentation: presentation.clone(),
+			playhead: Default::default(),
 			drained: drained.clone(),
-			output: proxy.clone(),
+			output: Remote {
+				proxy: proxy.clone(),
+				render: render.clone(),
+			},
+			viewport: viewed,
 		}
 		.run(),
 	);
@@ -90,7 +116,7 @@ pub fn run(
 	} else {
 		format!("moq play: {broadcast}")
 	};
-	let mut app = App::new(title, video, presentation, drained);
+	let mut app = App::new(title, video, presentation.consume(), drained, render, viewport);
 	let result = event_loop.run_app(&mut app).context("playback event loop failed");
 	media.abort();
 	network.abort();
@@ -103,7 +129,15 @@ pub fn run(
 	}
 }
 
-impl Output for EventLoopProxy<Event> {
+/// The window as the media task reaches it.
+#[derive(Clone)]
+struct Remote {
+	proxy: EventLoopProxy<Event>,
+	/// What the window's device draws, once it is open.
+	render: Arc<tokio::sync::SetOnce<moq_video::Output>>,
+}
+
+impl Output for Remote {
 	type Speaker = moq_audio::playback::Engine;
 
 	async fn speaker(&self) -> anyhow::Result<Self::Speaker> {
@@ -111,7 +145,11 @@ impl Output for EventLoopProxy<Event> {
 	}
 
 	fn send(&self, event: Event) {
-		let _ = self.send_event(event);
+		let _ = self.proxy.send_event(event);
+	}
+
+	async fn render(&self) -> moq_video::Output {
+		*self.render.wait().await
 	}
 }
 
@@ -128,11 +166,65 @@ async fn watch_network(mut tasks: tokio::task::JoinSet<anyhow::Result<()>>, prox
 	}
 }
 
+/// Video feedback starts after the first picture and ends with the rendition.
+struct Screen {
+	report: Arc<moq_mux::report::Received>,
+	state: ScreenState,
+}
+
+enum ScreenState {
+	Starting,
+	Playing { deadline: Instant },
+	Stalled,
+}
+
+impl Screen {
+	fn deadline(&self) -> Option<Instant> {
+		match self.state {
+			ScreenState::Playing { deadline } => Some(deadline),
+			_ => None,
+		}
+	}
+
+	fn sample(&mut self, now: Instant) {
+		if let Some(deadline) = self.deadline()
+			&& now >= deadline
+		{
+			self.report.stall(deadline);
+			self.state = ScreenState::Stalled;
+		}
+	}
+
+	fn shown(&mut self, now: Instant) {
+		self.sample(now);
+		if matches!(self.state, ScreenState::Stalled) {
+			self.report.resume();
+		}
+		// As in @moq/watch: half a second without another picture after playback starts.
+		self.state = ScreenState::Playing {
+			deadline: now.saturating_add(Duration::from_millis(500)),
+		};
+	}
+}
+
+impl Drop for Screen {
+	fn drop(&mut self) {
+		self.sample(Instant::now());
+		if matches!(self.state, ScreenState::Stalled) {
+			self.report.resume();
+		}
+	}
+}
+
 struct App {
+	report: Option<Screen>,
 	title: String,
 	video: Arc<Mutex<VecDeque<moq_video::Frame>>>,
-	presentation: Arc<Mutex<Presentation>>,
+	presentation: Consumer,
 	drained: Arc<tokio::sync::Notify>,
+	render: Arc<tokio::sync::SetOnce<moq_video::Output>>,
+	/// Tells the media task which way the window is longer, so it picks renditions shaped like it.
+	viewport: tokio::sync::watch::Sender<Option<Orientation>>,
 	display: Option<Display>,
 	next_redraw: Option<Instant>,
 	/// The media tasks are done. Keep presenting whatever they left queued, then
@@ -147,14 +239,19 @@ impl App {
 	fn new(
 		title: String,
 		video: Arc<Mutex<VecDeque<moq_video::Frame>>>,
-		presentation: Arc<Mutex<Presentation>>,
+		presentation: Consumer,
 		drained: Arc<tokio::sync::Notify>,
+		render: Arc<tokio::sync::SetOnce<moq_video::Output>>,
+		viewport: tokio::sync::watch::Sender<Option<Orientation>>,
 	) -> Self {
 		Self {
+			report: None,
 			title,
 			video,
 			presentation,
 			drained,
+			render,
+			viewport,
 			display: None,
 			next_redraw: None,
 			ending: false,
@@ -168,23 +265,24 @@ impl App {
 			return Ok(());
 		};
 		let mut video = self.video.lock().unwrap();
-		let presentation = self.presentation.lock().unwrap();
-
-		// The clock is re-read here rather than cached with the frame: another
-		// track re-anchoring moves the whole queue's schedule, and a deadline
-		// computed on arrival would present all of it that far late. A frame with
-		// no deadline at all has nothing to wait for, since nothing has anchored
-		// the clock yet.
-		let cutoff = Instant::now() + VIDEO_EARLY_TOLERANCE;
+		// Re-read the shared schedule on every redraw: any track may have moved it.
+		let cutoff = Instant::now().saturating_add(VIDEO_EARLY_TOLERANCE);
 		let mut due = None;
-		while video
-			.front()
-			.is_some_and(|frame| presentation.due(frame.timestamp).is_none_or(|at| at <= cutoff))
+		if let Some(index) = self
+			.presentation
+			.present(video.iter().map(|frame| frame.timestamp), cutoff)
 		{
-			due = video.pop_front();
+			if let Some(screen) = &self.report
+				&& index > 0
+			{
+				screen.report.late(index as u64);
+			}
+			for _ in 0..=index {
+				due = video.pop_front();
+			}
 		}
-		let next_redraw = video.front().and_then(|frame| presentation.due(frame.timestamp));
-		drop(presentation);
+		let next_redraw = video.front().and_then(|frame| self.presentation.due(frame.timestamp));
+
 		let popped = due.is_some();
 		drop(video);
 
@@ -207,7 +305,14 @@ impl App {
 		// and an ending stream would exit first. Bounded, so a surface that can
 		// never present fails instead of looping.
 		match presented {
-			Presented::Shown => self.retries = 0,
+			Presented::Shown => {
+				if (popped || self.retries > 0)
+					&& let Some(screen) = &mut self.report
+				{
+					screen.shown(Instant::now());
+				}
+				self.retries = 0;
+			}
 			// Giving up is a dropped frame, not a failure: the next one redraws.
 			// Retrying without a budget would spin, since each retry asks for the
 			// redraw that produces the next one.
@@ -221,6 +326,17 @@ impl App {
 			}
 		}
 		Ok(())
+	}
+
+	/// Report the window's new size to the media task, once it crosses square.
+	fn reshape(&self, width: u32, height: u32) {
+		// A minimized window is zero-sized, which says nothing about its shape.
+		if width == 0 || height == 0 {
+			return;
+		}
+		let orientation = Orientation::of(width, height);
+		self.viewport
+			.send_if_modified(|held| std::mem::replace(held, orientation) != orientation);
 	}
 
 	fn fail(&mut self, event_loop: &ActiveEventLoop, err: impl ToString) {
@@ -239,6 +355,12 @@ impl ApplicationHandler<Event> for App {
 			// still resolving, rather than showing whatever was in the surface.
 			Ok(display) => {
 				display.window.request_redraw();
+				// Before the renderer, which the media task waits on to pick its first rendition.
+				let size = display.window.inner_size();
+				self.reshape(size.width, size.height);
+				self.render
+					.set(moq_video::render::output(&display.device))
+					.expect("the display opens once");
 				self.display = Some(display);
 			}
 			Err(err) => self.fail(event_loop, err),
@@ -247,6 +369,12 @@ impl ApplicationHandler<Event> for App {
 
 	fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Event) {
 		match event {
+			Event::VideoReport(report) => {
+				self.report = report.map(|report| Screen {
+					report,
+					state: ScreenState::Starting,
+				})
+			}
 			Event::Wake => {
 				if let Some(display) = &self.display {
 					display.window.request_redraw();
@@ -260,6 +388,7 @@ impl ApplicationHandler<Event> for App {
 				}
 			}
 			Event::Failed(err) => self.fail(event_loop, err),
+			Event::Utterance(_) | Event::Trimmed { .. } => {}
 		}
 	}
 
@@ -283,6 +412,7 @@ impl ApplicationHandler<Event> for App {
 				..
 			} => event_loop.exit(),
 			WindowEvent::Resized(size) => {
+				self.reshape(size.width, size.height);
 				if let Some(display) = self.display.as_mut() {
 					display.resize(size.width, size.height);
 					display.window.request_redraw();
@@ -306,14 +436,24 @@ impl ApplicationHandler<Event> for App {
 			return;
 		}
 
-		match self.next_redraw {
-			Some(deadline) if deadline <= Instant::now() => {
+		let now = kio::clock::now();
+		if let Some(screen) = &mut self.report {
+			screen.sample(now);
+		}
+		let deadline = self
+			.next_redraw
+			.into_iter()
+			.chain(self.report.as_ref().and_then(Screen::deadline))
+			.min();
+		match deadline {
+			Some(deadline) if deadline <= now => {
 				self.next_redraw = None;
 				if let Some(display) = &self.display {
 					display.window.request_redraw();
 				}
 			}
-			Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
+			// winit waits on std's clock.
+			Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline.into_std())),
 			None => event_loop.set_control_flow(ControlFlow::Wait),
 		}
 	}
@@ -350,7 +490,7 @@ impl Display {
 			compatible_surface: Some(&surface),
 			apply_limit_buckets: false,
 		}))?;
-		let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
+		let (device, queue) = pollster::block_on(moq_video::render::request_device(&adapter, &Default::default()))?;
 		let mut config = surface
 			.get_default_config(&adapter, size.width.max(1), size.height.max(1))
 			.context("the graphics adapter cannot present to this window")?;
@@ -592,5 +732,34 @@ impl Presenter {
 			pass.set_bind_group(0, bind, &[]);
 			pass.draw(0..3, 0..1);
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[tokio::test]
+	async fn video_feedback_times_each_stall_from_its_deadline() {
+		tokio::time::pause();
+		let report = Arc::new(moq_mux::report::Received::default());
+		let mut screen = Screen {
+			report: report.clone(),
+			state: ScreenState::Starting,
+		};
+		tokio::time::advance(Duration::from_secs(1)).await;
+		screen.shown(Instant::now());
+		assert_eq!(report.stats().stalls, 0);
+		tokio::time::advance(Duration::from_millis(700)).await;
+		screen.sample(Instant::now());
+		screen.sample(Instant::now());
+		assert_eq!(report.stats().stalls, 1);
+		assert_eq!(report.stats().stalled, Duration::from_millis(200));
+		screen.shown(Instant::now());
+		tokio::time::advance(Duration::from_millis(600)).await;
+		drop(screen);
+		tokio::time::advance(Duration::from_secs(1)).await;
+		assert_eq!(report.stats().stalls, 2);
+		assert_eq!(report.stats().stalled, Duration::from_millis(300));
 	}
 }

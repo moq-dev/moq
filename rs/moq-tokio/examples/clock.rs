@@ -14,9 +14,10 @@
 
 use anyhow::Context;
 use chrono::prelude::*;
+use moq_net::frame::Frame;
 use moq_net::*;
 
-#[derive(usage::Cli, Clone)]
+#[derive(usage_rs::Cli, Clone)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[usage(name = "clock")]
 #[usage(settings)]
@@ -27,7 +28,7 @@ struct Config {
 
 	/// The MoQ client configuration.
 	#[usage(flatten)]
-	client: moq_tokio::connect::Config,
+	client: moq_tokio::connect::Peer,
 
 	/// The name of the clock track.
 	#[usage(long, default = "seconds")]
@@ -42,7 +43,7 @@ struct Config {
 	role: Command,
 }
 
-#[derive(usage::Subcommands, Clone)]
+#[derive(usage_rs::Subcommands, Clone)]
 enum Command {
 	Publish,
 	Subscribe,
@@ -53,7 +54,7 @@ async fn main() -> anyhow::Result<()> {
 	let config = Config::parse();
 	config.log.init()?;
 
-	let url = config.client.url.clone().context("--connect is required")?;
+	let url = config.client.target.url.clone().context("--connect is required")?;
 	let client = config.client.init(Default::default())?;
 
 	tracing::info!(url = %moq_tokio::RedactedUrl::new(&url), "connecting to server");
@@ -64,18 +65,20 @@ async fn main() -> anyhow::Result<()> {
 
 	match config.role {
 		Command::Publish => {
-			let broadcast = origin
-				.create_broadcast(&config.broadcast)
+			// Created hidden, so it is announced only once the track exists and a
+			// subscriber acting on the announcement finds it.
+			let route = origin
+				.route(&config.broadcast, moq_net::origin::RouteOptions::hidden())
 				.context("failed to create broadcast")?;
-			let track = broadcast.create_track(track, None)?;
-			// Announced once the track exists, so a subscriber acting on the
-			// announcement finds it.
-			broadcast
-				.announce(Default::default())
-				.context("failed to announce broadcast")?;
+			let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
+			let track = route
+				.broadcast()
+				.create_track(track, info)
+				.context("the track already exists")?;
+			route.announce().context("failed to announce broadcast")?;
 			let clock = Publisher::new(track);
 
-			let reconnect = client.with_publisher(&origin).connect(url);
+			let reconnect = client.with_publisher(&origin).connect(url).await?;
 
 			// Keep the result out of the `select!` arm (a `?` there would return
 			// before the close below runs), so the broadcast is always closed.
@@ -85,20 +88,20 @@ async fn main() -> anyhow::Result<()> {
 			};
 
 			// End the broadcast on exit.
-			broadcast.close();
+			route.broadcast().close();
 			result
 		}
 		Command::Subscribe => {
-			let reconnect = client.with_subscriber(origin.clone()).connect(url);
+			let reconnect = client.with_subscriber(origin.clone()).connect(url).await?;
 
 			// IETF MoQ + the current origin::Consumer API don't let us call
 			// `session.consume_broadcast(&path)` directly, so loop on announces
 			// instead. This also makes the subscriber reconnect-aware.
 			tracing::info!(broadcast = %config.broadcast, "waiting for broadcast to be online");
 
-			let path: moq_net::Path<'_> = config.broadcast.into();
+			let path = moq_net::Path::new(&config.broadcast)?;
 			let scope =
-				moq_net::Patterns::from(moq_net::Pattern::subtree(path.as_str()).context("invalid broadcast name")?);
+				moq_net::Prefixes::from(moq_net::Prefix::try_from(path.as_str()).context("invalid broadcast name")?);
 			let consumer = origin
 				.scope("", &scope)
 				.context("not allowed to consume broadcast")?
@@ -109,17 +112,19 @@ async fn main() -> anyhow::Result<()> {
 
 			loop {
 				tokio::select! {
-					Some(update) = announced.next() => match update.kind.is_active() {
-						true => {
+					Some(event) = announced.next() => match event {
+						// A restart is a new broadcast: subscribe to it afresh.
+						announce::Event::Present(update) => {
 							tracing::info!(broadcast = %update.prefix, "broadcast is online, subscribing to track");
-							let broadcast = consumer.request_broadcast(&update.prefix).await?;
+							let broadcast = consumer.request(&update.prefix, None).await?;
 							let track = broadcast
 								.track(&track)?.subscribe(None).await?;
 							clock = Some(Subscriber::new(track));
 						}
-						false => {
-							tracing::warn!(broadcast = %update.prefix, "broadcast is offline, waiting...");
+						announce::Event::Absent(update) => {
+							tracing::warn!(broadcast = %update.prefix, "broadcast ended, waiting...");
 						}
+						_ => {}
 					},
 					res = reconnect.closed() => return Ok(res?),
 					// Drops the previous subscriber on each new announce.
@@ -134,22 +139,25 @@ struct Publisher {
 	track: track::Producer,
 }
 
+/// Milliseconds since the Unix epoch: the track's timescale, on this host's clock.
+fn millis(time: DateTime<Utc>) -> anyhow::Result<u64> {
+	Ok(u64::try_from(time.timestamp_millis())?)
+}
+
 impl Publisher {
 	fn new(track: track::Producer) -> Self {
 		Self { track }
 	}
 
 	async fn run(self) -> anyhow::Result<()> {
-		let start = Utc::now();
-		let mut now = start;
-
-		// Just for fun, don't start at zero.
-		let mut sequence = start.minute();
+		let mut now = Utc::now();
 
 		loop {
-			let segment = self.track.create_group(sequence.into()).unwrap();
-
-			sequence += 1;
+			// A group starts at its first frame, the minute's base, in the track's milliseconds.
+			let base = now.format("%Y-%m-%d %H:%M:").to_string();
+			let segment = self
+				.track
+				.append_group(Frame::new(Timestamp::from_millis(millis(now)?)?, base))?;
 
 			tokio::spawn(async move {
 				if let Err(err) = Self::send_segment(segment, now).await {
@@ -161,27 +169,25 @@ impl Publisher {
 			let next = next.with_second(0).unwrap().with_nanosecond(0).unwrap();
 
 			let delay = (next - now).to_std().unwrap();
-			tokio::time::sleep(delay).await;
+			kio::clock::sleep(delay).await;
 
 			now = next; // just assume we didn't undersleep
 		}
 	}
 
 	async fn send_segment(mut segment: group::Producer, mut now: DateTime<Utc>) -> anyhow::Result<()> {
-		// Everything but the second.
-		let base = now.format("%Y-%m-%d %H:%M:").to_string();
-
-		segment.write_frame(moq_tokio::moq_net::Timestamp::now(), base.clone())?;
-
 		loop {
 			let delta = now.format("%S").to_string();
-			segment.write_frame(moq_tokio::moq_net::Timestamp::now(), delta.clone())?;
+			segment.write_frame(Frame::new(
+				moq_net::Timestamp::from_millis(millis(now)?)?,
+				delta.clone(),
+			))?;
 
 			let next = now + chrono::Duration::try_seconds(1).unwrap();
 			let next = next.with_nanosecond(0).unwrap();
 
 			let delay = (next - now).to_std().unwrap();
-			tokio::time::sleep(delay).await;
+			kio::clock::sleep(delay).await;
 
 			// Get the current time again to check if we overslept
 			let actual = Utc::now();

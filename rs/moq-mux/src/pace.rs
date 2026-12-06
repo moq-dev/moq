@@ -1,6 +1,7 @@
 //! Pacing of media frames onto the wall clock.
 
-use std::time::{Duration, Instant};
+use kio::clock::Instant;
+use std::time::Duration;
 
 use moq_net::Timestamp;
 
@@ -13,10 +14,11 @@ use moq_net::Timestamp;
 /// carries no per-frame timing: [`ts::Export`](crate::container::ts::Export)
 /// slices its output on the PCR grid and stamps each slice at its slot boundary,
 /// and a caller that drains them on arrival collapses the clock into position
-/// clusters no downstream stage can repair. "Deliver" is up to the transport:
-/// a paced sink sleeps until the returned instant before writing, while a
-/// transport with receiver-side buffering (e.g. SRT's TSBPD) stamps the payload
-/// with it and sends immediately.
+/// clusters no downstream stage can repair. (With a delay, the TS export already
+/// hands each slice over at its time, on a clock that follows the source's.)
+/// "Deliver" is up to the transport: a paced sink sleeps until the returned
+/// instant before writing, while a transport with receiver-side buffering (e.g.
+/// SRT's TSBPD) stamps the payload with it and sends immediately.
 ///
 /// `send_at = anchor + (ts - base)` maps the frame's media time onto the wall
 /// clock, where `base`'s media time and `anchor`'s wall instant were pinned to
@@ -93,8 +95,13 @@ impl Pacer {
 	/// `now` by more than the configured lead (see the type docs). The result is
 	/// never later than `now + lead + delay`, but may be arbitrarily far in the
 	/// past for a frame that arrived late.
+	///
+	/// An [unscaled](Timestamp::unscaled) `ts` has no media time to pace, so it goes out at
+	/// `now + delay` and leaves the anchor alone.
 	pub fn pace(&mut self, ts: Timestamp, now: Instant) -> Instant {
-		let nanos = ts.as_nanos();
+		let Ok(nanos) = ts.as_nanos() else {
+			return self.delayed(now);
+		};
 		let (anchor, base) = *self.anchor.get_or_insert((now, nanos));
 
 		// The lead is compared against the undelayed instant. Folding the delay in
@@ -119,10 +126,11 @@ impl Pacer {
 	/// and folds that arrival into the anchor. This is the read-only form, for a
 	/// player that queues frames on arrival and asks again at presentation time:
 	/// the anchor may have moved since, and a stale instant would present the
-	/// whole queue late by however far it moved.
+	/// whole queue late by however far it moved. `None` too for an
+	/// [unscaled](Timestamp::unscaled) `ts`, which has no media time.
 	pub fn due(&self, ts: Timestamp) -> Option<Instant> {
 		let (anchor, base) = self.anchor?;
-		Some(self.delayed(send_at(anchor, base, ts.as_nanos())?))
+		Some(self.delayed(send_at(anchor, base, ts.as_nanos().ok()?)?))
 	}
 
 	/// Hold an undelayed instant for the configured delay, saturating at the far
@@ -146,9 +154,9 @@ impl Pacer {
 		}
 		self.slack += shift;
 		if let Some((anchor, _)) = self.anchor.as_mut() {
-			*anchor += shift;
+			*anchor = anchor.saturating_add(shift);
 		}
-		at + shift
+		at.saturating_add(shift)
 	}
 
 	/// How much of the producer's standing delivery lag the anchor has absorbed.
@@ -168,9 +176,13 @@ impl Pacer {
 	/// `pace`'s. A sleeping sink's sleeps push the `now` it paces with forward, so
 	/// a backlog can stay within the lead of every individual call while total
 	/// delivery lag grows; such a caller measures lag against when the frame could
-	/// have arrived and hurries when that overshoots.
+	/// have arrived and hurries when that overshoots. An [unscaled](Timestamp::unscaled) `ts`
+	/// has no media time to pin, so the anchor stays.
 	pub fn hurry(&mut self, ts: Timestamp, now: Instant) -> Instant {
-		self.anchor = Some((now, ts.as_nanos()));
+		let Ok(nanos) = ts.as_nanos() else {
+			return self.delayed(now);
+		};
+		self.anchor = Some((now, nanos));
 		// A fresh pin has no lag absorbed into it yet, so the budget starts over.
 		self.slack = Duration::ZERO;
 		// `now` is the live edge, and the delay is measured from it: a re-anchor
@@ -210,31 +222,31 @@ mod tests {
 		// Tune-in burst: the live edge (4132ms of media) is produced ~8ms after the
 		// first frame (1400ms). It must re-anchor to `now` rather than schedule
 		// ~2.7s into the future.
-		let start = Instant::now();
+		let start = Instant::ZERO.saturating_add(Duration::from_secs(1));
 		let mut pacer = Pacer::default();
 		assert_eq!(pacer.pace(ms(1_400), start), start, "the first frame anchors at now");
 
-		let now = start + Duration::from_millis(8);
+		let now = start.saturating_add(Duration::from_millis(8));
 		assert_eq!(pacer.pace(ms(4_132), now), now, "the live edge paces to now");
 
 		// The re-anchor moved the base up to the live edge (4132ms <-> now). A frame
 		// 33ms newer in MEDIA that arrives 80ms later in WALL-clock (jitter) paces
 		// from that carried-forward anchor: its media instant (+33ms off the edge),
 		// not its 80ms arrival instant.
-		let jittered = pacer.pace(ms(4_165), now + Duration::from_millis(80));
+		let jittered = pacer.pace(ms(4_165), now.saturating_add(Duration::from_millis(80)));
 		assert_eq!(
 			jittered,
-			now + Duration::from_millis(33),
+			now.saturating_add(Duration::from_millis(33)),
 			"a late frame keeps its media instant, not its arrival instant"
 		);
 
 		// A reordered B-frame can carry a timestamp before the re-anchored live
 		// edge. Keep that earlier media instant instead of flattening it onto the
 		// anchor.
-		let reordered = pacer.pace(ms(4_099), now + Duration::from_millis(100));
+		let reordered = pacer.pace(ms(4_099), now.saturating_add(Duration::from_millis(100)));
 		assert_eq!(
 			reordered,
-			now - Duration::from_millis(33),
+			now.saturating_sub(Duration::from_millis(33)),
 			"a reordered frame can pace before the anchor"
 		);
 	}
@@ -246,7 +258,7 @@ mod tests {
 	/// frame onto the anchor.
 	#[test]
 	fn paces_across_timescales() {
-		let start = Instant::now();
+		let start = kio::clock::now();
 		let mut pacer = Pacer::default().with_lead(Duration::from_millis(500));
 
 		// A PCR slot at microsecond scale anchors the stream.
@@ -254,20 +266,29 @@ mod tests {
 
 		// A media frame 40ms later at 90 kHz (3600 ticks) paces on the same clock.
 		let media = Timestamp::from_scale(3_600, 90_000).unwrap();
-		assert_eq!(pacer.pace(media, start), start + Duration::from_millis(40));
+		assert_eq!(
+			pacer.pace(media, start),
+			start.saturating_add(Duration::from_millis(40))
+		);
 
 		// The next PCR slot, back at microsecond scale, lands on its own boundary.
-		assert_eq!(pacer.pace(ms(50), start), start + Duration::from_millis(50));
+		assert_eq!(
+			pacer.pace(ms(50), start),
+			start.saturating_add(Duration::from_millis(50))
+		);
 	}
 
 	/// Regression: the lead comparison must not construct `now + lead`, which
-	/// panics on a large but valid `Duration` (`--max-age` is unbounded).
+	/// panics on a large but valid `Duration` (`--delay` is unbounded).
 	#[test]
 	fn huge_lead_does_not_overflow() {
-		let start = Instant::now();
+		let start = kio::clock::now();
 		let mut pacer = Pacer::default().with_lead(Duration::MAX);
 		assert_eq!(pacer.pace(ms(0), start), start);
-		assert_eq!(pacer.pace(ms(40), start), start + Duration::from_millis(40));
+		assert_eq!(
+			pacer.pace(ms(40), start),
+			start.saturating_add(Duration::from_millis(40))
+		);
 	}
 
 	/// A producer that delivers a constant distance behind the media clock (the TS
@@ -277,18 +298,18 @@ mod tests {
 	/// arrival cadence rather than the media one.
 	#[test]
 	fn absorbs_a_standing_delivery_lag() {
-		let start = Instant::now();
+		let start = kio::clock::now();
 		let mut pacer = Pacer::default().with_lead(Duration::from_millis(500));
 		assert_eq!(pacer.pace(ms(0), start), start, "the first frame anchors at now");
 
 		// Steady state: the producer is 40ms behind, so this frame is already due.
-		let now = start + Duration::from_millis(80);
+		let now = start.saturating_add(Duration::from_millis(80));
 		assert_eq!(pacer.pace(ms(40), now), now, "a late frame still goes out at once");
 
 		// The anchor absorbed those 40ms, so the next frame has room to be paced.
 		assert_eq!(
 			pacer.pace(ms(80), now),
-			now + Duration::from_millis(40),
+			now.saturating_add(Duration::from_millis(40)),
 			"the discovered lag becomes the sink's margin"
 		);
 	}
@@ -297,16 +318,16 @@ mod tests {
 	/// rather than growing with every outlier.
 	#[test]
 	fn absorbed_lag_is_capped_by_the_lead() {
-		let start = Instant::now();
+		let start = kio::clock::now();
 		let mut pacer = Pacer::default().with_lead(Duration::from_millis(50));
 		assert_eq!(pacer.pace(ms(0), start), start);
 
 		// 200ms behind, but only 50ms of that may be taken.
-		let now = start + Duration::from_millis(240);
-		assert_eq!(pacer.pace(ms(40), now), start + Duration::from_millis(90));
+		let now = start.saturating_add(Duration::from_millis(240));
+		assert_eq!(pacer.pace(ms(40), now), start.saturating_add(Duration::from_millis(90)));
 		assert_eq!(
 			pacer.pace(ms(80), now),
-			start + Duration::from_millis(130),
+			start.saturating_add(Duration::from_millis(130)),
 			"the anchor moved by the cap, not by the shortfall"
 		);
 	}
@@ -314,26 +335,26 @@ mod tests {
 	/// Zero lead (SRT, whose receiver owns the jitter buffer) absorbs nothing.
 	#[test]
 	fn zero_lead_absorbs_nothing() {
-		let start = Instant::now();
+		let start = kio::clock::now();
 		let mut pacer = Pacer::default();
 		assert_eq!(pacer.pace(ms(0), start), start);
 
-		let now = start + Duration::from_millis(80);
-		assert_eq!(pacer.pace(ms(40), now), start + Duration::from_millis(40));
-		assert_eq!(pacer.pace(ms(80), now), start + Duration::from_millis(80));
+		let now = start.saturating_add(Duration::from_millis(80));
+		assert_eq!(pacer.pace(ms(40), now), start.saturating_add(Duration::from_millis(40)));
+		assert_eq!(pacer.pace(ms(80), now), start.saturating_add(Duration::from_millis(80)));
 	}
 
 	#[test]
 	fn hurry_makes_the_frame_the_live_edge() {
-		let start = Instant::now();
+		let start = kio::clock::now();
 		let mut pacer = Pacer::default().with_lead(Duration::from_millis(500));
 		assert_eq!(pacer.pace(ms(0), start), start);
 
 		// A caller's stricter lag detection can force the re-anchor `pace` alone
 		// would not apply: the frame goes out at `now` and becomes the new base.
-		let now = start + Duration::from_millis(100);
+		let now = start.saturating_add(Duration::from_millis(100));
 		assert_eq!(pacer.hurry(ms(800), now), now);
-		assert_eq!(pacer.pace(ms(840), now), now + Duration::from_millis(40));
+		assert_eq!(pacer.pace(ms(840), now), now.saturating_add(Duration::from_millis(40)));
 	}
 
 	/// The delay shifts the schedule without entering the anchor, so the frame
@@ -341,17 +362,26 @@ mod tests {
 	/// onto a re-anchor the delay itself provoked.
 	#[test]
 	fn the_delay_is_outside_the_lead_comparison() {
-		let start = Instant::now();
+		let start = kio::clock::now();
 		let mut pacer = Pacer::default().with_delay(Duration::from_millis(100));
 
-		assert_eq!(pacer.pace(ms(0), start), start + Duration::from_millis(100));
+		assert_eq!(
+			pacer.pace(ms(0), start),
+			start.saturating_add(Duration::from_millis(100))
+		);
 		// 40ms of media arriving 40ms later: on the anchor, so it must not re-anchor.
-		let now = start + Duration::from_millis(40);
-		assert_eq!(pacer.pace(ms(40), now), start + Duration::from_millis(140));
+		let now = start.saturating_add(Duration::from_millis(40));
+		assert_eq!(
+			pacer.pace(ms(40), now),
+			start.saturating_add(Duration::from_millis(140))
+		);
 		// And another 40ms on, still on the original anchor rather than a re-anchor
 		// the delay provoked.
-		let now = start + Duration::from_millis(80);
-		assert_eq!(pacer.pace(ms(80), now), start + Duration::from_millis(180));
+		let now = start.saturating_add(Duration::from_millis(80));
+		assert_eq!(
+			pacer.pace(ms(80), now),
+			start.saturating_add(Duration::from_millis(180))
+		);
 	}
 
 	/// The headline player defect: a first frame that arrives late pins the delay
@@ -359,23 +389,26 @@ mod tests {
 	/// playback back toward live rather than leaving it there for the session.
 	#[test]
 	fn an_earlier_arrival_re_anchors_and_keeps_the_delay() {
-		let start = Instant::now();
+		let start = kio::clock::now();
 		let mut pacer = Pacer::default().with_delay(Duration::from_millis(100));
 
 		// The first frame was produced 500ms ago; nothing here knows that yet.
-		assert_eq!(pacer.pace(ms(0), start), start + Duration::from_millis(100));
+		assert_eq!(
+			pacer.pace(ms(0), start),
+			start.saturating_add(Duration::from_millis(100))
+		);
 
 		// 40ms of media later, but the next frame took only 20ms to arrive, so the
 		// anchor is 480ms behind live. Re-anchor onto it, delay intact.
-		let now = start + Duration::from_millis(20);
-		assert_eq!(pacer.pace(ms(40), now), now + Duration::from_millis(100));
+		let now = start.saturating_add(Duration::from_millis(20));
+		assert_eq!(pacer.pace(ms(40), now), now.saturating_add(Duration::from_millis(100)));
 
 		// A frame that merely arrives late keeps its media instant instead: the
 		// delay is exactly the room it has to be late in.
-		let late = now + Duration::from_millis(70);
+		let late = now.saturating_add(Duration::from_millis(70));
 		assert_eq!(
 			pacer.pace(ms(80), late),
-			now + Duration::from_millis(140),
+			now.saturating_add(Duration::from_millis(140)),
 			"a late arrival must not re-anchor"
 		);
 	}
@@ -384,12 +417,18 @@ mod tests {
 	/// present at it: the offset playback holds behind the edge has to survive.
 	#[test]
 	fn hurry_keeps_the_delay() {
-		let start = Instant::now();
+		let start = kio::clock::now();
 		let mut pacer = Pacer::default().with_delay(Duration::from_millis(100));
-		assert_eq!(pacer.hurry(ms(800), start), start + Duration::from_millis(100));
+		assert_eq!(
+			pacer.hurry(ms(800), start),
+			start.saturating_add(Duration::from_millis(100))
+		);
 
-		let now = start + Duration::from_millis(40);
-		assert_eq!(pacer.pace(ms(840), now), start + Duration::from_millis(140));
+		let now = start.saturating_add(Duration::from_millis(40));
+		assert_eq!(
+			pacer.pace(ms(840), now),
+			start.saturating_add(Duration::from_millis(140))
+		);
 	}
 
 	/// A player queues frames on arrival and asks again when it presents them, by
@@ -397,33 +436,48 @@ mod tests {
 	/// second arrival in.
 	#[test]
 	fn due_reads_the_anchor_without_moving_it() {
-		let start = Instant::now();
+		let start = kio::clock::now();
 		let mut pacer = Pacer::default().with_delay(Duration::from_millis(100));
 		assert_eq!(pacer.due(ms(0)), None, "no anchor until the first frame");
 
 		pacer.pace(ms(0), start);
-		assert_eq!(pacer.due(ms(40)), Some(start + Duration::from_millis(140)));
-		assert_eq!(pacer.due(ms(40)), Some(start + Duration::from_millis(140)));
+		assert_eq!(
+			pacer.due(ms(40)),
+			Some(start.saturating_add(Duration::from_millis(140)))
+		);
+		assert_eq!(
+			pacer.due(ms(40)),
+			Some(start.saturating_add(Duration::from_millis(140)))
+		);
 
 		// Another track re-anchors, and the queued frame is due earlier for it.
-		let now = start + Duration::from_millis(10);
+		let now = start.saturating_add(Duration::from_millis(10));
 		pacer.hurry(ms(20), now);
-		assert_eq!(pacer.due(ms(40)), Some(now + Duration::from_millis(120)));
+		assert_eq!(pacer.due(ms(40)), Some(now.saturating_add(Duration::from_millis(120))));
 	}
 
 	#[test]
 	fn lead_schedules_bursts_into_the_future() {
-		let start = Instant::now();
+		let start = kio::clock::now();
 		let mut pacer = Pacer::default().with_lead(Duration::from_millis(500));
 		assert_eq!(pacer.pace(ms(0), start), start);
 
 		// An arrival burst within the lead window is spaced, not re-anchored.
-		assert_eq!(pacer.pace(ms(40), start), start + Duration::from_millis(40));
-		assert_eq!(pacer.pace(ms(500), start), start + Duration::from_millis(500));
+		assert_eq!(
+			pacer.pace(ms(40), start),
+			start.saturating_add(Duration::from_millis(40))
+		);
+		assert_eq!(
+			pacer.pace(ms(500), start),
+			start.saturating_add(Duration::from_millis(500))
+		);
 
 		// One step beyond the lead is a discontinuity: re-anchor to now.
 		assert_eq!(pacer.pace(ms(1_200), start), start);
 		// And later frames pace off the new anchor.
-		assert_eq!(pacer.pace(ms(1_240), start), start + Duration::from_millis(40));
+		assert_eq!(
+			pacer.pace(ms(1_240), start),
+			start.saturating_add(Duration::from_millis(40))
+		);
 	}
 }

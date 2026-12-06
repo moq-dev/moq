@@ -6,11 +6,40 @@ use std::{
 
 use url::Url;
 
-use crate::{Error, Id, moq_protocol_error};
+use crate::{Error, Id, moq_protocol_error, moq_retry};
 
 /// A callback receiving a positive handle/value, zero on clean completion, or a negative error.
-#[allow(non_camel_case_types)]
+///
+/// Runs on libmoq's runtime thread. The callback and `user_data` must be safe to use on that thread.
+#[expect(non_camel_case_types, reason = "C ABI type names match moq.h")]
 pub type moq_status_callback = Option<extern "C" fn(user_data: *mut c_void, code: i32)>;
+
+/// A callback receiving each session lifecycle change; the `MOQ_CONNECTION_PHASE_CLOSED` one is terminal.
+///
+/// Runs on libmoq's runtime thread. The callback and `user_data` must be safe to use on that thread.
+#[expect(non_camel_case_types, reason = "C ABI type names match moq.h")]
+pub type moq_state_callback = Option<extern "C" fn(user_data: *mut c_void, state: *const crate::moq_connection_state)>;
+
+/// Callback for [crate::moq_origin_follow]: each [crate::moq_follow_event] and its code.
+///
+/// `code` is the broadcast handle for `MOQ_FOLLOW_EVENT_ONLINE`, `0` for
+/// `MOQ_FOLLOW_EVENT_OFFLINE`, and the terminal status for `MOQ_FOLLOW_EVENT_END`: `0`, or a
+/// negative error whose reason [crate::moq_error] reports inside the callback.
+///
+/// Runs on libmoq's runtime thread. The callback and `user_data` must be safe to use on that thread.
+#[expect(non_camel_case_types, reason = "C ABI type names match moq.h")]
+pub type moq_follow_callback = Option<extern "C" fn(user_data: *mut c_void, event: crate::moq_follow_event, code: i32)>;
+
+/// Callback for [crate::moq_consume_meta]: each frame's header or gap, then the terminal status.
+///
+/// Each arrives with `read` pointing at its [crate::moq_meta_read], valid only during the call,
+/// and `code` `0`. The terminal call passes a NULL `read` and `0` (closed cleanly) or a negative
+/// error whose reason [crate::moq_error] reports inside the callback.
+///
+/// Runs on libmoq's runtime thread. The callback and `user_data` must be safe to use on that thread.
+#[expect(non_camel_case_types, reason = "C ABI type names match moq.h")]
+pub type moq_meta_callback =
+	Option<extern "C" fn(user_data: *mut c_void, read: *const crate::moq_meta_read, code: i32)>;
 
 pub static RUNTIME: LazyLock<tokio::runtime::Handle> = LazyLock::new(|| {
 	let runtime = tokio::runtime::Builder::new_current_thread()
@@ -51,6 +80,171 @@ pub fn enter<C: ReturnCode, F: FnOnce() -> C>(f: F) -> i32 {
 	}
 }
 
+/// Run a background operation before its terminal callback and resource cleanup.
+pub async fn run<T>(future: impl std::future::Future<Output = Result<T, Error>>) -> Result<T, Error> {
+	moq_tokio::panic::isolate(future).await.unwrap_or(Err(Error::Panic))
+}
+
+/// Completion of an owned background task, shared by the object's host operations.
+#[derive(Clone, Default)]
+pub struct Background {
+	result: Option<kio::Consumer<Option<Result<(), Error>>>>,
+}
+
+impl Background {
+	/// Spawn an owned operation and retain its completion.
+	pub fn new(future: impl std::future::Future<Output = Result<(), Error>> + Send + 'static) -> Self {
+		let result = kio::Producer::new(None);
+		let receiver = result.consume();
+		RUNTIME.spawn(async move {
+			let completed = run(future).await;
+			*result
+				.write()
+				.unwrap_or_else(|_| unreachable!("only the background task closes its completion")) = Some(completed);
+		});
+		Self { result: Some(receiver) }
+	}
+
+	/// Own a model driver until its completion has been reported.
+	pub fn driver(mut driver: impl moq_net::clock::Driver + Send + 'static) -> Self {
+		let result = kio::Producer::new(None);
+		let receiver = result.consume();
+		RUNTIME.spawn(async move {
+			// Keep the driver outside the unwind, so its channels close after panic publication.
+			let completed = run(async {
+				match moq_net::clock::run(Borrowed(&mut driver)).await {
+					moq_net::Error::Closed => Ok(()),
+					error => Err(error.into()),
+				}
+			})
+			.await;
+			if matches!(&completed, Err(Error::Panic)) {
+				*result
+					.write()
+					.unwrap_or_else(|_| unreachable!("only the task closes its completion")) = Some(completed.clone());
+			}
+			let completed = run(async move {
+				drop(driver);
+				completed
+			})
+			.await;
+			*result
+				.write()
+				.unwrap_or_else(|_| unreachable!("only the background task closes its completion")) = Some(completed);
+		});
+		Self { result: Some(receiver) }
+	}
+
+	/// Read the operation's completion, arming `waiter` while it runs. Every reader goes through
+	/// here, so a synchronous check and an awaited one agree on each state.
+	fn completion(&self, waiter: &kio::Waiter) -> Completion {
+		let Some(result) = &self.result else {
+			return Completion::Detached;
+		};
+		let completed = result.poll(waiter, |state| match &**state {
+			Some(result) => std::task::Poll::Ready(result.clone()),
+			None => std::task::Poll::Pending,
+		});
+		match completed {
+			std::task::Poll::Pending => Completion::Running,
+			std::task::Poll::Ready(Ok(result)) => Completion::Done(result),
+			std::task::Poll::Ready(Err(_)) => Completion::Dropped,
+		}
+	}
+
+	/// Return a completed background failure, if any.
+	pub fn check(&self) -> Result<(), Error> {
+		self.completion(&kio::Waiter::noop()).result().unwrap_or(Ok(()))
+	}
+
+	/// The background operation's result, once it finishes.
+	#[kio::wrapper]
+	pub fn poll_finished(&self, waiter: &kio::Waiter) -> std::task::Poll<Result<(), Error>> {
+		match self.completion(waiter).result() {
+			Some(result) => std::task::Poll::Ready(result),
+			None => std::task::Poll::Pending,
+		}
+	}
+
+	/// Fail an operation when its owned background task fails.
+	pub async fn watch<T>(&self, future: impl std::future::Future<Output = Result<T, Error>>) -> Result<T, Error> {
+		self.check()?;
+		if self.result.is_none() {
+			return future.await;
+		}
+		tokio::pin!(future);
+		let result = tokio::select! {
+			biased;
+			result = self.finished() => { result?; future.await }
+			result = &mut future => result,
+		};
+		self.check()?;
+		result
+	}
+}
+
+/// Where an owned operation stands, as its handle's calls report it.
+enum Completion {
+	/// The handle owns no operation, so nothing can fail it.
+	Detached,
+	Running,
+	Done(Result<(), Error>),
+	/// Released without a result, which only the runtime's teardown does.
+	Dropped,
+}
+
+impl Completion {
+	/// What the handle's calls report, or `None` while the operation runs.
+	fn result(self) -> Option<Result<(), Error>> {
+		match self {
+			Self::Detached => Some(Ok(())),
+			Self::Running => None,
+			Self::Done(result) => Some(result),
+			Self::Dropped => Some(Err(moq_net::Error::Stream(moq_net::StreamError::Cancel).into())),
+		}
+	}
+}
+
+#[cfg(test)]
+pub(crate) fn panicking_origin() -> (moq_net::origin::Producer, Background, kio::Producer<bool>) {
+	struct Driver {
+		inner: moq_net::origin::Driver,
+		failed: kio::Consumer<bool>,
+	}
+	impl moq_net::clock::Driver for Driver {
+		fn poll(
+			&mut self,
+			now: moq_net::clock::Instant,
+			waiter: &kio::Waiter,
+		) -> Result<Option<moq_net::clock::Instant>, moq_net::Error> {
+			let _ = self.failed.poll(waiter, |state| {
+				assert!(!**state, "injected origin driver panic");
+				std::task::Poll::<()>::Pending
+			});
+			self.inner.poll(now, waiter)
+		}
+	}
+	let (origin, inner) = moq_net::origin::Producer::new(Default::default());
+	let failed = kio::Producer::new(false);
+	let driver = Background::driver(Driver {
+		inner,
+		failed: failed.consume(),
+	});
+	(origin, driver, failed)
+}
+
+struct Borrowed<'a, D>(&'a mut D);
+
+impl<D: moq_net::clock::Driver> moq_net::clock::Driver for Borrowed<'_, D> {
+	fn poll(
+		&mut self,
+		now: moq_net::clock::Instant,
+		waiter: &kio::Waiter,
+	) -> Result<Option<moq_net::clock::Instant>, moq_net::Error> {
+		self.0.poll(now, waiter)
+	}
+}
+
 /// Wrapper for C callback functions with user data.
 ///
 /// Stores a function pointer and user data pointer to call C callbacks
@@ -67,6 +261,7 @@ impl OnStatus {
 	/// # Safety
 	/// - The caller must ensure user_data remains valid for the callback's lifetime.
 	/// - The callback function pointer must be valid if provided.
+	/// - The callback and `user_data` must be safe to use on libmoq's runtime thread.
 	pub unsafe fn new(user_data: *mut c_void, on_status: moq_status_callback) -> Result<Self, Error> {
 		Ok(Self {
 			user_data,
@@ -85,7 +280,134 @@ impl OnStatus {
 	}
 }
 
+// SAFETY: The constructor requires the callback and user_data to remain valid and
+// safe to use on libmoq's runtime thread for the callback's lifetime.
 unsafe impl Send for OnStatus {}
+
+/// A [moq_state_callback] and its user data.
+#[derive(Clone, Copy)]
+pub struct OnState {
+	user_data: *mut c_void,
+	on_state: extern "C" fn(user_data: *mut c_void, state: *const crate::moq_connection_state),
+}
+
+impl OnState {
+	/// Wrap a C state callback.
+	///
+	/// # Safety
+	/// - The caller must keep `user_data` valid until the terminal callback.
+	/// - The callback and `user_data` must be safe to use on libmoq's runtime thread.
+	pub unsafe fn new(user_data: *mut c_void, on_state: moq_state_callback) -> Result<Self, Error> {
+		Ok(Self {
+			user_data,
+			on_state: on_state.ok_or(Error::InvalidPointer)?,
+		})
+	}
+
+	/// Deliver one snapshot, recording its failure first so the callback can read `moq_error()`.
+	pub fn call(&self, state: &crate::session::Lifecycle) {
+		if let Some(failure) = state.failure() {
+			record(failure);
+		}
+		let state = state.to_c();
+		(self.on_state)(self.user_data, &state);
+	}
+}
+
+// SAFETY: The constructor requires the callback and user_data to remain valid and
+// safe to use on libmoq's runtime thread until the terminal callback.
+unsafe impl Send for OnState {}
+
+/// A [moq_follow_callback] and its user data.
+#[derive(Clone, Copy)]
+pub struct OnFollow {
+	user_data: *mut c_void,
+	on_follow: extern "C" fn(user_data: *mut c_void, event: crate::moq_follow_event, code: i32),
+}
+
+impl OnFollow {
+	/// Wrap a C follow callback.
+	///
+	/// # Safety
+	/// - The caller must keep `user_data` valid until the `MOQ_FOLLOW_EVENT_END` callback.
+	/// - The callback and `user_data` must be safe to use on libmoq's runtime thread.
+	pub unsafe fn new(user_data: *mut c_void, on_follow: moq_follow_callback) -> Result<Self, Error> {
+		Ok(Self {
+			user_data,
+			on_follow: on_follow.ok_or(Error::InvalidPointer)?,
+		})
+	}
+
+	/// Deliver a broadcast handle for an identity now serving the path.
+	pub fn online(&self, broadcast: crate::Id) {
+		(self.on_follow)(
+			self.user_data,
+			crate::moq_follow_event::MOQ_FOLLOW_EVENT_ONLINE,
+			i32::from(broadcast),
+		);
+	}
+
+	/// Report that the path went offline.
+	pub fn offline(&self) {
+		(self.on_follow)(self.user_data, crate::moq_follow_event::MOQ_FOLLOW_EVENT_OFFLINE, 0);
+	}
+}
+
+/// A [moq_meta_callback] and its user data.
+#[derive(Clone, Copy)]
+pub struct OnMeta {
+	user_data: *mut c_void,
+	on_read: extern "C" fn(user_data: *mut c_void, read: *const crate::moq_meta_read, code: i32),
+}
+
+impl OnMeta {
+	/// Wrap a C metadata callback.
+	///
+	/// # Safety
+	/// - The caller must keep `user_data` valid until the terminal callback.
+	/// - The callback and `user_data` must be safe to use on libmoq's runtime thread.
+	pub unsafe fn new(user_data: *mut c_void, on_read: moq_meta_callback) -> Result<Self, Error> {
+		Ok(Self {
+			user_data,
+			on_read: on_read.ok_or(Error::InvalidPointer)?,
+		})
+	}
+
+	/// Deliver one header or gap, borrowed for the call.
+	pub fn read(&self, read: &crate::moq_meta_read) {
+		(self.on_read)(self.user_data, read, 0);
+	}
+}
+
+impl crate::task::Terminal for OnMeta {
+	/// Deliver the terminal status, recording its failure first so the callback can read
+	/// `moq_error()`.
+	fn terminal(&self, res: Result<(), Error>) {
+		record_error(&res);
+		(self.on_read)(self.user_data, std::ptr::null(), res.code());
+	}
+}
+
+// SAFETY: The constructor requires the callback and user_data to remain valid and
+// safe to use on libmoq's runtime thread until the terminal callback.
+unsafe impl Send for OnMeta {}
+
+impl crate::task::Terminal for OnFollow {
+	/// Deliver the terminal status, recording its failure first so the callback can read
+	/// `moq_error()`.
+	fn terminal(&self, res: Result<(), Error>) {
+		record_error(&res);
+		(self.on_follow)(
+			self.user_data,
+			crate::moq_follow_event::MOQ_FOLLOW_EVENT_END,
+			res.code(),
+		);
+	}
+}
+
+// SAFETY: The constructor requires the callback and user_data to remain valid and
+// safe to use on libmoq's runtime thread until the terminal callback.
+unsafe impl Send for OnFollow {}
 
 /// Types that can be converted to C-compatible return codes.
 pub trait ReturnCode {
@@ -179,6 +501,7 @@ impl ReturnCode for Id {
 struct LastError {
 	message: CString,
 	protocol: Option<moq_protocol_error>,
+	retry: moq_retry,
 }
 
 thread_local! {
@@ -194,17 +517,21 @@ thread_local! {
 /// Called at the FFI boundary (sync return and callback dispatch) right before
 /// the numeric code is produced, so the conversion in `code()` stays pure.
 fn record_error<C: ReturnCode>(ret: &C) {
-	let Some(err) = ret.error() else { return };
-	// CString::new fails only on an interior NUL, which our messages never
-	// contain; skip storing rather than truncating if it ever happens.
-	if let Ok(msg) = CString::new(err.to_string()) {
-		LAST_ERROR.with(|cell| {
-			*cell.borrow_mut() = Some(LastError {
-				message: msg,
-				protocol: err.protocol(),
-			});
-		});
+	if let Some(err) = ret.error() {
+		record(err);
 	}
+}
+
+fn record(err: &Error) {
+	// A message can quote peer input holding a NUL; escape it so the record always lands.
+	let message = CString::new(err.to_string().replace('\0', "\\0")).expect("NULs escaped");
+	LAST_ERROR.with(|cell| {
+		*cell.borrow_mut() = Some(LastError {
+			message,
+			protocol: err.protocol(),
+			retry: err.retry(),
+		});
+	});
 }
 
 /// Pointer to this thread's last error message, or null if none was recorded.
@@ -229,6 +556,11 @@ pub fn last_protocol(out: &mut moq_protocol_error) -> bool {
 		}
 		None => false,
 	})
+}
+
+/// This thread's last error's retry verdict, or None if no error was recorded.
+pub fn last_retry() -> Option<moq_retry> {
+	LAST_ERROR.with(|cell| cell.borrow().as_ref().map(|err| err.retry))
 }
 
 /// Parse an i32 handle into an Id.
@@ -301,13 +633,13 @@ pub unsafe fn parse_strings(items: *const crate::moq_string, count: usize) -> Re
 		.collect()
 }
 
-/// Parse a raw pointer and size into a byte slice.
+/// Parse a raw pointer and element count into a slice.
 ///
 /// Returns an empty slice if both pointer and size are zero.
 ///
 /// # Safety
 /// The caller must ensure that data is valid for 'a.
-pub unsafe fn parse_slice<'a>(data: *const u8, size: usize) -> Result<&'a [u8], Error> {
+pub unsafe fn parse_slice<'a, T>(data: *const T, size: usize) -> Result<&'a [T], Error> {
 	if data.is_null() {
 		if size == 0 {
 			return Ok(&[]);
@@ -318,4 +650,121 @@ pub unsafe fn parse_slice<'a>(data: *const u8, size: usize) -> Result<&'a [u8], 
 
 	let data = unsafe { std::slice::from_raw_parts(data, size) };
 	Ok(data)
+}
+
+/// Parse a required timestamp, refusing NULL with [Error::InvalidPointer].
+///
+/// # Safety
+/// `timestamp` must be NULL or a valid pointer to a [crate::moq_timestamp].
+pub unsafe fn parse_timestamp(timestamp: *const crate::moq_timestamp) -> Result<moq_net::Timestamp, Error> {
+	let timestamp = *unsafe { timestamp.as_ref() }.ok_or(Error::InvalidPointer)?;
+	Ok(timestamp.try_into()?)
+}
+
+#[cfg(test)]
+mod tests {
+
+	#[tokio::test]
+	async fn a_driver_teardown_panic_reaches_its_owner() {
+		struct Driver;
+		impl moq_net::clock::Driver for Driver {
+			fn poll(
+				&mut self,
+				_: moq_net::clock::Instant,
+				_: &kio::Waiter,
+			) -> Result<Option<moq_net::clock::Instant>, moq_net::Error> {
+				Err(moq_net::Error::Closed)
+			}
+		}
+		impl Drop for Driver {
+			fn drop(&mut self) {
+				panic!("injected driver teardown panic");
+			}
+		}
+		let driver = crate::ffi::Background::driver(Driver);
+		assert!(matches!(driver.finished().await, Err(Error::Panic)));
+	}
+	use super::*;
+
+	#[tokio::test]
+	async fn an_owned_driver_panic_wins_over_its_dropped_channels() {
+		let driver = Background::new(async { panic!("injected origin driver panic") });
+		assert!(matches!(
+			driver.watch(std::future::pending::<Result<(), Error>>()).await,
+			Err(Error::Panic)
+		));
+		assert!(matches!(
+			driver
+				.watch(async { Err::<(), _>(moq_net::Error::Stream(moq_net::StreamError::Cancel).into()) })
+				.await,
+			Err(Error::Panic)
+		));
+	}
+
+	/// A background dropped before it reported reads as cancelled to a check and an await alike.
+	#[tokio::test]
+	async fn a_dropped_background_reads_cancelled_everywhere() {
+		let result = kio::Producer::new(None);
+		let background = Background {
+			result: Some(result.consume()),
+		};
+		drop(result);
+		let checked = background.check();
+		let finished = background.finished().await;
+		assert!(
+			matches!(
+				checked,
+				Err(Error::Moq(moq_net::Error::Stream(moq_net::StreamError::Cancel)))
+			) && matches!(
+				finished,
+				Err(Error::Moq(moq_net::Error::Stream(moq_net::StreamError::Cancel)))
+			),
+			"{checked:?} {finished:?}"
+		);
+	}
+
+	struct PanickingDriver {
+		dropped: Option<tokio::sync::oneshot::Sender<()>>,
+		observed: std::sync::mpsc::Receiver<()>,
+	}
+
+	impl moq_net::clock::Driver for PanickingDriver {
+		fn poll(
+			&mut self,
+			_: moq_net::clock::Instant,
+			_: &kio::Waiter,
+		) -> Result<Option<moq_net::clock::Instant>, moq_net::Error> {
+			panic!("injected driver poll panic");
+		}
+	}
+
+	impl Drop for PanickingDriver {
+		fn drop(&mut self) {
+			let _ = self.dropped.take().unwrap().send(());
+			// Hold teardown until the foreign host has classified the dropped channel.
+			let _ = self.observed.recv();
+		}
+	}
+
+	#[tokio::test]
+	async fn a_driver_panic_is_recorded_before_teardown_wakes_the_host() {
+		let (dropped, closed) = tokio::sync::oneshot::channel();
+		let (observed, ack) = std::sync::mpsc::channel();
+		let driver = Background::driver(PanickingDriver {
+			dropped: Some(dropped),
+			observed: ack,
+		});
+		let result = driver
+			.watch(async {
+				let _ = closed.await;
+				Err::<(), _>(moq_net::Error::Stream(moq_net::StreamError::Cancel).into())
+			})
+			.await;
+		let _ = observed.send(());
+		assert!(matches!(driver.finished().await, Err(Error::Panic)));
+		assert!(
+			matches!(result, Err(Error::Panic)),
+			"host saw teardown before panic: {result:?}"
+		);
+	}
 }

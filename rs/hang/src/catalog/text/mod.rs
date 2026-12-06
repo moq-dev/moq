@@ -28,11 +28,17 @@ pub struct Text {
 	/// A map of track name to rendition configuration.
 	/// This is not an array so it will work with JSON Merge Patch.
 	/// We use a BTreeMap so keys are sorted alphabetically for *some* deterministic behavior.
+	#[serde(
+		deserialize_with = "crate::catalog::deserialize_entries",
+		serialize_with = "crate::catalog::serialize_entries"
+	)]
 	pub renditions: BTreeMap<String, TextConfig>,
 }
 
-impl crate::catalog::Section for Text {
-	const MAP: &'static str = "renditions";
+impl crate::catalog::Entry for TextConfig {
+	fn version(&self, id: &str) -> Option<u64> {
+		crate::catalog::renamed_version(self, id)
+	}
 }
 
 impl Text {
@@ -77,7 +83,19 @@ pub struct TextConfig {
 	/// broadcast that served this catalog (e.g. `../source`). If unset, the track lives in the same
 	/// broadcast as the catalog.
 	#[serde(default)]
-	pub broadcast: Option<moq_net::path::RelativeOwned>,
+	#[serde_as(as = "crate::catalog::NotNull")]
+	pub broadcast: Option<moq_net::path::Relative>,
+
+	/// The track's name in its broadcast, when it differs from this entry's ID: its key in the
+	/// catalog. Absent means the ID is the track name, as in every catalog before this field.
+	///
+	/// Set it only when the ID can't be the name, such as two renditions of same-named tracks
+	/// from different broadcasts. Readers resolve the name with
+	/// [`Reference::track`](crate::catalog::Reference::track); one that predates the
+	/// field subscribes to the ID instead.
+	#[serde(default)]
+	#[serde_as(as = "crate::catalog::NotNull")]
+	pub track: Option<String>,
 
 	/// The serialization format of each cue payload.
 	#[serde_as(as = "DisplayFromStr")]
@@ -89,10 +107,14 @@ pub struct TextConfig {
 	pub role: TextRole,
 
 	/// The BCP-47 language tag of the track (e.g. `en`, `es-419`), if known.
+	#[serde_as(as = "crate::catalog::NotNull")]
+	#[serde(default)]
 	pub lang: Option<String>,
 
 	/// A human-readable label for a track picker, when `lang` alone is ambiguous (e.g. distinguishing
 	/// "English" from "English (SDH)").
+	#[serde_as(as = "crate::catalog::NotNull")]
+	#[serde(default)]
 	pub label: Option<String>,
 
 	/// Container format for frame encoding. Defaults to "legacy" (a microsecond timestamp prefix
@@ -100,23 +122,33 @@ pub struct TextConfig {
 	#[serde(default)]
 	pub container: Container,
 
-	/// The maximum delay, in milliseconds, before the publisher flushes the next cue. A consumer's
-	/// jitter buffer should be at least this large. Absent means each cue is flushed immediately.
-	///
-	/// Serialized as an integer number of milliseconds, rounded up.
+	/// The largest media span the publisher hands to the transport behind a cue's timestamp, with
+	/// the same meaning and whole-millisecond encoding as
+	/// [`VideoConfig::jitter`](crate::catalog::VideoConfig::jitter). A cue written in timestamp
+	/// order adds nothing.
 	#[serde_as(as = "MillisCeil")]
-	#[serde(default)]
+	#[serde(default, skip_serializing_if = "crate::catalog::millis::absent")]
 	pub jitter: Option<std::time::Duration>,
 
-	/// How far this rendition's frames reach the transport behind the broadcast's earliest
-	/// rendition, measured at the publisher from each rendition's minimum flush lateness.
-	/// Absent on the earliest rendition and on any rendition the publisher did not measure.
+	/// How far this rendition's frames reach the transport behind the broadcast's other
+	/// renditions: a constant offset, either supplied by the publisher or measured as the least
+	/// its frames trailed the others' over a window of a second of media, keeping the largest
+	/// window. Lateness only some frames have, such as B-frame reorder, is left out, since a
+	/// consumer measures it. Absent on a rendition that trails nothing, and on any rendition the
+	/// publisher neither supplied nor measured.
+	///
+	/// A consumer adds a frame duration on top, so a publisher that knows its frames trail by no
+	/// more than their own duration, such as an encoder configured not to reorder or queue, states
+	/// `Some(Duration::ZERO)`. It is never measured, and is omitted on the
+	/// wire like an absent value, which means the same to a consumer. `None` leaves it to
+	/// measurement.
 	///
 	/// A consumer holds `delay + jitter` for this rendition and MUST NOT subtract one rendition's
-	/// `delay` from another's: each is a lifetime maximum, so two need not share an origin. It only
-	/// ever grows over the life of a stream, and is serialized like [`jitter`](Self::jitter).
+	/// `delay` from another's: each is taken against whichever rendition was ahead, so two need not
+	/// share an origin. It only ever grows over the life of a stream, and is serialized like
+	/// [`jitter`](Self::jitter).
 	#[serde_as(as = "MillisCeil")]
-	#[serde(default)]
+	#[serde(default, skip_serializing_if = "crate::catalog::millis::absent")]
 	pub delay: Option<std::time::Duration>,
 }
 
@@ -130,6 +162,7 @@ impl TextConfig {
 	pub fn new(format: TextFormat) -> Self {
 		Self {
 			broadcast: None,
+			track: None,
 			format,
 			role: TextRole::default(),
 			lang: None,
@@ -138,6 +171,15 @@ impl TextConfig {
 			jitter: None,
 			delay: None,
 		}
+	}
+
+	/// Whether both configs use the same cue format and container.
+	///
+	/// A publisher that changes either field needs a new track name so subscribers can still parse
+	/// retained cues using the original configuration. See the draft's
+	/// [Track Identity](https://github.com/moq-dev/moq/blob/main/drafts/draft-lcurley-moq-hang.md#identity).
+	pub fn same_identity(&self, other: &Self) -> bool {
+		self.format == other.format && self.container == other.container
 	}
 }
 

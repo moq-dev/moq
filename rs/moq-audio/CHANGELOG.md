@@ -7,6 +7,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `decode::Consumer::from_binding` subscribes to a rendition through a `moq_mux::Binding`, which follows a cold on-demand claim onto the job it started.
+- `aec::Processor::reset` restores the state `new` built: it no longer hands the echo canceller a zero delay hint when no delay was ever set.
+- [**breaking**] `Layout::Discrete` holds a `NonZeroU32`, so a zero-channel layout can't be built.
+- [**breaking**] `Frame::new` takes `(timestamp, data)`, in field order.
+- [**breaking**] `decode::Read::Gap::duration` is a `std::time::Duration`.
+- `decode::Consumer::set_max_delay` leaves a history subscription (`Start::Oldest` with no `Delay::max`) unchanged, as `moq_video` does: it reads every group in order, so there is no budget to skip at.
+- `decode::Consumer` conceals lost SILK and hybrid Opus packets (speech, the
+  `Voice` encoder kind, low bitrates) as it already did CELT ones, instead of
+  reading the loss as a `Read::Gap`. Opus now encodes and decodes through
+  `kodecs-opus`, our fork of `unsafe-libopus` 0.2.0, whose SILK concealment
+  saturated to full scale. The same fix stops every SILK or hybrid DTX packet,
+  such as one forwarded from WebRTC with DTX on, from decoding to full-scale
+  noise.
+- `encode::publish_capture` keeps captured audio on the host clock its video is
+  stamped on: it resamples by up to 2000 ppm to follow each buffer's capture
+  time, where the PTS used to advance by the device's sample count and drift by
+  its clock error (0.36 s an hour at 100 ppm). A capture at the codec's rate
+  slips a crossfaded frame now and then rather than filtering every sample.
+  Stamps that stay over 100 ms behind for a second, such as a suspended host,
+  re-anchor so the gap lands in the PTS; over 100 ms ahead, input is dropped
+  until they catch up.
+- A microphone stream error capture survives, such as an overrun, marks a gap
+  on the next buffer, so an encode re-anchors rather than closing over the audio
+  it lost and shifting everything after it earlier.
+- [**breaking**] `Bus::channel` and `bus::Channel` are renamed `Bus::live` and
+  `bus::Live`, pairing with `Bus::positioned` and `bus::Positioned`. See
+  `MIGRATE.md`.
+- `Bus::positioned` adds a bus source whose every write names the bus position
+  its first frame plays at, for audio scheduled against video on the bus's
+  clock. A write that would land where the bus already mixed, overlap the
+  channel's own audio, or end past `bus::REACH` (200 ms) fails whole instead of
+  moving. It takes the bus's sample rate. Given a nonzero stretch bound, at
+  most `bus::MAX_STRETCH` (2 s), it instead plays each write after the audio
+  it holds and time-stretches onto the positions, as the playback sink does
+  onto its clock, so a playout target's step glides rather than writing
+  silence or failing.
+- A bus `Strip` has a pan, `set_pan` and `pan`, that places its source between
+  left and right in every mix: constant power for a mono source, at -3 dB per
+  side when centered (so a mono source now plays 3 dB quieter by default), and
+  balance for any other. Only a stereo bus pans: another refuses a strip panned
+  off center, and the strip refuses a pan while a channel is open on one.
+- [**breaking**] the bus routes sources into several mixes. `Bus::new` returns
+  the bus and the one `Driver` that advances it on the caller's clock; each mix
+  has its own meter and independent readers whose blocks carry their clock
+  position, and a mix-minus drops any set of its sources. A strip carries a
+  per-source sync delay. See `MIGRATE.md`.
+- [**breaking**] open one `capture::Producer` and pass its independent consumers
+  to the bus and encoder. Samples, timestamps, source gaps, and terminal failures
+  are shared; slow readers lose only their own expired buffers. See `MIGRATE.md`.
+- Retained (on-demand) audio stays on the track after `encode::Control::stop`: a
+  subscriber still encodes it on demand, and it expires on the track's `max_age`.
+  A source failure aborts the track at once, discarding retained audio, and the
+  driver returns the error.
+- The `pulseaudio` feature compiles on every platform and does nothing off
+  Linux and the BSDs, so a dependent can enable the sound-server features
+  unconditionally.
+
 ## [0.1.24](https://github.com/moq-dev/moq/compare/moq-audio-v0.1.23...moq-audio-v0.1.24) - 2026-11-23
 
 ### Other

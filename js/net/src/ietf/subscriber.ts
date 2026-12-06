@@ -1,114 +1,202 @@
-import { race, Signal } from "@moq/signals";
+import { Duration, yieldNow } from "@moq/clock";
+import { type Dispose, type GetPromise, type Getter, Once, race, Signal } from "@moq/signals";
 import * as announce from "../announced.ts";
+import type { Grant } from "../auth.ts";
+import type { AuthSession } from "../auth_session.ts";
 import * as broadcast from "../broadcast.ts";
+import type { Goaway } from "../connection/goaway.ts";
 import { BroadcastCache } from "../consume.ts";
+import type * as datagram from "../datagram.ts";
+import * as DatagramStream from "../datagram_stream.ts";
 import {
 	closeError,
-	controlTimeout,
+	closeReason,
 	error,
+	NotFound,
 	ProtocolViolation,
 	reason,
 	SessionCode,
 	StreamCode,
-	StreamError,
+	Stream as StreamError,
 	sessionCause,
+	TimestampMismatch,
+	unauthorized,
 } from "../error.ts";
-import * as netGroup from "../group.ts";
-import { Cost, type Route, randomHop, routesEqual, stampHops, UNKNOWN_HOP } from "../hop.ts";
-import { hiddenBelow, hooks, scopeCaptures, scopeHead, scopeOverlaps } from "../internal.ts";
+import { type FillGroups, fillChanged, type Requests, wantedRuns } from "../fill.ts";
+import type * as netGroup from "../group.ts";
+import { Cost, routesEqual, UNKNOWN_HOP, type WireRoute } from "../hop.ts";
+import { dropHole, finalKey, hiddenBelow, hooks } from "../internal.ts";
+import type { Lister } from "../listing.ts";
+import * as Mint from "../mint.ts";
 import * as Path from "../path.ts";
-import { type Cursor, type Reader, type Stream, UnexpectedEnd } from "../stream.ts";
+import { receiveFrame, skipPayload } from "../payload.ts";
+import { type Cursor, Reader, type Stream } from "../stream.ts";
 import { Tail } from "../tail.ts";
-import { type Timescale, Timestamp } from "../time.ts";
+import type { Timescale, Timestamp } from "../time.ts";
 import type * as track from "../track.ts";
-import { TimeoutError, withTimeout } from "../util/timeout.ts";
-import { overrideBroadcastWire, wireOf } from "../wire.ts";
-import type { Session } from "./adapter.ts";
+import { untilAborted } from "../util/abort.ts";
+import { closeUnwanted } from "../util/announce.ts";
+import { Deadline } from "../util/deadline.ts";
+import { abandoned as demandAbandoned, isAbandoned, unwanted } from "../util/demand.ts";
+import { min } from "../util/key.ts";
+import { LIMITS, type Limits, SlotMap, Slots } from "../util/limits.ts";
+import { Budget } from "../util/yield.ts";
+import { bounded, latestAt, placedAsTimes, rangesPolicy, wireHeld, wireSpan } from "../window.ts";
+import { wireOf } from "../wire.ts";
 import { DuplicateTrackAlias, RetiredTrackAlias, TrackAliases } from "./aliases.ts";
 import * as Cluster from "./cluster.ts";
-import { requestReason, toRequestCode } from "./error.ts";
-import { Frame, type Group as GroupMessage, hasFirstObjectBit } from "./object.ts";
-import { fromWire, toWire } from "./priority.ts";
-import { type Publish, PublishDone, PublishError, publishDoneClean } from "./publish.ts";
+import { ObjectDatagram } from "./datagram.ts";
+import { requestReason, SubscribeRefused } from "./error.ts";
+import { Fetch, FetchHeader, FetchOk } from "./fetch.ts";
+import { isDraft20 } from "./filter.ts";
+import { Join } from "./join.ts";
+import * as Message from "./message.ts";
+import * as Namespace from "./namespace.ts";
 import {
-	type PublishNamespace,
-	PublishNamespaceDone,
-	PublishNamespaceError,
-	PublishNamespaceOk,
-	PublishNamespaceUpdate,
-} from "./publish_namespace.ts";
+	decodeFetchObject,
+	decodeObjectProperties,
+	EndOfTrackProperties,
+	Frame,
+	type Group as GroupMessage,
+	ObjectIdGap,
+	objectDeltaBias,
+	objectTime,
+	statusDefined,
+} from "./object.ts";
+import { Parameters } from "./parameters.ts";
+import { DEFAULT_WIRE, fromWire, toWire } from "./priority.ts";
+import { type Publish, PublishDone, PublishDoneStatus, publishDoneClean } from "./publish.ts";
+import { type AdvertParams, type PublishNamespace, PublishNamespaceUpdate } from "./publish_namespace.ts";
+import { RangeFetch } from "./range.ts";
 import { RequestError, RequestOk } from "./request.ts";
-import { joinFilter, Subscribe, SubscribeError, SubscribeOk, Unsubscribe } from "./subscribe.ts";
-import {
-	PublishBlocked,
-	SubscribeNamespace,
-	SubscribeNamespaceEntry,
-	SubscribeNamespaceEntryDone,
-	SubscribeNamespaceLegacy,
-	SubscribeNamespaceOk,
-	UnsubscribeNamespace,
-} from "./subscribe_namespace.ts";
-import { Version } from "./version.ts";
+import { type Framed, malformed, RequestStream, refuseReserved, refuseUpdate } from "./request_stream.ts";
+import type { Session } from "./session.ts";
+import { joinFilter, Subscribe, SubscribeOk, SubscribeUpdate } from "./subscribe.ts";
+import { SubscribeNamespace, SubscribeNamespaceEntry, SubscribeNamespaceEntryDone } from "./subscribe_namespace.ts";
+import { MalformedAuthToken } from "./token.ts";
+import { TrackStatusOk, TrackStatusRequest } from "./track.ts";
+import { isDraft23 } from "./version.ts";
 
-// Bound on how long stream-open plus SUBSCRIBE_OK may take. Browsers cap
-// concurrent QUIC streams (Chrome ~100); past the cap openBi() silently
-// blocks. The timeout turns that into a clear error.
-const SUBSCRIBE_OK_TIMEOUT_MS = 10_000;
+/** A fetch stream the head cannot be stitched from, which costs only that head. */
+class JoinUnsupported extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "JoinUnsupported";
+	}
+}
 
 // A live subscription, as the track alias its data streams name resolves to.
 type Subscription = {
+	datagrams?: { producer: datagram.Producer; dispose: Dispose };
 	// The write side incoming group streams are routed into.
 	track: track.Producer;
 	// The group streams received, so the subscription can wait for the ones PUBLISH_DONE
 	// says are still owed.
 	tail: Tail;
 	// The track's exclusive end, once an END_OF_TRACK declares it.
-	end?: number;
+	end?: bigint;
+	// The join of SUBSCRIBE_OK's Largest group, whose head a draft-18 joining FETCH or a
+	// draft-22 fill brings.
+	join?: Join;
+	// The track's ID_TIMESCALE, the units of its Group IDs and Object IDs (`DTS - Group ID`,
+	// sparse IDs + TIMESTAMP_TIE), which time the head's fetch objects too.
+	timescale?: Timescale;
+	// The request IDs the head's fetch stream may name, registered until the subscription ends.
+	fetchIds: bigint[];
 };
+
+/** Both model kinds share this alias; group and datagram receive paths route to their own producer. */
+type Binding = Subscription;
 
 // Out-parameter for #openSubscribe: lets the caller observe partial progress
-// (stream opened, trackAlias registered) so it can clean up on timeout even
-// before the setup promise settles.
+// (stream opened, trackAlias registered) so it can clean up a failed or abandoned setup
+// even before the setup promise settles.
 type SubscribeSetupState = {
-	stream?: Stream;
+	stream?: RequestStream;
+	// The accepted subscription, which a registered alias names.
+	subscription?: Subscription;
 	registeredAlias?: bigint;
+	/** The alias binding {@link registeredAlias} names, so cleanup retires that same object. */
+	binding?: Binding;
+	requests?: Requests;
 	/**
-	 * Whether the caller has given up. Setup checks this once the stream exists so a request
-	 * opened after the timeout still unwinds: nothing else settles setup if the peer has
-	 * gone quiet, and the cleanup that fired first saw no stream to tear down.
+	 * Aborts once the caller has given up. An open still waiting leaves the line, and setup
+	 * checks it once the stream exists so a request opened after cancellation still unwinds:
+	 * nothing else settles setup if the peer has gone quiet, and the cleanup that fired first
+	 * saw no stream to tear down.
 	 */
-	cancelled?: boolean;
-	/**
-	 * Whether the SUBSCRIBE reached the wire. From that moment the publisher may be serving,
-	 * even before it answers, so abandoning owes it a cancellation regardless of whether we
-	 * ever saw the SUBSCRIBE_OK.
-	 */
-	sent?: boolean;
+	cancel: AbortController;
 	/**
 	 * Whether the publisher answered with an error. It has torn the request down already, so
-	 * there is nothing left to cancel and naming the dead request id at it risks being read
-	 * as a protocol violation.
+	 * there is nothing left to cancel and ours ends cleanly.
 	 */
 	rejected?: boolean;
+	/** Hands a draft-22 fill stream that overtook SUBSCRIBE_OK the subscription it heads, or nothing. */
+	fill?: (subscription: Subscription | undefined) => void;
 };
 
-/** A local announce reader's filter: its scope, the prefix it asked for, and its hidden opt-in. */
-type Filter = { scope: Path.Pattern; prefix: Path.Valid; hidden: boolean };
+/** An announced path: each live advertisement referencing it, oldest first, and the route it holds. */
+type Announced = { adverts: { id: number; route: WireRoute }[]; route: WireRoute };
 
-/** Whether a reader with `filter` sees an announcement at `path`. */
+/** A local announce reader's filter: the prefix it asked for, and its hidden and covering opt-ins. */
+type Filter = { prefix: Path.Valid; hidden: boolean; covering: boolean };
+
+/** A local announce reader: its filter, and what settles once its request is off the wire. */
+type Asking = Filter & { gone?: Promise<void> };
+
+/** Whether a reader with `filter` sees an announcement at `path`; never one holding a `*`, which no origin accepts. */
 function sees(filter: Filter, path: Path.Valid): boolean {
-	return scopeOverlaps(filter.scope, path) && (filter.hidden || !hiddenBelow(filter.prefix, path));
+	return (
+		(Path.hasPrefix(filter.prefix, path) || (filter.covering && Path.hasPrefix(path, filter.prefix))) &&
+		!path.includes("*") &&
+		(filter.hidden || !hiddenBelow(filter.prefix, path))
+	);
+}
+
+/**
+ * The group a SUBSCRIBE asks from, undefined for a live join. A range from the oldest group is
+ * history, so it asks from group 0 and the publisher delivers the backlog it holds: a wire without
+ * ranges can't name the oldest any other way. Mirrors the Rust `wire_start`.
+ */
+function wireStart(ranges: readonly track.Range[]): bigint | undefined {
+	// Only a time start can be empty, so every range from the oldest group delivers something.
+	if (ranges.some((range) => range.start === undefined)) return 0n;
+	return wireSpan(ranges).start;
+}
+
+/**
+ * Skip the `gap` keys just below the group at `key`, as an object's Prior Group ID Gap says
+ * none of them will ever exist, through the path a lite SUBSCRIBE_SKIP takes. Best effort: a
+ * publisher that sends none leaves those keys to arrive or be given up.
+ */
+function skipPrior(track: track.Producer, key: bigint, gap: bigint): void {
+	if (gap > key) {
+		throw new StreamError(StreamCode.MalformedTrack, {
+			message: `Prior Group ID Gap ${gap} reaches below group 0 from group ${key}`,
+		});
+	}
+	// A group that arrived was produced after all: it keeps the group, and the session goes on.
+	const [cached] = hooks.skipTrackGroups(track, key - gap, key);
+	if (cached) {
+		console.warn(
+			`protocol error: a Prior Group ID Gap of ${gap} at group ${key} covers group ${cached.start}, which arrived; keeping it`,
+		);
+	}
 }
 
 /**
  * Handles subscribing to broadcasts using moq-transport protocol.
- * Uses the stream-per-request pattern (real bidi streams for v17, virtual for v14-v16).
+ * Each request rides its own bidi stream.
  *
  * @internal
  */
 export class Subscriber {
+	#streamSources = new WeakMap<track.Request, broadcast.Consumer>();
+	#datagramRequests = new WeakMap<
+		broadcast.Consumer,
+		Map<string, { request: datagram.Request; accepted: Once<true> }>
+	>();
 	#session: Session;
-	#localClose = false;
 
 	// The transport, so a request cut off by the session's close ends with the session's
 	// error. Optional for tests that drive a bare session.
@@ -120,44 +208,58 @@ export class Subscriber {
 	#cluster?: Cluster.Hops;
 
 	// Publisher-chosen aliases used by incoming group streams.
-	#aliases = new TrackAliases<Subscription>();
+	#aliases = new TrackAliases<Binding>();
+	#receiveYield?: Promise<void>;
 
-	// Units for each track's object Timestamps, from the TIMESCALE Track Property in
-	// SUBSCRIBE_OK. A track missing from this map declared no timeline, so the publisher
-	// opted out of timestamps and its frames are stamped on arrival instead.
-	#timescales = new Map<bigint, Timescale>();
+	// Each track's ID_TIMESCALE Track Property from SUBSCRIBE_OK, the units of its Group IDs and
+	// Object IDs. A track missing from this map declared no timeline.
+	#timing = new Map<bigint, Timescale>();
+
+	// The requests a fetch stream may answer, mapped to the subscription whose head it brings:
+	// a draft-18 joining FETCH's own request ID, or a draft-22 SUBSCRIBE's, whose fill can
+	// overtake SUBSCRIBE_OK and so waits on it. A fetch stream needs no track alias.
+	#fetches = new Map<bigint, Promise<Subscription | undefined>>();
+	#ranges = new Map<bigint, Promise<RangeFetch | undefined>>();
+	#joins = new WeakMap<track.Producer, Join>();
 
 	// Dedup consumed broadcasts per path: repeat consume() calls share one subscription.
 	#consumes = new BroadcastCache();
 
-	// A random Hop ID of this connection's own, written as the first hop of any path that
-	// names no publisher, so a publisher that reconnects reads as a new one.
-	#stamp = randomHop();
-
-	// Paths with a legacy PUBLISH_NAMESPACE request in flight, reserved synchronously.
-	// The count below is only taken once the OK is written, and two requests that both
-	// got past the duplicate check before either attached would both take one.
-	#legacyRequests = new Set<Path.Valid>();
-
-	// Every announced path, counted by how many live advertisements reference it.
+	// Every announced path, with the live advertisements that reference it.
 	//
 	// A peer may advertise one namespace twice on a session: an unsolicited
 	// PUBLISH_NAMESPACE and an inline NAMESPACE answering our own SUBSCRIBE_NAMESPACE are
 	// two messages about one source, which the MoQ Solicit draft requires us to tolerate.
-	// Counting them is what keeps the second from duplicating the announce and the first
-	// to end from retracting what the other still holds.
-	#announced = new Map<Path.Valid, { count: number; route: Route }>();
+	// Tracking each is what keeps the second from duplicating the announce and the first
+	// to end from retracting what the other still holds. A publisher replacing its identity
+	// withdraws one advertisement and makes another, on separate streams that
+	// can arrive in either order, so the newest stands until it goes and an update to an
+	// older one changes nothing. Each live wire advertisement holds an announce slot,
+	// even while its route loops back through us and is absent from this derived map.
+	#announced = new Map<Path.Valid, Announced>();
+	#announceSlots: Slots;
 
-	// Any consumers that want each new announcement, keyed by their local filter.
-	#announcedConsumers = new Map<announce.Producer, Filter>();
+	// Names each advertisement the peer makes, so a later update or withdrawal finds its own.
+	#nextAdvert = 0;
+
+	// Any consumers that want each new announcement, keyed by their local filter, until
+	// their request is off the wire.
+	#announcedConsumers = new Map<announce.Producer, Asking>();
 
 	// Whether the peer understands the HIDDEN parameter (MoQ Hidden).
 	#hidden: boolean;
 
-	/** Marks this subscriber's deliberate local session close. @internal */
-	close() {
-		this.#localClose = true;
-	}
+	// Whether a SUBSCRIBE_NAMESPACE's REQUEST_OK counts the NAMESPACEs that follow it (MoQ Active Count).
+	#activeCount: boolean;
+
+	// Settles when the peer sends GOAWAY, ranking this session's routes last.
+	#goaway?: GetPromise<Goaway>;
+	// Our grant: a subscription it stops covering is cancelled. Undefined until
+	// the peer answers, which allows everything.
+	#grant?: Getter<Grant | undefined>;
+	#auth?: AuthSession;
+	// What crossing this link costs and how it ranks, carried by every route through it.
+	#link: { cost: Cost; priority: number };
 
 	/**
 	 * Creates a new Subscriber instance.
@@ -169,6 +271,12 @@ export class Subscriber {
 		quic,
 		cluster,
 		hidden = false,
+		activeCount = false,
+		goaway,
+		grant,
+		auth,
+		limits = LIMITS,
+		link = { cost: Cost.zero, priority: 0 },
 	}: {
 		/** The session abstraction for bidi streams and request IDs. */
 		session: Session;
@@ -178,11 +286,57 @@ export class Subscriber {
 		cluster?: Cluster.Hops;
 		/** Whether the peer understands the HIDDEN parameter (MoQ Hidden). */
 		hidden?: boolean;
+		/** Whether both SETUPs declared MoQ Active Count. */
+		activeCount?: boolean;
+		/** Settles when the peer sends GOAWAY. */
+		goaway?: GetPromise<Goaway>;
+		/** The union of our tokens' grants, which bounds what we subscribe to. */
+		grant?: Getter<Grant | undefined>;
+		auth?: AuthSession;
+		/** How many live requests the peer may hold. */
+		limits?: Limits;
+		/** What crossing this link costs and how it ranks. Defaults to free and neutral. */
+		link?: { cost: Cost; priority: number };
 	}) {
 		this.#session = session;
+		this.#link = link;
 		this.#quic = quic;
+		this.#announceSlots = new Slots(limits.announces, { quic, reason: "too many announcements" });
 		this.#cluster = cluster;
 		this.#hidden = hidden;
+		this.#activeCount = activeCount;
+		this.#goaway = goaway;
+		this.#grant = grant;
+		this.#auth = auth;
+		// A draining peer usually stops publishing namespaces, so rank its routes last from the
+		// signal itself. Waiting for another message would leave the route primary until close.
+		void goaway?.then(() => this.#drainAnnounced());
+	}
+
+	// Whether the peer has sent GOAWAY. Requests keep opening here until a replacement
+	// session's route outranks this one, deliberately past draft-22 section 9.2's SHOULD
+	// NOT: refusing them would fail requests that land before the replacement is up.
+	#goingAway(): boolean {
+		return this.#goaway?.peek() !== undefined;
+	}
+
+	// A route ranks below every available one, at its real cost, once the peer has asked us to leave.
+	#drained(route: WireRoute): WireRoute {
+		if (!this.#goingAway() || route.draining) return route;
+		return { ...route, draining: true };
+	}
+
+	// Rank every live advertisement last. Idempotent, since the signal stays set.
+	#drainAnnounced(): void {
+		for (const [path, info] of this.#announced) {
+			this.#settleAnnounce(path, info);
+		}
+	}
+
+	// Whether our grant no longer lets us subscribe to `broadcast`. No grant yet allows it.
+	#denied(broadcast: Path.Valid): boolean {
+		const grant = this.#grant?.peek();
+		return grant !== undefined && !grant.subscribe.matches(broadcast);
 	}
 
 	/**
@@ -198,103 +352,145 @@ export class Subscriber {
 	}
 
 	/**
-	 * The route an advertisement carries; one without a path is free. A path that names no
-	 * publisher, or none at all, gets this connection's stamp in front of a 0.
+	 * The route an advertisement carries, before it is minted an identity: its path, or the
+	 * anonymous mark, at its cost plus this link's, ranked at this link's priority.
 	 */
-	#route(advert: Cluster.Advert | undefined): Route {
-		if (advert === undefined) return { hops: [this.#stamp, UNKNOWN_HOP], cost: Cost.zero };
-		// A full chain, or a stamp colliding with an entry (a 1-in-2^53 draw), keeps the
-		// path as sent.
-		const hops = stampHops(advert.hops, this.#stamp) ?? [...advert.hops];
-		return { hops, cost: { warm: advert.cost, cold: advert.cost } };
+	#route({ cluster }: AdvertParams): WireRoute {
+		const { hops, cost } = cluster ?? { hops: [UNKNOWN_HOP], cost: Cost.zero };
+		return { hops: [...hops], cost: Cost.charged(cost, this.#link.cost), priority: this.#link.priority };
 	}
 
 	/**
-	 * Gets an announced reader matching `scope`. Paths are relative to the session,
-	 * not the scope.
+	 * Gets an announced reader for the routes at or beneath `prefix`. Paths are relative to
+	 * the session, not the prefix.
 	 *
 	 * The peer is asked with SUBSCRIBE_NAMESPACE regardless of what it declared, and an
 	 * unsolicited PUBLISH_NAMESPACE lands here too, so a peer that only tells and one
 	 * that only answers are both discovered.
 	 *
-	 * Hidden routes (a `.`-prefixed segment below the scope's head) are left out unless
+	 * Hidden routes (a `.`-prefixed segment below the prefix) are left out unless
 	 * `options.hidden` opts in. The opt-in rides the SUBSCRIBE_NAMESPACE when the peer
 	 * understands it (MoQ Hidden); the rule is also applied here, since an unsolicited
 	 * PUBLISH_NAMESPACE or a peer that never heard of it hides nothing.
+	 *
+	 * Only routes at or beneath `prefix` are reported, unless `options.covering` also asks for
+	 * those above it.
+	 *
+	 * The request goes out once every overlapping request already closed here is off the
+	 * wire, so a peer that refuses overlapping requests never sees this one beside them.
 	 */
-	announced(scope: Path.Pattern = Path.Pattern.all(), options?: announce.Options): announce.Consumer {
-		// The wire speaks announce interest by prefix.
-		const prefix = scopeHead(scope);
-		const filter = { scope, prefix, hidden: options?.hidden ?? false };
+	routes(prefix: Path.Valid = Path.empty(), options?: announce.Options): announce.Routes {
+		// Refuse a prefix no request can carry before any reader registers for it.
+		Path.Prefix.parse(prefix);
+		Path.encode(prefix);
+		const filter: Asking = {
+			prefix,
+			hidden: options?.hidden ?? false,
+			covering: options?.covering ?? false,
+		};
+
+		// The overlapping requests on their way out, such as the narrower ones an exclusive
+		// discovery just closed for this one. Those still open overlap it only where the
+		// caller holds both on purpose. One whose last reader just closed is leaving even
+		// before its producer closes.
+		const blockers: Promise<void>[] = [];
+		for (const [other, { prefix: asked, gone }] of this.#announcedConsumers) {
+			if (gone === undefined || (other.wanted.peek() && other.closed.peek() === undefined)) continue;
+			if (Path.hasPrefix(asked, prefix) || Path.hasPrefix(prefix, asked)) blockers.push(gone);
+		}
+
 		const announced = new announce.Producer();
 		for (const [active, info] of this.#announced) {
 			if (!sees(filter, active)) continue;
 			announced.append({
 				prefix: active,
-				captures: scopeCaptures(scope, active),
-				kind: "announced",
+				kind: "start",
 				route: info.route,
 			});
 		}
 		this.#announcedConsumers.set(announced, filter);
+		const consumer = announced.consume();
+		// The last reader leaving ends the stream, which cancels the request.
+		closeUnwanted(announced);
 
-		void this.#runAnnounced(announced, prefix, filter.hidden && this.#hidden).finally(() => {
+		filter.gone = this.#runAnnounced(announced, prefix, filter.hidden && this.#hidden, blockers).finally(() => {
 			this.#announcedConsumers.delete(announced);
 			announced.close();
 		});
 
-		return announced.consume();
+		return consumer;
 	}
 
 	/**
-	 * Record one more advertisement for a path, telling consumers only when it is the
-	 * first. A second one is the same namespace said twice, not news.
+	 * Record one more advertisement for a path, returning the id that names it. Consumers
+	 * hear `start` for the first; a later one stands as the newest (see `#settleAnnounce`).
 	 */
-	#attachAnnounce(path: Path.Valid, route: Route) {
+	#attachAnnounce(path: Path.Valid, route: WireRoute): number {
+		const id = this.#nextAdvert++;
 		const existing = this.#announced.get(path);
 		if (existing) {
-			existing.count += 1;
-			return;
+			existing.adverts.push({ id, route });
+			this.#settleAnnounce(path, existing);
+			return id;
 		}
-		this.#announced.set(path, { count: 1, route });
+		// moq-transport carries no identity, so each namespace the peer advertises anew is a
+		// stream of its own, even one it advertised before on this session.
+		route = this.#drained({ ...route, identity: Mint.fresh(), epoch: 0n });
+		const entry: Announced = { adverts: [{ id, route }], route };
+		this.#announced.set(path, entry);
+		this.#consumes.announce(path, entry, route);
 
 		console.debug(`announced: broadcast=${path} active=true`);
 		for (const [consumer, filter] of this.#announcedConsumers) {
-			if (!sees(filter, path)) continue;
-			const scope = filter.scope;
-			consumer.append({ prefix: path, captures: scopeCaptures(scope, path), kind: "announced", route });
+			// A consumer that closed stays registered until its request is off the wire.
+			if (!sees(filter, path) || consumer.closed.peek() !== undefined) continue;
+			consumer.append({ prefix: path, kind: "start", route });
 		}
+		return id;
+	}
+
+	/** Replace the route of advertisement `id`, which moves the path only while it is the newest. */
+	#updateAnnounce(path: Path.Valid, id: number, route: WireRoute) {
+		const existing = this.#announced.get(path);
+		const advert = existing?.adverts.find((advert) => advert.id === id);
+		if (existing === undefined || advert === undefined) return;
+		advert.route = route;
+		this.#settleAnnounce(path, existing);
 	}
 
 	/**
-	 * Replace the stored route for a path that is already announced. A no-op when the
-	 * hops and cost did not change; otherwise consumers hear `updated` so a forwarder
-	 * can reprice without retracting.
-	 *
-	 * A new first hop is a new publisher: holders keep their broadcast to drain, but the
-	 * next consume starts fresh rather than reusing the old publisher's cached track info.
+	 * Route a path by its newest live advertisement. A no-op when that changed nothing.
+	 * Otherwise consumers hear `update` for new hops or cost, so a forwarder can reprice
+	 * without retracting, and the shared consume stays.
 	 */
-	#updateAnnounce(path: Path.Valid, route: Route) {
-		const existing = this.#announced.get(path);
-		if (existing === undefined || routesEqual(existing.route, route)) return;
-		if (existing.route.hops[0] !== route.hops[0]) this.#consumes.evict(path);
+	#settleAnnounce(path: Path.Valid, existing: Announced) {
+		const newest = existing.adverts.at(-1);
+		if (newest === undefined) return;
+		// Every advertisement of a path the peer holds is the stream its first one named.
+		const { identity, epoch } = existing.route;
+		const route = this.#drained({ ...newest.route, identity, epoch });
+		if (routesEqual(existing.route, route)) return;
 		existing.route = route;
+		this.#consumes.announce(path, existing, route, false);
 		console.debug(`announced: broadcast=${path} rerouted`);
 		for (const [consumer, filter] of this.#announcedConsumers) {
-			if (!sees(filter, path)) continue;
-			const scope = filter.scope;
-			consumer.append({ prefix: path, captures: scopeCaptures(scope, path), kind: "updated", route });
+			// A consumer that closed stays registered until its request is off the wire.
+			if (!sees(filter, path) || consumer.closed.peek() !== undefined) continue;
+			consumer.append({ prefix: path, kind: "update", route });
 		}
 	}
 
 	/**
-	 * Drop one advertisement for a path, retracting it only once the last one goes.
+	 * Drop advertisement `id` for a path, retracting it only once the last one goes.
 	 */
-	#detachAnnounce(path: Path.Valid) {
+	#detachAnnounce(path: Path.Valid, id: number, ended: boolean) {
 		const existing = this.#announced.get(path);
-		if (existing === undefined) return;
-		if (existing.count > 1) {
-			existing.count -= 1;
+		const index = existing?.adverts.findIndex((advert) => advert.id === id) ?? -1;
+		if (existing === undefined || index === -1) return;
+		existing.adverts.splice(index, 1);
+		if (existing.adverts.length > 0) {
+			// The newest went while an older one stands: that one is what remains.
+			this.#settleAnnounce(path, existing);
 			return;
 		}
 
@@ -302,132 +498,207 @@ export class Subscriber {
 
 		// The path is gone, so stop sharing its broadcast: a holder outliving the publisher
 		// would otherwise hand the dead generation to whoever consumes the path next.
-		this.#consumes.evict(path);
+		this.#consumes.withdraw(path, existing);
 		console.debug(`announced: broadcast=${path} active=false`);
 
 		for (const [consumer, filter] of this.#announcedConsumers) {
-			if (!sees(filter, path)) continue;
-			const scope = filter.scope;
-			try {
-				consumer.append({
-					prefix: path,
-					captures: scopeCaptures(scope, path),
-					kind: "retracted",
-					route: existing.route,
-				});
-			} catch {
-				// Consumer already closed, will be cleaned up
-			}
+			// A consumer that closed stays registered until its request is off the wire.
+			if (!sees(filter, path) || consumer.closed.peek() !== undefined) continue;
+			// Only the peer's withdrawal ends the route; losing its stream or path lets it go.
+			consumer.append({
+				prefix: path,
+				kind: ended ? "end" : "offline",
+				route: existing.route,
+			});
 		}
 	}
 
-	async #runAnnounced(announced: announce.Producer, prefix: Path.Valid, hidden: boolean) {
+	// Close with this code before the session's own close, which would send a clean one, as
+	// the connection does for its own violations.
+	#fail(code: SessionCode, reason: string) {
+		try {
+			this.#quic?.close({ closeCode: code, reason: closeReason(reason) });
+		} catch {
+			// Already closed.
+		}
+		this.#session.close();
+	}
+
+	async #runAnnounced(
+		announced: announce.Producer,
+		prefix: Path.Valid,
+		hidden: boolean,
+		blockers: Promise<void>[],
+	): Promise<void> {
 		const version = this.#session.version;
 
-		// Suffixes live on this stream, so a repeat is recognized as an update to the
-		// advertisement rather than a second one, which would leak the count.
-		const live = new Set<Path.Valid>();
+		// Suffixes live on this stream, with the advertisement each holds,
+		// so a repeat is recognized as an update to it rather than a second one, which would leak.
+		// An advertisement stays live on the wire until its NAMESPACE_DONE, even while its
+		// route is detached (`id` unset) for looping back through us.
+		const live = new SlotMap<Path.Valid, { id?: number }>(this.#announceSlots);
 
-		// Set once the teardown below has given back everything this stream held. The read
-		// loop is not awaited when the local consumer closes first, and closing the stream
-		// cancels the transport without discarding what the reader already buffered, so a
-		// fully buffered entry can still decode afterwards. Attaching one then would take a
-		// reference nobody is left to release, pinning the path for the session.
+		// Set once `release` has given back everything this stream held. The read loop is not
+		// awaited when the local consumer closes first, and the stream keeps delivering what
+		// the peer sends until it ends its half, so an entry can still decode afterwards.
+		// Attaching one then would take a reference nobody is left to release, pinning the
+		// path for the session.
 		let released = false;
 
-		// v14/v15: SubscribeNamespace on control stream (via adapter virtual stream)
-		// v16+: SubscribeNamespace on its own real bidi stream
+		// The stream owns every advertisement it carried, so give them back however it ends:
+		// as the request starts leaving, a decode error, or the peer resetting it. Closing the
+		// stream withdraws nothing, which NAMESPACE_DONE is for, so they go offline. Without
+		// this each namespace keeps its count and the source never detaches, which would pin
+		// the path for the session even after the other source withdrew.
+		const release = () => {
+			released = true;
+			for (const [path, held] of live) {
+				if (held.id !== undefined) this.#detachAnnounce(path, held.id, false);
+			}
+			live.clear();
+		};
 
-		const requestId = await this.#session.nextRequestId();
+		// A peer that refuses overlapping requests would refuse this one while it still holds
+		// a request this overlaps, so wait for those to leave the wire. A consumer that leaves
+		// meanwhile sends nothing.
+		if (blockers.length > 0) {
+			await race([Promise.allSettled(blockers), announced.closed]);
+			if (announced.closed.peek() !== undefined) return;
+		}
+
+		// A consumer that leaves while waiting on request-ID credit takes no ID, so a granted one
+		// never opens a request nobody wants.
+		const left = new AbortController();
+		void announced.closed.then(() => left.abort());
+		let requestId: bigint | undefined;
+		try {
+			requestId = await this.#session.nextRequestId(left.signal);
+		} catch (err) {
+			if (left.signal.aborted) return;
+			throw err;
+		}
 		if (requestId === undefined) return;
 
 		try {
-			// v16: use a real bidi stream (not virtual control stream)
-			const stream =
-				version === Version.DRAFT_16 && this.#session.openNativeBi
-					? await this.#session.openNativeBi()
-					: await this.#session.openBi();
+			const deadline = new Deadline();
+			const request = await deadline.wait(RequestStream.open(this.#session, deadline, { quic: this.#quic }));
 
-			try {
-				// Draft-18+ uses SUBSCRIBE_NAMESPACE (0x50); earlier drafts use the
-				// legacy 0x11 message with a Subscribe Options field.
-				if (
-					version === Version.DRAFT_14 ||
-					version === Version.DRAFT_15 ||
-					version === Version.DRAFT_16 ||
-					version === Version.DRAFT_17
-				) {
-					await stream.writer.u53(SubscribeNamespaceLegacy.id);
-					await new SubscribeNamespaceLegacy({ namespace: prefix, requestId, hidden }).encode(
-						stream.writer,
-						version,
-					);
-				} else {
-					await stream.writer.u53(SubscribeNamespace.id);
-					await new SubscribeNamespace({ namespace: prefix, requestId, hidden }).encode(
-						stream.writer,
-						version,
-					);
-				}
+			const run = async () => {
+				const msg = new SubscribeNamespace({ namespace: prefix, requestId, hidden });
+				await Message.write(request.writer, SubscribeNamespace.id, msg, version);
 				console.debug(`subscribe_namespace written: requestId=${requestId}`);
 
-				// Read response
-				const respTypeId = await stream.reader.u53();
-				if (respTypeId === RequestOk.id) {
-					await RequestOk.decode(stream.reader, version);
-				} else if (respTypeId === SubscribeNamespaceOk.id) {
-					// v14: SubscribeNamespaceOk
-					const size = await stream.reader.u16();
-					await stream.reader.read(size);
-				} else {
-					throw new Error(`SubscribeNamespace rejected: typeId=0x${respTypeId.toString(16)}`);
+				// End the request, settling once it is off the wire. `reading` is whatever reads
+				// the stream now, which has to finish before anything else may.
+				const end = async (reading: Promise<unknown>) => {
+					release();
+					// A request on another stream can overtake the cancel, so this one is off the
+					// wire only once the peer ends its half. What it sends meanwhile is dropped.
+					request.cancel();
+					await reading.catch(() => undefined);
+					try {
+						while ((await request.next()) !== undefined) {}
+					} catch {
+						// Reset, or the session ended.
+					}
+					request.close();
+				};
+
+				// Resolves to how many NAMESPACEs make up the initial set (MoQ Active Count).
+				const response = (async () => {
+					const framed = await request.next();
+					if (framed === undefined) throw new Error("namespace stream ended before its response");
+					if (framed.type === RequestOk.id) {
+						const ok = await RequestOk.decode(framed.reader, version);
+						// A count the negotiation did not promise, or a missing one it did, is
+						// the peer breaking the extension. Without it, the answer is the best
+						// boundary there is.
+						const count = ok.parameters.activeCount;
+						if (this.#activeCount !== (count !== undefined)) {
+							throw new ProtocolViolation("ACTIVE_COUNT does not match the negotiation");
+						}
+						return count ?? 0;
+					}
+					// A well-formed refusal already ended the request, so end ours cleanly before
+					// failing it. Anything else leaves the stream for the reset.
+					if (framed.type === RequestError.id) {
+						await RequestError.decode(framed.reader, version);
+						request.close();
+					}
+					throw new Error(`SubscribeNamespace rejected: typeId=0x${framed.type.toString(16)}`);
+				})();
+				// A consumer that leaves before the peer answers ends the request now, not on the answer.
+				const answered = await race([response, announced.closed.then(() => undefined)]);
+				if (answered === undefined) {
+					await end(response);
+					return;
 				}
+				let initial = answered;
 
 				// Loop reading Namespace/NamespaceDone entries
 				const readLoop = (async () => {
 					for (;;) {
-						const done = await stream.reader.done();
-						if (done) break;
+						if (initial === 0) announced.synced();
 
-						const msgType = await stream.reader.u53();
+						const framed = await request.next();
+						// Ending: `end` drains the rest.
+						if (released) break;
+						if (framed === undefined) {
+							if (initial > 0)
+								throw new ProtocolViolation("namespace stream ended inside the initial set");
+							break;
+						}
+						const msgType = framed.type;
+
+						// The counted initial set is NAMESPACEs only, so anything else cuts it short.
+						if (initial > 0 && msgType !== SubscribeNamespaceEntry.id) {
+							throw new ProtocolViolation(`message 0x${msgType.toString(16)} inside the initial set`);
+						}
 						if (msgType === SubscribeNamespaceEntry.id) {
-							const entry = await SubscribeNamespaceEntry.decode(
-								stream.reader,
-								version,
-								Cluster.negotiated(this.#cluster),
-							);
+							const entry = await SubscribeNamespaceEntry.decode(framed.reader, version, {
+								cluster: Cluster.negotiated(this.#cluster),
+							});
+							// Counted even when discarded below.
+							if (initial > 0) initial -= 1;
 							if (released) break;
-							const path = Path.join(prefix, entry.suffix);
+
+							const path = Path.tryJoin(prefix, entry.suffix);
+							if (path === undefined)
+								throw new ProtocolViolation("announced namespace exceeds the path limits");
+							const params = entry.params ?? {};
+							const held = live.get(path);
+
+							// The wire still holds a reflected advertisement until DONE, so charge
+							// it before deciding whether its route can be used. Repeats keep the slot.
+							if (held === undefined) live.set(path, {});
 
 							// A repeat updates the advertisement in place, so one that now
 							// loops back through us has taken a route we can't subscribe
 							// over: the path is gone even though the message says active.
-							if (this.#reflected(entry.cluster)) {
+							if (this.#reflected(params.cluster)) {
 								console.debug(`dropping reflected namespace: broadcast=${path}`);
-								if (live.delete(path)) this.#detachAnnounce(path);
+								if (held?.id !== undefined) this.#detachAnnounce(path, held.id, false);
+								live.set(path, {});
 								continue;
 							}
 
-							// A repeat replaces the advertisement in place: HOP_PATH / ROUTE_COST
-							// can change without a NAMESPACE_DONE. Only the first is a new path.
-							const route = this.#route(entry.cluster);
-							if (live.has(path)) {
-								this.#updateAnnounce(path, route);
+							// A repeat updates HOP_PATH and ROUTE_COST in place. Only the first is a new path.
+							const route = this.#route(params);
+							if (held?.id !== undefined) {
+								this.#updateAnnounce(path, held.id, route);
 							} else {
-								live.add(path);
-								this.#attachAnnounce(path, route);
+								live.set(path, { id: this.#attachAnnounce(path, route) });
 							}
 						} else if (msgType === SubscribeNamespaceEntryDone.id) {
-							const entry = await SubscribeNamespaceEntryDone.decode(stream.reader, version);
+							const entry = await SubscribeNamespaceEntryDone.decode(framed.reader, version);
 							if (released) break;
-							const path = Path.join(prefix, entry.suffix);
+							const path = Path.tryJoin(prefix, entry.suffix);
+							if (path === undefined)
+								throw new ProtocolViolation("announced namespace exceeds the path limits");
 
-							if (live.delete(path)) {
-								this.#detachAnnounce(path);
-							}
-						} else if (msgType === PublishBlocked.id && version === Version.DRAFT_17) {
-							const blocked = await PublishBlocked.decode(stream.reader, version);
-							console.debug(`publish_blocked: suffix=${blocked.suffix} track=${blocked.trackName}`);
+							const held = live.get(path);
+							live.delete(path);
+							if (held?.id !== undefined) this.#detachAnnounce(path, held.id, true);
 						} else {
 							throw new Error(
 								`unexpected message on subscribe_namespace stream: 0x${msgType.toString(16)}`,
@@ -438,41 +709,21 @@ export class Subscriber {
 
 				// The race below can end through the consumer's close while a message that
 				// already arrived is still decoding, which leaves the loop with nothing
-				// awaiting it: a violation decoded after that would land nowhere, and its
-				// rejection would go unhandled. Idempotent with the catch below, which is
-				// what runs when the loop is the one that ends the race.
-				readLoop.catch((err: unknown) => {
-					if (err instanceof ProtocolViolation) this.#session.close();
-				});
+				// awaiting it: a violation decoded after that still closes the session.
+				// An advertisement is decoded here rather than in the session dispatch, so
+				// this is the only place a malformed one surfaces, and the cluster draft
+				// requires closing the session over it: the peer would just repeat it on the
+				// next SUBSCRIBE_NAMESPACE.
+				readLoop.catch((err: unknown) => request.abort(err));
 
 				// Wait for either the read loop or the announced to close
 				await race([readLoop, announced.closed]);
-
-				// For v14/v15: send UnsubscribeNamespace before closing
-				if (version === Version.DRAFT_14 || version === Version.DRAFT_15) {
-					try {
-						await stream.writer.u53(UnsubscribeNamespace.id);
-						const unsub = new UnsubscribeNamespace({ requestId });
-						await unsub.encode(stream.writer, version);
-					} catch {
-						// Stream might already be closed
-					}
-				}
-
-				stream.close();
-			} catch (err) {
-				stream.abort(error(err));
-				throw err;
-			}
+				await end(readLoop);
+			};
+			await request.serve(run());
 		} catch (err: unknown) {
 			const e = error(err);
 			console.warn(`subscribe_namespace error: ${reason(e)}`);
-
-			// An advertisement is decoded here rather than in the session dispatch, so this
-			// is the only place a malformed one surfaces. The cluster draft requires closing
-			// the session over those, and the stream alone is not enough: the peer would
-			// just repeat it on the next SUBSCRIBE_NAMESPACE.
-			if (e instanceof ProtocolViolation) this.#session.close();
 
 			// Abort the stream rather than letting the caller's `finally` close it cleanly.
 			// A rejected namespace subscription is a failure, and a consumer that can't tell
@@ -480,59 +731,116 @@ export class Subscriber {
 			// that will never be announced. Matches the lite subscriber.
 			announced.close(e);
 		} finally {
-			// The stream owns every advertisement it carried, so release them however it
-			// ends: a clean close, a decode error, or the peer resetting it. Without this
-			// each namespace keeps its count and the source never detaches, which would
-			// pin the path for the session even after the other source withdrew.
-			released = true;
-			for (const path of live) {
-				this.#detachAnnounce(path);
-			}
-			live.clear();
+			release();
 		}
 	}
 
 	/**
 	 * Consumes a broadcast from the connection.
 	 *
-	 * Deduplicated per path: repeat calls for the same still-live path share one reference-counted
+	 * Deduplicated per serving identity: repeat calls for the same path share one reference-counted
 	 * broadcast (and one upstream subscription). The shared broadcast closes once every caller has
 	 * closed its handle, so callers close normally.
 	 */
 	consume(path: Path.Valid): broadcast.Consumer {
-		return this.#consumes.get(path) ?? this.#consumes.insert(path, this.#createConsume(path));
+		const identity = this.#consumes.identity(path);
+		return this.#consumes.get(path, identity) ?? this.#createConsume(path, identity);
 	}
 
-	#createConsume(path: Path.Valid): broadcast.Consumer {
-		// moq-transport has no one-shot group fetch; ConsumeBroadcast rejects it. Track info
-		// is resolved by the subscribe path (the inherited resolveTrackInfo).
+	#createConsume(path: Path.Valid, identity: ReturnType<BroadcastCache["identity"]>): broadcast.Consumer {
 		const consumer = new ConsumeBroadcast();
-
+		// Registered before anyone can list the broadcast, so no reader syncs on an empty answer.
+		void this.#refuseListing(wireOf(consumer).lister());
 		void (async () => {
 			for (;;) {
 				const request = await wireOf(consumer).requested();
 				if (!request) break;
-				void this.#runSubscribe(path, request);
+				this.#streamSources.set(request, consumer);
+				void this.#runSubscribe(path, request, identity.validity?.signal);
 			}
 		})();
-
-		return consumer;
+		void (async () => {
+			for (;;) {
+				const request = await wireOf(consumer).requestedDatagrams();
+				if (!request) return;
+				void this.#runDatagram(consumer, request, identity.validity?.signal);
+			}
+		})();
+		return this.#consumes.insert(path, identity, consumer);
 	}
 
-	// The adapter is gone. If the transport has already closed, that close is the
+	// moq-transport lists no tracks here: refuse each listing until the broadcast closes, since an
+	// empty answer would claim the peer lists nothing.
+	async #refuseListing(lister: Lister): Promise<void> {
+		try {
+			for (;;) {
+				while (!lister.wanted.peek()) {
+					if (lister.closed.peek() !== undefined) return;
+					await race([Signal.race(lister.wanted, lister.closed)]);
+				}
+				lister.abort(new Error("track listing requires moq-lite-07 or newer"));
+			}
+		} finally {
+			lister.close();
+		}
+	}
+
+	// The session is gone. If the transport has already closed, that close is the
 	// error. A still-open transport, such as a GOAWAY drain, has no peer code yet,
-	// so this does not wait for it.
+	// so this does not wait for it. Either way the route failed, so a resumed track moves on.
 	async #closedSession(): Promise<Error> {
+		const closed = () => new StreamError(StreamCode.SessionClosed, { message: "session closed" });
 		const quic = this.#quic;
-		if (!quic) return new Error("session closed");
+		if (!quic) return closed();
 		return Promise.race([
 			closeError(quic),
-			new Promise<Error>((resolve) => queueMicrotask(() => resolve(new Error("session closed")))),
+			new Promise<Error>((resolve) => queueMicrotask(() => resolve(closed()))),
 		]);
 	}
 
-	async #runSubscribe(broadcast: Path.Valid, request: track.Request) {
-		const requestId = await this.#session.nextRequestId();
+	async #runSubscribe(
+		broadcast: Path.Valid,
+		request: track.Request,
+		valid?: AbortSignal,
+		known?: { producer: track.Producer; edge: bigint },
+	) {
+		const refused = unauthorized(broadcast);
+		try {
+			for (;;) {
+				const ready = await this.#auth?.ready(broadcast, "subscribe", {
+					signal: valid,
+					until: () => demandAbandoned(request.demand()),
+				});
+				if (ready !== false) break;
+				// Demand returning before we commit is not abandonment, matching the serving loop.
+				if (!isAbandoned(request.demand())) continue;
+				request.reject(new Error("subscribe abandoned before it was authorized"));
+				return;
+			}
+		} catch (err) {
+			request.reject(error(err));
+			return;
+		}
+		if (this.#denied(broadcast)) {
+			request.reject(refused);
+			return;
+		}
+
+		// An info lookup alone reads no groups, so it asks for the track's status rather than subscribing.
+		if (!known && (bounded(request.subscription.ranges ?? [{}]) || !hooks.demandSubscribed(request.demand()))) {
+			await this.#runHistory(broadcast, request, valid);
+			return;
+		}
+
+		let requestId: bigint | undefined;
+		try {
+			valid?.throwIfAborted();
+			// The allocator cancels its own wait.
+			requestId = await this.#session.nextRequestId(valid);
+		} catch (err) {
+			request.reject(error(err));
+			return;
+		}
 		if (requestId === undefined) {
 			request.reject(await this.#closedSession());
 			return;
@@ -542,116 +850,152 @@ export class Subscriber {
 
 		// Keep the request pending until SUBSCRIBE_OK supplies immutable track metadata.
 		// Group streams already wait on the alias, so early data stays behind this response.
-		const producer = hooks.pendingTrackProducer(request);
-		const subscription: Subscription = { track: producer, tail: new Tail() };
-
-		// Open the stream and wait for SUBSCRIBE_OK under a timeout. State
-		// flows back via `state` so the timeout path can clean up the stream
-		// and any registration if setup eventually finishes.
-		const state: SubscribeSetupState = {};
-		const setup = this.#openSubscribe(state, broadcast, request, subscription, requestId);
+		// Wait for SUBSCRIBE_OK while the track is wanted, since the publisher may hold its
+		// answer. State lets cancellation clean up streams and registration even if setup
+		// finishes later.
+		const state: SubscribeSetupState = { cancel: new AbortController() };
+		const deadline = new Deadline();
+		const setup = this.#openSubscribe(state, broadcast, request, requestId, deadline, known?.producer);
 
 		// The publisher can be serving before it answers, so waiting only on the response
 		// would miss the local side going away and leave it serving a track nobody reads.
 		// Demand returning before we commit is not abandonment, matching the serving loop.
+		const demand = request.demand();
 		const waitAbandoned = async (): Promise<null> => {
-			// An info-only lookup attaches no subscriber yet still waits on SUBSCRIBE_OK for
-			// the track info, so only demand that arrived and then left is abandonment.
-			while (!producer.used.peek() && producer.closed.peek() === undefined) {
-				await Signal.race(producer.used, producer.closed);
-			}
-			for (;;) {
-				await producer.unused();
-				if (producer.closed.peek() !== undefined || !producer.used.peek()) return null;
-			}
+			await demandAbandoned(demand);
+			return null;
 		};
 
-		let stream: Stream;
+		let stream: RequestStream;
+		let subscription: Subscription;
+		let binding: Binding;
 		let trackAlias: bigint;
+		// The SUBSCRIBER_PRIORITY the request went out with.
+		let priority: number;
+		const abandoned = new Error("subscribe abandoned before it was accepted");
 		try {
-			const result = await race([
-				withTimeout(
-					setup,
-					SUBSCRIBE_OK_TIMEOUT_MS,
-					`subscribe timed out after ${SUBSCRIBE_OK_TIMEOUT_MS}ms waiting for SUBSCRIBE_OK (browser stream limit reached?)`,
-				),
-				waitAbandoned(),
-			]);
-
-			if (result === null) throw new Error("subscribe abandoned before it was accepted");
-
-			stream = result.stream;
-			trackAlias = result.alias;
+			// Returning demand keeps the same setup.
+			const accepted = deadline.wait(setup);
+			for (;;) {
+				const result = await untilAborted(race([accepted, waitAbandoned()]), valid);
+				if (result !== null) {
+					stream = result.stream;
+					subscription = result.subscription;
+					binding = result.binding;
+					trackAlias = result.alias;
+					priority = result.priority;
+					break;
+				}
+				if (hooks.demandReleased(demand).peek() === undefined && demand.wanted.peek()) continue;
+				throw abandoned;
+			}
 			console.debug(`subscribe ok: id=${requestId} broadcast=${broadcast} track=${request.name}`);
 		} catch (err) {
+			// A violation on the stream already closed the session through it.
 			// A control request that timed out is not late content, so it carries its own code.
-			const e = err instanceof TimeoutError ? controlTimeout(err) : await sessionCause(this.#quic, err);
-			request.reject(e);
+			// Local abandonment must commit without yielding after the demand check.
+			const e = err === abandoned ? abandoned : await sessionCause(this.#quic, err);
+			if (known) hooks.refuseLive(known.producer, known.edge, e);
+			else request.reject(e);
 			console.warn(
 				`subscribe error: id=${requestId} broadcast=${broadcast} track=${request.name} error=${reason(e)}`,
 			);
 			// Runs now for whatever is already open, and again if `setup` settles late.
 			// Retirement is repeated because a late SUBSCRIBE_OK can register an alias after
-			// the first pass; the stream is torn down once.
-			let torn = false;
-			const cleanup = async (afterSetup: boolean) => {
-				state.cancelled = true;
+			// the first pass. The request ends once, so repeated cleanup does nothing.
+			const cleanup = () => {
+				state.cancel.abort(e);
 
-				if (state.registeredAlias !== undefined && this.#aliases.retire(state.registeredAlias, subscription)) {
-					this.#timescales.delete(state.registeredAlias);
+				// A fill stream waiting on SUBSCRIBE_OK gets nothing, and a head already started goes.
+				state.fill?.(undefined);
+				this.#fetches.delete(requestId);
+				state.subscription?.join?.cancel(e);
+				state.requests?.close();
+
+				if (
+					state.registeredAlias !== undefined &&
+					state.binding &&
+					this.#aliases.retire(state.registeredAlias, state.binding)
+				) {
+					this.#timing.delete(state.registeredAlias);
 				}
 
-				if (!state.stream || torn) return;
-
-				// A SUBSCRIBE still being written must not be torn down from here. Aborting a
-				// Web Stream waits for the in-flight write, so the request can still reach the
-				// peer while the abort destroys the stream we would have cancelled on. Setup
-				// unwinds on the cancelled flag once that write lands, and its pass below has
-				// the finished picture.
-				if (!state.sent && !afterSetup) return;
-				torn = true;
-
-				// Once the SUBSCRIBE is out the publisher may be serving, whether or not it has
-				// answered yet: data streams are independent of the request stream. Aborting says
-				// nothing on v14-16, where the request rides a virtual stream whose reset is
-				// local, so the UNSUBSCRIBE has to go out explicitly.
-				if (state.sent && !state.rejected) await this.#cancelSubscribe(state.stream, requestId);
-				state.stream.abort(e);
+				// A refusal already ended the request, so end ours cleanly: a reset would tell the
+				// publisher we failed.
+				if (state.rejected) state.stream?.close();
+				else state.stream?.abort(e);
 			};
 
 			// Tear down what is already open rather than waiting on `setup`. A peer that
 			// opened the stream and then went quiet never settles it, and deferring would
-			// leave the request outstanding for the life of the session -- which is the
-			// timeout case, not a rare one.
-			void cleanup(false);
-			setup.then(
-				() => cleanup(true),
-				() => cleanup(true),
-			);
+			// leave the request outstanding for the life of the session.
+			cleanup();
+			setup.then(cleanup, cleanup);
 			return;
 		}
 
+		const producer = subscription.track;
+		if (state.requests) void this.#runFills(broadcast, producer, state.requests, valid);
+		let disposeGrant: Dispose | undefined;
+		// Ends the joining FETCH with the subscription.
+		const joining = new AbortController();
 		try {
-			// Which terminal fired decides whether we owe the publisher a cancellation, so
-			// tag them rather than racing bare promises.
+			if (subscription.join && !isDraft20(this.#session.version)) {
+				void this.#runJoiningFetch(subscription, requestId, priority, joining.signal);
+			}
+
+			// Which terminal fired decides how the track closes, so tag them rather than
+			// racing bare promises.
 			const publisherEnded = Symbol("publisher");
 			const localEnded = Symbol("local");
+			const revokedEnded = Symbol("revoked");
 			const idle = Symbol("idle");
+			// History readers may still want the track once its live part is no longer read, so
+			// this wake stops serving without the demand re-check `idle` takes.
+			const historyEnded = Symbol("history");
+			const historical = known
+				? this.#historyOnly(producer, known.edge).then(() => historyEnded)
+				: new Promise<never>(() => {});
+
+			// Losing the grant ends the subscription, leaving the session alone.
+			let revoke!: () => void;
+			const revoked = new Promise<typeof revokedEnded>((resolve) => {
+				revoke = () => resolve(revokedEnded);
+			});
+			disposeGrant = this.#grant?.subscribe(() => {
+				if (this.#denied(broadcast)) revoke();
+			});
+			// The grant may have shrunk during setup, before this watcher existed.
+			if (this.#denied(broadcast)) revoke();
 
 			// Terminal conditions settle at most once (PublishDone, track close = local
-			// unsubscribe); race them once so the demand loop doesn't re-subscribe each pass.
+			// unsubscribe, a revoked grant); race them once so the demand loop doesn't
+			// re-subscribe each pass.
+			const unanswered = new Signal(0);
 			const done = race([
-				this.#runPublishDone(stream, subscription).then(() => publisherEnded),
-				producer.closed.then(() => localEnded),
+				this.#runPublishDone(stream, subscription, broadcast, unanswered).then(() => publisherEnded),
+				hooks.trackReleased(producer).then(() => localEnded),
+				revoked,
 			]);
+			const stopped = Promise.withResolvers<void>();
+			const updates = this.#runUpdates(
+				stream,
+				requestId,
+				producer,
+				priority,
+				unanswered,
+				race([done, stopped.promise]),
+			);
 
 			// Serve until a terminal condition fires or the last local subscriber leaves. The unused
 			// wake is level-triggered: re-check demand so a subscriber that returns before we tear
 			// down resumes on the same stream.
 			let terminal = localEnded;
+			const demand = producer.demand();
 			for (;;) {
-				const reason = await race([done, producer.unused().then(() => idle)]);
-				if (reason === idle && producer.closed.peek() === undefined && producer.used.peek()) continue;
+				const reason = await race([done, unwanted(demand).then(() => idle), historical]);
+				if (reason === idle && hooks.demandReleased(demand).peek() === undefined && demand.wanted.peek())
+					continue;
 				terminal = reason;
 				break;
 			}
@@ -660,25 +1004,349 @@ export class Subscriber {
 			// reopens the window the demand re-check above just closed, and a subscriber that
 			// returned during it would be closed by this line. The lite subscriber closes
 			// straight out of its loop for the same reason.
-			producer.close();
+			if (known && terminal === publisherEnded && !hooks.trackFinished(producer)) {
+				const largest = producer.largest();
+				hooks.endTrack(producer, { group: largest ? largest.group + 1n : 0n, frame: 0 });
+			}
+			if (terminal === revokedEnded) {
+				console.info(`subscription no longer authorized: broadcast=${broadcast} track=${request.name}`);
+				hooks.abortTrack(producer, refused);
+			} else {
+				// Only a received end declares one; a copy nobody wants anymore is released, not finished.
+				if (!known) hooks.releaseTrack(producer);
+			}
 
-			// The publisher already ended the request, so there is nothing to cancel. Sending
-			// UNSUBSCRIBE here would name a request it has already torn down.
-			if (terminal !== publisherEnded) await this.#cancelSubscribe(stream, requestId);
+			// Closing settled `done`, so an update still being written finishes and nothing starts
+			// another. Its bytes must not interleave with the close.
+			stopped.resolve();
+			await updates;
 
 			stream.close();
 			console.debug(`subscribe close: id=${requestId} broadcast=${broadcast} track=${request.name}`);
 		} catch (err) {
+			stream.abort(err);
 			const e = await sessionCause(this.#quic, err);
-			producer.close(this.#localClose ? undefined : e);
-			stream.abort(e);
+			if (known) hooks.refuseLive(producer, known.edge, e);
+			else hooks.abortTrack(producer, e);
 			console.warn(
 				`subscribe error: id=${requestId} broadcast=${broadcast} track=${request.name} error=${reason(e)}`,
 			);
 		} finally {
+			joining.abort();
+			if (subscription.datagrams) {
+				const shared = subscription.datagrams;
+				shared.dispose();
+				const closed = hooks.trackReleased(producer).peek();
+				if (closed instanceof Error) hooks.abortDatagrams(shared.producer, closed);
+				else if (hooks.trackFinished(producer)) shared.producer.finish();
+				else shared.producer.close();
+			}
+			if (known) hooks.cacheTrack(producer);
+			// A track end already settled the head; anything else leaves it for a later join.
+			subscription.join?.cancel(new Error("subscription ended"));
+			for (const id of subscription.fetchIds) this.#fetches.delete(id);
+			disposeGrant?.();
 			// Only the owner tears down the alias metadata: a later subscription may have
 			// reclaimed the alias and installed its own timescale.
-			if (this.#aliases.retire(trackAlias, subscription)) this.#timescales.delete(trackAlias);
+			if (this.#aliases.retire(trackAlias, binding)) this.#timing.delete(trackAlias);
+		}
+	}
+
+	#needsLive(producer: track.Producer, edge: bigint): boolean {
+		if (hooks.trackFinished(producer) || !hooks.subscribing(producer).peek()) return false;
+		const ranges = hooks.requested(producer).peek()?.ranges ?? [];
+		if (!bounded(ranges)) return true;
+		// Every range ends, at a time, so the end is known.
+		return (wireSpan(ranges).end ?? 0n) > edge;
+	}
+
+	async #historyOnly(producer: track.Producer, edge: bigint): Promise<void> {
+		while (this.#needsLive(producer, edge) && hooks.trackReleased(producer).peek() === undefined) {
+			await Signal.race(hooks.requested(producer), hooks.subscribing(producer), hooks.trackReleased(producer));
+		}
+	}
+
+	// A bounded read can be entirely below Largest, including on a finished track that refuses
+	// SUBSCRIBE. Learn its properties without subscribing, then let its misses ask FETCHes.
+	async #runHistory(broadcast: Path.Valid, request: track.Request, valid?: AbortSignal) {
+		const stop = new AbortController();
+		const signal = valid ? AbortSignal.any([valid, stop.signal]) : stop.signal;
+		const revoked = this.#grant?.subscribe(() => {
+			if (this.#denied(broadcast)) stop.abort(unauthorized(broadcast));
+		});
+		let stream: RequestStream | undefined;
+		let producer: track.Producer | undefined;
+		let fills: Promise<void> | undefined;
+		const deadline = new Deadline();
+		try {
+			const setup = async () => {
+				const id = await this.#session.nextRequestId(signal);
+				if (id === undefined) throw await this.#closedSession();
+				stream = await RequestStream.open(this.#session, deadline, { quic: this.#quic, signal });
+				if (signal.aborted) {
+					stream.abort(signal.reason);
+					signal.throwIfAborted();
+				}
+				await Message.write(
+					stream.writer,
+					TrackStatusRequest.id,
+					new TrackStatusRequest({
+						requestId: id,
+						trackNamespace: broadcast,
+						trackName: request.name,
+					}),
+					this.#session.version,
+				);
+				const response = await stream.next();
+				if (response?.type === RequestError.id) {
+					const err = await RequestError.decode(response.reader, this.#session.version);
+					throw new Error(
+						requestReason(err.errorCode, err.reasonPhrase, "track_status", this.#session.version),
+					);
+				}
+				if (response?.type !== TrackStatusOk.id) throw new ProtocolViolation("expected TRACK_STATUS_OK");
+				try {
+					return await TrackStatusOk.decode(response.reader, this.#session.version);
+				} catch (err) {
+					throw malformed(err, "TRACK_STATUS_OK");
+				}
+			};
+			const ok = await untilAborted(
+				race([
+					deadline.wait(setup()),
+					unwanted(request.demand()).then((): never => {
+						throw new Error("history read abandoned");
+					}),
+				]),
+				signal,
+			);
+			stream?.close();
+			if (this.#denied(broadcast)) throw unauthorized(broadcast);
+			const cache = ok.properties.maxCacheDuration;
+			if (cache !== undefined && cache > BigInt(Number.MAX_SAFE_INTEGER))
+				throw new RangeError("max cache duration exceeds safe milliseconds");
+			const staged = hooks.stageRequest(request, {
+				timescale: ok.properties.timescale,
+				priority: fromWire(ok.properties.priority ?? DEFAULT_WIRE),
+				// No MAX_CACHE_DURATION sets no publisher limit, not the authored default.
+				maxAge: cache === undefined ? null : Duration.millis(Number(cache)),
+				ietf: this.#session.version,
+			});
+			producer = staged.producer;
+			// Only FETCH feeds this copy. Mark it live if a later widening opens SUBSCRIBE.
+			if (ok.largest) hooks.reportedGroup(producer, ok.largest.groupId);
+			const requests = producer.requests();
+			fills = this.#runFills(broadcast, producer, requests, signal);
+			staged.commit();
+			const subscribing = hooks.subscribing(producer);
+			for (;;) {
+				if (hooks.trackReleased(producer).peek() !== undefined) return;
+				const subscription = hooks.requested(producer).peek();
+				if (!subscription) {
+					hooks.releaseTrack(producer);
+					return;
+				}
+				const edge = (producer.largest()?.group ?? ok.largest?.groupId ?? -1n) + 1n;
+				if (this.#needsLive(producer, edge)) {
+					await this.#runSubscribe(broadcast, request, signal, { producer, edge });
+					continue;
+				}
+				await untilAborted(
+					Promise.resolve(Signal.race(hooks.requested(producer), subscribing, hooks.trackReleased(producer))),
+					signal,
+				);
+			}
+		} catch (cause) {
+			const err = await sessionCause(this.#quic, cause);
+			stream?.abort(err);
+			request.reject(err);
+		} finally {
+			stop.abort();
+			revoked?.();
+			if (producer) hooks.releaseTrack(producer);
+			await fills;
+		}
+	}
+
+	// One handler per received track. Each fill owns its network request, and cancellation of
+	// the track stops and joins every job before releasing the handler.
+	async #runFills(broadcast: Path.Valid, producer: track.Producer, requests: Requests, valid?: AbortSignal) {
+		const stop = new AbortController();
+		const signal = valid ? AbortSignal.any([valid, stop.signal]) : stop.signal;
+		const released = hooks
+			.trackReleased(producer)
+			.subscribe(() => stop.abort(hooks.trackReleased(producer).peek()));
+		const jobs = new Set<Promise<void>>();
+		try {
+			for (;;) {
+				const fill = await untilAborted(requests.requestedFill(), signal);
+				if (!fill) break;
+				const run = async () => {
+					try {
+						// The join may already bring a miss in this run. Let it answer first instead
+						// of fetching the same head twice.
+						const join = this.#joins.get(producer);
+						if (join && fill.start <= join.key && fill.end > join.key) {
+							await untilAborted(join.settled, signal);
+							// A failed join costs that head. Retrying it as standalone would hide a publisher bug.
+							if (fill.isWanted(join.key))
+								fill.refuseGroups(
+									join.key,
+									join.key + 1n,
+									new NotFound("joining FETCH did not provide the head"),
+								);
+						}
+						for (let run = wantedRuns(fill)[0]; run; run = wantedRuns(fill)[0]) {
+							await this.#runRangeFetch(broadcast, producer, { fill, ...run, signal });
+						}
+					} catch (cause) {
+						fill.refuseGroups(fill.start, fill.end, error(cause));
+					} finally {
+						fill.close();
+					}
+				};
+				const job = run();
+				jobs.add(job);
+				void job.then(() => jobs.delete(job));
+			}
+		} catch (cause) {
+			if (!signal.aborted) hooks.abortTrack(producer, error(cause));
+		} finally {
+			stop.abort();
+			released();
+			requests.close();
+			await Promise.all(jobs);
+		}
+	}
+
+	async #runRangeFetch(
+		broadcast: Path.Valid,
+		producer: track.Producer,
+		options: { fill: FillGroups; start: bigint; end: bigint; signal: AbortSignal },
+	) {
+		const { fill, start, end: until, signal } = options;
+		const version = this.#session.version;
+		let stream: RequestStream | undefined;
+		let id: bigint | undefined;
+		let receiving: RangeFetch | undefined;
+		const accepted = Promise.withResolvers<RangeFetch | undefined>();
+		const stop = new AbortController();
+		const active = AbortSignal.any([signal, stop.signal]);
+		const abandoned = async (): Promise<never> => {
+			while (!receiving) {
+				if (!wantedRuns(fill).some((run) => run.start < until && run.end > start))
+					throw new StreamError(StreamCode.Cancel);
+				await untilAborted(Promise.resolve(fillChanged(fill)), active);
+			}
+			await untilAborted(receiving.unwanted(), active);
+			throw new StreamError(StreamCode.Cancel);
+		};
+		const run = async () => {
+			id = await this.#session.nextRequestId(active);
+			active.throwIfAborted();
+			if (id === undefined) throw await this.#closedSession();
+			this.#ranges.set(id, accepted.promise);
+			stream = new RequestStream(await this.#session.openBi({ signal: active }), this.#session, this.#quic);
+			if (active.aborted) {
+				stream.abort(active.reason);
+				active.throwIfAborted();
+			}
+			const last = until - 1n;
+			const namespace = { trackNamespace: broadcast, trackName: producer.name };
+			await Message.write(
+				stream.writer,
+				Fetch.id,
+				new Fetch({
+					requestId: id,
+					subscriberPriority: toWire(fill.priority),
+					groupOrder: "ascending",
+					type: isDraft20(version)
+						? {
+								kind: "filtered",
+								...namespace,
+								filter: { kind: "absolute", startGroup: start, startObject: 0n, endGroup: last },
+							}
+						: {
+								kind: "standalone",
+								...namespace,
+								start: { group: start, object: 0n },
+								end: { group: last, object: 0n },
+							},
+				}),
+				version,
+			);
+			const response = await stream.next();
+			if (response?.type === RequestError.id) {
+				const err = await RequestError.decode(response.reader, version);
+				throw new Error(requestReason(err.errorCode, err.reasonPhrase, "fetch", version));
+			}
+			// FETCH_OK through draft-22, REQUEST_OK from draft-23 on; each refuses the other's.
+			if (response?.type !== FetchOk.idFor(version)) throw new ProtocolViolation("expected FETCH_OK");
+			let ok: FetchOk;
+			try {
+				ok = await FetchOk.decode(response.reader, version);
+			} catch (err) {
+				throw new ProtocolViolation(`malformed FETCH_OK: ${reason(error(err))}`);
+			}
+			active.throwIfAborted();
+			const end = ok.endLocation;
+			// Draft-23 has no End Location: the answer ends at its LARGEST_OBJECT, inclusive like
+			// draft-22's End Location, or without one at the end this FETCH asked for (section 3.2).
+			const requested = isDraft23(version) && ok.largest === undefined;
+			const whole = requested || (!isDraft20(version) && end.group === last && end.object === 0n);
+			if (isDraft20(version) && !requested && (end.group < start || end.group > last))
+				throw new ProtocolViolation("FETCH_OK's End Location is outside the requested range");
+			if (!whole && (end.group < start || (end.group === start && end.object === 0n && !isDraft20(version))))
+				throw new NotFound("empty FETCH");
+			const covered = whole
+				? last
+				: end.object === 0n && !isDraft20(version)
+					? min(end.group - 1n, last)
+					: min(end.group, last);
+			const bound =
+				whole || end.group > last || (end.object === 0n && !isDraft20(version))
+					? undefined
+					: end.object + (isDraft20(version) ? 1n : 0n);
+			if (bound !== undefined && bound > BigInt(Number.MAX_SAFE_INTEGER))
+				throw new ProtocolViolation("FETCH_OK Object ID exceeds the model's safe range");
+			if (ok.endOfTrack)
+				hooks.endTrack(producer, {
+					group: end.group + (whole || isDraft20(version) || end.object > 0n ? 1n : 0n),
+					frame: 0,
+				});
+			if (covered < last)
+				fill.refuseGroups(covered + 1n, until, new NotFound("FETCH ended before the requested range"));
+			const info = await producer.info();
+			active.throwIfAborted();
+			receiving = new RangeFetch({
+				fill,
+				first: start,
+				track: producer,
+				timescale: ok.properties.timescale ?? info.timescale ?? undefined,
+				last: covered,
+				bound: bound === undefined ? undefined : Number(bound),
+				version,
+			});
+			accepted.resolve(receiving);
+			const ended = stream.next().then((message) => {
+				if (message !== undefined) throw new ProtocolViolation("unexpected message after FETCH_OK");
+				return receiving?.done;
+			});
+			await race([receiving.done, ended]);
+			stream.close();
+		};
+		try {
+			await untilAborted(race([run(), abandoned()]), signal);
+		} catch (cause) {
+			const err = await sessionCause(this.#quic, cause);
+			receiving?.cancel(err);
+			fill.refuseGroups(start, until, err);
+			stream?.abort(err);
+			if (err instanceof ProtocolViolation) this.#fail(err.code, err.message);
+		} finally {
+			stop.abort();
+			accepted.resolve(undefined);
+			if (id !== undefined) this.#ranges.delete(id);
 		}
 	}
 
@@ -691,133 +1359,404 @@ export class Subscriber {
 	 * is only a hint: a peer may send 0 regardless, so 0 waits out the grace. A request
 	 * stream that FINs without PUBLISH_DONE is a protocol violation.
 	 */
-	async #runPublishDone(stream: Stream, subscription: Subscription): Promise<void> {
+	async #runPublishDone(
+		stream: RequestStream,
+		subscription: Subscription,
+		broadcast: Path.Valid,
+		unanswered: Signal<number>,
+	): Promise<void> {
 		const version = this.#session.version;
-		if (await stream.reader.done()) throw new ProtocolViolation("subscribe stream ended without PUBLISH_DONE");
-		const typeId = await stream.reader.u53();
-		if (typeId !== PublishDone.id) {
-			throw new ProtocolViolation(`unexpected message on a subscription: 0x${typeId.toString(16)}`);
+		// A refused update is followed by PUBLISH_DONE, which ends the subscription, so no
+		// further answer is owed.
+		let refused = false;
+		let framed: Framed | undefined;
+		for (;;) {
+			framed = await stream.next();
+			if (framed === undefined) throw new ProtocolViolation("subscribe stream ended without PUBLISH_DONE");
+			const { type } = framed;
+			if (type === PublishDone.id) break;
+			const answer = (type === RequestOk.id || type === RequestError.id) && !refused && unanswered.peek() > 0;
+			if (!answer) throw new ProtocolViolation(`unexpected message on a subscription: 0x${type.toString(16)}`);
+			if (type === RequestOk.id) {
+				await RequestOk.decode(framed.reader, version);
+				unanswered.update((count) => count - 1);
+			} else {
+				const err = await RequestError.decode(framed.reader, version);
+				console.debug(`subscription update refused: ${err.reasonPhrase}`);
+				refused = true;
+			}
 		}
-		const done = await PublishDone.decode(stream.reader, version);
+		const done = await PublishDone.decode(framed.reader, version);
+		// A revocation reads the same as one from a moq-lite peer.
+		// Draft-23's EXPIRED_AUTH_TOKEN reads as the UNAUTHORIZED an earlier publisher sends for
+		// the same end. Before draft-23 the value is unassigned and stays the peer's code.
+		if (
+			done.statusCode === PublishDoneStatus.UNAUTHORIZED ||
+			(done.statusCode === PublishDoneStatus.EXPIRED_AUTH_TOKEN && isDraft23(version))
+		)
+			throw unauthorized(broadcast);
+		// The peer's code, as a moq-lite MALFORMED_TRACK reset reads, so a consumer can tell a
+		// malformed upstream apart from a relay bug.
+		if (done.statusCode === PublishDoneStatus.MALFORMED_TRACK) {
+			throw new StreamError(StreamCode.MalformedTrack, {
+				message: `publish done: malformed track reason=${done.reasonPhrase}`,
+			});
+		}
 		if (!publishDoneClean(done.statusCode, version)) {
 			throw new Error(`publish done: status=0x${done.statusCode.toString(16)} reason=${done.reasonPhrase}`);
 		}
 		const count = done.streamCount;
 
-		const { tail, track } = subscription;
+		const { tail, track, join } = subscription;
 		const complete = () => count > 0n && BigInt(tail.streams) >= count;
-		await tail.settle(complete, track.closed);
+		await tail.settle(complete, hooks.trackReleased(track));
+		// SUBSCRIPTION_ENDED ends just this subscription, so the copy fails rather than declare an
+		// end the track may run past: a later reader subscribes afresh, and its groups continue.
+		// A head nothing claimed may be run past the same way, so it is cancelled, not finished.
+		if (done.statusCode !== PublishDoneStatus.TRACK_ENDED) {
+			throw new Error(`publish done: subscription ended reason=${done.reasonPhrase}`);
+		}
+		if (subscription.datagrams) {
+			await this.#datagramsRouted();
+			subscription.datagrams.producer.finish();
+		}
+		// The track ended and every stream is accounted for, so no tail is coming: a head nothing
+		// claimed is its whole group. A draft-18 joining FETCH is not in the Stream Count; its
+		// head held the settle.
+		if (hooks.trackReleased(track).peek() === undefined) join?.end();
 	}
 
 	/**
-	 * Tell the publisher to stop serving a subscription we are walking away from.
-	 *
-	 * v14-16 cancel with UNSUBSCRIBE (draft-16 section 9.12), which is what lets the
-	 * publisher destroy the subscription (section 5.1.1); v17+ removed the message and
-	 * rely on the stream reset instead. Every path that abandons an Established
-	 * subscription goes through here, because those versions carry the request over a
-	 * virtual stream whose reset never reaches the peer.
+	 * Follow the aggregate subscriber priority upstream until `done` settles with REQUEST_UPDATE,
+	 * each under a Request ID of its own. The answer comes back on this stream, so one update is
+	 * in flight at a time and changes meanwhile coalesce. No draft lets an update change the
+	 * group order, so it stays as asked.
 	 */
-	async #cancelSubscribe(stream: Stream, requestId: bigint) {
+	async #runUpdates(
+		stream: RequestStream,
+		requestId: bigint,
+		producer: track.Producer,
+		sent: number,
+		unanswered: Signal<number>,
+		done: Promise<unknown>,
+	): Promise<void> {
 		const version = this.#session.version;
-		if (version !== Version.DRAFT_14 && version !== Version.DRAFT_15 && version !== Version.DRAFT_16) return;
+		const stopped = done.then(
+			() => null,
+			() => null,
+		);
+		const stop = new AbortController();
+		void stopped.then(() => stop.abort());
 
+		for (;;) {
+			// With no subscriber left there is nothing to follow: the subscription is ending, or
+			// keeps what it last asked for until one returns, as on lite and in Rust.
+			const subscription = hooks.requested(producer).peek();
+			const wanted = toWire(rangesPolicy(subscription?.ranges ?? []).priority);
+			if (!subscription || wanted === sent || unanswered.peek() > 0) {
+				const disposes: Dispose[] = [];
+				const wake = new Promise<void>((resolve) => {
+					disposes.push(
+						hooks.requested(producer).changed(() => resolve()),
+						unanswered.changed(() => resolve()),
+					);
+				});
+				await race([wake, stopped]);
+				for (const dispose of disposes) dispose();
+				if (stop.signal.aborted) return;
+				continue;
+			}
+
+			let own: bigint | undefined;
+			try {
+				own = await this.#session.nextRequestId(stop.signal);
+			} catch {
+				return;
+			}
+			if (own === undefined) return;
+
+			const parameters = new Parameters();
+			parameters.subscriberPriority = wanted;
+			const update = new SubscribeUpdate({ requestId: own, parameters });
+			let message: Uint8Array;
+			try {
+				message = await Message.frame(stream.writer.version, SubscribeUpdate.id, update, version);
+			} catch (err) {
+				// Nothing reached the wire, but the track can no longer follow its subscribers.
+				console.warn(`subscribe update failed: id=${requestId} error=${reason(error(err))}`);
+				hooks.abortTrack(producer, error(err));
+				return;
+			}
+			// Counted before writing: the answer can be read before the write's promise resolves.
+			unanswered.update((count) => count + 1);
+			try {
+				await stream.writer.write(message);
+			} catch {
+				// The publisher stopped reading; its responses decide how the track ends.
+				return;
+			}
+			sent = wanted;
+			console.debug(`subscribe update: id=${requestId} priority=${wanted}`);
+		}
+	}
+
+	/**
+	 * Fetch the head of a draft-18 join's group, and keep the request open until the head is
+	 * in or the subscription ends.
+	 *
+	 * It asks for the group SUBSCRIBE_OK names as Largest, from object 0 up to Largest, with a
+	 * Relative Joining FETCH (offset 0) on its own request, outside PUBLISH_DONE's Stream Count.
+	 * The objects arrive on a fetch stream that {@link handleFetch} writes into the
+	 * {@link Join}. As in the Rust subscriber, a refusal or a failed request costs only the
+	 * head, and the request has no deadline of its own: it lives as long as the subscription.
+	 * A malformed answer closes the session, as on any request.
+	 */
+	async #runJoiningFetch(subscription: Subscription, subscribeId: bigint, priority: number, signal: AbortSignal) {
+		const join = subscription.join;
+		if (!join) return;
+		const version = this.#session.version;
+		let request: RequestStream | undefined;
 		try {
-			await stream.writer.u53(Unsubscribe.id);
-			await new Unsubscribe({ requestId }).encode(stream.writer, version);
-		} catch {
-			// The stream may already be gone; there is nothing further to tell the peer.
+			const fetchId = await this.#session.nextRequestId(signal);
+			if (fetchId === undefined) throw await this.#closedSession();
+			// Registered before the FETCH goes out: its stream can overtake FETCH_OK. It stays
+			// until the subscription ends, so a head that lands after a whole group won the
+			// key is read away rather than refused.
+			this.#fetches.set(fetchId, Promise.resolve(subscription));
+			subscription.fetchIds.push(fetchId);
+
+			request = new RequestStream(await this.#session.openBi({ signal }), this.#session, this.#quic);
+			if (signal.aborted) {
+				request.abort(signal.reason);
+				signal.throwIfAborted();
+			}
+			const msg = new Fetch({
+				requestId: fetchId,
+				type: { kind: "relativeJoining", subscription: subscribeId, offset: 0n },
+				subscriberPriority: priority,
+				groupOrder: "ascending",
+			});
+			await Message.write(request.writer, Fetch.id, msg, version);
+			console.debug(`joining fetch: id=${fetchId} group=${join.key}`);
+
+			const response = await untilAborted(request.next(), signal);
+			if (response === undefined) throw new Error("joining FETCH ended before its response");
+			if (response.type === RequestError.id) {
+				const err = await RequestError.decode(response.reader, version);
+				const why = requestReason(err.errorCode, err.reasonPhrase, "fetch", version);
+				throw new Error(`joining FETCH refused: ${why}`);
+			}
+			if (response.type !== FetchOk.idFor(version)) {
+				throw new ProtocolViolation(`unexpected answer to FETCH: 0x${response.type.toString(16)}`);
+			}
+			try {
+				await FetchOk.decode(response.reader, version);
+			} catch (err) {
+				throw new ProtocolViolation(`malformed FETCH_OK: ${reason(error(err))}`);
+			}
+
+			// The answer is in; the head arrives on the fetch stream, or never. The request stays
+			// read meanwhile: a reset means its fetch stream cannot be trusted to come, while a
+			// FIN only ends the publisher's half.
+			const ended = request.next().then((framed) => {
+				if (framed !== undefined) {
+					throw new ProtocolViolation(`unexpected message after FETCH_OK: 0x${framed.type.toString(16)}`);
+				}
+				return join.settled;
+			});
+			await untilAborted(Promise.race([join.settled, ended]), signal);
+			request.close();
+		} catch (err) {
+			const e = error(err);
+			if (e instanceof ProtocolViolation) {
+				request?.abort(e);
+				this.#fail(e.code, e.message);
+			} else if (signal.aborted) {
+				request?.cancel();
+				request?.close();
+			} else {
+				request?.abort(e);
+				console.debug(`joining FETCH failed, joining at the next whole group: ${reason(e)}`);
+			}
+			join.refuse(e);
 		}
 	}
 
 	// Opens the subscribe stream, sends SUBSCRIBE, and reads the response.
 	// `state` is populated as soon as the stream opens and again when the
-	// trackAlias is registered, so the caller can clean both up on timeout
+	// trackAlias is registered, so the caller can clean both up once it gives up,
 	// even before this promise settles.
 	async #openSubscribe(
 		state: SubscribeSetupState,
 		broadcast: Path.Valid,
 		request: track.Request,
-		subscription: Subscription,
 		requestId: bigint,
-	): Promise<{ stream: Stream; alias: bigint }> {
+		deadline: Deadline,
+		known?: track.Producer,
+	): Promise<{
+		stream: RequestStream;
+		subscription: Subscription;
+		binding: Binding;
+		alias: bigint;
+		priority: number;
+	}> {
 		const version = this.#session.version;
 
-		state.stream = await this.#session.openBi();
+		const cancelled = state.cancel.signal;
+		state.stream = await RequestStream.open(this.#session, deadline, { quic: this.#quic, signal: cancelled });
 
-		// The timeout can fire while the open is still in flight, in which case cleanup ran
-		// with nothing to release. Bail now that the stream is recorded, so settling this
-		// promise hands it back to be torn down.
-		if (state.cancelled) throw new Error("subscribe cancelled before it was sent");
+		// Cleanup can run as the open hands over its stream, with nothing to release. Bail now
+		// that the stream is recorded, so settling this promise hands it back to be torn down.
+		if (cancelled.aborted) throw new Error("subscribe cancelled before it was sent");
 
-		await state.stream.writer.u53(Subscribe.id);
+		this.#aliases.resubscribe({ broadcast, name: request.name });
+		// A live join already placed starts at its group, as a time start would.
+		const held = wireHeld(request.subscription);
+		const ranges = placedAsTimes(held.ranges, held.placed);
+		const bounds = wireSpan(ranges);
+		const start = wireStart(ranges);
 		const msg = new Subscribe({
 			requestId,
 			trackNamespace: broadcast,
 			trackName: request.name,
+			// Read now, since a subscriber can join while the stream opened. Updates follow it.
 			subscriberPriority: toWire(request.priority),
-			// No fill is requested: the fill's fetch stream and the live subscription split
-			// the group across two streams, and this subscriber does not reassemble them into
-			// one group yet. A lenient publisher (like ours) replays the whole in-range group
-			// on the subscription instead; a strict one only delivers from the next published
-			// object, and that mid-group stream is dropped, degrading the join to the next
-			// group boundary.
-			filter: joinFilter(version),
+			// Fixed for the subscription's life: no REQUEST_UPDATE parameter carries it.
+			groupOrder: rangesPolicy(request.subscription.ranges ?? []).order,
+			// A known start is absolute, except group 0, which joins live with no filter. A Next
+			// Object join recovers its head through a fetch stream (see {@link Join}). Fixed for
+			// the subscription's life.
+			...joinFilter(version, start),
 		});
-		await msg.encode(state.stream.writer, version);
-		state.sent = true;
+		if (msg.fill) {
+			// The fill names this request and can overtake SUBSCRIBE_OK, so it waits on it here.
+			const accepted = Promise.withResolvers<Subscription | undefined>();
+			this.#fetches.set(requestId, accepted.promise);
+			state.fill = accepted.resolve;
+		}
+		await Message.write(state.stream.writer, Subscribe.id, msg, version);
 
-		// The caller may have given up while that write was in flight. It deliberately left
-		// the stream alone, so unwind here and let its cleanup send the cancellation now that
-		// the SUBSCRIBE has actually reached the peer.
-		if (state.cancelled) throw new Error("subscribe cancelled while it was being sent");
+		// The caller may have given up while that write was in flight, resetting the request
+		// under it.
+		if (cancelled.aborted) throw new Error("subscribe cancelled while it was being sent");
 		console.debug(`subscribe written: id=${requestId} broadcast=${broadcast} track=${request.name}`);
 
-		const respTypeId = await state.stream.reader.u53();
-		if (respTypeId !== SubscribeOk.id) {
-			let reasonPhrase = "unknown error";
+		const response = await state.stream.next();
+		if (response === undefined) throw new Error("subscription ended before its response");
+		if (response.type !== SubscribeOk.id) {
+			let refused: RequestError | undefined;
 			try {
-				if (respTypeId === RequestError.id) {
-					const err =
-						version === Version.DRAFT_14
-							? await SubscribeError.decode(state.stream.reader, version)
-							: await RequestError.decode(state.stream.reader, version);
-					reasonPhrase = requestReason(err.errorCode, err.reasonPhrase, "subscribe", version);
+				if (response.type === RequestError.id) {
+					refused = await RequestError.decode(response.reader, version);
+					// Only a well-formed refusal ended the request; cleanup resets anything else.
+					state.rejected = true;
 				}
 			} catch {
 				// Decoding error response failed, use default message
 			}
-			state.rejected = true;
-			throw new Error(`SUBSCRIBE error: ${reasonPhrase}`);
+			if (!refused) throw new Error("SUBSCRIBE error: unknown error");
+			throw new SubscribeRefused(refused.errorCode, refused.reasonPhrase, refused.retryInterval, version);
 		}
 
-		const ok = await SubscribeOk.decode(state.stream.reader, version);
-		if (state.cancelled) throw new Error("subscribe cancelled before acceptance");
-		request.accept({ priority: fromWire(ok.properties.priority ?? 128) });
+		const ok = await SubscribeOk.decode(response.reader, version);
+		if (cancelled.aborted) throw new Error("subscribe cancelled before acceptance");
+		const maxCacheDuration = ok.properties.maxCacheDuration;
+		if (maxCacheDuration !== undefined && maxCacheDuration > BigInt(Number.MAX_SAFE_INTEGER)) {
+			// Its groups may have overtaken this answer; they are dropped rather than left waiting.
+			this.#aliases.refuse(ok.trackAlias, { broadcast, name: request.name });
+			throw new RangeError("max cache duration exceeds safe milliseconds");
+		}
+		// Staged until the answer is written in below, so no reader sees the track before its
+		// Largest and start.
+		const staged = known
+			? undefined
+			: hooks.stageRequest(request, {
+					// No TIMESCALE means no timeline, and the track must not claim one when served onward.
+					timescale: ok.properties.timescale,
+					priority: fromWire(ok.properties.priority ?? DEFAULT_WIRE),
+					// No MAX_CACHE_DURATION sets no publisher limit, not the authored default.
+					maxAge: maxCacheDuration === undefined ? null : Duration.millis(Number(maxCacheDuration)),
+					ietf: version,
+				});
+		const producer = known ?? staged?.producer;
+		if (!producer) throw new Error("subscription has no track");
+		hooks.receiveTrack(producer);
+		// Its publisher starts a time anchor at the first group at or after it, so its readers do
+		// too, rather than at an earlier group the copy happens to hold.
+		hooks.startsAtKeys(producer);
+		if (!known) state.requests = producer.requests();
+		const tail = new Tail();
+		const subscription: Subscription = {
+			track: producer,
+			tail,
+			timescale: ok.properties.timescale,
+			fetchIds: [],
+		};
+		const binding = subscription;
+		state.binding = binding;
+		// A live join starts at Largest's group: a filterless one from its first object, and Next
+		// Object after Largest, so the joining FETCH or the fill brings that group's head. With no
+		// Largest the track is empty and every group whole. A draft-22 fill is one of the
+		// subscription's own streams, so the Stream Count already waits for it.
+		const live = msg.filter.kind !== "absolute";
+		if (msg.filter.kind === "nextObject" && ok.largest) {
+			subscription.join = new Join(ok.largest.groupId, tail, { counted: msg.fill !== undefined });
+			const join = subscription.join;
+			this.#joins.set(producer, join);
+			void join.settled.then(() => {
+				if (this.#joins.get(producer) === join) this.#joins.delete(producer);
+			});
+		}
+		if (msg.fill) subscription.fetchIds.push(requestId);
+		state.subscription = subscription;
+		if (ok.largest) {
+			// Object IDs can start past zero or skip, while readers see frame ordinals, so only
+			// the group carries over: its first frame is the edge a reader can count on. It names
+			// no object, so a Next Object join served onward still starts at the group's first.
+			hooks.reportedGroup(producer, ok.largest.groupId);
+		}
+		// Absolute subscriptions keep their prefix even when the answer follows its first data. A
+		// live join's earlier start is left to the copy's fills, one range FETCH per run. The
+		// publisher placed that start at its edge, so the groups below stay fillable for whatever
+		// each reader's budget reaches, even one from the oldest group, which names none of them,
+		// and one that joins after this SUBSCRIBE, which no update re-asks.
+		hooks.startTrack(producer, {
+			start: live ? (ok.largest?.groupId ?? 0n) : (start ?? 0n),
+			requested: bounds.start,
+			resolved: live && ok.largest !== undefined,
+		});
+		// Its Largest, or none for a track with nothing yet, says where the live feed is.
+		hooks.answerEdge(producer);
+		const source = this.#streamSources.get(request);
+		if (source)
+			subscription.datagrams = this.#bindDatagrams(source, producer, {
+				priority: fromWire(ok.properties.priority ?? DEFAULT_WIRE),
+				timescale: ok.properties.timescale,
+			});
+		staged?.commit();
+		state.fill?.(subscription);
 
 		try {
-			this.#aliases.set(ok.trackAlias, subscription, { broadcast, name: request.name });
+			this.#aliases.set(ok.trackAlias, binding, { broadcast, name: request.name });
 			const timescale = ok.properties.timescale;
 			if (timescale !== undefined) {
-				this.#timescales.set(ok.trackAlias, timescale);
+				this.#timing.set(ok.trackAlias, timescale);
 			}
 		} catch (err) {
 			// Only one alias naming two different tracks is the session's problem. A publisher
 			// sharing an alias between subscriptions to one track is allowed to do that, and
 			// disconnecting over it would drop every other broadcast on the session.
-			if (err instanceof DuplicateTrackAlias) {
-				// Send the violation before the session's own close sends a clean code.
-				try {
-					this.#quic?.close({ closeCode: SessionCode.ProtocolViolation, reason: err.message });
-				} catch {
-					// Already closed.
-				}
-				this.#session.close();
-			}
+			if (err instanceof DuplicateTrackAlias) this.#fail(SessionCode.ProtocolViolation, err.message);
 			throw err;
 		}
 		state.registeredAlias = ok.trackAlias;
-		return { stream: state.stream, alias: ok.trackAlias };
+		return {
+			stream: state.stream,
+			subscription,
+			binding,
+			alias: ok.trackAlias,
+			priority: msg.subscriberPriority,
+		};
 	}
 
 	/**
@@ -826,113 +1765,89 @@ export class Subscriber {
 	 *
 	 * @internal
 	 */
-	async runPublishNamespace(msg: PublishNamespace, stream: Stream) {
+	runPublishNamespace(msg: PublishNamespace, stream: Stream): Promise<void> {
+		const request = new RequestStream(stream, this.#session, this.#quic);
+		return request.serve(this.#runPublishNamespace(msg, request));
+	}
+
+	async #runPublishNamespace(msg: PublishNamespace, request: RequestStream) {
+		if (Namespace.reserved(msg.trackNamespace, this.#session.version)) {
+			await refuseReserved(request);
+			return;
+		}
 		const version = this.#session.version;
 		const path = msg.trackNamespace;
 
 		// A path that already ran through us looped back. Refuse it rather than holding an
 		// advertisement we could never subscribe through. The peer knows our Hop ID, so a
 		// conforming one never offers it; 0 as the retry interval says not to come back.
-		if (this.#reflected(msg.cluster)) {
+		if (this.#reflected(msg.params.cluster)) {
 			console.debug(`dropping reflected publish_namespace: broadcast=${path}`);
-			await stream.writer.u53(RequestError.id);
-			await new RequestError({
-				requestId: msg.requestId,
-				errorCode: toRequestCode("uninterested", "publish_namespace", version),
+			await request.refuse("publish_namespace", {
+				condition: "uninterested",
 				reasonPhrase: "route loops back",
-			}).encode(stream.writer, version);
-			stream.close();
+			});
 			return;
 		}
 
-		// Draft-14/15 key their namespace-scoped messages by name, not request ID, so the
-		// adapter can hold only one request per namespace: a second would overwrite the
-		// first, and the withdrawals would then close the wrong stream and fail to find
-		// the other. Nothing is lost by refusing it, because the case that makes a second
-		// reference legitimate (an inline NAMESPACE for a path a PUBLISH_NAMESPACE already
-		// carried) needs a message those drafts do not have.
-		const legacy = version === Version.DRAFT_14 || version === Version.DRAFT_15;
-		if (legacy && (this.#announced.has(path) || this.#legacyRequests.has(path))) {
-			console.warn("duplicate PublishNamespace");
-			// No draft registers a code for a duplicate, and this refusal is a draft-14/15
-			// implementation limit, which is what INTERNAL_ERROR describes.
-			const errorCode = toRequestCode("internal", "publish_namespace", version);
-			if (version === Version.DRAFT_14) {
-				await stream.writer.u53(PublishNamespaceError.id);
-				await new PublishNamespaceError({
-					requestId: msg.requestId,
-					errorCode,
-					reasonPhrase: "duplicate namespace",
-				}).encode(stream.writer, version);
-			} else {
-				await stream.writer.u53(RequestError.id);
-				await new RequestError({
-					requestId: msg.requestId,
-					errorCode,
-					reasonPhrase: "duplicate namespace",
-				}).encode(stream.writer, version);
-			}
-			stream.close();
-			return;
-		}
-
-		// Everywhere else a path this session already knows is not refused: the same
-		// namespace can reach us twice, and the count is what tells the second apart from
-		// news. This request owns exactly one of those references and gives it back when
-		// the stream ends.
-		if (legacy) this.#legacyRequests.add(path);
-		let attached = false;
+		// A path this session already knows is not refused: the same namespace can reach us
+		// twice, and each advertisement is tracked apart from news. This request owns exactly
+		// one of those references, named by its id while attached, and gives it back when the
+		// stream ends.
+		this.#announceSlots.acquire();
+		let attached: number | undefined;
+		// Set once the peer ends the request, by FIN or reset, which withdraws the
+		// advertisement; a violation or a refused update here loses it instead.
+		let withdrawn = false;
 
 		try {
 			// Send OK first. This must complete before notifying consumers,
-			// because consumers may trigger Subscribe writes that would
-			// interleave with our OK on the control stream.
-			if (version === Version.DRAFT_14) {
-				await stream.writer.u53(PublishNamespaceOk.id);
-				const ok = new PublishNamespaceOk({ requestId: msg.requestId });
-				await ok.encode(stream.writer, version);
-			} else {
-				await stream.writer.u53(RequestOk.id);
-				const ok = new RequestOk({
-					requestId: version === Version.DRAFT_15 || version === Version.DRAFT_16 ? msg.requestId : undefined,
-				});
-				await ok.encode(stream.writer, version);
-			}
+			// because consumers may trigger Subscribe writes.
+			await Message.write(request.writer, RequestOk.id, new RequestOk(), version);
 
 			// Only now is the advertisement ours to announce, for the reason above: a
 			// consumer reacting with a SUBSCRIBE must not interleave with that OK.
-			attached = true;
-			this.#attachAnnounce(path, this.#route(msg.cluster));
+			attached = this.#attachAnnounce(path, this.#route(msg.params));
 
 			// An advertisement is updated in place with REQUEST_UPDATE on the stream that
 			// already carries it, so read until the stream ends rather than waiting on the
 			// close. Nothing else would deliver a re-parented route. What the peer holds
 			// is kept current, since an update carries only what changed.
-			let held = msg.cluster;
-			const done = version === Version.DRAFT_16 || legacy;
+			let held = msg.params.cluster;
 			for (;;) {
-				// Drafts 17+ withdraw by resetting the request with CANCELLED, which ends it like a
-				// FIN. Any other reset is a failure.
-				const ended = await stream.reader.done().catch((err: unknown) => {
-					if (!done && err instanceof StreamError && err.code === StreamCode.Cancel) return true;
-					throw err;
-				});
-				if (ended) break;
-
-				const typeId = await stream.reader.u53();
-				if (done && typeId === PublishNamespaceDone.id) {
-					await PublishNamespaceDone.decode(stream.reader, version);
+				const framed = await race([request.next(), request.ended.then(() => undefined)]);
+				if (framed === undefined) {
+					// FIN cancels only on some drafts; on the rest the request lasts until reset.
+					await request.ended;
+					withdrawn = true;
 					break;
 				}
+
 				// A repeated PUBLISH_NAMESPACE lands here too: a second request on the
 				// stream is the base draft's duplicate request ID.
-				if (typeId !== PublishNamespaceUpdate.id) {
+				if (framed.type !== PublishNamespaceUpdate.id) {
 					throw new ProtocolViolation(
-						`unexpected message on publish_namespace stream: 0x${typeId.toString(16)}`,
+						`unexpected message on publish_namespace stream: 0x${framed.type.toString(16)}`,
 					);
 				}
 
-				const update = await PublishNamespaceUpdate.decode(stream.reader, version);
+				let update: PublishNamespaceUpdate;
+				try {
+					update = await PublishNamespaceUpdate.decode(framed.reader, version);
+				} catch (err) {
+					if (!(err instanceof MalformedAuthToken)) throw err;
+					// A refused update's request ID is still checked.
+					if (err.requestId !== undefined) this.#session.checkRequestId(err.requestId);
+					// Section 8.9 rejects the update, which withdraws the advertisement as any
+					// refused update does.
+					await refuseUpdate(request.writer, version, "publish_namespace", {
+						condition: "malformed_auth_token",
+						reasonPhrase: err.message,
+					});
+					request.close();
+					break;
+				}
+				this.#session.checkRequestId(update.requestId);
 
 				// The parameters exist only on a session that negotiated the extension;
 				// anywhere else they are the peer's violation.
@@ -950,32 +1865,30 @@ export class Subscriber {
 				// advertisement's only channel, so a later clean path arrives here or
 				// nowhere.
 				if (this.#reflected(held)) {
-					if (attached) {
-						attached = false;
+					if (attached !== undefined) {
 						console.debug(`publish_namespace now loops back, detaching: broadcast=${path}`);
-						this.#detachAnnounce(path);
+						this.#detachAnnounce(path, attached, false);
+						attached = undefined;
 					}
-				} else if (!attached) {
+				} else if (attached === undefined) {
 					// Re-attach: a clean path replaced the reflected one we detached from.
-					attached = true;
-					this.#attachAnnounce(path, this.#route(held));
+					attached = this.#attachAnnounce(path, this.#route({ cluster: held }));
 				} else {
-					this.#updateAnnounce(path, this.#route(held));
+					this.#updateAnnounce(path, attached, this.#route({ cluster: held }));
 				}
 
 				// Nothing here can fail to apply, so every update is acknowledged. A leaf
 				// routes nothing, so a repricing changes nothing it holds; consumers still
 				// hear the new route so a forwarder can reprice.
-				await stream.writer.u53(RequestOk.id);
-				await new RequestOk({}).encode(stream.writer, version);
+				await Message.write(request.writer, RequestOk.id, new RequestOk(), version);
 			}
 		} finally {
-			if (legacy) this.#legacyRequests.delete(path);
+			this.#announceSlots.release();
 
 			// Give back exactly what was taken: a request that never got its OK out never
 			// referenced the path, and retracting there would drop someone else's count.
-			if (attached) {
-				this.#detachAnnounce(path);
+			if (attached !== undefined) {
+				this.#detachAnnounce(path, attached, withdrawn);
 			}
 		}
 	}
@@ -986,34 +1899,21 @@ export class Subscriber {
 	 *
 	 * @internal
 	 */
-	async runPublish(msg: Publish, stream: Stream) {
-		const version = this.#session.version;
-
+	runPublish(msg: Publish, stream: Stream): Promise<void> {
+		const request = new RequestStream(stream, this.#session, this.#quic);
 		// We decline the method itself rather than this particular track, which would be
 		// UNINTERESTED.
 		//
 		// The alias the message carries is deliberately not recorded. Nothing will ever bind
 		// it, and a rejected request has no lifetime of ours to hang the cleanup on.
-		const errorCode = toRequestCode("not_supported", "publish", version);
-
-		if (version === Version.DRAFT_14) {
-			await stream.writer.u53(PublishError.id);
-			const err = new PublishError({
-				requestId: msg.requestId,
-				errorCode,
-				reasonPhrase: "publish not supported",
-			});
-			await err.encode(stream.writer, version);
-		} else {
-			await stream.writer.u53(RequestError.id);
-			const err = new RequestError({
-				requestId: version === Version.DRAFT_15 || version === Version.DRAFT_16 ? msg.requestId : undefined,
-				errorCode,
-				reasonPhrase: "publish not supported",
-			});
-			await err.encode(stream.writer, version);
-		}
-		stream.close();
+		return request.serve(
+			Namespace.reserved(msg.trackNamespace, this.#session.version)
+				? refuseReserved(request)
+				: request.refuse("publish", {
+						condition: "not_supported",
+						reasonPhrase: "publish not supported",
+					}),
+		);
 	}
 
 	/**
@@ -1022,15 +1922,16 @@ export class Subscriber {
 	 * @internal
 	 */
 	async handleGroup(group: GroupMessage, stream: Reader) {
-		if (group.subGroupId !== 0) {
+		if (group.subGroupId !== 0n) {
 			throw new Error("subgroups are not supported");
 		}
 
-		let subscription: Subscription;
+		let binding: Binding;
 		try {
 			// The control message establishing this alias can arrive after the data stream.
-			subscription = await this.#aliases.get(group.trackAlias);
+			binding = await this.#aliases.get(group.trackAlias);
 		} catch (err: unknown) {
+			if (err instanceof ProtocolViolation) this.#fail(err.code, err.message);
 			const e = await sessionCause(this.#quic, err);
 			// Ours: we cancelled the subscription and the publisher has not stopped yet.
 			// Anything else on this alias is the publisher sending data for a track it never
@@ -1041,6 +1942,8 @@ export class Subscriber {
 			stream.stop(e);
 			return;
 		}
+
+		const subscription = binding;
 
 		const { track, tail } = subscription;
 		// Every data stream counts toward PUBLISH_DONE's Stream Count, even one dropped below.
@@ -1057,43 +1960,42 @@ export class Subscriber {
 						`group ${group.groupId} is at or past the declared end ${subscription.end}`,
 					);
 				}
-				producer = new netGroup.Producer(group.groupId);
-				track.writeGroup(producer);
+				// A group the copy already holds arrived twice, which the received path refuses.
+				producer = hooks.receiveGroup(track, { start: group.groupId, offset: 0 });
 			}
 			return producer;
 		};
+		// A group that will never arrive whole is dropped, so readers stop owing it.
+		const dropHeadless = () => hooks.dropTrackGroups(track, group.groupId, group.groupId + 1n, dropHole());
+		// After an END_OF_GROUP or END_OF_TRACK status only the stream's end may follow: an
+		// object past the group's final one makes the track malformed.
+		const last = async () => {
+			const done = await race([stream.done(), producer?.closed ?? hooks.trackReleased(track)]);
+			if (done === false) {
+				throw new StreamError(StreamCode.MalformedTrack, {
+					message: `data past the group's final object: group=${group.groupId}`,
+				});
+			}
+		};
 
 		try {
-			// FIRST_OBJECT clear is the publisher's claim that the stream starts partway
-			// through the group. The first Object ID is absolute either way, and IDs start
-			// at 0, so a clear bit on object 0 is still the whole group. Any other first ID,
-			// or a stream with no object, has a hole at the front: drop it and pick up at
-			// the next group.
-			//
-			// Drafts before the bit cannot say this in the header, so the first ID is the only
-			// signal: a non-zero one is the same hole and is dropped the same way, but an empty
-			// stream there is still a group. A later gap, or a header that claimed the group
-			// starts at object 0, still fails it: `Frame.decode` refuses every non-zero delta.
-			const legacy = !hasFirstObjectBit(this.#session.version);
-			if (!group.flags.firstObject || legacy) {
-				let id: bigint | undefined;
-				try {
-					id = await stream.peekU62();
-				} catch (err: unknown) {
-					if (!(err instanceof UnexpectedEnd)) throw err;
-				}
-				if (id !== 0n && !(legacy && id === undefined)) {
-					console.debug(`dropping a group with no head: alias=${group.trackAlias} group=${group.groupId}`);
-					stream.stop(new Error("a group must start at object 0"));
-					return;
-				}
-			}
-
 			// The alias binds after SUBSCRIBE_OK commits the track property; an omitted
-			// header priority inherits it (draft-21 section 10.4).
+			// header priority inherits it (draft-22 section 10.4).
 			if (!group.flags.hasPriority) group.publisherPriority = toWire((await track.info()).priority);
 
-			const decode = (c: Cursor) => Frame.decode(c, group.flags, this.#timescales.get(group.trackAlias));
+			const timescale = this.#timing.get(group.trackAlias);
+			// A timed track's Object IDs are timestamp offsets, which skip ticks.
+			const sparse = timescale !== undefined;
+			// A stream for the group a join is fetching the head of may start partway
+			// through it, at or past the Object ID the head ends before (see Join).
+			const join = subscription.join?.key === group.groupId ? subscription.join : undefined;
+			let first = join?.outstanding === true;
+			// Only the first object's ID names a compact stream's subgroup; later ones are deltas.
+			let flags = group.flags;
+			const decode = (c: Cursor) => Frame.decode(c, flags, first, sparse);
+			let priorObject: bigint | undefined;
+			// A Prior Group ID Gap is applied once per group.
+			let gapped = false;
 			for (;;) {
 				// Every object already buffered is written without an await, so the reader wakes
 				// once per batch rather than once per object. Only the group's own stream ends it:
@@ -1101,67 +2003,516 @@ export class Subscriber {
 				// cache.
 				const frame =
 					stream.tryDecode(decode) ??
-					(await (producer
-						? race([stream.decodeMaybe(decode), producer.closed])
-						: stream.decodeMaybe(decode)));
-				if (!frame || frame instanceof Error) break;
+					(await race([stream.decodeMaybe(decode), producer?.closed ?? hooks.trackReleased(track)]));
+				if (flags.hasSubgroupObject) flags = { ...flags, hasSubgroupObject: false };
+				if (!producer && (frame === null || frame instanceof Error)) {
+					stream.stop(frame ?? new StreamError(StreamCode.Cancel));
+					return;
+				}
+				if (first && join) {
+					first = false;
+					const suspend = () => tail.suspend();
+					// No producer yet, so a closing group or track already returned above.
+					const object = frame instanceof Error ? undefined : (frame ?? undefined);
+					// The first object's ID is absolute: where in the group this stream starts. An End
+					// of Group there names where the group ends, past the head's last object.
+					const start =
+						object?.isObject || object?.endOfTrack || (object?.idDelta ?? 0) > 0
+							? object?.idDelta
+							: undefined;
+					if (object?.isObject && (group.flags.firstObject ? sparse || start === 0 : start === 0)) {
+						// The whole group: it stands alone unless the head already took the key.
+						if (!join.whole()) {
+							stream.stop(new Error("the group's head was served twice"));
+							return;
+						}
+					} else if (start === undefined || !group.flags.firstObject || start > 0) {
+						// A tail with no objects ends the group wherever the head did.
+						const head = await join.claim(start, suspend, sparse);
+						if (head) {
+							producer = head.producer;
+							if (!sparse) {
+								if (head.next > 0) priorObject = BigInt(head.next - 1);
+								if (object) object.idDelta = 0;
+							}
+						} else if (start !== undefined && !object?.endOfTrack) {
+							console.debug(
+								`dropping a group with no head: alias=${group.trackAlias} group=${group.groupId} start=${start}`,
+							);
+							dropHeadless();
+							stream.stop(new Error("no head to stitch a mid-group stream onto"));
+							return;
+						}
+					}
+				}
+				if (!frame || frame instanceof Error) {
+					// FIRST_OBJECT clear on a stream that ends with no object: it starts partway
+					// through its group and carries none of it, so drop it like any headless
+					// stream.
+					if (!producer && !group.flags.firstObject) {
+						console.debug(
+							`dropping a group with no head: alias=${group.trackAlias} group=${group.groupId}`,
+						);
+						dropHeadless();
+						stream.stop(new Error("a group must start at object 0"));
+						return;
+					}
+					break;
+				}
 
 				if (frame.endOfTrack) {
+					if (frame.hasProperties) throw new EndOfTrackProperties();
 					// No object at or past this location exists: after the group's last object
 					// the track ends with it, and at object 0 it ends before it.
-					const end = producer ? group.groupId + 1 : group.groupId;
-					producer?.close();
+					if (producer && !sparse && frame.idDelta !== 0) throw new ObjectIdGap(frame.idDelta);
+					await last();
+					const wireObject =
+						priorObject === undefined ? frame.idDelta : Number(priorObject + 1n) + frame.idDelta;
+					// A moq-timestamp Object ID names where the track ends in time, which the frames
+					// already held place: before the first frame at or past it. A group this copy
+					// can't place it in ends before the next group.
+					const placed =
+						timescale !== undefined && wireObject > 0 && !producer
+							? hooks.finishedTimedFrame(track, group.groupId, BigInt(wireObject), timescale)
+							: undefined;
+					const end =
+						sparse && wireObject > 0
+							? producer
+								? { group: group.groupId, frame: hooks.groupFrameCount(producer) }
+								: placed !== undefined
+									? { group: group.groupId, frame: placed }
+									: { group: group.groupId + 1n, frame: 0 }
+							: { group: group.groupId, frame: wireObject };
+					producer?.finish();
 					try {
-						track.finishAt(end);
+						hooks.endTrack(track, end);
 					} catch (err: unknown) {
 						throw new ProtocolViolation(`invalid END_OF_TRACK: ${reason(error(err))}`);
 					}
-					subscription.end ??= end;
+					subscription.end ??= finalKey(end);
 					return;
 				}
-				if (frame.payload === undefined) break;
+				if (!frame.isObject) {
+					await last();
+					break;
+				}
+				// A stream with FIRST_OBJECT clear that wasn't stitched to a head is headless:
+				// drop it before opening a producer, even on a timed track where deltas are allowed.
+				if (!producer && !group.flags.firstObject && (frame.idDelta > 0 || !sparse)) {
+					if (frame.idDelta > 0) {
+						console.debug(
+							`dropping a group with no head: alias=${group.trackAlias} group=${group.groupId}`,
+						);
+						dropHeadless();
+						stream.stop(new Error("a group must start at object 0"));
+						return;
+					}
+				}
 
-				open().writeFrame({ payload: frame.payload, timestamp: frame.timestamp ?? Timestamp.now() });
+				if (frame.groupGap && !gapped) {
+					gapped = true;
+					skipPrior(track, group.groupId, frame.groupGap);
+				}
+				const head = priorObject === undefined;
+				const objectId =
+					priorObject === undefined ? BigInt(frame.idDelta) : priorObject + 1n + BigInt(frame.idDelta);
+				priorObject = objectId;
+				const timestamp = objectTime(timescale, group.groupId, objectId, frame.tie ?? 0n);
+				// A timed group starts at its first object's time: one this stream carries, by
+				// FIRST_OBJECT or at Object ID 0, sits at the Group ID.
+				if (sparse && head && (group.flags.firstObject || objectId === 0n) && objectId !== (frame.tie ?? 0n)) {
+					throw new TimestampMismatch();
+				}
+				if (frame.payload) open().writeFrame({ payload: frame.payload, timestamp });
+				else if (!(await receiveFrame(stream, open(), { size: frame.streamed ?? 0, timestamp }))) break;
 			}
 
 			// A group with no objects still exists.
-			open().close();
+			open().finish();
 		} catch (err: unknown) {
+			if (err instanceof ProtocolViolation) this.#fail(err.code, err.message);
 			const e = await sessionCause(this.#quic, err);
-			if (e instanceof ProtocolViolation) {
-				// The publisher broke the track's end, which no later group can repair.
-				producer?.close(e);
-				track.close(e);
+			// The compact form names the subgroup by its first Object ID, so a nonzero one is
+			// subgroup N: stop the stream before any group exists for it.
+			if (producer === undefined && e instanceof ObjectIdGap && group.flags.hasSubgroupObject) {
+				console.warn(`subgroups are not supported: alias=${group.trackAlias} group=${group.groupId}`);
+				stream.stop(new Error("subgroups are not supported"));
+				return;
+			}
+			// The producer is still unopened only when the first object failed. With FIRST_OBJECT
+			// clear, that non-zero delta is a headless group: drop the stream and leave the
+			// subscription up for the next group. Delivering the object would renumber a P-frame
+			// as the keyframe the group opens with.
+			if (producer === undefined && e instanceof ObjectIdGap && !group.flags.firstObject) {
+				console.debug(`dropping a group with no head: alias=${group.trackAlias} group=${group.groupId}`);
+				dropHeadless();
+				stream.stop(new Error("a group must start at object 0"));
+				return;
+			}
+			if (e instanceof ObjectIdGap) console.warn(`unsupported object gap: ${reason(e)}`);
+			if (e instanceof EndOfTrackProperties) {
+				// The group before the marker is complete; only the track's end can't be carried.
+				producer?.finish();
+				hooks.abortTrack(track, e);
+			} else if (
+				e instanceof ProtocolViolation ||
+				(e instanceof StreamError && e.code === StreamCode.MalformedTrack)
+			) {
+				// The publisher broke the track's end or its content, which no later group can repair.
+				if (producer) hooks.abortGroup(producer, e);
+				hooks.abortTrack(track, e);
 			} else {
 				// A stream that fails before its first object still names a group, which the
 				// reader sees fail rather than silently go missing.
 				try {
-					open().close(e);
+					hooks.abortGroup(open(), e);
 				} catch {
 					// The track has already closed or ended below this group.
 				}
 			}
 			stream.stop(e);
 		} finally {
-			read();
+			read.done();
+		}
+	}
+
+	/**
+	 * Handles a fetch stream, with its type already read: a standalone range, a draft-18
+	 * joining FETCH, or a draft-22 fill.
+	 *
+	 * A joining FETCH or fill asked for one group from object 0, so its first object must spell
+	 * `{G, 0}` and every later one follow it in that group. The head is created as soon as its
+	 * first object arrives and written as the objects do, so readers see it at once; the live
+	 * tail takes the group over through the {@link Join}. Anything the head cannot stitch,
+	 * another group or a gap among them, drops it, which costs only that group's head.
+	 *
+	 * @internal
+	 */
+	async handleFetch(stream: Reader) {
+		const version = this.#session.version;
+		const { requestId } = await FetchHeader.decode(stream, version);
+		const range = this.#ranges.get(requestId);
+		if (range) {
+			const receiving = await range;
+			if (!receiving) {
+				stream.stop(new StreamError(StreamCode.Cancel));
+				return;
+			}
+			try {
+				await receiving.receive(stream);
+			} catch (err) {
+				if (err instanceof ProtocolViolation) this.#fail(err.code, err.message);
+			}
+			return;
+		}
+		const subscription = await this.#fetches.get(requestId);
+		// Nothing of ours asked: the publisher is answering a FETCH or fill we never sent.
+		if (!subscription?.join) throw new Error(`unexpected fetch stream: request=${requestId}`);
+		const { join, track, tail, timescale } = subscription;
+		// A draft-22 fill is one of the subscription's own data streams, which PUBLISH_DONE
+		// counts. A draft-18 joining FETCH is a request of its own; the join holds the end for it.
+		const read = isDraft20(version) ? tail.open(join.key) : undefined;
+
+		let producer: netGroup.Producer | undefined;
+		// A whole group took the key first, or the join gave up: read the rest away.
+		let discarding = false;
+		let next = 0;
+		// The prior entry was an End of Group, so the head's group takes no more objects.
+		let ended = false;
+		try {
+			const decode = (c: Cursor) => decodeFetchObject(c);
+			for (let first = true; ; first = false) {
+				const object =
+					stream.tryDecode(decode) ??
+					(await race([stream.decodeMaybe(decode), producer?.closed ?? hooks.trackReleased(track)]));
+				if (object === null || object instanceof Error) {
+					join.fail(object ?? new Error("the track closed under the head"), producer);
+					stream.stop(object ?? new StreamError(StreamCode.Cancel));
+					return;
+				}
+				if (object === undefined) break;
+				if (discarding) {
+					if (object.kind === "object" && !object.payload) await skipPayload(stream, object.size);
+					continue;
+				}
+
+				if (object.kind === "endOfRange") {
+					throw new JoinUnsupported("a head with an End of Range cannot be stitched");
+				}
+				// A fill ends where its subscription starts, which then says where the group ends.
+				if (object.kind === "endOfGroup") {
+					if (first) throw new ProtocolViolation("a fetch stream starts with an End of Group");
+					ended = true;
+					continue;
+				}
+				// Past an End of Group only an object that names another group can follow, which a
+				// head of one group then refuses below.
+				if (ended && object.group === undefined)
+					throw new ProtocolViolation("a fetch object continues a group past its End of Group");
+				const inherits =
+					object.group === undefined ||
+					object.object === undefined ||
+					object.priority === undefined ||
+					object.subgroup === "prior" ||
+					object.subgroup === "next";
+				if (first && inherits) throw new ProtocolViolation("the first fetch object refers to a prior object");
+				if (object.subgroup === "datagram") throw new JoinUnsupported("a datagram group is not fetchable");
+				if (object.subgroup === "next" || (object.subgroup === "explicit" && object.subgroupId !== 0n)) {
+					throw new JoinUnsupported("subgroups are not supported");
+				}
+
+				// The first object names its group and Object ID outright; a later Group ID names
+				// another group, which a head of one group does not have. A later Object ID Delta
+				// is added to the prior ID. On a timed track, Object IDs encode DTS offsets.
+				let oid: bigint;
+				if (first) {
+					if (object.group !== join.key) {
+						throw new JoinUnsupported(`the head answered group ${object.group}, not ${join.key}`);
+					}
+					if (timescale === undefined && object.object !== 0) {
+						throw new JoinUnsupported("the head does not start at object 0");
+					}
+					oid = BigInt(object.object ?? 0);
+				} else if (object.group !== undefined) {
+					throw new JoinUnsupported("a head spanning several groups cannot be stitched");
+				} else if (object.object === undefined) {
+					oid = BigInt(next);
+				} else {
+					const step = object.object + objectDeltaBias(version);
+					if (timescale === undefined && step !== 1) {
+						throw new JoinUnsupported("a gap in the head cannot be stitched");
+					}
+					if (step < 1) {
+						throw new JoinUnsupported("non-increasing Object ID in fetch head");
+					}
+					oid = BigInt(next - 1 + step);
+				}
+
+				const timestamp = objectTime(timescale, join.key, oid, object.tie ?? 0n);
+				// The head starts the group, so on a timed track its first object sits at the Group ID.
+				if (first && timescale !== undefined && oid !== (object.tie ?? 0n)) throw new TimestampMismatch();
+				if (first) {
+					producer = join.open(() => hooks.receiveGroup(track, { start: join.key, offset: 0 }));
+					if (!producer) {
+						discarding = true;
+						if (!object.payload) await skipPayload(stream, object.size);
+						continue;
+					}
+				}
+				if (object.payload) producer?.writeFrame({ payload: object.payload, timestamp });
+				else if (producer && !(await receiveFrame(stream, producer, { size: object.size, timestamp }))) break;
+				next = Number(oid) + 1;
+				join.wrote(next);
+			}
+			console.debug(`join head: group=${join.key} objects=${next}`);
+			join.finish(producer);
+		} catch (err: unknown) {
+			const e = await sessionCause(this.#quic, err);
+			if (e instanceof JoinUnsupported) console.warn(`${e.message}, joining at the next whole group`);
+			join.fail(e, producer);
+			if (e instanceof ProtocolViolation) this.#fail(e.code, e.message);
+			// As for a subgroup object: the track is malformed, not just its head.
+			if (e instanceof StreamError && e.code === StreamCode.MalformedTrack) hooks.abortTrack(track, e);
+			stream.stop(e);
+		} finally {
+			read?.done();
+		}
+	}
+
+	/**
+	 * Receive QUIC datagrams, each an OBJECT_DATAGRAM for one of our subscriptions.
+	 *
+	 * Returns at once on a transport without datagrams, and once the datagram stream ends or
+	 * fails. A malformed datagram throws a {@link ProtocolViolation}, which ends the session.
+	 *
+	 * @internal
+	 */
+	async runDatagrams(): Promise<void> {
+		if (!this.#quic || DatagramStream.maxDatagramSize(this.#quic) === 0) return;
+		const reader = DatagramStream.datagramReader(this.#quic);
+		if (!reader) return;
+
+		const budget = new Budget();
+		try {
+			for (;;) {
+				const yielded = budget.poll();
+				if (yielded !== undefined) await this.#yieldDatagrams(yielded);
+				// The stream errors once the session closes, which ends this loop like any other.
+				const next = await reader.read().catch(() => undefined);
+				if (!next || next.done) return;
+				await this.#recvDatagram(next.value);
+			}
+		} finally {
+			reader.releaseLock();
+		}
+	}
+
+	async #yieldDatagrams(yielded: Promise<void>): Promise<void> {
+		this.#receiveYield = yielded;
+		await yielded;
+		this.#receiveYield = undefined;
+	}
+
+	// A clean end waits for datagrams already received with it. A budget yield or an
+	// unanswered alias can interrupt that drain; each next host task lets it continue.
+	async #datagramsRouted(): Promise<void> {
+		await yieldNow();
+		while (this.#receiveYield !== undefined) {
+			await this.#receiveYield;
+			await yieldNow();
+		}
+	}
+
+	/**
+	 * Route one OBJECT_DATAGRAM.
+	 *
+	 * An undefined Object Status is a protocol violation on every subscription kind.
+	 * A defined status is not a payload and does not end the track. Only object ID 0
+	 * reaches the datagram model; the stream model never receives datagrams.
+	 */
+	async #recvDatagram(data: Uint8Array): Promise<void> {
+		const datagram = await ObjectDatagram.decode(data, this.#session.version);
+		if ("status" in datagram.body && !statusDefined(datagram.body.status)) {
+			throw new ProtocolViolation(`undefined object status ${datagram.body.status}`);
+		}
+
+		let alias = this.#aliases.peek(datagram.trackAlias);
+		if (!alias) {
+			// The answer can arrive in the same packet, behind its datagram. Keep only
+			// this receive slot while the control stream decodes, then drop an unknown alias.
+			await this.#yieldDatagrams(yieldNow());
+			alias = this.#aliases.peek(datagram.trackAlias);
+		}
+		const binding = alias?.datagrams && {
+			producer: alias.datagrams.producer,
+			timescale: alias.timescale,
+		};
+		if (!binding) {
+			console.debug(`dropping a datagram for an unknown alias: alias=${datagram.trackAlias}`);
+			return;
+		}
+
+		if ("status" in datagram.body) {
+			console.debug(`dropping a datagram status: alias=${datagram.trackAlias} group=${datagram.groupId}`);
+			return;
+		}
+		const objectId = datagram.objectId ?? 0n;
+		if (objectId !== 0n) {
+			console.debug(
+				`dropping a datagram with a nonzero object id: alias=${datagram.trackAlias} group=${datagram.groupId} object=${objectId}`,
+			);
+			return;
+		}
+
+		let tie = 0n;
+		if (datagram.properties) {
+			try {
+				const decoded = await new Reader(undefined, datagram.properties, this.#session.version).decode(
+					decodeObjectProperties,
+				);
+				tie = decoded.tie ?? 0n;
+			} catch (err) {
+				console.debug(`dropping a datagram with unreadable object properties: ${reason(err)}`);
+				return;
+			}
+		}
+		// Its time is its key (with optional tie), as a group's is its ID.
+		let timestamp: Timestamp;
+		try {
+			timestamp = objectTime(binding.timescale, datagram.groupId, 0n, tie);
+		} catch {
+			console.debug(
+				`dropping a datagram whose key no timestamp holds: alias=${datagram.trackAlias} group=${datagram.groupId}`,
+			);
+			return;
+		}
+		try {
+			// The Group ID rides beside the datagram, so a relay forwards it unchanged.
+			hooks.writeDatagramWire(binding.producer, { timestamp, payload: datagram.body.payload }, datagram.groupId);
+		} catch (err) {
+			console.debug(`dropping a datagram the track refused: ${reason(err)}`);
+		}
+	}
+
+	/** Bind both kinds to the same upstream response, without adding stream demand for passive forwarding. */
+	#bindDatagrams(source: broadcast.Consumer, track: track.Producer, info: Partial<datagram.Info>) {
+		const pending = this.#datagramRequests.get(source);
+		const entry = pending?.get(track.name);
+		let producer: datagram.Producer | undefined;
+		try {
+			producer = entry ? entry.request.accept(info) : wireOf(source).createDatagrams(track.name, info, false);
+		} catch (err) {
+			entry?.request.reject(error(err));
+			console.debug(`serving the stream track without datagrams: ${reason(err)}`);
+			return;
+		}
+		// A live datagram track already holds the name.
+		if (!producer) return;
+		pending?.delete(track.name);
+		entry?.accepted.set(true);
+		let held: track.Subscriber | undefined;
+		const sync = () => {
+			const priority = producer.priority.peek();
+			if (priority === undefined) {
+				held?.close();
+				held = undefined;
+			} else if (held) held.update(latestAt(priority));
+			else held = hooks.parked(track.subscribe(latestAt(priority)));
+		};
+		const dispose = producer.priority.subscribe(sync);
+		sync();
+		return {
+			producer,
+			dispose: () => {
+				dispose();
+				held?.close();
+			},
+		};
+	}
+
+	/** Ask through the stream model's shared lookup, so either kind opens the same SUBSCRIBE. */
+	async #runDatagram(source: broadcast.Consumer, request: datagram.Request, valid?: AbortSignal): Promise<void> {
+		if (!this.#quic || DatagramStream.maxDatagramSize(this.#quic) === 0) {
+			request.reject(new Error("transport does not support datagrams"));
+			return;
+		}
+		let pending = this.#datagramRequests.get(source);
+		if (!pending) {
+			pending = new Map();
+			this.#datagramRequests.set(source, pending);
+		}
+		const entry = { request, accepted: new Once<true>() };
+		pending.set(request.name, entry);
+		const subscriber = wireOf(source).subscribe(request.name, latestAt(request.priority.peek() ?? 0));
+		const dispose = request.priority.subscribe((priority) => {
+			if (priority !== undefined) subscriber.update(latestAt(priority));
+		});
+		try {
+			await untilAborted(
+				race([
+					// Cached stream metadata alone does not accept a returning datagram request.
+					Promise.all([subscriber.info(), entry.accepted]),
+					Promise.resolve(request.closed).then((): never => {
+						throw new StreamError(StreamCode.Cancel);
+					}),
+				]),
+				valid,
+			);
+		} catch (err) {
+			if (pending.get(request.name) === entry) request.reject(error(err));
+		} finally {
+			dispose();
+			subscriber.close();
+			if (pending.get(request.name) === entry) pending.delete(request.name);
 		}
 	}
 }
 
-/**
- * A broadcast consumed from a moq-transport session. Track info is resolved by the
- * subscribe path (the inherited `resolveTrackInfo`), but the protocol has no one-shot
- * group fetch, so `track.Consumer.fetchGroup()` is rejected.
- */
+// The protected broadcast constructor keeps network-backed consumers package-private.
 class ConsumeBroadcast extends broadcast.Consumer {
 	constructor(state?: never) {
 		super(state);
-		overrideBroadcastWire(this, {
-			fetchGroup: () => Promise.reject(new Error("fetch group is not supported for moq-transport")),
-		});
 	}
-
-	// Preserve the subclass when the consume cache shares this broadcast across callers.
 	override clone(): ConsumeBroadcast {
 		return new ConsumeBroadcast(this.shareState());
 	}

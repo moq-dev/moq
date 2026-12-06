@@ -5,43 +5,104 @@ description: TOML reference for moq-relay
 
 # Configuration
 
-`moq-relay relay.toml`. Every key is also a CLI flag and environment variable.
-Most names join the section and key: `listen.tls.cert` is
-`--listen-tls-cert` / `MOQ_LISTEN_TLS_CERT`. The `listen.bind` key deliberately
-uses the shorter `--listen` / `MOQ_LISTEN` spelling.
-Precedence is CLI > env > file > defaults: a flag or environment variable that
-was actually supplied overrides the file, and a file key that was actually
-written (an empty list, a `false` boolean) overrides the built-in default.
+`moq-relay relay.toml`. Every key is also a CLI flag and environment variable
+that joins the section and key: `listen.tls.cert` is `--listen-tls-cert` /
+`MOQ_LISTEN_TLS_CERT`. The exceptions: `listen.bind` is spelled `--listen` /
+`MOQ_LISTEN`.
+Precedence is CLI, then env, then file, then defaults.
+`moq-relay --help` lists every flag.
 
 ## \[listen]
 
 ```toml
 [listen]
 bind = "[::]:443"                    # QUIC (UDP), as --listen. Omit for a stream-only relay.
-version = ["moq-lite-05"]            # Restrict accepted versions. Omit for all.
-timeout = "10s"                      # Handshake deadline. "0" waits forever.
+version = ["moq-lite-05"]            # Restrict accepted versions. Omit for all but moq-transport-23.
+timeout = "30s"                      # Handshake deadline. "none" waits forever; zero is refused.
+
+[listen.reset]
+secret = "/etc/moq/reset.key"        # File holding 64 hex chars. Omit for a random key.
+
+[listen.lb]                          # QUIC-LB: name this relay in its connection IDs.
+id = "01"                            # Server ID, hex. The same length on every relay.
+nonce = 8                            # Random bytes after it. Default.
+
+[listen.lb.forward]                  # Forward packets that land on the wrong relay to their owner.
+bind = "10.0.0.1:4443"               # This relay's forward socket, a specific IP its peers list.
+key = "/etc/moq/forward.key"         # File holding 64 hex chars, the same on every relay.
+peers = "/etc/moq/peers.toml"        # Server ID to forward socket. Reloaded on change.
 
 [listen.tls]
 cert = "cert.pem"                    # Certificate chain and key. Reloaded on change.
 key = "key.pem"
 generate = ["localhost"]             # Or: a self-signed cert for development.
-root = ["peer-ca.pem"]               # Optional: CAs for client certs (mTLS), reported to the auth server.
+root = ["peer-ca.pem"]               # Optional: CAs for client certs (mTLS), reported to the auth server. Needs QUIC or tcp.tls.
 
 [listen.tcp]                         # Plaintext qmux over TCP for trusted local workers.
 bind = "127.0.0.1:4444"
+# tls = true                         # Or: qmux over TLS (tls://) with the listen certificate and client-cert policy.
 
 [listen.unix]                        # Plaintext qmux over a Unix socket, gated by peer credentials.
 bind = "/run/moq/internal.sock"
 allow.uid = [1001]
 ```
 
-`timeout` bounds how long an accepted connection has to finish its handshake:
-the QUIC, WebTransport, WebSocket, or qmux one, then the MoQ SETUP, through the
-relay accepting the session. After that it is an ordinary session. A peer that
-connects and never speaks is closed instead of being held open by keep-alives,
-with the MoQ timeout code once its transport is up. The `[web]` listeners apply it to reading HTTP request
-headers and, for the WebSocket fallback, to the SETUP after the upgrade. The
-`io_uring` workers do not apply it yet.
+`timeout` bounds the whole handshake, transport through MoQ SETUP and auth
+admission, so a peer that connects and never speaks, or whose admission never
+gets an answer, is closed instead of held open by keep-alives. An HTTP read's
+admission is bounded by the same value from the request's arrival.
+
+The relay names itself `moq-relay/<v> moq-net-rs/<v>` in its SETUP, on accepted
+sessions and cluster dials alike. A client that advertises its own name (moq-lite-05+
+or any moq-transport draft) reaches the [auth server](/bin/relay/auth#the-contract)
+with it as `implementation`, which is where to count client versions; older clients
+arrive without one.
+
+`bind` is the relay's one UDP port. Beside QUIC it carries WebRTC media for an
+[embedder](/bin/relay/#embed) that takes it; otherwise that traffic is dropped,
+as are STUN Binding queries and anything else. `/metrics` counts the drops in
+`moq_relay_demux_dropped_total` by `reason`: `unclaimed` (WebRTC with no
+embedder), `overflow`, `stun`, and `unknown`. Not with `runtime.io_uring`, which
+serves QUIC alone.
+
+`reset.secret` lets a relay restarted on the same address reset its
+predecessor's QUIC connections, so clients reconnect at once instead of
+waiting out the idle timeout. Keep it secret, and give it to one relay
+only: any holder resets every other holder's connections, so live relays behind
+one address would reset each other's clients unless the load balancer routes by
+connection ID (`[listen.lb] id`, QUIC-LB), as the two relays of a
+[handoff](#handoff) do. Relays on different addresses gain nothing from sharing
+it, since a client accepts a reset only from its relay's address.
+Create one with `openssl rand -hex 32 > reset.key`.
+
+A setting no configured listener reads stops startup rather than being ignored.
+A stream-only relay refuses `preferred_v4`, `preferred_v6`, `lb.id`, and
+`reset.secret`, which only QUIC reads, and a `[listen.tls]` `cert`, `key`, or `generate` unless
+`tcp.tls` serves it.
+The io\_uring runtime refuses `preferred_v4`, `preferred_v6`, and `lb.id`;
+use the tokio runtime when the listener needs these settings.
+`[listen.lb] nonce` needs an `id` in the same table; unset nonce uses 8.
+`unix.allow` needs `unix.bind`.
+
+`[listen.lb.forward]` keeps a connection alive when its packets land on another relay behind
+the same anycast address or VIP, after a route change or a rebalance. That relay reads the
+server ID in the connection ID and forwards the packet to the owner's forward socket, which
+handles it as if the client had sent it there and keeps replying from the shared address.
+Handshakes are not forwarded, so the front end must keep each new flow on one relay until it
+completes.
+
+The peers file maps each relay's server ID to its forward `bind`, and may list this relay too,
+so one file serves the whole cluster:
+
+```toml
+"01" = "10.0.0.1:4443"
+"02" = "10.0.0.2:4443"
+```
+
+A packet for an unlisted server ID is dropped. A forward is accepted only from a listed address
+and under the shared `key` (`openssl rand -hex 32 > forward.key`). A changed file replaces the
+map; an invalid one is logged and the last valid map kept, or stops startup. Forwarding needs
+`lb.id` and all three settings.
 
 ## \[quic]
 
@@ -49,72 +110,173 @@ Transport tuning, applied to accepted and dialed connections alike.
 
 ```toml
 [quic]
-congestion_control = "delay"         # "delay" (BBR, the default) or "loss" (CUBIC).
-max_streams = 10000                  # Concurrent streams per connection, bidi and uni. Default.
-idle_timeout = "10s"                 # Drop a connection after this long with nothing on it. Default.
-keep_alive = "3s"                    # Ping interval; "0s" disables it. Ignored by iroh. Default.
-gso = true                           # UDP segmentation offload. iroh cannot turn it off.
+congestion_control = "bbr"           # "bbr" (BBR v3, the default), "cubic", or "unlimited".
+max_streams = 10000                  # Concurrent streams per connection, bidi and uni; 0 is refused. Default.
+# idle_timeout = "10s"               # Drop a connection after this long with nothing on it; "none" never does. Unset: 10s for QUIC, 30s for QMux.
+# ping_interval = "3s"               # PING interval; unset derives it from the idle timeout.
+gso = true                           # UDP segmentation offload. Default.
 mtu_discovery = false                # Path MTU discovery. Default.
-receive_window = 67108864            # Whole-connection window, in bytes. Default (64 MiB).
-stream_receive_window = 8388608      # Per-stream window. Omit for the backend default.
-send_window = 33554432               # Unacknowledged outgoing data. Omit for the backend default.
-qlog = "/var/log/moq/qlog"           # Existing directory. Needs the `qlog` build feature.
+receive_window = 4194304             # Whole-connection window, in bytes. Default (4 MiB).
+stream_receive_window = 4194304      # Per-stream window, in bytes. Default (4 MiB).
+send_window = 4194304                # Unacknowledged outgoing data, in bytes. Default (4 MiB).
+qlog = "/var/log/moq/qlog"           # Existing directory.
+# keylog = "/private/keys.log"       # Explicit secret log path; unset is off.
 ```
 
-The native QUIC stack uses BBRv3 for delay-based congestion control. Iroh also
-uses noq and the same congestion controller.
+`congestion_control = "unlimited"` runs no congestion control and no pacing. It
+is meant for tests and controlled links, where nothing else shares the path.
+A Rust application embedding moq-tokio can instead run its own controller by
+implementing [`kongest::Factory`](https://docs.rs/kongest) and setting
+`moq_tokio::quic::CongestionControl::Custom`; it has no TOML, flag, or
+environment form.
+
+Set `keylog` only while debugging, since the file decrypts every captured session.
+Tokio and io\_uring open the configured path at initialization. New Unix files are
+mode 0600; an existing file readable by group or others is refused without changing
+its permissions. `SSLKEYLOGFILE` does not configure native relay logging.
 
 `idle_timeout` is how long a peer that vanished without a close keeps its
 sessions, and so its [cluster routes](/bin/relay/cluster#failure-detection).
-QUIC uses the smaller of the two endpoints' values
-([RFC 9000 section 10.1](https://www.rfc-editor.org/rfc/rfc9000#section-10.1)),
-so this also bounds the clients and peers on the other end. Keep `keep_alive`
-under a third of it, so a quiet connection that loses one ping still pings
-again before the deadline.
+Both ends use the smaller of their values, so this also bounds the other end.
+A set value also governs QMux sessions (WebSocket, `tcp://`, `tls://`,
+`unix://`); unset, those keep 30s rather than QUIC's 10s, since their probes
+wait behind TCP's retransmit backoff.
+
+`ping_interval` is how long a peer may go unheard before a PING probes it, on
+QUIC and QMux alike; the peer counts as stale once unheard for twice it. Leave
+it unset to derive it from the effective idle timeout (the one both ends settle on,
+floored as below): 3/10 of it, so
+3s against the 10s default, and shorter against a peer that advertises a
+shorter `max_idle_timeout`, down to about one probe timeout on QUIC (the idle
+timeout counts as no less than three) and 300ms on QMux. Changing
+`idle_timeout` then needs no matching change here. If both ends turn the idle
+timeout off (`"none"`), QUIC still probes every 9s, while a QMux session sends nothing
+unless either end sets `ping_interval`, so
+behind a proxy with its own idle limit (Cloudflare's is about 100s) expect the
+proxy to close quiet WebSocket sessions. Set it for a NAT binding that expires
+sooner than the idle timeout, or to learn sooner that a peer went quiet. A
+value no shorter than the effective idle timeout could never keep the
+connection up, so the derived interval runs instead.
 
 Raise the receive windows when a fat, long path idles below the link rate: a
-window under the bandwidth-delay product stalls the sender waiting for credit.
-`receive_window` bounds how much unread data one peer can make the relay buffer
-across all of its streams; the transport's own default is unlimited, so it
-defaults to 64 MiB, enough for a relay-to-relay session to carry several Gbps at
-a 100 ms RTT.
-Keep `stream_receive_window` well under `receive_window` so one slow group
-cannot starve the connection. `send_window` caps unacknowledged outgoing data
-whatever the peer allows, bounding the transport send buffer. A zero window is refused, and the receive windows must fit a QUIC
-varint since they ride on the wire as transport parameters.
+connection carries at most its window per round trip. The 4 MiB
+`receive_window` default carries about 270 Mbps at a 100 ms RTT, plenty for one
+viewer or publisher, and bounds how much unread data and incomplete messages
+one peer can make the relay buffer. It has to fit the largest unit a session
+assembles, one 1 MiB segment, so a smaller value, here or in
+`[limits.peer.quic]`, is refused at startup. When incomplete messages fill the
+window, the relay cancels the least urgent stream: the lowest subscription
+priority, then the group its subscription would deliver last. A group still
+waiting for its track's TRACK\_INFO goes first, so that control message always
+gets through. WebSocket and TCP sessions cancel the same way; the relay accepts
+them at these windows too and widens peers to `[limits.peer.quic]`, and links
+it dials take these settings. `stream_receive_window` only paces one stream:
+its credit returns as bytes are read, whether or not their message is complete,
+so the 4 MiB default caps one group stream at about 270 Mbps at a 100 ms RTT.
+Clients and peers share it, so a peer link carries one group stream as fast as
+a client connection does. It bounds no memory: the connection's `receive_window`
+caps what all of a peer's streams hold together.
+
+## \[limits.client] and \[limits.peer]
+
+Session limits apply separately to each session on every transport. The relay
+uses `[limits.peer]` for an admitted grant marked `peer` or `upstream`, including
+verified LAN membership, and for links it dials through the cluster. A client
+certificate, route hop, or cluster-looking URL alone does not select peer limits.
+
+```toml
+[limits.client]
+announces = 1000                     # Simultaneous broadcasts or namespaces.
+live_edges = "256MiB"                # Bytes of live edges its tracks hold; "none" for no bound.
+
+[limits.peer]
+announces = 100000
+live_edges = "none"                  # No bound (the default).
+
+[limits.peer.quic]
+max_streams = 100000                 # Concurrent QUIC streams per direction.
+receive_window = 67108864            # Connection-wide receive window (64 MiB).
+send_window = 67108864               # Unacknowledged outgoing data (64 MiB).
+# ping_interval = "500ms"            # Probe peer links faster than [quic]'s; unset by default.
+```
+
+`[limits.peer.quic]` takes only `max_streams`, `receive_window`, `send_window`, and
+`ping_interval`; any other `[quic]` key is refused. They replace the `[quic]` values for a
+peer's connection once its grant is known, before the SETUP reply, over QUIC,
+WebSocket, or TCP alike. Links the relay dials get them from the handshake on.
+A link carrying a whole cluster is then not throttled by `[quic]` limits sized
+for one viewer, for example `--limits-peer-quic-max-streams=200000`. The 64 MiB windows carry about 2 Gbps at a 250 ms
+RTT and about 5 Gbps at 100 ms; raise both for a busier link. Each peer can
+make the relay buffer up to its `receive_window` of unread or incomplete
+incoming data, so the peer count times that window bounds that data. A peer's
+retained groups are bounded separately by its `live_edges` (no bound by
+default), and data sent to it but not yet acknowledged by `send_window`. Peers take the `[quic]` `stream_receive_window`
+like every other connection, so one group stream carries at most about 4 MiB per
+round trip.
+
+`ping_interval` replaces `[quic]`'s for peer links only, so a cluster can notice a
+quiet link sooner without probing every viewer that often. A peer link unheard for
+twice the effective interval counts as stale: the relay ranks the routes it learned
+there as draining, so subscribers prefer another live path, and restores them once
+the peer is heard again. The session stays open until its idle timeout. Every link
+that can probe demotes this way, at the derived interval when this is unset. A
+qmux-00 link has no PING and never demotes, nor does a QMux link whose idle timeout
+both ends turned off with no `ping_interval`, since it sends no probes.
+
+These are the defaults. Each subscription and FETCH holds a stream, as does each
+PUBLISH a peer's track listing gets, so `[quic]` or `[limits.peer.quic]`
+`max_streams` bounds them, and a peer past it waits rather than fails. The
+removed `requests` limit is refused at startup. Size peer limits
+for the combined traffic they carry, and use session peak counters to check
+announcement and subscription headroom. Exceeding `announces` closes the session
+with `TOO_MANY_REQUESTS`; reconnecting with the same load will exceed it again.
+Zero admits no entries of that kind, not unlimited entries.
+
+`live_edges` bounds the newest group of every track a session publishes to the
+relay. The cache keeps that group whatever its `capacity` or `headroom`, so a
+publisher holding many quiet tracks would otherwise hold one group each past
+any budget. Past the bound, the session's own live edges are shed in delivery's
+priority order: the lowest-priority track first, and among equals the edge that
+moved longest ago. Frames viewers already read go before any frame a viewer is
+still owed, a compressed track's decoded copies included, except where other
+fetches share the group's content: those go with their whole edge. A viewer
+reaching a shed frame
+meets it as it would any frame the cache dropped; the group's place on the
+timeline stays, so live joins land where they did. Another session's edges
+are never touched. `"none"` means no bound, and a zero is refused.
+Peers default to none: a peer link carries every publisher behind it, and each
+is bounded where it connects.
 
 ## \[runtime]
 
 By default one work-stealing runtime serves every connection off one UDP
-socket. On Linux, QUIC can instead run on pinned single-threaded workers, each
-with its own socket on the listen address (`SO_REUSEPORT`), so a connection is
-handled start to finish by one thread and its packets never cross cores.
+socket. On Linux, QUIC can instead run on single-threaded workers, each with
+its own socket on the listen address (`SO_REUSEPORT`), so a connection is
+handled start to finish by one worker thread and its packets never cross
+threads. `pin = true` also keeps that thread on one core, and needs `workers`.
 
 ```toml
 [runtime]
-workers = 8                          # Single-threaded QUIC workers. Omit for the shared runtime.
-pin = true                           # Pin each worker to a core. Default.
+workers = 8                          # Single-threaded QUIC workers: "shared" (default), "auto" (one per core), or a count.
+pin = false                          # Pin each worker to a core. Off by default.
 io_uring = false                     # Drive them with io_uring instead of tokio.
 ```
 
 Packets are steered by connection ID, so a client that migrates stays with its
-worker. The group shares one port, including an ephemeral (zero) port, which is
-resolved once and joined by every worker. Use an explicit port unless
-something reads the bound address at startup. `workers` needs the `noq`
-feature and real certificate files rather than `tls.generate`. A build without
-QUIC rejects `workers` instead of
-ignoring it. An embedding process leaves this group inside `Relay::run`;
-taking the sockets out and driving them yourself is how a later library
-update can drop QUIC while still compiling. `io_uring` additionally needs Linux 6.12+, the `io-uring` cargo
-feature, and exactly one certificate read at startup; it serves moq-lite only,
-and refuses to start anywhere it cannot deliver. `[quic]` applies either way,
-except that `mtu_discovery` (its datagram path sends a fixed payload) and the
-three flow-control windows (these workers run fixed ones) are refused under
-`io_uring` rather than quietly ignored. Each worker reports its own counters at
-[`/metrics`](/bin/relay/http#get-metrics). The kernel charges each worker's
-ring (~56 KiB, plus a page per socket) to `RLIMIT_MEMLOCK`, a budget shared by
-every io\_uring the user runs; raise it (`LimitMEMLOCK=` under systemd) if
-workers fail to start with a message naming that limit.
+worker. Every worker and the TLS stream
+listener serve one shared identity, generated or file-backed, so a certificate
+rotation reaches them together and `/certificate.sha256` stays accurate.
+
+Pinning is off by default because every relay pins its workers to the same
+first cores, so two relays on one host, or one limited to fewer CPUs than the
+host has, would crowd onto them. Turn it on for a host the relay has to itself.
+
+`io_uring` additionally needs Linux 6.12+ on a 64-bit x86, ARM, RISC-V,
+LoongArch, or POWER CPU; it shares the same reloadable TLS identity and serves
+every configured version like the shared runtime. A setting the host cannot deliver refuses to
+start rather than being ignored. Linux 6.14 up to the 7.3 fix (backported to
+stable kernels) charges io\_uring rings to `RLIMIT_MEMLOCK`: if io\_uring workers
+fail to start naming it, raise it (`LimitMEMLOCK=` under systemd).
 
 ## \[web]
 
@@ -123,13 +285,18 @@ workers fail to start with a message naming that limit.
 listen = "[::]:4443"                 # HTTP: fingerprint, announced, fetch, health.
 
 [web.https]
-listen = "[::]:443"                  # HTTPS plus the WebSocket fallback.
-cert = "cert.pem"
+listen = "[::]:443"                  # HTTPS, the WebSocket fallback, and tls:// with the listen certificate.
+cert = "cert.pem"                    # cert, key, and root need listen.
 key = "key.pem"
 
 [internal]
 listen = "127.0.0.1:9101"            # Unauthenticated /health, /metrics, /nodes, /sessions, POST /sessions/revalidate. Keep private.
 ```
+
+`listen.timeout` also closes HTTP connections with no complete request in flight,
+including HTTPS peers that stall the TLS handshake
+and HTTP/2 peers that acknowledge keep-alive PINGs. Active response bodies
+keep the connection open; a WebSocket upgrade hands its lifetime to MoQ.
 
 See [HTTP endpoints](/bin/relay/http).
 
@@ -140,10 +307,9 @@ See [HTTP endpoints](/bin/relay/http).
 # Exactly one of these:
 url = "http://127.0.0.1:4440/"       # An auth server asked once per session event (`moq auth serve`,
                                      # or your own). https:// presents connect.tls; unix:// is a socket.
-# root = ["auth-ca.pem"]             # Verify an https:// url with these roots instead of system roots.
-# public = "anon/**"                 # Or a static anonymous grant rooted at /, publish and subscribe alike.
-# public_subscribe = ["anon/**", "demo/**"]   # Or split them; patterns, `foo/**` for a subtree.
-# public_publish = ["anon/**"]
+# public = "anon"                    # Or a static anonymous grant rooted at /, publish and subscribe alike.
+# public_subscribe = ["anon", "demo"] # Or split them; each prefix covers its subtree, "" covers everything.
+# public_publish = ["anon"]
 ```
 
 See [Authentication](/bin/relay/auth).
@@ -152,17 +318,24 @@ See [Authentication](/bin/relay/auth).
 
 ```toml
 [cluster]
-connect = ["https://us-east.example.com/?cost=10"]   # Peers to dial. ?cost prices the link, or use {url, cost, egress, token} objects.
+connect = ["https://us-east.example.com/?cost=10"]   # Peers to dial. ?cost prices the link, or use {url, cost, token, upstream} objects.
 node = "https://us-west.example.com/"                 # This relay's own URL.
-connect_api = "https://api.example.com/peers"        # Or fetch the peer list (JSON array of URLs and/or objects) live.
-# connect_api_tls_root = ["api-ca.pem"]               # Verify connect_api with these roots instead of system roots.
 token = "cluster.jwt"                                 # JWT for dials without an inline ?jwt=.
-id = 12345                                            # Stable Hop ID across restarts.
-max_hops = 32                                         # Longest accepted/forwarded hop path (1 to 32).
+max_hops = 32                                         # Legacy: longest hop path on moq-lite-03 to 06 (1 to 32).
+
+[cluster.api]
+url = "https://api.example.com/peers"                  # Live JSON peer list; a local file also works.
+# root = ["api-ca.pem"]                               # API server trust, independent from connect.tls.
+
+[cluster.listen]                                      # A QUIC port for peers alone, apart from [listen].
+bind = "[::]:4443"
+cert = ["cluster.pem"]                                # Served to peers, selected by SNI.
+key = ["cluster.key"]
+root = ["cluster-ca.pem"]                             # Required: a client without a certificate chaining here is refused.
 
 [cluster.lan]                                         # Find peers on the LAN over mDNS.
 enabled = true
-# secret = "/etc/moq/cluster.key"                     # Optional: 64 hex chars, or a file holding them.
+# secret = "/etc/moq/cluster.key"                     # Optional: a file holding 64 hex chars.
 # app = "default"                                     # DNS-SD subtype; moq-cli shares this name.
 ```
 
@@ -170,87 +343,118 @@ See [Clustering](/bin/relay/cluster).
 
 ## \[connect]
 
-Settings for outbound dials (cluster peers, auth API).
+Settings for outbound dials (cluster peers, auth API). Where and with what
+credential to dial come from `[cluster]`: `cluster.connect` names the peers, and
+`cluster.token` or a peer's `token` its credential. `[connect]` has no `url` or
+`tokens` key.
 
 ```toml
 [connect]
-timeout = "30s"                      # Dial plus handshake. "0" waits forever.
+timeout = "30s"                      # Dial plus handshake. "none" waits forever; zero is refused.
 tls.root = ["ca.pem"]                # Trust these CAs (replaces system roots unless system_roots = true).
-tls.cert = "relay.pem"               # Present a client certificate (mTLS to peers and the auth API).
+tls.cert = "relay.pem"               # Present a client certificate (mTLS to peers and the auth API). Reloaded on change.
 tls.key = "relay.key"
 goaway.redirect = "same-host"        # How far to trust a draining peer's redirect URI.
 goaway.handover = "10s"              # Cap on how long the drained upstream keeps serving.
 ```
 
 A draining upstream may name a replacement URI. `same-host` follows it only
-onto the host we already dialed, so a peer moves us between ports and schemes;
-`follow` also lets it choose the host, which means trusting it not to point us
-into the local network, since a name it controls resolves wherever it likes;
-`ignore` keeps the current address list. An empty URI also keeps it, including
-caller-configured fallbacks; an accepted redirect replaces the list with the
-peer's URI. A malformed or refused redirect ends the connection with an error
-rather than redialing the old address or a fallback, and so does one leaving
-the host a `tls.fingerprint` pin verifies. `handover` is a cap: a shorter deadline on
-the received GOAWAY wins, a longer one does not extend it.
+onto the host already dialed, so a peer can move us between ports and schemes;
+`follow` also lets it choose the host, which trusts it not to point us into
+the local network; `ignore` keeps the current address. `handover` caps how long
+the old connection keeps serving after a GOAWAY; it closes sooner, once the
+replacement is up and it carries no subscription or fetch.
 
 ## \[cache]
 
 ```toml
 [cache]
-capacity = "8GiB"                    # Target bytes of cached groups. "75%" of memory also works.
-headroom = "2GiB"                    # Or: keep this much system memory free and grow into the rest.
-duration = "30s"                     # Cap how long a non-latest group is kept, whatever the publisher asked.
+capacity = "8GiB"                    # Target bytes of cached groups and buffered datagrams. "75%" of memory also works.
+headroom = "10%"                     # Keep this much system memory free and grow into the rest (the default).
+duration = "30s"                     # Set the cache idle window and cap every track's max age.
 ```
 
-`duration` defaults to 30s and bounds memory by age, where `capacity` bounds it
-by bytes. The latest group of every track is always kept. The two reclaim
-differently: the byte budget is repaid as tracks write, so it caps what *active*
-publishers build up, while `duration` sweeps on a wall-clock cadence, so a
-publisher that stalls but stays connected still has its idle groups reclaimed
-(an open one included, and a subscriber parked inside it is told rather than
-waiting forever).
+With no settings, the relay targets 10% of system memory free (the cgroup limit
+when set), checked every five seconds, and shrinks the cache toward it as
+publishers write. It is a target, not a hard bound: a burst of writes between
+checks can overshoot it, and the newest group of every live track is kept
+whatever the target, which each session's `live_edges` limit bounds instead. `headroom` takes bytes or a percentage, and `capacity` also caps
+the cache at an absolute size. `headroom = "none"` removes the governor, so the
+cache grows without bound unless `capacity` is set: only run that where every
+publisher is trusted.
 
-`headroom` starts a background task that re-samples system memory every few
-seconds and resizes the pool. Embedders calling `cache::Config::init` directly
-should know that the task is owned by the `cache::Pool` it resizes, not by the
-`cache::Cache` struct or the `Relay`: it stops on its next tick once the last `Pool`
-clone drops. Handing the `cache::Cache` to `cluster::Cluster::new` therefore moves the
-task's lifetime onto the cluster, and keeping a `Pool` clone of your own keeps
-the task running for as long as you hold it.
+`cache.capacity`, `cache.headroom`, and `limits.{client,peer}.live_edges` take
+bytes (`"8GiB"`, `"512MB"`, or a plain number), a percentage of memory (`"10%"`),
+or `"none"` for no bound. Zero means zero bytes: `capacity = "0"` targets nothing
+past each track's newest group, and a `headroom` or `live_edges` that comes to
+zero bytes is refused at startup, so write `"none"` to turn either off.
+
+`capacity` is a byte target, repaid as active publishers write. `duration`
+(30s by default) sets the cache idle window. The cache rounds whole milliseconds
+up to 100 ms ticks with a 100 ms minimum. With sweeps on schedule, a group can
+stay cached for up to twice that window after its last read or write (60s by
+default), or 250 ms at the 100 ms minimum. Delayed sweeps can extend retention.
+Idle expiry spares the latest group of a live track and groups reserved for
+waiting readers within the byte budget. Setting `duration` also caps how long
+a superseded group stays fresh. When it is unset, each track keeps its own max
+age. The latest group of every track is kept past `capacity`: whole once it finished, so a new
+viewer always gets it, a catalog included. While it is still arriving, it and any
+group still being read shed their oldest frames instead. When the latest groups
+alone exceed the target, every older group goes but no viewer is ended for them,
+and a viewer that falls behind skips what it missed, since nothing else fits. A
+group refetched for a viewer that missed it is kept until that viewer reads it,
+one per viewer, while those fit the capacity. Whatever the capacity, a group holds at most its
+newest 32 MB. A reader that reaches a shed frame, such as a late joiner of a long
+group, replays it through a flight: a separate copy fetched from the upstream hop
+from that frame, paced by its fastest reader and held to its own 32 MB. Readers
+within 16 MB of a flight's fastest reader share it, and a reader leaves its
+flight for the live copy once that copy holds its frame within 16 MB of the live
+reader, which stops the flight. Each hop serves a flight from its own flights in
+turn, up to the publisher, which replays only if it serves past groups. A
+moq-transport hop streams a FETCH's objects after answering it, so it replays a
+finished group, but it refuses a FETCH of a live group that reaches past what
+the group holds, so a live group's replay stops there. When nothing replays it, a reader of a track's newest group asks for a
+new group on tracks that opt into refresh, and any other reader sees `Evicted`.
+
+While a group has readers, the relay receives at most 16 MB of it past the
+fastest one, then stops reading its stream until that reader catches up, so
+flow control slows the upstream hop and the publisher. A slower reader is never
+waited on: one that trails the fastest by more than the rest of the 32 MB
+reaches a shed frame. A group nobody reads keeps arriving and shedding.
+A stopped stream keeps its receive credit, so the relay stops reading at most as
+many streams per connection as fit in half of its receive window, a stream
+window each; past that, groups keep arriving and shedding as if unpaced. At the
+defaults that is two streams per client session and eight per peer link.
 
 ## \[stats]
 
 ```toml
 [stats]
 enabled = true
-prefix = ".stats"                    # Broadcasts appear under <prefix>/node/<node>.
-interval = 1                         # Seconds between snapshots.
-node = "sjc/1"                       # Disambiguates relays sharing a cluster.
-depth = 1                            # Also bucket by the first N path segments (per tenant).
-linger = "5m"                        # Keep an empty group's broadcast announced this long. Default.
+prefix = ".stats"                    # The broadcast appears at <prefix>/node/<node>.
+interval = "1s"                      # Time between snapshots. Default.
+node = "sjc/1"                       # Required with stats enabled on a clustered relay, so nodes do not overwrite each other.
+depth = 1                            # One bucket track per first N path segments (per tenant).
+linger = "5m"                        # Keep an empty bucket's track listed this long. Default.
+roots = true                         # Also give each root its own stats under <root>/<prefix>. Default false.
 ```
 
-Each node publishes `publisher.json`, `subscriber.json`, and `sessions.json`
-tracks (plus compressed `.json.z` twins) of cumulative counters per broadcast
-and auth root, split by a **tier** label chosen by the auth server's grant or
-`--cluster-tier`, which is what makes billing per customer or per region
-possible. [Stats](/concept/stats) describes the paths, tracks, and encodings;
-read them with the [`moq-stats`](https://docs.rs/moq-stats) crate.
-
-## \[iroh]
-
-```toml
-[iroh]
-enabled = true
-secret = "./iroh-secret.key"         # Persist the key so the endpoint id survives restarts.
-# disable_relay = true               # Direct addresses only. Right on a LAN, wrong on the internet.
-```
-
-The secret path must be a regular file, not a symlink. A missing file is created
-exclusively, with mode `0600` on Unix. Existing Unix files readable by group or
-others are refused; use `chmod 600` to make an existing key private before startup.
-
-See [Transport](/concept/transport#iroh-peer-to-peer-experimental).
+Each node publishes its traffic and session counters as MoQ tracks, split by a
+**tier** label from the auth server's grant (`--cluster-tier` for links this
+relay dials and LAN peers it admits), which is what makes billing per customer or per region possible.
+Each run announces under a fresh [identity](/concept/moq-lite#publisher-identities),
+so a restart is a new broadcast at the same path. Each bucket is a
+[track](/concept/stats#bucket-tracks) of that broadcast, and one returning after
+its linger restarts its counters under a new run id without an announce. The
+node's totals count everything since its run began, so billing reads those;
+a bucket's per-path traffic and per-label sessions and HTTP requests are for
+dashboards. Session counters report how close sessions come to the
+per-session limits, past which one is closed with `TOO_MANY_REQUESTS`.
+With `roots`, a session also reads its own root's stats at `<prefix>/node/<node>`
+under that root with a grant on the root alone, and sees nothing of other roots;
+leave it off when a root's members should not see its traffic.
+[Stats](/concept/stats#root-broadcasts) describes the paths, tracks, and encodings; read them
+with the [`moq-stats`](https://docs.rs/moq-stats) crate.
 
 ## Shutdown
 
@@ -259,20 +463,81 @@ drain_timeout = "10s"                # Top-level key, as --drain-timeout / MOQ_D
 ```
 
 The first SIGTERM or SIGINT starts a drain: every session is sent a GOAWAY
-asking it to reconnect, and is force-closed if it is still connected when the
-window ends. A session that connects during the drain, such as a client with a
-cached DNS answer, is sent a GOAWAY immediately, with only the time left in
-the window. The relay exits as soon as every session has left, when the window
-ends, or immediately on a second signal. `0` skips the GOAWAY and closes every
-session at once.
+asking it to reconnect elsewhere, including any that connect during the drain,
+and is force-closed if it is still connected when the window ends. The cluster
+links the relay dialed are drained the same way and stop redialing, so a
+neighbour hears the relay is draining and moves its routes before the link
+closes. A neighbour keeps serving such a link rather than leave it, so the
+relay closes the link itself once its accepted connections have left and
+nothing reads through it, or at the end of the window, where a link still open
+counts as force-closed. Until then the link keeps announcing the broadcasts of
+publishers still connected to the relay, so neighbours don't lose them while
+those publishers move. Accepted
+connections still handshaking or awaiting authorization hold the drain until
+they finish, fail, or reach that same deadline, where any still pending is
+refused or closed. Public HTTP/1.1 connections hold the drain from TCP accept
+through TLS and their first request's headers, including HLS, API, and health
+requests. A non-WebSocket first request releases that hold; HTTPS h2 releases at
+ALPN because extended CONNECT is disabled. A later WebSocket upgrade on the same
+keep-alive connection joins the drain when its headers arrive. The internal
+listener is unaffected.
 
-The exit is logged with how long the drain took, as either
-`drain complete: every session left` or `drain deadline force-closed sessions`
-with the number `forced`. A session still in its handshake when the last one
-leaves is not waited for.
+The relay exits as soon as every admitted connection and dialed link has left, or immediately on
+a second signal. When the window ends, it stops waiting for connections still
+pending and exits once every session it closed has reported its `end` to the
+auth server, each report bounded by that server's request timeout. Once it commits to exit, WebSocket
+upgrades receive 503; plain HTTP is served until the public listener stops.
+`0` skips the GOAWAY.
 Only moq-lite-04+ and moq-transport clients act on a GOAWAY; older ones are
-closed when the window ends. An embedder can take over the signals and start
-the drain itself; see [Embed](/bin/relay/#embed).
+closed when the window ends. An embedder can take over the signals; see
+[Embed](/bin/relay/#embed).
+
+An embedder's drain alert can page on the `forced` count returned by
+[`Observer::drained`](https://docs.rs/moq-relay/latest/moq_relay/shutdown/struct.Observer.html#method.drained).
+It leaves out the dialed links the drain holds to its end, so a routine
+restart reports none.
+Its `ending` count distinguishes sessions already closed before the deadline
+but still reporting their end. The live tally separates open sessions from
+that cleanup, and the summary's elapsed time stays the same for late observers.
+
+## \[handoff]
+
+```toml
+[handoff]
+socket = "/run/moq-relay/handoff.sock"   # Hand every socket to the relay that replaces this one. Linux only.
+supervise = false                        # Run under a stand-in main process, for a systemd restart.
+```
+
+With `socket` set, a starting relay first connects to it. When a relay already
+serves there, the new one takes over every listening socket the old one holds
+instead of binding its own: the QUIC port, `[listen.tcp]`, `[listen.unix]`,
+`[web]`, and `[internal]`. A listener whose address changed binds
+afresh. Once the new relay is ready it takes every new QUIC handshake, and the
+old one stops accepting and drains as on SIGTERM ([Shutdown](#shutdown)): its
+sessions stay with it until they leave or `drain_timeout` passes. Cluster peers
+redial once on that GOAWAY and reach the new relay, so the drain does not wait
+on them. A session that stays on the old relay anyway, such as a client that
+ignores GOAWAY, loses the routes it shared with those peers once they leave.
+Either relay exiting leaves the other's sessions alone, and if one dies without
+closing its sessions, the other answers their packets with a stateless reset,
+which their clients accept when both relays share `[listen.reset] secret`.
+
+The QUIC port is handed on as a reuseport group with room for two relays, each
+steering its own connections by connection ID, so handoff needs
+`[runtime] workers` (tokio or io\_uring) and halves the most workers a relay
+runs to 128. The new relay serves the old one's worker count, logging a warning
+when the config asks for another. A relay still serving beside the one it
+replaced refuses a third until that one exits. A relay dialing static or API
+cluster peers needs `[connect] bind` on port 0: their shared dial socket on a
+fixed port is bound at startup and not handed on. Packets on the QUIC port that
+are not QUIC, such as WebRTC, go to the newest relay, so a WebRTC session on the old
+relay ends at the handoff.
+
+Both relays name the same node while the old one drains. Each counts the
+sessions it serves, and the new one holds back its [stats](#stats) broadcast
+until the old one exits. Both must run as the same user. Memory and file
+descriptors double while both run. [Production](/setup/prod#upgrades) shows the
+systemd unit settings that make a restart a handoff.
 
 ## \[log]
 
@@ -281,19 +546,11 @@ the drain itself; see [Embed](/bin/relay/#embed).
 level = "info"                       # RUST_LOG overrides this.
 ```
 
-At `info` the relay logs one `listening` record for the `[listen]` QUIC socket
-and each public `[web]` listener as it binds. Each record carries the bound
-address and a `kind` naming the listener:
+At `info` the relay logs a `listening` record with the bound address for each
+QUIC and public `[web]` listener, so a port of `0` reports the port the OS
+picked.
 
 ```
 INFO listening addr=[::]:4443 kind=quic
 INFO listening addr=[::]:4443 kind=http
-INFO listening addr=[::]:8443 kind=https
 ```
-
-For these listeners, `addr` is the address the socket bound, not the one
-configured, so a `listen` port of `0` reports the port the OS picked. That is
-the only way to learn it from outside the process, and the QUIC and TCP ports
-are chosen independently.
-A relay with no `[listen]` UDP socket logs `listening (stream transports only)`
-instead of the `quic` line.

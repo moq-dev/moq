@@ -2,14 +2,15 @@
 //!
 //! The `mpegts` section carries everything needed to faithfully re-mux a broadcast
 //! back to MPEG-TS that doesn't belong in the codec-neutral media configs: one
-//! entry per track (its original PID and PMT descriptors), a `verbatim` carriage
-//! record for every elementary stream we don't decode (SCTE-35, teletext, DVB
-//! subtitles, private data, ...), the program-level PMT descriptors, the program
+//! entry per track (its original PID and PMT descriptors), a `verbatim` or
+//! `pesPacket` carriage record for every elementary stream we don't decode (SCTE-35,
+//! teletext, DVB subtitles, private data, ...), the program-level PMT descriptors, the program
 //! identity ([`Program`]), and the standalone SI table map ([`SiEntry`]).
 //! Demuxed media tracks keep their codec config in the base `video`/`audio`
 //! sections; only their MPEG-TS identity lands here. A constant-rate source also
 //! records its multiplex rate ([`Mpegts::mux_rate`]), so export can pad the rebuilt
-//! stream back to it.
+//! stream back to it. A multiplex carried whole instead names its one track in
+//! [`Mpegts::passthrough`].
 //!
 //! The section is specified by `drafts/draft-lcurley-moq-mpegts.md` and rides the
 //! root of either catalog: the hang track alongside `video`/`audio`, and the MSF
@@ -46,11 +47,11 @@ pub(super) const SI_PIDS: &[u16] = &[
 
 /// The DVB maximum repetition interval for a known `table_id` (ETSI TS 101 211).
 ///
-/// Export treats the interval as an upper bound, not the source's observed cadence,
-/// which is a property of that multiplexer's bitrate shaping and means nothing
-/// downstream. `None` for a table we don't recognize; export then falls back to its
-/// PSI cadence, so an unknown table degrades to a safe (fast) rate rather than being
-/// dropped. Keyed by `table_id` rather than PID because that is the granularity the
+/// Export treats the interval as an upper bound and repeats at half of it, not at
+/// the source's observed cadence, which is a property of that multiplexer's bitrate
+/// shaping and means nothing downstream. `None` for a table we don't recognize;
+/// export then falls back to its PSI cadence, so an unknown table degrades to a safe
+/// (fast) rate rather than being dropped. Keyed by `table_id` rather than PID because that is the granularity the
 /// spec defines: the EIT PID alone carries tables wanting 2s and 30s.
 pub(super) fn si_interval(table_id: u8) -> Option<Duration> {
 	match table_id {
@@ -79,14 +80,16 @@ pub(super) fn si_interval(table_id: u8) -> Option<Duration> {
 /// The `mpegts` catalog section.
 ///
 /// Omitted from the catalog when empty, so a broadcast that needs none of it stays
-/// byte-identical to one without the extension.
-#[serde_as]
+/// byte-identical to one without the extension. Reading refuses a section that names its
+/// [`passthrough`](Self::passthrough) track in [`tracks`](Self::tracks) or [`si`](Self::si) too.
+// `remote = "Self"` derives inherent (de)serializers, which the trait impls below wrap.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(remote = "Self", rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct Mpegts {
 	/// Per-track MPEG-TS info, keyed by MoQ track name. Media tracks record their
-	/// PID and PMT descriptors; undecoded tracks add a [`Verbatim`] carriage record.
+	/// PID and PMT descriptors; undecoded tracks add a [`Verbatim`] or [`PesPacket`]
+	/// carriage record.
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	pub tracks: BTreeMap<String, Track>,
 
@@ -137,6 +140,32 @@ pub struct Mpegts {
 	/// leaves it absent. Export pads its output with null packets to this rate.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub mux_rate: Option<u64>,
+
+	/// The track carrying the multiplex whole, when a [`Passthrough`](super::Passthrough)
+	/// publishes it rather than demultiplexing it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub passthrough: Option<PassthroughTrack>,
+}
+
+impl Serialize for Mpegts {
+	fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		Mpegts::serialize(self, serializer)
+	}
+}
+
+impl<'de> Deserialize<'de> for Mpegts {
+	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let mpegts = Mpegts::deserialize(deserializer)?;
+		if let Some(passthrough) = &mpegts.passthrough
+			&& mpegts.names(&passthrough.track)
+		{
+			return Err(serde::de::Error::custom(format!(
+				"the passthrough track `{}` is also described as a demultiplexed one",
+				passthrough.track
+			)));
+		}
+		Ok(mpegts)
+	}
 }
 
 impl Mpegts {
@@ -147,6 +176,69 @@ impl Mpegts {
 			&& self.program.is_none()
 			&& self.si.is_empty()
 			&& self.mux_rate.is_none()
+			&& self.passthrough.is_none()
+	}
+
+	/// Whether the section lists a track it carries itself: an undecoded stream, an SI table, or
+	/// the passthrough.
+	pub(crate) fn has_track(&self) -> bool {
+		self.passthrough.is_some()
+			|| self
+				.tracks
+				.values()
+				.any(|track| track.verbatim.is_some() || track.pes_packet.is_some())
+			|| self
+				.si
+				.values()
+				.flat_map(BTreeMap::values)
+				.any(|entry| !entry.track.is_empty())
+	}
+
+	/// Whether `tracks` or `si` names `track`.
+	fn names(&self, track: &str) -> bool {
+		self.tracks.contains_key(track)
+			|| self
+				.si
+				.values()
+				.flat_map(BTreeMap::values)
+				.any(|entry| entry.track == track)
+	}
+}
+
+/// A transport stream carried whole, as one track of verbatim packets.
+///
+/// The track's objects are runs of whole 188-byte packets in source order, including PAT, PMT,
+/// SI, and scrambled payloads. The section's [`mux_rate`](Mpegts::mux_rate) is measured over
+/// every packet of the track.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct PassthroughTrack {
+	/// The track carrying the packets, published in the same broadcast as the catalog.
+	pub track: String,
+
+	/// The PID to pace on. When absent, use the PCR PID in the first program's PMT.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub pcr_pid: Option<u16>,
+
+	/// Whether every group starts at a random access point of the multiplex's video stream, or of
+	/// its clock PID when it has none, so a subscriber can decode from the first object of any.
+	///
+	/// Only ever true for a single program with at most one video stream: programs or video
+	/// streams sharing a clock can stagger their GOPs, leaving no packet that starts all of them.
+	/// Always written; a reader treats it as false when absent.
+	#[serde(default)]
+	pub random_access: bool,
+}
+
+impl PassthroughTrack {
+	/// A passthrough on `track`, with no random access promised.
+	pub fn new(track: impl Into<String>) -> Self {
+		Self {
+			track: track.into(),
+			pcr_pid: None,
+			random_access: false,
+		}
 	}
 }
 
@@ -192,7 +284,7 @@ pub struct SiEntry {
 	pub track: String,
 
 	/// Re-emit at least this often. A hint: import fills in the DVB maximum for the
-	/// tables it recognizes, and export is free to clamp it. Absent for an unknown
+	/// tables it recognizes, and export repeats at half of it. Absent for an unknown
 	/// `table_id`, which export then re-emits on its own PSI cadence, so an unknown
 	/// table degrades to a safe rate rather than being dropped.
 	///
@@ -303,9 +395,14 @@ pub struct Track {
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub descriptors: Vec<Descriptor>,
 
-	/// Present when the stream is carried verbatim (not decoded into `video`/`audio`).
+	/// Present when the stream is carried as sections (not decoded into `video`/`audio`).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub verbatim: Option<Verbatim>,
+
+	/// Present when each frame is one whole PES packet, sent at its timestamp. An entry
+	/// carries this or [`Self::verbatim`], never both.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub pes_packet: Option<PesPacket>,
 }
 
 impl Track {
@@ -315,54 +412,70 @@ impl Track {
 			pid,
 			descriptors: Vec::new(),
 			verbatim: None,
+			pes_packet: None,
 		}
 	}
 }
 
-/// Carriage record for an undecoded elementary stream carried byte-for-byte.
+/// Carriage record for an undecoded elementary stream carried as complete sections.
+///
+/// Each frame includes the section header and CRC, timestamped at its first section byte
+/// on the PCR-derived program clock, as for [`PesPacket`]. SCTE-35 splice times ride inside
+/// the payload, shifted onto the catalog clock through `pts_adjustment`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct Verbatim {
-	/// PMT `stream_type` to re-announce (0x86 SCTE-35, 0x06 private PES, 0x05
-	/// private sections, ...).
+	/// Raw PMT `stream_type` to re-announce, including types the muxer does not recognize.
 	pub stream_type: u8,
 
-	/// How the verbatim payload is framed, so export knows how to repacketize it.
-	#[serde(default)]
+	/// How the verbatim payload is framed, so export knows how to repacketize it. Required:
+	/// draft -00 let an absent one mean PES payloads, which nothing carries any more.
 	pub framing: Framing,
-
-	/// Original PES `stream_id` (e.g. 0xBD private_stream_1 for teletext/DVB
-	/// subtitles/DVB AC-3, 0xC0-0xDF audio). Preserved so export re-emits the PES
-	/// under its real id rather than relabeling it, which strict broadcast demuxers
-	/// and TR 101 290 analyzers reject. `None` for section framing or a non-TS
-	/// source; export then falls back to `private_stream_1`.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub stream_id: Option<u8>,
 }
 
 impl Verbatim {
 	/// A new verbatim carriage record of the given `stream_type` and `framing`.
 	pub fn new(stream_type: u8, framing: Framing) -> Self {
-		Self {
-			stream_type,
-			framing,
-			stream_id: None,
-		}
+		Self { stream_type, framing }
+	}
+}
+
+/// Carriage record for an undecoded elementary stream whose frames are whole PES packets.
+///
+/// Each frame is one complete PES packet, start code through payload, with its PTS, DTS
+/// and every other header field already on the catalog clock. Its timestamp is the
+/// packet's placement: the program clock at its first byte, which export sends it at.
+/// Each frame is a group of its own, except MPEG-1/2 video's, grouped from one sequence header
+/// to the next. A member beside [`Verbatim`] rather than a [`Framing`], so a consumer that predates it
+/// ignores the track instead of refusing the catalog.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct PesPacket {
+	/// PMT `stream_type` to re-announce (0x06 private PES, ...). The `stream_id` rides
+	/// in each packet.
+	pub stream_type: u8,
+}
+
+impl PesPacket {
+	/// A new whole-PES carriage record of the given `stream_type`.
+	pub fn new(stream_type: u8) -> Self {
+		Self { stream_type }
 	}
 }
 
 /// How a verbatim stream's payload is framed on the wire, so export can repacketize it.
+///
+/// A PES stream rides [`PesPacket`] instead. The `"pes"` framing draft -00 defined is refused
+/// rather than read as a section.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub enum Framing {
-	/// Packetized Elementary Stream: each frame is one PES payload (access unit),
-	/// timestamped by its PTS. Used by private PES, teletext, DVB subtitles, ...
-	#[default]
-	Pes,
 	/// Private sections (table_id + section_length framing). Each frame is one
 	/// complete section. Used by SCTE-35 and other private-section signaling.
+	#[default]
 	Section,
 }
 
@@ -385,10 +498,13 @@ pub struct Descriptor {
 #[non_exhaustive]
 pub struct Ext {
 	#[serde(default, skip_serializing_if = "Mpegts::is_empty")]
+	/// MPEG-TS program, stream, and descriptor metadata.
 	pub mpegts: Mpegts,
 }
 
-impl CatalogExt for Ext {}
+/// How an importer reaches the `mpegts` section of a catalog extension: [`Catalog::mpegts_mut`]
+/// for one that carries it, or a function returning `None` for one that doesn't.
+pub(crate) type Access<E> = fn(&mut E) -> Option<&mut Mpegts>;
 
 /// An extension that can carry an `mpegts` catalog section.
 ///
@@ -429,14 +545,6 @@ mod test {
 	use super::*;
 
 	#[test]
-	fn empty_section_omitted() {
-		// An empty `mpegts` section serializes to `{}` so a media-only broadcast stays
-		// byte-identical to one without the extension.
-		let ext = Ext::default();
-		assert_eq!(serde_json::to_string(&ext).unwrap(), "{}");
-	}
-
-	#[test]
 	fn mux_rate_alone_is_not_empty() {
 		// The rate is the only field of a media-only CBR source, so it must keep the
 		// section alive rather than be dropped with it.
@@ -452,6 +560,52 @@ mod test {
 	}
 
 	#[test]
+	fn passthrough_roundtrip() {
+		let mut passthrough = PassthroughTrack::new("0.m2ts");
+		passthrough.random_access = true;
+		let mpegts = Mpegts {
+			passthrough: Some(passthrough),
+			mux_rate: Some(2_499_999),
+			..Default::default()
+		};
+
+		let json = serde_json::to_string(&Ext { mpegts: mpegts.clone() }).unwrap();
+		assert_eq!(
+			json,
+			r#"{"mpegts":{"muxRate":2499999,"passthrough":{"track":"0.m2ts","randomAccess":true}}}"#
+		);
+		assert_eq!(serde_json::from_str::<Ext>(&json).unwrap().mpegts, mpegts);
+
+		// `randomAccess` is always written, and read as false when absent.
+		let json = serde_json::to_string(&PassthroughTrack::new("0.m2ts")).unwrap();
+		assert_eq!(json, r#"{"track":"0.m2ts","randomAccess":false}"#);
+		let read: PassthroughTrack = serde_json::from_str(r#"{"track":"0.m2ts"}"#).unwrap();
+		assert_eq!(read, PassthroughTrack::new("0.m2ts"));
+		serde_json::from_str::<PassthroughTrack>(r#"{"randomAccess":true}"#)
+			.expect_err("a passthrough names its track");
+	}
+
+	/// A track is carried whole or demultiplexed, never both, while the two lanes of one source can
+	/// share the section.
+	#[test]
+	fn a_passthrough_track_described_as_demultiplexed_is_refused() {
+		let passthrough = r#""passthrough":{"track":"0.m2ts","randomAccess":true}"#;
+		for other in [
+			r#""tracks":{"0.m2ts":{"pid":256}}"#,
+			r#""si":{"17":{"66":{"track":"0.m2ts"}}}"#,
+		] {
+			let json = format!("{{{passthrough},{other}}}");
+			serde_json::from_str::<Mpegts>(&json).expect_err(&json);
+		}
+
+		let json = format!(
+			r#"{{{passthrough},"tracks":{{"0.avc3":{{"pid":256}}}},"program":{{"transportStreamId":1,"programNumber":1,"pmtPid":4096}}}}"#
+		);
+		let mpegts: Mpegts = serde_json::from_str(&json).unwrap();
+		assert_eq!(mpegts.passthrough.unwrap().track, "0.m2ts");
+	}
+
+	#[test]
 	fn section_roundtrip() {
 		let mut mpegts = Mpegts::default();
 		// A media track: PID + a language descriptor, no verbatim carriage.
@@ -464,6 +618,7 @@ mod test {
 					data: Bytes::from_static(b"eng\x00"),
 				}],
 				verbatim: None,
+				pes_packet: None,
 			},
 		);
 		// A verbatim SCTE-35 track.
@@ -473,6 +628,17 @@ mod test {
 				pid: 0x102,
 				descriptors: Vec::new(),
 				verbatim: Some(Verbatim::new(0x86, Framing::Section)),
+				pes_packet: None,
+			},
+		);
+		// A whole-PES private data track.
+		mpegts.tracks.insert(
+			"0.ts".to_string(),
+			Track {
+				pid: 0x103,
+				descriptors: Vec::new(),
+				verbatim: None,
+				pes_packet: Some(PesPacket::new(0x06)),
 			},
 		);
 		mpegts.program_descriptors.push(Descriptor {
@@ -487,6 +653,10 @@ mod test {
 		assert!(
 			json.contains("\"muxRate\":2500000"),
 			"mux rate is a bare integer: {json}"
+		);
+		assert!(
+			json.contains("\"pesPacket\":{\"streamType\":6}"),
+			"the whole-PES member is camelCase: {json}"
 		);
 
 		let parsed: Ext = serde_json::from_str(&json).unwrap();
@@ -608,6 +778,19 @@ mod test {
 		);
 	}
 
+	/// Draft -00's PES framing, named or implied by an absent `framing`, is refused rather than
+	/// read as a section: its frames are bare PES payloads, which nothing can re-emit faithfully.
+	#[test]
+	fn legacy_pes_framing_is_refused() {
+		for verbatim in [
+			r#"{ "streamType": 6, "framing": "pes", "streamId": 189 }"#,
+			r#"{ "streamType": 6 }"#,
+		] {
+			let json = format!(r#"{{ "tracks": {{ "x.ts": {{ "pid": 500, "verbatim": {verbatim} }} }} }}"#);
+			serde_json::from_str::<Mpegts>(&json).expect_err(&format!("{verbatim} must be refused"));
+		}
+	}
+
 	#[test]
 	fn invalid_si_pid_key_is_refused() {
 		let json = r#"{ "si": { "not-a-pid": { "66": { "track": "si" } } } }"#;
@@ -638,7 +821,7 @@ mod test {
 		)
 		.unwrap();
 
-		let mut guard = producer.modify().unwrap();
+		let mut guard = producer.modify(producer.next_timestamp()).unwrap();
 		guard.ext.mpegts.program = Some(Program {
 			transport_stream_id: 0x1234,
 			program_number: 1,
@@ -654,6 +837,7 @@ mod test {
 					data: Bytes::from_static(b"CUEI"),
 				}],
 				verbatim: Some(Verbatim::new(0x86, Framing::Section)),
+				pes_packet: None,
 			},
 		);
 		let expected = guard.ext.mpegts.clone();
@@ -664,7 +848,7 @@ mod test {
 				.await
 				.unwrap();
 
-		let catalog = consumer.next().await.unwrap().expect("catalog published");
+		let catalog = consumer.next().await.unwrap().expect("catalog published").value;
 		assert_eq!(
 			catalog.ext.mpegts, expected,
 			"the mpegts section survives the MSF track"

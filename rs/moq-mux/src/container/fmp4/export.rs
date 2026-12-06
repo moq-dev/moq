@@ -1,18 +1,37 @@
-use std::collections::HashMap;
+use crate::container::Delay;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::task::Poll;
 use std::time::Duration;
 
 use bytes::Bytes;
-use hang::catalog::{AudioCodec, Catalog, Container, VideoConfig};
+use hang::catalog::{AudioCodec, AudioConfig, Catalog, Container, VideoConfig};
 use mp4_atom::DecodeMaybe;
 
 use crate::Result;
 use crate::catalog::Stream;
-use crate::container::ExportSource;
 use crate::container::Frame;
 use crate::container::consumer::Event;
 use crate::container::fmp4::Error;
+use crate::container::{ExportSource, Resume};
 use moq_net::Timestamp;
+
+/// How long, on the local clock from the first frame read, the init segment may wait for
+/// every track's codec configuration before the export fails.
+///
+/// The init segment declares every track, so it waits until each one can be described.
+/// An Annex-B H.264 or H.265 source whose catalog codec string and dimensions determine
+/// the sample entry is described immediately. High AVC profiles whose chroma or bit depth
+/// the string does not carry, HEVC beyond Main and Main Still Picture, and a catalog that
+/// leaves out dimensions still wait for the first keyframe's parameter sets. The other
+/// tracks keep reading meanwhile, so they don't fall behind the subscription's max delay,
+/// and their fragments are written right after the init, each up to [`INIT_SHARE`]. The
+/// local clock times the wait because the publisher's timestamps may never advance.
+const INIT_WAIT: Duration = Duration::from_secs(30);
+
+/// The bytes of media a track may hold while the init segment waits: what its consumer may
+/// buffer ahead of the reader. A track past it stops reading, leaving its backlog to the
+/// transport, which the subscription's max delay bounds.
+const INIT_SHARE: usize = crate::container::consumer::DEFAULT_MAX_BUFFER;
 
 /// Subscribe to a moq broadcast and produce a single fMP4 / CMAF byte stream.
 ///
@@ -20,17 +39,38 @@ use moq_net::Timestamp;
 /// (un)subscribes per-rendition tracks as the catalog changes, decodes both Legacy and
 /// CMAF tracks via a per-track source, and re-encodes everything as a merged init
 /// segment + moof+mdat fragments, each track in presentation-timestamp order (see
-/// [`next`](Self::next) for how far that holds across tracks). This is what an fMP4
+/// [`poll_next`](Self::poll_next) for how far that holds across tracks). This is what an fMP4
 /// player (e.g. ffplay, MSE) expects.
 ///
-/// Use [`next`](Self::next) to pull byte chunks: the first call returns the merged
+/// Use [`poll_next`](Self::poll_next) to pull byte chunks: the first call returns the merged
 /// init segment (ftyp + multi-track moov), subsequent calls return moof+mdat
 /// fragments. By default a fragment is a group, emitted when the group closes. A video
 /// keyframe also rolls the fragment within a group; audio follows publisher cuts. [`with_fragment_duration`](Self::with_fragment_duration) caps the
 /// fragment duration on top of that, for downstream consumers that throttle by
 /// fragment rate. Returns `None` when the broadcast ends.
 ///
-/// [`next_chunk`](Self::next_chunk) returns the same bytes as a [`Chunk`], which
+/// The init segment declares every enabled rendition in the catalog once each can be
+/// described, and fragments cut while it waits are written right after it. Each track holds
+/// at most its consumer's max buffer meanwhile, and the export fails with
+/// [`TrackUndescribed`](Error::TrackUndescribed) once the init has waited 30 s on the local
+/// clock. Annex-B H.264 and H.265 whose catalog codec string and dimensions determine the
+/// sample entry are described at the first catalog, as avc3 or hev1 with parameter sets in
+/// the samples. From then on the track set is fixed: a rendition that leaves the catalog, as
+/// a disabled one (`enabled: false`) does, is unsubscribed and idles. On its return it is resubscribed after
+/// the last group read, under the track it was declared as, when its sample entry is
+/// unchanged. That comparison covers the catalog-derived record, so an Annex-B encoder that
+/// restarts with a new parameter set can return. A rendition the catalog moves to another
+/// track (a new `track` or `broadcast`) continues under its declared track the same way, from
+/// the new track's first sync sample past what was read. A new rendition, a changed sample
+/// entry, or a return that replays media already written fails the export.
+///
+/// A rendition whose track fails ends alone while another track still reads, and a new
+/// rendition of its medium continues it the same way, under its declared track: a publisher
+/// that loses a source, such as a microphone, lists a replacement under a new name. A new
+/// rendition that joins while a track of its medium still reads waits to continue that one
+/// should it fail, and fails the export once no track of its medium could.
+///
+/// [`poll_next_chunk`](Self::poll_next_chunk) returns the same bytes as a [`Chunk`], which
 /// separates the init segment from a [`Fragment`] carrying whether it begins at a
 /// sync sample and how long it lasts. A segmenting consumer (e.g. an HLS/LL-HLS
 /// packager) needs that to map fragments onto segments and parts; narrow the catalog
@@ -38,19 +78,36 @@ use moq_net::Timestamp;
 /// fragments belong to one track.
 pub struct Export<S: Stream> {
 	source: crate::Source,
-	catalog: Option<S>,
-	max_age: Duration,
+	catalog: Feed<S>,
+	delay: Delay,
 	fragment_duration: Option<Duration>,
 
+	/// The tracks being read, by rendition name. Before the init a rendition that leaves the
+	/// catalog is dropped; after it, the track moves to `departed` once written out.
 	tracks: HashMap<String, Fmp4Track>,
 
-	/// Most recent catalog snapshot. Used to build the init segment once every
-	/// source's codec config is ready.
-	catalog_snapshot: Option<Catalog>,
+	/// Renditions that left the catalog after the init, kept out of the polled set so one
+	/// returning reuses its track. A late rendition that wrote nothing is dropped instead,
+	/// so a publisher cycling names holds only what it recorded.
+	departed: HashMap<String, Fmp4Track>,
 
-	/// Set after the init segment has been emitted; subsequent catalog updates only
-	/// (un)subscribe tracks without re-emitting init.
-	init_emitted: bool,
+	/// Renditions that joined after the init while a declared track of their medium still
+	/// reads: each waits to continue a declared track of its medium that fails
+	/// ([`Phase::Lost`]), and fails the export once none is left that could.
+	spares: HashMap<String, Rendition>,
+
+	/// Failed renditions ignored while still listed: one a spare replaced, or one whose track
+	/// failed before the init described it.
+	retired: HashSet<String>,
+
+	init: Init,
+
+	/// Keep a rendition that joins after the init segment instead of failing, for a writer
+	/// that declares it elsewhere. Its fragments carry a track id the init never declared.
+	late: bool,
+
+	/// The `tkhd.track_id` the next new rendition gets.
+	next_track_id: u32,
 
 	/// The `mfhd.sequence_number` the next fragment gets.
 	///
@@ -60,6 +117,74 @@ pub struct Export<S: Stream> {
 	/// fragment. Each track's own numbers still ascend within the shared sequence, which
 	/// is what CMAF asks for.
 	sequence_number: u32,
+
+	/// The samples each track has handed to the caller.
+	stats: super::stats::Export,
+}
+
+/// Where the catalog subscription stands.
+enum Feed<S> {
+	Live(S),
+	/// The publisher ended the catalog.
+	Ended,
+	/// [`Export::stop`] dropped it, so media no track could be described for is discarded.
+	Stopped,
+}
+
+impl<S> Feed<S> {
+	fn live(&self) -> bool {
+		matches!(self, Feed::Live(_))
+	}
+}
+
+/// Whether the init segment went out, which fixes the track set.
+enum Init {
+	/// Fragments cut before the init segment, written right after it in the order they were cut,
+	/// and the [`INIT_WAIT`] deadline, armed at the first frame any source reads.
+	Waiting {
+		queued: VecDeque<Cut>,
+		deadline: Option<Box<kio::clock::Sleep>>,
+	},
+	/// `first_late` is the first track id the init does not declare, and `queued` the
+	/// fragments cut while it waited, still to go out.
+	Written { first_late: u32, queued: VecDeque<Cut> },
+}
+
+impl Init {
+	fn written(&self) -> bool {
+		matches!(self, Init::Written { .. })
+	}
+
+	/// Whether the init waited out [`INIT_WAIT`], arming the deadline once a frame was `read`.
+	fn poll_expired(&mut self, read: bool, waiter: &kio::Waiter) -> bool {
+		let Init::Waiting { deadline, .. } = self else {
+			return false;
+		};
+		if read && deadline.is_none() {
+			*deadline = Some(Box::new(kio::clock::sleep(INIT_WAIT)));
+		}
+		deadline
+			.as_mut()
+			.is_some_and(|deadline| waiter.poll_future(std::pin::Pin::new(deadline)).is_ready())
+	}
+
+	/// The init segment went out, declaring every track id below `first_late`.
+	fn write(&mut self, first_late: u32) {
+		if let Init::Waiting { queued, .. } = self {
+			let queued = std::mem::take(queued);
+			*self = Init::Written { first_late, queued };
+		}
+	}
+}
+
+/// A fragment cut from one track's run of samples, on its way to the caller.
+struct Cut {
+	/// The rendition the samples were read from.
+	name: String,
+	track_id: u32,
+	/// The samples the fragment carries.
+	samples: u64,
+	fragment: Fragment,
 }
 
 /// One emitted CMAF chunk: the init segment, then media fragments.
@@ -125,19 +250,185 @@ pub struct Fragment {
 	pub duration: Duration,
 }
 
-struct Fmp4Track {
+/// A rendition's latest catalog entry.
+#[allow(
+	clippy::large_enum_variant,
+	reason = "one per rendition, so the variant sizes never add up to an allocation's worth; only large when extra features grow the video config"
+)]
+enum Rendition {
+	Video(VideoConfig),
+	Audio(AudioConfig),
+}
+
+impl Rendition {
+	fn subscribe(&self, source: &crate::Source, name: &str, delay: Delay) -> Result<Option<ExportSource>> {
+		match self {
+			Rendition::Video(config) => ExportSource::for_fmp4_video(source, name, config, delay),
+			Rendition::Audio(config) => ExportSource::for_audio(source, name, config, delay),
+		}
+	}
+
+	/// Whether `export` still reads the track this entry names.
+	fn read_by(&self, export: &ExportSource, source: &crate::Source, name: &str) -> bool {
+		match self {
+			Rendition::Video(config) => export.reads(source, name, config),
+			Rendition::Audio(config) => export.reads(source, name, config),
+		}
+	}
+
+	fn is_video(&self) -> bool {
+		matches!(self, Rendition::Video(_))
+	}
+
+	/// Whether frames may present out of decode order: what the catalog's `reorder` declares,
+	/// else whatever the codec allows.
+	fn may_reorder(&self) -> bool {
+		match self {
+			Rendition::Video(config) => match config.reorder {
+				Some(depth) => depth > 0,
+				None => crate::codec::video::max_reorder(config) > 0,
+			},
+			Rendition::Audio(_) => false,
+		}
+	}
+
+	/// Fallback duration for a trailing frame that carries no per-sample duration.
+	fn default_frame(&self) -> Duration {
+		match self {
+			Rendition::Video(config) => {
+				Duration::from_secs_f64(1.0 / super::usable_video_framerate(config).unwrap_or(30.0))
+			}
+			Rendition::Audio(config) => super::audio_default_frame(config),
+		}
+	}
+}
+
+/// How a track is declared in the init segment.
+struct Declaration {
+	trak: mp4_atom::Trak,
+	trex: mp4_atom::Trex,
+	/// The source init's ftyp, for a CMAF rendition.
+	ftyp: Option<mp4_atom::Ftyp>,
+	/// An Opus sample entry synthesized without the catalog's OpusHead, so its pre-skip
+	/// and input sample rate are guesses a later description may correct.
+	provisional: bool,
+}
+
+/// Where a track's subscription stands.
+enum Phase {
+	/// Reading the rendition's subscription.
+	Reading(Subscription),
+	/// The subscription ended while the rendition stays in the catalog.
+	Ended(Subscription),
+	/// The track failed while the rendition stays in the catalog. A rendition of its medium
+	/// that joins later continues it, as a publisher lists a reopened source.
+	Lost(Subscription),
+	/// The rendition left the catalog after the init. One that returns resumes here.
+	Departed(Resume),
+	/// [`Export::stop`] ended the read.
+	Stopped,
+}
+
+/// A track's subscription to its rendition.
+struct Subscription {
 	source: ExportSource,
+	/// Checked against the track's declaration. Until then its frames are dropped: they
+	/// come before the codec configuration they need.
+	described: bool,
+}
+
+/// A run of frames that becomes one fragment.
+struct Batch {
+	frames: Vec<Frame>,
+	/// The first frame was a keyframe, so the fragment can start an HLS segment.
+	/// Meaningless for audio.
+	independent: bool,
+}
+
+/// The frames a track accumulates for its next moof+mdat, flushed when the next frame
+/// opens a group or on the duration cap.
+#[derive(Default)]
+enum Buffer {
+	#[default]
+	Empty,
+	Open(Batch),
+	/// The source group closed, so the fragment can be emitted.
+	Closed(Batch),
+}
+
+impl Buffer {
+	fn batch(&self) -> Option<&Batch> {
+		match self {
+			Buffer::Empty => None,
+			Buffer::Open(batch) | Buffer::Closed(batch) => Some(batch),
+		}
+	}
+
+	fn is_empty(&self) -> bool {
+		self.batch().is_none()
+	}
+
+	fn is_closed(&self) -> bool {
+		matches!(self, Buffer::Closed(_))
+	}
+
+	fn first(&self) -> Option<&Frame> {
+		self.batch()?.frames.first()
+	}
+
+	fn last(&self) -> Option<&Frame> {
+		self.batch()?.frames.last()
+	}
+
+	fn last_mut(&mut self) -> Option<&mut Frame> {
+		match self {
+			Buffer::Empty => None,
+			Buffer::Open(batch) | Buffer::Closed(batch) => batch.frames.last_mut(),
+		}
+	}
+
+	/// Append to the open run, or open one with `frame`.
+	fn push(&mut self, frame: Frame) {
+		match self {
+			Buffer::Open(batch) => batch.frames.push(frame),
+			_ => {
+				*self = Buffer::Open(Batch {
+					independent: frame.keyframe,
+					frames: vec![frame],
+				})
+			}
+		}
+	}
+
+	/// End the open run, so its fragment can go out.
+	fn close(&mut self) {
+		*self = match std::mem::take(self) {
+			Buffer::Open(batch) => Buffer::Closed(batch),
+			buffer => buffer,
+		};
+	}
+
+	fn take(&mut self) -> Option<Batch> {
+		match std::mem::take(self) {
+			Buffer::Empty => None,
+			Buffer::Open(batch) | Buffer::Closed(batch) => Some(batch),
+		}
+	}
+}
+
+struct Fmp4Track {
+	phase: Phase,
+
+	config: Rendition,
+
+	/// The `trak` from the first time the track could be described. A later description
+	/// must keep its sample entry, except to settle a provisional one.
+	declaration: Option<Declaration>,
 
 	/// The next decoded frame from the source, used for cross-track timestamp ordering.
 	pending: Option<Frame>,
 
-	/// Frames accumulated for the current fragment. Flushed as a single
-	/// moof+mdat when the next frame opens a group, or on the duration cap.
-	buffer: Vec<Frame>,
-
-	/// Whether the first frame of the current `buffer` was a keyframe, i.e. the
-	/// fragment it produces can start an HLS segment. Meaningless for audio.
-	buffer_independent: bool,
+	buffer: Buffer,
 
 	/// True if this track is video. Its samples are independently decodable only
 	/// at a keyframe; audio samples always are.
@@ -150,16 +441,53 @@ struct Fmp4Track {
 	/// (Legacy / LOC sources). Derived from the catalog framerate / sample rate.
 	default_frame: Duration,
 
-	/// Whether the source has signalled end-of-track.
-	finished: bool,
-	/// The source group closed, so its buffered fragment can be emitted.
-	group_finished: bool,
+	/// The latest presentation time written, so a resubscription that replays it fails
+	/// instead of writing the track's history twice.
+	written: Option<Duration>,
+
+	/// Where the last written fragment's decode timeline ended, in ticks at `timescale`.
+	///
+	/// A fragment cut inside a GOP continues from here rather than anchoring at its first
+	/// frame's presentation time: with reordered video that frame is often a reference
+	/// presented after the B-frames decoded next, so its presentation time would put the
+	/// fragment's `tfdt` ahead of the one that follows.
+	decode_end: Option<u64>,
+
+	/// The bytes of media read before the init segment, held against [`INIT_SHARE`].
+	held: usize,
 
 	track_id: u32,
+	/// Kept from the first catalog entry, so a later framerate change doesn't move the
+	/// track off the timescale its fragments are already written in.
 	timescale: u64,
 }
 
 impl Fmp4Track {
+	fn new(source: ExportSource, config: Rendition, track_id: u32) -> Result<Self> {
+		let timescale = match &config {
+			Rendition::Video(config) => catalog_timescale_video(config)?,
+			Rendition::Audio(config) => catalog_timescale_audio(config)?,
+		};
+		Ok(Self {
+			phase: Phase::Reading(Subscription {
+				source,
+				described: false,
+			}),
+			is_video: config.is_video(),
+			opus: matches!(&config, Rendition::Audio(config) if matches!(config.codec, AudioCodec::Opus)),
+			default_frame: config.default_frame(),
+			config,
+			declaration: None,
+			pending: None,
+			buffer: Buffer::Empty,
+			written: None,
+			decode_end: None,
+			held: 0,
+			track_id,
+			timescale,
+		})
+	}
+
 	/// When the next content this track will contribute starts: the first frame of
 	/// its buffered run, or its pending frame when the buffer is empty.
 	///
@@ -170,7 +498,225 @@ impl Fmp4Track {
 		self.buffer
 			.first()
 			.or(self.pending.as_ref())
-			.map(|frame| Duration::from(frame.timestamp))
+			.and_then(|frame| crate::container::time(frame.timestamp))
+	}
+
+	/// The subscription, while the rendition is in the catalog.
+	fn subscription(&self) -> Option<&Subscription> {
+		match &self.phase {
+			Phase::Reading(subscription) | Phase::Ended(subscription) | Phase::Lost(subscription) => Some(subscription),
+			Phase::Departed(_) | Phase::Stopped => None,
+		}
+	}
+
+	fn subscription_mut(&mut self) -> Option<&mut Subscription> {
+		match &mut self.phase {
+			Phase::Reading(subscription) | Phase::Ended(subscription) | Phase::Lost(subscription) => Some(subscription),
+			Phase::Departed(_) | Phase::Stopped => None,
+		}
+	}
+
+	/// Nothing more will be read: the subscription ended, or the rendition left.
+	fn finished(&self) -> bool {
+		!matches!(self.phase, Phase::Reading(_))
+	}
+
+	fn described(&self) -> bool {
+		self.subscription().is_some_and(|subscription| subscription.described)
+	}
+
+	/// The source signalled end-of-track.
+	fn end(&mut self) {
+		self.phase = match std::mem::replace(&mut self.phase, Phase::Stopped) {
+			Phase::Reading(subscription) => Phase::Ended(subscription),
+			phase => phase,
+		};
+	}
+
+	/// The track failed: its rendition reads no more, unless a later one of its medium continues it.
+	fn lose(&mut self) {
+		self.phase = match std::mem::replace(&mut self.phase, Phase::Stopped) {
+			Phase::Reading(subscription) => Phase::Lost(subscription),
+			phase => phase,
+		};
+	}
+
+	fn lost(&self) -> bool {
+		matches!(self.phase, Phase::Lost(_))
+	}
+
+	/// The rendition left the catalog after the init: end the subscription, keeping where
+	/// it stopped for a return. What was already read still goes out.
+	fn depart(&mut self) {
+		self.phase = match std::mem::replace(&mut self.phase, Phase::Stopped) {
+			Phase::Reading(subscription) | Phase::Ended(subscription) => Phase::Departed(subscription.source.resume()),
+			phase => phase,
+		};
+	}
+
+	/// Apply a newer catalog entry for the same rendition.
+	fn reconfigure(&mut self, name: &str, config: Rendition) -> Result<()> {
+		if config.is_video() != self.is_video {
+			return Err(Error::TrackChanged(name.to_string()).into());
+		}
+		if let (Rendition::Video(video), Some(subscription)) = (&config, self.subscription_mut())
+			&& !subscription.source.note_catalog(video)
+		{
+			return Err(Error::TrackChanged(name.to_string()).into());
+		}
+		self.default_frame = config.default_frame();
+		self.config = config;
+		self.describe(name)
+	}
+
+	/// End what the rendition read from the track it moved off: the frame read ahead is
+	/// dropped, and the buffered run goes out as a fragment of its own, before the new track's.
+	fn moved(&mut self) {
+		self.pending = None;
+		self.buffer.close();
+	}
+
+	/// Resubscribe a rendition that left the catalog after the init and came back, or moved
+	/// to another track.
+	fn rejoin(&mut self, name: &str, config: Rendition, source: ExportSource) -> Result<()> {
+		self.phase = Phase::Reading(Subscription {
+			source,
+			described: false,
+		});
+		self.reconfigure(name, config)
+	}
+
+	/// Describe the track from its catalog entry and source, once both hold everything its
+	/// sample entry needs, and hold it to the sample entry it was first described with.
+	fn describe(&mut self, name: &str) -> Result<()> {
+		let Some(declaration) = self.declaration()? else {
+			return Ok(());
+		};
+		match &mut self.declaration {
+			Some(declared) => {
+				let guessed = declared.provisional || declaration.provisional;
+				if sample_entry(&declared.trak, guessed) != sample_entry(&declaration.trak, guessed) {
+					return Err(Error::TrackChanged(name.to_string()).into());
+				}
+				// The OpusHead settles a guessed entry. An init already written keeps its
+				// guessed pre-skip: a few milliseconds of untrimmed encoder delay cost less
+				// than restarting the file mid-stream.
+				if declared.provisional && !declaration.provisional {
+					*declared = declaration;
+				}
+			}
+			None => self.declaration = Some(declaration),
+		}
+		if let Some(subscription) = self.subscription_mut() {
+			subscription.described = true;
+		}
+		Ok(())
+	}
+
+	/// The `trak` this track would be declared with now, or `None` while its source has
+	/// yet to deliver codec configuration or geometry the catalog leaves out.
+	///
+	/// CMAF tracks pass their existing init segment through; Legacy tracks synthesize a
+	/// `trak` from codec config + dimensions.
+	fn declaration(&self) -> Result<Option<Declaration>> {
+		let init = match &self.config {
+			Rendition::Video(config) => match &config.container {
+				Container::Cmaf { init, .. } => init,
+				Container::Legacy | Container::Loc | Container::Raw | Container::Cts => {
+					let Some(Subscription { source, .. }) = self.subscription() else {
+						return Ok(None);
+					};
+					if !source.header_ready() || !source.video_geometry_ready(config) {
+						return Ok(None);
+					}
+					// H.264/H.265 need a synthesized config record here; VP8 has none. The
+					// catalog's own record wins, since the source kept the one it subscribed with.
+					let description = config
+						.description
+						.as_ref()
+						.filter(|d| !d.is_empty())
+						.or(source.description())
+						.map(|d| d.as_ref());
+					let config = source.video_config(config).unwrap_or_else(|| config.clone());
+					let trak = super::synthesize_video_trak(self.track_id, self.timescale, &config, description)?;
+					return Ok(Some(Declaration::synthesized(trak)));
+				}
+				other => return Err(crate::Error::unsupported_container(other)),
+			},
+			Rendition::Audio(config) => match &config.container {
+				Container::Cmaf { init, .. } => init,
+				Container::Legacy | Container::Loc | Container::Raw | Container::Cts => {
+					let trak = super::synthesize_audio_trak(self.track_id, self.timescale, config)?;
+					let mut declaration = Declaration::synthesized(trak);
+					declaration.provisional = matches!(config.codec, AudioCodec::Opus) && config.description.is_none();
+					return Ok(Some(declaration));
+				}
+				other => return Err(crate::Error::unsupported_container(other)),
+			},
+		};
+
+		let mut ftyp = None;
+		let mut traks = Vec::new();
+		let mut trexs = Vec::new();
+		extract_init(init, self.track_id, &mut ftyp, &mut traks, &mut trexs)?;
+		let mut trak = match <[mp4_atom::Trak; 1]>::try_from(traks) {
+			Ok([trak]) => trak,
+			Err(traks) if traks.is_empty() => return Err(Error::NoTracks.into()),
+			Err(_) => return Err(Error::MultipleTracks.into()),
+		};
+		// Fragments are written at the timescale the track was created with, which a later
+		// init for the same rendition may not share.
+		trak.mdia.mdhd.timescale = super::mdhd_timescale(self.timescale)?;
+		let trex = trexs.pop().unwrap_or_else(|| default_trex(self.track_id));
+		Ok(Some(Declaration {
+			trak,
+			trex,
+			ftyp,
+			provisional: false,
+		}))
+	}
+}
+
+impl Declaration {
+	fn synthesized(trak: mp4_atom::Trak) -> Self {
+		Self {
+			trex: default_trex(trak.tkhd.track_id),
+			trak,
+			ftyp: None,
+			provisional: false,
+		}
+	}
+}
+
+/// The `stsd` a returning or reconfigured rendition must keep, without the AAC bitrate
+/// hints a catalog's `bitrate` churns: decoders ignore them. With `guessed`, one side's
+/// Opus pre-skip and input rate (metadata) were made up without an OpusHead, so only the
+/// rest must agree. Its gain was not: a wrong gain changes every sample, so a nonzero one
+/// fails.
+fn sample_entry(trak: &mp4_atom::Trak, guessed: bool) -> mp4_atom::Stsd {
+	let mut stsd = trak.mdia.minf.stbl.stsd.clone();
+	for codec in &mut stsd.codecs {
+		match codec {
+			mp4_atom::Codec::Mp4a(mp4a) => {
+				mp4a.esds.es_desc.dec_config.max_bitrate = 0;
+				mp4a.esds.es_desc.dec_config.avg_bitrate = 0;
+				mp4a.btrt = None;
+			}
+			mp4_atom::Codec::Opus(opus) if guessed => {
+				opus.dops.pre_skip = 0;
+				opus.dops.input_sample_rate = 0;
+			}
+			_ => {}
+		}
+	}
+	stsd
+}
+
+fn default_trex(track_id: u32) -> mp4_atom::Trex {
+	mp4_atom::Trex {
+		track_id,
+		default_sample_description_index: 1,
+		..Default::default()
 	}
 }
 
@@ -184,23 +730,33 @@ impl<S: Stream> Export<S> {
 	pub fn new(source: crate::Source, catalog: S) -> Self {
 		Self {
 			source,
-			catalog: Some(catalog),
-			max_age: Duration::ZERO,
+			catalog: Feed::Live(catalog),
+			delay: Delay::default(),
 			fragment_duration: None,
 			tracks: HashMap::new(),
-			catalog_snapshot: None,
-			init_emitted: false,
+			departed: HashMap::new(),
+			spares: HashMap::new(),
+			retired: HashSet::new(),
+			init: Init::Waiting {
+				queued: VecDeque::new(),
+				deadline: None,
+			},
+			late: false,
+			next_track_id: 1,
 			sequence_number: 1,
+			stats: Default::default(),
 		}
 	}
 
-	/// Set the max age for each per-track source.
+	/// Set how far behind the live edge each per-track source plays: [`Delay::min`] is where it
+	/// starts, and [`Delay::max`] how late a group may fall before it is skipped.
 	///
-	/// See [`Consumer`](crate::container::Consumer) for the per-track skip behavior.
-	/// Defaults to
-	/// [`Duration::ZERO`] (skip aggressively).
-	pub fn with_max_age(mut self, max_age: Duration) -> Self {
-		self.max_age = max_age;
+	/// See [`Consumer`](crate::container::Consumer) for the per-track start and skip behavior.
+	/// Defaults to a zero max with min unset, which starts at the live edge and skips
+	/// aggressively. An unset min starts as far back as the max reaches, so a nonzero max
+	/// alone starts up to that far behind the live edge; set the min too to start nearer.
+	pub fn with_delay(mut self, delay: Delay) -> Self {
+		self.delay = delay;
 		self
 	}
 
@@ -215,11 +771,56 @@ impl<S: Stream> Export<S> {
 	/// marker; audio and samples with explicit durations remain immediate. Otherwise
 	/// the cap applies in addition to the group boundary.
 	///
+	/// A fragment cut inside a GOP continues the decode timeline where the previous one
+	/// ended, so B-frame video keeps increasing decode times. Such a fragment cannot see
+	/// the reordering around it, so unless the catalog declares `reorder: 0` (or the codec
+	/// never reorders), a video sample with unknown duration lasts no longer than the
+	/// catalog frame rate's cadence.
+	///
 	/// Accepts either `Duration` or `Option<Duration>` (where `None` restores
 	/// the per-group default).
 	pub fn with_fragment_duration(mut self, duration: impl Into<Option<Duration>>) -> Self {
 		self.fragment_duration = duration.into();
 		self
+	}
+
+	/// Keep renditions that join after the init segment, whose fragments then carry track
+	/// ids the init does not declare. See [`declaration`](Self::declaration).
+	pub(crate) fn with_late_tracks(mut self) -> Self {
+		self.late = true;
+		self
+	}
+
+	/// Stop reading the broadcast. The export still writes out the media it read, the
+	/// fragment each track was buffering included, then ends.
+	///
+	/// Stopping before the init segment could be written ends the export without writing.
+	pub(crate) fn stop(&mut self) {
+		self.catalog = Feed::Stopped;
+		for track in self.tracks.values_mut() {
+			track.phase = Phase::Stopped;
+		}
+	}
+
+	/// The samples each track has written so far, counting only fragments already returned.
+	/// Cheap enough to poll per chunk.
+	pub fn stats(&self) -> super::stats::Export {
+		self.stats.clone()
+	}
+
+	/// The `trak` and `trex` declaring `track_id`, once the track could be described.
+	pub(crate) fn declaration(&self, track_id: u32) -> Option<(&mp4_atom::Trak, &mp4_atom::Trex)> {
+		self.declarations()
+			.find(|(id, _, _)| *id == track_id)
+			.map(|(_, trak, trex)| (trak, trex))
+	}
+
+	/// Every track id with its `trak` and `trex`, the tracks being read first.
+	pub(crate) fn declarations(&self) -> impl Iterator<Item = (u32, &mp4_atom::Trak, &mp4_atom::Trex)> {
+		self.tracks.values().chain(self.departed.values()).filter_map(|track| {
+			let declaration = track.declaration.as_ref()?;
+			Some((track.track_id, &declaration.trak, &declaration.trex))
+		})
 	}
 
 	/// Get the next byte chunk.
@@ -237,24 +838,16 @@ impl<S: Stream> Export<S> {
 	/// needs: a demuxer indexes by track and reads `tfdt`. Narrow the catalog to a
 	/// single rendition with [`Stream::select`](crate::catalog::Stream::select) where
 	/// the order matters.
-	pub async fn next(&mut self) -> Result<Option<Bytes>> {
-		Ok(self.next_chunk().await?.map(Chunk::into_data))
-	}
-
-	/// Poll-based variant of [`Self::next`].
+	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Bytes>>> {
 		Poll::Ready(Ok(
 			std::task::ready!(self.poll_next_chunk(waiter)?).map(Chunk::into_data)
 		))
 	}
 
-	/// Like [`next`](Self::next) but returns a [`Chunk`], which tells the init segment
+	/// Like [`poll_next`](Self::poll_next) but gets a [`Chunk`], which tells the init segment
 	/// apart from a [`Fragment`] and carries that fragment's segmenting metadata.
-	pub async fn next_chunk(&mut self) -> Result<Option<Chunk>> {
-		kio::wait(|waiter| self.poll_next_chunk(waiter)).await
-	}
-
-	/// Poll-based variant of [`Self::next_chunk`].
+	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_next_chunk(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Chunk>>> {
 		// Appending a frame to a track's buffer restarts the search for work by
 		// going around this loop again, never by re-entering the function: a
@@ -262,11 +855,11 @@ impl<S: Stream> Export<S> {
 		// samples that is.
 		loop {
 			// 1. Drain catalog updates and (un)subscribe tracks accordingly.
-			while let Some(catalog) = self.catalog.as_mut() {
+			while let Feed::Live(catalog) = &mut self.catalog {
 				match catalog.poll_next(waiter)? {
-					Poll::Ready(Some(snapshot)) => self.update_catalog(&snapshot.media())?,
+					Poll::Ready(Some(snapshot)) => self.update_catalog(&snapshot.value.without_ext())?,
 					Poll::Ready(None) => {
-						self.catalog = None;
+						self.catalog = Feed::Ended;
 						break;
 					}
 					Poll::Pending => break,
@@ -274,36 +867,43 @@ impl<S: Stream> Export<S> {
 			}
 
 			// 2. Fill any empty pending slots by polling each source. ExportSource
-			// has already applied any codec-shape transform (Avc3 → avc1) and
-			// absorbed parameter-only frames.
+			// has already applied any codec-shape transform (Annex-B to
+			// length-prefixed) and absorbed parameter-only frames.
 			//
-			// Pre-init: drop slices that arrived before this track's codec config
-			// is ready, so the source keeps polling for SPS/PPS-bearing frames
-			// instead of parking.
-			let waiting_for_init = !self.init_emitted;
+			// A track that can't be described yet drops its frames, so the source keeps
+			// polling for the SPS/PPS-bearing keyframe instead of parking. Before the init, a
+			// track that holds its share parks instead.
+			let waiting = !self.init.written();
+			let mut lost = Vec::new();
 			for (name, track) in &mut self.tracks {
-				if track.pending.is_some() || track.finished || track.group_finished {
+				if track.pending.is_some() || track.buffer.is_closed() || (waiting && track.held >= INIT_SHARE) {
 					continue;
 				}
-				loop {
-					match track.source.poll_event(waiter)? {
-						Poll::Ready(Some(Event::Frame(frame))) => {
-							let geometry_ready = !track.is_video
-								|| self
-									.catalog_snapshot
-									.as_ref()
-									.and_then(|catalog| catalog.video.renditions.get(name))
-									.is_some_and(|config| {
-										matches!(config.container, Container::Cmaf { .. })
-											|| track.source.video_geometry_ready(config)
-									});
-							if waiting_for_init && (!track.source.header_ready() || !geometry_ready) {
-								continue;
+				while let Phase::Reading(subscription) = &mut track.phase {
+					let event = match subscription.source.poll_event(waiter) {
+						Poll::Ready(Err(err)) if subscription.source.lost() => {
+							track.lose();
+							lost.push((name.clone(), err));
+							break;
+						}
+						event => event?,
+					};
+					match event {
+						Poll::Ready(Some(Event::Frame { frame, .. })) => {
+							// A keyframe may carry new parameter sets, so check it still matches.
+							if !track.described() || frame.keyframe {
+								track.describe(name)?;
+								if !track.described() {
+									continue;
+								}
+							}
+							if waiting {
+								track.held += crate::container::consumer::frame_cost(&frame);
 							}
 							track.pending = Some(frame);
 							break;
 						}
-						Poll::Ready(Some(Event::FrameEnd(end))) => {
+						Poll::Ready(Some(Event::FrameEnd { end, .. })) => {
 							if track.is_video
 								&& let Some(last) = track.buffer.last_mut()
 								&& last.duration.is_none()
@@ -315,48 +915,73 @@ impl<S: Stream> Export<S> {
 								}
 							}
 						}
+						// The fragment ends at the gap the next group reads.
+						Poll::Ready(Some(Event::Cut { .. })) => {}
 						Poll::Ready(Some(Event::GroupEnd)) => {
 							if track.buffer.is_empty() {
 								continue;
 							}
-							track.group_finished = true;
+							track.buffer.close();
 							break;
 						}
 						Poll::Ready(None) => {
-							track.finished = true;
+							track.end();
 							break;
 						}
 						Poll::Pending => break,
 					}
 				}
 			}
+			let mut continued = false;
+			for (name, err) in lost {
+				continued |= self.survive(&name, err)?;
+			}
+			// A track that ended may have been the last a spare could continue. A continued track's
+			// new source is read before parking, since nothing else would wake the export for it.
+			if self.settle_spares()? || continued {
+				continue;
+			}
 
-			// 3. Build and emit the init segment once every source has resolved
-			// its codec config (immediately for CMAF-passthrough sources;
-			// after the first keyframe for Avc3/Hev1 sources).
-			if !self.init_emitted {
+			// 3. Emit the init segment once every track can be described, then the
+			// fragments queued while it waited.
+			if let Init::Waiting { queued, .. } = &self.init {
 				if self.init_ready() {
 					let init = self.build_init()?;
-					self.init_emitted = true;
+					self.init.write(self.next_track_id);
 					return Poll::Ready(Ok(Some(Chunk::Init(init))));
 				}
-				// Still waiting for codec configs. If every track is finished and
-				// the init still isn't buildable, the source ended before producing
-				// enough info.
-				if self.catalog.is_none() && self.tracks.values().all(|t| t.finished) {
+				if !self.catalog.live() && self.tracks.values().all(Fmp4Track::finished) {
+					// Media was read but can't be written without every track's description.
+					if !queued.is_empty() && !matches!(self.catalog, Feed::Stopped) {
+						return Poll::Ready(Err(Error::TrackUndescribed(self.undescribed()).into()));
+					}
 					return Poll::Ready(Ok(None));
 				}
-				return Poll::Pending;
+				// Any frame read starts the wait, even a parameter set the source absorbed.
+				let read = self
+					.tracks
+					.values()
+					.filter_map(Fmp4Track::subscription)
+					.any(|sub| sub.source.read());
+				if self.init.poll_expired(read, waiter) {
+					return Poll::Ready(Err(Error::TrackUndescribed(self.undescribed()).into()));
+				}
+			} else if let Init::Written { queued, .. } = &mut self.init
+				&& let Some(cut) = queued.pop_front()
+			{
+				return Poll::Ready(Ok(Some(self.write(cut))));
 			}
 
 			// 4. A closed group is complete even when the track remains live. Emit it
 			// (or an ended track's tail) once no other track holds earlier content.
 			if let Some(name) = self.completed_fragment() {
 				let track = self.tracks.get_mut(&name).unwrap();
-				track.group_finished = false;
-				let frames = std::mem::take(&mut track.buffer);
-				let fragment = emit_fragment(track, &mut self.sequence_number, frames, None)?;
-				return Poll::Ready(Ok(Some(Chunk::Fragment(fragment))));
+				let batch = track.buffer.take().unwrap();
+				let cut = emit_fragment(&name, track, &mut self.sequence_number, batch, None)?;
+				if let Some(chunk) = self.deliver(cut) {
+					return Poll::Ready(Ok(Some(chunk)));
+				}
+				continue;
 			}
 
 			// 5. Pick the track whose pending frame starts earliest and decide whether
@@ -366,9 +991,8 @@ impl<S: Stream> Export<S> {
 				.tracks
 				.iter()
 				.filter_map(|(name, t)| {
-					t.pending
-						.as_ref()
-						.map(|f| (Duration::from(f.timestamp), !t.is_video, name.clone()))
+					let f = t.pending.as_ref()?;
+					Some((crate::container::time(f.timestamp)?, !t.is_video, name.clone()))
 				})
 				.min()
 				.map(|(_, _, name)| name);
@@ -379,36 +1003,37 @@ impl<S: Stream> Export<S> {
 				let frame = track.pending.take().unwrap();
 				// A zero cap emits one sample at a time. Unknown video duration still
 				// needs a successor timestamp or endpoint before it can be encoded.
-				if frag == Some(Duration::ZERO) {
-					// A catalog change can leave buffered frames behind. Drain them
-					// first and retry this frame on the next poll.
-					if !track.buffer.is_empty() {
-						let frames = std::mem::take(&mut track.buffer);
-						let fragment = emit_fragment(track, &mut self.sequence_number, frames, Some(&frame))?;
+				let cut = if frag == Some(Duration::ZERO) {
+					if let Some(batch) = track.buffer.take() {
+						// A catalog change can leave buffered frames behind. Drain them
+						// first and retry this frame on the next poll.
+						let cut = emit_fragment(&name, track, &mut self.sequence_number, batch, Some(&frame))?;
 						track.pending = Some(frame);
-						return Poll::Ready(Ok(Some(Chunk::Fragment(fragment))));
-					}
-					track.buffer_independent = frame.keyframe;
-					if track.is_video && frame.duration.is_none() {
+						cut
+					} else if track.is_video && frame.duration.is_none() {
 						track.buffer.push(frame);
 						continue;
+					} else {
+						let batch = Batch {
+							independent: frame.keyframe,
+							frames: vec![frame],
+						};
+						emit_fragment(&name, track, &mut self.sequence_number, batch, None)?
 					}
-					let fragment = emit_fragment(track, &mut self.sequence_number, vec![frame], None)?;
-					return Poll::Ready(Ok(Some(Chunk::Fragment(fragment))));
-				}
-				if should_flush(track, &frame, frag) {
-					let frames = std::mem::take(&mut track.buffer);
-					let fragment = emit_fragment(track, &mut self.sequence_number, frames, Some(&frame))?;
+				} else if should_flush(&track.buffer, &frame, frag) {
+					let batch = track.buffer.take().unwrap();
+					let cut = emit_fragment(&name, track, &mut self.sequence_number, batch, Some(&frame))?;
 					// The flushed run is done; the incoming frame opens the next buffer.
-					track.buffer_independent = frame.keyframe;
 					track.buffer.push(frame);
-					return Poll::Ready(Ok(Some(Chunk::Fragment(fragment))));
+					cut
+				} else {
+					track.buffer.push(frame);
+					// Frame appended to buffer; go round again to look for more work or a flush.
+					continue;
+				};
+				if let Some(chunk) = self.deliver(cut) {
+					return Poll::Ready(Ok(Some(chunk)));
 				}
-				if track.buffer.is_empty() {
-					track.buffer_independent = frame.keyframe;
-				}
-				track.buffer.push(frame);
-				// Frame appended to buffer; go round again to look for more work or a flush.
 				continue;
 			}
 
@@ -420,34 +1045,64 @@ impl<S: Stream> Export<S> {
 				.tracks
 				.iter()
 				.filter_map(|(name, t)| {
-					if (t.finished || t.group_finished) && !t.buffer.is_empty() {
-						Some((Duration::from(t.buffer[0].timestamp), !t.is_video, name.clone()))
-					} else {
-						None
-					}
+					let first = crate::container::time(t.buffer.first()?.timestamp)?;
+					(t.finished() || t.buffer.is_closed()).then(|| (first, !t.is_video, name.clone()))
 				})
 				.min()
 				.map(|(_, _, name)| name);
 
 			if let Some(name) = flushable {
 				let track = self.tracks.get_mut(&name).unwrap();
-				track.group_finished = false;
-				let frames = std::mem::take(&mut track.buffer);
-				let fragment = emit_fragment(track, &mut self.sequence_number, frames, None)?;
-				return Poll::Ready(Ok(Some(Chunk::Fragment(fragment))));
+				let batch = track.buffer.take().unwrap();
+				let cut = emit_fragment(&name, track, &mut self.sequence_number, batch, None)?;
+				if let Some(chunk) = self.deliver(cut) {
+					return Poll::Ready(Ok(Some(chunk)));
+				}
+				continue;
 			}
 
 			// 7. If catalog is closed and every track is finished and drained, we're done.
-			if self.catalog.is_none() && self.tracks.values().all(|t| t.finished && t.buffer.is_empty()) {
+			if self.init.written()
+				&& !self.catalog.live()
+				&& self.tracks.values().all(|t| t.finished() && t.buffer.is_empty())
+			{
 				return Poll::Ready(Ok(None));
 			}
 
-			// 8. Drop finished tracks with empty buffers so the next catalog update can re-add a track of the same name.
-			self.tracks
-				.retain(|_, t| !(t.finished && t.pending.is_none() && t.buffer.is_empty()));
-
 			return Poll::Pending;
 		}
+	}
+
+	/// Hand a fragment to the caller, or queue it behind the init segment that has yet
+	/// to go out.
+	fn deliver(&mut self, cut: Cut) -> Option<Chunk> {
+		match &mut self.init {
+			Init::Written { .. } => Some(self.write(cut)),
+			Init::Waiting { queued, .. } => {
+				queued.push_back(cut);
+				None
+			}
+		}
+	}
+
+	/// Hand a fragment to the caller, counting its samples as written.
+	fn write(&mut self, cut: Cut) -> Chunk {
+		let row = self.stats.tracks.entry(cut.track_id).or_default();
+		row.rendition = cut.name;
+		row.samples += cut.samples;
+		Chunk::Fragment(cut.fragment)
+	}
+
+	/// The renditions holding up the init segment, by name.
+	fn undescribed(&self) -> Vec<String> {
+		let mut names: Vec<String> = self
+			.tracks
+			.iter()
+			.filter(|(_, track)| !track.described())
+			.map(|(name, _)| name.clone())
+			.collect();
+		names.sort();
+		names
 	}
 
 	/// The earliest completed group or ended track tail, if no track holds earlier content.
@@ -455,24 +1110,23 @@ impl<S: Stream> Export<S> {
 		let earliest = self.tracks.values().filter_map(Fmp4Track::next_start).min()?;
 		self.tracks
 			.iter()
-			.filter(|(_, track)| {
-				!track.buffer.is_empty()
-					&& (track.finished
-						|| track.group_finished
-						|| (self.fragment_duration == Some(Duration::ZERO)
-							&& track.buffer.last().is_some_and(|frame| frame.duration.is_some())))
+			.filter_map(|(name, track)| {
+				let first = crate::container::time(track.buffer.first()?.timestamp)?;
+				// A stopped track's pending frame joins its buffer first.
+				let complete = (track.finished() && track.pending.is_none())
+					|| track.buffer.is_closed()
+					|| (self.fragment_duration == Some(Duration::ZERO)
+						&& track.buffer.last().is_some_and(|frame| frame.duration.is_some()));
+				complete.then_some((first, !track.is_video, name))
 			})
-			.map(|(name, track)| (Duration::from(track.buffer[0].timestamp), !track.is_video, name))
 			.filter(|(start, _, _)| *start <= earliest)
 			.min()
 			.map(|(_, _, name)| name.clone())
 	}
 
 	fn update_catalog(&mut self, catalog: &Catalog) -> Result<()> {
-		// A rendition we can't parse is ignored rather than failing the whole export. Drop it
-		// before the snapshot is cached, since the init segment expects a track for every
-		// rendition in it. (An escaping `broadcast` reference is already gone: the catalog
-		// stream drops those.)
+		// A rendition we can't parse is ignored rather than failing the whole export. (An
+		// escaping `broadcast` reference is already gone: the catalog stream drops those.)
 		let mut catalog = catalog.clone();
 		catalog
 			.video
@@ -482,163 +1136,248 @@ impl<S: Stream> Export<S> {
 			.audio
 			.renditions
 			.retain(|name, config| crate::catalog::hang::supported(name, &config.container));
-		self.source.retain_valid_media(&mut catalog);
-		let catalog = &catalog;
+		self.source.retain_selectable(&mut catalog);
 
-		let mut active: HashMap<String, ()> = HashMap::new();
-		for name in catalog.video.renditions.keys() {
-			active.insert(name.clone(), ());
-		}
-		for name in catalog.audio.renditions.keys() {
-			active.insert(name.clone(), ());
-		}
+		let video = catalog
+			.video
+			.renditions
+			.into_iter()
+			.map(|(name, config)| (name, Rendition::Video(config)));
+		let audio = catalog
+			.audio
+			.renditions
+			.into_iter()
+			.map(|(name, config)| (name, Rendition::Audio(config)));
 
-		// Add any new tracks. Subscribe via ExportSource which applies any
-		// per-codec transform (Annex-B → length-prefixed) at pull time.
-		let mut next_track_id = self.tracks.values().map(|t| t.track_id).max().unwrap_or(0) + 1;
-
-		for (name, config) in &catalog.video.renditions {
-			if self.tracks.contains_key(name) {
+		let mut active = HashSet::new();
+		let mut listed = HashSet::new();
+		let mut spares = HashMap::new();
+		for (name, config) in video.chain(audio) {
+			// A name used by both a video and an audio rendition is the video one.
+			if active.contains(&name) || !listed.insert(name.clone()) || self.retired.contains(&name) {
 				continue;
 			}
-			let Some(source) = ExportSource::for_video(&self.source, name, config, self.max_age)? else {
-				continue;
-			};
-			let timescale = catalog_timescale_video(config)?;
-			let framerate = super::usable_video_framerate(config).unwrap_or(30.0);
-			self.tracks.insert(
-				name.clone(),
-				Fmp4Track {
-					source,
-					pending: None,
-					buffer: Vec::new(),
-					buffer_independent: false,
-					is_video: true,
-					opus: false,
-					default_frame: Duration::from_secs_f64(1.0 / framerate),
-					finished: false,
-					group_finished: false,
-					track_id: next_track_id,
-					timescale,
-				},
-			);
-			next_track_id += 1;
-		}
-
-		for (name, config) in &catalog.audio.renditions {
-			if self.tracks.contains_key(name) {
+			if !self.tracks.contains_key(&name)
+				&& !self.departed.contains_key(&name)
+				&& self.init.written()
+				&& !self.late
+			{
+				if !self.spares.contains_key(&name) {
+					tracing::warn!(track = %name, "rendition joined after the init; it waits to continue a failed one");
+				}
+				spares.insert(name, config);
 				continue;
 			}
-			let Some(source) = ExportSource::for_audio(&self.source, name, config, self.max_age)? else {
-				continue;
-			};
-			let timescale = catalog_timescale_audio(config)?;
-			self.tracks.insert(
-				name.clone(),
-				Fmp4Track {
-					source,
-					pending: None,
-					buffer: Vec::new(),
-					buffer_independent: false,
-					is_video: false,
-					opus: matches!(config.codec, AudioCodec::Opus),
-					// Fallback for a duration-less trailing sample (~1024 samples/frame).
-					default_frame: Duration::from_secs_f64(1024.0 / config.sample_rate.max(1) as f64),
-					finished: false,
-					group_finished: false,
-					track_id: next_track_id,
-					timescale,
-				},
-			);
-			next_track_id += 1;
+			if !self.tracks.contains_key(&name)
+				&& let Some(track) = self.departed.remove(&name)
+			{
+				self.tracks.insert(name.clone(), track);
+			}
+			let moved = self
+				.tracks
+				.get(&name)
+				.and_then(Fmp4Track::subscription)
+				.is_some_and(|subscription| !config.read_by(&subscription.source, &self.source, &name));
+			// Before the init nothing of a moved rendition went out, so it starts over as a new one.
+			if moved && let Init::Waiting { queued, .. } = &mut self.init {
+				self.tracks.remove(&name);
+				queued.retain(|cut| cut.name != name);
+			}
+			match self.tracks.get_mut(&name) {
+				Some(track) if track.subscription().is_some() && !moved => track.reconfigure(&name, config)?,
+				Some(track) => {
+					let Some(source) = config.subscribe(&self.source, &name, self.delay)? else {
+						continue;
+					};
+					// The publisher still caches the group the rendition left on, which a fresh
+					// subscription would start at, so resume after what was read. A move is new
+					// content, which continues past what was read under the declared track.
+					let source = match std::mem::replace(&mut track.phase, Phase::Stopped) {
+						Phase::Reading(previous) | Phase::Ended(previous) | Phase::Lost(previous) => {
+							track.moved();
+							source.continuing(&previous.source)
+						}
+						Phase::Departed(resume) => source.resuming(&resume),
+						Phase::Stopped => source,
+					};
+					track.rejoin(&name, config, source)?;
+				}
+				None => {
+					// Subscribe via ExportSource, which applies any per-codec transform
+					// (Annex-B → length-prefixed) at pull time.
+					let Some(source) = config.subscribe(&self.source, &name, self.delay)? else {
+						continue;
+					};
+					let mut track = Fmp4Track::new(source, config, self.next_track_id)?;
+					self.next_track_id += 1;
+					track.describe(&name)?;
+					self.tracks.insert(name.clone(), track);
+				}
+			}
+			active.insert(name);
 		}
 
-		// Remove tracks no longer in the catalog.
-		self.tracks.retain(|name, _| active.contains_key(name));
-		self.catalog_snapshot = Some(catalog.clone());
-
-		Ok(())
+		match &mut self.init {
+			Init::Written { first_late, .. } => {
+				// The init declared these tracks, so keep them for a rendition that returns.
+				// Ending the subscription writes out what was already read. A failed track stays
+				// for a spare to continue, which may join as its rendition leaves.
+				for (name, track) in &mut self.tracks {
+					if !active.contains(name) && !track.lost() {
+						track.depart();
+					}
+				}
+				// A departed track still holding media waits for the next catalog to move.
+				let drained = self.tracks.extract_if(|_, track| {
+					track.subscription().is_none() && track.pending.is_none() && track.buffer.is_empty()
+				});
+				for (name, track) in drained {
+					if track.written.is_some() || track.track_id < *first_late {
+						self.departed.insert(name, track);
+					}
+				}
+			}
+			Init::Waiting { queued, .. } => {
+				self.tracks.retain(|name, _| active.contains(name));
+				queued.retain(|cut| active.contains(&cut.name));
+			}
+		}
+		self.retired.retain(|name| listed.contains(name));
+		self.spares = spares;
+		self.settle_spares().map(|_| ())
 	}
 
-	/// True once every source has resolved its codec config so we can build
-	/// the merged init segment.
+	/// Whether the export outlives the failure of track `name`, which ended it.
+	///
+	/// A spare of its medium continues it at once. Otherwise, while another track still reads,
+	/// only that rendition ends: a publisher that loses a source, such as a microphone, may list
+	/// a replacement, which continues it then. With nothing left reading, the failure is the
+	/// export's, as before.
+	///
+	/// Returns whether a spare continued a track, whose new source has yet to be polled.
+	fn survive(&mut self, name: &str, err: crate::Error) -> Result<bool> {
+		// Before the init a track that could not be described declares nothing, and its rendition
+		// is not read again while the publisher keeps it listed.
+		if !self.init.written()
+			&& let Some(track) = self.tracks.get(name)
+			&& !track.described()
+		{
+			self.tracks.remove(name);
+			self.retired.insert(name.to_string());
+		}
+		let continued = self.settle_spares()?;
+		if !self
+			.tracks
+			.values()
+			.any(|track| matches!(track.phase, Phase::Reading(_)))
+		{
+			return Err(err);
+		}
+		if self.tracks.get(name).is_some_and(Fmp4Track::lost) {
+			tracing::warn!(track = name, %err, "rendition failed; the export keeps its other media");
+		}
+		Ok(continued)
+	}
+
+	/// Continue each failed track with a spare of its medium, holding the other spares while a
+	/// track of their medium still reads. Failing that, a spare continues a declared track of its
+	/// medium that left the catalog, which may have failed unread as its rendition left: a
+	/// publisher can retire the failed rendition in the snapshot that lists its replacement. A
+	/// spare with none of these is a new rendition the init never declared, which fails the
+	/// export. Returns whether a spare continued a track, whose new source has yet to be polled.
+	fn settle_spares(&mut self) -> Result<bool> {
+		let mut names: Vec<String> = self.spares.keys().cloned().collect();
+		names.sort();
+		let mut continued = false;
+		for name in names {
+			let is_video = self.spares[&name].is_video();
+			let medium = |track: &Fmp4Track| track.is_video == is_video;
+			let pick = |tracks: &HashMap<String, Fmp4Track>, phase: fn(&Phase) -> bool| {
+				tracks
+					.iter()
+					.filter(|(_, track)| medium(track) && phase(&track.phase))
+					.map(|(key, track)| (track.track_id, key.clone()))
+					.min()
+					.map(|(_, key)| key)
+			};
+			let reading = self
+				.tracks
+				.values()
+				.any(|track| medium(track) && matches!(track.phase, Phase::Reading(_)));
+			let lost = pick(&self.tracks, |phase| matches!(phase, Phase::Lost(_)));
+			let track = match lost {
+				Some(key) => self.tracks.remove(&key).map(|track| (key, track)),
+				None if reading => continue,
+				None => match pick(&self.tracks, |phase| matches!(phase, Phase::Departed(_))) {
+					Some(key) => self.tracks.remove(&key).map(|track| (key, track)),
+					None => pick(&self.departed, |_| true).and_then(|key| self.departed.remove_entry(&key)),
+				},
+			};
+			let Some((previous, mut track)) = track else {
+				return Err(Error::TrackAdded(name).into());
+			};
+			let config = self.spares.remove(&name).expect("a listed spare");
+			let Some(source) = config.subscribe(&self.source, &name, self.delay)? else {
+				// The catalog entry names no track to read, so the declared track stays as it was.
+				match track.phase {
+					Phase::Departed(_) if track.subscription().is_none() && track.buffer.is_empty() => {
+						self.departed.insert(previous, track)
+					}
+					_ => self.tracks.insert(previous, track),
+				};
+				continue;
+			};
+			let source = match std::mem::replace(&mut track.phase, Phase::Stopped) {
+				Phase::Lost(failed) => {
+					self.retired.insert(previous.clone());
+					source.continuing(&failed.source)
+				}
+				Phase::Departed(resume) => source.resuming(&resume),
+				_ => unreachable!("picked a lost or departed track"),
+			};
+			tracing::info!(track = %name, replaces = %previous, "continuing a declared rendition");
+			track.moved();
+			track.rejoin(&name, config, source)?;
+			self.tracks.insert(name, track);
+			continued = true;
+		}
+		Ok(continued)
+	}
+
+	/// The bytes of media the export holds between its sources and the output.
+	#[cfg(test)]
+	pub(super) fn held(&self) -> usize {
+		let frames = self.tracks.values().flat_map(|track| {
+			let buffered = track.buffer.batch().into_iter().flat_map(|batch| &batch.frames);
+			buffered.chain(&track.pending)
+		});
+		let (Init::Waiting { queued, .. } | Init::Written { queued, .. }) = &self.init;
+		frames.map(|frame| frame.payload.len()).sum::<usize>()
+			+ queued.iter().map(|cut| cut.fragment.data.len()).sum::<usize>()
+	}
+
+	/// True once every track can be described, so the merged init segment can be built.
 	fn init_ready(&self) -> bool {
-		let Some(catalog) = self.catalog_snapshot.as_ref() else {
-			return false;
-		};
-		self.tracks.values().all(|t| t.source.header_ready())
-			&& catalog.video.renditions.iter().all(|(name, config)| {
-				matches!(config.container, Container::Cmaf { .. })
-					|| self
-						.tracks
-						.get(name)
-						.is_some_and(|track| track.source.video_geometry_ready(config))
-			})
+		!self.tracks.is_empty() && self.tracks.values().all(Fmp4Track::described)
 	}
 
-	/// Build the merged ftyp + multi-track moov init segment from the cached
-	/// catalog snapshot. CMAF tracks pass their existing init segment through;
-	/// Legacy tracks synthesize a `trak` from codec config + dimensions.
+	/// Build the merged ftyp + multi-track moov init segment, video first, each kind in
+	/// the order its renditions joined.
 	fn build_init(&self) -> Result<Bytes> {
-		let catalog = self.catalog_snapshot.as_ref().ok_or(Error::NoCatalogSnapshot)?;
+		let mut tracks: Vec<&Fmp4Track> = self.tracks.values().collect();
+		tracks.sort_by_key(|track| (!track.is_video, track.track_id));
 
-		let mut traks: Vec<mp4_atom::Trak> = Vec::new();
-		let mut trexs: Vec<mp4_atom::Trex> = Vec::new();
-		let mut ftyp_data: Option<mp4_atom::Ftyp> = None;
-
-		for (name, config) in &catalog.video.renditions {
-			let track = self
-				.tracks
-				.get(name)
-				.ok_or_else(|| Error::MissingVideoTrack(name.clone()))?;
-			match &config.container {
-				Container::Cmaf { init, .. } => {
-					extract_init(init, track.track_id, &mut ftyp_data, &mut traks, &mut trexs)?;
-				}
-				Container::Legacy | Container::Loc => {
-					// H.264/H.265 need a synthesized config record here; VP8 has none.
-					let description = track.source.description();
-					let config = track.source.video_config(config).unwrap_or_else(|| config.clone());
-					let trak = crate::container::fmp4::synthesize_video_trak(
-						track.track_id,
-						track.timescale,
-						&config,
-						description.map(|d| d.as_ref()),
-					)?;
-					trexs.push(mp4_atom::Trex {
-						track_id: trak.tkhd.track_id,
-						default_sample_description_index: 1,
-						..Default::default()
-					});
-					traks.push(trak);
-				}
-				Container::Unknown(unknown) => return Err(crate::Error::unsupported_container(unknown)),
-			}
+		let mut traks = Vec::new();
+		let mut trexs = Vec::new();
+		let mut ftyp = None;
+		for track in tracks {
+			let declaration = track.declaration.as_ref().expect("init_ready checked every track");
+			ftyp = ftyp.or_else(|| declaration.ftyp.clone());
+			traks.push(declaration.trak.clone());
+			trexs.push(declaration.trex.clone());
 		}
 
-		for (name, config) in &catalog.audio.renditions {
-			let track = self
-				.tracks
-				.get(name)
-				.ok_or_else(|| Error::MissingAudioTrack(name.clone()))?;
-			match &config.container {
-				Container::Cmaf { init, .. } => {
-					extract_init(init, track.track_id, &mut ftyp_data, &mut traks, &mut trexs)?;
-				}
-				Container::Legacy | Container::Loc => {
-					let trak = crate::container::fmp4::synthesize_audio_trak(track.track_id, track.timescale, config)?;
-					trexs.push(mp4_atom::Trex {
-						track_id: trak.tkhd.track_id,
-						default_sample_description_index: 1,
-						..Default::default()
-					});
-					traks.push(trak);
-				}
-				Container::Unknown(unknown) => return Err(crate::Error::unsupported_container(unknown)),
-			}
-		}
-
-		Ok(crate::container::fmp4::encode_init(ftyp_data, traks, trexs)?)
+		Ok(crate::container::fmp4::encode_init(ftyp, traks, trexs)?)
 	}
 }
 
@@ -660,7 +1399,7 @@ pub(crate) fn extract_init(
 	trexs: &mut Vec<mp4_atom::Trex>,
 ) -> Result<()> {
 	let mut cursor = std::io::Cursor::new(init.as_ref());
-	while let Some(atom) = mp4_atom::Any::decode_maybe(&mut cursor)? {
+	while let Some(atom) = mp4_atom::Any::decode_maybe(&mut cursor).map_err(crate::Error::mp4)? {
 		match atom {
 			mp4_atom::Any::Ftyp(f) if ftyp_data.is_none() => {
 				*ftyp_data = Some(f);
@@ -668,11 +1407,8 @@ pub(crate) fn extract_init(
 			mp4_atom::Any::Moov(moov) => {
 				for mut trak in moov.trak {
 					trak.tkhd.track_id = track_id;
-					// Drop the source edit list. CMAF carries timing via tfdt +
-					// composition offsets, so an edit list is redundant here, and a
-					// browser applying an empty-edit media_time would shift the track
-					// off the others (a black screen in Media Source Extensions).
-					// encode_init restores only Opus priming's presentation shift
+					// Import already applied the source edit to Hang timestamps. Drop
+					// it here; encode_init restores only Opus priming's inverse mapping
 					// after the output track timescales have been settled.
 					trak.edts = None;
 					// tkhd.duration is in the *movie* timescale, and the merged moov
@@ -696,17 +1432,19 @@ pub(crate) fn extract_init(
 	Ok(())
 }
 
-/// Should we flush `track.buffer` before appending the incoming `frame`?
+/// Should we flush `buffer` before appending the incoming `frame`?
 ///
 /// Triggers when `frame` opens a group, or on the duration cap. The keyframe bit is the
 /// group boundary on every track: a video keyframe closes a GOP, and an audio frame
 /// carries it only where the publisher cut a group, which is the boundary the file
 /// should keep rather than one invented here. Per-frame output is handled before
 /// this check.
-fn should_flush(track: &Fmp4Track, frame: &Frame, fragment_duration: Option<Duration>) -> bool {
-	if track.buffer.is_empty() {
-		return false;
-	}
+fn should_flush(buffer: &Buffer, frame: &Frame, fragment_duration: Option<Duration>) -> bool {
+	let batch = match buffer {
+		Buffer::Empty => return false,
+		Buffer::Closed(_) => return true,
+		Buffer::Open(batch) => batch,
+	};
 	if frame.keyframe {
 		return true;
 	}
@@ -715,57 +1453,108 @@ fn should_flush(track: &Fmp4Track, frame: &Frame, fragment_duration: Option<Dura
 	};
 	// Frames within a track are in *decode* order; B-frames have non-monotonic
 	// PTS, so the span of the buffer is min..max of all PTS.
-	let mut min = Duration::from(frame.timestamp);
-	let mut max = min;
-	for f in &track.buffer {
-		let pts = Duration::from(f.timestamp);
-		min = min.min(pts);
-		max = max.max(pts);
-	}
+	let mut ptss = std::iter::once(frame)
+		.chain(&batch.frames)
+		.filter_map(|f| crate::container::time(f.timestamp));
+	let Some(first) = ptss.next() else {
+		return false;
+	};
+	let (min, max) = ptss.fold((first, first), |(min, max), pts| (min.min(pts), max.max(pts)));
 	max.saturating_sub(min) >= cap
 }
 
 /// Encode a buffered run of samples as a single CMAF moof+mdat fragment,
 /// consuming the next `mfhd` sequence number of the file.
-fn encode_fragment(track: &Fmp4Track, sequence_number: &mut u32, frames: Vec<Frame>) -> Result<Bytes> {
-	if frames.is_empty() {
+///
+/// A run that opens a GOP (and every audio run) anchors its `tfdt` at its first frame's
+/// presentation time, which re-syncs the decode timeline after a gap the durations did not
+/// cover. A run cut inside a GOP continues the timeline where the track's previous fragment
+/// ended, so decode times never step back however the GOP is reordered.
+fn encode_fragment(
+	track: &mut Fmp4Track,
+	sequence_number: &mut u32,
+	frames: Vec<Frame>,
+	opens_gop: bool,
+) -> Result<Bytes> {
+	let Some(first) = frames.first() else {
 		return Err(Error::NoFrames.into());
-	}
-	let seq = *sequence_number;
-	*sequence_number += 1;
+	};
 	let timescale = moq_net::Timescale::new(track.timescale)?;
+	let base_dts = match track.decode_end {
+		Some(end) if !opens_gop => end,
+		_ => super::base_ticks(first, timescale)?,
+	};
 	let info = crate::container::fmp4::FragmentInfo {
 		track_id: track.track_id,
 		timescale,
-		sequence_number: seq,
+		sequence_number: *sequence_number,
 		kind: if track.is_video {
 			super::Kind::Video
 		} else {
 			super::Kind::Audio
 		},
 	};
-	Ok(crate::container::fmp4::encode_fragment(info, &frames)?)
+	let (data, decode_end) = super::encode_at(info, base_dts, &frames)?;
+	*sequence_number += 1;
+	track.decode_end = Some(decode_end);
+	Ok(data)
 }
 
 /// Encode a buffered run and wrap it with the metadata a segmenting consumer needs.
+///
+/// A fragment that starts at a sync sample must start after everything the track already
+/// wrote. A keyframe presents after every frame decoded before it, so only a source that
+/// went back in time breaks this, such as a resubscription replaying cached groups.
 fn emit_fragment(
-	track: &Fmp4Track,
+	name: &str,
+	track: &mut Fmp4Track,
 	sequence_number: &mut u32,
-	mut frames: Vec<Frame>,
+	batch: Batch,
 	successor: Option<&Frame>,
-) -> Result<Fragment> {
+) -> Result<Cut> {
+	let Batch {
+		mut frames,
+		independent,
+	} = batch;
 	apply_codec_durations(&mut frames, track.opus);
+	// A run that starts or ends inside a GOP sees only part of its reordering.
+	let partial = !independent || successor.is_some_and(|next| !next.keyframe);
 	// Every audio sample is independently decodable, so every audio fragment is
 	// independent; video is only when its buffer opened on a keyframe (a GOP boundary).
-	let independent = !track.is_video || track.buffer_independent;
+	let independent = !track.is_video || independent;
+	if let (Some(first), Some(written)) = (frames.first(), track.written) {
+		let start = Duration::try_from(first.timestamp)?;
+		if independent && start <= written {
+			return Err(Error::TrackRewound {
+				track: name.to_string(),
+				start,
+				written,
+			}
+			.into());
+		}
+	}
+	for frame in &frames {
+		track.written = track.written.max(Some(Duration::try_from(frame.timestamp)?));
+	}
 	let timescale = moq_net::Timescale::new(track.timescale)?;
-	infer_missing_durations(&mut frames, successor, track.default_frame, timescale)?;
+	let run = if partial && track.config.may_reorder() {
+		Run::PartialGop
+	} else {
+		Run::Whole
+	};
+	infer_missing_durations(&mut frames, successor, track.default_frame, timescale, run)?;
 	let duration = fragment_duration(&frames, track.default_frame, timescale)?;
-	let data = encode_fragment(track, sequence_number, frames)?;
-	Ok(Fragment {
-		data,
-		independent,
-		duration,
+	let samples = frames.len() as u64;
+	let data = encode_fragment(track, sequence_number, frames, independent)?;
+	Ok(Cut {
+		name: name.to_string(),
+		track_id: track.track_id,
+		samples,
+		fragment: Fragment {
+			data,
+			independent,
+			duration,
+		},
 	})
 }
 
@@ -789,12 +1578,12 @@ fn fragment_duration(frames: &[Frame], default_frame: Duration, timescale: moq_n
 			sum.checked_add(u64::from(ticks))
 				.ok_or_else(|| moq_net::TimeOverflow.into())
 		})?;
-		return Ok(Timestamp::new(ticks, timescale)?.into());
+		return Ok(Timestamp::new(ticks, timescale)?.try_into()?);
 	}
 	let mut min = Duration::MAX;
 	let mut max = Duration::ZERO;
 	for f in frames {
-		let pts = Duration::from(f.timestamp);
+		let pts = Duration::try_from(f.timestamp)?;
 		min = min.min(pts);
 		max = max.max(pts);
 	}
@@ -831,8 +1620,7 @@ pub(crate) fn apply_codec_durations(frames: &mut [Frame], opus: bool) {
 /// of that out, so the gap across a boundary is treated as a discontinuity, never a
 /// duration. Reading it as one makes a single sample last as long as the gap: a recording
 /// that woke a paused publisher got a 2405 second video sample, whose `EXTINF` put the HLS
-/// video timeline 9620 seconds ahead of audio and stalled the player outright
-/// (moq-dev/moq.pro#814).
+/// video timeline 9620 seconds ahead of audio and stalled the player outright.
 ///
 /// The last frame before a boundary falls back to `default_frame` (the catalog framerate /
 /// sample rate), which is what the gap works out to anyway on a continuous constant-rate
@@ -841,23 +1629,52 @@ pub(crate) fn apply_codec_durations(frames: &mut [Frame], opus: bool) {
 /// The publisher is the one that actually knows where its group's content ends, and
 /// [`Producer::cut`](crate::container::Producer::cut) is how it says so: the durations it
 /// writes arrive already set and are left alone here.
+///
+/// Frames arrive in decode order, so a gap is a decode duration only when presentation order
+/// matches it. A run whose timestamps go backwards is reordered video, and every frame takes
+/// the catalog cadence. A [`Run::PartialGop`] cannot rule reordering out from its own frames,
+/// since the B-frames that would reveal it may sit in a neighbouring run, so no gap there may
+/// exceed the cadence: in reordered video the gap to the next frame decoded spans the frames
+/// decoded after it, and a longer duration would push the decode timeline past the next GOP.
 pub(crate) fn infer_missing_durations(
 	frames: &mut [Frame],
 	successor: Option<&Frame>,
 	default_frame: Duration,
 	timescale: moq_net::Timescale,
+	run: Run,
 ) -> Result<()> {
 	let infer_from_pts = pts_monotonic(frames, successor);
+	let cadence = fallback_duration(default_frame, timescale);
 
 	for i in 0..frames.len() {
 		let successor = infer_from_pts
 			.then(|| duration_bound(frames, successor, i))
 			.flatten()
 			.cloned();
+		let stated = frames[i].duration.is_some_and(|duration| !duration.is_zero());
 		infer_missing_duration(&mut frames[i], successor.as_ref(), default_frame, timescale)?;
+		if run == Run::PartialGop
+			&& !stated
+			&& let (Some(inferred), Some(cadence)) = (frames[i].duration, cadence)
+			&& let (Some(longer), Some(shorter)) = (crate::container::time(inferred), crate::container::time(cadence))
+			&& longer > shorter
+		{
+			frames[i].duration = Some(cadence);
+		}
 	}
 
 	Ok(())
+}
+
+/// How much of its reordering a run of frames passed to [`infer_missing_durations`] shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Run {
+	/// Whole GOPs, or media that presents in decode order, so its own timestamps show
+	/// whether it is reordered.
+	Whole,
+	/// Video that may reorder, cut inside a GOP, whose reordering may only show in a
+	/// neighbouring run.
+	PartialGop,
 }
 
 /// Infer one frame's duration from a known same-group successor, else the catalog cadence.
@@ -895,32 +1712,20 @@ fn fallback_duration(default_frame: Duration, timescale: moq_net::Timescale) -> 
 /// Quantizing endpoints instead of each gap independently carries fractional ticks forward:
 /// a microsecond clock alternating 33,333 and 33,334 microsecond steps at 30 kHz produces
 /// consecutive 1,000-tick samples instead of either drifting or failing as inexact.
+///
+/// `None` when `end` does not land on a later tick: a backwards gap, or two instants this
+/// scale cannot tell apart, which time nothing just as a repeated timestamp does.
 pub(super) fn timestamp_gap(
 	start: Timestamp,
 	end: Timestamp,
 	timescale: moq_net::Timescale,
 ) -> Result<Option<Timestamp>> {
-	let start_scale = u128::from(start.scale().as_u64());
-	let end_scale = u128::from(end.scale().as_u64());
-	let end_numerator = u128::from(end.value()) * start_scale;
-	let start_numerator = u128::from(start.value()) * end_scale;
-	let Some(numerator) = end_numerator.checked_sub(start_numerator) else {
-		return Ok(None);
-	};
-	if numerator == 0 {
-		return Ok(None);
-	}
-
 	let start_ticks = super::timestamp_ticks(start, timescale)?;
 	let end_ticks = super::timestamp_ticks(end, timescale)?;
-	let Some(ticks) = end_ticks.checked_sub(start_ticks) else {
-		return Ok(None);
-	};
-	if ticks == 0 {
-		return Err(Error::SampleDurationTooSmall(timescale.as_u64()).into());
+	match end_ticks.checked_sub(start_ticks) {
+		Some(ticks) if ticks > 0 => Ok(Some(Timestamp::new(ticks, timescale)?)),
+		_ => Ok(None),
 	}
-
-	Ok(Some(Timestamp::new(ticks, timescale)?))
 }
 
 fn pts_monotonic(frames: &[Frame], successor: Option<&Frame>) -> bool {
@@ -951,22 +1756,24 @@ pub(crate) fn catalog_timescale_video(config: &VideoConfig) -> Result<u64> {
 		Container::Cmaf { init, .. } => {
 			parse_timescale_from_init(init).unwrap_or_else(|_| crate::container::fmp4::default_video_timescale(config))
 		}
-		Container::Loc | Container::Legacy => crate::container::fmp4::default_video_timescale(config),
-		Container::Unknown(unknown) => return Err(crate::Error::unsupported_container(unknown)),
+		Container::Loc | Container::Legacy | Container::Raw | Container::Cts => {
+			crate::container::fmp4::default_video_timescale(config)
+		}
+		other => return Err(crate::Error::unsupported_container(other)),
 	})
 }
 
 pub(crate) fn catalog_timescale_audio(config: &hang::catalog::AudioConfig) -> Result<u64> {
 	Ok(match &config.container {
 		Container::Cmaf { init, .. } => parse_timescale_from_init(init).unwrap_or(config.sample_rate as u64),
-		Container::Loc | Container::Legacy => config.sample_rate as u64,
-		Container::Unknown(unknown) => return Err(crate::Error::unsupported_container(unknown)),
+		Container::Loc | Container::Legacy | Container::Raw | Container::Cts => config.sample_rate as u64,
+		other => return Err(crate::Error::unsupported_container(other)),
 	})
 }
 
 fn parse_timescale_from_init(init: &[u8]) -> Result<u64> {
 	let mut cursor = std::io::Cursor::new(init);
-	while let Some(atom) = mp4_atom::Any::decode_maybe(&mut cursor)? {
+	while let Some(atom) = mp4_atom::Any::decode_maybe(&mut cursor).map_err(crate::Error::mp4)? {
 		if let mp4_atom::Any::Moov(moov) = atom {
 			let trak = moov.trak.first().ok_or(Error::NoTracks)?;
 			return Ok(trak.mdia.mdhd.timescale as u64);
@@ -986,16 +1793,28 @@ mod tests {
 	}
 
 	fn duration_micros(frame: &Frame) -> u128 {
-		frame.duration.unwrap().as_micros()
+		frame.duration.unwrap().as_micros().unwrap()
 	}
 
 	fn frame(timestamp_us: u64, duration_us: Option<u64>) -> Frame {
 		Frame {
 			timestamp: ts(timestamp_us),
+			decode: None,
 			duration: duration_us.map(ts),
 			payload: Bytes::from_static(&[0xDE, 0xAD]),
 			keyframe: false,
 		}
+	}
+
+	// A rendition moving off a track whose group already closed keeps that fragment.
+	#[test]
+	fn closing_a_closed_buffer_keeps_its_frames() {
+		let mut buffer = Buffer::Empty;
+		buffer.push(group_start(0));
+		buffer.close();
+		buffer.close();
+		assert!(buffer.is_closed());
+		assert_eq!(buffer.take().map(|batch| batch.frames.len()), Some(1));
 	}
 
 	/// A frame that opens a group. Every group starts with a keyframe, so this is what
@@ -1010,13 +1829,25 @@ mod tests {
 	#[test]
 	fn infer_missing_durations_uses_default_for_trailing_sample() {
 		let mut frames = vec![frame(0, Some(0)), frame(41_667, None), frame(83_334, None)];
-		infer_missing_durations(&mut frames, None, Duration::from_millis(33), moq_net::Timescale::MICRO).unwrap();
+		infer_missing_durations(
+			&mut frames,
+			None,
+			Duration::from_millis(33),
+			moq_net::Timescale::MICRO,
+			Run::Whole,
+		)
+		.unwrap();
 
 		assert_eq!(frames[0].duration, Some(ts(41_667)));
 		assert_eq!(frames[1].duration, Some(ts(41_667)));
 		assert_eq!(frames[2].duration, Some(ts(33_000)));
 		assert_eq!(
-			fragment_duration(&frames, Duration::from_millis(33), frames[0].duration.unwrap().scale()).unwrap(),
+			fragment_duration(
+				&frames,
+				Duration::from_millis(33),
+				frames[0].duration.unwrap().scale().unwrap()
+			)
+			.unwrap(),
 			Duration::from_micros(116_334)
 		);
 	}
@@ -1024,15 +1855,30 @@ mod tests {
 	#[test]
 	fn infer_missing_duration_uses_default_for_single_frame() {
 		let mut frames = vec![frame(83_333, Some(0))];
-		infer_missing_durations(&mut frames, None, Duration::from_millis(40), moq_net::Timescale::MICRO).unwrap();
+		infer_missing_durations(
+			&mut frames,
+			None,
+			Duration::from_millis(40),
+			moq_net::Timescale::MICRO,
+			Run::Whole,
+		)
+		.unwrap();
 
 		assert_eq!(frames[0].duration, Some(ts(40_000)));
 		assert_eq!(
-			fragment_duration(&frames, Duration::from_millis(40), frames[0].duration.unwrap().scale()).unwrap(),
+			fragment_duration(
+				&frames,
+				Duration::from_millis(40),
+				frames[0].duration.unwrap().scale().unwrap()
+			)
+			.unwrap(),
 			Duration::from_millis(40)
 		);
 	}
 
+	/// The duration cap splits a GOP across fragments, so the successor is a delta frame
+	/// in the SAME group. In video that presents in decode order that one is a real bound
+	/// and is still used.
 	#[test]
 	fn infer_trailing_duration_from_successor_frame() {
 		let successor = frame(83_334, None);
@@ -1042,21 +1888,62 @@ mod tests {
 			Some(&successor),
 			Duration::from_millis(33),
 			moq_net::Timescale::MICRO,
+			Run::Whole,
 		)
 		.unwrap();
 
 		assert_eq!(frames[0].duration, Some(ts(41_667)));
 		assert_eq!(
-			fragment_duration(&frames, Duration::from_millis(33), frames[0].duration.unwrap().scale()).unwrap(),
+			fragment_duration(
+				&frames,
+				Duration::from_millis(33),
+				frames[0].duration.unwrap().scale().unwrap()
+			)
+			.unwrap(),
 			Duration::from_micros(41_667)
 		);
 	}
 
+	/// Video that may reorder, cut inside a GOP, cannot tell a reference frame's gap to the
+	/// B-frames decoded after it from a duration, so no inferred duration there exceeds the
+	/// cadence. A shorter gap still times its frame, and a stated duration is kept.
+	#[test]
+	fn a_partial_gop_caps_inferred_durations_at_the_cadence() {
+		let successor = frame(100_000, None);
+		let mut frames = vec![frame(0, Some(50_000)), frame(10_000, None), frame(20_000, None)];
+		infer_missing_durations(
+			&mut frames,
+			Some(&successor),
+			Duration::from_millis(33),
+			moq_net::Timescale::MICRO,
+			Run::PartialGop,
+		)
+		.unwrap();
+
+		let durations: Vec<_> = frames.iter().map(duration_micros).collect();
+		assert_eq!(durations, vec![50_000, 10_000, 33_000]);
+	}
+
+	/// The last frame lands 11 us after its predecessor, the one-tick 90 kHz bump ffmpeg gives
+	/// a repeated DTS. Both quantize to one output tick, so the earlier frame falls back to
+	/// the cadence, as it does for a repeated timestamp.
 	#[test]
 	fn inferred_microsecond_clock_carries_fractional_ticks_forward() {
 		let timescale = moq_net::Timescale::new(30_000).unwrap();
-		let mut frames = vec![frame(0, None), frame(33_333, None), frame(66_667, None)];
-		infer_missing_durations(&mut frames, None, Duration::from_nanos(33_333_333), timescale).unwrap();
+		let mut frames = vec![
+			frame(0, None),
+			frame(33_333, None),
+			frame(66_667, None),
+			frame(66_678, None),
+		];
+		infer_missing_durations(
+			&mut frames,
+			None,
+			Duration::from_nanos(33_333_333),
+			timescale,
+			Run::Whole,
+		)
+		.unwrap();
 
 		let durations: Vec<_> = frames
 			.iter()
@@ -1065,10 +1952,10 @@ mod tests {
 				(duration.value(), duration.scale())
 			})
 			.collect();
-		assert_eq!(durations, vec![(1_000, timescale); 3]);
+		assert_eq!(durations, vec![(1_000, Some(timescale)); 4]);
 	}
 
-	/// The regression for moq-dev/moq.pro#814: a subscriber that got a stale cached group
+	/// The regression for the stalled HLS player: a subscriber that got a stale cached group
 	/// and then jumped to live sees a huge gap across the boundary. That gap is a
 	/// discontinuity, not a duration, so the frame before it must NOT swallow it -- it
 	/// takes `default_frame` and the fragment stays one frame long.
@@ -1081,12 +1968,18 @@ mod tests {
 			Some(&next_group),
 			Duration::from_millis(33),
 			moq_net::Timescale::MICRO,
+			Run::Whole,
 		)
 		.unwrap();
 
 		assert_eq!(frames[0].duration, Some(ts(33_000)));
 		assert_eq!(
-			fragment_duration(&frames, Duration::from_millis(33), frames[0].duration.unwrap().scale()).unwrap(),
+			fragment_duration(
+				&frames,
+				Duration::from_millis(33),
+				frames[0].duration.unwrap().scale().unwrap()
+			)
+			.unwrap(),
 			Duration::from_millis(33)
 		);
 	}
@@ -1097,28 +1990,18 @@ mod tests {
 	#[test]
 	fn infer_stops_at_an_interior_group_boundary() {
 		let mut frames = vec![frame(0, None), frame(21_333, None), group_start(600_000_000)];
-		infer_missing_durations(&mut frames, None, Duration::from_millis(21), moq_net::Timescale::MICRO).unwrap();
+		infer_missing_durations(
+			&mut frames,
+			None,
+			Duration::from_millis(21),
+			moq_net::Timescale::MICRO,
+			Run::Whole,
+		)
+		.unwrap();
 
 		assert_eq!(frames[0].duration, Some(ts(21_333)), "same group, real delta");
 		assert_eq!(duration_micros(&frames[1]), 21_000, "bounded by the next group");
 		assert_eq!(duration_micros(&frames[2]), 21_000, "nothing after it at all");
-	}
-
-	/// The duration cap splits a GOP across fragments, so the successor is a delta frame
-	/// in the SAME group. That one is a real bound and is still used.
-	#[test]
-	fn infer_crosses_a_mid_group_fragment_boundary() {
-		let successor = frame(83_334, None);
-		let mut frames = vec![frame(41_667, None)];
-		infer_missing_durations(
-			&mut frames,
-			Some(&successor),
-			Duration::from_millis(33),
-			moq_net::Timescale::MICRO,
-		)
-		.unwrap();
-
-		assert_eq!(frames[0].duration, Some(ts(41_667)));
 	}
 
 	/// The HLS fetch origin concatenates a segment's groups, and for audio those are often
@@ -1142,12 +2025,13 @@ mod tests {
 			None,
 			Duration::from_micros(21_333),
 			moq_net::Timescale::MICRO,
+			Run::Whole,
 		)
 		.unwrap();
 
 		for f in &frames {
 			assert_eq!(
-				f.duration.unwrap().as_micros(),
+				f.duration.unwrap().as_micros().unwrap(),
 				20_000,
 				"TOC duration, not the fallback"
 			);
@@ -1165,6 +2049,7 @@ mod tests {
 			Some(&next_group),
 			Duration::from_millis(50),
 			moq_net::Timescale::MICRO,
+			Run::Whole,
 		)
 		.unwrap();
 
@@ -1185,6 +2070,7 @@ mod tests {
 			Some(&successor),
 			Duration::from_millis(33),
 			moq_net::Timescale::MICRO,
+			Run::Whole,
 		)
 		.unwrap();
 
@@ -1192,15 +2078,18 @@ mod tests {
 		assert_eq!(frames[1].duration, Some(ts(33_000)));
 		assert_eq!(frames[2].duration, Some(ts(33_000)));
 		assert_eq!(
-			fragment_duration(&frames, Duration::from_millis(33), frames[0].duration.unwrap().scale()).unwrap(),
+			fragment_duration(
+				&frames,
+				Duration::from_millis(33),
+				frames[0].duration.unwrap().scale().unwrap()
+			)
+			.unwrap(),
 			Duration::from_micros(99_000)
 		);
 	}
 
-	// A source init whose trak carries an edit list must come out of extract_init with
-	// the edit list dropped: CMAF carries timing via tfdt + composition offsets, and a
-	// browser applying an edit list shifts the track off the others (a black screen).
-	// encode_init rebuilds any codec-specific presentation shift afterwards.
+	// Import already applied the source edit to Hang timestamps. Export must discard it
+	// before encode_init rebuilds any codec-specific presentation shift.
 	#[test]
 	fn extract_init_strips_edit_lists() {
 		use mp4_atom::Encode;
@@ -1226,7 +2115,7 @@ mod tests {
 		extract_init(&Bytes::from(init), 1, &mut ftyp, &mut traks, &mut trexs).unwrap();
 
 		assert_eq!(traks.len(), 1);
-		assert!(traks[0].edts.is_none(), "the source edit must not survive extraction");
+		assert!(traks[0].edts.is_none(), "the source edit must not be applied twice");
 	}
 
 	// tkhd.duration is in the movie timescale, which the merged moov replaces with its own. A

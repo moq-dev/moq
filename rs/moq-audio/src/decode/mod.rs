@@ -5,20 +5,22 @@
 //!
 //! Entry points, high to low level:
 //! - [`Consumer`] subscribes to a track and hands back decoded
-//!   [`Frame`](crate::Frame)s.
+//!   [`Read`] events.
 //! - [`Decoder`] decodes packets you supply (bring your own payloads) into
 //!   [`Decoded`] interleaved `f32` samples.
 //!
 //! [`Options`] keeps subscription and output policy separate from the
-//! lower-level decoder [`Config`], whose [`Kind`] picks the backend: a
+//! lower-level decoder [`Config`], whose [`Backend`] picks the implementation: a
 //! platform decoder first where one takes the track, then software (libopus,
 //! PCM, and symphonia for AAC-LC).
 
 mod backend;
+mod backpressure;
 mod consumer;
 mod decoded;
 mod decoder;
 
-pub use consumer::{Consumer, Options, Output, Start};
+pub use backpressure::Backpressure;
+pub use consumer::{Consumer, Delay, Options, Output, Read, Start, Stats};
 pub use decoded::Decoded;
-pub use decoder::{Config, Decoder, Kind};
+pub use decoder::{Backend, Config, Decoder};

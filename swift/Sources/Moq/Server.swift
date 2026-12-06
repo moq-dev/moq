@@ -1,50 +1,44 @@
 import MoqFFI
 
 /// A MoQ server that accepts incoming QUIC/WebTransport sessions.
-///
-/// Bind and TLS are captured at `listen()`; those setters throw afterwards.
-/// Origins are captured at each `accept()`. Every setter throws `.Busy` while
-/// listen/accept is in flight and `.Cancelled` after `cancel()`.
 public final class Server: Sendable {
     let ffi: MoqServer
 
-    /// Create a server with default settings, ready to configure and `listen()`.
-    public init() {
-        ffi = MoqServer()
-    }
-
-    /// Set the address to bind, e.g. `127.0.0.1:4443`, `[::]:443`, or `localhost:0`.
-    /// Validated syntactically here; DNS hostnames resolve at `listen()` time.
-    /// Captured at `listen()`; throws afterwards.
-    public func bind(_ addr: String) throws {
-        try ffi.setBind(addr: addr)
-    }
-
-    /// Load TLS certificate chains from PEM files on disk. Captured at `listen()`.
-    public func setTlsCert(_ paths: [String]) throws {
-        try ffi.setTlsCert(paths: paths)
-    }
-
-    /// Load TLS private keys from PEM files on disk. Captured at `listen()`.
-    public func setTlsKey(_ paths: [String]) throws {
-        try ffi.setTlsKey(paths: paths)
-    }
-
-    /// Generate self-signed TLS certificates for the given hostnames. Clients
-    /// must pin the fingerprint (see `certFingerprints`) or disable verification.
-    /// Captured at `listen()`.
-    public func generateTls(hostnames: [String]) throws {
-        try ffi.setTlsGenerate(hostnames: hostnames)
-    }
-
-    /// Set the origin to publish broadcasts to incoming sessions. Captured at each `accept()`.
-    public func setPublish(_ origin: OriginProducer?) throws {
-        try ffi.setPublish(origin: origin?.ffi)
-    }
-
-    /// Set the origin to consume broadcasts from incoming sessions. Captured at each `accept()`.
-    public func setConsume(_ origin: OriginProducer?) throws {
-        try ffi.setConsume(origin: origin?.ffi)
+    /// Create a server. Nothing binds until `listen()`.
+    ///
+    /// - Parameters:
+    ///   - bind: The address to bind, e.g. `127.0.0.1:4443` or `localhost:0`; `nil` binds
+    ///     `[::]:443`. DNS hostnames resolve at `listen()`.
+    ///   - versions: Protocol versions to accept (`"moq-lite-03"`); empty accepts every
+    ///     supported version.
+    ///   - tls: The served identity: PEM `cert`/`key` files, or hostnames to `generate`
+    ///     a self-signed certificate for (clients then pin `certFingerprints` or skip verification).
+    ///   - quic: QUIC tuning, such as each peer's inbound stream cap.
+    ///   - implementation: The caller's own space-separated product tokens (`myapp/1.2`),
+    ///     advertised in SETUP ahead of this package's.
+    ///   - publish: The origin whose broadcasts are served to incoming sessions.
+    ///   - consume: The origin that receives broadcasts published by incoming sessions.
+    /// - Throws: `MoqError.Config` for a value the native side cannot use.
+    public init(
+        bind: String? = nil,
+        versions: [String] = [],
+        tls: ServerTls = ServerTls(),
+        quic: QuicConfig = QuicConfig(),
+        implementation: String? = nil,
+        publish: OriginProducer? = nil,
+        consume: OriginProducer? = nil
+    ) throws {
+        try checkQuic(quic)
+        ffi = try MoqServer(
+            config: MoqServerConfig(
+                bind: bind,
+                versions: versions,
+                tls: tls,
+                quic: quic,
+                implementation: implementationTokens(implementation),
+                publish: publish?.ffi,
+                consume: consume?.ffi
+            ))
     }
 
     /// Bind the listening socket. Returns the bound local address, useful when
@@ -97,31 +91,30 @@ public final class Request: Sendable {
         ffi.query()
     }
 
+    /// The implementation the client advertised, like `moq-swift/0.5.1 moq-ffi/0.4.12 ...`.
+    /// Peer-controlled: use it for logs and rollout counts, never to authorize.
+    public var peerImplementation: String? {
+        ffi.peerImplementation()
+    }
+
     /// The network transport carrying this session.
     public var transport: Transport {
         ffi.transport()
     }
 
-    /// Override the publish origin for this session, falling back to the server's.
-    /// Captured at `accept()`. Throws if the request is busy, already answered, or cancelled.
-    public func setPublish(_ origin: OriginProducer?) throws {
-        try ffi.setPublish(origin: origin?.ffi)
+    /// Complete the handshake, inheriting server origins wherever an argument is nil.
+    public func accept(publish: OriginProducer? = nil, consume: OriginProducer? = nil) async throws -> Session {
+        Session(try await ffi.accept(publish: publish?.ffi, consume: consume?.ffi))
     }
 
-    /// Override the consume origin for this session, falling back to the server's.
-    /// Captured at `accept()`. Throws if the request is busy, already answered, or cancelled.
-    public func setConsume(_ origin: OriginProducer?) throws {
-        try ffi.setConsume(origin: origin?.ffi)
-    }
-
-    /// Complete the handshake and return the established session.
-    public func accept() async throws -> Session {
-        Session(try await ffi.accept())
-    }
-
-    /// Reject the session with an application error code; 401 and 403 map to unauthorized.
+    /// Reject the session with an application error code, sent verbatim.
     public func reject(code: UInt16) async throws {
         try await ffi.reject(code: code)
+    }
+
+    /// Reject the session as unauthorized: its credentials don't grant what it asked for.
+    public func rejectUnauthorized() async throws {
+        try await ffi.rejectUnauthorized()
     }
 
     /// Cancel any in-flight `accept()` or `reject()` call.

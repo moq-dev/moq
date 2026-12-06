@@ -18,7 +18,11 @@ use std::time::Duration;
 use bytes::Bytes;
 use tokio::sync::oneshot;
 
+use crate::decode::Read;
 use crate::ffi::OnStatus;
+use crate::{moq_decode_gap, moq_decode_read_kind, moq_decode_start, moq_timestamp};
+
+use crate::task::Task;
 use crate::{Error, Id, NonZeroSlab, Shared, State, ffi};
 
 // ---- C-visible types ----
@@ -32,16 +36,24 @@ use crate::{Error, Id, NonZeroSlab, Shared, State, ffi};
 ///
 /// <https://developer.mozilla.org/en-US/docs/Web/API/AudioData/format>
 #[repr(C)]
-#[allow(non_camel_case_types)]
+#[expect(non_camel_case_types, reason = "C ABI type names match moq.h")]
 #[derive(Clone, Copy, Debug)]
 pub enum moq_audio_sample_format {
+	/// Unsigned 8-bit PCM samples, interleaved by channel.
 	MOQ_AUDIO_SAMPLE_FORMAT_U8 = 0,
+	/// Signed 16-bit PCM samples, interleaved by channel.
 	MOQ_AUDIO_SAMPLE_FORMAT_S16 = 1,
+	/// Signed 32-bit PCM samples, interleaved by channel.
 	MOQ_AUDIO_SAMPLE_FORMAT_S32 = 2,
+	/// 32-bit floating-point PCM samples, interleaved by channel.
 	MOQ_AUDIO_SAMPLE_FORMAT_F32 = 3,
+	/// Unsigned 8-bit PCM samples, one plane per channel.
 	MOQ_AUDIO_SAMPLE_FORMAT_U8_PLANAR = 4,
+	/// Signed 16-bit PCM samples, one plane per channel.
 	MOQ_AUDIO_SAMPLE_FORMAT_S16_PLANAR = 5,
+	/// Signed 32-bit PCM samples, one plane per channel.
 	MOQ_AUDIO_SAMPLE_FORMAT_S32_PLANAR = 6,
+	/// 32-bit floating-point PCM samples, one plane per channel.
 	MOQ_AUDIO_SAMPLE_FORMAT_F32_PLANAR = 7,
 }
 
@@ -62,43 +74,76 @@ fn audio_format_from_u32(value: u32) -> Result<moq_audio::Format, Error> {
 
 /// PCM layout the caller hands to [`moq_encode_audio_frame`].
 #[repr(C)]
-#[allow(non_camel_case_types)]
 pub struct moq_audio_encoder_input {
 	/// `moq_audio_sample_format` discriminant.
 	pub format: u32,
+	/// The number of PCM samples per second.
 	pub sample_rate: u32,
-	/// Interleaved channel count, which also names the speaker layout by the
+	/// The channel count, which also names the speaker layout by the
 	/// WAVE convention: 1 mono, 2 stereo, 3 2.1, 4 quad, 5 5.0, 6 5.1, 7 6.1,
 	/// 8 7.1, in front left, front right, center, LFE, back, side order.
 	pub channels: u32,
 }
 
-/// Codec-side configuration. `sample_rate` / `channels` = 0 means
-/// "match the input (snapping the rate up to a libopus-supported
-/// value if necessary)".
+/// Output audio codec for [`moq_encode_audio`].
 #[repr(C)]
-#[allow(non_camel_case_types)]
+#[expect(non_camel_case_types, reason = "C ABI type names match moq.h")]
+#[derive(Clone, Copy, Debug)]
+pub enum moq_audio_codec {
+	/// Opus (RFC 6716).
+	MOQ_AUDIO_CODEC_OPUS = 0,
+	/// Uncompressed interleaved little-endian 32-bit float PCM.
+	MOQ_AUDIO_CODEC_PCM = 1,
+	/// AAC-LC (`mp4a.40.2`), through the platform's encoder, so a host without one refuses it.
+	MOQ_AUDIO_CODEC_AAC = 2,
+}
+
+pub(crate) fn audio_codec_from_u32(value: u32) -> Result<moq_audio::encode::Codec, Error> {
+	use moq_audio::encode::Codec;
+	Ok(match value {
+		v if v == moq_audio_codec::MOQ_AUDIO_CODEC_OPUS as u32 => Codec::Opus,
+		v if v == moq_audio_codec::MOQ_AUDIO_CODEC_PCM as u32 => Codec::Pcm,
+		v if v == moq_audio_codec::MOQ_AUDIO_CODEC_AAC as u32 => Codec::Aac,
+		_ => return Err(Error::InvalidCode),
+	})
+}
+
+/// Codec-side configuration for [`moq_encode_audio`]. Every knob spells "unset" as 0;
+/// `sample_rate` / `channels` = 0 match the input, snapping the rate up to a
+/// libopus-supported value if necessary.
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct moq_audio_encoder_output {
-	/// Codec id, UTF-8: "opus", "pcm", or "aac". AAC encodes through the
-	/// platform's encoder, so a host without one refuses it.
-	pub codec: *const c_char,
-	pub codec_len: usize,
+	/// `moq_audio_codec` discriminant.
+	pub codec: u32,
 	/// 0 = derive from input.
 	pub sample_rate: u32,
 	/// 0 = derive from input.
 	pub channels: u32,
-	/// 0 = libopus default.
-	pub bitrate: u32,
+	/// Target bitrate in bits per second. 0 = the codec's default.
+	pub bitrate: u64,
 	/// Encoded frame duration in microseconds. Opus accepts exactly
 	/// 2500/5000/10000/20000/40000/60000 us. 0 = the codec's default: 20 ms for
 	/// Opus, which matches the JS publish path, and 1024 samples for AAC.
-	pub frame_duration_us: u32,
+	pub frame_duration_us: u64,
+}
+
+/// Rate control for [`moq_encode_audio`].
+///
+/// NULL or zeroed reserves no bandwidth share. New fields always append, so a zeroed struct
+/// keeps meaning the defaults.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct moq_audio_encode_options {
+	/// A handle from [`crate::moq_session_allocator`] the encoder reserves its bitrate
+	/// against, or 0 to leave the configured bitrate unclaimed.
+	pub bandwidth: u32,
 }
 
 /// PCM layout the caller wants out of [`moq_decode_audio`].
 #[repr(C)]
-#[allow(non_camel_case_types)]
 pub struct moq_audio_decoder_output {
+	/// The moq_audio_sample_format discriminant.
 	pub format: u32,
 	/// 0 = deliver at the codec's native sample rate.
 	pub sample_rate: u32,
@@ -106,27 +151,58 @@ pub struct moq_audio_decoder_output {
 	/// layout as `moq_audio_encoder_input.channels` describes, and the decoder
 	/// remixes to it.
 	pub channels: u32,
-	/// Upper bound on buffering before skipping a stalled group, in
-	/// microseconds. Same congestion-control knob as
-	/// `moq_consume_audio`'s `max_age_us`. 0 = skip
-	/// aggressively (the moq-mux default); set to your playout
-	/// buffer (tens to a few hundred ms) for a softer skip. Named
-	/// `_max` to leave room for a future `min_buffer_us`, a
-	/// jitter-buffer floor rather than a staleness bound.
-	pub max_age_us: u64,
+	/// How far behind the live edge to play. Same knob as `moq_consume_audio`'s
+	/// `delay`. A stated `min_us` floors the playout delay, which is otherwise measured
+	/// from arrival timing, and sets where a cold join starts. `max_us` bounds
+	/// group staleness and adds no buffering. Zeroed: a `MOQ_DECODE_START_LATEST`
+	/// join reaches back by the estimate's cold start plus the warmup, and skips
+	/// aggressively (the moq-mux default).
+	pub delay: crate::api::moq_delay,
+	/// `moq_decode_start` discriminant: where to start on a track that already
+	/// holds groups. 0 = the oldest, decoding everything cached; a live player
+	/// sets `MOQ_DECODE_START_LATEST`.
+	pub start: u32,
+	/// Hold exactly `delay.min_us` as the playout delay. False measures it from arrival
+	/// timing, never below `delay.min_us`, and reports it in each read's `delay_us`.
+	pub fixed: bool,
 }
 
 /// One audio frame: payload bytes plus a presentation timestamp.
 ///
 /// `data` is owned by the consume slab (see
-/// [`moq_decode_audio_frame_free`]) or borrowed by the publish call
+/// [`moq_decode_audio_read_free`]) or borrowed by the publish call
 /// (the publisher copies before returning).
 #[repr(C)]
-#[allow(non_camel_case_types)]
 pub struct moq_audio_frame {
-	pub timestamp_us: u64,
+	/// The presentation timestamp.
+	pub timestamp: moq_timestamp,
+	/// The raw frame bytes in the configured layout.
 	pub data: *const u8,
+	/// The length in bytes of `data`.
 	pub data_size: usize,
+}
+
+/// One read from [`moq_decode_audio`]: decoded PCM, or a break in it. `kind` says which
+/// field is filled; the others are zeroed.
+#[repr(C)]
+pub struct moq_audio_read {
+	/// Which kind of read this is.
+	pub kind: moq_decode_read_kind,
+	/// The decoded PCM, for [moq_decode_read_kind::MOQ_DECODE_READ_FRAME].
+	pub frame: moq_audio_frame,
+	/// The lost span, for [moq_decode_read_kind::MOQ_DECODE_READ_GAP]. What follows does
+	/// not continue what came before.
+	pub gap: moq_decode_gap,
+	/// Where the stopped encoder's media stops, for
+	/// [moq_decode_read_kind::MOQ_DECODE_READ_END]. Frames that follow and start before it
+	/// are the stopped encoder's remaining media; the first at or past it comes from a fresh
+	/// encoder.
+	pub end: moq_timestamp,
+	/// The playout delay in microseconds to hold ahead of the playhead when this read was
+	/// delivered: `delay.min`, or unless `fixed`, the estimate from every frame read so far.
+	/// The estimate measures when each read is delivered, so handle reads promptly and let
+	/// the playback buffer absorb the jitter, rather than pacing them to the speaker.
+	pub delay_us: u64,
 }
 
 // ---- State extensions (used internally by lib.rs) ----
@@ -134,42 +210,66 @@ pub struct moq_audio_frame {
 /// An audio producer, shared so the Opus encode in `write` runs with the global
 /// lock released. See [`Shared`].
 pub(crate) struct AudioEncoder {
-	producer: moq_audio::encode::Producer<moq_mux::catalog::hang::Extra>,
+	producer: moq_audio::encode::Producer,
 	reservation: Option<Arc<moq_net::bandwidth::Reservation>>,
+	children: crate::publish::Children,
 }
 
 type AudioProducer = Shared<AudioEncoder>;
 
 #[derive(Default)]
+/// The audio encoder, decoder, and decoded frame handle tables.
 pub struct Audio {
 	producers: NonZeroSlab<AudioProducer>,
-	consumer_tasks: NonZeroSlab<Option<AudioTaskEntry>>,
-	frames: NonZeroSlab<moq_audio::Frame>,
-}
-
-/// A spawned task entry: `close` signals shutdown, `callback` delivers status.
-///
-/// `close` is an `Option` so `consume_close` can drop just the sender without
-/// removing the entry. The task delivers one final terminal callback and then
-/// removes itself, so `user_data` stays valid until that callback fires.
-struct AudioTaskEntry {
-	close: Option<oneshot::Sender<()>>,
-	callback: OnStatus,
+	consumer_tasks: NonZeroSlab<Task>,
+	/// Each read with the playout delay when it was delivered.
+	reads: NonZeroSlab<(Read<moq_audio::Frame>, std::time::Duration)>,
 }
 
 impl Audio {
+	/// Encode PCM frames into an audio track and return its handle.
 	pub fn publish(
 		&mut self,
-		broadcast: &mut moq_net::broadcast::Producer,
-		catalog: moq_mux::catalog::Producer<moq_mux::catalog::hang::Extra>,
+		target: crate::publish::Target<'_>,
 		input: moq_audio::encode::Input,
 		options: moq_audio::encode::Options,
 		reserve: bool,
 	) -> Result<Id, Error> {
-		let producer = moq_audio::encode::Producer::new(broadcast, catalog, input, &options)?;
+		let producer = moq_audio::encode::Producer::new(target.producer, target.catalog.clone(), input, &options)?;
+		self.insert(target.children, producer, &options, reserve)
+	}
+
+	/// Encode PCM frames onto the track a subscriber's `request` asks for and return its handle.
+	pub(crate) fn publish_requested(
+		&mut self,
+		requested: crate::publish::Requested,
+		input: moq_audio::encode::Input,
+		options: moq_audio::encode::Options,
+		reserve: bool,
+	) -> Result<Id, Error> {
+		let crate::publish::Requested {
+			request,
+			catalog,
+			children,
+		} = requested;
+		let producer = moq_audio::encode::Producer::requested(request, catalog, input, &options)?;
+		self.insert(&children, producer, &options, reserve)
+	}
+
+	fn insert(
+		&mut self,
+		children: &crate::publish::Children,
+		producer: moq_audio::encode::Producer,
+		options: &moq_audio::encode::Options,
+		reserve: bool,
+	) -> Result<Id, Error> {
 		let reservation = reserve.then(|| Arc::new(options.bandwidth.reserve(&producer.demand(), producer.bitrate())));
-		self.producers
-			.insert(Shared::new(AudioEncoder { producer, reservation }))
+		let encoder = Shared::new(AudioEncoder {
+			producer,
+			reservation,
+			children: children.clone(),
+		});
+		children.insert(&mut self.producers, encoder, crate::publish::Child::Audio)
 	}
 
 	pub(crate) fn reservation(&self, id: Id) -> Result<Option<Arc<moq_net::bandwidth::Reservation>>, Error> {
@@ -208,43 +308,43 @@ impl Audio {
 		self.producers.remove(id).ok_or(Error::MediaNotFound)
 	}
 
+	/// Decode a rendition and deliver read handles to the callback.
 	pub fn consume(
 		&mut self,
-		broadcast: &moq_net::broadcast::Consumer,
-		catalog: &hang::catalog::AudioConfig,
-		name: &str,
+		rendition: crate::consume::Rendition<hang::catalog::AudioConfig>,
 		config: moq_audio::decode::Options,
 		on_frame: OnStatus,
 	) -> Result<Id, Error> {
-		let broadcast = broadcast.clone();
-		let catalog = catalog.clone();
-		let name = name.to_string();
-
-		let channel = oneshot::channel();
-		let entry = AudioTaskEntry {
-			close: Some(channel.0),
-			callback: on_frame,
-		};
-		let id = self.consumer_tasks.insert(Some(entry))?;
+		let crate::consume::Rendition {
+			broadcast,
+			origin,
+			config: catalog,
+			name,
+			driver,
+		} = rendition;
 
 		// `decode::Consumer::new` subscribes (blocking on SUBSCRIBE_OK), so run it
 		// inside the task to keep this entrypoint non-blocking.
-		tokio::spawn(async move {
-			let res = async move {
-				let consumer = moq_audio::decode::Consumer::new(&broadcast, &catalog, name, config).await?;
-				Self::run(on_frame, consumer, channel.1).await
-			}
-			.await;
-
-			// Deliver one final terminal callback (code <= 0), then drop the entry.
-			// Pull it out from under the lock so the callback never runs while held.
-			let entry = State::lock().audio.consumer_tasks.remove(id).flatten();
-			if let Some(entry) = entry {
-				entry.callback.call(res);
-			}
-		});
-
-		Ok(id)
+		self.consumer_tasks.spawn(
+			on_frame,
+			|state| &mut state.audio.consumer_tasks,
+			|mut close| async move {
+				driver
+					.watch(async move {
+						// The rendition may live in a sibling broadcast that is never announced, and
+						// SUBSCRIBE_OK may never come, so the close races both steps.
+						let setup = async {
+							let binding = crate::consume::Rendition::resolve(broadcast, origin, &catalog)?;
+							Ok(moq_audio::decode::Consumer::from_binding(&binding, &catalog, name, config).await?)
+						};
+						let Some(consumer) = crate::consume::Consume::until_closed(&mut close, setup).await? else {
+							return Ok(());
+						};
+						Self::run(on_frame, consumer, close).await
+					})
+					.await
+			},
+		)
 	}
 
 	async fn run(
@@ -253,12 +353,16 @@ impl Audio {
 		mut close: oneshot::Receiver<()>,
 	) -> Result<(), Error> {
 		loop {
-			// `biased` so a pending close always wins over a ready frame.
-			let frame = tokio::select! {
+			// `biased` so a pending close always wins over a ready read.
+			let read = tokio::select! {
 				biased;
 				_ = &mut close => return Ok(()),
-				frame = consumer.read() => match frame {
-					Ok(Some(frame)) => frame,
+				read = consumer.read() => match read {
+					Ok(Some(moq_audio::decode::Read::Frame(frame))) => Read::Frame(frame),
+					Ok(Some(moq_audio::decode::Read::Gap { timestamp, duration, .. })) => Read::gap(timestamp, duration)?,
+					Ok(Some(moq_audio::decode::Read::End { end, .. })) => Read::end(end),
+					// A read this binding predates carries nothing its callback can report.
+					Ok(Some(_)) => continue,
 					Ok(None) => return Ok(()),
 					// One packet the codec rejected is that packet's problem: the
 					// decoder stays usable, so drop it and keep the subscription rather
@@ -271,60 +375,64 @@ impl Audio {
 				},
 			};
 
-			// Hold the lock only to buffer the frame; release it before the callback.
-			let frame_id = State::lock().audio.frames.insert(frame)?;
-			callback.call(Ok(frame_id));
+			// Hold the lock only to buffer the read; release it before the callback.
+			let read_id = State::lock().audio.reads.insert((read, consumer.delay()))?;
+			callback.call(Ok(read_id));
 		}
 	}
 
+	/// Stop decoding and release the consumer handle.
 	pub fn consume_close(&mut self, id: Id) -> Result<(), Error> {
-		// Signal shutdown; the task delivers a final callback and removes itself.
-		self.consumer_tasks
-			.get_mut(id)
-			.and_then(|entry| entry.as_mut())
-			.ok_or(Error::TrackNotFound)?
-			.close
-			.take()
-			.ok_or(Error::TrackNotFound)?;
-		Ok(())
+		self.consumer_tasks.close(id, Error::TrackNotFound)
 	}
 
-	pub fn frame_info(&self, id: Id, dst: &mut moq_audio_frame) -> Result<(), Error> {
-		let frame = self.frames.get(id).ok_or(Error::FrameNotFound)?;
-		*dst = moq_audio_frame {
-			// The C ABI carries plain microseconds, so flatten the scaled
-			// `Timestamp` here at the boundary. Saturating rather than erroring:
-			// this is a getter on a frame we already decoded, and a u64 overflow
-			// needs a timestamp ~580,000 years out.
-			timestamp_us: u64::try_from(frame.timestamp.as_micros()).unwrap_or(u64::MAX),
-			data: frame.data.as_ptr(),
-			data_size: frame.data.len(),
+	/// Borrow a delivered read, and a frame's samples, until its handle is freed.
+	pub fn read_info(&self, id: Id, dst: &mut moq_audio_read) -> Result<(), Error> {
+		let (read, delay) = self.reads.get(id).ok_or(Error::FrameNotFound)?;
+		let (kind, gap, end) = read.info();
+		let frame = match read {
+			Read::Frame(frame) => moq_audio_frame {
+				timestamp: frame.timestamp.into(),
+				data: frame.data.as_ptr(),
+				data_size: frame.data.len(),
+			},
+			_ => moq_audio_frame {
+				timestamp: moq_timestamp::default(),
+				data: std::ptr::null(),
+				data_size: 0,
+			},
+		};
+		*dst = moq_audio_read {
+			kind,
+			frame,
+			gap,
+			end,
+			delay_us: delay.as_micros().try_into().unwrap_or(u64::MAX),
 		};
 		Ok(())
 	}
 
-	pub fn frame_free(&mut self, id: Id) -> Result<(), Error> {
-		self.frames.remove(id).ok_or(Error::FrameNotFound)?;
+	/// Release a delivered read handle.
+	pub fn read_free(&mut self, id: Id) -> Result<(), Error> {
+		self.reads.remove(id).ok_or(Error::FrameNotFound)?;
 		Ok(())
 	}
 }
 
 // ---- C entry points ----
 
-/// Open an audio track on a broadcast.
+/// Open an audio track on a broadcast, encoding the PCM frames you publish to it.
 ///
 /// The encoder configuration is fixed at construction; subsequent
 /// frame writes pass only payload + timestamp via
-/// [`moq_encode_audio_frame`].
+/// [`moq_encode_audio_frame`]. A NULL or empty `name` names the track after the codec.
 ///
 /// Returns a non-zero handle on success or a negative error code.
 ///
 /// # Safety
-/// - `name` must point to `name_len` bytes of UTF-8.
+/// - `name` must be NULL or point to `name_len` bytes of UTF-8.
 /// - `input` / `output` must point to fully populated structs.
-/// - `output->codec` must point to `output->codec_len` bytes of UTF-8.
-/// - `bandwidth` is a handle from [`crate::moq_session_bandwidth`], or 0 to leave the
-///   configured bitrate unclaimed.
+/// - `options` may be NULL, or must point at a readable [`moq_audio_encode_options`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moq_encode_audio(
 	broadcast: u32,
@@ -332,76 +440,129 @@ pub unsafe extern "C" fn moq_encode_audio(
 	name_len: usize,
 	input: *const moq_audio_encoder_input,
 	output: *const moq_audio_encoder_output,
-	bandwidth: u32,
+	options: *const moq_audio_encode_options,
 ) -> i32 {
 	ffi::enter(move || {
 		let broadcast = ffi::parse_id(broadcast)?;
-		let name = unsafe { ffi::parse_str(name, name_len)? }.to_string();
-		let raw_input = unsafe { input.as_ref() }.ok_or(Error::InvalidPointer)?;
-		let raw_output = unsafe { output.as_ref() }.ok_or(Error::InvalidPointer)?;
-		let codec_str = unsafe { ffi::parse_str(raw_output.codec, raw_output.codec_len)? };
+		let name = unsafe { ffi::parse_str_optional(name, name_len)? }.map(str::to_string);
+		let (input, mut encode) = unsafe { encode_options(input, output)? };
+		encode.track = name;
 
-		let layout = moq_audio::Layout::from_channels(raw_input.channels)?;
-		let mut encoder_input = moq_audio::encode::Input::new(raw_input.sample_rate, layout);
-		encoder_input.format = audio_format_from_u32(raw_input.format)?;
-
-		// The C ABI takes an explicit track name and spells "unset" as 0, so map
-		// both onto the Rust options here rather than leaking either convention.
-		let mut options = moq_audio::encode::Options::default();
-		options.track = Some(name);
-		let codec = codec_str
-			.parse()
-			.map_err(|_| Error::UnknownFormat(codec_str.to_string()))?;
-		options.settings = moq_audio::encode::Settings::from_input(codec, &encoder_input);
-		if let Some(sample_rate) = zeroable(raw_output.sample_rate) {
-			options.settings.sample_rate = sample_rate;
-		}
-		if let Some(channels) = zeroable(raw_output.channels) {
-			options.settings.layout = moq_audio::Layout::from_channels(channels)?;
-		}
-		options.settings.bitrate =
-			zeroable(raw_output.bitrate).map(|bps| moq_net::bandwidth::Rate::from_bps(bps.into()));
-		if let Some(micros) = zeroable(raw_output.frame_duration_us) {
-			options.settings.frame_duration = Duration::from_micros(micros.into());
-		}
-
-		let bandwidth = ffi::parse_id_optional(bandwidth)?;
+		let bandwidth = unsafe { encode_bandwidth(options)? };
 		let mut state = State::lock();
 		if let Some(id) = bandwidth {
-			options.bandwidth = state.bandwidth.allocator(id)?;
+			encode.bandwidth = state.bandwidth.allocator(id)?;
 		}
 		let State { publish, audio, .. } = &mut *state;
-		let (broadcast_producer, catalog) = publish.pair_mut(broadcast)?;
-
-		audio.publish(
-			broadcast_producer,
-			catalog.clone(),
-			encoder_input,
-			options,
-			bandwidth.is_some(),
-		)
+		audio.publish(publish.target(broadcast)?, input, encode, bandwidth.is_some())
 	})
+}
+
+/// Accept a track request as an audio track, encoding the PCM frames you publish to it.
+///
+/// Consumes the request handle and returns the same kind of handle as [moq_encode_audio], or a
+/// negative code on failure. The request names the track. This is how an on-demand publisher
+/// serves a track asked for again after its handle was freed while read: accept it with the
+/// configuration it was first published with. One that changes the track info its readers hold
+/// ends the track and fails here; nothing checks the codec settings, which its readers decode
+/// with, so keep those too. A configuration the codec refuses rejects the request. A failure before the request is
+/// taken, such as invalid arguments or an unknown allocator, leaves its handle open: retry, or
+/// release it with [moq_track_request_free](crate::moq_track_request_free).
+///
+/// # Safety
+/// - As [moq_encode_audio], for `input`, `output`, and `options`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn moq_track_request_encode_audio(
+	request: u32,
+	input: *const moq_audio_encoder_input,
+	output: *const moq_audio_encoder_output,
+	options: *const moq_audio_encode_options,
+) -> i32 {
+	ffi::enter(move || {
+		let request = ffi::parse_id(request)?;
+		let (input, mut encode) = unsafe { encode_options(input, output)? };
+
+		let bandwidth = unsafe { encode_bandwidth(options)? };
+		let mut state = State::lock();
+		if let Some(id) = bandwidth {
+			encode.bandwidth = state.bandwidth.allocator(id)?;
+		}
+		let State { publish, audio, .. } = &mut *state;
+		audio.publish_requested(publish.track_request_take(request)?, input, encode, bandwidth.is_some())
+	})
+}
+
+/// The allocator `options` names, if any.
+///
+/// # Safety
+/// - As [moq_encode_audio], for `options`.
+unsafe fn encode_bandwidth(options: *const moq_audio_encode_options) -> Result<Option<Id>, Error> {
+	let options = unsafe { options.as_ref() }.copied().unwrap_or_default();
+	ffi::parse_id_optional(options.bandwidth)
+}
+
+/// The encoder input and options `input` and `output` describe, with no track name.
+///
+/// # Safety
+/// - As [moq_encode_audio], for `input` and `output`.
+unsafe fn encode_options(
+	input: *const moq_audio_encoder_input,
+	output: *const moq_audio_encoder_output,
+) -> Result<(moq_audio::encode::Input, moq_audio::encode::Options), Error> {
+	let raw_input = unsafe { input.as_ref() }.ok_or(Error::InvalidPointer)?;
+	let raw_output = unsafe { output.as_ref() }.ok_or(Error::InvalidPointer)?;
+
+	let layout = moq_audio::Layout::from_channels(raw_input.channels)?;
+	let mut encoder_input = moq_audio::encode::Input::new(raw_input.sample_rate, layout);
+	encoder_input.format = audio_format_from_u32(raw_input.format)?;
+
+	let mut options = moq_audio::encode::Options::default();
+	options.config = encoder_config(raw_output, &encoder_input)?;
+	Ok((encoder_input, options))
+}
+
+/// The codec configuration `output` describes, matching `input` where it leaves a knob 0.
+pub(crate) fn encoder_config(
+	output: &moq_audio_encoder_output,
+	input: &moq_audio::encode::Input,
+) -> Result<moq_audio::encode::Config, Error> {
+	// The C ABI spells "unset" as 0, so map it onto the Rust options here rather than leaking
+	// the convention.
+	let mut config = moq_audio::encode::Config::from_input(audio_codec_from_u32(output.codec)?, input);
+	if let Some(sample_rate) = zeroable(output.sample_rate) {
+		config.sample_rate = sample_rate;
+	}
+	if let Some(channels) = zeroable(output.channels) {
+		config.layout = moq_audio::Layout::from_channels(channels)?;
+	}
+	config.bitrate = zeroable(output.bitrate).map(moq_net::bandwidth::Rate::from_bps);
+	if let Some(micros) = zeroable(output.frame_duration_us) {
+		config.frame_duration = Duration::from_micros(micros);
+	}
+	Ok(config)
 }
 
 /// This encoder's bandwidth reservation, or 0 if it was published without one.
 ///
-/// Closing the returned handle does not release the encoder's claim; that lasts
-/// until [moq_encode_audio_finish].
+/// The handle views the encoder's claim: closing it does not release the claim, and
+/// keeping it does not hold it past [moq_encode_audio_finish], after which it reads no rate.
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_encode_audio_reservation(producer: u32) -> i32 {
 	ffi::enter(move || {
 		let producer = ffi::parse_id(producer)?;
 		let mut state = State::lock();
 		match state.audio.reservation(producer)? {
-			Some(reservation) => Ok(i32::from(state.bandwidth.hold(reservation)?)),
+			Some(reservation) => Ok(i32::from(state.bandwidth.borrow(&reservation)?)),
 			None => Ok(0),
 		}
 	})
 }
 
-/// Watch whether the encoded audio track has subscribers, so the microphone and
-/// encoder run only while someone listens. See [`crate::moq_publish_media_demand`]
-/// for the callback contract.
+/// Watch whether the encoded audio track has subscribers. The encoder publishes every
+/// sample written, subscribed or not; opting in to run the microphone and encoder
+/// only while someone listens saves that work but leaves a late subscriber nothing
+/// to fetch from before it arrived. See [`crate::moq_publish_media_demand`] for the
+/// callback contract.
 ///
 /// Returns a non-zero watcher handle on success, or a negative code on failure.
 ///
@@ -423,10 +584,28 @@ pub unsafe extern "C" fn moq_encode_audio_demand(
 	})
 }
 
+/// Release an audio producer without draining or finishing it, along with its bandwidth
+/// reservation; see [`crate::moq_publish_track_free`] for how its track ends.
+///
+/// Returns zero, or a negative code if the handle is unknown.
+#[unsafe(no_mangle)]
+pub extern "C" fn moq_encode_audio_free(producer: u32) -> i32 {
+	ffi::enter(move || {
+		let id = ffi::parse_id(producer)?;
+		let shared = State::lock().audio.producer(id)?;
+		let released = shared.lock().take().ok_or(Error::MediaNotFound)?;
+		released.children.forget(crate::publish::Child::Audio(id));
+		// A racing close may have released the id already.
+		let _ = State::lock().audio.remove(id);
+		drop(released);
+		Ok(())
+	})
+}
+
 /// The C ABI spells an unset `u32` knob as 0, which no field here accepts as a
 /// real value.
-fn zeroable(value: u32) -> Option<u32> {
-	(value != 0).then_some(value)
+fn zeroable<T: Default + PartialEq>(value: T) -> Option<T> {
+	(value != T::default()).then_some(value)
 }
 
 /// Push one audio frame.
@@ -444,9 +623,7 @@ pub unsafe extern "C" fn moq_encode_audio_frame(producer: u32, frame: *const moq
 		let frame = unsafe { frame.as_ref() }.ok_or(Error::InvalidPointer)?;
 		let data = unsafe { ffi::parse_slice(frame.data, frame.data_size)? };
 
-		// The C ABI carries plain microseconds; scale them at the boundary.
-		let timestamp = moq_net::Timestamp::from_micros(frame.timestamp_us).map_err(moq_audio::Error::from)?;
-		let owned = moq_audio::Frame::new(Bytes::copy_from_slice(data), timestamp);
+		let owned = moq_audio::Frame::new(frame.timestamp.try_into()?, Bytes::copy_from_slice(data));
 
 		let producer = State::lock().audio.producer(producer)?;
 		producer
@@ -459,17 +636,57 @@ pub unsafe extern "C" fn moq_encode_audio_frame(producer: u32, frame: *const moq
 	})
 }
 
+/// Re-anchor an audio producer's timeline to the next frame's timestamp.
+///
+/// Call this before writing after an idle gap, so the gap stays visible in the audio PTS
+/// instead of being compressed out by the running sample count.
+#[unsafe(no_mangle)]
+pub extern "C" fn moq_encode_audio_reanchor(producer: u32) -> i32 {
+	ffi::enter(move || {
+		let producer = ffi::parse_id(producer)?;
+		let producer = State::lock().audio.producer(producer)?;
+		producer
+			.lock()
+			.as_mut()
+			.ok_or(Error::MediaNotFound)?
+			.producer
+			.reanchor();
+		Ok(())
+	})
+}
+
 /// Flush any pending samples and finalize an audio producer.
+///
+/// The broadcast keeps the finished track, catalog rendition included, until it closes, so a
+/// late subscriber can still drain it.
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_encode_audio_finish(producer: u32) -> i32 {
 	ffi::enter(move || {
-		let producer = ffi::parse_id(producer)?;
-		// The id is dropped first, so nothing new queues behind the flush; whatever
-		// is mid-encode still finishes before this takes the producer.
-		let producer = State::lock().audio.remove(producer)?;
-		let mut producer = producer.take().ok_or(Error::MediaNotFound)?.producer;
-		producer.finish()?;
-		Ok(())
+		let id = ffi::parse_id(producer)?;
+		// The id stays until the flush ends, so a racing moq_publish_close waits it out
+		// instead of missing a track that still publishes. A call queued behind the flush
+		// finds the encoder gone.
+		let shared = State::lock().audio.producer(id)?;
+		let finished: Result<(), Error> = (|| {
+			let mut guard = shared.lock();
+			let AudioEncoder { producer, children, .. } = guard.take().ok_or(Error::MediaNotFound)?;
+			match producer.finish() {
+				// The broadcast keeps the finished track, so its finish still holds it.
+				Ok(finished) => {
+					children.keep(crate::publish::Child::Audio(id), finished);
+					Ok(())
+				}
+				// A failed finish already ended the track with an error, so readers see the
+				// failure rather than `Dropped`, as a failed video drain does.
+				Err(err) => {
+					children.forget(crate::publish::Child::Audio(id));
+					Err(err.into())
+				}
+			}
+		})();
+		// A racing close may have released the id already.
+		let _ = State::lock().audio.remove(id);
+		finished
 	})
 }
 
@@ -480,28 +697,33 @@ pub extern "C" fn moq_encode_audio_finish(producer: u32) -> i32 {
 /// model. TODO: a future API will pick the right rendition
 /// automatically (ABR).
 ///
+/// A rendition's codec, layout, or description refused during setup reports
+/// [`MOQ_ERROR_UNSUPPORTED_CONFIG`](crate::MOQ_ERROR_UNSUPPORTED_CONFIG) on the terminal callback.
+/// An unsupported output channel count returns that code directly, without a callback.
+///
 /// Returns a non-zero handle on success or a negative error code.
 ///
-/// `on_frame` is called with a positive frame ID per frame, then exactly once
-/// more with a terminal code: `0` (closed cleanly) or a negative error. After
-/// the terminal (`<= 0`) callback, `on_frame` is never called again and
-/// `user_data` is never touched again, so release `user_data` there. The
-/// terminal callback fires even after [`moq_decode_audio_cancel`].
+/// `on_read` is called with a positive read id per decoded frame, gap, or encoder
+/// end (see [`moq_decode_audio_read`]), then exactly once more with a terminal
+/// code: `0` (closed cleanly) or a negative error. After the terminal (`<= 0`)
+/// callback, `on_read` is never called again and `user_data` is never touched
+/// again, so release `user_data` there. The terminal callback fires even after
+/// [`moq_decode_audio_cancel`].
 ///
-/// Starts at the newest cached group so reopening live playback skips the backlog.
+/// `output->start` picks where it starts on a track that already holds groups.
 ///
 /// A packet the codec cannot decode is logged and skipped rather than ending
 /// the subscription, so a single bad frame costs that frame and not the stream.
 ///
 /// # Safety
 /// - `output` must point to a valid [`moq_audio_decoder_output`].
-/// - `user_data` must stay valid until the terminal (`<= 0`) `on_frame` callback.
+/// - `user_data` must stay valid until the terminal (`<= 0`) `on_read` callback.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moq_decode_audio(
 	catalog: u32,
 	index: u32,
 	output: *const moq_audio_decoder_output,
-	on_frame: crate::moq_status_callback,
+	on_read: crate::moq_status_callback,
 	user_data: *mut c_void,
 ) -> i32 {
 	ffi::enter(move || {
@@ -509,31 +731,36 @@ pub unsafe extern "C" fn moq_decode_audio(
 		let raw = unsafe { output.as_ref() }.ok_or(Error::InvalidPointer)?;
 
 		let mut config = moq_audio::decode::Options::default();
-		config.start = moq_audio::decode::Start::Latest;
+		config.start = match moq_decode_start::from_u32(raw.start)? {
+			moq_decode_start::MOQ_DECODE_START_OLDEST => moq_audio::decode::Start::Oldest,
+			moq_decode_start::MOQ_DECODE_START_LATEST => moq_audio::decode::Start::Latest,
+		};
 		config.output.format = audio_format_from_u32(raw.format)?;
 		config.output.sample_rate = zeroable(raw.sample_rate);
 		config.output.layout = zeroable(raw.channels)
 			.map(moq_audio::Layout::from_channels)
-			.transpose()?;
-		config.max_age = Duration::from_micros(raw.max_age_us);
+			.transpose()
+			.map_err(|err| Error::UnsupportedConfig(err.to_string()))?;
+		config.delay = raw.delay.into();
+		config.estimate = !raw.fixed;
 
-		let on_frame = unsafe { OnStatus::new(user_data, on_frame)? };
+		let on_read = unsafe { OnStatus::new(user_data, on_read)? };
 
 		let mut state = State::lock();
-		let (broadcast, audio_cfg, name) = state.consume.audio_rendition(catalog, index as usize)?;
+		let rendition = state.consume.rendition(catalog, index as usize)?;
 
 		let State { audio, .. } = &mut *state;
-		audio.consume(&broadcast, &audio_cfg, &name, config, on_frame)
+		audio.consume(rendition, config, on_read)
 	})
 }
 
 /// Stop an audio (raw PCM) consumer's background task.
 ///
 /// Returns immediately: zero on success, or a negative code if already closed.
-/// Does NOT free `user_data`; the on-frame callback still fires once more with a
+/// Does NOT free `user_data`; the on-read callback still fires once more with a
 /// terminal `0` (or a negative error), which is where `user_data` should be
-/// released. Frame IDs already delivered to the callback are likewise not freed;
-/// release each with [`moq_decode_audio_frame_free`].
+/// released. Read ids already delivered to the callback are likewise not freed;
+/// release each with [`moq_decode_audio_read_free`].
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_decode_audio_cancel(consumer: u32) -> i32 {
 	ffi::enter(move || {
@@ -542,29 +769,29 @@ pub extern "C" fn moq_decode_audio_cancel(consumer: u32) -> i32 {
 	})
 }
 
-/// Copy a delivered frame's metadata into `dst`.
+/// Copy a delivered read into `dst`: its kind, and the frame, gap, or end it carries.
 ///
-/// The written `dst->data` pointer remains valid until the same `id`
-/// is released with [`moq_decode_audio_frame_free`].
+/// The written `dst->frame.data` pointer remains valid until the same `id`
+/// is released with [`moq_decode_audio_read_free`].
 ///
 /// # Safety
-/// - `dst` must point to a writable [`moq_audio_frame`].
+/// - `dst` must point to a writable [`moq_audio_read`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn moq_decode_audio_frame(id: u32, dst: *mut moq_audio_frame) -> i32 {
+pub unsafe extern "C" fn moq_decode_audio_read(id: u32, dst: *mut moq_audio_read) -> i32 {
 	ffi::enter(move || {
 		let id = ffi::parse_id(id)?;
 		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
-		State::lock().audio.frame_info(id, dst)
+		State::lock().audio.read_info(id, dst)
 	})
 }
 
-/// Free a frame previously delivered through the consume callback.
-/// Required for every delivered frame ID; closing the parent consumer
+/// Free a read previously delivered through the decode callback.
+/// Required for every delivered read id; closing the parent consumer
 /// is not enough.
 #[unsafe(no_mangle)]
-pub extern "C" fn moq_decode_audio_frame_free(id: u32) -> i32 {
+pub extern "C" fn moq_decode_audio_read_free(id: u32) -> i32 {
 	ffi::enter(move || {
 		let id = ffi::parse_id(id)?;
-		State::lock().audio.frame_free(id)
+		State::lock().audio.read_free(id)
 	})
 }

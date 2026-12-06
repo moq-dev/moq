@@ -1,6 +1,6 @@
 name: moq
 description: Idiomatic Dart and Flutter client for Media over QUIC.
-version: 0.1.1
+version: 0.2.0
 repository: https://github.com/moq-dev/moq/tree/main/dart/moq
 issue_tracker: https://github.com/moq-dev/moq/issues
 topics:
@@ -16,7 +16,7 @@ dependencies:
   # The published floor, bumped by hand when moq starts relying on newer
   # bindings. In this checkout the override wins and pub ignores the
   # constraint, so the path package's 0.0.0-dev sentinel resolves fine.
-  moq_ffi: ^0.4.3
+  moq_ffi: ^0.22.0
 
 dependency_overrides:
   moq_ffi:

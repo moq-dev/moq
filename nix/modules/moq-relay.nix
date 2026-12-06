@@ -7,15 +7,17 @@
 let
   cfg = config.services.moq-relay;
   authKey = if cfg.auth.keyFile != null then cfg.auth.keyFile else "${cfg.stateDir}/root.jwk";
-  # A prefix becomes the subtree pattern the relay and the auth server grant.
-  publicPattern =
-    if cfg.auth.publicPath == null || cfg.auth.publicPath == "" then
-      "**"
-    else
-      "${cfg.auth.publicPath}/**";
+  # The prefix the relay and the auth server grant; the empty prefix is everything.
+  publicPrefix = if cfg.auth.publicPath == null then "" else cfg.auth.publicPath;
   authUrl = "http://127.0.0.1:${toString cfg.auth.port}/";
 in
 {
+  imports = [
+    (lib.mkRemovedOptionModule [ "services" "moq-relay" "cluster" "rootUrl" ]
+      "Use services.moq-relay.cluster.connect, a list of full peer URLs such as [ \"https://peer.example.com:4443\" ]."
+    )
+  ];
+
   options.services.moq-relay = {
     enable = lib.mkEnableOption "moq-relay";
 
@@ -102,39 +104,66 @@ in
         type = lib.types.nullOr lib.types.str;
         default = null;
         example = "anon";
-        description = "Path prefix anonymous sessions may publish and subscribe under (`anon` grants `anon/**`)";
+        description = "Path prefix anonymous sessions may publish and subscribe under (`anon` grants `anon` and everything beneath it; empty grants everything)";
       };
     };
 
     cluster = {
-      mode = lib.mkOption {
-        type = lib.types.enum [
-          "root"
-          "leaf"
-          "none"
-        ];
-        default = "none";
-        description = "Cluster mode";
-      };
-
-      rootUrl = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
+      connect = lib.mkOption {
+        type = lib.types.nullOr (lib.types.nonEmptyListOf lib.types.str);
         default = null;
-        example = "localhost:4443";
-        description = "Root node URL to connect to (for leaf mode)";
+        example = [
+          "https://root-a.example.com:4443"
+          "https://root-b.example.com:4443"
+        ];
+        description = "Cluster peer URLs this relay dials; full URLs, since a bare `host:port` is refused";
       };
 
       nodeUrl = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        example = "localhost:4444";
+        example = "https://leaf.example.com:4443";
         description = "This node's advertised URL";
+      };
+
+      ca = lib.mkOption {
+        type = lib.types.listOf lib.types.path;
+        default = [ ];
+        example = [ "/etc/moq/cluster-ca.pem" ];
+        description = ''
+          Cluster CA certificates (PEM) a dialing peer's client certificate must chain to.
+          Set on every node that peers dial, such as a root. The auth server grants any
+          certificate under them everything as a cluster peer, so issue them to relays only.
+          Needs `auth.enable`.
+        '';
+      };
+
+      certFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.path;
+        default = null;
+        example = "/run/secrets/moq-cluster.pem";
+        description = ''
+          Client certificate chain (PEM) this node presents when it dials `connect`, issued
+          by the peers' `ca`. Reloaded when it changes. Needs `keyFile`.
+        '';
+      };
+
+      keyFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.path;
+        default = null;
+        example = "/run/secrets/moq-cluster.key";
+        description = ''
+          Private key (PEM) for `certFile`. Use a path outside the Nix store, readable by `user`.
+        '';
       };
 
       tokenFile = lib.mkOption {
         type = lib.types.nullOr lib.types.path;
         default = null;
-        description = "Path to cluster token file (will be generated if null)";
+        description = ''
+          A JWT this node presents when it dials `connect`, for peers whose auth server
+          verifies tokens instead of certificates. Re-read on every dial. Prefer `certFile`.
+        '';
       };
 
       disableTlsVerify = lib.mkOption {
@@ -162,6 +191,16 @@ in
       description = "State directory for keys and runtime data";
     };
 
+    handoff = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Upgrade in place: a restart starts the new relay beside the old one, which
+        hands over its sockets and drains instead of cutting its sessions. Serves
+        QUIC from one worker per core unless MOQ_RUNTIME_WORKERS says otherwise.
+      '';
+    };
+
     heapDumpPrefix = lib.mkOption {
       type = lib.types.str;
       default = "/tmp/moq-relay.heap";
@@ -175,7 +214,29 @@ in
         assertion = cfg.auth.enable || cfg.auth.publicPath != null;
         message = "services.moq-relay: set auth.enable or auth.publicPath; a relay admits nobody without one";
       }
+      {
+        assertion = cfg.cluster.ca == [ ] || cfg.auth.enable;
+        message = "services.moq-relay: cluster.ca needs auth.enable; public rules alone cannot grant a certificate";
+      }
+      {
+        assertion = (cfg.cluster.certFile == null) == (cfg.cluster.keyFile == null);
+        message = "services.moq-relay: set cluster.certFile and cluster.keyFile together";
+      }
+      {
+        assertion = cfg.cluster.certFile == null || cfg.cluster.tokenFile == null;
+        message = "services.moq-relay: set cluster.certFile or cluster.tokenFile, not both; an auth server refuses a session presenting both";
+      }
     ];
+
+    warnings =
+      lib.optional
+        (
+          cfg.cluster.connect != null
+          && cfg.cluster.certFile == null
+          && cfg.cluster.tokenFile == null
+          && lib.any (url: builtins.match ".*[?&]jwt=[^&#].*" url == null) (lib.toList cfg.cluster.connect)
+        )
+        "services.moq-relay: this relay dials cluster.connect with no credential, so its peer refuses it or admits it only as an anonymous client; set cluster.certFile and cluster.keyFile (or cluster.tokenFile). The module no longer signs a cluster token.";
 
     # Create user and group
     users.users.${cfg.user} = {
@@ -195,6 +256,9 @@ in
       after = [ "network.target" ];
       before = [ "moq-relay.service" ];
       requiredBy = [ "moq-relay.service" ];
+      # A stop would propagate to the relay and cut its sessions. A restart propagates as a
+      # restart, which keeps them only when `handoff` is on; otherwise it is a cold restart.
+      stopIfChanged = false;
 
       preStart = ''
         ${lib.optionalString (cfg.auth.keyFile == null) ''
@@ -215,10 +279,10 @@ in
             "${pkgs.moq-cli}/bin/moq auth serve"
             "--listen 127.0.0.1:${toString cfg.auth.port}"
             "--key ${authKey}"
-            "--mtls-publish '**' --mtls-subscribe '**'"
+            "--mtls-publish '' --mtls-subscribe '' --mtls-link peer"
           ]
           ++ lib.optionals (cfg.auth.publicPath != null) [
-            "--public-publish '${publicPattern}' --public-subscribe '${publicPattern}'"
+            "--public-publish '${publicPrefix}' --public-subscribe '${publicPrefix}'"
           ]
         );
         Restart = "on-failure";
@@ -235,28 +299,16 @@ in
     systemd.services.moq-relay = {
       description = "Media over QUIC relay server";
       wantedBy = [ "multi-user.target" ];
-      after = [ "network.target" ] ++ lib.optional cfg.auth.enable "moq-auth.service";
-
-      preStart = ''
-        # Generate cluster token for leaf nodes
-        ${lib.optionalString
-          (cfg.cluster.mode == "leaf" && cfg.auth.enable && cfg.cluster.tokenFile == null)
-          (
-            let
-              keyPath = authKey;
-            in
-            ''
-              ${pkgs.moq-cli}/bin/moq auth sign --key "${keyPath}" \
-                --subscribe '**' --publish '**' \
-                > "${cfg.stateDir}/cluster.jwt"
-              chown ${cfg.user}:${cfg.group} "${cfg.stateDir}/cluster.jwt"
-            ''
-          )
-        }
-      '';
+      after = [
+        "network.target"
+      ]
+      ++ lib.optional cfg.auth.enable "moq-auth.service";
+      # A changed unit restarts rather than stopping first, so a switch hands off.
+      stopIfChanged = !cfg.handoff;
 
       serviceConfig = {
-        Type = "simple";
+        # The relay reports ready only once it serves.
+        Type = "notify";
         User = cfg.user;
         Group = cfg.group;
 
@@ -281,6 +333,16 @@ in
 
         # Network capabilities for binding to ports < 1024
         AmbientCapabilities = lib.optional (cfg.port < 1024) "CAP_NET_BIND_SERVICE";
+      }
+      // lib.optionalAttrs cfg.handoff {
+        # Only the stand-in main process is signaled: on a restart it exits and leaves
+        # its relay draining, and on a stop it passes SIGTERM to the relay. A relay no
+        # successor takes over from drains once drain_timeout passes.
+        KillMode = "process";
+        RestartKillSignal = "SIGUSR2";
+        # The handoff socket lives here and must outlive the restart.
+        RuntimeDirectory = "moq-relay";
+        RuntimeDirectoryPreserve = "restart";
       };
 
       environment = {
@@ -293,6 +355,11 @@ in
         MOQ_LISTEN = "[::]:${toString cfg.port}";
 
         MOQ_CONNECT_TLS_INSECURE = lib.boolToString cfg.cluster.disableTlsVerify;
+      }
+      // lib.optionalAttrs cfg.handoff {
+        MOQ_HANDOFF_SOCKET = "/run/moq-relay/handoff.sock";
+        MOQ_HANDOFF_SUPERVISE = "true";
+        MOQ_RUNTIME_WORKERS = lib.mkDefault "auto";
       }
       // lib.optionalAttrs (cfg.tls.generate != [ ]) {
         # TLS configuration
@@ -309,19 +376,22 @@ in
         MOQ_AUTH_URL = authUrl;
       }
       // lib.optionalAttrs (!cfg.auth.enable) {
-        MOQ_AUTH_PUBLIC = publicPattern;
+        MOQ_AUTH_PUBLIC = publicPrefix;
       }
-      // lib.optionalAttrs (cfg.cluster.rootUrl != null) {
+      // lib.optionalAttrs (cfg.cluster.connect != null) {
         # Cluster configuration
-        MOQ_CLUSTER_ROOT = cfg.cluster.rootUrl;
+        MOQ_CLUSTER_CONNECT = lib.concatStringsSep "," cfg.cluster.connect;
       }
-      # Public rules refuse a token, so a peer only presents one an auth server will read.
-      //
-        lib.optionalAttrs (cfg.cluster.mode != "none" && (cfg.auth.enable || cfg.cluster.tokenFile != null))
-          {
-            MOQ_CLUSTER_TOKEN =
-              if cfg.cluster.tokenFile != null then cfg.cluster.tokenFile else "${cfg.stateDir}/cluster.jwt";
-          }
+      // lib.optionalAttrs (cfg.cluster.ca != [ ]) {
+        MOQ_LISTEN_TLS_ROOT = lib.concatMapStringsSep "," toString cfg.cluster.ca;
+      }
+      // lib.optionalAttrs (cfg.cluster.certFile != null) {
+        MOQ_CONNECT_TLS_CERT = toString cfg.cluster.certFile;
+        MOQ_CONNECT_TLS_KEY = toString cfg.cluster.keyFile;
+      }
+      // lib.optionalAttrs (cfg.cluster.tokenFile != null) {
+        MOQ_CLUSTER_TOKEN = toString cfg.cluster.tokenFile;
+      }
       // lib.optionalAttrs (cfg.cluster.nodeUrl != null) {
         MOQ_CLUSTER_NODE = cfg.cluster.nodeUrl;
       };

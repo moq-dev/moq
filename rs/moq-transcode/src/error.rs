@@ -1,7 +1,7 @@
 //! Error type for the transcoder.
 
 /// Errors returned by `moq-transcode`.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
 	/// The source catalog has no rendition the transcoder can decode: it needs
@@ -32,7 +32,7 @@ pub enum Error {
 
 	/// The source catalog declared an invalid frame rate.
 	#[error(transparent)]
-	Framerate(#[from] moq_video::RateError),
+	Framerate(#[from] moq_video::FrameRateError),
 
 	/// Timestamp overflow converting to the moq microsecond timescale.
 	#[error(transparent)]

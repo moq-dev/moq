@@ -1,7 +1,7 @@
 //! Audio encoder front end.
 //!
-//! [`Encoder`] checks [`Settings`] against the codec, opens a
-//! [`Backend`](super::backend::Backend) for it, and owns what every backend of a
+//! [`Encoder`] checks [`Config`] against the codec, opens a
+//! [backend](super::backend::Backend) for it, and owns what every backend of a
 //! codec shares: framing, the terminal drain, and the catalog entry.
 
 use std::str::FromStr;
@@ -10,7 +10,7 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use super::Encoded;
-use super::backend::{self, Backend};
+use super::backend;
 use crate::opus;
 use crate::pcm;
 use crate::{Error, Format, Layout};
@@ -27,7 +27,7 @@ const AAC_MAX_SAMPLE_RATE: u32 = 0xFF_FFFF;
 
 /// Output audio codec. `#[non_exhaustive]` so new codecs can be added without
 /// breaking external `match`es.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Codec {
 	/// Opus (RFC 6716), and the default.
@@ -72,18 +72,33 @@ impl FromStr for Codec {
 }
 
 /// Encoder backend selection.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum Kind {
+pub enum Backend {
 	/// Prefer a platform encoder, falling back to software.
 	#[default]
 	Auto,
 	/// Require a software backend.
 	Software,
-	/// Require [`Settings::codec`] to be this codec, by its lowercase name:
-	/// `"opus"`, `"pcm"`, or `"aac"`. Any other codec is refused. The library
-	/// still picks the backend, platform first.
-	Named(String),
+}
+
+/// What the audio carries, which tunes the codec for it.
+///
+/// Mirrors `@moq/publish`'s audio source `kind`. Only Opus uses it; PCM and AAC
+/// encode the same either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+	/// Speech, such as a microphone: Opus codes it as VoIP voice, and a
+	/// [`Producer`](super::Producer) sends nothing while the talker is silent.
+	///
+	/// libopus decides what is silence, through its discontinuous transmission.
+	/// The bare [`Encoder`] returns its packets as they are, a no-transmit packet
+	/// for most silent frames; the producer declares the end of speech at the
+	/// first one, as a mute does, drops the rest of the silence, and opens a new
+	/// group when speech resumes.
+	Voice,
+	/// Music or mixed content, such as a screen share: Opus codes it as music.
+	Music,
 }
 
 /// PCM supplied to [`Producer::write`](super::Producer::write).
@@ -115,10 +130,10 @@ impl Default for Input {
 	}
 }
 
-/// Audio codec settings shared by [`Encoder`] and [`Producer`](super::Producer).
+/// Audio codec config shared by [`Encoder`] and [`Producer`](super::Producer).
 #[derive(Clone, Debug)]
 #[non_exhaustive]
-pub struct Settings {
+pub struct Config {
 	/// Output codec. Defaults to [`Codec::Opus`].
 	pub codec: Codec,
 	/// Sample rate accepted by the codec.
@@ -136,8 +151,9 @@ pub struct Settings {
 	/// bps at the default 20 ms, rises for shorter frames, and is 2400 bps for
 	/// frames of 10 ms and longer.
 	pub bitrate: Option<moq_net::bandwidth::Rate>,
-	/// Enable Opus discontinuous transmission during silence.
-	pub dtx: bool,
+	/// What the audio carries, or `None` when unknown, which leaves Opus at
+	/// libopus's defaults.
+	pub kind: Option<Kind>,
 	/// Encoded frame duration. Opus accepts 2.5 / 5 / 10 / 20 / 40 / 60 ms.
 	/// PCM accepts any duration containing a whole number of samples. AAC frames
 	/// are 1024 samples, so it accepts the duration that rounds to that at
@@ -145,24 +161,24 @@ pub struct Settings {
 	/// fills in.
 	pub frame_duration: Duration,
 	/// Which encoder implementation to use.
-	pub kind: Kind,
+	pub backend: Backend,
 }
 
-impl Settings {
-	/// Build default Opus settings for `sample_rate` and `layout`.
+impl Config {
+	/// Build default Opus config for `sample_rate` and `layout`, in 20 ms packets.
 	pub fn new(sample_rate: u32, layout: Layout) -> Self {
 		Self {
 			codec: Codec::default(),
 			sample_rate,
 			layout,
 			bitrate: None,
-			dtx: false,
+			kind: None,
 			frame_duration: Duration::from_millis(20),
-			kind: Kind::Auto,
+			backend: Backend::Auto,
 		}
 	}
 
-	/// Derive concrete codec settings from source PCM.
+	/// Derive concrete codec config from source PCM.
 	pub fn from_input(codec: Codec, input: &Input) -> Self {
 		let sample_rate = match codec {
 			Codec::Opus => opus::pick_rate(input.sample_rate),
@@ -180,12 +196,11 @@ impl Settings {
 		}
 	}
 
-	/// Check the settings against the codec, returning its frame size.
+	/// Check the config against the codec, returning its frame size.
 	///
 	/// Codec rules live here rather than in a backend, so every backend of a
-	/// codec refuses the same settings.
+	/// codec refuses the same config.
 	fn frame_size(&self) -> Result<usize, Error> {
-		self.layout.validate()?;
 		let (rate, channels) = (self.sample_rate, self.layout.channels());
 
 		match self.codec {
@@ -199,12 +214,7 @@ impl Settings {
 			Codec::Pcm => {
 				if self.bitrate.is_some() {
 					return Err(Error::Unsupported(
-						"pcm bitrate is fixed; leave Settings::bitrate unset".into(),
-					));
-				}
-				if self.dtx {
-					return Err(Error::Unsupported(
-						"pcm does not support discontinuous transmission".into(),
+						"pcm bitrate is fixed; leave Config::bitrate unset".into(),
 					));
 				}
 				if rate == 0 {
@@ -216,11 +226,6 @@ impl Settings {
 				Ok(frame_size)
 			}
 			Codec::Aac => {
-				if self.dtx {
-					return Err(Error::Unsupported(
-						"aac does not support discontinuous transmission".into(),
-					));
-				}
 				aac_config(self)?;
 				let frames = (self.frame_duration.as_nanos() * u128::from(rate) + 500_000_000) / 1_000_000_000;
 				if frames != AAC_FRAME_SIZE as u128 {
@@ -236,7 +241,7 @@ impl Settings {
 	}
 }
 
-impl Default for Settings {
+impl Default for Config {
 	fn default() -> Self {
 		Self::new(48_000, Layout::Stereo)
 	}
@@ -251,14 +256,14 @@ fn aac_frame_duration(sample_rate: u32) -> Duration {
 	Duration::from_nanos((AAC_FRAME_SIZE as u64 * 1_000_000_000 + rate / 2) / rate)
 }
 
-/// The AudioSpecificConfig fields for AAC-LC at the settings' rate and layout.
+/// The AudioSpecificConfig fields for AAC-LC at the config's rate and layout.
 ///
 /// Only layouts with a channelConfiguration are accepted, since synthesizing
 /// one from a bare count would mislabel the rest: config 3 is 3.0 where the
 /// count's default layout is 2.1, and 6.1 has no config the encoder writes.
 /// 7.1 takes config 7, the one every decoder reads as eight channels.
-fn aac_config(settings: &Settings) -> Result<moq_mux::codec::aac::Config, Error> {
-	let layout = settings.layout;
+fn aac_config(config: &Config) -> Result<moq_mux::codec::aac::Config, Error> {
+	let layout = config.layout;
 	if !matches!(
 		layout,
 		Layout::Mono
@@ -274,31 +279,32 @@ fn aac_config(settings: &Settings) -> Result<moq_mux::codec::aac::Config, Error>
 		)));
 	}
 
-	let sample_rate = settings.sample_rate;
+	let sample_rate = config.sample_rate;
 	if !(1..=AAC_MAX_SAMPLE_RATE).contains(&sample_rate) {
 		return Err(Error::Unsupported(format!(
 			"aac sample rate must be between 1 and {AAC_MAX_SAMPLE_RATE} Hz (got {sample_rate})"
 		)));
 	}
 
-	Ok(moq_mux::codec::aac::Config {
-		profile: AAC_LC,
-		sample_rate,
-		channel_count: layout.channels(),
-	})
+	Ok(moq_mux::codec::aac::Config::new(AAC_LC, sample_rate, layout.channels()))
 }
 
 /// Audio encoder over codec-sized interleaved `f32` PCM.
 ///
 /// Build one with [`Encoder::new`], feed full PCM frames via
 /// [`encode`](Self::encode), then pass the trailing partial frame to
-/// [`finish`](Self::finish). Publish every packet either call returns and apply
-/// the terminal [`Finish::discard_padding`] when the container supports it.
+/// [`finish`](Self::finish). Publish every packet either call returns, in order,
+/// and apply the terminal [`Finish::discard_padding`] when the container
+/// supports it.
+///
+/// Every frame becomes exactly one packet, in order, though a codec that
+/// pipelines returns it from a later call, so the `n`th packet always starts
+/// `n` frames into the stream.
 pub struct Encoder {
-	backend: Box<dyn Backend>,
-	settings: Settings,
+	backend: Box<dyn backend::Backend>,
+	config: Config,
 	frame_size: usize,
-	/// The catalog description, synthesized from the settings at construction so
+	/// The catalog description, synthesized from the config at construction so
 	/// the rendition can be registered before the first packet exists.
 	description: Option<Bytes>,
 	/// Whether input has reached the codec, since a fresh encoder owes no drain.
@@ -329,31 +335,31 @@ impl Finish {
 }
 
 impl Encoder {
-	/// Open an encoder for `settings`, refusing a codec no backend on this host
+	/// Open an encoder for `config`, refusing a codec no backend on this host
 	/// encodes.
-	pub fn new(settings: &Settings) -> Result<Self, Error> {
-		let frame_size = settings.frame_size()?;
-		let backend = backend::open(settings)?;
+	pub fn new(config: &Config) -> Result<Self, Error> {
+		let frame_size = config.frame_size()?;
+		let backend = backend::open(config)?;
 
-		let description = match settings.codec {
+		let description = match config.codec {
 			Codec::Opus => {
 				// OpusHead carries the lookahead in the 48 kHz timebase.
 				let lookahead = backend.delay() as u64;
-				let pre_skip = u16::try_from((lookahead * 48_000) / u64::from(settings.sample_rate))
+				let pre_skip = u16::try_from((lookahead * 48_000) / u64::from(config.sample_rate))
 					.map_err(|_| Error::Unsupported(format!("Opus lookahead {lookahead} does not fit in OpusHead")))?;
-				let head = moq_mux::codec::opus::Config::new(settings.sample_rate, settings.layout.channels())
+				let head = moq_mux::codec::opus::Config::new(config.sample_rate, config.layout.channels())
 					.with_pre_skip(pre_skip)
 					.encode()
 					.map_err(moq_mux::Error::from)?;
 				Some(head)
 			}
-			Codec::Aac => Some(aac_config(settings)?.encode()),
+			Codec::Aac => Some(aac_config(config)?.encode().map_err(moq_mux::Error::from)?),
 			Codec::Pcm => None,
 		};
 
 		Ok(Self {
 			backend,
-			settings: settings.clone(),
+			config: config.clone(),
 			frame_size,
 			description,
 			started: false,
@@ -365,27 +371,27 @@ impl Encoder {
 		self.backend.name()
 	}
 
-	/// The encoder settings, including the latest accepted runtime bitrate.
-	pub fn settings(&self) -> &Settings {
-		&self.settings
+	/// The encoder config, including the latest accepted runtime bitrate.
+	pub fn config(&self) -> &Config {
+		&self.config
 	}
 
 	/// The codec this encoder emits. A [`Producer`](super::Producer) must be
 	/// built for the same codec to publish its packets.
 	pub fn codec(&self) -> Codec {
-		self.settings.codec
+		self.config.codec
 	}
 
 	/// Sample rate the codec actually runs at, which is
-	/// [`Settings::sample_rate`].
+	/// [`Config::sample_rate`].
 	pub fn codec_rate(&self) -> u32 {
-		self.settings.sample_rate
+		self.config.sample_rate
 	}
 
 	/// Channel count the codec actually runs at, which is
-	/// [`Settings::layout`]'s channel count.
+	/// [`Config::layout`]'s channel count.
 	pub fn codec_channels(&self) -> u32 {
-		self.settings.layout.channels()
+		self.config.layout.channels()
 	}
 
 	/// Number of samples per channel the codec consumes per call to
@@ -411,12 +417,13 @@ impl Encoder {
 		let previous = self.backend.bitrate();
 		self.backend.set_bitrate(bitrate.as_bps())?;
 		if bitrate.as_bps() != previous {
-			self.settings.bitrate = Some(bitrate);
+			self.config.bitrate = Some(bitrate);
 		}
 		Ok(())
 	}
 
-	/// Drop all codec history so a later epoch cannot emit audio from this one.
+	/// Drop all codec history, held packets included, so a later epoch cannot
+	/// emit audio from this one.
 	pub(super) fn reset(&mut self) {
 		self.backend.reset();
 		self.started = false;
@@ -435,18 +442,22 @@ impl Encoder {
 	/// AAC packet is stamped that much earlier and the priming lands before the
 	/// first input sample rather than delaying it.
 	pub(super) fn folded_delay(&self) -> usize {
-		match self.settings.codec {
+		match self.config.codec {
 			Codec::Aac => self.backend.delay(),
 			Codec::Opus | Codec::Pcm => 0,
 		}
 	}
 
-	/// Encode one frame of interleaved `f32` PCM at [`codec_rate`](Self::codec_rate).
+	/// Submit one frame of interleaved `f32` PCM at [`codec_rate`](Self::codec_rate),
+	/// whose packet [`receive`](Self::receive) returns.
+	///
+	/// A codec that pipelines holds the packet past later frames; libopus and
+	/// PCM ready it at once.
 	///
 	/// `pcm.len()` must equal `frame_size() * codec_channels()`. The
 	/// [`Producer`](super::Producer) handles format conversion and resampling
 	/// before calling this; for direct use, the caller does the same.
-	pub fn encode(&mut self, pcm: &[f32]) -> Result<Encoded, Error> {
+	pub fn encode(&mut self, pcm: &[f32]) -> Result<(), Error> {
 		let expected = self.frame_size * self.codec_channels() as usize;
 		if pcm.len() != expected {
 			return Err(Error::Misaligned {
@@ -454,16 +465,34 @@ impl Encoder {
 				expected: expected * std::mem::size_of::<f32>(),
 			});
 		}
-		let encoded = self.backend.encode(pcm)?;
+		self.backend.encode(pcm)?;
 		self.started = true;
-		Ok(encoded)
+		Ok(())
+	}
+
+	/// Pop the oldest ready packet, or `None` while the codec holds the rest.
+	///
+	/// Call until `None` after each [`encode`](Self::encode) or [`flush`](Self::flush).
+	pub fn receive(&mut self) -> Result<Option<Encoded>, Error> {
+		self.backend.receive()
+	}
+
+	/// Mark the end of input, so [`receive`](Self::receive) returns every packet
+	/// the codec still holds. Frames encoded afterwards start new input.
+	///
+	/// Pads nothing, so the codec's lookahead stays inside it: reach for this at a
+	/// boundary the packets have to respect, and for [`finish`](Self::finish) at
+	/// the end of the stream.
+	pub fn flush(&mut self) -> Result<(), Error> {
+		self.backend.flush()
 	}
 
 	/// Finish encoding, zero-padding `pcm` as the final partial frame and
 	/// returning every packet needed to drain codec lookahead.
 	///
 	/// `pcm` is interleaved at [`codec_rate`](Self::codec_rate), may be empty,
-	/// and must contain at most one frame. Silence added here only drains
+	/// and must contain at most one frame. The packets start with any not yet
+	/// [received](Self::receive) from earlier [`encode`](Self::encode) calls. Silence added here only drains
 	/// audio already supplied; [`Finish::discard_padding`] reports how much of
 	/// the decoded tail is artificial and must not count as source duration.
 	/// Consuming the encoder prevents encoding across the artificial terminal
@@ -488,7 +517,9 @@ impl Encoder {
 		}
 
 		let source_frames = pcm.len() / channels;
+		// Any packets not yet received from earlier calls come first.
 		let mut packets = Vec::new();
+		self.receive_into(&mut packets)?;
 		let padding = if pcm.is_empty() {
 			0
 		} else {
@@ -496,7 +527,8 @@ impl Encoder {
 			frame.extend_from_slice(pcm);
 			frame.resize(frame_samples, 0.0);
 			let padding = (frame_samples - pcm.len()) / channels;
-			packets.push(self.encode(&frame)?);
+			self.encode(&frame)?;
+			self.receive_into(&mut packets)?;
 			padding
 		};
 
@@ -510,12 +542,18 @@ impl Encoder {
 		let lookahead = self.backend.delay();
 		let drain = lookahead.saturating_sub(padding);
 		let silence = vec![0.0; frame_samples];
-		for _ in 0..drain.div_ceil(self.frame_size) {
-			packets.push(self.encode(&silence)?);
+		let silent_frames = drain.div_ceil(self.frame_size);
+		for _ in 0..silent_frames {
+			self.encode(&silence)?;
+			self.receive_into(&mut packets)?;
 		}
+		self.backend.flush()?;
+		self.receive_into(&mut packets)?;
 
-		let discard_padding = packets
-			.len()
+		// Counted in frames submitted here rather than packets returned, which
+		// include any not yet received from earlier calls.
+		let drained = usize::from(!pcm.is_empty()) + silent_frames;
+		let discard_padding = drained
 			.saturating_mul(self.frame_size)
 			.saturating_sub(lookahead)
 			.saturating_sub(source_frames);
@@ -526,28 +564,61 @@ impl Encoder {
 		})
 	}
 
+	/// Append every packet ready now, oldest first.
+	fn receive_into(&mut self, packets: &mut Vec<Encoded>) -> Result<(), Error> {
+		while let Some(packet) = self.receive()? {
+			packets.push(packet);
+		}
+		Ok(())
+	}
+
+	/// Submit `pcm` and take every packet it readied.
+	#[cfg(test)]
+	pub(crate) fn encode_all(&mut self, pcm: &[f32]) -> Result<Vec<Encoded>, Error> {
+		self.encode(pcm)?;
+		let mut packets = Vec::new();
+		self.receive_into(&mut packets)?;
+		Ok(packets)
+	}
+
+	/// Flush and take every packet the codec held.
+	#[cfg(test)]
+	pub(crate) fn flush_all(&mut self) -> Result<Vec<Encoded>, Error> {
+		self.flush()?;
+		let mut packets = Vec::new();
+		self.receive_into(&mut packets)?;
+		Ok(packets)
+	}
+
 	/// hang catalog entry describing this encoder's output stream.
 	pub fn catalog(&self) -> hang::catalog::AudioConfig {
 		let (rate, channels) = (self.codec_rate(), self.codec_channels());
-		let (codec, bitrate): (hang::catalog::AudioCodec, _) = match self.settings.codec {
-			Codec::Opus => (
-				hang::catalog::AudioCodec::Opus,
-				self.settings.bitrate.map(moq_net::bandwidth::Rate::as_bps),
-			),
-			Codec::Pcm => (
-				hang::catalog::AudioCodec::Pcm,
-				Some(pcm::bitrate(rate, channels).expect("pcm encoder bitrate validated at construction")),
-			),
-			Codec::Aac => (
-				hang::catalog::AAC { profile: AAC_LC }.into(),
-				self.settings.bitrate.map(moq_net::bandwidth::Rate::as_bps),
-			),
+		let codec: hang::catalog::AudioCodec = match self.config.codec {
+			Codec::Opus => hang::catalog::AudioCodec::Opus,
+			Codec::Pcm => hang::catalog::AudioCodec::Pcm,
+			Codec::Aac => hang::catalog::AAC { profile: AAC_LC }.into(),
 		};
 
 		let mut config = hang::catalog::AudioConfig::new(codec, rate, channels);
-		config.bitrate = bitrate;
+		// The target the encoder opened at, even one it chose itself, so the catalog never waits on
+		// measuring it.
+		config.bitrate = match self.config.codec {
+			Codec::Pcm => Some(pcm::bitrate(rate, channels).expect("pcm encoder bitrate validated at construction")),
+			Codec::Opus | Codec::Aac => Some(self.bitrate().as_bps()).filter(|bps| *bps > 0),
+		};
 		config.description = self.description.clone();
 		config.container = hang::catalog::Container::Legacy;
+		// An Opus or PCM packet goes out as soon as its frame's last sample is in, stamped at its
+		// first, so it trails by its own duration and nothing else; the player adds that frame, and
+		// the catalog `delay` is a known zero. AAC folds its priming into the timestamps and a platform
+		// encoder may hold frames, so it is measured.
+		config.delay = match self.config.codec {
+			Codec::Opus | Codec::Pcm => Some(std::time::Duration::ZERO),
+			Codec::Aac => None,
+		};
+		if matches!(self.config.codec, Codec::Opus) {
+			config.warmup = Some(moq_mux::codec::opus::WARMUP);
+		}
 		config
 	}
 }
@@ -578,9 +649,9 @@ mod tests {
 
 	#[test]
 	fn opus_encode_then_decode_keeps_signal_close() {
-		let mut enc = Encoder::new(&Settings {
+		let mut enc = Encoder::new(&Config {
 			bitrate: Some(moq_net::bandwidth::Rate::from_bps(96_000)),
-			..Settings::default()
+			..Config::default()
 		})
 		.unwrap();
 
@@ -589,12 +660,12 @@ mod tests {
 
 		let frame = sine(440.0, 48_000, 2, enc.frame_size());
 		for _ in 0..5 {
-			let pkt = enc.encode(&frame).unwrap();
-			let _ = dec.decode(&pkt.payload).unwrap();
+			let pkt = crate::single(enc.encode_all(&frame).unwrap());
+			let _ = crate::single(dec.decode_all(&pkt.payload).unwrap());
 		}
 
-		let pkt = enc.encode(&frame).unwrap();
-		let decoded = dec.decode(&pkt.payload).unwrap();
+		let pkt = crate::single(enc.encode_all(&frame).unwrap());
+		let decoded = crate::single(dec.decode_all(&pkt.payload).unwrap());
 		assert_eq!(decoded.samples.len(), frame.len());
 
 		let energy_in: f32 = frame.iter().map(|s| s * s).sum();
@@ -608,24 +679,43 @@ mod tests {
 
 	#[test]
 	fn opus_rejects_unsupported_frame_duration() {
-		let err = Encoder::new(&Settings {
+		let err = Encoder::new(&Config {
 			frame_duration: Duration::from_millis(15),
-			..Settings::default()
+			..Config::default()
 		});
 		assert!(matches!(err, Err(Error::Unsupported(_))));
 	}
 
+	/// The frame duration has to reach the codec as its packet duration, read
+	/// back off the packet's TOC rather than our own config.
+	#[test]
+	fn frame_duration_reaches_the_packet() {
+		for (millis, samples) in [(10, 480), (20, 960)] {
+			let config = Config {
+				layout: Layout::Mono,
+				frame_duration: Duration::from_millis(millis),
+				..Config::default()
+			};
+			let mut enc = Encoder::new(&config).unwrap();
+			assert_eq!(enc.frame_size(), samples);
+
+			let packet = crate::single(enc.encode_all(&vec![0.0f32; samples]).unwrap());
+			let coded = kodecs_opus::packet::samples_per_frame(&packet.payload, 48_000);
+			assert_eq!(coded, Some(samples), "{millis} ms packet");
+		}
+	}
+
 	#[test]
 	fn opus_rejects_misaligned_input() {
-		let mut enc = Encoder::new(&Settings::default()).unwrap();
+		let mut enc = Encoder::new(&Config::default()).unwrap();
 		assert!(matches!(enc.encode(&[0.0f32; 100]), Err(Error::Misaligned { .. })));
 	}
 
 	#[test]
 	fn opus_catalog_includes_opushead() {
-		let enc = Encoder::new(&Settings {
+		let enc = Encoder::new(&Config {
 			bitrate: Some(moq_net::bandwidth::Rate::from_bps(64_000)),
-			..Settings::default()
+			..Config::default()
 		})
 		.unwrap();
 		let cfg = enc.catalog();
@@ -636,27 +726,34 @@ mod tests {
 		assert_eq!(desc.len(), 19);
 		let head = moq_mux::codec::opus::Config::parse(&mut desc.as_ref()).unwrap();
 		assert_eq!(head.pre_skip, 312);
+		assert_eq!(cfg.warmup, Some(Duration::from_millis(80)));
 	}
 
 	#[test]
 	fn opus_decoder_trims_encoder_lookahead_once() {
-		let mut enc = Encoder::new(&Settings::default()).unwrap();
+		let mut enc = Encoder::new(&Config::default()).unwrap();
 		let mut dec = Decoder::new(&enc.catalog(), &DecodeConfig::default()).unwrap();
 		let frame = vec![0.0; enc.frame_size() * enc.codec_channels() as usize];
 
-		let first = dec.decode(&enc.encode(&frame).unwrap().payload).unwrap();
+		let first = crate::single(
+			dec.decode_all(&crate::single(enc.encode_all(&frame).unwrap()).payload)
+				.unwrap(),
+		);
 		assert_eq!(
 			first.samples.len(),
 			(enc.frame_size() - enc.backend.delay()) * enc.codec_channels() as usize
 		);
 
-		let second = dec.decode(&enc.encode(&frame).unwrap().payload).unwrap();
+		let second = crate::single(
+			dec.decode_all(&crate::single(enc.encode_all(&frame).unwrap()).payload)
+				.unwrap(),
+		);
 		assert_eq!(second.samples.len(), frame.len());
 	}
 
 	#[test]
 	fn opus_finish_accounts_for_partial_frame_padding() {
-		let enc = Encoder::new(&Settings::new(48_000, Layout::Mono)).unwrap();
+		let enc = Encoder::new(&Config::new(48_000, Layout::Mono)).unwrap();
 
 		// The 360 frames of terminal padding exceed the 312-frame lookahead,
 		// so the partial packet itself completes the drain.
@@ -667,13 +764,13 @@ mod tests {
 
 	#[test]
 	fn opus_finish_drains_lookahead_across_multiple_short_packets() {
-		let mut enc = Encoder::new(&Settings {
+		let mut enc = Encoder::new(&Config {
 			frame_duration: Duration::from_micros(2_500),
-			..Settings::new(48_000, Layout::Mono)
+			..Config::new(48_000, Layout::Mono)
 		})
 		.unwrap();
 		let frame = vec![0.0; enc.frame_size()];
-		enc.encode(&frame).unwrap();
+		crate::single(enc.encode_all(&frame).unwrap());
 
 		// Three 120-frame packets are required to push out 312 frames.
 		let packets = enc.finish(&[]).unwrap();
@@ -683,16 +780,16 @@ mod tests {
 
 	#[test]
 	fn reset_drops_pending_opus_lookahead() {
-		let mut enc = Encoder::new(&Settings::new(48_000, Layout::Mono)).unwrap();
+		let mut enc = Encoder::new(&Config::new(48_000, Layout::Mono)).unwrap();
 		let mut old = vec![0.0; enc.frame_size()];
 		old[enc.frame_size() - 1] = 1.0;
-		enc.encode(&old).unwrap();
+		crate::single(enc.encode_all(&old).unwrap());
 
 		enc.reset();
 		let next = vec![0.0; enc.frame_size()];
-		let actual = enc.encode(&next).unwrap();
+		let actual = crate::single(enc.encode_all(&next).unwrap());
 		let mut decoder = Decoder::new(&enc.catalog(), &DecodeConfig::default()).unwrap();
-		let decoded = decoder.decode(&actual.payload).unwrap();
+		let decoded = crate::single(decoder.decode_all(&actual.payload).unwrap());
 		let peak = decoded
 			.samples
 			.iter()
@@ -707,20 +804,20 @@ mod tests {
 
 	#[test]
 	fn opus_runtime_bitrate_updates_encoder_state() {
-		let mut enc = Encoder::new(&Settings {
+		let mut enc = Encoder::new(&Config {
 			bitrate: Some(moq_net::bandwidth::Rate::from_bps(64_000)),
-			..Settings::default()
+			..Config::default()
 		})
 		.unwrap();
 
 		enc.set_bitrate(moq_net::bandwidth::Rate::from_bps(32_000)).unwrap();
 		assert_eq!(enc.bitrate(), moq_net::bandwidth::Rate::from_bps(32_000));
-		assert_eq!(enc.settings().bitrate, Some(moq_net::bandwidth::Rate::from_bps(32_000)));
+		assert_eq!(enc.config().bitrate, Some(moq_net::bandwidth::Rate::from_bps(32_000)));
 	}
 
 	#[test]
 	fn opus_runtime_bitrate_rejects_values_libopus_would_clamp() {
-		let mut enc = Encoder::new(&Settings::default()).unwrap();
+		let mut enc = Encoder::new(&Config::default()).unwrap();
 		let original = enc.bitrate();
 		assert!(enc.set_bitrate(moq_net::bandwidth::Rate::from_bps(1)).is_err());
 		assert!(enc.set_bitrate(moq_net::bandwidth::Rate::from_bps(600_001)).is_err());
@@ -728,22 +825,8 @@ mod tests {
 	}
 
 	#[test]
-	fn codec_roundtrips_as_str() {
-		assert_eq!(Codec::Opus.as_str(), "opus");
-		assert_eq!(Codec::Opus.to_string(), "opus");
-		assert_eq!("opus".parse::<Codec>().unwrap(), Codec::Opus);
-		assert_eq!(Codec::Pcm.as_str(), "pcm");
-		assert_eq!(Codec::Pcm.to_string(), "pcm");
-		assert_eq!("pcm".parse::<Codec>().unwrap(), Codec::Pcm);
-		assert_eq!(Codec::Aac.as_str(), "aac");
-		assert_eq!(Codec::Aac.to_string(), "aac");
-		assert_eq!("aac".parse::<Codec>().unwrap(), Codec::Aac);
-		assert!("mp3".parse::<Codec>().is_err());
-	}
-
-	#[test]
 	fn settings_fix_the_codec_rate() {
-		let enc = Encoder::new(&Settings::new(24_000, Layout::Mono)).unwrap();
+		let enc = Encoder::new(&Config::new(24_000, Layout::Mono)).unwrap();
 		assert_eq!(enc.codec_rate(), 24_000);
 		let catalog = enc.catalog();
 		assert_eq!(catalog.sample_rate, 24_000);
@@ -753,16 +836,16 @@ mod tests {
 
 	#[test]
 	fn pcm_roundtrip_is_lossless() {
-		let mut enc = Encoder::new(&Settings {
+		let mut enc = Encoder::new(&Config {
 			codec: Codec::Pcm,
-			..Settings::default()
+			..Config::default()
 		})
 		.unwrap();
 		let mut dec = Decoder::new(&enc.catalog(), &DecodeConfig::default()).unwrap();
 		let input = sine(440.0, enc.codec_rate(), enc.codec_channels(), enc.frame_size());
 
-		let packet = enc.encode(&input).unwrap();
-		let output = dec.decode(&packet.payload).unwrap();
+		let packet = crate::single(enc.encode_all(&input).unwrap());
+		let output = crate::single(dec.decode_all(&packet.payload).unwrap());
 
 		assert_eq!(output.samples, input);
 	}
@@ -772,31 +855,38 @@ mod tests {
 	#[test]
 	fn pcm_refuses_layouts_its_count_cannot_name() {
 		for layout in [Layout::ThreePointZero, Layout::FourPointZero] {
-			let err = Encoder::new(&Settings {
+			let err = Encoder::new(&Config {
 				codec: Codec::Pcm,
-				..Settings::new(48_000, layout)
+				..Config::new(48_000, layout)
 			});
 			assert!(matches!(err, Err(Error::Unsupported(_))), "{layout:?}");
 		}
 
-		for layout in [Layout::TwoPointOne, Layout::Quad, Layout::Discrete(3)] {
-			let mut enc = Encoder::new(&Settings {
+		for layout in [
+			Layout::TwoPointOne,
+			Layout::Quad,
+			Layout::Discrete(3.try_into().unwrap()),
+		] {
+			let mut enc = Encoder::new(&Config {
 				codec: Codec::Pcm,
-				..Settings::new(48_000, layout)
+				..Config::new(48_000, layout)
 			})
 			.unwrap();
 			let mut dec = Decoder::new(&enc.catalog(), &DecodeConfig::default()).unwrap();
 			let input = sine(440.0, enc.codec_rate(), enc.codec_channels(), enc.frame_size());
-			let output = dec.decode(&enc.encode(&input).unwrap().payload).unwrap();
+			let output = crate::single(
+				dec.decode_all(&crate::single(enc.encode_all(&input).unwrap()).payload)
+					.unwrap(),
+			);
 			assert_eq!(output.samples, input, "{layout:?}");
 		}
 	}
 
 	#[test]
 	fn pcm_catalog_declares_fixed_bitrate() {
-		let enc = Encoder::new(&Settings {
+		let enc = Encoder::new(&Config {
 			codec: Codec::Pcm,
-			..Settings::default()
+			..Config::default()
 		})
 		.unwrap();
 		let catalog = enc.catalog();
@@ -808,9 +898,9 @@ mod tests {
 
 	#[test]
 	fn pcm_rejects_runtime_bitrate_change() {
-		let mut enc = Encoder::new(&Settings {
+		let mut enc = Encoder::new(&Config {
 			codec: Codec::Pcm,
-			..Settings::default()
+			..Config::default()
 		})
 		.unwrap();
 		let bitrate = enc.bitrate();
@@ -821,47 +911,41 @@ mod tests {
 
 	#[test]
 	fn pcm_rejects_fractional_sample_frame_duration() {
-		let err = Encoder::new(&Settings {
+		let err = Encoder::new(&Config {
 			codec: Codec::Pcm,
 			frame_duration: Duration::from_micros(2_500),
-			..Settings::new(44_100, Layout::Stereo)
+			..Config::new(44_100, Layout::Stereo)
 		});
 		assert!(matches!(err, Err(Error::Unsupported(_))));
 	}
 
 	#[test]
 	fn pcm_rejects_bitrate_overflow() {
-		let err = Encoder::new(&Settings {
+		let err = Encoder::new(&Config {
 			codec: Codec::Pcm,
 			frame_duration: Duration::from_secs(1),
-			..Settings::new(u32::MAX, Layout::Discrete(u32::MAX))
+			..Config::new(u32::MAX, Layout::Discrete(std::num::NonZeroU32::MAX))
 		});
 		assert!(matches!(err, Err(Error::Unsupported(_))));
-	}
-
-	#[test]
-	fn pcm_rejects_opus_only_settings() {
-		let settings = Settings {
-			codec: Codec::Pcm,
-			dtx: true,
-			..Settings::default()
-		};
-		assert!(matches!(Encoder::new(&settings), Err(Error::Unsupported(_))));
 	}
 
 	/// The catalog carries only a count, so a discrete layout comes back as the
 	/// count's default one, with the samples untouched.
 	#[test]
 	fn pcm_passes_discrete_multichannel_samples_through() {
-		let settings = Settings {
+		let config = Config {
 			codec: Codec::Pcm,
-			..Settings::new(48_000, Layout::Discrete(3))
+			..Config::new(48_000, Layout::Discrete(3.try_into().unwrap()))
 		};
-		let mut encoder = Encoder::new(&settings).unwrap();
+		let mut encoder = Encoder::new(&config).unwrap();
 		let catalog = encoder.catalog();
 		let mut decoder = Decoder::new(&catalog, &DecodeConfig::default()).unwrap();
 		let input = [0.1, 0.2, 0.3].repeat(encoder.frame_size());
-		let output = decoder.decode(&encoder.encode(&input).unwrap().payload).unwrap();
+		let output = crate::single(
+			decoder
+				.decode_all(&crate::single(encoder.encode_all(&input).unwrap()).payload)
+				.unwrap(),
+		);
 
 		assert_eq!(decoder.layout(), Layout::TwoPointOne);
 		assert_eq!(output.samples, input);
@@ -869,18 +953,18 @@ mod tests {
 
 	#[test]
 	fn opus_refuses_discrete_layout() {
-		let settings = Settings::new(48_000, Layout::Discrete(2));
-		assert!(matches!(Encoder::new(&settings), Err(Error::Unsupported(_))));
+		let config = Config::new(48_000, Layout::Discrete(2.try_into().unwrap()));
+		assert!(matches!(Encoder::new(&config), Err(Error::Unsupported(_))));
 	}
 
-	fn aac(layout: Layout) -> Settings {
-		Settings::from_input(Codec::Aac, &Input::new(48_000, layout))
+	fn aac(layout: Layout) -> Config {
+		Config::from_input(Codec::Aac, &Input::new(48_000, layout))
 	}
 
-	/// Open `settings` on the test stub, since this host has no AAC encoder.
-	fn stub(settings: &Settings) -> Result<Encoder, Error> {
+	/// Open `config` on the test stub, since this host has no AAC encoder.
+	fn stub(config: &Config) -> Result<Encoder, Error> {
 		let _stub = backend::stub::install();
-		Encoder::new(settings)
+		Encoder::new(config)
 	}
 
 	/// Without the stub, the public constructor sees the real tiers and refuses.
@@ -892,7 +976,7 @@ mod tests {
 		assert!(matches!(err, Error::Unsupported(_)), "{err}");
 	}
 
-	/// The ASC is synthesized from the settings, so it exists before any packet.
+	/// The ASC is synthesized from the config, so it exists before any packet.
 	#[test]
 	fn aac_catalog_carries_the_synthesized_asc() {
 		let enc = stub(&aac(Layout::Stereo)).unwrap();
@@ -930,9 +1014,14 @@ mod tests {
 			Layout::TwoPointOne,
 			Layout::Quad,
 			Layout::SixPointOne,
-			Layout::Discrete(2),
+			Layout::Discrete(2.try_into().unwrap()),
 		] {
-			assert!(matches!(stub(&aac(layout)), Err(Error::Unsupported(_))), "{layout:?}");
+			let result = stub(&aac(layout));
+			let detail = result.as_ref().err().map(ToString::to_string);
+			assert!(
+				matches!(result, Err(Error::Unsupported(msg)) if msg.contains("no channelConfiguration")),
+				"{layout:?}: {detail:?}"
+			);
 		}
 	}
 
@@ -940,33 +1029,24 @@ mod tests {
 	#[test]
 	fn aac_frame_duration_is_the_codecs() {
 		assert_eq!(aac(Layout::Stereo).frame_duration, Duration::from_nanos(21_333_333));
-		let settings = Settings {
+		let config = Config {
 			frame_duration: Duration::from_micros(21_333),
 			..aac(Layout::Stereo)
 		};
-		assert_eq!(stub(&settings).unwrap().frame_size(), 1024);
+		assert_eq!(stub(&config).unwrap().frame_size(), 1024);
 
-		let settings = Settings {
+		let config = Config {
 			frame_duration: Duration::from_millis(20),
 			..aac(Layout::Stereo)
 		};
-		let err = stub(&settings).err().expect("20 ms is 960 samples");
+		let err = stub(&config).err().expect("20 ms is 960 samples");
 		assert!(err.to_string().contains("1024"), "{err}");
-	}
-
-	#[test]
-	fn aac_refuses_dtx() {
-		let settings = Settings {
-			dtx: true,
-			..aac(Layout::Stereo)
-		};
-		assert!(matches!(stub(&settings), Err(Error::Unsupported(_))));
 	}
 
 	/// A backend that can't retune keeps its opening rate.
 	#[test]
 	fn fixed_rate_backend_keeps_its_opening_rate() {
-		let mut enc = stub(&Settings {
+		let mut enc = stub(&Config {
 			bitrate: Some(moq_net::bandwidth::Rate::from_bps(96_000)),
 			..aac(Layout::Stereo)
 		})
@@ -975,26 +1055,89 @@ mod tests {
 		let err = enc.set_bitrate(moq_net::bandwidth::Rate::from_bps(64_000));
 		assert!(matches!(err, Err(Error::Unsupported(_))));
 		assert_eq!(enc.bitrate(), moq_net::bandwidth::Rate::from_bps(96_000));
-		assert_eq!(enc.settings().bitrate, Some(moq_net::bandwidth::Rate::from_bps(96_000)));
+		assert_eq!(enc.config().bitrate, Some(moq_net::bandwidth::Rate::from_bps(96_000)));
 		assert_eq!(enc.catalog().bitrate, Some(96_000));
 	}
 
-	/// The drain pushes the encoder delay out through whole silent frames.
+	/// An encoder left to pick its own rate still declares it, so the catalog never measures it.
+	#[test]
+	fn a_default_rate_is_declared() {
+		let enc = stub(&aac(Layout::Stereo)).unwrap();
+		assert_eq!(enc.config().bitrate, None);
+		assert_eq!(enc.catalog().bitrate, Some(128_000));
+	}
+
+	/// A codec whose packets trail by their own duration alone states a zero delay; AAC, whose
+	/// encoder may hold frames, leaves it to measurement.
+	#[test]
+	fn delay_is_stated_where_the_codec_fixes_it() {
+		assert_eq!(stub(&aac(Layout::Stereo)).unwrap().catalog().delay, None);
+		for codec in [Codec::Opus, Codec::Pcm] {
+			let enc = Encoder::new(&Config::from_input(codec, &Input::new(48_000, Layout::Stereo))).unwrap();
+			assert_eq!(enc.catalog().delay, Some(std::time::Duration::ZERO), "{codec:?}");
+		}
+	}
+
+	/// The drain pushes the encoder delay out through whole silent frames, after
+	/// the packet the codec was still holding.
 	#[test]
 	fn aac_finish_drains_the_encoder_delay() {
 		let mut enc = stub(&aac(Layout::Mono)).unwrap();
 		assert_eq!(enc.folded_delay(), backend::stub::DELAY);
-		enc.encode(&[0.0; 1024]).unwrap();
+		assert!(
+			enc.encode_all(&[0.0; 1024]).unwrap().is_empty(),
+			"the stub holds its first frame"
+		);
 
 		// 2112 frames of delay take three 1024-frame packets.
 		let finish = enc.finish(&[]).unwrap();
-		assert_eq!(finish.packets().len(), 3);
+		assert_eq!(indices(finish.packets()), [0, 1, 2, 3]);
 		assert_eq!(finish.discard_padding(), 3 * 1024 - backend::stub::DELAY);
 	}
 
-	/// Opus signals its lookahead as pre-skip, so the producer folds none of it.
+	/// The stub's frame index in each packet.
+	fn indices(packets: &[Encoded]) -> Vec<u64> {
+		packets
+			.iter()
+			.map(|packet| u64::from_be_bytes(packet.payload[..].try_into().unwrap()))
+			.collect()
+	}
+
+	/// A codec that holds frames returns none, then several, and `flush` hands
+	/// back the rest without padding anything, leaving the encoder usable.
 	#[test]
-	fn opus_folds_no_delay() {
-		assert_eq!(Encoder::new(&Settings::default()).unwrap().folded_delay(), 0);
+	fn held_packets_come_back_in_order() {
+		let mut enc = stub(&aac(Layout::Mono)).unwrap();
+		let frame = [0.0; 1024];
+		assert!(enc.encode_all(&frame).unwrap().is_empty());
+		assert_eq!(indices(&enc.encode_all(&frame).unwrap()), [0, 1]);
+		assert!(enc.encode_all(&frame).unwrap().is_empty());
+		assert_eq!(indices(&enc.flush_all().unwrap()), [2]);
+		assert!(enc.flush_all().unwrap().is_empty());
+
+		assert!(enc.encode_all(&frame).unwrap().is_empty());
+		assert_eq!(indices(&enc.encode_all(&frame).unwrap()), [3, 4]);
+	}
+
+	/// A held packet belongs to the epoch that submitted it, so a reset drops it.
+	#[test]
+	fn reset_drops_held_packets() {
+		let mut enc = stub(&aac(Layout::Mono)).unwrap();
+		assert!(enc.encode_all(&[0.0; 1024]).unwrap().is_empty());
+		enc.reset();
+		assert!(enc.flush_all().unwrap().is_empty());
+	}
+
+	/// The padding counts the frames the drain submitted, not the held packets it
+	/// also returns, so a partial tail's padding is the same however much was held.
+	#[test]
+	fn finish_padding_ignores_held_packets() {
+		let mut enc = stub(&aac(Layout::Mono)).unwrap();
+		assert!(enc.encode_all(&[0.0; 1024]).unwrap().is_empty());
+
+		// 100 source frames pad 924; the remaining 1188 frames of delay take two more.
+		let finish = enc.finish(&[0.0; 100]).unwrap();
+		assert_eq!(indices(finish.packets()), [0, 1, 2, 3]);
+		assert_eq!(finish.discard_padding(), 3 * 1024 - backend::stub::DELAY - 100);
 	}
 }

@@ -1,6 +1,6 @@
 import type { Effect } from "@moq/signals";
-import type MoqWatch from "../../element";
-import { icon, mute, volumeHigh, volumeLow, volumeMedium } from "../icons";
+import type MoqWatch from "../../element.ts";
+import { icon, mute, volumeHigh, volumeLow, volumeMedium } from "../icons.ts";
 
 function volumeIcon(volumePct: number, muted: boolean): string {
 	if (muted || volumePct === 0) return mute;
@@ -28,8 +28,8 @@ export function volumeSlider(parent: Effect, watch: MoqWatch): HTMLElement {
 	wrapper.append(button, slider);
 
 	parent.run((effect) => {
-		const volume = effect.get(watch.controls.volume);
-		const muted = effect.get(watch.controls.muted);
+		const volume = effect.get(watch.controls.audio.volume);
+		const muted = effect.get(watch.controls.audio.muted);
 		const pct = Math.round(volume * 100);
 		const shown = muted ? 0 : pct;
 		slider.value = shown.toString();
@@ -42,13 +42,14 @@ export function volumeSlider(parent: Effect, watch: MoqWatch): HTMLElement {
 
 	parent.event(slider, "input", () => {
 		const value = Number.parseFloat(slider.value) / 100;
-		watch.controls.volume.set(value);
+		// The setters, unlike the controls, also correct a refused attribute.
+		watch.volume = value;
 		// Any non-zero adjustment implies an intent to hear audio.
-		if (value > 0) watch.controls.muted.set(false);
+		if (value > 0) watch.muted = false;
 	});
 
 	parent.event(button, "click", () => {
-		watch.controls.muted.update((m) => !m);
+		watch.muted = !watch.muted;
 	});
 
 	return wrapper;

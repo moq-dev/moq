@@ -1,0 +1,901 @@
+#!/usr/bin/env python3
+"""Exercise pre-setup selection with real diffs and no development toolchain."""
+
+import contextlib
+import json
+import os
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+import parallel_tests
+from test_env import dispatch_env
+
+ROOT = Path(__file__).resolve().parent.parent
+JQ = shutil.which("jq")
+
+
+class QueryTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.repo = self.root / "repo"
+        (self.repo / "sh").mkdir(parents=True)
+        for script in ("dispatch.sh", "changed.sh", "local.sh", "quest.sh"):
+            shutil.copy(ROOT / "sh" / script, self.repo / "sh" / script)
+        # The stubs belong in the base so they do not widen every test's diff.
+        for script in (
+            "kvm.sh",
+            "markdown.sh",
+            "shell.sh",
+            "large-files.sh",
+            "migrate.sh",
+            "opus-license.sh",
+            "text.sh",
+        ):
+            path = self.repo / "sh" / script
+            path.write_text("#!/bin/sh\nexit 0\n")
+            path.chmod(0o755)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        for command in (
+            "bash",
+            "git",
+            "sort",
+            "mktemp",
+            "rm",
+            "grep",
+            "cat",
+            "sed",
+            "tr",
+            "xargs",
+            "sleep",
+            "awk",
+            "env",
+            "mkdir",
+            "mv",
+            "realpath",
+            "ps",
+            "tail",
+        ):
+            (self.bin / command).symlink_to(shutil.which(command))
+        self.env = dispatch_env(
+            LOCAL_SUPERVISED="1",
+            PATH=str(self.bin),
+            GIT_CONFIG_NOSYSTEM="1",
+            GIT_CONFIG_GLOBAL=os.devnull,
+            BASH_ENV=os.devnull,
+            CI_STRICT="1",
+        )
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "test")
+        self.git("config", "user.email", "test@example.com")
+        self.git("config", "commit.gpgsign", "false")
+        self.git("add", ".")
+        self.git("commit", "-qm", "base")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.git("update-ref", "refs/remotes/origin/release", "HEAD")
+
+    def git(self, *args):
+        return subprocess.run(
+            ["git", *args], cwd=self.repo, env=self.env, text=True, capture_output=True, check=True
+        ).stdout.strip()
+
+    def change(self, path):
+        file = self.repo / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(file.read_text() + "\n" if file.exists() else "changed\n")
+
+    def run_query(self, job="ci", base="origin/main"):
+        return subprocess.run(
+            ["bash", "sh/dispatch.sh", job if job == "ci" else f"ci-{job}", base, "--query"],
+            cwd=self.repo,
+            env=self.env,
+            text=True,
+            capture_output=True,
+        )
+
+    def expect(self, needed, job="ci", base="origin/main", rust=None):
+        result = self.run_query(job, base)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = dict(line.split("=") for line in result.stdout.splitlines())
+        self.assertEqual(set(output), {"needed", "rust"})
+        self.assertEqual(output["needed"], str(needed).lower())
+        if rust is not None:
+            self.assertEqual(output["rust"], str(rust).lower())
+        self.assertNotIn("missing", result.stderr)
+        self.assertNotIn("skipping", result.stderr)
+
+    def test_quest_only_has_no_tests_but_keeps_repository_lints(self):
+        self.change("quest/m1/example.md")
+        self.expect(True, rust=False)
+
+    def test_quest_check_uses_the_checkout_pin(self):
+        self.change("quest/m1/example.md")
+        calls = self.run_ci()
+        self.assertIn("pinned quest check", calls)
+
+    def test_biome_checks_files_outside_the_js_impact_map(self):
+        for path in ("cpp/obs/buildspec.json", "sh/gh/setup.test.ts"):
+            with self.subTest(path=path):
+                self.change(path)
+                calls = self.run_ci()
+                self.assertIn("biome", calls)
+                self.assertFalse(any(call.startswith("js check-changed ") for call in calls), calls)
+                (self.repo / path).unlink()
+
+    def test_rust_cache_follows_modules_that_compile_rust(self):
+        for path, rust in (
+            ("rs/moq-net/src/lib.rs", True),
+            ("py/moq-rs/example.py", True),
+            ("js/net/src/index.ts", False),
+            ("kt/example.kt", True),
+            ("infra/moq-sh/install.sh", False),
+            (".github/workflows/queue.yml", False),
+        ):
+            with self.subTest(path=path):
+                self.change(path)
+                self.expect(True, rust=rust)
+                (self.repo / path).unlink()
+        self.expect(True, base="--all", rust=True)
+
+    def test_cargo_configuration_selects_rust(self):
+        for path in (".cargo/config.toml", ".cargo/config"):
+            with self.subTest(path=path):
+                self.change(path)
+                self.expect(True, rust=True)
+                calls = self.run_ci()
+                self.assertTrue(any(call.startswith("rs lint-changed ") for call in calls), calls)
+                self.assertTrue(any(call.startswith("rs test-changed ") for call in calls), calls)
+                (self.repo / path).unlink()
+
+    def test_generator_pin_checks_the_bindings_it_renders(self):
+        self.change("rs/uniffi-bindgen/Cargo.toml")
+        calls = self.run_ci()
+        for module in ("py", "kt", "swift"):
+            self.assertIn(f"{module} check", calls)
+        self.assertNotIn("go check", calls)
+
+    def test_selected_tests_do_not_depend_on_installed_tools(self):
+        for path in (
+            "js/net/src/index.ts",
+            "rs/moq-net/src/lib.rs",
+            "py/moq-rs/example.py",
+            "doc/concept/example.md",
+            "test/example.ts",
+        ):
+            with self.subTest(path=path):
+                self.change(path)
+                self.expect(True)
+                (self.repo / path).unlink()
+
+    def test_orchestration_and_all_select_work(self):
+        self.expect(True, base="--all", rust=True)
+        self.change("justfile")
+        self.expect(True, rust=True)
+        (self.repo / "justfile").unlink()
+        self.change("sh/kvm.sh")
+        self.expect(True, rust=True)
+
+    def test_working_tree_changes_and_deletions_count(self):
+        self.change("rs/moq-net/src/lib.rs")
+        self.git("add", ".")
+        self.git("commit", "-qm", "source")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        (self.repo / "rs/moq-net/src/lib.rs").unlink()
+        self.expect(True)
+
+    def test_release_pr_base_and_merge_group_base(self):
+        self.env["GITHUB_BASE_REF"] = "release"
+        self.expect(True, base="", rust=False)
+        # The entry queued ahead changes Rust and has not merged; this one changes a quest.
+        self.change("rs/moq-net/src/lib.rs")
+        self.git("add", ".")
+        self.git("commit", "-qm", "queued source")
+        self.change("quest/m1/example.md")
+        # Check's merge group base: a passing head can merge the entry ahead, so it selects that too.
+        self.expect(True, base="origin/main", rust=True)
+        self.expect(True, base="origin/release")
+
+    def test_invalid_base_fails_instead_of_reporting_no_work(self):
+        result = self.run_query(base="missing")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("needed=", result.stdout)
+        self.assertIn("cannot resolve merge-base", result.stderr)
+
+    def test_execution_still_requires_dev_shell(self):
+        result = subprocess.run(
+            ["bash", "sh/dispatch.sh", "ci", "origin/main"], cwd=self.repo, env=self.env, text=True, capture_output=True
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("run inside the Nix dev shell", result.stderr)
+
+    def stub_ci(self, just=""):
+        for tool in (
+            "bun",
+            "python3",
+            "cargo",
+            "release-plz",
+            "shellcheck",
+            "shfmt",
+            "taplo",
+            "nixfmt",
+            "actionlint",
+            "zizmor",
+            "quest",
+            "nix",
+            "c++",
+            "cc",
+            "clang-format",
+            "cmake",
+            "dart",
+            "dash",
+            "gersemi",
+            "go",
+            "gradle",
+            "java",
+            "kramdown-rfc",
+            "ktfmt",
+            "pkg-config",
+            "uniffi-bindgen-cpp",
+            "clippy-driver",
+            "dpkg-deb",
+            "nfpm",
+            "rpm",
+            "ruff",
+            "uniffi-bindgen-go",
+            "uniffi_bindgen_dart",
+            "uv",
+            "xml2rfc",
+            "zig",
+            "cargo-deny",
+        ):
+            path = self.bin / tool
+            path.write_text("#!/bin/sh\nexit 0\n")
+            path.chmod(0o755)
+        path = self.bin / "just"
+        path.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$*" >>"$CALLS"\n' + just)
+        path.chmod(0o755)
+        # The bridge reaches rs/dep, which reaches rs/deep; rs/dev is only a
+        # dev-dependency of rs/dep, and rs/other is unrelated.
+        root = self.repo
+        bridge = {"packages": [{"dependencies": [{"kind": None, "path": f"{root}/rs/dep"}]}]}
+        workspace = {
+            "workspace_root": str(root),
+            "packages": [
+                {
+                    "manifest_path": f"{root}/rs/dep/Cargo.toml",
+                    "dependencies": [
+                        {"kind": None, "path": f"{root}/rs/deep"},
+                        {"kind": "dev", "path": f"{root}/rs/dev"},
+                    ],
+                },
+                {"manifest_path": f"{root}/rs/deep/Cargo.toml", "dependencies": []},
+                {"manifest_path": f"{root}/rs/other/Cargo.toml", "dependencies": []},
+            ],
+        }
+        cargo = self.bin / "cargo"
+        cargo.write_text(
+            "#!/usr/bin/env bash\n"
+            f"case \"$*\" in *--manifest-path*) echo '{json.dumps(bridge)}' ;; "
+            f"*) echo '{json.dumps(workspace)}' ;; esac\n"
+        )
+        jq = self.bin / "jq"
+        jq.unlink(missing_ok=True)
+        jq.symlink_to(JQ)
+        nix = self.bin / "nix"
+        nix.write_text('#!/usr/bin/env bash\nprintf "nix %s\\n" "$*" >>"$CALLS"\n')
+        nix.chmod(0o755)
+        quest = self.bin / "quest"
+        quest.write_text('#!/usr/bin/env bash\nprintf "pinned quest %s\\n" "$*" >>"$CALLS"\n')
+        self.env.update(IN_MOQ_DEV_SHELL="1", DEV_SHELL_QUEST=str(quest), CALLS=str(self.root / "calls"))
+        (self.root / "calls").unlink(missing_ok=True)
+
+    def run_ci(self, base="origin/main"):
+        self.stub_ci()
+        result = subprocess.run(
+            ["bash", "sh/dispatch.sh", "ci", base], cwd=self.repo, env=self.env, text=True, capture_output=True
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return (self.root / "calls").read_text().splitlines()
+
+    def test_deny_policy_alone_runs_its_bans_without_the_rust_build(self):
+        self.change("deny.toml")
+        calls = self.run_ci()
+        self.assertIn("rs bans", calls)
+        self.assertFalse(any(call.startswith(("rs lint-changed", "rs test-changed")) for call in calls), calls)
+
+    def test_carla_bridge_follows_the_rs_crates_it_builds(self):
+        for path, checked in (
+            ("demo/carla/bridge/src/main.rs", True),
+            ("rs/deep/src/lib.rs", True),
+            ("rs/dev/src/lib.rs", False),
+            ("clippy.toml", True),
+            ("rust-toolchain.toml", True),
+            ("Cargo.toml", True),
+        ):
+            with self.subTest(path=path):
+                self.change(path)
+                self.assertEqual("carla bridge-check" in self.run_ci(), checked)
+                (self.repo / path).unlink()
+
+    def test_check_and_ci_reject_em_dashes_outside_the_diff(self):
+        self.stub_ci()
+        shutil.copy(ROOT / "sh/text.sh", self.repo / "sh/text.sh")
+        self.change("doc/unchanged.md")
+        (self.repo / "doc/unchanged.md").write_text("old text \u2014 still checked\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "existing text")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.change("quest/m1/example.md")
+        for action in ("check", "ci"):
+            with self.subTest(action=action):
+                result = subprocess.run(
+                    ["bash", "sh/dispatch.sh", action, "origin/main"],
+                    cwd=self.repo,
+                    env=self.env,
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("doc/unchanged.md:1:", result.stdout)
+                self.assertIn(f"{action}: check text failed", result.stderr)
+
+    def test_ci_requires_its_tool_stubs_even_when_the_host_has_them(self):
+        self.stub_ci()
+        (self.bin / "zizmor").unlink()
+        result = subprocess.run(
+            ["bash", "sh/dispatch.sh", "ci", "origin/main"],
+            cwd=self.repo,
+            env=self.env,
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("these tools are missing: zizmor", result.stderr)
+
+    def test_failure_keeps_running_lanes_and_starts_remaining_modules(self):
+        # The failed lane finishes before go releases the two parked lanes.
+        # No timing assumption can make cancellation look like completion.
+        blocked = {}
+        for name, call in (("rs", '"rs test-changed "*'), ("cpp", '"cpp check"')):
+            started = self.root / f"{name}.started"
+            released = self.root / f"{name}.released"
+            os.mkfifo(started)
+            os.mkfifo(released)
+            blocked[name] = (call, started, released)
+        stub = "".join(
+            f'    {call}) echo >"{started}"; read -r <"{released}" ;;\n' for call, started, released in blocked.values()
+        )
+        reads = "; ".join(f'read -r <"{started}"' for _, started, _ in blocked.values())
+        releases = "; ".join(f'echo >"{released}"' for _, _, released in blocked.values())
+        self.stub_ci(f'case "$*" in\n{stub}    "biome") {reads}; exit 3 ;;\n    "go check") {releases} ;;\nesac\n')
+        self.change("rs/moq-ffi/src/lib.rs")
+        self.change("js/net/src/index.ts")
+        self.change("sh/example.sh")
+        result = subprocess.run(
+            ["bash", "sh/dispatch.sh", "ci", "origin/main"],
+            cwd=self.repo,
+            env=self.env,
+            text=True,
+            capture_output=True,
+            timeout=60,
+        )
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn("ci: check biome failed", result.stderr)
+        self.assertRegex(result.stderr, r"\d+  check biome \(failed\)")
+        self.assertNotIn("(cancelled)", result.stderr)
+        calls = (self.root / "calls").read_text().splitlines()
+        self.assertIn("go check", calls)
+        self.assertIn("obs compile", calls)
+        self.assertIn("dart check", calls)
+
+    def test_fail_fast_cancels_running_lanes_and_starts_no_more(self):
+        # The land gate opts in: the parked lanes never finish on their own, so
+        # only the cancellation can end the run.
+        blocked = {}
+        for name, call in (("rs", '"rs test-changed "*'), ("cpp", '"cpp check"')):
+            started = self.root / f"{name}.started"
+            released = self.root / f"{name}.released"
+            os.mkfifo(started)
+            os.mkfifo(released)
+            blocked[name] = (call, started, released)
+        stub = "".join(
+            f'    {call}) echo >"{started}"; read -r <"{released}" ;;\n' for call, started, released in blocked.values()
+        )
+        reads = "; ".join(f'read -r <"{started}"' for _, started, _ in blocked.values())
+        self.stub_ci(f'case "$*" in\n{stub}    "biome") {reads}; exit 3 ;;\nesac\n')
+        self.change("rs/moq-ffi/src/lib.rs")
+        self.change("js/net/src/index.ts")
+        self.change("sh/example.sh")
+        result = subprocess.run(
+            ["bash", "sh/dispatch.sh", "ci", "origin/main"],
+            cwd=self.repo,
+            env=dict(self.env, CHECK_FAIL_FAST="1"),
+            text=True,
+            capture_output=True,
+            timeout=60,
+        )
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn("ci: check biome failed", result.stderr)
+        self.assertRegex(result.stderr, r"\d+  test rs \(cancelled\)")
+        self.assertRegex(result.stderr, r"\d+  check cpp \(cancelled\)")
+        self.assertNotIn("ci: test rs failed", result.stderr)
+        calls = (self.root / "calls").read_text().splitlines()
+        self.assertNotIn("go check", calls)
+        self.assertNotIn("obs compile", calls)
+
+    def test_times_record_each_phases_wall_and_child_cpu(self):
+        # The busy loop runs in a child of the phase, so only waited-for children count.
+        self.stub_ci('case "$*" in "gh check") i=0; while ((i < 300000)); do i=$((i + 1)); done ;; esac\n')
+        self.change("quest/m1/example.md")
+        times = self.root / "times"
+        result = subprocess.run(
+            ["bash", "sh/dispatch.sh", "ci", "origin/main"],
+            cwd=self.repo,
+            env=dict(self.env, CHECK_JOBS="1", CHECK_TIMES=str(times)),
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = [line.split(" ", 2) for line in times.read_text().splitlines()]
+        cpu = {label: int(milliseconds) for _, milliseconds, label in rows}
+        self.assertEqual(rows[-1][2], "whole run")
+        self.assertGreater(cpu["check gh"], 50)
+        self.assertLess(cpu["check quest"], cpu["check gh"])
+        self.assertEqual(cpu["whole run"], sum(cpu.values()) - cpu["whole run"])
+        self.assertRegex(result.stderr, r"\d+ +\d+  check gh\n")
+
+    def test_fail_fast_stops_a_serial_run_at_the_first_failure(self):
+        self.stub_ci('case "$*" in "js check-changed "*) exit 3 ;; "gh check") exit 4 ;; esac\n')
+        self.change("js/net/src/index.ts")
+        self.change("dart/example.dart")
+        result = subprocess.run(
+            ["bash", "sh/dispatch.sh", "ci", "origin/main"],
+            cwd=self.repo,
+            env=dict(self.env, CHECK_JOBS="1", CHECK_FAIL_FAST="1"),
+            text=True,
+            capture_output=True,
+        )
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        failures = [line for line in result.stderr.splitlines() if line.startswith("ci: ") and line.endswith(" failed")]
+        self.assertEqual(len(failures), 1, result.stderr)
+
+    def test_failure_continues_independent_modules_in_the_same_lane(self):
+        for jobs in ("1", "3"):
+            with self.subTest(jobs=jobs):
+                self.stub_ci('case "$*" in "js check-changed "*) exit 3 ;; "js dead-code") exit 4 ;; esac\n')
+                self.change("js/net/src/index.ts")
+                self.change("dart/example.dart")
+                result = subprocess.run(
+                    ["bash", "sh/dispatch.sh", "ci", "origin/main"],
+                    cwd=self.repo,
+                    env=dict(self.env, CHECK_JOBS=jobs),
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertEqual(result.returncode, 3, result.stderr)
+                self.assertIn("ci: check js failed", result.stderr)
+                self.assertIn("ci: check dead_code failed", result.stderr)
+                calls = (self.root / "calls").read_text().splitlines()
+                self.assertIn("js dead-code", calls)
+                self.assertIn("dart check", calls)
+                self.assertFalse(any(call.startswith("js test-changed ") for call in calls))
+
+    def test_check_skips_a_memo_phase_that_passed_on_the_same_inputs(self):
+        self.env.pop("CI_STRICT")
+        calls = self.root / "calls"
+
+        def run(action="check", fail=False, zig="", **env):
+            self.stub_ci('case "$*" in "rs test-changed "*) exit 5 ;; esac\n' if fail else "")
+            with (self.bin / "zig").open("a") as file:
+                file.write(zig)
+            result = subprocess.run(
+                ["bash", "sh/dispatch.sh", action, "origin/main"],
+                cwd=self.repo,
+                env=dict(self.env, **env),
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(result.returncode, 5 if fail else 0, result.stderr)
+            return {" ".join(call.split(" ")[:2]) for call in calls.read_text().splitlines()} & rust
+
+        rust = {"rs lint-changed", "rs test-changed", "rs cross-lint-changed", "carla bridge-check"}
+        self.change("rs/dep/src/lib.rs")
+        # Each phase that passed is remembered, and a failure never is.
+        self.assertEqual(run(fail=True), rust)
+        self.assertEqual(run(), {"rs test-changed"})
+        self.assertEqual(run(), set())
+        # Each run differs from the one before it in one way only. Committing
+        # changes no file, and a dispatcher control steers no phase.
+        self.git("add", "-A")
+        self.git("commit", "-qm", "work")
+        self.assertEqual(run(CHECK_JOBS="1"), set())
+        # A file anywhere in the tree runs every phase again, even one that no
+        # pattern selects rs by: moq-net's tests run test/interop's scripts,
+        # which import js/. The second edit leaves the diff's paths as they
+        # were, so only the file's content changed.
+        self.change("js/net/src/index.ts")
+        self.assertEqual(run(), rust)
+        self.assertEqual(run(), set())
+        self.change("js/net/src/index.ts")
+        self.assertEqual(run(), rust)
+        # So does any other variable, or a tool replaced in place.
+        self.assertEqual(run(zig="# upgraded\n"), {"rs cross-lint-changed"})
+        self.assertEqual(run(), {"rs cross-lint-changed"})
+        self.assertEqual(run(RUSTFLAGS="-Dwarnings"), rust)
+        self.assertEqual(run(RUSTFLAGS="-Dwarnings"), set())
+        self.assertEqual(run(RUSTFLAGS="-Dwarnings", UNFORESEEN="1"), rust)
+        self.change("rs/dep/src/lib.rs")
+        self.assertEqual(run(), rust)
+        self.assertEqual(run(CHECK_RERUN="1"), rust)
+        # CI, the merge queue, and any check on Actions run every phase.
+        self.assertEqual(run("ci", CI_STRICT="1"), rust)
+        self.assertEqual(run(GITHUB_ACTIONS="true"), rust)
+        self.assertEqual(run(), set())
+        # A failure forgets the pass, under CHECK_RERUN and `just ci` alike,
+        # while CHECK_RERUN still records the phases that passed.
+        self.assertEqual(run(fail=True, CHECK_RERUN="1"), rust)
+        self.assertEqual(run(), {"rs test-changed"})
+        self.assertEqual(run(), set())
+        self.assertEqual(run("ci", fail=True, CI_STRICT="1"), rust)
+        self.assertEqual(run(), {"rs test-changed"})
+
+    @unittest.skipUnless(sys.platform == "linux" and os.uname().machine == "x86_64", "Linux VM checks only")
+    def test_local_flake_namespace_refusal_is_reported_as_skipped(self):
+        self.stub_ci()
+        self.change("flake.nix")
+        nix = self.bin / "nix"
+        nix.write_text(nix.read_text() + 'case "$*" in "build "*) echo MOQ_USERNS_UNAVAILABLE >&2; exit 1 ;; esac\n')
+        self.env.pop("CI_STRICT")
+        nonces = []
+        for _ in range(2):
+            (self.root / "calls").unlink(missing_ok=True)
+            result = subprocess.run(
+                ["bash", "sh/dispatch.sh", "check", "origin/main"],
+                cwd=self.repo,
+                env=self.env,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("local Nix builder cannot create user namespaces", result.stdout + result.stderr)
+            self.assertRegex(result.stderr, r"\d+  check flake \(skipped\)")
+            calls = (self.root / "calls").read_text().splitlines()
+            self.assertNotIn("nix flake check --print-build-logs", calls)
+            self.assertIn("gh test", calls)
+            (probe,) = [call for call in calls if call.startswith("nix build ")]
+            self.assertIn("--builders  --max-jobs 1", probe)
+            self.assertIn("--no-link", probe)
+            nonces.append(probe.split("--argstr nonce ")[1].split()[0])
+        self.assertNotEqual(*nonces)
+
+    @unittest.skipUnless(sys.platform == "linux" and os.uname().machine == "x86_64", "Linux VM checks only")
+    def test_local_capable_builder_runs_the_full_flake(self):
+        self.stub_ci()
+        self.change("flake.nix")
+        self.env.pop("CI_STRICT")
+        result = subprocess.run(
+            ["bash", "sh/dispatch.sh", "check", "origin/main"],
+            cwd=self.repo,
+            env=self.env,
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("(skipped)", result.stderr)
+        calls = (self.root / "calls").read_text().splitlines()
+        self.assertIn("nix flake check --print-build-logs", calls)
+        self.assertEqual(sum(call.startswith("nix build ") for call in calls), 1)
+
+    @unittest.skipUnless(sys.platform == "linux" and os.uname().machine == "x86_64", "Linux VM checks only")
+    def test_local_flake_check_exiting_77_fails_instead_of_skipping(self):
+        self.stub_ci()
+        self.change("flake.nix")
+        nix = self.bin / "nix"
+        nix.write_text(nix.read_text() + 'case "$*" in "flake check --print-build-logs") exit 77 ;; esac\n')
+        self.env.pop("CI_STRICT")
+        result = subprocess.run(
+            ["bash", "sh/dispatch.sh", "check", "origin/main"],
+            cwd=self.repo,
+            env=self.env,
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertNotIn("(skipped)", result.stderr)
+        self.assertIn("check: check flake failed", result.stderr)
+
+    @unittest.skipUnless(sys.platform == "linux" and os.uname().machine == "x86_64", "Linux VM checks only")
+    def test_local_flake_probe_errors_are_failures_without_cancelling_other_modules(self):
+        self.stub_ci()
+        self.change("flake.nix")
+        nix = self.bin / "nix"
+        nix.write_text(nix.read_text() + 'case "$*" in "build "*) echo "evaluation failed" >&2; exit 1 ;; esac\n')
+        self.env.pop("CI_STRICT")
+        result = subprocess.run(
+            ["bash", "sh/dispatch.sh", "check", "origin/main"],
+            cwd=self.repo,
+            env=self.env,
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("check: check flake failed", result.stderr)
+        self.assertNotIn("(skipped)", result.stderr)
+        calls = (self.root / "calls").read_text().splitlines()
+        self.assertNotIn("nix flake check --print-build-logs", calls)
+        self.assertIn("gh test", calls)
+
+    @unittest.skipUnless(sys.platform == "linux" and os.uname().machine == "x86_64", "Linux VM checks only")
+    def test_missing_kvm_refuses_flake_without_skipping_or_cancelling_other_modules(self):
+        for strict in (False, True):
+            with self.subTest(strict=strict):
+                self.stub_ci()
+                self.change("flake.nix")
+                (self.repo / "sh/kvm.sh").write_text("#!/bin/sh\nexit 1\n")
+                env = dict(self.env)
+                if not strict:
+                    env.pop("CI_STRICT")
+                result = subprocess.run(
+                    ["bash", "sh/dispatch.sh", "ci" if strict else "check", "origin/main"],
+                    cwd=self.repo,
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("/dev/kvm is missing", result.stdout + result.stderr)
+                self.assertRegex(result.stderr, r"\d+  check flake \(failed\)")
+                self.assertNotIn("(skipped)", result.stderr)
+                calls = (self.root / "calls").read_text().splitlines()
+                self.assertNotIn("nix flake check --print-build-logs", calls)
+                self.assertIn("gh test", calls)
+
+    def test_strict_ci_runs_the_full_flake_without_a_namespace_probe(self):
+        self.change("flake.nix")
+        calls = self.run_ci()
+        self.assertIn("nix flake check --print-build-logs", calls)
+        self.assertFalse(any(call.startswith("nix build ") for call in calls))
+        nix = self.bin / "nix"
+        nix.write_text(nix.read_text() + "exit 77\n")
+        result = subprocess.run(
+            ["bash", "sh/dispatch.sh", "ci", "origin/main"], cwd=self.repo, env=self.env, text=True, capture_output=True
+        )
+        self.assertEqual(result.returncode, 77, result.stderr)
+        self.assertNotIn("(skipped)", result.stderr)
+        self.assertIn("ci: check flake failed", result.stderr)
+
+    def test_terminating_the_run_stops_the_running_phase(self):
+        started = self.root / "started"
+        os.mkfifo(started)
+        pid = self.root / "pid"
+        self.stub_ci(f'''case "$*" in
+    "rs lint-changed "*) echo $$ >"{pid}"; echo "waiting for a lock"; echo >"{started}"; exec sleep 600 ;;
+esac
+''')
+        self.change("rs/kio/src/clock/mod.rs")
+        for jobs in ("1", "3"):
+            with self.subTest(jobs=jobs):
+                run = subprocess.Popen(
+                    ["bash", "sh/dispatch.sh", "ci", "origin/main"],
+                    cwd=self.repo,
+                    env=dict(self.env, CHECK_JOBS=jobs),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                started.read_text()
+                # The stub announces itself before it execs sleep, which the
+                # process tree below must show, so wait for that exec.
+                stub = ["ps", "-o", "args=", "-p", pid.read_text().strip()]
+                deadline = time.monotonic() + 60
+                while subprocess.run(stub, text=True, capture_output=True).stdout.strip() != "sleep 600":
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.01)
+                # A job timeout can kill the run without a signal it traps, so
+                # a buffered lane names its running phase before the phase ends.
+                live = b""
+                try:
+                    if jobs != "1":
+                        deadline = time.monotonic() + 60
+                        while b"ci: check rs started\n" not in live:
+                            readable, _, _ = select.select([run.stderr], [], [], max(0, deadline - time.monotonic()))
+                            self.assertTrue(readable, live.decode(errors="replace"))
+                            chunk = os.read(run.stderr.fileno(), 4096)
+                            self.assertTrue(chunk, live.decode(errors="replace"))
+                            live += chunk
+                finally:
+                    run.terminate()
+                    stdout, rest = run.communicate(timeout=60)
+                    stdout, stderr = stdout.decode(), (live + rest).decode()
+                self.assertEqual(run.returncode, 143, stderr)
+                self.assertRegex(stderr, r"\d+  check rs \(cancelled\)")
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(int(pid.read_text()), 0)
+                if jobs != "1":
+                    # A buffered lane cut off by TERM prints what it waits on:
+                    # its processes, then the output it had buffered.
+                    self.assertIn("ci: lane rs was still running", stderr)
+                    self.assertRegex(stdout, rf"(?m)^ +{pid.read_text().strip()} [0-9:]+ sleep 600$")
+                    self.assertIn("waiting for a lock", stdout)
+
+    def test_terminating_just_before_a_phase_forks_its_command_stops_it(self):
+        # PS4 expands in the phase's shell after its last pending-trap check and
+        # before it forks a foreground command. The hook sends the lane's
+        # process group the TERM a cancel delivers, then blocks until that TERM
+        # kills it, so the TERM is pending when the shell would fork rs's lint.
+        # Signalling the group rather than the dispatcher keeps the dispatcher's
+        # own lane-launch window out of this test.
+        script = (self.repo / "sh/dispatch.sh").read_text().splitlines()
+        line = next(n for n, text in enumerate(script, 1) if text.lstrip().startswith("check:rs)"))
+        hook = self.root / "hook.sh"
+        hook.write_text(f"""exec 9>/dev/null
+BASH_XTRACEFD=9
+declare -A hook=([dispatch.sh:{line}]=1)
+PS4='${{hook[${{BASH_SOURCE##*/}}:$LINENO]:+$(kill -TERM 0; exec sleep 600)}}'
+set -x
+""")
+        pid = self.root / "pid"
+        self.stub_ci(f'''case "$*" in
+    "rs lint-changed "*) echo $$ >"{pid}"; exec sleep 600 ;;
+esac
+''')
+        self.change("rs/kio/src/clock/mod.rs")
+        for jobs in ("1", "3"):
+            with self.subTest(jobs=jobs):
+                pid.unlink(missing_ok=True)
+                run = subprocess.Popen(
+                    ["bash", "sh/dispatch.sh", "ci", "origin/main"],
+                    cwd=self.repo,
+                    env=dict(self.env, CHECK_JOBS=jobs, BASH_ENV=str(hook)),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                )
+                try:
+                    stderr = run.communicate(timeout=60)[1].decode()
+                finally:
+                    run.kill()
+                    if pid.exists():
+                        with contextlib.suppress(ProcessLookupError):
+                            os.kill(int(pid.read_text()), signal.SIGKILL)
+                self.assertEqual(run.returncode, 143, stderr)
+                self.assertRegex(stderr, r"\d+  check rs \(cancelled\)")
+                if pid.exists():
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(int(pid.read_text()), 0)
+
+    def test_formatters_get_the_listed_files(self):
+        # A deleted tracked file is listed by git but skipped.
+        self.change("justfile")
+        self.change("demo/justfile")
+        self.git("add", "demo/justfile")
+        self.git("commit", "-qm", "demo")
+        (self.repo / "demo/justfile").unlink()
+        calls = self.run_ci()
+        self.assertIn("--fmt --check --justfile justfile", calls)
+        self.assertFalse(any("demo/justfile" in call for call in calls), calls)
+
+    def test_ci_runs_one_lint_preamble_and_one_test_pass(self):
+        self.change("rs/kio/src/clock/mod.rs")
+        calls = self.run_ci()
+        self.assertTrue(any(call.startswith("rs lint-changed ") for call in calls), calls)
+        self.assertFalse(any(call.startswith("rs check-changed ") for call in calls), calls)
+        self.assertEqual(sum(call.startswith("rs lint-changed ") for call in calls), 1)
+        self.assertEqual(sum(call.startswith("rs test-changed ") for call in calls), 1)
+        self.assertLess(
+            next(i for i, call in enumerate(calls) if call.startswith("rs lint-changed ")),
+            next(i for i, call in enumerate(calls) if call.startswith("rs test-changed ")),
+        )
+
+    def test_rust_lane_runs_only_the_lint_and_the_test_build(self):
+        self.change("rs/kio/src/clock/mod.rs")
+        calls = [call.split()[1] for call in self.run_ci() if call.startswith("rs ")]
+        # rs_cross is a lane of its own, so its call can land anywhere.
+        self.assertEqual(calls.count("cross-lint-changed"), 1)
+        calls.remove("cross-lint-changed")
+        self.assertEqual(calls, ["lint-changed", "test-changed"])
+
+    def test_the_cross_lint_follows_its_flake_pinned_toolchain(self):
+        for path, expected in (("flake.lock", True), ("flake.nix", True), ("js/net/src/index.ts", False)):
+            with self.subTest(path=path):
+                self.change(path)
+                calls = self.run_ci()
+                (self.repo / path).unlink()
+                self.assertEqual(any(call.startswith("rs cross-lint-changed ") for call in calls), expected)
+
+    def test_tooling_tests_follow_what_they_read(self):
+        for path, expected in (
+            ("sh/rs/select.sh", True),
+            ("bench/compare.py", True),
+            ("test/smoke/runner.py", True),
+            (".github/workflows/queue.yml", True),
+            (".cargo/config.toml", True),
+            (".release-plz.toml", True),
+            ("rs/moq-ffi/build.sh", True),
+            ("go/wrapper/VERSION", True),
+            ("Cargo.lock", True),
+            (".config/hakari.toml", True),
+            ("packaging/moq-cli/nfpm.yaml", True),
+            ("package.json", True),
+            ("bun.lock", True),
+            ("rs/moq-net/verify/resume/ThreeRoutes.cfg", True),
+            ("js/net/bench/fills.ts", True),
+            ("js/justfile", True),
+            ("flake.lock", True),
+            ("rs/moq-net/src/lib.rs", False),
+        ):
+            with self.subTest(path=path):
+                self.change(path)
+                calls = self.run_ci()
+                (self.repo / path).unlink()
+                self.assertEqual("gh test" in calls, expected)
+                # The workflow lints and repository-wide policy still gate every diff.
+                self.assertIn("gh check", calls)
+        self.assertIn("gh test", self.run_ci("--all"))
+
+    def test_module_filter_splits_the_gate(self):
+        modules = {"rs": ["rs lint-changed --all", "rs test-changed --all"], "-rs": []}
+        for filter, expected in modules.items():
+            with self.subTest(filter=filter):
+                self.env["CHECK_MODULES"] = filter
+                calls = self.run_ci("--all")
+                # cargo_nix, rs_cross, and deny are modules of their own that run recipes of rs/justfile.
+                rs = [
+                    call
+                    for call in calls
+                    if call.startswith("rs ")
+                    and not call.startswith(("rs cargo-nix", "rs cross-lint-changed", "rs bans"))
+                ]
+                self.assertEqual(rs, expected)
+                # Every other module runs in the job that does not name one.
+                self.assertEqual("gh check" in calls, filter.startswith("-"))
+        self.env["CHECK_MODULES"] = "rs_shapes"
+        result = subprocess.run(
+            ["bash", "sh/dispatch.sh", "ci", "--all"], cwd=self.repo, env=self.env, text=True, capture_output=True
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("CHECK_MODULES names 'rs_shapes'", result.stderr)
+
+    def test_flake_checks_follow_nix_inputs_instead_of_rust_source(self):
+        for path, expected in (
+            (".cargo/config.toml", True),
+            ("rs/moq-net/src/lib.rs", False),
+            ("rs/moq-net/Cargo.toml", True),
+            ("Cargo.lock", True),
+            ("rust-toolchain.toml", True),
+            ("flake.lock", True),
+            ("nix/runner/hog.py", True),
+            ("infra/example.nix", True),
+        ):
+            with self.subTest(path=path):
+                self.change(path)
+                calls = self.run_ci()
+                (self.repo / path).unlink()
+                self.assertEqual("nix flake check --print-build-logs" in calls, expected)
+        self.assertIn("nix flake check --print-build-logs", self.run_ci("--all"))
+
+    def test_cargo_nix_follows_what_crate2nix_reads(self):
+        for path, expected in (
+            ("Cargo.lock", True),
+            ("rs/moq-net/src/lib.rs", True),
+            ("rs/moq-net/src/session.rs", False),
+            ("nix/Cargo.nix", True),
+            ("flake.lock", True),
+        ):
+            with self.subTest(path=path):
+                self.change(path)
+                calls = self.run_ci()
+                (self.repo / path).unlink()
+                self.assertEqual("rs cargo-nix --check" in calls, expected)
+        self.assertIn("rs cargo-nix --check", self.run_ci("--all"))
+
+
+if __name__ == "__main__":
+    parallel_tests.main(sys.modules[__name__])

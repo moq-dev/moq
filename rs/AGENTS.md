@@ -1,56 +1,24 @@
-The `/rs` Cargo workspace. Extends the root `AGENTS.md`.
+The `/rs` Cargo workspace. Generic Rust rules live in `quest context rust`.
 
 # Crates
 
-One crate per component from the root list, named `moq-<component>` (`hang` and `libmoq` are the exceptions). Keep them modular; a crate does one thing. Beyond that list:
+- A crate does one thing: component crates are `moq-<component>` (`hang` is the exception); binaries never carry a `-cli` suffix.
+- `kuic` (our quinn fork) is the only QUIC stack we develop (also powers qmux and WebTransport). Don't add or deepen deps on `web-transport`, `noq`, or `quinn`.
+- `moq-cli` builds the `moq` binary and owns the CLI surface for gateway crates.
+- `moq-tokio` and `moq-uring` hold runtime plumbing only (dialing, reconnect loops); shared logic belongs in `moq-net`.
+- A change spanning another repository (such as moq-dev/kodecs) lands there first; then this workspace bumps to the published version. `just check` rejects any tracked `[patch]` or `.cargo/config.toml` `paths` override; check an unpublished change with an untracked `cargo --config 'patch.crates-io.<crate>.path="..."'`.
 
-- `kio`: "easy async" primitives everything else polls through.
-- `moq-tokio`: configures the QUIC backends (Quinn/Quiche/Noq/Iroh) and the fallback transports for native binaries, on tokio. `moq-sock` holds the socket plumbing it shares with `moq-uring`, the experimental thread-per-core io\_uring runtime.
-- `moq-cli` builds the `moq` binary and owns the CLI surface for the gateway crates. Binaries never carry a `-cli` suffix.
+# Producer / Consumer & Async (`kio`)
 
-`moq-net`, `moq-mux`, `moq-relay` (including the config conventions every binary shares), and `moq-ffi` have their own `AGENTS.md`.
+- A `Producer` writes and any number of `Consumer`s read via `kio` (clones share state, last drop closes: cleanly once finished, as dropped otherwise; a group's `abort()` gives it up with `Cancel`, and nothing public closes a track or group with a custom error). A consumer never keeps its producer or parent alive; a parked clone keeping something alive is a bug.
+- A track dropped unfinished ends its readers with `Dropped` by design (a request-served one may renew instead), or `Unroutable` once its broadcast closed, and a group left open by that teardown reads `Dropped` too. Otherwise group/frame consumers seeing `Dropped` is a bug (find the unfinished producer drop); lifecycle watchers like `track::Demand` return `Dropped` after `close()` by design.
+- New logic is `poll_*(&kio::Waiter) -> Poll<...>` with `#[cfg_attr(feature = "async", kio::wrapper)]` (document what it resolves to, not registration). `poll_x` and its async `x` behave the same. Builds without `async` compile no coroutines (`just rs coroutines`).
+- Fixed-order multi-wait `poll_*` uses `#[kio::machine]` with `wait!`; hand-write when waits sit in loops/branches or yield multiple times. Libraries use `kio`, never `tokio::spawn`, `select!`, `tokio::sync`, or `pin!` inside `kio::wait` (single-value channels are a smell).
 
-# Producer / Consumer
+# MoQ-Specific Conventions & Testing
 
-Most crates use a split-handle pattern: a `Producer` writes, any number of `Consumer`s read, state is shared via `kio`. Handles are refcounted: clones share state, the last drop closes cleanly, `abort(err)` closes with an error. A parked clone that keeps something alive is a bug in the holder.
-
-# Async / poll
-
-Two ways to drive things, both backed by `kio`:
-
-- `poll_*` functions take a `&kio::Waiter` and return `Poll<...>`, drivable from any executor or synchronously. Like `Future`, but wakers are cleaned up on drop.
-- `async fn` wrappers, usually `kio::wait(|waiter| self.poll_x(waiter))`.
-
-Prefer poll. New logic is a `poll_*` with an `async` helper, not the other way around. `pin!` then polling inside `kio::wait` is a code smell, as is `tokio::spawn` / `select!` inside a library; use `kio` primitives. Don't color APIs with `Send` bounds that native needs and wasm can't satisfy.
-
-- Use `ready!(...)` instead of `Poll::Pending => return Poll::Pending`.
-- `Poll<Result<T, E>>` supports `?`: `ready!(poll())?` or `match poll()?`.
-- Prefer `Ok(x?)` over `.map_err(Into::into)`.
-- Prefer `kio` over `tokio::sync`. A `watch` or channel carrying a single value is a smell.
-
-# Conventions
-
-- `thiserror` with `#[from]` for libraries; `anyhow` with `.context("...")` for binaries.
-- Public error enums are always `#[non_exhaustive]`. Don't re-export a third-party error type unless the crate is a thin wrapper that re-exports the dependency.
-- Make terminal operations consume `self` (`fn close(self)`). Rely on `Drop` instead of a `close` the user can forget.
-- Take `&[T]` / `&str` for data the callee only reads; return owned values. Take `Vec<T>` only when storing it.
-- Typed units only: `std::time::Duration`, `moq_net::Timestamp`, never `f64` seconds or bare `u64` millis. `serde_as` converts at the edge.
-- `if let` / `let else` over a `match` whose only job is to bind. Keep `match` when both arms do work.
-- Derive `Serialize`/`Deserialize`; a hand-written impl is a second copy of the wire shape. Reach for `serde_with` for what the derive can't express.
-- Public modules with short names: `broadcast::Consumer`, not `BroadcastConsumer`. Keep `mod encoder` private and re-export flat as `encode::Encoder`.
-- Workspace members and shared dependency versions live in the root `Cargo.toml`; crates reference deps via `{ workspace = true }`, except internal dev-dependencies, which are path-only so releases publish (`_publish-test` enforces it).
-- Use newtypes and enums instead of untyped strings.
-- Have the language make misuse impossible: terminal operations consume `self`, cleanup in `Drop`, etc.
-
-# Semver
-
-- Don't add `#[non_exhaustive]` by default. It earns its keep on error enums, enums that will gain variants, and `Config`-style structs with `pub` fields plus a `Default`/constructor. Builders with private fields don't need it.
-- Append new variants to the end of a public fieldless enum with implicit discriminants; inserting reorders `as` values.
-- A deprecated item gets `#[doc(hidden)]` and `#[deprecated(note)]`; a deprecated flag becomes a hidden alias (`alias_hidden`; Usage advertises a plain `alias` in help and completions). Never advertise the dead name in docs or `--help`.
-
-# Testing
-
-- Tests are inline `#[cfg(test)] mod tests`. Time-dependent async tests call `tokio::time::pause()` first, unless they cross real networking that can't be mocked (sockets, smoke tests); those run on the wall clock and assert lower bounds.
-- Run tests through `just` (nextest), not `cargo test`: nextest kills a wedged test as TIMEOUT, cargo hangs forever. A test flagged SLOW is a bug to fix, not a threshold to raise.
-- `just check` compiles default features only, like CI. `just rs features` (nightly) covers `--all-features` / `--no-default-features`. Keep a feature gate around the dependency, not the logic, so the logic's tests stay in the merge gate.
-- Local checks compile only the host platform; PR CI runs `just rs windows` / `macos` on those hosts, and `just rs wasm` covers `moq-wasm`.
+- Flushing, cutting, and expiry advance on `max(wall clock, pts)` through a timer (peer timestamps are untrusted and sparse tracks may stall).
+- Apply `#[non_exhaustive]` to returned event/item types (including struct variants) as well as extensible enums/configs.
+- Renamed flags/env vars stay as hidden args reported via `deprecated()` into `moq_tokio::cli::Deprecated` (failing startup naming the replacement).
+- Time-dependent async tests use `#[kio::test]`, or `#[tokio::test]` with `tokio::time::pause()` only when they need a real tokio runtime and no socket I/O races a timer. Real-socket tests call `kio::clock::host_time()` (`just test` sets `KIO_DENY_HOST_TIMERS=1`) and assert lower bounds.
+- A SLOW nextest test is a bug to fix, not a threshold to raise. Local checks build host-only; nightly covers `just rs features` and Windows/macOS.

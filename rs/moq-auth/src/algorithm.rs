@@ -1,30 +1,43 @@
 use crate::Error;
 use std::{fmt, str::FromStr};
 
-/// A subset of jsonwebtoken algorithms.
+/// The JWT signing algorithms a key may use.
 ///
-/// We could support all of them, but there's currently no point using public key crypto.
-/// The relay can fetch any resource it wants; it doesn't need to forge tokens.
-///
+/// HMAC keys are shared secrets, so every verifier can also mint tokens. Prefer an
+/// asymmetric algorithm such as ES384 so a relay holds only the public half.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Algorithm {
+	/// HMAC with SHA-256.
 	HS256,
+	/// HMAC with SHA-384.
 	HS384,
+	/// HMAC with SHA-512.
 	HS512,
+	/// ECDSA on P-256 with SHA-256.
 	ES256,
+	/// ECDSA on P-384 with SHA-384.
 	ES384,
+	/// RSASSA-PKCS1-v1_5 with SHA-256.
 	RS256,
+	/// RSASSA-PKCS1-v1_5 with SHA-384.
 	RS384,
+	/// RSASSA-PKCS1-v1_5 with SHA-512.
 	RS512,
+	/// RSASSA-PSS with SHA-256.
 	PS256,
+	/// RSASSA-PSS with SHA-384.
 	PS384,
+	/// RSASSA-PSS with SHA-512.
 	PS512,
+	/// EdDSA on Ed25519.
 	EdDSA,
 }
 
-impl From<Algorithm> for jsonwebtoken::Algorithm {
-	fn from(val: Algorithm) -> Self {
-		match val {
+impl Algorithm {
+	/// The `jsonwebtoken` algorithm this names, kept crate-private so that crate stays out of the API.
+	pub(crate) fn jwt(self) -> jsonwebtoken::Algorithm {
+		match self {
 			Algorithm::HS256 => jsonwebtoken::Algorithm::HS256,
 			Algorithm::HS384 => jsonwebtoken::Algorithm::HS384,
 			Algorithm::HS512 => jsonwebtoken::Algorithm::HS512,
@@ -87,19 +100,24 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn test_algorithm_from_str_valid() {
-		assert_eq!(Algorithm::from_str("HS256").unwrap(), Algorithm::HS256);
-		assert_eq!(Algorithm::from_str("HS384").unwrap(), Algorithm::HS384);
-		assert_eq!(Algorithm::from_str("HS512").unwrap(), Algorithm::HS512);
-		assert_eq!(Algorithm::from_str("ES256").unwrap(), Algorithm::ES256);
-		assert_eq!(Algorithm::from_str("ES384").unwrap(), Algorithm::ES384);
-		assert_eq!(Algorithm::from_str("RS256").unwrap(), Algorithm::RS256);
-		assert_eq!(Algorithm::from_str("RS384").unwrap(), Algorithm::RS384);
-		assert_eq!(Algorithm::from_str("RS512").unwrap(), Algorithm::RS512);
-		assert_eq!(Algorithm::from_str("PS256").unwrap(), Algorithm::PS256);
-		assert_eq!(Algorithm::from_str("PS384").unwrap(), Algorithm::PS384);
-		assert_eq!(Algorithm::from_str("PS512").unwrap(), Algorithm::PS512);
-		assert_eq!(Algorithm::from_str("EdDSA").unwrap(), Algorithm::EdDSA);
+	fn test_algorithm_from_str_and_display() {
+		for (name, alg) in [
+			("HS256", Algorithm::HS256),
+			("HS384", Algorithm::HS384),
+			("HS512", Algorithm::HS512),
+			("ES256", Algorithm::ES256),
+			("ES384", Algorithm::ES384),
+			("RS256", Algorithm::RS256),
+			("RS384", Algorithm::RS384),
+			("RS512", Algorithm::RS512),
+			("PS256", Algorithm::PS256),
+			("PS384", Algorithm::PS384),
+			("PS512", Algorithm::PS512),
+			("EdDSA", Algorithm::EdDSA),
+		] {
+			assert_eq!(Algorithm::from_str(name).unwrap(), alg);
+			assert_eq!(alg.to_string(), name);
+		}
 	}
 
 	#[test]
@@ -113,71 +131,19 @@ mod tests {
 	}
 
 	#[test]
-	fn test_algorithm_display() {
-		assert_eq!(Algorithm::HS256.to_string(), "HS256");
-		assert_eq!(Algorithm::HS384.to_string(), "HS384");
-		assert_eq!(Algorithm::HS512.to_string(), "HS512");
-		assert_eq!(Algorithm::ES256.to_string(), "ES256");
-		assert_eq!(Algorithm::ES384.to_string(), "ES384");
-		assert_eq!(Algorithm::RS256.to_string(), "RS256");
-		assert_eq!(Algorithm::RS384.to_string(), "RS384");
-		assert_eq!(Algorithm::RS512.to_string(), "RS512");
-		assert_eq!(Algorithm::PS256.to_string(), "PS256");
-		assert_eq!(Algorithm::PS384.to_string(), "PS384");
-		assert_eq!(Algorithm::PS512.to_string(), "PS512");
-		assert_eq!(Algorithm::EdDSA.to_string(), "EdDSA");
-	}
-
-	#[test]
 	fn test_algorithm_to_jsonwebtoken_algorithm() {
-		assert_eq!(
-			jsonwebtoken::Algorithm::from(Algorithm::HS256),
-			jsonwebtoken::Algorithm::HS256
-		);
-		assert_eq!(
-			jsonwebtoken::Algorithm::from(Algorithm::HS384),
-			jsonwebtoken::Algorithm::HS384
-		);
-		assert_eq!(
-			jsonwebtoken::Algorithm::from(Algorithm::HS512),
-			jsonwebtoken::Algorithm::HS512
-		);
-		assert_eq!(
-			jsonwebtoken::Algorithm::from(Algorithm::ES256),
-			jsonwebtoken::Algorithm::ES256
-		);
-		assert_eq!(
-			jsonwebtoken::Algorithm::from(Algorithm::ES384),
-			jsonwebtoken::Algorithm::ES384
-		);
-		assert_eq!(
-			jsonwebtoken::Algorithm::from(Algorithm::RS256),
-			jsonwebtoken::Algorithm::RS256
-		);
-		assert_eq!(
-			jsonwebtoken::Algorithm::from(Algorithm::RS384),
-			jsonwebtoken::Algorithm::RS384
-		);
-		assert_eq!(
-			jsonwebtoken::Algorithm::from(Algorithm::RS512),
-			jsonwebtoken::Algorithm::RS512
-		);
-		assert_eq!(
-			jsonwebtoken::Algorithm::from(Algorithm::PS256),
-			jsonwebtoken::Algorithm::PS256
-		);
-		assert_eq!(
-			jsonwebtoken::Algorithm::from(Algorithm::PS384),
-			jsonwebtoken::Algorithm::PS384
-		);
-		assert_eq!(
-			jsonwebtoken::Algorithm::from(Algorithm::PS512),
-			jsonwebtoken::Algorithm::PS512
-		);
-		assert_eq!(
-			jsonwebtoken::Algorithm::from(Algorithm::EdDSA),
-			jsonwebtoken::Algorithm::EdDSA
-		);
+		assert_eq!(Algorithm::HS256.jwt(), jsonwebtoken::Algorithm::HS256);
+		assert_eq!(Algorithm::HS384.jwt(), jsonwebtoken::Algorithm::HS384);
+		assert_eq!(Algorithm::HS512.jwt(), jsonwebtoken::Algorithm::HS512);
+		assert_eq!(Algorithm::ES256.jwt(), jsonwebtoken::Algorithm::ES256);
+		assert_eq!(Algorithm::ES384.jwt(), jsonwebtoken::Algorithm::ES384);
+		assert_eq!(Algorithm::RS256.jwt(), jsonwebtoken::Algorithm::RS256);
+		assert_eq!(Algorithm::RS384.jwt(), jsonwebtoken::Algorithm::RS384);
+		assert_eq!(Algorithm::RS512.jwt(), jsonwebtoken::Algorithm::RS512);
+		assert_eq!(Algorithm::PS256.jwt(), jsonwebtoken::Algorithm::PS256);
+		assert_eq!(Algorithm::PS384.jwt(), jsonwebtoken::Algorithm::PS384);
+		assert_eq!(Algorithm::PS512.jwt(), jsonwebtoken::Algorithm::PS512);
+		assert_eq!(Algorithm::EdDSA.jwt(), jsonwebtoken::Algorithm::EdDSA);
 	}
 
 	#[test]
@@ -188,35 +154,5 @@ mod tests {
 
 		let deserialized: Algorithm = serde_json::from_str(&json).unwrap();
 		assert_eq!(deserialized, alg);
-	}
-
-	#[test]
-	fn test_algorithm_equality() {
-		assert_eq!(Algorithm::HS256, Algorithm::HS256);
-		assert_ne!(Algorithm::HS256, Algorithm::HS384);
-		assert_ne!(Algorithm::HS384, Algorithm::HS512);
-		assert_eq!(Algorithm::ES256, Algorithm::ES256);
-		assert_eq!(Algorithm::ES384, Algorithm::ES384);
-		assert_ne!(Algorithm::HS384, Algorithm::ES256);
-		assert_ne!(Algorithm::ES256, Algorithm::ES384);
-		assert_eq!(Algorithm::RS256, Algorithm::RS256);
-		assert_eq!(Algorithm::RS384, Algorithm::RS384);
-		assert_eq!(Algorithm::RS512, Algorithm::RS512);
-		assert_ne!(Algorithm::RS256, Algorithm::RS512);
-		assert_ne!(Algorithm::RS256, Algorithm::PS256);
-		assert_eq!(Algorithm::PS256, Algorithm::PS256);
-		assert_eq!(Algorithm::PS384, Algorithm::PS384);
-		assert_eq!(Algorithm::PS512, Algorithm::PS512);
-		assert_ne!(Algorithm::PS256, Algorithm::PS512);
-		assert_eq!(Algorithm::EdDSA, Algorithm::EdDSA);
-		assert_ne!(Algorithm::EdDSA, Algorithm::ES256);
-		assert_ne!(Algorithm::EdDSA, Algorithm::RS512);
-	}
-
-	#[test]
-	fn test_algorithm_clone() {
-		let alg = Algorithm::HS256;
-		let cloned = alg;
-		assert_eq!(alg, cloned);
 	}
 }

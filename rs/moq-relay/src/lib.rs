@@ -10,31 +10,38 @@
 //! which keeps the listeners, workers, and shutdown joins. `main.rs` is a thin
 //! wrapper over the two.
 
+#![warn(missing_docs)]
+
 pub mod auth;
 pub mod cache;
+/// Joining other relays into a cluster that shares one origin.
 pub mod cluster;
 mod config;
 mod connection;
-mod duration;
+mod critical;
 mod fetch;
+pub mod handoff;
 mod http_client;
+mod incoming;
 pub mod internal;
+pub mod limits;
 mod listener;
 mod nodes;
+mod refusals;
 mod relay;
 pub mod runtime;
 pub mod session;
-mod settings;
 pub mod shutdown;
+#[cfg(feature = "test-support")]
+pub mod sim;
+mod size;
 pub mod stats;
-#[cfg(test)]
-mod test_env;
 #[cfg(feature = "test-support")]
 mod test_support;
-#[cfg(all(target_os = "linux", feature = "_uring"))]
-pub mod uring;
+#[cfg(uring)]
+pub(crate) mod uring;
+/// The HTTP/HTTPS server: health, certificate fingerprint, announcements, fetch, and WebSocket sessions.
 pub mod web;
-#[cfg(feature = "websocket")]
 mod websocket;
 
 /// The shared default stream limit for MoQ clients and relays.
@@ -42,23 +49,28 @@ pub use moq_tokio::quic::DEFAULT_MAX_STREAMS;
 
 /// Default drain window for a shutdown GOAWAY: how long an accepted session may
 /// keep running after being told to leave, before being force-closed with
-/// [`moq_net::Error::GoawayTimeout`].
+/// [`moq_net::SessionError::GoawayTimeout`].
 pub const DEFAULT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Resolve an optional stats tier label. An absent or empty label selects the
 /// default unprefixed tier.
-fn configured_tier(label: Option<String>) -> moq_net::stats::Tier {
-	label.map(moq_net::stats::Tier::new).unwrap_or_default()
+fn configured_tier(label: Option<String>) -> Result<moq_net::stats::Tier, moq_net::path::Error> {
+	match label {
+		Some(label) => Ok(moq_net::stats::Tier::new(moq_net::Path::new(&label)?)),
+		None => Ok(Default::default()),
+	}
 }
 
 pub use config::*;
 pub use connection::*;
-pub use fetch::*;
+#[cfg(feature = "test-support")]
+pub use incoming::Accepted;
 pub use relay::*;
+pub use size::Size;
 #[cfg(feature = "test-support")]
 pub use test_support::*;
 
 /// The relay settings registry for composing a binary's CLI and TOML merge.
-pub fn settings() -> usage::config::Registry {
-	settings::Settings::SETTINGS_REGISTRY
+pub fn settings() -> usage_rs::config::Registry {
+	config::registry()
 }

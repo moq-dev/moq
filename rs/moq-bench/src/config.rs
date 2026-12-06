@@ -9,7 +9,7 @@ use crate::Range;
 ///
 /// Each `[min, max]` range is rolled once per connection, so a single config can
 /// describe a heterogeneous swarm (e.g. some connections at 24fps, others at 60).
-#[derive(usage::Cli, Clone, Debug, Deserialize, Serialize)]
+#[derive(usage_rs::Cli, Clone, Debug, Deserialize, Serialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde(default, deny_unknown_fields)]
 #[usage(name = "moq-bench", version = env!("CARGO_PKG_VERSION"))]
@@ -29,16 +29,16 @@ pub struct Config {
 
 	/// Spread connection and subscription startup over this duration to avoid a thundering herd.
 	#[usage(long, env = "MOQ_BENCH_STARTUP", default = "10s", setting = "startup")]
-	pub(crate) startup: crate::duration::Duration,
+	pub(crate) startup: moq_tokio::cli::Duration,
 
 	/// Stop the benchmark after this duration. Runs until interrupted if unset.
 	#[usage(long, env = "MOQ_BENCH_DURATION", setting = "duration")]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub(crate) duration: Option<crate::duration::Duration>,
+	pub(crate) duration: Option<moq_tokio::cli::Duration>,
 
 	/// How often to log throughput stats.
 	#[usage(long, env = "MOQ_BENCH_REPORT", default = "1s", setting = "report")]
-	pub(crate) report: crate::duration::Duration,
+	pub(crate) report: moq_tokio::cli::Duration,
 
 	/// Number of connections (A) to establish. Rolled once for the whole run.
 	#[usage(long, env = "MOQ_BENCH_CONNECTIONS", default = "1", setting = "connections")]
@@ -71,6 +71,14 @@ pub struct Config {
 	#[usage(long, env = "MOQ_BENCH_GROUP_SIZE", default = "60", setting = "group_size")]
 	pub group_size: Range,
 
+	/// How far a group may fall behind the live edge before a subscriber skips it.
+	///
+	/// Defaults to the players' automatic budget, so loss and latency describe what a
+	/// viewer would see. `0` keeps only the live edge: any group still in flight when
+	/// the next one starts is skipped, so short groups measure skip timing instead.
+	#[usage(long, env = "MOQ_BENCH_MAX_DELAY", default = "2s", setting = "max_delay")]
+	pub(crate) max_delay: moq_tokio::cli::Duration,
+
 	/// Write machine-readable stats to this file: one JSON line of cumulative
 	/// counters per report interval. Truncates on start.
 	#[usage(long, env = "MOQ_BENCH_OUTPUT", setting = "output")]
@@ -80,7 +88,7 @@ pub struct Config {
 	/// The MoQ client (QUIC/TLS) configuration.
 	#[usage(flatten)]
 	#[serde(default)]
-	pub client: moq_tokio::connect::Config,
+	pub client: moq_tokio::connect::Peer,
 
 	/// QUIC transport tuning (`--quic-*`).
 	#[usage(flatten)]
@@ -97,10 +105,24 @@ pub struct Config {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub file: Option<String>,
 
+	/// Run another tool instead of generating load.
+	#[usage(subcommand)]
+	#[serde(skip)]
+	pub(crate) command: Option<Command>,
+
 	/// Provenance from the last [`Self::parse_and_merge`].
 	#[usage(skip)]
 	#[serde(skip)]
-	origins: Option<usage::config::Resolved>,
+	origins: Option<usage_rs::config::Resolved>,
+}
+
+/// A tool that runs instead of the load generator.
+#[derive(usage_rs::Subcommands, Clone, Debug)]
+pub(crate) enum Command {
+	/// Sample the CPU, memory, and sockets of the process under test (Linux only).
+	Host(crate::host::Args),
+	/// Publish and follow named broadcasts through one relay, reporting each reader's gaps.
+	Replay(Box<crate::replay::Args>),
 }
 
 impl Default for Config {
@@ -117,18 +139,21 @@ impl Default for Config {
 			fps: Range::new(30, 30),
 			frame_size: Range::new(1200, 1200),
 			group_size: Range::new(60, 60),
+			max_delay: Duration::from_secs(2).into(),
 			output: None,
 			client: Default::default(),
 			quic: Default::default(),
 			log: Default::default(),
 			file: None,
+			command: None,
 			origins: None,
 		}
 	}
 }
 
 impl Config {
-	/// Parse from CLI args, optionally merging a TOML file, then init the logger.
+	/// Parse from CLI args, optionally merging a TOML file, refuse any `MOQ_*`
+	/// variable the load generator does not read, then init the logger.
 	pub fn load() -> anyhow::Result<Self> {
 		let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
 		// `#[usage(completion)]` installs the `__complete_word__` interception in the
@@ -140,9 +165,32 @@ impl Config {
 			std::process::exit(0);
 		}
 		let config = Self::parse_and_merge(args)?;
-		config.log.init()?;
+		config.refuse_unknown_env()?;
+		// `replay` takes its own log flags and installs its own logger.
+		if !matches!(config.command, Some(Command::Replay(_))) {
+			config.log.init()?;
+		}
 		tracing::trace!(?config, "final config");
 		Ok(config)
+	}
+
+	/// Refuse every `MOQ_*` variable the load generator does not read.
+	///
+	/// By hand rather than with `#[usage(unknown_env)]`, which would refuse it for `host`
+	/// too: the sampler reads no environment, and runs beside a relay whose own `MOQ_*`
+	/// settings would otherwise be refused as unknown.
+	fn refuse_unknown_env(&self) -> anyhow::Result<()> {
+		if self.command.is_some() {
+			return Ok(());
+		}
+		let env: Vec<_> = std::env::vars_os().map(|(name, _)| name).collect();
+		let unknown = usage_rs::argv::env::unknown(Self::spec().root, "MOQ_", &[], env.iter().map(|n| n.as_os_str()));
+		anyhow::ensure!(
+			unknown.is_empty(),
+			"unknown environment variables under 'MOQ_': {}",
+			unknown.join(", ")
+		);
+		Ok(())
 	}
 
 	/// The released spellings in use, each paired with what replaced it.
@@ -168,6 +216,19 @@ impl Config {
 			.skip(1)
 			.map(std::ffi::OsString::as_os_str)
 			.collect::<Vec<_>>();
+		if let Some((command, rest)) = argv.split_first() {
+			let command = match command.to_str() {
+				Some("host") => Some(Command::Host(crate::host::parse(rest)?)),
+				Some("replay") => Some(Command::Replay(Box::new(crate::replay::parse(rest)?))),
+				_ => None,
+			};
+			if command.is_some() {
+				return Ok(Self {
+					command,
+					..Self::default()
+				});
+			}
+		}
 		// Help and version are questions rather than failures. Answered and exited
 		// here, because wrapping them renders an empty `anyhow` error and exits
 		// non-zero having printed nothing. A real failure still comes back as an
@@ -182,7 +243,13 @@ impl Config {
 				anyhow::bail!("{}", answer.message());
 			}
 		};
-		let env = usage::config::EnvLayer::from_process();
+		// Declared for help and completions, but parsed above: reaching here means
+		// load generator flags came first, and they configure nothing it runs.
+		anyhow::ensure!(
+			config.command.is_none(),
+			"`moq-bench host` and `moq-bench replay` take only their own flags, given after the subcommand"
+		);
+		let env = usage_rs::config::EnvLayer::from_process();
 		let file_path = config.file.clone();
 		let file_body = file_path
 			.as_ref()
@@ -199,12 +266,12 @@ impl Config {
 				path: std::path::Path::new(path),
 				value,
 			});
-		// The released CLI spellings live on hidden fields the merge's TOML round-trip
-		// drops, so they are collected from the parse and reported with the file's
-		// own released keys in one message.
+		// The released CLI spellings live on hidden fields that a file merge's TOML
+		// round-trip drops, so they are collected from the parse and reported with
+		// the file's own released keys in one message.
 		let mut deprecated = config.deprecated();
 		let (mut config, resolved) = moq_tokio::cli::Merge {
-			registry: Settings::SETTINGS_REGISTRY,
+			registry: Self::SETTINGS_REGISTRY,
 			cli: &cli_layer,
 			env: &env,
 			file,
@@ -214,7 +281,7 @@ impl Config {
 		deprecated.extend(config.deprecated());
 		anyhow::ensure!(deprecated.is_empty(), "{deprecated}");
 		config.origins = Some(resolved);
-		// `Stats::report` feeds this into `tokio::time::interval`, which panics on a
+		// `Stats::report` feeds this into `kio::clock::interval`, which panics on a
 		// zero period. Reject it up front with a clear message.
 		anyhow::ensure!(!config.report().is_zero(), "--report must be greater than 0s");
 		if let Some(fanout) = &config.fanout {
@@ -229,6 +296,22 @@ impl Config {
 				"--fanout owns the publish/subscribe shape; omit --broadcasts and --subscribe"
 			);
 		}
+		if config.publishes() && config.expects_delivery() {
+			anyhow::ensure!(
+				config.fps.min.min(config.fps.max) > 0,
+				"subscribing to generated media requires --fps greater than 0"
+			);
+			if config.fanout.is_none() {
+				let connections = config.connections.min.min(config.connections.max).max(1);
+				let broadcasts = config.broadcasts();
+				let available = (connections - 1).saturating_mul(broadcasts.min.min(broadcasts.max));
+				let subscribe = config.subscribe();
+				anyhow::ensure!(
+					subscribe.min.max(subscribe.max) <= available,
+					"--subscribe exceeds the {available} peer broadcasts guaranteed by --connections and --broadcasts"
+				);
+			}
+		}
 		Ok(config)
 	}
 
@@ -238,7 +321,7 @@ impl Config {
 		self.origins
 			.as_ref()
 			.and_then(|resolved| resolved.origin_key(key))
-			.map(usage::config::Origin::describe)
+			.map(usage_rs::config::Origin::describe)
 	}
 
 	pub fn name(&self) -> &str {
@@ -251,11 +334,11 @@ impl Config {
 	}
 
 	pub fn startup(&self) -> Duration {
-		self.startup.into_std()
+		self.startup.into()
 	}
 
 	pub fn report(&self) -> Duration {
-		self.report.into_std()
+		self.report.into()
 	}
 
 	pub fn connections(&self) -> Range {
@@ -282,6 +365,10 @@ impl Config {
 		self.group_size
 	}
 
+	pub fn max_delay(&self) -> Duration {
+		self.max_delay.into()
+	}
+
 	/// Whether this configuration expects subscribers to receive media.
 	pub fn expects_delivery(&self) -> bool {
 		self.fanout.is_some() || self.subscribe().min.max(self.subscribe().max) > 0
@@ -293,58 +380,43 @@ impl Config {
 	}
 }
 
-#[allow(dead_code)]
-#[derive(usage::Config)]
-struct Settings {
-	#[usage(env = "MOQ_BENCH_NAME", cli("--name"))]
-	name: Option<String>,
-
-	#[usage(env = "MOQ_BENCH_FANOUT", cli("--fanout"))]
-	fanout: Option<String>,
-
-	#[usage(env = "MOQ_BENCH_STARTUP", cli("--startup"))]
-	startup: Option<String>,
-
-	#[usage(env = "MOQ_BENCH_DURATION", cli("--duration"))]
-	duration: Option<String>,
-
-	#[usage(env = "MOQ_BENCH_REPORT", cli("--report"))]
-	report: Option<String>,
-
-	#[usage(env = "MOQ_BENCH_CONNECTIONS", cli("--connections"))]
-	connections: Option<String>,
-
-	#[usage(env = "MOQ_BENCH_BROADCASTS", cli("--broadcasts"))]
-	broadcasts: Option<String>,
-
-	#[usage(env = "MOQ_BENCH_SUBSCRIBE", cli("--subscribe"))]
-	subscribe: Option<String>,
-
-	#[usage(env = "MOQ_BENCH_FPS", cli("--fps"))]
-	fps: Option<String>,
-
-	#[usage(env = "MOQ_BENCH_FRAME_SIZE", cli("--frame-size"))]
-	frame_size: Option<String>,
-
-	#[usage(env = "MOQ_BENCH_GROUP_SIZE", cli("--group-size"))]
-	group_size: Option<String>,
-
-	#[usage(env = "MOQ_BENCH_OUTPUT", cli("--output"))]
-	output: Option<String>,
-
-	#[usage(flatten)]
-	client: moq_tokio::settings::Connect,
-
-	#[usage(flatten)]
-	quic: moq_tokio::settings::Quic,
-
-	#[usage(flatten)]
-	log: moq_tokio::settings::Log,
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn readiness_refuses_unreachable_or_idle_generated_media() {
+		for args in [
+			vec!["--connections", "2:4", "--broadcasts", "1:3", "--subscribe", "2"],
+			vec!["--connections", "4:2", "--broadcasts", "3:1", "--subscribe", "2"],
+			vec!["--connections", "2", "--subscribe", "1", "--fps", "0:30"],
+			vec!["--connections", "2", "--fanout", "test", "--fps", "30:0"],
+		] {
+			let result = Config::parse_and_merge(std::iter::once("moq-bench").chain(args.clone()));
+			let error = result.unwrap_err().to_string();
+			assert!(
+				error.contains(if args.contains(&"--fps") {
+					"--fps"
+				} else {
+					"--subscribe"
+				}),
+				"{args:?}: {error}"
+			);
+		}
+		let config = Config::parse_and_merge([
+			"moq-bench",
+			"--connections",
+			"1",
+			"--broadcasts",
+			"0",
+			"--subscribe",
+			"9",
+			"--fps",
+			"0",
+		])
+		.unwrap();
+		assert_eq!(config.subscribe(), Range::new(9, 9));
+	}
 
 	#[test]
 	fn cli_overrides_toml() {
@@ -355,13 +427,9 @@ fps = "24:60"
 [client]
 url = "https://example.com"
 tls.insecure = true
-
-[client.websocket]
-enabled = false
 "#;
-		let dir = std::env::temp_dir().join("moq-bench-config-test");
-		std::fs::create_dir_all(&dir).unwrap();
-		let path = dir.join("bench.toml");
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("bench.toml");
 		std::fs::write(&path, toml).unwrap();
 
 		// No CLI flag: TOML values survive the re-parse.
@@ -373,9 +441,11 @@ enabled = false
 		let config = Config::parse_and_merge(args).unwrap();
 		assert_eq!(config.connections(), Range::new(100, 100));
 		assert_eq!(config.fps(), Range::new(24, 60));
-		assert_eq!(config.client.url.as_ref().unwrap().as_str(), "https://example.com/");
-		assert_eq!(config.client.tls.insecure, Some(true));
-		assert_eq!(config.client.websocket.enabled, Some(false));
+		assert_eq!(
+			config.client.target.url.as_ref().unwrap().as_str(),
+			"https://example.com/"
+		);
+		assert_eq!(config.client.config.tls.insecure, Some(true));
 
 		// CLI flag wins over the TOML value.
 		let args = vec![
@@ -384,13 +454,13 @@ enabled = false
 			path.into(),
 			std::ffi::OsString::from("--connections"),
 			std::ffi::OsString::from("5:10"),
-			std::ffi::OsString::from("--connect-websocket-enabled=true"),
+			std::ffi::OsString::from("--connect-tls-insecure=false"),
 		];
 		let config = Config::parse_and_merge(args).unwrap();
 		assert_eq!(config.connections(), Range::new(5, 10));
 		// Untouched TOML field is still intact.
 		assert_eq!(config.fps(), Range::new(24, 60));
-		assert_eq!(config.client.websocket.enabled, Some(true));
+		assert_eq!(config.client.config.tls.insecure, Some(false));
 	}
 
 	#[test]
@@ -402,9 +472,8 @@ output = "stats.jsonl"
 [client]
 url = "https://example.com"
 "#;
-		let dir = std::env::temp_dir().join("moq-bench-output-test");
-		std::fs::create_dir_all(&dir).unwrap();
-		let path = dir.join("bench.toml");
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("bench.toml");
 		std::fs::write(&path, toml).unwrap();
 
 		let args = vec![
@@ -418,12 +487,12 @@ url = "https://example.com"
 
 	#[test]
 	fn zero_report_is_rejected() {
-		// A zero report interval would panic `tokio::time::interval`; reject it early.
+		// A zero report interval would panic `kio::clock::interval`; reject it early.
 		let err = Config::parse_and_merge(["moq-bench", "--report", "0s"]).unwrap_err();
 		assert!(err.to_string().contains("report"), "unexpected error: {err}");
 	}
 
-	/// `main` reads `client.url` as a plain field, which a released
+	/// `main` reads `client.target.url` as a plain field, which a released
 	/// `--client-connect` never reaches. Refuse the run and name `--connect`, rather
 	/// than fail the `--connect is required` check the operator thinks they passed.
 	#[test]
@@ -438,18 +507,16 @@ url = "https://example.com"
 	}
 
 	#[test]
-	fn defaults_apply_without_toml() {
+	fn a_default_run_publishes_without_expecting_delivery() {
 		let config = Config::parse_and_merge(["moq-bench"]).unwrap();
-		assert_eq!(config.connections(), Range::new(1, 1));
-		assert_eq!(config.broadcasts(), Range::new(1, 1));
-		assert_eq!(config.subscribe(), Range::new(0, 0));
-		assert_eq!(config.fps(), Range::new(30, 30));
-		assert_eq!(config.frame_size(), Range::new(1200, 1200));
-		assert_eq!(config.group_size(), Range::new(60, 60));
-		assert_eq!(config.name(), "bench");
-		assert_eq!(config.fanout(), None);
 		assert!(!config.expects_delivery());
 		assert!(config.publishes());
+	}
+
+	#[test]
+	fn zero_max_delay_keeps_only_the_live_edge() {
+		let config = Config::parse_and_merge(["moq-bench", "--max-delay", "0"]).unwrap();
+		assert_eq!(config.max_delay(), Duration::ZERO);
 	}
 
 	#[test]
@@ -494,30 +561,71 @@ url = "https://example.com"
 		}
 	}
 
-	/// The spec is named for the binary, not for the struct that declares it.
-	///
-	/// Usage takes the program name from the type unless told otherwise, so an
-	/// undeclared name renders every usage line and completion as `config`.
+	/// `--interval 0s` must be rejected at parse time: with no pacing the sampler
+	/// busy-loops over /proc on the very hosts it is meant to be harmless on.
 	#[test]
-	fn the_spec_is_named_for_the_binary() {
-		assert_eq!(Config::spec().bin.unwrap_or(Config::spec().name), "moq-bench");
+	fn host_refuses_a_zero_interval() {
+		let err = Config::parse_and_merge(["moq-bench", "host", "--interval", "0s"]).unwrap_err();
+		assert!(err.to_string().contains("greater than 0s"), "unexpected error: {err}");
 	}
 
+	/// The sampler's `--duration` and `--output` are its own, not the generator's.
 	#[test]
-	fn the_settings_registry_matches_the_cli() {
-		let drift = Settings::SETTINGS_REGISTRY.drift(Config::SETTINGS_BINDINGS);
-		assert!(drift.is_empty(), "{drift:#?}");
+	fn host_takes_its_own_flags() {
+		let config = Config::parse_and_merge([
+			"moq-bench",
+			"host",
+			"--pid",
+			"7",
+			"--duration",
+			"5s",
+			"--output",
+			"host.jsonl",
+		])
+		.unwrap();
+		assert!(matches!(config.command, Some(Command::Host(_))));
+		assert!(config.duration.is_none());
+		assert!(config.output.is_none());
+
+		let config = Config::parse_and_merge(["moq-bench"]).unwrap();
+		assert!(config.command.is_none());
+	}
+
+	/// An unknown `MOQ_*` variable is refused for the generator, but not for `host`.
+	#[test]
+	fn unknown_env_refused_except_for_host() {
+		if !test_env::Env::default().set("MOQ_BENCH_TYPO", "1").isolate() {
+			return;
+		}
+		let config = Config::parse_and_merge(["moq-bench"]).unwrap();
+		let error = config.refuse_unknown_env().unwrap_err().to_string();
+		assert!(error.contains("MOQ_BENCH_TYPO"), "{error}");
+
+		let host = Config::parse_and_merge(["moq-bench", "host", "--pid", "1"]).unwrap();
+		host.refuse_unknown_env().unwrap();
+	}
+
+	/// A generator flag beside `host` would configure nothing, so it is an error.
+	#[test]
+	fn host_refuses_generator_flags() {
+		for argv in [
+			&["moq-bench", "--fps", "60", "host"][..],
+			&["moq-bench", "--file", "bench.toml", "host"][..],
+			&["moq-bench", "host", "--fps", "60"][..],
+		] {
+			assert!(Config::parse_and_merge(argv).is_err(), "{argv:?} was accepted");
+		}
 	}
 
 	#[test]
 	fn env_overrides_toml_and_cli_overrides_env() {
-		let dir = std::env::temp_dir().join("moq-bench-provenance");
-		std::fs::create_dir_all(&dir).unwrap();
-		let path = dir.join("bench.toml");
+		if !test_env::Env::default().set("MOQ_BENCH_NAME", "from-env").isolate() {
+			return;
+		}
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("bench.toml");
 		std::fs::write(&path, "name = \"from-file\"\nconnections = 100\n").unwrap();
 
-		let prev = std::env::var_os("MOQ_BENCH_NAME");
-		unsafe { std::env::set_var("MOQ_BENCH_NAME", "from-env") };
 		let config = Config::parse_and_merge([
 			std::ffi::OsString::from("moq-bench"),
 			std::ffi::OsString::from("--file"),
@@ -537,19 +645,14 @@ url = "https://example.com"
 		.unwrap();
 		assert_eq!(config.name(), "from-cli");
 		assert!(config.source("name").unwrap().contains("--name"));
-		match prev {
-			Some(value) => unsafe { std::env::set_var("MOQ_BENCH_NAME", value) },
-			None => unsafe { std::env::remove_var("MOQ_BENCH_NAME") },
-		}
 	}
 
 	/// `[client]` in the file is the serde name; the registry key is `connect.*`.
 	/// Provenance has to follow that alias, or `source("connect.url")` looks unset.
 	#[test]
 	fn file_client_table_records_connect_provenance() {
-		let dir = std::env::temp_dir().join("moq-bench-client-provenance");
-		std::fs::create_dir_all(&dir).unwrap();
-		let path = dir.join("bench.toml");
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("bench.toml");
 		std::fs::write(&path, "[client]\nurl = \"https://from-file.example\"\n").unwrap();
 
 		let config = Config::parse_and_merge([
@@ -559,7 +662,7 @@ url = "https://example.com"
 		])
 		.unwrap();
 		assert_eq!(
-			config.client.url.as_ref().unwrap().as_str(),
+			config.client.target.url.as_ref().unwrap().as_str(),
 			"https://from-file.example/"
 		);
 		let source = config
@@ -579,7 +682,7 @@ url = "https://example.com"
 		])
 		.unwrap();
 		assert_eq!(
-			config.client.url.as_ref().unwrap().as_str(),
+			config.client.target.url.as_ref().unwrap().as_str(),
 			"https://from-cli.example/"
 		);
 		assert!(

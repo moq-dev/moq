@@ -184,8 +184,583 @@ fn run(data: &[u8]) -> crate::catalog::hang::Catalog {
 	let mut mkv = crate::container::mkv::Import::new(broadcast, catalog.reserve());
 	let buf = bytes::BytesMut::from(data);
 	mkv.decode(&buf).expect("decode");
-	mkv.finish().expect("finish");
+	let _finished = mkv.finish().expect("finish");
 	catalog.snapshot()
+}
+
+// A supported malformed track must fail the import, even beside a usable track.
+fn assert_out_of_range(track: MatroskaSpec, field: &str) {
+	for reverse in [false, true] {
+		let mut tracks = vec![track_entry_audio_opus(1, 48_000.0, 2), track.clone()];
+		if reverse {
+			tracks.reverse();
+		}
+		let data = MkvBuilder::new()
+			.header("matroska")
+			.segment_start()
+			.info(1_000_000)
+			.tracks(tracks)
+			.segment_end()
+			.build();
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let mut import = super::Import::new(broadcast, catalog.reserve());
+		let result = import.decode(&data).and_then(|()| import.finish().map(drop));
+		assert!(
+			matches!(&result, Err(crate::Error::Mkv(super::Error::ValueOutOfRange(name))) if *name == field),
+			"{field}, reverse {reverse}: {result:?}"
+		);
+	}
+}
+
+#[test]
+fn numeric_range_pixel_width() {
+	for value in [u64::from(u32::MAX) + 1, u64::MAX] {
+		assert_out_of_range(track_entry_video_vp9(2, value, 1080), "PixelWidth");
+	}
+}
+
+#[test]
+fn numeric_range_pixel_height() {
+	for value in [u64::from(u32::MAX) + 1, u64::MAX] {
+		assert_out_of_range(track_entry_video_vp9(2, 1920, value), "PixelHeight");
+	}
+}
+
+#[test]
+fn numeric_range_channels() {
+	for value in [u64::from(u32::MAX) + 1, u64::MAX] {
+		assert_out_of_range(track_entry_audio_mp3(2, 48_000.0, value), "Channels");
+	}
+}
+
+#[test]
+fn numeric_range_sampling_frequency() {
+	for value in [
+		f64::from(u32::MAX) + 0.5,
+		f64::from(u32::MAX) + 1.0,
+		-1.0,
+		f64::NAN,
+		f64::INFINITY,
+		f64::NEG_INFINITY,
+	] {
+		assert_out_of_range(track_entry_audio_mp3(2, value, 2), "SamplingFrequency");
+	}
+}
+
+#[test]
+fn numeric_range_representable_values_keep_existing_conversion() {
+	for (size, rate, channels) in [
+		(0, 0.0, 0),
+		(u32::MAX, f64::from(u32::MAX), u32::MAX),
+		(1920, 44_100.5, 2),
+	] {
+		let data = MkvBuilder::new()
+			.header("matroska")
+			.segment_start()
+			.info(1_000_000)
+			.tracks(vec![
+				track_entry_video_vp9(1, u64::from(size), u64::from(size)),
+				track_entry_audio_mp3(2, rate, u64::from(channels)),
+			])
+			.segment_end()
+			.build();
+		let catalog = run(&data);
+		let video = catalog.video.renditions.values().next().unwrap();
+		assert_eq!((video.coded_width, video.coded_height), (Some(size), Some(size)));
+		let audio = catalog.audio.renditions.values().next().unwrap();
+		assert_eq!((audio.sample_rate, audio.channel_count), (rate as u32, channels));
+	}
+}
+
+#[test]
+fn numeric_range_unsupported_codecs_are_refused() {
+	use MatroskaSpec::*;
+	for (kind, codec, fields) in [
+		(
+			1,
+			"V_UNKNOWN",
+			Video(Master::Full(vec![PixelWidth(u64::MAX), PixelHeight(u64::MAX)])),
+		),
+		(
+			2,
+			"A_UNKNOWN",
+			Audio(Master::Full(vec![Channels(u64::MAX), SamplingFrequency(f64::INFINITY)])),
+		),
+	] {
+		let unsupported = TrackEntry(Master::Full(vec![
+			TrackNumber(2),
+			TrackType(kind),
+			CodecID(codec.into()),
+			fields,
+		]));
+		for reverse in [false, true] {
+			let mut tracks = vec![track_entry_audio_opus(1, 48_000.0, 2), unsupported.clone()];
+			if reverse {
+				tracks.reverse();
+			}
+			let data = MkvBuilder::new()
+				.header("matroska")
+				.segment_start()
+				.info(1_000_000)
+				.tracks(tracks)
+				.segment_end()
+				.build();
+			for initial in [false, true] {
+				let error = import_result(&data, initial).unwrap_err();
+				assert!(
+					matches!(&error,
+						crate::Error::Mkv(super::Error::UnsupportedVideoCodec(name) | super::Error::UnsupportedAudioCodec(name)) if name == codec
+					),
+					"{codec}, reverse {reverse}, initial {initial}: {error:?}"
+				);
+			}
+		}
+	}
+}
+
+#[test]
+fn numeric_range_validates_fields_without_overriding_codec_config() {
+	use crate::codec::h264;
+	use MatroskaSpec::*;
+	use bytes::Bytes;
+
+	let avcc = h264::build_avcc(
+		&[Bytes::from_static(h264::fixtures::SPS_IPB)],
+		&[Bytes::from_static(h264::fixtures::PPS)],
+	)
+	.unwrap();
+	let video = TrackEntry(Master::Full(vec![
+		TrackNumber(2),
+		TrackType(1),
+		CodecID("V_MPEG4/ISO/AVC".into()),
+		CodecPrivate(avcc.to_vec()),
+		Video(Master::Full(vec![PixelWidth(1920), PixelHeight(1080)])),
+	]));
+	let aac = TrackEntry(Master::Full(vec![
+		TrackNumber(2),
+		TrackType(2),
+		CodecID("A_AAC".into()),
+		CodecPrivate(vec![0x11, 0x90]),
+		Audio(Master::Full(vec![])),
+	]));
+	for (track, is_video) in [
+		(video, true),
+		(track_entry_audio_opus(2, 48_000.0, 2), false),
+		(track_entry_audio_flac(2, 48_000, 2), false),
+		(aac, false),
+	] {
+		let cases = if is_video {
+			vec![
+				(vec![PixelWidth(1920), PixelHeight(1080)], None),
+				(vec![PixelWidth(u64::MAX), PixelHeight(1080)], Some("PixelWidth")),
+				(vec![PixelWidth(1920), PixelHeight(u64::MAX)], Some("PixelHeight")),
+			]
+		} else {
+			vec![
+				(vec![SamplingFrequency(44_100.0), Channels(6)], None),
+				(
+					vec![SamplingFrequency(f64::INFINITY), Channels(2)],
+					Some("SamplingFrequency"),
+				),
+				(vec![SamplingFrequency(48_000.0), Channels(u64::MAX)], Some("Channels")),
+			]
+		};
+		for (fields, error) in cases {
+			let mut track = track.clone();
+			let TrackEntry(Master::Full(children)) = &mut track else {
+				unreachable!()
+			};
+			for child in children {
+				if let Video(Master::Full(value)) | Audio(Master::Full(value)) = child {
+					*value = fields.clone();
+				}
+			}
+			if let Some(field) = error {
+				assert_out_of_range(track, field);
+				continue;
+			}
+			let data = MkvBuilder::new()
+				.header("matroska")
+				.segment_start()
+				.info(1_000_000)
+				.tracks(vec![track])
+				.segment_end()
+				.build();
+			let catalog = run(&data);
+			if is_video {
+				let video = catalog.video.renditions.values().next().unwrap();
+				assert_eq!((video.coded_width, video.coded_height), (Some(64), Some(64)));
+			} else {
+				let audio = catalog.audio.renditions.values().next().unwrap();
+				assert_eq!((audio.sample_rate, audio.channel_count), (48_000, 2));
+			}
+		}
+	}
+}
+
+#[test]
+fn codec_private_resolves_display_aspect() {
+	use crate::codec::{h264, h265};
+	use bytes::Bytes;
+	for (avc, hevc, expected) in [
+		(h264::fixtures::SPS_IPB, h265::fixtures::SPS_NVENC, (None, None)),
+		(
+			h264::fixtures::SPS_ANAMORPHIC,
+			h265::fixtures::SPS_ANAMORPHIC,
+			(Some(16), Some(9)),
+		),
+	] {
+		let avcc = h264::build_avcc(&[Bytes::from_static(avc)], &[Bytes::from_static(h264::fixtures::PPS)]).unwrap();
+		let hvcc = h265::build_hvcc(
+			&[Bytes::from_static(h265::fixtures::VPS)],
+			&[Bytes::from_static(hevc)],
+			&[Bytes::from_static(h265::fixtures::PPS)],
+		)
+		.unwrap();
+		for (codec_id, private) in [("V_MPEG4/ISO/AVC", avcc), ("V_MPEGH/ISO/HEVC", hvcc)] {
+			let (width, height) = match expected {
+				(None, None) if codec_id == "V_MPEG4/ISO/AVC" => (64, 64),
+				(None, None) => (1280, 720),
+				_ => (1440, 1080),
+			};
+			let data = MkvBuilder::new()
+				.header("matroska")
+				.segment_start()
+				.info(1_000_000)
+				.tracks(vec![MatroskaSpec::TrackEntry(Master::Full(vec![
+					MatroskaSpec::TrackNumber(1),
+					MatroskaSpec::TrackUID(1),
+					MatroskaSpec::TrackType(1),
+					MatroskaSpec::CodecID(codec_id.into()),
+					MatroskaSpec::CodecPrivate(private.to_vec()),
+					MatroskaSpec::Video(Master::Full(vec![
+						MatroskaSpec::PixelWidth(width),
+						MatroskaSpec::PixelHeight(height),
+					])),
+				]))])
+				.segment_end()
+				.build();
+			let catalog = run(&data);
+			let config = catalog.video.renditions.values().next().unwrap();
+			assert_eq!(
+				(config.display_aspect_width, config.display_aspect_height),
+				expected,
+				"{codec_id}"
+			);
+		}
+	}
+}
+
+fn aspect_file(codec_id: &str, private: Option<Vec<u8>>, extra: Vec<MatroskaSpec>) -> Vec<u8> {
+	let mut video = vec![MatroskaSpec::PixelWidth(1440), MatroskaSpec::PixelHeight(1080)];
+	video.extend(extra);
+	let mut track = vec![
+		MatroskaSpec::TrackNumber(1),
+		MatroskaSpec::TrackUID(1),
+		MatroskaSpec::TrackType(1),
+		MatroskaSpec::CodecID(codec_id.into()),
+		MatroskaSpec::Video(Master::Full(video)),
+	];
+	if let Some(private) = private {
+		track.push(MatroskaSpec::CodecPrivate(private));
+	}
+	MkvBuilder::new()
+		.header("matroska")
+		.segment_start()
+		.info(1_000_000)
+		.tracks(vec![MatroskaSpec::TrackEntry(Master::Full(track))])
+		.segment_end()
+		.build()
+}
+
+#[test]
+fn container_aspect_display_dimensions_and_crop() {
+	use MatroskaSpec::*;
+	let cases = [
+		(vec![DisplayWidth(1920), DisplayHeight(1080)], (Some(16), Some(9))),
+		(vec![DisplayWidth(1080), DisplayHeight(1080)], (Some(1), Some(1))),
+		(vec![DisplayWidth(1920)], (Some(16), Some(9))),
+		(vec![DisplayHeight(810)], (Some(16), Some(9))),
+		(vec![], (None, None)),
+		(vec![DisplayWidth(2880), DisplayHeight(2160)], (None, None)),
+		// The catalog has no crop, so a crop with default display dimensions keeps square samples
+		// and the whole picture keeps its shape instead of being squeezed into the cropped ratio.
+		(vec![PixelCropRight(360)], (None, None)),
+		(vec![PixelCropLeft(180), PixelCropRight(180)], (None, None)),
+		(vec![PixelCropTop(135), PixelCropBottom(135)], (None, None)),
+		(vec![PixelCropRight(720), PixelCropBottom(540)], (None, None)),
+		(
+			vec![PixelCropRight(360), DisplayWidth(1080), DisplayHeight(1080)],
+			(None, None),
+		),
+		// A 1080x1080 crop displayed at 1440x1080 has 4:3 samples, so the whole 1440x1080 is 16:9.
+		(
+			vec![PixelCropRight(360), DisplayWidth(1440), DisplayHeight(1080)],
+			(Some(16), Some(9)),
+		),
+		(vec![PixelCropRight(360), DisplayWidth(1440)], (Some(16), Some(9))),
+		(
+			vec![PixelCropRight(360), DisplayWidth(1920), DisplayHeight(1080)],
+			(Some(64), Some(27)),
+		),
+	];
+	for (extra, expected) in cases {
+		// AV1 has no SPS aspect; VP9 uses the same container metadata path.
+		for (codec, private) in [("V_AV1", Some(vec![0x81, 0, 0, 0])), ("V_VP9", None)] {
+			let catalog = run(&aspect_file(codec, private, extra.clone()));
+			let config = catalog.video.renditions.values().next().unwrap();
+			assert_eq!(
+				(config.display_aspect_width, config.display_aspect_height),
+				expected,
+				"{codec} {extra:?}"
+			);
+		}
+	}
+	for unit in 1..=4 {
+		let data = aspect_file(
+			"V_VP9",
+			None,
+			vec![DisplayUnit(unit), DisplayWidth(16), DisplayHeight(9)],
+		);
+		let catalog = run(&data);
+		let config = catalog.video.renditions.values().next().unwrap();
+		assert_eq!(
+			(config.display_aspect_width, config.display_aspect_height),
+			(Some(16), Some(9)),
+			"unit {unit}"
+		);
+	}
+}
+
+fn assert_invalid_aspect(data: &[u8], context: &str) {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut import = super::Import::new(broadcast, catalog.reserve());
+	let result = import.decode(data).and_then(|()| import.finish().map(drop));
+	assert!(
+		matches!(result, Err(crate::Error::Mkv(super::Error::InvalidAspect(_)))),
+		"{context}: {result:?}"
+	);
+}
+
+#[test]
+fn container_aspect_refuses_missing_nonpixel_dimensions() {
+	use MatroskaSpec::*;
+	for unit in 1..=4 {
+		for extra in [vec![], vec![DisplayWidth(16)], vec![DisplayHeight(9)]] {
+			let mut fields = vec![DisplayUnit(unit)];
+			fields.extend(extra);
+			assert_invalid_aspect(&aspect_file("V_VP9", None, fields), &format!("unit {unit}"));
+		}
+	}
+}
+
+#[test]
+fn container_aspect_malformed_track_is_not_skipped() {
+	use MatroskaSpec::*;
+	for reverse in [false, true] {
+		let mut tracks = vec![
+			track_entry_audio_opus(1, 48000.0, 2),
+			TrackEntry(Master::Full(vec![
+				TrackNumber(2),
+				TrackUID(2),
+				TrackType(1),
+				CodecID("V_VP9".into()),
+				Video(Master::Full(vec![
+					PixelWidth(1440),
+					PixelHeight(1080),
+					DisplayUnit(1),
+					DisplayWidth(16),
+				])),
+			])),
+		];
+		if reverse {
+			tracks.reverse();
+		}
+		let data = MkvBuilder::new()
+			.header("matroska")
+			.segment_start()
+			.info(1_000_000)
+			.tracks(tracks)
+			.segment_end()
+			.build();
+		assert_invalid_aspect(&data, &format!("reverse {reverse}"));
+	}
+}
+
+#[tokio::test]
+async fn container_aspect_unsupported_role_keeps_audio() {
+	use MatroskaSpec::*;
+	for reverse in [false, true] {
+		let mut tracks = vec![
+			track_entry_audio_opus(1, 48000.0, 2),
+			TrackEntry(Master::Full(vec![
+				TrackNumber(2),
+				TrackUID(2),
+				TrackType(18),
+				CodecID("V_UNKNOWN".into()),
+				Video(Master::Full(vec![PixelWidth(0), PixelHeight(1080)])),
+			])),
+		];
+		if reverse {
+			tracks.reverse();
+		}
+		let data = MkvBuilder::new()
+			.header("matroska")
+			.segment_start()
+			.info(1_000_000)
+			.tracks(tracks)
+			.cluster(0, || vec![simple_block(1, 0, true, b"opus")])
+			.segment_end()
+			.build();
+		let catalog = run(&data);
+		assert_eq!(catalog.audio.renditions.len(), 1);
+		assert!(catalog.video.renditions.is_empty());
+		let imported = import_chunked(&data, data.len()).await;
+		assert!(imported.refused.is_none());
+		assert_eq!(imported.published.len(), 1);
+		assert_eq!(imported.published.values().next().unwrap(), &[0]);
+	}
+}
+
+#[test]
+#[tracing_test::traced_test]
+fn container_aspect_matroska_keeps_sps() {
+	use crate::codec::{h264, h265};
+	use bytes::Bytes;
+	let avcc = h264::build_avcc(
+		&[Bytes::from_static(h264::fixtures::SPS_ANAMORPHIC)],
+		&[Bytes::from_static(h264::fixtures::PPS)],
+	)
+	.unwrap();
+	let hvcc = h265::build_hvcc(
+		&[Bytes::from_static(h265::fixtures::VPS)],
+		&[Bytes::from_static(h265::fixtures::SPS_ANAMORPHIC)],
+		&[Bytes::from_static(h265::fixtures::PPS)],
+	)
+	.unwrap();
+	for (codec, private) in [("V_MPEG4/ISO/AVC", avcc), ("V_MPEGH/ISO/HEVC", hvcc)] {
+		let catalog = run(&aspect_file(
+			codec,
+			Some(private.to_vec()),
+			vec![MatroskaSpec::DisplayWidth(1080), MatroskaSpec::DisplayHeight(1080)],
+		));
+		let config = catalog.video.renditions.values().next().unwrap();
+		assert_eq!(
+			(config.display_aspect_width, config.display_aspect_height),
+			(Some(16), Some(9))
+		);
+	}
+	logs_assert(|lines| {
+		let conflicts = lines
+			.iter()
+			.filter(|line| line.contains("display aspect disagrees") && line.contains("Matroska"))
+			.count();
+		if conflicts == 2 {
+			Ok(())
+		} else {
+			Err(format!("expected two SPS conflicts, got {conflicts}"))
+		}
+	});
+}
+
+#[test]
+fn container_aspect_absent_preserves_pixel_dimensions() {
+	use MatroskaSpec::*;
+	for (fields, expected) in [
+		(vec![], (None, None)),
+		(vec![PixelWidth(0), PixelHeight(1080)], (Some(0), Some(1080))),
+		(vec![PixelWidth(1440)], (Some(1440), None)),
+		(vec![PixelHeight(0)], (None, Some(0))),
+		// A crop with default display dimensions is never read, so it is not validated.
+		(
+			vec![PixelWidth(1440), PixelHeight(1080), PixelCropRight(u64::MAX)],
+			(Some(1440), Some(1080)),
+		),
+	] {
+		let data = MkvBuilder::new()
+			.header("matroska")
+			.segment_start()
+			.info(1_000_000)
+			.tracks(vec![TrackEntry(Master::Full(vec![
+				TrackNumber(1),
+				TrackUID(1),
+				TrackType(1),
+				CodecID("V_VP9".into()),
+				Video(Master::Full(fields)),
+			]))])
+			.segment_end()
+			.build();
+		let catalog = run(&data);
+		let config = catalog.video.renditions.values().next().unwrap();
+		assert_eq!((config.coded_width, config.coded_height), expected);
+		assert_eq!(
+			(config.display_aspect_width, config.display_aspect_height),
+			(None, None)
+		);
+	}
+}
+
+#[test]
+fn container_aspect_uncropped_display_needs_no_pixel_size() {
+	use MatroskaSpec::*;
+	for fields in [
+		vec![DisplayWidth(16), DisplayHeight(9)],
+		vec![PixelWidth(0), PixelHeight(1080), DisplayWidth(16), DisplayHeight(9)],
+		vec![DisplayUnit(1), DisplayWidth(16), DisplayHeight(9)],
+	] {
+		let data = MkvBuilder::new()
+			.header("matroska")
+			.segment_start()
+			.info(1_000_000)
+			.tracks(vec![TrackEntry(Master::Full(vec![
+				TrackNumber(1),
+				TrackUID(1),
+				TrackType(1),
+				CodecID("V_VP9".into()),
+				Video(Master::Full(fields)),
+			]))])
+			.segment_end()
+			.build();
+		let catalog = run(&data);
+		let config = catalog.video.renditions.values().next().unwrap();
+		assert_eq!(
+			(config.display_aspect_width, config.display_aspect_height),
+			(Some(16), Some(9))
+		);
+	}
+}
+
+#[test]
+fn container_aspect_matroska_rejects_invalid_dimensions() {
+	use MatroskaSpec::*;
+	for fields in [
+		vec![DisplayWidth(0)],
+		vec![DisplayHeight(0)],
+		vec![DisplayWidth(u64::MAX), DisplayHeight(1)],
+		vec![DisplayUnit(5), DisplayWidth(16), DisplayHeight(9)],
+		// A crop read to scale explicit display dimensions must leave a picture.
+		vec![PixelCropRight(1440), DisplayWidth(16)],
+		vec![PixelCropLeft(1), PixelCropRight(u64::MAX), DisplayWidth(16)],
+		vec![PixelCropTop(1081), DisplayHeight(9)],
+		vec![PixelCropBottom(1080), DisplayHeight(9)],
+		vec![
+			DisplayUnit(1),
+			PixelCropRight(u64::MAX),
+			DisplayWidth(16),
+			DisplayHeight(9),
+		],
+	] {
+		assert_invalid_aspect(&aspect_file("V_VP9", None, fields.clone()), &format!("{fields:?}"));
+	}
+	let data = aspect_file("V_VP9", None, vec![DisplayWidth(u64::MAX), DisplayHeight(u64::MAX)]);
+	let catalog = run(&data);
+	let config = catalog.video.renditions.values().next().unwrap();
+	assert_eq!(
+		(config.display_aspect_width, config.display_aspect_height),
+		(Some(1), Some(1))
+	);
 }
 
 #[test]
@@ -252,18 +827,16 @@ async fn public_container_preserves_loc_for_mkv() {
 	let reserved = catalog.reserve();
 	let mut import = super::Import::new(broadcast, reserved).with_container(hang::catalog::Container::Loc);
 	import.decode(&data).unwrap();
-	import.finish().unwrap();
+	let _finished = import.finish().unwrap();
 
 	let snapshot = catalog.snapshot();
 	let (name, config) = snapshot.video.renditions.iter().next().unwrap();
 	assert_eq!(config.container, Container::Loc);
 
 	let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
-	let mut media = crate::container::Consumer::new(
-		track,
-		crate::catalog::hang::Container::Loc(crate::container::Kind::Data),
-	);
-	let frame = tokio::time::timeout(std::time::Duration::from_secs(1), media.read())
+	let mut media =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::loc(crate::container::Kind::Data));
+	let frame = kio::clock::timeout(std::time::Duration::from_secs(1), media.read_frame())
 		.await
 		.unwrap()
 		.unwrap()
@@ -308,19 +881,29 @@ fn test_vp9_opus_catalog() {
 #[test]
 fn test_opus_catalog_rate_is_decoder_rate() {
 	// A 44.1 kHz input rate is informational; the catalog still reports the decoder's 48 kHz.
-	let data = MkvBuilder::new()
-		.header("webm")
-		.segment_start()
-		.info(1_000_000)
-		.tracks(vec![track_entry_audio_opus(1, 44100.0, 2)])
-		.cluster(0, || vec![simple_block(1, 0, true, b"opus")])
-		.segment_end()
-		.build();
+	for header in [true, false] {
+		let MatroskaSpec::TrackEntry(Master::Full(mut fields)) = track_entry_audio_opus(1, 44100.0, 2) else {
+			unreachable!()
+		};
+		if !header {
+			fields.retain(|field| !matches!(field, MatroskaSpec::CodecPrivate(_)));
+		}
+		let data = MkvBuilder::new()
+			.header("webm")
+			.segment_start()
+			.info(1_000_000)
+			.tracks(vec![MatroskaSpec::TrackEntry(Master::Full(fields))])
+			.cluster(0, || vec![simple_block(1, 0, true, b"opus")])
+			.segment_end()
+			.build();
 
-	let catalog = run(&data);
-	let a = catalog.audio.renditions.values().next().unwrap();
-	assert_eq!(a.sample_rate, 48000);
-	assert_eq!(a.channel_count, 2);
+		let catalog = run(&data);
+		let a = catalog.audio.renditions.values().next().unwrap();
+		assert_eq!(a.sample_rate, 48000);
+		assert_eq!(a.channel_count, 2);
+		assert_eq!(a.description.is_some(), header);
+		assert_eq!(a.warmup, Some(std::time::Duration::from_millis(80)));
+	}
 }
 
 #[test]
@@ -344,48 +927,9 @@ fn test_mp3_catalog() {
 }
 
 #[test]
-fn test_chunked_decode() {
-	// Build the same WebM and feed it in tiny chunks. Incremental parsing ensures
-	// that frames aren't emitted twice across the parse restarts.
-	let data = MkvBuilder::new()
-		.header("webm")
-		.segment_start()
-		.info(1_000_000)
-		.track_video(1, "V_VP9", 320, 240)
-		.cluster(0, || {
-			vec![
-				simple_block(1, 0, true, b"k0"),
-				simple_block(1, 33, false, b"p1"),
-				simple_block(1, 66, false, b"p2"),
-			]
-		})
-		.cluster(100, || {
-			vec![simple_block(1, 0, true, b"k1"), simple_block(1, 33, false, b"p3")]
-		})
-		.segment_end()
-		.build();
-
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
-	let mut mkv = crate::container::mkv::Import::new(broadcast, catalog.reserve());
-
-	// Split elements across input chunks.
-	for chunk in data.chunks(16) {
-		let b = bytes::BytesMut::from(chunk);
-		mkv.decode(&b).expect("decode chunk");
-	}
-	mkv.finish().expect("finish");
-
-	let catalog = catalog.snapshot();
-	assert_eq!(catalog.video.renditions.len(), 1);
-	let v = catalog.video.renditions.values().next().unwrap();
-	assert_eq!(v.coded_width, Some(320));
-	assert_eq!(v.coded_height, Some(240));
-}
-
-#[test]
-fn test_unsupported_codec_refused() {
-	// An unsupported audio codec fails the import instead of silently dropping a track.
+fn unsupported_audio_codec_is_refused() {
+	// Mix of supported (Opus) and unsupported (Vorbis) audio tracks. The Vorbis track
+	// must refuse the import, including when a usable Opus track precedes it.
 	let data = MkvBuilder::new()
 		.header("webm")
 		.segment_start()
@@ -405,67 +949,497 @@ fn test_unsupported_codec_refused() {
 
 	for initial in [false, true] {
 		assert!(
-			matches!(import_result(&data, initial), Err(crate::Error::Mkv(super::Error::UnsupportedAudioCodec(codec))) if codec == "A_VORBIS")
+			matches!(import_result(&data, initial), Err(crate::Error::Mkv(super::Error::UnsupportedAudioCodec(name))) if name == "A_VORBIS")
 		);
 	}
 }
 
-#[test]
-fn test_block_timestamp_scaling() {
-	// TimestampScale = 1_000_000 ns (1ms). Cluster timestamp = 1000, block rel = 33
-	// → 1033 ms = 1_033_000 us.
+/// What an MKV import published, and the wall-clock window its input arrived in.
+struct Imported {
+	published: std::collections::BTreeMap<String, Vec<u128>>,
+	/// The root clock the catalog advertised.
+	clock: hang::catalog::Clock,
+	arrival: std::ops::RangeInclusive<kio::clock::Wall>,
+	/// Why a chunk was refused, if one was.
+	refused: Option<crate::Error>,
+}
+
+/// Import `data` in `chunk`-byte pieces on a catalog with the default clock, stopping at the
+/// first refused piece.
+async fn import_chunked(data: &[u8], chunk: usize) -> Imported {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut mkv = crate::container::mkv::Import::new(broadcast, catalog.reserve());
+
+	let before = kio::clock::wall();
+	let mut refused = None;
+	for piece in data.chunks(chunk) {
+		if let Err(err) = mkv.decode(piece) {
+			refused = Some(err);
+			break;
+		}
+	}
+	let after = kio::clock::wall();
+	let _finished = mkv.finish().unwrap();
+
+	let snapshot = catalog.snapshot();
+	Imported {
+		published: crate::container::test_util::published(&consumer, &snapshot).await,
+		clock: snapshot.sync.clock.expect("the catalog advertises a clock"),
+		arrival: before..=after,
+		refused,
+	}
+}
+
+/// Incomplete elements span chunks, and each completed block publishes exactly once.
+#[tokio::test]
+async fn chunked_decode_publishes_each_block_once() {
+	let data = MkvBuilder::new()
+		.header("webm")
+		.segment_start()
+		.info(1_000_000)
+		.track_video(1, "V_VP9", 320, 240)
+		.cluster(0, || {
+			vec![
+				simple_block(1, 0, true, b"k0"),
+				simple_block(1, 33, false, b"p1"),
+				simple_block(1, 66, false, b"p2"),
+			]
+		})
+		.cluster(100, || {
+			vec![simple_block(1, 0, true, b"k1"), simple_block(1, 33, false, b"p3")]
+		})
+		.segment_end()
+		.build();
+
+	let import = import_chunked(&data, 16).await;
+	assert!(import.refused.is_none());
+	let video = import.published.values().next().unwrap();
+	assert_eq!(video, &[0, 33_000, 66_000, 100_000, 133_000]);
+}
+
+/// A feed an hour into its own timeline publishes its block timestamps verbatim, and the
+/// catalog clock maps its first block to the arrival time.
+#[tokio::test]
+async fn import_publishes_block_timestamps_on_an_arrival_clock() {
 	let data = MkvBuilder::new()
 		.header("webm")
 		.segment_start()
 		.info(1_000_000)
 		.track_video(1, "V_VP9", 16, 16)
-		.cluster(1000, || vec![simple_block(1, 33, true, b"f")])
+		.cluster(3_600_000, || {
+			vec![simple_block(1, 0, true, b"k0"), simple_block(1, 33, false, b"p1")]
+		})
 		.segment_end()
 		.build();
 
-	// Smoke check: parsing succeeds. Timestamp value itself is internal to the
-	// container::Producer; the catalog round-trip above already exercises the
-	// rendition wiring.
-	let _ = run(&data);
+	let import = import_chunked(&data, data.len()).await;
+	assert!(import.refused.is_none());
+	let first = import.published.values().next().unwrap()[0];
+	assert_eq!(first, 3_600_000_000, "the source's own timestamp");
+
+	let tick = std::time::Duration::from_micros(1);
+	let wall = import
+		.clock
+		.wall_clock(moq_net::Timestamp::from_micros(first as u64).unwrap())
+		.unwrap();
+	assert!(
+		*import.arrival.start() - tick <= wall && wall <= *import.arrival.end() + tick,
+		"the first block is live on arrival"
+	);
 }
 
-/// A rendition must never be advertised when its media producer could not be built.
-///
-/// Publishing the media producer is fallible (it enrolls the track in the broadcast timeline, minting the
-/// shared `timeline.z` track, which can collide), so publishing the catalog entry first would
-/// leave consumers a rendition that is announced but has no producer behind it and is therefore
-/// never served.
-#[test]
-fn rendition_is_not_published_when_the_media_track_fails() {
+/// A cluster that restarts the timeline is a new epoch: the import refuses the rewind rather
+/// than dropping it, keeping everything published before it.
+#[tokio::test]
+async fn import_refuses_a_restart() {
 	let data = MkvBuilder::new()
 		.header("webm")
 		.segment_start()
 		.info(1_000_000)
-		.tracks(vec![track_entry_video_vp9(1, 640, 480)])
+		.track_video(1, "V_VP9", 16, 16)
+		.cluster(5_000, || {
+			vec![simple_block(1, 0, true, b"k0"), simple_block(1, 33, false, b"p1")]
+		})
+		.cluster(0, || vec![simple_block(1, 0, true, b"k1")])
 		.segment_end()
 		.build();
 
-	// Control: the same fixture publishes exactly one rendition when nothing collides, so the
-	// assertion below cannot pass merely because the fixture stopped reaching track import.
-	assert_eq!(run(&data).video.renditions.len(), 1, "fixture must publish a rendition");
+	let import = import_chunked(&data, data.len()).await;
+	let err = import.refused.expect("the restart is refused");
+	assert!(matches!(err, crate::Error::TimestampRewind(_)), "{err:?}");
+	assert_eq!(import.published.values().next().unwrap().len(), 2);
+}
+
+/// The catalog is first published at the first block, carrying the clock that block anchors,
+/// rather than at the Tracks element on a provisional clock a copy-once reader would keep.
+#[tokio::test]
+async fn first_catalog_carries_the_anchored_clock() {
+	let data = MkvBuilder::new()
+		.header("webm")
+		.segment_start()
+		.info(1_000_000)
+		.tracks(vec![
+			track_entry_video_vp9(1, 16, 16),
+			track_entry_audio_opus(2, 48_000.0, 2),
+		])
+		.cluster(3_600_000, || {
+			vec![simple_block(2, 0, true, b"a0"), simple_block(1, 0, true, b"k0")]
+		})
+		.segment_end()
+		.build();
+	// The writer sizes the Segment at its end, so split at the Cluster's element ID.
+	const CLUSTER_ID: [u8; 4] = [0x1F, 0x43, 0xB6, 0x75];
+	let split = data.windows(4).position(|w| w == CLUSTER_ID).expect("a cluster");
+	let (header, cluster) = data.split_at(split);
 
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
-
-	// Squat the broadcast's timeline track, so building the media producer (which creates it
-	// on first use) fails. The handle must stay alive: the broadcast tracks names weakly, so
-	// dropping it frees the name.
-	let _squat = broadcast.create_track(hang::timeline::DEFAULT_NAME, None).unwrap();
-
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let provisional = catalog.snapshot().sync.clock.expect("a clock");
+	let mut clocks = crate::container::test_util::Clocks::subscribe(&consumer).await;
 	let mut mkv = crate::container::mkv::Import::new(broadcast, catalog.reserve());
-	let buf = bytes::BytesMut::from(&data[..]);
-	// A producer failure reaches the caller before advertising a rendition.
-	assert!(mkv.decode(&buf).is_err());
 
+	mkv.decode(header).unwrap();
+	let snapshot = catalog.snapshot();
+	assert_eq!(snapshot.video.renditions.len(), 1, "the VP9 rendition was read");
+	let audio: Vec<_> = snapshot.audio.renditions.values().collect();
 	assert!(
-		catalog.snapshot().video.renditions.is_empty(),
-		"a rendition whose media producer failed must not be advertised"
+		matches!(audio.as_slice(), [rendition] if matches!(rendition.codec, AudioCodec::Opus)),
+		"the Opus rendition was read: {audio:?}"
 	);
+	assert_eq!(clocks.drain(), vec![], "the Tracks element alone publishes nothing");
+
+	mkv.decode(cluster).unwrap();
+	let anchored = catalog.snapshot().sync.clock.expect("a clock");
+	assert_ne!(anchored, provisional, "the first block anchors the clock");
+	let published = clocks.drain();
+	assert!(!published.is_empty(), "the first block publishes the catalog");
+	assert!(published.iter().all(|clock| *clock == Some(anchored)), "{published:?}");
+
+	let _finished = mkv.finish().unwrap();
+	assert!(clocks.drain().iter().all(|clock| *clock == Some(anchored)));
+}
+
+fn text_entry(number: u64, codec: &str, language: &str, name: &str) -> MatroskaSpec {
+	MatroskaSpec::TrackEntry(Master::Full(vec![
+		MatroskaSpec::TrackNumber(number),
+		MatroskaSpec::TrackUID(number),
+		MatroskaSpec::TrackType(17),
+		MatroskaSpec::CodecID(codec.into()),
+		MatroskaSpec::Language(language.into()),
+		MatroskaSpec::Name(name.into()),
+	]))
+}
+
+/// Opus packets packed like mkvmerge's laced audio blocks retain their boundaries and times.
+#[tokio::test]
+async fn laced_opus_frames() {
+	use webm_iterable::matroska_spec::{BlockLacing, Frame};
+	for lacing in [BlockLacing::Xiph, BlockLacing::Ebml, BlockLacing::FixedSize] {
+		for grouped in [false, true] {
+			let packets: Vec<&[u8]> = if matches!(lacing, BlockLacing::FixedSize) {
+				vec![b"\xf8\xff\xfe", b"\xf8\xff\xfd", b"\xf8\xff\xfc"]
+			} else {
+				vec![b"\xf8\xff\xfe", b"\xf8\xff", b"\xf8\xff\xfc\x00"]
+			};
+			let mut block = SimpleBlock::new_uncheked(&[], 1, 7, false, Some(lacing), false, true);
+			block.set_frame_data(&packets.iter().map(|data| Frame { data }).collect());
+			let MatroskaSpec::SimpleBlock(raw) = block.into() else {
+				unreachable!()
+			};
+			let tag = if grouped {
+				MatroskaSpec::BlockGroup(Master::Full(vec![MatroskaSpec::Block(raw)]))
+			} else {
+				MatroskaSpec::SimpleBlock(raw)
+			};
+			let mut entry = track_entry_audio_opus(1, 48_000.0, 2);
+			let MatroskaSpec::TrackEntry(Master::Full(children)) = &mut entry else {
+				unreachable!()
+			};
+			children.push(MatroskaSpec::DefaultDuration(20_000_000));
+			let data = MkvBuilder::new()
+				.header("webm")
+				.segment_start()
+				.info(1_000_000)
+				.tracks(vec![entry])
+				.cluster(100, || vec![tag])
+				.segment_end()
+				.build();
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let consumer = broadcast.consume();
+			let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+			let mut importer = super::Import::new(broadcast, catalog.reserve());
+			for piece in data.chunks(11) {
+				importer.decode(piece).unwrap();
+			}
+			let _finished = importer.finish().unwrap();
+			let snapshot = catalog.snapshot();
+			let (name, config) = snapshot.audio.renditions.iter().next().unwrap();
+			let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
+			let mut reader =
+				crate::container::Consumer::new(track, crate::catalog::hang::Wire::try_from(config).unwrap());
+			for (index, packet) in packets.iter().enumerate() {
+				let frame = reader.read_frame().await.unwrap().expect("one frame per packet");
+				assert_eq!(frame.payload.as_ref(), *packet, "{lacing:?}, grouped={grouped}");
+				assert_eq!(frame.timestamp.as_micros().unwrap(), 107_000 + index as u128 * 20_000);
+			}
+			assert!(reader.read_frame().await.unwrap().is_none());
+		}
+	}
+}
+
+#[tokio::test]
+async fn lacing_requires_default_duration() {
+	use webm_iterable::matroska_spec::BlockLacing;
+	for duration in [None, Some(0)] {
+		let mut entry = track_entry_audio_opus(1, 48_000.0, 2);
+		if let Some(duration) = duration {
+			let MatroskaSpec::TrackEntry(Master::Full(children)) = &mut entry else {
+				unreachable!()
+			};
+			children.push(MatroskaSpec::DefaultDuration(duration));
+		}
+		let block = SimpleBlock::new_uncheked(&[1, 0xf8, 0xf8], 1, 0, false, Some(BlockLacing::FixedSize), false, true);
+		let data = MkvBuilder::new()
+			.header("webm")
+			.segment_start()
+			.info(1_000_000)
+			.tracks(vec![entry])
+			.cluster(0, || vec![block.into()])
+			.segment_end()
+			.build();
+		let imported = import_chunked(&data, data.len()).await;
+		let error = imported.refused.expect("laced timing must be known").to_string();
+		assert!(error.contains("lacing") && error.contains("DefaultDuration"), "{error}");
+		assert!(imported.published.values().all(Vec::is_empty));
+	}
+}
+
+#[tokio::test]
+async fn malformed_lacing_is_refused() {
+	use webm_iterable::matroska_spec::BlockLacing;
+	for (lacing, payload) in [
+		(BlockLacing::FixedSize, &[][..]),
+		(BlockLacing::FixedSize, &[0, 0xf8][..]),
+		(BlockLacing::FixedSize, &[2, 0xf8, 0xf8][..]),
+		(BlockLacing::Xiph, &[1, 255][..]),
+		(BlockLacing::Xiph, &[1, 10, 0xf8][..]),
+		(BlockLacing::Ebml, &[2, 0x81, 0x80, 0xf8][..]), // Negative second size.
+		(BlockLacing::Ebml, &[1, 0x01][..]),             // Truncated eight-byte VINT.
+		(BlockLacing::Ebml, &[1, 0][..]),                // Invalid VINT marker.
+	] {
+		let mut entry = track_entry_audio_opus(1, 48_000.0, 2);
+		let MatroskaSpec::TrackEntry(Master::Full(children)) = &mut entry else {
+			unreachable!()
+		};
+		children.push(MatroskaSpec::DefaultDuration(20_000_000));
+		let block = SimpleBlock::new_uncheked(payload, 1, 0, false, Some(lacing), false, true);
+		let data = MkvBuilder::new()
+			.header("webm")
+			.segment_start()
+			.info(1_000_000)
+			.tracks(vec![entry])
+			.cluster(0, || vec![block.into()])
+			.segment_end()
+			.build();
+		let imported = import_chunked(&data, data.len()).await;
+		let error = imported.refused.expect("malformed lace is refused").to_string();
+		assert!(error.contains("lacing"), "{error}");
+		assert!(imported.published.values().all(Vec::is_empty));
+	}
+}
+
+/// An unlaced audio block lasts the track's DefaultDuration, so a group cut at an irregular gap
+/// measures its bitrate to where its last packet ends rather than one guessed gap later.
+#[tokio::test(start_paused = true)]
+async fn unlaced_audio_bitrate_counts_the_default_duration() {
+	let mut entry = track_entry_audio_opus(1, 48_000.0, 2);
+	let MatroskaSpec::TrackEntry(Master::Full(children)) = &mut entry else {
+		unreachable!()
+	};
+	children.push(MatroskaSpec::DefaultDuration(20_000_000));
+	let payload = [0xf8; 250];
+	let data = MkvBuilder::new()
+		.header("webm")
+		.segment_start()
+		.info(1_000_000)
+		.tracks(vec![entry])
+		.cluster(0, || {
+			// Three 20 ms packets in each 100 ms, the last after a 60 ms gap: 60 kb/s.
+			(0..15i16)
+				.flat_map(|cycle| [0, 20, 80].map(|at| simple_block(1, cycle * 100 + at, true, &payload)))
+				.collect()
+		})
+		.segment_end()
+		.build();
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = super::Import::new(broadcast, catalog.reserve());
+	importer.decode(&data).unwrap();
+	let snapshot = catalog.snapshot();
+	let rendition = snapshot.audio.renditions.values().next().unwrap();
+	assert_eq!(rendition.bitrate, Some(60_000));
+	let _finished = importer.finish().unwrap();
+}
+
+/// An audio block a rewind puts before its group's start closes the group past its furthest frame,
+/// rather than failing the import by cutting it below its own frames.
+#[tokio::test(start_paused = true)]
+async fn a_rewound_audio_block_closes_past_its_group() {
+	let mut entry = track_entry_audio_opus(1, 48_000.0, 2);
+	let MatroskaSpec::TrackEntry(Master::Full(children)) = &mut entry else {
+		unreachable!()
+	};
+	children.push(MatroskaSpec::DefaultDuration(20_000_000));
+	let payload = [0xf8; 4];
+	let data = MkvBuilder::new()
+		.header("webm")
+		.segment_start()
+		.info(1_000_000)
+		.tracks(vec![entry])
+		.cluster(0, || {
+			[100, 120, 140, 90, 160]
+				.map(|at| simple_block(1, at, true, &payload))
+				.into()
+		})
+		.segment_end()
+		.build();
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = super::Import::new(broadcast, catalog.reserve());
+	importer.decode(&data).unwrap();
+	let _finished = importer.finish().unwrap();
+}
+
+/// An unlaced block's duration follows its cadence, not an unparsed track default.
+#[tokio::test(start_paused = true)]
+async fn unlaced_block_duration_does_not_use_track_default() {
+	let mut entry = track_entry_video_vp9(1, 16, 16);
+	let MatroskaSpec::TrackEntry(Master::Full(children)) = &mut entry else {
+		unreachable!()
+	};
+	children.push(MatroskaSpec::DefaultDuration(20_000_000));
+	let data = MkvBuilder::new()
+		.header("webm")
+		.segment_start()
+		.info(1_000_000)
+		.tracks(vec![entry])
+		.cluster(0, || {
+			[0, 40]
+				.into_iter()
+				.map(|timestamp| {
+					let MatroskaSpec::SimpleBlock(raw) = simple_block(1, timestamp, true, b"frame") else {
+						unreachable!()
+					};
+					// A video Block streams once a ReferenceBlock precedes it or it ends its group.
+					let mut children = vec![MatroskaSpec::BlockDuration(40)];
+					if timestamp != 0 {
+						children.push(MatroskaSpec::ReferenceBlock(-40));
+					}
+					children.push(MatroskaSpec::Block(raw));
+					MatroskaSpec::BlockGroup(Master::Full(children))
+				})
+				.collect()
+		})
+		.segment_end()
+		.build();
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = super::Import::new(broadcast, catalog.reserve());
+	importer.decode(&data).unwrap();
+	let _finished = importer.finish().unwrap();
+	let snapshot = catalog.snapshot();
+	let name = snapshot.video.renditions.keys().next().unwrap();
+	let mut track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
+	let mut last = None;
+	while let Some(mut group) = track.recv_group().await.unwrap() {
+		while let Some(frame) = group.read_frame().await.unwrap() {
+			let frame = hang::container::Frame::decode(frame.payload).unwrap();
+			last = Some((frame.timestamp.as_micros().unwrap(), frame.payload.len()));
+		}
+	}
+	assert_eq!(last, Some((80_000, 0)));
+}
+
+/// The SPS outranks the Colour element, which still fills what the SPS leaves unsaid: here the
+/// static HDR metadata.
+#[test]
+fn sps_color_outranks_colour_which_fills_its_gaps() {
+	use crate::codec::h264::fixtures::{PPS, SPS_BT709};
+
+	let hdr = crate::codec::color::test::hdr10();
+	let mut container = crate::codec::color::cicp(9, 16, 9, Some(true)).unwrap();
+	container.mastering = hdr.mastering;
+	container.content_light = hdr.content_light;
+	let colour = super::export::matroska_colour(&container).unwrap();
+
+	let avcc = crate::codec::h264::build_avcc(
+		&[bytes::Bytes::from_static(SPS_BT709)],
+		&[bytes::Bytes::from_static(PPS)],
+	)
+	.unwrap();
+	let entry = MatroskaSpec::TrackEntry(Master::Full(vec![
+		MatroskaSpec::TrackNumber(1),
+		MatroskaSpec::TrackUID(1),
+		MatroskaSpec::TrackType(1),
+		MatroskaSpec::CodecID("V_MPEG4/ISO/AVC".to_string()),
+		MatroskaSpec::CodecPrivate(avcc.to_vec()),
+		MatroskaSpec::Video(Master::Full(vec![
+			MatroskaSpec::PixelWidth(64),
+			MatroskaSpec::PixelHeight(64),
+			colour,
+		])),
+	]));
+	let data = MkvBuilder::new()
+		.header("matroska")
+		.segment_start()
+		.info(1_000_000)
+		.tracks(vec![entry])
+		.segment_end()
+		.build();
+
+	let catalog = run(&data);
+	let color = catalog.video.renditions.values().next().unwrap().color.clone().unwrap();
+	assert_eq!(
+		(color.primaries, color.transfer, color.matrix, color.range),
+		(Some(1), Some(1), Some(1), Some(hang::catalog::ColorRange::Limited))
+	);
+	assert_eq!(
+		(color.mastering, color.content_light),
+		(hdr.mastering, hdr.content_light)
+	);
+}
+
+/// Every catalog colour field survives a Matroska Colour element.
+#[test]
+fn colour_element_round_trips() {
+	let hdr = crate::codec::color::test::hdr10();
+	let mut color = crate::codec::color::cicp(9, 18, 9, Some(true)).unwrap();
+	color.mastering = hdr.mastering;
+	color.content_light = hdr.content_light;
+	let MatroskaSpec::Colour(Master::Full(children)) = super::export::matroska_colour(&color).unwrap() else {
+		panic!("expected a full Colour element");
+	};
+	assert_eq!(super::import::matroska_color(&children).unwrap(), Some(color));
+	assert_eq!(super::export::matroska_colour(&hang::catalog::Color::default()), None);
+}
+
+/// A Colour value with no catalog representation is refused rather than clamped or dropped.
+#[test]
+fn unrepresentable_colour_is_refused() {
+	for child in [
+		MatroskaSpec::MaxCLL(70_000),
+		MatroskaSpec::MaxFALL(65_536),
+		MatroskaSpec::Primaries(300),
+		MatroskaSpec::MasteringMetadata(Master::Full(vec![MatroskaSpec::LuminanceMax(f64::NAN)])),
+		MatroskaSpec::MasteringMetadata(Master::Full(vec![MatroskaSpec::LuminanceMin(-1.0)])),
+		MatroskaSpec::MasteringMetadata(Master::Full(vec![MatroskaSpec::PrimaryRChromaticityX(1.5)])),
+	] {
+		assert!(super::import::matroska_color(&[child]).is_err());
+	}
 }
 
 /// Container entry points must preserve importer failures, both in the constructor's
@@ -481,13 +1455,13 @@ fn import_result(data: &[u8], initial: bool) -> crate::Result<()> {
 			bytes::Bytes::new()
 		},
 	);
-	let mut import: crate::import::Container = crate::import::Container::new(broadcast, catalog.reserve(), &init)?;
+	let mut import: crate::import::Demuxer = crate::import::Demuxer::new(broadcast, catalog.reserve(), &init)?;
 	if !initial {
 		for chunk in data.chunks(7) {
 			import.decode(chunk)?;
 		}
 	}
-	import.finish()
+	import.finish().map(drop)
 }
 
 #[test]
@@ -505,6 +1479,16 @@ fn malformed_track_metadata_fails_through_the_container() {
 			TrackType(1),
 			CodecID("V_MPEG4/ISO/AVC".into()),
 			CodecPrivate(vec![0]),
+		])),
+		TrackEntry(Master::Full(vec![
+			TrackNumber(2),
+			TrackType(1),
+			CodecID("V_VP9".into()),
+			Video(Master::Full(vec![
+				PixelWidth(320),
+				PixelHeight(240),
+				Colour(Master::Full(vec![MaxCLL(70_000)])),
+			])),
 		])),
 	];
 	for (index, invalid) in cases.into_iter().enumerate() {
@@ -577,7 +1561,7 @@ fn invalid_timestamp_scales_are_refused() {
 			.build();
 		assert!(matches!(
 			import_result(&zero, initial),
-			Err(crate::Error::Mkv(super::Error::MatroskaParse))
+			Err(crate::Error::Mkv(super::Error::ValueOutOfRange("TimestampScale")))
 		));
 	}
 }
@@ -617,6 +1601,75 @@ fn block_tick_overflow_is_refused_before_timestamp_conversion() {
 	}
 }
 
+/// A subtitle cue's WebVTT length depends on its content, so no subtitle track is advertised.
+#[test]
+fn subtitle_tracks_are_refused_before_their_rendition() {
+	for codec in ["S_TEXT/UTF8", "S_TEXT/WEBVTT", "S_TEXT/ASS"] {
+		for reverse in [false, true] {
+			let mut tracks = vec![
+				track_entry_audio_opus(1, 48_000.0, 2),
+				text_entry(2, codec, "de", "German"),
+			];
+			if reverse {
+				tracks.reverse();
+			}
+			let data = MkvBuilder::new()
+				.header("matroska")
+				.segment_start()
+				.info(1_000_000)
+				.tracks(tracks)
+				.segment_end()
+				.build();
+			for initial in [false, true] {
+				assert!(
+					matches!(import_result(&data, initial), Err(crate::Error::Mkv(super::Error::SubtitleTrack(id))) if id == codec)
+				);
+			}
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+			let mut importer = super::Import::new(broadcast, catalog.reserve());
+			assert!(importer.decode(&data).is_err());
+			assert!(catalog.snapshot().text.renditions.is_empty());
+		}
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn tiny_chunks_preserve_tracks_and_skip_only_unsupported_roles() {
+	use MatroskaSpec::*;
+	let data = MkvBuilder::new()
+		.header("matroska")
+		.segment_start()
+		.info(1_000_000)
+		.tracks(vec![
+			track_entry_audio_opus(1, 48_000.0, 2),
+			track_entry_audio_opus(2, 48_000.0, 1),
+			TrackEntry(Master::Full(vec![
+				TrackNumber(3),
+				TrackType(18),
+				CodecID("B_BUTTONS".into()),
+				Video(Master::Full(vec![PixelWidth(u64::MAX)])),
+			])),
+		])
+		.cluster(0, || {
+			vec![
+				simple_block(1, 0, true, b"stereo"),
+				simple_block(2, 20, true, b"mono"),
+				simple_block(3, 0, true, b"ignored"),
+			]
+		})
+		.segment_end()
+		.build();
+	for chunk in [1, 2, 7, 16, data.len()] {
+		let imported = import_chunked(&data, chunk).await;
+		assert!(imported.refused.is_none(), "chunk {chunk}: {:?}", imported.refused);
+		assert_eq!(imported.published.len(), 2, "chunk {chunk}");
+		let mut timestamps: Vec<_> = imported.published.into_values().collect();
+		timestamps.sort();
+		assert_eq!(timestamps, [vec![0], vec![20_000]], "chunk {chunk}");
+	}
+}
+
 #[test]
 fn partial_track_metadata_is_refused_at_eof() {
 	let data = MkvBuilder::new()
@@ -631,7 +1684,7 @@ fn partial_track_metadata_is_refused_at_eof() {
 			assert!(
 				matches!(
 					import_result(&data[..data.len() - missing], initial),
-					Err(crate::Error::Mkv(super::Error::MatroskaParse))
+					Err(crate::Error::Mkv(super::Error::Truncated))
 				),
 				"missing {missing}, initial {initial}"
 			);
@@ -664,58 +1717,12 @@ fn block_ticks_above_the_signed_range_are_not_misreported_as_negative() {
 }
 
 #[test]
-fn segment_children_require_their_parent() {
-	let header = MkvBuilder::new().header("webm").build();
-	let data = MkvBuilder::new()
-		.header("webm")
-		.segment_start()
-		.info(1_000_000)
-		.tracks(vec![track_entry_audio_opus(1, 48_000.0, 2)])
-		.segment_end()
-		.build();
-	let start = data
-		.windows(4)
-		.position(|bytes| bytes == [0x16, 0x54, 0xae, 0x6b])
-		.unwrap();
-	let mut malformed = header;
-	malformed.extend_from_slice(&data[start..]);
-	for initial in [false, true] {
-		assert!(matches!(
-			import_result(&malformed, initial),
-			Err(crate::Error::Mkv(super::Error::MatroskaParse))
-		));
-	}
-}
-
-#[tokio::test(start_paused = true)]
-async fn live_webm_and_terminal_state_survive_chunk_boundaries() {
-	let data = include_bytes!("test_data/opus.webm");
-	for chunk in [1, 7, 64, data.len()] {
-		let mut broadcast = moq_net::broadcast::Info::new().produce();
-		let consumer = broadcast.consume();
-		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
-		let mut import = super::Import::new(broadcast, catalog.reserve());
-		for bytes in data.chunks(chunk) {
-			import.decode(bytes).unwrap();
-		}
-		import.finish().unwrap();
-		let snapshot = catalog.snapshot();
-		assert_eq!(snapshot.audio.renditions.len(), 1);
-		let published = crate::container::test_util::published(&consumer, &snapshot).await;
-		let timestamps = published.into_values().next().unwrap();
-		assert_eq!(timestamps.len(), 6);
-		assert!(timestamps.windows(2).all(|pair| pair[0] < pair[1]));
-		assert!(matches!(
-			import.decode(&[0]),
-			Err(crate::Error::Mkv(super::Error::MatroskaParse))
-		));
-	}
-}
-
-#[test]
 fn invalid_track_number_fields_are_refused() {
 	use MatroskaSpec::*;
-	for fields in [vec![TrackNumber(0)], vec![TrackNumber(1), TrackNumber(2)]] {
+	for (fields, duplicate) in [
+		(vec![TrackNumber(0)], false),
+		(vec![TrackNumber(1), TrackNumber(2)], true),
+	] {
 		let mut entry = fields;
 		entry.extend([TrackType(2), CodecID("A_OPUS".into())]);
 		let data = MkvBuilder::new()
@@ -726,7 +1733,721 @@ fn invalid_track_number_fields_are_refused() {
 			.segment_end()
 			.build();
 		for initial in [false, true] {
-			assert!(import_result(&data, initial).is_err());
+			let error = import_result(&data, initial).unwrap_err();
+			if duplicate {
+				assert!(matches!(error, crate::Error::Moq(moq_net::Error::Duplicate)));
+			} else {
+				assert!(matches!(
+					error,
+					crate::Error::Mkv(super::Error::ValueOutOfRange("TrackNumber"))
+				));
+			}
 		}
+	}
+}
+
+/// ffmpeg's live WebM uses an unknown-size Segment and real Opus packet metadata.
+/// The encoded fixture needs no ffmpeg installation when this gate runs.
+#[tokio::test(start_paused = true)]
+async fn real_live_webm_imports_across_chunk_boundaries() {
+	let data = include_bytes!("test_data/opus.webm");
+	for initial in [false, true] {
+		import_result(data, initial).unwrap();
+	}
+	for chunk in [1, 7, 64, data.len()] {
+		let imported = import_chunked(data, chunk).await;
+		assert!(imported.refused.is_none(), "chunk {chunk}: {:?}", imported.refused);
+		assert_eq!(imported.published.len(), 1);
+		let timestamps = imported.published.into_values().next().unwrap();
+		assert_eq!(timestamps.len(), 6);
+		assert!(timestamps.windows(2).all(|pair| pair[0] < pair[1]));
+	}
+}
+
+/// A BlockGroup holding `children` around a Block for `track` with `payload`.
+fn block_group(
+	track: u64,
+	timestamp: i16,
+	payload: &[u8],
+	before: Vec<MatroskaSpec>,
+	after: Vec<MatroskaSpec>,
+) -> MatroskaSpec {
+	let MatroskaSpec::SimpleBlock(raw) = simple_block(track, timestamp, false, payload) else {
+		unreachable!()
+	};
+	let mut children = before;
+	children.push(MatroskaSpec::Block(raw));
+	children.extend(after);
+	MatroskaSpec::BlockGroup(Master::Full(children))
+}
+
+/// A video Block streams when what decides its group precedes it: a ReferenceBlock, or its group's
+/// end. Any child after it is refused before the Block publishes, since a ReferenceBlock could follow.
+#[tokio::test(start_paused = true)]
+async fn video_block_groups_stream_only_when_their_group_is_known() {
+	use MatroskaSpec::{BlockDuration, ReferenceBlock};
+	let accepted = || {
+		vec![
+			block_group(1, 0, b"key", vec![], vec![]),
+			block_group(1, 33, b"delta", vec![ReferenceBlock(-33)], vec![BlockDuration(33)]),
+			block_group(1, 66, b"key", vec![BlockDuration(33)], vec![]),
+		]
+	};
+	let data = MkvBuilder::new()
+		.header("webm")
+		.segment_start()
+		.info(1_000_000)
+		.track_video(1, "V_VP9", 16, 16)
+		.cluster(0, accepted)
+		.segment_end()
+		.build();
+	for chunk in [1, 5, data.len()] {
+		let imported = import_chunked(&data, chunk).await;
+		assert!(imported.refused.is_none(), "{:?}", imported.refused);
+		assert_eq!(imported.published.values().next().unwrap(), &[0, 33_000, 66_000]);
+	}
+
+	for after in [vec![BlockDuration(33)], vec![ReferenceBlock(-33)]] {
+		let data = MkvBuilder::new()
+			.header("webm")
+			.segment_start()
+			.info(1_000_000)
+			.track_video(1, "V_VP9", 16, 16)
+			.cluster(0, || {
+				vec![
+					simple_block(1, 0, true, b"key"),
+					block_group(1, 33, b"refused", vec![], after.clone()),
+				]
+			})
+			.segment_end()
+			.build();
+		for chunk in [1, 5, data.len()] {
+			let imported = import_chunked(&data, chunk).await;
+			assert!(
+				matches!(
+					imported.refused,
+					Some(crate::Error::Mkv(super::Error::TrailingReference))
+				),
+				"{:?}",
+				imported.refused
+			);
+			assert_eq!(imported.published.values().next().unwrap(), &[0]);
+		}
+	}
+}
+
+/// Audio ignores a BlockGroup's trailing fields, so its Block streams whatever follows it.
+#[tokio::test(start_paused = true)]
+async fn audio_block_groups_stream_with_trailing_fields() {
+	use MatroskaSpec::{BlockDuration, ReferenceBlock};
+	let data = MkvBuilder::new()
+		.header("webm")
+		.segment_start()
+		.info(1_000_000)
+		.tracks(vec![track_entry_audio_opus(1, 48_000.0, 2)])
+		.cluster(0, || {
+			vec![
+				block_group(1, 0, b"\xf8\xff\xfe", vec![], vec![BlockDuration(20)]),
+				block_group(1, 20, b"\xf8\xff\xfe", vec![], vec![ReferenceBlock(-20)]),
+			]
+		})
+		.segment_end()
+		.build();
+	let imported = import_chunked(&data, 3).await;
+	assert!(imported.refused.is_none(), "{:?}", imported.refused);
+	assert_eq!(imported.published.values().next().unwrap(), &[0, 20_000]);
+}
+
+/// A block header's variable-length track number may split anywhere.
+#[tokio::test(start_paused = true)]
+async fn multibyte_track_numbers_split_anywhere() {
+	let data = MkvBuilder::new()
+		.header("webm")
+		.segment_start()
+		.info(1_000_000)
+		.track_video(300, "V_VP9", 16, 16)
+		.cluster(0, || {
+			vec![simple_block(300, 0, true, b"k0"), simple_block(300, 33, false, b"p1")]
+		})
+		.segment_end()
+		.build();
+	for chunk in 1..=9 {
+		let imported = import_chunked(&data, chunk).await;
+		assert!(imported.refused.is_none(), "{:?}", imported.refused);
+		assert_eq!(
+			imported.published.values().next().unwrap(),
+			&[0, 33_000],
+			"chunk {chunk}"
+		);
+	}
+}
+
+/// A CMAF `moof` describes a payload before it, so MKV import refuses CMAF before any rendition.
+#[test]
+fn cmaf_output_is_refused_before_its_rendition() {
+	let data = MkvBuilder::new()
+		.header("webm")
+		.segment_start()
+		.info(1_000_000)
+		.track_video(1, "V_VP9", 16, 16)
+		.segment_end()
+		.build();
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = super::Import::new(broadcast, catalog.reserve()).with_container(Container::Cmaf {
+		init: bytes::Bytes::from_static(&[0; 32]),
+	});
+	assert!(matches!(
+		importer.decode(&data),
+		Err(crate::Error::Mkv(super::Error::StreamedCmaf))
+	));
+	assert!(catalog.snapshot().video.renditions.is_empty());
+}
+
+/// A WebM with one VP9 track whose `Video` element holds `children` beside its dimensions.
+fn spatial_webm(children: Vec<MatroskaSpec>) -> Vec<u8> {
+	use MatroskaSpec::*;
+	let mut video = vec![PixelWidth(320), PixelHeight(240)];
+	video.extend(children);
+	MkvBuilder::new()
+		.header("webm")
+		.segment_start()
+		.info(1_000_000)
+		.tracks(vec![TrackEntry(Master::Full(vec![
+			TrackNumber(1),
+			TrackType(1),
+			CodecID("V_VP9".into()),
+			Video(Master::Full(video)),
+		]))])
+		.segment_end()
+		.build()
+}
+
+/// An equirectangular `Projection` whose private data is an `equi` body with these bounds.
+fn equirectangular(bounds: [u32; 4], pose: [f64; 3]) -> MatroskaSpec {
+	use MatroskaSpec::*;
+	let mut private = vec![0; 4];
+	for bound in bounds {
+		private.extend(bound.to_be_bytes());
+	}
+	Projection(Master::Full(vec![
+		ProjectionType(1),
+		ProjectionPrivate(private),
+		ProjectionPoseYaw(pose[0]),
+		ProjectionPosePitch(pose[1]),
+		ProjectionPoseRoll(pose[2]),
+	]))
+}
+
+#[test]
+fn projection_and_stereo_mode_fill_the_catalog() {
+	use MatroskaSpec::*;
+	use hang::catalog::{Projection as Proj, Stereo};
+	let quarter = 1 << 30;
+	for (children, projection, stereo) in [
+		(vec![], None, None),
+		(
+			vec![StereoMode(0), equirectangular([0; 4], [0.0; 3])],
+			Some(Proj::Equirectangular { fov: None }),
+			None,
+		),
+		// VR180, side by side.
+		(
+			vec![StereoMode(1), equirectangular([0, 0, quarter, quarter], [0.0; 3])],
+			Some(Proj::Equirectangular { fov: Some(180.0) }),
+			Some(Stereo::LeftRight),
+		),
+		// Equirectangular without private data covers the whole sphere.
+		(
+			vec![StereoMode(3), Projection(Master::Full(vec![ProjectionType(1)]))],
+			Some(Proj::Equirectangular { fov: None }),
+			Some(Stereo::TopBottom),
+		),
+		(vec![Projection(Master::Full(vec![ProjectionType(0)]))], None, None),
+	] {
+		let catalog = run(&spatial_webm(children));
+		let video = catalog.video.renditions.values().next().unwrap();
+		assert_eq!((&video.projection, &video.stereo), (&projection, &stereo));
+	}
+}
+
+#[test]
+fn projection_and_stereo_mode_the_catalog_cannot_describe_are_refused() {
+	use MatroskaSpec::*;
+	let quarter = 1 << 30;
+	let mut short = vec![0; 4];
+	short.extend([0; 12]);
+	for (name, child) in [
+		("cubemap", Projection(Master::Full(vec![ProjectionType(2)]))),
+		("mesh", Projection(Master::Full(vec![ProjectionType(3)]))),
+		("unknown projection", Projection(Master::Full(vec![ProjectionType(4)]))),
+		("asymmetric bounds", equirectangular([0, 0, quarter, 0], [0.0; 3])),
+		("vertical crop", equirectangular([quarter, 0, 0, 0], [0.0; 3])),
+		("yawed", equirectangular([0; 4], [90.0, 0.0, 0.0])),
+		("pitched", equirectangular([0; 4], [0.0, -10.0, 0.0])),
+		("rolled", equirectangular([0; 4], [0.0, 0.0, f64::NAN])),
+		(
+			"short private data",
+			Projection(Master::Full(vec![ProjectionType(1), ProjectionPrivate(short)])),
+		),
+		("top-bottom right eye first", StereoMode(2)),
+		("checkerboard", StereoMode(5)),
+		("row interleaved", StereoMode(7)),
+		("anaglyph", StereoMode(10)),
+		("side by side right eye first", StereoMode(11)),
+		("laced eyes", StereoMode(13)),
+	] {
+		let data = spatial_webm(vec![child]);
+		for initial in [false, true] {
+			assert!(
+				matches!(
+					import_result(&data, initial),
+					Err(crate::Error::Mkv(super::Error::UnsupportedSpatial(_)))
+				),
+				"{name}"
+			);
+		}
+	}
+}
+
+/// An OpusHead in channel mapping family 2 with `channels` channels, each its own stream.
+fn ambisonic_head(channels: u8) -> Vec<u8> {
+	let mut head = b"OpusHead".to_vec();
+	head.extend([1, channels, 0, 0, 0x80, 0xBB, 0, 0, 0, 0, 2, channels, 0]);
+	head.extend(0..channels);
+	head
+}
+
+fn opus_webm(head: Vec<u8>) -> Vec<u8> {
+	use MatroskaSpec::*;
+	MkvBuilder::new()
+		.header("webm")
+		.segment_start()
+		.info(1_000_000)
+		.tracks(vec![TrackEntry(Master::Full(vec![
+			TrackNumber(1),
+			TrackType(2),
+			CodecID("A_OPUS".into()),
+			CodecPrivate(head),
+		]))])
+		.segment_end()
+		.build()
+}
+
+#[test]
+fn opus_family_two_is_ambisonic() {
+	let catalog = run(&opus_webm(ambisonic_head(4)));
+	let audio = catalog.audio.renditions.values().next().unwrap();
+	assert_eq!(audio.layout, Some(hang::catalog::AudioLayout::Ambisonic));
+	assert_eq!(audio.channel_count, 4);
+
+	// Zeroth order, first order with a non-diegetic stereo pair, and a count RFC 8486 forbids.
+	for channels in [1, 6, 5] {
+		let data = opus_webm(ambisonic_head(channels));
+		for initial in [false, true] {
+			assert!(
+				matches!(
+					import_result(&data, initial),
+					Err(crate::Error::Opus(crate::codec::opus::Error::UnsupportedChannelCount(c))) if c == channels as u32
+				),
+				"{channels} channels"
+			);
+		}
+	}
+}
+
+/// Opus, AV1, and AAC decoder configurations hold only what their supported layout defines.
+#[test]
+fn decoder_config_extras_are_refused() {
+	use MatroskaSpec::*;
+	let mut extended = ambisonic_head(4);
+	extended.push(0);
+	let mut stereo = ambisonic_head(4);
+	stereo.truncate(19);
+	stereo[9] = 2;
+	stereo[18] = 0;
+	stereo.push(0);
+	// An av1C whose configOBUs hold ITU-T T.35 metadata.
+	let t35 = vec![0x81, 0, 0, 0, (5 << 3) | 0x02, 4, 4, 0xb5, 0, 0x3c];
+	let av1 = MkvBuilder::new()
+		.header("webm")
+		.segment_start()
+		.info(1_000_000)
+		.tracks(vec![TrackEntry(Master::Full(vec![
+			TrackNumber(1),
+			TrackType(1),
+			CodecID("V_AV1".into()),
+			CodecPrivate(t35),
+		]))])
+		.segment_end()
+		.build();
+	for data in [opus_webm(extended), opus_webm(stereo), av1] {
+		for initial in [false, true] {
+			let result = import_result(&data, initial);
+			assert!(
+				matches!(result, Err(crate::Error::Mkv(super::Error::UnsupportedCodecPrivate(_)))),
+				"{result:?}"
+			);
+		}
+	}
+
+	// An AAC-LC AudioSpecificConfig followed by a byte no field reads.
+	let aac = MkvBuilder::new()
+		.header("matroska")
+		.segment_start()
+		.info(1_000_000)
+		.tracks(vec![TrackEntry(Master::Full(vec![
+			TrackNumber(1),
+			TrackType(2),
+			CodecID("A_AAC".into()),
+			CodecPrivate(vec![0x12, 0x10, 0x00]),
+		]))])
+		.segment_end()
+		.build();
+	for initial in [false, true] {
+		let result = import_result(&aac, initial);
+		assert!(
+			matches!(
+				result,
+				Err(crate::Error::Aac(crate::codec::aac::Error::TrailingBytes(1)))
+			),
+			"{result:?}"
+		);
+	}
+}
+
+/// A source that re-initializes (a new EBML header, as a restarted encoder sends) replaces its
+/// importer on the same catalog each time. Every dropped generation retires its HLS records along
+/// with its renditions, finished or not, so the catalog holds only the live generation's state.
+#[test]
+fn repeated_reinit_keeps_flat_state() {
+	let data = MkvBuilder::new()
+		.header("webm")
+		.segment_start()
+		.info(1_000_000)
+		.tracks(vec![
+			track_entry_video_vp9(1, 640, 480),
+			track_entry_audio_opus(2, 48000.0, 2),
+		])
+		.cluster(0, || {
+			vec![
+				simple_block(1, 0, true, b"vp9-key"),
+				simple_block(2, 0, true, b"opus-pkt-0"),
+				simple_block(2, 20, true, b"opus-pkt-1"),
+				simple_block(1, 33, false, b"vp9-p"),
+			]
+		})
+		// The writer sizes the Segment at its end, so it writes nothing of an open one.
+		.segment_end()
+		.build();
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
+	for generation in 0..50 {
+		let label = format!("generation {generation}");
+		let mut mkv = crate::container::mkv::Import::new(broadcast.clone(), catalog.reserve());
+		mkv.decode(&bytes::BytesMut::from(data.as_slice())).unwrap();
+		let snapshot = catalog.snapshot();
+		assert_eq!(snapshot.video.renditions.len(), 1, "{label}");
+		assert_eq!(snapshot.audio.renditions.len(), 1, "{label}");
+		match generation % 2 == 1 {
+			true => drop(mkv.finish().unwrap()),
+			false => drop(mkv),
+		}
+		let snapshot = catalog.snapshot();
+		assert!(snapshot.video.renditions.is_empty(), "{label}");
+		assert!(snapshot.audio.renditions.is_empty(), "{label}");
+	}
+}
+
+/// An avcC or hvcC track whose first keyframe carries a parameter set in band lands as
+/// `avc3`/`hev1`; one whose keyframe doesn't stays `avc1`/`hvc1`. The keyframe decides even when it
+/// streams in a byte at a time behind an earlier audio block, and the catalog waits for it: the
+/// first one published already lists the video.
+#[tokio::test(start_paused = true)]
+async fn keyframe_decides_where_parameter_sets_live() {
+	use crate::codec::{h264, h265};
+	use bytes::Bytes;
+
+	let avcc = h264::build_avcc(
+		&[Bytes::from_static(h264::fixtures::SPS_IPB)],
+		&[Bytes::from_static(h264::fixtures::PPS)],
+	)
+	.unwrap();
+	let hvcc = h265::build_hvcc(
+		&[Bytes::from_static(h265::fixtures::VPS)],
+		&[Bytes::from_static(h265::fixtures::SPS_NVENC)],
+		&[Bytes::from_static(h265::fixtures::PPS)],
+	)
+	.unwrap();
+	let prefixed = |nals: &[&[u8]]| -> Vec<u8> {
+		nals.iter()
+			.flat_map(|nal| [&(nal.len() as u32).to_be_bytes()[..], nal].concat())
+			.collect()
+	};
+	let h264_idr: &[u8] = &[0x65, 0x88, 0x84, 0x21];
+	let h265_idr: &[u8] = &[0x26, 0x01, 0xaf, 0x10];
+
+	for (codec_id, private, sps, idr) in [
+		("V_MPEG4/ISO/AVC", avcc, h264::fixtures::SPS_IPB, h264_idr),
+		("V_MPEGH/ISO/HEVC", hvcc, h265::fixtures::SPS_NVENC, h265_idr),
+	] {
+		for in_band in [false, true] {
+			let keyframe = match in_band {
+				true => prefixed(&[sps, idr]),
+				false => prefixed(&[idr]),
+			};
+			let data = MkvBuilder::new()
+				.header("matroska")
+				.segment_start()
+				.info(1_000_000)
+				.tracks(vec![
+					track_entry_audio_opus(1, 48_000.0, 2),
+					MatroskaSpec::TrackEntry(Master::Full(vec![
+						MatroskaSpec::TrackNumber(2),
+						MatroskaSpec::TrackUID(2),
+						MatroskaSpec::TrackType(1),
+						MatroskaSpec::CodecID(codec_id.into()),
+						MatroskaSpec::CodecPrivate(private.to_vec()),
+					])),
+				])
+				.cluster(0, || {
+					vec![
+						simple_block(1, 0, true, &[0xfc, 0x00]),
+						simple_block(2, 0, true, &keyframe),
+					]
+				})
+				.segment_end()
+				.build();
+
+			for chunk in [1, data.len()] {
+				let mut broadcast = moq_net::broadcast::Info::new().produce();
+				let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+				let mut published = crate::catalog::hang::Consumer::<()>::new(
+					broadcast.consume().track(hang::Catalog::DEFAULT_NAME).unwrap(),
+				);
+				let mut mkv = crate::container::mkv::Import::new(broadcast, catalog.reserve());
+				let waiter = kio::Waiter::noop();
+				let mut first = None;
+				for chunk in data.chunks(chunk) {
+					mkv.decode(chunk).unwrap();
+					if first.is_none()
+						&& let std::task::Poll::Ready(snapshot) = published.poll_next(&waiter)
+					{
+						first = snapshot.unwrap().map(|timed| timed.value);
+					}
+				}
+				let first = first.expect("the keyframe publishes the catalog");
+				assert_eq!(
+					first.video.renditions.len(),
+					1,
+					"{codec_id}: the first catalog lists the video"
+				);
+				let snapshot = catalog.snapshot();
+				assert_eq!(snapshot.audio.renditions.len(), 1);
+				let config = snapshot
+					.video
+					.renditions
+					.values()
+					.next()
+					.expect("the keyframe publishes the record");
+				let detected = match &config.codec {
+					VideoCodec::H264(codec) => codec.in_band,
+					VideoCodec::H265(codec) => codec.in_band,
+					other => panic!("{other:?}"),
+				};
+				assert_eq!(detected, in_band, "{codec_id} {}", config.codec);
+				assert_eq!(config.description.as_deref(), Some(private.as_ref()));
+				let _finished = mkv.finish().unwrap();
+			}
+		}
+	}
+}
+
+/// An audio Block's own BlockDuration, before or after it, overrides the track default, so its
+/// group closes where its packets end instead of the default's estimate.
+#[tokio::test(start_paused = true)]
+async fn audio_block_duration_overrides_the_default() {
+	use MatroskaSpec::BlockDuration;
+	for before in [true, false] {
+		let mut entry = track_entry_audio_opus(1, 48_000.0, 2);
+		let MatroskaSpec::TrackEntry(Master::Full(children)) = &mut entry else {
+			unreachable!()
+		};
+		children.push(MatroskaSpec::DefaultDuration(20_000_000));
+		// 5 ms packets in a track that defaults to 20 ms.
+		let data = MkvBuilder::new()
+			.header("webm")
+			.segment_start()
+			.info(1_000_000)
+			.tracks(vec![entry])
+			.cluster(0, || {
+				(0..40i16)
+					.map(|index| {
+						let (front, back) = match before {
+							true => (vec![BlockDuration(5)], vec![]),
+							false => (vec![], vec![BlockDuration(5)]),
+						};
+						block_group(1, index * 5, b"\xf8\xff\xfe", front, back)
+					})
+					.collect()
+			})
+			.segment_end()
+			.build();
+
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let consumer = broadcast.consume();
+		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let mut importer = super::Import::new(broadcast, catalog.reserve());
+		importer.decode(&data).unwrap();
+		let _finished = importer.finish().unwrap();
+
+		let snapshot = catalog.snapshot();
+		let published = crate::container::test_util::published(&consumer, &snapshot).await;
+		let expected: Vec<u128> = (0..40).map(|index| index * 5_000).collect();
+		assert_eq!(published.values().next().unwrap(), &expected, "before {before}");
+
+		let name = snapshot.audio.renditions.keys().next().unwrap();
+		assert_eq!(
+			groups(&consumer, name).await,
+			[(0, 20), (100_000, 20)],
+			"before {before}"
+		);
+	}
+}
+
+/// Each group's start and frame count, replaying the track's whole history.
+async fn groups(consumer: &moq_net::broadcast::Consumer, name: &str) -> Vec<(u64, usize)> {
+	let replay = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+		moq_net::track::Start::Live {
+			min: Some(std::time::Duration::from_secs(3600)),
+			max: Some(std::time::Duration::from_secs(3600)),
+		},
+	)
+	.with_order(moq_net::track::Order::Ascending)]);
+	let mut track = consumer.track(name).unwrap().subscribe(replay).await.unwrap();
+	let mut groups = Vec::new();
+	while let Some(mut group) = track.recv_group().await.unwrap() {
+		let mut frames = 0;
+		while group.read_frame().await.unwrap().is_some() {
+			frames += 1;
+		}
+		groups.push((group.start, frames));
+	}
+	groups
+}
+
+/// An Opus track whose packets default to `default_duration` nanoseconds.
+fn opus_track(default_duration: u64) -> MatroskaSpec {
+	let mut entry = track_entry_audio_opus(1, 48_000.0, 2);
+	let MatroskaSpec::TrackEntry(Master::Full(children)) = &mut entry else {
+		unreachable!()
+	};
+	children.push(MatroskaSpec::DefaultDuration(default_duration));
+	entry
+}
+
+/// An import joining a catalog clock another source already placed shifts where its groups end
+/// along with its frames.
+#[tokio::test(start_paused = true)]
+async fn a_shifted_clock_cuts_where_its_frames_end() {
+	let data = MkvBuilder::new()
+		.header("webm")
+		.segment_start()
+		.info(1_000_000)
+		.tracks(vec![opus_track(20_000_000)])
+		.cluster(0, || {
+			(0..10i16)
+				.map(|index| simple_block(1, index * 20, true, b"\xf8\xff\xfe"))
+				.collect()
+		})
+		.segment_end()
+		.build();
+	let wall = kio::clock::wall();
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	catalog
+		.timebase()
+		.place(moq_net::Timestamp::from_secs(10).unwrap(), wall)
+		.unwrap();
+	// This source's zero lands 10 s into the catalog clock.
+	let timebase = catalog.timebase();
+	timebase.place(moq_net::Timestamp::ZERO, wall).unwrap();
+	let mut importer = super::Import::new(broadcast, catalog.reserve()).with_timebase(timebase);
+	importer.decode(&data).unwrap();
+	let _finished = importer.finish().unwrap();
+
+	let snapshot = catalog.snapshot();
+	let name = snapshot.audio.renditions.keys().next().unwrap();
+	assert_eq!(groups(&consumer, name).await, [(10_000_000, 5), (10_100_000, 5)]);
+}
+
+/// A laced block's BlockDuration spaces its packets when it precedes them. One that follows them
+/// comes too late to, so the block ends a default past its last packet rather than below it.
+#[tokio::test(start_paused = true)]
+async fn laced_audio_with_a_block_duration() {
+	use webm_iterable::matroska_spec::{BlockLacing, Frame};
+	for before in [true, false] {
+		// Twenty 5 ms packets a block, in a track that defaults to 20 ms.
+		let packets = vec![b"\xf8\xff\xfe".as_slice(); 20];
+		let (step, spacing) = match before {
+			true => (5_000, 100),
+			false => (20_000, 400),
+		};
+		let data = MkvBuilder::new()
+			.header("webm")
+			.segment_start()
+			.info(1_000_000)
+			.tracks(vec![opus_track(20_000_000)])
+			.cluster(0, || {
+				(0..2i16)
+					.map(|index| {
+						let mut block = SimpleBlock::new_uncheked(
+							&[],
+							1,
+							index * spacing,
+							false,
+							Some(BlockLacing::Xiph),
+							false,
+							true,
+						);
+						block.set_frame_data(&packets.iter().map(|data| Frame { data }).collect());
+						let MatroskaSpec::SimpleBlock(raw) = block.into() else {
+							unreachable!()
+						};
+						let mut children = vec![MatroskaSpec::Block(raw)];
+						let duration = MatroskaSpec::BlockDuration(100);
+						match before {
+							true => children.insert(0, duration),
+							false => children.push(duration),
+						}
+						MatroskaSpec::BlockGroup(Master::Full(children))
+					})
+					.collect()
+			})
+			.segment_end()
+			.build();
+
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let consumer = broadcast.consume();
+		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let mut importer = super::Import::new(broadcast, catalog.reserve());
+		importer.decode(&data).unwrap();
+		let _finished = importer.finish().unwrap();
+
+		let snapshot = catalog.snapshot();
+		let published = crate::container::test_util::published(&consumer, &snapshot).await;
+		let start = spacing as u128 * 1_000;
+		let expected: Vec<u128> = (0..2)
+			.flat_map(|block| (0..20).map(move |index| block * start + index * step))
+			.collect();
+		assert_eq!(published.values().next().unwrap(), &expected, "before {before}");
+		let name = snapshot.audio.renditions.keys().next().unwrap();
+		assert_eq!(
+			groups(&consumer, name).await,
+			[(0, 20), (start as u64, 20)],
+			"before {before}"
+		);
 	}
 }

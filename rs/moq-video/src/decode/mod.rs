@@ -1,15 +1,18 @@
-//! Subscribe to an H.264, H.265, or AV1 track and decode it to raw frames.
+//! Subscribe to an H.264, H.265, AV1, VP8, or VP9 track and decode it to raw
+//! frames.
 //!
 //! The decode counterpart to [`encode`](crate::encode), and the mirror of
 //! `moq_audio::decode::Consumer`. [`Consumer`] subscribes to a moq-mux video
-//! track and hands back decoded [`Frame`](crate::Frame)s; a native backend does the work
-//! (VideoToolbox on macOS, Media Foundation / DXVA on Windows, NVDEC or VAAPI
-//! on Linux, and OpenH264 as the optional software fallback for H.264).
+//! track and hands back [`Read`] events carrying decoded [`Frame`](crate::Frame)s; a native backend does the work
+//! (VideoToolbox on macOS and iOS, Media Foundation / DXVA on Windows, NVDEC or VAAPI
+//! on Linux, OpenH264 as the optional software fallback for H.264, and libvpx as
+//! the optional software decoder for VP8 and VP9).
 //!
 //! H.264 and H.265 are supported, symmetric with what [`encode`](crate::encode)
 //! produces. AV1 is decode-only on NVDEC. H.265 and AV1 are hardware-only (no
-//! software fallback). Any other codec yields
-//! [`Error::UnsupportedCodec`](crate::Error).
+//! software fallback). VP8 and VP9 are decode-only and software-only, behind the
+//! `vpx` feature, and only in 8-bit 4:2:0 (VP9 profile 0). Any other codec
+//! yields [`Error::UnsupportedCodec`](crate::Error).
 
 // Crate-visible so the NVENC encode backend's round-trip test can decode its
 // output with the software decoder (an in-crate, ffmpeg-free encode->decode
@@ -22,17 +25,18 @@ mod conformance;
 mod consumer;
 mod decoder;
 mod sink;
+mod vui;
 
 pub use backend::{Codec, NAMES};
-pub use consumer::{Consumer, Options, Start};
-pub use decoder::{Config, Decoder, Kind};
+pub use consumer::{Consumer, Delay, Options, Read, Start};
+pub use decoder::{Backend, Config, Decoder};
 pub use sink::Sink;
 
 #[cfg(test)]
 mod tests {
 	/// Callers (libmoq, moq-transcode) hold these across `.await`s in spawned
 	/// tasks and share frames via `Arc` (the transcode fanout), so both must
-	/// stay `Send` and `Frame` also `Sync` even when a platform's frame wraps
+	/// stay `Send`, and `Frame` and `Consumer` also `Sync`, even when a platform's frame wraps
 	/// a GPU handle. Compile-time check; fails per-platform if a variant
 	/// regresses.
 	#[test]
@@ -43,5 +47,6 @@ mod tests {
 		assert_sync::<crate::Frame>();
 		assert_send::<super::Sink>();
 		assert_send::<super::Consumer>();
+		assert_sync::<super::Consumer>();
 	}
 }

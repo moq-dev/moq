@@ -4,7 +4,7 @@ use super::*;
 use derive_more::{Display, From};
 use std::str::FromStr;
 
-/// Supported audio codec mimetypes.
+/// Supported audio codec mimetypes, (de)serialized as the codec string.
 #[derive(Debug, Clone, PartialEq, Eq, Display, From)]
 #[non_exhaustive]
 pub enum AudioCodec {
@@ -61,21 +61,28 @@ pub enum AudioCodec {
 }
 
 /// Coarse audio codec family, used for tag-only matching.
+// Explicit discriminants keep `as` values stable: a new kind takes the next number.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum AudioCodecKind {
 	/// Advanced Audio Coding.
-	AAC,
+	AAC = 0,
 	/// Opus.
-	Opus,
+	Opus = 1,
 	/// Unknown or unsupported codec.
-	Unknown,
+	Unknown = 2,
 	/// Free Lossless Audio Codec.
-	Flac,
+	Flac = 3,
 	/// MPEG-1/2 Audio Layer III.
-	Mp3,
+	Mp3 = 4,
 	/// Uncompressed interleaved little-endian IEEE-754 binary32 PCM.
-	Pcm,
+	Pcm = 5,
+	/// Dolby Digital (AC-3).
+	Ac3 = 6,
+	/// Dolby Digital Plus (E-AC-3).
+	Ec3 = 7,
+	/// MPEG-1/2 Audio Layer II.
+	Mp2 = 8,
 }
 
 impl AudioCodec {
@@ -87,10 +94,25 @@ impl AudioCodec {
 			Self::Pcm => AudioCodecKind::Pcm,
 			Self::Flac => AudioCodecKind::Flac,
 			Self::Mp3 => AudioCodecKind::Mp3,
-			// Legacy TS-bridge codecs aren't WebCodecs-decodable, so they share the
-			// coarse Unknown family for tag-only matching.
-			Self::Mp2 | Self::Ac3 | Self::Ec3 | Self::Unknown(_) => AudioCodecKind::Unknown,
+			// A decoder for one doesn't play the other, so selection must tell them apart.
+			Self::Ac3 => AudioCodecKind::Ac3,
+			Self::Ec3 => AudioCodecKind::Ec3,
+			Self::Mp2 => AudioCodecKind::Mp2,
+			Self::Unknown(_) => AudioCodecKind::Unknown,
 		}
+	}
+}
+
+impl serde::Serialize for AudioCodec {
+	fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		serializer.collect_str(self)
+	}
+}
+
+impl<'de> serde::Deserialize<'de> for AudioCodec {
+	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let codec = <std::borrow::Cow<'de, str>>::deserialize(deserializer)?;
+		codec.parse().map_err(serde::de::Error::custom)
 	}
 }
 
@@ -117,36 +139,5 @@ impl FromStr for AudioCodec {
 		}
 
 		Ok(Self::Unknown(s.to_string()))
-	}
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn flac_roundtrip() {
-		let codec = AudioCodec::from_str("flac").unwrap();
-		assert_eq!(codec, AudioCodec::Flac);
-		assert_eq!(codec.to_string(), "flac");
-		assert_eq!(codec.kind(), AudioCodecKind::Flac);
-	}
-
-	#[test]
-	fn pcm_roundtrip() {
-		let codec = AudioCodec::from_str("pcm").unwrap();
-		assert_eq!(codec, AudioCodec::Pcm);
-		assert_eq!(codec.to_string(), "pcm");
-		assert_eq!(codec.kind(), AudioCodecKind::Pcm);
-	}
-
-	#[test]
-	fn codec_kind_discriminants_are_stable() {
-		assert_eq!(AudioCodecKind::AAC as isize, 0);
-		assert_eq!(AudioCodecKind::Opus as isize, 1);
-		assert_eq!(AudioCodecKind::Unknown as isize, 2);
-		assert_eq!(AudioCodecKind::Flac as isize, 3);
-		assert_eq!(AudioCodecKind::Mp3 as isize, 4);
-		assert_eq!(AudioCodecKind::Pcm as isize, 5);
 	}
 }

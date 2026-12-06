@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ "${GITHUB_ACTIONS:-}" != true && "${LOCAL_SUPERVISED:-}" != 1 ]]; then
+    exec bash "$(dirname "$0")/../local.sh" bash "$0" "$@"
+fi
+
 # Local smoke check for the Go module.
 #
-# Stages the ffi + wrapper modules from this checkout (sh/go/stage.sh) and
-# runs `go build`/`go vet`/`go test` against them. Intended for `just go check`.
+# Fails on in-tree Go that `gofmt -l` flags, then stages the ffi + wrapper
+# modules from this checkout (sh/go/stage.sh) and runs `go vet`/`go build`/
+# `go test` against them. Intended for `just go check`.
 #
 # The main repo stays binary-free: no `.a` or generated `.go` files land
 # in go/ during local development. Everything happens in dist/, which is
@@ -20,13 +25,27 @@ if ! command -v go >/dev/null 2>&1; then
     echo "go check: no go on PATH, skipping" >&2
     exit 0
 fi
+
+# Formatting needs only go, so it runs before the cargo/uniffi skips below.
+echo "go check: gofmt -l..."
+UNFORMATTED=$(gofmt -l "$GO_DIR" "$SCRIPT_DIR")
+if [[ -n "$UNFORMATTED" ]]; then
+    echo "go check: gofmt found unformatted files (run gofmt -w on them):" >&2
+    printf '%s\n' "$UNFORMATTED" >&2
+    exit 1
+fi
+
+# The release's module zip tool needs only go too.
+echo "go check: go vet modzip..."
+(cd "$SCRIPT_DIR/modzip" && GOWORK=off go vet ./...)
+
 if ! command -v cargo >/dev/null 2>&1; then
     echo "go check: no cargo on PATH, skipping" >&2
     exit 0
 fi
 if ! command -v uniffi-bindgen-go >/dev/null 2>&1; then
     echo "go check: uniffi-bindgen-go not on PATH, skipping" >&2
-    echo "  install: cargo install uniffi-bindgen-go --git https://github.com/kixelated/uniffi-bindgen-go --rev v0.10.0-kixelated.1+v0.32.0 --locked" >&2
+    echo "  install: cargo install uniffi-bindgen-go --git https://github.com/kixelated/uniffi-bindgen-go --rev v0.10.0-kixelated.3+v0.32.0 --locked" >&2
     exit 0
 fi
 
@@ -40,6 +59,14 @@ bash "$SCRIPT_DIR/check-errors.sh" \
     "$STAGE_PARENT/go-bindings/moq/moq.go" \
     "$GO_DIR/wrapper/errors.go" \
     "$GO_DIR/wrapper/errors_test.go"
+
+# Keep extracted samples in the staged module so they compile against this
+# checkout without becoming part of the published wrapper.
+mkdir -p "$WRAPPER_PKG/docs"
+cp "$SCRIPT_DIR/doc_prelude.go" "$WRAPPER_PKG/docs/prelude.go"
+bash "$WORKSPACE_DIR/doc/lib/samples.sh" go \
+    "$WORKSPACE_DIR/doc/lib/go/"*.md "$GO_DIR/wrapper/README.md" \
+    >"$WRAPPER_PKG/docs/samples.go"
 
 cd "$WRAPPER_PKG"
 export CGO_ENABLED=1 GOFLAGS=-mod=mod

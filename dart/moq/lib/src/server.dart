@@ -1,8 +1,13 @@
 import 'package:moq_ffi/moq_ffi.dart';
 
 import 'aliases.dart';
+import 'stream.dart';
+import 'version.dart' as version;
 
 /// Everything [Server.listen] can be told.
+///
+/// A value the native side cannot use fails [Server.listen] with
+/// `ConfigMoqException`.
 final class ListenOptions {
   /// Local socket address to listen on, e.g. `127.0.0.1:4443` or `[::]:443`.
   final String bind;
@@ -16,29 +21,51 @@ final class ListenOptions {
   /// Hostnames to generate a self-signed certificate for.
   final List<String>? tlsGenerate;
 
-  /// Origin whose broadcasts are served to incoming sessions; auto-created when null.
+  /// Protocol versions to accept, e.g. `moq-lite-03`. Null accepts every
+  /// supported version.
+  final List<String>? versions;
+
+  /// Cap on the concurrent QUIC streams each peer may open toward this server.
+  final int? maxStreams;
+
+  /// Danger: write TLS session secrets to the file `SSLKEYLOGFILE` names, for
+  /// decrypting a capture. Off by default; on without `SSLKEYLOGFILE` fails.
+  final bool keylog;
+
+  /// The caller's own product tokens, such as `my-app/1.2`, advertised in
+  /// SETUP ahead of this package's `moq-dart/<version>`.
+  final String? implementation;
+
+  /// Origin whose broadcasts are served to incoming sessions. Null gives each
+  /// accepted session a fresh one of its own.
   final OriginProducer? publish;
 
-  /// Origin that receives broadcasts published by incoming sessions; auto-created when null.
-  final OriginProducer? subscribe;
+  /// Origin that receives broadcasts published by incoming sessions. Null gives
+  /// each accepted session a fresh one of its own; with [publish] also null,
+  /// it is the same origin, so a session reads back what it publishes.
+  final OriginProducer? consume;
 
   const ListenOptions({
     this.bind = '[::]:443',
     this.tlsCert,
     this.tlsKey,
     this.tlsGenerate,
+    this.versions,
+    this.maxStreams,
+    this.keylog = false,
+    this.implementation,
     this.publish,
-    this.subscribe,
+    this.consume,
   });
 }
 
 /// A listening MoQ server with publishing and subscription conveniences.
 ///
-/// Build one with [Server.listen]. Broadcasts created via [createBroadcast] are
-/// served to incoming sessions, and [requests] streams each incoming [Request]
-/// for the caller to accept or reject. [close] stops accepting new sessions and
-/// releases the listening socket before it returns; in-flight sessions stay
-/// alive until their handles are dropped or cancelled.
+/// Build one with [Server.listen]. Routes created on the
+/// [ListenOptions.publish] origin are served to incoming sessions, and
+/// [requests] streams each incoming [Request] for the caller to accept or
+/// reject. [close] stops accepting new sessions, closes every connection, and
+/// releases the listening socket before it returns.
 final class Server {
   /// The underlying server handle.
   final MoqServer server;
@@ -46,54 +73,48 @@ final class Server {
   /// The bound local address, e.g. `127.0.0.1:4443`. Resolved by [listen].
   final String localAddr;
 
-  final OriginProducer? _publishOrigin;
-
-  Server._(this.server, this.localAddr, this._publishOrigin);
+  Server._(this.server, this.localAddr);
 
   /// Bind a server at [ListenOptions.bind] and start accepting.
   ///
-  /// With neither [ListenOptions.publish] nor [ListenOptions.subscribe] given,
-  /// both sides share one origin, so a broadcast created here is also visible
-  /// to sessions publishing into this server. Wiring either side opts out and
-  /// isolates the two directions.
+  /// Sessions are isolated by default: an omitted [ListenOptions.publish] or
+  /// [ListenOptions.consume] origin gives each accepted session its own. Pass
+  /// the same [OriginProducer], created with [OriginConfig.proxy], as both to
+  /// relay between sessions, or answer a [Request] with
+  /// `accept(publish:, consume:)` to choose per session.
   static Future<Server> listen({
     ListenOptions options = const ListenOptions(),
   }) async {
-    final shared = options.publish == null && options.subscribe == null
-        ? OriginProducer(config: OriginConfig())
-        : null;
-    final publishOrigin = options.publish ?? shared;
-    final subscribeOrigin = options.subscribe ?? shared;
-
-    final server = MoqServer();
+    final server = MoqServer(
+      config: MoqServerConfig(
+        bind: options.bind,
+        versions: options.versions ?? const [],
+        tls: MoqServerTls(
+          cert: options.tlsCert ?? const [],
+          key: options.tlsKey ?? const [],
+          generate: options.tlsGenerate ?? const [],
+        ),
+        quic: MoqQuicConfig(
+          maxStreams: options.maxStreams,
+          keylog: options.keylog,
+        ),
+        implementation: version.implementation(options.implementation),
+        publish: options.publish,
+        consume: options.consume,
+      ),
+    );
     try {
-      server.setBind(addr: options.bind);
-      if (options.tlsCert != null) server.setTlsCert(paths: options.tlsCert!);
-      if (options.tlsKey != null) server.setTlsKey(paths: options.tlsKey!);
-      if (options.tlsGenerate != null) {
-        server.setTlsGenerate(hostnames: options.tlsGenerate!);
-      }
-      if (publishOrigin != null) server.setPublish(origin: publishOrigin);
-      if (subscribeOrigin != null) server.setConsume(origin: subscribeOrigin);
-
       final localAddr = await server.listen();
-      return Server._(server, localAddr, publishOrigin);
+      return Server._(server, localAddr);
     } catch (_) {
       // listen() failed: don't leak the server handle.
-      server.cancel();
+      try {
+        server.cancel();
+      } finally {
+        server.dispose();
+      }
       rethrow;
     }
-  }
-
-  /// Create a broadcast at [path], served to incoming sessions.
-  ///
-  /// Advertise it with `announce` after populating tracks. Throws when [listen]
-  /// was given a [ListenOptions.subscribe] origin but no
-  /// [ListenOptions.publish] one, since there is then nothing to serve from.
-  BroadcastProducer createBroadcast(String path) {
-    final origin = _publishOrigin;
-    if (origin == null) throw StateError('no publish origin configured');
-    return origin.createBroadcast(path: path);
   }
 
   /// SHA-256 fingerprints of the configured TLS certificates, hex-encoded.
@@ -104,21 +125,38 @@ final class Server {
 
   /// Stream of incoming sessions.
   ///
-  /// Each [Request] must be answered with `accept()` to complete the handshake
-  /// or `reject(code:)` to refuse it; the returned session must be held to keep
+  /// Each [Request] must be answered with `accept()` to complete the handshake,
+  /// or refused with `reject(code:)`, which sends an application code, or
+  /// `rejectUnauthorized()`; the returned session must be held to keep
   /// the connection alive. The stream ends when the server stops accepting.
-  Stream<Request> requests() async* {
-    while (true) {
-      final request = await server.accept();
-      if (request == null) return;
-      yield request;
-    }
-  }
+  /// Cancelling releases only its pending accept; the server keeps listening.
+  Stream<Request> requests() => _Requests(server).cast<Request>();
 
-  /// Stop accepting new sessions and release the native server handle, closing
-  /// the listening socket before it returns so the address can be bound again
+  /// Stop accepting new sessions, close every connection, and release the
+  /// listening socket before returning so the address can be bound again
   /// immediately.
   void close() {
     server.cancel();
+  }
+}
+
+final class _Requests extends NativeStream<Request?> {
+  final MoqServer server;
+  _Requests(this.server);
+
+  @override
+  UniffiRustFuture<Request?> read() => server.accept();
+
+  @override
+  bool finished(Request? value) => value == null;
+
+  @override
+  void discard(Request? value) {
+    if (value == null) return;
+    try {
+      value.cancel();
+    } finally {
+      value.dispose();
+    }
   }
 }

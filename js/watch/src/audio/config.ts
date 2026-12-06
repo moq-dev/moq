@@ -1,10 +1,10 @@
-import type * as Catalog from "@moq/hang/catalog";
-import { Time } from "@moq/net";
+import { Duration } from "@moq/clock";
+import * as Catalog from "@moq/hang/catalog";
+import type * as Container from "@moq/hang/container";
 
-// AudioWorklet always renders in 128-sample quanta.
-const WORKLET_QUANTUM = 128;
-const OPUS_FRAME_DURATION_MS = 20;
+const OPUS_RATE = 48_000;
 const AAC_LC_FRAME_SAMPLES = 1024;
+const AAC_HE_FRAME_SAMPLES = 2048;
 const MP3_MPEG1_FRAME_SAMPLES = 1152;
 const MP3_MPEG2_FRAME_SAMPLES = 576;
 const MP3_MPEG1_MIN_SAMPLE_RATE = 32000;
@@ -12,12 +12,13 @@ const MP3_MPEG1_MIN_SAMPLE_RATE = 32000;
 /** The catalog fields that determine the demuxer and WebCodecs decoder instance. */
 export type DecoderConfig = Pick<
 	Catalog.AudioConfig,
-	"codec" | "container" | "description" | "sampleRate" | "numberOfChannels"
+	"codec" | "container" | "description" | "sampleRate" | "numberOfChannels" | "warmup"
 >;
 
 /** The routing and decoder state whose changes require a replacement subscription. */
 export type PlaybackIdentity = {
 	broadcast: Catalog.AudioConfig["broadcast"];
+	track: Catalog.AudioConfig["track"];
 	decoder: DecoderConfig;
 };
 
@@ -29,50 +30,107 @@ export function decoderConfig(config: Catalog.AudioConfig): DecoderConfig {
 		description: config.description,
 		sampleRate: config.sampleRate,
 		numberOfChannels: config.numberOfChannels,
+		warmup: config.warmup,
 	};
+}
+
+/** Return a stable cache key for the fields used by the decoder support probe. */
+export function decoderConfigKey(config: Catalog.AudioConfig): string {
+	return JSON.stringify(decoderConfig(config));
 }
 
 /** Reduce a rendition config to the fields that require a replacement subscription. */
 export function playbackIdentity(config: Catalog.AudioConfig): PlaybackIdentity {
 	return {
 		broadcast: config.broadcast,
+		track: config.track,
 		decoder: decoderConfig(config),
 	};
 }
 
-/**
- * The sync buffer a rendition needs, in milliseconds: its catalog `delay` behind the broadcast's
- * earliest rendition plus its own jitter.
- */
-export function playbackJitter(config: Catalog.AudioConfig): Time.Milli {
-	// A publisher advertising 0 is claiming frames are never delayed, which no encoder can do, so
-	// fall back to the codec's frame duration the same way an absent field does.
-	const codecJitter = (config.jitter || defaultJitter(config)) ?? 0;
+const OPUS_HEAD = new TextEncoder().encode("OpusHead");
 
-	// Add the worklet render quantum so the ring buffer has margin between frame arrivals.
-	const overhead = Math.ceil((WORKLET_QUANTUM / config.sampleRate) * 1000);
-	return Time.Milli((config.delay ?? 0) + codecJitter + overhead);
+/**
+ * The description to configure WebCodecs with: the catalog's, or the init segment's when it has none.
+ *
+ * An Opus stream past stereo cannot decode without its OpusHead's channel mapping, but Chromium then
+ * trims the header's pre-skip itself, again after every flush. The decoder's Terminal owns that trim,
+ * gap resumes included, so WebCodecs gets a copy with the pre-skip zeroed. WebCodecs reads only a
+ * signed OpusHead, so a dOps or an unsigned header stays dropped, as before.
+ */
+export function decoderDescription(codec: string, description: Uint8Array | undefined): Uint8Array | undefined {
+	if (!description || codec !== "opus") return description;
+	if (!OPUS_HEAD.every((byte, index) => description[index] === byte)) return undefined;
+	// Validates the header's length.
+	Catalog.Opus.preSkip(description);
+	const copy = description.slice();
+	// The two little-endian bytes after the version and channel count.
+	copy.fill(0, OPUS_HEAD.length + 2, OPUS_HEAD.length + 4);
+	return copy;
 }
 
-// Estimate the minimum jitter (frame duration) based on the audio codec.
-// TODO these are defaults; the actual frame duration depends on encoder config.
-function defaultJitter(config: Catalog.AudioConfig): number | undefined {
-	if (config.codec.startsWith("opus")) {
-		// Opus supports 2.5–60ms but 20ms is the real-time default.
-		return OPUS_FRAME_DURATION_MS;
-	}
+/**
+ * A frame's duration as a constant over the catalog's sample rate, for codecs that fix it. AAC
+ * with an AudioSpecificConfig is reckoned by its core's frame length and rate instead, which SBR
+ * may double.
+ *
+ * Undefined for Opus, whose packets state their own duration (see `Catalog.Opus.packetSamples`), and
+ * for codecs with no constant. Never learned from observed timestamps.
+ */
+export function frameDuration(config: FrameConfig): Duration | undefined {
+	const aac = aacFrameDuration(config);
+	if (aac !== undefined) return aac;
+	const samples = frameSamples(config);
+	if (samples === undefined) return undefined;
+	return Duration.millis((samples * 1000) / config.sampleRate);
+}
 
-	if (config.codec.startsWith("mp4a")) {
-		// 1024 samples for LC-AAC; HE-AAC/AAC-LD use different sizes.
-		return Math.ceil((AAC_LC_FRAME_SAMPLES / config.sampleRate) * 1000);
-	}
+/**
+ * A frame's own duration, when it states one: the container's per-sample duration (CMAF), else the
+ * duration an Opus packet declares in its TOC byte (RFC 6716 §3.1), always reckoned at 48 kHz.
+ * CMAF reports an implicit duration as zero, which states nothing.
+ */
+export function packetDuration(codec: string, frame: Container.Frame): Duration | undefined {
+	if (frame.duration !== undefined && !frame.duration.isZero()) return frame.duration;
+	if (!codec.startsWith("opus")) return undefined;
+	const samples = Catalog.Opus.packetSamples(frame.payload);
+	return samples === undefined ? undefined : Duration.millis((samples * 1000) / OPUS_RATE);
+}
 
+// A catalog rendition (hex `description`) or the WebCodecs config built from one (bytes).
+type FrameConfig = {
+	readonly codec: string;
+	readonly sampleRate: number;
+	readonly description?: string | AllowSharedBufferSource;
+};
+
+function frameSamples(config: FrameConfig): number | undefined {
+	switch (Catalog.Aac.objectType(config.codec)) {
+		case 2:
+			return AAC_LC_FRAME_SAMPLES;
+		// HE-AAC (v1 and v2) doubles the output rate of its AAC-LC core.
+		case 5:
+		case 29:
+			return AAC_HE_FRAME_SAMPLES;
+	}
 	if (config.codec === "mp3") {
-		// 1152 samples per frame for MPEG-1 Layer III; MPEG-2/2.5 use 576.
-		const samples =
-			config.sampleRate >= MP3_MPEG1_MIN_SAMPLE_RATE ? MP3_MPEG1_FRAME_SAMPLES : MP3_MPEG2_FRAME_SAMPLES;
-		return Math.ceil((samples / config.sampleRate) * 1000);
+		// MPEG-1 Layer III has 1152 samples per frame; MPEG-2/2.5 have 576.
+		return config.sampleRate >= MP3_MPEG1_MIN_SAMPLE_RATE ? MP3_MPEG1_FRAME_SAMPLES : MP3_MPEG2_FRAME_SAMPLES;
 	}
-
 	return undefined;
+}
+
+// How long an AAC track's AudioSpecificConfig codes each frame, or undefined without an AAC-LC core.
+function aacFrameDuration(config: FrameConfig): Duration | undefined {
+	const description = config.description;
+	if (!description || Catalog.Aac.objectType(config.codec) === undefined) return undefined;
+	const bytes =
+		typeof description === "string"
+			? Catalog.Hex.toBytes(description)
+			: ArrayBuffer.isView(description)
+				? new Uint8Array(description.buffer, description.byteOffset, description.byteLength)
+				: new Uint8Array(description);
+	const asc = Catalog.Aac.parseConfig(bytes);
+	if (asc?.frameSamples === undefined) return undefined;
+	return Duration.millis((asc.frameSamples * 1000) / asc.coreSampleRate);
 }

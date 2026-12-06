@@ -1,18 +1,25 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
+import { yieldNow } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
+import * as Json from "@moq/json";
+import * as Msf from "@moq/msf";
 import * as Moq from "@moq/net";
 import { Origin, Path } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
-import { Broadcast } from "./broadcast";
+import { key } from "../../json/src/key.test-util.ts";
+import { wireOf } from "../../net/src/wire.ts";
+import { Broadcast } from "./broadcast.ts";
+import { defined } from "./defined.test-util.ts";
+import { Source as VideoSource } from "./video/source.ts";
+import { waitFor } from "./wait-for.test-util.ts";
+import { stubSupport } from "./webcodecs.test-util.ts";
 
 function publish(origin: Origin.Producer, path: Path.Valid) {
-	const broadcast = origin.createBroadcast(path);
-	broadcast.announce();
-	return broadcast;
+	return origin.route(path).broadcast;
 }
 
 // A real origin with local broadcasts at the given paths. Resolution is proven by
-// discrimination: `relativeBroadcast` resolves blind against the table (announced: false), so
+// discrimination: `relativeBroadcast` resolves blind against the table (follow: false), so
 // a defined result means the reference resolved to a published path and nothing else.
 function origin(paths: string[]): Origin.Producer {
 	const producer = new Origin.Producer();
@@ -23,13 +30,22 @@ function origin(paths: string[]): Origin.Producer {
 function broadcast(name: string, paths: string[] = [name]): { source: Broadcast; owner: Origin.Producer } {
 	const owner = origin(paths);
 	const source = new Broadcast({
-		origin: owner,
+		origin: owner.consume(),
 		name: Path.from(name),
 		enabled: true,
-		announced: false,
+		follow: false,
 		catalogFormat: "manual",
 	});
 	return { source, owner };
+}
+
+// Answer every request `claim` receives with a new exact broadcast, returning the answers.
+function serve(claim: Origin.Claim): Moq.Broadcast.Producer[] {
+	const answers: Moq.Broadcast.Producer[] = [];
+	void (async () => {
+		for await (const request of claim.requested()) answers.push(request.route().broadcast);
+	})();
+	return answers;
 }
 
 function withoutWarnings<T>(fn: () => T): T {
@@ -42,18 +58,170 @@ function withoutWarnings<T>(fn: () => T): T {
 	}
 }
 
-const settle = async (): Promise<void> => {
-	for (let i = 0; i < 5; i++) await new Promise((resolve) => setTimeout(resolve, 0));
-};
-
 const videoRenditions = (source: Broadcast): string[] =>
 	Object.keys(source.out.catalog.peek()?.video?.renditions ?? {}).sort();
 
 const video = (codec: string, broadcast?: string): Catalog.VideoConfig =>
 	({ codec, container: { kind: "legacy" }, broadcast }) as Catalog.VideoConfig;
 
-it("refuses the released reload input", () => {
-	expect(() => new Broadcast({ reload: true } as never)).toThrow("renamed to `announced`");
+describe("unsupported catalog", () => {
+	it("reports an inline catalog needing a newer player and clears on replacement or disable", async () => {
+		const logged = spyOn(console, "error").mockImplementation(() => {});
+		const catalog = new Signal<Catalog.Root | undefined>({ version: Catalog.VERSION + 1 });
+		const enabled = new Signal(true);
+		const source = new Broadcast({ catalogFormat: "manual", catalog, enabled });
+		try {
+			await waitFor(source.out.status, (value) => value === "unsupported");
+			expect(source.out.status.peek()).toBe("unsupported");
+			expect(source.out.catalog.peek()).toBeUndefined();
+			expect(source.out.error.peek()).toBeUndefined();
+
+			let changed = source.out.status.changed();
+			catalog.set({});
+			await changed;
+			expect(source.out.status.peek()).toBe("live");
+
+			changed = source.out.status.changed();
+			const cleared = source.out.catalog.changed();
+			catalog.set({ version: Catalog.VERSION + 1 });
+			await changed;
+			await cleared;
+			expect(source.out.status.peek()).toBe("unsupported");
+			expect(source.out.catalog.peek()).toBeUndefined();
+
+			changed = source.out.status.changed();
+			enabled.set(false);
+			await changed;
+			expect(source.out.status.peek()).toBe("offline");
+		} finally {
+			source.close();
+			logged.mockRestore();
+		}
+	});
+
+	for (const compress of [false, true]) {
+		it(`reports a fetched catalog (compress=${compress}) needing a newer player and clears stale media`, async () => {
+			const logged = spyOn(console, "error").mockImplementation(() => {});
+			const owner = new Origin.Producer();
+			const name = Path.from("room/live.hang");
+			const published = publish(owner, name);
+			const track = defined(published.createTrack(Catalog.TRACK, { compression: compress ? "deflate" : "none" }));
+			const producer = new Json.Snapshot.Producer<Catalog.Root>({ track, deltas: false });
+			const enabled = new Signal(true);
+			const source = new Broadcast({ origin: owner, name, catalogFormat: "hang", enabled });
+			try {
+				const ready = source.out.catalog.changed();
+				producer.update({}, key());
+				await ready;
+				expect(source.out.status.peek()).toBe("live");
+
+				const rejected = source.out.status.changed();
+				const cleared = source.out.catalog.changed();
+				producer.update({ version: Catalog.VERSION + 1 }, key());
+				await rejected;
+				await cleared;
+				expect(source.out.status.peek()).toBe("unsupported");
+				expect(source.out.catalog.peek()).toBeUndefined();
+				expect(source.out.error.peek()).toBeUndefined();
+
+				const disabled = source.out.status.changed();
+				enabled.set(false);
+				await disabled;
+				expect(source.out.status.peek()).toBe("offline");
+			} finally {
+				source.close();
+				producer.finish();
+				owner.close();
+				logged.mockRestore();
+			}
+		});
+	}
+});
+
+// Regression: a finished catalog track dropped the catalog at once, so a publisher finishing its
+// broadcast cut every viewer off before it drained the tail the broadcast still served. Once nothing
+// is left to play it reads offline, though the broadcast still serves the tail to late subscribers.
+// Without a `tail` to say so, as for a broadcast no player drives, it stays live until it closes.
+for (const driven of [true, false]) {
+	it(`keeps playing a finished catalog until the broadcast ends${driven ? ", and reads offline once the tail played" : " without a tail input"}`, async () => {
+		const owner = new Origin.Producer();
+		// A session that could announce the broadcast, so its absence reads offline.
+		wireOf(owner).attach(true);
+		const name = Path.from("room/live.hang");
+		const published = publish(owner, name);
+		const producer = new Json.Snapshot.Producer<Catalog.Root>({
+			track: defined(published.createTrack(Catalog.TRACK)),
+			deltas: false,
+		});
+		const tail = new Signal(true);
+		const source = new Broadcast({
+			origin: owner,
+			name,
+			catalogFormat: "hang",
+			enabled: true,
+			...(driven ? { tail } : {}),
+		});
+		try {
+			const ready = source.out.catalog.changed();
+			producer.update({ video: { renditions: { hd: video("avc1.640028") } } }, key());
+			await ready;
+			expect(source.out.status.peek()).toBe("live");
+
+			// A live broadcast stays live whatever the tail says.
+			tail.set(false);
+			// Tail availability should leave a live broadcast live.
+			await yieldNow();
+			expect(source.out.status.peek()).toBe("live");
+			tail.set(true);
+
+			producer.finish();
+			// A finished catalog should leave a playing tail and the last renditions intact.
+			await yieldNow();
+			expect(source.out.status.peek()).toBe("live");
+			expect(videoRenditions(source)).toEqual(["hd"]);
+
+			tail.set(false);
+			if (driven) await waitFor(source.out.status, (value) => value === "offline");
+			else {
+				// Without a tail input, the catalog finish leaves playback live.
+				await yieldNow();
+			}
+			expect(source.out.status.peek()).toBe(driven ? "offline" : "live");
+			expect(videoRenditions(source)).toEqual(["hd"]);
+
+			published.close();
+			await waitFor(source.out.active, (value) => value === undefined);
+			expect(source.out.status.peek()).toBe("offline");
+			expect(source.out.catalog.peek()).toBeUndefined();
+		} finally {
+			source.close();
+			owner.close();
+		}
+	});
+}
+
+// A catalog track that ends before its first snapshot has nothing to play, so it reads as offline.
+it("reports a catalog that ends empty as offline", async () => {
+	const owner = new Origin.Producer();
+	wireOf(owner).attach(true);
+	const name = Path.from("room/live.hang");
+	const published = publish(owner, name);
+	const producer = new Json.Snapshot.Producer<Catalog.Root>({
+		track: defined(published.createTrack(Catalog.TRACK)),
+		deltas: false,
+	});
+	const source = new Broadcast({ origin: owner, name, catalogFormat: "hang", enabled: true });
+	try {
+		await waitFor(source.out.status, (value) => value === "loading");
+		producer.finish();
+		await waitFor(source.out.status, (value) => value === "offline");
+		expect(source.out.status.peek()).toBe("offline");
+		expect(source.out.catalog.peek()).toBeUndefined();
+	} finally {
+		published.close();
+		source.close();
+		owner.close();
+	}
 });
 
 describe("relativeBroadcast", () => {
@@ -100,7 +268,7 @@ describe("relativeBroadcast", () => {
 			origin: owner,
 			name: Path.from("a/b"),
 			enabled: true,
-			announced: false,
+			follow: false,
 			catalogFormat: "manual",
 			catalog,
 		});
@@ -119,9 +287,14 @@ describe("relativeBroadcast", () => {
 			logged = args.at(-1);
 		};
 		try {
-			// The catalog is validated by an effect, which settles a microtask later.
-			await Promise.resolve();
+			await waitFor(
+				() => logged,
+				(value) => value !== undefined,
+			);
 			expect(source.out.catalog.peek()).toBeUndefined();
+			expect(source.out.status.peek()).toBe(
+				logged instanceof Catalog.UnsupportedVersion ? "unsupported" : "loading",
+			);
 			return logged;
 		} finally {
 			console.error = error;
@@ -140,14 +313,31 @@ describe("relativeBroadcast", () => {
 		expect(await rejection(catalog)).toBeInstanceOf(Catalog.EscapingBroadcast);
 	});
 
+	it("rejects a catalog needing a newer reader or with a malformed version", async () => {
+		// A manual catalog goes through the same schema as a fetched one.
+		const catalog = (version: unknown) =>
+			({ version, video: { renditions: { good: rendition() } } }) as unknown as Catalog.Root;
+		expect(await rejection(catalog(Catalog.VERSION + 1))).toBeInstanceOf(Catalog.UnsupportedVersion);
+		for (const malformed of [-1, Number.NaN, 4.5, "4"]) {
+			const err = await rejection(catalog(malformed));
+			expect(err).toBeInstanceOf(Error);
+			expect(err).not.toBeInstanceOf(Catalog.UnsupportedVersion);
+		}
+	});
+
 	it("rejects a catalog whose text or data track escapes the root", async () => {
 		// The shared hang check runs here too, so every section it covers rejects the catalog.
 		const broadcast = Path.normalizeRelative("../../x");
 		for (const section of ["text", "json", "binary"] as const) {
 			const key = section === "text" ? "renditions" : "tracks";
+			// Otherwise valid, so the schema passes it and the reference check is what refuses it.
+			const entry =
+				section === "text"
+					? { broadcast, format: "vtt", container: { kind: "legacy" } }
+					: { broadcast, mode: "stream" };
 			const catalog = {
 				video: { renditions: { good: rendition() } },
-				[section]: { [key]: { entry: { broadcast } } },
+				[section]: { [key]: { entry } },
 			} as Catalog.Root;
 			expect(await rejection(catalog)).toBeInstanceOf(Catalog.EscapingBroadcast);
 		}
@@ -161,7 +351,13 @@ describe("relativeBroadcast", () => {
 		});
 
 		try {
-			await Promise.resolve();
+			await waitFor(
+				source.out.catalog,
+				(value) =>
+					Object.keys(value?.video?.renditions ?? {})
+						.sort()
+						.join(",") === "good,root,sibling",
+			);
 			const renditions = source.out.catalog.peek()?.video?.renditions ?? {};
 			expect(Object.keys(renditions).sort()).toEqual(["good", "root", "sibling"]);
 		} finally {
@@ -170,12 +366,54 @@ describe("relativeBroadcast", () => {
 		}
 	});
 
+	it("follows a replaced sibling", async () => {
+		const owner = new Origin.Producer();
+		const main = publish(owner, Path.from("a/b"));
+		const [oldIdentity, newIdentity] = [Moq.Identity.random(), Moq.Identity.random()];
+		const oldRoute = owner.route(Path.from("a/source"), { identity: { id: oldIdentity, epoch: 0n } });
+		const old = oldRoute.broadcast;
+		const source = new Broadcast({
+			origin: owner,
+			name: Path.from("a/b"),
+			enabled: true,
+			catalogFormat: "manual",
+		});
+		const effect = new Effect();
+		const rel = Path.normalizeRelative("./source");
+		let following: Moq.Broadcast.Consumer | undefined;
+		effect.run((nested) => {
+			following = source.relativeBroadcast(nested, rel);
+		});
+		try {
+			await waitFor(
+				() => following,
+				(value) => value?.identity === oldIdentity,
+			);
+			expect(following?.identity).toBe(oldIdentity);
+
+			// The announcement is the online signal: the reference follows the restart.
+			const replacementRoute = owner.route(Path.from("a/source"), { identity: { id: newIdentity, epoch: 0n } });
+			const replacement = replacementRoute.broadcast;
+			await waitFor(
+				() => following,
+				(value) => value?.identity === newIdentity,
+			);
+			expect(following?.identity).toBe(newIdentity);
+			replacement.close();
+		} finally {
+			effect.close();
+			source.close();
+			old.close();
+			main.close();
+			owner.close();
+		}
+	});
+
 	it("uses the catalog's own broadcast when the reference is absent, empty, or self", async () => {
 		const { source, owner } = broadcast("a/b");
 		const effect = new Effect();
 		try {
-			// The catalog broadcast is consumed by an effect, which settles a microtask later.
-			await Promise.resolve();
+			await waitFor(source.out.active, (value) => value !== undefined);
 			const own = source.out.active.peek();
 			expect(own).toBeDefined();
 			expect(source.relativeBroadcast(effect, undefined)).toBe(own);
@@ -191,7 +429,7 @@ describe("relativeBroadcast", () => {
 
 describe("blind resolution", () => {
 	it("holds a resolved request steady instead of flapping", async () => {
-		// announced: false with nothing routed stands a request; when a session answers, the
+		// follow: false with nothing routed stands a request; when a session answers, the
 		// effect that read `request.active` reruns. That rerun must re-acquire the same
 		// answer, not close the request and re-dial forever.
 		const owner = new Origin.Producer();
@@ -199,38 +437,399 @@ describe("blind resolution", () => {
 			origin: owner,
 			name: Path.from("blind.hang"),
 			enabled: true,
-			announced: false,
+			follow: false,
 			catalogFormat: "manual",
 		});
 
-		await settle();
-
-		// Stand in for a dynamic route answering the request.
-		const upstream = new Moq.Broadcast.Producer();
-		const route = owner.dynamic(Path.from("blind.hang"));
+		// Stand in for a claim answering the request.
+		const route = owner.claim(Path.from("blind.hang"));
 		const requests = route.requested();
 		const next = await requests.next();
-		expect(next.done).toBe(false);
-		next.value?.accept(upstream);
+		if (!next.value) throw new Error("expected a request");
+		const upstream = next.value.route().broadcast;
 
-		await settle();
+		await waitFor(source.out.active, (value) => value !== undefined);
 		const active = source.out.active.peek();
 		expect(active).toBeDefined();
 
-		// Several tick boundaries later the same front is still held and the answer was
-		// never withdrawn; a flap would close the upstream and vacate the request.
-		for (let i = 0; i < 5; i++) await settle();
+		// A later host task would see a request withdrawn by a flap.
+		await yieldNow();
 		expect(source.out.active.peek()).toBe(active);
 		expect(upstream.closed.peek()).toBeUndefined();
 
 		source.close();
+		upstream.close();
 		route.close();
 		owner.close();
-		await settle();
 	});
 });
 
+it("a blind broadcast does not follow another publisher identity", async () => {
+	const owner = new Origin.Producer();
+	const name = Path.from("blind.hang");
+	const first = publish(owner, name);
+	const source = new Broadcast({ origin: owner, name, follow: false, catalogFormat: "manual" });
+	await waitFor(source.out.active, (value) => value !== undefined);
+	const second = publish(owner, name);
+	await waitFor(source.out.active, (value) => value === undefined);
+	expect(source.out.active.peek()).toBeUndefined();
+	expect(source.out.error.peek()).toBeUndefined();
+	source.close();
+	first.close();
+	second.close();
+	owner.close();
+});
+
+describe("restart", () => {
+	it("follows a republish through its follower", async () => {
+		const owner = new Origin.Producer();
+		const name = Path.from("live.hang");
+		const first = publish(owner, name);
+		const source = new Broadcast({ origin: owner, name, enabled: true, follow: true, catalogFormat: "manual" });
+		await waitFor(source.out.active, (value) => value !== undefined);
+		const old = source.out.active.peek();
+		expect(old).toBeDefined();
+
+		// A republish replaces the old identity, which ends the request on it; the restart
+		// announcement is what requests the new one.
+		const second = publish(owner, name);
+		await waitFor(source.out.active, (value) => value !== undefined && value !== old);
+		const restarted = source.out.active.peek();
+		expect(restarted).toBeDefined();
+		expect(restarted).not.toBe(old);
+		expect(source.out.error.peek()).toBeUndefined();
+
+		// The publisher goes offline: offline, not an error, until it is announced again.
+		second.close();
+		first.close();
+		await waitFor(source.out.active, (value) => value === undefined);
+		expect(source.out.active.peek()).toBeUndefined();
+		expect(source.out.error.peek()).toBeUndefined();
+
+		const third = publish(owner, name);
+		await waitFor(source.out.active, (value) => value !== undefined && value !== restarted);
+		const resumed = source.out.active.peek();
+		expect(resumed).toBeDefined();
+		expect(resumed).not.toBe(restarted);
+
+		third.close();
+		source.close();
+		owner.close();
+	});
+
+	it("opens no request after teardown races a start", async () => {
+		const owner = new Origin.Producer();
+		const name = Path.from("live.hang");
+		const published = publish(owner, name);
+
+		// Count every request the player opens and closes.
+		let open = 0;
+		const follow = owner.follow.bind(owner);
+		owner.follow = (path, options) => {
+			const opened = follow(path, options);
+			open += 1;
+			const close = opened.close.bind(opened);
+			let closed = false;
+			opened.close = () => {
+				if (!closed) open -= 1;
+				closed = true;
+				close();
+			};
+			return opened;
+		};
+
+		// The initial start settles just before teardown, so its continuation runs after it.
+		const source = new Broadcast({ origin: owner, name, enabled: true, follow: true, catalogFormat: "manual" });
+		queueMicrotask(() => queueMicrotask(() => source.close()));
+		// Give the queued teardown and any attempted request time to run before checking that none opened.
+		await yieldNow();
+		expect(open).toBe(0);
+
+		published.close();
+		owner.close();
+	});
+
+	it("moves to a more specific announcement of another identity", async () => {
+		const owner = new Origin.Producer();
+		const name = Path.from("pool/job.hang");
+		const pool = owner.claim(Path.from("pool"));
+		const answers = serve(pool);
+		const source = new Broadcast({ origin: owner, name, enabled: true, follow: true, catalogFormat: "manual" });
+		await waitFor(source.out.active, (value) => value !== undefined);
+		const old = source.out.active.peek();
+		expect(old).toBeDefined();
+
+		// A newer publisher announces the path, which now serves the name: a restart.
+		const exactRoute = owner.route(name);
+		const exact = exactRoute.broadcast;
+		await waitFor(source.out.active, (value) => value !== undefined && value !== old);
+		const moved = source.out.active.peek();
+		expect(moved).toBeDefined();
+		expect(moved).not.toBe(old);
+
+		// The pool going leaves playback on the newer publisher.
+		pool.close();
+		// Closing the previous publisher should leave the replacement active.
+		await yieldNow();
+		expect(source.out.active.peek()).toBe(moved);
+		expect(source.out.error.peek()).toBeUndefined();
+
+		exact.close();
+		for (const answer of answers) answer.close();
+		source.close();
+		owner.close();
+	});
+
+	it("plays a claim's job on the job's own identity", async () => {
+		const owner = new Origin.Producer();
+		const name = Path.from("pool/job.hang");
+		const pool = owner.claim(Path.from("pool"));
+		const answers = serve(pool);
+		const source = new Broadcast({ origin: owner, name, enabled: true, follow: true, catalogFormat: "manual" });
+		const handed: unknown[] = [];
+		const stop = source.out.active.subscribe((active) => {
+			if (active) handed.push(active);
+		});
+		await waitFor(source.out.active, (value) => value !== undefined);
+		const active = source.out.active.peek();
+		expect(active).toBeDefined();
+		expect(active?.identity).not.toBe(pool.identity);
+
+		// Check the claim does not hand the player another identity on a later turn.
+		await yieldNow();
+		expect(handed).toEqual([active]);
+		expect(source.out.error.peek()).toBeUndefined();
+
+		stop();
+		for (const answer of answers) answer.close();
+		pool.close();
+		source.close();
+		owner.close();
+	});
+
+	it("resumes on a covering prefix after a gap", async () => {
+		const owner = new Origin.Producer();
+		const name = Path.from("pool/job.hang");
+		const exactRoute = owner.route(name);
+		const exact = exactRoute.broadcast;
+		const source = new Broadcast({ origin: owner, name, enabled: true, follow: true, catalogFormat: "manual" });
+		await waitFor(source.out.active, (value) => value !== undefined);
+		const old = source.out.active.peek();
+		expect(old).toBeDefined();
+
+		// The exact route goes, which ends the request on it, and a prefix answers before the table
+		// is read again. The player still has to ask again.
+		exact.close();
+		const pool = owner.claim(Path.from("pool"));
+		const answers = serve(pool);
+		await waitFor(source.out.active, (value) => value !== undefined && value !== old);
+		const resumed = source.out.active.peek();
+		expect(resumed).toBeDefined();
+		expect(resumed).not.toBe(old);
+		expect(source.out.error.peek()).toBeUndefined();
+
+		for (const answer of answers) answer.close();
+		pool.close();
+		source.close();
+		owner.close();
+	});
+
+	it("falls back to a covering prefix when the exact route ends", async () => {
+		const owner = new Origin.Producer();
+		const name = Path.from("pool/job.hang");
+		const pool = owner.claim(Path.from("pool"));
+		const answers = serve(pool);
+		const exact = publish(owner, name);
+		const source = new Broadcast({ origin: owner, name, enabled: true, follow: true, catalogFormat: "manual" });
+		await waitFor(source.out.active, (value) => value !== undefined);
+		const old = source.out.active.peek();
+		expect(old).toBeDefined();
+
+		// The exact route goes while the prefix still covers the name: a restart onto the prefix.
+		exact.close();
+		await waitFor(source.out.active, (value) => value !== undefined && value !== old);
+		const fallback = source.out.active.peek();
+		expect(fallback).toBeDefined();
+		expect(fallback).not.toBe(old);
+		expect(source.out.error.peek()).toBeUndefined();
+
+		// Nothing covers the name any more: offline, not an error.
+		pool.close();
+		for (const answer of answers) answer.close();
+		await waitFor(source.out.active, (value) => value === undefined);
+		expect(source.out.active.peek()).toBeUndefined();
+		expect(source.out.error.peek()).toBeUndefined();
+
+		source.close();
+		owner.close();
+	});
+});
+
+describe("refusal", () => {
+	it("reports an unroutable refusal of a restarted publisher", async () => {
+		const owner = new Origin.Producer();
+		const name = Path.from("room/live.hang");
+		const first = owner.claim(Path.from("room"));
+		const answers = serve(first);
+		const source = new Broadcast({ origin: owner, name, enabled: true, follow: true, catalogFormat: "manual" });
+		await waitFor(source.out.active, (value) => value !== undefined);
+		expect(source.out.active.peek()).toBeDefined();
+
+		// The publisher restarts, and refuses with the same code an ended identity reports.
+		first.close();
+		for (const answer of answers) answer.close();
+		const second = owner.claim(Path.from("room"));
+		const refused = await second.requested().next();
+		refused.value?.reject(new Moq.Errors.Stream(Moq.StreamCode.Unroutable, { message: "refused" }));
+		await waitFor(source.out.status, (value) => value === "error");
+		expect(source.out.error.peek()?.message).toBe("refused");
+		expect(source.out.status.peek()).toBe("error");
+
+		second.close();
+		source.close();
+		owner.close();
+	});
+
+	it("refuses a name outside the origin's scope", async () => {
+		const owner = new Origin.Producer();
+		const scoped = owner.scope(Path.empty(), Path.Prefixes.parse(["room"]));
+		const source = new Broadcast({
+			origin: scoped,
+			name: Path.from("lobby/live.hang"),
+			enabled: true,
+			follow: true,
+			catalogFormat: "manual",
+		});
+		await waitFor(source.out.status, (value) => value === "error");
+
+		expect(source.out.error.peek()?.message).toBe("path is outside the origin scope");
+		expect(source.out.status.peek()).toBe("error");
+
+		source.close();
+		owner.close();
+	});
+
+	for (const follow of [true, false]) {
+		it(`reports a refusal until a fresh request (follow: ${follow})`, async () => {
+			const owner = new Origin.Producer();
+			wireOf(owner).attach(true);
+			const route = owner.claim(Path.from("room"));
+			const requests = route.requested();
+			const name = new Signal(Path.from("room/refused.hang"));
+			const enabled = new Signal(true);
+			const source = new Broadcast({ origin: owner, name, enabled, follow, catalogFormat: "hang" });
+
+			const first = await requests.next();
+			expect(first.value?.path).toBe(Path.from("room/refused.hang"));
+			first.value?.reject(new Error("not allowed"));
+			await waitFor(source.out.status, (value) => value === "error");
+
+			expect(source.out.error.peek()?.message).toBe("not allowed");
+			expect(source.out.active.peek()).toBeUndefined();
+			expect(source.out.status.peek()).toBe("error");
+
+			// Terminal: the handler that said no is never asked again.
+			let again = requests.next();
+			let asked = false;
+			void again.then(() => {
+				asked = true;
+			});
+			// An unrelated announcement should not restart the refused request.
+			await yieldNow();
+			expect(asked).toBe(false);
+			expect(source.out.error.peek()?.message).toBe("not allowed");
+			expect(source.out.status.peek()).toBe("error");
+
+			// A new name is a fresh request: it clears the error and asks again.
+			name.set(Path.from("room/other.hang"));
+			const second = await again;
+			expect(second.value?.path).toBe(Path.from("room/other.hang"));
+			await waitFor(source.out.status, (value) => value === "offline");
+			expect(source.out.error.peek()).toBeUndefined();
+			expect(source.out.status.peek()).toBe("offline");
+
+			second.value?.reject(new Error("still not allowed"));
+			await waitFor(source.out.status, (value) => value === "error");
+			expect(source.out.status.peek()).toBe("error");
+
+			// So is re-enabling.
+			again = requests.next();
+			enabled.set(false);
+			await waitFor(source.out.status, (value) => value === "offline");
+			expect(source.out.error.peek()).toBeUndefined();
+			expect(source.out.status.peek()).toBe("offline");
+			enabled.set(true);
+			const third = await again;
+			expect(third.value?.path).toBe(Path.from("room/other.hang"));
+
+			source.close();
+			route.close();
+			owner.close();
+		});
+	}
+});
+
 describe("cross-broadcast renditions", () => {
+	it("isolates a refused rendition from playable media", async () => {
+		using _support = stubSupport({ video: () => true });
+		const owner = new Origin.Producer();
+		const scoped = owner.scope(Path.empty(), Path.Prefixes.parse(["room"]));
+		const origin = new Signal<Moq.Origin.Reader>(scoped);
+		const name = Path.from("room/main.hang");
+		const local = defined(publish(scoped, name).createTrack("local", { timescale: Moq.Time.Timescale.MILLI }));
+		local.writeFrame({ payload: new TextEncoder().encode("frame"), timestamp: Moq.Time.Timestamp.now() });
+		const source = new Broadcast({
+			origin,
+			name,
+			follow: false,
+			catalogFormat: "manual",
+			catalog: { video: { renditions: { local: video("vp8"), outside: video("vp8", "../outside") } } },
+		});
+		const effect = new Effect();
+		const selection = new VideoSource({ broadcast: source, target: { name: "outside" } });
+		const warning = spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			const media = new Signal<Moq.Broadcast.Consumer | undefined>(undefined);
+			effect.run((run) => {
+				const config = run.get(selection.out.config);
+				if (config) run.set(media, source.relativeBroadcast(run, config.broadcast), undefined);
+			});
+			const active = defined(await waitFor(source.out.active, (value) => value !== undefined));
+			await waitFor(selection.out.track, (value) => value === "local");
+			expect(videoRenditions(source)).toEqual(["local"]);
+			expect(warning).toHaveBeenCalledWith(
+				"broadcast reference refused",
+				Path.from("outside"),
+				expect.any(Error),
+			);
+
+			const playable = defined(await waitFor(media, (value) => value !== undefined));
+			const track = playable.track("local").subscribe().ordered();
+			try {
+				expect(await track.readFrame().then((frame) => frame && new TextDecoder().decode(frame.payload))).toBe(
+					"frame",
+				);
+				expect(source.out.active.peek()).toBe(active);
+				expect(source.out.error.peek()).toBeUndefined();
+				expect(source.out.status.peek()).toBe("live");
+			} finally {
+				track.close();
+			}
+
+			expect(warning).toHaveBeenCalledTimes(1);
+			publish(owner, Path.from("outside"));
+			origin.set(owner);
+			await waitFor(selection.out.track, (value) => value === "outside");
+			expect(videoRenditions(source)).toEqual(["local", "outside"]);
+		} finally {
+			warning.mockRestore();
+			effect.close();
+			selection.close();
+			source.close();
+			owner.close();
+		}
+	});
+
 	it("hides a rendition until its broadcast is announced", async () => {
 		// A transcoder under `public/` referencing a source under `private/`: a viewer scoped to
 		// `public/` is never told the source exists, and selecting it would render nothing.
@@ -251,19 +850,192 @@ describe("cross-broadcast renditions", () => {
 		});
 
 		try {
-			await settle();
+			await waitFor(
+				source.out.catalog,
+				(value) =>
+					Object.keys(value?.video?.renditions ?? {})
+						.sort()
+						.join(",") === "local",
+			);
 			expect(videoRenditions(source)).toEqual(["local"]);
 
 			// The source is announced, so it becomes usable without a new catalog.
 			const published = publish(owner, Path.from("private/source"));
-			await settle();
+			await waitFor(
+				source.out.catalog,
+				(value) =>
+					Object.keys(value?.video?.renditions ?? {})
+						.sort()
+						.join(",") === "local,remote",
+			);
 			expect(videoRenditions(source)).toEqual(["local", "remote"]);
 
 			// ...and withdrawn again when it goes away.
 			published.close();
-			await settle();
+			await waitFor(
+				source.out.catalog,
+				(value) =>
+					Object.keys(value?.video?.renditions ?? {})
+						.sort()
+						.join(",") === "local",
+			);
 			expect(videoRenditions(source)).toEqual(["local"]);
 		} finally {
+			source.close();
+			owner.close();
+		}
+	});
+
+	it("refuses a catalog naming a reference that resolves past the path limits", async () => {
+		// A sibling past the wire's byte limit can never be named, so the catalog is refused as
+		// Rust's `try_resolve` refuses it.
+		const owner = new Origin.Producer();
+		const source = new Broadcast({
+			origin: owner,
+			name: Path.from("public/transcode.hang"),
+			enabled: true,
+			catalogFormat: "manual",
+			catalog: {
+				video: {
+					renditions: {
+						local: video("avc1.64001e"),
+						remote: video("avc1.640028", `../${"x".repeat(4097)}`),
+					},
+				},
+			} as Catalog.Root,
+		});
+
+		try {
+			await waitFor(source.out.status, (value) => value === "loading");
+			expect(videoRenditions(source)).toEqual([]);
+		} finally {
+			source.close();
+			owner.close();
+		}
+	});
+
+	it("watches each resolved reference and never the root", async () => {
+		const owner = new Origin.Producer();
+		const scopes: string[] = [];
+		const announced = owner.announced.bind(owner);
+		owner.announced = (prefix, options) => {
+			scopes.push(prefix ?? "");
+			return announced(prefix, options);
+		};
+		const source = new Broadcast({
+			origin: owner,
+			name: Path.from("a/b/main.hang"),
+			enabled: true,
+			catalogFormat: "manual",
+			catalog: {
+				video: { renditions: { remote: video("avc1.640028", "../x") } },
+			} as Catalog.Root,
+		});
+
+		try {
+			await waitFor(
+				() => scopes.length > 0,
+				(value) => value,
+			);
+			// `../x` from `a/b/main.hang` is `a/x`: watched exactly, so the origin's session asks
+			// its relay about that broadcast alone rather than everything the token allows.
+			expect(scopes).toEqual(["a/x"]);
+			expect(videoRenditions(source)).toEqual([]);
+
+			publish(owner, Path.from("a/x"));
+			await waitFor(
+				source.out.catalog,
+				(value) =>
+					Object.keys(value?.video?.renditions ?? {})
+						.sort()
+						.join(",") === "remote",
+			);
+			expect(videoRenditions(source)).toEqual(["remote"]);
+			expect(scopes).toEqual(["a/x"]);
+		} finally {
+			source.close();
+			owner.close();
+		}
+	});
+
+	it("follows a republished rendition broadcast through its announcement", async () => {
+		const owner = new Origin.Producer();
+		const source = new Broadcast({
+			origin: owner,
+			name: Path.from("public/transcode.hang"),
+			enabled: true,
+			catalogFormat: "manual",
+		});
+		const rel = Path.normalizeRelative("../private/source");
+		const resolved: (Moq.Broadcast.Consumer | undefined)[] = [];
+		const effect = new Effect();
+		effect.run((nested) => {
+			resolved.push(source.relativeBroadcast(nested, rel));
+		});
+
+		try {
+			const first = publish(owner, Path.from("private/source"));
+			await waitFor(
+				() => resolved.at(-1),
+				(value) => value !== undefined,
+			);
+			const old = resolved.at(-1);
+			expect(old).toBeDefined();
+
+			// The republish ends the request on the old identity; its restart requests the new one.
+			publish(owner, Path.from("private/source"));
+			await waitFor(
+				() => resolved.at(-1),
+				(value) => value !== undefined && value !== old,
+			);
+			const restarted = resolved.at(-1);
+			expect(restarted).toBeDefined();
+			expect(restarted).not.toBe(old);
+			first.close();
+		} finally {
+			effect.close();
+			source.close();
+			owner.close();
+		}
+	});
+
+	it("follows a rendition broadcast that ends and starts again in one tick", async () => {
+		const owner = new Origin.Producer();
+		const source = new Broadcast({
+			origin: owner,
+			name: Path.from("public/transcode.hang"),
+			enabled: true,
+			catalogFormat: "manual",
+		});
+		const rel = Path.normalizeRelative("../private/source");
+		const resolved: (Moq.Broadcast.Consumer | undefined)[] = [];
+		const effect = new Effect();
+		effect.run((nested) => {
+			resolved.push(source.relativeBroadcast(nested, rel));
+		});
+
+		try {
+			const first = publish(owner, Path.from("private/source"));
+			await waitFor(
+				() => resolved.at(-1),
+				(value) => value !== undefined,
+			);
+			const old = resolved.at(-1);
+			expect(old).toBeDefined();
+
+			// An end then a start, delivered back to back: a new identity all the same.
+			first.close();
+			const second = publish(owner, Path.from("private/source"));
+			await waitFor(
+				() => resolved.at(-1),
+				(value) => value !== undefined && value !== old,
+			);
+			const restarted = resolved.at(-1);
+			expect(restarted).toBeDefined();
+			expect(restarted).not.toBe(old);
+			second.close();
+		} finally {
+			effect.close();
 			source.close();
 			owner.close();
 		}
@@ -294,21 +1066,154 @@ describe("cross-broadcast renditions", () => {
 			Object.keys(source.out.catalog.peek()?.[section]?.tracks ?? {}).sort();
 
 		try {
-			await settle();
+			await waitFor(source.out.catalog, (value) => Object.hasOwn(value?.json?.tracks ?? {}, "local"));
 			expect(tracks("json")).toEqual(["local"]);
 			expect(tracks("binary")).toEqual([]);
 
 			const published = publish(owner, Path.from("private/source"));
-			await settle();
+			await waitFor(source.out.catalog, (value) => Object.hasOwn(value?.binary?.tracks ?? {}, "blob"));
 			expect(tracks("json")).toEqual(["local", "remote"]);
 			expect(tracks("binary")).toEqual(["blob"]);
 
 			published.close();
-			await settle();
+			await waitFor(source.out.catalog, (value) => !Object.hasOwn(value?.json?.tracks ?? {}, "remote"));
 			expect(tracks("json")).toEqual(["local"]);
 			expect(tracks("binary")).toEqual([]);
 		} finally {
 			source.close();
+			owner.close();
+		}
+	});
+});
+
+// A derived rendition produced only on demand by a service that claims a covering prefix (a
+// wildcard) instead of announcing each path. Nothing announces the rendition until something
+// subscribes to it, so the player must list it from the claim alone. The rendition is a sibling:
+// one beneath its source is already covered by the source's own announcement. The service prefix
+// is hidden, as a deployment keeps it out of listings, so the claim is only seen by opting in.
+describe("wildcard renditions", () => {
+	const name = Path.from("live/foo.hang");
+	const derived = Path.from(".pro/transcode/foo.hang");
+	const rel = Path.normalizeRelative("../.pro/transcode/foo.hang");
+
+	const watch = (owner: Origin.Producer) =>
+		new Broadcast({
+			origin: owner,
+			name,
+			enabled: true,
+			catalogFormat: "manual",
+			catalog: {
+				video: {
+					renditions: {
+						source: video("avc1.64001e"),
+						transcode: video("avc1.640028", rel),
+					},
+				},
+			} as Catalog.Root,
+		});
+
+	it("lists and demands a rendition only a wildcard covers", async () => {
+		const owner = new Origin.Producer();
+		const main = publish(owner, name);
+		const source = watch(owner);
+		const effect = new Effect();
+
+		try {
+			await waitFor(
+				source.out.catalog,
+				(value) =>
+					Object.keys(value?.video?.renditions ?? {})
+						.sort()
+						.join(",") === "source",
+			);
+			expect(videoRenditions(source)).toEqual(["source"]);
+
+			const worker = owner.claim(Path.from(".pro/transcode"));
+			const requests = worker.requested();
+			await waitFor(
+				source.out.catalog,
+				(value) =>
+					Object.keys(value?.video?.renditions ?? {})
+						.sort()
+						.join(",") === "source,transcode",
+			);
+			expect(videoRenditions(source)).toEqual(["source", "transcode"]);
+
+			// Selecting the rendition is what asks the worker to start, before anything announces it.
+			let active: Moq.Broadcast.Consumer | undefined;
+			effect.run((nested) => {
+				active = source.relativeBroadcast(nested, rel);
+			});
+			const { value: request } = await requests.next();
+			expect(request?.path).toBe(derived);
+			expect(active).toBeUndefined();
+
+			if (!request) throw new Error("expected a request");
+			const job = request.route({ hidden: true });
+			job.broadcast
+				.createTrack("video", { timescale: Moq.Time.Timescale.MILLI })
+				.writeFrame({ payload: new TextEncoder().encode("frame"), timestamp: Moq.Time.Timestamp.now() });
+			job.announce();
+			const produced = job.broadcast;
+			await waitFor(
+				() => active,
+				(value) => value !== undefined,
+			);
+			expect(active).toBeDefined();
+			const track = active?.track("video").subscribe().ordered();
+			expect(await track?.readFrame().then((frame) => frame && new TextDecoder().decode(frame.payload))).toBe(
+				"frame",
+			);
+			track?.close();
+
+			// The answer announcing the path it now serves leaves the rendition where it was.
+			expect(videoRenditions(source)).toEqual(["source", "transcode"]);
+
+			produced.close();
+			worker.close();
+		} finally {
+			effect.close();
+			source.close();
+			main.close();
+			owner.close();
+		}
+	});
+
+	it("hides the rendition once the last covering wildcard is withdrawn", async () => {
+		const owner = new Origin.Producer();
+		const main = publish(owner, name);
+		const source = watch(owner);
+
+		try {
+			// A catch-all (an archive) and a narrower pool both cover the derived path.
+			const archive = owner.claim(Path.empty());
+			const worker = owner.claim(Path.from(".pro/transcode"));
+			await waitFor(
+				source.out.catalog,
+				(value) =>
+					Object.keys(value?.video?.renditions ?? {})
+						.sort()
+						.join(",") === "source,transcode",
+			);
+			expect(videoRenditions(source)).toEqual(["source", "transcode"]);
+
+			worker.close();
+			// Closing one covering claim should leave the rendition listed.
+			await yieldNow();
+			expect(videoRenditions(source)).toEqual(["source", "transcode"]);
+
+			archive.close();
+			await waitFor(
+				source.out.catalog,
+				(value) =>
+					Object.keys(value?.video?.renditions ?? {})
+						.sort()
+						.join(",") === "source",
+			);
+			expect(videoRenditions(source)).toEqual(["source"]);
+		} finally {
+			source.close();
+			main.close();
 			owner.close();
 		}
 	});
@@ -323,18 +1228,90 @@ describe("manual catalog", () => {
 		const source = new Broadcast({ origin: owner, enabled: true, catalogFormat: "manual", catalog });
 
 		try {
-			await settle();
+			await waitFor(
+				source.out.catalog,
+				(value) =>
+					Object.keys(value?.video?.renditions ?? {})
+						.sort()
+						.join(",") === "one",
+			);
 			expect(videoRenditions(source)).toEqual(["one"]);
 
 			// The input is a signal the caller owns, so it can be updated in place.
 			catalog.mutate((c) => {
 				if (c.video) c.video.renditions.two = video("avc1.640028");
 			});
-			await settle();
+			await waitFor(
+				source.out.catalog,
+				(value) =>
+					Object.keys(value?.video?.renditions ?? {})
+						.sort()
+						.join(",") === "one,two",
+			);
 			expect(videoRenditions(source)).toEqual(["one", "two"]);
 		} finally {
 			source.close();
 			owner.close();
 		}
 	});
+});
+
+it("subscribes a cross-broadcast MSF rendition on its namespace", async () => {
+	const owner = new Origin.Producer();
+	const catalogBroadcast = publish(owner, Path.from("room/catalog.msf"));
+	const referenced = publish(owner, Path.from("room/left"));
+	defined(catalogBroadcast.createTrack("video")).writeFrame({
+		payload: new Uint8Array([1]),
+		timestamp: Moq.Time.Timestamp.unscaled(0n),
+	});
+	defined(referenced.createTrack("video")).writeFrame({
+		payload: new Uint8Array([2]),
+		timestamp: Moq.Time.Timestamp.unscaled(0n),
+	});
+	defined(catalogBroadcast.createTrack("catalog")).writeFrame({
+		payload: Msf.encode({
+			tracks: [
+				{
+					name: "video",
+					namespace: "room/left",
+					packaging: "loc",
+					role: "video",
+					codec: "vp8",
+				},
+			],
+		}),
+		timestamp: Moq.Time.Timestamp.unscaled(0n),
+	});
+	const source = new Broadcast({
+		origin: owner,
+		name: Path.from("room/catalog.msf"),
+		enabled: true,
+		follow: false,
+	});
+	const effect = new Effect();
+	try {
+		await waitFor(source.out.catalog, (value) => value?.video?.renditions.video !== undefined);
+		const config = source.out.catalog.peek()?.video?.renditions.video;
+		if (!config) throw new Error("MSF rendition missing");
+		let active: Moq.Broadcast.Consumer | undefined;
+		effect.run((inner) => {
+			active = source.relativeBroadcast(inner, config.broadcast);
+		});
+		await waitFor(
+			() => active,
+			(value) => value !== undefined,
+		);
+		if (!active) throw new Error("referenced broadcast did not resolve");
+		const track = active.track("video").subscribe();
+		try {
+			const frame = await track.ordered().readFrame();
+			expect(frame?.payload).toEqual(new Uint8Array([2]));
+		} finally {
+			track.close();
+		}
+	} finally {
+		effect.close();
+		source.close();
+		owner.close();
+	}
 });

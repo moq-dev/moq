@@ -9,7 +9,8 @@ use std::f32::consts::FRAC_1_SQRT_2;
 
 use rubato::audioadapter_buffers::direct::SequentialSliceOfVecs;
 use rubato::{
-	Async, FixedAsync, Resampler as RubatoTrait, SincInterpolationParameters, SincInterpolationType, WindowFunction,
+	Async, FixedAsync, Resampler as RubatoTrait, SincInterpolationParameters, SincInterpolationType, Slip,
+	WindowFunction,
 };
 
 use crate::layout::Speaker;
@@ -33,20 +34,25 @@ impl BackendError {
 	}
 }
 
+/// The most an [`adjustable`](Resampler::adjustable) resampler's ratio moves from nominal: 2000
+/// ppm, 3.5 cents. Twice the 1000 ppm a capture clock may be off, the bound capture already follows
+/// a device's stream clock within, so a device at that bound still has room to remove an offset.
+pub(crate) const MAX_ADJUST: f64 = 2e-3;
+
 /// Sample-rate converter over interleaved `f32` PCM.
 pub struct Resampler {
-	resampler: Async<f32>,
+	resampler: Box<dyn RubatoTrait<f32> + Send>,
 	chunk_frames: usize,
 	/// Rate the caller's input arrives at, for walking [`held`](Self::held) over
 	/// the frames each chunk consumes.
 	input_rate: u32,
-	/// Output frames per input frame, for sizing the flushed tail.
-	ratio: f64,
+	/// The exact rate ratio, and progress in caller input and returned output frames.
+	/// Drain computes the remaining duration once rather than rounding each chunk.
+	output_rate: u32,
+	input_frames: u64,
+	output_frames: u64,
 	/// Output frames the sinc filter holds behind what it has already emitted.
 	delay: usize,
-	/// Whether any caller input has gone in, since the filter only owes a tail
-	/// once it has actually run.
-	started: bool,
 	/// Leading output frames still to be dropped: the filter opens by emitting its
 	/// own centring delay as silence, which is not audio anyone sent.
 	skip: usize,
@@ -59,6 +65,10 @@ pub struct Resampler {
 	/// chunks are consumed so it also names where the next input lands once
 	/// nothing is buffered. `None` until the first input.
 	held: Option<moq_net::Timestamp>,
+	/// The ratio [`adjust`](Self::adjust) set, relative to `output_rate / input_rate`.
+	relative: f64,
+	/// Output frames the adjustment added to the converted chunks, beyond the nominal ratio.
+	skew: f64,
 }
 
 impl Resampler {
@@ -73,10 +83,36 @@ impl Resampler {
 			return Err(Error::Unsupported("chunk_frames must be > 0".into()));
 		}
 
-		Self::new_inner(input_rate, output_rate, channels, chunk_frames).map_err(BackendError::into_public)
+		let resampler = Self::sinc(input_rate, output_rate, channels, chunk_frames, 1.0);
+		Self::wrap(resampler, input_rate, output_rate, channels, chunk_frames).map_err(BackendError::into_public)
 	}
 
-	fn new_inner(input_rate: u32, output_rate: u32, channels: u32, chunk_frames: usize) -> Result<Self, BackendError> {
+	/// A converter whose ratio [`adjust`](Self::adjust) can move by up to [`MAX_ADJUST`], to keep a
+	/// device clock's audio on the host's.
+	///
+	/// Between equal rates it slips a crossfaded frame now and then rather than filtering every
+	/// sample, which costs a copy and adds no filter delay. Its 10 ms chunk is the common device
+	/// callback, so it rarely holds input waiting for a chunk to fill.
+	pub(crate) fn adjustable(input_rate: u32, output_rate: u32, channels: u32) -> Result<Self, Error> {
+		let chunk_frames = (input_rate as usize / 100).max(4);
+		let resampler: Result<Box<dyn RubatoTrait<f32> + Send>, BackendError> = match input_rate == output_rate {
+			true => Slip::new(chunk_frames, channels as usize, FixedAsync::Input)
+				.map(|slip| Box::new(slip) as _)
+				.map_err(BackendError::from),
+			// Rubato accepts `1 / max..=max`. Doubled so a ratio at either clamp, such as
+			// `1.0 - MAX_ADJUST`, stays inside after rounding.
+			false => Self::sinc(input_rate, output_rate, channels, chunk_frames, 1.0 + 2.0 * MAX_ADJUST),
+		};
+		Self::wrap(resampler, input_rate, output_rate, channels, chunk_frames).map_err(BackendError::into_public)
+	}
+
+	fn sinc(
+		input_rate: u32,
+		output_rate: u32,
+		channels: u32,
+		chunk_frames: usize,
+		max_relative: f64,
+	) -> Result<Box<dyn RubatoTrait<f32> + Send>, BackendError> {
 		let params = SincInterpolationParameters {
 			sinc_len: 128,
 			f_cutoff: Some(0.95),
@@ -85,9 +121,25 @@ impl Resampler {
 			window: WindowFunction::BlackmanHarris2,
 		};
 		let ratio = output_rate as f64 / input_rate as f64;
-		let resampler =
-			Async::<f32>::new_sinc(ratio, 1.0, &params, chunk_frames, channels as usize, FixedAsync::Input)?;
+		let resampler = Async::<f32>::new_sinc(
+			ratio,
+			max_relative,
+			&params,
+			chunk_frames,
+			channels as usize,
+			FixedAsync::Input,
+		)?;
+		Ok(Box::new(resampler))
+	}
 
+	fn wrap(
+		resampler: Result<Box<dyn RubatoTrait<f32> + Send>, BackendError>,
+		input_rate: u32,
+		output_rate: u32,
+		channels: u32,
+		chunk_frames: usize,
+	) -> Result<Self, BackendError> {
+		let resampler = resampler?;
 		let delay = resampler.output_delay();
 		let input_planar = (0..channels as usize).map(|_| vec![0.0f32; chunk_frames]).collect();
 		let output_frames_max = resampler.output_frames_max();
@@ -97,9 +149,10 @@ impl Resampler {
 			resampler,
 			chunk_frames,
 			input_rate,
-			ratio,
+			output_rate,
+			input_frames: 0,
+			output_frames: 0,
 			delay,
-			started: false,
 			skip: delay,
 			channels: channels as usize,
 			input_planar,
@@ -107,16 +160,32 @@ impl Resampler {
 			output_frames_max,
 			pending: Vec::new(),
 			held: None,
+			relative: 1.0,
+			skew: 0.0,
 		})
 	}
 
-	/// Output frames dropped so far as the filter's startup silence.
-	///
-	/// The output runs that much shorter than the input it was built from, so a
-	/// caller stamping its output has to reach back this far from the buffered
-	/// input's source timestamp.
-	pub fn skipped(&self) -> usize {
-		self.delay - self.skip
+	/// Run at `relative` times the nominal ratio from the next chunk on: above one emits more
+	/// output per input. Only an [`adjustable`](Self::adjustable) converter accepts a move.
+	pub(crate) fn adjust(&mut self, relative: f64) -> Result<(), Error> {
+		let adjustable = self
+			.resampler
+			.as_adjustable()
+			.ok_or_else(|| Error::Resample("the resampler's ratio is fixed".into()))?;
+		adjustable
+			.set_resample_ratio_relative(relative, false)
+			.map_err(|err| Error::Resample(err.to_string()))?;
+		self.relative = relative;
+		Ok(())
+	}
+
+	/// Output frames everything given to [`process`](Self::process) since the last reset maps to,
+	/// counting what is still buffered at the current ratio: where the next input lands.
+	pub(crate) fn position(&self) -> f64 {
+		self.input_frames as f64 * f64::from(self.output_rate) / f64::from(self.input_rate)
+			+ self.skew
+			+ (self.relative - 1.0) * self.pending_frames() as f64 * f64::from(self.output_rate)
+				/ f64::from(self.input_rate)
 	}
 
 	/// Input frames buffered from earlier calls, waiting for enough to fill a chunk.
@@ -140,18 +209,43 @@ impl Resampler {
 		self.held
 	}
 
+	/// Place the next output relative to the oldest unconsumed input timestamp.
+	/// Rubato's sinc phase can retain fractional progress beyond its advertised
+	/// startup delay, so subtract the duration actually held, not that fixed delay.
+	pub(crate) fn output_at(&self, held: moq_net::Timestamp) -> Result<moq_net::Timestamp, Error> {
+		let consumed = self.input_frames - self.pending_frames() as u64;
+		let skew = (self.skew * f64::from(self.input_rate)).round() as i128;
+		let held_frames = (consumed as i128 * self.output_rate as i128 + skew)
+			.checked_sub(self.output_frames as i128 * self.input_rate as i128)
+			.and_then(|held| u128::try_from(held).ok())
+			.ok_or_else(|| Error::Resample("output exceeds input duration".into()))?;
+		let held_frames = u64::try_from(held_frames).map_err(|_| Error::Resample("held duration overflow".into()))?;
+		let scale = held.scale().ok_or(moq_net::TimeOverflow)?;
+		let offset = moq_net::Timestamp::from_scale(held_frames, self.input_rate as u64 * self.output_rate as u64)?
+			.convert(scale)?;
+		Ok(held.checked_sub(offset).unwrap_or(moq_net::Timestamp::new(0, scale)?))
+	}
+
 	/// Drop everything held, buffered input and filter state alike, returning to
 	/// the just-constructed state.
 	///
 	/// The escape hatch for a *reported* discontinuity: where [`flush`](Self::flush)
 	/// ends the stream, this starts a new one in place, so audio from before the
 	/// gap can't bleed through the filter into audio from after it.
+	///
+	/// An [`adjust`](Self::adjust)ed ratio stays: it describes the source's clock, not the stream.
 	pub fn reset(&mut self) {
 		self.resampler.reset();
+		if let Some(adjustable) = self.resampler.as_adjustable() {
+			// The backend accepted this ratio before.
+			let _ = adjustable.set_resample_ratio_relative(self.relative, false);
+		}
 		self.pending.clear();
 		self.skip = self.delay;
-		self.started = false;
+		self.input_frames = 0;
+		self.output_frames = 0;
 		self.held = None;
+		self.skew = 0.0;
 	}
 
 	/// Resample what is still buffered, ending the stream.
@@ -186,24 +280,26 @@ impl Resampler {
 		// Not `pending == 0`: what the filter owes has nothing to do with what is
 		// buffered, so a stream that happens to end on a chunk boundary owes a tail
 		// just the same. Only one that never ran owes nothing.
-		if !self.started {
+		if self.input_frames == 0 {
 			return Ok(Vec::new());
 		}
 
-		let pending = self.pending_frames();
-
-		// The filter runs centred, so every output frame is built from input around
-		// `delay` frames earlier and it still holds that much real audio no amount of
-		// input has pushed out. Ask for that much beyond what the pending input
-		// earns, feeding silence until it arrives, or a track converts its own
-		// ending into frames nobody reads.
-		//
-		// Only as much as `process` actually dropped off the front, though. That is
-		// the whole delay for a stream long enough to have emitted anything, and
-		// nothing at all for one that ended before it filled a chunk, where the skip
-		// still lies ahead and comes out of this call's own output.
-		let repaid = self.delay - self.skip;
-		let wanted = ((pending as f64 * self.ratio).round() as usize + repaid) * self.channels;
+		// The sinc phase can round a full chunk differently from its rate ratio.
+		// Repay the complete input duration, including that fractional progress,
+		// rather than adding a separately rounded pending chunk to a fixed delay.
+		let frames = (self.input_frames as u128 * self.output_rate as u128 + self.input_rate as u128 / 2)
+			/ self.input_rate as u128;
+		let owed = (frames as i128 + self.skew.round() as i128).checked_sub(self.output_frames as i128);
+		// An adjusted ratio is realized in whole frames, so what was emitted can already be up to a
+		// frame past its integral. A fixed ratio never runs ahead, so there a shortfall is a fault.
+		let adjusted = self.relative != 1.0 || self.skew != 0.0;
+		let frames = owed
+			.map(|owed| if adjusted { owed.max(0) } else { owed })
+			.and_then(|frames| u128::try_from(frames).ok());
+		let wanted = frames
+			.and_then(|frames| usize::try_from(frames).ok())
+			.and_then(|frames| frames.checked_mul(self.channels))
+			.ok_or_else(|| Error::Resample("output duration overflow".into()))?;
 
 		let mut out = Vec::new();
 		while out.len() < wanted {
@@ -244,18 +340,26 @@ impl Resampler {
 			self.held = Some(at);
 		}
 
-		self.started |= !samples.is_empty();
+		self.input_frames = self
+			.input_frames
+			.checked_add((samples.len() / self.channels) as u64)
+			.ok_or_else(|| Error::Resample("input duration overflow".into()))?;
 		self.pending.extend_from_slice(samples);
 		let buffered = self.pending.len();
 		let out = self.convert().map_err(BackendError::into_public)?;
+		self.output_frames = self
+			.output_frames
+			.checked_add((out.len() / self.channels) as u64)
+			.ok_or_else(|| Error::Resample("output duration overflow".into()))?;
 
 		// Earlier calls leave less than one chunk, so consuming any chunk also
 		// consumes all their samples. The remainder belongs to this packet.
 		// Convert its total consumed duration once to preserve fractional progress.
 		if self.pending.len() < buffered {
 			let consumed = (samples.len() - self.pending.len()) / self.channels;
-			let elapsed =
-				moq_net::Timestamp::from_scale(consumed as u64, self.input_rate as u64)?.convert(at.scale())?;
+			let elapsed = moq_net::Timestamp::from_scale(consumed as u64, self.input_rate as u64)?
+				.convert(at.scale().ok_or(moq_net::TimeOverflow)?)?;
+
 			self.held = Some(at.checked_add(elapsed)?);
 		}
 
@@ -263,33 +367,25 @@ impl Resampler {
 	}
 
 	/// Convert every whole chunk that is buffered, keeping the remainder.
+	///
+	/// Chunks are read in place and the remainder moves to the front once, so a
+	/// large batch costs linear rather than quadratic copying.
 	fn convert(&mut self) -> Result<Vec<f32>, BackendError> {
 		let chunk_samples = self.chunk_frames * self.channels;
 		let mut out = Vec::new();
-		while self.pending.len() >= chunk_samples {
-			for (frame_idx, frame) in self.pending[..chunk_samples].chunks_exact(self.channels).enumerate() {
-				for (ch, &sample) in frame.iter().enumerate() {
-					self.input_planar[ch][frame_idx] = sample;
-				}
+		let mut consumed = 0;
+		let mut result = Ok(());
+		while result.is_ok() && self.pending.len() - consumed >= chunk_samples {
+			result = self.convert_chunk(consumed, &mut out);
+			// A chunk the filter refused stays buffered.
+			if result.is_ok() {
+				consumed += chunk_samples;
+				self.skew += (self.relative - 1.0) * self.chunk_frames as f64 * f64::from(self.output_rate)
+					/ f64::from(self.input_rate);
 			}
-
-			let input = SequentialSliceOfVecs::new(&self.input_planar, self.channels, self.chunk_frames)
-				.expect("resampler input buffer dimensions");
-			let mut output =
-				SequentialSliceOfVecs::new_mut(&mut self.output_planar, self.channels, self.output_frames_max)
-					.expect("resampler output buffer dimensions");
-			let (_, produced) = self.resampler.process_into_buffer(&input, &mut output, None)?;
-
-			let prev_len = out.len();
-			out.resize(prev_len + produced * self.channels, 0.0);
-			for frame_idx in 0..produced {
-				for ch in 0..self.channels {
-					out[prev_len + frame_idx * self.channels + ch] = self.output_planar[ch][frame_idx];
-				}
-			}
-
-			self.pending.drain(..chunk_samples);
 		}
+		self.pending.drain(..consumed);
+		result?;
 
 		// Drop the filter's startup silence rather than passing it on as audio. What
 		// it costs is paid back by `flush`, which drains the same amount at the end,
@@ -301,6 +397,31 @@ impl Resampler {
 		}
 
 		Ok(out)
+	}
+
+	/// Convert the chunk starting at `start` in `pending`, appending its output to `out`.
+	fn convert_chunk(&mut self, start: usize, out: &mut Vec<f32>) -> Result<(), BackendError> {
+		let chunk = &self.pending[start..start + self.chunk_frames * self.channels];
+		for (frame_idx, frame) in chunk.chunks_exact(self.channels).enumerate() {
+			for (ch, &sample) in frame.iter().enumerate() {
+				self.input_planar[ch][frame_idx] = sample;
+			}
+		}
+
+		let input = SequentialSliceOfVecs::new(&self.input_planar, self.channels, self.chunk_frames)
+			.expect("resampler input buffer dimensions");
+		let mut output = SequentialSliceOfVecs::new_mut(&mut self.output_planar, self.channels, self.output_frames_max)
+			.expect("resampler output buffer dimensions");
+		let (_, produced) = self.resampler.process_into_buffer(&input, &mut output, None)?;
+
+		let prev_len = out.len();
+		out.resize(prev_len + produced * self.channels, 0.0);
+		for frame_idx in 0..produced {
+			for ch in 0..self.channels {
+				out[prev_len + frame_idx * self.channels + ch] = self.output_planar[ch][frame_idx];
+			}
+		}
+		Ok(())
 	}
 }
 
@@ -324,12 +445,9 @@ pub(crate) struct Remix {
 
 impl Remix {
 	pub(crate) fn new(input: Layout, output: Layout) -> Result<Self, Error> {
-		input.validate()?;
-		output.validate()?;
-
 		let (inputs, outputs) = (input.channels() as usize, output.channels() as usize);
 		// Dropping speaker positions is always safe; inventing them is not.
-		let unchanged = input == output || output == Layout::Discrete(inputs as u32);
+		let unchanged = input == output || matches!(output, Layout::Discrete(count) if count.get() as usize == inputs);
 		let weights = match (input.speakers(), output.speakers()) {
 			_ if unchanged => (0..outputs)
 				.flat_map(|o| (0..inputs).map(move |i| if i == o { 1.0 } else { 0.0 }))
@@ -456,6 +574,115 @@ mod tests {
 		assert!(matches!(r, Err(Error::Unsupported(_))));
 	}
 
+	/// Packet boundaries cannot change a stream's samples or rounded duration.
+	#[test]
+	fn duration_and_samples_are_invariant_across_partitions_and_epochs() {
+		for (input_rate, output_rate) in [(44_100, 48_000), (48_000, 44_100)] {
+			for chunk in [32, 882, 960] {
+				for channels in [1, 2] {
+					// One resampler throughout: only the first run starts fresh, so every
+					// later run checks that drain and reset restore that state exactly.
+					let mut resampler = Resampler::new(input_rate, output_rate, channels, chunk).unwrap();
+					for frames in [0, 1, 20, 441, 882, 960, 2000] {
+						let input: Vec<f32> = (0..frames * channels as usize)
+							.map(|sample| (sample as f32 * 0.1).sin() * 0.25)
+							.collect();
+						let expected = (frames as u64 * output_rate as u64 + input_rate as u64 / 2) / input_rate as u64;
+						let mut reference = None;
+						for packet in [1, chunk - 1, chunk + 1, frames.max(1)] {
+							let mut out = Vec::new();
+							for (index, samples) in input.chunks(packet * channels as usize).enumerate() {
+								out.extend(
+									resampler
+										.process(samples, at((index * packet) as u64, input_rate as u64))
+										.unwrap(),
+								);
+							}
+							out.extend(resampler.drain().unwrap());
+							assert_eq!(
+								out.len() / channels as usize,
+								expected as usize,
+								"{input_rate}->{output_rate}, chunk={chunk}, frames={frames}, channels={channels}, packet={packet}"
+							);
+							assert_eq!(&out, reference.get_or_insert_with(|| out.clone()));
+							assert!(resampler.drain().unwrap().is_empty());
+							// Reset drops a partial epoch entirely.
+							resampler
+								.process(&vec![1.0; (chunk + 1) * channels as usize], at(0, input_rate as u64))
+								.unwrap();
+							resampler.reset();
+						}
+					}
+				}
+			}
+		}
+	}
+
+	/// Duration arithmetic is independent of pointer width and refuses overflow
+	/// before retaining input or allocating a tail for an impossible stream.
+	#[test]
+	fn duration_accounting_is_bounded() {
+		let mut resampler = Resampler::new(48_000, 44_100, 1, 960).unwrap();
+		resampler.input_frames = u64::MAX;
+		assert!(matches!(
+			resampler.process(&[0.0], at(0, 48_000)),
+			Err(Error::Resample(_))
+		));
+		assert!(resampler.pending.is_empty());
+		resampler.output_frames = u64::MAX;
+		assert!(matches!(resampler.drain(), Err(Error::Resample(_))));
+		resampler.reset();
+		assert!(resampler.drain().unwrap().is_empty());
+		// Whole seconds cancel exactly even far beyond a 32-bit frame counter.
+		resampler.input_frames = (1u64 << 32) * 48_000;
+		resampler.output_frames = (1u64 << 32) * 44_100;
+		assert_eq!(resampler.output_at(at(0, 48_000)).unwrap(), at(0, 48_000));
+		assert!(resampler.process(&[0.0; 480], at(0, 48_000)).unwrap().is_empty());
+		assert_eq!(resampler.drain().unwrap().len(), 441);
+	}
+
+	/// Measurement-only: sweep caller packetization and layout without timing gates.
+	#[test]
+	#[ignore = "release benchmark, run by nightly"]
+	fn benchmark_resampler() {
+		println!("input_rate,output_rate,channels,chunk,packet,ns_per_input_frame");
+		for (input_rate, output_rate) in [(44_100, 48_000), (48_000, 44_100), (96_000, 48_000)] {
+			for channels in [1, 2, 6] {
+				let mut chunks = vec![input_rate as usize / 50, (input_rate as usize / 50).clamp(1, 960)];
+				chunks.dedup();
+				for chunk in chunks {
+					for packet in [32, 960, 4096] {
+						let frames = input_rate as usize;
+						let input = vec![0.25; frames * channels as usize];
+						let mut resampler = Resampler::new(input_rate, output_rate, channels, chunk).unwrap();
+						let mut elapsed = std::time::Duration::ZERO;
+						for _ in 0..10 {
+							let start = kio::clock::now();
+							let mut count = 0;
+							for (index, samples) in input.chunks(packet * channels as usize).enumerate() {
+								let at = at((index * packet) as u64, input_rate as u64);
+								let held = if resampler.pending_frames() == 0 {
+									at
+								} else {
+									resampler.held_at().unwrap()
+								};
+								std::hint::black_box(resampler.output_at(held).unwrap());
+								count += std::hint::black_box(resampler.process(samples, at).unwrap()).len();
+							}
+							count += std::hint::black_box(resampler.drain().unwrap()).len();
+							elapsed += start.elapsed();
+							assert_eq!(count, output_rate as usize * channels as usize);
+						}
+						println!(
+							"{input_rate},{output_rate},{channels},{chunk},{packet},{:.1}",
+							elapsed.as_nanos() as f64 / (10 * frames) as f64
+						);
+					}
+				}
+			}
+		}
+	}
+
 	#[test]
 	fn upsample_44100_to_48000_preserves_energy_roughly() {
 		let mut r = Resampler::new(44_100, 48_000, 1, 1024).unwrap();
@@ -469,6 +696,38 @@ mod tests {
 			"expected ~48k samples, got {}",
 			out.len()
 		);
+	}
+
+	/// An adjusted ratio is realized in whole frames, so what was emitted can run up to a frame
+	/// ahead of the ratio's integral. Draining then owes nothing rather than a negative count, and
+	/// the output still matches the input's adjusted duration to within that frame.
+	#[test]
+	fn an_adjusted_slip_drains_what_it_already_emitted() {
+		for (input_rate, relative) in [
+			(48_000, 0.999),
+			(48_000, 0.998_5),
+			(48_000, 1.001),
+			(48_000, 1.0),
+			(44_100, 0.999),
+			(44_100, 1.002),
+			// The drift loop's clamps, which both backends must accept.
+			(48_000, 1.0 - MAX_ADJUST),
+			(48_000, 1.0 + MAX_ADJUST),
+			(44_100, 1.0 - MAX_ADJUST),
+			(44_100, 1.0 + MAX_ADJUST),
+		] {
+			let mut r = Resampler::adjustable(input_rate, 48_000, 1).unwrap();
+			r.adjust(relative).unwrap();
+			let input = input_rate as usize / 50;
+			let mut out = r.process(&vec![0.5; input], at(0, u64::from(input_rate))).unwrap();
+			out.extend(r.flush().unwrap());
+			let expected = 960.0 * relative;
+			assert!(
+				(out.len() as f64 - expected).abs() <= 1.0,
+				"{input_rate} Hz at {relative}: {} frames",
+				out.len()
+			);
+		}
 	}
 
 	/// The sinc filter is centred, so the end of a track only reaches the output
@@ -713,9 +972,8 @@ mod tests {
 	#[test]
 	fn remix_refuses_positions_it_would_invent() {
 		for (input, output) in [
-			(Layout::Discrete(6), Layout::Stereo),
-			(Layout::Mono, Layout::Discrete(2)),
-			(Layout::Discrete(0), Layout::Discrete(0)),
+			(Layout::Discrete(6.try_into().unwrap()), Layout::Stereo),
+			(Layout::Mono, Layout::Discrete(2.try_into().unwrap())),
 		] {
 			assert!(
 				matches!(Remix::new(input, output), Err(Error::Unsupported(_))),
@@ -724,14 +982,24 @@ mod tests {
 		}
 
 		assert_eq!(
-			remix(&[1.0, 2.0, 3.0], Layout::Discrete(3), Layout::Discrete(3)).unwrap(),
+			remix(
+				&[1.0, 2.0, 3.0],
+				Layout::Discrete(3.try_into().unwrap()),
+				Layout::Discrete(3.try_into().unwrap())
+			)
+			.unwrap(),
 			[1.0, 2.0, 3.0]
 		);
 		assert_eq!(
-			remix(&[1.0, 2.0, 3.0], Layout::TwoPointOne, Layout::Discrete(3)).unwrap(),
+			remix(
+				&[1.0, 2.0, 3.0],
+				Layout::TwoPointOne,
+				Layout::Discrete(3.try_into().unwrap())
+			)
+			.unwrap(),
 			[1.0, 2.0, 3.0]
 		);
-		assert!(Remix::new(Layout::Discrete(3), Layout::TwoPointOne).is_err());
+		assert!(Remix::new(Layout::Discrete(3.try_into().unwrap()), Layout::TwoPointOne).is_err());
 	}
 
 	/// Every pair of named layouts converts, and the mix is sized to the output.

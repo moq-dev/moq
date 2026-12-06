@@ -1,7 +1,7 @@
 //! The assembled relay: every startup step, in one place, in the right order.
 //!
-//! [`Relay::load`] turns a [`Config`] into the running pieces (server, client,
-//! auth, cluster, stats, internal + web listeners), and [`Relay::run`] drives
+//! [`Relay::load`] turns a [`Config`] into the running pieces (server, auth,
+//! cluster, stats, internal + web listeners), and [`Relay::run`] drives
 //! them. `main.rs` is a thin wrapper over the two.
 //!
 //! # Why this is a type and not just `main`
@@ -20,6 +20,8 @@
 //! Calling `load` means a new step arrives with the update, and a reshaped API
 //! is a compile error.
 
+use std::task::Poll;
+
 use anyhow::Context;
 use axum::Router;
 
@@ -28,29 +30,38 @@ use crate::{Config, Connection, auth, auth::Admissions, cluster, internal, shutd
 /// A handle that waits until a relay has finished startup.
 #[derive(Clone)]
 pub struct Ready {
-	receiver: tokio::sync::watch::Receiver<bool>,
+	receiver: tokio::sync::watch::Receiver<Startup>,
 }
 
 impl Ready {
-	/// Wait until `Relay::run` starts serving, or fail if it exits first.
+	/// Wait until `Relay::run` starts serving, or fail with its error if it exits first.
 	pub async fn wait(mut self) -> anyhow::Result<()> {
-		loop {
-			if *self.receiver.borrow() {
-				return Ok(());
-			}
-			self.receiver
-				.changed()
-				.await
-				.context("relay stopped before becoming ready")?;
+		let startup = self
+			.receiver
+			.wait_for(|startup| !matches!(startup, Startup::Starting))
+			.await
+			.context("relay stopped before becoming ready")?;
+		if let Startup::Failed(err) = &*startup {
+			return Err(anyhow::anyhow!("{err}").context("relay stopped before becoming ready"));
 		}
+		Ok(())
 	}
+}
+
+/// How far [`Relay::run`] got through startup.
+#[derive(Clone)]
+enum Startup {
+	Starting,
+	Serving,
+	// The error's whole chain, since `run` returns the error itself.
+	Failed(std::sync::Arc<str>),
 }
 
 /// A fully assembled relay: the owner of every listener, worker group, and
 /// shutdown join.
 ///
 /// The accessors borrow, and [`Self::run`] consumes the relay, so clone the
-/// application handles ([`Self::cluster`], [`Self::auth`], [`Self::client`],
+/// application handles ([`Self::cluster`], [`Self::auth`],
 /// [`Self::stats`], [`Self::shutdown`], [`Self::shutdown_trigger`]) first,
 /// then mount extra routes with [`Self::with_web`] / [`Self::with_internal`].
 /// An application that decides admissions itself leaves `[auth]` empty and
@@ -69,16 +80,18 @@ impl Ready {
 /// running.await??;
 /// ```
 pub struct Relay {
-	ready: tokio::sync::watch::Sender<bool>,
-	config: Config,
+	ready: tokio::sync::watch::Sender<Startup>,
+	// Keep the inspection snapshot out of every future that moves a Relay.
+	config: Box<Config>,
 	server: moq_tokio::Listener,
-	client: moq_tokio::Client,
 	auth: auth::Auth,
 	/// The sessions the embedder decides, until it takes them. `None` when the
 	/// config named a source; `run` refuses to start while this is still held.
 	admissions: Option<Admissions>,
 	cluster: cluster::Cluster,
-	stats: moq_stats::Producer,
+	/// The cluster's origin, cache, and stats work, polled for as long as [`Self::run`]
+	/// runs. `None` only once `run` took it.
+	driver: Option<cluster::Driver>,
 	internal: internal::Internal,
 	web: web::Web,
 	addr: Option<std::net::SocketAddr>,
@@ -96,14 +109,25 @@ pub struct Relay {
 	/// The thread-per-core QUIC workers, already bound and waiting to be split
 	/// and run. `None` unless `runtime.workers` is configured, in which case
 	/// `server` carries no QUIC listener of its own.
-	#[cfg(feature = "_quic")]
 	workers: Option<moq_tokio::worker::Workers>,
 	/// The io_uring QUIC workers, already bound and waiting for
-	/// [`serve`](crate::uring::Workers::serve). `None` unless both
+	/// [`serve`](crate::uring::Spawned::serve). `None` unless both
 	/// `runtime.workers` and `runtime.io_uring` are configured, in which case
 	/// they own the QUIC listen address instead of `workers`.
-	#[cfg(all(target_os = "linux", feature = "_uring"))]
+	#[cfg(uring)]
 	uring: Option<crate::uring::Workers>,
+	/// The cluster's own QUIC listener, requiring a client certificate. `None`
+	/// unless `cluster.listen.bind` is set.
+	peers: Option<moq_tokio::Listener>,
+	/// The tokio QUIC listener's demux, which every worker shares. `None` when
+	/// nothing on tokio serves QUIC: a stream-only relay, or the io_uring workers.
+	demux: Option<moq_tokio::quic::demux::Demux>,
+	/// The sockets this relay hands to the relay that replaces it. `None` unless
+	/// `handoff.socket` is set.
+	handoff: Option<crate::handoff::Handoff>,
+	/// Releases the stats publisher once the relay this one replaced has exited.
+	/// `None` unless it took over from one still serving.
+	alone: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl Relay {
@@ -111,12 +135,19 @@ impl Relay {
 	/// auth, and build the cluster with its cache and stats attached.
 	///
 	/// This performs the side effects of starting up (binding every socket,
-	/// reading key material, spawning the cache governor), so a returned `Relay`
-	/// reports its ephemeral ports and a taken port fails here; no session is
-	/// admitted until [`Self::run`] drives it.
-	pub async fn load(mut config: Config) -> anyhow::Result<Self> {
-		config.resolve()?;
-		let resolved_config = config.clone();
+	/// reading key material), so a returned `Relay` reports its ephemeral ports and
+	/// a taken port fails here. Nothing runs yet: the cluster's
+	/// [`Driver`](crate::cluster::Driver), which holds the origin's lifecycle work and
+	/// the cache governor and stats publisher, is only stored, and no session is admitted until
+	/// [`Self::run`] drives both.
+	pub async fn load(config: Config) -> anyhow::Result<Self> {
+		// Keep the large debug state machine off the embedder's main-thread stack.
+		Box::pin(Self::load_inner(config.resolve()?)).await
+	}
+
+	async fn load_inner(resolved: crate::config::Resolved) -> anyhow::Result<Self> {
+		let resolved_config = Box::new(Config::clone(&resolved));
+		let config = resolved.into_inner();
 		let drain_timeout = config.drain_timeout();
 		// The name this relay reports in every auth request: the stats node label,
 		// else the cluster node URL, else nothing.
@@ -126,9 +157,6 @@ impl Relay {
 			.clone()
 			.or_else(|| config.cluster.node.clone())
 			.unwrap_or_default();
-		config
-			.auth
-			.validate_client_ca(!(config.listen.tls.root.is_empty() && config.web.https.root.is_empty()))?;
 		// No `[auth]` source means the embedder decides: it takes the admissions
 		// before `run`, which refuses to start if nobody did.
 		let (auth, admissions) = match config.auth.is_empty() {
@@ -136,178 +164,220 @@ impl Relay {
 				let (auth, admissions) = auth::Auth::embedded(node);
 				(auth, Some(admissions))
 			}
-			false => (config.auth.init(node, &config.connect.tls)?, None),
+			false => {
+				let client_ca = !(config.listen.tls.root.is_empty()
+					&& config.web.https.root.is_empty()
+					&& config.cluster.listen.root.is_empty());
+				(config.auth.init(node, &config.connect.tls, client_ca)?, None)
+			}
 		};
 
-		#[cfg(feature = "cluster-lan")]
-		if config.cluster.lan.enabled {
-			cluster::Cluster::validate_lan_versions(&config.connect, &config.listen)?;
-		}
+		// Every listener shares admission ownership before its workers can accept.
+		let (shutdown_trigger, shutdown) = shutdown::Observer::new(drain_timeout);
+		let handshake_timeout = config.listen.resolved_timeout()?;
 
-		let server_versions = config.listen.versions();
-		let handshake_timeout = config.listen.resolved_timeout();
+		// Before anything binds: a relay already serving hands over its sockets, which
+		// every listener below takes in place of binding its own.
+		let mut sockets = crate::handoff::Sockets::open(&config.handoff).await?;
 
 		// Bind the QUIC workers first: they own the listen address when configured,
 		// so the server below must not also try to bind it.
 		let io_uring = config.runtime.io_uring();
-		anyhow::ensure!(
-			!io_uring || config.runtime.workers().is_some(),
-			"runtime.io_uring requires runtime.workers"
-		);
-		#[cfg(not(target_os = "linux"))]
-		anyhow::ensure!(!io_uring, "runtime.io_uring is Linux-only");
-		#[cfg(all(target_os = "linux", not(feature = "_uring")))]
-		anyhow::ensure!(
-			!io_uring,
-			"runtime.io_uring needs moq-relay built with the `io-uring` feature"
-		);
 
-		// Refused rather than ignored: a group is the whole point of the setting, and
-		// silently serving from the shared runtime instead would look like it worked.
-		#[cfg(not(feature = "_quic"))]
-		anyhow::ensure!(
-			io_uring || config.runtime.workers().is_none(),
-			"runtime.workers needs moq-relay built with the `noq` feature"
-		);
+		// Workers and the stream server split one relay across listeners, so they share
+		// one loaded identity. A lone server loads its own, only if a listener needs it.
+		let served = config.runtime.workers().map(|_| config.listen.tls.load()).transpose()?;
+		let mut listen = config.listen.clone();
+		if served.is_some() {
+			listen.tls = Default::default();
+		}
 
-		#[cfg(feature = "_quic")]
+		// Shared by whichever tokio listener serves QUIC, so one feed and one set of
+		// counters covers every worker.
+		let demux = moq_tokio::quic::demux::Demux::default();
+
 		let workers = match config.runtime.workers() {
 			Some(worker) if !io_uring => {
 				let mut server = moq_tokio::server::Config::default();
-				server.listen = config.listen.clone();
+				server.listen = listen.clone();
+				server.tls = served.clone();
 				server.quic = config.quic.clone();
-				Some(moq_tokio::worker::Workers::bind(server, worker).context("failed to start the QUIC workers")?)
+				server.admission = shutdown.admission.clone();
+				server.demux = demux.clone();
+				let workers = sockets.workers(server, worker);
+				Some(workers.context("failed to start the QUIC workers")?)
 			}
 			_ => None,
 		};
 
 		// What the rest of setup reads off the group, so it has one shape whether or
 		// not a QUIC backend gave us one to read.
-		#[cfg(feature = "_quic")]
 		let workers_addr = workers.as_ref().map(moq_tokio::worker::Workers::local_addr);
-		#[cfg(not(feature = "_quic"))]
-		let workers_addr: Option<std::net::SocketAddr> = None;
-		#[cfg(feature = "_quic")]
 		let workers_certificates = workers.as_ref().map(moq_tokio::worker::Workers::certificates);
-		#[cfg(not(feature = "_quic"))]
-		let workers_certificates: Option<moq_tokio::tls::Certificates> = None;
 
-		#[cfg(all(target_os = "linux", feature = "_uring"))]
+		#[cfg(uring)]
 		let uring = match config.runtime.workers() {
-			Some(worker) if io_uring => Some(
-				crate::uring::Workers::bind(&config.listen, &config.quic, worker)
-					.context("failed to start the io_uring QUIC workers")?,
-			),
+			Some(worker) if io_uring => {
+				let mut server = moq_tokio::server::Config::default();
+				server.listen = listen.clone();
+				server.quic = config.quic.clone();
+				server.tls = served.clone();
+				Some(
+					crate::uring::Workers::bind(server, worker, &mut sockets)
+						.context("failed to start the io_uring QUIC workers")?,
+				)
+			}
 			_ => None,
 		};
 
-		#[cfg(all(target_os = "linux", feature = "_uring"))]
+		#[cfg(uring)]
 		let quic_owned_elsewhere = workers_addr.is_some() || uring.is_some();
-		#[cfg(not(all(target_os = "linux", feature = "_uring")))]
+		#[cfg(not(uring))]
 		let quic_owned_elsewhere = workers_addr.is_some();
 
-		#[cfg(feature = "iroh")]
-		let iroh = config.iroh.bind(&config.quic).await?;
-
-		#[allow(unused_mut)]
 		let mut server_config = moq_tokio::server::Config::default();
-		server_config.listen = config.listen.clone();
-		server_config.quic = config.quic.clone();
-		#[cfg(feature = "iroh")]
-		{
-			server_config.iroh = iroh.clone();
+		if let Some(addr) = listen.tcp.bind {
+			server_config.streams.tcp = sockets.tcp(crate::handoff::Role::Tcp, addr)?;
 		}
+		#[cfg(unix)]
+		if let Some(path) = &listen.unix.bind {
+			server_config.streams.unix = sockets.unix(crate::handoff::Role::Unix, path)?;
+		}
+		server_config.listen = listen;
+		server_config.tls = served;
+		server_config.quic = config.quic.clone();
+		server_config.admission = shutdown.admission.clone();
+		server_config.demux = demux.clone();
 		let server = match quic_owned_elsewhere {
 			true => server_config.init_streams()?,
 			false => server_config.init()?,
 		};
-		let client = config.connect.clone().init(config.quic.clone())?;
 
-		// `None` for a stream-only server (no QUIC); any other error is real.
-		#[cfg(all(target_os = "linux", feature = "_uring"))]
+		// The cluster's own listener, on the shared runtime whichever backend serves
+		// the public port: its peers are few, and it has its own identity to serve.
+		let peers = match config.cluster.listen.server(&config.listen) {
+			Some(listen) => {
+				let mut peers = moq_tokio::server::Config::default();
+				peers.listen = listen;
+				peers.quic = config.quic.clone();
+				peers.admission = shutdown.admission.clone();
+				Some(peers.init().context("failed to start the cluster listener")?)
+			}
+			None => None,
+		};
+
+		// `None` for a stream-only server (no QUIC).
+		#[cfg(uring)]
 		let uring_addr = uring.as_ref().map(crate::uring::Workers::local_addr);
-		#[cfg(not(all(target_os = "linux", feature = "_uring")))]
+		#[cfg(not(uring))]
 		let uring_addr: Option<std::net::SocketAddr> = None;
-		let addr = match (workers_addr, uring_addr) {
-			(Some(addr), _) => Some(addr),
-			(None, Some(addr)) => Some(addr),
-			(None, None) => match server.local_addr() {
-				Ok(addr) => Some(addr),
-				Err(moq_tokio::Error::NoBackend(_)) => None,
-				Err(err) => return Err(err).context("failed to resolve the QUIC bind address"),
-			},
-		};
+		let addr = workers_addr.or(uring_addr).or_else(|| server.local_addr());
 
-		#[cfg(feature = "iroh")]
-		let client = match iroh {
-			Some(iroh) => client.with_iroh(iroh),
-			None => client,
-		};
+		// The io_uring workers serve QUIC without the demux, and a stream-only relay
+		// has no UDP port at all.
+		#[cfg(uring)]
+		let demux = (addr.is_some() && uring.is_none()).then_some(demux);
+		#[cfg(not(uring))]
+		let demux = addr.is_some().then_some(demux);
 
 		let cache = config.cache.init()?;
 		// Whichever worker group owns QUIC holds the certificates; the shared
 		// server then has none of its own.
-		#[cfg(all(target_os = "linux", feature = "_uring"))]
+		#[cfg(uring)]
 		let uring_certificates = uring.as_ref().map(crate::uring::Workers::certificates);
-		#[cfg(not(all(target_os = "linux", feature = "_uring")))]
+		#[cfg(not(uring))]
 		let uring_certificates: Option<moq_tokio::tls::Certificates> = None;
 		let certificates = match (workers_certificates, uring_certificates) {
 			(Some(certificates), _) => certificates,
 			(None, Some(certificates)) => certificates,
 			(None, None) => server.certificates(),
 		};
-		let mut advertise = crate::cluster::LanAdvertise::new(addr.map(|a| a.port()).unwrap_or(0));
+		// A stream-only relay has no port to advertise; `Config::resolve` refused LAN
+		// discovery for it.
 		let generated = !config.listen.tls.generate.is_empty() || config.listen.tls.identity.is_some();
-		if generated && let Some(fingerprint) = certificates.fingerprints().into_iter().next() {
-			advertise = advertise.with_fingerprint(fingerprint);
+		let advertise = addr.map(|addr| {
+			let advertise = crate::cluster::LanAdvertise::new(addr.port());
+			match certificates.fingerprints().into_iter().next() {
+				Some(fingerprint) if generated => advertise.with_fingerprint(fingerprint),
+				_ => advertise,
+			}
+		});
+		let mut cluster_options = cluster::Options::new(config.cluster)
+			.with_cache(cache)
+			.with_stats(config.stats);
+		cluster_options.client = config.limits.client;
+		cluster_options.peer = config.limits.peer;
+		cluster_options.shutdown = Some(shutdown.clone());
+		// The node's stats broadcast has one identity at a time: the relay this one
+		// replaces keeps it until it exits, and its last counters are read first.
+		let alone = sockets.replacing().then(|| {
+			let (alone, hold) = tokio::sync::oneshot::channel();
+			cluster_options.stats_hold = Some(hold);
+			alone
+		});
+		let (cluster, driver) = cluster::Cluster::new(cluster_options)?;
+		let mut cluster = cluster.with_connect(config.connect.clone(), config.quic.clone());
+		if let Some(advertise) = advertise {
+			cluster = cluster.with_advertise(advertise);
 		}
-		let cluster = cluster::Cluster::new(cluster::Options::new(config.cluster).with_cache(cache))?
-			.with_client(client.clone())
-			.with_client_tls(config.connect.tls.build()?)
-			.with_connect(config.connect.clone(), config.quic.clone())
-			.with_advertise(advertise);
-		let stats = config.stats.build(cluster.origin.clone());
-		// The cluster takes over keeping the publish task alive, so an embedder that
-		// drops the producer keeps publishing for as long as it serves.
-		let cluster = cluster.with_stats(stats.clone());
 
-		// Graceful shutdown: the first signal drains every accepted session with a
-		// GOAWAY; the relay exits once they have all left, at the drain deadline,
-		// or on a second signal.
-		let (shutdown_trigger, shutdown) = shutdown::Observer::new(drain_timeout);
 		let sessions = crate::session::Registry::new();
-		let (ready, _) = tokio::sync::watch::channel(false);
-		let web = web::Web::new(auth.clone(), cluster.clone(), certificates, config.web)
+		let (ready, _) = tokio::sync::watch::channel(Startup::Starting);
+		let http = match config.web.http.listen {
+			Some(addr) => sockets.tcp(crate::handoff::Role::WebHttp, addr)?,
+			None => None,
+		};
+		let https = match config.web.https.listen {
+			Some(addr) => sockets.tcp(crate::handoff::Role::WebHttps, addr)?,
+			None => None,
+		};
+		let web = web::Builder::new(auth.clone(), cluster.clone(), certificates, config.web)
 			.with_shutdown(shutdown.clone())
-			.with_versions(server_versions)
-			.with_timeout(handshake_timeout)
+			.with_listen(&config.listen)?
+			.with_quic(&config.quic)
 			.with_sessions(sessions.clone())
-			.bind()?;
+			.with_tls_acceptor(server.tls_acceptor())
+			.build();
+		let web = web.with_bound(http, https)?.bind()?;
 		// `bind`, not `listen`: the TCP/Unix accept loops handshake as soon as
 		// they run, and `load` is not yet willing to take a session. `run`
 		// starts them on its first accept.
 		let server = server.bind().await.context("failed to bind listeners")?;
+		let peers = match peers {
+			Some(peers) => Some(peers.bind().await.context("failed to bind the cluster listener")?),
+			None => None,
+		};
 
 		// Internal (ops) listener (plain HTTP, opt-in via `--internal-listen`) for
 		// /metrics + /health + /nodes, separate from the customer-facing web server. No-op
 		// when unconfigured. Every listener that performs a real accept(2) reports here,
 		// web and stream alike: a stream-only relay has no web listener at all, and the
 		// point is that whichever socket goes quiet is the one a scrape can see.
+		let held = match config.internal.listen {
+			Some(addr) => sockets.tcp(crate::handoff::Role::Internal, addr)?,
+			None => None,
+		};
 		let internal = internal::Internal::new(config.internal, cluster.stats.clone())
+			.with_bound(held)?
+			.with_timeout(handshake_timeout)
 			.with_cluster(&cluster)
 			.with_sessions(sessions.clone())
 			.with_shutdown(shutdown.clone())
 			.with_listeners(web.accept_health())
 			.with_listeners(server.accept_health())
 			.bind()?;
+		let internal = internal.with_demux(demux.as_ref().map(|demux| demux.counters().clone()));
 		// Bound but not yet serving: registering here (rather than after the
 		// threads start) is what gives every worker a series from the first
 		// scrape, including one that is about to fail setup.
-		#[cfg(all(target_os = "linux", feature = "_uring"))]
+		#[cfg(uring)]
 		let internal = match uring.as_ref() {
 			Some(uring) => internal.with_uring(uring.metrics()),
 			None => internal,
 		};
+
+		// Last, once every listener holds its socket: the handoff socket itself.
+		let handoff = sockets.finish()?;
 
 		// `kind` so the QUIC line is distinguishable from the web listeners', which
 		// log the same way from `web::Web::serve` and may sit on a different port.
@@ -315,16 +385,19 @@ impl Relay {
 			Some(addr) => tracing::info!(%addr, kind = "quic", "listening"),
 			None => tracing::info!("listening (stream transports only)"),
 		}
+		if let Some(addr) = peers.as_ref().and_then(moq_tokio::Listener::local_addr) {
+			tracing::info!(%addr, kind = "cluster", "listening");
+		}
 
 		Ok(Relay {
 			ready,
 			config: resolved_config,
 			server,
-			client,
+			peers,
 			auth,
 			admissions,
 			cluster,
-			stats,
+			driver: Some(driver),
 			internal,
 			web,
 			addr,
@@ -334,10 +407,12 @@ impl Relay {
 			web_routes: None,
 			internal_routes: None,
 			sessions,
-			#[cfg(feature = "_quic")]
 			workers,
-			#[cfg(all(target_os = "linux", feature = "_uring"))]
+			#[cfg(uring)]
 			uring,
+			demux,
+			handoff,
+			alone,
 		})
 	}
 
@@ -353,14 +428,14 @@ impl Relay {
 		&self.config
 	}
 
-	/// The QUIC bind address, or `None` for a stream-only server (no QUIC).
-	pub fn addr(&self) -> Option<std::net::SocketAddr> {
-		self.addr
+	/// The cluster listener's bound address, or `None` unless `cluster.listen.bind` is set.
+	pub fn cluster_addr(&self) -> Option<std::net::SocketAddr> {
+		self.peers.as_ref().and_then(moq_tokio::Listener::local_addr)
 	}
 
-	/// The QUIC bind address, or an error for a stream-only relay.
-	pub fn quic_addr(&self) -> anyhow::Result<std::net::SocketAddr> {
-		self.addr.context("relay has no QUIC listener")
+	/// The QUIC bind address, or `None` for a stream-only relay (no QUIC).
+	pub fn quic_addr(&self) -> Option<std::net::SocketAddr> {
+		self.addr
 	}
 
 	/// The actual bound HTTP and HTTPS addresses, including ephemeral ports.
@@ -371,12 +446,6 @@ impl Relay {
 	/// The bound plain TCP (qmux) address, or `None` when `listen.tcp.bind` is unset.
 	pub fn tcp_addr(&self) -> Option<std::net::SocketAddr> {
 		self.server.tcp_local_addr()
-	}
-
-	/// The client used to dial cluster peers. Already handed to [`Self::cluster`];
-	/// clone it for your own outbound dials so they share the connection config.
-	pub fn client(&self) -> &moq_tokio::Client {
-		&self.client
 	}
 
 	/// Where every session's grant comes from: the auth server, the static public
@@ -393,16 +462,34 @@ impl Relay {
 		self.admissions.take()
 	}
 
+	/// The WebRTC media path (ICE, DTLS, and RTP) arriving on the QUIC port,
+	/// for an embedder's WebRTC stack to serve and answer through the same port.
+	///
+	/// Until it is taken, and once it is dropped, that traffic is
+	/// dropped and counted. `None` once taken, or when no tokio listener serves
+	/// QUIC: a stream-only relay, or one on the io_uring workers, which do not
+	/// split the port yet.
+	pub fn webrtc(&mut self) -> Option<moq_tokio::quic::demux::WebRtc> {
+		self.demux.take().map(|demux| demux.webrtc())
+	}
+
+	/// The RTMP and RTMPS connections the public web listeners classify, for the
+	/// embedder to serve; see [`web::Web::rtmp`]. Untaken, they are logged and closed.
+	/// `None` once taken.
+	pub fn rtmp(&mut self) -> Option<web::rtmp::Incoming> {
+		self.web.rtmp()
+	}
+
 	/// The shared cluster: the origin every session and peer publishes into.
 	pub fn cluster(&self) -> &cluster::Cluster {
 		&self.cluster
 	}
 
-	/// The stats producer, for publishing extra counters through the same
-	/// registry. [`Self::cluster`] holds a clone, so the publish task lives as
-	/// long as the cluster whether or not this handle is kept.
+	/// The stats producer, for publishing extra counters through the same registry.
+	/// The cluster holds it, so publishing lasts as long as the cluster and its
+	/// driver do, whether or not this handle is cloned.
 	pub fn stats(&self) -> &moq_stats::Producer {
-		&self.stats
+		&self.cluster.shared.stats_producer
 	}
 
 	/// Graceful-shutdown signal shared by every accepted session and web handler.
@@ -472,6 +559,11 @@ impl Relay {
 	/// Whether [`Self::run`] starts the drain on SIGINT/SIGTERM. Defaults to
 	/// `true`; pass `false` when the application owns the signals and fires
 	/// [`Self::shutdown_trigger`] itself, e.g. after withdrawing the node from DNS.
+	///
+	/// `run` installs the handlers just before it serves, once its startup can no
+	/// longer fail, so a signal before that takes its default action.
+	/// They stay installed for the life of the process,
+	/// since tokio never removes one, even after `run` fails.
 	#[must_use = "the relay with the signal choice is returned"]
 	pub fn with_signals(mut self, signals: bool) -> Self {
 		self.signals = signals;
@@ -487,10 +579,43 @@ impl Relay {
 	///
 	/// This is also the embedding loop. Extra routes go on via [`Self::with_web`]
 	/// / [`Self::with_internal`] before calling this; cloned handles outlive it.
-	pub async fn run(self) -> anyhow::Result<()> {
+	pub async fn run(mut self) -> anyhow::Result<()> {
+		// Held past `run_inner`, so a waiter sees the failure before the close.
+		let ready = self.ready.clone();
+		// Polled beside everything `run_inner` does, startup and teardown included. A
+		// panic is reported like any critical task's, so the cluster's `run` returns
+		// it and `run_inner` still tears down on the way out.
+		let mut driver = self.driver.take().expect("only run takes the driver");
+		let critical = self.cluster.shared.critical.clone();
+		let driving = kio::wait(move |waiter| {
+			if let Poll::Ready(Err(err)) = driver.poll(waiter) {
+				critical.fail(err);
+			}
+			Poll::<std::convert::Infallible>::Pending
+		});
+		// Serving branches must not inflate the caller's stack frame.
+		let result = tokio::select! {
+			biased;
+			result = Box::pin(self.run_inner()) => result,
+			never = driving => match never {},
+		};
+		if let Err(err) = &result {
+			ready.send_if_modified(|startup| {
+				let starting = matches!(startup, Startup::Starting);
+				if starting {
+					*startup = Startup::Failed(format!("{err:#}").into());
+				}
+				starting
+			});
+		}
+		result
+	}
+
+	async fn run_inner(self) -> anyhow::Result<()> {
 		let Relay {
 			ready,
 			mut server,
+			mut peers,
 			auth,
 			admissions,
 			cluster,
@@ -502,10 +627,11 @@ impl Relay {
 			web_routes,
 			internal_routes,
 			sessions,
-			#[cfg(feature = "_quic")]
 			workers,
-			#[cfg(all(target_os = "linux", feature = "_uring"))]
+			#[cfg(uring)]
 			uring,
+			handoff,
+			alone,
 			..
 		} = self;
 
@@ -527,31 +653,71 @@ impl Relay {
 
 		// Before the readiness notify, for the same reason the cluster starts
 		// before it: an unsupported kernel, a refused ring, or a certificate
-		// certificate identity noq will not load fails here, and reporting ready first would
+		// identity rustls will not load fails here, and reporting ready first would
 		// release the units depending on a relay that is about to exit.
-		#[cfg(all(target_os = "linux", feature = "_uring"))]
-		let mut uring = uring;
-		#[cfg(all(target_os = "linux", feature = "_uring"))]
-		if let Some(uring) = uring.as_mut() {
-			uring
-				.serve(cluster.clone(), auth.clone(), shutdown.clone(), sessions.clone())
-				.context("failed to start the io_uring QUIC workers")?;
+		#[cfg(uring)]
+		let mut uring = uring
+			.map(|uring| {
+				uring
+					.spawn(cluster.clone(), auth.clone(), shutdown.clone(), sessions.clone())
+					.context("failed to start the io_uring QUIC workers")
+			})
+			.transpose()?;
+
+		// Take every new QUIC handshake from the relay this one replaces: the workers
+		// are bound, so what arrives queues until they serve just below. Not once this
+		// relay is itself stopping.
+		if let Some(handoff) = handoff.as_ref()
+			&& shutdown.deadline().is_none()
+		{
+			handoff.steer_here()?;
 		}
 
-		ready.send_replace(true);
-
+		// After the last step that can fail, since a handler outlives a
+		// failed `run`, and before anything accepts a session a signal would kill
+		// without a GOAWAY.
+		// Nothing awaits from here to the drain below but the note to the relay this
+		// one replaces, so a signal caught in between starts the drain at its first
+		// poll, as one just after READY would.
+		let mut handlers = signals.then(shutdown::Signals::new).transpose()?;
+		// Before READY too, which is when a stand-in starts passing SIGUSR2 on.
 		#[cfg(unix)]
-		// Notify systemd that we're ready after all initialization is complete
-		let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
+		let left = match signals && handoff.is_some() {
+			true => Some(
+				tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined2())
+					.context("failed to listen for SIGUSR2")?,
+			),
+			false => None,
+		};
+
+		#[cfg(uring)]
+		if let Some(uring) = uring.as_mut() {
+			uring.serve();
+		}
+
+		// An embedder that already stopped the relay gets a drain, not a READY.
+		if shutdown.deadline().is_none() {
+			// The relay this one replaces stops accepting and drains, so READY means
+			// this one serves in its place. Its stream and web listeners are this
+			// relay's too, and queue what arrives until the loops below accept.
+			if let Some(handoff) = handoff.as_ref() {
+				handoff.took().await;
+			}
+			ready.send_replace(Startup::Serving);
+
+			#[cfg(unix)]
+			// Notify systemd that we're ready after all initialization is complete
+			let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
+		}
 
 		#[cfg(feature = "jemalloc")]
 		let jemalloc = moq_tokio::jemalloc::run();
 		#[cfg(not(feature = "jemalloc"))]
 		let jemalloc = std::future::pending::<anyhow::Result<()>>();
 
-		#[cfg(all(target_os = "linux", feature = "_uring"))]
+		#[cfg(uring)]
 		let uring_serving = uring.is_some();
-		#[cfg(all(target_os = "linux", feature = "_uring"))]
+		#[cfg(uring)]
 		let uring_failed = {
 			let uring = uring.as_mut();
 			async move {
@@ -561,20 +727,18 @@ impl Relay {
 				}
 			}
 		};
-		#[cfg(not(all(target_os = "linux", feature = "_uring")))]
+		#[cfg(not(uring))]
 		let uring_failed = std::future::pending::<anyhow::Error>();
 
 		// Each worker serves from its own thread, so the future built here only
 		// reports the outcome. The group owns those threads and ends serving
 		// when the first member finishes, so it has to outlive the loop below
 		// and is torn down after it.
-		#[cfg(feature = "_quic")]
 		let mut workers = workers.map(|workers| workers.split());
 
 		// Pends forever with no workers, so it composes into the `select!` either
 		// way. A worker only stops on error or on shutdown, so the first one to
 		// finish ends the relay the same way the shared accept loop does.
-		#[cfg(feature = "_quic")]
 		let quic_workers = {
 			let mut running = futures::stream::FuturesUnordered::new();
 			if let Some(workers) = workers.as_mut() {
@@ -602,156 +766,198 @@ impl Relay {
 				}
 			}
 		};
-		// No group to run, so this leg never resolves and the shared accept loop
-		// below decides the `select!` on its own.
-		#[cfg(not(feature = "_quic"))]
-		let quic_workers = std::future::pending::<anyhow::Result<()>>();
 
-		#[cfg(feature = "_quic")]
 		let has_workers = workers.is_some();
-		#[cfg(not(feature = "_quic"))]
-		let has_workers = false;
 
 		// With the QUIC listener owned by a worker group, the shared server has
 		// only the `tcp`/`unix` stream listeners left, and a config with none
-		// of those has nothing to accept: its loop would report "stopped
-		// accepting" immediately and take the healthy relay down. Pend instead;
+		// of those has nothing to accept: its loop would fail with
+		// `NoBackend` immediately and take the healthy relay down. Pend instead;
 		// the workers are what serve.
-		#[cfg(all(target_os = "linux", feature = "_uring"))]
+		#[cfg(uring)]
 		let quic_on_workers = has_workers || uring_serving;
-		#[cfg(not(all(target_os = "linux", feature = "_uring")))]
+		#[cfg(not(uring))]
 		let quic_on_workers = has_workers;
-		// Iroh is not an `accept(2)` listener, so it never shows up in the
-		// health list; pending on the shared loop would leave its endpoint
-		// unpolled and every inbound `iroh://` connection hanging.
-		#[cfg(feature = "iroh")]
-		let has_iroh = server.iroh_endpoint().is_some();
-		#[cfg(not(feature = "iroh"))]
-		let has_iroh = false;
+		// Set once the relay replacing this one serves: every accept loop stops, since
+		// that relay accepts on the same sockets, and the drain starts.
+		let (handed_tx, handed) = tokio::sync::watch::channel(false);
+
 		let serve_shared = {
-			let idle = quic_on_workers && server.accept_health().is_empty() && !has_iroh;
+			let idle = quic_on_workers && server.accept_health().is_empty();
 			let server = &mut server;
 			let cluster = cluster.clone();
 			let auth = auth.clone();
 			let shutdown = shutdown.clone();
 			let sessions = sessions.clone();
+			let mut handed = handed.clone();
+			// Boxed like the serving futures in the `select!` below.
+			Box::pin(async move {
+				if idle {
+					return std::future::pending().await;
+				}
+				let served = tokio::select! {
+					res = serve_listening(server, cluster, auth, shutdown, sessions) => Some(res),
+					true = handed_set(&mut handed) => None,
+				};
+				match served {
+					Some(res) => res,
+					None => {
+						server.close_streams().await;
+						std::future::pending().await
+					}
+				}
+			})
+		};
+
+		// Pends without a cluster listener. Handoff refuses one, so nothing hands it on.
+		let serve_peers = {
+			let peers = peers.as_mut();
+			let cluster = cluster.clone();
+			let auth = auth.clone();
+			let shutdown = shutdown.clone();
+			let sessions = sessions.clone();
+			Box::pin(async move {
+				match peers {
+					Some(peers) => serve_listening(peers, cluster, auth, shutdown, sessions).await,
+					None => std::future::pending().await,
+				}
+			})
+		};
+
+		let handoff = {
+			let drain = shutdown_trigger.clone();
+			let window = shutdown.drain_timeout;
 			async move {
-				match idle {
-					true => std::future::pending().await,
-					false => serve_listening(server, cluster, auth, shutdown, sessions).await,
+				let Some(handoff) = handoff else {
+					return std::future::pending().await;
+				};
+				let events = crate::handoff::Events {
+					handed: handed_tx,
+					alone,
+					drain,
+					#[cfg(unix)]
+					left,
+					window,
+				};
+				match handoff.run(events).await {
+					Ok(never) => match never {},
+					Err(err) => Err::<(), _>(err),
 				}
 			}
 		};
-
+		// Box the large serving futures: a debug build copies each one into this poll's
+		// stack frame several times, and an embedder's main thread pays for that frame.
 		let result = tokio::select! {
-			Err(err) = started.run() => Err(err).context("cluster failed"),
-			Err(err) = web.serve(web_routes) => Err(err).context("web server failed"),
-			Err(err) = internal.serve(internal_routes) => Err(err).context("internal server failed"),
+			Err(err) = Box::pin(started.run()) => Err(err).context("cluster failed"),
+			Err(err) = Box::pin(until_handed(handed.clone(), web.serve(web_routes))) => Err(err).context("web server failed"),
+			Err(err) = until_handed(handed.clone(), internal.serve(internal_routes)) => Err(err).context("internal server failed"),
 			Err(err) = serve_shared => Err(err).context("server failed"),
+			Err(err) = serve_peers => Err(err).context("cluster listener failed"),
+			Err(err) = Box::pin(handoff) => Err(err).context("handoff failed"),
 			Err(err) = quic_workers => Err(err).context("QUIC workers failed"),
 			err = uring_failed => Err(err).context("io_uring QUIC workers failed"),
 			Err(err) = jemalloc => Err(err).context("jemalloc profiler failed"),
-			res = drain(shutdown_trigger, shutdown.clone(), signals) => res,
+			() = drain(shutdown_trigger, shutdown.clone(), handlers.as_mut()) => Ok(()),
 			else => Ok(()),
 		};
 
+		// Before the runtime goes, so each dialed peer drops our routes at once.
+		step("cluster.close", cluster.close()).await;
+
 		// Dropping the listener would leave its QUIC socket open until the
 		// endpoint's closing connections finish in the background, past `run`.
-		server.close().await;
+		step("server.close", server.close()).await;
+		if let Some(peers) = peers {
+			step("peers.close", peers.close()).await;
+		}
 
 		// Explicitly, so the joins land on the blocking pool rather than on the
 		// executor thread this future happens to be running on.
-		#[cfg(feature = "_quic")]
 		if let Some(workers) = workers {
-			workers.shutdown().await;
+			step("workers.shutdown", workers.shutdown()).await;
 		}
-		#[cfg(all(target_os = "linux", feature = "_uring"))]
+		#[cfg(uring)]
 		if let Some(uring) = uring {
-			uring.shutdown().await;
+			step("uring.shutdown", uring.shutdown()).await;
 		}
 
 		result
 	}
 }
 
+/// How long a step of the teardown runs before it is logged as still going.
+const STEP_STALL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Run one step of the teardown, logging once if it outlasts [`STEP_STALL`] so a relay that does
+/// not exit says which step it is in. Only a log: the step is never cut short.
+async fn step<T>(name: &'static str, step: impl Future<Output = T>) -> T {
+	tokio::pin!(step);
+	tokio::select! {
+		out = &mut step => return out,
+		() = kio::clock::sleep(STEP_STALL) => {}
+	}
+	tracing::warn!(step = name, "shutdown step is still running");
+	step.await
+}
+
+/// Serve until this relay hands its listeners to the relay replacing it, then stop
+/// accepting and pend: that relay accepts on the same sockets from here on, and the
+/// connections already accepted run on as tasks of their own. Serves on for good
+/// once `handed` can no longer change.
+async fn until_handed<T>(
+	mut handed: tokio::sync::watch::Receiver<bool>,
+	serve: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+	let served = tokio::select! {
+		res = serve => Some(res),
+		true = handed_set(&mut handed) => None,
+	};
+	match served {
+		Some(res) => res,
+		None => std::future::pending().await,
+	}
+}
+
+/// Whether `handed` was set, rather than its sender dropped unset.
+async fn handed_set(handed: &mut tokio::sync::watch::Receiver<bool>) -> bool {
+	handed.wait_for(|handed| *handed).await.is_ok()
+}
+
 /// Two-stage shutdown: the first signal, or an embedder firing
 /// [`shutdown::Trigger::start`], starts the drain broadcast (every session sends
 /// GOAWAY and waits for its peer to leave). Returns from [`Relay::run`] once
-/// every session has left, which the drain deadline forces, or on a second
-/// signal, logging which ended it.
+/// [`shutdown::Observer::drained`] does, or on a second signal.
 /// Without `signals` only the trigger and the sessions count.
-async fn drain(trigger: shutdown::Trigger, mut shutdown: shutdown::Observer, signals: bool) -> anyhow::Result<()> {
+async fn drain(
+	trigger: shutdown::Trigger,
+	mut shutdown: shutdown::Observer,
+	mut signals: Option<&mut shutdown::Signals>,
+) {
 	let window = shutdown.drain_timeout;
-	let signal = || async move {
-		match signals {
-			true => shutdown_signal().await,
-			false => std::future::pending().await,
-		}
+	let mut signal = async || match signals.as_mut() {
+		Some(signals) => signals.recv().await,
+		None => std::future::pending().await,
 	};
 	tokio::select! {
-		res = signal() => {
-			res?;
+		// A drain the embedder already started leaves a queued signal to be the
+		// second request, not another first one.
+		biased;
+		() = shutdown.started() => tracing::info!(?window, "shutdown requested; draining sessions"),
+		() = signal() => {
 			tracing::info!(
 				?window,
 				"shutdown signal received; draining sessions (signal again to exit immediately)"
 			);
 			trigger.start();
 		}
-		_ = shutdown.started() => tracing::info!(?window, "shutdown requested; draining sessions"),
 	}
 
-	// The deadline fixed when the trigger fired, which may be earlier than this
-	// future was polled (the embedder can start the drain during startup); a
-	// fresh window here would keep the process up past the time sessions were
-	// told. Each session is force-closed at it, so `drained` resolves by then;
-	// the extra second only bounds a session whose close never completes.
-	let deadline = shutdown.deadline().context("drain started without a deadline")?;
 	tokio::select! {
-		res = signal() => {
-			res?;
-			tracing::warn!(open = shutdown.tally().live, "second shutdown signal; exiting immediately");
-			return Ok(());
+		() = signal() => {
+			let tally = shutdown.tally();
+			tracing::warn!(open = tally.open, ending = tally.ending, "second shutdown signal; exiting immediately");
 		}
 		_ = shutdown.drained() => {}
-		_ = tokio::time::sleep_until(deadline + std::time::Duration::from_secs(1)) => {}
-	}
-
-	let elapsed = tokio::time::Instant::now().saturating_duration_since(deadline - window);
-	match shutdown.tally() {
-		shutdown::Tally { live: 0, forced: 0, .. } => {
-			tracing::info!(?elapsed, "drain complete: every session left; exiting")
-		}
-		shutdown::Tally { live: 0, forced, .. } => {
-			tracing::warn!(?elapsed, forced, "drain deadline force-closed sessions; exiting")
-		}
-		shutdown::Tally { live, forced, .. } => {
-			tracing::warn!(
-				?elapsed,
-				forced,
-				open = live,
-				"drain deadline passed with sessions still open; exiting"
-			)
-		}
-	}
-	Ok(())
-}
-
-/// Resolve on a shutdown request: SIGINT (ctrl-c) or, on unix, SIGTERM (what
-/// systemd and most process supervisors send on stop).
-async fn shutdown_signal() -> anyhow::Result<()> {
-	#[cfg(unix)]
-	{
-		let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-			.context("failed to listen for SIGTERM")?;
-		tokio::select! {
-			res = tokio::signal::ctrl_c() => res.context("failed to listen for SIGINT")?,
-			_ = term.recv() => {}
-		}
-		Ok(())
-	}
-	#[cfg(not(unix))]
-	{
-		tokio::signal::ctrl_c().await.context("failed to listen for shutdown")
 	}
 }
 
@@ -760,7 +966,6 @@ async fn shutdown_signal() -> anyhow::Result<()> {
 ///
 /// The accept loop for a single [`moq_tokio::Server`]. [`Relay::run`] owns
 /// worker selection and shutdown for embedders.
-#[cfg(feature = "_quic")]
 async fn serve(
 	server: moq_tokio::Server,
 	cluster: cluster::Cluster,
@@ -781,35 +986,170 @@ async fn serve_listening(
 	shutdown: shutdown::Observer,
 	sessions: crate::session::Registry,
 ) -> anyhow::Result<()> {
-	while let Some(request) = listener.accept().await {
-		let conn = Connection::new(request, cluster.clone(), auth.clone())
-			.with_id(cluster.next_connection_id())
-			.with_shutdown(shutdown.clone())
-			.with_sessions(sessions.clone());
-
-		tokio::spawn(async move {
-			if let Err(err) = conn.run().await {
-				tracing::warn!(%err, "connection closed");
-			}
-		});
+	loop {
+		let request = listener.accept().await?;
+		spawn_connection(request, &cluster, &auth, &shutdown, &sessions);
 	}
-
-	anyhow::bail!("stopped accepting connections")
 }
 
-#[cfg(all(test, not(feature = "_quic")))]
+/// Spawn the [`Connection`] task for one accepted `request`.
+///
+/// Its own frame, so the session future built on the stack before `spawn` moves it
+/// to the heap stays out of the accept loop's frame, which every accept stacks on.
+fn spawn_connection(
+	request: moq_tokio::server::Request,
+	cluster: &cluster::Cluster,
+	auth: &auth::Auth,
+	shutdown: &shutdown::Observer,
+	sessions: &crate::session::Registry,
+) {
+	let conn = Connection::new(request, cluster.clone(), auth.clone())
+		.with_id(cluster.next_connection_id())
+		.with_shutdown(shutdown.clone())
+		.with_sessions(sessions.clone());
+	tokio::spawn(conn.run());
+}
+
+#[cfg(test)]
 mod tests {
-	#[tokio::test]
-	async fn workers_require_a_quic_backend() {
-		let mut config = crate::Config::default();
-		config.runtime.workers = Some(1);
-		let error = match super::Relay::load(config).await {
-			Ok(_) => panic!("workers accepted without a QUIC backend"),
-			Err(error) => error,
-		};
-		assert_eq!(
-			error.to_string(),
-			"runtime.workers needs moq-relay built with the `noq` feature"
+	/// A step that outlasts the stall logs its name once and still runs to its end.
+	#[tokio::test(start_paused = true)]
+	async fn a_slow_shutdown_step_logs_its_name_and_is_not_cut_short() {
+		let logs = crate::connection::logs::Logs::default();
+		let _capture = logs.capture();
+		let step = super::step("server.close", async { kio::clock::sleep(super::STEP_STALL * 2).await });
+		tokio::pin!(step);
+		tokio::time::advance(super::STEP_STALL / 2).await;
+		assert!(futures::FutureExt::now_or_never(&mut step).is_none());
+		assert!(!logs.text().contains("shutdown step"), "{}", logs.text());
+		tokio::time::advance(super::STEP_STALL).await;
+		assert!(futures::FutureExt::now_or_never(&mut step).is_none());
+		let text = logs.text();
+		assert!(text.contains("shutdown step is still running"), "{text}");
+		assert!(text.contains("server.close"), "{text}");
+		tokio::time::advance(super::STEP_STALL).await;
+		step.await;
+		assert_eq!(logs.text().matches("still running").count(), 1);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn pending_handshake_cannot_extend_the_drain_deadline() {
+		use futures::FutureExt;
+		let window = std::time::Duration::from_secs(10);
+		let (trigger, shutdown) = crate::shutdown::Observer::new(window);
+		let _pending = shutdown.admission.enter();
+		trigger.start();
+		let draining = super::drain(trigger, shutdown, None);
+		tokio::pin!(draining);
+		assert!(draining.as_mut().now_or_never().is_none());
+		tokio::time::advance(window).await;
+		assert!(
+			draining.as_mut().now_or_never().is_some(),
+			"pending handshake extended the fixed deadline"
 		);
+	}
+
+	/// A signal queued behind an embedder's trigger is the second request, so it
+	/// exits at once rather than starting the drain again.
+	#[cfg(unix)]
+	#[tokio::test(start_paused = true)]
+	async fn a_signal_after_an_early_trigger_exits_at_once() {
+		let _signals = crate::shutdown::SIGNALS.lock().await;
+		// Either arm is ready, so an unbiased wait would pass some runs.
+		for _ in 0..32 {
+			let (trigger, shutdown) = crate::shutdown::Observer::new(std::time::Duration::from_secs(10));
+			let _active = shutdown.admission.enter();
+			trigger.start();
+			let mut signals = crate::shutdown::Signals::new().unwrap();
+			crate::shutdown::raise(libc::SIGTERM).await;
+			let started = kio::clock::now();
+			super::drain(trigger, shutdown, Some(&mut signals)).await;
+			assert_eq!(started.elapsed(), std::time::Duration::ZERO, "waited out the drain");
+		}
+	}
+
+	/// A relay stopped before it finished starting drains without reporting ready.
+	#[tokio::test]
+	async fn a_stop_during_startup_skips_readiness() {
+		let mut config = crate::Config::default();
+		config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+		let mut relay = super::Relay::load(config).await.unwrap().with_signals(false);
+		let _admissions = relay.admissions().unwrap();
+		let ready = relay.ready();
+		relay.shutdown_trigger().start();
+		relay.run().await.unwrap();
+		assert!(ready.wait().await.is_err(), "reported ready after the stop");
+	}
+
+	/// A waiter learns why startup failed, not only that it ended.
+	#[tokio::test]
+	async fn a_startup_failure_reaches_the_waiter() {
+		let mut config = crate::Config::default();
+		config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+		let relay = super::Relay::load(config).await.unwrap().with_signals(false);
+		let ready = relay.ready();
+		let running = tokio::spawn(relay.run());
+		let error = format!("{:#}", ready.wait().await.expect_err("no auth refuses startup"));
+		assert!(error.contains("nobody can authenticate"), "{error}");
+		running.await.unwrap().expect_err("run fails with the waiter");
+	}
+
+	/// A connection arriving as the last admitted one leaves is either counted
+	/// before the drain commits to exit, or refused at accept; never admitted
+	/// into a relay that has already decided to exit under it.
+	#[tokio::test(start_paused = true)]
+	async fn arrival_as_the_drain_empties_is_counted_or_refused() {
+		use futures::FutureExt;
+		let (trigger, shutdown) = crate::shutdown::Observer::new(std::time::Duration::from_secs(10));
+		let admission = shutdown.admission.clone();
+		let last = admission.enter().expect("admission open before the drain");
+		trigger.start();
+		let draining = super::drain(trigger, shutdown, None);
+		tokio::pin!(draining);
+		assert!(draining.as_mut().now_or_never().is_none());
+
+		// Arrives before the last connection leaves: it is counted.
+		let arrival = admission.enter().expect("admitted before the drain committed");
+		drop(last);
+		assert!(
+			draining.as_mut().now_or_never().is_none(),
+			"drain exited under an admitted arrival"
+		);
+
+		// Arrives just after the count reaches zero: refused at accept.
+		drop(arrival);
+		assert!(draining.as_mut().now_or_never().is_some());
+		assert!(
+			admission.enter().is_none(),
+			"admitted a connection after the drain committed to exit"
+		);
+	}
+
+	/// A long-lived task's failure ends `run` with it, instead of leaving a relay
+	/// that accepts sessions it can no longer serve.
+	#[tokio::test]
+	async fn a_critical_failure_stops_the_relay() {
+		let mut config = crate::Config::default();
+		config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+		let mut relay = super::Relay::load(config).await.unwrap().with_signals(false);
+		let _admissions = relay.admissions().unwrap();
+		relay.cluster().shared.critical.fail(anyhow::anyhow!("injected"));
+
+		let err = relay.run().await.expect_err("the relay kept running");
+		assert_eq!(err.root_cause().to_string(), "injected");
+	}
+
+	/// A panic in the cluster's driver, which `run` polls rather than spawns, ends
+	/// `run` with that panic the same way.
+	#[tokio::test]
+	async fn a_cluster_driver_panic_stops_the_relay() {
+		let mut config = crate::Config::default();
+		config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+		let mut relay = super::Relay::load(config).await.unwrap().with_signals(false);
+		let _admissions = relay.admissions().unwrap();
+		relay.driver.as_mut().expect("driver").inject_panic("origin driver");
+
+		let err = relay.run().await.expect_err("the relay kept running");
+		assert_eq!(err.root_cause().to_string(), "origin driver panicked: injected");
 	}
 }

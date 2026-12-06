@@ -1,6 +1,7 @@
 # cargo-deny configuration. See https://embarkstudios.github.io/cargo-deny/
 #
-# Run `cargo deny check` to validate; runs in `just rs check` and `just rs ci`.
+# `just rs bans` checks the bans, which the gate runs on every Rust diff and on any
+# change here; `just rs audit` runs every check nightly.
 
 [graph]
 all-features = true
@@ -9,19 +10,8 @@ all-features = true
 version = 2
 yanked = "deny"
 ignore = [
-    # rsa 0.9.x Marvin Attack (RSA private-key timing sidechannel). The
-    # `rsa` crate is a direct dep of moq-auth but is only used for keygen
-    # and PEM serialization of JWK components. JWT signing/verification
-    # itself runs through `jsonwebtoken` backed by `aws-lc-rs` (constant
-    # time), so the vulnerable code path is not exercised. Drop the ignore
-    # when rustcrypto/RSA publishes a constant-time fix.
-    "RUSTSEC-2023-0071",
-
-    # foundations (Cloudflare) pins serde_yaml 0.8 which uses yaml-rust 0.4.
-    "RUSTSEC-2024-0320",
-
-    # gstreamer 0.23 pulls paste (proc-macro). gstreamer 0.25 drops it but
-    # needs Rust 1.92, above the 1.91 workspace MSRV. Build-time only.
+    # paste is unmaintained (proc-macro, build-time only). Pulled by
+    # tikv-jemalloc-ctl (moq-tokio's `jemalloc` feature; 0.7 still uses it).
     "RUSTSEC-2024-0436",
 
     # ttf-parser is unmaintained, with no upgrade available. Reachable only via
@@ -30,6 +20,34 @@ ignore = [
     # `wayland-csd-adwaita` feature would remove it, at the cost of a titlebar
     # on GNOME. Awaits sctk-adwaita migrating to skrifa.
     "RUSTSEC-2026-0192",
+
+    # basic-toml is unmaintained, with no patched release. Only Askama's build-time
+    # template config parser in the unpublished UniFFI generator fork uses it.
+    # Drop when Askama releases its migration to toml:
+    # https://github.com/askama-rs/askama/blob/main/askama_derive/Cargo.toml
+    "RUSTSEC-2026-0374",
+
+    # zvariant, zbus_names, and zvariant_derive are unmaintained: zbus 6 absorbed
+    # them. Reachable only via moq-video's `pipewire` feature -> ashpd 0.13 ->
+    # zbus 5, held there because zbus 6 pipelines its handshake, which breaks
+    # every portal call inside a Flatpak on xdg-dbus-proxy before 0.1.6 (Ubuntu
+    # 24.04 LTS ships 0.1.5). See the ashpd note in rs/moq-video/Cargo.toml.
+    "RUSTSEC-2026-0370",
+    "RUSTSEC-2026-0371",
+    "RUSTSEC-2026-0372",
+
+    # chrono is unmaintained, with no patched release; no vulnerability is known.
+    # Every crate that reaches it is already at its newest release: object_store
+    # (moq-archive, moq-cli), m3u8-rs (moq-hls), procfs (moq-bench), s3s (dev),
+    # and boytacean and gst-plugin-version-helper (build-time). Our own use is
+    # only the moq-tokio clock example. Drop when those migrate to jiff or time.
+    "RUSTSEC-2026-0543",
+
+    # humantime is unmaintained only because chrono's maintainers stewarded it;
+    # it has no dependencies and no known vulnerability. object_store and qlog
+    # (kuic) still use it at their newest releases, so replacing our own
+    # duration parsing with jiff would not remove it. Drop with chrono's above.
+    "RUSTSEC-2026-0542",
 
 ]
 
@@ -42,6 +60,7 @@ allow = [
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
     "BSD-3-Clause",
+    "BSL-1.0",
     "CC0-1.0",
     "CDLA-Permissive-2.0", # webpki-roots cert bundle
     "ISC",
@@ -53,6 +72,7 @@ allow = [
     "Unlicense",
     "Zlib",
 ]
+exceptions = [{ name = "epaint_default_fonts", allow = ["OFL-1.1", "Ubuntu-font-1.0"] }]
 
 [bans]
 multiple-versions = "warn"
@@ -60,7 +80,15 @@ wildcards = "deny"
 # Path/workspace deps don't carry versions; that's fine for intra-workspace use.
 allow-wildcard-paths = true
 
+# Fat LTO puts every rind's assembly in one module, where two versions' labels
+# collide: a binary linking two rinds builds in debug but fails to link in release.
+[[bans.deny]]
+crate = "rind"
+deny-multiple-versions = true
+
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# uniffi-bindgen's generator-only UniFFI fork. Unpublished, so it never ships in a crate.
+allow-git = ["https://github.com/kixelated/uniffi-rs"]

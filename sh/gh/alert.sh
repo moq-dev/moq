@@ -1,24 +1,32 @@
 #!/usr/bin/env bash
 #
-# Discord alerting for workflow failures outside of pull requests.
+# Alerting for cron, release, and deployment failures.
 # Usage:
 #   alert.sh discord          Post the current workflow_run failure to Discord.
-#   alert.sh check-coverage   Verify alert.yml watches every non-PR workflow.
+#   alert.sh issue            File a failed publishing run as a GitHub issue.
+#   alert.sh check-coverage   Verify alert.yml watches every alertable workflow.
 #
 # Environment (discord):
 #   DISCORD_WEBHOOK   Required. The #alerts channel webhook URL.
 #   RUN_NAME          Workflow name (github.event.workflow_run.name).
 #   RUN_URL           Run html_url.
-#   RUN_CONCLUSION    failure / timed_out.
+#   RUN_CONCLUSION    failure / timed_out / cancelled.
 #   RUN_EVENT         What triggered the failed run (push, schedule, ...).
 #   RUN_REF           head_branch: a branch name, or a tag for tag-triggered runs.
 #   RUN_TITLE         display_title, usually the commit subject.
 #   RUN_ACTOR         Triggering actor login.
+#
+# Environment (issue): the RUN_* values above (RUN_NAME, RUN_EVENT, and
+# RUN_REF required), plus
+#   GH_TOKEN            A token with issues: write.
+#   GITHUB_REPOSITORY   owner/repo.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKFLOWS_DIR="$(cd "$SCRIPT_DIR/../../.github/workflows" && pwd)"
+# Marks the issues `issue` files, so it finds them again.
+ISSUE_LABEL=release-failure
 
 # Post a red embed naming the workflow, what it was reacting to, and a link.
 # jq builds the body so a commit subject with quotes or newlines can't produce
@@ -59,36 +67,75 @@ discord() {
         "$DISCORD_WEBHOOK"
 }
 
-# Every workflow that can run outside a pull request must be watched by
-# alert.yml, and pull-request-only workflows must not be (each entry costs a
-# skipped Alert run per trigger, and `Check` alone fires on every push to every
-# PR).
+# A failed publish leaves a release missing from a channel, and a Discord post
+# alone let one sit for days. File it as an issue, which triage picks up: one
+# per workflow and ref, so a further failure comments on the open one. The ref
+# is the tag for a tag push, or `main`/`release` for a publisher chained by
+# workflow_run or dispatched. Cron suites (`schedule`) get only the Discord post.
+issue() {
+    : "${GH_TOKEN:?GH_TOKEN is required}"
+    : "${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is required}"
+    : "${RUN_NAME:?RUN_NAME is required}"
+    : "${RUN_EVENT:?RUN_EVENT is required}"
+    : "${RUN_REF:?RUN_REF is required}"
+
+    if [[ "$RUN_EVENT" == schedule ]]; then
+        echo "$RUN_NAME is a cron run; no issue filed"
+        return 0
+    fi
+
+    local title="$RUN_NAME failed on $RUN_REF"
+    local line="- [${RUN_CONCLUSION:-failed}](${RUN_URL:-})"
+    # Look up by label through the issues listing, not search: the search index
+    # lags, so a run right after another could miss the issue it just opened.
+    local found open
+    found=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=open&labels=$ISSUE_LABEL&per_page=100" \
+        --jq '.[] | select(.pull_request == null) | "\(.number)\t\(.title)"')
+    open=$(awk -F '\t' -v title="$title" '$2 == title { print $1; exit }' <<<"$found")
+
+    if [[ -n "$open" ]]; then
+        gh issue comment "$open" --repo "$GITHUB_REPOSITORY" --body "$line"
+        return 0
+    fi
+
+    local body
+    body=$(printf '%s\n' \
+        "\`$RUN_NAME\` failed on \`$RUN_REF\`, so a release may be missing from its channel." \
+        "" \
+        "$line" \
+        "" \
+        "Rerun the failed jobs if the cause was transient. Otherwise fix it on \`main\`, backport it to \`release\`, and ship the next release: a tag's code cannot change.")
+    gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --label "$ISSUE_LABEL" --body "$body"
+}
+
+# Watch cron and publishing workflows. Ordinary CI stays on GitHub, avoiding
+# both Discord noise and a skipped Alert run on every CI completion.
 #
 # This is the guard against the list going stale: adding a workflow, or adding
 # a push/schedule trigger to a PR-only one, fails here until alert.yml matches.
 check_coverage() {
     local expected actual
-    # Not `non_pr_workflow_names | sort -u`: a failure inside a pipeline would
+    # Not `alertable_workflow_names | sort -u`: a failure inside a pipeline would
     # be swallowed and read as "no workflows need watching", which is the
     # silent pass this whole guard exists to prevent. Capture, propagate, then
     # sort.
-    expected=$(non_pr_workflow_names) || return 2
+    expected=$(alertable_workflow_names) || return 2
     expected=$(sort -u <<<"$expected")
     actual=$(watched_workflow_names) || return 2
     actual=$(sort -u <<<"$actual")
 
     if [[ "$expected" == "$actual" ]]; then
-        echo "alert.yml watches all $(wc -l <<<"$expected" | tr -d ' ') non-PR workflows"
+        echo "alert.yml watches all $(wc -l <<<"$expected" | tr -d ' ') alertable workflows"
         return 0
     fi
 
     echo "alert.yml's workflow list is out of sync with .github/workflows/" >&2
     comm -23 <(echo "$expected") <(echo "$actual") | sed 's/^/  missing (add to alert.yml):  /' >&2
-    comm -13 <(echo "$expected") <(echo "$actual") | sed 's/^/  stale (remove, PR-only):    /' >&2
+    comm -13 <(echo "$expected") <(echo "$actual") | sed 's/^/  stale (remove, CI-only):    /' >&2
     return 1
 }
 
-# Names of workflows with a trigger that starts a run outside a pull request.
+# Names of cron and publishing workflows.
 #
 # The YAML is parsed rather than pattern-matched. GitHub accepts `on:` as a
 # block map, block sequence, flow sequence or bare scalar, any of which may wrap
@@ -102,7 +149,7 @@ check_coverage() {
 # A workflow with no `name:` is an error, not a skip: GitHub falls back to the
 # file path, which alert.yml cannot reference, and skipping it would put the
 # workflow past this check unwatched.
-non_pr_workflow_names() {
+alertable_workflow_names() {
     local f files=()
     shopt -s nullglob
     for f in "$WORKFLOWS_DIR"/*.yml "$WORKFLOWS_DIR"/*.yaml; do
@@ -113,10 +160,14 @@ non_pr_workflow_names() {
 
     printf "%s\n" "${files[@]}" | bun -e '
 const files = (await Bun.stdin.text()).split("\n").filter(Boolean);
-// The PR events report their failure as a check on the PR itself, and
+// PR and merge group events report their failure as a check on the PR itself, and
 // workflow_call runs inside the run that called it, so a workflow triggered
 // only by these needs no entry.
-const UNWATCHED = new Set(["pull_request", "pull_request_target", "workflow_call"]);
+const UNWATCHED = new Set(["pull_request", "pull_request_target", "merge_group", "workflow_call"]);
+// These workflows validate branches or run an agent on request; none publishes.
+// A Queue (pull request) dispatch only reports the skipped merge queue context on a branch head.
+// QUIC interop runs on a schedule only as a call from Nightly, which alerts as Nightly.
+const CI_ONLY = new Set(["OBS", "Platform", "QUIC interop", "Quest", "Queue (pull request)", "Runner VM"]);
 const names = [];
 for (const file of files) {
     const doc = Bun.YAML.parse(await Bun.file(file).text());
@@ -140,6 +191,7 @@ for (const file of files) {
         console.error("alert.sh: " + file + " has no top-level name:, so alert.yml cannot reference it");
         process.exit(2);
     }
+    if (CI_ONLY.has(name.trim()) && !triggers.includes("schedule")) continue;
     names.push(name.trim());
 }
 if (names.length) console.log(names.join("\n"));
@@ -155,15 +207,24 @@ if (!Array.isArray(list)) {
     console.error("alert.sh: alert.yml has no on.workflow_run.workflows list");
     process.exit(2);
 }
+// GitHub reads each entry as a glob, so a literal name like "C++" is an invalid
+// pattern and GitHub refuses to load alert.yml at all: every watched run then
+// spawns a startup failure instead of an alert. Name workflows without these.
+const glob = list.filter((name) => /[*?+\[\]!]/.test(name));
+if (glob.length) {
+    console.error("alert.sh: glob characters in alert.yml workflow names: " + glob.join(", "));
+    process.exit(2);
+}
 if (list.length) console.log(list.join("\n"));
 '
 }
 
 case "${1:-}" in
     discord) discord ;;
+    issue) issue ;;
     check-coverage) check_coverage ;;
     *)
-        echo "Usage: $0 {discord|check-coverage}" >&2
+        echo "Usage: $0 {discord|issue|check-coverage}" >&2
         exit 1
         ;;
 esac

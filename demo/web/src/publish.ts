@@ -19,13 +19,11 @@ import "./highlight";
 import * as Json from "@moq/json";
 import "@moq/publish/element"; // defines <moq-publish>
 import "@moq/publish/ui"; // defines <moq-publish-ui>
+import { Duration, now } from "@moq/clock";
 import { type Audio, Net, Signals, Source, type Video } from "@moq/publish";
 import type MoqPublish from "@moq/publish/element";
-import MoqPublishSupport from "@moq/publish/support/element";
+import "@moq/publish/support/element"; // defines <moq-publish-support>
 import { formatBitrate, formatFps, graph } from "./viz";
-
-/** Re-exported so bundlers keep the `<moq-publish-support>` element registration. */
-export { MoqPublishSupport };
 
 // Injected by Vite (see justfile). Defaults to the local relay.
 const RELAY_URL = import.meta.env.VITE_RELAY_URL ?? "http://localhost:4443";
@@ -68,7 +66,9 @@ nameEl.addEventListener("change", () => {
 // encoded stream ("encoded"). Defaults to off (raw) to avoid the extra encode +
 // decode unless the user wants to inspect codec artifacts.
 const encodedEl = $<HTMLInputElement>("encoded-preview");
-const syncPreview = () => publish.setAttribute("preview", encodedEl.checked ? "encoded" : "source");
+const syncPreview = () => {
+	publish.preview = encodedEl.checked ? "encoded" : "source";
+};
 encodedEl.addEventListener("change", syncPreview);
 syncPreview();
 
@@ -104,7 +104,6 @@ const opusFrameDuration = new Signals.Signal<number | undefined>(undefined); // 
 const opusComplexity = new Signals.Signal<number | undefined>(undefined); // 0 (fast) … 10 (best)
 const opusFec = new Signals.Signal(false); // in-band forward error correction
 const opusPacketLoss = new Signals.Signal<number | undefined>(undefined); // expected loss %
-const opusDtx = new Signals.Signal(false); // discontinuous transmission (silence)
 
 const ui = new Signals.Effect();
 
@@ -140,7 +139,7 @@ function encoderConfig(effect: Signals.Effect, target: VideoTarget): Video.Confi
 		codec: effect.get(codec),
 		maxPixels: target.width && target.height ? target.width * target.height : undefined,
 		maxBitrate: br != null ? br * 1000 : undefined,
-		keyframeInterval: kf != null ? Net.Time.Milli(kf) : undefined,
+		join: kf != null ? Duration.millis(kf) : undefined,
 		frameRate: target.frameRate,
 	};
 }
@@ -198,13 +197,12 @@ ui.run((effect) => {
 	const config: Audio.OpusConfig = {
 		mime: "opus",
 		...(bitrate != null ? { bitrate: bitrate * 1000 } : {}),
-		...(frameDuration != null ? { frameDuration: Net.Time.Milli(frameDuration) } : {}),
+		...(frameDuration != null ? { frameDuration: Duration.millis(frameDuration) } : {}),
 		...(complexity != null ? { complexity } : {}),
 		...(packetLoss != null ? { packetlossperc: packetLoss } : {}),
 		useinbandfec: effect.get(opusFec),
-		usedtx: effect.get(opusDtx),
 	};
-	publish.audio.codec.set(config);
+	publish.audio.config.update((prev) => ({ ...prev, codec: config }));
 });
 
 // ---------------------------------------------------------------------------
@@ -275,7 +273,6 @@ bindOptionalSelect("opus-frame-duration", opusFrameDuration);
 bindOptionalNumber("opus-complexity", opusComplexity);
 bindOptionalNumber("opus-plc", opusPacketLoss);
 bindCheckbox("opus-fec", opusFec);
-bindCheckbox("opus-dtx", opusDtx);
 
 // Audio codec selector: drive the codec kind and show the matching options panel.
 const audioCodecEl = $<HTMLSelectElement>("audio-codec");
@@ -364,7 +361,9 @@ ui.run((effect) => {
 // Report the transport negotiated by the live connection.
 ui.run((effect) => {
 	const transport = effect.get(publish.connection.transport);
-	$("network-transport").textContent = transport ? (transport === "websocket" ? "WebSocket" : "WebTransport") : "";
+	$("network-transport").textContent = transport
+		? { websocket: "WebSocket", webtransport: "WebTransport", webrtc: "WebRTC" }[transport]
+		: "";
 });
 
 // Audio: the resolved audio config (codec / sample rate / channels / bitrate).
@@ -381,7 +380,7 @@ ui.run((effect) => {
 // ---------------------------------------------------------------------------
 //
 // We serve the metadata as a separate `meta.json` track *within* the broadcast,
-// using `broadcast.net` (the underlying producer the element exposes). `net` is
+// using `broadcast.out.active` (the underlying producer the element exposes). It is
 // recreated on each (re)connection, so an effect (re)creates the track and seeds
 // it with the latest value; a long cache window lets a late viewer replay the
 // most recent snapshot. The track is advertised in the catalog's `metadata` list
@@ -394,21 +393,28 @@ let activeMeta: Json.Snapshot.Producer<unknown> | undefined;
 
 const setMeta = (value: unknown) => {
 	currentMeta = value;
-	activeMeta?.update(value);
+	activeMeta?.update(value, Net.Time.Timestamp.now());
 };
 
 const meta = new Signals.Effect();
 
 meta.run((effect) => {
-	const net = effect.get(publish.broadcast.net);
+	const net = effect.get(publish.broadcast.out.active);
 	if (!net) return;
 
 	// A day-long cache so a viewer joining long after the last edit still replays the value.
-	const track = net.createTrack(META_TRACK, { maxAge: Net.Time.Milli(86_400_000) });
-	effect.cleanup(() => track.close());
+	const track = net.createTrack(META_TRACK, {
+		timescale: Net.Time.Timescale.MILLI,
+		maxAge: Duration.millis(86_400_000),
+	});
+	if (!track) throw new Error("the track already exists");
+	effect.cleanup(() => {
+		track.finish();
+		track.close();
+	});
 
 	const producer = new Json.Snapshot.Producer<unknown>({ track });
-	producer.update(currentMeta);
+	producer.update(currentMeta, Net.Time.Timestamp.now());
 	activeMeta = producer;
 	effect.cleanup(() => {
 		if (activeMeta === producer) activeMeta = undefined;
@@ -451,6 +457,9 @@ const uploadGraph = graph(viz, "Upload estimate", { color: "#34d399", format: fo
 const rttGraph = graph(viz, "Round trip", { color: "#38bdf8", format: (v) => `${Math.round(v)} ms` });
 $("publish-graphs").append(captureGraph.el, uploadGraph.el, rttGraph.el);
 
+// The RTT graph samples with peek(), which requests no estimates, so subscribe to keep them coming.
+viz.cleanup(publish.connection.probe.subscribe(() => {}));
+
 // Count captured frames; the publish API has no encoded-frame counter, so this
 // is the capture rate feeding the encoder (a good proxy for output fps). Read off our own stream:
 // a signal coalesces a burst into one notification, which undercounts the rate.
@@ -467,7 +476,7 @@ viz.run((effect) => {
 
 	effect.spawn(async () => {
 		for (;;) {
-			const next = await Promise.race([reader.read(), effect.cancel]);
+			const next = await effect.race([reader.read()]);
 			if (!next?.value) break;
 
 			frames++;
@@ -477,15 +486,15 @@ viz.run((effect) => {
 });
 
 let prevFrames = 0;
-let prevWhen = performance.now();
+let prevWhen = now();
 viz.interval(() => {
-	const now = performance.now();
-	const elapsed = now - prevWhen;
+	const at = now();
+	const elapsed = at.since(prevWhen).asMillis();
 	captureGraph.push(elapsed > 0 ? ((frames - prevFrames) * 1000) / elapsed : undefined);
 	prevFrames = frames;
-	prevWhen = now;
+	prevWhen = at;
 
-	const rtt = publish.connection.probe.peek()?.rtt as unknown as number | undefined;
+	const rtt = publish.connection.probe.peek()?.rtt?.asMillis();
 	rttGraph.push(rtt && rtt > 0 ? rtt : undefined);
 
 	void publish.connection.stats().then(
@@ -495,7 +504,7 @@ viz.interval(() => {
 		},
 		() => uploadGraph.push(undefined),
 	);
-}, 250);
+}, Duration.millis(250));
 
 // Vite re-evaluates this module on hot reload, dropping the references to the
 // module-scoped effects above. Close them on dispose so they don't get garbage

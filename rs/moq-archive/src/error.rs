@@ -1,5 +1,5 @@
 /// Errors from encoding, decoding, or storing recording objects.
-#[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
+#[derive(thiserror::Error, Debug, Clone)]
 #[non_exhaustive]
 pub enum Error {
 	/// The backing object store failed.
@@ -10,11 +10,11 @@ pub enum Error {
 	#[error("not found: {0}")]
 	NotFound(String),
 
-	/// The recording format version is not 1.
-	#[error("unknown version {0}")]
+	/// The version of a stored object or track's `.info` is unsupported.
+	#[error("unsupported archive version {0}")]
 	Version(u64),
 
-	/// A group ID, segment ID, or frame timestamp is outside 0 through 2^53 - 1.
+	/// A sequence, frame index, or timestamp is outside 0 through 2^53 - 1.
 	#[error("{0} exceeds the recording id range")]
 	Id(u64),
 
@@ -24,11 +24,21 @@ pub enum Error {
 
 	/// An existing `.info` has a different priority.
 	#[error("priority {existing} does not match {intended}")]
-	Priority { existing: u8, intended: u8 },
+	Priority {
+		/// The priority already recorded.
+		existing: i8,
+		/// The priority the caller wanted to record.
+		intended: i8,
+	},
 
-	/// An existing `.info` has a different timescale.
-	#[error("timescale {existing} does not match {intended}")]
-	TimescaleMismatch { existing: u64, intended: u64 },
+	/// An existing `.info` has a different timescale, `None` when untimed.
+	#[error("timescale {existing:?} does not match {intended:?}")]
+	TimescaleMismatch {
+		/// The timescale already recorded.
+		existing: Option<moq_net::Timescale>,
+		/// The timescale the caller wanted to record.
+		intended: Option<moq_net::Timescale>,
+	},
 
 	/// The object has no groups.
 	#[error("empty object")]
@@ -37,10 +47,6 @@ pub enum Error {
 	/// Group sequences are not strictly ascending.
 	#[error("group sequences are not strictly ascending")]
 	Sequence,
-
-	/// A group range is empty, reversed, or does not match an object's table.
-	#[error("invalid or mismatched group bounds {smallest}..={largest}")]
-	Bounds { smallest: u64, largest: u64 },
 
 	/// The binary table is truncated, overlapping, gapped, or out of range.
 	#[error("malformed table")]
@@ -58,14 +64,6 @@ pub enum Error {
 	#[error("invalid path: {0}")]
 	Path(String),
 
-	/// A backend returned a directory from the flat object listing API.
-	#[error("directory listing is unsupported: {0}")]
-	Directory(String),
-
-	/// A pagination continuation was passed to streaming list.
-	#[error("continuation query requires list_paginated")]
-	Pagination,
-
 	/// A create collided with different object bytes.
 	#[error("conflicting object: {0}")]
 	Conflict(String),
@@ -73,6 +71,19 @@ pub enum Error {
 	/// `.info` JSON is malformed.
 	#[error("json: {0}")]
 	Json(String),
+
+	/// Serving the archive on its broadcast failed.
+	#[error("moq: {0}")]
+	Moq(#[from] moq_net::Error),
+
+	/// A frame's timestamp does not match its track: missing on a timed track, or present on an
+	/// untimed one.
+	#[error("frame timing does not match the track")]
+	Timing,
+
+	/// The source broadcast or one of its tracks failed.
+	#[error("source: {0}")]
+	Source(String),
 }
 
 impl From<object_store::Error> for Error {

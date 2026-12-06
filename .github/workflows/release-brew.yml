@@ -15,7 +15,9 @@ name: release-brew
 # hour.
 
 on:
-  workflow_run:
+  # Publishes only a protected release tag at the run's commit; see
+  # "Require a release tag at the run's commit".
+  workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows:
       - moq-relay
       - moq-cli
@@ -23,9 +25,12 @@ on:
     types:
       - completed
 
+# One run pushes to the tap at a time. `queue: max` holds every other, in
+# order, where the default queue cancels all but one pending run, so a release
+# cut tagging moq-cli, moq-relay, and moq-gst together still renders all three.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  queue: max
 
 permissions:
   contents: read
@@ -46,7 +51,7 @@ jobs:
        startsWith(github.event.workflow_run.head_branch, 'moq-gst-v'))
     runs-on: ubuntu-latest
     # The moq-bot key lives in the `bot` Environment, which only protected
-    # refs can deploy to, not in an organization secret any branch can read.
+    # refs can deploy to; workflow_run runs on `main`.
     environment: bot
 
     steps:
@@ -142,7 +147,7 @@ jobs:
           cat "rendered/${CRATE}.rb"
 
       - name: Generate moq-bot token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
         id: token
         with:
           client-id: ${{ secrets.APP_CLIENT_ID }}
@@ -155,7 +160,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: moq-dev/homebrew-tap
-          token: ${{ steps.token.outputs.token }}
+          # The next step pushes the formula with this credential.
+          token: ${{ steps.token.outputs.token }} # zizmor: ignore[artipacked]
           path: homebrew-tap
 
       - name: Commit and push formula

@@ -1,5 +1,17 @@
-# Skip vendored / build trees so `taplo format` doesn't recurse into them.
-exclude = ["**/node_modules/**", "**/target/**", "**/dist/**", "**/.venv/**", "**/.direnv/**"]
+# Skip vendored, build, scratch, and nested worktree files (c/moq/build links into target/).
+# `cargo hakari` owns the workspace-hack's formatting; `just rs lint` checks it.
+exclude = [
+    "**/node_modules/**",
+    "**/target/**",
+    "**/.worktrees/**",
+    "**/.claude/worktrees/**",
+    "c/moq/build/**",
+    "**/dist/**",
+    "**/.venv/**",
+    "**/.direnv/**",
+    "**/.tmp/**",
+    "rs/workspace-hack/Cargo.toml",
+]
 
 # Match the existing repo style (4-space indent on Cargo.toml, lines up
 # to ~120 chars) so the initial format pass stays minimal.

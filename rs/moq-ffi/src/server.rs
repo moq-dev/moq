@@ -1,41 +1,177 @@
+//! Accept incoming MoQ sessions.
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::error::MoqError;
-use crate::ffi::Task;
+use crate::ffi::{OneShot, Task};
 use crate::origin::MoqOriginProducer;
-use crate::session::MoqSession;
+use crate::session::{MoqQuicConfig, MoqSession};
 
-struct ServerState {
+/// Configuration for [`MoqServer::new`], mirroring moq-tokio's server config.
+///
+/// Every field has a default, so set only what you need. The TLS identity needs one of
+/// `tls.generate` or a `tls.cert`/`tls.key` pair.
+#[derive(Clone, Default, uniffi::Record)]
+pub struct MoqServerConfig {
+	/// Address to bind, e.g. `127.0.0.1:4443`, `[::]:443`, or `localhost:0`. Null binds `[::]:443`.
+	///
+	/// DNS hostnames are resolved when [`MoqServer::listen`] binds.
+	#[uniffi(default = None)]
+	pub bind: Option<String>,
+	/// Protocol versions to accept, spelled like `moq-lite-03`. Empty accepts every supported version.
+	#[uniffi(default = [])]
+	pub versions: Vec<String>,
+	/// The served TLS identity.
+	#[uniffi(default)]
+	pub tls: MoqServerTls,
+	/// QUIC transport tuning.
+	#[uniffi(default)]
+	pub quic: MoqQuicConfig,
+	/// Your own `name/version` product tokens, space-separated, advertised in SETUP ahead of
+	/// moq-ffi's, as [`MoqClientConfig::implementation`](crate::session::MoqClientConfig::implementation) does.
+	#[uniffi(default = None)]
+	pub implementation: Option<String>,
+	/// The origin whose broadcasts are served to incoming sessions.
+	///
+	/// With neither `publish` nor `consume` set, each session's two sides share one fresh
+	/// origin. A [`MoqRequest`] can override either side in [`accept`](MoqRequest::accept).
+	#[uniffi(default = None)]
+	pub publish: Option<Arc<MoqOriginProducer>>,
+	/// The origin that receives broadcasts published by incoming sessions. See `publish`.
+	#[uniffi(default = None)]
+	pub consume: Option<Arc<MoqOriginProducer>>,
+}
+
+/// The served TLS identity for a [`MoqServerConfig`].
+#[derive(Clone, Debug, Default, uniffi::Record)]
+pub struct MoqServerTls {
+	/// PEM certificate chain files, one per identity, read once when the server starts.
+	#[uniffi(default = [])]
+	pub cert: Vec<String>,
+	/// PEM private key files, paired with `cert` in order, read once when the server starts.
+	#[uniffi(default = [])]
+	pub key: Vec<String>,
+	/// Hostnames to generate a self-signed certificate for.
+	///
+	/// Clients must either pin the certificate fingerprint or disable verification.
+	#[uniffi(default = [])]
+	pub generate: Vec<String>,
+}
+
+/// What a server's configuration resolves to, fixed at construction.
+struct Settings {
 	config: moq_tokio::listen::Config,
+	quic: moq_tokio::quic::Config,
+}
+
+/// The origins served to incoming sessions, held until the server is cancelled.
+#[derive(Clone)]
+struct Origins {
 	publish: Option<Arc<MoqOriginProducer>>,
 	consume: Option<Arc<MoqOriginProducer>>,
-	requests: Option<Requests>,
 }
 
-struct Requests {
-	queue: tokio::sync::mpsc::Receiver<moq_tokio::server::Request>,
-	certificates: moq_tokio::tls::Certificates,
+/// Where a server is in its lifecycle.
+enum Phase {
+	/// Nothing bound yet, or the last listen failed or was cancelled.
+	Idle(Idle),
+	/// A `listen` started the accept loop and waits for its address. Rolled back to `Idle` if
+	/// that call fails or is dropped first.
+	Starting(Listening),
+	/// The accept loop is bound.
+	Listening(Listening),
+	/// Terminal. Keeps the loop's completion, so a later call still reports its panic.
+	Cancelled(crate::ffi::Background),
 }
 
-/// Stops a listening server's accept loop without the state lock, which a parked
-/// `accept` holds until the host frees it.
-struct Listening {
-	/// Dropped to stop the loop.
-	stop: tokio::sync::oneshot::Sender<()>,
+/// A server with no accept loop of its own.
+struct Idle {
+	origins: Origins,
+	/// The loop a dropped `listen` started, stopped but maybe still releasing its sockets.
+	stopping: Option<Stopping>,
+}
+
+impl Idle {
+	fn new(origins: Origins) -> Self {
+		Self {
+			origins,
+			stopping: None,
+		}
+	}
+
+	/// Block until the loop a dropped `listen` started has released its sockets, returning its
+	/// completion. Blocks like [`Listening::close`].
+	fn settle(&mut self) -> crate::ffi::Background {
+		self.stopping.take().map(Stopping::wait).unwrap_or_default()
+	}
+}
+
+/// An accept loop told to stop.
+struct Stopping {
+	driver: crate::ffi::Background,
 	/// Disconnects once the loop has closed the listener.
 	closed: std::sync::mpsc::Receiver<()>,
 }
 
-impl Listening {
-	/// Stop the accept loop and block until the listener's sockets are released.
-	///
+impl Stopping {
 	/// Waits on a std channel so it works from inside another runtime, but must not run on
-	/// the FFI runtime thread, which the loop needs.
-	fn close(self) {
-		drop(self.stop);
+	/// an FFI runtime worker, which the accept loop may need.
+	fn wait(self) -> crate::ffi::Background {
 		// Disconnects when the loop finishes, or when the runtime is gone and dropped it.
 		let _ = self.closed.recv();
+		self.driver
+	}
+}
+
+/// A running accept loop, which `cancel` stops without waiting for a parked `accept`.
+struct Listening {
+	driver: crate::ffi::Background,
+	/// Dropped to stop the loop.
+	stop: tokio::sync::oneshot::Sender<()>,
+	/// Disconnects once the loop has closed the listener.
+	closed: std::sync::mpsc::Receiver<()>,
+	/// The requests the loop accepted, read by one `accept` at a time.
+	queue: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<moq_tokio::server::Request>>>,
+	certificates: moq_tokio::tls::Certificates,
+	origins: Origins,
+}
+
+impl Listening {
+	/// Stop the accept loop without waiting, falling back to `Idle`.
+	fn stop(self) -> Idle {
+		drop(self.stop);
+		Idle {
+			origins: self.origins,
+			stopping: Some(Stopping {
+				driver: self.driver,
+				closed: self.closed,
+			}),
+		}
+	}
+
+	/// Stop the accept loop and block until the listener's sockets are released, returning
+	/// the loop's completion. Blocks like [`Stopping::wait`].
+	fn close(self) -> crate::ffi::Background {
+		self.stop().settle()
+	}
+}
+
+/// Rolls a dropped or failed `listen` back from `Starting` to `Idle`.
+struct Rollback<'a>(&'a std::sync::Mutex<Phase>);
+
+impl Drop for Rollback<'_> {
+	fn drop(&mut self) {
+		// A drop may run while a panic unwinds, so a poisoned lock must not panic again.
+		let mut phase = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		if matches!(*phase, Phase::Starting(_)) {
+			let Phase::Starting(listening) = std::mem::replace(&mut *phase, Phase::Cancelled(Default::default()))
+			else {
+				unreachable!("matched above");
+			};
+			// Not waited out here: a drop must not block. The next `listen` or `cancel` does.
+			*phase = Phase::Idle(listening.stop());
+		}
 	}
 }
 
@@ -47,248 +183,233 @@ impl Listening {
 /// closing it. A request waits in `queue` until an `accept` is polled for it, so one cancelled
 /// but not yet freed never takes it. A slot is reserved before accepting, so at most one
 /// request waits unclaimed.
-struct AcceptLoop {
+async fn serve(
 	server: moq_tokio::Server,
 	bound: tokio::sync::oneshot::Sender<Result<String, MoqError>>,
 	queue: tokio::sync::mpsc::Sender<moq_tokio::server::Request>,
-	stop: tokio::sync::oneshot::Receiver<()>,
+	mut stop: tokio::sync::oneshot::Receiver<()>,
 	closed: std::sync::mpsc::Sender<()>,
+) {
+	// Not raced against `stop`: `Listener::close` is the only synchronous release, so a
+	// cancel waits out the bind rather than dropping it.
+	let mut listener = match server.listen().await {
+		Ok(listener) => listener,
+		Err(err) => {
+			let _ = bound.send(Err(MoqError::Bind {
+				reason: format!("{err}"),
+			}));
+			return;
+		}
+	};
+	match listener.local_addr() {
+		Some(addr) => {
+			let _ = bound.send(Ok(addr.to_string()));
+		}
+		None => {
+			let _ = bound.send(Err(MoqError::Bind {
+				reason: "no QUIC listener configured".to_string(),
+			}));
+			listener.close().await;
+			return;
+		}
+	}
+
+	loop {
+		let slot = tokio::select! {
+			_ = &mut stop => break,
+			slot = queue.reserve() => match slot {
+				Ok(slot) => slot,
+				Err(_) => break,
+			},
+		};
+		let request = tokio::select! {
+			_ = &mut stop => break,
+			request = listener.accept() => request,
+		};
+		match request {
+			Ok(request) => slot.send(request),
+			Err(err) => {
+				tracing::error!(%err, "server stopped accepting");
+				break;
+			}
+		}
+	}
+	// `Listener::close` releases the sockets before it returns; a drop only schedules that.
+	listener.close().await;
+	drop(closed);
 }
 
-impl AcceptLoop {
-	async fn run(self) {
-		let Self {
-			server,
-			bound,
-			queue,
-			mut stop,
-			closed,
-		} = self;
-		// Not raced against `stop`: `Listener::close` is the only synchronous release, so a
-		// cancel waits out the bind rather than dropping it.
-		let mut listener = match server.listen().await {
-			Ok(listener) => listener,
-			Err(err) => {
-				let _ = bound.send(Err(MoqError::Bind(format!("{err}"))));
-				return;
-			}
-		};
-		match listener.local_addr() {
-			Ok(addr) => {
-				let _ = bound.send(Ok(addr.to_string()));
-			}
-			Err(err) => {
-				let _ = bound.send(Err(MoqError::Bind(format!("{err}"))));
-				listener.close().await;
-				return;
-			}
+impl Settings {
+	fn new(config: MoqServerConfig) -> Result<(Self, Origins), MoqError> {
+		let mut listen = moq_tokio::listen::Config::default();
+		listen.implementation = Some(crate::session::implementation(config.implementation.as_deref())?);
+		if let Some(bind) = config.bind {
+			let parsed = bind.parse().map_err(|_| MoqError::Config {
+				reason: format!("invalid bind address: {bind}"),
+			})?;
+			listen.bind = Some(parsed);
 		}
+		listen.version = crate::session::parse_versions(&config.versions)?;
+		listen.tls.cert = config.tls.cert.into_iter().map(PathBuf::from).collect();
+		listen.tls.key = config.tls.key.into_iter().map(PathBuf::from).collect();
+		listen.tls.generate = config.tls.generate;
 
-		loop {
-			let slot = tokio::select! {
-				_ = &mut stop => break,
-				slot = queue.reserve() => match slot {
-					Ok(slot) => slot,
-					Err(_) => break,
-				},
-			};
-			let request = tokio::select! {
-				_ = &mut stop => break,
-				request = listener.accept() => request,
-			};
-			match request {
-				Some(request) => slot.send(request),
-				None => break,
-			}
-		}
-		// `Listener::close` releases the sockets before it returns; a drop only schedules that.
-		listener.close().await;
-		drop(closed);
+		// moq-tokio only checks these when `listen` binds, which would report them as `Bind`.
+		let quic: moq_tokio::quic::Config = config.quic.try_into()?;
+		quic.validate().map_err(|err| MoqError::Config {
+			reason: err.to_string(),
+		})?;
+
+		let origins = Origins {
+			publish: config.publish,
+			consume: config.consume,
+		};
+		Ok((Self { config: listen, quic }, origins))
 	}
 }
 
-impl ServerState {
-	/// Bind, and start the accept loop that `listening` stops.
-	async fn listen(
-		&mut self,
-		task: &Task<ServerState>,
-		listening: &std::sync::Mutex<Option<Listening>>,
-	) -> Result<String, MoqError> {
-		if self.requests.is_some() {
-			return Err(MoqError::Bind("already listening".into()));
-		}
-		let (bound, addr) = tokio::sync::oneshot::channel();
-		let (queue, requests) = tokio::sync::mpsc::channel(1);
-		let certificates = {
-			// `cancel` flags the task before it takes `listening`, so checking the flag under
-			// that lock means either `cancel` finds the loop or this finds the cancel. `init`
-			// binds the QUIC socket, so it goes after the check and straight to the loop.
-			let mut slot = listening.lock().unwrap();
-			if task.is_cancelled() {
-				return Err(MoqError::Cancelled);
-			}
-			let server = self
-				.config
-				.clone()
-				.init(Default::default())
-				.map_err(|err| MoqError::Bind(format!("{err}")))?;
-			let certificates = server.certificates();
-			let (stop, stopped) = tokio::sync::oneshot::channel();
-			let (closed, wait) = std::sync::mpsc::channel();
-			crate::ffi::spawn(
-				AcceptLoop {
-					server,
-					bound,
-					queue,
-					stop: stopped,
-					closed,
-				}
-				.run(),
-			);
-			*slot = Some(Listening { stop, closed: wait });
-			certificates
-		};
+/// A terminal call's answer: the accept loop's panic, or `Cancelled`.
+async fn cancelled<T>(driver: crate::ffi::Background) -> Result<T, MoqError> {
+	driver.finished().await?;
+	Err(MoqError::Cancelled)
+}
 
-		// Dropped only when the runtime is gone.
-		let addr = addr.await.map_err(|_| MoqError::Cancelled)??;
-		self.requests = Some(Requests {
-			queue: requests,
-			certificates,
-		});
-		Ok(addr)
-	}
-
-	async fn accept(&mut self) -> Result<Option<Arc<MoqRequest>>, MoqError> {
-		let requests = self
-			.requests
-			.as_mut()
-			.ok_or_else(|| MoqError::Bind("not listening; call listen() first".into()))?;
-		match requests.queue.recv().await {
-			Some(request) => Ok(Some(MoqRequest::new(
-				request,
-				self.publish.clone(),
-				self.consume.clone(),
-			)?)),
-			None => Ok(None),
-		}
+fn not_listening() -> MoqError {
+	MoqError::Bind {
+		reason: "not listening; call listen() first".into(),
 	}
 }
 
 /// A MoQ server that accepts incoming QUIC/WebTransport sessions.
-///
-/// Bind and TLS are captured at [`listen`](Self::listen); those setters fail
-/// afterwards. Origins are captured at each [`accept`](Self::accept). Every setter
-/// fails with [`MoqError::Busy`] while listen/accept is in flight and
-/// [`MoqError::Cancelled`] after [`cancel`](Self::cancel).
 #[derive(uniffi::Object)]
 pub struct MoqServer {
-	task: Task<ServerState>,
-	/// Outside `task`, so cancellation never waits for a parked accept.
-	listening: std::sync::Mutex<Option<Listening>>,
+	settings: Settings,
+	/// Never held across an await, so `cancel` closes the listener while an `accept` is parked.
+	phase: std::sync::Mutex<Phase>,
 }
 
 impl MoqServer {
-	fn configure<R>(&self, f: impl FnOnce(&mut ServerState) -> R) -> Result<R, MoqError> {
-		Ok(f(&mut *self.task.configure()?))
+	/// Bind, and start the accept loop, moving `phase` from `Idle` to `Starting`.
+	///
+	/// `init` binds the QUIC socket, so it runs under the lock that `cancel` takes to close it.
+	fn start(
+		&self,
+		phase: &mut Phase,
+		origins: Origins,
+	) -> Result<
+		(
+			tokio::sync::oneshot::Receiver<Result<String, MoqError>>,
+			crate::ffi::Background,
+		),
+		MoqError,
+	> {
+		let _guard = crate::ffi::enter();
+		let server = self
+			.settings
+			.config
+			.clone()
+			.init(self.settings.quic.clone())
+			.map_err(|err| MoqError::Bind {
+				reason: format!("{err}"),
+			})?;
+		let certificates = server.certificates();
+		let (bound, addr) = tokio::sync::oneshot::channel();
+		let (queue, requests) = tokio::sync::mpsc::channel(1);
+		let (stop, stopped) = tokio::sync::oneshot::channel();
+		let (closed, wait) = std::sync::mpsc::channel();
+		let driver = crate::ffi::spawn(serve(server, bound, queue, stopped, closed));
+		*phase = Phase::Starting(Listening {
+			driver: driver.clone(),
+			stop,
+			closed: wait,
+			queue: Arc::new(tokio::sync::Mutex::new(requests)),
+			certificates,
+			origins,
+		});
+		Ok((addr, driver))
 	}
 
-	fn configure_listen<R>(&self, f: impl FnOnce(&mut ServerState) -> R) -> Result<R, MoqError> {
-		let mut state = self.task.configure()?;
-		if state.requests.is_some() {
-			return Err(MoqError::Bind("already listening".into()));
-		}
-		Ok(f(&mut state))
-	}
-
-	/// Accept only these versions, for version-specific tests.
+	/// Whether an `accept` is waiting on the queue.
 	#[cfg(test)]
-	pub(crate) fn set_version(&self, version: Vec<moq_net::Version>) -> Result<(), MoqError> {
-		self.configure_listen(|state| state.config.version = version)
+	pub(crate) fn accepting(&self) -> bool {
+		match &*self.phase.lock().unwrap() {
+			Phase::Starting(listening) | Phase::Listening(listening) => listening.queue.try_lock().is_err(),
+			Phase::Idle(_) | Phase::Cancelled(_) => false,
+		}
 	}
 }
 
 #[uniffi::export]
 impl MoqServer {
-	/// Create a new MoQ server with default configuration.
+	/// Create a server from `config`, failing on any value it cannot use.
+	///
+	/// Nothing is bound until [`listen`](Self::listen).
 	#[uniffi::constructor]
-	pub fn new() -> Arc<Self> {
+	pub fn new(config: MoqServerConfig) -> Result<Arc<Self>, MoqError> {
 		let _guard = crate::ffi::runtime().enter();
-		Arc::new(Self {
-			task: Task::new(ServerState {
-				config: moq_tokio::listen::Config::default(),
-				publish: None,
-				consume: None,
-				requests: None,
-			}),
-			listening: Default::default(),
-		})
-	}
-
-	/// Set the address to bind, e.g. `127.0.0.1:4443`, `[::]:443`, or `localhost:0`.
-	///
-	/// Validated syntactically up-front. DNS hostnames are accepted and resolved
-	/// at `listen()` time. Captured at [`listen`](Self::listen); fails afterwards.
-	pub fn set_bind(&self, addr: String) -> Result<(), MoqError> {
-		let bind = addr
-			.parse()
-			.map_err(|_| MoqError::Bind(format!("invalid bind address: {addr}")))?;
-		self.configure_listen(|state| {
-			state.config.bind = Some(bind);
-		})
-	}
-
-	/// Load TLS certificate chains from PEM files on disk.
-	///
-	/// Captured at [`listen`](Self::listen); fails afterwards.
-	pub fn set_tls_cert(&self, paths: Vec<String>) -> Result<(), MoqError> {
-		self.configure_listen(|state| {
-			state.config.tls.cert = paths.into_iter().map(PathBuf::from).collect();
-		})
-	}
-
-	/// Load TLS private keys from PEM files on disk.
-	///
-	/// Captured at [`listen`](Self::listen); fails afterwards.
-	pub fn set_tls_key(&self, paths: Vec<String>) -> Result<(), MoqError> {
-		self.configure_listen(|state| {
-			state.config.tls.key = paths.into_iter().map(PathBuf::from).collect();
-		})
-	}
-
-	/// Generate self-signed TLS certificates for the given hostnames.
-	///
-	/// Clients must either pin the certificate fingerprint or disable verification.
-	/// Captured at [`listen`](Self::listen); fails afterwards.
-	pub fn set_tls_generate(&self, hostnames: Vec<String>) -> Result<(), MoqError> {
-		self.configure_listen(|state| {
-			state.config.tls.generate = hostnames;
-		})
-	}
-
-	/// Set the origin to publish broadcasts to incoming sessions.
-	///
-	/// Captured at each [`accept`](Self::accept).
-	pub fn set_publish(&self, origin: Option<Arc<MoqOriginProducer>>) -> Result<(), MoqError> {
-		self.configure(|state| {
-			state.publish = origin;
-		})
-	}
-
-	/// Set the origin to consume broadcasts from incoming sessions.
-	///
-	/// Captured at each [`accept`](Self::accept).
-	pub fn set_consume(&self, origin: Option<Arc<MoqOriginProducer>>) -> Result<(), MoqError> {
-		self.configure(|state| {
-			state.consume = origin;
-		})
+		let (settings, origins) = Settings::new(config)?;
+		Ok(Arc::new(Self {
+			settings,
+			phase: std::sync::Mutex::new(Phase::Idle(Idle::new(origins))),
+		}))
 	}
 
 	/// Bind the listening socket. Returns the bound local address as a string,
 	/// which is useful when binding to an ephemeral port (`:0`).
 	pub async fn listen(&self) -> Result<String, MoqError> {
-		self.task
-			.run(|mut state| async move { state.listen(&self.task, &self.listening).await })
-			.await
+		let started = {
+			let mut phase = self.phase.lock().unwrap();
+			match &mut *phase {
+				Phase::Idle(idle) => {
+					// A loop a dropped listen started may still hold the address.
+					idle.settle().check()?;
+					let origins = idle.origins.clone();
+					Ok(self.start(&mut phase, origins)?)
+				}
+				Phase::Starting(_) | Phase::Listening(_) => {
+					return Err(MoqError::Bind {
+						reason: "already listening".into(),
+					});
+				}
+				Phase::Cancelled(driver) => Err(driver.clone()),
+			}
+		};
+		let (addr, driver) = match started {
+			Ok(started) => started,
+			Err(driver) => return cancelled(driver).await,
+		};
+
+		// Only this call leaves `Idle`, so a `Starting` phase is this call's own loop.
+		let rollback = Rollback(&self.phase);
+		let result = crate::ffi::run(async {
+			// Dropped only when the runtime is gone.
+			addr.await.map_err(|_| MoqError::Cancelled)?
+		})
+		.await;
+		let after = {
+			let mut phase = self.phase.lock().unwrap();
+			match std::mem::replace(&mut *phase, Phase::Cancelled(Default::default())) {
+				Phase::Cancelled(driver) => {
+					*phase = Phase::Cancelled(driver.clone());
+					Some(driver)
+				}
+				Phase::Starting(listening) if result.is_ok() => {
+					*phase = Phase::Listening(listening);
+					None
+				}
+				// A failed start falls back to `Idle` when `rollback` drops.
+				other => {
+					*phase = other;
+					None
+				}
+			}
+		};
+		drop(rollback);
+		if let Some(driver) = after {
+			return cancelled(driver).await;
+		}
+		driver.check()?;
+		result
 	}
 
 	/// Accept the next incoming session. Returns `None` when the server has closed.
@@ -296,7 +417,48 @@ impl MoqServer {
 	/// `listen()` must be called first. Dropping the returned future aborts this
 	/// call alone and leaves the server listening.
 	pub async fn accept(&self) -> Result<Option<Arc<MoqRequest>>, MoqError> {
-		self.task.run(|mut state| async move { state.accept().await }).await
+		let listening = match &*self.phase.lock().unwrap() {
+			Phase::Idle(_) => return Err(not_listening()),
+			Phase::Starting(listening) | Phase::Listening(listening) => {
+				Ok((listening.driver.clone(), listening.queue.clone()))
+			}
+			Phase::Cancelled(driver) => Err(driver.clone()),
+		};
+		let (driver, queue) = match listening {
+			Ok(listening) => listening,
+			Err(driver) => return cancelled(driver).await,
+		};
+		// A cancel closes the loop, which ends the queue and wakes this.
+		let ended = driver.clone();
+		let request = driver
+			.watch(async move {
+				let mut queue = tokio::select! {
+					// A request buffered before the loop ended still goes to whoever takes the queue.
+					biased;
+					queue = queue.lock() => queue,
+					// Another accept holds the queue, and a foreign-cancelled one keeps it until freed.
+					result = ended.finished() => return result.map(|()| None),
+				};
+				Ok::<_, MoqError>(queue.recv().await)
+			})
+			.await;
+		// Read after the wait, so a parked accept holds no origin past a cancel.
+		let origins = match &*self.phase.lock().unwrap() {
+			Phase::Cancelled(driver) => Err(driver.clone()),
+			Phase::Idle(idle) => Ok(idle.origins.clone()),
+			Phase::Starting(listening) | Phase::Listening(listening) => Ok(listening.origins.clone()),
+		};
+		let origins = match origins {
+			Ok(origins) => origins,
+			Err(driver) => return cancelled(driver).await,
+		};
+		match request? {
+			Some(request) => Ok(Some(MoqRequest::new(request, origins.publish, origins.consume))),
+			None => {
+				driver.finished().await?;
+				Ok(None)
+			}
+		}
 	}
 
 	/// SHA-256 fingerprints of the configured TLS certificates, hex-encoded.
@@ -305,12 +467,17 @@ impl MoqServer {
 	/// WebTransport's `serverCertificateHashes`. Returns an error if called
 	/// before `listen()`.
 	pub fn cert_fingerprints(&self) -> Result<Vec<String>, MoqError> {
-		let state = self.task.configure()?;
-		let requests = state
-			.requests
-			.as_ref()
-			.ok_or_else(|| MoqError::Bind("not listening; call listen() first".into()))?;
-		Ok(requests.certificates.fingerprints())
+		match &*self.phase.lock().unwrap() {
+			Phase::Idle(_) => Err(not_listening()),
+			Phase::Starting(listening) | Phase::Listening(listening) => {
+				listening.driver.check()?;
+				Ok(listening.certificates.fingerprints())
+			}
+			Phase::Cancelled(driver) => {
+				driver.check()?;
+				Err(MoqError::Cancelled)
+			}
+		}
 	}
 
 	/// Cancel any in-flight `listen()` or `accept()` call.
@@ -319,17 +486,19 @@ impl MoqServer {
 	/// not when the handle is, so the address can be bound again immediately.
 	/// `cert_fingerprints()` returns `Cancelled` afterwards.
 	pub fn cancel(&self) {
-		self.task.cancel();
-		// Hold the lock until close finishes so concurrent callers wait for the same release.
-		let mut listening = self.listening.lock().unwrap();
-		if let Some(listening) = listening.take() {
-			listening.close();
-		}
+		// Closed under the lock, so a concurrent `cancel` returns only once the socket is released.
+		let mut phase = self.phase.lock().unwrap();
+		let driver = match std::mem::replace(&mut *phase, Phase::Cancelled(Default::default())) {
+			Phase::Idle(mut idle) => idle.settle(),
+			Phase::Starting(listening) | Phase::Listening(listening) => listening.close(),
+			Phase::Cancelled(driver) => driver,
+		};
+		*phase = Phase::Cancelled(driver);
 	}
 }
 
 struct RequestState {
-	request: Option<moq_tokio::server::Request>,
+	request: OneShot<moq_tokio::server::Request>,
 	publish: Option<Arc<MoqOriginProducer>>,
 	consume: Option<Arc<MoqOriginProducer>>,
 }
@@ -337,56 +506,61 @@ struct RequestState {
 /// The network transport carrying an incoming session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, uniffi::Enum)]
 pub enum MoqTransport {
-	/// QUIC, either directly or through WebTransport over HTTP/3.
+	/// Raw QUIC, negotiating a MoQ ALPN directly.
 	Quic,
-	/// An Iroh QUIC connection.
-	Iroh,
 	/// A WebSocket connection using qmux framing.
 	WebSocket,
 	/// A plaintext TCP connection using qmux framing.
 	Tcp,
 	/// A Unix domain socket using qmux framing.
 	Unix,
+	/// WebTransport over HTTP/3 on QUIC.
+	WebTransport,
+	/// A transport this version of the bindings cannot name yet.
+	Unknown,
+	/// A TCP connection using qmux framing inside TLS, a `tls://` stream link.
+	Tls,
 }
 
-impl TryFrom<moq_tokio::server::Transport> for MoqTransport {
-	type Error = MoqError;
-
-	fn try_from(value: moq_tokio::server::Transport) -> Result<Self, Self::Error> {
-		Ok(match value {
-			moq_tokio::server::Transport::Quic => Self::Quic,
-			moq_tokio::server::Transport::Iroh => Self::Iroh,
-			moq_tokio::server::Transport::WebSocket => Self::WebSocket,
-			moq_tokio::server::Transport::Tcp => Self::Tcp,
-			moq_tokio::server::Transport::Unix => Self::Unix,
-			_ => return Err(MoqError::Unsupported),
-		})
+impl From<moq_tokio::Transport> for MoqTransport {
+	fn from(value: moq_tokio::Transport) -> Self {
+		match value {
+			moq_tokio::Transport::Quic => Self::Quic,
+			moq_tokio::Transport::WebSocket => Self::WebSocket,
+			moq_tokio::Transport::Tcp => Self::Tcp,
+			moq_tokio::Transport::Tls => Self::Tls,
+			moq_tokio::Transport::Unix => Self::Unix,
+			moq_tokio::Transport::WebTransport => Self::WebTransport,
+			_ => Self::Unknown,
+		}
 	}
 }
 
 #[cfg(test)]
 mod transport_tests {
 	use super::MoqTransport;
-	use moq_tokio::server::Transport;
+	use moq_tokio::Transport;
 
 	#[test]
-	fn converts_supported_transports() {
-		assert_eq!(MoqTransport::try_from(Transport::Quic).unwrap(), MoqTransport::Quic);
-		assert_eq!(MoqTransport::try_from(Transport::Iroh).unwrap(), MoqTransport::Iroh);
-		assert_eq!(
-			MoqTransport::try_from(Transport::WebSocket).unwrap(),
-			MoqTransport::WebSocket
-		);
-		assert_eq!(MoqTransport::try_from(Transport::Tcp).unwrap(), MoqTransport::Tcp);
-		assert_eq!(MoqTransport::try_from(Transport::Unix).unwrap(), MoqTransport::Unix);
+	fn names_each_transport_it_knows() {
+		for (transport, want) in [
+			(Transport::Quic, MoqTransport::Quic),
+			(Transport::WebSocket, MoqTransport::WebSocket),
+			(Transport::Tcp, MoqTransport::Tcp),
+			(Transport::Tls, MoqTransport::Tls),
+			(Transport::Unix, MoqTransport::Unix),
+			(Transport::WebTransport, MoqTransport::WebTransport),
+		] {
+			assert_eq!(MoqTransport::from(transport), want);
+		}
 	}
 }
 
 /// An incoming MoQ session that can be accepted or rejected.
 ///
-/// Origin overrides are captured at [`accept`](Self::accept). Setters fail with
-/// [`MoqError::Busy`] while accept/reject is in flight, [`MoqError::AlreadyResponded`]
-/// after a response, and [`MoqError::Cancelled`] after [`cancel`](Self::cancel).
+/// Origin arguments are captured when [`accept`](Self::accept) starts. A second
+/// response fails with [`MoqError::AlreadyResponded`], or with the first one's error if it
+/// failed, and calls after [`cancel`](Self::cancel) fail with [`MoqError::Cancelled`].
 #[derive(uniffi::Object)]
 pub struct MoqRequest {
 	task: Task<RequestState>,
@@ -394,6 +568,7 @@ pub struct MoqRequest {
 	url: Option<String>,
 	path: String,
 	query: Option<String>,
+	peer_implementation: Option<String>,
 }
 
 impl MoqRequest {
@@ -401,14 +576,15 @@ impl MoqRequest {
 		request: moq_tokio::server::Request,
 		publish: Option<Arc<MoqOriginProducer>>,
 		consume: Option<Arc<MoqOriginProducer>>,
-	) -> Result<Arc<Self>, MoqError> {
-		let transport = request.transport().try_into()?;
+	) -> Arc<Self> {
+		let transport = request.transport().into();
 		let url = request.url().map(|u| u.to_string());
 		let path = request.path().to_string();
 		let query = request.query().map(str::to_string);
-		Ok(Arc::new(Self {
+		let peer_implementation = request.peer_implementation().map(str::to_string);
+		Arc::new(Self {
 			task: Task::new(RequestState {
-				request: Some(request),
+				request: OneShot::new(request),
 				publish,
 				consume,
 			}),
@@ -416,16 +592,19 @@ impl MoqRequest {
 			url,
 			path,
 			query,
-		}))
+			peer_implementation,
+		})
 	}
 
-	fn configure_origin(&self, f: impl FnOnce(&mut RequestState)) -> Result<(), MoqError> {
-		let mut state = self.task.configure()?;
-		if state.request.is_none() {
-			return Err(MoqError::AlreadyResponded);
-		}
-		f(&mut state);
-		Ok(())
+	/// Answer the request by closing its session with `error`.
+	async fn refuse(&self, error: moq_net::SessionError) -> Result<(), MoqError> {
+		self.task
+			.run(move |state| async move {
+				let (request, answering) = state.request.take()?;
+				request.reject(error);
+				answering.settle(Ok(()))
+			})
+			.await
 	}
 }
 
@@ -434,7 +613,7 @@ impl MoqRequest {
 	/// Hold the request lock until `held` finishes.
 	///
 	/// `accept`/`reject` use the same `Task::run` path; a live handshake can
-	/// finish before a waiter samples `Busy`.
+	/// finish before a queued accept samples the locked state.
 	pub(crate) async fn hold_lock<F, Fut>(&self, held: F) -> Result<(), MoqError>
 	where
 		F: FnOnce() -> Fut + Send + 'static,
@@ -467,70 +646,71 @@ impl MoqRequest {
 		self.query.clone()
 	}
 
+	/// The implementation the client advertised in its SETUP, such as
+	/// `moq-py/0.6.0 moq-ffi/0.4.12 moq-net-rs/0.3.10`, or null when it advertised none.
+	///
+	/// Peer-controlled: use it for logs and rollout counts, never to authorize.
+	pub fn peer_implementation(&self) -> Option<String> {
+		self.peer_implementation.clone()
+	}
+
 	/// The network transport carrying this session.
 	pub fn transport(&self) -> MoqTransport {
 		self.transport
 	}
 
-	/// Override the publish origin for this session. Falls back to the server's
-	/// configured publish origin if unset. Captured at [`accept`](Self::accept).
-	pub fn set_publish(&self, origin: Option<Arc<MoqOriginProducer>>) -> Result<(), MoqError> {
-		self.configure_origin(|state| {
-			state.publish = origin;
-		})
-	}
-
-	/// Override the consume origin for this session. Falls back to the server's
-	/// configured consume origin if unset. Captured at [`accept`](Self::accept).
-	pub fn set_consume(&self, origin: Option<Arc<MoqOriginProducer>>) -> Result<(), MoqError> {
-		self.configure_origin(|state| {
-			state.consume = origin;
-		})
-	}
-
 	/// Complete the MoQ handshake and return the established session.
 	///
-	/// Returns `AlreadyResponded` if `accept()` or `reject()` has already been called.
-	pub async fn accept(&self) -> Result<Arc<MoqSession>, MoqError> {
+	/// A null origin inherits the server's configured origin; a supplied origin replaces it.
+	/// Pass a fresh origin for isolation, or the same fresh origin on both sides to share it.
+	/// Returns `AlreadyResponded` after a response, the response's error if it failed, and
+	/// `Cancelled` after cancellation.
+	#[uniffi::method(default(publish = None, consume = None))]
+	pub async fn accept(
+		&self,
+		publish: Option<Arc<MoqOriginProducer>>,
+		consume: Option<Arc<MoqOriginProducer>>,
+	) -> Result<Arc<MoqSession>, MoqError> {
+		// Foreign runtime threads can have a 512 KiB stack. Keep the transport
+		// handshake out of the nested Task::run futures polled on that stack.
 		self.task
-			.run(|mut state| async move {
-				let request = state.request.take().ok_or(MoqError::AlreadyResponded)?;
-				// Materialize both origin sides so the session can publish/subscribe and the
-				// FFI can hand back a publisher/consumer.
-				let (publish, subscribe) = crate::origin::resolve_pair(state.publish.as_ref(), state.consume.as_ref());
-				let session = request
-					.with_publisher(&publish)
-					.with_subscriber(subscribe.clone())
-					.ok()
-					.await
-					.map_err(|err| MoqError::Connect(format!("{err}")))?;
-				Ok(Arc::new(MoqSession::accepted(session, publish, subscribe)))
+			.run(move |state| {
+				Box::pin(async move {
+					let (request, answering) = state.request.take()?;
+					// Materialize both origin sides so the session can publish/subscribe and the
+					// FFI can hand back a publisher/consumer.
+					let (publish, subscribe) = crate::origin::resolve_pair(
+						publish.as_ref().or(state.publish.as_ref()),
+						consume.as_ref().or(state.consume.as_ref()),
+					);
+					let session = request
+						.with_publisher(&publish.inner)
+						.with_subscriber(subscribe.inner.clone())
+						.ok()
+						.await
+						.map_err(|err| MoqError::Connect {
+							reason: format!("{err}"),
+						});
+					answering.settle(session.map(|session| Arc::new(MoqSession::accepted(session, publish, subscribe))))
+				})
 			})
 			.await
 	}
 
-	/// Reject the established MoQ session with an application error code.
+	/// Reject the session with an application error code, sent verbatim in the app range.
 	///
-	/// Codes 401 and 403 map to the protocol's unauthorized error; every other
-	/// code is sent as an application error.
-	///
-	/// Returns `AlreadyResponded` if `accept()` or `reject()` has already been called.
+	/// Returns `AlreadyResponded` if the request was already answered, or that answer's error
+	/// if it failed.
 	pub async fn reject(&self, code: u16) -> Result<(), MoqError> {
-		self.task
-			.run(move |mut state| async move {
-				let request = state.request.take().ok_or(MoqError::AlreadyResponded)?;
-				let reject = match code {
-					401 => moq_tokio::server::Reject::Unauthorized,
-					403 => moq_tokio::server::Reject::Forbidden,
-					code => moq_tokio::server::Reject::App(code),
-				};
-				request
-					.reject(reject)
-					.await
-					.map_err(|err| MoqError::Reject(format!("{err}")))?;
-				Ok(())
-			})
-			.await
+		self.refuse(moq_net::SessionError::App(code)).await
+	}
+
+	/// Reject the session as unauthorized: its credentials don't grant what it asked for.
+	///
+	/// Returns `AlreadyResponded` if the request was already answered, or that answer's error
+	/// if it failed.
+	pub async fn reject_unauthorized(&self) -> Result<(), MoqError> {
+		self.refuse(moq_net::SessionError::Unauthorized).await
 	}
 
 	/// Cancel any in-flight `accept()` or `reject()` call.
@@ -539,5 +719,63 @@ impl MoqRequest {
 	/// rejects the session.
 	pub fn cancel(&self) {
 		self.task.cancel();
+	}
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+	use super::*;
+
+	/// A server can complete a real handshake on an Apple-sized foreign thread.
+	#[test]
+	fn accept_on_a_foreign_thread() {
+		std::thread::Builder::new()
+			.name("foreign-session".into())
+			.stack_size(512 * 1024)
+			.spawn(|| {
+				let server = MoqServer::new(MoqServerConfig {
+					bind: Some("127.0.0.1:0".into()),
+					versions: vec!["moq-lite-07".into()],
+					tls: MoqServerTls {
+						generate: vec!["localhost".into()],
+						..Default::default()
+					},
+					..Default::default()
+				})
+				.unwrap();
+				let addr = pollster::block_on(server.listen()).unwrap();
+				let client = crate::session::MoqClient::new(crate::session::MoqClientConfig {
+					bind: Some("127.0.0.1:0".into()),
+					versions: vec!["moq-lite-07".into()],
+					tls: crate::session::MoqClientTls {
+						insecure: true,
+						..Default::default()
+					},
+					..Default::default()
+				})
+				.unwrap();
+				let connect =
+					crate::ffi::runtime().spawn(async move { client.connect(format!("https://{addr}")).await });
+				let request = pollster::block_on(server.accept()).unwrap().unwrap();
+				let peer = pollster::block_on(request.accept(None, None)).unwrap();
+				let session = pollster::block_on(connect).unwrap().unwrap();
+				let everything = crate::auth::MoqGrant {
+					publish: vec!["".into()],
+					subscribe: vec!["".into()],
+					expires: None,
+				};
+				for grants in [peer.grants(), session.grants()] {
+					let mut grant = grants.grant();
+					while grant.as_ref() != Some(&everything) {
+						grant = pollster::block_on(grants.changed()).unwrap();
+					}
+				}
+				peer.cancel(0);
+				session.cancel(0);
+				server.cancel();
+			})
+			.unwrap()
+			.join()
+			.unwrap();
 	}
 }

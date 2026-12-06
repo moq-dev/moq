@@ -7,31 +7,54 @@
 //! Each submodule implements one format. The wire-level ones implement
 //! the [`Container`] trait, so [`Producer<C>`] and [`Consumer<C>`] can
 //! be generic over the choice. The catalog announces a container per
-//! track; [`catalog::hang::Container`](crate::catalog::hang::Container)
+//! track; [`catalog::hang::Wire`](crate::catalog::hang::Wire)
 //! dispatches the right implementation at runtime.
-
-use std::task::Poll;
 
 use bytes::Bytes;
 
 mod consumer;
+mod declared;
+pub use declared::ReorderError;
+mod decode;
 mod group;
+mod input;
+mod join;
 mod producer;
 mod source;
 #[cfg(test)]
 pub(crate) mod test_util;
+mod text;
+mod ttml;
+mod writer;
 
+pub mod cts;
 pub mod flv;
 pub mod fmp4;
 pub mod legacy;
 pub mod loc;
 pub mod mkv;
+pub mod mp4;
+pub mod raw;
 pub mod ts;
 
-pub use consumer::Consumer;
+pub use consumer::{Consumer, DELAY_MAX, Delay, Playout};
 pub use group::GroupConsumer;
-pub use producer::Producer;
-pub(crate) use source::ExportSource;
+pub(crate) use input::Input;
+pub use join::Join;
+pub use producer::{Finished, Guard, Producer};
+pub(crate) use source::{ExportSource, Resume};
+pub use writer::Writer;
+
+// Every use of a producer's catalog rendition goes through `&mut self`, so a `!Sync` rendition
+// would cost these their `Sync` for nothing.
+const _: () = {
+	const fn assert_sync<T: Sync>() {}
+	assert_sync::<Producer<crate::catalog::hang::Wire, hang::catalog::VideoConfig>>();
+	assert_sync::<fmp4::Import>();
+	assert_sync::<mkv::Import>();
+	assert_sync::<flv::Import>();
+	assert_sync::<ts::Import>();
+};
 
 /// The media role that determines how a container represents frame durations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,12 +67,51 @@ pub enum Kind {
 	Data,
 }
 
+/// One item of a [`Consumer`] read, in delivery order.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum Read {
+	/// A media frame from `group`.
+	#[non_exhaustive]
+	Frame {
+		/// The group's sequence number. Only equality means anything: numbers may skip.
+		group: u64,
+		/// The media frame delivered by the group.
+		frame: Frame,
+	},
+	/// Media after an item already read will never reach this reader: a group was skipped,
+	/// evicted, or never arrived. A decoder resumes from here without the references or
+	/// state that media built. Joining mid-track is not a gap: nothing was read before it.
+	///
+	/// The span is an upper bound, and `timestamp` is in the scale of the item that follows.
+	#[non_exhaustive]
+	Gap {
+		/// The furthest presentation point already read. Without a per-frame duration this
+		/// is the last frame's timestamp, one frame early.
+		timestamp: moq_net::Timestamp,
+		/// How long until the next item resumes, so it also covers any declared pause.
+		duration: std::time::Duration,
+	},
+	/// The publisher declared that its media stops at `end`: it paused, switched source, or
+	/// finished. Frames that follow from the same `group` are the stopped encoder's final
+	/// packets (an audio codec's drain), whose output at or past `end` is padding. The next
+	/// group starts fresh.
+	#[non_exhaustive]
+	End {
+		/// The group's sequence number. Only equality means anything: numbers may skip.
+		group: u64,
+		/// Where the media stops, at the scale the marker was encoded with.
+		end: moq_net::Timestamp,
+	},
+}
+
 /// A decoded media frame: timestamp, payload bytes, keyframe flag.
 ///
 /// `payload` is the raw codec bitstream that gets handed to the decoder.
 /// The exact shape depends on the codec (Annex B for H.264/H.265, OBU for
-/// AV1, and so on).
+/// AV1, and so on). Build one with [`Frame::new`] and its `with_*` setters.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Frame {
 	/// Presentation timestamp.
 	///
@@ -61,14 +123,26 @@ pub struct Frame {
 	/// order. B-frames may have non-monotonic presentation timestamps.
 	pub timestamp: moq_net::Timestamp,
 
+	/// Decode timestamp, when it differs from [`timestamp`](Self::timestamp), or `None` when the
+	/// frame decodes at its presentation time.
+	///
+	/// A [decode-order](Container::decode_order) container writes each frame to the transport at
+	/// its decode time and groups by it: `raw`, which therefore refuses a reordered frame, and
+	/// `cts`, which this build still only reads (a decoded `cts` frame reports it). Other
+	/// containers ignore it: they carry the presentation time in the payload and stamp the
+	/// transport with the newest one so far in the group, since a group's timestamps never
+	/// decrease.
+	pub decode: Option<moq_net::Timestamp>,
+
 	/// Sample duration in the frame's own scale, when the container reports it.
 	///
 	/// CMAF carries a per-sample duration (trun sample-duration). Legacy and LOC
-	/// can fill it from a duration marker when reading a fetched group. Streaming
+	/// can fill it from a duration marker that has already landed when a
+	/// [`GroupConsumer`] reads the frame, as in a fetched group. Streaming
 	/// muxers receive the later endpoint separately, so media stays immediately available.
 	/// The [`Consumer`] adds it to `timestamp` to learn how far a group has
 	/// presented, so it can advance to a newer group as soon as the gap is
-	/// covered instead of waiting out the max age budget.
+	/// covered instead of waiting out the max delay budget.
 	pub duration: Option<moq_net::Timestamp>,
 
 	/// Encoded codec payload.
@@ -87,12 +161,89 @@ pub struct Frame {
 	pub keyframe: bool,
 }
 
+impl Frame {
+	/// A frame presented and decoded at `timestamp`, with no known duration, that opens no group.
+	pub fn new(timestamp: moq_net::Timestamp, payload: impl Into<Bytes>) -> Self {
+		Self {
+			timestamp,
+			decode: None,
+			duration: None,
+			payload: payload.into(),
+			keyframe: false,
+		}
+	}
+
+	/// Set whether this frame opens a group, or is a video keyframe.
+	pub fn with_keyframe(mut self, keyframe: bool) -> Self {
+		self.keyframe = keyframe;
+		self
+	}
+
+	/// Set the decode timestamp, when it differs from the presentation one.
+	pub fn with_decode(mut self, decode: impl Into<Option<moq_net::Timestamp>>) -> Self {
+		self.decode = decode.into();
+		self
+	}
+
+	/// Set the sample duration, in the frame's own scale.
+	pub fn with_duration(mut self, duration: impl Into<Option<moq_net::Timestamp>>) -> Self {
+		self.duration = duration.into();
+		self
+	}
+}
+
+/// A media timestamp's time since its track's zero, or `None` when [unscaled](moq_net::Timestamp::unscaled).
+///
+/// A [`Consumer`] refuses an unscaled frame as it decodes, so every frame an export reads has a
+/// time; where nothing can return the error, skipping one only has to never panic.
+pub(crate) fn time(timestamp: moq_net::Timestamp) -> Option<std::time::Duration> {
+	std::time::Duration::try_from(timestamp).ok()
+}
+
+/// `timestamp` in microseconds for a message, or its debug form when unscaled.
+fn micros(timestamp: moq_net::Timestamp) -> String {
+	match timestamp.as_micros() {
+		Ok(micros) => format!("{micros} µs"),
+		Err(_) => format!("{timestamp:?}"),
+	}
+}
+
+/// The later of two timestamps, `a` when they don't compare: [`moq_net::Timestamp`] has no
+/// [`Ord`], since an unscaled one orders against no scaled one.
+pub(crate) fn later(a: moq_net::Timestamp, b: moq_net::Timestamp) -> moq_net::Timestamp {
+	if b > a { b } else { a }
+}
+
+/// The earlier of two timestamps, `a` when they don't compare; see [`later`].
+pub(crate) fn earlier(a: moq_net::Timestamp, b: moq_net::Timestamp) -> moq_net::Timestamp {
+	if b < a { b } else { a }
+}
+
+/// The decode time `delay` before `presentation`, in its scale, or the timeline's zero for a
+/// picture that decodes before it, so decode times stay in order and never pass a presentation time.
+pub(crate) fn decode_time(
+	presentation: moq_net::Timestamp,
+	delay: moq_net::Timestamp,
+) -> Result<moq_net::Timestamp, moq_net::Error> {
+	let scale = presentation
+		.scale()
+		.ok_or(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
+	let delay = delay
+		.convert(scale)
+		.map_err(|_| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
+	moq_net::Timestamp::new(presentation.value().saturating_sub(delay.value()), scale)
+		.map_err(|_| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))
+}
+
 /// Stamp `frame` with the duration that ends at `bound`, unless it already has one.
 pub(crate) fn close_duration(frame: &mut Frame, bound: moq_net::Timestamp) {
 	if frame.duration.is_some() {
 		return;
 	}
-	let Some(delta) = bound.as_micros().checked_sub(frame.timestamp.as_micros()) else {
+	let (Ok(bound), Ok(timestamp)) = (bound.as_micros(), frame.timestamp.as_micros()) else {
+		return;
+	};
+	let Some(delta) = bound.checked_sub(timestamp) else {
 		return;
 	};
 	if delta == 0 {
@@ -109,22 +260,31 @@ pub(crate) fn close_duration(frame: &mut Frame, bound: moq_net::Timestamp) {
 /// A non-keyframe frame arrived with no open group.
 ///
 /// A track must open with a keyframe (and so must the frame after
-/// [`cut`](Producer::cut) / [`seek`](Producer::seek)).
+/// [`cut`](Producer::cut)).
 /// [`Producer::write`] returns this so a caller joining mid-stream can skip
 /// frames until the first keyframe instead of treating it as fatal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("missing keyframe: a group must open on a keyframe")]
 pub struct MissingKeyframe;
 
-/// An explicit endpoint precedes the last frame of an ordered video group.
+/// An explicit endpoint precedes a frame of the group it ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("video group endpoint precedes its last frame")]
+#[error("group endpoint precedes a frame of its own")]
 pub struct InvalidEnd;
 
-/// A frame's timestamp sits below the live edge earlier groups reached.
+/// A group starts before the previous group did: the source restarted, which is a new broadcast.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("frame timestamp is below the live edge")]
-pub struct TimestampRewind;
+#[error(
+	"frame timestamp {} is below the previous group's start {}",
+	micros(*.timestamp),
+	micros(*.floor)
+)]
+pub struct TimestampRewind {
+	/// The refused frame's timestamp.
+	pub timestamp: moq_net::Timestamp,
+	/// The lowest allowed timestamp: the previous group's start.
+	pub floor: moq_net::Timestamp,
+}
 
 /// Encode and decode media frames over a moq-lite group.
 ///
@@ -144,23 +304,20 @@ pub trait Container {
 		+ From<InvalidEnd>
 		+ From<TimestampRewind>;
 
-	/// Encode one or more frames into a single moq-lite frame appended to `group`.
-	fn write(&self, group: &mut moq_net::group::Producer, frames: &[Frame]) -> Result<(), Self::Error>;
+	/// Encode one or more frames into moq-lite frames written to `group`, whose first frame
+	/// creates it on the track.
+	fn write(&self, group: &mut Writer<'_>, frames: &[Frame]) -> Result<(), Self::Error>;
 
-	/// Poll the next moq-lite frame from `group` and decode it into media
-	/// frames. A single call may produce multiple media frames (e.g. all samples
-	/// in a CMAF fragment).
+	/// Decode one moq-lite frame read from a group into media frames.
 	///
-	/// Only `Ok(None)` signals the end of the group. `Ok(Some(batch))` may carry
-	/// an empty `batch`: a wire frame was consumed but decoded to no media frames
-	/// (e.g. a CMAF fragment with zero samples). That is not end-of-group; poll
-	/// again for the next batch. Callers accumulating frames must not treat an
-	/// empty batch as completion.
-	fn poll_read(
-		&self,
-		group: &mut moq_net::group::Consumer,
-		waiter: &kio::Waiter,
-	) -> Poll<Result<Option<Vec<Frame>>, Self::Error>>;
+	/// A single moq-lite frame may carry several media frames (e.g. all samples in a
+	/// CMAF fragment), or none (a CMAF fragment with zero samples), which is not the
+	/// end of the group.
+	///
+	/// On a data track an empty batch is the discontinuity marker, so a data
+	/// container returns one only for an object with no bytes, and refuses any
+	/// other object that decodes to no frames.
+	fn decode(&self, frame: moq_net::frame::Frame) -> Result<Vec<Frame>, Self::Error>;
 
 	/// Return the endpoint timestamp when `frame` carries empty-payload metadata.
 	///
@@ -176,26 +333,35 @@ pub trait Container {
 		Kind::Data
 	}
 
-	/// Write any format-specific endpoint before the producer closes the group.
-	fn finish_group(
-		&self,
-		_group: &mut moq_net::group::Producer,
-		_end: Option<moq_net::Timestamp>,
-	) -> Result<(), Self::Error> {
+	/// Whether the transport carries each frame's [`decode`](Frame::decode) time, so a
+	/// [`Producer`] groups frames by it. Otherwise the producer ignores decode times and the
+	/// payload carries each frame's presentation time.
+	fn decode_order(&self) -> bool {
+		false
+	}
+
+	/// Refuse a format this build can read but not write, before a producer is built for it.
+	///
+	/// A catalog checks this before advertising a rendition, so a consumer never sees one whose
+	/// first write would fail.
+	fn writable(&self) -> Result<(), Self::Error> {
 		Ok(())
 	}
 
-	/// Async wrapper around [`Self::poll_read`]. Carries the same contract: only
-	/// `Ok(None)` ends the group, and `Ok(Some(batch))` may hand back an empty
-	/// `batch` (poll again for more), so a caller loop must key completion off
-	/// `None`, not an empty batch.
-	fn read(
+	/// Refuse a frame this format has no encoding for, by default any frame of an unwritable format.
+	///
+	/// A [`Producer`] checks each frame on entry, before it cuts a group or buffers anything, so a
+	/// refused frame leaves the open group and the buffered frames as they were.
+	fn check(&self, _frame: &Frame) -> Result<(), Self::Error> {
+		self.writable()
+	}
+
+	/// Write any format-specific endpoint before the producer closes the group.
+	fn finish_group(
 		&self,
-		group: &mut moq_net::group::Consumer,
-	) -> impl std::future::Future<Output = Result<Option<Vec<Frame>>, Self::Error>>
-	where
-		Self: Sync,
-	{
-		async { kio::wait(|waiter| self.poll_read(group, waiter)).await }
+		_group: &mut crate::container::Writer<'_>,
+		_end: Option<moq_net::Timestamp>,
+	) -> Result<(), Self::Error> {
+		Ok(())
 	}
 }

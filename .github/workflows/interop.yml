@@ -1,129 +1,182 @@
 name: Interop
 
 # Cross-language interop test built from THIS checkout (not the published
-# packages, unlike the moq-dev/smoke repo). Stands up a relay and runs the
+# packages, unlike smoke.yml). Stands up a relay and runs the
 # publish x subscribe matrix across rust / python / go / browser / native-js / c,
-# then browser-to-browser media QA and the TS/IRD compliance harness over the
-# exporter's output.
+# on moq-lite and then on each even moq-transport draft, then browser-to-browser
+# media QA. TS validation has its own workflow.
 on:
   # Manual on-demand runs.
   workflow_dispatch:
   # Nightly: catch an interop regression in the current tree before a user does.
   schedule:
     - cron: "0 8 * * *"
-  # release-gate.yml, on PRs that touch the harness.
-  workflow_call:
 
+# Keyed by event too, so a manual run on main cannot cancel the scheduled one that
+# publishes the night's report.
 concurrency:
-  group: interop-${{ github.ref }}
+  group: interop-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
-  id-token: write
   contents: read
 
 jobs:
   interop:
     name: Interop
     runs-on: ubuntu-latest
+    # Hosted `main` jobs write the Rust cache; see .github/actions/rust-cache.
+    environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
     # The matrix runs in real time (ffmpeg -re pacing + per-subscriber timeouts);
     # this is a safety net against a hung relay/client plus a cold first build.
-    timeout-minutes: 60
+    # A full run takes 40 to 60 minutes, so 60 cancelled a run that never hung.
+    timeout-minutes: 90
+    outputs:
+      report: ${{ steps.report.outcome }}
 
     steps:
-      - name: Free disk space
-        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # main
-        with:
-          tool-cache: false
-
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The Rust cache writes on main, and mbx seeds a new Cargo.lock's
+          # predictions from history (see .github/actions/rust-cache).
+          fetch-depth: 0
+          filter: blob:none
 
-      - uses: DeterminateSystems/nix-installer-action@1d87d45818068401a10cf16bdc5f00b24994a83f # main
-        with:
-          determinate: false
-          # Trust the flake's cachix substituter. `nixConfig` in flake.nix is
-          # untrusted by default, so nix logs "ignoring untrusted flake
-          # configuration setting 'extra-substituters'" and rebuilds from
-          # source anything missing from the public nixpkgs cache. That was
-          # costing 678s per job for uniffi-bindgen-go alone, in every job that
-          # enters the dev shell.
-          extra-conf: |
-            extra-substituters = https://kixelated.cachix.org
-            extra-trusted-public-keys = kixelated.cachix.org-1:CmFcV0lyM6KuVM2m9mih0q4SrAa0XyCsiM7GHrz3KKk=
+      - uses: ./.github/actions/nix
 
-      # Reuse ~/.cargo + ./target across nightly runs so only changed crates
-      # recompile (the relay, cli, moq-ffi, and libmoq all build from source).
+      # The relay, cli, moq-ffi, and libmoq all build from source.
       - name: Rust cache
-        uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+        id: rust-cache
+        uses: ./.github/actions/rust-cache
         with:
-          # A pull request's entry is scoped to its own branch, where no later
-          # run reads it, while it spends the budget the shared store needs.
-          save-if: ${{ github.event_name != 'pull_request' }}
+          access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
 
-      # Playwright's Chromium isn't in the nix devShell. Install it plus its apt
-      # runtime libs (`--with-deps` needs the host package manager) so the
-      # browser client can launch headless Chromium. interop.sh's own
-      # `playwright install` then no-ops.
-      - name: Playwright Chromium
-        run: nix develop --command bash -c "bun install --frozen-lockfile && bunx playwright install --with-deps chromium"
+      - name: Workspace dependencies
+        id: setup
+        run: nix develop --command just js install frozen
         shell: bash -leo pipefail {0}
 
+      # Each suite reports independently after setup, while a failed step still fails the job.
+      - name: JavaScript peers
+        id: js-peers
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: nix develop --command just test js-peers
+        shell: bash -leo pipefail {0}
+        env:
+          # Fail rather than skip the io_uring arm if the runner's kernel lacks it.
+          CI_STRICT: 1
+
+      - name: Stream credit in browsers
+        id: stream-credit
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: nix develop --command just test stream-credit
+        shell: bash -leo pipefail {0}
+        env:
+          # A debug relay takes about 1.4 of the runner's 4 vCPUs here, which starves the
+          # high tier past its 500 ms budget; release takes about half a core.
+          STREAM_CREDIT_PROFILE: release
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+          HARNESS_RESULTS: ${{ runner.temp }}/moq-test-runs/results.jsonl
+
       - name: Harness regressions
+        id: harness
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: nix develop --command just test harness
         shell: bash -leo pipefail {0}
 
       - name: Subscription termination interop
+        id: bare-fin
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: nix develop --command just test bare-fin
         shell: bash -leo pipefail {0}
 
       - name: Interop (full matrix)
+        id: interop
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: nix develop --command just test interop --all
         shell: bash -leo pipefail {0}
         env:
           # The run writes its directory here, so a failed one is uploaded below
-          # and a passing one is deleted as usual.
-          MOQ_TEST_RUNS: ${{ runner.temp }}/moq-test-runs
+          # and a passing one is deleted as usual. Each case's record lands beside
+          # it, for the report below.
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+          HARNESS_RESULTS: ${{ runner.temp }}/moq-test-runs/results.jsonl
+
+      # The same matrix with every client pinned to one moq-transport draft per pass, over every
+      # even draft and every client.
+      - name: Interop (moq-transport)
+        id: interop-ietf
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: nix develop --command just test interop --all --versions ietf
+        shell: bash -leo pipefail {0}
+        env:
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+          HARNESS_RESULTS: ${{ runner.temp }}/moq-test-runs/results.jsonl
+
+      # Registry installs and the release matrix run on main (nightly or on demand):
+      # the last chance to catch a break against the published versions before it
+      # ships.
+      - name: Released wire compatibility
+        id: wire-compat
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && github.ref == 'refs/heads/main' }}
+        run: nix develop --command just test wire-compat
+        shell: bash -leo pipefail {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+          HARNESS_RESULTS: ${{ runner.temp }}/moq-test-runs/results.jsonl
+
+      - name: Portrait transcode
+        id: portrait
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: nix develop --command just test portrait
+        shell: bash -leo pipefail {0}
+        env:
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+          HARNESS_RESULTS: ${{ runner.temp }}/moq-test-runs/results.jsonl
+
+      - name: VR catalog fields
+        id: vr
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: nix develop --command just test vr
+        shell: bash -leo pipefail {0}
+        env:
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+          HARNESS_RESULTS: ${{ runner.temp }}/moq-test-runs/results.jsonl
 
       - name: Interop negative control
+        id: negative
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: nix develop --command just test interop-negative
         shell: bash -leo pipefail {0}
         env:
-          MOQ_TEST_RUNS: ${{ runner.temp }}/moq-test-runs
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+          HARNESS_RESULTS: ${{ runner.temp }}/moq-test-runs/results.jsonl
 
       # Browser-to-browser media QA: presented frame progress, audible tone, audio/video skew, and
       # the publication lifecycle, plus the negative controls that prove each assertion can fail.
       - name: Media output and lifecycle
+        id: media
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: nix develop --command just test media
         shell: bash -leo pipefail {0}
         env:
-          MOQ_TEST_RUNS: ${{ runner.temp }}/moq-test-runs
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+          HARNESS_RESULTS: ${{ runner.temp }}/moq-test-runs/results.jsonl
 
-      # Round-trips a PCR-paced TS through a relay and checks the subscriber's
-      # `export ts` output with TSDuck (tsp/tsanalyze from the nix devShell).
-      - name: TS compliance
-        run: nix develop --command just test ts
+      # Run independently so an unrelated cold-start failure cannot hide the
+      # codec replacement and same-track coded-size growth measurements.
+      - name: Media track identity changes
+        id: media-rename
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: nix develop --command just test media --media-cases rename
         shell: bash -leo pipefail {0}
         env:
-          MOQ_TEST_RUNS: ${{ runner.temp }}/moq-test-runs
-
-      # The same round-trip over an open-GOP clip: every leading picture after a
-      # recovery point must come back, in decode order.
-      - name: TS open GOP
-        run: nix develop --command just test ts --open-gop
-        shell: bash -leo pipefail {0}
-        env:
-          MOQ_TEST_RUNS: ${{ runner.temp }}/moq-test-runs
-
-      # Builds the sparse-EPG and pending-version fixtures and round-trips
-      # them, asserting the schedule survives and pending sections are dropped.
-      - name: EIT fixtures
-        run: nix develop --command just test ts-eit
-        shell: bash -leo pipefail {0}
-        env:
-          MOQ_TEST_RUNS: ${{ runner.temp }}/moq-test-runs
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+          HARNESS_RESULTS: ${{ runner.temp }}/moq-test-runs/results.jsonl
 
       # A failing harness run keeps its directory, holding the process logs, the
       # relay config, and a Playwright trace of the failing page. Upload it for a
@@ -131,10 +184,106 @@ jobs:
       # Nothing needs redacting: the certificate and tokens are the harness's
       # throwaway test ones.
       - name: Upload failure artifacts
+        id: failure-artifact
         if: ${{ failure() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: interop-failure
           path: ${{ runner.temp }}/moq-test-runs
           retention-days: 7
           if-no-files-found: ignore
+
+      # The report: a pass/fail table per suite from the case records, plus every step's
+      # outcome, so a suite that never started or failed outside a case still shows. Every
+      # run keeps it as an artifact; only the scheduled run on main publishes it below.
+      - name: Build report
+        id: report
+        if: ${{ !cancelled() }}
+        run: nix develop --command just test interop-report "$RUNNER_TEMP/moq-test-runs/results.jsonl" "$RUNNER_TEMP/interop-report" --steps "$STEPS" --run-url "$RUN_URL" --artifact-url "$ARTIFACT_URL" --commit-url "$COMMIT_URL"
+        shell: bash -leo pipefail {0}
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+          ARTIFACT_URL: ${{ steps.failure-artifact.outputs.artifact-url }}
+          COMMIT_URL: ${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}
+          # The suite inventory and its prerequisites, in run order, named as the steps
+          # above. Checkout and Nix need no entry: without them this step cannot run.
+          STEPS: >-
+            {
+            "Rust cache": "${{ steps.rust-cache.outcome }}",
+            "Playwright Chromium": "${{ steps.setup.outcome }}",
+            "JavaScript peers": "${{ steps.js-peers.outcome }}",
+            "Stream credit in browsers": "${{ steps.stream-credit.outcome }}",
+            "Harness regressions": "${{ steps.harness.outcome }}",
+            "Subscription termination interop": "${{ steps.bare-fin.outcome }}",
+            "Interop (full matrix)": "${{ steps.interop.outcome }}",
+            "Interop (moq-transport)": "${{ steps.interop-ietf.outcome }}",
+            "Released wire compatibility": "${{ steps.wire-compat.outcome }}",
+            "Portrait transcode": "${{ steps.portrait.outcome }}",
+            "VR catalog fields": "${{ steps.vr.outcome }}",
+            "Interop negative control": "${{ steps.negative.outcome }}",
+            "Media output and lifecycle": "${{ steps.media.outcome }}",
+            "Media track identity changes": "${{ steps.media-rename.outcome }}"
+            }
+
+      - name: Upload report
+        if: ${{ !cancelled() && steps.report.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: interop-report
+          path: ${{ runner.temp }}/interop-report
+          if-no-files-found: error
+
+  # Publish the scheduled run's report to https://git.moq.dev/interop/. gh-pages is
+  # one site with several writers (see sh/gh/pages-publish.sh); each commits only its
+  # own directory, deploys the whole branch, and holds the benchmark-pages group.
+  # `queue: max` keeps every waiting writer: the default queue holds one and cancels
+  # the older, which would silently drop a night's report.
+  report:
+    name: Publish report
+    needs: interop
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.event_name == 'schedule' && needs.interop.outputs.report == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: benchmark-pages
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # This job pushes the shared gh-pages branch.
+          persist-credentials: true
+
+      - uses: ./.github/actions/just
+
+      - name: Download report
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: interop-report
+          path: ${{ runner.temp }}/interop-report
+
+      - name: Commit report
+        run: just gh pages-publish interop "$RUNNER_TEMP/interop-report" "$RUNNER_TEMP/pages"
+
+      # Each Pages publisher names its own artifact: a run's names must be unique.
+      - name: Upload site
+        id: pages
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          name: pages-interop
+          path: ${{ runner.temp }}/pages
+
+      - name: Deploy to GitHub Pages
+        id: deploy
+        run: just gh pages-deploy "$ARTIFACT"
+        env:
+          ARTIFACT: ${{ steps.pages.outputs.artifact_id }}
+          GH_TOKEN: ${{ github.token }}

@@ -1,4 +1,4 @@
-import { Time } from "@moq/net";
+import { Duration } from "@moq/clock";
 
 /**
  * Parse a duration attribute: `"300ms"`, `"30s"`, or a bare `"0"`.
@@ -11,15 +11,15 @@ import { Time } from "@moq/net";
  *
  * @internal
  */
-export function parseDuration(value: string): Time.Milli | undefined {
+export function parseDuration(value: string): Duration | undefined {
 	const match = /^(\d+(?:\.\d+)?)(ms|s)?$/.exec(value.trim());
 	if (!match) return undefined;
 
 	const amount = Number.parseFloat(match[1]);
 	if (!Number.isFinite(amount)) return undefined;
-	if (match[2] === undefined) return amount === 0 ? Time.Milli.zero : undefined;
+	if (match[2] === undefined) return amount === 0 ? Duration.ZERO : undefined;
 
-	return Time.Milli(match[2] === "s" ? amount * 1000 : amount);
+	return match[2] === "s" ? Duration.secs(amount) : Duration.millis(amount);
 }
 
 /**
@@ -31,6 +31,10 @@ export function parseDuration(value: string): Time.Milli | undefined {
  *
  * @internal
  */
-export function formatDuration(value: Time.Milli): string {
-	return `${value}ms`;
+export function formatDuration(value: Duration): string {
+	const millis = value.asMillis();
+	// Large millisecond counts stringify in scientific notation or overflow. At this
+	// magnitude every representable second is whole, so emit the full count with a unit.
+	if (millis >= 1e21) return `${BigInt(value.asSecs())}s`;
+	return `${millis}ms`;
 }

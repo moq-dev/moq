@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- [**breaking**] `Config` nests each codec's settings by role: `decoder` and `encoder` are `Decoder` and `Encoder`, each holding a `backend` and a `device`, replacing `decoder_device` and `encoder_device`.
+- [**breaking**] `ladder::Error` reports bitrates as `moq_net::bandwidth::Rate`, and `active::Update` is `#[non_exhaustive]`.
+- `Error` is `Clone`, and `active::Update` is `Clone` and `Debug`.
+- [**breaking**] `Config::decoder_device` and `Config::encoder_device`, each a `moq_video::Device` present on every platform and feature set, replace the `cfg`-gated `vaapi`, `v4l2_decoder`, and `v4l2_encoder` paths, and also place NVIDIA work on a chosen GPU.
+- `active::Consumer` stops reporting a rendition the ladder retired before it encoded a frame, so a source that keeps resizing no longer grows every cursor.
+
+### Fixed
+
+- Rungs resize frames on their encoder's thread instead of a tokio worker.
+- A source flapping between sizes probes each rung shape once rather than opening an encoder on every catalog edit.
+
 ## [0.1.25](https://github.com/moq-dev/moq/compare/moq-transcode-v0.1.24...moq-transcode-v0.1.25) - 2026-12-01
 
 ### Other

@@ -1,0 +1,425 @@
+import { expect, test } from "bun:test";
+import { Duration, yieldNow } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
+import * as cache from "./cache.ts";
+import { TooFarBehind } from "./error.ts";
+import { hooks } from "./internal.ts";
+import { withMax } from "./subscription.test-util.ts";
+import { Timestamp } from "./time.ts";
+import { Producer as TrackProducer } from "./track.ts";
+
+// Run `fn` on a manual clock, stepped in milliseconds.
+async function withClock(fn: (clock: { advance: (ms: number) => Promise<void> }) => Promise<void> | void) {
+	const clock = new Manual();
+	const installed = clock.install();
+	try {
+		await fn({ advance: (ms) => clock.advance(Duration.millis(ms)) });
+	} finally {
+		installed.close();
+	}
+}
+
+// A track caching into `pool`, as a broadcast's tracks do.
+function pooled(pool: cache.Pool, name = "test"): TrackProducer {
+	const producer = new TrackProducer(name, { maxAge: null });
+	hooks.poolTrack(producer, pool);
+	return producer;
+}
+
+function finished(producer: TrackProducer, size: number): bigint {
+	const group = hooks.appendNext(producer);
+	group.writeFrame({ payload: new Uint8Array(size), timestamp: Timestamp.unscaled(group.start) });
+	group.finish();
+	return group.start;
+}
+
+// The sequences a fresh subscriber is handed: what the track still caches. Its mirrors are
+// released once its close settles.
+async function cached(producer: TrackProducer): Promise<bigint[]> {
+	const subscriber = producer.subscribe(withMax({ delay: { max: null } }));
+	const keys: bigint[] = [];
+	for (let group = subscriber.tryRecvGroup(); group; group = subscriber.tryRecvGroup()) keys.push(group.start);
+	subscriber.close();
+	await yieldNow();
+	return keys;
+}
+
+// Taking a group is a cache access: a reader handed one just inside the window can still read
+// it almost a window later. Mirrors Rust `delivery_restarts_the_expiry_clock`.
+test("delivery restarts a group's idle window", async () => {
+	await withClock(async (clock) => {
+		const pool = new cache.Pool({ expiry: Duration.millis(10_000) });
+		const producer = pooled(pool);
+		const subscriber = producer.subscribe(withMax({ order: "ascending", delay: { max: null } }));
+		finished(producer, 1); // seq 0
+		finished(producer, 1); // seq 1 takes the live edge, so seq 0 can expire
+
+		await clock.advance(9_000);
+		const reading = subscriber.tryRecvGroup();
+		expect(reading?.start).toBe(0n);
+		// Far beyond the write, inside the delivery. The new group runs the expiry scan.
+		await clock.advance(9_000);
+		finished(producer, 1);
+		expect((await reading?.readFrame())?.payload.length).toBe(1);
+		subscriber.close();
+	});
+});
+
+// The pool's sweep reclaims every track's idle groups with no write behind it, the live edges
+// excepted. Mirrors Rust `pool_sweep_expires_without_a_write`.
+test("the sweep expires idle groups across tracks without a write", async () => {
+	await withClock(async (clock) => {
+		const pool = new cache.Pool({ expiry: Duration.millis(1_000) });
+		const tracks = [pooled(pool, "a"), pooled(pool, "b")];
+		const stalled = tracks.map((track) => {
+			const group = hooks.appendNext(track); // left open
+			group.writeFrame({ payload: new Uint8Array(1), timestamp: Timestamp.unscaled(group.start) });
+			finished(track, 1); // the live edge
+			return group;
+		});
+
+		await clock.advance(1_000);
+		for (const group of stalled) expect(group.closed.peek()).toBeUndefined();
+		await clock.advance(1_000 + 500);
+		for (const group of stalled) expect(group.closed.peek()).toBeInstanceOf(TooFarBehind);
+		for (const track of tracks) expect(await cached(track)).toEqual([1n]);
+	});
+});
+
+// Every run a fresh reader of `producer` is told was given up: what the track still holds.
+function dropsHeld(producer: TrackProducer): bigint[] {
+	const reader = producer.subscribe(withMax({ delay: { max: null } }));
+	const held: bigint[] = [];
+	for (let run = hooks.tryDrop(reader); run; run = hooks.tryDrop(reader)) held.push(run.start);
+	reader.close();
+	return held;
+}
+
+const old = () => ({ reason: "old" as const });
+
+// A run given up longer than the pool's idle window ago is forgotten by the sweep, even on a
+// track that caches nothing, and a run given up since stays. Mirrors Rust
+// `the_sweep_forgets_runs_past_the_expiry_window`.
+test("the sweep forgets runs past the idle window", async () => {
+	await withClock(async (clock) => {
+		const pool = new cache.Pool({ expiry: Duration.millis(1_000) });
+		const producer = pooled(pool);
+		hooks.receiveTrack(producer);
+		// A local track keeps what it skipped above its newest group, which its end relies on.
+		const local = pooled(pool, "local");
+		hooks.skipTrackGroups(local, 5n, 10n);
+		hooks.dropTrackGroups(producer, 0n, 1n, old());
+		hooks.dropTrackGroups(producer, 2n, 3n, old());
+		await clock.advance(500);
+		hooks.dropTrackGroups(producer, 4n, 5n, old());
+
+		// The sweep at 1.5 s forgets the first two, given up at 0 s.
+		await clock.advance(1_000);
+		expect(dropsHeld(producer)).toEqual([4n]);
+
+		await clock.advance(1_000);
+		expect(dropsHeld(producer)).toEqual([]);
+		expect(dropsHeld(local)).toEqual([5n]);
+	});
+});
+
+// A local skip kept above the track's edge is dated once the edge passes it, or once the track
+// closes, so an expiry scan past its window forgets it with no other drop to rearm it. Mirrors Rust `a_kept_local_skip_expires_once_the_edge_passes_it`; Rust
+// frees a closed track's drops with its state.
+test("a kept local skip expires once the edge passes it or the track closes", async () => {
+	await withClock(async (clock) => {
+		const pool = new cache.Pool({ expiry: Duration.millis(1_000) });
+		const passed = pooled(pool);
+		const closed = pooled(pool, "closed");
+		hooks.skipTrackGroups(passed, 0n, 10n);
+		hooks.skipTrackGroups(closed, 0n, 10n);
+		await clock.advance(3_000);
+		expect(dropsHeld(passed)).toEqual([0n]);
+		expect(dropsHeld(closed)).toEqual([0n]);
+
+		// The write's own expiry scan finds the skip.
+		hooks.createEmpty(passed, 10n).finish();
+		expect(dropsHeld(passed)).toEqual([]);
+
+		closed.close();
+		await clock.advance(1_500);
+		expect(dropsHeld(closed)).toEqual([]);
+	});
+});
+
+// A final drop ends a group still arriving, but leaves one that finished here to every reader, as a
+// group arriving after its drop replaces it. Mirrors Rust `a_final_drop_leaves_a_finished_group`.
+test("a final drop leaves a finished group", async () => {
+	const producer = pooled(new cache.Pool());
+	hooks.receiveTrack(producer);
+	hooks.createEmpty(producer, 0n).finish();
+	const open = hooks.createEmpty(producer, 1n);
+	hooks.dropTrackGroups(producer, 0n, 2n, { reason: "drop" });
+
+	expect(dropsHeld(producer)).toEqual([1n]);
+	expect(open.closed.peek()).toBeInstanceOf(Error);
+	expect(await cached(producer)).toContain(0n);
+});
+
+// A reader that judged a dropped run before the pool forgot it keeps that verdict as its own, so it
+// asks no fill for the run once the track forgets it; only a reader that never judged it finds it
+// unknown and asks. Mirrors Rust `a_forgotten_run_is_asked_only_by_a_reader_that_never_judged_it`.
+test("a forgotten run is asked only by a reader that never judged it", async () => {
+	await withClock(async (clock) => {
+		const pool = new cache.Pool({ expiry: Duration.millis(10_000) });
+		const producer = pooled(pool);
+		hooks.receiveTrack(producer);
+		const requests = producer.requests();
+		const patient = () =>
+			producer.subscribe(
+				withMax({ order: "ascending", ranges: [{ start: 0n }], delay: { max: Duration.secs(3600) } }),
+			);
+		const asked = async () => {
+			const runs: bigint[][] = [];
+			for (;;) {
+				const fill = await Promise.race([requests.requestedFill(), yieldNow().then(() => undefined)]);
+				if (!fill) return runs;
+				runs.push([fill.start, fill.end]);
+			}
+		};
+		const reader = patient();
+		hooks.createEmpty(producer, 0n).finish();
+		hooks.dropTrackGroups(producer, 1n, 2n, { reason: "old" });
+		hooks.createEmpty(producer, 2n).finish();
+		expect((await reader.recvGroup())?.start).toBe(0n);
+		expect((await reader.recvGroup())?.start).toBe(2n);
+		// Waiting for more, the reader judges what it misses: the drop settles it.
+		const next = reader.recvGroup();
+		expect(await asked()).toEqual([]);
+
+		await clock.advance(40_000);
+		pool.sweep();
+		expect(dropsHeld(producer)).toEqual([]);
+		expect(await asked()).toEqual([]);
+
+		// With group 0, which expired too, once it waits past the group still cached.
+		const later = patient();
+		expect((await later.recvGroup())?.start).toBe(2n);
+		const first = later.recvGroup();
+		expect(await asked()).toEqual([[0n, 2n]]);
+
+		for (const sub of [reader, later]) sub.close();
+		requests.close();
+		await Promise.allSettled([next, first]);
+	});
+});
+
+// A copy whose wire names every start forgets the skip below where its feed starts once the pool's
+// expiry window passes. A reader from the oldest group then asks a fill for the keys under the
+// start, and the upstream's answer settles them: the live feed never delivers there. JS asks the
+// evicted group as its own fill, where Rust asks one fill for both. Mirrors Rust
+// `a_forgotten_skip_below_the_start_settles_on_the_fill_answer`.
+test("a forgotten skip below the start settles on the fill answer", async () => {
+	await withClock(async (clock) => {
+		const pool = new cache.Pool({ expiry: Duration.millis(10_000) });
+		const producer = pooled(pool);
+		hooks.receiveTrack(producer);
+		hooks.proveTrack(producer);
+		hooks.startTrack(producer, { start: 2n, resolved: true });
+		const requests = producer.requests();
+		hooks.skipTrackGroups(producer, 0n, 2n);
+		hooks.createEmpty(producer, 2n).finish();
+		await clock.advance(40_000);
+		hooks.createEmpty(producer, 3n).finish();
+		pool.sweep();
+		expect(dropsHeld(producer)).toEqual([]);
+
+		const later = producer
+			.subscribe(withMax({ order: "ascending", ranges: [{ start: 0n }], delay: { max: Duration.secs(3600) } }))
+			.ordered();
+		expect(later.tryNextItem()).toBeUndefined();
+		const first = await requests.requestedFill();
+		// It asks the keys under the start, then the evicted group, and upstream holds neither.
+		const fills: string[] = [];
+		const items: string[] = [];
+		for (
+			let fill = first;
+			fill;
+			fill = await Promise.race([requests.requestedFill(), yieldNow().then(() => undefined)])
+		) {
+			fills.push(`${fill.start}..${fill.end}`);
+			fill.dropGroups(fill.start, fill.end);
+			await yieldNow();
+			for (let item = later.tryNextItem(); item; item = later.tryNextItem())
+				items.push(item.kind === "gap" ? `gap ${item.start}..${item.end}` : `group ${item.group.start}`);
+		}
+		expect(fills).toEqual(["0..2", "2..3"]);
+		expect(items).toEqual(["gap 0..2", "gap 2..3", "group 3"]);
+
+		later.close();
+		requests.close();
+	});
+});
+
+// A forgotten skip under the start with unaccounted keys below it still settles a reader starting
+// inside it on the fill's answer: the copy accounts the skip's own keys, so the live feed owes none
+// of them. JS asks the evicted group as its own fill, as above.
+test("a forgotten skip above unaccounted keys settles on the fill answer", async () => {
+	await withClock(async (clock) => {
+		const pool = new cache.Pool({ expiry: Duration.millis(10_000) });
+		const producer = pooled(pool);
+		hooks.receiveTrack(producer);
+		hooks.proveTrack(producer);
+		hooks.startTrack(producer, { start: 10n, resolved: true });
+		const requests = producer.requests();
+		hooks.skipTrackGroups(producer, 8n, 10n);
+		hooks.createEmpty(producer, 10n).finish();
+		await clock.advance(40_000);
+		hooks.createEmpty(producer, 11n).finish();
+		pool.sweep();
+		expect(dropsHeld(producer)).toEqual([]);
+
+		const later = producer
+			.subscribe(withMax({ order: "ascending", ranges: [{}], delay: { max: Duration.secs(3600) } }))
+			.ordered()
+			.withRange({ start: { included: 8n } });
+		expect(later.tryNextItem()).toBeUndefined();
+		const first = await Promise.race([requests.requestedFill(), clock.advance(1_000).then(() => undefined)]);
+		// It asks the skip's keys, then the evicted group, never a key below the skip.
+		const fills: string[] = [];
+		const items: string[] = [];
+		for (
+			let fill = first;
+			fill;
+			fill = await Promise.race([requests.requestedFill(), yieldNow().then(() => undefined)])
+		) {
+			fills.push(`${fill.start}..${fill.end}`);
+			fill.dropGroups(fill.start, fill.end);
+			await yieldNow();
+			for (let item = later.tryNextItem(); item; item = later.tryNextItem())
+				items.push(item.kind === "gap" ? `gap ${item.start}..${item.end}` : `group ${item.group.start}`);
+		}
+		expect(fills).toEqual(["8..10", "10..11"]);
+		expect(items).toEqual(["gap 8..10", "gap 10..11", "group 11"]);
+
+		later.close();
+		requests.close();
+	});
+});
+
+// A forgotten skip under the start stays accounted once the feed's start moves below it: the
+// publisher reported it already and does not report it again, so a reader from below the old start
+// asks a fill for its keys rather than wait on the live feed for good.
+test("a forgotten skip under a start moved below it settles on the fill answer", async () => {
+	await withClock(async (clock) => {
+		const pool = new cache.Pool({ expiry: Duration.millis(10_000) });
+		const producer = pooled(pool);
+		hooks.receiveTrack(producer);
+		hooks.proveTrack(producer);
+		hooks.startTrack(producer, { start: 10n, resolved: true });
+		const requests = producer.requests();
+		hooks.skipTrackGroups(producer, 8n, 11n);
+		hooks.createEmpty(producer, 11n).finish();
+		await clock.advance(40_000);
+		hooks.createEmpty(producer, 12n).finish();
+		pool.sweep();
+		expect(dropsHeld(producer)).toEqual([]);
+		hooks.startTrack(producer, { start: 7n, resolved: true });
+
+		const later = producer
+			.subscribe(withMax({ order: "ascending", ranges: [{ start: 7n }], delay: { max: Duration.secs(3600) } }))
+			.ordered();
+		hooks.createEmpty(producer, 7n).finish();
+		const fills: string[] = [];
+		const items: string[] = [];
+		const read = () => {
+			for (let item = later.tryNextItem(); item; item = later.tryNextItem())
+				items.push(item.kind === "gap" ? `gap ${item.start}..${item.end}` : `group ${item.group.start}`);
+		};
+		read();
+		for (
+			let fill = await Promise.race([requests.requestedFill(), clock.advance(1_000).then(() => undefined)]);
+			fill;
+			fill = await Promise.race([requests.requestedFill(), yieldNow().then(() => undefined)])
+		) {
+			fills.push(`${fill.start}..${fill.end}`);
+			fill.dropGroups(fill.start, fill.end);
+			await yieldNow();
+			read();
+		}
+		// JS asks the evicted group as its own fill, where Rust asks one fill for both.
+		expect(fills).toEqual(["8..11", "11..12"]);
+		expect(items).toEqual(["group 7", "gap 8..11", "gap 11..12", "group 12"]);
+
+		later.close();
+		requests.close();
+	});
+});
+
+// A failed fill answer's drop accounts nothing the feed owes, even once the pool forgets it: the gap
+// stays owed until the feed delivers it or the tail's grace passes, as Rust records no drop for it.
+test("a forgotten failed fill answer leaves its gap owed", async () => {
+	await withClock(async (clock) => {
+		const pool = new cache.Pool({ expiry: Duration.millis(1_000) });
+		const producer = pooled(pool);
+		hooks.receiveTrack(producer);
+		const reader = producer.subscribe(withMax({ delay: { max: Duration.millis(60_000) } }));
+		for (const key of [0n, 2n]) hooks.receiveGroup(producer, { start: key, offset: 0 }).finish();
+		hooks.abortGroup(
+			hooks.receiveGroup(producer, { start: 1n, offset: 0, fill: true }),
+			new Error("archive failed"),
+		);
+		hooks.endTrack(producer, { group: 3n, frame: 0 });
+		await yieldNow();
+		// A failed fill answer says nothing of the feed, so it records no drop, as in Rust.
+		expect(dropsHeld(producer)).toEqual([]);
+		expect(producer.closed.peek()).toBeUndefined();
+
+		await clock.advance(3_000);
+		expect(dropsHeld(producer)).toEqual([]);
+		expect(producer.closed.peek()).toBeUndefined();
+		reader.close();
+	});
+});
+
+// A failed fill answer a reader still holds stays readable, and reclaimable by the pool: it leaves
+// delivery, not the cache, as Rust keeps a spent fetch-only slot until its scan reclaims it.
+test("a held failed fill answer stays readable", async () => {
+	const pool = new cache.Pool({});
+	const producer = pooled(pool);
+	hooks.receiveTrack(producer);
+	const reader = producer.subscribe({ ranges: [{}] });
+	const answer = hooks.receiveGroup(producer, { start: 1n, offset: 0, fill: true });
+	answer.writeFrame({ payload: new Uint8Array(10_000), timestamp: Timestamp.unscaled(answer.start) });
+	const group = await reader.recvGroup();
+	expect(group?.start).toBe(1n);
+	hooks.abortGroup(answer, new Error("archive failed"));
+	await yieldNow();
+	expect((await group?.readFrame())?.payload.byteLength).toBe(10_000);
+	reader.close();
+});
+
+// A received copy that reached its end through a skip stays ended once the pool forgets the skip,
+// since the forgotten run stays accounted for. Mirrors Rust
+// `a_reached_end_outlives_its_expired_drops`.
+test("a reached end outlives its forgotten skip", async () => {
+	await withClock(async (clock) => {
+		const pool = new cache.Pool({ expiry: Duration.millis(1_000) });
+		const producer = pooled(pool);
+		hooks.receiveTrack(producer);
+		hooks.createEmpty(producer, 0n).finish();
+		hooks.skipTrackGroups(producer, 1n, 3n);
+		hooks.endTrack(producer, { group: 3n, frame: 0 });
+		const done = (reader: ReturnType<TrackProducer["subscribe"]>) => {
+			for (let recv = hooks.tryRecvGroup(reader, false); ; recv = hooks.tryRecvGroup(reader, false)) {
+				if (recv.kind !== "group") return recv.kind;
+				recv.group.close();
+			}
+		};
+		const reader = producer.subscribe(withMax({ delay: { max: Duration.millis(60_000) } }));
+		expect(done(reader)).toBe("done");
+
+		await clock.advance(3_000);
+		expect(dropsHeld(producer)).toEqual([]);
+		expect(done(reader)).toBe("done");
+		const late = producer.subscribe(withMax({ delay: { max: Duration.millis(60_000) } }));
+		expect(done(late)).toBe("done");
+		reader.close();
+		late.close();
+	});
+});

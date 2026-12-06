@@ -16,7 +16,7 @@
 //! Each codec's config record passes straight through as the catalog
 //! `description` (or, for the in-band codecs VP9 / MP3 / AC-3 / E-AC-3, is read
 //! from the frame), and the sample bytes already match the
-//! [`Legacy`](crate::catalog::hang::Container) container, so no codec transform is
+//! [`Legacy`](crate::catalog::hang::Wire) container, so no codec transform is
 //! needed. Other legacy codecs (VP6, Speex, …) and the E-RTMP FLAC audio are
 //! rejected on import and export.
 
@@ -25,6 +25,69 @@ mod import;
 
 pub use export::*;
 pub use import::*;
+
+/// FLV import and export errors.
+#[derive(Debug, Clone, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+	/// A decode or presentation time falls before the stream's origin or past FLV's 32-bit
+	/// millisecond timestamp.
+	#[error("FLV timestamp before the stream's origin or past 32 bits")]
+	TimestampRange,
+
+	/// A composition time offset does not fit FLV's signed 24-bit field.
+	#[error("FLV composition time exceeds signed 24 bits")]
+	CompositionTimeRange,
+
+	/// A tag body exceeds FLV's 24-bit `DataSize` field (16 MiB).
+	#[error("FLV tag body of {0} bytes exceeds the 24-bit DataSize limit")]
+	TagTooLarge(usize),
+
+	/// More renditions of one kind than FLV's 8-bit multitrack id can number.
+	#[error("too many FLV {0} tracks")]
+	TooManyTracks(&'static str),
+
+	/// A codec that needs a sequence-header tag has no config record.
+	#[error("FLV track '{0}' missing its codec config record")]
+	MissingConfigRecord(String),
+
+	/// A rendition moved to a track with another codec after the stream header fixed its tags.
+	#[error("FLV track '{0}' moved to another codec after the stream header")]
+	CodecChanged(String),
+
+	/// A rendition's container is not one whose frames FLV tags carry as is.
+	#[error("FLV export does not support container '{container}' on {kind} track '{name}'")]
+	UnsupportedContainer {
+		/// `video` or `audio`.
+		kind: &'static str,
+		/// The rendition name.
+		name: String,
+		/// The catalog container kind.
+		container: String,
+	},
+
+	/// The video codec has no FLV or enhanced-RTMP mapping.
+	#[error("FLV export does not support video codec {0}")]
+	UnsupportedVideoCodec(String),
+
+	/// The audio codec has no FLV or enhanced-RTMP mapping.
+	#[error("FLV export does not support audio codec {0}")]
+	UnsupportedAudioCodec(String),
+
+	/// The FLV stream an import reads breaks the format, or uses a codec or layout it does not
+	/// carry.
+	#[error("{0}")]
+	Malformed(String),
+
+	/// A video frame resolved to a negative presentation timestamp.
+	#[error("negative FLV video presentation timestamp: dts={dts_ms}ms composition_time={composition_time_ms}ms")]
+	NegativePts {
+		/// The FLV tag decode timestamp in milliseconds.
+		dts_ms: u64,
+		/// The signed FLV composition-time offset in milliseconds.
+		composition_time_ms: i32,
+	},
+}
 
 #[cfg(test)]
 mod export_test;

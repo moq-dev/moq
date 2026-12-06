@@ -2,10 +2,10 @@ package moq
 
 import (
 	"context"
-	"errors"
 	"iter"
 
 	ffi "moq.dev/moq-ffi/moq"
+	"moq.dev/moq/internal/bridge"
 )
 
 // OriginProducer publishes broadcasts under paths and hands out consumers that
@@ -13,7 +13,7 @@ import (
 // consume sink for a full-duplex peer.
 //
 // There is no Close: the origin ends once the collector reaches every owner
-// (each producer, published broadcast, and [OriginDynamic]), and its consumers
+// (each producer, [Route], and [Claim]), and its consumers
 // then fail with [ErrClosed]. Keep an owner reachable for as long as the origin
 // should live.
 type OriginProducer struct {
@@ -35,67 +35,184 @@ func (o *OriginProducer) Consume() *OriginConsumer {
 	return &OriginConsumer{inner: o.inner.Consume()}
 }
 
-// Dynamic advertises prefix and serves the requests beneath it.
+// RouteOptions is how a [Route] or [Claim] advertises itself. The zero value is visible at
+// once, at cost 0, under a fresh identity the route keeps for its lifetime, so a restarted
+// publisher is a new stream viewers restart onto. Supply a [StableIdentity] from
+// [NewStableIdentity] when group starts continue across restarts, raising its epoch on each run.
+type RouteOptions = ffi.MoqRouteOptions
+
+// optional lowers a nil ffi object to the ffi's None.
+func optional[T any](object *T) **T {
+	if object == nil {
+		return nil
+	}
+	return &object
+}
+
+// Route creates a route at exactly path, owning a new broadcast to fill.
 //
-// A route claims prefix and every path beneath it ("" claims every path). A
+// The route is visible at once unless options.Hidden: a hidden route is
+// invisible and unroutable, for this origin's consumers and peers alike, until
+// [Route.Announce], so create it hidden to fill the catalog first. It serves a
+// fresh identity, kept across [Route.Withdraw] and [Route.Announce], unless
+// options names one. Keep the route reachable: [Route.Cancel], or the collector
+// reclaiming it, retracts it, and [BroadcastProducer.Close] ends both.
+func (o *OriginProducer) Route(path string, options RouteOptions) (*Route, error) {
+	inner, err := o.inner.Route(path, options)
+	if err != nil {
+		return nil, err
+	}
+	return newRoute(inner), nil
+}
+
+// Claim claims prefix and serves the requests beneath it.
+//
+// A claim covers prefix and every path beneath it ("" claims every path). A
 // service that only serves some of them rejects the rest as they are requested.
-// Create, Dynamic if tracks are served on demand, populate, then
-// [BroadcastProducer.Announce].
-func (o *OriginProducer) Dynamic(prefix string, route Route) (*OriginDynamic, error) {
-	inner, err := o.inner.Dynamic(prefix, route)
+// Answer each [Claim.Requested] request, and keep the claim reachable while it
+// should stay advertised.
+func (o *OriginProducer) Claim(prefix string, options RouteOptions) (*Claim, error) {
+	inner, err := o.inner.Claim(prefix, options)
 	if err != nil {
 		return nil, err
 	}
-	return &OriginDynamic{inner: inner}, nil
+	return &Claim{inner: inner}, nil
 }
 
-// CreateBroadcast creates a broadcast at the given path, returning the producer
-// that feeds it.
+// Route is an exact route on an origin, owning one broadcast.
 //
-// The broadcast is invisible and unroutable, for this origin's consumers and
-// peers alike, until [BroadcastProducer.Announce]. Announce it after
-// populating tracks. [BroadcastProducer.Close] ends it for good; dropping the
-// last handle does the same.
-func (o *OriginProducer) CreateBroadcast(path string) (*BroadcastProducer, error) {
-	inner, err := o.inner.CreateBroadcast(path)
-	if err != nil {
+// [Route.Cancel], or the collector reclaiming it, retracts the route, as does
+// closing its broadcast; a [BroadcastProducer] alone does not keep it
+// announced.
+type Route struct {
+	inner     *ffi.MoqRoute
+	broadcast *BroadcastProducer
+}
+
+func newRoute(inner *ffi.MoqRoute) *Route {
+	return &Route{inner: inner, broadcast: &BroadcastProducer{inner: inner.Broadcast()}}
+}
+
+// Broadcast returns the broadcast the route owns, the same one on every call.
+func (r *Route) Broadcast() *BroadcastProducer {
+	return r.broadcast
+}
+
+// Identity returns the stream this route serves, minted at creation unless
+// [RouteOptions] named one, and kept once cancelled.
+func (r *Route) Identity() *Identity {
+	return r.inner.Identity()
+}
+
+// Announce makes the route visible, or keeps it so. A route from
+// [BroadcastRequest.Route] also answers the requesters waiting on its path.
+// Errors with ErrClosed once its broadcast is closed, and Unroutable when a
+// job's route would cost more than its visible claim at the claim's own prefix.
+func (r *Route) Announce() error {
+	return r.inner.Announce()
+}
+
+// Withdraw hides the route from local consumers and peers alike, keeping its
+// broadcast and identity. Tracks already in flight carry on, and Announce
+// brings the same stream back.
+func (r *Route) Withdraw() error {
+	return r.inner.Withdraw()
+}
+
+// SetCost re-prices the route in place: lower wins among routes covering the
+// same prefix. A hidden route keeps the price for when it next announces. A
+// job's route fails Unroutable when it would cost more than its visible claim at
+// the claim's own prefix.
+func (r *Route) SetCost(cost uint64) error {
+	return r.inner.SetCost(cost)
+}
+
+// SetAuth swaps the credential the route's announcing request carries,
+// renewing that request in place, or nil to announce under the session's
+// scope. Only the session it was minted on carries it. Errors with ErrClosed
+// once its broadcast closed, keeping the credential it had, and with
+// ErrCancelled for a cancelled credential.
+func (r *Route) SetAuth(credential *Credential) error {
+	return r.inner.SetAuth(credential.ffi())
+}
+
+// Cancel retracts the route now, rather than when the collector reclaims it.
+// Later calls fail with ErrCancelled. Its broadcast lives on until
+// [BroadcastProducer.Close].
+func (r *Route) Cancel() {
+	r.inner.Cancel()
+}
+
+// Claim is a prefix route on an origin: a claim that every path beneath a
+// prefix can be served, yielding each request as it arrives.
+//
+// [Claim.Cancel], or the collector reclaiming it, retracts the claim and
+// rejects the requests still waiting.
+type Claim struct {
+	inner *ffi.MoqClaim
+}
+
+// Identity returns the stream this claim serves, minted at creation unless
+// [RouteOptions] named one, and kept whatever its jobs do.
+func (c *Claim) Identity() *Identity {
+	return c.inner.Identity()
+}
+
+// Announce makes the claim visible, or keeps it so. It fails Unroutable,
+// staying hidden, when the claim would cost less than a visible job's route at
+// its own prefix.
+func (c *Claim) Announce() error {
+	return c.inner.Announce()
+}
+
+// Withdraw hides the claim from local consumers and peers alike, keeping its
+// identity: Announce brings it back. Requests beneath it are rejected
+// meanwhile.
+func (c *Claim) Withdraw() error {
+	return c.inner.Withdraw()
+}
+
+// SetCost re-prices the claim in place: lower wins among routes covering the
+// same prefix. A hidden claim keeps the price for when it next announces. It
+// fails Unroutable when the claim would cost less than a visible job's route at
+// its own prefix.
+func (c *Claim) SetCost(cost uint64) error {
+	return c.inner.SetCost(cost)
+}
+
+// SetAuth swaps the credential the claim's announcing request carries,
+// renewing that request in place, or nil to announce under the session's
+// scope. Only the session it was minted on carries it. Errors with
+// ErrCancelled for a cancelled credential.
+func (c *Claim) SetAuth(credential *Credential) error {
+	return c.inner.SetAuth(credential.ffi())
+}
+
+// Requested blocks until a consumer requests a path beneath this claim,
+// returning (nil, nil) once the claim is retracted or the origin closes.
+//
+// Cancelling ctx abandons only this wait: the claim stays advertised.
+func (c *Claim) Requested(ctx context.Context) (*BroadcastRequest, error) {
+	inner, err := bridge.Call(ctx, nil, c.inner.Requested)
+	if err != nil || inner == nil {
 		return nil, err
 	}
-	return &BroadcastProducer{inner: inner}, nil
+	return &BroadcastRequest{inner: *inner}, nil
 }
 
-// OriginDynamic streams requests for paths with no existing exact-path broadcast.
-type OriginDynamic struct {
-	inner *ffi.MoqOriginDynamic
+// All ranges over requested broadcasts until the claim ends, a call errors, or
+// the loop breaks. A break leaves the claim advertised; ending ctx retracts it.
+func (c *Claim) All(ctx context.Context) iter.Seq2[*BroadcastRequest, error] {
+	return bridge.Seq(ctx, c.inner.Cancel, c.Requested)
 }
 
-// RequestedBroadcast blocks until a consumer requests a path with no existing
-// exact-path broadcast.
-func (d *OriginDynamic) RequestedBroadcast(ctx context.Context) (*BroadcastRequest, error) {
-	inner, err := runHandle(ctx, d.inner.Cancel, d.inner.RequestedBroadcast)
-	if err != nil {
-		return nil, err
-	}
-	return &BroadcastRequest{inner: inner}, nil
+// Cancel retracts the claim now, rather than when the collector reclaims it.
+// Pending requests are rejected and later calls fail with ErrCancelled.
+func (c *Claim) Cancel() {
+	c.inner.Cancel()
 }
 
-// Requests ranges over requested broadcasts until the stream errors or the loop
-// breaks.
-func (d *OriginDynamic) Requests(ctx context.Context) iter.Seq2[*BroadcastRequest, error] {
-	return streamSeq(ctx, d.RequestedBroadcast)
-}
-
-// Update re-prices the route in place: replaces its hops and costs.
-func (d *OriginDynamic) Update(route Route) error {
-	return d.inner.Update(route)
-}
-
-// Cancel stops serving requested broadcasts and retracts the route.
-func (d *OriginDynamic) Cancel() {
-	d.inner.Cancel()
-}
-
-// BroadcastRequest is a requested broadcast that has not been accepted yet.
+// BroadcastRequest is a requested broadcast that has not been answered yet.
 type BroadcastRequest struct {
 	inner *ffi.MoqBroadcastRequest
 }
@@ -105,12 +222,27 @@ func (r *BroadcastRequest) Path() (string, error) {
 	return r.inner.Path()
 }
 
-// Accept serves the request with an unannounced broadcast.
-func (r *BroadcastRequest) Accept(broadcast *BroadcastProducer) error {
-	if broadcast == nil {
-		return errors.New("moq: nil broadcast producer")
+// Route answers with the path's own exact route, owning a new broadcast.
+//
+// It mints its own identity unless options names one, so a restarted job is a
+// new stream and the claim keeps its identity. A reader that resolved the path
+// through the claim meets the job's identity as a new stream. Created visible,
+// it announces now and releases the waiting requesters, which resolve the job;
+// created hidden, they wait until [Route.Announce], so the job can fill its
+// catalog first. At the claim's own prefix the job may cost no more than the
+// claim: a pricier one fails Unroutable and refuses the requesters.
+func (r *BroadcastRequest) Route(options RouteOptions) (*Route, error) {
+	inner, err := r.inner.Route(options)
+	if err != nil {
+		return nil, err
 	}
-	return r.inner.Accept(broadcast.inner)
+	return newRoute(inner), nil
+}
+
+// Serve answers with held content under the claim's continuous group starts,
+// without announcing an exact route. The broadcast remains the caller's to release.
+func (r *BroadcastRequest) Serve(broadcast *BroadcastConsumer) error {
+	return r.inner.Serve(broadcast.inner)
 }
 
 // Reject fails the request with an application error code.
@@ -125,19 +257,16 @@ type OriginConsumer struct {
 
 // AnnounceOptions scopes an announcement stream.
 type AnnounceOptions struct {
-	// Prefix is a literal path root beneath the origin.
+	// Prefix is listed with every path beneath it; empty lists everything. It holds no "*".
 	Prefix string
-	// Filter is a pattern relative to Prefix. Nil matches every path beneath it.
-	Filter *string
 	// Hidden also lists paths with a segment starting with "." below Prefix.
 	Hidden bool
 }
 
-// Announced streams routes under a literal prefix matching an optional pattern filter.
+// Announced lists the paths at or beneath a prefix, as each becomes present or absent. To see another publisher identity take a path over, use Follow.
 func (o *OriginConsumer) Announced(options AnnounceOptions) (*AnnounceConsumer, error) {
 	inner, err := o.inner.Announced(ffi.MoqAnnounceConfig{
 		Prefix: options.Prefix,
-		Filter: options.Filter,
 		Hidden: options.Hidden,
 	})
 	if err != nil {
@@ -146,111 +275,83 @@ func (o *OriginConsumer) Announced(options AnnounceOptions) (*AnnounceConsumer, 
 	return &AnnounceConsumer{inner: inner}, nil
 }
 
-// AnnouncedBroadcast waits for a route covering an exact path, then resolves
-// the broadcast there.
-func (o *OriginConsumer) AnnouncedBroadcast(path string) (*AnnouncedBroadcast, error) {
-	inner, err := o.inner.AnnouncedBroadcast(path)
+// Follow follows an exact path, resolving each stream that serves it and reporting
+// when it goes offline. A non-nil identity follows only that stream: another one
+// taking over reads as offline, and the stream is handed out again if it returns.
+func (o *OriginConsumer) Follow(path string, identity *Identity) (*Following, error) {
+	inner, err := o.inner.Follow(path, optional(identity))
 	if err != nil {
 		return nil, err
 	}
-	return &AnnouncedBroadcast{inner: inner}, nil
+	return &Following{inner: inner}, nil
 }
 
-// RequestBroadcast resolves a broadcast at path as soon as it can be served,
-// through the best announced route covering it: an announced broadcast on this
-// origin, a route a session announced (served on demand by that session), or a
-// dynamic handler on the origin; errors if nothing can serve it, including a
-// broadcast created but not announced. Unlike AnnouncedBroadcast, it
-// does not wait for a future announcement. Blocks until resolved.
-func (o *OriginConsumer) RequestBroadcast(ctx context.Context, path string) (*BroadcastConsumer, error) {
-	inner, err := o.inner.RequestBroadcast(ctx, path)
+// Request resolves one publisher identity of the broadcast at path as soon as
+// it can be served, through the best announced route covering it: an announced
+// broadcast on this origin, a route a session announced (served on demand by
+// that session), or a dynamic handler on the origin; errors if nothing can
+// serve it, including a broadcast created but not announced. Unlike Follow, it
+// does not wait for a future announcement. A non-nil identity refuses any
+// other stream. Blocks until resolved.
+func (o *OriginConsumer) Request(ctx context.Context, path string, identity *Identity) (*BroadcastConsumer, error) {
+	inner, err := o.inner.Request(ctx, path, optional(identity))
 	if err != nil {
 		return nil, err
 	}
 	return &BroadcastConsumer{inner: inner}, nil
 }
 
-// AnnounceUpdate is a route announcement or retraction. A route claims that
-// Prefix and every path beneath it can be served; it carries no broadcast. Resolve a specific
-// path with [OriginConsumer.RequestBroadcast]. By convention a publisher
-// announces each broadcast's exact path.
-type AnnounceUpdate struct {
-	inner *ffi.MoqAnnounceUpdate
-}
-
-// Prefix is the covered prefix, relative to the origin.
-func (a *AnnounceUpdate) Prefix() string {
-	return a.inner.Prefix()
-}
-
-// Captures reports what each filter wildcard matched. Nil means the route only
-// overlaps the scope without pinning every wildcard.
-func (a *AnnounceUpdate) Captures() []string {
-	captures := a.inner.Captures()
-	if captures == nil {
-		return nil
-	}
-	result := make([]string, len(*captures))
-	copy(result, *captures)
-	return result
-}
-
-// Active reports whether the route is active (true) or was retracted (false).
-// A repeated active announcement for the same prefix is a metadata update.
-func (a *AnnounceUpdate) Active() bool {
-	return a.inner.Active()
-}
-
-// Route is the route serving the prefix: its relay hops and costs (warm Cost, undiscounted Cold).
-func (a *AnnounceUpdate) Route() Route {
-	return a.inner.Route()
-}
-
-// AnnounceConsumer is a stream of route announcements and retractions.
+// AnnounceConsumer is a listing of paths, each present or absent.
 type AnnounceConsumer struct {
 	inner *ffi.MoqAnnounceConsumer
 }
 
-// Next returns the next announcement, or (nil, nil) when the stream ends.
-func (a *AnnounceConsumer) Next(ctx context.Context) (*AnnounceUpdate, error) {
-	res, err := runHandle(ctx, a.inner.Cancel, func(ctx context.Context) (*ffi.MoqAnnounceUpdate, error) {
-		res, err := a.inner.Next(ctx)
+// Next returns the next change to a path, or (nil, nil) when the stream ends.
+func (a *AnnounceConsumer) Next(ctx context.Context) (AnnounceEvent, error) {
+	res, err := bridge.Call(ctx, nil, a.inner.Next)
+	if err != nil || res == nil {
+		return nil, err
+	}
+	return *res, nil
+}
+
+// All ranges over the listing's events until the stream ends or the loop breaks.
+func (a *AnnounceConsumer) All(ctx context.Context) iter.Seq2[AnnounceEvent, error] {
+	return bridge.Seq(ctx, a.inner.Cancel, a.Next)
+}
+
+// Cancel stops the listing.
+func (a *AnnounceConsumer) Cancel() {
+	a.inner.Cancel()
+}
+
+// Following follows a specific broadcast across its publisher identities.
+type Following struct {
+	inner *ffi.MoqFollowing
+}
+
+// Available blocks until the publisher identity serving the broadcast changes and
+// returns its consumer, or (nil, nil) once the path goes offline. The first call
+// resolves the identity serving the path once one is announced, and is never nil.
+// Each later call returns another identity taking over (a restarted publisher, or a
+// replacement session), nil once the path goes offline (or, when following a pinned
+// identity, once another identity takes it over), then whatever serves it next. Drop
+// what was read from the previous identity then: its tracks end when its route does.
+func (a *Following) Available(ctx context.Context) (*BroadcastConsumer, error) {
+	inner, err := bridge.CallHandle(ctx, nil, func(ctx context.Context) (*ffi.MoqBroadcastConsumer, error) {
+		res, err := a.inner.Available(ctx)
 		if err != nil || res == nil {
 			return nil, err
 		}
 		return *res, nil
 	})
-	if err != nil || res == nil {
-		return nil, err
-	}
-	return &AnnounceUpdate{inner: res}, nil
-}
-
-// All ranges over announcements until the stream ends or the loop breaks.
-func (a *AnnounceConsumer) All(ctx context.Context) iter.Seq2[*AnnounceUpdate, error] {
-	return streamSeq(ctx, a.Next)
-}
-
-// Cancel stops the announcement stream.
-func (a *AnnounceConsumer) Cancel() {
-	a.inner.Cancel()
-}
-
-// AnnouncedBroadcast awaits a specific broadcast becoming available.
-type AnnouncedBroadcast struct {
-	inner *ffi.MoqAnnouncedBroadcast
-}
-
-// Available blocks until the broadcast is available and returns its consumer.
-func (a *AnnouncedBroadcast) Available(ctx context.Context) (*BroadcastConsumer, error) {
-	inner, err := runHandle(ctx, a.inner.Cancel, a.inner.Available)
-	if err != nil {
+	if err != nil || inner == nil {
 		return nil, err
 	}
 	return &BroadcastConsumer{inner: inner}, nil
 }
 
 // Cancel stops awaiting the broadcast.
-func (a *AnnouncedBroadcast) Cancel() {
+func (a *Following) Cancel() {
 	a.inner.Cancel()
 }

@@ -1,27 +1,30 @@
-import * as Util from "@moq/hang/util";
-import type { Time } from "@moq/net";
-import {
-	type Computed,
-	Effect,
-	type Getter,
-	getter,
-	type Inputs,
-	type Readonlys,
-	readonlys,
-	Signal,
-} from "@moq/signals";
-// Compiled and inlined as a blob URL via vite-plugin-worklet.
-import { Fanout } from "../fanout";
+import * as Browser from "@moq/browser";
+import { Duration, now, wall } from "@moq/clock";
+import * as Catalog from "@moq/hang/catalog";
+import { type Computed, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
+import { hosted } from "../assets.ts";
+import { Fanout } from "../fanout.ts";
+import * as MediaClock from "../media-clock.ts";
+import { follow } from "../media-timeline.ts";
+// A blob: URL, or a hosted file when assets() is set; see vite-plugin-worklet.
 import CaptureWorklet from "./capture-worklet.ts?worklet";
-import { isSampleSource, normalizeSource, type SampleSource, type Source, type SourceConfig } from "./types";
+import { Stamper } from "./drift.ts";
+import { isSampleSource, normalizeSource, type SampleSource, type Source, type SourceConfig } from "./types.ts";
 
 /** A chunk of planar PCM, timestamped against the shared wall clock. */
 export interface AudioFrame {
 	/** When the first sample was captured. */
-	timestamp: Time.Micro;
+	timestamp: Duration;
 
 	/** One buffer per channel, all the same length. */
 	channels: Float32Array[];
+}
+
+/** @internal A render quantum as the capture worklet posts it. */
+export interface WorkletFrame {
+	channels: Float32Array[];
+	/** The wall time the audio thread rendered it at, in milliseconds. */
+	rendered: number;
 }
 
 /** The PCM format frames actually arrive in, which is not always the one we asked for. */
@@ -37,6 +40,10 @@ export interface Format {
 // pushes on the audio thread and can't be told to wait. Roughly 85ms at 48kHz.
 const QUEUE = 32;
 
+// How far apart two quanta's render times may be, in milliseconds, before the audio thread was
+// asleep between them. Half the media clock's suspend threshold, and far past any render callback.
+const SKIP = 1_000;
+
 // The rate to run the capture graph at when nothing asks for another.
 //
 // Fixed rather than derived from the codec, because one capture feeds every rendition and they can
@@ -44,7 +51,7 @@ const QUEUE = 32;
 // conversion at all, and Web Audio resamples the device to it far better than we could.
 const DEFAULT_SAMPLE_RATE = 48_000;
 
-// Signals the capture reads.
+/** Signals the capture reads. */
 export type CaptureInput = {
 	// The track or decoded samples to pump PCM off.
 	source: Getter<Source | undefined>;
@@ -61,17 +68,19 @@ export type CaptureProps = Inputs<CaptureInput> & {
 	channelCount?: number | Signal<number | undefined>;
 };
 
-type CaptureOutput = {
+/** Signals the capture derives. */
+export type CaptureOutput = {
 	// The PCM to encode, replaced whenever the source changes. Subscribe for a stream of your own:
 	// several renditions share one capture, and each needs every frame rather than the newest.
-	frames: Signal<Fanout<AudioFrame> | undefined>;
+	frames: Getter<Fanout<AudioFrame> | undefined>;
 
 	// The format the frames arrive in, or undefined while there's no capture.
-	format: Signal<Format | undefined>;
+	format: Getter<Format | undefined>;
 
 	// The head of the Web Audio graph, when there is one, so callers can tap the raw capture.
-	// Undefined for decoded samples, which never touch Web Audio.
-	root: Signal<AudioNode | undefined>;
+	// On Windows and desktop Linux, its context renders to no device where the browser supports
+	// `sinkId`, so nothing connected to its destination is heard there. Undefined for decoded samples, which never touch Web Audio.
+	root: Getter<AudioNode | undefined>;
 };
 
 /**
@@ -83,20 +92,22 @@ type CaptureOutput = {
  * resample and restamp them, which is the whole thing publishing a file has to avoid.
  */
 export class Capture {
+	/** The wired inputs, read-only. */
 	readonly in: Readonlys<CaptureInput>;
 
 	/** Override the capture rate in Hz. Defaults to the device's, snapped to one every codec takes. */
-	sampleRate: Signal<number | undefined>;
+	readonly sampleRate: Signal<number | undefined>;
 
 	/** Force the captured channel count. Defaults to the track's requested count. */
-	channelCount: Signal<number | undefined>;
+	readonly channelCount: Signal<number | undefined>;
 
-	readonly #out: CaptureOutput = {
+	readonly #out = {
 		frames: new Signal<Fanout<AudioFrame> | undefined>(undefined),
 		format: new Signal<Format | undefined>(undefined),
 		root: new Signal<AudioNode | undefined>(undefined),
 	};
-	readonly out = readonlys(this.#out);
+	/** The derived outputs, read-only. */
+	readonly out: Readonlys<CaptureOutput> = this.#out;
 
 	// Whether the track's context is suspended until the page's first click or keypress.
 	readonly #waiting = new Signal(false);
@@ -156,7 +167,7 @@ export class Capture {
 	}
 
 	// Decoded samples need no graph and declare their own format, so this only converts them to the
-	// planar shape the framer wants. Note it never reads `enabled`: muting must not tear the stream
+	// planar shape the framer wants. Note it never reads `enabled`: disabling must not tear the stream
 	// down, because a one-shot stream can't be read again.
 	#runSamples(source: SampleSource, effect: Effect): void {
 		const { sampleRate, channelCount } = source;
@@ -169,7 +180,7 @@ export class Capture {
 	}
 
 	#runTrack(source: SourceConfig, effect: Effect): void {
-		// Releasing the capture device while muted is the whole point of gating on `enabled`.
+		// Releasing the capture device while disabled is the whole point of gating on `enabled`.
 		if (!effect.get(this.in.enabled)) return;
 
 		const settings = source.track.getSettings();
@@ -181,15 +192,24 @@ export class Capture {
 		// the prop or the track's applied getUserMedia constraint, and force the worklet to mix to it.
 		const requestedChannels = effect.get(this.channelCount) ?? requestedChannelCount(source.track);
 
-		const context = new AudioContext({
+		// The worklet delivers samples one render callback at a time, and a device's callback can be long:
+		// Chromium on PipeWire renders 2048 samples (43 ms) per callback even at "interactive", so 60 ms
+		// frames left 36-94 ms apart. Nothing here is audible, so where it keeps real time, render to no
+		// device, which Chromium 155+ paces every 10 ms. Older Chromium paces it at the default device's
+		// callback size, and a browser without `sinkId` ignores it and keeps the default device.
+		// Don't lower latencyHint instead: at 128 samples, a busy host misses callbacks and the capture
+		// clock falls behind.
+		const options: AudioContextOptions & { sinkId?: { type: "none" } } = {
 			latencyHint: "interactive",
 			sampleRate,
-		});
+			...(silentSinkKeepsTime(navigator.userAgent) ? { sinkId: { type: "none" } } : {}),
+		};
+		const context = new AudioContext(options);
 		effect.cleanup(() => context.close());
 
 		// Nothing guarantees a gesture has happened yet: a pre-granted microphone reaches here on page
 		// load. A context built then starts suspended and renders nothing until one arrives.
-		const running = Util.Gesture.unlock(effect, context);
+		const running = Browser.Gesture.unlock(effect, context);
 
 		// A context starts suspended even after a gesture, until it resumes a moment later; only one
 		// still waiting on the page's first gesture may wait indefinitely.
@@ -212,7 +232,12 @@ export class Capture {
 			// result, not `context.state`, because `AudioContext.close()` only flips `.state` to "closed"
 			// synchronously on Chrome (Firefox/Safari report "suspended").
 			try {
-				const ok = await effect.race(context.audioWorklet.addModule(CaptureWorklet).then(() => true));
+				const ok = await effect.race([
+					CaptureWorklet(hosted.url).then(async (url) => {
+						await context.audioWorklet.addModule(url);
+						return true;
+					}),
+				]);
 				if (ok) loaded.set(true);
 			} catch (err) {
 				this.#fail(effect);
@@ -220,10 +245,9 @@ export class Capture {
 			}
 		});
 
-		// Only capture while the graph runs. The worklet stamps frames from when it is built, so one built
-		// while suspended would lag the wall clock by however long the page waited for a gesture. And a
-		// suspended graph carries nothing, so it has no format: the encoder announces no audio until
-		// samples actually flow, and drops it again if Safari interrupts the context.
+		// Only capture while the graph runs. A suspended graph carries nothing, so it has no format: the
+		// encoder announces no audio until samples actually flow, and drops it again if Safari
+		// interrupts the context.
 		effect.run(
 			this.#guard((inner) => {
 				if (!inner.get(loaded) || !inner.get(running)) return;
@@ -237,9 +261,6 @@ export class Capture {
 					// worklet sees it. The default "max" just follows the input, which is the unreliable
 					// path on macOS. Only force it when we actually have a requested count to honor.
 					channelCountMode: requestedChannels !== undefined ? "explicit" : "max",
-					// Stamp audio against the same wall clock as video (see video/processor.ts), so both
-					// tracks share an epoch and stay in sync.
-					processorOptions: { zero: performance.now() * 1000 },
 				});
 				// The edge originates at root, so only root can remove it; the worklet has no outputs.
 				root.connect(worklet);
@@ -258,13 +279,27 @@ export class Capture {
 	// Turn the quanta the worklet pushes into a stream. The audio thread can't be asked to wait, so
 	// this never applies backpressure; the fanout above bounds each reader instead. A drop shows up
 	// downstream as a timestamp gap, which the framer re-anchors on rather than silently sliding.
+	//
+	// Audio is stamped on the same media clock as video (see video/processor.ts), so both tracks share
+	// an epoch and stay in sync: by sample count, steered onto when the audio thread rendered each
+	// quantum. Its own wall time, rather than when it reached this thread, so a stalled page delays
+	// the audio without making it look captured late.
 	#drain(worklet: AudioWorkletNode, sampleRate: number, effect: Effect): ReadableStream<AudioFrame> {
 		return new ReadableStream<AudioFrame>(
 			{
 				start: (controller) => {
+					// The sample count stops while the host sleeps, so the timeline also takes the media
+					// clock's suspend jumps, or audio would land behind video by the sleep.
+					const jumps = follow();
+					// The jumps the timeline has taken, and when the last quantum was rendered.
+					let jumped = 0;
+					let rendered: number | undefined;
+					const stamper = new Stamper(sampleRate);
 					effect.event(worklet.port, "message", (event: Event) => {
-						const frame = (event as MessageEvent<AudioFrame>).data;
-						const channelCount = frame.channels.length;
+						const arrived = MediaClock.capture(now()).asMicros();
+						const at = wall().asUnixMillis();
+						const posted = (event as MessageEvent<WorkletFrame>).data;
+						const channelCount = posted.channels.length;
 						if (!channelCount) return;
 
 						// The channel count is unreliable on some platforms (Apple's Safari), so
@@ -273,7 +308,16 @@ export class Capture {
 							this.#out.format.set({ sampleRate, channelCount });
 						}
 
-						if ((controller.desiredSize ?? 0) > 0) controller.enqueue(frame);
+						// The quantum's first sample was captured at least its own length before it was rendered.
+						const delay = Math.max(at - posted.rendered, 0) * 1_000;
+						const captured = arrived - delay - (posted.channels[0].length / sampleRate) * 1_000_000;
+						// The audio thread's wall time skips the suspend too, so the jump lands on the first
+						// quantum rendered after it, however late that reaches this thread: one in flight across
+						// it was captured before.
+						if (rendered !== undefined && posted.rendered - rendered > SKIP) jumped = jumps();
+						rendered = posted.rendered;
+						const frame = stamper.push(posted.channels, captured, jumped);
+						if (frame && (controller.desiredSize ?? 0) > 0) controller.enqueue(frame);
 					});
 					worklet.port.start();
 				},
@@ -301,10 +345,18 @@ function planar(): TransformStream<AudioData, AudioFrame> {
 				channels.push(plane);
 			}
 
-			controller.enqueue({ timestamp: data.timestamp as Time.Micro, channels });
+			controller.enqueue({ timestamp: Duration.micros(data.timestamp), channels });
 			data.close();
 		},
 	});
+}
+
+// Whether a context rendering to no device keeps real time on this platform. Chromium on macOS runs
+// one at about a quarter speed (0.23-0.28x of wall time, Chrome 156-158 on macOS 27.2), starving the
+// worklet of samples, while the default device keeps time. Real time is only measured on Windows and
+// desktop Linux, so every other platform keeps the default device. Android reports Linux too.
+function silentSinkKeepsTime(userAgent: string): boolean {
+	return userAgent.includes("Windows NT") || (userAgent.includes("Linux") && !userAgent.includes("Android"));
 }
 
 // getConstraints() echoes the constraints applied via getUserMedia, which (unlike getSettings)
@@ -324,5 +376,5 @@ function requestedChannelCount(track: MediaStreamTrack): number | undefined {
 // we would, and which keeps the catalog off a rate Opus cannot decode.
 function pickCaptureRate(reported: number | undefined): number {
 	if (reported === undefined || !Number.isFinite(reported) || reported <= 0) return DEFAULT_SAMPLE_RATE;
-	return Util.Opus.supportsRate(reported) ? reported : DEFAULT_SAMPLE_RATE;
+	return Catalog.Opus.supportsRate(reported) ? reported : DEFAULT_SAMPLE_RATE;
 }

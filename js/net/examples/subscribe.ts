@@ -5,16 +5,13 @@ async function main() {
 	const origin = new Moq.Origin.Producer();
 	const connection = await Moq.Connection.connect({ url, consume: origin });
 
-	// Subscribe to a broadcast
-	const broadcast = origin.request(Moq.Path.from("my-broadcast"));
+	// Keep one publisher identity, or throw if none serves the path; wait.ts shows following
+	// publisher restarts. The request owns the broadcast, so close it when done.
+	const request = origin.request(Moq.Path.from("my-broadcast"));
+	const broadcast = await request.broadcast();
 
-	// Subscribe to a specific track (with priority 0)
-	let active = broadcast.active.peek();
-	while (!active) {
-		await broadcast.active.changed();
-		active = broadcast.active.peek();
-	}
-	const track = active.track("chat").subscribe({ priority: 0 });
+	// Subscribe to a specific track (with the default subscription)
+	const track = broadcast.track("chat").subscribe();
 
 	// Read data as it arrives
 	for (;;) {
@@ -22,12 +19,12 @@ async function main() {
 		if (!group) break;
 
 		for (;;) {
-			let frame: string | undefined;
+			let frame: Moq.Group.Frame | undefined;
 			try {
-				frame = await group.readString();
+				frame = await group.readFrame();
 			} catch (err) {
 				// The publisher reset the group. The code reads the same way on every transport.
-				if (err instanceof Moq.Error.Stream) {
+				if (err instanceof Moq.Errors.Stream) {
 					console.warn("group reset with code", err.code);
 					break;
 				}
@@ -35,11 +32,13 @@ async function main() {
 			}
 
 			if (!frame) break;
-			console.log("Received:", frame);
+			console.log("Received:", new TextDecoder().decode(frame.payload));
 		}
 	}
 
-	connection.close();
+	track.close();
+	request.close();
+	await connection.close();
 	origin.close();
 }
 

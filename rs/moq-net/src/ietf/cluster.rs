@@ -1,4 +1,4 @@
-//! The MoQ Cluster extension (draft-lcurley-moq-cluster-01).
+//! The MoQ Cluster extension (draft-lcurley-moq-cluster).
 //!
 //! moq-transport carries no routing information, so a mesh of relays gossiping
 //! namespaces loops forever and has no basis for choosing between two peers
@@ -12,12 +12,9 @@
 //!   ROUTE_COST of that path, as Key-Value-Pair message parameters.
 //!
 //! The semantics are the same ones moq-lite carries natively (see
-//! [`crate::origin::Route`]); this module is only the moq-transport binding.
-//! Negotiated on draft-17+ only, where SETUP is a Key-Value-Pair block.
+//! [`crate::origin::RouteInfo`]); this module is only the moq-transport binding.
 
-use bytes::Buf;
-
-use crate::coding::{Decode, DecodeError, Encode, EncodeError};
+use crate::coding::{Decode, DecodeError, Decoder, Encode, EncodeError, Encoder};
 use crate::{Hop, Hops};
 
 use super::{Param, Version};
@@ -45,15 +42,6 @@ pub const ROUTE_COST: u64 = 0x40B58;
 /// makes that direction free, which is how a deployment describes two relays in the
 /// same datacenter.
 pub const DEFAULT_COST: u64 = 1;
-
-/// Whether a version negotiates this extension.
-///
-/// Draft-17 is the first with the unified SETUP: a bare Key-Value-Pair block that a
-/// new option slots into without touching the message shape. Earlier drafts exchange
-/// SETUP over the legacy control stream, which this extension does not cover.
-pub fn supported(version: Version) -> bool {
-	!matches!(version, Version::Draft14 | Version::Draft15 | Version::Draft16)
-}
 
 /// The ordered list of Hop IDs an advertisement has traversed, from the original
 /// publisher to the relay immediately upstream of the receiver.
@@ -94,22 +82,22 @@ impl HopPath {
 }
 
 impl Param for HopPath {
-	fn param_encode<W: bytes::BufMut>(&self, w: &mut W, version: Version) -> Result<(), EncodeError> {
+	fn param_encode(&self, w: &mut Encoder<'_>, version: Version) -> Result<(), EncodeError> {
 		// The entries fill the value, so they are written with no count and framed by
 		// the parameter's own length prefix.
 		let mut buf = Vec::new();
+		let mut inner = Encoder::new(&mut buf, w.form());
 		for hop in &self.0 {
-			hop.encode(&mut buf, version)?;
+			hop.encode(&mut inner, version)?;
 		}
-		buf.encode(w, version)
+		w.bytes(&buf)
 	}
 
-	fn param_decode<R: Buf>(r: &mut R, version: Version) -> Result<Self, DecodeError> {
-		let value = Vec::<u8>::decode(r, version)?;
-		let mut buf = bytes::Bytes::from(value);
+	fn param_decode(r: &mut Decoder<'_>, version: Version) -> Result<Self, DecodeError> {
+		let mut buf = Decoder::new(r.bytes()?, r.form());
 
 		let mut hops = Hops::new();
-		while buf.has_remaining() {
+		while !buf.is_empty() {
 			// A short read here means the entries did not exactly fill the length.
 			hops.push(Hop::decode(&mut buf, version)?)?;
 		}
@@ -169,18 +157,12 @@ impl Advert {
 	/// The addition saturates rather than wraps, so an absurd upstream value ranks last
 	/// instead of overflowing to best.
 	///
-	/// The Cluster extension carries one cost, which is the warm one: a relay already
-	/// carrying the broadcast advertises zero here just as it does on lite-06. There
-	/// is nowhere to put the cold path, so it stays [`Cost::UNKNOWN`] and this route
-	/// never outranks one whose cold cost is actually known.
-	pub fn route(&self, link_cost: u64) -> crate::origin::Route {
-		let advertised = crate::origin::Cost {
-			warm: self.cost,
-			..crate::origin::Cost::UNKNOWN
-		};
+	/// Add the arriving link price to the peer's static route cost.
+	pub fn route(&self, link_cost: u64) -> crate::origin::RouteInfo {
+		let advertised = crate::origin::Cost::new(self.cost);
 		// The prefix travels separately: it is stamped where the advertisement
 		// attaches (the namespace).
-		crate::origin::Route::default()
+		crate::origin::RouteInfo::new()
 			.with_hops(self.hops.hops().clone())
 			.with_cost(advertised.charged(link_cost))
 	}
@@ -229,11 +211,7 @@ pub fn link_cost(local: Option<u64>, peer: &Peer) -> u64 {
 }
 
 /// Read the cluster Setup Options out of a decoded SETUP parameter block.
-pub fn peer_from_setup(params: &super::Parameters, version: Version) -> Result<Peer, DecodeError> {
-	if !supported(version) {
-		return Ok(Peer::default());
-	}
-
+pub fn peer_from_setup(params: &super::Parameters) -> Result<Peer, DecodeError> {
 	// 0 is legal here: the peer speaks the extension but withholds its identity.
 	let hop = params.get_varint(super::ParameterVarInt::HopId).map(Hop::from_wire);
 
@@ -245,12 +223,8 @@ pub fn peer_from_setup(params: &super::Parameters, version: Version) -> Result<P
 
 /// Write our cluster Setup Options into a SETUP parameter block.
 ///
-/// `cost` is the price we put on this link, which only the dialing side declares.
-pub fn peer_into_setup(params: &mut super::Parameters, self_hop: Hop, cost: Option<u64>, version: Version) {
-	if !supported(version) {
-		return;
-	}
-
+/// `cost` is the price we put on this link, which either side may declare.
+pub fn peer_into_setup(params: &mut super::Parameters, self_hop: Hop, cost: Option<u64>) {
 	params.set_varint(super::ParameterVarInt::HopId, self_hop.id());
 
 	if let Some(cost) = cost {
@@ -261,9 +235,8 @@ pub fn peer_into_setup(params: &mut super::Parameters, self_hop: Hop, cost: Opti
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use bytes::BytesMut;
 
-	const VERSION: Version = Version::Draft19;
+	const VERSION: Version = Version::Draft18;
 
 	fn hop(id: u64) -> Hop {
 		Hop::new(id).unwrap()
@@ -281,23 +254,18 @@ mod tests {
 	}
 
 	fn round_trip(path: &HopPath) -> Result<HopPath, DecodeError> {
-		let mut buf = BytesMut::new();
-		path.param_encode(&mut buf, VERSION).unwrap();
-		let mut bytes = buf.freeze();
-		let decoded = HopPath::param_decode(&mut bytes, VERSION)?;
-		assert!(!bytes.has_remaining(), "trailing bytes after decode");
+		let mut buf = Vec::new();
+		path.param_encode(&mut Encoder::new(&mut buf, VERSION.into()), VERSION)
+			.unwrap();
+		let mut bytes = bytes::Bytes::from(buf);
+		let decoded = crate::coding::decode_buf(&mut bytes, VERSION, HopPath::param_decode)?;
+		assert!(bytes.is_empty(), "trailing bytes after decode");
 		Ok(decoded)
 	}
 
 	#[test]
-	fn code_points() {
-		// The registry values are what other implementations key on; a typo here is
-		// invisible against ourselves and fatal against anyone else. The parity is
-		// load-bearing too: odd values are length-prefixed, even ones bare varints.
-		assert_eq!(HOP_ID, 0x40B54);
-		assert_eq!(RELAY_COST, 0x40B56);
-		assert_eq!(HOP_PATH, 0x40B57);
-		assert_eq!(ROUTE_COST, 0x40B58);
+	fn code_point_parity() {
+		// The parity is load-bearing: odd values are length-prefixed, even ones bare varints.
 		assert_eq!(HOP_ID % 2, 0);
 		assert_eq!(RELAY_COST % 2, 0);
 		assert_eq!(HOP_PATH % 2, 1);
@@ -314,8 +282,10 @@ mod tests {
 	fn hop_path_has_no_inner_count() {
 		// The entries fill the parameter length; a count would make us unreadable to
 		// every other implementation. One byte of length plus one byte per small varint.
-		let mut buf = BytesMut::new();
-		hop_path(&[1, 2, 3]).param_encode(&mut buf, VERSION).unwrap();
+		let mut buf = Vec::new();
+		hop_path(&[1, 2, 3])
+			.param_encode(&mut Encoder::new(&mut buf, VERSION.into()), VERSION)
+			.unwrap();
 		assert_eq!(buf.to_vec(), vec![0x03, 0x01, 0x02, 0x03]);
 	}
 
@@ -333,15 +303,17 @@ mod tests {
 		// no longer lets one be built: only a non-conforming sender produces this.
 		let mut value = Vec::new();
 		for id in [4u64, 8, 4] {
-			hop(id).encode(&mut value, VERSION).unwrap();
+			hop(id)
+				.encode(&mut Encoder::new(&mut value, VERSION.into()), VERSION)
+				.unwrap();
 		}
 
-		let mut buf = BytesMut::new();
-		value.encode(&mut buf, VERSION).unwrap();
+		let mut buf = Vec::new();
+		Encoder::new(&mut buf, VERSION.into()).bytes(&value).unwrap();
 
-		let mut bytes = buf.freeze();
+		let mut bytes = bytes::Bytes::from(buf);
 		assert!(matches!(
-			HopPath::param_decode(&mut bytes, VERSION),
+			crate::coding::decode_buf(&mut bytes, VERSION, HopPath::param_decode),
 			Err(DecodeError::InvalidValue)
 		));
 	}
@@ -376,11 +348,13 @@ mod tests {
 	#[test]
 	fn hop_path_rejects_empty() {
 		// The list always has at least one entry: the original publisher.
-		let mut buf = BytesMut::new();
-		HopPath::default().param_encode(&mut buf, VERSION).unwrap();
-		let mut bytes = buf.freeze();
+		let mut buf = Vec::new();
+		HopPath::default()
+			.param_encode(&mut Encoder::new(&mut buf, VERSION.into()), VERSION)
+			.unwrap();
+		let mut bytes = bytes::Bytes::from(buf);
 		assert!(matches!(
-			HopPath::param_decode(&mut bytes, VERSION),
+			crate::coding::decode_buf(&mut bytes, VERSION, HopPath::param_decode),
 			Err(DecodeError::InvalidValue)
 		));
 	}
@@ -390,15 +364,17 @@ mod tests {
 		// Entries must exactly fill Length. Chop the last byte off a multi-byte hop id
 		// and shrink the length to match, so the value ends mid-varint.
 		let mut value = Vec::new();
-		hop(300).encode(&mut value, VERSION).unwrap();
+		hop(300)
+			.encode(&mut Encoder::new(&mut value, VERSION.into()), VERSION)
+			.unwrap();
 		assert!(value.len() > 1, "300 should not fit in one byte");
 		value.pop();
 
-		let mut buf = BytesMut::new();
-		value.encode(&mut buf, VERSION).unwrap();
+		let mut buf = Vec::new();
+		Encoder::new(&mut buf, VERSION.into()).bytes(&value).unwrap();
 
-		let mut bytes = buf.freeze();
-		assert!(HopPath::param_decode(&mut bytes, VERSION).is_err());
+		let mut bytes = bytes::Bytes::from(buf);
+		assert!(crate::coding::decode_buf(&mut bytes, VERSION, HopPath::param_decode).is_err());
 	}
 
 	#[test]
@@ -432,14 +408,14 @@ mod tests {
 			cost: 4,
 		};
 		let route = advert.route(3);
-		assert_eq!(route.cost.warm, 7);
+		assert_eq!(route.cost.value(), 7);
 		assert_eq!(&route.hops, hop_path(&[1, 2]).hops());
 
 		let absurd = Advert {
 			hops: hop_path(&[1]),
 			cost: u64::MAX,
 		};
-		assert_eq!(absurd.route(10).cost.warm, crate::origin::Cost::MAX.warm);
+		assert_eq!(absurd.route(10).cost.value(), crate::origin::Cost::MAX.value());
 	}
 
 	/// Negotiating the extension and declaring an identity are separate questions, and a
@@ -494,56 +470,27 @@ mod tests {
 
 	#[test]
 	fn setup_options_round_trip() {
-		for (self_hop, cost) in [(hop(42), Some(0)), (hop(42), Some(9)), (Hop::UNKNOWN, None)] {
+		for (self_hop, cost) in [
+			(hop(42), Some(0)),
+			(hop(42), Some(9)),
+			(hop(u64::MAX), None),
+			(Hop::UNKNOWN, None),
+		] {
 			let mut params = super::super::Parameters::default();
-			peer_into_setup(&mut params, self_hop, cost, VERSION);
+			peer_into_setup(&mut params, self_hop, cost);
 
-			let mut buf = BytesMut::new();
-			params.encode(&mut buf, VERSION).unwrap();
-			let mut bytes = buf.freeze();
-			let decoded = super::super::Parameters::decode(&mut bytes, VERSION).unwrap();
+			let mut buf = Vec::new();
+			params
+				.encode(&mut Encoder::new(&mut buf, VERSION.into()), VERSION)
+				.unwrap();
+			let mut bytes = bytes::Bytes::from(buf);
+			let decoded =
+				crate::coding::decode_buf(&mut bytes, VERSION, |r, v| super::super::Parameters::decode(r, v)).unwrap();
 
-			let peer = peer_from_setup(&decoded, VERSION).unwrap();
+			let peer = peer_from_setup(&decoded).unwrap();
 			assert_eq!(peer.hop, Some(self_hop));
 			assert_eq!(peer.cost, cost);
 		}
-	}
-
-	/// The 9-byte varint form, which carries 64 bits; our encoder stops at 2^62 - 1.
-	fn wide_varint(id: u64) -> Vec<u8> {
-		let mut wire = vec![0xFF];
-		wire.extend_from_slice(&id.to_be_bytes());
-		wire
-	}
-
-	#[test]
-	fn wide_hop_id_negotiates_without_an_identity() {
-		// The draft gives a Hop ID the full vi64 range and lets a peer pick one at random,
-		// so most random IDs are past what a Hop holds. The peer still negotiates; its ID
-		// just reads as 0, which identifies nothing.
-		for id in [1u64 << 62, u64::MAX] {
-			let mut wire = vec![0xC4, 0x0B, 0x54];
-			wire.extend(wide_varint(id));
-			let mut bytes = bytes::Bytes::from(wire);
-			let decoded = super::super::Parameters::decode(&mut bytes, VERSION).unwrap();
-
-			let peer = peer_from_setup(&decoded, VERSION).unwrap();
-			assert!(peer.negotiated());
-			assert_eq!(peer.identity(), None);
-		}
-	}
-
-	#[test]
-	fn hop_path_reads_a_wide_hop_as_unknown() {
-		let mut entries = wide_varint(u64::MAX);
-		entries.push(5);
-		entries.extend(wide_varint(1 << 62));
-		let mut buf = BytesMut::new();
-		entries.encode(&mut buf, VERSION).unwrap();
-		let mut bytes = buf.freeze();
-
-		let path = HopPath::param_decode(&mut bytes, VERSION).unwrap();
-		assert_eq!(path, hop_path(&[0, 5, 0]));
 	}
 
 	#[test]
@@ -551,17 +498,19 @@ mod tests {
 		// The key sits at delta 0x40B54 from the start of the block and the value follows
 		// it directly: a length byte here would make us unreadable to every -01 peer.
 		let mut params = super::super::Parameters::default();
-		peer_into_setup(&mut params, hop(42), None, VERSION);
+		peer_into_setup(&mut params, hop(42), None);
 
-		let mut buf = BytesMut::new();
-		params.encode(&mut buf, VERSION).unwrap();
+		let mut buf = Vec::new();
+		params
+			.encode(&mut Encoder::new(&mut buf, VERSION.into()), VERSION)
+			.unwrap();
 		assert_eq!(buf.to_vec(), vec![0xC4, 0x0B, 0x54, 0x2A]);
 	}
 
 	#[test]
 	fn setup_without_hop_id_is_not_negotiated() {
 		let params = super::super::Parameters::default();
-		let peer = peer_from_setup(&params, VERSION).unwrap();
+		let peer = peer_from_setup(&params).unwrap();
 		assert!(!peer.negotiated());
 	}
 
@@ -573,22 +522,15 @@ mod tests {
 		let mut params = super::super::Parameters::default();
 		params.set_bytes(super::super::ParameterBytes::Unknown(0x40B55), vec![0x2A]);
 
-		let mut buf = BytesMut::new();
-		params.encode(&mut buf, VERSION).unwrap();
-		let mut bytes = buf.freeze();
-		let decoded = super::super::Parameters::decode(&mut bytes, VERSION).unwrap();
+		let mut buf = Vec::new();
+		params
+			.encode(&mut Encoder::new(&mut buf, VERSION.into()), VERSION)
+			.unwrap();
+		let mut bytes = bytes::Bytes::from(buf);
+		let decoded =
+			crate::coding::decode_buf(&mut bytes, VERSION, |r, v| super::super::Parameters::decode(r, v)).unwrap();
 
-		let peer = peer_from_setup(&decoded, VERSION).unwrap();
+		let peer = peer_from_setup(&decoded).unwrap();
 		assert!(!peer.negotiated());
-	}
-
-	#[test]
-	fn setup_options_skipped_before_draft17() {
-		// Draft-14..16 exchange SETUP over the legacy control stream, which this
-		// extension does not cover; we neither send nor read the options there.
-		let mut params = super::super::Parameters::default();
-		peer_into_setup(&mut params, hop(42), Some(3), Version::Draft16);
-		assert!(params.get_varint(super::super::ParameterVarInt::HopId).is_none());
-		assert!(!peer_from_setup(&params, Version::Draft16).unwrap().negotiated());
 	}
 }

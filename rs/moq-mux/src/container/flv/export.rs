@@ -1,27 +1,34 @@
 //! FLV muxer.
 //!
-//! [`Export`] subscribes to a MoQ broadcast and produces a single FLV byte
-//! stream: the file header, the video/audio sequence headers, then one tag per
-//! media frame interleaved by timestamp. Legacy H.264 + AAC + MP3 are muxed as
-//! the classic CodecID tags; HEVC, AV1, VP9, Opus, AC-3, and E-AC-3 are muxed as
-//! the enhanced-RTMP (E-RTMP) FourCC payloads. Frames flow through [`ExportSource`],
-//! which normalizes H.264/H.265 to length-prefixed NALU plus a resolved
-//! avcC/hvcC (parsing inline avc3/hev1 parameter sets when needed) and hands the
-//! other codecs through unchanged.
+//! [`Export`] reads a catalog stream and the broadcast it describes, and produces
+//! a single FLV byte stream: the file header, the video/audio sequence headers,
+//! then one tag per media frame interleaved by timestamp. Legacy H.264 + AAC + MP3
+//! are muxed as the classic CodecID tags; HEVC, AV1, VP9, Opus, AC-3, and E-AC-3
+//! are muxed as the enhanced-RTMP (E-RTMP) FourCC payloads. Frames flow through
+//! [`ExportSource`], which normalizes H.264/H.265 to length-prefixed NALU plus a
+//! resolved avcC/hvcC (parsing inline avc3/hev1 parameter sets when needed) and
+//! hands the other codecs through unchanged.
 //!
-//! By default FLV carries a single video and a single audio stream, so only the
-//! best video rendition (see [`Video::ranked`](hang::catalog::Video::ranked)) and
-//! the first audio rendition are muxed and the rest are ignored. The video pick
-//! follows the catalog until the stream header goes out, then stays. With
-//! [`with_multitrack`](Export::with_multitrack) every rendition is muxed instead,
-//! each as an enhanced-RTMP multitrack track addressed by its own track id (use
-//! this only for a player that advertised the `Multitrack` capability).
+//! Narrow renditions with [`Stream::select`](crate::catalog::Stream::select)
+//! before construction. By default FLV carries a single video and a single audio
+//! stream, so only the best video rendition (see [`Video::ranked`](hang::catalog::Video::ranked))
+//! and the best audio rendition (see [`Audio::ranked`](hang::catalog::Audio::ranked))
+//! the stream yields are muxed and the rest are ignored. Each pick follows the
+//! catalog until the stream header goes out, then stays, following that rendition to another
+//! track when the catalog moves it (under a new sequence-header tag when its codec config
+//! record changes; a move back in time fails the export). A pick whose track fails ends alone
+//! while another track still reads, and continues on the best rendition of its kind and codec
+//! that the catalog lists and no track reads, as a publisher that loses a microphone lists the
+//! reopened one under a new name. With
+//! [`with_multitrack`](Export::with_multitrack) every rendition the stream yields
+//! is muxed instead, each as an enhanced-RTMP multitrack track addressed by its own
+//! track id (use this only for a player that advertised the `Multitrack` capability).
 
 use std::task::Poll;
 
-use anyhow::Context;
+use super::Error;
 use bytes::{BufMut, Bytes, BytesMut};
-use hang::catalog::{AV1, AudioCodec, Catalog, Container, VideoCodec};
+use hang::catalog::{AV1, AudioCodec, Catalog, Container, Reference, VideoCodec};
 
 use super::{
 	AAC_AUDIO_TAG_HEADER, AAC_RAW, AAC_SEQUENCE_HEADER, AUDIO_FORMAT_EX, AUDIO_PACKET_CODED_FRAMES,
@@ -29,8 +36,39 @@ use super::{
 	FRAME_TYPE_KEY, MP3_AUDIO_TAG_HEADER, MULTITRACK_ONE_TRACK, TAG_AUDIO, TAG_HEADER_LEN, TAG_VIDEO, VIDEO_CODEC_AVC,
 	VIDEO_EX_HEADER, VIDEO_PACKET_CODED_FRAMES, VIDEO_PACKET_MULTITRACK, VIDEO_PACKET_SEQUENCE_START,
 };
-use crate::catalog::{CatalogFormat, Stream};
+use crate::catalog::Stream;
+use crate::container::consumer::Event;
+use crate::container::declared::DeclaredClock;
 use crate::container::{ExportSource, Frame};
+use moq_net::stats::Bill;
+
+/// Before the header, unbind every track the catalog no longer lists (removed, or disabled) or
+/// moved to another track, so the header declares only what the snapshot offers. A single-track
+/// stream also follows the best rendition, so a snapshot that lacks it doesn't fix the pick.
+/// Unbinding unsubscribes the track; nothing was emitted from it yet.
+fn unbind<C: Reference>(
+	tracks: &mut Vec<FlvTrack>,
+	renditions: &[(&String, &C)],
+	multitrack: bool,
+	source: &crate::Source,
+) {
+	let bound = |track: &FlvTrack, (name, config): &(&String, &C)| {
+		**name == track.name && track.source.reads(source, name, *config)
+	};
+	if multitrack {
+		tracks.retain(|track| renditions.iter().any(|rendition| bound(track, rendition)));
+	} else if !tracks
+		.first()
+		.zip(renditions.first())
+		.is_some_and(|(track, rendition)| bound(track, rendition))
+	{
+		tracks.clear();
+	}
+	// Ids follow bind order, so close the gaps an unbind left.
+	for (id, track) in tracks.iter_mut().enumerate() {
+		track.track_id = id as u8;
+	}
+}
 
 /// Which FLV payload shape a bound track is muxed as: a legacy CodecID
 /// (`Avc`/`Aac`) or an enhanced-RTMP FourCC codec.
@@ -74,6 +112,10 @@ impl Flavor {
 		}
 	}
 
+	fn is_video(self) -> bool {
+		matches!(self, Flavor::Avc | Flavor::Hevc | Flavor::Av1 | Flavor::Vp9)
+	}
+
 	fn has_composition_time(self) -> bool {
 		matches!(self, Flavor::Avc | Flavor::Hevc)
 	}
@@ -88,36 +130,63 @@ impl Flavor {
 	}
 }
 
-/// Subscribe to a broadcast and produce an FLV byte stream.
+/// Produce an FLV byte stream from a broadcast, following a catalog stream.
 ///
-/// Use [`next`](Self::next) to pull byte chunks. The first chunk is the FLV file
+/// Use [`poll_next`](Self::poll_next) to pull byte chunks. The first chunk is the FLV file
 /// header followed by the AVC/AAC sequence headers; each subsequent chunk is the
-/// tag for one media frame. Returns `None` when the broadcast ends.
+/// tag for one media frame. Returns `None` when the broadcast ends. Narrow the
+/// renditions first with [`Stream::select`](crate::catalog::Stream::select).
 ///
-/// ## Avc3 sources
+/// ## Annex-B sources
 ///
-/// Annex-B H.264 (`H264 { inline: true }`, empty `description`) is accepted: an
+/// Annex-B H.264 (an empty `description`, whatever the codec string) is accepted: an
 /// [`Avc1`](crate::codec::h264::Avc1) transform caches the inline SPS/PPS, builds
 /// the avcC for the sequence-header tag, and length-prefixes each sample. The
 /// header is deferred until that codec config is available (typically the first
 /// keyframe). Only Legacy and LOC container tracks (raw codec payloads) are
 /// supported; CMAF tracks are rejected.
-pub struct Export {
+pub struct Export<S: Stream> {
 	source: crate::Source,
-	catalog: Option<crate::catalog::Consumer>,
-	max_age: std::time::Duration,
+	catalog: Option<S>,
+	delay: crate::container::Delay,
+	/// Frames as tags, encoded only once released.
+	jitter: crate::jitter::Buffer<(u8, usize), Tag>,
 	/// Emit every rendition as an enhanced-RTMP multitrack track, rather than only
-	/// the best video + first audio rendition.
+	/// the best video and audio rendition.
 	multitrack: bool,
-	/// Only mux the renditions this selects, or every rendition when unset.
-	select: Option<crate::select::Broadcast>,
 
 	video: Vec<FlvTrack>,
 	audio: Vec<FlvTrack>,
 
 	/// True once the file header and sequence headers have been emitted.
 	header_emitted: bool,
+	/// The latest catalog, where a track that failed after the header finds a rendition to
+	/// continue on.
+	listed: Catalog,
+	/// Renditions a track left after theirs failed, never picked again while still listed.
+	replaced: std::collections::HashSet<String>,
+	/// Milliseconds added to every tag's timestamps, so the decode times a declared reorder
+	/// depth puts before a group's earliest presentation still fit FLV's unsigned clock.
+	shift: u32,
 }
+
+/// A frame waiting to go out as a tag.
+struct Tag {
+	frame: Frame,
+	/// The tag timestamp, the authored DTS for a codec with composition time.
+	timestamp: u32,
+	/// The presentation time on the tag clock.
+	presentation: u32,
+	/// The codec config record the frame was read under, which a sequence-header tag must
+	/// have announced before it.
+	record: Option<Bytes>,
+	/// Counts its payload once it goes out.
+	bill: Bill,
+}
+
+/// A frame read, with the config record it was read under and the bill of
+/// the source it was read from.
+type Held = (crate::jitter::Arrival<Frame>, Option<Bytes>, Bill);
 
 /// A subscribed rendition feeding the muxer.
 struct FlvTrack {
@@ -126,8 +195,11 @@ struct FlvTrack {
 	/// used when muxing multitrack; a single-track FLV stream carries no id.
 	track_id: u8,
 	source: ExportSource,
-	pending: Option<Frame>,
-	finished: bool,
+	/// A frame read before the header went out, with the bill of the source it was read from.
+	pending: Option<(crate::jitter::Arrival<Frame>, Bill)>,
+	/// When the source was last empty, before which no frame it holds can have landed.
+	empty: kio::clock::Instant,
+	read: Read,
 	/// The FLV payload shape (legacy CodecID vs enhanced FourCC) to mux this
 	/// track as, fixed from its catalog codec when it's bound.
 	flavor: Flavor,
@@ -135,15 +207,55 @@ struct FlvTrack {
 	/// tag, used when the catalog (and thus [`ExportSource::description`]) carries
 	/// none. Only AV1 needs this today (its av1C is optional in the catalog).
 	fallback_description: Option<Bytes>,
+	/// The video rendition's catalog entry as last listed.
+	config: Option<hang::catalog::VideoConfig>,
+	/// The current group's clock, when its rendition declared `reorder` at the group's start,
+	/// holding each frame with the config record it was read under and its source's bill.
+	declared: Option<DeclaredClock<Held>>,
 	/// How far to run the authored decode clock behind the PTS, in FLV milliseconds.
 	dts_reserve: u32,
 	/// Last authored video DTS, in FLV milliseconds.
 	last_dts: Option<u32>,
+	/// The config record the last sequence-header tag announced.
+	announced: Option<Bytes>,
+}
+
+/// Whether a track still reads its source.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Read {
+	Live,
+	/// The track ended, cleanly or as a sibling identity went.
+	Finished,
+	/// The track itself failed. Another rendition of its kind and codec may continue it.
+	Lost,
+	/// The track ended before its codec config, so the header left it out: nothing may continue
+	/// it, or the file would carry media its header never declared.
+	Omitted,
 }
 
 impl FlvTrack {
-	fn tag_timestamp(&self, frame: &Frame) -> anyhow::Result<u32> {
-		let pts = frame_timestamp_ms(frame)?;
+	/// Read `source`, the track the catalog moved this rendition to.
+	fn rebind(&mut self, source: ExportSource) {
+		self.source = source.continuing(&self.source);
+		self.read = Read::Live;
+		self.empty = kio::clock::now();
+	}
+
+	/// Continue this failed track on rendition `name`, read from `source`, returning the
+	/// rendition it read before.
+	fn replace(&mut self, name: String, source: ExportSource) -> String {
+		tracing::info!(track = %name, replaces = %self.name, "continuing a failed rendition");
+		self.rebind(source);
+		std::mem::replace(&mut self.name, name)
+	}
+
+	/// Nothing more is read: the track ended or failed.
+	fn finished(&self) -> bool {
+		self.read != Read::Live
+	}
+
+	/// The tag timestamp of a frame presented at `pts` on the tag clock, on the inferred clock.
+	fn tag_timestamp(&self, pts: u32) -> crate::Result<u32> {
 		if self.flavor.has_composition_time() {
 			author_dts(pts, self.dts_reserve, self.last_dts)
 		} else {
@@ -151,9 +263,113 @@ impl FlvTrack {
 		}
 	}
 
+	/// Start a group: queue the last one's frames, settled by `arrived`, the keyframe's arrival,
+	/// then clock this one at the depth its rendition declares now, or on the inferred clock.
+	fn start_group(
+		&mut self,
+		key: (u8, usize),
+		arrived: kio::clock::Instant,
+		shift: u32,
+		jitter: &mut crate::jitter::Buffer<(u8, usize), Tag>,
+	) -> crate::Result<()> {
+		self.release(key, Some(arrived), shift, true, jitter)?;
+		let depth = match &self.config {
+			Some(config) if self.flavor.has_composition_time() => crate::container::declared::depth(config)?,
+			_ => None,
+		};
+		self.declared = depth.map(DeclaredClock::new);
+		Ok(())
+	}
+
+	/// Queue each frame the declared clock releases, every one when `flush`. A frame held for a
+	/// later one is judged as arriving with it, at `settled`.
+	fn release(
+		&mut self,
+		key: (u8, usize),
+		settled: Option<kio::clock::Instant>,
+		shift: u32,
+		flush: bool,
+		jitter: &mut crate::jitter::Buffer<(u8, usize), Tag>,
+	) -> crate::Result<()> {
+		let Some(mut clock) = self.declared.take() else {
+			return Ok(());
+		};
+		let released = (|| {
+			while let Some(((mut arrival, record, bill), dts, pts)) = clock.pop(flush)? {
+				// A tie the clock moved presents on the tick it moved to.
+				if arrival.item.timestamp.as_millis()? != u128::from(pts) {
+					arrival.item.timestamp = moq_net::Timestamp::from_millis(pts)?;
+				}
+				if let Some(settled) = settled {
+					arrival.arrived = arrival.arrived.max(settled);
+				}
+				let timestamp = u32::try_from(dts + i128::from(shift)).map_err(|_| Error::TimestampRange)?;
+				self.queue(key, (arrival, record, bill), timestamp, shift, jitter)?;
+			}
+			Ok::<_, crate::Error>(())
+		})();
+		self.declared = Some(clock);
+		released
+	}
+
+	/// Queue `arrival` as a tag decoding at `timestamp`, under the config `record` it was read with,
+	/// counted on the `bill` of the source it was read from.
+	fn queue(
+		&mut self,
+		key: (u8, usize),
+		(arrival, record, bill): Held,
+		timestamp: u32,
+		shift: u32,
+		jitter: &mut crate::jitter::Buffer<(u8, usize), Tag>,
+	) -> crate::Result<()> {
+		if self.flavor.has_composition_time() {
+			self.last_dts = Some(timestamp);
+		}
+		let presentation = frame_timestamp_ms(&arrival.item, shift)?;
+		let crate::jitter::Arrival {
+			arrived,
+			read,
+			restart,
+			sync,
+			leading,
+			bytes,
+			item,
+			..
+		} = arrival;
+		let pushed = jitter.push(
+			key,
+			crate::jitter::Arrival {
+				arrived,
+				read,
+				deadline_floor: None,
+				decode: moq_net::Timestamp::from_millis(u64::from(timestamp))?.try_into()?,
+				restart,
+				sync,
+				leading,
+				bytes,
+				item: Tag {
+					frame: item,
+					timestamp,
+					presentation,
+					record,
+					bill,
+				},
+			},
+		)?;
+		if pushed == crate::jitter::Push::Late {
+			tracing::warn!(
+				kind = key.0,
+				index = key.1,
+				dropped = jitter.dropped(),
+				"frame missed its deadline; dropped"
+			);
+		}
+		Ok(())
+	}
+
 	/// The out-of-band config record for this track's sequence-header tag, or
 	/// `None` for codecs that carry their config in band.
-	fn config_record(&self) -> anyhow::Result<Option<&[u8]>> {
+	fn config_record(&self) -> crate::Result<Option<Bytes>> {
 		if !self.flavor.has_sequence_header() {
 			return Ok(None);
 		}
@@ -161,50 +377,53 @@ impl FlvTrack {
 			.source
 			.description()
 			.or(self.fallback_description.as_ref())
-			.with_context(|| format!("FLV track '{}' missing its codec config record", self.name))?;
-		Ok(Some(record.as_ref()))
+			.ok_or_else(|| Error::MissingConfigRecord(self.name.clone()))?;
+		Ok(Some(record.clone()))
 	}
 }
 
-impl Export {
-	/// Subscribe to `source` and produce FLV byte chunks, using the default
-	/// catalog format ([`CatalogFormat::Hang`]).
-	pub async fn new(source: crate::Source) -> Result<Self, crate::Error> {
-		Self::with_catalog_format(source, CatalogFormat::default()).await
-	}
-
-	/// Subscribe to `source` and produce FLV byte chunks, selecting an explicit
-	/// `catalog_format` for track discovery.
-	pub async fn with_catalog_format(
-		source: crate::Source,
-		catalog_format: CatalogFormat,
-	) -> Result<Self, crate::Error> {
-		let catalog = source.catalog(catalog_format).await?;
-		Ok(Self {
+impl<S: Stream> Export<S> {
+	/// Subscribe to `source` and produce FLV byte chunks, driving track
+	/// subscription from `catalog`.
+	///
+	/// `catalog` is any [`Stream`] of catalog snapshots, typically a
+	/// [`catalog::Consumer`](crate::catalog::Consumer) directly, or narrowed to
+	/// one rendition set via [`Stream::select`](crate::catalog::Stream::select).
+	pub fn new(mut source: crate::Source, catalog: S) -> Self {
+		// The jitter buffer drops what a join trims or what arrives late, so only what goes out counts.
+		source.bill();
+		Self {
 			source,
 			catalog: Some(catalog),
-			max_age: std::time::Duration::ZERO,
+			delay: crate::container::Delay::default(),
+			jitter: crate::jitter::Buffer::new(std::time::Duration::ZERO),
 			multitrack: false,
-			select: None,
 			video: Vec::new(),
 			audio: Vec::new(),
 			header_emitted: false,
-		})
+			listed: Catalog::default(),
+			replaced: Default::default(),
+			shift: 0,
+		}
 	}
 
-	/// Set the max age for each per-track source.
+	/// Set how far behind the live edge the export plays.
 	///
-	/// See [`Consumer`](crate::container::Consumer) for the per-track skip behavior.
-	/// Defaults to
-	/// [`std::time::Duration::ZERO`](std::time::Duration::ZERO) (skip aggressively).
-	pub fn with_max_age(mut self, max_age: std::time::Duration) -> Self {
-		self.max_age = max_age;
+	/// [`Delay::min`](crate::container::Delay::min) releases each frame that long after its decode
+	/// time, dropping frames that arrive later, and is where each per-track source starts. A source
+	/// whose clock runs further off ours than the output's may follow fails the export once it has
+	/// used half of it. [`Delay::max`](crate::container::Delay::max) is how late a source's group may
+	/// fall before it is skipped. Zero for both (the default) releases each frame as soon as it is
+	/// read and drops none as late, but a stalled group is still skipped once a newer one is ready.
+	pub fn with_delay(mut self, delay: crate::container::Delay) -> Self {
+		self.delay = delay;
+		self.jitter = crate::jitter::Buffer::new(delay.min.unwrap_or_default());
 		self
 	}
 
 	/// Mux every rendition as an enhanced-RTMP multitrack track (one FLV stream
 	/// carrying several video and/or audio tracks), rather than only the best
-	/// video + first audio rendition.
+	/// video and audio rendition.
 	///
 	/// Only enable this for a player that advertised the enhanced-RTMP
 	/// `Multitrack` capability in its `connect` `capsEx`; a legacy player can't
@@ -214,26 +433,13 @@ impl Export {
 		self
 	}
 
-	/// Only mux the renditions `select` keeps, such as the codecs a player can decode.
-	///
-	/// A single-track stream then carries the best video rendition among them.
-	/// Defaults to every rendition.
-	pub fn with_select(mut self, select: crate::select::Broadcast) -> Self {
-		self.select = Some(select);
-		self
-	}
-
-	/// Get the next byte chunk.
-	pub async fn next(&mut self) -> anyhow::Result<Option<Bytes>> {
-		kio::wait(|waiter| self.poll_next(waiter)).await
-	}
-
-	/// Poll for the next byte chunk.
-	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<anyhow::Result<Option<Bytes>>> {
+	/// Get the next FLV byte chunk, or `None` once the export ends.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<Bytes>>> {
 		// 1. Drain catalog updates to discover the track layout.
 		while let Some(catalog) = self.catalog.as_mut() {
 			match catalog.poll_next(waiter)? {
-				Poll::Ready(Some(snapshot)) => self.update_catalog(snapshot.media())?,
+				Poll::Ready(Some(snapshot)) => self.update_catalog(snapshot.value.without_ext())?,
 				Poll::Ready(None) => {
 					self.catalog = None;
 					break;
@@ -242,31 +448,7 @@ impl Export {
 			}
 		}
 
-		// 2. Pull frames from each track into `pending`. Pre-header, drop slices
-		// that arrived before the track's codec config is ready: a mid-GOP joiner
-		// can't render them, and parking would block polling for the next SPS/PPS.
-		let waiting_for_header = !self.header_emitted;
-		for track in self.video.iter_mut().chain(self.audio.iter_mut()) {
-			if track.pending.is_some() || track.finished {
-				continue;
-			}
-			loop {
-				match track.source.poll_read(waiter)? {
-					Poll::Ready(Some(frame)) => {
-						if waiting_for_header && !track.source.header_ready() {
-							continue;
-						}
-						track.pending = Some(frame);
-						break;
-					}
-					Poll::Ready(None) => {
-						track.finished = true;
-						break;
-					}
-					Poll::Pending => break,
-				}
-			}
-		}
+		self.fill(waiter)?;
 
 		// 3. Emit the header once every track's codec config has resolved.
 		if !self.header_emitted {
@@ -277,26 +459,22 @@ impl Export {
 			}
 			// The catalog closed and nothing more can resolve a codec config (no
 			// tracks arrived, or every bound track ended first): there's no header.
-			if self.catalog.is_none() && (!self.has_tracks() || self.tracks().all(|t| t.finished)) {
+			if self.catalog.is_none() && (!self.has_tracks() || self.tracks().all(FlvTrack::finished)) {
 				return Poll::Ready(Ok(None));
 			}
 			return Poll::Pending;
 		}
 
-		// 4. Emit the smallest FLV tag timestamp as one tag.
-		if let Some((is_video, index)) = self.pick_next_track()? {
-			let track = if is_video {
-				&mut self.video[index]
-			} else {
-				&mut self.audio[index]
-			};
-			let frame = track.pending.take().unwrap();
-			let chunk = self.encode_frame(is_video, index, frame)?;
-			return Poll::Ready(Ok(Some(chunk)));
+		if let Poll::Ready(ready) = self.jitter.poll_next(waiter) {
+			let (kind, index) = ready.track;
+			return Poll::Ready(Ok(Some(self.encode_frame(kind == 0, index, ready.item)?)));
+		}
+		if !self.jitter.is_empty() {
+			return Poll::Pending;
 		}
 
 		// 5. End-of-stream once every subscribed track is drained.
-		if self.has_tracks() && self.tracks().all(|t| t.finished && t.pending.is_none()) {
+		if self.has_tracks() && self.tracks().all(|t| t.finished() && t.pending.is_none()) {
 			if self.catalog.is_none() {
 				return Poll::Ready(Ok(None));
 			}
@@ -316,37 +494,320 @@ impl Export {
 		!self.video.is_empty() || !self.audio.is_empty()
 	}
 
-	fn update_catalog(&mut self, mut catalog: Catalog) -> anyhow::Result<()> {
-		self.source.retain_valid_media(&mut catalog);
-		if let Some(select) = &self.select {
-			select.retain(&mut catalog);
+	#[cfg(test)]
+	pub(super) fn next_deadline(&self) -> Option<kio::clock::Instant> {
+		self.jitter.next_deadline()
+	}
+
+	/// How many frames the export holds between its sources and the output.
+	#[cfg(test)]
+	pub(super) fn buffered(&self) -> usize {
+		self.jitter.len()
+	}
+
+	#[cfg(test)]
+	pub(super) fn with_replay(mut self) -> Self {
+		self.jitter = self.jitter.replay();
+		self
+	}
+
+	/// Read each track within its jitter window, preserving ingress timing before buffering.
+	fn fill(&mut self, waiter: &kio::Waiter) -> crate::Result<()> {
+		let mut lost = Vec::new();
+		for kind in [0, 1] {
+			let count = if kind == 0 { self.video.len() } else { self.audio.len() };
+			for index in 0..count {
+				loop {
+					let track = if kind == 0 {
+						&mut self.video[index]
+					} else {
+						&mut self.audio[index]
+					};
+					if self.header_emitted && self.jitter.full(&(kind, index), waiter) {
+						let _ = track.source.poll_received(waiter);
+						break;
+					}
+					if !self.header_emitted && track.pending.is_some() {
+						break;
+					}
+					let (arrival, bill) = if let Some(pending) = track.pending.take() {
+						pending
+					} else {
+						if track.finished() {
+							break;
+						}
+						let event = match track.source.poll_event(waiter) {
+							Poll::Ready(Err(err)) if track.source.lost() => {
+								track.read = Read::Lost;
+								lost.push((track.name.clone(), err));
+								break;
+							}
+							event => event?,
+						};
+						let (frame, landed) = match event {
+							Poll::Ready(Some(Event::Frame { frame, arrived })) => (frame, arrived),
+							// A group that ended or was cut short holds frames no later one can precede.
+							Poll::Ready(Some(Event::GroupEnd | Event::Cut { .. })) => {
+								track.release((kind, index), None, self.shift, true, &mut self.jitter)?;
+								continue;
+							}
+							Poll::Ready(Some(Event::FrameEnd { .. })) => continue,
+							Poll::Ready(None) => {
+								track.read = Read::Finished;
+								break;
+							}
+							Poll::Pending => {
+								track.empty = kio::clock::now();
+								break;
+							}
+						};
+						// Until its codec config resolves, a frame has no sequence header to follow.
+						if !track.source.header_ready() {
+							continue;
+						}
+						let arrival = crate::jitter::Arrival {
+							arrived: landed.max(track.empty),
+							read: kio::clock::now(),
+							deadline_floor: None,
+							decode: frame.timestamp.try_into()?,
+							restart: track.source.markers(),
+							sync: kind == 1 || frame.keyframe,
+							leading: false,
+							bytes: frame.payload.len(),
+							item: frame,
+						};
+						(arrival, track.source.bill())
+					};
+					if !self.header_emitted {
+						track.pending = Some((arrival, bill));
+						break;
+					}
+					let key = (kind, index);
+					let record = track.config_record()?;
+					if kind == 0 && arrival.item.keyframe {
+						track.start_group(key, arrival.arrived, self.shift, &mut self.jitter)?;
+					}
+					match &mut track.declared {
+						Some(clock) => {
+							// Clocked in FLV's milliseconds, so the leading frames step a tag tick apart.
+							let source = arrival.item.timestamp;
+							let arrived = arrival.arrived;
+							clock.push((arrival, record, bill), source.as_millis()? as u64, source)?;
+							track.release(key, Some(arrived), self.shift, false, &mut self.jitter)?;
+						}
+						None => {
+							let timestamp = track.tag_timestamp(frame_timestamp_ms(&arrival.item, self.shift)?)?;
+							track.queue(key, (arrival, record, bill), timestamp, self.shift, &mut self.jitter)?;
+						}
+					}
+				}
+				let track = if kind == 0 {
+					&mut self.video[index]
+				} else {
+					&mut self.audio[index]
+				};
+				// Nothing settles the frames held when a track ends, so they keep their own arrival.
+				if track.finished() && self.header_emitted {
+					track.release((kind, index), None, self.shift, true, &mut self.jitter)?;
+				}
+			}
 		}
+		let mut continued = false;
+		for (name, err) in lost {
+			continued |= self.survive(&name, err)?;
+		}
+		// A continued track's new source is read now, since nothing else would wake the export for it.
+		if continued {
+			return self.fill(waiter);
+		}
+		Ok(())
+	}
+
+	/// Whether the export outlives the failure of track `name`, which [`Self::fill`] ended.
+	///
+	/// A listed rendition of its kind and codec continues it at once. Otherwise, while another
+	/// track still reads, only that rendition ends: a publisher that loses a source, such as a
+	/// microphone, may list a replacement, which continues it then. With nothing left reading,
+	/// the failure is the export's, as before. Returns whether a track continued on another rendition.
+	fn survive(&mut self, name: &str, err: crate::Error) -> crate::Result<bool> {
+		let continued = self.replace_lost()?;
+		if self.tracks().all(FlvTrack::finished) {
+			return Err(err);
+		}
+		if self
+			.tracks()
+			.any(|track| track.name == name && track.read == Read::Lost)
+		{
+			tracing::warn!(track = name, %err, "rendition failed; the export keeps its other media");
+		}
+		Ok(continued)
+	}
+
+	/// Continue each track that failed after the header on a listed rendition no track reads,
+	/// of its kind and codec, best first: the header fixed the tag shape, so a rendition of
+	/// another codec cannot continue it. Returns whether a track continued, whose new source has
+	/// yet to be polled.
+	fn replace_lost(&mut self) -> crate::Result<bool> {
+		if !self.header_emitted {
+			return Ok(false);
+		}
+		let mut continued = false;
+		for index in 0..self.video.len() {
+			let track = &self.video[index];
+			if track.read != Read::Lost {
+				continue;
+			}
+			let Some((name, config)) = self
+				.listed
+				.video
+				.ranked()
+				.find(|(name, config)| {
+					video_flavor(config).ok() == Some(track.flavor) && self.unread(&self.video, name, &config.container)
+				})
+				.map(|(name, config)| (name.clone(), config.clone()))
+			else {
+				continue;
+			};
+			let Some(source) = ExportSource::for_video(&self.source, &name, &config, self.delay)? else {
+				continue;
+			};
+			let track = &mut self.video[index];
+			// The replacement's declared depth deepens the shift before its first DTS, as a depth
+			// declared after the header does ([`Self::update_catalog`]).
+			if track.flavor.has_composition_time() {
+				self.shift = self.shift.max(config.reorder.map_or(0, u32::from));
+			}
+			track.fallback_description = fallback_description(&config);
+			track.dts_reserve = dts_reserve(&config);
+			track.config = Some(config);
+			self.replaced.insert(track.replace(name, source));
+			continued = true;
+		}
+		for index in 0..self.audio.len() {
+			let track = &self.audio[index];
+			if track.read != Read::Lost {
+				continue;
+			}
+			let Some((name, config)) = self
+				.listed
+				.audio
+				.ranked()
+				.find(|(name, config)| {
+					audio_flavor(config).ok() == Some(track.flavor) && self.unread(&self.audio, name, &config.container)
+				})
+				.map(|(name, config)| (name.clone(), config.clone()))
+			else {
+				continue;
+			};
+			let Some(source) = ExportSource::for_audio(&self.source, &name, &config, self.delay)? else {
+				continue;
+			};
+			self.replaced.insert(self.audio[index].replace(name, source));
+			continued = true;
+		}
+		Ok(continued)
+	}
+
+	/// Whether rendition `name`, carried in `container`, is free to continue a failed track among
+	/// `tracks`: none reads it, and none left it after it failed.
+	fn unread(&self, tracks: &[FlvTrack], name: &str, container: &Container) -> bool {
+		matches!(
+			container,
+			Container::Legacy | Container::Loc | Container::Raw | Container::Cts
+		) && !self.replaced.contains(name)
+			&& !tracks.iter().any(|track| track.name == name)
+	}
+
+	fn update_catalog(&mut self, mut catalog: Catalog) -> crate::Result<()> {
+		self.source.retain_selectable(&mut catalog);
 
 		// A single-track FLV stream binds one rendition of each kind; multitrack
 		// binds them all.
 		//
-		// Only bind before the header is emitted: the sequence-header (config) tags
-		// go out with the header, and there's no in-band way to introduce a new
-		// track's config mid-stream, so a rendition first seen afterward is left
-		// unmuxed rather than emitted as undecodable config-less frames. Until then a
-		// single-track stream rebinds to a better-ranked video rendition.
+		// Only bind before the header is emitted: the header announces the stream's
+		// tracks, so a rendition first seen afterward is left unmuxed. Until then a
+		// single-track stream rebinds to a better-ranked rendition. A bound rendition the
+		// catalog moves to another track follows it, under a new sequence-header tag when
+		// its config record changes.
+		for track in &mut self.video {
+			if let Some(config) = catalog.video.renditions.get(&track.name) {
+				// A depth declared after the header deepens the shift, so its group's first DTS stays
+				// at or past zero. The shift never shrinks, so tag times keep increasing.
+				if self.header_emitted && track.flavor.has_composition_time() {
+					self.shift = self.shift.max(config.reorder.map_or(0, u32::from));
+				}
+				track.config = Some(config.clone());
+			}
+		}
+		self.replaced
+			.retain(|name| catalog.video.renditions.contains_key(name) || catalog.audio.renditions.contains_key(name));
+		self.listed = catalog.clone();
 		if !self.header_emitted {
 			self.bind_video(&catalog)?;
 			self.bind_audio(&catalog)?;
-		} else if self.multitrack
-			&& (catalog.video.renditions.len() > self.video.len() || catalog.audio.renditions.len() > self.audio.len())
-		{
-			tracing::warn!("ignoring FLV rendition that appeared after the stream header");
+		} else {
+			self.rebind(&catalog)?;
+			self.replace_lost()?;
+			if self.multitrack
+				&& (catalog.video.renditions.len() > self.video.len()
+					|| catalog.audio.renditions.len() > self.audio.len())
+			{
+				tracing::warn!("ignoring FLV rendition that appeared after the stream header");
+			}
 		}
 
 		// A bound track leaving the catalog is read to its own end rather than refused. A
 		// publisher retires a rendition as its track finishes or drops, and the catalog
 		// update races that end on another stream, so only the track's end can say which it
 		// was: a finish ends it cleanly, and a drop is the error the export reports.
+		// Only binding adds tracks, so the clock waits on the bound set as of this update.
+		self.jitter.expect(
+			(0..self.video.len())
+				.map(|i| (0, i))
+				.chain((0..self.audio.len()).map(|i| (1, i))),
+		);
 		Ok(())
 	}
 
-	fn bind_video(&mut self, catalog: &Catalog) -> anyhow::Result<()> {
+	/// Move each bound track the catalog moved to another track or broadcast onto it. The tag
+	/// shape is fixed by the header, so the new track must carry the same codec.
+	fn rebind(&mut self, catalog: &Catalog) -> crate::Result<()> {
+		for track in &mut self.video {
+			let Some(config) = catalog.video.renditions.get(&track.name) else {
+				continue;
+			};
+			if track.read == Read::Omitted || track.source.reads(&self.source, &track.name, config) {
+				continue;
+			}
+			if video_flavor(config)? != track.flavor {
+				return Err(Error::CodecChanged(track.name.clone()).into());
+			}
+			ensure_legacy(&config.container, "video", &track.name)?;
+			if let Some(source) = ExportSource::for_video(&self.source, &track.name, config, self.delay)? {
+				track.fallback_description = fallback_description(config);
+				track.dts_reserve = dts_reserve(config);
+				track.rebind(source);
+			}
+		}
+		for track in &mut self.audio {
+			let Some(config) = catalog.audio.renditions.get(&track.name) else {
+				continue;
+			};
+			if track.read == Read::Omitted || track.source.reads(&self.source, &track.name, config) {
+				continue;
+			}
+			if audio_flavor(config)? != track.flavor {
+				return Err(Error::CodecChanged(track.name.clone()).into());
+			}
+			ensure_legacy(&config.container, "audio", &track.name)?;
+			if let Some(source) = ExportSource::for_audio(&self.source, &track.name, config, self.delay)? {
+				track.rebind(source);
+			}
+		}
+		Ok(())
+	}
+
+	fn bind_video(&mut self, catalog: &Catalog) -> crate::Result<()> {
 		let renditions: Vec<_> = if self.multitrack {
 			// Name order (the catalog is a BTreeMap), so each keeps a stable track id.
 			catalog.video.renditions.iter().collect()
@@ -355,20 +816,16 @@ impl Export {
 			// rank order so a catalog with nothing FLV carries fails on its best one.
 			let mut ranked: Vec<_> = catalog.video.ranked().collect();
 			ranked.sort_by_key(|(_, config)| {
-				video_flavor(config).is_err() || !matches!(config.container, Container::Legacy | Container::Loc)
+				video_flavor(config).is_err()
+					|| !matches!(
+						config.container,
+						Container::Legacy | Container::Loc | Container::Raw | Container::Cts
+					)
 			});
 			ranked
 		};
 
-		// Before the header, a single-track stream follows the best rendition, so a
-		// snapshot that lacks it doesn't fix the pick. Dropping the bound track
-		// unsubscribes it; nothing was emitted from it yet.
-		if !self.multitrack
-			&& let Some((best, _)) = renditions.first()
-			&& self.video.first().is_some_and(|t| &t.name != *best)
-		{
-			self.video.clear();
-		}
+		unbind(&mut self.video, &renditions, self.multitrack, &self.source);
 
 		for (name, config) in renditions {
 			if !self.multitrack && !self.video.is_empty() {
@@ -379,33 +836,51 @@ impl Export {
 			}
 			let flavor = video_flavor(config)?;
 			ensure_legacy(&config.container, "video", name)?;
-			// AV1's av1C is optional in the catalog; synthesize one from the codec
-			// struct so the enhanced SequenceStart tag always has a config record.
-			let fallback_description = match (&config.codec, config.description.as_ref()) {
-				(VideoCodec::AV1(av1), None) => Some(Bytes::copy_from_slice(&av1c_bytes(av1))),
-				_ => None,
-			};
-			let Some(source) = ExportSource::for_video(&self.source, name, config, self.max_age)? else {
+			let fallback_description = fallback_description(config);
+			let Some(source) = ExportSource::for_video(&self.source, name, config, self.delay)? else {
 				continue;
 			};
-			let track_id = u8::try_from(self.video.len()).context("too many FLV video tracks")?;
+			let track_id = u8::try_from(self.video.len()).map_err(|_| Error::TooManyTracks("video"))?;
 			self.video.push(FlvTrack {
 				name: name.clone(),
 				track_id,
 				source,
 				pending: None,
-				finished: false,
+				empty: kio::clock::now(),
+				read: Read::Live,
 				flavor,
 				fallback_description,
+				config: Some(config.clone()),
+				declared: None,
 				dts_reserve: dts_reserve(config),
 				last_dts: None,
+				announced: None,
 			});
 		}
 		Ok(())
 	}
 
-	fn bind_audio(&mut self, catalog: &Catalog) -> anyhow::Result<()> {
-		for (name, config) in &catalog.audio.renditions {
+	fn bind_audio(&mut self, catalog: &Catalog) -> crate::Result<()> {
+		let renditions: Vec<_> = if self.multitrack {
+			// Name order (the catalog is a BTreeMap), so each keeps a stable track id.
+			catalog.audio.renditions.iter().collect()
+		} else {
+			// The best rendition FLV can carry, whatever the names. The rest follow in
+			// rank order so a catalog with nothing FLV carries fails on its best one.
+			let mut ranked: Vec<_> = catalog.audio.ranked().collect();
+			ranked.sort_by_key(|(_, config)| {
+				audio_flavor(config).is_err()
+					|| !matches!(
+						config.container,
+						Container::Legacy | Container::Loc | Container::Raw | Container::Cts
+					)
+			});
+			ranked
+		};
+
+		unbind(&mut self.audio, &renditions, self.multitrack, &self.source);
+
+		for (name, config) in renditions {
 			if !self.multitrack && !self.audio.is_empty() {
 				tracing::warn!("FLV export only supports one audio track; ignoring the rest (enable multitrack)");
 				break;
@@ -415,44 +890,51 @@ impl Export {
 			}
 			let flavor = audio_flavor(config)?;
 			ensure_legacy(&config.container, "audio", name)?;
-			let Some(source) = ExportSource::for_audio(&self.source, name, config, self.max_age)? else {
+			let Some(source) = ExportSource::for_audio(&self.source, name, config, self.delay)? else {
 				continue;
 			};
-			let track_id = u8::try_from(self.audio.len()).context("too many FLV audio tracks")?;
+			let track_id = u8::try_from(self.audio.len()).map_err(|_| Error::TooManyTracks("audio"))?;
 			self.audio.push(FlvTrack {
 				name: name.clone(),
 				track_id,
 				source,
 				pending: None,
-				finished: false,
+				empty: kio::clock::now(),
+				read: Read::Live,
 				flavor,
 				fallback_description: None,
+				config: None,
+				declared: None,
 				dts_reserve: 0,
 				last_dts: None,
+				announced: None,
 			});
 		}
 		Ok(())
 	}
 
-	/// Header is ready once at least one track is bound and every bound track's
-	/// [`ExportSource`] has resolved its codec config (from the catalog
-	/// `description` or synthesized by the Avc3 transform).
+	/// Header is ready once a bound track and every bound track still reading has resolved its
+	/// codec config through its [`ExportSource`] (from the catalog `description` or synthesized by
+	/// the Avc3 transform).
 	fn header_ready(&self) -> bool {
-		self.has_tracks() && self.tracks().all(|t| t.source.header_ready())
+		// A track that ended before its codec config has no sequence header, and holds nothing back.
+		self.tracks().any(|t| t.source.header_ready()) && self.tracks().all(|t| t.finished() || t.source.header_ready())
 	}
 
 	/// Build the FLV file header plus every bound track's sequence-header tag.
-	fn build_header(&self) -> anyhow::Result<Bytes> {
+	fn build_header(&mut self) -> crate::Result<Bytes> {
 		let mut out = BytesMut::new();
 
 		// FLV file header: signature, version 1, type flags, data offset = 9.
 		out.put_slice(b"FLV");
 		out.put_u8(1);
+		// A track that ended before its codec config is left out: it has nothing to announce.
+		let declared = |track: &FlvTrack| !track.finished() || track.source.header_ready();
 		let mut flags = 0u8;
-		if !self.video.is_empty() {
+		if self.video.iter().any(declared) {
 			flags |= 0x01;
 		}
-		if !self.audio.is_empty() {
+		if self.audio.iter().any(declared) {
 			flags |= 0x04;
 		}
 		out.put_u8(flags);
@@ -460,54 +942,60 @@ impl Export {
 		// PreviousTagSize0 is always zero.
 		out.put_u32(0);
 
-		for track in &self.video {
-			if let Some(body) = self.video_sequence_header(track)? {
-				write_tag(&mut out, TAG_VIDEO, 0, &body)?;
+		for track in self.video.iter().chain(&self.audio).filter(|track| declared(track)) {
+			if let Some(config) = track.config_record()? {
+				let (tag_type, body) = self.sequence_header(track, &config);
+				write_tag(&mut out, tag_type, 0, &body)?;
 			}
 		}
-		for track in &self.audio {
-			if let Some(body) = self.audio_sequence_header(track)? {
-				write_tag(&mut out, TAG_AUDIO, 0, &body)?;
+		for track in self.video.iter_mut().chain(&mut self.audio) {
+			match declared(track) {
+				true => track.announced = track.config_record()?,
+				false => track.read = Read::Omitted,
 			}
 		}
+		// A group decodes its first `reorder` frames a millisecond apart before its earliest
+		// presentation, so the deepest declaration bounds how far before zero a DTS can fall.
+		self.shift = self
+			.video
+			.iter()
+			.filter(|track| track.flavor.has_composition_time())
+			.filter_map(|track| track.config.as_ref()?.reorder)
+			.max()
+			.map_or(0, u32::from);
 
 		Ok(out.freeze())
 	}
 
-	/// Pick the track with the smallest pending FLV tag timestamp. Returns whether
-	/// it's a video track and its index within that kind, or `None` if no frame is
-	/// pending. Video wins ties, matching the single-track interleave.
-	fn pick_next_track(&self) -> anyhow::Result<Option<(bool, usize)>> {
-		let mut best: Option<(u32, bool, usize)> = None;
-		for (index, track) in self.video.iter().enumerate() {
-			if let Some(frame) = &track.pending {
-				let ts = track.tag_timestamp(frame)?;
-				if best.is_none_or(|(b, _, _)| ts < b) {
-					best = Some((ts, true, index));
-				}
-			}
-		}
-		for (index, track) in self.audio.iter().enumerate() {
-			if let Some(frame) = &track.pending {
-				let ts = frame_timestamp_ms(frame)?;
-				if best.is_none_or(|(b, _, _)| ts < b) {
-					best = Some((ts, false, index));
-				}
-			}
-		}
-		Ok(best.map(|(_, is_video, index)| (is_video, index)))
-	}
-
-	/// Encode one frame as a single FLV tag.
-	fn encode_frame(&mut self, is_video: bool, index: usize, frame: Frame) -> anyhow::Result<Bytes> {
+	/// Encode one frame as a single FLV tag, after the sequence-header tag announcing its
+	/// config record when the last one announced another.
+	fn encode_frame(&mut self, is_video: bool, index: usize, tag: Tag) -> crate::Result<Bytes> {
+		let Tag {
+			frame,
+			timestamp: timestamp_ms,
+			presentation: pts_ms,
+			record,
+			bill,
+		} = tag;
 		let mut out = BytesMut::with_capacity(TAG_HEADER_LEN + frame.payload.len() + 8);
+		let track = match is_video {
+			true => &self.video[index],
+			false => &self.audio[index],
+		};
+		if let Some(record) = record.filter(|record| track.announced.as_ref() != Some(record)) {
+			let (tag_type, body) = self.sequence_header(track, &record);
+			write_tag(&mut out, tag_type, timestamp_ms, &body)?;
+			let tracks = match is_video {
+				true => &mut self.video,
+				false => &mut self.audio,
+			};
+			tracks[index].announced = Some(record);
+		}
 		let multitrack = self.multitrack;
 		if is_video {
-			let track = &mut self.video[index];
+			let track = &self.video[index];
 			let flavor = track.flavor;
 			let track_id = track.track_id;
-			let pts_ms = frame_timestamp_ms(&frame)?;
-			let timestamp_ms = track.tag_timestamp(&frame)?;
 			let frame_type = if frame.keyframe {
 				FRAME_TYPE_KEY
 			} else {
@@ -548,16 +1036,12 @@ impl Export {
 					}
 				}
 			}
-			if flavor.has_composition_time() {
-				track.last_dts = Some(timestamp_ms);
-			}
 			body.put_slice(&frame.payload);
 			write_tag(&mut out, TAG_VIDEO, timestamp_ms, &body)?;
 		} else {
 			let track = &self.audio[index];
 			let flavor = track.flavor;
 			let track_id = track.track_id;
-			let timestamp_ms = frame_timestamp_ms(&frame)?;
 			let mut body = BytesMut::with_capacity(7 + frame.payload.len());
 			if multitrack {
 				body.put_u8((AUDIO_FORMAT_EX << 4) | AUDIO_PACKET_MULTITRACK);
@@ -584,25 +1068,27 @@ impl Export {
 			body.put_slice(&frame.payload);
 			write_tag(&mut out, TAG_AUDIO, timestamp_ms, &body)?;
 		}
+		// Only once encoding can no longer fail, so a frame the export errors on counts nothing.
+		bill.deliver(frame.payload.len() as u64);
 		Ok(out.freeze())
 	}
 
-	/// Build the FLV video sequence-header tag body for `track`, or `None` for
-	/// codecs that carry their config in band (VP9).
-	fn video_sequence_header(&self, track: &FlvTrack) -> anyhow::Result<Option<BytesMut>> {
-		let Some(config) = track.config_record()? else {
-			return Ok(None);
+	/// The tag type and body of the sequence-header tag announcing `config` for `track`.
+	fn sequence_header(&self, track: &FlvTrack, config: &[u8]) -> (u8, BytesMut) {
+		let tag_type = match track.flavor.is_video() {
+			true => TAG_VIDEO,
+			false => TAG_AUDIO,
 		};
 		let mut body = BytesMut::new();
 		if self.multitrack {
 			ex_multitrack_sequence_start(
 				&mut body,
-				TAG_VIDEO,
+				tag_type,
 				&track.flavor.multitrack_fourcc(),
 				track.track_id,
 				config,
 			);
-			return Ok(Some(body));
+			return (tag_type, body);
 		}
 		match track.flavor {
 			Flavor::Avc => {
@@ -613,32 +1099,6 @@ impl Export {
 			}
 			Flavor::Hevc => ex_video_sequence_start(&mut body, b"hvc1", config),
 			Flavor::Av1 => ex_video_sequence_start(&mut body, b"av01", config),
-			// Codecs with no out-of-band record are filtered out by `config_record`.
-			Flavor::Vp9 | Flavor::Aac | Flavor::Mp3 | Flavor::Opus | Flavor::Ac3 | Flavor::Eac3 => {
-				unreachable!("no video sequence header for {:?}", track.name)
-			}
-		}
-		Ok(Some(body))
-	}
-
-	/// Build the FLV audio sequence-header tag body for `track`, or `None` for
-	/// codecs that carry their config in band (MP3 / AC-3 / E-AC-3).
-	fn audio_sequence_header(&self, track: &FlvTrack) -> anyhow::Result<Option<BytesMut>> {
-		let Some(config) = track.config_record()? else {
-			return Ok(None);
-		};
-		let mut body = BytesMut::new();
-		if self.multitrack {
-			ex_multitrack_sequence_start(
-				&mut body,
-				TAG_AUDIO,
-				&track.flavor.multitrack_fourcc(),
-				track.track_id,
-				config,
-			);
-			return Ok(Some(body));
-		}
-		match track.flavor {
 			Flavor::Aac => {
 				body.put_u8(AAC_AUDIO_TAG_HEADER);
 				body.put_u8(AAC_SEQUENCE_HEADER);
@@ -650,11 +1110,11 @@ impl Export {
 				body.put_slice(config);
 			}
 			// Codecs with no out-of-band record are filtered out by `config_record`.
-			Flavor::Mp3 | Flavor::Ac3 | Flavor::Eac3 | Flavor::Avc | Flavor::Hevc | Flavor::Av1 | Flavor::Vp9 => {
-				unreachable!("no audio sequence header for {:?}", track.name)
+			Flavor::Vp9 | Flavor::Mp3 | Flavor::Ac3 | Flavor::Eac3 => {
+				unreachable!("no sequence header for {:?}", track.name)
 			}
 		}
-		Ok(Some(body))
+		(tag_type, body)
 	}
 }
 
@@ -662,13 +1122,13 @@ impl Export {
 ///
 /// Errors if `body` exceeds FLV's 24-bit `DataSize` field (16 MiB), which would
 /// otherwise be silently truncated into a corrupt header.
-fn write_tag(out: &mut BytesMut, tag_type: u8, timestamp_ms: u32, body: &[u8]) -> anyhow::Result<()> {
+fn write_tag(out: &mut BytesMut, tag_type: u8, timestamp_ms: u32, body: &[u8]) -> crate::Result<()> {
 	let size: u32 = body
 		.len()
 		.try_into()
 		.ok()
 		.filter(|n| *n <= 0x00FF_FFFF)
-		.context("FLV tag body exceeds the 24-bit DataSize limit")?;
+		.ok_or(Error::TagTooLarge(body.len()))?;
 	out.put_u8(tag_type);
 	out.put_slice(&size.to_be_bytes()[1..]); // 24-bit data size
 	out.put_slice(&timestamp_ms.to_be_bytes()[1..]); // 24-bit timestamp (low)
@@ -679,69 +1139,84 @@ fn write_tag(out: &mut BytesMut, tag_type: u8, timestamp_ms: u32, body: &[u8]) -
 	Ok(())
 }
 
-fn ensure_legacy(container: &Container, kind: &str, name: &str) -> anyhow::Result<()> {
+fn ensure_legacy(container: &Container, kind: &'static str, name: &str) -> crate::Result<()> {
 	match container {
-		Container::Legacy | Container::Loc => Ok(()),
-		Container::Cmaf { .. } => anyhow::bail!("FLV export does not support CMAF {kind} track '{name}'"),
-		Container::Unknown(unknown) => anyhow::bail!(
-			"FLV export does not support container '{}' on {kind} track '{name}'",
-			unknown.kind().unwrap_or("<missing>")
-		),
+		Container::Legacy | Container::Loc | Container::Raw | Container::Cts => Ok(()),
+		Container::Cmaf { .. } => Err(Error::UnsupportedContainer {
+			kind,
+			name: name.to_string(),
+			container: "cmaf".to_string(),
+		}
+		.into()),
+		other => Err(Error::UnsupportedContainer {
+			kind,
+			name: name.to_string(),
+			container: crate::error::container_kind(other),
+		}
+		.into()),
 	}
 }
 
-fn video_flavor(config: &hang::catalog::VideoConfig) -> anyhow::Result<Flavor> {
+/// AV1's av1C is optional in the catalog, so synthesize one from the codec struct and the
+/// enhanced SequenceStart tag always has a config record.
+fn fallback_description(config: &hang::catalog::VideoConfig) -> Option<Bytes> {
+	match (&config.codec, config.description.as_ref()) {
+		(VideoCodec::AV1(av1), None) => Some(Bytes::copy_from_slice(&av1c_bytes(av1))),
+		_ => None,
+	}
+}
+
+fn video_flavor(config: &hang::catalog::VideoConfig) -> crate::Result<Flavor> {
 	match &config.codec {
 		VideoCodec::H264(_) => Ok(Flavor::Avc),
 		VideoCodec::H265(_) => Ok(Flavor::Hevc),
 		VideoCodec::AV1(_) => Ok(Flavor::Av1),
 		VideoCodec::VP9(_) => Ok(Flavor::Vp9),
-		other => anyhow::bail!("FLV export does not support video codec {other:?}"),
+		other => Err(Error::UnsupportedVideoCodec(other.to_string()).into()),
 	}
 }
 
-fn audio_flavor(config: &hang::catalog::AudioConfig) -> anyhow::Result<Flavor> {
+fn audio_flavor(config: &hang::catalog::AudioConfig) -> crate::Result<Flavor> {
 	match &config.codec {
 		AudioCodec::AAC(_) => Ok(Flavor::Aac),
 		AudioCodec::Mp3 => Ok(Flavor::Mp3),
 		AudioCodec::Opus => Ok(Flavor::Opus),
 		AudioCodec::Ac3 => Ok(Flavor::Ac3),
 		AudioCodec::Ec3 => Ok(Flavor::Eac3),
-		other => anyhow::bail!("FLV export does not support audio codec {other:?}"),
+		other => Err(Error::UnsupportedAudioCodec(other.to_string()).into()),
 	}
 }
 
-fn frame_timestamp_ms(frame: &Frame) -> anyhow::Result<u32> {
-	frame
-		.timestamp
-		.as_millis()
-		.try_into()
-		.context("FLV timestamp exceeds 32 bits")
+/// The frame's presentation time on the tag clock, `shift` milliseconds past its own.
+fn frame_timestamp_ms(frame: &Frame, shift: u32) -> crate::Result<u32> {
+	u32::try_from(frame.timestamp.as_millis()?)
+		.ok()
+		.and_then(|pts| pts.checked_add(shift))
+		.ok_or_else(|| Error::TimestampRange.into())
 }
 
-fn composition_time(pts: u32, dts: u32) -> anyhow::Result<i32> {
+fn composition_time(pts: u32, dts: u32) -> crate::Result<i32> {
 	let cts = i64::from(pts) - i64::from(dts);
 	i32::try_from(cts)
 		.ok()
 		.filter(|cts| (-0x80_0000..=0x7f_ffff).contains(cts))
-		.context("FLV composition time exceeds signed 24 bits")
+		.ok_or_else(|| Error::CompositionTimeRange.into())
 }
 
-fn write_i24(out: &mut BytesMut, value: i32) -> anyhow::Result<()> {
-	anyhow::ensure!(
-		(-0x80_0000..=0x7f_ffff).contains(&value),
-		"FLV composition time exceeds signed 24 bits"
-	);
+fn write_i24(out: &mut BytesMut, value: i32) -> crate::Result<()> {
+	if !(-0x80_0000..=0x7f_ffff).contains(&value) {
+		return Err(Error::CompositionTimeRange.into());
+	}
 	out.put_slice(&(value as u32).to_be_bytes()[1..]);
 	Ok(())
 }
 
-fn author_dts(pts: u32, reserve: u32, last: Option<u32>) -> anyhow::Result<u32> {
+fn author_dts(pts: u32, reserve: u32, last: Option<u32>) -> crate::Result<u32> {
 	let mut dts = pts.saturating_sub(reserve);
 	if let Some(prev) = last
 		&& dts <= prev
 	{
-		dts = prev.checked_add(1).context("FLV DTS exceeds 32 bits")?;
+		dts = prev.checked_add(1).ok_or(Error::TimestampRange)?;
 	}
 	Ok(dts)
 }
@@ -781,12 +1256,12 @@ fn ex_multitrack_sequence_start(body: &mut BytesMut, tag_type: u8, fourcc: &[u8;
 /// Build a minimal `AV1CodecConfigurationRecord` (av1C) from the catalog AV1
 /// struct, with an empty `configOBUs` (the sequence header is carried in band).
 fn av1c_bytes(av1: &AV1) -> [u8; 4] {
-	let high_bitdepth = av1.bitdepth >= 10;
-	let twelve_bit = av1.bitdepth >= 12;
+	let high_bitdepth = av1.bit_depth >= 10;
+	let twelve_bit = av1.bit_depth >= 12;
 	[
 		0x81, // marker (1) + version (1)
 		((av1.profile & 0x07) << 5) | (av1.level & 0x1f),
-		((av1.tier == 'H') as u8) << 7
+		((av1.tier == hang::catalog::Tier::High) as u8) << 7
 			| (high_bitdepth as u8) << 6
 			| (twelve_bit as u8) << 5
 			| (av1.mono_chrome as u8) << 4

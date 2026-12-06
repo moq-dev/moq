@@ -26,60 +26,78 @@ SPM resolves `MoqFFI` (and its prebuilt `MoqFFI.xcframework`, attached to the ma
 ```swift
 import Moq
 
-let client = Client()
+let client = try Client()
 let session = try await client.connect(to: "https://relay.example.com")
 
 // session.publish and session.consume are always populated: by whatever
-// origin you wired via setPublish / setConsume before connect, or by a fresh
+// origin you passed as Client(publish:consume:), or by a fresh
 // auto-created one. The duplex no-config path (the typical client) shares one
 // origin between both sides.
-let announced = try session.consume.announced(prefix: "demos/", filter: "*/camera")
-for try await announcement in announced {
-    // Prefix stays origin-relative; captures reports what * matched.
+let announced = try session.consume.announced(prefix: "demos")
+for try await event in announced {
+    // The listing reports each path once while it stays present, even as its publisher
+    // restarts; `session.consume.follow(path:)` hands out each new run, or nil once it
+    // goes offline.
+    guard case .present(let announcement) = event else { continue }
+    // Prefix stays origin-relative: every path at or beneath `demos`.
     print("got broadcast \(announcement.prefix)")
-    print("captures \(announcement.captures ?? [])")
 
-    let broadcast = try await session.consume.requestBroadcast(path: announcement.prefix)
-    let catalog = try await broadcast.subscribeCatalog()
+    let broadcast = try await session.consume.request(path: announcement.prefix)
+    let catalog = try await Media.CatalogConsumer.subscribe(broadcast: broadcast)
     for try await update in catalog {
         print("catalog: \(update)")
     }
 }
 
 session.shutdown()
+try await session.closed()
 ```
 
 To publish through the auto-created origin:
 
 ```swift
-let broadcast = try session.publish.createBroadcast(path: "my-stream")
-// ... configure tracks on broadcast ...
-try broadcast.announce() // unannounced broadcasts are invisible
+let route = try session.publish.route(path: "my-stream", hidden: true)
+// ... configure tracks on route.broadcast ...
+try route.announce() // hidden routes are invisible; hold the route while it should stay announced
 ```
 
-Cancelling the surrounding Swift `Task` propagates through to the underlying `cancel()` calls on each consumer. `session.shutdown()` is an alias for `cancel(code: 0)` (code 0 means "no error"). `try await session.drain()` instead drains finished tracks within one second before closing, and throws if the drain fails.
+Cancelling the surrounding Swift `Task` propagates through to the underlying `cancel()` calls on each consumer. `session.shutdown()` requests a drain immediately; `try await session.closed()` waits for it and throws on delivery failure. `cancel(code: 0)` remains immediate.
 
-A note on enum casing: `MoqError` keeps Rust's PascalCase variants, each carrying `message: String` (e.g. `MoqError.Closed(message: "...")`); plain enums round-trip to lowerCamelCase (`AudioSampleFormat.s16`). Audio codecs are objects with constructors (`AudioCodec.opus()`).
+A note on enum casing: `MoqError` keeps Rust's PascalCase variants, some with no payload (`MoqError.Closed`) and some carrying named fields (`MoqError.Transport(reason: "...")`); plain enums round-trip to lowerCamelCase (`Video.Backend.software`). Selectors Rust can add to are objects with constructors (`Audio.Codec.opus()`, `Audio.SampleFormat.f32()`, `Video.Codec.h264()`, `Compression.deflate()`), and enums Rust can add to (`Transport`, `Video.Surface`, `ConnectionPhase`, `AnnounceEvent`, `Json.WindowEvent`, and each media `Read`) carry an `.unknown` case for what this version cannot name yet, so a `switch` over them needs a case for it.
 
 ## API shape
 
-The wrapper fully wraps every stateful handle (`Client`, `Session`, `BroadcastProducer`, `TrackConsumer`, …) and re-exports the plain data records/enums under de-prefixed names via typealias (`Frame`, `Catalog`, `Audio`, `Container`, …). Because the records are typealiased, new fields on the `moq-ffi` side flow through automatically; only new FFI *methods* need a matching wrapper method.
+The wrapper fully wraps every stateful handle (`Client`, `Session`, `BroadcastProducer`, `TrackConsumer`, …) and re-exports the plain data records/enums under de-prefixed names via typealias (`Frame`, `Media.Catalog`, `Media.Audio`, `Media.Container`, …). Because the records are typealiased, new fields on the `moq-ffi` side flow through automatically; only new FFI *methods* need a matching wrapper method.
 
-Every consumer conforms to `AsyncSequence`, so `for try await x in consumer` works directly. `TrackConsumer` iterates groups in sequence order; use its `groupsAsArrived` property for arrival order.
+Every consumer conforms to `AsyncSequence`, so `for try await x in consumer` works directly. `TrackConsumer` iterates groups in start order; use its `groupsAsArrived` property for arrival order.
 
 Incoming server `Request` values expose the query-free `path` before acceptance. It is consistent across transports and is empty for the root or missing path. The encoded `query` may contain credentials.
 
-Raw tracks also expose best-effort datagrams: `TrackProducer.appendDatagram(_:timestampUs:)`
-returns the assigned sequence number, `TrackConsumer.recvDatagram()` receives one datagram,
-and `TrackConsumer.datagrams` streams them in arrival order. Payloads are capped at 1200 bytes.
-Datagrams require a datagram-capable transport and lite-05 or newer moq-lite, or moq-transport;
-pre-lite-05, WebSocket, and TCP paths do not deliver them, and there is no stream fallback.
+Create a separate live track with `BroadcastProducer.createDatagrams(name:info:)` and
+subscribe with `BroadcastConsumer.datagrams(name:)`. `DatagramProducer.write(_:timestamp:)`
+keys each datagram by its timestamp, and `DatagramConsumer.recv()` or its
+`AsyncSequence` reads in arrival order. Demand is aggregate subscriber `priority()` /
+`priorityChanged(last:)`; `BroadcastRequests.datagrams()` handles on-demand tracks.
+Keep payloads below the path MTU. Delivery needs a datagram-capable transport and lite-05
+or newer, with no stream fallback. A stream track of the same name is independent.
 
-JSON tracks carry your own `Codable` types with the framing handled for you. You opt into one of two
-distinct modes: `publishJsonSnapshot`/`subscribeJsonSnapshot` (lossy latest-value, a subscriber only
-sees the newest value) or `publishJsonStream`/`subscribeJsonStream` (lossless append-log, every record
-preserved in order). Values encode/decode at the boundary with `JSONEncoder`/`JSONDecoder`; the consumer
-is an `AsyncSequence` of the decoded type. Pass matching `compression` on both sides.
+On lite-05/06, a local datagram handler is asked for an on-demand name without waiting
+for the stream handler, and answers it unless a stream track of that name is published. A
+relayed broadcast asks its upstream for the datagram track only once the stream track is
+not found. lite-07 uses independent requests.
+
+JSON tracks live under the `Json` namespace, mirroring the `moq-json` crate, and carry your own
+`Codable` types with the framing handled for you. Each type wraps a track: a producer takes over a
+`TrackProducer` and advertises it in the broadcast's catalog, and a consumer takes over a
+`TrackConsumer`, except `Json.SnapshotConsumer(broadcast:name:priority:delay:)`, which subscribes itself at its
+`delay` (zero by default). You opt into one of three distinct modes: `Json.SnapshotProducer`/`Json.SnapshotConsumer`
+(lossy latest-value, a subscriber only sees the newest value), `Json.StreamProducer`/`Json.StreamConsumer`
+(lossless append-log, every record preserved in order), or `Json.WindowProducer`/`Json.WindowConsumer`
+(a sliding window of records a reader can join at any point, not advertised in the catalog). Values encode/decode at the boundary with
+`JSONEncoder`/`JSONDecoder`; the consumer is an `AsyncSequence` of the decoded type. Publish the
+track with `TrackInfo(maxAge: 0, timescale: 1_000_000, compression: Compression.deflate())`; consumers read it the same either way. Every JSON write
+(snapshot update, stream append, window push or pop) takes a timestamp on the broadcast clock (`Media.CatalogProducer.now()`), so the
+track needs a timescale.
 
 ## Local development
 

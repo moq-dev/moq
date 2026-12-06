@@ -7,9 +7,8 @@ set -euo pipefail
 #
 # The case worth having a test for is recovery. Publishing lands a branch and a
 # tag, and the patch number is derived only when the staged tree differs from
-# the mirror, so a tag that failed to land used to strand that content: the
-# retry matched HEAD, said "nothing to publish", and never asked which tag was
-# missing.
+# the mirror, so a tag that failed to land would strand that content unless
+# the retry notices which tag is missing instead of saying "nothing to publish".
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GO_DIR="$(cd "$SCRIPT_DIR/../../go" && pwd)"
@@ -22,6 +21,11 @@ if ! command -v rsync >/dev/null 2>&1; then
     echo "publish-wrapper test: no rsync on PATH, skipping" >&2
     exit 0
 fi
+
+# Keep the host's git config out: a global `tag.gpgsign = true`, for one, turns
+# the wrapper's `git tag` into a signed annotated tag that opens an editor and
+# fails. The scratch repos set the identity they need themselves.
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT

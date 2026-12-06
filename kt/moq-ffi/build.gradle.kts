@@ -64,28 +64,32 @@ kotlin {
     sourceSets {
         // Gradle 9.6 deprecates the `by getting` / `by creating` delegates,
         // and Kotlin DSL treats those as script compilation errors.
-        val commonMain = getByName("commonMain") {
-            dependencies {
-                implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
+        val commonMain =
+            getByName("commonMain") {
+                dependencies {
+                    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
+                }
             }
-        }
-        val commonTest = getByName("commonTest") {
-            dependencies {
-                implementation(kotlin("test"))
-                implementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0")
+        val commonTest =
+            getByName("commonTest") {
+                dependencies {
+                    implementation(kotlin("test"))
+                    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0")
+                }
             }
-        }
 
-        val jvmAndAndroidMain = create("jvmAndAndroidMain") {
-            dependsOn(commonMain)
-            dependencies {
-                // compileOnly: each platform's runtime adds its own JNA artifact.
-                compileOnly("net.java.dev.jna:jna:5.19.1")
+        val jvmAndAndroidMain =
+            create("jvmAndAndroidMain") {
+                dependsOn(commonMain)
+                dependencies {
+                    // compileOnly: each platform's runtime adds its own JNA artifact.
+                    compileOnly("net.java.dev.jna:jna:5.19.1")
+                }
             }
-        }
-        val jvmAndAndroidTest = create("jvmAndAndroidTest") {
-            dependsOn(commonTest)
-        }
+        val jvmAndAndroidTest =
+            create("jvmAndAndroidTest") {
+                dependsOn(commonTest)
+            }
 
         getByName("jvmMain") {
             dependsOn(jvmAndAndroidMain)
@@ -118,7 +122,8 @@ if (androidEnabled) {
         namespace = "dev.moq.ffi"
         compileSdk = 35
         defaultConfig {
-            minSdk = 24
+            // MediaCodec, the bindings' hardware video codec, needs API 26.
+            minSdk = 26
             ndk {
                 abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
             }
@@ -133,6 +138,8 @@ if (androidEnabled) {
             }
         }
         sourceSets.getByName("main").jniLibs.directories.add("src/androidMain/jniLibs")
+        // sh/kt/package.sh stages the Opus (kodecs-opus) notice here for the AAR's classes.jar.
+        sourceSets.getByName("main").resources.directories.add("src/androidMain/resources")
     }
 }
 
@@ -168,4 +175,9 @@ mavenPublishing {
             developerConnection.set("scm:git:ssh://git@github.com/moq-dev/moq.git")
         }
     }
+}
+
+// A child JVM needs the raw test runtime, including the native JNA resources.
+tasks.withType<Test>().configureEach {
+    systemProperty("moq.test.classpath", classpath.asPath)
 }

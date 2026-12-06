@@ -5,21 +5,24 @@ async function main() {
 	const origin = new Moq.Origin.Producer();
 	const connection = await Moq.Connection.connect({ url, consume: origin });
 
-	// Get the announced stream iterator
-	const announced = connection.announced();
+	// Own and close the origin announcement watch.
+	const announced = origin.announced();
+	const requests = new Map<Moq.Path.Valid, Moq.Origin.Following>();
 
 	// Discover broadcasts announced by the server
 	for await (const announcement of announced) {
-		if (announcement.kind === "retracted") continue;
+		if (announcement.kind !== "present" || requests.has(announcement.prefix)) continue;
 		console.log("New stream available:", announcement.prefix);
 
-		// Subscribe to new streams
-		const _broadcast = origin.request(announcement.prefix, { announced: true });
-
-		// Do something with the broadcast
+		// One request per path follows its publisher restarts until closed.
+		const request = origin.follow(announcement.prefix);
+		request.active.subscribe((broadcast) => console.log(request.path, broadcast ? "live" : "offline"));
+		requests.set(announcement.prefix, request);
 	}
 
-	connection.close();
+	for (const request of requests.values()) request.close();
+	announced.close();
+	await connection.close();
 	origin.close();
 }
 

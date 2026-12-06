@@ -1,0 +1,170 @@
+//! Every integration test, linked into one binary.
+//!
+//! Each `tests/*.rs` file is its own crate that links this package and its
+//! dependencies again, so add new integration tests here as a module.
+//! `drills.rs` stays apart so each drill sensitivity mutation rebuilds only
+//! the drills.
+//! Relay fixtures opt out of process signals with `with_signals(false)`: only
+//! `shutdown_signal` owns those signals, which reach every listener in this process.
+
+mod auth_lifetime;
+// Its listeners are the simulator (`test-support`) and the io_uring workers.
+#[cfg(any(feature = "test-support", uring))]
+mod bitrate_caps;
+mod cluster_close;
+#[cfg(feature = "test-support")]
+mod cluster_drain;
+mod cluster_fresh_port;
+mod cluster_idle;
+#[cfg(feature = "test-support")]
+mod cluster_two_sessions;
+#[cfg(feature = "test-support")]
+mod cluster_unknown;
+#[cfg(feature = "test-support")]
+mod connection;
+#[cfg(feature = "test-support")]
+mod drain;
+mod drain_dialed;
+mod embed;
+#[cfg(feature = "test-support")]
+mod goaway_cluster;
+mod handoff;
+mod hidden_cluster;
+mod implementation;
+mod lan_mesh;
+mod logs;
+mod memory;
+mod peer_limits;
+mod public_rules;
+#[cfg(feature = "test-support")]
+mod quic_sim;
+mod refusals;
+mod released_cli;
+mod runtime_uring;
+mod runtime_workers;
+mod session_revalidate;
+mod shutdown_signal;
+mod smoke;
+#[cfg(feature = "test-support")]
+mod stack;
+#[cfg(feature = "test-support")]
+mod stalled_reader;
+#[cfg(feature = "test-support")]
+mod stats_cache;
+mod tenant_matrix;
+#[cfg(feature = "test-support")]
+mod transport_peer_history;
+mod upstream_links;
+mod wire_stats;
+
+/// A certificate handle for a web stack, which only reads it to publish fingerprints.
+fn certificates() -> moq_tokio::tls::Certificates {
+	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("keypair");
+	let mut params = rcgen::CertificateParams::new(vec!["localhost".into()]).expect("cert params");
+	params.serial_number = Some(1u64.into());
+	let cert = params.self_signed(&key).expect("self-signed cert");
+	moq_tokio::tls::Certificates::from_pem(cert.pem().as_bytes()).expect("certificates")
+}
+
+/// Make the test runtime's clock one that only the test moves, wall time included, so
+/// the relay's timers fire only on `advance` while its sockets stay real. Call it before
+/// anything reads the clock.
+fn manual() -> kio::clock::Installed {
+	kio::clock::Manual::new().install(&tokio::runtime::Handle::current())
+}
+
+/// Build a cluster and spawn its driver, the way an embedding edge runs one. A
+/// failed driver panics its task.
+fn spawn_cluster(options: moq_relay::cluster::Options) -> moq_relay::cluster::Cluster {
+	let (cluster, driver) = moq_relay::cluster::Cluster::new(options).expect("cluster init");
+	tokio::spawn(async move {
+		if let Err(err) = driver.run().await {
+			panic!("cluster driver failed: {err:#}");
+		}
+	});
+	cluster
+}
+
+/// A millisecond track: the frames written here carry timestamps.
+fn timed() -> moq_net::track::Info {
+	moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)
+}
+
+/// A self-signed `localhost` certificate on disk, returning its certificate and key paths.
+fn certificate(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("keypair");
+	let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).expect("cert params");
+	params.serial_number = Some(1u64.into());
+	let cert = params.self_signed(&key).expect("self-signed cert");
+	let cert_path = dir.join("cert.pem");
+	let key_path = dir.join("key.pem");
+	std::fs::write(&cert_path, cert.pem()).expect("write cert");
+	std::fs::write(
+		&key_path,
+		pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
+	)
+	.expect("write key");
+	(cert_path, key_path)
+}
+
+/// A CA on disk plus a client certificate it signed, for mTLS. Returns the
+/// root, the client's certificate, and its key.
+fn signed_client(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+	let ca_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("ca keypair");
+	let mut ca_params = rcgen::CertificateParams::new(Vec::new()).expect("ca params");
+	ca_params.serial_number = Some(1u64.into());
+	ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+	ca_params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign, rcgen::KeyUsagePurpose::CrlSign];
+	ca_params
+		.distinguished_name
+		.push(rcgen::DnType::CommonName, "moq test ca");
+	let ca = rcgen::CertifiedIssuer::self_signed(ca_params, ca_key).expect("self-signed ca");
+
+	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("client keypair");
+	let mut params = rcgen::CertificateParams::new(vec!["client.localhost".to_string()]).expect("client params");
+	params.serial_number = Some(1u64.into());
+	params.use_authority_key_identifier_extension = true;
+	params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+	let cert = params.signed_by(&key, &ca).expect("signed client cert");
+
+	let root_path = dir.join("ca.pem");
+	let cert_path = dir.join("client.pem");
+	let key_path = dir.join("client.key.pem");
+	std::fs::write(&root_path, ca.pem()).expect("write ca");
+	std::fs::write(&cert_path, cert.pem()).expect("write client cert");
+	std::fs::write(
+		&key_path,
+		pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
+	)
+	.expect("write client key");
+	(root_path, cert_path, key_path)
+}
+
+/// A one-shot client that trusts any certificate and dials from IPv4 loopback.
+fn client() -> moq_tokio::Client {
+	let mut config = moq_tokio::connect::Config::default();
+	config.tls.insecure = Some(true);
+	config.bind = Some("127.0.0.1:0".parse().expect("parse bind"));
+	config
+		.init(Default::default())
+		.expect("client init")
+		.with_reconnect(false)
+}
+
+/// The next route and whether it is active.
+async fn next_update(announced: &mut moq_net::origin::Routes) -> Option<(moq_net::announce::Announce, bool)> {
+	match announced.next().await? {
+		moq_net::origin::RouteEvent {
+			kind:
+				moq_net::origin::RouteKind::Start | moq_net::origin::RouteKind::Update | moq_net::origin::RouteKind::Restart,
+			announce: route,
+			..
+		} => Some((route, true)),
+		moq_net::origin::RouteEvent {
+			kind: moq_net::origin::RouteKind::End | moq_net::origin::RouteKind::Offline,
+			announce: route,
+			..
+		} => Some((route, false)),
+		other => panic!("unexpected route event {other:?}"),
+	}
+}

@@ -1,0 +1,93 @@
+# [M] Ship capture and playback
+
+## Goal
+
+A released `moq` binary can capture and play, and carries every video backend
+its platform can load without system libraries. Both features work and
+neither is reachable today: every distribution builds default features, and
+`capture` and `play` are not among them.
+
+## Plan
+
+Nix (`cargoExtraArgs = "-p moq-cli"`), Docker, winget, and
+`cargo install moq-cli` all build defaults, so `moq import capture` and
+`moq play` are unreachable for everyone who does not build from source. That
+is a packaging gap, not a documentation one: `doc/bin/cli.md` already
+documents the `--features capture` build.
+
+Decided 2026-10-26 (maintainer): defaults stay lean, and releases build
+everything. A default skips any feature that is expensive to build or relies
+on a system library, so `cargo build` and `cargo install moq-cli` stay fast
+and portable. moq-cli gains a `full` feature that turns on `capture`,
+`play`, `transcode`, `openh264`, `vaapi`, `nvidia`, and `v4l2` where the platform has it,
+and every distribution (the release binaries, Nix, Docker, winget, Homebrew)
+builds with it. `doc/bin/cli.md` tells source builders to pass
+`--features full`. This replaces the earlier plan to turn `capture` and
+`play` on by default.
+
+The individual sub-features stay, so a self-compiler can still pick a subset.
+`vaapi` and `nvidia` load their driver libraries at runtime (dlopen), so they
+belong in `full`. On Linux the microphone pulls ALSA through cpal at load
+time, which is why `full` waits on
+[ALSA without a load-time link](/quest/m3/capture-alsa-link.md); `play` pulls
+winit plus a GPU stack. macOS and Windows use OS frameworks and add nothing.
+
+Check each distribution actually builds: the Nix overlay needs those system
+dependencies present, and a Docker image without them fails at build rather
+than at run. Then verify the shipped artifact runs `moq devices`,
+`moq play`, and a `transcode` command on each platform, since a feature that compiles into the binary and
+then fails to open a device is the same gap one layer down.
+
+Also enable `v4l2` in the Linux ARM release builds, so a released binary on a
+Raspberry Pi 4 (or a 32-bit board on the armv7 release) publishes from `moq import capture` through the V4L2 M2M
+hardware encoder (`rs/moq-video/src/v4l2.rs`, already run on a Pi 4's
+`bcm2835-codec`) with no GStreamer detour. That Pi 4 run covered only
+640x360 once, so the Pi 4 check also covers `set_bitrate` on a running
+encoder (congestion control retunes through it) and 1080p, which codes as
+1088 rows and relies on the compose rectangle to crop back.
+
+`moq-cli.yml` already passes `linux-features: v4l2` to `release-binary.yml`,
+a no-op until `capture` is on; `full` replaces it there.
+
+Add a board hardware note to `doc/bin/cli.md` next to the capture build
+instructions: Raspberry Pi 5 has no video encoder and Jetson Orin Nano ships
+without NVENC; Pi 4, CM4, Zero 2 W, and Orin NX and above encode. RK3588
+encodes through rkmpp in a vendor kernel, not V4L2, so it stays on the
+`moq-gst` route.
+
+`pipewire` stays out of `full` (decided 2026-10-06, reaffirmed
+2026-10-26): it needs libpipewire-0.3 to load, the same load-time requirement
+[ALSA](/quest/m3/capture-alsa-link.md) removes. It joins once it loads lazily.
+Decided 2026-12-01 (maintainer, /quest-import of
+[moq-dev/kodecs#36](https://github.com/moq-dev/kodecs/pull/36)'s
+follow-up): ✅ that happens through kodecs: moq-video's PipeWire capture
+moves to `kodecs-pipewire` ([moq-video's PipeWire on kodecs](/quest/m3/video-pipewire-kodecs.md))
+and moq-audio's Linux hosts load at runtime
+([Linux audio off cpal](/quest/m3/cpal-alsa-runtime.md)), so `full` carries
+PipeWire (rejected: keeping the wait on a cpal release); moq-video's comes
+with its `capture`, which it folds into.
+
+Decided in the 2026-09-30 audit: the v4l2 encode quest folded in here, since
+its remaining work was one release feature flag and a doc note.
+
+Decided in the 2026-10-06 audit: this does not wait on the library
+`capture` defaults. moq-cli's `capture` feature enables `moq-video/capture`
+and `moq-audio/capture` explicitly, and `full` enables `capture`.
+
+Renamed 2026-11-07 (maintainer, /quest-plan from the API sweep of open PRs and remaining quests): the moq-cli feature that enables everything is named `full`, not `release`, so this quest and its followers say `full`.
+
+Decided 2026-11-15 (maintainer, /quest-complete): ✅ (A) wait for the cpal
+release that loads libasound at runtime (RustAudio/cpal#1421 is open; the last
+release is 0.18.2), so this stays blocked on
+[ALSA without a load-time link](/quest/m3/capture-alsa-link.md), and ✅ (D)
+fork cpal, alsa, and alsa-sys only once the wait becomes a blocker (rejected:
+(B) ship `full` on macOS and Windows first and leave Linux waiting; (C) Linux
+release binaries take libasound as a load-time requirement). In the
+maintainer's words: "wait, then fork cpal when it's a blocker". Superseded
+2026-12-01 (above): Linux audio leaves cpal for kodecs's runtime-loaded
+crates, so neither the cpal release nor the fork is needed.
+
+## Required
+
+- [Audio capture without runtime system libraries](/quest/m3/capture-alsa-link.md) - the microphone path must start without system audio libraries before every distribution can ship it
+- [moq-video's PipeWire on kodecs](/quest/m3/video-pipewire-kodecs.md) - `full` carries PipeWire once moq-video's `capture` loads libpipewire at runtime

@@ -1,3 +1,5 @@
+import { Timescale } from "../time.ts";
+
 export const Version = {
 	DRAFT_01: 0xff0dad01,
 	DRAFT_02: 0xff0dad02,
@@ -9,8 +11,8 @@ export const Version = {
 	/// ordinal, and ended/restart reference that id instead of repeating the path.
 	/// Also adds frame-precise subscribe/fetch bounds and a GROUP frame offset.
 	DRAFT_06: 0xff0dad06,
-	/// Work-in-progress lite-07, only negotiated when explicitly offered.
-	/// Adds the ANNOUNCE_REQUEST hidden opt-in.
+	/// Lite-07.
+	/// Adds the ANNOUNCE_REQUEST hidden opt-in, the stream identity, and the Auth Stream.
 	DRAFT_07: 0xff0dad07,
 } as const;
 
@@ -49,9 +51,26 @@ export function hasSetupStream(version: Version): boolean {
 	}
 }
 
-/// Whether the session may deliver groups over unreliable QUIC datagrams (lite-05 §6.4).
-/// A datagram carries one single-frame group's `subscribe | sequence | timestamp | payload` and is
-/// routed over the existing subscription. Added in lite-05; older versions never send/accept them.
+/**
+ * Whether the version has lite-05's dedicated TRACK stream and related stream layout changes.
+ *
+ * This is the common feature boundary for TRACK_INFO, SUBSCRIBE_START/END, and per-frame timestamp
+ * prefixes.
+ */
+export function hasTrackStream(version: Version): boolean {
+	// Explicitly list older versions so future versions default to having the stream.
+	switch (version) {
+		case Version.DRAFT_01:
+		case Version.DRAFT_02:
+		case Version.DRAFT_03:
+		case Version.DRAFT_04:
+			return false;
+		default:
+			return true;
+	}
+}
+
+/** Whether the session carries unreliable datagrams, from lite-05 onward. */
 export function hasDatagrams(version: Version): boolean {
 	// Explicitly list older versions so future versions default to having datagrams.
 	switch (version) {
@@ -59,6 +78,72 @@ export function hasDatagrams(version: Version): boolean {
 		case Version.DRAFT_02:
 		case Version.DRAFT_03:
 		case Version.DRAFT_04:
+			return false;
+		default:
+			return true;
+	}
+}
+
+/** Whether datagram tracks have their own request and key space, and datagrams a leading type. */
+export function hasDatagramTracks(version: Version): boolean {
+	switch (version) {
+		case Version.DRAFT_01:
+		case Version.DRAFT_02:
+		case Version.DRAFT_03:
+		case Version.DRAFT_04:
+		case Version.DRAFT_05:
+		case Version.DRAFT_06:
+			return false;
+		default:
+			return true;
+	}
+}
+
+/** Whether the session supports the GOAWAY control stream (0x5) for graceful shutdown and migration. Added in lite-04. */
+export function hasGoaway(version: Version): boolean {
+	// Explicitly list older versions so future versions default to having GOAWAY.
+	switch (version) {
+		case Version.DRAFT_01:
+		case Version.DRAFT_02:
+		case Version.DRAFT_03:
+			return false;
+		default:
+			return true;
+	}
+}
+
+/**
+ * Whether either endpoint may open an Auth Stream (0x7) to present a token and learn its
+ * grant. Added in lite-07.
+ */
+export function hasAuth(version: Version): boolean {
+	// Explicitly list older versions so future versions default to carrying AUTH.
+	switch (version) {
+		case Version.DRAFT_01:
+		case Version.DRAFT_02:
+		case Version.DRAFT_03:
+		case Version.DRAFT_04:
+		case Version.DRAFT_05:
+		case Version.DRAFT_06:
+			return false;
+		default:
+			return true;
+	}
+}
+
+/**
+ * Whether a subscriber may open a Tracks Stream (0x8) to list a broadcast's tracks.
+ * Added in lite-07.
+ */
+export function hasTracks(version: Version): boolean {
+	// Explicitly list older versions so future versions default to having the stream.
+	switch (version) {
+		case Version.DRAFT_01:
+		case Version.DRAFT_02:
+		case Version.DRAFT_03:
+		case Version.DRAFT_04:
+		case Version.DRAFT_05:
+		case Version.DRAFT_06:
 			return false;
 		default:
 			return true;
@@ -79,10 +164,10 @@ export function hasAnnounceOk(version: Version): boolean {
 	}
 }
 
-/** Whether the version can replace an advertisement in place rather than retracting and
- * re-announcing it. Added in lite-05 as a duplicate ANNOUNCE; lite-06 gave it a message of
+/** Whether the version can update an advertisement's metadata in place rather than retracting
+ * and re-announcing it. Added in lite-05 as a duplicate ANNOUNCE; lite-06 gave it a message of
  * its own (ANNOUNCE_UPDATE) and made the duplicate a violation. */
-export function restartSupported(version: Version): boolean {
+export function updateSupported(version: Version): boolean {
 	// Explicitly list older versions so future versions default to supported.
 	switch (version) {
 		case Version.DRAFT_01:
@@ -96,8 +181,8 @@ export function restartSupported(version: Version): boolean {
 }
 
 /** Whether announcements carry implicit announce ids: each `active` assigns the next
- * per-stream ordinal, and `ended`/`restart` reference that id instead of repeating the
- * path. Added in lite-06. */
+ * per-stream ordinal, and `ended`/`update`/`restart` reference that id instead of repeating
+ * the path. Added in lite-06. */
 export function hasAnnounceId(version: Version): boolean {
 	// Explicitly list older versions so future versions keep the lite-06+ announce behavior.
 	switch (version) {
@@ -132,9 +217,8 @@ export function hasExcludeHop(version: Version): boolean {
 	}
 }
 
-/** Whether announcements carry the route cost varints alongside the hop chain: the
- * warm and cold cost of pulling the broadcast via this route, accumulated per link.
- * Added in lite-06. Older versions carry neither, so a received route has no cost
+/** Whether announcements carry a static route price alongside the hop chain.
+ * Added in lite-06. Older versions omit the price, so a received route has no cost
  * at all and routing falls back to the hop-count tie-break. */
 export function hasRouteCost(version: Version): boolean {
 	// Explicitly list older versions so future versions keep the lite-06+ behavior.
@@ -150,10 +234,10 @@ export function hasRouteCost(version: Version): boolean {
 	}
 }
 
-/** Whether SUBSCRIBE, SUBSCRIBE_UPDATE, FETCH, and GROUP carry frame indices alongside
- * their group sequences, so a subscription or fetch can start and end partway through a
- * group. Added in lite-06. Older versions only address whole groups, so a route change
- * has to wait for the next group before it can resume.
+/** Whether SUBSCRIBE, SUBSCRIBE_UPDATE, and GROUP carry frame indices alongside their group
+ * keys, so a subscription can start partway through a group. Added in
+ * lite-06; lite-07 bounds a range's start or end at a Position. Older versions only address
+ * whole groups, so a route change has to wait for the next group before it can resume.
  *
  * SUBSCRIBE_OK is deliberately not in that list: the resolved start frame follows from
  * its group plus the subscriber's own request, so it needs no frame field. */
@@ -171,12 +255,46 @@ export function hasFrameBounds(version: Version): boolean {
 	}
 }
 
+/** Whether SUBSCRIBE and SUBSCRIBE_UPDATE carry the subscriber's `Group Order`. Added in
+ * lite-07; an earlier subscription is served newest first. */
+export function hasOrder(version: Version): boolean {
+	// Explicitly list older versions so future versions keep the lite-07+ behavior.
+	switch (version) {
+		case Version.DRAFT_01:
+		case Version.DRAFT_02:
+		case Version.DRAFT_03:
+		case Version.DRAFT_04:
+		case Version.DRAFT_05:
+		case Version.DRAFT_06:
+			return false;
+		default:
+			return true;
+	}
+}
+
+/** Whether SUBSCRIBE and SUBSCRIBE_UPDATE carry a list of ranges. Added in lite-07; an
+ * earlier subscription carries one span in its group and frame bounds. */
+export function hasRanges(version: Version): boolean {
+	// Explicitly list older versions so future versions keep the lite-07+ behavior.
+	switch (version) {
+		case Version.DRAFT_01:
+		case Version.DRAFT_02:
+		case Version.DRAFT_03:
+		case Version.DRAFT_04:
+		case Version.DRAFT_05:
+		case Version.DRAFT_06:
+			return false;
+		default:
+			return true;
+	}
+}
+
 /** Whether SUBSCRIBE, SUBSCRIBE_UPDATE, SUBSCRIBE_OK, and TRACK_INFO carry the retired
  * `Ordered` byte.
  *
- * The field is gone from the model: a publisher transmits newest-first within a track,
- * always. Deployed drafts still have the byte in their layout, so it is written as 0 and
- * ignored on read rather than shifting every field behind it. */
+ * These drafts are served newest first whatever the byte says, so it is written as 0 and
+ * ignored on read rather than shifting every field behind it. Lite-07's `Group Order` (see
+ * {@link hasOrder}) is a new field, not this one. */
 export function hasGroupOrder(version: Version): boolean {
 	// Explicitly list older versions so future versions keep the lite-06+ behavior.
 	switch (version) {
@@ -193,10 +311,10 @@ export function hasGroupOrder(version: Version): boolean {
 
 /**
  * Whether SUBSCRIBE's `Group Start` is an absolute floor the publisher resolves a start
- * from: the raw minimum group sequence (default 0), with `Subscriber Max Age` as the only
+ * from: the raw minimum group key (default 0), with `Subscriber Max Age` as the only
  * gate on how far back delivery begins. Changed in lite-06.
  *
- * Older versions encode `Group Start` as the sequence + 1, with 0 meaning the latest
+ * Older versions encode `Group Start` as the key + 1, with 0 meaning the latest
  * group, so an absent start there pins the cursor to the live edge instead of letting the
  * budget reach back.
  */
@@ -214,8 +332,40 @@ export function resolvesStart(version: Version): boolean {
 	}
 }
 
-/** Whether ANNOUNCE_REQUEST carries the hidden opt-in. Added in lite-07. */
-export function hasHidden(version: Version): boolean {
+/**
+ * Whether a copy's fills stop at the start its publisher resolved from the budget (lite-06) or
+ * pinned to the live edge (lite-05). Their copies are scale-less, so nothing judges a group below
+ * that start against a reader's budget: a widened budget reaches lower groups through the feed's
+ * re-offer instead. Mirrors the Rust `Version::fills_from_start`.
+ */
+export function fillsFromStart(version: Version): boolean {
+	return hasTrackStream(version) && !hasLargest(version);
+}
+
+/**
+ * Whether a served SUBSCRIBE completes only once the subscriber FINs or resets its half of the
+ * Subscribe Stream. A subscriber FINs once its tail accounting settles, since a transport ACK
+ * does not say the application read the tail. SUBSCRIBE_END says which groups are owed, so that
+ * is prompt from lite-05; before it, only the subscriber's grace settles the tail.
+ */
+export function waitsForSubscriberFin(version: Version): boolean {
+	return hasTrackStream(version);
+}
+
+/**
+ * Whether the Subscribe Stream stays open past SUBSCRIBE_END
+ * and past a covered bounded subscription, so a SUBSCRIBE_UPDATE can still reach the track's
+ * history. The subscriber FINs once it wants nothing more, and the publisher FINs in reply.
+ * Added in lite-07; before it the publisher FINs once the track ends.
+ */
+export function keepsSubscribeOpen(version: Version): boolean {
+	return hasRanges(version);
+}
+
+/** Whether announcements carry their identity and epoch, and TRACK, TRACKS, and SUBSCRIBE the
+ * identity they pin. Added in lite-07. Older versions carry nothing, so the receiving session
+ * mints an identity for each announcement. */
+export function hasIdentity(version: Version): boolean {
 	// Explicitly list older versions so future versions keep the lite-07+ behavior.
 	switch (version) {
 		case Version.DRAFT_01:
@@ -231,10 +381,10 @@ export function hasHidden(version: Version): boolean {
 }
 
 /**
- * Whether SUBSCRIBE_END carries the subscription's group stream count, sent once every
- * counted stream is open, in place of SUBSCRIBE_DROP. Added in lite-07.
+ * Whether TRACK_INFO carries the compression codec, and a compressed track's FRAME and
+ * datagram its inflated size. Added in lite-07.
  */
-export function hasStreamCount(version: Version): boolean {
+export function hasCompression(version: Version): boolean {
 	// Explicitly list older versions so future versions keep the lite-07+ behavior.
 	switch (version) {
 		case Version.DRAFT_01:
@@ -249,8 +399,44 @@ export function hasStreamCount(version: Version): boolean {
 	}
 }
 
-/** Whether ANNOUNCE_START and ANNOUNCE_UPDATE may copy a path head or hop-chain tail from a live announcement. Added in lite-07. */
+/**
+ * Whether SUBSCRIBE carries a `Meta` byte, and a metadata subscription's FRAMEs their header
+ * alone. Added in lite-07; an earlier subscription always carries the payload.
+ */
+export function hasMeta(version: Version): boolean {
+	// Explicitly list older versions so future versions keep the lite-07+ behavior.
+	switch (version) {
+		case Version.DRAFT_01:
+		case Version.DRAFT_02:
+		case Version.DRAFT_03:
+		case Version.DRAFT_04:
+		case Version.DRAFT_05:
+		case Version.DRAFT_06:
+			return false;
+		default:
+			return true;
+	}
+}
+
+/** Whether ANNOUNCE_START may copy a path head from a live announcement. Added in lite-07. */
 export function hasAnnounceCompression(version: Version): boolean {
+	// Explicitly list older versions so future versions keep the lite-07+ behavior.
+	switch (version) {
+		case Version.DRAFT_01:
+		case Version.DRAFT_02:
+		case Version.DRAFT_03:
+		case Version.DRAFT_04:
+		case Version.DRAFT_05:
+		case Version.DRAFT_06:
+			return false;
+		default:
+			return true;
+	}
+}
+
+/** Whether TRACK_INFO carries the refresh ratio and interval, and SUBSCRIBE_UPDATE a wanted group. Added in lite-07.
+ * Older peers see a track that never refreshes. */
+export function hasRefresh(version: Version): boolean {
 	// Explicitly list older versions so future versions keep the lite-07+ behavior.
 	switch (version) {
 		case Version.DRAFT_01:
@@ -281,10 +467,8 @@ export const ALPN_05 = "moq-lite-05";
 /// The ALPN string for Draft06.
 export const ALPN_06 = "moq-lite-06";
 
-/// The ALPN string for the work-in-progress Draft07. It is NOT in the default
-/// WebTransport `protocols` list, so lite-07 is never advertised or negotiated by
-/// default; a peer only reaches it when both sides explicitly offer this ALPN.
-export const ALPN_07_WIP = "moq-lite-07-wip";
+/// The ALPN string for Draft07.
+export const ALPN_07 = "moq-lite-07";
 
 const VERSION_NAMES: Record<number, string> = {
 	[Version.DRAFT_01]: "moq-lite-01",
@@ -293,9 +477,193 @@ const VERSION_NAMES: Record<number, string> = {
 	[Version.DRAFT_04]: "moq-lite-04",
 	[Version.DRAFT_05]: "moq-lite-05",
 	[Version.DRAFT_06]: "moq-lite-06",
-	[Version.DRAFT_07]: "moq-lite-07-wip",
+	[Version.DRAFT_07]: "moq-lite-07",
 };
 
 export function versionName(v: Version): string {
 	return VERSION_NAMES[v] ?? `unknown(0x${v.toString(16)})`;
+}
+
+/**
+ * Whether SUBSCRIBE_START carries the publisher's largest (group, frame), which a subscriber
+ * takes as where the live feed is. Added in lite-07; an earlier answer says nothing about it.
+ */
+export function hasLargest(version: Version): boolean {
+	// Explicitly list older versions so future versions keep the lite-07+ behavior.
+	switch (version) {
+		case Version.DRAFT_01:
+		case Version.DRAFT_02:
+		case Version.DRAFT_03:
+		case Version.DRAFT_04:
+		case Version.DRAFT_05:
+		case Version.DRAFT_06:
+			return false;
+		default:
+			return true;
+	}
+}
+
+/**
+ * Whether SUBSCRIBE_DROP carries a non-empty `[Group Start, Group End)` with an
+ * exclusive end. Added in lite-07; earlier versions carry an inclusive `Group Start` and `Group End`.
+ */
+export function hasGroupSpan(version: Version): boolean {
+	// Explicitly list older versions so future versions keep the lite-07+ behavior.
+	switch (version) {
+		case Version.DRAFT_01:
+		case Version.DRAFT_02:
+		case Version.DRAFT_03:
+		case Version.DRAFT_04:
+		case Version.DRAFT_05:
+		case Version.DRAFT_06:
+			return false;
+		default:
+			return true;
+	}
+}
+
+/**
+ * Whether a subscription gives groups up as SUBSCRIBE_DROP, SUBSCRIBE_SKIP (keys declared never
+ * produced), or SUBSCRIBE_OLD (stale under a `Max Age`), each scoped as its own. Added in lite-07;
+ * earlier versions carry only a drop, which reads as stale.
+ */
+export function hasSkip(version: Version): boolean {
+	// Explicitly list older versions so future versions keep the lite-07+ behavior.
+	switch (version) {
+		case Version.DRAFT_01:
+		case Version.DRAFT_02:
+		case Version.DRAFT_03:
+		case Version.DRAFT_04:
+		case Version.DRAFT_05:
+		case Version.DRAFT_06:
+			return false;
+		default:
+			return true;
+	}
+}
+
+/**
+ * The timescale the wire carries for a track with `timescale`, or `undefined` when its frames
+ * and datagrams carry no timestamp. Lite-05 and lite-06 always carry one, so an untimed track
+ * declares milliseconds there and its frames and datagrams carry 0, which receivers drop.
+ */
+export function wireTimescale(version: Version, timescale: Timescale | null | undefined): Timescale | undefined {
+	switch (version) {
+		case Version.DRAFT_01:
+		case Version.DRAFT_02:
+		case Version.DRAFT_03:
+		case Version.DRAFT_04:
+			return undefined;
+		case Version.DRAFT_05:
+		case Version.DRAFT_06:
+			return timescale ?? Timescale.MILLI;
+		default:
+			return timescale ?? undefined;
+	}
+}
+
+/** Whether discovery streams mark their initial set with SYNCED rather than a count. */
+export function hasSynced(version: Version): boolean {
+	switch (version) {
+		case Version.DRAFT_01:
+		case Version.DRAFT_02:
+		case Version.DRAFT_03:
+		case Version.DRAFT_04:
+		case Version.DRAFT_05:
+		case Version.DRAFT_06:
+			return false;
+		default:
+			return true;
+	}
+}
+
+/**
+ * Whether the announce stream carries lite-07's route layer: ROUTE messages and floors, claims
+ * naming a Route ID instead of a hop chain, requests naming the origin node, and SETUP's 0x5
+ * parameter carrying a Node ID rather than a Hop ID.
+ */
+export function hasRoutes(version: Version): boolean {
+	// Explicitly list older versions so future versions default to carrying it.
+	switch (version) {
+		case Version.DRAFT_01:
+		case Version.DRAFT_02:
+		case Version.DRAFT_03:
+		case Version.DRAFT_04:
+		case Version.DRAFT_05:
+		case Version.DRAFT_06:
+			return false;
+		default:
+			return true;
+	}
+}
+
+/** Whether SETUP recognizes the Implementation parameter, added in lite-07. */
+export function hasImplementation(version: Version): boolean {
+	switch (version) {
+		case Version.DRAFT_01:
+		case Version.DRAFT_02:
+		case Version.DRAFT_03:
+		case Version.DRAFT_04:
+		case Version.DRAFT_05:
+		case Version.DRAFT_06:
+			return false;
+		default:
+			return true;
+	}
+}
+
+/**
+ * Whether FRAME leads with its `Payload Length`, the payload size plus one, leaving 0 for
+ * GROUP_END. Added in lite-07; an earlier FRAME ends its header with the payload size.
+ */
+export function hasLengthFirst(version: Version): boolean {
+	switch (version) {
+		case Version.DRAFT_01:
+		case Version.DRAFT_02:
+		case Version.DRAFT_03:
+		case Version.DRAFT_04:
+		case Version.DRAFT_05:
+		case Version.DRAFT_06:
+			return false;
+		default:
+			return true;
+	}
+}
+
+/**
+ * Whether a Group Stream ends a finished group with GROUP_END and a closed one with a bare
+ * FIN, and counts its first FRAME's timestamp delta from the group's start. Added in lite-07;
+ * earlier versions end every group with a bare FIN and count the first delta from 0.
+ */
+export function hasGroupEnd(version: Version): boolean {
+	switch (version) {
+		case Version.DRAFT_01:
+		case Version.DRAFT_02:
+		case Version.DRAFT_03:
+		case Version.DRAFT_04:
+		case Version.DRAFT_05:
+		case Version.DRAFT_06:
+			return false;
+		default:
+			return true;
+	}
+}
+
+/**
+ * Whether a publisher resets an opened Group Stream reliably, still delivering its GROUP header,
+ * which then accounts for the group, so no SUBSCRIBE_DROP names it. Added in lite-07; earlier
+ * versions name every group whose stream failed in SUBSCRIBE_DROP.
+ */
+export function hasReliableReset(version: Version): boolean {
+	switch (version) {
+		case Version.DRAFT_01:
+		case Version.DRAFT_02:
+		case Version.DRAFT_03:
+		case Version.DRAFT_04:
+		case Version.DRAFT_05:
+		case Version.DRAFT_06:
+			return false;
+		default:
+			return true;
+	}
 }

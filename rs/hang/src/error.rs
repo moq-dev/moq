@@ -13,9 +13,13 @@ pub enum Error {
 	#[error("json error: {0}")]
 	Json(String),
 
-	/// A catalog has more media renditions than a consumer will hold.
-	#[error("catalog has {count} renditions, over the limit of {max}")]
-	TooManyRenditions { count: usize, max: usize },
+	/// A catalog uses one rendition ID for both a video and an audio rendition.
+	#[error("catalog rendition ID is both video and audio: {0}")]
+	DuplicateRendition(String),
+
+	/// A catalog needs a newer moq-hang draft than this reader implements.
+	#[error("unsupported catalog version {0}: upgrade to read it")]
+	UnsupportedVersion(u64),
 
 	/// A catalog broadcast reference escapes its root.
 	#[error("catalog broadcast reference escapes the root: {0}")]
@@ -25,37 +29,9 @@ pub enum Error {
 	#[error("invalid codec")]
 	InvalidCodec,
 
-	/// Failed to parse an integer value.
-	#[error("expected int")]
-	ExpectedInt(#[from] std::num::ParseIntError),
-
-	/// Failed to decode hexadecimal data.
-	#[error("hex error: {0}")]
-	Hex(String),
-
 	/// The timestamp is too large.
 	#[error("timestamp overflow")]
 	TimestampOverflow(#[from] moq_net::TimeOverflow),
-
-	/// The track must start with a keyframe.
-	#[error("must start with a keyframe")]
-	MissingKeyframe,
-
-	/// The timestamp of each keyframe must be monotonically increasing.
-	#[error("timestamp went backwards")]
-	TimestampBackwards,
-
-	/// Failed to parse a URL.
-	#[error("url parse error: {0}")]
-	Url(String),
-
-	/// A group contained zero frames.
-	#[error("empty group")]
-	EmptyGroup,
-
-	/// The format is not recognized.
-	#[error("unknown format: {0}")]
-	UnknownFormat(String),
 
 	/// A track with this name already exists in the catalog.
 	#[error("duplicate track: {0}")]
@@ -72,6 +48,22 @@ pub enum Error {
 	/// The shared video rotation is not a finite number.
 	#[error("video rotation must be finite")]
 	InvalidVideoRotation,
+
+	/// An equirectangular video's field of view is outside (0, 360] degrees.
+	#[error("video field of view {0} must be in (0, 360] degrees")]
+	InvalidFieldOfView(f64),
+
+	/// An ambisonic audio rendition's channel count is not a square of at least 4.
+	#[error("ambisonic audio needs a square channel count of at least 4, not {0}")]
+	InvalidAmbisonicChannels(u32),
+
+	/// A catalog field that counts something is zero, such as a picture dimension or sample rate.
+	#[error("catalog {0} must not be zero")]
+	Zero(&'static str),
+
+	/// An application catalog section's name collides with a member either catalog reserves.
+	#[error("reserved catalog section: {0}")]
+	ReservedSection(String),
 }
 
 /// A Result type alias for hang operations.
@@ -84,17 +76,5 @@ pub type Result<T> = std::result::Result<T, Error>;
 impl From<serde_json::Error> for Error {
 	fn from(err: serde_json::Error) -> Self {
 		Error::Json(err.to_string())
-	}
-}
-
-impl From<hex::FromHexError> for Error {
-	fn from(err: hex::FromHexError) -> Self {
-		Error::Hex(err.to_string())
-	}
-}
-
-impl From<url::ParseError> for Error {
-	fn from(err: url::ParseError) -> Self {
-		Error::Url(err.to_string())
 	}
 }

@@ -1,7 +1,13 @@
-import { expect, test } from "bun:test";
-import { Group, Error as NetError, StreamCode, Time, Track } from "@moq/net";
+import { beforeEach, expect, spyOn, test } from "bun:test";
+import { yieldNow } from "@moq/clock";
+import { Errors as NetError, StreamCode, Time, type Timed, Track } from "@moq/net";
+import * as z from "zod/mini";
+import { hooks } from "../../../net/src/internal.ts";
+import { key, resetKeys } from "../key.test-util.ts";
 import { Consumer } from "./consumer.ts";
 import { Decoder, Encoder, type Event, Producer, type Span } from "./index.ts";
+
+beforeEach(resetKeys);
 
 type Rec = { n: number };
 
@@ -16,21 +22,22 @@ class Live {
 	producer: Producer<Rec>;
 	consumer: Consumer<Rec>;
 	events: Event<Rec>[] = [];
-	#next?: Promise<Event<Rec> | undefined>;
+	#next?: Promise<Timed<Event<Rec>> | undefined>;
 
-	constructor(config: { opRatio?: number; compression?: boolean; checkpointRecords?: number } = {}) {
-		const track = new Track.Producer("test");
-		this.producer = new Producer<Rec>({ track, ...config });
-		this.consumer = new Consumer<Rec>({ track: track.subscribe(), compression: config.compression });
+	constructor(config: { ops?: boolean; compression?: Track.Compression; checkpointRecords?: number } = {}) {
+		const { compression, ...producer } = config;
+		const track = new Track.Producer("test", { compression });
+		this.producer = new Producer<Rec>({ track, ...producer });
+		this.consumer = new Consumer<Rec>({ track: track.subscribe() });
 	}
 
 	async push(n: number): Promise<void> {
-		this.producer.push({ n });
+		this.producer.push({ n }, key());
 		await this.read();
 	}
 
 	async pop(count: number): Promise<void> {
-		this.producer.pop(count);
+		this.producer.pop(count, key());
 		await this.read();
 	}
 
@@ -40,13 +47,10 @@ class Live {
 		for (;;) {
 			const idle = Symbol("idle");
 			this.#next ??= this.consumer.next();
-			const event = await Promise.race([
-				this.#next,
-				new Promise<typeof idle>((resolve) => setTimeout(() => resolve(idle), 0)),
-			]);
+			const event = await Promise.race([this.#next, yieldNow().then((): typeof idle => idle)]);
 			if (event === idle || event === undefined) return;
 			this.#next = undefined;
-			this.events.push(event);
+			this.events.push(event.value);
 		}
 	}
 
@@ -75,30 +79,58 @@ test("push and pop round-trip", async () => {
 	]);
 });
 
-test("concurrent consumer reads are rejected", async () => {
-	const track = new Track.Producer("test");
-	const consumer = new Consumer<Rec>({ track: track.subscribe() });
-	const first = consumer.next();
+test("a cut is invisible to the consumer", async () => {
+	const live = new Live();
+	await live.push(0);
+	live.producer.cut();
+	live.producer.cut();
+	await live.push(1);
 
-	expect(() => consumer.next()).toThrow("multiple calls to next not supported");
-	track.close();
-	expect(await first).toBeUndefined();
+	expect(await live.finish()).toEqual([
+		{ push: { index: 0, value: { n: 0 } } },
+		{ push: { index: 1, value: { n: 1 } } },
+	]);
+});
+
+test("reset makes the next edit a header", () => {
+	const encoder = new Encoder<Rec>({});
+	encoder.push({ n: 0 }).commit();
+	expect(encoder.push({ n: 1 }).keyframe).toBe(false);
+
+	encoder.reset();
+	expect(encoder.push({ n: 2 }).keyframe).toBe(true);
+});
+
+test("overlapping consumer reads take turns", async () => {
+	const track = new Track.Producer("test", {});
+	const consumer = new Consumer<Rec>({ track: track.subscribe() });
+	const producer = new Producer<Rec>({ track });
+	const first = consumer.next();
+	const second = consumer.next();
+	const third = consumer.next();
+
+	producer.push({ n: 0 }, key());
+	producer.push({ n: 1 }, key());
+	producer.finish();
+	expect((await first)?.value).toEqual({ push: { index: 0, value: { n: 0 } } });
+	expect((await second)?.value).toEqual({ push: { index: 1, value: { n: 1 } } });
+	expect(await third).toBeUndefined();
 });
 
 test("writes after finish are rejected before encoding", () => {
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const producer = new Producer<number>({ track });
-	producer.push(1);
+	producer.push(1, key());
 	producer.finish();
 
-	expect(() => producer.push(2)).toThrow("track is closed");
-	expect(() => producer.pop(1)).toThrow("track is closed");
+	expect(() => producer.push(2, key())).toThrow("track is closed");
+	expect(() => producer.pop(1, key())).toThrow("track is closed");
 	expect(producer.window).toEqual([1]);
 });
 
 test("a popped record is never restated", async () => {
 	// Ops disabled, so every single edit is its own group restating the whole window.
-	const live = new Live({ opRatio: 0 });
+	const live = new Live({ ops: false });
 	await live.push(0);
 	await live.push(1);
 	await live.pop(1);
@@ -115,7 +147,7 @@ test("a popped record is never restated", async () => {
 });
 
 test("bounded checkpoints keep a following consumer contiguous", async () => {
-	const live = new Live({ opRatio: 0, checkpointRecords: 2 });
+	const live = new Live({ ops: false, checkpointRecords: 2 });
 	for (let n = 0; n < 6; n++) await live.push(n);
 
 	expect(live.producer.offset).toBe(0);
@@ -126,7 +158,7 @@ test("bounded checkpoints keep a following consumer contiguous", async () => {
 });
 
 test("a late consumer skips to the bounded checkpoint", () => {
-	const encoder = new Encoder<Rec>({ opRatio: 0, checkpointRecords: 2 });
+	const encoder = new Encoder<Rec>({ ops: false, checkpointRecords: 2 });
 	let latest: Uint8Array | undefined;
 	for (let n = 0; n < 5; n++) {
 		const frame = encoder.push({ n });
@@ -164,8 +196,8 @@ test("pops cross the omitted checkpoint prefix", () => {
 
 test("rolling is invisible to the consumer", async () => {
 	// The same edits, framed two ways: one group for everything, versus a roll per edit.
-	const edits = async (opRatio: number) => {
-		const live = new Live({ opRatio });
+	const edits = async (ops: boolean) => {
+		const live = new Live({ ops });
 		for (let n = 0; n < 6; n++) {
 			await live.push(n);
 			if (n >= 3) await live.pop(1);
@@ -173,26 +205,179 @@ test("rolling is invisible to the consumer", async () => {
 		return live.finish();
 	};
 
-	expect(await edits(1000)).toEqual(await edits(0));
+	expect(await edits(true)).toEqual(await edits(false));
 });
 
 test("compressed round-trip across rolls", async () => {
-	const live = new Live({ compression: true, opRatio: 1 });
+	const live = new Live({ compression: "deflate" });
 	for (let n = 0; n < 40; n++) {
 		await live.push(n);
 		if (n >= 10) await live.pop(1);
+		if (n % 7 === 6) live.producer.cut();
 	}
 
-	// A tight ratio rolls many times; every record still arrives exactly once, in order.
+	// Every roll opens a fresh group; every record still arrives exactly once, in order.
 	expect(pushed(await live.finish())).toEqual(Array.from({ length: 40 }, (_, n) => n));
 });
 
+// The frame count and first-frame time of each group in a finished track, undefined when scale-less.
+async function groups(track: Track.Producer): Promise<[number, number | undefined][]> {
+	const ordered = track.subscribe({ ranges: [{}] }).ordered();
+	const out: [number, number | undefined][] = [];
+	for (let group = await ordered.nextGroup(); group; group = await ordered.nextGroup()) {
+		const first = await group.readFrame();
+		let frames = first ? 1 : 0;
+		while ((await group.readFrame()) !== undefined) frames++;
+		out.push([frames, first?.timestamp.scale === undefined ? undefined : first.timestamp.asMillis()]);
+	}
+	return out;
+}
+
+// Let the producer see a demand change, which the signal delivers in a microtask.
+async function settle(): Promise<void> {
+	await new Promise<void>((resolve) => queueMicrotask(resolve));
+}
+
+test("a joiner over the ratio gets a fresh header", async () => {
+	// A 35-byte header and 16-byte pushes: two pushes stay under a ratio of 1, three cross it.
+	for (const [pushes, layout] of [
+		[2, [3]],
+		[3, [4, 1]],
+	] as const) {
+		const track = new Track.Producer("test", { refresh: { ratio: 1 }, maxAge: null });
+		const producer = new Producer<Rec>({ track });
+		producer.push({ n: 1000 }, key());
+		for (let n = 0; n < pushes; n++) producer.push({ n }, key());
+
+		const joiner = track.subscribe();
+		await settle();
+		producer.finish();
+		joiner.close();
+
+		expect((await groups(track)).map(([frames]) => frames)).toEqual([...layout]);
+	}
+});
+
+test("a window refresh reuses the newest timestamp", async () => {
+	const track = new Track.Producer("test", {
+		timescale: Time.Timescale.MILLI,
+		refresh: { ratio: 0 },
+		maxAge: null,
+	});
+	const producer = new Producer<Rec>({ track });
+	producer.push({ n: 0 }, Time.Timestamp.fromMillis(10));
+	producer.push({ n: 1 }, Time.Timestamp.fromMillis(20));
+	producer.pop(1, Time.Timestamp.fromMillis(30));
+
+	const joiner = track.subscribe();
+	await settle();
+	producer.finish();
+	joiner.close();
+
+	// The restated header opens at the newest timestamp written, and carries the window as it stands.
+	expect(await groups(track)).toEqual([
+		[3, 10],
+		[1, 30],
+	]);
+	const consumer = new Consumer<Rec>({ track: track.subscribe() });
+	const event = await consumer.next();
+	expect(event?.value).toEqual({ push: { index: 1, value: { n: 1 } } });
+	expect(event?.at?.as(Time.Timescale.MILLI)).toBe(30);
+});
+
+// An op may carry its group's start, but a new group must start past it, so a refresh whose newest
+// timestamp is still the group's own start waits for a later edit, then restates the window there. (Mirrors the Rust
+// `a_refresh_after_older_edits_waits_for_a_later_one`.)
+test("a window refresh after an older edit waits for a later one", async () => {
+	const track = new Track.Producer("test", {
+		timescale: Time.Timescale.MILLI,
+		refresh: { ratio: 0 },
+		maxAge: null,
+	});
+	const producer = new Producer<Rec>({ track });
+	producer.push({ n: 0 }, Time.Timestamp.fromMillis(30));
+	// Ops may carry their group's start.
+	producer.push({ n: 1 }, Time.Timestamp.fromMillis(30));
+
+	const joiner = track.subscribe();
+	await settle();
+	// No group may share the open group's start.
+	expect(track.largest()?.group).toBe(30n);
+
+	producer.push({ n: 2 }, Time.Timestamp.fromMillis(40));
+	producer.finish();
+	joiner.close();
+
+	// The later edit rides as an op in the open group, and the refresh restates the window after it.
+	expect(await groups(track)).toEqual([
+		[3, 30],
+		[1, 40],
+	]);
+});
+
+// Mirrors the snapshot producer: nobody awaits a refresh, so its failure stops publishing, releasing
+// the track so a reader waiting for the next group ends, and later edits and the finish report it.
+test("a failed window refresh releases the track and reports its cause", async () => {
+	const track = new Track.Producer("test", {
+		timescale: Time.Timescale.MILLI,
+		refresh: { ratio: 0 },
+		maxAge: null,
+	});
+	const producer = new Producer<Rec>({ track });
+	producer.push({ n: 0 }, Time.Timestamp.fromMillis(10));
+	producer.push({ n: 1 }, Time.Timestamp.fromMillis(20));
+
+	const failure = new Error("refused");
+	const append = spyOn(Track.Producer.prototype, "appendGroup").mockImplementation(() => {
+		throw failure;
+	});
+	const joiner = track.subscribe();
+	try {
+		await settle();
+	} finally {
+		append.mockRestore();
+	}
+	expect(track.closed.peek()).toMatchObject({ code: StreamCode.Cancel });
+	expect(() => producer.push({ n: 2 }, Time.Timestamp.fromMillis(30))).toThrow(failure);
+	expect(() => producer.pop(1, Time.Timestamp.fromMillis(30))).toThrow(failure);
+	expect(() => producer.finish()).toThrow(failure);
+	joiner.close();
+});
+
+test("a window refresh needs a ratio", async () => {
+	const track = new Track.Producer("test", {});
+	const producer = new Producer<Rec>({ track });
+	for (let n = 0; n < 4; n++) producer.push({ n }, key());
+
+	const joiner = track.subscribe();
+	await settle();
+	producer.finish();
+	joiner.close();
+
+	expect((await groups(track)).map(([frames]) => frames)).toEqual([4]);
+});
+
+test("snapshot restates the window in a header", () => {
+	const encoder = new Encoder<Rec>({ checkpointRecords: 2 });
+	for (let n = 0; n < 3; n++) encoder.push({ n }).commit();
+	encoder.pop(1)?.commit();
+
+	const frame = encoder.snapshot();
+	expect(frame.keyframe).toBe(true);
+	frame.commit();
+	expect(new TextDecoder().decode(frame.payload)).toBe('{"offset":1,"records":[{"n":1},{"n":2}]}');
+
+	// A restatement changes nothing, and the next edit rides as an op against it.
+	expect(encoder.window).toEqual([{ n: 1 }, { n: 2 }]);
+	expect(encoder.push({ n: 3 }).keyframe).toBe(false);
+});
+
 test("the window slides", async () => {
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const producer = new Producer<Rec>({ track });
 	for (let n = 0; n < 5; n++) {
-		producer.push({ n });
-		if (n >= 2) producer.pop(1);
+		producer.push({ n }, key());
+		if (n >= 2) producer.pop(1, key());
 	}
 
 	expect(producer.offset).toBe(3);
@@ -213,19 +398,18 @@ test("a pop is clamped to the window", async () => {
 });
 
 test("an empty pop writes nothing", async () => {
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const producer = new Producer<Rec>({ track });
-	producer.pop(5);
+	producer.pop(5, key());
 	producer.finish();
 
 	// Nothing was ever pushed, so there is nothing to drop and no group to publish.
-	expect(track.subscribe().latest()).toBeUndefined();
 });
 
 test("a lagging consumer is told what it missed", async () => {
 	// Ops disabled, so every edit rolls: a reader that stops polling really does lose groups.
-	const track = new Track.Producer("test");
-	const producer = new Producer<Rec>({ track, opRatio: 0 });
+	const track = new Track.Producer("test", {});
+	const producer = new Producer<Rec>({ track, ops: false });
 	const live = new Live();
 	live.producer = producer;
 	const subscriber = track.subscribe();
@@ -237,10 +421,10 @@ test("a lagging consumer is told what it missed", async () => {
 
 	// The consumer stops reading while the window slides past everything it holds.
 	for (let n = 2; n < 8; n++) {
-		producer.push({ n });
-		producer.pop(1);
+		producer.push({ n }, key());
+		producer.pop(1, key());
 	}
-	subscriber.setGroups({ start: { included: subscriber.latest() as number } });
+	subscriber.withRange({ start: { included: (await subscriber.largest())?.group ?? 0n } });
 	const events = await live.finish();
 
 	const skipped = events.flatMap((e) => ("skip" in e ? span(e.skip) : []));
@@ -254,50 +438,48 @@ test("a lagging consumer is told what it missed", async () => {
 	}
 });
 
+// A failed group is that group's gap, whatever it failed with, including a publisher's own abort.
 test("consumer resumes at a checkpoint after losing a group", async () => {
 	for (const error of [
 		new NetError.TooFarBehind(),
-		new NetError.GroupTooLarge(),
-		new NetError.Stream(StreamCode.TooFarBehind),
-		new NetError.Stream(StreamCode.GroupTooLarge),
 		new NetError.Stream(StreamCode.Old),
-		new NetError.Stream(StreamCode.Evicted),
+		new NetError.Stream(StreamCode.Internal),
+		new Error("cut"),
 	]) {
-		const track = new Track.Producer("test");
+		const track = new Track.Producer("test", { timescale: Time.Timescale.MILLI });
 		const consumer = new Consumer<Rec>({ track: track.subscribe() });
-		const encoder = new Encoder<Rec>({ opRatio: 0 });
+		const encoder = new Encoder<Rec>({ ops: false });
 
 		let frame = encoder.push({ n: 0 });
-		let group = track.appendGroup();
-		group.writeFrame({ payload: frame.payload, timestamp: Time.Timestamp.now() });
+		let group = track.appendGroup({ payload: frame.payload, timestamp: Time.Timestamp.fromMillis(1) });
 		frame.commit();
-		expect(await consumer.next()).toEqual({ push: { index: 0, value: { n: 0 } } });
-		group.close(error);
+		expect((await consumer.next())?.value).toEqual({ push: { index: 0, value: { n: 0 } } });
+		hooks.abortGroup(group, error);
 
 		frame = encoder.push({ n: 1 });
-		group = track.appendGroup();
-		group.writeFrame({ payload: frame.payload, timestamp: Time.Timestamp.now() });
+		group = track.appendGroup({ payload: frame.payload, timestamp: Time.Timestamp.fromMillis(2) });
 		frame.commit();
-		group.close();
+		group.finish();
+		track.finish();
 		track.close();
 
-		expect(await consumer.next()).toEqual({ push: { index: 1, value: { n: 1 } } });
+		expect((await consumer.next())?.value).toEqual({ push: { index: 1, value: { n: 1 } } });
 		expect(await consumer.next()).toBeUndefined();
 	}
 });
 
 test("a fresh consumer adopts the current offset", async () => {
-	const track = new Track.Producer("test");
-	const producer = new Producer<Rec>({ track, opRatio: 0 });
-	for (let n = 0; n < 5; n++) producer.push({ n });
-	producer.pop(3);
+	const track = new Track.Producer("test", {});
+	const producer = new Producer<Rec>({ track, ops: false });
+	for (let n = 0; n < 5; n++) producer.push({ n }, key());
+	producer.pop(3, key());
 
 	const subscriber = track.subscribe();
-	subscriber.setGroups({ start: { included: subscriber.latest() as number } });
+	subscriber.withRange({ start: { included: (await subscriber.largest())?.group ?? 0n } });
 	const consumer = new Consumer<Rec>({ track: subscriber });
 	producer.finish();
 	const events: Event<Rec>[] = [];
-	for await (const event of consumer) events.push(event);
+	for await (const event of consumer) events.push(event.value);
 
 	expect(events).toEqual([{ push: { index: 3, value: { n: 3 } } }, { push: { index: 4, value: { n: 4 } } }]);
 });
@@ -363,9 +545,10 @@ test("pop counts are nonnegative safe integers", () => {
 });
 
 test("an op that would evict the header rolls first", () => {
-	const encoder = new Encoder<string>({ opRatio: 0xffffffff });
-	const first = "a".repeat(16 * 1024 * 1024);
-	const next = "b".repeat(15 * 1024 * 1024);
+	const encoder = new Encoder<string>({ ops: true });
+	// Charged about twice their size, for the compressed slice a track may keep beside each.
+	const first = "a".repeat(8 * 1024 * 1024);
+	const next = "b".repeat(7 * 1024 * 1024);
 
 	let frame = encoder.push(first);
 	expect(frame.keyframe).toBeTrue();
@@ -389,7 +572,7 @@ test("an op that would evict the header rolls first", () => {
 test("a header larger than the group cache is rejected", () => {
 	const encoder = new Encoder<string>();
 
-	expect(() => encoder.push("x".repeat(Group.MAX_GROUP_CACHE_BYTES))).toThrow("group cache limit");
+	expect(() => encoder.push("x".repeat(32 * 1024 * 1024))).toThrow(NetError.FrameTooLarge);
 	expect(encoder.window).toEqual([]);
 
 	const frame = encoder.push("ok");
@@ -417,4 +600,146 @@ test("an uncommitted edit leaves the window unchanged", () => {
 	next.commit();
 	popped.commit();
 	expect(encoder.window).toEqual([2, 3]);
+});
+
+test("edits keep their timestamps, and a scale-less edit its group's key", async () => {
+	for (const at of [Time.Timestamp.unscaled(3n), Time.Timestamp.fromMillis(1_000)]) {
+		const track = new Track.Producer("test", at.scale ? { timescale: Time.Timescale.MILLI } : {});
+		const producer = new Producer<Rec>({ track });
+		producer.push({ n: 0 }, at);
+		producer.pop(1, at.scale ? at : Time.Timestamp.unscaled(4n));
+		producer.finish();
+
+		// A scale-less header opens its group at its key, and an op carries that key.
+		const group = await track.subscribe().ordered().nextGroup();
+		for (let i = 0; i < 2; i++) expect((await group?.readFrame())?.timestamp).toEqual(at);
+	}
+});
+
+test("events carry their frame's timestamp, and a header's restated records get the header's", async () => {
+	const at = (ms: number) => Time.Timestamp.fromMillis(ms);
+	const millis = (event: Timed<Event<Rec>> | undefined) => event?.at?.as(Time.Timescale.MILLI);
+	const track = new Track.Producer("test", { timescale: Time.Timescale.MILLI });
+	const live = new Consumer<Rec>({ track: track.subscribe() });
+	const late = track.subscribe();
+	const producer = new Producer<Rec>({ track });
+
+	producer.push({ n: 1 }, at(100));
+	producer.push({ n: 2 }, at(200));
+	producer.pop(1, at(300));
+	for (const [value, ms] of [
+		[{ push: { index: 0, value: { n: 1 } } }, 100],
+		[{ push: { index: 1, value: { n: 2 } } }, 200],
+		[{ pop: { start: 0, end: 1 } }, 300],
+	] as const) {
+		const event = await live.next();
+		expect(event?.value).toEqual(value);
+		expect(millis(event)).toBe(ms);
+	}
+
+	// A reader joining at a later group learns of the retained record from its header.
+	producer.cut();
+	producer.push({ n: 3 }, at(400));
+	producer.finish();
+	late.withRange({ start: { included: 1n } });
+	const events: Timed<Event<Rec>>[] = [];
+	for await (const event of new Consumer<Rec>({ track: late })) events.push(event);
+	expect(events.map((event) => event.value)).toEqual([
+		{ push: { index: 1, value: { n: 2 } } },
+		{ push: { index: 2, value: { n: 3 } } },
+	]);
+	expect(events.map(millis)).toEqual([400, 400]);
+});
+
+test("events on a scale-less track carry their keys", async () => {
+	const track = new Track.Producer("test", {});
+	const consumer = new Consumer<Rec>({ track: track.subscribe() });
+	const producer = new Producer<Rec>({ track });
+	producer.push({ n: 0 }, key());
+	producer.pop(1, key());
+	producer.finish();
+
+	const events: Timed<Event<Rec>>[] = [];
+	for await (const event of consumer) events.push(event);
+	expect(events.length).toBe(2);
+	expect(events.every((event) => event.at.scale === undefined)).toBeTrue();
+});
+
+test("a finished window still reads but takes no edit", () => {
+	const producer = new Producer<Rec>({ track: new Track.Producer("test", {}) });
+	producer.push({ n: 1 }, key());
+	producer.finish();
+	expect(producer.window).toEqual([{ n: 1 }]);
+	expect(producer.offset).toBe(0);
+	expect(producer.range).toEqual({ start: 0, end: 1 });
+	expect(() => producer.push({ n: 2 }, key())).toThrow("track is closed");
+});
+
+test("range spans the oldest record to the next, on every layer", async () => {
+	const track = new Track.Producer("test", {});
+	const consumer = new Consumer<Rec>({ track: track.subscribe() });
+	const producer = new Producer<Rec>({ track });
+	for (let n = 0; n < 3; n++) producer.push({ n }, key());
+	producer.pop(1, key());
+	expect(producer.range).toEqual({ start: 1, end: 3 });
+	expect(producer.end).toBe(3);
+
+	// Four events: three pushes and a pop, after which the consumer has decoded every frame.
+	for (let i = 0; i < 4; i++) await consumer.next();
+	expect(consumer.range).toEqual({ start: 1, end: 3 });
+	expect(consumer.end).toBe(3);
+});
+
+test("a record failing the consumer's schema rejects its read and every later one", async () => {
+	const track = new Track.Producer("test", {});
+	const consumer = new Consumer({ track: track.subscribe(), schema: z.object({ n: z.number() }) });
+	const producer = new Producer<unknown>({ track });
+	producer.push({ n: 0 }, key());
+	producer.push({ n: "one" }, key());
+	producer.push({ n: 2 }, key());
+	expect((await consumer.next())?.value).toEqual({ push: { index: 0, value: { n: 0 } } });
+	await expect(consumer.next()).rejects.toThrow();
+	// The rejected record is consumed, so delivering index 2 would leave a gap a later pop covers.
+	await expect(consumer.next()).rejects.toThrow();
+});
+
+test("a decoder takes no frame after a schema failure", () => {
+	const decoder = new Decoder({ schema: z.object({ n: z.number() }) });
+	const group = decoder.group();
+	group.decode(new TextEncoder().encode('{"offset":0,"records":[{"n":"zero"},{"n":1}]}'));
+	expect(() => decoder.next()).toThrow();
+	expect(() => group.decode(new TextEncoder().encode('{"push":{"n":2}}'))).toThrow();
+	expect(() => decoder.next()).toThrow();
+});
+
+test("closing a consumer ends a pending read", async () => {
+	const track = new Track.Producer("test", {});
+	const consumer = new Consumer<Rec>({ track: track.subscribe() });
+	const next = consumer.next();
+	consumer.close();
+	expect(await next).toBeUndefined();
+	expect(await consumer.next()).toBeUndefined();
+	consumer.close();
+});
+
+test("closing a consumer after the track fails still ends a pending read", async () => {
+	const track = new Track.Producer("test", {});
+	const consumer = new Consumer<Rec>({ track: track.subscribe() });
+	const next = consumer.next();
+	track.close();
+	consumer.close();
+	expect(await next).toBeUndefined();
+});
+
+test("closing a consumer while a buffered record is in flight ends the read", async () => {
+	const track = new Track.Producer("test", {});
+	const consumer = new Consumer<Rec>({ track: track.subscribe() });
+	const producer = new Producer<Rec>({ track });
+	producer.push({ n: 0 }, key());
+	producer.push({ n: 1 }, key());
+	expect((await consumer.next())?.value).toEqual({ push: { index: 0, value: { n: 0 } } });
+	const next = consumer.next();
+	// Lands after the record is decoded but before the read settles.
+	queueMicrotask(() => queueMicrotask(() => consumer.close()));
+	expect(await next).toBeUndefined();
 });

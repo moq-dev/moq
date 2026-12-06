@@ -3,10 +3,11 @@
 	"private": true,
 	"type": "module",
 	"scripts": {
-		"check": "tsc --noEmit",
+		"check": "bun check --no-script",
 		"test": "bun test --only-failures"
 	},
 	"dependencies": {
+		"@moq/clock": "workspace:*",
 		"@moq/hang": "workspace:*",
 		"@moq/net": "workspace:*",
 		"@moq/publish": "workspace:*",
@@ -14,9 +15,10 @@
 		"@moq/watch": "workspace:*"
 	},
 	"devDependencies": {
-		"@types/audioworklet": "^0.0.100",
-		"playwright": "^1.63.0",
-		"rolldown": "^1.2.6",
-		"vite": "^8.3.0"
+		"@moq/common": "workspace:*",
+		"@types/audioworklet": "^0.0.102",
+		"playwright": "1.64.1",
+		"typescript": "7.0.2",
+		"vite": "^8.4.0"
 	}
 }

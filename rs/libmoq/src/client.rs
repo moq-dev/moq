@@ -10,7 +10,72 @@ use crate::{Error, ffi, moq_client_config};
 #[derive(Clone, Default)]
 pub struct Config {
 	pub connect: moq_tokio::connect::Config,
+	/// The tokens every dial presents.
+	pub tokens: Vec<moq_net::auth::Token>,
 	pub quic: moq_tokio::quic::Config,
+	/// Dial once rather than redialing after the transport drops.
+	pub once: bool,
+}
+
+/// Parse protocol version names; empty keeps the default, every supported version.
+pub fn parse_versions(versions: &[String]) -> Result<Vec<moq_net::Version>, Error> {
+	versions
+		.iter()
+		.map(|version| moq_net::Version::from_str(version).map_err(Error::InvalidConfig))
+		.collect()
+}
+
+/// The QUIC knobs a client or a server config carries, each `None` when unset.
+pub struct Quic<'a> {
+	pub max_streams: Option<u64>,
+	pub idle_timeout_us: Option<u64>,
+	pub ping_interval_us: Option<u64>,
+	pub gso: Option<bool>,
+	pub mtu_discovery: Option<bool>,
+	pub congestion_control: Option<&'a str>,
+	pub qlog: Option<&'a str>,
+	pub keylog: bool,
+}
+
+impl Quic<'_> {
+	pub fn parse(self) -> Result<moq_tokio::quic::Config, Error> {
+		let micros = std::time::Duration::from_micros;
+		let mut quic = moq_tokio::quic::Config::default();
+		quic.max_streams = self.max_streams;
+		// The C ABI spells "none" and "derive" as zero, which moq-tokio refuses.
+		quic.idle_timeout = self.idle_timeout_us.map(|us| (us > 0).then(|| micros(us)).into());
+		quic.ping_interval = self.ping_interval_us.filter(|&us| us > 0).map(|us| micros(us).into());
+		quic.gso = self.gso;
+		quic.mtu_discovery = self.mtu_discovery;
+		if let Some(algorithm) = self.congestion_control {
+			quic.congestion_control =
+				Some(moq_tokio::quic::CongestionControl::from_str(algorithm).map_err(Error::InvalidConfig)?);
+		}
+		quic.qlog = self.qlog.map(Into::into);
+		quic.keylog = self
+			.keylog
+			.then(|| std::env::var_os("SSLKEYLOGFILE").unwrap_or_default().into());
+		Ok(quic)
+	}
+}
+
+/// What sessions opened through this library advertise in SETUP: the caller's `prefix`,
+/// then libmoq, then its core.
+pub fn implementation(prefix: Option<&str>) -> Result<String, Error> {
+	let core = format!("libmoq/{} {}", env!("CARGO_PKG_VERSION"), moq_net::IMPLEMENTATION);
+	let Some(prefix) = prefix else {
+		return Ok(core);
+	};
+	// An empty token or stray whitespace would corrupt the list every peer splits on spaces.
+	if prefix
+		.split(' ')
+		.any(|token| token.is_empty() || token.contains(|c: char| c.is_whitespace() || c.is_control()))
+	{
+		return Err(Error::InvalidConfig(format!(
+			"implementation must be space-separated product tokens: {prefix:?}"
+		)));
+	}
+	Ok(format!("{prefix} {core}"))
 }
 
 /// Build a client configuration from what C handed us.
@@ -28,19 +93,29 @@ pub struct Config {
 /// - Every non-NULL pointer in `config` must be valid for its length.
 pub unsafe fn parse_client(config: Option<&moq_client_config>) -> Result<Config, Error> {
 	let mut out = Config::default();
+	out.connect.implementation = Some(implementation(None)?);
 
 	let Some(config) = config else {
 		return Ok(out);
 	};
 
+	let prefix = unsafe { ffi::parse_str_optional(config.implementation, config.implementation_len)? };
+	out.connect.implementation = Some(implementation(prefix)?);
+
 	// Protocol
 	let versions = unsafe { ffi::parse_strings(config.versions, config.versions_len)? };
 	if !versions.is_empty() {
-		out.connect.version = versions
-			.iter()
-			.map(|version| moq_net::Version::from_str(version).map_err(Error::InvalidConfig))
-			.collect::<Result<_, _>>()?;
+		out.connect.version = parse_versions(&versions)?;
 	}
+	out.once = config.once;
+	out.tokens = unsafe { ffi::parse_strings(config.tokens, config.tokens_len)? }
+		.into_iter()
+		.map(|token| {
+			token
+				.try_into()
+				.map_err(|err: moq_net::auth::EmptyToken| Error::InvalidConfig(err.to_string()))
+		})
+		.collect::<Result<_, _>>()?;
 
 	// Transport
 	if let Some(bind) = unsafe { ffi::parse_str_optional(config.bind, config.bind_len)? } {
@@ -50,19 +125,22 @@ pub unsafe fn parse_client(config: Option<&moq_client_config>) -> Result<Config,
 		out.connect.bind = Some(addr);
 	}
 	if config.has_connect_timeout {
-		out.connect.timeout = std::time::Duration::from_micros(config.connect_timeout_us);
+		// The C ABI spells "wait forever" as zero, which moq-tokio refuses.
+		let timeout =
+			(config.connect_timeout_us > 0).then(|| std::time::Duration::from_micros(config.connect_timeout_us));
+		out.connect.timeout = Some(timeout.into());
 	}
 	if config.has_failover_delay {
-		out.connect.race = std::time::Duration::from_micros(config.failover_delay_us);
+		out.connect.race = Some((std::time::Duration::from_micros(config.failover_delay_us)).into());
 	}
 	if config.has_resolution_delay {
-		out.connect.resolution_delay = std::time::Duration::from_micros(config.resolution_delay_us);
+		out.connect.resolution_delay = Some((std::time::Duration::from_micros(config.resolution_delay_us)).into());
 	}
 	if config.has_websocket_enabled {
 		out.connect.websocket.enabled = Some(config.websocket_enabled);
 	}
 	if config.has_websocket_delay {
-		out.connect.websocket.delay = std::time::Duration::from_micros(config.websocket_delay_us);
+		out.connect.websocket.delay = Some((std::time::Duration::from_micros(config.websocket_delay_us)).into());
 	}
 
 	// TLS. `insecure` needs no flag: false is both "unset" and "verify".
@@ -87,41 +165,43 @@ pub unsafe fn parse_client(config: Option<&moq_client_config>) -> Result<Config,
 
 	// Reconnect backoff
 	if config.has_backoff_initial {
-		out.connect.backoff.initial = std::time::Duration::from_micros(config.backoff_initial_us);
+		out.connect.backoff.initial = Some((std::time::Duration::from_micros(config.backoff_initial_us)).into());
 	}
 	if config.has_backoff_multiplier {
 		out.connect.backoff.multiplier = config.backoff_multiplier;
 	}
+	if config.has_backoff_max && config.backoff_max_unlimited {
+		return Err(Error::InvalidConfig(
+			"has_backoff_max and backoff_max_unlimited are exclusive".into(),
+		));
+	}
 	if config.has_backoff_max {
-		out.connect.backoff.max = std::time::Duration::from_micros(config.backoff_max_us);
+		out.connect.backoff.max = Some((std::time::Duration::from_micros(config.backoff_max_us)).into());
+	}
+	if config.backoff_max_unlimited {
+		out.connect.backoff.max = Some(moq_tokio::cli::Bound::NONE);
 	}
 	if config.has_backoff_timeout {
-		out.connect.backoff.timeout = std::time::Duration::from_micros(config.backoff_timeout_us);
+		out.connect.backoff.timeout = Some((std::time::Duration::from_micros(config.backoff_timeout_us)).into());
 	}
 
 	// QUIC
-	if config.has_quic_max_streams {
-		out.quic.max_streams = Some(config.quic_max_streams);
+	out.quic = unsafe {
+		Quic {
+			max_streams: config.has_quic_max_streams.then_some(config.quic_max_streams),
+			idle_timeout_us: config.has_quic_idle_timeout.then_some(config.quic_idle_timeout_us),
+			ping_interval_us: config.has_quic_ping_interval.then_some(config.quic_ping_interval_us),
+			gso: config.has_quic_gso.then_some(config.quic_gso),
+			mtu_discovery: config.has_quic_mtu_discovery.then_some(config.quic_mtu_discovery),
+			congestion_control: ffi::parse_str_optional(
+				config.quic_congestion_control,
+				config.quic_congestion_control_len,
+			)?,
+			qlog: ffi::parse_str_optional(config.quic_qlog, config.quic_qlog_len)?,
+			keylog: config.quic_keylog,
+		}
 	}
-	if config.has_quic_idle_timeout {
-		out.quic.idle_timeout = std::time::Duration::from_micros(config.quic_idle_timeout_us);
-	}
-	if config.has_quic_keep_alive {
-		out.quic.keep_alive = std::time::Duration::from_micros(config.quic_keep_alive_us);
-	}
-	if config.has_quic_gso {
-		out.quic.gso = Some(config.quic_gso);
-	}
-	if config.has_quic_mtu_discovery {
-		out.quic.mtu_discovery = Some(config.quic_mtu_discovery);
-	}
-	if let Some(family) =
-		unsafe { ffi::parse_str_optional(config.quic_congestion_control, config.quic_congestion_control_len)? }
-	{
-		out.quic.congestion_control =
-			Some(moq_tokio::quic::CongestionControl::from_str(family).map_err(Error::InvalidConfig)?);
-	}
-	out.quic.qlog = unsafe { ffi::parse_str_optional(config.quic_qlog, config.quic_qlog_len)? }.map(Into::into);
+	.parse()?;
 
 	Ok(out)
 }

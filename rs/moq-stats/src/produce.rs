@@ -1,91 +1,101 @@
 //! The publishing half: drain a [`Registry`] on an interval into stats tracks.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashMap;
 use std::sync::{Arc, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use std::task::Poll;
+use std::task::{Poll, ready};
 
-use moq_net::stats::{Presence, Registry, Report, Role, Tier, Traffic};
-use moq_net::{Path, PathOwned, broadcast, kio, origin, track};
+use kio::clock::Instant;
+use moq_net::stats::{Presence, Registry, Report, Tier, Traffic, TrafficEntry};
+use moq_net::{Path, broadcast, origin, track};
 use serde::Serialize;
-use web_async::spawn;
-use web_async::time::Instant;
 
-use crate::{COMPRESSED_SUFFIX, sessions_track, traffic_track};
+use crate::{
+	Epoch, Prefix, TOTALS_TRACK, Totals, Usage, parse_prefix_track, parse_presence_track, prefix_track, presence_track,
+};
 
 /// Settings for a [`Producer`]. Construct with [`Config::new`] and chain
 /// the `with_*` setters (e.g.
-/// `Config::new().with_origin(origin).with_prefix(".foo")`), then hand it
-/// to [`Producer::new`].
-///
-/// With no origin set the resulting producer is a no-op: its registry is
-/// disabled (bumps are dropped) and no task spawns. Call
-/// [`Config::with_origin`] to publish.
+/// `Config::new(origin).with_prefix(".foo".parse()?)`), then hand it
+/// to [`Producer::new`]. For a relay with stats off, use [`Producer::disabled`].
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct Config {
-	/// Origin the stats broadcasts are created on.
-	/// When `None`, [`Producer::new`] spawns no task and publishes nothing.
-	pub origin: Option<origin::Producer>,
-	/// Top-level path stats are published under (default `.stats`). The full
+	/// Origin the stats broadcast is created on.
+	pub origin: origin::Producer,
+	/// Top-level path stats are published under (default `.stats`), never empty. The full
 	/// advertised path is `<prefix>/node/<node>` (or `<prefix>/node` when
-	/// `node` is unset). Also the registry's exclude prefix, so serving a
-	/// stats broadcast doesn't generate more stats.
-	pub prefix: PathOwned,
+	/// `node` is unset), announced under a fresh [`Identity`](moq_net::Identity) each time. Also the
+	/// registry's exclude prefix, so serving a stats broadcast doesn't generate
+	/// more stats.
+	pub prefix: moq_net::Prefix,
 	/// Node suffix that disambiguates broadcasts from different relays sharing a
 	/// cluster origin. Set this on every node in multi-relay deployments. May be
 	/// multi-segment (e.g. `sjc/1`, `sjc/2`) so a region with multiple hosts can
 	/// nest under a shared region key. An empty path is treated as unset.
 	/// Default none.
-	pub node: Option<PathOwned>,
-	/// How long the publish task waits between drains. Default 1s.
+	pub node: Option<Path>,
+	/// How long the publish task waits between drains. Default 1s. At least a
+	/// millisecond: group numbers are wall-clock milliseconds, so a track opens at
+	/// most one group per interval and two drains never share a group number.
 	pub interval: Duration,
-	/// How many leading broadcast-path segments to use as a grouping key.
+	/// How many leading broadcast-path segments to use as a bucket key, each
+	/// bucket a [`bucket_track`](crate::bucket_track) on the node's broadcast.
 	///
-	/// Default `0` publishes one `<prefix>/node/<node>` broadcast carrying every
-	/// path. `1` publishes one broadcast per first segment at
-	/// `<prefix>/<group>/node/<node>`, and larger values include more leading
-	/// segments. Group broadcasts are announced while their group has live traffic,
-	/// plus the [`Self::linger`]; at depth `0`, the single broadcast stays
-	/// announced for the producer's life.
+	/// Default `0` publishes one `bucket.<epoch>.json` track carrying every path, for
+	/// the producer's life. `1` publishes one `<bucket>/bucket.<epoch>.json` track per
+	/// first segment, and larger values include more leading segments. A
+	/// bucket's track is listed while its bucket has live traffic, plus the
+	/// [`Self::linger`], and a bucket returning after that is a new track
+	/// run with a new [`BucketFrame::epoch`](crate::BucketFrame::epoch),
+	/// counted from zero.
 	pub depth: usize,
-	/// How long a group broadcast stays announced after its group's last entry
+	/// How long a bucket's track stays listed after its bucket's last entry
 	/// leaves. Default 5 minutes.
 	///
-	/// A group that returns within the linger keeps its broadcast, so a viewer
-	/// leaving and another arriving causes no unannounce and re-announce across
-	/// the mesh. While it lingers empty, every track reads `{}`. Zero
-	/// unannounces on the first drain the group is empty. Unused at depth `0`.
+	/// A bucket that returns within the linger keeps its track and counters.
+	/// Zero ends the track on the first drain the bucket is empty. Holding the
+	/// track doesn't count as an entry: ending it ends every subscription to
+	/// it. Unused at depth `0`.
+	///
+	/// A return after the linger is a new epoch, which an aggregating reader
+	/// keeps apart for its grace, so a short linger on a flapping bucket
+	/// multiplies that reader's state.
 	pub linger: Duration,
+	/// Also publish each root's own view at
+	/// [`root_prefix`](crate::root_prefix)`(prefix, root)/node/<node>`, for every
+	/// non-empty root a session is scoped to (see
+	/// [`SessionInfo::root`](moq_net::stats::SessionInfo::root)). Default off.
+	///
+	/// A root's view carries the traffic on paths at or under the root, named
+	/// relative to it, and the sessions scoped to the root or beneath it, in the
+	/// same tracks as the node's broadcast, bucketed where the node's are: by the
+	/// leading [`Self::depth`] segments of the full path. It is announced while a session scoped
+	/// to exactly that root is counted, plus the [`Self::linger`], and a root
+	/// returning after that is a new broadcast. The registry also stops counting
+	/// `<prefix>` under each session's own root, where a relay mounts the view.
+	pub roots: bool,
 }
 
 impl Config {
-	/// A config with default settings: no origin (no-op), `.stats` prefix, 1s
-	/// interval, and no node suffix. Call [`Self::with_origin`] to actually
-	/// publish.
-	pub fn new() -> Self {
+	/// A config publishing on `origin` with default settings: `.stats` prefix, 1s
+	/// interval, and no node suffix.
+	pub fn new(origin: origin::Producer) -> Self {
 		Self {
-			origin: None,
-			prefix: PathOwned::from(".stats"),
+			origin,
+			prefix: ".stats".parse().expect("a constant prefix parses"),
 			node: None,
 			interval: Duration::from_secs(1),
 			depth: 0,
 			linger: DEFAULT_LINGER,
+			roots: false,
 		}
 	}
 
-	/// Set the origin to publish the stats broadcast on. Without this the
-	/// producer is a no-op.
-	pub fn with_origin(mut self, origin: impl Into<Option<origin::Producer>>) -> Self {
-		self.origin = origin.into();
-		self
-	}
-
-	/// Override the top-level prefix (default `.stats`).
-	pub fn with_prefix(mut self, prefix: impl Into<PathOwned>) -> Self {
-		self.prefix = prefix.into();
+	/// Override the top-level prefix (default `.stats`). [`Producer::new`] refuses an empty one.
+	pub fn with_prefix(mut self, prefix: moq_net::Prefix) -> Self {
+		self.prefix = prefix;
 		self
 	}
 
@@ -96,82 +106,73 @@ impl Config {
 	}
 
 	/// Set the node suffix (default none). An empty path is treated as unset.
-	pub fn with_node(mut self, node: impl Into<Option<PathOwned>>) -> Self {
+	pub fn with_node(mut self, node: impl Into<Option<Path>>) -> Self {
 		self.node = node.into();
 		self
 	}
 
-	/// Set the grouping depth (default 0, a single broadcast). See [`Self::depth`].
+	/// Set the bucket depth (default 0, a single bucket). See [`Self::depth`].
 	pub fn with_depth(mut self, depth: usize) -> Self {
 		self.depth = depth;
 		self
 	}
 
-	/// Set how long an empty group broadcast stays announced (default 5
-	/// minutes). See [`Self::linger`].
+	/// Set how long an empty bucket's track stays listed (default 5 minutes).
+	/// See [`Self::linger`].
 	pub fn with_linger(mut self, linger: Duration) -> Self {
 		self.linger = linger;
+		self
+	}
+
+	/// Set whether each root's view is published too (default off). See
+	/// [`Self::roots`].
+	pub fn with_roots(mut self, roots: bool) -> Self {
+		self.roots = roots;
 		self
 	}
 }
 
 /// The default [`Config::linger`]. Sized from a live fleet, where an idle
-/// group's viewers returned 46 to 112 seconds after the last one left.
+/// bucket's viewers returned 46 to 112 seconds after the last one left.
 const DEFAULT_LINGER: Duration = Duration::from_secs(300);
-
-impl Default for Config {
-	fn default() -> Self {
-		Self::new()
-	}
-}
-
-/// Cap on concurrently-held consumer-requested (vs traffic-created) track
-/// pairs per group broadcast. Requests mint real tracks, so a connected
-/// subscriber probing arbitrary tier names must hit a bound - but only while
-/// its subscriptions are actually held: a requested pair that loses its last
-/// consumer before its tier ever records is reclaimed on the next drain,
-/// refunding the cap, so a disconnected prober cannot deny a later collector.
-/// A valid-shaped request over the cap parks rather than being rejected (see
-/// [`MAX_PARKED_REQUESTS`]). Sized far above any real tier set (a deployment
-/// has on the order of ten tiers, three track kinds each).
-const MAX_REQUESTED_TRACKS: usize = 64;
-
-/// Cap on parked (valid-shaped, awaiting quota) consumer requests per group
-/// broadcast, beyond which new names are rejected outright. Parking instead of
-/// rejecting is what keeps a quota-full window from terminally stranding a
-/// collector - a consumer that treats one rejection as final would otherwise
-/// lose the tier until the broadcast unannounces - so this bound exists only
-/// to stop the parked buffer itself growing without limit.
-const MAX_PARKED_REQUESTS: usize = 256;
 
 /// Keeps the publish task alive: the task holds only a `Weak` to this, so it
 /// exits once the last [`Producer`] clone drops.
 struct Keepalive;
 
-/// Publishes a [`Registry`]'s counters as stats broadcasts. Cheap to clone.
+/// Publishes a [`Registry`]'s counters as a stats broadcast, or nothing when [`disabled`](Self::disabled). Cheap to clone.
 ///
 /// [`Producer::new`] builds the registry itself (wiring the config's prefix as
-/// its exclude prefix) and spawns the publish task; hand sessions tier-scoped
-/// handles via [`Registry::tier`] on [`Producer::registry`]. The task drains
-/// the registry every interval and writes a frame per changed track, running
-/// until the last [`Producer`] clone is dropped.
+/// its exclude prefix) and returns the [`Publisher`] to run; hand sessions
+/// tier-scoped handles via [`Registry::tier`] on [`Producer::registry`]. The
+/// publisher drains the registry every interval and writes a frame per changed
+/// track, running until the last [`Producer`] clone is dropped.
 #[derive(Clone)]
 pub struct Producer {
 	registry: Registry,
-	/// `None` for a no-op producer (config had no origin): no task was spawned
+	/// `None` for a [disabled](Self::disabled) producer: nothing publishes
 	/// and the registry is disabled.
 	_keepalive: Option<Arc<Keepalive>>,
 }
 
 impl Producer {
-	/// Build a producer from `config`.
+	/// Build a producer from `config`, with the [`Publisher`] its caller runs.
 	///
-	/// When `config` has an origin, this spawns the publish task immediately
-	/// and announces the stats broadcast; the task runs until the last
-	/// [`Producer`] clone is dropped. With no origin the producer is a no-op
-	/// (its registry is disabled, nothing is published) and no task spawns, so
-	/// it's safe to build outside an async runtime.
-	pub fn new(config: Config) -> Self {
+	/// The publisher announces the stats broadcast once it runs, and publishes
+	/// until the last [`Producer`] clone is dropped. Spawning it is the caller's,
+	/// so the caller decides what a panic in it ends.
+	///
+	/// Returns [`Error::ShortInterval`](crate::Error::ShortInterval) if `config.interval` is under a
+	/// millisecond, [`Error::EmptyPrefix`](crate::Error::EmptyPrefix) if `config.prefix` is empty
+	/// (stats would then exclude every path), and [`Error::InvalidPrefix`](crate::Error::InvalidPrefix)
+	/// if it is no broadcast path.
+	pub fn new(config: Config) -> crate::Result<(Self, Publisher)> {
+		if config.interval < Duration::from_millis(1) {
+			return Err(crate::Error::ShortInterval);
+		}
+		if config.prefix.is_empty() {
+			return Err(crate::Error::EmptyPrefix);
+		}
 		let Config {
 			origin,
 			prefix,
@@ -179,233 +180,350 @@ impl Producer {
 			interval,
 			depth,
 			linger,
+			roots,
 		} = config;
-		// An empty path after normalization is indistinguishable from "no node
-		// set"; collapse it so downstream code only sees a single representation.
-		// We do this here (not in `with_node`) so a directly-assigned
-		// `config.node` is normalized too.
+		// An empty node is indistinguishable from "no node set"; collapse it so
+		// downstream code only sees a single representation. We do this here
+		// (not in `with_node`) so a directly-assigned `config.node` is covered too.
 		let node = node.filter(|p| !p.is_empty());
 
-		let Some(origin) = origin else {
-			return Self {
-				registry: Registry::disabled(),
-				_keepalive: None,
-			};
-		};
-
-		// The prefix is a literal path, so its subtree claim cannot fail.
-		let exclude = moq_net::Pattern::subtree(prefix.as_str()).expect("the stats prefix is a literal path");
-		let registry = Registry::new(moq_net::stats::Config::new().with_exclude(exclude));
+		let path = Path::new(prefix.as_str()).map_err(crate::Error::InvalidPrefix)?;
+		let mut registry = moq_net::stats::Config::new().with_exclude(prefix.clone());
+		if roots {
+			// Where a relay mounts each root's view: a read there counts as no root's traffic.
+			registry = registry.with_exclude_rooted(prefix);
+		}
+		let registry = Registry::new(registry);
 		let keepalive = Arc::new(Keepalive);
 		let task = Task {
 			registry: registry.clone(),
 			origin,
-			prefix,
+			prefix: path,
 			node,
 			depth,
 			linger,
 			interval,
-			sequence: Arc::new(AtomicU64::new(first_sequence(SystemTime::now()))),
+			roots,
 		};
-		spawn(task.run(Arc::downgrade(&keepalive)));
-
-		Self {
+		let publisher = Publisher(Run::Idle(
+			Box::new(task),
+			Arc::downgrade(&keepalive),
+			tracing::Span::current(),
+		));
+		let producer = Self {
 			registry,
 			_keepalive: Some(keepalive),
+		};
+		Ok((producer, publisher))
+	}
+
+	/// A producer that publishes nothing, for a relay with stats off: its registry is disabled
+	/// (bumps are dropped) and there is no [`Publisher`] to run.
+	pub fn disabled() -> Self {
+		Self {
+			registry: Registry::disabled(),
+			_keepalive: None,
 		}
 	}
 
 	/// The registry this producer drains. Hand sessions tier-scoped handles via
 	/// [`Registry::tier`]; read node totals back with [`Registry::snapshot`].
-	/// Disabled (all bumps no-op) for a no-op producer.
+	/// Disabled (all bumps no-op) for a [disabled](Self::disabled) producer.
 	pub fn registry(&self) -> &Registry {
 		&self.registry
 	}
 }
 
-/// Everything the publish task owns.
-/// A producer's first group number: wall-clock microseconds, so a restarted
-/// relay resumes past the groups its previous run left in a subscriber's cache.
-/// The allocator takes far fewer than one group per microsecond, so it stays
-/// below the next run's start. A clock stepped back across a restart still
-/// parks subscribers until the new run passes their floor.
-///
-/// Temporary, on `release` only: `main` replaces this with stats epochs, a
-/// fresh broadcast per restart whose totals the aggregator sums.
-fn first_sequence(now: SystemTime) -> u64 {
-	now.duration_since(UNIX_EPOCH)
-		.map_or(0, |since| since.as_micros() as u64)
+/// The publish task of one [`Producer`], returned by [`Producer::new`].
+#[must_use = "nothing is published until the publisher runs"]
+pub struct Publisher(Run);
+
+/// Where a [`Publisher`] is in its run.
+enum Run {
+	/// Not polled yet: announces on the first poll.
+	Idle(Box<Task>, Weak<Keepalive>, tracing::Span),
+	Running(Box<Running>),
+	Done,
 }
 
+/// A running publisher's drain and the interval it drains on.
+struct Running {
+	drain: Drain,
+	ticker: kio::clock::Interval,
+	weak: Weak<Keepalive>,
+	span: tracing::Span,
+}
+
+impl Publisher {
+	/// Publish until the last [`Producer`] clone drops.
+	///
+	/// The broadcast is announced on the first poll and ends when this resolves or
+	/// the publisher drops.
+	pub fn poll_run(&mut self, waiter: &kio::Waiter) -> Poll<()> {
+		if let Run::Idle(..) = self.0 {
+			let Run::Idle(task, weak, span) = std::mem::replace(&mut self.0, Run::Done) else {
+				unreachable!("matched above");
+			};
+			if let Some(running) = Running::start(*task, weak, span) {
+				self.0 = Run::Running(Box::new(running));
+			}
+		}
+		let Run::Running(running) = &mut self.0 else {
+			return Poll::Ready(());
+		};
+		if running.poll_run(waiter).is_pending() {
+			return Poll::Pending;
+		}
+		// Dropping the drain ends the broadcast, as dropping the publisher does.
+		self.0 = Run::Done;
+		Poll::Ready(())
+	}
+
+	/// Publish until the last [`Producer`] clone drops.
+	/// See [`Self::poll_run`].
+	#[cfg(feature = "async")]
+	pub async fn run(mut self) {
+		kio::wait(|waiter| self.poll_run(waiter)).await
+	}
+}
+
+impl Running {
+	/// Announce the stats broadcast, unless every [`Producer`] clone is already
+	/// gone or the origin refused it.
+	fn start(task: Task, weak: Weak<Keepalive>, span: tracing::Span) -> Option<Self> {
+		// A publisher first run after its last producer dropped announces nothing,
+		// so it cannot replace a newer producer's broadcast on the same path.
+		if weak.strong_count() == 0 {
+			return None;
+		}
+		let (drain, ticker) = span.in_scope(|| {
+			let interval = task.interval;
+			let drain = Drain::new(task)?;
+			let mut ticker = kio::clock::interval(interval);
+			ticker.set_missed_tick_behavior(kio::clock::MissedTickBehavior::Delay);
+			Some((drain, ticker))
+		})?;
+		Some(Self {
+			drain,
+			ticker,
+			weak,
+			span,
+		})
+	}
+
+	/// Write a frame per drain, until every [`Producer`] clone is dropped.
+	fn poll_run(&mut self, waiter: &kio::Waiter) -> Poll<()> {
+		let _entered = self.span.enter();
+		loop {
+			// Scheduled instants are at least an interval apart, even after a late tick,
+			// so each drain gets an interval of its own to open its groups in.
+			let scheduled = ready!(self.ticker.poll_tick(&mut waiter.context()));
+			if self.weak.upgrade().is_none() {
+				return Poll::Ready(());
+			}
+			self.drain.collect();
+			self.drain.publish(scheduled);
+		}
+	}
+}
+
+/// Everything the publish task owns.
 struct Task {
 	registry: Registry,
 	origin: origin::Producer,
-	prefix: PathOwned,
-	node: Option<PathOwned>,
+	prefix: Path,
+	node: Option<Path>,
 	depth: usize,
 	linger: Duration,
 	interval: Duration,
-	sequence: Arc<AtomicU64>,
-}
-
-impl Task {
-	/// Publishes stats broadcasts and writes a frame per drain. Runs until
-	/// every [`Producer`] clone is dropped (`weak.upgrade()` returns `None`).
-	async fn run(self, weak: Weak<Keepalive>) {
-		let interval = self.interval;
-		let Some(mut drain) = Drain::new(self) else {
-			return;
-		};
-
-		let mut ticker = web_async::time::interval(interval);
-		ticker.set_missed_tick_behavior(web_async::time::MissedTickBehavior::Delay);
-
-		loop {
-			ticker.tick().await;
-
-			if weak.upgrade().is_none() {
-				drain.finish();
-				return;
-			}
-
-			drain.collect();
-			drain.publish(Instant::now());
-		}
-	}
-	fn node(&self) -> Option<&str> {
-		self.node.as_ref().map(moq_net::Path::as_str)
-	}
+	roots: bool,
 }
 
 /// The publish task's state, kept across drains so a steady-state drain
 /// reuses its buffers instead of allocating per entry.
 struct Drain {
 	task: Task,
-	/// Keyed by the group's path; `""` at depth 0.
-	groups: HashMap<String, GroupPublisher>,
+	node: NodePublisher,
+	/// Each root's view, keyed by root, when [`Config::roots`] is on.
+	roots: HashMap<String, RootView>,
 	/// Refilled by every drain.
 	report: Report,
-	/// Groups whose broadcast the origin refused this drain, so a refusal is
-	/// logged once per drain rather than once per entry.
-	refused: Vec<String>,
 	/// Drain counter, stamped on the change-detection state an entry touches
 	/// so state the report no longer carries can be dropped.
 	tick: u64,
+	/// An instant and its wall time since the MoQ epoch, which timestamps and intervals count
+	/// from.
+	base: (Instant, Duration),
+}
+
+/// One drain's instant, its timestamp, and the publish interval it falls in, which lets a
+/// track open at most one group per interval. Counted at full resolution, so drains at
+/// least an interval apart never share an interval.
+#[derive(Clone, Copy, Debug)]
+struct Stamp {
+	/// When the drain ran.
+	at: Instant,
+	/// Stamps the drain's frames, and keys the group a snapshot opens.
+	timestamp: moq_net::Timestamp,
+	/// The drain's interval since the timestamp epoch.
+	group: u64,
+}
+
+/// Wall time since the MoQ epoch at `at`, on the ambient clock: the clock stats frames are
+/// stamped with.
+///
+/// Mapped through the clock's fixed origin rather than read from the wall, so a clock correction
+/// never moves a timestamp back.
+fn since_epoch(at: Instant) -> Duration {
+	let (instant, wall) = kio::clock::origin();
+	let base = wall.saturating_duration_since(moq_net::clock::EPOCH);
+	match at.checked_duration_since(instant) {
+		Some(after) => base + after,
+		None => base.saturating_sub(instant.saturating_duration_since(at)),
+	}
+}
+
+/// Unix milliseconds at `at`.
+fn unix_millis(at: kio::clock::Wall) -> u64 {
+	at.saturating_duration_since(kio::clock::Wall::UNIX_EPOCH).as_millis() as u64
 }
 
 impl Drain {
-	/// Build the drain state. At depth 0 the single broadcast is announced
-	/// up front and lives for the producer's life; `None` if the origin
-	/// refused it.
+	/// Announce the node's broadcast, which lives for the producer's life;
+	/// `None` if the origin refused it.
 	fn new(task: Task) -> Option<Self> {
-		let mut groups = HashMap::new();
-		if task.depth == 0 {
-			let group = GroupPublisher::create(&task, &Path::empty())?;
-			groups.insert(String::new(), group);
-		}
+		let advertised = advertised_path(&task.prefix, task.node.as_ref())
+			.inspect_err(|err| tracing::warn!(%err, "stats: node path too long"))
+			.ok()?;
+		let node = NodePublisher::create(&task, &advertised)?;
+		let now = kio::clock::now();
 		Some(Self {
 			task,
-			groups,
+			node,
+			roots: HashMap::new(),
 			report: Report::default(),
-			refused: Vec::new(),
 			tick: 0,
+			base: (now, since_epoch(now)),
 		})
 	}
 
-	/// Drain the registry and sort each entry into its group's pending frames,
-	/// creating group broadcasts and tracks on first sight.
+	/// Stamp a drain at `at`, with the interval it falls in.
+	fn stamp(&self, at: Instant) -> Stamp {
+		let (instant, base) = self.base;
+		let elapsed = base + at.saturating_duration_since(instant);
+		Stamp {
+			at,
+			timestamp: moq_net::Timestamp::from_millis(elapsed.as_millis() as u64)
+				.expect("a wall clock this side of the year 2300"),
+			group: (elapsed.as_nanos() / self.task.interval.as_nanos()) as u64,
+		}
+	}
+
+	/// Drain the registry and sort each entry into its pending frames,
+	/// creating bucket tracks on first sight.
 	fn collect(&mut self) {
-		self.task.registry.report(&mut self.report);
+		self.task
+			.registry
+			.report(&mut self.report, moq_net::clock::Instant::now());
 		self.tick += 1;
-		self.refused.clear();
-
-		for group in self.groups.values_mut() {
-			group.traffic_rows.clear();
-			group.session_rows.clear();
-		}
-
-		for (i, entry) in self.report.traffic.iter().enumerate() {
-			let key = group_key(entry.path.as_str(), self.task.depth);
-			if let Some(group) = Self::group(&self.task, &mut self.groups, &mut self.refused, key) {
-				group.traffic_rows.push(i);
-			}
-		}
-		for (i, entry) in self.report.sessions.iter().enumerate() {
-			let key = group_key(entry.root.as_str(), self.task.depth);
-			if let Some(group) = Self::group(&self.task, &mut self.groups, &mut self.refused, key) {
-				group.session_rows.push(i);
-			}
-		}
-
-		for group in self.groups.values_mut() {
-			group.collect(&self.report, self.tick);
+		self.node.collect(&self.report, self.tick, self.task.depth);
+		if self.task.roots {
+			self.collect_roots();
 		}
 	}
 
-	/// Get or create the group publisher for `key`, `None` if the origin
-	/// refused its broadcast.
-	fn group<'a>(
-		task: &Task,
-		groups: &'a mut HashMap<String, GroupPublisher>,
-		refused: &mut Vec<String>,
-		key: &str,
-	) -> Option<&'a mut GroupPublisher> {
-		if !groups.contains_key(key) {
-			if refused.iter().any(|name| name == key) {
-				return None;
+	/// Sort this drain's rows into each root's view, creating a view for every root
+	/// a session row names and running each through its own publisher.
+	///
+	/// A row reaches every view at or above it, so the cost is rows times path depth.
+	fn collect_roots(&mut self) {
+		for view in self.roots.values_mut() {
+			view.reset();
+		}
+		for entry in &self.report.sessions {
+			// The node's own broadcast is the empty root's view.
+			if entry.root.is_empty() {
+				continue;
 			}
-			match GroupPublisher::create(task, &Path::new(key)) {
-				Some(group) => {
-					groups.insert(key.to_string(), group);
-				}
-				None => {
-					refused.push(key.to_string());
-					return None;
+			if !self.roots.contains_key(entry.root.as_str()) {
+				let view = RootView::create(&self.task, &entry.root);
+				self.roots.insert(entry.root.as_str().to_string(), view);
+			}
+			self.roots.get_mut(entry.root.as_str()).expect("just ensured").live = true;
+		}
+		if self.roots.is_empty() {
+			return;
+		}
+		for entry in &self.report.sessions {
+			for (root, _) in ancestors(entry.root.as_str()) {
+				if let Some(view) = self.roots.get_mut(root) {
+					view.report.sessions.push(entry.clone());
 				}
 			}
 		}
-		groups.get_mut(key)
+		for entry in &self.report.traffic {
+			for (root, _) in ancestors(entry.path.as_str()) {
+				let Some(view) = self.roots.get_mut(root) else {
+					continue;
+				};
+				let mut entry = entry.clone();
+				entry.path = entry
+					.path
+					.strip_prefix(&view.root)
+					.expect("an ancestor prefixes its path");
+				view.report.traffic.push(entry);
+			}
+		}
+		for view in self.roots.values_mut() {
+			if let Some(node) = &mut view.node {
+				node.collect(&view.report, self.tick, view.depth);
+			}
+		}
 	}
 
-	/// Write every group's pending frames, serve consumer track requests, and
-	/// unpublish groups that have lingered empty.
+	/// Write every pending frame, end bucket tracks that have lingered empty,
+	/// and serve consumer track requests.
 	fn publish(&mut self, now: Instant) {
-		// At depth 0 the single broadcast stays for the producer's life; a
-		// group broadcast lives while its group has entries, plus the linger.
-		let Task { depth, linger, .. } = self.task;
-		for (_, group) in self
-			.groups
-			.extract_if(|_, group| depth > 0 && group.lingered(now, linger))
-		{
-			// Deliberate unpublish: finish (tracks included) rather than drop,
-			// so there is no dropped-without-finish warning.
-			group.finish();
-		}
-
-		for group in self.groups.values_mut() {
-			group.flush(self.tick);
-
-			// Serve consumer requests for tracks no drain has created yet: a
-			// tier's tracks appear lazily on its first traffic, so a subscriber
-			// arriving first would otherwise be rejected and forced into a
-			// retry loop (fleet-wide, that rejection churn is a log and CPU
-			// storm). Held open with zeros instead; see `serve_requests`.
-			group.serve_requests();
+		let stamp = self.stamp(now);
+		self.node.flush(self.tick, stamp, self.task.depth, self.task.linger);
+		// A label's presence track and a prefix's track exist only while
+		// requested. See `serve_requests`.
+		self.node.serve_requests(&self.report, self.tick, stamp);
+		let linger = self.task.linger;
+		// Dropping a view's publisher ends its broadcast.
+		self.roots.retain(|_, view| !view.lingered(stamp.at, linger));
+		for view in self.roots.values_mut() {
+			if let Some(node) = &mut view.node {
+				node.flush(self.tick, stamp, view.depth, linger);
+				node.serve_requests(&view.report, self.tick, stamp);
+			}
 		}
 	}
 
-	fn finish(self) {
-		for (_, group) in self.groups {
-			group.finish();
+	/// The largest bucket snapshot still held, and the largest bucket frame this
+	/// tick wrote.
+	#[cfg(feature = "bench")]
+	fn bucket_frame_bytes(&self) -> bench::FrameBytes {
+		let mut bytes = bench::FrameBytes::default();
+		for track in self.node.buckets.values() {
+			bytes.held = bytes.held.max(track.snapshot.held);
+			bytes.wrote = bytes.wrote.max(track.snapshot.wrote);
 		}
+		bytes
 	}
 }
 
+#[cfg(feature = "bench")]
+#[path = "produce_bench.rs"]
+pub mod bench;
+
 /// One track's frame, rebuilt every drain in a buffer kept across drains.
-/// Serializes as a JSON object keyed by path, byte-identical to
-/// [`TrafficFrame`](crate::TrafficFrame) / [`SessionsFrame`](crate::SessionsFrame) once sorted.
+/// Serializes as a JSON object keyed by path or tier label, byte-identical to
+/// the matching [`TotalsFrame`](crate::TotalsFrame),
+/// [`PresenceFrame`](crate::PresenceFrame), or
+/// [`PrefixFrame`](crate::PrefixFrame) once sorted.
 struct Frame<V> {
-	entries: Vec<(PathOwned, V)>,
+	entries: Vec<(Path, V)>,
 }
 
 impl<V> Default for Frame<V> {
@@ -420,451 +538,651 @@ impl<V: Serialize> Serialize for Frame<V> {
 	}
 }
 
-/// Writes encoded snapshots with group numbers from the producer-wide
-/// allocator. The allocator outlives on-demand tracks and group broadcasts, so
-/// a recreated track resumes past any group a subscriber has cached, without
-/// retaining a tombstone per requested name.
-struct Snapshot<V> {
-	track: track::Producer,
-	encoder: moq_json::snapshot::Encoder<Frame<V>>,
+/// Writes encoded snapshots, starting each group at its drain's timestamp (see
+/// [`Stamp`]). A recreated track (an on-demand track asked for again) opens past
+/// its predecessor's last group, so it resumes past any group a subscriber has
+/// cached, and drops what it holds below its first group rather than skipping it:
+/// a relay may still serve the predecessor's groups there. A track opens at most
+/// one group per interval: a snapshot due in an interval that already has one
+/// waits for the next.
+///
+/// The interval rule is why this wraps the encoder rather than a
+/// `moq_json::snapshot::Producer`, which opens a group whenever the encoder asks.
+struct Snapshot<T> {
+	/// `None` once an encoder error dropped it.
+	track: Option<track::Producer>,
+	encoder: moq_json::snapshot::Encoder<T>,
 	group: Option<moq_net::group::Producer>,
-	sequence: Arc<AtomicU64>,
+	/// The start of the newest group written, which a refresh, and the next group, has to pass.
+	largest: Option<u64>,
+	/// The interval the newest group opened in, which the next group has to pass.
+	opened: Option<u64>,
+	/// Whether an earlier track may have published under this name, so the first group drops
+	/// the keys below it: see [`Output::adopt`].
+	recreated: bool,
 	deltas: bool,
+	/// The newest snapshot payload written, and what the last update wrote
+	/// (zero when nothing). Bench builds only.
+	#[cfg(feature = "bench")]
+	held: usize,
+	#[cfg(feature = "bench")]
+	wrote: usize,
 }
 
-impl<V: Serialize> Snapshot<V> {
-	fn new(track: track::Producer, config: moq_json::snapshot::Config, sequence: Arc<AtomicU64>) -> Self {
+impl<T: Serialize> Snapshot<T> {
+	fn new(track: track::Producer, config: moq_json::snapshot::Config) -> Self {
 		Self {
-			track,
-			deltas: config.delta_ratio != 0,
+			track: Some(track),
+			deltas: config.deltas,
 			encoder: moq_json::snapshot::Encoder::new(config),
 			group: None,
-			sequence,
+			largest: None,
+			opened: None,
+			recreated: false,
+			#[cfg(feature = "bench")]
+			held: 0,
+			#[cfg(feature = "bench")]
+			wrote: 0,
 		}
 	}
 
-	fn is_used(&self) -> bool {
-		self.track.is_used()
-	}
-
-	fn update(&mut self, value: &Frame<V>) -> moq_json::Result<()> {
-		let Some(frame) = self.encoder.update(value)? else {
-			return Ok(());
+	/// Write one frame, stamped by its drain. `Some(len)` is the payload written; `None`
+	/// means the value was unchanged, the interval already has a group for a snapshot, or
+	/// the track already ended, and nothing was written.
+	///
+	/// Any encoder error, such as a frame over the group budget, gives up the group and drops
+	/// the track, returning the cause: skipping it would leave readers on the previous snapshot
+	/// with no sign it stopped tracking.
+	fn update(&mut self, value: &T, stamp: Stamp) -> moq_json::Result<Option<usize>> {
+		#[cfg(feature = "bench")]
+		{
+			self.wrote = 0;
+		}
+		let Some(track) = self.track.as_ref().filter(|track| !track.is_closed()) else {
+			return Ok(None);
 		};
-		if frame.payload.len() as u64 > moq_net::group::MAX_CACHE_BYTES {
-			return Err(moq_net::Error::FrameTooLarge.into());
+		// A joiner wants a group past the newest, so open this tick's with a snapshot, even of an
+		// unchanged value. Answered once per tick rather than at once: a joiner waits at most one
+		// interval, the same as for any change.
+		if self.largest.is_some()
+			&& matches!(
+				track.demand().poll_refresh(&kio::Waiter::noop()),
+				std::task::Poll::Ready(Ok(()))
+			) {
+			self.encoder.reset();
 		}
-		if frame.keyframe {
-			if let Some(group) = self.group.take() {
-				group.finish()?;
+		let frame = match self.encoder.update(value) {
+			Ok(Some(frame)) => frame,
+			Ok(None) => return Ok(None),
+			Err(err) => {
+				if let Some(group) = self.group.take() {
+					group.abort();
+				}
+				self.track = None;
+				return Err(err);
 			}
-			self.group = Some(self.track.create_group(moq_net::group::Info {
-				sequence: self.sequence.fetch_add(1, Ordering::Relaxed),
-			})?);
-		}
-		let group = self.group.as_mut().expect("a delta follows a snapshot");
-		if let Err(err) = group.write_frame(moq_net::Timestamp::now(), frame.payload.clone()) {
-			let _ = self.group.take().unwrap().finish();
-			return Err(err.into());
+		};
+		let len = frame.payload.len();
+		let timestamp = stamp.timestamp;
+		if frame.keyframe {
+			let start = track.info().rescale(timestamp)?.value();
+			// The interval already has its group, or a group starts at this timestamp (an
+			// interval under a millisecond): the uncommitted frame is encoded again next tick.
+			if self.opened.is_some_and(|opened| stamp.group <= opened)
+				|| self.largest.is_some_and(|largest| start <= largest)
+			{
+				return Ok(None);
+			}
+			// The group ends where the next begins, so a lite-07 reader accounts its span.
+			if let Some(group) = self.group.take() {
+				group.finish_at(start)?;
+			}
+			// An append skips what it leaves below, which would contradict a relay still serving
+			// an earlier track's group there; a drop leaves the relay's copy readable.
+			if self.recreated && self.opened.is_none() {
+				track.requests().drop_groups(0..start)?;
+			}
+			let group = track.append_group(moq_net::frame::Frame::new(timestamp, frame.payload.clone()))?;
+			self.group = Some(group);
+			self.largest = Some(start);
+			self.opened = Some(stamp.group);
+			#[cfg(feature = "bench")]
+			{
+				self.held = len;
+			}
+		} else {
+			let group = self.group.as_mut().expect("a delta follows a snapshot");
+			if let Err(err) = group.write_frame(moq_net::frame::Frame::new(timestamp, frame.payload.clone())) {
+				let _ = self.group.take().unwrap().finish();
+				return Err(err.into());
+			}
 		}
 		if !self.deltas {
 			self.group.take().unwrap().finish()?;
 		}
 		frame.commit();
-		Ok(())
+		#[cfg(feature = "bench")]
+		{
+			self.wrote = len;
+		}
+		Ok(Some(len))
 	}
 
 	fn finish(&mut self) -> moq_json::Result<()> {
 		if let Some(group) = self.group.take() {
 			group.finish()?;
 		}
-		Ok(self.track.finish()?)
+		// The output keeps its own clone, whose appends the end refuses.
+		match &self.track {
+			Some(track) => Ok(track.clone().finish().map(drop)?),
+			None => Ok(()),
+		}
+	}
+
+	/// Whether nobody wants the track, so dropping it ends it. A reader joining before the drop
+	/// is handed back to the broadcast's handler as a fresh request.
+	fn unwanted(&self) -> bool {
+		self.track.as_ref().is_none_or(|track| !track.demand().wanted())
 	}
 }
 
-/// A plain track and its `.z` sibling, kept in lockstep. The plain side runs
-/// moq-json with deltas and compression off, which is wire-identical to
-/// writing each frame as its own single-frame group; the compressed side uses
-/// merge-patch deltas inside a shared DEFLATE window.
-struct TrackPair<V> {
-	plain: Snapshot<V>,
-	compressed: Snapshot<V>,
+/// A stats track and the frame it publishes each drain.
+struct Output<V> {
+	snapshot: Snapshot<Frame<V>>,
 	/// This drain's entries, published and cleared by [`Self::publish`].
 	frame: Frame<V>,
 }
 
-impl<V: Serialize> TrackPair<V> {
-	fn create(broadcast: &broadcast::Producer, name: &str, sequence: Arc<AtomicU64>) -> Result<Self, moq_net::Error> {
-		let plain_track = broadcast.create_track(name, None)?;
-		let compressed_track = broadcast.create_track(format!("{name}{COMPRESSED_SUFFIX}").as_str(), None)?;
-		Ok(Self::from_tracks(plain_track, compressed_track, sequence))
+/// Stats frames are stamped with the wall clock, so their tracks are timed.
+/// They are compressed and keep merge-patch deltas inside the track's own
+/// DEFLATE window, so a joiner asks for a fresh group once the deltas outweigh
+/// eight snapshots.
+///
+/// A superseded group never goes stale on the publisher's say: a reader that needs every
+/// delta, such as one metering counters, waits for a group's finish even when the next
+/// group lands first, as a history range or its live join's `max` allows. A latest-only
+/// reader still skips one the moment a newer one arrives.
+fn info() -> track::Info {
+	track::Info::default()
+		.with_timescale(moq_net::Timescale::MILLI)
+		.with_compression(moq_net::track::Compression::Deflate)
+		.with_refresh(moq_net::track::Refresh::default().with_ratio(8))
+		.with_max_age(None)
+}
+
+/// The snapshot codec every stats track encodes with.
+fn config() -> moq_json::snapshot::Config {
+	let config = moq_json::snapshot::Config::default();
+	// A test overflows a group with a few KiB rather than moq-net's 32 MiB.
+	#[cfg(test)]
+	let config = config.with_max_group_bytes(tests::MAX_GROUP_BYTES);
+	config
+}
+
+impl<V: Serialize> Output<V> {
+	fn create(broadcast: &broadcast::Producer, name: &str) -> Result<Self, moq_net::Error> {
+		Ok(Self::new(
+			broadcast.create_track(name, info()).ok_or(moq_net::Error::Duplicate)?,
+		))
 	}
 
-	fn from_tracks(plain_track: track::Producer, compressed_track: track::Producer, sequence: Arc<AtomicU64>) -> Self {
-		let plain_config = moq_json::snapshot::Config::default().with_delta_ratio(0);
-		let mut compressed_config = moq_json::snapshot::Config::default();
-		compressed_config.compression = moq_json::Compression::Deflate;
+	/// Publish on the track `request` asked for, or create `name` without one: an on-demand
+	/// track whose name an earlier hold, of this publisher or one before it, may have published
+	/// under. Its first group drops the keys below it, and opens past `retired`, the newest group
+	/// a hold of the name this drain released wrote.
+	fn adopt(
+		broadcast: &broadcast::Producer,
+		name: &str,
+		request: Option<track::Request>,
+		retired: Option<u64>,
+	) -> Result<Self, moq_net::Error> {
+		let mut output = match request {
+			Some(request) => Self::new(request.accept(info())),
+			None => Self::create(broadcast, name)?,
+		};
+		output.snapshot.recreated = true;
+		output.snapshot.largest = retired;
+		Ok(output)
+	}
 
+	fn new(track: track::Producer) -> Self {
 		Self {
-			plain: Snapshot::new(plain_track, plain_config, sequence.clone()),
-			compressed: Snapshot::new(compressed_track, compressed_config, sequence),
+			snapshot: Snapshot::new(track, config()),
 			frame: Frame::default(),
 		}
 	}
 
-	/// Whether any consumer exists on either flavor.
-	fn is_used(&self) -> bool {
-		self.plain.is_used() || self.compressed.is_used()
+	/// Whether nobody wants the track, so dropping it ends it; see [`Snapshot::unwanted`].
+	fn unwanted(&self) -> bool {
+		self.snapshot.unwanted()
 	}
 
-	/// Publish this drain's entries on both flavors (`{}` when there are none)
-	/// and clear them for the next drain; moq-json skips unchanged values.
-	fn publish(&mut self, name: &str) {
+	/// Publish this drain's entries (`{}` when there are none) and clear them
+	/// for the next drain; moq-json skips unchanged values.
+	fn publish(&mut self, name: &str, stamp: Stamp) {
 		self.frame.entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-		if let Err(err) = self.plain.update(&self.frame) {
-			tracing::debug!(?err, name, "stats: failed to write frame");
-		}
-		if let Err(err) = self.compressed.update(&self.frame) {
-			tracing::debug!(?err, name, "stats: failed to write compressed frame");
+		if let Err(err) = self.snapshot.update(&self.frame, stamp) {
+			tracing::warn!(?err, name, "stats: failed to write frame");
 		}
 		self.frame.entries.clear();
 	}
 
-	/// Finish both flavors, so dropping the pair is a deliberate end instead of
-	/// a dropped-without-finish warning. An error means the track already
-	/// ended; there is nothing left to close.
+	/// Finish the track, so dropping it is a deliberate end instead of a
+	/// dropped-without-finish warning. An error means the track already ended;
+	/// there is nothing left to close.
 	fn finish(&mut self) {
-		let _ = self.plain.finish();
-		let _ = self.compressed.finish();
+		let _ = self.snapshot.finish();
 	}
 }
 
-/// Both flavors' pending requests for one plain track name, collected before
-/// serving so each is answered through its own request.
-#[derive(Default)]
-struct PendingPair {
-	plain: Option<track::Request>,
-	compressed: Option<track::Request>,
-}
-
-impl PendingPair {
-	/// Build a pair from consumer requests, creating whichever flavor was not
-	/// requested. A popped request is no longer queued, so `create_track`'s
-	/// queued-request fulfillment cannot reach it; the caller collects both
-	/// flavors' popped requests and this serves each through its actual
-	/// request where one exists.
-	fn adopt<V: Serialize>(
-		self,
-		broadcast: &broadcast::Producer,
-		name: &str,
-		sequence: Arc<AtomicU64>,
-	) -> Result<TrackPair<V>, moq_net::Error> {
-		let PendingPair { plain, compressed } = self;
-		let plain_track = match plain {
-			Some(request) => request.accept(None),
-			None => broadcast.create_track(name, None)?,
-		};
-		let compressed_track = match compressed {
-			Some(request) => request.accept(None),
-			None => broadcast.create_track(format!("{name}{COMPRESSED_SUFFIX}").as_str(), None)?,
-		};
-		Ok(TrackPair::from_tracks(plain_track, compressed_track, sequence))
-	}
-
-	fn reject(self, err: moq_net::Error) {
-		if let Some(request) = self.plain {
-			request.reject(err.clone());
-		}
-		if let Some(request) = self.compressed {
-			request.reject(err);
-		}
-	}
-
-	/// Whether any present flavor still has a live requester. Through a relay
-	/// origin the serving task holds the request while its info is pending, so
-	/// this can read used for a while after the end subscriber left; that only
-	/// delays reclamation, it never strands anyone.
-	fn is_used(&self, waiter: &kio::Waiter) -> bool {
-		self.plain
-			.iter()
-			.chain(self.compressed.iter())
-			.any(|request| request.poll_unused(waiter).is_pending())
-	}
-}
-
-/// One frame type's live pairs and the requests parked for them; the traffic
-/// tracks and the sessions tracks each form one family.
-struct TrackFamily<V> {
-	sequence: Arc<AtomicU64>,
-	tracks: HashMap<String, TrackPair<V>>,
-	/// Valid-shaped requests awaiting quota, keyed by plain name and bounded by
-	/// [`MAX_PARKED_REQUESTS`] across both families. Adopted as the quota
-	/// frees, or dropped once every requester leaves.
-	parked: HashMap<String, PendingPair>,
-}
-
-impl<V: Serialize> TrackFamily<V> {
-	fn new(sequence: Arc<AtomicU64>) -> Self {
-		Self {
-			sequence,
-			tracks: HashMap::new(),
-			parked: HashMap::new(),
-		}
-	}
-
-	/// Add one entry to track `name`'s pending frame, creating the pair on the
-	/// track's first entry.
-	///
-	/// A pair created here serves any parked requests for its name: a parked
-	/// request was already popped off the broadcast queue, so `create_track`'s
-	/// queued-request fulfillment cannot reach it, and creating the pair blind
-	/// would strand its requesters on a name that now exists. A requested pair
-	/// whose tier records becomes an ordinary tier pair: kept for the
-	/// broadcast's life, no longer counting against the requested quota.
-	fn push(
-		&mut self,
-		broadcast: &broadcast::Producer,
-		requested: &mut HashSet<String>,
-		name: &str,
-		path: PathOwned,
-		value: V,
-	) {
-		if !self.tracks.contains_key(name) {
-			let result = match self.parked.remove(name) {
-				Some(pending) => pending.adopt(broadcast, name, self.sequence.clone()),
-				None => TrackPair::create(broadcast, name, self.sequence.clone()),
-			};
-			match result {
-				Ok(pair) => {
-					self.tracks.insert(name.to_string(), pair);
-				}
-				Err(err) => {
-					tracing::warn!(?err, name, "stats: failed to create track");
-					return;
-				}
-			}
-		}
-		if !requested.is_empty() {
-			requested.remove(name);
-		}
-		let pair = self.tracks.get_mut(name).expect("just ensured");
-		pair.frame.entries.push((path, value));
-	}
-
-	/// Publish every pair's pending frame, an empty one when the drain had
-	/// nothing for it, so a track whose last entry closed transitions to `{}`
-	/// exactly once.
-	fn flush(&mut self) {
-		for (name, pair) in self.tracks.iter_mut() {
-			pair.publish(name);
-		}
-	}
-
-	/// Reclaim requested pairs whose last consumer left before their tier ever
-	/// recorded: cached state nobody is watching. The pair is finished (a
-	/// deliberate end, not a warning) and dropped, so a returning subscriber
-	/// re-requests and is re-adopted; the quota refund means a disconnected
-	/// prober can never deny a later drain's legitimate requests.
-	fn reclaim(&mut self, requested: &mut HashSet<String>) {
-		self.tracks.retain(|name, pair| {
-			if !requested.contains(name) || pair.is_used() {
-				return true;
-			}
-			requested.remove(name);
-			pair.finish();
-			false
-		});
-	}
-
-	/// Park one popped request, merging the two flavors of a plain name. Only a
-	/// NEW name while the parked buffer is `full` is rejected.
-	fn park(&mut self, plain: String, compressed: bool, request: track::Request, full: bool) {
-		match self.parked.get_mut(&plain) {
-			Some(pending) => {
-				let slot = match compressed {
-					true => &mut pending.compressed,
-					false => &mut pending.plain,
-				};
-				// Keep the first requester for a flavor. A duplicate means
-				// the original was already popped off the broadcast queue;
-				// dropping the newcomer aborts it into a retry, which joins
-				// the live track once the parked pair is adopted.
-				if slot.is_none() {
-					*slot = Some(request);
-				}
-			}
-			None if full => request.reject(moq_net::Error::NotFound),
-			None => {
-				let mut pending = PendingPair::default();
-				match compressed {
-					true => pending.compressed = Some(request),
-					false => pending.plain = Some(request),
-				}
-				self.parked.insert(plain, pending);
-			}
-		}
-	}
-
-	/// Adopt parked requests as the quota allows; the rest stay parked for a
-	/// later drain, so a valid-shaped request is never terminally rejected
-	/// merely for arriving while the quota was full. Entries whose every
-	/// requester left are dropped instead of adopted.
-	fn adopt_parked(&mut self, broadcast: &broadcast::Producer, requested: &mut HashSet<String>) {
-		let noop = kio::Waiter::noop();
-		let mut parked = std::mem::take(&mut self.parked);
-		parked.retain(|plain, pending| {
-			if !pending.is_used(&noop) {
-				return false;
-			}
-			if requested.len() >= MAX_REQUESTED_TRACKS {
-				return true;
-			}
-			self.adopt_pair(broadcast, requested, plain.clone(), std::mem::take(pending));
-			false
-		});
-		self.parked = parked;
-	}
-
-	/// Adopt one plain name's pending requests into a live [`TrackPair`],
-	/// publishing a zero frame so the subscription resolves immediately. The
-	/// caller owns the quota decision; this only mints the pair.
-	fn adopt_pair(
-		&mut self,
-		broadcast: &broadcast::Producer,
-		requested: &mut HashSet<String>,
-		plain: String,
-		pending: PendingPair,
-	) {
-		// Defensive only: a request racing the pair's creation is fulfilled by
-		// `create_track` (queued) or adopted by [`Self::flush`] (parked), so it
-		// never reaches this with the pair already live. Rejecting is still
-		// safe there - the requester's retry resolves against the live track.
-		if self.tracks.contains_key(&plain) {
-			pending.reject(moq_net::Error::NotFound);
-			return;
-		}
-		match pending.adopt(broadcast, &plain, self.sequence.clone()) {
-			Ok(mut pair) => {
-				// Hold the subscription open with zeros until the tier records.
-				pair.publish(&plain);
-				self.tracks.insert(plain.clone(), pair);
-				requested.insert(plain);
-			}
-			Err(err) => tracing::warn!(?err, name = %plain, "stats: failed to adopt requested track"),
-		}
-	}
-
-	/// Finish every pair, making teardown a deliberate end.
-	fn finish(&mut self) {
-		for pair in self.tracks.values_mut() {
-			pair.finish();
-		}
-	}
-}
-
-/// One group stats broadcast and its change-detection state.
-struct GroupPublisher {
-	broadcast: broadcast::Producer,
-	/// Holds the broadcast's request queue open, so a subscriber asking for a
-	/// tier track no drain has created yet parks (served next tick) instead of
-	/// being rejected `NotFound` on the spot.
-	dynamic: broadcast::Dynamic,
-	/// Names of consumer-requested pairs whose tier has not recorded yet. Its
-	/// size is the [`MAX_REQUESTED_TRACKS`] quota; a name leaves the set by
-	/// recording real traffic (now an ordinary tier pair, kept forever) or by
-	/// losing its last consumer (reclaimed, quota refunded).
-	requested: HashSet<String>,
-	traffic: TrackFamily<Traffic>,
-	sessions: TrackFamily<Presence>,
-	local: HashMap<PathOwned, HashMap<Tier, SideSlots>>,
-	session_local: HashMap<Tier, HashMap<PathOwned, SessionSlotState>>,
-	/// Track names per tier, built once so a drain never formats a name.
-	names: HashMap<Tier, TierNames>,
-	/// This drain's entries for the group, as indices into the report.
-	traffic_rows: Vec<usize>,
-	session_rows: Vec<usize>,
-	/// When the group's last entry left; `None` while it has entries.
+/// One root's view of the node's counters: its rows, named relative to the root,
+/// and the publisher of its broadcast.
+struct RootView {
+	root: Path,
+	/// The node's depth less the root's own segments, so a view's buckets split the
+	/// root's paths where the node's do: a root at or below the depth is one bucket.
+	depth: usize,
+	/// `None` when the root's broadcast could not be announced, held anyway so the
+	/// refusal is logged once per run of the root rather than every drain.
+	node: Option<NodePublisher>,
+	/// This drain's rows at or under the root, refilled every drain.
+	report: Report,
+	/// Whether this drain carried a session scoped to exactly this root.
+	live: bool,
+	/// When the root's last session left; `None` while it has one.
 	empty_since: Option<Instant>,
 }
 
-/// The plain track names one tier's entries land on.
-struct TierNames {
-	publisher: String,
-	subscriber: String,
-	sessions: String,
+impl RootView {
+	/// Announce `root`'s view at `<root prefix>/node/<node>`.
+	fn create(task: &Task, root: &Path) -> Self {
+		let node = crate::root_prefix(&task.prefix, root)
+			.and_then(|prefix| advertised_path(&prefix, task.node.as_ref()))
+			.inspect_err(|err| tracing::warn!(%err, %root, "stats: root path too long"))
+			.ok()
+			.and_then(|advertised| NodePublisher::create(task, &advertised));
+		Self {
+			root: root.clone(),
+			depth: task.depth.saturating_sub(root.parts().count()),
+			node,
+			report: Report::default(),
+			live: false,
+			empty_since: None,
+		}
+	}
+
+	/// Start a drain with no rows.
+	fn reset(&mut self) {
+		self.live = false;
+		self.report.traffic.clear();
+		self.report.sessions.clear();
+	}
+
+	/// Whether this drain left the root without a session for at least `linger`.
+	fn lingered(&mut self, now: Instant, linger: Duration) -> bool {
+		if self.live {
+			self.empty_since = None;
+			return false;
+		}
+		let since = *self.empty_since.get_or_insert(now);
+		now.saturating_duration_since(since) >= linger
+	}
 }
 
-impl TierNames {
-	fn new(tier: &Tier) -> Self {
-		Self {
-			publisher: traffic_track(tier, Role::Publisher, false),
-			subscriber: traffic_track(tier, Role::Subscriber, false),
-			sessions: sessions_track(tier, false),
+/// The node's stats broadcast and its change-detection state.
+struct NodePublisher {
+	/// The node's route, which owns its broadcast.
+	route: origin::Route,
+	/// Holds the broadcast's request queue open, so a subscriber asking for a
+	/// presence or prefix track parks until the next drain serves it instead
+	/// of being rejected `NotFound` on the spot.
+	dynamic: broadcast::Requests,
+	local: HashMap<Path, HashMap<Tier, SideSlots>>,
+	totals: TotalsTrack,
+	/// Held presence tracks, keyed by stats label.
+	presence: HashMap<Path, PresenceTrack>,
+	/// Held prefix tracks, keyed by broadcast prefix. A `String` key, so a
+	/// drain looks each row's ancestors up by `&str` without allocating.
+	prefixes: HashMap<String, PrefixTrack>,
+	/// Each live bucket's track, keyed by bucket.
+	buckets: HashMap<String, BucketTrack>,
+	/// The newest group of each presence or prefix track this drain released, keyed by name: a
+	/// hold of the name adopted in the same drain shares its timestamp, so it waits a drain
+	/// rather than reuse the group. Later drains stamp later milliseconds, so it is cleared on
+	/// each.
+	retired: HashMap<String, u64>,
+}
+
+/// One cumulative value per tier: the readouts of entries that ended, plus
+/// this drain's live ones. Folding each closing readout is what keeps an
+/// ended entry's counters in every later frame.
+struct Cumulative<V> {
+	tiers: HashMap<Tier, Sum<V>>,
+}
+
+/// One tier's [`Cumulative`] value.
+#[derive(Default)]
+struct Sum<V> {
+	/// The closing readouts of entries that ended.
+	folded: V,
+	/// `folded` plus this drain's live readouts.
+	current: V,
+}
+
+impl<V: Copy> Sum<V> {
+	/// Start a drain: the value is its folded part until the drain's rows are
+	/// added.
+	fn reset(&mut self) {
+		self.current = self.folded;
+	}
+
+	/// Add one readout, folding it for good when it is `closed`.
+	fn add(&mut self, closed: bool, add: impl Fn(&mut V)) {
+		add(&mut self.current);
+		if closed {
+			add(&mut self.folded);
 		}
 	}
 }
 
-impl GroupPublisher {
-	fn create(task: &Task, group: &Path) -> Option<Self> {
-		let advertised = advertised_path(&task.prefix, group, task.node());
-		let broadcast = match task.origin.publish(&advertised, origin::Route::default()) {
-			Ok(broadcast) => broadcast,
-			Err(err) => {
-				tracing::warn!(advertised = %advertised, ?err, "stats: origin rejected stats broadcast");
-				return None;
+impl<V: Copy + Default> Cumulative<V> {
+	fn new() -> Self {
+		Self { tiers: HashMap::new() }
+	}
+
+	/// Start a drain: every tier's value is its folded part until the drain's
+	/// rows are added.
+	fn reset(&mut self) {
+		for sum in self.tiers.values_mut() {
+			sum.reset();
+		}
+	}
+
+	/// Add one readout to `tier`, folding it for good when it is `closed`.
+	fn add(&mut self, tier: &Tier, closed: bool, add: impl Fn(&mut V)) {
+		tier_entry(&mut self.tiers, tier).add(closed, add);
+	}
+
+	/// Fill `frame` with each tier's current value.
+	fn fill(&self, frame: &mut Frame<V>) {
+		frame
+			.entries
+			.extend(self.tiers.iter().map(|(tier, sum)| (tier.label().clone(), sum.current)));
+	}
+}
+
+/// `tier`'s value in `tiers`, inserted on first sight. Looks up before
+/// inserting, so a steady drain never clones a tier.
+fn tier_entry<'a, V: Default>(tiers: &'a mut HashMap<Tier, V>, tier: &Tier) -> &'a mut V {
+	if !tiers.contains_key(tier) {
+		tiers.insert(tier.clone(), V::default());
+	}
+	tiers.get_mut(tier).expect("just ensured")
+}
+
+/// The always-present `totals.json` track and its per-tier sums. Never pruned
+/// while the broadcast lives, so it is cumulative within the broadcast identity.
+struct TotalsTrack {
+	output: Output<Totals>,
+	sums: Cumulative<Totals>,
+}
+
+/// One stats label's requested `presence.json` track and its per-tier sums,
+/// cumulative from when it was first held. Reclaimed once nobody reads it.
+struct PresenceTrack {
+	/// The track name, for logs.
+	name: String,
+	output: Output<Presence>,
+	sums: Cumulative<Presence>,
+	/// Wire collection starts at the current reading on every hold. Other presence
+	/// fields keep their existing live-session seeding behavior.
+	wire_start: HashMap<Path, Presence>,
+}
+
+impl PresenceTrack {
+	fn publish(&mut self, stamp: Stamp) {
+		self.sums.fill(&mut self.output.frame);
+		for (tier, presence) in &mut self.output.frame.entries {
+			if let Some(start) = self.wire_start.get(tier) {
+				presence.rebase_wire(*start);
 			}
+		}
+		self.output.publish(&self.name, stamp);
+	}
+}
+
+/// One broadcast prefix's requested `prefix.json` track and its per-tier sums,
+/// cumulative from when it was first held. Reclaimed once nobody reads it.
+struct PrefixTrack {
+	/// The track name, for logs.
+	name: String,
+	output: Output<Prefix>,
+	tiers: HashMap<Tier, PrefixSums>,
+}
+
+/// One tier's sums on a [`PrefixTrack`].
+#[derive(Default)]
+struct PrefixSums {
+	/// Every path at or under the prefix.
+	rollup: Sum<Usage>,
+	/// The path at exactly the prefix.
+	own: Sum<Usage>,
+	/// Keyed by the child's next path segment. A child is dropped on the first
+	/// drain with no row under it, so its folded tail stays only in `rollup`.
+	children: HashMap<String, ChildSum>,
+}
+
+#[derive(Default)]
+struct ChildSum {
+	sum: Sum<Usage>,
+	/// The last drain that carried a row under this child.
+	seen: u64,
+}
+
+impl PrefixTrack {
+	fn reset(&mut self) {
+		for sums in self.tiers.values_mut() {
+			sums.rollup.reset();
+			sums.own.reset();
+			for child in sums.children.values_mut() {
+				child.sum.reset();
+			}
+		}
+	}
+
+	/// Add one row at or under the prefix: at it when `child` is `None`, else
+	/// under that direct child.
+	fn add(&mut self, entry: &TrafficEntry, child: Option<&str>, tick: u64) {
+		let usage = Usage {
+			publisher: entry.publisher,
+			subscriber: entry.subscriber,
+			announced: crate::Announced::default(),
 		};
-		tracing::debug!(advertised = %advertised, "stats: publishing broadcast");
-
-		let mut traffic = TrackFamily::new(task.sequence.clone());
-		let mut sessions = TrackFamily::new(task.sequence.clone());
-
-		// The default tier's tracks always exist, even while idle.
-		let tier = Tier::default();
-		for role in [Role::Publisher, Role::Subscriber] {
-			let name = traffic_track(&tier, role, false);
-			match TrackPair::create(&broadcast, &name, task.sequence.clone()) {
-				Ok(pair) => {
-					traffic.tracks.insert(name, pair);
-				}
-				Err(err) => {
-					tracing::warn!(?err, name, "stats: failed to create track");
-					return None;
-				}
-			}
+		let add = |sum: &mut Usage| sum.add(usage);
+		let sums = tier_entry(&mut self.tiers, &entry.tier);
+		sums.rollup.add(entry.closed, add);
+		let Some(child) = child else {
+			sums.own.add(entry.closed, add);
+			return;
+		};
+		if !sums.children.contains_key(child) {
+			sums.children.insert(child.to_string(), ChildSum::default());
 		}
-		let name = sessions_track(&tier, false);
-		match TrackPair::create(&broadcast, &name, task.sequence.clone()) {
-			Ok(pair) => {
-				sessions.tracks.insert(name, pair);
-			}
-			Err(err) => {
-				tracing::warn!(?err, name, "stats: failed to create track");
-				return None;
-			}
+		let state = sums.children.get_mut(child).expect("just ensured");
+		state.seen = tick;
+		state.sum.add(entry.closed, add);
+	}
+
+	/// Publish each tier's sums, dropping children this drain carried no row
+	/// for.
+	fn publish(&mut self, tick: u64, stamp: Stamp) {
+		for (tier, sums) in self.tiers.iter_mut() {
+			sums.children.retain(|_, child| child.seen == tick);
+			self.output.frame.entries.push((
+				tier.label().clone(),
+				Prefix {
+					publisher: sums.rollup.current.publisher,
+					subscriber: sums.rollup.current.subscriber,
+					own: sums.own.current,
+					children: sums
+						.children
+						.iter()
+						.map(|(segment, child)| (segment.clone(), child.sum.current))
+						.collect(),
+				},
+			));
 		}
+		self.output.publish(&self.name, stamp);
+	}
+}
 
-		let dynamic = broadcast.dynamic();
+/// One bucket's track: listed from the bucket's first entry until it lingers
+/// empty, then finished. A return after that is a new run under a new
+/// epoch, counted from zero, so it holds no state for buckets that left.
+struct BucketTrack {
+	/// The track name, for logs.
+	name: String,
+	snapshot: Snapshot<BucketBody>,
+	/// This drain's frame, refilled in place every drain.
+	body: BucketBody,
+	/// Whether this drain carried a row for the bucket.
+	live: bool,
+	/// When the bucket's last entry left; `None` while it has entries.
+	empty_since: Option<Instant>,
+}
 
-		Some(Self {
-			broadcast,
-			dynamic,
-			requested: HashSet::new(),
-			traffic,
-			sessions,
-			local: HashMap::new(),
-			session_local: HashMap::new(),
-			names: HashMap::new(),
-			traffic_rows: Vec::new(),
-			session_rows: Vec::new(),
+/// A bucket track's frame, byte-identical to a [`BucketFrame`](crate::BucketFrame)
+/// once sorted.
+#[derive(Serialize)]
+struct BucketBody {
+	epoch: Epoch,
+	tiers: Frame<BucketTier>,
+}
+
+/// One tier's entry on a bucket track; serializes as a [`Bucket`](crate::Bucket).
+#[derive(Default, Serialize)]
+struct BucketTier {
+	/// The closing readouts of entries that ended this epoch.
+	#[serde(skip)]
+	folded: Totals,
+	/// `folded` plus this drain's live readouts.
+	#[serde(flatten)]
+	totals: Totals,
+	paths: Frame<PathUsage>,
+	labels: Frame<Presence>,
+	/// Each listed label's rows that ended on an earlier drain, while another row
+	/// keeps the label listed: a label's sessions in several roots are separate
+	/// rows, and one ending must not take its counts off the label.
+	#[serde(skip)]
+	ended: HashMap<Path, Presence>,
+	/// This drain's ending rows, folded into `ended` once published.
+	#[serde(skip)]
+	ending: Vec<(Path, Presence)>,
+}
+
+/// One path's entry on a bucket track; serializes as a [`Usage`](crate::Usage)
+/// without the sides that never moved, which a reader fills with zeros. A
+/// relay path usually moves one way, so this halves the snapshot.
+#[derive(Serialize)]
+struct PathUsage {
+	#[serde(skip_serializing_if = "Option::is_none")]
+	publisher: Option<Traffic>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	subscriber: Option<Traffic>,
+	#[serde(skip_serializing_if = "crate::Announced::is_empty")]
+	announced: crate::Announced,
+}
+
+impl BucketTrack {
+	fn create(broadcast: &broadcast::Producer, bucket: &Path) -> Result<Self, moq_net::Error> {
+		// A new counter run under its own name: readers keep its counters apart from
+		// an earlier epoch's, and its first MoQ group is where they start.
+		let epoch = Epoch::mint();
+		let name = crate::bucket_track(bucket, &epoch);
+		let track = broadcast
+			.create_track(name.as_str(), info())
+			.ok_or(moq_net::Error::Duplicate)?;
+		Ok(Self {
+			name,
+			snapshot: Snapshot::new(track, config()),
+			body: BucketBody {
+				epoch,
+				tiers: Frame::default(),
+			},
+			live: false,
 			empty_since: None,
 		})
 	}
 
-	/// Whether this drain left the group empty for at least `linger`. An entry
-	/// returning within the linger re-arms it.
+	/// Start a drain: every tier holds its folded totals and no live entries.
+	fn reset(&mut self) {
+		self.live = false;
+		for (_, tier) in &mut self.body.tiers.entries {
+			tier.totals = tier.folded;
+			tier.paths.entries.clear();
+			tier.labels.entries.clear();
+		}
+	}
+
+	/// `tier`'s entry, inserted on first sight, marking the bucket live.
+	fn tier(&mut self, tier: &Tier) -> &mut BucketTier {
+		self.live = true;
+		let entries = &mut self.body.tiers.entries;
+		let index = match entries.iter().position(|(label, _)| label == tier.label()) {
+			Some(index) => index,
+			None => {
+				entries.push((tier.label().clone(), BucketTier::default()));
+				entries.len() - 1
+			}
+		};
+		&mut entries[index].1
+	}
+
+	/// Add one traffic row, listing its path with each side that has moved.
+	fn add_traffic(&mut self, entry: &TrafficEntry, publisher: bool, subscriber: bool) {
+		let tier = self.tier(&entry.tier);
+		let add = |totals: &mut Totals| {
+			totals.publisher.add(entry.publisher);
+			totals.subscriber.add(entry.subscriber);
+		};
+		add(&mut tier.totals);
+		if entry.closed {
+			add(&mut tier.folded);
+		}
+		if publisher || subscriber {
+			tier.paths.entries.push((
+				entry.path.clone(),
+				PathUsage {
+					publisher: publisher.then_some(entry.publisher),
+					subscriber: subscriber.then_some(entry.subscriber),
+					announced: crate::Announced {
+						publisher: entry.announced.publisher.map(unix_millis),
+						subscriber: entry.announced.subscriber.map(unix_millis),
+					},
+				},
+			));
+		}
+	}
+
+	/// Add one sessions row. The registry reports a label only while a session
+	/// or request holds its counters, plus its final readout, so every row is
+	/// listed: a label held by an idle request must not drop out and return
+	/// looking reset.
+	fn add_sessions(&mut self, label: &Path, tier: &Tier, presence: Presence, closed: bool) {
+		let tier = self.tier(tier);
+		tier.totals.sessions.add(presence);
+		if closed {
+			tier.folded.sessions.add(presence);
+		}
+		tier.labels.entries.push((label.clone(), presence));
+		if closed {
+			tier.ending.push((label.clone(), presence));
+		}
+	}
+
+	/// Whether this drain left the bucket empty for at least `linger`.
 	fn lingered(&mut self, now: Instant, linger: Duration) -> bool {
-		if !self.traffic_rows.is_empty() || !self.session_rows.is_empty() {
+		if self.live {
 			self.empty_since = None;
 			return false;
 		}
@@ -872,157 +1190,380 @@ impl GroupPublisher {
 		now.saturating_duration_since(since) >= linger
 	}
 
-	/// Run this drain's rows through change detection into the pending frames.
-	fn collect(&mut self, report: &Report, tick: u64) {
+	/// Write this drain's frame; moq-json skips an unchanged one. A frame too
+	/// large to cache ends this bucket's track alone.
+	fn publish(&mut self, stamp: Stamp) {
+		let tiers = &mut self.body.tiers.entries;
+		tiers.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+		for (_, tier) in tiers.iter_mut() {
+			tier.paths.entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+			tier.labels.entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+			// Sessions under one label in several roots are separate rows.
+			tier.labels.entries.dedup_by(|row, kept| {
+				let same = row.0 == kept.0;
+				if same {
+					kept.1.add(row.1);
+				}
+				same
+			});
+			// A label's ended rows count while it stays listed, and leave with it.
+			let BucketTier {
+				labels, ended, ending, ..
+			} = tier;
+			ended.retain(|label, _| labels.entries.binary_search_by(|row| row.0.cmp(label)).is_ok());
+			for (label, presence) in &mut labels.entries {
+				if let Some(folded) = ended.get(label) {
+					presence.add(*folded);
+				}
+			}
+			for (label, presence) in ending.drain(..) {
+				ended.entry(label).or_default().add(presence);
+			}
+		}
+		if let Err(err) = self.snapshot.update(&self.body, stamp) {
+			tracing::warn!(?err, name = self.name, "stats: failed to write bucket frame");
+		}
+	}
+
+	/// Finish the track, a deliberate end that also unlists it.
+	fn finish(mut self) {
+		let _ = self.snapshot.finish();
+	}
+}
+
+/// Each prefix of `path` from the root down to `path` itself, paired with the
+/// next segment below it (`None` at `path`). An escaped `/` stays in its segment.
+fn ancestors(path: &str) -> impl Iterator<Item = (&str, Option<&str>)> {
+	let mut parts = moq_net::path::parts(path);
+	let mut end = Some(0);
+	std::iter::from_fn(move || {
+		let prefix = &path[..end?];
+		let Some(segment) = parts.next() else {
+			end = None;
+			return Some((path, None));
+		};
+		// Segments are contiguous, one `/` apart.
+		end = Some(if prefix.is_empty() {
+			segment.len()
+		} else {
+			prefix.len() + 1 + segment.len()
+		});
+		Some((prefix, Some(segment)))
+	})
+}
+
+impl NodePublisher {
+	/// Announce a broadcast at `advertised` with its totals track and, at depth 0,
+	/// the one bucket's track, which both live for the publisher's life.
+	fn create(task: &Task, advertised: &Path) -> Option<Self> {
+		// A fresh identity per announcement: a restart is a new broadcast, so no relay
+		// resumes it from groups cached under the old one.
+		let route = match task.origin.route(advertised, origin::RouteOptions::default()) {
+			Ok(route) => route,
+			Err(err) => {
+				tracing::warn!(advertised = %advertised, ?err, "stats: origin rejected stats broadcast");
+				return None;
+			}
+		};
+		tracing::debug!(advertised = %advertised, "stats: publishing broadcast");
+
+		let name = TOTALS_TRACK;
+		let totals = match Output::create(route.broadcast(), name) {
+			Ok(output) => TotalsTrack {
+				output,
+				sums: Cumulative::new(),
+			},
+			Err(err) => {
+				tracing::warn!(?err, name, "stats: failed to create track");
+				return None;
+			}
+		};
+
+		let mut buckets = HashMap::new();
+		if task.depth == 0 {
+			match BucketTrack::create(route.broadcast(), &Path::empty()) {
+				Ok(track) => {
+					buckets.insert(String::new(), track);
+				}
+				Err(err) => {
+					tracing::warn!(?err, "stats: failed to create bucket track");
+					return None;
+				}
+			}
+		}
+
+		let dynamic = route.broadcast().requests();
+
+		Some(Self {
+			route,
+			dynamic,
+			local: HashMap::new(),
+			totals,
+			presence: HashMap::new(),
+			prefixes: HashMap::new(),
+			buckets,
+			retired: HashMap::new(),
+		})
+	}
+
+	/// Run this drain's rows through change detection into the pending frames,
+	/// and add them to the totals and every held presence and prefix track.
+	fn collect(&mut self, report: &Report, tick: u64, depth: usize) {
 		let Self {
-			broadcast,
-			requested,
-			traffic,
-			sessions,
+			route,
 			local,
-			session_local,
-			names,
-			traffic_rows,
-			session_rows,
+			totals,
+			presence,
+			prefixes,
+			buckets,
 			..
 		} = self;
 
-		for &i in traffic_rows.iter() {
-			let entry = &report.traffic[i];
-			let names = names
-				.entry(entry.tier.clone())
-				.or_insert_with(|| TierNames::new(&entry.tier));
+		// Each row looks its ancestors up in the held set, so the cost is rows
+		// times path depth, and nothing when no prefix is held.
+		if !prefixes.is_empty() {
+			for track in prefixes.values_mut() {
+				track.reset();
+			}
+			for entry in &report.traffic {
+				for (prefix, child) in ancestors(entry.path.as_str()) {
+					if let Some(track) = prefixes.get_mut(prefix) {
+						track.add(entry, child, tick);
+					}
+				}
+			}
+		}
+
+		totals.sums.reset();
+		for entry in &report.traffic {
+			totals.sums.add(&entry.tier, entry.closed, |sum| {
+				sum.publisher.add(entry.publisher);
+				sum.subscriber.add(entry.subscriber);
+			});
+		}
+		for track in presence.values_mut() {
+			track.sums.reset();
+		}
+		for entry in &report.sessions {
+			totals
+				.sums
+				.add(&entry.tier, entry.closed, |sum| sum.sessions.add(entry.presence));
+			if let Some(track) = presence.get_mut(&entry.label) {
+				track.sums.add(&entry.tier, entry.closed, |sum| sum.add(entry.presence));
+			}
+		}
+
+		for track in buckets.values_mut() {
+			track.reset();
+		}
+		for entry in &report.traffic {
 			let slots = local
 				.entry(entry.path.clone())
 				.or_default()
 				.entry(entry.tier.clone())
 				.or_default();
 			slots.seen = tick;
-			process_slot(entry.publisher, &mut slots.publisher, |snap| {
-				traffic.push(broadcast, requested, &names.publisher, entry.path.clone(), snap);
-			});
-			process_slot(entry.subscriber, &mut slots.subscriber, |snap| {
-				traffic.push(broadcast, requested, &names.subscriber, entry.path.clone(), snap);
-			});
+			let publisher = slots.publisher.observe(entry.publisher);
+			let subscriber = slots.subscriber.observe(entry.subscriber);
+			let key = bucket_key(&entry.path, depth);
+			if let Some(track) = Self::bucket(route.broadcast(), buckets, &key) {
+				track.add_traffic(entry, publisher, subscriber);
+			}
 		}
-
-		for &i in session_rows.iter() {
-			let entry = &report.sessions[i];
-			let names = names
-				.entry(entry.tier.clone())
-				.or_insert_with(|| TierNames::new(&entry.tier));
-			let state = session_local
-				.entry(entry.tier.clone())
-				.or_default()
-				.entry(entry.root.clone())
-				.or_default();
-			state.seen = tick;
-			process_session_slot(entry.presence, state, |snap| {
-				sessions.push(broadcast, requested, &names.sessions, entry.root.clone(), snap);
-			});
+		for entry in &report.sessions {
+			let key = bucket_key(&entry.label, depth);
+			if let Some(track) = Self::bucket(route.broadcast(), buckets, &key) {
+				track.add_sessions(&entry.label, &entry.tier, entry.presence, entry.closed);
+			}
 		}
 	}
 
-	/// Publish the pending frames, then drop change-detection state for
-	/// entries this drain did not carry (the registry pruned them).
-	fn flush(&mut self, tick: u64) {
-		self.traffic.flush();
-		self.sessions.flush();
+	/// Get or create the track for bucket `key`, `None` if the broadcast refused it.
+	fn bucket<'a>(
+		broadcast: &broadcast::Producer,
+		buckets: &'a mut HashMap<String, BucketTrack>,
+		key: &Path,
+	) -> Option<&'a mut BucketTrack> {
+		if !buckets.contains_key(key.as_str()) {
+			match BucketTrack::create(broadcast, key) {
+				Ok(track) => {
+					buckets.insert(key.to_string(), track);
+				}
+				Err(err) => {
+					tracing::warn!(?err, bucket = %key, "stats: failed to create bucket track");
+					return None;
+				}
+			}
+		}
+		buckets.get_mut(key.as_str())
+	}
+
+	/// End bucket tracks that lingered empty, publish the pending frames, then
+	/// drop change-detection state for entries this drain did not carry (the
+	/// registry pruned them).
+	fn flush(&mut self, tick: u64, stamp: Stamp, depth: usize, linger: Duration) {
+		// At depth 0 the one bucket's track lives for the producer's life.
+		for (_, track) in self
+			.buckets
+			.extract_if(|_, track| depth > 0 && track.lingered(stamp.at, linger))
+		{
+			track.finish();
+		}
+		for track in self.buckets.values_mut() {
+			track.publish(stamp);
+		}
+
+		self.totals.sums.fill(&mut self.totals.output.frame);
+		self.totals.output.publish(crate::TOTALS_TRACK, stamp);
+		for track in self.presence.values_mut() {
+			track.publish(stamp);
+		}
+		for track in self.prefixes.values_mut() {
+			track.publish(tick, stamp);
+		}
 
 		self.local.retain(|_, tiers| {
 			tiers.retain(|_, slots| slots.seen == tick);
 			!tiers.is_empty()
 		});
-		self.session_local.retain(|_, roots| {
-			roots.retain(|_, state| state.seen == tick);
-			!roots.is_empty()
-		});
 	}
 
-	/// Serve consumer requests for tracks no drain has created yet.
+	/// Serve consumer requests for presence and prefix tracks.
 	///
-	/// A tier's tracks are created lazily, on the tier's first recorded byte, so
-	/// a subscriber can legitimately ask before they exist (an idle protocol a
-	/// collector watches on every node). Rejecting such a request forces every
-	/// one of those subscribers into a resubscribe loop; instead any
-	/// stats-shaped name is accepted immediately and held open with a zero
-	/// frame, and the tier's real data rides the same tracks once it records
-	/// ([`flush_dynamic`] finds the pair already created). Names that do not
-	/// match the stats track shape are rejected as before, and valid names over
-	/// the quota park (bounded) until it frees rather than being rejected.
-	fn serve_requests(&mut self) {
-		// Reclaim before parking and adopting, so a freed quota slot is usable
-		// by this very drain.
-		self.traffic.reclaim(&mut self.requested);
-		self.sessions.reclaim(&mut self.requested);
+	/// A presence track is held only while requested, for any stats label, and
+	/// answered at once with the label's current counters from `report`. It is
+	/// reclaimed once its last consumer leaves, so the held set follows live
+	/// readers. A prefix track follows the same rules for a broadcast prefix.
+	/// Any other name is rejected: a bucket's track is served only while it is
+	/// listed.
+	fn serve_requests(&mut self, report: &Report, tick: u64, stamp: Stamp) {
+		// Drop the unwanted before adopting, so a reader that joined as one dropped is
+		// served again by this very drain.
+		self.retired.clear();
+		let presence = self.presence.extract_if(|_, track| track.output.unwanted());
+		let released = presence.map(|(_, track)| (track.name, track.output.snapshot.largest));
+		let prefixes = self.prefixes.extract_if(|_, track| track.output.unwanted());
+		let released = released.chain(prefixes.map(|(_, track)| (track.name, track.output.snapshot.largest)));
+		self.retired
+			.extend(released.filter_map(|(name, largest)| Some((name, largest?))));
 
-		// Pop everything queued into the parked maps, grouping the two flavors
-		// of one plain name so the pair is built from the actual requests where
-		// present. Only names past the parked bound are rejected.
+		// Pop everything queued, keeping one request per name so each track is
+		// built from an actual request.
+		let mut labels: HashMap<Path, track::Request> = HashMap::new();
+		let mut paths: HashMap<Path, track::Request> = HashMap::new();
 		let noop = kio::Waiter::noop();
 		while let Poll::Ready(Ok(request)) = self.dynamic.poll_requested_track(&noop) {
-			let Some(shape) = requested_track_shape(request.name()) else {
-				request.reject(moq_net::Error::NotFound);
+			let keyed = match parse_presence_track(request.name()) {
+				Some(label) => Some((&mut labels, label)),
+				None => parse_prefix_track(request.name())
+					// No broadcast path is deeper than `MAX_PARTS`.
+					.filter(|path| path.parts().count() <= Path::MAX_PARTS)
+					.map(|path| (&mut paths, path)),
+			};
+			let Some((held, key)) = keyed else {
+				request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 				continue;
 			};
-			let full = self.traffic.parked.len() + self.sessions.parked.len() >= MAX_PARKED_REQUESTS;
-			match shape.sessions {
-				true => self.sessions.park(shape.plain, shape.compressed, request, full),
-				false => self.traffic.park(shape.plain, shape.compressed, request, full),
-			}
+			// A duplicate is dropped into a retry, which finds the live track.
+			held.entry(key).or_insert(request);
 		}
 
-		self.traffic.adopt_parked(&self.broadcast, &mut self.requested);
-		self.sessions.adopt_parked(&self.broadcast, &mut self.requested);
+		for (label, request) in labels {
+			self.adopt_presence(report, label, Some(request), stamp);
+		}
+		for (path, request) in paths {
+			self.adopt_prefix(report, path, Some(request), tick, stamp);
+		}
 	}
 
-	/// Deliberately end the broadcast: finish every pair, then close the broadcast.
-	fn finish(mut self) {
-		self.traffic.finish();
-		self.sessions.finish();
-		self.broadcast.close();
+	/// Hold a requested label's presence track, publishing its current counters
+	/// so the subscription resolves at once. Cumulative from here on.
+	fn adopt_presence(&mut self, report: &Report, label: Path, request: Option<track::Request>, stamp: Stamp) {
+		// A request for a live track is served by the broadcast itself, so a
+		// live one here means it ended and cannot update.
+		if self.presence.contains_key(&label) {
+			if let Some(request) = request {
+				request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+			}
+			return;
+		}
+		let name = presence_track(&label);
+		let retired = self.retired.get(&name).copied();
+		let output = match Output::adopt(self.route.broadcast(), &name, request, retired) {
+			Ok(output) => output,
+			Err(err) => {
+				tracing::warn!(?err, name, "stats: failed to adopt presence track");
+				return;
+			}
+		};
+		let mut track = PresenceTrack {
+			name,
+			output,
+			sums: Cumulative::new(),
+			wire_start: HashMap::new(),
+		};
+		for entry in report.sessions.iter().filter(|entry| entry.label == label) {
+			track.sums.add(&entry.tier, entry.closed, |sum| sum.add(entry.presence));
+			let start = track.wire_start.entry(entry.tier.label().clone()).or_default();
+			start.add(entry.presence);
+		}
+		track.publish(stamp);
+		self.presence.insert(label, track);
+	}
+
+	/// Hold a requested prefix track, publishing its current counters so the
+	/// subscription resolves at once. Cumulative from here on.
+	fn adopt_prefix(&mut self, report: &Report, path: Path, request: Option<track::Request>, tick: u64, stamp: Stamp) {
+		// Defensive only, as in `adopt_presence`.
+		if self.prefixes.contains_key(path.as_str()) {
+			if let Some(request) = request {
+				request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+			}
+			return;
+		}
+		let name = prefix_track(&path);
+		let retired = self.retired.get(&name).copied();
+		let output = match Output::adopt(self.route.broadcast(), &name, request, retired) {
+			Ok(output) => output,
+			Err(err) => {
+				tracing::warn!(?err, name, "stats: failed to adopt prefix track");
+				return;
+			}
+		};
+		let mut track = PrefixTrack {
+			name,
+			output,
+			tiers: HashMap::new(),
+		};
+		for entry in &report.traffic {
+			let Some(rest) = entry.path.strip_prefix(&path) else {
+				continue;
+			};
+			let child = rest.parts().next();
+			track.add(entry, child, tick);
+		}
+		track.publish(tick, stamp);
+		self.prefixes.insert(path.as_str().to_string(), track);
 	}
 }
 
-/// The parsed shape of a consumer-requested stats track name.
-struct RequestedShape {
-	/// The plain (uncompressed) track name, the pair maps' key.
-	plain: String,
-	/// Whether the requested flavor was the [`COMPRESSED_SUFFIX`] one.
-	compressed: bool,
-	/// Sessions track vs traffic track, picking the frame type.
-	sessions: bool,
-}
-
-/// Classify a consumer-requested track name against the stats track shape
-/// `[<tier>/]{publisher|subscriber|sessions}.json[.z]`, or `None` for a name no
-/// tier could ever produce.
-fn requested_track_shape(name: &str) -> Option<RequestedShape> {
-	let (base, compressed) = match name.strip_suffix(COMPRESSED_SUFFIX) {
-		Some(base) => (base, true),
-		None => (name, false),
-	};
-	let (tier, kind) = match base.rsplit_once('/') {
-		Some((tier, kind)) => (Some(tier), kind),
-		None => (None, base),
-	};
-	let sessions = match kind {
-		"publisher.json" | "subscriber.json" => false,
-		"sessions.json" => true,
-		_ => return None,
-	};
-	// The tier label is an arbitrary path; require a clean one so a malformed
-	// name can't mint a track a real tier could never produce.
-	if let Some(tier) = tier
-		&& (tier.is_empty() || tier.starts_with('/') || tier.ends_with('/') || tier.contains("//"))
-	{
-		return None;
+/// The publish task ending, when the last producer drops or when its future is
+/// cancelled, is a deliberate end of the broadcast, never a dropped track.
+impl Drop for NodePublisher {
+	/// Finish every track, then close the broadcast.
+	fn drop(&mut self) {
+		self.totals.output.finish();
+		for track in self.presence.values_mut() {
+			track.output.finish();
+		}
+		for track in self.prefixes.values_mut() {
+			track.output.finish();
+		}
+		for (_, track) in self.buckets.drain() {
+			track.finish();
+		}
+		self.route.broadcast().close();
 	}
-	Some(RequestedShape {
-		plain: base.to_string(),
-		compressed,
-		sessions,
-	})
 }
 
 /// Emission state for one `(path, tier, side)` slot, owned by the publish
@@ -1034,6 +1575,23 @@ struct SlotState {
 	moved: bool,
 }
 
+impl SlotState {
+	/// Note this drain's readout, returning whether the side has ever moved.
+	///
+	/// A side can go idle while its entry lives on: the last viewer leaves but
+	/// the publisher still holds the path, so the egress counters are kept and
+	/// resume where they stopped. Omitting it would make its return look like
+	/// a fresh entry to a reader diffing frames, and the old total would count
+	/// twice. So once moved, a path stays in every frame until `flush` drops
+	/// its state with the entry, and a path missing from a frame really
+	/// restarted. A live side has a started counter above zero, so it has
+	/// always moved.
+	fn observe(&mut self, snap: Traffic) -> bool {
+		self.moved |= snap != Traffic::default();
+		self.moved
+	}
+}
+
 /// Emission state for one `(path, tier)`: a [`SlotState`] per side.
 #[derive(Default)]
 struct SideSlots {
@@ -1043,146 +1601,494 @@ struct SideSlots {
 	seen: u64,
 }
 
-/// Change-detection state for one session-track root.
-#[derive(Default)]
-struct SessionSlotState {
-	prev_emitted: Option<Presence>,
-	/// The last drain that reported this root.
-	seen: u64,
+/// The leading `depth` segments of `path`, the bucket it publishes under, or the whole path
+/// when it has no such head: it is shallower, or its `depth`th `/` is escaped.
+fn bucket_key(path: &Path, depth: usize) -> Path {
+	path.head(depth).unwrap_or_else(|| path.clone())
 }
 
-/// Per-drain work for a single `(side, tier)` slot: hand `snap` to `emit` once
-/// the side has moved, on every drain until the registry drops the entry.
-fn process_slot(snap: Traffic, slot_state: &mut SlotState, emit: impl FnOnce(Traffic)) {
-	// A side can go idle while its entry lives on: the last viewer leaves but
-	// the publisher still holds the path, so the egress counters are kept and
-	// resume where they stopped. Omitting it would make its return look like a
-	// fresh entry to a reader diffing frames, and the old total would count
-	// twice. So once moved, a side stays in every frame until `flush` drops its
-	// state with the entry, and a path missing from a frame really restarted.
-	//
-	// A side that never moved stays out, so an entry with traffic on one side
-	// does not surface on the other track as zeros. A live side has a started
-	// counter above zero, so it has always moved.
-	slot_state.moved |= snap != Traffic::default();
-	if slot_state.moved {
-		emit(snap);
+/// `<prefix>/node/<node>`, or `<prefix>/node` without a node. The fixed `node`
+/// category leaves room for sibling categories (e.g. `<prefix>/cluster` for
+/// relay-mesh stats) under the same prefix.
+fn advertised_path(prefix: &Path, node: Option<&Path>) -> Result<Path, moq_net::path::Error> {
+	let path = prefix.join(&Path::from_static("node"))?;
+	match node {
+		Some(node) => path.join(node),
+		None => Ok(path),
 	}
 }
 
-/// Per-drain work for one session-track root: emit it while a session is
-/// connected, and on the drain its counters change. A root's counters are
-/// dropped with its last session, so it never idles in the registry.
-fn process_session_slot(snap: Presence, slot_state: &mut SessionSlotState, emit: impl FnOnce(Presence)) {
-	let live = snap.active() > 0;
-	let prev_snap = slot_state.prev_emitted.unwrap_or_default();
-	let changed = snap != prev_snap;
-	if changed {
-		slot_state.prev_emitted = Some(snap);
-	}
-	if live || changed {
-		emit(snap);
-	}
-}
-
-/// The leading `depth` segments of `path`, the group it publishes under.
-fn group_key(path: &str, depth: usize) -> &str {
-	if depth == 0 {
-		return "";
-	}
-	match path.match_indices('/').nth(depth - 1) {
-		Some((end, _)) => &path[..end],
-		None => path,
-	}
-}
-
-fn advertised_path(prefix: &Path, group: &Path, node: Option<&str>) -> PathOwned {
-	// `<prefix>/<group>/node/<node>`. The group segment is empty at depth 0.
-	// The fixed `node` category leaves room for sibling categories (e.g.
-	// `<top-prefix>/<group>/cluster` for relay-mesh stats) under the same prefix.
-	let mut out = prefix.as_str().to_string();
-	if !group.is_empty() {
-		out.push('/');
-		out.push_str(group.as_str());
-	}
-	out.push_str("/node");
-	if let Some(node) = node {
-		out.push('/');
-		out.push_str(node);
-	}
-	PathOwned::from(out)
+/// Run a test producer's publisher on the ambient runtime.
+#[cfg(test)]
+pub(crate) fn spawned(built: crate::Result<(Producer, Publisher)>) -> Producer {
+	let (producer, publisher) = built.expect("a valid test config");
+	tokio::spawn(publisher.run());
+	producer
 }
 
 #[cfg(test)]
 mod tests {
-	#[tokio::test(start_paused = true)]
-	async fn reclaimed_requested_tracks_resume_after_the_last_group() {
-		let sequence = Arc::new(AtomicU64::new(0));
-		resumes_after_the_last_group(sequence.clone(), sequence).await;
+	/// The group budget every stats track has under test, small enough that a test
+	/// overflows it with a handful of paths.
+	pub(super) const MAX_GROUP_BYTES: u64 = 64 * 1024;
+
+	/// A millisecond track: the frames written here carry timestamps.
+	fn timed() -> moq_net::track::Info {
+		moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)
 	}
 
-	#[tokio::test(start_paused = true)]
-	async fn restarted_producers_resume_after_the_last_group() {
-		let start = UNIX_EPOCH + Duration::from_secs(1_790_000_000);
-		resumes_after_the_last_group(
-			Arc::new(AtomicU64::new(first_sequence(start))),
-			Arc::new(AtomicU64::new(first_sequence(start + Duration::from_secs(1)))),
-		)
-		.await;
-	}
-
-	/// Serve a track from `before`, reclaim it, then recreate it on `after` for
-	/// a subscriber resuming past the last group it saw.
-	async fn resumes_after_the_last_group(before: Arc<AtomicU64>, after: Arc<AtomicU64>) {
-		use futures::FutureExt;
-		for name in ["idle/publisher.json", "idle/publisher.json.z"] {
-			let broadcast = moq_net::broadcast::Info::new().produce();
-			let _dynamic = broadcast.dynamic();
-			let consumer = broadcast.consume();
-			let mut family = TrackFamily::<Traffic>::new(before.clone());
-			let mut requested = HashSet::new();
-			let subscribing = consumer.track(name).unwrap().subscribe(None);
-			family.adopt_pair(
-				&broadcast,
-				&mut requested,
-				"idle/publisher.json".into(),
-				PendingPair::default(),
-			);
-			let mut subscriber = subscribing.await.unwrap();
-			let group = subscriber.recv_group().await.unwrap().unwrap();
-			let floor = group.sequence + 1;
-			drop(group);
-			drop(subscriber);
-			family.reclaim(&mut requested);
-			assert!(family.tracks.is_empty());
-			family.sequence = after.clone();
-
-			let subscribing = consumer
-				.track(name)
-				.unwrap()
-				.subscribe(track::Subscription::default().with_start(track::Position::group(floor)));
-			family.adopt_pair(
-				&broadcast,
-				&mut requested,
-				"idle/publisher.json".into(),
-				PendingPair::default(),
-			);
-			let mut subscriber = subscribing.await.unwrap();
-			let group = subscriber
-				.recv_group()
-				.now_or_never()
-				.expect("a recreated stats track must advance beyond its cached groups")
-				.unwrap()
-				.unwrap();
-			assert!(group.sequence >= floor);
+	/// A drain at the current instant in interval `group`, of a second each.
+	fn stamp(group: u64) -> Stamp {
+		Stamp {
+			at: kio::clock::now(),
+			timestamp: Timestamp::from_secs(group).unwrap(),
+			group,
 		}
+	}
+
+	/// Dropping a track nobody wants ends it cleanly, and a reader that joined a served track
+	/// before the drop is handed to the broadcast's handler as a fresh request rather than failing.
+	#[kio::test]
+	async fn dropping_an_unwanted_track_serves_a_late_reader_again() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let mut requests = broadcast.requests();
+		let consumer = broadcast.consume();
+		let frame = |n| Frame {
+			entries: vec![(Path::from_static("a"), n)],
+		};
+
+		let mut snapshot = Snapshot::<Frame<u64>>::new(broadcast.create_track("t.json", info()).unwrap(), config());
+		snapshot.update(&frame(1), stamp(1)).unwrap();
+		assert!(snapshot.unwanted(), "nobody reads it yet");
+		let demand = snapshot.track.as_ref().unwrap().demand();
+		drop(snapshot);
+		assert!(matches!(demand.closed().await, Ok(())));
+
+		// Served from a request, as only such a track is asked for again once dropped while read.
+		let first = consumer.track("t.json").unwrap().subscribe(None);
+		let request = requests.requested_track().await.unwrap();
+		let mut snapshot = Snapshot::<Frame<u64>>::new(request.accept(info()), config());
+		drop(first.await.unwrap());
+		snapshot.update(&frame(1), stamp(1)).unwrap();
+		assert!(snapshot.unwanted());
+		// Joins after the unwanted reading the drain acted on.
+		let reader = consumer.track("t.json").unwrap().subscribe(None).await.unwrap();
+		drop(snapshot);
+		let again = requests.requested_track().await.unwrap();
+		assert_eq!(again.name(), "t.json");
+		drop(reader);
+	}
+
+	/// A joiner once the deltas outweigh the track's ratio gets a fresh snapshot group in
+	/// the next interval, even of an unchanged value, and deltas resume in it.
+	#[test]
+	fn a_joiner_over_the_ratio_gets_a_snapshot_next_interval() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		// Uncompressed, so the refresh ratio is judged on the plain frame sizes below.
+		let track = broadcast
+			.create_track("t.json", info().with_compression(moq_net::track::Compression::None))
+			.unwrap();
+		let mut snapshot = Snapshot::<Frame<u64>>::new(track.clone(), moq_json::snapshot::Config::default());
+		let frame = |n| Frame {
+			entries: vec![(Path::from_static("a"), n)],
+		};
+		let refreshing = |track: &track::Producer| track.demand().poll_refresh(&kio::Waiter::noop()).is_ready();
+
+		// A 7 byte snapshot and nine 7 byte deltas: past eight snapshots.
+		for n in 0..10 {
+			snapshot.update(&frame(n), stamp(5)).unwrap();
+		}
+		assert_eq!(snapshot.largest, Some(5_000));
+		let _late = track.subscribe(None);
+		assert!(refreshing(&track), "the join asks for a fresh group");
+
+		// The interval already has its group, so the snapshot waits for the next one.
+		assert!(snapshot.update(&frame(9), stamp(5)).unwrap().is_none());
+		assert_eq!(snapshot.largest, Some(5_000));
+
+		assert!(
+			snapshot.update(&frame(9), stamp(6)).unwrap().is_some(),
+			"restated though unchanged"
+		);
+		assert_eq!(snapshot.largest, Some(6_000), "started at its drain's timestamp");
+		assert!(snapshot.update(&frame(10), stamp(6)).unwrap().is_some());
+		assert_eq!(snapshot.largest, Some(6_000), "the next change is a delta");
+	}
+
+	#[test]
+	fn an_interval_under_a_millisecond_is_refused() {
+		let (origin, _driver) = origin::Producer::new(origin::Config::default());
+		let built = Producer::new(Config::new(origin.clone()).with_interval(Duration::ZERO));
+		assert!(matches!(built, Err(crate::Error::ShortInterval)));
+		let built = Producer::new(Config::new(origin).with_interval(Duration::from_micros(999)));
+		assert!(matches!(built, Err(crate::Error::ShortInterval)));
+	}
+
+	#[test]
+	fn an_empty_prefix_is_refused() {
+		let (origin, _driver) = origin::Producer::new(origin::Config::default());
+		let built = Producer::new(Config::new(origin).with_prefix(moq_net::Prefix::all()));
+		assert!(matches!(built, Err(crate::Error::EmptyPrefix)));
+	}
+
+	#[test]
+	fn a_disabled_producer_drops_bumps() {
+		assert!(!Producer::disabled().registry().is_enabled());
+	}
+
+	/// A group closed because the next one starts ends where that one begins, so a
+	/// lite-07 reader accounts the span between them.
+	#[tokio::test]
+	async fn a_group_ends_where_the_next_starts() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		// Uncompressed, so the refresh ratio is judged on the plain frame sizes.
+		let track = broadcast
+			.create_track("t.json", info().with_compression(moq_net::track::Compression::None))
+			.unwrap();
+		let mut snapshot = Snapshot::<Frame<u64>>::new(track.clone(), moq_json::snapshot::Config::default());
+		let frame = |n| Frame {
+			entries: vec![(Path::from_static("a"), n)],
+		};
+
+		let mut cursor = track.subscribe(None);
+		// A snapshot and nine deltas: past the track's refresh ratio.
+		for n in 0..10 {
+			snapshot.update(&frame(n), stamp(5)).unwrap();
+		}
+		let first = cursor.recv_group().await.unwrap().unwrap();
+		assert_eq!(first.end(), None, "open until the next group");
+
+		// A joiner asks for a fresh group, which closes the first at its own start.
+		let _late = track.subscribe(None);
+		assert!(snapshot.update(&frame(9), stamp(6)).unwrap().is_some());
+		assert_eq!(first.end(), Some(6_000));
+	}
+
+	/// A relay origin, and the cache pool its copies are billed to.
+	fn relay() -> (origin::Producer, moq_net::cache::Pool) {
+		let mut config = origin::Config::default();
+		// A relay carries what it learned on to its other peers (moq-lite-07).
+		config.proxy = true;
+		let pool = config.pool.clone();
+		let (origin, driver) = origin::Producer::new(config);
+		tokio::spawn(moq_net::clock::run(driver));
+		(origin, pool)
+	}
+
+	/// Drive `drain` until `future` resolves.
+	async fn pumping<T>(drain: &mut Drain, future: impl std::future::Future<Output = T>) -> T {
+		pumping_at(drain, Instant::now(), future).await
+	}
+
+	/// Drive `drain` at `now` until `future` resolves, one interval of frame time
+	/// per drain, as the publish task would.
+	async fn pumping_at<T>(drain: &mut Drain, now: Instant, future: impl std::future::Future<Output = T>) -> T {
+		let mut future = std::pin::pin!(future);
+		for _ in 0..1000 {
+			drain.collect();
+			drain.publish(now);
+			if let Some(result) = futures::FutureExt::now_or_never(future.as_mut()) {
+				return result;
+			}
+			tokio::time::advance(drain.task.interval).await;
+		}
+		panic!("protocol request did not settle while pumping the stats producer");
+	}
+
+	/// Serve `upstream` to `downstream` over an in-memory `version` session.
+	async fn link(
+		upstream: &origin::Producer,
+		downstream: &origin::Producer,
+		version: moq_net::Version,
+	) -> [moq_net::Session; 2] {
+		let mut config = moq_net::transport::memory::Config::default();
+		config.protocol = Some(version.to_string());
+		let (client_transport, server_transport) = moq_net::transport::memory::pair(config);
+		let client = moq_net::Client::new()
+			.with_versions(version.into())
+			.with_subscriber(downstream.clone().with_link(origin::Link::Peer));
+		let server = moq_net::Server::new()
+			.with_versions(version.into())
+			.with_publisher(upstream.consume().with_hidden(true));
+		let client = async {
+			let (session, driver) = client.connect(kio::clock::now(), client_transport).await.unwrap();
+			tokio::spawn(moq_net::clock::run(driver));
+			session
+		};
+		let server = async {
+			let (session, driver) = server.accept(kio::clock::now(), server_transport).await.unwrap();
+			tokio::spawn(moq_net::clock::run(driver));
+			session
+		};
+		let (a, b) = tokio::join!(client, server);
+		[a, b]
+	}
+
+	/// Real protocol relays keep their idle track cache while upstream presence
+	/// is reclaimed. A re-hold must refresh that cache before exposing any frame.
+	#[tokio::test(start_paused = true)]
+	async fn reheld_wire_presence_refreshes_two_relay_caches() {
+		for version in ["moq-lite-06", "moq-lite-07"].map(|value| value.parse().unwrap()) {
+			let registry = Registry::new(moq_net::stats::Config::new());
+			let origin = produce_origin();
+			let mut drain = Drain::new(Task {
+				registry: registry.clone(),
+				origin: origin.clone(),
+				prefix: moq_net::Path::from_static(".stats"),
+				node: None,
+				depth: 0,
+				linger: DEFAULT_LINGER,
+				// Hundreds of drains, each an interval apart, stay inside the relays' cache.
+				interval: Duration::from_millis(10),
+				roots: false,
+			})
+			.unwrap();
+			let (middle, middle_cache) = relay();
+			let (edge, edge_cache) = relay();
+			let _links = [
+				link(&origin, &middle, version).await,
+				link(&middle, &edge, version).await,
+			];
+			let session = registry
+				.tier(Tier::default())
+				.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static("room")));
+			let counters = moq_net::transport::Wire::new();
+			let _wire = session.wire(counters.clone());
+			let store = |n: u64| {
+				counters.set_sent_bytes(n);
+				counters.set_received_bytes(n * 2);
+			};
+			store(40);
+			drain.collect();
+			drain.publish(Instant::now());
+			let consumer = edge.consume().with_hidden(true);
+			let mut events = consumer.routes();
+			let (route, active) = next_update(&mut events).await.unwrap();
+			assert!(active);
+			assert_eq!(route.prefix.as_str(), ".stats/node");
+			let broadcast = consumer.request(".stats/node", None).await.unwrap();
+			let name = presence_track(moq_net::Path::from_static("room"));
+			let mut previous = None;
+			// The earlier hold's first group, which it finished.
+			let mut earlier = None;
+			for (reading, delta) in [(40, 11), (1_000, 7)] {
+				store(reading);
+				let track = broadcast.track(&name).unwrap();
+				let mut reader = moq_json::snapshot::Consumer::<PresenceFrame>::new(track.clone(), Default::default());
+				pumping(&mut drain, track.info()).await.unwrap();
+				let mut cursor = pumping(&mut drain, broadcast.track(&name).unwrap().subscribe(None))
+					.await
+					.unwrap();
+				let group = pumping(&mut drain, cursor.recv_group()).await.unwrap().unwrap();
+				if let Some(old) = previous {
+					assert!(group.start > old, "re-hold must have a fresh group identity");
+				}
+				// lite-06 carries a drop as OLD, which no history reader is owed.
+				if let Some(old) = earlier.replace(group.start)
+					&& version.to_string() != "moq-lite-06"
+				{
+					// The edge still caches the earlier hold's finished groups. The re-hold drops
+					// the keys below its first group rather than skipping them, so a history reader
+					// still gets one, and no skip contradicts it.
+					let history = track::Subscription::default()
+						.with_ranges([track::Range::from(track::Start::Time(old)).with_order(track::Order::Ascending)]);
+					let mut ordered = pumping(&mut drain, broadcast.track(&name).unwrap().subscribe(history))
+						.await
+						.unwrap()
+						.ordered();
+					let item = match pumping(&mut drain, ordered.next_item()).await.unwrap().unwrap() {
+						track::Item::Group(cached) => format!("group {}", cached.start),
+						track::Item::Gap { range, error, .. } => format!("gap {range:?} {error}"),
+						_ => "another item".to_string(),
+					};
+					assert_eq!(
+						item,
+						format!("group {old}"),
+						"{version}: the earlier hold's cached group"
+					);
+				}
+				drop(group);
+				drop(cursor);
+				let initial = pumping(&mut drain, reader.next()).await.unwrap().unwrap().value;
+				assert_eq!(
+					(initial[""].wire_tx, initial[""].wire_rx),
+					(0, 0),
+					"a cache exposed an earlier hold's bytes"
+				);
+				store(reading + delta);
+				drain.collect();
+				drain.publish(Instant::now());
+				let next = pumping(&mut drain, reader.next()).await.unwrap().unwrap().value;
+				assert_eq!((next[""].wire_tx, next[""].wire_rx), (delta, delta * 2));
+				// Cross the codec's group budget naturally, leaving a completed
+				// group cached when unsubscribe aborts the still-open last group.
+				for extra in 1..=300 {
+					store(reading + delta + extra);
+					let next = pumping(&mut drain, reader.next()).await.unwrap().unwrap().value;
+					assert_eq!(
+						(next[""].wire_tx, next[""].wire_rx),
+						(delta + extra, (delta + extra) * 2)
+					);
+				}
+				let mut cursor = pumping(&mut drain, broadcast.track(&name).unwrap().subscribe(None))
+					.await
+					.unwrap();
+				previous = Some(pumping(&mut drain, cursor.recv_group()).await.unwrap().unwrap().start);
+				drop(cursor);
+				drop(reader);
+				for _ in 0..100 {
+					tokio::task::yield_now().await;
+					drain.collect();
+					drain.publish(Instant::now());
+					if drain.node.presence.is_empty() {
+						break;
+					}
+				}
+				assert!(
+					drain.node.presence.is_empty(),
+					"relays must release upstream demand while retaining their idle cache"
+				);
+				assert!(
+					middle_cache.used() > 0 && edge_cache.used() > 0,
+					"idle cache: middle={} edge={}",
+					middle_cache.used(),
+					edge_cache.used()
+				);
+			}
+			let total = drain.node.totals.sums.tiers[&Tier::default()].current.sessions;
+			assert_eq!(
+				(total.wire_tx, total.wire_rx),
+				(1_307, 2_614),
+				"broadcast totals never reset on re-hold"
+			);
+		}
+	}
+
+	/// A reader that waits for late groups reads a stats group to its end even when the next
+	/// group lands first, as it can on a relay when the group's finish trails the next
+	/// group's stream. A cut there would drop the deltas a counter's reader needs.
+	#[tokio::test(start_paused = true)]
+	async fn a_patient_reader_waits_for_a_finish_behind_the_next_group() {
+		for version in ["moq-lite-06", "moq-lite-07"].map(|value| value.parse().unwrap()) {
+			let origin = produce_origin();
+			let route = origin
+				.route(Path::from_static(".stats/node"), origin::RouteOptions::default())
+				.unwrap();
+			let track = route.broadcast().create_track("t.json", info()).unwrap();
+			let (middle, _middle_cache) = relay();
+			let (edge, _edge_cache) = relay();
+			let _links = [
+				link(&origin, &middle, version).await,
+				link(&middle, &edge, version).await,
+			];
+			let at = |secs| Timestamp::from_secs(secs).unwrap();
+			let mut first = track
+				.append_group(moq_net::frame::Frame::new(at(1), b"{}".to_vec()))
+				.unwrap();
+
+			let consumer = edge.consume().with_hidden(true);
+			let remote = consumer.request(".stats/node", None).await.unwrap();
+			let patient = track::Subscription::default().with_ranges([track::Range::from(track::Start::Live {
+				min: Some(Duration::from_secs(10)),
+				max: Some(Duration::from_secs(10)),
+			})]);
+			let mut ordered = remote
+				.track("t.json")
+				.unwrap()
+				.subscribe(patient)
+				.await
+				.unwrap()
+				.ordered();
+			// Keys below where the subscription began were never this reader's.
+			let mut reading = ordered.next_group().await.unwrap().unwrap();
+			assert_eq!(reading.read_frame().await.unwrap().unwrap().payload, b"{}".as_slice());
+			first
+				.write_frame(moq_net::frame::Frame::new(at(2), b"{\"a\":1}".to_vec()))
+				.unwrap();
+			assert_eq!(
+				reading.read_frame().await.unwrap().unwrap().payload,
+				b"{\"a\":1}".as_slice()
+			);
+
+			let second = track
+				.append_group(moq_net::frame::Frame::new(at(3), b"{\"a\":1}".to_vec()))
+				.unwrap();
+			// A latest-only reader at the edge sees the next group arrive there.
+			let mut latest = remote.track("t.json").unwrap().subscribe(None).await.unwrap();
+			while latest.recv_group().await.unwrap().unwrap().start != second.start {}
+			let after_first = first.start + 1;
+			first.finish().unwrap();
+			assert!(
+				reading.read_frame().await.unwrap().is_none(),
+				"{version}: the group ends cleanly"
+			);
+			// Lite-06 has no SUBSCRIBE_SKIP, so its publisher names the keys between the two groups
+			// with a drop, which reads as superseded: a gap before the next group, never over the
+			// first.
+			if version == "moq-lite-06".parse().unwrap() {
+				match ordered.next_item().await.unwrap().unwrap() {
+					track::Item::Gap { range, .. } => assert_eq!(range, after_first..second.start, "{version}"),
+					track::Item::Group(group) => panic!("{version}: group {} with no gap before it", group.start),
+					_ => panic!("{version}: unexpected item"),
+				}
+			}
+			match ordered.next_item().await.unwrap().unwrap() {
+				track::Item::Group(group) => assert_eq!(group.start, second.start, "{version}"),
+				track::Item::Gap { range, error, .. } => panic!("{version}: groups {range:?} given up: {error}"),
+				_ => panic!("{version}: unexpected item"),
+			}
+		}
+	}
+
+	/// A frame that outgrows the group budget drops the track instead of leaving readers on
+	/// their last snapshot.
+	#[tokio::test]
+	async fn oversized_frame_drops_the_track() {
+		use futures::FutureExt;
+		type Value = BTreeMap<String, u64>;
+
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let consumer = broadcast.consume();
+		let mut output = Output::<u64>::create(&broadcast, "t.json").unwrap();
+		let mut publish = |keys: Vec<Path>, value: u64| {
+			output.frame.entries.extend(keys.into_iter().map(|key| (key, value)));
+			output.publish("t.json", stamp(value));
+		};
+		publish(vec![Path::from_static("small")], 1);
+
+		let track = consumer.track("t.json").unwrap();
+		let mut reader = moq_json::snapshot::Consumer::<Value>::new(track, Default::default());
+		let mut next = || {
+			reader
+				.next()
+				.now_or_never()
+				.unwrap()
+				.map(|value| value.map(|value| value.value))
+		};
+		assert_eq!(next().unwrap(), Some(Value::from([("small".to_string(), 1)])));
+
+		publish(oversized_paths(""), 2);
+		let end = next();
+		assert!(
+			matches!(end, Err(moq_json::Error::Net(moq_net::Error::Dropped))),
+			"{end:?}"
+		);
+	}
+
+	/// Distinct paths under `prefix` whose JSON overflows [`MAX_GROUP_BYTES`], since
+	/// one path holds at most [`Path::MAX_BYTES`].
+	fn oversized_paths(prefix: &str) -> Vec<Path> {
+		let filler = "a".repeat(Path::MAX_BYTES - 16);
+		(0..=MAX_GROUP_BYTES as usize / filler.len())
+			.map(|i| Path::new(&format!("{prefix}{i}/{filler}")).unwrap())
+			.collect()
 	}
 
 	/// Build an origin producer, spawning its driver on the ambient runtime.
 	fn produce_origin() -> moq_net::origin::Producer {
 		let (producer, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
 		if tokio::runtime::Handle::try_current().is_ok() {
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 		} else {
 			// A sync test: nothing polls the driver, and dropping it would tear
 			// the origin down, so leak it and rely on the synchronous half.
@@ -1191,29 +2097,48 @@ mod tests {
 		producer
 	}
 
+	/// The next route and whether it is active.
+	async fn next_update(announced: &mut moq_net::origin::Routes) -> Option<(moq_net::announce::Announce, bool)> {
+		match announced.next().await? {
+			moq_net::origin::RouteEvent {
+				kind:
+					moq_net::origin::RouteKind::Start
+					| moq_net::origin::RouteKind::Update
+					| moq_net::origin::RouteKind::Restart,
+				announce: route,
+				..
+			} => Some((route, true)),
+			moq_net::origin::RouteEvent {
+				kind: moq_net::origin::RouteKind::End | moq_net::origin::RouteKind::Offline,
+				announce: route,
+				..
+			} => Some((route, false)),
+			other => panic!("unexpected route event {other:?}"),
+		}
+	}
+
 	use std::collections::BTreeMap;
 
 	use moq_net::stats::{Registry, Tier};
-	use moq_net::{Timestamp, announce, broadcast, track};
+	use moq_net::{Identity, Timestamp, broadcast, track};
 
 	use super::*;
+	use crate::{PrefixFrame, PresenceFrame, TotalsFrame};
 
 	fn test_producer(node: Option<&str>) -> (Producer, origin::Producer) {
 		let origin = produce_origin();
-		let producer = Producer::new(
-			Config::new()
-				.with_origin(origin.clone())
-				.with_node(node.map(|s| PathOwned::from(s.to_string()))),
-		);
+		let producer = crate::produce::spawned(Producer::new(
+			Config::new(origin.clone()).with_node(node.map(|s| Path::try_from(s.to_string()).unwrap())),
+		));
 		(producer, origin)
 	}
 
 	/// Kept-alive handles from [`feed`]: dropping them closes the subscription and the
 	/// announce (bumping the `_closed` counters).
-	#[allow(dead_code)]
+	#[allow(dead_code, reason = "held for their drop, never read")]
 	struct Feed {
-		announced: announce::Consumer,
-		source: broadcast::Producer,
+		announced: origin::Routes,
+		source: origin::Route,
 		consumer: broadcast::Consumer,
 		sub: Option<track::Subscriber>,
 	}
@@ -1232,19 +2157,22 @@ mod tests {
 		frames: usize,
 		frame_size: usize,
 	) -> Feed {
-		let ctx = registry.tier(tier).session("feed");
+		let ctx = registry
+			.tier(tier)
+			.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static("feed")));
 		let origin = produce_origin();
 		// Egress (publisher side) is tagged; the local publisher stays untagged.
 		let egress = origin.consume().with_stats(ctx);
 
-		let mut announced = egress.announced();
-		let source = origin.create_broadcast(path).expect("create_broadcast");
-		source.announce(origin::Route::default()).expect("announce");
-		let producer = source.create_track("video", None).expect("create_track");
+		let mut announced = egress.routes();
+		let source = origin
+			.route(path, moq_net::origin::RouteOptions::default())
+			.expect("route");
+		let producer = source.broadcast().create_track("video", timed()).expect("create_track");
 
-		let update = announced.next().await.expect("announce");
-		assert!(update.kind.is_active());
-		let consumer = egress.request_broadcast(path).await.expect("resolve");
+		let (_, active) = next_update(&mut announced).await.expect("announce");
+		assert!(active);
+		let consumer = egress.request(path, None).await.expect("resolve");
 
 		let sub = if subscribe {
 			let mut sub = consumer
@@ -1255,13 +2183,15 @@ mod tests {
 				.expect("subscribe");
 
 			if frames > 0 {
-				let mut group = producer.append_group().expect("group");
-				for _ in 0..frames {
+				let mut group = producer
+					.append_group(moq_net::frame::Frame::new(Timestamp::ZERO, vec![0u8; frame_size]))
+					.expect("group");
+				for _ in 1..frames {
 					group
-						.write_frame(Timestamp::ZERO, vec![0u8; frame_size])
+						.write_frame(moq_net::frame::Frame::new(Timestamp::ZERO, vec![0u8; frame_size]))
 						.expect("write");
 				}
-				group.finish().expect("finish");
+				group.finish().expect("close");
 
 				let mut group = sub.recv_group().await.expect("recv").expect("group");
 				while group.read_frame().await.expect("read").is_some() {}
@@ -1281,15 +2211,11 @@ mod tests {
 
 	/// Awaits the stats announce and returns its broadcast.
 	async fn announced(origin: &origin::Producer) -> (String, moq_net::broadcast::Consumer) {
-		let mut consumer = origin.consume().with_hidden(true).announced();
+		let mut consumer = origin.consume().with_hidden(true).routes();
 		tokio::time::advance(Duration::from_millis(1)).await;
-		let update = consumer.next().await.expect("expected announce");
-		assert!(update.kind.is_active());
-		let broadcast = origin
-			.consume()
-			.request_broadcast(moq_net::Path::new(update.prefix.as_str()))
-			.await
-			.expect("resolve");
+		let (update, active) = next_update(&mut consumer).await.expect("expected announce");
+		assert!(active);
+		let broadcast = origin.consume().request(&update.prefix, None).await.expect("resolve");
 		(update.prefix.as_str().to_string(), broadcast)
 	}
 
@@ -1303,42 +2229,78 @@ mod tests {
 		}
 	}
 
-	/// Reads the first frame off a plain track as raw JSON, pinning the plain
-	/// wire format (a full JSON object per frame, no compression).
-	async fn read_frame(broadcast: &moq_net::broadcast::Consumer, name: &str) -> BTreeMap<String, Traffic> {
-		let mut track = subscribe(broadcast, name).await;
-		let frame = next_frame(&mut track).await;
-		serde_json::from_slice(&frame.payload).expect("json parse")
+	/// The latest buffered frame on bucket `bucket`'s track.
+	async fn read_bucket(broadcast: &moq_net::broadcast::Consumer, bucket: &str) -> crate::BucketFrame {
+		let track = broadcast
+			.track(&crate::listed_bucket_track(broadcast, &moq_net::Path::new(bucket).unwrap()).await)
+			.expect("track");
+		let mut reader = moq_json::snapshot::Consumer::<crate::BucketFrame>::new(track, Default::default());
+		reader.latest().await.expect("read").expect("frame").value
 	}
 
-	/// Read the latest buffered traffic frame off a track. The producer emits an
-	/// immediate first (often empty) frame at time zero, so a test that records
-	/// traffic asynchronously reads the accumulated state rather than that stale one.
-	async fn read_last_frame(broadcast: &moq_net::broadcast::Consumer, name: &str) -> BTreeMap<String, Traffic> {
-		let mut track = subscribe(broadcast, name).await;
-		let mut last = next_frame(&mut track).await;
-		while let Some(frame) = try_next_frame(&mut track) {
-			last = frame;
+	/// The default tier's egress per path on the depth-0 bucket's latest frame.
+	async fn read_egress(broadcast: &moq_net::broadcast::Consumer) -> BTreeMap<String, Traffic> {
+		let mut frame = read_bucket(broadcast, "").await;
+		let bucket = frame.tiers.remove("").unwrap_or_default();
+		bucket
+			.paths
+			.into_iter()
+			.map(|(path, usage)| (path, usage.publisher))
+			.collect()
+	}
+
+	/// A snapshot reader over a stats track, polled without blocking.
+	struct Reader<T>(moq_json::snapshot::Consumer<T>);
+
+	impl<T: serde::de::DeserializeOwned + Unpin> Reader<T> {
+		fn new(track: track::Consumer) -> Self {
+			Self(moq_json::snapshot::Consumer::new(track, Default::default()))
 		}
-		serde_json::from_slice(&last.payload).expect("json parse")
+
+		/// The next reconstructed state, `None` once nothing more is buffered.
+		fn try_next(&mut self) -> Option<T> {
+			match self.0.poll_next(&kio::Waiter::noop()) {
+				Poll::Ready(Ok(Some(value))) => Some(value.value),
+				Poll::Ready(Err(err)) => panic!("read: {err}"),
+				Poll::Ready(Ok(None)) | Poll::Pending => None,
+			}
+		}
+
+		/// The newest buffered state, `None` when nothing is buffered.
+		fn try_last(&mut self) -> Option<T> {
+			let mut last = None;
+			while let Some(value) = self.try_next() {
+				last = Some(value);
+			}
+			last
+		}
 	}
 
-	async fn read_session_frame(broadcast: &moq_net::broadcast::Consumer, name: &str) -> BTreeMap<String, Presence> {
-		let mut track = subscribe(broadcast, name).await;
-		let frame = next_frame(&mut track).await;
-		serde_json::from_slice(&frame.payload).expect("json parse")
-	}
-
-	async fn read_session_frame_last(
+	async fn reader<T: serde::de::DeserializeOwned + Unpin>(
 		broadcast: &moq_net::broadcast::Consumer,
 		name: &str,
-	) -> BTreeMap<String, Presence> {
-		let mut track = subscribe(broadcast, name).await;
-		let mut last = next_frame(&mut track).await;
-		while let Some(frame) = try_next_frame(&mut track) {
-			last = frame;
-		}
-		serde_json::from_slice(&last.payload).expect("json parse")
+	) -> Reader<T> {
+		let track = broadcast.track(name).expect("track");
+		let reader = Reader::new(track.clone());
+		track.info().await.expect("subscribe");
+		reader
+	}
+
+	/// The latest buffered totals frame.
+	async fn read_totals(broadcast: &moq_net::broadcast::Consumer) -> TotalsFrame {
+		let track = broadcast.track(crate::TOTALS_TRACK).expect("track");
+		let mut reader = moq_json::snapshot::Consumer::<TotalsFrame>::new(track, Default::default());
+		reader.latest().await.expect("read").expect("frame").value
+	}
+
+	/// The default tier's totals in the latest buffered totals frame.
+	async fn default_totals(broadcast: &moq_net::broadcast::Consumer) -> Totals {
+		read_totals(broadcast).await.get("").copied().unwrap_or_default()
+	}
+
+	/// The next presence state off a track, `None` once nothing more is buffered.
+	fn try_presence(track: &mut Reader<PresenceFrame>) -> Option<PresenceFrame> {
+		track.try_next()
 	}
 
 	async fn subscribe(broadcast: &moq_net::broadcast::Consumer, name: &str) -> track::Ordered {
@@ -1351,13 +2313,6 @@ mod tests {
 			.ordered()
 	}
 
-	/// The next group's first frame. Stats tracks are one frame per group, so this is
-	/// one published sample.
-	async fn next_frame(track: &mut track::Ordered) -> moq_net::frame::Frame {
-		let mut group = track.next_group().await.expect("ok").expect("group");
-		group.read_frame().await.expect("ok").expect("frame")
-	}
-
 	/// The same, without blocking: `None` once nothing more is buffered.
 	fn try_next_frame(track: &mut track::Ordered) -> Option<moq_net::frame::Frame> {
 		use futures::FutureExt;
@@ -1365,35 +2320,205 @@ mod tests {
 		group.read_frame().now_or_never()?.expect("ok")
 	}
 
-	/// The advertised path normalizes a messy node suffix and drops an
-	/// all-empty one. Observed through the announced path, since the task
-	/// announces at construction.
+	/// The advertised path appends a multi-segment node and drops an empty
+	/// one. Observed through the announced path, since the task announces at
+	/// construction.
 	#[tokio::test(start_paused = true)]
-	async fn new_normalizes_and_drops_empty_node() {
-		let (_producer, origin) = test_producer(Some("/sjc//1/"));
+	async fn new_drops_empty_node() {
+		let (_producer, origin) = test_producer(Some("sjc/1"));
 		assert_eq!(announced(&origin).await.0, ".stats/node/sjc/1");
 
-		let (_producer, origin) = test_producer(Some("///"));
+		let (_producer, origin) = test_producer(Some(""));
 		assert_eq!(announced(&origin).await.0, ".stats/node");
 	}
 
+	/// A drain that runs late is numbered by its schedule, so the next on-time
+	/// drain still opens its own group and publishes its readout on the plain
+	/// track, which writes every frame as a fresh group.
 	#[tokio::test(start_paused = true)]
-	async fn single_broadcast_path_announced() {
-		// No matter how many broadcasts get bumped, exactly one stats
-		// broadcast is announced (the per-node aggregate).
-		let (producer, origin) = test_producer(Some("sjc/1"));
+	async fn a_late_drain_leaves_the_next_its_own_interval() {
+		// Schedule the drains a millisecond before an interval boundary.
+		let phase = since_epoch(kio::clock::now()).as_millis() % 1000;
+		tokio::time::advance(Duration::from_millis(((1999 - phase) % 1000) as u64)).await;
 
-		let _f1 = feed(producer.registry(), Tier::default(), "foo/bar", true, 1, 8).await;
-		let _f2 = feed(producer.registry(), Tier::default(), "baz/qux", true, 1, 8).await;
+		let origin = produce_origin();
+		let producer = node_producer(&origin);
+		let session = producer
+			.registry()
+			.tier(Tier::default())
+			.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static(
+				"acme/live",
+			)));
+		let counters = moq_net::transport::Wire::new();
+		let _wire = session.wire(counters.clone());
+		let step = async |millis: u64| {
+			tokio::time::advance(Duration::from_millis(millis)).await;
+			for _ in 0..4 {
+				tokio::task::yield_now().await;
+			}
+		};
+		// The first drain announces the broadcast.
+		step(0).await;
+		let broadcast = origin
+			.consume()
+			.request(".stats/node/sjc", None)
+			.await
+			.expect("resolve");
+		let mut totals = reader::<TotalsFrame>(&broadcast, crate::TOTALS_TRACK).await;
+		let mut sent = |bytes: u64| {
+			counters.set_sent_bytes(bytes);
+			totals
+				.try_last()
+				.map(|frame| frame.get("").expect("the default tier").sessions.wire_tx)
+		};
 
-		assert_eq!(announced(&origin).await.0, ".stats/node/sjc/1");
+		sent(1);
+		// Two milliseconds late, past the boundary into the next drain's interval.
+		step(1002).await;
+		assert_eq!(sent(2), Some(1));
+		step(998).await;
+		assert_eq!(sent(3), Some(2), "the on-time drain publishes its readout");
 	}
 
+	/// Group numbers count intervals at full resolution: drains an interval apart
+	/// get consecutive numbers whatever the phase, even for an interval that is not
+	/// a whole number of the timestamp's milliseconds.
 	#[tokio::test(start_paused = true)]
-	async fn task_announces_without_node_suffix() {
-		let (producer, origin) = test_producer(None);
-		let _f = feed(producer.registry(), Tier::default(), "foo/bar", true, 1, 8).await;
-		assert_eq!(announced(&origin).await.0, ".stats/node");
+	async fn drains_an_interval_apart_never_share_a_number() {
+		let interval = Duration::from_micros(1500);
+		let drain = Drain::new(Task {
+			registry: Registry::new(moq_net::stats::Config::new()),
+			origin: produce_origin(),
+			prefix: moq_net::Path::from_static(".stats"),
+			node: None,
+			depth: 0,
+			linger: DEFAULT_LINGER,
+			interval,
+			roots: false,
+		})
+		.unwrap();
+		let start = kio::clock::now();
+		for phase in (0..1500).step_by(100) {
+			let at = start.saturating_add(Duration::from_micros(phase));
+			assert_eq!(
+				drain.stamp(at.saturating_add(interval)).group,
+				drain.stamp(at).group + 1,
+				"phase {phase}us"
+			);
+		}
+	}
+
+	/// A producer on `origin` publishing as node `sjc` at depth 0.
+	fn node_producer(origin: &origin::Producer) -> Producer {
+		crate::produce::spawned(Producer::new(
+			Config::new(origin.clone()).with_node(Path::from_static("sjc")),
+		))
+	}
+
+	/// A producer restarted on the same origin ends its old identity and announces
+	/// the same path under a new one.
+	#[tokio::test(start_paused = true)]
+	async fn restarted_producer_announces_a_new_identity() {
+		let origin = produce_origin();
+		let mut events = origin.consume().with_hidden(true).routes();
+
+		let first = node_producer(&origin);
+		drive_tick().await;
+		let [(path, true, before)] = &take_identities(&mut events)[..] else {
+			panic!("expected one announce");
+		};
+		assert_eq!(path, ".stats/node/sjc");
+
+		drop(first);
+		drive_tick().await;
+		assert_eq!(take_identities(&mut events), [(path.clone(), false, before.clone())]);
+
+		let _second = node_producer(&origin);
+		drive_tick().await;
+		let [(after_path, true, after)] = &take_identities(&mut events)[..] else {
+			panic!("expected one announce");
+		};
+		assert_eq!(after_path, path);
+		assert_ne!(after, before, "a restart mints a new identity");
+	}
+
+	/// A restart while the old identity is still announced (a route the mesh
+	/// has not withdrawn yet) takes the path at once: the newer identity restarts
+	/// it, so a reader re-requests the new broadcast instead of stalling on the
+	/// old one, while the old subscription stays on the old identity.
+	#[tokio::test(start_paused = true)]
+	async fn restart_replaces_a_still_announced_identity() {
+		let origin = produce_origin();
+		let mut events = origin.consume().with_hidden(true).routes();
+
+		let first = node_producer(&origin);
+		let _f1 = feed(first.registry(), Tier::default(), "foo/bar", true, 1, 100).await;
+		drive_tick().await;
+		let [(path, true, before)] = &take_identities(&mut events)[..] else {
+			panic!("expected one announce");
+		};
+		let stats = origin.consume().request(path.as_str(), None).await.expect("resolve");
+		let mut old = subscribe(
+			&stats,
+			&crate::listed_bucket_track(&stats, &moq_net::Path::from_static("")).await,
+		)
+		.await;
+		while try_next_frame(&mut old).is_some() {}
+
+		let second = node_producer(&origin);
+		let _f2 = feed(second.registry(), Tier::default(), "foo/bar", true, 1, 30).await;
+		drive_tick().await;
+		let [(started, true, after)] = &take_identities(&mut events)[..] else {
+			panic!("expected the new identity to restart the path");
+		};
+		assert_eq!(started, path);
+		assert_ne!(after, before);
+		drop(old);
+
+		let stats = origin.consume().request(path.as_str(), None).await.expect("resolve");
+		assert_eq!(read_egress(&stats).await["foo/bar"].bytes, 30);
+	}
+
+	/// A publisher first run after every producer clone dropped announces
+	/// nothing, so it cannot take the path from a newer producer.
+	#[tokio::test(start_paused = true)]
+	async fn a_publisher_run_after_its_producer_dropped_announces_nothing() {
+		let origin = produce_origin();
+		let mut events = origin.consume().with_hidden(true).routes();
+
+		let (stale, publisher) =
+			Producer::new(Config::new(origin.clone()).with_node(Path::from_static("sjc"))).unwrap();
+		drop(stale);
+
+		let _newer = node_producer(&origin);
+		drive_tick().await;
+		let [(_, true, _)] = &take_identities(&mut events)[..] else {
+			panic!("expected the newer producer's announce");
+		};
+
+		publisher.run().await;
+		drive_tick().await;
+		assert_eq!(take_identities(&mut events), []);
+	}
+
+	/// Cancelling a running publisher ends its tracks deliberately, so a reader
+	/// sees the track finish rather than drop.
+	#[tokio::test(start_paused = true)]
+	async fn a_cancelled_publisher_finishes_its_tracks() {
+		let origin = produce_origin();
+		let (_producer, publisher) =
+			Producer::new(Config::new(origin.clone()).with_node(Path::from_static("sjc"))).unwrap();
+		let task = tokio::spawn(publisher.run());
+		drive_tick().await;
+		let (_, broadcast) = announced(&origin).await;
+		let mut totals = subscribe(&broadcast, crate::TOTALS_TRACK).await;
+		while try_next_frame(&mut totals).is_some() {}
+
+		task.abort();
+		assert!(task.await.unwrap_err().is_cancelled());
+		while let Some(group) = totals.next_group().await.expect("a finished track, not a dropped one") {
+			drop(group);
+		}
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -1405,7 +2530,7 @@ mod tests {
 		drive_tick().await;
 
 		let (_, broadcast) = announced(&origin).await;
-		let frame = read_last_frame(&broadcast, "publisher.json").await;
+		let frame = read_egress(&broadcast).await;
 		let snap = frame.get("foo/bar").expect("foo/bar entry");
 		assert_eq!(
 			snap.announces_started, 1,
@@ -1426,7 +2551,7 @@ mod tests {
 		drive_tick().await;
 
 		let (_, broadcast) = announced(&origin).await;
-		let frame = read_last_frame(&broadcast, "publisher.json").await;
+		let frame = read_egress(&broadcast).await;
 		let snap = frame.get("foo/bar").expect("foo/bar entry");
 		assert_eq!(snap.announces_started, 1);
 		assert_eq!(
@@ -1434,6 +2559,27 @@ mod tests {
 			"foo/bar".len() as u64,
 			"name length recorded on announce"
 		);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn bucket_paths_carry_when_they_were_announced() {
+		let (producer, origin) = test_producer(Some("sjc"));
+		let before = unix_millis(kio::clock::wall());
+		let _f = feed(producer.registry(), Tier::default(), "foo/bar", false, 0, 0).await;
+		let after = unix_millis(kio::clock::wall());
+
+		let (_, broadcast) = announced(&origin).await;
+		let mut first = None;
+		for _ in 0..3 {
+			drive_tick().await;
+			let mut frame = read_bucket(&broadcast, "").await;
+			let usage = frame.tiers.remove("").unwrap_or_default().paths.remove("foo/bar");
+			let announced = usage.expect("foo/bar entry").announced;
+			let at = announced.publisher.expect("the egress announce is held");
+			assert!((before..=after).contains(&at), "{at} outside {before}..={after}");
+			assert_eq!(*first.get_or_insert(at), at, "the start holds across drains");
+			assert_eq!(announced.subscriber, None, "the local source is untagged");
+		}
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -1446,7 +2592,7 @@ mod tests {
 		drive_tick().await;
 
 		let (_, broadcast) = announced(&origin).await;
-		let frame = read_last_frame(&broadcast, "publisher.json").await;
+		let frame = read_egress(&broadcast).await;
 		let snap = frame.get("foo/bar").expect("foo/bar entry");
 		assert_eq!(snap.announces_started, 1);
 		assert_eq!(snap.broadcasts_started, 0, "no subscription, no broadcasts sentinel");
@@ -1469,7 +2615,7 @@ mod tests {
 		drive_tick().await;
 
 		let (_, broadcast) = announced(&origin).await;
-		let frame = read_last_frame(&broadcast, "publisher.json").await;
+		let frame = read_egress(&broadcast).await;
 		let snap = frame.get("foo/bar").expect("foo/bar entry");
 		// One session opened then closed a subscription within the drain.
 		assert_eq!(snap.subscriptions_started, 1);
@@ -1491,25 +2637,33 @@ mod tests {
 		let data = produce_origin();
 		let source = data
 			.clone()
-			.with_stats(registry.tier(Tier::default()).session("publisher"))
-			.publish("foo/bar", origin::Route::default())
+			.with_stats(registry.tier(Tier::default()).session(moq_net::stats::SessionInfo::new(
+				moq_net::Path::from_static("publisher"),
+			)))
+			.route("foo/bar", moq_net::origin::RouteOptions::default())
 			.expect("publish");
-		let mut video = source.create_track("video", None).expect("create_track");
-		let egress = data
-			.consume()
-			.with_stats(registry.tier(Tier::default()).session("viewer"));
+		let mut video = source.broadcast().create_track("video", timed()).expect("create_track");
+		let egress = data.consume().with_stats(
+			registry
+				.tier(Tier::default())
+				.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static("viewer"))),
+		);
 
 		async fn view(egress: &origin::Consumer, video: &mut track::Producer, size: usize) {
-			let broadcast = egress.request_broadcast("foo/bar").await.expect("resolve");
+			let broadcast = egress.request("foo/bar", None).await.expect("resolve");
 			let mut sub = broadcast
 				.track("video")
 				.expect("track")
 				.subscribe(None)
 				.await
 				.expect("subscribe");
-			let mut group = video.append_group().expect("group");
-			group.write_frame(Timestamp::ZERO, vec![0u8; size]).expect("write");
-			group.finish().expect("finish");
+			let group = video
+				.append_group(moq_net::frame::Frame::new(
+					Timestamp::from_millis(video.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+					vec![0u8; size],
+				))
+				.expect("group");
+			group.finish().expect("close");
 			let mut group = sub.recv_group().await.expect("recv").expect("group");
 			while group.read_frame().await.expect("read").is_some() {}
 		}
@@ -1518,7 +2672,7 @@ mod tests {
 		let (_, stats) = announced(&origin).await;
 		for _ in 0..3 {
 			drive_tick().await;
-			let frame = read_last_frame(&stats, "publisher.json").await;
+			let frame = read_egress(&stats).await;
 			let snap = frame.get("foo/bar").expect("kept while its counters live");
 			assert_eq!(snap.bytes, 1000);
 			assert!(snap.is_idle(), "the viewer left");
@@ -1526,159 +2680,733 @@ mod tests {
 
 		view(&egress, &mut video, 500).await;
 		drive_tick().await;
-		let frame = read_last_frame(&stats, "publisher.json").await;
+		let frame = read_egress(&stats).await;
 		assert_eq!(frame["foo/bar"].bytes, 1500, "resumed, not restarted");
 
 		// Once nothing holds the path the registry drops it, and so does the frame.
 		drop((video, source));
 		drive_tick().await;
 		drive_tick().await;
-		let frame = read_last_frame(&stats, "publisher.json").await;
+		let frame = read_egress(&stats).await;
 		assert!(
 			!frame.contains_key("foo/bar"),
 			"dropped with its counters, got {frame:?}"
 		);
+
+		// The totals keep its tail, so a reader that missed every frame while
+		// the path lived still reads all of its traffic.
+		let totals = default_totals(&stats).await;
+		assert_eq!(totals.publisher.bytes, 1500);
+		assert_eq!(totals.publisher.subscriptions_started, 2);
+		assert_eq!(totals.publisher.active_subscriptions(), 0);
+		assert_eq!(totals.subscriber.bytes, 1500, "the publisher's ingress");
+		assert_eq!(
+			totals.subscriber.announces_started, totals.subscriber.announces_ended,
+			"the publisher left"
+		);
+		assert_eq!(totals.sessions.sessions_started, 2);
+		assert_eq!(totals.sessions.active(), 1, "the publisher's session left with it");
 	}
 
-	/// A depth-1 producer with `linger`, its origin, and a hidden announce
-	/// listener started before anything publishes.
-	fn grouped_producer(linger: Duration) -> (Producer, origin::Producer, announce::Consumer) {
+	/// A producer publishing each first path segment as a bucket track of
+	/// `.stats/node/sjc`.
+	fn bucketed_producer(linger: Duration) -> (Producer, origin::Producer) {
 		let origin = produce_origin();
-		let events = origin.consume().with_hidden(true).announced();
-		let producer = Producer::new(
-			Config::new()
-				.with_origin(origin.clone())
-				.with_node(PathOwned::from("sjc"))
+		let producer = crate::produce::spawned(Producer::new(
+			Config::new(origin.clone())
+				.with_node(Path::from_static("sjc"))
 				.with_depth(1)
 				.with_linger(linger),
-		);
-		(producer, origin, events)
+		));
+		(producer, origin)
 	}
 
-	/// The announce events buffered so far, as `(path, active)`.
-	fn take_events(events: &mut announce::Consumer) -> Vec<(String, bool)> {
-		use futures::FutureExt;
-		let mut out = Vec::new();
-		while let Some(Some(update)) = events.next().now_or_never() {
-			out.push((update.prefix.as_str().to_string(), update.kind.is_active()));
-		}
-		out
-	}
-
-	const ACME: &str = ".stats/acme/node/sjc";
-	const FEED: &str = ".stats/feed/node/sjc";
-
+	/// Each root's view carries only the traffic under the root, named relative to
+	/// it, and the sessions scoped to it or beneath it, merging one label's rows.
 	#[tokio::test(start_paused = true)]
-	async fn empty_group_lingers_then_unannounces() {
-		let (producer, origin, mut events) = grouped_producer(Duration::from_secs(10));
+	async fn each_root_sees_only_its_own_subtree() {
+		let origin = produce_origin();
+		let producer = crate::produce::spawned(Producer::new(
+			Config::new(origin.clone()).with_roots(true).with_linger(Duration::ZERO),
+		));
 		let registry = producer.registry();
-
-		// `feed` records traffic on `acme/live` (group `acme`) and holds a
-		// session rooted at `feed` (group `feed`).
-		let first = feed(registry, Tier::default(), "acme/live", true, 1, 100).await;
+		let session = |root: &'static str, label: &'static str| {
+			registry
+				.tier(Tier::default())
+				.session(moq_net::stats::SessionInfo::new(Path::from_static(label)).with_root(Path::from_static(root)))
+		};
+		let _a = session("a", "x");
+		let _ab = session("a/b", "x");
+		let c = session("c", "y");
+		let _top = session("", "z");
+		for (path, bytes) in [("a/live", 1), ("a/b/cam", 2), ("c/live", 4), ("d/live", 8)] {
+			moq_net::fuzz::bump_publisher_bytes(registry, Path::from_static(path), &Tier::default(), bytes);
+		}
 		drive_tick().await;
-		let mut started = take_events(&mut events);
-		started.sort();
-		assert_eq!(started, [(ACME.to_string(), true), (FEED.to_string(), true)]);
-		let acme = origin.consume().request_broadcast(ACME).await.expect("resolve");
-		let sessions = origin.consume().request_broadcast(FEED).await.expect("resolve");
-		assert_eq!(read_last_frame(&acme, "publisher.json").await["acme/live"].bytes, 100);
 
-		// The viewer leaves: both groups empty but stay announced, reading zero.
-		drop(first);
+		let view = |root: &str| {
+			let prefix = crate::root_prefix(&Path::from_static(".stats"), &Path::new(root).unwrap()).unwrap();
+			format!("{prefix}/node")
+		};
+		assert_eq!(view("a/b"), ".stats/root/a\\/b/node", "a root is one segment");
+		let read = |root: &str| {
+			let origin = origin.clone();
+			let path = view(root);
+			async move {
+				let broadcast = origin.consume().request(path.as_str(), None).await.expect("announced");
+				let mut frame = read_bucket(&broadcast, "").await;
+				frame.tiers.remove("").unwrap_or_default()
+			}
+		};
+
+		let a = read("a").await;
+		let paths: BTreeMap<_, _> = a
+			.paths
+			.iter()
+			.map(|(path, usage)| (path.as_str(), usage.publisher.bytes))
+			.collect();
+		assert_eq!(
+			paths,
+			BTreeMap::from([("live", 1), ("b/cam", 2)]),
+			"relative, nested root included"
+		);
+		assert_eq!(a.publisher.bytes, 3);
+		assert_eq!(a.labels.len(), 1, "one label across two roots");
+		assert_eq!(a.labels["x"].sessions_started, 2);
+
+		let ab = read("a/b").await;
+		let paths: Vec<_> = ab.paths.keys().map(String::as_str).collect();
+		assert_eq!(paths, ["cam"]);
+		assert_eq!(ab.labels["x"].sessions_started, 1, "a parent's session stays out");
+
+		let c_view = read("c").await;
+		assert_eq!(c_view.publisher.bytes, 4);
+		assert_eq!(c_view.labels.keys().collect::<Vec<_>>(), ["y"]);
+
+		// The empty root's view is the node's own broadcast, which sees everything.
+		let top = origin.consume().request(".stats/node", None).await.expect("node");
+		let mut frame = read_bucket(&top, "").await;
+		let top = frame.tiers.remove("").unwrap();
+		assert_eq!(top.publisher.bytes, 15);
+		assert_eq!(
+			top.labels["x"].sessions_started, 2,
+			"the node merges one label across roots"
+		);
+
+		// A root whose last session leaves ends its broadcast once it lingers.
+		let mut routes = origin.consume().with_hidden(true).routes();
+		let live = |routes: &mut origin::Routes| {
+			let mut live = None;
+			while let Some(Some((update, active))) = futures::FutureExt::now_or_never(next_update(routes)) {
+				if update.prefix.as_str() == view("c") {
+					live = Some(active);
+				}
+			}
+			live
+		};
+		assert_eq!(live(&mut routes), Some(true));
+		drop(c);
+		drive_tick().await;
+		drive_tick().await;
+		let ended = live(&mut routes) == Some(false);
+		assert!(ended, "root c's view ended");
+	}
+
+	/// A label's sessions in two roots are two rows; one ending keeps its counts on
+	/// the label while the other stays, so a reader never sees the label go back.
+	#[tokio::test(start_paused = true)]
+	async fn a_label_keeps_an_ended_roots_counts() {
+		let origin = produce_origin();
+		let producer = crate::produce::spawned(Producer::new(Config::new(origin.clone())));
+		let session = |root: &'static str| {
+			producer
+				.registry()
+				.tier(Tier::default())
+				.session(moq_net::stats::SessionInfo::new(Path::from_static("x")).with_root(Path::from_static(root)))
+		};
+		let a = session("a");
+		let _b = session("b");
+		drive_tick().await;
+		let broadcast = origin.consume().request(".stats/node", None).await.expect("node");
+		let label = |frame: crate::BucketFrame| frame.tiers[""].labels["x"];
+		let started = label(read_bucket(&broadcast, "").await);
+		assert_eq!((started.sessions_started, started.sessions_ended), (2, 0));
+
+		drop(a);
 		for _ in 0..3 {
 			drive_tick().await;
+			let x = label(read_bucket(&broadcast, "").await);
+			assert_eq!(
+				(x.sessions_started, x.sessions_ended),
+				(2, 1),
+				"root a's row ended, not reset"
+			);
 		}
-		assert_eq!(take_events(&mut events), [], "an empty group lingers");
-		let frame = read_last_frame(&acme, "publisher.json").await;
-		assert!(frame.is_empty(), "no live counters while lingering, got {frame:?}");
-		let frame = read_session_frame_last(&sessions, "sessions.json").await;
-		assert!(frame.is_empty(), "no presence while lingering, got {frame:?}");
-
-		// Another viewer arrives within the linger: same broadcast, no announce.
-		// The path restarted, so a reader diffing frames counts 100 + 50, the
-		// same as it would across an unannounce and re-announce.
-		let second = feed(registry, Tier::default(), "acme/live", true, 1, 50).await;
-		drive_tick().await;
-		assert_eq!(
-			take_events(&mut events),
-			[],
-			"a return within the linger re-announces nothing"
-		);
-		assert_eq!(read_last_frame(&acme, "publisher.json").await["acme/live"].bytes, 50);
-
-		// The return re-armed the linger: it unannounces only once it elapses
-		// again with the group still empty.
-		drop(second);
-		for _ in 0..8 {
-			drive_tick().await;
-		}
-		assert_eq!(take_events(&mut events), [], "the return re-armed the linger");
-		for _ in 0..4 {
-			drive_tick().await;
-		}
-		let mut ended = take_events(&mut events);
-		ended.sort();
-		assert_eq!(ended, [(ACME.to_string(), false), (FEED.to_string(), false)]);
-
-		// A return after the linger is a new broadcast counted from zero.
-		let _third = feed(registry, Tier::default(), "acme/live", true, 1, 25).await;
-		drive_tick().await;
-		let mut restarted = take_events(&mut events);
-		restarted.sort();
-		assert_eq!(restarted, [(ACME.to_string(), true), (FEED.to_string(), true)]);
-		let acme = origin.consume().request_broadcast(ACME).await.expect("resolve");
-		assert_eq!(read_last_frame(&acme, "publisher.json").await["acme/live"].bytes, 25);
 	}
 
-	#[tokio::test(start_paused = true)]
-	async fn zero_linger_unannounces_once_empty() {
-		let (producer, _origin, mut events) = grouped_producer(Duration::ZERO);
-		let first = feed(producer.registry(), Tier::default(), "acme/live", true, 1, 100).await;
-		drive_tick().await;
-		assert_eq!(take_events(&mut events).len(), 2);
-
-		// The closing readout drain still carries the entry; the next is empty.
-		drop(first);
-		drive_tick().await;
-		assert_eq!(take_events(&mut events), []);
-		drive_tick().await;
-		let mut ended = take_events(&mut events);
-		ended.sort();
-		assert_eq!(ended, [(ACME.to_string(), false), (FEED.to_string(), false)]);
+	/// The announce events buffered so far in delivery order, as
+	/// `(path, active, identity)`.
+	fn take_identities(events: &mut origin::Routes) -> Vec<(String, bool, Identity)> {
+		use futures::FutureExt;
+		let mut out = Vec::new();
+		while let Some(Some((update, active))) = next_update(events).now_or_never() {
+			let identity = update.route.identity().clone();
+			out.push((update.prefix.as_str().to_string(), active, identity));
+		}
+		out
 	}
 
 	#[tokio::test(start_paused = true)]
 	async fn session_track_surfaces_by_root() {
 		let (producer, origin) = test_producer(Some("sjc"));
-		let _a = producer.registry().tier(Tier::default()).session("acme");
-		let _b = producer.registry().tier(Tier::default()).session("acme");
-		let _c = producer.registry().tier(Tier::new("region/sjc")).session("peer");
+		let _a = producer
+			.registry()
+			.tier(Tier::default())
+			.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static("acme")));
+		let _b = producer
+			.registry()
+			.tier(Tier::default())
+			.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static("acme")));
+		let _c = producer
+			.registry()
+			.tier(Tier::new(moq_net::Path::from_static("region/sjc")))
+			.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static("peer")));
 
 		drive_tick().await;
 
 		let (_, broadcast) = announced(&origin).await;
-		let frame = read_session_frame(&broadcast, "sessions.json").await;
-		let snap = frame.get("acme").expect("root entry");
+		let frame = read_bucket(&broadcast, "").await;
+		let labels = &frame.tiers[""].labels;
+		let snap = labels.get("acme").expect("label entry");
 		assert_eq!(snap.sessions_started, 2);
 		assert_eq!(snap.sessions_ended, 0);
 		assert!(
-			!frame.contains_key("peer"),
-			"regional session must not appear on the default track"
+			!labels.contains_key("peer"),
+			"regional session must not appear on the default tier"
 		);
 
-		let snap = *read_session_frame(&broadcast, "region/sjc/sessions.json")
-			.await
-			.get("peer")
-			.expect("regional entry");
+		let snap = frame.tiers["region/sjc"].labels.get("peer").expect("regional entry");
 		assert_eq!(snap.sessions_started, 1);
+	}
+
+	/// A label held only by requests has no live session, but it stays in every
+	/// frame until its last request ends: dropping out would read as a reset, and
+	/// the next admission would then count the earlier ones twice.
+	#[tokio::test(start_paused = true)]
+	async fn request_root_stays_in_the_frame_while_held() {
+		let (producer, origin) = test_producer(Some("sjc"));
+		let first = producer
+			.registry()
+			.tier(Tier::default())
+			.request(moq_net::stats::SessionInfo::new(moq_net::Path::from_static("acme")));
+		drive_tick().await;
+		let (_, broadcast) = announced(&origin).await;
+		let handle = broadcast
+			.track(&crate::listed_bucket_track(&broadcast, &moq_net::Path::from_static("")).await)
+			.expect("track");
+		let mut track = moq_json::snapshot::Consumer::<crate::BucketFrame>::new(handle.clone(), Default::default());
+		handle.info().await.expect("subscribe");
+		let drain = |track: &mut moq_json::snapshot::Consumer<crate::BucketFrame>| {
+			use futures::FutureExt;
+			let mut frames = Vec::new();
+			while let Some(frame) = track.next().now_or_never() {
+				let frame = frame.expect("read").expect("frame").value;
+				let labels = frame.tiers.get("").map(|bucket| &bucket.labels);
+				frames.push(
+					labels
+						.and_then(|labels| labels.get("acme"))
+						.map(|presence| presence.requests),
+				);
+			}
+			frames
+		};
+		assert_eq!(drain(&mut track).last(), Some(&Some(1)));
+
+		drive_tick().await;
+		drive_tick().await;
+		assert!(!drain(&mut track).contains(&None), "an idle request stays");
+
+		let second = producer
+			.registry()
+			.tier(Tier::default())
+			.request(moq_net::stats::SessionInfo::new(moq_net::Path::from_static("acme")));
+		drive_tick().await;
+		assert_eq!(drain(&mut track), [Some(2)]);
+
+		drop(first);
+		drop(second);
+		drive_tick().await;
+		drive_tick().await;
+		assert_eq!(drain(&mut track), [None], "gone once the last request ends");
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn totals_split_sessions_by_tier() {
+		let (producer, origin) = test_producer(Some("sjc"));
+		let _a = producer
+			.registry()
+			.tier(Tier::default())
+			.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static("acme")));
+		let b = producer
+			.registry()
+			.tier(Tier::default())
+			.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static("beta")));
+		let _c = producer
+			.registry()
+			.tier(Tier::new(moq_net::Path::from_static("region/sjc")))
+			.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static("peer")));
+
+		drive_tick().await;
+		let (_, broadcast) = announced(&origin).await;
+		let totals = read_totals(&broadcast).await;
+		assert_eq!(totals[""].sessions.sessions_started, 2, "both default-tier labels");
+		assert_eq!(totals["region/sjc"].sessions.sessions_started, 1);
+		assert_eq!(totals["region/sjc"].publisher, Traffic::default());
+
+		// A label whose last session leaves is pruned from the registry, but the
+		// totals keep it.
+		drop(b);
+		drive_tick().await;
+		drive_tick().await;
+		let totals = read_totals(&broadcast).await;
+		assert_eq!(totals[""].sessions.sessions_started, 2);
+		assert_eq!(totals[""].sessions.active(), 1);
+	}
+
+	/// Subscribe to `label`'s presence track on `broadcast`, driving a tick so
+	/// the producer adopts the request.
+	async fn hold_presence(broadcast: &moq_net::broadcast::Consumer, label: &str) -> Reader<PresenceFrame> {
+		let reader = Reader::new(
+			broadcast
+				.track(&presence_track(moq_net::Path::new(label).unwrap()))
+				.expect("track"),
+		);
+		drive_tick().await;
+		reader
+	}
+
+	/// A held presence track is cumulative from when it was first held: it
+	/// starts at the label's current counters, keeps a session that ended and
+	/// was pruned, and continues across the label's return.
+	#[tokio::test(start_paused = true)]
+	async fn presence_track_is_cumulative_while_held() {
+		let (producer, origin) = test_producer(Some("sjc"));
+		let registry = producer.registry();
+		let first =
+			registry
+				.tier(Tier::default())
+				.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static(
+					"acme/live",
+				)));
+		let _other =
+			registry
+				.tier(Tier::new(moq_net::Path::from_static("rtmp")))
+				.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static(
+					"acme/live",
+				)));
+		let _unrelated = registry
+			.tier(Tier::default())
+			.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static("beta")));
+		drive_tick().await;
+		let (_, broadcast) = announced(&origin).await;
+
+		let mut track = hold_presence(&broadcast, "acme/live").await;
+		let frame = try_presence(&mut track).expect("answered at once");
+		assert_eq!(frame[""].active(), 1);
+		assert_eq!(frame["rtmp"].active(), 1, "every tier the label records on");
+		assert_eq!(frame.len(), 2, "only this label");
+
+		// The label's default-tier session leaves and its counters are pruned.
+		drop(first);
+		for _ in 0..3 {
+			drive_tick().await;
+		}
+		let mut last = None;
+		while let Some(frame) = try_presence(&mut track) {
+			last = Some(frame);
+		}
+		let frame = last.expect("the closing readout");
+		assert_eq!(frame[""].sessions_started, 1, "kept after the prune");
+		assert_eq!(frame[""].active(), 0);
+
+		// A new session under the label continues the count.
+		let _again =
+			registry
+				.tier(Tier::default())
+				.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static(
+					"acme/live",
+				)));
+		drive_tick().await;
+		let mut last = None;
+		while let Some(frame) = try_presence(&mut track) {
+			last = Some(frame);
+		}
+		let frame = last.expect("the return");
+		assert_eq!(frame[""].sessions_started, 2);
+		assert_eq!(frame[""].active(), 1);
+	}
+
+	/// A label with no sessions is held open at zero, and reclaimed once its
+	/// last consumer leaves.
+	#[tokio::test(start_paused = true)]
+	async fn presence_track_for_an_idle_root_is_held_then_reclaimed() {
+		let registry = Registry::new(moq_net::stats::Config::new());
+		let origin = produce_origin();
+		let mut drain = Drain::new(Task {
+			registry: registry.clone(),
+			origin: origin.clone(),
+			prefix: Path::from_static(".stats"),
+			node: None,
+			depth: 0,
+			linger: DEFAULT_LINGER,
+			interval: Duration::from_secs(1),
+			roots: false,
+		})
+		.expect("drain");
+		let mut tick = || {
+			drain.collect();
+			drain.publish(kio::clock::now());
+			drain.node.presence.len()
+		};
+		let broadcast = origin.consume().request(".stats/node", None).await.expect("resolve");
+
+		// Let the request reach the stats broadcast's queue before the drain.
+		let handle = broadcast
+			.track(&presence_track(moq_net::Path::from_static("")))
+			.expect("track");
+		let mut track = Reader::new(handle.clone());
+		for _ in 0..8 {
+			tokio::task::yield_now().await;
+		}
+		assert_eq!(tick(), 1, "held");
+		handle.info().await.expect("held");
+		assert_eq!(try_presence(&mut track), Some(PresenceFrame::new()), "held at zero");
+
+		// The label records while held: the same subscription carries it.
+		let _session = registry
+			.tier(Tier::default())
+			.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static("")));
+		tokio::time::advance(Duration::from_secs(1)).await;
+		tick();
+		assert_eq!(try_presence(&mut track).expect("recorded")[""].active(), 1);
+
+		// The consumer leaves: once the origin releases its copy (the track
+		// linger), the next drain reclaims the hold.
+		drop(track);
+		for _ in 0..4 {
+			tokio::task::yield_now().await;
+		}
+		tokio::time::advance(Duration::from_secs(31)).await;
+		for _ in 0..4 {
+			tokio::task::yield_now().await;
+		}
+		assert_eq!(tick(), 0, "reclaimed");
+
+		// A hold of the name adopted in the drain that released it, as when a reader joins just
+		// as the drain drops the track, shares that drain's timestamp: it opens no group there,
+		// rather than reuse the released hold's identity.
+		let label = moq_net::Path::from_static("");
+		let last = drain.node.retired[&presence_track(label.clone())];
+		let mut stamp = drain.stamp(kio::clock::now());
+		stamp.timestamp = Timestamp::from_millis(last).unwrap();
+		drain.node.adopt_presence(&drain.report, label.clone(), None, stamp);
+		let held = &drain.node.presence[&label].output.snapshot;
+		assert_eq!((held.largest, held.opened), (Some(last), None), "no group yet");
+
+		// The next drain opens its group, and drops rather than skips the keys below it, where a
+		// relay may still serve the released hold's groups.
+		let history = track::Subscription::default()
+			.with_ranges([track::Range::from(track::Start::Time(0)).with_order(track::Order::Ascending)]);
+		let mut reader = broadcast
+			.track(&presence_track(label.clone()))
+			.expect("track")
+			.subscribe(history)
+			.await
+			.expect("subscribe")
+			.ordered();
+		tokio::time::advance(Duration::from_secs(1)).await;
+		drain.collect();
+		drain.publish(kio::clock::now());
+		let first = drain.node.presence[&label].output.snapshot.largest.expect("a group");
+		assert!(first > last);
+		let mut items = Vec::new();
+		for _ in 0..2 {
+			let item = kio::clock::timeout(Duration::from_secs(10), reader.next_item()).await;
+			items.push(match item.expect("an item").unwrap().unwrap() {
+				track::Item::Group(group) => format!("group {}", group.start),
+				track::Item::Gap { range, error, .. } => format!("gap {}..{} {error}", range.start, range.end),
+				_ => "another item".to_string(),
+			});
+		}
+		assert_eq!(items, [format!("gap 0..{first} not found"), format!("group {first}")]);
+	}
+
+	/// Every label is held, whichever bucket it falls in.
+	#[tokio::test(start_paused = true)]
+	async fn presence_requests_hold_any_label() {
+		let (producer, origin) = bucketed_producer(DEFAULT_LINGER);
+		let _f = feed(producer.registry(), Tier::default(), "acme/live", true, 1, 42).await;
+		drive_tick().await;
+		let (_, acme) = announced(&origin).await;
+
+		let pending: Vec<_> = ["beta", "acme/0", "acme/1"]
+			.into_iter()
+			.map(|label| {
+				acme.track(&presence_track(moq_net::Path::new(label).unwrap()))
+					.expect("track")
+					.subscribe(None)
+			})
+			.collect();
+		drive_tick().await;
+		let mut held = Vec::new();
+		for subscribing in pending {
+			held.push(subscribing.await.expect("held"));
+		}
+	}
+
+	/// Subscribe to `path`'s prefix track on `broadcast`, driving a tick so the
+	/// producer adopts the request.
+	async fn hold_prefix(broadcast: &moq_net::broadcast::Consumer, path: &str) -> Reader<PrefixFrame> {
+		let reader = Reader::new(
+			broadcast
+				.track(&prefix_track(moq_net::Path::new(path).unwrap()))
+				.expect("track"),
+		);
+		drive_tick().await;
+		reader
+	}
+
+	/// The latest buffered prefix frame, `None` when nothing is buffered.
+	fn last_prefix(track: &mut Reader<PrefixFrame>) -> Option<PrefixFrame> {
+		track.try_last()
+	}
+
+	#[test]
+	fn ancestors_walk_from_the_root() {
+		let walk = |path| ancestors(path).collect::<Vec<_>>();
+		assert_eq!(walk(""), [("", None)]);
+		assert_eq!(walk("a"), [("", Some("a")), ("a", None)]);
+		assert_eq!(
+			walk("a/bc/d"),
+			[
+				("", Some("a")),
+				("a", Some("bc")),
+				("a/bc", Some("d")),
+				("a/bc/d", None)
+			]
+		);
+		// An escaped `/` is content of its segment, never a level of its own.
+		assert_eq!(
+			walk(r"a\/b/c\\"),
+			[("", Some(r"a\/b")), (r"a\/b", Some(r"c\\")), (r"a\/b/c\\", None)]
+		);
+	}
+
+	/// A held prefix carries its rollup, the broadcast at exactly the prefix,
+	/// and one level of children, each summing everything beneath it.
+	#[tokio::test(start_paused = true)]
+	async fn prefix_track_rolls_up_self_and_children() {
+		let (producer, origin) = bucketed_producer(DEFAULT_LINGER);
+		let registry = producer.registry();
+		let _own = feed(registry, Tier::default(), "acme", true, 1, 1).await;
+		let _live = feed(registry, Tier::default(), "acme/live", true, 1, 10).await;
+		let _cam = feed(registry, Tier::default(), "acme/live/cam", true, 1, 100).await;
+		let _rtmp = feed(
+			registry,
+			Tier::new(moq_net::Path::from_static("rtmp")),
+			"acme/vod",
+			true,
+			1,
+			1000,
+		)
+		.await;
+		let _other = feed(registry, Tier::default(), "beta/live", true, 1, 5).await;
+		drive_tick().await;
+		let (_, acme) = announced(&origin).await;
+
+		let mut track = hold_prefix(&acme, "acme").await;
+		let frame = last_prefix(&mut track).expect("answered at once");
+		let default = &frame[""];
+		assert_eq!(default.publisher.bytes, 111);
+		assert_eq!(default.own.publisher.bytes, 1);
+		assert_eq!(default.children.len(), 1);
+		assert_eq!(
+			default.children["live"].publisher.bytes, 110,
+			"a child rolls up its subtree"
+		);
+		assert_eq!(frame["rtmp"].publisher.bytes, 1000, "every tier the prefix records on");
+		assert_eq!(frame["rtmp"].children["vod"].publisher.bytes, 1000);
+		assert_eq!(frame.len(), 2);
+
+		let mut track = hold_prefix(&acme, "acme/live/cam").await;
+		let frame = last_prefix(&mut track).expect("answered at once");
+		assert_eq!(frame[""].own.publisher.bytes, 100);
+		assert!(frame[""].children.is_empty());
+
+		// Any bucket's prefix is held, but one deeper than any path is refused.
+		let mut track = hold_prefix(&acme, "beta").await;
+		let frame = last_prefix(&mut track).expect("answered at once");
+		assert_eq!(frame[""].publisher.bytes, 5);
+		let deep = ["acme"; Path::MAX_PARTS + 1].join("/");
+		let subscribing = acme
+			// No `Path` holds it, so the name is spelled as `prefix_track` would.
+			.track(&format!("{deep}/{}", prefix_track(Path::empty())))
+			.expect("track")
+			.subscribe(None);
+		drive_tick().await;
+		assert!(matches!(
+			subscribing.await,
+			Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))
+		));
+	}
+
+	/// Counters follow presence: a prefix held while 300 subscriptions are
+	/// live counts all 300 as active, and every one leaving reads as ended.
+	/// The child leaves the map after its closing readout; its tail stays in
+	/// the rollup.
+	#[tokio::test(start_paused = true)]
+	async fn prefix_held_mid_stream_counts_active_exactly() {
+		let (producer, origin) = test_producer(Some("sjc"));
+		let registry = producer.registry();
+		let data = produce_origin();
+		let source = data
+			.clone()
+			.with_stats(registry.tier(Tier::default()).session(moq_net::stats::SessionInfo::new(
+				moq_net::Path::from_static("publisher"),
+			)))
+			.route("acme/live", moq_net::origin::RouteOptions::default())
+			.expect("publish");
+		let video = source.broadcast().create_track("video", timed()).expect("create_track");
+		let egress = data.consume().with_stats(
+			registry
+				.tier(Tier::default())
+				.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static("viewer"))),
+		);
+		let broadcast = egress.request("acme/live", None).await.expect("resolve");
+		let mut subs = Vec::new();
+		for _ in 0..300 {
+			let track = broadcast.track("video").expect("track");
+			subs.push(track.subscribe(None).await.expect("subscribe"));
+		}
+		{
+			let group = video
+				.append_group(moq_net::frame::Frame::new(Timestamp::ZERO, vec![0u8; 10]))
+				.expect("group");
+			group.finish().expect("close");
+		}
+		drive_tick().await;
+		let (_, stats) = announced(&origin).await;
+
+		let mut track = hold_prefix(&stats, "acme").await;
+		let frame = last_prefix(&mut track).expect("answered at once");
+		assert_eq!(frame[""].publisher.active_subscriptions(), 300);
+		assert_eq!(frame[""].children["live"].publisher.active_subscriptions(), 300);
+
+		drop(subs);
+		drive_tick().await;
+		let frame = last_prefix(&mut track).expect("the leave");
+		assert_eq!(frame[""].publisher.subscriptions_started, 300);
+		assert_eq!(frame[""].publisher.active_subscriptions(), 0);
+
+		// The broadcast ends: once its counters are dropped the child leaves the
+		// map, and the rollup keeps everything.
+		let before = frame[""].publisher;
+		drop((video, source, broadcast));
+		for _ in 0..3 {
+			drive_tick().await;
+		}
+		let frame = last_prefix(&mut track).expect("the child leaves");
+		assert!(frame[""].children.is_empty(), "{frame:?}");
+		assert_eq!(frame[""].publisher.subscriptions_started, before.subscriptions_started);
+		assert_eq!(frame[""].publisher.bytes, before.bytes);
+		assert_eq!(frame[""].publisher.active_subscriptions(), 0);
+	}
+
+	/// A nested broadcast ending leaves the parent's own counters flat, while
+	/// its rollup keeps the nested broadcast's tail.
+	#[tokio::test(start_paused = true)]
+	async fn nested_broadcast_ending_keeps_the_parent_self_flat() {
+		let (producer, origin) = test_producer(Some("sjc"));
+		let registry = producer.registry();
+		let _parent = feed(registry, Tier::default(), "acme/live", true, 1, 10).await;
+		let nested = feed(registry, Tier::default(), "acme/live/cam", true, 1, 100).await;
+		drive_tick().await;
+		let (_, stats) = announced(&origin).await;
+
+		let mut track = hold_prefix(&stats, "acme/live").await;
+		let frame = last_prefix(&mut track).expect("answered at once");
+		let own = frame[""].own;
+		assert_eq!(own.publisher.bytes, 10);
+		assert_eq!(frame[""].publisher.bytes, 110);
+
+		drop(nested);
+		for _ in 0..3 {
+			drive_tick().await;
+		}
+		let frame = last_prefix(&mut track).expect("the nested broadcast ended");
+		assert!(frame[""].children.is_empty(), "{frame:?}");
+		assert_eq!(frame[""].own, own, "the parent's own counters stay flat");
+		assert_eq!(frame[""].publisher.bytes, 110, "the rollup keeps the nested tail");
+		assert_eq!(frame[""].publisher.active_subscriptions(), 1, "the parent's viewer");
+	}
+
+	/// A prefix with no members is held open at zero, carries its first
+	/// member on the same subscription, and is reclaimed once its last
+	/// consumer leaves.
+	#[tokio::test(start_paused = true)]
+	async fn prefix_track_for_an_idle_prefix_is_held_then_reclaimed() {
+		let registry = Registry::new(moq_net::stats::Config::new());
+		let origin = produce_origin();
+		let mut drain = Drain::new(Task {
+			registry: registry.clone(),
+			origin: origin.clone(),
+			prefix: Path::from_static(".stats"),
+			node: None,
+			depth: 0,
+			linger: DEFAULT_LINGER,
+			interval: Duration::from_secs(1),
+			roots: false,
+		})
+		.expect("drain");
+		let mut tick = || {
+			drain.collect();
+			drain.publish(kio::clock::now());
+			drain.node.prefixes.len()
+		};
+		let broadcast = origin.consume().request(".stats/node", None).await.expect("resolve");
+
+		let handle = broadcast
+			.track(&prefix_track(moq_net::Path::from_static("acme")))
+			.expect("track");
+		let mut track = Reader::new(handle.clone());
+		for _ in 0..8 {
+			tokio::task::yield_now().await;
+		}
+		assert_eq!(tick(), 1, "held");
+		handle.info().await.expect("held");
+		assert_eq!(last_prefix(&mut track), Some(PrefixFrame::new()), "held at zero");
+
+		let _feed = feed(&registry, Tier::default(), "acme/live", true, 1, 7).await;
+		tokio::time::advance(Duration::from_secs(1)).await;
+		tick();
+		let frame = last_prefix(&mut track).expect("recorded");
+		assert_eq!(frame[""].children["live"].publisher.bytes, 7);
+
+		drop(track);
+		for _ in 0..4 {
+			tokio::task::yield_now().await;
+		}
+		tokio::time::advance(Duration::from_secs(31)).await;
+		for _ in 0..4 {
+			tokio::task::yield_now().await;
+		}
+		assert_eq!(tick(), 0, "reclaimed");
 	}
 
 	#[tokio::test(start_paused = true)]
 	async fn unused_slots_dont_surface() {
-		// A broadcast that only sees default-tier publisher traffic must NOT
-		// surface on its sibling default-tier subscriber track, and a tier
-		// with no traffic gets no tracks at all.
+		// A broadcast that only sees default-tier egress carries zero ingress,
+		// and a tier with no traffic is absent from the bucket frame.
 		let (producer, origin) = test_producer(Some("sjc"));
 		// Only the egress (publisher) side is tagged, so `foo/bar` gets publisher
 		// traffic and no subscriber traffic.
@@ -1688,154 +3416,50 @@ mod tests {
 		drive_tick().await;
 
 		let (_, broadcast) = announced(&origin).await;
-
-		// Default-tier publisher slot SHOULD include foo/bar.
-		assert!(
-			read_last_frame(&broadcast, "publisher.json")
-				.await
-				.contains_key("foo/bar"),
-			"publisher.json must include the active foo/bar entry"
+		let frame = read_bucket(&broadcast, "").await;
+		let usage = frame.tiers[""].paths.get("foo/bar").expect("the active foo/bar entry");
+		assert_eq!(usage.publisher.bytes, 8);
+		assert_eq!(usage.subscriber, Traffic::default(), "no ingress moved");
+		assert!(!frame.tiers.contains_key("region/sjc"), "an idle tier never surfaces");
+		let totals = broadcast.track("totals.json").unwrap().info().await.unwrap();
+		assert_eq!(
+			totals.compression,
+			moq_net::track::Compression::Deflate,
+			"the totals are compressed"
 		);
-
-		// The default-tier subscriber slot had zero activity; its first frame
-		// must be `{}`, not `{"foo/bar": {all zeros}}`.
-		let frame = read_frame(&broadcast, "subscriber.json").await;
-		assert!(frame.is_empty(), "subscriber.json must be empty, got {frame:?}");
-
-		// The compressed siblings of the default tracks always exist.
-		for name in ["publisher.json.z", "subscriber.json.z", "sessions.json.z"] {
-			assert!(broadcast.track(name).is_ok(), "{name} must exist");
-		}
-
-		// The regional tier never saw traffic, so no drain created its tracks;
-		// a subscribe is held open and served zeros instead of being rejected
-		// (see `serve_requests`), and its slot still never surfaces in the
-		// frames above.
-		let subscribing = broadcast
-			.track("region/sjc/publisher.json")
-			.expect("logical track")
-			.subscribe(None);
-		drive_tick().await;
-		let mut sub = subscribing.await.expect("an idle tier's track is held open").ordered();
-		let frame = next_frame(&mut sub).await;
-		let parsed: BTreeMap<String, Traffic> = serde_json::from_slice(&frame.payload).expect("json");
-		assert!(parsed.is_empty(), "an idle tier serves zeros, got {parsed:?}");
 	}
 
 	#[test]
 	fn advertised_path_with_and_without_node() {
-		let prefix = Path::new(".stats");
-		let empty = Path::empty();
+		let prefix = Path::from_static(".stats");
 		assert_eq!(
-			advertised_path(&prefix, &empty, Some("sjc")).as_str(),
+			advertised_path(&prefix, Some(&Path::from_static("sjc")))
+				.unwrap()
+				.as_str(),
 			".stats/node/sjc"
 		);
 		assert_eq!(
-			advertised_path(&prefix, &empty, Some("sjc/1")).as_str(),
+			advertised_path(&prefix, Some(&Path::from_static("sjc/1")))
+				.unwrap()
+				.as_str(),
 			".stats/node/sjc/1"
 		);
-		assert_eq!(advertised_path(&prefix, &empty, None).as_str(), ".stats/node");
+		assert_eq!(advertised_path(&prefix, None).unwrap().as_str(), ".stats/node");
 		assert_eq!(
-			advertised_path(&prefix, &Path::new("acme"), Some("sjc")).as_str(),
-			".stats/acme/node/sjc"
-		);
-
-		let prefix = Path::new("metrics");
-		assert_eq!(
-			advertised_path(&prefix, &Path::new("demo/room"), Some("lon")).as_str(),
-			"metrics/demo/room/node/lon"
+			advertised_path(&Path::from_static("metrics"), Some(&Path::from_static("lon")))
+				.unwrap()
+				.as_str(),
+			"metrics/node/lon"
 		);
 	}
 
 	#[test]
-	fn group_key_uses_leading_segments() {
-		assert_eq!(group_key("acme/room/cam", 0), "");
-		assert_eq!(group_key("acme/room/cam", 1), "acme");
-		assert_eq!(group_key("acme/room/cam", 2), "acme/room");
-		assert_eq!(group_key("acme/room", 3), "acme/room");
-	}
-
-	#[test]
-	fn requested_track_shape_classifies() {
-		let shape = requested_track_shape("rtmp/publisher.json").expect("valid");
-		assert_eq!(shape.plain, "rtmp/publisher.json");
-		assert!(!shape.compressed);
-		assert!(!shape.sessions);
-
-		let shape = requested_track_shape("region/sjc/subscriber.json.z").expect("valid");
-		assert_eq!(shape.plain, "region/sjc/subscriber.json");
-		assert!(shape.compressed);
-		assert!(!shape.sessions);
-
-		let shape = requested_track_shape("sessions.json").expect("default tier");
-		assert_eq!(shape.plain, "sessions.json");
-		assert!(shape.sessions);
-
-		assert!(requested_track_shape("bogus.json").is_none());
-		assert!(requested_track_shape("xpublisher.json").is_none());
-		assert!(requested_track_shape("/publisher.json").is_none());
-		assert!(requested_track_shape("rtmp//publisher.json").is_none());
-		assert!(requested_track_shape("rtmp/publisher.json.z.z").is_none());
-	}
-
-	/// A subscribe for a tier that has never recorded resolves with a zero
-	/// frame instead of being rejected, and the tier's real data later rides
-	/// the SAME subscription (the retry storm this held open replaces).
-	#[tokio::test(start_paused = true)]
-	async fn idle_tier_track_resolves_with_zeros() {
-		let (producer, origin) = test_producer(Some("sjc"));
-		// Some default-tier traffic so the group broadcast exists at all.
-		let _f = feed(producer.registry(), Tier::default(), "foo/bar", true, 1, 42).await;
-		drive_tick().await;
-		let (_, broadcast) = announced(&origin).await;
-
-		// Nothing has recorded on the rtmp tier: the track does not exist yet.
-		let subscribing = broadcast.track("rtmp/publisher.json").expect("track").subscribe(None);
-		drive_tick().await;
-		let mut sub = subscribing.await.expect("held open, not rejected").ordered();
-		let frame = next_frame(&mut sub).await;
-		let parsed: BTreeMap<String, Traffic> = serde_json::from_slice(&frame.payload).expect("json");
-		assert!(parsed.is_empty(), "an idle tier serves zeros");
-
-		// The tier records: the same subscription carries the data.
-		let _rtmp = feed(producer.registry(), Tier::new("rtmp"), "foo/live", true, 1, 7).await;
-		drive_tick().await;
-		let frame = next_frame(&mut sub).await;
-		let parsed: BTreeMap<String, Traffic> = serde_json::from_slice(&frame.payload).expect("json");
-		assert_eq!(parsed.get("foo/live").expect("entry").bytes, 7);
-	}
-
-	/// The compressed flavor is adoptable too, and adopting either flavor
-	/// creates its sibling, so the pair stays in lockstep.
-	#[tokio::test(start_paused = true)]
-	async fn compressed_tier_request_creates_the_pair() {
-		let (producer, origin) = test_producer(Some("sjc"));
-		let _f = feed(producer.registry(), Tier::default(), "foo/bar", true, 1, 42).await;
-		drive_tick().await;
-		let (_, broadcast) = announced(&origin).await;
-
-		let subscribing = broadcast.track("srt/subscriber.json.z").expect("track").subscribe(None);
-		drive_tick().await;
-		subscribing.await.expect("compressed flavor held open");
-
-		// The plain sibling was created alongside, so it resolves immediately.
-		subscribe(&broadcast, "srt/subscriber.json").await;
-	}
-
-	/// A sessions-shaped request is held open with zeros like the traffic ones.
-	#[tokio::test(start_paused = true)]
-	async fn idle_tier_sessions_track_resolves_with_zeros() {
-		let (producer, origin) = test_producer(Some("sjc"));
-		let _f = feed(producer.registry(), Tier::default(), "foo/bar", true, 1, 42).await;
-		drive_tick().await;
-		let (_, broadcast) = announced(&origin).await;
-
-		let subscribing = broadcast.track("webrtc/sessions.json").expect("track").subscribe(None);
-		drive_tick().await;
-		let mut sub = subscribing.await.expect("held open, not rejected").ordered();
-		let frame = next_frame(&mut sub).await;
-		let parsed: BTreeMap<String, Presence> = serde_json::from_slice(&frame.payload).expect("json");
-		assert!(parsed.is_empty());
+	fn bucket_key_uses_leading_segments() {
+		let key = |path, depth| bucket_key(&Path::from_static(path), depth);
+		assert_eq!(key("acme/room/cam", 0), Path::empty());
+		assert_eq!(key("acme/room/cam", 1), Path::from_static("acme"));
+		assert_eq!(key("acme/room/cam", 2), Path::from_static("acme/room"));
+		assert_eq!(key("acme/room", 3), Path::from_static("acme/room"));
 	}
 
 	/// A name no tier could produce is still rejected.
@@ -1851,126 +3475,10 @@ mod tests {
 		assert!(subscribing.await.is_err(), "a non-stats name is rejected");
 	}
 
-	/// A request queued just before its tier's first traffic must not be
-	/// stranded: the tick's own `create_track` fulfills the queued request, so
-	/// the subscriber and the traffic-created pair are one track and the first
-	/// real frame reaches the waiting subscription.
-	#[tokio::test(start_paused = true)]
-	async fn request_racing_first_traffic_is_fulfilled() {
-		let (producer, origin) = test_producer(Some("sjc"));
-		let _f = feed(producer.registry(), Tier::default(), "foo/bar", true, 1, 42).await;
-		drive_tick().await;
-		let (_, broadcast) = announced(&origin).await;
-
-		// Queue the request and drive it far enough to reach the stats
-		// broadcast's request queue (the serve chain runs on yields)...
-		let subscribing = broadcast.track("rtmp/publisher.json").expect("track").subscribe(None);
-		assert!(subscribing.poll_ok(&moq_net::kio::Waiter::noop()).is_pending());
-		for _ in 0..8 {
-			tokio::task::yield_now().await;
-		}
-
-		// ...then the tier records its first traffic before the next tick.
-		let _rtmp = feed(producer.registry(), Tier::new("rtmp"), "foo/live", true, 1, 7).await;
-		drive_tick().await;
-
-		// The queued subscription resolves and carries the tier's first data.
-		let mut sub = subscribing
-			.await
-			.expect("fulfilled by the tick's own creation")
-			.ordered();
-		let frame = next_frame(&mut sub).await;
-		let parsed: BTreeMap<String, Traffic> = serde_json::from_slice(&frame.payload).expect("json");
-		assert_eq!(parsed.get("foo/live").expect("entry").bytes, 7);
-	}
-
-	/// The requested-pair quota binds only while its subscriptions are held,
-	/// and never terminally rejects a valid collector: an over-quota request
-	/// parks until the quota frees (here, a prober disconnecting), then the
-	/// SAME subscription resolves.
-	#[tokio::test(start_paused = true)]
-	async fn requested_quota_recovers_after_disconnect() {
-		let (producer, origin) = test_producer(Some("sjc"));
-		let _f = feed(producer.registry(), Tier::default(), "foo/bar", true, 1, 42).await;
-		drive_tick().await;
-		let (_, broadcast) = announced(&origin).await;
-
-		// Fill the whole quota and HOLD it.
-		let mut held = Vec::new();
-		for i in 0..MAX_REQUESTED_TRACKS {
-			let name = format!("junk{i}/publisher.json");
-			let subscribing = broadcast.track(&name).expect("track").subscribe(None);
-			drive_tick().await;
-			held.push(subscribing.await.expect("within the cap"));
-		}
-
-		// While held, the next request parks: pending, not rejected.
-		let subscribing = broadcast.track("real/publisher.json").expect("track").subscribe(None);
-		assert!(subscribing.poll_ok(&moq_net::kio::Waiter::noop()).is_pending());
-		drive_tick().await;
-		assert!(
-			subscribing.poll_ok(&moq_net::kio::Waiter::noop()).is_pending(),
-			"an over-quota request parks instead of being rejected"
-		);
-
-		// Disconnecting frees the quota: once the origin releases its idle
-		// copies (the track linger) the next drains reclaim the junk pairs and
-		// adopt the parked request, resolving the SAME subscription. Yield
-		// first so the serve tasks observe the demand edge and ARM the linger,
-		// then advance past it, then let a few drains observe the releases.
-		drop(held);
-		for _ in 0..4 {
-			tokio::task::yield_now().await;
-		}
-		tokio::time::advance(Duration::from_secs(31)).await;
-		for _ in 0..3 {
-			drive_tick().await;
-		}
-		subscribing
-			.await
-			.expect("the parked request is adopted once the quota frees");
-	}
-
-	/// A parked request whose tier records while parked is adopted by the
-	/// flush itself (quota-exempt, it is traffic-backed now), so the waiting
-	/// subscription resolves with the tier's first data instead of being
-	/// stranded on a name that meanwhile exists.
-	#[tokio::test(start_paused = true)]
-	async fn parked_request_is_adopted_by_first_traffic() {
-		let (producer, origin) = test_producer(Some("sjc"));
-		let _f = feed(producer.registry(), Tier::default(), "foo/bar", true, 1, 42).await;
-		drive_tick().await;
-		let (_, broadcast) = announced(&origin).await;
-
-		// Fill the whole quota and HOLD it, so the next request parks.
-		let mut held = Vec::new();
-		for i in 0..MAX_REQUESTED_TRACKS {
-			let name = format!("junk{i}/publisher.json");
-			let subscribing = broadcast.track(&name).expect("track").subscribe(None);
-			drive_tick().await;
-			held.push(subscribing.await.expect("within the cap"));
-		}
-		let subscribing = broadcast.track("rt/publisher.json").expect("track").subscribe(None);
-		assert!(subscribing.poll_ok(&moq_net::kio::Waiter::noop()).is_pending());
-		drive_tick().await;
-		assert!(
-			subscribing.poll_ok(&moq_net::kio::Waiter::noop()).is_pending(),
-			"parked"
-		);
-
-		// The tier records while the request is parked: the flush adopts it.
-		let _rt = feed(producer.registry(), Tier::new("rt"), "foo/live", true, 1, 9).await;
-		drive_tick().await;
-		let mut sub = subscribing.await.expect("adopted by the flush").ordered();
-		let frame = next_frame(&mut sub).await;
-		let parsed: BTreeMap<String, Traffic> = serde_json::from_slice(&frame.payload).expect("json");
-		assert_eq!(parsed.get("foo/live").expect("entry").bytes, 9);
-	}
-
 	#[test]
 	fn frame_serializes_like_a_btreemap() {
 		// The producer's reused frame must stay byte-identical to the
-		// `TrafficFrame` consumers parse, including key order.
+		// `BTreeMap` consumers parse, including key order.
 		let traffic = |bytes| {
 			let mut traffic = Traffic::default();
 			traffic.bytes = bytes;
@@ -1979,12 +3487,54 @@ mod tests {
 		let mut frame = Frame::default();
 		let mut map = BTreeMap::new();
 		for (path, bytes) in [("room/b", 2), ("room/a", 1), ("other", 3), ("room/a/cam", 4)] {
-			frame.entries.push((PathOwned::from(path), traffic(bytes)));
+			frame.entries.push((Path::try_from(path).unwrap(), traffic(bytes)));
 			map.insert(path.to_string(), traffic(bytes));
 		}
 		frame.entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 		assert_eq!(serde_json::to_vec(&frame).unwrap(), serde_json::to_vec(&map).unwrap());
 		assert_eq!(serde_json::to_vec(&Frame::<Traffic>::default()).unwrap(), b"{}");
+	}
+
+	#[test]
+	fn bucket_body_serializes_like_a_bucket_frame() {
+		let mut usage = Usage::default();
+		usage.subscriber.bytes = 5;
+		let mut presence = Presence::default();
+		presence.sessions_started = 2;
+		let mut tier = BucketTier::default();
+		tier.folded.publisher.bytes = 99;
+		tier.totals.publisher.bytes = 7;
+		tier.totals.sessions.sessions_started = 2;
+		usage.announced.subscriber = Some(1_735_689_600_000);
+		let side = PathUsage {
+			publisher: None,
+			subscriber: Some(usage.subscriber),
+			announced: usage.announced,
+		};
+		tier.paths.entries.push((Path::from_static("acme/live"), side));
+		tier.labels.entries.push((Path::from_static("acme"), presence));
+		let body = BucketBody {
+			epoch: Epoch::mint(),
+			tiers: Frame {
+				entries: vec![(Path::from_static(""), tier)],
+			},
+		};
+
+		let mut bucket = crate::Bucket::default();
+		bucket.publisher.bytes = 7;
+		bucket.sessions.sessions_started = 2;
+		bucket.paths.insert("acme/live".into(), usage);
+		bucket.labels.insert("acme".into(), presence);
+		let json: serde_json::Value = serde_json::to_value(&body).unwrap();
+		let frame: crate::BucketFrame = serde_json::from_value(json.clone()).unwrap();
+		assert_eq!(frame.epoch, body.epoch);
+		assert_eq!(frame.tiers, BTreeMap::from([(String::new(), bucket)]));
+		let tier = &json["tiers"][""];
+		assert!(tier.get("folded").is_none(), "folded totals are left out");
+		assert!(
+			tier["paths"]["acme/live"].get("publisher").is_none(),
+			"a side that never moved is left out"
+		);
 	}
 
 	/// Counts this thread's allocations, so the test below measures only its
@@ -2027,15 +3577,16 @@ mod tests {
 	async fn steady_drain_collects_without_allocating() {
 		// Once every group, track, and buffer exists, draining the registry
 		// into the pending frames allocates nothing, however many broadcasts
-		// and tiers there are. Encoding the frames (moq-json) is out of scope.
-		for depth in [0, 1] {
+		// and tiers there are, or whether a prefix is held. Encoding the frames
+		// (moq-json) is out of scope.
+		for (depth, hold) in [(0, false), (1, false), (0, true), (1, true)] {
 			for (broadcasts, tiers) in [(1, 1), (16, 1), (1, 4), (16, 4)] {
 				let registry = Registry::new(moq_net::stats::Config::new());
 				let mut feeds = Vec::new();
 				for t in 0..tiers {
 					let tier = match t {
 						0 => Tier::default(),
-						t => Tier::new(format!("tier{t}")),
+						t => Tier::new(moq_net::Path::new(&format!("tier{t}")).unwrap()),
 					};
 					for b in 0..broadcasts {
 						feeds.push(feed(&registry, tier.clone(), &format!("room{b}/cam"), true, 1, 8).await);
@@ -2045,34 +3596,392 @@ mod tests {
 				let mut drain = Drain::new(Task {
 					registry,
 					origin: produce_origin(),
-					prefix: PathOwned::from(".stats"),
+					prefix: Path::from_static(".stats"),
 					node: None,
-					sequence: Arc::new(AtomicU64::new(0)),
 					depth,
 					linger: DEFAULT_LINGER,
 					interval: Duration::from_secs(1),
+					roots: false,
 				})
 				.expect("drain");
 
 				// Warm up: create the groups and tracks and grow every buffer.
 				for _ in 0..3 {
 					drain.collect();
-					drain.publish(Instant::now());
+					drain.publish(kio::clock::now());
 				}
+				// Hold a prefix with a child per tier, as a reader would.
+				let _held = hold.then(|| {
+					let tick = drain.tick;
+					let stamp = drain.stamp(kio::clock::now());
+					drain
+						.node
+						.adopt_prefix(&drain.report, Path::from_static("room0"), None, tick, stamp);
+					drain.node.prefixes["room0"]
+						.output
+						.snapshot
+						.track
+						.as_ref()
+						.unwrap()
+						.subscribe(None)
+				});
+				drain.collect();
+				drain.publish(kio::clock::now());
 
 				let before = counting::allocs();
 				drain.collect();
 				let allocs = counting::allocs() - before;
-				drain.publish(Instant::now());
+				drain.publish(kio::clock::now());
 
-				let pending: usize = drain
-					.groups
-					.values()
-					.map(|group| group.traffic_rows.len() + group.session_rows.len())
-					.sum();
-				assert!(pending > 0, "the drain carried entries");
-				assert_eq!(allocs, 0, "depth {depth}, {broadcasts} broadcasts x {tiers} tiers");
+				assert!(!drain.report.traffic.is_empty(), "the drain carried entries");
+				assert_eq!(
+					allocs, 0,
+					"depth {depth}, {broadcasts} broadcasts x {tiers} tiers, held prefix {hold}"
+				);
+				if hold {
+					assert_eq!(drain.node.prefixes.len(), 1, "still held");
+				}
 			}
 		}
+	}
+
+	/// Read `reader` until its track ends, returning how it ended and the last
+	/// frame before that.
+	async fn drain_bucket(
+		reader: &mut crate::consume::BucketConsumer,
+	) -> (crate::Result<()>, Option<crate::BucketFrame>) {
+		let mut last = None;
+		loop {
+			match reader.next().await {
+				Ok(Some(frame)) => last = Some(frame),
+				Ok(None) => return (Ok(()), last),
+				Err(err) => return (Err(err), last),
+			}
+		}
+	}
+
+	/// The next listing change to a bucket track, as `(bucket, listed)`, skipping
+	/// every other track.
+	async fn next_listed(drain: &mut Drain, now: Instant, tracks: &mut broadcast::Tracks) -> (String, bool) {
+		loop {
+			let event = pumping_at(drain, now, tracks.next())
+				.await
+				.expect("listing")
+				.expect("live");
+			let (name, listed) = match event {
+				broadcast::TracksEvent::Added {
+					name,
+					info: broadcast::Listed::Track(_),
+					..
+				} => (name, true),
+				broadcast::TracksEvent::Removed {
+					kind: broadcast::Kind::Track,
+					name,
+					..
+				}
+				| broadcast::TracksEvent::Finished {
+					kind: broadcast::Kind::Track,
+					name,
+					..
+				} => (name, false),
+				_ => continue,
+			};
+			if let Some((bucket, _)) = crate::parse_bucket_track(&name) {
+				return (bucket.as_str().to_string(), listed);
+			}
+		}
+	}
+
+	/// Buckets are listed through a relay as they gain entries, stay listed for
+	/// the linger once empty, and are unlisted after it, all on one broadcast
+	/// whose announcement never changes.
+	#[tokio::test(start_paused = true)]
+	async fn bucket_tracks_list_and_unlist_through_a_relay() {
+		let registry = Registry::new(moq_net::stats::Config::new());
+		let origin = produce_origin();
+		let mut drain = Drain::new(Task {
+			registry: registry.clone(),
+			origin: origin.clone(),
+			prefix: moq_net::Path::from_static(".stats"),
+			node: None,
+			depth: 1,
+			linger: Duration::from_secs(10),
+			interval: Duration::from_secs(1),
+			roots: false,
+		})
+		.unwrap();
+		let (edge, _cache) = relay();
+		let _link = link(&origin, &edge, "moq-lite-07".parse().unwrap()).await;
+		let start = Instant::now();
+
+		let acme =
+			registry
+				.tier(Tier::default())
+				.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static(
+					"acme/live",
+				)));
+		drain.collect();
+		drain.publish(start);
+		let consumer = edge.consume().with_hidden(true);
+		let mut announced = consumer.routes();
+		let (route, active) = next_update(&mut announced).await.unwrap();
+		assert!(active);
+		assert_eq!(route.prefix.as_str(), ".stats/node");
+		let broadcast = consumer.request(".stats/node", None).await.unwrap();
+		let mut tracks = broadcast.tracks().unwrap();
+		assert_eq!(next_listed(&mut drain, start, &mut tracks).await, ("acme".into(), true));
+
+		let beta = registry
+			.tier(Tier::default())
+			.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static("beta")));
+		assert_eq!(next_listed(&mut drain, start, &mut tracks).await, ("beta".into(), true));
+
+		// Empty, acme lingers: still listed, its totals keeping the ended session.
+		drop(acme);
+		let lingering = start.saturating_add(Duration::from_secs(9));
+		let stats = crate::Consumer::new(broadcast.clone());
+		let mut acme = stats.bucket(moq_net::Path::from_static("acme")).await.unwrap();
+		let mut frame = pumping_at(&mut drain, lingering, acme.next()).await.unwrap().unwrap();
+		while !frame.tiers[""].labels.is_empty() {
+			frame = pumping_at(&mut drain, lingering, acme.next()).await.unwrap().unwrap();
+		}
+		assert_eq!(frame.tiers[""].sessions.sessions_ended, 1);
+
+		// Past the linger, acme alone is unlisted and its subscription ends.
+		let lingered = start.saturating_add(Duration::from_secs(20));
+		assert_eq!(
+			next_listed(&mut drain, lingered, &mut tracks).await,
+			("acme".into(), false)
+		);
+		assert!(pumping_at(&mut drain, lingered, acme.next()).await.unwrap().is_none());
+		let mut beta_reader = stats.bucket(moq_net::Path::from_static("beta")).await.unwrap();
+		let frame = pumping_at(&mut drain, lingered, beta_reader.next())
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(frame.tiers[""].labels.keys().collect::<Vec<_>>(), ["beta"]);
+
+		// A return is listed again on the same broadcast, with no announce.
+		let _acme =
+			registry
+				.tier(Tier::default())
+				.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static(
+					"acme/live",
+				)));
+		assert_eq!(
+			next_listed(&mut drain, lingered, &mut tracks).await,
+			("acme".into(), true)
+		);
+		drop(beta);
+		assert!(
+			futures::FutureExt::now_or_never(next_update(&mut announced)).is_none(),
+			"bucket churn costs no announce"
+		);
+	}
+
+	/// A bucket that returns after its linger starts a new counter run: a new
+	/// epoch counted from zero under its own track name, so a reader summing each
+	/// epoch never counts the old one twice, and its first MoQ group is where its
+	/// counters start.
+	#[tokio::test(start_paused = true)]
+	async fn a_relisted_bucket_starts_a_new_epoch_from_zero() {
+		let (producer, origin) = bucketed_producer(Duration::ZERO);
+		let registry = producer.registry();
+		let (_, broadcast) = announced(&origin).await;
+		let stats = crate::Consumer::new(broadcast.clone());
+		// The listed run's name, and the start of its first group, which nothing comes before.
+		let run = async |broadcast: &moq_net::broadcast::Consumer| {
+			let name = crate::listed_bucket_track(broadcast, &moq_net::Path::from_static("acme")).await;
+			let mut track = subscribe(broadcast, &name).await;
+			let mut first = None;
+			while let Some(group) = futures::FutureExt::now_or_never(track.next_group()) {
+				let start = group.unwrap().unwrap().start;
+				first = Some(first.map_or(start, |first: u64| first.min(start)));
+			}
+			let first = first.expect("a run's first group is listed");
+			assert!(
+				track.is_skipped(0..first),
+				"a run says nothing precedes its first group"
+			);
+			(name, Some(first))
+		};
+
+		let session =
+			registry
+				.tier(Tier::default())
+				.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static(
+					"acme/live",
+				)));
+		drive_tick().await;
+		let mut reader = stats.bucket(moq_net::Path::from_static("acme")).await.expect("listed");
+		let first = reader.next().await.unwrap().unwrap();
+		assert_eq!(first.tiers[""].sessions.sessions_started, 1);
+		let (old_name, old_first) = run(&broadcast).await;
+		assert!(old_first.is_some(), "a run's first group is listed");
+
+		drop(session);
+		for _ in 0..3 {
+			drive_tick().await;
+		}
+		let (end, last) = drain_bucket(&mut reader).await;
+		end.expect("the bucket's track finishes cleanly");
+		let last = last.unwrap_or(first.clone());
+		assert_eq!(last.epoch, first.epoch);
+		assert_eq!(last.tiers[""].sessions.sessions_ended, 1);
+
+		let _session =
+			registry
+				.tier(Tier::default())
+				.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static(
+					"acme/live",
+				)));
+		drive_tick().await;
+		let second = stats
+			.bucket(moq_net::Path::from_static("acme"))
+			.await
+			.expect("listed again")
+			.next()
+			.await
+			.unwrap()
+			.unwrap();
+		assert!(
+			second.epoch.as_str() > first.epoch.as_str(),
+			"a returning bucket mints a newer UUIDv7"
+		);
+		assert_eq!(
+			second.tiers[""].sessions.sessions_started, 1,
+			"a new epoch counts from zero"
+		);
+		let (new_name, new_first) = run(&broadcast).await;
+		assert_ne!(new_name, old_name, "a run never reuses a track name");
+		assert!(new_first > old_first, "the new run starts at its own first drain");
+		assert_eq!(
+			default_totals(&broadcast).await.sessions.sessions_started,
+			2,
+			"the node totals carry both epochs"
+		);
+	}
+
+	/// One bucket's frame outgrowing the cache drops that bucket's track alone: a bucket track is
+	/// created upfront, so its reader reads it dropped rather than asking for it again.
+	#[tokio::test(start_paused = true)]
+	async fn an_oversize_bucket_leaves_other_buckets_readable() {
+		let registry = Registry::new(moq_net::stats::Config::new());
+		let mut drain = Drain::new(Task {
+			registry: registry.clone(),
+			origin: produce_origin(),
+			prefix: moq_net::Path::from_static(".stats"),
+			node: None,
+			depth: 1,
+			linger: Duration::ZERO,
+			interval: Duration::from_secs(1),
+			roots: false,
+		})
+		.unwrap();
+		let stats = crate::Consumer::new(drain.node.route.broadcast().consume());
+
+		let _acme = registry
+			.tier(Tier::default())
+			.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static("acme")));
+		let _big = registry
+			.tier(Tier::default())
+			.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static("big")));
+		let mut acme = pumping(&mut drain, stats.bucket(moq_net::Path::from_static("acme")))
+			.await
+			.unwrap();
+		let mut big = pumping(&mut drain, stats.bucket(moq_net::Path::from_static("big")))
+			.await
+			.unwrap();
+		assert!(pumping(&mut drain, acme.next()).await.unwrap().is_some());
+		assert!(pumping(&mut drain, big.next()).await.unwrap().is_some());
+
+		let _huge: Vec<_> = oversized_paths("big/")
+			.into_iter()
+			.map(|path| {
+				registry
+					.tier(Tier::default())
+					.session(moq_net::stats::SessionInfo::new(path))
+			})
+			.collect();
+		let (end, _) = pumping(&mut drain, drain_bucket(&mut big)).await;
+		assert!(
+			matches!(
+				end,
+				Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::Dropped)))
+			),
+			"{end:?}"
+		);
+
+		let _more =
+			registry
+				.tier(Tier::default())
+				.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static(
+					"acme/more",
+				)));
+		let mut frame = pumping(&mut drain, acme.next()).await.unwrap().unwrap();
+		while frame.tiers[""].labels.len() < 2 {
+			frame = pumping(&mut drain, acme.next()).await.unwrap().unwrap();
+		}
+		assert_eq!(frame.tiers[""].labels.keys().collect::<Vec<_>>(), ["acme", "acme/more"]);
+	}
+
+	/// A bucket's track carries only its own paths and labels, and there are no
+	/// per-tier tracks.
+	#[tokio::test(start_paused = true)]
+	async fn a_bucket_track_carries_only_its_own_entries() {
+		let (producer, origin) = bucketed_producer(DEFAULT_LINGER);
+		let registry = producer.registry();
+		let (_, broadcast) = announced(&origin).await;
+		let stats = crate::Consumer::new(broadcast.clone());
+
+		// Each feed holds a session labelled `feed`, its own bucket.
+		let _acme = feed(registry, Tier::default(), "acme/live", true, 1, 100).await;
+		let _beta = feed(registry, Tier::default(), "beta/live", true, 1, 50).await;
+		drive_tick().await;
+
+		let frame = stats
+			.bucket(moq_net::Path::from_static("acme"))
+			.await
+			.unwrap()
+			.next()
+			.await
+			.unwrap()
+			.unwrap();
+		let acme = &frame.tiers[""];
+		assert_eq!(acme.paths.keys().collect::<Vec<_>>(), ["acme/live"]);
+		assert_eq!(acme.paths["acme/live"].publisher.bytes, 100);
+		assert_eq!(acme.publisher.bytes, 100, "the totals are the bucket's alone");
+		assert!(acme.labels.is_empty());
+
+		let frame = stats
+			.bucket(moq_net::Path::from_static("beta"))
+			.await
+			.unwrap()
+			.next()
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(frame.tiers[""].paths.keys().collect::<Vec<_>>(), ["beta/live"]);
+		assert_eq!(frame.tiers[""].publisher.bytes, 50);
+
+		let frame = stats
+			.bucket(moq_net::Path::from_static("feed"))
+			.await
+			.unwrap()
+			.next()
+			.await
+			.unwrap()
+			.unwrap();
+		assert!(frame.tiers[""].paths.is_empty());
+		assert_eq!(frame.tiers[""].labels["feed"].sessions_started, 2);
+
+		assert_eq!(
+			default_totals(&broadcast).await.publisher.bytes,
+			150,
+			"the node totals sum every bucket"
+		);
+		let refused = broadcast.track("publisher.json").unwrap().subscribe(None);
+		let (refused, ()) = tokio::join!(refused, drive_tick());
+		assert!(refused.is_err(), "no per-tier tracks");
 	}
 }

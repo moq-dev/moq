@@ -3,8 +3,9 @@
 //! - macOS camera -> AVFoundation, screen -> ScreenCaptureKit, both yielding
 //!   zero-copy `CVPixelBuffer` surfaces straight to VideoToolbox.
 //! - Linux camera -> native V4L2 (YUYV / MJPEG -> CPU I420), or a PipeWire
-//!   camera node (`pipewire` feature), X11 display and window -> X11, Wayland
-//!   display -> xdg-desktop-portal + PipeWire (`pipewire` feature).
+//!   camera node (`pipewire` feature), X11 display and window -> X11, and a
+//!   system-picked screen or window -> xdg-desktop-portal + PipeWire (`pipewire`
+//!   feature).
 //! - Windows camera -> native Media Foundation (`IMFSourceReader`), display and
 //!   window -> Windows.Graphics.Capture (GPU NV12, Windows 10 2004 or newer).
 //!
@@ -12,7 +13,7 @@
 
 use std::sync::Arc;
 
-use crate::{Error, Frame, Rate};
+use crate::{Error, Frame, FrameRate, Output};
 
 mod channel;
 use channel::FrameChannel;
@@ -50,6 +51,10 @@ mod x11;
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 mod pipewire;
 
+/// System-picked screen or window selection and its restore grant.
+#[cfg(any(all(target_os = "linux", feature = "pipewire"), test))]
+pub mod portal;
+
 // Native Media Foundation camera capture on Windows.
 #[cfg(target_os = "windows")]
 mod mediafoundation;
@@ -68,9 +73,7 @@ mod pump;
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
 mod settle;
 
-/// What to capture. Each variant carries the identifier that selects it, so a
-/// window can't be captured without saying which one, and a camera id can't
-/// reach the display backend.
+/// What to capture, selected by a native identifier or the system picker.
 ///
 /// The identifiers come from [`cameras`], [`displays`], [`windows`], and
 /// [`apps`]; each listed item's `source()` builds the matching variant.
@@ -80,23 +83,35 @@ pub enum Source {
 	/// A camera / webcam. `None` opens the default camera.
 	///
 	/// The identifiers from [`cameras`] are an AVFoundation `uniqueID` on macOS,
-	/// a `/dev/videoN` path on Linux, and a Media Foundation symbolic link on
-	/// Windows. Bare numeric indices remain accepted on Linux and Windows.
+	/// a Media Foundation symbolic link on Windows, and on Linux a `/dev/videoN`
+	/// path or, with the `pipewire` feature, a `pipewire:<node name>` id. Bare
+	/// numeric indices remain accepted on Linux and Windows.
 	///
-	/// With the `pipewire` feature, Linux also lists PipeWire camera nodes as
-	/// `pipewire:<node name>`, and `pipewire` alone opens the camera with the
-	/// highest session priority, which the session manager treats as default.
-	/// The id picks the backend: a `/dev/videoN` path always opens V4L2, and a
-	/// `pipewire` id always opens PipeWire. `None` opens `/dev/video0`, except
-	/// inside a sandbox (Flatpak or Snap), where it opens PipeWire's default
-	/// camera through the camera portal.
+	/// With the `pipewire` feature, Linux lists a webcam that a PipeWire node
+	/// fronts by the node's id, since PipeWire shares the camera with other
+	/// clients while a V4L2 open holds it exclusively. Only devices no node
+	/// fronts list as `/dev/videoN`. `pipewire` alone opens the listed camera
+	/// with the highest session priority, which the session manager treats as
+	/// default.
+	///
+	/// The id picks the backend: a `/dev/videoN` path always opens V4L2, listed
+	/// or not, so an id saved from an earlier listing keeps working, and a
+	/// `pipewire` id always opens PipeWire.
+	///
+	/// With the `pipewire` feature, `None` opens PipeWire's default camera when
+	/// PipeWire lists a camera, and `/dev/video0` otherwise, such as on a host
+	/// without a PipeWire session. Inside a sandbox (Flatpak or Snap) it always
+	/// goes through the camera portal. Without the feature, `None` opens
+	/// `/dev/video0`.
 	Camera(Option<String>),
 
-	/// A whole display. `None` opens the main display.
+	/// A whole display. [`DisplaySelection::default`] opens the main display.
 	///
-	/// The id is the opaque value [`displays`] reports. On Wayland the
-	/// xdg-desktop-portal picker owns selection and no stable id is available.
-	Display(Option<String>),
+	/// The id is the opaque value [`displays`] reports. Linux supports X11
+	/// displays only, including XWayland's `x11:` ids; on Wayland the main
+	/// display and any other id are refused, so ask the system picker with
+	/// [`Source::Portal`] instead.
+	Display(DisplaySelection),
 
 	/// A single window, by the id [`windows`] reports. Supported on macOS,
 	/// Windows, and X11.
@@ -105,6 +120,14 @@ pub enum Source {
 	/// Every window belonging to one application, by the id [`apps`] reports
 	/// (a bundle identifier). Windows that open later are included. macOS only.
 	App(String),
+
+	/// A screen or window chosen through the Linux system picker.
+	///
+	/// Clone the selection to reopen the same source, as an on-demand capture
+	/// does for each viewer; create a new one to ask for a different source.
+	/// Restoration depends on compositor support.
+	#[cfg(all(target_os = "linux", feature = "pipewire"))]
+	Portal(portal::Selection),
 }
 
 /// The default camera, matching the historical `Config::default()`.
@@ -127,16 +150,40 @@ impl Source {
 		match self {
 			Self::Camera(None) => "camera".to_string(),
 			Self::Camera(Some(id)) => format!("camera:{id}"),
-			Self::Display(None) => "display".to_string(),
-			Self::Display(Some(id)) => format!("display:{}", id.strip_prefix("display:").unwrap_or(id)),
+			Self::Display(selection) => match &selection.id {
+				None => "display".to_string(),
+				Some(id) => format!("display:{}", id.strip_prefix("display:").unwrap_or(id)),
+			},
 			Self::Window(id) => format!("window:{}", id.strip_prefix("window:").unwrap_or(id)),
 			Self::App(id) => format!("app:{id}"),
+			#[cfg(all(target_os = "linux", feature = "pipewire"))]
+			Self::Portal(selection) => format!("portal:{:?}", selection.kind()),
 		}
+	}
+}
+
+/// Which display [`Source::Display`] captures.
+///
+/// `#[non_exhaustive]`: build it with [`DisplaySelection::new`] or
+/// [`DisplaySelection::default`], so a capture option can join it without
+/// breaking callers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DisplaySelection {
+	/// The opaque id [`displays`] reports. `None` selects the main display.
+	pub id: Option<String>,
+}
+
+impl DisplaySelection {
+	/// Select the display with this id, as [`displays`] reports it.
+	pub fn new(id: impl Into<String>) -> Self {
+		Self { id: Some(id.into()) }
 	}
 }
 
 /// A camera reported by [`cameras`].
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Camera {
 	/// Opaque identifier: pass to [`Source::Camera`].
 	pub id: String,
@@ -153,6 +200,7 @@ impl Camera {
 
 /// A capture mode a source reports: one frame size and its exact frame rates.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Mode {
 	/// Frame width in pixels.
 	pub width: u32,
@@ -162,18 +210,19 @@ pub struct Mode {
 	///
 	/// Empty when the driver describes a continuous range instead of listing
 	/// rates, or cannot enumerate intervals for this size.
-	pub framerates: Vec<Rate>,
+	pub framerates: Vec<FrameRate>,
 }
 
 impl Mode {
 	/// The highest rate this mode offers, or `None` when the driver listed none.
-	pub fn max_framerate(&self) -> Option<Rate> {
+	pub fn max_framerate(&self) -> Option<FrameRate> {
 		self.framerates.first().copied()
 	}
 }
 
 /// A display reported by [`displays`].
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Display {
 	/// Opaque identifier: pass to [`Source::Display`].
 	pub id: String,
@@ -190,12 +239,13 @@ pub struct Display {
 impl Display {
 	/// The [`Source`] that captures this display.
 	pub fn source(&self) -> Source {
-		Source::Display(Some(self.id.clone()))
+		Source::Display(DisplaySelection::new(self.id.clone()))
 	}
 }
 
 /// A window reported by [`windows`].
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Window {
 	/// Opaque identifier: pass to [`Source::Window`].
 	pub id: String,
@@ -220,6 +270,7 @@ impl Window {
 
 /// An application reported by [`apps`].
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct App {
 	/// Bundle identifier: pass to [`Source::App`].
 	pub id: String,
@@ -249,10 +300,13 @@ pub struct Config {
 	/// Preferred output height in pixels.
 	pub height: Option<u32>,
 	/// Preferred exact frame rate.
-	pub framerate: Option<Rate>,
-	/// Draw the mouse cursor into captured frames. Screen/window/app sources
-	/// only; ignored by cameras. Defaults to `true`.
-	pub cursor: bool,
+	pub framerate: Option<FrameRate>,
+	/// What happens to the mouse cursor. Screen/window/app sources only;
+	/// ignored by cameras. Defaults to [`Cursor::Drawn`].
+	pub cursor: Cursor,
+	/// Where captured pixels live. Defaults to [`Output::Native`]: whatever the
+	/// platform captures into, a GPU surface or CPU pixels.
+	pub output: Output,
 }
 
 impl Default for Config {
@@ -262,7 +316,29 @@ impl Default for Config {
 			width: None,
 			height: None,
 			framerate: None,
-			cursor: true,
+			cursor: Cursor::default(),
+			output: Output::Native,
+		}
+	}
+}
+
+/// What a screen, window, or app capture does with the mouse cursor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Cursor {
+	/// Drawn into each frame where it sits.
+	#[default]
+	Drawn,
+	/// Left out of the frames.
+	Hidden,
+}
+
+impl Cursor {
+	/// Whether the platform should draw the cursor into the frame.
+	pub(crate) fn drawn(self) -> bool {
+		match self {
+			Self::Drawn => true,
+			Self::Hidden => false,
 		}
 	}
 }
@@ -279,9 +355,11 @@ pub struct Stream {
 	chan: Arc<FrameChannel>,
 	width: u32,
 	height: u32,
-	framerate: Option<Rate>,
+	framerate: Option<FrameRate>,
 	color: Option<crate::Color>,
 	label: String,
+	/// [`Config::output`], applied to each frame as it is read.
+	output: Output,
 	/// First frame captured during [`open`] (some backends learn their geometry
 	/// only from a frame); returned by the first [`read`](Self::read).
 	pending: Option<Frame>,
@@ -296,7 +374,7 @@ impl Stream {
 		chan: Arc<FrameChannel>,
 		width: u32,
 		height: u32,
-		framerate: Option<Rate>,
+		framerate: Option<FrameRate>,
 		label: String,
 		pending: Option<Frame>,
 		backend: Keepalive,
@@ -309,6 +387,7 @@ impl Stream {
 			framerate,
 			color,
 			label,
+			output: Output::Native,
 			pending,
 			_backend: backend,
 		}
@@ -324,10 +403,21 @@ impl Stream {
 	/// Dropping this future cancels only the pending read. Dropping the stream
 	/// releases the capture source.
 	pub async fn read(&mut self) -> Result<Option<Frame>, Error> {
-		if let Some(frame) = self.pending.take() {
-			return Ok(Some(frame));
-		}
-		self.chan.recv().await
+		let frame = match self.pending.take() {
+			Some(frame) => frame,
+			None => match self.chan.recv().await? {
+				Some(frame) => frame,
+				None => return Ok(None),
+			},
+		};
+		let surface = self.output.convert(frame.surface)?;
+		Ok(Some(Frame::new(frame.timestamp, surface)))
+	}
+
+	/// How many captured frames no [`read`](Self::read) returned, because a newer one replaced
+	/// them while the reader was busy.
+	pub(crate) fn skipped(&self) -> u64 {
+		self.chan.skipped()
 	}
 
 	/// Width of the captured frames in pixels.
@@ -341,7 +431,7 @@ impl Stream {
 	}
 
 	/// The negotiated frame rate, or `None` if the source doesn't report one.
-	pub fn framerate(&self) -> Option<Rate> {
+	pub fn framerate(&self) -> Option<FrameRate> {
 		self.framerate
 	}
 
@@ -363,15 +453,15 @@ impl Stream {
 
 /// A test-driven capture device: fixtures push frames at explicit acquisition
 /// instants or device timestamps, standing in for a camera behind a [`Stream`].
-#[cfg(test)]
+#[cfg(all(test, feature = "openh264"))]
 pub(crate) struct Synthetic {
 	chan: Arc<FrameChannel>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "openh264"))]
 impl Synthetic {
 	/// Open a synthetic device with the given geometry, returning it and the stream reading it.
-	pub(crate) fn open(size: crate::Size, framerate: Rate) -> (Self, Stream) {
+	pub(crate) fn open(size: crate::Size, framerate: FrameRate) -> (Self, Stream) {
 		let chan = FrameChannel::new();
 		let stream = Stream::new(
 			chan.clone(),
@@ -386,7 +476,7 @@ impl Synthetic {
 	}
 
 	/// Deliver a frame acquired at `captured`.
-	pub(crate) fn push_at(&self, surface: crate::frame::Surface, captured: std::time::Instant) {
+	pub(crate) fn push_at(&self, surface: crate::frame::Surface, captured: kio::clock::Instant) {
 		self.chan.push_at(surface, captured);
 	}
 
@@ -395,14 +485,30 @@ impl Synthetic {
 		self.chan.push_native(surface, source);
 	}
 
+	/// Whether the stream read the last frame delivered.
+	pub(crate) fn taken(&self) -> bool {
+		self.chan.taken()
+	}
+
 	/// End the stream, as a device that stops delivering does.
 	pub(crate) fn close(&self) {
 		self.chan.close();
+	}
+
+	/// Whether the stream reading this device was dropped, as a closed camera is.
+	pub(crate) fn released(&self) -> bool {
+		Arc::strong_count(&self.chan) == 1
 	}
 }
 
 /// Open the capture source described by `config`.
 pub async fn open(config: &Config) -> Result<Stream, Error> {
+	let mut stream = open_source(config).await?;
+	stream.output = config.output;
+	Ok(stream)
+}
+
+async fn open_source(config: &Config) -> Result<Stream, Error> {
 	match &config.source {
 		Source::Camera(device) => {
 			let _ = device;
@@ -414,6 +520,13 @@ pub async fn open(config: &Config) -> Result<Stream, Error> {
 			{
 				match LinuxCamera::select(device.as_deref(), sandboxed()) {
 					LinuxCamera::V4l2(device) => v4l2::open(config, device).await,
+					LinuxCamera::Default => {
+						#[cfg(feature = "pipewire")]
+						if pipewire::camera::present().await {
+							return pipewire::camera::open(config, None).await;
+						}
+						v4l2::open(config, None).await
+					}
 					#[cfg(feature = "pipewire")]
 					LinuxCamera::PipeWire(node) => pipewire::camera::open(config, node).await,
 					#[cfg(not(feature = "pipewire"))]
@@ -431,27 +544,19 @@ pub async fn open(config: &Config) -> Result<Stream, Error> {
 				Err(Error::Unsupported("camera capture".to_string()))
 			}
 		}
-		Source::Display(device) => {
-			let _ = device;
+		Source::Display(selection) => {
+			let _ = selection;
 			#[cfg(target_os = "macos")]
 			{
-				screencapture::open_display(config, device.as_deref()).await
+				screencapture::open_display(config, selection.id.as_deref()).await
 			}
 			#[cfg(target_os = "windows")]
 			{
 				wgc::open(config).await
 			}
-			#[cfg(all(target_os = "linux", feature = "pipewire"))]
+			#[cfg(target_os = "linux")]
 			{
-				if x11::selected(device.as_deref()) {
-					x11::open_display(config, device.as_deref()).await
-				} else {
-					pipewire::open(config, device.as_deref()).await
-				}
-			}
-			#[cfg(all(target_os = "linux", not(feature = "pipewire")))]
-			{
-				x11::open_display(config, device.as_deref()).await
+				x11::open_display(config, selection.id.as_deref()).await
 			}
 			#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 			{
@@ -477,6 +582,8 @@ pub async fn open(config: &Config) -> Result<Stream, Error> {
 				Err(Error::Unsupported("window capture".to_string()))
 			}
 		}
+		#[cfg(all(target_os = "linux", feature = "pipewire"))]
+		Source::Portal(selection) => pipewire::open(config, selection).await,
 		Source::App(id) => {
 			let _ = id;
 			#[cfg(target_os = "macos")]
@@ -494,10 +601,12 @@ pub async fn open(config: &Config) -> Result<Stream, Error> {
 /// List the available cameras and the identifiers [`Source::Camera`] accepts.
 ///
 /// On Linux, V4L2 lists only devices offering YUYV or MJPEG. With the `pipewire`
-/// feature, PipeWire camera nodes follow, excluding V4L2 paths already listed.
-/// PipeWire-only cameras remain visible. A session without PipeWire lists V4L2
-/// alone. Inside a sandbox the PipeWire nodes come through the camera portal,
-/// which may ask the user for camera access.
+/// feature, PipeWire camera nodes come first, and a V4L2 device that a listed
+/// node fronts is listed only as that node, since PipeWire shares the device
+/// with other clients while a V4L2 open holds it exclusively. V4L2 devices no
+/// node fronts remain visible. A session without PipeWire, or one whose daemon
+/// does not answer, lists V4L2 alone. Inside a sandbox the PipeWire nodes come
+/// through the camera portal, which may ask the user for camera access.
 pub async fn cameras() -> Result<Vec<Camera>, Error> {
 	#[cfg(target_os = "macos")]
 	{
@@ -507,10 +616,7 @@ pub async fn cameras() -> Result<Vec<Camera>, Error> {
 	{
 		let cameras = blocking(v4l2::cameras).await?;
 		#[cfg(feature = "pipewire")]
-		let cameras = {
-			let pipewire = pipewire::camera::cameras(&cameras).await?;
-			[cameras, pipewire].concat()
-		};
+		let cameras = pipewire::camera::cameras(cameras).await?;
 		Ok(cameras)
 	}
 	#[cfg(target_os = "windows")]
@@ -546,6 +652,13 @@ pub async fn camera_modes(camera: Option<&str>) -> Result<Vec<Mode>, Error> {
 			LinuxCamera::V4l2(camera) => {
 				let camera = camera.map(str::to_string);
 				blocking(move || v4l2::modes(camera.as_deref())).await
+			}
+			LinuxCamera::Default => {
+				#[cfg(feature = "pipewire")]
+				if pipewire::camera::present().await {
+					return pipewire::camera::modes(None).await;
+				}
+				blocking(|| v4l2::modes(None)).await
 			}
 			#[cfg(feature = "pipewire")]
 			LinuxCamera::PipeWire(node) => pipewire::camera::modes(node).await,
@@ -625,10 +738,14 @@ const PIPEWIRE: &str = "pipewire";
 #[cfg(any(target_os = "linux", test))]
 #[derive(Debug, PartialEq, Eq)]
 enum LinuxCamera<'a> {
+	/// No camera named, outside a sandbox: PipeWire's default camera when the
+	/// `pipewire` feature is on and PipeWire lists a camera, else `/dev/video0`.
+	Default,
 	/// A V4L2 device, by path or index. `None` opens `/dev/video0`.
 	V4l2(Option<&'a str>),
-	/// A PipeWire camera, by `node.name`. `None` picks the camera with the
-	/// highest session priority, the one the session manager links by default.
+	/// A PipeWire camera, by `node.name`. `None` picks the listed camera with
+	/// the highest session priority, the one the session manager links by
+	/// default.
 	PipeWire(Option<&'a str>),
 }
 
@@ -639,7 +756,7 @@ impl<'a> LinuxCamera<'a> {
 	fn select(selector: Option<&'a str>, sandboxed: bool) -> Self {
 		match selector {
 			None if sandboxed => Self::PipeWire(None),
-			None => Self::V4l2(None),
+			None => Self::Default,
 			Some(PIPEWIRE) => Self::PipeWire(None),
 			Some(selector) => match selector.strip_prefix(PIPEWIRE).and_then(|rest| rest.strip_prefix(':')) {
 				Some(name) => Self::PipeWire(Some(name)),
@@ -670,9 +787,26 @@ where
 	F: FnOnce() -> Result<T, Error> + Send + 'static,
 	T: Send + 'static,
 {
-	tokio::task::spawn_blocking(f)
-		.await
-		.map_err(|err| Error::Codec(anyhow::anyhow!("capture enumeration thread failed: {err}")))?
+	#[cfg(target_os = "linux")]
+	{
+		tokio::task::spawn_blocking(f)
+			.await
+			.map_err(|err| Error::codec(anyhow::anyhow!("capture enumeration thread failed: {err}")))?
+	}
+	#[cfg(target_os = "windows")]
+	{
+		// WASAPI can leave a shared blocking worker in STA. A fresh thread
+		// lets Media Foundation open its MTA, while Win32 listings need no COM.
+		let (tx, rx) = tokio::sync::oneshot::channel();
+		std::thread::Builder::new()
+			.name("moq-video-enumeration".into())
+			.spawn(move || {
+				let _ = tx.send(f());
+			})
+			.map_err(|err| Error::codec(anyhow::anyhow!("spawn capture enumeration thread: {err}")))?;
+		rx.await
+			.map_err(|_| Error::codec(anyhow::anyhow!("capture enumeration thread exited without a result")))?
+	}
 }
 
 #[cfg(test)]
@@ -683,15 +817,15 @@ mod tests {
 	fn source_labels_add_the_source_kind() {
 		assert_eq!(Source::Camera(None).label(), "camera");
 		assert_eq!(Source::Camera(Some("camera-id".into())).label(), "camera:camera-id");
-		assert_eq!(Source::Display(None).label(), "display");
-		assert_eq!(Source::Display(Some("0".into())).label(), "display:0");
+		assert_eq!(Source::Display(DisplaySelection::default()).label(), "display");
+		assert_eq!(Source::Display(DisplaySelection::new("0")).label(), "display:0");
 		assert_eq!(Source::Window("123".into()).label(), "window:123");
 		assert_eq!(Source::App("com.example.app".into()).label(), "app:com.example.app");
 	}
 
 	#[test]
 	fn source_labels_preserve_prefixed_display_ids() {
-		assert_eq!(Source::Display(Some("display:0".into())).label(), "display:0");
+		assert_eq!(Source::Display(DisplaySelection::new("display:0")).label(), "display:0");
 	}
 
 	#[test]
@@ -701,7 +835,7 @@ mod tests {
 
 	#[test]
 	fn camera_selectors_name_their_backend() {
-		assert_eq!(LinuxCamera::select(None, false), LinuxCamera::V4l2(None));
+		assert_eq!(LinuxCamera::select(None, false), LinuxCamera::Default);
 		assert_eq!(LinuxCamera::select(None, true), LinuxCamera::PipeWire(None));
 		for sandboxed in [false, true] {
 			assert_eq!(

@@ -5,11 +5,19 @@
  * @module
  */
 
-import { type Hop, HopSchema } from "../hop.ts";
+import { ProtocolViolation } from "../error.ts";
+import { type Hop, toHop, wireHop } from "../hop.ts";
 import { encodeVarint, Reader, type Writer } from "../stream.ts";
 import { decodeUtf8 } from "../util/utf8.ts";
 import * as Message from "./message.ts";
-import { hasSetupStream, type Version } from "./version.ts";
+import { hasAuth, hasImplementation, hasRoutes, hasSetupStream, type Version } from "./version.ts";
+
+const clientParameters = new WeakSet<Setup>();
+
+/** Whether the peer's SETUP carried Path, Role, or Token; raw presence matters even when an unknown Role decodes as Both. */
+export function hasClientParameters(setup: Setup): boolean {
+	return clientParameters.has(setup);
+}
 
 /** Setup Parameter id for the Probe capability level. */
 const PARAM_PROBE = 0x1n;
@@ -17,14 +25,26 @@ const PARAM_PROBE = 0x1n;
 const PARAM_PATH = 0x2n;
 /** Setup Parameter id for the client's intended {@link Role} (client-only). */
 const PARAM_ROLE = 0x3n;
-/** Setup Parameter id for the endpoint's Hop ID. */
+/** Setup Parameter id for the link cost the sender assigns to this connection (lite-06+). */
+const PARAM_COST = 0x4n;
+/** Setup Parameter id for the endpoint's Hop ID, or from lite-07 a forwarding node's Node ID. */
 const PARAM_HOP = 0x5n;
+/** Setup Parameter id for the endpoint's implementation name and version. */
+const PARAM_IMPLEMENTATION = 0x6n;
+/** Setup Parameter id for the client's connection credential (client-only, lite-07+). */
+const PARAM_TOKEN = 0x7n;
 
-/** Cap on the number of parameters in a bag, matching the Rust decoder. */
-const MAX_PARAMS = 64;
+/** Check a lite-07 Node ID parameter: a non-zero id, a Marked of 0, since a session's node is
+ * never a marked identity, and nothing after. */
+async function checkNode(value: Uint8Array, version: Version): Promise<void> {
+	const r = new Reader(undefined, value, version);
+	const relay = await r.u62();
+	const marked = await r.bool();
+	if (relay === 0n || marked || !(await r.done())) throw new Error("setup Node ID is malformed");
+}
 
 /** SETUP only carries negotiation parameters, so it gets a far smaller cap than other messages. */
-const MAX_SETUP_SIZE = 64 * 1024;
+const MAX_SETUP_SIZE = 0xffff;
 
 /**
  * The probe capability an endpoint advertises in SETUP.
@@ -131,10 +151,6 @@ class Parameters {
 	}
 
 	async encode(w: Writer) {
-		if (this.#entries.size > MAX_PARAMS) {
-			throw new Error("too many parameters");
-		}
-
 		await w.u53(this.#entries.size);
 		for (const [id, value] of this.#entries) {
 			await w.u62(id);
@@ -147,10 +163,6 @@ class Parameters {
 		const params = new Parameters();
 
 		const count = await r.u53();
-		if (count > MAX_PARAMS) {
-			throw new Error("too many parameters");
-		}
-
 		for (let i = 0; i < count; i++) {
 			const id = await r.u62();
 			if (params.#entries.has(id)) {
@@ -173,8 +185,14 @@ export interface SetupProps {
 	path?: string;
 	/** See {@link Setup.role}. Defaults to {@link Role.Both}. */
 	role?: Role;
+	/** See {@link Setup.cost}. Omitted by default. */
+	cost?: bigint;
 	/** See {@link Setup.hop}. Omitted by default. */
 	hop?: Hop;
+	/** See {@link Setup.token}. Omitted by default. */
+	token?: Uint8Array;
+	/** See {@link Setup.implementation}. Omitted by default. */
+	implementation?: string;
 }
 
 /**
@@ -205,18 +223,43 @@ export class Setup {
 	role: Role;
 
 	/**
+	 * What subscribing from this endpoint costs, which the peer adds to the route cost of every
+	 * announcement we send it unless it priced the link itself. `undefined` means the default of
+	 * 1. Lite-07 refuses 0 both ways: a free link would leave a route as close as the one it came
+	 * from.
+	 */
+	cost?: bigint;
+
+	/**
 	 * This endpoint's Hop ID. The peer uses it to filter announcements and
 	 * subscriptions whose route flows through this endpoint (lite-06 removed the
 	 * per-stream `exclude_hop` in its favor). `undefined` when the endpoint declares
-	 * no identity; a wire value of 0 decodes the same way.
+	 * no identity; a wire value of 0 decodes the same way. Lite-07 carries none: the
+	 * parameter is a forwarding node's Node ID there, which an endpoint never declares
+	 * and reads past.
 	 */
 	hop?: Hop;
 
-	constructor({ probe, path, role, hop }: SetupProps = {}) {
+	/**
+	 * The connection credential (lite-07+), which the empty-token Auth Stream names. Sent
+	 * only by the client. Never empty: an empty value is no credential.
+	 */
+	token?: Uint8Array;
+
+	/**
+	 * This endpoint's implementation and version, such as `moq-net-js/0.4.2`. Opaque and
+	 * peer-controlled, so only for logs and rollout counts. `undefined` or empty sends nothing.
+	 */
+	implementation?: string;
+
+	constructor({ probe, path, role, cost, hop, token, implementation }: SetupProps = {}) {
 		this.probe = probe ?? ProbeLevel.None;
 		this.path = path;
 		this.role = role ?? Role.Both;
+		this.cost = cost;
 		this.hop = hop;
+		this.token = token;
+		this.implementation = implementation;
 	}
 
 	static #guard(version: Version) {
@@ -238,8 +281,21 @@ export class Setup {
 		if (this.role !== Role.Both) {
 			params.setVarint(PARAM_ROLE, this.role, version);
 		}
-		if (this.hop !== undefined && this.hop !== 0n) {
-			params.setVarint(PARAM_HOP, this.hop, version);
+		if (this.cost !== undefined) {
+			if (this.cost === 0n && hasRoutes(version)) throw new Error("setup cost cannot be 0");
+			params.setVarint(PARAM_COST, this.cost, version);
+		}
+		// An endpoint forwards nothing, so on lite-07 it declares no Node ID.
+		if (this.hop !== undefined && this.hop !== 0n && !hasRoutes(version)) {
+			params.setVarint(PARAM_HOP, wireHop(this.hop, version), version);
+		}
+		if (this.implementation) {
+			params.setBytes(PARAM_IMPLEMENTATION, new TextEncoder().encode(this.implementation));
+		}
+		if (this.token !== undefined) {
+			if (!hasAuth(version)) throw new Error("setup token not supported for this version");
+			if (this.token.byteLength === 0) throw new Error("setup token cannot be empty");
+			params.setBytes(PARAM_TOKEN, this.token);
 		}
 		await params.encode(w);
 	}
@@ -258,17 +314,38 @@ export class Setup {
 		const roleCode = await params.getVarint(PARAM_ROLE, version);
 		const role = roleCode === undefined ? Role.Both : roleFromCode(roleCode);
 
-		// 0 carries no identity (it cannot be excluded), so it decodes as absent.
-		const hopRaw = await params.getVarint(PARAM_HOP, version);
-		const hop = hopRaw === undefined || hopRaw === 0n ? undefined : HopSchema.parse(hopRaw);
+		// A free link would leave a route as cheap as the one it came from, so lite-07 refuses one.
+		const cost = await params.getVarint(PARAM_COST, version);
+		if (hasRoutes(version) && cost === 0n) throw new ProtocolViolation("setup cost cannot be 0");
 
-		return new Setup({ probe, path, role, hop });
+		// Before lite-07, 0 carries no identity (it cannot be excluded), so it decodes as
+		// absent. A lite-07 Node ID is a non-zero id and its Marked, and nothing an
+		// endpoint uses: a peer that declares one still sends this node claims alone.
+		let hop: Hop | undefined;
+		if (hasRoutes(version)) {
+			const node = params.getBytes(PARAM_HOP);
+			if (node !== undefined) await checkNode(node, version);
+		} else {
+			const hopRaw = await params.getVarint(PARAM_HOP, version);
+			hop = hopRaw === undefined || hopRaw === 0n ? undefined : toHop(hopRaw);
+		}
+
+		// An older version does not know the token parameter, so it ignores it like any other.
+		const token = hasAuth(version) ? params.getBytes(PARAM_TOKEN) : undefined;
+		if (token?.byteLength === 0) throw new Error("setup token cannot be empty");
+
+		const implementationBytes = hasImplementation(version) ? params.getBytes(PARAM_IMPLEMENTATION) : undefined;
+		const implementation = implementationBytes === undefined ? undefined : decodeUtf8(implementationBytes);
+
+		const setup = new Setup({ probe, path, role, cost, hop, token, implementation });
+		if (pathBytes !== undefined || roleCode !== undefined || token !== undefined) clientParameters.add(setup);
+		return setup;
 	}
 
 	/** Encode the SETUP message with its size prefix. Throws on pre-lite-05 versions. */
 	async encode(w: Writer, version: Version): Promise<void> {
 		Setup.#guard(version);
-		return Message.encode(w, (w) => this.#encode(w, version), MAX_SETUP_SIZE);
+		return Message.encode(w, (w) => this.#encode(w, version), { max: MAX_SETUP_SIZE });
 	}
 
 	/** Decode a SETUP message with its size prefix. Throws on pre-lite-05 versions. */

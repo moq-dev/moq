@@ -1,58 +1,104 @@
-import type * as Catalog from "@moq/hang/catalog";
+import { Duration } from "@moq/clock";
+import * as Catalog from "@moq/hang/catalog";
 import type * as Moq from "@moq/net";
-import { Path, Time } from "@moq/net";
-import { Effect, type Getter, getter, type Inputs, type Readonlys, readonlys, Signal } from "@moq/signals";
-import * as Audio from "./audio";
-import { Broadcast, type CatalogFormat } from "./broadcast";
-import { type Delay, Sync } from "./sync";
-import * as Text from "./text";
-import * as Video from "./video";
+import { Path } from "@moq/net";
+import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
+import * as Audio from "./audio/index.ts";
+import { Broadcast, type CatalogFormat } from "./broadcast.ts";
+import { type Delay, STRETCH, Sync } from "./sync.ts";
+import * as Text from "./text/index.ts";
+import * as Video from "./video/index.ts";
+import { holdViewer } from "./viewer.ts";
 
 /** Inputs for a complete broadcast playback pipeline. */
 export type PlayerInput = {
-	/** Origin that supplies the broadcast. */
-	origin: Getter<Moq.Origin.Table | undefined>;
+	/** Read-side origin that supplies the broadcast, borrowed without its lifecycle. */
+	origin: Getter<Moq.Origin.Reader | undefined>;
 	/** Broadcast path relative to the origin. */
 	name: Getter<Moq.Path.Valid>;
 	/** Whether the pipeline may subscribe. */
 	enabled: Getter<boolean>;
-	/** Wait for a broadcast announcement before subscribing. */
-	announced: Getter<boolean>;
+	/** Follow the broadcast's announcements, waiting for one before subscribing. */
+	follow: Getter<boolean>;
 	/** Catalog format override, or automatic detection when absent. */
 	catalogFormat: Getter<CatalogFormat | undefined>;
 	/** Catalog supplied when the format is `manual`. */
 	catalog: Getter<Catalog.Root | undefined>;
-	/** Connection probe used for rendition selection and delay. */
-	probe: Getter<Moq.Connection.Probe | undefined>;
-	/** Canvas to paint video into. */
-	canvas: Getter<HTMLCanvasElement | undefined>;
-	/** Container to render captions into. */
-	container: Getter<HTMLElement | undefined>;
 	/** Pause media and captions. */
 	paused: Getter<boolean>;
-	/** Speaker volume from zero to one. */
-	volume: Getter<number>;
-	/** Silence audio and stop its download. */
-	muted: Getter<boolean>;
-	/** Canvas visibility policy for video downloads. */
-	visible: Getter<Video.Visible>;
 	/** Playback distance from the live edge. */
 	delay: Getter<Delay>;
 	/** Future-dated media held beyond the live edge. */
-	buffer: Getter<Time.Milli>;
-	/** Desired video rendition or quality limits. */
-	target: Getter<Video.Target | undefined>;
-	/** Selected caption track, or undefined for off. */
-	captions: Getter<string | undefined>;
+	lookahead: Getter<Duration>;
+	/** How far audio may trail the clock before it skips onto it; zero turns the time stretch off. */
+	stretch: Getter<Duration>;
+	/** Video rendition and canvas output. */
+	video: {
+		/** Desired video rendition or quality limits. */
+		target: Getter<Video.Target | undefined>;
+		/** Canvas to paint video into. */
+		canvas: Getter<Video.Canvas | undefined>;
+		/** Canvas visibility policy for video downloads. */
+		visible: Getter<Video.Visible>;
+		/** Which graphics API paints the canvas. */
+		backend: Getter<Video.Backend>;
+		/**
+		 * Delivery priority of the video track against the connection's other subscriptions, in
+		 * `-128..=127` with higher sent first.
+		 */
+		priority: Getter<number>;
+	};
+	/** Audio rendition and speaker output. */
+	audio: {
+		/** Desired audio rendition, or automatic selection when absent. */
+		target: Getter<Audio.Target | undefined>;
+		/** Speaker volume from zero to one. */
+		volume: Getter<number>;
+		/** Silence audio and stop its download. */
+		muted: Getter<boolean>;
+		/**
+		 * Delivery priority of the audio track against the connection's other subscriptions, in
+		 * `-128..=127` with higher sent first.
+		 */
+		priority: Getter<number>;
+	};
+	/**
+	 * The claim this player holds on its connection's receive estimate while it downloads. Video
+	 * selects from the claim's grant less the audio it covers, so without a claim it ranks alone.
+	 */
+	viewer: {
+		/** Where to claim, normally the connection's `viewers`; absent claims nothing. */
+		viewers: Getter<Pick<Moq.Bandwidth.Viewers, "watch"> | undefined>;
+		/**
+		 * The ceiling in bits per second, or absent to follow the catalog: the receive rate that
+		 * selects the best enabled video rendition, plus the selected audio rendition's bitrate.
+		 * Either applies only while something downloads, and `0` claims nothing.
+		 */
+		max: Getter<number | undefined>;
+	};
+	/** Caption track and overlay. */
+	text: {
+		/** Selected caption track, or undefined for off. */
+		target: Getter<string | undefined>;
+		/** Container to render captions into. */
+		container: Getter<HTMLElement | undefined>;
+	};
 };
 
-/** Constructor options for {@link Player}; omitted controls use the element defaults. */
-export type PlayerProps = Inputs<PlayerInput>;
+/**
+ * Constructor options for {@link Player}; omitted controls use the element defaults. The inputs of
+ * each media kind nest under its own key.
+ */
+export type PlayerProps = Inputs<Omit<PlayerInput, "video" | "audio" | "text" | "viewer">> & {
+	[K in "video" | "audio" | "text" | "viewer"]?: Inputs<PlayerInput[K]>;
+};
 
 /** Owns the broadcast, synchronized media pipelines, and their download policy. */
 export class Player {
 	/** Inputs wired into the pipeline. Pass signals to change them after construction. */
-	readonly in: Readonlys<PlayerInput>;
+	readonly in: Readonlys<Omit<PlayerInput, "video" | "audio" | "text" | "viewer">> & {
+		readonly [K in "video" | "audio" | "text" | "viewer"]: Readonlys<PlayerInput[K]>;
+	};
 	/** Broadcast subscription and effective catalog. */
 	readonly broadcast: Broadcast;
 	/** Shared audio, video, and caption clock. */
@@ -71,72 +117,98 @@ export class Player {
 	readonly textRenderer: Text.Renderer;
 
 	#videoEnabled = new Signal(false);
+	#videoRate = new Signal<number | undefined>(undefined);
 	#audioEnabled = new Signal(false);
 	#captionsEnabled = new Signal(false);
+	#tail = new Signal(false);
 	#signals = new Effect();
 
 	constructor(props: PlayerProps = {}) {
-		this.in = readonlys({
+		this.in = {
 			origin: getter(props.origin),
 			name: getter(props.name ?? Path.empty()),
 			enabled: getter(props.enabled ?? true),
-			announced: getter(props.announced ?? true),
+			follow: getter(props.follow ?? true),
 			catalogFormat: getter<CatalogFormat | undefined>(props.catalogFormat),
 			catalog: getter(props.catalog),
-			probe: getter(props.probe),
-			canvas: getter(props.canvas),
-			container: getter(props.container),
 			paused: getter(props.paused ?? false),
-			volume: getter(props.volume ?? 0.5),
-			muted: getter(props.muted ?? false),
-			visible: getter(props.visible ?? "20%"),
 			delay: getter(props.delay ?? "auto"),
-			buffer: getter(props.buffer ?? Time.Milli.zero),
-			target: getter<Video.Target | undefined>(props.target),
-			captions: getter<string | undefined>(props.captions),
-		});
+			lookahead: getter(props.lookahead ?? Duration.ZERO),
+			stretch: getter(props.stretch ?? STRETCH),
+			video: {
+				target: getter<Video.Target | undefined>(props.video?.target),
+				canvas: getter(props.video?.canvas),
+				visible: getter(props.video?.visible ?? "20%"),
+				backend: getter<Video.Backend>(props.video?.backend ?? "auto"),
+				priority: getter(props.video?.priority ?? Catalog.PRIORITY.video),
+			},
+			audio: {
+				target: getter<Audio.Target | undefined>(props.audio?.target),
+				volume: getter(props.audio?.volume ?? 0.5),
+				muted: getter(props.audio?.muted ?? false),
+				priority: getter(props.audio?.priority ?? Catalog.PRIORITY.audio),
+			},
+			viewer: {
+				viewers: getter(props.viewer?.viewers),
+				max: getter<number | undefined>(props.viewer?.max),
+			},
+			text: {
+				target: getter<string | undefined>(props.text?.target),
+				container: getter(props.text?.container),
+			},
+		};
 
-		this.broadcast = new Broadcast(this.in);
+		this.broadcast = new Broadcast({ ...this.in, tail: this.#tail });
 		this.#signals.cleanup(() => this.broadcast.close());
 
 		const videoSource = new Video.Source({
 			broadcast: this.broadcast,
-			target: this.in.target,
-			supported: Video.Decoder.supported,
-			probe: this.in.probe,
+			target: this.in.video.target,
+			rate: this.#videoRate,
 		});
 		const audioSource = new Audio.Source({
 			broadcast: this.broadcast,
-			supported: Audio.Decoder.supported,
+			target: this.in.audio.target,
 		});
 		this.#signals.cleanup(() => {
 			videoSource.close();
 			audioSource.close();
 		});
 
-		this.text = new Text.Source({ broadcast: this.broadcast, target: this.in.captions });
+		this.text = new Text.Source({ broadcast: this.broadcast, target: this.in.text.target });
 		this.#signals.cleanup(() => this.text.close());
 
-		this.sync = new Sync({ delay: this.in.delay, buffer: this.in.buffer, probe: this.in.probe });
+		this.sync = new Sync({ delay: this.in.delay, lookahead: this.in.lookahead, stretch: this.in.stretch });
 		this.#signals.cleanup(() => this.sync.close());
 
-		this.video = new Video.Decoder({ source: videoSource, sync: this.sync, enabled: this.#videoEnabled });
-		this.audio = new Audio.Decoder({ source: audioSource, sync: this.sync, enabled: this.#audioEnabled });
+		this.video = new Video.Decoder({
+			source: videoSource,
+			sync: this.sync,
+			enabled: this.#videoEnabled,
+			priority: this.in.video.priority,
+		});
+		this.audio = new Audio.Decoder({
+			source: audioSource,
+			sync: this.sync,
+			enabled: this.#audioEnabled,
+			priority: this.in.audio.priority,
+		});
 		this.#signals.cleanup(() => {
 			this.video.close();
 			this.audio.close();
 		});
 
 		this.emitter = new Audio.Emitter({
-			source: this.audio,
-			volume: this.in.volume,
-			muted: this.in.muted,
+			decoder: this.audio,
+			volume: this.in.audio.volume,
+			muted: this.in.audio.muted,
 			paused: this.in.paused,
 		});
 		this.renderer = new Video.Renderer({
 			decoder: this.video,
-			canvas: this.in.canvas,
-			visible: this.in.visible,
+			canvas: this.in.video.canvas,
+			visible: this.in.video.visible,
+			backend: this.in.video.backend,
 		});
 		this.#signals.cleanup(() => {
 			this.emitter.close();
@@ -146,10 +218,49 @@ export class Player {
 		this.textRenderer = new Text.Renderer({
 			source: this.text,
 			sync: this.sync,
-			container: this.in.container,
+			container: this.in.text.container,
 			enabled: this.#captionsEnabled,
 		});
 		this.#signals.cleanup(() => this.textRenderer.close());
+
+		// Claim only for the media being downloaded, so a hidden or muted player asks for less.
+		const audioBitrate = this.#signals.computed((effect) =>
+			effect.get(this.#audioEnabled) ? (effect.get(audioSource.out.config)?.bitrate ?? 0) : 0,
+		);
+		const max = this.#signals.computed((effect) => {
+			const video = effect.get(this.#videoEnabled);
+			if (!video && !effect.get(this.#audioEnabled)) return 0;
+			const override = effect.get(this.in.viewer.max);
+			if (override !== undefined) return override;
+			const audio = effect.get(audioBitrate) ?? 0;
+			return video ? (effect.get(videoSource.out.ceiling) ?? 0) + audio : audio;
+		});
+		const grant = holdViewer(this.#signals, this.in.viewer.viewers, max);
+
+		// Video spends what the grant leaves after the audio it covers. A grant that excludes video,
+		// while video isn't downloading, says nothing about it, so selection holds its last rate.
+		this.#signals.run((effect) => {
+			const rate = effect.get(this.#videoEnabled) ? effect.get(grant) : undefined;
+			effect.set(
+				this.#videoRate,
+				rate === undefined ? undefined : Math.max(0, rate - (effect.get(audioBitrate) ?? 0)),
+			);
+		});
+
+		// A finished broadcast stays live while the media being played has some of it left, so it reads
+		// offline only once playback reached the end. Media not downloading has nothing to play.
+		this.#signals.run((effect) => {
+			const video =
+				effect.get(this.#videoEnabled) &&
+				effect.get(videoSource.out.config) !== undefined &&
+				!effect.get(this.video.out.ended);
+			const audio =
+				effect.get(this.#audioEnabled) &&
+				!effect.get(this.sync.out.instant) &&
+				effect.get(audioSource.out.config) !== undefined &&
+				!effect.get(this.audio.out.ended);
+			this.#tail.set(video || audio);
+		});
 
 		this.#signals.run((effect) => {
 			this.#captionsEnabled.set(effect.get(this.in.enabled) && !effect.get(this.in.paused));
@@ -165,7 +276,7 @@ export class Player {
 				this.#videoEnabled.set(visible);
 			} else {
 				// Keep downloading a paused poster until a frame is painted, then stop.
-				this.#videoEnabled.set(visible && !effect.get(this.renderer.out.frame));
+				this.#videoEnabled.set(visible && !effect.get(this.renderer.painted));
 			}
 		});
 	}

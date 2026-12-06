@@ -12,7 +12,7 @@
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
-bun install --frozen-lockfile
+uv run --no-project python sh/js/install.py frozen
 cd drafts
 
 if grep -n "$(printf '\t')" draft-*.md; then
@@ -31,6 +31,6 @@ for f in draft-*.md; do
 done
 
 for f in moq-e2ee-*.ts; do
-    bun tsc --noEmit --skipLibCheck --target esnext --module esnext --moduleResolution bundler --types bun "$f"
+    bun tsc --ignoreConfig --noEmit --skipLibCheck --target esnext --module esnext --moduleResolution bundler --allowImportingTsExtensions --types bun "$f"
     bun "$f"
 done

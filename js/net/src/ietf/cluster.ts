@@ -1,5 +1,5 @@
 /**
- * The MoQ Cluster extension (draft-lcurley-moq-cluster-01).
+ * The MoQ Cluster extension (draft-lcurley-moq-cluster).
  *
  * moq-transport carries no routing information, so a peer cannot tell whether an
  * advertisement already passed through us. This extension adds it:
@@ -11,11 +11,11 @@
  *   and a PUBLISH_NAMESPACE is repriced with the same parameters on a REQUEST_UPDATE.
  *
  * These are the semantics moq-lite carries natively on every announcement (see
- * `lite/announce.ts`); this module is the moq-transport binding, negotiated on draft-17+
+ * `lite/announce.ts`); this module is the moq-transport binding, negotiated on draft-18+
  * only, where SETUP is a Key-Value-Pair block.
  *
  * A broadcast we produce carries a single-entry HOP_PATH and a cost of 0, and a route we
- * forward carries its own hop chain and warm cost with our id appended. What we get out of
+ * forward carries its own hop chain and static cost with our id appended. What we get out of
  * declaring is also the other direction. A relay that knows our Hop ID withholds the advertisements that already flowed
  * through us, so publishing a broadcast no longer announces it back to us, which is what
  * moq-lite has always done with its own hop chain.
@@ -25,24 +25,11 @@
  */
 
 import { ProtocolViolation, reason } from "../error.ts";
-import { type Hop, HopSchema, MAX_HOPS, UNKNOWN_HOP } from "../hop.ts";
-import type { Reader } from "../stream.ts";
+import { type Hop, MAX_HOPS, toHop, UNKNOWN_HOP } from "../hop.ts";
 import * as Varint from "../varint.ts";
-import { Parameters, SetupOption, type SetupOptions } from "./parameters.ts";
-import { type IetfVersion, Version } from "./version.ts";
-
-/**
- * Whether a version can negotiate the extension.
- *
- * Draft-17 is the first with the unified SETUP: a bare Key-Value-Pair block that a new
- * option slots into without touching the message shape. Earlier drafts exchange SETUP over
- * the legacy control stream, which this extension does not cover.
- *
- * @internal
- */
-export function supported(version: IetfVersion): boolean {
-	return version !== Version.DRAFT_14 && version !== Version.DRAFT_15 && version !== Version.DRAFT_16;
-}
+// Type-only: SETUP loads eagerly and must not pull in the message parameter codec.
+import type { Parameters } from "./parameters.ts";
+import { SetupOption, type SetupOptions } from "./setup_options.ts";
 
 /**
  * The Hop IDs this session declared, one per direction.
@@ -102,13 +89,11 @@ export interface Update {
  *
  * @internal
  */
-export function fromSetup(params: SetupOptions, version: IetfVersion): Hop | undefined {
-	if (!supported(version)) return undefined;
-
+export function fromSetup(params: SetupOptions): Hop | undefined {
 	// 0 is legal: the peer speaks the extension but withholds its identity.
 	const value = params.getVarint(SetupOption.HopId);
 	if (value === undefined) return undefined;
-	return fromWire(value);
+	return toHop(value);
 }
 
 /**
@@ -116,8 +101,7 @@ export function fromSetup(params: SetupOptions, version: IetfVersion): Hop | und
  *
  * @internal
  */
-export function intoSetup(params: SetupOptions, self: Hop, version: IetfVersion) {
-	if (!supported(version)) return;
+export function intoSetup(params: SetupOptions, self: Hop) {
 	params.setVarint(SetupOption.HopId, self);
 }
 
@@ -161,31 +145,26 @@ export function loops(advert: Advert, self: Hop): boolean {
 }
 
 /**
- * Write an advertisement's parameters, ready to encode onto the wire.
+ * Write an advertisement's parameters into `params`, ready to encode onto the wire.
  *
  * @internal
  */
-export function intoParams(advert: Advert): Parameters {
-	const params = new Parameters();
+export function intoParams(advert: Advert, params: Parameters) {
 	params.hopPath = encodeHops(advert.hops);
 
 	// Absent means 0, so a free path sends nothing.
 	if (advert.cost !== 0n) params.routeCost = advert.cost;
-
-	return params;
 }
 
 /**
- * Write a REQUEST_UPDATE's parameters: only what changed, and a cost of 0 explicitly,
- * since an omitted parameter keeps its value.
+ * Write a REQUEST_UPDATE's parameters into `params`: only what changed, and a cost of 0
+ * explicitly, since an omitted parameter keeps its value.
  *
  * @internal
  */
-export function updateIntoParams(update: Update): Parameters {
-	const params = new Parameters();
+export function updateIntoParams(update: Update, params: Parameters) {
 	if (update.hops !== undefined) params.hopPath = encodeHops(update.hops);
 	if (update.cost !== undefined) params.routeCost = update.cost;
-	return params;
 }
 
 /** Write a HOP_PATH value: the entries fill it with no count of their own, framed by the
@@ -201,26 +180,6 @@ function encodeHops(hops: Hop[]): Uint8Array {
 		offset += hop.length;
 	}
 	return value;
-}
-
-/**
- * Read the parameters a negotiated session puts on every advertisement.
- *
- * The parameter block is mandatory there, so a message that ends before it (the base form)
- * or one whose block does not parse is the peer's violation, same as a block that parses but
- * carries no HOP_PATH.
- *
- * @internal
- */
-export async function decodeParams(r: Reader, version: IetfVersion): Promise<Advert> {
-	let params: Parameters;
-	try {
-		params = await Parameters.decode(r, version);
-	} catch (err) {
-		throw new ProtocolViolation(reason(err), { cause: err });
-	}
-
-	return fromParams(params);
 }
 
 /**
@@ -267,15 +226,6 @@ export function apply(held: Advert, update: Update): Advert {
 	return { hops: update.hops ?? held.hops, cost: update.cost ?? held.cost };
 }
 
-/**
- * Read a Hop ID off the wire. The draft gives it the full 64-bit varint range, but a
- * {@link Hop} on this release line is 62 bits, so a wider id reads as {@link UNKNOWN_HOP}:
- * it identifies nothing, which costs loop detection through that hop instead of the session.
- */
-function fromWire(value: bigint): Hop {
-	return value >= 1n << 62n ? UNKNOWN_HOP : HopSchema.parse(value);
-}
-
 /** Read a HOP_PATH value: bare varints filling the parameter, with no count of their own. */
 function decodeHops(value: Uint8Array): Hop[] {
 	const hops: Hop[] = [];
@@ -283,7 +233,7 @@ function decodeHops(value: Uint8Array): Hop[] {
 	while (rest.length > 0) {
 		// A short read here means the entries did not exactly fill the length.
 		const [hop, remain] = Varint.decodeLeadingOnes(rest);
-		hops.push(fromWire(hop));
+		hops.push(toHop(hop));
 		rest = remain;
 
 		// Bail before the buffer does: a hostile length would otherwise cost us one

@@ -1,8 +1,10 @@
-import { Time } from "@moq/net";
-import type { FromWorker, ToWorker } from "./capture-worker";
-// Compiled and inlined as a blob URL by Vite.
-import CaptureWorker from "./capture-worker.ts?worker&inline";
-import type { StreamTrack } from "./types";
+import { Duration, Instant, now } from "@moq/clock";
+import { hosted } from "../assets.ts";
+import * as MediaClock from "../media-clock.ts";
+import type { FromWorker, ToWorker } from "./capture-worker.ts";
+// A blob: URL, or a hosted file when assets() is set; see vite-plugin-worklet.
+import CaptureWorker from "./capture-worker.ts?worklet";
+import type { StreamTrack } from "./types.ts";
 
 /**
  * Turns a camera track into a stream of frames, using the best pipeline the engine has.
@@ -14,46 +16,54 @@ export function TrackProcessor(track: StreamTrack): ReadableStream<VideoFrame> {
 	// Chrome exposes MediaStreamTrackProcessor on the window, so use it directly.
 	if ("MediaStreamTrackProcessor" in self) {
 		const input: ReadableStream<VideoFrame> = new MediaStreamTrackProcessor({ track }).readable;
-		return input.pipeThrough(rewrite());
+		return rewrite(input);
 	}
 
-	// Safari and Firefox expose it only inside a dedicated worker, which means spawning one to find
-	// out. Defer the choice to the first pull instead of making every caller await it.
+	// Safari exposes it only inside a dedicated worker, which means spawning one to find out; Firefox
+	// (157) has none and falls back to a <video>. Defer the choice to the first pull instead of making
+	// every caller await it.
 	return deferred(async () => (await workerProcessor(track)) ?? videoProcessor(track));
 }
 
-// Cached so repeated support checks don't each spawn a worker.
-let probe: Promise<boolean> | undefined;
+// Cached so repeated support checks don't each spawn a worker. Keyed on the assets base, because a
+// blob: worker refused by the CSP says nothing about the hosted file that assets() switches to.
+let probe: { base: URL | undefined; supported: Promise<boolean> } | undefined;
 
 /** Whether this engine can capture via a native MediaStreamTrackProcessor in a worker. */
 export async function workerSupported(): Promise<boolean> {
-	probe ??= spawn().then((worker) => {
-		worker?.close();
-		return worker !== undefined;
-	});
+	const base = hosted.url;
+	if (probe === undefined || probe.base !== base) {
+		const supported = spawn().then((worker) => {
+			worker?.close();
+			return worker !== undefined;
+		});
+		probe = { base, supported };
+	}
 
-	return probe;
+	return probe.supported;
 }
 
-// Maps capture timestamps onto our wall clock so audio and video share one epoch. The first frame
-// pins the two clocks together; everything after it keeps its spacing.
+// Maps capture timestamps onto the media clock so audio and video share one epoch. The first frame
+// pins the two clocks together; everything after it keeps its spacing, plus however far the media
+// clock has slewed off the installed clock since, which the source's timestamps also run on.
 class Epoch {
-	// The source timestamp we anchored on, and our wall clock at that moment in microseconds.
+	// The source timestamp we anchored on, and the installed clock at that moment in microseconds.
 	#base?: number;
 	#zero = 0;
 
 	// Whether the source clock is stuck, decided on the second frame.
 	#stuck?: boolean;
 
-	// `at` is when the frame arrived, in milliseconds on our performance.now() timebase. For the
-	// first frame it has to be measured as close to capture as possible: whatever delay sits between
-	// capture and the anchor becomes a permanent audio/video offset.
-	stamp(frame: VideoFrame, at: number): VideoFrame {
-		const arrived = at * 1000;
+	// `at` is when the frame arrived on the installed clock. For the first frame it has to be
+	// measured as close to capture as possible: whatever delay sits between capture and the anchor
+	// becomes a permanent audio/video offset.
+	stamp(frame: VideoFrame, at: Instant): VideoFrame {
+		const instant = at.since(Instant.ZERO).asMicros();
+		const arrived = MediaClock.capture(at).asMicros();
 
 		if (this.#base === undefined) {
 			this.#base = frame.timestamp;
-			this.#zero = arrived;
+			this.#zero = instant;
 		} else if (this.#stuck === undefined) {
 			// WebKit stamps every frame off a canvas capture track with 0, which would collapse the
 			// whole stream onto one instant. One frame is enough to tell: a real capture clock always
@@ -63,7 +73,12 @@ class Epoch {
 
 		// A stuck source leaves arrival time as the only clock we have, which is what the <video>
 		// fallback uses anyway.
-		const timestamp = this.#stuck ? arrived : frame.timestamp - this.#base + this.#zero;
+		// Whole microseconds, like the integer a VideoFrame stores: the float error in the clock
+		// arithmetic would otherwise land a frame a hair under its mark, which a browser truncates a
+		// whole microsecond early.
+		const timestamp = Math.round(
+			this.#stuck ? arrived : frame.timestamp - this.#base + this.#zero + (arrived - instant),
+		);
 
 		const stamped = new VideoFrame(frame, { timestamp });
 		frame.close();
@@ -72,14 +87,25 @@ class Epoch {
 }
 
 // Stamps frames as they arrive, for pipelines that deliver straight to us.
-function rewrite(): TransformStream<VideoFrame, VideoFrame> {
+function rewrite(source: ReadableStream<VideoFrame>): ReadableStream<VideoFrame> {
 	const epoch = new Epoch();
-
-	return new TransformStream<VideoFrame>({
-		transform(frame, controller) {
-			controller.enqueue(epoch.stamp(frame, performance.now()));
+	const reader = source.getReader();
+	let cancelled = false;
+	return new ReadableStream<VideoFrame>(
+		{
+			async pull(controller) {
+				const { value } = await reader.read();
+				if (cancelled) value?.close();
+				else if (value) controller.enqueue(epoch.stamp(value, now()));
+				else controller.close();
+			},
+			async cancel(reason) {
+				cancelled = true;
+				await reader.cancel(reason);
+			},
 		},
-	});
+		{ highWaterMark: 0 },
+	);
 }
 
 // Runs the native MediaStreamTrackProcessor in a worker, returning undefined if the engine doesn't
@@ -104,31 +130,45 @@ async function workerProcessor(source: StreamTrack): Promise<ReadableStream<Vide
 	}
 
 	const epoch = new Epoch();
+	let cancelled = false;
 
-	return new ReadableStream<VideoFrame>({
-		async pull(controller) {
-			worker.post({ type: "pull" });
+	return new ReadableStream<VideoFrame>(
+		{
+			async pull(controller) {
+				worker.post({ type: "pull" });
 
-			const msg = await worker.next();
-			switch (msg.type) {
-				case "frame":
-					// Anchor on when the worker read the frame, not when we got around to handling
-					// the message, so a busy main thread can't skew video against audio.
-					controller.enqueue(epoch.stamp(msg.frame, msg.at - performance.timeOrigin));
+				const msg = await worker.next();
+				if (cancelled) {
+					if (msg.type === "frame") msg.frame.close();
 					return;
-				case "done":
-					worker.close();
-					controller.close();
-					return;
-				default:
-					worker.close();
-					throw new Error(msg.type === "error" ? msg.message : `unexpected message: ${msg.type}`);
-			}
+				}
+				switch (msg.type) {
+					case "frame": {
+						// Anchor on when the worker read the frame, not when we got around to handling
+						// the message, so a busy main thread can't skew video against audio. The worker's
+						// realm has its own origin, so the shared Unix-anchored time origin translates it
+						// onto the host clock.
+						// biome-ignore lint/style/noRestrictedGlobals: a cross-realm origin, not a clock read.
+						const at = Duration.millis(Math.max(msg.at - performance.timeOrigin, 0));
+						controller.enqueue(epoch.stamp(msg.frame, Instant.ZERO.saturatingAdd(at)));
+						return;
+					}
+					case "done":
+						worker.close();
+						controller.close();
+						return;
+					default:
+						worker.close();
+						throw new Error(msg.type === "error" ? msg.message : `unexpected message: ${msg.type}`);
+				}
+			},
+			cancel() {
+				cancelled = true;
+				worker.close();
+			},
 		},
-		cancel() {
-			worker.close();
-		},
-	});
+		{ highWaterMark: 0 },
+	);
 }
 
 // A live capture worker, one request in flight at a time.
@@ -139,19 +179,26 @@ type Handle = {
 };
 
 // Starts a capture worker and waits for its support report, returning undefined when the engine has
-// no MediaStreamTrackProcessor in a worker either.
+// no MediaStreamTrackProcessor in a worker either, and throwing when a hosted file fails to load.
 async function spawn(): Promise<Handle | undefined> {
+	const base = hosted.url;
 	let worker: Handle;
 
 	try {
-		worker = handle(new CaptureWorker());
+		worker = handle(new Worker(await CaptureWorker(base)));
 	} catch (err) {
-		// A strict CSP can refuse blob: workers, so treat it like an engine without the API.
+		// A strict CSP can refuse blob: workers, so treat it like an engine without the API. A hosted
+		// file that fails to load reports through onerror instead.
 		console.warn("moq-publish: failed to start the capture worker", err);
 		return undefined;
 	}
 
 	const ready = await worker.next();
+	if (ready.type === "error" && base) {
+		// The page opted into hosted files, so a load failure is a broken deploy, not a missing API.
+		worker.close();
+		throw new Error(`moq-publish: failed to load the hosted capture worker from ${base}: ${ready.message}`);
+	}
 	if (ready.type !== "ready" || !ready.supported) {
 		worker.close();
 		return undefined;
@@ -210,36 +257,48 @@ function videoProcessor(track: StreamTrack): ReadableStream<VideoFrame> {
 	let video: HTMLVideoElement;
 	let handle: number | undefined;
 
-	return new ReadableStream<VideoFrame>({
-		async start() {
-			video = document.createElement("video") as HTMLVideoElement;
-			video.srcObject = new MediaStream([track]);
-			await Promise.all([
-				video.play(),
-				new Promise((r) => {
-					video.onloadedmetadata = r;
-				}),
-			]);
-		},
-		async pull(controller) {
-			// requestVideoFrameCallback fires once per frame the camera actually delivers, so we
-			// sample its true cadence rather than racing a wall clock: Safari and Firefox clamp
-			// performance.now() to whole milliseconds, which can't express a 33.333ms period.
-			await new Promise<void>((resolve) => {
-				handle = video.requestVideoFrameCallback((now, metadata) => {
-					// captureTime is the frame's capture instant; both it and now are on the
-					// performance.now() timebase, so audio and video stay on one epoch.
-					const timestamp = (metadata.captureTime ?? now) as Time.Milli;
-					controller.enqueue(new VideoFrame(video, { timestamp: Time.Micro.fromMilli(timestamp) }));
-					resolve();
+	return new ReadableStream<VideoFrame>(
+		{
+			async start() {
+				video = document.createElement("video") as HTMLVideoElement;
+				// Autoplay policies refuse play() on an unmuted element without a user gesture, even one
+				// with no audio track, so mute it: it carries the video track alone. Inline keeps iOS from
+				// taking it fullscreen.
+				video.muted = true;
+				video.playsInline = true;
+				video.srcObject = new MediaStream([track]);
+				await Promise.all([
+					video.play(),
+					new Promise((r) => {
+						video.onloadedmetadata = r;
+					}),
+				]);
+			},
+			async pull(controller) {
+				// requestVideoFrameCallback fires once per frame the camera actually delivers, so we
+				// sample its true cadence rather than racing a wall clock: Safari and Firefox clamp
+				// performance.now() to whole milliseconds, which can't express a 33.333ms period.
+				await new Promise<void>((resolve) => {
+					handle = video.requestVideoFrameCallback((now, metadata) => {
+						// captureTime is the frame's capture instant; both it and now are DOM timestamps,
+						// which the host clock shares, so they map onto the media clock audio uses too.
+						const at = Instant.ZERO.saturatingAdd(
+							Duration.millis(Math.max(metadata.captureTime ?? now, 0)),
+						);
+						controller.enqueue(
+							new VideoFrame(video, { timestamp: Math.round(MediaClock.capture(at).asMicros()) }),
+						);
+						resolve();
+					});
 				});
-			});
+			},
+			cancel() {
+				if (handle !== undefined) video.cancelVideoFrameCallback(handle);
+				if (video) video.srcObject = null;
+			},
 		},
-		cancel() {
-			if (handle !== undefined) video.cancelVideoFrameCallback(handle);
-			if (video) video.srcObject = null;
-		},
-	});
+		{ highWaterMark: 0 },
+	);
 }
 
 // Wraps a stream that can only be built asynchronously, without making the caller await it.
@@ -247,32 +306,36 @@ function deferred(open: () => Promise<ReadableStream<VideoFrame>>): ReadableStre
 	let reader: ReadableStreamDefaultReader<VideoFrame> | undefined;
 	let cancelled = false;
 
-	return new ReadableStream<VideoFrame>({
-		// Nothing is pulled until this settles, so the source is always ready by the first pull.
-		async start() {
-			const stream = await open();
+	return new ReadableStream<VideoFrame>(
+		{
+			// Nothing is pulled until this settles, so the source is always ready by the first pull.
+			async start() {
+				const stream = await open();
 
-			// Cancelled while we were opening, so throw it away instead of reading from it.
-			if (cancelled) {
-				await stream.cancel();
-				return;
-			}
+				// Cancelled while we were opening, so throw it away instead of reading from it.
+				if (cancelled) {
+					await stream.cancel();
+					return;
+				}
 
-			reader = stream.getReader();
-		},
-		async pull(controller) {
-			if (!reader) {
-				controller.close();
-				return;
-			}
+				reader = stream.getReader();
+			},
+			async pull(controller) {
+				if (!reader) {
+					controller.close();
+					return;
+				}
 
-			const { value } = await reader.read();
-			if (!value) controller.close();
-			else controller.enqueue(value);
+				const { value } = await reader.read();
+				if (cancelled) value?.close();
+				else if (!value) controller.close();
+				else controller.enqueue(value);
+			},
+			async cancel(reason) {
+				cancelled = true;
+				await reader?.cancel(reason);
+			},
 		},
-		async cancel(reason) {
-			cancelled = true;
-			await reader?.cancel(reason);
-		},
-	});
+		{ highWaterMark: 0 },
+	);
 }

@@ -5,29 +5,36 @@
 //! supplies the certificate chain to serve, loaded from disk or self-signed on
 //! startup, and optionally the roots that authenticate mTLS clients.
 //!
-//! Certificates, keys, and custom root CAs loaded from disk are hot reloaded for
-//! new handshakes. [`Certificates`] reads the current served set back out.
+//! With the `watch` feature (on by default), certificates, keys, and custom root CAs
+//! loaded from disk are hot reloaded for new handshakes; without it they are read once.
+//! [`Certificates`] reads the current served set back out.
 
-#[cfg(all(feature = "watch", feature = "_certs"))]
 use crate::abort::AbortOnDrop;
 use crate::crypto;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
-#[cfg(feature = "_certs")]
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::{fs, io};
 
-#[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
 use rustls::pki_types::PrivatePkcs8KeyDer;
 
 /// Errors loading or generating TLS certificates and keys.
 ///
-/// Shared by the client TLS config and noq server.
+/// Shared by the client TLS config and QUIC server.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+	/// The crypto provider has no TLS 1.3 SHA-256 suite, so it can't compute SHA-256 fingerprints.
+	#[error("the crypto provider has no TLS 1.3 SHA-256 cipher suite")]
+	NoSha256,
+	/// Certificate reload monitoring could not be started.
+	#[error("failed to watch TLS material: {0}")]
+	Watch(String),
+	/// A shared TLS policy was combined with another configured identity.
+	#[error("a shared TLS policy cannot be combined with listen.tls settings")]
+	ConflictingServe,
 	/// A certificate file couldn't be opened, usually a bad path or permissions.
 	#[error("failed to open certificate file")]
 	Open(#[source] std::io::Error),
@@ -44,6 +51,16 @@ pub enum Error {
 	#[error("failed to parse private key")]
 	Key(#[source] rustls::pki_types::pem::Error),
 
+	/// A private key file parsed as PEM but its key couldn't be loaded, e.g. malformed or unsupported.
+	#[error("failed to load private key {}", key.display())]
+	LoadKey {
+		/// Path of the private key file.
+		key: PathBuf,
+		/// Why the crypto provider refused it. Boxed for the same reason as in [`Error::KeyMismatch`].
+		#[source]
+		source: Box<rustls::Error>,
+	},
+
 	/// A PEM file parsed cleanly but held no certificates.
 	#[error("no certificates found")]
 	Empty,
@@ -51,6 +68,10 @@ pub enum Error {
 	/// A root PEM file parsed cleanly but held no certificates, so it would trust nothing.
 	#[error("no roots found in {}", .0.display())]
 	EmptyRoots(PathBuf),
+
+	/// A listener requires client certificates but names no root to verify them.
+	#[error("a required client certificate needs a root to verify it against")]
+	RequireRoots,
 
 	/// Nothing is configured that could ever verify a server certificate.
 	#[error(
@@ -79,16 +100,15 @@ pub enum Error {
 	)]
 	ConflictingClientAuth,
 
-	/// Client pinning was combined with client CA roots. Pinning bypasses the chain,
-	/// so one of the two would be silently ignored.
-	#[error("a client fingerprint allowlist cannot be combined with client CA roots: pinning bypasses CA verification")]
-	PeersWithRoots,
-
 	/// Trust material was configured alongside the flag that ignores all of it.
 	#[error(
 		"--connect-tls-insecure cannot be combined with --connect-tls-fingerprint, --connect-tls-root or --connect-tls-system-roots: it accepts every certificate, so the trust material would be ignored"
 	)]
 	DisableVerifyWithTrust,
+
+	/// A TLS server name, from the URL host or the host name override, is not a valid DNS name or IP address.
+	#[error("invalid TLS host name: {0}")]
+	InvalidHostName(String),
 
 	/// A root certificate parsed as PEM but rustls rejected it as a trust anchor.
 	#[error("failed to add root certificate")]
@@ -98,10 +118,6 @@ pub enum Error {
 	#[cfg(target_os = "android")]
 	#[error("failed to initialize the Android platform verifier")]
 	AndroidInit(#[source] jni::errors::Error),
-
-	/// rustls rejected the mTLS client certificate and key, e.g. they don't match.
-	#[error("failed to configure client certificate")]
-	ClientAuth(#[source] rustls::Error),
 
 	/// Only one half of the mTLS client identity was given; it needs both a cert and a key.
 	#[error("both --connect-tls-cert and --connect-tls-key must be provided")]
@@ -115,24 +131,32 @@ pub enum Error {
 	#[error("must provide at least one cert/key pair or generate entry")]
 	NoCertSource,
 
-	/// A server cert/key pair was paired up by index but the key isn't the certificate's.
+	/// An external resolver was combined with another certificate source, which it would hide.
+	#[error("a certificate resolver cannot be combined with cert, key, generate, or identity")]
+	ConflictingResolver,
+
+	/// A certificate file and key file were paired but the key isn't the certificate's.
 	#[error("private key {} doesn't match certificate {}", key.display(), cert.display())]
 	KeyMismatch {
 		/// Path of the private key file.
 		key: PathBuf,
 		/// Path of the certificate file it was paired with.
 		cert: PathBuf,
-		/// Why rustls says the two don't match.
+		/// Why rustls says the two don't match. Boxed since the paths are
+		/// larger on Windows, where unboxed it trips clippy's `result_large_err`.
 		#[source]
-		source: rustls::Error,
+		source: Box<rustls::Error>,
 	},
+
+	/// The session secret log could not be opened as a private regular file.
+	#[error("failed to open private TLS key log")]
+	KeyLog(#[source] std::io::Error),
 
 	/// A rustls error with no more specific context, e.g. building a config.
 	#[error(transparent)]
 	Rustls(#[from] rustls::Error),
 
 	/// The mTLS client-certificate verifier couldn't be built from the configured roots.
-	#[cfg(feature = "_certs")]
 	#[error("failed to build client certificate verifier")]
 	ClientVerifier(#[source] rustls::server::VerifierBuilderError),
 
@@ -141,13 +165,13 @@ pub enum Error {
 	ServerVerifier(#[source] rustls::client::VerifierBuilderError),
 
 	/// Generating a self-signed certificate failed.
-	#[cfg(feature = "_certs")]
 	#[error("failed to generate a self-signed certificate: {0}")]
 	Rcgen(String),
 
-	/// The crate was built without a crypto provider, so no TLS is possible.
-	#[error("no crypto provider available; enable aws-lc-rs or ring feature")]
-	NoCryptoProvider,
+	/// A client certificate chain held more candidate paths than certificate path
+	/// building allows, so its lineage could not be traced in full.
+	#[error("the client certificate chain is too complex to trace: {0}")]
+	Lineage(String),
 
 	/// The section was parsed from released spellings that no longer work. The
 	/// payload is the migration to print.
@@ -155,7 +179,6 @@ pub enum Error {
 	Deprecated(crate::cli::Deprecated),
 }
 
-#[cfg(feature = "_certs")]
 crate::error::from_message! {
 	rcgen::Error => Rcgen,
 }
@@ -191,16 +214,46 @@ fn read_roots(paths: &[PathBuf]) -> Result<Vec<CertificateDer<'static>>> {
 	Ok(roots)
 }
 
+/// Load a certificate chain and its private key, refusing a key that doesn't sign the leaf.
+fn load_key_pair(
+	provider: &crypto::Provider,
+	chain_path: &Path,
+	key_path: &Path,
+) -> Result<Arc<rustls::sign::CertifiedKey>> {
+	let chain = read_certs(chain_path)?;
+	if chain.is_empty() {
+		return Err(Error::Empty);
+	}
+
+	let key = PrivateKeyDer::from_pem_file(key_path).map_err(Error::Key)?;
+	let signer = provider
+		.key_provider
+		.load_private_key(key)
+		.map_err(|source| Error::LoadKey {
+			key: key_path.to_path_buf(),
+			source: Box::new(source),
+		})?;
+	let certified = rustls::sign::CertifiedKey::new(chain, signer);
+	certified.keys_match().map_err(|source| Error::KeyMismatch {
+		key: key_path.to_path_buf(),
+		cert: chain_path.to_path_buf(),
+		source: Box::new(source),
+	})?;
+
+	Ok(Arc::new(certified))
+}
+
 // ── Certified ───────────────────────────────────────────────────────
 
 /// A certificate chain and its rustls signing key.
-#[cfg(feature = "_certs")]
 pub(crate) struct Certified {
 	/// The chain and its rustls signer, in leaf-first order.
 	pub rustls: Arc<rustls::sign::CertifiedKey>,
+	/// The leaf's SHA-256 fingerprint, hex encoded, on the provider that loaded the key, or `None`
+	/// when that provider has no TLS 1.3 SHA-256 suite.
+	pub fingerprint: Option<String>,
 }
 
-#[cfg(feature = "_certs")]
 impl Certified {
 	/// Load `chain` and `key`, building the rustls signer and keeping the DER.
 	pub(crate) fn new(
@@ -209,9 +262,18 @@ impl Certified {
 		key: PrivateKeyDer<'static>,
 	) -> Result<Self> {
 		let signer = provider.key_provider.load_private_key(key.clone_key())?;
-		Ok(Self {
-			rustls: Arc::new(rustls::sign::CertifiedKey::new(chain, signer)),
-		})
+		Ok(Self::signed(
+			provider,
+			Arc::new(rustls::sign::CertifiedKey::new(chain, signer)),
+		))
+	}
+
+	/// Wrap a loaded signer, fingerprinting its leaf on `provider`.
+	fn signed(provider: &crypto::Provider, rustls: Arc<rustls::sign::CertifiedKey>) -> Self {
+		let fingerprint = crypto::sha(provider)
+			.ok()
+			.map(|sha| hex::encode(sha.hash(rustls.cert[0].as_ref())));
+		Self { rustls, fingerprint }
 	}
 
 	/// The leaf certificate, which is what a fingerprint identifies.
@@ -222,7 +284,6 @@ impl Certified {
 	}
 }
 
-#[cfg(feature = "_certs")]
 impl fmt::Debug for Certified {
 	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
 		// Never derive: the DER private key would print in full.
@@ -247,14 +308,12 @@ impl fmt::Debug for Certified {
 /// Set it on [`Listen::identity`] to serve it and [`Connect::identity`] to
 /// present it. Generated in memory and never written to disk, so it lasts as
 /// long as the process and a restart is a new principal.
-#[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
 #[derive(Clone)]
 pub struct Identity {
 	key: Arc<Certified>,
 	fingerprint: String,
 }
 
-#[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
 impl Identity {
 	/// Generate a fresh identity, valid for `hostnames`.
 	///
@@ -265,15 +324,15 @@ impl Identity {
 		let hostnames: Vec<String> = hostnames.into_iter().map(Into::into).collect();
 		let provider = crypto::provider();
 		let key = Arc::new(generate(&provider, &hostnames)?);
-		let fingerprint = hex::encode(crypto::sha256(&provider, key.leaf().as_ref()));
+		// An identity exists to be pinned, so it needs a fingerprint.
+		let fingerprint = key.fingerprint.clone().ok_or(Error::NoSha256)?;
 		Ok(Self { key, fingerprint })
 	}
 
 	/// The certificate's SHA-256 fingerprint, hex encoded.
 	///
-	/// This is what peers pin, in [`Connect::fingerprint`] to reach this process
-	/// and in [`Peers`] to let it in. The same value [`Certificates::fingerprints`]
-	/// reports for the served certificate.
+	/// This is what peers pin in [`Connect::fingerprint`] to reach this process.
+	/// The same value [`Certificates::fingerprints`] reports for the served certificate.
 	pub fn fingerprint(&self) -> &str {
 		&self.fingerprint
 	}
@@ -284,7 +343,6 @@ impl Identity {
 	}
 }
 
-#[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
 impl fmt::Debug for Identity {
 	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
 		formatter
@@ -294,12 +352,10 @@ impl fmt::Debug for Identity {
 	}
 }
 
-/// Presents one fixed [`Identity`] whenever a server asks for a client certificate.
-#[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
+/// Presents one fixed client certificate whenever a server asks for one.
 #[derive(Debug)]
 struct IdentityResolver(Arc<rustls::sign::CertifiedKey>);
 
-#[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
 impl rustls::client::ResolvesClientCert for IdentityResolver {
 	fn resolve(
 		&self,
@@ -316,66 +372,41 @@ impl rustls::client::ResolvesClientCert for IdentityResolver {
 	}
 }
 
-/// The client certificates a listener accepts, pinned by SHA-256 fingerprint.
+/// Presents the latest valid client certificate and key loaded from disk.
 ///
-/// The CA-rooted alternative ([`Listen::root`]) needs an authority to issue the
-/// certificates; this needs only the fingerprints, which suits a peer mesh where
-/// membership changes as peers appear and go away. Cheap to clone, and every
-/// handshake reads the current set, so a caller holds one handle and edits it as
-/// its peer list changes.
-///
-/// A peer whose fingerprint is absent fails the TLS handshake, so a session that
-/// reaches the application is always one of these. Which one is
-/// [`crate::server::Request::peer_identity`] plus [`PeerIdentity::fingerprint`].
-#[derive(Clone, Debug, Default)]
-pub struct Peers {
-	allowed: Arc<RwLock<std::collections::HashSet<[u8; 32]>>>,
+/// A rewrite that is briefly missing, malformed, or mismatched (the certificate
+/// replaced before its key) keeps the previous pair until the files agree again.
+#[derive(Debug)]
+struct ReloadingClientCert {
+	inner: Reloading<rustls::sign::CertifiedKey>,
 }
 
-impl Peers {
-	/// An empty set, which rejects every client certificate until something is added.
-	pub fn new() -> Self {
-		Self::default()
+impl ReloadingClientCert {
+	fn new(
+		provider: crypto::Provider,
+		cert: PathBuf,
+		key: PathBuf,
+		initial: Arc<rustls::sign::CertifiedKey>,
+	) -> Result<Self> {
+		let paths = [cert.clone(), key.clone()];
+		let build = move || load_key_pair(&provider, &cert, &key);
+		Ok(Self {
+			inner: Reloading::new(&paths, initial, "client certificate", build)?,
+		})
+	}
+}
+
+impl rustls::client::ResolvesClientCert for ReloadingClientCert {
+	fn resolve(
+		&self,
+		_root_hint_subjects: &[&[u8]],
+		_sigschemes: &[rustls::SignatureScheme],
+	) -> Option<Arc<rustls::sign::CertifiedKey>> {
+		Some(self.inner.current())
 	}
 
-	/// Allow the peer serving the certificate with this hex SHA-256 fingerprint.
-	pub fn insert(&self, fingerprint: &str) -> Result<()> {
-		let fingerprint = parse_fingerprint(fingerprint)?;
-		self.write().insert(fingerprint);
-		Ok(())
-	}
-
-	/// Stop allowing a fingerprint. Established sessions are unaffected; this only
-	/// applies to handshakes that have yet to happen.
-	pub fn remove(&self, fingerprint: &str) -> Result<()> {
-		let fingerprint = parse_fingerprint(fingerprint)?;
-		self.write().remove(&fingerprint);
-		Ok(())
-	}
-
-	/// Whether a hex fingerprint is currently allowed.
-	pub fn contains(&self, fingerprint: &str) -> bool {
-		match parse_fingerprint(fingerprint) {
-			Ok(fingerprint) => self.read().contains(&fingerprint),
-			Err(_) => false,
-		}
-	}
-
-	/// Whether a raw digest is allowed, for the verifier's hot path.
-	#[cfg(feature = "_certs")]
-	fn contains_raw(&self, fingerprint: &[u8]) -> bool {
-		match <[u8; 32]>::try_from(fingerprint) {
-			Ok(fingerprint) => self.read().contains(&fingerprint),
-			Err(_) => false,
-		}
-	}
-
-	fn read(&self) -> std::sync::RwLockReadGuard<'_, std::collections::HashSet<[u8; 32]>> {
-		self.allowed.read().expect("peer allowlist read lock poisoned")
-	}
-
-	fn write(&self) -> std::sync::RwLockWriteGuard<'_, std::collections::HashSet<[u8; 32]>> {
-		self.allowed.write().expect("peer allowlist write lock poisoned")
+	fn has_certs(&self) -> bool {
+		true
 	}
 }
 
@@ -383,7 +414,7 @@ impl Peers {
 
 /// The dial side's TLS: who to trust, and the optional mTLS identity to present.
 #[serde_with::serde_as]
-#[derive(Clone, Default, Debug, usage::Args, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, Debug, usage_rs::Args, serde::Serialize, serde::Deserialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
@@ -402,11 +433,12 @@ pub struct Connect {
 	#[serde(skip_serializing_if = "Vec::is_empty")]
 	#[usage(
 		name = "connect-tls-root",
+		delimiter = ',',
 		long = "connect-tls-root",
 		env = "MOQ_CONNECT_TLS_ROOT",
 		setting = "connect.tls.root"
 	)]
-	#[usage(value_hint = usage::ValueHint::FilePath, extensions("pem", "crt", "cer"))]
+	#[usage(value_hint = usage_rs::ValueHint::FilePath, extensions("pem", "crt", "cer"))]
 	#[serde_as(as = "serde_with::OneOrMany<_>")]
 	pub root: Vec<PathBuf>,
 
@@ -441,6 +473,7 @@ pub struct Connect {
 	#[serde(skip_serializing_if = "Vec::is_empty")]
 	#[usage(
 		name = "connect-tls-fingerprint",
+		delimiter = ',',
 		long = "connect-tls-fingerprint",
 		env = "MOQ_CONNECT_TLS_FINGERPRINT",
 		setting = "connect.tls.fingerprint"
@@ -454,7 +487,6 @@ pub struct Connect {
 	/// generates its identity at startup rather than loading one from disk.
 	/// Setting both is an error. Not settable from the CLI or a config file,
 	/// since it never exists on disk.
-	#[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
 	#[usage(skip)]
 	#[serde(skip)]
 	pub identity: Option<Identity>,
@@ -462,7 +494,10 @@ pub struct Connect {
 	/// PEM file containing the client certificate chain for mTLS.
 	///
 	/// Only certificates are extracted; any private keys in the file are ignored.
-	/// Must be paired with `--connect-tls-key`.
+	/// Must be paired with `--connect-tls-key`. Both files
+	/// are hot reloaded for new connections, retaining the last valid pair while a
+	/// rotation is missing, malformed, or mismatched. Dialing `http://`, `ws://`,
+	/// `tcp://`, or `unix://` with a client certificate fails, since none can present it.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	#[usage(
 		name = "connect-tls-cert",
@@ -470,7 +505,7 @@ pub struct Connect {
 		env = "MOQ_CONNECT_TLS_CERT",
 		setting = "connect.tls.cert"
 	)]
-	#[usage(value_hint = usage::ValueHint::FilePath, extensions("pem", "crt", "cer"))]
+	#[usage(value_hint = usage_rs::ValueHint::FilePath, extensions("pem", "crt", "cer"))]
 	pub cert: Option<PathBuf>,
 
 	/// PEM file containing the private key for mTLS.
@@ -484,7 +519,7 @@ pub struct Connect {
 		env = "MOQ_CONNECT_TLS_KEY",
 		setting = "connect.tls.key"
 	)]
-	#[usage(value_hint = usage::ValueHint::FilePath, extensions("pem", "key"))]
+	#[usage(value_hint = usage_rs::ValueHint::FilePath, extensions("pem", "key"))]
 	pub key: Option<PathBuf>,
 
 	/// Danger: Disable TLS certificate verification.
@@ -537,7 +572,7 @@ pub struct Connect {
 /// the flag but not the variable, and a deployment that configures a relay through
 /// the environment would otherwise slip past the check entirely. Not TOML fields:
 /// config files use the canonical names.
-#[derive(Clone, Default, Debug, usage::Args)]
+#[derive(Clone, Default, Debug, usage_rs::Args)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 struct ConnectDeprecated {
 	#[usage(long = "tls-root", hide = true)]
@@ -628,6 +663,14 @@ struct ConnectDeprecated {
 	client_host_name: Option<String>,
 }
 
+/// Refuse a TLS server name no handshake can use, so a dial fails before it connects rather than on every retry.
+pub(crate) fn server_name(name: &str) -> Result<()> {
+	match rustls::pki_types::ServerName::try_from(name) {
+		Ok(_) => Ok(()),
+		Err(_) => Err(Error::InvalidHostName(name.to_string())),
+	}
+}
+
 /// The last valid contents of a set of custom root files.
 ///
 /// Quiche consumes concrete DER roots per connection, while rustls consumes a
@@ -649,13 +692,11 @@ impl CustomRoots {
 		})
 	}
 
-	#[cfg(feature = "watch")]
 	fn load(&self) -> Result<Vec<CertificateDer<'static>>> {
 		read_roots(&self.paths)
 	}
 
 	/// Only a build that reloads has a second set of roots to install.
-	#[cfg(feature = "watch")]
 	fn replace(&self, roots: Vec<CertificateDer<'static>>) {
 		*self.current.write().unwrap_or_else(std::sync::PoisonError::into_inner) = roots;
 	}
@@ -668,23 +709,39 @@ impl CustomRoots {
 	}
 }
 
-#[cfg(feature = "watch")]
 struct ReloadState<T: ?Sized + Send + Sync + 'static> {
 	current: RwLock<Arc<T>>,
 	build: Box<dyn Fn() -> Result<Arc<T>> + Send + Sync>,
-	role: &'static str,
+	/// What the files hold, for the reload logs.
+	material: &'static str,
+	/// Held across each read and install, so a slower read of older files never
+	/// replaces a newer one.
+	serial: std::sync::Mutex<()>,
 }
 
-#[cfg(feature = "watch")]
 impl<T: ?Sized + Send + Sync + 'static> ReloadState<T> {
 	fn reload(&self) {
+		let _serial = self.serial.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 		match (self.build)() {
 			Ok(next) => {
 				*self.current.write().unwrap_or_else(std::sync::PoisonError::into_inner) = next;
-				tracing::info!(role = self.role, "reloaded TLS root certificates");
+				tracing::info!(material = self.material, "reloaded TLS files");
 			}
 			Err(err) => {
-				tracing::warn!(%err, role = self.role, "failed to reload TLS root certificates; retaining previous roots");
+				tracing::warn!(%err, material = self.material, "failed to reload TLS files; retaining the previous ones");
+			}
+		}
+	}
+
+	/// Reread the files once the watch is registered, catching a rotation that
+	/// landed between the caller's first load and the watch, which no event reports.
+	/// Quiet on success, since it almost always rereads what was just loaded.
+	fn resync(&self) {
+		let _serial = self.serial.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		match (self.build)() {
+			Ok(next) => *self.current.write().unwrap_or_else(std::sync::PoisonError::into_inner) = next,
+			Err(err) => {
+				tracing::warn!(%err, material = self.material, "failed to reread TLS files; retaining the previous ones")
 			}
 		}
 	}
@@ -697,41 +754,37 @@ impl<T: ?Sized + Send + Sync + 'static> ReloadState<T> {
 	}
 }
 
-/// A verifier whose implementation is replaced after its root files change.
-#[cfg(feature = "watch")]
+/// A verifier or client certificate replaced after its files change.
 struct Reloading<T: ?Sized + Send + Sync + 'static> {
 	state: Arc<ReloadState<T>>,
 	// Holds the OS watcher alive for exactly as long as the TLS config.
-	_watcher: Option<notify::RecommendedWatcher>,
+	_watcher: crate::util::Watcher,
 }
 
-#[cfg(feature = "watch")]
 impl<T: ?Sized + Send + Sync + 'static> Reloading<T> {
 	fn new(
 		paths: &[PathBuf],
 		initial: Arc<T>,
-		role: &'static str,
+		material: &'static str,
 		build: impl Fn() -> Result<Arc<T>> + Send + Sync + 'static,
-	) -> Self {
+	) -> Result<Self> {
 		let state = Arc::new(ReloadState {
 			current: RwLock::new(initial),
 			build: Box::new(build),
-			role,
+			material,
+			serial: std::sync::Mutex::new(()),
 		});
 
 		let reload = state.clone();
-		let watcher = match crate::watch::callback(paths, move || reload.reload()) {
-			Ok(watcher) => Some(watcher),
-			Err(err) => {
-				tracing::error!(%err, role, "failed to watch TLS root certificates; hot reload disabled");
-				None
-			}
-		};
+		let watcher = crate::util::watch(paths, move || reload.reload()).map_err(Error::Watch)?;
+		if cfg!(feature = "watch") {
+			state.resync();
+		}
 
-		Self {
+		Ok(Self {
 			state,
 			_watcher: watcher,
-		}
+		})
 	}
 
 	fn current(&self) -> Arc<T> {
@@ -739,10 +792,11 @@ impl<T: ?Sized + Send + Sync + 'static> Reloading<T> {
 	}
 }
 
-#[cfg(feature = "watch")]
 impl<T: ?Sized + Send + Sync + 'static> std::fmt::Debug for Reloading<T> {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.debug_struct("Reloading").field("role", &self.state.role).finish()
+		f.debug_struct("Reloading")
+			.field("material", &self.state.material)
+			.finish()
 	}
 }
 
@@ -759,7 +813,7 @@ pub(crate) enum Verification {
 	Fingerprints(Vec<[u8; 32]>),
 
 	/// Standard CA verification. When `system` is set the platform/default trust
-	/// store is trusted too; noq uses the OS platform verifier.
+	/// store is trusted too; the QUIC backend uses the OS platform verifier.
 	/// `custom` are extra PEM roots trusted in addition.
 	Roots { custom: CustomRoots, system: bool },
 }
@@ -771,7 +825,7 @@ impl Connect {
 	/// the `--client-tls-*` pair that replaced those before `connect` did.
 	///
 	/// Public because this type is flattened into parsers of its own, not only
-	/// through [`crate::connect::Config`]. Such a caller should report this and stop
+	/// through MoQ's `connect::Config`. Such a caller should report this and stop
 	/// while it still can; [`build`](Self::build) refuses either way, since a
 	/// released `--client-tls-root` silently falling back to the system store is a
 	/// downgrade of exactly the setting that was meant to restrict trust.
@@ -923,9 +977,13 @@ impl Connect {
 	/// plaintext fetch, and there is nothing to bootstrap when verification is
 	/// disabled. With CA roots (the default), `http://` is the deliberate
 	/// per-connection way to pin a self-signed relay, so it is allowed.
-	#[cfg(feature = "noq")]
 	pub(crate) fn allows_http_bootstrap(&self) -> bool {
 		self.fingerprint.is_empty() && !self.insecure.unwrap_or_default()
+	}
+
+	/// Whether a dial presents an mTLS client certificate.
+	pub(crate) fn has_client_cert(&self) -> bool {
+		self.identity.is_some() || self.cert.is_some()
 	}
 
 	/// Parse the configured fingerprints into fixed-size SHA-256 digests.
@@ -951,8 +1009,12 @@ impl Connect {
 	pub fn build(&self) -> Result<rustls::ClientConfig> {
 		let provider = crypto::provider();
 		let verification = self.verification()?;
-		let reloadable_roots = cfg!(feature = "watch")
-			&& matches!(&verification, Verification::Roots { custom, .. } if !custom.paths.is_empty());
+		if let Some(name) = &self.host_name {
+			server_name(name)?;
+		}
+		let reloadable = cfg!(feature = "watch")
+			&& (self.cert.is_some()
+				|| matches!(&verification, Verification::Roots { custom, .. } if !custom.paths.is_empty()));
 
 		// Allow TLS 1.2 in addition to 1.3 for WebSocket compatibility.
 		// QUIC always negotiates TLS 1.3 regardless of this setting.
@@ -976,10 +1038,11 @@ impl Connect {
 		let builder = builder.dangerous().with_custom_certificate_verifier(verifier);
 		let mut tls = self.with_client_auth(builder)?;
 
-		// A resumed session skips certificate verification. Disable resumption when
-		// roots can change underneath this config so removing a CA takes effect on
-		// every subsequent handshake.
-		if reloadable_roots {
+		// A resumed session skips both certificate exchanges. Disable resumption when
+		// roots or the client certificate can change underneath this config, so
+		// removing a CA or reissuing the certificate takes effect on every
+		// subsequent handshake.
+		if reloadable {
 			tls.resumption = rustls::client::Resumption::disabled();
 		}
 
@@ -1000,7 +1063,6 @@ impl Connect {
 	) -> Result<Arc<dyn rustls::client::danger::ServerCertVerifier>> {
 		let initial = Self::build_root_server_verifier(&custom.current(), system, &provider)?;
 
-		#[cfg(feature = "watch")]
 		if !custom.paths.is_empty() {
 			let paths = custom.paths.clone();
 			let reload = custom.clone();
@@ -1010,7 +1072,7 @@ impl Connect {
 				let verifier = Self::build_root_server_verifier(&roots, system, &reload_provider)?;
 				reload.replace(roots);
 				Ok(verifier)
-			});
+			})?;
 			return Ok(Arc::new(verifier));
 		}
 
@@ -1070,7 +1132,6 @@ impl Connect {
 		&self,
 		builder: rustls::ConfigBuilder<rustls::ClientConfig, rustls::client::WantsClientCert>,
 	) -> Result<rustls::ClientConfig> {
-		#[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
 		if let Some(identity) = &self.identity {
 			if self.cert.is_some() || self.key.is_some() {
 				return Err(Error::ConflictingClientAuth);
@@ -1079,22 +1140,18 @@ impl Connect {
 			return Ok(builder.with_client_cert_resolver(resolver));
 		}
 
-		Ok(match (&self.cert, &self.key) {
-			(Some(cert_path), Some(key_path)) => {
-				let cert_pem = fs::read(cert_path).map_err(Error::ReadFile)?;
-				let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_pem)
-					.collect::<std::result::Result<_, _>>()
-					.map_err(Error::Read)?;
-				if chain.is_empty() {
-					return Err(Error::Empty);
-				}
-				let key_pem = fs::read(key_path).map_err(Error::ReadFile)?;
-				let key = PrivateKeyDer::from_pem_slice(&key_pem).map_err(Error::Key)?;
-				builder.with_client_auth_cert(chain, key).map_err(Error::ClientAuth)?
-			}
-			(None, None) => builder.with_no_client_auth(),
+		let (cert, key) = match (&self.cert, &self.key) {
+			(Some(cert), Some(key)) => (cert.clone(), key.clone()),
+			(None, None) => return Ok(builder.with_no_client_auth()),
 			_ => return Err(Error::IncompleteClientAuth),
-		})
+		};
+
+		let provider = builder.crypto_provider().clone();
+		let initial = load_key_pair(&provider, &cert, &key)?;
+
+		let resolver = Arc::new(ReloadingClientCert::new(provider, cert, key, initial)?);
+
+		Ok(builder.with_client_cert_resolver(resolver))
 	}
 }
 
@@ -1103,26 +1160,22 @@ impl Connect {
 /// Valid for two weeks starting yesterday: WebTransport refuses anything longer,
 /// and the backdating absorbs clock drift between two hosts that have never
 /// agreed on a time source.
-#[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
 fn generate(provider: &crypto::Provider, hostnames: &[String]) -> Result<Certified> {
-	let key_pair = rcgen::KeyPair::generate()?;
+	let key_pair = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
 
 	let mut params = rcgen::CertificateParams::new(hostnames)?;
+	let mut serial = [0; 16];
+	rind::rand::fill(&mut serial).map_err(|err| Error::Rcgen(format!("random serial: {err}")))?;
+	params.serial_number = Some(rcgen::SerialNumber::from_slice(&serial));
 	params.not_before = ::time::OffsetDateTime::now_utc() - ::time::Duration::days(1);
 	params.not_after = params.not_before + ::time::Duration::days(14);
 
 	let cert = params.self_signed(&key_pair)?;
 
 	// Convert the rcgen types to the rustls ones.
-	let key = PrivatePkcs8KeyDer::from(key_pair.serialized_der().to_vec());
+	let key = PrivatePkcs8KeyDer::from(key_pair.serialize_der());
 
 	Certified::new(provider, vec![cert.into()], key.into())
-}
-
-/// Refuse at runtime when no crypto provider can sign a fresh certificate.
-#[cfg(all(feature = "_certs", not(any(feature = "aws-lc-rs", feature = "ring"))))]
-fn generate(_provider: &crypto::Provider, _hostnames: &[String]) -> Result<Certified> {
-	Err(Error::NoCryptoProvider)
 }
 
 /// Build a [`rustls::RootCertStore`] from a list of custom PEM roots.
@@ -1165,7 +1218,7 @@ pub fn init_android(env: &mut jni::Env, context: jni::objects::JObject) -> Resul
 ///
 /// In config files, each list field accepts either a single string or a TOML array.
 #[serde_with::serde_as]
-#[derive(usage::Args, Clone, Default, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(usage_rs::Args, Clone, Default, Debug, serde::Serialize, serde::Deserialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -1174,10 +1227,11 @@ pub struct Listen {
 	#[usage(
 		long = "listen-tls-cert",
 		name = "listen-tls-cert",
+		delimiter = ',',
 		env = "MOQ_LISTEN_TLS_CERT",
 		setting = "listen.tls.cert"
 	)]
-	#[usage(value_hint = usage::ValueHint::FilePath, extensions("pem", "crt", "cer"))]
+	#[usage(value_hint = usage_rs::ValueHint::FilePath, extensions("pem", "crt", "cer"))]
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	#[serde_as(as = "serde_with::OneOrMany<_>")]
 	pub cert: Vec<PathBuf>,
@@ -1186,10 +1240,11 @@ pub struct Listen {
 	#[usage(
 		long = "listen-tls-key",
 		name = "listen-tls-key",
+		delimiter = ',',
 		env = "MOQ_LISTEN_TLS_KEY",
 		setting = "listen.tls.key"
 	)]
-	#[usage(value_hint = usage::ValueHint::FilePath, extensions("pem", "key"))]
+	#[usage(value_hint = usage_rs::ValueHint::FilePath, extensions("pem", "key"))]
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	#[serde_as(as = "serde_with::OneOrMany<_>")]
 	pub key: Vec<PathBuf>,
@@ -1212,34 +1267,27 @@ pub struct Listen {
 	/// The programmatic alternative to `generate`, for a peer that hands the same
 	/// identity to [`Connect::identity`] so both roles share one fingerprint. Not
 	/// settable from the CLI or a config file, since it never exists on disk.
-	#[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
 	#[usage(skip)]
 	#[serde(skip)]
 	pub identity: Option<Identity>,
 
-	/// Require a client certificate, pinned to these fingerprints (mTLS without a CA).
+	/// Refuse a client that presents no certificate chaining to [`root`](Self::root),
+	/// instead of admitting it unauthenticated. Needs `root`.
 	///
-	/// The peer-mesh counterpart to `root`: membership is a set of fingerprints
-	/// that changes as peers are discovered, rather than an authority that issues
-	/// certificates. A client whose certificate isn't in the set fails the
-	/// handshake, and one that is arrives with a [`crate::server::Request::peer_identity`]
-	/// naming which peer it is.
-	///
-	/// Combining this with `root` is an error: pinning bypasses the chain, so one
-	/// of the two would be silently ignored. Not settable from the CLI or a config
-	/// file, since the set is maintained at runtime.
+	/// Set by an embedder for a listener only its own peers dial; a public listener
+	/// leaves it off, since some browsers abort a connection whose server asks.
 	#[usage(skip)]
 	#[serde(skip)]
-	pub peers: Option<Peers>,
+	pub require: bool,
 
 	/// PEM file(s) of root CAs for validating optional client certificates (mTLS).
 	///
 	/// When set, clients *may* present a certificate during the TLS handshake.
-	/// Valid presentations are reported via [`crate::server::Request::peer_identity`]
+	/// Valid presentations are reported as the accepted request's peer identity
 	/// and can be used by the application to grant elevated access. Clients that
 	/// do not present a certificate are unaffected.
 	///
-	/// Plain-TLS listeners built via [`Self::server_config`] also use these roots
+	/// Plain-TLS listeners also use these roots
 	/// for optional mTLS. Root files are hot reloaded for new handshakes.
 	#[usage(
 		long = "listen-tls-root",
@@ -1248,7 +1296,7 @@ pub struct Listen {
 		env = "MOQ_LISTEN_TLS_ROOT",
 		setting = "listen.tls.root"
 	)]
-	#[usage(value_hint = usage::ValueHint::FilePath, extensions("pem", "crt", "cer"))]
+	#[usage(value_hint = usage_rs::ValueHint::FilePath, extensions("pem", "crt", "cer"))]
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	#[serde_as(as = "serde_with::OneOrMany<_>")]
 	pub root: Vec<PathBuf>,
@@ -1266,7 +1314,7 @@ pub struct Listen {
 /// `--tls-cert`); what they carry here is their original env var, which a Usage
 /// alias cannot. A relay configured through the environment would otherwise come
 /// up with no certificate at all.
-#[derive(Clone, Default, Debug, usage::Args)]
+#[derive(Clone, Default, Debug, usage_rs::Args)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 pub(crate) struct ListenDeprecated {
 	#[usage(
@@ -1308,11 +1356,39 @@ pub(crate) struct ListenDeprecated {
 }
 
 impl Listen {
+	/// Load one served identity and client-auth policy, sharing reloads across listeners.
+	///
+	/// File-backed certificates reload on the caller's Tokio runtime, else the fallback,
+	/// which must outlive every listener using the result.
+	pub fn load(&self) -> Result<Serve> {
+		self.refuse_deprecated()?;
+		let provider = crypto::provider();
+		let certs = Arc::new(ServeCerts::new(provider.clone()));
+		certs.load_certs(self)?;
+		let ClientAuth { verifier, roots } = self.client_auth(provider)?;
+		let reload = Reload::spawn(certs.clone(), self.clone())?;
+		Ok(Serve(Arc::new(Serving {
+			certs,
+			resolver: None,
+			verifier,
+			roots,
+			_reload: reload,
+		})))
+	}
+
+	pub(crate) fn configured(&self) -> bool {
+		!self.cert.is_empty()
+			|| !self.key.is_empty()
+			|| !self.generate.is_empty()
+			|| !self.root.is_empty()
+			|| self.require
+			|| self.identity.is_some()
+	}
+
 	/// The released spellings in use, each paired with what replaced it.
 	///
 	/// Public for the same reason as [`Connect::deprecated`]: this type is flattened
-	/// into parsers of its own (moq-cli's `export hls` is one), not only through
-	/// [`crate::listen::Config`]. The methods that build a server config refuse
+	/// into custom listener parsers, not only through MoQ's `listen::Config`. The methods that build a server config refuse
 	/// anyway, since a dropped `--server-tls-root` would take the mTLS client CAs
 	/// with it and leave the listener accepting unauthenticated peers.
 	pub fn deprecated(&self) -> crate::cli::Deprecated {
@@ -1352,14 +1428,10 @@ impl Listen {
 		found
 	}
 
-	/// Disable cached client authentication when client authorization can change.
-	///
-	/// Gated with the rest of the serving side rather than with `watch`: a pinned
-	/// [`peers`](Self::peers) set changes while the process runs whether or not
-	/// anything is reloading from disk.
-	#[cfg(feature = "_certs")]
+	/// Disable cached client authentication when client authorization can change,
+	/// as reloaded client roots do. Without the `watch` feature nothing reloads.
 	pub(crate) fn disable_resumption(&self, tls: &mut rustls::ServerConfig) {
-		if !self.root.is_empty() || self.peers.is_some() {
+		if cfg!(feature = "watch") && !self.root.is_empty() {
 			tls.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
 			tls.send_tls13_tickets = 0;
 		}
@@ -1381,65 +1453,63 @@ impl Listen {
 	}
 
 	/// The client-certificate policy for this listener, or `None` to ask for no
-	/// certificate at all.
+	/// certificate at all, with the roots it verifies against.
 	///
 	/// The one place the TLS listeners agree on what mTLS means here, so a new
-	/// mode lands once rather than in each of them: pinned [`peers`](Self::peers),
-	/// else optional CA-rooted [`root`](Self::root), else nothing.
-	#[cfg(feature = "_certs")]
-	pub(crate) fn client_auth(
-		&self,
-		provider: crypto::Provider,
-	) -> Result<Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>> {
-		if let Some(peers) = &self.peers {
-			// Pinning replaces the chain rather than adding to it, so a caller that
-			// configured both would silently lose whichever we didn't install.
-			if !self.root.is_empty() {
-				return Err(Error::PeersWithRoots);
-			}
-			return Ok(Some(Arc::new(PeerVerifier::new(provider, peers.clone()))));
-		}
-
-		match self.root.is_empty() {
-			true => Ok(None),
-			false => Ok(Some(self.client_verifier(provider)?)),
+	/// mode lands once rather than in each of them: CA-rooted
+	/// [`root`](Self::root), optional unless [`require`](Self::require), else nothing.
+	pub(crate) fn client_auth(&self, provider: crypto::Provider) -> Result<ClientAuth> {
+		match (self.root.is_empty(), self.require) {
+			(true, false) => Ok(ClientAuth::default()),
+			(true, true) => Err(Error::RequireRoots),
+			(false, _) => self.client_verifier(provider),
 		}
 	}
 
-	/// Build the optional-client-auth verifier, reloading configured roots in place.
-	#[cfg(feature = "_certs")]
-	pub(crate) fn client_verifier(
-		&self,
-		provider: crypto::Provider,
-	) -> Result<Arc<dyn rustls::server::danger::ClientCertVerifier>> {
+	/// Build the client-auth verifier, reloading configured roots in place.
+	fn client_verifier(&self, provider: crypto::Provider) -> Result<ClientAuth> {
 		self.refuse_deprecated()?;
-		let initial = Self::build_client_verifier(&self.root, &provider)?;
+		let roots = ClientRoots::default();
+		let require = self.require;
+		let initial = Self::build_client_verifier(&self.root, require, &provider, &roots)?;
 
-		#[cfg(feature = "watch")]
-		{
+		let verifier = {
 			let paths = self.root.clone();
 			let reload_paths = paths.clone();
 			let reload_provider = provider.clone();
+			let reload_roots = roots.clone();
 			let verifier = ReloadingClientVerifier::new(&paths, initial, move || {
-				Self::build_client_verifier(&reload_paths, &reload_provider)
-			});
-			Ok(Arc::new(verifier))
-		}
+				Self::build_client_verifier(&reload_paths, require, &reload_provider, &reload_roots)
+			})?;
+			Arc::new(verifier)
+		};
 
-		#[cfg(not(feature = "watch"))]
-		Ok(initial)
+		Ok(ClientAuth {
+			verifier: Some(verifier),
+			roots,
+		})
 	}
 
-	#[cfg(feature = "_certs")]
+	/// Build a verifier from the root files, adding them to `roots` once it builds.
+	/// A client without a certificate is refused when `require` is set.
 	fn build_client_verifier(
 		paths: &[PathBuf],
+		require: bool,
 		provider: &crypto::Provider,
+		roots: &ClientRoots,
 	) -> Result<Arc<dyn rustls::server::danger::ClientCertVerifier>> {
-		let roots = root_store(&read_roots(paths)?)?;
-		rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-			.allow_unauthenticated()
-			.build()
-			.map_err(Error::ClientVerifier)
+		let certs = read_roots(paths)?;
+		let builder = rustls::server::WebPkiClientVerifier::builder_with_provider(
+			Arc::new(root_store(&certs)?),
+			provider.clone(),
+		);
+		let builder = match require {
+			true => builder,
+			false => builder.allow_unauthenticated(),
+		};
+		let verifier = builder.build().map_err(Error::ClientVerifier)?;
+		roots.extend(certs);
+		Ok(verifier)
 	}
 
 	/// Build a [`rustls::ServerConfig`] for a plain-TLS (non-QUIC) server, e.g. an
@@ -1447,106 +1517,180 @@ impl Listen {
 	/// certificate handling the QUIC listeners use: on-disk `cert`/`key` pairs,
 	/// `generate` self-signed certs, and optional mTLS `root` client CAs.
 	///
-	/// Available whenever a crypto provider is compiled in, so a build with no
-	/// QUIC backend at all can still terminate TLS.
-	///
 	/// `alpn` sets the advertised ALPN protocols (e.g.
 	/// `vec![b"h2".to_vec(), b"http/1.1".to_vec()]`); pass an empty list for a
 	/// protocol like RTMPS that doesn't use ALPN.
-	#[cfg(feature = "_certs")]
 	pub fn server_config(&self, alpn: Vec<Vec<u8>>) -> Result<Arc<rustls::ServerConfig>> {
 		self.refuse_deprecated()?;
-		server_config(self, alpn).map(|(config, _)| config)
-	}
+		let provider = crypto::provider();
 
-	/// Build a plain-TLS server config whose file-backed certificates reload.
-	/// Must be called inside a Tokio runtime that drives the file watcher.
-	#[cfg(all(feature = "watch", feature = "_certs"))]
-	pub fn server_config_reloading(&self, alpn: Vec<Vec<u8>>) -> Result<ReloadingServerConfig> {
-		self.refuse_deprecated()?;
-		let (config, certs) = server_config(self, alpn)?;
-		let reload = Reload::spawn(certs, self.clone());
-		Ok(ReloadingServerConfig {
-			config,
-			_reload: reload,
-		})
+		let certs = ServeCerts::new(provider.clone());
+		certs.load_certs(self)?;
+		let certs = Arc::new(certs);
+
+		// TCP can negotiate TLS 1.2 as well as 1.3, unlike QUIC which is 1.3-only.
+		let builder =
+			rustls::ServerConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions()?;
+
+		let mut tls = match self.client_auth(provider)?.verifier {
+			Some(verifier) => builder.with_client_cert_verifier(verifier).with_cert_resolver(certs),
+			None => builder.with_no_client_auth().with_cert_resolver(certs),
+		};
+
+		tls.alpn_protocols = alpn;
+		self.disable_resumption(&mut tls);
+		Ok(Arc::new(tls))
 	}
 }
 
-/// A plain-TLS server config with a watcher for its file-backed certificates.
-/// Keep this handle alive for as long as the listener serves.
-#[cfg(all(feature = "watch", feature = "_certs"))]
+/// One live served identity and client-auth policy shared by a listener group.
+///
+/// A rotation swaps one complete snapshot: handshakes that already resolved the
+/// old certificate finish with it, and a partial or invalid replacement keeps the
+/// last valid snapshot serving.
+#[derive(Clone, Debug)]
+pub struct Serve(Arc<Serving>);
+
 #[derive(Debug)]
-pub struct ReloadingServerConfig {
-	config: Arc<rustls::ServerConfig>,
+struct Serving {
+	certs: Arc<ServeCerts>,
+	resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
+	verifier: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
+	roots: ClientRoots,
 	_reload: Reload,
 }
 
-#[cfg(all(feature = "watch", feature = "_certs"))]
-impl ReloadingServerConfig {
-	/// The rustls config used for new handshakes; clones share the live resolver.
-	pub fn config(&self) -> Arc<rustls::ServerConfig> {
-		self.config.clone()
+/// A listener's client-certificate verifier and the roots behind it.
+#[derive(Default)]
+pub(crate) struct ClientAuth {
+	pub(crate) verifier: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
+	roots: ClientRoots,
+}
+
+/// Every CA root a listener's client verifier has loaded, shared with its reloads.
+///
+/// A rotation adds roots but never drops one. An identity is built after its
+/// handshake, sometimes a peer-paced round trip later, so a root rotated out in
+/// between must still be here for the lineage to reach the root the handshake
+/// verified against. Listing an old root is never wrong: lineage names a root only
+/// when the leaf provably descends from it. The set grows only with the
+/// operator's own root files.
+#[derive(Clone, Debug, Default)]
+struct ClientRoots(Arc<RwLock<Arc<[CertificateDer<'static>]>>>);
+
+impl ClientRoots {
+	fn current(&self) -> Arc<[CertificateDer<'static>]> {
+		self.0.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+	}
+
+	fn extend(&self, roots: Vec<CertificateDer<'static>>) {
+		let mut current = self.0.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+		let fresh: Vec<_> = roots.into_iter().filter(|root| !current.contains(root)).collect();
+		if !fresh.is_empty() {
+			*current = current.iter().cloned().chain(fresh).collect();
+		}
 	}
 }
 
-/// Build a [`rustls::ServerConfig`] from a [`Listen`] for a plain-TLS listener.
-#[cfg(feature = "_certs")]
-fn server_config(config: &Listen, alpn: Vec<Vec<u8>>) -> Result<(Arc<rustls::ServerConfig>, Arc<ServeCerts>)> {
-	let provider = crypto::provider();
+impl rustls::server::ResolvesServerCert for Serving {
+	fn resolve(&self, hello: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+		// Keeping this owner in the TLS config also keeps its reload watcher alive.
+		match &self.resolver {
+			Some(resolver) => resolver.resolve(hello),
+			None => self.certs.resolve(hello),
+		}
+	}
+}
 
-	let certs = ServeCerts::new(provider.clone());
-	certs.load_certs(config)?;
-	let certs = Arc::new(certs);
+impl Serve {
+	/// Serve this resolver's current certificate with the listen policy's client authentication.
+	///
+	/// Certificate sources in `policy` are refused. Client roots retain their
+	/// usual verification and reload behavior. External certificates have no reported fingerprints.
+	pub fn resolver(resolver: Arc<dyn rustls::server::ResolvesServerCert>, policy: &Listen) -> Result<Self> {
+		policy.refuse_deprecated()?;
+		let in_memory = policy.identity.is_some();
+		if !policy.cert.is_empty() || !policy.key.is_empty() || !policy.generate.is_empty() || in_memory {
+			return Err(Error::ConflictingResolver);
+		}
+		let provider = crypto::provider();
+		let certs = Arc::new(ServeCerts::new(provider.clone()));
+		let ClientAuth { verifier, roots } = policy.client_auth(provider)?;
+		let reload = Reload::spawn(certs.clone(), policy.clone())?;
+		Ok(Self(Arc::new(Serving {
+			certs,
+			resolver: Some(resolver),
+			verifier,
+			roots,
+			_reload: reload,
+		})))
+	}
 
-	// TCP can negotiate TLS 1.2 as well as 1.3, unlike QUIC which is 1.3-only.
-	let builder =
-		rustls::ServerConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions()?;
+	/// The current certificate fingerprints, from the resolver every listener uses.
+	pub fn certificates(&self) -> Certificates {
+		Certificates::new(self.0.certs.info.clone())
+	}
 
-	let mut tls = match config.client_auth(provider)? {
-		Some(verifier) => builder
-			.with_client_cert_verifier(verifier)
-			.with_cert_resolver(certs.clone()),
-		None => builder.with_no_client_auth().with_cert_resolver(certs.clone()),
-	};
+	/// Build a TLS policy with these ALPNs and the shared identity and client verifier.
+	pub fn config(&self, alpn: Vec<Vec<u8>>) -> Result<Arc<rustls::ServerConfig>> {
+		// The provider that loaded the keys.
+		let builder = rustls::ServerConfig::builder_with_provider(self.0.certs.provider.clone())
+			.with_safe_default_protocol_versions()?;
+		let verifier = self.0.verifier.as_ref();
+		let mut config = match verifier {
+			Some(verifier) => builder
+				.with_client_cert_verifier(verifier.clone())
+				.with_cert_resolver(self.0.clone()),
+			None => builder.with_no_client_auth().with_cert_resolver(self.0.clone()),
+		};
+		config.alpn_protocols = alpn;
+		if verifier.is_some() {
+			config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+			config.send_tls13_tickets = 0;
+		}
+		Ok(Arc::new(config))
+	}
 
-	tls.alpn_protocols = alpn;
-	config.disable_resumption(&mut tls);
-	Ok((Arc::new(tls), certs))
+	/// The identity of a client whose certificate chain, leaf first, this listener's
+	/// handshake accepted.
+	///
+	/// It carries every root the listener has trusted, so [`PeerIdentity::lineage`]
+	/// ends at the one the chain verified against even when the client did not send
+	/// it, and even when that root has since rotated out.
+	/// Only pass a chain TLS accepted: nothing here re-verifies it.
+	pub fn peer(&self, chain: Vec<CertificateDer<'static>>) -> PeerIdentity {
+		PeerIdentity {
+			chain,
+			roots: self.0.roots.current(),
+		}
+	}
+
+	pub(crate) fn client_auth(&self) -> bool {
+		self.0.verifier.is_some()
+	}
 }
 
 /// A peer's validated client-certificate chain from the mTLS handshake.
 ///
-/// Returned by [`crate::server::Request::peer_identity`] when the peer presented a
-/// certificate that chained to a configured [`Listen::root`]. Owns the chain
-/// (leaf first) so callers can inspect it, e.g. [`expiry`](Self::expiry),
-/// without re-parsing the type-erased QUIC identity.
+/// Returned by MoQ's `server::Request::peer_identity` when the peer presented a
+/// certificate that chained to a configured [`Listen::root`], and built for a
+/// listener outside this crate by [`Serve::peer`]. Owns the chain (leaf first) so
+/// callers can inspect it, e.g. [`expiry`](Self::expiry).
 #[derive(Debug, Clone)]
 pub struct PeerIdentity {
 	chain: Vec<CertificateDer<'static>>,
+	/// Every root the accepting listener had trusted when it built this.
+	roots: Arc<[CertificateDer<'static>]>,
 }
 
 impl PeerIdentity {
-	/// Wrap the type-erased identity from the QUIC connection.
-	/// Returns `None` if the peer presented no certificate or the identity is
-	/// not a certificate chain.
-	#[cfg(feature = "noq")]
-	pub(crate) fn from_any(identity: Option<Box<dyn std::any::Any>>) -> Option<Self> {
-		let chain = identity?.downcast::<Vec<CertificateDer<'static>>>().ok()?;
-		Some(Self { chain: *chain })
-	}
-
-	/// Wrap a certificate chain a QUIC backend already validated, leaf first.
-	///
-	/// For a listener living outside this crate (the io_uring workers, say)
-	/// that ran its own mTLS handshake and wants the relay's authenticated-peer
-	/// path. Only pass a chain TLS accepted: nothing here re-verifies it.
-	///
-	/// Takes [`rustls::pki_types::CertificateDer`], already part of this
-	/// crate's public API via [`chain`](Self::chain), so a major `rustls` bump
-	/// is a breaking change for callers of this too.
-	pub fn from_chain(chain: Vec<CertificateDer<'static>>) -> Self {
-		Self { chain }
+	/// A chain with no listener roots behind it.
+	#[cfg(test)]
+	pub(crate) fn from_chain(chain: Vec<CertificateDer<'static>>) -> Self {
+		Self {
+			chain,
+			roots: Arc::new([]),
+		}
 	}
 
 	/// The validated certificate chain, leaf first.
@@ -1558,14 +1702,13 @@ impl PeerIdentity {
 		&self.chain
 	}
 
-	/// The leaf certificate's SHA-256 fingerprint, hex encoded.
+	/// The leaf certificate's SHA-256 fingerprint, hex encoded: the same value a
+	/// peer serving that certificate reports as its [`Identity::fingerprint`].
 	///
-	/// Names the peer when the listener pinned [`Peers`] rather than a CA: it is
-	/// the same value that peer published as its [`Identity::fingerprint`], so a
-	/// caller matches it against whatever it discovered them by.
+	/// `None` for an empty chain, or when the crypto provider has no TLS 1.3 SHA-256 suite.
 	pub fn fingerprint(&self) -> Option<String> {
 		let leaf = self.chain.first()?;
-		Some(hex::encode(crypto::sha256(&crypto::provider(), leaf.as_ref())))
+		Some(hex::encode(crypto::sha(&crypto::provider()).ok()?.hash(leaf.as_ref())))
 	}
 
 	/// The peer's name: the leaf's first SAN DNS name, else its CN, else its
@@ -1589,6 +1732,87 @@ impl PeerIdentity {
 		san.or_else(cn).or_else(|| self.fingerprint())
 	}
 
+	/// The leaf's SHA-256 fingerprint, then each certificate the leaf provably descends
+	/// from, nearest first, all hex encoded: presented intermediates and roots, and the
+	/// listener root the chain verified against, whether or not the client sent it.
+	///
+	/// A client sends whatever certificates it likes after its leaf, including public
+	/// intermediates it was never issued under, so only one whose key signed a link of
+	/// a path up from the leaf is listed. Each presented certificate and listener root
+	/// stands in as a trust anchor and every path to one is followed, so a client
+	/// cannot hide an ancestor by ordering or padding its chain.
+	///
+	/// Fails when the chain is empty or exhausts path building's fixed budget of
+	/// signature checks, which a chain a CA issued never comes near.
+	pub fn lineage(&self) -> Result<Vec<String>> {
+		use std::cell::RefCell;
+
+		/// Lineage is about issuance, not purpose, so any EKU passes.
+		struct AnyUsage;
+		impl webpki::ExtendedKeyUsageValidator for AnyUsage {
+			fn validate(&self, _: webpki::KeyPurposeIdIter<'_, '_>) -> std::result::Result<(), webpki::Error> {
+				Ok(())
+			}
+		}
+
+		let (leaf, presented) = self.chain.split_first().ok_or(Error::Empty)?;
+		let provider = crypto::provider();
+		let sha = crypto::sha(&provider)?;
+		let fingerprint = |der: &[u8]| hex::encode(sha.hash(der));
+		let leaf_cert = webpki::EndEntityCert::try_from(leaf).map_err(|err| Error::Lineage(err.to_string()))?;
+		let candidates: Vec<&CertificateDer<'static>> = presented.iter().chain(self.roots.iter()).collect();
+		// A certificate that is not even a valid anchor cannot be one's issuer.
+		let (indexes, anchors): (Vec<usize>, Vec<_>) = candidates
+			.iter()
+			.enumerate()
+			.filter_map(|(index, der)| webpki::anchor_from_trusted_cert(der).ok().map(|anchor| (index, anchor)))
+			.unzip();
+
+		// Each certificate's distance from the leaf over every path found.
+		let depths: RefCell<Vec<(String, usize)>> = RefCell::new(vec![(fingerprint(leaf), 0)]);
+		let record = |path: &webpki::VerifiedPath<'_>| {
+			let mut depths = depths.borrow_mut();
+			let mut add = |hash: String, depth: usize| match depths.iter_mut().find(|(seen, _)| *seen == hash) {
+				Some((_, seen)) => *seen = (*seen).min(depth),
+				None => depths.push((hash, depth)),
+			};
+			let mut depth = 0;
+			for cert in path.intermediate_certificates() {
+				depth += 1;
+				add(fingerprint(cert.der().as_ref()), depth);
+			}
+			if let Some(slot) = anchors.iter().position(|anchor| std::ptr::eq(anchor, path.anchor())) {
+				add(fingerprint(candidates[indexes[slot]]), depth + 1);
+			}
+			// Refused, so path building keeps looking for the next path.
+			Err(webpki::Error::UnknownIssuer)
+		};
+		let result = leaf_cert.verify_for_usage(
+			provider.signature_verification_algorithms.all,
+			&anchors,
+			presented,
+			UnixTime::now(),
+			AnyUsage,
+			None,
+			Some(&record),
+		);
+		// Only exhausting the budget stops the search early; any other error means
+		// every candidate path was tried.
+		if let Err(
+			err @ (webpki::Error::MaximumSignatureChecksExceeded
+			| webpki::Error::MaximumPathBuildCallsExceeded
+			| webpki::Error::MaximumNameConstraintComparisonsExceeded),
+		) = result
+		{
+			return Err(Error::Lineage(err.to_string()));
+		}
+
+		let mut depths = depths.into_inner();
+		// Stable, so certificates at one depth keep the order they were found in.
+		depths.sort_by_key(|(_, depth)| *depth);
+		Ok(depths.into_iter().map(|(hash, _)| hash).collect())
+	}
+
 	/// The leaf certificate's issuer, as a distinguished name.
 	pub fn issuer(&self) -> Option<String> {
 		let leaf = self.chain.first()?;
@@ -1596,35 +1820,29 @@ impl PeerIdentity {
 		Some(cert.issuer().to_string())
 	}
 
-	/// The leaf certificate's `notAfter`, if it parses. A `notAfter` before the
-	/// Unix epoch is reported as `None`.
-	pub fn expiry(&self) -> Option<std::time::SystemTime> {
-		use std::time::{Duration, UNIX_EPOCH};
-
+	/// The leaf certificate's `notAfter`, if it parses, saturated to the wall range.
+	pub fn expiry(&self) -> Option<kio::clock::Wall> {
 		let leaf = self.chain.first()?;
 		let (_, cert) = x509_parser::parse_x509_certificate(leaf).ok()?;
-		let secs = u64::try_from(cert.validity().not_after.timestamp()).ok()?;
-		Some(UNIX_EPOCH + Duration::from_secs(secs))
+		// Before 1970 reads as the epoch and past 2554 as the last wall time: no
+		// representable now compares differently against the saturated value.
+		let secs = u64::try_from(cert.validity().not_after.timestamp()).unwrap_or(0);
+		Some(kio::clock::Wall::UNIX_EPOCH.saturating_add(std::time::Duration::from_secs(secs)))
 	}
 }
 
-/// The certificates a server is currently serving.
-///
-/// The chains themselves are kept only where a resolver picks between them per
-/// SNI, so a build without server-side certificate handling carries fingerprints
-/// alone.
+/// The certificates a server is currently serving, and their fingerprints.
 #[derive(Debug, Default)]
 pub(crate) struct Info {
-	#[cfg(feature = "_certs")]
 	pub(crate) certs: Vec<Arc<Certified>>,
 	pub(crate) fingerprints: Vec<String>,
 }
 
-/// A live handle to the certificates a [`crate::Server`] is serving.
+/// A live handle to the certificates a MoQ server is serving.
 ///
 /// Cheap to clone, and every read reflects the latest hot reload of the files on
 /// disk, so a caller can build one at startup and hold it for the process
-/// lifetime. Obtained from [`crate::Server::certificates`].
+/// lifetime. Obtained from `server::Server::certificates` on a MoQ transport.
 #[derive(Clone, Debug)]
 pub struct Certificates {
 	info: Arc<RwLock<Info>>,
@@ -1636,7 +1854,6 @@ impl Certificates {
 	}
 
 	/// An empty set, used when no TLS-bearing backend is configured.
-	#[cfg(feature = "_transport")]
 	pub(crate) fn empty() -> Self {
 		Self {
 			info: Arc::new(RwLock::new(Info::default())),
@@ -1646,9 +1863,8 @@ impl Certificates {
 	/// A fixed handle reporting the certificates in the PEM `chain`, one
 	/// fingerprint each and in file order.
 	///
-	/// For a listener living outside this crate that serves TLS of its own and
-	/// has to publish what it serves (the io_uring workers hold their
-	/// certificate rather than the shared server). Nothing hot reloads here:
+	/// For an external listener with fixed TLS material that publishes what it serves.
+	/// Nothing hot reloads here:
 	/// such a listener fixes its TLS material when it is built, so the
 	/// fingerprints are computed once and never change.
 	pub fn from_pem(chain: &[u8]) -> Result<Self> {
@@ -1660,13 +1876,9 @@ impl Certificates {
 		if certs.is_empty() {
 			return Err(Error::Empty);
 		}
-		let provider = crypto::provider();
-		let fingerprints = certs
-			.iter()
-			.map(|cert| hex::encode(crypto::sha256(&provider, cert.as_ref())))
-			.collect();
+		let sha = crypto::sha(&crypto::provider())?;
+		let fingerprints = certs.iter().map(|cert| hex::encode(sha.hash(cert.as_ref()))).collect();
 		Ok(Self::new(Arc::new(RwLock::new(Info {
-			#[cfg(feature = "_certs")]
 			certs: Vec::new(),
 			fingerprints,
 		}))))
@@ -1675,8 +1887,9 @@ impl Certificates {
 	/// The SHA-256 fingerprints of the certificates being served right now, hex
 	/// encoded, one per certificate and in configuration order.
 	///
-	/// Empty when the server has no TLS-bearing backend. Re-read this per use
-	/// rather than caching it: a cert rotation on disk changes the values.
+	/// Empty when the server has no TLS-bearing backend, or when its crypto provider has no TLS 1.3
+	/// SHA-256 suite. Re-read this per use rather than caching it: a cert rotation on disk changes
+	/// the values.
 	pub fn fingerprints(&self) -> Vec<String> {
 		// A panicking writer can't leave the cert list half-updated (it is
 		// replaced wholesale), so a poisoned lock is still safe to read.
@@ -1686,26 +1899,23 @@ impl Certificates {
 }
 
 /// Delegates each server-certificate check to the latest valid root verifier.
-#[cfg(feature = "watch")]
 #[derive(Debug)]
 struct ReloadingServerVerifier {
 	inner: Reloading<dyn rustls::client::danger::ServerCertVerifier>,
 }
 
-#[cfg(feature = "watch")]
 impl ReloadingServerVerifier {
 	fn new(
 		paths: &[PathBuf],
 		initial: Arc<dyn rustls::client::danger::ServerCertVerifier>,
 		build: impl Fn() -> Result<Arc<dyn rustls::client::danger::ServerCertVerifier>> + Send + Sync + 'static,
-	) -> Self {
-		Self {
-			inner: Reloading::new(paths, initial, "client", build),
-		}
+	) -> Result<Self> {
+		Ok(Self {
+			inner: Reloading::new(paths, initial, "server roots", build)?,
+		})
 	}
 }
 
-#[cfg(feature = "watch")]
 impl rustls::client::danger::ServerCertVerifier for ReloadingServerVerifier {
 	fn verify_server_cert(
 		&self,
@@ -1748,26 +1958,23 @@ impl rustls::client::danger::ServerCertVerifier for ReloadingServerVerifier {
 }
 
 /// Delegates each client-certificate check to the latest valid root verifier.
-#[cfg(all(feature = "watch", feature = "_certs"))]
 #[derive(Debug)]
 struct ReloadingClientVerifier {
 	inner: Reloading<dyn rustls::server::danger::ClientCertVerifier>,
 }
 
-#[cfg(all(feature = "watch", feature = "_certs"))]
 impl ReloadingClientVerifier {
 	fn new(
 		paths: &[PathBuf],
 		initial: Arc<dyn rustls::server::danger::ClientCertVerifier>,
 		build: impl Fn() -> Result<Arc<dyn rustls::server::danger::ClientCertVerifier>> + Send + Sync + 'static,
-	) -> Self {
-		Self {
-			inner: Reloading::new(paths, initial, "server", build),
-		}
+	) -> Result<Self> {
+		Ok(Self {
+			inner: Reloading::new(paths, initial, "client roots", build)?,
+		})
 	}
 }
 
-#[cfg(all(feature = "watch", feature = "_certs"))]
 impl rustls::server::danger::ClientCertVerifier for ReloadingClientVerifier {
 	fn offer_client_auth(&self) -> bool {
 		self.inner.current().offer_client_auth()
@@ -1860,80 +2067,6 @@ impl rustls::client::danger::ServerCertVerifier for NoCertificateVerification {
 	}
 }
 
-// ── PeerVerifier ────────────────────────────────────────────────────
-
-/// Accepts a client certificate whose fingerprint is in a live [`Peers`] set.
-///
-/// The mirror of [`FingerprintVerifier`] on the accept side, with one difference
-/// that matters: the allowed set is read per handshake rather than fixed when the
-/// listener was built, because a mesh learns its members while it runs.
-#[cfg(feature = "_certs")]
-#[derive(Debug)]
-pub(crate) struct PeerVerifier {
-	provider: crypto::Provider,
-	peers: Peers,
-}
-
-#[cfg(feature = "_certs")]
-impl PeerVerifier {
-	pub fn new(provider: crypto::Provider, peers: Peers) -> Self {
-		Self { provider, peers }
-	}
-}
-
-#[cfg(feature = "_certs")]
-impl rustls::server::danger::ClientCertVerifier for PeerVerifier {
-	fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
-		// Self-signed identities chain to nothing, so there is no issuer to hint at.
-		&[]
-	}
-
-	fn offer_client_auth(&self) -> bool {
-		true
-	}
-
-	fn client_auth_mandatory(&self) -> bool {
-		// Unlike the CA-rooted verifier, an anonymous client is refused outright:
-		// the whole point of this mode is that the listener knows who connected.
-		true
-	}
-
-	fn verify_client_cert(
-		&self,
-		end_entity: &CertificateDer<'_>,
-		_intermediates: &[CertificateDer<'_>],
-		_now: UnixTime,
-	) -> std::result::Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
-		let fingerprint = crypto::sha256(&self.provider, end_entity);
-		match self.peers.contains_raw(fingerprint.as_ref()) {
-			true => Ok(rustls::server::danger::ClientCertVerified::assertion()),
-			false => Err(rustls::Error::General("unknown peer fingerprint".into())),
-		}
-	}
-
-	fn verify_tls12_signature(
-		&self,
-		message: &[u8],
-		cert: &CertificateDer<'_>,
-		dss: &rustls::DigitallySignedStruct,
-	) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-		rustls::crypto::verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
-	}
-
-	fn verify_tls13_signature(
-		&self,
-		message: &[u8],
-		cert: &CertificateDer<'_>,
-		dss: &rustls::DigitallySignedStruct,
-	) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-		rustls::crypto::verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
-	}
-
-	fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-		self.provider.signature_verification_algorithms.supported_schemes()
-	}
-}
-
 // ── FingerprintVerifier ─────────────────────────────────────────────
 
 #[derive(Debug)]
@@ -1957,7 +2090,9 @@ impl rustls::client::danger::ServerCertVerifier for FingerprintVerifier {
 		_ocsp: &[u8],
 		_now: UnixTime,
 	) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-		let fingerprint = crypto::sha256(&self.provider, end_entity);
+		let fingerprint = crypto::Sha256::new(&self.provider)
+			.ok_or_else(|| rustls::Error::General("the crypto provider lacks SHA-256".into()))?
+			.hash(end_entity);
 		if self.fingerprints.iter().any(|fp| fingerprint.as_ref() == fp.as_slice()) {
 			Ok(rustls::client::danger::ServerCertVerified::assertion())
 		} else {
@@ -1989,8 +2124,207 @@ impl rustls::client::danger::ServerCertVerifier for FingerprintVerifier {
 }
 
 #[cfg(test)]
-#[cfg(all(feature = "noq", feature = "aws-lc-rs"))]
 mod tests {
+	/// A provider with no SHA-256 suite can't fingerprint, so generating an identity and
+	/// fingerprinting a peer refuse instead of panicking.
+	#[test]
+	fn no_sha256_refuses_fingerprints() {
+		let mut provider = (*moq_crypto::provider::rind()).clone();
+		provider.cipher_suites.retain(|suite| {
+			suite.tls13().is_some_and(|suite| {
+				suite.common.hash_provider.algorithm() != rustls::crypto::hash::HashAlgorithm::SHA256
+			})
+		});
+		assert!(!provider.cipher_suites.is_empty());
+		provider.install_default().unwrap();
+
+		assert!(matches!(Identity::generate(["localhost"]), Err(Error::NoSha256)));
+		let peer = PeerIdentity::from_chain(vec![CertificateDer::from(vec![1, 2, 3])]);
+		assert_eq!(peer.fingerprint(), None);
+	}
+
+	/// A listener on a provider with no SHA-256 suite still serves its certificate files, and just
+	/// reports no fingerprint.
+	#[test]
+	fn no_sha256_still_serves_files() {
+		let mut provider = (*moq_crypto::provider::rind()).clone();
+		provider.cipher_suites.retain(|suite| {
+			suite.tls13().is_some_and(|suite| {
+				suite.common.hash_provider.algorithm() != rustls::crypto::hash::HashAlgorithm::SHA256
+			})
+		});
+		provider.install_default().unwrap();
+
+		let dir = tempfile::tempdir().unwrap();
+		let cert_path = dir.path().join("cert.pem");
+		let key_path = dir.path().join("key.pem");
+		let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+		let mut params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+		params.serial_number = Some(1u64.into());
+		let cert = params.self_signed(&key).unwrap();
+		std::fs::write(&cert_path, cert.pem()).unwrap();
+		std::fs::write(
+			&key_path,
+			pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
+		)
+		.unwrap();
+		let serve = Listen {
+			cert: vec![cert_path],
+			key: vec![key_path],
+			..Default::default()
+		}
+		.load()
+		.unwrap();
+		assert!(serve.certificates().fingerprints().is_empty());
+		serve.config(Vec::new()).unwrap();
+	}
+
+	#[tokio::test]
+	async fn resolved_config_keeps_reload_owner_alive() {
+		let serve = Listen {
+			generate: vec!["localhost".into()],
+			..Default::default()
+		}
+		.load()
+		.unwrap();
+		let owner = Arc::downgrade(&serve.0);
+		let config = serve.config(Vec::new()).unwrap();
+		drop(serve);
+		assert!(owner.upgrade().is_some(), "a TLS config must retain its reload owner");
+		drop(config);
+		assert!(owner.upgrade().is_none(), "the final config releases the reload owner");
+	}
+
+	#[cfg(feature = "watch")]
+	#[tokio::test]
+	async fn shared_identity_keeps_a_valid_snapshot_through_rotation() {
+		let dir = tempfile::tempdir().unwrap();
+		let cert_path = dir.path().join("cert.pem");
+		let key_path = dir.path().join("key.pem");
+		let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+		let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
+			.map(|mut params| {
+				params.serial_number = Some(1u64.into());
+				params
+			})
+			.unwrap()
+			.self_signed(&key)
+			.unwrap();
+		std::fs::write(&cert_path, cert.pem()).unwrap();
+		std::fs::write(
+			&key_path,
+			pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
+		)
+		.unwrap();
+		let config = Listen {
+			cert: vec![cert_path.clone()],
+			key: vec![key_path.clone()],
+			..Default::default()
+		};
+		let serving = config.load().unwrap();
+		let sibling = serving.clone();
+		let certificates = sibling.certificates();
+		let previous = certificates.fingerprints();
+		let previous_key = serving.0.certs.select(Some("localhost")).unwrap();
+		let first = serving.config(Vec::new()).unwrap();
+		let second = sibling.config(Vec::new()).unwrap();
+		assert!(Arc::ptr_eq(&first.cert_resolver, &second.cert_resolver));
+		let next_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+		let next_cert = rcgen::CertificateParams::new(vec!["localhost".into()])
+			.map(|mut params| {
+				params.serial_number = Some(1u64.into());
+				params
+			})
+			.unwrap()
+			.self_signed(&next_key)
+			.unwrap();
+		std::fs::write(&cert_path, next_cert.pem()).unwrap();
+		assert!(
+			serving.0.certs.load_certs(&config).is_err(),
+			"a half-written pair must not replace the snapshot"
+		);
+		assert_eq!(certificates.fingerprints(), previous);
+		std::fs::write(
+			&key_path,
+			pem::encode(&pem::Pem::new("PRIVATE KEY", next_key.serialized_der())),
+		)
+		.unwrap();
+		serving.0.certs.load_certs(&config).unwrap();
+		assert_ne!(certificates.fingerprints(), previous);
+		assert_eq!(certificates.fingerprints(), serving.certificates().fingerprints());
+		assert_eq!(
+			previous_key.rustls.cert[0],
+			*cert.der(),
+			"an already-resolved handshake retains its snapshot"
+		);
+	}
+
+	/// Outside a runtime, file-backed certificates still reload, on the fallback runtime.
+	#[cfg(feature = "watch")]
+	#[test]
+	fn loading_outside_a_runtime_watches_on_the_fallback() {
+		let dir = tempfile::tempdir().unwrap();
+		pem_identity(dir.path())
+			.load()
+			.expect("file-backed certificates reload on the fallback runtime");
+	}
+
+	/// A self-signed identity written as PEM files under `dir`.
+	#[cfg(feature = "watch")]
+	fn pem_identity(dir: &std::path::Path) -> Listen {
+		let cert_path = dir.join("cert.pem");
+		let key_path = dir.join("key.pem");
+		let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+		let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
+			.map(|mut params| {
+				params.serial_number = Some(1u64.into());
+				params
+			})
+			.unwrap()
+			.self_signed(&key)
+			.unwrap();
+		std::fs::write(&cert_path, cert.pem()).unwrap();
+		std::fs::write(
+			&key_path,
+			pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
+		)
+		.unwrap();
+		Listen {
+			cert: vec![cert_path],
+			key: vec![key_path],
+			..Default::default()
+		}
+	}
+
+	/// Inside kio's simulator, file-backed certificates load once, with no watcher.
+	#[cfg(all(feature = "watch", feature = "test-support"))]
+	#[test]
+	fn loading_in_the_simulator_serves_the_fixtures_unwatched() {
+		let dir = tempfile::tempdir().unwrap();
+		let config = pem_identity(dir.path());
+		kio::clock::sim::run_seeded(1, async move {
+			config.load().expect("file-backed certificates load in the simulator");
+		});
+	}
+
+	#[cfg(feature = "watch")]
+	#[tokio::test]
+	async fn an_unwatchable_identity_refuses_startup() {
+		let dir = tempfile::tempdir().unwrap();
+		let missing = dir.path().join("missing/cert.pem");
+		let config = Listen {
+			cert: vec![missing.clone()],
+			key: vec![missing.clone()],
+			..Default::default()
+		};
+		let error = Reload::spawn(Arc::new(ServeCerts::new(crypto::provider())), config).unwrap_err();
+		assert!(matches!(error, Error::Watch(_)));
+		let initial = rustls::server::WebPkiClientVerifier::no_client_auth();
+		let reload = initial.clone();
+		let result = ReloadingClientVerifier::new(&[missing], initial, move || Ok(reload.clone()));
+		assert!(matches!(result, Err(Error::Watch(_))));
+	}
+
 	/// Disabling verification cannot be combined with trust material that it would
 	/// otherwise ignore.
 	#[test]
@@ -2046,46 +2380,66 @@ mod tests {
 	use rustls::server::danger::ClientCertVerifier;
 
 	fn self_signed() -> CertificateDer<'static> {
-		let key = rcgen::KeyPair::generate().unwrap();
-		let params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+		let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+		let params = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+			.map(|mut params| {
+				params.serial_number = Some(1u64.into());
+				params
+			})
+			.unwrap();
 		params.self_signed(&key).unwrap().into()
 	}
 
-	#[cfg(feature = "noq")]
 	#[test]
 	fn peer_identity_expiry_reads_not_after() {
 		// notAfter at a whole second so the round-trip is exact.
 		let not_after = ::time::OffsetDateTime::from_unix_timestamp(2_000_000_000).unwrap();
 
-		let key = rcgen::KeyPair::generate().unwrap();
-		let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+		let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+		let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+			.map(|mut params| {
+				params.serial_number = Some(1u64.into());
+				params
+			})
+			.unwrap();
 		params.not_after = not_after;
 		let cert: CertificateDer<'static> = params.self_signed(&key).unwrap().into();
 
-		// noq hand back the chain as a boxed Vec<CertificateDer>.
-		let identity: Box<dyn std::any::Any> = Box::new(vec![cert]);
-		let parsed = PeerIdentity::from_any(Some(identity)).expect("chain parsed");
-		let expiry = parsed.expiry().expect("expiry parsed");
+		let expiry = PeerIdentity::from_chain(vec![cert]).expiry().expect("expiry parsed");
 		assert_eq!(
-			expiry.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
+			expiry.saturating_duration_since(kio::clock::Wall::UNIX_EPOCH).as_secs(),
 			2_000_000_000
 		);
 	}
 
-	#[cfg(feature = "noq")]
 	#[test]
-	fn peer_identity_none_without_chain() {
-		assert!(PeerIdentity::from_any(None).is_none());
-		// A wrong downcast type (not a cert chain) yields None rather than panicking.
-		let bogus: Box<dyn std::any::Any> = Box::new(42u32);
-		assert!(PeerIdentity::from_any(Some(bogus)).is_none());
+	fn peer_expiry_saturates_to_the_wall_range() {
+		let last = kio::clock::Wall::UNIX_EPOCH.saturating_add(std::time::Duration::MAX);
+		// rcgen's default notAfter is in 4096.
+		for (seconds, expected) in [
+			(-1, kio::clock::Wall::UNIX_EPOCH),
+			(18_446_744_074, last),
+			(67_090_118_400, last),
+		] {
+			let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+			let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+				.map(|mut params| {
+					params.serial_number = Some(1u64.into());
+					params
+				})
+				.unwrap();
+			params.not_after = ::time::OffsetDateTime::from_unix_timestamp(seconds).unwrap();
+			let cert = params.self_signed(&key).unwrap().into();
+			let peer = PeerIdentity::from_chain(vec![cert]);
+			assert_eq!(peer.expiry(), Some(expected));
+		}
 	}
 
 	#[test]
 	fn fingerprint_verifier_matches_and_rejects() {
 		let provider = crypto::provider();
 		let cert = self_signed();
-		let fingerprint = crypto::sha256(&provider, cert.as_ref()).as_ref().to_vec();
+		let fingerprint = crypto::sha256(cert.as_ref()).as_ref().to_vec();
 
 		let name = ServerName::try_from("localhost").unwrap();
 		let now = UnixTime::now();
@@ -2101,7 +2455,7 @@ mod tests {
 	#[test]
 	fn build_installs_fingerprint_verifier() {
 		let cert = self_signed();
-		let fingerprint = hex::encode(crypto::sha256(&crypto::provider(), cert.as_ref()));
+		let fingerprint = hex::encode(crypto::sha256(cert.as_ref()));
 
 		// A bogus hash still builds; verification happens at handshake time.
 		let config = Connect {
@@ -2143,14 +2497,21 @@ mod tests {
 	fn generated_certificate_survives_a_reload() {
 		use std::io::Write;
 
-		let key = rcgen::KeyPair::generate().unwrap();
-		let params = rcgen::CertificateParams::new(vec!["file.invalid".to_string()]).unwrap();
+		let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+		let params = rcgen::CertificateParams::new(vec!["file.invalid".to_string()])
+			.map(|mut params| {
+				params.serial_number = Some(1u64.into());
+				params
+			})
+			.unwrap();
 		let cert = params.self_signed(&key).unwrap();
 
 		let mut cert_file = tempfile::NamedTempFile::new().unwrap();
 		cert_file.write_all(cert.pem().as_bytes()).unwrap();
 		let mut key_file = tempfile::NamedTempFile::new().unwrap();
-		key_file.write_all(key.serialize_pem().as_bytes()).unwrap();
+		key_file
+			.write_all(pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())).as_bytes())
+			.unwrap();
 
 		let config = Listen {
 			cert: vec![cert_file.path().to_path_buf()],
@@ -2175,11 +2536,16 @@ mod tests {
 	/// keeps its task, an OS directory watch, and the certificate keys alive for the
 	/// rest of the process. The `Arc` is the observable half: while the task lives it
 	/// holds one, so a `Weak` that still upgrades is a watcher that never stopped.
-	#[cfg(all(feature = "watch", feature = "noq"))]
+	#[cfg(feature = "watch")]
 	#[tokio::test]
 	async fn dropping_the_reload_guard_stops_the_watcher() {
-		let key = rcgen::KeyPair::generate().unwrap();
-		let params = rcgen::CertificateParams::new(vec!["file.invalid".to_string()]).unwrap();
+		let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+		let params = rcgen::CertificateParams::new(vec!["file.invalid".to_string()])
+			.map(|mut params| {
+				params.serial_number = Some(1u64.into());
+				params
+			})
+			.unwrap();
 		let cert = params.self_signed(&key).unwrap();
 
 		// A dedicated directory, not `/tmp`: the watcher registers the parent, and
@@ -2189,7 +2555,11 @@ mod tests {
 		let cert_path = dir.path().join("cert.pem");
 		let key_path = dir.path().join("key.pem");
 		std::fs::write(&cert_path, cert.pem()).unwrap();
-		std::fs::write(&key_path, key.serialize_pem()).unwrap();
+		std::fs::write(
+			&key_path,
+			pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
+		)
+		.unwrap();
 
 		// File-backed, so the watcher actually parks rather than returning early.
 		let config = Listen {
@@ -2203,13 +2573,13 @@ mod tests {
 		let weak = Arc::downgrade(&certs);
 
 		if let Err(err) = crate::watch::Files::new(&config.cert) {
-			// The host is out of inotify watches; Reload::spawn becomes inert and
+			// The host is out of inotify watches; Reload::spawn would refuse startup and
 			// this test cannot observe the abort. CI still exercises the real path.
 			eprintln!("skipping dropping_the_reload_guard_stops_the_watcher: {err}");
 			return;
 		}
 
-		let reload = Reload::spawn(certs.clone(), config);
+		let reload = Reload::spawn(certs.clone(), config).unwrap();
 		// Let the task run far enough to be parked on the watcher, holding its Arc.
 		tokio::task::yield_now().await;
 
@@ -2244,120 +2614,135 @@ mod tests {
 		assert!(matches!(config.build(), Err(Error::ConflictingClientAuth)));
 	}
 
-	/// Pinned peers replace the chain rather than extending it, so configuring
-	/// both would silently drop one.
-	#[test]
-	fn peers_reject_client_roots() {
-		let config = Listen {
-			peers: Some(Peers::new()),
-			root: vec!["/nonexistent/ca.pem".into()],
-			..Default::default()
-		};
-		assert!(matches!(
-			config.client_auth(crypto::provider()),
-			Err(Error::PeersWithRoots)
-		));
-	}
-
-	/// No client auth at all unless something asked for it, and `peers` wins over
-	/// `root` only because the two together are already refused.
+	/// No client auth at all unless something asked for it.
 	#[test]
 	fn client_auth_is_off_until_configured() {
 		let provider = crypto::provider();
-		assert!(Listen::default().client_auth(provider.clone()).unwrap().is_none());
-
-		let pinned = Listen {
-			peers: Some(Peers::new()),
+		assert!(
+			Listen::default()
+				.client_auth(provider.clone())
+				.unwrap()
+				.verifier
+				.is_none()
+		);
+		let require = Listen {
+			require: true,
 			..Default::default()
 		};
-		let verifier = pinned
-			.client_auth(provider)
-			.unwrap()
-			.expect("pinning wants a certificate");
-		// Unlike the CA-rooted verifier, an anonymous client is no longer welcome:
-		// the point of this mode is knowing who connected.
-		assert!(verifier.client_auth_mandatory());
+		assert!(matches!(require.client_auth(provider), Err(Error::RequireRoots)));
+		// A shared policy beside it is refused rather than serving without the requirement.
+		assert!(require.configured(), "require alone reads as unconfigured");
 	}
 
-	/// The allowlist is read per handshake, so a peer discovered after the
-	/// listener was built still gets in and one that went away stops getting in.
-	#[test]
-	fn peers_are_checked_live() {
-		let identity = Identity::generate(["mesh.invalid"]).unwrap();
-		let peers = Peers::new();
-		let verifier = PeerVerifier::new(crypto::provider(), peers.clone());
-		let leaf = identity.certified().leaf().clone();
-		let now = UnixTime::since_unix_epoch(std::time::Duration::from_secs(1_700_000_000));
-
-		assert!(
-			verifier.verify_client_cert(&leaf, &[], now).is_err(),
-			"empty set lets nobody in"
-		);
-
-		peers.insert(identity.fingerprint()).unwrap();
-		assert!(peers.contains(identity.fingerprint()));
-		assert!(verifier.verify_client_cert(&leaf, &[], now).is_ok());
-
-		peers.remove(identity.fingerprint()).unwrap();
-		assert!(verifier.verify_client_cert(&leaf, &[], now).is_err());
-
-		// A different peer's certificate is not interchangeable with an allowed one.
-		let other = Identity::generate(["mesh.invalid"]).unwrap();
-		peers.insert(identity.fingerprint()).unwrap();
-		let other_leaf = other.certified().leaf().clone();
-		assert!(verifier.verify_client_cert(&other_leaf, &[], now).is_err());
+	/// A plain-TLS embedder receives a working config from the shared identity.
+	#[tokio::test]
+	async fn served_config_handshakes() {
+		let server = Listen {
+			generate: vec!["localhost".into()],
+			..Default::default()
+		}
+		.load()
+		.expect("load served identity")
+		.config(Vec::new())
+		.expect("build TLS config");
+		let client = Connect {
+			insecure: Some(true),
+			..Default::default()
+		};
+		assert!(handshake_kinds(Arc::new(client.build().unwrap()), server).is_ok());
 	}
 
-	/// A resumed handshake skips certificate verification, so a listener with a
-	/// live peer set must disable resumption for removals to take effect.
-	#[cfg(all(feature = "watch", feature = "noq"))]
-	#[test]
-	fn removed_peers_cannot_resume() {
-		let server_identity = Identity::generate(["localhost"]).unwrap();
-		let client_identity = Identity::generate(["client.invalid"]).unwrap();
-		let peers = Peers::new();
-		peers.insert(client_identity.fingerprint()).unwrap();
+	/// Every config built from one identity asks an external resolver per handshake,
+	/// so a certificate it swaps in reaches each listener without a rebuild.
+	#[tokio::test]
+	async fn external_resolver_answers_every_handshake() {
+		#[derive(Debug)]
+		struct Counting(Arc<rustls::sign::CertifiedKey>, std::sync::atomic::AtomicUsize);
+		impl rustls::server::ResolvesServerCert for Counting {
+			fn resolve(&self, _: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+				self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+				Some(self.0.clone())
+			}
+		}
 
+		let identity = Identity::generate(["localhost"]).unwrap();
+		let resolver = Arc::new(Counting(identity.certified().rustls.clone(), Default::default()));
+		let serve = Serve::resolver(resolver.clone(), &Listen::default()).unwrap();
+		assert!(serve.certificates().fingerprints().is_empty());
 		let client = Arc::new(
 			Connect {
-				identity: Some(client_identity.clone()),
-				fingerprint: vec![server_identity.fingerprint().to_string()],
+				insecure: Some(true),
 				..Default::default()
 			}
 			.build()
 			.unwrap(),
 		);
-		let server = Listen {
-			identity: Some(server_identity),
-			peers: Some(peers.clone()),
-			..Default::default()
-		}
-		.server_config(Vec::new())
-		.unwrap();
-
-		assert_eq!(
-			handshake_kinds(client.clone(), server.clone()).unwrap().1,
-			rustls::HandshakeKind::Full
-		);
-		peers.remove(client_identity.fingerprint()).unwrap();
-		assert!(handshake_kinds(client, server).is_err());
+		handshake_kinds(client.clone(), serve.config(Vec::new()).unwrap()).unwrap();
+		handshake_kinds(client, serve.config(Vec::new()).unwrap()).unwrap();
+		assert_eq!(resolver.1.load(std::sync::atomic::Ordering::Relaxed), 2);
 	}
 
-	/// A plain-TLS embedder receives a working config while retaining its watcher.
-	#[cfg(all(feature = "watch", feature = "noq"))]
+	/// An external resolver retains CA verification of presented client certificates.
 	#[tokio::test]
-	async fn plain_tls_config_reloading_handshakes() {
-		let server = Listen {
+	async fn external_resolver_retains_client_roots() {
+		let (ca, server_cert, server_key, client_cert, client_key) = signed_certificates();
+		let (_, _, _, other_cert, other_key) = signed_certificates();
+		let dir = tempfile::tempdir().unwrap();
+		let root = dir.path().join("root.pem");
+		std::fs::write(&root, ca).unwrap();
+		let provider = crypto::provider();
+		let key = rustls::sign::CertifiedKey::from_der(vec![server_cert], server_key, &provider).unwrap();
+		#[derive(Debug)]
+		struct Fixed(Arc<rustls::sign::CertifiedKey>);
+		impl rustls::server::ResolvesServerCert for Fixed {
+			fn resolve(&self, _: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+				Some(self.0.clone())
+			}
+		}
+		let serve = Serve::resolver(
+			Arc::new(Fixed(Arc::new(key))),
+			&Listen {
+				root: vec![root],
+				..Default::default()
+			},
+		)
+		.unwrap();
+		let client = |cert, key| {
+			Arc::new(
+				rustls::ClientConfig::builder_with_provider(provider.clone())
+					.with_safe_default_protocol_versions()
+					.unwrap()
+					.dangerous()
+					.with_custom_certificate_verifier(Arc::new(NoCertificateVerification(provider.clone())))
+					.with_client_auth_cert(vec![cert], key)
+					.unwrap(),
+			)
+		};
+		let tls = serve.config(Vec::new()).unwrap();
+		assert!(handshake_kinds(client(client_cert, client_key), tls.clone()).is_ok());
+		assert!(handshake_kinds(client(other_cert, other_key), tls).is_err());
+	}
+
+	/// A resolver would hide any other source, so combining them is refused.
+	#[test]
+	fn external_resolver_refuses_other_sources() {
+		let identity = Identity::generate(["localhost"]).unwrap();
+		#[derive(Debug)]
+		struct Fixed(Arc<rustls::sign::CertifiedKey>);
+		impl rustls::server::ResolvesServerCert for Fixed {
+			fn resolve(&self, _: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+				Some(self.0.clone())
+			}
+		}
+		let config = Listen {
 			generate: vec!["localhost".into()],
 			..Default::default()
-		}
-		.server_config_reloading(Vec::new())
-		.expect("build reloadable TLS config");
-		let client = Connect {
-			insecure: Some(true),
-			..Default::default()
 		};
-		assert!(handshake_kinds(Arc::new(client.build().unwrap()), server.config()).is_ok());
+		let resolver = Arc::new(Fixed(identity.certified().rustls.clone()));
+		assert!(matches!(
+			Serve::resolver(resolver, &config),
+			Err(Error::ConflictingResolver)
+		));
 	}
 
 	/// The fingerprint a listener reads off an accepted session is the one the
@@ -2366,18 +2751,153 @@ mod tests {
 	fn peer_identity_reports_the_published_fingerprint() {
 		let identity = Identity::generate(["mesh.invalid"]).unwrap();
 		let chain = vec![identity.certified().leaf().clone()];
-		let peer = PeerIdentity { chain };
+		let peer = PeerIdentity::from_chain(chain);
 		assert_eq!(peer.fingerprint().as_deref(), Some(identity.fingerprint()));
 	}
 
-	/// A malformed fingerprint is rejected on the way in rather than stored as
-	/// something no certificate can ever match.
+	/// A CA certificate and the issuer it signs with. rcgen gives every certificate the
+	/// same subject, so each CA here names itself as any leaf's issuer.
+	fn lineage_ca(
+		parent: Option<&rcgen::Issuer<'_, rind_rcgen::KeyPair>>,
+	) -> (CertificateDer<'static>, rcgen::Issuer<'static, rind_rcgen::KeyPair>) {
+		let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+		let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+		params.serial_number = Some(1u64.into());
+		params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+		let cert = match parent {
+			Some(parent) => params.signed_by(&key, parent).unwrap(),
+			None => params.self_signed(&key).unwrap(),
+		};
+		(cert.into(), rcgen::Issuer::new(params, key))
+	}
+
+	fn lineage_leaf(issuer: &rcgen::Issuer<'_, rind_rcgen::KeyPair>) -> CertificateDer<'static> {
+		let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+		let mut params = rcgen::CertificateParams::new(vec!["client.invalid".to_string()]).unwrap();
+		params.serial_number = Some(1u64.into());
+		params.signed_by(&key, issuer).unwrap().into()
+	}
+
+	fn hashes(certs: &[&CertificateDer<'static>]) -> Vec<String> {
+		certs
+			.iter()
+			.map(|cert| hex::encode(crypto::sha256(cert.as_ref())))
+			.collect()
+	}
+
+	/// Lineage lists the leaf and each presented certificate it descends from, nearest
+	/// first, whatever order the client sent them in.
 	#[test]
-	fn peers_reject_malformed_fingerprints() {
-		let peers = Peers::new();
-		assert!(matches!(peers.insert("not-hex"), Err(Error::Fingerprint(_))));
-		assert!(matches!(peers.insert("abcd"), Err(Error::FingerprintLength(2))));
-		assert!(!peers.contains("not-hex"));
+	fn lineage_follows_signatures_not_presentation() {
+		let (root, root_issuer) = lineage_ca(None);
+		let (intermediate, intermediate_issuer) = lineage_ca(Some(&root_issuer));
+		let (stranger, _) = lineage_ca(None);
+		let leaf = lineage_leaf(&intermediate_issuer);
+
+		let lineage = |chain: &[&CertificateDer<'static>]| {
+			PeerIdentity::from_chain(chain.iter().map(|cert| (*cert).clone()).collect())
+				.lineage()
+				.unwrap()
+		};
+		assert_eq!(lineage(&[&leaf]), hashes(&[&leaf]));
+		assert_eq!(lineage(&[&leaf, &intermediate]), hashes(&[&leaf, &intermediate]));
+		assert_eq!(
+			lineage(&[&leaf, &root, &stranger, &intermediate]),
+			hashes(&[&leaf, &intermediate, &root]),
+			"a public CA the leaf was not issued under is never listed, nor is order trusted"
+		);
+	}
+
+	/// Lineage ends at the listener root the chain verified against, whether or not the
+	/// client sent it, and never lists a listener root the leaf was not issued under.
+	#[test]
+	fn lineage_ends_at_the_listener_root() {
+		let (root, root_issuer) = lineage_ca(None);
+		let (intermediate, intermediate_issuer) = lineage_ca(Some(&root_issuer));
+		let (stranger, _) = lineage_ca(None);
+		let leaf = lineage_leaf(&intermediate_issuer);
+
+		let lineage = |chain: &[&CertificateDer<'static>]| {
+			PeerIdentity {
+				chain: chain.iter().map(|cert| (*cert).clone()).collect(),
+				roots: Arc::from([stranger.clone(), root.clone()]),
+			}
+			.lineage()
+			.unwrap()
+		};
+		let full = hashes(&[&leaf, &intermediate, &root]);
+		assert_eq!(lineage(&[&leaf, &intermediate]), full);
+		assert_eq!(
+			lineage(&[&leaf, &intermediate, &root]),
+			full,
+			"a sent root is listed once"
+		);
+	}
+
+	/// [`Serve::peer`] carries the roots the listener verifies client certificates against.
+	#[test]
+	fn a_listener_peer_traces_to_its_root() {
+		let (root, root_issuer) = lineage_ca(None);
+		let (intermediate, intermediate_issuer) = lineage_ca(Some(&root_issuer));
+		let leaf = lineage_leaf(&intermediate_issuer);
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("root.pem");
+		std::fs::write(&path, pem::encode(&pem::Pem::new("CERTIFICATE", root.to_vec()))).unwrap();
+
+		let listen = Listen {
+			generate: vec!["localhost".into()],
+			root: vec![path],
+			..Default::default()
+		};
+		let serve = listen.load().unwrap();
+		let peer = serve.peer(vec![leaf.clone(), intermediate.clone()]);
+		assert_eq!(peer.lineage().unwrap(), hashes(&[&leaf, &intermediate, &root]));
+	}
+
+	/// A root rotated out stays reachable, so an identity built after the rotation
+	/// still ends at the root its handshake verified against.
+	#[test]
+	fn client_roots_keep_a_rotated_out_root() {
+		let (old, old_issuer) = lineage_ca(None);
+		let (new, _) = lineage_ca(None);
+		let leaf = lineage_leaf(&old_issuer);
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("root.pem");
+		let provider = crypto::provider();
+		let roots = ClientRoots::default();
+		let load = |root: &CertificateDer<'static>| {
+			std::fs::write(&path, pem::encode(&pem::Pem::new("CERTIFICATE", root.to_vec()))).unwrap();
+			Listen::build_client_verifier(std::slice::from_ref(&path), false, &provider, &roots).unwrap();
+		};
+
+		load(&old);
+		load(&new);
+		load(&new);
+		assert_eq!(roots.current().len(), 2, "a reloaded root is held once");
+		let peer = PeerIdentity {
+			chain: vec![leaf.clone()],
+			roots: roots.current(),
+		};
+		assert_eq!(peer.lineage().unwrap(), hashes(&[&leaf, &old]));
+	}
+
+	/// Padding the chain until path building gives up is an error, never a lineage
+	/// missing the ancestor the padding hid.
+	#[test]
+	fn lineage_refuses_a_chain_too_complex_to_trace() {
+		let (intermediate, issuer) = lineage_ca(None);
+		let leaf = lineage_leaf(&issuer);
+		let mut chain = vec![leaf];
+		chain.extend((0..128).map(|_| lineage_ca(None).0));
+		chain.push(intermediate);
+		assert!(matches!(
+			PeerIdentity::from_chain(chain).lineage(),
+			Err(Error::Lineage(_))
+		));
+		assert!(matches!(
+			PeerIdentity::from_chain(Vec::new()).lineage(),
+			Err(Error::Empty)
+		));
 	}
 
 	#[test]
@@ -2422,7 +2942,7 @@ mod tests {
 
 		// Same for fingerprint pinning.
 		let cert = self_signed();
-		let fingerprint = hex::encode(crypto::sha256(&crypto::provider(), cert.as_ref()));
+		let fingerprint = hex::encode(crypto::sha256(cert.as_ref()));
 		let config = Connect {
 			system_roots: Some(false),
 			fingerprint: vec![fingerprint],
@@ -2434,7 +2954,7 @@ mod tests {
 	#[test]
 	fn build_rejects_fingerprint_with_roots() {
 		let cert = self_signed();
-		let fingerprint = hex::encode(crypto::sha256(&crypto::provider(), cert.as_ref()));
+		let fingerprint = hex::encode(crypto::sha256(cert.as_ref()));
 
 		// Fingerprint pinning bypasses the CA chain, so combining it with roots
 		// is rejected rather than silently ignoring one of them.
@@ -2455,20 +2975,6 @@ mod tests {
 		assert!(matches!(with_custom.build(), Err(Error::FingerprintWithRoots)));
 	}
 
-	/// Write a self-signed cert to a temp PEM file, returning the keep-alive
-	/// handle alongside its path.
-	fn self_signed_root() -> (tempfile::NamedTempFile, PathBuf) {
-		use std::io::Write;
-		let key = rcgen::KeyPair::generate().unwrap();
-		let params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
-		let cert = params.self_signed(&key).unwrap();
-		let mut file = tempfile::NamedTempFile::new().unwrap();
-		file.write_all(cert.pem().as_bytes()).unwrap();
-		let path = file.path().to_path_buf();
-		(file, path)
-	}
-
-	#[cfg(all(feature = "watch", feature = "noq"))]
 	fn signed_certificates() -> (
 		String,
 		CertificateDer<'static>,
@@ -2478,21 +2984,36 @@ mod tests {
 	) {
 		use rcgen::{BasicConstraints, ExtendedKeyUsagePurpose, IsCa, Issuer};
 
-		let ca_key = rcgen::KeyPair::generate().unwrap();
-		let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+		let ca_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+		let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new())
+			.map(|mut params| {
+				params.serial_number = Some(1u64.into());
+				params
+			})
+			.unwrap();
 		ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
 		let ca = ca_params.self_signed(&ca_key).unwrap();
 		let issuer = Issuer::from_params(&ca_params, &ca_key);
 
-		let server_key = rcgen::KeyPair::generate().unwrap();
+		let server_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
 		let server_key_der = PrivatePkcs8KeyDer::from(server_key.serialize_der());
-		let mut server_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+		let mut server_params = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+			.map(|mut params| {
+				params.serial_number = Some(1u64.into());
+				params
+			})
+			.unwrap();
 		server_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
 		let server = server_params.signed_by(&server_key, &issuer).unwrap();
 
-		let client_key = rcgen::KeyPair::generate().unwrap();
+		let client_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
 		let client_key_der = PrivatePkcs8KeyDer::from(client_key.serialize_der());
-		let mut client_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+		let mut client_params = rcgen::CertificateParams::new(Vec::<String>::new())
+			.map(|mut params| {
+				params.serial_number = Some(1u64.into());
+				params
+			})
+			.unwrap();
 		client_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
 		let client = client_params.signed_by(&client_key, &issuer).unwrap();
 
@@ -2505,7 +3026,6 @@ mod tests {
 		)
 	}
 
-	#[cfg(all(feature = "watch", feature = "noq"))]
 	fn handshake_kinds(
 		client: Arc<rustls::ClientConfig>,
 		server: Arc<rustls::ServerConfig>,
@@ -2537,8 +3057,8 @@ mod tests {
 		panic!("TLS handshake did not settle");
 	}
 
-	#[cfg(all(feature = "watch", feature = "noq"))]
 	#[test]
+	#[cfg(feature = "watch")]
 	fn reloadable_roots_disable_session_resumption() {
 		use std::io::Write;
 
@@ -2583,19 +3103,101 @@ mod tests {
 			rustls::HandshakeKind::Full
 		);
 		assert_eq!(
-			handshake_kinds(reloadable, server).unwrap().0,
+			handshake_kinds(reloadable, server.clone()).unwrap().0,
 			rustls::HandshakeKind::Full
 		);
+
+		// A client certificate from disk can change too, so it disables resumption on its own.
+		let dir = tempfile::TempDir::new().unwrap();
+		let (cert, key) = write_client_pair(dir.path(), "a");
+		let identity = Connect {
+			insecure: Some(true),
+			cert: Some(cert),
+			key: Some(key),
+			..Default::default()
+		}
+		.build()
+		.unwrap();
+		let identity = Arc::new(identity);
+		for _ in 0..2 {
+			assert_eq!(
+				handshake_kinds(identity.clone(), server.clone()).unwrap().0,
+				rustls::HandshakeKind::Full
+			);
+		}
 	}
 
-	#[cfg(all(feature = "watch", feature = "noq"))]
+	/// Write a fresh self-signed client certificate and its key as `cert.pem` and
+	/// `key.pem` in `dir`, returning both paths.
+	#[cfg(feature = "watch")]
+	fn write_client_pair(dir: &Path, name: &str) -> (PathBuf, PathBuf) {
+		let signing = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+		let mut params = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap();
+		params.serial_number = Some(1u64.into());
+		let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+		std::fs::write(&cert, params.self_signed(&signing).unwrap().pem()).unwrap();
+		std::fs::write(
+			&key,
+			pem::encode(&pem::Pem::new("PRIVATE KEY", signing.serialized_der())),
+		)
+		.unwrap();
+		(cert, key)
+	}
+
+	#[cfg(feature = "watch")]
 	#[test]
+	fn client_certificate_reloads_for_new_handshakes() {
+		// A dedicated directory, not `/tmp`: see `reloadable_client_roots_disable_server_resumption`.
+		let dir = tempfile::TempDir::new().unwrap();
+		let (cert, key) = write_client_pair(dir.path(), "a");
+		let config = Connect {
+			insecure: Some(true),
+			cert: Some(cert.clone()),
+			key: Some(key.clone()),
+			..Default::default()
+		}
+		.build()
+		.unwrap();
+		let leaf =
+			|resolver: &dyn rustls::client::ResolvesClientCert| resolver.resolve(&[], &[]).unwrap().cert[0].clone();
+		let a = read_certs(&cert).unwrap().remove(0);
+		assert_eq!(leaf(config.client_auth_cert_resolver.as_ref()), a);
+
+		let provider = crypto::provider();
+		let initial = load_key_pair(&provider, &cert, &key).unwrap();
+		let resolver = ReloadingClientCert::new(provider, cert.clone(), key.clone(), initial).unwrap();
+
+		write_client_pair(dir.path(), "b");
+		let b = read_certs(&cert).unwrap().remove(0);
+		resolver.inner.state.reload();
+		assert_eq!(leaf(&resolver), b);
+
+		// The certificate replaced before its key: keep presenting the last valid pair.
+		let other = tempfile::TempDir::new().unwrap();
+		let (cert_c, _) = write_client_pair(other.path(), "c");
+		std::fs::copy(cert_c, &cert).unwrap();
+		resolver.inner.state.reload();
+		assert_eq!(leaf(&resolver), b);
+
+		std::fs::write(&cert, "not a PEM certificate").unwrap();
+		resolver.inner.state.reload();
+		assert_eq!(leaf(&resolver), b);
+
+		// A well-formed PEM block whose key the provider refuses fails to load.
+		let (cert, key) = write_client_pair(dir.path(), "d");
+		std::fs::write(&key, pem::encode(&pem::Pem::new("PRIVATE KEY", vec![0u8; 16]))).unwrap();
+		let error = load_key_pair(&crypto::provider(), &cert, &key).unwrap_err();
+		assert!(matches!(error, Error::LoadKey { .. }), "{error:?}");
+	}
+
+	#[test]
+	#[cfg(feature = "watch")]
 	fn reloadable_client_roots_disable_server_resumption() {
 		let (ca_a, server_cert, server_key, client_cert, client_key) = signed_certificates();
 		let (ca_b, _, _, _, _) = signed_certificates();
-		// A dedicated directory, not `/tmp`: the watcher registers the parent, so
-		// unrelated churn there fires a reload that can read `ca_a` and store it
-		// after this test's own `reload()` installed `ca_b`.
+		// A dedicated directory, not `/tmp`: the watcher matches by file name within
+		// the parent, so another test's `root.pem` there fires a reload that can read
+		// `ca_a` and store it after this test's own `reload()` installed `ca_b`.
 		let dir = tempfile::TempDir::new().unwrap();
 		let root_path = dir.path().join("root.pem");
 		std::fs::write(&root_path, ca_a).unwrap();
@@ -2614,7 +3216,7 @@ mod tests {
 		let control_client = Arc::new(build_client(client_cert.clone(), client_key.clone_key()));
 		let reloadable_client = Arc::new(build_client(client_cert, client_key));
 
-		let verifier = Listen::build_client_verifier(&paths, &provider).unwrap();
+		let verifier = Listen::build_client_verifier(&paths, false, &provider, &ClientRoots::default()).unwrap();
 		let control = rustls::ServerConfig::builder_with_provider(provider.clone())
 			.with_safe_default_protocol_versions()
 			.unwrap()
@@ -2622,12 +3224,15 @@ mod tests {
 			.with_single_cert(vec![server_cert.clone()], server_key.clone_key())
 			.unwrap();
 
-		let initial = Listen::build_client_verifier(&paths, &provider).unwrap();
+		let initial = Listen::build_client_verifier(&paths, false, &provider, &ClientRoots::default()).unwrap();
 		let reload_paths = paths.clone();
 		let reload_provider = provider.clone();
-		let verifier = Arc::new(ReloadingClientVerifier::new(&paths, initial, move || {
-			Listen::build_client_verifier(&reload_paths, &reload_provider)
-		}));
+		let verifier = Arc::new(
+			ReloadingClientVerifier::new(&paths, initial, move || {
+				Listen::build_client_verifier(&reload_paths, false, &reload_provider, &ClientRoots::default())
+			})
+			.unwrap(),
+		);
 		let reload = verifier.inner.state.clone();
 		let mut reloadable = rustls::ServerConfig::builder_with_provider(provider)
 			.with_safe_default_protocol_versions()
@@ -2664,7 +3269,7 @@ mod tests {
 		assert!(handshake_kinds(reloadable_client, reloadable).is_err());
 	}
 
-	#[cfg(all(feature = "watch", feature = "noq"))]
+	#[cfg(feature = "watch")]
 	#[test]
 	fn custom_roots_reload_for_new_client_and_server_handshakes() {
 		let (ca_a, server_a, _, client_a, _) = signed_certificates();
@@ -2685,14 +3290,16 @@ mod tests {
 			let verifier = Connect::build_root_server_verifier(&roots, false, &reload_provider)?;
 			reload_custom.replace(roots);
 			Ok(verifier)
-		});
+		})
+		.unwrap();
 
-		let initial = Listen::build_client_verifier(&paths, &provider).unwrap();
+		let initial = Listen::build_client_verifier(&paths, false, &provider, &ClientRoots::default()).unwrap();
 		let reload_paths = paths.clone();
 		let reload_provider = provider.clone();
 		let client_verifier = ReloadingClientVerifier::new(&paths, initial, move || {
-			Listen::build_client_verifier(&reload_paths, &reload_provider)
-		});
+			Listen::build_client_verifier(&reload_paths, false, &reload_provider, &ClientRoots::default())
+		})
+		.unwrap();
 
 		let name = ServerName::try_from("localhost").unwrap();
 		let now = UnixTime::now();
@@ -2732,42 +3339,29 @@ mod tests {
 		assert!(client_verifier.verify_client_cert(&client_b, &[], now).is_ok());
 	}
 
+	/// A root file holding several CAs trusts every one of them, not only the first.
 	#[test]
-	fn build_uses_platform_verifier_by_default() {
-		// No custom roots, system trust on: resolves to the OS platform verifier
-		// (bundled Mozilla roots on Android) and must build cleanly everywhere.
-		assert!(Connect::default().build().is_ok());
-	}
+	fn a_root_bundle_is_loaded_whole() {
+		let (unrelated, _, _, _, _) = signed_certificates();
+		let (signer, server, _, _, _) = signed_certificates();
+		let dir = tempfile::TempDir::new().unwrap();
+		let bundle = dir.path().join("bundle.pem");
+		std::fs::write(&bundle, format!("{unrelated}{signer}")).unwrap();
 
-	#[test]
-	fn build_with_custom_roots_only() {
-		// A custom root with system trust left at its default disables the system
-		// roots, verifying against the custom PEM alone.
-		let (_keep, path) = self_signed_root();
-		let config = Connect {
-			root: vec![path],
-			..Default::default()
-		};
-		assert!(config.build().is_ok());
-	}
-
-	#[test]
-	fn build_with_custom_and_system_roots() {
-		// Custom roots layered on top of system trust: exercises the platform
-		// verifier's extra-roots path (or the bundled roots plus custom on Android).
-		let (_keep, path) = self_signed_root();
-		let config = Connect {
-			root: vec![path],
-			system_roots: Some(true),
-			..Default::default()
-		};
-		assert!(config.build().is_ok());
+		let roots = read_roots(&[bundle]).unwrap();
+		assert_eq!(roots.len(), 2);
+		let verifier = Connect::build_root_server_verifier(&roots, false, &crypto::provider()).unwrap();
+		let name = ServerName::try_from("localhost").unwrap();
+		assert!(
+			verifier
+				.verify_server_cert(&server, &[], &name, &[], UnixTime::now())
+				.is_ok()
+		);
 	}
 }
 
 // ── ServeCerts ──────────────────────────────────────────────────────
 
-#[cfg(feature = "_certs")]
 #[derive(Debug)]
 pub(crate) struct ServeCerts {
 	pub info: Arc<RwLock<Info>>,
@@ -2776,7 +3370,6 @@ pub(crate) struct ServeCerts {
 	generated: RwLock<Option<Arc<Certified>>>,
 }
 
-#[cfg(feature = "_certs")]
 impl ServeCerts {
 	pub fn new(provider: crypto::Provider) -> Self {
 		Self {
@@ -2792,10 +3385,7 @@ impl ServeCerts {
 		}
 		// An in-memory identity is a certificate source like the other two, so a
 		// listener configured with only that one still has something to serve.
-		#[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
 		let in_memory = config.identity.is_some();
-		#[cfg(not(any(feature = "aws-lc-rs", feature = "ring")))]
-		let in_memory = false;
 		if config.cert.is_empty() && config.generate.is_empty() && !in_memory {
 			return Err(Error::NoCertSource);
 		}
@@ -2812,7 +3402,6 @@ impl ServeCerts {
 			certs.push(self.generated(&config.generate)?);
 		}
 
-		#[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
 		if let Some(identity) = &config.identity {
 			certs.push(identity.certified());
 		}
@@ -2839,33 +3428,15 @@ impl ServeCerts {
 
 	// Load a certificate and corresponding key from a file, but don't add it to the certs
 	fn load(&self, chain_path: &Path, key_path: &Path) -> Result<Certified> {
-		let chain = read_certs(chain_path)?;
-		if chain.is_empty() {
-			return Err(Error::Empty);
-		}
-
-		// Read the PEM private key
-		let key = PrivateKeyDer::from_pem_file(key_path).map_err(Error::Key)?;
-		let certified = Certified::new(&self.provider, chain, key)?;
-
-		certified.rustls.keys_match().map_err(|source| Error::KeyMismatch {
-			key: key_path.to_path_buf(),
-			cert: chain_path.to_path_buf(),
-			source,
-		})?;
-
-		Ok(certified)
+		Ok(Certified::signed(
+			&self.provider,
+			load_key_pair(&self.provider, chain_path, key_path)?,
+		))
 	}
 
 	// Replace the certificates
 	pub fn set_certs(&self, certs: Vec<Arc<Certified>>) {
-		let fingerprints = certs
-			.iter()
-			.map(|ck| {
-				let fingerprint = crate::crypto::sha256(&self.provider, ck.leaf().as_ref());
-				hex::encode(fingerprint)
-			})
-			.collect();
+		let fingerprints = certs.iter().filter_map(|ck| ck.fingerprint.clone()).collect();
 
 		let mut info = self.info.write().expect("info write lock poisoned");
 		info.certs = certs;
@@ -2875,8 +3446,7 @@ impl ServeCerts {
 	/// The certificate to serve for `server_name`, or the first configured one when
 	/// nothing matches. `None` only when nothing is configured at all.
 	///
-	/// Noq selects through this
-	/// on which certificate a given SNI gets.
+	/// Every backend resolves the SNI through the same snapshot.
 	pub(crate) fn select(&self, server_name: Option<&str>) -> Option<Arc<Certified>> {
 		let info = self.info.read().expect("info read lock poisoned");
 
@@ -2904,7 +3474,6 @@ impl ServeCerts {
 	}
 }
 
-#[cfg(feature = "_certs")]
 impl rustls::server::ResolvesServerCert for ServeCerts {
 	fn resolve(&self, client_hello: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
 		Some(self.select(client_hello.server_name())?.rustls.clone())
@@ -2915,26 +3484,18 @@ impl rustls::server::ResolvesServerCert for ServeCerts {
 
 /// Holds the certificate reload watcher for as long as the listener that spawned it.
 ///
-/// The watcher parks in [`crate::watch::Files::changed`] and never returns on
+/// The watcher parks in `watch::Files::changed` and never returns on
 /// its own, so a listener that goes away without this leaves the task, the keys it
 /// holds, and an OS directory watch behind. An embedder that builds listeners
 /// repeatedly in one process would accumulate all three.
-#[cfg(all(feature = "watch", feature = "_certs"))]
 #[derive(Debug)]
 pub(crate) struct Reload {
 	/// Named for the drop alone: nothing reads it, and losing it stops the watcher.
-	_task: AbortOnDrop,
+	/// `None` when nothing is on disk to watch, which needs no runtime.
+	_task: Option<AbortOnDrop>,
 }
 
-#[cfg(all(feature = "watch", feature = "_certs"))]
 impl Reload {
-	/// A guard over a task with nothing to do, for a listener with nothing to watch.
-	fn inert() -> Self {
-		Self {
-			_task: AbortOnDrop::new(tokio::spawn(std::future::ready(()))),
-		}
-	}
-
 	/// Start watching the file-backed pairs in `config`, if it has any.
 	///
 	/// The watch is registered here rather than inside the task, so it covers the
@@ -2942,21 +3503,24 @@ impl Reload {
 	/// would leave a window between the listener going live and its first poll, and a
 	/// rotation landing in that window would go unseen until the next unrelated change.
 	///
-	/// Call it only once the listener exists, so a failed bind leaves no watcher behind.
-	pub(crate) fn spawn(certs: Arc<ServeCerts>, config: Listen) -> Self {
+	/// The returned guard stops the watcher if listener construction fails.
+	///
+	/// The task runs on the caller's Tokio runtime, else the fallback, which must
+	/// outlive the listeners: a reload watcher that dies with a temporary runtime
+	/// would stop rotation silently.
+	#[cfg(feature = "watch")]
+	pub(crate) fn spawn(certs: Arc<ServeCerts>, config: Listen) -> Result<Self> {
 		let paths: Vec<PathBuf> = config.cert.iter().chain(config.key.iter()).cloned().collect();
 		if paths.is_empty() {
-			// Nothing on disk to watch, so the task has nothing to do.
-			return Self::inert();
+			return Ok(Self { _task: None });
 		}
-
-		let watcher = match crate::watch::Files::new(&paths) {
-			Ok(watcher) => watcher,
-			Err(err) => {
-				tracing::error!(%err, "failed to watch certificate files; hot reload disabled");
-				return Self::inert();
-			}
-		};
+		// A filesystem watcher wakes from its own thread, at moments no seed replays, so
+		// the simulator serves the fixtures as loaded.
+		#[cfg(feature = "test-support")]
+		if kio::clock::sim::is_running() {
+			return Ok(Self { _task: None });
+		}
+		let watcher = crate::watch::Files::watch(&paths).map_err(|err| Error::Watch(err.to_string()))?;
 
 		// The certificates were loaded before the watch existed, so anything that
 		// landed in between produced no event and would sit unseen until the next
@@ -2967,9 +3531,17 @@ impl Reload {
 			tracing::warn!(%err, "failed to re-read server certificates after watching");
 		}
 
-		Self {
-			_task: AbortOnDrop::new(tokio::spawn(reload_certs(watcher, certs, config))),
-		}
+		Ok(Self {
+			_task: Some(AbortOnDrop::new(crate::runtime::spawn(reload_certs(
+				watcher, certs, config,
+			)))),
+		})
+	}
+
+	/// Without the `watch` feature the certificates are read once, so there is nothing to hold.
+	#[cfg(not(feature = "watch"))]
+	pub(crate) fn spawn(_certs: Arc<ServeCerts>, _config: Listen) -> Result<Self> {
+		Ok(Self { _task: None })
 	}
 }
 
@@ -2978,7 +3550,7 @@ impl Reload {
 /// Reacting to the filesystem means cert-manager, Kubernetes secret mounts, and
 /// `mv`-into-place rotate certs with no external signal. [`Reload::spawn`] owns
 /// registering the watch and is the only caller.
-#[cfg(all(feature = "watch", feature = "_certs"))]
+#[cfg(feature = "watch")]
 async fn reload_certs(mut watcher: crate::watch::Files, certs: Arc<ServeCerts>, tls_config: Listen) {
 	loop {
 		watcher.changed().await;
@@ -2994,7 +3566,7 @@ async fn reload_certs(mut watcher: crate::watch::Files, certs: Arc<ServeCerts>, 
 mod legacy_tests {
 	use super::*;
 	/// A parser wrapping the sections, which derive `Args` rather than `Parser`.
-	#[derive(usage::Cli)]
+	#[derive(usage_rs::Cli)]
 	#[usage(unknown_flags = "error", args_override_self = false)]
 	#[usage(settings)]
 	struct Cli {
@@ -3007,6 +3579,27 @@ mod legacy_tests {
 	fn parse(args: &[&str]) -> Cli {
 		let argv = args.iter().map(std::ffi::OsStr::new).collect::<Vec<_>>();
 		Cli::parse_from(&argv).unwrap()
+	}
+
+	/// A list variable splits on commas, as `services.moq-relay.tls.certs` joins two or more
+	/// certificates and keys into one value.
+	#[test]
+	fn list_environment_splits_on_commas() {
+		if !test_env::Env::default()
+			.set("MOQ_LISTEN_TLS_CERT", "a.pem,b.pem")
+			.set("MOQ_LISTEN_TLS_KEY", "a.key,b.key")
+			.set("MOQ_CONNECT_TLS_ROOT", "ca.pem,ca2.pem")
+			.set("MOQ_CONNECT_TLS_FINGERPRINT", "aa,bb")
+			.isolate()
+		{
+			return;
+		}
+		let cli = parse(&[]);
+		let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+		assert_eq!(cli.listen.cert, paths(&["a.pem", "b.pem"]));
+		assert_eq!(cli.listen.key, paths(&["a.key", "b.key"]));
+		assert_eq!(cli.connect.root, paths(&["ca.pem", "ca2.pem"]));
+		assert_eq!(cli.connect.fingerprint, ["aa", "bb"]);
 	}
 
 	/// The released `--client-tls-*` spellings parse so the process can name their
@@ -3062,10 +3655,26 @@ mod legacy_tests {
 		assert!(err.to_string().contains("--connect-tls-root"), "{err}");
 	}
 
+	/// A host name override that can never be a TLS server name is refused before any dial.
+	#[test]
+	fn the_client_builder_refuses_an_invalid_host_name() {
+		let mut tls = parse(&["--connect-tls-insecure"]).connect;
+		tls.host_name = Some("not a host".to_string());
+
+		let Err(err) = tls.build() else {
+			panic!("building a client config must refuse an invalid host name");
+		};
+		assert!(matches!(err, Error::InvalidHostName(_)), "{err}");
+
+		for valid in ["example.com", "192.0.2.1", "::1"] {
+			tls.host_name = Some(valid.to_string());
+			tls.build().unwrap_or_else(|err| panic!("{valid}: {err}"));
+		}
+	}
+
 	/// The accept side, where a dropped `--server-tls-root` takes the mTLS client
 	/// CAs with it and leaves the listener accepting unauthenticated peers.
 	/// moq-cli's `export hls` flattens this type directly, so it is a live path.
-	#[cfg(feature = "noq")]
 	#[test]
 	fn the_server_builders_refuse_a_released_spelling() {
 		let tls = parse(&["--server-tls-root", "/tmp/ca.pem"]).listen;
@@ -3139,6 +3748,65 @@ mod legacy_tests {
 			"--tls-generate / MOQ_SERVER_TLS_GENERATE -> --listen-tls-generate / MOQ_LISTEN_TLS_GENERATE",
 		] {
 			assert!(reported.contains(line), "missing {line:?} from {reported}");
+		}
+	}
+}
+
+/// An explicit TLS session secret log shared by an endpoint's handshakes.
+///
+/// New files are private on Unix. Existing files accessible to group or other users
+/// are refused; their permissions are never changed. Open failures stop initialization.
+#[derive(Debug)]
+pub struct KeyLog(std::sync::Mutex<std::fs::File>);
+
+impl KeyLog {
+	/// Open a private regular file for appending NSS-format session secrets.
+	pub fn open(path: &std::path::Path) -> Result<Self> {
+		// Refuse an existing FIFO or device before an append open could block.
+		if fs::metadata(path).is_ok_and(|metadata| !metadata.is_file()) {
+			return Err(Error::KeyLog(io::Error::new(
+				io::ErrorKind::InvalidInput,
+				"key log must be a regular file",
+			)));
+		}
+		let mut options = std::fs::OpenOptions::new();
+		options.create(true).append(true);
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::OpenOptionsExt;
+			options.mode(0o600);
+		}
+		let file = options.open(path).map_err(Error::KeyLog)?;
+		let metadata = file.metadata().map_err(Error::KeyLog)?;
+		if !metadata.is_file() {
+			return Err(Error::KeyLog(std::io::Error::new(
+				std::io::ErrorKind::InvalidInput,
+				"key log must be a regular file",
+			)));
+		}
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::PermissionsExt;
+			if metadata.permissions().mode() & 0o077 != 0 {
+				return Err(Error::KeyLog(std::io::Error::new(
+					std::io::ErrorKind::PermissionDenied,
+					"key log is accessible to other users",
+				)));
+			}
+		}
+		Ok(Self(std::sync::Mutex::new(file)))
+	}
+}
+
+impl rustls::KeyLog for KeyLog {
+	fn log(&self, label: &str, client_random: &[u8], secret: &[u8]) {
+		use std::io::Write;
+		// Separate endpoints can open the same append path. Emit one complete record
+		// rather than letting formatting interleave fragments through independent handles.
+		let line = format!("{label} {} {}\n", hex::encode(client_random), hex::encode(secret));
+		let mut file = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		if let Err(error) = file.write_all(line.as_bytes()) {
+			tracing::error!(%error, "failed to write TLS key log");
 		}
 	}
 }

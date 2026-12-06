@@ -1,25 +1,328 @@
 ---
 title: Upgrade
-description: Breaking changes between the 2026-09-17 releases and the 2026-09-23 release train, with the replacement for each
+description: The order to roll out a release across relays, auth servers, and clients, and each package's migration guide
 ---
 
 # Upgrade
 
-This page walks from the 2026-09-17 releases (moq-relay 0.14.18, moq-cli
-0.11.2, moq-net 0.2.22, @moq/net 0.3.5, moq-ffi 0.3.19) to the 2026-09-23
-release train (moq-relay 0.15.1, moq-cli 0.12.1, moq-net 0.3.0, @moq/net 0.4.0,
-moq-ffi 0.4.1). Each crate's `CHANGELOG.md` has the full list; this page is the
-subset that breaks a working setup.
+Every hand-written published package keeps a `MIGRATE.md` saying how to
+migrate past each breaking release, newest first. Its section is written when
+that release is cut, not as changes land on `main`, so a build from `main` can
+be ahead of its guide. The links below track `main`: apply the sections from the
+version you run up to the one you install. Most binding users install a
+wrapper, such as `moq-rs` on PyPI or `dev.moq:moq` on Maven, whose guide is in
+the index below. The raw UniFFI
+packages published as `moq-ffi` have no guide of their own:
+[moq-ffi's](https://github.com/moq-dev/moq/blob/main/rs/moq-ffi/MIGRATE.md)
+covers that layer, in UniFFI names. This page covers what spans packages: the
+wire changes that decide the order to upgrade a deployment.
 
 A released flag, environment variable, or config key that was renamed is
 refused at startup with its replacement named, rather than ignored. Fix what the
-error lists and rerun.
+error lists and rerun. Any other `MOQ_*` variable a binary does not read, such as
+moq-cli's removed `MOQ_HOP`, is refused at startup too; its guide says what
+replaces it.
 
-## Wire
+## Migration guides
+
+- **Binaries:** [moq-relay](https://github.com/moq-dev/moq/blob/main/rs/moq-relay/MIGRATE.md), [moq-cli (`moq`)](https://github.com/moq-dev/moq/blob/main/rs/moq-cli/MIGRATE.md), [moq-gst](https://github.com/moq-dev/moq/blob/main/rs/moq-gst/MIGRATE.md), [obs-moq](https://github.com/moq-dev/moq/blob/main/cpp/obs/MIGRATE.md)
+- **Bindings:** [moq-ffi (UniFFI)](https://github.com/moq-dev/moq/blob/main/rs/moq-ffi/MIGRATE.md), [libmoq (C)](https://github.com/moq-dev/moq/blob/main/rs/libmoq/MIGRATE.md), [Python](https://github.com/moq-dev/moq/blob/main/py/moq-rs/MIGRATE.md), [Go](https://github.com/moq-dev/moq/blob/main/go/wrapper/MIGRATE.md), [Swift](https://github.com/moq-dev/moq/blob/main/swift/MIGRATE.md), [Kotlin](https://github.com/moq-dev/moq/blob/main/kt/moq/MIGRATE.md), [Dart](https://github.com/moq-dev/moq/blob/main/dart/moq/MIGRATE.md), [C++](https://github.com/moq-dev/moq/blob/main/cpp/moq/MIGRATE.md)
+- **Rust:** [hang](https://github.com/moq-dev/moq/blob/main/rs/hang/MIGRATE.md), [kio](https://github.com/moq-dev/moq/blob/main/rs/kio/MIGRATE.md), [kio-macros](https://github.com/moq-dev/moq/blob/main/rs/kio/macros/MIGRATE.md), [kodecs-nvenc (was moq-nvenc)](https://github.com/moq-dev/kodecs/blob/main/kodecs-nvenc/MIGRATE.md), [kodecs-v4l (was moq-v4l)](https://github.com/moq-dev/kodecs/blob/main/kodecs-v4l/MIGRATE.md), [kodecs-vaapi (was moq-vaapi)](https://github.com/moq-dev/kodecs/blob/main/kodecs-vaapi/MIGRATE.md), [kuic-sock (was moq-sock)](https://github.com/moq-dev/moq/blob/main/rs/kuic-sock/MIGRATE.md), [moq-archive](https://github.com/moq-dev/moq/blob/main/rs/moq-archive/MIGRATE.md), [moq-audio](https://github.com/moq-dev/moq/blob/main/rs/moq-audio/MIGRATE.md), [moq-auth](https://github.com/moq-dev/moq/blob/main/rs/moq-auth/MIGRATE.md), [moq-e2ee](https://github.com/moq-dev/moq/blob/main/rs/moq-e2ee/MIGRATE.md), [moq-hls](https://github.com/moq-dev/moq/blob/main/rs/moq-hls/MIGRATE.md), [moq-json](https://github.com/moq-dev/moq/blob/main/rs/moq-json/MIGRATE.md), [moq-msf](https://github.com/moq-dev/moq/blob/main/rs/moq-msf/MIGRATE.md), [moq-mux](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/MIGRATE.md), [moq-net](https://github.com/moq-dev/moq/blob/main/rs/moq-net/MIGRATE.md), [moq-rtmp](https://github.com/moq-dev/moq/blob/main/rs/moq-rtmp/MIGRATE.md), [moq-srt](https://github.com/moq-dev/moq/blob/main/rs/moq-srt/MIGRATE.md), [moq-stats](https://github.com/moq-dev/moq/blob/main/rs/moq-stats/MIGRATE.md), [moq-tokio](https://github.com/moq-dev/moq/blob/main/rs/moq-tokio/MIGRATE.md), [moq-transcode](https://github.com/moq-dev/moq/blob/main/rs/moq-transcode/MIGRATE.md), [moq-uring](https://github.com/moq-dev/moq/blob/main/rs/moq-uring/MIGRATE.md), [moq-video](https://github.com/moq-dev/moq/blob/main/rs/moq-video/MIGRATE.md), [moq-webrtc (was moq-rtc)](https://github.com/moq-dev/moq/blob/main/rs/moq-webrtc/MIGRATE.md), [qmux](https://github.com/moq-dev/moq/blob/main/rs/qmux/MIGRATE.md)
+- **JavaScript:** [`@moq/auth`](https://github.com/moq-dev/moq/blob/main/js/auth/MIGRATE.md), [`@moq/clock`](https://github.com/moq-dev/moq/blob/main/js/clock/MIGRATE.md), [`@moq/hang`](https://github.com/moq-dev/moq/blob/main/js/hang/MIGRATE.md), [`@moq/json`](https://github.com/moq-dev/moq/blob/main/js/json/MIGRATE.md), [`@moq/msf`](https://github.com/moq-dev/moq/blob/main/js/msf/MIGRATE.md), [`@moq/net`](https://github.com/moq-dev/moq/blob/main/js/net/MIGRATE.md), [`@moq/publish`](https://github.com/moq-dev/moq/blob/main/js/publish/MIGRATE.md), [`@moq/qmux`](https://github.com/moq-dev/moq/blob/main/js/qmux/MIGRATE.md), [`@moq/room`](https://github.com/moq-dev/moq/blob/main/js/room/MIGRATE.md), [`@moq/signals`](https://github.com/moq-dev/moq/blob/main/js/signals/MIGRATE.md), [`@moq/watch`](https://github.com/moq-dev/moq/blob/main/js/watch/MIGRATE.md)
+
+## 0.22
+
+Older protocol versions still negotiate with 0.22, so relays and clients can
+mostly be upgraded in any order, apart from these:
+
+- **Grants are prefixes.** A token, key scope, `moq auth serve` rule, relay
+  public rule, origin scope, and auth-server grant lists path prefixes, each
+  covering its path and everything beneath it. Config, flags, and environment
+  variables refuse a wildcard at startup: rewrite `foo/**` as `foo` and `**` as
+  the empty prefix `""` when you upgrade each binary. Tokens, key scopes, and
+  auth-server grants work in any upgrade order: new issuers and auth servers
+  spell each prefix as `foo/**` or `**`, which a released relay or verifier reads
+  as the same subtree, and an upgraded one reads what released ones write,
+  `put`/`get` and those subtree patterns alike. Any other wildcard, such as
+  `*/chat`, is refused, so re-mint those tokens first. The next breaking
+  release writes bare prefixes, which only this release onward reads. Released verifiers refuse a role with a `rate` cap or an `exclude_hidden`
+  list, and a relay refuses a cap on a session with no QUIC pacer, such as
+  WebSocket: upgrade verifiers first, send either field only to a relay whose
+  auth request names its version (`Request::relay`), and issue capped grants
+  only to QUIC clients. A released relay also reads an
+  [`upstream` link](/bin/relay/cluster#upstream-links) as a plain peer, which
+  can carry traffic between two upstreams: where that matters, refuse a relay
+  whose request names no version ([relay auth](/bin/relay/auth#the-contract)).
+
+  **Audit exact-only grants before upgrading verifiers.** A bare `foo` minted
+  since grants became patterns is exact to a released verifier, the one
+  broadcast `foo`, but an upgraded verifier reads it as `foo` and everything
+  beneath it. A prefix has no exact-only spelling, so re-minting the same text
+  keeps the widening. Before upgrading verifiers, find such grants, and where
+  one must stay exact, isolate its broadcast so nothing else is published
+  beneath that path (a root or namespace of its own), or enforce the
+  restriction in your application. Subtree grants (`foo/**`) mean the same on
+  both sides.
+
+- **WebRTC moves to `moq-webrtc`.** The `moq-rtc` crate is renamed
+  `moq-webrtc`: replace `moq_rtc::` with `moq_webrtc::`. Its last release stays
+  on crates.io. Nothing changes on the wire.
+
+- **Sockets move to `kuic-sock`.** The `moq-sock` crate is renamed
+  `kuic-sock`, on its own `0.1` version line beside `kuic`: replace
+  `moq_sock::` with `kuic_sock::`. Its last release stays on crates.io.
+  Nothing changes on the wire.
+
+- **The default priority byte moves again** (#6142). Priorities are signed in
+  every API, -128 to 127 with 0 unset, so nobody has to know that 127 is the
+  middle of a byte. The wire keeps one byte and one urgency on both protocols
+  (moq-lite carries `p + 128` and moq-transport `127 - p`), so an unset
+  priority now goes out as 128 on moq-lite (was 127) and 127 on moq-transport
+  (was 128); the previous release moved it to match moxygen. hang's media
+  priorities now sit above that default rather than below it. Mixed versions
+  only differ in how an unset priority ranks against a set one, so upgrade
+  publishers and players in either order.
+
+- **moq-lite 07 is final and the default** (#10595). Replace
+  `moq-lite-07-wip` with `moq-lite-07` in `listen.version`, `connect.version`,
+  the `--listen-version`/`--connect-version` flags, and a `@moq/net`
+  `versions` list as you upgrade each binary or package, since a released one
+  refuses `moq-lite-07`, or drop a list that only opted in: an upgraded relay
+  still naming `moq-lite-07-wip` fails to load its config, and `@moq/net`
+  throws on it. A wip peer and a final peer refuse each other, so keep
+  `moq-lite-06` in any pinned list while the fleet rolls. An application that
+  relays between sessions through one origin must set `origin::Config::proxy`,
+  as moq-relay does.
+
+- **moq-transport drafts 14 through 17, 19, and 21 are dropped**
+  (#6753, #6754). Rust and JavaScript offer moq-transport drafts 18, 20, and
+  22 by default, and draft 23 only when named (`moq-transport-23`), since its port is
+  incomplete. The `moq-00`, `moqt-15`, `moqt-16`, `moqt-17`, `moqt-19`, and
+  `moqt-21` ALPNs are no longer offered or accepted, and a SETUP without a
+  version ALPN (`moql`, or WebTransport with no subprotocol) negotiates moq-lite
+  only, where it used to accept draft 14 too. A peer that offers only removed
+  drafts fails the handshake, and a version list naming one
+  (`moq-transport-14` and so on) is refused at parse in Rust and with a
+  `TypeError` in `@moq/net`. Before upgrading relays, move peers pinned to a
+  dropped draft to draft 18, 20, or 22, or a moq-lite version, so they can
+  still connect.
+
+- **A protocol-less session also negotiates newer moq-lite** (#6828). A
+  session with no version ALPN now also offers and accepts moq-lite 03 to 07 in
+  SETUP. A released `@moq/net` `accept` server stalls a new protocol-less client
+  that offers them until the connect timeout: list only `moq-lite-02` and older
+  on such a client, or upgrade the server first.
+
+- **Group IDs are group starts** (#8638, #9848, #8918). A 0.22 publisher keys
+  each group by its first frame's timestamp in the track's timescale (or a
+  growing number on an untimed track), and puts that key on the wire as the
+  group sequence on moq-lite 01 to 06 and as the Group ID on moq-transport, so
+  IDs are sparse, not consecutive. The keys between two groups are reported as
+  dropped on moq-lite 05 and 06 (`SUBSCRIBE_DROP`), carried as a Prior Group ID
+  Gap (`0x3c`) on object 0 over moq-transport, and not reported on moq-lite 01
+  to 04. A peer must not count groups by subtracting IDs; a released
+  `@moq/hang` player logs the gaps as drops until it upgrades. A moq-transport
+  subscriber's relative start filter or relative joining FETCH is served for
+  the current or next group and refused with `NOT_SUPPORTED` for one counting
+  further back (#9265).
+
+- **Timed tracks carry timestamps in their Object IDs on every moq-transport
+  draft** (#10632, #9794). A timed track declares `ID_TIMESCALE` (`0x40B70`)
+  and numbers its objects by [moq-timestamp](/draft/moq-timestamp) on drafts
+  18, 20, and 22 as well as 23: each object's time is
+  `Group ID + Object ID - TIMESTAMP_TIE` (`0x40B72`). A 0.22 node no longer
+  writes or reads the per-object Timestamp property (`0x10`) or the `TIMESCALE`
+  Track Property (`0x08`), which are LOC's; a Rust relay passes them through
+  opaquely and a JavaScript republisher drops them. A 0.3.24 peer still
+  declares `0x08` with consecutive Object IDs on those drafts, so its timed
+  tracks arrive untimed at a 0.22 node, and a 0.3.24 subscriber stamps a 0.22
+  node's objects with their arrival time. It also expects consecutive Object
+  IDs, so a 0.22 node's timed group, whose IDs skip ticks, may fail or end
+  early, and on draft 18 it refuses a bounded FETCH that ends before its End
+  Location. Relays interconnect over moq-lite, so upgrade moq-transport
+  publishers and subscribers together with the relays they use.
+
+- **moq-lite 05 and 06 drop FETCH** (#10590). Upgraded Rust and JavaScript
+  endpoints refuse a moq-lite 05 or 06 `FETCH` with `NOT_SUPPORTED` and never
+  send one: over those versions an upgraded client asks a SUBSCRIBE instead, which released relays serve too. Unlike FETCH, that SUBSCRIBE is bounded by the track's max age, so a superseded group older than that is no longer served over moq-lite 05 or 06. A released client that fetches over them,
+  such as `moq fetch`, moq-ffi's `fetch_group`, or `@moq/net`'s `fetchGroup`,
+  is refused by an upgraded relay or publisher, so upgrade such clients before
+  relays.
+
+- **Datagrams are keyed by timestamp** (#9965, #7752, #7846, #7959, #4982). A
+  datagram track is a track kind apart from a stream track of the same name,
+  with its own keys. moq-lite 05 and 06 keep their datagram format and carry
+  both kinds of a name on one SUBSCRIBE, and moq-transport carries datagrams as
+  `OBJECT_DATAGRAM` with Object ID 0. A datagram a 0.22 node originates goes out
+  with its timestamp value as the moq-lite sequence or moq-transport Group ID;
+  a relayed one keeps the sequence it arrived with. So a subscriber of a name
+  with both kinds can see a datagram and a group with the same sequence, and
+  datagram sequences are sparse. A subscriber's group range bounds the stream
+  groups only, so a peer needing the same bounds on datagrams filters them
+  itself. A FETCH never returns a datagram, and moq-lite 01 to 04 refuse
+  datagram requests.
+
+- **Stricter paths and bounds** (#6648, #7037, #6927, #8962, #4820). A
+  released node collapsed malformed paths; a 0.22 node refuses them. On every
+  moq-lite version, a path with an empty segment (leading, trailing, or doubled
+  `/`), a `\` that escapes neither `\` nor `/`, or more than 4096 bytes closes
+  the session with `PROTOCOL_VIOLATION`, and a control message longer than
+  65,535 bytes is refused (it was 64 MiB), except moq-lite 01 and 02's
+  `ANNOUNCE_INIT`. On moq-transport, a received namespace tuple field ending in
+  `/`, namespace whose escaped path exceeds 4096 bytes, or namespace and track
+  name exceeding 4096 bytes together closes the session with
+  `PROTOCOL_VIOLATION`. A SUBSCRIBE, TRACK\_STATUS, FETCH, or PUBLISH whose
+  namespace and track name would exceed 4096 bytes together fails only that
+  request on the sending node. A peer past the session's announcement cap loses the session with
+  `TOO_MANY_REQUESTS` (`0x7`): 100,000 by default in moq-net and on a relay's
+  cluster links, but 1,000 on a relay's client sessions
+  (`limits.client.announces`), so raise that before upgrading a relay whose
+  clients announce more. Fix publishers
+  of such paths before upgrading relays.
+
+- **Refused tokens close with their own codes** (#6612). A relay closes a
+  session whose token expired with `EXPIRED_AUTH_TOKEN` (`0x18`) and one it
+  cannot parse with `MALFORMED_AUTH_TOKEN` (`0x16`), instead of `UNAUTHORIZED`
+  (`0x2`). Released clients stop redialing only on `UNAUTHORIZED`, so they
+  keep redialing on their backoff with the refused token. Upgraded clients read
+  no close code: they stop when a refusal comes before any session was
+  established (in JS, for the configured `url`, counting sessions reached
+  through its redirects), and redial on their backoff after any close of a
+  session that was, such as a token expiring mid-session.
+  So upgrading stops the redials only for a token refused up front; otherwise
+  replace the refused credential. A `?jwt=` in the dial URL wins over tokens
+  supplied separately, so change or remove it and reconnect. Replace separate
+  tokens on the live handle (Rust `Connection::tokens()`, the JS `tokens`
+  signal) or through the client's dial signer.
+
+- **An unservable request resets with `NOT_SUPPORTED`** (#9848). A request a
+  0.22 publisher cannot serve resets its stream with `NOT_SUPPORTED` (`0x30`)
+  instead of `INTERNAL`. A released `@moq/net` reads `0x30` as `NoCapacity` and
+  tries another route once; released Rust reads it as an unknown code.
+
+  A relay forwarding a track its upstream refused for an unsupported mandatory
+  property answers its moq-transport subscribers `NOT_SUPPORTED` (`0x3`)
+  instead of `UNSUPPORTED_EXTENSION` (`0x33`); the publisher that sent the
+  property still gets `0x33`.
+
+- **WebSocket needs a QMux subprotocol** (#6231). Relays answer a WebSocket
+  upgrade that offers no `qmux-NN` subprotocol with 400 instead of falling back
+  to the legacy `webtransport` format, so upgrade such clients before relays.
+
+- **Data-track breaks are an object with no bytes** (#5815). A hang data
+  track (TS private PES, sections, text) marks a discontinuity with a
+  group of one empty object instead of a skipped group. Older consumers fail
+  to decode it, so upgrade exporters and players before publishers.
+
+- **Auth requests name `webtransport`** (#5293). Relays report a WebTransport
+  session as `webtransport` instead of `quic`, and older auth servers reject the
+  new value, so upgrade auth servers before relays.
+
+- **The join interval replaces archive timelines.** The hang catalog's root
+  `archive` section is gone, and the root `clock` moved to `sync.clock`. The
+  catalog's `sync.interval`, the longest GOP of any track, is the grid an
+  HLS exporter numbers segments on from the media tracks themselves; Rust
+  publishers and `@moq/publish` declare it. A 0.22 publisher writes no root
+  `archive` or record tracks, so a released HLS gateway or archive reader finds
+  nothing to serve, and a 0.22 HLS or DASH export lists no renditions for a
+  released publisher, which never writes `sync.interval`. Neither side reads
+  the other's shape, so upgrade HLS exporters and their publishers together.
+
+- **hang-04 catalogs are not a drop-in for hang-03 peers.** Upgrade
+  publishers and readers together, or accept these losses:
+  - Wall clock: a released publisher writes a root `clock`, which a 0.22 reader
+    ignores, and a 0.22 publisher writes `sync.clock`, which a released reader
+    ignores. Either way the reader has no wall-clock mapping (latency display,
+    wall-clock sync).
+  - Disabled renditions: a released publisher writes video `stalled: true`,
+    which 0.22 ignores. 0.22 writes `enabled: false` on video and audio, which
+    a released reader ignores, so it may select a disabled rendition.
+  - Compressed catalog: `catalog.json.z` is gone. A released reader configured
+    for it (Rust `catalog::Consumer::compressed`, JS `Catalog.TRACK_COMPRESSED`,
+    `@moq/watch` `catalog-format="hangz"`) finds no track; switch it to
+    `catalog.json`, which is compressed in transport on moq-lite 07 only and
+    served inflated to older versions.
+  - Data track compression: a released publisher's JSON or binary track with
+    `"compression": "deflate"` keeps app-level DEFLATE frames that a 0.22
+    reader neither recognizes nor inflates. Move those publishers to track
+    compression before upgrading readers.
+  - `track` and entry `version`: a 0.22 publisher whose entry names a track
+    other than its ID writes `track` and `version: 4` on that entry. A released
+    reader ignores both and subscribes to the ID, so don't publish a differing
+    `track` while released readers remain. A 0.22 reader refuses a root
+    `version` above 4 and skips an entry whose `version` is above 4.
+  - Strict parsing: a 0.22 reader refuses the whole catalog for a malformed
+    rendition, a `null` or mistyped section, a repeated member, or one ID used
+    for both video and audio, where a released reader skipped or defaulted it.
+    Released JS also accepted the legacy `{ track, config }` section forms and
+    released Rust read `displayRatioWidth`/`displayRatioHeight`; 0.22 refuses
+    the former and ignores the latter. Fix such publishers before upgrading
+    readers.
+  - New container kinds: a released reader sees `raw` and `cts` as unknown
+    containers and skips the rendition; publish another container alongside
+    for released readers.
+  - Catalog timing: a 0.22 catalog track is timed in milliseconds with a 30 s
+    max age, and each frame's timestamp is when it takes effect. A released
+    reader reads the newest as before.
+  - Catalogs from `main` builds between the releases may carry `media`,
+    `identity`, `instance`, video `warmup`, `contributions`, or a root `m2ts`;
+    none is hang-04, and a 0.22 reader ignores them. Upgrade those publishers.
+
+- **moq-archive writes format version 2** (#8932). The released moq-archive
+  wrote version 1, and a 0.22 reader accepts only version 2. Before switching
+  an archive writer, keep a released (version 1) reader to serve the
+  recordings you retain, and point the version 2 writer at a fresh prefix
+  rather than one holding version 1 objects. Archives from `main` builds of the
+  earlier experimental layouts need a fresh prefix too.
+
+- **Announce restarts.** On moq-lite 07 another identity at a path starts
+  before the one it replaces ends, and `ANNOUNCE_UPDATE` carries a higher epoch
+  of the same one. lite-06's `ANNOUNCE_RESTART` is named `ANNOUNCE_UPDATE`, as
+  it always meant. Elsewhere, a restart is still an end then a start
+  (`PUBLISH_NAMESPACE_DONE` then `PUBLISH_NAMESPACE` on moq-transport), where a
+  released node sent an update, or nothing for an identical reconnect.
+
+- **Publisher identities ride the route.** moq-lite 07 carries the identity and
+  epoch after the path in `ANNOUNCE_START`, and the
+  pinned identity in `TRACK`, `TRACKS`, `SUBSCRIBE`, and `DATAGRAMS`. Older wires
+  carry none, so the receiving session mints an identity per announcement:
+  lite-06 sessions, including cluster GOAWAY redials, lose seamless
+  cross-route failover, which lite-07, now the default, restores.
+
+- **Route cost is one value** (#4661). Upgraded nodes write lite-06's cold
+  cost at 2^62-1, so an older relay that still ranks on `(warm, cold)` breaks
+  equal-warm ties against routes that crossed an upgraded node. It is only a
+  tie-break and ends once the fleet is upgraded.
+
+- **A track is timed or untimed, and nothing fills in a timestamp on
+  receive** (#9954, #4822). Tracks from moq-lite before 05, and moq-transport
+  tracks without `ID_TIMESCALE` arrive untimed instead of
+  stamped with their arrival time. moq-lite 05 and 06 number groups by
+  sequence and can't encode absence, so an untimed track goes out there
+  declared in milliseconds with every frame stamped 0, and their receivers
+  drop every frame and datagram timestamp: a track received over moq-lite 05
+  or 06 arrives untimed, timed ones included, keyed by its wire sequence; see
+  [untimed tracks](/concept/moq-lite#subscriptions). That includes every track
+  a 0.22 relay received over moq-lite 01 to 06 or over moq-transport without a
+  timescale, which a released relay forwarded with their original or
+  arrival-stamped times. A raw track that relies on the transport timestamp
+  (raw `moq-ffi` tracks, hang's `raw` and `cts` containers) loses it across any
+  moq-lite 05 or 06 hop, while containers that carry their own time (legacy,
+  LOC, CMAF) are unaffected: keep publishers and every relay hop on moq-lite
+  07, the default, to keep transport time. A new subscriber with no start on
+  an untimed track starts at the latest group.
+
+- **Max age and max delay count wall-clock time too** (#5548). A superseded
+  group is stale once its successor arrived a full budget ago, as well as by
+  media time, so an untimed track is no longer exempt. With the default
+  subscription (`Start::LATEST`) and a publisher's default zero max age, an
+  untimed subscriber starts at the latest group and skips each superseded one;
+  give it a live budget to replay or tolerate reordering.
+
+## Released
 
 Older protocol versions still negotiate, so relays and clients can be upgraded
-in any order, apart from [pattern-only token grants](#relay-and-cli) and two wire
-changes:
+in any order, apart from these:
 
 - The lite 06 ALPN is `moq-lite-06`, not `moq-lite-06-wip`. An explicit
   `moq-lite-06-wip` in a version list is refused (#3941).
@@ -27,202 +330,14 @@ changes:
   a root `clock: { wall, timescale }` (#3612, #3675). A new `moq export hls`
   finds no timeline in an old publisher's catalog, so upgrade publishers
   before the HLS gateway.
-
-## Relay and CLI
-
-The `moq-relay` and `moq` flags split into `--listen-*` (accepting),
-`--connect-*` (dialing), and a shared `--quic-*` section. Environment
-variables follow the flag (`MOQ_SERVER_BIND` is `MOQ_LISTEN`).
-
-| Before | After |
-| --- | --- |
-| `--server-bind` | `--listen` |
-| `--server-*`, `--tls-cert`, `--tls-key`, `--tls-generate` | `--listen-*`, `--listen-tls-cert`, `--listen-tls-key`, `--listen-tls-generate` |
-| `--client-connect` | `--connect` |
-| `--client-*` | `--connect-*` |
-| `--client-failover-delay` | `--connect-race` |
-| `--client-reconnect=false` | `--connect-once` (inverted) |
-| `--tls-disable-verify`, `--client-tls-disable-verify` | `--connect-tls-insecure` |
-| `--server-quic-*`, `--client-quic-*` | `--quic-*`, applied to both directions |
-| TOML `[server]`, `[client]` | `[listen]`, `[connect]` |
-| TOML `[server.quic]`, `[client.quic]` | `[quic]` |
-| TOML `listen`, `connect`, `failover_delay`, `reconnect`, `disable_verify` | `bind`, `url`, `race`, `once` (inverted), `insecure` |
-| `--cluster-linger` | removed; a broadcast closes when its last publisher is lost |
-| `--cluster-connect host:port` | a full URL, `https://host/?jwt=TOKEN` |
-| `--cluster-mesh`, TOML `mesh` | removed; list every peer with `--cluster-connect` or `--cluster-connect-api` |
-| `moq --origin`, `--name`, `--latency-max` | `--hop`, `--broadcast`, `--max-age` |
-| `moq publish`, `moq subscribe` | `moq import`, `moq export` |
-| `moq token`, the `moq-token` binary | `moq auth` |
-
-Other changes to a deployment:
-
-- **Auth is one contract** (#3688). The relay asks an auth server per session
-  (`--auth-url`) or applies a static anonymous grant (`--auth-public`); exactly
-  one is required. `--auth-key`, `--auth-key-dir`, `--auth-api`,
-  `--auth-api-mode`, `--auth-public-api`, `--auth-domain`, `--auth-mtls-tier`, and `--auth-tls-*`
-  are gone: run `moq auth serve --key-dir ...` next to the relay and point
-  `--auth-url` at it. The flag-by-flag mapping is in
-  [Migrating from the relay flags](/bin/relay/auth#migrating-from-the-relay-flags).
-- **Grants are patterns, not prefixes.** `anon` is now exactly the broadcast
-  `anon`; write `anon/**` for the subtree. This applies to `--auth-public`,
-  TOML `public`, and the `[auth.public]` table, which is now
-  `public_subscribe` / `public_publish`. A public or mTLS pattern with no
-  wildcard refuses to start, naming the subtree to write, rather than pick
-  one reading silently. The patterns are rooted at `/`, as in 0.14, so
-  `anon/**` admits a client dialed at `/anon` and refuses one dialed outside
-  `anon/`. Earlier 0.15 releases rooted them at the dialed path instead.
-- **Token grants are patterns.** JWT `publish` and `subscribe` claims are
-  patterns, so a token granting `alice` covers only `alice`; sign `alice/**`
-  instead. Existing `put`/`get` tokens and key scopes keep working as subtrees,
-  and subtree-only grants are still signed in that form, so a `moq-token`
-  deployment can upgrade issuers and verifiers in either order. Verifiers on
-  the pattern-only `moq-auth` 0.1.0/0.1.1 or `@moq/auth` 0.1.x/0.2.0 refuse
-  that form, so upgrade them before their issuers. Grants only a pattern can
-  express need an upgraded verifier.
-- **Removed auth settings refuse to start.** 0.14's `[auth]` `key`, `key_dir`,
-  `auth_api`, `domains`, `mtls_tier`, and `[auth.tls]`, and their flags and
-  `MOQ_AUTH_*` variables, stop the relay with the replacement named rather
-  than being ignored.
-- **Token claims.** `iss`, `sub`, and `jti` are ignored and `nbf` is enforced.
-  Any other claim refuses the token with its name, `aud` and `cluster`
-  included, where 0.14 ignored all but `aud`: an issuer adding app claims such
-  as `user_id` must drop them.
-- **Every credential is evaluated or refused.** A relay on `--auth-public`
-  refuses a session presenting a token, as 0.14 did, including peers sending
-  `cluster.token`, and refuses to start with a client CA. `moq auth serve`
-  refuses a session presenting both a JWT and a certificate, so a peer
-  presents one or the other.
-- **`moq auth serve` never re-checks or expires by default**, as 0.14 never
-  did. `--revalidate` needs `--expires`, and `--limit-*` needs `--revalidate`.
-- **mTLS admits nothing on its own.** A verified client certificate is reported
-  to the auth server, which grants it. `moq auth serve --mtls-publish '**' --mtls-subscribe '**'` restores the old full access for every certificate
-  the relay's client CA verifies, so keep that CA to cluster peers.
-- **`moq --listen` needs auth.** A CLI listener refuses to start without
-  `--auth-url` or `--auth-public` instead of accepting everyone.
-- **Gossip discovery is removed.** A relay dials only the peers it lists or
-  finds on the LAN, never a URL learned from an announcement, and no longer
-  announces `.internal/origins`. The `/nodes` endpoint lists only peers this
-  relay dialed. Until every relay that ran `--cluster-mesh` is upgraded, keep
-  client grants off `.internal/`: an older relay still dials any URL announced
-  there with `cluster.token`, and an upgraded peer still forwards it.
-- **Other 0.14 auth differences kept.** Peers identify by certificate or LAN
-  path. An auth server's `root` alias may have any depth.
-  A path in `--cluster-connect` is not refused, although it shifts the mesh
-  frame. `moq auth serve --key` takes a file, not an https or JWKS URL.
-  `moq auth sign --root` is the token root and JS `verify --root` the dialed
-  path. `/.cluster*` roots are reserved. `--auth-public a,b` splits on commas.
-- **noq is the only QUIC stack** (#3811). The `quinn` and `quiche` cargo
-  features and the backend setting are gone.
-- **Stats counters** are `*_started` / `*_ended` (`sessions_started`,
-  `announces_ended`, ...). This release still writes the old `announced` /
-  `*_closed` names beside them, so move consumers now.
-
-## GStreamer
-
-- `moqsink` properties `estimated-send-bitrate` / `estimated-recv-bitrate` are
-  `estimated-send-rate` / `estimated-recv-rate`, with no alias; a `gst-launch`
-  line naming the old ones fails at runtime.
-
-## Rust
-
-- **moq-native is moq-tokio** (#2896). moq-native 0.20.0 is a stub that fails
-  to compile with the rename. `ClientConfig::default().init()?` is
-  `moq_tokio::connect::Config::default().init(quic)?`, and
-  `with_publisher(&origin).with_subscriber(origin)` is `with_origin(origin)`.
-  Names sit under their modules (`connection::Goaway`, `connection::Monitor`,
-  `transport::Session`; #3745).
-- **moq-token is moq-auth** (#3684). `Claims` holds `Patterns`, and
-  `Claims::authorize` returns pattern residuals.
-- **Origins** (#3400, #3804). `Origin::random().produce()` is
-  `moq_tokio::origin::spawn()`. `create_broadcast(path, route)` is
-  `origin.publish(path, route)`, or `create_broadcast(path)` then
-  `broadcast.announce(route)`. `with_root` plus `scope(prefixes)` is one
-  `scope(root, &patterns)` returning `Result`. `origin::Info` is
-  `origin::Config`.
-- **Announcements are prefix routes** (#3225, #3770). `announce::Update` is
-  `{ prefix, route, kind, captures }`: skip `!update.kind.is_active()` and
-  resolve the broadcast with `consumer.request_broadcast(&update.prefix)`.
-  Serve a subtree on demand with `origin.dynamic(prefix, route)`.
-- **Tracks.** `with_latency_max` / `latency_max` is `with_max_age` / `max_age`.
-  `write_datagram(Datagram)` is `insert_datagram(sequence, timestamp, payload)`
-  (#3666); `append_datagram` is unchanged. `track::SubscriberControl` is
-  `track::Control`, `track::GroupRequest` is `group::Request`, and
-  `ConnectionStats` is `session::Stats` with `estimated_send_rate` /
-  `estimated_recv_rate`.
-- **Oversized groups abort** with `GroupTooLarge` instead of shedding their head
-  (#3585).
-- **Catalog edits are fallible** (#3644, #3813). moq-mux and moq-json `lock()`
-  is `modify()?`, and a guard that fails to publish on drop aborts the
-  track. `timeline::Config::wall` is the broadcast `Clock`.
-- **moq-json config** (#3718). `compression: bool` is a `Compression` enum;
-  track-owning options are `producer::Config` / `consumer::Config`.
-- **moq-mux imports are typed.** `import::Init` splits into `AudioInit`,
-  `VideoInit`, and `ContainerInit`, with typed formats instead of strings, and
-  `Track::new` is `Track::audio` / `Track::video`.
-- **moq-relay embedding** (#3638). `Relay` fields are private: clone the
-  handles you need, mount routes, then call `Relay::run`.
-  `Cluster::with_cache` moved to `cluster::Options`.
-
-## JavaScript
-
-The JavaScript packages have no changelog; this list follows the breaking
-PRs, so a minor rename may be missing.
-
-- **@moq/token is @moq/auth.** `sign` / `verify` are `Key.sign` / `Key.verify`,
-  and claims are pattern unions (see [Token grants are patterns](#relay-and-cli)).
-- **One `Connection`** (#3614, #3636). `Connection.Reload` is
-  `new Moq.Connection({ url })`, which pools one connection per relay. `closed`
-  settles only on `close()`; the error that stopped retrying is `error`.
-- **Origins hold broadcasts** (#2705, #3225). `connection.publish(path,
-  broadcast)` is `origin.createBroadcast(path)` then `broadcast.announce()`, and
-  `connection.announced(prefix)` is `origin.announced(scope)` yielding
-  `{ prefix, kind, route }`. `ignoreSelf` is gone: reflected announces
-  are always dropped.
-- **Names mirror Rust** (#3710). `latencyMax` is `maxAge` (a `Time.Milli`),
-  `writeDatagram` is `insertDatagram`, and `RemoteError` is `Error.Stream` /
-  `Error.Session`.
-- **@moq/watch** (#3396, #3817). `latency`, `latency-min`, `latency-max`, and
-  `jitter` are `delay` and `buffer`, which need a unit (`delay="100ms"`,
-  `buffer="30s"`). `reload` is `announced`. `Watch.Broadcast({ connection })`
-  is `Watch.Player({ origin: connection.origin, ... })`.
-- **@moq/publish** takes `origin: connection.origin` instead of a
-  `connection` signal.
-- **@moq/json and @moq/binary** take one options object (#3640):
-  `new Json.Snapshot.Consumer({ track })` instead of `(track, config)`.
-- **@moq/hang** reads the catalog `archive` entry instead of `timeline`.
-
-## Bindings
-
-Python (`moq-rs` 0.5.0), Swift (0.5.0), Kotlin (`dev.moq:moq` 0.5.0), and Go
-wrap moq-ffi 0.4. These are the moq-ffi names; each wrapper follows them in its
-own casing:
-
-- **Go module path** is `moq.dev/moq` (was `github.com/moq-dev/moq-go/moq`).
-- **Publish split by kind.** `publish_media*` is `publish_audio`,
-  `publish_video`, or `publish_container`, each taking its own init. The raw
-  encoder paths that used to be `publish_audio` / `publish_video` are
-  `encode_audio` / `encode_video`.
-- **Durations are microseconds** (`max_age_us`, `MoqBackoff.initial_us`), and
-  rate estimates are `estimated_send_rate` / `estimated_recv_rate`.
-- **Setters are fallible** (#3642). Client and server configuration setters
-  return an error (`Busy` during connect or listen) instead of dropping the
-  value. `set_tls_disable_verify(bool)` is `set_tls_verify(bool)`.
-- **Announcements.** `MoqAnnounced` is `MoqAnnounceConsumer` and
-  `MoqAnnouncement` is `MoqAnnounceUpdate`; `MoqBroadcastRequest::abort` is
-  `reject`, and `MoqOriginOptions` is `MoqOriginConfig`.
-- **`MoqAudioCodec`** is an `opus()` object (#3671).
-- **Errors.** `MoqError::Protocol` carries a `MoqProtocolError` (scope, wire
-  code, kind) instead of a flattened message.
-- **Track and group `finish()`** keeps the handle open so a later `abort()` can
-  still run.
-
-C (libmoq 0.6):
-
-- The 41 `moq_client_*` setters are one zero-initializable `moq_client_config`,
-  whose durations are `_us`.
-- `moq_publish_media` is `moq_publish_audio`, `moq_publish_video`, or
-  `moq_publish_container`; the raw encoders are `moq_encode_audio*` /
-  `moq_encode_video*`. Formats are enums instead of strings.
-- `moq_announced` is `moq_announce_update`, `moq_origin_consume_announced` is
-  `moq_origin_announced_broadcast`, and `moq_broadcast_request_abort` is
-  `moq_broadcast_request_reject`.
+- **Token grants are patterns.** Existing `put`/`get` tokens and key scopes
+  keep working as subtrees, but every token and key scope is now written as
+  `publish` and `subscribe`, which a `moq-token` verifier (moq-relay 0.14 and
+  earlier) refuses. Upgrade verifiers before their issuers.
+- **Gossip discovery is removed.** Until every relay that ran
+  `--cluster-mesh` is upgraded, keep client grants off `.internal/`: an older
+  relay still dials any URL announced there with `cluster.token`, and an
+  upgraded peer still forwards it.
+- **Stats counters were renamed.** Relays still write the legacy names beside
+  the new ones, so move consumers to the new names now; [Stats](/concept/stats#traffic)
+  lists both.

@@ -1,18 +1,22 @@
 /**
  * Lossy latest-value JSON publishing over MoQ tracks.
  *
- * One JSON value updated over time, for consumers that only care about the current state (a
- * catalog, a status document). This mode is **lossy** by design: a consumer yields only the most
- * recent value. A late joiner (or a consumer that falls behind) jumps straight to the newest
- * group and collapses any buffered backlog into a single yield, and older groups are dropped
- * entirely. Intermediate updates are never replayed. For an ordered log where every record is
- * preserved, use the `Stream` module instead.
+ * One JSON value updated over time, for consumers that care about the state rather than every
+ * record (a catalog, a status document). This mode is **lossy** by design: a new group supersedes
+ * the older ones, which are dropped. {@link Consumer.next} yields each state in order, each with
+ * its frame's timestamp, skipping every group a newer one supersedes.
+ * {@link Consumer.latest} jumps straight to the newest group and collapses any buffered backlog
+ * into a single yield, for a caller that only wants the current value. For an ordered log where
+ * every record is preserved, use the `Stream` module instead.
  *
  * On the wire the value is a series of self-contained groups: frame 0 is a full snapshot and any
  * following frames are RFC 7396 JSON Merge Patch deltas applied in order. Interoperable with the
  * Rust `moq_json::snapshot`.
  *
- * The encoder rolls a group on its own budget, but a caller can roll one for its own reasons with
+ * A group of deltas runs until a reader asks for a fresh one, judged by the track's `refresh`: a
+ * join once the deltas outweigh its ratio times the snapshot, or a subscriber's `refresh()`. The
+ * {@link Producer} restates the value there. The encoder also rolls at its frame and byte caps.
+ * A caller can roll one for its own reasons with
  * {@link Producer.cut}: it closes the open group and leaves the next update to open the replacement
  * with a full snapshot, so the deltas already written stop being provisional without publishing an
  * empty group.

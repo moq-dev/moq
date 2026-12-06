@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use anyhow::Context;
+use moq_mux::catalog::Stream as _;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -33,31 +33,73 @@ async fn run_session(origin: moq_net::origin::Producer) -> anyhow::Result<()> {
 	// Establish a connection with automatic reconnection.
 	// with_subscriber() registers an OriginProducer for incoming data.
 	// Use with_publisher() if you also want to publish from the session.
-	let reconnect = client.with_subscriber(origin).connect(url);
+	let reconnect = client.with_subscriber(origin).connect(url).await?;
 
 	// Wait until the reconnect loop stops (e.g. timeout exceeded).
 	Ok(reconnect.closed().await?)
 }
 
-// Subscribe to a broadcast and read media frames.
+// List the announced broadcasts and play the first: follow it across publisher identities,
+// playing afresh when another replaces it, until it goes offline.
 async fn run_subscribe(consumer: moq_net::origin::Consumer) -> anyhow::Result<()> {
-	// Wait for a route to be announced, then resolve the broadcast at its path.
-	// The convention is that a publisher announces each broadcast's exact path.
-	let update = consumer.announced().next().await.context("origin closed")?;
-	anyhow::ensure!(update.kind.is_active(), "route retracted: {}", update.prefix);
-	let path = update.prefix;
+	let mut announced = consumer.announced();
+	let mut playing: Option<tokio::task::JoinHandle<()>> = None;
+	while let Some(event) = announced.next().await {
+		match event {
+			// The convention is that a publisher announces each broadcast's exact path.
+			moq_net::announce::Event::Present(announce) => {
+				tracing::info!(path = %announce.prefix, "broadcast announced");
+				if let Some(old) = playing.take() {
+					old.abort();
+				}
+				let consumer = consumer.clone();
+				playing = Some(tokio::spawn(async move {
+					if let Err(err) = follow(consumer, announce.prefix).await {
+						tracing::warn!(%err, "playback failed");
+					}
+				}));
+			}
+			moq_net::announce::Event::Absent(announce) => {
+				tracing::info!(path = %announce.prefix, "broadcast ended");
+				if let Some(old) = playing.take() {
+					old.abort();
+				}
+			}
+			_ => {}
+		}
+	}
+	anyhow::bail!("origin closed")
+}
 
-	tracing::info!(%path, "broadcast announced");
-	let broadcast = consumer.request_broadcast(&path).await?;
+// Play each publisher identity serving `path`, starting afresh when another replaces it.
+async fn follow(consumer: moq_net::origin::Consumer, path: moq_net::Path) -> anyhow::Result<()> {
+	let mut following = consumer.follow(&path, None)?;
+	let mut next = following.available().await?;
+	while let Some(broadcast) = next {
+		tracing::info!(%path, identity = ?broadcast.info().identity, "broadcast online");
+		next = tokio::select! {
+			played = play(broadcast) => {
+				if let Err(err) = played {
+					tracing::warn!(%err, "playback failed");
+				}
+				following.available().await?
+			}
+			changed = following.available() => changed?,
+		};
+	}
+	Ok(())
+}
 
+// Read the catalog and media frames of one publisher identity.
+async fn play(broadcast: moq_net::broadcast::Consumer) -> anyhow::Result<()> {
 	// Read the catalog to discover available tracks.
-	let catalog_track = broadcast
-		.track(hang::Catalog::DEFAULT_NAME)?
-		.subscribe(hang::Catalog::default_subscription())
-		.await?;
-	let mut catalog = moq_mux::catalog::hang::Consumer::<()>::new(catalog_track);
+	let mut catalog = moq_mux::catalog::Consumer::<()>::new(&broadcast, moq_mux::catalog::CatalogFormat::Hang).await?;
 
-	let info = catalog.next().await?.ok_or_else(|| anyhow::anyhow!("no catalog"))?;
+	let info = catalog
+		.next()
+		.await?
+		.ok_or_else(|| anyhow::anyhow!("no catalog"))?
+		.value;
 
 	// Find the first video track.
 	let (name, config) = info
@@ -75,27 +117,41 @@ async fn run_subscribe(consumer: moq_net::origin::Consumer) -> anyhow::Result<()
 		"subscribing to video track"
 	);
 
-	// Subscribe to the video track.
+	// Subscribe to the video track. No min delay, since this plays nothing out: a missing group is
+	// waited for the whole latency budget.
 	let latency = Duration::from_millis(500);
 	let track_consumer = broadcast
-		.track(name)?
+		.track(hang::catalog::Reference::track(config, name))?
 		.subscribe(
-			moq_net::track::Subscription::default()
-				.with_priority(1)
-				.with_max_age(latency),
+			moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+				moq_net::track::Start::Live {
+					min: Some(latency),
+					max: Some(latency),
+				},
+			)
+			.with_priority(1)]),
 		)
 		.await?;
 	let mut ordered =
-		moq_mux::container::Consumer::new(track_consumer, moq_mux::catalog::hang::Container::try_from(config)?);
+		moq_mux::container::Consumer::new(track_consumer, moq_mux::catalog::hang::Wire::try_from(config)?);
 
 	// Read frames in latency-bounded presentation order.
-	while let Some(frame) = ordered.read().await? {
-		tracing::info!(
-			timestamp = ?frame.timestamp,
-			keyframe = frame.keyframe,
-			bytes = frame.payload.len(),
-			"received frame"
-		);
+	while let Some(read) = ordered.read().await? {
+		match read {
+			moq_mux::container::Read::Frame { frame, .. } => tracing::info!(
+				timestamp = ?frame.timestamp,
+				keyframe = frame.keyframe,
+				bytes = frame.payload.len(),
+				"received frame"
+			),
+			moq_mux::container::Read::Gap {
+				timestamp, duration, ..
+			} => {
+				tracing::info!(?timestamp, ?duration, "media skipped")
+			}
+			moq_mux::container::Read::End { end, .. } => tracing::info!(?end, "media stopped"),
+			other => tracing::info!(?other, "other read"),
+		}
 	}
 
 	Ok(())

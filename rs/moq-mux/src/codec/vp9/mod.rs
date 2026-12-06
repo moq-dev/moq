@@ -18,15 +18,19 @@ use hang::catalog::VP9;
 #[derive(Debug, Clone, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+	/// The frame header has an invalid frame marker.
 	#[error("invalid VP9 frame marker")]
 	InvalidFrameMarker,
 
+	/// The frame header has an invalid sync code.
 	#[error("invalid VP9 sync code")]
 	InvalidSyncCode,
 
+	/// The frame ends before its required header fields.
 	#[error("VP9 header truncated")]
 	Truncated,
 
+	/// The frame contains no bytes.
 	#[error("empty VP9 frame")]
 	EmptyFrame,
 }
@@ -67,30 +71,33 @@ impl FrameHeader {
 	/// Reads only as far as the frame size (the last field we care about);
 	/// everything after it is left untouched.
 	pub fn parse(data: &[u8]) -> Result<Self> {
-		let mut r = BitReader::new(data);
+		use bitstream_io::BitRead;
 
-		if r.read(2)? != 0b10 {
+		let mut r = bitstream_io::BitReader::endian(data, bitstream_io::BigEndian);
+		let mut read = |bits: u32| r.read_var::<u32>(bits).map_err(|_| Error::Truncated);
+
+		if read(2)? != 0b10 {
 			return Err(Error::InvalidFrameMarker);
 		}
 
-		let profile_low = r.read(1)?;
-		let profile_high = r.read(1)?;
+		let profile_low = read(1)?;
+		let profile_high = read(1)?;
 		let profile = ((profile_high << 1) | profile_low) as u8;
 		if profile == 3 {
-			r.skip(1)?; // reserved_zero
+			read(1)?; // reserved_zero
 		}
 
 		// show_existing_frame: displays a previously decoded frame, no header follows.
-		if r.read(1)? == 1 {
-			r.skip(3)?; // frame_to_show_map_idx
+		if read(1)? == 1 {
+			read(3)?; // frame_to_show_map_idx
 			return Ok(Self {
 				keyframe: false,
 				key: None,
 			});
 		}
 
-		let keyframe = r.read(1)? == 0; // frame_type: 0 = KEY_FRAME
-		r.skip(2)?; // show_frame, error_resilient_mode
+		let keyframe = read(1)? == 0; // frame_type: 0 = KEY_FRAME
+		read(2)?; // show_frame, error_resilient_mode
 
 		if !keyframe {
 			return Ok(Self {
@@ -99,26 +106,26 @@ impl FrameHeader {
 			});
 		}
 
-		if r.read(24)? != SYNC_CODE {
+		if read(24)? != SYNC_CODE {
 			return Err(Error::InvalidSyncCode);
 		}
 
 		// color_config (VP9 spec §6.2.2).
 		let bit_depth = if profile >= 2 {
-			if r.read(1)? == 1 { 12 } else { 10 }
+			if read(1)? == 1 { 12 } else { 10 }
 		} else {
 			8
 		};
-		let color_space = r.read(3)? as u8;
+		let color_space = read(3)? as u8;
 
 		const CS_RGB: u8 = 7;
 		let (subsampling_x, subsampling_y, full_range);
 		if color_space != CS_RGB {
-			full_range = r.read(1)? == 1;
+			full_range = read(1)? == 1;
 			if profile == 1 || profile == 3 {
-				subsampling_x = r.read(1)? == 1;
-				subsampling_y = r.read(1)? == 1;
-				r.skip(1)?; // reserved_zero
+				subsampling_x = read(1)? == 1;
+				subsampling_y = read(1)? == 1;
+				read(1)?; // reserved_zero
 			} else {
 				// Profiles 0 and 2 are 4:2:0 only.
 				(subsampling_x, subsampling_y) = (true, true);
@@ -128,13 +135,13 @@ impl FrameHeader {
 			full_range = true;
 			(subsampling_x, subsampling_y) = (false, false);
 			if profile == 1 || profile == 3 {
-				r.skip(1)?; // reserved_zero
+				read(1)?; // reserved_zero
 			}
 		}
 
 		// frame_size (VP9 spec §6.2.3): each field is `value - 1`.
-		let width = r.read(16)? + 1;
-		let height = r.read(16)? + 1;
+		let width = read(16)? + 1;
+		let height = read(16)? + 1;
 
 		Ok(Self {
 			keyframe: true,
@@ -172,6 +179,17 @@ impl KeyFrame {
 	}
 }
 
+/// The neutral colour a VP9 codec string carries, for one read from a key frame or a `vpcC`, whose
+/// every field is explicit. A placeholder codec string must not come through here.
+pub(crate) fn color(vp9: &VP9) -> Option<hang::catalog::Color> {
+	crate::codec::color::cicp(
+		vp9.color_primaries,
+		vp9.transfer_characteristics,
+		vp9.matrix_coefficients,
+		Some(vp9.full_range),
+	)
+}
+
 /// Build a catalog [`VideoConfig`](hang::catalog::VideoConfig) from a VP9 frame,
 /// or `None` if the frame is not a key frame.
 ///
@@ -184,7 +202,9 @@ pub(crate) fn config_from_keyframe(data: &[u8]) -> Result<Option<hang::catalog::
 		return Ok(None);
 	};
 	let (width, height) = (key.width, key.height);
-	let mut config = hang::catalog::VideoConfig::new(key.to_catalog());
+	let vp9 = key.to_catalog();
+	let mut config = hang::catalog::VideoConfig::new(vp9.clone());
+	config.color = color(&vp9);
 	config.coded_width = Some(width);
 	config.coded_height = Some(height);
 	Ok(Some(config))
@@ -255,36 +275,6 @@ pub(crate) fn vpcc(vp9: &VP9) -> mp4_atom::VpcC {
 		transfer_characteristics: vp9.transfer_characteristics,
 		matrix_coefficients: vp9.matrix_coefficients,
 		codec_initialization_data: Vec::new(),
-	}
-}
-
-/// Minimal MSB-first bit reader over a byte slice.
-struct BitReader<'a> {
-	data: &'a [u8],
-	bit: usize,
-}
-
-impl<'a> BitReader<'a> {
-	fn new(data: &'a [u8]) -> Self {
-		Self { data, bit: 0 }
-	}
-
-	fn read(&mut self, n: u32) -> Result<u32> {
-		let mut value = 0;
-		for _ in 0..n {
-			let byte = self.bit / 8;
-			if byte >= self.data.len() {
-				return Err(Error::Truncated);
-			}
-			let shift = 7 - (self.bit % 8);
-			value = (value << 1) | u32::from((self.data[byte] >> shift) & 1);
-			self.bit += 1;
-		}
-		Ok(value)
-	}
-
-	fn skip(&mut self, n: u32) -> Result<()> {
-		self.read(n).map(|_| ())
 	}
 }
 
@@ -363,24 +353,5 @@ mod tests {
 		let mut frame = KEYFRAME_320X240.to_vec();
 		frame[1] = 0x00; // corrupt the sync code
 		assert!(FrameHeader::parse(&frame).is_err());
-	}
-
-	#[test]
-	fn vpcc_round_trips_catalog() {
-		let vp9 = VP9 {
-			profile: 2,
-			level: 31,
-			bit_depth: 10,
-			chroma_subsampling: 1,
-			color_primaries: 9,
-			transfer_characteristics: 16,
-			matrix_coefficients: 9,
-			full_range: true,
-		};
-		let vpcc = vpcc(&vp9);
-		assert_eq!(vpcc.profile, 2);
-		assert_eq!(vpcc.bit_depth, 10);
-		assert_eq!(vpcc.matrix_coefficients, 9);
-		assert!(vpcc.video_full_range_flag);
 	}
 }

@@ -9,207 +9,121 @@ import kotlinx.coroutines.flow.onCompletion
 import uniffi.moq.MoqException
 
 /**
- * Stream of catalog updates. Terminates when the underlying track ends.
- *
- * The Flow's [onCompletion] forwards Kotlin coroutine cancellation to the
- * native consumer's `cancel()` so structured concurrency propagates through
- * to the QUIC stream.
+ * Stream of reads: decoded audio frames in the layout declared by the [AudioDecoderOutput] the
+ * consumer was created with, and the gaps and encoder ends between them.
  */
-fun CatalogConsumer.updates(): Flow<Catalog> = flow {
-    while (true) {
-        currentCoroutineContext().ensureActive()
-        emit(next() ?: break)
-    }
-}.onCompletion { cause ->
-    if (cause is CancellationException) cancel()
-}
+fun dev.moq.audio.Consumer.reads(): Flow<dev.moq.audio.Read> = pull({ cancel() }) { next() }
 
 /**
- * Subscribe to the catalog track and return the first catalog, cancelling the
- * subscription before returning. Convenience for callers that only need the
- * current catalog rather than a stream of updates (use [updates] for that).
+ * Stream of reads: decoded video frames, and the gaps and encoder ends between them. Each frame
+ * owns the decoder's surface: close it (or `use` it) when done, since held frames stall the
+ * decoder.
  */
-suspend fun BroadcastConsumer.catalog(): Catalog {
-    val consumer = subscribeCatalog()
-    try {
-        return consumer.next() ?: throw MoqException.Closed()
-    } finally {
-        consumer.cancel()
-    }
-}
+fun dev.moq.video.Consumer.reads(): Flow<dev.moq.video.Read> = pull({ cancel() }) { next() }
 
-/** Stream of decoded media frames in decode order. */
-fun MediaConsumer.frames(): Flow<MediaFrame> = flow {
-    while (true) {
-        currentCoroutineContext().ensureActive()
-        emit(next() ?: break)
-    }
-}.onCompletion { cause ->
-    if (cause is CancellationException) cancel()
-}
+/** Stream of encoded media frames, gaps, and encoder ends in delivery order. */
+fun dev.moq.media.TrackConsumer.reads(): Flow<dev.moq.media.Read> = pull({ cancel() }) { next() }
 
-/** Stream of decoded frames from one finite, fetched media group. */
-fun MediaGroupConsumer.frames(): Flow<MediaFrame> = flow {
-    while (true) {
-        currentCoroutineContext().ensureActive()
-        emit(next() ?: break)
-    }
-}.onCompletion { cause ->
-    if (cause is CancellationException) cancel()
-}
+/** Stream of groups in start order, skipping forward if the reader falls behind. */
+fun TrackConsumer.groups(): Flow<GroupConsumer> = pull({ cancel() }) { nextGroup() }
 
 /**
- * Stream of decoded audio frames in the layout declared by the
- * [AudioDecoderOutput] the consumer was created with.
+ * Stream of groups in arrival order, including out-of-order deliveries. Groups already held come in
+ * the subscription's order, newest first unless it asks ascending, as `recvGroup` returns them.
  */
-fun AudioConsumer.frames(): Flow<AudioFrame> = flow {
-    while (true) {
-        currentCoroutineContext().ensureActive()
-        emit(next() ?: break)
-    }
-}.onCompletion { cause ->
-    if (cause is CancellationException) cancel()
-}
-
-/**
- * Stream of decoded video frames in the layout declared by the
- * [VideoDecoderOutput] the consumer was created with.
- */
-fun VideoConsumer.frames(): Flow<VideoDecodedFrame> = flow {
-    while (true) {
-        currentCoroutineContext().ensureActive()
-        emit(next() ?: break)
-    }
-}.onCompletion { cause ->
-    if (cause is CancellationException) cancel()
-}
-
-/**
- * Stream of JSON values (as strings) from a snapshot track, yielding the latest reconstructed
- * value. A consumer that has fallen behind collapses the backlog to the latest.
- */
-fun JsonSnapshotConsumer.values(): Flow<String> = flow {
-    while (true) {
-        currentCoroutineContext().ensureActive()
-        emit(next() ?: break)
-    }
-}.onCompletion { cause ->
-    if (cause is CancellationException) cancel()
-}
-
-/** Stream of JSON records (as strings) from a stream track, in order. */
-fun JsonStreamConsumer.values(): Flow<String> = flow {
-    while (true) {
-        currentCoroutineContext().ensureActive()
-        emit(next() ?: break)
-    }
-}.onCompletion { cause ->
-    if (cause is CancellationException) cancel()
-}
-
-/** Stream of groups in sequence order, skipping forward if the reader falls behind. */
-fun TrackConsumer.groups(): Flow<GroupConsumer> = flow {
-    while (true) {
-        currentCoroutineContext().ensureActive()
-        emit(nextGroup() ?: break)
-    }
-}.onCompletion { cause ->
-    if (cause is CancellationException) cancel()
-}
-
-/** Stream of groups in arrival order, including out-of-sequence deliveries. */
-fun TrackConsumer.groupsAsArrived(): Flow<GroupConsumer> = flow {
-    while (true) {
-        currentCoroutineContext().ensureActive()
-        emit(recvGroup() ?: break)
-    }
-}.onCompletion { cause ->
-    if (cause is CancellationException) cancel()
-}
+fun TrackConsumer.groupsAsArrived(): Flow<GroupConsumer> = pull({ cancel() }) { recvGroup() }
 
 /**
  * Stream of timestamped raw frames from one-frame-per-group tracks.
  *
- * Completed empty groups are skipped. The flow ends when the track ends.
+ * Completed empty groups are skipped, and so are failed ones. The flow ends when the track ends.
  */
-fun TrackConsumer.frames(): Flow<Frame> = flow {
-    while (true) {
-        currentCoroutineContext().ensureActive()
-        emit(readFrame() ?: break)
-    }
-}.onCompletion { cause ->
-    if (cause is CancellationException) cancel()
-}
+fun TrackConsumer.frames(): Flow<Frame> = pull({ cancel() }) { readFrame() }
 
 /** Stream of best-effort datagrams in arrival order. */
-fun TrackConsumer.datagrams(): Flow<Datagram> = flow {
-    while (true) {
-        currentCoroutineContext().ensureActive()
-        emit(recvDatagram() ?: break)
-    }
-}.onCompletion { cause ->
-    if (cause is CancellationException) cancel()
-}
+fun DatagramConsumer.datagrams(): Flow<Datagram> = pull({ cancel() }) { recv() }
 
+/** Stream of tracks requested by subscribers, ending once the broadcast closes. */
+fun BroadcastRequests.requestedTracks(): Flow<TrackRequest> =
+    pull({ cancel() }) { requestedTrack() }
 
-/** Stream of tracks requested by subscribers. */
-fun BroadcastDynamic.requestedTracks(): Flow<TrackRequest> = flow {
-    while (true) {
-        currentCoroutineContext().ensureActive()
-        emit(requestedTrack())
-    }
-}.onCompletion { cause ->
-    if (cause is CancellationException) cancel()
-}
+/**
+ * Stream of the fills readers of one track need; an aborted track throws its cause, and a closed
+ * broadcast throws [MoqException.Cancelled] or completes. It completes once the track ends: when
+ * its producer closes unfinished, or for a finished track, which its broadcast keeps for late
+ * readers, when the broadcast closes. The handler doesn't keep the track open.
+ */
+fun TrackRequests.requestedFills(): Flow<Fill> = pull({ cancel() }) { requestedFill() }
 
-/** Stream of uncached group requests for one track. */
-fun TrackDynamic.requestedGroups(): Flow<GroupRequest> = flow {
-    while (true) {
-        currentCoroutineContext().ensureActive()
-        emit(requestedGroup())
+/**
+ * Stream of broadcasts requested beneath a claim, ending once the claim is retracted or the origin
+ * closes. Ending the collection early leaves the claim advertised; cancelling it while it waits
+ * retracts the claim, matching every binding.
+ */
+fun Claim.requestedBroadcasts(): Flow<BroadcastRequest> = pull {
+    try {
+        requested()
+    } catch (e: CancellationException) {
+        cancel()
+        throw e
     }
-}.onCompletion { cause ->
-    if (cause is CancellationException) cancel()
-}
-
-/** Stream of broadcasts requested by consumers. */
-fun OriginDynamic.requestedBroadcasts(): Flow<BroadcastRequest> = flow {
-    while (true) {
-        currentCoroutineContext().ensureActive()
-        emit(requestedBroadcast())
-    }
-}.onCompletion { cause ->
-    if (cause is CancellationException) cancel()
 }
 
 /** Stream of timestamped raw frames within a group. */
-fun GroupConsumer.frames(): Flow<Frame> = flow {
+fun GroupConsumer.frames(): Flow<Frame> = pull({ cancel() }) { readFrame() }
+
+/** Stream of a metadata subscription's groups in arrival order, as `recvGroup` returns them. */
+fun MetaConsumer.groupsAsArrived(): Flow<MetaGroup> = pull({ cancel() }) { recvGroup() }
+
+/** Stream of frame headers within a metadata group. */
+fun MetaGroup.headers(): Flow<FrameHeader> = pull({ cancel() }) { nextHeader() }
+
+/**
+ * Stream of announce events, as `announced(config).updates()`.
+ *
+ * Collect it once: the handle is cancelled when collection ends, however it ends.
+ */
+fun AnnounceConsumer.updates(): Flow<AnnounceEvent> = pull({ cancel() }) { next() }
+
+/**
+ * The session's grant, as `grants().updates()`: the current one, then each change, null while there
+ * is none.
+ *
+ * Collect it once: the consumer is cancelled when collection ends, however it ends. Completes when
+ * the session shuts down, and throws its close reason otherwise.
+ */
+fun GrantConsumer.updates(): Flow<Grant?> =
+    flow {
+            emit(grant())
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val grant =
+                    try {
+                        changed()
+                    } catch (e: MoqException) {
+                        if (e.isShutdown) break
+                        throw e
+                    }
+                emit(grant)
+            }
+        }
+        .onCompletion { cancel() }
+
+/** Emits [next] until it returns null, checking for cancellation before each pull. */
+internal fun <T : Any> pull(next: suspend () -> T?): Flow<T> = flow {
     while (true) {
         currentCoroutineContext().ensureActive()
-        emit(readFrame() ?: break)
+        emit(next() ?: break)
     }
-}.onCompletion { cause ->
-    if (cause is CancellationException) cancel()
 }
 
 /**
- * Stream of route announcements and retractions matching [config].
- *
- * Acquires the subscription on first collection and cancels it when collection
- * ends, so callers never touch the underlying handle. Use the raw
- * `announced(config)` if you need to hold and cancel the handle yourself.
+ * [pull], calling [cancel] when collection ends, however it ends, so the native handle wakes a
+ * pending [next] and releases the stream. Collect it once.
  */
-fun OriginConsumer.announcements(config: AnnounceConfig = AnnounceConfig()): Flow<AnnounceUpdate> {
-    val consumer = this
-    return flow {
-        val announced = consumer.announced(config)
-        try {
-            while (true) {
-                currentCoroutineContext().ensureActive()
-                emit(announced.next() ?: break)
-            }
-        } finally {
-            announced.cancel()
-        }
-    }
-}
+internal fun <T : Any> pull(cancel: () -> Unit, next: suspend () -> T?): Flow<T> =
+    pull(next).onCompletion { cancel() }
+
+/** Stream of datagram tracks requested by consumers, ending once the broadcast closes. */
+fun DatagramRequests.requestedDatagrams(): Flow<DatagramRequest> =
+    pull({ cancel() }) { requested() }

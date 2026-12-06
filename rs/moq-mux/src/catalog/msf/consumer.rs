@@ -1,9 +1,10 @@
+use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::str::FromStr;
 use std::task::{Poll, ready};
 
 use base64::Engine;
-use hang::catalog::{AudioCodec, AudioConfig, Container, VideoCodec, VideoConfig};
+use hang::catalog::{AudioCodec, AudioConfig, Container, TextConfig, TextFormat, TextRole, VideoCodec, VideoConfig};
 
 use crate::Result;
 use crate::catalog::hang::{Catalog, CatalogExt};
@@ -17,10 +18,10 @@ use crate::catalog::msf::Error;
 /// hang types: MSF tracks become renditions, and the catalog's root sections become the
 /// extension `E`.
 pub struct Consumer<E: CatalogExt = ()> {
-	/// Access to the underlying track consumer.
-	pub track: moq_net::track::Ordered,
+	track: moq_net::track::Ordered,
 	group: Option<moq_net::group::Consumer>,
 	_ext: PhantomData<E>,
+	mpeg2ts: Vec<moq_msf::Track>,
 }
 
 impl<E: CatalogExt> Consumer<E> {
@@ -32,14 +33,23 @@ impl<E: CatalogExt> Consumer<E> {
 			track: track.ordered(),
 			group: None,
 			_ext: PhantomData,
+			mpeg2ts: Vec::new(),
 		}
 	}
 
-	/// Poll for the next catalog update.
-	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Catalog<E>>>> {
+	pub(crate) fn mpeg2ts(&self) -> &[moq_msf::Track] {
+		&self.mpeg2ts
+	}
+
+	/// Get the next catalog update, converted to a [`Catalog<E>`](crate::catalog::hang::Catalog),
+	/// and the timestamp of the frame carrying it, or `None` once the track ends with no further
+	/// updates.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<moq_json::Timed<Catalog<E>>>>> {
 		// Drain pending groups, keeping only the newest. Remember whether the track is done
 		// so we can distinguish "more groups may arrive" from "no more groups, ever".
 		let track_finished = loop {
+			// Only the newest catalog matters, so a group given up on changes nothing.
 			match self.track.poll_next_group(waiter)? {
 				Poll::Ready(Some(group)) => self.group = Some(group),
 				Poll::Ready(None) => break true,
@@ -52,16 +62,20 @@ impl<E: CatalogExt> Consumer<E> {
 				Some(frame) => {
 					self.group = None;
 					let json = std::str::from_utf8(&frame.payload).map_err(|_| Error::InvalidUtf8)?;
-					let msf = match moq_msf::Catalog::<E>::from_str(json) {
+					let mut msf = match moq_msf::Catalog::<E>::from_str(json) {
 						Ok(msf) => msf,
 						Err(err) => {
 							tracing::warn!(error = %err, "failed to parse MSF catalog frame");
 							return Poll::Ready(Err(Error::ParseFrame.into()));
 						}
 					};
-					let catalog = from_msf(&msf)?;
+					(self.mpeg2ts, msf.tracks) = msf
+						.tracks
+						.into_iter()
+						.partition(|track| track.packaging == moq_msf::Packaging::Mpeg2ts);
+					let catalog = from_msf(&msf, &self.track.broadcast().path)?;
 					catalog.check_renditions()?;
-					return Poll::Ready(Ok(Some(catalog)));
+					return Poll::Ready(Ok(Some(moq_json::Timed::new(catalog, frame.timestamp))));
 				}
 				None => self.group = None,
 			}
@@ -72,15 +86,6 @@ impl<E: CatalogExt> Consumer<E> {
 		} else {
 			Poll::Pending
 		}
-	}
-
-	/// Get the next catalog update.
-	///
-	/// Waits for the next MSF catalog publication and returns it converted to a
-	/// [`Catalog<E>`](crate::catalog::hang::Catalog). Returns `None` when the track has ended
-	/// with no further updates.
-	pub async fn next(&mut self) -> Result<Option<Catalog<E>>> {
-		kio::wait(|waiter| self.poll_next(waiter)).await
 	}
 }
 
@@ -94,12 +99,16 @@ impl<E: CatalogExt> From<moq_net::track::Subscriber> for Consumer<E> {
 ///
 /// Each MSF track is mapped onto a `hang::Catalog` rendition based on its [`moq_msf::Role`]:
 /// video tracks become [`VideoConfig`] entries, audio tracks become [`AudioConfig`] entries.
-/// Tracks with no role, with an unsupported role (caption, subtitle, sign language, audio
-/// description, custom roles), or with packaging other than [`moq_msf::Packaging::Loc`],
-/// [`moq_msf::Packaging::Cmaf`], or [`moq_msf::Packaging::Legacy`] are skipped with a warning.
+/// Caption and subtitle tracks become text renditions; custom roles do too when their codec
+/// identifies text. Unsupported text packaging is an error so a gateway cannot silently lose it.
+/// Tracks with no role, sign language, audio description, other custom roles, and audio/video
+/// with packaging other than [`moq_msf::Packaging::Loc`], [`moq_msf::Packaging::Cmaf`],
+/// [`moq_msf::Packaging::Legacy`], [`moq_msf::Packaging::Raw`], or [`moq_msf::Packaging::Cts`]
+/// are skipped with a warning.
 ///
-/// [`moq_msf::Packaging::Loc`] and [`moq_msf::Packaging::Legacy`] map to their own containers:
-/// they carry the same codec payload but frame it differently.
+/// [`moq_msf::Packaging::Loc`], [`moq_msf::Packaging::Legacy`], [`moq_msf::Packaging::Raw`], and
+/// [`moq_msf::Packaging::Cts`] map to their own containers: they carry the same codec payload but
+/// frame it differently.
 /// [`moq_msf::Packaging::Cmaf`] requires `init_data` to be present (base64-encoded ftyp+moov);
 /// a missing or malformed init segment is an error.
 ///
@@ -110,19 +119,42 @@ impl<E: CatalogExt> From<moq_net::track::Subscriber> for Consumer<E> {
 /// Fields with no representation in `hang::Catalog` (`generated_at`, `is_complete`, `is_live`,
 /// `render_group`, `alt_group`, `max_grp_sap_starting_type`, `max_obj_sap_starting_type`) are
 /// dropped.
-pub(crate) fn from_msf<E: CatalogExt>(msf: &moq_msf::Catalog<E>) -> Result<Catalog<E>> {
+pub(crate) fn from_msf<E: CatalogExt>(msf: &moq_msf::Catalog<E>, base: &moq_net::Path) -> Result<Catalog<E>> {
 	let mut catalog = Catalog::default();
 	catalog.ext = msf.ext.clone();
+	let mut init_cache = InitDataCache::new();
 
 	for track in &msf.tracks {
+		// The track name is the rendition ID, so a later track with the name replaces the earlier
+		// one, whatever namespace or role either has.
+		catalog.video.renditions.remove(&track.name);
+		catalog.audio.renditions.remove(&track.name);
+		catalog.text.renditions.remove(&track.name);
+		let broadcast = track
+			.namespace
+			.as_ref()
+			.map(|namespace| {
+				let unresolvable = || Error::UnresolvableNamespace {
+					name: track.name.clone(),
+					namespace: namespace.clone(),
+				};
+				let target = moq_net::Path::new(namespace).map_err(|_| unresolvable())?;
+				if super::names_catalog(&target, base) {
+					return Ok(None);
+				}
+				target.relative(base).map(Some).ok_or_else(unresolvable)
+			})
+			.transpose()?
+			.flatten();
 		let Some(role) = track.role.as_ref() else {
 			tracing::warn!(track = %track.name, "skipping MSF track with no role");
 			continue;
 		};
 
 		match role {
-			moq_msf::Role::Video => match video_config_from_msf(track)? {
-				Some(config) => {
+			moq_msf::Role::Video => match video_config_from_msf(track, &mut init_cache)? {
+				Some(mut config) => {
+					config.broadcast = broadcast;
 					catalog.video.renditions.insert(track.name.clone(), config);
 				}
 				None => {
@@ -133,8 +165,9 @@ pub(crate) fn from_msf<E: CatalogExt>(msf: &moq_msf::Catalog<E>) -> Result<Catal
 					);
 				}
 			},
-			moq_msf::Role::Audio => match audio_config_from_msf(track)? {
-				Some(config) => {
+			moq_msf::Role::Audio => match audio_config_from_msf(track, &mut init_cache)? {
+				Some(mut config) => {
+					config.broadcast = broadcast;
 					catalog.audio.renditions.insert(track.name.clone(), config);
 				}
 				None => {
@@ -145,6 +178,18 @@ pub(crate) fn from_msf<E: CatalogExt>(msf: &moq_msf::Catalog<E>) -> Result<Catal
 					);
 				}
 			},
+			moq_msf::Role::Caption | moq_msf::Role::Subtitle => {
+				let mut config = text_config_from_msf(track, &mut init_cache)?;
+				config.broadcast = broadcast;
+				catalog.text.renditions.insert(track.name.clone(), config);
+			}
+			moq_msf::Role::Unknown(_)
+				if matches!(track.codec.as_deref(), Some("vtt" | "ttml" | "utf8" | "transcript")) =>
+			{
+				let mut config = text_config_from_msf(track, &mut init_cache)?;
+				config.broadcast = broadcast;
+				catalog.text.renditions.insert(track.name.clone(), config);
+			}
 			other => {
 				tracing::warn!(track = %track.name, role = %other, "skipping MSF track with unsupported role");
 			}
@@ -157,26 +202,31 @@ pub(crate) fn from_msf<E: CatalogExt>(msf: &moq_msf::Catalog<E>) -> Result<Catal
 /// Decode the [`Container`] for a track based on its packaging and `init_data`.
 ///
 /// Returns `Ok(None)` when the packaging is unsupported (e.g. `MediaTimeline`,
-/// `EventTimeline`, or an unknown variant). The caller skips these tracks with a warning
-/// rather than failing the whole catalog, since unsupported packaging is a downstream
-/// pipeline limitation, not a malformed catalog.
+/// `EventTimeline`, or an unknown variant). Text conversion refuses it to prevent silent
+/// loss; audio/video callers retain their existing skip policy.
 ///
 /// Returns `Err` when a CMAF track is missing or has malformed `init_data`. This is an
 /// intentional hard error: a CMAF rendition is unusable without its `ftyp+moov` init
 /// segment, and silently skipping it would mask a publisher bug.
-fn container_from_msf(track: &moq_msf::Track) -> Result<Option<Container>> {
+fn container_from_msf(track: &moq_msf::Track, init_cache: &mut InitDataCache) -> Result<Option<Container>> {
 	match &track.packaging {
-		// Neither is ISO-BMFF boxed, but they frame differently: a LOC property block against a VarInt
+		// Neither is ISO-BMFF boxed, but they frame differently: a LOC property block against a varint
 		// timestamp prefix. Reading one as the other misparses the head of every frame.
 		moq_msf::Packaging::Loc => Ok(Some(Container::Loc)),
 		moq_msf::Packaging::Legacy => Ok(Some(Container::Legacy)),
+		moq_msf::Packaging::Raw => Ok(Some(Container::Raw)),
+		moq_msf::Packaging::Cts => Ok(Some(Container::Cts)),
 		moq_msf::Packaging::Cmaf => {
-			let init = decode_init_data(track)?.ok_or_else(|| Error::MissingCmafInit(track.name.clone()))?;
+			let init =
+				decode_init_data(track, init_cache)?.ok_or_else(|| Error::MissingCmafInit(track.name.clone()))?;
 			Ok(Some(Container::Cmaf { init }))
 		}
 		_ => Ok(None),
 	}
 }
+
+/// Decoded init data keyed by the shared `Arc<str>` allocation's address and length.
+type InitDataCache = HashMap<(usize, usize), bytes::Bytes>;
 
 /// Base64-decode `track.init_data` into a `Bytes` buffer, propagating a
 /// descriptive error on malformed input. Returns `Ok(None)` when no
@@ -186,34 +236,64 @@ fn container_from_msf(track: &moq_msf::Track) -> Result<Option<Container>> {
 /// For Legacy/LOC tracks the bytes are the codec-specific decoder
 /// description (e.g. an AVCC/HVCC config record or AAC AudioSpecificConfig)
 /// that downstream decoders need to configure their bitstream parsers.
-fn decode_init_data(track: &moq_msf::Track) -> Result<Option<bytes::Bytes>> {
-	track
-		.init_data
-		.as_ref()
-		.map(|b64| {
-			base64::engine::general_purpose::STANDARD
-				.decode(b64)
-				.map(bytes::Bytes::from)
-				.map_err(|_| Error::MalformedInitData(track.name.clone()).into())
-		})
-		.transpose()
+fn decode_init_data(track: &moq_msf::Track, init_cache: &mut InitDataCache) -> Result<Option<bytes::Bytes>> {
+	let Some(b64) = &track.init_data else {
+		return Ok(None);
+	};
+	// initRef gives every referencing track the same Arc. Decode that payload once
+	// and clone Bytes handles for renditions that retain it.
+	let pointer = (b64.as_ptr() as usize, b64.len());
+	if let Some(decoded) = init_cache.get(&pointer) {
+		return Ok(Some(decoded.clone()));
+	}
+	let decoded = base64::engine::general_purpose::STANDARD
+		.decode(b64.as_bytes())
+		.map(bytes::Bytes::from)
+		.map_err(|_| Error::MalformedInitData(track.name.clone()))?;
+	init_cache.insert(pointer, decoded.clone());
+	Ok(Some(decoded))
 }
 
 /// Pull the decoder description out of a Legacy/LOC MSF track's `init_data`.
 ///
 /// CMAF tracks carry their config inside `Container::Cmaf::init`, so this
 /// returns `Ok(None)` for them to avoid duplicating the bytes.
-fn legacy_description(track: &moq_msf::Track) -> Result<Option<bytes::Bytes>> {
+fn legacy_description(track: &moq_msf::Track, init_cache: &mut InitDataCache) -> Result<Option<bytes::Bytes>> {
 	match track.packaging {
-		moq_msf::Packaging::Loc | moq_msf::Packaging::Legacy => decode_init_data(track),
+		moq_msf::Packaging::Loc | moq_msf::Packaging::Legacy | moq_msf::Packaging::Raw | moq_msf::Packaging::Cts => {
+			decode_init_data(track, init_cache)
+		}
 		_ => Ok(None),
 	}
 }
 
-fn video_config_from_msf(track: &moq_msf::Track) -> Result<Option<VideoConfig>> {
+fn text_config_from_msf(track: &moq_msf::Track, init_cache: &mut InitDataCache) -> Result<TextConfig> {
+	// A gateway must not silently delete text that its output is expected to preserve.
+	let container = container_from_msf(track, init_cache)?.ok_or_else(|| Error::UnsupportedPackaging {
+		name: track.name.clone(),
+		packaging: track.packaging.to_string(),
+	})?;
+	let codec = track
+		.codec
+		.as_deref()
+		.ok_or_else(|| Error::MissingTextCodec(track.name.clone()))?;
+	// Keep unfamiliar codecs unfamiliar: a guessed WebVTT format could make a player render garbage.
+	let Ok(format) = TextFormat::from_str(codec);
+	let mut config = TextConfig::new(format);
+	let Ok(role) = TextRole::from_str(&track.role.as_ref().unwrap().to_string());
+	config.role = role;
+	config.lang = track.lang.clone();
+	config.label = track.label.clone();
+	config.container = container;
+	config.jitter = track.jitter;
+	config.delay = track.delay;
+	Ok(config)
+}
+
+fn video_config_from_msf(track: &moq_msf::Track, init_cache: &mut InitDataCache) -> Result<Option<VideoConfig>> {
 	// Unsupported packaging (e.g. MediaTimeline) bubbles up as Ok(None) so the caller can
 	// skip the track with a warning rather than fail the whole catalog.
-	let Some(container) = container_from_msf(track)? else {
+	let Some(container) = container_from_msf(track, init_cache)? else {
 		return Ok(None);
 	};
 
@@ -229,11 +309,13 @@ fn video_config_from_msf(track: &moq_msf::Track) -> Result<Option<VideoConfig>> 
 	})?;
 
 	let mut config = VideoConfig::new(codec);
-	config.description = legacy_description(track)?;
+	config.description = match &container {
+		Container::Cmaf { init } => cmaf_video_description(track, init, &config.codec)?,
+		_ => legacy_description(track, init_cache)?,
+	};
 	config.coded_width = track.width;
 	config.coded_height = track.height;
 	config.bitrate = track.bitrate;
-	config.stalled = track.stalled;
 	config.framerate = track.framerate;
 	config.container = container;
 	config.jitter = track.jitter;
@@ -241,8 +323,8 @@ fn video_config_from_msf(track: &moq_msf::Track) -> Result<Option<VideoConfig>> 
 	Ok(Some(config))
 }
 
-fn audio_config_from_msf(track: &moq_msf::Track) -> Result<Option<AudioConfig>> {
-	let Some(container) = container_from_msf(track)? else {
+fn audio_config_from_msf(track: &moq_msf::Track, init_cache: &mut InitDataCache) -> Result<Option<AudioConfig>> {
+	let Some(container) = container_from_msf(track, init_cache)? else {
 		return Ok(None);
 	};
 
@@ -264,7 +346,7 @@ fn audio_config_from_msf(track: &moq_msf::Track) -> Result<Option<AudioConfig>> 
 	let (sample_rate, channel_count) = match (track.samplerate, channel_count_from_field) {
 		(Some(sr), Some(cc)) => (sr, cc),
 		(sr_opt, cc_opt) => {
-			let derived = derive_audio_params(track, &codec)?;
+			let derived = derive_audio_params(track, &codec, init_cache)?;
 			(
 				sr_opt.unwrap_or(derived.sample_rate),
 				cc_opt.unwrap_or(derived.channel_count),
@@ -273,8 +355,12 @@ fn audio_config_from_msf(track: &moq_msf::Track) -> Result<Option<AudioConfig>> 
 	};
 
 	let mut config = AudioConfig::new(codec, sample_rate, channel_count);
+	// MSF cannot advertise decoder warmup, so derive Opus's seek pre-roll.
+	if matches!(config.codec, AudioCodec::Opus) {
+		config.warmup = Some(crate::codec::opus::WARMUP);
+	}
 	config.bitrate = track.bitrate;
-	config.description = legacy_description(track)?;
+	config.description = legacy_description(track, init_cache)?;
 	config.container = container;
 	config.jitter = track.jitter;
 	config.delay = track.delay;
@@ -289,19 +375,26 @@ struct DerivedAudio {
 
 /// Derive sample rate and channel count from an MSF audio track's `init_data`.
 ///
-/// - **Legacy / LOC**: the bytes are the codec config directly. For AAC we parse the
+/// - **Legacy / LOC / raw / cts**: the bytes are the codec config directly. For AAC we parse the
 ///   `AudioSpecificConfig` and for Opus we parse the `OpusHead`.
 /// - **CMAF**: the bytes are an `ftyp+moov` init segment. We walk the moov to find the
-///   audio `trak` and pull `sample_rate` / `channel_count` from its sample entry.
+///   audio `trak` and read its codec config the same way: the `esds` AudioSpecificConfig or
+///   the `dOps` channel count.
 ///
 /// Returns an error if `init_data` is absent, malformed, or doesn't carry usable audio
 /// parameters. The caller is expected to surface this as a hard failure rather than
 /// substitute defaults: a wrong sample rate produces silent or distorted playback.
-fn derive_audio_params(track: &moq_msf::Track, codec: &AudioCodec) -> Result<DerivedAudio> {
-	let init = decode_init_data(track)?.ok_or_else(|| Error::MissingAudioParams(track.name.clone()))?;
+fn derive_audio_params(
+	track: &moq_msf::Track,
+	codec: &AudioCodec,
+	init_cache: &mut InitDataCache,
+) -> Result<DerivedAudio> {
+	let init = decode_init_data(track, init_cache)?.ok_or_else(|| Error::MissingAudioParams(track.name.clone()))?;
 
 	match track.packaging {
-		moq_msf::Packaging::Loc | moq_msf::Packaging::Legacy => derive_from_codec_config(track, codec, init),
+		moq_msf::Packaging::Loc | moq_msf::Packaging::Legacy | moq_msf::Packaging::Raw | moq_msf::Packaging::Cts => {
+			derive_from_codec_config(track, codec, init)
+		}
 		moq_msf::Packaging::Cmaf => derive_from_cmaf_moov(track, init),
 		_ => Err(Error::UnsupportedDerivationPackaging {
 			name: track.name.clone(),
@@ -353,10 +446,11 @@ fn derive_from_codec_config(track: &moq_msf::Track, codec: &AudioCodec, init: by
 	}
 }
 
-fn derive_from_cmaf_moov(track: &moq_msf::Track, init: bytes::Bytes) -> Result<DerivedAudio> {
+fn cmaf_moov(track: &moq_msf::Track, init: &[u8]) -> Result<mp4_atom::Moov> {
+	crate::container::fmp4::metadata::check(init).map_err(|_| Error::MalformedInitSegment(track.name.clone()))?;
 	use mp4_atom::{Any, DecodeMaybe};
 
-	let mut cursor = std::io::Cursor::new(init.as_ref());
+	let mut cursor = std::io::Cursor::new(init);
 	let mut moov: Option<mp4_atom::Moov> = None;
 	while let Some(atom) =
 		mp4_atom::Any::decode_maybe(&mut cursor).map_err(|_| Error::MalformedInitSegment(track.name.clone()))?
@@ -366,7 +460,43 @@ fn derive_from_cmaf_moov(track: &moq_msf::Track, init: bytes::Bytes) -> Result<D
 			break;
 		}
 	}
-	let moov = moov.ok_or_else(|| Error::MissingInitMoov(track.name.clone()))?;
+	Ok(moov.ok_or_else(|| Error::MissingInitMoov(track.name.clone()))?)
+}
+
+fn cmaf_video_description(track: &moq_msf::Track, init: &[u8], codec: &VideoCodec) -> Result<Option<bytes::Bytes>> {
+	use mp4_atom::{Atom, Codec};
+	let moov = cmaf_moov(track, init)?;
+	for sample in moov.trak.iter().flat_map(|trak| &trak.mdia.minf.stbl.stsd.codecs) {
+		let mut description = bytes::BytesMut::new();
+		match (codec, sample) {
+			(
+				VideoCodec::H264(codec),
+				Codec::Avc1(mp4_atom::Avc1 { avcc, .. }) | Codec::Avc3(mp4_atom::Avc3 { avcc, .. }),
+			) if codec.in_band == matches!(sample, Codec::Avc3(_)) => {
+				avcc.encode_body(&mut description).map_err(crate::Error::mp4)?
+			}
+			(
+				VideoCodec::H265(codec),
+				Codec::Hvc1(mp4_atom::Hvc1 { hvcc, .. }) | Codec::Hev1(mp4_atom::Hev1 { hvcc, .. }),
+			) if codec.in_band == matches!(sample, Codec::Hev1(_)) => {
+				hvcc.encode_body(&mut description).map_err(crate::Error::mp4)?
+			}
+			(VideoCodec::AV1(_), Codec::Av01(av01)) => {
+				av01.av1c.encode_body(&mut description).map_err(crate::Error::mp4)?
+			}
+			(VideoCodec::VP9(_), Codec::Vp09(vp09)) => {
+				vp09.vpcc.encode_body(&mut description).map_err(crate::Error::mp4)?
+			}
+			(VideoCodec::VP8, Codec::Vp08(_)) => return Ok(None),
+			_ => continue,
+		}
+		return Ok(Some(description.freeze()));
+	}
+	Err(crate::container::fmp4::Error::MissingCodec.into())
+}
+
+fn derive_from_cmaf_moov(track: &moq_msf::Track, init: bytes::Bytes) -> Result<DerivedAudio> {
+	let moov = cmaf_moov(track, &init)?;
 
 	// Walk every trak looking for an audio sample entry. A single-track audio init is
 	// the only thing we expect here, but rather than enforce that we just take the first
@@ -376,16 +506,32 @@ fn derive_from_cmaf_moov(track: &moq_msf::Track, init: bytes::Bytes) -> Result<D
 		let stbl = &trak.mdia.minf.stbl;
 		for sample in &stbl.stsd.codecs {
 			match sample {
+				// The sample entry's 16-bit fields can't hold 96 kHz and describe an SBR or PS
+				// stream's core, so the codec's own config gives the rate and channels.
 				mp4_atom::Codec::Mp4a(mp4a) => {
+					let malformed = || Error::MalformedAac(track.name.clone());
+					let asc = mp4a
+						.esds
+						.es_desc
+						.dec_config
+						.dec_specific
+						.as_ref()
+						.ok_or_else(malformed)?;
+					let cfg = crate::codec::aac::Config::parse(&mut asc.raw.as_slice()).map_err(|_| malformed())?;
 					return Ok(DerivedAudio {
-						sample_rate: mp4a.audio.sample_rate.integer() as u32,
-						channel_count: mp4a.audio.channel_count as u32,
+						sample_rate: cfg.sample_rate,
+						channel_count: cfg.channel_count,
 					});
 				}
+				// Opus decodes at 48 kHz; the dOps input rate is informational.
 				mp4_atom::Codec::Opus(opus) => {
+					let channel_count = u32::from(opus.dops.output_channel_count);
+					if channel_count == 0 {
+						return Err(Error::MalformedOpus(track.name.clone()).into());
+					}
 					return Ok(DerivedAudio {
-						sample_rate: opus.audio.sample_rate.integer() as u32,
-						channel_count: opus.audio.channel_count as u32,
+						sample_rate: 48_000,
+						channel_count,
 					});
 				}
 				_ => {}
@@ -397,6 +543,116 @@ fn derive_from_cmaf_moov(track: &moq_msf::Track, init: bytes::Bytes) -> Result<D
 
 #[cfg(test)]
 mod test {
+	#[test]
+	fn received_metadata_is_bounded() {
+		let track = moq_msf::Track::new("video", moq_msf::Packaging::Cmaf);
+		let mut bounded = true;
+		for (name, data) in crate::container::fmp4::metadata::tests::attacks(b"moov") {
+			bounded &=
+				crate::container::fmp4::metadata::tests::measure(name, || super::cmaf_moov(&track, &data).is_err());
+		}
+		assert!(bounded);
+	}
+
+	/// A later track with a name replaces the earlier one, even under another role, so the
+	/// name never lands as both a video and an audio rendition.
+	#[test]
+	fn a_repeated_track_name_keeps_the_last() {
+		let track = |role, codec: &str| {
+			let mut track = moq_msf::Track::new("main", moq_msf::Packaging::Loc);
+			track.role = Some(role);
+			track.codec = Some(codec.into());
+			track.samplerate = Some(48_000);
+			track.channel_config = Some("2".into());
+			track
+		};
+		let msf = moq_msf::Catalog::<()>::new(vec![
+			track(moq_msf::Role::Video, "vp8"),
+			track(moq_msf::Role::Video, "vp09.00.10.08"),
+			track(moq_msf::Role::Audio, "opus"),
+		]);
+		let catalog = from_msf(&msf, &moq_net::Path::empty()).unwrap();
+		catalog.check_renditions().unwrap();
+		assert!(catalog.video.renditions.is_empty());
+		assert_eq!(catalog.audio.renditions["main"].codec.to_string(), "opus");
+
+		let msf = moq_msf::Catalog::<()>::new(vec![
+			track(moq_msf::Role::Video, "vp8"),
+			track(moq_msf::Role::Video, "vp09.00.10.08"),
+		]);
+		let catalog = from_msf(&msf, &moq_net::Path::empty()).unwrap();
+		assert_eq!(catalog.video.renditions["main"].codec.to_string(), "vp09.00.10.08");
+	}
+
+	#[test]
+	fn namespace_must_be_expressible_as_a_relative_broadcast() {
+		let base = moq_net::Path::from_static("room/catalog");
+		for (namespace, expected) in [("room/catalog", None), ("", Some(".."))] {
+			let mut track = moq_msf::Track::new("video", moq_msf::Packaging::Loc);
+			track.namespace = Some(namespace.into());
+			track.role = Some(moq_msf::Role::Video);
+			track.codec = Some("vp8".into());
+			let catalog = from_msf(&moq_msf::Catalog::<()>::new(vec![track]), &base).unwrap();
+			assert_eq!(
+				catalog.video.renditions["video"]
+					.broadcast
+					.as_ref()
+					.map(|rel| rel.as_str()),
+				expected
+			);
+		}
+		// A namespace aligned with the catalog's tail is the catalog seen from another root.
+		for namespace in ["catalog", "x/room/catalog"] {
+			let mut track = moq_msf::Track::new("video", moq_msf::Packaging::Loc);
+			track.namespace = Some(namespace.into());
+			track.role = Some(moq_msf::Role::Video);
+			track.codec = Some("vp8".into());
+			let catalog = from_msf(&moq_msf::Catalog::<()>::new(vec![track]), &base).unwrap();
+			assert!(catalog.video.renditions["video"].broadcast.is_none(), "{namespace}");
+		}
+		for namespace in ["room/..", "room//left", "/room/left", "room/left/"] {
+			let mut track = moq_msf::Track::new("video", moq_msf::Packaging::Loc);
+			track.namespace = Some(namespace.into());
+			assert!(matches!(
+				from_msf(&moq_msf::Catalog::<()>::new(vec![track]), &base),
+				Err(crate::Error::Msf(Error::UnresolvableNamespace { .. }))
+			));
+		}
+	}
+
+	/// Example 1 from draft-ietf-moq-msf-00 repeats the publisher's full namespace on every
+	/// track. A subscriber under a different root still reads both tracks from the catalog's
+	/// own broadcast instead of a path it cannot see. The example's truncated AV1 codec string
+	/// omits fields the AV1 codecs parameter requires all or none of, so it is shortened here.
+	#[test]
+	fn draft_namespace_is_the_catalog_from_any_root() {
+		let msf = moq_msf::Catalog::<()>::from_str(
+			r#"{
+			"version": 1,
+			"generatedAt": 1746104606044,
+			"tracks": [
+				{"name": "1080p-video", "namespace": "conference.example.com/conference123/alice", "packaging": "loc",
+				 "isLive": true, "targetLatency": 2000, "role": "video", "renderGroup": 1,
+				 "codec": "av01.0.08M.10", "width": 1920, "height": 1080, "framerate": 30, "bitrate": 1500000},
+				{"name": "audio", "namespace": "conference.example.com/conference123/alice", "packaging": "loc",
+				 "isLive": true, "targetLatency": 2000, "role": "audio",
+				 "codec": "opus", "samplerate": 48000, "channelConfig": "2", "bitrate": 32000}
+			]
+		}"#,
+		)
+		.unwrap();
+		for base in [
+			"conference.example.com/conference123/alice",
+			"anon/conference.example.com/conference123/alice",
+			"conference123/alice",
+			"alice",
+		] {
+			let catalog = from_msf(&msf, &moq_net::Path::new(base).unwrap()).unwrap();
+			assert!(catalog.video.renditions["1080p-video"].broadcast.is_none(), "{base}");
+			assert!(catalog.audio.renditions["audio"].broadcast.is_none(), "{base}");
+		}
+	}
+
 	use super::*;
 
 	fn video_track(name: &str, packaging: moq_msf::Packaging, init_data: Option<&str>) -> moq_msf::Track {
@@ -408,10 +664,40 @@ mod test {
 		track.height = Some(1080);
 		track.framerate = Some(30.0);
 		track.bitrate = Some(5_000_000);
-		track.stalled = Some(true);
-		track.init_data = init_data.map(str::to_string);
+		track.init_data = init_data.map(Into::into);
 		track.render_group = Some(1);
 		track
+	}
+
+	#[test]
+	fn shared_init_ref_decodes_once_for_renditions() {
+		let data = base64::engine::general_purpose::STANDARD.encode(vec![0xAB; 64 * 1024]);
+		let tracks = (0..16)
+			.map(|n| {
+				serde_json::json!({
+					"name": format!("video{n}"), "packaging": "legacy",
+					"isLive": true, "role": "video", "codec": "avc1.640028",
+					"initRef": "shared"
+				})
+			})
+			.collect::<Vec<_>>();
+		let json = serde_json::json!({
+			"version": "draft-01",
+			"initDataList": [{ "id": "shared", "type": "inline", "data": data }],
+			"tracks": tracks
+		})
+		.to_string();
+		let msf = moq_msf::Catalog::<()>::from_str(&json).unwrap();
+		let catalog = from_msf(&msf, &moq_net::Path::empty()).unwrap();
+		let first = catalog.video.renditions["video0"].description.as_ref().unwrap();
+		for n in 1..16 {
+			let description = catalog.video.renditions[&format!("video{n}")]
+				.description
+				.as_ref()
+				.unwrap();
+			assert_eq!(first.as_ptr(), description.as_ptr());
+			assert_eq!(description.len(), 64 * 1024);
+		}
 	}
 
 	fn audio_track(name: &str, packaging: moq_msf::Packaging) -> moq_msf::Track {
@@ -427,15 +713,53 @@ mod test {
 	}
 
 	#[test]
+	fn unsupported_text_packaging_is_refused_instead_of_lost() {
+		for packaging in [
+			moq_msf::Packaging::MediaTimeline,
+			moq_msf::Packaging::EventTimeline,
+			moq_msf::Packaging::Unknown("future".into()),
+		] {
+			for role in [
+				moq_msf::Role::Caption,
+				moq_msf::Role::Subtitle,
+				moq_msf::Role::Unknown("commentary".into()),
+			] {
+				let mut track = moq_msf::Track::new("text", packaging.clone());
+				track.role = Some(role);
+				track.codec = Some("vtt".into());
+				let error = from_msf(&moq_msf::Catalog::<()>::new(vec![track]), &moq_net::Path::empty()).unwrap_err();
+				assert!(matches!(error, crate::Error::Msf(Error::UnsupportedPackaging { .. })));
+			}
+		}
+	}
+
+	#[test]
+	fn a_text_codec_is_required_and_unknown_formats_are_preserved() {
+		let mut track = moq_msf::Track::new("text", moq_msf::Packaging::Loc);
+		track.role = Some(moq_msf::Role::Caption);
+		assert!(
+			from_msf(&moq_msf::Catalog::new(vec![track.clone()]), &moq_net::Path::empty())
+				.unwrap_err()
+				.to_string()
+				.contains("missing codec")
+		);
+		track.codec = Some("future-text".into());
+		let catalog = from_msf(&moq_msf::Catalog::new(vec![track]), &moq_net::Path::empty()).unwrap();
+		assert_eq!(
+			catalog.text.renditions["text"].format,
+			TextFormat::Unknown("future-text".into())
+		);
+	}
+
+	#[test]
 	fn cmaf_video_yields_cmaf_container() {
-		// "AAAYZ2Z0eXA=" decodes to a tiny ftyp-shaped stub; we just verify the bytes
-		// round-trip through base64 into Container::Cmaf.init.
-		let init_b64 = "AAAYZ2Z0eXA=";
-		let expected_init = base64::engine::general_purpose::STANDARD.decode(init_b64).unwrap();
+		// The complete init segment survives the MSF base64 conversion.
+		let init_b64 = video_init("avc1.42001f", &[1, 0x42, 0, 0x1f, 0xff, 0xe0, 0]);
+		let expected_init = base64::engine::general_purpose::STANDARD.decode(&init_b64).unwrap();
 
-		let msf = moq_msf::Catalog::new(vec![video_track("video0", moq_msf::Packaging::Cmaf, Some(init_b64))]);
+		let msf = moq_msf::Catalog::new(vec![video_track("video0", moq_msf::Packaging::Cmaf, Some(&init_b64))]);
 
-		let catalog = from_msf::<()>(&msf).expect("CMAF video should convert");
+		let catalog = from_msf::<()>(&msf, &moq_net::Path::empty()).expect("CMAF video should convert");
 		let video = catalog.video.renditions.get("video0").expect("video0 rendition");
 
 		match &video.container {
@@ -446,7 +770,6 @@ mod test {
 		assert_eq!(video.coded_height, Some(1080));
 		assert_eq!(video.framerate, Some(30.0));
 		assert_eq!(video.bitrate, Some(5_000_000));
-		assert_eq!(video.stalled, Some(true));
 	}
 
 	#[test]
@@ -458,7 +781,8 @@ mod test {
 		let mut audio = audio_track("audio0", moq_msf::Packaging::Loc);
 		audio.delay = Some(std::time::Duration::from_millis(80));
 
-		let catalog = from_msf::<()>(&moq_msf::Catalog::new(vec![video, audio])).expect("delay should convert");
+		let catalog = from_msf::<()>(&moq_msf::Catalog::new(vec![video, audio]), &moq_net::Path::empty())
+			.expect("delay should convert");
 		assert_eq!(
 			catalog.video.renditions["video0"].delay,
 			Some(std::time::Duration::from_millis(200))
@@ -474,10 +798,26 @@ mod test {
 	}
 
 	#[test]
+	fn opus_msf_warmup_is_derived_without_changing_other_codecs() {
+		for packaging in [moq_msf::Packaging::Legacy, moq_msf::Packaging::Loc] {
+			for (codec, warmup) in [("opus", Some(80)), ("mp4a.40.2", None)] {
+				let mut track = audio_track("audio0", packaging.clone());
+				track.codec = Some(codec.into());
+				let catalog = from_msf::<()>(&moq_msf::Catalog::new(vec![track]), &moq_net::Path::empty()).unwrap();
+				assert_eq!(
+					catalog.audio.renditions["audio0"].warmup,
+					warmup.map(std::time::Duration::from_millis),
+					"{codec} {packaging:?}"
+				);
+			}
+		}
+	}
+
+	#[test]
 	fn loc_audio_yields_loc_container() {
 		let msf = moq_msf::Catalog::new(vec![audio_track("audio0", moq_msf::Packaging::Loc)]);
 
-		let catalog = from_msf::<()>(&msf).expect("LOC audio should convert");
+		let catalog = from_msf::<()>(&msf, &moq_net::Path::empty()).expect("LOC audio should convert");
 		let audio = catalog.audio.renditions.get("audio0").expect("audio0 rendition");
 
 		assert_eq!(audio.container, Container::Loc);
@@ -499,11 +839,11 @@ mod test {
 		video.codec = Some("avc1.42c01e".to_string());
 
 		let mut audio = audio_track("audio0", moq_msf::Packaging::Loc);
-		audio.init_data = Some(init_b64);
+		audio.init_data = Some(init_b64.into());
 
 		let msf = moq_msf::Catalog::new(vec![video, audio]);
 
-		let catalog = from_msf::<()>(&msf).expect("legacy tracks should convert");
+		let catalog = from_msf::<()>(&msf, &moq_net::Path::empty()).expect("legacy tracks should convert");
 		let v = catalog.video.renditions.get("video0").expect("video0 rendition");
 		let a = catalog.audio.renditions.get("audio0").expect("audio0 rendition");
 
@@ -511,14 +851,79 @@ mod test {
 		assert_eq!(a.description.as_deref(), Some(description_bytes));
 	}
 
+	fn video_init(codec: &str, description: &[u8]) -> String {
+		use mp4_atom::Encode;
+		let mut config = VideoConfig::new(VideoCodec::from_str(codec).unwrap());
+		config.coded_width = Some(1920);
+		config.coded_height = Some(1080);
+		let trak = crate::container::fmp4::synthesize_video_trak(1, 90_000, &config, Some(description)).unwrap();
+		let moov = mp4_atom::Moov {
+			trak: vec![trak],
+			..Default::default()
+		};
+		let mut init = Vec::new();
+		mp4_atom::Ftyp {
+			major_brand: b"iso6".into(),
+			minor_version: 0,
+			compatible_brands: vec![],
+		}
+		.encode(&mut init)
+		.unwrap();
+		moov.encode(&mut init).unwrap();
+		base64::engine::general_purpose::STANDARD.encode(init)
+	}
+
 	#[test]
-	fn cmaf_description_stays_none() {
-		// CMAF tracks carry their bytes inside Container::Cmaf::init; description
-		// must stay None so downstream code reads the bytes from one place only.
-		let init_b64 = "AAAYZ2Z0eXA=";
-		let msf = moq_msf::Catalog::new(vec![video_track("video0", moq_msf::Packaging::Cmaf, Some(init_b64))]);
-		let catalog = from_msf::<()>(&msf).unwrap();
-		assert!(catalog.video.renditions["video0"].description.is_none());
+	fn cmaf_video_description_comes_from_sample_entry() {
+		use mp4_atom::Atom;
+		let mut hvcc = mp4_atom::Hvcc::new();
+		hvcc.length_size_minus_one = 3;
+		let mut hevc_description = Vec::new();
+		hvcc.encode_body(&mut hevc_description).unwrap();
+		for (codec, opposite, description) in [
+			("avc1.42001f", "avc3.42001f", &[1, 0x42, 0, 0x1f, 0xff, 0xe0, 0][..]),
+			("avc3.42001f", "avc1.42001f", &[1, 0x42, 0, 0x1f, 0xff, 0xe0, 0][..]),
+			("hvc1.1.0.L93.00", "hev1.1.0.L93.00", hevc_description.as_slice()),
+			("hev1.1.0.L93.00", "hvc1.1.0.L93.00", hevc_description.as_slice()),
+		] {
+			let init = video_init(codec, description);
+			let mut track = video_track("video0", moq_msf::Packaging::Cmaf, Some(&init));
+			track.codec = Some(codec.to_string());
+			let catalog = from_msf::<()>(&moq_msf::Catalog::new(vec![track.clone()]), &moq_net::Path::empty()).unwrap();
+			assert_eq!(
+				catalog.video.renditions["video0"].description.as_deref(),
+				Some(description)
+			);
+			track.codec = Some(opposite.to_string());
+			assert!(
+				matches!(
+					from_msf::<()>(&moq_msf::Catalog::new(vec![track]), &moq_net::Path::empty()),
+					Err(crate::Error::Cmaf(crate::container::fmp4::Error::MissingCodec))
+				),
+				"{codec} init must not match {opposite}"
+			);
+		}
+	}
+
+	#[test]
+	fn cmaf_video_refuses_missing_or_wrong_sample_entry() {
+		let init = video_init("avc3.42001f", &[1, 0x42, 0, 0x1f, 0xff, 0xe0, 0]);
+		let mut track = video_track("video", moq_msf::Packaging::Cmaf, Some(&init));
+		track.codec = Some("hev1.1.0.L93.00".to_string());
+		let err = from_msf::<()>(&moq_msf::Catalog::new(vec![track]), &moq_net::Path::empty()).unwrap_err();
+		assert!(matches!(
+			err,
+			crate::Error::Cmaf(crate::container::fmp4::Error::MissingCodec)
+		));
+
+		let stub = base64::engine::general_purpose::STANDARD.encode(b"not an init segment");
+		let track = video_track("video", moq_msf::Packaging::Cmaf, Some(&stub));
+		assert!(matches!(
+			from_msf::<()>(&moq_msf::Catalog::new(vec![track]), &moq_net::Path::empty()),
+			Err(crate::Error::Msf(
+				Error::MalformedInitSegment(_) | Error::MissingInitMoov(_)
+			))
+		));
 	}
 
 	#[test]
@@ -543,11 +948,11 @@ mod test {
 		audio.codec = Some("flac".to_string());
 		audio.samplerate = None;
 		audio.channel_config = None;
-		audio.init_data = Some(init_b64);
+		audio.init_data = Some(init_b64.into());
 
 		let msf = moq_msf::Catalog::new(vec![audio]);
 
-		let catalog = from_msf::<()>(&msf).expect("flac track should convert");
+		let catalog = from_msf::<()>(&msf, &moq_net::Path::empty()).expect("flac track should convert");
 		let a = catalog.audio.renditions.get("audio0").expect("audio0 rendition");
 		assert_eq!(a.codec, AudioCodec::Flac);
 		assert_eq!(a.sample_rate, 96_000);
@@ -555,11 +960,34 @@ mod test {
 	}
 
 	#[test]
+	fn raw_and_cts_aac_params_derived_from_audio_specific_config() {
+		// AAC-LC, 44.1 kHz, stereo. raw and cts carry the bare codec config like LOC and Legacy.
+		let init_b64 = base64::engine::general_purpose::STANDARD.encode([0x12, 0x10]);
+		for (packaging, container) in [
+			(moq_msf::Packaging::Raw, Container::Raw),
+			(moq_msf::Packaging::Cts, Container::Cts),
+		] {
+			let kind = packaging.to_string();
+			let mut audio = audio_track("audio0", packaging);
+			audio.codec = Some("mp4a.40.2".to_string());
+			audio.samplerate = None;
+			audio.channel_config = None;
+			audio.init_data = Some(init_b64.clone().into());
+
+			let catalog = from_msf::<()>(&moq_msf::Catalog::new(vec![audio]), &moq_net::Path::empty())
+				.unwrap_or_else(|err| panic!("{kind} AAC should convert: {err}"));
+			let a = &catalog.audio.renditions["audio0"];
+			assert_eq!(a.container, container);
+			assert_eq!((a.sample_rate, a.channel_count), (44_100, 2), "{kind}");
+		}
+	}
+
+	#[test]
 	fn legacy_malformed_init_data_is_error() {
 		let mut track = video_track("video0", moq_msf::Packaging::Legacy, Some("!!!not-base64!!!"));
 		track.codec = Some("avc1.42c01e".to_string());
 		let msf = moq_msf::Catalog::new(vec![track]);
-		let err = from_msf::<()>(&msf).expect_err("malformed base64 should error");
+		let err = from_msf::<()>(&msf, &moq_net::Path::empty()).expect_err("malformed base64 should error");
 		assert!(
 			err.to_string().contains("malformed init_data"),
 			"unexpected error: {}",
@@ -573,7 +1001,7 @@ mod test {
 		track.codec = Some("weirdcodec".to_string());
 		let msf = moq_msf::Catalog::new(vec![track]);
 
-		let catalog = from_msf::<()>(&msf).expect("unknown codec is not an error");
+		let catalog = from_msf::<()>(&msf, &moq_net::Path::empty()).expect("unknown codec is not an error");
 		let video = catalog.video.renditions.get("video0").expect("video0 rendition");
 		assert_eq!(video.codec, VideoCodec::Unknown("weirdcodec".to_string()));
 	}
@@ -582,7 +1010,7 @@ mod test {
 	fn cmaf_without_init_data_is_error() {
 		let msf = moq_msf::Catalog::new(vec![video_track("video0", moq_msf::Packaging::Cmaf, None)]);
 
-		let err = from_msf::<()>(&msf).expect_err("CMAF without init_data must error");
+		let err = from_msf::<()>(&msf, &moq_net::Path::empty()).expect_err("CMAF without init_data must error");
 		let msg = format!("{err:#}");
 		assert!(msg.contains("init_data"), "expected init_data in error, got: {msg}");
 	}
@@ -591,7 +1019,7 @@ mod test {
 	fn empty_catalog_is_empty_hang_catalog() {
 		let msf = moq_msf::Catalog::new(vec![]);
 
-		let catalog = from_msf::<()>(&msf).expect("empty catalog should convert");
+		let catalog = from_msf::<()>(&msf, &moq_net::Path::empty()).expect("empty catalog should convert");
 		assert!(catalog.video.renditions.is_empty());
 		assert!(catalog.audio.renditions.is_empty());
 	}
@@ -602,7 +1030,8 @@ mod test {
 		track.role = None;
 		let msf = moq_msf::Catalog::new(vec![track]);
 
-		let catalog = from_msf::<()>(&msf).expect("no-role track should be skipped, not error");
+		let catalog =
+			from_msf::<()>(&msf, &moq_net::Path::empty()).expect("no-role track should be skipped, not error");
 		assert!(catalog.video.renditions.is_empty());
 		assert!(catalog.audio.renditions.is_empty());
 	}
@@ -610,10 +1039,11 @@ mod test {
 	#[test]
 	fn unsupported_role_is_skipped() {
 		let mut track = audio_track("caption0", moq_msf::Packaging::Legacy);
-		track.role = Some(moq_msf::Role::Caption);
+		track.role = Some(moq_msf::Role::AudioDescription);
 		let msf = moq_msf::Catalog::new(vec![track]);
 
-		let catalog = from_msf::<()>(&msf).expect("unsupported role should be skipped, not error");
+		let catalog =
+			from_msf::<()>(&msf, &moq_net::Path::empty()).expect("unsupported role should be skipped, not error");
 		assert!(catalog.audio.renditions.is_empty());
 		assert!(catalog.video.renditions.is_empty());
 	}
@@ -628,7 +1058,8 @@ mod test {
 		track.init_data = None;
 		let msf = moq_msf::Catalog::new(vec![track]);
 
-		let err = from_msf::<()>(&msf).expect_err("missing fields with no init_data should error");
+		let err =
+			from_msf::<()>(&msf, &moq_net::Path::empty()).expect_err("missing fields with no init_data should error");
 		assert!(err.to_string().contains("no init_data"), "unexpected error: {}", err);
 	}
 
@@ -650,10 +1081,10 @@ mod test {
 		track.codec = Some("opus".to_string());
 		track.samplerate = None;
 		track.channel_config = None;
-		track.init_data = Some(init_b64);
+		track.init_data = Some(init_b64.into());
 		let msf = moq_msf::Catalog::new(vec![track]);
 
-		let catalog = from_msf::<()>(&msf).expect("Opus OpusHead should parse");
+		let catalog = from_msf::<()>(&msf, &moq_net::Path::empty()).expect("Opus OpusHead should parse");
 		let audio = catalog.audio.renditions.get("audio0").expect("audio0 rendition");
 		assert_eq!(audio.sample_rate, 48_000, "OpusHead rate is informational");
 		assert_eq!(audio.channel_count, 6);
@@ -669,10 +1100,10 @@ mod test {
 		track.codec = Some("opus".to_string());
 		track.samplerate = None;
 		track.channel_config = None;
-		track.init_data = Some(init_b64);
+		track.init_data = Some(init_b64.into());
 		let msf = moq_msf::Catalog::new(vec![track]);
 
-		let err = from_msf::<()>(&msf).expect_err("trailing bytes should error");
+		let err = from_msf::<()>(&msf, &moq_net::Path::empty()).expect_err("trailing bytes should error");
 		assert!(err.to_string().contains("trailing bytes"), "unexpected error: {err}");
 	}
 
@@ -691,13 +1122,79 @@ mod test {
 		track.codec = Some("mp4a.40.2".to_string());
 		track.samplerate = None;
 		track.channel_config = None;
-		track.init_data = Some(init_b64);
+		track.init_data = Some(init_b64.into());
 		let msf = moq_msf::Catalog::new(vec![track]);
 
-		let catalog = from_msf::<()>(&msf).expect("AAC AudioSpecificConfig should parse");
+		let catalog = from_msf::<()>(&msf, &moq_net::Path::empty()).expect("AAC AudioSpecificConfig should parse");
 		let audio = catalog.audio.renditions.get("audio0").expect("audio0 rendition");
 		assert_eq!(audio.sample_rate, 48_000);
 		assert_eq!(audio.channel_count, 2);
+	}
+
+	#[test]
+	fn aac_derivation_names_the_he_aac_v2_output() {
+		// fdkaacenc HE-AACv2 at 48 kHz stereo: PS over a 24 kHz mono LC core.
+		let asc = [0xEBu8, 0x09, 0x88, 0x00];
+		let mut track = audio_track("audio0", moq_msf::Packaging::Legacy);
+		track.codec = Some("mp4a.40.29".to_string());
+		track.samplerate = None;
+		track.channel_config = None;
+		track.init_data = Some(base64::engine::general_purpose::STANDARD.encode(asc).into());
+		let msf = moq_msf::Catalog::new(vec![track]);
+
+		let catalog = from_msf::<()>(&msf, &moq_net::Path::empty()).expect("AAC AudioSpecificConfig should parse");
+		let audio = catalog.audio.renditions.get("audio0").expect("audio0 rendition");
+		assert_eq!(audio.sample_rate, 48_000);
+		assert_eq!(audio.channel_count, 2);
+	}
+
+	/// A CMAF init's rate and channels come from its codec config, not the sample entry, which
+	/// can't hold 96 kHz and describes an HE-AACv2 stream's mono core.
+	#[test]
+	fn cmaf_audio_derivation_reads_the_codec_config() {
+		let aac = |profile, rate, channels| {
+			let mut config =
+				hang::catalog::AudioConfig::new(AudioCodec::AAC(hang::catalog::AAC { profile }), rate, channels);
+			config.description = Some(
+				crate::codec::aac::Config::new(profile, rate, channels)
+					.encode()
+					.unwrap(),
+			);
+			(format!("mp4a.40.{profile}"), config)
+		};
+		let opus = (
+			"opus".to_string(),
+			hang::catalog::AudioConfig::new(AudioCodec::Opus, 48_000, 2),
+		);
+		for (codec, config) in [aac(2, 96_000, 2), aac(29, 48_000, 2), opus] {
+			let mut trak = crate::container::fmp4::synthesize_audio_trak(1, 48_000, &config).unwrap();
+			match &mut trak.mdia.minf.stbl.stsd.codecs[0] {
+				mp4_atom::Codec::Mp4a(mp4a) => mp4a.audio.channel_count = 1,
+				mp4_atom::Codec::Opus(opus) => opus.audio.sample_rate = mp4_atom::FixedPoint::from(44_100u16),
+				other => panic!("unexpected {other:?}"),
+			}
+			let trex = mp4_atom::Trex {
+				track_id: 1,
+				default_sample_description_index: 1,
+				..Default::default()
+			};
+			let init = crate::container::fmp4::encode_init(None, vec![trak], vec![trex]).unwrap();
+
+			let mut track = audio_track("audio0", moq_msf::Packaging::Cmaf);
+			track.codec = Some(codec.clone());
+			track.samplerate = None;
+			track.channel_config = None;
+			track.init_data = Some(base64::engine::general_purpose::STANDARD.encode(&init).into());
+			let msf = moq_msf::Catalog::new(vec![track]);
+
+			let catalog = from_msf::<()>(&msf, &moq_net::Path::empty()).expect("CMAF audio should convert");
+			let audio = catalog.audio.renditions.get("audio0").expect("audio0 rendition");
+			assert_eq!(
+				(audio.sample_rate, audio.channel_count),
+				(config.sample_rate, 2),
+				"{codec}"
+			);
+		}
 	}
 
 	#[test]
@@ -716,10 +1213,10 @@ mod test {
 		track.codec = Some("opus".to_string());
 		track.samplerate = Some(24_000); // explicit, must be preserved
 		track.channel_config = None; // missing, derive from init_data
-		track.init_data = Some(init_b64);
+		track.init_data = Some(init_b64.into());
 		let msf = moq_msf::Catalog::new(vec![track]);
 
-		let catalog = from_msf::<()>(&msf).expect("partial derivation should succeed");
+		let catalog = from_msf::<()>(&msf, &moq_net::Path::empty()).expect("partial derivation should succeed");
 		let audio = catalog.audio.renditions.get("audio0").expect("audio0 rendition");
 		assert_eq!(audio.sample_rate, 24_000);
 		assert_eq!(audio.channel_count, 2);
@@ -732,7 +1229,8 @@ mod test {
 		let good = video_track("video0", moq_msf::Packaging::Legacy, None);
 		let msf = moq_msf::Catalog::new(vec![bad, good]);
 
-		let catalog = from_msf::<()>(&msf).expect("unsupported packaging should be skipped, not error");
+		let catalog =
+			from_msf::<()>(&msf, &moq_net::Path::empty()).expect("unsupported packaging should be skipped, not error");
 		assert!(
 			!catalog.video.renditions.contains_key("timeline0"),
 			"timeline track must be skipped"
@@ -751,7 +1249,8 @@ mod test {
 		let good = audio_track("audio0", moq_msf::Packaging::Loc);
 		let msf = moq_msf::Catalog::new(vec![bad, good]);
 
-		let catalog = from_msf::<()>(&msf).expect("unsupported packaging should be skipped, not error");
+		let catalog =
+			from_msf::<()>(&msf, &moq_net::Path::empty()).expect("unsupported packaging should be skipped, not error");
 		assert!(!catalog.audio.renditions.contains_key("event0"));
 		assert!(catalog.audio.renditions.contains_key("audio0"));
 	}
@@ -761,7 +1260,8 @@ mod test {
 		let track = video_track("video0", moq_msf::Packaging::Unknown("custom".to_string()), None);
 		let msf = moq_msf::Catalog::new(vec![track]);
 
-		let catalog = from_msf::<()>(&msf).expect("unknown packaging should be skipped, not error");
+		let catalog =
+			from_msf::<()>(&msf, &moq_net::Path::empty()).expect("unknown packaging should be skipped, not error");
 		assert!(catalog.video.renditions.is_empty());
 	}
 
@@ -771,7 +1271,7 @@ mod test {
 		track.codec = None;
 		let msf = moq_msf::Catalog::new(vec![track]);
 
-		let err = from_msf::<()>(&msf).expect_err("missing video codec must error");
+		let err = from_msf::<()>(&msf, &moq_net::Path::empty()).expect_err("missing video codec must error");
 		let msg = format!("{err:#}");
 		assert!(
 			msg.contains("missing codec"),
@@ -785,7 +1285,7 @@ mod test {
 		track.codec = None;
 		let msf = moq_msf::Catalog::new(vec![track]);
 
-		let err = from_msf::<()>(&msf).expect_err("missing audio codec must error");
+		let err = from_msf::<()>(&msf, &moq_net::Path::empty()).expect_err("missing audio codec must error");
 		let msg = format!("{err:#}");
 		assert!(
 			msg.contains("missing codec"),
@@ -800,7 +1300,7 @@ mod test {
 		track.codec = Some("avc1.0".to_string());
 		let msf = moq_msf::Catalog::new(vec![track]);
 
-		let err = from_msf::<()>(&msf).expect_err("malformed avc1 codec must error");
+		let err = from_msf::<()>(&msf, &moq_net::Path::empty()).expect_err("malformed avc1 codec must error");
 		let msg = format!("{err:#}");
 		assert!(msg.contains("avc1.0"), "expected codec string in error, got: {msg}");
 	}

@@ -19,14 +19,15 @@ use std::time::Duration;
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
+use objc2_core_foundation::CFRetained;
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol};
+use objc2_foundation::{NSArray, NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSString};
 use objc2_screen_capture_kit::{
-	SCContentFilter, SCDisplay, SCRunningApplication, SCShareableContent, SCStream, SCStreamConfiguration,
-	SCStreamDelegate, SCStreamOutput, SCStreamOutputType, SCWindow,
+	SCContentFilter, SCDisplay, SCFrameStatus, SCRunningApplication, SCShareableContent, SCStream,
+	SCStreamConfiguration, SCStreamDelegate, SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 
 use super::surface::surface_frame;
@@ -130,7 +131,7 @@ async fn ensure_screen_access() -> Result<(), Error> {
 
 	let granted = tokio::task::spawn_blocking(|| objc2_core_graphics::CGRequestScreenCaptureAccess())
 		.await
-		.map_err(|error| Error::Codec(anyhow::anyhow!("screen permission request failed: {error}")))?;
+		.map_err(|error| Error::codec(anyhow::anyhow!("screen permission request failed: {error}")))?;
 	if granted {
 		Ok(())
 	} else {
@@ -158,10 +159,12 @@ async fn open(config: &Config, filter: &SCContentFilter, size: (u32, u32)) -> Re
 		configuration.setHeight(height as usize);
 		configuration.setPixelFormat(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
 		configuration.setMinimumFrameInterval(CMTime::new(1, fps));
-		configuration.setShowsCursor(config.cursor);
+		configuration.setShowsCursor(config.cursor.drawn());
 	}
 
-	let chan = FrameChannel::new();
+	// A still screen delivers only image-less buffers, which carry nothing to
+	// encode, so the channel repeats the last picture instead.
+	let chan = FrameChannel::repeating(Duration::from_micros(1_000_000 / fps as u64));
 	let delegate = Delegate::new(chan.clone());
 	let dispatch = DispatchQueue::new("dev.moq.video.screen", None);
 
@@ -176,7 +179,7 @@ async fn open(config: &Config, filter: &SCContentFilter, size: (u32, u32)) -> Re
 		let proto = ProtocolObject::from_ref(&*delegate);
 		stream
 			.addStreamOutput_type_sampleHandlerQueue_error(proto, SCStreamOutputType::Screen, Some(&dispatch))
-			.map_err(|e| Error::Codec(anyhow::anyhow!("add screen output: {e:?}")))?;
+			.map_err(|e| Error::codec(anyhow::anyhow!("add screen output: {e:?}")))?;
 	}
 
 	start_capture(&stream).await?;
@@ -191,11 +194,11 @@ async fn open(config: &Config, filter: &SCContentFilter, size: (u32, u32)) -> Re
 	};
 
 	let label = config.source.label();
-	let first = match tokio::time::timeout(FIRST_FRAME_TIMEOUT, chan.recv()).await {
+	let first = match kio::clock::timeout(FIRST_FRAME_TIMEOUT, chan.recv()).await {
 		Ok(Ok(Some(frame))) => frame,
 		Ok(Err(error)) => return Err(error),
 		Ok(Ok(None)) | Err(_) => {
-			return Err(Error::Codec(anyhow::anyhow!(
+			return Err(Error::codec(anyhow::anyhow!(
 				"no frames from {label} within {FIRST_FRAME_TIMEOUT:?} (screen recording permission?)"
 			)));
 		}
@@ -295,7 +298,7 @@ fn find_display(content: &SCShareableContent, device: Option<&str>) -> Result<Re
 			.strip_prefix("display:")
 			.unwrap_or(spec)
 			.parse::<usize>()
-			.map_err(|_| Error::Codec(anyhow::anyhow!("invalid display selector {spec:?}")))?,
+			.map_err(|_| Error::codec(anyhow::anyhow!("invalid display selector {spec:?}")))?,
 	};
 	if index >= displays.count() {
 		return Err(Error::SourceUnavailable(format!("no display at index {index}")));
@@ -307,7 +310,7 @@ fn find_display(content: &SCShareableContent, device: Option<&str>) -> Result<Re
 fn find_window(content: &SCShareableContent, id: &str) -> Result<Retained<SCWindow>, Error> {
 	let wanted: u32 = id
 		.parse()
-		.map_err(|_| Error::Codec(anyhow::anyhow!("invalid window id {id:?}")))?;
+		.map_err(|_| Error::codec(anyhow::anyhow!("invalid window id {id:?}")))?;
 
 	let windows = unsafe { content.windows() };
 	(0..windows.count())
@@ -376,11 +379,11 @@ async fn shareable_content() -> Result<Retained<SCShareableContent>, Error> {
 	});
 	unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&handler) };
 
-	match tokio::time::timeout(ASYNC_TIMEOUT, rx).await {
+	match kio::clock::timeout(ASYNC_TIMEOUT, rx).await {
 		Ok(Ok(Ok(content))) => Ok(content.0),
-		Ok(Ok(Err(msg))) => Err(Error::Codec(anyhow::anyhow!("shareable content: {msg}"))),
-		Ok(Err(_)) => Err(Error::Codec(anyhow::anyhow!("shareable content handler dropped"))),
-		Err(_) => Err(Error::Codec(anyhow::anyhow!(
+		Ok(Ok(Err(msg))) => Err(Error::codec(anyhow::anyhow!("shareable content: {msg}"))),
+		Ok(Err(_)) => Err(Error::codec(anyhow::anyhow!("shareable content handler dropped"))),
+		Err(_) => Err(Error::codec(anyhow::anyhow!(
 			"timed out listing shareable content (screen recording permission?)"
 		))),
 	}
@@ -398,11 +401,11 @@ async fn start_capture(stream: &SCStream) -> Result<(), Error> {
 	});
 	unsafe { stream.startCaptureWithCompletionHandler(Some(&handler)) };
 
-	match tokio::time::timeout(ASYNC_TIMEOUT, rx).await {
+	match kio::clock::timeout(ASYNC_TIMEOUT, rx).await {
 		Ok(Ok(None)) => Ok(()),
-		Ok(Ok(Some(msg))) => Err(Error::Codec(anyhow::anyhow!("start capture: {msg}"))),
-		Ok(Err(_)) => Err(Error::Codec(anyhow::anyhow!("start-capture handler dropped"))),
-		Err(_) => Err(Error::Codec(anyhow::anyhow!("timed out starting screen capture"))),
+		Ok(Ok(Some(msg))) => Err(Error::codec(anyhow::anyhow!("start capture: {msg}"))),
+		Ok(Err(_)) => Err(Error::codec(anyhow::anyhow!("start-capture handler dropped"))),
+		Err(_) => Err(Error::codec(anyhow::anyhow!("timed out starting screen capture"))),
 	}
 }
 
@@ -443,16 +446,35 @@ define_class!(
 		#[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
 		unsafe fn did_output(&self, _stream: &SCStream, sample_buffer: &CMSampleBuffer, kind: SCStreamOutputType) {
 			if kind.0 == SCStreamOutputType::Screen.0 {
-				// ScreenCaptureKit calls this at the configured rate even when nothing
-				// changed, handing back an image-less buffer; there's no new content to
-				// encode, so drop it.
-				if let Some(frame) = surface_frame(sample_buffer) {
+				// ScreenCaptureKit calls this even when nothing changed, handing back an
+				// image-less buffer: drop it, and let the channel repeat the last picture.
+				// A blank or suspended source no longer shows that picture, so it stops
+				// repeating until the next one.
+				let status = frame_status(sample_buffer);
+				if status == Some(SCFrameStatus::Blank) || status == Some(SCFrameStatus::Suspended) {
+					self.ivars().chan.forget();
+				} else if let Some(frame) = surface_frame(sample_buffer) {
 					self.ivars().chan.push(frame);
 				}
 			}
 		}
 	}
 );
+
+/// The frame status ScreenCaptureKit attached to a sample, if any.
+fn frame_status(sample_buffer: &CMSampleBuffer) -> Option<SCFrameStatus> {
+	let attachments = unsafe { sample_buffer.sample_attachments_array(false) }?;
+	// SAFETY: CFArray and CFDictionary are toll-free bridged to their Foundation
+	// counterparts, and the retained array outlives these borrows.
+	let attachments: &NSArray<NSDictionary<NSString, AnyObject>> =
+		unsafe { &*(CFRetained::as_ptr(&attachments).as_ptr() as *const NSArray<NSDictionary<NSString, AnyObject>>) };
+	let status = attachments
+		.firstObject()?
+		.objectForKey(unsafe { SCStreamFrameInfoStatus })?
+		.downcast::<NSNumber>()
+		.ok()?;
+	Some(SCFrameStatus(status.integerValue()))
+}
 
 impl Delegate {
 	fn new(chan: Arc<FrameChannel>) -> Retained<Self> {

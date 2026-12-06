@@ -1,66 +1,103 @@
 import { expect, test } from "bun:test";
+import { Duration, yieldNow } from "@moq/clock";
 import { Container } from "@moq/hang";
 import * as Moq from "@moq/net";
-import { Time } from "@moq/net";
 import { Effect, Once, Signal } from "@moq/signals";
-import { nextMedia, subscribeMedia } from "./media";
+import { hooks } from "../../net/src/internal.ts";
+import { nextMedia, subscribeMedia } from "./media.ts";
+import { waitFor } from "./wait-for.test-util.ts";
 
-const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
-
-test("media max age is present on the initial subscription and later updates", async () => {
+test("media joins live at its min delay, retunes only the join's max, and updates its priority", async () => {
 	let initial: Moq.Track.Subscription | undefined;
 	const updates: Moq.Track.Subscription[] = [];
+	const current = new Signal<Moq.Track.Subscription | undefined>(undefined);
 	const subscriber = {
 		close: () => undefined,
-		update: (subscription: Moq.Track.Subscription) => updates.push(subscription),
+		subscription: current,
+		update: (subscription: Moq.Track.Subscription) => {
+			updates.push(subscription);
+			current.set(subscription);
+		},
 	} as unknown as Moq.Track.Subscriber;
 	const broadcast = {
 		closed: new Once<Error | null>(),
 		track: () => ({
 			subscribe: (subscription: Moq.Track.Subscription) => {
 				initial = subscription;
+				current.set(subscription);
 				return subscriber;
 			},
 		}),
 	} as unknown as Moq.Broadcast.Consumer;
-	const maxAge = new Signal(Time.Milli(250));
+	const delay = new Signal<Container.Delay>({ min: Duration.millis(100), max: Duration.millis(250) });
+	const priority = new Signal(7);
 	const effect = new Effect();
 
-	subscribeMedia(effect, {
-		broadcast,
-		track: "media",
-		priority: 7,
-		maxAge,
-	});
-	expect(initial).toEqual({ priority: 7, maxAge: Time.Milli(250) });
+	subscribeMedia(effect, { broadcast, track: "media", priority, delay });
+	// A live join its min delay behind the live edge, under its max, at the media's priority.
+	const live = (max: number, priority = 7) => [
+		{ start: { live: { min: Duration.millis(100), max: Duration.millis(max) } }, priority },
+	];
+	expect(initial).toEqual({ ranges: live(250) });
 
-	maxAge.set(Time.Milli(500));
-	await flush();
-	expect(updates.at(-1)).toEqual({ priority: 7, maxAge: Time.Milli(500) });
+	delay.set({ min: Duration.millis(100), max: Duration.millis(500) });
+	await waitFor(current, (value) => value?.ranges?.[0]?.start !== undefined && updates.length > 0);
+	expect(updates.at(-1)).toEqual({ ranges: live(500) });
+
+	// A new min moves no join: the range resolves once, and placing it anew would skip media
+	// buffered behind the new start.
+	delay.set({ min: Duration.millis(300), max: Duration.millis(500) });
+	// Changing only the minimum should leave the last subscription update unchanged.
+	await yieldNow();
+	expect(updates.at(-1)).toEqual({ ranges: live(500) });
+
+	priority.set(-3);
+	await waitFor(current, (value) => value?.ranges?.[0]?.priority === -3);
+	expect(updates.at(-1)).toEqual({ ranges: live(500, -3) });
 
 	effect.close();
 });
 
 for (const end of [
-	new Moq.Error.Stream(Moq.StreamCode.Cancel),
-	new Moq.Error.Stream(Moq.StreamCode.Internal),
-	new Moq.Error.Stream(Moq.StreamCode(1234)),
-	new Moq.Error.Session(Moq.SessionCode.Internal),
+	new Moq.Errors.Stream(Moq.StreamCode.Cancel),
+	new Moq.Errors.Stream(Moq.StreamCode.Internal),
+	new Moq.Errors.Stream(Moq.StreamCode.app(1170)),
+	new Moq.Errors.Session(Moq.SessionCode.Internal),
 	new Error("decoder failed"),
 ]) {
 	test(`media subscription end: ${end}`, async () => {
-		const track = new Moq.Track.Producer("test");
+		const track = new Moq.Track.Producer("test", {});
 		const consumer = new Container.Consumer(track.subscribe(), { format: new Container.Legacy.Format("data") });
 		try {
-			const pending = nextMedia(consumer);
-			track.close(end);
-			if (end instanceof Moq.Error.Stream) expect(await pending).toBeUndefined();
+			const pending = nextMedia(consumer, new AbortController().signal);
+			hooks.abortTrack(track, end);
+			if (end instanceof Moq.Errors.Stream) expect(await pending).toBeUndefined();
 			else await expect(pending).rejects.toBe(end);
 		} finally {
 			consumer.close();
 		}
 	});
 }
+
+// Only the publisher's clean finish says the media ended; its owner closing the reader does not.
+test("media reads a clean finish, but not its own close, as the end", async () => {
+	const track = new Moq.Track.Producer("test", {});
+	const finished = new Container.Consumer(track.subscribe(), { format: new Container.Legacy.Format("data") });
+	const owner = new AbortController();
+	const closed = new Container.Consumer(track.subscribe(), { format: new Container.Legacy.Format("data") });
+	try {
+		const pending = nextMedia(finished, new AbortController().signal);
+		const closing = nextMedia(closed, owner.signal);
+		owner.abort();
+		closed.close();
+		expect(await closing).toBeUndefined();
+		track.finish();
+		expect(await pending).toEqual({ kind: "finish" });
+	} finally {
+		finished.close();
+		closed.close();
+	}
+});
 
 test("media does not subscribe through a closed broadcast handle", () => {
 	const broadcast = new Moq.Broadcast.Producer();
@@ -73,7 +110,7 @@ test("media does not subscribe through a closed broadcast handle", () => {
 				broadcast: handle,
 				track: "video",
 				priority: 0,
-				maxAge: new Signal(Time.Milli(0)),
+				delay: new Signal<Container.Delay>({}),
 			}),
 		).toBeUndefined();
 	} finally {

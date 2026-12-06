@@ -10,7 +10,7 @@
 //! [`Surface`] holding the pixels. Capture and [`decode`] produce them, [`encode`]
 //! consumes them and hands back the compressed [`encode::Encoded`], and [`Size`]
 //! names a resolution. Group boundaries are the encoder's business: it places
-//! them per [`encode::Config::gop`], and [`encode::Encoder::cut`] is there for
+//! them per [`encode::Config::join`], and [`encode::Encoder::cut`] is there for
 //! the rarer case where a caller needs one at a specific frame.
 //!
 //! - `capture` describes a frame source and grabs frames per platform:
@@ -24,19 +24,26 @@
 //!   the matching `moq_mux::codec` importer, which handles catalog registration
 //!   and framing. The codec is chosen via [`encode::Codec`]: H.264 (openh264 /
 //!   VideoToolbox / Media Foundation / NVENC / VAAPI / V4L2) or H.265
-//!   (VideoToolbox / Media Foundation / NVENC). Two entry points:
-//!   - `encode::publish_capture` captures a webcam and publishes it (turnkey).
-//!     It encodes strictly on demand: the track and catalog are advertised up
-//!     front (the camera opens once at startup so they can be exact), and the
-//!     encoder runs only while a subscriber is watching. Requires the `capture`
-//!     feature.
-//!   - [`encode::Encoder`] encodes [`Frame`]s you supply (from capture, a
-//!     decoder, or your own pixels via [`Surface::rgba`]) and
-//!     [`encode::Producer`] publishes the results.
+//!   (VideoToolbox / Media Foundation / NVENC). Entry points:
+//!   - `encode::publish_capture` captures a webcam and publishes it (turnkey),
+//!     returning a `Publication` handle and the `Driver` that runs it.
+//!     The track and catalog are advertised up front (the camera opens at
+//!     startup so they can be exact), and the camera stays open and encodes
+//!     whether or not anyone is watching, unless `encode::Capture::on_demand`
+//!     limits it to while a subscriber is. Requires the `capture` feature.
+//!   - [`encode::Producer`] encodes [`Frame`]s you supply (from capture, a
+//!     decoder, or your own pixels via [`Surface::rgba`]) and publishes them,
+//!     following the connection's bandwidth grant between frames when
+//!     `encode::Options::bandwidth` carries the connection's allocator (the
+//!     default holds the configured bitrate). While nobody subscribes, a
+//!     rendition with no `encode::Options::lower` ignores the grant and encodes
+//!     at its ceiling, so a later viewer can start on a group cached at that rate.
+//!   - [`encode::Encoder`] encodes without publishing, and
+//!     [`encode::Publisher`] publishes frames you encoded yourself.
 //! - [`decode`] subscribes to an H.264, H.265, or AV1 track and decodes it to
-//!   raw frames with a native backend (VideoToolbox on macOS, Media Foundation /
+//!   raw frames with a native backend (VideoToolbox on macOS and iOS, Media Foundation /
 //!   DXVA on Windows, NVDEC, VAAPI, or an ARM SoC's V4L2 M2M decoder on Linux,
-//!   with the default `openh264` feature providing software H.264 fallback).
+//!   with the opt-in `openh264` feature providing software H.264 fallback).
 //!   [`decode::Consumer`] is the mirror of `moq_audio::decode::Consumer`. An
 //!   [`decode::Config::output`] picks native surfaces (the default: an NVDEC
 //!   frame stays in CUDA memory and feeds [`encode::Encoder::encode`]
@@ -56,7 +63,7 @@
 //! The public API is codec-agnostic: no public type, signature, or error
 //! variant names a backend (openh264 / VideoToolbox / NVENC / NVDEC / VAAPI / V4L2) or a
 //! codec implementation. [`encode::Encoder`] takes a [`Frame`],
-//! [`decode::Consumer`] and `capture::Stream` return one (CPU I420 on demand,
+//! [`decode::Read::Frame`] and `capture::Stream` carry one (CPU I420 on demand,
 //! GPU-resident when hardware decoded). So swapping
 //! or bumping any backend crate is not a breaking change for consumers. Config
 //! structs are `#[non_exhaustive]`: build them via `default()`/`new()` and set
@@ -73,6 +80,7 @@
 
 #[cfg(feature = "capture")]
 pub mod capture;
+pub mod color;
 pub mod convert;
 pub mod decode;
 pub mod encode;
@@ -80,53 +88,33 @@ pub mod encode;
 pub mod render;
 pub mod resize;
 
-mod color;
+mod device;
 mod error;
 pub mod frame;
+mod frame_rate;
 mod output;
-mod rate;
 mod size;
-// Only the threaded sinks use this, and both are compiled out on macOS, where
+// Only the threaded sinks use this, and both are compiled out on macOS and iOS, where
 // the codecs run inline (no COM apartment to confine). Ungated it is dead code
 // there, which `-D warnings` rejects.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(apple))]
 mod worker;
 
 #[cfg(target_os = "windows")]
 mod mf;
 
+#[cfg(apple)]
+mod vt;
+
 #[cfg(all(target_os = "linux", feature = "v4l2"))]
 mod v4l2;
 
 pub use color::Color;
+pub use device::Device;
 pub use error::Error;
-#[cfg(all(target_os = "linux", feature = "dmabuf"))]
+#[cfg(target_os = "linux")]
 pub use frame::{DmaBuf, DmaBufExport, DmaBufPlane, DrmFormat};
 pub use frame::{Frame, I420, Surface};
+pub use frame_rate::{FrameRate, FrameRateError, MAX_FRAMES_PER_SECOND};
 pub use output::Output;
-pub use rate::{MAX_FRAMES_PER_SECOND, Rate, RateError};
 pub use size::Size;
-
-/// The NDK bindings [`frame::android::HardwareBuffer::buffer`] hands back,
-/// re-exported for the same reason as the Apple and Windows ones: name the
-/// exact version this crate links rather than guessing at a matching one, since a
-/// hardware buffer from a different `ndk` build is a different type. A major bump
-/// here is a breaking change for this crate.
-#[cfg(all(target_os = "android", feature = "mediacodec"))]
-pub use ndk;
-/// The CoreFoundation bindings owning the handle [`Surface::into_pixel_buffer`]
-/// returns, re-exported alongside [`objc2_core_video`] for the same reason.
-#[cfg(target_os = "macos")]
-pub use objc2_core_foundation;
-/// The CoreVideo bindings [`Surface::into_pixel_buffer`] hands back,
-/// re-exported so you name the exact version this crate links rather than guessing
-/// at a matching one. A major bump here is a breaking change for this crate.
-#[cfg(target_os = "macos")]
-pub use objc2_core_video;
-/// The Direct3D11 bindings [`frame::d3d11::Texture`] hands back, re-exported for
-/// the same reason as the Apple ones above: name the exact version this crate
-/// links rather than guessing at a matching one, since a device and a texture
-/// from a different `windows` build are different types. A major bump here is a
-/// breaking change for this crate.
-#[cfg(target_os = "windows")]
-pub use windows;

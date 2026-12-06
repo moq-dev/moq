@@ -1,72 +1,494 @@
+//! Connect to peers and manage MoQ sessions.
+
 use std::sync::Arc;
+use std::time::Duration;
 
 use url::Url;
 
-use crate::bandwidth::MoqBandwidth;
+use crate::auth::{MoqCredential, MoqGrantConsumer};
+use crate::bandwidth::MoqAllocator;
 use crate::error::MoqError;
 use crate::ffi::Task;
 use crate::origin::{MoqOriginConsumer, MoqOriginProducer};
 
-/// Native QUIC/WebTransport client configuration.
-#[cfg(not(target_arch = "wasm32"))]
+/// Configuration for [`MoqClient::new`], mirroring moq-tokio's client config.
+///
+/// Every field has a default, so set only what you need; [`moq_client_defaults`] reports
+/// them.
+#[derive(Clone, Default, uniffi::Record)]
+pub struct MoqClientConfig {
+	/// Local UDP address to bind, e.g. `0.0.0.0:0`. Null binds an ephemeral dual-stack port.
+	#[uniffi(default = None)]
+	pub bind: Option<String>,
+	/// Protocol versions to offer, most preferred first, spelled like `moq-lite-03`.
+	/// Empty offers every supported version; [`moq_versions`] lists them.
+	#[uniffi(default = [])]
+	pub versions: Vec<String>,
+	/// Credentials each session's dials present. The first is the connection credential, unless
+	/// the URL carries its own `?jwt=`; each other one widens the session's grant. Replace a
+	/// session's through [`MoqSession::tokens`].
+	#[uniffi(default = [])]
+	pub tokens: Vec<String>,
+	/// How long one connect may take, dial and handshake together; 0 is refused. Null uses 30s.
+	#[uniffi(default = None)]
+	pub timeout: Option<Duration>,
+	/// Wait forever for a connect instead. Refused with `timeout` set.
+	#[uniffi(default = false)]
+	pub timeout_unlimited: bool,
+	/// Happy Eyeballs: how long before the next resolved address is also dialed. 0 dials
+	/// every address at once.
+	#[uniffi(default = None)]
+	pub race: Option<Duration>,
+	/// Happy Eyeballs: how long IPv4 waits for the full DNS answer.
+	#[uniffi(default = None)]
+	pub resolution_delay: Option<Duration>,
+	/// Certificate trust and the mTLS identity.
+	#[uniffi(default)]
+	pub tls: MoqClientTls,
+	/// QUIC transport tuning.
+	#[uniffi(default)]
+	pub quic: MoqQuicConfig,
+	/// The WebSocket fallback, raced against QUIC for networks that block UDP.
+	#[uniffi(default)]
+	pub websocket: MoqWebSocketConfig,
+	/// Dial once instead of redialing with backoff whenever the transport drops.
+	///
+	/// With this set, the transport's close ends the session (surfaced via
+	/// [`MoqSession::closed`]).
+	#[uniffi(default = false)]
+	pub once: bool,
+	/// Retry pacing for the automatic reconnect.
+	#[uniffi(default)]
+	pub backoff: MoqBackoff,
+	/// Your own `name/version` product tokens, space-separated, advertised in SETUP ahead of
+	/// moq-ffi's: `my-app/1.0` advertises `my-app/1.0 moq-ffi/0.4.12 moq-net-rs/0.3.10`.
+	#[uniffi(default = None)]
+	pub implementation: Option<String>,
+	/// The origin whose broadcasts are published to the remote.
+	///
+	/// With neither `publish` nor `consume` set, each session's two sides share one fresh
+	/// origin, so a broadcast announced on it is also discoverable through it. Setting either
+	/// opts out of that and gives the other side its own fresh origin.
+	#[uniffi(default = None)]
+	pub publish: Option<Arc<MoqOriginProducer>>,
+	/// The origin that receives broadcasts consumed from the remote. See `publish`.
+	#[uniffi(default = None)]
+	pub consume: Option<Arc<MoqOriginProducer>>,
+}
+
+/// Certificate trust and the mTLS identity for a [`MoqClientConfig`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
+pub struct MoqClientTls {
+	/// Skip certificate verification. Local development only.
+	#[uniffi(default = false)]
+	pub insecure: bool,
+	/// PEM root certificate files to trust instead of the platform roots, read once by `MoqClient::new`.
+	#[uniffi(default = [])]
+	pub roots: Vec<String>,
+	/// Whether to also trust the platform roots. Null trusts them only when `roots` is empty.
+	#[uniffi(default = None)]
+	pub system_roots: Option<bool>,
+	/// SHA-256 certificate fingerprints, hex-encoded, to pin the peer to.
+	///
+	/// The native equivalent of WebTransport's `serverCertificateHashes`, accepting what
+	/// `MoqServer.cert_fingerprints` reports, so a self-signed certificate is trusted without
+	/// disabling verification.
+	#[uniffi(default = [])]
+	pub fingerprints: Vec<String>,
+	/// PEM certificate chain file to present when the relay requires mTLS, read once by
+	/// `MoqClient::new`. Pair with `key`.
+	#[uniffi(default = None)]
+	pub cert: Option<String>,
+	/// PEM private key file to present when the relay requires mTLS, read once by
+	/// `MoqClient::new`. Pair with `cert`.
+	#[uniffi(default = None)]
+	pub key: Option<String>,
+	/// Server name to verify the certificate against (SNI), instead of the URL's host.
+	#[uniffi(default = None)]
+	pub host_name: Option<String>,
+}
+
+/// QUIC transport tuning, mirroring moq-tokio's QUIC config. The WebSocket fallback takes only
+/// `max_streams`, `idle_timeout`, `idle_timeout_unlimited`, and `ping_interval`.
+///
+/// Null fields use the library default, which [`moq_client_defaults`] reports where there is
+/// one; `gso` and `mtu_discovery` leave the choice to the backend.
+#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
+pub struct MoqQuicConfig {
+	/// Cap on the concurrent QUIC streams the peer may open toward this endpoint; 0 is refused.
+	///
+	/// MoQ opens a stream per group, and for a subscriber those arrive from the peer, so an
+	/// endpoint subscribing to many tracks wants this raised.
+	#[uniffi(default = None)]
+	pub max_streams: Option<u64>,
+	/// How long an idle connection survives before it is dropped; 0 is refused. Null keeps each
+	/// transport's own default, which [`moq_idle_timeout_defaults`] reports; set, it governs the
+	/// WebSocket fallback too.
+	#[uniffi(default = None)]
+	pub idle_timeout: Option<Duration>,
+	/// Never drop an idle connection locally; the peer's idle timeout still applies. Refused
+	/// with `idle_timeout` set.
+	#[uniffi(default = false)]
+	pub idle_timeout_unlimited: bool,
+	/// PING interval; 0 is refused. Null derives it from the effective idle timeout.
+	#[uniffi(default = None)]
+	pub ping_interval: Option<Duration>,
+	/// UDP generic segmentation offload: batches sends into one syscall.
+	#[uniffi(default = None)]
+	pub gso: Option<bool>,
+	/// Path MTU discovery: probes for the largest packet size the path allows.
+	#[uniffi(default = None)]
+	pub mtu_discovery: Option<bool>,
+	/// The congestion control algorithm, BBR v3 when null.
+	#[uniffi(default = None)]
+	pub congestion_control: Option<Arc<MoqCongestionControl>>,
+	/// Directory, which must exist, to write qlog traces into.
+	#[uniffi(default = None)]
+	pub qlog: Option<String>,
+	/// Danger: write TLS session secrets to the file `SSLKEYLOGFILE` names, for decrypting a
+	/// capture. Null is off; on without `SSLKEYLOGFILE` fails `new`.
+	#[uniffi(default = None)]
+	pub keylog: Option<bool>,
+}
+
+/// The congestion control algorithm for a QUIC connection.
+///
+/// An immutable object rather than an enum, so a new algorithm joins as a constructor without
+/// breaking callers that switch over a closed enum.
+#[derive(Debug, PartialEq, Eq, Hash, uniffi::Object)]
+#[uniffi::export(Debug, Eq, Hash)]
+pub struct MoqCongestionControl(moq_tokio::quic::CongestionControl);
+
+#[uniffi::export]
+impl MoqCongestionControl {
+	/// BBR v3, the default: keeps queues short and the send rate steady enough for an encoder
+	/// to track.
+	#[uniffi::constructor]
+	pub fn bbr() -> Arc<Self> {
+		Arc::new(Self(moq_tokio::quic::CongestionControl::Bbr))
+	}
+
+	/// CUBIC: chases throughput, so the send rate sawtooths.
+	#[uniffi::constructor]
+	pub fn cubic() -> Arc<Self> {
+		Arc::new(Self(moq_tokio::quic::CongestionControl::Cubic))
+	}
+
+	/// No congestion control and no pacing, for tests and controlled links.
+	#[uniffi::constructor]
+	pub fn unlimited() -> Arc<Self> {
+		Arc::new(Self(moq_tokio::quic::CongestionControl::Unlimited))
+	}
+}
+
+impl TryFrom<MoqQuicConfig> for moq_tokio::quic::Config {
+	type Error = MoqError;
+
+	fn try_from(config: MoqQuicConfig) -> Result<Self, MoqError> {
+		let mut quic = Self::default();
+		quic.max_streams = config.max_streams;
+		// moq-tokio refuses a zero idle timeout or PING interval itself.
+		quic.idle_timeout = bound(config.idle_timeout, config.idle_timeout_unlimited, "quic.idle_timeout")?;
+		quic.ping_interval = config.ping_interval.map(Into::into);
+		quic.gso = config.gso;
+		quic.mtu_discovery = config.mtu_discovery;
+		quic.congestion_control = config.congestion_control.map(|algorithm| algorithm.0.clone());
+		quic.qlog = config.qlog.map(Into::into);
+		quic.keylog = config
+			.keylog
+			.filter(|enabled| *enabled)
+			.map(|_| std::env::var_os("SSLKEYLOGFILE").unwrap_or_default().into());
+		Ok(quic)
+	}
+}
+
+/// A duration `unlimited` turns off, as moq-tokio's `Bound`; setting both is refused.
+fn bound(value: Option<Duration>, unlimited: bool, name: &str) -> Result<Option<moq_tokio::cli::Bound>, MoqError> {
+	match (value, unlimited) {
+		(Some(_), true) => Err(MoqError::Config {
+			reason: format!("{name} and {name}_unlimited are exclusive"),
+		}),
+		(Some(value), false) => Ok(Some(value.into())),
+		(None, true) => Ok(Some(moq_tokio::cli::Bound::NONE)),
+		(None, false) => Ok(None),
+	}
+}
+
+/// The WebSocket fallback for a [`MoqClientConfig`], raced against QUIC for `http(s)` URLs.
+#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
+pub struct MoqWebSocketConfig {
+	/// Whether the fallback runs. Null enables it; disable it for a relay that only serves
+	/// QUIC, so a failed QUIC dial reports its own error.
+	#[uniffi(default = None)]
+	pub enabled: Option<bool>,
+	/// Head start QUIC gets before the fallback joins the race. Null uses 200ms, and 0 races
+	/// both at once.
+	#[uniffi(default = None)]
+	pub delay: Option<Duration>,
+}
+
+/// Retry pacing for the automatic reconnect.
+///
+/// Until the peer has accepted a session's credential or drained a session with a GOAWAY
+/// (or, on moq-lite 03/04, which never answer it, a session stayed up 1s), a failed dial or a
+/// closed session, such as a refused credential, ends the connection with its error rather
+/// than retrying. The delay starts at `initial`, multiplies by `multiplier` after each
+/// failed attempt, and caps at `max`.
+/// After `timeout` of consecutive failures the connection gives up for good; the window
+/// resets whenever a session stays up past 1s. Each null field uses moq-tokio's default:
+/// 1s, x2, 5s, and no give-up. Zero means zero: retry at once, or give up at the first
+/// failure.
+#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
+pub struct MoqBackoff {
+	/// Delay before the first reconnect attempt. 0 retries at once.
+	#[uniffi(default = None)]
+	pub initial: Option<Duration>,
+	/// Multiplier applied to the delay after each failure. 0 or 1 keeps it constant.
+	#[uniffi(default = None)]
+	pub multiplier: Option<u32>,
+	/// Maximum delay between reconnect attempts. Null uses 5s, and 0 retries at once.
+	#[uniffi(default = None)]
+	pub max: Option<Duration>,
+	/// Lift the cap on the delay, which then grows without bound. Refused with `max` set.
+	#[uniffi(default = false)]
+	pub max_unlimited: bool,
+	/// Time spent retrying before giving up. Null never gives up, and 0 gives up at the
+	/// first failure.
+	#[uniffi(default = None)]
+	pub timeout: Option<Duration>,
+}
+
+impl MoqBackoff {
+	/// Set each field given on moq-tokio's `backoff`, leaving the rest at their defaults.
+	pub(crate) fn apply(self, backoff: &mut moq_tokio::connection::Backoff) -> Result<(), MoqError> {
+		if let Some(initial) = self.initial {
+			backoff.initial = Some(initial.into());
+		}
+		if let Some(multiplier) = self.multiplier {
+			backoff.multiplier = multiplier;
+		}
+		backoff.max = bound(self.max, self.max_unlimited, "backoff.max")?;
+		backoff.timeout = self.timeout.map(Into::into);
+		Ok(())
+	}
+}
+
+/// What sessions opened through this crate advertise in SETUP: the caller's `prefix`, then
+/// moq-ffi, then its core.
+pub(crate) fn implementation(prefix: Option<&str>) -> Result<String, MoqError> {
+	let core = format!("moq-ffi/{} {}", env!("CARGO_PKG_VERSION"), moq_net::IMPLEMENTATION);
+	let Some(prefix) = prefix else {
+		return Ok(core);
+	};
+	// An empty token or stray whitespace would corrupt the list every peer splits on spaces.
+	if prefix
+		.split(' ')
+		.any(|token| token.is_empty() || token.contains(|c: char| c.is_whitespace() || c.is_control()))
+	{
+		return Err(MoqError::Config {
+			reason: format!("implementation must be space-separated product tokens: {prefix:?}"),
+		});
+	}
+	Ok(format!("{prefix} {core}"))
+}
+
+/// The settings a default [`MoqClientConfig`] dials with, for a settings UI to show.
+///
+/// Dialing with it behaves the same as the default. Knobs whose default depends on the backend
+/// (`tls.system_roots`, `quic.gso`, `quic.mtu_discovery`, `quic.congestion_control`) stay null,
+/// as do the ones that are off by default. `quic.idle_timeout` stays null too, since its default
+/// differs per transport and a set value governs both: [`moq_idle_timeout_defaults`] reports each.
+#[uniffi::export]
+pub fn moq_client_defaults() -> MoqClientConfig {
+	let connect = moq_tokio::connect::Config::default();
+	let resolved = connect.resolve();
+	let websocket = connect.websocket.resolve();
+	let backoff = connect.backoff;
+	let quic = moq_tokio::quic::Config::default().resolve();
+
+	MoqClientConfig {
+		timeout: resolved.timeout,
+		timeout_unlimited: resolved.timeout.is_none(),
+		race: Some(resolved.race),
+		resolution_delay: Some(resolved.resolution_delay),
+		quic: MoqQuicConfig {
+			max_streams: Some(quic.max_streams),
+			// Unset: QUIC and the WebSocket fallback each keep their own default.
+			idle_timeout: None,
+			idle_timeout_unlimited: false,
+			// Unset: derived from the idle timeout the peers negotiate.
+			ping_interval: quic.ping_interval,
+			..Default::default()
+		},
+		websocket: MoqWebSocketConfig {
+			enabled: Some(websocket.enabled),
+			delay: Some(websocket.delay),
+		},
+		backoff: MoqBackoff {
+			initial: Some(backoff.initial()),
+			multiplier: Some(backoff.multiplier),
+			max: backoff.max(),
+			max_unlimited: backoff.max().is_none(),
+			timeout: backoff.timeout(),
+		},
+		..Default::default()
+	}
+}
+
+/// The idle timeout each transport uses while `MoqQuicConfig::idle_timeout` is null.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MoqIdleTimeouts {
+	/// Over QUIC.
+	pub quic: Duration,
+	/// Over QMux (WebSocket, TCP, TLS, and Unix sockets).
+	pub qmux: Duration,
+}
+
+/// The idle timeout each transport defaults to, for a settings UI to show without setting
+/// `MoqQuicConfig::idle_timeout`, which would apply one value to both.
+#[uniffi::export]
+pub fn moq_idle_timeout_defaults() -> MoqIdleTimeouts {
+	MoqIdleTimeouts {
+		quic: moq_tokio::quic::DEFAULT_IDLE_TIMEOUT,
+		qmux: moq_tokio::quic::DEFAULT_QMUX_IDLE_TIMEOUT,
+	}
+}
+
+/// The protocol versions offered by default, most preferred first, spelled the way
+/// `MoqClientConfig::versions` takes them.
+///
+/// Work-in-progress versions are omitted, since they are only offered when pinned by name.
+#[uniffi::export]
+pub fn moq_versions() -> Vec<String> {
+	moq_net::Versions::default().iter().map(ToString::to_string).collect()
+}
+
+/// Parse protocol version names, as `MoqClientConfig::versions` and
+/// `MoqServerConfig::versions` spell them.
+pub(crate) fn parse_versions(versions: &[String]) -> Result<Vec<moq_net::Version>, MoqError> {
+	versions
+		.iter()
+		.map(|version| version.parse().map_err(|message| MoqError::Config { reason: message }))
+		.collect()
+}
+
+fn parse_tokens(tokens: Vec<String>) -> Result<Vec<moq_net::auth::Token>, MoqError> {
+	tokens
+		.into_iter()
+		.map(|token| {
+			token
+				.try_into()
+				.map_err(|err: moq_net::auth::EmptyToken| MoqError::Config {
+					reason: err.to_string(),
+				})
+		})
+		.collect()
+}
+
+/// Native QUIC/WebTransport client state: the configured endpoint and the wired origins.
 struct Client {
-	config: moq_tokio::connect::Config,
-	/// QUIC transport tuning the dial applies, e.g. `quic_max_streams`.
-	quic: moq_tokio::quic::Config,
+	client: moq_tokio::Client,
 	publish: Option<Arc<MoqOriginProducer>>,
 	consume: Option<Arc<MoqOriginProducer>>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl Client {
-	async fn connect(&self, url: Url) -> Result<Arc<MoqSession>, MoqError> {
-		let client = self.config.clone().init(self.quic.clone()).map_err(map_connect_error)?;
+	fn new(config: MoqClientConfig) -> Result<Self, MoqError> {
+		let _guard = crate::ffi::enter();
 
+		let mut connect = moq_tokio::connect::Config::default();
+		connect.implementation = Some(implementation(config.implementation.as_deref())?);
+		if let Some(bind) = config.bind {
+			let bind = bind.parse().map_err(|err| MoqError::Config {
+				reason: format!("invalid bind address {bind}: {err}"),
+			})?;
+			connect.bind = Some(bind);
+		}
+		connect.version = parse_versions(&config.versions)?;
+		let tokens = parse_tokens(config.tokens)?;
+		connect.timeout = bound(config.timeout, config.timeout_unlimited, "timeout")?;
+		connect.race = config.race.map(Into::into);
+		connect.resolution_delay = config.resolution_delay.map(Into::into);
+
+		let tls = config.tls;
+		connect.tls.insecure = Some(tls.insecure);
+		connect.tls.root = tls.roots.into_iter().map(Into::into).collect();
+		connect.tls.system_roots = tls.system_roots;
+		connect.tls.fingerprint = tls.fingerprints;
+		connect.tls.cert = tls.cert.map(Into::into);
+		connect.tls.key = tls.key.map(Into::into);
+		connect.tls.host_name = tls.host_name;
+
+		connect.websocket.enabled = config.websocket.enabled;
+		if let Some(delay) = config.websocket.delay {
+			connect.websocket.delay = Some(delay.into());
+		}
+
+		config.backoff.apply(&mut connect.backoff)?;
+
+		let quic = config.quic.try_into()?;
+
+		// Building the endpoint here, not at connect, is what surfaces an unreadable
+		// certificate or a half-configured mTLS identity from `new`.
+		let client = connect
+			.init(quic)
+			.map_err(|err| MoqError::Config {
+				reason: format!("{err}"),
+			})?
+			.with_reconnect(!config.once)
+			.with_credentials(tokens);
+
+		Ok(Self {
+			client,
+			publish: config.publish,
+			consume: config.consume,
+		})
+	}
+
+	/// Start a connection's first dial, with the origins its session will serve.
+	fn dial(&self, url: Url) -> Dialing {
 		// Materialize both origin sides so the session can publish/subscribe and the FFI can
 		// always hand back a publish/consume origin.
 		let (publish, subscribe) = crate::origin::resolve_pair(self.publish.as_ref(), self.consume.as_ref());
 
-		let connection = client
-			.with_publisher(&publish)
-			.with_subscriber(subscribe.clone())
+		let connecting = self
+			.client
+			.clone()
+			.with_publisher(&publish.inner)
+			.with_subscriber(subscribe.inner.clone())
 			.connect(url);
-
-		// Wait for the first session so auth errors surface here; later drops are the
-		// connection's to ride out. `MoqClient::cancel` unblocks a dial stuck retrying.
-		// `established` hands the connection back, which is what keeps it reconnecting.
-		let connection = connection.established().await.map_err(map_connect_error)?;
-
-		Ok(Arc::new(MoqSession::connected(connection, publish, subscribe)))
+		Dialing {
+			connecting,
+			publish,
+			subscribe,
+		}
 	}
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn map_connect_error(err: moq_tokio::Error) -> MoqError {
-	match err {
-		moq_tokio::Error::MoqNet(err) => err.into(),
-		err => match err.connect_error() {
-			Some(moq_tokio::ConnectError::Unauthorized) => MoqError::Unauthorized,
-			Some(moq_tokio::ConnectError::Forbidden) => MoqError::Forbidden,
-			_ => MoqError::Connect(format!("{err}")),
-		},
-	}
+/// A first dial in flight, and the origins its session will serve.
+struct Dialing {
+	connecting: moq_tokio::Connecting,
+	publish: crate::origin::Origin,
+	subscribe: crate::origin::Origin,
 }
 
-/// The terminal error of a connection that had already established a session.
+/// The error of a client connection: its first dial's, or the terminal error once established.
 ///
-/// Same auth rejections as [`map_connect_error`], but a session that ended carries
+/// A session that ended carries
 /// a [`moq_net::Error`], and stringifying that into `Connect` would both lose the
 /// variant a caller can match on and claim the dial failed when it had succeeded.
 /// A server-accepted session reports its close the same way.
 ///
 /// A local stop is not a failure at all, so it maps to `Closed`, which is what the
-/// bindings' `is_shutdown` recognizes. `status()` reaches this path whenever
+/// bindings' `is_shutdown` recognizes. `state_changed()` reaches this path whenever
 /// another handle shuts the connection down underneath it, and reporting that as a
-/// connect error would make every status watcher treat an expected teardown as a
+/// connect error would make every lifecycle watcher treat an expected teardown as a
 /// broken connection.
-#[cfg(not(target_arch = "wasm32"))]
-fn map_closed_error(err: moq_tokio::Error) -> MoqError {
+pub(crate) fn map_closed_error(err: moq_tokio::Error) -> MoqError {
 	match err {
+		moq_tokio::Error::Panic => MoqError::Task {
+			reason: "background task panicked".into(),
+		},
 		moq_tokio::Error::Stopped => MoqError::Closed,
 		// A peer's session/stream code stays structured. HTTP 401/403 are a
 		// connect-time rejection, not a protocol code, and land below.
@@ -74,72 +496,25 @@ fn map_closed_error(err: moq_tokio::Error) -> MoqError {
 		err => match err.connect_error() {
 			Some(moq_tokio::ConnectError::Unauthorized) => MoqError::Unauthorized,
 			Some(moq_tokio::ConnectError::Forbidden) => MoqError::Forbidden,
-			_ => MoqError::Connect(format!("{err}")),
+			_ => MoqError::Connect {
+				reason: format!("{err}"),
+			},
 		},
 	}
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 mod tests {
 	use super::*;
-
-	const VALID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-
-	#[test]
-	fn decodes_a_sha256_fingerprint() {
-		let bytes = decode_hex(VALID).unwrap();
-		assert_eq!(bytes.len(), 32);
-		assert_eq!(bytes[0], 0x01);
-
-		// Colons are the other shape `MoqServer::cert_fingerprints` and openssl print.
-		let colons = VALID
-			.as_bytes()
-			.chunks(2)
-			.map(|c| std::str::from_utf8(c).unwrap())
-			.collect::<Vec<_>>()
-			.join(":");
-		assert_eq!(decode_hex(&colons).unwrap(), bytes);
-	}
-
-	/// Byte-index slicing used to land inside a multi-byte character and panic, which an
-	/// FFI caller could reach with any non-ASCII string of even byte length.
-	#[test]
-	fn rejects_non_ascii_instead_of_panicking() {
-		for input in ["aéa", "é", "ééééééééééééééééééééééééééééééé"] {
-			assert!(matches!(decode_hex(input), Err(MoqError::Connect(_))), "{input}");
-		}
-	}
-
-	#[test]
-	fn rejects_a_wrong_length_fingerprint() {
-		assert!(decode_hex("").is_err());
-		assert!(decode_hex("abcd").is_err());
-		assert!(decode_hex(&VALID[..62]).is_err());
-		assert!(decode_hex(&format!("{VALID}ab")).is_err());
-	}
-
-	#[test]
-	fn rejects_non_hex_digits() {
-		for bad in [
-			format!("zz{}", &VALID[2..]),
-			// `u8::from_str_radix` accepts a leading sign, so an unchecked chunk would
-			// decode "+a" to 10 and silently yield a fingerprint matching no certificate.
-			format!("+0{}", &VALID[2..]),
-			format!("{}+0", &VALID[..62]),
-			format!(" 0{}", &VALID[2..]),
-		] {
-			assert!(matches!(decode_hex(&bad), Err(MoqError::Connect(_))), "{bad}");
-		}
-	}
 
 	#[test]
 	fn maps_native_auth_connect_errors() {
 		assert!(matches!(
-			map_connect_error(moq_tokio::ConnectError::Unauthorized.into()),
+			map_closed_error(moq_tokio::ConnectError::Unauthorized.into()),
 			MoqError::Unauthorized
 		));
 		assert!(matches!(
-			map_connect_error(moq_tokio::ConnectError::Forbidden.into()),
+			map_closed_error(moq_tokio::ConnectError::Forbidden.into()),
 			MoqError::Forbidden
 		));
 	}
@@ -158,9 +533,14 @@ mod tests {
 			}
 			other => panic!("expected Protocol Unknown(7), got {other:?}"),
 		}
+		// A clean close is the session's own cancel, a shutdown; a stream's CANCELLED is a
+		// peer's code like any other.
+		let clean = map_closed_error(moq_net::Error::Session(moq_net::SessionError::Cancel).into());
+		assert!(matches!(clean, MoqError::Closed), "got {clean:?}");
+		assert!(clean.is_shutdown());
 		assert!(matches!(
-			map_closed_error(moq_net::Error::Cancel.into()),
-			MoqError::Cancelled
+			map_closed_error(moq_net::Error::Stream(moq_net::StreamError::Cancel).into()),
+			MoqError::Protocol { .. }
 		));
 
 		// A local stop is an expected teardown, not a failed connection: the bindings'
@@ -184,457 +564,154 @@ mod tests {
 			map_closed_error(moq_tokio::ConnectError::Forbidden.into()),
 			MoqError::Forbidden
 		));
-	}
 
-	#[test]
-	fn sets_tls_system_roots() {
-		let client = MoqClient::new();
-
-		client.set_tls_system_roots(true).unwrap();
-		{
-			let state = client.task.lock().expect("client state should be available");
-			assert_eq!(state.config.tls.system_roots, Some(true));
+		// A session close keeps its 0x18 code; a refused request's expiry has none.
+		match map_closed_error(moq_net::Error::from(moq_net::SessionError::Expired).into()) {
+			MoqError::Protocol { details: protocol } => {
+				assert_eq!(protocol.kind, crate::error::MoqProtocolKind::Expired);
+				assert_eq!(protocol.code, 0x18);
+			}
+			other => panic!("expected Protocol Expired, got {other:?}"),
 		}
-
-		client.set_tls_system_roots(false).unwrap();
-		let state = client.task.lock().expect("client state should be available");
-		assert_eq!(state.config.tls.system_roots, Some(false));
-	}
-
-	#[test]
-	fn sets_tls_client_cert_and_key() {
-		let client = MoqClient::new();
-
-		client.set_tls_cert(Some("cert.pem".into())).unwrap();
-		client.set_tls_key(Some("key.pem".into())).unwrap();
-		{
-			let state = client.task.lock().expect("client state should be available");
-			assert_eq!(state.config.tls.cert.as_deref(), Some(std::path::Path::new("cert.pem")));
-			assert_eq!(state.config.tls.key.as_deref(), Some(std::path::Path::new("key.pem")));
-		}
-
-		client.set_tls_cert(None).unwrap();
-		client.set_tls_key(None).unwrap();
-		let state = client.task.lock().expect("client state should be available");
-		assert_eq!(state.config.tls.cert, None);
-		assert_eq!(state.config.tls.key, None);
-	}
-
-	#[test]
-	fn sets_the_quic_stream_cap() {
-		let client = MoqClient::new();
-		assert_eq!(client.task.lock().unwrap().quic.max_streams, None);
-
-		client.set_quic_max_streams(4096).unwrap();
-		assert_eq!(client.task.lock().unwrap().quic.max_streams, Some(4096));
-	}
-
-	#[test]
-	fn sets_the_websocket_fallback() {
-		let client = MoqClient::new();
-		let resolved = client.task.lock().unwrap().config.websocket.resolve();
-		assert!(resolved.enabled);
-		assert_eq!(resolved.delay, std::time::Duration::from_millis(200));
-
-		client.set_websocket_enabled(false).unwrap();
-		client.set_websocket_delay(0).unwrap();
-		let resolved = client.task.lock().unwrap().config.websocket.resolve();
-		assert!(!resolved.enabled);
-		assert_eq!(resolved.delay, std::time::Duration::ZERO);
-
-		client.set_websocket_enabled(true).unwrap();
-		client.set_websocket_delay(1_500).unwrap();
-		let resolved = client.task.lock().unwrap().config.websocket.resolve();
-		assert!(resolved.enabled);
-		assert_eq!(resolved.delay, std::time::Duration::from_micros(1_500));
-	}
-
-	#[test]
-	fn setters_fail_after_cancel() {
-		let client = MoqClient::new();
-		client.set_tls_verify(false).unwrap();
-		client.cancel();
-		assert!(matches!(client.set_tls_verify(true), Err(MoqError::Cancelled)));
 		assert!(matches!(
-			client.set_bind("127.0.0.1:0".into()),
-			Err(MoqError::Cancelled)
+			map_closed_error(moq_net::Error::Expired.into()),
+			MoqError::Expired
 		));
-		assert!(matches!(client.set_publish(None), Err(MoqError::Cancelled)));
-		assert!(matches!(client.set_consume(None), Err(MoqError::Cancelled)));
 	}
-}
 
-/// Retry pacing for the automatic reconnect (see [`MoqClient::set_backoff`]).
-///
-/// The delay starts at `initial_us`, multiplies by `multiplier` after each failed
-/// attempt, and caps at `max_us`. After `timeout_us` of consecutive failures the
-/// connection gives up for good (0 retries forever); the window resets whenever a
-/// session stays up past `initial_us`. The defaults mirror the native
-/// [`moq_tokio::Backoff`]: 1s, x2, 5s, and a 10s window.
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Debug, uniffi::Record)]
-pub struct MoqBackoff {
-	/// Delay before the first reconnect attempt, in microseconds.
-	#[uniffi(default = 1000000)]
-	pub initial_us: u64,
-	/// Multiplier applied to the delay after each failure.
-	#[uniffi(default = 2)]
-	pub multiplier: u32,
-	/// Maximum delay between reconnect attempts, in microseconds.
-	#[uniffi(default = 5000000)]
-	pub max_us: u64,
-	/// Time spent retrying before giving up, in microseconds. 0 retries forever.
-	#[uniffi(default = 10000000)]
-	pub timeout_us: u64,
-}
+	/// `new` is where a bad value surfaces, rather than at the first connect.
+	#[test]
+	fn new_rejects_invalid_config() {
+		let bind = MoqClientConfig {
+			bind: Some("not-an-address".into()),
+			..Default::default()
+		};
+		assert!(matches!(MoqClient::new(bind), Err(MoqError::Config { .. })));
 
-/// Browser WebTransport client configuration.
-///
-/// The browser owns the socket and the trust store, so none of the native TLS knobs
-/// (roots, mTLS, bind address) have an equivalent. Certificate hashes are the one
-/// thing WebTransport does expose.
-#[cfg(target_arch = "wasm32")]
-struct Client {
-	fingerprints: Vec<Vec<u8>>,
-	publish: Option<Arc<MoqOriginProducer>>,
-	consume: Option<Arc<MoqOriginProducer>>,
-}
+		let version = MoqClientConfig {
+			versions: vec!["moq-lite-99".into()],
+			..Default::default()
+		};
+		assert!(matches!(MoqClient::new(version), Err(MoqError::Config { .. })));
 
-#[cfg(target_arch = "wasm32")]
-impl Client {
-	async fn connect(&self, url: Url) -> Result<Arc<MoqSession>, MoqError> {
-		let (publish, subscribe) = crate::origin::resolve_pair(self.publish.as_ref(), self.consume.as_ref());
+		let missing = MoqClientConfig {
+			tls: MoqClientTls {
+				roots: vec!["/nonexistent/root.pem".into()],
+				..Default::default()
+			},
+			..Default::default()
+		};
+		assert!(matches!(MoqClient::new(missing), Err(MoqError::Config { .. })));
 
-		let transport = match self.fingerprints.is_empty() {
-			true => crate::transport::connect(url).await,
-			false => crate::transport::connect_with_hashes(url, self.fingerprints.clone()).await,
+		let empty = MoqClientConfig {
+			tokens: vec![String::new()],
+			..Default::default()
+		};
+		assert!(matches!(MoqClient::new(empty), Err(MoqError::Config { .. })));
+
+		for prefix in ["", " app/1", "app/1 ", "app/1  lib/2", "app/1\tlib/2", "app/1\n"] {
+			let implementation = MoqClientConfig {
+				implementation: Some(prefix.into()),
+				..Default::default()
+			};
+			assert!(
+				matches!(MoqClient::new(implementation), Err(MoqError::Config { .. })),
+				"{prefix:?}"
+			);
 		}
-		.map_err(|err| MoqError::Connect(format!("{err}")))?;
-
-		// Run the driver on the microtask queue. The driver
-		// holds no session clone, so dropping the last handle still closes the
-		// transport and ends that task.
-		let (session, driver) = moq_net::Client::new()
-			.with_publisher(&publish)
-			.with_subscriber(subscribe.clone())
-			.connect(web_async::time::Instant::now(), transport)
-			.await?;
-
-		crate::ffi::spawn(async move {
-			moq_net::time::run(driver).await;
-		});
-
-		Ok(Arc::new(MoqSession::accepted(session, publish, subscribe)))
-	}
-}
-
-/// Decode a hex-encoded SHA-256 certificate fingerprint into raw bytes.
-///
-/// Not gated on wasm alone so the native test suite covers it: this parses a string an
-/// FFI caller controls, and nothing in this repo runs a wasm test.
-#[cfg(any(target_arch = "wasm32", test))]
-fn decode_hex(hex: &str) -> Result<Vec<u8>, MoqError> {
-	/// A sha-256 digest is 32 bytes, so 64 hex characters.
-	const LEN: usize = 64;
-
-	let hex = hex.replace(':', "");
-
-	// This string comes straight from the caller, and one check covers two hazards:
-	// non-ASCII would let a 2-byte chunk split a character, and `from_str_radix` accepts
-	// a leading sign, so an unchecked "+a" would decode to 10 rather than erroring.
-	if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-		return Err(MoqError::Connect(format!("fingerprint is not hex: {hex}")));
 	}
 
-	// WebTransport's `serverCertificateHashes` only accepts a 32-byte sha-256, so a
-	// different length can never match a certificate. Rejecting here beats failing
-	// opaquely inside the browser.
-	if hex.len() != LEN {
-		return Err(MoqError::Connect(format!(
-			"expected a {LEN}-character sha-256 fingerprint, got {}",
-			hex.len()
-		)));
+	#[test]
+	fn setting_tokens_refuses_an_empty_token() {
+		let tokens = MoqTokens {
+			inner: moq_net::auth::Tokens::new(Vec::new()),
+		};
+		tokens.set(vec!["a".into(), "b".into()]).unwrap();
+		assert!(matches!(tokens.set(vec![String::new()]), Err(MoqError::Config { .. })));
 	}
 
-	hex.as_bytes()
-		.chunks(2)
-		.map(|pair| {
-			let pair = std::str::from_utf8(pair).expect("checked ascii above");
-			u8::from_str_radix(pair, 16).map_err(|err| MoqError::Connect(format!("{err}")))
+	/// The first connect resolves to the dial's error rather than a session that later closes.
+	#[tokio::test]
+	async fn connect_returns_the_first_dial_error() {
+		let client = MoqClient::new(MoqClientConfig::default()).unwrap();
+		// Port 1 needs root to bind, so nothing listens and TCP refuses at once.
+		let err = client
+			.connect("tcp://127.0.0.1:1/".into())
+			.await
+			.err()
+			.expect("nothing listens on port 1");
+		assert!(matches!(err, MoqError::Connect { .. }), "{err:?}");
+	}
+
+	#[test]
+	fn new_accepts_the_defaults_and_known_versions() {
+		MoqClient::new(MoqClientConfig::default()).unwrap();
+		MoqClient::new(MoqClientConfig {
+			bind: Some("127.0.0.1:0".into()),
+			versions: vec!["moq-lite-03".into()],
+			tokens: vec!["credential".into()],
+			once: true,
+			backoff: MoqBackoff {
+				timeout: Some(Duration::ZERO),
+				max_unlimited: true,
+				..Default::default()
+			},
+			..Default::default()
 		})
-		.collect()
+		.unwrap();
+	}
 }
 
-/// Builds a [`MoqSession`]: configure it, then [`connect`](Self::connect).
+/// Dials a [`MoqSession`] with the configuration it was built from.
 ///
-/// The configuration differs by target, because the transport does. Native builds expose
-/// the QUIC socket and TLS trust store; the browser owns both, so a wasm build exposes
-/// only the certificate hashes WebTransport accepts.
-///
-/// Setters write the configuration [`connect`](Self::connect) will snapshot. They fail
-/// with [`MoqError::Busy`] while a connect is in flight and [`MoqError::Cancelled`]
-/// after [`cancel`](Self::cancel). A finished connect does not freeze the handle: later
-/// setters apply to the next dial until cancel.
+/// [`connect`](Self::connect) may be called again for another session until
+/// [`cancel`](Self::cancel).
 #[derive(uniffi::Object)]
 pub struct MoqClient {
 	task: Task<Client>,
 }
 
-impl MoqClient {
-	fn configure<R>(&self, f: impl FnOnce(&mut Client) -> R) -> Result<R, MoqError> {
-		Ok(f(&mut *self.task.configure()?))
-	}
-}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-impl MoqClient {
-	/// Offer only these versions on the next dial, for version-specific tests.
-	pub(crate) fn set_version(&self, version: Vec<moq_net::Version>) -> Result<(), MoqError> {
-		self.configure(|state| state.config.version = version)
-	}
-}
-
-#[cfg(target_arch = "wasm32")]
 #[uniffi::export]
 impl MoqClient {
-	/// Create a new MoQ client with default configuration.
+	/// Create a client from `config`, failing on any value it cannot use.
 	#[uniffi::constructor]
-	pub fn new() -> Arc<Self> {
-		Arc::new(Self {
-			task: Task::new(Client {
-				fingerprints: Vec::new(),
-				publish: None,
-				consume: None,
-			}),
-		})
+	pub fn new(config: MoqClientConfig) -> Result<Arc<Self>, MoqError> {
+		let client = Client::new(config)?;
+		Ok(Arc::new(Self {
+			task: Task::new(client),
+		}))
 	}
 
-	/// Pin the peer to a certificate with one of these SHA-256 fingerprints, encoded as hex.
+	/// Connect, resolving once the first session is established.
 	///
-	/// Passed through to WebTransport's `serverCertificateHashes`. An empty list restores
-	/// the browser's normal certificate verification.
-	pub fn set_tls_fingerprints(&self, fingerprints: Vec<String>) -> Result<(), MoqError> {
-		let parsed = fingerprints
-			.iter()
-			.map(|hex| decode_hex(hex))
-			.collect::<Result<Vec<_>, _>>()?;
-		self.configure(|state| {
-			state.fingerprints = parsed;
-		})
-	}
-
-	/// Set the origin to publish local broadcasts to the remote.
-	pub fn set_publish(&self, origin: Option<Arc<MoqOriginProducer>>) -> Result<(), MoqError> {
-		self.configure(|state| {
-			state.publish = origin;
-		})
-	}
-
-	/// Set the origin to consume remote broadcasts from the remote.
-	pub fn set_consume(&self, origin: Option<Arc<MoqOriginProducer>>) -> Result<(), MoqError> {
-		self.configure(|state| {
-			state.consume = origin;
-		})
-	}
-
-	/// Connect to a MoQ server and wait for the session to be established.
+	/// The first connect fails fast: it returns the error if none of the peer's addresses yields
+	/// a session, or the peer closes the one it accepted before establishing it (accepting its
+	/// credential or draining it with a GOAWAY, or, on moq-lite 03/04, which never answer it,
+	/// staying up 1s), as a relay refusing a credential does. It is never retried, so an app
+	/// started before its relay is reachable calls this again.
 	///
-	/// Can be cancelled by calling `cancel()`.
-	pub async fn connect(&self, url: String) -> Result<Arc<MoqSession>, MoqError> {
-		let url = Url::parse(&url)?;
-		self.task.run(|state| async move { state.connect(url).await }).await
-	}
-
-	/// Cancel all current and future `connect()` calls.
-	pub fn cancel(&self) {
-		self.task.cancel();
-	}
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[uniffi::export]
-impl MoqClient {
-	/// Create a new MoQ client with default configuration.
-	#[uniffi::constructor]
-	pub fn new() -> Arc<Self> {
-		let _guard = crate::ffi::enter();
-		Arc::new(Self {
-			task: Task::new(Client {
-				config: moq_tokio::connect::Config::default(),
-				quic: moq_tokio::quic::Config::default(),
-				publish: None,
-				consume: None,
-			}),
-		})
-	}
-
-	/// Enable or disable TLS certificate verification.
-	pub fn set_tls_verify(&self, verify: bool) -> Result<(), MoqError> {
-		self.configure(|state| {
-			state.config.tls.insecure = Some(!verify);
-		})
-	}
-
-	/// Trust these PEM root certificate file(s) instead of the system roots.
-	///
-	/// Pass the paths to PEM-encoded CA certificates. An empty list restores the
-	/// default behavior of using the platform's native root store.
-	pub fn set_tls_roots(&self, paths: Vec<String>) -> Result<(), MoqError> {
-		self.configure(|state| {
-			state.config.tls.root = paths.into_iter().map(Into::into).collect();
-		})
-	}
-
-	/// Configure whether to also trust the platform's native root certificates.
-	///
-	/// By default, system roots are trusted only when no custom roots are configured.
-	/// Set this to `true` to trust system roots in addition to roots from
-	/// `set_tls_roots`, or `false` to trust only custom roots.
-	pub fn set_tls_system_roots(&self, system_roots: bool) -> Result<(), MoqError> {
-		self.configure(|state| {
-			state.config.tls.system_roots = Some(system_roots);
-		})
-	}
-
-	/// Pin the peer to a certificate with one of these SHA-256 fingerprints, encoded as hex.
-	///
-	/// This is the native equivalent of the browser's WebTransport `serverCertificateHashes`
-	/// and accepts the same values a server reports (see `MoqServer.cert_fingerprints`). Use it
-	/// to trust a self-signed certificate without disabling verification. An empty list clears
-	/// any pinned fingerprints.
-	pub fn set_tls_fingerprints(&self, fingerprints: Vec<String>) -> Result<(), MoqError> {
-		self.configure(|state| {
-			state.config.tls.fingerprint = fingerprints;
-		})
-	}
-
-	/// Present this PEM certificate chain when the relay requires mTLS.
-	///
-	/// Only certificates are read from the file; any private keys are ignored. Must be
-	/// paired with `set_tls_key`, otherwise `connect` fails with an incomplete-auth error.
-	/// Pass `None` to clear a previously set path.
-	pub fn set_tls_cert(&self, path: Option<String>) -> Result<(), MoqError> {
-		self.configure(|state| {
-			state.config.tls.cert = path.map(Into::into);
-		})
-	}
-
-	/// Present this PEM private key when the relay requires mTLS.
-	///
-	/// Only the private key is read from the file; any certificates are ignored. Must be
-	/// paired with `set_tls_cert`, otherwise `connect` fails with an incomplete-auth error.
-	/// Pass `None` to clear a previously set path.
-	pub fn set_tls_key(&self, path: Option<String>) -> Result<(), MoqError> {
-		self.configure(|state| {
-			state.config.tls.key = path.map(Into::into);
-		})
-	}
-
-	/// Set the local UDP socket bind address. Defaults to `[::]:0`.
-	///
-	/// Returns an error if the address cannot be parsed, if a connect is in flight,
-	/// or after [`cancel`](Self::cancel).
-	pub fn set_bind(&self, addr: String) -> Result<(), MoqError> {
-		let parsed: std::net::SocketAddr = addr
-			.parse()
-			.map_err(|err| MoqError::Bind(format!("invalid bind address: {err}")))?;
-		self.configure(|state| {
-			state.config.bind = Some(parsed);
-		})
-	}
-
-	/// Cap the concurrent QUIC streams the peer may open toward this connection.
-	/// Defaults to 1024.
-	///
-	/// MoQ opens a stream per group, and for a subscriber those arrive from the relay,
-	/// so a client subscribing to many tracks wants this raised. A publisher's own
-	/// streams are bounded by the peer's advertised limit, not this one. Ignored by
-	/// the WebSocket fallback.
-	pub fn set_quic_max_streams(&self, max_streams: u64) -> Result<(), MoqError> {
-		self.configure(|state| {
-			state.quic.max_streams = Some(max_streams);
-		})
-	}
-
-	/// Enable or disable the WebSocket fallback. Enabled by default.
-	///
-	/// The fallback races a WebSocket dial against QUIC for `http(s)` URLs, for networks
-	/// that block UDP. Disable it for a relay that only serves QUIC, so a failed QUIC dial
-	/// reports its own error instead of the fallback's.
-	pub fn set_websocket_enabled(&self, enabled: bool) -> Result<(), MoqError> {
-		self.configure(|state| {
-			state.config.websocket.enabled = Some(enabled);
-		})
-	}
-
-	/// Set the head start, in microseconds, QUIC gets before the WebSocket fallback joins
-	/// the race. Defaults to 200ms.
-	///
-	/// Zero races both at once. A server where WebSocket already won skips the head start.
-	pub fn set_websocket_delay(&self, delay_us: u64) -> Result<(), MoqError> {
-		self.configure(|state| {
-			state.config.websocket.delay = std::time::Duration::from_micros(delay_us);
-		})
-	}
-
-	/// Enable or disable automatic reconnecting. Enabled by default.
-	///
-	/// When enabled, the session returned by [`connect`](Self::connect) redials with
-	/// backoff whenever the transport drops, and broadcasts consumed through it survive
-	/// the gap. Disable for a one-shot dial: the transport's close then ends the session
-	/// (surfaced via [`MoqSession::closed`]).
-	pub fn set_reconnect(&self, enabled: bool) -> Result<(), MoqError> {
-		self.configure(|state| {
-			state.config.once = Some(!enabled);
-		})
-	}
-
-	/// Configure retry pacing for the automatic reconnect (see [`MoqBackoff`]).
-	pub fn set_backoff(&self, backoff: MoqBackoff) -> Result<(), MoqError> {
-		self.configure(|state| {
-			let mut out = moq_tokio::Backoff::default();
-			out.initial = std::time::Duration::from_micros(backoff.initial_us);
-			out.multiplier = backoff.multiplier;
-			out.max = std::time::Duration::from_micros(backoff.max_us);
-			out.timeout = std::time::Duration::from_micros(backoff.timeout_us);
-			state.config.backoff = out;
-		})
-	}
-
-	/// Set the origin to publish local broadcasts to the remote.
-	pub fn set_publish(&self, origin: Option<Arc<MoqOriginProducer>>) -> Result<(), MoqError> {
-		self.configure(|state| {
-			state.publish = origin;
-		})
-	}
-
-	/// Set the origin to consume remote broadcasts from the remote.
-	pub fn set_consume(&self, origin: Option<Arc<MoqOriginProducer>>) -> Result<(), MoqError> {
-		self.configure(|state| {
-			state.consume = origin;
-		})
-	}
-
-	/// Connect to a MoQ server and wait for the session to be established.
-	///
-	/// The returned session automatically reconnects with backoff when the transport
-	/// drops (unless disabled via [`set_reconnect`](Self::set_reconnect)), and broadcasts
-	/// consumed through it ride out the gap. Watch [`MoqSession::status`] for the
-	/// connect/disconnect transitions, [`MoqSession::epoch`] for the reconnect count,
-	/// and [`MoqSession::closed`] for the connection giving up for good.
+	/// Once established, the session reconnects with backoff when the transport drops (unless
+	/// [`MoqClientConfig::once`] is set), and broadcasts consumed through it ride out the gap.
+	/// Read [`MoqSession::state`] and wait with [`MoqSession::state_changed`] for reconnects;
+	/// [`MoqSession::closed`] waits for the terminal result.
 	///
 	/// Both origin sides are always accessible via [`MoqSession::publish`] and
-	/// [`MoqSession::consume`], without the caller constructing a [`MoqOriginProducer`]
-	/// themselves. With neither [`set_publish`](Self::set_publish) nor
-	/// [`set_consume`](Self::set_consume) wired, the two sides share one origin, so a broadcast
-	/// announced on this session is also discoverable through it. Wiring either side opts out of
-	/// that and gives the other side its own fresh origin.
+	/// [`MoqSession::consume`], without the caller constructing a [`MoqOriginProducer`].
 	///
-	/// Can be cancelled by calling `cancel()`, including while the initial dial is retrying.
+	/// Cancelling this call, or the client, stops the dial.
 	pub async fn connect(&self, url: String) -> Result<Arc<MoqSession>, MoqError> {
 		let url = Url::parse(&url)?;
-
-		self.task.run(|state| async move { state.connect(url).await }).await
+		let dialing = self.task.run(|state| async move { Ok(state.dial(url)) }).await?;
+		// Awaited outside the client's lock, so connects on one client dial side by side.
+		let connection = self
+			.task
+			.unlocked(async { dialing.connecting.await.map_err(map_closed_error) })
+			.await?;
+		Ok(Arc::new(MoqSession::connected(
+			connection,
+			dialing.publish,
+			dialing.subscribe,
+		)))
 	}
 
 	/// Cancel all current and future `connect()` calls.
@@ -646,20 +723,53 @@ impl MoqClient {
 	}
 }
 
+/// The credentials a native client session presents, replaceable while it runs.
+///
+/// Returned by [`MoqSession::tokens`], seeded from [`MoqClientConfig::tokens`].
+#[derive(uniffi::Object)]
+pub struct MoqTokens {
+	inner: moq_net::auth::Tokens,
+}
+
+#[uniffi::export]
+impl MoqTokens {
+	/// Replace the credentials every dial presents, such as before the current ones expire.
+	///
+	/// The first is the connection credential, unless the URL carries its own `?jwt=`; each
+	/// other one widens the grant over in-band AUTH. The next dial presents them, and a live
+	/// session that supports in-band AUTH presents them at once, withdrawing each replaced
+	/// token once its replacements are answered, even when one is refused.
+	pub fn set(&self, tokens: Vec<String>) -> Result<(), MoqError> {
+		{
+			self.inner.set(parse_tokens(tokens)?);
+			Ok(())
+		}
+	}
+
+	/// Wait for the peer's first verdict on the tokens the last [`set`](Self::set) newly
+	/// presented: `Ok` once each is granted, in band or as a later dial's connection credential.
+	///
+	/// A token the set kept counts only once refused, and nothing is re-checked after the
+	/// answer. The peer's refusal is a [`MoqError::Protocol`] carrying its code,
+	/// [`MoqError::Unsupported`] when the session cannot carry an in-band token, and the
+	/// connection's end, such as a refused dial, is its close reason.
+	pub async fn answered(&self) -> Result<(), MoqError> {
+		crate::ffi::run(self.inner.answered()).await
+	}
+}
+
 /// A snapshot of connection statistics for a [`MoqSession`].
 ///
 /// Each field is `None` when the transport backend doesn't report that metric (native QUIC
-/// reports all of them; the browser WebTransport reports few or none), or when it isn't yet
+/// reports all of them), or when it isn't yet
 /// available (e.g. `estimated_send_rate_bps` before the congestion controller has a window). A `None` is
 /// not the same as a zero value.
 #[derive(uniffi::Record)]
 pub struct MoqConnectionStats {
-	/// Smoothed round-trip time, in microseconds.
-	pub rtt_us: Option<u64>,
+	/// Smoothed round-trip time.
+	pub rtt: Option<Duration>,
 	/// Estimated send bandwidth from the congestion controller, in bits per second.
 	pub estimated_send_rate_bps: Option<u64>,
-	/// Estimated receive bandwidth from MoQ PROBE, in bits per second.
-	pub estimated_recv_rate_bps: Option<u64>,
 	/// Total bytes sent, including retransmissions and overhead.
 	pub bytes_sent: Option<u64>,
 	/// Total bytes received, including duplicates and overhead.
@@ -672,81 +782,220 @@ pub struct MoqConnectionStats {
 	pub packets_received: Option<u64>,
 	/// Total datagrams detected as lost.
 	pub packets_lost: Option<u64>,
+	/// The protocol version the connection negotiated, spelled like
+	/// [`MoqClientConfig::versions`]. Sampled with the rest, so a reconnect can't pair one
+	/// connection's version with another's numbers.
+	#[uniffi(default = None)]
+	pub version: Option<String>,
+	/// Total datagrams received for a subscription with no datagram track: one the session
+	/// doesn't know, has ended, or whose answer it hasn't received. `None` on a version
+	/// without datagrams: moq-transport and moq-lite before 05.
+	#[uniffi(default = None)]
+	pub datagrams_unrouted: Option<u64>,
 }
 
-impl From<moq_net::session::Stats> for MoqConnectionStats {
-	fn from(stats: moq_net::session::Stats) -> Self {
+impl MoqConnectionStats {
+	fn new(stats: moq_net::session::Stats, version: Option<moq_net::Version>) -> Self {
 		Self {
-			rtt_us: stats.rtt.map(|d| d.as_micros() as u64),
+			rtt: stats.rtt.map(crate::ffi::duration),
 			estimated_send_rate_bps: stats.estimated_send_rate.map(moq_net::bandwidth::Rate::as_bps),
-			estimated_recv_rate_bps: stats.estimated_recv_rate.map(moq_net::bandwidth::Rate::as_bps),
 			bytes_sent: stats.bytes_sent,
 			bytes_received: stats.bytes_received,
 			bytes_lost: stats.bytes_lost,
 			packets_sent: stats.packets_sent,
 			packets_received: stats.packets_received,
 			packets_lost: stats.packets_lost,
+			version: version.map(|version| version.to_string()),
+			datagrams_unrouted: stats.datagrams_unrouted,
 		}
 	}
 }
 
-/// A connection lifecycle transition reported by [`MoqSession::status`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
-pub enum MoqConnectionStatus {
-	/// A session connected (the first connect, or a reconnect after a drop).
-	Connected,
-	/// The session dropped; a reconnect attempt follows.
-	Disconnected,
-	/// The peer sent a GOAWAY; the replacement is being dialed while the old
-	/// session keeps serving.
-	Migrating,
+/// Where a connection is in its lifecycle, with the data that phase carries.
+#[derive(Debug, uniffi::Enum)]
+pub enum MoqConnectionPhase {
+	/// No session has connected yet.
+	Connecting {
+		/// The latest failed dial, or none before the first one fails.
+		failure: Option<MoqError>,
+	},
+	/// A session is serving: its peer accepted the credential, or on moq-lite 03/04, which
+	/// never answer it, the session stayed up 1s. A refused session never reaches this phase.
+	Connected {
+		/// The live session's negotiated version, spelled like `moq-lite-03`.
+		version: String,
+	},
+	/// No session is serving while a native connection redials.
+	Disconnected {
+		/// Why nothing serves: the last session's close reason or the latest failed dial.
+		failure: Option<MoqError>,
+	},
+	/// The old session serves while its replacement dials.
+	Migrating {
+		/// The serving session's negotiated version.
+		version: String,
+		/// The replacement's latest failed dial.
+		failure: Option<MoqError>,
+	},
+	/// The connection has stopped for good.
+	Closed {
+		/// The terminal error, or none after a local close.
+		failure: Option<MoqError>,
+	},
+	/// A phase this version of the bindings cannot name yet.
+	Unknown,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-impl From<moq_tokio::Status> for MoqConnectionStatus {
-	fn from(status: moq_tokio::Status) -> Self {
-		match status {
-			moq_tokio::Status::Connected => Self::Connected,
-			moq_tokio::Status::Disconnected => Self::Disconnected,
-			// A future unknown status means the loop is between the known states;
-			// Migrating is the "still served, in flux" bucket.
-			_ => Self::Migrating,
+/// One coherent connection lifecycle observation.
+#[derive(Debug, uniffi::Record)]
+pub struct MoqConnectionState {
+	/// An opaque revision to pass back to `state_changed` on this session.
+	pub revision: u64,
+	/// How many sessions have connected, including replacements.
+	pub connects: u64,
+	/// The current lifecycle phase and its data.
+	pub phase: MoqConnectionPhase,
+}
+
+impl From<moq_tokio::connection::Observation> for MoqConnectionState {
+	fn from(state: moq_tokio::connection::Observation) -> Self {
+		use moq_tokio::connection::Phase;
+		let failure = |failure: Option<moq_tokio::Error>| failure.map(map_closed_error);
+		Self {
+			revision: state.revision,
+			connects: state.connects,
+			phase: match state.phase {
+				Phase::Connecting { failure: err, .. } => MoqConnectionPhase::Connecting { failure: failure(err) },
+				Phase::Connected { version, .. } => MoqConnectionPhase::Connected {
+					version: version.to_string(),
+				},
+				Phase::Disconnected { failure: err, .. } => MoqConnectionPhase::Disconnected { failure: failure(err) },
+				Phase::Migrating {
+					version, failure: err, ..
+				} => MoqConnectionPhase::Migrating {
+					version: version.to_string(),
+					failure: failure(err),
+				},
+				Phase::Closed { failure: err, .. } => MoqConnectionPhase::Closed { failure: failure(err) },
+				// A phase this binding doesn't know yet reads as nothing serving.
+				_ => MoqConnectionPhase::Disconnected { failure: None },
+			},
 		}
 	}
 }
 
-/// What backs a [`MoqSession`]: a client connection (a loop that may redial) or
-/// a server-accepted session (one transport; the peer redialing yields a fresh
-/// `accept()`).
+/// What backs a [`MoqSession`]: a client connection (a loop that may redial), or a
+/// server-accepted session (one transport; the peer redialing yields a fresh `accept()`).
 #[derive(Clone)]
 enum Inner {
-	#[cfg(not(target_arch = "wasm32"))]
 	Connection(moq_tokio::Connection),
-	Session(moq_net::Session),
+	Session(Accepted),
 }
 
+#[derive(Clone)]
+struct Accepted {
+	session: moq_net::Session,
+}
+
+impl std::ops::Deref for Accepted {
+	type Target = moq_net::Session;
+	fn deref(&self) -> &Self::Target {
+		&self.session
+	}
+}
+
+impl Accepted {
+	fn state(&self) -> MoqConnectionState {
+		let mut closed = std::pin::pin!(self.closed::<()>());
+		let result = std::future::Future::poll(
+			closed.as_mut(),
+			&mut std::task::Context::from_waker(std::task::Waker::noop()),
+		);
+		let (revision, phase) = match result {
+			std::task::Poll::Pending => (
+				0,
+				MoqConnectionPhase::Connected {
+					version: self.session.version().to_string(),
+				},
+			),
+			std::task::Poll::Ready(result) => (1, MoqConnectionPhase::Closed { failure: result.err() }),
+		};
+		MoqConnectionState {
+			revision,
+			connects: 1,
+			phase,
+		}
+	}
+
+	async fn closed<T>(&self) -> Result<T, MoqError> {
+		Err(self.session.closed().await.into())
+	}
+
+	async fn close(self) -> Result<(), MoqError> {
+		let result = self.session.close().await;
+		result.map_err(Into::into)
+	}
+}
+
+/// An owned drain; dropping its waiter or the foreign session cannot cancel it.
+#[derive(Clone)]
+struct Shutdown {
+	result: kio::Consumer<Option<Result<(), MoqError>>>,
+	task: crate::ffi::Background,
+}
+
+impl Shutdown {
+	async fn finished(&self) -> Result<(), MoqError> {
+		// Publish a background panic before reading the channel it dropped.
+		self.task.finished().await?;
+		// The drain is a root child, so its wake must not run the host's continuation there.
+		crate::ffi::host(self.result.wait(|result| match &**result {
+			Some(result) => std::task::Poll::Ready(result.clone()),
+			None => std::task::Poll::Pending,
+		}))
+		.await
+		.map_err(|_| MoqError::Cancelled)?
+	}
+}
+
+/// How this handle ended the session, which decides what a requested drain reports.
+enum Ending {
+	Open,
+	/// [`MoqSession::cancel`] aborted the session; `drain` records a later [`MoqSession::shutdown`],
+	/// which reports `err` rather than racing the abort.
+	Cancelled {
+		err: MoqError,
+		drain: bool,
+	},
+	/// [`MoqSession::shutdown`] started a drain; `cancelled` records a later
+	/// [`MoqSession::cancel`], which interrupts it once.
+	Draining {
+		shutdown: Shutdown,
+		cancelled: bool,
+	},
+}
+
+/// A connection that exchanges broadcasts with a peer.
 #[derive(uniffi::Object)]
 pub struct MoqSession {
 	inner: Inner,
+	ending: std::sync::Mutex<Ending>,
 	/// Serializes `closed()` calls onto the FFI runtime; holds its own `Inner` clone
 	/// so a parked `closed()` doesn't block the rest of the surface.
 	closed: Task<Inner>,
-	/// Serializes `status()` calls, which need `&mut` for per-handle change tracking.
-	status: Task<Inner>,
 	publisher: Arc<MoqOriginProducer>,
 	consumer: Arc<MoqOriginConsumer>,
-	/// One allocator for the session. Every [`bandwidth`](Self::bandwidth) handle
+	/// One allocator for the session. Every [`allocator`](Self::allocator) handle
 	/// clones it, so they share one reservation registry.
-	bandwidth: Arc<MoqBandwidth>,
+	allocator: Arc<MoqAllocator>,
 }
 
 impl MoqSession {
 	/// Wrap a client connection (see [`MoqClient::connect`]).
-	#[cfg(not(target_arch = "wasm32"))]
 	pub(crate) fn connected(
 		connection: moq_tokio::Connection,
-		publish: moq_net::origin::Producer,
-		subscribe: moq_net::origin::Producer,
+		publish: crate::origin::Origin,
+		subscribe: crate::origin::Origin,
 	) -> Self {
 		Self::build(Inner::Connection(connection), publish, subscribe)
 	}
@@ -754,46 +1003,49 @@ impl MoqSession {
 	/// Wrap a server-accepted session (see `MoqServer::accept`).
 	pub(crate) fn accepted(
 		session: moq_net::Session,
-		publish: moq_net::origin::Producer,
-		subscribe: moq_net::origin::Producer,
+		publish: crate::origin::Origin,
+		subscribe: crate::origin::Origin,
 	) -> Self {
-		Self::build(Inner::Session(session), publish, subscribe)
+		Self::build(Inner::Session(Accepted { session }), publish, subscribe)
 	}
 
 	fn mint_allocator(inner: &Inner) -> moq_net::bandwidth::Allocator {
 		match inner {
 			// Persistent across reconnects: `None` while disconnected, then a grant
 			// again on the next connection. Reservations survive the gap.
-			#[cfg(not(target_arch = "wasm32"))]
-			Inner::Connection(connection) => moq_net::bandwidth::Allocator::new(connection.send_bandwidth()),
-			Inner::Session(session) => session
-				.send_bandwidth()
-				.map(moq_net::bandwidth::Allocator::new)
-				.unwrap_or_else(moq_net::bandwidth::Allocator::unlimited),
+			Inner::Connection(connection) => connection.allocator(),
+			Inner::Session(session) => session.allocator(),
 		}
 	}
 
-	fn build(inner: Inner, publish: moq_net::origin::Producer, subscribe: moq_net::origin::Producer) -> Self {
+	fn build(inner: Inner, publish: crate::origin::Origin, subscribe: crate::origin::Origin) -> Self {
 		// Eagerly wrap the wired origin sides so each publish()/consume()
 		// call hands back the same Arc. `publish` is published into; `subscribe`
 		// is where the remote's broadcasts land (read via its consumer view).
 		let publisher = Arc::new(MoqOriginProducer::from_inner(publish));
-		let consumer = Arc::new(MoqOriginConsumer::from_inner(subscribe.consume()));
-		let bandwidth = Arc::new(MoqBandwidth::new(Self::mint_allocator(&inner)));
+		let consumer = Arc::new(MoqOriginConsumer::from_inner(subscribe));
+		let allocator = Arc::new(MoqAllocator::new(Self::mint_allocator(&inner)));
 		Self {
 			inner: inner.clone(),
+			ending: std::sync::Mutex::new(Ending::Open),
 			closed: Task::new(inner.clone()),
-			status: Task::new(inner),
 			publisher,
 			consumer,
-			bandwidth,
+			allocator,
 		}
 	}
 
-	/// Abort the live transport (if any) with `err` and stop any reconnect loop.
+	async fn watch<T>(&self, future: impl std::future::Future<Output = Result<T, MoqError>>) -> Result<T, MoqError> {
+		self.publisher
+			.inner()
+			.driver
+			.watch(self.consumer.driver.supervise(future))
+			.await
+	}
+
+	/// Abort the live transport (if any) with `err` and stop any dial or reconnect loop.
 	fn teardown(&self, err: moq_net::Error) {
 		match &self.inner {
-			#[cfg(not(target_arch = "wasm32"))]
 			Inner::Connection(connection) => connection.abort(err),
 			Inner::Session(session) => session.abort(err),
 		}
@@ -804,11 +1056,12 @@ impl Drop for MoqSession {
 	fn drop(&mut self) {
 		let _guard = crate::ffi::enter();
 		// Close the transport while the runtime is entered. The backend spawns a
-		// lingering CLOSE task, which panics (aborting under panic=abort) if no reactor
-		// is in context. We can't leave this to the last `Session` clone's drop: clones
-		// live in the `closed`/`status` tasks and the connection state, released after
+		// lingering CLOSE task, which panics if no reactor is in context. We can't leave this to the last `Session` clone's drop: clones
+		// live in the `closed` task and the connection state, released after
 		// this guard, off-runtime. Close-once dedup then makes those trailing drops no-ops.
-		self.teardown(moq_net::Error::Cancel);
+		if matches!(self.ending.get_mut().unwrap(), Ending::Open) {
+			self.teardown(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		}
 	}
 }
 
@@ -819,99 +1072,154 @@ impl MoqSession {
 	/// A client session resolves when its connection stops for good: `Err` with the
 	/// terminal error when it gave up (retries exhausted, or the session's close reason
 	/// with reconnecting disabled), `Ok` after a local [`shutdown`](Self::shutdown) /
-	/// [`cancel`](Self::cancel). Transient drops the reconnect loop rides out do not
-	/// resolve this; watch [`status`](Self::status) for those. A server-accepted
-	/// session resolves with the session's close reason.
+	/// [`cancel`](Self::cancel), or the drain error if shutdown failed. A shutdown requested after
+	/// `cancel` reports the cancel's error. Transient drops the reconnect loop rides out do not
+	/// resolve this; watch [`state_changed`](Self::state_changed) for those. A server-accepted
+	/// session reports a requested drain's result, otherwise the session's close reason.
 	pub async fn closed(&self) -> Result<(), MoqError> {
 		// We have a task to run all of the closed calls juuuuust so they use the same tokio runtime.
-		self.closed
-			.run(|inner| async move {
+		let terminal = self
+			.watch(self.closed.run(|inner| async move {
 				match &*inner {
-					#[cfg(not(target_arch = "wasm32"))]
 					Inner::Connection(connection) => connection.closed().await.map_err(map_closed_error),
-					Inner::Session(session) => Err(session.closed().await.into()),
+					Inner::Session(session) => session.closed().await,
 				}
-			})
-			.await
+			}))
+			.await;
+		// The client loop can stop as soon as the drain starts. Serialize this read
+		// with publication so an existing waiter cannot miss the drain's result.
+		let shutdown = match &*self.ending.lock().unwrap() {
+			Ending::Open | Ending::Cancelled { drain: false, .. } => return terminal,
+			// A driver panic still outranks the cancel, as it would a drain's result.
+			Ending::Cancelled { err, drain: true } => {
+				return self
+					.publisher
+					.inner()
+					.driver
+					.check()
+					.and(self.consumer.driver.check())
+					.and(Err(err.clone()));
+			}
+			Ending::Draining { shutdown, .. } => shutdown.clone(),
+		};
+		shutdown.finished().await
 	}
 
-	/// Wait for the connection status to differ from the one this handle last reported.
-	///
-	/// A client session reports `Connected` first (the connect it was built from), then
-	/// follows the reconnect loop: `Disconnected` while redialing, `Connected` again on
-	/// success, `Migrating` during a GOAWAY handover. It returns an error once the
-	/// connection stops for good (same terminal result as [`closed`](Self::closed)).
-	/// A server-accepted session is a single transport, so its only transition is
-	/// terminal: this waits for the close and returns its reason.
-	///
-	/// This is the current status, not a queue of every edge: a drop that reconnects
-	/// before you ask again is coalesced away, so the outages it hides are the ones
-	/// that already healed. Don't count outages with it.
-	pub async fn status(&self) -> Result<MoqConnectionStatus, MoqError> {
-		self.status
-			.run(|mut inner| async move {
-				match &mut *inner {
-					#[cfg(not(target_arch = "wasm32"))]
-					Inner::Connection(connection) => Ok(connection.status().await.map_err(map_closed_error)?.into()),
-					Inner::Session(session) => Err(session.closed().await.into()),
-				}
-			})
-			.await
-	}
-
-	/// The connection epoch: 1 for the connect this session was built from, one more
-	/// on each reconnect. A server-accepted session is a single transport, so it stays 1.
-	///
-	/// The count pairs with [`status`](Self::status): a `Connected` transition whose
-	/// epoch grew is a reconnect, so a worker can log each one by number. Migrations
-	/// count too, since the replacement is a new session.
-	pub fn epoch(&self) -> u64 {
+	/// Read the connection lifecycle fields together without advancing any watcher.
+	pub fn state(&self) -> MoqConnectionState {
+		let _runtime = crate::ffi::enter();
 		match &self.inner {
-			#[cfg(not(target_arch = "wasm32"))]
-			Inner::Connection(connection) => connection.epoch(),
-			Inner::Session(_) => 1,
+			Inner::Connection(connection) => connection.monitor().state().into(),
+			Inner::Session(session) => session.state(),
 		}
 	}
 
-	/// Close the session with the given error code, stopping any reconnect loop.
+	/// Wait for a revision different from `after`, without sharing a cursor with other callers.
+	///
+	/// Pass the revision from this session's last snapshot. Changes between reading and
+	/// waiting are returned immediately; repeated failed dials advance it too. The final
+	/// snapshot reports `Closed`; waiting again at that revision returns the close reason.
+	pub async fn state_changed(&self, after: u64) -> Result<MoqConnectionState, MoqError> {
+		self.watch(Task::new(self.inner.clone()).run(|inner| async move {
+			match &*inner {
+				Inner::Connection(connection) => Ok(connection
+					.monitor()
+					.state_changed(after)
+					.await
+					.map_err(map_closed_error)?
+					.into()),
+				Inner::Session(session) => {
+					let state = session.state();
+					if state.revision != after {
+						return Ok(state);
+					}
+					if let MoqConnectionPhase::Closed { failure } = state.phase {
+						return Err(failure.unwrap_or(MoqError::Closed));
+					}
+					let _ = session.closed::<()>().await;
+					Ok(session.state())
+				}
+			}
+		}))
+		.await
+	}
+
+	/// Close the session with the given error code, stopping any reconnect loop. Only the first
+	/// cancel takes effect: a later one, whatever its code, does nothing.
 	pub fn cancel(&self, code: u32) {
 		let _guard = crate::ffi::enter();
-		self.teardown(moq_net::SessionError::from_code(code).into());
+		// Code 0 is a clean close, which the session itself reports as `Session(Cancel)`: `Closed`.
+		let err: moq_net::Error = moq_net::SessionError::from_code(code).into();
+		let mut ending = self.ending.lock().unwrap();
+		match &mut *ending {
+			Ending::Open => {
+				*ending = Ending::Cancelled {
+					err: err.clone().into(),
+					drain: false,
+				}
+			}
+			// The first cancel's code is the one the peer sees, so a later one sends nothing.
+			Ending::Cancelled { .. } | Ending::Draining { cancelled: true, .. } => return,
+			// A cancel still interrupts a drain.
+			Ending::Draining { cancelled, .. } => *cancelled = true,
+		}
+		drop(ending);
+		self.teardown(err);
 		// NOTE: we don't abort the closed Task; the teardown above resolves it
 		// (with the close reason, or Ok once the connection loop stops).
 	}
 
-	/// Graceful shutdown. Equivalent to `cancel(0)`. Documents the
-	/// convention that code 0 means "no error" so callers don't have to
-	/// pick one. Named `shutdown` (not `close`) because UniFFI's Kotlin
-	/// generator already emits an `AutoCloseable.close()` that releases
-	/// the FFI handle, and shadowing it would silently mean a different
-	/// thing per binding.
-	pub fn shutdown(&self) {
-		self.cancel(0);
-	}
-
-	/// Drain finished tracks within one second, then close, returning any drain error.
+	/// Request a draining close now; wait for its result with [`closed`](Self::closed).
 	///
-	/// Finish or abort live tracks first; [`shutdown`](Self::shutdown) and
-	/// [`cancel`](Self::cancel) stay immediate. Explicit `moq-lite-07-wip` waits for
-	/// the peer to receive the tail. Older Lite versions, including the default
-	/// lite-06, wait only for transport ACKs. moq-transport (IETF) closes without waiting.
-	pub async fn drain(&self) -> Result<(), MoqError> {
-		let inner = self.inner.clone();
-		crate::ffi::detached(async move {
-			match inner {
-				#[cfg(not(target_arch = "wasm32"))]
-				Inner::Connection(connection) => connection.close().await.map_err(map_closed_error),
-				Inner::Session(session) => session.close().await.map_err(MoqError::from),
+	/// Finish or close live tracks first. The request survives disposal of this
+	/// handle or a `closed()` waiter; repeated requests share the same drain.
+	/// `cancel` stays immediate; after it, this drains nothing and `closed()` reports the
+	/// cancel. The name avoids Kotlin's generated `AutoCloseable.close()`, which releases
+	/// the handle.
+	/// `moq-lite-05` and newer wait for the peer to receive the tail; older Lite
+	/// versions and IETF wait only for transport ACKs.
+	/// A drain that takes longer than one second ends with a delivery timeout.
+	pub fn shutdown(&self) {
+		let _guard = crate::ffi::enter();
+		let mut ending = self.ending.lock().unwrap();
+		match &mut *ending {
+			Ending::Open => {}
+			Ending::Cancelled { drain, .. } => {
+				*drain = true;
+				return;
 			}
-		})
-		.await
+			Ending::Draining { .. } => return,
+		}
+		let result = kio::Producer::new(None);
+		let receiver = result.consume();
+		let inner = self.inner.clone();
+		// Keep the origins, not just the connection, alive through the drain.
+		let publisher = self.publisher.clone();
+		let consumer = self.consumer.clone();
+		let task = crate::ffi::spawn(async move {
+			let completed = match inner {
+				Inner::Connection(connection) => connection.close().await.map_err(map_closed_error),
+				Inner::Session(session) => session.close().await,
+			};
+			let completed = publisher
+				.inner()
+				.driver
+				.check()
+				.and(consumer.driver.check())
+				.and(completed);
+			*result
+				.write()
+				.unwrap_or_else(|_| unreachable!("the drain owns its completion")) = Some(completed);
+		});
+		*ending = Ending::Draining {
+			shutdown: Shutdown { result: receiver, task },
+			cancelled: false,
+		};
 	}
 
 	/// The publish-side origin: where local broadcasts get advertised
 	/// to the remote. Either the producer the caller wired via
-	/// `set_publish` / `set_consume` before connect/accept, or one
+	/// client config or request accept arguments, or one
 	/// auto-created if neither was set.
 	pub fn publish(&self) -> Arc<MoqOriginProducer> {
 		self.publisher.clone()
@@ -919,7 +1227,7 @@ impl MoqSession {
 
 	/// The subscribe-side origin: a read handle for receiving
 	/// announcements pushed by the remote. Either derived from the
-	/// origin the caller wired via `set_consume`, or auto-created if
+	/// consume origin the caller supplied, or auto-created if
 	/// neither was set.
 	pub fn consume(&self) -> Arc<MoqOriginConsumer> {
 		self.consumer.clone()
@@ -933,8 +1241,77 @@ impl MoqSession {
 	/// reconnects: the grant is `None` while disconnected and resumes on the
 	/// next connection. An accepted session with no congestion estimate mints
 	/// an unlimited allocator, which reports `None` for every reservation.
-	pub fn bandwidth(&self) -> Arc<MoqBandwidth> {
-		self.bandwidth.clone()
+	pub fn allocator(&self) -> Arc<MoqAllocator> {
+		self.allocator.clone()
+	}
+
+	/// The session's viewers, used to divide the connection's receive estimate among
+	/// the broadcasts watched over it.
+	///
+	/// Every call returns a handle to the same registry, and the session sends what its
+	/// viewers add up to as its PROBE target. A client handle survives reconnects: a
+	/// viewer reads `None` while disconnected and resumes on the next connection.
+	pub fn viewers(&self) -> Arc<crate::bandwidth::MoqViewers> {
+		Arc::new(crate::bandwidth::MoqViewers::new(match &self.inner {
+			Inner::Connection(connection) => connection.viewers(),
+			Inner::Session(session) => session.viewers(),
+		}))
+	}
+
+	/// Follow the grant the peer gave this session.
+	///
+	/// Every call returns an independent consumer. A client session's grant follows each
+	/// reconnect, reading `None` while offline.
+	pub fn grants(&self) -> Arc<MoqGrantConsumer> {
+		Arc::new(MoqGrantConsumer::new(&match &self.inner {
+			Inner::Connection(connection) => connection.auth(),
+			Inner::Session(session) => session.auth(),
+		}))
+	}
+
+	/// Present a request token on this session, for a route or claim to carry with
+	/// `set_auth`.
+	///
+	/// On moq-transport it rides each naming route's announcing request as its
+	/// `AUTHORIZATION TOKEN`; on moq-lite it needs AUTH, where it earns a grant on the
+	/// session. A client session presents it again on every reconnect, and with no session
+	/// live it waits for the next one. Learn the peer's verdict with
+	/// [`MoqCredential::answered`].
+	///
+	/// Errors with `Config` for an empty token, and with the session's end once it closed.
+	pub fn credential(&self, token: String) -> Result<Arc<MoqCredential>, MoqError> {
+		let _guard = crate::ffi::enter();
+		if token.is_empty() {
+			return Err(MoqError::Config {
+				reason: "a token cannot be empty".into(),
+			});
+		}
+		let auth = match &self.inner {
+			Inner::Connection(connection) => connection.auth(),
+			Inner::Session(session) => session.auth(),
+		};
+		Ok(Arc::new(MoqCredential::new(auth.add(token)?)))
+	}
+
+	/// The credentials a client session presents, to replace while it runs.
+	///
+	/// `None` for a server-accepted session, which presents none.
+	pub fn tokens(&self) -> Option<Arc<MoqTokens>> {
+		match &self.inner {
+			Inner::Connection(connection) => Some(Arc::new(MoqTokens {
+				inner: connection.tokens(),
+			})),
+			Inner::Session(_) => None,
+		}
+	}
+
+	/// Hold receive-estimate demand until the returned consumer is released.
+	pub fn recv_bandwidth(&self) -> Option<Arc<crate::bandwidth::MoqBandwidthConsumer>> {
+		let consumer = match &self.inner {
+			Inner::Connection(connection) => Some(connection.recv_bandwidth()),
+			Inner::Session(session) => session.recv_bandwidth(),
+		}?;
+		Some(Arc::new(crate::bandwidth::MoqBandwidthConsumer::new(consumer)))
 	}
 
 	/// Snapshot the current connection statistics (RTT, bandwidth estimates,
@@ -943,14 +1320,15 @@ impl MoqSession {
 	/// Individual fields are `None` when the transport backend doesn't report
 	/// them, or (on a client session) while the connection is between sessions;
 	/// see [`MoqConnectionStats`].
+	/// Reading statistics does not request receive estimates.
 	pub fn stats(&self) -> MoqConnectionStats {
 		let _guard = crate::ffi::enter();
 		match &self.inner {
-			#[cfg(not(target_arch = "wasm32"))]
-			Inner::Connection(connection) => connection.monitor().stats(),
-			Inner::Session(session) => Some(session.stats()),
+			Inner::Connection(connection) => match connection.monitor().snapshot() {
+				Some(snapshot) => MoqConnectionStats::new(snapshot.stats, Some(snapshot.version)),
+				None => MoqConnectionStats::new(Default::default(), None),
+			},
+			Inner::Session(session) => MoqConnectionStats::new(session.stats(), Some(session.version())),
 		}
-		.unwrap_or_default()
-		.into()
 	}
 }

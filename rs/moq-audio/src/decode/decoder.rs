@@ -1,26 +1,22 @@
 //! Audio decoder front end.
 //!
 //! Mirror of [`encode::Encoder`](crate::encode::Encoder): opens a
-//! [`Backend`](super::backend::Backend) for the catalog codec and trims its
+//! [backend](super::backend::Backend) for the catalog codec and trims its
 //! startup delay, producing interleaved `f32` PCM.
 
 use super::Decoded;
-use super::backend::{self, Backend};
+use super::backend;
 use crate::{Error, Layout};
 
 /// Decoder backend selection.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum Kind {
+pub enum Backend {
 	/// Prefer a platform decoder, falling back to software.
 	#[default]
 	Auto,
 	/// Require a software backend.
 	Software,
-	/// Require the track to be this codec, by its lowercase name: `"opus"`,
-	/// `"pcm"`, or `"aac"`. Any other codec is refused. The library still picks
-	/// the backend, platform first.
-	Named(String),
 }
 
 /// Low-level decoder configuration.
@@ -28,7 +24,7 @@ pub enum Kind {
 #[non_exhaustive]
 pub struct Config {
 	/// Backend selection policy.
-	pub kind: Kind,
+	pub backend: Backend,
 }
 
 impl Config {
@@ -43,7 +39,7 @@ impl Config {
 /// The bring-your-own-payload layer under [`Consumer`](super::Consumer): use it
 /// when the packets don't come from a plain track subscription.
 pub struct Decoder {
-	backend: Box<dyn Backend>,
+	backend: Box<dyn backend::Backend>,
 	/// Startup delay in native-rate frames, and how much of it is left to trim.
 	delay: usize,
 	delay_remaining: usize,
@@ -56,7 +52,8 @@ impl Decoder {
 	/// `description` declares, refusing a malformed head; without a description
 	/// it takes the catalog's channel count and applies neither. PCM uses the
 	/// catalog fields directly and requires an absent `description`. AAC reads
-	/// its AudioSpecificConfig, synthesizing one from the catalog when absent.
+	/// its AudioSpecificConfig; without one, legacy and LOC packets carry ADTS headers,
+	/// while demuxed CMAF samples remain raw.
 	pub fn new(catalog: &hang::catalog::AudioConfig, config: &Config) -> Result<Self, Error> {
 		let backend = backend::open(catalog, config)?;
 		let delay = backend.delay();
@@ -84,7 +81,7 @@ impl Decoder {
 
 	/// Reset codec history and reapply startup delay for a new discontinuous epoch.
 	pub fn reset(&mut self) -> Result<(), Error> {
-		self.reset_prediction()?;
+		self.backend.reset()?;
 		self.reapply_delay();
 		Ok(())
 	}
@@ -94,9 +91,9 @@ impl Decoder {
 		self.delay_remaining = self.delay;
 	}
 
-	/// Reset codec prediction after packet loss without reapplying stream startup delay.
-	pub(super) fn reset_prediction(&mut self) -> Result<(), Error> {
-		self.backend.reset()
+	/// Whether an empty packet now conceals one lost packet.
+	pub(super) fn conceals(&self) -> bool {
+		self.backend.conceals()
 	}
 
 	/// How much startup delay is still to be trimmed, in native-rate frames.
@@ -108,22 +105,63 @@ impl Decoder {
 		self.delay_remaining
 	}
 
-	/// Decode one packet into interleaved `f32` PCM and report its codec activity.
+	/// Submit one packet, whose interleaved `f32` PCM [`receive`](Self::receive)
+	/// returns.
+	///
+	/// A codec that pipelines holds a packet's samples past later packets;
+	/// libopus, PCM, and symphonia ready exactly one output per packet at once.
+	/// Call [`flush`](Self::flush) after the last packet for whatever is still held.
 	///
 	/// An empty Opus packet marks one lost packet and conceals as much audio as the
 	/// last packet that decoded held, so a lost 20 ms packet yields 20 ms. It is
-	/// refused with [`Error::Decode`] before any packet has decoded, since there is
-	/// no length to conceal. Loss during DTX remains classified as DTX, while loss
-	/// during active audio remains active.
-	pub fn decode(&mut self, packet: &[u8]) -> Result<Decoded, Error> {
-		let mut decoded = self.backend.decode(packet)?;
+	/// refused with [`Error::Decode`] before any packet has decoded since the last
+	/// [`reset`](Self::reset), since there is no length to conceal. Loss during DTX
+	/// remains classified as DTX, while loss during active audio remains active.
+	pub fn decode(&mut self, packet: &[u8]) -> Result<(), Error> {
+		self.backend.decode(packet)
+	}
+
+	/// Pop the oldest ready output in stream order, with its codec activity and
+	/// any startup delay left trimmed off, or `None` while the codec holds the rest.
+	///
+	/// Call until `None` after each [`decode`](Self::decode) or [`flush`](Self::flush).
+	pub fn receive(&mut self) -> Result<Option<Decoded>, Error> {
+		let Some(mut output) = self.backend.receive()? else {
+			return Ok(None);
+		};
 		let channels = self.backend.layout().channels() as usize;
-		let trim = self.delay_remaining.min(decoded.samples.len() / channels);
+		let trim = self.delay_remaining.min(output.samples.len() / channels);
 		if trim > 0 {
-			decoded.samples.drain(..trim * channels);
+			output.samples.drain(..trim * channels);
 			self.delay_remaining -= trim;
 		}
-		Ok(decoded)
+		Ok(Some(output))
+	}
+
+	/// Mark the end of input, once the stream has ended or before a boundary its
+	/// output has to respect, so [`receive`](Self::receive) returns every output
+	/// the codec still holds. Packets decoded afterwards start new input.
+	pub fn flush(&mut self) -> Result<(), Error> {
+		self.backend.flush()
+	}
+
+	/// Submit `packet` and take every output it readied.
+	#[cfg(test)]
+	pub(crate) fn decode_all(&mut self, packet: &[u8]) -> Result<Vec<Decoded>, Error> {
+		self.decode(packet)?;
+		self.ready()
+	}
+
+	/// Flush and take every output the codec held.
+	#[cfg(test)]
+	pub(crate) fn flush_all(&mut self) -> Result<Vec<Decoded>, Error> {
+		self.flush()?;
+		self.ready()
+	}
+
+	#[cfg(test)]
+	fn ready(&mut self) -> Result<Vec<Decoded>, Error> {
+		std::iter::from_fn(|| self.receive().transpose()).collect()
 	}
 }
 
@@ -141,21 +179,124 @@ pub(crate) mod tests {
 	/// then stripping the ADTS header off each frame, since the wire carries raw
 	/// AAC. These are frames 2 to 4, past the encoder's priming. lavfi's sine is
 	/// an eighth of full scale, which is what the volume filter is undoing.
-	#[cfg(feature = "aac")]
 	const AAC_DESCRIPTION: &[u8] = b"\x12\x08";
 
-	#[cfg(feature = "aac")]
 	const AAC_FRAMES: [&[u8]; 3] = [
 		b"\x01\x52\xf2\x8b\x1a\xd7\x8e\x7b\xfd\xa7\xef\xe7\xe3\x55\xd3\x4d\x2f\x55\x2e\x47\x1c\x92\x49\x11\x20\x77\x3f\xbe\x74\xdd\x99\xb3\x7b\xfb\x90\xc9\xf0\x61\x9f\xdc\x0c\x9f\x06\x19\xfd\xe1\x1f\x1f\x00\x67\xf7\x03\x87\xc0\x19\xfd\xc0\xc9\xf0\x07",
 		b"\x01\x1e\x32\x89\xe2\x9d\x6b\x33\xe7\xff\xe2\xfe\xbf\xfa\xff\xe7\x2f\x8b\xd5\xd5\xe7\x5f\x3f\x59\xeb\xf1\xcb\xba\xa5\x5e\x52\x4a\xbd\x8d\x74\x50\x8c\x08\xa8\xa0\xd4\x51\x40\xa1\x86\x5d\x06\xb4\x6c\x32\xe6\x25\x9a\x66\x75\xcd\xf9\xbf\x6f\x83\xb7\x53\x80",
 		b"\x01\x1e\x32\x8a\x22\x7d\x40\x87\x48\xdb\xdf\xff\xf9\x4f\xff\x87\xde\xef\x8b\xeb\x1e\x77\x5d\xfc\x67\x8f\x8c\x77\x8a\xd6\x29\x96\x1f\x29\xe7\x39\xd4\x53\xcf\x3c\xf3\xce\x79\xd4\x27\x9c\xf5\x65\x2a\x9b\xe9\x80\xb7\xba\xa9\xf9\x58\xc7\x3c\x58\x27\x8a\x60\xa1\x57",
 	];
 
-	#[cfg(feature = "aac")]
 	fn aac_catalog() -> hang::catalog::AudioConfig {
 		let mut catalog = hang::catalog::AudioConfig::new(hang::catalog::AAC { profile: 2 }, 44_100, 1);
 		catalog.description = Some(bytes::Bytes::from_static(AAC_DESCRIPTION));
 		catalog
+	}
+
+	/// Decodes each byte to one mono sample of its value, and pipelines like a
+	/// platform decoder: it holds every other packet's output and releases it with
+	/// the next, so submissions alternate between readying no output and two.
+	struct Pipelined {
+		held: Option<Decoded>,
+		ready: std::collections::VecDeque<Decoded>,
+	}
+
+	/// Frames of startup delay [`Pipelined`] declares.
+	const PIPELINED_DELAY: usize = 3;
+
+	impl backend::Backend for Pipelined {
+		fn decode(&mut self, packet: &[u8]) -> Result<(), Error> {
+			let output = Decoded {
+				samples: packet.iter().map(|&byte| f32::from(byte)).collect(),
+				activity: crate::Activity::Active,
+			};
+			match self.held.take() {
+				Some(held) => self.ready.extend([held, output]),
+				None => self.held = Some(output),
+			}
+			Ok(())
+		}
+
+		fn receive(&mut self) -> Result<Option<Decoded>, Error> {
+			Ok(self.ready.pop_front())
+		}
+
+		fn flush(&mut self) -> Result<(), Error> {
+			self.ready.extend(self.held.take());
+			Ok(())
+		}
+
+		fn reset(&mut self) -> Result<(), Error> {
+			self.held = None;
+			self.ready.clear();
+			Ok(())
+		}
+
+		fn sample_rate(&self) -> u32 {
+			48_000
+		}
+
+		fn layout(&self) -> Layout {
+			Layout::Mono
+		}
+
+		fn delay(&self) -> usize {
+			PIPELINED_DELAY
+		}
+
+		fn name(&self) -> &str {
+			"pipelined"
+		}
+	}
+
+	fn pipelined() -> Decoder {
+		Decoder {
+			backend: Box::new(Pipelined {
+				held: None,
+				ready: Default::default(),
+			}),
+			delay: PIPELINED_DELAY,
+			delay_remaining: PIPELINED_DELAY,
+		}
+	}
+
+	fn samples(outputs: Vec<Decoded>) -> Vec<Vec<f32>> {
+		outputs.into_iter().map(|output| output.samples).collect()
+	}
+
+	/// Held output comes back in order, the startup delay is trimmed across
+	/// outputs as they emerge rather than as packets arrive, and `flush` returns
+	/// the tail while leaving the decoder usable.
+	#[test]
+	fn held_output_is_trimmed_in_order_and_flushed() {
+		let mut decoder = pipelined();
+		assert!(decoder.decode_all(&[1, 1]).unwrap().is_empty());
+		assert_eq!(decoder.delay_remaining(), PIPELINED_DELAY, "nothing emerged to trim");
+
+		// Three frames of delay take all of the first output and one of the second.
+		assert_eq!(samples(decoder.decode_all(&[2, 2]).unwrap()), [vec![], vec![2.0]]);
+		assert_eq!(decoder.delay_remaining(), 0);
+
+		assert!(decoder.decode_all(&[3, 3]).unwrap().is_empty());
+		assert_eq!(samples(decoder.flush_all().unwrap()), [vec![3.0, 3.0]]);
+		assert!(decoder.flush_all().unwrap().is_empty());
+
+		assert!(decoder.decode_all(&[4]).unwrap().is_empty());
+		assert_eq!(samples(decoder.decode_all(&[5]).unwrap()), [vec![4.0], vec![5.0]]);
+	}
+
+	/// A reset drops held output and reapplies the startup delay to what follows.
+	#[test]
+	fn reset_drops_held_output() {
+		let mut decoder = pipelined();
+		assert!(decoder.decode_all(&[1; 4]).unwrap().is_empty());
+		assert_eq!(samples(decoder.decode_all(&[2; 4]).unwrap()), [vec![1.0], vec![2.0; 4]]);
+		assert!(decoder.decode_all(&[3; 4]).unwrap().is_empty());
+
+		decoder.reset().unwrap();
+		assert!(decoder.flush_all().unwrap().is_empty());
+		assert!(decoder.decode_all(&[4; 4]).unwrap().is_empty());
+		assert_eq!(samples(decoder.flush_all().unwrap()), [vec![4.0]]);
 	}
 
 	/// The published `Decoder` was unwind safe before it boxed a backend; keep it so.
@@ -165,7 +306,6 @@ pub(crate) mod tests {
 		assert_unwind_safe::<Decoder>();
 	}
 
-	#[cfg(feature = "aac")]
 	#[test]
 	fn aac_decodes_a_sine() {
 		let mut decoder = Decoder::new(&aac_catalog(), &Config::default()).unwrap();
@@ -175,7 +315,7 @@ pub(crate) mod tests {
 
 		let decoded: Vec<Vec<f32>> = AAC_FRAMES
 			.iter()
-			.map(|frame| decoder.decode(frame).unwrap().samples)
+			.map(|frame| crate::single(decoder.decode_all(frame).unwrap()).samples)
 			.collect();
 
 		// AAC-LC frames are 1024 samples each, whatever the packet size.
@@ -191,7 +331,6 @@ pub(crate) mod tests {
 		assert!((0.65..0.8).contains(&rms), "expected a full-scale sine, got {rms} RMS");
 	}
 
-	#[cfg(feature = "aac")]
 	#[test]
 	fn aac_reports_a_truncated_packet_as_decode() {
 		let mut decoder = Decoder::new(&aac_catalog(), &Config::default()).unwrap();
@@ -200,16 +339,72 @@ pub(crate) mod tests {
 		assert!(matches!(decoder.decode(truncated), Err(Error::Decode(_))));
 	}
 
-	#[cfg(feature = "aac")]
 	#[test]
-	fn aac_synthesizes_a_missing_description() {
-		// An MSF catalog carries the shape in its own fields instead.
+	fn aac_without_a_description_refuses_raw_packets() {
 		let mut catalog = aac_catalog();
 		catalog.description = None;
 
 		let mut decoder = Decoder::new(&catalog, &Config::default()).unwrap();
 		assert_eq!(decoder.sample_rate(), 44_100);
-		assert_eq!(decoder.decode(AAC_FRAMES[0]).unwrap().samples.len(), 1024);
+		assert!(matches!(decoder.decode(AAC_FRAMES[0]), Err(Error::Decode(_))));
+	}
+
+	#[test]
+	fn aac_without_a_description_decodes_adts() {
+		let mut catalog = aac_catalog();
+		catalog.description = None;
+		for crc in [false, true] {
+			let mut adts = Decoder::new(&catalog, &Config::default()).unwrap();
+			let mut raw = Decoder::new(&aac_catalog(), &Config::default()).unwrap();
+			for frame in AAC_FRAMES {
+				let len = frame.len() + if crc { 9 } else { 7 };
+				let mut packet = vec![
+					0xff,
+					if crc { 0xf0 } else { 0xf1 },
+					0x50,
+					0x40 | (len >> 11) as u8,
+					(len >> 3) as u8,
+					((len & 7) << 5) as u8 | 0x1f,
+					0xfc,
+				];
+				if crc {
+					packet.extend_from_slice(&[0, 0]);
+				}
+				packet.extend_from_slice(frame);
+				let got = crate::single(adts.decode_all(&packet).unwrap()).samples;
+				let expected = crate::single(raw.decode_all(frame).unwrap()).samples;
+				assert!(got == expected, "ADTS framing changed decoded PCM");
+				for altered in [2, 3, 6] {
+					let mut invalid = packet.clone();
+					invalid[altered] ^= if altered == 2 {
+						4
+					} else if altered == 3 {
+						0xc0
+					} else {
+						1
+					};
+					assert!(matches!(adts.decode(&invalid), Err(Error::Decode(_))));
+				}
+				assert!(matches!(
+					adts.decode(&packet[..packet.len() - 1]),
+					Err(Error::Decode(_))
+				));
+			}
+		}
+	}
+
+	#[test]
+	fn cmaf_aac_samples_remain_raw_without_a_catalog_description() {
+		let mut catalog = aac_catalog();
+		catalog.description = None;
+		catalog.container = hang::catalog::Container::Cmaf {
+			init: bytes::Bytes::new(),
+		};
+		let mut decoder = Decoder::new(&catalog, &Config::default()).unwrap();
+		assert_eq!(
+			crate::single(decoder.decode_all(AAC_FRAMES[0]).unwrap()).samples.len(),
+			1024
+		);
 	}
 
 	/// A packet libopus rejects is that packet's problem, not the
@@ -230,14 +425,14 @@ pub(crate) mod tests {
 	/// Real Opus: 20 ms packets of a continuous 440 Hz sine, mono, from libopus
 	/// with its 312-sample lookahead.
 	pub(crate) fn opus_packets(count: usize) -> Vec<bytes::Bytes> {
-		let mut encoder = crate::encode::Encoder::new(&crate::encode::Settings::new(48_000, Layout::Mono)).unwrap();
+		let mut encoder = crate::encode::Encoder::new(&crate::encode::Config::new(48_000, Layout::Mono)).unwrap();
 		let frames = encoder.frame_size();
 		(0..count)
 			.map(|packet| {
 				let pcm: Vec<f32> = (packet * frames..(packet + 1) * frames)
 					.map(|i| (std::f32::consts::TAU * 440.0 * i as f32 / 48_000.0).sin() * 0.5)
 					.collect();
-				encoder.encode(&pcm).unwrap().payload
+				crate::single(encoder.encode_all(&pcm).unwrap()).payload
 			})
 			.collect()
 	}
@@ -265,8 +460,14 @@ pub(crate) mod tests {
 			assert_eq!(decoder.sample_rate(), 48_000, "input rate {input_rate}");
 
 			// The pre-skip is 48 kHz samples, trimmed once.
-			assert_eq!(decoder.decode(&packets[0]).unwrap().samples.len(), 960 - 312);
-			assert_eq!(decoder.decode(&packets[1]).unwrap().samples.len(), 960);
+			assert_eq!(
+				crate::single(decoder.decode_all(&packets[0]).unwrap()).samples.len(),
+				960 - 312
+			);
+			assert_eq!(
+				crate::single(decoder.decode_all(&packets[1]).unwrap()).samples.len(),
+				960
+			);
 		}
 	}
 
@@ -285,12 +486,102 @@ pub(crate) mod tests {
 		assert!(matches!(decoder.decode(&[]), Err(Error::Decode(_))));
 
 		for packet in &packets {
-			decoder.decode(packet).unwrap();
+			crate::single(decoder.decode_all(packet).unwrap());
 		}
-		assert_eq!(decoder.decode(&[]).unwrap().samples.len(), 960);
+		assert!(decoder.conceals());
+		assert_eq!(crate::single(decoder.decode_all(&[]).unwrap()).samples.len(), 960);
 
 		// Concealment doesn't change the length: the next loss is the same size.
-		assert_eq!(decoder.decode(&[]).unwrap().samples.len(), 960);
+		assert_eq!(crate::single(decoder.decode_all(&[]).unwrap()).samples.len(), 960);
+	}
+
+	/// A `Voice` encoder at `bitrate`, and the packets it codes from `frames` of a 440 Hz
+	/// sine at 0.35 RMS followed by `silent` frames of silence.
+	fn voice(bitrate: u64, frames: usize, silent: usize) -> (crate::encode::Encoder, Vec<crate::encode::Encoded>) {
+		let mut encoder = crate::encode::Encoder::new(&crate::encode::Config {
+			kind: Some(crate::encode::Kind::Voice),
+			bitrate: Some(moq_net::bandwidth::Rate::from_bps(bitrate)),
+			..crate::encode::Config::new(48_000, Layout::Mono)
+		})
+		.unwrap();
+		let size = encoder.frame_size();
+		let packets = (0..frames + silent)
+			.map(|frame| {
+				let pcm: Vec<f32> = (frame * size..(frame + 1) * size)
+					.map(|i| match frame < frames {
+						true => (std::f32::consts::TAU * 440.0 * i as f32 / 48_000.0).sin() * 0.5,
+						false => 0.0,
+					})
+					.collect();
+				crate::single(encoder.encode_all(&pcm).unwrap())
+			})
+			.collect();
+		(encoder, packets)
+	}
+
+	/// SILK and hybrid conceal a loss by fading the audio before it, as C libopus does,
+	/// rather than at full scale; a reset leaves nothing to conceal from.
+	#[test]
+	fn opus_conceals_silk_and_hybrid() {
+		// RFC 6716 §3.1: TOC configurations 0 to 11 are SILK, 12 to 15 hybrid.
+		for (bitrate, modes) in [(12_000, 0..12), (32_000, 12..16)] {
+			let (encoder, packets) = voice(bitrate, 10, 0);
+			let mut decoder = Decoder::new(&encoder.catalog(), &Config::default()).unwrap();
+			let mut last = Vec::new();
+			for packet in &packets {
+				assert!(
+					modes.contains(&(packet.payload[0] >> 3)),
+					"{bitrate}: mode {}",
+					packet.payload[0] >> 3
+				);
+				last = crate::single(decoder.decode_all(&packet.payload).unwrap()).samples;
+			}
+			let level = rms(&last);
+			assert!(decoder.conceals());
+
+			let concealed: Vec<f32> = (0..5)
+				.map(|_| rms(&crate::single(decoder.decode_all(&[]).unwrap()).samples))
+				.collect();
+			// Saturated concealment reads about 1.0 RMS.
+			assert!(
+				concealed.iter().all(|&rms| rms < 1.5 * level),
+				"{bitrate}: {level} then {concealed:?}"
+			);
+			assert!(
+				concealed[0] > 0.2 * level,
+				"{bitrate}: concealed silence, {concealed:?}"
+			);
+			assert!(concealed[4] < 0.5 * concealed[0], "{bitrate}: no fade, {concealed:?}");
+
+			decoder.reset().unwrap();
+			assert!(!decoder.conceals());
+			assert!(matches!(decoder.decode(&[]), Err(Error::Decode(_))));
+		}
+	}
+
+	/// libopus decodes a SILK or hybrid DTX packet as a loss, playing quiet comfort noise
+	/// rather than the full-scale noise a broken concealment would.
+	#[test]
+	fn opus_silk_dtx_is_quiet() {
+		for bitrate in [12_000, 32_000] {
+			let (encoder, packets) = voice(bitrate, 10, 40);
+			let mut decoder = Decoder::new(&encoder.catalog(), &Config::default()).unwrap();
+			let mut dtx = 0;
+			for packet in &packets {
+				let decoded = crate::single(decoder.decode_all(&packet.payload).unwrap());
+				if packet.payload.len() <= 2 {
+					dtx += 1;
+					assert!(decoded.activity.is_dtx());
+					let peak = decoded.samples.iter().fold(0f32, |peak, s| peak.max(s.abs()));
+					assert!(
+						peak < 0.05,
+						"{bitrate}: DTX packet {:?} peaks at {peak}",
+						packet.payload
+					);
+				}
+			}
+			assert!(dtx > 10, "{bitrate}: only {dtx} DTX packets");
+		}
 	}
 
 	#[test]
@@ -302,11 +593,11 @@ pub(crate) mod tests {
 			let mut decoder = Decoder::new(&opus_catalog(head), &Config::default()).unwrap();
 			let mut last = Vec::new();
 			for packet in &packets {
-				last = decoder.decode(packet).unwrap().samples;
+				last = crate::single(decoder.decode_all(packet).unwrap()).samples;
 			}
 			// A reset after loss keeps the gain.
 			decoder.reset().unwrap();
-			let reset = decoder.decode(&packets[4]).unwrap().samples;
+			let reset = crate::single(decoder.decode_all(&packets[4]).unwrap()).samples;
 			(rms(&last), rms(&reset))
 		};
 
@@ -360,7 +651,10 @@ pub(crate) mod tests {
 		let catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 24_000, 1);
 		let mut decoder = Decoder::new(&catalog, &Config::default()).unwrap();
 		assert_eq!(decoder.sample_rate(), 48_000);
-		assert_eq!(decoder.decode(&packets[0]).unwrap().samples.len(), 960);
+		assert_eq!(
+			crate::single(decoder.decode_all(&packets[0]).unwrap()).samples.len(),
+			960
+		);
 
 		let catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 6);
 		assert!(matches!(
@@ -403,32 +697,5 @@ pub(crate) mod tests {
 			Decoder::new(&catalog, &Config::default()),
 			Err(Error::Unsupported(_))
 		));
-	}
-
-	/// Published moq-audio accepts the codec's name, not a backend's.
-	#[cfg(feature = "aac")]
-	#[test]
-	fn named_aac_decodes_aac() {
-		let config = Config {
-			kind: Kind::Named("aac".into()),
-		};
-		assert!(Decoder::new(&aac_catalog(), &config).is_ok());
-
-		let config = Config {
-			kind: Kind::Named("opus".into()),
-		};
-		assert!(matches!(
-			Decoder::new(&aac_catalog(), &config),
-			Err(Error::Unsupported(_))
-		));
-	}
-
-	#[test]
-	fn refuses_unavailable_backend() {
-		let catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 2);
-		let config = Config {
-			kind: Kind::Named("missing".into()),
-		};
-		assert!(matches!(Decoder::new(&catalog, &config), Err(Error::Unsupported(_))));
 	}
 }

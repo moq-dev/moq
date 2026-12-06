@@ -5,28 +5,39 @@
 //! a push asks the lease to re-check now, and the server's reply is the verdict.
 //! One-shot HTTP and LAN peers are not sessions and stay out.
 
+use kio::clock::Wall;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use moq_auth::{Pattern, Peer, Request, Role, Transport};
+use moq_auth::{Peer, Request, Role, Transport};
+use moq_net::Prefix;
 use serde::{Deserialize, Serialize};
-use serde_with::{TimestampSeconds, serde_as};
+use serde_with::serde_as;
 
 /// The live sessions on this node, cloned into every connection and the
 /// internal listener.
 #[derive(Clone, Default)]
 pub struct Registry {
-	inner: Arc<Mutex<HashMap<String, Entry>>>,
+	inner: Arc<Mutex<Sessions>>,
+}
+
+/// Keyed by registration rather than [`Request::id`], so two live sessions that
+/// share an id (reused by a client or a buggy auth path) stay apart and each
+/// guard removes only its own.
+#[derive(Default)]
+struct Sessions {
+	entries: HashMap<u64, Entry>,
+	next: u64,
 }
 
 struct Entry {
 	request: Request,
-	started: SystemTime,
+	started: Wall,
+	closed: Arc<OnceLock<Wall>>,
 	handle: Handle,
 }
 
@@ -60,12 +71,17 @@ impl Handle {
 /// resolves when a push matches it.
 pub struct Registration {
 	registry: Registry,
-	id: String,
+	key: u64,
 	handle: Handle,
 	seen: AtomicU64,
+	closed: Arc<OnceLock<Wall>>,
 }
 
 impl Registration {
+	pub(crate) fn closed(&self) {
+		self.closed.get_or_init(kio::clock::wall);
+	}
+
 	/// Wait until a push has asked this session to re-check since the last observation.
 	pub async fn nudged(&self) {
 		let seen = self.seen.load(Ordering::Relaxed);
@@ -76,7 +92,12 @@ impl Registration {
 
 impl Drop for Registration {
 	fn drop(&mut self) {
-		self.registry.inner.lock().unwrap().remove(&self.id);
+		self.registry
+			.inner
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.entries
+			.remove(&self.key);
 	}
 }
 
@@ -89,20 +110,26 @@ impl Registry {
 	/// Track an admitted session until the returned guard is dropped.
 	pub fn register(&self, request: Request) -> Registration {
 		let handle = Handle::default();
-		let id = request.id.clone();
-		self.inner.lock().unwrap().insert(
-			id.clone(),
+		let closed = Arc::new(OnceLock::new());
+		let mut sessions = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+		let key = sessions.next;
+		sessions.next += 1;
+		sessions.entries.insert(
+			key,
 			Entry {
 				request,
-				started: SystemTime::now(),
+				started: kio::clock::wall(),
+				closed: closed.clone(),
 				handle: handle.clone(),
 			},
 		);
+		drop(sessions);
 		Registration {
 			registry: self.clone(),
-			id,
+			key,
 			handle,
 			seen: AtomicU64::new(0),
+			closed,
 		}
 	}
 
@@ -110,10 +137,11 @@ impl Registry {
 	pub fn list(&self, filter: &Filter) -> Vec<View> {
 		self.inner
 			.lock()
-			.unwrap()
+			.unwrap_or_else(PoisonError::into_inner)
+			.entries
 			.values()
 			.filter(|entry| filter.matches(&entry.request))
-			.map(|entry| View::from_session(&entry.request, entry.started))
+			.map(|entry| View::from_session(&entry.request, entry.started, entry.closed.get().copied()))
 			.collect()
 	}
 
@@ -121,10 +149,16 @@ impl Registry {
 	/// currently sit in the table.
 	pub fn revalidate(&self, filter: &Filter) -> Vec<String> {
 		let mut ids = Vec::new();
-		for (id, entry) in self.inner.lock().unwrap().iter() {
+		for entry in self
+			.inner
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.entries
+			.values()
+		{
 			if filter.matches(&entry.request) {
 				entry.handle.wake();
-				ids.push(id.clone());
+				ids.push(entry.request.id.clone());
 			}
 		}
 		ids
@@ -134,10 +168,11 @@ impl Registry {
 /// A partial request: every given field must match, and an empty filter is
 /// every session on this node.
 ///
-/// `id` and every scalar are exact. `path` is a [`Pattern`] against the dialed
-/// path. `remote` is an IP or CIDR with the port dropped and IPv4-mapped IPv6
+/// `id` and every scalar are exact. `prefix` matches the dialed path and every path
+/// beneath it. `remote` is an IP or CIDR with the port dropped and IPv4-mapped IPv6
 /// folded. `query` and `token` are not fields: they carry the credential.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Filter {
 	/// Session id.
 	pub id: Option<String>,
@@ -149,12 +184,12 @@ pub struct Filter {
 	pub remote: Option<Remote>,
 	/// The relay's local socket, exact including port.
 	pub local: Option<SocketAddr>,
-	/// SNI or the host the client addressed.
+	/// The SNI that selected the relay's certificate; sessions without one never match.
 	pub server_name: Option<String>,
 	/// Negotiated application protocol.
 	pub alpn: Option<String>,
-	/// Pattern matched against the dialed path.
-	pub path: Option<Pattern>,
+	/// A prefix covering the dialed path: it or any path beneath it.
+	pub prefix: Option<Prefix>,
 	/// SETUP role, when the client declared one.
 	pub role: Option<Role>,
 	/// Certificate SAN/CN/fingerprint.
@@ -167,11 +202,17 @@ pub struct Filter {
 
 /// An IP or a CIDR used to match a session's remote address.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Remote {
 	/// A single address; IPv4-mapped IPv6 folds to IPv4.
 	Ip(IpAddr),
 	/// A network; the session IP is folded the same way, then prefix-matched.
-	Cidr { addr: IpAddr, prefix: u8 },
+	Cidr {
+		/// The network address.
+		addr: IpAddr,
+		/// The prefix length in bits.
+		prefix: u8,
+	},
 }
 
 impl std::str::FromStr for Remote {
@@ -205,13 +246,14 @@ impl std::str::FromStr for Remote {
 }
 
 impl Filter {
-	/// Parse the query string both routes take. An unknown field is an error
-	/// naming it, never ignored; `query` is refused the same way.
+	/// Parse the query string both routes take. An unknown or repeated field is
+	/// an error naming it, never ignored; `query` is refused the same way.
 	pub fn from_query(query: Option<&str>) -> Result<Self, Error> {
 		let mut filter = Self::default();
 		let Some(query) = query.filter(|query| !query.is_empty()) else {
 			return Ok(filter);
 		};
+		let mut seen = std::collections::HashSet::new();
 		for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
 			match key.as_ref() {
 				"id" => filter.id = Some(value.into_owned()),
@@ -236,12 +278,15 @@ impl Filter {
 				}
 				"server_name" => filter.server_name = Some(value.into_owned()),
 				"alpn" => filter.alpn = Some(value.into_owned()),
-				"path" => {
-					filter.path = Some(value.parse().map_err(|_| Error::Invalid {
-						field: "path",
+				"prefix" => {
+					filter.prefix = Some(value.parse().map_err(|_| Error::Invalid {
+						field: "prefix",
 						value: value.into_owned(),
 					})?);
 				}
+				// It matched a wildcard pattern, so `path=demo` meant only `demo`: refused rather
+				// than read as a prefix, which would widen an exact revalidation to a subtree.
+				"path" => return Err(Error::Path),
 				"role" => {
 					filter.role = Some(parse_role(&value).ok_or_else(|| Error::Invalid {
 						field: "role",
@@ -252,6 +297,9 @@ impl Filter {
 				"tls.fingerprint" => filter.tls_fingerprint = Some(value.into_owned()),
 				"tls.issuer" => filter.tls_issuer = Some(value.into_owned()),
 				other => return Err(Error::Unknown(other.to_string())),
+			}
+			if !seen.insert(key.clone()) {
+				return Err(Error::Repeated(key.into_owned()));
 			}
 		}
 		Ok(filter)
@@ -293,8 +341,8 @@ impl Filter {
 		{
 			return false;
 		}
-		if let Some(path) = &self.path
-			&& !path.matches(request.path.trim_start_matches('/'))
+		if let Some(prefix) = &self.prefix
+			&& !prefix.matches(&request.path)
 		{
 			return false;
 		}
@@ -354,16 +402,13 @@ fn tls_matches(want: &Option<String>, have: Option<&str>) -> bool {
 	}
 }
 
+/// The wire spelling `moq-auth` serializes, so a new transport is filterable without a second list.
 fn parse_transport(value: &str) -> Option<Transport> {
-	Some(match value {
-		"quic" => Transport::Quic,
-		"iroh" => Transport::Iroh,
-		"websocket" => Transport::WebSocket,
-		"tcp" => Transport::Tcp,
-		"unix" => Transport::Unix,
-		"http" => Transport::Http,
-		_ => return None,
-	})
+	use serde::{Deserialize, de::IntoDeserializer};
+	// Operator filters must reject typos even though incoming auth facts accept future names.
+	Transport::deserialize(IntoDeserializer::<serde::de::value::Error>::into_deserializer(value))
+		.ok()
+		.filter(|transport| transport.as_str() == value)
 }
 
 fn parse_role(value: &str) -> Option<Role> {
@@ -381,7 +426,16 @@ pub enum Error {
 	/// A field the routes do not filter on, including `query`.
 	Unknown(String),
 	/// A known field whose value did not parse.
-	Invalid { field: &'static str, value: String },
+	Invalid {
+		/// The field name.
+		field: &'static str,
+		/// The value that did not parse.
+		value: String,
+	},
+	/// A field given more than once, which would otherwise keep only the last.
+	Repeated(String),
+	/// The `path` field, which took a wildcard pattern: `prefix` replaces it.
+	Path,
 }
 
 impl std::fmt::Display for Error {
@@ -389,6 +443,11 @@ impl std::fmt::Display for Error {
 		match self {
 			Self::Unknown(field) => write!(f, "unknown filter field: {field}"),
 			Self::Invalid { field, value } => write!(f, "invalid {field}: {value}"),
+			Self::Repeated(field) => write!(f, "repeated filter field: {field}"),
+			Self::Path => write!(
+				f,
+				"the path filter field is gone: use prefix, which matches a path and every path beneath it"
+			),
 		}
 	}
 }
@@ -402,10 +461,11 @@ impl IntoResponse for Error {
 }
 
 /// One live session as the list route returns it: the request the server saw,
-/// minus its credentials (`query` and `token`), plus when it was admitted.
+/// minus its credentials (`query` and `token`), plus its admission and close times.
 #[serde_as]
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[non_exhaustive]
 pub struct View {
 	/// Random 128-bit hex, unique per session.
 	pub id: String,
@@ -417,7 +477,7 @@ pub struct View {
 	pub remote: Option<SocketAddr>,
 	/// The relay's socket address the session arrived on.
 	pub local: Option<SocketAddr>,
-	/// The SNI the client presented.
+	/// The SNI that selected the relay's certificate.
 	pub server_name: Option<String>,
 	/// The negotiated application protocol.
 	pub alpn: Option<String>,
@@ -428,12 +488,15 @@ pub struct View {
 	/// The verified client certificate, when one was presented.
 	pub tls: Option<Peer>,
 	/// When the session was admitted, as unix seconds.
-	#[serde_as(as = "TimestampSeconds<i64>")]
-	pub started: SystemTime,
+	#[serde_as(as = "kio::clock::serde::UnixSeconds")]
+	pub started: Wall,
+	/// When supervision observed the session closed, as unix seconds, absent while open.
+	#[serde_as(as = "Option<kio::clock::serde::UnixSeconds>")]
+	pub closed: Option<Wall>,
 }
 
 impl View {
-	fn from_session(request: &Request, started: SystemTime) -> Self {
+	fn from_session(request: &Request, started: Wall, closed: Option<Wall>) -> Self {
 		Self {
 			id: request.id.clone(),
 			node: request.node.clone(),
@@ -446,19 +509,22 @@ impl View {
 			role: request.role,
 			tls: request.tls.clone(),
 			started,
+			closed,
 		}
 	}
 }
 
 /// `GET /sessions` body.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[non_exhaustive]
 pub struct List {
 	/// Matching sessions, credentials omitted.
 	pub sessions: Vec<View>,
 }
 
 /// `POST /sessions/revalidate` body.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Nudged {
 	/// Matching session ids; the re-checks run in the background.
 	pub ids: Vec<String>,
@@ -487,6 +553,27 @@ mod tests {
 	fn query_and_unknown_fields_are_refused() {
 		assert!(matches!(Filter::from_query(Some("query=jwt")), Err(Error::Unknown(field)) if field == "query"));
 		assert!(matches!(Filter::from_query(Some("foo=bar")), Err(Error::Unknown(field)) if field == "foo"));
+		assert!(matches!(Filter::from_query(Some("id=a&id=a")), Err(Error::Repeated(field)) if field == "id"));
+		assert!(
+			matches!(Filter::from_query(Some("tls.name=a&node=b&tls.name=c")), Err(Error::Repeated(field)) if field == "tls.name")
+		);
+	}
+
+	#[test]
+	fn every_transport_spelling_filters() {
+		for transport in [
+			Transport::Quic,
+			Transport::Http,
+			Transport::Rtmp,
+			Transport::Srt,
+			Transport::WebRtc,
+			Transport::WebTransport,
+			Transport::Unknown,
+		] {
+			let filter = Filter::from_query(Some(&format!("transport={transport}"))).unwrap();
+			assert_eq!(filter.transport, Some(transport));
+		}
+		assert!(Filter::from_query(Some("transport=carrier-pigeon")).is_err());
 	}
 
 	#[test]
@@ -495,8 +582,10 @@ mod tests {
 		let b = request("b", "/demo/two", "198.51.100.2:1");
 		let c = request("c", "/other", "203.0.113.10:1");
 
-		let path = Filter::from_query(Some("path=demo/**")).unwrap();
-		assert!(path.matches(&a) && path.matches(&b) && !path.matches(&c));
+		let prefix = Filter::from_query(Some("prefix=demo")).unwrap();
+		assert!(prefix.matches(&a) && prefix.matches(&b) && !prefix.matches(&c));
+		assert_eq!(Filter::from_query(Some("path=demo")), Err(Error::Path));
+		assert!(Filter::from_query(Some("prefix=demo/**")).is_err());
 
 		let cidr = Filter::from_query(Some("remote=203.0.113.0/24")).unwrap();
 		assert!(cidr.matches(&a) && !cidr.matches(&b) && cidr.matches(&c));
@@ -534,10 +623,7 @@ mod tests {
 		let registry = Registry::new();
 		let mut session = request("abc", "/room", "127.0.0.1:1");
 		session.query = Some("jwt=secret".into());
-		session.token = Some(moq_auth::Token {
-			kind: moq_auth::Token::OUT_OF_BAND,
-			value: b"secret".to_vec(),
-		});
+		session.token = Some(moq_auth::Token::new(moq_auth::Token::OUT_OF_BAND, b"secret".to_vec()));
 		let _reg = registry.register(session);
 		let list = registry.list(&Filter::default());
 		assert_eq!(list.len(), 1);
@@ -547,21 +633,36 @@ mod tests {
 		assert!(json.get("token").is_none());
 	}
 
+	/// Two live sessions sharing an id are both listed and nudged, and ending one
+	/// leaves the other registered.
+	#[test]
+	fn a_shared_id_keeps_each_registration_apart() {
+		let registry = Registry::new();
+		let first = registry.register(request("abc", "/one", "127.0.0.1:1"));
+		let second = registry.register(request("abc", "/two", "127.0.0.1:2"));
+		assert_eq!(registry.list(&Filter::default()).len(), 2);
+		assert_eq!(registry.revalidate(&Filter::default()), ["abc", "abc"]);
+
+		drop(first);
+		let list = registry.list(&Filter::default());
+		assert_eq!(list.len(), 1);
+		assert_eq!(list[0].path, "/two");
+		drop(second);
+		assert!(registry.list(&Filter::default()).is_empty());
+	}
+
 	#[tokio::test]
 	async fn a_push_wakes_the_registration_once() {
+		use futures::FutureExt;
+
 		let registry = Registry::new();
 		let request = request("abc", "/room", "127.0.0.1:1");
 		let reg = registry.register(request);
 		let ids = registry.revalidate(&Filter::from_query(Some("id=abc")).unwrap());
 		assert_eq!(ids, ["abc"]);
-		tokio::time::timeout(Duration::from_secs(1), reg.nudged())
+		kio::clock::timeout(Duration::from_secs(1), reg.nudged())
 			.await
 			.expect("the registration woke");
-		assert!(
-			tokio::time::timeout(std::time::Duration::from_millis(20), reg.nudged())
-				.await
-				.is_err(),
-			"a single push wakes once"
-		);
+		assert!(reg.nudged().now_or_never().is_none(), "a single push wakes once");
 	}
 }

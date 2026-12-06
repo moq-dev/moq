@@ -1,12 +1,14 @@
 import * as z from "zod/mini";
-import { ContainerSchema } from "./container";
-import { u53Schema } from "./integers";
-import { RelativeBroadcastSchema } from "./path";
+import { ContainerSchema } from "./container.ts";
+import { u53Schema } from "./integers.ts";
+import { RelativeBroadcastSchema } from "./path.ts";
+import { renditions } from "./section.ts";
 
 /**
  * The cue serialization format of a text track, mirroring the Rust `TextFormat`.
  *
- * Known values are `"vtt"` (WebVTT), `"ttml"` (TTML/IMSC1), and `"utf8"` (raw text). Any other
+ * Known values are `"vtt"` (WebVTT), `"ttml"` (one complete TTML/IMSC1 document per frame, clipped
+ * to the frame, whose `body` begins at the frame timestamp), `"utf8"` (raw text), and `"transcript"` (a JSON segment revision). Any other
  * string is an unrecognized format the consumer should ignore. The frame timestamp always carries
  * the cue's start time, so a relay never parses the payload.
  */
@@ -34,8 +36,11 @@ export const TextConfigSchema = z.object({
 	// broadcast that served this catalog (e.g. "../source"). If unset, the track lives in the same
 	// broadcast as the catalog.
 	broadcast: z.optional(RelativeBroadcastSchema),
+	// The track's name in its broadcast, when it differs from this entry's ID (its key in the
+	// catalog). Absent means the ID is the track name. Resolve it with `track`.
+	track: z.optional(z.string()),
 
-	// The cue serialization format: "vtt" | "ttml" | "utf8" | (unknown).
+	// The cue serialization format: "vtt" | "ttml" | "utf8" | "transcript" | (unknown).
 	format: TextFormatSchema,
 
 	// The accessibility role, defaulting to "subtitle".
@@ -50,8 +55,8 @@ export const TextConfigSchema = z.object({
 	// The container format, used to decode the timestamp and frame the payload.
 	container: ContainerSchema,
 
-	// The maximum jitter before the next cue is flushed, in milliseconds. The player's jitter buffer
-	// should be at least this large; absent means each cue is flushed immediately.
+	// The largest media span the publisher hands to the transport behind a cue's timestamp, with
+	// the same meaning as a video rendition's `jitter`. A cue written in timestamp order adds nothing.
 	jitter: z.optional(
 		z.pipe(
 			u53Schema,
@@ -59,10 +64,11 @@ export const TextConfigSchema = z.object({
 		),
 	),
 
-	// How far this rendition's frames reach the transport behind the broadcast's earliest
-	// rendition, in whole milliseconds rounded up. A player holds `delay + jitter` for it and never
-	// subtracts one rendition's `delay` from another's. Absent on the earliest rendition. It only
-	// ever grows over the life of a stream.
+	// How far this rendition's frames persistently trail what the broadcast's other renditions
+	// already wrote: the least any frame trails within a window of a second or more, and the
+	// largest of those windows, in whole milliseconds rounded up. A player holds `delay + jitter`
+	// for it and never subtracts one rendition's `delay` from another's. Absent on a rendition that
+	// trails nothing. It only ever grows over the life of a stream.
 	delay: z.optional(
 		z.pipe(
 			u53Schema,
@@ -75,7 +81,7 @@ export const TextConfigSchema = z.object({
 export const TextSchema = z.object({
 	// A map of track name to rendition configuration.
 	// This is not an array so it will work with JSON Merge Patch.
-	renditions: z.record(z.string(), TextConfigSchema),
+	renditions: renditions(TextConfigSchema),
 });
 
 /** The catalog text section: renditions keyed by track name. */
@@ -84,3 +90,54 @@ export type Text = z.infer<typeof TextSchema>;
 export type TextConfig = z.infer<typeof TextConfigSchema>;
 /** The accessibility role of a text track. */
 export type TextRole = z.infer<typeof TextRoleSchema>;
+
+const seconds = z.number().check(z.nonnegative());
+const confidence = z.optional(z.number().check(z.gte(0), z.lte(1)));
+const index = z.int().check(z.nonnegative());
+const word = z
+	.object({
+		text: z.string(),
+		start: seconds,
+		end: seconds,
+		speaker: z.optional(index),
+		confidence,
+	})
+	.check(z.refine((w) => w.end >= w.start, "word ends before it starts"));
+
+/** One JSON revision of an utterance's segment. */
+export const TranscriptSchema = z
+	.object({
+		id: index,
+		final: z.boolean(),
+		text: z.string(),
+		start: seconds,
+		end: seconds,
+		lang: z.optional(z.string()),
+		speaker: z.optional(index),
+		words: z.optional(z.array(word)),
+		entities: z.optional(
+			z.array(
+				z.object({
+					label: z.string(),
+					value: z.string(),
+					/** Half-open range `[start, end)` of indices into the segment's `words`, not seconds. */
+					words: z.object({ start: index, end: index }),
+					confidence,
+				}),
+			),
+		),
+	})
+	.check(
+		z.refine((s) => s.end >= s.start, "segment ends before it starts"),
+		z.refine(
+			({ entities, words, final }) =>
+				!entities ||
+				(final &&
+					words !== undefined &&
+					entities.every((e) => e.words.start < e.words.end && e.words.end <= words.length)),
+			"invalid transcript entity range",
+		),
+	);
+
+/** The newest text and timing for a segment within one utterance. */
+export type Transcript = z.infer<typeof TranscriptSchema>;

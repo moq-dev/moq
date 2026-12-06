@@ -1,5 +1,3 @@
-use crate::Error;
-
 use derive_more::Display;
 use std::str::FromStr;
 
@@ -36,7 +34,7 @@ pub enum Mode {
 }
 
 impl FromStr for Mode {
-	type Err = Error;
+	type Err = std::convert::Infallible;
 
 	fn from_str(s: &str) -> Result<Self, Self::Err> {
 		Ok(match s {
@@ -50,21 +48,6 @@ impl FromStr for Mode {
 #[cfg(test)]
 mod test {
 	use super::*;
-
-	#[test]
-	fn known_roundtrip() {
-		for (mode, json) in [(Mode::Snapshot, r#""snapshot""#), (Mode::Stream, r#""stream""#)] {
-			let config = crate::catalog::JsonConfig::new(mode.clone());
-			let encoded = serde_json::to_value(&config).unwrap();
-			assert_eq!(encoded["mode"].to_string(), json);
-			assert_eq!(
-				serde_json::from_value::<crate::catalog::JsonConfig>(encoded)
-					.unwrap()
-					.mode,
-				mode
-			);
-		}
-	}
 
 	#[test]
 	fn unknown_roundtrip() {

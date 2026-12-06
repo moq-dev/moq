@@ -13,7 +13,7 @@ use crate::emulator::Button;
 use crate::stats::StatsReport;
 
 /// A single latency component measurement.
-#[derive(Serialize, Clone)]
+#[derive(Serialize)]
 pub struct LatencyEntry {
 	pub label: String,
 	pub ms: u32,
@@ -24,8 +24,9 @@ pub struct LatencyEntry {
 pub struct Status {
 	/// Currently pressed buttons (union across all viewers).
 	pub buttons: Vec<Button>,
-	/// Per-viewer latency breakdown: viewer_id → ordered list of components.
-	pub latency: BTreeMap<String, Vec<LatencyEntry>>,
+	/// Per-viewer latency breakdown: viewer id to its ordered components. The player count is
+	/// the number of keys.
+	pub latency: BTreeMap<crate::input::ViewerId, Vec<LatencyEntry>>,
 	/// Encoding and emulation performance stats.
 	pub stats: StatsReport,
 	/// Optional server location label (e.g. "Dallas, TX").
@@ -40,7 +41,15 @@ pub struct StatusPublisher {
 
 impl StatusPublisher {
 	pub fn new(broadcast: &mut moq_net::broadcast::Producer) -> anyhow::Result<Self> {
-		let producer = broadcast.create_track("status", None)?;
+		let producer = broadcast
+			.create_track(
+				"status",
+				moq_net::track::Info::default()
+					.with_timescale(moq_net::Timescale::MILLI)
+					// A joiner asks for a fresh snapshot once the deltas outweigh eight of them.
+					.with_refresh(moq_net::track::Refresh::default().with_ratio(8)),
+			)
+			.ok_or_else(|| anyhow::anyhow!("the status track already exists"))?;
 
 		Ok(Self {
 			producer: moq_json::snapshot::Producer::new(producer, moq_json::snapshot::Config::default()),
@@ -48,9 +57,24 @@ impl StatusPublisher {
 	}
 
 	/// Publish status, a no-op if unchanged since the last call.
+	///
+	/// Also restates the status in a fresh group when a joiner wants one. Status is published every
+	/// frame, so checking here answers a joiner within a frame without a task of its own.
 	pub fn publish(&mut self, status: &Status) {
-		if let Err(err) = self.producer.update(status) {
+		if let std::task::Poll::Ready(Err(err)) = self.producer.poll_refresh(&kio::Waiter::noop()) {
+			tracing::warn!(%err, "failed to refresh status");
+		}
+		if let Err(err) = self.producer.update(status, now()) {
 			tracing::warn!(%err, "failed to publish status");
 		}
 	}
+}
+
+/// Milliseconds on this process's monotonic clock since its origin: the status track's timescale.
+fn now() -> moq_net::Timestamp {
+	let elapsed = kio::clock::now().saturating_duration_since(kio::clock::origin().0);
+	u64::try_from(elapsed.as_millis())
+		.ok()
+		.and_then(|millis| moq_net::Timestamp::from_millis(millis).ok())
+		.expect("a process's uptime fits a timestamp")
 }

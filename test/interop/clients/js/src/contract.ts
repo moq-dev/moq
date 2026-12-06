@@ -7,6 +7,7 @@
  *
  * @module
  */
+import type { Broadcast } from "@moq/watch";
 
 // ── the deterministic publisher ─────────────────────────────────────────────
 
@@ -35,13 +36,30 @@ export type FixtureState = {
 	audioState: AudioContextState;
 	/** True once the broadcast is announced with both a video and an audio config in its catalog. */
 	ready: boolean;
+	/** The page's `Date.now()` when {@link ready} first held, so a driver can time from it without its poll lag. */
+	readyAt?: number;
 	/** True while a subscriber is pulling video, i.e. the encoder's demand gate is open. */
 	videoActive: boolean;
 	/** True while a subscriber is pulling audio. */
 	audioActive: boolean;
 	/** Frames the encoder has produced. */
 	encodedFrames: number;
+	/** Whether the video rendition is published as enabled; false while {@link InteropControl.disableVideo} holds. */
+	videoEnabled: boolean;
+	/** The audio renditions the catalog advertises, by name, with the format each one encodes. */
+	audio: Record<string, { codec: string; sampleRate: number; numberOfChannels: number }>;
 };
+
+/** The codecs the fixture can encode its tone in, by the publisher's codec name. */
+export const AUDIO_CODECS = ["opus", "aac"] as const;
+/** One of {@link AUDIO_CODECS}. */
+export type AudioCodec = (typeof AUDIO_CODECS)[number];
+
+/** The rate {@link InteropControl.changeAudioRate} moves the capture to: one Opus carries, under the default. */
+export const CHANGED_SAMPLE_RATE = 24000;
+
+/** The name of the second audio rendition {@link InteropControl.addAudioRendition} publishes. */
+export const ALT_AUDIO = "audio-alt";
 
 /** The camera publisher state mirrored onto its element for Playwright. */
 export type CaptureState = {
@@ -74,6 +92,12 @@ export const TONE_FLOOR_DB = 15;
  */
 export const AUDIBLE_RMS = 0.02;
 
+/**
+ * The interop matrix's tone check, the in-page twin of `test/interop/tone.py`: each channel must
+ * carry at least this level and this share of its energy at its own tone. Keep the two in step.
+ */
+export const TONE_CHECK = { minRms: 0.05, minShare: 0.8 };
+
 /** Live instances of each resource the page's wrappers count. */
 export type Resources = {
 	/** Open `WebTransport` sessions, i.e. connections to the relay. */
@@ -102,17 +126,30 @@ export type Sample = {
 	seq: number;
 	/** Whether the subscriber has resolved an announced broadcast. */
 	broadcastActive: boolean;
+	/** The identity of the active route's stream. */
+	broadcastIdentity?: string;
 	/** The subscriber's catalog state, which stays offline without an announcement. */
-	broadcastStatus: "offline" | "loading" | "live";
+	broadcastStatus: ReturnType<Broadcast["out"]["status"]["peek"]>;
 	/** Whether this document has received user activation. */
 	userActivated: boolean;
-	/** `performance.now()` when the sample was taken. */
+	/** When the sample was taken, in epoch milliseconds, so it lines up with the pages' stall logs. */
 	at: number;
 
 	/** Whether the canvas holds anything but the renderer's black fill. */
 	painted: boolean;
 	/** The fixture frame counter read out of the canvas, absent when the picture is not the fixture. */
 	frameId?: number;
+	/** Source generation read from the presented pixels. */
+	generation?: number;
+	/** Presented canvas dimensions, independent of the received catalog. */
+	frameWidth?: number;
+	frameHeight?: number;
+	/** Coded dimensions of the decoded frame supplied to the renderer. */
+	videoCodedWidth?: number;
+	videoCodedHeight?: number;
+	/** The catalog's resolved video track and codec. */
+	videoTrack?: string;
+	videoCodec?: string;
 	/** Gap between the fixture's reference blocks, 0-255. Absent when the picture is not the fixture. */
 	contrast?: number;
 	/** Frames the decoder has produced. */
@@ -126,10 +163,18 @@ export type Sample = {
 	audioBytes: number;
 	/** `AudioContext.state`, absent until the graph exists. */
 	audioContext?: string;
-	/** Playback timestamp reported by the render worklet, in milliseconds. */
+	/** Playback timestamp reported by the render worklet, in milliseconds, 0 until a frame anchors the ring. */
 	audioTimestamp?: number;
 	/** Whether the audio buffer is waiting to refill. */
 	audioStalled: boolean;
+	/**
+	 * The audio received but not yet played, as `[start, end]` media milliseconds: what the network
+	 * delivered and the decoder holds. With `audioBytes` flat, a range here means audio arrived and the
+	 * reader held it; none means nothing arrived.
+	 */
+	audioBuffered: [number, number][];
+	/** Why the selected audio rendition failed, absent while it has not. */
+	audioError?: string;
 	/** How far playback trails the live edge, in milliseconds: the player's resolved sync delay. */
 	delay: number;
 	/** Peak frequency in the tone band, absent until the graph exists. */
@@ -142,6 +187,34 @@ export type Sample = {
 	noiseDb?: number;
 	/** Root mean square of the graph root's output over the analyser window. */
 	rms?: number;
+	/** The codec of the audio rendition the player selected. */
+	audioCodec?: string;
+	/** The selected audio rendition's channel count. */
+	audioChannels?: number;
+	/** The selected audio rendition's sample rate. */
+	audioSampleRate?: number;
+	/** The selected audio rendition's catalog name. */
+	audioRendition?: string;
+	/** The track the selected audio rendition is served on, which a format change re-mints. */
+	audioTrack?: string;
+	/** The selected audio rendition's catalog `delay` and `jitter`, in milliseconds, which a publisher's catalog update moves. */
+	audioCatalogDelay?: number;
+	audioCatalogJitter?: number;
+	/**
+	 * Root mean square of what reaches `AudioContext.destination`, after the player's volume and mute.
+	 * Absent until the graph exists; zero while nothing is connected to the speakers.
+	 */
+	speakerRms?: number;
+	/**
+	 * Per channel of the graph root, when the page was given the expected tones: the channel's RMS
+	 * and the share of its energy at its own tone, over the last ~170ms it played.
+	 */
+	tones?: { rms: number; share: number }[];
+
+	/** `aria-label` of the primary control button: "Pause" while playing, "Play" while paused. */
+	controlLabel?: string;
+	/** Whether the big center play button is showing. */
+	centerPlayVisible: boolean;
 
 	/** Whether the player is paused. */
 	paused: boolean;
@@ -151,6 +224,75 @@ export type Sample = {
 	/** Platform resources the page still holds. See {@link Resources}. */
 	resources: Resources;
 };
+
+/** A main-thread stall a page logged: one long animation frame and the scripts that ran longest in it. */
+export type LongFrame = {
+	/** When the frame started, in epoch milliseconds, so two pages' logs line up. */
+	at: number;
+	/** How long the frame took, in milliseconds. */
+	duration: number;
+	/** How much of it blocked input, in milliseconds. */
+	blocking: number;
+	/** The longest-running scripts in the frame, or "no script" when the time went elsewhere. */
+	scripts: string;
+};
+
+/** The `window` property each page keeps its {@link LongFrame} log on. */
+export const LONG_FRAMES = "__moqLongFrames";
+
+/**
+ * A stretch the fixture's main audio rendition stopped moving at one stage: `capture` when its
+ * captured frames stopped reaching the page, `encoder` when the encoder stopped emitting them while
+ * it had a subscriber. A hold that covers a gap the player heard places it; none places nothing,
+ * since a stage that slows without one 100 ms stop can still starve the player.
+ */
+export type AudioHold = {
+	stage: "capture" | "encoder";
+	/** When the stage last moved before the hold, in epoch milliseconds, so it lines up with a window. */
+	at: number;
+	/** How long until it moved again, or until the log was read while it is still held, in milliseconds. */
+	duration: number;
+	/** Whether the stage was still held when the log was read. */
+	open?: boolean;
+};
+
+/** The `window` property the fixture page keeps its {@link AudioHold} log on. */
+export const AUDIO_HOLDS = "__moqAudioHolds";
+
+/**
+ * Whether audio plays: the graph runs, the ring is not refilling, and a frame has anchored it. A
+ * declared silence is not a stall, so a ring that took a publisher's end before any audio, as a
+ * resume onto an on-demand encoder's ended epoch does, reads unstalled while it holds nothing.
+ */
+export function audioPlays(sample: Pick<Sample, "audioContext" | "audioStalled" | "audioTimestamp">): boolean {
+	return sample.audioContext === "running" && !sample.audioStalled && (sample.audioTimestamp ?? 0) > 0;
+}
+
+/** Whether a changed presented frame belongs to playback within the live bound. */
+export function reachesLive(observation: {
+	previous?: number;
+	source: number;
+	sample: Pick<Sample, "frameId" | "audioContext" | "audioStalled" | "audioTimestamp">;
+	bound: number;
+}): boolean {
+	const { previous, source, sample, bound } = observation;
+	return (
+		audioPlays(sample) &&
+		previous !== undefined &&
+		sample.frameId !== undefined &&
+		sample.frameId !== previous &&
+		source - sample.frameId <= bound
+	);
+}
+
+// ── the refused session ─────────────────────────────────────────────────────
+
+/** How a refused session ended, from `WebTransport.closed` or `Connection.error`. */
+export type CloseState =
+	/** The peer's session close code and description. */
+	| { closeCode: number; reason: string }
+	/** `closed` rejected, or the relay admitted the session: the close never said why. */
+	| { error: string };
 
 // ── the command channel ─────────────────────────────────────────────────────
 
@@ -171,6 +313,24 @@ export type InteropControl = {
 	reattach(): void;
 	/** Connect a second player and leave it behind for the leaked-session negative control. */
 	startLeak(): void;
+	/** Keep the fixture's video rendition in the catalog with `enabled: false`, stopping its frames. */
+	disableVideo(): void;
+	/** Re-enable the fixture's video rendition. */
+	enableVideo(): void;
+	/** Switch the fixture from AVC to VP8 without replacing its broadcast. */
+	changeVideoCodec(): void;
+	/** Double the fixture's coded dimensions while keeping its VP8 identity. */
+	resizeVideo(): void;
+	/** Switch the fixture's audio rendition from Opus to AAC without replacing its broadcast. */
+	changeAudioCodec(): void;
+	/** Capture and encode the tone at {@link CHANGED_SAMPLE_RATE} instead of {@link SAMPLE_RATE}. */
+	changeAudioRate(): void;
+	/** Capture and encode the tone in stereo instead of mono. */
+	changeAudioChannels(): void;
+	/** Publish a second audio rendition, {@link ALT_AUDIO}, encoding the same capture. */
+	addAudioRendition(): void;
+	/** Stop publishing {@link ALT_AUDIO}. */
+	removeAudioRendition(): void;
 };
 
 /** The `window` property the commands are published on. */
@@ -180,3 +340,16 @@ export const CONTROL = "__moqInterop";
 export function publish(commands: Partial<InteropControl>): void {
 	(window as unknown as Record<string, unknown>)[CONTROL] = commands;
 }
+
+/** Prefix of the console line carrying each player {@link Sample} to the driver. */
+export const SAMPLE_EVENT = "__moqInteropSample:";
+
+/**
+ * Prefix of the console line carrying the fixture's {@link FixtureState}, or `null` once it closes.
+ * Publishers report over the console like players do, so the driver reads any engine without
+ * evaluating in the page, which would grant it user activation.
+ */
+export const FIXTURE_EVENT = "__moqInteropFixture:";
+
+/** Prefix of the console line carrying the capture publisher's {@link CaptureState}. */
+export const CAPTURE_EVENT = "__moqInteropCapture:";

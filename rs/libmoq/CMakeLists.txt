@@ -62,6 +62,8 @@ file(MAKE_DIRECTORY ${RUST_INCLUDE_DIR})
 
 # Create interface library target that wraps the Rust static library
 add_library(moq INTERFACE)
+# The name find_package(moq) exports, so a consumer links one target either way.
+add_library(moq::moq ALIAS moq)
 target_include_directories(moq INTERFACE ${RUST_INCLUDE_DIR})
 
 # Link the static library - must use target_link_libraries so it appears
@@ -150,7 +152,7 @@ if(PROJECT_IS_TOP_LEVEL)
     write_basic_package_version_file(
         ${CMAKE_CURRENT_BINARY_DIR}/moq-config-version.cmake
         VERSION ${PROJECT_VERSION}
-        COMPATIBILITY SameMajorVersion
+        COMPATIBILITY SameMinorVersion
     )
 
     install(FILES

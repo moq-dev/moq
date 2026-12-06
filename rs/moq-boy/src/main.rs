@@ -12,12 +12,11 @@
 //!
 //! Pause/resume state machine:
 //! ```text
-//!   video_active ─┐
-//!                  ├─ both false → paused (emulation stops, condvar blocks)
-//!   audio_active ─┘
-//!                    either true → resumed (condvar notified)
+//!   Wanted { video, audio, video_closed, audio_closed } under the condvar's mutex
+//!     neither wanted and some track still open → paused (emulation stops, condvar blocks)
+//!     anything wanted or both closed → resumed (condvar notified)
 //!
-//!   On resume → force video keyframe, re-anchor audio epoch
+//!   On resume → force video keyframe, reanchor audio
 //! ```
 //!
 //! Emulator state is preserved across pauses: a new viewer joining after a
@@ -25,15 +24,15 @@
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
-use std::collections::{BTreeMap, HashMap};
+use kio::clock::Instant;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[cfg(feature = "jemalloc")]
 #[global_allocator]
-static ALLOC: moq_tokio::jemalloc::tikv_jemallocator::Jemalloc = moq_tokio::jemalloc::tikv_jemallocator::Jemalloc;
+static ALLOC: moq_tokio::jemalloc::Allocator = moq_tokio::jemalloc::Allocator;
 
 mod audio;
 mod emulator;
@@ -42,13 +41,13 @@ mod stats;
 mod status;
 mod video;
 
-#[derive(usage::Cli, Clone)]
+#[derive(usage_rs::Cli, Clone)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[usage(name = "moq-boy")]
-#[usage(completion, settings)]
+#[usage(completion, settings, unknown_env(prefix = "MOQ_"))]
 pub struct Config {
 	/// Path to the Game Boy ROM file.
-	#[usage(long, value_hint = usage::ValueHint::FilePath, extensions("gb", "gbc"))]
+	#[usage(long, value_hint = usage_rs::ValueHint::FilePath, extensions("gb", "gbc"))]
 	pub rom: PathBuf,
 
 	/// Session name (used in broadcast path). Defaults to ROM filename.
@@ -63,7 +62,7 @@ pub struct Config {
 	#[usage(long)]
 	pub prefix_game: Option<String>,
 
-	/// Path prefix for viewer broadcasts ("{prefix-viewer}/{name}"). Defaults to "{prefix}/viewer".
+	/// Path prefix for viewer broadcasts ("{prefix-viewer}/{name}/{viewer}"). Defaults to "{prefix}/viewer".
 	#[usage(long)]
 	pub prefix_viewer: Option<String>,
 
@@ -73,7 +72,7 @@ pub struct Config {
 
 	/// The MoQ client configuration.
 	#[usage(flatten)]
-	pub client: moq_tokio::connect::Config,
+	pub client: moq_tokio::connect::Peer,
 
 	/// QUIC transport tuning (`--quic-*`).
 	#[usage(flatten)]
@@ -96,11 +95,37 @@ impl Config {
 		anyhow::ensure!(deprecated.is_empty(), "{deprecated}");
 		Ok(())
 	}
+
+	/// The game broadcast `name` publishes, and the prefix its viewers publish under.
+	///
+	/// Each piece is parsed on its own and joined, so an empty (root) prefix adds no segment.
+	fn paths(&self, name: &str) -> Result<(moq_net::Path, moq_net::Path)> {
+		let name = moq_net::Path::new(name).context("invalid --name")?;
+		let prefix = moq_net::Path::new(&self.prefix).context("invalid --prefix")?;
+		let game = match &self.prefix_game {
+			Some(game) => moq_net::Path::new(game).context("invalid --prefix-game")?,
+			None => prefix.join(&moq_net::Path::from_static("game"))?,
+		};
+		let viewer = match &self.prefix_viewer {
+			Some(viewer) => moq_net::Path::new(viewer).context("invalid --prefix-viewer")?,
+			None => prefix.join(&moq_net::Path::from_static("viewer"))?,
+		};
+		Ok((game.join(&name)?, viewer.join(&name)?))
+	}
+}
+
+/// Refuse a name viewers can't find: the element discovers games one segment below the prefix.
+fn check_name(name: &str) -> Result<()> {
+	anyhow::ensure!(
+		!name.is_empty() && !name.contains(['/', '\\']),
+		"invalid --name {name:?}: a name is one path segment"
+	);
+	Ok(())
 }
 
 /// Shared state for a game session, accessible from multiple threads/tasks.
 ///
-/// Everything here is either atomic, behind a mutex, or immutable —
+/// Everything here is either atomic, behind a mutex, or immutable -
 /// safe to share via `Arc<Session>` between the emulator thread,
 /// track monitors, and async tasks.
 struct Session {
@@ -108,65 +133,104 @@ struct Session {
 	video_track: moq_net::track::Demand,
 	audio_track: moq_net::track::Demand,
 
-	/// Whether anyone is subscribed to the video/audio tracks.
-	video_active: AtomicBool,
-	audio_active: AtomicBool,
-
-	/// True when no viewers are watching (both tracks unused).
-	paused: AtomicBool,
-	/// Condvar to wake the emulator thread on resume.
-	resume: (Mutex<()>, Condvar),
+	/// Which tracks viewers want, guarded by the mutex the emulator waits on.
+	pause: Pause,
 
 	/// Location label for status reporting.
 	location: Option<String>,
 }
 
-impl Session {
-	/// Monitor a single track's subscription state.
-	/// Sets the flag when a viewer subscribes, clears it when all unsubscribe.
-	async fn run_track_monitor(&self, name: &str, track: &moq_net::track::Demand, flag: &AtomicBool) {
-		loop {
-			if track.used().await.is_err() {
-				break;
-			}
-			tracing::info!("resuming {name}: viewer subscribed");
-			flag.store(true, Ordering::Release);
-			self.paused.store(false, Ordering::Release);
-			self.resume.1.notify_all();
+/// Which tracks some viewer wants. Paused means neither is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Wanted {
+	video: bool,
+	audio: bool,
+	/// The video track's demand ended: it counts as unwanted from now on.
+	video_closed: bool,
+	/// The audio track's demand ended: it counts as unwanted from now on.
+	audio_closed: bool,
+}
 
-			if track.unused().await.is_err() {
-				break;
-			}
-			tracing::info!("pausing {name}: no viewers");
-			flag.store(false, Ordering::Release);
-		}
+impl Wanted {
+	fn paused(&self) -> bool {
+		!(self.video || self.audio || (self.video_closed && self.audio_closed))
+	}
+}
+
+/// The demand, guarded by the mutex the emulator waits on.
+#[derive(Default)]
+struct Pause {
+	wanted: Mutex<Wanted>,
+	cvar: Condvar,
+}
+
+impl Pause {
+	/// Change the demand under the lock, then wake the emulator.
+	fn update(&self, f: impl FnOnce(&mut Wanted)) {
+		f(&mut self.wanted.lock().unwrap());
+		self.cvar.notify_all();
 	}
 
-	/// Monitor overall pause state.
-	/// Pauses when BOTH tracks are unused, resumes when EITHER becomes used.
-	async fn run_pause_monitor(&self) {
+	/// Current demand, read under the lock.
+	fn get(&self) -> Wanted {
+		*self.wanted.lock().unwrap()
+	}
+
+	/// Block until some track is wanted (or demand closed).
+	fn wait(&self) {
+		drop(
+			self.cvar
+				.wait_while(self.wanted.lock().unwrap(), |d| d.paused())
+				.unwrap(),
+		);
+	}
+}
+
+/// Which track a monitor updates.
+#[derive(Clone, Copy, Debug)]
+enum Kind {
+	Video,
+	Audio,
+}
+
+/// Wait until some viewer wants the track, or none does.
+async fn until_wanted(demand: &moq_net::track::Demand, wanted: bool) -> moq_net::Result<()> {
+	let mut demand = demand.clone();
+	while demand.wanted_changed().await? != wanted {}
+	Ok(())
+}
+
+impl Session {
+	/// Mirror one track's subscription state into the shared demand.
+	async fn run_track_monitor(&self, kind: Kind) {
+		let track = match kind {
+			Kind::Video => &self.video_track,
+			Kind::Audio => &self.audio_track,
+		};
+		let set = |wanted: bool| {
+			self.pause.update(|d| match kind {
+				Kind::Video => d.video = wanted,
+				Kind::Audio => d.audio = wanted,
+			})
+		};
 		loop {
-			// Wait for BOTH tracks to become unused.
-			let (v, a) = tokio::join!(self.video_track.unused(), self.audio_track.unused());
-			if v.is_err() || a.is_err() {
+			if until_wanted(track, true).await.is_err() {
 				break;
 			}
-			tracing::info!("pausing emulation: no viewers");
-			self.paused.store(true, Ordering::Release);
+			tracing::info!(?kind, "viewer subscribed");
+			set(true);
 
-			// Wait for EITHER track to become used.
-			tokio::select! {
-				Err(_) = self.video_track.used() => break,
-				Err(_) = self.audio_track.used() => break,
-				else => {},
+			if until_wanted(track, false).await.is_err() {
+				break;
 			}
-			tracing::info!("resuming emulation: viewer connected");
-			self.paused.store(false, Ordering::Release);
-			self.resume.1.notify_all();
+			tracing::info!(?kind, "no viewers");
+			set(false);
 		}
-		// Ensure emulator thread isn't stuck waiting on resume.
-		self.paused.store(false, Ordering::Release);
-		self.resume.1.notify_all();
+		// A closed track is unwanted; once both close, the emulator never blocks again.
+		self.pause.update(|d| match kind {
+			Kind::Video => (d.video, d.video_closed) = (false, true),
+			Kind::Audio => (d.audio, d.audio_closed) = (false, true),
+		});
 	}
 
 	/// Block the emulator thread until viewers connect.
@@ -175,34 +239,8 @@ impl Session {
 	/// joins mid-playthrough rather than a fresh boot.
 	fn wait_for_resume(&self) {
 		tracing::info!("pausing encoding");
-		let (lock, cvar) = &self.resume;
-		let mut guard = lock.lock().unwrap();
-		while self.paused.load(Ordering::Acquire) {
-			guard = cvar.wait(guard).unwrap();
-		}
+		self.pause.wait();
 		tracing::info!("resuming encoding");
-	}
-
-	/// Publish status if it changed since last frame.
-	fn publish_status(
-		&self,
-		emu: &emulator::Emulator,
-		viewer_latency: &HashMap<String, Vec<status::LatencyEntry>>,
-		game_stats: &stats::Stats,
-		publisher: &mut status::StatusPublisher,
-	) {
-		let held: Vec<_> = emu.pressed_buttons().iter().copied().collect();
-		let latency_map: BTreeMap<String, Vec<status::LatencyEntry>> =
-			viewer_latency.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-
-		let status = status::Status {
-			buttons: held,
-			latency: latency_map,
-			stats: game_stats.report(),
-			location: self.location.clone(),
-		};
-
-		publisher.publish(&status);
 	}
 }
 
@@ -219,74 +257,65 @@ async fn run(config: &Config) -> Result<()> {
 	});
 
 	tracing::info!(rom = %rom_path.display(), %name, "starting Game Boy emulator");
+	check_name(&name)?;
 
 	let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<input::Command>(64);
-	let url = config.client.url.clone().context("--connect is required")?;
+	let url = config.client.target.url.clone().context("--connect is required")?;
 	let client = config.client.clone().init(config.quic.clone())?;
 
 	// Publish origin: the game session broadcast.
 	let publish_origin = moq_tokio::origin::spawn();
-	let default_game_prefix = format!("{}/game", config.prefix);
-	let default_viewer_prefix = format!("{}/viewer", config.prefix);
-	let game_prefix = config.prefix_game.as_deref().unwrap_or(&default_game_prefix);
-	let viewer_prefix = config.prefix_viewer.as_deref().unwrap_or(&default_viewer_prefix);
+	let (broadcast_path, viewer_path) = config.paths(&name)?;
 
-	// Create the broadcast on the publish origin and announce its path.
-	let broadcast_path = format!("{game_prefix}/{name}");
-	let mut broadcast = publish_origin
-		.create_broadcast(&broadcast_path)
-		.context("failed to create broadcast")?;
-	broadcast
-		.announce(Default::default())
+	// Announce the game session's route on the publish origin; it owns the broadcast.
+	let route = publish_origin
+		.route(&broadcast_path, moq_net::origin::RouteOptions::default())
 		.context("failed to announce broadcast")?;
+	tracing::info!(broadcast = %broadcast_path, identity = %route.identity(), "announced");
 
-	// Consume origin: viewer broadcasts under the viewer prefix.
-	// JS publishes viewer feedback at "{viewer_prefix}/{name}/{viewerId}"
-	let viewer_path = format!("{viewer_prefix}/{name}");
+	// Consume origin, kept apart so nothing received is published back: each viewer publishes
+	// a broadcast at "{viewer_path}/{viewer}".
 	let consume_origin = moq_tokio::origin::spawn();
-	let viewer_consumer = consume_origin
-		.scope(&viewer_path, &moq_net::Patterns::from(moq_net::Pattern::all()))
-		.expect("viewer prefix should be valid")
-		.consume();
+	let viewers = consume_origin
+		.consume()
+		.scope(&viewer_path, &moq_net::Prefixes::all())
+		.context("invalid viewer prefix")?;
 
-	tracing::info!(url = %moq_tokio::RedactedUrl::new(&url), %name, broadcast = %broadcast_path, "connecting to relay");
+	// Set up catalog and encoders before connecting, so a viewer that discovers the route
+	// finds its tracks.
+	let catalog = moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), moq_mux::catalog::Config::default())?;
+	let video_encoder = video::VideoEncoder::spawn(route.broadcast().clone(), catalog.clone()).await;
 
-	let reconnect = client
-		.with_publisher(&publish_origin)
-		.with_subscriber(consume_origin)
-		.connect(url);
-
-	// Set up catalog and encoders.
-	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default())?;
-	let video_encoder = video::VideoEncoder::spawn(broadcast.clone(), catalog.clone()).await;
-
-	let audio_encoder = audio::AudioEncoder::new(broadcast.clone(), catalog.clone(), 44100)?;
+	let audio_encoder = audio::AudioEncoder::new(route.broadcast().clone(), catalog.clone(), 44100)?;
 
 	let video_track = video_encoder.demand.clone();
 	let audio_track = audio_encoder.demand();
 
-	let status_publisher = status::StatusPublisher::new(&mut broadcast)?;
+	let status_publisher = status::StatusPublisher::new(&mut route.broadcast().clone())?;
+
+	tracing::info!(url = %moq_tokio::RedactedUrl::new(&url), %name, broadcast = %broadcast_path, viewers = %viewer_path, "connecting to relay");
+
+	let reconnect = client
+		.with_publisher(&publish_origin)
+		.with_subscriber(consume_origin)
+		.connect(url)
+		.await
+		.context("failed to connect")?;
 
 	let session = Arc::new(Session {
 		video_encoder,
 		video_track,
 		audio_track,
-		video_active: AtomicBool::new(false),
-		audio_active: AtomicBool::new(false),
-		paused: AtomicBool::new(true), // Start paused until first viewer.
-		resume: (Mutex::new(()), Condvar::new()),
+		pause: Pause::default(), // Paused until the first viewer.
 		location: config.location.clone(),
 	});
 
 	// Monitor track subscriptions.
 	let s = session.clone();
-	tokio::spawn(async move { s.run_track_monitor("video", &s.video_track, &s.video_active).await });
+	tokio::spawn(async move { s.run_track_monitor(Kind::Video).await });
 
 	let s = session.clone();
-	tokio::spawn(async move { s.run_track_monitor("audio", &s.audio_track, &s.audio_active).await });
-
-	let s = session.clone();
-	tokio::spawn(async move { s.run_pause_monitor().await });
+	tokio::spawn(async move { s.run_track_monitor(Kind::Audio).await });
 
 	// Run the emulator on a blocking thread.
 	let emulator_handle = tokio::task::spawn_blocking({
@@ -302,11 +331,11 @@ async fn run(config: &Config) -> Result<()> {
 			Err(join) => Err(join.into()),
 		},
 		res = reconnect.closed() => res.map_err(Into::into),
-		res = input::handle_viewers(&viewer_consumer, &cmd_tx) => res,
+		res = input::handle_viewers(&viewers, &cmd_tx) => res,
 	};
 
 	// Close the broadcast now, even if the emulator thread still holds a clone.
-	broadcast.close();
+	route.broadcast().close();
 	result
 }
 
@@ -328,20 +357,24 @@ fn run_emulator(
 	// 1/59.727 ≈ 16742 microseconds per frame.
 	let frame_duration = Duration::from_micros(16_742);
 	let mut next_frame = Instant::now();
-	let mut viewer_latency: HashMap<String, Vec<status::LatencyEntry>> = HashMap::new();
 	let mut game_stats = stats::Stats::new();
+	let mut status = status::Status {
+		buttons: Vec::new(),
+		latency: BTreeMap::new(),
+		stats: game_stats.report(),
+		location: session.location.clone(),
+	};
 	let mut was_audio_active = false;
 
 	loop {
 		// Block when no viewers are watching. See state diagram in module docs.
-		if session.paused.load(Ordering::Acquire) {
+		if session.pause.get().paused() {
 			// Mark the break BEFORE parking, not after resuming. Our PTS is the emulator
 			// clock, which keeps running while we sleep, so the next frame lands however
 			// long the pause was into the future. Published as a marker group that gap
 			// reads as a discontinuity rather than one enormous frame duration, and the
 			// marker becomes the live edge -- so a viewer arriving mid-pause waits for real
-			// media instead of being served the pre-pause group as if it were live
-			// (moq-dev/moq.pro#814).
+			// media instead of being served the pre-pause group as if it were live.
 			session.video_encoder.discontinuity();
 			audio_encoder.discontinuity()?;
 
@@ -354,7 +387,7 @@ fn run_emulator(
 			// Force a keyframe so new viewers can start decoding.
 			session.video_encoder.force_keyframe();
 			// Re-anchor audio timestamps so the pause gap appears in PTS.
-			audio_encoder.reset_epoch();
+			audio_encoder.reanchor();
 		}
 
 		// Drain pending viewer commands before sleeping, so input that
@@ -367,10 +400,10 @@ fn run_emulator(
 				match cmd {
 					input::Command::Buttons {
 						buttons,
-						viewer_id,
+						viewer,
 						timestamps,
 					} => {
-						emu.set_buttons(&viewer_id, buttons.into_iter().collect());
+						emu.set_buttons(&viewer, buttons.into_iter().collect());
 
 						let mut breakdown = Vec::new();
 						let entry = |label: &str, ms: u32| status::LatencyEntry {
@@ -385,7 +418,7 @@ fn run_emulator(
 						// Compute latency for each viewer-reported timestamp.
 						for t in &timestamps {
 							let latency = elapsed.saturating_sub(t.ts);
-							breakdown.push(entry(&t.label, ms_saturating(latency)));
+							breakdown.push(entry(t.label, ms_saturating(latency)));
 						}
 
 						// Input: gap between what the viewer sees and what the server
@@ -396,11 +429,11 @@ fn run_emulator(
 							breakdown.push(entry("input", ms_saturating(latency)));
 						}
 
-						viewer_latency.insert(viewer_id, breakdown);
+						status.latency.insert(viewer, breakdown);
 					}
-					input::Command::ViewerLeft { viewer_id } => {
-						emu.viewer_left(&viewer_id);
-						viewer_latency.remove(&viewer_id);
+					input::Command::Left { viewer } => {
+						emu.viewer_left(&viewer);
+						status.latency.remove(&viewer);
 					}
 					input::Command::Reset => {
 						tracing::info!("resetting emulator (viewer request)");
@@ -414,24 +447,34 @@ fn run_emulator(
 		// Wait for next frame.
 		let now = Instant::now();
 		if now < next_frame {
+			#[expect(
+				clippy::disallowed_methods,
+				reason = "the emulator thread runs outside any runtime, so it blocks on the host clock"
+			)]
 			std::thread::sleep(next_frame - now);
 		}
-		next_frame += frame_duration;
+		next_frame = next_frame.saturating_add(frame_duration);
 
 		// Capture a single reference timestamp for this tick.
 		// Used for both video and audio PTS so they stay aligned.
 		let elapsed = start.elapsed();
 
 		// Accumulate stats for this frame.
-		let is_video = session.video_active.load(Ordering::Relaxed);
-		let is_audio = session.audio_active.load(Ordering::Relaxed);
+		let Wanted {
+			video: is_video,
+			audio: is_audio,
+			..
+		} = session.pause.get();
 		game_stats.tick(is_video, is_audio);
 
 		// Tick the emulator.
 		emu.tick();
 
-		// Publish status (only if changed).
-		session.publish_status(&emu, &viewer_latency, &game_stats, &mut status_publisher);
+		// Publish status (only if changed). It is updated in place, so a frame copies none of the
+		// viewers' latency breakdowns just to serialize them.
+		status.buttons = emu.pressed_buttons().iter().copied().collect();
+		status.stats = game_stats.report();
+		status_publisher.publish(&status);
 
 		// Encode and publish video frame.
 		if is_video {
@@ -445,7 +488,7 @@ fn run_emulator(
 		if is_audio {
 			// Re-anchor audio PTS when audio resumes after being inactive.
 			if !was_audio_active {
-				audio_encoder.reset_epoch();
+				audio_encoder.reanchor();
 			}
 			let samples = emu.audio_samples();
 			if !samples.is_empty()
@@ -495,6 +538,41 @@ async fn main() -> Result<()> {
 mod tests {
 	use super::*;
 
+	/// A viewer subscribing while the emulator parks always wakes it: the demand
+	/// changes under the lock the emulator waits on, so no notify is lost between
+	/// its check and its wait.
+	#[test]
+	fn subscribe_always_wakes() {
+		for _ in 0..2_000 {
+			let pause = Arc::new(Pause::default());
+			let waiter = std::thread::spawn({
+				let pause = pause.clone();
+				move || pause.wait()
+			});
+			pause.update(|d| d.video = true);
+			waiter.join().unwrap();
+		}
+	}
+
+	/// Paused only while neither track is wanted and some track's demand is open.
+	#[test]
+	fn paused_is_derived() {
+		let mut d = Wanted::default();
+		assert!(d.paused());
+		d.audio = true;
+		assert!(!d.paused());
+
+		// Video's encoder exits while audio plays: audio leaving must still pause.
+		d.video_closed = true;
+		assert!(!d.paused());
+		d.audio = false;
+		assert!(d.paused());
+
+		// Both closed: never block again.
+		d.audio_closed = true;
+		assert!(!d.paused());
+	}
+
 	/// `--connect` is the only way to reach the relay: it must parse without
 	/// a connect flag of our own alongside it, and the URL must land where `run`
 	/// reads it. A second required flag would leave `--connect` inert.
@@ -516,10 +594,51 @@ mod tests {
 		.expect("demo/boy/justfile invocation should parse");
 		config.check_deprecated().expect("the demo uses current spellings");
 
-		let connect = config.client.url.expect("the connect URL should reach the dial config");
+		let connect = config
+			.client
+			.target
+			.url
+			.expect("the connect URL should reach the dial config");
 		assert_eq!(connect.scheme(), "http");
 		assert_eq!(connect.host_str(), Some("localhost"));
 		assert_eq!(connect.port(), Some(4443));
+	}
+
+	/// An empty prefix is the root, so it adds no segment to the paths built under it.
+	#[test]
+	fn empty_prefixes_are_the_root() {
+		let parse = |args: &[&str]| {
+			let mut argv = vec!["--rom", "rom/big2small.gb"];
+			argv.extend_from_slice(args);
+			Config::parse_from(&argv.iter().map(std::ffi::OsStr::new).collect::<Vec<_>>()).unwrap()
+		};
+		let paths = |config: Config| {
+			let (game, viewer) = config.paths("tetris").unwrap();
+			(game.to_string(), viewer.to_string())
+		};
+
+		assert_eq!(
+			paths(parse(&[])),
+			("boy/game/tetris".into(), "boy/viewer/tetris".into())
+		);
+		assert_eq!(
+			paths(parse(&["--prefix", ""])),
+			("game/tetris".into(), "viewer/tetris".into())
+		);
+		assert_eq!(
+			paths(parse(&["--prefix-game", "", "--prefix-viewer", ""])),
+			("tetris".into(), "tetris".into())
+		);
+		assert!(parse(&["--prefix", "/boy"]).paths("tetris").is_err());
+	}
+
+	/// The element discovers a game one segment below the prefix, so a name is one segment.
+	#[test]
+	fn names_are_one_segment() {
+		check_name("tetris").unwrap();
+		for name in ["", "a/b", "a\\b"] {
+			check_name(name).expect_err(name);
+		}
 	}
 
 	/// The spelling the demo used to pass. It still parses, so the process can name
@@ -534,7 +653,7 @@ mod tests {
 			std::ffi::OsStr::new("rom/big2small.gb"),
 		])
 		.expect("the released spelling still parses");
-		assert_eq!(config.client.url, None);
+		assert_eq!(config.client.target.url, None);
 
 		let err = config.check_deprecated().expect_err("must refuse").to_string();
 		assert!(

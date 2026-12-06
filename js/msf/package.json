@@ -1,7 +1,7 @@
 {
 	"name": "@moq/msf",
 	"type": "module",
-	"version": "0.3.1",
+	"version": "0.22.0",
 	"description": "MSF (MOQT Streaming Format) catalog types for MoQ",
 	"license": "(MIT OR Apache-2.0)",
 	"repository": {
@@ -14,18 +14,17 @@
 	},
 	"sideEffects": false,
 	"scripts": {
-		"build": "rimraf dist && tsc -b tsconfig.build.json && bun ../common/package.ts",
-		"check": "tsc --noEmit",
+		"build": "rm -rf dist && tsc -b tsconfig.build.json && bun ../common/package.ts",
+		"check": "bun check --no-script",
 		"test": "bun test --only-failures",
 		"release": "bun ../common/release.ts"
 	},
 	"dependencies": {
+		"@moq/json": "workspace:^",
 		"@moq/net": "workspace:^",
-		"@zod/mini": "^4.6.5",
-		"zod": "^4.6.5"
+		"zod": "^4.6.7"
 	},
 	"devDependencies": {
-		"rimraf": "^6.1.3",
 		"typescript": "7.0.2"
 	}
 }

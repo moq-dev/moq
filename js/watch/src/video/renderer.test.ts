@@ -1,14 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type * as Catalog from "@moq/hang/catalog";
 import { Signal } from "@moq/signals";
-import type { Decoder } from "./decoder";
-import { Renderer } from "./renderer";
-
-const flush = () => new Promise<void>((resolve) => queueMicrotask(resolve));
-
-async function settle(): Promise<void> {
-	for (let i = 0; i < 5; i++) await flush();
-}
+import { waitFor } from "../wait-for.test-util.ts";
+import type { Decoder } from "./decoder.ts";
+import { Renderer } from "./renderer.ts";
 
 describe("Renderer", () => {
 	let callbacks: Map<number, FrameRequestCallback>;
@@ -75,6 +70,7 @@ describe("Renderer", () => {
 
 		const frame = {
 			timestamp: 1_000,
+			codedHeight: 360,
 			clone() {
 				return this;
 			},
@@ -85,25 +81,125 @@ describe("Renderer", () => {
 			out: {
 				display: new Signal({ width: 640, height: 360 }),
 				frame: new Signal<VideoFrame | undefined>(frame),
+				interlaced: new Signal(false),
 			},
 			source: { out: { catalog } },
 		} as unknown as Decoder;
-		const renderer = new Renderer({ decoder, canvas, visible: "never" });
+		const renderer = new Renderer({ decoder, canvas, visible: "never", backend: "2d" });
 
 		try {
-			await settle();
+			await waitFor(
+				() => callbacks.size,
+				(value) => value > 0,
+			);
 			expect(paint()).toBe(1);
 			expect(draws).toHaveLength(1);
 
 			catalog.set({ renditions: {}, rotation: 90 });
-			await settle();
+			await waitFor(
+				() => callbacks.size,
+				(value) => value > 0,
+			);
 
 			expect(paint()).toBe(1);
 			expect(draws).toHaveLength(2);
 			expect(transforms.at(-1)).toEqual([0, 1, -1, 0, 640, 0]);
 			expect(draws.at(-1)?.slice(1)).toEqual([0, 0, 360, 640]);
+
+			// The rendition's interlacing rides the same presentation: the line above and below blend
+			// in, offset by one source line along the rotated picture's height.
+			(decoder.out.interlaced as Signal<boolean>).set(true);
+			await waitFor(
+				() => callbacks.size,
+				(value) => value > 0,
+			);
+
+			expect(paint()).toBe(1);
+			expect(draws.slice(2).map((draw) => draw.slice(1))).toEqual([
+				[0, 0, 360, 640],
+				[0, 640 / 360, 360, 640],
+				[0, -640 / 360, 360, 640],
+			]);
 		} finally {
 			renderer.close();
+		}
+	});
+
+	it("gates an OffscreenCanvas on the tab's visibility alone", async () => {
+		const listeners = new Set<() => void>();
+		const page = {
+			hidden: false,
+			addEventListener: (_: string, fn: () => void) => listeners.add(fn),
+			removeEventListener: (_: string, fn: () => void) => listeners.delete(fn),
+		};
+		// Drawing is beside the point here, so the canvas hands out no context.
+		const globals = {
+			document: page,
+			OffscreenCanvas: class {
+				getContext = () => null;
+			},
+		};
+		const saved = Object.keys(globals).map(
+			(key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const,
+		);
+		for (const [key, value] of Object.entries(globals)) {
+			Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+		}
+
+		// No IntersectionObserver exists here: an offscreen canvas must never ask for one.
+		const canvas = new globals.OffscreenCanvas() as unknown as OffscreenCanvas;
+		const decoder = {
+			out: {
+				display: new Signal(undefined),
+				frame: new Signal<VideoFrame | undefined>(undefined),
+				interlaced: new Signal(false),
+			},
+			source: { out: { catalog: new Signal(undefined) } },
+		} as unknown as Decoder;
+		const renderer = new Renderer({ decoder, canvas, visible: "20%", backend: "2d" });
+
+		try {
+			await waitFor(renderer.out.visible, (value) => value === true);
+			expect(renderer.out.visible.peek()).toBe(true);
+
+			page.hidden = true;
+			for (const fn of listeners) fn();
+			await waitFor(renderer.out.visible, (value) => value === false);
+			expect(renderer.out.visible.peek()).toBe(false);
+		} finally {
+			renderer.close();
+			for (const [key, descriptor] of saved) {
+				if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+				else Reflect.deleteProperty(globalThis, key);
+			}
+		}
+	});
+
+	it("downloads into an OffscreenCanvas in a worker, which has no tab to hide", async () => {
+		const saved = Object.getOwnPropertyDescriptor(globalThis, "OffscreenCanvas");
+		const Offscreen = class {
+			getContext = () => null;
+		};
+		Object.defineProperty(globalThis, "OffscreenCanvas", { configurable: true, writable: true, value: Offscreen });
+		expect(typeof document).toBe("undefined");
+
+		const decoder = {
+			out: {
+				display: new Signal(undefined),
+				frame: new Signal<VideoFrame | undefined>(undefined),
+				interlaced: new Signal(false),
+			},
+			source: { out: { catalog: new Signal(undefined) } },
+		} as unknown as Decoder;
+		const canvas = new Offscreen() as unknown as OffscreenCanvas;
+		const renderer = new Renderer({ decoder, canvas, visible: "20%", backend: "2d" });
+		try {
+			await waitFor(renderer.out.visible, (value) => value === true);
+			expect(renderer.out.visible.peek()).toBe(true);
+		} finally {
+			renderer.close();
+			if (saved) Object.defineProperty(globalThis, "OffscreenCanvas", saved);
+			else Reflect.deleteProperty(globalThis, "OffscreenCanvas");
 		}
 	});
 });

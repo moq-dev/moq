@@ -1,9 +1,10 @@
-import { race } from "@moq/signals";
-import { fromTransport, StreamCode, StreamError, toStreamCode, toTransport } from "./error.ts";
+import { type Instant, now } from "@moq/clock";
+import { fromTransport, StreamCode, streamCode, TooFarBehind, toStreamCode, toTransport } from "./error.ts";
+import { sharedStreamCode } from "./ietf/error.ts";
 import type { IetfVersion } from "./ietf/version.ts";
-import { Version } from "./ietf/version.ts";
 import { Version as Lite, type Version as LiteVersion } from "./lite/version.ts";
-import { TimeoutError, withTimeout } from "./util/timeout.ts";
+import { lines, type OpenStream, type OpenStreams, type Rank } from "./open.ts";
+import { decodeError } from "./util/decode_error.ts";
 import { POW32, toBigInt, toNumber, U64 } from "./util/u64.ts";
 import { decodeUtf8 } from "./util/utf8.ts";
 import {
@@ -18,6 +19,18 @@ import {
 	writeLeadingOnes,
 	writeQuic,
 } from "./util/varint.ts";
+import { Budget } from "./util/yield.ts";
+
+/** Sharing the slice across writers bounds concurrent groups and subscriber fanout too.
+ * @internal
+ */
+export const writeBudget = new Budget();
+
+/** Stream credit alone lets a peer keep thousands of streams ready, each accepted in a
+ * microtask, so accept loops share a slice that lets the host's other tasks run.
+ * @internal
+ */
+export const acceptBudget = new Budget();
 
 // Decode raw transport errors before mapping so they cannot bypass the negotiated
 // registry. Ordinary errors already send 0 and retain their local identity.
@@ -28,39 +41,17 @@ function withCode(reason: unknown, stream: StreamVersion): unknown {
 	return code === StreamCode.Internal && decoded === reason ? reason : toTransport(code, decoded.message);
 }
 
+// A bare number is a stream code, and only Reader.stop takes one. Writer.reset stays on
+// withCode, which reads a number as a non-stream error and sends Internal.
+function stopReason(reason: unknown, stream: StreamVersion): unknown {
+	if (typeof reason !== "number") return withCode(reason, stream);
+	const code =
+		asIetf(stream) === undefined || sharedStreamCode(reason) ? (reason as StreamCode) : StreamCode.Internal;
+	return toTransport(code, "cancel");
+}
+
 const MAX_U31 = 2 ** 31 - 1;
 const MAX_READ_SIZE = 1024 * 1024 * 64; // don't allocate more than 64MB for a message
-
-/**
- * Options handed to the transport for one outgoing stream.
- *
- * `waitUntilAvailable` waits for the peer's concurrent stream limit to free a slot instead
- * of rejecting with a `QuotaExceededError`, which is what we want for the streams a session
- * opens occasionally. `@types/web` doesn't declare it yet, hence the intersection.
- */
-export function sendOptions(options?: OpenOptions): WebTransportSendStreamOptions & { waitUntilAvailable?: boolean } {
-	return { sendOrder: options?.sendOrder, waitUntilAvailable: options?.waitUntilAvailable ?? true };
-}
-
-// How long any open may wait for the peer to free a stream slot. Every open needs this,
-// whether or not it asked to wait: an implementation may park an over-limit open rather
-// than rejecting it, and a peer can advertise a stream limit of zero and never raise it.
-// Matches the subscribe budget.
-const OPEN_TIMEOUT_MS = 10_000;
-
-/**
- * Bound an open that would otherwise park until the peer grants stream credit, restoring
- * the pre-waitUntilAvailable failure after a grace period. A stream arriving after the
- * deadline is discarded, since nobody is waiting for it any more.
- */
-async function openWithin<T>(opening: Promise<T>, timeout: number, discard: (stream: T) => void): Promise<T> {
-	try {
-		return await withTimeout(opening, timeout, `stream open timed out after ${timeout}ms waiting for a slot`);
-	} catch (err: unknown) {
-		opening.then(discard).catch(() => void 0);
-		throw err;
-	}
-}
 
 /**
  * The version a stream's bytes follow: a moq-transport draft or a moq-lite draft. Required on
@@ -80,12 +71,12 @@ export function asIetf(version: StreamVersion): IetfVersion | undefined {
 	return isLite(version) ? undefined : version;
 }
 
-// Every draft newer than these counts leading ones, so a new version falls forward.
-function isLeadingOnes(version: StreamVersion): boolean {
+/**
+ * Whether `version` writes leading-ones varints, which carry the full u64; older versions use QUIC's, which stop at 2^62-1.
+ * Every draft newer than these counts leading ones, so a new version falls forward.
+ */
+export function isLeadingOnes(version: StreamVersion): boolean {
 	switch (version) {
-		case Version.DRAFT_14:
-		case Version.DRAFT_15:
-		case Version.DRAFT_16:
 		case Lite.DRAFT_01:
 		case Lite.DRAFT_02:
 		case Lite.DRAFT_03:
@@ -146,35 +137,39 @@ export interface OpenOptions {
 	version: StreamVersion;
 
 	/**
-	 * The transport send order, where HIGHER values are transmitted first.
-	 * Left to the transport's default when unset.
+	 * The transport send order, where HIGHER values are transmitted first: also where the open
+	 * waits for the peer's stream credit, ahead of every lower one. Defaults to 0, the
+	 * transport's default.
 	 */
 	sendOrder?: number;
-
-	/**
-	 * Reject if the peer hasn't freed a stream slot within this many milliseconds. Defaults
-	 * to 10s. There is no way to wait indefinitely: a peer can advertise a stream limit of
-	 * zero and never raise it, so every open needs a way out.
-	 */
-	timeout?: number;
-
-	/**
-	 * Ask the transport to wait for a stream slot rather than failing when the peer's
-	 * concurrent stream limit is exhausted. Defaults to true.
-	 *
-	 * Set it false on a path that opens streams faster than the peer can retire them. The
-	 * transport queues the opens it can't satisfy and serves them in order, with no way to
-	 * cancel one, so waiting there spends returning credit on whatever was requested first
-	 * rather than on what matters now.
-	 */
-	waitUntilAvailable?: boolean;
 }
 
 /** Options for {@link Writer.tryOpen}. */
-export interface TryOpenOptions extends OpenOptions {
+export interface TryOpenOptions extends Omit<OpenOptions, "sendOrder"> {
+	/**
+	 * The send order, as {@link OpenOptions.sendOrder}, or a function read again whenever the
+	 * line hands out a stream, for a rank that moves while the open waits.
+	 */
+	sendOrder?: Rank;
+
 	/** Give up once this resolves. */
 	cancel: Promise<void>;
+
+	/** List the stream among the session's open group streams until it is closed or reset. */
+	group?: boolean;
 }
+
+/** A send stream that reports what it sent, as W3C WebTransport's `WebTransportSendStream.getStats()` does. */
+type Stats = WritableStream<Uint8Array> & { getStats(): Promise<{ bytesAcknowledged: number }> };
+
+/**
+ * A send stream that can reset while still delivering a prefix to the peer's reader, as `@moq/qmux`'s
+ * can once both sides negotiated RESET_STREAM_AT, which `reliableReset` says.
+ */
+type ResetsAt = WritableStream<Uint8Array> & {
+	resetAt(offset: number, reason?: unknown): void;
+	readonly reliableReset: boolean;
+};
 
 export class Stream {
 	reader: Reader;
@@ -207,6 +202,8 @@ export class Stream {
 
 	static async accept(quic: WebTransport, version: StreamVersion): Promise<Stream | undefined> {
 		for (;;) {
+			const pause = acceptBudget.poll();
+			if (pause !== undefined) await pause;
 			const reader =
 				quic.incomingBidirectionalStreams.getReader() as ReadableStreamDefaultReader<WebTransportBidirectionalStream>;
 			const next = await reader.read();
@@ -224,16 +221,23 @@ export class Stream {
 	 * @param options - The version its varints encode with, and the send order ranking it
 	 *   against the session's other streams
 	 */
+	/** Open a stream, waiting its turn for the peer's stream credit. */
 	static async open(quic: WebTransport, options: OpenOptions): Promise<Stream> {
-		const { readable, writable } = await openWithin(
-			quic.createBidirectionalStream(sendOptions(options)),
-			options?.timeout ?? OPEN_TIMEOUT_MS,
-			(stream) => {
-				void stream.writable.abort().catch(() => void 0);
-				void stream.readable.cancel().catch(() => void 0);
-			},
-		);
-		return new Stream({ readable, writable, version: options.version });
+		const opened = await lines(quic).bi.open(options.sendOrder ?? 0);
+		return new Stream({ readable: opened.readable, writable: opened.writable, version: options.version });
+	}
+
+	/**
+	 * Like {@link Stream.open}, but leaves the line once `signal` aborts, returning undefined so
+	 * the caller can drop its request. The stream its create admits later goes to the next open
+	 * in line. A transport failure still throws.
+	 */
+	static async tryOpen(
+		quic: WebTransport,
+		options: OpenOptions & { signal: AbortSignal },
+	): Promise<Stream | undefined> {
+		const opened = await lines(quic).bi.open(options.sendOrder ?? 0, options.signal);
+		return opened && new Stream({ readable: opened.readable, writable: opened.writable, version: options.version });
 	}
 
 	close() {
@@ -241,7 +245,7 @@ export class Stream {
 		// A routine unsubscribe, so send CANCELLED. A bare Error would put 0 on the wire,
 		// which the stream registry reads as INTERNAL_ERROR: the peer would log a failure
 		// for every subscription we walk away from.
-		this.reader.stop(new StreamError(StreamCode.Cancel, { message: "cancel" }));
+		this.reader.stop(StreamCode.Cancel);
 	}
 
 	abort(reason: Error) {
@@ -258,8 +262,10 @@ export class Reader {
 	#buffer: Uint8Array;
 	#chunks: Uint8Array[] = [];
 	#chunked = 0; // bytes across #chunks
-	#stream?: ReadableStream<Uint8Array>; // if undefined, the buffer is consumed then EOF
+	#last = now(); // when the stream last delivered bytes, or it was created
+	// Undefined once the stream finishes, or without a stream: the buffer is consumed then EOF.
 	#reader?: ReadableStreamDefaultReader<Uint8Array>;
+	#stream?: ReadableStream<Uint8Array> & { readonly resetSignal?: AbortSignal };
 	#closed?: Promise<void>;
 	// The decode that last ran short and how far, so a retry can wait for those bytes.
 	#short?: { decode: (c: Cursor) => unknown; err: Short };
@@ -275,23 +281,36 @@ export class Reader {
 	) {
 		this.#buffer = buffer ?? new Uint8Array();
 		this.#stream = stream;
-		this.#reader = this.#stream?.getReader();
+		this.#reader = stream?.getReader();
 		this.version = version;
+	}
+
+	/** When the stream last delivered bytes, which tells a watcher a quiet stream from one still arriving. */
+	get last(): Instant {
+		return this.#last;
 	}
 
 	// Adds more data to the buffer, returning true if more data was added.
 	async #fill(): Promise<boolean> {
-		if (!this.#reader) {
+		const reader = this.#reader;
+		if (!reader) {
 			return false;
 		}
 
 		// Every read of this stream funnels through here, so decoding the peer's reset code
 		// once is enough to keep the raw transport error out of every caller (and every app).
-		const result = await this.#reader.read().catch((err: unknown) => {
+		const result = await reader.read().catch((err: unknown) => {
 			throw fromTransport(err, { version: asIetf(this.version) });
 		});
 
 		if (result.done) {
+			// The transport already finished the stream. Drop the reader so a later stop
+			// neither builds a cancel error nor sends a reset the peer will ignore. Dropped,
+			// not released: releasing a closed stream's lock builds a TypeError per stream.
+			if (this.#reader === reader) {
+				this.#reader = undefined;
+				this.#stream = undefined;
+			}
 			return false;
 		}
 
@@ -301,6 +320,7 @@ export class Reader {
 
 		this.#chunks.push(result.value);
 		this.#chunked += result.value.byteLength;
+		this.#last = now();
 
 		return true;
 	}
@@ -366,6 +386,12 @@ export class Reader {
 		return result instanceof Short ? undefined : result;
 	}
 
+	/** Like {@link tryDecode}, but consumes nothing: a look at what is buffered. */
+	tryPeek<T extends NonNullable<unknown>>(decode: (c: Cursor) => T): T | undefined {
+		const result = this.#try(decode, false);
+		return result instanceof Short ? undefined : result;
+	}
+
 	/** Run a synchronous decode, filling from the stream until it has the bytes it needs. */
 	async decode<T>(decode: (c: Cursor) => T): Promise<T> {
 		for (;;) {
@@ -375,8 +401,8 @@ export class Reader {
 		}
 	}
 
-	// Like decode, but leaves the bytes buffered for the next read.
-	async #peek<T>(decode: (c: Cursor) => T): Promise<T> {
+	/** Like {@link decode}, but leaves the bytes buffered for the next read. */
+	async peek<T>(decode: (c: Cursor) => T): Promise<T> {
 		for (;;) {
 			const result = this.#try(decode, false);
 			if (!(result instanceof Short)) return result;
@@ -406,7 +432,7 @@ export class Reader {
 			this.#short = undefined;
 			return result;
 		} catch (err: unknown) {
-			if (!(err instanceof Short)) throw err;
+			if (!(err instanceof Short)) throw decodeError(err);
 			// Filling could never satisfy it, so retrying would spin.
 			if (err.need <= this.#buffer.byteLength) throw new Error("decode ran short of bytes it already had");
 			this.#short = { decode, err };
@@ -417,6 +443,26 @@ export class Reader {
 	async read(size: number): Promise<Uint8Array> {
 		if (size === 0) return new Uint8Array();
 		return this.decode((c) => c.read(size));
+	}
+
+	/**
+	 * Read between 1 and `max` bytes as they arrive, without joining them into one buffer, so
+	 * a payload of any size streams through. Throws {@link UnexpectedEnd} at a clean end.
+	 */
+	async readChunk(max: number): Promise<Uint8Array> {
+		if (this.#buffer.byteLength === 0 && this.#chunked === 0 && !(await this.#fill())) throw new UnexpectedEnd();
+		// What a decode ran short of is measured from bytes this consumes.
+		this.#short = undefined;
+		if (this.#buffer.byteLength > 0) return this.#slice(Math.min(max, this.#buffer.byteLength));
+		const chunk = this.#chunks[0];
+		if (chunk.byteLength <= max) {
+			this.#chunks.shift();
+			this.#chunked -= chunk.byteLength;
+			return chunk;
+		}
+		this.#chunks[0] = chunk.subarray(max);
+		this.#chunked -= max;
+		return chunk.subarray(0, max);
 	}
 
 	async readAll(): Promise<Uint8Array> {
@@ -464,7 +510,7 @@ export class Reader {
 
 	/** Like {@link u62}, but leaves the varint buffered, so a stream's type can be read twice. */
 	async peekU62(): Promise<bigint> {
-		return this.#peek(U62);
+		return this.peek(U62);
 	}
 
 	async varint(): Promise<U64> {
@@ -477,8 +523,19 @@ export class Reader {
 		return !(await this.#fill());
 	}
 
+	// The transport error is built only while the stream is still open. After a FIN the
+	// reader is gone, so this allocates nothing and sends nothing.
 	stop(reason: unknown) {
-		this.#reader?.cancel(withCode(reason, this.version)).catch(() => void 0);
+		const reader = this.#reader;
+		if (!reader) return;
+		this.#reader = undefined;
+		this.#stream = undefined;
+		reader.cancel(stopReason(reason, this.version)).catch(() => void 0);
+	}
+
+	/** A non-consuming peer reset notification on transports that support one. */
+	get resetSignal(): AbortSignal | undefined {
+		return this.#stream?.resetSignal;
 	}
 
 	// Decoded like #fill: a caller racing this against a read must not get a different error
@@ -653,10 +710,7 @@ export class Cursor {
 		let size: number;
 		if (this.#leadingOnes) {
 			size = peekLeadingOnes(b[o]);
-			// 1111110x is a 7-byte form. Draft-17 rejects it; draft-18+ allows it per #1595.
-			if (size === 7 && this.version === Version.DRAFT_17) {
-				throw new Error("invalid leading-ones varint: 1111110x prefix is reserved on draft-17");
-			}
+			// 1111110x is a 7-byte form, which draft-18+ allows per #1595.
 			this.#ensure(size);
 			this.#offset += size;
 			return readLeadingOnes(b, o, size);
@@ -678,10 +732,26 @@ const U62 = (c: Cursor) => c.u62();
 const VARINT = (c: Cursor) => c.varint();
 
 // Writer wraps a stream and writes chunks of data
-export class Writer {
+export class Writer implements OpenStream {
 	#writer: WritableStreamDefaultWriter<Uint8Array>;
 	#stream: WritableStream<Uint8Array>;
 	#closed?: Promise<void>;
+
+	/** The bytes handed to the stream so far. */
+	#written = 0;
+	#sendOrder = 0;
+	/** Whether the transport reports acknowledgements, as the session's open streams say. */
+	#acknowledges = false;
+	/** Reset by this side, or failed or stopped by the peer, so never acknowledged. */
+	#aborted = false;
+	/** The bytes every later reset still delivers, once {@link hold} marks them. */
+	#held?: number;
+	/** What this side first reset the stream with, which tells its end apart from a peer's stop. */
+	#reason?: unknown;
+	/** The code the peer stopped the stream with. */
+	#stop?: StreamCode;
+	/** The session's open group streams, while this one is among them. */
+	#listed?: OpenStreams;
 
 	// Scratch buffer for each primitive write, sized for the longest (a 9-byte leading-ones varint).
 	#scratch: ArrayBuffer;
@@ -693,6 +763,21 @@ export class Writer {
 		this.#scratch = new ArrayBuffer(9);
 		this.#writer = this.#stream.getWriter();
 		this.version = version;
+		// The stream ends once it is finished, or with a failure: a reset, a stop, or the session closing.
+		this.#writer.closed.then(
+			() => this.#unlist(),
+			(err: unknown) => {
+				this.#aborted = true;
+				// A reset of this side's ends the stream with its own reason, so any other code is the peer's stop.
+				if (err !== this.#reason) this.#stop = streamCode(err);
+				this.#unlist();
+			},
+		);
+	}
+
+	/** The send order the stream has now, where HIGHER values are sent first. */
+	get sendOrder(): number {
+		return this.#sendOrder;
 	}
 
 	/**
@@ -706,7 +791,53 @@ export class Writer {
 	 * ignored property, the same way an ignored `sendOrder` option does at {@link open}.
 	 */
 	setPriority(sendOrder: number) {
+		this.#sendOrder = sendOrder;
 		(this.#stream as SendStream).sendOrder = sendOrder;
+	}
+
+	/**
+	 * Whether the peer has acknowledged every byte written so far, or undefined when the
+	 * transport cannot tell, as a browser's WebTransport cannot.
+	 */
+	async acknowledged(): Promise<boolean | undefined> {
+		if (!this.#acknowledges) return undefined;
+		if (this.#aborted) return false;
+		const written = this.#written;
+		const stats = await (this.#stream as Stats).getStats();
+		return !this.#aborted && stats.bytesAcknowledged >= written;
+	}
+
+	/**
+	 * From now on, every reset of the stream, a preemption included, still delivers the bytes
+	 * written so far. Call it once every write so far resolved. Returns whether the transport
+	 * can, holding nothing otherwise: a browser's WebTransport cannot, nor can a peer without
+	 * RESET_STREAM_AT, whose plain reset lets it discard bytes it has not read; and a stream
+	 * already reset or stopped, perhaps preempted before this, has lost them already.
+	 */
+	hold(): boolean {
+		if (this.#aborted || (this.#stream as Partial<ResetsAt>).reliableReset !== true) return false;
+		this.#held = this.#written;
+		return true;
+	}
+
+	/**
+	 * Whether the peer acknowledged every byte {@link hold} marked, even after the stream ended;
+	 * false when nothing is held or the transport cannot tell.
+	 */
+	async heldAcknowledged(): Promise<boolean> {
+		const held = this.#held;
+		if (held === undefined || !this.#acknowledges) return false;
+		const stats = await (this.#stream as Stats).getStats();
+		return stats.bytesAcknowledged >= held;
+	}
+
+	/**
+	 * The code the peer stopped the stream with, or undefined while it has not: still open,
+	 * finished, reset by this side first, or failed with its session. Known before a write or
+	 * {@link closed} that the stop failed settles.
+	 */
+	get stopped(): StreamCode | undefined {
+		return this.#stop;
 	}
 
 	async bool(v: boolean) {
@@ -755,6 +886,12 @@ export class Writer {
 	}
 
 	async write(v: Uint8Array) {
+		// Yield before handing the bytes over, so a write still pending is one the transport has
+		// not taken: a caller racing it against the peer's end never abandons bytes already sent.
+		// Count it synchronously, so acknowledged() never treats a pending write as acknowledged.
+		this.#written += v.byteLength;
+		const pause = writeBudget.poll();
+		if (pause !== undefined) await pause;
 		// Mirrors Reader.#fill: every write funnels through here, so a STOP_SENDING from the
 		// peer surfaces as a typed code rather than the transport's own error shape.
 		await this.#writer.write(v).catch((err: unknown) => {
@@ -769,6 +906,7 @@ export class Writer {
 	}
 
 	close() {
+		this.#unlist();
 		this.#writer.close().catch(() => void 0);
 	}
 
@@ -781,8 +919,28 @@ export class Writer {
 		return this.#closed;
 	}
 
+	/** Reset the stream to make room for a higher one, failing its writer as too far behind. */
+	preempt() {
+		this.reset(new TooFarBehind());
+	}
+
+	/** Reset the stream with `reason`, still delivering what {@link hold} marked where the transport can. */
 	reset(reason: unknown) {
-		this.#writer.abort(withCode(reason, this.version)).catch(() => void 0);
+		this.#aborted = true;
+		this.#unlist();
+		const coded = withCode(reason, this.version);
+		// Only the first reset reaches the transport, so its reason is the one the stream ends with.
+		this.#reason ??= coded;
+		if (this.#held !== undefined) {
+			(this.#stream as ResetsAt).resetAt(this.#held, coded);
+		} else {
+			this.#writer.abort(coded).catch(() => void 0);
+		}
+	}
+
+	#unlist() {
+		this.#listed?.delete(this);
+		this.#listed = undefined;
 	}
 
 	/** Run `f` against a Writer that buffers in memory, returning everything it wrote as one chunk. */
@@ -808,49 +966,39 @@ export class Writer {
 	 * @param options - The version its varints encode with, and the send order ranking it
 	 *   against the session's other streams
 	 */
+	/** Open a send-only stream, waiting its turn for the peer's stream credit. */
 	static async open(quic: WebTransport, options: OpenOptions): Promise<Writer> {
-		const writable = await openWithin(
-			quic.createUnidirectionalStream(sendOptions(options)) as Promise<WritableStream<Uint8Array>>,
-			options?.timeout ?? OPEN_TIMEOUT_MS,
-			(stream) => void stream.abort().catch(() => void 0),
-		);
-
-		return new Writer(writable, options.version);
+		const session = lines(quic);
+		const writable = await session.uni.open(options.sendOrder ?? 0);
+		return Writer.#opened(writable, options.version, options.sendOrder ?? 0, session.streams);
 	}
 
 	/**
-	 * Like {@link Writer.open}, but gives up when `cancel` settles or `timeout` elapses,
-	 * returning undefined so the caller can drop whatever it meant to send. A stream that
-	 * opens after that is reset rather than leaked. A real transport failure still throws.
-	 *
-	 * Worth using even with `waitUntilAvailable: false`, since an implementation may park
-	 * an over-limit open instead of rejecting it.
+	 * Like {@link Writer.open}, but leaves the line once `cancel` settles, returning undefined
+	 * so the caller can drop whatever it meant to send. The stream its create admits later goes
+	 * to the next open in line. A transport failure, or a rejected `cancel`, still throws.
 	 */
 	static async tryOpen(quic: WebTransport, options: TryOpenOptions): Promise<Writer | undefined> {
-		// Raced ahead of the open, so an already-cancelled caller wins even against a slot
-		// that is free right now. `race` rather than `Promise.race`: the caller shares one
-		// `cancel` across every group of a subscription, which must not gain a reaction per call.
-		const open = Writer.open(quic, options);
-
-		// Resets a stream that opens after we gave up; a no-op if the open itself failed.
-		const abandon = () => {
-			const abandoned = new Error("abandoned waiting for a stream slot");
-			open.then((w) => w.reset(abandoned)).catch(() => void 0);
-		};
-
-		try {
-			const stream = await race([options.cancel, open]);
-			if (stream) return stream;
-		} catch (err: unknown) {
-			// open already discarded the late stream on its way out.
-			if (err instanceof TimeoutError) return undefined;
-			// A rejected `cancel` still leaves the open pending.
-			abandon();
-			throw err;
+		const session = lines(quic);
+		const rank = options.sendOrder ?? 0;
+		// The line ranks the stream it hands out by its last read, which can differ from a read now.
+		let sendOrder = typeof rank === "number" ? rank : 0;
+		const read = typeof rank === "number" ? rank : () => (sendOrder = rank());
+		const writable = await session.uni.open(read, options.cancel);
+		if (!writable) return undefined;
+		const writer = Writer.#opened(writable, options.version, sendOrder, session.streams);
+		if (options.group) {
+			writer.#listed = session.streams;
+			session.streams.add(writer);
 		}
+		return writer;
+	}
 
-		abandon();
-		return undefined;
+	static #opened(writable: SendStream, version: StreamVersion, sendOrder: number, streams: OpenStreams): Writer {
+		const writer = new Writer(writable, version);
+		writer.#sendOrder = sendOrder;
+		writer.#acknowledges = streams.acknowledges;
+		return writer;
 	}
 }
 
@@ -885,12 +1033,10 @@ export class Readers {
 	}
 
 	async next(): Promise<Reader | undefined> {
+		const pause = acceptBudget.poll();
+		if (pause !== undefined) await pause;
 		const next = await this.#reader.read();
 		if (next.done) return;
 		return new Reader(next.value, undefined, this.#version);
-	}
-
-	close() {
-		this.#reader.cancel();
 	}
 }

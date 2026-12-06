@@ -4,22 +4,22 @@
  *
  * @module
  */
+import { Duration, Instant, now, sleep, sleepUntil, Wall } from "@moq/clock";
 
 /** Cancels a subscription, effect, or other registration when called. */
 export type Dispose = () => void;
 
-/** Placeholder for a teardown slot that was cancelled while it was being drained. */
 const noop: Dispose = () => {};
 
-type Subscriber<T> = (value: T) => void;
-
-// @ts-ignore - Some environments don't recognize import.meta.env
-const DEV = typeof import.meta.env !== "undefined" && import.meta.env?.MODE !== "production";
+/** Receives a value each time it changes. */
+export type Subscriber<T> = (value: T) => void;
 
 // Symbols to identify our instances across different package versions.
-// SIGNAL_BRAND is Signal only (it implies a write side); GETTER_BRAND is every readable we ship.
+/** Marks a {@link Signal}, even one from another copy of this package; it implies a write side. */
 const SIGNAL_BRAND = Symbol.for("@moq/signals");
+/** Marks every readable this package ships, even one from another copy of it. */
 const GETTER_BRAND = Symbol.for("@moq/signals.getter");
+const CHANGE_LISTEN = Symbol.for("@moq/signals.change.listen");
 
 function branded(value: unknown, brand: symbol): boolean {
 	return typeof value === "object" && value !== null && brand in value;
@@ -37,19 +37,49 @@ export interface Getter<T> {
 
 	/** Calls `fn` every time the value changes. */
 	subscribe(fn: Subscriber<T>): Dispose;
+
+	/**
+	 * Calls `fn` with the current value on a microtask, and again every time it changes.
+	 * A {@link Signal} delivers a change before that first call once, as the first call.
+	 */
+	watch(fn: Subscriber<T>): Dispose;
+}
+
+// Implements {@link Getter.watch} over `peek` and `subscribe`. Over a batched source, a change made
+// before the first call is in it and is relayed again by the queued flush: a redundant call is the
+// cheaper failure, as {@link Derived} explains, since telling it apart from a later in-place write
+// takes the source's own batching.
+function watchVia<T>(source: Pick<Getter<T>, "peek" | "subscribe">, fn: Subscriber<T>): Dispose {
+	let initial = true;
+	const dispose = source.subscribe((value) => {
+		initial = false;
+		fn(value);
+	});
+	queueMicrotask(() => {
+		if (!initial) return;
+		initial = false;
+		fn(source.peek());
+	});
+	return () => {
+		initial = false;
+		dispose();
+	};
 }
 
 /** Write side of a signal: replace or transform the current value. */
 export interface Setter<T> {
-	/** Replaces the value. A function is stored as-is; use {@link update} to transform. */
-	set(value: T): void;
-	/** Transforms the value via a function of the previous value. */
+	/**
+	 * Replaces the value, notifying only if it changed unless `force` is passed.
+	 * A function is stored as-is; use {@link update} to transform.
+	 */
+	set(value: T, force?: true): void;
+	/** Replaces the value with `fn(prev)`, notifying only if it changed. */
 	update(fn: (prev: T) => T): void;
 }
 
 /**
  * The read side of a {@link Once}: observe it reactively ({@link Getter}, `undefined` while
- * pending) or await it ({@link PromiseLike}, resolves with the settled value, immediately if it
+ * pending) or await it (a `PromiseLike` that resolves with the settled value, immediately if it
  * already settled). Expose this to callers so they can peek/observe/await but not settle it.
  */
 export interface GetPromise<T> extends Getter<T | undefined>, PromiseLike<T> {}
@@ -59,16 +89,25 @@ export class Signal<T> implements Getter<T>, Setter<T> {
 	#value: T;
 
 	#subscribers: Set<Subscriber<T>> = new Set();
-	#changed: Set<Subscriber<T>> = new Set();
+	// Each registration carries its own token, so a flush fires only the registration it
+	// snapshotted and a stale dispose leaves a newer registration of the same callback alone.
+	#changed: Map<Subscriber<T>, object> = new Map();
 
 	// Microtask coalescing state
 	#pending = false;
+	// Watchers owed their first value at the next flush, unless it delivers a change anyway.
+	#initial: Set<Subscriber<T>> = new Set();
 	#oldValue: T | undefined;
 	#hasCapturedOldValue = false;
+	// The value each listener added after the capture saw, which may differ from #oldValue.
+	// Kept per listener set, since one callback can be both a subscriber and a waiter.
+	#seenSubscribers: Map<Subscriber<T>, T> = new Map();
+	#seenChanged: Map<Subscriber<T>, T> = new Map();
 	#forceNotify = false;
 
-	// Brands to identify this as a Signal (and a readable) across package instances.
+	/** Marks this as a Signal across package instances. */
 	readonly [SIGNAL_BRAND] = true;
+	/** Marks this as a readable across package instances. */
 	readonly [GETTER_BRAND] = true;
 
 	constructor(value: T) {
@@ -91,10 +130,10 @@ export class Signal<T> implements Getter<T>, Setter<T> {
 
 	/**
 	 * Sets the current value, notifying subscribers if it changed.
-	 * Pass `notify` true to always notify or false to never notify.
+	 * Pass `force` to notify even when the value is equal, such as to repeat a command.
 	 * A function is stored as the value; use {@link update} to transform instead.
 	 */
-	set(value: T, notify?: boolean): void {
+	set(value: T, force?: true): void {
 		// Capture old value before the first set in this microtask.
 		if (!this.#hasCapturedOldValue) {
 			this.#oldValue = this.#value;
@@ -103,17 +142,17 @@ export class Signal<T> implements Getter<T>, Setter<T> {
 
 		this.#value = value;
 
-		// If notify is false, don't notify.
-		if (notify === false) return;
-
-		if (notify === true) this.#forceNotify = true;
+		if (force) this.#forceNotify = true;
 
 		// If there are no subscribers, don't queue a microtask.
-		// Reset all pending state since no flush will occur to clear it.
+		// Drop the capture since no listener saw the old value; a flush already queued finds
+		// nothing to deliver.
 		if (this.#subscribers.size === 0 && this.#changed.size === 0) {
 			this.#hasCapturedOldValue = false;
 			this.#oldValue = undefined;
 			this.#forceNotify = false;
+			this.#seenSubscribers.clear();
+			this.#seenChanged.clear();
 			return;
 		}
 
@@ -126,22 +165,50 @@ export class Signal<T> implements Getter<T>, Setter<T> {
 
 	#flush(): void {
 		this.#pending = false;
-		this.#hasCapturedOldValue = false;
-		const old = this.#oldValue;
-		this.#oldValue = undefined;
-
-		const force = this.#forceNotify;
-		this.#forceNotify = false;
-
-		// Check if the net change is zero (value returned to what it was before).
-		// Use === for class instances, dequal for plain objects/primitives.
-		if (!force && isEqual(old as T, this.#value)) return;
-
 		const value = this.#value;
-		const changed = this.#changed;
-		this.#changed = new Set();
+
+		// Watchers added during this flush wait for the flush their watch() queued.
+		const initial = this.#initial;
+		if (initial.size > 0) this.#initial = new Set();
+
+		// Listeners that registered mid-batch and the value each saw. Only a captured write records
+		// them, and dropping the capture clears them.
+		let seenSubscribers: Map<Subscriber<T>, T> | undefined;
+		if (this.#seenSubscribers.size > 0) {
+			seenSubscribers = this.#seenSubscribers;
+			this.#seenSubscribers = new Map();
+		}
+		let seenChanged: Map<Subscriber<T>, T> | undefined;
+		if (this.#seenChanged.size > 0) {
+			seenChanged = this.#seenChanged;
+			this.#seenChanged = new Map();
+		}
+
+		// A write while nobody listened dropped the capture, so any listener since then saw the
+		// current value when it subscribed and there is no change to deliver.
+		let changed = false;
+		if (this.#hasCapturedOldValue) {
+			this.#hasCapturedOldValue = false;
+			changed = this.#forceNotify || !isEqual(this.#oldValue as T, value);
+			this.#oldValue = undefined;
+			this.#forceNotify = false;
+		}
+
+		if (!changed && !seenSubscribers && !seenChanged && initial.size === 0) return;
+
+		// Every listener gets the batch's net change. One that registered mid-batch also gets a
+		// value set back to the old one, since it saw the middle value.
+		const deliver = (fn: Subscriber<T>, seen: Map<Subscriber<T>, T> | undefined) =>
+			changed || (seen?.has(fn) === true && !isEqual(seen.get(fn) as T, value));
+
+		// Snapshotted before any callback runs, so a waiter one registers waits for the next change.
+		// The live set stays in place, so a waiter cancelled during this flush stays cancelled.
+		const waiters = changed || seenChanged ? [...this.#changed] : undefined;
 
 		for (const fn of this.#subscribers) {
+			if (this.#initial.has(fn)) continue;
+			// A pending watcher is owed its first value whether or not this flush is a change.
+			if (!initial.has(fn) && !deliver(fn, seenSubscribers)) continue;
 			try {
 				fn(value);
 			} catch (error) {
@@ -149,7 +216,13 @@ export class Signal<T> implements Getter<T>, Setter<T> {
 			}
 		}
 
-		for (const fn of changed) {
+		if (!waiters) return;
+		for (const [fn, token] of waiters) {
+			// Saw the final value, so it keeps waiting.
+			if (!deliver(fn, seenChanged)) continue;
+			// Cancelled, or cancelled and registered again, by a callback earlier in this flush.
+			if (this.#changed.get(fn) !== token) continue;
+			this.#changed.delete(fn);
 			try {
 				fn(value);
 			} catch (error) {
@@ -158,65 +231,193 @@ export class Signal<T> implements Getter<T>, Setter<T> {
 		}
 	}
 
-	/** Sets the value to the result of `fn(prev)`, notifying subscribers unless `notify` is false. */
-	update(fn: (prev: T) => T, notify = true): void {
-		const value = fn(this.#value);
-		this.set(value, notify);
+	/**
+	 * Sets the value to `fn(prev)`, notifying subscribers only if it changed, exactly like {@link set}.
+	 * Returning `prev` after changing it in place notifies nothing; use {@link mutate} for that.
+	 */
+	update(fn: (prev: T) => T): void {
+		this.set(fn(this.#value));
 	}
 
 	/**
-	 * Mutates the current value in place via `fn`, returning `fn`'s result and
-	 * notifying subscribers unless `notify` is false.
+	 * Changes the current value in place via `fn` and returns `fn`'s result.
+	 * Always notifies subscribers, since an in-place change cannot be compared.
 	 */
-	mutate<R>(fn: (value: T) => R, notify = true): R {
+	mutate<R>(fn: (value: T) => R): R {
 		const r = fn(this.#value);
-		this.set(this.#value, notify);
+		this.set(this.#value, true);
 		return r;
 	}
 
 	/** Calls `fn` every time the value changes. Returns a function to unsubscribe. */
 	subscribe(fn: Subscriber<T>): Dispose {
+		this.#see(fn, this.#subscribers, this.#seenSubscribers);
 		this.#subscribers.add(fn);
-		if (DEV && this.#subscribers.size >= 100 && Number.isInteger(Math.log10(this.#subscribers.size))) {
-			throw new Error("signal has too many subscribers; may be leaking");
-		}
 		return () => this.#subscribers.delete(fn);
 	}
 
-	/** Resolves with the value the next time it changes, or calls `fn` once on the next change. */
+	// Records what a listener added mid-batch saw, so the flush can compare against it.
+	// One already in `listeners` was there before and saw the captured old value.
+	#see(fn: Subscriber<T>, listeners: { has(fn: Subscriber<T>): boolean }, seen: Map<Subscriber<T>, T>): void {
+		if (this.#hasCapturedOldValue && !listeners.has(fn) && !seen.has(fn)) seen.set(fn, this.#value);
+	}
+
+	/** Resolves with the value the next time it changes. */
 	changed(): Promise<T>;
+	/** Calls `fn` once the next time the value changes. Returns a function to cancel. */
 	changed(fn: Subscriber<T>): Dispose;
 	changed(fn?: Subscriber<T>): Promise<T> | Dispose {
-		if (fn) {
-			this.#changed.add(fn);
-			return () => this.#changed.delete(fn);
-		}
+		if (fn) return this.#wait(fn);
 		return new Promise<T>((resolve) => {
-			this.#changed.add(resolve);
+			this.#wait(resolve);
 		});
 	}
 
-	/** Calls `fn` with the current value now, and again every time it changes. */
+	// Registers a change waiter; adding a registered callback again keeps its registration.
+	#wait(fn: Subscriber<T>): Dispose {
+		this.#see(fn, this.#changed, this.#seenChanged);
+		let token = this.#changed.get(fn);
+		if (!token) {
+			token = {};
+			this.#changed.set(fn, token);
+		}
+		return () => {
+			if (this.#changed.get(fn) === token) this.#changed.delete(fn);
+		};
+	}
+
+	/**
+	 * Calls `fn` with the current value on a microtask, and again every time it changes.
+	 * A change before that first call is delivered once, as the first call.
+	 */
 	watch(fn: Subscriber<T>): Dispose {
-		const dispose = this.subscribe(fn);
-		queueMicrotask(() => fn(this.#value));
-		return dispose;
+		// A wrapper per call, so watching with the same `fn` twice stays two watchers.
+		const watcher: Subscriber<T> = (value) => fn(value);
+		const dispose = this.subscribe(watcher);
+		this.#initial.add(watcher);
+		if (!this.#pending) {
+			this.#pending = true;
+			queueMicrotask(() => this.#flush());
+		}
+		return () => {
+			this.#initial.delete(watcher);
+			dispose();
+		};
 	}
 
-	/** Resolves with the next value from whichever of the given readables changes first. */
-	static async race<T extends readonly unknown[]>(
+	/**
+	 * Waits lazily for the next change, releasing listeners when it settles or loses a race.
+	 * Use {@link race} or {@link Effect.race} to cancel a losing wait; direct `await` also works.
+	 */
+	static race<T extends readonly unknown[]>(
 		...sigs: { [K in keyof T]: Getter<T[K]> }
-	): Promise<Awaited<T[number]>> {
-		const dispose: Dispose[] = [];
+	): GetPromise<Awaited<T[number]>> {
+		return new Changed<T[number]>(sigs);
+	}
+}
 
-		const result: Awaited<T[number]> = await new Promise((resolve) => {
-			for (const sig of sigs) {
-				dispose.push(sig.changed(resolve));
-			}
+// A shared, lazy wait for one change. Unlike Once, a change can settle with undefined,
+// so keep a separate settled flag and let listen() observe that distinction.
+class Changed<T> implements GetPromise<Awaited<T>> {
+	#sources: readonly Getter<T>[];
+	#listeners = new Set<Listener>();
+	#dispose: Dispose[] = [];
+	#won = false;
+	#result?: Settled;
+
+	constructor(sources: readonly Getter<T>[]) {
+		this.#sources = sources;
+	}
+
+	peek(): Awaited<T> | undefined {
+		return this.#result?.ok ? (this.#result.value as Awaited<T>) : undefined;
+	}
+
+	changed(): Promise<Awaited<T> | undefined>;
+	changed(fn: Subscriber<Awaited<T> | undefined>): Dispose;
+	changed(fn?: Subscriber<Awaited<T> | undefined>): Promise<Awaited<T> | undefined> | Dispose {
+		return fn ? this.subscribe(fn) : new Promise((resolve) => this.subscribe(resolve));
+	}
+
+	subscribe(fn: Subscriber<Awaited<T> | undefined>): Dispose {
+		return this.#watch((result) => {
+			if (result.ok) fn(result.value as Awaited<T>);
 		});
+	}
 
-		for (const fn of dispose) fn();
-		return result;
+	watch(fn: Subscriber<Awaited<T> | undefined>): Dispose {
+		return watchVia(this, fn);
+	}
+
+	#watch(fn: Listener): Dispose {
+		if (this.#result) return noop;
+		this.#listeners.add(fn);
+		if (!this.#won && this.#listeners.size === 1) {
+			try {
+				for (const source of this.#sources) {
+					this.#dispose.push(source.changed((value) => this.#finish(value)));
+				}
+			} catch (error) {
+				this.#listeners.delete(fn);
+				this.#stop();
+				throw error;
+			}
+		}
+		return () => {
+			this.#listeners.delete(fn);
+			if (!this.#listeners.size) this.#stop();
+		};
+	}
+
+	[CHANGE_LISTEN](fn: Listener): Dispose {
+		if (this.#result) {
+			fn(this.#result);
+			return noop;
+		}
+		return this.#watch(fn);
+	}
+
+	#finish(value: T): void {
+		if (this.#won) return;
+		this.#won = true;
+		this.#stop();
+		this.#sources = [];
+		Promise.resolve(value).then(
+			(value) => this.#resolve({ ok: true, value }),
+			(error: unknown) => this.#resolve({ ok: false, error }),
+		);
+	}
+
+	#resolve(result: Settled): void {
+		this.#result = result;
+		// Settlement prevents new listeners from joining, and the live set skips disposals
+		// made by earlier callbacks.
+		for (const listener of this.#listeners) {
+			try {
+				listener(result);
+			} catch (error) {
+				console.error("signal changed error", error);
+			}
+		}
+		this.#listeners.clear();
+	}
+
+	#stop(): void {
+		for (const dispose of this.#dispose) dispose();
+		this.#dispose = [];
+	}
+
+	// Await reads `then` synchronously before scheduling its call. Start here so a
+	// queued source notification cannot slip between the caller's check and await.
+	// biome-ignore lint/suspicious/noThenProperty: The change wait is intentionally awaitable.
+	get then(): Promise<Awaited<T>>["then"] {
+		const promise = new Promise<Awaited<T>>((resolve, reject) => {
+			this[CHANGE_LISTEN]((result) => {
+				if (result.ok) resolve(result.value as Awaited<T>);
+				else reject(result.error);
+			});
+		});
+		return promise.then.bind(promise);
 	}
 }
 
@@ -233,10 +434,10 @@ export class Signal<T> implements Getter<T>, Setter<T> {
  * {@link GetPromise} so they can observe/await but not settle it. `T` must not include `undefined`
  * (that is the pending sentinel).
  */
-export class Once<T> implements GetPromise<T> {
+export class Once<T extends NonNullable<unknown> | null> implements GetPromise<T> {
 	#signal = new Signal<T | undefined>(undefined);
 
-	// Brand to identify this as a readable across package instances.
+	/** Marks this as a readable across package instances. */
 	readonly [GETTER_BRAND] = true;
 
 	/** Settle the value. Throws if it has already settled. */
@@ -252,8 +453,9 @@ export class Once<T> implements GetPromise<T> {
 		return this.#signal.peek();
 	}
 
-	/** Resolves when it settles, or calls `fn` once when it settles. */
+	/** Resolves when it settles. */
 	changed(): Promise<T | undefined>;
+	/** Calls `fn` once when it settles. Returns a function to cancel. */
 	changed(fn: (value: T | undefined) => void): Dispose;
 	changed(fn?: (value: T | undefined) => void): Promise<T | undefined> | Dispose {
 		return fn ? this.#signal.changed(fn) : this.#signal.changed();
@@ -262,6 +464,11 @@ export class Once<T> implements GetPromise<T> {
 	/** Calls `fn` when it settles (fires at most once). Returns a function to unsubscribe. */
 	subscribe(fn: (value: T | undefined) => void): Dispose {
 		return this.#signal.subscribe(fn);
+	}
+
+	/** Calls `fn` with the current value (`undefined` while pending) on a microtask, and again when it settles. */
+	watch(fn: (value: T | undefined) => void): Dispose {
+		return this.#signal.watch(fn);
 	}
 
 	/** Resolves with the settled value, immediately if it already settled. Never rejects on its own. */
@@ -295,6 +502,10 @@ function isThenable(value: unknown): value is PromiseLike<unknown> & object {
 
 // Calls `fn` once when `value` settles, synchronously if it already has. Returns a disposer.
 function listen(value: unknown, fn: Listener): Dispose {
+	if (branded(value, CHANGE_LISTEN)) {
+		return (value as Changed<unknown>)[CHANGE_LISTEN](fn);
+	}
+
 	if (!isThenable(value)) {
 		fn({ ok: true, value });
 		return noop;
@@ -393,7 +604,8 @@ export function race<const T extends readonly unknown[]>(values: T): Promise<Awa
 	return raceUntil(values);
 }
 
-type SetterType<S> = S extends Setter<infer T> ? T : never;
+/** The value type a {@link Setter} accepts, e.g. `number` for `Signal<number>`. */
+export type SetterType<S> = S extends Setter<infer T> ? T : never;
 
 /** The value type a {@link Getter} yields, e.g. `number` for `Getter<number>`. */
 export type GetterType<G> = G extends Getter<infer T> ? T : never;
@@ -430,8 +642,9 @@ export function readonlys<T extends SignalMap>(signals: T): Readonlys<T> {
  *
  * A readable is any {@link Getter}: a `Signal`, `Computed`, `Once`, or {@link Derived}
  * from this package (including another copy's branded `Signal`), a {@link readonlys}
- * output, or a foreign adapter with the same three methods. {@link getter} reuses those
- * as-is and wraps any other value in a fresh `Signal`. Shape is the discriminator, not a
+ * output, or a foreign adapter with the same methods. {@link getter} reuses those as-is,
+ * forwards one that lacks `watch` (an older copy's, or an adapter written before it) with
+ * `watch` added, and wraps any other value in a fresh `Signal`. Shape is the discriminator, not a
  * brand: an object whose `peek`, `subscribe`, and `changed` are functions is a readable,
  * including data that happens to carry those three functions. A plain object with a
  * `peek` data field is not.
@@ -440,9 +653,10 @@ export type GetterInit<T> = T | Getter<T>;
 
 /**
  * Builds a read-only {@link Getter} from a {@link GetterInit}: any existing {@link Getter}
- * is reused as-is, and any other value is wrapped in a fresh `Signal`.
+ * is reused as-is, a readable lacking `watch` is forwarded with it added, and any other value
+ * is wrapped in a fresh `Signal`.
  *
- * Does not wrap a readable or subscribe to it. Wrapping would freeze it into a constant;
+ * Never copies a readable or subscribes to it. Copying would freeze it into a constant;
  * a subscription here would leak because nothing owns it. Older copies of this package
  * brand `Signal` but not the readable; those still pass through. Runtime reuse is by
  * duck type: an object whose `peek`, `subscribe`, and `changed` are functions is treated
@@ -461,10 +675,22 @@ export type GetterInit<T> = T | Getter<T>;
  */
 export function getter<T>(value: GetterInit<T>): Getter<T> {
 	if (branded(value, GETTER_BRAND) || branded(value, SIGNAL_BRAND) || getterShaped(value)) {
-		return value as Getter<T>;
+		const readable = value as Getter<T>;
+		return typeof readable.watch === "function" ? readable : withWatch(readable);
 	}
 
 	return new Signal(value as T);
+}
+
+// Forwards a readable that predates `Getter.watch`, such as an older copy's Computed, adding it.
+function withWatch<T>(readable: Omit<Getter<T>, "watch">): Getter<T> {
+	return {
+		[GETTER_BRAND]: true,
+		peek: () => readable.peek(),
+		changed: ((fn?: Subscriber<T>) => (fn ? readable.changed(fn) : readable.changed())) as Getter<T>["changed"],
+		subscribe: (fn: Subscriber<T>) => readable.subscribe(fn),
+		watch: (fn: Subscriber<T>) => watchVia(readable, fn),
+	} as Getter<T>;
 }
 
 // Shape, not brand: a foreign adapter and an older unbranded readable both match.
@@ -496,9 +722,38 @@ function getterShaped(value: unknown): boolean {
  */
 export type Inputs<I extends SignalMap> = { [K in keyof I]?: GetterInit<GetterType<I[K]>> };
 
-// Excludes common falsy values from a type
-type Falsy = false | 0 | "" | null | undefined;
-type Truthy<T> = Exclude<T, Falsy>;
+/** Listener options for {@link Effect.event}; a `signal` is merged with the effect's own. */
+export interface EventOptions {
+	capture?: boolean;
+	once?: boolean;
+	passive?: boolean;
+	signal?: AbortSignal;
+}
+
+/** Any object with a DOM-style `addEventListener`: an element, `window`, a `WebSocket`, or an `EventTarget`. */
+export interface EventTargetLike {
+	// `never` accepts every target's listener type: their overloads differ, and only the call is typed.
+	addEventListener(type: string, listener: never, options?: boolean | EventOptions): void;
+}
+
+/**
+ * The event `T` dispatches for `type` `K`: its `on<K>` handler's argument, else the argument of its generic
+ * `addEventListener(type: string, listener)` overload, which inference picks as the last one. A string is
+ * dropped, since only `onerror`'s legacy script-error form passes one.
+ */
+export type EventOf<T, K extends string> = T extends { [P in `on${K}`]: ((event: infer E) => unknown) | null }
+	? Exclude<E, string>
+	: T extends { addEventListener(type: string, listener: infer L, ...rest: never[]): unknown }
+		? L extends (event: infer E) => unknown
+			? E
+			: never
+		: never;
+
+// The animation frame API, present on browser and worker globals but not in Node or Bun's types.
+interface AnimationFrames {
+	requestAnimationFrame(fn: (now: number) => void): number;
+	cancelAnimationFrame(id: number): void;
+}
 
 /**
  * Runs a function that reads signals via `effect.get(...)` and reruns whenever
@@ -507,26 +762,28 @@ type Truthy<T> = Exclude<T, Falsy>;
  */
 // TODO Make this a single instance of an Effect, so close() can work correctly from async code.
 export class Effect {
-	// Sanity check to make sure roots are being disposed on dev.
-	static #finalizer = new FinalizationRegistry<string>((debugInfo) => {
-		console.warn(`Signals was garbage collected without being closed:\n${debugInfo}`);
+	// Catches effects that are garbage collected without being closed.
+	static #finalizer = new FinalizationRegistry<Error>((origin) => {
+		console.warn(`Effect was garbage collected without being closed:\n${origin.stack}`);
 	});
 
 	#fn?: (effect: Effect) => void;
 	#dispose?: Dispose[] = [];
 
-	// The teardown list a drain is walking, and how far it has got. Shared by the rerun and close
-	// paths so a `close` landing inside a rerun's drain continues that pass instead of starting a
-	// second one over callbacks that already ran. Set only while a drain is running.
+	// The teardown list a drain is popping. Shared by the rerun and close paths so a `close`
+	// landing inside a rerun's drain continues that pass instead of starting a second one. Set
+	// only while a drain is running.
 	#draining?: Dispose[];
-	#drained = 0;
 	#unwatch: Dispose[] = [];
 	#async = new Set<Promise<void>>();
 
-	#stack?: string;
+	// Captured eagerly but formatted only when a diagnostic prints it, which keeps creation cheap.
+	#origin = new Error("created here:");
+	get #stack(): string | undefined {
+		return this.#origin.stack;
+	}
 	#scheduled = false;
 
-	#stopped: PromiseWithResolvers<void>;
 	#closed: PromiseWithResolvers<void>;
 
 	#abort: AbortController = new AbortController();
@@ -538,18 +795,10 @@ export class Effect {
 
 	/** If a function is provided, it runs immediately and reruns whenever a tracked signal changes. */
 	constructor(fn?: (effect: Effect) => void) {
-		if (DEV) {
-			const debug = new Error("created here:").stack ?? "No stack";
-			Effect.#finalizer.register(this, debug, this);
-		}
+		Effect.#finalizer.register(this, this.#origin, this);
 
 		this.#fn = fn;
 
-		if (DEV) {
-			this.#stack = new Error().stack;
-		}
-
-		this.#stopped = Promise.withResolvers();
 		this.#closed = Promise.withResolvers();
 
 		if (fn) {
@@ -573,9 +822,8 @@ export class Effect {
 		if (this.#dispose === undefined) return; // closed, no error because this is a microtask
 
 		// The next run's scope is created when that run starts, not here, so a spawn task
-		// resuming in between still sees its own run's state: aborted and cancelled.
+		// resuming in between still sees its own run's state: aborted.
 		this.#stale = true;
-		this.#stopped.resolve();
 		this.#abort.abort();
 
 		// Unsubscribe from all signals.
@@ -589,7 +837,6 @@ export class Effect {
 		// A cleanup may have closed the effect, which drained the rest of the list and finished
 		// teardown already. There is no next run to open.
 		if (this.#dispose === undefined) return;
-		dispose.length = 0;
 
 		// Wait for every task this run spawned. Opening the next run while one is still in flight
 		// would hand that task's cleanup registrations, and its `abort` signal, to a run it never
@@ -597,18 +844,14 @@ export class Effect {
 		// so anything that observes cancellation unwinds from here.
 		if (this.#async.size > 0) {
 			// Diagnostic only: a task that ignores cancellation stalls the rerun, so name it.
-			const warn = DEV
-				? setTimeout(() => {
-						// A close() racing the timer disarms it, but the callback can already be
-						// queued by then. There is nothing to warn about once the effect is gone.
-						if (this.#dispose === undefined) return;
+			const warn = new AbortController();
+			sleep(Duration.secs(5), { signal: warn.signal, ref: false }).then(() => {
+				// A close() racing the timer disarms it, but the wakeup can already be
+				// queued by then. There is nothing to warn about once the effect is gone.
+				if (this.#dispose === undefined) return;
 
-						console.warn(
-							"spawn is still running after 5s; the effect cannot rerun until it settles",
-							this.#stack,
-						);
-					}, 5000)
-				: undefined;
+				console.warn("spawn is still running after 5s; the effect cannot rerun until it settles", this.#stack);
+			}, noop);
 
 			try {
 				// A task can spawn another as it unwinds, so drain until nothing new is queued.
@@ -625,7 +868,7 @@ export class Effect {
 				console.error("async effect error", error);
 				if (this.#stack) console.error("stack", this.#stack);
 			} finally {
-				if (warn !== undefined) clearTimeout(warn);
+				warn.abort();
 			}
 		}
 
@@ -638,7 +881,6 @@ export class Effect {
 
 		// Open this run's scope. Anything still holding the previous one keeps seeing it torn down.
 		this.#stale = false;
-		this.#stopped = Promise.withResolvers();
 		this.#abort = new AbortController();
 		this.#abortUsed = false;
 
@@ -646,7 +888,6 @@ export class Effect {
 			this.#fn(this);
 
 			if (
-				DEV &&
 				this.#dispose !== undefined &&
 				this.#unwatch.length === 0 &&
 				this.#dispose.length === 0 &&
@@ -658,14 +899,16 @@ export class Effect {
 		}
 	}
 
-	/** Reads a signal and tracks it, rerunning the effect whenever it changes. */
+	/**
+	 * Reads a signal and tracks it, rerunning the effect whenever it changes. A {@link spawn} task
+	 * that outlived its run only reads: the next run tracks what it reads itself.
+	 */
 	get<T>(signal: Getter<T>): T {
 		if (this.#dispose === undefined) {
-			if (DEV) {
-				console.warn("Effect.get called when closed, returning current value");
-			}
+			console.warn("Effect.get called when closed, returning current value");
 			return signal.peek();
 		}
+		if (this.#stale) return signal.peek();
 
 		const value = signal.peek();
 
@@ -687,9 +930,7 @@ export class Effect {
 		...args: undefined extends SetterType<S> ? [cleanup?: SetterType<S>] : [cleanup: SetterType<S>]
 	): void {
 		if (this.#dispose === undefined) {
-			if (DEV) {
-				console.warn("Effect.set called when closed, ignoring");
-			}
+			console.warn("Effect.set called when closed, ignoring");
 			return;
 		}
 
@@ -705,9 +946,7 @@ export class Effect {
 	// TODO: Add effect for another layer of nesting
 	spawn(fn: () => Promise<void>) {
 		if (this.#dispose === undefined) {
-			if (DEV) {
-				console.warn("Effect.spawn called when closed");
-			}
+			console.warn("Effect.spawn called when closed");
 
 			return;
 		}
@@ -728,83 +967,66 @@ export class Effect {
 		void promise.then(() => tasks.delete(promise));
 	}
 
-	/** Runs `fn` after `ms` milliseconds, unless the effect reruns or closes first. */
-	timer(fn: () => void, ms: DOMHighResTimeStamp) {
+	/** Runs `fn` after `duration` on the installed clock, unless the effect reruns or closes first. */
+	timer(fn: () => void, duration: Duration) {
 		if (this.#dispose === undefined) {
-			if (DEV) {
-				console.warn("Effect.timer called when closed, ignoring");
-			}
+			console.warn("Effect.timer called when closed, ignoring");
 			return;
 		}
 
-		let timeout: ReturnType<typeof setTimeout> | undefined;
-		timeout = setTimeout(() => {
-			timeout = undefined;
-			fn();
-		}, ms);
-		this.cleanup(() => timeout !== undefined && clearTimeout(timeout));
-	}
-
-	/**
-	 * Runs `fn` as a nested effect, then closes that effect after `ms` milliseconds.
-	 *
-	 * Shares {@link run}'s handling of a task that outlived its run: the child is closed at the
-	 * next teardown, not immediately.
-	 */
-	timeout(fn: (effect: Effect) => void, ms: DOMHighResTimeStamp) {
-		if (this.#dispose === undefined) {
-			if (DEV) {
-				console.warn("Effect.timeout called when closed, ignoring");
-			}
-			return;
-		}
-
-		const effect = new Effect(fn);
-
-		let timeout: ReturnType<typeof setTimeout> | undefined = setTimeout(() => {
-			effect.close();
-			timeout = undefined;
-		}, ms);
-
-		this.#dispose.push(() => {
-			if (timeout !== undefined) {
-				clearTimeout(timeout);
-				effect.close();
-			}
-		});
+		const abort = new AbortController();
+		// The wakeup can already be queued when cleanup aborts, so check again before running.
+		void sleep(duration, { signal: abort.signal }).then(() => {
+			if (!abort.signal.aborted) fn();
+		}, noop);
+		this.cleanup(() => abort.abort());
 	}
 
 	/** Runs `fn` on the next animation frame, unless the effect reruns or closes first. */
-	animate(fn: (now: DOMHighResTimeStamp) => void) {
+	animate(fn: (now: number) => void) {
 		if (this.#dispose === undefined) {
-			if (DEV) {
-				console.warn("Effect.animate called when closed, ignoring");
-			}
+			console.warn("Effect.animate called when closed, ignoring");
 			return;
 		}
 
-		let animate: number | undefined = requestAnimationFrame((now) => {
+		const frames = globalThis as unknown as AnimationFrames;
+		let animate: number | undefined = frames.requestAnimationFrame((now) => {
 			fn(now);
 			animate = undefined;
 		});
 		this.cleanup(() => {
-			if (animate !== undefined) cancelAnimationFrame(animate);
+			if (animate !== undefined) frames.cancelAnimationFrame(animate);
 		});
 	}
 
-	/** Runs `fn` every `ms` milliseconds until the effect reruns or closes. */
-	interval(fn: () => void, ms: DOMHighResTimeStamp) {
+	/**
+	 * Runs `fn` every positive period until cleanup, arming the first deadline before returning.
+	 * Each period uses the clock installed then; a late callback delays the next by a full period.
+	 */
+	interval(fn: () => void, period: Duration) {
 		if (this.#dispose === undefined) {
-			if (DEV) {
-				console.warn("Effect.interval called when closed, ignoring");
-			}
+			console.warn("Effect.interval called when closed, ignoring");
 			return;
 		}
 
-		const interval = setInterval(() => {
-			fn();
-		}, ms);
-		this.cleanup(() => clearInterval(interval));
+		if (period.isZero()) throw new RangeError("interval period must be positive");
+		const abort = new AbortController();
+		let next = now().saturatingAdd(period);
+		void (async () => {
+			for (;;) {
+				await sleepUntil(next, { signal: abort.signal });
+				if (abort.signal.aborted) return;
+				try {
+					fn();
+				} catch (error) {
+					console.error("effect interval error", error, this.#stack);
+				}
+				// A callback may install a clock with a different origin. A full Delay period
+				// starts from that clock's now, never from the previous clock's deadline.
+				next = now().saturatingAdd(period);
+			}
+		})().catch(noop);
+		this.cleanup(() => abort.abort());
 	}
 
 	/**
@@ -820,9 +1042,7 @@ export class Effect {
 	 */
 	run(fn: (effect: Effect) => void): Dispose {
 		if (this.#dispose === undefined) {
-			if (DEV) {
-				console.warn("Effect.run called when closed, ignoring");
-			}
+			console.warn("Effect.run called when closed, ignoring");
 			return () => {};
 		}
 
@@ -834,15 +1054,10 @@ export class Effect {
 			effect.close();
 
 			// Drop our disposer from the parent so repeated run()/dispose() cycles don't pile up.
+			// Safe mid-drain too: the drain pops from the end, so every entry left is still pending.
 			const disposers = this.#dispose;
 			const index = disposers?.indexOf(dispose) ?? -1;
-			if (disposers === undefined || index === -1) return;
-
-			// Removing shifts every later entry down, which would step an active drain's cursor
-			// straight over a cleanup that has not run yet. Blank the slot while one is running
-			// and let the drain skip it; the list is cleared when that drain finishes anyway.
-			if (this.#draining === disposers) disposers[index] = noop;
-			else disposers.splice(index, 1);
+			if (disposers !== undefined && index !== -1) disposers.splice(index, 1);
 		};
 	}
 
@@ -856,23 +1071,20 @@ export class Effect {
 	/** Reads and tracks several signals, returning their values or `undefined` if any is falsy. */
 	getAll<S extends readonly Getter<unknown>[]>(
 		signals: [...S],
-	): { [K in keyof S]: Truthy<GetterType<S[K]>> } | undefined {
+	): { [K in keyof S]: Exclude<GetterType<S[K]>, false | 0 | "" | null | undefined> } | undefined {
 		const values: unknown[] = [];
 		for (const signal of signals) {
 			const value = this.get(signal);
 			if (!value) return undefined;
 			values.push(value);
 		}
-		return values as { [K in keyof S]: Truthy<GetterType<S[K]>> };
+		return values as { [K in keyof S]: Exclude<GetterType<S[K]>, false | 0 | "" | null | undefined> };
 	}
 
 	/** Runs `fn` with the signal's value now and again whenever it changes, scoped to this effect. */
-	subscribe<T>(signal: Getter<T>, fn: (value: T) => void) {
+	watch<T>(signal: Getter<T>, fn: (value: T) => void) {
 		if (this.#dispose === undefined) {
-			if (DEV) {
-				console.warn("Effect.subscribe called when closed, running once");
-			}
-			fn(signal.peek());
+			console.warn("Effect.watch called when closed, ignoring");
 			return;
 		}
 
@@ -882,77 +1094,19 @@ export class Effect {
 		});
 	}
 
-	/** Adds an event listener that is removed automatically when the effect reruns or closes. */
-	event<K extends keyof HTMLElementEventMap>(
-		target: HTMLElement,
+	/**
+	 * Adds a listener to any DOM-style event target, removed automatically when the effect reruns or
+	 * closes. The event is typed from the target's `on<type>` handler (`MouseEvent` for an element's
+	 * `"click"`), falling back to the target's generic listener event for types it has no handler for.
+	 */
+	event<T extends EventTargetLike, K extends string>(
+		target: T,
 		type: K,
-		listener: (this: HTMLElement, ev: HTMLElementEventMap[K]) => void,
-		options?: boolean | AddEventListenerOptions,
-	): void;
-	event<K extends keyof SVGElementEventMap>(
-		target: SVGElement,
-		type: K,
-		listener: (this: SVGElement, ev: SVGElementEventMap[K]) => void,
-		options?: boolean | AddEventListenerOptions,
-	): void;
-	event<K extends keyof DocumentEventMap>(
-		target: Document,
-		type: K,
-		listener: (this: Document, ev: DocumentEventMap[K]) => void,
-		options?: boolean | AddEventListenerOptions,
-	): void;
-	event<K extends keyof WindowEventMap>(
-		target: Window,
-		type: K,
-		listener: (this: Window, ev: WindowEventMap[K]) => void,
-		options?: boolean | AddEventListenerOptions,
-	): void;
-	event<K extends keyof WebSocketEventMap>(
-		target: WebSocket,
-		type: K,
-		listener: (this: WebSocket, ev: WebSocketEventMap[K]) => void,
-		options?: boolean | AddEventListenerOptions,
-	): void;
-	event<K extends keyof XMLHttpRequestEventMap>(
-		target: XMLHttpRequest,
-		type: K,
-		listener: (this: XMLHttpRequest, ev: XMLHttpRequestEventMap[K]) => void,
-		options?: boolean | AddEventListenerOptions,
-	): void;
-	event<K extends keyof MediaQueryListEventMap>(
-		target: MediaQueryList,
-		type: K,
-		listener: (this: MediaQueryList, ev: MediaQueryListEventMap[K]) => void,
-		options?: boolean | AddEventListenerOptions,
-	): void;
-	event<K extends keyof AnimationEventMap>(
-		target: Animation,
-		type: K,
-		listener: (this: Animation, ev: AnimationEventMap[K]) => void,
-		options?: boolean | AddEventListenerOptions,
-	): void;
-	event<K extends keyof EventSourceEventMap>(
-		target: EventSource,
-		type: K,
-		listener: (this: EventSource, ev: EventSourceEventMap[K]) => void,
-		options?: boolean | AddEventListenerOptions,
-	): void;
-	event(
-		target: EventTarget,
-		type: string,
-		listener: EventListenerOrEventListenerObject,
-		options?: boolean | AddEventListenerOptions,
-	): void;
-	event(
-		target: EventTarget,
-		type: string,
-		listener: EventListenerOrEventListenerObject,
-		options?: boolean | AddEventListenerOptions,
+		listener: (event: EventOf<T, K>) => void,
+		options?: boolean | EventOptions,
 	): void {
 		if (this.#dispose === undefined) {
-			if (DEV) {
-				console.warn("Effect.eventListener called when closed, ignoring");
-			}
+			console.warn("Effect.event called when closed, ignoring");
 			return;
 		}
 
@@ -962,37 +1116,27 @@ export class Effect {
 			typeof options !== "boolean" && options?.signal
 				? AbortSignal.any([effectSignal, options.signal])
 				: effectSignal;
-		const merged: AddEventListenerOptions =
+		const merged: EventOptions =
 			typeof options === "boolean" ? { capture: options, signal } : { ...options, signal };
 
-		target.addEventListener(type, listener, merged);
+		target.addEventListener(type, listener as never, merged);
 	}
 
 	/**
-	 * Registers a function to run when the effect reruns or closes.
-	 *
-	 * Runs `fn` immediately if the run that registered it is already over, which is what an
-	 * {@link spawn} task resuming after a rerun or close sees. Registering teardown is
-	 * therefore enough to own a resource, with no staleness check needed first.
-	 */
-	/**
-	 * Run every callback in `list` exactly once, including ones registered while draining.
+	 * Pop and run every callback in `list` exactly once, newest first. One registered while
+	 * draining is the newest, so it runs next.
 	 *
 	 * Iterative, so a cascade of any depth stays flat rather than nesting a stack frame per link.
-	 * Re-entrant: a `close` from inside a rerun's teardown resumes this pass at the cursor instead
-	 * of replaying it. A callback that throws is reported and the rest still run, since teardown
-	 * that stops half way leaks whatever the remaining callbacks owned.
+	 * Re-entrant: a `close` from inside a rerun's teardown keeps popping the same list instead of
+	 * replaying it. A callback that throws is reported and the rest still run, since teardown that
+	 * stops half way leaks whatever the remaining callbacks owned.
 	 */
 	#drain(list: Dispose[]): void {
-		const owner = this.#draining !== list;
-		if (owner) {
-			this.#draining = list;
-			this.#drained = 0;
-		}
+		const outer = this.#draining;
+		this.#draining = list;
 
 		try {
-			while (this.#drained < list.length) {
-				const fn = list[this.#drained++];
+			for (let fn = list.pop(); fn !== undefined; fn = list.pop()) {
 				try {
 					fn();
 				} catch (error) {
@@ -1000,10 +1144,22 @@ export class Effect {
 				}
 			}
 		} finally {
-			if (owner) this.#draining = undefined;
+			this.#draining = outer;
 		}
 	}
 
+	/**
+	 * Registers a function to run when the effect reruns or closes.
+	 *
+	 * Teardown runs last-in, first-out, like `DisposableStack` or Rust's drop order, so something
+	 * registered later (a nested {@link run} built on an earlier resource) is released before what
+	 * it depends on. Every scoped helper registers here too: {@link set}, {@link run},
+	 * {@link computed}, and the timers.
+	 *
+	 * Runs `fn` immediately if the run that registered it is already over, which is what an
+	 * {@link spawn} task resuming after a rerun or close sees. Registering teardown is
+	 * therefore enough to own a resource, with no staleness check needed first.
+	 */
 	cleanup(fn: Dispose): void {
 		if (this.#dispose === undefined || this.#stale) {
 			// Teardown that cascades joins the drain in progress rather than running nested inside
@@ -1033,7 +1189,6 @@ export class Effect {
 		this.#dispose = undefined;
 
 		this.#closed.resolve();
-		this.#stopped.resolve();
 		this.#abort.abort();
 
 		this.#drain(dispose);
@@ -1043,9 +1198,7 @@ export class Effect {
 
 		this.#async.clear();
 
-		if (DEV) {
-			Effect.#finalizer.unregister(this);
-		}
+		Effect.#finalizer.unregister(this);
 	}
 
 	/** Resolves when the effect is closed. */
@@ -1054,19 +1207,10 @@ export class Effect {
 	}
 
 	/**
-	 * Resolves when the current run is about to be torn down, by a rerun or close.
-	 *
-	 * @internal Racing it adds a reaction per call that lives until the run ends; use {@link race}.
-	 */
-	get cancel(): Promise<void> {
-		return this.#stopped.promise;
-	}
-
-	/**
 	 * Settles with the first of `values`, like the free {@link race}, or resolves `undefined` once the
 	 * current run is torn down. Either way it drops every listener it registered.
 	 */
-	race<const T extends readonly unknown[]>(...values: T): Promise<Awaited<T[number]> | undefined> {
+	race<const T extends readonly unknown[]>(values: T): Promise<Awaited<T[number]> | undefined> {
 		return raceUntil(values, this.#abort.signal);
 	}
 
@@ -1076,9 +1220,12 @@ export class Effect {
 		return this.#abort.signal;
 	}
 
-	/** Copies `src` into `dst` and keeps `dst` in sync as `src` changes. */
+	/**
+	 * Copies `src` into `dst` and notifies `dst` each time `src` notifies, so a `src` changed in place
+	 * with {@link Signal.mutate} still reaches `dst`, which holds the same object.
+	 */
 	proxy<T>(dst: Setter<T>, src: Getter<T>): void {
-		this.subscribe(src, (value) => dst.update(() => value));
+		this.watch(src, (value) => dst.set(value, true));
 	}
 }
 
@@ -1098,7 +1245,7 @@ export class Computed<T> implements Getter<T | undefined> {
 	#signal = new Signal<T | undefined>(undefined);
 	#effect: Effect;
 
-	// Brand to identify this as a readable across package instances.
+	/** Marks this as a readable across package instances. */
 	readonly [GETTER_BRAND] = true;
 
 	/** Creates a computed that derives its value from `fn`, rerunning when dependencies change. */
@@ -1113,8 +1260,9 @@ export class Computed<T> implements Getter<T | undefined> {
 		return this.#signal.peek();
 	}
 
-	/** Resolves the next time the derived value changes, or calls `fn` once on the next change. */
+	/** Resolves the next time the derived value changes. */
 	changed(): Promise<T | undefined>;
+	/** Calls `fn` once the next time the derived value changes. Returns a function to cancel. */
 	changed(fn: Subscriber<T | undefined>): Dispose;
 	changed(fn?: Subscriber<T | undefined>): Promise<T | undefined> | Dispose {
 		return fn ? this.#signal.changed(fn) : this.#signal.changed();
@@ -1125,12 +1273,18 @@ export class Computed<T> implements Getter<T | undefined> {
 		return this.#signal.subscribe(fn);
 	}
 
+	/** Calls `fn` with the derived value on a microtask, and again every time it changes. */
+	watch(fn: Subscriber<T | undefined>): Dispose {
+		return this.#signal.watch(fn);
+	}
+
 	/**
 	 * Stops recomputing and tracking dependencies. Required for standalone computeds;
 	 * an `effect.computed()` is closed automatically with its parent effect.
 	 */
 	close(): void {
 		this.#effect.close();
+		this.#signal.set(undefined);
 	}
 }
 
@@ -1146,7 +1300,7 @@ export type GetterValues<S extends readonly Getter<unknown>[]> = { [K in keyof S
  * tracked automatically, and `fn` must be cheap and pure since it runs per read.
  *
  * Reach for it when a class wants to publish a small mapped view of its own state as part of
- * its public surface. A hand-written object with the same three methods also satisfies
+ * its public surface. A hand-written object with the same four methods also satisfies
  * {@link Getter} and is accepted by {@link getter}; this class is the packaged form of that
  * view, with sources named up front.
  *
@@ -1164,7 +1318,7 @@ export class Derived<const S extends readonly Getter<unknown>[], T> implements G
 	#sources: S;
 	#fn: (...values: GetterValues<S>) => T;
 
-	// Brand to identify this as a readable across package instances.
+	/** Marks this as a readable across package instances. */
 	readonly [GETTER_BRAND] = true;
 
 	/** Creates a view deriving its value from `sources` via `fn`, recomputed on every read. */
@@ -1183,8 +1337,14 @@ export class Derived<const S extends readonly Getter<unknown>[], T> implements G
 		return this.#watch(fn);
 	}
 
-	/** Resolves the next time the derived value changes, or calls `fn` once on the next change. */
+	/** Calls `fn` with the derived value on a microtask, and again every time any source notifies. */
+	watch(fn: Subscriber<T>): Dispose {
+		return watchVia(this, fn);
+	}
+
+	/** Resolves the next time the derived value changes. */
 	changed(): Promise<T>;
+	/** Calls `fn` once the next time the derived value changes. Returns a function to cancel. */
 	changed(fn: Subscriber<T>): Dispose;
 	changed(fn?: Subscriber<T>): Promise<T> | Dispose {
 		if (fn) return this.#once(fn);
@@ -1196,11 +1356,23 @@ export class Derived<const S extends readonly Getter<unknown>[], T> implements G
 
 	// Calls `fn` with the derived value the first time it changes, then unsubscribes.
 	#once(fn: Subscriber<T>): Dispose {
+		let active = true;
 		const dispose = this.subscribe((value) => {
-			dispose();
-			fn(value);
+			if (!active) return;
+			active = false;
+			// Call `fn` before letting go of the sources: a reactive reader schedules its next
+			// run there, so its replacement subscription coalesces away the gap a source that
+			// counts its listeners (such as demand for an estimate) would otherwise see.
+			try {
+				fn(value);
+			} finally {
+				dispose();
+			}
 		});
-		return dispose;
+		return () => {
+			active = false;
+			dispose();
+		};
 	}
 
 	// Subscribes to every source, recomputing on any notification.
@@ -1212,11 +1384,22 @@ export class Derived<const S extends readonly Getter<unknown>[], T> implements G
 	}
 }
 
-// Deep equality for plain objects/arrays, === for class instances and primitives.
-// Class instances have identity semantics (e.g. two different Broadcast instances are never equal).
-function isEqual(a: unknown, b: unknown): boolean {
-	if (a === b) return true;
+// Nesting past this compares unequal, bounding the work and stack for cyclic or very deep
+// values. A false "changed" only costs an extra notification.
+const EQUAL_DEPTH = 64;
+
+// Deep equality for plain objects/arrays, SameValueZero for everything else.
+// Class instances have identity semantics (e.g. two different Broadcast instances are never equal),
+// except the clock's immutable values, which compare by value like the numbers they replace.
+function isEqual(a: unknown, b: unknown, depth = 0): boolean {
+	if (a === b || (Number.isNaN(a) && Number.isNaN(b))) return true;
 	if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+	if (depth >= EQUAL_DEPTH) return false;
+
+	// Clock values compare by value, even between two loaded copies of `@moq/clock`.
+	if (Duration.is(a) || Duration.is(b)) return Duration.is(a) && Duration.is(b) && a.eq(b);
+	if (Instant.is(a) || Instant.is(b)) return Instant.is(a) && Instant.is(b) && a.eq(b);
+	if (Wall.is(a) || Wall.is(b)) return Wall.is(a) && Wall.is(b) && a.eq(b);
 
 	const protoA = Object.getPrototypeOf(a);
 	const protoB = Object.getPrototypeOf(b);
@@ -1225,12 +1408,16 @@ function isEqual(a: unknown, b: unknown): boolean {
 	if (protoA !== protoB) return false;
 	if (protoA !== Object.prototype && protoA !== Array.prototype) return false;
 
-	const keysA = Object.keys(a as Record<string, unknown>);
-	const keysB = Object.keys(b as Record<string, unknown>);
-	if (keysA.length !== keysB.length) return false;
+	// Holes are not keys, so a sparse array's length is only visible here.
+	if (protoA === Array.prototype && (a as unknown[]).length !== (b as unknown[]).length) return false;
+
+	const keysA = Object.keys(a);
+	if (keysA.length !== Object.keys(b).length) return false;
 
 	for (const key of keysA) {
-		if (!isEqual((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key])) return false;
+		// Membership matters on its own: `{ a: undefined }` is not `{ b: undefined }`.
+		if (!Object.hasOwn(b, key)) return false;
+		if (!isEqual((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key], depth + 1)) return false;
 	}
 
 	return true;

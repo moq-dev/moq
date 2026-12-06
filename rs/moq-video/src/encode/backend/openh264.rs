@@ -2,30 +2,57 @@
 //!
 //! The fallback when no hardware encoder is available. Emits Annex-B with
 //! in-band SPS/PPS, ready for `moq_mux::codec::h264::Import` in avc3 mode.
+//!
+//! openh264 has no constant-quality mode: `RC_QUALITY_MODE` targets the
+//! bitrate the same way `RC_BITRATE_MODE` does, and coded the test clips within
+//! 1% of it. Its rate control does honor a quantizer floor, so the target is the
+//! cap and the floor ([`MIN_QP`] unless [`Config::qp`] sets another) is the
+//! quality: a scene that needs more bits than the cap gets a coarser quantizer,
+//! up to the ceiling, and one the floor already codes cleanly spends less.
+
+use std::collections::VecDeque;
 
 use bytes::Bytes;
 use openh264::OpenH264API;
 use openh264::encoder::{
-	BitRate, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, RateControlMode, TransferCharacteristics, UsageType,
-	VuiConfig,
+	BitRate, ColorPrimaries, Complexity, Encoder, EncoderConfig, FrameRate, FrameType, IntraFramePeriod,
+	MatrixCoefficients, QpRange, RateControlMode, TransferCharacteristics, UsageType, VuiConfig,
 };
 use openh264::formats::YUVSlices;
 use openh264_sys2::{ENCODER_OPTION_BITRATE, SBitrateInfo, SPATIAL_LAYER_ALL};
+#[cfg(test)]
+use openh264_sys2::{
+	ENCODER_OPTION_COMPLEXITY, ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, LOW_COMPLEXITY, MEDIUM_COMPLEXITY, SEncParamExt,
+};
 
-use super::super::encoder::{Config, Gop};
+use super::super::encoder::{Applied, Config, Preset};
 use super::{Backend, Encoded};
-use crate::{Color, Error, Frame};
+use crate::color::{Matrix, Primaries, Range, Transfer};
+use crate::{Error, Frame};
 
 pub(crate) const NAME: &str = "openh264";
 
+/// The finest quantizer the rate control may pick, which is what caps quality
+/// and lets a calm scene fall below the bitrate: the coarsest that kept a
+/// 720p30 talking head at VMAF 95, the usual mark for transparent. At a 4 Mbit/s
+/// cap it scored 95.1 at 2.5 Mbit/s, against 95.7 at the full 4 Mbit/s with no
+/// floor; 23 spent 2.0 Mbit/s for 94.7. The default for [`Qp::min`](crate::encode::Qp::min).
+const MIN_QP: u8 = 22;
+
+/// The finest quantizer openh264 codes at whatever it is asked for: it raises
+/// a lower floor to this (`GOM_MIN_QP_MODE`).
+const CODEC_MIN_QP: u8 = 12;
+
 pub(crate) struct Openh264 {
 	encoder: Encoder,
+	applied: Applied,
 	/// openh264 builds the underlying encoder lazily on the first frame and
 	/// rejects `SetOption` with `cmInitExpected` until it exists, so a rate set
 	/// before then waits here and is applied once there's something to set it on.
 	pending: Option<u64>,
 	/// Whether a frame has gone through, i.e. whether the encoder exists yet.
 	started: bool,
+	ready: VecDeque<Encoded>,
 }
 
 impl Openh264 {
@@ -34,37 +61,73 @@ impl Openh264 {
 	}
 
 	fn new(config: &Config) -> Result<Self, Error> {
-		let Gop::Keyframe { interval } = config.gop;
+		let interval = config.keyframe_interval();
 		let color = config.resolved_color();
 		// State the color space in the SPS so a decoder doesn't fall back to
-		// guessing it from the frame height.
-		//
-		// `VuiConfig::bt601()` would pair SMPTE 170M primaries and matrix with the
-		// SMPTE 170M transfer curve (code point 6). We override the curve to BT.709
-		// (1), which is defined identically, because CoreVideo's 170M transfer
-		// constant is deprecated and Media Foundation has none, so 1 is the only
-		// value every backend can emit. Same curve, one number across all of them.
-		let vui = match color {
-			Color::Bt601Limited | Color::Bt601Full => {
-				VuiConfig::bt601().transfer_characteristics(TransferCharacteristics::Bt709)
-			}
-			Color::Bt709Limited | Color::Bt709Full => VuiConfig::bt709(),
-		}
-		.full_range(!color.limited());
+		// guessing it from the frame height. The SDR curve goes out as BT.709 (1)
+		// whatever the matrix, as every backend emits it; see
+		// [`Color::code_points`].
+		let vui = VuiConfig::new()
+			.color_primaries(match color.primaries {
+				Primaries::Smpte170m => ColorPrimaries::Smpte170M,
+				Primaries::Bt470bg => ColorPrimaries::Bt470BG,
+				Primaries::Bt709 => ColorPrimaries::Bt709,
+				Primaries::Bt2020 => ColorPrimaries::Bt2020,
+			})
+			.transfer_characteristics(match color.transfer {
+				Transfer::Bt709 => TransferCharacteristics::Bt709,
+				Transfer::Pq => TransferCharacteristics::Smpte2084,
+				Transfer::Hlg => TransferCharacteristics::Hlg,
+			})
+			.matrix_coefficients(match color.matrix {
+				Matrix::Bt601 => MatrixCoefficients::Smpte170M,
+				Matrix::Bt709 => MatrixCoefficients::Bt709,
+				Matrix::Bt2020 => MatrixCoefficients::Bt2020Ncl,
+			})
+			.full_range(color.range == Range::Full);
 
+		// A ceiling finer than openh264 codes cannot be held, so refuse it rather
+		// than code coarser than the caller allowed. A floor below it is raised
+		// here rather than left to openh264, which reads a floor of 0 as unset and
+		// swaps in its default range, lowering the ceiling to 42 as well.
+		let (floor, ceiling) = config.qp.resolve(MIN_QP);
+		if ceiling < CODEC_MIN_QP {
+			return Err(Error::UnsupportedConfig(format!(
+				"openh264 codes no finer than QP {CODEC_MIN_QP}, above a ceiling of {ceiling}"
+			)));
+		}
+		let floor = floor.max(CODEC_MIN_QP);
+		let quantizer = format!("QP {floor}-{ceiling}");
+
+		// Measured at 720p and 1080p (see `examples/encode-presets.rs`): Low saves
+		// about 1.5 ms and 15% CPU per frame over Medium for under 0.1 dB, and High
+		// codes the same stream as Medium, only slower. So Quality gets Medium and
+		// reports itself as Balanced.
+		let (complexity, applied) = match config.preset {
+			Preset::LowLatency => (
+				Complexity::Low,
+				Applied::new(Preset::LowLatency, format!("low complexity, {quantizer}")),
+			),
+			Preset::Balanced | Preset::Quality => (
+				Complexity::Medium,
+				Applied::new(Preset::Balanced, format!("medium complexity, {quantizer}")),
+			),
+		};
 		let cfg = EncoderConfig::new()
 			.bitrate(BitRate::from_bps(
 				config.resolved_bitrate().as_bps().min(u32::MAX as u64) as u32,
 			))
 			.max_frame_rate(FrameRate::from_hz(config.framerate.as_f64() as f32))
 			.rate_control_mode(RateControlMode::Bitrate)
+			.qp(QpRange::new(floor, ceiling))
 			// Real-time camera: prioritize latency over compression.
 			.usage_type(UsageType::CameraVideoRealTime)
 			.intra_frame_period(IntraFramePeriod::from_num_frames(interval))
+			.complexity(complexity)
 			.vui(vui);
 
 		let encoder = Encoder::with_api_config(OpenH264API::from_source(), cfg)
-			.map_err(|e| Error::Codec(anyhow::anyhow!("openh264 init: {e}")))?;
+			.map_err(|e| Error::codec(anyhow::anyhow!("openh264 init: {e}")))?;
 
 		tracing::info!(
 			encoder = NAME,
@@ -74,8 +137,10 @@ impl Openh264 {
 		);
 		Ok(Self {
 			encoder,
+			applied,
 			pending: None,
 			started: false,
+			ready: VecDeque::new(),
 		})
 	}
 
@@ -95,6 +160,34 @@ impl Openh264 {
 		info.iBitrate as i64
 	}
 
+	/// Read the complexity mode back off the live encoder, like `read_bitrate`.
+	#[cfg(test)]
+	fn read_complexity(&mut self) -> i32 {
+		let mut complexity = -1i32;
+		let status = unsafe {
+			let api = self.encoder.raw_api();
+			api.get_option(ENCODER_OPTION_COMPLEXITY, std::ptr::from_mut(&mut complexity).cast())
+		};
+		assert_eq!(status, 0, "openh264 get complexity failed");
+		complexity
+	}
+
+	/// Read the quantizer range back off the live encoder, like `read_bitrate`.
+	#[cfg(test)]
+	fn read_qp(&mut self) -> (i32, i32) {
+		// SAFETY: a plain C struct of integers, bools, and nested structs of the same.
+		let mut params: SEncParamExt = unsafe { std::mem::zeroed() };
+		let status = unsafe {
+			let api = self.encoder.raw_api();
+			api.get_option(
+				ENCODER_OPTION_SVC_ENCODE_PARAM_EXT,
+				std::ptr::from_mut(&mut params).cast(),
+			)
+		};
+		assert_eq!(status, 0, "openh264 get params failed");
+		(params.iMinQp, params.iMaxQp)
+	}
+
 	/// Set the rate on the live encoder. Only valid once it exists; see `pending`.
 	fn apply_bitrate(&mut self, bitrate: u64) -> Result<(), Error> {
 		// The safe wrapper only takes a bitrate at construction, so go through the
@@ -111,7 +204,7 @@ impl Openh264 {
 			api.set_option(ENCODER_OPTION_BITRATE, std::ptr::from_mut(&mut info).cast())
 		};
 		if status != 0 {
-			return Err(Error::Codec(anyhow::anyhow!(
+			return Err(Error::codec(anyhow::anyhow!(
 				"openh264 set bitrate to {bitrate}: status {status}"
 			)));
 		}
@@ -120,7 +213,7 @@ impl Openh264 {
 }
 
 impl Backend for Openh264 {
-	fn encode(&mut self, frame: &Frame, cut: bool) -> Result<Vec<Encoded>, Error> {
+	fn encode(&mut self, frame: &Frame, cut: bool) -> Result<(), Error> {
 		// A rate deferred from before the encoder existed lands here, ahead of the
 		// frame rather than after it, so a rejected rate can't cost us a frame's
 		// packets on the way out.
@@ -142,31 +235,31 @@ impl Backend for Openh264 {
 		let bitstream = self
 			.encoder
 			.encode(&yuv)
-			.map_err(|e| Error::Codec(anyhow::anyhow!("openh264 encode: {e}")))?;
+			.map_err(|e| Error::codec(anyhow::anyhow!("openh264 encode: {e}")))?;
 
 		// One Annex-B access unit per frame (low-delay, no B-frames). A skipped
 		// frame yields an empty bitstream.
 		let bytes = bitstream.to_vec();
+		let keyframe = bitstream.frame_type() == FrameType::IDR;
 
 		// The encode above built the underlying encoder, so any pending rate can
 		// be set from the next frame on.
 		self.started = true;
 		// One access unit out per frame in, so it carries that frame's timestamp.
-		Ok(if bytes.is_empty() {
-			Vec::new()
-		} else {
-			vec![Encoded::new(Bytes::from(bytes), frame.timestamp)]
-		})
+		if !bytes.is_empty() {
+			self.ready
+				.push_back(Encoded::new(frame.timestamp, Bytes::from(bytes), keyframe));
+		}
+		Ok(())
 	}
 
-	fn flush(&mut self) -> Result<Vec<Encoded>, Error> {
-		// Low-delay: nothing is buffered, so there's nothing to flush.
-		Ok(Vec::new())
+	fn receive(&mut self) -> Result<Option<Encoded>, Error> {
+		Ok(self.ready.pop_front())
 	}
 
-	fn finish(&mut self) -> Result<Vec<Encoded>, Error> {
+	fn flush(&mut self) -> Result<(), Error> {
 		// Low-delay: nothing is buffered, so there's nothing to flush.
-		Ok(Vec::new())
+		Ok(())
 	}
 
 	fn set_bitrate(&mut self, bitrate: u64) -> Result<(), Error> {
@@ -189,18 +282,23 @@ impl Backend for Openh264 {
 	fn name(&self) -> &'static str {
 		NAME
 	}
+
+	fn applied(&self) -> Applied {
+		self.applied.clone()
+	}
 }
 
 #[cfg(test)]
 mod tests {
-	use super::super::super::encoder::Kind;
+	use super::super::super::encoder::Backend as Choice;
 	use super::*;
+	use crate::encode::Qp;
 	use crate::frame::{I420, Surface};
 
 	fn config() -> Config {
 		Config {
-			kind: Kind::Software,
-			..Config::new(320, 240, crate::Rate::new(30, 1).unwrap())
+			backend: Choice::Software,
+			..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
 		}
 	}
 
@@ -209,7 +307,24 @@ mod tests {
 	fn gray() -> Frame {
 		let size = crate::Size::new(320, 240);
 		let i420 = I420::new(size, vec![0x80u8; I420::len(size).unwrap()]).unwrap();
-		Frame::new(Surface::I420(i420), moq_net::Timestamp::from_micros(0).unwrap())
+		Frame::new(moq_net::Timestamp::from_micros(0).unwrap(), Surface::I420(i420))
+	}
+
+	/// Each preset reaches the codec as its complexity mode, read back off the
+	/// live encoder, and the report names the preset whose controls it got.
+	#[test]
+	fn a_preset_reaches_the_codec() {
+		for (preset, complexity, applied) in [
+			(Preset::LowLatency, LOW_COMPLEXITY, Preset::LowLatency),
+			(Preset::Balanced, MEDIUM_COMPLEXITY, Preset::Balanced),
+			// High complexity codes the same stream as Medium, so Quality reports what it got.
+			(Preset::Quality, MEDIUM_COMPLEXITY, Preset::Balanced),
+		] {
+			let mut enc = Openh264::new(&Config { preset, ..config() }).unwrap();
+			enc.encode_all(&gray(), true).unwrap();
+			assert_eq!(enc.read_complexity(), complexity, "{preset:?}");
+			assert_eq!(enc.applied().preset, Some(applied), "{preset:?}");
+		}
 	}
 
 	/// The rate reaches the encoder, verified by reading it back rather than by
@@ -217,7 +332,7 @@ mod tests {
 	#[test]
 	fn set_bitrate_reaches_the_encoder() {
 		let mut enc = Openh264::new(&config()).unwrap();
-		enc.encode(&gray(), true).unwrap();
+		enc.encode_all(&gray(), true).unwrap();
 
 		let lower = config().resolved_bitrate().as_bps() / 2;
 		enc.set_bitrate(lower).unwrap();
@@ -231,7 +346,7 @@ mod tests {
 	#[test]
 	fn set_bitrate_above_the_opening_rate_is_rejected() {
 		let mut enc = Openh264::new(&config()).unwrap();
-		enc.encode(&gray(), true).unwrap();
+		enc.encode_all(&gray(), true).unwrap();
 
 		let higher = config().resolved_bitrate().as_bps() * 4;
 		assert!(enc.set_bitrate(higher).is_err());
@@ -243,7 +358,7 @@ mod tests {
 	#[test]
 	fn set_bitrate_at_the_opening_rate_is_accepted() {
 		let mut enc = Openh264::new(&config()).unwrap();
-		enc.encode(&gray(), true).unwrap();
+		enc.encode_all(&gray(), true).unwrap();
 		let opened = config().resolved_bitrate().as_bps();
 
 		enc.set_bitrate(opened / 2).unwrap();
@@ -263,13 +378,93 @@ mod tests {
 
 		// Deferred: the encoder doesn't exist yet.
 		enc.set_bitrate(opened / 2).unwrap();
-		enc.encode(&gray(), true).unwrap();
+		enc.encode_all(&gray(), true).unwrap();
 
 		// Live: this is the rate the caller last asked for.
 		enc.set_bitrate(opened / 4).unwrap();
-		enc.encode(&gray(), false).unwrap();
+		enc.encode_all(&gray(), false).unwrap();
 
 		assert_eq!(enc.read_bitrate(), (opened / 4) as i64, "the deferred rate resurrected");
+	}
+
+	/// A calm scene spends well under a generous cap, held there by the quantizer
+	/// floor rather than the rate (without it, the same scene spent 1.05 Mbit/s);
+	/// a busy one is held to a tight cap on average. Its single seconds overshoot
+	/// by a fifth or more, the floor or not: openh264 holds a rate by skipping
+	/// frames, in bursts. One opening keyframe, so the seconds measured are rate
+	/// control's alone.
+	#[test]
+	fn quality_under_a_cap() {
+		use super::super::test_util::{Scene, spend};
+
+		let at = |bps: u64| Config {
+			bitrate: Some(moq_net::bandwidth::Rate::from_bps(bps)),
+			join: std::time::Duration::from_secs(10),
+			..config()
+		};
+		let calm = spend(&at(4_000_000), Scene::Calm, None).unwrap();
+		assert!(calm.mean < 800_000, "a calm scene filled the cap: {calm:?}");
+
+		let busy = spend(&at(500_000), Scene::Busy, None).unwrap();
+		assert!(
+			(400_000..520_000).contains(&busy.mean),
+			"a busy scene missed the cap: {busy:?}"
+		);
+	}
+
+	/// The configured bounds reach the codec, read back off the live encoder:
+	/// unset keeps 22-51, a floor below the codec's own 12 lands on 12 without
+	/// openh264's default range lowering the ceiling, and a ceiling below the
+	/// default floor pulls the floor down with it.
+	#[test]
+	fn the_qp_bounds_reach_the_codec() {
+		for (qp, expected) in [
+			(Qp::default(), (22, 51)),
+			(Qp::default().with_min(0), (12, 51)),
+			(Qp::default().with_min(30), (30, 51)),
+			(Qp::default().with_max(34), (22, 34)),
+			(Qp::default().with_max(16), (16, 16)),
+			(Qp::default().with_min(26).with_max(30), (26, 30)),
+			(Qp::default().with_max(12), (12, 12)),
+		] {
+			let mut enc = Openh264::new(&Config { qp, ..config() }).unwrap();
+			enc.encode_all(&gray(), true).unwrap();
+			assert_eq!(enc.read_qp(), expected, "{qp:?}");
+			let (min, max) = expected;
+			assert!(enc.applied().controls.contains(&format!("QP {min}-{max}")), "{qp:?}");
+		}
+	}
+
+	/// A ceiling finer than openh264 codes is refused at open rather than raised
+	/// to 12, which would code coarser than the caller allowed.
+	#[test]
+	fn a_ceiling_below_the_codec_floor_is_refused() {
+		for qp in [Qp::default().with_max(11), Qp::default().with_min(0).with_max(0)] {
+			let err = Openh264::new(&Config { qp, ..config() }).err().expect("refused");
+			assert!(matches!(err, Error::UnsupportedConfig(_)), "{qp:?}: {err:?}");
+		}
+	}
+
+	/// Without the floor, a calm scene buys a finer quantizer with more of a
+	/// generous cap; with it, the scene spends less, under a ceiling as well.
+	#[test]
+	fn lowering_the_qp_floor_spends_more_on_a_calm_scene() {
+		use super::super::test_util::{Scene, spend};
+
+		let at = |qp| Config {
+			bitrate: Some(moq_net::bandwidth::Rate::from_bps(4_000_000)),
+			join: std::time::Duration::from_secs(10),
+			qp,
+			..config()
+		};
+		for max in [None, Some(40)] {
+			let floored = spend(&at(Qp::default().with_max(max)), Scene::Calm, None).unwrap();
+			let unfloored = spend(&at(Qp::default().with_min(0).with_max(max)), Scene::Calm, None).unwrap();
+			assert!(
+				unfloored.mean > floored.mean * 3 / 2,
+				"ceiling {max:?}: no floor {unfloored:?} against the default {floored:?}"
+			);
+		}
 	}
 
 	/// The SPS states the color space, so a decoder never falls back to guessing
@@ -285,8 +480,8 @@ mod tests {
 			(Size::new(1920, 1080), BT709_DESCRIBED),
 		] {
 			let config = Config {
-				kind: Kind::Software,
-				..Config::new(size.width, size.height, crate::Rate::new(30, 1).unwrap())
+				backend: Choice::Software,
+				..Config::new(size.width, size.height, crate::FrameRate::new(30, 1).unwrap())
 			};
 			let mut enc = Openh264::new(&config).unwrap();
 
@@ -294,10 +489,11 @@ mod tests {
 			// mislabeled stream is a visible bug rather than a rounding difference.
 			let rgba = [255u8, 0, 0, 255].repeat(size.pixels() as usize);
 			let surface = Surface::rgba(&rgba, size).unwrap();
-			let frame = Frame::new(surface, moq_net::Timestamp::from_micros(0).unwrap());
+			let frame = Frame::new(moq_net::Timestamp::from_micros(0).unwrap(), surface);
 
-			let encoded = enc.encode(&frame, true).unwrap();
-			let annexb = &encoded.first().expect("a keyframe").payload;
+			let encoded = enc.encode_all(&frame, true).unwrap();
+			let encoded = encoded.first().expect("a keyframe");
+			let annexb = &encoded.payload;
 
 			assert_eq!(declared_color(annexb), Some(described), "{size} SPS color description");
 
@@ -305,5 +501,35 @@ mod tests {
 			let i420 = frame.surface.to_i420().unwrap();
 			assert_eq!(i420.color(), Some(Color::infer(size)), "{size} converted pixels");
 		}
+	}
+
+	/// Every keyframe is flagged, the GOP cadence's as well as a forced one, and
+	/// the flag agrees with the bitstream.
+	#[test]
+	fn keyframes_are_flagged_on_the_cadence_and_on_a_cut() {
+		let config = Config {
+			join: std::time::Duration::from_secs(1),
+			..config()
+		};
+		let mut enc = Openh264::new(&config).unwrap();
+
+		let mut keyframes = Vec::new();
+		for index in 0..50u64 {
+			let frame = Frame {
+				timestamp: moq_net::Timestamp::from_micros(index * 33_333).unwrap(),
+				..gray()
+			};
+			for unit in enc.encode_all(&frame, index == 45).unwrap() {
+				assert_eq!(
+					unit.keyframe,
+					super::super::keyframe_annexb(crate::encode::Codec::H264, &unit.payload),
+					"frame {index}"
+				);
+				if unit.keyframe {
+					keyframes.push(index);
+				}
+			}
+		}
+		assert_eq!(keyframes, vec![0, 30, 45], "the opening, cadence, and forced keyframes");
 	}
 }

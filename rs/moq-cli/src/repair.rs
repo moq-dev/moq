@@ -1,0 +1,77 @@
+//! `moq repair <format>`: finish a recording that its recorder left unfinished.
+
+use std::path::PathBuf;
+
+use anyhow::Context;
+
+/// Finish a recording that a crash or second signal left unfinished.
+#[derive(usage_rs::Args, Clone)]
+#[usage(unknown_flags = "error", args_override_self = false)]
+pub struct Args {
+	#[usage(subcommand)]
+	format: Format,
+}
+
+impl Args {
+	/// Repair the recording in the named format.
+	pub async fn run(self) -> anyhow::Result<()> {
+		match self.format {
+			Format::Mp4(mp4) => mp4.run().await,
+		}
+	}
+}
+
+/// The recorder that left the file, one per format that can be cut short.
+#[derive(usage_rs::Subcommands, Clone)]
+enum Format {
+	/// Finish an `export mp4` recording that a crash or second signal left fragmented.
+	Mp4(Mp4),
+}
+
+/// `moq repair mp4 <FILE>`.
+#[derive(usage_rs::Args, Clone)]
+#[usage(unknown_flags = "error", args_override_self = false)]
+struct Mp4 {
+	/// The recording, finished in place as a regular MP4 that indexes every complete fragment.
+	#[usage(arg, value_name = "FILE", value_hint = usage_rs::ValueHint::FilePath)]
+	file: PathBuf,
+}
+
+impl Mp4 {
+	/// Index the recording and write its `moov`, or report that it is already finished with
+	/// exactly that `moov`.
+	async fn run(self) -> anyhow::Result<()> {
+		let path = self.file;
+		let file = std::fs::OpenOptions::new()
+			.read(true)
+			.write(true)
+			.open(&path)
+			.with_context(|| format!("failed to open {}", path.display()))?;
+		// Held for the repair's life: an `export mp4` recording holds it until it closes the file,
+		// so a file we can't lock is still being written, and repairing it would corrupt it.
+		// A filesystem without locks refuses too, since the recorder refuses to start there.
+		file.try_lock().with_context(|| {
+			format!(
+				"failed to lock {}, so it may still be open by a recorder",
+				path.display()
+			)
+		})?;
+		let repaired = tokio::task::spawn_blocking(move || {
+			let mut file = file;
+			let Some(finish) = moq_mux::container::mp4::repair(&mut file, &[])? else {
+				return anyhow::Ok(false);
+			};
+			finish.write(&mut file)?;
+			Ok(true)
+		})
+		.await?
+		.with_context(|| format!("failed to repair {}", path.display()))?;
+
+		if repaired {
+			tracing::info!(path = %path.display(), "recording repaired");
+		} else {
+			tracing::info!(path = %path.display(), "recording already finished");
+		}
+		Ok(())
+	}
+}

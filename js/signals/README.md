@@ -26,8 +26,9 @@ const dispose = count.subscribe(n => console.log(n)); // subscribe to changes ma
 ```
 
 Updates are batched, coalescing multiple updates into a single microtask.
-The old and new values are then compared with deep equality ([dequal](https://github.com/lukeed/dequal)) to avoid unnecessary wakeups.
-It's possible to skip this check, but please benchmark it first...
+The old and new values are then compared to avoid unnecessary wakeups: plain objects and arrays by their keys, length, and contents, everything else like a `Set` would (class instances by identity except the clock's immutable values, which compare by value; `NaN` equal to itself).
+`update` compares the same way, so return a new value rather than changing the old one in place.
+Change it in place with `mutate(fn)` instead, which always notifies, and pass `set(value, true)` to notify for an equal value, such as a repeated command.
 
 ### Effect
 
@@ -131,7 +132,7 @@ age.set(21); // only the nested effect reruns: "You are 21 years old!"
 ### effect.abort
 
 An `AbortSignal` that is aborted when the effect reruns or closes.
-Pass it to any API that accepts an `AbortSignal` — `fetch`, `addEventListener`, streams, etc.
+Pass it to any API that accepts an `AbortSignal` - `fetch`, `addEventListener`, streams, etc.
 
 ```ts
 const url = new Signal("/api/data");
@@ -153,31 +154,14 @@ const effect = new Effect((effect) => {
 Effects also provide lifecycle helpers that auto-cleanup:
 
 - **`effect.set(signal, value, cleanup)`** - temporarily set the value of a signal for the duration of the effect
-- **`effect.timer(fn, ms)`** - `setTimeout` that cancels on cleanup
-- **`effect.interval(fn, ms)`** - `setInterval` that cancels on cleanup
+- **`effect.timer(fn, duration)`** - run once after a `Duration` on the `@moq/clock` clock, cancelled on cleanup
+- **`effect.interval(fn, period)`** - run every `Duration` period on the `@moq/clock` clock, cancelled on cleanup
 - **`effect.animate(fn)`** - `requestAnimationFrame` that cancels on cleanup
 - **`effect.event(target, type, fn)`** - `addEventListener` that removes on cleanup/rerun via `AbortSignal`
-- **`effect.subscribe(signal, fn)`** - shorthand: run `fn` each time `signal` changes
+- **`effect.watch(signal, fn)`** - shorthand: run `fn` with `signal`'s value now and each time it changes
+- **`effect.race([promise, ...])`** - like `Promise.race`, but resolves `undefined` once the run is torn down
 - **`effect.getAll(signals)`** - get the values of multiple signals, only if they are all truthy
 
-## Framework Integrations
+## Frameworks
 
-### Solid.js
-
-```ts
-import { createAccessor } from "@moq/signals/solid";
-
-const count = new Signal(0);
-const value = createAccessor(count); // returns a Solid Accessor
-```
-
-### React
-
-```ts
-import { useValue, useSignal } from "@moq/signals/react";
-
-function Component() {
-  const value = useValue(count); // read-only
-  const [value2, setValue2] = useSignal(count); // read-write, like useState
-}
-```
+`@moq/signals` has no framework adapters. Bridge a signal to your framework with `subscribe` (or `effect.watch`) and `peek`, closing the subscription when the component unmounts.

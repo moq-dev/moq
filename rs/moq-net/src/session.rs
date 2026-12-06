@@ -1,19 +1,31 @@
 //! A MoQ session handle and a snapshot of its connection statistics.
 
-use std::{sync::Arc, task::Poll, time::Duration};
+use std::{
+	sync::{
+		Arc,
+		atomic::{AtomicU64, Ordering},
+	},
+	task::{Poll, ready},
+	time::Duration,
+};
 
-use web_transport_trait::Stats as _;
+use crate::transport::poll::Session as _;
+use crate::transport::{Error as _, Liveness, Metrics as _};
 
-use crate::{Error, SessionError, Version, bandwidth, goaway, runtime::Timers as _};
+use crate::{Error, SessionError, Version, auth, bandwidth, coding::StreamCodes, goaway};
 
 /// How long [`Session::close`] waits for queued data before closing anyway.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// The least time a transport this side closed gets to confirm it, before the session
+/// ends without its confirmation.
+const CLOSE_GRACE: Duration = Duration::from_millis(100);
+
 /// A close requested by a session handle, executed by the driver.
 #[derive(Clone)]
 enum Close {
-	/// Close now with this code.
-	Abort { code: u32, reason: String },
+	/// Close now with this error's code.
+	Abort(Error),
 	/// Close once the protocol owes the peer nothing, or at [`CLOSE_TIMEOUT`].
 	Drain,
 }
@@ -21,10 +33,69 @@ enum Close {
 /// How the session ended, published by the driver.
 #[derive(Clone)]
 struct Ended {
-	/// The transport's terminal error.
+	/// The transport's terminal error, or this side's reason when it closed first.
 	err: Error,
 	/// The drain's outcome, when a drain is what closed the transport.
 	drain: Option<Result<(), Error>>,
+}
+
+/// Resolve with `read` of how the session ended, or [`kio::Closed`] once the driver dropped
+/// without publishing it.
+fn poll_ended<R>(
+	closed: &kio::Consumer<Option<Ended>>,
+	waiter: &kio::Waiter,
+	read: impl FnOnce(&Ended) -> R,
+) -> Poll<Result<R, kio::Closed>> {
+	let ended = closed.poll(waiter, |state| match &**state {
+		Some(ended) => Poll::Ready(read(ended)),
+		None => Poll::Pending,
+	});
+	ended.map(|ended| ended.map_err(|_| kio::Closed))
+}
+
+/// How this side closed the transport, shared by every clone of it.
+///
+/// Every close goes through the boxed transport, so the first one is recorded whichever
+/// task sent it, including one ending the session from inside a single request.
+#[derive(Default)]
+pub(crate) struct Closing {
+	/// The handles closed it by dropping or draining: a clean close, whatever the protocol reports.
+	local: std::sync::atomic::AtomicBool,
+	/// The first close this side sent: its code, and the error behind it when the closer had one.
+	sent: std::sync::Mutex<Option<(u32, Option<Error>)>>,
+}
+
+impl Closing {
+	/// Remember that this side closed the transport with `code`, over `cause` when known,
+	/// unless it already closed it.
+	pub(crate) fn sent(&self, code: u32, cause: Option<&Error>) {
+		let mut sent = self.sent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		sent.get_or_insert_with(|| (code, cause.cloned()));
+	}
+
+	/// Whether this side closed the transport.
+	pub(crate) fn is_sent(&self) -> bool {
+		self.sent
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.is_some()
+	}
+
+	/// Whether the handles closed the transport by dropping or draining.
+	pub(crate) fn is_local(&self) -> bool {
+		self.local.load(std::sync::atomic::Ordering::Relaxed)
+	}
+
+	/// Why this side closed the transport, reading a bare code with `version`'s registry.
+	fn cause(&self, version: Version) -> Option<Error> {
+		let sent = self.sent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		let (code, cause) = sent.as_ref()?;
+		Some(
+			cause
+				.clone()
+				.unwrap_or_else(|| version.decode_session_code(*code).into()),
+		)
+	}
 }
 
 /// The stats cell shared between the driver's sampler and the handles.
@@ -41,7 +112,7 @@ struct StatsState {
 /// reports all of them, the browser WebTransport reports few or none) and on the
 /// connection state (e.g. `estimated_send_rate` is `None` until the congestion controller
 /// has a window). `None` means "not reported", not "zero".
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Stats {
 	/// Smoothed round-trip time estimate.
@@ -50,12 +121,15 @@ pub struct Stats {
 	/// Estimated send bandwidth from the congestion controller.
 	pub estimated_send_rate: Option<bandwidth::Rate>,
 
-	/// Estimated receive bandwidth from MoQ PROBE.
-	///
-	/// `None` unless the negotiated version supports PROBE (moq-lite-03+).
-	pub estimated_recv_rate: Option<bandwidth::Rate>,
-
 	/// Total bytes sent over the connection, including retransmissions and overhead.
+	///
+	/// A transport that exposes a wire but has no byte count of its own, such as a WebSocket
+	/// where the platform cannot read the socket's, reports `Some(0)` rather than `None`. A reader that diffs two
+	/// samples sees no bytes moved, which grades the same as an absent counter.
+	///
+	/// A reconnect or GOAWAY replaces the session, and the counter starts over. A reader that
+	/// diffs samples detects the reset only when the new count is lower, so one interval can
+	/// mix two sessions' counters. That costs one misgraded interval and is accepted.
 	pub bytes_sent: Option<u64>,
 
 	/// Total bytes received over the connection, including duplicates and overhead.
@@ -72,6 +146,56 @@ pub struct Stats {
 
 	/// Total datagrams detected as lost.
 	pub packets_lost: Option<u64>,
+
+	/// Total receive streams evicted because incomplete messages exhausted the receive window.
+	/// A count above zero means the receive window is too small for what the peer sends.
+	pub streams_evicted: Option<u64>,
+
+	/// Total times the sender blocked with all the peer's connection-level credit (`MAX_DATA`)
+	/// spent: an episode starts when a write blocks with every credited byte sent, and ends when
+	/// the peer grants more. A count rising while [`Self::credit_stalled`] grows means the peer
+	/// is not granting credit, rather than loss or congestion slowing the session.
+	pub credit_stalls: Option<u64>,
+
+	/// Total time the sender spent blocked on the peer's connection-level credit, across
+	/// [`Self::credit_stalls`]. A wait in progress counts up to the transport's latest step.
+	pub credit_stalled: Option<Duration>,
+
+	/// When the transport's counters above were sampled, on the clock of the runtime driving the
+	/// session. A read asks the driver for a fresh sample, so a diff of two reads spans the time
+	/// between their stamps rather than between the reads; a caller on that runtime measures a
+	/// sample's age against its clock. The session's own counters, such as
+	/// [`Self::datagrams_unrouted`], are read live. A transport that reads its byte counts lazily,
+	/// such as qmux (at most every 250 ms, and only once they moved), can hold those counts
+	/// older than this stamp says, so a rate over such counts can be off by about that much of
+	/// the span.
+	pub at: crate::clock::Instant,
+
+	/// Total datagrams received for a subscription with no datagram track: one this session
+	/// doesn't know, has ended, or whose answer it hasn't received. `None` on a version without
+	/// datagrams: moq-transport and moq-lite before 05.
+	pub datagrams_unrouted: Option<u64>,
+}
+
+/// Nothing reported, stamped at the clock's origin.
+impl Default for Stats {
+	fn default() -> Self {
+		Self {
+			rtt: None,
+			estimated_send_rate: None,
+			bytes_sent: None,
+			bytes_received: None,
+			bytes_lost: None,
+			packets_sent: None,
+			packets_received: None,
+			packets_lost: None,
+			streams_evicted: None,
+			credit_stalls: None,
+			credit_stalled: None,
+			at: crate::clock::Instant::ZERO,
+			datagrams_unrouted: None,
+		}
+	}
 }
 
 /// The congestion controller's view of the connection, as PROBE reports it.
@@ -86,7 +210,11 @@ pub(crate) struct Estimate {
 impl Estimate {
 	/// Read the transport's current estimate.
 	pub(crate) fn read<S: crate::transport::poll::Session>(session: &S) -> Self {
-		Self::from(&snapshot(session))
+		let metrics = session.metrics();
+		Self {
+			send_rate: metrics.estimated_send_rate(),
+			rtt: metrics.rtt(),
+		}
 	}
 }
 
@@ -123,10 +251,49 @@ pub struct Session {
 	closed: kio::Consumer<Option<Ended>>,
 	stats: kio::Shared<StatsState>,
 	version: Version,
+	/// The node id this end assigned the peer; see [`Self::peer_node`].
+	peer_node: crate::NodeId,
+	/// What the peer's SETUP advertised, once it arrives.
+	peer_implementation: kio::Consumer<Option<Option<String>>>,
 	// Weak, so the sampler runs only while a caller holds a consumer.
 	send_bandwidth: Option<bandwidth::Weak>,
-	recv_bandwidth: Option<bandwidth::Consumer>,
+	recv_bandwidth: Option<bandwidth::Weak>,
+	/// The registry whose reservations this session probes for. Its estimate is
+	/// unused: [`bandwidth`](Self::bandwidth) mints one per call, so holding the
+	/// session doesn't keep the sampler running.
+	bandwidth: bandwidth::Allocator,
+	/// The registry whose viewers this session sends its peer as the PROBE target.
+	viewers: bandwidth::Viewers,
 	goaway: Arc<goaway::Handle>,
+	auth: auth::Handle,
+	/// This session's side of `auth`, kept so a close the driver records before the
+	/// reconnect loop reads it still answers the connection credential.
+	link: auth::Link,
+	credential: Option<auth::Credential>,
+	/// The subscriptions and fetches the protocol tasks carry.
+	work: Work,
+	/// What [`Stats::datagrams_unrouted`] reads.
+	datagrams_unrouted: Option<Arc<AtomicU64>>,
+	/// The peer's liveness, on a transport that probes it.
+	liveness: Option<kio::Consumer<Liveness>>,
+}
+
+/// Two handles are equal when they are clones of the same session.
+impl PartialEq for Session {
+	fn eq(&self, other: &Self) -> bool {
+		self.close.is_clone(&other.close)
+	}
+}
+
+impl Eq for Session {}
+
+impl std::fmt::Debug for Session {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Session")
+			.field("version", &self.version())
+			.field("peer_node", &self.peer_node)
+			.finish_non_exhaustive()
+	}
 }
 
 impl Session {
@@ -135,38 +302,109 @@ impl Session {
 		self.version
 	}
 
+	/// Returns the node id this end assigned the peer, which every route the session lands
+	/// on a [`Link::Peer`](crate::origin::Link::Peer) or
+	/// [`Link::Upstream`](crate::origin::Link::Upstream) origin reports from
+	/// [`RouteInfo::peer_node`](crate::origin::RouteInfo::peer_node).
+	///
+	/// It is the node passed to [`Client::with_peer_node`](crate::Client::with_peer_node) or
+	/// [`server::Handshake::with_peer_node`](crate::server::Handshake::with_peer_node), else
+	/// a fresh random one for this session. It is never the id the peer declares
+	/// ([`server::Handshake::declared_node`](crate::server::Handshake::declared_node)), so it
+	/// is the same on every protocol version.
+	pub fn peer_node(&self) -> crate::NodeId {
+		self.peer_node
+	}
+
+	/// The implementation the peer advertised in its SETUP, such as `moq-net-rs/0.3.10`.
+	///
+	/// Waits for the peer's SETUP, which a dialing client may not have read yet.
+	/// `None` when the peer advertised none, its version carries no SETUP (moq-lite
+	/// 01-04), or the session ended first. Peer-controlled: use it for logs and
+	/// rollout counts, never to authorize.
+	pub async fn peer_implementation(&self) -> Option<String> {
+		kio::wait(|waiter| self.poll_peer_implementation(waiter)).await
+	}
+
+	/// See [`Self::peer_implementation`].
+	fn poll_peer_implementation(&self, waiter: &kio::Waiter) -> Poll<Option<String>> {
+		// The slot closes only when the driver drops, which a caller holding a finished
+		// one never does, so the transport's end is watched too.
+		let slot = self.peer_implementation.poll(waiter, |slot| match &**slot {
+			Some(value) => Poll::Ready(value.clone()),
+			None => Poll::Pending,
+		});
+		match slot {
+			Poll::Ready(Ok(value)) => return Poll::Ready(value),
+			Poll::Ready(Err(_)) => return Poll::Ready(None),
+			Poll::Pending => {}
+		}
+		poll_ended(&self.closed, waiter, |_| ()).map(|_| None)
+	}
+
 	/// Returns a consumer for the estimated send bitrate (from the congestion controller).
 	///
 	/// Returns `None` if the QUIC backend doesn't support bandwidth estimation.
+	/// Otherwise it holds an estimate from the start, the session's first sample.
 	pub fn send_bandwidth(&self) -> Option<bandwidth::Consumer> {
 		self.send_bandwidth.as_ref().map(bandwidth::Weak::consume)
 	}
 
+	/// Divides [`send_bandwidth`](Self::send_bandwidth) among this session's senders.
+	///
+	/// The session probes up to what the reservations add up to, through its
+	/// transport's [`Probe`](crate::transport::Probe) when it has one, so reserve
+	/// here rather than on an allocator of your own. Clones share one registry: a
+	/// [`Client::with_allocator`](crate::Client::with_allocator) allocator's when the
+	/// session was dialed with one, so reservations outlive a reconnect. Reservations
+	/// report `None` when the transport has no estimate.
+	pub fn allocator(&self) -> bandwidth::Allocator {
+		self.bandwidth.with_estimate(self.send_bandwidth())
+	}
+
 	/// Returns a consumer for the estimated receive bitrate (from PROBE).
 	///
+	/// Holding the consumer requests PROBE; dropping the last one stops it.
 	/// Returns `None` if the MoQ version doesn't support PROBE (requires moq-lite-03+).
 	pub fn recv_bandwidth(&self) -> Option<bandwidth::Consumer> {
-		self.recv_bandwidth.clone()
+		self.recv_bandwidth.as_ref().map(bandwidth::Weak::consume)
+	}
+
+	/// Divides [`recv_bandwidth`](Self::recv_bandwidth) among the broadcasts watched over this session.
+	///
+	/// The session sends what the viewers add up to as its PROBE target, so a peer that
+	/// advertised `Increase` probes the connection up to it. Holding a viewer requests
+	/// PROBE. Clones share one registry: a
+	/// [`Client::with_viewers`](crate::Client::with_viewers) registry's when the session
+	/// was dialed with one, so their claims outlive a reconnect, like
+	/// [`allocator`](Self::allocator)'s. Viewers taken here read this session's
+	/// estimate, and report `None` once it ends or when the version has no PROBE; take
+	/// them from the reconnecting handle (`moq_tokio::Connection::viewers`) to read
+	/// each new session's.
+	pub fn viewers(&self) -> bandwidth::Viewers {
+		self.viewers.with_estimate(self.recv_bandwidth.clone())
 	}
 
 	/// Returns a snapshot of the current connection statistics.
 	///
 	/// Cheap and non-blocking: this reads the latest sample the session's
 	/// driver took, and schedules a refresh, so periodic polling observes
-	/// fresh counters (100ms cadence). See [`Stats`] for which
-	/// metrics each backend reports.
+	/// fresh counters (100ms cadence), and reads the session's own counters
+	/// live. See [`Stats`] for which metrics each backend reports.
 	pub fn stats(&self) -> Stats {
-		let mut stats = {
-			let mut state = self.stats.lock();
-			// A read is demand: wake the sampler, but only mutate (and so wake)
-			// when the flag actually flips.
-			if !state.demanded {
-				state.demanded = true;
-			}
-			state.sample
-		};
-		stats.estimated_recv_rate = self.recv_bandwidth.as_ref().and_then(bandwidth::Consumer::peek);
-		stats
+		let mut state = self.stats.lock();
+		// A read is demand: wake the sampler, but only mutate (and so wake)
+		// when the flag actually flips.
+		if !state.demanded {
+			state.demanded = true;
+		}
+		Stats {
+			datagrams_unrouted: self
+				.datagrams_unrouted
+				.as_ref()
+				.map(|count| count.load(Ordering::Relaxed)),
+			..state.sample
+		}
 	}
 
 	/// Close the transport with an explicit error, instead of waiting for the last
@@ -177,115 +415,244 @@ impl Session {
 	/// once the runtime polls it (immediately on a live runtime).
 	pub fn abort(&self, err: Error) {
 		if let Ok(mut close) = self.close.write()
-			&& !matches!(*close, Some(Close::Abort { .. }))
+			&& !matches!(*close, Some(Close::Abort(_)))
 		{
-			*close = Some(Close::Abort {
-				code: SessionError::from(&err).to_code(),
-				reason: err.to_string(),
-			});
+			*close = Some(Close::Abort(err));
 		}
 	}
 
-	/// Close the session once the data it queued has been delivered.
+	/// Close the session after draining its queued data.
 	///
 	/// Waits until every stream still serving the peer (a subscription whose track
 	/// finished, a fetch, a track info reply) has written its data and FIN and the
-	/// peer acknowledged them, then closes the transport. Returns
+	/// transport acknowledged them, then closes the transport. Lite-05 and newer also wait for the subscriber to receive a subscription's tail.
+	/// Older Lite versions and IETF wait only for transport ACKs. Returns
 	/// [`Error::Timeout`] if that takes longer than one second, closing anyway, or
 	/// the session's terminal error if it ended some other way first. A track that
 	/// is still live never finishes, so finish or abort tracks before closing.
 	///
-	/// moq-transport (IETF) sessions close without waiting.
+	/// Both protocols withdraw this session's announcements and wait for their
+	/// delivery.
 	pub async fn close(self) -> Result<(), Error> {
+		self.start_close();
+		// The drain outlives this handle, so dropping it cannot cut the drain short.
+		let closed = self.closed.clone();
+		drop(self);
+
+		kio::wait(|waiter| {
+			Poll::Ready(match ready!(poll_ended(&closed, waiter, Ended::clone)) {
+				Ok(ended) => ended.drain.unwrap_or(Err(ended.err)),
+				Err(kio::Closed) => Err(Error::Session(SessionError::Cancel)),
+			})
+		})
+		.await
+	}
+
+	/// Block until the transport session is closed, returning the reason.
+	///
+	/// A close this side sent counts as closed once the transport confirms it, or after
+	/// three round trips (at least 100ms) without that, since a peer that is gone may never
+	/// let it; the transport keeps delivering the close in the background.
+	///
+	/// The driver keeps draining group streams already delivered to the transport
+	/// after this resolves, so keep driving it until it completes.
+	///
+	/// A clean close is `Error::Session(SessionError::Cancel)`, whichever side closed. A close code the peer
+	/// sent is otherwise decoded through the session registry (so an auth rejection arrives
+	/// as `Error::Session(SessionError::Unauthorized)`) and preserved as [`Error::Session`].
+	/// When the transport reports that this side closed it, this is this side's reason:
+	/// the [`abort`](Self::abort) error, or the protocol failure that ended the session.
+	/// A close carrying no application code is otherwise [`Error::IdleTimeout`] for an
+	/// idle timeout and [`Error::Transport`] for anything else. See
+	/// [`Error::from_transport`]. If the runtime drops the driver instead of running it to
+	/// completion, this resolves with `Error::Session(SessionError::Cancel)`. A panic while polling the driver is
+	/// a transport failure instead.
+	pub async fn closed(&self) -> Error {
+		kio::wait(|waiter| self.poll_closed(waiter)).await
+	}
+
+	/// Poll form of [`closed`](Self::closed).
+	pub(crate) fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Error> {
+		Poll::Ready(
+			match ready!(poll_ended(&self.closed, waiter, |ended| ended.err.clone())) {
+				Ok(err) => err,
+				// The driver was dropped before it could observe the close.
+				Err(kio::Closed) => Error::Session(SessionError::Cancel),
+			},
+		)
+	}
+
+	/// Start the drain [`close`](Self::close) runs, without waiting for it or giving up this handle.
+	pub(crate) fn start_close(&self) {
 		if let Ok(mut close) = self.close.write()
 			&& close.is_none()
 		{
 			*close = Some(Close::Drain);
 		}
-		// The drain outlives this handle, so dropping it cannot cut the drain short.
-		let closed = self.closed.clone();
-		drop(self);
-
-		match closed
-			.wait(|state| match &**state {
-				Some(ended) => Poll::Ready(ended.clone()),
-				None => Poll::Pending,
-			})
-			.await
-		{
-			Ok(ended) => ended.drain.unwrap_or(Err(ended.err)),
-			Err(kio::Closed) => Err(Error::Cancel),
-		}
 	}
 
-	/// Block until the transport session is closed, returning the reason.
+	/// Drain the peer gracefully: send this session's single GOAWAY.
 	///
-	/// A close code the peer sent is decoded through the session registry (so an auth
-	/// rejection arrives as `Error::Session(SessionError::Unauthorized)`); every peer code is
-	/// preserved as [`Error::Session`], and a close carrying no application code surfaces as
-	/// [`Error::Transport`]. See [`Error::from_transport`]. If the runtime drops
-	/// the driver instead of running it to completion, this resolves with
-	/// [`Error::Cancel`].
-	pub async fn closed(&self) -> Error {
-		match self
-			.closed
-			.wait(|state| match &**state {
-				Some(ended) => Poll::Ready(ended.err.clone()),
-				None => Poll::Pending,
-			})
-			.await
-		{
-			Ok(err) => err,
-			// The driver was dropped before it could observe the close.
-			Err(kio::Closed) => Error::Cancel,
-		}
-	}
-
-	/// Drain the peer gracefully: the handle for sending this session's single
-	/// GOAWAY.
-	///
-	/// The graceful counterpart to [`abort`](Self::abort). Send the message with
-	/// [`goaway::Producer::send`], then await [`closed`](Self::closed) to observe
-	/// the peer leaving.
+	/// The graceful counterpart to [`abort`](Self::abort). Await
+	/// [`closed`](Self::closed) afterwards to observe the peer leaving.
 	///
 	/// Only a [`Goaway`](goaway::Goaway) carrying a [`timeout`](goaway::Goaway::timeout)
 	/// schedules a close of our own, so without one this waits for a peer that may
-	/// never leave. Set a deadline when the drain has to finish.
+	/// never leave. Set a deadline when the drain has to finish. It starts at the driver
+	/// poll this send wakes, so the session must stay driven for the message to reach
+	/// the wire and for the deadline to close it.
 	///
 	/// Available on every version. A version with no GOAWAY message (moq-lite-03
 	/// and earlier) simply carries no explanation to the peer; the deadline is the
 	/// sender's own timer either way, so the session still closes on schedule and
 	/// the caller does not branch on the negotiated version.
-	pub fn drain(&self) -> goaway::Producer {
-		self.goaway.producer()
+	///
+	/// # Errors
+	///
+	/// Returns [`Error::ProtocolViolation`] when a client names a redirect URI, which
+	/// the peer would be required to close the session over (draft-22 section 9.2), or
+	/// when the URI exceeds the 8,192-byte wire cap.
+	///
+	/// Returns [`Error::Duplicate`] if this session already sent one. The wire carries
+	/// at most one, so the second is dropped rather than replacing the first, but the
+	/// caller is told rather than left guessing. A session that already closed has
+	/// nothing left to drain, which is no error.
+	pub fn goaway(&self, goaway: goaway::Goaway) -> Result<(), Error> {
+		self.goaway.send(goaway)
 	}
 
 	/// Observe a GOAWAY from the peer, telling us to migrate elsewhere.
 	///
-	/// [`peek`](goaway::Consumer::peek) is the cheap synchronous check;
-	/// [`recv`](goaway::Consumer::recv) waits for one. Once a GOAWAY arrives, new
-	/// subscribe and announce-interest requests on this session are refused (both
-	/// drafts forbid opening new streams afterward); existing subscriptions keep
-	/// flowing until the session closes.
+	/// [`poll`](goaway::Consumer::poll) it with a no-op waiter for a synchronous check, or
+	/// wait on it for one. Once a GOAWAY arrives, this session's routes rank as draining:
+	/// below every eligible route of their claim that is not, whatever their preference or
+	/// cost, though a more specific claim still shadows a broader one. Requests keep opening
+	/// on it until a replacement session's route outranks it, and existing subscriptions keep
+	/// flowing until the session closes. A relay still forwards the routes at their real
+	/// cost, and tells a moq-lite-07 peer they drain so it ranks them alike; an older version
+	/// carries no drain, so its peers rank them as before.
 	pub fn draining(&self) -> goaway::Consumer {
 		self.goaway.consumer()
 	}
+
+	/// Ready once the session carries no subscription or fetch, in either direction.
+	///
+	/// Ready at once while it carries none. A track request still being set up, waiting
+	/// on authorization or the track's info, counts too. Announcements and the other
+	/// control streams don't, so a session can be idle while it still serves discovery.
+	/// A session that sent a GOAWAY can then close without cutting any reader off.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_idle(&self, waiter: &kio::Waiter) -> Poll<()> {
+		self.work.poll_idle(waiter)
+	}
+
+	/// Whether the peer was heard lately, or `None` on a transport that can't probe it, such as
+	/// browser WebTransport or qmux draft-00; see [`Liveness`].
+	pub fn liveness(&self) -> Option<Liveness> {
+		self.liveness.as_ref().map(|liveness| *liveness.read())
+	}
+
+	/// Ready with the peer's liveness once it differs from `last`, or `None` once the session
+	/// ends or on a transport that can't probe the peer.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_liveness_changed(&self, waiter: &kio::Waiter, last: Liveness) -> Poll<Option<Liveness>> {
+		let Some(liveness) = &self.liveness else {
+			return Poll::Ready(None);
+		};
+		let changed = liveness.poll(waiter, |now| match **now != last {
+			true => Poll::Ready(**now),
+			false => Poll::Pending,
+		});
+		changed.map(Result::ok)
+	}
+
+	/// The tokens this side presented and the grant they earned, plus the tokens
+	/// the peer presents. See [`auth`].
+	///
+	/// The handle passed to [`Client::with_auth`](crate::Client::with_auth), or else one
+	/// this session created for itself, which ends with it.
+	///
+	/// On moq-lite-07 each side presents its connection's credential right after setup.
+	/// Older versions and moq-transport leave the grant `None`.
+	pub fn auth(&self) -> auth::Handle {
+		self.auth.clone()
+	}
+
+	/// The connection credential this side presents on AUTH, or `None` when this session offers no AUTH.
+	pub(crate) fn credential(&self) -> Option<&auth::Credential> {
+		self.credential.as_ref()
+	}
+
+	/// Ready once the peer accepted the connection credential: with its SETUP, or on
+	/// moq-lite-07 the AUTH_OK to the connection's own credential. Ready at once when the
+	/// handshake already carried that answer, and never on moq-lite 03/04, which have none.
+	pub(crate) fn poll_accepted(&self, waiter: &kio::Waiter) -> Poll<()> {
+		self.link.poll_accepted(waiter)
+	}
+
+	/// Whether the peer never answers the connection credential, as on moq-lite 03/04, so
+	/// only uptime suggests it took the credential.
+	pub(crate) fn is_silent(&self) -> bool {
+		self.link.is_silent()
+	}
+
+	/// This session's side of its [`auth`](Self::auth) handle.
+	pub(crate) fn link(&self) -> &auth::Link {
+		&self.link
+	}
+}
+
+/// The handles a protocol driver shares with its [`Session`].
+pub(super) struct Handles {
+	/// The node id the session assigned its peer.
+	pub peer_node: crate::NodeId,
+	pub stats: crate::stats::Session,
+	pub goaway: goaway::Handle,
+	pub auth: auth::Link,
+	/// The connection credential the driver presented on `auth`, when its version has AUTH.
+	pub credential: Option<auth::Credential>,
+	/// Where the driver publishes [`Estimate`] changes, for a protocol that reports
+	/// them to the peer (moq-lite PROBE). Sampled only while a consumer exists.
+	pub estimate: Option<kio::Producer<Estimate>>,
+	/// The reservations the session probes for.
+	pub bandwidth: bandwidth::Allocator,
+	/// The viewers whose sum the session sends as its PROBE target.
+	pub viewers: bandwidth::Viewers,
+	/// The peer's PROBE target, for a protocol that carries one (moq-lite PROBE).
+	pub peer_target: Option<kio::Consumer<bandwidth::Rate>>,
+	/// What the peer's SETUP advertised as its implementation.
+	pub peer_implementation: crate::setup::PeerImplementation,
+	/// The driver's count of datagrams it routed to no datagram track, for a version that
+	/// carries datagrams.
+	pub datagrams_unrouted: Option<Arc<AtomicU64>>,
 }
 
 impl Session {
-	pub(super) fn new<S>(
-		runtime: crate::time::Clock,
-		session: S,
+	pub(super) fn new(
+		runtime: crate::clock::Deadlines,
+		session: crate::driver::Transport,
 		version: Version,
-		recv_bandwidth: Option<bandwidth::Consumer>,
-		protocol: crate::driver::Protocol<S>,
-		goaway: goaway::Handle,
-		estimate: Option<kio::Producer<Estimate>>,
-	) -> (Self, crate::Driver<S>)
-	where
-		S: crate::transport::poll::Session,
-	{
-		let sample = snapshot(&session);
+		recv_bandwidth: Option<bandwidth::Weak>,
+		protocol: crate::driver::Protocol,
+		handles: Handles,
+	) -> (Self, crate::Driver) {
+		let Handles {
+			peer_node,
+			goaway,
+			auth,
+			credential,
+			estimate,
+			stats: context,
+			bandwidth,
+			viewers,
+			peer_target,
+			peer_implementation,
+			datagrams_unrouted,
+		} = handles;
+		let goaway = Arc::new(goaway);
+		auth.drain_with(goaway.clone());
+		let wire = session.wire().map(|counters| context.wire(counters));
+		let sample = snapshot(&session, runtime.now());
 		if let Some(estimate) = &estimate
 			&& let Ok(mut current) = estimate.write()
 		{
@@ -293,12 +660,23 @@ impl Session {
 		}
 
 		// Send bandwidth is version-agnostic: it depends on QUIC backend support.
+		// Seeded with the first sample, so a consumer taken before the sampler
+		// first runs reads the estimate instead of `None`.
 		let (send_bandwidth, send_producer) = if sample.estimated_send_rate.is_some() {
 			let producer = bandwidth::Producer::new();
+			let _ = producer.set(sample.estimated_send_rate);
 			(Some(producer.weak()), Some(producer))
 		} else {
 			(None, None)
 		};
+
+		// Without a sender there is nothing to hand the target to, so don't follow it.
+		let probe = session.probe().map(|sender| Probing {
+			sender,
+			local: bandwidth.target(),
+			peer: peer_target,
+			targets: (bandwidth::Rate::ZERO, bandwidth::Rate::ZERO),
+		});
 
 		let close = kio::Producer::new(None);
 		let closed = kio::Producer::new(None);
@@ -307,20 +685,31 @@ impl Session {
 			sample,
 			demanded: false,
 		});
+		let work = session.work().clone();
+		// Shared with the subscribers, whose routes drain while the peer is stale.
+		let liveness = session.take_liveness();
+		let session_liveness = liveness.as_ref().map(kio::Producer::consume);
 
 		let supervisor = Supervisor {
-			local_close: protocol.local_close(),
+			goaway: Some(goaway.deadline(&runtime)),
+			version,
+			context: context.clone(),
 			runtime: runtime.clone(),
 			closed_watch: session.clone(),
 			session,
 			close: Some(close.consume()),
 			closed,
 			stats: stats.clone(),
+			wire,
 			send_bandwidth: send_producer,
 			estimate,
+			probe,
 			sampled: None,
 			mode: SamplerMode::Idle,
 			drain: Drain::Idle,
+			unconfirmed: None,
+			auth: auth.clone(),
+			liveness: liveness.clone(),
 		};
 
 		let session = Self {
@@ -328,9 +717,19 @@ impl Session {
 			closed: closed_consumer,
 			stats,
 			version,
+			peer_node,
+			peer_implementation: peer_implementation.consume(),
 			send_bandwidth,
 			recv_bandwidth,
-			goaway: Arc::new(goaway),
+			bandwidth,
+			viewers,
+			goaway,
+			auth: auth.handle().clone(),
+			link: auth.clone(),
+			credential,
+			work,
+			datagrams_unrouted,
+			liveness: session_liveness,
 		};
 		let driver = crate::Driver::new(
 			runtime.clone(),
@@ -348,16 +747,20 @@ impl Session {
 /// The driver's transport-facing half of a [`Session`]: it executes the
 /// handles' close requests, publishes the transport's terminal error, and
 /// samples the connection stats (including the send-bandwidth estimate) while
-/// anyone is consuming them.
+/// anyone is consuming them, and enforces GOAWAY deadlines independently of writes.
 ///
-/// Finishes once the transport reports closed; everything else is moot then.
-pub(crate) struct Supervisor<S> {
-	local_close: Arc<std::sync::atomic::AtomicBool>,
-	runtime: crate::time::Clock,
-	session: S,
+/// Finishes once the transport reports closed, or once a close this side sent goes
+/// unconfirmed past its grace; everything else is moot then.
+pub(crate) struct Supervisor {
+	goaway: Option<goaway::Deadline>,
+	version: Version,
+	/// Where the session's outcome is recorded.
+	context: crate::stats::Session,
+	runtime: crate::clock::Deadlines,
+	session: crate::driver::Transport,
 	// A dedicated clone for the close watch, since each pending poll operation
 	// needs its own handle.
-	closed_watch: S,
+	closed_watch: crate::driver::Transport,
 	/// Handle-side close requests; `None` once one was executed (only the
 	/// first close matters, and the channel closing is the last handle
 	/// dropping).
@@ -370,10 +773,69 @@ pub(crate) struct Supervisor<S> {
 	send_bandwidth: Option<bandwidth::Producer>,
 	/// Published on change while a consumer exists; see [`Self::poll_sampler`].
 	estimate: Option<kio::Producer<Estimate>>,
+	/// The transport's sender and the targets it probes up to, when it has one.
+	probe: Option<Probing>,
 	/// When the last sample was taken.
-	sampled: Option<crate::time::Instant>,
+	sampled: Option<crate::clock::Instant>,
 	mode: SamplerMode,
 	drain: Drain,
+	/// Set once this side closed the transport: past it, the session ends without the
+	/// transport confirming the close.
+	unconfirmed: Option<crate::clock::Deadline>,
+	/// The transport's wire counters, registered under the session's root; dropping records the last reading.
+	wire: Option<crate::stats::Wire>,
+	/// This session's side of its auth handle, closed before the end is published so a
+	/// replacement session built on the same handle never finds this one still active.
+	auth: auth::Link,
+	/// Where the transport's report of the peer's liveness is published, on a transport that probes it.
+	/// Dropped with the supervisor, which ends every wait on it.
+	liveness: Option<kio::Producer<Liveness>>,
+}
+
+/// A transport's sender and the two targets it probes up to, whichever is larger.
+///
+/// The directions never mix: these are both rates this side sends at, its own
+/// reservations' and what the peer asks to receive. What this side wants to receive
+/// goes to the peer instead, as its PROBE target.
+struct Probing {
+	sender: crate::transport::Probe,
+	/// This side's reservations.
+	local: bandwidth::Target,
+	/// The peer's PROBE target, when the protocol carries one. `None` once it is gone.
+	peer: Option<kio::Consumer<bandwidth::Rate>>,
+	/// The last local and peer targets read.
+	targets: (bandwidth::Rate, bandwidth::Rate),
+}
+
+impl Probing {
+	fn poll(&mut self, waiter: &kio::Waiter) {
+		while let Poll::Ready(local) = self.local.poll_changed(waiter) {
+			self.targets.0 = local;
+		}
+		// Loop until pending, so the waiter stays armed for the next change.
+		while let Some(peer) = &self.peer {
+			let last = self.targets.1;
+			let polled = peer.poll(waiter, |rate| match **rate != last {
+				true => Poll::Ready(**rate),
+				false => Poll::Pending,
+			});
+			match polled.map(|res| res.ok()) {
+				Poll::Ready(Some(rate)) => self.targets.1 = rate,
+				// The protocol stopped reading the peer; nothing it asked for still holds.
+				Poll::Ready(None) => {
+					self.targets.1 = bandwidth::Rate::ZERO;
+					self.peer = None;
+				}
+				Poll::Pending => break,
+			}
+		}
+		// The peer's target is untrusted, but only sets how high to probe: each probe
+		// scales the current estimate and stays under congestion control.
+		let target = self.targets.0.max(self.targets.1);
+		if self.sender.target() != target {
+			self.sender.set_target(target);
+		}
+	}
 }
 
 /// A [`Session::close`] waiting for the protocol to deliver what it queued.
@@ -381,7 +843,7 @@ enum Drain {
 	/// Nobody asked for one.
 	Idle,
 	/// Requested: close once drained, or at the deadline.
-	Waiting(crate::runtime::Deadline<crate::time::Clock>),
+	Waiting(crate::clock::Deadline),
 	/// The drain closed the transport, with this outcome.
 	Done(Result<(), Error>),
 }
@@ -390,34 +852,128 @@ enum SamplerMode {
 	/// Nobody wants stats; sampling is paused.
 	Idle,
 	/// Someone does; sample when the deadline elapses.
+	// Keep the deadline under a task bit: advancing this driver's clock then
+	// queues the sample without waking the already-running driver again.
 	Polling {
-		deadline: crate::runtime::Deadline<crate::time::Clock>,
+		deadline: Box<kio::Tasks<crate::clock::Deadline>>,
 	},
 }
 
-impl<S: crate::transport::poll::Session> Supervisor<S> {
+impl Supervisor {
+	pub(crate) fn panicked(&mut self, error: Error) {
+		self.session
+			.closing()
+			.local
+			.store(true, std::sync::atomic::Ordering::Relaxed);
+		if let Ok(mut closed) = self.closed.write() {
+			*closed = Some(Ended {
+				err: error.clone(),
+				drain: Some(Err(error.clone())),
+			});
+		}
+		let code = self.version.session_code(&SessionError::Internal);
+		self.session.abort(&error, code, "session driver panicked");
+	}
 	const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 	pub(crate) fn poll(&mut self, waiter: &kio::Waiter) -> Poll<()> {
-		let mut cx = std::task::Context::from_waker(waiter.waker());
-
-		// The transport's terminal error ends the supervisor.
-		if let Poll::Ready(err) = self.closed_watch.poll_closed(&mut cx) {
-			// Nothing samples once this returns, but `stats()` keeps serving
-			// this cell, so leave it holding the session's final counters
-			// rather than whichever sample the last demand happened to catch.
-			self.stats.lock().sample = snapshot(&self.session);
-			let drain = match std::mem::replace(&mut self.drain, Drain::Idle) {
-				Drain::Done(res) => Some(res),
-				_ => None,
-			};
-			if let Ok(mut closed) = self.closed.write() {
-				*closed = Some(Ended {
-					err: Error::from_transport(err),
-					drain,
-				});
-			}
+		if let Poll::Ready(err) = self.poll_ended(waiter) {
+			self.end(err);
 			return Poll::Ready(());
+		}
+		self.poll_running(waiter);
+		// A close executed this turn starts its grace, which has to register its wakeup.
+		if let Poll::Ready(err) = self.poll_ended(waiter) {
+			self.end(err);
+			return Poll::Ready(());
+		}
+		Poll::Pending
+	}
+
+	/// Resolve with why the session ended: the transport's terminal error, or this side's
+	/// reason once the transport reports or has had its grace to confirm this side's close.
+	fn poll_ended(&mut self, waiter: &kio::Waiter) -> Poll<Error> {
+		let err = match self.closed_watch.poll_closed(waiter) {
+			Poll::Ready(err) => match err.close_kind() {
+				// The transport only knows this side closed it, so the reason is ours.
+				crate::transport::CloseKind::Closed if err.session_error().is_none() => None,
+				_ => return Poll::Ready(self.version.transport_error(err)),
+			},
+			// A peer that is gone never lets some transports confirm a close, such as a
+			// WebTransport close waiting for its capsule's acknowledgement until the idle
+			// timeout. So a close this side sent, by a handle or the protocol, ends the
+			// session after three round trips and at least [`CLOSE_GRACE`], the time a live
+			// peer takes; the transport goes on delivering it on its own.
+			Poll::Pending => {
+				if self.unconfirmed.is_none() && self.session.closing().is_sent() {
+					let rtt = self.session.metrics().rtt().unwrap_or_default();
+					let grace = (rtt * 3).max(CLOSE_GRACE);
+					self.unconfirmed = Some(crate::clock::Deadline::after(&self.runtime, grace));
+				}
+				match &mut self.unconfirmed {
+					Some(grace) => {
+						ready!(grace.poll(waiter));
+						None
+					}
+					None => return Poll::Pending,
+				}
+			}
+		};
+		Poll::Ready(err.unwrap_or_else(|| {
+			self.session
+				.closing()
+				.cause(self.version)
+				.unwrap_or(Error::Stream(crate::StreamError::Cancel))
+		}))
+	}
+
+	/// Publish the session's end with `err`.
+	fn end(&mut self, err: Error) {
+		// Nothing samples once this returns, but `stats()` keeps serving
+		// this cell, so leave it holding the session's final counters
+		// rather than whichever sample the last demand happened to catch.
+		//
+		// Read the transport before taking the lock: its `metrics()` is arbitrary code, and
+		// one that reads `Session::stats()` would deadlock on this cell.
+		let sample = snapshot(&self.session, self.runtime.now());
+		self.stats.lock().sample = sample;
+		self.wire.take();
+		let drain = match std::mem::replace(&mut self.drain, Drain::Idle) {
+			Drain::Done(res) => Some(res),
+			_ => None,
+		};
+		// Anything the peer is told is "no error" ended the session cleanly, by either side: one
+		// spelling for each reader. The session handle reads it as the session's own cancel,
+		// which bindings report as a shutdown; the tracks and auth it fed read it as a cancel,
+		// which keeps them on their route.
+		let (fed, err) = match SessionError::from(&err) {
+			SessionError::Cancel => (
+				Error::Stream(crate::StreamError::Cancel),
+				Error::Session(SessionError::Cancel),
+			),
+			_ => (err.clone(), err),
+		};
+		self.auth.close(fed.clone());
+		self.context.end(&fed);
+		if let Ok(mut closed) = self.closed.write() {
+			*closed = Some(Ended { err, drain });
+		}
+	}
+
+	/// Run everything a live session does: its GOAWAY deadline, the handles' close
+	/// requests, and the samplers.
+	fn poll_running(&mut self, waiter: &kio::Waiter) {
+		if let Some(goaway) = &mut self.goaway
+			&& let Poll::Ready(timeout) = goaway.poll(waiter)
+		{
+			self.goaway = None;
+			if let Some(timeout) = timeout {
+				tracing::warn!(?timeout, "peer did not leave before the GOAWAY deadline; closing");
+				self.close(
+					Error::Session(SessionError::GoawayTimeout),
+					&Error::Session(SessionError::GoawayTimeout).to_string(),
+				);
+			}
 		}
 
 		// Execute the handle-side close requests. The channel closing is the
@@ -431,28 +987,29 @@ impl<S: crate::transport::poll::Session> Supervisor<S> {
 				Some(request) => Poll::Ready(request.clone()),
 				None => Poll::Pending,
 			}) {
-				Poll::Ready(Ok(request)) => (request, false),
-				Poll::Ready(Err(last)) => (
-					last.clone().unwrap_or_else(|| {
-						self.local_close.store(true, std::sync::atomic::Ordering::Relaxed);
-						Close::Abort {
-							code: SessionError::Cancel.to_code(),
-							reason: "dropped".to_string(),
-						}
-					}),
-					true,
-				),
+				Poll::Ready(Ok(request)) => (Some(request), false),
+				Poll::Ready(Err(last)) => (last.clone(), true),
 				Poll::Pending => break,
 			};
 			match request {
-				Close::Abort { code, reason } => {
-					self.session.close(code, &reason);
+				// The last handle dropped without asking for anything: the implicit cancel.
+				None => {
+					self.session
+						.closing()
+						.local
+						.store(true, std::sync::atomic::Ordering::Relaxed);
+					self.close(Error::Stream(crate::StreamError::Cancel), "dropped");
 					self.drain = Drain::Idle;
 					self.close = None;
 				}
-				Close::Drain => {
+				Some(Close::Abort(err)) => {
+					self.close(err.clone(), &err.to_string());
+					self.drain = Drain::Idle;
+					self.close = None;
+				}
+				Some(Close::Drain) => {
 					if !draining {
-						self.drain = Drain::Waiting(crate::runtime::Deadline::after(&self.runtime, CLOSE_TIMEOUT));
+						self.drain = Drain::Waiting(crate::clock::Deadline::after(&self.runtime, CLOSE_TIMEOUT));
 					}
 					// No handle is left to abort.
 					if last {
@@ -463,7 +1020,40 @@ impl<S: crate::transport::poll::Session> Supervisor<S> {
 		}
 
 		self.poll_sampler(waiter);
-		Poll::Pending
+
+		if let Some(probe) = &mut self.probe {
+			probe.poll(waiter);
+		}
+
+		self.poll_liveness(waiter);
+	}
+
+	/// Publish each change in the peer's liveness the transport reports.
+	fn poll_liveness(&mut self, waiter: &kio::Waiter) {
+		let Some(liveness) = &self.liveness else {
+			return;
+		};
+		loop {
+			let last = *liveness.read();
+			let Poll::Ready(now) = self.session.poll_liveness(waiter, last) else {
+				return;
+			};
+			match liveness.write() {
+				Ok(mut current) => *current = now,
+				// Every consumer is gone for good.
+				Err(_) => return,
+			}
+		}
+	}
+
+	pub(crate) fn draining(&self) -> bool {
+		matches!(self.drain, Drain::Waiting(_))
+	}
+
+	/// Close the transport over `cause`, this side's reason for ending the session.
+	fn close(&mut self, cause: Error, reason: &str) {
+		let code = self.version.session_code(&SessionError::from(&cause));
+		self.session.abort(&cause, code, reason);
 	}
 
 	/// Finish a requested drain once the protocol owes the peer nothing, or at
@@ -480,8 +1070,11 @@ impl<S: crate::transport::poll::Session> Supervisor<S> {
 			false if deadline.poll(waiter).is_ready() => Err(Error::Timeout),
 			false => return false,
 		};
-		self.local_close.store(true, std::sync::atomic::Ordering::Relaxed);
-		self.session.close(SessionError::Cancel.to_code(), "");
+		self.session
+			.closing()
+			.local
+			.store(true, std::sync::atomic::Ordering::Relaxed);
+		self.close(Error::Stream(crate::StreamError::Cancel), "");
 		self.drain = Drain::Done(res);
 		// The transport is closed, so no later request can change anything.
 		self.close = None;
@@ -490,8 +1083,9 @@ impl<S: crate::transport::poll::Session> Supervisor<S> {
 
 	/// Take one sample, publishing it to the bandwidth and estimate channels.
 	fn sample(&mut self) -> Stats {
-		let sample = snapshot(&self.session);
-		self.sampled = Some(self.runtime.now());
+		let now = self.runtime.now();
+		let sample = snapshot(&self.session, now);
+		self.sampled = Some(now);
 		if let Some(producer) = &self.send_bandwidth {
 			// An error means every consumer is gone for good; the stats cell
 			// still wants the sample.
@@ -518,9 +1112,17 @@ impl<S: crate::transport::poll::Session> Supervisor<S> {
 		stats.sample = sample;
 		stats.demanded = false;
 		drop(stats);
-		self.mode = SamplerMode::Polling {
-			deadline: crate::runtime::Deadline::after(&self.runtime, Self::POLL_INTERVAL),
-		};
+		let next = crate::clock::Deadline::after(&self.runtime, Self::POLL_INTERVAL);
+		match &mut self.mode {
+			SamplerMode::Polling { deadline } => deadline.push(next),
+			SamplerMode::Idle => {
+				let mut deadline = kio::Tasks::new();
+				deadline.push(next);
+				self.mode = SamplerMode::Polling {
+					deadline: Box::new(deadline),
+				};
+			}
+		}
 	}
 
 	fn poll_sampler(&mut self, waiter: &kio::Waiter) {
@@ -532,7 +1134,7 @@ impl<S: crate::transport::poll::Session> Supervisor<S> {
 		// before the protocol, so the estimate a consumer reads is at most one
 		// interval old.
 		let Some(estimate) = &self.estimate else { return };
-		if estimate.poll_used(waiter).is_pending() {
+		if estimate.poll_wanted_changed(waiter, false).is_pending() {
 			return;
 		}
 		let now = self.runtime.now();
@@ -553,8 +1155,8 @@ impl<S: crate::transport::poll::Session> Supervisor<S> {
 				SamplerMode::Idle => {
 					// Demand is a bandwidth consumer appearing or a stats read.
 					let mut demanded = match &self.send_bandwidth {
-						Some(producer) => match producer.poll_used(waiter) {
-							Poll::Ready(Ok(())) => true,
+						Some(producer) => match producer.poll_wanted_changed(waiter, false) {
+							Poll::Ready(Ok(_)) => true,
 							Poll::Ready(Err(_)) => {
 								self.send_bandwidth = None;
 								false
@@ -580,8 +1182,11 @@ impl<S: crate::transport::poll::Session> Supervisor<S> {
 						return;
 					}
 					// The interval elapsed: pause unless someone still cares.
-					let used = self.send_bandwidth.as_ref().is_some_and(bandwidth::Producer::is_used);
-					if !used && !self.stats.read().demanded {
+					let wanted = self
+						.send_bandwidth
+						.as_ref()
+						.is_some_and(|producer| producer.demand().wanted());
+					if !wanted && !self.stats.read().demanded {
 						self.mode = SamplerMode::Idle;
 						continue;
 					}
@@ -593,22 +1198,26 @@ impl<S: crate::transport::poll::Session> Supervisor<S> {
 	}
 }
 
-/// A [`Stats`] snapshot of the transport's counters.
-///
-/// `estimated_recv_rate` is filled in at the [`Session`] level (it comes from
-/// MoQ PROBE, not the transport), so it stays `None` here.
-fn snapshot<S: crate::transport::poll::Session>(session: &S) -> Stats {
-	let stats = session.stats();
+/// A [`Stats`] snapshot of the transport's metrics and wire counters, stamped `at`.
+fn snapshot<S: crate::transport::poll::Session>(session: &S, at: crate::clock::Instant) -> Stats {
+	// Metrics first: a transport that polls its byte counts refreshes its wire while reading them.
+	let metrics = session.metrics();
+	let wire = session.wire();
 	Stats {
-		rtt: stats.rtt(),
-		estimated_send_rate: stats.estimated_send_rate().map(bandwidth::Rate::from_bps),
-		bytes_sent: stats.bytes_sent(),
-		bytes_received: stats.bytes_received(),
-		bytes_lost: stats.bytes_lost(),
-		packets_sent: stats.packets_sent(),
-		packets_received: stats.packets_received(),
-		packets_lost: stats.packets_lost(),
-		..Default::default()
+		rtt: metrics.rtt(),
+		estimated_send_rate: metrics.estimated_send_rate(),
+		bytes_sent: wire.as_ref().map(crate::transport::Wire::sent_bytes),
+		bytes_received: wire.as_ref().map(crate::transport::Wire::received_bytes),
+		bytes_lost: metrics.bytes_lost(),
+		packets_sent: metrics.packets_sent(),
+		packets_received: metrics.packets_received(),
+		packets_lost: metrics.packets_lost(),
+		streams_evicted: metrics.streams_evicted(),
+		credit_stalls: wire.as_ref().map(crate::transport::Wire::credit_stalls),
+		credit_stalled: wire.as_ref().map(crate::transport::Wire::credit_stalled),
+		at,
+		// Counted by the protocol, not the transport: filled in by `Session::stats`.
+		datagrams_unrouted: None,
 	}
 }
 
@@ -619,3 +1228,195 @@ const _: () = {
 	const fn assert_send_sync<T: Send + Sync>() {}
 	assert_send_sync::<Session>();
 };
+
+/// Session-local advertisement withdrawal; the source origin remains shared.
+#[derive(Clone, Default)]
+pub(crate) struct Withdrawal(kio::Shared<WithdrawalState>);
+
+#[derive(Default)]
+struct WithdrawalState {
+	closing: bool,
+	active: usize,
+}
+
+impl Withdrawal {
+	pub(crate) fn begin(&self) {
+		self.0.lock().closing = true;
+	}
+
+	pub(crate) fn poll(&self, waiter: &kio::Waiter) -> Poll<()> {
+		self.0
+			.poll(
+				waiter,
+				|state| if state.closing { Poll::Ready(()) } else { Poll::Pending },
+			)
+			.map(|_| ())
+	}
+
+	pub(crate) fn drained(&self) -> bool {
+		self.0.read().active == 0
+	}
+
+	pub(crate) fn register(&self) -> Withdrawing {
+		self.0.lock().active += 1;
+		Withdrawing(self.clone())
+	}
+}
+
+pub(crate) struct Withdrawing(Withdrawal);
+
+impl Drop for Withdrawing {
+	fn drop(&mut self) {
+		self.0.0.lock().active -= 1;
+	}
+}
+
+/// The subscriptions and fetches a session carries in either direction, which
+/// [`Session::idle`] waits to reach zero.
+#[derive(Clone, Default)]
+pub(crate) struct Work(kio::Shared<usize>);
+
+impl Work {
+	/// Count one subscription or fetch until the returned guard drops.
+	pub(crate) fn start(&self) -> Working {
+		*self.0.lock() += 1;
+		Working(self.clone())
+	}
+
+	fn poll_idle(&self, waiter: &kio::Waiter) -> Poll<()> {
+		self.0
+			.poll(
+				waiter,
+				|count| if **count == 0 { Poll::Ready(()) } else { Poll::Pending },
+			)
+			.map(|_| ())
+	}
+}
+
+/// One subscription or fetch counted in [`Work`], released on drop.
+pub(crate) struct Working(Work);
+
+impl Drop for Working {
+	fn drop(&mut self) {
+		*self.0.0.lock() -= 1;
+	}
+}
+
+/// Bounds on what one peer can make a session hold, where its transport does not already.
+///
+/// Each request holds a stream of its own, so the transport's stream credit bounds those.
+/// A peer that announces past `announces` loses the session, closed with
+/// `TOO_MANY_REQUESTS`. The stats sessions rows report announcement and subscription peaks.
+///
+/// ```
+/// let mut limits = moq_net::session::Limits::default();
+/// limits.announces = 1_000;
+/// limits.live_edges = Some(256 << 20);
+/// let client = moq_net::Client::new().with_limits(limits);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Limits {
+	/// Broadcasts (moq-lite) or namespaces (moq-transport) the peer may have announced to us.
+	pub announces: usize,
+
+	/// Bytes the newest group of every track we receive from the peer may hold in all.
+	///
+	/// The cache never evicts a live track's newest group, so a peer holding many quiet
+	/// tracks would otherwise hold one group each past any cache capacity. Past this, the
+	/// session sheds its own live edges in delivery's priority order, the lowest-priority
+	/// track and then the edge that moved longest ago first: the frames readers took (a
+	/// compressed track's inflated copies aside), then whole edges, of which the one being
+	/// written keeps its newest frame. `None` leaves them unbounded.
+	pub live_edges: Option<u64>,
+}
+
+impl Default for Limits {
+	/// Generous enough for a relay mesh carrying a large origin; lower it for untrusted peers.
+	fn default() -> Self {
+		Self {
+			announces: 100_000,
+			live_edges: None,
+		}
+	}
+}
+
+/// A count of live entries shared across a session, refused past its cap.
+#[derive(Clone)]
+pub(crate) struct Slots {
+	live: Arc<std::sync::atomic::AtomicUsize>,
+	max: usize,
+	/// Where the most this session has held is reported.
+	stats: Option<(crate::stats::Session, crate::stats::Cap)>,
+}
+
+impl Slots {
+	pub(crate) fn new(max: usize) -> Self {
+		Self {
+			live: Default::default(),
+			max,
+			stats: None,
+		}
+	}
+
+	/// Report how many are held to `stats`, as `cap`'s peak.
+	pub(crate) fn with_stats(mut self, stats: &crate::stats::Session, cap: crate::stats::Cap) -> Self {
+		stats.track_held(cap, &self.live);
+		self.stats = Some((stats.clone(), cap));
+		self
+	}
+
+	/// How many more slots may be taken right now.
+	pub(crate) fn available(&self) -> usize {
+		self.max
+			.saturating_sub(self.live.load(std::sync::atomic::Ordering::Acquire))
+	}
+
+	/// Take one slot until the returned guard drops, or [`Error::TooManyRequests`] at the cap.
+	///
+	/// A peer whose own request runs past its limits loses the session.
+	pub(crate) fn acquire(&self) -> Result<Slot, Error> {
+		use std::sync::atomic::Ordering;
+		let held = self
+			.live
+			.fetch_update(Ordering::AcqRel, Ordering::Acquire, |live| {
+				(live < self.max).then_some(live + 1)
+			})
+			.map_err(|_| Error::TooManyRequests)?
+			+ 1;
+		Ok(self.held(held))
+	}
+
+	/// Count one entry the transport already bounds until the returned guard drops, past the
+	/// cap too, so entries taken with [`Self::acquire`] see it.
+	pub(crate) fn hold(&self) -> Slot {
+		let held = self.live.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+		self.held(held)
+	}
+
+	fn held(&self, held: usize) -> Slot {
+		if let Some((stats, cap)) = &self.stats {
+			stats.hold(*cap, held as u64);
+		}
+		Slot(self.live.clone())
+	}
+}
+
+impl Default for Slots {
+	/// Unlimited, for sessions and tests that configure nothing.
+	fn default() -> Self {
+		Self::new(usize::MAX)
+	}
+}
+
+/// One taken [`Slots`] entry, released on drop.
+pub(crate) struct Slot(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for Slot {
+	fn drop(&mut self) {
+		self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+	}
+}
+
+#[cfg(all(test, feature = "async"))]
+mod tests;

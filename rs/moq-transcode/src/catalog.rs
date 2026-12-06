@@ -1,8 +1,8 @@
 //! Derivative catalog construction: pick the source rendition, size the ladder
 //! against it, and fill the output catalog with rung + passthrough entries.
 
-use hang::catalog::{AV1, Video, VideoCodec, VideoConfig};
-use moq_net::path::RelativeOwned;
+use hang::catalog::{AV1, Container, Video, VideoCodec, VideoConfig};
+use moq_net::path::Relative;
 use moq_video::decode::Codec;
 
 use crate::{Error, Ladder};
@@ -12,21 +12,21 @@ use crate::{Error, Ladder};
 pub(crate) struct Resolved {
 	/// The rendition/track name serving this incarnation, e.g. `video/360p`.
 	///
-	/// Later incarnations of the same configured height carry a revision suffix
+	/// Later incarnations of the same configured short side carry a revision suffix
 	/// (`video/360p.2`); see [`Names`].
 	pub name: String,
-	/// The configured height this rung serves, which the name is derived from.
-	pub height: u32,
+	/// The configured short side this rung serves, which the name is derived from.
+	pub short_side: u32,
 	/// The output resolution, derived from the source aspect ratio.
 	pub size: moq_video::Size,
 	pub bitrate: moq_net::bandwidth::Rate,
-	pub framerate: Option<moq_video::Rate>,
+	pub framerate: Option<moq_video::FrameRate>,
 }
 
 impl Resolved {
 	/// Whether `other` resolves to exactly this picture, whatever it is named.
 	pub fn same_shape(&self, other: &Self) -> bool {
-		self.height == other.height
+		self.short_side == other.short_side
 			&& self.size == other.size
 			&& self.bitrate == other.bitrate
 			&& self.framerate == other.framerate
@@ -35,27 +35,24 @@ impl Resolved {
 
 /// The track names a ladder has handed out, so it never hands one out twice.
 ///
-/// A retired rung ends its track for good, and a clean end is terminal: a relay
-/// keeps the finished logical track (`broadcast::Consumer::track_inner` only
-/// drops an *aborted* one) and serves its EOF to every later subscriber, so a
-/// request for that name never reaches the transcoder again. A rung re-resolved
-/// under a new picture is therefore published under a name the ladder has never
-/// used, rather than reusing the one it just finished.
+/// A name always means the same content, so a rung re-resolved under a new
+/// picture is published under a name the ladder has never used, rather than
+/// reusing the one it just retired: a relay may still cache that name's groups.
 #[derive(Default)]
 pub(crate) struct Names {
-	/// The revision last issued per configured height. The first is the bare
+	/// The revision last issued per configured short side. The first is the bare
 	/// `video/360p`, so a suffix only ever appears on a rung that was resolved
 	/// again.
 	revisions: std::collections::HashMap<u32, u32>,
 }
 
 impl Names {
-	/// A name for a fresh incarnation of `height`.
-	pub fn mint(&mut self, height: u32) -> String {
-		let revision = self.revisions.entry(height).and_modify(|r| *r += 1).or_insert(1);
+	/// A name for a fresh incarnation of the short-side `size`.
+	pub fn mint(&mut self, size: u32) -> String {
+		let revision = self.revisions.entry(size).and_modify(|r| *r += 1).or_insert(1);
 		match *revision {
-			1 => format!("video/{height}p"),
-			revision => format!("video/{height}p.{revision}"),
+			1 => format!("video/{size}p"),
+			revision => format!("video/{size}p.{revision}"),
 		}
 	}
 }
@@ -144,13 +141,15 @@ impl Decoders {
 
 	/// Open and drop a decoder for `rendition`.
 	async fn open(&self, rendition: &VideoConfig) -> Result<(), moq_video::Error> {
-		// Parameter sets in band, so the probe asks about the backend and not about
-		// this rendition's description: a malformed one belongs to the stream and
-		// fails when the rendition is decoded, not as a verdict on the whole codec.
+		// Annex-B with the parameter sets in band, so the probe asks about the backend
+		// and not about this rendition's description or container: a malformed one
+		// belongs to the stream and fails when the rendition is decoded, not as a
+		// verdict on the whole codec.
 		let mut config = rendition.clone();
 		config.description = None;
+		config.container = Container::Legacy;
 		match &mut config.codec {
-			VideoCodec::H264(h264) => h264.inline = true,
+			VideoCodec::H264(h264) => h264.in_band = true,
 			VideoCodec::H265(h265) => h265.in_band = true,
 			_ => {}
 		}
@@ -159,22 +158,17 @@ impl Decoders {
 }
 
 /// Pick the rendition to transcode from: the best [ranked](Video::ranked) rendition local
-/// to the source broadcast that this host can decode.
+/// to the source broadcast that this host can decode, enabled ones first.
 ///
 /// [`Error::NoSource`] means wait for a later snapshot. Any other error means
 /// nothing on offer can be decoded here, and is why the best one refused.
 pub(crate) async fn choose_source(video: &Video, decoders: &mut Decoders) -> Result<(String, VideoConfig), Error> {
 	// Best first. A rendition without dimensions ranks after every one with them:
 	// it can't be chosen yet, but it can still keep the transcoder waiting.
-	let candidates = video
-		.ranked()
-		// A rendition that itself lives in another broadcast can't be subscribed
-		// through this one; composing relative references is a follow-up.
-		.filter(|(_, config)| config.broadcast.is_none())
-		.filter_map(|(name, config)| Some((name, config, codec(config)?)));
-
+	// A disabled rendition ranks last, so it is the source only when nothing enabled is,
+	// and the rungs inherit `enabled: false` rather than the ladder vanishing.
 	let mut refused = None;
-	for (name, config, codec) in candidates {
+	for (name, config, codec) in candidates(video) {
 		match decoders.probe(codec, config).await {
 			true if dimensions(config).is_some() => return Ok((name.clone(), config.clone())),
 			// A publisher can advertise its codec before it knows its picture: a capture
@@ -203,6 +197,35 @@ pub(crate) async fn choose_source(video: &Video, decoders: &mut Decoders) -> Res
 	}
 }
 
+/// The renditions [`choose_source`] considers, best first, with the decoder each needs.
+fn candidates(video: &Video) -> impl Iterator<Item = (&String, &VideoConfig, Codec)> {
+	video
+		.ranked()
+		// A rendition that itself lives in another broadcast can't be subscribed
+		// through this one; composing relative references is a follow-up.
+		.filter(|(_, config)| config.broadcast.is_none())
+		.filter_map(|(name, config)| Some((name, config, codec(config)?)))
+}
+
+/// The rungs `ladder` yields from `video`, decoding what [`choose_source`] picks
+/// on a host that decodes every supported codec. Empty until that rendition can be
+/// sized, and when it admits no rung.
+pub(crate) fn yields(ladder: &Ladder, video: &Video) -> Vec<crate::Rung> {
+	let Some((name, source, _)) = candidates(video).next() else {
+		return Vec::new();
+	};
+	// A rendition that can't be sized, or whose frame rate the encoder refuses,
+	// starts no rung.
+	resolve_rungs(ladder, name, source)
+		.map(|resolved| {
+			resolved
+				.into_iter()
+				.map(|rung| crate::Rung::new(rung.short_side, rung.bitrate))
+				.collect()
+		})
+		.unwrap_or_default()
+}
+
 /// Re-pick the source rendition for a new snapshot, preferring the one already
 /// chosen while it is still on offer.
 ///
@@ -216,6 +239,7 @@ pub(crate) async fn follow_source(
 	current: &str,
 	decoders: &mut Decoders,
 ) -> Result<(String, VideoConfig), Error> {
+	let mut kept = None;
 	if let Some(config) = video.renditions.get(current)
 		&& config.broadcast.is_none()
 		&& dimensions(config).is_some()
@@ -223,9 +247,19 @@ pub(crate) async fn follow_source(
 		// The name can stay while the codec changes under it.
 		&& decoders.probe(codec, config).await
 	{
-		return Ok((current.to_string(), config.clone()));
+		if config.enabled {
+			return Ok((current.to_string(), config.clone()));
+		}
+		kept = Some(config);
 	}
-	choose_source(video, decoders).await
+
+	// A disabled source gives way only to an enabled one. An enabled source is never
+	// swapped for a better one, even its own predecessor re-enabled, to avoid churning the ladder.
+	match (kept, choose_source(video, decoders).await) {
+		(Some(config), Ok((_, chosen))) if !chosen.enabled => Ok((current.to_string(), config.clone())),
+		(Some(config), Err(_)) => Ok((current.to_string(), config.clone())),
+		(_, chosen) => chosen,
+	}
 }
 
 /// Whether a rung decoding `old` can keep decoding `new` untouched.
@@ -257,11 +291,12 @@ fn codec(config: &VideoConfig) -> Option<Codec> {
 }
 
 fn is_supported_av1(av1: &AV1) -> bool {
-	av1.bitdepth == 8 && !av1.mono_chrome && av1.chroma_subsampling_x && av1.chroma_subsampling_y
+	av1.bit_depth == 8 && !av1.mono_chrome && av1.chroma_subsampling_x && av1.chroma_subsampling_y
 }
 
 /// Resolve the configured rungs against the source: derive geometry from the
-/// source aspect ratio and drop any rung that isn't strictly below the source.
+/// source aspect ratio and drop any rung larger than the source, at or above its
+/// known bitrate, or at its resolution with its bitrate unknown.
 ///
 /// The names are placeholders: [`Names`] decides whether a rung keeps the name
 /// its predecessor was serving or takes a fresh one.
@@ -269,34 +304,32 @@ pub(crate) fn resolve_rungs(ladder: &Ladder, source_name: &str, source: &VideoCo
 	let Some((source_width, source_height)) = dimensions(source) else {
 		return Err(Error::SourceDimensions(source_name.to_string()));
 	};
-	let framerate = source.framerate.map(moq_video::Rate::from_f64).transpose()?;
+	let framerate = source.framerate.map(moq_video::FrameRate::from_f64).transpose()?;
 
 	let mut resolved: Vec<Resolved> = Vec::new();
 	for rung in ladder.rungs() {
-		let height = rung.height as u64;
-		if height > source_height {
-			// Never upscale.
+		let side = u64::from(rung.short_side);
+		let source_side = source_width.min(source_height);
+		if side > source_side {
 			continue;
 		}
-		// A same-height rung is only useful at a lower bitrate, and an unknown
-		// source bitrate can't prove that.
-		if height == source_height && source.bitrate.is_none() {
+		// At equal resolution, only a known lower bitrate makes a rung useful.
+		if side == source_side && source.bitrate.is_none() {
 			continue;
 		}
-		if source.bitrate.is_some_and(|bitrate| rung.bitrate.as_bps() >= bitrate) {
+		if source.bitrate.is_some_and(|rate| rung.bitrate.as_bps() >= rate) {
 			continue;
 		}
-		// Preserve the source aspect ratio, rounded to even for I420 chroma.
-		let width = ((source_width * height + source_height / 2) / source_height) & !1;
-		if width == 0 {
+		let scale = |dimension| ((dimension * side + source_side / 2) / source_side) & !1;
+		let width = scale(source_width);
+		let height = scale(source_height);
+		if width < 2 || height < 2 {
 			continue;
 		}
-
-		let height = height as u32;
 		resolved.push(Resolved {
-			name: format!("video/{height}p"),
-			height,
-			size: moq_video::Size::new(width as u32, height),
+			name: format!("video/{}p", rung.short_side),
+			short_side: rung.short_side,
+			size: moq_video::Size::new(width as u32, height as u32),
 			bitrate: rung.bitrate,
 			framerate,
 		});
@@ -313,24 +346,152 @@ pub(crate) fn resolve_rungs(ladder: &Ladder, source_name: &str, source: &VideoCo
 pub(crate) async fn rung_entry(
 	rung: &Resolved,
 	source: &VideoConfig,
-	encoder: &moq_video::encode::Kind,
+	transcode: &crate::Config,
 ) -> Result<VideoConfig, Error> {
-	let encode_rate = rung.framerate.unwrap_or(moq_video::Rate::new(30, 1).unwrap());
-	let mut config = moq_video::encode::Config::new(rung.size.width, rung.size.height, encode_rate);
+	let encode_rate = rung.framerate.unwrap_or(moq_video::FrameRate::new(30, 1).unwrap());
+	let mut config = transcode.encoder(rung.size, encode_rate);
 	config.bitrate = Some(rung.bitrate);
-	config.kind = encoder.clone();
 
-	let mut entry = config.probe().await?;
-	entry.framerate = rung.framerate.map(moq_video::Rate::as_f64);
+	// The probe opens a session like any rung encoder, on the one the budget keeps for probes.
+	let session = transcode.sessions.probe().await;
+	let (entry, _session) = crate::config::opening(session, async move { config.probe().await }).await;
+	let mut entry = entry?;
+	entry.framerate = rung.framerate.map(moq_video::FrameRate::as_f64);
 	// A property of the source rather than the ladder: every rung shows the same picture.
 	entry.optimize_for_latency = source.optimize_for_latency;
 	Ok(entry)
 }
 
-/// Rungs inherit the state of the rendition the pipeline actually decodes.
-pub(crate) fn inherit_stalled(rungs: &mut [Published], source: &VideoConfig) {
+/// Rungs are enabled exactly when the rendition the pipeline decodes is: a disabled source sends
+/// no frames, so neither can its rungs. They share its preference too, so a viewer that prefers
+/// the source can still step down the ladder within the same tier.
+pub(crate) fn inherit(rungs: &mut [Published], source: &VideoConfig) {
 	for published in rungs {
-		published.entry.stalled = source.stalled;
+		published.entry.enabled = source.enabled;
+		published.entry.preference = source.preference;
+	}
+}
+
+/// The derivative catalog: each source snapshot republished with the ladder, on the source's
+/// timeline.
+///
+/// The rungs carry the source's media timestamps, so a catalog change is stamped where the source
+/// stamped it: a player holding an update until its media reaches that time applies it with the
+/// frames it describes. The producer's own clock reads nothing of the source's media, so it never
+/// times a change. A scale-less source catalog track's keys are not times: its changes land as early
+/// as they can, in effect for whatever media the reader holds.
+pub(crate) struct Derived {
+	producer: moq_mux::catalog::Producer,
+	/// Where the source's renditions are referenced from, when they are passed through.
+	source: Option<Relative>,
+	anchor: Anchor,
+	/// The last publish's stamp, in the catalog track's scale. Every later one passes it.
+	last: Option<moq_net::Timestamp>,
+}
+
+impl Derived {
+	/// Register the (empty) derivative catalog on `output`.
+	pub(crate) fn new(output: &mut moq_net::broadcast::Producer, source: Option<Relative>) -> Result<Self, Error> {
+		Ok(Self {
+			producer: moq_mux::catalog::Producer::new(output, moq_mux::catalog::Config::default())?,
+			source,
+			anchor: Anchor::default(),
+			last: None,
+		})
+	}
+
+	/// Publish `snapshot` of the source with `rungs`, stamped at the source's own timestamp.
+	///
+	/// A stamp that does not pass the last publish lands one unit past it, the earliest the change can
+	/// still take effect: a source republishing an earlier time, or a ladder move republishing the
+	/// snapshot that asked for it. The catalog never rewinds and the change is never dropped.
+	pub(crate) fn publish(
+		&mut self,
+		snapshot: &mut moq_json::Timed<moq_mux::catalog::hang::Catalog>,
+		rungs: &[Published],
+	) -> Result<(), Error> {
+		self.anchor.pin(&mut snapshot.value);
+		let at = self.stamp(snapshot.at)?;
+		let mut guard = self.producer.modify(at)?;
+		populate(&mut guard, &snapshot.value, rungs, self.source.as_ref())?;
+		guard.commit()?;
+		self.last = Some(at);
+		Ok(())
+	}
+
+	/// Where a change the source stamped `at` lands on the derivative catalog.
+	fn stamp(&self, at: moq_net::Timestamp) -> Result<moq_net::Timestamp, Error> {
+		let at = match at.scale() {
+			Some(_) => at,
+			None => moq_net::Timestamp::ZERO,
+		};
+		// The scale `moq_mux::catalog::Producer` creates the catalog tracks with, so two stamps one
+		// unit apart publish as two groups.
+		let at = hang::Catalog::default_track_info().rescale(at)?;
+		match self.last {
+			Some(last) if at.value() <= last.value() => {
+				let scale = last
+					.scale()
+					.ok_or(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
+				let next = last
+					.value()
+					.checked_add(1)
+					.ok_or(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
+				Ok(moq_net::Timestamp::new(next, scale)?)
+			}
+			_ => Ok(at),
+		}
+	}
+
+	/// End the derivative catalog cleanly, once the source ends.
+	pub(crate) fn finish(&mut self) -> Result<(), Error> {
+		Ok(self.producer.finish()?)
+	}
+}
+
+/// The source `sync.clock` the derivative first published under, which a later snapshot cannot move.
+///
+/// Once published, the derivative's catalog refuses a different mapping, and its rungs have already
+/// stamped the source's timestamps under the old one. A source that changes its clock mid-stream
+/// keeps the derivative on the first one: [`pin`](Self::pin) overwrites the snapshot's, so
+/// `populate` never asks the catalog producer to change it.
+#[derive(Default)]
+struct Anchor {
+	/// `Some` once a snapshot was seen; the inner `None` is a source with no clock.
+	clock: Option<Option<hang::catalog::Clock>>,
+	/// The last changed clock warned about, so a repeating snapshot warns once.
+	warned: Option<Option<hang::catalog::Clock>>,
+}
+
+impl Anchor {
+	/// Pin `snapshot` to the clock the first one carried, which the first call records.
+	fn pin(&mut self, snapshot: &mut moq_mux::catalog::hang::Catalog) {
+		let anchored = *self.clock.get_or_insert(snapshot.sync.clock);
+		// The same mapping in other units is no change, which the catalog producer accepts too.
+		// Compared exactly by cross-multiplying, since flooring both to microseconds would pass a
+		// sub-microsecond change on to a producer that refuses it.
+		let same = match (snapshot.sync.clock, anchored) {
+			(None, None) => true,
+			(Some(a), Some(b)) => match (a.wall().scale(), b.wall().scale()) {
+				(Some(a_scale), Some(b_scale)) => {
+					a.wall().value() as u128 * b_scale.as_u64() as u128
+						== b.wall().value() as u128 * a_scale.as_u64() as u128
+				}
+				_ => a == b,
+			},
+			_ => false,
+		};
+		if !same {
+			if self.warned != Some(snapshot.sync.clock) {
+				tracing::warn!(
+					?anchored,
+					changed = ?snapshot.sync.clock,
+					"source sync.clock changed; the derivative keeps the one it published under"
+				);
+				self.warned = Some(snapshot.sync.clock);
+			}
+			snapshot.sync.clock = anchored;
+		}
 	}
 }
 
@@ -338,20 +499,17 @@ pub(crate) fn inherit_stalled(rungs: &mut [Published], source: &VideoConfig) {
 /// every source rendition referenced through it (so players fetch those tracks
 /// from the source broadcast directly). Called again on each source catalog
 /// update, with whatever the ladder resolved to for that snapshot.
-pub(crate) fn populate(
+fn populate(
 	out: &mut moq_mux::catalog::hang::Catalog,
 	source: &moq_mux::catalog::hang::Catalog,
 	rungs: &[Published],
-	source_rel: Option<&RelativeOwned>,
+	source_rel: Option<&Relative>,
 ) -> Result<(), Error> {
 	out.video = Video::default();
 	out.audio = hang::catalog::Audio::default();
-	// A derivative does not synthesize its own archive: keep the child's, including a
-	// live-only timeline, so replay/store discovery survives composition. The clock goes with
-	// it: the derivative republishes the child's timeline, so its timestamps only mean
-	// something under the child's wall mapping.
-	out.archive = source.archive.clone();
-	out.clock = source.clock;
+	// The derivative republishes the child's timeline, so its timestamps only mean something under
+	// the child's wall mapping, or none when the child has none. See [`Anchor`] for a change.
+	out.sync.clock = source.sync.clock;
 
 	// Display metadata applies to the rungs too (same picture, smaller).
 	out.video.display = source.video.display.clone();
@@ -360,6 +518,13 @@ pub(crate) fn populate(
 
 	for published in rungs {
 		out.video.insert(&published.rung.name, published.entry.clone())?;
+	}
+
+	// Every rung mirrors the source's groups one for one, so it promises the source's join
+	// interval, and nothing else measures one for tracks written group by group. An HLS export
+	// numbers segments on it, so the rungs share the source's segment numbers. Fixed once set.
+	if out.sync.interval.is_none() {
+		out.sync.interval = source.sync.interval;
 	}
 
 	let Some(rel) = source_rel else {
@@ -402,7 +567,7 @@ mod tests {
 
 	fn source(width: u32, height: u32, bitrate: Option<u64>) -> VideoConfig {
 		let mut config = VideoConfig::new(H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x64,
 			constraints: 0,
 			level: 40,
@@ -415,46 +580,73 @@ mod tests {
 	}
 
 	#[test]
-	fn rungs_inherit_a_stalled_source() {
+	fn rungs_inherit_a_disabled_source() {
 		let mut source_catalog = moq_mux::catalog::hang::Catalog::default();
 		let mut src = source(1280, 720, Some(2_500_000));
-		src.stalled = Some(true);
+		src.enabled = false;
 		source_catalog.video.insert("video", src).unwrap();
 
 		let mut published = [Published {
 			rung: Resolved {
 				name: "video/360p".into(),
-				height: 360,
+				short_side: 360,
 				size: moq_video::Size::new(640, 360),
 				bitrate: moq_net::bandwidth::Rate::from_bps(600_000),
-				framerate: Some(moq_video::Rate::new(30, 1).unwrap()),
+				framerate: Some(moq_video::FrameRate::new(30, 1).unwrap()),
 			},
 			entry: source(640, 360, Some(600_000)),
 		}];
 
-		inherit_stalled(&mut published, &source_catalog.video.renditions["video"]);
+		inherit(&mut published, &source_catalog.video.renditions["video"]);
 		let mut out = moq_mux::catalog::hang::Catalog::default();
 		populate(&mut out, &source_catalog, &published, None).unwrap();
-		assert_eq!(
-			out.video.renditions.get("video/360p").and_then(|c| c.stalled),
-			Some(true)
-		);
+		assert!(!out.video.renditions["video/360p"].enabled);
 
-		// A different local rendition may stay stalled after the selected input recovers.
+		// Following an enabled input re-enables the rungs.
 		let healthy = source(1920, 1080, Some(5_000_000));
 		source_catalog.video.insert("healthy", healthy.clone()).unwrap();
-		inherit_stalled(&mut published, &healthy);
+		inherit(&mut published, &healthy);
 		populate(&mut out, &source_catalog, &published, None).unwrap();
-		assert_eq!(out.video.renditions["video/360p"].stalled, None);
+		assert!(out.video.renditions["video/360p"].enabled);
+	}
+
+	#[test]
+	fn rungs_inherit_the_source_preference() {
+		let mut source_catalog = moq_mux::catalog::hang::Catalog::default();
+		let mut src = source(1280, 720, Some(2_500_000));
+		src.preference = 1;
+		source_catalog.video.insert("video", src).unwrap();
+
+		let mut published = [Published {
+			rung: Resolved {
+				name: "video/360p".into(),
+				short_side: 360,
+				size: moq_video::Size::new(640, 360),
+				bitrate: moq_net::bandwidth::Rate::from_bps(600_000),
+				framerate: Some(moq_video::FrameRate::new(30, 1).unwrap()),
+			},
+			entry: source(640, 360, Some(600_000)),
+		}];
+
+		inherit(&mut published, &source_catalog.video.renditions["video"]);
+		let mut out = moq_mux::catalog::hang::Catalog::default();
+		populate(&mut out, &source_catalog, &published, None).unwrap();
+		assert_eq!(out.video.renditions["video/360p"].preference, 1);
+
+		// A source catalog edit that only re-ranks the source carries over to the rungs.
+		source_catalog.video.renditions.get_mut("video").unwrap().preference = -1;
+		inherit(&mut published, &source_catalog.video.renditions["video"]);
+		populate(&mut out, &source_catalog, &published, None).unwrap();
+		assert_eq!(out.video.renditions["video/360p"].preference, -1);
 	}
 
 	#[test]
 	fn rungs_never_upscale() {
 		let rungs = crate::Config::default().ladder;
-		let resolved = resolve_rungs(&rungs, "video", &source(854, 480, Some(2_000_000))).unwrap();
+		let resolved = resolve_rungs(&rungs, "video", &source(854, 480, Some(3_000_000))).unwrap();
 		let names: Vec<_> = resolved.iter().map(|r| r.name.as_str()).collect();
 		// A 480p source keeps only the strictly-lower rungs: the 480p rung is
-		// admitted only because its bitrate (1.2M) undercuts the source (2M).
+		// admitted only because its bitrate (2.3M) undercuts the source (3M).
 		assert_eq!(names, ["video/240p", "video/360p", "video/480p"]);
 	}
 
@@ -466,7 +658,7 @@ mod tests {
 		let resolved = resolve_rungs(&ladder, "video", &fractional).unwrap();
 		assert_eq!(
 			resolved[0].framerate,
-			Some(moq_video::Rate::new(30_000, 1_001).unwrap())
+			Some(moq_video::FrameRate::new(30_000, 1_001).unwrap())
 		);
 
 		fractional.framerate = None;
@@ -490,15 +682,18 @@ mod tests {
 			(source(1920, 1080, Some(6_000_000)), vec![240, 360, 480, 720]),
 		] {
 			let resolved = resolve_rungs(&ladder, "video", &picture).unwrap();
-			assert_eq!(resolved.iter().map(|rung| rung.height).collect::<Vec<_>>(), expected);
+			assert_eq!(
+				resolved.iter().map(|rung| rung.short_side).collect::<Vec<_>>(),
+				expected
+			);
 			assert!(resolved.windows(2).all(|pair| pair[0].bitrate < pair[1].bitrate));
 		}
 	}
 
 	#[test]
-	fn same_height_needs_lower_bitrate() {
+	fn same_short_side_needs_lower_bitrate() {
 		let rungs = Ladder::new([Rung::new(480, moq_net::bandwidth::Rate::from_bps(1_200_000))]).unwrap();
-		// Unknown source bitrate: a same-height rung can't prove it's below.
+		// Unknown source bitrate: a same-short-side rung can't prove it's below.
 		assert!(
 			resolve_rungs(&rungs, "video", &source(854, 480, None))
 				.unwrap()
@@ -523,14 +718,54 @@ mod tests {
 		assert_eq!(resolved.len(), 1);
 		assert_eq!(resolved[0].size, moq_video::Size::new(640, 360));
 
-		// Vertical video: aspect preserved, width rounded to even.
+		// Vertical video keeps the same pixel count and bitrate as a rotated landscape frame.
 		let resolved = resolve_rungs(
 			&Ladder::new([Rung::new(360, moq_net::bandwidth::Rate::from_bps(600_000))]).unwrap(),
 			"video",
 			&source(1080, 1920, Some(6_000_000)),
 		)
 		.unwrap();
-		assert_eq!(resolved[0].size, moq_video::Size::new(202, 360));
+		assert_eq!(resolved[0].size, moq_video::Size::new(360, 640));
+	}
+
+	#[test]
+	fn portrait_ladders_use_the_coded_short_side_and_keep_rotation() {
+		let ladder = Ladder::new([
+			Rung::new(360, moq_net::bandwidth::Rate::from_bps(600_000)),
+			Rung::new(720, moq_net::bandwidth::Rate::from_bps(2_500_000)),
+		])
+		.unwrap();
+		for (width, height, rotation, expected) in [
+			(1080, 1920, None, [(360, 640), (720, 1280)]),
+			(1920, 1080, Some(90.0), [(640, 360), (1280, 720)]),
+		] {
+			let input = source(width, height, Some(6_000_000));
+			let resolved = resolve_rungs(&ladder, "video", &input).unwrap();
+			let sizes: Vec<_> = resolved
+				.iter()
+				.map(|rung| (rung.size.width, rung.size.height))
+				.collect();
+			assert_eq!(sizes, expected);
+			let mut catalog = moq_mux::catalog::hang::Catalog::default();
+			catalog.video.rotation = rotation;
+			let published: Vec<_> = resolved
+				.into_iter()
+				.map(|rung| Published {
+					entry: source(rung.size.width, rung.size.height, Some(rung.bitrate.as_bps())),
+					rung,
+				})
+				.collect();
+			let mut output = moq_mux::catalog::hang::Catalog::default();
+			populate(&mut output, &catalog, &published, None).unwrap();
+			assert_eq!(output.video.rotation, rotation);
+			assert_eq!(output.video.renditions.len(), 2);
+		}
+		// A narrow portrait cannot admit a rung wider than its coded short side.
+		assert!(
+			resolve_rungs(&ladder, "video", &source(320, 1080, None))
+				.unwrap()
+				.is_empty()
+		);
 	}
 
 	/// A publisher that advertises its codec before opening its camera has no dimensions yet, and
@@ -549,7 +784,7 @@ mod tests {
 			profile_space: 0,
 			profile_idc: 1,
 			profile_compatibility_flags: [0x60, 0, 0, 0],
-			tier_flag: false,
+			tier: hang::catalog::Tier::Main,
 			level_idc: 120,
 			constraint_flags: [0x90, 0, 0, 0, 0, 0],
 		});
@@ -601,7 +836,7 @@ mod tests {
 		let VideoCodec::H264(h264) = &mut before.codec else {
 			unreachable!()
 		};
-		h264.inline = false;
+		h264.in_band = false;
 		before.description = Some(bytes::Bytes::from_static(b"old avcC"));
 
 		let mut after = before.clone();
@@ -613,22 +848,30 @@ mod tests {
 	/// A rung's entry describes the rung, not the source: the codec string's level and every
 	/// dimension come from what this rung will encode, since a player picks between rungs on
 	/// exactly those fields before a single frame exists.
+	/// A transcode on openh264, so a probe is deterministic and never touches a hardware backend.
+	fn software() -> crate::Config {
+		crate::Config {
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			..Default::default()
+		}
+	}
+
 	#[tokio::test]
 	async fn rung_entry_describes_the_rung() {
 		let rung = Resolved {
 			name: "video/360p".to_string(),
-			height: 360,
+			short_side: 360,
 			size: moq_video::Size::new(640, 360),
 			bitrate: moq_net::bandwidth::Rate::from_bps(600_000),
-			framerate: Some(moq_video::Rate::new(30, 1).unwrap()),
+			framerate: Some(moq_video::FrameRate::new(30, 1).unwrap()),
 		};
 		let mut source = source(1920, 1080, Some(6_000_000));
 		source.optimize_for_latency = Some(true);
 
-		// Software (openh264) so the probe is deterministic and never touches a hardware backend.
-		let entry = rung_entry(&rung, &source, &moq_video::encode::Kind::Software)
-			.await
-			.unwrap();
+		let entry = rung_entry(&rung, &source, &software()).await.unwrap();
 
 		// Read out of the encoder that will serve this rung, so the entry describes the rung rather
 		// than the source: a player picks between rungs on exactly these fields, before a single
@@ -636,7 +879,7 @@ mod tests {
 		let hang::catalog::VideoCodec::H264(h264) = &entry.codec else {
 			panic!("expected H.264, got {}", entry.codec)
 		};
-		assert!(h264.inline, "an avc3 rung carries its parameter sets in band");
+		assert!(h264.in_band, "an avc3 rung carries its parameter sets in band");
 		assert_eq!(entry.coded_width, Some(640));
 		assert_eq!(entry.coded_height, Some(360));
 		assert_eq!(entry.bitrate, Some(600_000));
@@ -649,24 +892,20 @@ mod tests {
 	async fn an_unknown_rate_stays_unknown_after_probe() {
 		let rung = Resolved {
 			name: "video/360p".to_string(),
-			height: 360,
+			short_side: 360,
 			size: moq_video::Size::new(640, 360),
 			bitrate: moq_net::bandwidth::Rate::from_bps(600_000),
 			framerate: None,
 		};
-		let entry = rung_entry(
-			&rung,
-			&source(1920, 1080, Some(6_000_000)),
-			&moq_video::encode::Kind::Software,
-		)
-		.await
-		.unwrap();
+		let entry = rung_entry(&rung, &source(1920, 1080, Some(6_000_000)), &software())
+			.await
+			.unwrap();
 		assert_eq!(entry.framerate, None);
 	}
 
-	/// A name is handed out once and never again: a retired rung's track ends for
-	/// good, so its replacement has to be a name no subscriber can already hold a
-	/// finished copy of.
+	/// A name is handed out once and never again: a retired rung's replacement
+	/// carries different content, so it needs a name no cache already holds groups
+	/// of.
 	#[test]
 	fn names_are_never_reused() {
 		let mut names = Names::default();
@@ -677,13 +916,109 @@ mod tests {
 		assert_eq!(names.mint(120), "video/120p.2");
 	}
 
+	/// [`Ladder::yields`] names exactly the rungs a transcode resolves on a host that
+	/// decodes everything: the choice of source and every filter on it.
+	#[tokio::test]
+	async fn yields_what_a_transcode_resolves() {
+		let ladder = crate::Config::default().ladder;
+		let mut dimensionless = source(1920, 1080, None);
+		dimensionless.coded_width = None;
+		let mut remote = source(1920, 1080, None);
+		remote.broadcast = Some(Relative::new("../other.hang").unwrap());
+		let mut vp9 = source(1920, 1080, None);
+		vp9.codec = VideoCodec::Unknown("vp09.00.10.08".to_string());
+		let mut disabled = source(1920, 1080, None);
+		disabled.enabled = false;
+		let mut unrated = source(1920, 1080, None);
+		unrated.framerate = Some(f64::NAN);
+		let capped = ladder.rungs()[2].bitrate.as_bps();
+
+		/// A case's name, its renditions, and the short sides it yields.
+		type Case = (&'static str, Vec<(&'static str, VideoConfig)>, Vec<u32>);
+		let cases: Vec<Case> = vec![
+			(
+				"landscape",
+				vec![("video", source(1920, 1080, None))],
+				vec![240, 360, 480, 720],
+			),
+			(
+				"portrait",
+				vec![("video", source(1080, 1920, None))],
+				vec![240, 360, 480, 720],
+			),
+			("narrow portrait", vec![("video", source(320, 1080, None))], vec![240]),
+			(
+				"equal, unknown rate",
+				vec![("video", source(1280, 720, None))],
+				vec![240, 360, 480],
+			),
+			(
+				"equal, lower rate",
+				vec![("video", source(1280, 720, Some(9_000_000)))],
+				vec![240, 360, 480, 720],
+			),
+			// At the 480p rung's own maximum, which it must undercut.
+			(
+				"bitrate-capped",
+				vec![("video", source(1920, 1080, Some(capped)))],
+				vec![240, 360],
+			),
+			("too small", vec![("video", source(320, 180, None))], vec![]),
+			(
+				"best first",
+				vec![("low", source(640, 360, None)), ("high", source(1920, 1080, None))],
+				vec![240, 360, 480, 720],
+			),
+			("unsized waits", vec![("video", dimensionless.clone())], vec![]),
+			(
+				"unsized ranks last",
+				vec![("low", source(640, 360, None)), ("unsized", dimensionless)],
+				vec![240],
+			),
+			(
+				"remote skipped",
+				vec![("low", source(640, 360, None)), ("remote", remote)],
+				vec![240],
+			),
+			(
+				"unsupported skipped",
+				vec![("low", source(640, 360, None)), ("vp9", vp9)],
+				vec![240],
+			),
+			(
+				"enabled first",
+				vec![("low", source(640, 360, None)), ("off", disabled)],
+				vec![240],
+			),
+			("unusable rate", vec![("video", unrated)], vec![]),
+			("empty", vec![], vec![]),
+		];
+		for (case, renditions, expected) in cases {
+			let mut video = Video::default();
+			for (name, config) in renditions {
+				video.renditions.insert(name.to_string(), config);
+			}
+			let yielded = ladder.yields(&video);
+			let resolved = match choose_source(&video, &mut decodes_all()).await {
+				Ok((name, config)) => resolve_rungs(&ladder, &name, &config)
+					.map(|rungs| rungs.iter().map(|rung| (rung.short_side, rung.bitrate)).collect())
+					.unwrap_or_default(),
+				Err(_) => Vec::new(),
+			};
+			let pairs: Vec<_> = yielded.iter().map(|rung| (rung.short_side, rung.bitrate)).collect();
+			assert_eq!(pairs, resolved, "{case}");
+			let sides: Vec<_> = yielded.iter().map(|rung| rung.short_side).collect();
+			assert_eq!(sides, expected, "{case}");
+		}
+	}
+
 	#[tokio::test]
 	async fn chooses_highest_local_rendition() {
 		let mut video = Video::default();
 		video.insert("low", source(640, 360, None)).unwrap();
 		video.insert("high", source(1920, 1080, None)).unwrap();
 		let mut remote = source(3840, 2160, None);
-		remote.broadcast = Some(RelativeOwned::from("./other".to_string()));
+		remote.broadcast = Some(Relative::new("./other").unwrap());
 		video.insert("remote", remote).unwrap();
 
 		let (name, config) = choose_source(&video, &mut decodes_all()).await.unwrap();
@@ -708,7 +1043,7 @@ mod tests {
 	async fn skips_unsupported_av1_source() {
 		let mut video = Video::default();
 		let mut av1 = VideoConfig::new(hang::catalog::AV1 {
-			bitdepth: 10,
+			bit_depth: 10,
 			..hang::catalog::AV1::default()
 		});
 		av1.coded_width = Some(3840);
@@ -753,7 +1088,7 @@ mod tests {
 		video.insert("large", hevc(1920, 1080)).unwrap();
 
 		let mut config = moq_video::decode::Config::new();
-		config.kind = moq_video::decode::Kind::Named("missing".to_string());
+		config.backend = moq_video::decode::Backend::Named("missing".to_string());
 		match choose_source(&video, &mut Decoders::new(config)).await {
 			Err(Error::Video(moq_video::Error::UnknownDecoder { name, codec, .. })) => {
 				assert_eq!(name, "missing");
@@ -774,7 +1109,7 @@ mod tests {
 
 		// Cached as refused without opening, the shape of a probe that failed once.
 		let mut decoders = Decoders::assume(&[]);
-		decoders.config.kind = moq_video::decode::Kind::Software;
+		decoders.config.backend = moq_video::decode::Backend::Software;
 		let (name, _) = choose_source(&video, &mut decoders).await.unwrap();
 		assert_eq!(name, "avc");
 		assert!(decoders.probe(Codec::H264, &source(640, 360, None)).await);
@@ -823,12 +1158,53 @@ mod tests {
 		assert_eq!(name, "tall");
 	}
 
+	/// A disabled rendition sends no frames, so an enabled one wins even when it ranks lower,
+	/// and a disabled one is chosen only when nothing enabled is on offer.
+	#[tokio::test]
+	async fn chooses_an_enabled_source_first() {
+		let mut video = Video::default();
+		let mut high = source(1920, 1080, None);
+		high.enabled = false;
+		video.insert("high", high).unwrap();
+		video.insert("low", source(640, 360, None)).unwrap();
+
+		let (name, _) = choose_source(&video, &mut decodes_all()).await.unwrap();
+		assert_eq!(name, "low");
+
+		video.renditions.get_mut("low").unwrap().enabled = false;
+		let (name, config) = choose_source(&video, &mut decodes_all()).await.unwrap();
+		assert_eq!(name, "high");
+		assert!(!config.enabled);
+	}
+
+	/// A source that is disabled gives way to an enabled rendition, but stays put when every
+	/// rendition is disabled, so its rungs inherit `enabled: false` instead of switching.
+	#[tokio::test]
+	async fn follow_leaves_a_disabled_source_only_for_an_enabled_one() {
+		let mut video = Video::default();
+		let mut low = source(640, 360, None);
+		low.enabled = false;
+		video.insert("low", low).unwrap();
+		let mut high = source(1920, 1080, None);
+		high.enabled = false;
+		video.insert("high", high).unwrap();
+		let mut decoders = decodes_all();
+
+		let (name, config) = follow_source(&video, "low", &mut decoders).await.unwrap();
+		assert_eq!(name, "low");
+		assert!(!config.enabled);
+
+		video.renditions.get_mut("high").unwrap().enabled = true;
+		let (name, _) = follow_source(&video, "low", &mut decoders).await.unwrap();
+		assert_eq!(name, "high");
+	}
+
 	/// Probing opens a real decoder, so each codec is opened once per transcoder
 	/// rather than once per catalog edit.
 	#[tokio::test]
 	async fn each_codec_is_probed_once() {
 		let mut config = moq_video::decode::Config::new();
-		config.kind = moq_video::decode::Kind::Named("missing".to_string());
+		config.backend = moq_video::decode::Backend::Named("missing".to_string());
 		let mut decoders = Decoders::new(config);
 
 		// Every catalog edit reshapes the rendition; the H.265 verdict stands.
@@ -838,23 +1214,200 @@ mod tests {
 		assert_eq!(decoders.probed, [(Codec::H265, false)]);
 	}
 
+	/// The ladder transcodes video alone: audio is referenced in the source, with every field kept,
+	/// so a player decodes exactly what the source published.
 	#[test]
-	fn populate_preserves_the_child_archive() {
+	fn populate_passes_audio_through_untouched() {
+		let mut child = moq_mux::catalog::hang::Catalog::<()>::default();
+		let mut audio = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
+		audio.description = Some(
+			moq_mux::codec::opus::Config::new(48_000, 2)
+				.with_pre_skip(312)
+				.encode()
+				.unwrap(),
+		);
+		audio.bitrate = Some(128_000);
+		audio.track = Some("1.m4s".to_string());
+		audio.jitter = Some(std::time::Duration::from_millis(20));
+		child.audio.insert("audio", audio.clone()).unwrap();
+
+		let rel = Relative::new(".").unwrap();
+		let mut out = moq_mux::catalog::hang::Catalog::<()>::default();
+		populate(&mut out, &child, &[], Some(&rel)).unwrap();
+
+		let mut expected = audio;
+		expected.broadcast = Some(rel);
+		assert_eq!(out.audio.renditions.get("audio"), Some(&expected));
+		assert_eq!(out.audio.renditions.len(), 1);
+	}
+
+	#[test]
+	fn populate_preserves_the_child_clock() {
 		let mut child = moq_mux::catalog::hang::Catalog::<()>::default();
 		child
 			.video
 			.insert("video", source(1920, 1080, Some(6_000_000)))
 			.unwrap();
-		let mut archive = hang::catalog::Archive::new("timeline.z");
-		archive.replay = Some(RelativeOwned::from("./recordings/clip".to_string()));
-		archive.version = Some(hang::catalog::Archive::VERSION);
-		child.archive = Some(archive.clone());
 		let clock = hang::catalog::Clock::new(moq_net::Timestamp::from_micros(1_751_846_400_000_000).unwrap()).unwrap();
-		child.clock = Some(clock);
+		child.sync.clock = Some(clock);
 
 		let mut out = moq_mux::catalog::hang::Catalog::<()>::default();
 		populate(&mut out, &child, &[], None).unwrap();
-		assert_eq!(out.archive, Some(archive), "a derivative keeps the child's archive");
-		assert_eq!(out.clock, Some(clock), "a derivative keeps the child's clock");
+		assert_eq!(out.sync.clock, Some(clock), "a derivative keeps the child's clock");
+	}
+
+	#[test]
+	fn populate_mirrors_a_clockless_child() {
+		let child = moq_mux::catalog::hang::Catalog::<()>::default();
+		let mut out = moq_mux::catalog::hang::Catalog::<()>::default();
+		out.sync.clock = Some(hang::catalog::Clock::new(moq_net::Timestamp::from_micros(1).unwrap()).unwrap());
+		populate(&mut out, &child, &[], None).unwrap();
+		assert_eq!(out.sync.clock, None, "no clock is invented for a child without one");
+	}
+
+	/// A change keeps the source's stamp while it passes the last publish, compared in the catalog
+	/// track's milliseconds; one that doesn't lands a unit past it, as does a scale-less key.
+	#[test]
+	fn derived_stamps_follow_the_source_without_rewinding() {
+		let mut output = moq_net::broadcast::Info::new().produce();
+		let mut derived = Derived::new(&mut output, None).unwrap();
+		let mut publish = |at| {
+			let mut snapshot = moq_json::Timed::new(moq_mux::catalog::hang::Catalog::<()>::default(), at);
+			derived.publish(&mut snapshot, &[]).unwrap();
+			derived.last.unwrap()
+		};
+		let ms = |ms| moq_net::Timestamp::from_millis(ms).unwrap();
+
+		assert_eq!(publish(ms(5)), ms(5));
+		assert_eq!(publish(ms(5)), ms(6), "a republished stamp moves past the last");
+		assert_eq!(publish(ms(3)), ms(7), "an earlier stamp moves past the last");
+		let within = moq_net::Timestamp::from_micros(7_500).unwrap();
+		assert_eq!(
+			publish(within),
+			ms(8),
+			"a stamp inside the last millisecond moves past it"
+		);
+		assert_eq!(publish(ms(20)), ms(20));
+		assert_eq!(publish(moq_net::Timestamp::unscaled(30)), ms(21), "a key is no time");
+		assert_eq!(publish(ms(30)), ms(30));
+	}
+
+	/// The first snapshot's clock, or lack of one, is the one every later snapshot carries.
+	#[test]
+	fn anchor_holds_the_first_clock() {
+		let clock = |micros| Some(hang::catalog::Clock::new(moq_net::Timestamp::from_micros(micros).unwrap()).unwrap());
+		let pinned = |anchor: &mut Anchor, to| {
+			let mut snapshot = moq_mux::catalog::hang::Catalog::<()>::default();
+			snapshot.sync.clock = to;
+			anchor.pin(&mut snapshot);
+			snapshot.sync.clock
+		};
+
+		let mut anchor = Anchor::default();
+		assert_eq!(pinned(&mut anchor, clock(1)), clock(1));
+		assert_eq!(pinned(&mut anchor, clock(1)), clock(1));
+		assert_eq!(pinned(&mut anchor, clock(2)), clock(1));
+		assert_eq!(pinned(&mut anchor, None), clock(1));
+
+		// The same mapping in other units is left as the source wrote it.
+		let mut anchor = Anchor::default();
+		let millis = Some(hang::catalog::Clock::new(moq_net::Timestamp::from_millis(5).unwrap()).unwrap());
+		assert_eq!(pinned(&mut anchor, clock(5_000)), clock(5_000));
+		assert_eq!(pinned(&mut anchor, millis), millis);
+		assert_eq!(pinned(&mut anchor, clock(5_001)), clock(5_000));
+		// 5,000.5 microseconds floors to the anchor's microsecond but is a different mapping.
+		let nanos = Some(
+			hang::catalog::Clock::new(
+				moq_net::Timestamp::new(5_000_500, moq_net::Timescale::new(1_000_000_000).unwrap()).unwrap(),
+			)
+			.unwrap(),
+		);
+		assert_eq!(pinned(&mut anchor, nanos), clock(5_000));
+
+		let mut anchor = Anchor::default();
+		assert_eq!(pinned(&mut anchor, None), None);
+		assert_eq!(pinned(&mut anchor, clock(2)), None, "a clockless start stays clockless");
+	}
+
+	/// A derivative joins on the source's interval, whether it lists only its rungs or the source's
+	/// renditions too, and keeps the first one declared.
+	#[test]
+	fn populate_carries_the_source_interval() {
+		let interval = |secs| Some(std::time::Duration::from_secs(secs));
+		let mut child = moq_mux::catalog::hang::Catalog::<()>::default();
+		let rel = Relative::new(".").unwrap();
+
+		// The source declares its interval only once it has measured one.
+		let mut out = moq_mux::catalog::hang::Catalog::<()>::default();
+		populate(&mut out, &child, &[], None).unwrap();
+		assert_eq!(out.sync.interval, None, "nothing to promise yet");
+
+		child.sync.interval = interval(4);
+		populate(&mut out, &child, &[], None).unwrap();
+		assert_eq!(
+			out.sync.interval,
+			interval(4),
+			"only rungs: they cut where the source does"
+		);
+
+		let mut out = moq_mux::catalog::hang::Catalog::<()>::default();
+		populate(&mut out, &child, &[], Some(&rel)).unwrap();
+		assert_eq!(out.sync.interval, interval(4));
+
+		let mut out = moq_mux::catalog::hang::Catalog::<()>::default();
+		out.sync.interval = interval(2);
+		populate(&mut out, &child, &[], Some(&rel)).unwrap();
+		assert_eq!(out.sync.interval, interval(2), "fixed once declared");
+	}
+
+	/// A derivative runs on its source's mapping: `populate` writes the source's `sync.clock` through
+	/// `modify()`, so the derivative's clock carries that mapping and its data is stamped on it.
+	#[tokio::test(start_paused = true)]
+	async fn a_derivative_stamps_on_its_source_clock() {
+		use std::time::Duration;
+
+		// A minute in, the source's mapping is far from the one a fresh clock would advertise.
+		let ago = Duration::from_secs(60);
+		let _ = moq_net::clock::Instant::now();
+		tokio::time::advance(ago).await;
+		let clock = moq_mux::Clock::at(
+			moq_net::clock::Instant::now().saturating_sub(ago),
+			kio::clock::wall() - ago,
+		)
+		.unwrap();
+		let mut input = moq_net::broadcast::Info::default().produce();
+		let source = moq_mux::catalog::Producer::new(
+			&mut input,
+			moq_mux::catalog::Config::default().with_clock(clock.clone()),
+		)
+		.unwrap();
+
+		let mut output = moq_net::broadcast::Info::default().produce();
+		let mut derived = moq_mux::catalog::Producer::new(&mut output, moq_mux::catalog::Config::default()).unwrap();
+		let mut guard = derived.modify(None).unwrap();
+		populate(&mut guard, &source.snapshot(), &[], None).unwrap();
+		guard.commit().unwrap();
+		let adopted = derived.clock();
+		assert_eq!(adopted.wall(), clock.wall());
+
+		let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
+		let mut status = derived
+			.json_snapshot::<u32>(
+				output.create_track("status", info).unwrap(),
+				moq_mux::json::Config::default(),
+			)
+			.unwrap();
+		let mut subscriber = status.consume();
+		tokio::time::advance(Duration::from_secs(3)).await;
+		status.update(&1, adopted.now()).unwrap();
+
+		let waiter = kio::Waiter::noop();
+		let std::task::Poll::Ready(Ok(Some(mut group))) = subscriber.poll_recv_group(&waiter) else {
+			panic!("the update is published");
+		};
+		let std::task::Poll::Ready(Ok(Some(frame))) = group.poll_read_frame(&waiter) else {
+			panic!("the update is published");
+		};
+		assert_eq!(frame.timestamp.as_millis().unwrap(), adopted.now().as_millis().unwrap());
 	}
 }

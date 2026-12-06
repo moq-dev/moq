@@ -5,37 +5,62 @@ description: The reference implementation, as a set of crates on crates.io
 
 # Rust
 
-The reference implementation. Every crate is on
-[crates.io](https://crates.io/search?q=moq) with API docs on docs.rs.
+The reference implementation. Published crates are on
+[crates.io](https://crates.io/search?q=moq) with API docs on docs.rs; source
+links cover crates awaiting their first release.
+
+Start with [moq-net](/lib/rs/moq-net) and `moq-tokio` for a connection,
+then add [hang](/lib/rs/hang) for media. To run a tool without embedding it,
+see [Applications](/bin/). [Examples](/setup/examples) links runnable consumers;
+[Repository map](/setup/repository) locates internal crates and their tests.
+
+Transport cryptography defaults to [rind](https://github.com/kixel-ai/rind).
+It supports every x86\_64 CPU, aarch64 with NEON (including Raspberry Pi 4,
+CM4, and Zero 2 W without crypto extensions), and armv7. Setup reports a
+missing required CPU feature before starting transport cryptography.
+
+### Another crypto provider
+
+<!-- TODO(maintainer): write this section. Notes on what to cover:
+- Install any rustls `CryptoProvider` (ring, aws-lc-rs in FIPS mode, OpenSSL, SymCrypt) with
+  `CryptoProvider::install_default` before building a moq-tokio, moq-uring, kuic, or qmux config.
+- MoQ installs rind as the default the first time it reads one, so a later install fails.
+- QUIC needs TLS13_AES_128_GCM_SHA256 with QUIC support, and QUIC servers also need
+  TLS13_AES_256_GCM_SHA384. Without them a client still dials tls:// and wss://.
+- Fingerprints and mDNS secrets need a TLS 1.3 SHA-256 suite.
+- What still runs on rind: the QUIC Retry tag (RFC 9001's public key), constant-time compares,
+  self-signed certificate generation, the DIT guard.
+- moq-net, hang, and moq-mux use no crypto at all; moq-auth and the binaries stay on rind.
+- A dial must use its endpoint's provider handle (`Endpoint::provider()`).
+-->
 
 ## Crates
 
 | Crate | Does |
 | --- | --- |
 | [moq-net](/lib/rs/moq-net) | The pub/sub layer: sessions, origins, broadcasts, tracks, groups, frames. Transport-agnostic. |
-| [moq-pattern](https://docs.rs/moq-pattern) | Exact path patterns: grammar, matching, and set algebra. Re-exported by moq-net and moq-auth. |
-| [moq-tokio](https://docs.rs/moq-tokio) | Stands up QUIC with noq, TLS, WebSocket fallback, and iroh, from config or CLI flags. |
-| [moq-sock](https://docs.rs/moq-sock) | Dual-stack socket binding, `SO_REUSEPORT` groups steered by QUIC connection ID, and CPU pinning for thread-per-core listeners. |
-| [moq-uring](https://docs.rs/moq-uring) | Experimental Linux io\_uring worker: one pinned thread per ring serving moq-lite over its own QUIC stack. |
+| [moq-tokio](https://docs.rs/moq-tokio) | Connects and listens over QUIC, WebTransport, WebSocket, TCP, or Unix sockets (Unix only), from config or CLI flags. |
+| [qmux](https://docs.rs/qmux) | QUIC streams, datagrams, and flow control over TCP, TLS, WebSocket, and Unix sockets (Unix only), on kuic's state machine. |
+| [kuic-sock](https://github.com/moq-dev/moq/tree/main/rs/kuic-sock) | Socket binding and CPU pinning for thread-per-core listeners. |
+| [moq-uring](https://docs.rs/moq-uring) | Experimental Linux io\_uring server for moq-lite. |
 | [hang](/lib/rs/hang) | The media layer: catalog, containers, ordered frame delivery. |
 | [moq-mux](/lib/rs/moq-mux) | Import and export fMP4/CMAF, MPEG-TS, Matroska, FLV, and Annex-B. |
-| [moq-archive](https://docs.rs/moq-archive) | Versioned hang recordings on any `object_store` backend: track layout, `.info` JSON, and segment objects. |
+| [moq-archive](https://docs.rs/moq-archive) | [Record and serve broadcasts](/concept/archives) on any `object_store` backend. |
 | [moq-video](/lib/rs/moq-video) | Native capture, hardware encode/decode (Apple, Windows, NVIDIA, VAAPI, V4L2, Android), and GPU rendering. |
-| [moq-v4l](https://docs.rs/moq-v4l) | Safe Video4Linux 2 bindings with the kernel headers checked in, so a build needs no libclang. |
+| [kodecs-v4l](https://docs.rs/kodecs-v4l) | Safe Video4Linux 2 bindings, from [moq-dev/kodecs](https://github.com/moq-dev/kodecs). |
+| [kodecs-vaapi](https://docs.rs/kodecs-vaapi) | VA-API H.264 and H.265 hardware encode and decode, loading libva at runtime, from [moq-dev/kodecs](https://github.com/moq-dev/kodecs). |
 | [moq-audio](/lib/rs/moq-audio) | Microphone and speaker, Opus/PCM/AAC codecs, echo cancellation. |
 | [moq-transcode](https://docs.rs/moq-transcode) | Just-in-time rendition ladders, GPU-resident on NVIDIA. |
-| [moq-auth](/lib/rs/moq-auth) | The authorization contract: requests, grants, leases, the HTTP client, the reference server, JWT keys, signing, and verification, plus listing live sessions and pushing a re-check. |
-| [moq-room](/lib/rs/moq-room) | Headless rooms: announce-derived roster, token claims, and a chat track. |
+| [moq-auth](/lib/rs/moq-auth) | Relay authorization: JWT signing and verification, and the auth server contract. |
 | [moq-json](/lib/rs/moq-json) | JSON over tracks: snapshots with merge-patch deltas, or append logs. |
-| [moq-binary](/lib/rs/moq-binary) | Opaque payloads over tracks: snapshots or append logs. |
-| [moq-e2ee](https://docs.rs/moq-e2ee) | End-to-end encryption of groups, datagrams, and track names, scoped to a publisher epoch. |
-| [moq-flate](https://docs.rs/moq-flate) | Group-scoped DEFLATE for any track. |
-| [moq-loc](https://docs.rs/moq-loc), [moq-msf](https://docs.rs/moq-msf) | The IETF LOC container and MSF catalog. |
+| [moq-e2ee](https://docs.rs/moq-e2ee) | Experimental end-to-end encryption of groups, datagrams, and track names, bound to each broadcast and publisher instance, so relays forward content they cannot read; implements the [e2ee draft](/draft/moq-e2ee). |
+| [moq-msf](https://docs.rs/moq-msf) | The IETF MSF catalog. The LOC container is `moq_mux::container::loc`. |
 | [moq-stats](https://docs.rs/moq-stats) | Publish and consume relay traffic counters as tracks. |
-| [moq-hls](https://docs.rs/moq-hls), [moq-rtmp](https://docs.rs/moq-rtmp), [moq-srt](https://docs.rs/moq-srt), [moq-rtc](https://docs.rs/moq-rtc) | The [gateways](/bin/), as libraries you can embed with your own auth. |
+| [kio](/lib/rs/kio) | The async primitives everything polls through, and one clock for time and timers on tokio and a deterministic test simulator. |
+| [moq-hls](https://docs.rs/moq-hls), [moq-rtmp](https://docs.rs/moq-rtmp), [moq-srt](https://docs.rs/moq-srt), [moq-rtsp](https://github.com/moq-dev/moq/tree/main/rs/moq-rtsp), [moq-webrtc](https://github.com/moq-dev/moq/tree/main/rs/moq-webrtc) | The [gateways](/bin/), as libraries you can embed with your own auth. |
 | [moq-ffi](https://docs.rs/moq-ffi), [libmoq](/lib/c/) | The UniFFI core behind the language bindings, and the C ABI. |
 | [moq-relay](/bin/relay/), [moq-cli](/bin/cli) | The binaries, also usable as crates. |
-| [web-transport](https://github.com/moq-dev/web-transport) | The QUIC/WebTransport/qmux transports, in a sibling repository. |
+| [web-transport](https://github.com/moq-dev/web-transport) | The WebTransport traits and the browser transport, in a sibling repository. |
 
 ## Quick start
 
@@ -48,15 +73,18 @@ let origin = moq_tokio::origin::spawn();
 
 let client = moq_tokio::connect::Config::default().init(Default::default())?;
 let url = url::Url::parse("https://cdn.moq.dev/anon")?;
-// Reconnects on its own; `closed()` resolves when it gives up.
-let session = client.with_origin(origin.clone()).connect(url);
+// Resolves once the first session is established, or with its error. Reconnects on its own
+// after that; `closed()` resolves when it gives up.
+let session = client.with_publisher(&origin).with_subscriber(origin.clone()).connect(url).await?;
 
 // Subscribe: wait for a route, resolve the broadcast at its path, read the catalog.
 let consumer = origin.consume();
 let mut announced = consumer.announced();
-while let Some(update) = announced.next().await {
-    if !update.kind.is_active() { continue }
-    let broadcast = consumer.request_broadcast(&update.prefix).await?;
+while let Some(event) = announced.next().await {
+    // Skip retractions. A path stays present across publisher restarts: hold
+    // `consumer.follow(path, None)` to be handed each new run.
+    let moq_net::announce::Event::Present(update) = event else { continue };
+    let broadcast = consumer.request(&update.prefix, Some(update.route.identity().clone())).await?;
     let catalog = broadcast
         .track(hang::Catalog::DEFAULT_NAME)?
         .subscribe(hang::Catalog::default_subscription())
@@ -66,70 +94,40 @@ while let Some(update) = announced.next().await {
 ```
 
 ```rust
-// Publish: create and announce a broadcast on the origin, then fill it.
-let mut broadcast = origin.publish("my-stream.hang", Default::default())?;
-// moq-mux (from a container) or moq-video / moq-audio (from a device) fill it.
-// The route retracts on `unannounce()` or when the broadcast ends. To serve a whole
-// subtree on demand instead, `origin.dynamic("room", Default::default())?` yields
-// each requested path for the application to accept or reject.
+// Publish: create a route on the origin; it owns the broadcast to fill.
+let route = origin.route("my-stream.hang", RouteOptions::default())?;
+// moq-mux (from a container) or moq-video / moq-audio (from a device) fill
+// `route.broadcast()`. Keep the route: dropping it, or closing its broadcast,
+// retracts it, and `withdraw()`/`announce()` hide and show the same stream. To
+// serve a whole subtree on demand instead, `origin.claim("room", ..)?` returns
+// a `Claim` that yields each requested path: answer with `request.route(..)`, `serve` a held
+// broadcast, or `reject`.
 ```
 
-Before exiting, `session.close().await` delivers what was already queued, such as
-the tracks you just finished, within one second. Then `Client::close` (on a clone of
-the client) sends the QUIC close before the runtime stops.
-
-The examples run the session and the origin work concurrently (`tokio::select!` or
-`spawn`), since the announcement loop is live. Runnable examples:
+The connection and origin helpers spawn their drivers. Watch
+`session.closed()` alongside the announcement loop to handle a connection
+that gives up. Before exiting, `session.close().await` delivers what was
+already queued, then `Client::close` sends the QUIC close. Runnable examples:
 [`rs/hang/examples/video.rs`](https://github.com/moq-dev/moq/blob/main/rs/hang/examples/video.rs)
 (publish) and
 [`subscribe.rs`](https://github.com/moq-dev/moq/blob/main/rs/hang/examples/subscribe.rs).
-URLs may be `https://` (WebTransport, with raw QUIC preferred for native),
-`moql://`/`moqt://` (raw QUIC), or `iroh://`. A `?jwt=` query carries the
-token. `http://` is for a relay on localhost only: it fetches the certificate
-fingerprint unauthenticated before upgrading, so never send a token over it. Connections race
-QUIC against WebSocket and remember which won.
 
-The `Default::default()` above is the QUIC transport section, and the same value
-serves a dial and a listener:
-
-```rust
-let mut quic = moq_tokio::quic::Config::default();
-quic.congestion_control = Some(moq_tokio::quic::CongestionControl::Delay);
-quic.receive_window = Some(64 << 20);       // whole connection, in bytes
-quic.stream_receive_window = Some(8 << 20); // per stream
-quic.send_window = Some(32 << 20);          // unacknowledged data we may hold
-
-let client = moq_tokio::connect::Config::default().init(quic)?;
-```
-
-Unset flow-control windows keep the transport defaults, except `receive_window`,
-which defaults to 64 MiB because the transport's is unlimited. `init` errors on a
-knob the transport cannot honor rather than dropping it: iroh cannot disable
-GSO. `quic::Resolved::default()` is what an
-untouched config resolves to, so read the defaults from there. The
-[relay reference](/bin/relay/config#quic) documents each field.
-
-## Connection monitoring
-
-`Connection::monitor()` returns a cloneable `moq_tokio::connection::Monitor`
-that observes the live session across reconnects without keeping the connection
-loop alive. Its `stats()` and `snapshot()` return `None` between connections;
-`connection::Snapshot` pairs transport statistics with the negotiated protocol.
-Use `presence()` for cumulative connects and disconnects, or
-`presence_changed().await` to wait for those counters to change.
-
-## WebAssembly
-
-`moq-net` compiles to `wasm32-unknown-unknown` and rides the browser's own
-`WebTransport` through the `web-transport` crate, so Rust logic can be shared
-between native and web. Skip `moq-tokio` there, build the transport with
-`web_transport::ClientBuilder`, and drive the returned session future with
-`wasm_bindgen_futures::spawn_local` (nothing is `Send` on wasm). If you just
-want MoQ in a page, the [TypeScript libraries](/lib/js/) are the easier path.
+URLs may be `https://` (QUIC or WebTransport, with a WebSocket fallback),
+`moql://`/`moqt://` (raw QUIC), `ws://`/`wss://` (WebSocket), or
+`tcp://`/`tls://`/`unix://` (qmux). Put credentials in
+`Client::with_credentials` (or `connect::Target::tokens`) rather than the URL: the first rides SETUP (and
+`?jwt=` while an offered version needs it), each other widens the grant in band,
+and `Connection::tokens().set(...)` replaces them before they expire, with
+`answered().await` reporting the relay's verdict. A `?jwt=`
+already in the URL stays the connection credential, which reaches an older
+relay. `http://` is for a relay on localhost only: it fetches the certificate
+fingerprint unauthenticated, so never send a token over it. QUIC tuning shares
+the relay's settings; see the [relay reference](/bin/relay/config#quic).
 
 ## Conventions
 
 The API is producer/consumer pairs at every level (origin, broadcast, track,
 group). Producers write and consumers read; cloning a consumer shares the
-subscription, and the last clone dropping closes it. Everything is
-`async`, executor-agnostic, and errors are typed enums with `thiserror`.
+subscription, and the last clone dropping closes it. The core exposes
+executor-agnostic `poll_*` methods with optional async helpers; `moq-tokio`
+handles native runtime integration. Errors are typed enums with `thiserror`.

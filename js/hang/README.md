@@ -7,13 +7,13 @@
 [![npm version](https://img.shields.io/npm/v/@moq/hang)](https://www.npmjs.com/package/@moq/hang)
 [![TypeScript](https://img.shields.io/badge/TypeScript-ready-blue.svg)](https://www.typescriptlang.org/)
 
-Core media library for [Media over QUIC](https://moq.dev/) (MoQ). Provides shared primitives used by [`@moq/watch`](../watch) and [`@moq/publish`](../publish), built on top of [`@moq/net`](../lite).
+Core media library for [Media over QUIC](https://moq.dev/) (MoQ). Provides shared primitives used by [`@moq/watch`](../watch) and [`@moq/publish`](../publish), built on top of [`@moq/net`](../net).
 
 ## Features
 
-- **Catalog** — JSON track describing other tracks and their codec properties (audio, video, chat, location, etc.)
-- **Container** — Media framing in two formats: CMAF (fMP4) and Legacy (varint-timestamp + raw codec bitstream)
-- **Utilities** — Hex encoding, Opus audio polyfill (libav), latency computation, browser detection workarounds
+- **Catalog** - JSON track describing other tracks and their codec properties (audio, video, chat, location, etc.)
+- **Container** - Media framing: CMAF (fMP4), Legacy (varint-timestamp + raw codec bitstream), and LOC
+- **Codec helpers** - `Catalog.Aac`, `Catalog.Opus`, and `Catalog.Hex` for the codec fields a catalog carries, plus latency computation. No WebCodecs polyfill or browser detection: `@moq/watch` and `@moq/publish` load the libav fallback ([`@moq/libav`](../libav)) themselves
 
 Browser support detection is provided by [`<moq-watch-support>`](../watch) and [`<moq-publish-support>`](../publish).
 
@@ -32,15 +32,16 @@ bun add @moq/hang
 ```typescript
 import * as Hang from "@moq/hang";
 
-// Catalog — describes tracks and their codec properties
+// Catalog - describes tracks and their codec properties
 import * as Catalog from "@moq/hang/catalog";
 
-// Container — media framing (CMAF and Legacy formats)
+// Container - Legacy and LOC framing
 import * as Container from "@moq/hang/container";
 
-// CMAF (fMP4) and Legacy (varint-timestamp + raw bitstream) are both available:
-// Container.Cmaf — createVideoInitSegment, createAudioInitSegment, encodeDataSegment, decodeDataSegment, etc.
-// Container.Legacy — Producer / Consumer classes
+// CMAF decoding is a separate synchronous module, loaded only when needed.
+import * as Cmaf from "@moq/hang/cmaf";
+// Cmaf.decodeInitSegment, Cmaf.decodeDataSegment, Cmaf.Format
+// Container.Legacy.Producer writes frames; Container.Consumer reads a Format.
 ```
 
 For watching and publishing, use the dedicated packages:
@@ -52,10 +53,10 @@ import * as Publish from "@moq/publish";
 
 ## Related Packages
 
-- **[@moq/watch](../watch)** — Subscribe to and render MoQ broadcasts
-- **[@moq/publish](../publish)** — Publish media to MoQ broadcasts
-- **[@moq/net](../lite)** — Core pub/sub transport protocol
-- **[@moq/signals](../signals)** — Reactive signals library
+- **[@moq/watch](../watch)** - Subscribe to and render MoQ broadcasts
+- **[@moq/publish](../publish)** - Publish media to MoQ broadcasts
+- **[@moq/net](../net)** - Core pub/sub transport protocol
+- **[@moq/signals](../signals)** - Reactive signals library
 
 ## License
 

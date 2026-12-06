@@ -1,29 +1,57 @@
 [package]
 name = "moq-archive"
-description = "Versioned hang recording objects on any object_store::ObjectStore"
+description = "MoQ broadcast archives on any object_store::ObjectStore"
 authors = ["Luke Curley <kixelated@gmail.com>"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.0.25"
+version = "0.0.26"
 edition = "2024"
 rust-version.workspace = true
 
 keywords = ["quic", "moq", "archive", "recording", "object-store"]
 categories = ["multimedia", "filesystem"]
 
+[features]
+# Exposes the `fuzz/` harness's target body and seeds through the `fuzz` module.
+fuzz = []
+
 [dependencies]
 bytes = { workspace = true }
 futures = { workspace = true }
-moq-net = { workspace = true }
+kio = { workspace = true, features = ["runtime"] }
+moq-net = { workspace = true, features = ["async"] }
 object_store = { workspace = true }
 percent-encoding = { workspace = true }
+quick_cache = "0.7"
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
-async-trait = "0.1"
-object_store = { workspace = true, features = ["fs"] }
+async-trait = { workspace = true }
+axum = { workspace = true }
+criterion = { package = "bench-harness", path = "../bench-harness" }
+kio = { path = "../kio", features = ["manual"] }
+moq-crypto = { workspace = true, features = ["provider"] }
+object_store = { workspace = true, features = ["fs", "aws-base", "reqwest"] }
+s3s = "0.17"
+s3s-fs = "0.17"
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "test-util", "time"] }
+workspace-hack = { path = "../workspace-hack" }
+
+# Writes the generated fuzzer corpus to disk. Needs the `fuzz` feature, so a default
+# build skips it.
+[[example]]
+name = "fuzz-seeds"
+path = "examples/fuzz-seeds.rs"
+required-features = ["fuzz"]
+
+[[bench]]
+name = "producer"
+harness = false
+
+[lints]
+workspace = true

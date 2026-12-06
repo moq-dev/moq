@@ -1,5 +1,6 @@
 /**
- * The publisher page for the microphone trace: the demo's `<moq-publish>` capturing audio only.
+ * The publisher page for the microphone trace: the demo's `<moq-publish>` publishing audio only
+ * (`visible="never"` still opens the camera, but nothing encodes it).
  *
  * Whatever device Chromium offers is captured through the element's real path (getUserMedia, the
  * capture worklet, WebCodecs Opus), so the trace carries a browser publisher's own cadence. Under
@@ -22,6 +23,6 @@ const publish = document.createElement("moq-publish");
 publish.setAttribute("url", required("url"));
 publish.setAttribute("name", required("broadcast"));
 publish.setAttribute("source", "camera");
-publish.setAttribute("invisible", "");
+publish.setAttribute("visible", "never");
 publish.setAttribute("preview", "none");
 document.body.appendChild(publish);

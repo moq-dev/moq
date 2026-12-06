@@ -5,21 +5,21 @@ extension MoqError {
     /// rather than actual failures. Useful for swallowing the expected error
     /// an `AsyncSequence` produces when its consuming task is cancelled.
     public var isShutdown: Bool {
-        switch self {
-        case .Cancelled, .Closed: return true
-        default: return false
-        }
+        moqErrorIsShutdown(err: self)
     }
 
-    /// True for HTTP 401/403 and a protocol Unauthorized session close. Unlike a
-    /// transport failure, retrying without new credentials won't help, so callers
+    /// True for HTTP 401/403, an expired or malformed token, a protocol Unauthorized or Expired session close,
+    /// and a track revocation. Unlike a transport failure, retrying without new credentials won't help, so callers
     /// should surface these rather than reconnect.
     public var isAuth: Bool {
-        switch self {
-        case .Unauthorized, .Forbidden: return true
-        case .Protocol(let details) where details.kind == .unauthorized: return true
-        default: return false
-        }
+        moqErrorIsAuth(err: self)
+    }
+
+    /// What to do after a request failed with this error: ask the same source again, find
+    /// another route, or give up. A session close answers `.same` whatever its code, so
+    /// check `isAuth` before reconnecting.
+    public var retry: Retry {
+        moqErrorRetry(err: self)
     }
 
     /// The structured protocol failure, or nil if this is not one.

@@ -1,19 +1,93 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import * as Path from "./path.ts";
 
 /** Brand a literal as a relative reference; the tests feed raw strings on purpose. */
 const asRel = (s: string) => s as Path.Relative;
 
-test("Path constructor trims leading and trailing slashes", () => {
-	expect(Path.from("/foo/bar/")).toBe("foo/bar" as Path.Valid);
-	expect(Path.from("///foo/bar///")).toBe("foo/bar" as Path.Valid);
+test("from refuses empty segments", () => {
+	for (const raw of ["/foo", "foo/", "/foo/bar/", "foo//bar", "/", "//"]) {
+		expect(() => Path.from(raw)).toThrow("empty segment");
+		expect(() => Path.from("ok", raw)).toThrow("empty segment");
+	}
 	expect(Path.from("foo/bar")).toBe("foo/bar" as Path.Valid);
 });
 
-test("Path constructor handles empty paths", () => {
-	expect(Path.from("")).toBe("" as Path.Valid);
-	expect(Path.from("/")).toBe("" as Path.Valid);
-	expect(Path.from("///")).toBe("" as Path.Valid);
+test("from refuses a backslash that escapes neither a backslash nor a slash", () => {
+	for (const raw of ["\\", "a\\", "\\a", "a\\b", "a\\\\\\b", "a\\.b/c"]) {
+		expect(() => Path.from(raw)).toThrow("escapes neither");
+		expect(() => Path.normalizeRelative(raw)).toThrow("escapes neither");
+	}
+	// An escape takes exactly the byte after it, so runs of backslashes pair up.
+	for (const raw of ["\\\\", "a\\/b", "\\/a", "a\\\\/b", "a\\\\\\/b"]) {
+		expect(Path.from(raw)).toBe(raw as Path.Valid);
+	}
+	// A component ending in half an escape is refused even though the join would complete it.
+	expect(() => Path.from("a\\", "b")).toThrow("escapes neither");
+});
+
+test("from refuses a lone surrogate, which UTF-8 would write as U+FFFD", () => {
+	for (const raw of ["\uD800", "a\uDC00", "a/\uD800b", "\uDC00\uD800"]) {
+		expect(() => Path.from(raw)).toThrow("lone surrogate");
+		expect(() => Path.from("ok", raw)).toThrow("lone surrogate");
+		expect(() => Path.decode(raw)).toThrow("lone surrogate");
+		expect(Path.tryDecode(raw)).toBeUndefined();
+		expect(() => Path.normalizeRelative(raw)).toThrow("lone surrogate");
+	}
+	// A pair is one scalar, U+10000, and U+FFFD itself is text like any other.
+	for (const raw of ["\uD800\uDC00", "a/\uFFFD", "\uFEFFconcert"]) {
+		expect(Path.from(raw)).toBe(raw as Path.Valid);
+	}
+});
+
+test("an escaped slash is content, never a separator", () => {
+	// It neither ends nor empties a segment, wherever it sits.
+	for (const raw of ["\\/a", "\\/\\/a", "a/\\/b"]) {
+		expect(Path.from(raw)).toBe(raw as Path.Valid);
+		expect(Path.parts(Path.from(raw)).includes("")).toBe(false);
+	}
+	// TEMPORARY MIGRATION, delete at the next version cut and move these up: the previous
+	// release would trim or collapse the bare `/` an escaped one leaves at an end or doubled.
+	for (const raw of ["\\/", "a\\/", "a\\//b", "\\/\\/", "a/\\/", "\\//a"]) {
+		expect(() => Path.from(raw)).toThrow("empty segment");
+	}
+	// A bare one beside it still does.
+	for (const raw of ["a\\///b", "/\\/", "\\//", "a\\\\/", "\\\\//a"]) {
+		expect(() => Path.from(raw)).toThrow("empty segment");
+	}
+
+	const path = Path.from("room/a\\/b/.c\\/d");
+	expect(Path.parts(path)).toEqual(["room", "a\\/b", ".c\\/d"]);
+	expect(Path.parts(path).map(Path.unescape)).toEqual(["room", "a/b", ".c/d"]);
+	expect(Path.hasPrefix(Path.from("room/a\\/b"), path)).toBe(true);
+	expect(Path.hasPrefix(Path.from("room/a"), path)).toBe(false);
+	expect(Path.stripPrefix(Path.from("room/a\\/b"), path)).toBe(Path.from(".c\\/d"));
+	expect(Path.head(path, 2)).toBe(Path.from("room/a\\/b"));
+	expect(Path.head(path, 4)).toBeUndefined();
+
+	// TEMPORARY MIGRATION, delete at the next version cut and expect 32 segments to decode: the
+	// previous release counts every `/`, so an escaped one still counts against the limit.
+	const deep = Array.from({ length: Path.MAX_PARTS }, (_, i) => `${i}\\/${i}`).join("/");
+	expect(Path.parts(Path.from(deep))).toHaveLength(Path.MAX_PARTS);
+	expect(() => Path.decode(deep)).toThrow("parts");
+});
+
+test("resolve walks whole escaped segments", () => {
+	// `a\/b` is one segment, so `..` pops all of it.
+	const base = Path.from("a\\/b/c/d");
+	expect(Path.resolve(base, asRel(".."))).toBe(Path.from("a\\/b"));
+	expect(Path.tryResolve(base, asRel("../.."))).toBe(Path.empty());
+	expect(Path.tryResolve(base, asRel("../../.."))).toBeUndefined();
+	expect(Path.resolve(base, asRel("x\\/y"))).toBe(Path.from("a\\/b/c/x\\/y"));
+
+	const target = Path.from("a\\/b/e\\/f");
+	const rel = Path.relative(target, base);
+	expect(rel).toBe(asRel("../e\\/f"));
+	expect(Path.resolve(base, rel as Path.Relative)).toBe(target);
+});
+
+test("from treats the empty path as the root", () => {
+	expect(Path.from("")).toBe(Path.empty());
+	expect(Path.from()).toBe(Path.empty());
 });
 
 test("hasPrefix matches exact paths", () => {
@@ -38,12 +112,6 @@ test("hasPrefix does not match partial segment prefixes", () => {
 test("hasPrefix handles empty prefix", () => {
 	const path = Path.from("foo/bar");
 	expect(Path.hasPrefix(Path.empty(), path)).toBe(true);
-});
-
-test("hasPrefix ignores trailing slashes in prefix", () => {
-	const path = Path.from("foo/bar");
-	expect(Path.hasPrefix(Path.from("foo/"), path)).toBe(true);
-	expect(Path.hasPrefix(Path.from("foo/bar/"), path)).toBe(true);
 });
 
 test("stripPrefix strips valid prefixes", () => {
@@ -71,7 +139,7 @@ test("stripPrefix handles empty prefix", () => {
 	expect(result).toBe("foo/bar" as Path.Valid);
 });
 
-test("stripPrefix accepts Path instances", () => {
+test("stripPrefix accepts Path identities", () => {
 	const path = Path.from("foo/bar/baz");
 	const prefix = Path.from("foo/bar");
 	const result = Path.stripPrefix(prefix, path);
@@ -96,7 +164,7 @@ test("join handles empty suffix", () => {
 	expect(joined).toBe("foo" as Path.Valid);
 });
 
-test("join accepts Path instances", () => {
+test("join accepts Path identities", () => {
 	const base = Path.from("foo");
 	const suffix = Path.from("bar");
 	const joined = Path.join(base, suffix);
@@ -109,66 +177,6 @@ test("join handles multiple joins", () => {
 		Path.from("123"),
 	);
 	expect(path).toBe("api/v1/users/123" as Path.Valid);
-});
-
-test("isEmpty checks correctly", () => {
-	expect(Path.from("") === "").toBe(true);
-	expect(Path.from("foo") === "").toBe(false);
-	expect(Path.empty() === "").toBe(true);
-});
-
-test("length property works correctly", () => {
-	expect(Path.from("foo").length).toBe(3);
-	expect(Path.from("foo/bar").length).toBe(7);
-	expect(Path.empty().length).toBe(0);
-});
-
-test("equals checks correctly", () => {
-	const path1 = Path.from("foo/bar");
-	const path2 = Path.from("/foo/bar/");
-	const path3 = Path.from("foo/baz");
-
-	expect(path1 === path2).toBe(true);
-	expect(path1 === path3).toBe(false);
-});
-
-test("JSON serialization works", () => {
-	const path = Path.from("foo/bar");
-	expect(JSON.stringify(path)).toBe('"foo/bar"');
-});
-
-test("handles paths with multiple consecutive slashes", () => {
-	const path = Path.from("foo//bar///baz");
-	// Multiple consecutive slashes are collapsed to single slashes
-	expect(path).toBe("foo/bar/baz" as Path.Valid);
-});
-
-test("removes multiple slashes comprehensively", () => {
-	// Test various multiple slash scenarios
-	expect(Path.from("foo//bar")).toBe("foo/bar" as Path.Valid);
-	expect(Path.from("foo///bar")).toBe("foo/bar" as Path.Valid);
-	expect(Path.from("foo////bar")).toBe("foo/bar" as Path.Valid);
-
-	// Multiple occurrences of double slashes
-	expect(Path.from("foo//bar//baz")).toBe("foo/bar/baz" as Path.Valid);
-	expect(Path.from("a//b//c//d")).toBe("a/b/c/d" as Path.Valid);
-
-	// Mixed slash counts
-	expect(Path.from("foo//bar///baz////qux")).toBe("foo/bar/baz/qux" as Path.Valid);
-
-	// With leading and trailing slashes
-	expect(Path.from("//foo//bar//")).toBe("foo/bar" as Path.Valid);
-	expect(Path.from("///foo///bar///")).toBe("foo/bar" as Path.Valid);
-
-	// Edge case: only slashes
-	expect(Path.from("//")).toBe("" as Path.Valid);
-	expect(Path.from("////")).toBe("" as Path.Valid);
-
-	// Test that operations work correctly with normalized paths
-	const pathWithSlashes = Path.from("foo//bar///baz");
-	expect(Path.hasPrefix(Path.from("foo/bar"), pathWithSlashes)).toBe(true);
-	expect(Path.stripPrefix(Path.from("foo"), pathWithSlashes)).toBe("bar/baz" as Path.Valid);
-	expect(Path.join(pathWithSlashes, Path.from("qux"))).toBe("foo/bar/baz/qux" as Path.Valid);
 });
 
 test("handles special characters", () => {
@@ -186,11 +194,6 @@ test("from accepts multiple arguments", () => {
 test("from handles empty strings in arguments", () => {
 	expect(Path.from("foo", "", "bar")).toBe("foo/bar" as Path.Valid);
 	expect(Path.from("", "foo", "bar", "")).toBe("foo/bar" as Path.Valid);
-});
-
-test("from sanitizes multiple arguments with slashes", () => {
-	expect(Path.from("/foo/", "/bar/", "/baz/")).toBe("foo/bar/baz" as Path.Valid);
-	expect(Path.from("foo//", "//bar", "baz")).toBe("foo/bar/baz" as Path.Valid);
 });
 
 test("resolve replaces the base name", () => {
@@ -301,18 +304,26 @@ test("tryResolve distinguishes the root from an escape", () => {
 test("normalizeRelative preserves an all-dot reference", () => {
 	expect(Path.normalizeRelative("")).toBe(asRel(""));
 	expect(Path.normalizeRelative(".")).toBe(asRel("."));
-	expect(Path.normalizeRelative("././")).toBe(asRel("."));
+	expect(Path.normalizeRelative("./.")).toBe(asRel("."));
 	expect(Path.normalizeRelative("./foo")).toBe(asRel("foo"));
-	expect(Path.normalizeRelative("foo//bar")).toBe(asRel("foo/bar"));
 	expect(Path.normalizeRelative("foo/./bar")).toBe(asRel("foo/bar"));
-	expect(Path.normalizeRelative("/foo/")).toBe(asRel("foo"));
 	expect(Path.normalizeRelative("../foo")).toBe(asRel("../foo"));
+	// A `.` after an escaped `/` is inside its segment, not one of its own.
+	expect(Path.normalizeRelative("a\\/.")).toBe(asRel("a\\/."));
+	expect(Path.normalizeRelative("./a\\/.")).toBe(asRel("a\\/."));
+	expect(Path.normalizeRelative("a\\\\/.")).toBe(asRel("a\\\\"));
+});
+
+test("normalizeRelative refuses empty segments", () => {
+	for (const raw of ["/", "/foo", "foo/", "./", "foo//bar", "./foo/", "../"]) {
+		expect(() => Path.normalizeRelative(raw)).toThrow("empty segment");
+	}
 });
 
 test("parts splits a path into its components", () => {
 	expect(Path.parts(Path.from(""))).toEqual([]);
 	expect(Path.parts(Path.from("foo"))).toEqual(["foo"]);
-	expect(Path.parts(Path.from("/foo//bar/"))).toEqual(["foo", "bar"]);
+	expect(Path.parts(Path.from("foo/bar"))).toEqual(["foo", "bar"]);
 });
 
 test("decode enforces the max part count", () => {
@@ -321,17 +332,76 @@ test("decode enforces the max part count", () => {
 	expect(() => Path.decode(`${atLimit}/extra`)).toThrow();
 });
 
+test("decode never allocates per slash of a hostile path", () => {
+	// Splitting a path would hold one entry per slash, so decode must count separators and stop at
+	// the limit instead, even for the most slashes MAX_BYTES admits.
+	const slashes = "/".repeat(Path.MAX_BYTES);
+	const parts = `${"a/".repeat(Path.MAX_BYTES / 2 - 1)}a`;
+	const split = spyOn(String.prototype, "split");
+	const indexOf = spyOn(String.prototype, "indexOf");
+	try {
+		expect(() => Path.decode(slashes)).toThrow("parts");
+		indexOf.mockClear();
+		let error: unknown;
+		try {
+			Path.decode(parts);
+		} catch (e) {
+			error = e;
+		}
+		const scans = indexOf.mock.calls.length;
+		expect(error).toBeInstanceOf(Error);
+		expect(split).not.toHaveBeenCalled();
+		// The scan stops at the limit rather than walking the whole input.
+		expect(scans).toBeLessThanOrEqual(Path.MAX_PARTS + 1);
+	} finally {
+		split.mockRestore();
+		indexOf.mockRestore();
+	}
+});
+
 test("encode enforces the max part count", () => {
 	const atLimit = Array.from({ length: Path.MAX_PARTS }, (_, i) => `${i}`).join("/") as Path.Valid;
 	expect(Path.encode(atLimit)).toBe(atLimit);
 	expect(() => Path.encode(`${atLimit}/extra` as Path.Valid)).toThrow();
 });
 
-test("path limits apply after normalizing separators", () => {
-	const atLimit = Array(Path.MAX_PARTS).fill("part").join("/");
-	expect(Path.decode(`///${atLimit.replaceAll("/", "///")}///`)).toBe(atLimit as Path.Valid);
-	expect(Path.decode("/".repeat(4096))).toBe(Path.empty());
-	expect(Path.encode(Path.empty())).toBe(Path.empty());
-	expect(() => Path.decode("a/".repeat(4096))).toThrow(/parts/);
-	expect(() => Path.encode("a/".repeat(4096) as Path.Valid)).toThrow(/parts/);
+test("encode and decode enforce the max byte length in UTF-8", () => {
+	const atLimit = "a".repeat(Path.MAX_BYTES) as Path.Valid;
+	expect(Path.encode(atLimit)).toBe(atLimit);
+	expect(Path.decode(atLimit)).toBe(atLimit);
+	expect(() => Path.encode(`${atLimit}b` as Path.Valid)).toThrow();
+	expect(() => Path.decode(`${atLimit}b`)).toThrow();
+
+	// One UTF-16 unit of "é" is two UTF-8 bytes, so half as many units reach the limit.
+	const wide = "é".repeat(Math.floor(Path.MAX_BYTES / 2)) as Path.Valid;
+	expect(Path.encode(wide)).toBe(wide);
+	expect(() => Path.encode(`${wide}é` as Path.Valid)).toThrow();
+	expect(() => Path.decode(`${wide}é`)).toThrow();
+});
+
+test("every resolved path keeps the segment and byte limits", () => {
+	const segments = (n: number) => Array(n).fill("a").join("/");
+	const deepest = Path.from(segments(Path.MAX_PARTS));
+	expect(() => Path.from(segments(Path.MAX_PARTS + 1))).toThrow();
+	expect(() => Path.from(segments(Path.MAX_PARTS), "a")).toThrow();
+	expect(() => Path.from("a".repeat(Path.MAX_BYTES + 1))).toThrow();
+
+	// Joins and resolution can outgrow both sides.
+	const half = Path.from(segments(Path.MAX_PARTS / 2));
+	expect(Path.join(half, half)).toBe(Path.from(segments(Path.MAX_PARTS)));
+	expect(() => Path.join(half, deepest)).toThrow();
+	expect(Path.tryJoin(half, deepest)).toBeUndefined();
+	expect(Path.tryJoin(half, half)).toBe(Path.join(half, half));
+	expect(() => Path.resolve(deepest, Path.normalizeRelative("b/c"))).toThrow();
+	expect(Path.tryResolve(deepest, Path.normalizeRelative("b/c"))).toBeUndefined();
+
+	// A reference between two 18-part paths walks up and down past the limit; only the path it
+	// resolves to is bounded.
+	const from = Path.from(`${segments(17)}/x`);
+	const to = Path.from(Array(18).fill("b").join("/"));
+	const rel = Path.relative(to, from);
+	if (rel === undefined) throw new Error("a reference between valid paths");
+	expect(rel.split("/").length).toBeGreaterThan(Path.MAX_PARTS);
+	expect(Path.normalizeRelative(rel)).toBe(rel);
+	expect(Path.resolve(from, rel)).toBe(to);
 });

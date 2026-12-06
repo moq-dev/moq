@@ -1,253 +1,131 @@
 package moq
 
-import ffi "moq.dev/moq-ffi/moq"
+import (
+	ffi "moq.dev/moq-ffi/moq"
+)
 
 // Record, enum, and small object types re-exported from the ffi layer without the Moq prefix.
-// These are plain data, so type aliases are exact: a moq.AudioFrame is an
-// ffi.MoqAudioFrame, constructible and comparable across the boundary.
+// These are plain data, so type aliases are exact: a moq.Position is an
+// ffi.MoqPosition, constructible and comparable across the boundary.
 type (
-	// Audio describes one audio rendition in a broadcast catalog: codec, sample rate, channel count, and container.
-	Audio = ffi.MoqAudio
-	// AudioCodec selects the audio encoder codec. Build one with OpusAudioCodec or AacAudioCodec;
-	// adding a codec later adds a constructor, not a breaking enum change.
-	AudioCodec = ffi.MoqAudioCodec
-	// AudioDecoderOutput configures the PCM format, sample rate, and channels DecodeAudio delivers.
-	AudioDecoderOutput = ffi.MoqAudioDecoderOutput
-	// AudioEncoderInput declares the PCM sample format, sample rate, and channel count of frames written to an audio producer.
-	AudioEncoderInput = ffi.MoqAudioEncoderInput
-	// AudioEncoderOutput configures the encoder: codec, optional sample rate, channels, bitrate, and frame duration.
-	AudioEncoderOutput = ffi.MoqAudioEncoderOutput
-	// AudioSampleFormat is a raw PCM sample layout, mirroring WebCodecs AudioData.format.
-	AudioSampleFormat = ffi.MoqAudioSampleFormat
-	// AudioFrame is one audio frame: PCM payload plus a presentation timestamp in microseconds.
-	AudioFrame = ffi.MoqAudioFrame
-	// Catalog is a broadcast's manifest: its video and audio renditions plus display metadata.
-	Catalog = ffi.MoqCatalog
-	// ConnectionStats holds transport metrics for a session (RTT, bandwidth, byte and packet counters); each field is nil when unreported.
-	ConnectionStats = ffi.MoqConnectionStats
-	// ConnectionStatus is a connection lifecycle transition reported by Session.Status.
-	ConnectionStatus = ffi.MoqConnectionStatus
-	// Datagram is a best-effort track datagram as received: sequence number, timestamp, and payload.
-	Datagram = ffi.MoqDatagram
-	// Dimensions is a width and height in pixels.
-	Dimensions = ffi.MoqDimensions
-	// Frame is a raw track frame: a payload and its presentation timestamp in microseconds.
-	Frame = ffi.MoqFrame
-	// MediaFrame is a Frame plus a flag for group starts or video keyframes; audio flags only group starts.
-	MediaFrame = ffi.MoqMediaFrame
+	// CongestionControl is the congestion control algorithm for a QUIC connection. Build one with
+	// BBRCongestionControl, CubicCongestionControl, or UnlimitedCongestionControl; a new algorithm
+	// joins as a new builder named after it.
+	CongestionControl = ffi.MoqCongestionControl
 	// ErrorScope is whether a protocol code is from the session or stream registry.
 	ErrorScope = ffi.MoqErrorScope
-	// FetchGroupOptions configures a single FetchGroup call, currently just the delivery priority.
+	// FetchGroupOptions configures a single FetchGroup call.
 	FetchGroupOptions = ffi.MoqFetchGroupOptions
 	// ProtocolKind is a recognized protocol kind, or App / Unknown when the code is not named.
 	ProtocolKind = ffi.MoqProtocolKind
 	// OriginConfig configures a new origin, such as its maximum cache size in bytes.
 	OriginConfig = ffi.MoqOriginConfig
-	// Route is the hop chain a broadcast takes to reach an origin, and its costs: warm Cost plus undiscounted Cold (nil Cold means Cost).
-	Route = ffi.MoqRoute
-	// Subscription holds subscriber-side delivery preferences: priority, ordering, max age, and group range.
-	Subscription = ffi.MoqSubscription
-	// TrackInfo holds publisher-side track properties: priority, ordering, max age, and timescale.
-	// A zero Priority is the least urgent, not the default; set 127 for the midpoint a nil TrackInfo uses.
-	TrackInfo = ffi.MoqTrackInfo
-	// Video describes one catalog rendition, including whether the publisher recommends temporarily avoiding it.
-	Video = ffi.MoqVideo
-	// VideoHint supplies catalog fields a video stream can't reveal itself, such as bitrate, filling only the gaps.
-	VideoHint = ffi.MoqVideoHint
-	// VideoDecodedFrame is one decoded video frame: packed pixels, the layout they are in, their dimensions, and a timestamp in microseconds.
-	VideoDecodedFrame = ffi.MoqVideoDecodedFrame
-	// VideoDecoderOutput configures what DecodeVideo delivers: an optional pixel format and resize, plus a max age.
-	VideoDecoderOutput = ffi.MoqVideoDecoderOutput
-	// AudioFormat is a single audio codec an importer can parse.
-	AudioFormat = ffi.MoqAudioFormat
-	// VideoFormat is a single video codec an importer can parse.
-	VideoFormat = ffi.MoqVideoFormat
-	// ContainerFormat is a container that publishes its own tracks.
-	ContainerFormat = ffi.MoqContainerFormat
-	// VideoProperties holds catalog properties shared by every video rendition; nil fields clear those properties.
-	VideoProperties = ffi.MoqVideoProperties
-	// VideoCodec identifies a published video track's codec: H.264 or H.265.
-	VideoCodec = ffi.MoqVideoCodec
-	// VideoPixelFormat is a CPU pixel layout (I420 or RGBA): written to a VideoProducer, or delivered by DecodeVideo.
-	VideoPixelFormat = ffi.MoqVideoPixelFormat
-	// VideoEncoderInput declares the pixel layout, resolution, and framerate of frames written to a video producer.
-	VideoEncoderInput = ffi.MoqVideoEncoderInput
-	// VideoEncoderOutput configures the video track name, codec, bitrate, keyframe interval, and backend preference.
-	VideoEncoderOutput = ffi.MoqVideoEncoderOutput
-	// VideoFrame is one raw video frame: pixels in the configured layout plus a presentation timestamp in microseconds.
-	VideoFrame = ffi.MoqVideoFrame
-	// VideoEncoderKind selects the encoder implementation. Build one with
-	// AutoEncoder, HardwareEncoder, SoftwareEncoder, or NamedEncoder.
-	VideoEncoderKind = ffi.MoqVideoEncoderKind
-	// VideoEncoderKindAuto is the automatic variant of VideoEncoderKind; build one with AutoEncoder.
-	VideoEncoderKindAuto = ffi.MoqVideoEncoderKindAuto
-	// VideoEncoderKindHardware is the hardware-only variant of VideoEncoderKind; build one with HardwareEncoder.
-	VideoEncoderKindHardware = ffi.MoqVideoEncoderKindHardware
-	// VideoEncoderKindSoftware is the software-only variant of VideoEncoderKind; build one with SoftwareEncoder.
-	VideoEncoderKindSoftware = ffi.MoqVideoEncoderKindSoftware
-	// VideoEncoderKindNamed is the specific-backend variant of VideoEncoderKind; build one with NamedEncoder.
-	VideoEncoderKindNamed = ffi.MoqVideoEncoderKindNamed
-
-	// Container selects how subscribed media frames are demuxed. Build one with
-	// LegacyContainer, CmafContainer, or LocContainer.
-	Container = ffi.MoqContainer
-	// ContainerLegacy is the legacy hang container variant of Container; build one with LegacyContainer.
-	ContainerLegacy = ffi.MoqContainerLegacy
-	// ContainerCmaf is the CMAF (fMP4) container variant of Container, carrying its init segment; build one with CmafContainer.
-	ContainerCmaf = ffi.MoqContainerCmaf
-	// ContainerLoc is the low-overhead container variant of Container; build one with LocContainer.
-	ContainerLoc = ffi.MoqContainerLoc
+	// RouteInfo is the read-only facts on a received route: the Identity of the stream it serves (routes with one identity are one continuous stream), its static production and link cost (lower wins), and whether a usable path reaches it (Available).
+	RouteInfo = ffi.MoqRouteInfo
+	// StableIdentity pairs a continuous stream with its publisher epoch. Build one with
+	// NewStableIdentity rather than a struct literal, which can leave Id nil.
+	StableIdentity = ffi.MoqStableIdentity
+	// Identity names one continuous stream at a path. Compare two with Eq: a session mints one
+	// for a route whose wire carries none, and it differs from a named identity with the same Text.
+	Identity = ffi.MoqIdentity
+	// Announce is a route over a prefix: the origin-relative Prefix and the RouteInfo
+	// serving it. It carries no broadcast; resolve a path with [OriginConsumer.Request].
+	Announce = ffi.MoqAnnounce
+	// AnnounceEvent is what an AnnounceConsumer yields: AnnounceEventPresent, AnnounceEventAbsent,
+	// or AnnounceEventUnknown.
+	// Another publisher identity taking a path over keeps it present; see it with [OriginConsumer.Follow].
+	AnnounceEvent = ffi.MoqAnnounceEvent
+	// AnnounceEventPresent reports a route now covering a path that was absent; it may arrive unavailable.
+	AnnounceEventPresent = ffi.MoqAnnounceEventPresent
+	// AnnounceEventAbsent reports that no route covers a path any more, whether its origin withdrew it
+	// or this side let go of it, carrying its last route.
+	AnnounceEventAbsent = ffi.MoqAnnounceEventAbsent
+	// AnnounceEventUnknown is an event this version of the package cannot name yet; skip it.
+	AnnounceEventUnknown = ffi.MoqAnnounceEventUnknown
+	// Range is a span of a track to deliver: from the group containing Start through the group
+	// containing End, each an Unscaled Timestamp in the track's timescale (a scaled one is
+	// refused). Every start is the first frame of its group, and every end includes its whole
+	// group. A nil Start is no start, which the subscription's Delay places: a stated Min is a
+	// live join that far behind the live edge (zero is the latest group), and an unstated one
+	// reaches back as far as Max allows. A nil End keeps following the live edge. Priority is
+	// how urgently its groups go out, higher first, and Order which of them comes first, nil for
+	// newest first. Before moq-lite-07 the publisher sends every range at the highest priority
+	// any asks, newest first.
+	Range = ffi.MoqRange
+	// Order is which of a range's groups comes first, as the publisher sends them and
+	// RecvGroup returns those held. Before moq-lite-07 the publisher sends newest first whatever
+	// this asks.
+	Order = ffi.MoqOrder
+	// Compression is how a track's frames are compressed on the wire. Build one with
+	// DeflateCompression, and compare a received one by Name; a new compression joins as a
+	// new builder.
+	Compression = ffi.MoqCompression
+	// Position is a location within a track: a group start and a frame index in it.
+	Position = ffi.MoqPosition
+	// IdleTimeouts is the idle timeout each transport uses while QUICConfig.IdleTimeout is nil.
+	IdleTimeouts = ffi.MoqIdleTimeouts
 )
 
-// LegacyContainer selects the legacy hang container for a media subscription.
-func LegacyContainer() Container {
-	return ContainerLegacy{}
-}
-
-// CmafContainer selects the CMAF (fMP4) container for a media subscription,
-// initialized from the given init segment.
-func CmafContainer(init []byte) Container {
-	return ContainerCmaf{Init: init}
-}
-
-// LocContainer selects the low-overhead container for a media subscription.
-func LocContainer() Container {
-	return ContainerLoc{}
-}
-
-// AudioFormat values: a single audio codec an importer can parse.
+// Order values: which group comes first, as the publisher sends them and RecvGroup returns
+// those held.
 const (
-	// AudioFormatAac is Advanced Audio Coding, configured by an AudioSpecificConfig.
-	AudioFormatAac = ffi.MoqAudioFormatAac
-	// AudioFormatOpus is Opus, configured by an OpusHead.
-	AudioFormatOpus = ffi.MoqAudioFormatOpus
-	// AudioFormatFlac is FLAC, configured by its STREAMINFO block.
-	AudioFormatFlac = ffi.MoqAudioFormatFlac
-	// AudioFormatMp3 is MPEG-1/2 Audio Layer III.
-	AudioFormatMp3 = ffi.MoqAudioFormatMp3
+	// OrderAscending sends the oldest first, draining a backlog in start order.
+	OrderAscending = ffi.MoqOrderAscending
+	// OrderDescending sends the newest first, so congestion sheds the backlog rather than the live edge.
+	OrderDescending = ffi.MoqOrderDescending
 )
 
-// VideoFormat values: a single video codec an importer can parse. The two H.26x pairs
-// differ by framing, not codec: Avc1/Hvc1 are length-prefixed with an out-of-band config
-// record, Avc3/Hev1 are Annex-B with the parameter sets inline.
-const (
-	// VideoFormatAvc1 is H.264 with length-prefixed NALUs and an out-of-band avcC.
-	VideoFormatAvc1 = ffi.MoqVideoFormatAvc1
-	// VideoFormatAvc3 is H.264 in Annex-B with inline SPS/PPS.
-	VideoFormatAvc3 = ffi.MoqVideoFormatAvc3
-	// VideoFormatHvc1 is H.265 with length-prefixed NALUs and an out-of-band hvcC.
-	VideoFormatHvc1 = ffi.MoqVideoFormatHvc1
-	// VideoFormatHev1 is H.265 in Annex-B with inline parameter sets.
-	VideoFormatHev1 = ffi.MoqVideoFormatHev1
-	// VideoFormatAv01 is AV1.
-	VideoFormatAv01 = ffi.MoqVideoFormatAv01
-	// VideoFormatVp8 is VP8.
-	VideoFormatVp8 = ffi.MoqVideoFormatVp8
-	// VideoFormatVp9 is VP9.
-	VideoFormatVp9 = ffi.MoqVideoFormatVp9
-)
-
-// ContainerFormat values: a container that publishes its own tracks.
-const (
-	// ContainerFormatFmp4 is fragmented MP4 / CMAF.
-	ContainerFormatFmp4 = ffi.MoqContainerFormatFmp4
-	// ContainerFormatMkv is Matroska / WebM.
-	ContainerFormatMkv = ffi.MoqContainerFormatMkv
-	// ContainerFormatTs is an MPEG-2 transport stream.
-	ContainerFormatTs = ffi.MoqContainerFormatTs
-	// ContainerFormatFlv is Flash Video, as used by RTMP.
-	ContainerFormatFlv = ffi.MoqContainerFormatFlv
-)
-
-// AudioSampleFormat values: the raw PCM sample layout fed to or returned from the
-// in-process Opus codec.
-const (
-	// AudioSampleFormatU8 is unsigned 8-bit interleaved PCM.
-	AudioSampleFormatU8 = ffi.MoqAudioSampleFormatU8
-	// AudioSampleFormatS16 is signed 16-bit interleaved PCM.
-	AudioSampleFormatS16 = ffi.MoqAudioSampleFormatS16
-	// AudioSampleFormatS32 is signed 32-bit interleaved PCM.
-	AudioSampleFormatS32 = ffi.MoqAudioSampleFormatS32
-	// AudioSampleFormatF32 is 32-bit float interleaved PCM.
-	AudioSampleFormatF32 = ffi.MoqAudioSampleFormatF32
-	// AudioSampleFormatU8Planar is unsigned 8-bit planar PCM, one buffer per channel.
-	AudioSampleFormatU8Planar = ffi.MoqAudioSampleFormatU8Planar
-	// AudioSampleFormatS16Planar is signed 16-bit planar PCM, one buffer per channel.
-	AudioSampleFormatS16Planar = ffi.MoqAudioSampleFormatS16Planar
-	// AudioSampleFormatS32Planar is signed 32-bit planar PCM, one buffer per channel.
-	AudioSampleFormatS32Planar = ffi.MoqAudioSampleFormatS32Planar
-	// AudioSampleFormatF32Planar is 32-bit float planar PCM, one buffer per channel.
-	AudioSampleFormatF32Planar = ffi.MoqAudioSampleFormatF32Planar
-)
-
-// OpusAudioCodec selects Opus (RFC 6716) for EncodeAudio.
-func OpusAudioCodec() *AudioCodec {
-	return ffi.MoqAudioCodecOpus()
+// DeflateCompression makes each group one DEFLATE stream, which suits small, repetitive frames like JSON.
+func DeflateCompression() *Compression {
+	return ffi.MoqCompressionDeflate()
 }
 
-// AacAudioCodec selects AAC-LC through the platform's encoder for EncodeAudio.
-// A host without one refuses it. Leave FrameDurationUs at 0 for AAC's own frame.
-func AacAudioCodec() *AudioCodec {
-	return ffi.MoqAudioCodecAac()
+// BBRCongestionControl is BBR v3, the default: it keeps queues short and the send rate steady.
+func BBRCongestionControl() *CongestionControl {
+	return ffi.MoqCongestionControlBbr()
 }
 
-// VideoPixelFormat values: the raw pixel layout fed to the in-process encoder,
-// and the one the in-process decoder delivers.
-const (
-	// VideoPixelFormatI420 is tightly-packed planar I420: Y, then U, then V.
-	VideoPixelFormatI420 = ffi.MoqVideoPixelFormatI420
-	// VideoPixelFormatRgba is tightly-packed RGBA, four bytes per pixel.
-	VideoPixelFormatRgba = ffi.MoqVideoPixelFormatRgba
-)
-
-// VideoCodec values: the codec a published video track is encoded to.
-const (
-	// VideoCodecH264 publishes H.264 / AVC as an avc3 track.
-	VideoCodecH264 = ffi.MoqVideoCodecH264
-	// VideoCodecH265 publishes H.265 / HEVC as a hev1 track. Hardware only, so it
-	// fails where no hardware encoder is available.
-	VideoCodecH265 = ffi.MoqVideoCodecH265
-)
-
-// AutoEncoder prefers a platform hardware encoder, falling back to software.
-func AutoEncoder() VideoEncoderKind {
-	return VideoEncoderKindAuto{}
+// CubicCongestionControl is CUBIC: it chases throughput, so the send rate sawtooths.
+func CubicCongestionControl() *CongestionControl {
+	return ffi.MoqCongestionControlCubic()
 }
 
-// HardwareEncoder requires a hardware encoder, failing if none is available.
-func HardwareEncoder() VideoEncoderKind {
-	return VideoEncoderKindHardware{}
+// UnlimitedCongestionControl runs no congestion control and no pacing, for tests and controlled links.
+func UnlimitedCongestionControl() *CongestionControl {
+	return ffi.MoqCongestionControlUnlimited()
 }
 
-// SoftwareEncoder requires the software encoder (openh264, H.264 only).
-func SoftwareEncoder() VideoEncoderKind {
-	return VideoEncoderKindSoftware{}
+// ParseIdentity names an identity with text, failing with ErrInvalidIdentity when it is empty or longer than 256 UTF-8 bytes.
+func ParseIdentity(text string) (*Identity, error) {
+	return ffi.MoqIdentityParse(text)
 }
 
-// NamedEncoder selects a specific backend these bindings compile:
-// "videotoolbox" (macOS), "mediafoundation" (Windows), or "openh264"
-// (software, everywhere). Naming one this build lacks fails with a no-encoder
-// error.
-func NamedEncoder(name string) VideoEncoderKind {
-	return VideoEncoderKindNamed{Name: name}
+// NewStableIdentity pairs the stream id with the publisher's epoch, which the caller raises on each restart. It panics if id is nil.
+func NewStableIdentity(id *Identity, epoch uint64) StableIdentity {
+	if id == nil {
+		panic("moq: NewStableIdentity with a nil identity")
+	}
+	return StableIdentity{Id: id, Epoch: epoch}
 }
 
-// ConnectionStatus values: the lifecycle of a client session's connection.
-const (
-	// StatusConnected means a session connected (the first connect, or a reconnect after a drop).
-	StatusConnected = ffi.MoqConnectionStatusConnected
-	// StatusDisconnected means the session dropped; a reconnect attempt follows.
-	StatusDisconnected = ffi.MoqConnectionStatusDisconnected
-	// StatusMigrating means the peer sent a GOAWAY; the replacement is being dialed while the old session keeps serving.
-	StatusMigrating = ffi.MoqConnectionStatusMigrating
-)
+// Versions lists the protocol versions offered by default, most preferred
+// first, spelled the way ClientConfig.Versions takes them.
+func Versions() []string {
+	return ffi.MoqVersions()
+}
+
+// IdleTimeoutDefaults reports the default idle timeouts for QUIC and QMux
+// (including WebSocket), for display while QUICConfig.IdleTimeout is nil.
+func IdleTimeoutDefaults() IdleTimeouts {
+	return ffi.MoqIdleTimeoutDefaults()
+}
 
 // LogLevel configures the native tracing log level (e.g. "info", "debug").
 func LogLevel(level string) error {
 	return ffi.MoqLogLevel(level)
 }
 
-// Protocol registries and recognized kinds carried by ProtocolError.
+// Protocol registries and recognized kinds carried by a ProtocolError.
 const (
 	// ErrorScopeSession identifies a session close code.
 	ErrorScopeSession = ffi.MoqErrorScopeSession
@@ -259,10 +137,10 @@ const (
 	ProtocolKindInternal = ffi.MoqProtocolKindInternal
 	// ProtocolKindUnauthorized identifies unauthorized.
 	ProtocolKindUnauthorized = ffi.MoqProtocolKindUnauthorized
+	// ProtocolKindExpired identifies an expired authorization token.
+	ProtocolKindExpired = ffi.MoqProtocolKindExpired
 	// ProtocolKindProtocolViolation identifies protocol violation.
 	ProtocolKindProtocolViolation = ffi.MoqProtocolKindProtocolViolation
-	// ProtocolKindKeyValueFormatting identifies key value formatting.
-	ProtocolKindKeyValueFormatting = ffi.MoqProtocolKindKeyValueFormatting
 	// ProtocolKindGoawayTimeout identifies goaway timeout.
 	ProtocolKindGoawayTimeout = ffi.MoqProtocolKindGoawayTimeout
 	// ProtocolKindTimeout identifies timeout.
@@ -271,8 +149,6 @@ const (
 	ProtocolKindVersion = ffi.MoqProtocolKindVersion
 	// ProtocolKindDeliveryTimeout identifies delivery timeout.
 	ProtocolKindDeliveryTimeout = ffi.MoqProtocolKindDeliveryTimeout
-	// ProtocolKindSessionClosed identifies session closed.
-	ProtocolKindSessionClosed = ffi.MoqProtocolKindSessionClosed
 	// ProtocolKindGoingAway identifies going away.
 	ProtocolKindGoingAway = ffi.MoqProtocolKindGoingAway
 	// ProtocolKindTooFarBehind identifies too far behind.
@@ -297,4 +173,16 @@ const (
 	ProtocolKindApp = ffi.MoqProtocolKindApp
 	// ProtocolKindUnknown identifies unknown.
 	ProtocolKindUnknown = ffi.MoqProtocolKindUnknown
+	// ProtocolKindTooManyRequests identifies an exceeded session request cap.
+	ProtocolKindTooManyRequests = ffi.MoqProtocolKindTooManyRequests
+	// ProtocolKindMalformedAuthToken identifies an unparseable authorization token.
+	ProtocolKindMalformedAuthToken = ffi.MoqProtocolKindMalformedAuthToken
+	// ProtocolKindUnsupported identifies a requested feature, token, or grant the peer cannot support (session only).
+	ProtocolKindUnsupported = ffi.MoqProtocolKindUnsupported
+	// ProtocolKindControlTimeout identifies a control request that took too long to answer (stream only).
+	ProtocolKindControlTimeout = ffi.MoqProtocolKindControlTimeout
+	// ProtocolKindGroupTooLarge identifies a group that could not make room for a write and was aborted.
+	ProtocolKindGroupTooLarge = ffi.MoqProtocolKindGroupTooLarge
+	// ProtocolKindSkip identifies a publisher declaring that no group will ever exist at these starts.
+	ProtocolKindSkip = ffi.MoqProtocolKindSkip
 )

@@ -30,11 +30,11 @@ use std::fmt;
 use std::net::{IpAddr, SocketAddr, SocketAddrV6};
 use std::str::FromStr;
 
-use hmac::{KeyInit, Mac};
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use subtle::ConstantTimeEq;
 use url::Url;
+
+use crate::secret::Secret;
 
 /// The DNS-SD service MoQ processes advertise under.
 const SERVICE_TYPE: &str = "_moq._udp.local.";
@@ -74,14 +74,6 @@ enum ErrorKind {
 	#[error(transparent)]
 	Mdns(#[from] mdns_sd::Error),
 
-	#[error(
-		"secret must be exactly 32 bytes encoded as 64 hexadecimal characters, or a path to a file containing them"
-	)]
-	InvalidSecret,
-
-	#[error("secret must be 64 hexadecimal characters or a path to a file containing them, and {0} is neither")]
-	SecretFile(String, #[source] std::io::Error),
-
 	#[error("app must be 1 to 62 lowercase ASCII letters, digits, or hyphens")]
 	InvalidApp,
 
@@ -95,6 +87,9 @@ enum ErrorKind {
 
 	#[error("no network interface could announce on the LAN")]
 	Interface(#[source] mdns_sd::Error),
+
+	#[error("a secret signs its proofs with SHA-256, which the crypto provider lacks")]
+	NoSha256,
 }
 
 impl From<mdns_sd::Error> for Error {
@@ -176,58 +171,6 @@ impl<'de> Deserialize<'de> for App {
 	}
 }
 
-/// A 32-byte pre-shared key proving membership of a discovery group.
-///
-/// Peers holding different secrets (or none) never see each other. The proofs
-/// are HMACs over a public nonce, so the secret never travels the network but a
-/// weak one can be brute-forced offline by anyone watching it; generate a random
-/// 32 bytes rather than choosing one.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Secret([u8; 32]);
-
-impl Secret {
-	/// Decode a key from exactly 64 hexadecimal characters.
-	pub fn new(secret: impl AsRef<str>) -> Result<Self> {
-		let secret = secret.as_ref();
-		let mut key = [0; 32];
-		if secret.len() != key.len() * 2 || hex::decode_to_slice(secret, &mut key).is_err() {
-			return Err(Error(ErrorKind::InvalidSecret));
-		}
-		Ok(Self(key))
-	}
-
-	/// Decode a key given inline, or read it from the file `value` names.
-	///
-	/// What a `--*-secret <HEX_OR_PATH>` flag accepts. A path that exists but
-	/// holds something other than a key is an error rather than a silent fallback,
-	/// and a path that doesn't exist is never created.
-	pub fn load(value: impl AsRef<str>) -> Result<Self> {
-		let value = value.as_ref();
-		if let Ok(secret) = Self::new(value) {
-			return Ok(secret);
-		}
-		// Not a key, so it can only have been meant as a path. A read failure here
-		// is the useful error: it names the file the operator actually typed.
-		let contents =
-			std::fs::read_to_string(value).map_err(|err| Error(ErrorKind::SecretFile(value.to_string(), err)))?;
-		Self::new(contents.trim())
-	}
-}
-
-impl FromStr for Secret {
-	type Err = Error;
-
-	fn from_str(secret: &str) -> Result<Self> {
-		Self::new(secret)
-	}
-}
-
-impl fmt::Debug for Secret {
-	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-		formatter.write_str("Secret([redacted])")
-	}
-}
-
 /// Everything a proof is bound to, so one captured off the network
 /// authenticates nowhere else.
 ///
@@ -246,11 +189,24 @@ struct Identity<'a> {
 	node: Option<&'a str>,
 }
 
-/// An HMAC-SHA256 proof of knowing `secret`, bound to one listener's
+/// A group's secret and the provider's HMAC-SHA256 its proofs are signed with.
+struct Signer {
+	secret: Secret,
+	sha: crate::crypto::Sha256,
+}
+
+impl Signer {
+	fn new(secret: Secret) -> Result<Self> {
+		let sha = crate::crypto::sha(&crate::crypto::provider()).map_err(|_| Error(ErrorKind::NoSha256))?;
+		Ok(Self { secret, sha })
+	}
+}
+
+/// An HMAC-SHA256 proof of knowing the `signer`'s secret, bound to one listener's
 /// [`Identity`], plus a `context` separating the advertise and dial roles.
-fn proof(secret: &Secret, context: &str, id: &Identity<'_>) -> String {
-	let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&secret.0).expect("HMAC accepts any key length");
+fn proof(signer: &Signer, context: &str, id: &Identity<'_>) -> String {
 	let port = id.port.to_string();
+	let mut message = Vec::new();
 	for field in [
 		context,
 		id.app,
@@ -260,16 +216,16 @@ fn proof(secret: &Secret, context: &str, id: &Identity<'_>) -> String {
 		id.fingerprint.unwrap_or_default(),
 		id.node.unwrap_or_default(),
 	] {
-		mac.update(field.as_bytes());
-		mac.update(&[0]);
+		message.extend_from_slice(field.as_bytes());
+		message.push(0);
 	}
-	hex::encode(mac.finalize().into_bytes())
+	hex::encode(signer.sha.hmac(signer.secret.as_bytes(), &message))
 }
 
 /// Constant-time equality, for comparing a credential against the expected one
 /// without leaking it byte-by-byte through timing.
-pub fn ct_eq(a: &str, b: &str) -> bool {
-	a.len() == b.len() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
+fn ct_eq(a: &str, b: &str) -> bool {
+	rind::constant_time::verify(a.as_bytes(), b.as_bytes()).is_ok()
 }
 
 /// One peer's advertisement: the fields it published, plus the record they
@@ -292,7 +248,7 @@ struct Advert<'a> {
 /// while we require one, its proof doesn't verify, or it advertised one while we
 /// run without a secret. Those cases are mutually invisible on purpose, so two
 /// groups can share a network without half-connecting.
-fn verify(secret: Option<&Secret>, app: &App, advert: Advert<'_>) -> std::result::Result<String, ()> {
+fn verify(secret: Option<&Signer>, app: &App, advert: Advert<'_>) -> std::result::Result<String, ()> {
 	let Some(secret) = secret else {
 		return match advert.proof {
 			Some(_) => Err(()),
@@ -394,7 +350,7 @@ impl Config {
 	/// returning, so a caller can treat success as "the mesh is live" and gate
 	/// process readiness on it. Errors if no interface works within 5 seconds.
 	pub async fn advertise(self) -> Result<Discovery> {
-		Discovery::new(self).await
+		crate::runtime::scope(Discovery::new(self)).await
 	}
 }
 
@@ -481,7 +437,7 @@ pub struct Discovery {
 	/// Our identity for the [`should_dial`] tiebreaker: the node URL, or `instance`.
 	id: String,
 	/// The shared secret, when membership is restricted.
-	secret: Option<Secret>,
+	secret: Option<Signer>,
 	/// The per-advertisement credential an inbound peer must present.
 	credential: String,
 	/// Service instance -> peer id, so a `Lost` event can name what a `Found` did.
@@ -489,8 +445,19 @@ pub struct Discovery {
 	/// Events produced ahead of the caller asking, since one resolve can retire a
 	/// previous identity and report a new one.
 	pending: std::collections::VecDeque<Event>,
-	daemon: ServiceDaemon,
+	_daemon: Daemon,
 	events: mdns_sd::Receiver<ServiceEvent>,
+}
+
+// Own shutdown before any fallible setup or await, then move that responsibility
+// into Discovery. Dropping a raw ServiceDaemon only drops a command sender.
+struct Daemon(ServiceDaemon);
+
+impl Drop for Daemon {
+	fn drop(&mut self) {
+		// Best-effort goodbye; peers otherwise learn of the exit via TTL expiry.
+		self.0.shutdown().ok();
+	}
 }
 
 impl Discovery {
@@ -505,6 +472,7 @@ impl Discovery {
 		if config.secret.is_some() && config.fingerprint.is_none() && config.node.is_none() {
 			return Err(Error(ErrorKind::UnboundSecret));
 		}
+		let secret = config.secret.map(Signer::new).transpose()?;
 
 		let instance = format!("{:016x}", rand::random::<u64>());
 		let id = match &config.node {
@@ -526,7 +494,7 @@ impl Discovery {
 		// carries the matching proof so peers outside the group never report it.
 		let nonce = format!("{:016x}{:016x}", rand::random::<u64>(), rand::random::<u64>());
 		txt.insert(TXT_NONCE.to_string(), nonce.clone());
-		let credential = match config.secret.as_ref() {
+		let credential = match secret.as_ref() {
 			Some(secret) => {
 				let node = config.node.as_ref().map(Url::to_string);
 				let id = Identity {
@@ -545,12 +513,12 @@ impl Discovery {
 			None => nonce,
 		};
 
-		let daemon = ServiceDaemon::new()?;
+		let daemon = Daemon(ServiceDaemon::new()?);
 		// Subscribe before registering. The daemon opens its multicast sockets
 		// lazily on its own thread, so `ServiceDaemon::new` succeeding proves
 		// nothing; the announcement (or the failure) arrives here. Subscribing
 		// after `register` would race the very event we are waiting for.
-		let monitor = daemon.monitor()?;
+		let monitor = daemon.0.monitor()?;
 
 		// Register and browse the application subtype so the daemon only resolves
 		// this application's records. The parent type stays `_moq._udp`, so a
@@ -565,8 +533,8 @@ impl Discovery {
 			txt,
 		)?
 		.enable_addr_auto();
-		daemon.register(service)?;
-		let events = daemon.browse(&ty_domain)?;
+		daemon.0.register(service)?;
+		let events = daemon.0.browse(&ty_domain)?;
 
 		announced(&monitor).await?;
 		tracing::info!(%id, app = %config.app, port = config.port, "advertising on the LAN");
@@ -574,11 +542,11 @@ impl Discovery {
 			app: config.app,
 			instance,
 			id,
-			secret: config.secret,
+			secret,
 			credential,
 			peers: HashMap::new(),
 			pending: std::collections::VecDeque::new(),
-			daemon,
+			_daemon: daemon,
 			events,
 		})
 	}
@@ -592,18 +560,9 @@ impl Discovery {
 	///
 	/// With a shared secret this proves membership. Without one it is a public
 	/// random marker that distinguishes peer dials from ordinary request paths.
-	/// Compare an inbound session's credential against this with
-	/// [`verify_credential`](Self::verify_credential).
+	/// Compare an inbound session's credential against it in constant time.
 	pub fn credential(&self) -> &str {
 		&self.credential
-	}
-
-	/// Whether `presented` is the credential this listener expects.
-	///
-	/// Without a secret this verifies only the public collision-avoidance marker,
-	/// not membership.
-	pub fn verify_credential(&self, presented: &str) -> bool {
-		ct_eq(&self.credential, presented)
 	}
 
 	/// The next discovery event, or `None` once discovery shuts down.
@@ -713,13 +672,6 @@ impl Discovery {
 	}
 }
 
-impl Drop for Discovery {
-	fn drop(&mut self) {
-		// Best-effort goodbye; peers otherwise learn of the exit via TTL expiry.
-		self.daemon.shutdown().ok();
-	}
-}
-
 /// The [`Discovery::should_dial`] tiebreaker: the lower id dials.
 fn should_dial(local: &str, remote: &str) -> bool {
 	local < remote
@@ -766,12 +718,12 @@ fn addr_url(addr: SocketAddr) -> Option<Url> {
 /// refusing to start over one of those would be wrong; an error only decides the
 /// outcome if *nothing* announces.
 async fn announced(monitor: &mdns_sd::Receiver<mdns_sd::DaemonEvent>) -> Result<()> {
-	let deadline = tokio::time::Instant::now() + ANNOUNCE_TIMEOUT;
+	let deadline = kio::clock::now().saturating_add(ANNOUNCE_TIMEOUT);
 	// Kept so a total failure reports why rather than just "timed out".
 	let mut failure = None;
 
 	loop {
-		let event = match tokio::time::timeout_at(deadline, monitor.recv_async()).await {
+		let event = match kio::clock::timeout_at(deadline, monitor.recv_async()).await {
 			Ok(Ok(event)) => event,
 			// The daemon died, or nothing announced in time. Either way the mesh is
 			// not live, which is exactly what the caller is gating on.
@@ -828,8 +780,8 @@ fn instance_id(fullname: &str) -> Option<&str> {
 mod tests {
 	use super::*;
 
-	const KEY_A: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
-	const KEY_B: &str = "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f";
+	const KEY_A: [u8; 32] = [0xa; 32];
+	const KEY_B: [u8; 32] = [0xb; 32];
 
 	/// Exactly one side of every pair dials: the lower id. Symmetric ids never
 	/// dial themselves.
@@ -848,17 +800,6 @@ mod tests {
 		);
 		assert_eq!(instance_id("weird name._moq._udp.local."), Some("weird name"));
 		assert_eq!(instance_id("not-a-moq-service._http._tcp.local."), None);
-	}
-
-	#[test]
-	fn secret_requires_exactly_32_hex_bytes_and_redacts_debug() {
-		for invalid in ["", "00", &"x".repeat(64), &"00".repeat(33)] {
-			assert!(Secret::new(invalid).is_err(), "{invalid:?} must not parse");
-		}
-		assert_eq!(
-			format!("{:?}", Secret::new(KEY_A).expect("valid")),
-			"Secret([redacted])"
-		);
 	}
 
 	/// 62, not 63: the subtype label is `_<app>`, and a DNS label holds 63 octets.
@@ -887,12 +828,36 @@ mod tests {
 		}
 	}
 
+	/// A proof on the provider matches the one rind computed, so peers on either
+	/// side of an upgrade still find each other.
+	#[test]
+	fn proof_matches_rind() {
+		use rind::hmac;
+
+		let secret = Signer::new(Secret::from(KEY_A)).unwrap();
+		let id = identity("inst", 443, Some("fp1"), Some("moqt://node-a"));
+		let mut mac = hmac::Context::with_key(&hmac::Key::new(&hmac::HMAC_SHA256, secret.secret.as_bytes()));
+		for field in [
+			CONTEXT_DIAL,
+			id.app,
+			id.instance,
+			"443",
+			id.nonce,
+			"fp1",
+			"moqt://node-a",
+		] {
+			mac.update(field.as_bytes());
+			mac.update(&[0]);
+		}
+		assert_eq!(proof(&secret, CONTEXT_DIAL, &id), hex::encode(mac.sign().as_ref()));
+	}
+
 	/// Each proof is bound to the secret, the role, and every field identifying
 	/// the listener, so one captured anywhere stands in nowhere else.
 	#[test]
 	fn proofs_are_bound_to_one_listener() {
-		let a = Secret::new(KEY_A).expect("valid secret");
-		let b = Secret::new(KEY_B).expect("valid secret");
+		let a = Signer::new(Secret::from(KEY_A)).unwrap();
+		let b = Signer::new(Secret::from(KEY_B)).unwrap();
 		let base = proof(
 			&a,
 			CONTEXT_DIAL,
@@ -1039,7 +1004,7 @@ mod tests {
 
 	impl Advertised {
 		/// What an honest holder of `secret` publishes about itself.
-		fn new(secret: &Secret, instance: &str, fingerprint: Option<&str>, node: Option<&str>) -> Self {
+		fn new(secret: &Signer, instance: &str, fingerprint: Option<&str>, node: Option<&str>) -> Self {
 			let (nonce, port) = ("nonce".to_string(), 443);
 			let id = Identity {
 				app: App::DEFAULT,
@@ -1071,6 +1036,20 @@ mod tests {
 		}
 	}
 
+	/// A secret on a provider with no SHA-256 suite refuses to advertise instead of panicking.
+	#[tokio::test]
+	async fn a_secret_needs_sha256() {
+		let mut provider = (*moq_crypto::provider::rind()).clone();
+		provider.cipher_suites.retain(|suite| {
+			suite.tls13().is_some_and(|suite| {
+				suite.common.hash_provider.algorithm() != rustls::crypto::hash::HashAlgorithm::SHA256
+			})
+		});
+		provider.install_default().unwrap();
+		assert!(Signer::new(Secret::from(KEY_A)).is_err());
+		assert!(discovery(App::default(), Some(KEY_A), "fp").await.is_err());
+	}
+
 	/// The membership decision, every branch, without touching the network.
 	///
 	/// This is the check that stops an attacker from being dialed at all: it can
@@ -1079,8 +1058,8 @@ mod tests {
 	/// never receives a credential.
 	#[test]
 	fn verify_admits_only_the_secret_holder() {
-		let ours = Secret::new(KEY_A).expect("valid secret");
-		let theirs = Secret::new(KEY_B).expect("valid secret");
+		let ours = Signer::new(Secret::from(KEY_A)).unwrap();
+		let theirs = Signer::new(Secret::from(KEY_B)).unwrap();
 
 		// The holder is admitted, and gets the proof that peer will check.
 		let app = App::default();
@@ -1132,7 +1111,7 @@ mod tests {
 	/// service instance and port are what make the proof non-transferable.
 	#[test]
 	fn a_stolen_proof_does_not_transfer() {
-		let ours = Secret::new(KEY_A).expect("valid secret");
+		let ours = Signer::new(Secret::from(KEY_A)).unwrap();
 		let app = App::default();
 		let other: App = "other".parse().expect("valid app");
 
@@ -1221,10 +1200,10 @@ mod tests {
 	}
 
 	/// Advertise on a port nothing listens on, purely to exercise the record.
-	async fn discovery(app: App, secret: Option<&str>, fingerprint: &str) -> Result<Discovery> {
+	async fn discovery(app: App, secret: Option<[u8; 32]>, fingerprint: &str) -> Result<Discovery> {
 		let mut config = Config::new(app, 4443).with_fingerprint(fingerprint);
 		if let Some(secret) = secret {
-			config = config.with_secret(Secret::new(secret).expect("valid secret"));
+			config = config.with_secret(Secret::from(secret));
 		}
 		config.advertise().await
 	}
@@ -1250,7 +1229,7 @@ mod tests {
 				}
 			}
 		};
-		tokio::time::timeout(std::time::Duration::from_secs(30), wait)
+		kio::clock::timeout(std::time::Duration::from_secs(30), wait)
 			.await
 			.unwrap_or_else(|_| panic!("timed out discovering {fingerprint}"))
 	}
@@ -1261,7 +1240,7 @@ mod tests {
 	/// has interfaces that cannot carry mDNS (a down VPN adapter, a container
 	/// bridge with multicast off). Treating the first error as fatal would refuse
 	/// to start a process whose real NIC was fine.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn announce_on_any_interface_is_enough() {
 		let (tx, rx) = flume::unbounded();
 		tx.send(mdns_sd::DaemonEvent::Error(mdns_sd::Error::Msg("eth1 is down".into())))
@@ -1303,25 +1282,116 @@ mod tests {
 		drop(tx);
 	}
 
-	/// Two processes under the same app and secret find each other over real mDNS;
-	/// two under different apps never do, even with the same secret.
-	///
-	/// The same-app pair is the positive control that multicast works. Once it
-	/// has resolved, a foreign-app record would already have arrived if the
-	/// subtype browse leaked, so a short wait is enough to assert isolation
-	/// without treating "the packet never came" as success.
-	///
-	/// Ignored because it multicasts on the host network, which CI runners may
-	/// block even after announce succeeds; run it by hand when touching discovery:
-	/// `just rs test -p moq-tokio --features mdns --run-ignored ignored-only`.
-	/// The skip below is for that manual run when no interface can announce.
+	async fn daemon_probe() -> (Daemon, mdns_sd::Receiver<mdns_sd::DaemonEvent>) {
+		let daemon = Daemon(ServiceDaemon::new_with_port(0).expect("daemon"));
+		let monitor = daemon.0.monitor().expect("monitor");
+		let status = daemon.0.status().expect("status").recv_async().await.expect("running");
+		assert!(matches!(status, mdns_sd::DaemonStatus::Running(_)), "{status:?}");
+		(daemon, monitor)
+	}
+
+	async fn stopped(monitor: mdns_sd::Receiver<mdns_sd::DaemonEvent>) {
+		// Monitor senders belong to the worker, not the command handle. Their
+		// closure proves the worker released them rather than just accepting Exit.
+		kio::clock::timeout(std::time::Duration::from_secs(5), async {
+			while monitor.recv_async().await.is_ok() {}
+		})
+		.await
+		.expect("the construction owner must stop its daemon");
+	}
+
 	#[tokio::test]
-	#[ignore = "needs multicast on the host network; run manually"]
-	async fn apps_partition_discovery() {
+	#[ignore = "opens host network sockets; run by just rs multicast"]
+	async fn daemon_cancelled_gate_stops_worker() {
+		let (daemon, monitor) = daemon_probe().await;
+		let (_tx, rx) = flume::unbounded();
+		let mut opening = Box::pin(async move {
+			let _daemon = daemon;
+			announced(&rx).await
+		});
+		std::future::poll_fn(|cx| {
+			use std::future::Future;
+			assert!(opening.as_mut().poll(cx).is_pending());
+			std::task::Poll::Ready(())
+		})
+		.await;
+		drop(opening);
+		stopped(monitor).await;
+	}
+
+	#[tokio::test]
+	#[ignore = "opens host network sockets; run by just rs multicast"]
+	async fn daemon_failed_gate_stops_worker() {
+		let (daemon, monitor) = daemon_probe().await;
+		let (tx, rx) = flume::unbounded();
+		drop(tx);
+		let result = async move {
+			let _daemon = daemon;
+			announced(&rx).await
+		}
+		.await;
+		assert!(result.is_err(), "a closed monitor must fail startup");
+		stopped(monitor).await;
+	}
+
+	#[tokio::test]
+	#[ignore = "opens host network sockets; run by just rs multicast"]
+	async fn daemon_setup_error_stops_worker() {
+		let (daemon, monitor) = daemon_probe().await;
+		let result = (|| -> Result<()> {
+			let _daemon = daemon;
+			ServiceInfo::new(
+				"_moq._udp.local.",
+				"test",
+				"test.local.",
+				"",
+				4443,
+				&[("invalid=key", "value")][..],
+			)?;
+			Ok(())
+		})();
+		assert!(matches!(result, Err(Error(ErrorKind::Mdns(_)))));
+		stopped(monitor).await;
+	}
+
+	#[tokio::test]
+	#[ignore = "needs multicast on the host network; run by just rs multicast"]
+	async fn daemon_discovery_drop_stops_worker() {
+		let discovery = discovery(unique_app(), None, "cleanup").await.expect("advertise");
+		let monitor = discovery._daemon.0.monitor().expect("monitor");
+		let status = discovery
+			._daemon
+			.0
+			.status()
+			.expect("status")
+			.recv_async()
+			.await
+			.expect("running");
+		assert!(
+			matches!(status, mdns_sd::DaemonStatus::Running(_)),
+			"successful construction must retain the daemon: {status:?}",
+		);
+		drop(discovery);
+		stopped(monitor).await;
+	}
+
+	/// Two processes under the same app and secret find each other over real mDNS.
+	///
+	/// Different apps never do, even with the same secret, but no wait on the
+	/// network can prove a record never came: every record is checked against
+	/// the app it arrived under, and `a_stolen_proof_does_not_transfer` proves a
+	/// record from another app fails that check.
+	///
+	/// Ignored because it multicasts on the host network; nightly runs it with
+	/// `just rs multicast`. A host where no interface can announce skips, unless
+	/// CI_STRICT makes that a failure.
+	#[tokio::test]
+	#[ignore = "needs multicast on the host network; run by just rs multicast"]
+	async fn same_app_peers_find_each_other() {
 		let shared = unique_app();
 		let mut same_a = match discovery(shared.clone(), Some(KEY_A), "same-a").await {
 			Ok(discovery) => discovery,
-			Err(err) if no_multicast(&err) => {
+			Err(err) if no_multicast(&err) && std::env::var_os("CI_STRICT").is_none() => {
 				eprintln!("skipping: {err}");
 				return;
 			}
@@ -1330,38 +1400,15 @@ mod tests {
 		let mut same_b = discovery(shared, Some(KEY_A), "same-b")
 			.await
 			.expect("a second advertiser on a working host");
-		let mut foreign = discovery(unique_app(), Some(KEY_A), "foreign")
-			.await
-			.expect("a foreign-app advertiser on a working host");
 
 		let (on_a, on_b) = tokio::join!(find(&mut same_a, "same-b"), find(&mut same_b, "same-a"));
-		assert!(same_b.verify_credential(&on_a.credential));
-		assert!(same_a.verify_credential(&on_b.credential));
-		assert!(!same_a.verify_credential(&on_a.credential), "not its own");
+		assert_eq!(on_a.credential, same_b.credential());
+		assert_eq!(on_b.credential, same_a.credential());
+		assert_ne!(on_a.credential, same_a.credential(), "not its own");
 		assert_ne!(
 			same_a.should_dial(&on_a.id),
 			same_b.should_dial(&on_b.id),
 			"exactly one side of the pair dials"
-		);
-
-		let leaked = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-			loop {
-				match foreign.recv().await {
-					Some(Event::Found(peer))
-						if peer.fingerprint.as_deref() == Some("same-a")
-							|| peer.fingerprint.as_deref() == Some("same-b") =>
-					{
-						return true;
-					}
-					Some(_) => continue,
-					None => return false,
-				}
-			}
-		})
-		.await;
-		assert!(
-			!matches!(leaked, Ok(true)),
-			"a different app must not resolve this application's records"
 		);
 	}
 }

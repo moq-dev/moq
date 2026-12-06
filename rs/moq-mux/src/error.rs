@@ -36,17 +36,9 @@ pub enum Error {
 	#[error("json: {0}")]
 	Json(#[from] moq_json::Error),
 
-	/// Error publishing or consuming binary payloads over a track.
-	#[error("binary: {0}")]
-	Binary(#[from] moq_binary::Error),
-
 	/// A catalog entry declares a track mode this build does not implement.
 	#[error("unsupported track mode: {0}")]
 	UnsupportedMode(String),
-
-	/// A catalog entry declares a compression this build does not implement.
-	#[error("unsupported track compression: {0}")]
-	UnsupportedCompression(String),
 
 	/// A locally published track's catalog entry points at another broadcast.
 	#[error("a locally published track can't reference another broadcast")]
@@ -56,9 +48,17 @@ pub enum Error {
 	#[error("cmaf: {0}")]
 	Cmaf(#[from] crate::container::fmp4::Error),
 
+	/// Error importing or exporting MPEG-TS.
+	#[error("ts: {0}")]
+	Ts(crate::container::ts::Error),
+
 	/// Error parsing or building MKV / WebM streams.
 	#[error("mkv: {0}")]
 	Mkv(#[from] crate::container::mkv::Error),
+
+	/// Error importing or exporting FLV.
+	#[error("flv: {0}")]
+	Flv(#[from] crate::container::flv::Error),
 
 	/// Error decoding the MSF catalog.
 	#[error("msf: {0}")]
@@ -66,7 +66,7 @@ pub enum Error {
 
 	/// Error parsing or building LOC frames.
 	#[error("loc: {0}")]
-	Loc(#[from] moq_loc::Error),
+	Loc(#[from] crate::container::loc::Error),
 
 	/// Error parsing an Annex B NAL stream.
 	#[error("annexb: {0}")]
@@ -118,15 +118,11 @@ pub enum Error {
 
 	/// Error decoding or encoding an mp4 atom.
 	#[error("mp4: {0}")]
-	Mp4(std::sync::Arc<mp4_atom::Error>),
+	Mp4(#[source] std::sync::Arc<dyn std::error::Error + Send + Sync>),
 
 	/// I/O error.
 	#[error("io: {0}")]
 	Io(std::sync::Arc<std::io::Error>),
-
-	/// URL parse error.
-	#[error("url: {0}")]
-	Url(String),
 
 	/// Unknown media format.
 	#[error("unknown format: {0}")]
@@ -154,6 +150,23 @@ pub enum Error {
 		wanted: &'static str,
 	},
 
+	/// Video does not fit the reorder depth it declares.
+	#[error("{0}")]
+	Reorder(#[from] crate::container::ReorderError),
+
+	/// An export's source clock runs further off the output's than the output may follow.
+	#[error("the source's clock runs {ppm:+.1} ppm off ours, past the {limit:.0} ppm the output's may follow")]
+	Drift {
+		/// How far off the source's clock runs, in parts per million.
+		ppm: f64,
+		/// The most the output's clock follows, in parts per million.
+		limit: f64,
+	},
+
+	/// A publisher an export handed off from queued media after its handoff deadline.
+	#[error("a retired publisher queued after its handoff deadline")]
+	Retired,
+
 	/// A non-keyframe frame was received before any keyframe opened a group.
 	/// A track joining mid-stream should skip frames until the first keyframe.
 	#[error("{0}")]
@@ -163,7 +176,7 @@ pub enum Error {
 	#[error("{0}")]
 	InvalidEnd(#[from] crate::container::InvalidEnd),
 
-	/// A frame's timestamp sits below the live edge earlier groups reached.
+	/// A group starts before the previous group did: the source restarted.
 	#[error("{0}")]
 	TimestampRewind(#[from] crate::container::TimestampRewind),
 
@@ -171,58 +184,11 @@ pub enum Error {
 	#[error("rendition is not published")]
 	NotPublished,
 
-	/// A FLV video frame resolved to a negative presentation timestamp.
-	#[error("negative FLV video presentation timestamp: dts={dts_ms}ms composition_time={composition_time_ms}ms")]
-	NegativeFlvPts {
-		/// The FLV tag decode timestamp in milliseconds.
-		dts_ms: u64,
-		/// The signed FLV composition-time offset in milliseconds.
-		composition_time_ms: i32,
-	},
-
-	/// A segment ran past the [`duration_max`](crate::timeline::Config::duration_max) the
-	/// catalog advertised, so the timeline stopped publishing rather than contradict it. The
-	/// publisher declared a bound its media can't honor.
-	#[error("timeline segment {segment} lasted {duration:?}, over the declared maximum {duration_max:?}")]
-	TimelineOverrun {
-		/// The segment that broke the bound.
-		segment: u64,
-		/// How long it actually ran.
-		duration: std::time::Duration,
-		/// The bound the catalog advertised.
-		duration_max: std::time::Duration,
-	},
-
-	/// [`timeline::Producer::finish`](crate::timeline::Producer::finish) was called before its
-	/// deferred [`timeline::Segmenter`](crate::timeline::Segmenter) completed and every record
-	/// was committed.
-	#[error("finish and commit every deferred timeline record before closing the Producer")]
-	TimelineDeferredPending,
-
-	/// [`timeline::Producer::push`](crate::timeline::Producer::push) received a pending record that
-	/// its [`timeline::Deferred`](crate::timeline::Deferred) did not yield.
-	#[error("timeline segment {0} was not yielded for deferred publication")]
-	TimelineDeferredRecord(u64),
-
-	/// Error from a muxer/demuxer that reports via `anyhow` (currently MPEG-TS).
-	/// Boxed in an `Arc` so the enum stays `Clone` (`anyhow::Error` is not).
-	#[error("{0}")]
-	Other(std::sync::Arc<anyhow::Error>),
-
-	/// A timeline catalog section declared a timescale that isn't a valid
-	/// [`moq_net::Timescale`] (zero, or too large).
-	#[error("invalid timeline timescale: {0}")]
-	InvalidTimescale(u32),
-
-	/// A source timestamp cannot be mapped onto the broadcast clock: it would land before the
-	/// broadcast began or outside the representable range, or the host's wall clock was unset so
-	/// the clock has no wall mapping.
+	/// A timestamp cannot be mapped between the broadcast clock and the wall: PTS zero would land
+	/// before the moq epoch (2020) or after now, the host's wall clock was unset so the clock has no
+	/// mapping, or a catalog root `clock` would change or clear the producer's fixed clock.
 	#[error("timestamp cannot be mapped onto the broadcast clock: {0}")]
 	UnmappableTimestamp(String),
-	/// Tried to set an application catalog section whose name collides with a
-	/// reserved media section (`video`/`audio`).
-	#[error("reserved catalog section: {0}")]
-	ReservedSection(String),
 
 	/// A rendition declared a container `kind` this build does not recognize, so its
 	/// frames cannot be parsed. Such a rendition must be ignored, not guessed at.
@@ -233,7 +199,7 @@ pub enum Error {
 	///
 	/// The root is the consumer's authorized subtree, so such a reference is an attempt to
 	/// name content the consumer cannot reach. It rejects the whole catalog
-	/// ([`catalog::hang::Consumer`](crate::catalog::hang::Consumer)) rather than the one
+	/// ([`catalog::Consumer`](crate::catalog::Consumer)) rather than the one
 	/// rendition, and is also what a direct [`Source::resolve`](crate::Source::resolve) /
 	/// [`Source::subscribe_track`](crate::Source::subscribe_track) reports.
 	#[error("broadcast reference escapes the root: {0}")]
@@ -250,31 +216,73 @@ pub enum Error {
 	/// A capture instant is ahead of the broadcast clock's now, or before its epoch.
 	#[error("capture time is outside the broadcast clock")]
 	InvalidCapture,
+
+	/// Another publisher identity replaced a followed broadcast, and stitching was off.
+	#[error("another publisher identity replaced broadcast `{0}`; enable stitch to follow it as a program switch")]
+	Replaced(String),
+	/// A published rendition changed fields that determine its track identity.
+	#[error("rendition `{0}` changed identity; publish it under a new track name")]
+	IdentityChanged(String),
+
+	/// A rendition moved to a track whose media goes back before what the export already read for it.
+	#[error(
+		"rendition {rendition} moved to a track that goes back in time: a group starts at {start:?}, not past {read:?}"
+	)]
+	RenditionRewound {
+		/// The rendition's ID in the catalog.
+		rendition: String,
+		/// Where the new track's group starts.
+		start: std::time::Duration,
+		/// The latest media the export read from the rendition's previous track.
+		read: std::time::Duration,
+	},
+
+	/// An importer was given input after it finished.
+	#[error("input after finish")]
+	Finished,
+
+	/// A raw data track was handed an empty payload, which its zero-byte discontinuity marker
+	/// leaves no way to carry.
+	#[error("a raw data track can't carry an empty payload: a zero-byte object marks a discontinuity")]
+	EmptyRawPayload,
 }
 
 impl Error {
-	/// The error for a rendition whose container this build does not recognize.
-	pub(crate) fn unsupported_container(container: &hang::catalog::UnknownContainer) -> Self {
-		Self::UnsupportedContainer(container.kind().unwrap_or("<missing>").to_string())
+	/// The error for a rendition whose container this build does not support.
+	pub(crate) fn unsupported_container(container: &hang::catalog::Container) -> Self {
+		Self::UnsupportedContainer(container_kind(container))
 	}
 }
 
-impl From<anyhow::Error> for Error {
-	fn from(err: anyhow::Error) -> Self {
-		Error::Other(std::sync::Arc::new(err))
+impl From<crate::jitter::Error> for Error {
+	fn from(err: crate::jitter::Error) -> Self {
+		match err {
+			crate::jitter::Error::Drift { ppm, limit } => Self::Drift { ppm, limit },
+			crate::jitter::Error::Retired => Self::Retired,
+		}
 	}
 }
 
-impl From<mp4_atom::Error> for Error {
-	fn from(err: mp4_atom::Error) -> Self {
+impl From<crate::codec::aac::adts::Error> for Error {
+	fn from(err: crate::codec::aac::adts::Error) -> Self {
+		Self::Aac(err.into())
+	}
+}
+
+impl From<crate::container::ts::Error> for Error {
+	/// A TS error wrapping one of these unwraps to it, so neither nests in the other.
+	fn from(err: crate::container::ts::Error) -> Self {
+		match err {
+			crate::container::ts::Error::Mux(err) => *err,
+			err => Self::Ts(err),
+		}
+	}
+}
+
+impl Error {
+	/// An mp4 atom error, kept opaque so an mp4-atom bump is no moq-mux break.
+	pub(crate) fn mp4(err: mp4_atom::Error) -> Self {
 		Error::Mp4(std::sync::Arc::new(err))
-	}
-}
-
-// Flattened to its message so `url` stays out of this crate's public API.
-impl From<url::ParseError> for Error {
-	fn from(err: url::ParseError) -> Self {
-		Error::Url(message(err))
 	}
 }
 
@@ -286,3 +294,21 @@ impl From<std::io::Error> for Error {
 
 /// A Result type alias for moq-mux operations.
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// The wire `kind` of a catalog container, for messages and for passing an unrecognized one through.
+///
+/// `Container` is `#[non_exhaustive]`, so a hang newer than this crate can hand it a variant it has
+/// no name for; that is reported as `unknown` rather than guessed at.
+pub(crate) fn container_kind(container: &hang::catalog::Container) -> String {
+	use hang::catalog::Container;
+
+	match container {
+		Container::Legacy => "legacy".to_string(),
+		Container::Cmaf { .. } => "cmaf".to_string(),
+		Container::Loc => "loc".to_string(),
+		Container::Raw => "raw".to_string(),
+		Container::Cts => "cts".to_string(),
+		Container::Unknown(unknown) => unknown.kind().to_string(),
+		_ => "unknown".to_string(),
+	}
+}

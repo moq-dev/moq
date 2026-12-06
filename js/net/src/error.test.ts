@@ -9,11 +9,14 @@ import {
 	Lagged,
 	NotFound,
 	ProtocolViolation,
+	Retry,
 	reason,
+	retry,
 	SessionCode,
 	SessionError,
 	StreamCode,
 	StreamError,
+	TimestampMismatch,
 	toStreamCode,
 	toTransport,
 } from "./error.ts";
@@ -92,11 +95,42 @@ test("the error type names the registry the code came from", () => {
 	expect(Number(stream.code)).toBe(Number(session?.code));
 });
 
+test("a code only moq-transport defines keeps its number", () => {
+	for (const code of [0x4, 0x6, 0x8, 0x13, 0x17, 0x19, 0x1b]) {
+		expect(Number(fromClose({ closeCode: code })?.code)).toBe(code);
+		expect(Object.values(SessionCode) as number[]).not.toContain(code);
+	}
+});
+
+test("retry separates a failed delivery from a verdict", () => {
+	for (const err of [
+		new SessionError(SessionCode.Unauthorized),
+		new SessionError(0x4 as SessionCode),
+		new StreamError(StreamCode.SessionClosed),
+		new StreamError(StreamCode.Cancel),
+		new StreamError(StreamCode.ControlTimeout),
+		Object.assign(new Error("closed"), { source: "session" }),
+	]) {
+		expect([err.message, retry(err)]).toEqual([err.message, Retry.Same]);
+	}
+	expect(retry(new StreamError(StreamCode.Unroutable))).toBe(Retry.Reroute);
+	for (const err of [
+		new NotFound("broadcast"),
+		new StreamError(StreamCode.Unauthorized),
+		new StreamError(StreamCode.MalformedTrack),
+		new StreamError(0x22 as StreamCode),
+		new Error("malformed"),
+		"thrown",
+	]) {
+		expect([String(err), retry(err)]).toEqual([String(err), Retry.Never]);
+	}
+});
+
 test("the code types reject the other registry", () => {
 	new StreamError(StreamCode.DeliveryTimeout);
 	new SessionError(SessionCode.Unauthorized);
-	new StreamError(StreamCode(64));
-	new SessionError(SessionCode(64));
+	new StreamError(StreamCode.app(0));
+	new SessionError(SessionCode.app(0));
 
 	// @ts-expect-error A session error cannot carry a stream code.
 	new SessionError(StreamCode.DeliveryTimeout);
@@ -107,28 +141,28 @@ test("the code types reject the other registry", () => {
 
 	const mutateRegistry = () => {
 		// @ts-expect-error Registry constants are readonly.
-		SessionCode.Cancel = SessionCode(64);
+		SessionCode.Cancel = SessionCode.app(0);
 		// @ts-expect-error Registry constants are readonly.
-		StreamCode.Cancel = StreamCode(64);
+		StreamCode.Cancel = StreamCode.app(0);
 	};
 	expect(mutateRegistry).toBeDefined();
 });
 
-test("application code constructors validate the application range", () => {
-	expect(Number(StreamCode(64))).toBe(64);
-	expect(Number(SessionCode(0xffffffff))).toBe(0xffffffff);
+test("application codes are 0-based and sent past the library's range", () => {
+	expect(Number(StreamCode.app(0))).toBe(64);
+	expect(Number(SessionCode.app(0xffff))).toBe(0xffff + 64);
 
-	for (const code of [63, 1.5, -1, 0x100000000, Number.NaN]) {
-		expect(() => StreamCode(code)).toThrow(RangeError);
-		expect(() => SessionCode(code)).toThrow(RangeError);
+	for (const code of [0x10000, 1.5, -1, Number.NaN]) {
+		expect(() => StreamCode.app(code)).toThrow(RangeError);
+		expect(() => SessionCode.app(code)).toThrow(RangeError);
 	}
 });
 
 test("code registries cannot be mutated at runtime", () => {
 	expect(Object.isFrozen(SessionCode)).toBe(true);
 	expect(Object.isFrozen(StreamCode)).toBe(true);
-	expect(() => Object.assign(SessionCode, { Cancel: SessionCode(64) })).toThrow(TypeError);
-	expect(() => Object.assign(StreamCode, { Cancel: StreamCode(64) })).toThrow(TypeError);
+	expect(() => Object.assign(SessionCode, { Cancel: SessionCode.app(0) })).toThrow(TypeError);
+	expect(() => Object.assign(StreamCode, { Cancel: StreamCode.app(0) })).toThrow(TypeError);
 });
 
 test("fromTransport: code 0 is a code like any other", () => {
@@ -201,35 +235,80 @@ test("fromClose: a clean close is null, a coded close keeps its code", () => {
 	expect(fromClose({ closeCode: SessionCode.GoawayTimeout })?.message).toBe("remote error: 16");
 });
 
-// The two registries are wire contracts (draft-lcurley-moq-lite, Error Codes) and must match
-// the Rust tables, since the two implementations talk to each other.
-test("the code tables match the spec", () => {
-	// moq-transport's, reused unchanged.
-	expect(Number(SessionCode.Cancel)).toBe(0x0);
-	expect(Number(SessionCode.Unauthorized)).toBe(0x2);
-	expect(Number(SessionCode.GoawayTimeout)).toBe(0x10);
-	expect(Number(SessionCode.Version)).toBe(0x15);
-	expect(Number(StreamCode.Cancel)).toBe(0x1);
-	expect(Number(StreamCode.SessionClosed)).toBe(0x3);
-	expect(Number(StreamCode.TooFarBehind)).toBe(0x5);
+// The two registries are wire contracts (draft-lcurley-moq-lite, Error Codes). Encoder and
+// decoder share these constants, so only a spec table catches a renumbering.
+test("session codes match the draft's Session Error Codes table", () => {
+	const { app: _session, ...sessionCodes } = SessionCode;
+	expect(sessionCodes as Record<string, number>).toEqual({
+		Cancel: 0x0,
+		Internal: 0x1,
+		Unauthorized: 0x2,
+		ProtocolViolation: 0x3,
+		TooManyRequests: 0x7,
+		GoawayTimeout: 0x10,
+		Timeout: 0x11,
+		Version: 0x15,
+		MalformedAuthToken: 0x16,
+		Expired: 0x18,
+		Unsupported: 0x30,
+	});
+});
 
-	// The session table carries only what the draft assigns.
+test("stream codes match the draft's Stream Error Codes table", () => {
+	const { app: _stream, ...streamCodes } = StreamCode;
+	expect(streamCodes as Record<string, number>).toEqual({
+		Internal: 0x0,
+		Cancel: 0x1,
+		DeliveryTimeout: 0x2,
+		SessionClosed: 0x3,
+		GoingAway: 0x4,
+		TooFarBehind: 0x5,
+		MalformedTrack: 0x12,
+		NotSupported: 0x30,
+		ControlTimeout: 0x31,
+		GroupTooLarge: 0x32,
+		NotFound: 0x33,
+		Old: 0x34,
+		Evicted: 0x35,
+		Unroutable: 0x36,
+		WrongSize: 0x37,
+		FrameTooLarge: 0x38,
+		TimestampMismatch: 0x39,
+		Skip: 0x3a,
+		Unauthorized: 0x3b,
+	});
+});
+
+test("the code tables keep their registry ranges", () => {
+	// Session codes retain moq-transport assignments below 32; Lite owns 48-63.
 	for (const code of Object.values(SessionCode)) {
-		expect(code).toBeLessThan(32);
+		if (typeof code !== "number") continue;
+		if (code === SessionCode.Unsupported) {
+			expect(code).toBeGreaterThanOrEqual(48);
+			expect(code).toBeLessThan(64);
+		} else {
+			expect(code).toBeLessThan(32);
+		}
 	}
 
 	// The stream table adds moq-lite's own 48-63 assignments. 32-47 is reserved and
 	// carries nothing, so no code sits there.
 	const assignedLite: StreamCode[] = [
+		StreamCode.NotSupported,
 		StreamCode.ControlTimeout,
-		StreamCode.NoCapacity,
 		StreamCode.GroupTooLarge,
 		StreamCode.NotFound,
 		StreamCode.Old,
 		StreamCode.Evicted,
+		StreamCode.Unroutable,
+		StreamCode.WrongSize,
 		StreamCode.FrameTooLarge,
+		StreamCode.TimestampMismatch,
+		StreamCode.Skip,
+		StreamCode.Unauthorized,
 	];
 	for (const code of Object.values(StreamCode)) {
+		if (typeof code !== "number") continue;
 		if (assignedLite.includes(code)) {
 			expect(code).toBeGreaterThanOrEqual(48);
 			expect(code).toBeLessThan(64);
@@ -237,18 +316,8 @@ test("the code tables match the spec", () => {
 			expect(code).toBeLessThan(32);
 		}
 	}
-	// The values the Rust `StreamError` sends for the same conditions.
-	expect(Number(StreamCode.ControlTimeout)).toBe(0x31);
-	expect(Number(StreamCode.NoCapacity)).toBe(0x30);
-	expect(Number(StreamCode.GroupTooLarge)).toBe(0x32);
-	expect(Number(StreamCode.NotFound)).toBe(0x33);
-	expect(Number(StreamCode.Old)).toBe(0x34);
-	expect(Number(StreamCode.Evicted)).toBe(0x35);
-	expect(Number(StreamCode.FrameTooLarge)).toBe(0x38);
-
 	// The spaces are disjoint: 0 ends a session cleanly but fails a stream.
 	expect(Number(SessionCode.Cancel)).not.toBe(Number(StreamCode.Cancel));
-	expect(Number(StreamCode.Internal)).toBe(0x0);
 });
 
 test("fromTransport: decodes a real qmux stream reset", () => {
@@ -311,12 +380,19 @@ test("toStreamCode: a local condition maps to the code the peer can act on", () 
 
 	// A peer's code is forwarded verbatim, which is what keeps a relay from flattening it.
 	expect(toStreamCode(new StreamError(StreamCode.GoingAway))).toBe(StreamCode.GoingAway);
-	expect(toStreamCode(new StreamError(StreamCode(70)))).toBe(StreamCode(70));
+	expect(toStreamCode(new StreamError(StreamCode.app(6)))).toBe(StreamCode.app(6));
 
-	// Anything else already means 0, and so does a session code: the registries are disjoint, so
-	// forwarding one onto a stream would mistranslate it (session 0x4 is a stream GOING_AWAY).
+	// Anything else already means 0.
 	expect(toStreamCode(new Error("boom"))).toBe(StreamCode.Internal);
-	expect(toStreamCode(new SessionError(SessionCode.GoawayTimeout))).toBe(StreamCode.Internal);
+	// A session's close reaching a stream came from the route it was served through. Its code is
+	// not forwarded: the registries are disjoint (session 0x4 is a stream GOING_AWAY).
+	expect(toStreamCode(new SessionError(SessionCode.GoawayTimeout))).toBe(StreamCode.Unroutable);
+	// An application code means the same in both registries, so the source's own error survives.
+	expect(toStreamCode(new SessionError(SessionCode.app(6)))).toBe(StreamCode.app(6));
+	// So is a session that failed at the transport, with no close code: its route is gone.
+	expect(toStreamCode(Object.assign(new Error("connection lost"), { source: "session" }))).toBe(
+		StreamCode.Unroutable,
+	);
 });
 
 // A control request that outlived its deadline is not late content. It carries its own code so a
@@ -331,17 +407,7 @@ test("toStreamCode: a control timeout keeps its own code", () => {
 	expect(toStreamCode(timeout)).toBe(StreamCode.ControlTimeout);
 
 	// The moq-transport registry has no value for it, so every draft reads it as INTERNAL_ERROR.
-	for (const version of [
-		Version.DRAFT_14,
-		Version.DRAFT_15,
-		Version.DRAFT_16,
-		Version.DRAFT_17,
-		Version.DRAFT_18,
-		Version.DRAFT_19,
-		Version.DRAFT_20,
-		Version.DRAFT_21,
-		Version.DRAFT_22,
-	]) {
+	for (const version of [Version.DRAFT_18, Version.DRAFT_20, Version.DRAFT_22, Version.DRAFT_23]) {
 		expect(toStreamCode(timeout, { version })).toBe(StreamCode.Internal);
 	}
 
@@ -361,13 +427,15 @@ test("toStreamCode and fromTransport agree on what a code means", () => {
 		StreamCode.TooFarBehind,
 		StreamCode.MalformedTrack,
 		StreamCode.ControlTimeout,
-		StreamCode.NoCapacity,
 		StreamCode.GroupTooLarge,
 		StreamCode.NotFound,
 		StreamCode.Old,
 		StreamCode.Evicted,
+		StreamCode.Unroutable,
+		StreamCode.WrongSize,
 		StreamCode.FrameTooLarge,
-		StreamCode(70),
+		StreamCode.Unauthorized,
+		StreamCode.app(6),
 	]) {
 		expect(toStreamCode(fromTransport(toTransport(code, "reset")))).toBe(code);
 	}
@@ -379,6 +447,7 @@ test("toStreamCode and fromTransport agree on what a code means", () => {
 	expect(new FrameTooLarge()).toBeInstanceOf(StreamError);
 	expect(fromTransport(toTransport(StreamCode.GroupTooLarge, "overflow"))).toBeInstanceOf(GroupTooLarge);
 	expect(new GroupTooLarge()).toBeInstanceOf(StreamError);
+	expect(fromTransport(toTransport(StreamCode.TimestampMismatch, "mismatch"))).toBeInstanceOf(TimestampMismatch);
 
 	// The values the four codes were sent from before they were assigned stay reserved:
 	// a peer still emitting one is not read as anything.
@@ -397,8 +466,10 @@ test("toStreamCode: lite-only codes do not reach an IETF peer", () => {
 		StreamCode.Old,
 		StreamCode.Evicted,
 		StreamCode.GroupTooLarge,
+		StreamCode.Unroutable,
+		StreamCode.WrongSize,
 		StreamCode.FrameTooLarge,
 	]) {
-		expect(toStreamCode(new StreamError(code), { version: Version.DRAFT_20 })).toBe(StreamCode.Internal);
+		expect(toStreamCode(new StreamError(code), { version: Version.DRAFT_22 })).toBe(StreamCode.Internal);
 	}
 });

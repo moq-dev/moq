@@ -5,7 +5,7 @@ use crate::Activity;
 
 /// One unit of raw PCM crossing the codec boundary: what
 /// [`encode::Producer::write`](crate::encode::Producer::write) takes and what
-/// [`decode::Consumer::read`](crate::decode::Consumer::read) returns.
+/// [`decode::Read::Frame`](crate::decode::Read::Frame) carries.
 ///
 /// Just a payload, a presentation timestamp, and whether the packet these
 /// samples came from coded any audio. PCM layout (format / sample rate / channel count)
@@ -30,7 +30,7 @@ pub struct Frame {
 
 impl Frame {
 	/// PCM shown at `timestamp`, classified [`Activity::Active`].
-	pub fn new(data: Bytes, timestamp: Timestamp) -> Self {
+	pub fn new(timestamp: Timestamp, data: Bytes) -> Self {
 		Self {
 			timestamp,
 			data,

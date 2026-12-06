@@ -31,6 +31,7 @@ const FORMATS: &[cpal::SampleFormat] = &[
 
 /// An audio output reported by [`devices`].
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Device {
 	/// Opaque identifier: pass to [`Config::device`](super::Config) or
 	/// [`Engine::switch`](super::Engine::switch). Stable across runs and
@@ -146,6 +147,43 @@ pub(super) fn negotiate(device: &cpal::Device) -> Result<cpal::SupportedStreamCo
 	choose(supported, native).ok_or_else(|| {
 		Error::Unsupported("output device offers no sample format and speaker layout we can write".into())
 	})
+}
+
+/// The buffer size to open `device` with.
+///
+/// Every host's default is a period-sized buffer except PulseAudio's, a
+/// two-second buffer the server fills in bursts: the device pulls four seconds
+/// ahead, and a new sink's writes are dropped until the next burst reads it.
+/// Ask PulseAudio for 20 ms periods, its own default request size, instead.
+#[cfg_attr(
+	not(all(
+		feature = "pulseaudio",
+		any(
+			target_os = "linux",
+			target_os = "dragonfly",
+			target_os = "freebsd",
+			target_os = "netbsd"
+		)
+	)),
+	expect(unused_variables, reason = "only the PulseAudio host needs a size")
+)]
+pub(super) fn buffer_size(device: &cpal::Device, supported: &cpal::SupportedStreamConfig) -> cpal::BufferSize {
+	// cpal has a PulseAudio host only on these targets; elsewhere the feature is a no-op.
+	#[cfg(all(
+		feature = "pulseaudio",
+		any(
+			target_os = "linux",
+			target_os = "dragonfly",
+			target_os = "freebsd",
+			target_os = "netbsd"
+		)
+	))]
+	if let (Ok(id), cpal::SupportedBufferSize::Range { min, max }) = (device.id(), supported.buffer_size())
+		&& id.host() == cpal::HostId::PulseAudio
+	{
+		return cpal::BufferSize::Fixed((supported.sample_rate() / 50).clamp(*min, *max));
+	}
+	cpal::BufferSize::Default
 }
 
 /// Pick the best of the stream configurations a device reports.

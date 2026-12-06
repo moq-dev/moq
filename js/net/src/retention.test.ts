@@ -1,13 +1,15 @@
 import { afterAll, afterEach, expect, spyOn, test } from "bun:test";
 import { type Dispose, Once } from "@moq/signals";
 import { accept, connect } from "./connection/index.ts";
+import { defined } from "./defined.test-util.ts";
 import type * as Group from "./group.ts";
 import * as Ietf from "./ietf/index.ts";
+import { hooks } from "./internal.ts";
 import * as Lite from "./lite/index.ts";
 import { createMockTransportPair } from "./mock.ts";
 import { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
-import { Timestamp } from "./time.ts";
+import { Timescale, Timestamp } from "./time.ts";
 import { wireOf } from "./wire.ts";
 
 // A subscription races its track's `closed` once per frame. These count the listeners left on
@@ -17,9 +19,9 @@ const url = new URL("https://localhost:4443/test");
 
 // Listeners attached to each Once. A `then` on a pending Once holds its listener until it
 // settles, so it is never released here.
-const attached = new Map<Once<unknown>, Set<object>>();
+const attached = new Map<Once<NonNullable<unknown> | null>, Set<object>>();
 
-function attach(once: Once<unknown>): Dispose {
+function attach(once: Once<NonNullable<unknown> | null>): Dispose {
 	const token = {};
 	let set = attached.get(once);
 	if (!set) {
@@ -39,10 +41,10 @@ function pendingListeners(): number {
 	return count;
 }
 
-const proto = Once.prototype as Once<unknown>;
+const proto = Once.prototype as Once<NonNullable<unknown> | null>;
 const { subscribe, changed, then } = proto;
 const spies = [
-	spyOn(proto, "subscribe").mockImplementation(function (this: Once<unknown>, fn) {
+	spyOn(proto, "subscribe").mockImplementation(function (this: Once<NonNullable<unknown> | null>, fn) {
 		const release = attach(this);
 		const dispose = subscribe.call(this, fn);
 		return () => {
@@ -50,7 +52,10 @@ const spies = [
 			dispose();
 		};
 	}),
-	spyOn(proto, "changed").mockImplementation(function (this: Once<unknown>, fn?: (value: unknown) => void) {
+	spyOn(proto, "changed").mockImplementation(function (
+		this: Once<NonNullable<unknown> | null>,
+		fn?: (value: unknown) => void,
+	) {
 		if (!fn) {
 			attach(this);
 			return (changed as () => Promise<unknown>).call(this);
@@ -62,7 +67,11 @@ const spies = [
 			dispose();
 		};
 	} as typeof proto.changed),
-	spyOn(proto, "then").mockImplementation(function (this: Once<unknown>, onFulfilled, onRejected) {
+	spyOn(proto, "then").mockImplementation(function (
+		this: Once<NonNullable<unknown> | null>,
+		onFulfilled,
+		onRejected,
+	) {
 		if (this.peek() === undefined) attach(this);
 		return then.call(this, onFulfilled, onRejected);
 	} as typeof proto.then),
@@ -81,9 +90,9 @@ async function session(alpn: string) {
 		accept({ transport: pair.server, url, publish: origin.consume() }),
 	]);
 
-	const broadcast = origin.createBroadcast(Path.from("test"));
-	broadcast.announce();
-	const producer = broadcast.createTrack("video");
+	const broadcastRoute = origin.route(Path.from("test"));
+	const broadcast = broadcastRoute.broadcast;
+	const producer = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
 
 	const remote = wireOf(client).consume(Path.from("test"));
 	const track = remote.track("video").subscribe().ordered();
@@ -92,8 +101,8 @@ async function session(alpn: string) {
 		track.close();
 		remote.close();
 		broadcast.close();
-		client.close();
-		server.close();
+		client.abort();
+		server.abort();
 	};
 	return { producer, track, close };
 }
@@ -111,11 +120,11 @@ async function readFrames(group: Group.Consumer, count: number): Promise<void> {
 for (const [name, alpn] of [
 	["lite-03", Lite.ALPN_03],
 	["lite-05", Lite.ALPN_05],
-	["ietf-19", Ietf.ALPN.DRAFT_19],
+	["ietf-19", Ietf.ALPN.DRAFT_18],
 ]) {
 	test(`${name}: the frames of one long group leave no listener behind`, async () => {
 		const { producer, track, close } = await session(alpn);
-		const group = producer.appendGroup();
+		const group = hooks.appendNext(producer);
 
 		group.writeFrame(frame(0));
 		const consumer = await track.nextGroup();
@@ -138,9 +147,9 @@ for (const [name, alpn] of [
 
 		const send = async (count: number, offset: number) => {
 			for (let i = 0; i < count; i++) {
-				const group = producer.appendGroup();
+				const group = hooks.appendNext(producer);
 				group.writeFrame(frame(offset + i));
-				group.close();
+				group.finish();
 				const consumer = await track.nextGroup();
 				if (!consumer) throw new Error("no group");
 				await readFrames(consumer, 1);

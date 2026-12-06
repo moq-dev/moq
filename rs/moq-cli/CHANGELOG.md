@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `moq --listen` bounds auth admission by the listener's `--listen-timeout` handshake deadline instead of a fixed ten seconds.
+
+### Fixed
+
+- A debug build of `moq` no longer overflows Windows's 1 MiB main-thread stack running `import capture` or a listening stdin import.
+
 ## [0.14.20](https://github.com/moq-dev/moq/compare/moq-cli-v0.14.19...moq-cli-v0.14.20) - 2026-12-02
 
 ### Other

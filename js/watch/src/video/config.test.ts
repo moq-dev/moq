@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
+import { yieldNow } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import { Effect, Signal } from "@moq/signals";
-import { playbackIdentity } from "./config";
-
-const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+import { waitFor } from "../wait-for.test-util.ts";
+import { playbackIdentity } from "./config.ts";
 
 function config(fields: Record<string, unknown> = {}): Catalog.VideoConfig {
 	return Catalog.VideoConfigSchema.parse({
@@ -25,24 +25,31 @@ test("metadata changes do not change the playback identity", async () => {
 		effect.get(identity);
 		runs++;
 	});
-	await flush();
+	await waitFor(
+		() => runs >= 1,
+		(value) => value,
+	);
 	expect(runs).toBe(1);
 
 	rendition.set(
 		config({
 			bitrate: 2_000_000,
-			stalled: true,
+			enabled: false,
 			codedWidth: 1280,
 			codedHeight: 720,
 			framerate: 30,
 			jitter: 33,
 		}),
 	);
-	await flush();
+	// Metadata alone should leave the playback identity unchanged.
+	await yieldNow();
 	expect(runs).toBe(1);
 
 	rendition.set(config({ codec: "avc1.640028" }));
-	await flush();
+	await waitFor(
+		() => runs >= 2,
+		(value) => value,
+	);
 	expect(runs).toBe(2);
 
 	root.close();
@@ -56,4 +63,5 @@ test("routing and decoder inputs change the playback identity", () => {
 	expect(playbackIdentity(config({ container: { kind: "loc" } }))).not.toEqual(base);
 	expect(playbackIdentity(config({ displayAspectWidth: 16, displayAspectHeight: 9 }))).not.toEqual(base);
 	expect(playbackIdentity(config({ optimizeForLatency: false }))).not.toEqual(base);
+	expect(playbackIdentity(config({ interlaced: true }))).not.toEqual(base);
 });

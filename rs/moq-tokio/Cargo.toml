@@ -5,7 +5,7 @@ authors = ["Luke Curley"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.19.38"
+version = "0.22.0"
 edition = "2024"
 rust-version.workspace = true
 
@@ -13,92 +13,94 @@ keywords = ["quic", "http3", "webtransport", "media", "live"]
 categories = ["multimedia", "network-programming", "web-programming"]
 
 [features]
-default = ["noq", "aws-lc-rs", "websocket", "tcp", "uds"]
-noq = ["_transport", "_certs", "dep:web-transport-moq", "dep:reqwest", "watch", "dep:dns-lookup"]
-# Server-side certificate handling: chains loaded from disk, self-signed generation,
-# in-memory identities, and per-SNI selection. Not one to enable on its own, since
-# nothing turns it into a listener: every QUIC backend needs it for its own TLS, and
-# so does the plain-TLS `tls::Listen::server_config` an RTMPS or HTTPS listener builds,
-# which is why the crypto-provider features below turn it on too.
-_certs = ["dep:rcgen", "dep:rustls-webpki"]
-# Private "any transport is compiled" marker. Not one to enable on its own: every
-# backend that can move bytes turns it on, and `uds` reaches it through `tcp`.
-_transport = []
-# Filesystem watcher for hot-reloading on-disk TLS certs, keys, and root CAs.
-watch = ["dep:notify"]
-# Capture qlog traces (`--*-quic-qlog <DIR>`). Off by default so production
-# builds do not pull in the qlog crate and its serde_json encoder.
-qlog = ["web-transport-moq?/qlog"]
-# The QUIC backend pulls in its crypto provider from these features (default-features
-# are off on the dependency), so a backend without aws-lc-rs/ring has no initial cipher.
-# A provider is also all it takes to sign and serve certificates, so each turns on
-# `_certs` even where there is no QUIC backend to serve them for.
-aws-lc-rs = ["_certs", "rustls/aws-lc-rs", "rcgen/aws_lc_rs", "web-transport-moq?/aws-lc-rs"]
-iroh = ["_transport", "dep:web-transport-iroh", "dep:web-transport-proto", "dep:noq-proto"]
-# LAN peer discovery over mDNS (the `mdns` module).
-mdns = ["dep:mdns-sd", "dep:hmac", "dep:sha2", "dep:subtle"]
+# A long-running process's file handling. The workspace dependency turns defaults off, so
+# each workspace crate names what it uses; moq-ffi leaves these off to stay small.
+default = ["env-filter", "toml", "watch"]
 jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
-websocket = ["_transport", "dep:qmux", "watch", "dep:dns-lookup"]
-# Plain-TCP qmux transport (`tcp://`), no TLS. Server-side and client-side.
-tcp = ["_transport", "dep:qmux", "dep:dns-lookup"]
-# Unix-domain-socket qmux transport (`unix://`), unix-only. Adds peer-credential
-# inspection on accept. Pulls in `tcp` (shares qmux's stream transport).
-uds = ["tcp", "qmux/uds"]
-ring = ["_certs", "rustls/ring", "rcgen/ring", "web-transport-moq?/ring"]
-android-logcat = ["dep:tracing-android"]
+# Test support, for dev-dependencies only: production builds never compile it, and it
+# can change in any release. It publishes `quic::driver`, the Tokio QUIC stack under the
+# MoQ transports, and `quic::web`, WebTransport over it, which tests, benches, and the
+# QUIC interop example drive directly. It also runs tests on kio's deterministic
+# simulator: inside `kio::clock::sim::run`, detached tasks spawn on it,
+# `quic::driver::sim` carries datagrams over seeded, impaired `kuic::sim::Link`s with
+# no sockets, `client::Config::sim` and `server::Config::sim` bind a `Client` or `Server`
+# on one of its hosts, and `sim::Network` routes a client's dials over in-memory links.
+# It also exposes the `decline_solicit` field of `connect::Config` and `listen::Config`,
+# which acts as a moq-transport peer without MoQ Solicit.
+test-support = ["kio/sim", "kuic/sim", "moq-net/test-support"]
+# The `ietf` field of `connect::Config` and `listen::Config`, which offers the lite-07 `ietf`
+# extension on moq-relay's own links. Private and hidden from the docs.
+_relay = ["moq-net/_relay"]
+# Reload TLS files and QUIC-LB peers when they change on disk, and publish `watch`. Without
+# it, those files are read once at startup.
+watch = ["dep:notify"]
+# Read TOML files: a config file merged under the command line and environment
+# (`cli::Merge`), and a QUIC-LB peers file.
+toml = ["dep:toml"]
+# Accept span and field directives in `RUST_LOG` through `EnvFilter`, which needs a regex
+# engine. Without it, `Log::init` deliberately takes only levels and `target=level`.
+env-filter = ["tracing-subscriber/env-filter"]
 
 [dependencies]
 bytes = "1"
 # Family-restricted `getaddrinfo`, so the AAAA and A queries can be issued separately
 # (RFC 8305 section 3) while still going through the system resolver.
-dns-lookup = { version = "4", optional = true }
+dns-lookup = "4"
 futures = "0.3"
 hex = { workspace = true }
-hmac = { workspace = true, optional = true }
-humantime = "2.3"
-mdns-sd = { workspace = true, optional = true }
-
-moq-net = { workspace = true }
-moq-sock = { workspace = true }
-# iroh runs on upstream noq, not the moq-noq fork, and re-exports only the
-# ControllerFactory trait, not the concrete congestion configs. Version matched to
-# the copy iroh pulls in.
-noq-proto = { workspace = true, optional = true }
-notify = { version = "8", optional = true }
-qmux = { workspace = true, features = ["wss", "tls", "tcp"], optional = true }
+http = "1"
+# Parses the WebSocket upgrade response without reading past it.
+httparse = { workspace = true }
+humantime = { workspace = true }
+humantime-serde = { workspace = true }
+kio = { workspace = true, features = ["async", "runtime"] }
+kongest = { workspace = true }
+# The QUIC state machine `quic::driver` drives, on the shared rustls provider.
+kuic = { workspace = true, features = ["_quiesce"] }
+kuic-sock = { workspace = true }
+mdns-sd = { workspace = true }
+# The shared rustls provider, the process default (rind's when none is), re-exported as `crypto`.
+# Needs no moq-net.
+moq-crypto = { workspace = true, features = ["provider"] }
+moq-net = { workspace = true, features = ["async"] }
+notify = { version = "9", optional = true }
+qmux = { workspace = true }
 rand = "0.10.1"
-rcgen = { version = "0.14", default-features = false, optional = true }
-reqwest = { version = "0.13", default-features = false, optional = true }
-rustls = "0.23"
+rcgen = { workspace = true }
+reqwest = { version = "0.13", default-features = false }
+rind = { workspace = true }
+rind-rcgen = { workspace = true }
+rustc-hash = { workspace = true }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 # OS-native server-cert verifier for the rustls backend.
 rustls-platform-verifier = "0.7"
-rustls-webpki = { version = "0.103", features = ["aws-lc-rs"], optional = true }
+rustls-webpki = { version = "0.103", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_with = { version = "3", features = ["hex"] }
-sha2 = { workspace = true, optional = true }
-subtle = { workspace = true, optional = true }
 thiserror = "2"
-tikv-jemalloc-ctl = { version = "0.6", optional = true }
-tikv-jemallocator = { version = "0.6", features = ["profiling", "unprefixed_malloc_on_supported_platforms"], optional = true }
-time = "0.3"
+# `stats` builds jemalloc's counters, which each SIGUSR1 logs as the exact live heap.
+tikv-jemalloc-ctl = { version = "0.7", features = ["stats"], optional = true }
+tikv-jemallocator = { version = "0.7", features = ["profiling", "unprefixed_malloc_on_supported_platforms"], optional = true }
+time = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
-toml = { workspace = true }
+# The TLS stream `tcp::TlsAcceptor` accepts from a listener sharing its port.
+tokio-rustls = { workspace = true }
+# The WebSocket upgrade's HTTP handshake; qmux runs the frames after it.
+tokio-tungstenite = { workspace = true, features = ["handshake"] }
+toml = { workspace = true, optional = true }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = "0.3"
 url = { version = "2", features = ["serde"] }
-usage = { workspace = true, features = ["config"] }
-web-transport-iroh = { workspace = true, optional = true }
-web-transport-moq = { workspace = true, optional = true }
-web-transport-proto = { workspace = true, optional = true }
-web-transport-trait = { workspace = true }
-x509-parser = "0.18"
+usage-rs = { workspace = true, features = ["config"] }
+web-transport-proto = { workspace = true }
+x509-parser = { workspace = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # Android's platform verifier needs a JNI handle to the app Context (see
 # `tls::init_android`); jni is the bridge. Until init runs, verification falls
 # back to the bundled Mozilla roots.
-jni = "0.22"
-tracing-android = { version = "0.2", optional = true }
+jni = { workspace = true }
+tracing-android = "0.2"
 webpki-roots = "1"
 
 [target.'cfg(unix)'.dependencies]
@@ -110,18 +112,42 @@ libc = { workspace = true }
 anyhow = "1"
 bytes = "1"
 chrono = "0.4"
+criterion = { package = "bench-harness", path = "../bench-harness" }
 # Use the channel type behind `mdns_sd::Receiver` so the mDNS readiness gate can
 # be driven with synthetic daemon events.
 flume = "0.12"
-rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs"] }
+kio = { path = "../kio", features = ["manual", "sim"] }
+# A bufferbloated path for the receive-credit tests and benchmark.
+moq-shaper = { path = "../moq-shaper" }
+# The tests drive the QUIC driver directly and run sessions on the simulator. Only
+# `test-support`, so a test build keeps the features it was asked for.
+moq-tokio = { path = ".", default-features = false, features = ["test-support"] }
+pem = { workspace = true }
+rcgen = { workspace = true, features = ["pem"] }
+# rustls without a provider, as another crate in the graph may build it, so the default test build covers an
+# `http://` dial's certificate fetch with no process default installed.
+reqwest = { workspace = true, features = ["rustls-no-provider"] }
+rind-rcgen = { workspace = true }
+rind-rustls = { workspace = true }
+# The shared lite-07 range table, which the JavaScript relay's copy runs through.
+serde_json = { workspace = true }
+# Sockets a test holds or inspects: which ones the process still holds, so the
+# worker tests can prove a stopped group closed its own, and port reservations
+# that never listen, so a test needn't release a port another test could take.
+socket2 = { workspace = true, features = ["all"] }
 tempfile = "3"
+# Runs the tests that need a variable set in a child process given it.
+test-env = { path = "../test-env" }
 # test-util adds tokio::time::pause/auto-advance for the time-dependent tests.
 tokio = { workspace = true, features = ["test-util"] }
 tokio-rustls = { workspace = true }
 toml = "1.1"
-tracing-test = { workspace = true, features = ["no-env-filter"] }
+tracing-test = { workspace = true }
+workspace-hack = { path = "../workspace-hack" }
 
-# Which sockets the process still holds, so the worker tests can prove a stopped
-# group closed its own without rebinding a port another test could take.
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-socket2 = { workspace = true, features = ["all"] }
+# Stream fanout through the driver on localhost, swept over streams per connection.
+[[bench]]
+name = "fanout"
+harness = false
+[lints]
+workspace = true

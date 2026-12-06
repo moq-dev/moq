@@ -3,9 +3,28 @@
 # ignored because it shadows a built-in. Narrowing `default-members` to moq-cli
 # would work, but that list is what scopes `just check` and `cargo semver-checks`.
 [alias]
-moq = ["run", "--bin", "moq", "--"]
+# Strings override enclosing checkouts' aliases; lists concatenate them.
+moq = "run --bin moq --"
+# `cargo build-ffi` is the one definition of moq-ffi's default build, which every
+# binding loads from the shared target directory: `openh264`, as releases ship
+# it. Append a profile, `--target`, or `--lib`, never features. A cdylib's file
+# name carries no feature hash, so a build with other features replaces
+# `libmoq_ffi.so` under everyone reading it; such a build takes a target
+# directory of its own (`target/ffi-testing`, shared by py and dart for their
+# `testing` builds).
+# Aliases resolve from the working directory, so run it inside the checkout.
+build-ffi = "build --locked --package moq-ffi --features openh264"
 
-# Browser/WASM (moq-wasm). getrandom needs its wasm_js backend, and web-sys's
-# WebTransport bindings are behind the unstable cfg.
-[target.wasm32-unknown-unknown]
-rustflags = ["--cfg", "getrandom_backend=\"wasm_js\"", "--cfg=web_sys_unstable_apis"]
+# Android links the NDK's C++ runtime statically, so the bindings ship no
+# libc++_shared.so. OpenH264 is the only C++ in the graph, and moq-ffi exports
+# only C symbols, so its private copy never meets an app's own C++ runtime. cc
+# links `c++_static` but not the C++ ABI library it needs, so the link adds that,
+# and `--no-undefined` fails the link rather than the app's `dlopen` if anything
+# is still missing.
+[env]
+CXXSTDLIB_aarch64_linux_android = "c++_static"
+CXXSTDLIB_armv7_linux_androideabi = "c++_static"
+CXXSTDLIB_x86_64_linux_android = "c++_static"
+
+[target.'cfg(target_os = "android")']
+rustflags = ["-C", "link-arg=-lc++abi", "-C", "link-arg=-Wl,--no-undefined"]

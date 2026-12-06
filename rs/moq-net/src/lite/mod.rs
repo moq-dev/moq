@@ -4,48 +4,78 @@
 //!
 //! Specification: [<https://github.com/moq-dev/drafts>]
 
+#![cfg_attr(
+	not(feature = "async"),
+	allow(
+		dead_code,
+		unused_imports,
+		reason = "private codec entry points remain testable when their session callers are absent"
+	)
+)]
+
+#[cfg(all(test, feature = "async"))]
+mod accounting_model;
 mod announce;
+mod auth;
+#[cfg(test)]
+mod bounds_tests;
 mod compress;
+#[cfg(test)]
+mod corpus;
 mod datagram;
-mod fetch;
+pub(crate) mod error;
 mod goaway;
 mod group;
+mod identity;
+pub(crate) mod ietf;
 mod info;
 pub mod message;
+#[cfg(all(test, feature = "async"))]
+mod meta_tests;
 mod parameters;
-mod priority;
+pub(crate) mod priority;
 mod probe;
+#[cfg(feature = "async")]
 mod publisher;
+#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
+pub use publisher::{CoverageBench, UpdateBench};
+#[cfg(feature = "async")]
+pub(crate) mod replay;
+#[cfg(feature = "async")]
 mod session;
 mod setup;
 mod stream;
 mod subscribe;
+#[cfg(feature = "async")]
 mod subscriber;
-#[cfg(test)]
+#[cfg(all(test, feature = "async"))]
 pub(crate) mod test_transport;
 mod track;
+mod tracks;
 mod version;
 
 pub use announce::*;
+pub use auth::*;
 pub(crate) use compress::*;
-#[allow(unused_imports)]
 pub use datagram::*;
-#[allow(unused_imports)]
-pub use fetch::*;
-#[allow(unused_imports)]
 pub use goaway::*;
 pub use group::*;
 pub use info::*;
 pub use message::Message;
 pub use parameters::*;
 pub use probe::*;
+#[cfg(feature = "async")]
 use publisher::*;
+#[cfg(feature = "async")]
 pub(super) use session::*;
-#[allow(unused_imports)]
 pub use setup::*;
 pub use stream::*;
 pub use subscribe::*;
+#[cfg(feature = "async")]
 use subscriber::*;
-#[allow(unused_imports)]
+// The fuzz harness drives a group stream's ingest directly.
+#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
+pub(crate) use subscriber::FrameIngest;
 pub use track::*;
+pub use tracks::*;
 pub use version::Version;

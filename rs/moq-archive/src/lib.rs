@@ -1,35 +1,107 @@
-//! Versioned hang recording objects on any [`object_store::ObjectStore`].
+//! Broadcast archives on any [`object_store::ObjectStore`].
 //!
-//! The crate owns the portable layout and codecs: percent-encoded track names, `.info` JSON,
-//! the binary segment envelope, and put/get/list/delete. Callers that need runtime dispatch
-//! supply `Arc<dyn ObjectStore>`; the archive API itself stays generic.
+//! A [`Producer`] stores every track of one broadcast under a key prefix the host picks, and a
+//! [`Consumer`] serves that prefix back as an ordinary `moq_net` broadcast. Callers that need runtime
+//! dispatch supply `Arc<dyn ObjectStore>`; the archive API itself stays generic.
 //!
-//! Group bounds are finite inclusive ranges in first-to-last order:
+//! # Layout
+//!
+//! A [`Producer`] writes, under its prefix:
+//!
+//! - `<track>/.info`: the track's properties as JSON, `{"version":2,"priority":0,"timescale":1000}`,
+//!   written before its first object. `timescale` is absent on an untimed track. Properties never
+//!   change for a track name. The source's max age is not stored: it bounds the live cache, not
+//!   the archive.
+//! - `<track>/<group>-<frame>`: an object, keyed by its first group's start and the index of its
+//!   first frame within that group. Each field is 19 zero-padded decimal digits, so a sorted
+//!   listing is content order; on a timed track a group's start is its time in the track's
+//!   timescale, so the same listing answers time lookups, and there is no index object. A group
+//!   may split between frames across objects, which the frame index keeps unique and ordered.
+//!   Every object is written once. If the last frame already flushed when the group declares
+//!   its end, a separate object contains only that end and takes the next unused frame index.
+//! - `<track>/end`: the track's clean end, `{"finish":{"group":5,"frame":0}}` for that exclusive
+//!   position. A track whose last run stopped without finishing has none, and a completed
+//!   archive's replay ends it cleanly just past its newest stored group. A later run that
+//!   continues the track deletes it first. It sorts after every object key, and DVR pruning never
+//!   deletes it.
+//! - `.end`, empty: the broadcast ended and no track will be added. It is written after every
+//!   track's `end`; without it the archive is still growing, or its producer stopped early.
+//!
+//! The producer writes `.info` and objects create-only (`If-None-Match: *` on S3), so a write that
+//! collides with different stored content fails, with [`Error::Conflict`] or a property mismatch,
+//! instead of replacing it. On a store without conditional create, a host that guarantees its
+//! producer is the prefix's only writer sets [`producer::Config::exclusive`] to write them with
+//! plain PUTs instead.
+//!
+//! `<track>` is the track name percent-encoded as one segment: everything but `A-Z a-z 0-9 _ -`
+//! is escaped with uppercase hex, so a name holding `/` stays one segment and none starts with
+//! `.`. A reader refuses a segment that is not in this canonical form.
+//!
+//! An object is a table followed by every payload in order. Table fields are QUIC varints
+//! except for the 64-bit big-endian end:
+//!
+//! ```text
+//! Object {
+//!   Version (i) = 2,
+//!   Frame Start (i),      // the first group's first frame index, or the next unused index
+//!   Entry Count (i),
+//!   Entry (..) ...,
+//!   Payload (..),         // every frame's bytes, in table order
+//! }
+//!
+//! Entry {
+//!   Group Start (i),      // absolute for the first entry, then current - previous - 1
+//!   End Present (i),      // 0 or 1
+//!   [End (64)],           // absolute exclusive presentation end, in the track's units
+//!   Frame Count (i),      // 0 only in an end-only object
+//!   Frame (..) ...,
+//! }
+//!
+//! Frame {
+//!   [Timestamp (i)],      // absolute, exactly when the track's .info declares a timescale
+//!   Length (i),
+//! }
 //! ```
-//! let key = moq_archive::Key::groups("video", 5..=7)?;
-//! assert_eq!(key.track(), "video");
-//! # Ok::<(), moq_archive::Error>(())
-//! ```
+//!
+//! An end-only object has one entry with a declared end and a nonzero Frame Start.
+//!
+//! Track `.info` version 2 is independent of the binary object version. JSON readers ignore
+//! unknown members, so writers can add members that readers can safely skip.
+//! Additions to the binary layout take a new per-object version. Readers decode versions
+//! `2..=VERSION` and reject versions outside that range with [`Error::Version`].
+//! Deploy readers that support a new version before a later release starts writing that version.
+//!
+//! An archive records stream tracks only. A datagram track is live-only, so a broadcast's
+//! archive holds none of its datagram tracks.
 
-pub use object_store;
+#![warn(missing_docs)]
 
+pub mod consumer;
 mod error;
+/// Test support for the `fuzz/` harness: the target body and its seeds.
+#[cfg(any(test, feature = "fuzz"))]
+pub mod fuzz;
+/// The `.info` object holding a track's immutable properties.
 pub mod info;
+mod layout;
+#[cfg(test)]
+mod mock;
 mod path;
-pub mod segment;
-pub mod store;
+pub mod producer;
+/// The object store and key prefix an archive lives under.
+mod store;
 
+pub use consumer::Consumer;
 pub use error::{Error, Result};
 pub use info::Info;
-pub use path::Key;
-pub use segment::{Frame, Group, Object};
+pub use producer::Producer;
 pub use store::Store;
 
-/// Recording format version written into `.info` and the binary envelope.
-pub const VERSION: u64 = 1;
+/// The current binary object version.
+pub const VERSION: u64 = 2;
 
-/// Largest group, segment, or timestamp value the format allows (`2^53 - 1`).
+/// Largest group start, frame index, or frame timestamp the format allows (`2^53 - 1`).
 pub const ID_MAX: u64 = (1 << 53) - 1;
 
-/// Decimal width of group and segment ID filename fields.
+/// Decimal width of each object key field.
 pub(crate) const ID_WIDTH: usize = 19;

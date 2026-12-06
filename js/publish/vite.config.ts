@@ -1,24 +1,34 @@
+import { libav } from "@moq/common/vite-plugin-libav";
+import { worklet } from "@moq/common/vite-plugin-worklet";
 import { resolve } from "path";
 import { defineConfig } from "vite";
-import { workletInline } from "../common/vite-plugin-worklet";
+import { lazyMedia } from "./bundle.ts";
+
+// The private workspace packages bundled into this one.
+const BUNDLED = ["@moq/browser", "@moq/ui", "@moq/video"];
+const bundled = (id: string) => BUNDLED.some((name) => id === name || id.startsWith(`${name}/`));
 
 export default defineConfig({
-	plugins: [workletInline()],
+	plugins: [worklet(), libav(), lazyMedia()],
 	build: {
 		lib: {
 			entry: {
-				index: resolve(__dirname, "src/index.ts"),
-				element: resolve(__dirname, "src/element.ts"),
-				"ui/element": resolve(__dirname, "src/ui/element.ts"),
-				"support/index": resolve(__dirname, "src/support/index.ts"),
-				"support/element": resolve(__dirname, "src/support/element.ts"),
+				index: resolve(import.meta.dirname, "src/index.ts"),
+				element: resolve(import.meta.dirname, "src/element.ts"),
+				"ui/element": resolve(import.meta.dirname, "src/ui/element.ts"),
+				"support/index": resolve(import.meta.dirname, "src/support/index.ts"),
+				"support/element": resolve(import.meta.dirname, "src/support/element.ts"),
 			},
 			formats: ["es"],
 		},
 		rollupOptions: {
-			// Keep every @moq workspace dep (and its subpaths, e.g. @moq/signals/dom)
-			// external so consumers dedupe against their own copy instead of bundling ours.
-			external: (id) => id.startsWith("@moq/"),
+			// Keep every published @moq dep (and its subpaths) external
+			// so consumers dedupe against their own copy instead of bundling ours. The private
+			// workspace packages are never published, so they are bundled.
+			// The libav polyfill stays external so a page running both @moq/watch and
+			// @moq/publish loads one copy.
+			external: (id) =>
+				(id.startsWith("@moq/") && !bundled(id)) || id === "@kixelated/libavjs-webcodecs-polyfill",
 		},
 		sourcemap: true,
 		target: "esnext",

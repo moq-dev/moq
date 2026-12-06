@@ -8,9 +8,9 @@ async function main() {
 	const origin = new Moq.Origin.Producer();
 	const connection = new Moq.Connection({ url, consume: origin });
 
-	// Wait for a broadcast that may not exist yet. `consume` would subscribe blind and get reset
+	// Wait for a broadcast that may not exist yet. a plain `request` would subscribe blind and get reset
 	// if nobody is publishing the path; this waits for the announcement instead.
-	const broadcast = origin.request(Moq.Path.from("my-broadcast"), { announced: true });
+	const broadcast = origin.follow(Moq.Path.from("my-broadcast"));
 
 	const effect = new Effect();
 	effect.run((effect) => {
@@ -23,14 +23,15 @@ async function main() {
 		}
 
 		console.log("broadcast is live");
-		const track = active.track("chat").subscribe({ priority: 0 });
+		const track = active.track("chat").subscribe();
 		effect.cleanup(() => track.close());
 
 		effect.spawn(async () => {
 			for (;;) {
-				const group = await effect.race(track.recvGroup());
+				const group = await effect.race([track.recvGroup()]);
 				if (!group) break;
-				console.log("received:", await group.readString());
+				const frame = await group.readFrame();
+				if (frame) console.log("received:", new TextDecoder().decode(frame.payload));
 			}
 		});
 	});

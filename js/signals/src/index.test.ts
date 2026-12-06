@@ -1,4 +1,6 @@
 import { describe, expect, spyOn, test } from "bun:test";
+import { Duration, type Installed, Instant, now, yieldNow } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { Computed, type Dispose, Effect, type GetPromise, Once, race, Signal } from "./index.ts";
 
 const NO_SUBSCRIPTION_WARNING = "Effect did not subscribe to any signals; it will never rerun.";
@@ -9,6 +11,17 @@ const flush = () => new Promise<void>((resolve) => queueMicrotask(resolve));
 async function settle(times = 5): Promise<void> {
 	for (let i = 0; i < times; i++) await flush();
 }
+
+test("a closed effect never calls new subscribers", async () => {
+	const effect = new Effect();
+	const signal = new Signal(1);
+	let calls = 0;
+	effect.close();
+	effect.watch(signal, () => calls++);
+	signal.set(2);
+	await settle();
+	expect(calls).toBe(0);
+});
 
 describe("Signal", () => {
 	test("peek returns the current value synchronously after set", () => {
@@ -82,6 +95,351 @@ describe("Signal", () => {
 		expect(seen).toEqual([{ a: 2 }]);
 		dispose();
 	});
+
+	test("clock values compare by value, nested or not", async () => {
+		const signal = new Signal({ delay: Duration.millis(5) });
+		let notified = 0;
+		const dispose = signal.subscribe(() => notified++);
+
+		signal.set({ delay: Duration.micros(5000) });
+		await settle();
+		expect(notified).toBe(0);
+
+		signal.set({ delay: Duration.millis(6) });
+		await settle();
+		expect(notified).toBe(1);
+		dispose();
+	});
+
+	test("deep equality sees structure that reads as undefined", async () => {
+		const signal = new Signal<unknown>(new Array(1));
+		let notified = 0;
+		const dispose = signal.subscribe(() => notified++);
+
+		// Each step against the previous value: whether a renamed key, a length, or a hole notifies.
+		const steps: [unknown, boolean][] = [
+			[new Array(2), true],
+			[[undefined, undefined], true],
+			[{ left: undefined }, true],
+			[{ right: undefined }, true],
+			[{ right: undefined }, false],
+			[Number.NaN, true],
+			[Number.NaN, false],
+		];
+		for (const [value, notifies] of steps) {
+			const before = notified;
+			signal.set(value);
+			await settle();
+			expect(notified - before, `set(${String(value)})`).toBe(notifies ? 1 : 0);
+		}
+		dispose();
+	});
+
+	test("a listener added after an unobserved write is not notified", async () => {
+		const signal = new Signal(0);
+		const first = signal.subscribe(() => {});
+		signal.set(1); // queues a flush
+		first();
+		signal.set(2); // nobody listens, so this drops the capture
+
+		const seen: number[] = [];
+		const dispose = signal.subscribe((v) => seen.push(v));
+		await settle();
+		expect(seen).toEqual([]); // it subscribed at 2, which never changed
+		dispose();
+	});
+
+	test("update notifies only on a change, like set", async () => {
+		const signal = new Signal({ n: 1 });
+		const seen: { n: number }[] = [];
+		const dispose = signal.subscribe((v) => seen.push(v));
+
+		signal.update((v) => v);
+		signal.update((v) => ({ ...v }));
+		await settle();
+		expect(seen).toEqual([]);
+
+		signal.update((v) => ({ n: v.n + 1 }));
+		await settle();
+		expect(seen).toEqual([{ n: 2 }]);
+
+		// An in-place change returned as the same object is no change to compare.
+		signal.update((v) => {
+			v.n++;
+			return v;
+		});
+		await settle();
+		expect(seen).toHaveLength(1);
+		dispose();
+	});
+
+	test("mutate notifies once per call, even when nothing changed", async () => {
+		const signal = new Signal<number[]>([]);
+		let notified = 0;
+		const dispose = signal.subscribe(() => notified++);
+
+		expect(signal.mutate((v) => v.push(1))).toBe(1);
+		await settle();
+		expect(notified).toBe(1);
+
+		signal.mutate(() => {});
+		await settle();
+		expect(notified).toBe(2);
+		expect(signal.peek()).toEqual([1]);
+		dispose();
+	});
+
+	test("proxy forwards a change made in place", async () => {
+		const src = new Signal<number[]>([]);
+		const dst = new Signal<number[]>([1]);
+		const effect = new Effect();
+		effect.proxy(dst, src);
+		const seen: number[][] = [];
+		const dispose = dst.subscribe((v) => seen.push([...v]));
+
+		src.mutate((v) => v.push(2));
+		await settle();
+		expect(seen.at(-1)).toEqual([2]);
+
+		const before = seen.length;
+		src.mutate((v) => v.push(3));
+		await settle();
+		expect(seen.length).toBe(before + 1);
+		expect(seen.at(-1)).toEqual([2, 3]);
+		dispose();
+		effect.close();
+	});
+
+	test("a forced set of an equal value notifies once", async () => {
+		const signal = new Signal("jump");
+		const seen: string[] = [];
+		const dispose = signal.subscribe((v) => seen.push(v));
+
+		signal.set("jump", true);
+		signal.set("jump", true);
+		await settle();
+		expect(seen).toEqual(["jump"]);
+
+		signal.set("jump");
+		await settle();
+		expect(seen).toEqual(["jump"]);
+		dispose();
+	});
+
+	test("cyclic and very deep values compare without throwing", async () => {
+		const cyclic = () => {
+			const value: { self?: unknown; n: number } = { n: 1 };
+			value.self = value;
+			return value;
+		};
+		const deep = () => {
+			let value: unknown = 0;
+			for (let i = 0; i < 100_000; i++) value = { value };
+			return value;
+		};
+
+		const signal = new Signal<unknown>(cyclic());
+		let notified = 0;
+		const dispose = signal.subscribe(() => notified++);
+		const errors = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			// Past the depth bound, equal values compare unequal: an extra notification is safe.
+			signal.set(cyclic());
+			await settle();
+			signal.set(deep());
+			await settle();
+			signal.set(deep());
+			await settle();
+			expect(notified).toBe(3);
+			expect(errors).not.toHaveBeenCalled();
+		} finally {
+			errors.mockRestore();
+			dispose();
+		}
+	});
+
+	test("watch delivers the current value once, even when a write lands first", async () => {
+		const signal = new Signal(0);
+		const seen: number[] = [];
+		const dispose = signal.watch((v) => seen.push(v));
+		signal.set(1);
+		await settle();
+		expect(seen).toEqual([1]);
+
+		signal.set(2);
+		await settle();
+		expect(seen).toEqual([1, 2]);
+		dispose();
+	});
+
+	test("watch delivers the current value once when a flush is already queued", async () => {
+		const signal = new Signal(0);
+		const other = signal.subscribe(() => {});
+		signal.set(1);
+		const seen: number[] = [];
+		const dispose = signal.watch((v) => seen.push(v));
+		await settle();
+		expect(seen).toEqual([1]);
+		dispose();
+		other();
+	});
+
+	test("watch delivers the current value when a queued flush nets no change", async () => {
+		const signal = new Signal(0);
+		const seen: number[] = [];
+		const dispose = signal.watch((v) => seen.push(v));
+		signal.set(1);
+		signal.set(0);
+		await settle();
+		expect(seen).toEqual([0]);
+		dispose();
+	});
+
+	test("disposing a watch right away cancels its first delivery", async () => {
+		const signal = new Signal(0);
+		const seen: number[] = [];
+		signal.watch((v) => seen.push(v))();
+		await settle();
+		expect(seen).toEqual([]);
+	});
+
+	test("a value set back reaches a listener that saw the middle value", async () => {
+		const signal = new Signal(0);
+		const before: number[] = [];
+		const old = signal.subscribe((v) => before.push(v));
+		signal.set(1);
+
+		// Both register while 1 stands, so the return to 0 is a change for them.
+		const during: number[] = [];
+		const sub = signal.subscribe((v) => during.push(v));
+		const waited = signal.changed();
+		signal.set(0);
+
+		await settle();
+		expect(before).toEqual([]); // it saw 0, which never changed
+		expect(during).toEqual([0]);
+		expect(await waited).toBe(0);
+		old();
+		sub();
+	});
+
+	test("a listener already registered keeps the value it saw before the batch", async () => {
+		const signal = new Signal(0);
+		const seen: number[] = [];
+		const fn = (v: number) => seen.push(v);
+		const dispose = signal.subscribe(fn);
+		signal.set(1);
+		signal.subscribe(fn); // re-adding changes nothing: it saw 0
+		signal.set(0);
+
+		await settle();
+		expect(seen).toEqual([]);
+		dispose();
+	});
+
+	test("a waiter registered by a subscriber waits for the next change", async () => {
+		const signal = new Signal(0);
+		const seen: number[] = [];
+		const dispose = signal.subscribe(() => {
+			if (seen.length === 0) signal.changed((v) => seen.push(v));
+		});
+		signal.set(1);
+		await settle();
+		expect(seen).toEqual([]);
+
+		signal.set(2);
+		await settle();
+		expect(seen).toEqual([2]);
+		dispose();
+	});
+
+	test("a waiter cancelled during a flush stays cancelled", async () => {
+		for (const back of [0, 3]) {
+			const signal = new Signal(0);
+			const keep = signal.subscribe(() => {});
+			signal.set(1);
+			let cancel = () => {};
+			// Sees 1, so the flush reaches it even when the value goes back to 0.
+			const sub = signal.subscribe(() => cancel());
+			signal.set(back);
+			const fired: number[] = [];
+			cancel = signal.changed((v) => fired.push(v));
+			await settle();
+
+			signal.set(2);
+			await settle();
+			expect(fired).toEqual([]);
+			keep();
+			sub();
+		}
+	});
+
+	test("a waiter keeps its own baseline when its callback also subscribes mid-batch", async () => {
+		const signal = new Signal(0);
+		const seen: number[] = [];
+		const fn = (v: number) => seen.push(v);
+		signal.changed(fn); // saw 0
+		signal.set(1);
+		const dispose = signal.subscribe(fn); // saw 1
+		signal.set(0);
+
+		await settle();
+		expect(seen).toEqual([0]); // the subscriber only; the waiter saw 0 and keeps waiting
+
+		signal.set(2);
+		await settle();
+		expect(seen).toEqual([0, 2, 2]);
+		dispose();
+	});
+
+	test("a waiter cancelled and registered again during a flush waits for the next change", async () => {
+		const signal = new Signal(0);
+		const fired: number[] = [];
+		const fn = (v: number) => fired.push(v);
+		let cancel = signal.changed(fn);
+		let renewed = false;
+		const dispose = signal.subscribe(() => {
+			if (renewed) return;
+			renewed = true;
+			cancel();
+			cancel = signal.changed(fn);
+		});
+
+		signal.set(1);
+		await settle();
+		expect(fired).toEqual([]);
+
+		signal.set(2);
+		await settle();
+		expect(fired).toEqual([2]);
+		dispose();
+	});
+
+	test("a stale dispose leaves a newer waiter with the same callback", async () => {
+		const signal = new Signal(0);
+		const fired: number[] = [];
+		const fn = (v: number) => fired.push(v);
+		const stale = signal.changed(fn);
+		signal.set(1);
+		await settle();
+		signal.changed(fn);
+		stale();
+
+		signal.set(2);
+		await settle();
+		expect(fired).toEqual([1, 2]);
+	});
+
+	test("any number of subscribers is legitimate", async () => {
+		const signal = new Signal(0);
+		let notified = 0;
+		const disposes = Array.from({ length: 1000 }, () => signal.subscribe(() => notified++));
+
+		signal.set(1);
+		await settle();
+		expect(notified).toBe(1000);
+		for (const dispose of disposes) dispose();
+	});
 });
 
 describe("Effect", () => {
@@ -108,6 +466,29 @@ describe("Effect", () => {
 		name.set("signals");
 		await settle();
 		expect(seen).toEqual(["world", "signals"]);
+		effect.close();
+	});
+
+	test("reruns when a signal flips back after the effect read the middle value", async () => {
+		const t = new Signal(0);
+		const s = new Signal(0);
+		const seen: [number, number][] = [];
+		const effect = new Effect((e) => {
+			seen.push([e.get(t), e.get(s)]);
+		});
+		await settle();
+
+		// Microtasks run: t's flush, s.set(1), the effect's rerun reading s = 1, s.set(0), and
+		// then s's flush, whose net change is zero though the rerun saw 1.
+		t.set(1);
+		queueMicrotask(() => {
+			queueMicrotask(() => s.set(0));
+			s.set(1);
+		});
+		await settle(10);
+
+		expect(s.peek()).toBe(0);
+		expect(seen.at(-1)).toEqual([1, 0]);
 		effect.close();
 	});
 
@@ -178,6 +559,23 @@ describe("Effect", () => {
 
 		parent.close();
 		expect(log.sort()).toEqual(["a", "b"]);
+	});
+
+	test("event types the listener from the target's on<type> handler", async () => {
+		class Pinger extends EventTarget {
+			onping: ((event: Event & { count: number }) => void) | null = null;
+		}
+		const target = new Pinger();
+		const counts: number[] = [];
+		const effect = new Effect((e) => {
+			e.event(target, "ping", (event) => counts.push(event.count));
+			// A type without a handler falls back to the generic listener's Event.
+			e.event(target, "pong", (event) => event satisfies Event);
+		});
+		await settle();
+		target.dispatchEvent(Object.assign(new Event("ping"), { count: 7 }));
+		expect(counts).toEqual([7]);
+		effect.close();
 	});
 
 	test("event-only effects do not warn and remove listeners on close", async () => {
@@ -312,6 +710,35 @@ describe("Effect", () => {
 		}
 	});
 
+	test("teardown runs last-in, first-out, nested effects included", async () => {
+		// Something registered later may depend on something registered earlier, such as a nested
+		// effect using its parent's connection, so it has to be released first.
+		const sig = new Signal(0);
+		const order: string[] = [];
+		const effect = new Effect((inner) => {
+			inner.get(sig);
+			inner.cleanup(() => order.push("first"));
+			inner.run((nested) => {
+				nested.cleanup(() => order.push("nested first"));
+				nested.cleanup(() => order.push("nested second"));
+			});
+			inner.cleanup(() => order.push("third"));
+		});
+
+		try {
+			await settle();
+			sig.set(1);
+			await settle();
+
+			expect(order).toEqual(["third", "nested second", "nested first", "first"]);
+			order.length = 0;
+		} finally {
+			effect.close();
+		}
+
+		expect(order).toEqual(["third", "nested second", "nested first", "first"]);
+	});
+
 	test("a cleanup registered during close still runs", async () => {
 		// Teardown that cascades still completes: `cleanup` appends onto the list close() is
 		// draining rather than dropping it on the floor.
@@ -375,17 +802,17 @@ describe("Effect", () => {
 	});
 
 	test("closing from a rerun cleanup runs each teardown once", async () => {
-		// `#run` and `close` share one drain, so a cleanup that closes the effect hands off at the
-		// cursor rather than starting a second pass over callbacks that already ran.
+		// `#run` and `close` share one drain, so a cleanup that closes the effect keeps popping the
+		// same list rather than starting a second pass over callbacks that already ran.
 		const sig = new Signal(0);
 		const ran: string[] = [];
 		const effect = new Effect((inner) => {
 			inner.get(sig);
+			inner.cleanup(() => ran.push("b"));
 			inner.cleanup(() => {
 				ran.push("a");
 				inner.close();
 			});
-			inner.cleanup(() => ran.push("b"));
 		});
 
 		try {
@@ -433,19 +860,18 @@ describe("Effect", () => {
 	});
 
 	test("cancelling a nested run during teardown does not skip the next cleanup", async () => {
-		// The disposer `run` hands back removes itself from the parent. Doing that by splicing
-		// shifts every later entry down, stepping the drain's cursor over a cleanup that has not
-		// run yet, so it never fires and leaks whatever it owned.
+		// The disposer `run` hands back removes itself from the parent while that list is being
+		// drained. The cleanup still pending below it must not be stepped over or leaked.
 		const sig = new Signal(0);
 		const ran: string[] = [];
 		const effect = new Effect((inner) => {
 			inner.get(sig);
+			inner.cleanup(() => ran.push("first"));
 			const dispose = inner.run(() => {});
 			inner.cleanup(() => {
-				ran.push("middle");
+				ran.push("last");
 				dispose();
 			});
-			inner.cleanup(() => ran.push("last"));
 		});
 
 		try {
@@ -453,7 +879,7 @@ describe("Effect", () => {
 			sig.set(1);
 			await settle();
 
-			expect(ran).toEqual(["middle", "last"]);
+			expect(ran).toEqual(["last", "first"]);
 		} finally {
 			effect.close();
 		}
@@ -513,16 +939,8 @@ describe("Effect", () => {
 		let lateAbort: boolean | undefined;
 		let immediate: boolean | undefined;
 
-		// Fire the 5s timer by hand instead of waiting five real seconds for it.
-		let elapsed5s: (() => void) | undefined;
-		const realSetTimeout = globalThis.setTimeout;
-		const timer = spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => void, ms?: number) => {
-			if (ms === 5000) {
-				elapsed5s = fn;
-				return 0 as unknown as ReturnType<typeof setTimeout>;
-			}
-			return realSetTimeout(fn, ms);
-		}) as typeof setTimeout);
+		const clock = new Manual();
+		const installed = clock.install();
 		const warn = spyOn(console, "warn").mockImplementation(() => {});
 
 		const effect = new Effect((e) => {
@@ -553,9 +971,7 @@ describe("Effect", () => {
 			expect(runs).toBe(1); // parked awaiting the task
 
 			// Five seconds pass. The warning fires, but the next run must stay shut.
-			expect(elapsed5s).toBeDefined();
-			elapsed5s?.();
-			await settle();
+			await clock.advance(Duration.secs(5));
 			expect(runs).toBe(1);
 			expect(warn).toHaveBeenCalled();
 
@@ -571,7 +987,7 @@ describe("Effect", () => {
 			expect(runs).toBe(2);
 		} finally {
 			effect.close();
-			timer.mockRestore();
+			installed.close();
 			warn.mockRestore();
 		}
 	});
@@ -584,23 +1000,8 @@ describe("Effect", () => {
 		const tick = new Signal(0);
 		const never = Promise.withResolvers<void>(); // deliberately never resolved
 
-		let elapsed5s: (() => void) | undefined;
-		let cleared = false;
-		const realSetTimeout = globalThis.setTimeout;
-		const realClearTimeout = globalThis.clearTimeout;
-		const TIMER = 987 as unknown as ReturnType<typeof setTimeout>;
-
-		const timer = spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => void, ms?: number) => {
-			if (ms === 5000) {
-				elapsed5s = fn;
-				return TIMER;
-			}
-			return realSetTimeout(fn, ms);
-		}) as typeof setTimeout);
-		const clear = spyOn(globalThis, "clearTimeout").mockImplementation(((id?: unknown) => {
-			if (id === TIMER) cleared = true;
-			else realClearTimeout(id as never);
-		}) as typeof clearTimeout);
+		const clock = new Manual();
+		const installed = clock.install();
 		const warn = spyOn(console, "warn").mockImplementation(() => {});
 
 		const effect = new Effect((e) => {
@@ -613,23 +1014,18 @@ describe("Effect", () => {
 		try {
 			await settle();
 			tick.set(1);
-			await settle();
-			expect(elapsed5s).toBeDefined(); // parked on the task, timer armed
+			await settle(); // parked on the task, timer armed
 
 			effect.close();
 			await settle();
 
-			// The wait let go, so the diagnostic timer was disarmed on the way out.
-			expect(cleared).toBe(true);
-
-			// Even if the timer had already been queued, a closed effect must not be warned about.
-			elapsed5s?.();
+			// The wait let go, so five seconds later a closed effect is not warned about.
+			await clock.advance(Duration.secs(5));
 			const warned = warn.mock.calls.some((call) => String(call[0]).includes("spawn is still running"));
 			expect(warned).toBe(false);
 		} finally {
 			effect.close();
-			timer.mockRestore();
-			clear.mockRestore();
+			installed.close();
 			warn.mockRestore();
 		}
 	});
@@ -729,10 +1125,10 @@ describe("Effect", () => {
 		}
 	});
 
-	test("a spawn that outlived its run sees that run aborted and cancelled", async () => {
+	test("a spawn that outlived its run sees that run aborted", async () => {
 		// The scope a stale task reads has to be its own, not the incoming run's: an abort
-		// signal that never fires would scope its listeners to the next run, and a cancel
-		// promise that never resolves would park it forever.
+		// signal that never fires would scope its listeners to the next run, and a race that
+		// never settles would park it forever.
 		const tick = new Signal(0);
 		const target = new EventTarget();
 		let events = 0;
@@ -750,7 +1146,7 @@ describe("Effect", () => {
 				await gate.promise;
 				aborted = e.abort.aborted;
 				e.event(target, "ping", () => events++);
-				await e.cancel;
+				await e.race([]);
 				cancelled = true;
 			});
 		});
@@ -816,6 +1212,41 @@ describe("Effect", () => {
 		expect(log).toEqual(["served", "released"]);
 	});
 
+	test("get() from a stale spawn does not subscribe the next run", async () => {
+		const tick = new Signal(0);
+		const other = new Signal(0);
+		const gate = Promise.withResolvers<void>();
+		let runs = 0;
+
+		const effect = new Effect((e) => {
+			e.get(tick);
+			if (++runs > 1) return;
+
+			e.spawn(async () => {
+				await gate.promise;
+				expect(e.get(other)).toBe(0);
+			});
+		});
+
+		try {
+			await settle();
+			tick.set(1);
+			await settle();
+			expect(runs).toBe(1); // stale window
+
+			gate.resolve();
+			await settle();
+			expect(runs).toBe(2);
+
+			// Only the dead run read `other`.
+			other.set(1);
+			await settle();
+			expect(runs).toBe(2);
+		} finally {
+			effect.close();
+		}
+	});
+
 	test("cleanup after close fires immediately", async () => {
 		const effect = new Effect((e) => {
 			e.get(new Signal(0));
@@ -840,6 +1271,34 @@ describe("Effect", () => {
 		} finally {
 			effect.close();
 			warn.mockRestore();
+		}
+	});
+
+	test("timer and interval run on the installed clock until cleanup", async () => {
+		const ms = (value: number) => Duration.millis(value);
+		const clock = new Manual();
+		const installed = clock.install();
+		const fired: string[] = [];
+		const effect = new Effect();
+		try {
+			effect.timer(() => fired.push("timer"), ms(10));
+			effect.interval(() => fired.push("tick"), ms(4));
+
+			await clock.advance(ms(3));
+			expect(fired).toEqual([]);
+			await clock.advance(ms(1));
+			expect(fired).toEqual(["tick"]);
+			await clock.advance(ms(4));
+			expect(fired).toEqual(["tick", "tick"]);
+			await clock.advance(ms(2));
+			expect(fired).toEqual(["tick", "tick", "timer"]);
+
+			effect.close();
+			await clock.advance(ms(20));
+			expect(fired).toEqual(["tick", "tick", "timer"]);
+		} finally {
+			effect.close();
+			installed.close();
 		}
 	});
 });
@@ -946,6 +1405,28 @@ describe("Computed", () => {
 		timesTen.close();
 	});
 
+	test("close clears the value and notifies downstream readers once", async () => {
+		const input = new Signal(1);
+		const value = new Computed((effect) => effect.get(input) * 2);
+		await settle();
+		const seen: (number | undefined)[] = [];
+		const unsubscribe = value.subscribe((next) => seen.push(next));
+		try {
+			input.set(3); // A queued recompute must not resurrect a closed value.
+			value.close();
+			expect(value.peek()).toBeUndefined();
+			await settle();
+			expect(seen).toEqual([undefined]);
+			value.close();
+			await settle();
+			expect(value.peek()).toBeUndefined();
+			expect(seen).toEqual([undefined]);
+		} finally {
+			unsubscribe();
+			value.close();
+		}
+	});
+
 	test("close stops recomputing", async () => {
 		const a = new Signal(1);
 		let computes = 0;
@@ -1011,6 +1492,14 @@ describe("effect.computed", () => {
 });
 
 describe("Once", () => {
+	test("rejects undefined, its pending sentinel, as a value type", () => {
+		// @ts-expect-error undefined would read as still pending
+		new Once<undefined>();
+		// @ts-expect-error neither can a union that includes it
+		new Once<number | undefined>();
+		new Once<null>().set(null);
+	});
+
 	test("awaits the settled value, immediately if already settled", async () => {
 		const { Once } = await import("./index.ts");
 		const once = new Once<string>();
@@ -1051,7 +1540,9 @@ describe("Once", () => {
 });
 
 // A GetPromise over a Once that counts the listeners currently attached to it.
-function counted<T>(once = new Once<T>()): GetPromise<T> & { listeners: number; once: Once<T> } {
+function counted<T extends NonNullable<unknown> | null>(
+	once = new Once<T>(),
+): GetPromise<T> & { listeners: number; once: Once<T> } {
 	const wrapper = {
 		once,
 		listeners: 0,
@@ -1059,6 +1550,7 @@ function counted<T>(once = new Once<T>()): GetPromise<T> & { listeners: number; 
 		changed: ((fn?: (value: T | undefined) => void) =>
 			fn ? track(once.changed(fn)) : once.changed()) as GetPromise<T>["changed"],
 		subscribe: (fn: (value: T | undefined) => void) => track(once.subscribe(fn)),
+		watch: (fn: (value: T | undefined) => void) => track(once.watch(fn)),
 		// biome-ignore lint/suspicious/noThenProperty: mirrors Once.
 		then: once.then.bind(once) as GetPromise<T>["then"],
 	};
@@ -1091,9 +1583,12 @@ function thenable<T>(): PromiseLike<T> & { reactions: number; resolve: (value: T
 
 describe("race", () => {
 	test("settles with the first value to settle", async () => {
-		const slow = new Promise((resolve) => setTimeout(() => resolve("slow"), 20));
-		const fast = new Promise((resolve) => setTimeout(() => resolve("fast"), 1));
-		expect(await race([slow, fast])).toBe("fast");
+		const slow = Promise.withResolvers<string>();
+		const fast = Promise.withResolvers<string>();
+		const winner = race([slow.promise, fast.promise]);
+		fast.resolve("fast");
+		expect(await winner).toBe("fast");
+		slow.resolve("slow");
 	});
 
 	test("rejects with the first rejection", async () => {
@@ -1118,15 +1613,7 @@ describe("race", () => {
 			const later = new Promise<never>((_, reject) => (fail = reject));
 			expect(await race([once, later])).toBe("done");
 			fail(new Error("late"));
-			await new Promise<void>((resolve) => {
-				const channel = new MessageChannel();
-				channel.port1.onmessage = () => {
-					channel.port1.close();
-					channel.port2.close();
-					resolve();
-				};
-				channel.port2.postMessage(null);
-			});
+			await yieldNow();
 			expect(unhandled).toEqual([]);
 		} finally {
 			process.off("unhandledRejection", onUnhandled);
@@ -1181,7 +1668,7 @@ describe("race", () => {
 describe("effect.race", () => {
 	test("resolves with the value while the run is live", async () => {
 		const effect = new Effect();
-		expect(await effect.race(Promise.resolve(5))).toBe(5);
+		expect(await effect.race([Promise.resolve(5)])).toBe(5);
 		effect.close();
 	});
 
@@ -1189,7 +1676,7 @@ describe("effect.race", () => {
 		const trigger = new Signal(0);
 		let result: Promise<unknown> | undefined;
 		const effect = new Effect((effect) => {
-			if (effect.get(trigger) === 0) result = effect.race(new Promise(() => {}));
+			if (effect.get(trigger) === 0) result = effect.race([new Promise(() => {})]);
 		});
 		await settle();
 		trigger.set(1);
@@ -1197,12 +1684,23 @@ describe("effect.race", () => {
 		effect.close();
 	});
 
+	test("takes an array, like the free race and Promise.race", async () => {
+		const effect = new Effect();
+		const promise = Promise.resolve(1);
+		// @ts-expect-error a bare promise would otherwise resolve to itself, never awaited
+		void effect.race(promise).catch(() => {});
+		// @ts-expect-error variadic values are not accepted either
+		void effect.race(promise, promise).catch(() => {});
+		expect(await effect.race([promise])).toBe(1);
+		effect.close();
+	});
+
 	test("resolves undefined on close, and at once after it", async () => {
 		const effect = new Effect();
-		const result = effect.race(new Promise(() => {}));
+		const result = effect.race([new Promise(() => {})]);
 		effect.close();
 		expect(await result).toBeUndefined();
-		expect(await effect.race(Promise.resolve(1))).toBeUndefined();
+		expect(await effect.race([Promise.resolve(1)])).toBeUndefined();
 	});
 
 	test("many races leave neither teardown nor the value with a listener", async () => {
@@ -1212,13 +1710,13 @@ describe("effect.race", () => {
 			const closed = counted<Error | null>();
 			const effect = new Effect();
 			for (let i = 0; i < 1000; i++) {
-				expect(await effect.race(Promise.resolve(i), closed)).toBe(i);
+				expect(await effect.race([Promise.resolve(i), closed])).toBe(i);
 			}
 			expect(closed.listeners).toBe(0);
 			expect(added.mock.calls.length).toBe(removed.mock.calls.length);
 
 			// A teardown that wins releases the value's listener too.
-			const pending = effect.race(closed);
+			const pending = effect.race([closed]);
 			expect(closed.listeners).toBe(1);
 			effect.close();
 			expect(await pending).toBeUndefined();
@@ -1274,4 +1772,199 @@ describe("spawn retention", () => {
 		expect(runs).toBe(2);
 		effect.close();
 	});
+});
+
+describe("Signal.race", () => {
+	test.each(["subscribe", "changed", "watch"] as const)(
+		"skips a %s listener disposed during settlement",
+		async (method) => {
+			const source = new Signal(0);
+			const pending = Signal.race(source);
+			pending.subscribe(() => dispose());
+			const seen: (number | undefined)[] = [];
+			const dispose = pending[method]((value) => seen.push(value));
+			await flush();
+			const initial = method === "watch" ? [undefined] : [];
+			expect(seen).toEqual(initial);
+
+			source.set(1);
+			expect(await pending).toBe(1);
+			expect(seen).toEqual(initial);
+		},
+	);
+
+	test("starts lazily, shares listeners, and restarts after the last subscriber leaves", async () => {
+		const first = counted<number>();
+		const second = counted<string>();
+		const pending = Signal.race(first, second);
+		expect(first.listeners).toBe(0);
+		expect(second.listeners).toBe(0);
+		const stop = pending.subscribe(() => {});
+		const cancel = pending.changed(() => {});
+		expect(first.listeners).toBe(1);
+		expect(second.listeners).toBe(1);
+		stop();
+		expect(first.listeners).toBe(1);
+		cancel();
+		cancel();
+		expect(first.listeners).toBe(0);
+		expect(second.listeners).toBe(0);
+
+		const result = race([pending]);
+		expect(first.listeners).toBe(1);
+		second.once.set("changed");
+		expect(await result).toBe("changed");
+		expect(await pending).toBe("changed");
+		expect(pending.peek()).toBe("changed");
+		expect(first.listeners).toBe(0);
+		expect(second.listeners).toBe(0);
+	});
+
+	test("direct await releases every source", async () => {
+		const first = counted<number>();
+		const second = counted<string>();
+		const pending = Signal.race(first, second);
+		const result = (async () => await pending)();
+		await flush();
+		first.once.set(7);
+		expect(await result).toBe(7);
+		expect(first.listeners).toBe(0);
+		expect(second.listeners).toBe(0);
+	});
+
+	test("a losing outer race releases every source", async () => {
+		const source = counted<number>();
+		for (let i = 0; i < 1000; i++) {
+			expect(await race([Signal.race(source), Promise.resolve(i)])).toBe(i);
+			expect(source.listeners).toBe(0);
+		}
+	});
+
+	test("effect teardown releases every source", async () => {
+		const effect = new Effect();
+		const source = counted<number>();
+		const pending = effect.race([Signal.race(source)]);
+		expect(source.listeners).toBe(1);
+		effect.close();
+		expect(await pending).toBeUndefined();
+		expect(source.listeners).toBe(0);
+	});
+
+	test("one losing subscriber leaves another subscriber's wait alive", async () => {
+		const source = counted<number>();
+		const pending = Signal.race(source);
+		const remaining = race([pending]);
+		expect(await race([pending, Promise.resolve("other")])).toBe("other");
+		expect(source.listeners).toBe(1);
+		source.once.set(9);
+		expect(await remaining).toBe(9);
+		expect(source.listeners).toBe(0);
+	});
+
+	test("an undefined change settles direct and nested waits, including later waits", async () => {
+		const source = new Signal<number | undefined>(1);
+		const pending = Signal.race(source);
+		const nested = race([pending]);
+		source.set(undefined);
+		expect(await nested).toBeUndefined();
+		expect(await pending).toBeUndefined();
+		expect(await race([pending, "later"])).toBeUndefined();
+	});
+
+	test("promise-valued changes retain fulfillment and rejection", async () => {
+		const source = new Signal<Promise<number>>(Promise.resolve(0));
+		const changed: GetPromise<number> = Signal.race(source);
+		const fulfilled = race([changed]);
+		source.set(Promise.resolve(1));
+		expect(await fulfilled).toBe(1);
+		expect(changed.peek()).toBe(1);
+		const rejected = race([Signal.race(source)]);
+		source.set(Promise.reject(new Error("failed")));
+		await expect(rejected).rejects.toThrow("failed");
+	});
+});
+
+test("await Signal.race subscribes before already queued microtasks run", async () => {
+	const source = new Signal(0);
+	queueMicrotask(() => source.set(1));
+	expect(await Signal.race(source)).toBe(1);
+});
+
+test("races from another package copy release their source listeners", async () => {
+	const module = "./index.ts?signal-race-copy";
+	const copy = (await import(module)) as typeof import("./index.ts");
+	const source = counted<number>();
+	expect(await race([copy.Signal.race(source), Promise.resolve("other")])).toBe("other");
+	expect(source.listeners).toBe(0);
+});
+
+test("an effect interval arms its first period synchronously and steps subsequent periods", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const effect = new Effect();
+	const at: number[] = [];
+	try {
+		effect.interval(() => at.push(clock.now().since(Instant.ZERO).asNanos()), Duration.nanos(10));
+		clock.jump(Duration.nanos(10));
+		await clock.advance(Duration.ZERO);
+		expect(at).toEqual([10]);
+		await clock.advance(Duration.nanos(30));
+		expect(at).toEqual([10, 20, 30, 40]);
+	} finally {
+		effect.close();
+		installed.close();
+	}
+});
+
+test("an effect interval refuses a zero period synchronously", () => {
+	const effect = new Effect();
+	try {
+		expect(() => effect.interval(() => {}, Duration.ZERO)).toThrow(RangeError);
+	} finally {
+		effect.close();
+	}
+});
+
+test("an effect interval delays a full period after a stalled event loop", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const effect = new Effect();
+	const at: number[] = [];
+	try {
+		effect.interval(() => at.push(clock.now().since(Instant.ZERO).asNanos()), Duration.nanos(10));
+		clock.jump(Duration.nanos(35));
+		await clock.advance(Duration.ZERO);
+		expect(at).toEqual([35]);
+		await clock.advance(Duration.nanos(9));
+		expect(at).toEqual([35]);
+		await clock.advance(Duration.nanos(1));
+		expect(at).toEqual([35, 45]);
+	} finally {
+		effect.close();
+		installed.close();
+	}
+});
+
+test("an effect interval starts its next period on a newly installed clock's origin", async () => {
+	const first = new Manual();
+	first.jump(Duration.nanos(1000));
+	const installedFirst = first.install();
+	const second = new Manual();
+	let installedSecond: Installed | undefined;
+	const effect = new Effect();
+	const at: number[] = [];
+	try {
+		effect.interval(() => {
+			at.push(now().since(Instant.ZERO).asNanos());
+			if (at.length === 1) installedSecond = second.install();
+		}, Duration.nanos(10));
+		await first.advance(Duration.nanos(10));
+		expect(at).toEqual([1010]);
+		await second.advance(Duration.nanos(10));
+		expect(at).toEqual([1010, 10]);
+	} finally {
+		effect.close();
+		installedSecond?.close();
+		installedFirst.close();
+	}
 });

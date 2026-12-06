@@ -75,60 +75,57 @@ mkdir -p "$OUTPUT_DIR"
 
 # Clean staging dirs.
 rm -rf "$KT_DIR/moq-ffi/src/androidMain/jniLibs"
+rm -rf "$KT_DIR/moq-ffi/src/androidMain/resources"
 rm -rf "$KT_DIR/moq-ffi/src/jvmMain/resources"
 rm -rf "$KT_DIR/moq-ffi/src/jvmAndAndroidMain/kotlin/uniffi"
 mkdir -p "$KT_DIR/moq-ffi/src/androidMain/jniLibs"
 mkdir -p "$KT_DIR/moq-ffi/src/jvmMain/resources"
 
+# The native libs link Opus (kodecs-opus), whose BSD notice binary
+# redistributions must carry: ship it in the JAR's and the AAR's META-INF.
+for dir in jvmMain androidMain; do
+    mkdir -p "$KT_DIR/moq-ffi/src/$dir/resources/META-INF"
+    cp "$KT_DIR/../LICENSE-OPUS" "$KT_DIR/moq-ffi/src/$dir/resources/META-INF/LICENSE-OPUS"
+done
+
 # Entries are "<cargo-target>:<...>" so the script stays portable to Bash 3.2
 # (default on macOS), which has no associative arrays.
 
-# --- Android JNI libs --- ("<cargo-target>:<android-abi>:<ndk-sysroot-triple>")
+# --- Android JNI libs --- ("<cargo-target>:<android-abi>")
 #
-# libmoq_ffi.so links the NDK C++ runtime, because moq-video's openh264 fallback
-# is C++ and cc-rs links Android C++ against libc++_shared by default. The AAR
-# has to carry that runtime: an app with no C++ of its own never packages it, and
-# would fail to load the binding with `libc++_shared.so not found`. The sysroot
-# triple differs from the cargo target for 32-bit ARM.
+# libmoq_ffi.so carries the NDK C++ runtime statically (.cargo/config.toml), so
+# it is the only file per ABI.
 ANDROID_ABIS=(
-    "aarch64-linux-android:arm64-v8a:aarch64-linux-android"
-    "armv7-linux-androideabi:armeabi-v7a:arm-linux-androideabi"
-    "x86_64-linux-android:x86_64:x86_64-linux-android"
+    "aarch64-linux-android:arm64-v8a"
+    "armv7-linux-androideabi:armeabi-v7a"
+    "x86_64-linux-android:x86_64"
 )
-
-# Resolved once, and only when there is an Android lib to stage, so a
-# desktop-only run needs no NDK. Assigned here rather than from a function: an
-# `exit` inside `$(...)` would only leave the subshell, and the script would
-# carry on and stage a lib whose C++ runtime is missing.
-NDK_ROOT="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
 
 HAVE_ANDROID_LIBS=false
 for entry in "${ANDROID_ABIS[@]}"; do
-    IFS=':' read -r target abi sysroot_triple <<<"$entry"
+    target="${entry%%:*}"
+    abi="${entry##*:}"
     src="$LIB_DIR/$target/libmoq_ffi.so"
     if [[ ! -f "$src" ]]; then
         echo "  android $abi: skipped, $src missing"
         continue
     fi
 
-    if [[ -z "$NDK_ROOT" ]]; then
-        echo "Error: staging Android libs needs ANDROID_NDK_HOME / ANDROID_NDK_ROOT;" >&2
-        echo "       libc++_shared.so must ship in the AAR or the binding won't load." >&2
-        exit 1
-    fi
-
-    # Glob the host tag (darwin-x86_64 / linux-x86_64) rather than guessing it.
-    cxx=$(echo "$NDK_ROOT"/toolchains/llvm/prebuilt/*/sysroot/usr/lib/"$sysroot_triple"/libc++_shared.so)
-    if [[ ! -f "$cxx" ]]; then
-        echo "Error: no libc++_shared.so for $sysroot_triple under $NDK_ROOT" >&2
+    # rs/moq-ffi/build.sh checks a fresh build, but a tag's run may reuse a
+    # library built before the static runtime, which needs libc++_shared.so.
+    # Refuse it rather than publish an AAR that fails in System.loadLibrary. A
+    # needed library's name sits in the ELF's string table, so a byte search
+    # finds it without an ELF reader, which macOS lacks.
+    if LC_ALL=C grep -qaF 'libc++_shared.so' "$src"; then
+        echo "Error: $src needs libc++_shared.so, which the AAR does not ship." >&2
+        echo "       Stage this tag from a ref whose packager bundles it." >&2
         exit 1
     fi
 
     dest="$KT_DIR/moq-ffi/src/androidMain/jniLibs/$abi"
     mkdir -p "$dest"
     cp "$src" "$dest/"
-    cp "$cxx" "$dest/"
-    echo "  android $abi <- $target (+ libc++_shared.so)"
+    echo "  android $abi <- $target"
     HAVE_ANDROID_LIBS=true
 done
 
@@ -174,9 +171,10 @@ if [[ "$HAVE_ANDROID_LIBS" == true ]]; then
     GRADLE_ARGS+=("-Pandroid.enabled=true")
 fi
 
-GRADLE_CMD="${GRADLE_CMD:-$(command -v gradle || true)}"
-[[ -n "$GRADLE_CMD" ]] || {
-    echo "Error: gradle not on PATH" >&2
+# `type -P` resolves only executables, so an inherited shell function named gradle cannot stand in for Gradle.
+gradle_name="${GRADLE_CMD:-gradle}"
+GRADLE_CMD="$(type -P "$gradle_name")" || {
+    echo "Error: Gradle executable '$gradle_name' not found" >&2
     exit 1
 }
 

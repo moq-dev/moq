@@ -7,12 +7,13 @@ use crate::Error;
 /// H.265/HEVC codec mimetype.
 ///
 /// This struct contains the profile, tier, level, and constraint information
-/// needed to identify a specific H.265 variant. The `in_band` flag determines
-/// whether parameter sets are included in-band (hev1) or out-of-band (hvc1).
+/// needed to identify a specific H.265 variant. The `in_band` flag says whether
+/// parameter sets may ride in band (hev1) or live only in the description (hvc1);
+/// the description, not the flag, decides the NAL framing.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct H265 {
-	/// If true (hev1), then the SPS/PPS/etc are in the same NAL unit as the IDR.
-	/// If false (hvc1), then the SPS/PPS/etc are in the description.
+	/// If true (hev1), the VPS/SPS/PPS may also ride in the bitstream ahead of a keyframe.
+	/// If false (hvc1), they live only in the description.
 	pub in_band: bool,
 
 	/// Profile space (0 for main profile space, 1-3 for other spaces)
@@ -28,9 +29,8 @@ pub struct H265 {
 	/// The HEVC codec string renders this bit-reversed, so raw `[0x60, 0, 0, 0]` prints as `6`.
 	pub profile_compatibility_flags: [u8; 4],
 
-	/// Tier flag: false = 'L' (Low), true = 'H' (High)
-	/// 0 = 'L', 1 = 'H'
-	pub tier_flag: bool,
+	/// Tier (`L` for Main or `H` in the codec string).
+	pub tier: crate::catalog::Tier,
 	/// Level IDC identifying the level
 	pub level_idc: u8,
 
@@ -81,9 +81,9 @@ impl fmt::Display for H265 {
 			},
 			self.profile_idc,
 			compatibility,
-			match self.tier_flag {
-				true => "H",
-				false => "L",
+			match self.tier {
+				crate::catalog::Tier::High => "H",
+				crate::catalog::Tier::Main => "L",
 			},
 			self.level_idc,
 			constraints,
@@ -104,39 +104,40 @@ impl FromStr for H265 {
 		};
 
 		let profile = parts.next().ok_or(Error::InvalidCodec)?;
-		let profile_space = match profile.as_bytes().first().ok_or(Error::InvalidCodec)? {
-			b'A'..=b'Z' => 1 + profile.as_bytes()[0] - b'A',
-			_ => 0,
+		let (profile_space, profile_idc) = match profile.as_bytes().first().ok_or(Error::InvalidCodec)? {
+			// general_profile_space is two bits, and 0 has no letter.
+			space @ b'A'..=b'C' => (1 + space - b'A', &profile[1..]),
+			_ => (0, profile),
 		};
-		let profile_idc = (if profile_space > 0 { &profile[1..] } else { profile }).parse::<u8>()?;
+		let profile_idc = crate::catalog::codec_number(profile_idc, 10)?;
 
 		let compatibility = parts.next().ok_or(Error::InvalidCodec)?;
-		let profile_compatibility_flags = u32::from_str_radix(compatibility, 16)?.reverse_bits().to_be_bytes();
+		let profile_compatibility_flags = crate::catalog::codec_number::<u32>(compatibility, 16)?
+			.reverse_bits()
+			.to_be_bytes();
 
 		let level = parts.next().ok_or(Error::InvalidCodec)?;
 
-		let tier_flag = match level.as_bytes().first() {
-			Some(b'H') => true,
-			Some(b'L') => false,
+		let tier = match level.as_bytes().first() {
+			Some(b'H') => crate::catalog::Tier::High,
+			Some(b'L') => crate::catalog::Tier::Main,
 			_ => return Err(Error::InvalidCodec),
 		};
 
-		let level_idc = level[1..].parse::<u8>()?;
+		let level_idc = crate::catalog::codec_number(&level[1..], 10)?;
+
+		let mut constraints: Vec<&str> = parts.collect();
+		// Tolerate one empty trailing field (a dangling '.') emitted by older encoders/muxers.
+		if constraints.last() == Some(&"") {
+			constraints.pop();
+		}
+		if constraints.len() > 6 {
+			return Err(Error::InvalidCodec);
+		}
 
 		let mut constraint_flags = [0u8; 6];
-
-		let parts = parts.enumerate();
-		for (i, constraint) in parts {
-			// Tolerate an empty trailing field (a dangling '.') emitted by older
-			// encoders/muxers so we still parse their streams once this is fixed.
-			if constraint.is_empty() {
-				continue;
-			}
-			if i >= 6 {
-				return Err(Error::InvalidCodec);
-			}
-
-			constraint_flags[i] = u8::from_str_radix(constraint, 16)?;
+		for (flags, constraint) in constraint_flags.iter_mut().zip(constraints) {
+			*flags = crate::catalog::codec_number(constraint, 16)?;
 		}
 
 		Ok(Self {
@@ -144,7 +145,7 @@ impl FromStr for H265 {
 			profile_space,
 			profile_idc,
 			profile_compatibility_flags,
-			tier_flag,
+			tier,
 			level_idc,
 			constraint_flags,
 		})
@@ -166,7 +167,7 @@ mod tests {
 			profile_space: 0,
 			profile_idc: 1,
 			profile_compatibility_flags: [0x60, 0, 0, 0],
-			tier_flag: false,
+			tier: crate::catalog::Tier::Main,
 			level_idc: 93,
 			constraint_flags: [0xB0, 0, 0, 0, 0, 0],
 		}
@@ -188,7 +189,7 @@ mod tests {
 			profile_idc: 4,
 			// Raw 0x82000000 renders bit-reversed as "41".
 			profile_compatibility_flags: [0x82, 0, 0, 0],
-			tier_flag: true,
+			tier: crate::catalog::Tier::High,
 			level_idc: 120,
 			constraint_flags: [0xB0, 0x23, 0, 0, 0, 0],
 		};
@@ -221,7 +222,7 @@ mod tests {
 			profile_space: 0,
 			profile_idc: 1,
 			profile_compatibility_flags: [0x60, 0, 0, 0],
-			tier_flag: false,
+			tier: crate::catalog::Tier::Main,
 			level_idc: 150,
 			constraint_flags: [0, 0, 0, 0, 0, 0],
 		};
@@ -240,7 +241,7 @@ mod tests {
 			profile_space: 0,
 			profile_idc: 1,
 			profile_compatibility_flags: [0, 0, 0, 0],
-			tier_flag: false,
+			tier: crate::catalog::Tier::Main,
 			level_idc: 93,
 			constraint_flags: [0, 0, 0, 0, 0, 0],
 		};
@@ -257,7 +258,7 @@ mod tests {
 			profile_space: 0,
 			profile_idc: 1,
 			profile_compatibility_flags: [0x60, 0x80, 0, 0],
-			tier_flag: false,
+			tier: crate::catalog::Tier::Main,
 			level_idc: 93,
 			constraint_flags: [0, 0, 0, 0, 0, 0],
 		};

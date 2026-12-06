@@ -1,91 +1,103 @@
-//! Clock access for the explicit `Timestamp::now` convenience API and model tests.
+//! The model's only reads of the local clock.
 //!
-//! Production cache maintenance uses caller-supplied instants at the GC boundary. Tests share a frozen thread-local clock so advancing one test never
-//! affects another. Advancing it also dates pending cache activity; expiration
-//! remains a separate operation, driven by writes or an explicit cleanup call.
+//! Everything else takes time from its caller: drivers are polled with an instant,
+//! and cache pools collect at the one they are handed. What reads the clock here is
+//! the explicit [`Timestamp::now`](crate::Timestamp::now) convenience, the
+//! [`anchor`] that maps an instant onto a timestamp, the arrival a group stamps on
+//! each frame it caches, and the cache's wall-clock staleness, so a port swaps this
+//! module for its platform's clock.
+
+use std::hash::{Hash, Hasher};
+#[cfg(test)]
+use std::sync::LazyLock;
+use std::time::Duration;
 
 /// The current instant on the model's clock.
+pub(super) fn now() -> crate::clock::Instant {
+	kio::clock::now()
+}
+
+/// The instant a cache judges wall-clock staleness by, before the time its drivers
+/// supplied is folded in; see `cache::Pool::now_wall`.
+///
+/// The ambient runtime's clock where there is one, so a paused test runtime pauses
+/// staleness along with the drivers it supplies time to.
 #[cfg(not(test))]
-pub(crate) fn now() -> crate::runtime::Instant {
-	crate::runtime::Instant::now()
+pub(super) fn wall() -> crate::clock::Instant {
+	kio::clock::now()
 }
 
-/// The current instant on the model's clock: frozen at test-thread start until
-/// [`advance`] moves it.
+/// Unit tests freeze the wall clock, so only time a test supplies moves it: the
+/// simulated clock inside `kio::clock::sim`, or a pool stepped by hand outside it.
 #[cfg(test)]
-pub(crate) fn now() -> crate::runtime::Instant {
-	BASE.with(|base| *base) + OFFSET.with(std::cell::Cell::get)
+pub(super) fn wall() -> crate::clock::Instant {
+	static FROZEN: LazyLock<crate::clock::Instant> = LazyLock::new(kio::clock::now);
+	match kio::clock::sim::is_running() {
+		true => kio::clock::now(),
+		false => *FROZEN,
+	}
 }
 
-/// Move the model's clock forward. Test-only; production time moves itself.
+/// Where [`Timestamp`](crate::Timestamp)s count from: an instant, and the
+/// timestamp it maps to.
+///
+/// A timestamp isn't a real clock; it only needs to be non-negative and roughly
+/// monotonic with wall time. A random jitter per ambient clock makes it read late,
+/// which deters using it as a wall clock and catches implementations that assume
+/// unrelated broadcasts are synchronized.
+///
+/// The jitter is derived from the ambient seed and the clock's origin rather than
+/// drawn, so it stays fixed for the clock without a cache that simulated runs, which
+/// all share one origin, would leak into each other.
+pub(super) fn anchor() -> (crate::clock::Instant, Duration) {
+	let (instant, wall) = kio::clock::origin();
+	let mut hasher = std::hash::DefaultHasher::new();
+	(kio::clock::seed(), instant, wall).hash(&mut hasher);
+	let jitter = Duration::from_millis(1 + hasher.finish() % 69_419);
+	(instant, offset(wall, jitter))
+}
+
+/// Wall time since [`EPOCH`](crate::clock::EPOCH), less the jitter.
+///
+/// Saturates to zero on a wall clock set before 2020 (an unsynced clock), since only a
+/// non-negative start matters.
+fn offset(wall: kio::clock::Wall, jitter: Duration) -> Duration {
+	wall.saturating_duration_since(crate::clock::EPOCH)
+		.saturating_sub(jitter)
+}
+
 #[cfg(test)]
-pub(crate) fn advance(duration: std::time::Duration) {
-	poll_pools();
-	OFFSET.with(|offset| {
-		offset.set(
-			offset
-				.get()
-				.checked_add(duration)
-				.expect("advance overflows the test clock"),
-		);
-	});
-	poll_pools();
-}
-
-#[cfg(test)]
-thread_local! {
-	static BASE: crate::runtime::Instant = crate::runtime::Instant::now();
-	static OFFSET: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
-}
-
-#[cfg(all(test, not(loom)))]
 mod tests {
-	use std::time::Duration;
+	use super::*;
 
+	/// Outside the simulator the host clock moves on its own, which must not age
+	/// cached groups a test never stepped.
 	#[test]
-	fn frozen_until_advanced() {
-		let a = super::now();
-		std::thread::sleep(Duration::from_millis(5));
-		assert_eq!(a, super::now(), "the test clock moved on its own");
-
-		super::advance(Duration::from_secs(3));
-		assert_eq!(super::now(), a + Duration::from_secs(3));
+	fn unit_tests_freeze_the_cache_clock() {
+		let frozen = wall();
+		while kio::clock::now() <= frozen {
+			std::hint::spin_loop();
+		}
+		assert_eq!(wall(), frozen);
 	}
 
 	#[test]
-	fn advances_are_isolated_between_threads() {
-		let before = super::now();
-		std::thread::spawn(|| {
-			let before = super::now();
-			super::advance(Duration::from_secs(7));
-			assert_eq!(super::now(), before + Duration::from_secs(7));
-		})
-		.join()
-		.unwrap();
-
-		assert_eq!(super::now(), before, "another test thread advanced this clock");
-	}
-}
-
-#[cfg(test)]
-thread_local! {
-	static POOLS: std::cell::RefCell<Vec<crate::cache::PoolWeak>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-#[cfg(test)]
-pub(crate) fn register(pool: &crate::cache::Pool) {
-	pool.advance_test(now());
-	POOLS.with(|pools| pools.borrow_mut().push(pool.downgrade()));
-}
-
-#[cfg(test)]
-fn poll_pools() {
-	let pools: Vec<_> = POOLS.with(|pools| {
-		let mut pools = pools.borrow_mut();
-		pools.retain(|pool| pool.upgrade().is_some());
-		pools.iter().filter_map(|pool| pool.upgrade()).collect()
-	});
-	for pool in pools {
-		pool.advance_test(now());
+	fn each_ambient_clock_owns_its_wall_anchor() {
+		let first = kio::clock::sim::run(async { anchor() });
+		let second = kio::clock::sim::run(async {
+			kio::clock::sim::step_wall(kio::clock::Manual::WALL_START + Duration::from_secs(86_400));
+			let before = anchor();
+			kio::clock::sim::step_wall(kio::clock::Manual::WALL_START - Duration::from_secs(86_400));
+			assert_eq!(
+				anchor(),
+				before,
+				"a wall correction does not retime an established anchor"
+			);
+			before
+		});
+		assert!(
+			second.1 > first.1 + Duration::from_secs(60),
+			"the later wall belongs to a new clock"
+		);
 	}
 }

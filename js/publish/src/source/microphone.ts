@@ -1,12 +1,12 @@
-import { Effect, type Getter, getter, type Inputs, type Readonlys, readonlys, Signal } from "@moq/signals";
-import type * as Audio from "../audio";
-import { Device, type DeviceProps } from "./device";
-import { Retry } from "./retry";
-import type { Media } from "./types";
+import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
+import type * as Audio from "../audio/index.ts";
+import { captureDevice, Device, type DeviceProps } from "./device.ts";
+import { Retry } from "./retry.ts";
+import { ended, type Media, OFF, Phase, type State } from "./types.ts";
 
-// Signals the microphone reads.
+/** Signals the microphone reads. */
 export type MicrophoneInput = {
-	// Whether to hold the microphone open. Defaults to true. When false the track is stopped and `out.source` clears.
+	// Whether to hold the microphone open. Defaults to true. When false the track is stopped and `out.state` turns `off`.
 	enabled: Getter<boolean>;
 };
 
@@ -18,28 +18,32 @@ export interface MicrophoneProps extends Inputs<MicrophoneInput> {
 	constraints?: Audio.Constraints | Signal<Audio.Constraints | undefined>;
 }
 
-type MicrophoneOutput = {
-	// The live microphone track, or undefined while disabled or denied.
-	source: Signal<Media | undefined>;
-	/** A terminal getUserMedia failure, cleared when a new capture attempt begins. */
-	error: Signal<Error | undefined>;
+/** Signals the microphone derives. */
+export type MicrophoneOutput = {
+	// The capture's phase: `prompting` covers the permission prompt and any retry of a failed or lost device.
+	state: Getter<State>;
+	// The live microphone track, otherwise undefined.
+	source: Getter<Media | undefined>;
 };
 
 /** Captures audio from a microphone, tracking the available devices. */
 export class Microphone {
+	/** The wired inputs, read-only. */
 	readonly in: Readonlys<MicrophoneInput>;
 
 	/** The available microphones and which one to use. */
 	readonly device: Device<"audio">;
 
 	/** The live-editable capture constraints. */
-	constraints: Signal<Audio.Constraints | undefined>;
+	readonly constraints: Signal<Audio.Constraints | undefined>;
 
-	readonly #out: MicrophoneOutput = {
-		source: new Signal<Media | undefined>(undefined),
-		error: new Signal<Error | undefined>(undefined),
+	readonly #state = new Phase();
+	readonly #out = {
+		state: this.#state.state,
+		source: this.#state.source,
 	};
-	readonly out = readonlys(this.#out);
+	/** The derived outputs, read-only. */
+	readonly out: Readonlys<MicrophoneOutput> = this.#out;
 
 	#signals = new Effect();
 	#retry = new Retry();
@@ -59,7 +63,7 @@ export class Microphone {
 		if (!enabled) {
 			// Being switched off is the app's reset, so a later enable starts with a full budget.
 			this.#retry.refund();
-			this.#out.error.set(undefined);
+			this.#state.set(OFF);
 			return;
 		}
 
@@ -69,22 +73,26 @@ export class Microphone {
 		const constraints = effect.get(this.constraints);
 
 		if (!this.#retry.begin(effect, [device, constraints])) {
+			// `failure` is set only when nothing remains, so a backoff stays prompting.
+			const failure = this.#retry.spent();
+			this.#state.set(failure ? ended(failure) : { kind: "prompting" });
+
 			// Waiting out a backoff, or out of budget entirely, with the same settings. Either way
 			// a change to what is plugged in is new information worth acting on now, so watch the
 			// device list here and not while healthy, where a rerun would restart a working capture
 			// for unrelated device churn.
 			const spent = this.device.out.available.peek();
-			effect.subscribe(this.device.out.available, (available) => {
+			effect.watch(this.device.out.available, (available) => {
 				if (available !== spent) this.#retry.refund();
 			});
 			const permitted = this.device.out.permission.peek();
-			effect.subscribe(this.device.out.permission, (granted) => {
+			effect.watch(this.device.out.permission, (granted) => {
 				if (granted && !permitted) this.#retry.refund();
 			});
 			return;
 		}
 
-		this.#out.error.set(undefined);
+		this.#state.set({ kind: "prompting" });
 
 		const finalConstraints: MediaTrackConstraints = {
 			...constraints,
@@ -107,11 +115,10 @@ export class Microphone {
 
 			let stream: MediaStream | undefined;
 			try {
-				stream = await effect.race(media);
+				stream = await effect.race([media]);
 			} catch (error) {
-				if (effect.abort.aborted) return;
-				this.#out.error.set(error instanceof Error ? error : new Error(String(error)));
-				this.#retry.terminal();
+				// Either outcome reruns this effect, which reports a spent budget as `ended`.
+				if (!effect.abort.aborted) this.#retry.rejected(error);
 				return;
 			}
 
@@ -122,13 +129,16 @@ export class Microphone {
 			const settings = track?.getSettings();
 
 			// getUserMedia resolved, so we have permission even if no track came back.
-			effect.cleanup(this.device.capture(settings?.deviceId));
+			effect.cleanup(captureDevice(this.device, settings?.deviceId));
 
 			// A track that arrives dead already fired "ended", so nothing would ever rerun us.
-			if (!track || track.readyState === "ended") return this.#retry.failed();
+			if (!track || track.readyState === "ended") {
+				this.#retry.ended();
+				return;
+			}
 
 			this.#retry.succeeded(effect, track);
-			effect.set(this.#out.source, { audio: { track, kind: "voice" } });
+			this.#state.set({ kind: "live", media: { audio: { track, kind: "voice" } } });
 		});
 	}
 
@@ -136,5 +146,6 @@ export class Microphone {
 	close() {
 		this.#signals.close();
 		this.device.close();
+		this.#state.set(OFF);
 	}
 }

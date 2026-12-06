@@ -1,0 +1,16 @@
+name: Install nextest
+description: Install the nextest version shared with the OSS Scanner image.
+
+runs:
+  using: composite
+  steps:
+    - name: Read nextest version
+      id: version
+      shell: bash
+      run: |
+        version=$(cat "$GITHUB_ACTION_PATH/VERSION")
+        : "${version:?nextest version is empty}"
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+    - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+      with:
+        tool: nextest@${{ steps.version.outputs.version }}

@@ -1,0 +1,1461 @@
+use std::collections::{BTreeMap, VecDeque};
+
+use futures::{
+	FutureExt, StreamExt,
+	future::{AbortHandle, Abortable, BoxFuture},
+	stream::FuturesUnordered,
+};
+use moq_net::{SessionError, auth, setup::Role};
+
+use super::{Caps, Grant, Granted, Pacer, Source, caps, lease};
+
+/// A connection owns its lifecycle while each credential owns only its grant.
+pub(super) struct Refresh {
+	handle: auth::Handle,
+	requests: auth::Requests,
+	requests_open: bool,
+	owner: lease::Consumer,
+	source: Option<Source>,
+	admitted: Granted,
+	stats: moq_net::stats::Session,
+	role: Option<Role>,
+	/// Boxed because a connection holds one almost always, and a B-tree leaf reserves
+	/// eleven inline slots.
+	credentials: BTreeMap<u64, Box<Credential>>,
+	/// One armed watch per credential for a change to its grant, its expiry, or its end,
+	/// each handing its consumer back to be watched again. Polling only wakes the watch
+	/// that has news, so a connection's cost per event does not grow with its credentials.
+	changes: FuturesUnordered<Abortable<BoxFuture<'static, (u64, Change, lease::Consumer)>>>,
+	/// One armed watch per issued credential for the peer withdrawing it.
+	withdrawals: FuturesUnordered<Abortable<BoxFuture<'static, u64>>>,
+	/// Tokens the decider is verifying, at most `Auth::verifications` counting
+	/// `settling`. A sent check runs to completion, even once its token is withdrawn,
+	/// so the connection's `end` stays its last request.
+	pending: FuturesUnordered<BoxFuture<'static, (Option<Verified>, Option<Settling>)>>,
+	/// Decisions that outlived the admission timeout: the token was already refused,
+	/// but the decider is still working, so its slot stays held until it answers.
+	settling: FuturesUnordered<Settling>,
+	/// Tokens waiting for a slot, oldest first. The peer's credit bounds them: each
+	/// holds its request until answered or withdrawn, and a withdrawn one never
+	/// reaches the decider.
+	waiting: VecDeque<Waiting>,
+	/// How many waiting tokens survived the last prune: pruning again only once the
+	/// queue doubles keeps a push amortized O(1).
+	survivors: usize,
+	next: u64,
+	/// What holds the connection to the union's caps, or `None` on a transport that
+	/// cannot, where every capped credential is refused.
+	pacer: Option<Pacer>,
+	/// The caps of the union of every live credential, which the connection holds.
+	caps: Caps,
+}
+
+type Verified = (auth::Request, Result<lease::Consumer, super::Error>);
+type Settling = BoxFuture<'static, ()>;
+
+/// A token waiting for a verification slot.
+struct Waiting {
+	request: auth::Request,
+	facts: moq_auth::Request,
+	/// When its admission times out, counted from its arrival.
+	deadline: kio::clock::Instant,
+}
+
+impl Waiting {
+	fn withdrawn(&self) -> bool {
+		self.request.closed().now_or_never().is_some()
+	}
+}
+
+struct Credential {
+	/// Only asks the decider to re-check: the armed watch owns the consumer it waits on.
+	consumer: lease::Consumer,
+	grant: Grant,
+	expires: Option<kio::clock::Instant>,
+	issued: Option<auth::Issued>,
+	initial: bool,
+	/// Disarms the credential's watches when it leaves.
+	watches: Watches,
+}
+
+/// Aborts the watches in [`Refresh`] that belong to a credential once it is dropped.
+#[derive(Default)]
+struct Watches {
+	changes: Option<AbortHandle>,
+	withdrawal: Option<AbortHandle>,
+}
+
+impl Drop for Watches {
+	fn drop(&mut self) {
+		self.changes.iter().chain(&self.withdrawal).for_each(AbortHandle::abort);
+	}
+}
+
+enum Change {
+	Grant(Grant),
+	Ended(lease::Reason),
+	Withdrawn,
+}
+
+impl Credential {
+	fn new(consumer: lease::Consumer) -> Self {
+		let grant = consumer.grant();
+		Self {
+			expires: grant.deadline(),
+			consumer,
+			grant,
+			issued: None,
+			initial: false,
+			watches: Watches::default(),
+		}
+	}
+
+	fn wire(&self, role: Option<Role>) -> auth::Grant {
+		let mut grant = auth::Grant::default();
+		if role != Some(Role::Subscriber) {
+			grant.publish = self.grant.publish.path.clone();
+		}
+		if role != Some(Role::Publisher) {
+			grant.subscribe = self.grant.subscribe.path.clone();
+		}
+		grant.expires = self.grant.expires;
+		grant
+	}
+}
+
+impl Refresh {
+	pub(super) fn new(
+		lease: &mut super::Lease,
+		handle: auth::Handle,
+		requests: auth::Requests,
+		role: Option<Role>,
+	) -> Result<Self, moq_net::Error> {
+		let mut initial = Credential::new(lease.consumer.clone());
+		// Admission and protocol setup can observe different live grant versions, so
+		// hold this one to the admission's checks too.
+		match super::still_valid(&initial.grant) {
+			Ok(()) => {}
+			Err(lease::Reason::Expired) => return Err(moq_net::Error::Expired),
+			Err(_) => return Err(moq_net::Error::Stream(moq_net::StreamError::Unauthorized)),
+		}
+		initial.initial = true;
+		// The connection applies the first caps itself, with the window it opens.
+		let caps = Caps::of(&initial.grant);
+		let mut this = Self {
+			handle,
+			requests,
+			requests_open: true,
+			owner: lease.consumer.clone(),
+			source: lease.source.take(),
+			admitted: lease.token.clone(),
+			stats: lease.stats.clone(),
+			role,
+			credentials: BTreeMap::new(),
+			changes: FuturesUnordered::new(),
+			withdrawals: FuturesUnordered::new(),
+			pending: FuturesUnordered::new(),
+			settling: FuturesUnordered::new(),
+			waiting: VecDeque::new(),
+			survivors: 0,
+			next: 0,
+			pacer: lease.pacer.clone(),
+			caps,
+		};
+		// The same root, mounts, link, role, and cap checks a refreshed grant passes.
+		if !this.valid(&initial.grant) {
+			return Err(moq_net::Error::Stream(moq_net::StreamError::Unauthorized));
+		}
+		this.insert(initial);
+		this.authorize();
+		Ok(this)
+	}
+
+	/// Hold `credential` and arm its watches.
+	fn insert(&mut self, mut credential: Credential) {
+		let id = self.next;
+		self.next += 1;
+		let consumer = credential.consumer.clone();
+		self.arm_changes(id, &mut credential, consumer);
+		self.arm_withdrawal(id, &mut credential);
+		self.credentials.insert(id, Box::new(credential));
+	}
+
+	/// Watch `credential`'s grant through `consumer` until it changes, expires, or ends.
+	fn arm_changes(&self, id: u64, credential: &mut Credential, mut consumer: lease::Consumer) {
+		let expires = credential.expires;
+		let (watch, handle) = futures::future::abortable(
+			async move {
+				let change = changed(&mut consumer, expires).await;
+				(id, change, consumer)
+			}
+			.boxed(),
+		);
+		self.changes.push(watch);
+		credential.watches.changes = Some(handle);
+	}
+
+	/// Watch the peer withdrawing what `credential` was issued, if it was.
+	fn arm_withdrawal(&self, id: u64, credential: &mut Credential) {
+		let Some(issued) = &credential.issued else {
+			return;
+		};
+		let closed = issued.closed();
+		let (watch, handle) = futures::future::abortable(
+			async move {
+				closed.await;
+				id
+			}
+			.boxed(),
+		);
+		self.withdrawals.push(watch);
+		credential.watches.withdrawal = Some(handle);
+	}
+
+	/// The caps the connection is held to.
+	pub(super) fn caps(&self) -> Caps {
+		self.caps
+	}
+
+	/// Why `grant` cannot join this session, if it cannot: a cap the transport cannot
+	/// enforce, or a grant that does not keep the session's root, routing, and role.
+	fn refusal(&self, grant: &Grant) -> Option<String> {
+		if self.unenforced(grant) {
+			return Some(caps::UNENFORCED.to_string());
+		}
+		(!self.valid(grant)).then(|| {
+			format!(
+				"token must retain root {}, mounts, hidden exclusions, connection routing, and usable SETUP role permissions",
+				self.admitted.root
+			)
+		})
+	}
+
+	/// Whether `grant` caps a bitrate this connection cannot be held to.
+	fn unenforced(&self, grant: &Grant) -> bool {
+		!Pacer::supports(self.pacer.as_ref(), Caps::of(grant))
+	}
+
+	fn valid(&self, grant: &Grant) -> bool {
+		let Ok(fresh) = self.admitted.recheck(grant) else {
+			return false;
+		};
+		!self.unenforced(grant)
+			&& super::still_valid(grant).is_ok()
+			&& fresh.root == self.admitted.root
+			&& fresh.mounts == self.admitted.mounts
+			&& fresh.exclude_hidden == self.admitted.exclude_hidden
+			&& fresh.link == self.admitted.link
+			&& match self.role {
+				Some(Role::Publisher) => !grant.publish.path.is_empty(),
+				Some(Role::Subscriber) => !grant.subscribe.path.is_empty(),
+				Some(_) => false,
+				None => !grant.publish.path.is_empty() || !grant.subscribe.path.is_empty(),
+			}
+	}
+
+	/// The connection credential's grant. moq-net adds every grant issued to an AUTH token
+	/// itself, and keeps a request token's grant to that request alone.
+	///
+	/// The caps cover every live credential, request tokens included: each is a grant the
+	/// decider issued to this connection.
+	fn authorize(&mut self) {
+		let mut union = auth::Grant::default();
+		for credential in self.credentials.values().filter(|credential| credential.initial) {
+			let grant = credential.wire(self.role);
+			union.publish.extend(grant.publish.iter().cloned());
+			union.subscribe.extend(grant.subscribe.iter().cloned());
+		}
+		// Credential timers remove one grant at a time; no single deadline may
+		// expire a union that another credential still covers.
+		self.handle.authorize(&union);
+
+		// The last credential leaving ends the session, which needs no caps.
+		if self.credentials.is_empty() {
+			return;
+		}
+		let caps = Caps::union(self.credentials.values().map(|credential| &credential.grant));
+		if caps != self.caps
+			&& let Some(pacer) = &self.pacer
+		{
+			tracing::info!(%caps, "bitrate caps changed");
+			pacer.pace(caps);
+			self.caps = caps;
+		}
+	}
+
+	fn request(&mut self, request: auth::Request) {
+		if request.token().is_empty() {
+			// The connection's own lease answers an empty token while it lives, even
+			// after an earlier empty-token stream was withdrawn.
+			if let Some(reason) = self.owner.closed().now_or_never() {
+				let code = match reason {
+					lease::Reason::Expired => SessionError::Expired,
+					_ => SessionError::Unauthorized,
+				};
+				request.reject(code, "connection credential ended");
+				return;
+			}
+			let unissued = self
+				.credentials
+				.iter()
+				.find_map(|(&id, credential)| (credential.initial && credential.issued.is_none()).then_some(id));
+			if let Some(id) = unissued {
+				let mut initial = self.credentials.remove(&id).expect("found above");
+				initial.issued = Some(request.accept(initial.wire(self.role)));
+				self.arm_withdrawal(id, &mut initial);
+				self.credentials.insert(id, initial);
+				return;
+			}
+			// The lease may have revalidated to a grant this session can no longer
+			// use while another credential keeps the session alive. Validate the
+			// exact snapshot that would be issued.
+			let mut credential = Credential::new(self.owner.clone());
+			if !self.valid(&credential.grant) {
+				let reason = match self.unenforced(&credential.grant) {
+					true => caps::UNENFORCED,
+					false => "connection credential no longer valid",
+				};
+				request.reject(SessionError::Unauthorized, reason);
+				return;
+			}
+			credential.initial = true;
+			credential.issued = Some(request.accept(credential.wire(self.role)));
+			self.insert(credential);
+			self.authorize();
+			return;
+		}
+		let Some(source) = self.source.as_ref().filter(|source| source.auth.in_band) else {
+			request.reject(SessionError::Unsupported, "tokens are not verified in band");
+			return;
+		};
+		if source.request.tls.is_some() {
+			request.reject(SessionError::Unsupported, "a certificate cannot be renewed in band");
+			return;
+		}
+		// The dialed query stays as dialed: the attached credential rides `token`,
+		// whatever bytes it holds.
+		let mut facts = source.request.clone();
+		facts.token = Some(moq_auth::Token::new(
+			moq_auth::Token::OUT_OF_BAND,
+			request.token().to_vec(),
+		));
+		if self.waiting.len() >= 2 * self.survivors.max(1) {
+			self.waiting.retain(|waiting| !waiting.withdrawn());
+			self.survivors = self.waiting.len();
+		}
+		self.waiting.push_back(Waiting {
+			request,
+			facts,
+			deadline: kio::clock::now().saturating_add(super::ATTACH_TIMEOUT),
+		});
+		self.dispatch();
+	}
+
+	/// Send waiting tokens to the decider while slots are free, dropping any the peer
+	/// withdrew or whose admission timed out while it waited.
+	fn dispatch(&mut self) {
+		let Some(source) = self.source.as_ref() else {
+			return;
+		};
+		while self.pending.len() + self.settling.len() < source.auth.verifications() {
+			let Some(waiting) = self.waiting.pop_front() else {
+				return;
+			};
+			if waiting.withdrawn() {
+				continue;
+			}
+			let Waiting {
+				request,
+				facts,
+				deadline,
+			} = waiting;
+			if deadline <= kio::clock::now() {
+				refuse(request, super::timed_out());
+				continue;
+			}
+			let mut answer = match source.auth.submit(facts, Some(self.owner.clone())) {
+				Ok(answer) => answer,
+				Err(err) => {
+					refuse(request, err);
+					continue;
+				}
+			};
+			self.pending.push(Box::pin(async move {
+				// Withdrawing the stream cannot cancel the decider's work. Keep its slot
+				// until the decider answers so churn cannot bypass the bound.
+				let answered = tokio::select! {
+					biased;
+					answered = &mut answer => Some(answered),
+					() = kio::clock::sleep_until(deadline) => None,
+				};
+				let (result, settling) = match answered {
+					Some(answered) => (super::answered_with(answered).map(|(consumer, _)| consumer), None),
+					None => {
+						let settling: Settling = Box::pin(async move {
+							let _ = answer.await;
+						});
+						(Err(super::timed_out()), Some(settling))
+					}
+				};
+				let verdict = request.closed().now_or_never().is_none().then_some((request, result));
+				(verdict, settling)
+			}));
+		}
+	}
+
+	/// Refuse the waiting tokens whose admission timed out before a slot freed.
+	fn expire(&mut self) {
+		let now = kio::clock::now();
+		while let Some(waiting) = self.waiting.front()
+			&& (waiting.deadline <= now || waiting.withdrawn())
+		{
+			let waiting = self.waiting.pop_front().expect("peeked");
+			if !waiting.withdrawn() {
+				refuse(waiting.request, super::timed_out());
+			}
+		}
+	}
+
+	pub(super) fn revalidate(&self) {
+		for credential in self.credentials.values() {
+			credential.consumer.revalidate();
+		}
+	}
+
+	pub(super) async fn ended(&mut self) -> lease::Reason {
+		loop {
+			enum Event {
+				Request(Option<auth::Request>),
+				Verified(Option<Verified>, Option<Settling>),
+				Settled,
+				Expired,
+				/// A credential's change, with the consumer to watch it by again when its grant lives on.
+				Changed(u64, Change, Option<lease::Consumer>),
+				/// A watch its credential disarmed on leaving.
+				Disarmed,
+			}
+			let event = {
+				// The oldest waiting token's deadline is the earliest, as they all wait the
+				// same timeout from their arrival.
+				let expiry = self.waiting.front().map(|waiting| waiting.deadline);
+				let expired = async {
+					match expiry {
+						Some(at) => kio::clock::sleep_until(at).await,
+						None => std::future::pending().await,
+					}
+				};
+				tokio::select! {
+					biased;
+					Some(watched) = self.changes.next(), if !self.changes.is_empty() => match watched {
+						Ok((id, change, consumer)) => Event::Changed(id, change, Some(consumer)),
+						Err(_) => Event::Disarmed,
+					},
+					// A session's close withdraws every credential at once. A verdict the decider
+					// already gave outranks it, while a credential the close alone took leaves
+					// the close as the end.
+					Some(watched) = self.withdrawals.next(), if !self.withdrawals.is_empty() => match watched {
+						Ok(id) => Event::Changed(id, Change::Withdrawn, None),
+						Err(_) => Event::Disarmed,
+					},
+					Some((verdict, settling)) = self.pending.next(), if !self.pending.is_empty() => Event::Verified(verdict, settling),
+					Some(()) = self.settling.next(), if !self.settling.is_empty() => Event::Settled,
+					() = expired => Event::Expired,
+					request = self.requests.next(), if self.requests_open => Event::Request(request),
+				}
+			};
+			match event {
+				Event::Request(Some(request)) => self.request(request),
+				Event::Request(None) => self.requests_open = false,
+				Event::Disarmed => {}
+				Event::Settled => self.dispatch(),
+				Event::Expired => self.expire(),
+				Event::Verified(verdict, settling) => {
+					self.settling.extend(settling);
+					self.dispatch();
+					let Some((request, result)) = verdict else {
+						continue;
+					};
+					// Validate the exact snapshot that is issued, not a later read.
+					let credential = result.map(Credential::new);
+					match credential {
+						Ok(mut credential) => match self.refusal(&credential.grant) {
+							None => {
+								credential.issued = Some(request.accept(credential.wire(self.role)));
+								self.insert(credential);
+								self.authorize();
+							}
+							Some(refusal) => request.reject(SessionError::Unauthorized, refusal),
+						},
+						Err(err) => refuse(request, err),
+					}
+				}
+				Event::Changed(id, Change::Grant(grant), Some(consumer)) if self.valid(&grant) => {
+					let fresh = self.admitted.recheck(&grant).expect("checked by valid");
+					let mut credential = self.credentials.remove(&id).expect("observed credential");
+					credential.expires = grant.deadline();
+					if credential.initial {
+						self.stats.retag(fresh.tier, &fresh.label);
+					}
+					credential.grant = grant;
+					if let Some(issued) = &credential.issued {
+						issued.update(credential.wire(self.role));
+					}
+					self.arm_changes(id, &mut credential, consumer);
+					self.credentials.insert(id, credential);
+					self.authorize();
+				}
+				Event::Changed(id, change, _) => {
+					let credential = self.credentials.remove(&id).expect("observed credential");
+					let withdrawn = matches!(change, Change::Withdrawn);
+					let reason = match change {
+						Change::Ended(reason) => reason,
+						Change::Withdrawn => lease::Reason::Dropped,
+						Change::Grant(grant) => match super::still_valid(&grant) {
+							Err(reason) => reason,
+							Ok(()) if self.unenforced(&grant) => caps::UNENFORCED.into(),
+							Ok(()) => lease::Reason::Narrowed,
+						},
+					};
+					if !withdrawn && let Some(issued) = credential.issued {
+						let code = match &reason {
+							lease::Reason::Expired => SessionError::Expired,
+							_ => SessionError::Unauthorized,
+						};
+						issued.revoke(code, reason.to_string());
+					}
+					self.authorize();
+					if self.credentials.is_empty() {
+						return reason;
+					}
+				}
+			}
+		}
+	}
+}
+
+/// A credential's grant changed, expired, or was revoked by the decider.
+async fn changed(consumer: &mut lease::Consumer, expires: Option<kio::clock::Instant>) -> Change {
+	// Boxed so a credential that never expires does not reserve room for the timer.
+	let mut sleep = expires.map(|at| Box::pin(kio::clock::sleep_until(at)));
+	let expire = async {
+		match &mut sleep {
+			Some(sleep) => sleep.await,
+			None => std::future::pending().await,
+		}
+	};
+	tokio::select! {
+		biased;
+		() = expire => Change::Ended(lease::Reason::Expired),
+		changed = consumer.changed() => match changed {
+			Ok(grant) => Change::Grant(grant),
+			Err(reason) => Change::Ended(reason),
+		},
+	}
+}
+
+/// Refuse a token the decider did not admit. An auth server that could not decide
+/// is no verdict on the token, so the presenter may present it again.
+fn refuse(request: auth::Request, err: super::Error) {
+	match err {
+		super::Error::Unavailable(reason) => {
+			tracing::debug!(%reason, "in-band token not verified; auth server unavailable");
+			request.reject(SessionError::Internal, "auth server unavailable");
+		}
+		super::Error::Forbidden(reason) => request.reject(SessionError::Unauthorized, reason),
+		err => request.reject(SessionError::from(&err), "token refused"),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use futures::FutureExt;
+	use std::time::Duration;
+
+	/// Present `token` on `handle` and wait for its first verdict.
+	async fn added(
+		handle: &moq_net::auth::Handle,
+		token: impl Into<bytes::Bytes>,
+	) -> moq_net::Result<moq_net::auth::Credential> {
+		let credential = handle.add(token)?;
+		credential.answered().await?;
+		Ok(credential)
+	}
+
+	fn grant(prefix: &str, seconds: u64) -> Grant {
+		let mut grant = Grant::new(prefix.parse::<moq_auth::Prefix>().unwrap(), moq_auth::Prefixes::new());
+		grant.expires = Some(kio::clock::wall() + Duration::from_secs(seconds));
+		grant
+	}
+
+	/// Make the test runtime's clock one that only the test moves, wall time included,
+	/// so a grant's life is measured exactly. Call it before anything reads the clock.
+	fn manual() -> kio::clock::Installed {
+		kio::clock::Manual::new().install(&tokio::runtime::Handle::current())
+	}
+
+	/// Whether `future` is still pending once every task has settled. Paused tokio
+	/// only fires the watchdog when nothing else can run, and never moves the manual clock.
+	async fn settles_pending(future: impl std::future::Future) -> bool {
+		#[expect(
+			clippy::disallowed_methods,
+			reason = "the watchdog runs on paused tokio, beside the installed manual clock"
+		)]
+		tokio::time::timeout(Duration::from_secs(1), future).await.is_err()
+	}
+
+	async fn transports() -> (qmux::Session, qmux::Session) {
+		let config = || {
+			let mut config = qmux::Config::new(qmux::Version::QMux01);
+			config.protocol = qmux::Protocol::Negotiate(
+				moq_net::Versions::from("moq-lite-07".parse::<moq_net::Version>().unwrap())
+					.alpns()
+					.iter()
+					.map(|alpn| alpn.to_string())
+					.collect(),
+			);
+			config
+		};
+		let stream = |io| qmux::transport::Stream::new(io);
+		let (client, server) = tokio::io::duplex(64 * 1024);
+		let ((client, client_driver), (server, server_driver)) = tokio::try_join!(
+			qmux::Session::connect(stream(client), config()),
+			qmux::Session::accept(stream(server), config())
+		)
+		.unwrap();
+		tokio::spawn(client_driver);
+		tokio::spawn(server_driver);
+		(client, server)
+	}
+
+	/// A client session and the server session `lease` was prepared for, before supervision.
+	async fn connect(lease: super::super::Lease) -> (moq_net::Session, moq_net::Session, super::super::Lease) {
+		let (client, server) = transports().await;
+		let now = moq_net::clock::Instant::now();
+		let client = async {
+			let origin = moq_tokio::origin::spawn();
+			let (session, driver) = moq_net::Client::new()
+				.with_versions("moq-lite-07".parse::<moq_net::Version>().unwrap().into())
+				.with_publisher(origin.consume())
+				.connect(now, client)
+				.await
+				.unwrap();
+			tokio::spawn(moq_net::clock::run(driver));
+			session
+		};
+		let server = async {
+			let origin = moq_tokio::origin::spawn();
+			let mut request = moq_net::Server::new()
+				.with_versions("moq-lite-07".parse::<moq_net::Version>().unwrap().into())
+				.with_subscriber(origin)
+				.with_stats(lease.stats.clone())
+				.handshake(now, server)
+				.await
+				.unwrap();
+			let lease = lease
+				.preparing(request.auth(), request.requests(), request.role())
+				.unwrap();
+			let (session, driver) = request.ok().await.unwrap();
+			tokio::spawn(moq_net::clock::run(driver));
+			(session, lease)
+		};
+		let (client, (session, lease)) = tokio::join!(client, server);
+		(client, session, lease)
+	}
+
+	async fn sessions(lease: super::super::Lease) -> (moq_net::Session, tokio::task::JoinHandle<lease::Reason>) {
+		let (client, session, mut lease) = connect(lease).await;
+		let server = tokio::spawn(async move {
+			let reason = lease.ended().await;
+			session.abort(super::super::error(&reason));
+			lease.close(reason.clone(), Default::default());
+			reason
+		});
+		(client, server)
+	}
+
+	/// What the connection dialed, with an expired credential an attachment must not touch.
+	const DIALED: &str = "a=1&jwt=expired";
+
+	/// The credential an attachment carries, asserting the dialed query rode through untouched.
+	fn presented(admission: &super::super::Admission) -> &[u8] {
+		assert_eq!(admission.request.query.as_deref(), Some(DIALED));
+		let token = admission.request.token.as_ref().expect("an attachment carries a token");
+		assert_eq!(token.kind, moq_auth::Token::OUT_OF_BAND);
+		&token.value
+	}
+
+	async fn admission(initial: Grant) -> (super::super::Lease, super::super::Admissions) {
+		admission_with(initial, super::super::VERIFICATIONS).await
+	}
+
+	/// A session admitted on `initial` whose in-band tokens verify `verifications` at a time.
+	async fn admission_with(initial: Grant, verifications: usize) -> (super::super::Lease, super::super::Admissions) {
+		let (auth, mut admissions) = super::super::Auth::embedded("test");
+		let auth = auth.with_verifications(verifications);
+		let mut request = auth.request(moq_auth::Transport::Quic, "/room");
+		request.query = Some(DIALED.into());
+		let (lease, ()) = tokio::join!(auth.admit(request), async {
+			let admission = admissions.next().await.unwrap();
+			assert!(!admission.attached(), "a new session arrived as an attachment");
+			admission.grant(lease::Consumer::fixed(initial));
+		});
+		(lease.unwrap(), admissions)
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn an_in_band_recheck_cannot_apply_an_invalid_label() {
+		let (auth, mut admissions) = super::super::Auth::embedded("test");
+		let (producer, consumer) = lease::Producer::new(grant("a", 3000));
+		let request = auth.request(moq_auth::Transport::Quic, "/room");
+		let (lease, ()) = tokio::join!(auth.admit(request), async {
+			admissions.next().await.unwrap().grant(consumer);
+		});
+		let (client, supervising) = sessions(lease.unwrap()).await;
+		let mut invalid = grant("a", 3000);
+		invalid.label = Some("project/*".into());
+		producer.update(invalid);
+		assert!(supervising.await.unwrap().to_string().contains("invalid stats label"));
+		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn an_invalid_label_added_before_protocol_setup_is_refused() {
+		let _clock = manual();
+		refused_before_setup(
+			|grant| grant.label = Some("project/*".into()),
+			SessionError::Unauthorized,
+		)
+		.await;
+	}
+
+	/// Setup holds the grant it reads to the root, mounts, and link admission bound the session to.
+	#[tokio::test(start_paused = true)]
+	async fn a_moved_root_mount_or_link_before_protocol_setup_is_refused() {
+		let _clock = manual();
+		type Change = fn(&mut moq_auth::Grant);
+		let changes: [Change; 3] = [
+			|grant| grant.root = Some("elsewhere".into()),
+			|grant| {
+				grant.mounts.insert("m".into(), "other".into());
+			},
+			|grant| grant.link = Some(moq_auth::Link::Peer),
+		];
+		for change in changes {
+			refused_before_setup(change, SessionError::Unauthorized).await;
+		}
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_grant_expiring_before_protocol_setup_is_refused_as_expired() {
+		let clock = manual();
+		refused_before_setup(
+			|_| {
+				// Expire the grant before the client's independent SETUP deadline.
+				clock.advance(Duration::from_secs(2));
+			},
+			SessionError::Expired,
+		)
+		.await;
+	}
+
+	/// Admit a session, apply `change` to its grant before protocol setup, and check
+	/// that setup refuses it as a failure.
+	async fn refused_before_setup(change: impl FnOnce(&mut moq_auth::Grant), expected: SessionError) {
+		let initial = grant("a", 1);
+		let (producer, consumer) = lease::Producer::new(initial.clone());
+		let registry = moq_net::stats::Registry::new(Default::default());
+		let stats = registry
+			.tier(moq_net::stats::Tier::default())
+			.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static("room")));
+		let lease = super::super::Lease::new("/room", consumer)
+			.unwrap()
+			.with_stats(stats.clone());
+		let (client_transport, server) = transports().await;
+		let now = moq_net::clock::Instant::now();
+		let origin = moq_tokio::origin::spawn();
+		let client = moq_net::Client::new()
+			.with_versions("moq-lite-07".parse::<moq_net::Version>().unwrap().into())
+			.with_publisher(origin.consume());
+		let connecting = async {
+			let (session, driver) = client.connect(now, client_transport).await.unwrap();
+			(session, tokio::spawn(moq_net::clock::run(driver)))
+		};
+		let refusing = async {
+			let mut request = moq_net::Server::new()
+				.with_versions("moq-lite-07".parse::<moq_net::Version>().unwrap().into())
+				.with_subscriber(origin)
+				.with_stats(stats.clone())
+				.handshake(now, server)
+				.await
+				.unwrap();
+			let mut changed = initial;
+			change(&mut changed);
+			producer.update(changed);
+			let error = lease
+				.preparing(request.auth(), request.requests(), request.role())
+				.err()
+				.expect("setup must refuse the grant");
+			assert_eq!(SessionError::from(&error), expected);
+			request.close(error);
+		};
+		let ((session, driver), ()) = tokio::join!(connecting, refusing);
+		let error = driver.await.unwrap();
+		assert_eq!(error.session(), Some(&expected), "{error:?}");
+		drop(session);
+		drop(stats);
+		let presence = registry.snapshot().sessions()[0].1;
+		assert_eq!(presence.sessions_ended, 1);
+		let failure = if expected == SessionError::Expired {
+			moq_net::stats::Failure::Expired
+		} else {
+			moq_net::stats::Failure::Application
+		};
+		assert_eq!(
+			presence.sessions_failed.count(failure),
+			1,
+			"an admitted session refused before SETUP is a failure"
+		);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn an_invalid_attachment_is_refused_without_losing_the_existing_grant() {
+		let (lease, mut admissions) = admission(grant("a", 3000)).await;
+		let (client, supervising) = sessions(lease).await;
+		let invalid = present(&client, "invalid");
+		let mut label = grant("a", 3000);
+		label.label = Some("project/*".into());
+		admissions.next().await.unwrap().grant(lease::Consumer::fixed(label));
+		// A grant the relay cannot use is the decider's fault, and asking again gets the
+		// same answer, so the token is refused for good rather than as an outage.
+		let refused = invalid.await.unwrap();
+		assert!(
+			matches!(refused, Err(moq_net::Error::Session(SessionError::Unauthorized))),
+			"{refused:?}"
+		);
+		assert!(
+			!supervising.is_finished(),
+			"a refused attachment ended the initial grant"
+		);
+		let auth = client.auth();
+		let (result, ()) = tokio::join!(added(&auth, "valid"), async {
+			let admission = admissions.next().await.unwrap();
+			assert_eq!(presented(&admission), b"valid");
+			admission.grant(lease::Consumer::fixed(grant("a", 3000)));
+		});
+		result.unwrap();
+		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		supervising.abort();
+		let _ = supervising.await;
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn an_in_band_token_arrives_as_an_attachment() {
+		let (lease, mut admissions) = admission(grant("a", 3000)).await;
+		let (client, supervising) = sessions(lease).await;
+		let auth = client.auth();
+		let (token, ()) = tokio::join!(added(&auth, "replacement"), async {
+			let admission = admissions.next().await.unwrap();
+			assert!(admission.attached(), "an in-band token arrived as a new session");
+			admission.grant(lease::Consumer::fixed(grant("a", 3000)));
+		});
+		token.unwrap();
+		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		supervising.abort();
+		let _ = supervising.await;
+	}
+
+	fn capped(prefix: &str, publish: Option<u64>, subscribe: Option<u64>) -> Grant {
+		let mut grant = grant(prefix, 3000);
+		grant.publish.rate = publish.map(|bps| moq_auth::Rate::from_bps(bps).unwrap());
+		grant.subscribe.rate = subscribe.map(|bps| moq_auth::Rate::from_bps(bps).unwrap());
+		grant
+	}
+
+	fn rate(bps: u64) -> Option<moq_auth::Rate> {
+		Some(moq_auth::Rate::from_bps(bps).unwrap())
+	}
+
+	/// A pacer that records every set of caps it applies.
+	fn recorder() -> (Pacer, std::sync::Arc<std::sync::Mutex<Vec<Caps>>>) {
+		let applied = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+		let record = applied.clone();
+		(Pacer::new(move |caps| record.lock().unwrap().push(caps)), applied)
+	}
+
+	/// A session admitted on `initial`, held to its caps by `pacer`.
+	async fn paced(initial: lease::Consumer, pacer: Option<Pacer>) -> (super::super::Lease, super::super::Admissions) {
+		let (auth, mut admissions) = super::super::Auth::embedded("test");
+		let request = auth.request(moq_auth::Transport::Quic, "/room");
+		let (lease, ()) = tokio::join!(auth.admit_paced(request, pacer), async {
+			admissions.next().await.unwrap().grant(initial);
+		});
+		(lease.unwrap(), admissions)
+	}
+
+	/// In-band tokens join the caps: the highest holds, an uncapped grant lifts it, and a
+	/// re-check that caps that grant restores the highest. Each change reaches the
+	/// live connection.
+	#[tokio::test(start_paused = true)]
+	async fn the_union_of_credentials_paces_the_connection() {
+		let (pacer, applied) = recorder();
+		let initial = lease::Consumer::fixed(capped("a", Some(1_000), None));
+		let (lease, mut admissions) = paced(initial, Some(pacer)).await;
+		assert_eq!(
+			lease.caps(),
+			Caps {
+				publish: rate(1_000),
+				subscribe: None
+			}
+		);
+		let (client, supervising) = sessions(lease).await;
+		let auth = client.auth();
+
+		let (higher, ()) = tokio::join!(added(&auth, "higher"), async {
+			let higher = capped("a", Some(4_000), None);
+			admissions.next().await.unwrap().grant(lease::Consumer::fixed(higher));
+		});
+		// Held, since dropping a token withdraws its credential.
+		let _higher = higher.unwrap();
+		let (producer, uncapped) = lease::Producer::new(capped("a", None, None));
+		let (lifted, ()) = tokio::join!(added(&auth, "uncapped"), async {
+			admissions.next().await.unwrap().grant(uncapped);
+		});
+		let _lifted = lifted.unwrap();
+		// The auth server caps the grant it had left uncapped.
+		producer.update(capped("a", Some(2_000), None));
+		while applied.lock().unwrap().len() < 3 {
+			kio::clock::sleep(Duration::from_millis(1)).await;
+		}
+		let highest = Caps {
+			publish: rate(4_000),
+			subscribe: None,
+		};
+		assert_eq!(*applied.lock().unwrap(), [highest, Caps::default(), highest]);
+		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		supervising.abort();
+		let _ = supervising.await;
+	}
+
+	/// Without a pacer, a capped in-band token is refused, and the session keeps its grant.
+	#[tokio::test(start_paused = true)]
+	async fn an_unpaced_session_refuses_a_capped_token() {
+		let (lease, mut admissions) = admission(grant("a", 3000)).await;
+		let (client, supervising) = sessions(lease).await;
+		let auth = client.auth();
+		let (result, ()) = tokio::join!(added(&auth, "capped"), async {
+			let capped = capped("a", None, Some(8_000));
+			admissions.next().await.unwrap().grant(lease::Consumer::fixed(capped));
+		});
+		assert!(result.is_err(), "the cap was discarded");
+		assert!(!supervising.is_finished(), "a refused token ended the session");
+		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		supervising.abort();
+		let _ = supervising.await;
+	}
+
+	/// Without a pacer, a re-check that adds a cap ends the session rather than drop it.
+	#[tokio::test(start_paused = true)]
+	async fn an_unpaced_session_ends_when_rechecked_into_a_cap() {
+		let (producer, consumer) = lease::Producer::new(grant("a", 3000));
+		let (lease, _admissions) = paced(consumer, None).await;
+		let (client, supervising) = sessions(lease).await;
+		producer.update(capped("a", Some(8_000), None));
+		let reason = supervising.await.unwrap();
+		assert_eq!(reason.to_string(), caps::UNENFORCED);
+		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+	}
+
+	/// How a lease ends decides how its session's stats count the end: an expired grant as
+	/// `expired`, a shutdown as clean, and any other reason as `application`.
+	#[tokio::test(start_paused = true)]
+	async fn a_lease_end_counts_by_its_reason() {
+		use moq_net::stats::Failure;
+		for (reason, failed) in [
+			(lease::Reason::Expired, Some(Failure::Expired)),
+			(lease::Reason::Shutdown, None),
+			(lease::Reason::Refused, Some(Failure::Application)),
+		] {
+			let (producer, consumer) = lease::Producer::new(grant("a", 3000));
+			let registry = moq_net::stats::Registry::new(Default::default());
+			let stats = registry
+				.tier(moq_net::stats::Tier::default())
+				.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static("room")));
+			let lease = super::super::Lease::new("/room", consumer).unwrap().with_stats(stats);
+			let (client, supervising) = sessions(lease).await;
+			producer.revoke(reason.clone());
+			supervising.await.unwrap();
+			client.closed().await;
+			drop(client);
+			// The server's driver releases the stats once its transport has closed.
+			kio::clock::sleep(Duration::from_secs(1)).await;
+			let presence = registry.snapshot().sessions()[0].1;
+			assert_eq!(presence.sessions_ended, 1, "{reason}");
+			for kind in Failure::ALL {
+				let expected = u64::from(failed == Some(*kind));
+				assert_eq!(presence.sessions_failed.count(*kind), expected, "{reason}: {kind:?}");
+			}
+		}
+	}
+
+	/// A replacement keeps the session alive past the first credential's expiry.
+	#[tokio::test(start_paused = true)]
+	async fn a_superseded_expiry_does_not_end_the_session() {
+		let (auth, mut admissions) = super::super::Auth::embedded("test");
+		let (producer, consumer) = lease::Producer::new(grant("a", 3000));
+		let request = auth.request(moq_auth::Transport::Quic, "/room");
+		let (lease, ()) = tokio::join!(auth.admit(request), async {
+			admissions.next().await.unwrap().grant(consumer);
+		});
+		let (client, session, mut lease) = connect(lease.unwrap()).await;
+		let (close, closing) = tokio::sync::oneshot::channel::<()>();
+		let server = tokio::spawn(async move {
+			tokio::select! {
+				reason = lease.ended() => panic!("the replacement did not keep the session: {reason}"),
+				_ = closing => lease.close_session(&moq_net::Error::Session(moq_net::SessionError::Cancel), Default::default()),
+			}
+		});
+
+		let auth = client.auth();
+		let (token, ()) = tokio::join!(added(&auth, "replacement"), async {
+			admissions
+				.next()
+				.await
+				.unwrap()
+				.grant(lease::Consumer::fixed(grant("a", 3000)));
+		});
+		// Held, since dropping the handle withdraws the replacement.
+		let _token = token.unwrap();
+		producer.revoke(lease::Reason::Expired);
+		tokio::time::advance(Duration::from_secs(1)).await;
+		assert!(!server.is_finished(), "the first credential's expiry ended the session");
+
+		close.send(()).unwrap();
+		server.await.unwrap();
+		drop(session);
+		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn an_outage_refuses_transiently_and_never_extends_the_expiry() {
+		let clock = manual();
+		let (lease, mut admissions) = admission(grant("a", 30)).await;
+		let (client, mut supervising) = sessions(lease).await;
+		let mut adding = present(&client, "replacement");
+		for attempt in 0..3 {
+			let admission = admissions.next().await.unwrap();
+			assert_eq!(presented(&admission), b"replacement", "attempt {attempt}");
+			admission.refuse(super::super::Error::Unavailable("auth server down".into()));
+			// The refusal may pass, so the client presents the token again after a backoff
+			// shorter than each step below, rather than ending it.
+			assert!(
+				settles_pending(&mut adding).await,
+				"a transient refusal ended the token"
+			);
+			clock.advance(Duration::from_secs(5));
+		}
+		clock.advance(Duration::from_secs(15) - Duration::from_nanos(1));
+		assert!(
+			settles_pending(&mut supervising).await,
+			"the session ended before its only accepted grant expired"
+		);
+		clock.advance(Duration::from_nanos(1));
+		assert_eq!(supervising.await.unwrap(), lease::Reason::Expired);
+		// Not asserted as `Expired`: moq-net's own AUTH deadline lapses at this same
+		// instant, and the client's transport can break before the close code lands.
+		client.closed().await;
+		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		adding.abort();
+	}
+
+	/// Present `token` in the background, as a peer whose credit allows it.
+	fn present(client: &moq_net::Session, token: &'static str) -> tokio::task::JoinHandle<Result<(), moq_net::Error>> {
+		let auth = client.auth();
+		tokio::spawn(async move { added(&auth, token).await.map(drop) })
+	}
+
+	/// A token past the verification limit waits for a slot rather than being refused,
+	/// and reaches the decider once one frees.
+	#[tokio::test(start_paused = true)]
+	async fn a_token_over_the_limit_waits_for_a_slot() {
+		let (lease, mut admissions) = admission_with(grant("a", 3000), 2).await;
+		let (client, supervising) = sessions(lease).await;
+		let first = present(&client, "first");
+		let mut held = vec![admissions.next().await.unwrap()];
+		let _second = present(&client, "second");
+		held.push(admissions.next().await.unwrap());
+
+		let third = present(&client, "third");
+		assert!(
+			kio::clock::timeout(Duration::from_secs(5), admissions.next())
+				.await
+				.is_err(),
+			"a token past the limit reached the decider"
+		);
+		assert!(
+			!third.is_finished(),
+			"a token past the limit was answered without a slot"
+		);
+
+		held.remove(0).grant(lease::Consumer::fixed(grant("a", 3000)));
+		first.await.unwrap().unwrap();
+		let admission = admissions.next().await.unwrap();
+		assert_eq!(presented(&admission), b"third");
+		admission.grant(lease::Consumer::fixed(grant("a", 3000)));
+		third.await.unwrap().unwrap();
+		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		supervising.abort();
+		let _ = supervising.await;
+	}
+
+	/// A waiting token whose admission times out is refused without reaching the
+	/// decider, while the check it waited behind keeps its slot past the timeout. The
+	/// refusal may pass, so the client keeps presenting both tokens.
+	#[tokio::test(start_paused = true)]
+	async fn a_waiting_token_times_out_without_reaching_the_decider() {
+		let (lease, mut admissions) = admission_with(grant("a", 3000), 1).await;
+		let (client, supervising) = sessions(lease).await;
+		let slow = present(&client, "slow");
+		let held = admissions.next().await.unwrap();
+		let waiting = present(&client, "waiting");
+		// Past the ten-second admission timeout, and the retries that follow it.
+		kio::clock::sleep(Duration::from_secs(30)).await;
+		assert!(
+			!waiting.is_finished() && !slow.is_finished(),
+			"a transient refusal ended a token"
+		);
+		assert!(
+			admissions.next().now_or_never().is_none(),
+			"a timed-out check released its slot"
+		);
+
+		// Withdrawn, the retried tokens leave the queue. The decider giving up frees the
+		// slot for the next token, not the expired one.
+		slow.abort();
+		waiting.abort();
+		let _ = slow.await;
+		let _ = waiting.await;
+		drop(held);
+		let _next = present(&client, "next");
+		let admission = admissions.next().await.unwrap();
+		assert_eq!(presented(&admission), b"next");
+		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		supervising.abort();
+		let _ = supervising.await;
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn renewal_outlives_the_initial_credential_and_withdrawal_ends_only_its_grant() {
+		let clock = manual();
+		let (lease, mut admissions) = admission(grant("a", 3)).await;
+		let (client, mut supervising) = sessions(lease).await;
+		let auth = client.auth();
+		let (token, ()) = tokio::join!(added(&auth, "replacement"), async {
+			let admission = admissions.next().await.unwrap();
+			assert_eq!(presented(&admission), b"replacement");
+			admission.grant(lease::Consumer::fixed(grant("a", 20)));
+		});
+		let token = token.unwrap();
+		clock.advance(Duration::from_secs(4));
+		assert!(
+			settles_pending(&mut supervising).await,
+			"renewed connection ended with its first credential"
+		);
+		assert!(token.closed().now_or_never().is_none());
+		drop(token);
+		assert_eq!(supervising.await.unwrap(), lease::Reason::Dropped);
+	}
+
+	/// A session whose owner lease expires in three seconds, recording its stats, with a
+	/// replacement token granted on `replacement` and its owner's grant expired, so only
+	/// the in-band credential holds it. Returns the owner, which hears how the lease ended.
+	async fn renewed(
+		clock: &kio::clock::Installed,
+		replacement: lease::Consumer,
+	) -> (
+		lease::Producer,
+		moq_net::stats::Registry,
+		moq_net::Session,
+		moq_net::Session,
+		super::super::Lease,
+		moq_net::auth::Credential,
+	) {
+		let (auth, mut admissions) = super::super::Auth::embedded("test");
+		let (owner, consumer) = lease::Producer::new(grant("a", 3));
+		let request = auth.request(moq_auth::Transport::Quic, "/room");
+		let (lease, ()) = tokio::join!(auth.admit(request), async {
+			admissions.next().await.unwrap().grant(consumer);
+		});
+		let registry = moq_net::stats::Registry::new(Default::default());
+		let stats = registry
+			.tier(moq_net::stats::Tier::default())
+			.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static("room")));
+		let (client, session, mut lease) = connect(lease.unwrap().with_stats(stats)).await;
+		let auth = client.auth();
+		let (token, ()) = tokio::join!(
+			async {
+				tokio::select! {
+					reason = lease.ended() => panic!("the lease ended while renewing: {reason}"),
+					token = added(&auth, "replacement") => token.unwrap(),
+				}
+			},
+			async { admissions.next().await.unwrap().grant(replacement) },
+		);
+		clock.advance(Duration::from_secs(4));
+		assert!(
+			settles_pending(lease.ended()).await,
+			"the replacement did not outlive the owner's grant"
+		);
+		(owner, registry, client, session, lease, token)
+	}
+
+	/// A peer that closes a session held only by in-band credentials closes it cleanly:
+	/// the close withdraws those credentials, which is its effect, not a verdict.
+	#[tokio::test(start_paused = true)]
+	async fn a_clean_close_is_not_a_revocation() {
+		let clock = manual();
+		// The close and the withdrawals it causes wake the supervisor together, and an
+		// unbiased select picks between them at random, so repeat until the order is hit.
+		for _ in 0..16 {
+			let (owner, registry, client, session, lease, _token) =
+				renewed(&clock, lease::Consumer::fixed(grant("a", 3000))).await;
+			let supervising = tokio::spawn(crate::connection::supervise(
+				session,
+				lease,
+				crate::shutdown::Observer::disabled().serve(),
+				None,
+			));
+			tokio::task::yield_now().await;
+			client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+			assert!(
+				supervising.await.unwrap().is_err(),
+				"the supervisor ended the session as a revocation"
+			);
+			assert_eq!(owner.closed().await.0, lease::Reason::from("closed"));
+			drop(client);
+			// The server's driver releases the stats once its transport has closed.
+			#[expect(
+				clippy::disallowed_methods,
+				reason = "paused tokio settles the driver, beside the installed manual clock"
+			)]
+			tokio::time::sleep(Duration::from_secs(1)).await;
+			let presence = registry.snapshot().sessions()[0].1;
+			assert_eq!(presence.sessions_ended, 1);
+			assert_eq!(presence.sessions_failed, Default::default());
+		}
+	}
+
+	/// A verdict the decider gave before the transport closed outranks the close that
+	/// withdrew its credential.
+	#[tokio::test(start_paused = true)]
+	async fn a_revocation_pending_at_the_close_is_still_reported() {
+		let clock = manual();
+		let (replacement, consumer) = lease::Producer::new(grant("a", 3000));
+		let (owner, _registry, client, session, lease, _token) = renewed(&clock, consumer).await;
+		replacement.revoke(lease::Reason::Refused);
+		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		session.closed().await;
+		let supervised =
+			crate::connection::supervise(session, lease, crate::shutdown::Observer::disabled().serve(), None).await;
+		assert!(supervised.is_err());
+		assert_eq!(owner.closed().await.0, lease::Reason::Refused);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn refused_and_different_root_tokens_leave_the_session_grant_unchanged() {
+		let (lease, mut admissions) = admission(grant("a", 30)).await;
+		let (client, supervising) = sessions(lease).await;
+		let auth = client.auth();
+		for refusal in [0, 1, 2] {
+			let (result, ()) = tokio::join!(added(&auth, "bad"), async {
+				let admission = admissions.next().await.unwrap();
+				if refusal == 1 {
+					let mut other = grant("b", 30);
+					other.root = Some("other".into());
+					admission.grant(lease::Consumer::fixed(other));
+				} else if refusal == 2 {
+					let mut other = grant("b", 30);
+					other.subscribe = other.publish.access();
+					other.publish = Default::default();
+					admission.grant(lease::Consumer::fixed(other));
+				} else {
+					admission.refuse(super::super::Error::Refused(Default::default()));
+				}
+			});
+			assert!(result.is_err());
+		}
+		assert!(!supervising.is_finished());
+		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		supervising.abort();
+		let _ = supervising.await;
+	}
+	#[tokio::test(start_paused = true)]
+	async fn attached_grants_update_union_and_withdraw_without_widening_setup_role() {
+		let (lease, mut admissions) = admission(grant("a", 30)).await;
+		let (client, supervising) = sessions(lease).await;
+		let auth = client.auth();
+		let mut wider = grant("b", 30);
+		wider.subscribe.path = ["".parse().unwrap()].into_iter().collect();
+		let (producer, consumer) = lease::Producer::new(wider);
+		let (token, ()) = tokio::join!(added(&auth, "replacement"), async {
+			admissions.next().await.unwrap().grant(consumer);
+		});
+		let token = token.unwrap();
+		assert!(
+			token.grant().peek().unwrap().subscribe.is_empty(),
+			"publisher SETUP role widened"
+		);
+		let mut union = auth.grant();
+		let current = union.peek().unwrap();
+		assert!(current.publish.matches("a/cam"));
+		assert!(current.publish.matches("b/cam"));
+		producer.update(grant("c", 30));
+		let updated = union.changed().await.unwrap().unwrap();
+		assert!(updated.publish.matches("c/cam"));
+		assert!(!updated.publish.matches("b/cam"));
+		drop(token);
+		let narrowed = union.changed().await.unwrap().unwrap();
+		assert!(narrowed.publish.matches("a/cam"));
+		assert!(!narrowed.publish.matches("c/cam"));
+		assert!(!supervising.is_finished());
+		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		supervising.abort();
+		let _ = supervising.await;
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn an_empty_token_is_refused_once_the_connection_credential_changes_root() {
+		let (auth, mut admissions) = super::super::Auth::embedded("test");
+		let request = auth.request(moq_auth::Transport::Quic, "/room");
+		let (owner, consumer) = lease::Producer::new(grant("a", 3000));
+		let (lease, ()) = tokio::join!(auth.admit(request), async {
+			admissions.next().await.unwrap().grant(consumer);
+		});
+		let (client, supervising) = sessions(lease.unwrap()).await;
+		let auth = client.auth();
+		let (token, ()) = tokio::join!(added(&auth, "replacement"), async {
+			admissions
+				.next()
+				.await
+				.unwrap()
+				.grant(lease::Consumer::fixed(grant("a", 3000)));
+		});
+		let _token = token.unwrap();
+		let mut moved = grant("a", 3000);
+		moved.root = Some("other".into());
+		owner.update(moved);
+		tokio::task::yield_now().await;
+		let result = added(&auth, "").await;
+		assert!(
+			matches!(result, Err(moq_net::Error::Session(SessionError::Unauthorized))),
+			"an empty token reissued a credential the relay removed: {:?}",
+			result.map(|token| token.grant().peek())
+		);
+		assert!(!supervising.is_finished());
+		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		supervising.abort();
+		let _ = supervising.await;
+	}
+
+	/// A token the peer withdraws while it waits for a slot never reaches the decider,
+	/// while a sent check keeps its slot after its token is withdrawn.
+	#[tokio::test(start_paused = true)]
+	async fn a_withdrawn_waiting_token_never_reaches_the_decider() {
+		let (lease, mut admissions) = admission_with(grant("a", 3000), 1).await;
+		let (client, supervising) = sessions(lease).await;
+		let sent = present(&client, "sent");
+		let held = admissions.next().await.unwrap();
+		sent.abort();
+		let _ = sent.await;
+
+		let withdrawn = present(&client, "withdrawn");
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		withdrawn.abort();
+		let _ = withdrawn.await;
+		let next = present(&client, "next");
+		assert!(
+			kio::clock::timeout(Duration::from_secs(1), admissions.next())
+				.await
+				.is_err(),
+			"withdrawing a sent check released its slot"
+		);
+
+		held.grant(lease::Consumer::fixed(grant("a", 3000)));
+		let admission = admissions.next().await.unwrap();
+		assert_eq!(presented(&admission), b"next");
+		admission.grant(lease::Consumer::fixed(grant("a", 3000)));
+		next.await.unwrap().unwrap();
+		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		supervising.abort();
+		let _ = supervising.await;
+	}
+
+	/// A credential that is not UTF-8 reaches the decider unchanged.
+	#[tokio::test(start_paused = true)]
+	async fn a_binary_token_is_attached_unchanged() {
+		let (lease, mut admissions) = admission(grant("a", 3000)).await;
+		let (client, supervising) = sessions(lease).await;
+		let auth = client.auth();
+		let binary: &[u8] = &[0xff, 0x00, 0xfe, b'&', b'=', 0x80];
+		let (token, ()) = tokio::join!(added(&auth, binary.to_vec()), async {
+			let admission = admissions.next().await.unwrap();
+			assert!(admission.attached());
+			assert_eq!(presented(&admission), binary);
+			admission.grant(lease::Consumer::fixed(grant("a", 3000)));
+		});
+		token.unwrap();
+		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		supervising.abort();
+		let _ = supervising.await;
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn public_rule_sessions_refuse_tokens_as_unsupported() {
+		let auth = super::super::Config {
+			public_publish: vec!["".parse().unwrap()],
+			..Default::default()
+		}
+		.init("test", &moq_tokio::tls::Connect::default(), false)
+		.unwrap();
+		let lease = auth
+			.admit(auth.request(moq_auth::Transport::Quic, "/room"))
+			.await
+			.unwrap();
+		let (client, supervising) = sessions(lease).await;
+		assert!(matches!(
+			added(&client.auth(), "token").await,
+			Err(moq_net::Error::Stream(moq_net::StreamError::NotSupported))
+		));
+		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		supervising.abort();
+		let _ = supervising.await;
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn certificate_sessions_refuse_tokens_as_unsupported_before_admission() {
+		let (auth, mut admissions) = super::super::Auth::embedded("test");
+		let mut request = auth.request(moq_auth::Transport::Quic, "/room");
+		request.tls = Some({
+			let mut peer = moq_auth::Peer::new("edge", "ab".repeat(32));
+			peer.chain = vec!["ab".repeat(32)];
+			peer.issuer = "test".into();
+			peer
+		});
+		let (lease, ()) = tokio::join!(auth.admit(request), async {
+			admissions
+				.next()
+				.await
+				.unwrap()
+				.grant(lease::Consumer::fixed(grant("a", 30)));
+		});
+		let (client, supervising) = sessions(lease.unwrap()).await;
+		assert!(matches!(
+			added(&client.auth(), "replacement").await,
+			Err(moq_net::Error::Stream(moq_net::StreamError::NotSupported))
+		));
+		assert!(admissions.next().now_or_never().is_none());
+		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		supervising.abort();
+		let _ = supervising.await;
+	}
+}

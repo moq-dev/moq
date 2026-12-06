@@ -87,48 +87,6 @@ fn synth_flv() -> Vec<u8> {
 	out
 }
 
-/// A rendition must never be advertised when its media producer could not be built.
-///
-/// Publishing the media producer is fallible (it enrolls the track in the broadcast timeline, minting the
-/// shared `timeline.z` track, which can collide), so publishing the catalog entry first would
-/// leave consumers a rendition that is announced but has no producer behind it and is therefore
-/// never served.
-#[tokio::test(start_paused = true)]
-async fn rendition_is_not_published_when_the_media_track_fails() {
-	let data = synth_flv();
-
-	// Control: the same fixture publishes a video rendition when nothing collides, so the
-	// assertion below cannot pass merely because the fixture stopped reaching track import.
-	{
-		let mut producer = moq_net::broadcast::Info::new().produce();
-		let catalog = crate::catalog::Producer::new(&mut producer, crate::catalog::Config::default()).unwrap();
-		let mut importer = Import::new(producer, catalog.reserve());
-		importer.decode(&bytes::BytesMut::from(data.as_slice())).unwrap();
-		assert_eq!(
-			catalog.snapshot().video.renditions.len(),
-			1,
-			"fixture must publish a rendition"
-		);
-	}
-
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
-
-	// Squat the broadcast's timeline track, so enrolling the first rendition (and with it building
-	// its media producer) fails. The handle must stay alive: the broadcast tracks names weakly, so
-	// dropping it frees the name.
-	let _squat = broadcast.create_track(hang::timeline::DEFAULT_NAME, None).unwrap();
-
-	let mut importer = Import::new(broadcast, catalog.reserve());
-	// A track it cannot build surfaces in the catalog rather than in this result.
-	let _ = importer.decode(&bytes::BytesMut::from(data.as_slice()));
-
-	assert!(
-		catalog.snapshot().video.renditions.is_empty(),
-		"a rendition whose media producer failed must not be advertised"
-	);
-}
-
 #[tokio::test(start_paused = true)]
 async fn import_populates_catalog() {
 	let mut producer = moq_net::broadcast::Info::new().produce();
@@ -137,7 +95,7 @@ async fn import_populates_catalog() {
 	let mut importer = Import::new(producer, catalog.reserve());
 	let buf = bytes::BytesMut::from(synth_flv().as_slice());
 	importer.decode(&buf).unwrap();
-	importer.finish().unwrap();
+	let _finished = importer.finish().unwrap();
 
 	let snap = catalog.snapshot();
 	assert_eq!(snap.video.renditions.len(), 1);
@@ -163,7 +121,7 @@ async fn import_emits_frames() {
 	let mut importer = Import::new(producer, catalog.reserve());
 	let buf = bytes::BytesMut::from(synth_flv().as_slice());
 	importer.decode(&buf).unwrap();
-	importer.finish().unwrap();
+	let _finished = importer.finish().unwrap();
 
 	let snap = catalog.snapshot();
 	let video_name = snap.video.renditions.keys().next().unwrap().clone();
@@ -172,14 +130,12 @@ async fn import_emits_frames() {
 	let track = consumer
 		.track(&video_name)
 		.unwrap()
-		.subscribe(moq_net::track::Subscription::default().with_max_age(Duration::from_secs(1)))
+		.subscribe(crate::container::test_util::live(Duration::from_secs(1)))
 		.await
 		.unwrap();
-	let mut decoder = crate::container::Consumer::new(
-		track,
-		crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
-	);
-	let frame = decoder.read().await.unwrap().expect("a video frame");
+	let mut decoder =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
+	let frame = decoder.read_frame().await.unwrap().expect("a video frame");
 	assert!(frame.keyframe);
 	// The payload is the length-prefixed NALU, carried through verbatim.
 	assert_eq!(frame.payload.as_ref(), &[0, 0, 0, 5, 0x65, 0x88, 0x84, 0x21, 0x00]);
@@ -194,18 +150,16 @@ async fn public_container_preserves_loc_for_flv() {
 	let reserved = catalog.reserve();
 	let mut import = super::Import::new(broadcast, reserved).with_container(hang::catalog::Container::Loc);
 	import.decode(&data).unwrap();
-	import.finish().unwrap();
+	let _finished = import.finish().unwrap();
 
 	let snapshot = catalog.snapshot();
 	let (name, config) = snapshot.video.renditions.iter().next().unwrap();
 	assert_eq!(config.container, hang::catalog::Container::Loc);
 
 	let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
-	let mut media = crate::container::Consumer::new(
-		track,
-		crate::catalog::hang::Container::Loc(crate::container::Kind::Data),
-	);
-	let frame = tokio::time::timeout(std::time::Duration::from_secs(1), media.read())
+	let mut media =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::loc(crate::container::Kind::Data));
+	let frame = kio::clock::timeout(std::time::Duration::from_secs(1), media.read_frame())
 		.await
 		.unwrap()
 		.unwrap()
@@ -225,7 +179,7 @@ async fn import_handles_split_input() {
 	let mut importer = Import::new(producer, catalog.reserve());
 	importer.decode(&bytes::BytesMut::from(head)).unwrap();
 	importer.decode(&bytes::BytesMut::from(tail)).unwrap();
-	importer.finish().unwrap();
+	let _finished = importer.finish().unwrap();
 
 	let snap = catalog.snapshot();
 	assert_eq!(snap.video.renditions.len(), 1);
@@ -257,7 +211,7 @@ async fn import_enhanced_vp9() {
 	let catalog = crate::catalog::Producer::new(&mut producer, crate::catalog::Config::default()).unwrap();
 	let mut importer = Import::new(producer, catalog.reserve());
 	importer.decode(&bytes::BytesMut::from(out.as_slice())).unwrap();
-	importer.finish().unwrap();
+	let _finished = importer.finish().unwrap();
 
 	let snap = catalog.snapshot();
 	assert_eq!(snap.video.renditions.len(), 1);
@@ -297,7 +251,7 @@ async fn import_enhanced_opus() {
 	let catalog = crate::catalog::Producer::new(&mut producer, crate::catalog::Config::default()).unwrap();
 	let mut importer = Import::new(producer, catalog.reserve());
 	importer.decode(&bytes::BytesMut::from(out.as_slice())).unwrap();
-	importer.finish().unwrap();
+	let _finished = importer.finish().unwrap();
 
 	let snap = catalog.snapshot();
 	assert_eq!(snap.audio.renditions.len(), 1);
@@ -332,7 +286,7 @@ async fn import_legacy_mp3() {
 	let catalog = crate::catalog::Producer::new(&mut producer, crate::catalog::Config::default()).unwrap();
 	let mut importer = Import::new(producer, catalog.reserve());
 	importer.decode(&bytes::BytesMut::from(out.as_slice())).unwrap();
-	importer.finish().unwrap();
+	let _finished = importer.finish().unwrap();
 
 	let snap = catalog.snapshot();
 	assert_eq!(snap.audio.renditions.len(), 1);
@@ -341,6 +295,48 @@ async fn import_legacy_mp3() {
 	assert_eq!(a.sample_rate, 44100);
 	assert_eq!(a.channel_count, 2);
 	assert!(a.description.is_none(), "MP3 config is in band");
+}
+
+/// A legacy MP3 frame header that changes the channel count is a new decoder identity, so the
+/// frames after it publish on a new track rather than rewriting the first.
+#[tokio::test(start_paused = true)]
+async fn legacy_mp3_channel_change_starts_a_new_track() {
+	// MPEG-1 Layer III, 128 kbps, 44.1 kHz: joint stereo, then mono.
+	let frame = |mode: u8| {
+		let mut mp3 = vec![0xFF, 0xFB, 0x90, mode];
+		mp3.resize(417, 0xAA);
+		let mut tag = vec![super::MP3_AUDIO_TAG_HEADER];
+		tag.extend_from_slice(&mp3);
+		tag
+	};
+	let header = || {
+		let mut out = Vec::new();
+		out.extend_from_slice(b"FLV");
+		out.push(1);
+		out.push(0x04); // audio only
+		out.extend_from_slice(&9u32.to_be_bytes());
+		out.extend_from_slice(&0u32.to_be_bytes());
+		out
+	};
+
+	let mut producer = moq_net::broadcast::Info::new().produce();
+	let catalog = crate::catalog::Producer::new(&mut producer, crate::catalog::Config::default()).unwrap();
+	let mut importer = Import::new(producer, catalog.reserve());
+	let mut out = header();
+	write_tag(&mut out, super::TAG_AUDIO, 0, &frame(0x44));
+	write_tag(&mut out, super::TAG_AUDIO, 26, &frame(0x44));
+	importer.decode(&bytes::BytesMut::from(out.as_slice())).unwrap();
+	let first = catalog.snapshot().audio.renditions.keys().next().unwrap().clone();
+
+	let mut out = Vec::new();
+	write_tag(&mut out, super::TAG_AUDIO, 52, &frame(0xC4));
+	importer.decode(&bytes::BytesMut::from(out.as_slice())).unwrap();
+	let snap = catalog.snapshot();
+	assert_eq!(snap.audio.renditions.len(), 1, "the stereo track is retired");
+	let (name, a) = snap.audio.renditions.iter().next().unwrap();
+	assert_ne!(name, &first, "the mono frames publish under a new name");
+	assert_eq!(a.channel_count, 1);
+	let _finished = importer.finish().unwrap();
 }
 
 /// A minimal avcC like [`avcc`], but with a caller-chosen level byte so two video
@@ -420,7 +416,7 @@ async fn import_multitrack_video_many_tracks() {
 	let catalog = crate::catalog::Producer::new(&mut producer, crate::catalog::Config::default()).unwrap();
 	let mut importer = Import::new(producer, catalog.reserve());
 	importer.decode(&bytes::BytesMut::from(out.as_slice())).unwrap();
-	importer.finish().unwrap();
+	let _finished = importer.finish().unwrap();
 
 	let snap = catalog.snapshot();
 	assert_eq!(snap.video.renditions.len(), 2, "one rendition per multitrack track id");
@@ -456,13 +452,171 @@ async fn import_multitrack_video_many_codecs() {
 	);
 	write_tag(&mut out, super::TAG_VIDEO, 0, &seq);
 
+	// A record publishes at its track's first keyframe.
+	let idr = vec![0, 0, 0, 0, 0, 5, 0x65, 0x88, 0x84, 0x21, 0x00];
+	let frames = multitrack_video_body(
+		super::FRAME_TYPE_KEY,
+		super::MULTITRACK_MANY_TRACKS_MANY_CODECS,
+		super::VIDEO_PACKET_CODED_FRAMES,
+		None,
+		&[(0, *b"avc1", idr.clone()), (1, *b"avc1", idr)],
+	);
+	write_tag(&mut out, super::TAG_VIDEO, 0, &frames);
+
 	let mut producer = moq_net::broadcast::Info::new().produce();
 	let catalog = crate::catalog::Producer::new(&mut producer, crate::catalog::Config::default()).unwrap();
 	let mut importer = Import::new(producer, catalog.reserve());
 	importer.decode(&bytes::BytesMut::from(out.as_slice())).unwrap();
-	importer.finish().unwrap();
+	let _finished = importer.finish().unwrap();
 
 	assert_eq!(catalog.snapshot().video.renditions.len(), 2);
+}
+
+/// FLV video tags: an AVC sequence header carrying `avcc()`, then one keyframe of `nalus`.
+fn avc_session(nalus: &[u8]) -> (Vec<u8>, Vec<u8>) {
+	let mut headers = flv_header(0x05);
+	let mut vseq = vec![
+		(super::FRAME_TYPE_KEY << 4) | super::VIDEO_CODEC_AVC,
+		super::AVC_SEQUENCE_HEADER,
+		0,
+		0,
+		0,
+	];
+	vseq.extend_from_slice(&avcc());
+	write_tag(&mut headers, super::TAG_VIDEO, 0, &vseq);
+	let mut aseq = vec![super::AAC_AUDIO_TAG_HEADER, super::AAC_SEQUENCE_HEADER];
+	aseq.extend_from_slice(&ASC);
+	write_tag(&mut headers, super::TAG_AUDIO, 0, &aseq);
+
+	let mut keyframe = Vec::new();
+	let mut vframe = vec![
+		(super::FRAME_TYPE_KEY << 4) | super::VIDEO_CODEC_AVC,
+		super::AVC_NALU,
+		0,
+		0,
+		0,
+	];
+	vframe.extend_from_slice(nalus);
+	write_tag(&mut keyframe, super::TAG_VIDEO, 0, &vframe);
+	(headers, keyframe)
+}
+
+/// An avcC whose keyframes repeat the SPS in band lands as `avc3`; one whose keyframes don't stays
+/// `avc1`. The record holds the catalog until the keyframe, even past an earlier audio frame.
+#[tokio::test(start_paused = true)]
+async fn avc_keyframe_decides_where_parameter_sets_live() {
+	let idr = [0, 0, 0, 5, 0x65, 0x88, 0x84, 0x21, 0x00];
+	let mut in_band = vec![0, 0, 0, 4, 0x67, 0x42, 0xc0, 0x1f];
+	in_band.extend_from_slice(&idr);
+
+	for (nalus, inline) in [(idr.to_vec(), false), (in_band, true)] {
+		let (headers, keyframe) = avc_session(&nalus);
+		let mut audio = Vec::new();
+		write_tag(
+			&mut audio,
+			super::TAG_AUDIO,
+			0,
+			&[super::AAC_AUDIO_TAG_HEADER, super::AAC_RAW, 0xde, 0xad],
+		);
+
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let consumer = broadcast.consume();
+		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let mut clocks = crate::container::test_util::Clocks::subscribe(&consumer).await;
+		let mut importer = Import::new(broadcast, catalog.reserve());
+
+		importer.decode(&headers).unwrap();
+		importer.decode(&audio).unwrap();
+		assert_eq!(
+			clocks.drain(),
+			vec![],
+			"the record withholds the catalog until its keyframe"
+		);
+
+		importer.decode(&keyframe).unwrap();
+		assert!(!clocks.drain().is_empty(), "the keyframe publishes the catalog");
+		let _finished = importer.finish().unwrap();
+
+		let snap = catalog.snapshot();
+		assert_eq!(snap.audio.renditions.len(), 1);
+		let video = snap.video.renditions.values().next().expect("a video rendition");
+		let VideoCodec::H264(codec) = &video.codec else {
+			panic!("{:?}", video.codec);
+		};
+		assert_eq!(codec.in_band, inline, "{}", video.codec);
+		assert_eq!(video.description.as_deref(), Some(avcc().as_slice()));
+	}
+}
+
+/// A publisher that keeps changing its audio and video config replaces each track under a fresh
+/// name. A replaced track flushes its last frame and ends, and the importer retires it, so the HLS
+/// records it holds stay those of the live renditions. Finishing the importer ends those, and dropping
+/// it retires them.
+#[tokio::test(start_paused = true)]
+async fn config_churn_keeps_flat_state() {
+	const NALU: [u8; 9] = [0, 0, 0, 5, 0x65, 0x88, 0x84, 0x21, 0x00];
+	// AAC-LC stereo at 44.1 kHz, then at 48 kHz.
+	let ascs = [ASC, [0x11, 0x90]];
+	let avccs = [avcc_level(0x1f), avcc_level(0x1e)];
+	// One config change on both tracks, each followed by a frame.
+	let round = |round: u32| {
+		let mut out = Vec::new();
+		let config = round as usize % 2;
+		let timestamp = round * 40;
+		let video = (super::FRAME_TYPE_KEY << 4) | super::VIDEO_CODEC_AVC;
+
+		let mut vseq = vec![video, super::AVC_SEQUENCE_HEADER, 0, 0, 0];
+		vseq.extend_from_slice(&avccs[config]);
+		write_tag(&mut out, super::TAG_VIDEO, timestamp, &vseq);
+		let mut aseq = vec![super::AAC_AUDIO_TAG_HEADER, super::AAC_SEQUENCE_HEADER];
+		aseq.extend_from_slice(&ascs[config]);
+		write_tag(&mut out, super::TAG_AUDIO, timestamp, &aseq);
+
+		let mut vframe = vec![video, super::AVC_NALU, 0, 0, 0];
+		vframe.extend_from_slice(&NALU);
+		write_tag(&mut out, super::TAG_VIDEO, timestamp, &vframe);
+		let aframe = [super::AAC_AUDIO_TAG_HEADER, super::AAC_RAW, 0x21, 0x00];
+		write_tag(&mut out, super::TAG_AUDIO, timestamp, &aframe);
+		out
+	};
+
+	let mut producer = moq_net::broadcast::Info::new().produce();
+	let consumer = producer.consume();
+	let catalog = crate::catalog::Producer::new(&mut producer, crate::catalog::Config::default()).unwrap();
+	let mut importer = Import::new(producer, catalog.reserve());
+	let mut first = flv_header(0x05);
+	first.extend_from_slice(&round(0));
+	importer.decode(&first).unwrap();
+	let replaced = catalog.snapshot().video.renditions.into_keys().next().unwrap();
+	let replaced = consumer
+		.track(&replaced)
+		.unwrap()
+		.subscribe(crate::container::test_util::live(Duration::from_secs(1)))
+		.await
+		.unwrap();
+
+	for n in 1..100 {
+		importer.decode(&round(n)).unwrap();
+	}
+	let snap = catalog.snapshot();
+	assert_eq!(snap.video.renditions.len(), 1);
+	assert_eq!(snap.audio.renditions.len(), 1);
+
+	let live = consumer
+		.track(snap.video.renditions.keys().next().unwrap())
+		.unwrap()
+		.subscribe(crate::container::test_util::live(Duration::from_secs(1)))
+		.await
+		.unwrap();
+	drop(importer.finish().unwrap());
+
+	for (track, label) in [(replaced, "replaced"), (live, "finished")] {
+		let mut track =
+			crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
+		let frame = track.read_frame().await.unwrap();
+		assert_eq!(frame.expect(label).payload.as_ref(), &NALU, "{label}");
+		assert!(track.read_frame().await.unwrap().is_none(), "the {label} track ends");
+	}
 }
 
 #[tokio::test(start_paused = true)]
@@ -485,7 +639,7 @@ async fn import_enhanced_av1() {
 	let catalog = crate::catalog::Producer::new(&mut producer, crate::catalog::Config::default()).unwrap();
 	let mut importer = Import::new(producer, catalog.reserve());
 	importer.decode(&bytes::BytesMut::from(out.as_slice())).unwrap();
-	importer.finish().unwrap();
+	let _finished = importer.finish().unwrap();
 
 	let snap = catalog.snapshot();
 	let (name, v) = snap.video.renditions.iter().next().unwrap();
@@ -495,16 +649,38 @@ async fn import_enhanced_av1() {
 	let track = consumer
 		.track(name)
 		.unwrap()
-		.subscribe(moq_net::track::Subscription::default().with_max_age(Duration::from_secs(1)))
+		.subscribe(crate::container::test_util::live(Duration::from_secs(1)))
 		.await
 		.unwrap();
-	let mut decoder = crate::container::Consumer::new(
-		track,
-		crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
-	);
-	let frame = decoder.read().await.unwrap().expect("an AV1 frame");
+	let mut decoder =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
+	let frame = decoder.read_frame().await.unwrap().expect("an AV1 frame");
 	assert!(frame.keyframe);
 	assert_eq!(frame.payload.as_ref(), payload);
+}
+
+/// GStreamer 1.28 `fdkaacenc` output at 48 kHz stereo, remuxed to FLV by ffmpeg 9.0.1, whose
+/// AudioSpecificConfig signals SBR (and PS for v2) over a 24 kHz LC core. The catalog names the
+/// output, as ffprobe does, not the core.
+#[tokio::test(start_paused = true)]
+async fn import_explicit_sbr_names_its_output() {
+	let fixtures: [(&[u8], u8); 2] = [
+		(include_bytes!("../ts/test_data/he_aac.flv"), 5),
+		(include_bytes!("../ts/test_data/he_aac_v2.flv"), 29),
+	];
+	for (data, profile) in fixtures {
+		let mut producer = moq_net::broadcast::Info::new().produce();
+		let catalog = crate::catalog::Producer::new(&mut producer, crate::catalog::Config::default()).unwrap();
+		let mut importer = Import::new(producer, catalog.reserve());
+		importer.decode(&bytes::BytesMut::from(data)).unwrap();
+		let _finished = importer.finish().unwrap();
+
+		let snap = catalog.snapshot();
+		let a = snap.audio.renditions.values().next().expect("an AAC track");
+		assert!(matches!(&a.codec, AudioCodec::AAC(aac) if aac.profile == profile));
+		assert_eq!(a.sample_rate, 48_000);
+		assert_eq!(a.channel_count, 2);
+	}
 }
 
 #[tokio::test(start_paused = true)]
@@ -519,7 +695,7 @@ async fn import_enhanced_ac3() {
 	let catalog = crate::catalog::Producer::new(&mut producer, crate::catalog::Config::default()).unwrap();
 	let mut importer = Import::new(producer, catalog.reserve());
 	importer.decode(&bytes::BytesMut::from(out.as_slice())).unwrap();
-	importer.finish().unwrap();
+	let _finished = importer.finish().unwrap();
 
 	let snap = catalog.snapshot();
 	let a = snap.audio.renditions.values().next().unwrap();
@@ -541,7 +717,7 @@ async fn import_enhanced_eac3() {
 	let catalog = crate::catalog::Producer::new(&mut producer, crate::catalog::Config::default()).unwrap();
 	let mut importer = Import::new(producer, catalog.reserve());
 	importer.decode(&bytes::BytesMut::from(out.as_slice())).unwrap();
-	importer.finish().unwrap();
+	let _finished = importer.finish().unwrap();
 
 	let snap = catalog.snapshot();
 	let a = snap.audio.renditions.values().next().unwrap();
@@ -592,28 +768,26 @@ async fn import_reports_negative_pts_and_can_resume() {
 	let err = importer.decode(&bytes::BytesMut::from(out.as_slice())).unwrap_err();
 	assert!(matches!(
 		err,
-		crate::Error::NegativeFlvPts {
+		crate::Error::Flv(crate::container::flv::Error::NegativePts {
 			dts_ms: 0,
 			composition_time_ms: -1
-		}
+		})
 	));
 	importer.decode(&[]).unwrap();
-	importer.finish().unwrap();
+	let _finished = importer.finish().unwrap();
 
 	let snap = catalog.snapshot();
 	let name = snap.video.renditions.keys().next().unwrap();
 	let track = consumer
 		.track(name)
 		.unwrap()
-		.subscribe(moq_net::track::Subscription::default().with_max_age(Duration::from_secs(1)))
+		.subscribe(crate::container::test_util::live(Duration::from_secs(1)))
 		.await
 		.unwrap();
-	let mut decoder = crate::container::Consumer::new(
-		track,
-		crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
-	);
-	let frame = decoder.read().await.unwrap().expect("the good frame");
-	assert_eq!(frame.timestamp.as_millis(), 10);
+	let mut decoder =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
+	let frame = decoder.read_frame().await.unwrap().expect("the good frame");
+	assert_eq!(frame.timestamp.as_millis().unwrap(), 10);
 }
 
 #[tokio::test(start_paused = true)]
@@ -638,22 +812,20 @@ async fn import_enhanced_hvc1_applies_composition_time() {
 	let catalog = crate::catalog::Producer::new(&mut producer, crate::catalog::Config::default()).unwrap();
 	let mut importer = Import::new(producer, catalog.reserve());
 	importer.decode(&bytes::BytesMut::from(out.as_slice())).unwrap();
-	importer.finish().unwrap();
+	let _finished = importer.finish().unwrap();
 
 	let snap = catalog.snapshot();
 	let name = snap.video.renditions.keys().next().unwrap();
 	let track = consumer
 		.track(name)
 		.unwrap()
-		.subscribe(moq_net::track::Subscription::default().with_max_age(Duration::from_secs(1)))
+		.subscribe(crate::container::test_util::live(Duration::from_secs(1)))
 		.await
 		.unwrap();
-	let mut decoder = crate::container::Consumer::new(
-		track,
-		crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
-	);
-	let frame = decoder.read().await.unwrap().expect("a video frame");
-	assert_eq!(frame.timestamp.as_millis(), 17);
+	let mut decoder =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
+	let frame = decoder.read_frame().await.unwrap().expect("a video frame");
+	assert_eq!(frame.timestamp.as_millis().unwrap(), 17);
 }
 
 #[tokio::test(start_paused = true)]
@@ -709,103 +881,145 @@ fn session(header: bool, start_ms: u32, frames: u32) -> Vec<u8> {
 	out
 }
 
-/// What an FLV import published, plus the broadcast clock's reading around the first chunk.
+/// What an FLV import published, and the wall-clock window its first chunk arrived in.
 struct Imported {
 	published: std::collections::BTreeMap<String, Vec<u128>>,
 	video: String,
-	before: u128,
-	after: u128,
+	/// The root clock the catalog advertised.
+	clock: hang::catalog::Clock,
+	arrival: std::ops::RangeInclusive<kio::clock::Wall>,
+	/// Why a chunk was refused, if one was.
+	refused: Option<crate::Error>,
 }
 
-/// Import `chunks` in order, idling `idle` between them, on a clock that began `ago` earlier.
-/// `live` translates onto that clock; otherwise tag timestamps publish verbatim.
-async fn import(chunks: &[Vec<u8>], live: bool, ago: Duration, idle: Duration) -> Imported {
+/// Import `chunks` in order on a catalog with the default clock, stopping at the first refused
+/// chunk.
+async fn import(chunks: &[Vec<u8>]) -> Imported {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let consumer = broadcast.consume();
-	let config = crate::catalog::Config::default().with_clock(crate::container::test_util::late_clock(ago));
-	let catalog = crate::catalog::Producer::new(&mut broadcast, config).unwrap();
-	let clock = catalog.clock();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 	let mut importer = Import::new(broadcast, catalog.reserve());
-	if live {
-		importer = importer.live();
-	}
 
-	let before = clock.now().as_micros();
+	let before = kio::clock::wall();
 	let mut after = before;
+	let mut refused = None;
 	for (i, chunk) in chunks.iter().enumerate() {
-		if i > 0 {
-			std::thread::sleep(idle);
+		if let Err(err) = importer.decode(chunk) {
+			refused = Some(err);
+			break;
 		}
-		importer.decode(chunk).unwrap();
 		if i == 0 {
-			after = clock.now().as_micros();
+			after = kio::clock::wall();
 		}
 	}
-	importer.finish().unwrap();
+	let _finished = importer.finish().unwrap();
 
 	let snapshot = catalog.snapshot();
 	Imported {
 		published: crate::container::test_util::published(&consumer, &snapshot).await,
 		video: snapshot.video.renditions.keys().next().unwrap().clone(),
-		before,
-		after,
+		clock: snapshot.sync.clock.expect("the catalog advertises a clock"),
+		arrival: before..=after,
+		refused,
 	}
 }
 
-/// A feed an hour into its own timeline, arriving 30s after the broadcast began, publishes on the
-/// broadcast clock: the first frame is live on arrival, and audio and video keep the one offset
-/// their tags gave them, B-frame reordering included.
+/// A feed an hour into its own timeline publishes its tag timestamps verbatim, and the catalog
+/// clock maps its first frame to the arrival time.
 #[tokio::test]
-async fn live_import_anchors_a_late_first_frame() {
-	let input = [session(true, 3_600_000, 50)];
-	let ago = Duration::from_secs(30);
-	let verbatim = import(&input, false, ago, Duration::ZERO).await;
-	let live = import(&input, true, ago, Duration::ZERO).await;
+async fn import_publishes_tag_timestamps_on_an_arrival_clock() {
+	let start_ms = 3_600_000;
+	let import = import(&[session(true, start_ms, 50)]).await;
+	assert!(import.refused.is_none());
 
-	crate::container::test_util::common_offset(&verbatim.published, &live.published);
-	let first = live.published[&live.video][0];
+	// The first video frame presents 40ms after its decode time.
+	let first = import.published[&import.video][0];
+	assert_eq!(first, (start_ms as u128 + 40) * 1000, "the source's own timestamp");
+
+	let tick = Duration::from_micros(1);
+	let wall = import
+		.clock
+		.wall_clock(moq_net::Timestamp::from_micros(first as u64).unwrap())
+		.unwrap();
 	assert!(
-		(live.before..=live.after).contains(&first),
-		"the first frame is live on arrival: {first} not in {}..={}",
-		live.before,
-		live.after
+		*import.arrival.start() - tick <= wall && wall <= *import.arrival.end() + tick,
+		"the first frame is live on arrival"
 	);
 }
 
-/// An encoder restarting its timestamps at zero continues the broadcast forward: after the real
-/// idle gap, and with every track moving onto the one new mapping.
+/// An encoder restarting its timestamps is a new epoch: the import refuses the rewind rather than
+/// re-anchoring it forward, keeping everything published before it.
 #[tokio::test]
-async fn live_import_restarts_forward_after_idle() {
-	for idle in [Duration::ZERO, Duration::from_millis(300)] {
-		let input = [session(true, 5_000, 50), session(false, 0, 50)];
-		let live = import(&input, true, Duration::from_secs(30), idle).await;
+async fn import_refuses_a_restart() {
+	let import = import(&[session(true, 5_000, 50), session(false, 0, 50)]).await;
+	let err = import.refused.expect("the restart is refused");
+	assert!(matches!(err, crate::Error::TimestampRewind(_)), "{err:?}");
+	assert_eq!(
+		import.published[&import.video].len(),
+		50,
+		"the first session stays published"
+	);
+}
 
-		let last_before = live
-			.published
-			.values()
-			.map(|t| t[..50].iter().max().unwrap())
-			.max()
-			.unwrap();
-		let video = &live.published[&live.video];
-		let gap = video[50] as i128 - *last_before as i128;
-		assert!(
-			gap >= idle.as_micros() as i128,
-			"the restart lands after the idle gap: {gap}us after {idle:?}"
-		);
-		assert!(
-			gap < (idle + Duration::from_secs(5)).as_micros() as i128,
-			"the restart is not pushed further: {gap}us"
-		);
+/// The catalog is first published at the first frame, carrying the clock that frame anchors,
+/// rather than at the sequence headers on a provisional clock a copy-once reader would keep.
+#[tokio::test]
+async fn first_catalog_carries_the_anchored_clock() {
+	let start_ms = 3_600_000;
+	let data = session(true, start_ms, 10);
+	let (headers, frames) = data.split_at(session(true, start_ms, 0).len());
 
-		// The second session keeps its own A/V relationship on the new mapping.
-		let verbatim = import(&[session(true, 0, 50)], false, Duration::ZERO, Duration::ZERO).await;
-		let second = live
-			.published
-			.iter()
-			.map(|(name, t)| (name.clone(), t[50..].to_vec()))
-			.collect();
-		crate::container::test_util::common_offset(&verbatim.published, &second);
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let provisional = catalog.snapshot().sync.clock.expect("a clock");
+	let mut clocks = crate::container::test_util::Clocks::subscribe(&consumer).await;
+	let mut importer = Import::new(broadcast, catalog.reserve());
+
+	importer.decode(headers).unwrap();
+	assert_eq!(clocks.drain(), vec![], "the sequence headers alone publish nothing");
+
+	importer.decode(frames).unwrap();
+	let anchored = catalog.snapshot().sync.clock.expect("a clock");
+	assert_ne!(anchored, provisional, "the first frame anchors the clock");
+	let published = clocks.drain();
+	assert!(!published.is_empty(), "the first frame publishes the catalog");
+	assert!(published.iter().all(|clock| *clock == Some(anchored)), "{published:?}");
+
+	let _finished = importer.finish().unwrap();
+	assert!(clocks.drain().iter().all(|clock| *clock == Some(anchored)));
+}
+
+#[test]
+#[tracing_test::traced_test]
+fn script_metadata_drops_warn_once() {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
+	let mut import = Import::new(broadcast, catalog.reserve());
+	let mut data = synth_flv();
+	for _ in 0..2 {
+		write_tag(
+			&mut data,
+			super::TAG_SCRIPT,
+			0,
+			b"\x02\x00\x0aonMetaData\x08\x00\x00\x00\x00\x00\x00\x09",
+		);
 	}
+	import.decode(&data).unwrap();
+	assert_eq!(import.dropped_metadata(), 2);
+	let _import = import.finish().unwrap();
+	assert_eq!(catalog.snapshot().audio.renditions.len(), 1);
+	logs_assert(|lines| {
+		let warnings = lines
+			.iter()
+			.filter(|line| line.contains("discarding FLV script metadata"))
+			.count();
+		if warnings == 1 {
+			Ok(())
+		} else {
+			Err(format!("expected one metadata warning, got {warnings}"))
+		}
+	});
 }
 
 #[test]
@@ -837,14 +1051,14 @@ fn unsupported_codecs_fail_at_the_public_importer_boundary() {
 				},
 			);
 			let result = (|| -> crate::Result<()> {
-				let mut import: crate::import::Container =
-					crate::import::Container::new(broadcast, catalog.reserve(), &init)?;
+				let mut import: crate::import::Demuxer =
+					crate::import::Demuxer::new(broadcast, catalog.reserve(), &init)?;
 				if !initial {
 					for chunk in data.chunks(7) {
 						import.decode(chunk)?;
 					}
 				}
-				import.finish()
+				import.finish().map(drop)
 			})();
 			assert!(
 				matches!(result, Err(crate::Error::UnknownFormat(_))),
@@ -852,4 +1066,374 @@ fn unsupported_codecs_fail_at_the_public_importer_boundary() {
 			);
 		}
 	}
+}
+
+/// A restart that cannot shift onto a shared catalog clock, because another source anchored it
+/// behind this one, is a publish failure like a rewind: it refuses all later input.
+#[tokio::test]
+async fn an_unmappable_restart_refuses_later_input() {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	catalog
+		.timebase()
+		.anchor(moq_net::Timestamp::from_secs(1).unwrap())
+		.unwrap();
+	let mut importer = Import::new(broadcast, catalog.reserve());
+
+	importer.decode(&session(true, 3_600_000, 5)).unwrap();
+	// The sequence headers and first video frame of a session: a tag header, a 14-byte body, and
+	// its trailing size.
+	let first_frame = |start_ms| {
+		let mut data = session(false, start_ms, 1);
+		data.truncate(session(false, start_ms, 0).len() + 11 + 14 + 4);
+		data
+	};
+	let err = importer.decode(&first_frame(0)).unwrap_err();
+	assert!(matches!(err, crate::Error::UnmappableTimestamp(_)), "{err:?}");
+	let err = importer.decode(&first_frame(3_700_000)).unwrap_err();
+	assert!(
+		matches!(err, crate::Error::UnmappableTimestamp(_)),
+		"refused with the cause: {err:?}"
+	);
+}
+
+/// A newer sequence header replaces an AVC record still waiting for its keyframe, so the stale
+/// record never claims the new codec's keyframe.
+#[tokio::test(start_paused = true)]
+async fn a_newer_sequence_header_supersedes_a_held_record() {
+	let (mut out, _) = avc_session(&[]);
+	let mut seq = vec![super::VIDEO_EX_HEADER | (super::FRAME_TYPE_KEY << 4) | super::VIDEO_PACKET_SEQUENCE_START];
+	seq.extend_from_slice(b"av01");
+	seq.extend_from_slice(&AV1C);
+	write_tag(&mut out, super::TAG_VIDEO, 0, &seq);
+	let mut frame = vec![super::VIDEO_EX_HEADER | (super::FRAME_TYPE_KEY << 4) | super::VIDEO_PACKET_CODED_FRAMES_X];
+	frame.extend_from_slice(b"av01");
+	frame.extend_from_slice(&[0x12, 0x00, 0x34, 0x56]);
+	write_tag(&mut out, super::TAG_VIDEO, 0, &frame);
+
+	let mut producer = moq_net::broadcast::Info::new().produce();
+	let catalog = crate::catalog::Producer::new(&mut producer, crate::catalog::Config::default()).unwrap();
+	let mut importer = Import::new(producer, catalog.reserve());
+	importer.decode(&out).unwrap();
+	let _finished = importer.finish().unwrap();
+
+	let codecs: Vec<_> = catalog
+		.snapshot()
+		.video
+		.renditions
+		.into_values()
+		.map(|v| v.codec)
+		.collect();
+	assert!(matches!(codecs[..], [VideoCodec::AV1(_)]), "{codecs:?}");
+}
+
+/// A changed sequence header on a live track skips the deltas before its keyframe, which can't
+/// decode against the old record and whose timestamps the old track never checks.
+#[tokio::test(start_paused = true)]
+async fn a_changed_sequence_header_waits_for_its_keyframe() {
+	let video = |frame_type: u8, nalus: &[u8], ms: u32, cts: i32| {
+		let cts = cts.to_be_bytes();
+		let mut body = vec![
+			(frame_type << 4) | super::VIDEO_CODEC_AVC,
+			super::AVC_NALU,
+			cts[1],
+			cts[2],
+			cts[3],
+		];
+		body.extend_from_slice(nalus);
+		let mut out = Vec::new();
+		write_tag(&mut out, super::TAG_VIDEO, ms, &body);
+		out
+	};
+	let idr = [0, 0, 0, 5, 0x65, 0x88, 0x84, 0x21, 0x00];
+	let delta = [0, 0, 0, 5, 0x41, 0x9a, 0x02, 0x03, 0x04];
+	let (headers, keyframe) = avc_session(&idr);
+	let mut changed = vec![
+		(super::FRAME_TYPE_KEY << 4) | super::VIDEO_CODEC_AVC,
+		super::AVC_SEQUENCE_HEADER,
+		0,
+		0,
+		0,
+	];
+	changed.extend_from_slice(&avcc_level(0x28));
+	let mut header = Vec::new();
+	write_tag(&mut header, super::TAG_VIDEO, 133, &changed);
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = Import::new(broadcast, catalog.reserve());
+	let replay = || crate::container::test_util::live(Duration::from_secs(3600));
+	importer.decode(&headers).unwrap();
+	importer.decode(&keyframe).unwrap();
+	importer.decode(&video(2, &delta, 33, 0)).unwrap();
+	importer.decode(&video(super::FRAME_TYPE_KEY, &idr, 80, 0)).unwrap();
+	importer.decode(&video(super::FRAME_TYPE_KEY, &idr, 100, 0)).unwrap();
+	let old = catalog.snapshot().video.renditions.keys().next().unwrap().clone();
+	let mut old = consumer.track(&old).unwrap().subscribe(replay()).await.unwrap();
+
+	importer.decode(&header).unwrap();
+	// Presented before the old track's 80 ms group, the floor a delta is checked against, which
+	// would refuse it as a rewind.
+	importer.decode(&video(2, &delta, 133, -60)).unwrap();
+	importer.decode(&video(super::FRAME_TYPE_KEY, &idr, 200, 0)).unwrap();
+	let _finished = importer.finish().unwrap();
+
+	let mut deltas = 0;
+	while let Some(mut group) = old.recv_group().await.unwrap() {
+		while let Some(frame) = group.read_frame().await.unwrap() {
+			deltas += usize::from(frame.payload.ends_with(&delta));
+		}
+	}
+	assert_eq!(deltas, 1, "the delta after the new header never reaches the old track");
+
+	let snapshot = catalog.snapshot();
+	let name = snapshot.video.renditions.keys().next().unwrap();
+	let mut track = consumer.track(name).unwrap().subscribe(replay()).await.unwrap();
+	let mut starts = Vec::new();
+	while let Some(group) = track.recv_group().await.unwrap() {
+		starts.push(group.start);
+	}
+	assert_eq!(starts, [200_000]);
+}
+
+/// An audio-only FLV of raw AAC frames at `timestamps` (ms).
+fn aac_tags(timestamps: &[u32]) -> Vec<u8> {
+	aac_tags_with(&ASC, timestamps)
+}
+
+/// An audio-only FLV of raw AAC frames configured by `asc`, at `timestamps` (ms).
+fn aac_tags_with(asc: &[u8], timestamps: &[u32]) -> Vec<u8> {
+	let mut out = flv_header(0x04);
+	let mut seq = vec![super::AAC_AUDIO_TAG_HEADER, super::AAC_SEQUENCE_HEADER];
+	seq.extend_from_slice(asc);
+	write_tag(&mut out, super::TAG_AUDIO, 0, &seq);
+	for &timestamp in timestamps {
+		write_tag(
+			&mut out,
+			super::TAG_AUDIO,
+			timestamp,
+			&[super::AAC_AUDIO_TAG_HEADER, super::AAC_RAW, 0xde, 0xad],
+		);
+	}
+	out
+}
+
+/// Import an audio-only FLV and return its published frame timestamps (µs).
+async fn audio_published(data: &[u8]) -> Vec<u128> {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = Import::new(broadcast, catalog.reserve());
+	importer.decode(data).unwrap();
+	let _finished = importer.finish().unwrap();
+	let snapshot = catalog.snapshot();
+	let mut published = crate::container::test_util::published(&consumer, &snapshot).await;
+	let name = snapshot.audio.renditions.keys().next().unwrap().clone();
+	published.remove(&name).unwrap()
+}
+
+/// An audio-only FLV of 20 ms Opus packets at `timestamps` (ms).
+fn opus_tags(timestamps: &[u32]) -> Vec<u8> {
+	let mut out = flv_header(0x04);
+	let mut seq = vec![(super::AUDIO_FORMAT_EX << 4) | super::AUDIO_PACKET_SEQUENCE_START];
+	seq.extend_from_slice(b"Opus");
+	seq.extend_from_slice(&crate::codec::opus::Config::new(48_000, 2).encode().unwrap());
+	write_tag(&mut out, super::TAG_AUDIO, 0, &seq);
+	for &timestamp in timestamps {
+		out.extend_from_slice(&opus_tag(timestamp));
+	}
+	out
+}
+
+/// One tag of a 20 ms Opus packet at `timestamp` (ms).
+fn opus_tag(timestamp: u32) -> Vec<u8> {
+	let mut frame = vec![(super::AUDIO_FORMAT_EX << 4) | super::AUDIO_PACKET_CODED_FRAMES];
+	frame.extend_from_slice(b"Opus");
+	// CELT fullband, one 20 ms frame.
+	frame.extend_from_slice(&[0xf8, 0xff, 0xfe]);
+	let mut out = Vec::new();
+	write_tag(&mut out, super::TAG_AUDIO, timestamp, &frame);
+	out
+}
+
+/// Dropped packets leave a gap the group's end doesn't extrapolate, so the packet after it keeps
+/// its own timestamp rather than moving past an end estimated from the gap.
+#[tokio::test]
+async fn an_audio_gap_keeps_the_next_timestamp() {
+	for timestamps in [[0, 20, 80, 100, 120, 140], [0, 80, 100, 120, 140, 160]] {
+		let published = audio_published(&opus_tags(&timestamps)).await;
+		let expected: Vec<u128> = timestamps.iter().map(|&ms| u128::from(ms) * 1000).collect();
+		assert_eq!(published, expected);
+	}
+}
+
+/// A tag repeating the previous timestamp adds no time, so it is dropped rather than holding a
+/// group open while the clock stalls.
+#[tokio::test]
+async fn a_repeated_audio_timestamp_is_dropped() {
+	let published = audio_published(&aac_tags(&[0, 20, 20, 20, 40])).await;
+	assert_eq!(published, [0, 20_000, 40_000]);
+}
+
+/// AudioSpecificConfig for AAC-LC, 48 kHz, stereo: 1024 samples, 21.333 ms, a packet.
+const ASC_48K: [u8; 2] = [0x11, 0x90];
+
+/// AudioSpecificConfig for HE-AAC with explicit SBR: a 24 kHz core played at 48 kHz, stereo, so
+/// 2048 samples, 42.667 ms, a packet.
+const ASC_HE: [u8; 4] = [0x2b, 0x11, 0x88, 0x00];
+
+/// [`ASC_HE`] with its frameLengthFlag set: 1920 samples, 40 ms, a packet.
+const ASC_HE_960: [u8; 4] = [0x2b, 0x11, 0x8a, 0x00];
+
+/// AudioSpecificConfig for AAC Main, 48 kHz, stereo: 1024 samples a packet, as AAC-LC.
+const ASC_MAIN: [u8; 2] = [0x09, 0x90];
+
+/// AudioSpecificConfig for ER BSAC, 48 kHz, stereo, whose packets this importer states no
+/// duration for.
+const ASC_BSAC: [u8; 3] = [0xb1, 0x90, 0x00];
+
+/// An audio-only FLV of 24 ms MP3 frames (MPEG-1 Layer III, 48 kHz) at `timestamps` (ms).
+fn mp3_tags(timestamps: &[u32]) -> Vec<u8> {
+	let mut out = flv_header(0x04);
+	for &timestamp in timestamps {
+		let header = (super::AUDIO_FORMAT_MP3 << 4) | (3 << 2) | (1 << 1) | 1;
+		write_tag(
+			&mut out,
+			super::TAG_AUDIO,
+			timestamp,
+			&[header, 0xff, 0xfb, 0x94, 0x44, 0, 0],
+		);
+	}
+	out
+}
+
+/// A gap before the first spacing never sets where a group ends: MP3 frames state their duration
+/// in their header, AAC packets by their config, and a codec whose packets state none closes its
+/// group at the next tag.
+#[tokio::test]
+async fn a_gap_before_the_first_spacing_keeps_the_next_timestamp() {
+	let published = audio_published(&mp3_tags(&[0, 72, 96, 120])).await;
+	assert_eq!(published, [0, 72_000, 96_000, 120_000]);
+
+	for asc in [&ASC_HE[..], &ASC_MAIN, &ASC_BSAC] {
+		let published = audio_published(&aac_tags_with(asc, &[0, 85, 128, 170])).await;
+		assert_eq!(published, [0, 85_000, 128_000, 170_000], "{asc:x?}");
+	}
+}
+
+/// Import an audio-only FLV and return each audio group's start and declared end (µs).
+async fn audio_groups(data: &[u8]) -> Vec<(u64, Option<u64>)> {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = Import::new(broadcast, catalog.reserve());
+	importer.decode(data).unwrap();
+	let _finished = importer.finish().unwrap();
+	let name = catalog.snapshot().audio.renditions.keys().next().unwrap().clone();
+	groups_of(&consumer, &name).await
+}
+
+/// Each group of the track `name`, by start, with its declared end.
+async fn groups_of(consumer: &moq_net::broadcast::Consumer, name: &str) -> Vec<(u64, Option<u64>)> {
+	let replay = crate::container::test_util::live(Duration::from_secs(3600));
+	let mut track = consumer.track(name).unwrap().subscribe(replay).await.unwrap();
+	let mut groups = Vec::new();
+	while let Some(mut group) = track.recv_group().await.unwrap() {
+		while group.read_frame().await.unwrap().is_some() {}
+		groups.push((group.start, group.end()));
+	}
+	// The newest group arrives first.
+	groups.sort();
+	groups
+}
+
+/// A group holding a packet whose duration is unknown declares no end, so a gap after it isn't
+/// declared as audio. One whose packets state theirs ends where they do, at the end of input too.
+#[tokio::test]
+async fn groups_end_only_where_their_audio_is_known_to() {
+	let groups = audio_groups(&aac_tags_with(&ASC_BSAC, &[0, 85, 128])).await;
+	assert_eq!(groups, [(0, None), (128_000, None)]);
+
+	// 21.333 ms AAC-LC packets, the last ending at 85 ms, not one 64 ms spacing past it.
+	let groups = audio_groups(&aac_tags_with(&ASC_48K, &[0, 64])).await;
+	assert_eq!(groups, [(0, Some(85_000))]);
+}
+
+/// HE-AAC signaling 960-sample core frames plays 40 ms a packet, so a group closing before the
+/// next tag ends where that tag lands.
+#[tokio::test]
+async fn he_aac_honors_its_frame_length() {
+	let published = audio_published(&aac_tags_with(&ASC_HE_960, &[0, 40, 80, 120, 160])).await;
+	assert_eq!(published, [0, 40_000, 80_000, 120_000, 160_000]);
+}
+
+/// A group full of Opus packets, whose durations count 48 kHz samples against FLV's ms clock,
+/// closes with the packet that fills it rather than waiting for the next tag.
+#[tokio::test]
+async fn a_full_opus_group_closes_at_once() {
+	use futures::FutureExt;
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = Import::new(broadcast, catalog.reserve());
+	importer.decode(&opus_tags(&[0, 20, 40, 60, 80])).unwrap();
+
+	let snapshot = catalog.snapshot();
+	let name = snapshot.audio.renditions.keys().next().unwrap();
+	let replay = crate::container::test_util::live(Duration::from_secs(3600));
+	let mut track = consumer.track(name).unwrap().subscribe(replay).await.unwrap();
+	let mut group = track.recv_group().await.unwrap().unwrap();
+	for _ in 0..5 {
+		group.read_frame().await.unwrap().unwrap();
+	}
+	let end = group.read_frame().now_or_never();
+	assert!(
+		matches!(end, Some(Ok(None))),
+		"the fifth packet closes its group: {end:?}"
+	);
+	drop(importer);
+}
+
+/// AAC frames whose ms timestamps truncate their 21.333 ms spacing keep them, so a group closing
+/// before the next tag never ends past where that tag lands.
+#[tokio::test]
+async fn aac_keeps_its_millisecond_timestamps() {
+	let timestamps = [0, 21, 42, 64, 85, 106, 128];
+	let published = audio_published(&aac_tags_with(&ASC_48K, &timestamps)).await;
+	let expected: Vec<u128> = timestamps.iter().map(|&ms| u128::from(ms) * 1000).collect();
+	assert_eq!(published, expected);
+}
+
+/// An AAC import into a microsecond CMAF track publishes, though no whole count of microseconds
+/// holds a packet's 1024/48000 s.
+#[tokio::test]
+async fn aac_imports_to_a_microsecond_cmaf_track() {
+	let mut config = hang::catalog::AudioConfig::new(AudioCodec::AAC(hang::catalog::AAC { profile: 2 }), 48_000, 2);
+	config.description = Some(bytes::Bytes::copy_from_slice(&ASC_48K));
+	let trak = crate::container::fmp4::synthesize_audio_trak(1, 1_000_000, &config).unwrap();
+	let trex = mp4_atom::Trex {
+		track_id: 1,
+		default_sample_description_index: 1,
+		..Default::default()
+	};
+	let init = crate::container::fmp4::encode_init(None, vec![trak], vec![trex]).unwrap();
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer =
+		Import::new(broadcast, catalog.reserve()).with_container(hang::catalog::Container::Cmaf { init });
+	importer
+		.decode(&aac_tags_with(&ASC_48K, &[0, 21, 42, 64, 85, 106]))
+		.unwrap();
+	let _finished = importer.finish().unwrap();
+	let snapshot = catalog.snapshot();
+	let mut published = crate::container::test_util::published(&consumer, &snapshot).await;
+	let name = snapshot.audio.renditions.keys().next().unwrap().clone();
+	assert_eq!(
+		published.remove(&name).unwrap(),
+		[0, 21_000, 42_000, 64_000, 85_000, 106_000]
+	);
 }

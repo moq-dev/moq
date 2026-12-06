@@ -2,20 +2,20 @@
 #
 # Shared release helpers for GitHub Actions workflows.
 # Usage:
-#   release.sh parse-version <prefix>          — extract SemVer from GITHUB_REF given a tag prefix
-#   release.sh prev-tag <prefix>               — find the tag immediately before the current one
-#   release.sh create <artifacts_dir>          — create or update a GitHub release with artifacts + SHA256SUMS
-#   release.sh git-tag-exists <repo> <tag>     — check whether a tag exists on a remote repo
-#   release.sh read-version <pyproject.toml>   — read `version = "x.y.z"` from a manifest
-#   release.sh pypi-exists <dist> <version>    — check whether <dist>==<version> is already on PyPI
+#   release.sh parse-version <prefix>          - extract SemVer from GITHUB_REF given a tag prefix
+#   release.sh prev-tag <prefix>               - find the tag immediately before the current one
+#   release.sh create <artifacts_dir>          - create or update a GitHub release with artifacts + checksum manifest
+#   release.sh git-tag-exists <repo> <tag>     - check whether a tag exists on a remote repo
+#   release.sh read-version <pyproject.toml>   - read `version = "x.y.z"` from a manifest
+#   release.sh pypi-exists <dist> <version>    - check whether <dist>==<version> is already on PyPI
 #   release.sh maven-exists <group> <artifact> <version>
 #   release.sh ffi-unreleased <version>
 #
 # Environment:
-#   GITHUB_REF        — set by GitHub Actions (e.g. refs/tags/moq-relay-v1.2.3)
-#   GITHUB_OUTPUT     — set by GitHub Actions (for writing step outputs)
-#   GH_TOKEN          — required for `create` subcommand
-#   RELEASE_CHECKSUMS — manifest filename for `create` (default SHA256SUMS). Set
+#   GITHUB_REF        - set by GitHub Actions (e.g. refs/tags/moq-relay-v1.2.3)
+#   GITHUB_OUTPUT     - set by GitHub Actions (for writing step outputs)
+#   GH_TOKEN          - required for `create` subcommand
+#   RELEASE_CHECKSUMS - manifest filename for `create` (default SHA256SUMS). Set
 #                       it when more than one workflow publishes into the same
 #                       release, so each writes its own manifest.
 
@@ -96,7 +96,7 @@ sha256() {
     fi
 }
 
-# Create or update a GitHub release with artifacts and their SHA256SUMS.
+# Create or update a GitHub release with artifacts and their checksum manifest.
 # Args: <artifacts_dir>
 # Reads tag/title/prev_tag from environment or step outputs.
 create_release() {
@@ -250,10 +250,10 @@ maven_exists() {
 # wrappers build against bindings generated from this checkout but depend on
 # the published moq-ffi, so releasing one while this is true can ship calls to
 # FFI API that no published moq-ffi has. Callers defer instead: release-plz
-# bumps and tags moq-ffi, and each language's FFI release then releases its
-# wrapper (Kotlin beside its bindings in release-kt-ffi.yml, the others via workflow_run). A
-# tag missing from the checkout (which needs fetch-depth: 0) means that
-# release is mid-flight, so it counts too.
+# bumps and tags moq-ffi, and each language's FFI release then publishes its
+# wrapper (Kotlin's beside its bindings, in release-kt-ffi.yml). A
+# tag missing from the checkout (which needs fetch-depth: 0) means that release
+# is mid-flight, so it counts too.
 # Writes unreleased=true|false to $GITHUB_OUTPUT.
 ffi_unreleased() {
     local version="$1"

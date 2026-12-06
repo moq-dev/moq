@@ -38,7 +38,7 @@ import map required:
 ```
 
 Pin a version range in the URL for production, e.g.
-`https://esm.sh/@moq/watch@0.6/element`. jsDelivr's `+esm` endpoint
+`https://esm.sh/@moq/watch@0.22/element`. jsDelivr's `+esm` endpoint
 (`https://cdn.jsdelivr.net/npm/@moq/watch/element.js/+esm`) works the same way
 if you prefer it.
 
@@ -65,15 +65,26 @@ The simplest way to watch a stream:
 |------------------|----------------------------|---------------|------------------------------------------|
 | `url`            | string                     | required      | Relay server URL                         |
 | `name`           | string                     | required      | Broadcast name/path                      |
+| `versions`       | comma-separated list       | stable versions | Protocol versions to offer, most preferred first, like `moq-transport-18,moq-lite-06` |
 | `paused`         | boolean                    | false         | Pause playback                           |
-| `muted`          | boolean                    | false         | Mute audio                               |
+| `muted`          | boolean                    | false         | Mute audio without changing volume       |
 | `visible`        | never, distance, or always | `20%`         | When to download video (see below)       |
-| `volume`         | number                     | 0.5           | Audio volume (0-1)                       |
-| `announced`      | boolean                    | true          | Wait for (re)announcement before subscribing. Ignored when the relay does not support broadcast discovery. |
+| `volume`         | number                     | 0.5           | Audio level (0-1), independent of mute    |
+| `backend`        | auto, webgpu, 2d           | `auto`        | Graphics API for the canvas. `auto` picks WebGPU where it can render video, else Canvas2D. |
+| `video-priority` | integer, -128 to 127       | 60            | Delivery priority of the video track, higher sent first. It ranks against every subscription on the connection, so elements sharing a `url` can favor one video over another under congestion. Above every element's `audio-priority` (80 by default), video is sent ahead of audio. |
+| `audio-priority` | integer, -128 to 127       | 80            | Delivery priority of the audio track, ranked as `video-priority` is. |
+| `follow`         | boolean                    | true          | Follow the broadcast's announcements: wait for one before subscribing, and move to each restart. Ignored when the relay does not support broadcast discovery. |
 | `delay`          | `auto`, duration, `instant` | `auto`       | Distance from the live edge. `instant` paints frames as they decode and disables audio. |
-| `buffer`         | duration                   | `0ms`         | Future-dated media held before playback skips ahead. |
+| `lookahead`      | duration                   | `0ms`         | How far future-dated media may run ahead of the live edge. Not a jitter buffer: live streams tune `delay`. |
+| `stretch`        | duration                   | `200ms`       | How far audio may trail the clock after a stall before it skips onto it. `0` turns the time stretch off, so received audio plays unaltered. |
 | `captions`       | string                     | off           | Text rendition to render. |
-| `catalog-format` | hang, hangz, msf, manual   | auto-detected | The catalog format; detected from the name suffix unless set. `hangz` (compressed) is opt-in. |
+| `catalog-format` | hang, msf, manual          | auto-detected | The catalog format; detected from the name suffix unless set. |
+| `echo`           | path segment               | -             | The viewer's feedback name: once the catalog solicits feedback, publish `<echo path>/<name>.echo` reporting what each rendition received and played. |
+
+Property and built-in UI changes reflect into attributes. Invalid URLs, numbers, durations,
+version lists, echo names, and rendering/catalog modes are refused: their property setters throw, and malformed markup
+reports a browser `error` event and suspends media until corrected or removed. Defaults apply
+when attributes are absent.
 
 The `visible` attribute controls when the video track is downloaded, based on the canvas
 position relative to the viewport:
@@ -106,8 +117,8 @@ const player = new Watch.Player({
     origin: connection.origin,
     probe: connection.probe,
     name: Watch.Net.Path.from("room/alice.hang"),
-    canvas,
-    muted,
+    video: { canvas },
+    audio: { muted },
 });
 
 // player.broadcast, player.video, player.audio, player.text,
@@ -115,13 +126,19 @@ const player = new Watch.Player({
 // Later: player.close(); connection.close();
 ```
 
+Per-media inputs nest by kind: `video` takes `target`, `canvas`, `visible`,
+`backend`, and `priority`; `audio` takes `target`, `volume`, `muted`, and
+`priority`; `text` takes the caption `target` and its `container`. A `target` pins a rendition by catalog
+name or, for video, caps its size and bitrate. `<moq-watch>` exposes the same
+signals under `controls.video`, `controls.audio`, and `controls.text`.
+
 `<moq-watch>` wraps this same `Player` and maps attributes to its controls.
 `Broadcast`, `Sync`, and the `Video`, `Audio`, and `Text` components remain
 available when an application needs a different pipeline.
 
 ## UI Web Component
 
-`@moq/watch` includes a Web Component UI overlay (`<moq-watch-ui>`) with playback controls, volume, buffering indicator, unsupported-codec indicator, quality selector, and stats panel. It is built on top of `@moq/signals` with no framework dependency.
+`@moq/watch` includes a Web Component UI overlay (`<moq-watch-ui>`) with playback controls, volume, buffering indicator, unsupported catalog and codec notices, quality selector, and stats panel. It is built on top of `@moq/signals` with no framework dependency.
 
 ```html
 <script type="module">

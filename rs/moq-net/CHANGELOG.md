@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `broadcast::Producer::reserve_unlisted_track`, a reservation no track listing ever names, read only by a subscriber who knows its name.
+- `track::Producer::abort_handle`, a `track::AbortHandle` that aborts the track, unlisting it first, without keeping it open, for an owner that hands the producer out and ends the track on its own shutdown.
+- `transport::SETUP_RECEIVE_WINDOW`, the connection credit a server offers before it admits a session: enough for the SETUP and one in-band AUTH.
+- `Server::with_allocator`, the accepting mirror of `Client::with_allocator`: every session the server accepts reserves into one `bandwidth::Allocator` and probes for the sum, instead of each starting an empty registry.
+
 ## [0.3.24](https://github.com/moq-dev/moq/compare/moq-net-v0.3.23...moq-net-v0.3.24) - 2026-11-23
 
 ### Fixed
@@ -173,6 +180,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- *(net)* a track's first appended group skips every key below it, so a reader asking from the oldest group of a time-keyed track no longer waits forever on keys below its first group
 - *(net)* widen only frame-bounded starts to the head; pin the peer's own read
 - *(net)* a relay resuming mid-group asks upstream for the group's head
 

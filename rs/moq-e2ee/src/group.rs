@@ -1,46 +1,68 @@
-//! Grouped-frame producer and consumer for one group identity.
+//! Grouped-frame producer and consumer for one protected group.
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::task::{Poll, ready};
 
 use bytes::Bytes;
 
 use crate::error::{Error, Result};
-use crate::key::TrackKey;
+use crate::key::{Claim, Key, Keys};
 use crate::limits::MAX_GROUPED_PAYLOAD;
+use crate::terminal::Terminal;
 
-/// A decrypted grouped frame.
+/// A plaintext grouped frame: what a producer writes and a consumer reads back.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Frame {
-	/// Presentation timestamp.
+	/// Presentation timestamp, or [`moq_net::Timestamp::unscaled`] at the group's key on a
+	/// scale-less track. Not authenticated.
 	pub timestamp: moq_net::Timestamp,
-	/// Decrypted application bytes.
-	pub plaintext: Bytes,
+	/// Application bytes.
+	pub payload: Bytes,
 }
 
-/// Exclusive writer for one group; frames are numbered from 0 in write order.
+impl Frame {
+	/// A frame of `payload` at `timestamp`.
+	pub fn new(timestamp: moq_net::Timestamp, payload: impl Into<Bytes>) -> Self {
+		Self {
+			timestamp,
+			payload: payload.into(),
+		}
+	}
+}
+
+/// Exclusive writer for one group, sealed under the group's own key; frames are numbered in
+/// write order after frame 0, which opened the group.
 ///
 /// Dropping without [`Self::finish`] or [`Self::abort`] lets the net group close uncleanly.
 pub struct Producer {
-	inner: moq_net::group::Producer,
-	key: Arc<Mutex<TrackKey>>,
+	// The error that aborted the group once a write failed after encryption.
+	inner: std::result::Result<moq_net::group::Producer, Error>,
+	// The parent track's info, which rescales each timestamp before it is encrypted.
+	track: moq_net::track::Info,
+	start: u64,
+	key: Key,
 	next_frame: u32,
+	// Keeps its scope's claims while the group can still encrypt under its start.
+	_claim: Claim,
 }
 
 impl Producer {
-	pub(crate) fn new(inner: moq_net::group::Producer, key: Arc<Mutex<TrackKey>>) -> Self {
+	pub(crate) fn new(inner: moq_net::group::Producer, track: moq_net::track::Info, key: Key, claim: Claim) -> Self {
 		Self {
-			inner,
+			start: inner.start,
+			inner: Ok(inner),
+			track,
 			key,
-			next_frame: 0,
+			next_frame: 1,
+			_claim: claim,
 		}
 	}
 
-	/// The group's sequence number.
-	pub fn sequence(&self) -> u64 {
-		self.inner.sequence
+	/// Where the group starts, in the track's timescale: its key on the track.
+	pub fn start(&self) -> u64 {
+		self.start
 	}
 
 	/// Next frame index that will be written.
@@ -48,65 +70,66 @@ impl Producer {
 		self.next_frame
 	}
 
-	/// Encrypt `plaintext` at the next frame index and write the ciphertext.
+	/// Encrypt `frame` at the next frame index and write the ciphertext.
 	///
 	/// The identity is spent before the net write, so a failed write never repeats a
-	/// nonce with different bytes. Predictable failures, an oversize plaintext or a
-	/// timestamp the track cannot represent, are refused before encryption.
+	/// nonce with different bytes. Predictable failures, an oversize payload or a
+	/// timestamp the track cannot represent, are refused before encryption. Once encrypted,
+	/// a failed net write aborts the group, since its transport index could no longer match
+	/// the nonce; every later call returns that error.
 	///
 	/// # Errors
 	///
-	/// [`Error::Identity`] if the next frame exceeds 32 bits, [`Error::Exhausted`],
-	/// [`Error::Oversize`], or a net write error.
-	pub fn write_frame(&mut self, timestamp: moq_net::Timestamp, plaintext: &[u8]) -> Result<()> {
-		let frame = self.next_frame;
-		if frame == u32::MAX {
+	/// [`Error::Identity`] if the next frame exceeds 32 bits, [`Error::Oversize`], or a net
+	/// write error.
+	pub fn write_frame(&mut self, frame: Frame) -> Result<()> {
+		let inner = self.inner.as_mut().map_err(|err| err.clone())?;
+		let index = self.next_frame;
+		if index == u32::MAX {
 			return Err(Error::Identity);
 		}
-		timestamp
-			.convert(self.inner.timescale())
-			.map_err(|_| Error::Net(moq_net::Error::TimestampMismatch))?;
-		let payload = self.key.lock().expect("track key").protect(
-			self.inner.sequence,
-			u64::from(frame),
-			plaintext,
-			MAX_GROUPED_PAYLOAD,
-		)?;
-		self.next_frame = frame + 1;
-		self.inner.write_frame(timestamp, payload)?;
+		// Checked before the frame identity is spent.
+		let timestamp = self.track.rescale_in(frame.timestamp, self.start)?;
+		let payload = self
+			.key
+			.seal(self.start, u64::from(index), &frame.payload, MAX_GROUPED_PAYLOAD)?;
+		self.next_frame = index + 1;
+		if let Err(err) = inner.write_frame(moq_net::frame::Frame::new(timestamp, payload)) {
+			if let Ok(inner) = std::mem::replace(&mut self.inner, Err(Error::Net(err.clone()))) {
+				// The net group may already have ended itself, as it does when it grows too large.
+				inner.abort();
+			}
+			return Err(Error::Net(err));
+		}
 		Ok(())
 	}
 
-	/// Finish the group. No more frames will be written.
+	/// Finish the group without a known end. No more frames will be written.
 	///
 	/// # Errors
 	///
-	/// A net error if the group is already closed.
+	/// A net error if the group is already closed, or the error a failed write aborted it with.
 	pub fn finish(self) -> Result<()> {
-		self.inner.finish()?;
+		self.inner?.finish()?;
 		Ok(())
 	}
 
-	/// Abort the group with a cancel, consuming the handle.
+	/// Give up this copy of the group for now, consuming the handle; see
+	/// [`moq_net::group::Producer::abort`].
 	///
 	/// # Errors
 	///
-	/// A net error if the group is already closed.
+	/// The error a failed write aborted it with.
 	pub fn abort(self) -> Result<()> {
-		self.inner.abort(moq_net::Error::Cancel)?;
+		self.inner?.abort();
 		Ok(())
-	}
-
-	#[cfg(test)]
-	pub(crate) fn invocations(&self) -> u64 {
-		self.key.lock().expect("track key").invocations()
 	}
 }
 
 impl fmt::Debug for Producer {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		f.debug_struct("group::Producer")
-			.field("sequence", &self.sequence())
+			.field("start", &self.start())
 			.field("next_frame", &self.next_frame)
 			.finish()
 	}
@@ -114,81 +137,80 @@ impl fmt::Debug for Producer {
 
 /// Reader for one protected group.
 ///
-/// Authentication failure is sticky and ends the grouped track.
+/// A frame that fails to open ends the track: pending reads wake with its error and the
+/// underlying subscription is released.
 pub struct Consumer {
-	inner: moq_net::group::Consumer,
-	key: Arc<Mutex<TrackKey>>,
-	auth_failed: Arc<AtomicBool>,
+	inner: Option<moq_net::group::Consumer>,
+	start: u64,
+	// Derived from the start; a start past the profile bounds fails the first read.
+	key: Result<Key>,
+	terminal: Arc<Terminal>,
 }
 
 impl Consumer {
-	pub(crate) fn new(
-		inner: moq_net::group::Consumer,
-		key: Arc<Mutex<TrackKey>>,
-		auth_failed: Arc<AtomicBool>,
-	) -> Self {
+	pub(crate) fn new(inner: moq_net::group::Consumer, keys: &Keys, terminal: Arc<Terminal>) -> Self {
+		let start = inner.start;
 		Self {
-			inner,
-			key,
-			auth_failed,
+			inner: Some(inner),
+			start,
+			key: keys.key(start),
+			terminal,
 		}
 	}
 
-	/// The group's sequence number.
-	pub fn sequence(&self) -> u64 {
-		self.inner.sequence
+	/// Drop the net reader so this group no longer counts as demanded.
+	fn release(&mut self) {
+		self.inner.take();
 	}
 
-	/// Read the next decrypted frame, without blocking.
+	/// Where the group starts, in the track's timescale: its key on the track.
+	pub fn start(&self) -> u64 {
+		self.start
+	}
+
+	/// The next decrypted frame, or `None` once the group finished.
 	///
 	/// # Errors
 	///
-	/// [`Error::Authentication`] ends this track. [`Error::Oversize`] or
-	/// [`Error::Exhausted`] as for open, and net errors from the underlying group.
+	/// [`Error::Identity`], [`Error::Oversize`], or [`Error::Authentication`] when a frame fails
+	/// to open, which ends the track; or a net error from the underlying group.
+	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_read_frame(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Frame>>> {
-		if self.auth_failed.load(Ordering::Acquire) {
-			return Poll::Ready(Err(Error::Authentication));
+		if let Some(err) = self.terminal.poll_failed(waiter) {
+			self.release();
+			return Poll::Ready(Err(err));
 		}
-		let Some(frame) = ready!(self.inner.poll_read_frame(waiter)?) else {
+		let Some(inner) = self.inner.as_mut() else {
+			return Poll::Ready(Err(self.terminal.failure().expect("released by a failure")));
+		};
+		let Some(frame) = ready!(inner.poll_read_frame(waiter)?) else {
 			return Poll::Ready(Ok(None));
 		};
-		// The transport cursor already advanced past the frame just read; its index is
-		// the nonce half, so a group resumed above frame 0 still authenticates.
-		let index = self.inner.index().checked_sub(1).ok_or(Error::Identity)?;
-		let result =
-			self.key
-				.lock()
-				.expect("track key")
-				.open(self.inner.sequence, index, &frame.payload, MAX_GROUPED_PAYLOAD);
-		match result {
-			Ok(plaintext) => Poll::Ready(Ok(Some(Frame {
+		// The transport cursor already advanced past the frame just read; its index is the nonce
+		// half, so a group resumed above frame 0 still authenticates.
+		let opened = self.key.as_ref().map_err(Clone::clone).and_then(|key| {
+			let index = inner.index().checked_sub(1).ok_or(Error::Identity)?;
+			key.open(self.start, index, &frame.payload, MAX_GROUPED_PAYLOAD)
+		});
+		match opened {
+			Ok(payload) => Poll::Ready(Ok(Some(Frame {
 				timestamp: frame.timestamp,
-				plaintext,
+				payload,
 			}))),
 			Err(err) => {
-				if matches!(err, Error::Authentication | Error::Identity) {
-					self.auth_failed.store(true, Ordering::Release);
-				}
+				let err = self.terminal.fail(err);
+				self.release();
 				Poll::Ready(Err(err))
 			}
 		}
-	}
-
-	/// Read the next decrypted frame.
-	///
-	/// # Errors
-	///
-	/// Same as [`Self::poll_read_frame`].
-	pub async fn read_frame(&mut self) -> Result<Option<Frame>> {
-		kio::wait(|waiter| self.poll_read_frame(waiter)).await
 	}
 }
 
 impl fmt::Debug for Consumer {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		f.debug_struct("group::Consumer")
-			.field("sequence", &self.sequence())
-			.field("index", &self.inner.index())
+			.field("start", &self.start())
+			.field("index", &self.inner.as_ref().map(|inner| inner.index()))
 			.finish()
 	}
 }

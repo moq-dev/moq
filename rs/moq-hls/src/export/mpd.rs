@@ -1,26 +1,33 @@
 //! Hand-written MPEG-DASH manifest (MPD) generation.
 //!
-//! Rendered purely from timeline records, exactly like the HLS playlists: each record is one
-//! complete aligned segment carrying its own `pts` and `duration` in the timeline's timescale,
-//! which map 1:1 onto a `SegmentTimeline`'s `S@t`/`S@d`. Segments are addressed by `$Time$`
+//! Rendered purely from HLS records, exactly like the HLS playlists: each record is one complete
+//! segment carrying its own `pts` and `duration` in milliseconds, which map 1:1 onto a
+//! `SegmentTimeline`'s `S@t`/`S@d`. Segments are addressed by `$Time$`
 //! (the record's `pts`) rather than `$Number$`: with explicit `t` on every `S`, a rendition
 //! that skips a span (a gap) or a client that joins mid-window never mis-addresses a segment
 //! the way positional numbering would.
 //!
-//! URIs are relative to the manifest (`/<broadcast>/manifest.mpd`), so a rendition's
-//! `<kind>/<name>/...` resources resolve under the broadcast directory, shared byte-for-byte
-//! with the HLS routes (only the time-addressed segment alias `seg/t<pts>.m4s` is DASH's own).
+//! URIs are relative to the manifest (`/<broadcast>/manifest.mpd`), under the publisher identity
+//! it lists, by its token (`@<token>/<kind>/<rendition>/...`). The rendition name is
+//! percent-encoded as one path segment, using the HLS master's set, and the finished URL
+//! is then XML-escaped, so a name containing `/` still resolves under the broadcast. The
+//! `Representation` id keeps the raw name. The resources are shared byte-for-byte with the
+//! HLS routes; only the time-addressed segment alias `seg/t<pts>.m4s` is DASH's own.
 
+use kio::clock::Wall;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
+
+use percent_encoding::utf8_percent_encode;
 
 use super::Kind;
+use super::master::PATH_SEGMENT;
 
-/// One DASH representation: master-level metadata plus its slice of the shared timeline.
+/// One DASH representation: master-level metadata plus its segment timeline.
 pub(crate) struct Representation {
-	/// Rendition name (the `<name>` in its `<kind>/<name>/...` paths).
+	/// Rendition name. URLs carry it as one percent-encoded path segment; the id keeps it raw.
 	pub name: String,
 	/// Whether this is a video or audio rendition (also the URL path component).
 	pub kind: Kind,
@@ -38,7 +45,7 @@ pub(crate) struct Representation {
 	pub sample_rate: Option<u32>,
 	/// Channel count for `AudioChannelConfiguration` (audio only).
 	pub channel_count: Option<u32>,
-	/// The timeline's timescale (units per second), for `SegmentTemplate@timescale`.
+	/// The records' timescale (units per second), for `SegmentTemplate@timescale`.
 	pub timescale: u32,
 	/// `(t, d)` per listed segment in `timescale` units, oldest first: the record's `pts` and
 	/// `duration` verbatim. Gap segments (no content for this rendition) and zero-duration
@@ -50,17 +57,21 @@ pub(crate) struct Representation {
 	pub ended: bool,
 	/// The init segment's content hash (`init.{init}.mp4`).
 	pub init: String,
-	/// The publisher run every segment URL carries (`seg/{generation}.t$Time$.m4s`).
+	/// The [`tag`](super::segments::tag) of the record track numbering the segments.
+	pub tag: String,
+	/// The publisher run every segment URL carries (`seg/{generation}.{tag}.t$Time$.m4s`).
 	pub generation: Option<Arc<str>>,
 }
 
 /// Everything a manifest render needs; built by `Broadcaster::manifest`.
 pub(crate) struct Manifest {
+	/// The publisher identity every representation's URLs are under.
+	pub identity: Arc<str>,
 	/// The wall-clock time of timeline `pts` 0 (`MPD@availabilityStartTime`). Required while
 	/// live (`type="dynamic"`); ignored once [`finished`](Self::finished).
-	pub availability_start: Option<SystemTime>,
+	pub availability_start: Option<Wall>,
 	/// When this render happened (`MPD@publishTime`, dynamic only).
-	pub publish: SystemTime,
+	pub publish: Wall,
 	/// The playlist window (`MPD@timeShiftBufferDepth`, dynamic only).
 	pub window: Duration,
 	/// The broadcast ended: render a `static` presentation instead of a `dynamic` one.
@@ -87,9 +98,11 @@ fn escape(value: &str) -> String {
 	out
 }
 
-/// An `xs:duration` with millisecond precision (`PT2.000S`).
+/// An exact `xs:duration` with at least millisecond precision (`PT2.000S`).
 fn xs_duration(duration: Duration) -> String {
-	format!("PT{:.3}S", duration.as_secs_f64())
+	let nanos = format!("{:09}", duration.subsec_nanos());
+	let fraction = nanos.trim_end_matches('0');
+	format!("PT{}.{:0<3}S", duration.as_secs(), fraction)
 }
 
 /// `@frameRate` must be an integer or a fraction; approximate a fractional rate over 1000
@@ -103,6 +116,11 @@ fn frame_rate(rate: f64) -> Option<String> {
 	} else {
 		Some(format!("{}/1000", (rate * 1000.0).round() as u64))
 	}
+}
+
+/// `units` of `timescale` as a [`Duration`].
+fn duration(units: u64, timescale: u32) -> Duration {
+	Duration::from_nanos((u128::from(units) * 1_000_000_000 / u128::from(timescale.max(1))) as u64)
 }
 
 /// The largest listed segment duration in whole seconds, for `MPD@maxSegmentDuration` (and the
@@ -119,18 +137,28 @@ fn max_segment_duration<'a>(representations: impl Iterator<Item = &'a Representa
 		.max(1)
 }
 
-fn render_representation(out: &mut String, rep: &Representation, suffix: &str) {
+fn render_representation(out: &mut String, identity: &str, rep: &Representation, query: Option<&str>) {
 	let kind = rep.kind.as_str();
-	let name = escape(&rep.name);
-	let init = escape(&rep.init);
+	// The id is the raw name. The URL encodes it first, as one path segment: a slash left
+	// raw would name a different broadcast, and XML-escaping before encoding would turn `&`
+	// into `&amp;` inside that segment. Only the identity and name are encoded, leaving `$Time$` literal.
+	let id = escape(&rep.name);
+	let identity = utf8_percent_encode(identity, PATH_SEGMENT);
+	let segment = utf8_percent_encode(&rep.name, PATH_SEGMENT);
 	let generation = rep
 		.generation
 		.as_deref()
-		.map(|g| format!("{}.", escape(g)))
+		.map(|generation| format!("{generation}."))
 		.unwrap_or_default();
+	let suffix = query.map(|query| format!("?{query}")).unwrap_or_default();
+	let initialization = escape(&format!("@{identity}/{kind}/{segment}/init.{}.mp4{suffix}", rep.init));
+	let media = escape(&format!(
+		"@{identity}/{kind}/{segment}/seg/{generation}{}.t$Time$.m4s{suffix}",
+		rep.tag
+	));
 
 	let mut attrs = format!(
-		"id=\"{kind}/{name}\" bandwidth=\"{}\" codecs=\"{}\"",
+		"id=\"{kind}/{id}\" bandwidth=\"{}\" codecs=\"{}\"",
 		rep.bandwidth,
 		escape(&rep.codec)
 	);
@@ -154,7 +182,7 @@ fn render_representation(out: &mut String, rep: &Representation, suffix: &str) {
 
 	let _ = writeln!(
 		out,
-		"        <SegmentTemplate timescale=\"{}\" initialization=\"{kind}/{name}/init.{init}.mp4{suffix}\" media=\"{kind}/{name}/seg/{generation}t$Time$.m4s{suffix}\">",
+		"        <SegmentTemplate timescale=\"{}\" initialization=\"{initialization}\" media=\"{media}\">",
 		rep.timescale.max(1)
 	);
 	let _ = writeln!(out, "          <SegmentTimeline>");
@@ -168,7 +196,13 @@ fn render_representation(out: &mut String, rep: &Representation, suffix: &str) {
 	let _ = writeln!(out, "      </Representation>");
 }
 
-fn render_adaptation_sets(out: &mut String, kind: Kind, representations: &[Representation], suffix: &str) {
+fn render_adaptation_sets<'a>(
+	out: &mut String,
+	identity: &str,
+	kind: Kind,
+	representations: impl Iterator<Item = &'a Representation>,
+	query: Option<&str>,
+) {
 	// Representations in one AdaptationSet must be seamlessly switchable, so group by codec
 	// (mirroring the HLS master's audio groups).
 	let mut codecs = BTreeMap::<&str, Vec<&Representation>>::new();
@@ -186,14 +220,14 @@ fn render_adaptation_sets(out: &mut String, kind: Kind, representations: &[Repre
 		Kind::Audio => ("audio", "audio/mp4"),
 	};
 	for representations in codecs.values() {
-		// Segment boundaries come from the broadcast's single timeline, so alignment across
-		// renditions is guaranteed by construction; groups open on keyframes.
+		// Groups open on keyframes. `segmentAlignment` is left out (false): each rendition lists
+		// its own records, which line up only where the publisher's keyframes do.
 		let _ = writeln!(
 			out,
-			"    <AdaptationSet contentType=\"{content}\" mimeType=\"{mime}\" segmentAlignment=\"true\" startWithSAP=\"1\">"
+			"    <AdaptationSet contentType=\"{content}\" mimeType=\"{mime}\" startWithSAP=\"1\">"
 		);
 		for rep in representations {
-			render_representation(out, rep, suffix);
+			render_representation(out, identity, rep, query);
 		}
 		let _ = writeln!(out, "    </AdaptationSet>");
 	}
@@ -205,7 +239,6 @@ fn render_adaptation_sets(out: &mut String, kind: Kind, representations: &[Repre
 /// to every child URL (each representation's init and media templates), so a stock player that
 /// does not replay request headers still carries a credential on its follow-up requests.
 pub(crate) fn render_manifest(manifest: &Manifest, query: Option<&str>) -> String {
-	let suffix = query.map(|q| format!("?{}", escape(q))).unwrap_or_default();
 	let representations = || manifest.video.iter().chain(&manifest.audio);
 	let target = max_segment_duration(representations());
 
@@ -216,8 +249,7 @@ pub(crate) fn render_manifest(manifest: &Manifest, query: Option<&str>) -> Strin
 		"<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" profiles=\"urn:mpeg:dash:profile:isoff-live:2011\""
 	);
 	if manifest.finished {
-		// Presentation time stays anchored at pts 0 in both states (no
-		// presentationTimeOffset), so a player that followed the live presentation keeps the
+		// Segment times stay absolute content time in both states, so a player that followed the live presentation keeps the
 		// same segment-to-time mapping when the manifest turns static; DASH forbids shifting
 		// representation timing across MPD updates. The duration therefore spans from pts 0,
 		// and a fresh static viewer starts at the earliest listed S@t (players seek to the
@@ -225,10 +257,7 @@ pub(crate) fn render_manifest(manifest: &Manifest, query: Option<&str>) -> Strin
 		let duration = representations()
 			.filter_map(|rep| {
 				let (t, d) = rep.segments.last()?;
-				let timescale = rep.timescale.max(1) as u64;
-				Some(Duration::from_nanos(
-					((t + d) as u128 * 1_000_000_000 / timescale as u128) as u64,
-				))
+				Some(duration(t + d, rep.timescale))
 			})
 			.max()
 			.unwrap_or_default();
@@ -238,18 +267,19 @@ pub(crate) fn render_manifest(manifest: &Manifest, query: Option<&str>) -> Strin
 			xs_duration(duration)
 		);
 	} else {
-		let availability = manifest.availability_start.unwrap_or(SystemTime::UNIX_EPOCH);
+		let availability = manifest.availability_start.unwrap_or(Wall::UNIX_EPOCH);
 		// Reload cadence and live delay follow HLS conventions: players refresh about once
 		// per segment and sit a few segments behind the live edge (bounded by the window).
 		let update = Duration::from_secs(target);
-		let delay = Duration::from_secs(3 * target).min(manifest.window.max(update));
+		let window = manifest.window;
+		let delay = Duration::from_secs(3 * target).min(window.max(update));
 		let _ = write!(
 			out,
 			" type=\"dynamic\" availabilityStartTime=\"{}\" publishTime=\"{}\" minimumUpdatePeriod=\"{}\" timeShiftBufferDepth=\"{}\" suggestedPresentationDelay=\"{}\"",
-			humantime::format_rfc3339_millis(availability),
-			humantime::format_rfc3339_millis(manifest.publish),
+			humantime::format_rfc3339_millis(availability.into()),
+			humantime::format_rfc3339_millis(manifest.publish.into()),
 			xs_duration(update),
-			xs_duration(manifest.window),
+			xs_duration(window),
 			xs_duration(delay),
 		);
 	}
@@ -260,9 +290,10 @@ pub(crate) fn render_manifest(manifest: &Manifest, query: Option<&str>) -> Strin
 		xs_duration(Duration::from_secs(target)),
 	);
 
-	let _ = writeln!(out, "  <Period id=\"0\" start=\"PT0.000S\">");
-	render_adaptation_sets(&mut out, Kind::Video, &manifest.video, &suffix);
-	render_adaptation_sets(&mut out, Kind::Audio, &manifest.audio, &suffix);
+	// Every segment carries its absolute content time, so one period starting at pts 0 holds them.
+	let _ = writeln!(out, "  <Period id=\"0\" start=\"{}\">", xs_duration(Duration::ZERO));
+	render_adaptation_sets(&mut out, &manifest.identity, Kind::Video, manifest.video.iter(), query);
+	render_adaptation_sets(&mut out, &manifest.identity, Kind::Audio, manifest.audio.iter(), query);
 	let _ = writeln!(out, "  </Period>");
 	let _ = writeln!(out, "</MPD>");
 	out
@@ -287,8 +318,15 @@ mod tests {
 			segments,
 			ended,
 			init: "0123abcd".into(),
+			tag: "ab12cd34".into(),
 			generation: None,
 		}
+	}
+
+	#[test]
+	fn durations_render_exactly() {
+		assert_eq!(xs_duration(Duration::from_nanos(6_000_000_001)), "PT6.000000001S");
+		assert_eq!(xs_duration(Duration::from_secs(6)), "PT6.000S");
 	}
 
 	fn audio(segments: Vec<(u64, u64)>, ended: bool) -> Representation {
@@ -306,6 +344,7 @@ mod tests {
 			segments,
 			ended,
 			init: "4567cdef".into(),
+			tag: "ab12cd34".into(),
 			generation: None,
 		}
 	}
@@ -313,8 +352,9 @@ mod tests {
 	#[test]
 	fn renders_dynamic_manifest() {
 		let manifest = Manifest {
-			availability_start: Some(SystemTime::UNIX_EPOCH + Duration::from_millis(1_751_846_400_123)),
-			publish: SystemTime::UNIX_EPOCH + Duration::from_millis(1_751_846_410_000),
+			identity: "run".into(),
+			availability_start: Some(Wall::UNIX_EPOCH + Duration::from_millis(1_751_846_400_123)),
+			publish: Wall::UNIX_EPOCH + Duration::from_millis(1_751_846_410_000),
 			window: Duration::from_secs(16),
 			finished: false,
 			video: vec![video(vec![(0, 2_000), (2_000, 2_000)], false)],
@@ -330,9 +370,7 @@ mod tests {
 		assert!(out.contains(" minimumUpdatePeriod=\"PT2.000S\""));
 		assert!(out.contains(" suggestedPresentationDelay=\"PT6.000S\""));
 		assert!(out.contains(" maxSegmentDuration=\"PT2.000S\""));
-		assert!(out.contains(
-			"<AdaptationSet contentType=\"video\" mimeType=\"video/mp4\" segmentAlignment=\"true\" startWithSAP=\"1\">"
-		));
+		assert!(out.contains("<AdaptationSet contentType=\"video\" mimeType=\"video/mp4\" startWithSAP=\"1\">"));
 		assert!(out.contains(
 			"<Representation id=\"video/video0\" bandwidth=\"2500000\" codecs=\"avc1.42c01f\" width=\"1280\" height=\"720\" frameRate=\"30\">"
 		));
@@ -343,7 +381,7 @@ mod tests {
 			"<AudioChannelConfiguration schemeIdUri=\"urn:mpeg:dash:23003:3:audio_channel_configuration:2011\" value=\"2\"/>"
 		));
 		assert!(out.contains(
-			"<SegmentTemplate timescale=\"1000\" initialization=\"video/video0/init.0123abcd.mp4\" media=\"video/video0/seg/t$Time$.m4s\">"
+			"<SegmentTemplate timescale=\"1000\" initialization=\"@run/video/video0/init.0123abcd.mp4\" media=\"@run/video/video0/seg/ab12cd34.t$Time$.m4s\">"
 		));
 		assert!(out.contains("<S t=\"0\" d=\"2000\"/>"));
 		assert!(out.contains("<S t=\"2000\" d=\"2000\"/>"));
@@ -353,8 +391,9 @@ mod tests {
 	#[test]
 	fn renders_static_manifest_when_finished() {
 		let manifest = Manifest {
+			identity: "run".into(),
 			availability_start: None,
-			publish: SystemTime::UNIX_EPOCH,
+			publish: Wall::UNIX_EPOCH,
 			window: Duration::from_secs(16),
 			finished: true,
 			// The window starts mid-broadcast: presentation time stays anchored at pts 0 (no
@@ -377,8 +416,9 @@ mod tests {
 	#[test]
 	fn query_rides_child_urls_escaped() {
 		let manifest = Manifest {
-			availability_start: Some(SystemTime::UNIX_EPOCH),
-			publish: SystemTime::UNIX_EPOCH,
+			identity: "run".into(),
+			availability_start: Some(Wall::UNIX_EPOCH),
+			publish: Wall::UNIX_EPOCH,
 			window: Duration::from_secs(16),
 			finished: false,
 			video: vec![video(vec![(0, 2_000)], false)],
@@ -386,8 +426,8 @@ mod tests {
 		};
 
 		let out = render_manifest(&manifest, Some("jwt=abc.def&x=1"));
-		assert!(out.contains("initialization=\"video/video0/init.0123abcd.mp4?jwt=abc.def&amp;x=1\""));
-		assert!(out.contains("media=\"video/video0/seg/t$Time$.m4s?jwt=abc.def&amp;x=1\""));
+		assert!(out.contains("initialization=\"@run/video/video0/init.0123abcd.mp4?jwt=abc.def&amp;x=1\""));
+		assert!(out.contains("media=\"@run/video/video0/seg/ab12cd34.t$Time$.m4s?jwt=abc.def&amp;x=1\""));
 	}
 
 	#[test]
@@ -395,8 +435,9 @@ mod tests {
 		let mut rep = video(vec![(0, 2_000)], false);
 		rep.generation = Some("run-7".into());
 		let manifest = Manifest {
-			availability_start: Some(SystemTime::UNIX_EPOCH),
-			publish: SystemTime::UNIX_EPOCH,
+			identity: "run".into(),
+			availability_start: Some(Wall::UNIX_EPOCH),
+			publish: Wall::UNIX_EPOCH,
 			window: Duration::from_secs(16),
 			finished: false,
 			video: vec![rep],
@@ -404,8 +445,8 @@ mod tests {
 		};
 
 		let out = render_manifest(&manifest, None);
-		assert!(out.contains("initialization=\"video/video0/init.0123abcd.mp4\""));
-		assert!(out.contains("media=\"video/video0/seg/run-7.t$Time$.m4s\""));
+		assert!(out.contains("initialization=\"@run/video/video0/init.0123abcd.mp4\""));
+		assert!(out.contains("media=\"@run/video/video0/seg/run-7.ab12cd34.t$Time$.m4s\""));
 	}
 
 	#[test]
@@ -418,8 +459,9 @@ mod tests {
 	#[test]
 	fn empty_and_gap_only_representations_are_omitted() {
 		let manifest = Manifest {
-			availability_start: Some(SystemTime::UNIX_EPOCH),
-			publish: SystemTime::UNIX_EPOCH,
+			identity: "run".into(),
+			availability_start: Some(Wall::UNIX_EPOCH),
+			publish: Wall::UNIX_EPOCH,
 			window: Duration::from_secs(16),
 			finished: false,
 			video: vec![video(vec![(0, 2_000)], false)],
@@ -429,5 +471,124 @@ mod tests {
 		let out = render_manifest(&manifest, None);
 		assert!(out.contains("id=\"video/video0\""));
 		assert!(!out.contains("id=\"audio/audio0\""), "an empty timeline is unplayable");
+	}
+
+	fn render_named(name: &str, query: Option<&str>) -> String {
+		let mut rep = video(vec![(0, 2_000)], false);
+		rep.name = name.into();
+		render_manifest(
+			&Manifest {
+				identity: "run".into(),
+				availability_start: Some(Wall::UNIX_EPOCH),
+				publish: Wall::UNIX_EPOCH,
+				window: Duration::from_secs(16),
+				finished: false,
+				video: vec![rep],
+				audio: Vec::new(),
+			},
+			query,
+		)
+	}
+
+	#[test]
+	fn rendition_name_is_one_percent_encoded_path_segment() {
+		// A raw slash under broadcast `live` would route to broadcast `live/video`,
+		// rendition `1080p`. The id keeps that slash; the URLs do not.
+		let out = render_named("video/1080p", Some("jwt=abc.def&x=1"));
+		assert!(out.contains("id=\"video/video/1080p\""), "{out}");
+		assert!(
+			out.contains("initialization=\"@run/video/video%2F1080p/init.0123abcd.mp4?jwt=abc.def&amp;x=1\""),
+			"{out}"
+		);
+		assert!(
+			out.contains("media=\"@run/video/video%2F1080p/seg/ab12cd34.t$Time$.m4s?jwt=abc.def&amp;x=1\""),
+			"{out}"
+		);
+		assert!(!out.contains("initialization=\"@run/video/video/1080p/"), "{out}");
+
+		let cases = [
+			("cam?1", "cam%3F1"),
+			("cam#1", "cam%231"),
+			("100%", "100%25"),
+			("price$9", "price%249"),
+		];
+		for (name, segment) in cases {
+			let out = render_named(name, None);
+			assert!(
+				out.contains(&format!("id=\"video/{name}\"")),
+				"id stays raw for {name}: {out}"
+			);
+			assert!(
+				out.contains(&format!("initialization=\"@run/video/{segment}/init.0123abcd.mp4\"")),
+				"init for {name}: {out}"
+			);
+			assert!(
+				out.contains(&format!("media=\"@run/video/{segment}/seg/ab12cd34.t$Time$.m4s\"")),
+				"media for {name}: {out}"
+			);
+		}
+	}
+
+	#[test]
+	fn identities_round_trip_through_manifest_urls() {
+		use crate::export::{Resource, Route};
+
+		let identity = "a/b?%23#音声\"\n&";
+		let manifest = Manifest {
+			identity: identity.into(),
+			availability_start: Some(Wall::UNIX_EPOCH),
+			publish: Wall::UNIX_EPOCH,
+			window: Duration::from_secs(16),
+			finished: false,
+			video: vec![video(vec![(0, 2_000)], false)],
+			audio: Vec::new(),
+		};
+		let out = render_manifest(&manifest, Some("jwt=abc"));
+		let base = url::Url::parse("https://example.com/live/manifest.mpd").unwrap();
+		for attribute in ["initialization", "media"] {
+			let marker = format!("{attribute}=\"");
+			let uri = out.split_once(&marker).unwrap().1.split('"').next().unwrap();
+			assert!(
+				uri.starts_with("@a%2Fb%3F%2523%23%E9%9F%B3%E5%A3%B0%22%0A%26/"),
+				"{uri}"
+			);
+			let url = base.join(&uri.replace("$Time$", "0")).unwrap();
+			assert_eq!(url.query(), Some("jwt=abc"));
+			assert_eq!(url.fragment(), None);
+			let route = Route::parse(url.path()).unwrap();
+			assert_eq!(route.broadcast.as_str(), "live");
+			match route.resource {
+				Resource::Init {
+					token: actual,
+					rendition,
+					..
+				}
+				| Resource::Segment {
+					token: actual,
+					rendition,
+					..
+				} => {
+					assert_eq!(actual, identity);
+					assert_eq!(rendition, "video0");
+				}
+				other => panic!("unexpected resource: {other:?}"),
+			}
+		}
+	}
+
+	#[test]
+	fn finished_url_is_xml_escaped_after_encoding() {
+		let out = render_named("a&b\"c", Some("x=1&y=2"));
+		assert!(out.contains("id=\"video/a&amp;b&quot;c\""), "{out}");
+		assert!(
+			out.contains("initialization=\"@run/video/a%26b%22c/init.0123abcd.mp4?x=1&amp;y=2\""),
+			"{out}"
+		);
+		assert!(
+			out.contains("media=\"@run/video/a%26b%22c/seg/ab12cd34.t$Time$.m4s?x=1&amp;y=2\""),
+			"{out}"
+		);
+		assert!(!out.contains("&amp;amp;"), "{out}");
+		assert!(!out.contains("%26amp"), "{out}");
 	}
 }

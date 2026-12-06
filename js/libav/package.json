@@ -1,0 +1,31 @@
+{
+	"name": "@moq/libav",
+	"type": "module",
+	"version": "0.22.0",
+	"description": "libav.js decoding Opus and AAC, for the @moq/watch and @moq/publish WebCodecs polyfill",
+	"license": "LGPL-2.1-or-later",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/moq-dev/moq.git",
+		"directory": "js/libav"
+	},
+	"sideEffects": false,
+	"exports": {
+		".": {
+			"types": "./index.d.ts",
+			"default": "./dist/libav-opus-aac-af.mjs"
+		}
+	},
+	"scripts": {
+		"build": "bun build.ts",
+		"check": "bun check --no-script",
+		"release": "bun ../common/release.ts"
+	},
+	"dependencies": {
+		"@libav.js/types": "6.10.9"
+	},
+	"devDependencies": {
+		"@types/bun": "^1.4.5",
+		"typescript": "7.0.2"
+	}
+}

@@ -17,6 +17,9 @@
 
 import { POW32, toBigInt } from "./u64.ts";
 
+const U32_MAX = 0xffff_ffffn;
+const U64_LIMIT = 1n << 64n;
+
 /**
  * The upper half of the last value decoded or split. Each returns its lower half and leaves the
  * upper one here rather than allocating a pair; read it before the next call.
@@ -33,7 +36,12 @@ export function split(v: number | bigint): number {
 		return v >>> 0;
 	}
 	if (v < 0n) throw new RangeError(`underflow, value is negative: ${v}`);
-	if (v >> 64n) throw new RangeError(`value exceeds 64 bits: ${v}`);
+	// Most values fit one half, which spares the BigInt shifts below.
+	if (v <= U32_MAX) {
+		parts.hi = 0;
+		return Number(v);
+	}
+	if (v >= U64_LIMIT) throw new RangeError(`value exceeds 64 bits: ${v}`);
 	parts.hi = Number(v >> 32n);
 	return Number(v & 0xffffffffn);
 }

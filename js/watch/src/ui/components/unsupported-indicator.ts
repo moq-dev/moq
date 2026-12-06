@@ -1,7 +1,8 @@
 import type { Effect } from "@moq/signals";
-import type MoqWatch from "../../element";
+import type MoqWatch from "../../element.ts";
+import { primary } from "./primary.ts";
 
-/** Shows why video cannot start when every catalog rendition is unsupported. */
+/** Shows when the player needs an update, or cannot decode the video or, lacking video, the audio. */
 export function unsupportedIndicator(parent: Effect, watch: MoqWatch): HTMLElement {
 	const container = document.createElement("div");
 	container.className = "watch-ui__notice watch-ui__unsupported-indicator";
@@ -13,17 +14,24 @@ export function unsupportedIndicator(parent: Effect, watch: MoqWatch): HTMLEleme
 	container.appendChild(text);
 
 	parent.run((effect) => {
-		const unsupported = effect.get(watch.video.source.out.error) === "unsupported";
-		const offline = effect.get(watch.broadcast.out.status) === "offline";
-		const show = unsupported && !offline;
+		const status = effect.get(watch.broadcast.out.status);
+		if (status === "unsupported") {
+			container.style.display = "";
+			text.textContent = "Update your player to watch this broadcast";
+			return;
+		}
+
+		const { kind, catalog, error } = primary(effect, watch);
+		const unsupported = effect.get(error)?.name === "NotSupportedError";
+		const show = unsupported && (status === "loading" || status === "live");
 		container.style.display = show ? "" : "none";
 		if (!show) return;
 
-		const renditions = effect.get(watch.video.source.out.catalog)?.renditions ?? {};
+		const renditions = effect.get(catalog)?.renditions ?? {};
 		const codecs = [...new Set(Object.values(renditions).map((rendition) => rendition.codec))].join(", ");
 		text.textContent = codecs
-			? `This video codec is not supported by your browser: ${codecs}`
-			: "This video codec is not supported by your browser";
+			? `This ${kind} codec is not supported by your browser: ${codecs}`
+			: `This ${kind} codec is not supported by your browser`;
 	});
 
 	return container;

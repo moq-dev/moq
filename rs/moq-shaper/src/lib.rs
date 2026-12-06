@@ -18,6 +18,8 @@
 //! model that keeps the order, one link shared by every client, batches, steps,
 //! and named profiles loaded as a [`Preset`]. The README says why each exists.
 
+#![warn(missing_docs)]
+
 use std::{
 	cmp::Reverse,
 	collections::{BTreeMap, BinaryHeap, HashMap, hash_map},
@@ -30,14 +32,24 @@ use std::{
 	time::Duration,
 };
 
+#[cfg(any(test, feature = "test"))]
+pub mod ingress;
+
+#[cfg(test)]
+mod mem;
 mod preset;
 
 pub use preset::Preset;
 
 use anyhow::Context;
+use kio::clock::Instant;
+#[cfg(test)]
+use mem::UdpSocket;
 use rand::{RngExt, SeedableRng, rngs::Xoshiro256PlusPlus};
 use serde::{Deserialize, Serialize};
-use tokio::{net::UdpSocket, sync::mpsc, task::JoinSet, time::Instant};
+#[cfg(not(test))]
+use tokio::net::UdpSocket;
+use tokio::{sync::mpsc, task::JoinSet};
 
 /// How one direction of the path treats each datagram.
 ///
@@ -132,9 +144,9 @@ pub struct Batch {
 /// A change to one direction's profile once the run reaches `at`.
 ///
 /// A step changes only what it names, so a later step puts one knob back
-/// without restating the rest. The rate limit never steps: datagrams already
-/// queued behind it keep the old rate's departures, so a new rate would
-/// reorder them.
+/// without restating the rest. A rate step keeps the order: datagrams already
+/// queued keep their departures, and those after the step queue behind them at
+/// the new rate.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Step {
@@ -153,6 +165,9 @@ pub struct Step {
 	/// The reorder from then on.
 	#[serde(default)]
 	pub reorder: Option<f64>,
+	/// The rate limit's sustained rate from then on, which needs a rate limit to change.
+	#[serde(default)]
+	pub bits_per_second: Option<u64>,
 }
 
 impl Step {
@@ -169,6 +184,9 @@ impl Step {
 		}
 		if let Some(reorder) = self.reorder {
 			profile.reorder = reorder;
+		}
+		if let (Some(bits_per_second), Some(rate)) = (self.bits_per_second, &mut profile.rate) {
+			rate.bits_per_second = bits_per_second;
 		}
 	}
 }
@@ -208,6 +226,11 @@ impl Options {
 			anyhow::ensure!(
 				previous.is_none_or(|previous| step.at > previous),
 				"the step at {:?} comes after the one at {previous:?}; steps go in order",
+				step.at
+			);
+			anyhow::ensure!(
+				step.bits_per_second.is_none() || profile.rate.is_some(),
+				"the step at {:?} changes a rate limit the direction does not have",
 				step.at
 			);
 			// A step that leaves the profile as it was thinks it changes and does not.
@@ -265,13 +288,28 @@ fn unapplied(phases: &[(Profile, u64)], stats: &Stats) -> Vec<&'static str> {
 
 /// `profile` as the run opens and as each of `steps` leaves it, paired with the
 /// datagrams `counts` says that phase treated.
-fn phased(profile: &Profile, steps: &[Step], counts: &BTreeMap<usize, u64>) -> Vec<(Profile, u64)> {
-	let count = |phase: usize| counts.get(&phase).copied().unwrap_or(0);
+///
+/// Loss is charged only exposed datagrams, while delay and reorder are charged
+/// only survivors of loss and queue overflow, since neither can act on a drop.
+fn phased(profile: &Profile, steps: &[Step], counts: &BTreeMap<usize, Treated>) -> Vec<(Profile, u64)> {
 	let mut profile = profile.clone();
-	let mut phases = vec![(profile.clone(), count(0))];
-	for (index, step) in steps.iter().enumerate() {
-		step.apply(&mut profile);
-		phases.push((profile.clone(), count(index + 1)));
+	let mut phases = Vec::new();
+	for index in 0..=steps.len() {
+		if index > 0 {
+			steps[index - 1].apply(&mut profile);
+		}
+		let treated = counts.get(&index).copied().unwrap_or_default();
+		let loss = Profile {
+			delay: Duration::ZERO,
+			reorder: 0.0,
+			..profile.clone()
+		};
+		let scheduled = Profile {
+			loss: 0.0,
+			..profile.clone()
+		};
+		phases.push((loss, treated.exposed));
+		phases.push((scheduled, treated.scheduled));
 	}
 	phases
 }
@@ -306,6 +344,21 @@ impl Rate {
 	/// How long `bytes` takes at this rate.
 	fn cost(&self, bytes: u64) -> Duration {
 		Duration::from_secs_f64(bytes as f64 * 8.0 / self.bits_per_second as f64)
+	}
+
+	/// When a bucket that would be full at `full_at` is full again once its rate
+	/// changes to `new`'s at `at`.
+	///
+	/// The bucket keeps its level in bytes, taken once the datagrams queued at
+	/// the old rate have left, or at the step if that is later, and refills the
+	/// rest at the new rate. A throttled datagram leaves with the bucket empty, so
+	/// the next one, at any rate, cannot leave before it.
+	fn rerate(&self, full_at: Instant, at: Instant, new: &Rate) -> Instant {
+		let drained = full_at
+			.checked_sub(self.cost(self.burst))
+			.map_or(at, |drained| drained.max(at));
+		let owed = full_at.saturating_duration_since(drained);
+		drained.saturating_add(owed.mul_f64(self.bits_per_second as f64 / new.bits_per_second as f64))
 	}
 }
 
@@ -400,11 +453,17 @@ impl fmt::Display for Stats {
 
 /// A running shaper. Dropping it stops forwarding.
 pub struct Shaper {
+	#[cfg(any(test, feature = "test"))]
+	ingress: [ingress::Control; 2],
 	addr: SocketAddr,
 	setup: Setup,
 	tally: Arc<[Tally; 2]>,
 	/// Why forwarding stopped, if it did.
 	failed: Arc<OnceLock<String>>,
+	/// How many [`Outage`]s are holding the path down.
+	cuts: Arc<AtomicU64>,
+	/// Where datagrams go now, which [`Shaper::retarget`] moves.
+	target: Arc<Mutex<SocketAddr>>,
 	task: tokio::task::JoinHandle<()>,
 }
 
@@ -423,24 +482,97 @@ impl Shaper {
 
 		let tally = Arc::new([Tally::default(), Tally::default()]);
 		let failed = Arc::new(OnceLock::new());
+		let cuts = Arc::new(AtomicU64::new(0));
+		let target = Arc::new(Mutex::new(config.target));
+		#[cfg(any(test, feature = "test"))]
+		let ingress: [ingress::Control; 2] = Default::default();
 		let task = tokio::spawn({
 			let setup = setup.clone();
 			let tally = tally.clone();
 			let failed = failed.clone();
+			let cuts = cuts.clone();
+			let target = target.clone();
+			#[cfg(any(test, feature = "test"))]
+			let ingress = ingress.clone();
 			async move {
-				if let Err(err) = run(Arc::new(listen), setup, tally).await {
+				if let Err(err) = run(
+					Arc::new(listen),
+					setup,
+					tally,
+					cuts,
+					target,
+					#[cfg(any(test, feature = "test"))]
+					ingress,
+				)
+				.await
+				{
 					let _ = failed.set(format!("{err:#}"));
 				}
 			}
 		});
 
 		Ok(Self {
+			#[cfg(any(test, feature = "test"))]
+			ingress,
 			addr,
 			setup,
 			tally,
 			failed,
+			cuts,
+			target,
 			task,
 		})
+	}
+
+	/// Collect the next active link's ingress until its rate bucket must overflow.
+	///
+	/// Armed after a handshake, this accounts the collected datagrams at one instant,
+	/// regardless of scheduling gaps. Collected datagrams are never lost, so the
+	/// gate opens on what the sender offers, not on the loss draws, and
+	/// [`Shaper::verify`] never counts them as chances for loss. The chosen
+	/// direction needs a fixed rate profile; other flows and the opposite direction
+	/// keep forwarding. A shared link collects all its clients together. Holding
+	/// enough bytes requires transport credit beyond the bucket's burst plus queue
+	/// allowance.
+	#[cfg(any(test, feature = "test"))]
+	pub fn burst(&self, direction: ingress::Direction) -> anyhow::Result<ingress::Burst> {
+		let (index, profile, options) = match direction {
+			ingress::Direction::Up => (UP, &self.setup.config.up, &self.setup.up),
+			ingress::Direction::Down => (DOWN, &self.setup.config.down, &self.setup.down),
+		};
+		anyhow::ensure!(profile.rate.is_some(), "an ingress burst needs a rate limit");
+		anyhow::ensure!(options.steps.is_empty(), "an ingress burst needs a fixed rate profile");
+		self.ingress[index].arm()
+	}
+
+	/// Take the path down both ways until the returned [`Outage`] drops.
+	///
+	/// Every datagram is dropped untreated meanwhile, the way a severed link
+	/// loses it, so it counts toward no impairment. Datagrams already treated
+	/// still leave on time; only what arrives during the outage is lost.
+	pub fn cut(&self) -> Outage {
+		self.cuts.fetch_add(1, Ordering::Relaxed);
+		Outage {
+			cuts: self.cuts.clone(),
+		}
+	}
+
+	/// Forward to `target` from now on, keeping the address clients send to.
+	///
+	/// The way a server comes back somewhere new behind a stable address: each
+	/// client keeps its flow, so the new target sees the same source addresses,
+	/// and datagrams already on their way still land at the old target, while its
+	/// late replies are dropped. The new
+	/// target must be reachable the way the first one was, loopback or not and
+	/// in the same address family, since the flows' sockets are already bound.
+	pub fn retarget(&self, target: SocketAddr) -> anyhow::Result<()> {
+		let mut current = self.target.lock().expect("target poisoned");
+		anyhow::ensure!(
+			local_ip(target) == local_ip(*current),
+			"cannot retarget from {current} to {target}: the flows' sockets cannot reach it"
+		);
+		*current = target;
+		Ok(())
 	}
 
 	/// The address clients send to.
@@ -448,7 +580,7 @@ impl Shaper {
 		self.addr
 	}
 
-	/// The configuration this shaper runs, including its seed.
+	/// The configuration this shaper started with, including its seed.
 	pub fn config(&self) -> &Config {
 		&self.setup.config
 	}
@@ -520,7 +652,28 @@ impl Shaper {
 impl Drop for Shaper {
 	fn drop(&mut self) {
 		self.task.abort();
+		#[cfg(any(test, feature = "test"))]
+		for ingress in &self.ingress {
+			ingress.cancel();
+		}
 	}
+}
+
+/// A path taken down by [`Shaper::cut`]; dropping it restores the path.
+#[must_use = "dropping the outage restores the path at once"]
+pub struct Outage {
+	cuts: Arc<AtomicU64>,
+}
+
+impl Drop for Outage {
+	fn drop(&mut self) {
+		self.cuts.fetch_sub(1, Ordering::Relaxed);
+	}
+}
+
+/// Whether an [`Outage`] is holding the path down.
+fn is_cut(cuts: &AtomicU64) -> bool {
+	cuts.load(Ordering::Relaxed) > 0
 }
 
 const UP: usize = 0;
@@ -535,9 +688,18 @@ struct Tally {
 	delayed: AtomicU64,
 	reordered: AtomicU64,
 	/// Datagrams treated in each phase: 0 before the first step, n after the nth.
-	phases: Mutex<BTreeMap<usize, u64>>,
+	phases: Mutex<BTreeMap<usize, Treated>>,
 	/// Datagrams a batch held past when they would otherwise have left.
 	batched: AtomicU64,
+}
+
+/// The datagrams one phase treated.
+#[derive(Clone, Copy, Debug, Default)]
+struct Treated {
+	/// Those loss could drop.
+	exposed: u64,
+	/// Those that survived loss and queue overflow, so delay or reorder could act.
+	scheduled: u64,
 }
 
 impl Tally {
@@ -562,8 +724,14 @@ fn bump(counter: &AtomicU64) {
 /// A flow is a socket of its own toward the target, so the target sees one
 /// address per client just as it would without the shaper in the way. Each
 /// flow takes a link of its own each way, unless the path is shared.
-async fn run(listen: Arc<UdpSocket>, setup: Setup, tally: Arc<[Tally; 2]>) -> anyhow::Result<()> {
-	let config = &setup.config;
+async fn run(
+	listen: Arc<UdpSocket>,
+	setup: Setup,
+	tally: Arc<[Tally; 2]>,
+	cuts: Arc<AtomicU64>,
+	target: Arc<Mutex<SocketAddr>>,
+	#[cfg(any(test, feature = "test"))] ingress: [ingress::Control; 2],
+) -> anyhow::Result<()> {
 	let mut flows = HashMap::<SocketAddr, Flow>::new();
 	let mut tasks = JoinSet::new();
 	let mut buf = vec![0u8; u16::MAX as usize];
@@ -572,38 +740,65 @@ async fn run(listen: Arc<UdpSocket>, setup: Setup, tally: Arc<[Tally; 2]>) -> an
 	let start = Instant::now();
 
 	// A shared path is one link each way, drawing the streams the first flow would.
-	let shared = setup
-		.shared
-		.then(|| [UP, DOWN].map(|direction| link(&mut tasks, &setup, direction, 0, start, &tally)));
+	let shared = setup.shared.then(|| {
+		[UP, DOWN].map(|direction| {
+			link(
+				&mut tasks,
+				&setup,
+				direction,
+				0,
+				start,
+				&tally,
+				#[cfg(any(test, feature = "test"))]
+				&ingress,
+			)
+		})
+	});
 
 	loop {
 		let (size, from) = tokio::select! {
-			res = listen.recv_from(&mut buf) => res.context("receive from a client")?,
+			res = recv(&listen, &mut buf) => res.context("receive from a client")?,
 			Some(res) = tasks.join_next() => {
 				res.context("flow task panicked")??;
 				continue;
 			}
 
 		};
+		if is_cut(&cuts) {
+			continue;
+		}
 		let now = Instant::now();
+		let to = *target.lock().expect("target poisoned");
 
 		let number = flows.len() as u64;
 		let flow = match flows.entry(from) {
 			hash_map::Entry::Occupied(entry) => entry.into_mut(),
 			hash_map::Entry::Vacant(entry) => {
-				let upstream = Arc::new(bind_toward(config.target).await?);
+				let upstream = Arc::new(bind_toward(to).await?);
 
 				let [up, down] = match &shared {
 					Some(links) => links.clone(),
-					None => [UP, DOWN].map(|direction| link(&mut tasks, &setup, direction, number, start, &tally)),
+					None => [UP, DOWN].map(|direction| {
+						link(
+							&mut tasks,
+							&setup,
+							direction,
+							number,
+							start,
+							&tally,
+							#[cfg(any(test, feature = "test"))]
+							&ingress,
+						)
+					}),
 				};
 				tasks.spawn(reply(
 					upstream.clone(),
-					config.target,
+					target.clone(),
 					down,
 					listen.clone(),
 					from,
 					tally.clone(),
+					cuts.clone(),
 				));
 
 				entry.insert(Flow { upstream, up })
@@ -611,7 +806,7 @@ async fn run(listen: Arc<UdpSocket>, setup: Setup, tally: Arc<[Tally; 2]>) -> an
 		};
 		let datagram = buf[..size].to_vec();
 		let mut up = flow.up.lock().expect("link poisoned");
-		up.push(now, datagram, &flow.upstream, config.target, &tally[UP]);
+		up.push(now, datagram, &flow.upstream, to, &tally[UP]);
 	}
 }
 
@@ -630,6 +825,7 @@ fn link(
 	flow: u64,
 	start: Instant,
 	tally: &Arc<[Tally; 2]>,
+	#[cfg(any(test, feature = "test"))] ingress: &[ingress::Control; 2],
 ) -> Arc<Mutex<Link>> {
 	let (profile, options) = match direction {
 		UP => (&setup.config.up, &setup.up),
@@ -638,49 +834,66 @@ fn link(
 	let (queue, queued) = mpsc::unbounded_channel();
 	tasks.spawn(deliver(queued, options.batch, tally.clone(), direction));
 	let stream = 2 * flow + direction as u64;
-	Arc::new(Mutex::new(Link::new(
-		profile,
-		options,
-		setup.config.seed,
-		stream,
-		start,
-		queue,
-	)))
+	let link = Link::new(profile, options, setup.config.seed, stream, start, queue);
+	#[cfg(any(test, feature = "test"))]
+	let link = Link {
+		ingress: ingress[direction].clone(),
+		..link
+	};
+	Arc::new(Mutex::new(link))
 }
 
-/// A socket that can reach `target`: loopback for a loopback target, so the
-/// shaper never opens a port beyond the host when it does not need to.
+/// A socket that can reach `target`.
 async fn bind_toward(target: SocketAddr) -> anyhow::Result<UdpSocket> {
-	let ip = match (target.ip().is_loopback(), target.is_ipv4()) {
+	UdpSocket::bind(SocketAddr::new(local_ip(target), 0))
+		.await
+		.with_context(|| format!("bind a socket toward {target}"))
+}
+
+/// The address a socket toward `target` binds: loopback for a loopback target,
+/// so the shaper never opens a port beyond the host when it does not need to.
+fn local_ip(target: SocketAddr) -> IpAddr {
+	match (target.ip().is_loopback(), target.is_ipv4()) {
 		(true, true) => IpAddr::V4(Ipv4Addr::LOCALHOST),
 		(true, false) => IpAddr::V6(Ipv6Addr::LOCALHOST),
 		(false, true) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
 		(false, false) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-	};
-	UdpSocket::bind(SocketAddr::new(ip, 0))
-		.await
-		.with_context(|| format!("bind a socket toward {target}"))
+	}
 }
 
 /// Feed what the target sends a flow into the link back toward its client.
 async fn reply(
 	socket: Arc<UdpSocket>,
-	target: SocketAddr,
+	target: Arc<Mutex<SocketAddr>>,
 	link: Arc<Mutex<Link>>,
 	listen: Arc<UdpSocket>,
 	client: SocketAddr,
 	tally: Arc<[Tally; 2]>,
+	cuts: Arc<AtomicU64>,
 ) -> anyhow::Result<()> {
 	let mut buf = vec![0u8; u16::MAX as usize];
 	loop {
-		let (size, from) = socket.recv_from(&mut buf).await.context("receive from the target")?;
+		let (size, from) = recv(&socket, &mut buf).await.context("receive from the target")?;
 		// Anything else reaching this ephemeral port is not part of the path.
-		if from != target {
+		if from != *target.lock().expect("target poisoned") || is_cut(&cuts) {
 			continue;
 		}
 		let datagram = buf[..size].to_vec();
 		let mut down = link.lock().expect("link poisoned");
 		down.push(Instant::now(), datagram, &listen, client, &tally[DOWN]);
+	}
+}
+
+/// Receive the next datagram, skipping the port unreachable an earlier send
+/// drew. Windows reports one as `ConnectionReset` even on an unconnected
+/// socket, but a peer that went away (a killed relay, a closed client) is the
+/// path losing datagrams, not the shaper failing.
+async fn recv(socket: &UdpSocket, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+	loop {
+		match socket.recv_from(buf).await {
+			Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => continue,
+			res => return res,
+		}
 	}
 }
 
@@ -711,7 +924,7 @@ async fn deliver(
 					None => ready.push(parcel),
 				}
 			}
-			_ = tokio::time::sleep_until(wake.unwrap_or_else(Instant::now)), if wake.is_some() => {
+			_ = kio::clock::sleep_until(wake.unwrap_or_else(Instant::now)), if wake.is_some() => {
 				// The window closes a batch that never filled.
 				if let Some(closes) = held.closes.filter(|&closes| closes <= Instant::now()) {
 					held.release(closes, &mut ready, &tally[direction]);
@@ -757,7 +970,7 @@ impl Held {
 		if let Some(closes) = self.closes.filter(|&closes| closes <= arrived) {
 			self.release(closes, ready, tally);
 		}
-		self.closes.get_or_insert(arrived + batch.window);
+		self.closes.get_or_insert(arrived.saturating_add(batch.window));
 		self.parcels.push(parcel);
 		if self.parcels.len() >= batch.count {
 			self.release(arrived, ready, tally);
@@ -798,9 +1011,22 @@ struct Parcel {
 	dest: SocketAddr,
 }
 
+/// The seeded decisions for one datagram.
+struct Draw {
+	/// The phase whose profile made these decisions.
+	phase: usize,
+	lose: bool,
+	skip: bool,
+	spread: f64,
+}
+
 /// One direction of one flow, or of every flow on a shared path: the decisions
 /// and the state they depend on.
 struct Link {
+	#[cfg(any(test, feature = "test"))]
+	stream: u64,
+	#[cfg(any(test, feature = "test"))]
+	ingress: ingress::Control,
 	profile: Profile,
 	jitter: Jitter,
 	rng: Xoshiro256PlusPlus,
@@ -831,6 +1057,10 @@ impl Link {
 		queue: mpsc::UnboundedSender<Parcel>,
 	) -> Self {
 		Self {
+			#[cfg(any(test, feature = "test"))]
+			ingress: Default::default(),
+			#[cfg(any(test, feature = "test"))]
+			stream,
 			profile: profile.clone(),
 			jitter: options.jitter_model,
 			rng: Xoshiro256PlusPlus::seed_from_u64(seed ^ stream.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
@@ -847,22 +1077,40 @@ impl Link {
 	}
 
 	/// Apply every step the run has reached by `now`, in order, and record the
-	/// phase a datagram arriving then sees.
-	fn step(&mut self, now: Instant, tally: &Tally) {
+	/// phase a datagram arriving then sees, and whether loss can drop it.
+	fn step(&mut self, now: Instant, tally: &Tally, exempt: bool) {
 		while let Some(step) = self.steps.get(self.stepped) {
 			// A step past what the clock can hold is one the run never reaches.
-			if self.start.checked_add(step.at).is_none_or(|at| at > now) {
+			let Some(at) = self.start.checked_add(step.at).filter(|&at| at <= now) else {
 				break;
-			}
+			};
+			let old = self.profile.rate.clone();
 			step.apply(&mut self.profile);
+			if let (Some(old), Some(new)) = (old, &self.profile.rate)
+				&& old != *new
+			{
+				self.full_at = old.rerate(self.full_at, at, new);
+			}
 			self.stepped += 1;
 		}
 		// Applying a step is no evidence it acted, so count the datagrams each phase treated.
-		*tally.phases.lock().unwrap().entry(self.stepped).or_default() += 1;
+		let mut phases = tally.phases.lock().unwrap();
+		let treated = phases.entry(self.stepped).or_default();
+		if !exempt {
+			treated.exposed += 1;
+		}
 	}
 
 	/// Treat a datagram and queue it to leave by `socket` for `dest`.
 	fn push(&mut self, now: Instant, datagram: Vec<u8>, socket: &Arc<UdpSocket>, dest: SocketAddr, tally: &Tally) {
+		#[cfg(any(test, feature = "test"))]
+		if let Some(state) = self.ingress.selected(self.stream) {
+			return self.gate(&state, now, datagram, socket, dest, tally);
+		}
+		self.forward(now, datagram, socket, dest, tally);
+	}
+
+	fn forward(&mut self, now: Instant, datagram: Vec<u8>, socket: &Arc<UdpSocket>, dest: SocketAddr, tally: &Tally) {
 		let Some((at, delayed)) = self.treat(now, datagram.len(), tally) else {
 			return;
 		};
@@ -877,10 +1125,69 @@ impl Link {
 		});
 	}
 
+	/// Hold a datagram at the ingress burst that selected this link.
+	#[cfg(any(test, feature = "test"))]
+	fn gate(
+		&mut self,
+		state: &Mutex<ingress::State>,
+		now: Instant,
+		datagram: Vec<u8>,
+		socket: &Arc<UdpSocket>,
+		dest: SocketAddr,
+		tally: &Tally,
+	) {
+		// Held across the draw, so a burst dropped since it selected this link
+		// cannot exempt a datagram it never holds.
+		let mut burst = state.lock().expect("ingress poisoned");
+		if burst.cancelled {
+			drop(burst);
+			return self.forward(now, datagram, socket, dest, tally);
+		}
+		// Draw as usual so later datagrams see the same seeded stream, but keep
+		// a lost one: the gate holds the acknowledgments a sender needs to replace
+		// it, so a gate waiting on surviving bytes could wait out the connection.
+		let draw = self.draw(now, tally, true);
+		let packet = ingress::Held {
+			datagram,
+			socket: socket.clone(),
+			dest,
+			draw,
+		};
+		let Some(released) = burst.hold(self.profile.rate.as_ref().expect("validated rate"), packet) else {
+			return;
+		};
+		burst.finished = true;
+		drop(burst);
+		for packet in released.packets {
+			if let Some((at, delayed)) = self.schedule(now, packet.datagram.len(), packet.draw, tally) {
+				let _ = self.queue.send(Parcel {
+					arrived: now,
+					at,
+					delayed,
+					datagram: packet.datagram,
+					socket: packet.socket,
+					dest: packet.dest,
+				});
+			}
+		}
+		if let Some(done) = released.done {
+			let _ = done.send(());
+		}
+	}
+
 	/// When a datagram of `size` bytes arriving `now` leaves, and whether it was
 	/// counted as delayed, or `None` when it is dropped.
 	fn treat(&mut self, now: Instant, size: usize, tally: &Tally) -> Option<(Instant, bool)> {
-		self.step(now, tally);
+		let draw = self.draw(now, tally, false);
+		if draw.lose {
+			bump(&tally.lost);
+			return None;
+		}
+		self.schedule(now, size, draw, tally)
+	}
+
+	fn draw(&mut self, now: Instant, tally: &Tally, exempt: bool) -> Draw {
+		self.step(now, tally, exempt);
 		bump(&tally.packets);
 
 		// Every draw happens for every datagram, whatever the profile, so one
@@ -892,16 +1199,28 @@ impl Link {
 			Jitter::Gaussian => gaussian(&mut self.rng),
 		};
 
-		if lose {
-			bump(&tally.lost);
-			return None;
+		Draw {
+			phase: self.stepped,
+			lose,
+			skip,
+			spread,
 		}
+	}
 
+	fn schedule(
+		&mut self,
+		now: Instant,
+		size: usize,
+		Draw {
+			phase, skip, spread, ..
+		}: Draw,
+		tally: &Tally,
+	) -> Option<(Instant, bool)> {
 		let mut depart = now;
 		if let Some(rate) = &self.profile.rate {
 			// GCRA: a datagram may leave once the backlog, itself included, is
 			// within the burst allowance.
-			let full_at = self.full_at.max(now) + rate.cost(size as u64);
+			let full_at = self.full_at.max(now).saturating_add(rate.cost(size as u64));
 			let start = full_at
 				.checked_sub(rate.cost(rate.burst))
 				.map_or(now, |start| start.max(now));
@@ -916,13 +1235,16 @@ impl Link {
 			depart = start;
 		}
 
+		tally.phases.lock().unwrap().entry(phase).or_default().scheduled += 1;
 		let mut delayed = false;
 		if skip {
 			bump(&tally.reordered);
 		} else if self.jitter == Jitter::Gaussian {
 			// A queue: nothing leaves before the datagram in front of it.
 			let wait = self.profile.delay.as_secs_f64() + self.profile.jitter.as_secs_f64() * spread;
-			let leave = (depart + Duration::from_secs_f64(wait.max(0.0))).max(self.floor);
+			let leave = depart
+				.saturating_add(Duration::from_secs_f64(wait.max(0.0)))
+				.max(self.floor);
 			// Counted like the uniform model whenever a delay is configured, so
 			// the chance `verify` holds it to is the same.
 			delayed = !self.profile.delay.is_zero() || leave > depart;
@@ -930,7 +1252,7 @@ impl Link {
 			depart = leave;
 		} else if !self.profile.delay.is_zero() {
 			let jitter = self.profile.jitter.as_secs_f64() * spread;
-			depart += Duration::from_secs_f64(self.profile.delay.as_secs_f64() + jitter);
+			depart = depart.saturating_add(Duration::from_secs_f64(self.profile.delay.as_secs_f64() + jitter));
 			delayed = true;
 		}
 		if delayed {
@@ -954,6 +1276,209 @@ mod tests {
 	use super::*;
 
 	const LOCALHOST: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+
+	#[tokio::test(start_paused = true)]
+	async fn an_ingress_burst_overflows_despite_arbitrary_scheduling_gaps() {
+		let profile = Profile {
+			rate: Some(Rate {
+				bits_per_second: 8000,
+				burst: 1000,
+				queue: Duration::from_secs(1),
+			}),
+			..Default::default()
+		};
+		let (send, mut received) = mpsc::unbounded_channel();
+		let start = Instant::now();
+		let mut link = Link::new(&profile, &Options::default(), 42, 0, start, send);
+		let burst = link.ingress.arm().unwrap();
+		let socket = Arc::new(UdpSocket::bind(LOCALHOST).await.unwrap());
+		let tally = Tally::default();
+		for index in 0..3 {
+			link.push(
+				start.saturating_add(Duration::from_secs(index * 10)),
+				vec![0; 1000],
+				&socket,
+				LOCALHOST,
+				&tally,
+			);
+		}
+		assert_eq!(
+			tally.overflowed.load(Ordering::Relaxed),
+			1,
+			"scheduling drained the intended burst"
+		);
+		burst.completed().await.unwrap();
+		for _ in 0..2 {
+			assert_eq!(
+				received.try_recv().unwrap().arrived,
+				start.saturating_add(Duration::from_secs(20))
+			);
+		}
+		assert!(received.try_recv().is_err());
+	}
+
+	/// A burst dropped after it selected a datagram, before the gate held it,
+	/// forwarded a datagram drawn for loss as if the gate had kept it.
+	#[tokio::test(start_paused = true)]
+	async fn an_ingress_burst_cancelled_mid_selection_leaves_loss_acting() {
+		let profile = Profile {
+			loss: 1.0,
+			rate: Some(Rate {
+				bits_per_second: 8000,
+				burst: 1000,
+				queue: Duration::from_secs(1),
+			}),
+			..Default::default()
+		};
+		let (send, mut received) = mpsc::unbounded_channel();
+		let start = Instant::now();
+		let mut link = Link::new(&profile, &Options::default(), 42, 0, start, send);
+		let burst = link.ingress.arm().unwrap();
+		let socket = Arc::new(UdpSocket::bind(LOCALHOST).await.unwrap());
+		let tally = Tally::default();
+		let state = link.ingress.selected(link.stream).unwrap();
+		drop(burst);
+		link.gate(&state, start, vec![0; 1000], &socket, LOCALHOST, &tally);
+		assert_eq!(tally.lost.load(Ordering::Relaxed), 1);
+		assert!(received.try_recv().is_err(), "a datagram drawn for loss was forwarded");
+	}
+
+	/// A gate that waited on surviving bytes never opened when loss took what a
+	/// sender could offer without the acknowledgments the gate holds back.
+	#[tokio::test(start_paused = true)]
+	async fn an_ingress_burst_opens_on_what_the_sender_offers_despite_loss() {
+		let profile = Profile {
+			loss: 1.0,
+			rate: Some(Rate {
+				bits_per_second: 8000,
+				burst: 1000,
+				queue: Duration::from_secs(1),
+			}),
+			..Default::default()
+		};
+		let (send, mut received) = mpsc::unbounded_channel();
+		let start = Instant::now();
+		let mut link = Link::new(&profile, &Options::default(), 42, 0, start, send);
+		let burst = link.ingress.arm().unwrap();
+		let socket = Arc::new(UdpSocket::bind(LOCALHOST).await.unwrap());
+		let tally = Tally::default();
+		for _ in 0..3 {
+			link.push(start, vec![0; 1000], &socket, LOCALHOST, &tally);
+		}
+		kio::clock::timeout(Duration::from_secs(1), burst.completed())
+			.await
+			.expect("the gate never opened")
+			.unwrap();
+		assert_eq!(tally.lost.load(Ordering::Relaxed), 0);
+		assert_eq!(tally.overflowed.load(Ordering::Relaxed), 1);
+		for _ in 0..2 {
+			assert!(received.try_recv().is_ok());
+		}
+
+		// Past the gate, loss acts again.
+		link.push(start, vec![0; 1000], &socket, LOCALHOST, &tally);
+		assert_eq!(tally.lost.load(Ordering::Relaxed), 1);
+		assert!(received.try_recv().is_err());
+	}
+
+	/// Datagrams a gate kept from loss were never a chance for loss to act, so a
+	/// run whose lossy traffic all went through the gate still verifies.
+	#[tokio::test(start_paused = true)]
+	async fn an_ingress_burst_is_no_chance_for_loss_to_act() {
+		let profile = Profile {
+			loss: 1.0,
+			rate: Some(Rate {
+				bits_per_second: 8000,
+				burst: 1000,
+				queue: Duration::from_secs(1),
+			}),
+			..Default::default()
+		};
+		let (shaper, client) = setup(42, profile, Profile::default()).await;
+		let burst = shaper.burst(ingress::Direction::Up).unwrap();
+		for _ in 0..3 {
+			client.send(&[0; 1000]).await.unwrap();
+		}
+		burst.completed().await.unwrap();
+		let stats = shaper.verify().unwrap();
+		assert_eq!((stats.up.packets, stats.up.lost), (3, 0));
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn ingress_preserves_draws_and_cancellation_releases_held_packets() {
+		let profile = Profile {
+			loss: 0.25,
+			rate: Some(Rate {
+				bits_per_second: 8000,
+				burst: 1000,
+				queue: Duration::from_secs(1),
+			}),
+			..Default::default()
+		};
+		let socket = Arc::new(UdpSocket::bind(LOCALHOST).await.unwrap());
+		let start = Instant::now();
+		let (send, _received) = mpsc::unbounded_channel();
+		let mut gated = Link::new(&profile, &Options::default(), 42, 0, start, send);
+		let (send, _plain) = mpsc::unbounded_channel();
+		let mut plain = Link::new(&profile, &Options::default(), 42, 0, start, send);
+		let burst = gated.ingress.arm().unwrap();
+		assert!(gated.ingress.arm().is_err());
+		let a = Tally::default();
+		let b = Tally::default();
+		for index in 0..32 {
+			let now = start.saturating_add(Duration::from_secs(index * 10));
+			gated.push(now, vec![0; 1000], &socket, LOCALHOST, &a);
+			plain.push(now, vec![0; 1000], &socket, LOCALHOST, &b);
+		}
+		burst.completed().await.unwrap();
+		assert!(a.lost.load(Ordering::Relaxed) <= b.lost.load(Ordering::Relaxed));
+		assert_eq!(gated.rng.random::<u64>(), plain.rng.random::<u64>());
+		assert!(a.overflowed.load(Ordering::Relaxed) > 0);
+
+		let clean = Profile { loss: 0.0, ..profile };
+		let (send, mut received) = mpsc::unbounded_channel();
+		let mut link = Link::new(&clean, &Options::default(), 42, 0, start, send);
+		let burst = link.ingress.arm().unwrap();
+		let holders = Arc::strong_count(&socket);
+		link.push(start, vec![0; 1000], &socket, LOCALHOST, &Tally::default());
+		assert_eq!(Arc::strong_count(&socket), holders + 1);
+		assert!(received.try_recv().is_err());
+		drop(burst);
+		assert_eq!(Arc::strong_count(&socket), holders);
+		link.push(start, vec![0; 1000], &socket, LOCALHOST, &Tally::default());
+		assert!(received.try_recv().is_ok());
+		assert!(link.ingress.arm().is_ok());
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn ingress_selects_one_flow_and_ends_when_the_shaper_drops() {
+		let profile = Profile {
+			rate: Some(Rate {
+				bits_per_second: 8000,
+				burst: 1000,
+				queue: Duration::from_secs(1),
+			}),
+			..Default::default()
+		};
+		let start = Instant::now();
+		let socket = Arc::new(UdpSocket::bind(LOCALHOST).await.unwrap());
+		let (send, _received) = mpsc::unbounded_channel();
+		let mut first = Link::new(&profile, &Options::default(), 42, 0, start, send);
+		let (send, mut received) = mpsc::unbounded_channel();
+		let mut other = Link::new(&profile, &Options::default(), 42, 2, start, send);
+		other.ingress = first.ingress.clone();
+		let burst = first.ingress.arm().unwrap();
+		first.push(start, vec![0; 1000], &socket, LOCALHOST, &Tally::default());
+		other.push(start, vec![0; 1000], &socket, LOCALHOST, &Tally::default());
+		assert!(received.try_recv().is_ok(), "another flow was held");
+		drop(burst);
+
+		let (shaper, _client) = setup(42, profile, Profile::default()).await;
+		assert!(shaper.burst(ingress::Direction::Down).is_err());
+		let burst = shaper.burst(ingress::Direction::Up).unwrap();
+		drop(shaper);
+		assert!(burst.completed().await.is_err());
+	}
 
 	/// An echo server, a shaper in front of it, and a client dialing the shaper.
 	async fn setup(seed: u64, up: Profile, down: Profile) -> (Shaper, UdpSocket) {
@@ -989,13 +1514,13 @@ mod tests {
 		}
 		let mut got = Vec::new();
 		let mut buf = [0u8; 4];
-		while let Ok(Ok(_)) = tokio::time::timeout(Duration::from_millis(200), client.recv(&mut buf)).await {
+		while let Ok(Ok(_)) = kio::clock::timeout(Duration::from_millis(200), client.recv(&mut buf)).await {
 			got.push(u32::from_be_bytes(buf));
 		}
 		got
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn forwards_both_ways_untouched() {
 		let (shaper, client) = setup(1, Profile::default(), Profile::default()).await;
 		let got = round_trip(&client, 50).await;
@@ -1004,6 +1529,129 @@ mod tests {
 		let stats = shaper.verify().expect("an empty profile has nothing to apply");
 		assert_eq!(stats.up.packets, 50);
 		assert_eq!(stats.down.packets, 50);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_cut_path_drops_both_ways_until_restored() {
+		// The delay holds the datagram already treated on its way up, so the
+		// echo comes back while the path is cut.
+		let delayed = Profile {
+			delay: Duration::from_millis(10),
+			..Default::default()
+		};
+		let (shaper, client) = setup(1, delayed, Profile::default()).await;
+		client.send(b"held").await.unwrap();
+		while shaper.stats().up.packets == 0 {
+			kio::clock::sleep(Duration::from_millis(1)).await;
+		}
+
+		let outage = shaper.cut();
+		let got = round_trip(&client, 10).await;
+		assert!(got.is_empty(), "a cut path delivered {got:?}");
+		let stats = shaper.stats();
+		assert_eq!(stats.up.packets, 1, "a cut path treated what arrived up: {stats}");
+		assert_eq!(stats.down.packets, 0, "a cut path treated the echo: {stats}");
+
+		drop(outage);
+		let got = round_trip(&client, 10).await;
+		assert_eq!(got, (0..10).collect::<Vec<_>>(), "the restored path lost datagrams");
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_retarget_moves_the_flow_and_ignores_the_old_target() {
+		let first = UdpSocket::bind(LOCALHOST).await.unwrap();
+		let second = UdpSocket::bind(LOCALHOST).await.unwrap();
+		let shaper = Shaper::bind(Config {
+			bind: LOCALHOST,
+			target: first.local_addr().unwrap(),
+			seed: 1,
+			up: Profile::default(),
+			down: Profile::default(),
+		})
+		.await
+		.unwrap();
+		let client = UdpSocket::bind(LOCALHOST).await.unwrap();
+		client.connect(shaper.addr()).await.unwrap();
+		let mut buf = [0u8; 8];
+
+		client.send(b"before").await.unwrap();
+		let (_, flow) = first.recv_from(&mut buf).await.unwrap();
+
+		shaper.retarget(second.local_addr().unwrap()).unwrap();
+		client.send(b"after").await.unwrap();
+		let (size, from) = second.recv_from(&mut buf).await.unwrap();
+		assert_eq!(&buf[..size], b"after");
+		assert_eq!(from, flow, "the new target saw a different flow");
+
+		// The old target answering late is no longer part of the path.
+		first.send_to(b"stale", flow).await.unwrap();
+		second.send_to(b"fresh", flow).await.unwrap();
+		let size = client.recv(&mut buf).await.unwrap();
+		assert_eq!(&buf[..size], b"fresh");
+
+		let ipv6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 1);
+		assert!(shaper.retarget(ipv6).is_err(), "retargeted where no flow can reach");
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_closed_target_loses_datagrams_until_a_retarget() {
+		let dead = UdpSocket::bind(LOCALHOST).await.unwrap();
+		let next = UdpSocket::bind(LOCALHOST).await.unwrap();
+		let shaper = Shaper::bind(Config {
+			bind: LOCALHOST,
+			target: dead.local_addr().unwrap(),
+			seed: 1,
+			up: Profile::default(),
+			down: Profile::default(),
+		})
+		.await
+		.unwrap();
+		let client = UdpSocket::bind(LOCALHOST).await.unwrap();
+		client.connect(shaper.addr()).await.unwrap();
+		let mut buf = [0u8; 8];
+
+		client.send(b"before").await.unwrap();
+		dead.recv_from(&mut buf).await.unwrap();
+
+		// The flow sends to the closed port, drawing an error on its next receive.
+		drop(dead);
+		client.send(b"lost").await.unwrap();
+		while shaper.stats().up.packets < 2 {
+			kio::clock::sleep(Duration::from_millis(1)).await;
+		}
+
+		shaper.retarget(next.local_addr().unwrap()).unwrap();
+		client.send(b"after").await.unwrap();
+		let (size, flow) = kio::clock::timeout(Duration::from_secs(1), next.recv_from(&mut buf))
+			.await
+			.expect("the retarget never forwarded")
+			.unwrap();
+		assert_eq!(&buf[..size], b"after");
+		next.send_to(b"reply", flow).await.unwrap();
+		let size = kio::clock::timeout(Duration::from_secs(1), client.recv(&mut buf))
+			.await
+			.expect("the reply never arrived")
+			.unwrap();
+		assert_eq!(&buf[..size], b"reply");
+		shaper.verify().unwrap();
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_closed_client_leaves_the_others_forwarding() {
+		let (shaper, client) = setup(1, Profile::default(), Profile::default()).await;
+
+		// The echo returns to the closed port, drawing an error on the listening socket.
+		let gone = UdpSocket::bind(LOCALHOST).await.unwrap();
+		gone.connect(shaper.addr()).await.unwrap();
+		gone.send(b"gone").await.unwrap();
+		drop(gone);
+		while shaper.stats().down.packets < 1 {
+			kio::clock::sleep(Duration::from_millis(1)).await;
+		}
+
+		let got = round_trip(&client, 10).await;
+		assert_eq!(got, (0..10).collect::<Vec<_>>());
+		shaper.verify().unwrap();
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -1022,7 +1670,7 @@ mod tests {
 		assert_eq!(start.elapsed(), Duration::ZERO);
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn the_seed_reproduces_the_losses() {
 		let lossy = Profile {
 			loss: 0.3,
@@ -1042,7 +1690,7 @@ mod tests {
 		assert_eq!(first_got.len() as u64, 200 - first.stats().up.lost);
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn reorder_and_jitter_overtake() {
 		let shuffled = Profile {
 			delay: Duration::from_millis(20),
@@ -1062,7 +1710,7 @@ mod tests {
 		assert!(stats.up.reordered > 0, "{stats}");
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn the_rate_limit_queues_then_drops() {
 		// 100 datagrams of 4 bytes is 3200 bits: at 8 kbit/s they need 400ms,
 		// and the queue only holds 100ms of it.
@@ -1085,7 +1733,7 @@ mod tests {
 		assert!(got.windows(2).all(|pair| pair[0] < pair[1]), "{got:?}");
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_rate_limit_wider_than_the_traffic_passes_everything() {
 		let wide = Profile {
 			rate: Some(Rate {
@@ -1102,7 +1750,7 @@ mod tests {
 		assert_eq!(shaper.verify().unwrap().up.overflowed, 0);
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn the_burst_counts_the_datagram_itself() {
 		// A burst of one datagram lets the first out at once and holds the second.
 		let one = Profile {
@@ -1157,8 +1805,83 @@ mod tests {
 	}
 
 	#[test]
+	fn dropped_datagrams_are_not_chances_to_reorder() {
+		let profile = Profile {
+			delay: Duration::from_millis(20),
+			loss: 0.05,
+			reorder: 0.02,
+			..Default::default()
+		};
+		let counts = |exposed, scheduled| [(0, Treated { exposed, scheduled })].into();
+		let mut phases = phased(&profile, &[], &counts(258, 209));
+		phases.extend(phased(&profile, &[], &counts(241, 227)));
+		let stats = Stats {
+			up: Counters {
+				packets: 258,
+				lost: 10,
+				overflowed: 39,
+				delayed: 209,
+				..Default::default()
+			},
+			down: Counters {
+				packets: 241,
+				lost: 12,
+				overflowed: 2,
+				delayed: 227,
+				..Default::default()
+			},
+		};
+
+		// Only the 436 survivors can skip delay: 0.98^436 is above 1e-4.
+		assert!(unapplied(&phases, &stats).is_empty());
+	}
+
+	#[test]
+	fn only_survivors_reach_delay_and_reorder_accounting() {
+		for loss in [0.0, 1.0] {
+			let profile = Profile {
+				delay: Duration::from_millis(20),
+				loss,
+				reorder: 0.02,
+				rate: Some(Rate {
+					bits_per_second: 8_000,
+					burst: 1,
+					queue: Duration::ZERO,
+				}),
+				..Default::default()
+			};
+			let now = Instant::now();
+			let (queue, _) = mpsc::unbounded_channel();
+			let mut link = Link::new(&profile, &Options::default(), 7, 0, now, queue);
+			let tally = Tally::default();
+			let survivors = (0..1000).filter(|_| link.treat(now, 1, &tally).is_some()).count();
+			assert_eq!(survivors, usize::from(loss == 0.0));
+			let counts = tally.phases.lock().unwrap();
+			assert_eq!(counts[&0].scheduled, survivors as u64);
+			let stats = Stats {
+				up: tally.snapshot(),
+				down: Counters::default(),
+			};
+			assert!(unapplied(&phased(&profile, &[], &counts), &stats).is_empty());
+		}
+	}
+
+	#[test]
 	fn a_phase_is_charged_only_its_own_traffic() {
 		let ms = Duration::from_millis;
+		let exposed = |counts: [(usize, u64); 2]| {
+			counts
+				.map(|(phase, exposed)| {
+					(
+						phase,
+						Treated {
+							exposed,
+							scheduled: exposed,
+						},
+					)
+				})
+				.into()
+		};
 		let lossy = Profile {
 			loss: 0.02,
 			..Default::default()
@@ -1169,7 +1892,7 @@ mod tests {
 			..Default::default()
 		}];
 		// One datagram survived the 2% loss, then the loss stepped off for a thousand.
-		let phases = phased(&lossy, &steps, &BTreeMap::from([(0, 1), (1, 1000)]));
+		let phases = phased(&lossy, &steps, &exposed([(0, 1), (1, 1000)]));
 		let stats = Stats {
 			up: Counters {
 				packets: 1001,
@@ -1180,11 +1903,11 @@ mod tests {
 		assert!(unapplied(&phases, &stats).is_empty());
 
 		// The same thousand under the loss still fail.
-		let phases = phased(&lossy, &steps, &BTreeMap::from([(0, 1000), (1, 1)]));
+		let phases = phased(&lossy, &steps, &exposed([(0, 1000), (1, 1)]));
 		assert_eq!(unapplied(&phases, &stats), ["loss"]);
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn an_invalid_profile_is_refused() {
 		let refused = |bad: Profile, why: &'static str| async move {
 			let err = Shaper::bind(Config {
@@ -1255,7 +1978,7 @@ mod tests {
 		let mut link = Link::new(profile, options, 7, 0, now, queue);
 		let tally = Tally::default();
 		let mut sent: Vec<(u32, Instant)> = (0..count)
-			.filter_map(|id| Some((id, link.treat(now + spacing * id, 4, &tally)?.0)))
+			.filter_map(|id| Some((id, link.treat(now.saturating_add(spacing * id), 4, &tally)?.0)))
 			.collect();
 		// Ties leave in arrival order, which is id order here.
 		sent.sort_by_key(|&(id, at)| (at, id));
@@ -1268,7 +1991,7 @@ mod tests {
 		steps: Vec::new(),
 	};
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn only_the_gaussian_model_keeps_the_order() {
 		let jittery = Profile {
 			delay: Duration::from_millis(20),
@@ -1387,7 +2110,7 @@ mod tests {
 		assert!(first_counters.lost > 0 && first_counters.reordered > 0);
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_gaussian_sigma_may_exceed_the_delay() {
 		// The uniform model refuses this; a gaussian clamps its draw at zero.
 		let wide = Profile {
@@ -1451,13 +2174,13 @@ mod tests {
 
 		let mut got = Vec::new();
 		let mut buf = [0u8; 4];
-		while let Ok(Ok(_)) = tokio::time::timeout(Duration::from_millis(500), target.recv_from(&mut buf)).await {
+		while let Ok(Ok(_)) = kio::clock::timeout(Duration::from_millis(500), target.recv_from(&mut buf)).await {
 			got.push((u32::from_be_bytes(buf), start.elapsed()));
 		}
 		got
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_shared_path_keeps_the_order_across_clients() {
 		let jittery = Profile {
 			delay: Duration::from_millis(20),
@@ -1508,14 +2231,14 @@ mod tests {
 			for id in 0..count {
 				sent.push(Instant::now());
 				client.send(&id.to_be_bytes()).await.unwrap();
-				tokio::time::sleep(spacing).await;
+				kio::clock::sleep(spacing).await;
 			}
 			sent
 		};
 		let receive = async {
 			let mut got = Vec::new();
 			let mut buf = [0u8; 4];
-			while let Ok(Ok(_)) = tokio::time::timeout(Duration::from_millis(500), client.recv(&mut buf)).await {
+			while let Ok(Ok(_)) = kio::clock::timeout(Duration::from_millis(500), client.recv(&mut buf)).await {
 				got.push((u32::from_be_bytes(buf), Instant::now()));
 			}
 			got
@@ -1530,7 +2253,7 @@ mod tests {
 		}
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_batch_releases_on_count_and_on_the_window() {
 		let socket = Arc::new(UdpSocket::bind(LOCALHOST).await.unwrap());
 		let ms = |ms| Duration::from_millis(ms);
@@ -1552,19 +2275,19 @@ mod tests {
 		let mut ready = Vec::new();
 
 		held.hold(batch, parcel(now), &mut ready, &tally);
-		held.hold(batch, parcel(now + ms(10)), &mut ready, &tally);
+		held.hold(batch, parcel(now.saturating_add(ms(10))), &mut ready, &tally);
 		assert!(ready.is_empty(), "a partial batch leaked");
 		assert_eq!(
 			held.closes,
-			Some(now + ms(160)),
+			Some(now.saturating_add(ms(160))),
 			"the window counts from the first arrival"
 		);
 
-		held.hold(batch, parcel(now + ms(20)), &mut ready, &tally);
+		held.hold(batch, parcel(now.saturating_add(ms(20))), &mut ready, &tally);
 		let leaves: Vec<Instant> = ready.drain(..).map(|parcel| parcel.at).collect();
 		assert_eq!(
 			leaves,
-			[now + ms(20); 3],
+			[now.saturating_add(ms(20)); 3],
 			"a full batch leaves together, as the latest would"
 		);
 		assert_eq!(
@@ -1574,9 +2297,9 @@ mod tests {
 		);
 
 		// The window closes a batch that never fills, and nothing in it leaves sooner.
-		held.hold(batch, parcel(now + ms(30)), &mut ready, &tally);
+		held.hold(batch, parcel(now.saturating_add(ms(30))), &mut ready, &tally);
 		let closes = held.closes.unwrap();
-		assert_eq!(closes, now + ms(190));
+		assert_eq!(closes, now.saturating_add(ms(190)));
 		held.release(closes, &mut ready, &tally);
 		assert_eq!(ready.iter().map(|parcel| parcel.at).collect::<Vec<_>>(), [closes]);
 		assert_eq!(tally.snapshot().delayed, 3);
@@ -1584,12 +2307,12 @@ mod tests {
 
 		// A datagram that arrives after the window closed, before its timer fired,
 		// starts the next batch rather than joining the closed one.
-		held.hold(batch, parcel(now + ms(200)), &mut ready, &tally);
+		held.hold(batch, parcel(now.saturating_add(ms(200))), &mut ready, &tally);
 		let closes = held.closes.unwrap();
-		held.hold(batch, parcel(closes + ms(1)), &mut ready, &tally);
+		held.hold(batch, parcel(closes.saturating_add(ms(1))), &mut ready, &tally);
 		assert_eq!(ready.iter().map(|parcel| parcel.at).collect::<Vec<_>>(), [closes]);
 		assert_eq!(held.parcels.len(), 1, "the late datagram joined the closed batch");
-		assert_eq!(held.closes, Some(closes + ms(1) + ms(160)));
+		assert_eq!(held.closes, Some(closes.saturating_add(ms(1)).saturating_add(ms(160))));
 		assert_eq!(tally.snapshot().delayed, 4);
 		assert_eq!(tally.batched.load(Ordering::Relaxed), 4);
 
@@ -1599,17 +2322,17 @@ mod tests {
 		let mut held = Held::default();
 		let tally = Tally::default();
 		let late = Parcel {
-			at: now + ms(1000),
+			at: now.saturating_add(ms(1000)),
 			delayed: true,
 			..parcel(now)
 		};
 		held.hold(batch, late, &mut ready, &tally);
 		held.release(held.closes.unwrap(), &mut ready, &tally);
-		assert_eq!(ready[0].at, now + ms(1000));
+		assert_eq!(ready[0].at, now.saturating_add(ms(1000)));
 		assert_eq!(tally.batched.load(Ordering::Relaxed), 0);
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_batch_releases_datagrams_together() {
 		let (shaper, client) = shaped(|config| Setup {
 			up: batched(7, Duration::from_millis(160)),
@@ -1644,7 +2367,7 @@ mod tests {
 		);
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn the_window_releases_a_batch_that_never_fills() {
 		let (shaper, client) = shaped(|config| Setup {
 			up: batched(100, Duration::from_millis(80)),
@@ -1659,7 +2382,7 @@ mod tests {
 		assert_eq!(shaper.verify().unwrap().up.delayed, 3);
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_shared_batch_fills_from_every_client() {
 		// Three datagrams from each of two clients, into batches of six: only a
 		// shared path fills one, and separate links wait out the window.
@@ -1684,7 +2407,7 @@ mod tests {
 		}
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_batch_needs_a_count_and_a_window() {
 		let refused = |options: Options, why: &'static str| async move {
 			let config = Config {
@@ -1781,9 +2504,9 @@ mod tests {
 		let mut link = Link::new(&profile, &options, 7, 0, start, queue);
 
 		assert_eq!(owed(&mut link, start, &[16]), [ms(5)]);
-		assert_eq!(owed(&mut link, start + ms(100), &[16]), [ms(60)]);
+		assert_eq!(owed(&mut link, start.saturating_add(ms(100)), &[16]), [ms(60)]);
 		// The step back restores what the run opened with.
-		assert_eq!(owed(&mut link, start + ms(200), &[16]), [ms(5)]);
+		assert_eq!(owed(&mut link, start.saturating_add(ms(200)), &[16]), [ms(5)]);
 	}
 
 	#[test]
@@ -1808,11 +2531,11 @@ mod tests {
 		let mut lost = |at: Instant| (0..100).filter(|_| link.treat(at, 16, &tally).is_none()).count();
 
 		assert_eq!(lost(start), 0, "the profile opens clean");
-		assert_eq!(lost(start + secs(30)), 100, "the step lost nothing");
-		assert_eq!(lost(start + secs(60)), 0, "the step back never cleared");
+		assert_eq!(lost(start.saturating_add(secs(30))), 100, "the step lost nothing");
+		assert_eq!(lost(start.saturating_add(secs(60))), 0, "the step back never cleared");
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_step_gets_worse_part_way_through() {
 		let ms = Duration::from_millis;
 		let (shaper, client) = shaped(|config| Setup {
@@ -1849,7 +2572,7 @@ mod tests {
 		shaper.verify().unwrap();
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_step_the_run_never_reached_is_unapplied() {
 		let (shaper, client) = shaped(|config| Setup {
 			down: stepped(vec![Step {
@@ -1866,8 +2589,7 @@ mod tests {
 		assert!(format!("{err:#}").contains("the down step at 60s"), "{err:#}");
 	}
 
-	// Real sockets, so the wall clock: a paused one could jump past a step while a datagram is still in the kernel.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_step_no_datagram_saw_is_unapplied() {
 		let ms = Duration::from_millis;
 		let (shaper, client) = shaped(|config| Setup {
@@ -1899,7 +2621,7 @@ mod tests {
 		let mut buf = [0u8; 4];
 		client.send(&0u32.to_be_bytes()).await.unwrap();
 		client.recv(&mut buf).await.unwrap();
-		tokio::time::sleep(ms(250)).await;
+		kio::clock::sleep(ms(250)).await;
 		client.send(&1u32.to_be_bytes()).await.unwrap();
 		client.recv(&mut buf).await.unwrap();
 
@@ -1909,7 +2631,7 @@ mod tests {
 		assert!(!err.contains("the up step at 200ms"), "{err}");
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_profile_no_datagram_saw_before_its_step_is_unapplied() {
 		let ms = Duration::from_millis;
 		let (shaper, client) = shaped(|config| Setup {
@@ -1930,7 +2652,7 @@ mod tests {
 		.await;
 
 		// The first datagram comes after the step, so the 5ms phase passes with nothing in it.
-		tokio::time::sleep(ms(250)).await;
+		kio::clock::sleep(ms(250)).await;
 		let mut buf = [0u8; 4];
 		client.send(&0u32.to_be_bytes()).await.unwrap();
 		client.recv(&mut buf).await.unwrap();
@@ -1939,6 +2661,73 @@ mod tests {
 		let err = format!("{err:#}");
 		assert!(err.contains("the up profile before its step at 100ms"), "{err}");
 		assert!(!err.contains("the up step at"), "{err}");
+	}
+
+	#[test]
+	fn a_rate_step_keeps_the_order_and_serves_the_new_rate() {
+		let ms = Duration::from_millis;
+		let secs = Duration::from_secs;
+		// 1000 bytes take a second at the start and two after the step, and the
+		// burst lets three out at once.
+		let profile = Profile {
+			rate: Some(Rate {
+				bits_per_second: 8000,
+				burst: 3000,
+				queue: secs(6),
+			}),
+			..Default::default()
+		};
+		let options = stepped(vec![Step {
+			at: ms(500),
+			bits_per_second: Some(4000),
+			..Default::default()
+		}]);
+		let (queue, _) = mpsc::unbounded_channel();
+		let start = Instant::now();
+		let mut link = Link::new(&profile, &options, 7, 0, start, queue);
+		let tally = Tally::default();
+		let mut leave = |at: Duration| {
+			link.treat(start.saturating_add(at), 1000, &tally)
+				.map(|(at, _)| at - start)
+		};
+
+		let queued: Vec<_> = (0..6).map(|_| leave(Duration::ZERO).unwrap()).collect();
+		assert_eq!(queued, [secs(0), secs(0), secs(0), secs(1), secs(2), secs(3)]);
+
+		// The bucket is empty once the last queued datagram leaves at 3s, so the
+		// next refills at the new rate behind it rather than inside the old burst.
+		assert_eq!(leave(ms(500)), Some(secs(5)));
+		assert_eq!(leave(ms(500)), None, "a 6.5s wait fit the 6s queue");
+		assert_eq!(leave(secs(2)), Some(secs(7)));
+		assert_eq!(tally.overflowed.load(Ordering::Relaxed), 1);
+	}
+
+	#[test]
+	fn a_rate_step_up_never_overtakes_the_queue() {
+		let ms = Duration::from_millis;
+		let secs = Duration::from_secs;
+		let profile = Profile {
+			rate: Some(Rate {
+				bits_per_second: 8000,
+				burst: 1000,
+				queue: secs(10),
+			}),
+			..Default::default()
+		};
+		let options = stepped(vec![Step {
+			at: ms(500),
+			bits_per_second: Some(16000),
+			..Default::default()
+		}]);
+		let (queue, _) = mpsc::unbounded_channel();
+		let start = Instant::now();
+		let mut link = Link::new(&profile, &options, 7, 0, start, queue);
+
+		assert_eq!(owed(&mut link, start, &[1000; 3]), [secs(0), secs(1), secs(2)]);
+		// Behind the one leaving at 2s, then half a second apart at the new rate.
+		let after = start.saturating_add(ms(500));
+		let owed = owed(&mut link, after, &[1000; 2]);
+		assert_eq!(owed, [ms(2000), ms(2500)]);
 	}
 
 	#[test]
@@ -1951,10 +2740,13 @@ mod tests {
 		let (queue, _) = mpsc::unbounded_channel();
 		let start = Instant::now();
 		let mut link = Link::new(&Profile::default(), &options, 7, 0, start, queue);
-		assert_eq!(owed(&mut link, start + Duration::from_secs(1), &[16]), [Duration::ZERO]);
+		assert_eq!(
+			owed(&mut link, start.saturating_add(Duration::from_secs(1)), &[16]),
+			[Duration::ZERO]
+		);
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn steps_that_would_be_skipped_or_do_nothing_are_refused() {
 		let refused = |steps: Vec<Step>, why: &'static str| async move {
 			let config = Config {
@@ -2003,6 +2795,16 @@ mod tests {
 				},
 			],
 			"the step at 60s changes nothing",
+		)
+		.await;
+		// The down direction has no rate limit for a step to change.
+		refused(
+			vec![Step {
+				at: Duration::from_secs(30),
+				bits_per_second: Some(1_000_000),
+				..Default::default()
+			}],
+			"a rate limit the direction does not have",
 		)
 		.await;
 		// Uniform jitter past the delay, reached by a step rather than at the start.

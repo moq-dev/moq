@@ -2,15 +2,47 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import timedelta
+from typing import NamedTuple
 
-from moq_ffi import MoqClient
+from moq_ffi import (
+    MoqClient,
+    MoqClientConfig,
+    MoqCongestionControl,
+    MoqIdleTimeouts,
+    moq_idle_timeout_defaults,
+    moq_versions,
+)
 
-from .origin import AnnounceConsumer, AnnouncedBroadcast, OriginConsumer, OriginProducer
-from .publish import BroadcastProducer
+from ._records import Backoff, ClientTls, QuicConfig, WebSocketConfig, _implementation, _strs
+from .origin import AnnounceConsumer, Following, OriginConsumer, OriginProducer, Route
 from .session import Session
 from .subscribe import BroadcastConsumer
-from .types import Backoff
+from .types import Identity, StableIdentity
+
+CongestionControl = MoqCongestionControl
+IdleTimeouts = MoqIdleTimeouts
+
+
+class _Connected(NamedTuple):
+    """A client's connection, set by entering it and cleared by exiting."""
+
+    inner: MoqClient
+    session: Session
+    publisher: OriginProducer
+    consumer: OriginConsumer
+
+
+def versions() -> list[str]:
+    """The protocol versions offered by default, most preferred first, as ``versions`` spells them."""
+    return moq_versions()
+
+
+def idle_timeout_defaults() -> IdleTimeouts:
+    """The default idle timeouts for QUIC and QMux (including WebSocket), for display while
+    ``QuicConfig.idle_timeout`` is unset."""
+    return moq_idle_timeout_defaults()
 
 
 class Client:
@@ -20,186 +52,187 @@ class Client:
     announced here is also discoverable here:
 
         async with Client("https://relay.example.com") as client:
-            async for ann in client.announced():
+            async for event in client.announced():
                 ...
 
     In advanced mode, provide your own origin for full control:
 
         origin = OriginProducer()
-        client = Client("https://relay.example.com", publish=origin, subscribe=origin)
+        client = Client("https://relay.example.com", publish=origin, consume=origin)
 
     The WebSocket fallback races QUIC for ``http(s)`` URLs after a 200 ms head start.
-    Pass ``websocket_enabled=False`` against a QUIC-only relay, or a ``websocket_delay``
-    to change the head start:
+    Pass ``websocket=WebSocketConfig(enabled=False)`` against a QUIC-only relay, or a
+    ``delay`` to change the head start:
 
-        client = Client("https://relay.example.com", websocket_delay=timedelta(milliseconds=50))
+        client = Client("https://relay.example.com", websocket=WebSocketConfig(delay=timedelta(milliseconds=50)))
 
     For a relay that requires mTLS, pass a paired client certificate and key:
 
-        client = Client("https://relay.example.com", tls_cert="client.pem", tls_key="client.key")
+        client = Client("https://relay.example.com", tls=ClientTls(cert="client.pem", key="client.key"))
 
-    The session automatically reconnects with backoff when the transport drops, and
-    broadcasts consumed through it ride out the gap. Pass ``reconnect=False`` for a
-    one-shot dial, or a :class:`Backoff` to tune the retry pacing; watch
-    :meth:`Session.status` for the connect/disconnect transitions.
+    Entering returns once the first session is established. It raises the first dial's
+    error instead, such as ``moq.Error.Connect`` or a relay refusing the credential
+    (see ``moq.is_auth``), and never retries it: enter again to retry.
+
+    Once established, the session reconnects with backoff when the transport drops, and
+    broadcasts consumed through it ride out the gap. Pass ``once=True`` for a one-shot
+    dial, or a :class:`Backoff` to tune the retry pacing; watch
+    :meth:`Session.state_changed` for the disconnect/reconnect transitions.
+
+    ``versions`` restricts the protocol versions offered, most preferred first, spelled
+    like ``"moq-lite-03"``; empty offers every supported version, which :func:`versions` lists.
+
+    ``tokens`` are credentials every dial presents. The first is the connection credential,
+    sent in SETUP and, while an offered version can't carry it there, the URL's ``?jwt=``;
+    each other one widens the session's grant over in-band AUTH. A URL that already carries
+    ``?jwt=`` keeps it, and then every token rides AUTH. Replace them before they expire
+    through :meth:`tokens`.
+
+    ``timeout`` bounds one connect, dial and handshake together (zero is refused), and
+    ``timeout_unlimited=True`` waits forever instead.
+    ``race`` and ``resolution_delay`` pace Happy Eyeballs. ``tls`` sets certificate trust
+    and the mTLS identity (:class:`ClientTls`), and ``quic`` tunes the transport
+    (:class:`QuicConfig`). ``None`` keeps the library default throughout.
+
+    ``implementation`` names the application to the peer, such as ``"my-app/1.2"``: its product
+    tokens go ahead of this package's own.
     """
 
     def __init__(
         self,
         url: str,
         *,
-        tls_verify: bool = True,
-        tls_roots: list[str] | None = None,
-        tls_system_roots: bool | None = None,
-        tls_fingerprints: list[str] | None = None,
-        tls_cert: str | None = None,
-        tls_key: str | None = None,
         bind: str | None = None,
-        max_streams: int | None = None,
-        websocket_enabled: bool | None = None,
-        websocket_delay: timedelta | None = None,
-        reconnect: bool = True,
+        versions: Sequence[str] = (),
+        tokens: Sequence[str] = (),
+        timeout: timedelta | None = None,
+        timeout_unlimited: bool = False,
+        race: timedelta | None = None,
+        resolution_delay: timedelta | None = None,
+        tls: ClientTls | None = None,
+        quic: QuicConfig | None = None,
+        websocket: WebSocketConfig | None = None,
+        once: bool = False,
         backoff: Backoff | None = None,
+        implementation: str | None = None,
         publish: OriginProducer | None = None,
-        subscribe: OriginProducer | None = None,
+        consume: OriginProducer | None = None,
     ) -> None:
         self._url = url
-        self._tls_verify = tls_verify
-        self._tls_roots = tls_roots
-        self._tls_system_roots = tls_system_roots
-        self._tls_fingerprints = tls_fingerprints
-        self._tls_cert = tls_cert
-        self._tls_key = tls_key
-        self._bind = bind
-        self._max_streams = max_streams
-        self._websocket_enabled = websocket_enabled
-        if websocket_delay is not None and websocket_delay < timedelta(0):
-            raise ValueError(f"websocket_delay must not be negative: {websocket_delay}")
-        self._websocket_delay = websocket_delay
-        self._reconnect = reconnect
-        self._backoff = backoff
-
         # With neither side given, moq-ffi wires one shared origin to both, so a broadcast
         # announced here is discoverable via announced() (loopback).
-        self._publish_origin = publish
-        self._consume_origin = subscribe
+        self._config = MoqClientConfig(
+            bind=bind,
+            versions=_strs(versions, "versions"),
+            tokens=_strs(tokens, "tokens"),
+            timeout=timeout,
+            timeout_unlimited=timeout_unlimited,
+            race=race,
+            resolution_delay=resolution_delay,
+            tls=(tls or ClientTls())._ffi(),
+            quic=(quic or QuicConfig())._ffi(),
+            websocket=(websocket or WebSocketConfig())._ffi(),
+            once=once,
+            backoff=(backoff or Backoff())._ffi(),
+            implementation=_implementation(implementation),
+            publish=None if publish is None else publish._inner,
+            consume=None if consume is None else consume._inner,
+        )
 
-        self._publisher: OriginProducer | None = None
-        self._consumer: OriginConsumer | None = None
-        self._inner: MoqClient | None = None
-        self._session: Session | None = None
+        # Connecting while a bare MoqClient, until exit.
+        self._state: MoqClient | _Connected | None = None
 
     async def __aenter__(self):
-        self._inner = MoqClient()
-
-        if not self._tls_verify:
-            self._inner.set_tls_verify(False)
-        if self._tls_roots:
-            self._inner.set_tls_roots(self._tls_roots)
-        if self._tls_system_roots is not None:
-            self._inner.set_tls_system_roots(self._tls_system_roots)
-        if self._tls_fingerprints:
-            self._inner.set_tls_fingerprints(self._tls_fingerprints)
-        if self._tls_cert is not None:
-            self._inner.set_tls_cert(self._tls_cert)
-        if self._tls_key is not None:
-            self._inner.set_tls_key(self._tls_key)
-        if self._bind is not None:
-            self._inner.set_bind(self._bind)
-        if self._max_streams is not None:
-            self._inner.set_quic_max_streams(self._max_streams)
-        if self._websocket_enabled is not None:
-            self._inner.set_websocket_enabled(self._websocket_enabled)
-        if self._websocket_delay is not None:
-            self._inner.set_websocket_delay(self._websocket_delay // timedelta(microseconds=1))
-        if not self._reconnect:
-            self._inner.set_reconnect(False)
-        if self._backoff is not None:
-            self._inner.set_backoff(self._backoff)
-
-        if self._publish_origin is not None:
-            self._inner.set_publish(self._publish_origin._inner)
-        if self._consume_origin is not None:
-            self._inner.set_consume(self._consume_origin._inner)
-
-        self._session = Session(await self._inner.connect(self._url))
-
-        # The session always exposes both sides, wired from the origins above or
-        # auto-created, so publishing and discovery always have somewhere to go.
-        self._publisher = self._session.publish()
-        self._consumer = self._session.consume()
-
+        if self._state is not None:
+            raise RuntimeError("client already entered; exit it before entering again")
+        inner = MoqClient(self._config)
+        self._state = inner
+        try:
+            session = Session(await inner.connect(self._url))
+            # The session always exposes both sides, wired from the origins above or
+            # auto-created, so publishing and discovery always have somewhere to go.
+            self._state = _Connected(inner, session, session.publish(), session.consume())
+        except BaseException:
+            self._state = None
+            inner.cancel()
+            raise
         return self
 
     async def __aexit__(self, *exc) -> None:
-        self._publisher = None
-        self._consumer = None
-        if self._session is not None:
-            self._session.shutdown()
-            self._session = None
-        if self._inner is not None:
-            self._inner.cancel()
-            self._inner = None
-        self._session = None
+        state = self._state
+        if not isinstance(state, _Connected):
+            return
+        try:
+            # A body error is the failure worth reporting. Draining behind it would
+            # wait out the deadline and replace it with a delivery timeout. Cancel
+            # rather than skip: dropping the last session closes the transport, so
+            # one the caller kept a reference to would otherwise stay open.
+            if exc[0] is None:
+                state.session.shutdown()
+                await state.session.closed()
+            else:
+                state.session.cancel(0)
+        finally:
+            self._state = None
+            state.inner.cancel()
 
-    def create_broadcast(self, path: str) -> BroadcastProducer:
-        """Create an unannounced broadcast at ``path``, invisible until announced. Announce it after populating tracks.
+    def route(self, path: str, *, hidden: bool = False, cost: int = 0, identity: StableIdentity | None = None) -> Route:
+        """Create a route at ``path`` owning a broadcast to fill; hold it to keep it announced.
 
-        See :meth:`OriginProducer.create_broadcast`.
+        See :meth:`OriginProducer.route`.
         """
-        return self._require_publisher().create_broadcast(path)
+        return self._connected().publisher.route(path, hidden=hidden, cost=cost, identity=identity)
 
-    def announced(self, prefix: str = "", *, filter: str | None = None, hidden: bool = False) -> AnnounceConsumer:
-        """Async-iterate broadcasts under ``prefix`` matching an optional pattern.
+    def announced(self, prefix: str = "", *, hidden: bool = False) -> AnnounceConsumer:
+        """Async-iterate broadcasts at or beneath ``prefix``.
 
         See :meth:`OriginConsumer.announced`.
         """
-        return self._require_consumer().announced(prefix, filter=filter, hidden=hidden)
+        return self._connected().consumer.announced(prefix, hidden=hidden)
 
-    def announced_broadcast(self, path: str) -> AnnouncedBroadcast:
-        """Await announcement of the broadcast at exactly ``path``.
+    def follow(self, path: str, *, identity: Identity | None = None) -> Following:
+        """Follow the broadcast at exactly ``path`` across its publisher identities.
 
-        See :meth:`OriginConsumer.announced_broadcast`.
+        See :meth:`OriginConsumer.follow`.
         """
-        return self._require_consumer().announced_broadcast(path)
+        return self._connected().consumer.follow(path, identity=identity)
 
-    async def request_broadcast(self, path: str) -> BroadcastConsumer:
-        """Request a broadcast by path, resolving as soon as it can be served."""
-        return await self._require_consumer().request_broadcast(path)
+    async def request(self, path: str, *, identity: Identity | None = None) -> BroadcastConsumer:
+        """Request the broadcast at ``path``, resolving one publisher identity as soon as it can be served.
 
-    def _require_publisher(self) -> OriginProducer:
-        if self._publisher is None:
+        See :meth:`OriginConsumer.request`.
+        """
+        return await self._connected().consumer.request(path, identity=identity)
+
+    def _connected(self) -> _Connected:
+        if not isinstance(self._state, _Connected):
             raise RuntimeError("not connected; use the client as an async context manager")
-        return self._publisher
-
-    def _require_consumer(self) -> OriginConsumer:
-        if self._consumer is None:
-            raise RuntimeError("not connected; use the client as an async context manager")
-        return self._consumer
+        return self._state
 
     @property
     def session(self) -> Session | None:
-        """The established session, or `None` before connecting / after exit."""
-        return self._session
+        """The established session, or `None` before entering / after exit."""
+        return self._state.session if isinstance(self._state, _Connected) else None
 
 
 def connect(
     url: str,
     *,
-    tls_verify: bool = True,
-    tls_roots: list[str] | None = None,
-    tls_system_roots: bool | None = None,
-    tls_fingerprints: list[str] | None = None,
-    tls_cert: str | None = None,
-    tls_key: str | None = None,
     bind: str | None = None,
-    max_streams: int | None = None,
-    websocket_enabled: bool | None = None,
-    websocket_delay: timedelta | None = None,
-    reconnect: bool = True,
+    versions: Sequence[str] = (),
+    tokens: Sequence[str] = (),
+    timeout: timedelta | None = None,
+    timeout_unlimited: bool = False,
+    race: timedelta | None = None,
+    resolution_delay: timedelta | None = None,
+    tls: ClientTls | None = None,
+    quic: QuicConfig | None = None,
+    websocket: WebSocketConfig | None = None,
+    once: bool = False,
     backoff: Backoff | None = None,
+    implementation: str | None = None,
     publish: OriginProducer | None = None,
-    subscribe: OriginProducer | None = None,
+    consume: OriginProducer | None = None,
 ) -> Client:
     """Shorthand for constructing a :class:`Client`.
 
@@ -210,18 +243,19 @@ def connect(
     """
     return Client(
         url,
-        tls_verify=tls_verify,
-        tls_roots=tls_roots,
-        tls_system_roots=tls_system_roots,
-        tls_fingerprints=tls_fingerprints,
-        tls_cert=tls_cert,
-        tls_key=tls_key,
         bind=bind,
-        max_streams=max_streams,
-        websocket_enabled=websocket_enabled,
-        websocket_delay=websocket_delay,
-        reconnect=reconnect,
+        versions=versions,
+        tokens=tokens,
+        timeout=timeout,
+        timeout_unlimited=timeout_unlimited,
+        race=race,
+        resolution_delay=resolution_delay,
+        tls=tls,
+        quic=quic,
+        websocket=websocket,
+        once=once,
         backoff=backoff,
+        implementation=implementation,
         publish=publish,
-        subscribe=subscribe,
+        consume=consume,
     )

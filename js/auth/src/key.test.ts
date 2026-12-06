@@ -1,16 +1,18 @@
 import { expect, test } from "bun:test";
-import * as base64 from "@hexagon/base64";
-import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { Wall, wall } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
+import { base64url, CompactSign, exportJWK, generateKeyPair, SignJWT } from "jose";
 import type { Algorithm } from "./algorithm.ts";
-import { authorize, type Claims } from "./claims.ts";
+import { Claims } from "./claims.ts";
 import { INSECURE_TEST_RS256_OTHER, INSECURE_TEST_RSA_KEYS } from "./insecure-test-keys.ts";
 import { Key, KeyIdSchema } from "./key.ts";
+import { KeySet } from "./set.ts";
 
 // Helper function to encode JSON to base64url
 function encodeJwk(obj: unknown): string {
 	const jsonString = JSON.stringify(obj);
 	const data = new TextEncoder().encode(jsonString);
-	return base64.fromArrayBuffer(data.buffer as ArrayBuffer, true); // true for urlSafe
+	return base64url.encode(data);
 }
 
 const testKey = {
@@ -21,12 +23,12 @@ const testKey = {
 	kid: "test-key-1",
 } as const;
 
-const testClaims: Claims = {
+const testClaims = {
 	root: "test-path",
-	publish: ["test-pub/**"],
-	subscribe: ["test-sub/**"],
-	exp: Math.floor((Date.now() + 60 * 1000) / 1000), // 1 minute from now in seconds
-	iat: Math.floor(Date.now() / 1000), // now in seconds
+	publish: ["test-pub"],
+	subscribe: ["test-sub"],
+	expires: Math.floor(wall().asUnixMillis() / 1000 + 60), // 1 minute from now in seconds
+	issued: Math.floor(wall().asUnixMillis() / 1000), // now in seconds
 };
 
 type AsymmetricAlgorithm = Exclude<Algorithm, "HS256" | "HS384" | "HS512">;
@@ -54,6 +56,59 @@ async function generateAsymmetricKeyPair(
 	};
 }
 
+test("verify refuses unsafe signed payloads without dropping their restrictions", async () => {
+	const clock = new Manual();
+	clock.stepWall(Wall.unixMillis(1_000_000));
+	const installed = clock.install();
+	try {
+		const key = Key.parse(encodeJwk(testKey));
+		const secret = new TextEncoder().encode("test-secret-that-is-long-enough-for-hmac-sha256");
+		const signed = (payload: Record<string, unknown>, header = { alg: "HS256", kid: testKey.kid as string }) =>
+			new SignJWT(payload).setProtectedHeader(header).sign(secret);
+		for (const payload of [
+			{ custom: "refused", exp: 1 },
+			{},
+			{ publish: [] },
+			{ publish: [""], exp: 1000 },
+			{ publish: [""], nbf: 1001 },
+			{ publish: [""], subscribe: { path: "alice", rate: 8000 } },
+			{ publish: { path: ["alice"], rate: 0 }, subscribe: [""] },
+			{ publish: { path: ["alice"] }, subscribe: [""] },
+		]) {
+			await expect(Key.verify(key, await signed(payload))).rejects.toThrow();
+		}
+		await expect(Key.verify(key, await signed({ publish: [""], exp: 1001, nbf: 1000 }))).resolves.toMatchObject({
+			publish: [""],
+		});
+		// A payload serde_json refuses: invalid UTF-8, a repeated claim, or a lone surrogate.
+		const raw = (payload: Uint8Array) =>
+			new CompactSign(payload).setProtectedHeader({ alg: "HS256", kid: testKey.kid as string }).sign(secret);
+		const text = (payload: string) => raw(new TextEncoder().encode(payload));
+		await expect(Key.verify(key, await text('{"publish":[""]}'))).resolves.toMatchObject({ publish: [""] });
+		for (const token of [
+			await raw(
+				new Uint8Array([
+					...new TextEncoder().encode('{"publish":["'),
+					0xff,
+					...new TextEncoder().encode('"]}'),
+				]),
+			),
+			await text('{"publish":[""],"publish":["alice"]}'),
+			await text('{"publish":["\\ud800"]}'),
+		]) {
+			await expect(Key.verify(key, token)).rejects.toThrow(/Failed to parse token claims/);
+		}
+		await expect(Key.verify(key, await signed({ publish: [""] }, { alg: "HS256", kid: "other" }))).rejects.toThrow(
+			/kid/,
+		);
+		await expect(
+			Key.verify(key, await signed({ publish: [""] }, { alg: "HS384", kid: testKey.kid })),
+		).rejects.toThrow();
+	} finally {
+		installed.close();
+	}
+});
+
 test("parse - valid JWK", () => {
 	const jwk = encodeJwk(testKey);
 	const key = Key.parse(jwk);
@@ -76,7 +131,7 @@ test("parse - invalid base64url", () => {
 test("parse - invalid JSON after base64url decode", () => {
 	// Base64url encode invalid JSON
 	const data = new TextEncoder().encode("invalid json");
-	const invalidJwk = base64.fromArrayBuffer(data.buffer as ArrayBuffer, true); // true for urlSafe
+	const invalidJwk = base64url.encode(data);
 
 	expect(() => {
 		Key.parse(invalidJwk);
@@ -105,6 +160,44 @@ test("parse - secret too short", () => {
 	expect(() => {
 		Key.parse(jwk);
 	}).toThrow();
+});
+
+test("parse - a field with non-base64 characters is refused, whatever its length", () => {
+	// Long enough to pass the 32-byte check if the bad characters were silently zeroed.
+	const invalidKey = { ...testKey, k: `${testKey.k.slice(0, -2)}!!` };
+
+	expect(() => Key.parse(encodeJwk(invalidKey))).toThrow();
+});
+
+test("parse - refuses a JWK in standard padded base64, as moq-auth does", () => {
+	// The note survives as "+" and "/" in standard base64, and the kid length forces padding.
+	const json = JSON.stringify({ ...testKey, kid: "key-1", note: "~~~???" });
+	const encoded = Buffer.from(json).toString("base64");
+	expect(encoded).toMatch(/\+/);
+	expect(encoded).toMatch(/\//);
+	expect(encoded).toMatch(/=$/);
+
+	expect(() => Key.parse(encoded)).toThrow(/invalid base64url/);
+	expect(() => Key.parse(encoded.replace(/=+$/, ""))).toThrow(/invalid base64url/);
+	expect(Key.parse(Buffer.from(json).toString("base64url")).kid).toBe("key-1");
+});
+
+test("generate - an HMAC secret is unpadded base64url that round-trips", async () => {
+	for (const [alg, bytes] of [
+		["HS256", 32],
+		["HS384", 48],
+		["HS512", 64],
+	] as const) {
+		const key = await Key.generate(alg, "generated");
+		const k = (key as { k: string }).k;
+		expect(k).toMatch(/^[A-Za-z0-9_-]+$/);
+		expect(base64url.decode(k).byteLength).toBe(bytes);
+
+		const parsed = Key.parse(encodeJwk(key));
+		expect(parsed).toEqual(key);
+		const claims = await Key.verify(parsed, await Key.sign(key, testClaims));
+		expect(claims.root).toBe(testClaims.root);
+	}
 });
 
 test("parse - missing required fields", () => {
@@ -208,9 +301,9 @@ test("verify - invalid token format", async () => {
 });
 
 test("verify - expired token", async () => {
-	const expiredClaims: Claims = {
+	const expiredClaims = {
 		...testClaims,
-		exp: Math.floor((Date.now() - 60 * 1000) / 1000), // 1 minute ago in seconds
+		expires: Math.floor(wall().asUnixMillis() / 1000 - 60), // 1 minute ago in seconds
 	};
 
 	const key = Key.parse(encodeJwk(testKey));
@@ -224,9 +317,9 @@ test("verify - expired token", async () => {
 });
 
 test("verify - token without exp field", async () => {
-	const claimsWithoutExp: Claims = {
+	const claimsWithoutExp = {
 		root: "test-path",
-		publish: ["test-pub/**"],
+		publish: ["test-pub"],
 	};
 
 	const key = Key.parse(encodeJwk(testKey));
@@ -234,8 +327,8 @@ test("verify - token without exp field", async () => {
 	const claims = await Key.verify(key, token);
 
 	expect(claims.root).toBe("test-path");
-	expect(claims.publish).toEqual(["test-pub/**"]);
-	expect(claims.exp).toBe(undefined);
+	expect(claims.publish).toEqual(["test-pub"]);
+	expect(claims.expires).toBe(undefined);
 });
 
 test("claims validation - must have pub or sub", async () => {
@@ -255,12 +348,13 @@ test("claims validation - must have pub or sub", async () => {
 
 test("round-trip - sign and verify", async () => {
 	const key = Key.parse(encodeJwk(testKey));
-	const originalClaims: Claims = {
+	const originalClaims = {
 		root: "test-path",
-		publish: ["test-pub/**"],
-		subscribe: ["test-sub/**"],
-		exp: Math.floor((Date.now() + 60 * 1000) / 1000),
-		iat: Math.floor(Date.now() / 1000),
+		publish: ["test-pub"],
+		subscribe: ["test-sub"],
+		expires: Math.floor(wall().asUnixMillis() / 1000 + 60),
+		issued: Math.floor(wall().asUnixMillis() / 1000),
+		id: "round-trip",
 	};
 
 	const token = await Key.sign(key, originalClaims);
@@ -269,8 +363,9 @@ test("round-trip - sign and verify", async () => {
 	expect(verifiedClaims.root).toBe(originalClaims.root);
 	expect(verifiedClaims.publish).toEqual(originalClaims.publish);
 	expect(verifiedClaims.subscribe).toEqual(originalClaims.subscribe);
-	expect(verifiedClaims.exp).toBe(originalClaims.exp);
-	expect(verifiedClaims.iat).toBe(originalClaims.iat);
+	expect(verifiedClaims.expires).toBe(originalClaims.expires);
+	expect(verifiedClaims.issued).toBe(originalClaims.issued);
+	expect(verifiedClaims.id).toBe(originalClaims.id);
 });
 
 test("verify - ignores the path, which authorize() checks instead", async () => {
@@ -282,7 +377,7 @@ test("verify - ignores the path, which authorize() checks instead", async () => 
 	expect(claims.root).toBe(testClaims.root);
 
 	// ...and is rejected only once authorized against that path.
-	expect(() => authorize(claims, "different-path")).toThrow();
+	expect(() => Claims.authorize(claims, "different-path")).toThrow();
 });
 
 test("sign - invalid claims without pub or sub", async () => {
@@ -300,9 +395,9 @@ test("sign - invalid claims without pub or sub", async () => {
 
 test("sign - claims validation path not prefix absolute sub", async () => {
 	const key = Key.parse(encodeJwk(testKey));
-	const validClaims: Claims = {
+	const validClaims = {
 		root: "test-path",
-		subscribe: ["absolute-sub/**"],
+		subscribe: ["absolute-sub"],
 	};
 
 	const token = await Key.sign(key, validClaims);
@@ -312,10 +407,10 @@ test("sign - claims validation path not prefix absolute sub", async () => {
 
 test("sign - claims validation path is prefix with relative paths", async () => {
 	const key = Key.parse(encodeJwk(testKey));
-	const validClaims: Claims = {
+	const validClaims = {
 		root: "test-path",
-		publish: ["relative-pub/**"],
-		subscribe: ["relative-sub/**"],
+		publish: ["relative-pub"],
+		subscribe: ["relative-sub"],
 	};
 
 	const token = await Key.sign(key, validClaims);
@@ -325,9 +420,9 @@ test("sign - claims validation path is prefix with relative paths", async () => 
 
 test("sign - claims validation empty root", async () => {
 	const key = Key.parse(encodeJwk(testKey));
-	const validClaims: Claims = {
+	const validClaims = {
 		root: "",
-		publish: ["test-pub/**"],
+		publish: ["test-pub"],
 	};
 
 	const token = await Key.sign(key, validClaims);
@@ -379,6 +474,19 @@ test("verify - private to public key", async () => {
 	expect(key.key_ops.indexOf("verify") >= 0).toBeTruthy();
 	expect(publicKey.key_ops.indexOf("sign") === -1).toBeTruthy();
 	expect(publicKey.key_ops.indexOf("verify") >= 0).toBeTruthy();
+});
+
+test("RSA imports refuse partial private parameters and other primes", () => {
+	const original = Key.parse(INSECURE_TEST_RSA_KEYS.RS256.private);
+	if (original.kty !== "RSA") throw new Error("expected RSA fixture");
+	for (const field of ["d", "p", "q", "dp", "dq", "qi"] as const) {
+		const partial = { ...original };
+		delete partial[field];
+		expect(() => Key.parse(encodeJwk(partial))).toThrow();
+	}
+	for (const oth of [[], [{ r: "AQ", d: "AQ", t: "AQ" }], null]) {
+		expect(() => Key.parse(encodeJwk({ ...original, oth }))).toThrow();
+	}
 });
 
 test("RSA algorithms - sign and verify", async () => {
@@ -491,17 +599,20 @@ test("EdDSA algorithm - static sign and verify", async () => {
 	expect(verifiedClaims.root).toBe(testClaims.root);
 });
 
-test("EdDSA algorithm - verify with private key fails", async () => {
-	// Key generated via `moq auth generate`
-	const privateKey =
+test("a private key verifies as its public half, as moq-auth's does", async () => {
+	// EdDSA key generated via `moq auth generate`
+	const eddsa =
 		"eyJhbGciOiJFZERTQSIsImtleV9vcHMiOlsidmVyaWZ5Iiwic2lnbiJdLCJrdHkiOiJPS1AiLCJjcnYiOiJFZDI1NTE5IiwieCI6Imd4cXVxMDlJUE4xVHl1TG1nTnNqZmo2NWtoa05OWndKVmp1MEEtUmQ0dkEiLCJkIjoiU1NFSHBIeTFUNHJaemhua3dpVVFlUGV1TUh2MWpLUGlxRzRsbFhyQV91cyJ9";
-	const key = Key.parse(privateKey);
-	const token = await Key.sign(key, testClaims);
-	await expect(
-		(async () => {
-			await Key.verify(key, token);
-		})(),
-	).rejects.toThrow();
+	const keys = [
+		Key.parse(eddsa),
+		Key.parse(INSECURE_TEST_RSA_KEYS.RS256.private),
+		Key.parse(INSECURE_TEST_RSA_KEYS.PS256.private),
+		await Key.generate("ES256"),
+	];
+	for (const key of keys) {
+		const token = await Key.sign(key, testClaims);
+		expect((await Key.verify(key, token)).root).toBe(testClaims.root);
+	}
 });
 
 test("asymmetric cross-algorithm verification fails", async () => {
@@ -596,7 +707,7 @@ test("sign - includes kid in header when present", async () => {
 
 	// Decode the header to verify kid is present
 	const [headerB64] = token.split(".");
-	const headerBuffer = base64.toArrayBuffer(headerB64, true); // true for urlSafe
+	const headerBuffer = base64url.decode(headerB64);
 	const header = JSON.parse(new TextDecoder().decode(headerBuffer));
 
 	expect(header.kid).toBe("test-key-1");
@@ -616,7 +727,7 @@ test("sign - no kid in header when not present", async () => {
 
 	// Decode the header to verify kid is not present
 	const [headerB64] = token.split(".");
-	const headerBuffer = base64.toArrayBuffer(headerB64, true); // true for urlSafe
+	const headerBuffer = base64url.decode(headerB64);
 	const header = JSON.parse(new TextDecoder().decode(headerBuffer));
 
 	expect(header.kid).toBe(undefined);
@@ -624,22 +735,32 @@ test("sign - no kid in header when not present", async () => {
 	expect(header.typ).toBe("JWT");
 });
 
-test("sign - writes iat only when the claims carry one", async () => {
+test("sign - writes iat and jti only when the claims carry them", async () => {
 	const key = Key.parse(encodeJwk(testKey));
 
 	const decodePayload = (token: string) => {
 		const [, payloadB64] = token.split(".");
-		const payloadBuffer = base64.toArrayBuffer(payloadB64, true); // true for urlSafe
+		const payloadBuffer = base64url.decode(payloadB64);
 		return JSON.parse(new TextDecoder().decode(payloadBuffer));
 	};
 
 	// Unset stays off the wire, matching the Rust crate rather than stamping now().
-	const withoutIat = await Key.sign(key, { root: "test-path", publish: ["test-pub/**"] });
-	expect(decodePayload(withoutIat).iat).toBeUndefined();
+	const withoutIat = await Key.sign(key, { root: "test-path", publish: ["test-pub"] });
+	expect(decodePayload(withoutIat)).toEqual({ root: "test-path", publish: ["test-pub/**"] });
 
-	// A caller-supplied iat is preserved exactly.
-	const withIat = await Key.sign(key, { root: "test-path", publish: ["test-pub/**"], iat: 1700000000 });
-	expect(decodePayload(withIat).iat).toBe(1700000000);
+	// A caller-supplied time and ID are written under their registered names.
+	const withIat = await Key.sign(key, { root: "test-path", publish: ["test-pub"], issued: 1700000000, id: "t-1" });
+	expect(decodePayload(withIat)).toEqual({
+		root: "test-path",
+		publish: ["test-pub/**"],
+		iat: 1700000000,
+		jti: "t-1",
+	});
+
+	// The wire names, and the legacy grants, are not claims to sign.
+	for (const field of [{ iat: 1700000000 }, { put: ["test-pub"] }, { jti: "t-1" }]) {
+		await expect(Key.sign(key, { root: "test-path", publish: ["test-pub"], ...field } as Claims)).rejects.toThrow();
+	}
 });
 
 test("verify - malformed token parts", async () => {
@@ -669,10 +790,10 @@ test("verify - invalid payload structure", async () => {
 
 	// Create a token with invalid payload structure
 	const headerData = new TextEncoder().encode(JSON.stringify({ alg: "HS256", typ: "JWT" }));
-	const header = base64.fromArrayBuffer(headerData.buffer as ArrayBuffer, true); // true for urlSafe
+	const header = base64url.encode(headerData);
 
 	const payloadData = new TextEncoder().encode(JSON.stringify({ invalid: "payload" }));
-	const payload = base64.fromArrayBuffer(payloadData.buffer as ArrayBuffer, true); // true for urlSafe
+	const payload = base64url.encode(payloadData);
 	const signature = "invalid";
 	const invalidToken = `${header}.${payload}.${signature}`;
 
@@ -687,7 +808,7 @@ test("verify - claims validation during verification", async () => {
 	const key = Key.parse(encodeJwk(testKey));
 
 	// We need to create a token with valid claims since Key.sign() would reject invalid ones
-	const token = await Key.sign(key, { root: "test-path", publish: ["absolute-pub/**"] });
+	const token = await Key.sign(key, { root: "test-path", publish: ["absolute-pub"] });
 
 	// Test that valid tokens pass verification
 	const verifiedClaims = await Key.verify(key, token);
@@ -708,34 +829,68 @@ test("verify - a legacy put/get prefix token reads as subtrees", async () => {
 		.setProtectedHeader({ alg: "HS256", kid: testKey.kid })
 		.sign(secret);
 	const claims = await Key.verify(key, legacy);
-	expect(claims.publish).toEqual(["alice/**"]);
-	expect(claims.subscribe).toEqual(["**"]);
+	expect(claims.publish).toEqual(["alice"]);
+	expect(claims.subscribe).toEqual([""]);
 });
 
-test("sign - subtree grants are written as legacy put/get", async () => {
+// TEMPORARY MIGRATION (see `readPrefix` in wire.ts): a release before 0.22 reads a bare member
+// as one exact path, so each prefix is written as its subtree pattern.
+test("sign - prefix grants are written as the subtree patterns every release reads", async () => {
 	const key = Key.parse(encodeJwk(testKey));
-	const token = await Key.sign(key, { root: "test-path", publish: ["alice/**"], subscribe: ["**"] });
+	const token = await Key.sign(key, { root: "test-path", publish: ["alice"], subscribe: [""] });
 	const payload = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString());
-	expect(payload).toEqual({ root: "test-path", put: ["alice"], get: [""] });
+	expect(payload).toEqual({ root: "test-path", publish: ["alice/**"], subscribe: ["**"] });
+	const claims = await Key.verify(key, token);
+	expect([claims.publish, claims.subscribe]).toEqual([["alice"], [""]]);
 });
 
-test("sign - legacy-shaped input cannot slip past a key scope", async () => {
+test("a wildcard is refused at signing and at verification", async () => {
+	const key = Key.parse(encodeJwk(testKey));
+	await expect(Key.sign(key, { root: "test-path", publish: ["alice/**"] })).rejects.toThrow(
+		/write \\"alice\\" for its subtree/,
+	);
+	await expect(Key.sign(key, { root: "test-path", subscribe: ["**"] })).rejects.toThrow(
+		/write the empty prefix \\"\\" for everything/,
+	);
+	await expect(Key.sign(key, { root: "test-path", publish: { path: ["cam-*.hang"], rate: 8000 } })).rejects.toThrow();
+
+	// A token minted with patterns verifies when each is a subtree, and is refused otherwise,
+	// rather than read differently.
+	const secret = await crypto.subtle.importKey(
+		"raw",
+		Buffer.from(testKey.k, "base64url"),
+		{ name: "HMAC", hash: "SHA-256" },
+		false,
+		["sign"],
+	);
+	const mint = (publish: string[]) =>
+		new SignJWT({ root: "test-path", publish }).setProtectedHeader({ alg: "HS256", kid: testKey.kid }).sign(secret);
+	expect((await Key.verify(key, await mint(["**", "alice/**"]))).publish).toEqual(["", "alice"]);
+	expect((await Key.verify(key, await mint(["alice/**", "bob"]))).publish).toEqual(["alice", "bob"]);
+	for (const publish of [["room/*/cam"], ["*/chat"], ["room/*/**"]]) {
+		await expect(Key.verify(key, await mint(publish))).rejects.toThrow();
+	}
+});
+
+test("sign - refuses the legacy put/get spelling, even within scope", async () => {
 	const scoped: Key = {
 		...Key.parse(encodeJwk(testKey)),
-		scope: { root: "demo", publish: ["inside/**"] },
+		scope: { root: "demo", publish: ["inside"] },
 	};
-	const legacy = { root: "demo", put: ["outside"] } as unknown as Parameters<typeof Key.sign>[1];
-	await expect(Key.sign(scoped, legacy)).rejects.toThrow(/scope/);
+	const inside = { root: "demo", put: ["inside"] } as unknown as Claims;
+	await expect(Key.sign(scoped, inside)).rejects.toThrow('"put"');
+	const outside = { root: "demo", put: ["outside"] } as unknown as Claims;
+	await expect(Key.sign(scoped, outside)).rejects.toThrow('"put"');
 });
 
 test("key scope is enforced when signing and verifying", async () => {
 	const unrestricted = Key.parse(encodeJwk(testKey));
 	const scoped: Key = {
 		...unrestricted,
-		scope: { root: "project", publish: ["live/**"] },
+		scope: { root: "project", publish: ["live"] },
 	};
-	const allowed: Claims = { root: "project", publish: ["live/room/**"] };
-	const denied: Claims = { root: "project", publish: ["other/**"] };
+	const allowed = { root: "project", publish: ["live/room"] };
+	const denied = { root: "project", publish: ["other"] };
 
 	await expect(Key.sign(scoped, allowed)).resolves.toBeString();
 	await expect(Key.sign(scoped, denied)).rejects.toThrow("exceed the key scope");
@@ -746,41 +901,63 @@ test("key scope is enforced when signing and verifying", async () => {
 	await expect(Key.verify(scoped, forged)).rejects.toThrow("exceed the key scope");
 });
 
-test("key scope treats absolute and rooted grants alike", async () => {
-	const scoped: Key = { ...Key.parse(encodeJwk(testKey)), scope: { root: "project", publish: ["live/**"] } };
+test("caps survive signing, and a key scope bounds only their paths", async () => {
+	const key: Key = { ...Key.parse(encodeJwk(testKey)), scope: { root: "room", publish: [""], subscribe: [""] } };
+	const capped = {
+		root: "room",
+		publish: { path: ["alice"], rate: 8000 },
+		subscribe: { path: ["bob"], rate: 16000 },
+	};
+	const claims = await Key.verify(key, await Key.sign(key, capped));
+	expect(claims).toMatchObject(capped);
 
-	await expect(Key.sign(scoped, { root: "", publish: ["project/live/room/**"] })).resolves.toBeString();
-	await expect(Key.sign(scoped, { root: "/project/live/", publish: ["room/**"] })).resolves.toBeString();
+	// The decoded claims sign again with their caps.
+	const resigned = await Key.verify(key, await Key.sign(key, claims));
+	expect(resigned).toMatchObject(capped);
+	await expect(Key.sign(key, { ...claims, publish: { path: ["alice"], rate: 0 } })).rejects.toThrow(
+		/rate must be a positive integer/,
+	);
+	// A flat cap beside the role is not a spelling; it is refused, never dropped.
+	const flat = { root: "room", publish: ["alice"], publish_rate: 8000 } as unknown as Claims;
+	await expect(Key.sign(key, flat)).rejects.toThrow();
+});
+
+test("key scope treats absolute and rooted grants alike", async () => {
+	const scoped: Key = { ...Key.parse(encodeJwk(testKey)), scope: { root: "project", publish: ["live"] } };
+
+	await expect(Key.sign(scoped, { root: "", publish: ["project/live/room"] })).resolves.toBeString();
+	await expect(Key.sign(scoped, { root: "project/live", publish: ["room"] })).resolves.toBeString();
 	// Segment-aware: "live" must not cover "lively".
-	await expect(Key.sign(scoped, { root: "project", publish: ["lively/**"] })).rejects.toThrow("exceed the key scope");
+	await expect(Key.sign(scoped, { root: "project", publish: ["lively"] })).rejects.toThrow("exceed the key scope");
 	// A root above the scope does not widen it.
-	await expect(Key.sign(scoped, { root: "", publish: ["**"] })).rejects.toThrow("exceed the key scope");
+	await expect(Key.sign(scoped, { root: "", publish: [""] })).rejects.toThrow("exceed the key scope");
 	// Roles are independent: a publish-only scope grants no subscribe.
-	await expect(Key.sign(scoped, { root: "project", subscribe: ["live/**"] })).rejects.toThrow("exceed the key scope");
+	await expect(Key.sign(scoped, { root: "project", subscribe: ["live"] })).rejects.toThrow("exceed the key scope");
 });
 
 /** Sign an arbitrary payload with `testKey`, bypassing the claims schema, as another issuer might. */
 async function signRaw(payload: Record<string, unknown>): Promise<string> {
 	const secret = new TextEncoder().encode("test-secret-that-is-long-enough-for-hmac-sha256");
-	return new SignJWT(payload).setProtectedHeader({ alg: "HS256", typ: "JWT" }).sign(secret);
+	return new SignJWT(payload).setProtectedHeader({ alg: "HS256", typ: "JWT", kid: testKey.kid }).sign(secret);
 }
 
 // An issuer's bookkeeping is read and dropped; anything else is refused by name, since it
 // might narrow the grant, and a misspelled `root` would widen it to everything.
 test("verify - only registered claims", async () => {
 	const key = Key.parse(encodeJwk(testKey));
-	const now = Math.floor(Date.now() / 1000);
+	const now = Math.floor(wall().asUnixMillis() / 1000);
 
-	const token = await signRaw({ root: "room", publish: ["**"], iss: "api", sub: "alice", jti: "1", iat: now });
+	const token = await signRaw({ root: "room", publish: [""], iss: "api", sub: "alice", jti: "1", iat: now });
 	const claims = await Key.verify(key, token);
 	expect(claims.root).toBe("room");
+	expect(claims.id).toBe("1");
 	expect(claims).not.toHaveProperty("iss");
 
 	for (const [claim, payload] of [
-		["rooot", { rooot: "room/123", publish: ["**"] }],
-		["user_id", { root: "room", publish: ["**"], user_id: 7 }],
+		["rooot", { rooot: "room/123", publish: [""] }],
+		["user_id", { root: "room", publish: [""], user_id: 7 }],
 		["cluster", { root: "room", put: [""], cluster: true }],
-		["aud", { root: "room", publish: ["**"], aud: "relay" }],
+		["aud", { root: "room", publish: [""], aud: "relay" }],
 	] as const) {
 		await expect(Key.verify(key, await signRaw(payload))).rejects.toThrow(claim);
 	}
@@ -788,9 +965,9 @@ test("verify - only registered claims", async () => {
 
 test("verify - enforces not before", async () => {
 	const key = Key.parse(encodeJwk(testKey));
-	const now = Math.floor(Date.now() / 1000);
-	expect((await Key.verify(key, await signRaw({ publish: ["**"], nbf: now - 60 }))).nbf).toBe(now - 60);
-	await expect(Key.verify(key, await signRaw({ publish: ["**"], nbf: now + 3600 }))).rejects.toThrow();
+	const now = Math.floor(wall().asUnixMillis() / 1000);
+	expect((await Key.verify(key, await signRaw({ publish: [""], nbf: now - 60 }))).notBefore).toBe(now - 60);
+	await expect(Key.verify(key, await signRaw({ publish: [""], nbf: now + 3600 }))).rejects.toThrow();
 });
 
 test("key IDs share Rust's grammar and 128-character limit", async () => {
@@ -803,4 +980,63 @@ test("key IDs share Rust's grammar and 128-character limit", async () => {
 		expect(() => Key.parse(JSON.stringify({ ...testKey, kid }))).toThrow();
 	}
 	await expect(Key.generate("HS256", "a".repeat(129))).rejects.toThrow();
+});
+
+test("sign refuses a root no path can spell", async () => {
+	const key = Key.parse(encodeJwk(testKey));
+	for (const root of ["/room", "room/", "a//b", "a\\b", "a\\", "a".repeat(4097), "a\uD800"]) {
+		await expect(Key.sign(key, { root, publish: [""] })).rejects.toThrow("invalid root");
+	}
+	for (const root of ["", "room", "a\\\\b", "a\\/b"]) {
+		await expect(Key.sign(key, { root, publish: [""] })).resolves.toBeString();
+	}
+});
+
+test("public - refuses a key that cannot verify", async () => {
+	const key = await Key.generate("ES256");
+	key.key_ops = ["sign"];
+	expect(() => Key.public(key)).toThrow(/verify/);
+});
+
+test("public - shares no scope with the signer, and parses back", async () => {
+	const key = await Key.generate("EdDSA");
+	key.scope = { root: "", publish: ["a"] };
+	const publicKey = Key.public(key);
+	// TEMPORARY MIGRATION (see `writtenScope` in wire.ts): spelled as a parsed scope is.
+	expect(publicKey.scope).toEqual({ root: "", publish: ["a/**"] });
+	expect(key.scope).toEqual({ root: "", publish: ["a"] });
+	expect(publicKey.scope).not.toBe(key.scope);
+	const parsed = Key.parse(JSON.stringify(publicKey));
+	expect([parsed.key_ops, parsed.scope]).toEqual([["verify"], publicKey.scope]);
+});
+
+// TEMPORARY MIGRATION (see `writtenScope` in wire.ts): a release before 0.22 reads a scope member
+// as a pattern, the bare `video` as that one path, and refuses a token whose grant exceeds it. So
+// the scope a key publishes spells each prefix as the subtree its tokens spell. The wire-compat
+// lane (`test/interop/compat.sh`) checks the same key against released verifiers.
+test("public - a scoped key publishes the scope its tokens are spelled in", async () => {
+	const generated = await Key.generate("ES256");
+	const typed = { ...generated, scope: { root: "demo", publish: ["video"], subscribe: [""] } };
+	const parsed = Key.parse(JSON.stringify(typed));
+	const written = { root: "demo", publish: ["video/**"], subscribe: ["**"] };
+	expect(parsed.scope).toEqual(written);
+	for (const key of [typed, parsed]) {
+		const published = JSON.parse(JSON.stringify(KeySet.public({ keys: [key] }))).keys[0];
+		expect(published.scope).toEqual(written);
+		expect(Key.public(key).scope).toEqual(written);
+
+		const token = await Key.sign(key, { root: "demo", publish: ["video"], subscribe: [""] });
+		const payload = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString());
+		expect(payload).toEqual({ root: "demo", publish: ["video/**"], subscribe: ["**"] });
+		const claims = await Key.verify(Key.parse(JSON.stringify(published)), token);
+		expect([claims.publish, claims.subscribe]).toEqual([["video"], [""]]);
+		await expect(Key.sign(key, { root: "demo", publish: ["audio"] })).rejects.toThrow(/exceed the key scope/);
+	}
+});
+
+test("parse - refuses an algorithm another key type owns", async () => {
+	const key = await Key.generate("HS256");
+	expect(() => Key.parse(JSON.stringify({ ...key, alg: "ES256" }))).toThrow(/incompatible with oct/);
+	const ec = await Key.generate("ES256");
+	expect(() => Key.parse(JSON.stringify({ ...ec, alg: "ES384" }))).toThrow(/requires curve/);
 });

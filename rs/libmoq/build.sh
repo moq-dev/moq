@@ -16,17 +16,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 WORKSPACE_DIR="$(cd "$RS_DIR/.." && pwd)"
 
-# Shrink the release staticlib. libmoq.a carries the same heavy dep tree as
-# moq-ffi, so an unstripped build is ~75 MB+. libmoq ships as a release
-# tarball (not a git mirror, so no hard 100 MB limit like moq-go), but thin
-# LTO with a single codegen unit dead-strips the unused monomorphizations Rust
-# bakes into a staticlib, halving the artifact with no source or ABI changes.
-# This covers the Windows cargo path below; the nix/crane path (Linux/macOS)
-# sets the same vars in nix/overlay.nix. Scoped here so a plain
-# `cargo build --release` stays fast; a caller can still override.
-export CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:-thin}"
-export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-1}"
-
 TARGET=""
 VERSION=""
 OUTPUT_DIR="dist"
@@ -77,19 +66,20 @@ if [[ "$TARGET" == *"-windows-"* ]]; then
     echo "Building libmoq for $TARGET via cargo (Windows path)..."
     BUILD_LOG="$(mktemp)"
     trap 'rm -f "$BUILD_LOG"' EXIT
-    cargo build --locked --release --package libmoq --target "$TARGET" --manifest-path "$WORKSPACE_DIR/Cargo.toml" \
-        --message-format=json-render-diagnostics >"$BUILD_LOG"
+    # Releases carry the OpenH264 software fallback; nix/overlay.nix selects it
+    # for the other platforms.
+    cargo build --locked --release --package libmoq --features openh264 --target "$TARGET" \
+        --manifest-path "$WORKSPACE_DIR/Cargo.toml" --message-format=json-render-diagnostics >"$BUILD_LOG"
 
     TARGET_DIR="$WORKSPACE_DIR/target/$TARGET/release"
     LIB_FILE="moq.lib"
     cp "$TARGET_DIR/$LIB_FILE" "$PACKAGE_DIR/lib/"
     # build.rs writes the header into its OUT_DIR, which only cargo's JSON names.
-    GEN_DIR=$(jq -r 'select(.reason == "build-script-executed") | select(.package_id | test("libmoq")) | .out_dir' "$BUILD_LOG" | tail -1)
+    GEN_DIR=$(jq -r 'select(.reason == "build-script-executed") | select(.package_id | test("/libmoq#")) | .out_dir' "$BUILD_LOG" | tail -1)
     cp "$GEN_DIR/include/moq.h" "$PACKAGE_DIR/include/"
 
     # Generate CMake config files from templates (no pkg-config on Windows).
     mkdir -p "$PACKAGE_DIR/lib/cmake/moq"
-    MAJOR_VERSION="${VERSION%%.*}"
 
     # The native libraries an external linker must pass alongside moq.lib,
     # quoted the way rs/libmoq/CMakeLists.txt and nix/overlay.nix format them.
@@ -102,7 +92,6 @@ if [[ "$TARGET" == *"-windows-"* ]]; then
         -e "s|@MOQ_NATIVE_LIBS_QUOTED@|${NATIVE_LIBS_QUOTED}|g" \
         "$SCRIPT_DIR/cmake/moq-config.cmake.in" >"$PACKAGE_DIR/lib/cmake/moq/moq-config.cmake"
     sed -e "s|@VERSION@|${VERSION}|g" \
-        -e "s|@MAJOR_VERSION@|${MAJOR_VERSION}|g" \
         "$SCRIPT_DIR/cmake/moq-config-version.cmake.in" >"$PACKAGE_DIR/lib/cmake/moq/moq-config-version.cmake"
 else
     # Release builds must match the host. A mismatch would silently mislabel
@@ -140,6 +129,12 @@ for cmake_file in moq-config.cmake moq-config-version.cmake; do
         echo "Error: unsubstituted placeholder in $CMAKE_CONFIG (see above)" >&2
         exit 1
     fi
+done
+
+# The workspace's dual license, plus the BSD notice of Opus (kodecs-opus) that
+# libmoq links through moq-audio, which binary redistributions must carry.
+for license in LICENSE-MIT:LICENSE-MIT LICENSE-APACHE:LICENSE-APACHE LICENSE-OPUS:LICENSE-OPUS; do
+    cp "$WORKSPACE_DIR/${license%%:*}" "$PACKAGE_DIR/${license##*:}"
 done
 
 # Create archive

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from moq_ffi import MoqError, MoqProtocolKind
+from moq_ffi import MoqError, moq_error_is_auth, moq_error_is_shutdown, moq_error_retry
 from moq_ffi._uniffi.moq import (
     _uniffi_rust_call,
     _UniffiFfiConverterString,
@@ -10,7 +10,7 @@ from moq_ffi._uniffi.moq import (
     _UniffiLib,
 )
 
-from .types import ProtocolError
+from .types import ProtocolError, Retry
 
 
 def _display(self: MoqError) -> str:
@@ -34,19 +34,29 @@ def is_shutdown(err: BaseException) -> bool:
     Useful for breaking out of an `async for` without treating the expected
     end-of-stream error as a problem.
     """
-    return isinstance(err, (MoqError.Cancelled, MoqError.Closed))
+    return isinstance(err, MoqError) and moq_error_is_shutdown(err)
 
 
 def is_auth(err: BaseException) -> bool:
-    """True for HTTP 401/403 and a protocol Unauthorized session close.
+    """True for HTTP 401/403, an expired or malformed token, a protocol Unauthorized
+    or Expired session close, and a track revocation.
 
     Unlike a transport failure, retrying without new credentials won't help, so
     callers should surface these rather than reconnect.
     """
-    if isinstance(err, (MoqError.Unauthorized, MoqError.Forbidden)):
-        return True
-    protocol = protocol_error(err)
-    return protocol is not None and protocol.kind == MoqProtocolKind.UNAUTHORIZED
+    return isinstance(err, MoqError) and moq_error_is_auth(err)
+
+
+def retry(err: BaseException) -> Retry | None:
+    """What to do after a request failed with ``err``, or None if ``err`` is not a moq error.
+
+    ``Retry.SAME`` asks the same source again, ``Retry.REROUTE`` needs another route, and
+    ``Retry.NEVER`` repeats on every attempt. A session close answers ``SAME`` whatever its
+    code, so check :func:`is_auth` before reconnecting.
+    """
+    if isinstance(err, MoqError):
+        return moq_error_retry(err)
+    return None
 
 
 def protocol_error(err: BaseException) -> ProtocolError | None:

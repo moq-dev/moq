@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `server::Request::with_quic_limits` sets the QUIC limits `ok` applies before answering SETUP. A server QUIC connection holds only `moq_net::transport::SETUP_RECEIVE_WINDOW` until `ok` opens `[quic] receive_window`, so a client cannot bank credit before it is admitted.
+
+- `server::Request::poll_expired` and `expired` resolve once the handshake deadline passes, having closed the session with the timeout code, so a caller races admission against them.
+
 ## [0.19.38](https://github.com/moq-dev/moq/compare/moq-tokio-v0.19.37...moq-tokio-v0.19.38) - 2026-11-23
 
 ### Fixed
@@ -331,31 +337,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - *(tokio)* a 403 on the WebSocket fallback no longer fails a connect whose QUIC arm is still in flight
-
-## [0.19.12](https://github.com/moq-dev/moq/compare/moq-native-v0.19.11...moq-native-v0.19.12) - 2026-08-20
-
-### Added
-
-- *(moq-native)* size the UDP socket buffers, warning when the kernel clamps ([#2940](https://github.com/moq-dev/moq/pull/2940))
-- *(video)* render PipeWire DMA-BUF frames ([#2839](https://github.com/moq-dev/moq/pull/2839))
-
-### Fixed
-
-- *(native)* restore nightly checks ([#2954](https://github.com/moq-dev/moq/pull/2954))
-
-### Other
-
-- *(deps)* bump the cargo group with 7 updates ([#2888](https://github.com/moq-dev/moq/pull/2888))
-
-## [0.19.11](https://github.com/moq-dev/moq/compare/moq-native-v0.19.10...moq-native-v0.19.11) - 2026-08-14
-
-### Added
-
-- *(cli)* run multiple import/export stages over one connection ([#2809](https://github.com/moq-dev/moq/pull/2809))
-
-### Other
-
-- reload custom root CAs without restart ([#2863](https://github.com/moq-dev/moq/pull/2863))
 
 ## [0.19.10](https://github.com/moq-dev/moq/compare/moq-native-v0.19.9...moq-native-v0.19.10) - 2026-08-13
 

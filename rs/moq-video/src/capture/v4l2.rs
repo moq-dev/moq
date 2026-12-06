@@ -1,32 +1,32 @@
 //! Native V4L2 webcam capture (Linux), replacing nokhwa.
 //!
-//! Streams MMAP buffers through the [`moq_v4l`] crate and converts each frame to CPU
+//! Streams MMAP buffers through the [`kodecs_v4l`] crate and converts each frame to CPU
 //! [`I420`] for the encoder. Two source formats cover essentially all UVC
 //! webcams: YUYV (raw 4:2:2, resampled directly) and MJPEG (decoded to RGB with
 //! the pure-Rust [`zune_jpeg`], then converted). This is the CPU path feeding
 //! NVENC / VAAPI / openh264; there's no GPU surface here.
 
-use moq_v4l::buffer::Type as BufType;
-use moq_v4l::capability::Flags;
-use moq_v4l::frameinterval::FrameIntervalEnum;
-use moq_v4l::framesize::FrameSizeEnum;
-use moq_v4l::io::mmap::Stream as MmapStream;
-use moq_v4l::io::traits::CaptureStream;
-use moq_v4l::video::Capture;
-use moq_v4l::video::capture::Parameters;
-use moq_v4l::{Device, Format, FourCC};
+use kodecs_v4l::buffer::Type as BufType;
+use kodecs_v4l::capability::Flags;
+use kodecs_v4l::frameinterval::FrameIntervalEnum;
+use kodecs_v4l::framesize::FrameSizeEnum;
+use kodecs_v4l::io::mmap::Stream as MmapStream;
+use kodecs_v4l::io::traits::CaptureStream;
+use kodecs_v4l::video::Capture;
+use kodecs_v4l::video::capture::Parameters;
+use kodecs_v4l::{Device, Format, FourCC};
 
 use super::channel::FrameChannel;
 use super::mode::{self, Request};
 use super::pump::{self, Geometry};
-use super::{Config, Mode, Rate, Stream};
+use super::{Config, FrameRate, Mode, Stream};
 use crate::frame::{I420, Surface};
 use crate::{Error, Size};
 
 /// List V4L2 capture nodes that [`open`] can negotiate, by the paths [`open_device`] accepts.
 pub(super) fn cameras() -> Result<Vec<super::Camera>, Error> {
-	let mut nodes = moq_v4l::context::enum_devices();
-	nodes.sort_by_key(moq_v4l::context::Node::index);
+	let mut nodes = kodecs_v4l::context::enum_devices();
+	nodes.sort_by_key(kodecs_v4l::context::Node::index);
 
 	let cameras = nodes
 		.into_iter()
@@ -51,8 +51,7 @@ pub(super) fn cameras() -> Result<Vec<super::Camera>, Error> {
 			{
 				return None;
 			}
-			// A device with no YUYV or MJPEG would list an id `open` refuses, and
-			// hide the PipeWire entry for the same path that could still open it.
+			// A device with no YUYV or MJPEG would list an id `open` refuses.
 			match convertible(&device) {
 				Ok(true) => {}
 				Ok(false) => {
@@ -76,14 +75,14 @@ pub(super) fn cameras() -> Result<Vec<super::Camera>, Error> {
 fn convertible(device: &Device) -> Result<bool, Error> {
 	convertible_with(|index| {
 		// All fields are integers or byte arrays; reserved fields must be zero.
-		let mut entry: moq_v4l::sys::v4l2_fmtdesc = unsafe { std::mem::zeroed() };
+		let mut entry: kodecs_v4l::sys::v4l2_fmtdesc = unsafe { std::mem::zeroed() };
 		entry.index = index;
 		entry.type_ = BufType::VideoCapture as u32;
 		// The request matches the initialized argument's type and size.
 		let result = unsafe {
-			moq_v4l::v4l2::ioctl(
+			kodecs_v4l::v4l2::ioctl(
 				device.handle().fd(),
-				moq_v4l::v4l2::vidioc::VIDIOC_ENUM_FMT,
+				kodecs_v4l::v4l2::vidioc::VIDIOC_ENUM_FMT,
 				&mut entry as *mut _ as *mut std::ffi::c_void,
 			)
 		};
@@ -91,7 +90,7 @@ fn convertible(device: &Device) -> Result<bool, Error> {
 	})
 }
 
-// Read one entry at a time, like `frame_sizes`: moq-v4l's `enum_formats` treats
+// Read one entry at a time, like `frame_sizes`: kodecs-v4l's `enum_formats` treats
 // every error as end-of-list.
 fn convertible_with(mut format: impl FnMut(u32) -> Result<Option<FourCC>, Error>) -> Result<bool, Error> {
 	for index in 0..=u32::MAX {
@@ -101,7 +100,7 @@ fn convertible_with(mut format: impl FnMut(u32) -> Result<Option<FourCC>, Error>
 			None => return Ok(false),
 		}
 	}
-	Err(Error::Codec(anyhow::anyhow!("V4L2 format index overflow")))
+	Err(Error::codec(anyhow::anyhow!("V4L2 format index overflow")))
 }
 
 /// List the modes a V4L2 camera reports, for the formats this backend converts.
@@ -187,29 +186,29 @@ pub(super) fn bounds(min: u32, max: u32, step: u32) -> Option<(u32, u32)> {
 	(first <= last).then_some((first, last))
 }
 
-// Read one entry at a time: moq-v4l's collection helpers treat every error after
+// Read one entry at a time: kodecs-v4l's collection helpers treat every error after
 // the first entry as end-of-list, hiding device failures and malformed replies.
 fn frame_sizes(device: &Device, fourcc: FourCC) -> Result<Vec<FrameSizeEnum>, Error> {
 	let mut sizes = Vec::new();
 	for index in 0..=u32::MAX {
 		// All fields are integers or integer unions; reserved fields must be zero.
-		let mut entry: moq_v4l::sys::v4l2_frmsizeenum = unsafe { std::mem::zeroed() };
+		let mut entry: kodecs_v4l::sys::v4l2_frmsizeenum = unsafe { std::mem::zeroed() };
 		entry.index = index;
 		entry.pixel_format = fourcc.into();
 		// The request matches the initialized argument's type and size.
 		let result = unsafe {
-			moq_v4l::v4l2::ioctl(
+			kodecs_v4l::v4l2::ioctl(
 				device.handle().fd(),
-				moq_v4l::v4l2::vidioc::VIDIOC_ENUM_FRAMESIZES,
+				kodecs_v4l::v4l2::vidioc::VIDIOC_ENUM_FRAMESIZES,
 				&mut entry as *mut _ as *mut std::ffi::c_void,
 			)
 		};
 		if enumeration(result)?.is_none() {
 			return Ok(sizes);
 		}
-		sizes.push(FrameSizeEnum::try_from(entry).map_err(|e| Error::Codec(anyhow::anyhow!(e)))?);
+		sizes.push(FrameSizeEnum::try_from(entry).map_err(|e| Error::codec(anyhow::anyhow!(e)))?);
 	}
-	Err(Error::Codec(anyhow::anyhow!("V4L2 frame size index overflow")))
+	Err(Error::codec(anyhow::anyhow!("V4L2 frame size index overflow")))
 }
 
 fn enumeration<T>(result: std::io::Result<T>) -> Result<Option<T>, Error> {
@@ -221,37 +220,37 @@ fn enumeration<T>(result: std::io::Result<T>) -> Result<Option<T>, Error> {
 }
 
 /// Exact discrete rates; continuous and stepwise intervals have no finite list.
-fn framerates(device: &Device, fourcc: FourCC, size: Size) -> Result<Vec<Rate>, Error> {
+fn framerates(device: &Device, fourcc: FourCC, size: Size) -> Result<Vec<FrameRate>, Error> {
 	let mut rates = Vec::new();
 	for index in 0..=u32::MAX {
 		// All fields are integers or integer unions; reserved fields must be zero.
-		let mut entry: moq_v4l::sys::v4l2_frmivalenum = unsafe { std::mem::zeroed() };
+		let mut entry: kodecs_v4l::sys::v4l2_frmivalenum = unsafe { std::mem::zeroed() };
 		entry.index = index;
 		entry.pixel_format = fourcc.into();
 		entry.width = size.width;
 		entry.height = size.height;
 		// The request matches the initialized argument's type and size.
 		let result = unsafe {
-			moq_v4l::v4l2::ioctl(
+			kodecs_v4l::v4l2::ioctl(
 				device.handle().fd(),
-				moq_v4l::v4l2::vidioc::VIDIOC_ENUM_FRAMEINTERVALS,
+				kodecs_v4l::v4l2::vidioc::VIDIOC_ENUM_FRAMEINTERVALS,
 				&mut entry as *mut _ as *mut std::ffi::c_void,
 			)
 		};
 		if enumeration(result)?.is_none() {
 			return Ok(rates);
 		}
-		let interval = FrameIntervalEnum::try_from(entry).map_err(|e| Error::Codec(anyhow::anyhow!(e)))?;
+		let interval = FrameIntervalEnum::try_from(entry).map_err(|e| Error::codec(anyhow::anyhow!(e)))?;
 		if let FrameIntervalEnum::Discrete(interval) = interval {
 			rates.push(rate(interval)?);
 		}
 	}
-	Err(Error::Codec(anyhow::anyhow!("V4L2 frame interval index overflow")))
+	Err(Error::codec(anyhow::anyhow!("V4L2 frame interval index overflow")))
 }
 
-fn rate(interval: moq_v4l::Fraction) -> Result<Rate, Error> {
-	Rate::new(interval.denominator, interval.numerator)
-		.map_err(|error| Error::Codec(anyhow::anyhow!("invalid V4L2 frame interval: {error}")))
+fn rate(interval: kodecs_v4l::Fraction) -> Result<FrameRate, Error> {
+	FrameRate::new(interval.denominator, interval.numerator)
+		.map_err(|error| Error::codec(anyhow::anyhow!("invalid V4L2 frame interval: {error}")))
 }
 
 /// Open a V4L2 camera and stream its frames over a pump thread.
@@ -295,6 +294,11 @@ pub(super) const DEFAULT_HEIGHT: u32 = 720;
 /// Driver buffers to keep in flight; a small ring lets capture overlap encode.
 const BUFFER_COUNT: u32 = 4;
 
+/// How long one read waits for a frame before it hands control back to the
+/// pump, which then checks its stop flag. A camera that opens and never
+/// streams would otherwise block the read, and the pump's join, forever.
+const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// The negotiated source format, chosen once at open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Source {
@@ -329,13 +333,13 @@ impl Source {
 }
 
 pub(crate) struct Camera {
-	stream: MmapStream<'static>,
+	stream: MmapStream,
 	source: Source,
 	width: u32,
 	height: u32,
 	/// Bytes per row of the YUYV buffer (`bytesperline`); unused for MJPEG.
 	stride: u32,
-	framerate: Option<Rate>,
+	framerate: Option<FrameRate>,
 	name: String,
 }
 
@@ -361,8 +365,9 @@ impl Camera {
 
 		// The stream owns a clone of the device's `Arc<Handle>`, so the fd stays
 		// open after `device` drops here; the mmap'd buffers live with the stream.
-		let stream = MmapStream::with_buffers(&device, BufType::VideoCapture, BUFFER_COUNT)
-			.map_err(|e| Error::Codec(anyhow::anyhow!("V4L2 stream init: {e}")))?;
+		let mut stream = MmapStream::with_buffers(&device, BufType::VideoCapture, BUFFER_COUNT)
+			.map_err(|e| Error::codec(anyhow::anyhow!("V4L2 stream init: {e}")))?;
+		stream.set_timeout(READ_TIMEOUT);
 
 		tracing::info!(device = %name, width, height, "opened V4L2 capture");
 		Ok(Self {
@@ -376,11 +381,17 @@ impl Camera {
 		})
 	}
 
-	/// Pull the next frame. Blocks one frame interval; the pump thread calls this
-	/// in a loop and checks its stop flag between calls.
+	/// Pull the next frame. Blocks one frame interval, or at most [`READ_TIMEOUT`];
+	/// the pump thread calls this in a loop and checks its stop flag between calls.
 	fn read(&mut self) -> Result<pump::Read, Error> {
-		let (buf, meta) = CaptureStream::next(&mut self.stream)
-			.map_err(|error| Error::SourceUnavailable(format!("V4L2 camera {}: {error}", self.name)))?;
+		let (buf, meta) = match CaptureStream::next(&mut self.stream) {
+			Ok(next) => next,
+			// No frame yet. The stream stays open, so a slow camera can still start.
+			Err(error) if error.kind() == std::io::ErrorKind::TimedOut => return Ok(pump::Read::Idle),
+			Err(error) => {
+				return Err(Error::SourceUnavailable(format!("V4L2 camera {}: {error}", self.name)));
+			}
+		};
 
 		let i420 = match self.source {
 			Source::Yuyv => I420::from_yuyv(buf, self.stride, crate::Size::new(self.width, self.height))?,
@@ -448,12 +459,12 @@ fn open_error(device: &str, error: std::io::Error) -> Error {
 /// at small sizes and reach HD through MJPEG alone. Asking such a camera for
 /// YUYV at 1080p gets 640x480 back, which is a valid YUYV mode and nowhere near
 /// what the caller asked for.
-fn negotiate(device: &Device, name: &str, want: Request) -> Result<(Format, Source, Option<Rate>), Error> {
+fn negotiate(device: &Device, name: &str, want: Request) -> Result<(Format, Source, Option<FrameRate>), Error> {
 	let framerate = want.framerate;
 	negotiate_with(name, want, |format| {
 		let format = set_format(device, format)?;
 		if let Some(fps) = framerate {
-			let interval = moq_v4l::Fraction::new(fps.denominator(), fps.numerator());
+			let interval = kodecs_v4l::Fraction::new(fps.denominator(), fps.numerator());
 			match Capture::set_params(device, &Parameters::new(interval)) {
 				Ok(_) => {}
 				Err(error) if matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOTTY)) => {}
@@ -475,8 +486,8 @@ fn negotiate(device: &Device, name: &str, want: Request) -> Result<(Format, Sour
 fn negotiate_with(
 	name: &str,
 	want: Request,
-	mut apply: impl FnMut(Format) -> Result<(Format, Option<Rate>), Error>,
-) -> Result<(Format, Source, Option<Rate>), Error> {
+	mut apply: impl FnMut(Format) -> Result<(Format, Option<FrameRate>), Error>,
+) -> Result<(Format, Source, Option<FrameRate>), Error> {
 	let mut replies = Vec::with_capacity(Source::ALL.len());
 	let mut offered = Vec::new();
 	let mut probe_error = None;
@@ -500,13 +511,13 @@ fn negotiate_with(
 	let Some((best, source, _)) = closest(replies, want) else {
 		if offered.is_empty() {
 			let Some(error) = probe_error else {
-				return Err(Error::Codec(anyhow::anyhow!("camera {name} has no formats to probe")));
+				return Err(Error::codec(anyhow::anyhow!("camera {name} has no formats to probe")));
 			};
 			return Err(error);
 		}
 		let offered = offered.join(", ");
 		let wanted = Source::ALL.map(|source| source.fourcc().to_string()).join(", ");
-		return Err(Error::Codec(anyhow::anyhow!(
+		return Err(Error::codec(anyhow::anyhow!(
 			"camera {name} has no encodable {wanted} mode (the driver returned {offered})"
 		)));
 	};
@@ -514,7 +525,7 @@ fn negotiate_with(
 	// A successful probe may have left the device on another candidate.
 	let (applied, rate) = apply(Format::new(best.width, best.height, best.fourcc))?;
 	if applied.fourcc != best.fourcc || applied.width != best.width || applied.height != best.height {
-		return Err(Error::Codec(anyhow::anyhow!(
+		return Err(Error::codec(anyhow::anyhow!(
 			"camera {name} would not re-apply the {}x{} {} mode it just negotiated",
 			best.width,
 			best.height,
@@ -526,9 +537,9 @@ fn negotiate_with(
 
 /// Prefer geometry, then the accepted rate nearest the request, then conversion cost.
 fn closest(
-	replies: impl IntoIterator<Item = (Format, Source, Option<Rate>)>,
+	replies: impl IntoIterator<Item = (Format, Source, Option<FrameRate>)>,
 	want: Request,
-) -> Option<(Format, Source, Option<Rate>)> {
+) -> Option<(Format, Source, Option<FrameRate>)> {
 	mode::nearest(replies, want, |(format, source, rate)| mode::Candidate {
 		size: Size::new(format.width, format.height),
 		framerate: *rate,
@@ -537,14 +548,14 @@ fn closest(
 }
 
 fn set_format(device: &Device, format: Format) -> Result<Format, Error> {
-	Capture::set_format(device, &format).map_err(|e| Error::Codec(anyhow::anyhow!("V4L2 set format: {e}")))
+	Capture::set_format(device, &format).map_err(|e| Error::codec(anyhow::anyhow!("V4L2 set format: {e}")))
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
 
-	use moq_v4l::framesize::{Discrete, Stepwise};
+	use kodecs_v4l::framesize::{Discrete, Stepwise};
 
 	fn request(width: u32, height: u32) -> Request {
 		Request {
@@ -553,7 +564,7 @@ mod tests {
 		}
 	}
 
-	fn reply(width: u32, height: u32, source: Source) -> (Format, Source, Option<Rate>) {
+	fn reply(width: u32, height: u32, source: Source) -> (Format, Source, Option<FrameRate>) {
 		(Format::new(width, height, source.fourcc()), source, None)
 	}
 
@@ -587,17 +598,17 @@ mod tests {
 
 	#[test]
 	fn rates_preserve_fractional_and_sub_one_fps_intervals() {
-		let ntsc = rate(moq_v4l::Fraction::new(1001, 30000)).unwrap();
+		let ntsc = rate(kodecs_v4l::Fraction::new(1001, 30000)).unwrap();
 		assert_eq!(ntsc.numerator(), 30000);
 		assert_eq!(ntsc.rounded(), 30);
 		assert_eq!(ntsc.denominator(), 1001);
-		let slow = rate(moq_v4l::Fraction::new(2, 1)).unwrap();
+		let slow = rate(kodecs_v4l::Fraction::new(2, 1)).unwrap();
 		assert_eq!(slow.numerator(), 1);
 		assert_eq!(slow.rounded(), 1);
 		assert_eq!(slow.denominator(), 2);
 		assert!(slow < ntsc);
-		assert!(rate(moq_v4l::Fraction::new(0, 30)).is_err());
-		assert!(rate(moq_v4l::Fraction::new(1, 0)).is_err());
+		assert!(rate(kodecs_v4l::Fraction::new(0, 30)).is_err());
+		assert!(rate(kodecs_v4l::Fraction::new(1, 0)).is_err());
 	}
 
 	#[test]
@@ -606,11 +617,11 @@ mod tests {
 
 		let rates: BTreeSet<_> = [(1001, 30000), (1, 30), (2, 60), (2, 1)]
 			.into_iter()
-			.map(|(n, d)| rate(moq_v4l::Fraction::new(n, d)).unwrap())
+			.map(|(n, d)| rate(kodecs_v4l::Fraction::new(n, d)).unwrap())
 			.collect();
 		assert_eq!(rates.len(), 3);
-		assert_eq!(*rates.last().unwrap(), rate(moq_v4l::Fraction::new(1, 30)).unwrap());
-		assert_eq!(*rates.first().unwrap(), rate(moq_v4l::Fraction::new(2, 1)).unwrap());
+		assert_eq!(*rates.last().unwrap(), rate(kodecs_v4l::Fraction::new(1, 30)).unwrap());
+		assert_eq!(*rates.first().unwrap(), rate(kodecs_v4l::Fraction::new(2, 1)).unwrap());
 	}
 
 	#[test]
@@ -631,12 +642,12 @@ mod tests {
 		let mut formats = Vec::new();
 		let want = Request {
 			size: Size::new(1280, 720),
-			framerate: Some(Rate::new(60, 1).unwrap()),
+			framerate: Some(FrameRate::new(60, 1).unwrap()),
 		};
 		let (_, source, accepted) = negotiate_with("camera", want, |format| {
 			formats.push(format.fourcc);
 			let fps = if format.fourcc == Source::Yuyv.fourcc() { 30 } else { 60 };
-			Ok((format, Some(rate(moq_v4l::Fraction::new(1, fps)).unwrap())))
+			Ok((format, Some(rate(kodecs_v4l::Fraction::new(1, fps)).unwrap())))
 		})
 		.unwrap();
 		assert_eq!(source, Source::Mjpeg);
@@ -733,7 +744,7 @@ mod tests {
 			calls += 1;
 			match calls {
 				1 => Ok((Format::new(640, 480, Source::Yuyv.fourcc()), None)),
-				2 => Err(Error::Codec(anyhow::anyhow!("MJPEG is unsupported"))),
+				2 => Err(Error::codec(anyhow::anyhow!("MJPEG is unsupported"))),
 				3 => Ok((requested, None)),
 				_ => panic!("unexpected format probe"),
 			}
@@ -751,7 +762,7 @@ mod tests {
 		let mut calls = 0;
 		let error = negotiate_with("camera", request(640, 480), |_| {
 			calls += 1;
-			Err(Error::Codec(anyhow::anyhow!("probe {calls} failed")))
+			Err(Error::codec(anyhow::anyhow!("probe {calls} failed")))
 		})
 		.expect_err("no format probe succeeded");
 
@@ -787,5 +798,127 @@ mod tests {
 			assert_eq!(Source::from_fourcc(source.fourcc()), Some(source));
 		}
 		assert_eq!(Source::from_fourcc(FourCC::new(b"GREY")), None);
+	}
+
+	/// Against the kernel's `vivid` virtual capture driver, which nightly loads
+	/// with `modprobe vivid`; run with `just rs v4l2`. Its default input is a
+	/// webcam with discrete sizes and rates in raw formats only, so these cover
+	/// the YUYV path; MJPEG decode is tested on a fixture in `frame`.
+	mod vivid {
+		use super::*;
+
+		/// Frames to stream per open, enough to cycle the driver's buffer ring.
+		const FRAMES: usize = BUFFER_COUNT as usize * 2;
+
+		/// The `vivid` capture node, found by driver name rather than a fixed
+		/// `/dev/videoN`, which depends on what else the host has. A host without
+		/// one skips, unless CI_STRICT makes that a failure.
+		fn node() -> Option<String> {
+			let node = cameras().expect("list V4L2 cameras").into_iter().find_map(|camera| {
+				let device = Device::with_path(&camera.id).ok()?;
+				(device.query_caps().ok()?.driver == "vivid").then_some(camera.id)
+			});
+			if node.is_none() {
+				assert!(
+					std::env::var_os("CI_STRICT").is_none(),
+					"no vivid capture node; load it with `sudo modprobe vivid`"
+				);
+				eprintln!("skipping: no vivid capture node; load it with `sudo modprobe vivid`");
+			}
+			node
+		}
+
+		fn config(width: u32, height: u32) -> Config {
+			Config {
+				width: Some(width),
+				height: Some(height),
+				..Default::default()
+			}
+		}
+
+		/// Stream [`FRAMES`] frames and check each converted to the negotiated size.
+		fn stream(camera: &mut Camera) {
+			let size = Size::new(camera.width, camera.height);
+			for index in 0..FRAMES {
+				let surface = match camera.read().expect("read a frame") {
+					pump::Read::Frame(surface) | pump::Read::FrameAt(surface, _) => surface,
+					_ => panic!("frame {index}: V4L2 never idles or ends a live capture"),
+				};
+				let Surface::I420(frame) = surface else {
+					panic!("frame {index}: V4L2 capture converts to I420");
+				};
+				assert_eq!(frame.size(), size, "frame {index}");
+				assert_eq!(frame.data().len(), I420::len(size).unwrap(), "frame {index}");
+			}
+		}
+
+		#[test]
+		#[ignore = "needs the vivid kernel module; run with just rs v4l2 (also run nightly)"]
+		fn enumerates_formats_sizes_and_rates() {
+			let Some(node) = node() else { return };
+			let device = Device::with_path(&node).unwrap();
+			let caps = device.query_caps().unwrap();
+			assert!(caps.capabilities.contains(Flags::VIDEO_CAPTURE | Flags::STREAMING));
+
+			let formats: Vec<_> = kodecs_v4l::video::Capture::enum_formats(&device)
+				.unwrap()
+				.into_iter()
+				.map(|format| format.fourcc)
+				.collect();
+			assert!(formats.contains(&Source::Yuyv.fourcc()), "{formats:?}");
+			assert!(convertible(&device).unwrap());
+
+			let sizes = frame_sizes(&device, Source::Yuyv.fourcc()).unwrap();
+			assert!(
+				sizes.iter().all(|size| matches!(size, FrameSizeEnum::Discrete(_))),
+				"the webcam input lists discrete sizes: {sizes:?}"
+			);
+			let vga = Size::new(640, 480);
+			assert!(
+				sizes.iter().any(|size| matches!(
+					size,
+					FrameSizeEnum::Discrete(size) if (size.width, size.height) == (vga.width, vga.height)
+				)),
+				"{sizes:?}"
+			);
+			assert!(!framerates(&device, Source::Yuyv.fourcc(), vga).unwrap().is_empty());
+
+			let modes = modes(Some(&node)).unwrap();
+			let mode = modes
+				.iter()
+				.find(|mode| (mode.width, mode.height) == (vga.width, vga.height))
+				.expect("a VGA mode");
+			assert!(mode.max_framerate().is_some(), "{mode:?}");
+		}
+
+		/// Negotiate, MMAP-stream, close, and reopen at another size: the close
+		/// has to release the buffers, or the second `VIDIOC_REQBUFS` fails EBUSY.
+		#[test]
+		#[ignore = "needs the vivid kernel module; run with just rs v4l2 (also run nightly)"]
+		fn streams_yuyv_then_reopens() {
+			let Some(node) = node() else { return };
+			for (width, height) in [(640, 480), (1280, 720), (640, 480)] {
+				let mut camera = Camera::open(&config(width, height), Some(&node)).expect("open vivid");
+				assert_eq!(camera.source, Source::Yuyv);
+				assert_eq!((camera.width, camera.height), (width, height));
+				stream(&mut camera);
+			}
+		}
+
+		/// The same through the public API: the pump thread opens the camera, and
+		/// dropping the stream joins it and closes the device.
+		#[tokio::test]
+		#[ignore = "needs the vivid kernel module; run with just rs v4l2 (also run nightly)"]
+		async fn streams_through_the_pump() {
+			let Some(node) = node() else { return };
+			for _ in 0..2 {
+				let mut capture = open(&config(640, 480), Some(&node)).await.expect("open vivid");
+				assert_eq!((capture.width(), capture.height()), (640, 480));
+				for index in 0..FRAMES {
+					let frame = capture.read().await.expect("read").expect("a live stream");
+					assert_eq!(frame.size(), Size::new(640, 480), "frame {index}");
+				}
+			}
+		}
 	}
 }

@@ -8,16 +8,17 @@
 //! the right importer.
 //!
 //! Output is stamped with the timestamp of the frame it was encoded from, not
-//! whichever frame happened to be going in. A backend that flushes each frame
-//! before returning just echoes the input timestamp; one that buffers (Media
-//! Foundation, MediaCodec) correlates through the codec's own sample clock.
+//! whichever frame happened to be going in. A backend that readies each frame's
+//! output as it is submitted just echoes the input timestamp; one that buffers
+//! (Media Foundation, MediaCodec) correlates through the codec's own sample clock.
 //!
 //! [`open`] picks the best backend for a [`Codec`](super::Codec) +
-//! [`Kind`](super::Kind): only candidates that support the requested codec are
+//! [`Backend`](super::Backend): only candidates that support the requested codec are
 //! considered, hardware (platform-gated) before the OpenH264 software fallback
 //! when this build enables it.
 
-use super::encoder::{Codec, Config, Kind};
+use super::encoder::{Applied, Backend as Choice, Codec, Config};
+use crate::device::Drives;
 use crate::encode::Encoded;
 use crate::{Error, Frame};
 
@@ -27,7 +28,7 @@ mod openh264;
 #[cfg(test)]
 pub(crate) mod probe;
 
-#[cfg(target_os = "macos")]
+#[cfg(apple)]
 mod videotoolbox;
 
 #[cfg(target_os = "windows")]
@@ -45,19 +46,29 @@ mod v4l2;
 #[cfg(all(target_os = "linux", feature = "vaapi"))]
 mod vaapi;
 
-/// An opened video encoder. Feed it frames at the configured resolution; get
-/// back zero or more access units in the codec's wire framing, each stamped with
-/// the timestamp of the frame it came from.
+/// An opened video encoder. Submit frames at the configured resolution, then
+/// receive zero or more access units in the codec's wire framing, each stamped
+/// with the timestamp of the frame it came from and marked when it is a
+/// keyframe, whether forced by `cut` or placed by the backend's own GOP cadence.
+///
+/// A backend that readies output synchronously holds it in a reused queue, so
+/// no call allocates to hand it back.
 pub(crate) trait Backend {
-	/// Encode one frame, opening a group at it (an IDR) when `cut` is set.
-	/// Backends place group boundaries on their own per [`Config::gop`], so this
-	/// is only the caller's extra request, arriving via
-	/// [`Encoder::cut`](super::Encoder::cut), and only on a backend whose
-	/// [`can_cut`](Self::can_cut) said yes.
-	fn encode(&mut self, frame: &Frame, cut: bool) -> Result<Vec<Encoded>, Error>;
+	/// Submit one frame, opening a group at it (an IDR) when `cut` is set.
+	/// Backends place group boundaries on their own every
+	/// [`Config::keyframe_interval`] frames, so this is only the encoder's extra
+	/// request: a caller's [`Encoder::cut`](super::Encoder::cut), or a
+	/// [`Config::join`] that a source slower than its frame rate reached first. It
+	/// arrives only on a backend whose [`can_cut`](Self::can_cut) said yes. A
+	/// backend that drops the frame carries the cut to the next one it encodes,
+	/// or the group waits a whole join for its keyframe.
+	fn encode(&mut self, frame: &Frame, cut: bool) -> Result<(), Error>;
 
-	/// Return every access unit the codec is still holding, leaving the encoder
-	/// usable for the frames that follow.
+	/// Pop the oldest ready access unit, or `None` while the codec holds the rest.
+	fn receive(&mut self) -> Result<Option<Encoded>, Error>;
+
+	/// Mark the end of input, so [`receive`](Self::receive) returns every access
+	/// unit the codec still holds. The next frame submitted starts new input.
 	///
 	/// The caller reaches for this at a boundary the output has to respect, which
 	/// on a live track is a group: a codec that pipelines would otherwise carry the
@@ -67,10 +78,40 @@ pub(crate) trait Backend {
 	/// No default, even though most backends have nothing to hold: a pipelined one
 	/// that inherited an empty implementation would drop frames at every boundary
 	/// and look like it worked.
-	fn flush(&mut self) -> Result<Vec<Encoded>, Error>;
+	fn flush(&mut self) -> Result<(), Error>;
 
-	/// Flush the encoder for the last time, returning any buffered access units.
-	fn finish(&mut self) -> Result<Vec<Encoded>, Error>;
+	/// Submit one frame and collect everything it readied.
+	#[cfg(all(
+		test,
+		any(
+			feature = "openh264",
+			apple,
+			all(target_os = "android", feature = "mediacodec"),
+			all(target_os = "linux", feature = "vaapi"),
+		)
+	))]
+	fn encode_all(&mut self, frame: &Frame, cut: bool) -> Result<Vec<Encoded>, Error> {
+		self.encode(frame, cut)?;
+		self.receive_all()
+	}
+
+	/// Flush and collect the tail.
+	#[cfg(test)]
+	#[allow(dead_code, reason = "only the platform backends' tests use it")]
+	fn flush_all(&mut self) -> Result<Vec<Encoded>, Error> {
+		self.flush()?;
+		self.receive_all()
+	}
+
+	/// Collect everything ready.
+	#[cfg(test)]
+	fn receive_all(&mut self) -> Result<Vec<Encoded>, Error> {
+		let mut encoded = Vec::new();
+		while let Some(unit) = self.receive()? {
+			encoded.push(unit);
+		}
+		Ok(encoded)
+	}
 
 	/// Retune the live encoder to `bitrate` bits per second, taking effect from
 	/// roughly the next frame. Called as the congestion controller's estimate
@@ -91,15 +132,72 @@ pub(crate) trait Backend {
 	/// inherit a yes and let the refusal surface as a mislaid group boundary.
 	fn can_cut(&self) -> bool;
 
+	/// Whether [`encode`](Self::encode) scales `surface` to the session size
+	/// itself, on the surface's device, so a resizing encoder hands the frame
+	/// over at its own size. The default leaves scaling to the encoder.
+	fn scales(&self, _surface: &crate::Surface) -> bool {
+		false
+	}
+
 	/// The encoder name in use, e.g. `"videotoolbox"` (for logging and errors).
 	fn name(&self) -> &'static str;
+
+	/// The latency and compression controls this backend applied at open for
+	/// [`Config::preset`](super::Config::preset).
+	///
+	/// The default claims nothing, which is the honest answer for a backend that
+	/// has not confirmed its controls took effect.
+	fn applied(&self) -> Applied {
+		Applied::default()
+	}
+}
+
+/// Whether one NAL unit (header first, no start code) is a keyframe slice: an
+/// H.264 IDR (type 5), or an H.265 IRAP picture (BLA/IDR/CRA, types 16..=23).
+#[cfg(any(
+	apple,
+	target_os = "windows",
+	all(target_os = "linux", any(feature = "nvidia", feature = "vaapi", feature = "v4l2")),
+	test
+))]
+fn keyframe_nal(codec: Codec, nal: &[u8]) -> bool {
+	let Some(&header) = nal.first() else {
+		return false;
+	};
+	match codec {
+		Codec::H264 => header & 0x1f == 5,
+		Codec::H265 => (16..=23).contains(&((header >> 1) & 0x3f)),
+	}
+}
+
+/// Whether an Annex-B access unit is a keyframe, for a backend whose codec API
+/// hands back only the bytes. Decided by the first slice, since every slice of a
+/// picture shares its type; the parameter sets and SEI ahead of it are skipped.
+#[cfg(any(
+	target_os = "windows",
+	all(target_os = "linux", any(feature = "nvidia", feature = "vaapi", feature = "v4l2")),
+	test
+))]
+fn keyframe_annexb(codec: Codec, mut annexb: &[u8]) -> bool {
+	while let Some((at, len)) = moq_mux::codec::annexb::find_start_code(annexb) {
+		annexb = &annexb[at + len..];
+		let Some(&header) = annexb.first() else { break };
+		let slice = match codec {
+			Codec::H264 => (1..=5).contains(&(header & 0x1f)),
+			Codec::H265 => (header >> 1) & 0x3f < 32,
+		};
+		if slice {
+			return keyframe_nal(codec, annexb);
+		}
+	}
+	false
 }
 
 /// Every encoder backend this crate has a name for, on any platform.
 ///
 /// Platform-complete on purpose, where the candidate lists this module selects
 /// from are gated to what this build compiled. A caller offering
-/// [`Kind::Named`](super::Kind) as a choice needs the whole vocabulary, because
+/// [`Backend::Named`](super::Backend) as a choice needs the whole vocabulary, because
 /// a name it does not offer is a name nobody can ask for, and whether a given
 /// machine has that backend is answered by trying it rather than by the list.
 ///
@@ -116,45 +214,91 @@ pub const NAMES: &[&str] = &[
 	"openh264",
 ];
 
-/// A backend constructor: name, the codecs it can emit, and an opener.
+/// Whether the backend called `name` reads, in place, the GPU surface this
+/// platform's render export hands over: a Vulkan image on Linux, a pixel buffer
+/// on Apple platforms, a Direct3D11 texture on Windows.
+#[cfg_attr(not(feature = "render"), allow(dead_code, reason = "only the render export asks"))]
+pub(crate) fn reads_export(name: &str) -> bool {
+	HARDWARE.iter().any(|candidate| {
+		#[cfg(target_os = "linux")]
+		let reads = candidate.vulkan;
+		// Every hardware encoder on these takes the platform's surface.
+		#[cfg(not(target_os = "linux"))]
+		let reads = cfg!(any(apple, target_os = "windows"));
+		candidate.name == name && reads
+	})
+}
+
+/// A backend constructor: name, the codecs it can emit, an opener, and whether it can always cut.
 struct Candidate {
 	name: &'static str,
 	codecs: &'static [Codec],
 	open: fn(&Config) -> Result<Box<dyn Backend>, Error>,
+	/// Whether every encoder this opens honors a cut ([`Backend::can_cut`]), known before
+	/// opening one. V4L2 learns it from the driver at open, so it cannot promise.
+	#[cfg_attr(
+		not(feature = "capture"),
+		allow(dead_code, reason = "only the `capture` feature uses it")
+	)]
+	cuts: bool,
+	/// The kind of [`Device`](crate::Device) it opens, which a named one steers selection by.
+	drives: Drives,
+	#[cfg(target_os = "linux")]
+	vulkan: bool,
 }
 
 /// Hardware backends, in priority order. Platform-gated so only the ones that
 /// could plausibly work on this target are even listed.
 const HARDWARE: &[Candidate] = &[
-	#[cfg(target_os = "macos")]
+	#[cfg(apple)]
 	Candidate {
 		name: videotoolbox::NAME,
 		codecs: &[Codec::H264, Codec::H265],
 		open: videotoolbox::VideoToolbox::open,
+		cuts: true,
+		drives: Drives::Own,
+		#[cfg(target_os = "linux")]
+		vulkan: false,
 	},
 	#[cfg(target_os = "windows")]
 	Candidate {
 		name: mediafoundation::NAME,
 		codecs: &[Codec::H264, Codec::H265],
 		open: mediafoundation::MediaFoundation::open,
+		cuts: true,
+		drives: Drives::Own,
+		#[cfg(target_os = "linux")]
+		vulkan: false,
 	},
 	#[cfg(all(target_os = "android", feature = "mediacodec"))]
 	Candidate {
 		name: mediacodec::NAME,
 		codecs: &[Codec::H264, Codec::H265],
 		open: mediacodec::MediaCodec::open,
+		cuts: true,
+		drives: Drives::Own,
+		#[cfg(target_os = "linux")]
+		vulkan: false,
 	},
 	#[cfg(all(target_os = "linux", feature = "nvidia"))]
 	Candidate {
 		name: nvenc::NAME,
 		codecs: &[Codec::H264, Codec::H265],
 		open: nvenc::Nvenc::open,
+		cuts: true,
+		drives: Drives::Nvidia,
+		#[cfg(target_os = "linux")]
+		vulkan: true,
 	},
 	#[cfg(all(target_os = "linux", feature = "vaapi"))]
 	Candidate {
 		name: vaapi::NAME,
-		codecs: &[Codec::H264],
+		codecs: &[Codec::H264, Codec::H265],
 		open: vaapi::Vaapi::open,
+		cuts: true,
+		drives: Drives::Render,
+		#[cfg(target_os = "linux")]
+		vulkan: false,
 	},
 	// Last of the Linux hardware encoders: the SoC blocks it drives are the only
 	// hardware on a board that has neither an NVIDIA GPU nor a VAAPI stack, so it
@@ -164,6 +308,10 @@ const HARDWARE: &[Candidate] = &[
 		name: v4l2::NAME,
 		codecs: &[Codec::H264],
 		open: v4l2::V4l2::open,
+		cuts: false,
+		drives: Drives::Video,
+		#[cfg(target_os = "linux")]
+		vulkan: false,
 	},
 ];
 
@@ -176,6 +324,10 @@ const SOFTWARE: &[Candidate] = &[
 		name: openh264::NAME,
 		codecs: &[Codec::H264],
 		open: openh264::Openh264::open,
+		cuts: true,
+		drives: Drives::Own,
+		#[cfg(target_os = "linux")]
+		vulkan: false,
 	},
 ];
 
@@ -188,11 +340,29 @@ const NAMED_ONLY: &[Candidate] = &[
 		name: probe::NAME,
 		codecs: &[Codec::H264],
 		open: probe::Probe::open,
+		cuts: true,
+		drives: Drives::Own,
+		#[cfg(target_os = "linux")]
+		vulkan: false,
 	},
 	Candidate {
 		name: probe::NO_CUT,
 		codecs: &[Codec::H264],
 		open: probe::Probe::open_no_cut,
+		cuts: false,
+		drives: Drives::Own,
+		#[cfg(target_os = "linux")]
+		vulkan: false,
+	},
+	#[cfg(feature = "openh264")]
+	Candidate {
+		name: probe::PIPELINED,
+		codecs: &[Codec::H264],
+		open: probe::Pipelined::open,
+		cuts: true,
+		drives: Drives::Own,
+		#[cfg(target_os = "linux")]
+		vulkan: false,
 	},
 ];
 
@@ -226,24 +396,47 @@ impl<'a> Attempt<'a> {
 /// Open the best encoder for `config.codec` + `config.kind`, trying candidates
 /// in priority order and falling back until one succeeds.
 pub(crate) fn open(config: &Config) -> Result<Box<dyn Backend>, Error> {
-	let codec = config.codec;
+	select(attempts(config.codec, &config.backend), config)
+}
+
+/// Whether whichever backend [`open`] picks for `codec` + `kind` honors a cut, answered
+/// before opening one: every candidate it may fall to must promise it.
+#[cfg_attr(
+	not(feature = "capture"),
+	allow(dead_code, reason = "only the `capture` feature uses it")
+)]
+pub(crate) fn always_cuts(codec: Codec, kind: &Choice) -> bool {
+	let attempts = attempts(codec, kind);
+	!attempts.is_empty() && attempts.iter().all(|attempt| attempt.candidate.cuts)
+}
+
+/// The encoders [`open`] tries for `codec` + `kind`, in order: each name, and
+/// whether it is hardware.
+#[cfg_attr(not(feature = "render"), allow(dead_code, reason = "only the render export asks"))]
+pub(crate) fn candidates(codec: Codec, kind: &Choice) -> Vec<(&'static str, bool)> {
+	attempts(codec, kind)
+		.iter()
+		.map(|attempt| (attempt.candidate.name, attempt.hardware))
+		.collect()
+}
+
+/// The candidates [`open`] tries for `codec` + `kind`, in order.
+fn attempts(codec: Codec, kind: &Choice) -> Vec<Attempt<'static>> {
 	let supports = move |c: &Candidate| c.codecs.contains(&codec);
 	let hardware = HARDWARE.iter().filter(|c| supports(c)).map(Attempt::hardware);
 	let software = SOFTWARE.iter().filter(|c| supports(c)).map(Attempt::software);
 
-	let attempts: Vec<Attempt> = match &config.kind {
-		Kind::Auto => hardware.chain(software).collect(),
-		Kind::Hardware => hardware.collect(),
-		Kind::Software => software.collect(),
-		Kind::Named(name) => HARDWARE
+	match kind {
+		Choice::Auto => hardware.chain(software).collect(),
+		Choice::Hardware => hardware.collect(),
+		Choice::Software => software.collect(),
+		Choice::Named(name) => HARDWARE
 			.iter()
 			.map(Attempt::hardware)
 			.chain(SOFTWARE.iter().chain(NAMED_ONLY.iter()).map(Attempt::software))
 			.filter(|a| supports(a.candidate) && a.candidate.name == name)
 			.collect(),
-	};
-
-	select(attempts, config)
+	}
 }
 
 /// Try `attempts` in order and return the first encoder that opens, warning when
@@ -262,23 +455,52 @@ fn select(attempts: Vec<Attempt>, config: &Config) -> Result<Box<dyn Backend>, E
 	for attempt in attempts {
 		let name = attempt.candidate.name;
 
+		#[cfg(target_os = "linux")]
+		if let Some(device) = config.input
+			&& (!attempt.hardware || !attempt.candidate.vulkan)
+		{
+			let reason = format!("{name}: cannot import external Vulkan {device}");
+			if attempt.hardware {
+				refused.push(reason.clone());
+			}
+			tried.push(reason);
+			continue;
+		}
+		match config.device.takes(attempt.candidate.drives) {
+			Ok(true) => {}
+			Ok(false) => {
+				let reason = format!("{name}: does not open {}", config.device);
+				if attempt.hardware {
+					refused.push(reason.clone());
+				}
+				tried.push(reason);
+				continue;
+			}
+			// Telling whether this backend drives the named node failed, which
+			// counts against this candidate alone, as a failed open would.
+			Err(e) => {
+				tracing::debug!(encoder = name, error = %e, "encoder unavailable, trying next");
+				tried.push(format!("{name}: {e}"));
+				if attempt.hardware {
+					refused.push(format!("{name}: {e}"));
+				}
+				continue;
+			}
+		}
 		match (attempt.candidate.open)(config) {
 			Ok(backend) => {
 				// `Auto` returning a software encoder is otherwise invisible except for
-				// its CPU cost. Include runtime failures when hardware candidates existed.
-				if !attempt.hardware && matches!(&config.kind, Kind::Auto) {
-					if refused.is_empty() {
-						tracing::warn!(
-							encoder = name,
-							"no hardware encoder available, falling back to software"
-						);
-					} else {
-						tracing::warn!(
-							encoder = name,
-							refused = %refused.join(", "),
-							"no hardware encoder available, falling back to software"
-						);
-					}
+				// its CPU cost, so name each hardware candidate it fell past and why.
+				if !attempt.hardware && matches!(&config.backend, Choice::Auto) {
+					let refused = match refused.is_empty() {
+						true => "none in this build".to_owned(),
+						false => refused.join(", "),
+					};
+					tracing::warn!(
+						encoder = name,
+						%refused,
+						"no hardware encoder available, falling back to software"
+					);
 				}
 				return Ok(backend);
 			}
@@ -297,23 +519,33 @@ fn select(attempts: Vec<Attempt>, config: &Config) -> Result<Box<dyn Backend>, E
 	// or a backend that does not take this codec. Reporting it as "no usable
 	// encoder (tried: )" tells the caller nothing, and naming what is here is
 	// most of the answer.
+	#[cfg(target_os = "linux")]
+	if let Some(device) = config.input {
+		return Err(Error::NoEncoder(format!(
+			"no backend can import external Vulkan {device} (tried: {})",
+			tried.join(", ")
+		)));
+	}
 	if tried.is_empty() {
-		let available = available_names(config.codec);
-		return match &config.kind {
-			Kind::Named(name) => Err(Error::UnknownEncoder {
-				name: name.clone(),
-				codec: config.codec,
-				available: available.join(", "),
-			}),
-			kind => Err(Error::NoEncoder(format!(
-				"nothing compiled in for {:?} at {kind:?} (this build has: {})",
-				config.codec,
-				available.join(", "),
-			))),
-		};
+		return Err(missing(config.codec, &config.backend));
 	}
 
 	Err(Error::NoEncoder(tried.join(", ")))
+}
+
+/// Why no encoder this build has answers `codec` + `kind`, naming those it has.
+pub(crate) fn missing(codec: Codec, kind: &Choice) -> Error {
+	let available = available_names(codec).join(", ");
+	match kind {
+		Choice::Named(name) => Error::UnknownEncoder {
+			name: name.clone(),
+			codec,
+			available,
+		},
+		kind => Error::NoEncoder(format!(
+			"nothing compiled in for {codec:?} at {kind:?} (this build has: {available})"
+		)),
+	}
 }
 
 /// Returns the encoders this build has for `codec`, in priority order.
@@ -330,10 +562,141 @@ fn available_names(codec: Codec) -> Vec<&'static str> {
 }
 
 #[cfg(test)]
-#[cfg_attr(not(feature = "openh264"), allow(dead_code))]
+#[cfg_attr(
+	not(feature = "openh264"),
+	allow(dead_code, reason = "only the `openh264` feature uses it")
+)]
 pub(crate) mod test_util {
-	use h264_reader::nal::sps::SeqParameterSet;
-	use h264_reader::nal::{Nal, RefNal, UnitType};
+	/// What a scene cost an encoder held to `config.bitrate`, its cap.
+	#[derive(Debug)]
+	pub(crate) struct Spent {
+		/// The mean bitrate after the first second, once rate control has settled.
+		pub mean: u64,
+		/// The most any one second carried after the first.
+		#[cfg_attr(
+			all(
+				feature = "openh264",
+				not(any(
+					apple,
+					target_os = "windows",
+					all(target_os = "linux", any(feature = "nvidia", feature = "vaapi"))
+				))
+			),
+			expect(dead_code, reason = "only the hardware encoders' tests bound the peak")
+		)]
+		pub peak: u64,
+	}
+
+	/// What [`spend`] encodes.
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+	pub(crate) enum Scene {
+		/// A detailed picture drifting a pixel a frame.
+		Calm,
+		/// Fresh noise every frame, which no quantizer below the coarsest codes
+		/// under any cap.
+		Busy,
+		/// The calm picture held still for half the run, then noise: a rate
+		/// controller that banked what the still picture left unspent can pour
+		/// it into the first busy frames.
+		Waking,
+	}
+
+	/// Encode three seconds of `scene` and report what it spent, retuning the cap
+	/// to `retune` half a second in. `None` when the backend `config` names
+	/// cannot open on this machine; once it opens, any failure panics, so an
+	/// encoder that opens but cannot encode fails the test instead of skipping it.
+	pub(crate) fn spend(config: &crate::encode::Config, scene: Scene, retune: Option<u64>) -> Option<Spent> {
+		let mut encoder = crate::encode::Encoder::new(config).ok()?;
+		let size = crate::Size::new(config.width, config.height);
+		let fps = config.framerate.rounded() as usize;
+		let mut sizes = Vec::new();
+		let mut noise = 0x2545_f491_4f6c_dd1du64;
+		for index in 0..3 * fps {
+			if let Some(bps) = retune.filter(|_| index == fps / 2) {
+				encoder
+					.set_bitrate(moq_net::bandwidth::Rate::from_bps(bps))
+					.expect("retune the cap");
+			}
+			let (w, h) = (size.width as usize, size.height as usize);
+			let busy = match scene {
+				Scene::Calm => false,
+				Scene::Busy => true,
+				Scene::Waking => index >= 3 * fps / 2,
+			};
+			// The still picture is the calm one's first frame.
+			let shift = if scene == Scene::Waking { 0 } else { index };
+			let mut rgba = vec![255u8; w * h * 4];
+			for y in 0..h {
+				for x in 0..w {
+					let i = (y * w + x) * 4;
+					let value = if busy {
+						noise ^= noise << 13;
+						noise ^= noise >> 7;
+						noise ^= noise << 17;
+						noise as u8
+					} else {
+						let sx = x + shift;
+						(((sx * 7) ^ (y * 13)) & 0xff) as u8 / 2 + ((sx / 9 + y / 5) % 2) as u8 * 64
+					};
+					rgba[i..i + 3].fill(value);
+				}
+			}
+			let surface = crate::Surface::rgba(&rgba, size).expect("wrap the frame");
+			let timestamp =
+				moq_net::Timestamp::from_micros(index as u64 * 1_000_000 / fps as u64).expect("frame timestamp");
+			let bytes: usize = encoder
+				.encode_all(&crate::Frame::new(timestamp, surface))
+				.expect("encode a frame")
+				.iter()
+				.map(|unit| unit.payload.len())
+				.sum();
+			sizes.push(bytes);
+		}
+		let settled = &sizes[fps..];
+		let bits = |frames: &[usize]| frames.iter().sum::<usize>() as u64 * 8;
+		Some(Spent {
+			mean: bits(settled) * fps as u64 / settled.len() as u64,
+			peak: settled.windows(fps).map(bits).max().unwrap_or(0),
+		})
+	}
+
+	/// The size of the second keyframe of a still, detailed picture (dark
+	/// strokes on white, like text), the first keyframe rate control holds to a
+	/// few frames of the cap, and the controls the encoder applied. Joins every
+	/// second at 30 fps. `None` when the backend `config` names cannot open on
+	/// this machine.
+	pub(crate) fn still_keyframe(config: &crate::encode::Config) -> Option<(usize, String)> {
+		let config = crate::encode::Config {
+			framerate: crate::FrameRate::new(30, 1).expect("30 fps"),
+			join: std::time::Duration::from_secs(1),
+			..config.clone()
+		};
+		let mut encoder = crate::encode::Encoder::new(&config).ok()?;
+		let controls = encoder.applied().controls;
+		let size = crate::Size::new(config.width, config.height);
+		let (w, h) = (size.width as usize, size.height as usize);
+		let mut rgba = vec![255u8; w * h * 4];
+		for y in 0..h {
+			for x in 0..w {
+				if y % 14 < 10 && x % 8 < 6 && (x / 8 * 31 + y / 14 * 17 + x % 8 * 3 + y % 14 * 5) % 7 < 3 {
+					rgba[(y * w + x) * 4..][..3].fill(30);
+				}
+			}
+		}
+		for index in 0..45u64 {
+			let surface = crate::Surface::rgba(&rgba, size).expect("wrap the frame");
+			let timestamp = moq_net::Timestamp::from_micros(index * 1_000_000 / 30).expect("frame timestamp");
+			for unit in encoder
+				.encode_all(&crate::Frame::new(timestamp, surface))
+				.expect("encode a frame")
+			{
+				if unit.keyframe && unit.timestamp > moq_net::Timestamp::ZERO {
+					return Some((unit.payload.len(), controls));
+				}
+			}
+		}
+		panic!("no second keyframe in 45 frames at a 1 s join");
+	}
 
 	/// A stream's VUI color description, as the raw code points ISO/IEC 23091-2
 	/// assigns them plus the range flag.
@@ -391,27 +754,35 @@ pub(crate) mod test_util {
 			// Bound the NAL at the next start code: a trailing slice would
 			// leave the SPS parser reading into the following NAL.
 			let end = starts.get(n + 1).map_or(annexb.len(), |&next| next - 3);
-			let nal = RefNal::new(&annexb[start..end], &[], true);
-			match nal.header().ok()?.nal_unit_type() {
-				UnitType::SeqParameterSet => SeqParameterSet::from_bits(nal.rbsp_bits()).ok(),
+			let nal = &annexb[start..end];
+			match nal.first()? & 0x1f {
+				7 => kodecs_h264::Sps::parse(nal, usize::MAX).ok(),
 				_ => None,
 			}
 		})?;
 
-		let signal = sps.vui_parameters.as_ref()?.video_signal_type.as_ref()?;
-		let description = signal.colour_description.as_ref()?;
+		let signal = sps.vui?.video_signal?;
+		let colour = signal.colour?;
+		// Code point 2 means "unspecified": a flagged description of 2s still
+		// leaves the decoder guessing, so it describes nothing.
+		if [colour.primaries, colour.transfer, colour.matrix].contains(&2) {
+			return None;
+		}
 		Some(Described {
-			primaries: description.colour_primaries,
-			transfer: description.transfer_characteristics,
-			matrix: description.matrix_coefficients,
-			full_range: signal.video_full_range_flag,
+			primaries: colour.primaries,
+			transfer: colour.transfer,
+			matrix: colour.matrix,
+			full_range: signal.full_range,
 		})
 	}
 }
 
 #[cfg(test)]
 mod tests {
-	#![cfg_attr(not(feature = "openh264"), allow(dead_code, unused_imports))]
+	#![cfg_attr(
+		not(feature = "openh264"),
+		allow(dead_code, unused_imports, reason = "only the `openh264` feature uses it")
+	)]
 
 	use super::*;
 
@@ -426,16 +797,16 @@ mod tests {
 	}
 
 	impl Backend for Stub {
-		fn encode(&mut self, _frame: &Frame, _cut: bool) -> Result<Vec<Encoded>, Error> {
-			Ok(Vec::new())
+		fn encode(&mut self, _frame: &Frame, _cut: bool) -> Result<(), Error> {
+			Ok(())
 		}
 
-		fn flush(&mut self) -> Result<Vec<Encoded>, Error> {
-			Ok(Vec::new())
+		fn receive(&mut self) -> Result<Option<Encoded>, Error> {
+			Ok(None)
 		}
 
-		fn finish(&mut self) -> Result<Vec<Encoded>, Error> {
-			Ok(Vec::new())
+		fn flush(&mut self) -> Result<(), Error> {
+			Ok(())
 		}
 
 		fn set_bitrate(&mut self, _bitrate: u64) -> Result<(), Error> {
@@ -455,6 +826,10 @@ mod tests {
 		name: "stub",
 		codecs: &[Codec::H264],
 		open: Stub::open,
+		cuts: true,
+		drives: Drives::Own,
+		#[cfg(target_os = "linux")]
+		vulkan: false,
 	};
 
 	/// Compiled in but refusing at runtime, the way NVENC does on a host whose
@@ -462,11 +837,95 @@ mod tests {
 	const REFUSING: Candidate = Candidate {
 		name: "driverless",
 		codecs: &[Codec::H264],
-		open: |_| Err(Error::Codec(anyhow::anyhow!("driver libraries not found"))),
+		open: |_| Err(Error::codec(anyhow::anyhow!("driver libraries not found"))),
+		cuts: true,
+		drives: Drives::Own,
+		#[cfg(target_os = "linux")]
+		vulkan: false,
 	};
 
 	fn config() -> Config {
-		Config::new(320, 240, crate::Rate::new(30, 1).unwrap())
+		Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
+	}
+
+	/// Only a selection whose every candidate promises cuts may advertise them, and a
+	/// candidate's promise holds for the encoder it opens.
+	#[test]
+	fn always_cuts_needs_every_candidate_to_promise() {
+		let named = |name: &str| Choice::Named(name.to_owned());
+		assert!(always_cuts(Codec::H264, &named(probe::NAME)));
+		assert!(!always_cuts(Codec::H264, &named(probe::NO_CUT)));
+		assert!(!always_cuts(Codec::H264, &named("v4l2")), "V4L2 learns it at open");
+		assert!(!always_cuts(Codec::H264, &named("nonexistent")), "nothing to open");
+
+		let _probe = probe::exclusive();
+		for candidate in NAMED_ONLY {
+			let backend = (candidate.open)(&config()).unwrap();
+			assert_eq!(backend.can_cut(), candidate.cuts, "{}", candidate.name);
+		}
+	}
+
+	/// A named node passes over the hardware that drives another kind of device
+	/// without opening it, and says so when nothing else opens.
+	#[test]
+	fn a_named_device_passes_over_other_hardware() {
+		const RENDER: Candidate = Candidate {
+			name: "render",
+			open: |_| panic!("opened a render backend for a codec node"),
+			drives: Drives::Render,
+			..WORKING
+		};
+		const VIDEO: Candidate = Candidate {
+			name: "video",
+			drives: Drives::Video,
+			..WORKING
+		};
+
+		let mut config = config();
+		config.device = crate::Device::Video("/dev/video11".into());
+		let opened = select(vec![Attempt::hardware(&RENDER), Attempt::hardware(&VIDEO)], &config).unwrap();
+		assert_eq!(opened.name(), "stub");
+
+		match select(vec![Attempt::hardware(&RENDER)], &config) {
+			Err(Error::NoEncoder(reason)) => assert!(
+				reason.contains("render: does not open codec node /dev/video11"),
+				"{reason}"
+			),
+			Err(other) => panic!("expected NoEncoder, got {other:?}"),
+			Ok(backend) => panic!("expected NoEncoder, opened {}", backend.name()),
+		}
+	}
+
+	/// A driver check that cannot read the named node counts against the NVIDIA
+	/// candidate alone: selection goes on, and the reason reaches the error.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_failed_driver_check_moves_on() {
+		const NVIDIA: Candidate = Candidate {
+			name: "nvidia",
+			open: |_| panic!("opened NVIDIA for an unreadable node"),
+			drives: Drives::Nvidia,
+			..WORKING
+		};
+		const RENDER: Candidate = Candidate {
+			name: "render",
+			drives: Drives::Render,
+			..WORKING
+		};
+
+		let mut config = config();
+		config.device = crate::Device::Render("/dev/dri/renderD199-absent".into());
+		let opened = select(vec![Attempt::hardware(&NVIDIA), Attempt::hardware(&RENDER)], &config).unwrap();
+		assert_eq!(opened.name(), "stub");
+
+		match select(vec![Attempt::hardware(&NVIDIA)], &config) {
+			Err(Error::NoEncoder(reason)) => assert!(
+				reason.contains("nvidia: ") && reason.contains("renderD199-absent"),
+				"{reason}"
+			),
+			Err(other) => panic!("expected NoEncoder, got {other:?}"),
+			Ok(backend) => panic!("expected NoEncoder, opened {}", backend.name()),
+		}
 	}
 
 	#[tracing_test::traced_test]
@@ -492,19 +951,44 @@ mod tests {
 		);
 	}
 
+	/// Hardware passed over for driving another device than the named one is
+	/// hardware the software pick fell past, so the warning names it too.
+	#[tracing_test::traced_test]
+	#[test]
+	fn falling_past_hardware_for_another_device_warns() {
+		const RENDER: Candidate = Candidate {
+			name: "render",
+			open: |_| panic!("opened a render backend for a codec node"),
+			drives: Drives::Render,
+			..WORKING
+		};
+
+		let mut config = config();
+		config.device = crate::Device::Video("/dev/video11".into());
+		select(vec![Attempt::hardware(&RENDER), Attempt::software(&WORKING)], &config).unwrap();
+		logs_assert(
+			|lines: &[&str]| match lines.iter().find(|line| line.contains("falling back to software")) {
+				Some(warning) if warning.contains("render: does not open codec node /dev/video11") => Ok(()),
+				Some(warning) => Err(format!("warning does not name the passed-over hardware: {warning}")),
+				None => Err("no fallback warning".to_owned()),
+			},
+		);
+	}
+
 	#[tracing_test::traced_test]
 	#[test]
 	fn auto_without_hardware_warns() {
 		let backend = select(vec![Attempt::software(&WORKING)], &config()).unwrap();
 		assert_eq!(backend.name(), "stub");
 		assert!(logs_contain("falling back to software"));
+		assert!(logs_contain("none in this build"));
 	}
 
 	#[tracing_test::traced_test]
 	#[test]
 	fn asking_for_software_is_not_a_fallback() {
 		let mut config = config();
-		config.kind = Kind::Software;
+		config.backend = Choice::Software;
 		select(vec![Attempt::software(&WORKING)], &config).unwrap();
 		assert!(!logs_contain("falling back to software"));
 	}
@@ -514,7 +998,7 @@ mod tests {
 	#[test]
 	fn an_unknown_name_names_itself_and_the_alternatives() {
 		let mut config = config();
-		config.kind = Kind::Named("vappi".to_owned());
+		config.backend = Choice::Named("vappi".to_owned());
 
 		match open(&config) {
 			Err(Error::UnknownEncoder { name, codec, available }) => {
@@ -534,10 +1018,10 @@ mod tests {
 	#[test]
 	fn disabled_software_backend_is_not_selected() {
 		let mut config = config();
-		config.kind = Kind::Software;
+		config.backend = Choice::Software;
 		assert!(matches!(open(&config), Err(Error::NoEncoder(_))));
 
-		config.kind = Kind::Named("openh264".to_owned());
+		config.backend = Choice::Named("openh264".to_owned());
 		assert!(matches!(open(&config), Err(Error::UnknownEncoder { .. })));
 	}
 
@@ -546,7 +1030,7 @@ mod tests {
 	#[test]
 	fn every_candidate_refusing_reports_why() {
 		let mut config = config();
-		config.kind = Kind::Named("driverless".to_owned());
+		config.backend = Choice::Named("driverless".to_owned());
 
 		match select(vec![Attempt::hardware(&REFUSING)], &config) {
 			Err(Error::NoEncoder(tried)) => {
@@ -582,6 +1066,45 @@ mod tests {
 				"{} is compiled in but missing from NAMES",
 				candidate.name,
 			);
+		}
+	}
+
+	/// The keyframe is decided by the first slice, past the parameter sets and SEI
+	/// that lead an H.264 IDR, and by either start code length.
+	#[test]
+	fn an_h264_keyframe_is_its_idr_slice() {
+		let idr = [
+			0, 0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x68, 0xce, 0, 0, 1, 0x06, 0x05, 0, 0, 1, 0x65, 0x88,
+		];
+		assert!(keyframe_annexb(Codec::H264, &idr));
+
+		let delta = [0, 0, 0, 1, 0x09, 0xf0, 0, 0, 0, 1, 0x41, 0x9a];
+		assert!(!keyframe_annexb(Codec::H264, &delta));
+
+		// Parameter sets with no slice are not a picture at all.
+		assert!(!keyframe_annexb(
+			Codec::H264,
+			&[0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x68, 0xce]
+		));
+		assert!(!keyframe_annexb(Codec::H264, &[]));
+	}
+
+	/// Every H.265 IRAP type (BLA, IDR, CRA) is a keyframe; a trailing picture is not.
+	#[test]
+	fn an_h265_keyframe_is_any_irap_slice() {
+		// VPS (32), SPS (33), PPS (34), then the slice, each with a two-byte header.
+		let with_slice = |nal_type: u8| {
+			let mut annexb = Vec::new();
+			for header in [32, 33, 34, nal_type] {
+				annexb.extend_from_slice(&[0, 0, 0, 1, header << 1, 0x01, 0xaf]);
+			}
+			annexb
+		};
+		for irap in 16..=23 {
+			assert!(keyframe_annexb(Codec::H265, &with_slice(irap)), "type {irap}");
+		}
+		for trailing in [0, 1] {
+			assert!(!keyframe_annexb(Codec::H265, &with_slice(trailing)), "type {trailing}");
 		}
 	}
 }

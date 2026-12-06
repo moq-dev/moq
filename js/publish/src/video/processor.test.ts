@@ -1,12 +1,16 @@
 import { expect, mock, test } from "bun:test";
+import { Instant, now, origin } from "@moq/clock";
+import * as MediaClock from "../media-clock.ts";
 import type { FromWorker, ToWorker } from "./capture-worker.ts";
 
 // Whether the fake worker claims a native MediaStreamTrackProcessor, how much its source clock
 // advances per frame (WebKit's canvas tracks don't advance at all), and every worker spawned so far.
 let supported = true;
+// Whether the fake worker fails to load, which reports through onerror instead of a ready message.
+let loadFails = false;
 let advance = 1000;
 // Added to each frame's arrival time, so a test can space arrivals apart by more than the clock
-// resolution rather than relying on performance.now() ticking between microtasks.
+// resolution rather than relying on the clock ticking between microtasks.
 let arrivalStep = 0;
 const spawned: FakeWorker[] = [];
 
@@ -14,19 +18,21 @@ const spawned: FakeWorker[] = [];
 // frame whose timestamp advances by 1000us.
 class FakeWorker {
 	onmessage: ((event: MessageEvent<FromWorker>) => void) | null = null;
-	onerror: unknown = null;
+	onerror: ((event: ErrorEvent) => void) | null = null;
 	onmessageerror: unknown = null;
 
 	terminated = false;
+	pulls = 0;
 	started?: FakeTrack;
 
 	#timestamp = 5_000_000; // the camera's own epoch, which the rewrite has to erase
 	#frames = 0;
-	#at = performance.now(); // frozen, so arrivals only move by arrivalStep
+	#at = now().since(Instant.ZERO).asMillis(); // frozen, so arrivals only move by arrivalStep
 
 	constructor() {
 		spawned.push(this);
-		this.#emit({ type: "ready", supported });
+		if (loadFails) queueMicrotask(() => this.onerror?.({ message: "404" } as ErrorEvent));
+		else this.#emit({ type: "ready", supported });
 	}
 
 	postMessage(msg: ToWorker): void {
@@ -35,10 +41,11 @@ class FakeWorker {
 			return;
 		}
 
+		this.pulls++;
 		this.#emit({
 			type: "frame",
 			frame: new FakeVideoFrame(this.#timestamp) as unknown as VideoFrame,
-			at: performance.timeOrigin + this.#at + this.#frames * arrivalStep,
+			at: origin().asUnixMillis() + this.#at + this.#frames * arrivalStep,
 		});
 		this.#timestamp += advance;
 		this.#frames += 1;
@@ -82,12 +89,14 @@ class FakeTrack {
 	}
 }
 
-// The capture worker is imported as an inlined blob URL, which the bun test loader can't resolve.
-mock.module("./capture-worker.ts?worker&inline", () => ({ default: FakeWorker }));
+// The capture worker is imported through a `?worklet` URL, which the bun test loader can't resolve.
+mock.module("./capture-worker.ts?worklet", () => ({ default: async () => "blob:fake-worker" }));
 
 Object.defineProperty(globalThis, "VideoFrame", { configurable: true, writable: true, value: FakeVideoFrame });
+Object.defineProperty(globalThis, "Worker", { configurable: true, writable: true, value: FakeWorker });
 
-const { TrackProcessor } = await import("./processor.ts");
+const { TrackProcessor, workerSupported } = await import("./processor.ts");
+const { assets } = await import("../assets.ts");
 
 test("captures through the worker, transferring a clone", async () => {
 	supported = true;
@@ -95,16 +104,21 @@ test("captures through the worker, transferring a clone", async () => {
 	arrivalStep = 0;
 	spawned.length = 0;
 
-	// The worker is constructed synchronously inside TrackProcessor, so bracket the whole call.
-	const before = performance.now() * 1000;
+	// Bracket the whole call, which spawns the worker.
+	const before = MediaClock.now().asMicros();
 
 	const track = new FakeTrack();
 	const stream = TrackProcessor(track as unknown as Parameters<typeof TrackProcessor>[0]);
 	const reader = stream.getReader();
+	// Opening the worker retains the device without asking it for a frame.
+	for (let i = 0; i < 20; i++) await Promise.resolve();
+	expect(spawned[0].pulls).toBe(0);
 
 	const first = await reader.read();
 	const second = await reader.read();
-	const after = performance.now() * 1000;
+	const after = MediaClock.now().asMicros();
+	for (let i = 0; i < 20; i++) await Promise.resolve();
+	expect(spawned[0].pulls).toBe(2);
 
 	expect(spawned).toHaveLength(1);
 	const worker = spawned[0];
@@ -115,7 +129,7 @@ test("captures through the worker, transferring a clone", async () => {
 	expect(worker.started).toBeDefined();
 	expect(worker.started).not.toBe(track);
 
-	// The camera's epoch is dropped: the first frame lands on the wall clock reading the worker took
+	// The camera's epoch is dropped: the first frame lands on the media clock reading the worker took
 	// when it read the frame, which is bounded by our own two readings.
 	expect(first.value?.timestamp).toBeGreaterThanOrEqual(before);
 	expect(first.value?.timestamp).toBeLessThanOrEqual(after);
@@ -166,8 +180,49 @@ test("falls back to arrival time when the source clock is stuck", async () => {
 
 	// Without the fallback all three would land on the same instant, and the encoder would see a
 	// stream of frames that never advances. Arrivals are 10ms apart, so the deltas are exact.
+	expect(Number.isInteger(first.value?.timestamp)).toBe(true);
 	expect((second.value?.timestamp ?? 0) - (first.value?.timestamp ?? 0)).toBe(10_000);
 	expect((third.value?.timestamp ?? 0) - (second.value?.timestamp ?? 0)).toBe(10_000);
 
 	await reader.cancel();
+});
+
+test("probes support again after assets() switches to hosted files", async () => {
+	spawned.length = 0;
+
+	// A strict CSP refuses the blob: worker, so the first probe fails, and the result is cached.
+	supported = false;
+	expect(await workerSupported()).toBe(false);
+	expect(await workerSupported()).toBe(false);
+	expect(spawned).toHaveLength(1);
+
+	// The hosted file loads, so a probe cached from the blob: attempt would be wrong.
+	Object.defineProperty(globalThis, "document", {
+		configurable: true,
+		writable: true,
+		value: { baseURI: "https://example.com/" },
+	});
+	assets("/moq/");
+	supported = true;
+	expect(await workerSupported()).toBe(true);
+	expect(spawned).toHaveLength(2);
+});
+
+test("fails loud when the hosted capture worker doesn't load", async () => {
+	spawned.length = 0;
+	supported = true;
+	loadFails = true;
+
+	// Still hosted from the previous test, so a missing file is a broken deploy, not a reason to
+	// quietly fall back to the <video> pipeline.
+	assets("/missing/");
+	await expect(workerSupported()).rejects.toThrow("hosted capture worker");
+
+	const track = new FakeTrack();
+	const stream = TrackProcessor(track as unknown as Parameters<typeof TrackProcessor>[0]);
+	await expect(stream.getReader().read()).rejects.toThrow("hosted capture worker");
+
+	expect(spawned).toHaveLength(2);
+	expect(spawned.every((worker) => worker.terminated)).toBe(true);
+	loadFails = false;
 });

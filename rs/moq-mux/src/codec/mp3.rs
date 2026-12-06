@@ -7,6 +7,7 @@
 
 use crate::catalog::hang::CatalogExt;
 use crate::container::Frame;
+use crate::import::track::Written;
 use moq_net::Timestamp;
 
 /// MP3 parsing errors.
@@ -35,6 +36,7 @@ pub enum Error {
 	ReservedSampleRate,
 }
 
+/// A result using this module's error type.
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Typed MP3 configuration parsed from an MPEG audio frame header.
@@ -91,20 +93,27 @@ impl Config {
 	}
 }
 
+/// How long the MPEG Layer III frame at the start of `data` plays, from its header: 1152 samples
+/// for MPEG-1, half that for MPEG-2 and 2.5. `None` when the header doesn't parse.
+pub(crate) fn duration(data: &[u8]) -> Option<Timestamp> {
+	let config = Config::parse(data).ok()?;
+	let samples = if (data[1] >> 3) & 0x03 == 0b11 { 1152 } else { 576 };
+	Timestamp::from_scale(samples, config.sample_rate.into()).ok()
+}
+
 /// MP3 importer.
 ///
 /// Publishes raw MP3 frames to a single moq track. Build it with [`new`](Self::new),
 /// passing the track producer and the [`catalog::Reserved`](crate::catalog::Reserved)
 /// it reserves its rendition from.
 ///
-/// Every MP3 frame is independently decodable, so [`decode`](Self::decode) marks only the first frame
-/// of each group a keyframe (the rest extend it): frames accumulate into the current group until the
-/// caller [`cut`](Self::cut)s or [`seek`](Self::seek)s. The [`import::Track`](crate::import::Track)
-/// facade passes that through, so boundaries are the caller's either way: cut per frame for one
-/// group per frame, or at a segment cadence to align with video. MP3 carries its config in band, so
-/// the rendition has no out-of-band description.
+/// Every MP3 frame is independently decodable, so [`decode`](Self::decode) marks only the first
+/// frame of each group a keyframe (the rest extend it): frames accumulate into the current group
+/// until the caller [`cut`](Self::cut)s. The
+/// [`import::Track`](crate::import::Track) facade cuts once a group holds 100 ms. MP3 carries its
+/// config in band, so the rendition has no out-of-band description.
 pub struct Import {
-	track: crate::container::Producer<crate::catalog::hang::Container, hang::catalog::AudioConfig>,
+	track: crate::container::Producer<crate::catalog::hang::Wire, hang::catalog::AudioConfig>,
 }
 
 impl Import {
@@ -120,7 +129,7 @@ impl Import {
 		tracing::debug!(name = ?track.name(), ?config, "starting track");
 		// The caller's config names the container; the writer is built from that same value so the
 		// wire cannot disagree with what the rendition advertises.
-		let wire = crate::catalog::hang::Container::try_from(&config)?;
+		let wire = crate::catalog::hang::Wire::try_from(&config)?;
 		// Build the writer before advertising the rendition: it is fallible (enrolling the track in
 		// the broadcast timeline can collide), and a rendition published for a track we then fail to
 		// produce would be advertised to consumers but never served.
@@ -133,25 +142,25 @@ impl Import {
 		self.track.track().demand()
 	}
 
-	/// Record a locally encoded frame's transport handoff for catalog jitter measurement.
-	pub fn flush(&mut self, timestamp: moq_net::Timestamp, now: std::time::Instant) -> crate::Result<()> {
-		self.track.flush(timestamp, now)
+	/// Finish the track, flushing the current group, and return the [`Finished`](crate::container::Finished)
+	/// track, which keeps it and its catalog rendition published.
+	///
+	/// A finish that fails drops the track instead, so it can't be retried.
+	pub fn finish(
+		self,
+	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire, hang::catalog::AudioConfig>> {
+		self.track.finish()
 	}
 
-	/// Finish the track, flushing the current group.
-	pub fn finish(&mut self) -> crate::Result<()> {
-		self.track.finish()?;
-		Ok(())
+	/// Close the current group at `end`, or without declaring an end when none is known, so the
+	/// producer doesn't extrapolate one from the gap before the last frame.
+	pub(crate) fn close(&mut self, end: Option<moq_net::Timestamp>) -> crate::Result<()> {
+		match end {
+			Some(end) => self.track.cut(Some(end)),
+			None => self.track.cut_unended(),
+		}
 	}
 
-	/// Abort the track with `err` instead of finishing it cleanly, so subscribers
-	/// see the real cause rather than [`moq_net::Error::Dropped`]. Consumes this importer.
-	pub fn abort(self, err: moq_net::Error) {
-		self.track.abort(err);
-	}
-
-	/// Publish what the track measured (bitrate, jitter) into the catalog rendition, filling only
-	/// the fields its config didn't supply.
 	/// Cut the current group at `end` without finishing the track.
 	pub fn cut(&mut self, end: Option<moq_net::Timestamp>) -> crate::Result<()> {
 		self.track.cut(end)?;
@@ -163,29 +172,30 @@ impl Import {
 		self.track.discontinuity()
 	}
 
-	/// Close the current group and open the next one at `sequence`.
-	pub fn seek(&mut self, sequence: u64) -> crate::Result<()> {
-		self.track.seek(sequence)?;
-		Ok(())
-	}
-
 	/// Publish one MP3 frame, stamping `pts` or a wall clock when absent.
 	///
 	/// MP3 is independently decodable, so the frame is marked a keyframe only when it starts a group
 	/// (see [`Producer::needs_keyframe`](crate::container::Producer::needs_keyframe)); otherwise it
-	/// extends the current group. The caller bounds groups via [`cut`](Self::cut) / [`seek`](Self::seek).
+	/// extends the current group. The caller bounds groups via [`cut`](Self::cut).
 	pub fn decode<B: moq_net::IntoBytes>(&mut self, frame: B, pts: Option<Timestamp>) -> crate::Result<()> {
+		self.write(frame.into_bytes(), pts).map(|_| ())
+	}
+
+	/// [`decode`](Self::decode), returning the frame's timestamp and how long it plays, if known.
+	pub(crate) fn write(&mut self, payload: bytes::Bytes, pts: Option<Timestamp>) -> crate::Result<Written> {
 		let timestamp = self.track.timestamp(pts)?;
 		// Only the first frame of each group is a keyframe, so the group spans until the caller cuts
 		// instead of opening one group (one QUIC stream) per packet.
 		let keyframe = self.track.needs_keyframe();
+		let duration = duration(&payload);
 		self.track.write(Frame {
 			timestamp,
-			payload: frame.into_bytes(),
+			decode: None,
+			payload,
 			keyframe,
 			duration: None,
 		})?;
-		Ok(())
+		Ok(Written { timestamp, duration })
 	}
 }
 
@@ -231,6 +241,20 @@ mod tests {
 		let header = [0xFF, 0xF3, 0x90, 0x44];
 		let cfg = Config::parse(&header).unwrap();
 		assert_eq!(cfg.sample_rate, 22050);
+	}
+
+	#[test]
+	fn mpeg2_frames_hold_half_the_samples() {
+		let micros = |header: [u8; 4]| {
+			std::time::Duration::try_from(duration(&header).unwrap())
+				.unwrap()
+				.as_micros()
+		};
+		// MPEG-1 at 48 kHz: 1152 samples.
+		assert_eq!(micros([0xFF, 0xFB, 0x94, 0x44]), 24_000);
+		// MPEG-2 at 24 kHz: 576 samples.
+		assert_eq!(micros([0xFF, 0xF3, 0x94, 0x44]), 24_000);
+		assert_eq!(duration(&[0xFF, 0xFD, 0x90, 0x44]), None, "a Layer II frame");
 	}
 
 	#[test]

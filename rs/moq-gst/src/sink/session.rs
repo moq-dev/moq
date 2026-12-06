@@ -13,7 +13,7 @@ use gst::glib;
 use gst::prelude::*;
 use gst::subclass::prelude::*;
 
-use hang::moq_net;
+use moq_tokio::connection::{Monitor, Observation, Phase};
 
 use super::MoqSink as Element;
 
@@ -33,7 +33,8 @@ pub(crate) static CAT: LazyLock<gst::DebugCategory> =
 /// `Disconnected` (a drop the reconnect loop is still retrying), so a consumer watching
 /// `notify::status` learns when a connection is newly established or permanently rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, glib::Enum)]
-#[enum_type(name = "GstMoqSinkConnectionStatus")]
+#[enum_type(name = "GstMoqConnectionStatus")]
+#[non_exhaustive]
 pub enum ConnectionStatus {
 	/// No live session: either the first connect is still pending or an established one dropped and a
 	/// reconnect is in flight.
@@ -43,8 +44,8 @@ pub enum ConnectionStatus {
 	/// A session is connected and publishing.
 	#[enum_value(name = "Connected: session established", nick = "connected")]
 	Connected,
-	/// The reconnect loop gave up permanently (an auth rejection, or a CONNECT status that isn't an
-	/// invitation to retry). Terminal.
+	/// The reconnect loop gave up permanently (a first session that failed or was refused before it
+	/// was healthy, or a bounded backoff that ran out). Terminal.
 	#[enum_value(name = "Failed: connection rejected, gave up", nick = "failed")]
 	Failed,
 }
@@ -91,7 +92,10 @@ impl Status {
 }
 
 /// Convert only transport metrics actually supplied by the active backend into the public property.
-fn connection_stats_structure(stats: moq_net::session::Stats) -> gst::Structure {
+fn connection_stats_structure(
+	stats: moq_net::session::Stats,
+	recv_rate: Option<moq_net::bandwidth::Rate>,
+) -> gst::Structure {
 	let mut structure = gst::Structure::new_empty("moq-connection-stats");
 	if let Some(rtt) = stats.rtt {
 		structure.set("rtt-us", u64::try_from(rtt.as_micros()).unwrap_or(u64::MAX));
@@ -103,7 +107,7 @@ fn connection_stats_structure(stats: moq_net::session::Stats) -> gst::Structure 
 		),
 		(
 			"estimated-recv-rate-bps",
-			stats.estimated_recv_rate.map(moq_net::bandwidth::Rate::as_bps),
+			recv_rate.map(moq_net::bandwidth::Rate::as_bps),
 		),
 		("bytes-sent", stats.bytes_sent),
 		("bytes-received", stats.bytes_received),
@@ -134,34 +138,29 @@ pub struct ResolvedSettings {
 	pub url: url::Url,
 	/// Name to publish the broadcast under.
 	pub broadcast: String,
-	/// Disable TLS certificate verification (local/dev use).
-	pub tls_disable_verify: bool,
-	/// QUIC idle timeout override.
-	pub quic_idle_timeout: Option<std::time::Duration>,
-	/// QUIC keep-alive override, including zero to disable it.
-	pub quic_keep_alive: Option<std::time::Duration>,
+	/// The shared connection properties resolved before startup.
+	pub connect: moq_tokio::connect::Config,
+	/// The shared QUIC properties resolved before startup.
+	pub quic: moq_tokio::quic::Config,
+	/// How long a published group stays cached with nobody reading it.
+	pub cache_expiry: std::time::Duration,
+}
+
+/// The origin the sink publishes on: a cache pool with the sink's idle window.
+pub(super) fn origin_config(settings: &ResolvedSettings) -> moq_net::origin::Config {
+	let mut config = moq_net::origin::Config::default();
+	config.pool = moq_net::cache::Pool::new(moq_net::cache::Config::default().with_expiry(settings.cache_expiry));
+	config
 }
 
 /// Builds the connect configuration with the sink's TLS and backoff overrides.
 pub(super) fn connect_config(settings: &ResolvedSettings) -> moq_tokio::connect::Config {
-	let mut config = moq_tokio::connect::Config::default();
-	config.tls.insecure = Some(settings.tls_disable_verify);
-	config.backoff.timeout = std::time::Duration::ZERO;
-	config
+	settings.connect.clone()
 }
 
 /// The QUIC transport overrides the sink exposes as properties.
 pub(super) fn quic_config(settings: &ResolvedSettings) -> moq_tokio::quic::Config {
-	let mut config = moq_tokio::quic::Config::default();
-	// The properties are optional and the config fields are not: an unset property
-	// leaves the library default rather than overriding it with one of its own.
-	if let Some(idle_timeout) = settings.quic_idle_timeout {
-		config.idle_timeout = idle_timeout;
-	}
-	if let Some(keep_alive) = settings.quic_keep_alive {
-		config.keep_alive = keep_alive;
-	}
-	config
+	settings.quic.clone()
 }
 
 /// Whether the publication is still open, and if not, how it ended.
@@ -251,8 +250,11 @@ impl SessionRegistration {
 /// `Session` (or the producers held by the element) tears it down.
 pub(crate) struct Session {
 	join: tokio::task::JoinHandle<()>,
-	/// The reconnect loop, held so [`stop`](Self::stop) can wait for it to end.
-	connection: moq_tokio::Connection,
+	/// The reconnect loop, held so [`stop`](Self::stop) can end it.
+	connection: moq_tokio::Connecting,
+	/// The client behind `connection`, closed by [`stop`](Self::stop) so the close reaches the
+	/// relay before the process exits rather than leaving it to time the connection out.
+	client: moq_tokio::Client,
 	status: Arc<Status>,
 	/// The live send-bitrate estimate, tracked across reconnects by the reconnect loop. Read directly
 	/// by the `estimated-send-rate` getter.
@@ -260,6 +262,9 @@ pub(crate) struct Session {
 	/// The live recv-bitrate estimate, tracked across reconnects by the reconnect loop. Read directly
 	/// by the `estimated-recv-rate` getter.
 	recv_bandwidth: moq_net::bandwidth::Consumer,
+	/// Divides this publication's send estimate among tracks that opt into a ceiling. The reconnect
+	/// handle owns the registry, so reservations and their probe target survive reconnects.
+	bandwidth: moq_net::bandwidth::Allocator,
 	connection_stats: moq_tokio::connection::Monitor,
 	/// This publication's completion. The task moves it to `Failed` on a fatal transport error, so the
 	/// pad streaming threads stop feeding a dead session without consulting the element.
@@ -267,23 +272,32 @@ pub(crate) struct Session {
 }
 
 impl Session {
-	/// Create the broadcast/catalog producers and spawn the connect task. Returns the producers for the
-	/// element to write into; the session task owns only the origin, the connection, and the status.
+	/// Create the route and catalog producer and spawn the connect task. Returns them for the element
+	/// to hold and write into; the session task owns only the origin, the connection, and the status.
 	pub fn start(
 		settings: ResolvedSettings,
 		element: glib::WeakRef<Element>,
 	) -> Result<(
 		Self,
 		SessionRegistration,
-		moq_net::broadcast::Producer,
+		moq_net::origin::Route,
 		moq_mux::catalog::Producer,
 	)> {
 		// Producer setup may touch tokio time (group eviction), so run it inside the runtime context.
 		let _rt = RUNTIME.enter();
 
-		let origin = moq_tokio::origin::spawn();
-		let mut broadcast = origin.publish(&settings.broadcast, moq_net::origin::Route::default())?;
-		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default())?;
+		let origin = moq_tokio::origin::spawn_config(origin_config(&settings));
+		// Each run is a new stream under a fresh identity, which the route mints: a restarted
+		// pipeline never resumes viewers into the old run's group sequence. Reconnects keep it.
+		let route = origin.route(&settings.broadcast, moq_net::origin::RouteOptions::default())?;
+		gst::info!(
+			CAT,
+			"publishing {} under identity {}",
+			settings.broadcast,
+			route.identity()
+		);
+		let catalog =
+			moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), moq_mux::catalog::Config::default())?;
 
 		let status = Arc::new(Status::default());
 		let completion = CompletionState::new();
@@ -291,9 +305,9 @@ impl Session {
 		// Publish through a background reconnect loop: connect, wait for close, reconnect with backoff.
 		// `timeout = 0` drops the give-up deadline so an unattended publisher outlives relay/QUIC
 		// outages of any length, which is the trade this element wants: a pipeline nobody is watching
-		// should still be publishing when the relay comes back. The loop still ends on the two answers
-		// a server states outright (an auth rejection, or a CONNECT status that isn't an invitation to
-		// retry), posting the bus error below. During an outage the pad threads keep writing (bounded
+		// should still be publishing when the relay comes back. The loop still ends when the relay
+		// never accepted a session, such as when it refuses the token, posting the bus error
+		// below. During an outage the pad threads keep writing (bounded
 		// by moq-net's per-group eviction) and the relay catches up from a group boundary on
 		// reconnect. A bounded policy is available via `ClientConfig::backoff`.
 		let client = connect_config(&settings)
@@ -303,13 +317,14 @@ impl Session {
 		// Persistent handles that survive reconnects; the getters read them without touching the loop.
 		let send_bandwidth = reconnect.send_bandwidth();
 		let recv_bandwidth = reconnect.recv_bandwidth();
+		let bandwidth = reconnect.allocator();
 		let connection_stats = reconnect.monitor();
 
 		// The task is spawned parked. An immediate auth rejection would otherwise race the element
 		// installing this session, and its bus error would be discarded for belonging to no live one.
 		let gate = Arc::new(tokio::sync::Notify::new());
 		let join = RUNTIME.spawn(forward(
-			reconnect.clone(),
+			Watched::new(&reconnect),
 			origin,
 			status.clone(),
 			completion.clone(),
@@ -321,14 +336,16 @@ impl Session {
 			Self {
 				join,
 				connection: reconnect,
+				client,
 				status,
 				send_bandwidth,
 				recv_bandwidth,
+				bandwidth,
 				connection_stats,
 				completion,
 			},
 			SessionRegistration { gate },
-			broadcast,
+			route,
 			catalog,
 		))
 	}
@@ -348,9 +365,21 @@ impl Session {
 		self.recv_bandwidth.peek().map_or(0, moq_net::bandwidth::Rate::as_bps)
 	}
 
+	/// The allocator shared by tracks published in this session.
+	pub fn bandwidth(&self) -> moq_net::bandwidth::Allocator {
+		self.bandwidth.clone()
+	}
+
+	#[cfg(test)]
+	pub(super) fn replace_bandwidth(&mut self, bandwidth: moq_net::bandwidth::Allocator) {
+		self.bandwidth = bandwidth;
+	}
+
 	/// Snapshot the current connection statistics, or None while disconnected.
 	pub fn connection_stats(&self) -> Option<gst::Structure> {
-		self.connection_stats.stats().map(connection_stats_structure)
+		self.connection_stats
+			.stats()
+			.map(|stats| connection_stats_structure(stats, self.recv_bandwidth.peek()))
 	}
 
 	/// Cumulative connects and disconnects recorded by the reconnect loop.
@@ -365,14 +394,18 @@ impl Session {
 
 	/// Stop the session: a clean local close, never an error. Returns once the reconnect loop has ended.
 	///
-	/// Aborting only cancels the loop at its next await point, and a worker may be mid-dial, generating
-	/// TLS randomness. A process exiting in that window (`gst-launch` right after NULL) races aws-lc's
-	/// exit destructors, which free its seed DRBG and then `abort()` a thread asking for more.
+	/// Aborting only cancels the loop at its next await point, and a worker may be mid-dial. Without the
+	/// wait, that dial outlives the state change an application waits on before it exits (`gst-launch`
+	/// right after NULL).
 	pub fn stop(self) {
-		// The status task goes first, so it never reports the loop's end as a failure.
 		self.join.abort();
-		self.connection.abort(moq_net::Error::Cancel);
-		let _ = crate::block_on(self.connection.closed());
+		self.connection
+			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		crate::block_on(async {
+			crate::connection::closed(&self.connection_stats).await;
+			// A clone, since `Drop` keeps the fields in place; it closes the shared endpoint.
+			self.client.clone().close().await;
+		});
 	}
 }
 
@@ -392,12 +425,12 @@ impl Drop for Session {
 /// only to `notify` the bitrate properties (the getters read the estimates directly). Each source is
 /// notified on its own change: a status edge notifies `status`/`connected`/`moq-version` together, a
 /// presence change notifies `sessions` and `connection-stats`, and a bitrate change notifies just that
-/// bitrate. The loop stops only on a terminal error (a non-retryable auth failure, or a bounded backoff's
-/// give-up), which the `Err` arm posts as a bus error.
-/// [`Session`] aborts this task on stop or drop, and dropping its own `Connection` handle with it quietly
+/// bitrate. The loop stops only on a terminal error (a first session that never became healthy, or a
+/// bounded backoff's give-up), which the `Err` arm posts as a bus error.
+/// [`Session`] aborts this task on stop or drop, and dropping its own `Connecting` handle with it quietly
 /// tears the loop down.
 async fn forward(
-	reconnect: moq_tokio::Connection,
+	reconnect: Watched,
 	origin: moq_net::origin::Producer,
 	status: Arc<Status>,
 	completion: CompletionHandle,
@@ -415,7 +448,7 @@ async fn wait_for_registration(registered: Arc<tokio::sync::Notify>) {
 }
 
 async fn forward_registered(
-	mut reconnect: moq_tokio::Connection,
+	reconnect: Watched,
 	origin: moq_net::origin::Producer,
 	status: Arc<Status>,
 	completion: CompletionHandle,
@@ -427,33 +460,50 @@ async fn forward_registered(
 	let _origin = origin;
 
 	// Persistent across reconnects; watched only to fire property notifications.
-	let mut send_bandwidth = reconnect.send_bandwidth();
-	let mut recv_bandwidth = reconnect.recv_bandwidth();
-	let mut connection_stats = reconnect.monitor();
+	let Watched {
+		mut send_bandwidth,
+		mut recv_bandwidth,
+		monitor,
+	} = reconnect;
+	let mut connection_stats = monitor.clone();
+	// None until the first observation, which reports too: a session may connect before
+	// registration ends.
+	let mut revision = None;
 
 	loop {
 		tokio::select! {
-			// Poll status first: on a terminal error it is ready immediately, so we exit rather than
-			// spinning on the bandwidth channels the loop closes as it stops.
+			// Poll the state first: once the loop stops it is ready immediately, so we exit rather
+			// than spinning on the bandwidth channels the loop closes as it stops.
 			biased;
 
-			result = reconnect.status() => match result {
-				Ok(state) => {
-					let connection = match state {
-						moq_tokio::Status::Connected => ConnectionStatus::Connected,
-						_ => ConnectionStatus::Disconnected,
+			result = next_state(&monitor, revision) => match result {
+				Ok(observed) if !matches!(observed.phase, Phase::Closed { .. }) => {
+					revision = Some(observed.revision);
+					// A GOAWAY's migration still serves on the old session.
+					let (connection, version) = match &observed.phase {
+						Phase::Connected { version, .. } | Phase::Migrating { version, .. } => {
+							(ConnectionStatus::Connected, Some(version.to_string()))
+						}
+						_ => (ConnectionStatus::Disconnected, None),
 					};
-					status.set(connection, reconnect.version().map(|v| v.to_string()));
-					match state {
-						moq_tokio::Status::Connected => gst::info!(CAT, "session connected"),
-						moq_tokio::Status::Disconnected => gst::warning!(CAT, "session disconnected, reconnecting"),
+					status.set(connection, version);
+					match observed.phase {
+						Phase::Connected { .. } => gst::info!(CAT, "session connected"),
+						Phase::Migrating { .. } => gst::info!(CAT, "session migrating after a GOAWAY"),
+						Phase::Disconnected { .. } => gst::warning!(CAT, "session disconnected, reconnecting"),
 						_ => {}
 					}
 					notify(&element, &["status", "connected", "moq-version", "connection-stats"]);
 				}
-				Err(err) => {
-					// The reconnect loop stopped on a terminal error (a non-retryable auth failure, or a
-					// bounded backoff's give-up). Ending the publication stops the pad threads feeding a
+				_ => {
+					// The closed phase tells a stop from a give-up. A stop is what `Session::stop` asked
+					// for: its abort cannot cancel a poll already in flight, so the loop's end can reach
+					// the task before the task ends. The loop closes its phase before its channel.
+					let Phase::Closed { failure: Some(err), .. } = monitor.state().phase else {
+						return;
+					};
+					// The reconnect loop stopped on a terminal error (a first session that never became
+					// healthy, or a bounded backoff's give-up). Ending the publication stops the pad threads feeding a
 					// dead session; losing that race means it already ended, so there is nothing to report.
 					let won = completion.fail();
 					status.set(ConnectionStatus::Failed, None);
@@ -477,16 +527,35 @@ async fn forward_registered(
 					Err(_) => return,
 				},
 			result = connection_stats.presence_changed() => match result {
-				Ok(_) => {
-					// A flap that lands back on the reported status (Connected -> Disconnected ->
-					// Connected) never wakes the status arm above, so refresh the cached version
-					// here or moq-version would keep the previous session's value.
-					status.set(status.status(), reconnect.version().map(|v| v.to_string()));
-					notify(&element, &["sessions", "connection-stats", "moq-version"]);
-				}
+				Ok(_) => notify(&element, &["sessions", "connection-stats"]),
 				Err(_) => return,
 			},
 		}
+	}
+}
+
+/// The persistent handles the status task watches, none of which keeps the reconnect loop alive.
+struct Watched {
+	send_bandwidth: moq_net::bandwidth::Consumer,
+	recv_bandwidth: moq_net::bandwidth::Consumer,
+	monitor: Monitor,
+}
+
+impl Watched {
+	fn new(connecting: &moq_tokio::Connecting) -> Self {
+		Self {
+			send_bandwidth: connecting.send_bandwidth(),
+			recv_bandwidth: connecting.recv_bandwidth(),
+			monitor: connecting.monitor(),
+		}
+	}
+}
+
+/// The connection's state at once the first time, then once it changes from revision `after`.
+async fn next_state(monitor: &Monitor, after: Option<u64>) -> moq_tokio::Result<Observation> {
+	match after {
+		None => Ok(monitor.state()),
+		Some(after) => monitor.state_changed(after).await,
 	}
 }
 
@@ -511,7 +580,7 @@ mod tests {
 		stats.rtt = Some(std::time::Duration::ZERO);
 		stats.bytes_sent = Some(0);
 		stats.packets_lost = Some(7);
-		let structure = connection_stats_structure(stats);
+		let structure = connection_stats_structure(stats, None);
 		assert_eq!(structure.get::<u64>("rtt-us"), Ok(0));
 		assert_eq!(structure.get::<u64>("bytes-sent"), Ok(0));
 		assert_eq!(structure.get::<u64>("packets-lost"), Ok(7));
@@ -530,27 +599,49 @@ mod tests {
 		assert_eq!(structure.get::<u64>("ended"), Ok(2));
 	}
 
-	fn started() -> (Session, moq_tokio::Connection) {
+	fn started_with_broadcast() -> (Session, moq_net::origin::Route) {
 		gst::init().unwrap();
 		let settings = ResolvedSettings {
 			url: "https://127.0.0.1:1".parse().unwrap(),
 			broadcast: "test".into(),
-			tls_disable_verify: false,
-			quic_idle_timeout: None,
-			quic_keep_alive: None,
+			connect: crate::connection::Settings::default().resolve().unwrap().0,
+			quic: Default::default(),
+			cache_expiry: moq_net::cache::DEFAULT_EXPIRY,
 		};
-		let (session, registration, _, _) = Session::start(settings, glib::WeakRef::new()).unwrap();
+		let (session, registration, route, _) = Session::start(settings, glib::WeakRef::new()).unwrap();
 		registration.mark_registered();
-		let connection = session.connection.clone();
-		(session, connection)
+		(session, route)
 	}
 
-	fn is_closed(connection: &moq_tokio::Connection) -> bool {
-		connection.poll_closed(&moq_net::kio::Waiter::noop()).is_ready()
+	fn started() -> (Session, Monitor) {
+		let (session, _) = started_with_broadcast();
+		let monitor = session.connection_stats.clone();
+		(session, monitor)
 	}
 
-	// A dial still running once the element reached NULL can outlive `main`, and aws-lc aborts the
-	// process when a thread asks it for randomness after its exit destructors ran.
+	fn announced_identity(route: &moq_net::origin::Route) -> moq_net::Identity {
+		assert!(route.is_announced());
+		route.identity()
+	}
+
+	// Under one identity, a restart whose old route lingers would resume viewers into the old run's groups.
+	#[test]
+	fn each_run_announces_a_new_identity() {
+		let (first, first_broadcast) = started_with_broadcast();
+		let first_identity = announced_identity(&first_broadcast);
+		first.stop();
+
+		let (second, second_broadcast) = started_with_broadcast();
+		assert_ne!(announced_identity(&second_broadcast), first_identity);
+		second.stop();
+	}
+
+	fn is_closed(monitor: &Monitor) -> bool {
+		matches!(monitor.state().phase, Phase::Closed { .. })
+	}
+
+	// A dial still running once the element reached NULL would outlive the state change an application
+	// waits on before it exits.
 	#[test]
 	fn stop_returns_after_the_reconnect_loop_ends() {
 		let (session, connection) = started();
@@ -581,6 +672,29 @@ mod tests {
 		let (session, connection) = started();
 		futures::executor::block_on(async move { session.stop() });
 		assert!(is_closed(&connection));
+	}
+
+	// The losing order of a stop: the status task polls only after the loop it follows has ended.
+	#[test]
+	fn a_local_stop_is_not_a_session_failure() {
+		let (session, monitor) = started();
+		let completion = session.completion();
+		let status = session.status().clone();
+		let watched = Watched::new(&session.connection);
+		session
+			.connection
+			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		crate::block_on(crate::connection::closed(&monitor));
+		crate::block_on(forward_registered(
+			watched,
+			moq_tokio::origin::spawn(),
+			status.clone(),
+			completion.clone(),
+			glib::WeakRef::new(),
+		));
+		assert!(completion.is_open(), "the stopped publication is not failed");
+		assert_ne!(status.status(), ConnectionStatus::Failed);
+		session.stop();
 	}
 
 	#[tokio::test]

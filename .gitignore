@@ -13,8 +13,14 @@
 /.claude/cache/
 /.claude/tmp/
 /.claude/worktrees/
+# quest's own checkouts (`quest worktree create`, /quest-spawn, and its Claude
+# Code worktree hooks) live under the main checkout's .worktrees/, for the same
+# reason.
+/.worktrees/
 
-# Per-worktree agent scratch (PR bodies, logs, notes); see the quest-start skill.
+# Per-checkout scratch output, such as benchmark logs and agent notes.
+/.tmp/
+# The old name, so a worktree's leftover scratch is never committed by accident.
 /.scratch/
 
 # IDE
@@ -43,12 +49,15 @@ node_modules
 
 # Except these test fixtures, which are committed.
 !rs/moq-mux/src/container/fmp4/test_data/*.mp4
+!rs/moq-audio/src/decode/test_data/*.mp4
 
 # Cloudflare Wrangler
 .wrangler/
 
 # VitePress pages generated from drafts/ by doc/.vitepress/drafts.ts
 /doc/draft/
+# The JS API reference generated from TSDoc by doc/.vitepress/api/
+/doc/lib/js/api/
 
 # We're using bun
 package-lock.json
@@ -63,7 +72,6 @@ __pycache__/
 # maturin develop drops uniffi bindings + cdylib here during editable
 # installs of the py/moq-ffi package.
 /py/moq-ffi/moq_ffi/_uniffi/
-
 
 # msys/cygwin crash dumps, from running the shell scripts on Windows.
 *.stackdump

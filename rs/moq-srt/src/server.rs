@@ -6,30 +6,31 @@
 //! one of two directions. The caller inspects [`Request::resource`] /
 //! [`Request::stream_id`], makes an authorization decision, and either:
 //!
-//! - **[`Request::Publish`]**: [`Publish::accept`] (ingest the connection's
-//!   MPEG-TS into an origin at a path) or [`Publish::reject`]. This is the
-//!   contribution path (OBS, ffmpeg).
-//! - **[`Request::Subscribe`]**: [`Subscribe::accept`] (re-mux a broadcast from
-//!   an origin back to MPEG-TS and stream it down to the caller) or
-//!   [`Subscribe::reject`]. This is the egress path: a player (VLC, ffmpeg) pulls
+//! - **[`Request::Publish`]**: [`Publish::accept`] with an [`Import`] (ingest the
+//!   connection's MPEG-TS into an origin at a path) or [`Publish::reject`]. This
+//!   is the contribution path (OBS, ffmpeg).
+//! - **[`Request::Play`]**: [`Play::accept`] with an [`Export`] (re-mux a broadcast
+//!   from an origin back to MPEG-TS and stream it down to the caller) or
+//!   [`Play::reject`]. This is the egress path: a player (VLC, ffmpeg) pulls
 //!   `srt://host:port?streamid=#!::r=<broadcast>,m=request`.
 //!
 //! This mirrors `moq-tokio`'s `Server` / `Request`, so the gateway stays
 //! unopinionated about auth: the embedder (e.g. a relay verifying the stream id
-//! as a JWT) owns that policy. For the unauthenticated convenience that accepts
-//! everything and routes by prefix, use [`crate::run`].
+//! as a JWT) owns that policy.
 
 use std::net::SocketAddr;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use futures::{SinkExt, StreamExt};
+use futures::{SinkExt, Stream, StreamExt};
 use moq_mux::container::Frame;
+use moq_net::clock::Instant;
 use moq_net::origin;
+use moq_net::transport::Wire;
 use srt_tokio::access::{AccessControlList, ConnectionMode, RejectReason, StandardAccessControlEntry};
-use srt_tokio::options::{PacketCount, SocketOptions, StreamId};
-use srt_tokio::{ConnectionRequest, SrtIncoming, SrtListener, SrtSocket};
+use srt_tokio::options::{KeySize, PacketCount, SocketOptions, StreamId};
+use srt_tokio::{ConnectionRequest, SocketStatistics, SrtIncoming, SrtListener, SrtSocket};
 
-use crate::{Program, Result};
+use crate::{Error, Passphrase, Program, Result};
 
 /// Why an SRT publish or subscribe was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,8 +59,26 @@ impl Reject {
 }
 
 /// Default SRT receive latency: the negotiated buffer that trades delay for loss
-/// recovery. Override per-server with [`Server::bind`]'s `latency` argument.
-pub(crate) const DEFAULT_LATENCY: Duration = Duration::from_millis(500);
+/// recovery. Override with [`Config::latency`].
+const DEFAULT_LATENCY: Duration = Duration::from_millis(500);
+
+/// How a [`Server`] listens or a [`Client`](crate::Client) calls.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Config {
+	/// SRT receive latency, negotiated at handshake time: the buffer that trades delay
+	/// for loss recovery. 500 ms by default. It doubles as the MPEG-TS egress delay,
+	/// for a [`Play`] or a client's publish, but no less than a second.
+	pub latency: Duration,
+}
+
+impl Default for Config {
+	fn default() -> Self {
+		Self {
+			latency: DEFAULT_LATENCY,
+		}
+	}
+}
 
 /// SRT payload size for egress: 7 MPEG-TS packets (7 x 188), the de-facto
 /// standard for TS-over-SRT and a clean fit under the typical SRT MTU.
@@ -134,10 +153,11 @@ struct Egress {
 impl Egress {
 	/// Pace one muxer frame, returning the SRT payloads it completed.
 	///
-	/// `discontinuity` is the muxer's counter for `frame`. A change means the
-	/// publisher rewound and the muxer restarted its program clock, so the anchor
-	/// this pacer holds now belongs to a timeline that no longer exists: mapping the
-	/// new generation through it puts every frame of the rewound span before the
+	/// `discontinuity` is the muxer's counter for `frame`. A change means the muxer
+	/// restarted its program clock (a marker breaking the timeline, or a switch to another
+	/// publisher identity, whose timeline starts wherever its own does), so the anchor
+	/// this pacer holds belongs to a timeline that no longer applies: mapping a new
+	/// generation that starts earlier through it puts every frame of that span before the
 	/// first packet, where the floor collapses all of them onto one instant and the
 	/// receiver sees the program stop until the media climbs back. Make the frame
 	/// the live edge instead, and pace the rest of the generation off it.
@@ -165,11 +185,54 @@ impl Egress {
 /// Match libsrt's standard send-buffer window.
 const SRT_BUFFER_PACKETS: PacketCount = PacketCount(8192);
 
+/// How often a connection reports its statistics, and so how stale its [`Wire`] counts run.
+/// srt-protocol drops the final report when a connection closes, so this also bounds the
+/// bytes of a connection's last moments that go uncounted; 200 ms is the shortest it accepts.
+const STATISTICS_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Size the sender's buffer, and report statistics often enough for [`track`].
+///
 /// srt-tokio defaults its sender to only 32 packets, so one large keyframe can
 /// evict an unsent packet and wedge its send queue behind the missing sequence
 /// number.
-pub(crate) fn configure_buffers(options: &mut SocketOptions) {
+pub(crate) fn configure(options: &mut SocketOptions) {
 	options.sender.buffer_size = SRT_BUFFER_PACKETS * options.session.max_segment_size;
+	options.session.statistics_interval = STATISTICS_INTERVAL;
+}
+
+/// The IPv4 and UDP header bytes srt-protocol adds to every packet it counts, whatever the
+/// address family, so subtracting them leaves the SRT packet.
+const IP_UDP_HEADERS: u64 = 20 + 8;
+
+/// A cumulative byte count of SRT packets, without the IP and UDP headers srt-protocol estimates.
+fn srt_bytes(all_bytes: u64, packets: u64) -> u64 {
+	all_bytes.saturating_sub(packets.saturating_mul(IP_UDP_HEADERS))
+}
+
+/// Record `socket`'s cumulative wire bytes on `wire`, from each statistics report until its
+/// connection ends.
+///
+/// The task holds only the report stream, which ends with the connection, so it outlives
+/// neither the socket nor the wait for the last report.
+pub(crate) fn track(socket: &mut SrtSocket, wire: Wire) -> tokio::task::JoinHandle<()> {
+	tokio::spawn(record(socket.statistics().clone(), wire))
+}
+
+/// Run `serve`, which owns the socket and drops it, then wait for `tracking` to apply the
+/// connection's last report, so an embedder that drops its stats guard once this returns
+/// has every report counted.
+pub(crate) async fn settled<T>(tracking: tokio::task::JoinHandle<()>, serve: impl Future<Output = T>) -> T {
+	let result = serve.await;
+	// The task only copies counters, so it ends with the connection and cannot fail.
+	let _ = tracking.await;
+	result
+}
+
+async fn record(mut reports: impl Stream<Item = SocketStatistics> + Unpin, wire: Wire) {
+	while let Some(stats) = reports.next().await {
+		wire.set_sent_bytes(srt_bytes(stats.tx_all_bytes, stats.tx_all_packets));
+		wire.set_received_bytes(srt_bytes(stats.rx_all_bytes, stats.rx_all_packets));
+	}
 }
 
 /// An SRT server that yields each incoming connection's pending request as a
@@ -183,19 +246,16 @@ pub struct Server {
 	_listener: SrtListener,
 	incoming: SrtIncoming,
 	local_addr: SocketAddr,
-	/// The negotiated SRT receive latency, reused as the egress skip threshold on
-	/// each [`Subscribe`] (see [`crate::ts::Subscriber::new`]).
+	/// The negotiated SRT receive latency, reused as the egress delay (at least a
+	/// second) on each [`Play`] (see [`crate::ts::Subscriber::new`]).
 	latency: Duration,
 }
 
 impl Server {
-	/// Bind an SRT listener on `addr` (SRT has no well-known port; 9000 is common).
-	///
-	/// `latency` is the SRT receive latency, negotiated at handshake time; pass
-	/// `None` for a sensible default (500ms). It doubles as the egress skip
-	/// threshold for [`Subscribe`] requests.
-	pub async fn bind(addr: SocketAddr, latency: impl Into<Option<Duration>>) -> Result<Self> {
-		let latency = latency.into().unwrap_or(DEFAULT_LATENCY);
+	/// Bind an SRT listener on `addr` (SRT has no well-known port; 9000 is common), as
+	/// `config` says.
+	pub async fn bind(addr: SocketAddr, config: Config) -> Result<Self> {
+		let Config { latency } = config;
 
 		// srt-tokio refuses to listen on port 0 and never reports the port it bound,
 		// so bind the UDP socket first (with srt-tokio's own buffer sizing) and hand
@@ -208,7 +268,7 @@ impl Server {
 		let (listener, incoming) = SrtListener::builder()
 			.socket(socket)
 			.latency(latency)
-			.set(configure_buffers)
+			.set(configure)
 			.bind(local_addr)
 			.await?;
 		Ok(Self {
@@ -224,7 +284,7 @@ impl Server {
 		self.local_addr
 	}
 
-	/// Wait for the next connection that wants to publish or subscribe.
+	/// Wait for the next connection that wants to publish or play.
 	///
 	/// Connections whose stream id can't be routed (no usable resource name) are
 	/// rejected internally and skipped, so every [`Request`] returned is
@@ -246,14 +306,11 @@ impl Server {
 				stream_id,
 				peer,
 				latency: self.latency,
-				max_age: None,
-				bandwidth: moq_net::bandwidth::Allocator::unlimited(),
-				program: None,
 			};
 
 			// `m=request` reads a broadcast out; everything else publishes one in.
 			return Some(match mode {
-				ConnectionMode::Request => Request::Subscribe(Subscribe(pending)),
+				ConnectionMode::Request => Request::Play(Play(pending)),
 				_ => Request::Publish(Publish(pending)),
 			});
 		}
@@ -273,20 +330,35 @@ struct Pending {
 	/// fields out of it (e.g. a token in `u=` or a custom key).
 	stream_id: Option<String>,
 	peer: SocketAddr,
-	/// The SRT receive latency, reused as the egress skip threshold on a subscribe.
+	/// The SRT receive latency, reused as the egress delay (at least a second) on a play.
 	latency: Duration,
-	/// Retention declared on the media tracks an ingest mints, or `None` for hang's own
-	/// default. Override with [`Publish::with_max_age`].
-	max_age: Option<Duration>,
-	/// Connection allocator each ingested track claims its peak-hold bitrate on.
-	/// Override with [`Publish::with_bandwidth`].
-	bandwidth: moq_net::bandwidth::Allocator,
-	/// The programs of a multiplex an ingest publishes. Override with [`Publish::with_program`].
-	program: Option<Program>,
+}
+
+impl Pending {
+	/// Complete the handshake, encrypting with `passphrase` when there is one. Fails, and the
+	/// caller is refused, when the caller's encryption does not match.
+	async fn accept(self, passphrase: Option<&Passphrase>) -> Result<SrtSocket> {
+		let key_size = self.request.key_size();
+		let keys = match passphrase {
+			Some(passphrase) => Some(passphrase.key_settings(key_size)),
+			// srt-protocol panics accepting an encrypted caller without a passphrase, so one that
+			// advertises its key size is refused here. A caller advertising none (libsrt without
+			// `pbkeylen`) is indistinguishable from a plaintext one until the panic.
+			None if key_size != KeySize::Unspecified => {
+				let unsecure = RejectReason::Core(srt_protocol::packet::CoreRejectReason::Unsecure);
+				if let Err(err) = self.request.reject(unsecure).await {
+					tracing::debug!(peer = %self.peer, %err, "failed to send SRT rejection");
+				}
+				return Err(Error::Encrypted);
+			}
+			None => None,
+		};
+		Ok(self.request.accept(keys).await?)
+	}
 }
 
 /// What an accepted SRT connection wants: to contribute media ([`Publish`]) or to
-/// view it ([`Subscribe`]).
+/// view it ([`Play`]).
 ///
 /// Yielded by [`Server::accept`], classified by the stream id's `m=` mode.
 /// Inspect [`resource`](Self::resource) / [`stream_id`](Self::stream_id), then
@@ -296,8 +368,8 @@ struct Pending {
 pub enum Request {
 	/// A client pushing media in (OBS, ffmpeg). Ingest it with [`Publish::accept`].
 	Publish(Publish),
-	/// A client pulling media out (VLC, ffmpeg). Serve it with [`Subscribe::accept`].
-	Subscribe(Subscribe),
+	/// A client pulling media out (VLC, ffmpeg) with `m=request`. Serve it with [`Play::accept`].
+	Play(Play),
 }
 
 impl Request {
@@ -306,7 +378,7 @@ impl Request {
 	pub fn resource(&self) -> &str {
 		match self {
 			Request::Publish(r) => r.resource(),
-			Request::Subscribe(r) => r.resource(),
+			Request::Play(r) => r.resource(),
 		}
 	}
 
@@ -314,7 +386,7 @@ impl Request {
 	pub fn stream_id(&self) -> Option<&str> {
 		match self {
 			Request::Publish(r) => r.stream_id(),
-			Request::Subscribe(r) => r.stream_id(),
+			Request::Play(r) => r.stream_id(),
 		}
 	}
 
@@ -322,7 +394,7 @@ impl Request {
 	pub fn peer(&self) -> SocketAddr {
 		match self {
 			Request::Publish(r) => r.peer(),
-			Request::Subscribe(r) => r.peer(),
+			Request::Play(r) => r.peer(),
 		}
 	}
 }
@@ -355,54 +427,38 @@ impl Publish {
 		self.0.peer
 	}
 
-	/// Set how long relays keep a non-latest group of this publish's media tracks
-	/// fetchable. `None` keeps hang's own default.
+	/// Accept the publish: announce the [`Import`]'s broadcast in its publisher and pump the
+	/// connection's MPEG-TS into it, published as its ingest says, until the client disconnects.
 	///
-	/// A retention budget, not a delivery one: it never makes a subscriber play further
-	/// behind live, it caps how far back a FETCH can still reach. The default suits a
-	/// segmented egress (HLS/DASH) reading the broadcast downstream, which may only
-	/// advertise segments that are still fetchable. Lower it when nothing reads history
-	/// and the memory matters.
-	///
-	/// Unrelated to the SRT receive latency [`Server::bind`] negotiates, which is a
-	/// transport buffer on this hop.
-	pub fn with_max_age(mut self, max_age: impl Into<Option<Duration>>) -> Self {
-		self.0.max_age = max_age.into();
-		self
-	}
-
-	/// Claim each ingested track's peak-hold catalog bitrate on `bandwidth`.
-	///
-	/// A passthrough import has no configured ceiling, so it reserves the measured
-	/// maximum instead. A co-resident encoder then targets what is left of the
-	/// uplink. Unlimited (the default) claims nothing a sender can follow.
-	pub fn with_bandwidth(mut self, bandwidth: moq_net::bandwidth::Allocator) -> Self {
-		self.0.bandwidth = bandwidth;
-		self
-	}
-
-	/// Publish one program of a multi-program feed, or each as its own broadcast under the
-	/// accepted path. `None` (the default) fails an ingest whose PAT lists more than one.
-	pub fn with_program(mut self, program: impl Into<Option<Program>>) -> Self {
-		self.0.program = program.into();
-		self
-	}
-
-	/// Accept the publish: announce a broadcast at `path` in `origin` and pump the
-	/// connection's MPEG-TS into it until the client disconnects.
-	///
-	/// `origin` is whatever the caller wants the media published into (e.g. a
+	/// The publisher is whatever the caller wants the media published into (e.g. a
 	/// relay's shared origin, optionally scoped per the authenticated token). This
 	/// future resolves when the connection ends, so callers usually run it on its
 	/// own task.
-	pub async fn accept(self, origin: &origin::Producer, path: impl moq_net::AsPath) -> Result<()> {
-		let path = path.as_path();
-		let socket = self.0.request.accept(None).await?;
-		tracing::info!(peer = %self.0.peer, %path, "SRT publish accepted");
-		let config = moq_mux::catalog::Config::default()
-			.with_max_age(self.0.max_age)
-			.with_bandwidth(self.0.bandwidth);
-		serve_publish(origin, path.as_str(), socket, config, self.0.program).await
+	///
+	/// Once the stream ends, the finished broadcast stays up for the ingest's
+	/// [linger](moq_mux::Ingest::linger), and the future resolves after that. Dropping the
+	/// future ends the linger early. A socket or demux error closes the broadcast at once.
+	///
+	/// The ingest's max age is unrelated to the SRT receive latency [`Server::bind`]
+	/// negotiates, which is a transport buffer on this hop.
+	pub async fn accept(self, import: Import<'_>) -> Result<()> {
+		let Import {
+			publisher,
+			broadcast,
+			ingest,
+			program,
+			wire,
+			passphrase,
+		} = import;
+		let peer = self.0.peer;
+		let mut socket = self.0.accept(passphrase.as_ref()).await?;
+		tracing::info!(%peer, path = %broadcast, encrypted = passphrase.is_some(), "SRT publish accepted");
+		let tracking = track(&mut socket, wire);
+		settled(
+			tracking,
+			serve_publish(publisher, broadcast.as_str(), socket, &ingest, program),
+		)
+		.await
 	}
 
 	/// Reject the publish with a verdict the client can distinguish on the wire.
@@ -415,15 +471,15 @@ impl Publish {
 	}
 }
 
-/// A pending SRT subscribe (egress), waiting on the caller to authorize it.
+/// A pending SRT play (egress, `m=request`), waiting on the caller to authorize it.
 ///
 /// The viewing counterpart of [`Publish`]: inspect [`resource`](Self::resource) /
 /// [`stream_id`](Self::stream_id), then [`accept`](Self::accept) to serve a
 /// broadcast from an origin down to the caller, or [`reject`](Self::reject) it.
 /// Dropping it without either drops the connection.
-pub struct Subscribe(Pending);
+pub struct Play(Pending);
 
-impl Subscribe {
+impl Play {
 	/// The resource name to route on (the stream id's `r=` value, or the raw
 	/// stream id).
 	pub fn resource(&self) -> &str {
@@ -443,25 +499,116 @@ impl Subscribe {
 		self.0.peer
 	}
 
-	/// Accept the subscribe: resolve the broadcast at `path` in `origin`, re-mux
+	/// Accept the play: resolve the [`Export`]'s broadcast in its subscriber, re-mux
 	/// it to MPEG-TS, and stream it down to the caller until either side ends.
 	///
 	/// Waits for the broadcast to be announced (so a caller may connect before the
 	/// publisher), cancelling cleanly if the caller disconnects first. This future
 	/// resolves when playback ends, so callers usually run it on its own task.
-	pub async fn accept(self, origin: &origin::Consumer, path: impl moq_net::AsPath) -> Result<()> {
-		let path = path.as_path();
-		let socket = self.0.request.accept(None).await?;
-		tracing::info!(peer = %self.0.peer, %path, "SRT subscribe accepted");
-		serve_subscribe(origin, path.as_str(), socket, self.0.latency).await
+	pub async fn accept(self, export: Export<'_>) -> Result<()> {
+		let (peer, latency) = (self.0.peer, self.0.latency);
+		let mut socket = self.0.accept(export.passphrase.as_ref()).await?;
+		let tracking = track(&mut socket, export.wire.clone());
+		let encrypted = export.passphrase.is_some();
+		tracing::info!(%peer, path = %export.broadcast, encrypted, "SRT play accepted");
+		let options = crate::ts::Options {
+			latency,
+			follow: export.follow,
+			stitch: export.stitch,
+		};
+		settled(
+			tracking,
+			serve_subscribe(export.subscriber, export.broadcast.as_str(), socket, options),
+		)
+		.await
 	}
 
-	/// Reject the subscribe with a verdict the client can distinguish on the wire.
+	/// Reject the play with a verdict the client can distinguish on the wire.
 	///
 	/// As with a publish, the [`Server`] has to outlive the client's handshake for
 	/// the verdict to reach the wire.
 	pub async fn reject(self, reason: Reject) -> Result<()> {
 		Ok(self.0.request.reject(reason.reason()).await?)
+	}
+}
+
+/// Where and how an SRT ingest publishes: [`Publish::accept`], or [`Client::pull`](crate::Client::pull).
+#[non_exhaustive]
+pub struct Import<'a> {
+	/// The producer the media is published into.
+	pub publisher: &'a origin::Producer,
+	/// The broadcast to publish, relative to the producer's root.
+	pub broadcast: moq_net::Path,
+	/// How the ingested broadcast is published.
+	pub ingest: moq_mux::Ingest,
+	/// Publish one program of a multi-program feed, or each as its own broadcast under
+	/// [`broadcast`](Self::broadcast). `None` (the default) fails an ingest whose PAT lists
+	/// more than one.
+	pub program: Option<Program>,
+	/// Where the connection's wire bytes are counted, which an embedder registers a clone of
+	/// with [`stats::Session::wire`](moq_net::stats::Session::wire) before accepting, and holds the
+	/// guard it returns until the accepting future resolves, since dropping it ends the registration.
+	/// It holds SRT packet bytes, headers and retransmits included, without IP and UDP.
+	pub wire: Wire,
+	/// The passphrase the connection encrypts with, or `None` (the default) for plaintext.
+	/// A caller whose encryption does not match is refused during the handshake, except an
+	/// encrypted caller advertising no key size accepted with `None` (see the crate docs).
+	pub passphrase: Option<Passphrase>,
+}
+
+impl<'a> Import<'a> {
+	/// Publish into `publisher` under `broadcast` with the default [`Ingest`](moq_mux::Ingest),
+	/// refusing a multiplex.
+	pub fn new(publisher: &'a origin::Producer, broadcast: impl Into<moq_net::Path>) -> Self {
+		Self {
+			publisher,
+			broadcast: broadcast.into(),
+			ingest: moq_mux::Ingest::default(),
+			program: None,
+			wire: Wire::new(),
+			passphrase: None,
+		}
+	}
+}
+
+/// Where and how an SRT egress reads its broadcast: [`Play::accept`], or
+/// [`Client::publish`](crate::Client::publish).
+#[non_exhaustive]
+pub struct Export<'a> {
+	/// The consumer the broadcast is read from.
+	pub subscriber: &'a origin::Consumer,
+	/// The broadcast to send, relative to the consumer's root.
+	pub broadcast: moq_net::Path,
+	/// How long to wait for the same publisher identity, or when [stitching](Self::stitch) a
+	/// replacement, to come back once the broadcast ends, carrying on with the same stream.
+	/// Zero (the default) follows only an identity already serving, else ends the stream.
+	pub follow: Duration,
+	/// Follow another publisher identity replacing the broadcast, as a full program switch on
+	/// the same SRT connection. Off by default, which ends the stream with
+	/// [`moq_mux::Error::Replaced`].
+	pub stitch: bool,
+	/// Where the connection's wire bytes are counted, which an embedder registers a clone of
+	/// with [`stats::Session::wire`](moq_net::stats::Session::wire) before accepting, and holds the
+	/// guard it returns until the accepting future resolves, since dropping it ends the registration.
+	/// It holds SRT packet bytes, headers and retransmits included, without IP and UDP.
+	pub wire: Wire,
+	/// The passphrase the connection encrypts with, or `None` (the default) for plaintext.
+	/// A caller whose encryption does not match is refused during the handshake, except an
+	/// encrypted caller advertising no key size accepted with `None` (see the crate docs).
+	pub passphrase: Option<Passphrase>,
+}
+
+impl<'a> Export<'a> {
+	/// Send `broadcast` from `subscriber`, ending the stream when its publisher does.
+	pub fn new(subscriber: &'a origin::Consumer, broadcast: impl Into<moq_net::Path>) -> Self {
+		Self {
+			subscriber,
+			broadcast: broadcast.into(),
+			follow: Duration::ZERO,
+			stitch: false,
+			wire: Wire::new(),
+			passphrase: None,
+		}
 	}
 }
 
@@ -473,17 +620,18 @@ async fn reject_log(request: ConnectionRequest, reason: Reject, peer: SocketAddr
 	}
 }
 
-/// Pump one accepted SRT socket's MPEG-TS payload into the origin (`m=publish`).
+/// Pump one accepted SRT socket's MPEG-TS payload into the origin (`m=publish`), publishing
+/// `program` of a multiplex.
 pub(crate) async fn serve_publish(
 	origin: &origin::Producer,
 	path: &str,
 	mut socket: SrtSocket,
-	config: moq_mux::catalog::Config,
+	ingest: &moq_mux::Ingest,
 	program: Option<Program>,
 ) -> Result<()> {
 	use futures::TryStreamExt;
 
-	let mut publisher = crate::ts::Publisher::new(origin, path, config, program)?;
+	let mut publisher = crate::ts::Publisher::new(origin, path, ingest.catalog(), program)?;
 
 	// Run the read/feed loop so an error surfaces here instead of unwinding past
 	// the publisher, which would drop it (and its tracks) with a bare Error::Dropped.
@@ -495,13 +643,22 @@ pub(crate) async fn serve_publish(
 	}
 	.await;
 
-	match &result {
-		// Clean end (the caller closed): flush the final groups.
-		Ok(()) => publisher.finish()?,
-		// The socket or demux failed: abort with the real cause so subscribers see it.
-		Err(err) => publisher.abort(moq_net::Error::Transport(err.to_string())),
+	match result {
+		// The stream ended: serve the finished broadcasts for the linger, so a subscriber
+		// that arrives after the end still gets the tail. srt-tokio ends the stream the same
+		// way for a shutdown and a peer gone silent, so both count as clean here; the
+		// media up to that point is complete either way.
+		Ok(()) => {
+			drop(socket);
+			let linger = ingest.linger;
+			let publisher = publisher.finish(linger)?;
+			tracing::info!(%path, ?linger, "SRT ingest ended, serving the finished broadcast");
+			publisher.wait().await;
+			Ok(())
+		}
+		// The socket or demux failed: returning drops the publisher's tracks unfinished.
+		Err(err) => Err(err),
 	}
-	result
 }
 
 /// Mux the requested broadcast back to MPEG-TS and stream it to the SRT caller
@@ -514,9 +671,9 @@ pub(crate) async fn serve_subscribe(
 	origin: &origin::Consumer,
 	path: &str,
 	mut socket: SrtSocket,
-	latency: Duration,
+	options: crate::ts::Options,
 ) -> Result<()> {
-	// Resolve the broadcast, but watch the socket while we wait: `routed`
+	// Resolve the broadcast, but watch the socket while we wait: following it
 	// parks forever for a stream that is never published, and nothing else polls the
 	// socket during that wait, so without this a caller who requests a non-existent
 	// stream (or hangs up before it starts) would leak this task and its socket.
@@ -526,26 +683,40 @@ pub(crate) async fn serve_subscribe(
 			tracing::debug!(%path, "SRT subscribe closed before its broadcast was available");
 			return Ok(());
 		}
-		subscriber = crate::ts::Subscriber::new(origin, path, latency) => subscriber?,
+		subscriber = crate::ts::Subscriber::new(origin, path, options) => subscriber?,
 	};
 
 	let Some(mut subscriber) = subscriber else {
-		tracing::warn!(%path, "SRT subscribe for an unroutable broadcast");
+		tracing::debug!(%path, "SRT subscribe for an unroutable broadcast");
 		return Ok(());
 	};
 
 	let mut egress = Egress::default();
-	while let Some(frame) = subscriber.next().await? {
-		// Sample the muxer's generation alongside the frame it describes, so a
-		// publisher rewind re-anchors the pacing rather than mapping the new timeline
-		// through the old anchor.
-		for chunk in egress.push(&frame, subscriber.discontinuity(), Instant::now()) {
-			socket.send(chunk).await?;
+	loop {
+		// Keep watching the socket: a follow can hold `next` for as long as it is set, and
+		// nothing is sent meanwhile, so a caller who hangs up would otherwise hold the task.
+		let next = tokio::select! {
+			biased;
+			_ = wait_closed(&mut socket) => {
+				tracing::debug!(%path, "SRT subscribe closed by the caller");
+				return Ok(());
+			}
+			next = subscriber.next() => next?,
+		};
+		let Some(frame) = next else {
+			break;
+		};
+		// Sample the muxer's generation alongside the frame it describes, so a new
+		// program clock re-anchors the pacing rather than mapping the new timeline
+		// through the old anchor. srt-tokio paces on std's clock, where a late payload
+		// keeps its past instant, so TSBPD still sees its spacing from its neighbors.
+		for (at, payload) in egress.push(&frame, subscriber.discontinuity(), moq_net::clock::Instant::now()) {
+			socket.send((at.into_std(), payload)).await?;
 		}
 	}
 
-	if let Some(chunk) = egress.flush() {
-		socket.send(chunk).await?;
+	if let Some((at, payload)) = egress.flush() {
+		socket.send((at.into_std(), payload)).await?;
 	}
 	socket.close().await?;
 
@@ -567,7 +738,7 @@ fn clamp_to_floor(send_at: Instant, floor: &mut Option<Instant>) -> Instant {
 
 /// Resolve once the SRT caller hangs up (a clean close or an error), draining and
 /// ignoring any unexpected inbound packets. A subscribe caller normally sends
-/// nothing, so this is purely a disconnect signal to race against the announce wait.
+/// nothing, so this is purely a disconnect signal to race against waiting on the broadcast.
 async fn wait_closed(socket: &mut SrtSocket) {
 	use futures::TryStreamExt;
 	while let Ok(Some(_)) = socket.try_next().await {}
@@ -608,27 +779,17 @@ fn parse_stream_id(stream_id: Option<&StreamId>) -> Option<(String, ConnectionMo
 
 #[cfg(test)]
 mod tests {
+
 	use super::*;
 	use bytes::Bytes;
 	use std::time::Duration;
-
-	#[test]
-	fn send_buffer_uses_standard_srt_window() {
-		let mut options = SocketOptions::default();
-		configure_buffers(&mut options);
-
-		assert_eq!(
-			options.sender.buffer_size,
-			SRT_BUFFER_PACKETS * options.session.max_segment_size
-		);
-	}
 
 	/// Regression for #2978: a frame that completes a chunk must not re-stamp bytes
 	/// already buffered from an earlier pacing instant.
 	#[test]
 	fn chunker_flushes_before_the_pacing_instant_changes() {
-		let first = Instant::now();
-		let second = first + Duration::from_millis(25);
+		let first = moq_net::clock::Instant::now();
+		let second = first.saturating_add(Duration::from_millis(25));
 		let mut chunker = SrtChunker::default();
 
 		assert!(chunker.push(first, &[1; 188]).is_empty());
@@ -647,14 +808,19 @@ mod tests {
 
 	/// Regression: srt-tokio's 32-packet default sender buffer evicts unsent packets
 	/// once a burst overflows it, wedging the connection within the first few messages
-	/// (see [`configure_buffers`]).
+	/// (see [`configure`]).
 	#[tokio::test]
 	async fn accepted_socket_sends_a_burst_larger_than_srt_tokio_default() {
 		// TSBPD holds every payload for the negotiated latency before releasing it, so
 		// ask for a short one: this asserts buffering, not delay.
-		let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), Duration::from_millis(50))
-			.await
-			.unwrap();
+		let mut server = Server::bind(
+			"127.0.0.1:0".parse().unwrap(),
+			Config {
+				latency: Duration::from_millis(50),
+			},
+		)
+		.await
+		.unwrap();
 		let addr = server.local_addr();
 		let caller = tokio::spawn(async move {
 			SrtSocket::builder()
@@ -664,10 +830,10 @@ mod tests {
 		});
 
 		let request = server.accept().await.expect("an SRT request");
-		let Request::Subscribe(subscribe) = request else {
-			panic!("m=request must create a subscribe request");
+		let Request::Play(play) = request else {
+			panic!("m=request must create a play request");
 		};
-		let mut sender = subscribe.0.request.accept(None).await.unwrap();
+		let mut sender = play.0.request.accept(None).await.unwrap();
 		let mut receiver = caller.await.unwrap();
 
 		// Several times srt-tokio's 32-packet default, which stalls before the tenth
@@ -678,13 +844,16 @@ mod tests {
 		const MESSAGES: usize = 128;
 		for sequence in 0..MESSAGES {
 			sender
-				.send((Instant::now(), Bytes::copy_from_slice(&sequence.to_be_bytes())))
+				.send((
+					kio::clock::now().into_std(),
+					Bytes::copy_from_slice(&sequence.to_be_bytes()),
+				))
 				.await
 				.unwrap();
 		}
 
 		for sequence in 0..MESSAGES {
-			let (_, payload) = tokio::time::timeout(Duration::from_secs(3), receiver.next())
+			let (_, payload) = kio::clock::timeout(Duration::from_secs(3), receiver.next())
 				.await
 				.expect("SRT sender stalled after its small default buffer overflowed")
 				.expect("SRT sender closed before the burst finished")
@@ -693,48 +862,139 @@ mod tests {
 		}
 	}
 
-	/// One muxer frame of `payload` bytes at `micros` of media time.
-	fn frame(micros: u64, payload: &[u8]) -> Frame {
-		Frame {
-			timestamp: moq_net::Timestamp::from_micros(micros).unwrap(),
-			duration: None,
-			payload: Bytes::copy_from_slice(payload),
-			keyframe: false,
-		}
+	/// A report counting `packets` packets of `payload` SRT payload bytes each, the way
+	/// srt-protocol does: IPv4, UDP, and SRT headers included.
+	fn report(packets: u64, payload: u64) -> SocketStatistics {
+		let mut stats = SocketStatistics::default();
+		stats.tx_all_packets = packets;
+		stats.tx_all_bytes = packets * (payload + 44);
+		stats.rx_all_packets = 2 * packets;
+		stats.rx_all_bytes = 2 * packets * (payload + 44);
+		stats
 	}
 
-	/// Regression: a reordered frame paced before the first packet must be clamped up
-	/// to it, not transmitted with an earlier SRT timestamp. Reproduces the tune-in
-	/// sequence a looping TS source triggers intermittently: a fast first delivery
-	/// leaves the anchor at the live edge, then a newer frame re-anchors and an older
-	/// (reordered) frame paces behind it -- below the first packet, which would
-	/// underflow the receiver's u32 timestamp and stall in-order delivery after ~one
-	/// packet.
-	#[test]
-	fn reordered_frame_is_clamped_to_the_first_packet() {
-		use moq_net::Timestamp;
-		let ms = |m: u64| Timestamp::from_micros(m * 1_000).unwrap();
+	/// Each report replaces the last, a count short of its own headers never underflows, and the
+	/// final report stays after the stream ends.
+	#[tokio::test]
+	async fn wire_counts_srt_packets_without_ip_and_udp() {
+		let wire = Wire::new();
+		let mut short = SocketStatistics::default();
+		short.tx_all_bytes = 10;
+		short.tx_all_packets = 1;
+		record(futures::stream::iter([report(2, 1316), short]), wire.clone()).await;
+		assert_eq!((wire.sent_bytes(), wire.received_bytes()), (0, 0));
 
-		// Drive pace + clamp exactly like `serve_subscribe`, with controlled `now`s so
-		// the second frame re-anchors (its media outruns wall-clock) and the third is a
-		// reorder whose media trails the new anchor.
-		let start = Instant::now();
-		let mut pacer = moq_mux::Pacer::default();
-		let mut floor = None;
+		record(futures::stream::iter([report(2, 1316), report(3, 1316)]), wire.clone()).await;
+		// 16 bytes of SRT header per packet, and nothing of IP or UDP.
+		assert_eq!(wire.sent_bytes(), 3 * (1316 + 16));
+		assert_eq!(wire.received_bytes(), 6 * (1316 + 16));
+	}
 
-		// i0: first frame, delivered ~instantly -> stamped at the live edge.
-		let first = clamp_to_floor(pacer.pace(ms(1_400), start), &mut floor);
-		// i1: 83ms newer in media, produced ~1ms later -> re-anchors to `now`.
-		let _ = clamp_to_floor(pacer.pace(ms(1_483), start + Duration::from_millis(1)), &mut floor);
-		// i2: a reordered B-frame 41ms behind the new anchor.
-		let unclamped = pacer.pace(ms(1_442), start + Duration::from_millis(2));
-		let clamped = clamp_to_floor(unclamped, &mut floor);
+	/// A play's connection counts at least the SRT packets of the payload it sent.
+	/// srt-protocol's own data-only counters give the ground truth: payload plus a 16 byte SRT
+	/// header per packet, retransmits included, once the 28 byte IP and UDP estimate is gone.
+	#[tokio::test]
+	async fn wire_covers_the_payload_a_connection_carried() {
+		kio::clock::host_time(); // real SRT sockets
+		const MESSAGES: u64 = 64;
+		const PAYLOAD: u64 = SRT_PAYLOAD as u64;
+		let mut server = Server::bind(
+			"127.0.0.1:0".parse().unwrap(),
+			Config {
+				latency: Duration::from_millis(50),
+			},
+		)
+		.await
+		.unwrap();
+		let addr = server.local_addr();
+		let caller = tokio::spawn(async move {
+			SrtSocket::builder()
+				.set(configure)
+				.latency(Duration::from_millis(50))
+				.call(addr, Some("#!::r=wire-test,m=request"))
+				.await
+				.unwrap()
+		});
+		let Some(Request::Play(play)) = server.accept().await else {
+			panic!("m=request must create a play request");
+		};
+		let mut sender = play.0.request.accept(None).await.unwrap();
+		let mut receiver = caller.await.unwrap();
 
-		assert!(
-			unclamped < first,
-			"the reorder paces before the first packet without the clamp (the bug)"
+		let (sent, received) = (Wire::new(), Wire::new());
+		let tracking = [track(&mut sender, sent.clone()), track(&mut receiver, received.clone())];
+		let mut sender_reports = sender.statistics().clone();
+		let mut receiver_reports = receiver.statistics().clone();
+		for _ in 0..MESSAGES {
+			sender
+				.send((kio::clock::now().into_std(), Bytes::from(vec![7; SRT_PAYLOAD])))
+				.await
+				.unwrap();
+		}
+		for _ in 0..MESSAGES {
+			kio::clock::timeout(Duration::from_secs(3), receiver.next())
+				.await
+				.expect("the receiver stalled")
+				.expect("the sender closed early")
+				.unwrap();
+		}
+
+		// Wait for a report that has seen every data packet. A tracker holds it, or a later one,
+		// by the time its stream ends.
+		let report = kio::clock::timeout(Duration::from_secs(10), async {
+			loop {
+				let stats = sender_reports.next().await.expect("the sender's connection ended");
+				if stats.tx_unique_data >= MESSAGES {
+					return stats;
+				}
+			}
+		})
+		.await
+		.expect("the sender never reported its data");
+		// A late ACK under load makes SRT retransmit even on loopback, and the data counters count
+		// every copy, so each packet sent carries the payload and its SRT header.
+		assert_eq!(report.tx_unique_data, MESSAGES);
+		assert_eq!(
+			srt_bytes(report.tx_bytes, report.tx_data),
+			report.tx_data * (PAYLOAD + 16)
 		);
-		assert_eq!(clamped, first, "the clamp holds it at the first packet's instant");
+		// The receiver counts the packets it got on its own.
+		let report = kio::clock::timeout(Duration::from_secs(10), async {
+			loop {
+				let stats = receiver_reports.next().await.expect("the receiver's connection ended");
+				// A packet that fills a gap counts as retransmitted rather than unique.
+				if stats.rx_unique_data + stats.rx_retransmit_data >= MESSAGES {
+					return stats;
+				}
+			}
+		})
+		.await
+		.expect("the receiver never reported its data");
+		assert_eq!(
+			srt_bytes(report.rx_bytes, report.rx_data),
+			report.rx_data * (PAYLOAD + 16)
+		);
+
+		drop((sender, receiver));
+		for task in tracking {
+			task.await.unwrap();
+		}
+		assert!(
+			sent.sent_bytes() >= MESSAGES * (PAYLOAD + 16),
+			"sent {} for {MESSAGES} packets of {PAYLOAD} bytes",
+			sent.sent_bytes()
+		);
+		assert!(received.received_bytes() >= MESSAGES * (PAYLOAD + 16));
+		// The receiver answers with control packets alone.
+		assert!(sent.received_bytes() < sent.sent_bytes());
+	}
+
+	/// One muxer frame of `payload` bytes at `micros` of media time.
+	fn frame(micros: u64, payload: &[u8]) -> Frame {
+		Frame::new(
+			moq_net::Timestamp::from_micros(micros).unwrap(),
+			Bytes::copy_from_slice(payload),
+		)
 	}
 
 	/// A reordered (B-frame) timestamp arrives on the same generation, so it must be
@@ -742,23 +1002,27 @@ mod tests {
 	/// step as a rewind would drag the whole stream onto the reorder's instant.
 	#[test]
 	fn a_reorder_is_not_a_rewind() {
-		let start = Instant::now();
+		let start = Instant::ZERO.saturating_add(Duration::from_secs(1));
 		let mut egress = Egress::default();
 
 		let first = egress.push(&frame(1_400_000, &[1; SRT_PAYLOAD]), 0, start);
 		let edge = egress.push(
 			&frame(1_483_000, &[2; SRT_PAYLOAD]),
 			0,
-			start + Duration::from_millis(1),
+			start.saturating_add(Duration::from_millis(1)),
 		);
 		let reorder = egress.push(
 			&frame(1_442_000, &[3; SRT_PAYLOAD]),
 			0,
-			start + Duration::from_millis(2),
+			start.saturating_add(Duration::from_millis(2)),
 		);
 
 		assert_eq!(first[0].0, start, "the first payload anchors the connection");
-		assert_eq!(edge[0].0, start + Duration::from_millis(1), "the live edge re-anchors");
+		assert_eq!(
+			edge[0].0,
+			start.saturating_add(Duration::from_millis(1)),
+			"the live edge re-anchors"
+		);
 		assert_eq!(reorder[0].0, first[0].0, "the reorder is clamped, not re-anchored");
 	}
 
@@ -769,51 +1033,52 @@ mod tests {
 	fn the_33_bit_wrap_is_not_a_rewind() {
 		// 2^33 ticks of the 90 kHz TS clock, in microseconds: where a PTS wraps.
 		const WRAP: u64 = (1u64 << 33) * 100 / 9;
-		let start = Instant::now();
+		let start = moq_net::clock::Instant::now();
 		let mut egress = Egress::default();
 
 		let before = egress.push(&frame(WRAP - 25_000, &[1; SRT_PAYLOAD]), 0, start);
 		let after = egress.push(
 			&frame(WRAP + 25_000, &[2; SRT_PAYLOAD]),
 			0,
-			start + Duration::from_millis(50),
+			start.saturating_add(Duration::from_millis(50)),
 		);
 
 		assert_eq!(before[0].0, start);
 		assert_eq!(
 			after[0].0,
-			start + Duration::from_millis(50),
+			start.saturating_add(Duration::from_millis(50)),
 			"the wrap paces like any other 50ms step"
 		);
 	}
 
-	/// Regression for the SRT half of #2833: the muxer restarts its program clock on a
-	/// publisher rewind, so an egress that keeps its old anchor maps the whole rewound
-	/// span into the past, where the first-packet floor collapses it onto one instant.
-	/// The receiver then sees the program stop until the media climbs back to where it
-	/// left off, then the accumulated backlog arrive at once.
+	/// Regression for the SRT half of #2833: a new program clock can start earlier than the
+	/// old one (a switch to another publisher identity starts its timeline over), so an
+	/// egress that keeps its old anchor maps the whole new span into the past, where the
+	/// first-packet floor collapses it onto one instant. The receiver then sees the program
+	/// stop until the media climbs back to where it left off, then the accumulated backlog
+	/// arrive at once.
 	#[test]
-	fn a_rewind_re_anchors_the_pacing() {
+	fn a_new_clock_re_anchors_the_pacing() {
 		const SLOT: Duration = Duration::from_millis(25);
-		let start = Instant::now();
+		let start = moq_net::clock::Instant::now();
 		let mut egress = Egress::default();
 
 		// Ten minutes into the program, on the muxer's 25ms grid.
 		let first = egress.push(&frame(600_000_000, &[1; SRT_PAYLOAD]), 0, start);
-		let second = egress.push(&frame(600_025_000, &[1; SRT_PAYLOAD]), 0, start + SLOT);
+		let second = egress.push(&frame(600_025_000, &[1; SRT_PAYLOAD]), 0, start.saturating_add(SLOT));
 		assert_eq!(first[0].0, start, "the first payload anchors the connection");
-		assert_eq!(second[0].0, start + SLOT);
+		assert_eq!(second[0].0, start.saturating_add(SLOT));
 
-		// The publisher rewinds to the top of its source.
-		let mut now = start + 2 * SLOT;
-		let rewound = egress.push(&frame(0, &[2; SRT_PAYLOAD]), 1, now);
-		assert_eq!(rewound[0].0, now, "the new generation becomes the live edge");
+		// The program switches to an identity whose timeline starts at zero.
+		let mut now = start.saturating_add(2 * SLOT);
+		let switched = egress.push(&frame(0, &[2; SRT_PAYLOAD]), 1, now);
+		assert_eq!(switched[0].0, now, "the new generation becomes the live edge");
 
 		// The grid slots that follow pace off the new anchor. Against the old one every
 		// one of them is ten minutes in the past and clamps to `start`, so the receiver
 		// gets the next ten minutes of program under a single timestamp.
 		for slot in 1..=8u64 {
-			now += SLOT;
+			now = now.saturating_add(SLOT);
 			let chunks = egress.push(&frame(slot * 25_000, &[3; SRT_PAYLOAD]), 1, now);
 			assert_eq!(chunks[0].0, now, "slot {slot} paces off the new anchor");
 		}
@@ -821,16 +1086,16 @@ mod tests {
 
 	/// The old generation's buffered tail goes out under the instant it was paced at.
 	/// One SRT message carries one TSBPD timestamp, and the chunker only splits when
-	/// the instant changes, so the flush has to be explicit: a rewind paced within the
+	/// the instant changes, so the flush has to be explicit: a new clock paced within the
 	/// same clock tick would otherwise fold media that already played into the new
 	/// program's first payload.
 	#[test]
-	fn a_rewind_flushes_the_partial_chunk_first() {
+	fn a_new_clock_flushes_the_partial_chunk_first() {
 		const SLOT: Duration = Duration::from_millis(25);
-		let start = Instant::now();
+		let start = moq_net::clock::Instant::now();
 		let mut egress = Egress::default();
 
-		// A partial chunk buffered under the first generation, then a rewind paced at
+		// A partial chunk buffered under the first generation, then a new clock paced at
 		// the very same instant.
 		assert!(egress.push(&frame(600_000_000, &[1; 188]), 0, start).is_empty());
 		let chunks = egress.push(&frame(0, &[2; SRT_PAYLOAD]), 1, start);
@@ -838,12 +1103,24 @@ mod tests {
 		assert_eq!(chunks[0].1.as_ref(), [1u8; 188].as_slice());
 		assert_eq!(chunks[1].1.as_ref(), [2u8; SRT_PAYLOAD].as_slice());
 
-		// And a tail paced earlier keeps that earlier instant rather than the rewind's.
-		assert!(egress.push(&frame(25_000, &[3; 188]), 1, start + SLOT).is_empty());
-		let chunks = egress.push(&frame(0, &[4; SRT_PAYLOAD]), 2, start + 2 * SLOT);
-		assert_eq!(chunks[0].0, start + SLOT, "the old tail keeps its own instant");
+		// And a tail paced earlier keeps that earlier instant rather than the new clock's.
+		assert!(
+			egress
+				.push(&frame(25_000, &[3; 188]), 1, start.saturating_add(SLOT))
+				.is_empty()
+		);
+		let chunks = egress.push(&frame(0, &[4; SRT_PAYLOAD]), 2, start.saturating_add(2 * SLOT));
+		assert_eq!(
+			chunks[0].0,
+			start.saturating_add(SLOT),
+			"the old tail keeps its own instant"
+		);
 		assert_eq!(chunks[0].1.as_ref(), [3u8; 188].as_slice());
-		assert_eq!(chunks[1].0, start + 2 * SLOT, "the new generation is the live edge");
+		assert_eq!(
+			chunks[1].0,
+			start.saturating_add(2 * SLOT),
+			"the new generation is the live edge"
+		);
 	}
 
 	/// End to end over a real SRT receiver: a publisher that declares a marker after
@@ -857,22 +1134,26 @@ mod tests {
 	/// (or dropped as too late) instead of on the media clock.
 	#[tokio::test]
 	async fn a_publisher_marker_keeps_an_srt_receiver_playing() {
-		use moq_mux::catalog::hang::Container as MuxContainer;
+		use moq_mux::catalog::hang::Wire as MuxContainer;
 		use moq_mux::container::{Producer, ts};
 		use moq_net::Timestamp;
 
+		kio::clock::host_time(); // real SRT sockets
+
 		// Short enough to keep the test quick, long enough that the release instants
-		// either side of the rewind are separated by more than clock noise.
+		// either side of the marker are separated by more than clock noise.
 		const LATENCY: Duration = Duration::from_millis(300);
-		// Ten minutes in, the span from the controlled-rewind evidence on #2833.
+		// Ten minutes in, the span from the evidence on #2833.
 		const OFFSET: u64 = 600_000_000;
 
 		let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
-		tokio::spawn(moq_net::time::run(driver));
-		let mut broadcast = origin.create_broadcast("rewind").unwrap();
-		broadcast.announce(moq_net::origin::Route::default()).unwrap();
+		tokio::spawn(moq_net::clock::run(driver));
+		let route = origin
+			.route("marker", moq_net::origin::RouteOptions::default())
+			.unwrap();
+		let broadcast = route.broadcast();
 		let mut catalog = moq_mux::catalog::Producer::new(
-			&mut broadcast,
+			&mut broadcast.clone(),
 			moq_mux::catalog::Config::default().with_catalog(moq_mux::catalog::hang::Catalog::<ts::Ext>::default()),
 		)
 		.unwrap();
@@ -883,23 +1164,25 @@ mod tests {
 			)
 			.unwrap();
 		{
-			let mut guard = catalog.modify().unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			let mut config = hang::catalog::AudioConfig::new(hang::catalog::AAC { profile: 2 }, 48_000, 2);
+			config.description = Some(Bytes::from_static(&[0x11, 0x90]));
 			config.container = hang::catalog::Container::Legacy;
 			guard.audio.renditions.insert(track.name().to_string(), config);
 		}
-		let mut producer = Producer::new(track, MuxContainer::Legacy(moq_mux::container::Kind::Audio));
+		let mut producer = Producer::new(track, MuxContainer::legacy(moq_mux::container::Kind::Audio));
 
 		// 100ms audio frames in one-second groups.
 		fn write(producer: &mut Producer<MuxContainer>, count: u64, offset: u64) {
 			for i in 0..count {
 				producer
-					.write(Frame {
-						timestamp: Timestamp::from_micros(offset + i * 100_000).unwrap(),
-						duration: None,
-						payload: Bytes::from_iter((0..180u16).map(|b| (b ^ i as u16) as u8)),
-						keyframe: i % 10 == 0,
-					})
+					.write(
+						Frame::new(
+							Timestamp::from_micros(offset + i * 100_000).unwrap(),
+							Bytes::from_iter((0..180u16).map(|b| (b ^ i as u16) as u8)),
+						)
+						.with_keyframe(i % 10 == 0),
+					)
 					.unwrap();
 				if i % 10 == 9 {
 					producer.cut(None).unwrap();
@@ -907,41 +1190,47 @@ mod tests {
 			}
 		}
 
-		let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), LATENCY).await.unwrap();
+		let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), Config { latency: LATENCY })
+			.await
+			.unwrap();
 		let addr = server.local_addr();
 		let caller = tokio::spawn(async move {
 			SrtSocket::builder()
-				.call(addr, Some("#!::r=rewind,m=request"))
+				.call(addr, Some("#!::r=marker,m=request"))
 				.await
 				.unwrap()
 		});
 
-		let Request::Subscribe(subscribe) = server.accept().await.expect("an SRT request") else {
-			panic!("m=request must create a subscribe request");
+		let Request::Play(play) = server.accept().await.expect("an SRT request") else {
+			panic!("m=request must create a play request");
 		};
 		let consumer = origin.consume();
-		let egress = tokio::spawn(async move { subscribe.accept(&consumer, "rewind").await });
+		let egress = tokio::spawn(async move {
+			play.accept(Export::new(&consumer, moq_net::Path::from_static("marker")))
+				.await
+		});
 		let mut receiver = caller.await.unwrap();
 
 		// Three seconds of program, then wait until the receiver is actually playing it
 		// so the marker lands a real wall-clock distance after the first packet.
 		write(&mut producer, 30, OFFSET);
 		let mut received = Vec::new();
-		let first = tokio::time::timeout(Duration::from_secs(10), receiver.next())
+		let first = kio::clock::timeout(Duration::from_secs(10), receiver.next())
 			.await
 			.expect("the first payload never arrived")
 			.expect("the SRT egress closed early")
 			.unwrap();
 		received.push(first);
 
-		// The publisher declares a break and continues forward.
+		// The publisher declares a break and continues forward, with half a second written at
+		// once: a longer burst would leave the marker's group stale before the egress reads it.
 		producer.discontinuity().unwrap();
-		write(&mut producer, 30, OFFSET + 3_000_000);
+		write(&mut producer, 5, OFFSET + 3_000_000);
 
 		// Drain until the muxer flags the break, which it does exactly once, on the new
 		// generation's leading clock packet.
 		let boundary = loop {
-			let payload = tokio::time::timeout(Duration::from_secs(10), receiver.next())
+			let payload = kio::clock::timeout(Duration::from_secs(10), receiver.next())
 				.await
 				.expect("the resumed generation never arrived")
 				.expect("the SRT egress closed before the marker")
@@ -966,6 +1255,227 @@ mod tests {
 
 		drop(receiver);
 		egress.abort();
+	}
+
+	/// One publisher identity of `live`: an announced broadcast under its own identity with one
+	/// Legacy AAC track, for the egress tests.
+	struct Identity {
+		_route: moq_net::origin::Route,
+		catalog: moq_mux::catalog::Producer<moq_mux::container::ts::Ext>,
+		audio: moq_mux::container::Producer<moq_mux::catalog::hang::Wire>,
+	}
+
+	impl Identity {
+		fn publish(origin: &moq_net::origin::Producer, track: &str) -> Self {
+			let route = origin.route("live", moq_net::origin::RouteOptions::default()).unwrap();
+			let mut catalog = moq_mux::catalog::Producer::new(
+				&mut route.broadcast().clone(),
+				moq_mux::catalog::Config::default()
+					.with_catalog(moq_mux::catalog::hang::Catalog::<moq_mux::container::ts::Ext>::default()),
+			)
+			.unwrap();
+			let audio = route
+				.broadcast()
+				.create_track(track, hang::container::track_info(hang::catalog::PRIORITY.audio))
+				.unwrap();
+			let mut config = hang::catalog::AudioConfig::new(hang::catalog::AAC { profile: 2 }, 48_000, 2);
+			config.description = Some(Bytes::from_static(&[0x11, 0x90]));
+			config.container = hang::catalog::Container::Legacy;
+			catalog
+				.modify(None)
+				.unwrap()
+				.audio
+				.renditions
+				.insert(track.to_string(), config);
+			let audio = moq_mux::container::Producer::new(
+				audio,
+				moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
+			);
+			Self {
+				_route: route,
+				catalog,
+				audio,
+			}
+		}
+
+		/// Write `count` 100ms frames from `offset` microseconds, in one-second groups.
+		fn write(&mut self, count: u64, offset: u64) {
+			for i in 0..count {
+				self.audio
+					.write(
+						Frame::new(
+							moq_net::Timestamp::from_micros(offset + i * 100_000).unwrap(),
+							bytes::Bytes::from_iter((0..180u16).map(|b| (b ^ i as u16) as u8)),
+						)
+						.with_keyframe(i % 10 == 0),
+					)
+					.unwrap();
+				if i % 10 == 9 {
+					self.audio.cut(None).unwrap();
+				}
+			}
+		}
+
+		/// End the broadcast cleanly.
+		fn finish(mut self) {
+			let _finished = self.audio.finish().unwrap();
+			self.catalog.finish().unwrap();
+		}
+	}
+
+	/// Accept one `m=request` caller for `live` with `follow` and `stitch`, returning the
+	/// receiving socket and the egress task.
+	async fn egress(
+		origin: &moq_net::origin::Producer,
+		follow: Duration,
+		stitch: bool,
+	) -> (SrtSocket, tokio::task::JoinHandle<Result<()>>) {
+		kio::clock::host_time(); // real SRT sockets
+		let mut server = Server::bind(
+			"127.0.0.1:0".parse().unwrap(),
+			Config {
+				latency: Duration::from_millis(300),
+			},
+		)
+		.await
+		.unwrap();
+		let addr = server.local_addr();
+		let caller = tokio::spawn(async move {
+			SrtSocket::builder()
+				.call(addr, Some("#!::r=live,m=request"))
+				.await
+				.unwrap()
+		});
+		let Request::Play(play) = server.accept().await.expect("an SRT request") else {
+			panic!("m=request must create a play request");
+		};
+		let consumer = origin.consume();
+		let task = tokio::spawn(async move {
+			let _server = server;
+			play.accept(Export {
+				subscriber: &consumer,
+				broadcast: moq_net::Path::from_static("live"),
+				follow,
+				stitch,
+				wire: Wire::new(),
+				passphrase: None,
+			})
+			.await
+		});
+		(caller.await.unwrap(), task)
+	}
+
+	/// The `version_number` of each PAT section a payload starts.
+	fn pat_versions(payload: &[u8]) -> Vec<u8> {
+		payload
+			.as_chunks::<188>()
+			.0
+			.iter()
+			.filter(|p| (u16::from(p[1] & 0x1f) << 8 | u16::from(p[2])) == 0 && p[1] & 0x40 != 0)
+			.map(|p| {
+				let start = 4 + if p[3] & 0x20 != 0 { 1 + usize::from(p[4]) } else { 0 };
+				let section = start + 1 + usize::from(p[start]);
+				(p[section + 5] >> 1) & 0x1f
+			})
+			.collect()
+	}
+
+	/// With stitch, another identity replacing the broadcast switches the program on the same
+	/// SRT connection: the caller keeps receiving, now under a new PAT version.
+	#[tokio::test]
+	async fn a_stitched_replacement_keeps_the_srt_connection() {
+		let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
+		tokio::spawn(moq_net::clock::run(driver));
+		let mut old = Identity::publish(&origin, "old.aac");
+		let (mut receiver, egress) = egress(&origin, Duration::from_secs(10), true).await;
+
+		old.write(30, 600_000_000);
+		let first = kio::clock::timeout(Duration::from_secs(10), receiver.next())
+			.await
+			.expect("the first payload never arrived")
+			.expect("the SRT egress closed early")
+			.unwrap();
+		assert_eq!(pat_versions(&first.1), [0], "the old program opens the connection");
+
+		// The replacement starts its own timeline over while the old identity stays up.
+		let mut new = Identity::publish(&origin, "new.aac");
+		new.write(30, 0);
+		kio::clock::timeout(Duration::from_secs(10), async {
+			loop {
+				let (_, payload) = receiver
+					.next()
+					.await
+					.expect("the SRT egress closed at the switch")
+					.unwrap();
+				if pat_versions(&payload).contains(&1) {
+					break;
+				}
+			}
+		})
+		.await
+		.expect("the switched program never arrived");
+
+		drop((old, new, receiver));
+		egress.abort();
+	}
+
+	/// An end that nothing replaces closes the SRT stream once the follow runs out, so a
+	/// finished broadcast never leaves a caller connected indefinitely.
+	#[tokio::test]
+	async fn an_unreplaced_end_closes_the_srt_stream_once_the_follow_ends() {
+		const FOLLOW: Duration = Duration::from_secs(1);
+		let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
+		tokio::spawn(moq_net::clock::run(driver));
+		let mut live = Identity::publish(&origin, "a.aac");
+		let (mut receiver, egress) = egress(&origin, FOLLOW, false).await;
+
+		live.write(5, 0);
+		kio::clock::timeout(Duration::from_secs(10), receiver.next())
+			.await
+			.expect("the first payload never arrived")
+			.expect("the SRT egress closed early")
+			.unwrap();
+		let ended = kio::clock::now();
+		live.finish();
+
+		kio::clock::timeout(Duration::from_secs(10), async {
+			while let Some(payload) = receiver.next().await {
+				payload.unwrap();
+			}
+		})
+		.await
+		.expect("the SRT stream stayed open past the follow");
+		assert!(ended.elapsed() >= FOLLOW, "closed after only {:?}", ended.elapsed());
+		egress.await.unwrap().unwrap();
+	}
+
+	/// A caller hanging up while the egress follows ends it then, rather than holding the
+	/// task and its socket until the follow runs out.
+	#[tokio::test]
+	async fn a_caller_hanging_up_during_the_follow_ends_the_egress() {
+		let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
+		tokio::spawn(moq_net::clock::run(driver));
+		let mut live = Identity::publish(&origin, "a.aac");
+		let (mut receiver, egress) = egress(&origin, Duration::from_secs(600), false).await;
+
+		live.write(5, 0);
+		kio::clock::timeout(Duration::from_secs(10), receiver.next())
+			.await
+			.expect("the first payload never arrived")
+			.expect("the SRT egress closed early")
+			.unwrap();
+		live.finish();
+		// Take everything the broadcast sent, so the egress is following when the caller goes.
+		while let Ok(Some(payload)) = kio::clock::timeout(Duration::from_secs(2), receiver.next()).await {
+			payload.unwrap();
+		}
+		receiver.close().await.unwrap();
+
+		kio::clock::timeout(Duration::from_secs(10), egress)
+			.await
+			.expect("the egress outlived its caller")
+			.unwrap()
+			.unwrap();
 	}
 
 	/// Whether a payload carries a TS packet whose adaptation field sets
@@ -1020,5 +1530,121 @@ mod tests {
 		assert!(parse_stream_id(None).is_none());
 		assert!(parse("").is_none());
 		assert!(parse("#!::").is_none());
+	}
+
+	const PASSPHRASE: &str = "correct horse battery";
+
+	/// Dial `server` with `caller` while it accepts the play with `passphrase`, handing back both
+	/// handshakes. Driven inline, as dial's rejection tests are, so the listener outlives a refusal.
+	async fn handshake(
+		server: &mut Server,
+		passphrase: Option<&str>,
+		caller: srt_tokio::SrtSocketBuilder,
+	) -> (Result<SrtSocket>, std::io::Result<SrtSocket>) {
+		let addr = server.local_addr();
+		let passphrase = passphrase.map(|text| text.parse::<Passphrase>().unwrap());
+		let handshakes = async {
+			tokio::join!(
+				async {
+					let Some(Request::Play(play)) = server.accept().await else {
+						panic!("m=request must create a play request");
+					};
+					play.0.accept(passphrase.as_ref()).await
+				},
+				caller.call(addr, Some("#!::r=encrypted,m=request")),
+			)
+		};
+		kio::clock::timeout(Duration::from_secs(10), handshakes)
+			.await
+			.expect("the SRT handshake hung")
+	}
+
+	/// TSBPD holds every payload for the negotiated latency, so a short one keeps these quick.
+	const LATENCY: Duration = Duration::from_millis(50);
+
+	async fn loopback() -> Server {
+		kio::clock::host_time(); // real SRT sockets
+		Server::bind("127.0.0.1:0".parse().unwrap(), Config { latency: LATENCY })
+			.await
+			.unwrap()
+	}
+
+	/// The reason a refused caller saw.
+	fn refusal(caller: std::io::Result<SrtSocket>) -> RejectReason {
+		let err = match caller {
+			Ok(_) => panic!("a refused SRT caller connected"),
+			Err(err) => err,
+		};
+		assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused, "{err}");
+		match err
+			.get_ref()
+			.and_then(|err| err.downcast_ref::<srt_protocol::protocol::pending_connection::ConnectionReject>())
+		{
+			Some(srt_protocol::protocol::pending_connection::ConnectionReject::Rejected(reason)) => *reason,
+			other => panic!("not a rejection: {other:?}"),
+		}
+	}
+
+	/// A caller with the passphrase connects, and what it receives was decrypted with it,
+	/// whether it advertises its key size or leaves it to the listener as libsrt does by default.
+	#[tokio::test]
+	async fn a_passphrase_encrypts_the_connection() {
+		let mut server = loopback().await;
+		for key_size in [0, 16, 32] {
+			let caller = SrtSocket::builder().latency(LATENCY).encryption(key_size, PASSPHRASE);
+			let (sender, receiver) = handshake(&mut server, Some(PASSPHRASE), caller).await;
+			let (mut sender, mut receiver) = (sender.unwrap(), receiver.unwrap());
+			sender
+				.send((kio::clock::now().into_std(), Bytes::from_static(b"plaintext")))
+				.await
+				.unwrap();
+			let (_, payload) = kio::clock::timeout(Duration::from_secs(3), receiver.next())
+				.await
+				.expect("the encrypted payload never arrived")
+				.expect("the connection closed")
+				.unwrap();
+			assert_eq!(payload.as_ref(), b"plaintext", "key size {key_size}");
+		}
+	}
+
+	#[tokio::test]
+	async fn a_caller_without_the_passphrase_is_refused() {
+		let mut server = loopback().await;
+		let (accepted, caller) = handshake(&mut server, Some(PASSPHRASE), SrtSocket::builder()).await;
+		assert!(accepted.is_err());
+		assert_eq!(
+			refusal(caller),
+			RejectReason::Core(srt_protocol::packet::CoreRejectReason::Unsecure)
+		);
+	}
+
+	#[tokio::test]
+	async fn a_wrong_passphrase_is_refused() {
+		let mut server = loopback().await;
+		let caller = SrtSocket::builder().encryption(0, "the wrong passphrase");
+		let (accepted, caller) = handshake(&mut server, Some(PASSPHRASE), caller).await;
+		assert!(accepted.is_err());
+		assert_eq!(
+			refusal(caller),
+			RejectReason::Core(srt_protocol::packet::CoreRejectReason::BadSecret)
+		);
+	}
+
+	/// srt-protocol panics accepting an encrypted caller without a passphrase, taking the listener
+	/// down. One that advertises its key size is refused before that, and the listener keeps serving.
+	#[tokio::test]
+	async fn an_encrypted_caller_is_refused_without_a_passphrase() {
+		let mut server = loopback().await;
+		let caller = SrtSocket::builder().encryption(16, PASSPHRASE);
+		let (accepted, caller) = handshake(&mut server, None, caller).await;
+		assert!(matches!(accepted, Err(Error::Encrypted)));
+		assert_eq!(
+			refusal(caller),
+			RejectReason::Core(srt_protocol::packet::CoreRejectReason::Unsecure)
+		);
+
+		let (accepted, caller) = handshake(&mut server, None, SrtSocket::builder()).await;
+		accepted.expect("the listener stopped serving");
+		caller.expect("a plaintext caller connects");
 	}
 }

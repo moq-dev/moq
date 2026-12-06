@@ -3,116 +3,97 @@
 //! Establishes MoQ connections over:
 //! - WebTransport (HTTP/3)
 //! - Raw QUIC (with ALPN negotiation)
-//! - WebSocket (fallback via [web-transport-ws](https://crates.io/crates/web-transport-ws))
-//! - Plain TCP via the `tcp://` scheme (qmux, no TLS; requires `tcp` feature)
-//! - Unix domain socket via the `unix://` scheme (qmux, peer-credential aware; requires `uds` feature, unix-only)
-//! - Iroh P2P (requires `iroh` feature)
+//! - WebSocket (qmux over WebSocket, the fallback when QUIC is blocked)
+//! - TCP via the `tcp://` (plaintext) and `tls://` schemes (qmux)
+//! - Unix domain socket via the `unix://` scheme (qmux, peer-credential aware; unix-only)
 //!
-//! See [`Client`] for connecting to relays and [`Server`] for accepting
-//! connections. The `mdns` feature finds peers to connect to on the local network.
+//! Every transport is compiled in, and the URL scheme or config picks one at runtime.
+//! [`client::Client`] connects to relays, [`server::Server`] accepts connections, and
+//! [`mdns`] finds peers on the local network.
 //!
-//! With `default-features = false`, the `noq` backend must be paired
-//! with the `aws-lc-rs` or `ring` crypto-provider feature. Every other subset
-//! compiles, including no transport at all: such a build cannot connect to
-//! anything, though a crypto provider on its own is still enough to configure TLS
-//! and to build a plain-TLS listener's `rustls::ServerConfig` from
-//! [`tls::Listen::server_config`].
+//! Cryptography runs on rustls' process-default provider, installing rind's when none is: see
+//! [`crypto`]. rind checks CPU support during TLS setup and returns an error naming a missing CPU
+//! feature. Older x86_64 CPUs and aarch64 boards without crypto extensions use rind's software
+//! paths; aarch64 requires NEON. Armv7 is supported.
 
 #![warn(missing_docs)]
 
-// The protocol crates need a compiled provider for reset and retry-token keys. A rustls provider
-// installed at runtime cannot supply constructors removed by their compile-time feature gates.
-#[cfg(all(feature = "noq", not(any(feature = "aws-lc-rs", feature = "ring"))))]
-compile_error!("a rustls QUIC backend requires a crypto provider: enable either the `aws-lc-rs` or `ring` feature");
-
 mod abort;
 pub mod accept;
-pub use moq_sock::bind;
+pub use kuic_sock::bind;
 pub mod cli;
 pub mod client;
 pub mod connect;
 pub mod connection;
 pub mod crypto;
 mod error;
-#[cfg(any(feature = "noq", feature = "tcp", feature = "websocket"))]
 pub mod failover;
 #[cfg(feature = "jemalloc")]
 pub mod jemalloc;
 pub mod listen;
 mod log;
-#[cfg(feature = "noq")]
-pub mod noq;
+pub mod mdns;
 pub mod origin;
+pub mod panic;
 pub mod quic;
-#[cfg(any(feature = "noq", feature = "tcp", feature = "websocket"))]
 mod resolve;
-#[cfg(feature = "_transport")]
+mod runtime;
+pub mod secret;
 pub mod server;
-#[doc(hidden)]
-pub mod settings;
-#[cfg(feature = "tcp")]
+#[cfg(feature = "test-support")]
+pub mod sim;
 pub mod tcp;
 pub mod tls;
 pub mod transport;
-#[cfg(all(feature = "uds", unix))]
+#[cfg(unix)]
 pub mod unix;
 pub mod worker;
 // Resolving a `host:port` bind string is a QUIC-listener concern; the stream
 // listeners take a `SocketAddr`/path straight from their config.
-#[cfg(feature = "noq")]
 mod util;
 #[cfg(feature = "watch")]
 pub mod watch;
-#[cfg(feature = "websocket")]
 pub mod websocket;
 
-/// Session settings for every qmux transport (WebSocket, `tcp://`, `unix://`).
+/// Session settings for every qmux transport moq-tokio establishes (WebSocket, `tcp://`, `tls://`, `unix://`),
+/// with `quic`'s windows, stream count, PING interval, and idle timeout (30s when unset; see
+/// [`quic::Config::idle_timeout`]).
 ///
-/// moq-lite holds a stream open per subscription, so a qmux session grants the same
-/// stream count as QUIC rather than qmux's default of 100, past which a peer's opens
-/// wait on credit forever.
-#[cfg(any(feature = "websocket", feature = "tcp"))]
-fn qmux_config() -> qmux::Config {
+/// A qmux session leases receive credit as QUIC does, so it takes the same per-session
+/// numbers rather than qmux's own defaults. moq-lite holds a stream open per subscription,
+/// past qmux's default of 100, where a peer's opens would wait on credit forever.
+fn qmux_config(quic: &quic::Resolved) -> qmux::Config {
 	let mut config = qmux::Config::default();
-	config.max_streams_bidi = quic::DEFAULT_MAX_STREAMS;
-	config.max_streams_uni = quic::DEFAULT_MAX_STREAMS;
+	config.limits = quic.limits();
+	config.idle_timeout = quic.qmux_idle_timeout;
+	// With the idle timeout off (and no PING interval) a quiet session sends nothing, so a server that sleeps between
+	// messages stays asleep: no RTT probe either.
+	if config.idle_timeout.is_none() {
+		config.rtt_interval = None;
+	}
 	config
+}
+
+/// [`qmux_config`] at the `[quic]` defaults, for a server's qmux sessions, which widen once
+/// admitted (see [`server::Request::with_quic_limits`]).
+fn qmux_default() -> qmux::Config {
+	qmux_config(&quic::Resolved::default())
+}
+
+/// Run a qmux session's driver on the runtime, handing back the session.
+fn spawn_qmux<T: qmux::transport::Transport + Send + 'static>(
+	(session, driver): (qmux::Session, qmux::Driver<T>),
+) -> qmux::Session {
+	runtime::Spawner::current().spawn(driver);
+	session
 }
 
 // Enumerated rather than globbed, so the root surface is a deliberate list and a
 // new `pub` item in these modules doesn't silently join it.
 pub use client::Client;
 pub use connect::{Addrs, ConnectError};
-pub use connection::{Backoff, Connection, Redirect, Restart, Status};
+pub use connection::{Backoff, Connecting, Connection, Hold, Redirect, Restart};
 pub use error::{Error, Result};
 pub use log::{Log, RedactedUrl};
-#[cfg(feature = "_transport")]
 pub use server::{Listener, Server};
-
-// Re-export these crates.
-pub use moq_net;
-pub use rustls;
-
-/// Re-exported because [`watch::Files`] surfaces `notify::Result`/`notify::Error`
-/// in its API; a major `notify` bump is therefore a breaking change for this crate.
-#[cfg(feature = "watch")]
-pub use notify;
-
-/// Re-exported because [`tls::init_android`] takes a `jni::Env` handle; a major
-/// `jni` bump is therefore a breaking change for this crate.
-#[cfg(target_os = "android")]
-pub use jni;
-
-#[cfg(feature = "iroh")]
-pub mod iroh;
-
-#[cfg(feature = "mdns")]
-pub mod mdns;
-
-/// Whether this build can capture qlog traces, which the `qlog` feature gates.
-///
-/// Setting a qlog directory without it is an error at dial time, so a caller offering
-/// the knob should check here rather than surfacing an option that cannot work.
-pub fn qlog_supported() -> bool {
-	cfg!(feature = "qlog")
-}
+pub use transport::Transport;

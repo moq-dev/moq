@@ -3,16 +3,52 @@
  *
  * @module
  */
-import { type Dispose, type GetPromise, type Getter, Once, Signal } from "@moq/signals";
-import { FrameTooLarge, GroupTooLarge, TooFarBehind } from "./error.ts";
-import { hooks, type ReadGroupFrame } from "./internal.ts";
-import { Timestamp } from "./time.ts";
+import { type Instant, now } from "@moq/clock";
+import { Derived, type Dispose, type GetPromise, type Getter, Once, race, Signal } from "@moq/signals";
+import type { Charge } from "./cache.ts";
+import { FrameTooLarge, ProtocolViolation, StreamCode, StreamError, TimestampMismatch } from "./error.ts";
+import { Compression, encodable, stored } from "./flate/group.ts";
+import {
+	Chunked,
+	chunkChanged,
+	EMPTY,
+	evicted,
+	type Consumer as FrameConsumer,
+	type Info as FrameInfo,
+	type Producer as FrameProducer,
+	joined,
+	makeConsumer as makeFrameConsumer,
+	makeProducer as makeFrameProducer,
+	payloadBytes,
+	pollChunk,
+	WAIT,
+} from "./frame.ts";
+import { timestampObjectId } from "./ietf/object.ts";
+import {
+	type Expiry,
+	type GroupRecover,
+	hooks,
+	type ReadGroupFrame,
+	type RecoverCause,
+	type Replacement,
+} from "./internal.ts";
+import { Queue } from "./queue.ts";
+import { rescaleIn } from "./rescale.ts";
+import { floorAt, type Timescale, type Timestamp } from "./time.ts";
+import type { Info as TrackInfo } from "./track.ts";
+import { checkKey, RESERVED } from "./util/key.ts";
+import { MAX_FRAME_BYTES } from "./util/limits.ts";
+import { watchVia } from "./util/watch.ts";
 
-/** Maximum bytes of frames in a group. A write that would exceed this aborts with {@link GroupTooLarge}. */
-export const MAX_GROUP_CACHE_BYTES = 32 * 1024 * 1024;
+// A live tail budget, including a conservative charge for each frame's object and queue slot.
+const TAIL_BYTES = 32 * 1024 * 1024;
+const FRAME_BYTES = 256;
 
-/** Maximum number of frames in a group. 8192 is the largest legal group; the 8193rd write is {@link GroupTooLarge}. */
-export const MAX_GROUP_FRAMES = 8192;
+function frameBytes(frame: Frame): number {
+	if (frame instanceof Chunked) return FRAME_BYTES + frame.retained;
+	const slice = stored(frame);
+	return FRAME_BYTES + (slice ? slice.payload.length + slice.inflated : frame.payload.byteLength);
+}
 
 /**
  * A frame buffered in a group: its presentation {@link Timestamp} and payload bytes.
@@ -21,19 +57,34 @@ export const MAX_GROUP_FRAMES = 8192;
  * converts it into the track's negotiated timescale.
  */
 export interface Frame {
-	/** The frame payload. */
+	/** The plain payload, shared across readers even when the track stores compressed bytes. */
 	payload: Uint8Array;
 	/**
-	 * Presentation timestamp. Required: for a payload with no presentation time of its own
-	 * (a JSON catalog, control state) pass {@link Timestamp.now} explicitly.
+	 * Presentation timestamp at the track's timescale. A scale-less track has no time, so its
+	 * frame carries {@link Timestamp.unscaled} at its group's key instead. A write that
+	 * disagrees with its track, or names another group's key, is refused with
+	 * {@link TimestampMismatch}.
 	 */
 	timestamp: Timestamp;
+	/**
+	 * When the frame landed in this node's group, on the installed clock.
+	 *
+	 * Every frame a group returns carries the instant it was written, received, or fetched
+	 * into it, so a reader judges lateness on that rather than on when it got around to
+	 * reading. A write ignores it and stamps its own.
+	 */
+	created?: Instant;
 }
 
-/** Options for a sequence-aware frame read. */
+// Whether a frame's head was shed, so it can no longer be read from its start.
+function headShed(frame: Frame | undefined): boolean {
+	return frame instanceof Chunked && frame.base > 0;
+}
+
+/** Options for an index-aware frame read. */
 export interface ReadOptions {
 	/**
-	 * The lowest sequence number the caller wants; defaults to the whole group.
+	 * The lowest frame index the caller wants; defaults to the whole group.
 	 *
 	 * Frames below it are discarded instead of returned. The group still starts at frame 0,
 	 * so this is a reader filter, not a missing prefix.
@@ -43,43 +94,261 @@ export interface ReadOptions {
 
 /** Immutable group metadata. */
 export interface Info {
-	/** Sequence number of this group within its track. */
-	sequence: number;
+	/** Where this group starts, in its track's timescale: its key on the track. */
+	start: bigint;
 }
+
+type OpenFrame = { kind: "plain"; frame: Chunked } | { kind: "deflate"; index: number; info: FrameInfo };
 
 /** Reactive backing state shared by the group producer and one consumer. */
 class GroupState {
-	readonly sequence: number;
-	frames = new Signal<Frame[]>([]);
+	readonly start: bigint;
+	frames = new Signal(new Queue<Frame>());
 	closed = new Once<Error | null>();
-	total = new Signal<number>(0); // The total number of frames in the group thus far
+	// Where the group ends, in its track's timescale, once its producer finished it whole: set
+	// before a clean `closed`, and undefined when it only closed.
+	end?: bigint;
+	// Counts frames after they enter the queue. An open DEFLATE frame enters on commit.
+	total = new Signal<number>(0);
+	// Mirrors share the source's open frame without holding its producer handle.
+	open = new Signal<OpenFrame | undefined>(undefined);
 
-	// Absolute sequence of the frame at the front of `frames`, advanced by a read: the
-	// sequence the next read returns.
-	start = 0;
+	// Index of the frame at the front of `frames`, advanced by a read: the index the next
+	// read returns.
+	index = 0;
+	// The wire offset this copy began at; unlike `start`, reads never advance it.
+	offset = 0;
 
 	cacheBytes = 0;
-	// The first frame's timestamp, retained after reads.
+	// The source copy's access record in its track's cache, while cached. A mirror shares its
+	// source's, so its reads count as accesses.
+	charge?: Charge;
+	compressed?: boolean;
+	flate?: Compression;
+	// The owning track's info, which every frame's timestamp must `rescaleIn` to: a timed track's
+	// frames carry a timestamp its scale holds, a scale-less track's the unscaled group key.
+	// Undefined for a group no track has claimed yet, which takes either.
+	track?: TrackInfo;
+	// The first frame's timestamp, retained after reads. Media time only: a scale-less group
+	// never has one, so it says nothing about whether a frame was written.
 	timestamp?: Timestamp;
-	// The newest frame's timestamp: where a reader that has taken every frame sits.
+	// The highest frame timestamp, which is the last one.
 	latest?: Timestamp;
+	// Accepted below the track's eviction watermark, where nothing proves where it starts,
+	// so this mirror drives no media-time expiry.
+	unverified = false;
+	// When the group joined the track this mirror belongs to, at this hop: the wall clock a
+	// superseded predecessor ages from. Per track, since one group can join several. A group
+	// no track holds arrived when it was created.
+	created = now();
+	// Called with the frame count on every write, synchronously: a track's largest must not
+	// trail a write that already returned, as a batched `total` notification would.
+	progress = new Set<(total: number) => void>();
+	shedRead?: () => void;
+	// Tells the group this copy was mirrored from whether its reader will still read it, so a
+	// copy buffered for a reader that passed it stops keeping the group wanted.
+	reads?: (reads: boolean) => void;
+	// Stops the group teeing into this mirror from watching it close.
+	unwatch?: () => void;
+	// The first frame the group teeing into this mirror wrote here. A copy that took over a failed
+	// one tees from where that one stopped, so the frames below came from the failed copy.
+	from = 0;
+	// The last frame whose moq-timestamp Object ID was derived from frame 0, with that ID, so a
+	// join's Largest Object resumes the derivation instead of redoing it (see `timedId`). Shared
+	// with every mirror, which holds the same frame objects at the same indices, so each join's
+	// fresh mirror resumes it too. Valid while that frame object still sits at its index: a
+	// mirror can drop a frame cut short. Weak, so a frame shed from the tail frees its payload.
+	timedLast: { current?: { timescale: Timescale; index: number; frame: WeakRef<Frame>; id: bigint } } = {};
 
-	constructor(sequence: number) {
-		this.sequence = sequence;
+	constructor(start: bigint) {
+		this.start = start;
 	}
+
+	get pendingHeader() {
+		if (!this.flate || this.closed.peek() !== undefined) return undefined;
+		const open = this.open.peek();
+		return open?.kind === "deflate" && open.index === this.total.peek() ? open : undefined;
+	}
+
+	get frameCount(): number {
+		return this.total.peek() + Number(this.pendingHeader !== undefined);
+	}
+
+	get firstTimestamp(): Timestamp | undefined {
+		const stamp = this.pendingHeader?.info.timestamp;
+		return this.timestamp ?? (stamp?.scale !== undefined ? stamp : undefined);
+	}
+
+	get latestTimestamp(): Timestamp | undefined {
+		const header = this.pendingHeader;
+		if (!header) return this.latest;
+		const stamp = header.info.timestamp;
+		return stamp.scale === undefined ? undefined : stamp;
+	}
+}
+
+// A written frame and when it landed. It keeps the writer's frame rather than copying it, so a
+// lazy payload is read only when a reader takes it.
+class Landed implements Frame {
+	readonly created: Instant;
+	#frame: Frame;
+	constructor(frame: Frame, created: Instant) {
+		this.#frame = frame;
+		this.created = created;
+	}
+	get payload(): Uint8Array {
+		return this.#frame.payload;
+	}
+	get timestamp(): Timestamp {
+		return this.#frame.timestamp;
+	}
+}
+
+// A metadata copy's frame: its header alone, an empty payload with the declared plain size
+// beside it, as a metadata subscription delivers it.
+class Header implements Frame {
+	readonly payload = EMPTY;
+	readonly timestamp: Timestamp;
+	readonly size: number;
+	readonly created: Instant;
+	constructor(timestamp: Timestamp, size: number, created: Instant) {
+		this.timestamp = timestamp;
+		this.size = size;
+		this.created = created;
+	}
+}
+
+// Refuse a frame whose timestamp the track's timeline refuses, or that names another group's key.
+function checkTimed(track: TrackInfo | undefined, start: bigint, frame: Frame) {
+	if (track) rescaleIn(track, frame.timestamp, start);
+}
+
+/**
+ * The moq-timestamp Object IDs (draft-lcurley-moq-timestamp) of the frames `state` holds, in order
+ * from frame 0, with each timestamp in `timescale`: undefined when it no longer holds frame 0, so
+ * nothing proves them. Mirrors the Rust `GroupState::timed_ids`.
+ */
+function timedIds(state: GroupState, timescale: Timescale): bigint[] | undefined {
+	if (state.index !== 0) return undefined;
+	const ids: bigint[] = [];
+	let prior: bigint | undefined;
+	for (const frame of state.frames.peek()) {
+		if (frame.timestamp.scale === undefined) return undefined;
+		prior = timestampObjectId(state.start, prior, BigInt(floorAt(frame.timestamp, timescale))).id;
+		ids.push(prior);
+	}
+	const header = state.pendingHeader;
+	if (header) {
+		const stamp = header.info.timestamp;
+		if (stamp.scale === undefined) return undefined;
+		ids.push(timestampObjectId(state.start, prior, BigInt(floorAt(stamp, timescale))).id);
+	}
+	return ids;
+}
+
+/**
+ * The moq-timestamp Object ID of frame `index`, as `timedIds` derives it, resumed from the last
+ * one derived. Mirrors the Rust `GroupState::timed_id`.
+ */
+function timedId(state: GroupState, timescale: Timescale, index: number): bigint | undefined {
+	if (state.index !== 0 || index < 0) return undefined;
+	const frames = state.frames.peek();
+	const memo = state.timedLast.current;
+	const held = memo?.frame.deref();
+	const resume =
+		memo !== undefined &&
+		held !== undefined &&
+		memo.timescale === timescale &&
+		memo.index <= index &&
+		frames.at(memo.index) === held;
+	let prior = resume ? memo.id : undefined;
+	// The last queued frame derived, published once the scan ends: one weak reference per lookup.
+	let last: { index: number; frame: Frame; id: bigint } | undefined;
+	for (let at = resume ? memo.index + 1 : 0; at <= index; at++) {
+		const frame = frames.at(at);
+		// The open DEFLATE frame's header counts at its index before the frame enters the queue.
+		const header = at === frames.length ? state.pendingHeader : undefined;
+		const stamp = frame?.timestamp ?? header?.info.timestamp;
+		if (stamp?.scale === undefined) return undefined;
+		prior = timestampObjectId(state.start, prior, BigInt(floorAt(stamp, timescale))).id;
+		if (frame) last = { index: at, frame, id: prior };
+	}
+	if (last) state.timedLast.current = { timescale, index: last.index, frame: new WeakRef(last.frame), id: last.id };
+	return prior;
 }
 
 function appendFrame(state: GroupState, frame: Frame) {
 	if (state.closed.peek() !== undefined) throw new Error("group is closed");
 
-	state.timestamp ??= frame.timestamp;
-	state.latest = frame.timestamp;
-	state.cacheBytes += frame.payload.byteLength;
-	state.frames.mutate((frames) => {
-		frames.push(frame);
-	});
+	// Media time only: a scale-less frame's key says nothing about when it presents.
+	const timed = frame.timestamp.scale === undefined ? undefined : frame.timestamp;
+	state.timestamp ??= timed;
+	if (timed === undefined) state.latest = undefined;
+	else if (state.latest === undefined || state.latest.isBefore(timed)) state.latest = timed;
+	const index = state.total.peek();
+	// A metadata reader that took the open frame's header has already passed this index.
+	if (index >= state.index) {
+		state.frames.mutate((frames) => {
+			frames.push(frame);
+		});
+	}
 
-	state.total.update((total) => total + 1);
+	state.total.set(index + 1);
+	for (const fn of state.progress) fn(index + 1);
+}
+
+let makeDemand: (start: bigint, wanted: Getter<boolean>, state: GroupState) => Demand;
+
+/**
+ * A watch-only view of a group's mirror readers, including coalesced fetches.
+ *
+ * @internal The sessions' own fetch coalescing is its only consumer.
+ */
+export class Demand {
+	/** The start of the group this handle watches. */
+	readonly start: bigint;
+	#wanted: Getter<boolean>;
+	#state: GroupState;
+
+	private constructor(start: bigint, wanted: Getter<boolean>, state: GroupState) {
+		this.start = start;
+		this.#wanted = wanted;
+		this.#state = state;
+	}
+
+	static {
+		makeDemand = (start, wanted, state) => new Demand(start, wanted, state);
+	}
+
+	/**
+	 * Whether a reader will still read the group: a mirror handed out or fetched, or one a track
+	 * buffers for a reader that has yet to reach it. Mirrors the Rust fill's held runs plus its
+	 * group consumers.
+	 */
+	get wanted(): Getter<boolean> {
+		return this.#wanted;
+	}
+
+	/** The group's clean close or abort error. */
+	get closed(): GetPromise<Error | null> {
+		return this.#state.closed;
+	}
+}
+
+/**
+ * A group its producer finished: every frame is written, and it can still be read, but not
+ * written to. {@link Producer.finish} returns it, mirroring the Rust `group::Finished`; the
+ * producer itself still refuses a write after the finish.
+ *
+ * @public
+ */
+export interface Finished {
+	/** Where this group starts, in its track's timescale: its key on the track. */
+	readonly start: bigint;
+	/** Settles once the group closes: `null` on a clean close, or the abort {@link Error}. */
+	readonly closed: GetPromise<Error | null>;
+	/** A read handle for this group. */
+	consume(): Consumer;
 }
 
 /**
@@ -88,33 +357,234 @@ function appendFrame(state: GroupState, frame: Frame) {
  * @public
  */
 export class Producer {
-	/** Sequence number of this group within its track. */
-	readonly sequence: number;
+	/** Where this group starts, in its track's timescale: its key on the track. */
+	readonly start: bigint;
 
 	#state: GroupState;
-	#mirrors?: Set<GroupState>;
+	// Each open mirror, with whether its reader will still read it.
+	#mirrors?: Map<GroupState, boolean>;
+	// How many open mirrors a reader will still read.
+	#readers = 0;
 
-	// Whether any mirror reader is attached (see {@link used}). Fetch coalescing watches it to
+	// Whether a reader will still read it (see {@link Demand.wanted}). Fetch coalescing watches it to
 	// cancel an abandoned download; a group can stay open indefinitely (a catalog or JSON stream),
 	// so this is what stops a reader-less fetch instead of the stream ending on its own.
-	#used = new Signal<boolean>(false);
+	#wanted = new Signal<boolean>(false);
+	#demand: Demand;
 
-	// When the group was created or last written. Retention ages a group from this,
-	// not from its creation, so a group still being filled is never reclaimed.
-	#activity = performance.now();
+	// Exclusive cap on the frame count, set when the track ends inside this group: a write
+	// past the track's end is refused rather than served as content that does not exist.
+	#limit?: number;
 
-	constructor(sequence: number) {
-		this.#state = new GroupState(sequence);
-		this.sequence = sequence;
+	// The tracks this group joined before its first frame, each checking that frame's
+	// timestamp against its neighbors' starts.
+	#admits?: ((start: Timestamp) => () => void)[];
+
+	// Called as the group aborts, before any signal subscriber runs (see `hooks.onGroupAbort`).
+	#aborted?: ((error: Error) => void)[];
+
+	// Duplicates waiting on this received copy (see `hooks.holdGroup`). Failing while held, it
+	// keeps its mirrors open for the duplicate that takes over to tee into.
+	#holds = 0;
+
+	// Whether a timed frame 0 must sit at the group's key (see `hooks.keyGroup`).
+	#keyed = false;
+	// A metadata copy, holding each frame's header alone (see `hooks.metaGroup`).
+	#meta = false;
+
+	constructor(start: bigint) {
+		if (checkKey(start) >= RESERVED) throw new RangeError(`group start out of range: ${start}`);
+		this.#state = new GroupState(start);
+		this.start = start;
+		this.#demand = makeDemand(start, this.#wanted, this.#state);
 	}
 
-	/**
-	 * When the group was created or last written, in `performance.now()` milliseconds.
-	 *
-	 * @internal Track retention only.
-	 */
-	get activity(): number {
-		return this.#activity;
+	static {
+		hooks.bindGroupCompression = (group, compressed) => {
+			// A metadata copy holds no payload to compress, whatever its track declares.
+			if (group.#meta) return;
+			const state = group.#state;
+			if (state.compressed === compressed) return;
+			if (state.compressed !== undefined)
+				throw new ProtocolViolation("group compression disagrees with its track");
+			if (compressed && state.index !== 0) throw new ProtocolViolation("compressed group lacks its prefix");
+			if (compressed && Array.from(state.frames.peek()).some((frame) => frame instanceof Chunked))
+				throw new ProtocolViolation("compressed group holds a streamed frame");
+			// A frame written before the track chose compression is encoded and sent whole too.
+			if (compressed && Array.from(state.frames.peek()).some((frame) => !encodable(frame.payload.byteLength)))
+				throw new FrameTooLarge();
+			state.compressed = compressed;
+			if (!compressed) return;
+			const flate = new Compression();
+			flate.failed = (error) => group.#end(error);
+			state.flate = flate;
+			const frames = Array.from(state.frames.peek(), (frame) => flate.push(frame));
+			state.frames.set(new Queue(frames));
+			state.cacheBytes = frames.reduce((bytes, frame) => bytes + frameBytes(frame), 0);
+			for (const mirror of group.#mirrors?.keys() ?? []) {
+				mirror.frames.set(new Queue(frames.slice(mirror.index - state.index)));
+				mirror.flate = flate;
+				mirror.compressed = true;
+			}
+			group.#trim();
+			if (state.closed.peek() !== undefined) flate.finish();
+		};
+		hooks.groupOffset = (group) => group.#state.offset;
+		hooks.groupWholeEnd = (group) => (group.#state.closed.peek() === null ? group.#state.end : undefined);
+		hooks.groupSpan = (group) => {
+			const state = group.#state;
+			const closed = state.closed.peek();
+			return {
+				started: state.frameCount > state.offset || closed !== undefined,
+				failed: closed instanceof Error,
+				first: state.unverified || state.offset !== 0 ? undefined : state.firstTimestamp,
+				latest: state.unverified ? undefined : state.latestTimestamp,
+			};
+		};
+		hooks.groupUnplacedFrom = (group) =>
+			group.#state.closed.peek() === null ? undefined : group.#highest(group.#state.latestTimestamp);
+		hooks.groupWrites = (group) => {
+			const state = group.#state;
+			return state.flate ? new Derived([state.total, state.open], () => state.frameCount) : state.total;
+		};
+		hooks.groupHeadless = (group) => group.#state.index > 0 || headShed(group.#state.frames.peek().first);
+		hooks.holdGroup = (group) => {
+			group.#holds++;
+			let held = true;
+			return () => {
+				if (!held) return;
+				held = false;
+				if (--group.#holds === 0) group.#failHeld();
+			};
+		};
+		hooks.succeedGroup = (next, failed) => {
+			const error = failed.#state.closed.peek();
+			if (!(error instanceof Error)) throw new Error("group has not failed");
+			const state = next.#state;
+			for (const [mirror, reads] of failed.#mirrors ?? []) {
+				failed.#unmirror(mirror);
+				// The successor continues a mirror from the frame it reached, so it must hold that
+				// frame from its start. Compression binds a group to its prefix, so a compressed
+				// successor starts at 0.
+				if (mirror.closed.peek() !== undefined) continue;
+				const lost = state.index === mirror.total.peek() && headShed(state.frames.peek().first);
+				if (state.closed.peek() !== undefined || state.index > mirror.total.peek() || lost) {
+					mirror.closed.set(error);
+					continue;
+				}
+				// Its unread frames count against the tail it continues in, as they would on one copy, so a
+				// chain of takeovers cannot grow a stalled reader's buffer: past the tail, it is behind it.
+				let unread = 0;
+				for (const frame of mirror.frames.peek()) unread += frameBytes(frame);
+				if (unread > TAIL_BYTES) {
+					mirror.frames.set(new Queue());
+					mirror.cacheBytes = 0;
+					mirror.flate = undefined;
+					mirror.closed.set(evicted());
+					continue;
+				}
+				mirror.from = mirror.total.peek();
+				mirror.charge = state.charge;
+				if (state.compressed) {
+					mirror.flate = state.flate;
+					mirror.open = state.open;
+					// A reader may still be watching the replaced copy's open-frame signal.
+					mirror.frames.mutate(() => {});
+				}
+				let index = state.index;
+				for (const frame of state.frames.peek()) if (index++ >= mirror.from) appendFrame(mirror, frame);
+				next.#attach(mirror, reads);
+			}
+		};
+		hooks.startGroup = (group, start) => {
+			if (!Number.isSafeInteger(start) || start < 0) throw new RangeError("invalid group frame start");
+			const state = group.#state;
+			if (state.total.peek() !== 0 || state.closed.peek() !== undefined || group.#mirrors?.size)
+				throw new Error("group already started");
+			if (start !== 0 && state.compressed) throw new ProtocolViolation("compressed group lacks its prefix");
+			state.index = state.offset = start;
+			state.total.set(start);
+		};
+		hooks.writeGroupFrame = (group, frame, inflated) => group.#writeFrame(frame, inflated);
+		hooks.metaGroup = (group) => {
+			const state = group.#state;
+			if (state.total.peek() !== 0 || state.closed.peek() !== undefined || state.compressed !== undefined)
+				throw new Error("group already started");
+			group.#meta = true;
+		};
+		hooks.groupMeta = (group) => group.#meta;
+		hooks.keyGroup = (group) => {
+			group.#keyed = true;
+		};
+		hooks.writeGroupHeader = (group, timestamp, size) => group.#writeHeader(timestamp, size);
+		hooks.groupCacheBytes = (group) => group.#state.flate?.bytes ?? group.#state.cacheBytes;
+		hooks.groupFrameCount = (group) => group.#state.frameCount;
+		hooks.groupLastTimedId = (group, timescale) => {
+			const state = group.#state;
+			const last = state.frameCount - 1;
+			if (last < 0) return undefined;
+			const id = timedId(state, timescale, last);
+			if (id !== undefined) return id;
+			// A copy without frame 0 answers its last timestamp's offset, which the ID is never below.
+			const latest = state.latestTimestamp;
+			if (latest === undefined) return undefined;
+			const offset = BigInt(floorAt(latest, timescale)) - state.start;
+			return offset > 0n ? offset : 0n;
+		};
+		hooks.groupSourceTimedId = (group, index, timescale) => timedId(group.#state, timescale, index);
+		hooks.groupTimedFrame = (group, id, timescale) => {
+			const state = group.#state;
+			const ids = timedIds(state, timescale);
+			if (!ids) return undefined;
+			const index = ids.findIndex((timed) => timed >= id);
+			return index === -1 ? state.frameCount : index;
+		};
+		hooks.groupProgress = (group, fn) => {
+			const state = group.#state;
+			fn(state.frameCount);
+			state.progress.add(fn);
+			return () => state.progress.delete(fn);
+		};
+		hooks.bindGroupTimed = (group, track) => {
+			const state = group.#state;
+			const timed = track.timescale != null;
+			if (state.track !== undefined && (state.track.timescale != null) === timed) return;
+			// Another track already holds it to the opposite timedness, empty or not.
+			if (state.track !== undefined) throw new TimestampMismatch();
+			for (const frame of state.frames.peek()) checkTimed(track, state.start, frame);
+			state.track = track;
+		};
+		hooks.admitGroupStart = (group, admit) => {
+			group.#admits ??= [];
+			group.#admits.push(admit);
+		};
+		hooks.onGroupAbort = (group, fn) => {
+			group.#aborted ??= [];
+			group.#aborted.push(fn);
+		};
+		hooks.abortGroup = (group, error) => group.#end(error);
+		hooks.overRefresh = (group, ratio) => {
+			const state = group.#state;
+			if (state.offset !== 0) return false;
+			const first = state.frames.peek().first;
+			// A shed front, whole frames or the first frame's head, cannot be replayed.
+			if (state.index > 0 || headShed(first)) return true;
+			if (first === undefined) return false;
+			const head = payloadBytes(first);
+			const bytes = state.flate?.stored ?? state.cacheBytes - state.frames.peek().length * FRAME_BYTES;
+			return bytes - head > head * ratio;
+		};
+		hooks.chargeGroup = (group, charge) => {
+			group.#state.charge = charge;
+		};
+		hooks.limitGroup = (group, frames) => {
+			// A closed group takes no more frames, but one already past the cap still
+			// contradicts the end.
+			if (group.#state.frameCount > frames) {
+				throw new ProtocolViolation(`group ${group.start} already holds a frame past the track's end`);
+			}
+			group.#limit = frames;
+		};
 	}
 
 	/**
@@ -127,7 +597,7 @@ export class Producer {
 
 	/** A read handle for this group. */
 	consume(): Consumer {
-		return makeConsumer(this.#state);
+		return this.mirror();
 	}
 
 	/**
@@ -139,194 +609,639 @@ export class Producer {
 	 * @internal Track fan-out and fetch coalescing only. Use {@link consume} instead.
 	 */
 	mirror(): Consumer {
-		const dst = new GroupState(this.sequence);
+		const dst = new GroupState(this.start);
 		dst.timestamp = this.#state.timestamp;
 		dst.latest = this.#state.latest;
-		for (const frame of this.#state.frames.peek()) appendFrame(dst, frame);
-		dst.start = this.#state.start;
+		dst.timedLast = this.#state.timedLast;
+		dst.flate = this.#state.flate;
+		dst.open = this.#state.open;
+		dst.compressed = this.#state.compressed;
+		dst.charge = this.#state.charge;
+		// A track restamps its own mirror with when the group joined it.
+		dst.created = this.#state.created;
+		if (this.#state.index === this.#state.offset && !headShed(this.#state.frames.peek().first)) {
+			for (const frame of this.#state.frames.peek()) appendFrame(dst, frame);
+		} else {
+			dst.flate = undefined;
+			const closed = this.#state.closed.peek();
+			dst.closed.set(closed instanceof Error ? closed : evicted());
+		}
+		dst.index = dst.closed.peek() instanceof Error ? this.#state.offset : this.#state.index;
+		dst.offset = this.#state.offset;
 		// The replay only covers what is still buffered, so the count has to come from the
-		// source: it is what names a frame's absolute sequence, and what a publisher reads
+		// source: it is what names a frame's absolute index, and what a publisher reads
 		// to resolve the live edge.
 		dst.total.set(this.#state.total.peek());
 
+		if (dst.closed.peek() !== undefined) return makeConsumer(dst);
 		const closed = this.#state.closed.peek();
 		if (closed !== undefined) {
+			dst.end = this.#state.end;
 			dst.closed.set(closed);
 			return makeConsumer(dst);
 		}
 
-		this.#mirrors ??= new Set();
-		this.#mirrors.add(dst);
-		this.#used.set(true);
-
-		// Track this mirror's close eagerly (not just lazily on the next write) so demand drops the
-		// moment the last reader leaves, letting an abandoned fetch cancel even with no more frames.
-		const dispose = dst.closed.subscribe((c) => {
-			if (c === undefined) return;
-			this.#mirrors?.delete(dst);
-			this.#used.set((this.#mirrors?.size ?? 0) > 0);
-			dispose();
-		});
-
+		this.#attach(dst, true);
 		return makeConsumer(dst);
 	}
 
-	/**
-	 * Whether any mirror reader is currently attached.
-	 *
-	 * Pairs with {@link unused}. Fetch coalescing watches it to cancel a download once every reader
-	 * has gone: a group can stay open indefinitely (a catalog track, a JSON stream), so it can't
-	 * rely on the stream ending on its own.
-	 *
-	 * @internal Track fan-out and fetch coalescing only.
-	 */
-	get used(): Getter<boolean> {
-		return this.#used;
+	// Tee later writes into `dst`, counting its reader if it `reads`.
+	#attach(dst: GroupState, reads: boolean): void {
+		this.#mirrors ??= new Map();
+		const mirrors = this.#mirrors;
+		mirrors.set(dst, reads);
+		if (reads) this.#readers++;
+		this.#wanted.set(this.#readers > 0);
+		dst.reads = (reads) => {
+			const was = mirrors.get(dst);
+			if (was === undefined || was === reads) return;
+			mirrors.set(dst, reads);
+			this.#readers += reads ? 1 : -1;
+			this.#wanted.set(this.#readers > 0);
+		};
+
+		// Track this mirror's close eagerly (not just lazily on the next write) so demand drops the
+		// moment the last reader leaves, letting an abandoned fetch cancel even with no more frames.
+		dst.unwatch = dst.closed.subscribe((c) => {
+			if (c !== undefined) this.#unmirror(dst);
+		});
 	}
 
 	/**
-	 * Resolves once no mirror reader remains (or the group closes).
+	 * Watch the mirror readers attached to this group.
 	 *
-	 * @internal Track fan-out and fetch coalescing only.
+	 * @internal The sessions' own fetch coalescing is its only consumer.
 	 */
-	async unused(): Promise<void> {
-		while (this.#used.peek() && this.#state.closed.peek() === undefined) {
-			await Signal.race(this.#used, this.#state.closed);
-		}
+	demand(): Demand {
+		return this.#demand;
+	}
+
+	// Stop teeing into `mirror`, which closed, and stop counting its reader.
+	#unmirror(mirror: GroupState): void {
+		const reads = this.#mirrors?.get(mirror);
+		if (reads === undefined) return;
+		this.#mirrors?.delete(mirror);
+		// A consumer that outlives the group must not pin it, and its buffers, through this.
+		mirror.reads = undefined;
+		mirror.unwatch?.();
+		mirror.unwatch = undefined;
+		if (reads) this.#readers--;
+		this.#wanted.set(this.#readers > 0);
 	}
 
 	/** Writes a frame to the group. */
 	writeFrame(frame: Frame) {
-		// Closed first: a write after a clean close at the cap would otherwise take the
-		// overflow path, wipe committed frames, and leave readers with an empty success.
+		this.#writeFrame(frame);
+	}
+
+	/**
+	 * Start a frame of `info.size` bytes, written in pieces, as Rust's `create_frame`.
+	 *
+	 * Readers can stream it as it is written (see {@link Consumer.nextFrame}), so a frame
+	 * of any size is held only within the group's retained tail. No other frame can be
+	 * written until this one finishes.
+	 */
+	createFrame(info: FrameInfo): FrameProducer {
+		if (this.#meta) throw new Error("a metadata group holds no payload");
+		const { size, timestamp } = info;
+		if (!Number.isSafeInteger(size) || size < 0) throw new RangeError("invalid frame size");
+		const frame = { payload: EMPTY, timestamp };
+		const flate = this.#state.flate;
+		if (flate) {
+			// A compressed frame is encoded whole once written, as `writeFrame` does.
+			if (!encodable(size)) throw new FrameTooLarge();
+			const scaled = this.#rescale(frame);
+			const commits = this.#admit(scaled);
+			const pending: OpenFrame = {
+				kind: "deflate",
+				index: this.#state.total.peek(),
+				info: { size, timestamp: scaled.timestamp },
+			};
+			const payload = new Uint8Array(size);
+			let written = 0;
+			const open = makeFrameProducer(info, {
+				written: () => written,
+				write: (chunk) => {
+					if (this.#state.open.peek() !== pending) throw new Error("group is closed");
+					payload.set(chunk, written);
+					written += chunk.byteLength;
+				},
+				finish: () => {
+					if (this.#state.open.peek() !== pending) throw new Error("group is closed");
+					const slice = flate.push(new Landed({ payload, timestamp: scaled.timestamp }, now()));
+					this.#state.open.set(undefined);
+					this.#append(slice, undefined);
+					return this;
+				},
+				abort: (error) => this.#end(error),
+			});
+			this.#state.open.set(pending);
+			this.#recordAdmission(commits);
+			for (const fn of this.#state.progress) fn(pending.index + 1);
+			return open;
+		}
+
+		const commits = this.#admit(frame);
+		const entry = new Chunked(info);
+		const pending: OpenFrame = { kind: "plain", frame: entry };
+		this.#append(entry, commits);
+		const open = makeFrameProducer(info, {
+			written: () => entry.written.peek(),
+			write: (chunk) => {
+				if (this.#state.open.peek() !== pending) throw new Error("group is closed");
+				const bytes = entry.write(chunk);
+				this.#state.cacheBytes += bytes;
+				this.#state.charge?.touch();
+				this.#trim();
+				this.#state.charge?.settle();
+			},
+			finish: () => {
+				if (this.#state.open.peek() !== pending) throw new Error("group is closed");
+				this.#state.open.set(undefined);
+				entry.created = now();
+				this.#state.charge?.touch();
+				entry.done.set(null);
+				// Wake whole-frame readers waiting for it to complete.
+				this.#state.frames.mutate(() => {});
+				for (const mirror of this.#mirrors?.keys() ?? []) mirror.frames.mutate(() => {});
+				return this;
+			},
+			abort: (error) => this.#end(error),
+		});
+		this.#state.open.set(pending);
+		return open;
+	}
+
+	#writeFrame(frame: Frame, inflated?: number) {
+		if (this.#meta) throw new Error("a metadata group holds no payload");
+		// A plain frame written whole is the writer's own buffer, at any size. A compressed one
+		// is sent whole, so its slice must fit: a received one as declared, a local one encoded.
+		const size = frame.payload.byteLength;
+		if (this.#state.flate && (inflated === undefined ? !encodable(size) : size > MAX_FRAME_BYTES))
+			throw new FrameTooLarge();
+		if ((inflated ?? 0) > MAX_FRAME_BYTES) throw new FrameTooLarge();
+		frame = this.#rescale(frame);
+		const commits = this.#admit(frame);
+		if (inflated !== undefined && (!this.#state.flate || !Number.isSafeInteger(inflated) || inflated < 0))
+			throw new ProtocolViolation("unexpected inflated frame size");
+
+		const created = now();
+		frame = new Landed(frame, created);
+		if (this.#state.flate) {
+			frame = this.#state.flate.push(frame, inflated);
+		}
+		this.#append(frame, commits);
+	}
+
+	// Write the header of a frame of `size` plain bytes into a metadata copy: no payload, so it
+	// costs the cache only its slot.
+	#writeHeader(timestamp: Timestamp, size: number) {
+		if (!this.#meta) throw new Error("a payload group takes no header alone");
+		const frame = this.#rescale({ payload: EMPTY, timestamp });
+		const commits = this.#admit(frame);
+		this.#append(new Header(frame.timestamp, size, now()), commits);
+	}
+
+	// `frame` held in the track's timescale, rounded down, as Rust's `write_frame` holds it: two
+	// starts within one unit tie, as they do once on the wire.
+	#rescale(frame: Frame): Frame {
+		const track = this.#state.track;
+		if (!track) return frame;
+		const rescaled = rescaleIn(track, frame.timestamp, this.#state.start);
+		const moved = rescaled.scale !== frame.timestamp.scale || rescaled.value !== frame.timestamp.value;
+		return moved ? { payload: frame.payload, timestamp: rescaled } : frame;
+	}
+
+	// Check that the next frame may be written, returning what records its admission.
+	#admit(frame: Frame): (() => void)[] | undefined {
+		// Refuse further writes before inspecting or changing committed content.
 		if (this.#state.closed.peek() !== undefined) throw new Error("group is closed");
-		// A frame past the cache cap would make the group exceed its budget by itself, so
-		// accepting it would report success for a write nothing can ever read. Rust rejects
-		// it up front with `Error::FrameTooLarge`; do the same rather than silently dropping it.
-		if (frame.payload.byteLength > MAX_GROUP_CACHE_BYTES) throw new FrameTooLarge();
+		if (this.#state.open.peek()) throw new Error("a frame is still being written");
+		if (this.#state.total.peek() === Number.MAX_SAFE_INTEGER)
+			throw new ProtocolViolation("group frame index exceeds the safe integer range");
+		checkTimed(this.#state.track, this.#state.start, frame);
+		// A group's timestamps never decrease, so lite-07 carries them as unsigned deltas and a
+		// moq-transport Object ID as their offset from the start.
+		const { latest, track } = this.#state;
+		if (latest !== undefined && frame.timestamp.scale !== undefined) {
+			// Compared as the wire carries them, at the track's timescale rounded down.
+			const below =
+				track?.timescale == null
+					? frame.timestamp.isBefore(latest)
+					: floorAt(frame.timestamp, track.timescale) < floorAt(latest, track.timescale);
+			if (below) throw new TimestampMismatch();
+		}
+		if (this.#limit !== undefined && this.#state.total.peek() >= this.#limit) {
+			throw new Error(`frame ${this.#state.total.peek()} is past the track's end`);
+		}
+		// A keyed group's timed frame 0 sits at its key, which names the group, or lite-07 could
+		// not carry it.
 		if (
-			this.#state.total.peek() >= MAX_GROUP_FRAMES ||
-			this.#state.cacheBytes + frame.payload.byteLength > MAX_GROUP_CACHE_BYTES
-		) {
-			const err = new GroupTooLarge();
-			this.#state.frames.set([]);
-			this.#state.cacheBytes = 0;
-			if (this.#mirrors) {
-				for (const mirror of this.#mirrors) {
-					mirror.frames.set([]);
-					mirror.cacheBytes = 0;
-				}
-			}
-			this.close(err);
-			throw err;
+			this.#keyed &&
+			this.#state.total.peek() === 0 &&
+			track?.timescale != null &&
+			frame.timestamp.scale !== undefined &&
+			BigInt(floorAt(frame.timestamp, track.timescale)) !== this.#state.start
+		)
+			throw new TimestampMismatch();
+		// Frame 0 must fit between its neighbors in every track it joined, checked before
+		// any of them records it, so a refusal leaves the group and its tracks as they were.
+		if (this.#admits && frame.timestamp.scale !== undefined && this.#state.total.peek() === 0) {
+			const start = frame.timestamp;
+			return this.#admits.map((admit) => admit(start));
 		}
+		return undefined;
+	}
 
-		this.#activity = performance.now();
+	#append(frame: Frame, commits: (() => void)[] | undefined) {
+		this.#state.cacheBytes += frameBytes(frame);
+		this.#state.charge?.touch();
 		appendFrame(this.#state, frame);
+		this.#recordAdmission(commits);
 
-		if (this.#mirrors) {
-			for (const mirror of this.#mirrors) {
-				if (mirror.closed.peek() !== undefined) this.#mirrors.delete(mirror);
-				else appendFrame(mirror, frame);
+		const index = this.#state.total.peek() - 1;
+		for (const mirror of this.#mirrors?.keys() ?? []) {
+			if (mirror.closed.peek() !== undefined) this.#unmirror(mirror);
+			// A mirror taken over from a failed copy already holds the frames that copy wrote.
+			else if (index >= mirror.total.peek()) appendFrame(mirror, frame);
+		}
+		this.#trim();
+		// Past the frame's own bookkeeping: the track's idle scan may evict other groups.
+		this.#state.charge?.settle();
+	}
+
+	#recordAdmission(commits: (() => void)[] | undefined) {
+		if (!commits) return;
+		this.#admits = undefined;
+		for (const commit of commits) commit();
+	}
+
+	// Shed the front past the live tail budget.
+	#trim(): void {
+		const state = this.#state;
+		const frames = state.frames.peek();
+		const bytes = state.cacheBytes;
+		while (state.cacheBytes > TAIL_BYTES) {
+			const front = frames.first;
+			if (!front) break;
+			// A chunked front frame sheds its sealed segments first, keeping only its newest.
+			const freed = front instanceof Chunked ? front.shed() : 0;
+			if (freed > 0) {
+				state.cacheBytes -= freed;
+				continue;
 			}
+			// The newest frame stays readable: its writer holds it whole anyway.
+			if (frames.length === 1) break;
+			this.#shift();
+		}
+		this.#shedMirrors(bytes);
+	}
+
+	// Drop the front frame.
+	#shift(): void {
+		const state = this.#state;
+		const front = state.frames.peek().shift() as Frame;
+		state.cacheBytes -= frameBytes(front);
+		if (front instanceof Chunked) front.release();
+		state.index++;
+	}
+
+	// Release what the front shed since it held `bytes`, and end the mirrors that can no longer
+	// read from their start.
+	#shedMirrors(bytes: number): void {
+		const state = this.#state;
+		const frames = state.frames.peek();
+		if (state.cacheBytes === bytes) return;
+		state.flate?.shed(state.index);
+		const lost = headShed(frames.first);
+		for (const mirror of this.#mirrors?.keys() ?? []) {
+			// A mirror that has not taken the front frame can no longer read it from its start.
+			if (mirror.closed.peek() !== undefined) continue;
+			const front = Math.max(mirror.index, mirror.from);
+			if (front > state.index || (front === state.index && !lost)) continue;
+			mirror.frames.set(new Queue());
+			mirror.cacheBytes = 0;
+			mirror.flate = undefined;
+			mirror.closed.set(evicted());
+			this.#unmirror(mirror);
 		}
 	}
 
-	/** Write a string as a single UTF-8 encoded frame, stamped with {@link Timestamp.now}. */
-	writeString(str: string) {
-		this.writeFrame({ payload: new TextEncoder().encode(str), timestamp: Timestamp.now() });
+	/**
+	 * Ends the group without saying where it ends, returning it as {@link Finished}: every frame
+	 * written reaches its readers, but they can't tell the group is whole. Idempotent, as the
+	 * Rust `group::Producer::finish`.
+	 */
+	finish(): Finished {
+		this.#end(null);
+		return this;
 	}
 
-	/** Write a value as a single JSON-encoded frame, stamped with {@link Timestamp.now}. */
-	writeJson(json: unknown) {
-		this.writeString(JSON.stringify(json));
+	/**
+	 * Ends the group whole at `end`, the exclusive end of its presentation in the track's
+	 * timescale, returning it as {@link Finished}, as the Rust `group::Producer::finish_at`. An
+	 * `end` below the group's start, or below its highest frame timestamp, throws
+	 * {@link TimestampMismatch}; one equal to either is accepted.
+	 */
+	finishAt(end: bigint): Finished {
+		if (end < this.start || end < this.#highest(this.#state.latest)) throw new TimestampMismatch();
+		if (this.#state.closed.peek() === undefined) this.#state.end = end;
+		this.#end(null);
+		return this;
 	}
 
-	/** Write a boolean as a single one-byte frame, stamped with {@link Timestamp.now}. */
-	writeBool(bool: boolean) {
-		this.writeFrame({ payload: new Uint8Array([bool ? 1 : 0]), timestamp: Timestamp.now() });
+	// The highest frame timestamp in the track's timescale, or the start when there is none to
+	// compare: no frame is timed, or no track says which timescale `end` is in.
+	#highest(latest: Timestamp | undefined): bigint {
+		const track = this.#state.track;
+		if (latest === undefined || track?.timescale == null) return this.start;
+		// A streamed frame keeps the timestamp it was created with, in any scale.
+		return BigInt(floorAt(latest, track.timescale));
 	}
 
-	/** True once the group has been closed. */
-	get isClosed(): boolean {
-		return this.#state.closed.peek() !== undefined;
+	/**
+	 * Gives the group up for now, as dropping a Rust `group::Producer` unfinished does: readers that
+	 * have not drained it end with `StreamCode.Cancel`, and the track lets it go as it would an
+	 * evicted group, so a reader that still wants it asks a fill for it again, though an end declared
+	 * above it settles clean only once the group is created again whole, skipped, or dropped. A no-op
+	 * once the group finished, aborted, or skipped. Mirrors the Rust `group::Producer::abort`.
+	 */
+	abort(): void {
+		this.#end(new StreamError(StreamCode.Cancel, { message: "group aborted" }));
 	}
 
-	/** Closes the group, optionally with an error to abort readers. */
-	close(abort?: Error) {
+	/**
+	 * Declares that the group will never exist: readers that have not drained it end with
+	 * `StreamCode.Skip`, and its track records the key skipped for good, refusing to create it again,
+	 * which a relay forwards. A no-op once the group finished, aborted, or skipped. Mirrors the Rust
+	 * `group::Producer::skip`.
+	 */
+	skip(): void {
+		this.#end(new StreamError(StreamCode.Skip, { message: "group skipped" }));
+	}
+
+	#end(outcome: Error | null) {
 		if (this.#state.closed.peek() !== undefined) return;
-		this.#state.closed.set(abort ?? null);
-
-		if (this.#mirrors) {
-			for (const mirror of this.#mirrors) {
-				if (mirror.closed.peek() === undefined) mirror.closed.set(abort ?? null);
+		// A frame cut short leaves the group incomplete, so even a clean end fails it.
+		let cut: Chunked | undefined;
+		const open = this.#state.open.peek();
+		if (open) {
+			this.#state.open.set(undefined);
+			outcome ??= new Error("group finished while a frame was being written");
+			if (open.kind === "plain") cut = open.frame;
+		}
+		const held = outcome !== null && this.#holds > 0;
+		// A held copy's duplicate continues each mirror from the frame it reached, so a mirror
+		// drops the frame cut short before its reader takes it. One whose reader took it lost it.
+		if (held && cut) {
+			const index = this.#state.total.peek() - 1;
+			for (const mirror of this.#mirrors?.keys() ?? []) {
+				// A mirror taken over past the cut frame never got it from this copy.
+				if (index < mirror.from) continue;
+				if (mirror.frames.peek().last === cut) {
+					mirror.frames.mutate((frames) => frames.pop());
+					mirror.total.update((total) => total - 1);
+				} else if (mirror.closed.peek() === undefined) mirror.closed.set(outcome);
 			}
-			this.#mirrors.clear();
+		}
+		cut?.done.set(outcome);
+		this.#state.flate?.finish();
+		this.#state.closed.set(outcome);
+
+		if (!held) this.#failHeld();
+		if (outcome) for (const fn of this.#aborted ?? []) fn(outcome);
+		this.#aborted = undefined;
+	}
+
+	// End the open mirrors, once this copy closed and no duplicate held for it can take over.
+	#failHeld(): void {
+		const outcome = this.#state.closed.peek();
+		if (outcome === undefined) return;
+		for (const mirror of this.#mirrors?.keys() ?? []) {
+			if (mirror.closed.peek() === undefined) {
+				if (outcome === null) mirror.end = this.#state.end;
+				mirror.closed.set(outcome);
+			}
+			this.#unmirror(mirror);
 		}
 	}
 }
 
 let makeConsumer: (state: GroupState) => Consumer;
 
-// A consumer can finish from its own expiry verdict or from the shared group state. Keep
-// one stable public handle while letting peek() observe either source synchronously, before
-// signal subscribers run in the next microtask.
-class CombinedClosed implements GetPromise<Error | null> {
-	#preferred: Once<Error | null>;
-	#source: Once<Error | null>;
-	#sourceCleanReady: () => boolean;
-	#value = new Once<Error | null>();
-	#dispose?: Dispose;
+// A replacement copy asked for on behalf of one consumer, settled or still out.
+interface Attempt {
+	/** Why it was asked for. */
+	cause: RecoverCause["kind"];
+	abort: AbortController;
+	result: Promise<void>;
+	settled: boolean;
+	replacement?: Replacement;
+}
 
-	constructor(preferred: Once<Error | null>, source: Once<Error | null>, sourceCleanReady: () => boolean) {
-		this.#preferred = preferred;
-		this.#source = source;
-		this.#sourceCleanReady = sourceCleanReady;
-		if (this.#sync()) return;
+// `Consumer.expired`: judges the drift budget only while something listens, so racing it once
+// per write leaks nothing, and a group nobody watches pays nothing. The verdict latches.
+class Expired implements GetPromise<Error> {
+	#judge: () => Error | undefined;
+	#changed: () => readonly Getter<unknown>[];
+	#listeners = new Set<(value: Error | undefined) => void>();
+	// The drift inputs watched while anything listens.
+	#unwatch?: Dispose[];
 
-		const dispose = [preferred.changed(() => this.#sync()), source.changed(() => this.#sync())];
-		this.#dispose = () => {
-			for (const close of dispose) close();
+	constructor(judge: () => Error | undefined, changed: () => readonly Getter<unknown>[]) {
+		this.#judge = judge;
+		this.#changed = changed;
+	}
+
+	peek(): Error | undefined {
+		return this.#judge();
+	}
+
+	subscribe(fn: (value: Error | undefined) => void): Dispose {
+		this.#listeners.add(fn);
+		this.#watch();
+		return () => {
+			this.#listeners.delete(fn);
+			if (this.#listeners.size === 0) this.#stop();
 		};
 	}
 
-	#sync(): boolean {
+	watch(fn: (value: Error | undefined) => void): Dispose {
+		return watchVia(this, fn);
+	}
+
+	changed(): Promise<Error | undefined>;
+	changed(fn: (value: Error | undefined) => void): Dispose;
+	changed(fn?: (value: Error | undefined) => void): Promise<Error | undefined> | Dispose {
+		if (!fn) return new Promise((resolve) => this.changed(resolve));
+		const dispose = this.subscribe((value) => {
+			dispose();
+			fn(value);
+		});
+		return dispose;
+	}
+
+	// biome-ignore lint/suspicious/noThenProperty: Expired is intentionally awaitable.
+	then<R1 = Error, R2 = never>(
+		onFulfilled?: ((value: Error) => R1 | PromiseLike<R1>) | null,
+		onRejected?: ((reason: unknown) => R2 | PromiseLike<R2>) | null,
+	): PromiseLike<R1 | R2> {
+		return new Promise<Error>((resolve) => {
+			const value = this.peek();
+			if (value) resolve(value);
+			else this.changed((value) => value && resolve(value));
+		}).then(onFulfilled, onRejected);
+	}
+
+	// Watch the current drift inputs again, since an adopted copy brings its own.
+	refresh(): void {
+		if (!this.#unwatch) return;
+		this.#stop();
+		this.#watch();
+	}
+
+	#watch(): void {
+		if (this.#unwatch) return;
+		this.#unwatch = this.#changed().map((changed) => changed.subscribe(() => this.#check()));
+		// Judging arms the wall-clock wakeup; a verdict already reached notifies after `subscribe`
+		// returns, as a signal would.
+		if (this.peek()) queueMicrotask(() => this.#check());
+	}
+
+	#check(): void {
+		const value = this.peek();
+		if (!value) return;
+		this.#stop();
+		const listeners = [...this.#listeners];
+		this.#listeners.clear();
+		for (const fn of listeners) fn(value);
+	}
+
+	#stop(): void {
+		for (const dispose of this.#unwatch ?? []) dispose();
+		this.#unwatch = undefined;
+	}
+}
+
+// A consumer can finish from its own verdict or from the shared group state. Keep one stable
+// public handle while letting peek() observe either source synchronously, before signal
+// subscribers run in the next microtask. The source is re-read on every check, since a
+// recovered group moves to another copy's state, and `final` says whether its value ends the
+// consumer: a failure recovery can still continue does not, so it never reaches a caller. Built
+// on first read, which only a caller holding the group makes: a reader attaches its recovery
+// (`hooks.recoverGroup`) before handing the group out, and the track's own scans read
+// `hooks.groupFailed` instead. A front serving another front is the exception: the inner front
+// holds the handle before the outer attaches its recovery, so attaching rebuilds a handle that
+// latched a failure, and the inner front alone keeps the failure it saw.
+//
+// `final` may judge a short close (see `Consumer.#continues`) when told to `look`: a handle that
+// `looks` does whenever its caller peeks or awaits it, as a read would, and an internal watcher's
+// never does, leaving the judgment to the reader.
+class CombinedClosed implements GetPromise<Error | null> {
+	#preferred: Once<Error>;
+	#source: () => Once<Error | null>;
+	#final: (value: Error | null, look: boolean) => boolean;
+	#looks: boolean;
+	// Callers watching it now, so a change they wake for is a look: one per live subscription,
+	// and one for good per awaited promise, which waits until the handle settles.
+	#watchers = 0;
+	#value = new Once<Error | null>();
+	#watched?: Once<Error | null>;
+	// The watcher on `#watched`, replaced when a recovery moves to another copy's state.
+	#unwatch?: Dispose;
+	#dispose: Dispose[] = [];
+
+	constructor(
+		preferred: Once<Error>,
+		source: () => Once<Error | null>,
+		final: (value: Error | null, look: boolean) => boolean,
+		looks: boolean,
+	) {
+		this.#preferred = preferred;
+		this.#source = source;
+		this.#final = final;
+		this.#looks = looks;
+		if (this.#sync(false)) return;
+		this.#dispose.push(preferred.changed(() => this.#sync(this.#watchers > 0)));
+	}
+
+	#sync(look: boolean): boolean {
 		if (this.#value.peek() !== undefined) return true;
 		const preferred = this.#preferred.peek();
-		const source = this.#source.peek();
+		const source = this.#source();
+		const current = source.peek();
 		const value =
 			preferred !== undefined
 				? preferred
-				: source instanceof Error || this.#sourceCleanReady()
-					? source
+				: current !== undefined && this.#final(current, look && this.#looks)
+					? current
 					: undefined;
-		if (value === undefined) return false;
+		// Judging a short close final refreshes this handle, which may have settled it already.
+		if (this.#value.peek() !== undefined) return true;
+		if (value === undefined) {
+			if (this.#watched !== source) {
+				this.#unwatch?.();
+				this.#watched = source;
+				this.#unwatch = source.changed(() => this.#sync(this.#watchers > 0));
+			}
+			return false;
+		}
 
 		this.#value.set(value);
-		this.#dispose?.();
-		this.#dispose = undefined;
+		for (const dispose of this.#dispose) dispose();
+		this.#dispose = [];
+		this.#unwatch?.();
+		this.#unwatch = undefined;
+		this.#watched = undefined;
 		return true;
 	}
 
 	refresh() {
-		this.#sync();
+		this.#sync(this.#watchers > 0);
+	}
+
+	// The value it settled with, without looking again.
+	latched(): Error | null | undefined {
+		return this.#value.peek();
 	}
 
 	peek(): Error | null | undefined {
-		this.#sync();
+		this.#sync(true);
 		return this.#value.peek();
 	}
 
 	changed(): Promise<Error | null | undefined>;
 	changed(fn: (value: Error | null | undefined) => void): Dispose;
 	changed(fn?: (value: Error | null | undefined) => void): Promise<Error | null | undefined> | Dispose {
-		this.#sync();
-		return fn ? this.#value.changed(fn) : this.#value.changed();
+		if (!fn) {
+			this.#watchers++;
+			this.#sync(true);
+			return this.#value.changed();
+		}
+		return this.#watch(() => this.#value.changed(fn));
 	}
 
 	subscribe(fn: (value: Error | null | undefined) => void): Dispose {
-		this.#sync();
-		return this.#value.subscribe(fn);
+		return this.#watch(() => this.#value.subscribe(fn));
+	}
+
+	watch(fn: (value: Error | null | undefined) => void): Dispose {
+		return this.#watch(() => this.#value.watch(fn));
+	}
+
+	// Counts a subscription as watching until its caller disposes it, as a race does once decided.
+	#watch(subscribe: () => Dispose): Dispose {
+		this.#watchers++;
+		this.#sync(true);
+		const dispose = subscribe();
+		let live = true;
+		return () => {
+			if (live) {
+				live = false;
+				this.#watchers--;
+			}
+			dispose();
+		};
 	}
 
 	// biome-ignore lint/suspicious/noThenProperty: CombinedClosed is intentionally awaitable.
@@ -334,7 +1249,8 @@ class CombinedClosed implements GetPromise<Error | null> {
 		onFulfilled?: ((value: Error | null) => R1 | PromiseLike<R1>) | null,
 		onRejected?: ((reason: unknown) => R2 | PromiseLike<R2>) | null,
 	): PromiseLike<R1 | R2> {
-		this.#sync();
+		this.#watchers++;
+		this.#sync(true);
 		return this.#value.then(onFulfilled, onRejected);
 	}
 }
@@ -348,24 +1264,72 @@ class CombinedClosed implements GetPromise<Error | null> {
  * @public
  */
 export class Consumer {
-	/** Sequence number of this group within its track. */
-	readonly sequence: number;
+	/** Where this group starts, in its track's timescale: its key on the track. */
+	readonly start: bigint;
 
 	#state: GroupState;
-	#expiry?: { expired: () => boolean; changed: readonly Getter<unknown>[] };
-	// Sticky verdicts, set once. `#ended` is a drained group the budget gave up on,
-	// which is indistinguishable from one that ended: nothing was lost, so it reads as
-	// the end of the group. `#terminal` is a failure, including a budget that gave up
-	// while content was still unread.
-	#ended = false;
-	#terminal?: Error;
-	#verdict = new Once<Error | null>();
+	// The copy it was mirrored from, which that copy's cache evicts.
+	readonly #mirrored: GroupState;
+	#expiry?: Expiry;
+	// The budget in milliseconds the group was judged stale under, once it was.
+	#staleUnder?: number;
+	// Carries the group across its logical track's route changes; see `resume.ts`.
+	#recover?: GroupRecover;
+	// Judges a short close the recovery left open again once its route changes, which may leave
+	// the close standing, so a caller awaiting `closed` without reading sees that too.
+	#rejudge?: Dispose;
+	// A replacement asked for while the copy being read stalls, raced against that copy.
+	#attempt?: Attempt;
+	// The frame a replacement copy resumes at: frames below it were read from an earlier copy.
+	#skip = 0;
+	// One past the last frame handed to this reader's caller: frames a filtered read discarded
+	// below its `from` were never delivered.
+	#delivered = 0;
+	// This reader's own failure, set once, including a budget that gave up on the group: it
+	// ends the consumer whatever its copy does. See `#fail`.
+	#verdict = new Once<Error>();
 	#closed?: CombinedClosed;
-	#pendingFrames = 0;
+	// Settles as `#closed` does, for internal watchers, which never judge a short close.
+	#quiet?: CombinedClosed;
+	// Settles once {@link done}: its reader read or released everything it holds.
+	#finished?: CombinedClosed;
+	#expired?: Expired;
+	// Closed by its reader, which ends it whatever is left unread.
+	#released = false;
+	// A short close (see `#continues`) was judged final: no route read on past it.
+	#ended = false;
+	// Settles once this reader is released, made only when something waits on it.
+	#releasing?: PromiseWithResolvers<void>;
+	// The arrival of the copy first read, kept once a replacement copy is adopted.
+	#created?: Instant;
+	// The last frame handed out to stream before it completed. Cut short, it is lost, so no
+	// other copy can continue the group past it.
+	#streamed?: Chunked;
 
 	private constructor(state: GroupState) {
 		this.#state = state;
-		this.sequence = state.sequence;
+		this.#mirrored = state;
+		this.start = state.start;
+	}
+
+	/**
+	 * When the group joined its track at this hop, before its first frame, on the installed
+	 * clock: its header was received, or it was fetched or created here.
+	 *
+	 * A reader that gets to the group late still measures from when it landed, as
+	 * {@link Frame.created} does for each frame. A consumer resumed onto a replacement copy
+	 * keeps the original group's arrival.
+	 */
+	get created(): Instant {
+		return this.#created ?? this.#state.created;
+	}
+
+	/**
+	 * Where the group ends in its track's timescale, once its producer finished it whole with
+	 * {@link Producer.finishAt}'s `end`: undefined while it is open, or when it ended without one.
+	 */
+	get end(): bigint | undefined {
+		return this.#state.closed.peek() === null ? this.#state.end : undefined;
 	}
 
 	/**
@@ -374,25 +1338,214 @@ export class Consumer {
 	 * Peek it synchronously (`undefined` while open), observe it reactively, or `await` it.
 	 */
 	get closed(): GetPromise<Error | null> {
-		this.#closed ??= new CombinedClosed(
-			this.#verdict,
-			this.#state.closed,
-			() => this.#state.frames.peek().length === 0 && this.#pendingFrames === 0,
-		);
+		this.#closed ??= this.#makeClosed(true);
 		return this.#closed;
+	}
+
+	#makeClosed(looks: boolean): CombinedClosed {
+		return new CombinedClosed(
+			this.#verdict,
+			() => this.#state.closed,
+			(value, look) =>
+				value instanceof Error
+					? !this.#recovers(value)
+					: (this.#released || this.#bufferedFrames().length === 0) && !this.#continues(look),
+			looks,
+		);
+	}
+
+	// Settles with its terminal state once {@link done}, unlike {@link closed}, which a failure
+	// settles while frames are still unread. Internal, so it never judges a short close itself.
+	#done(): GetPromise<Error | null> {
+		this.#finished ??= new CombinedClosed(
+			this.#verdict,
+			() => this.#state.closed,
+			(value) =>
+				(value instanceof Error ? !this.#recovers(value) : !this.#continues(false)) &&
+				(this.#released || this.#bufferedFrames().length === 0),
+			false,
+		);
+		return this.#finished;
+	}
+
+	#refresh(): void {
+		this.#closed?.refresh();
+		this.#quiet?.refresh();
+		this.#finished?.refresh();
+	}
+
+	/**
+	 * Settles with a `StreamError` of code `Old` once the subscription's live max gives up
+	 * on this group, even after every frame was read or the group closed: a publisher still
+	 * writing or draining it races its writes against this, and against {@link closed}
+	 * settling with an error, and abandons the stream once either does. Peek it synchronously
+	 * (`undefined` while within budget), or race it, which stops watching the budget once the
+	 * race ends.
+	 *
+	 * @internal Wire publishers only.
+	 */
+	get expired(): GetPromise<Error> {
+		this.#expired ??= new Expired(
+			() => {
+				this.#expire();
+				const verdict = this.#verdict.peek();
+				return verdict instanceof StreamError && verdict.code === StreamCode.Old ? verdict : undefined;
+			},
+			() => this.#expiry?.changed ?? [],
+		);
+		return this.#expired;
+	}
+
+	/**
+	 * The budget in milliseconds this group was judged stale under, `NO_MAX_DELAY` for the
+	 * publisher's max age, or undefined while it was not, or by a budget it does not know.
+	 *
+	 * @internal Wire publishers only.
+	 */
+	get staleUnder(): number | undefined {
+		return this.#staleUnder;
+	}
+
+	// The failure that ends this reader, as `closed` would settle with it, without building that
+	// handle: a track's scans read this, so none latches a failure before a reader attaches the
+	// recovery that continues past it.
+	#failed(): Error | undefined {
+		const verdict = this.#verdict.peek();
+		if (verdict) return verdict;
+		const closed = this.#state.closed.peek();
+		return closed instanceof Error && !this.#recovers(closed) ? closed : undefined;
+	}
+
+	// Whether a failure of the copy being read may still be continued from another route.
+	#recovers(failed: Error): boolean {
+		return (
+			!this.#verdict.peek() && !this.#torn() && this.#recover?.wants({ kind: "failed", error: failed }) === true
+		);
+	}
+
+	// Whether the read may go on past a close of the copy being read that names no end (a FIN
+	// without GROUP_END), with every frame it delivered read: the group may hold more, which the
+	// route that replaced the copy reads on from. A read that reaches the close (`decide`) judges
+	// it, once: it goes on while a newer route serves or is being spliced in, and otherwise ends
+	// there for good, so every later look agrees. Until then it may go on, so the end is not yet final.
+	#continues(decide: boolean): boolean {
+		if (this.#ended || this.#released || !this.#recover || this.#verdict.peek()) return false;
+		const state = this.#state;
+		if (state.closed.peek() !== null || state.end !== undefined || this.#bufferedFrames().length > 0) return false;
+		if (!decide) return true;
+		if (!this.#torn() && this.#recover.wants({ kind: "closed" })) {
+			this.#rejudge ??= this.#recover.changed.changed(() => {
+				this.#rejudge = undefined;
+				this.#refresh();
+			});
+			return true;
+		}
+		this.#end();
+		return false;
+	}
+
+	// Judge a short close final. One below a frame an earlier copy delivered is no end of
+	// this read, since no route said the group ends there, so it fails the reader instead: with
+	// the error a recovery that found nothing `failed` with, Old once its budget gave up, or
+	// NotFound.
+	#end(expired = false, failed?: unknown): void {
+		if (this.#delivered > this.#state.total.peek()) {
+			this.#fail(
+				failed ??
+					new StreamError(expired ? StreamCode.Old : StreamCode.NotFound, {
+						message: `group ${this.start} closed below frame ${this.#delivered}`,
+					}),
+			);
+		} else {
+			this.#ended = true;
+		}
+		this.#refresh();
+	}
+
+	// Read on past a short close (see `#continues`) from the route that replaced the copy, within
+	// the reader's budget, which ends the group there as it would a stall. Returns whether to look
+	// again. Unless it may `decide`, a close no route took over yet is left for the next read to
+	// judge, as a wait for readability is no read.
+	async #readOn(decide: boolean): Promise<boolean> {
+		if (!this.#continues(false) || (!decide && !this.#recover?.wants({ kind: "closed" })) || !this.#continues(true))
+			return false;
+		if (this.#expiry?.expired()) {
+			this.#end(true);
+			return false;
+		}
+		await this.#resume({ kind: "closed" });
+		return true;
+	}
+
+	// Whether a frame handed out to stream was cut short.
+	#torn(): boolean {
+		const done = this.#streamed?.done.peek();
+		return done !== undefined && done !== null;
 	}
 
 	static {
 		makeConsumer = (state) => new Consumer(state);
-		hooks.groupTimestamp = (group) => group.#state.timestamp;
-		hooks.groupLatest = (group) => group.#state.latest;
+		hooks.releaseGroupReader = (group, abort) => group.#release(abort);
+		hooks.groupDone = (group) => group.#done();
+		hooks.groupFinished = (group) => group.#state.closed;
+		hooks.groupClosed = (group) => {
+			group.#quiet ??= group.#makeClosed(false);
+			return group.#quiet;
+		};
+		hooks.groupReleased = (group) => {
+			if (group.#released) return Promise.resolve();
+			group.#releasing ??= Promise.withResolvers<void>();
+			return group.#releasing.promise;
+		};
+		hooks.readsMirrored = (group) => group.#state === group.#mirrored;
+		hooks.groupReads = (group, reads) => group.#mirrored.reads?.(reads);
+		hooks.groupTimestamp = (group) =>
+			group.#state.unverified || group.#state.offset !== 0 ? undefined : group.#state.firstTimestamp;
+		hooks.groupLatest = (group) => (group.#state.unverified ? undefined : group.#state.latestTimestamp);
+		hooks.unverifyGroup = (group) => {
+			group.#state.unverified = true;
+		};
+		hooks.groupArrived = (group) => group.#state.created;
+		hooks.skipGroupFrames = (group) => {
+			while (!group.#verdict.peek() && group.#readBufferedFrame(false, "stream")) {}
+		};
+		hooks.groupIndex = (group) => group.#index();
+		hooks.groupTimedId = (group, index, timescale) => timedId(group.#state, timescale, index);
+		hooks.groupSettledFrames = (group) =>
+			group.#state.closed.peek() === null ? group.#state.total.peek() : undefined;
+		hooks.groupFirstFrame = (group) => group.#state.offset;
+		hooks.groupStarted = (group) =>
+			group.#state.frameCount > group.#state.offset || group.#state.closed.peek() !== undefined;
+		hooks.groupFate = (group) => {
+			const state = group.#state;
+			return () => {
+				const closed = state.closed.peek();
+				return closed instanceof Error ? closed : undefined;
+			};
+		};
+		hooks.arriveGroup = (group, at) => {
+			group.#state.created = at;
+		};
 		hooks.expireGroup = (group, expiry) => {
 			group.#expiry = expiry;
 		};
-		hooks.guardGroup = (group, operation) => group.#guard(operation);
-		hooks.readGroupFrame = (group, from) => group.#readFramePosition(true, from);
-		hooks.evictGroup = (group) => {
-			group.#evict();
+		hooks.groupExpiry = (group) => group.#expiry;
+		hooks.groupFailed = (group) => group.#failed();
+		hooks.recoverGroup = (group, recover) => {
+			group.#recover = recover;
+			// A front serving another front attaches its recovery after the inner one handed the
+			// group out, whose reads may have latched a failure this recovery continues past.
+			if (group.#verdict.peek() === undefined) {
+				if (group.#closed?.latched() instanceof Error) group.#closed = undefined;
+				if (group.#quiet?.latched() instanceof Error) group.#quiet = undefined;
+			}
+		};
+		hooks.readGroupFrame = (group, compressed, from = 0, header = false) =>
+			group.#readFrame(from, compressed, true, header);
+		hooks.evictGroup = (group, lost) => group.#evict(lost);
+		hooks.refreshGroup = (group) => group.#state.charge?.touch();
+		hooks.onShedRead = (group, notify) => {
+			group.#state.shedRead = notify;
 		};
 	}
 
@@ -401,126 +1554,255 @@ export class Consumer {
 	// that has stalled while the live edge moved on, not a reader slower than the wire.
 	// Returns true if a verdict was just reached, so the caller re-checks.
 	//
-	// `unread` is for a caller that still holds content the reader has not seen (a
-	// publisher part-way through writing a frame): giving up there is a truncation, so
-	// it fails rather than ending.
-	#expire(unread = false): boolean {
-		if (this.#terminal || this.#ended) return false;
+	// A reader that took every frame still fails with Old: the producer never finished
+	// the group, so a clean end would pass the prefix off as the whole group.
+	#expire(): boolean {
+		if (this.#verdict.peek()) return false;
 		if (this.#state.closed.peek() instanceof Error) return false;
 		if (!this.#expiry?.expired()) return false;
 
-		if (unread) {
-			this.#terminal = new Error("group exceeded the subscription max age budget");
-		} else {
-			this.#ended = true;
-		}
-		if (this.#verdict.peek() === undefined) this.#verdict.set(this.#terminal ?? null);
+		this.#staleUnder = this.#expiry.budget?.();
+		this.#fail(
+			new StreamError(StreamCode.Old, {
+				message: "group exceeded the subscription max delay budget",
+			}),
+		);
 		return true;
 	}
 
-	// Takes a thunk rather than a started promise, so a group already past its budget
-	// never begins the write: an abandoned write would reject later with no handler.
-	#guard<T>(operation: () => Promise<T>): Promise<T> {
-		this.#expire(true);
-		if (this.#terminal) return Promise.reject(this.#terminal);
-		const expiry = this.#expiry;
-		if (!expiry) return operation();
-
-		return new Promise<T>((resolve, reject) => {
-			let settled = false;
-			const disposes: Dispose[] = [];
-			const finish = (fn: () => void) => {
-				if (settled) return;
-				settled = true;
-				for (const dispose of disposes) dispose();
-				fn();
-			};
-			const check = () => {
-				this.#expire(true);
-				if (this.#terminal) {
-					const error = this.#terminal;
-					finish(() => reject(error));
-				}
-			};
-
-			for (const changed of expiry.changed) disposes.push(changed.subscribe(check));
-			operation().then(
-				(value) => finish(() => resolve(value)),
-				(error: unknown) => finish(() => reject(error)),
-			);
-			check();
-		});
+	// Fail this reader with `error`, unless it already failed: the first verdict stands.
+	#fail(error: unknown): Error {
+		if (this.#verdict.peek() === undefined)
+			this.#verdict.set(error instanceof Error ? error : new Error(String(error)));
+		return this.#verdict.peek() as Error;
 	}
 
-	#evict() {
-		const frames = this.#state.frames.peek();
+	#evict(lost: Error): boolean {
+		// A group read on from another copy is that copy's to reclaim.
+		if (this.#state !== this.#mirrored) return false;
+		const frames = this.#bufferedFrames();
 		if (frames.length > 0) {
 			// Unread content is going away either way. If the budget had already given up
 			// on this group that is the more specific reason, so ask it first; otherwise
-			// the reader simply lagged behind the cache.
-			this.#expire(true);
-			if (!this.#terminal && !this.#ended) {
-				this.#terminal = new TooFarBehind();
-				if (this.#verdict.peek() === undefined) this.#verdict.set(this.#terminal);
-			}
+			// the cache reclaimed it before the reader got to it.
+			this.#expire();
+			this.#fail(lost);
 		}
 		if (frames.length > 0) {
-			this.#state.start += frames.length;
+			this.#state.index += frames.length;
 		}
 		this.#state.cacheBytes = 0;
-		this.#state.frames.set([]);
+		this.#state.flate = undefined;
+		this.#state.frames.set(new Queue());
+		// A failed copy holds nothing more to reclaim, and its recovery may still continue the group.
+		const closed = this.#state.closed.peek();
+		return !(closed instanceof Error && this.#recovers(closed));
 	}
 
-	async #changed(): Promise<void> {
-		if (!this.#expiry) {
-			await Signal.race(this.#state.frames, this.#state.closed);
+	// The next change a parked read waits for.
+	#changed(header = false): GetPromise<unknown> {
+		const changed: Getter<unknown>[] = [this.#state.frames, this.#state.closed];
+		if (header && this.#state.flate) changed.push(this.#state.open);
+		if (this.#expiry) changed.push(...this.#expiry.changed);
+		if (this.#recover) changed.push(this.#recover.changed);
+		return Signal.race(...changed);
+	}
+
+	// Continue from the serving route's copy once the one being read looks past itself for
+	// `cause`. Returns whether the read should look again; throws the error that ends the group
+	// once nothing can continue it, except past a short close, which then ends where it closed.
+	async #resume(cause: RecoverCause, header = false): Promise<boolean> {
+		const recover = this.#recover;
+		if (this.#torn() || !recover?.wants(cause)) return false;
+		// A stall's attempt learns nothing of a failure or close since: ask again with it.
+		if (cause.kind !== "stalled" && this.#attempt && this.#attempt.cause !== cause.kind) this.#abandon();
+		let attempt = this.#attempt;
+		if (!attempt) {
+			const abort = new AbortController();
+			const started: Attempt = { cause: cause.kind, abort, result: Promise.resolve(), settled: false };
+			started.result = recover.replace(this.#index(), cause, abort.signal).then(
+				(replacement) => {
+					started.settled = true;
+					// Abandoned while it was out: nobody reads it.
+					if (abort.signal.aborted) replacement.discard();
+					else started.replacement = replacement;
+				},
+				(err: unknown) => {
+					started.settled = true;
+					if (abort.signal.aborted) return;
+					if (cause.kind === "closed") this.#end(false, err);
+					else this.#fail(err);
+				},
+			);
+			attempt = started;
+			this.#attempt = attempt;
+		}
+		// A failed copy never delivers again. A stalled one may first, and a short close waits on the
+		// reader's budget too.
+		if (cause.kind === "failed") await attempt.result;
+		else await race([attempt.result, this.#changed(header)]);
+		// The copy being read moved first: look again, keeping the attempt out.
+		if (!attempt.settled) return true;
+		if (this.#attempt === attempt) this.#attempt = undefined;
+		// Taken once: a concurrent read awaiting the same attempt looks again instead.
+		const replacement = attempt.replacement;
+		attempt.replacement = undefined;
+		if (!replacement) return true;
+		if (
+			cause.kind === "stalled" &&
+			(this.#bufferedFrames().length > 0 ||
+				(header && this.#pendingHeader()) ||
+				this.#state.closed.peek() !== undefined)
+		) {
+			// The copy being read delivered or ended meanwhile; keep reading it.
+			replacement.discard();
+			return true;
+		}
+		this.#adopt(replacement);
+		return true;
+	}
+
+	// The next frame this consumer reads: past what it read, and what a copy it adopted repeats.
+	#index(): number {
+		return Math.max(this.#state.index, this.#skip);
+	}
+
+	// Give up a replacement still being asked for, or one nobody adopted: the group ended without it.
+	#abandon(): void {
+		const attempt = this.#attempt;
+		if (!attempt) return;
+		this.#attempt = undefined;
+		attempt.abort.abort();
+		attempt.replacement?.discard();
+	}
+
+	// Read the rest of the group from `replacement`, from the frame this one reached.
+	#adopt(replacement: Replacement): void {
+		const next = replacement.group.#state;
+		const index = this.#index();
+		if (next.index > index) {
+			replacement.discard();
+			this.#fail(new Error(`group ${this.start} cannot resume at frame ${index}`));
 			return;
 		}
-		await Signal.race(this.#state.frames, this.#state.closed, ...this.#expiry.changed);
+		replacement.adopt();
+		// The copy left behind stops teeing into the state this consumer read.
+		if (this.#state.closed.peek() === undefined) this.#state.closed.set(null);
+		this.#created ??= this.#state.created;
+		this.#state = next;
+		this.#expiry = replacement.expiry;
+		this.#skip = index;
+		this.#refresh();
+		this.#expired?.refresh();
 	}
 
-	#readBufferedFrame(pending = false): ReadGroupFrame | undefined {
+	// The unread frames. Every look at the buffer goes through here, so readiness, reads and
+	// `done` agree on what is left.
+	#bufferedFrames(): Queue<Frame> {
 		const frames = this.#state.frames.peek();
-		const buffered = frames.shift();
-		if (!buffered) return undefined;
-
-		const sequence = this.#state.start++;
-		if (pending) this.#pendingFrames++;
-		let completed = false;
-		return {
-			sequence,
-			frame: buffered,
-			complete: () => {
-				if (completed) return;
-				completed = true;
-				if (pending) this.#pendingFrames--;
-				this.#closed?.refresh();
-			},
-		};
+		// A resumed copy repeats the frames an earlier one already delivered.
+		while (this.#state.index < this.#skip && frames.length > 0) {
+			frames.shift();
+			this.#state.index++;
+		}
+		return frames;
 	}
 
-	/** True once no further frames can be read: the group has closed and every buffered frame is read. */
+	// Whether the next frame can be read whole without waiting.
+	#ready(): boolean {
+		const front = this.#bufferedFrames().first;
+		return front !== undefined && !(front instanceof Chunked && front.done.peek() === undefined);
+	}
+
+	#pendingHeader() {
+		const pending = this.#state.pendingHeader;
+		return pending?.index === this.#index() ? pending : undefined;
+	}
+
+	// Take the next frame whole, or as chunks when it is a chunked frame `streaming` reads, or
+	// one still being written that a `collect` read gathers itself. A `header` read takes a chunked
+	// frame without its payload, so no payload is in flight for a failure to tear. A plain whole
+	// read leaves an incomplete frame buffered.
+	#readBufferedFrame(
+		compressed = false,
+		take: "whole" | "collect" | "stream" | "header" = "whole",
+	): ReadGroupFrame | undefined {
+		const frames = this.#bufferedFrames();
+		const closed = this.#state.closed.peek();
+		if (closed instanceof StreamError && closed.code === StreamCode.Evicted) {
+			const notify = this.#state.shedRead;
+			this.#state.shedRead = undefined;
+			notify?.();
+		}
+		const front = frames.first;
+		if (!front) {
+			const pending = take === "header" ? this.#pendingHeader() : undefined;
+			if (!pending) return undefined;
+			this.#state.index = this.#delivered = pending.index + 1;
+			this.#refresh();
+			this.#state.charge?.touch();
+			const { timestamp, size } = pending.info;
+			return { index: pending.index, frame: { timestamp, payload: EMPTY }, inflated: size };
+		}
+		if (front instanceof Chunked) {
+			if (take === "stream" || take === "header" || (take === "collect" && front.done.peek() === undefined)) {
+				frames.shift();
+				const index = this.#state.index++;
+				this.#delivered = index + 1;
+				if (take !== "header") this.#streamed = front;
+				this.#refresh();
+				this.#state.charge?.touch();
+				return { index, frame: front, chunks: makeFrameConsumer(index, front) };
+			}
+			if (front.done.peek() === undefined) return undefined;
+		}
+		const buffered = frames.shift() as Frame;
+
+		const slice = compressed ? stored(buffered) : undefined;
+		let frame: Frame;
+		try {
+			frame = {
+				payload: slice?.payload ?? buffered.payload,
+				timestamp: buffered.timestamp,
+				created: buffered.created,
+			};
+		} catch (error) {
+			const verdict = this.#fail(error);
+			this.#refresh();
+			throw verdict;
+		}
+		if (frames.length === 0 && this.#state.closed.peek() !== undefined) this.#state.flate = undefined;
+		const index = this.#state.index++;
+		this.#delivered = index + 1;
+		this.#refresh();
+		this.#state.charge?.touch();
+		return { index, frame, inflated: buffered instanceof Header ? buffered.size : slice?.inflated };
+	}
+
+	/** True once no further frames can be read: this handle or the group has closed, and every buffered frame is read. */
 	get done(): boolean {
 		return (
-			this.#terminal !== undefined ||
-			this.#ended ||
-			(this.#state.frames.peek().length === 0 && this.#state.closed.peek() !== undefined)
+			this.#verdict.peek() !== undefined ||
+			(this.#bufferedFrames().length === 0 && (this.#released || this.#settled()))
 		);
 	}
 
-	/** True once the group has been closed, regardless of whether buffered frames remain unread. Synchronous complement to the {@link closed} promise. */
-	get isClosed(): boolean {
-		return this.#terminal !== undefined || this.#ended || this.#state.closed.peek() !== undefined;
+	// Whether the copy being read ended, for good: a failure recovery may continue is not an end,
+	// nor a short close the read goes on past.
+	#settled(): boolean {
+		const closed = this.#state.closed.peek();
+		if (closed === null) return !this.#continues(true);
+		return closed !== undefined && !this.#recovers(closed);
 	}
 
 	/**
 	 * How many frames the group has held, including any already read.
 	 *
-	 * It is also the next frame's sequence number, so `frameCount - 1` names the newest
+	 * It is also the next frame's index, so `frameCount - 1` names the newest
 	 * frame written so far. A publisher snapshots it to resolve the track's live edge.
 	 */
 	get frameCount(): number {
-		return this.#state.total.peek();
+		return this.#state.frameCount;
 	}
 
 	/**
@@ -531,31 +1813,39 @@ export class Consumer {
 	 * end-of-group: check {@link done} to tell "no frame buffered yet" from "finished".
 	 */
 	tryReadFrame(): Frame | undefined {
-		if (this.#terminal || this.#ended) return undefined;
-		const read = this.#readBufferedFrame();
-		read?.complete();
-		return read?.frame;
+		if (this.#verdict.peek()) return undefined;
+		return this.#readBufferedFrame()?.frame;
 	}
 
-	/** Like {@link tryReadFrame} but also reports the frame's sequence number within the group. */
-	tryReadFrameSequence(): ({ sequence: number } & Frame) | undefined {
-		if (this.#terminal || this.#ended) return undefined;
+	/** Like {@link tryReadFrame} but also reports the frame's index within the group. */
+	tryReadFrameIndex(): ({ index: number } & Frame) | undefined {
+		if (this.#verdict.peek()) return undefined;
 		const read = this.#readBufferedFrame();
 		if (!read) return undefined;
-		read.complete();
-		return { sequence: read.sequence, payload: read.frame.payload, timestamp: read.frame.timestamp };
+		return { index: read.index, ...read.frame };
 	}
 
 	/** Resolves once {@link readFrame} would not block. */
 	async readable(): Promise<void> {
 		for (;;) {
-			if (this.#terminal || this.#ended) return;
-			if (this.#state.frames.peek().length > 0) return;
-			if (this.#state.closed.peek() !== undefined) {
-				this.#closed?.refresh();
+			if (this.#verdict.peek()) {
+				this.#abandon();
 				return;
 			}
-			if (this.#expire()) return;
+			if (this.#ready()) return;
+			const closed = this.#state.closed.peek();
+			if (closed instanceof Error && (await this.#resume({ kind: "failed", error: closed }))) continue;
+			if (closed === null && (await this.#readOn(false))) continue;
+			if (closed !== undefined) {
+				this.#abandon();
+				this.#refresh();
+				return;
+			}
+			if (this.#released || this.#expire()) return;
+			if (this.#recover?.wants({ kind: "stalled" })) {
+				await this.#resume({ kind: "stalled" });
+				continue;
+			}
 			await this.#changed();
 		}
 	}
@@ -565,69 +1855,142 @@ export class Consumer {
 	 * Treat the returned frame bytes as read-only; they are shared with other consumers.
 	 */
 	async readFrame(): Promise<Frame | undefined> {
-		return (await this.#readFramePosition())?.frame;
+		return (await this.#readFrame(0))?.frame;
 	}
 
-	async #readFramePosition(pending = false, from = 0): Promise<ReadGroupFrame | undefined> {
-		for (;;) {
-			if (this.#terminal) throw this.#terminal;
-			if (this.#ended) return;
+	/**
+	 * Reads the next frame along with its index within the group.
+	 * Treat the returned frame bytes as read-only; they are shared with other consumers.
+	 */
+	async readFrameIndex(options?: ReadOptions): Promise<({ index: number } & Frame) | undefined> {
+		const read = await this.#readFrame(options?.from ?? 0);
+		if (!read) return undefined;
+		return { index: read.index, ...read.frame };
+	}
 
-			const read = this.#readBufferedFrame(pending);
+	/**
+	 * Reads the next frame as it arrives, as Rust's `next_frame`: resolves once its header is
+	 * buffered, without waiting for its payload. Use it for a frame too large to hold whole.
+	 */
+	async nextFrame(): Promise<FrameConsumer | undefined> {
+		const read = await this.#readFrame(0, false, true);
+		if (!read) return undefined;
+		return read.chunks ?? makeFrameConsumer(read.index, read.frame);
+	}
+
+	async #readFrame(
+		from: number,
+		compressed = false,
+		streaming = false,
+		header = false,
+	): Promise<ReadGroupFrame | undefined> {
+		for (;;) {
+			const verdict = this.#verdict.peek();
+			if (verdict) {
+				this.#abandon();
+				throw verdict;
+			}
+
+			// A whole read streams a frame still being written into its own buffer, rather
+			// than waiting for it whole while the group sheds its head.
+			const delivered = this.#delivered;
+			const read = this.#readBufferedFrame(compressed, header ? "header" : streaming ? "stream" : "collect");
 			if (read) {
-				if (read.sequence < from) {
-					read.complete();
+				if (read.index < from) {
+					if (read.chunks) this.#streamed = undefined;
+					this.#delivered = delivered;
 					continue;
 				}
-				if (!pending) read.complete();
+				if (read.chunks && !streaming && !header) return this.#join(read.index, read.chunks);
 				return read;
 			}
 
 			const closed = this.#state.closed.peek();
-			if (closed instanceof Error) throw closed;
+			if (closed instanceof Error) {
+				if (await this.#resume({ kind: "failed", error: closed })) continue;
+				this.#abandon();
+				throw closed;
+			}
 			if (closed !== undefined) {
-				this.#closed?.refresh();
+				// Closed short after a newer route took over, which may hold more. A close that
+				// failed the reader throws above.
+				if ((await this.#readOn(true)) || this.#verdict.peek()) continue;
+				// The copy finished the group: a replacement asked for meanwhile is moot.
+				this.#abandon();
+				this.#refresh();
 				return;
 			}
 
 			// Nothing buffered and the group is still open: this wait is the stall the
 			// drift budget bounds, and the only place it applies.
 			if (this.#expire()) continue;
-			await this.#changed();
+			// A stall while a newer route serves looks there too.
+			if (this.#recover?.wants({ kind: "stalled" })) {
+				await this.#resume({ kind: "stalled" }, header);
+				continue;
+			}
+			await this.#changed(header);
+		}
+	}
+
+	// Read a streamed frame whole. Losing any of it ends this reader, since the frame is gone.
+	async #join(index: number, chunks: FrameConsumer): Promise<ReadGroupFrame | undefined> {
+		const parts: Uint8Array[] = [];
+		let size = 0;
+		try {
+			for (;;) {
+				const verdict = this.#verdict.peek();
+				if (verdict) throw verdict;
+				const chunk = pollChunk(chunks);
+				if (chunk === undefined) break;
+				if (chunk !== WAIT) {
+					parts.push(chunk);
+					size += chunk.byteLength;
+					continue;
+				}
+				// A released reader stops waiting on a frame its producer may never finish.
+				if (this.#released) {
+					const closed = this.#state.closed.peek();
+					if (closed instanceof Error) throw closed;
+					return undefined;
+				}
+				// A frame stalled partway is the stall the drift budget bounds, as an empty group is.
+				if (this.#expire()) continue;
+				await Signal.race(...chunkChanged(chunks), this.#state.closed, ...(this.#expiry?.changed ?? []));
+			}
+			const payload = parts.length === 0 ? EMPTY : joined(parts, size);
+			return { index, frame: { payload, timestamp: chunks.timestamp, created: chunks.created } };
+		} catch (error) {
+			const verdict = this.#fail(error);
+			this.#refresh();
+			throw verdict;
 		}
 	}
 
 	/**
-	 * Reads the next frame along with its sequence number within the group.
-	 * Treat the returned frame bytes as read-only; they are shared with other consumers.
+	 * Release this handle, like dropping a Rust consumer. Never changes the group for other
+	 * readers or the producer. It drains what it buffered and then ends. Idempotent.
 	 */
-	async readFrameSequence(options?: ReadOptions): Promise<({ sequence: number } & Frame) | undefined> {
-		const read = await this.#readFramePosition(false, options?.from ?? 0);
-		if (!read) return undefined;
-		return { sequence: read.sequence, payload: read.frame.payload, timestamp: read.frame.timestamp };
+	close(): void {
+		this.#release(undefined);
 	}
 
-	/** Reads the next frame and decodes its payload as a UTF-8 string. */
-	async readString(): Promise<string | undefined> {
-		const frame = await this.readFrame();
-		return frame ? new TextDecoder().decode(frame.payload) : undefined;
-	}
-
-	/** Reads the next frame and parses its payload as JSON. */
-	async readJson(): Promise<unknown | undefined> {
-		const frame = await this.readString();
-		return frame ? JSON.parse(frame) : undefined;
-	}
-
-	/** Reads the next frame and decodes its payload as a one-byte boolean. */
-	async readBool(): Promise<boolean | undefined> {
-		const frame = await this.readFrame();
-		return frame ? frame.payload[0] === 1 : undefined;
-	}
-
-	/** Closes the group, optionally with an error to abort readers. Idempotent. */
-	close(abort?: Error) {
-		if (this.#state.closed.peek() !== undefined) return; // already closed
-		this.#state.closed.set(abort ?? null);
+	// Release this reader, failing it with `abort` if given. Every reader owns its mirrored
+	// state, so closing that state drops its demand without touching the producer.
+	#release(abort: Error | undefined): void {
+		// A copy failure recovery was continuing past ends with the abort instead.
+		if (abort && this.#recover && this.#state.closed.peek() instanceof Error) {
+			this.#fail(abort);
+		}
+		this.#abandon();
+		this.#rejudge?.();
+		this.#rejudge = undefined;
+		this.#recover?.close?.();
+		this.#recover = undefined;
+		// Closing is terminal for this reader, even with frames still unread.
+		this.#released = true;
+		this.#releasing?.resolve();
+		if (this.#state.closed.peek() === undefined) this.#state.closed.set(abort ?? null);
+		this.#refresh();
 	}
 }

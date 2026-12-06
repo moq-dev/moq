@@ -2,7 +2,7 @@
  * The recorder page: subscribes to a broadcast's audio and stamps each frame as it comes off its
  * group's stream, which is where the player's container consumer receives it.
  *
- * Built only on the public `@moq/net` and `@moq/hang` surface, so it records the path a viewer's
+ * Built on the same transport, container and codec-duration readers, so it records the path a viewer's
  * player takes (a WebTransport session in Chromium, every group on its own stream) without a debug
  * hook in the player. It reads groups the way `Container.Consumer` does, concurrently and decoded
  * with the same format, but stamps them before the consumer's in-order delivery: a group the
@@ -15,20 +15,24 @@
  *
  * @module
  */
+
+import { Duration } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
-import * as Container from "@moq/hang/container";
 import * as Moq from "@moq/net";
+import { format, joined, arrivals as readArrivals } from "./capture.ts";
 import type { Arrival } from "./schema.ts";
 
 /** How far back the relay may serve a group. Long, so a late group is recorded rather than dropped. */
-const MAX_AGE = Moq.Time.Milli(10_000);
+const MAX_DELAY = Duration.millis(10_000);
 
 /** What the recorder has, until the driver drains it. */
 export type Recorder = {
 	/** Arrivals since the last drain, `at` on this page's `performance.now()`. */
 	drain(): Arrival[];
 	/** The session and rendition, once subscribed. */
-	info(): { transport: string; rtt: number | null; config: Catalog.AudioConfig } | undefined;
+	info():
+		| { transport: string; rtt: number | null; largest: number | undefined; config: Catalog.AudioConfig }
+		| undefined;
 	/** The failure that stopped recording, if one did. */
 	error(): string | undefined;
 };
@@ -58,49 +62,23 @@ globalThis.recorder = {
 	error: () => failure,
 };
 
-/** The container format the player's decoder would pick for `config`. */
-function format(config: Catalog.AudioConfig): Container.Format {
-	const container = config.container;
-	if (container.kind === "legacy") return new Container.Legacy.Format(config);
-	if (container.kind === "loc") return new Container.Loc.Format("audio");
-	if (container.kind === "cmaf") {
-		const init = Uint8Array.from(atob(container.init), (c) => c.charCodeAt(0));
-		return new Container.Cmaf.Format(Container.Cmaf.decodeInitSegment(init));
-	}
-	throw new Error(`unsupported container: ${JSON.stringify(container)}`);
-}
-
-/** Stamp every frame of one group as it is read. Markers carry no media, so they are not arrivals. */
-async function readGroup(group: Moq.Group.Consumer, decoder: Container.Format): Promise<void> {
-	for (;;) {
-		const next = await group.readFrame();
-		const at = performance.now();
-		if (!next) return;
-		for (const frame of decoder.decode(next.payload)) {
-			if (decoder.end?.(frame) !== undefined) continue;
-			arrivals.push([at, frame.timestamp / 1000, group.sequence]);
-		}
-	}
-}
-
 async function record(): Promise<void> {
 	const origin = new Moq.Origin.Producer();
 	const connection = await Moq.Connection.connect({ url: new URL(required("url")), consume: origin });
 
 	let rtt: number | null = null;
+	let largest: number | undefined;
 	connection.probe.subscribe((probe) => {
-		if (probe.rtt !== undefined) rtt = rtt === null ? probe.rtt : Math.min(rtt, probe.rtt);
+		if (probe.rtt === undefined) return;
+		const sample = probe.rtt.asMillis();
+		rtt = rtt === null ? sample : Math.min(rtt, sample);
 	});
 
 	const request = origin.request(Moq.Path.from(required("broadcast")));
-	let broadcast = request.active.peek();
-	while (!broadcast) {
-		await request.active.changed();
-		broadcast = request.active.peek();
-	}
+	const broadcast = await request.broadcast();
 
 	let root: Catalog.Root | undefined;
-	for await (const update of Catalog.watch(broadcast)) {
+	for await (const { value: update } of Catalog.watch(broadcast)) {
 		if (Object.keys(update.audio?.renditions ?? {}).length > 0) {
 			root = update;
 			break;
@@ -111,19 +89,33 @@ async function record(): Promise<void> {
 	if (!name || !config) throw new Error("the catalog ended without an audio rendition");
 
 	const decoder = format(config);
-	const track = broadcast.track(name).subscribe({ priority: Catalog.PRIORITY.audio, maxAge: MAX_AGE });
+	const track = broadcast.track(name).subscribe({
+		ranges: [{ start: { live: { min: MAX_DELAY, max: MAX_DELAY } }, priority: Catalog.PRIORITY.audio }],
+	});
 	info = {
 		transport: connection.transport,
 		get rtt() {
 			return rtt;
 		},
+		get largest() {
+			return largest;
+		},
 		config,
 	};
+	const tuned = Promise.withResolvers<void>();
+	joined(track, tuned.promise)
+		.then((n) => {
+			largest = n;
+		})
+		.catch(fail);
 
 	for (;;) {
 		const group = await track.recvGroup();
 		if (!group) throw new Error("the track ended");
-		readGroup(group, decoder).catch(fail);
+		tuned.resolve();
+		(async () => {
+			for await (const arrival of readArrivals(group, { decoder, config })) arrivals.push(arrival);
+		})().catch(fail);
 	}
 }
 

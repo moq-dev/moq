@@ -3,6 +3,10 @@
 //! Maps the AV1CodecConfigurationRecord (av1C) flag bits into the
 //! catalog's AV1 codec struct, and provides an [`Import`] that publishes
 //! raw AV1 bitstreams (OBU-framed) to a moq broadcast.
+//!
+//! The sequence header has no sample aspect. AV1's per-frame
+//! [`render_size`](https://aomediacodec.github.io/av1-spec/#render-size-syntax)
+//! hint can change between frames, so it does not establish a display aspect for the whole rendition.
 
 mod import;
 mod split;
@@ -16,21 +20,27 @@ use hang::catalog::AV1;
 #[derive(Debug, Clone, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+	/// The OBU or codec configuration has an incomplete or invalid header.
 	#[error("OBU is too short")]
 	ObuTooShort,
 
+	/// The OBU size exceeds the supported length.
 	#[error("OBU size too large")]
 	ObuSizeTooLarge,
 
+	/// The stream has not supplied its decoder configuration.
 	#[error("not initialized")]
 	NotInitialized,
 
+	/// A frame arrived before the sequence header.
 	#[error("expected sequence header before any frames")]
 	MissingSequenceHeader,
 
+	/// The frame has no timestamp.
 	#[error("missing timestamp")]
 	MissingTimestamp,
 
+	/// The OBU header could not be parsed.
 	#[error("OBU header parse: {0}")]
 	ObuHeaderParse(std::sync::Arc<std::io::Error>),
 }
@@ -41,7 +51,15 @@ impl From<std::io::Error> for Error {
 	}
 }
 
+/// A result using this module's error type.
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Whether `data` is an AV1CodecConfigurationRecord (av1C) rather than raw OBUs: it starts with
+/// the `0x81` marker and version, which no OBU header can, since its top bit is forbidden, and
+/// holds at least the fixed 4-byte header.
+pub(crate) fn is_av1c(data: &[u8]) -> bool {
+	data.len() >= 4 && data[0] == 0x81
+}
 
 /// Build a catalog [`VideoConfig`](hang::catalog::VideoConfig) for the `av01`
 /// shape from an AV1CodecConfigurationRecord (av1C).
@@ -54,7 +72,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub(crate) fn config_from_av1c(av1c: &[u8]) -> Result<hang::catalog::VideoConfig> {
 	// av1C: byte 0 = marker(1)|version(7) = 0x81, byte 1 = seq_profile(3)|seq_level_idx_0(5),
 	// byte 2 = seq_tier_0|high_bitdepth|twelve_bit|monochrome|subsampling_x|subsampling_y|sample_position(2).
-	if av1c.len() < 4 || av1c[0] != 0x81 {
+	if !is_av1c(av1c) {
 		return Err(Error::ObuTooShort);
 	}
 	let high_bitdepth = ((av1c[2] >> 6) & 0x01) == 1;
@@ -63,14 +81,20 @@ pub(crate) fn config_from_av1c(av1c: &[u8]) -> Result<hang::catalog::VideoConfig
 	let mut config = hang::catalog::VideoConfig::new(AV1 {
 		profile: (av1c[1] >> 5) & 0x07,
 		level: av1c[1] & 0x1f,
-		tier: if ((av1c[2] >> 7) & 0x01) == 1 { 'H' } else { 'M' },
-		bitdepth: bitdepth(twelve_bit, high_bitdepth),
+		tier: if ((av1c[2] >> 7) & 0x01) == 1 {
+			hang::catalog::Tier::High
+		} else {
+			hang::catalog::Tier::Main
+		},
+		bit_depth: bitdepth(twelve_bit, high_bitdepth),
 		mono_chrome: ((av1c[2] >> 4) & 0x01) == 1,
 		chroma_subsampling_x: ((av1c[2] >> 3) & 0x01) == 1,
 		chroma_subsampling_y: ((av1c[2] >> 2) & 0x01) == 1,
 		chroma_sample_position: av1c[2] & 0x03,
 		..Default::default()
 	});
+	// configOBUs follow the four header bytes, usually with the sequence header.
+	config.color = color(&av1c[4..]);
 	config.description = Some(bytes::Bytes::copy_from_slice(av1c));
 	Ok(config)
 }
@@ -84,7 +108,12 @@ pub(crate) fn av1_from_av1c(av1c: &mp4_atom::Av1c) -> AV1 {
 	AV1 {
 		profile: av1c.seq_profile,
 		level: av1c.seq_level_idx_0,
-		bitdepth: bitdepth(av1c.twelve_bit, av1c.high_bitdepth),
+		tier: if av1c.seq_tier_0 {
+			hang::catalog::Tier::High
+		} else {
+			hang::catalog::Tier::Main
+		},
+		bit_depth: bitdepth(av1c.twelve_bit, av1c.high_bitdepth),
 		mono_chrome: av1c.monochrome,
 		chroma_subsampling_x: av1c.chroma_subsampling_x,
 		chroma_subsampling_y: av1c.chroma_subsampling_y,
@@ -103,11 +132,11 @@ pub(crate) fn av1_from_av1c(av1c: &mp4_atom::Av1c) -> AV1 {
 /// transfer characteristics, matrix coefficients, full range) have no slot in
 /// av1C; they live in the sequence header OBU instead.
 pub(crate) fn av1c_from_av1(av1: &AV1) -> mp4_atom::Av1c {
-	let (twelve_bit, high_bitdepth) = bitdepth_flags(av1.bitdepth);
+	let (twelve_bit, high_bitdepth) = bitdepth_flags(av1.bit_depth);
 	mp4_atom::Av1c {
 		seq_profile: av1.profile,
 		seq_level_idx_0: av1.level,
-		seq_tier_0: av1.tier == 'H',
+		seq_tier_0: av1.tier == hang::catalog::Tier::High,
 		high_bitdepth,
 		twelve_bit,
 		monochrome: av1.mono_chrome,
@@ -163,8 +192,8 @@ mod tests {
 		let av1 = AV1 {
 			profile: 0,
 			level: 8,
-			tier: 'H',
-			bitdepth: 10,
+			tier: hang::catalog::Tier::High,
+			bit_depth: 10,
 			mono_chrome: false,
 			chroma_subsampling_x: true,
 			chroma_subsampling_y: true,
@@ -188,7 +217,8 @@ mod tests {
 		let back = av1_from_av1c(&av1c);
 		assert_eq!(back.profile, av1.profile);
 		assert_eq!(back.level, av1.level);
-		assert_eq!(back.bitdepth, av1.bitdepth);
+		assert_eq!(back.tier, av1.tier);
+		assert_eq!(back.bit_depth, av1.bit_depth);
 		assert_eq!(back.mono_chrome, av1.mono_chrome);
 		assert_eq!(back.chroma_subsampling_x, av1.chroma_subsampling_x);
 		assert_eq!(back.chroma_subsampling_y, av1.chroma_subsampling_y);

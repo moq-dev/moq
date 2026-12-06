@@ -1,7 +1,7 @@
 //! The PR-4 ablation matrix at session level: a full moq-lite session pair on
 //! one worker, publisher to subscriber over loopback QUIC, toggling receive
 //! batching, GRO, and GSO exactly like the raw echo. Each iteration delivers
-//! one group of 32 x 32 KiB frames (1 MiB, matching `echo_noq`'s unit), so
+//! one group of 32 x 32 KiB frames (1 MiB, matching `echo_quic`'s unit), so
 //! the two matrices are directly comparable: the difference is the moq-net
 //! machine and container framing on top of the same wire path.
 //!
@@ -9,12 +9,18 @@
 
 use criterion::{criterion_group, criterion_main};
 
-#[cfg(all(target_os = "linux", feature = "noq"))]
-#[path = "../tests/support.rs"]
+#[cfg(all(target_os = "linux", feature = "quic"))]
+#[path = "../tests/integration/support.rs"]
 mod support;
 
-#[cfg(all(target_os = "linux", feature = "noq"))]
+#[cfg(all(target_os = "linux", feature = "quic"))]
+#[expect(
+	clippy::disallowed_methods,
+	clippy::disallowed_types,
+	reason = "benchmarks measure themselves on the host clock"
+)]
 mod linux {
+	use moq_net::frame::Frame;
 	use std::net::UdpSocket;
 	use std::time::Instant;
 
@@ -30,6 +36,13 @@ mod linux {
 	const FRAME_SIZE: usize = 32 * 1024;
 
 	const ALPN: &str = "moq-lite-05";
+
+	/// A millisecond track: the frames written here carry timestamps.
+	fn timed() -> moq_net::track::Info {
+		moq_net::track::Info::default()
+			.with_max_age(None)
+			.with_timescale(moq_net::Timescale::MILLI)
+	}
 
 	struct Ablation {
 		name: &'static str,
@@ -99,18 +112,20 @@ mod linux {
 					.build()
 					.expect("tokio runtime");
 				rt.block_on(async move {
-					tokio::join!(moq_net::time::run(pub_driver), moq_net::time::run(sub_driver));
+					tokio::join!(moq_net::clock::run(pub_driver), moq_net::clock::run(sub_driver));
 				});
 			});
 
-			let broadcast = pub_origin.create_broadcast("bench").expect("create broadcast");
-			broadcast.announce(Default::default()).expect("create broadcast");
-			let track = broadcast.create_track("data", None).expect("create track");
+			let broadcast = pub_origin
+				.route("bench", moq_net::origin::RouteOptions::default())
+				.expect("create broadcast");
+			let track = broadcast
+				.broadcast()
+				.create_track("data", timed())
+				.expect("create track");
 
 			let certs = support::certs().expect("certificates");
-			let mut server_config =
-				quic::server::Config::new(quic::Identity::open(&certs.cert, &certs.key).expect("identity"));
-			server_config.alpn = vec![ALPN.to_string()];
+			let server_config = quic::server::Config::new(certs.server(&[ALPN]));
 
 			let server_sock = handle
 				.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), ablation.config.clone())
@@ -119,9 +134,7 @@ mod linux {
 			let client_sock = handle
 				.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), ablation.config.clone())
 				.expect("client socket");
-			let mut dial = quic::client::Config::new(server_addr, "localhost");
-			dial.alpn = vec![ALPN.to_string()];
-			dial.verify = false;
+			let dial = quic::client::Config::new(support::client_tls(&[ALPN]));
 
 			let server_handle = handle.clone();
 			handle.spawn(async move {
@@ -130,9 +143,12 @@ mod linux {
 					.expect("quic accept");
 				let (session, driver) = moq_net::Server::new()
 					.with_publisher(&pub_origin)
-					.accept_lite(std::time::Instant::now(), quic::web::Session::raw(conn))
+					.accept(
+						moq_net::clock::Instant::now(),
+						moq_uring::transport::Local::new(quic::web::Session::raw(conn)),
+					)
 					.await
-					.expect("accept_lite");
+					.expect("accept");
 				let _ = server_handle.run(driver).await;
 				session.closed().await;
 			});
@@ -140,20 +156,30 @@ mod linux {
 			// Establish and subscribe once; iterations measure steady state.
 			let (_session, mut sub) = worker
 				.block_on(async {
-					let conn = quic::client::connect(client_sock, &dial).await.expect("quic connect");
+					let conn = quic::client::connect(client_sock, &dial, server_addr, "localhost")
+						.await
+						.expect("quic connect");
 					let (session, driver) = moq_net::Client::new()
 						.with_subscriber(sub_origin.clone())
-						.connect_lite(std::time::Instant::now(), quic::web::Session::raw(conn))
+						.connect(
+							moq_net::clock::Instant::now(),
+							moq_uring::transport::Local::new(quic::web::Session::raw(conn)),
+						)
 						.await
-						.expect("connect_lite");
+						.expect("connect");
 					let task_handle = handle.clone();
 					handle.spawn(async move {
 						let _ = task_handle.run(driver).await;
 					});
 					let bc = {
 						let consumer = sub_origin.consume();
-						consumer.routed("bench").await.expect("broadcast announced");
-						consumer.request_broadcast("bench").await.expect("broadcast resolves")
+						consumer
+							.follow("bench", None)
+							.unwrap()
+							.available()
+							.await
+							.expect("broadcast resolves")
+							.unwrap()
 					};
 					let sub = bc
 						.track("data")
@@ -173,10 +199,21 @@ mod linux {
 						.block_on(async {
 							let start = Instant::now();
 							for _ in 0..iterations {
-								let mut writer = track.append_group().expect("append group");
-								for _ in 0..FRAMES {
+								let mut writer = track
+									.append_group(Frame::new(
+										moq_net::Timestamp::from_millis(
+											track.largest().map_or(0, |largest| largest.group + 1),
+										)
+										.unwrap(),
+										frame.clone(),
+									))
+									.expect("append group");
+								for _ in 1..FRAMES {
 									writer
-										.write_frame(moq_net::Timestamp::ZERO, frame.clone())
+										.write_frame(Frame::new(
+											moq_net::Timestamp::from_millis(writer.start).unwrap(),
+											frame.clone(),
+										))
 										.expect("write frame");
 								}
 								writer.finish().expect("finish group");
@@ -212,10 +249,10 @@ mod linux {
 	}
 }
 
-#[cfg(all(target_os = "linux", feature = "noq"))]
+#[cfg(all(target_os = "linux", feature = "quic"))]
 use linux::benchmark;
 
-#[cfg(not(all(target_os = "linux", feature = "noq")))]
+#[cfg(not(all(target_os = "linux", feature = "quic")))]
 fn benchmark(_: &mut criterion::Criterion) {}
 
 criterion_group!(benches, benchmark);

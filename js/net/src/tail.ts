@@ -1,36 +1,52 @@
-import { type GetPromise, Signal } from "@moq/signals";
-import { Milli } from "./time.ts";
-
-/**
- * How long a subscriber waits for a group stream it cannot account for once the publisher
- * has ended the subscription.
- *
- * A group reset before its header arrived leaves no trace, and QUIC does not order streams,
- * so a stream opened before the end can still be in flight after it. This bounds the wait on
- * IETF, and on moq-lite when the subscription has no max age to bound it with.
- */
-export const TAIL_GRACE_MS = Milli(1000);
-
-// setTimeout truncates a longer delay to a signed 32-bit int and fires at once.
-const MAX_TIMEOUT_MS = 2 ** 31 - 1;
-
-// A run of accounted sequences `[start, end)`, and when the gap below it opened (in
-// `performance.now()` milliseconds), which is when its missing groups became late.
-type Run = { start: number; end: number; since: number };
+import { type Duration, type Instant, now, sleep } from "@moq/clock";
+import { type GetPromise, type Getter, Signal } from "@moq/signals";
+import { insertRun, type Run, runGaps, runsFrom } from "./internal.ts";
+import { GRACE, Ledger, MAX_RUNS } from "./ledger.ts";
+import { max, min } from "./util/key.ts";
 
 /** How a {@link Tail} measures its grace. */
 export interface TailOptions {
-	/** How long to wait for a group that cannot be accounted for. Read each time it is needed. */
-	grace?: () => Milli;
-	/** The clock, in `performance.now()` milliseconds. */
-	now?: () => number;
+	/**
+	 * How long to wait for a group that cannot be accounted for, or `undefined` to wait until the
+	 * wire accounts for it (lite-07, which names every start). Read each time it is needed.
+	 */
+	grace?: () => Duration | undefined;
+	/** Lite-07: the publisher names every start, so the ledger never folds a gap (see {@link Tail.lost}). */
+	proven?: boolean;
+}
+
+/** A group stream a {@link Tail} counts, from its header until it is read to its end. */
+export interface Counted {
+	/** Stop holding the end open for it: read to its end, or a drop accounted for its group. Idempotent. */
+	done(): void;
+	/** Stop holding the end open while it waits, unread, on a copy another stream delivers. Idempotent. */
+	park(): void;
+	/** Hold the end open again once it reads the group itself. Idempotent. */
+	resume(): void;
+	/**
+	 * Settles once {@link Tail.drain} gave up on it: the subscription ended and it delivered nothing
+	 * for the grace, as a stream whose reset the browser lost does. It stays counted
+	 * until the reader ends it with {@link done}.
+	 */
+	readonly stalled: Promise<void>;
+}
+
+// A stream the end is held open for.
+interface Held {
+	// When it last delivered data.
+	last: () => Instant;
+	// When it began being held, since a resumed stream's wait on a copy is not its quiet time.
+	since: Instant;
+	// Given up on, so it is not watched again.
+	stalled: boolean;
+	stall: () => void;
 }
 
 /**
  * The group streams a subscription has received, so its end can wait for the ones still owed.
  *
  * A publisher ends a subscription before every group stream it opened has necessarily
- * arrived. This records which sequences are accounted for (a stream's header arrived, or
+ * arrived. This records which keys are accounted for (a stream's header arrived, or
  * the publisher dropped them) and how many streams are still being read, and {@link settle}
  * waits on them.
  *
@@ -40,21 +56,30 @@ export interface TailOptions {
  * @internal
  */
 export class Tail {
-	// Disjoint, sorted, non-adjacent runs of accounted sequences. A gap older than the grace
-	// can no longer be waited for, so it folds into the runs around it, which bounds this by
-	// the gaps opened within the grace rather than every gap in the subscription. A fold is
-	// final: a later, longer grace or a lowered floor cannot reopen it.
-	#runs: Run[] = [];
-	// Group streams whose header arrived, and those still being read.
+	// The keys accounted for, whose gaps fold once the grace stops waiting for them.
+	#ledger: Ledger;
+	// Group streams whose header arrived, and those still being read and holding the end.
 	#streams = 0;
 	#active = 0;
+	// The counted streams holding the end open, which a settle gives up on once they go quiet.
+	#held = new Set<Held>();
+	// The lowest group a stream's header named, which proves the group exists.
+	#first: bigint | undefined;
 	#changed = new Signal(0);
-	#grace: () => Milli;
-	#now: () => number;
+	#grace: () => Duration | undefined;
+	// Keys a drop named, so a stream whose header the drop overtook can be told from one
+	// whose gap the grace gave up on.
+	#dropped: Run[] = [];
 
 	constructor(options: TailOptions = {}) {
-		this.#grace = options.grace ?? (() => TAIL_GRACE_MS);
-		this.#now = options.now ?? (() => performance.now());
+		this.#grace = options.grace ?? (() => GRACE);
+		this.#ledger = new Ledger({ proven: options.proven });
+	}
+
+	/** Release what the tail keeps beside its ledger, once its subscription ended. */
+	close(): void {
+		this.#dropped = [];
+		this.#held.clear();
 	}
 
 	/** Group streams whose header arrived, whether they finished or were reset. */
@@ -62,121 +87,269 @@ export class Tail {
 		return this.#streams;
 	}
 
-	/**
-	 * Record a group stream whose header arrived. Returns the call that marks it read to
-	 * its end, which is idempotent.
-	 */
-	open(sequence: number): () => void {
-		this.#streams += 1;
-		this.#active += 1;
-		this.#account(sequence, sequence + 1);
+	/** The lowest group whose stream's header arrived. */
+	get first(): bigint | undefined {
+		return this.#first;
+	}
 
-		let closed = false;
+	/**
+	 * Record a group stream whose header arrived, held until it is read to its end. `last` says
+	 * when it last delivered data, so a settle can give up on a quiet one; without it the stream is
+	 * waited for until it ends, which is what a reader that cannot tell its stream is lost wants.
+	 */
+	open(key: bigint, last?: () => Instant): Counted {
+		this.#streams += 1;
+		if (this.#first === undefined || key < this.#first) this.#first = key;
+		this.#active += 1;
+		this.#account(key, key + 1n);
+
+		let stall!: () => void;
+		const stalled = new Promise<void>((resolve) => {
+			stall = resolve;
+		});
+		const held: Held | undefined = last && { last, since: now(), stalled: false, stall };
+		if (held) this.#held.add(held);
+
+		// Parked holds nothing.
+		let state: "held" | "parked" | "done" = "held";
+		return {
+			stalled,
+			done: () => {
+				if (state === "done") return;
+				if (state === "held") this.#active -= 1;
+				if (held) this.#held.delete(held);
+				state = "done";
+				this.#bump();
+			},
+			park: () => {
+				if (state !== "held") return;
+				state = "parked";
+				this.#active -= 1;
+				if (held) this.#held.delete(held);
+				this.#bump();
+			},
+			resume: () => {
+				if (state !== "parked") return;
+				state = "held";
+				this.#active += 1;
+				if (held && !held.stalled) {
+					held.since = now();
+					this.#held.add(held);
+				}
+				this.#bump();
+			},
+		};
+	}
+
+	/**
+	 * Hold the end open for something being read that is not one of the counted streams,
+	 * such as a joining FETCH's head, or let go of a counted stream while it waits on one.
+	 * Returns the call that lets go, which is idempotent.
+	 */
+	hold(): () => void {
+		this.#active += 1;
+		let released = false;
 		return () => {
-			if (closed) return;
-			closed = true;
+			if (released) return;
+			released = true;
 			this.#active -= 1;
 			this.#bump();
 		};
 	}
 
-	/** Record sequences `[start, end)` as accounted for without a stream: dropped, or a datagram. */
-	account(start: number, end: number): void {
+	/**
+	 * Stop holding the end open for a counted stream while it waits on something that holds
+	 * it instead. Returns the call that holds it again, which must come before the stream's
+	 * own close.
+	 */
+	suspend(): () => void {
+		this.#active -= 1;
+		this.#bump();
+		let resumed = false;
+		return () => {
+			if (resumed) return;
+			resumed = true;
+			this.#active += 1;
+		};
+	}
+
+	/** Re-check what {@link settle} waits on, after something outside the ledger changed. */
+	touch(): void {
+		this.#bump();
+	}
+
+	/** Record keys `[start, end)` as accounted for without a stream: dropped, or a datagram. */
+	account(start: bigint, end: bigint): void {
 		this.#account(start, end);
 	}
 
-	/** Restart the age of every gap reaching into `[start, end)`, which the demand newly asks for. */
-	demand(start: number, end: number): void {
-		if (start >= end) return;
-		const now = this.#now();
-		let below = 0;
-		this.#runs = this.#runs.map((run) => {
-			const reached = below < end && start < run.start;
-			below = run.end;
-			return reached ? { ...run, since: now } : run;
-		});
+	/** Record `[start, end)` as given up by a drop, accounting for it. */
+	drop(start: bigint, end: bigint): void {
+		insertRun(this.#dropped, start, end);
+		while (this.#dropped.length > MAX_RUNS) this.#dropped.shift();
+		this.#account(start, end);
 	}
 
-	/** Whether every sequence in `[start, end)` is accounted for. */
-	covers(start: number, end: number): boolean {
-		if (start >= end) return true;
-		// Runs are merged on insert, so one run covers the span or none does.
-		return this.#runs.some((run) => run.start <= start && end <= run.end);
+	/** Whether a drop named `key`. */
+	dropped(key: bigint): boolean {
+		const run = this.#dropped[runsFrom(this.#dropped, key)];
+		return run !== undefined && run.start <= key;
+	}
+
+	/** Restart the age of every gap reaching into `[start, end)`, which the demand newly asks for. */
+	demand(start: bigint, end: bigint): void {
+		this.#ledger.demand(start, end, now());
+	}
+
+	/** The parts of `[start, end)` accounted for: a stream arrived, a drop named them, or the grace gave up. */
+	accounted(start: bigint, end: bigint): Run[] {
+		return runGaps(this.#ledger.gaps(start, end), start, end);
+	}
+
+	/** Whether a group stream is still being read. */
+	get reading(): boolean {
+		return this.#active > 0;
+	}
+
+	/** Bumped on every change {@link settle} watches. */
+	get changed(): Getter<number> {
+		return this.#changed;
+	}
+
+	/** Whether every key in `[start, end)` is accounted for. */
+	covers(start: bigint, end: bigint): boolean {
+		return this.#ledger.covers(start, end);
+	}
+
+	/**
+	 * Whether a proven tail lost the proof for `owed`: a run it does not cover reaches below what
+	 * its ledger forgot, so it cannot tell a group still owed from one it forgot was accounted for.
+	 * What it owes above that is still waited for, since the wire can yet account for it. Mirrors the
+	 * Rust `Tail::lost`.
+	 */
+	lost(owed: { start: bigint; end: bigint }[]): boolean {
+		const below = this.#ledger.forgotten;
+		return (
+			below !== undefined && owed.some((run) => run.start < below && !this.covers(run.start, min(run.end, below)))
+		);
+	}
+
+	/**
+	 * Whether nothing still on the wire can change what `[start, end)` gets: every group at or above
+	 * what the ledger forgot is accounted for. Below that, {@link lost} says whether proof was lost.
+	 * Mirrors the Rust `Tail::answered`.
+	 */
+	answered(start: bigint, end: bigint): boolean {
+		return this.covers(max(start, this.#ledger.forgotten ?? 0n), end);
+	}
+
+	/**
+	 * What of `[start, end)` this tail spent on its subscription: what it accounts for, and everything
+	 * below what it forgot, which it may have been told of. A fill for any of it needs a fresh
+	 * subscription, since this one never reopens a group it delivered or dropped. Mirrors the Rust
+	 * `Tail::spent`.
+	 */
+	spent(start: bigint, end: bigint): Run[] {
+		const below = this.#ledger.forgotten ?? 0n;
+		const forgotten = min(end, below);
+		const spent: Run[] = start < forgotten ? [{ start, end: forgotten }] : [];
+		return [...spent, ...this.accounted(max(start, below), end)];
 	}
 
 	/**
 	 * Wait until every stream is read to its end and `complete()` holds, or the grace passes
 	 * with nothing left being read, or `closed` settles.
 	 *
-	 * A stream still being read is always waited for: a group ends on its own stream's FIN
-	 * or reset, never because its track ended. The grace only gives up on streams that never
-	 * arrived.
+	 * A stream still being read is waited for, until its own FIN or reset, or until a drop naming
+	 * its group lets go of it (see {@link Counted.done}). The grace gives up on streams that never
+	 * arrived, and `limit` caps it. With no grace nothing is timed: every start waits for the wire
+	 * to account for it.
 	 */
-	async settle(complete: () => boolean, closed: GetPromise<unknown>): Promise<void> {
-		// A gap that aged past the grace since the last insert is no longer waited for either.
-		this.#expire(this.#now());
+	settle(complete: () => boolean, closed: GetPromise<unknown>, limit?: Duration): Promise<void> {
+		return this.#settle(complete, closed, limit, false);
+	}
 
+	/**
+	 * {@link settle} (with the same `limit`) once the publisher ended the subscription, which also gives up on a stream that
+	 * delivered nothing for {@link GRACE} since (see {@link Counted.stalled}): a browser can lose a
+	 * stream's reset, leaving it open forever. Not with no grace, where the wire names every group.
+	 */
+	drain(complete: () => boolean, closed: GetPromise<unknown>, limit?: Duration): Promise<void> {
+		return this.#settle(complete, closed, limit, true);
+	}
+
+	async #settle(
+		complete: () => boolean,
+		closed: GetPromise<unknown>,
+		limit: Duration | undefined,
+		drain: boolean,
+	): Promise<void> {
+		// A gap that aged past the grace since the last insert is no longer waited for either.
+		const grace = this.#grace();
+		const from = now();
+		this.#ledger.expire(from, grace);
+
+		const wait = grace === undefined ? undefined : limit === undefined ? grace : grace.min(limit);
 		let expired = false;
-		const timer = setTimeout(
-			() => {
-				expired = true;
-				this.#bump();
-			},
-			Math.min(this.#grace(), MAX_TIMEOUT_MS),
-		);
+		const timer = new AbortController();
+		if (wait !== undefined) {
+			void sleep(wait, { signal: timer.signal }).then(
+				() => {
+					expired = true;
+					this.#bump();
+				},
+				() => {},
+			);
+		}
+		// Wakes the loop when the quietest stream's time is up, one at a time.
+		let wake: AbortController | undefined;
 		try {
 			while (closed.peek() === undefined) {
 				if (this.#active === 0 && (expired || complete())) return;
+				if (drain && grace !== undefined) {
+					wake?.abort();
+					const next = this.#quiet(GRACE, from);
+					if (next !== undefined) {
+						wake = new AbortController();
+						void sleep(next, { signal: wake.signal }).then(
+							() => this.#bump(),
+							() => {},
+						);
+					}
+				}
 				await Signal.race(this.#changed, closed);
 			}
 		} finally {
-			clearTimeout(timer);
+			timer.abort();
+			wake?.abort();
 		}
 	}
 
-	#account(start: number, end: number): void {
+	// Give up on each held stream that delivered nothing for `window` since `from`, and return how
+	// long until the next one would have, or undefined with none held.
+	#quiet(window: Duration, from: Instant): Duration | undefined {
+		const at = now();
+		let next: Duration | undefined;
+		for (const held of this.#held) {
+			const quiet = at.since(held.last().max(held.since).max(from));
+			if (quiet.ge(window)) {
+				this.#held.delete(held);
+				held.stalled = true;
+				held.stall();
+				continue;
+			}
+			const left = window.sub(quiet);
+			next = next === undefined ? left : next.min(left);
+		}
+		return next;
+	}
+
+	#account(start: bigint, end: bigint): void {
 		if (start >= end) return;
-
-		const now = this.#now();
-		const runs: Run[] = [];
-		let merged: Run | undefined;
-		let placed = false;
-		for (const run of this.#runs) {
-			if (run.end < start) {
-				runs.push(run);
-			} else if (end < run.start) {
-				// Splitting a gap leaves both halves as late as it was.
-				if (!placed) runs.push(merged ?? { start, end, since: run.since });
-				placed = true;
-				runs.push(run);
-			} else {
-				merged = {
-					start: Math.min(merged?.start ?? start, run.start),
-					end: Math.max(merged?.end ?? end, run.end),
-					since: merged?.since ?? run.since,
-				};
-			}
-		}
-		// A run past every other one opens a new gap.
-		if (!placed) runs.push(merged ?? { start, end, since: now });
-		this.#runs = runs;
-		this.#expire(now);
+		const at = now();
+		this.#ledger.account(start, end, at);
+		this.#ledger.expire(at, this.#grace());
 		this.#bump();
-	}
-
-	// Fold every gap older than the grace into the runs around it.
-	#expire(now: number): void {
-		const grace = this.#grace();
-		const runs: Run[] = [];
-		for (const run of this.#runs) {
-			const below = runs.at(-1);
-			if (below && now - run.since >= grace) {
-				runs[runs.length - 1] = { ...below, end: run.end };
-			} else {
-				runs.push(run);
-			}
-		}
-		this.#runs = runs;
 	}
 
 	#bump(): void {

@@ -1,219 +1,17 @@
+import { ProtocolViolation } from "../error.ts";
+import type * as Path from "../path.ts";
 import type { Reader, Writer } from "../stream.ts";
-import * as Varint from "../varint.ts";
 import * as Filter from "./filter.ts";
-import { type IetfVersion, Version } from "./version.ts";
-
-/// Setup Option key constants (separate namespace from Message Parameters).
-export const SetupOption = {
-	Path: 1n,
-	MaxRequestId: 2n,
-	AuthorizationToken: 3n,
-	MaxAuthTokenCacheSize: 4n,
-	Authority: 5n,
-	Implementation: 7n,
-	/** HOP_ID, from the MoQ Cluster extension. See `cluster.ts`. */
-	HopId: 0x40b54n,
-	/** RELAY_COST, from the MoQ Cluster extension. See `cluster.ts`. */
-	RelayCost: 0x40b56n,
-	/** SOLICIT, from the MoQ Solicit extension. See `solicit.ts`. */
-	Solicit: 0x40b5an,
-	/** HIDDEN, from the MoQ Hidden extension. See `hidden.ts`. */
-	Hidden: 0x40b5cn,
-} as const;
-
-const SETUP_OPTIONS: readonly bigint[] = Object.values(SetupOption);
-
-// Whether `version` defines a SETUP option. Only defined options must be unique; others,
-// including GREASE, may repeat.
-function definedSetupOption(id: bigint, version: IetfVersion): boolean {
-	const legacy = version === Version.DRAFT_14 || version === Version.DRAFT_15 || version === Version.DRAFT_16;
-	switch (id) {
-		case SetupOption.MaxRequestId:
-			return legacy;
-		// The MoQ Cluster extension is only negotiated on draft-17+ (see `cluster.ts`).
-		case SetupOption.HopId:
-		case SetupOption.RelayCost:
-			return !legacy;
-		default:
-			return SETUP_OPTIONS.includes(id);
-	}
-}
-
-/// Setup Options — used in SETUP messages.
-///
-/// In d14-d16 these are count-prefixed ("Setup Parameters").
-/// In d17 these have no count prefix ("Setup Options") and read/write to end of message.
-export class SetupOptions {
-	vars: Map<bigint, bigint>;
-	bytes: Map<bigint, Uint8Array>;
-
-	constructor() {
-		this.vars = new Map();
-		this.bytes = new Map();
-	}
-
-	get size() {
-		return this.vars.size + this.bytes.size;
-	}
-
-	setBytes(id: bigint, value: Uint8Array) {
-		if (id % 2n !== 1n) {
-			throw new Error(`invalid parameter id: ${id.toString()}, must be odd`);
-		}
-		this.bytes.set(id, value);
-	}
-
-	setVarint(id: bigint, value: bigint) {
-		if (id % 2n !== 0n) {
-			throw new Error(`invalid parameter id: ${id.toString()}, must be even`);
-		}
-		this.vars.set(id, value);
-	}
-
-	getBytes(id: bigint): Uint8Array | undefined {
-		if (id % 2n !== 1n) {
-			throw new Error(`invalid parameter id: ${id.toString()}, must be odd`);
-		}
-		return this.bytes.get(id);
-	}
-
-	getVarint(id: bigint): bigint | undefined {
-		if (id % 2n !== 0n) {
-			throw new Error(`invalid parameter id: ${id.toString()}, must be even`);
-		}
-		return this.vars.get(id);
-	}
-
-	removeBytes(id: bigint): boolean {
-		if (id % 2n !== 1n) {
-			throw new Error(`invalid parameter id: ${id.toString()}, must be odd`);
-		}
-		return this.bytes.delete(id);
-	}
-
-	removeVarint(id: bigint): boolean {
-		if (id % 2n !== 0n) {
-			throw new Error(`invalid parameter id: ${id.toString()}, must be even`);
-		}
-		return this.vars.delete(id);
-	}
-
-	async encode(w: Writer, version: IetfVersion) {
-		if (version !== Version.DRAFT_14 && version !== Version.DRAFT_15) {
-			// d17+: no count prefix; d16: count prefix
-			if (version === Version.DRAFT_16) {
-				await w.u53(this.vars.size + this.bytes.size);
-			}
-
-			// Delta encoding: collect all keys, sort, encode deltas
-			const all: { key: bigint; isVar: boolean }[] = [];
-			for (const id of this.vars.keys()) all.push({ key: id, isVar: true });
-			for (const id of this.bytes.keys()) all.push({ key: id, isVar: false });
-			all.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
-
-			let prevId = 0n;
-			for (let i = 0; i < all.length; i++) {
-				const { key, isVar } = all[i];
-				const delta = i === 0 ? key : key - prevId;
-				prevId = key;
-				await w.u62(delta);
-
-				if (isVar) {
-					// biome-ignore lint/style/noNonNullAssertion: key is guaranteed to exist in vars map
-					await w.u62(this.vars.get(key)!);
-				} else {
-					// biome-ignore lint/style/noNonNullAssertion: key is guaranteed to exist in bytes map
-					const value = this.bytes.get(key)!;
-					await w.u53(value.length);
-					await w.write(value);
-				}
-			}
-		} else {
-			await w.u53(this.vars.size + this.bytes.size);
-
-			for (const [id, value] of this.vars) {
-				await w.u62(id);
-				await w.u62(value);
-			}
-
-			for (const [id, value] of this.bytes) {
-				await w.u62(id);
-				await w.u53(value.length);
-				await w.write(value);
-			}
-		}
-	}
-
-	static async decode(r: Reader, version: IetfVersion): Promise<SetupOptions> {
-		const params = new SetupOptions();
-
-		if (version !== Version.DRAFT_14 && version !== Version.DRAFT_15 && version !== Version.DRAFT_16) {
-			// d17+: no count prefix, read until reader is done
-			let prevType = 0n;
-			let i = 0;
-			while (!(await r.done())) {
-				const delta = await r.u62();
-				const id = i === 0 ? delta : prevType + delta;
-				prevType = id;
-				i++;
-
-				if (id % 2n === 0n) {
-					if (definedSetupOption(id, version) && params.vars.has(id)) {
-						throw new Error(`duplicate parameter id: ${id.toString()}`);
-					}
-					const varint = await r.u62();
-					params.setVarint(id, varint);
-				} else {
-					if (definedSetupOption(id, version) && params.bytes.has(id)) {
-						throw new Error(`duplicate parameter id: ${id.toString()}`);
-					}
-					const size = await r.u53();
-					const bytes = await r.read(size);
-					params.setBytes(id, bytes);
-				}
-			}
-		} else {
-			const count = await r.u53();
-			let prevType = 0n;
-
-			for (let i = 0; i < count; i++) {
-				let id: bigint;
-				if (version === Version.DRAFT_16) {
-					const delta = await r.u62();
-					id = i === 0 ? delta : prevType + delta;
-					prevType = id;
-				} else {
-					id = await r.u62();
-				}
-
-				if (id % 2n === 0n) {
-					if (definedSetupOption(id, version) && params.vars.has(id)) {
-						throw new Error(`duplicate parameter id: ${id.toString()}`);
-					}
-					const varint = await r.u62();
-					params.setVarint(id, varint);
-				} else {
-					if (definedSetupOption(id, version) && params.bytes.has(id)) {
-						throw new Error(`duplicate parameter id: ${id.toString()}`);
-					}
-					const size = await r.u53();
-					const bytes = await r.read(size);
-					params.setBytes(id, bytes);
-				}
-			}
-		}
-
-		return params;
-	}
-}
+import * as Namespace from "./namespace.ts";
+import { AUTHORIZATION_TOKEN, type Token, tokenFromRequest, unique } from "./token.ts";
+import { type IetfVersion, isDraft23, Version } from "./version.ts";
 
 // ---- Message Parameters (used in Subscribe, Publish, Fetch, etc.) ----
-// Count-prefixed KVPs through d16, then definition-specific Type-Value pairs.
-// Parameter types are delta-encoded from d16 onward.
+// A count, then definition-specific Type-Value pairs with delta-encoded types.
 
 // Varint parameter IDs (even)
 const MSG_PARAM_DELIVERY_TIMEOUT = 0x02n;
-/// FILL_TIMEOUT, on a FETCH. Ignored: a refusal doesn't wait.
+/// FILL_TIMEOUT, on a FETCH: accepted and ignored, as a one-group read ends with the group.
 const MSG_PARAM_FILL_TIMEOUT = 0x0an;
 /// NEW_GROUP_REQUEST. Ignored, as the draft lets a publisher without dynamic groups do.
 const MSG_PARAM_NEW_GROUP_REQUEST = 0x32n;
@@ -223,9 +21,13 @@ const MSG_PARAM_MAX_CACHE_DURATION = 0x04n;
 const MSG_PARAM_EXPIRES = 0x08n;
 const MSG_PARAM_PUBLISHER_PRIORITY = 0x0en;
 const MSG_PARAM_FORWARD = 0x10n;
+/// PAUSED, draft-23's FORWARD with the opposite sense (section 9.19.18).
+const MSG_PARAM_PAUSED = 0x11n;
 const MSG_PARAM_SUBSCRIBER_PRIORITY = 0x20n;
 const MSG_PARAM_GROUP_ORDER = 0x22n;
-/// INCLUDE_PROPERTIES, draft-20's opt-out from Track Properties.
+/// SUBSCRIBE_TRACKS_ID, which draft-23 lets a PUBLISH carry (section 9.8). Read and dropped.
+const MSG_PARAM_SUBSCRIBE_TRACKS_ID = 0x36n;
+/// INCLUDE_PROPERTIES, draft-22's opt-out from Track Properties.
 const MSG_PARAM_INCLUDE_PROPERTIES = 0x35n;
 /// ROUTE_COST, from the MoQ Cluster extension. See `cluster.ts`.
 const MSG_PARAM_ROUTE_COST = 0x40b58n;
@@ -233,16 +35,134 @@ const MSG_PARAM_ROUTE_COST = 0x40b58n;
 const MSG_PARAM_HIDDEN = 0x40b5en;
 
 // Bytes parameter IDs (odd)
-/// AUTHORIZATION TOKEN. Ignored: the session's grant is what authorizes a request.
-const MSG_PARAM_AUTHORIZATION_TOKEN = 0x03n;
+/// AUTHORIZATION TOKEN. Decoded, but grants nothing: the session's grant is what authorizes a request.
+const MSG_PARAM_AUTHORIZATION_TOKEN = AUTHORIZATION_TOKEN;
 const MSG_PARAM_LARGEST_OBJECT = 0x09n;
 const MSG_PARAM_SUBSCRIPTION_FILTER = 0x21n;
-/// FILL_PARAMETERS, draft-20's request for a backfill.
+/// FILL_PARAMETERS, draft-22's request for a backfill.
 const MSG_PARAM_FILL_PARAMETERS = 0x23n;
 /// HOP_PATH, from the MoQ Cluster extension. See `cluster.ts`.
 const MSG_PARAM_HOP_PATH = 0x40b57n;
+/// ACTIVE_COUNT, from the MoQ Active Count extension.
+const MSG_PARAM_ACTIVE_COUNT = 0x40b66n;
 
-/// The object Range Filters (draft-19): SUBGROUP, OBJECTID, PRIORITY and OBJECT_PROPERTY.
+/** Which control message the parameter block belongs to. Omitted keeps the unfiltered decode. */
+type ControlMessage =
+	| "subscribe"
+	| "subscribe-ok"
+	| "subscribe-update"
+	| "subscribe-namespace"
+	| "subscribe-tracks"
+	| "publish"
+	| "publish-namespace"
+	| "fetch"
+	| "fetch-ok"
+	| "request-ok"
+	| "request-update"
+	| "namespace"
+	| "namespace-update";
+
+/** True when this draft's definition of `message` includes `id`. */
+function allows(message: ControlMessage, version: IetfVersion, id: bigint): boolean {
+	const from20 = version >= Version.DRAFT_20;
+	const from23 = isDraft23(version);
+	const auth = id === MSG_PARAM_AUTHORIZATION_TOKEN;
+	const forward = id === forwardId(version);
+	const priority = id === MSG_PARAM_SUBSCRIBER_PRIORITY;
+	const filter = id === MSG_PARAM_SUBSCRIPTION_FILTER;
+	const order = id === MSG_PARAM_GROUP_ORDER;
+	const expires = id === MSG_PARAM_EXPIRES;
+	const largest = id === MSG_PARAM_LARGEST_OBJECT;
+	const objectTimeout = id === MSG_PARAM_DELIVERY_TIMEOUT;
+	const subgroupTimeout = id === MSG_PARAM_SUBGROUP_DELIVERY_TIMEOUT;
+	const range = id >= 0x25n && id <= 0x28n && from20;
+	const trackRange = id === MSG_PARAM_TRACK_PROPERTY_FILTER && from20;
+	const fill = id === MSG_PARAM_FILL_PARAMETERS && from20;
+	const include = id === MSG_PARAM_INCLUDE_PROPERTIES && from20;
+	const newGroup = id === MSG_PARAM_NEW_GROUP_REQUEST;
+
+	switch (message) {
+		case "subscribe-tracks":
+			return (
+				auth ||
+				forward ||
+				(from20 &&
+					(objectTimeout ||
+						id === MSG_PARAM_MAX_CACHE_DURATION ||
+						subgroupTimeout ||
+						priority ||
+						filter ||
+						order ||
+						fill ||
+						range ||
+						trackRange ||
+						newGroup ||
+						include))
+			);
+		case "subscribe":
+			return (
+				objectTimeout ||
+				auth ||
+				id === MSG_PARAM_MAX_CACHE_DURATION ||
+				subgroupTimeout ||
+				forward ||
+				priority ||
+				filter ||
+				order ||
+				fill ||
+				range ||
+				newGroup ||
+				include
+			);
+		case "subscribe-ok":
+			return expires || largest;
+		case "subscribe-update":
+		case "request-update":
+			return (
+				objectTimeout ||
+				auth ||
+				subgroupTimeout ||
+				forward ||
+				priority ||
+				filter ||
+				fill ||
+				range ||
+				trackRange ||
+				newGroup
+			);
+		case "namespace-update":
+			return auth || id === 0x34n;
+		case "subscribe-namespace":
+			return auth || id === MSG_PARAM_HIDDEN;
+		case "publish":
+			return (
+				(objectTimeout && from20) ||
+				auth ||
+				(subgroupTimeout && from20) ||
+				expires ||
+				largest ||
+				forward ||
+				(priority && from20) ||
+				(filter && from20) ||
+				(order && from20) ||
+				// Draft-23 adds these two (section 9.8); neither changes the refusal ahead.
+				(from23 && (fill || id === MSG_PARAM_SUBSCRIBE_TRACKS_ID))
+			);
+		case "publish-namespace":
+			return auth || id === MSG_PARAM_HOP_PATH || id === MSG_PARAM_ROUTE_COST;
+		case "fetch":
+			return auth || id === MSG_PARAM_FILL_TIMEOUT || priority || (filter && from20) || order || range || include;
+		case "fetch-ok":
+			// Draft-23 answers a FETCH with REQUEST_OK, which carries these two (section 9.3).
+			return isDraft23(version) && (expires || largest);
+		case "request-ok":
+			return expires || largest || id === MSG_PARAM_ACTIVE_COUNT;
+		case "namespace":
+			return id === MSG_PARAM_HOP_PATH || id === MSG_PARAM_ROUTE_COST;
+	}
+}
+
+/// The object Range Filters (draft-22): SUBGROUP, OBJECTID, PRIORITY and OBJECT_PROPERTY.
 /// Each is length prefixed whatever the parity of its id.
 const MSG_PARAM_RANGE_FILTERS: readonly bigint[] = [0x25n, 0x26n, 0x27n, 0x28n];
 /// TRACK_PROPERTY_FILTER, the Range Filter legal only on SUBSCRIBE_TRACKS and its updates.
@@ -255,35 +175,19 @@ const MSG_PARAM_REPEATABLE: readonly bigint[] = [
 	MSG_PARAM_TRACK_PROPERTY_FILTER,
 ];
 
-/// The message parameters draft 14 defines, plus HIDDEN, whose extension any draft can
-/// negotiate. Every other id is unrecognized there.
-const MSG_PARAM_DRAFT14: readonly bigint[] = [
-	MSG_PARAM_DELIVERY_TIMEOUT,
-	MSG_PARAM_AUTHORIZATION_TOKEN,
-	MSG_PARAM_MAX_CACHE_DURATION,
-	MSG_PARAM_HIDDEN,
-];
+// The id that carries the Forward State on `version`'s wire.
+function forwardId(version: IetfVersion): bigint {
+	return isDraft23(version) ? MSG_PARAM_PAUSED : MSG_PARAM_FORWARD;
+}
 
-// These definitions, including the cluster extension negotiated only from draft 17, are
-// unknown KVPs in draft 15.
-const MSG_PARAM_AFTER_DRAFT15: readonly bigint[] = [
-	MSG_PARAM_SUBGROUP_DELIVERY_TIMEOUT,
-	MSG_PARAM_FILL_TIMEOUT,
-	MSG_PARAM_FILL_PARAMETERS,
-	...MSG_PARAM_RANGE_FILTERS,
-	MSG_PARAM_TRACK_PROPERTY_FILTER,
-	MSG_PARAM_INCLUDE_PROPERTIES,
-	MSG_PARAM_HOP_PATH,
-	MSG_PARAM_ROUTE_COST,
-];
-
-type MessageParamKind = "varint" | "uint8" | "bool" | "location" | "filter" | "bytes";
+type MessageParamKind = "varint" | "uint8" | "forward" | "location" | "filter" | "bytes" | "namespace";
 /** A `{Group, Object}` pair carried by a message parameter, such as LARGEST_OBJECT. */
 export type MessageLocation = { groupId: bigint; objectId: bigint };
 
-/** The kind of a message parameter we define, or undefined for an unrecognized id. */
-function messageParamKind(id: bigint): MessageParamKind | undefined {
+function getMessageParamKind(id: bigint): MessageParamKind {
 	switch (id) {
+		case 0x34n:
+			return "namespace";
 		case MSG_PARAM_DELIVERY_TIMEOUT:
 		case MSG_PARAM_FILL_TIMEOUT:
 		case MSG_PARAM_NEW_GROUP_REQUEST:
@@ -292,6 +196,8 @@ function messageParamKind(id: bigint): MessageParamKind | undefined {
 		case MSG_PARAM_EXPIRES:
 		case MSG_PARAM_ROUTE_COST:
 		case MSG_PARAM_HIDDEN:
+		case MSG_PARAM_ACTIVE_COUNT:
+		case MSG_PARAM_SUBSCRIBE_TRACKS_ID:
 			return "varint";
 		case MSG_PARAM_PUBLISHER_PRIORITY:
 		case MSG_PARAM_SUBSCRIBER_PRIORITY:
@@ -299,7 +205,8 @@ function messageParamKind(id: bigint): MessageParamKind | undefined {
 		case MSG_PARAM_INCLUDE_PROPERTIES:
 			return "uint8";
 		case MSG_PARAM_FORWARD:
-			return "bool";
+		case MSG_PARAM_PAUSED:
+			return "forward";
 		case MSG_PARAM_LARGEST_OBJECT:
 			return "location";
 		case MSG_PARAM_SUBSCRIPTION_FILTER:
@@ -309,58 +216,38 @@ function messageParamKind(id: bigint): MessageParamKind | undefined {
 		case MSG_PARAM_HOP_PATH:
 			return "bytes";
 		default:
-			return MSG_PARAM_REPEATABLE.includes(id) ? "bytes" : undefined;
+			if (MSG_PARAM_REPEATABLE.includes(id)) return "bytes";
+			throw new Error(`unknown message parameter id: ${id.toString()}`);
 	}
-}
-
-function getMessageParamKind(id: bigint): MessageParamKind {
-	const kind = messageParamKind(id);
-	if (kind === undefined) throw new Error(`unknown message parameter id: ${id.toString()}`);
-	return kind;
-}
-
-/**
- * The draft-16 and earlier form: draft-16 section 9.2 serializes every Message Parameter as
- * a Key-Value-Pair, and section 9.2.2.7 calls LARGEST_OBJECT "a length-prefixed Location
- * structure", so the two QUIC-style varints sit inside a byte string.
- */
-function decodeLocation(data: Uint8Array): MessageLocation {
-	const [groupId, objectData] = Varint.decodeBigInt(data);
-	const [objectId, trailing] = Varint.decodeBigInt(objectData);
-	if (trailing.length !== 0) {
-		throw new Error("trailing bytes in message parameter Location");
-	}
-	return { groupId, objectId };
-}
-
-function encodeLocation({ groupId, objectId }: MessageLocation): Uint8Array {
-	const group = Varint.encode(groupId);
-	const object = Varint.encode(objectId);
-	const combined = new Uint8Array(group.length + object.length);
-	combined.set(group, 0);
-	combined.set(object, group.length);
-	return combined;
 }
 
 /** Message parameters used in control messages. */
 export class Parameters {
 	vars: Map<bigint, bigint>;
 	bytes: Map<bigint, Uint8Array>;
+	/** TRACK_NAMESPACE_PREFIX on a namespace update, decoded only. */
+	namespacePrefix: Path.Valid | undefined;
 	#locations: Map<bigint, MessageLocation>;
 	/** LOCATION_FILTER, kept decoded because its framing depends on the draft. */
 	#filter: Filter.Filter | undefined;
-	#filterBytes: { value: Uint8Array; version: IetfVersion } | undefined;
+	/** The Forward State: FORWARD, or draft-23's PAUSED inverted. */
+	#forward: boolean | undefined;
 	/** Every instance of a parameter that may repeat, decoded only; we never send one. */
 	#repeated: Map<bigint, Uint8Array[]>;
+	/** Every AUTHORIZATION TOKEN, checked for repeats once the block decoded. */
+	#tokens: Token[];
 
 	constructor() {
 		this.vars = new Map();
 		this.bytes = new Map();
 		this.#locations = new Map();
 		this.#repeated = new Map();
+		this.#tokens = [];
 	}
 
 	#repeat(id: bigint, value: Uint8Array) {
+		// Every token decodes, so one this endpoint cannot use closes the session.
+		if (id === MSG_PARAM_AUTHORIZATION_TOKEN) this.#tokens.push(tokenFromRequest(value));
 		const values = this.#repeated.get(id) ?? [];
 		values.push(value);
 		this.#repeated.set(id, values);
@@ -377,11 +264,6 @@ export class Parameters {
 	/** Whether the message carried TRACK_PROPERTY_FILTER, which only a SUBSCRIBE_TRACKS may. */
 	get trackPropertyFilter(): boolean {
 		return this.#repeated.has(MSG_PARAM_TRACK_PROPERTY_FILTER);
-	}
-
-	/** Whether the message carried an AUTHORIZATION_TOKEN. */
-	get authorizationToken(): boolean {
-		return this.#repeated.has(MSG_PARAM_AUTHORIZATION_TOKEN);
 	}
 
 	// --- Numeric accessors ---
@@ -405,45 +287,11 @@ export class Parameters {
 	}
 
 	get forward(): boolean | undefined {
-		const v = this.vars.get(MSG_PARAM_FORWARD);
-		return v !== undefined ? v !== 0n : undefined;
+		return this.#forward;
 	}
 
 	set forward(v: boolean) {
-		this.vars.set(MSG_PARAM_FORWARD, v ? 1n : 0n);
-	}
-
-	get publisherPriority(): number | undefined {
-		const v = this.vars.get(MSG_PARAM_PUBLISHER_PRIORITY);
-		return v !== undefined ? Number(v) : undefined;
-	}
-
-	set publisherPriority(v: number) {
-		this.vars.set(MSG_PARAM_PUBLISHER_PRIORITY, BigInt(v));
-	}
-
-	get expires(): bigint | undefined {
-		return this.vars.get(MSG_PARAM_EXPIRES);
-	}
-
-	set expires(v: bigint) {
-		this.vars.set(MSG_PARAM_EXPIRES, v);
-	}
-
-	get deliveryTimeout(): bigint | undefined {
-		return this.vars.get(MSG_PARAM_DELIVERY_TIMEOUT);
-	}
-
-	set deliveryTimeout(v: bigint) {
-		this.vars.set(MSG_PARAM_DELIVERY_TIMEOUT, v);
-	}
-
-	get maxCacheDuration(): bigint | undefined {
-		return this.vars.get(MSG_PARAM_MAX_CACHE_DURATION);
-	}
-
-	set maxCacheDuration(v: bigint) {
-		this.vars.set(MSG_PARAM_MAX_CACHE_DURATION, v);
+		this.#forward = v;
 	}
 
 	/** HIDDEN (MoQ Hidden): also advertise hidden namespaces. Absent and 0 both mean no. */
@@ -459,6 +307,19 @@ export class Parameters {
 		else this.vars.delete(MSG_PARAM_HIDDEN);
 	}
 
+	/** How many NAMESPACE messages follow a REQUEST_OK before the subscription is synced (MoQ Active Count). */
+	get activeCount(): number | undefined {
+		const v = this.vars.get(MSG_PARAM_ACTIVE_COUNT);
+		if (v === undefined) return undefined;
+		if (v > BigInt(Number.MAX_SAFE_INTEGER)) throw new ProtocolViolation(`ACTIVE_COUNT too large: ${v}`);
+		return Number(v);
+	}
+
+	set activeCount(v: number | undefined) {
+		if (v === undefined) this.vars.delete(MSG_PARAM_ACTIVE_COUNT);
+		else this.vars.set(MSG_PARAM_ACTIVE_COUNT, BigInt(v));
+	}
+
 	// --- Bytes accessors ---
 
 	get largest(): MessageLocation | undefined {
@@ -472,18 +333,14 @@ export class Parameters {
 
 	/** LOCATION_FILTER: which Objects the subscription delivers. See `filter.ts`. */
 	get subscriptionFilter(): Filter.Filter | undefined {
-		if (this.#filterBytes && this.#filter === undefined) {
-			this.#filter = Filter.decode(this.#filterBytes.value, this.#filterBytes.version);
-		}
 		return this.#filter;
 	}
 
 	set subscriptionFilter(v: Filter.Filter) {
 		this.#filter = v;
-		this.#filterBytes = undefined;
 	}
 
-	/** FILL_PARAMETERS: the draft-20 backfill request, as its raw parameter value. */
+	/** FILL_PARAMETERS: the backfill request, as its count and Parameters. */
 	get fillParameters(): Uint8Array | undefined {
 		return this.bytes.get(MSG_PARAM_FILL_PARAMETERS);
 	}
@@ -494,10 +351,7 @@ export class Parameters {
 
 	/** INCLUDE_PROPERTIES: whether the peer wants Track Properties on the response. */
 	get includeProperties(): boolean | undefined {
-		// Draft-16 and earlier frame every parameter as a Key-Value-Pair, so an odd id lands
-		// in `bytes`. It still has to read as present, so the draft-20 gate can refuse it.
-		const legacy = this.bytes.get(MSG_PARAM_INCLUDE_PROPERTIES);
-		const v = legacy ? (legacy.length === 1 ? BigInt(legacy[0]) : 2n) : this.vars.get(MSG_PARAM_INCLUDE_PROPERTIES);
+		const v = this.vars.get(MSG_PARAM_INCLUDE_PROPERTIES);
 		if (v === undefined) return undefined;
 		// The draft allows exactly 0 or 1; anything else is a protocol violation.
 		if (v > 1n) throw new Error(`invalid INCLUDE_PROPERTIES value: ${v}`);
@@ -526,188 +380,100 @@ export class Parameters {
 		this.vars.set(MSG_PARAM_ROUTE_COST, v);
 	}
 
+	/** Encode the block. */
 	async encode(w: Writer, version: IetfVersion) {
-		const filter = this.subscriptionFilter;
-		await w.u53(this.vars.size + this.bytes.size + this.#locations.size + (filter ? 1 : 0));
+		const filter = this.#filter;
+		const forward = this.#forward;
+		await w.u53(
+			this.vars.size +
+				this.bytes.size +
+				this.#locations.size +
+				(filter ? 1 : 0) +
+				(forward !== undefined ? 1 : 0),
+		);
 
-		if (version === Version.DRAFT_14 || version === Version.DRAFT_15) {
-			for (const [id, value] of this.vars) {
-				await w.u62(id);
-				await w.u62(value);
-			}
+		// Merge all parameter storage and sort by key, for delta encoding.
+		const keys = [...this.vars.keys(), ...this.bytes.keys(), ...this.#locations.keys()];
+		if (filter) keys.push(MSG_PARAM_SUBSCRIPTION_FILTER);
+		if (forward !== undefined) keys.push(forwardId(version));
+		keys.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 
-			for (const [id, value] of this.bytes) {
-				await w.u62(id);
-				await w.u53(value.length);
-				await w.write(value);
-			}
+		let prevId = 0n;
+		for (let i = 0; i < keys.length; i++) {
+			const key = keys[i];
+			const delta = i === 0 ? key : key - prevId;
+			prevId = key;
+			await w.u62(delta);
 
-			for (const [id, value] of this.#locations) {
-				const encoded = encodeLocation(value);
-				await w.u62(id);
-				await w.u53(encoded.length);
-				await w.write(encoded);
-			}
-
-			if (filter) {
-				const encoded = Filter.encode(filter, version);
-				await w.u62(MSG_PARAM_SUBSCRIPTION_FILTER);
-				await w.u53(encoded.length);
-				await w.write(encoded);
-			}
-		} else {
-			// d16+: Delta encoding, merge all parameter storage, sort by key
-			const all: { key: bigint; storage: "var" | "bytes" | "location" | "filter" }[] = [];
-			for (const id of this.vars.keys()) all.push({ key: id, storage: "var" });
-			for (const id of this.bytes.keys()) all.push({ key: id, storage: "bytes" });
-			for (const id of this.#locations.keys()) all.push({ key: id, storage: "location" });
-			if (filter) all.push({ key: MSG_PARAM_SUBSCRIPTION_FILTER, storage: "filter" });
-			all.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
-
-			let prevId = 0n;
-			for (let i = 0; i < all.length; i++) {
-				const { key, storage } = all[i];
-				const delta = i === 0 ? key : key - prevId;
-				prevId = key;
-				await w.u62(delta);
-
-				if (version === Version.DRAFT_16) {
-					if (storage === "var") {
-						// biome-ignore lint/style/noNonNullAssertion: key is guaranteed to exist in vars map
-						await w.u62(this.vars.get(key)!);
-					} else {
-						const value =
-							storage === "bytes"
-								? // biome-ignore lint/style/noNonNullAssertion: key is guaranteed to exist in bytes map
-									this.bytes.get(key)!
-								: storage === "filter" && filter
-									? Filter.encode(filter, version)
-									: // biome-ignore lint/style/noNonNullAssertion: key is guaranteed to exist in locations map
-										encodeLocation(this.#locations.get(key)!);
-						await w.u53(value.length);
-						await w.write(value);
-					}
-					continue;
+			switch (getMessageParamKind(key)) {
+				case "varint": {
+					const value = this.vars.get(key);
+					if (value === undefined) throw new Error(`invalid varint message parameter: ${key.toString()}`);
+					await w.u62(value);
+					break;
 				}
-
-				switch (getMessageParamKind(key)) {
-					case "varint": {
-						const value = this.vars.get(key);
-						if (value === undefined) throw new Error(`invalid varint message parameter: ${key.toString()}`);
-						await w.u62(value);
-						break;
+				case "uint8": {
+					const value = this.vars.get(key);
+					if (value === undefined || value < 0n || value > 0xffn) {
+						throw new Error(`invalid uint8 message parameter: ${key.toString()}`);
 					}
-					case "uint8": {
-						const value = this.vars.get(key);
-						if (value === undefined || value < 0n || value > 0xffn) {
-							throw new Error(`invalid uint8 message parameter: ${key.toString()}`);
-						}
-						await w.u8(Number(value));
-						break;
-					}
-					case "bool": {
-						const value = this.vars.get(key);
-						if (value !== 0n && value !== 1n) {
-							throw new Error(`invalid bool message parameter: ${key.toString()}`);
-						}
-						await w.bool(value === 1n);
-						break;
-					}
-					case "location": {
-						const location = this.#locations.get(key);
-						if (location === undefined)
-							throw new Error(`invalid Location message parameter: ${key.toString()}`);
-						// Draft-17 section 9.3, and section 10.2 from draft-18 on, drops the
-						// Length from a Message Parameter and defines a Location value as
-						// "Two consecutive varints (Group, Object)", so they go out bare.
-						await w.u62(location.groupId);
-						await w.u62(location.objectId);
-						break;
-					}
-					case "filter": {
-						if (!filter) throw new Error(`invalid LOCATION_FILTER message parameter: ${key.toString()}`);
-						await w.write(Filter.encodeParam(filter, version));
-						break;
-					}
-					case "bytes": {
-						const value = this.bytes.get(key);
-						if (value === undefined) throw new Error(`invalid bytes message parameter: ${key.toString()}`);
-						await w.u53(value.length);
-						await w.write(value);
-						break;
-					}
+					await w.u8(Number(value));
+					break;
+				}
+				case "forward":
+					await w.bool(key === MSG_PARAM_PAUSED ? !forward : !!forward);
+					break;
+				case "location": {
+					const location = this.#locations.get(key);
+					if (location === undefined)
+						throw new Error(`invalid Location message parameter: ${key.toString()}`);
+					// Section 10.2 has no Length on a Message Parameter and defines a Location
+					// value as "Two consecutive varints (Group, Object)", so they go out bare.
+					await w.u62(location.groupId);
+					await w.u62(location.objectId);
+					break;
+				}
+				case "filter": {
+					if (!filter) throw new Error(`invalid LOCATION_FILTER message parameter: ${key.toString()}`);
+					await w.write(Filter.encodeParam(filter, version));
+					break;
+				}
+				case "bytes": {
+					const value = this.bytes.get(key);
+					if (value === undefined) throw new Error(`invalid bytes message parameter: ${key.toString()}`);
+					// A counted FILL_PARAMETERS ends where its own count says, so it has no Length.
+					if (key !== MSG_PARAM_FILL_PARAMETERS || !Filter.isCountedFill(version)) await w.u53(value.length);
+					await w.write(value);
+					break;
 				}
 			}
 		}
 	}
 
-	static async decode(r: Reader, version: IetfVersion): Promise<Parameters> {
+	/**
+	 * Decode a parameter block.
+	 *
+	 * `message`, when set, is the allow-list for that control message: any other id closes
+	 * the session. Omitting `message` stores every id.
+	 *
+	 * Only a request may carry an AUTHORIZATION TOKEN, and every one decodes.
+	 *
+	 * @throws {MalformedAuthToken} once the block decoded, for tokens that repeat.
+	 */
+	static async decode(r: Reader, version: IetfVersion, message?: ControlMessage): Promise<Parameters> {
 		const count = await r.u53();
 		const params = new Parameters();
 
 		let prevType = 0n;
 
 		for (let i = 0; i < count; i++) {
-			let id: bigint;
-			if (version === Version.DRAFT_14 || version === Version.DRAFT_15) {
-				id = await r.u62();
-			} else {
-				// d16+: delta encoding
-				const delta = await r.u62();
-				id = i === 0 ? delta : prevType + delta;
-				prevType = id;
-			}
+			const delta = await r.u62();
+			const id = i === 0 ? delta : prevType + delta;
+			prevType = id;
 
-			// Drafts 14 and 15 have a receiver ignore unrecognized parameters, repeats included.
-			// Consume their KVP framing without interpreting a value or exposing it to message
-			// validation.
-			const unrecognized =
-				version === Version.DRAFT_14
-					? !MSG_PARAM_DRAFT14.includes(id)
-					: version === Version.DRAFT_15 &&
-						(MSG_PARAM_AFTER_DRAFT15.includes(id) || messageParamKind(id) === undefined);
-			if (unrecognized) {
-				if (id % 2n === 0n) await r.u62();
-				else await r.read(await r.u53());
-				continue;
-			}
-
-			if (version === Version.DRAFT_14 || version === Version.DRAFT_15 || version === Version.DRAFT_16) {
-				if (id % 2n === 0n) {
-					if (params.vars.has(id)) {
-						throw new Error(`duplicate message parameter id: ${id.toString()}`);
-					}
-					const varint = await r.u62();
-					params.vars.set(id, varint);
-				} else {
-					const size = await r.u53();
-					const bytes = await r.read(size);
-					if (MSG_PARAM_REPEATABLE.includes(id)) {
-						params.#repeat(id, bytes);
-					} else if (id === MSG_PARAM_LARGEST_OBJECT) {
-						if (params.#locations.has(id)) {
-							throw new Error(`duplicate message parameter id: ${id.toString()}`);
-						}
-						params.#locations.set(id, decodeLocation(bytes));
-					} else if (id === MSG_PARAM_SUBSCRIPTION_FILTER) {
-						if (params.#filterBytes !== undefined || params.#filter !== undefined) {
-							throw new Error(`duplicate message parameter id: ${id.toString()}`);
-						}
-						// Legacy messages can carry a known parameter on the wrong message.
-						// Validate its semantics only when that message consumes the filter.
-						if (version === Version.DRAFT_15) {
-							params.#filterBytes = { value: bytes, version };
-						} else {
-							params.#filter = Filter.decode(bytes, version);
-						}
-					} else {
-						if (params.bytes.has(id)) {
-							throw new Error(`duplicate message parameter id: ${id.toString()}`);
-						}
-						params.bytes.set(id, bytes);
-					}
-				}
-				continue;
+			// A parameter value has no length, so an unlisted id cannot be skipped.
+			if (message !== undefined && !allows(message, version, id)) {
+				throw new ProtocolViolation(`message parameter ${id} is not defined for ${message}`);
 			}
 
 			if (MSG_PARAM_REPEATABLE.includes(id)) {
@@ -717,7 +483,14 @@ export class Parameters {
 			}
 
 			const filter = id === MSG_PARAM_SUBSCRIPTION_FILTER && params.#filter !== undefined;
-			if (params.vars.has(id) || params.bytes.has(id) || params.#locations.has(id) || filter) {
+			if (
+				params.vars.has(id) ||
+				params.bytes.has(id) ||
+				params.#locations.has(id) ||
+				filter ||
+				((id === MSG_PARAM_FORWARD || id === MSG_PARAM_PAUSED) && params.#forward !== undefined) ||
+				(id === 0x34n && params.namespacePrefix !== undefined)
+			) {
 				throw new Error(`duplicate message parameter id: ${id.toString()}`);
 			}
 
@@ -725,30 +498,49 @@ export class Parameters {
 				case "varint":
 					params.vars.set(id, await r.u62());
 					break;
-				case "uint8":
-					params.vars.set(id, BigInt(await r.u8()));
+				case "uint8": {
+					const value = await r.u8();
+					if (id === MSG_PARAM_GROUP_ORDER && value !== 1 && value !== 2) {
+						throw new ProtocolViolation(`invalid group order: ${value}`);
+					}
+					params.vars.set(id, BigInt(value));
 					break;
-				case "bool":
-					params.vars.set(id, (await r.bool()) ? 1n : 0n);
+				}
+				case "forward": {
+					const value = await r.u8();
+					if (value !== 0 && value !== 1) {
+						throw new ProtocolViolation(`invalid message parameter value: ${id}`);
+					}
+					params.#forward = id === MSG_PARAM_PAUSED ? value === 0 : value === 1;
 					break;
+				}
 				case "location": {
-					// Two bare varints from draft-17 on; see the matching comment in encode.
+					// Two bare varints; see the matching comment in encode.
 					const groupId = await r.u62();
 					const objectId = await r.u62();
 					params.#locations.set(id, { groupId, objectId });
 					break;
 				}
+				case "namespace":
+					params.namespacePrefix = await Namespace.decode(r);
+					break;
 				case "filter":
 					params.#filter = await Filter.decodeParam(r, version);
 					break;
 				case "bytes": {
-					const size = await r.u53();
-					params.bytes.set(id, await r.read(size));
+					// Every message body is buffered whole, so a counted fill is measured in place.
+					const size =
+						id === MSG_PARAM_FILL_PARAMETERS && Filter.isCountedFill(version)
+							? await r.peek((c) => Filter.fillSize(c.read(c.remaining), version))
+							: await r.u53();
+					const value = await r.read(size);
+					params.bytes.set(id, value);
 					break;
 				}
 			}
 		}
 
+		unique(params.#tokens);
 		return params;
 	}
 }

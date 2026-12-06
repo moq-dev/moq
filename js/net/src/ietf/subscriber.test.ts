@@ -1,50 +1,48 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, jest, onTestFinished, spyOn, test } from "bun:test";
+import { Duration, yieldNow } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
+import { Once } from "@moq/signals";
 import type * as announce from "../announced.ts";
-import { ProtocolViolation, StreamCode, Stream as StreamError } from "../error.ts";
-import { type Hop, HopSchema, UNKNOWN_HOP } from "../hop.ts";
-import { createMockTransportPair } from "../mock.ts";
+import { ProtocolViolation, StreamCode, Stream as StreamError, TimestampMismatch } from "../error.ts";
+import { type Hop, toHop, UNKNOWN_HOP } from "../hop.ts";
+import { hooks } from "../internal.ts";
+import { createMockTransportPair, frameText, manual, settlesWithin } from "../mock.ts";
 import * as Path from "../path.ts";
 import { Reader, Stream } from "../stream.ts";
-import type * as track from "../track.ts";
-import { ControlStreamAdapter, NativeSession } from "./adapter.ts";
+import { everyRange, withMax } from "../subscription.test-util.ts";
+import { Tail } from "../tail.ts";
+import { Timescale, Timestamp } from "../time.ts";
+import * as track from "../track.ts";
+import * as demandUtil from "../util/demand.ts";
+import { RetiredTrackAlias } from "./aliases.ts";
 import type * as Cluster from "./cluster.ts";
 import { Connection } from "./connection.ts";
+import { Fetch } from "./fetch.ts";
 import { type GroupFlags, Group as GroupMessage } from "./object.ts";
+import { Parameters } from "./parameters.ts";
+import type { Properties } from "./properties.ts";
 import { PublishNamespace, PublishNamespaceUpdate } from "./publish_namespace.ts";
 import { RequestError, RequestOk } from "./request.ts";
-import { Subscribe, SubscribeOk, Unsubscribe } from "./subscribe.ts";
+import { NativeSession } from "./session.ts";
+import { Subscribe, SubscribeOk, SubscribeUpdate } from "./subscribe.ts";
 import { SubscribeNamespace, SubscribeNamespaceEntry, SubscribeNamespaceEntryDone } from "./subscribe_namespace.ts";
 import { Subscriber } from "./subscriber.ts";
+import { TrackStatusOk, TrackStatusRequest } from "./track.ts";
 import { ALPN, type IetfVersion, Version } from "./version.ts";
 
-const VERSION = Version.DRAFT_19;
+const VERSION = Version.DRAFT_18;
+/** Every draft, for behavior that must not depend on the draft. */
+const VERSIONS = [Version.DRAFT_18, Version.DRAFT_20, Version.DRAFT_22, Version.DRAFT_23] as const;
 
-/** How long to wait for a stream before calling it absent. */
-const STREAM_WAIT = 500;
-
-/**
- * Accept the next stream the subscriber opens, or give up rather than hang forever.
- *
- * Reads the queue directly instead of racing {@link Stream.accept}, whose pending read
- * would keep the reader locked after the race resolves and could swallow a later stream.
- */
-async function nextStream(transport: WebTransport): Promise<Stream | undefined> {
+/** Accept the next stream the subscriber opens. */
+async function nextStream(transport: WebTransport, version: IetfVersion = VERSION): Promise<Stream> {
 	const reader =
 		transport.incomingBidirectionalStreams.getReader() as ReadableStreamDefaultReader<WebTransportBidirectionalStream>;
-
-	let timer: ReturnType<typeof setTimeout> | undefined;
 	try {
-		const next = await Promise.race([
-			reader.read(),
-			new Promise<undefined>((resolve) => {
-				timer = setTimeout(() => resolve(undefined), STREAM_WAIT);
-			}),
-		]);
-
-		if (!next || next.done) return undefined;
-		return new Stream({ readable: next.value.readable, writable: next.value.writable, version: VERSION });
+		const next = await reader.read();
+		if (next.done) throw new Error("the session ended before the subscriber opened a stream");
+		return new Stream({ readable: next.value.readable, writable: next.value.writable, version });
 	} finally {
-		clearTimeout(timer);
 		reader.releaseLock();
 	}
 }
@@ -55,11 +53,11 @@ async function nextStream(transport: WebTransport): Promise<Stream | undefined> 
  * the one that would otherwise never be discovered.
  */
 test("every peer is asked", async () => {
-	const pair = createMockTransportPair(ALPN.DRAFT_19);
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
 	const session = new NativeSession(pair.server, VERSION, true);
 
 	const subscriber = new Subscriber({ session });
-	subscriber.announced();
+	subscriber.routes();
 
 	expect(await nextStream(pair.client)).toBeDefined();
 });
@@ -69,17 +67,18 @@ test("every peer is asked", async () => {
  * to a PUBLISH_NAMESPACE that arrives on its own stream instead.
  */
 test("an unsolicited announcement lands", async () => {
-	const pair = createMockTransportPair(ALPN.DRAFT_19);
-	const session = new NativeSession(pair.server, VERSION, true);
+	const version = Version.DRAFT_22;
+	const pair = createMockTransportPair(ALPN.DRAFT_22);
+	const session = new NativeSession(pair.server, version, true);
 	const subscriber = new Subscriber({ session });
 
-	const announced = subscriber.announced();
+	const announced = subscriber.routes();
 
 	// The question we asked, which this peer never answers.
 	expect(await nextStream(pair.client)).toBeDefined();
 
 	// What the connection dispatch does when a PUBLISH_NAMESPACE arrives instead.
-	const stream = await Stream.open(pair.server, { version: VERSION });
+	const stream = await Stream.open(pair.server, { version: version });
 	const handler = subscriber.runPublishNamespace(
 		new PublishNamespace({ requestId: 0n, trackNamespace: Path.from("surprise") }),
 		stream,
@@ -87,115 +86,74 @@ test("an unsolicited announcement lands", async () => {
 
 	const next = await announced.next();
 	expect(next?.prefix).toBe(Path.from("surprise"));
-	expect(next?.kind).toBe("announced");
+	expect(next?.kind).toBe("start");
 
 	// The handler holds the request open until the peer drops it, and withdraws the
 	// namespace on the way out.
 	const peer = await nextStream(pair.client);
-	if (!peer) throw new Error("no PUBLISH_NAMESPACE stream to close");
+	peer.writer.close();
+	await peer.writer.closed;
+	// A second advertisement is a processing barrier: the FIN must not retract the first.
+	const second = await Stream.open(pair.server, { version: version });
+	const other = subscriber.runPublishNamespace(
+		new PublishNamespace({ requestId: 2n, trackNamespace: Path.from("sentinel") }),
+		second,
+	);
+	expect(await announced.next()).toMatchObject({ prefix: Path.from("sentinel"), kind: "start" });
 	peer.close();
 	await handler;
 	expect(await announced.next()).toMatchObject({
 		prefix: Path.from("surprise"),
-		kind: "retracted",
+		kind: "end",
 	});
+	const secondPeer = await nextStream(pair.client);
+	secondPeer.close();
+	await other;
 });
 
 /**
- * Drafts 17+ withdraw a PUBLISH_NAMESPACE by resetting it, so the reset is a routine end:
- * the handler retracts and returns rather than failing the bidi stream.
+ * A session without the Cluster extension names no publisher, so its advertisement carries
+ * only the anonymous mark, and nothing goes in front of the 0.
  */
-test("a reset PUBLISH_NAMESPACE is withdrawn without an error", async () => {
-	const pair = createMockTransportPair(ALPN.DRAFT_19);
-	const session = new NativeSession(pair.server, VERSION, true);
-	const subscriber = new Subscriber({ session });
-
-	const announced = subscriber.announced();
+test("an advertisement with no path is anonymous", async () => {
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
+	const subscriber = new Subscriber({ session: new NativeSession(pair.server, VERSION, true) });
+	const announced = subscriber.routes();
 	expect(await nextStream(pair.client)).toBeDefined();
 
 	const stream = await Stream.open(pair.server, { version: VERSION });
-	const handler = subscriber.runPublishNamespace(
-		new PublishNamespace({ requestId: 0n, trackNamespace: Path.from("reset") }),
+	void subscriber.runPublishNamespace(
+		new PublishNamespace({ requestId: 0n, trackNamespace: Path.from("legacy") }),
 		stream,
 	);
-	expect(await announced.next()).toMatchObject({ prefix: Path.from("reset"), kind: "announced" });
-
-	const peer = await nextStream(pair.client);
-	if (!peer) throw new Error("no PUBLISH_NAMESPACE stream to reset");
-	peer.abort(new StreamError(StreamCode.Cancel, { message: "withdrawn" }));
-	await handler;
-	expect(await announced.next()).toMatchObject({ prefix: Path.from("reset"), kind: "retracted" });
-});
-
-/** Any other reset is the peer failing, and still fails the request. */
-test("a PUBLISH_NAMESPACE reset with an error fails the request", async () => {
-	const pair = createMockTransportPair(ALPN.DRAFT_19);
-	const session = new NativeSession(pair.server, VERSION, true);
-	const subscriber = new Subscriber({ session });
-
-	subscriber.announced();
-	expect(await nextStream(pair.client)).toBeDefined();
-
-	const stream = await Stream.open(pair.server, { version: VERSION });
-	const handler = subscriber.runPublishNamespace(
-		new PublishNamespace({ requestId: 0n, trackNamespace: Path.from("failed") }),
-		stream,
-	);
-
-	const peer = await nextStream(pair.client);
-	if (!peer) throw new Error("no PUBLISH_NAMESPACE stream to reset");
-	peer.abort(new StreamError(StreamCode.Internal, { message: "broken" }));
-	await expect(handler).rejects.toMatchObject({ code: StreamCode.Internal });
-});
-
-/**
- * A session without the Cluster extension names no publisher, so each connection stamps its
- * own random Hop ID in front of a 0: a publisher that reconnects reads as a new one, and the 0
- * keeps it ranked below identified routes.
- */
-test("an advertisement with no path is stamped per connection", async () => {
-	const stamp = async () => {
-		const pair = createMockTransportPair(ALPN.DRAFT_19);
-		const subscriber = new Subscriber({ session: new NativeSession(pair.server, VERSION, true) });
-		const announced = subscriber.announced();
-		expect(await nextStream(pair.client)).toBeDefined();
-
-		const stream = await Stream.open(pair.server, { version: VERSION });
-		void subscriber.runPublishNamespace(
-			new PublishNamespace({ requestId: 0n, trackNamespace: Path.from("legacy") }),
-			stream,
-		);
-		const hops = (await announced.next())?.route.hops ?? [];
-		expect(hops).toHaveLength(2);
-		expect(hops[0]).not.toBe(UNKNOWN_HOP);
-		expect(hops[1]).toBe(UNKNOWN_HOP);
-		return hops[0];
-	};
-
-	expect(await stamp()).not.toBe(await stamp());
+	expect((await announced.next())?.route.hops).toEqual([UNKNOWN_HOP]);
 });
 
 /**
  * Answer the SUBSCRIBE_NAMESPACE the subscriber just opened, then hand back its stream so
  * the test can feed inline NAMESPACE entries down it.
  */
-async function acceptSubscribeNamespace(transport: WebTransport): Promise<Stream> {
-	const stream = await nextStream(transport);
-	if (!stream) throw new Error("no SUBSCRIBE_NAMESPACE was sent");
+async function acceptSubscribeNamespace(transport: WebTransport, version: IetfVersion = VERSION): Promise<Stream> {
+	const stream = await nextStream(transport, version);
 
 	// Drain the request, then answer it.
 	await stream.reader.u53();
-	await SubscribeNamespace.decode(stream.reader, VERSION);
+	await SubscribeNamespace.decode(stream.reader, version);
 	await stream.writer.u53(RequestOk.id);
-	await new RequestOk({ requestId: undefined }).encode(stream.writer, VERSION);
+	await new RequestOk().encode(stream.writer, version);
 
 	return stream;
 }
 
 /** Advertise `path` inline on a SUBSCRIBE_NAMESPACE stream. */
-async function inlineNamespace(stream: Stream, path: Path.Valid, cluster?: Cluster.Advert): Promise<void> {
+async function inlineNamespace(
+	stream: Stream,
+	path: Path.Valid,
+	cluster?: Cluster.Advert,
+	version: IetfVersion = VERSION,
+): Promise<void> {
 	await stream.writer.u53(SubscribeNamespaceEntry.id);
-	await new SubscribeNamespaceEntry({ suffix: path, cluster }).encode(stream.writer, VERSION);
+	await new SubscribeNamespaceEntry({ suffix: path, params: cluster && { cluster } }).encode(stream.writer, version);
 }
 
 /**
@@ -203,11 +161,11 @@ async function inlineNamespace(stream: Stream, path: Path.Valid, cluster?: Clust
  * before it on the same stream have been read. Announcing an already-announced path is
  * silent by design, so it cannot be waited on directly.
  */
-async function syncInline(stream: Stream, announced: announce.Consumer, cluster?: Cluster.Advert): Promise<void> {
+async function syncInline(stream: Stream, announced: announce.Routes, cluster?: Cluster.Advert): Promise<void> {
 	await inlineNamespace(stream, Path.from("sentinel"), cluster);
 	expect(await announced.next()).toMatchObject({
 		prefix: Path.from("sentinel"),
-		kind: "announced",
+		kind: "start",
 	});
 }
 
@@ -220,11 +178,12 @@ async function syncInline(stream: Stream, announced: announce.Consumer, cluster?
  * watcher drops a broadcast that is still being published.
  */
 test("an announcement survives the first of its two sources ending", async () => {
-	const pair = createMockTransportPair(ALPN.DRAFT_19);
+	using clock = manual();
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
 	const session = new NativeSession(pair.server, VERSION, true);
 	const subscriber = new Subscriber({ session });
 
-	const announced = subscriber.announced();
+	const announced = subscriber.routes();
 	const subscription = await acceptSubscribeNamespace(pair.client);
 
 	// Unsolicited first, then the same path inline on the subscription.
@@ -233,7 +192,7 @@ test("an announcement survives the first of its two sources ending", async () =>
 		new PublishNamespace({ requestId: 0n, trackNamespace: Path.from("both") }),
 		request,
 	);
-	expect(await announced.next()).toMatchObject({ prefix: Path.from("both"), kind: "announced" });
+	expect(await announced.next()).toMatchObject({ prefix: Path.from("both"), kind: "start" });
 
 	await inlineNamespace(subscription, Path.from("both"));
 	await syncInline(subscription, announced);
@@ -241,15 +200,65 @@ test("an announcement survives the first of its two sources ending", async () =>
 	// The unsolicited request goes away. The subscription still advertises the path, so
 	// nothing has been withdrawn and there is nothing for the consumer to hear.
 	const peer = await nextStream(pair.client);
-	if (!peer) throw new Error("no PUBLISH_NAMESPACE stream to close");
 	peer.close();
 	await handler;
 
-	const next = await Promise.race([
-		announced.next(),
-		new Promise<"nothing">((resolve) => setTimeout(() => resolve("nothing"), 250)),
-	]);
-	expect(next).toBe("nothing");
+	expect(await settlesWithin(announced.next(), clock, Duration.millis(250))).toBe(false);
+});
+
+test("announced lists routes beneath the prefix unless covering asks for those above it too", async () => {
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
+	const subscriber = new Subscriber({ session: new NativeSession(pair.server, VERSION, true) });
+	const prefix = Path.from("room/lobby");
+	const listed = subscriber.routes(prefix);
+	const covering = subscriber.routes(prefix, { covering: true });
+
+	// `room` could serve `room/lobby/chat`, but it lies above the prefix; `other` lies nowhere near it.
+	for (const [requestId, path] of [
+		[0n, "room"],
+		[1n, "other"],
+		[2n, "room/lobby/chat"],
+	] as const) {
+		const request = await Stream.open(pair.server, { version: VERSION });
+		void subscriber.runPublishNamespace(
+			new PublishNamespace({ requestId, trackNamespace: Path.from(path) }),
+			request,
+		);
+	}
+	expect(await covering.next()).toMatchObject({ prefix: Path.from("room"), kind: "start" });
+	expect(await covering.next()).toMatchObject({ prefix: Path.from("room/lobby/chat"), kind: "start" });
+	expect(await listed.next()).toMatchObject({ prefix: Path.from("room/lobby/chat"), kind: "start" });
+
+	listed.close();
+	covering.close();
+});
+
+test("a starred announcement is never listed", async () => {
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
+	const subscriber = new Subscriber({ session: new NativeSession(pair.server, VERSION, true) });
+	const listed = subscriber.routes();
+
+	// No origin accepts a `*`, so a listing never reports one.
+	for (const [requestId, path] of [
+		[0n, "room/*"],
+		[1n, "room/ok"],
+	] as const) {
+		const request = await Stream.open(pair.server, { version: VERSION });
+		void subscriber.runPublishNamespace(
+			new PublishNamespace({ requestId, trackNamespace: Path.from(path) }),
+			request,
+		);
+	}
+	expect(await listed.next()).toMatchObject({ prefix: Path.from("room/ok"), kind: "start" });
+
+	listed.close();
+});
+
+test("a prefix no request can carry is refused before anything is asked", () => {
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
+	const subscriber = new Subscriber({ session: new NativeSession(pair.server, VERSION, true) });
+	expect(() => subscriber.routes(Path.from("room/*"))).toThrow(Path.InvalidPrefix);
+	expect(() => subscriber.routes(Path.from("a".repeat(Path.MAX_BYTES + 1)))).toThrow("bytes");
 });
 
 /**
@@ -257,11 +266,11 @@ test("an announcement survives the first of its two sources ending", async () =>
  * last source goes, the path really is gone and consumers have to hear it.
  */
 test("an announcement ends once its last source does", async () => {
-	const pair = createMockTransportPair(ALPN.DRAFT_19);
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
 	const session = new NativeSession(pair.server, VERSION, true);
 	const subscriber = new Subscriber({ session });
 
-	const announced = subscriber.announced();
+	const announced = subscriber.routes();
 	const subscription = await acceptSubscribeNamespace(pair.client);
 
 	const request = await Stream.open(pair.server, { version: VERSION });
@@ -269,13 +278,12 @@ test("an announcement ends once its last source does", async () => {
 		new PublishNamespace({ requestId: 0n, trackNamespace: Path.from("both") }),
 		request,
 	);
-	expect(await announced.next()).toMatchObject({ prefix: Path.from("both"), kind: "announced" });
+	expect(await announced.next()).toMatchObject({ prefix: Path.from("both"), kind: "start" });
 
 	await inlineNamespace(subscription, Path.from("both"));
 	await syncInline(subscription, announced);
 
 	const peer = await nextStream(pair.client);
-	if (!peer) throw new Error("no PUBLISH_NAMESPACE stream to close");
 	peer.close();
 	await handler;
 
@@ -283,7 +291,7 @@ test("an announcement ends once its last source does", async () => {
 	await subscription.writer.u53(SubscribeNamespaceEntryDone.id);
 	await new SubscribeNamespaceEntryDone({ suffix: Path.from("both") }).encode(subscription.writer, VERSION);
 
-	expect(await announced.next()).toMatchObject({ prefix: Path.from("both"), kind: "retracted" });
+	expect(await announced.next()).toMatchObject({ prefix: Path.from("both"), kind: "end" });
 });
 
 /**
@@ -293,61 +301,24 @@ test("an announcement ends once its last source does", async () => {
  * for the rest of the session, for every other consumer too.
  */
 test("a subscription that dies releases what it advertised", async () => {
-	const pair = createMockTransportPair(ALPN.DRAFT_19);
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
 	const session = new NativeSession(pair.server, VERSION, true);
 	const subscriber = new Subscriber({ session });
 
 	// Two feeds, so one outlives the stream that carries the advertisement.
-	const doomed = subscriber.announced();
+	const doomed = subscriber.routes();
 	const streamA = await acceptSubscribeNamespace(pair.client);
-	const survivor = subscriber.announced();
+	const survivor = subscriber.routes();
 	await acceptSubscribeNamespace(pair.client);
 
 	await inlineNamespace(streamA, Path.from("orphan"));
-	expect(await doomed.next()).toMatchObject({ prefix: Path.from("orphan"), kind: "announced" });
-	expect(await survivor.next()).toMatchObject({ prefix: Path.from("orphan"), kind: "announced" });
+	expect(await doomed.next()).toMatchObject({ prefix: Path.from("orphan"), kind: "start" });
+	expect(await survivor.next()).toMatchObject({ prefix: Path.from("orphan"), kind: "start" });
 
-	// The stream that advertised it goes away without a NAMESPACE_DONE.
+	// The stream that advertised it goes away without a NAMESPACE_DONE: lost, not withdrawn.
 	streamA.writer.close();
 
-	expect(await survivor.next()).toMatchObject({ prefix: Path.from("orphan"), kind: "retracted" });
-});
-
-/**
- * Draft-14/15 name their namespace-scoped messages instead of numbering them, so the
- * adapter can hold one request per namespace. A second would overwrite the first and the
- * withdrawals would go to the wrong stream, then to none at all, killing the session. The
- * case that makes a second reference legitimate needs an inline NAMESPACE, which those
- * drafts do not have.
- */
-test("a duplicate legacy publish_namespace is still refused", async () => {
-	const pair = createMockTransportPair(ALPN.DRAFT_19);
-	const session = new NativeSession(pair.server, Version.DRAFT_15, true);
-	const subscriber = new Subscriber({ session });
-
-	const announced = subscriber.announced();
-
-	const first = await Stream.open(pair.server, { version: Version.DRAFT_15 });
-	const handler = subscriber.runPublishNamespace(
-		new PublishNamespace({ requestId: 0n, trackNamespace: Path.from("twice") }),
-		first,
-	);
-	expect(await announced.next()).toMatchObject({ prefix: Path.from("twice"), kind: "announced" });
-
-	// The same namespace again, on its own request.
-	const second = await Stream.open(pair.server, { version: Version.DRAFT_15 });
-	await subscriber.runPublishNamespace(
-		new PublishNamespace({ requestId: 2n, trackNamespace: Path.from("twice") }),
-		second,
-	);
-
-	// Refused, so it took no reference: the first request ending still retracts the path.
-	const peer = await nextStream(pair.client);
-	if (!peer) throw new Error("no PUBLISH_NAMESPACE stream to close");
-	peer.close();
-	await handler;
-
-	expect(await announced.next()).toMatchObject({ prefix: Path.from("twice"), kind: "retracted" });
+	expect(await survivor.next()).toMatchObject({ prefix: Path.from("orphan"), kind: "offline" });
 });
 
 /**
@@ -357,11 +328,12 @@ test("a duplicate legacy publish_namespace is still refused", async () => {
  * for the session with nobody left to release it.
  */
 test("an entry buffered past a consumer close does not pin the path", async () => {
-	const pair = createMockTransportPair(ALPN.DRAFT_19);
+	using clock = manual();
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
 	const session = new NativeSession(pair.server, VERSION, true);
 	const subscriber = new Subscriber({ session });
 
-	const announced = subscriber.announced();
+	const announced = subscriber.routes();
 	const subscription = await acceptSubscribeNamespace(pair.client);
 
 	// Both entries land in one chunk, so the second is buffered while the first is being
@@ -370,57 +342,20 @@ test("an entry buffered past a consumer close does not pin the path", async () =
 	await inlineNamespace(subscription, Path.from("buffered"));
 
 	announced.close();
+	// The peer ends its half on the cancel, so the request leaves the wire.
+	subscription.writer.close();
 
 	// Whatever the loop managed to attach, the stream gave back on its way out.
-	await new Promise((resolve) => setTimeout(resolve, 50));
+	await clock.advance(Duration.ZERO);
 
-	const fresh = subscriber.announced();
-	const seeded = await Promise.race([
-		fresh.next(),
-		new Promise<"nothing">((resolve) => setTimeout(() => resolve("nothing"), 250)),
-	]);
-	expect(seeded).toBe("nothing");
-});
-
-/**
- * The reservation has to be synchronous. The count is only taken once the OK is written,
- * so two legacy requests dispatched together would both get past a check that looked only
- * at what is announced, and both would take a reference for one namespace.
- */
-test("concurrent legacy publish_namespace requests take one reference", async () => {
-	const pair = createMockTransportPair(ALPN.DRAFT_19);
-	const session = new NativeSession(pair.server, Version.DRAFT_15, true);
-	const subscriber = new Subscriber({ session });
-
-	const announced = subscriber.announced();
-
-	// Dispatched together, as the connection would on two incoming streams.
-	const first = await Stream.open(pair.server, { version: Version.DRAFT_15 });
-	const second = await Stream.open(pair.server, { version: Version.DRAFT_15 });
-	const one = subscriber.runPublishNamespace(
-		new PublishNamespace({ requestId: 0n, trackNamespace: Path.from("raced") }),
-		first,
-	);
-	const two = subscriber.runPublishNamespace(
-		new PublishNamespace({ requestId: 2n, trackNamespace: Path.from("raced") }),
-		second,
-	);
-
-	expect(await announced.next()).toMatchObject({ prefix: Path.from("raced"), kind: "announced" });
-	await two;
-
-	// Only one reference was taken, so the surviving request ending retracts the path.
-	const peer = await nextStream(pair.client);
-	if (!peer) throw new Error("no PUBLISH_NAMESPACE stream to close");
-	peer.close();
-	await one;
-
-	expect(await announced.next()).toMatchObject({ prefix: Path.from("raced"), kind: "retracted" });
+	const fresh = subscriber.routes();
+	await acceptSubscribeNamespace(pair.client);
+	expect(await settlesWithin(fresh.next(), clock, Duration.millis(250))).toBe(false);
 });
 
 /** The Hop IDs a cluster-negotiated session declared, ours first. */
-const SELF: Hop = HopSchema.parse(7n);
-const PEER: Hop = HopSchema.parse(9n);
+const SELF: Hop = toHop(7n);
+const PEER: Hop = toHop(9n);
 
 /**
  * A peer that knows our Hop ID never advertises a path that already ran through us, so
@@ -428,11 +363,11 @@ const PEER: Hop = HopSchema.parse(9n);
  * route us back to ourselves, so the advertisement is dropped rather than announced.
  */
 test("an inline NAMESPACE that looped back through us is dropped", async () => {
-	const pair = createMockTransportPair(ALPN.DRAFT_19);
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
 	const session = new NativeSession(pair.server, VERSION, true);
 	const subscriber = new Subscriber({ session, cluster: { self: SELF, peer: PEER } });
 
-	const announced = subscriber.announced();
+	const announced = subscriber.routes();
 	const subscription = await acceptSubscribeNamespace(pair.client);
 
 	// Ours coming back, then someone else's. Only the second is news.
@@ -446,55 +381,55 @@ test("an inline NAMESPACE that looped back through us is dropped", async () => {
  * gone even though the message says active.
  */
 test("an inline NAMESPACE that starts looping back is retracted", async () => {
-	const pair = createMockTransportPair(ALPN.DRAFT_19);
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
 	const session = new NativeSession(pair.server, VERSION, true);
 	const subscriber = new Subscriber({ session, cluster: { self: SELF, peer: PEER } });
 
-	const announced = subscriber.announced();
+	const announced = subscriber.routes();
 	const subscription = await acceptSubscribeNamespace(pair.client);
 
 	await inlineNamespace(subscription, Path.from("theirs"), { hops: [PEER], cost: 0n });
-	expect(await announced.next()).toMatchObject({ prefix: Path.from("theirs"), kind: "announced" });
+	expect(await announced.next()).toMatchObject({ prefix: Path.from("theirs"), kind: "start" });
 
 	await inlineNamespace(subscription, Path.from("theirs"), { hops: [SELF, PEER], cost: 0n });
-	expect(await announced.next()).toMatchObject({ prefix: Path.from("theirs"), kind: "retracted" });
+	expect(await announced.next()).toMatchObject({ prefix: Path.from("theirs"), kind: "offline" });
 });
 
 /**
  * NAMESPACE has no REQUEST_UPDATE, so a peer reprices one by re-sending it. The repeat is
  * neither a duplicate nor a retraction: the stored route changes and consumers hear
- * `updated`.
+ * `update`.
  */
 test("a repeated NAMESPACE reprices in place", async () => {
-	const pair = createMockTransportPair(ALPN.DRAFT_19);
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
 	const session = new NativeSession(pair.server, VERSION, true);
 	const subscriber = new Subscriber({ session, cluster: { self: SELF, peer: PEER } });
 
-	const announced = subscriber.announced();
+	const announced = subscriber.routes();
 	const subscription = await acceptSubscribeNamespace(pair.client);
 
 	await inlineNamespace(subscription, Path.from("theirs"), { hops: [PEER], cost: 4n });
 	expect(await announced.next()).toMatchObject({
 		prefix: Path.from("theirs"),
-		kind: "announced",
-		route: { hops: [PEER], cost: { warm: 4n, cold: 4n } },
+		kind: "start",
+		route: { hops: [PEER], cost: 4n },
 	});
 
 	await inlineNamespace(subscription, Path.from("theirs"), { hops: [PEER], cost: 0n });
 	expect(await announced.next()).toMatchObject({
 		prefix: Path.from("theirs"),
-		kind: "updated",
-		route: { hops: [PEER], cost: { warm: 0n, cold: 0n } },
+		kind: "update",
+		route: { hops: [PEER], cost: 0n },
 	});
 });
 
 /** The same rule on the other kind of advertisement, which is a request we can refuse. */
 test("a PUBLISH_NAMESPACE that looped back through us is refused", async () => {
-	const pair = createMockTransportPair(ALPN.DRAFT_19);
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
 	const session = new NativeSession(pair.server, VERSION, true);
 	const subscriber = new Subscriber({ session, cluster: { self: SELF, peer: PEER } });
 
-	const announced = subscriber.announced();
+	const announced = subscriber.routes();
 	const subscription = await acceptSubscribeNamespace(pair.client);
 
 	const request = await Stream.open(pair.server, { version: VERSION });
@@ -502,16 +437,15 @@ test("a PUBLISH_NAMESPACE that looped back through us is refused", async () => {
 		new PublishNamespace({
 			requestId: 0n,
 			trackNamespace: Path.from("mine"),
-			cluster: { hops: [SELF, PEER], cost: 0n },
+			params: { cluster: { hops: [SELF, PEER], cost: 0n } },
 		}),
 		request,
 	);
 
 	const peer = await nextStream(pair.client);
-	if (!peer) throw new Error("no PUBLISH_NAMESPACE stream");
 	expect(await peer.reader.u53()).toBe(RequestError.id);
 	const err = await RequestError.decode(peer.reader, VERSION);
-	// UNINTERESTED, draft-19 section 15.11.2: stop offering us this namespace.
+	// UNINTERESTED, draft-22 section 16.11.2: stop offering us this namespace.
 	expect(err.errorCode).toBe(0x20);
 
 	// Refused, so nothing was announced: the sentinel is the first thing a consumer hears.
@@ -524,31 +458,27 @@ test("a PUBLISH_NAMESPACE that looped back through us is refused", async () => {
  * repeat it on the next SUBSCRIBE_NAMESPACE.
  */
 test("a NAMESPACE missing its hop path closes the session", async () => {
-	const pair = createMockTransportPair(ALPN.DRAFT_19);
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
 	const session = new NativeSession(pair.server, VERSION, true);
 	const subscriber = new Subscriber({ session, cluster: { self: SELF, peer: PEER } });
 
-	subscriber.announced();
+	subscriber.routes();
 	const subscription = await acceptSubscribeNamespace(pair.client);
 
 	// The base form, which a negotiated session must never send.
 	await subscription.writer.u53(SubscribeNamespaceEntry.id);
 	await new SubscribeNamespaceEntry({ suffix: Path.from("nohops") }).encode(subscription.writer, VERSION);
 
-	await Promise.race([
-		pair.server.closed,
-		new Promise((_resolve, reject) => setTimeout(() => reject(new Error("session stayed up")), STREAM_WAIT)),
-	]);
+	await pair.server.closed;
 });
 
 test("a malformed PUBLISH_NAMESPACE update closes the session", async () => {
-	const pair = createMockTransportPair(ALPN.DRAFT_19);
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
 	const control = await Stream.open(pair.server, { version: VERSION });
 	const connection = new Connection({
 		url: new URL("https://example.com"),
 		quic: pair.server,
 		control,
-		maxRequestId: 100n,
 		version: VERSION,
 		client: false,
 		cluster: { self: SELF, peer: PEER },
@@ -561,7 +491,7 @@ test("a malformed PUBLISH_NAMESPACE update closes the session", async () => {
 		await new PublishNamespace({
 			requestId: 0n,
 			trackNamespace: Path.from("theirs"),
-			cluster: { hops: [PEER], cost: 0n },
+			params: { cluster: { hops: [PEER], cost: 0n } },
 		}).encode(request.writer, VERSION);
 
 		expect(await request.reader.u53()).toBe(RequestOk.id);
@@ -572,13 +502,10 @@ test("a malformed PUBLISH_NAMESPACE update closes the session", async () => {
 		await request.writer.u16(1);
 		await request.writer.u8(3);
 
-		await Promise.race([
-			pair.server.closed,
-			new Promise((_resolve, reject) => setTimeout(() => reject(new Error("session stayed up")), STREAM_WAIT)),
-		]);
+		await pair.server.closed;
 	} finally {
 		logged.mockRestore();
-		connection.close();
+		connection.abort();
 	}
 });
 
@@ -589,28 +516,27 @@ test("a malformed PUBLISH_NAMESPACE update closes the session", async () => {
  * path on the same stream brings it back.
  */
 test("a PUBLISH_NAMESPACE update that starts looping back is detached", async () => {
-	const pair = createMockTransportPair(ALPN.DRAFT_19);
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
 	const session = new NativeSession(pair.server, VERSION, true);
 	const subscriber = new Subscriber({ session, cluster: { self: SELF, peer: PEER } });
 
-	const announced = subscriber.announced();
+	const announced = subscriber.routes();
 	await acceptSubscribeNamespace(pair.client);
 
 	// Published by 11, relayed by the peer. Every update keeps that publisher.
-	const publisher = HopSchema.parse(11n);
+	const publisher = toHop(11n);
 	const request = await Stream.open(pair.server, { version: VERSION });
 	const handler = subscriber.runPublishNamespace(
 		new PublishNamespace({
 			requestId: 0n,
 			trackNamespace: Path.from("theirs"),
-			cluster: { hops: [publisher, PEER], cost: 0n },
+			params: { cluster: { hops: [publisher, PEER], cost: 0n } },
 		}),
 		request,
 	);
-	expect(await announced.next()).toMatchObject({ prefix: Path.from("theirs"), kind: "announced" });
+	expect(await announced.next()).toMatchObject({ prefix: Path.from("theirs"), kind: "start" });
 
 	const peer = await nextStream(pair.client);
-	if (!peer) throw new Error("no PUBLISH_NAMESPACE stream");
 	expect(await peer.reader.u53()).toBe(RequestOk.id);
 	await RequestOk.decode(peer.reader, VERSION);
 
@@ -621,7 +547,7 @@ test("a PUBLISH_NAMESPACE update that starts looping back is detached", async ()
 		VERSION,
 	);
 
-	expect(await announced.next()).toMatchObject({ prefix: Path.from("theirs"), kind: "retracted" });
+	expect(await announced.next()).toMatchObject({ prefix: Path.from("theirs"), kind: "offline" });
 	expect(await peer.reader.u53()).toBe(RequestOk.id);
 	await RequestOk.decode(peer.reader, VERSION);
 
@@ -631,7 +557,7 @@ test("a PUBLISH_NAMESPACE update that starts looping back is detached", async ()
 		peer.writer,
 		VERSION,
 	);
-	expect(await announced.next()).toMatchObject({ prefix: Path.from("theirs"), kind: "announced" });
+	expect(await announced.next()).toMatchObject({ prefix: Path.from("theirs"), kind: "start" });
 	expect(await peer.reader.u53()).toBe(RequestOk.id);
 	await RequestOk.decode(peer.reader, VERSION);
 
@@ -641,15 +567,15 @@ test("a PUBLISH_NAMESPACE update that starts looping back is detached", async ()
 
 /**
  * REQUEST_UPDATE keeps an omitted parameter, so an explicit ROUTE_COST of 0 lands on the
- * path already held without disturbing the announcement. Consumers hear `updated` with the
+ * path already held without disturbing the announcement. Consumers hear `update` with the
  * new cost; the stream ending is what retracts it.
  */
 test("a PUBLISH_NAMESPACE repricing is acknowledged in place", async () => {
-	const pair = createMockTransportPair(ALPN.DRAFT_19);
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
 	const session = new NativeSession(pair.server, VERSION, true);
 	const subscriber = new Subscriber({ session, cluster: { self: SELF, peer: PEER } });
 
-	const announced = subscriber.announced();
+	const announced = subscriber.routes();
 	await acceptSubscribeNamespace(pair.client);
 
 	const request = await Stream.open(pair.server, { version: VERSION });
@@ -657,18 +583,17 @@ test("a PUBLISH_NAMESPACE repricing is acknowledged in place", async () => {
 		new PublishNamespace({
 			requestId: 0n,
 			trackNamespace: Path.from("theirs"),
-			cluster: { hops: [PEER], cost: 4n },
+			params: { cluster: { hops: [PEER], cost: 4n } },
 		}),
 		request,
 	);
 	expect(await announced.next()).toMatchObject({
 		prefix: Path.from("theirs"),
-		kind: "announced",
-		route: { hops: [PEER], cost: { warm: 4n, cold: 4n } },
+		kind: "start",
+		route: { hops: [PEER], cost: 4n },
 	});
 
 	const peer = await nextStream(pair.client);
-	if (!peer) throw new Error("no PUBLISH_NAMESPACE stream");
 	expect(await peer.reader.u53()).toBe(RequestOk.id);
 	await RequestOk.decode(peer.reader, VERSION);
 
@@ -678,27 +603,27 @@ test("a PUBLISH_NAMESPACE repricing is acknowledged in place", async () => {
 	await RequestOk.decode(peer.reader, VERSION);
 	expect(await announced.next()).toMatchObject({
 		prefix: Path.from("theirs"),
-		kind: "updated",
-		route: { hops: [PEER], cost: { warm: 0n, cold: 0n } },
+		kind: "update",
+		route: { hops: [PEER], cost: 0n },
 	});
 
 	// Still announced: the stream ending is what retracts it.
 	peer.close();
 	await handler;
-	expect(await announced.next()).toMatchObject({ prefix: Path.from("theirs"), kind: "retracted" });
+	expect(await announced.next()).toMatchObject({ prefix: Path.from("theirs"), kind: "end" });
 });
 
 /**
  * An update whose first Hop ID differs names a different publisher. It still updates the
- * advertisement in place and the stream stays open. A broadcast already held keeps
- * draining, while the next consume starts fresh.
+ * advertisement in place, the stream stays open, and the path names the same broadcast, so
+ * the next consume shares it.
  */
 test("a PUBLISH_NAMESPACE update that changes the publisher applies in place", async () => {
-	const pair = createMockTransportPair(ALPN.DRAFT_19);
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
 	const session = new NativeSession(pair.server, VERSION, true);
 	const subscriber = new Subscriber({ session, cluster: { self: SELF, peer: PEER } });
 
-	const announced = subscriber.announced();
+	const announced = subscriber.routes();
 	await acceptSubscribeNamespace(pair.client);
 
 	const request = await Stream.open(pair.server, { version: VERSION });
@@ -706,20 +631,19 @@ test("a PUBLISH_NAMESPACE update that changes the publisher applies in place", a
 		new PublishNamespace({
 			requestId: 0n,
 			trackNamespace: Path.from("theirs"),
-			cluster: { hops: [HopSchema.parse(11n), PEER], cost: 0n },
+			params: { cluster: { hops: [toHop(11n), PEER], cost: 0n } },
 		}),
 		request,
 	);
-	expect(await announced.next()).toMatchObject({ prefix: Path.from("theirs"), kind: "announced" });
+	expect(await announced.next()).toMatchObject({ prefix: Path.from("theirs"), kind: "start" });
 
 	const peer = await nextStream(pair.client);
-	if (!peer) throw new Error("no PUBLISH_NAMESPACE stream");
 	expect(await peer.reader.u53()).toBe(RequestOk.id);
 	await RequestOk.decode(peer.reader, VERSION);
 	const held = subscriber.consume(Path.from("theirs"));
 
 	await peer.writer.u53(PublishNamespaceUpdate.id);
-	await new PublishNamespaceUpdate({ requestId: 3n, update: { hops: [HopSchema.parse(8n), PEER] } }).encode(
+	await new PublishNamespaceUpdate({ requestId: 3n, update: { hops: [toHop(8n), PEER] } }).encode(
 		peer.writer,
 		VERSION,
 	);
@@ -727,148 +651,28 @@ test("a PUBLISH_NAMESPACE update that changes the publisher applies in place", a
 	await RequestOk.decode(peer.reader, VERSION);
 	expect(await announced.next()).toMatchObject({
 		prefix: Path.from("theirs"),
-		kind: "updated",
-		route: { hops: [HopSchema.parse(8n), PEER] },
+		kind: "update",
+		route: { hops: [toHop(8n), PEER] },
 	});
 
-	const fresh = subscriber.consume(Path.from("theirs"));
-	expect(fresh.closed).not.toBe(held.closed);
+	expect(subscriber.consume(Path.from("theirs")).closed).toBe(held.closed);
 	expect(held.closed.peek()).toBeUndefined();
 
 	// Still announced: the stream ending is what retracts it.
 	peer.close();
 	await handler;
-	expect(await announced.next()).toMatchObject({ prefix: Path.from("theirs"), kind: "retracted" });
+	expect(await announced.next()).toMatchObject({ prefix: Path.from("theirs"), kind: "end" });
 });
 
-/**
- * A second PUBLISH_NAMESPACE on the stream that already carries one is no longer an
- * update: it is the base draft's duplicate request, a protocol violation.
- */
-test("a repeated PUBLISH_NAMESPACE is a protocol violation", async () => {
-	const pair = createMockTransportPair(ALPN.DRAFT_19);
+test("a consumed broadcast refuses to list its tracks rather than claim it has none", async () => {
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
 	const session = new NativeSession(pair.server, VERSION, true);
 	const subscriber = new Subscriber({ session, cluster: { self: SELF, peer: PEER } });
-
-	const announced = subscriber.announced();
-	await acceptSubscribeNamespace(pair.client);
-
-	const advert = new PublishNamespace({
-		requestId: 0n,
-		trackNamespace: Path.from("theirs"),
-		cluster: { hops: [PEER], cost: 0n },
-	});
-	const request = await Stream.open(pair.server, { version: VERSION });
-	const handler = subscriber.runPublishNamespace(advert, request);
-	expect(await announced.next()).toMatchObject({ prefix: Path.from("theirs"), kind: "announced" });
-
-	const peer = await nextStream(pair.client);
-	if (!peer) throw new Error("no PUBLISH_NAMESPACE stream");
-	await peer.writer.u53(PublishNamespace.id);
-	await advert.encode(peer.writer, VERSION);
-
-	await expect(handler).rejects.toThrow(ProtocolViolation);
-	expect(await announced.next()).toMatchObject({ prefix: Path.from("theirs"), kind: "retracted" });
-});
-
-/**
- * Drafts 14-16 carry every request over the control stream adapter's virtual streams,
- * whose abort is local. UNSUBSCRIBE is the only cancellation that reaches the peer there,
- * so a cancelled subscription is only really cancelled if that message lands on the real
- * control stream.
- */
-test("a legacy cancel reaches the control stream", async () => {
-	const LEGACY = Version.DRAFT_16;
-	const pair = createMockTransportPair(ALPN.DRAFT_16);
-
-	// The one real bidi everything is multiplexed onto.
-	const controlStream = await Stream.open(pair.server, { version: LEGACY });
-	const session = new ControlStreamAdapter(pair.server, controlStream, LEGACY, 100n, true);
-	const subscriber = new Subscriber({ session });
-
-	// The peer's view of that control stream.
-	const peer = await nextStream(pair.client);
-	expect(peer).toBeDefined();
-
-	// Ask for a track, which writes SUBSCRIBE, then drop the only consumer.
-	const broadcast = subscriber.consume(Path.from("room"));
-	const track = broadcast.track("video").subscribe();
-
-	// Let the SUBSCRIBE reach the control stream before walking away.
-	await new Promise((resolve) => setTimeout(resolve, 50));
-	track.close();
-
-	// Everything the subscriber actually put on the wire.
-	const seen: bigint[] = [];
-	const deadline = Date.now() + STREAM_WAIT;
-	while (Date.now() < deadline) {
-		const type = await Promise.race([
-			// biome-ignore lint/style/noNonNullAssertion: guarded by the expect above
-			peer!.reader.u53().catch(() => undefined),
-			new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 100)),
-		]);
-		if (type === undefined) break;
-
-		seen.push(BigInt(type));
-		// biome-ignore lint/style/noNonNullAssertion: guarded by the expect above
-		const size = await peer!.reader.u16();
-		// biome-ignore lint/style/noNonNullAssertion: guarded by the expect above
-		if (size > 0) await peer!.reader.read(size);
-		if (BigInt(type) === BigInt(Unsubscribe.id)) break;
-	}
-
-	expect(seen).toContain(BigInt(Unsubscribe.id));
-});
-
-/**
- * A publisher that rejects a SUBSCRIBE has torn the request down before answering, so there
- * is nothing left to cancel. Naming a dead request id back at it is what a strict peer can
- * read as a protocol violation and close an otherwise healthy session over.
- */
-test("a rejected subscribe is not unsubscribed", async () => {
-	const LEGACY = Version.DRAFT_16;
-	const pair = createMockTransportPair(ALPN.DRAFT_16);
-
-	const controlStream = await Stream.open(pair.server, { version: LEGACY });
-	const session = new ControlStreamAdapter(pair.server, controlStream, LEGACY, 100n, true);
-	// The mux read loop, which is what routes a response back to its virtual stream.
-	void session.run().catch(() => void 0);
-	const subscriber = new Subscriber({ session });
-
-	const peer = await nextStream(pair.client);
-	expect(peer).toBeDefined();
-	// biome-ignore lint/style/noNonNullAssertion: guarded above
-	const wire = peer!;
-
-	const broadcast = subscriber.consume(Path.from("room"));
-	const track = broadcast.track("video").subscribe();
-
-	// Read the SUBSCRIBE, then reject it the way a publisher that cannot serve it would.
-	const subscribeType = await wire.reader.u53();
-	const subscribeSize = await wire.reader.u16();
-	await wire.reader.read(subscribeSize);
-	expect(subscribeType).toBe(3);
-
-	await wire.writer.u53(RequestError.id);
-	await new RequestError({
-		requestId: 0n,
-		// DOES_NOT_EXIST, draft-16 section 13.4.2.
-		errorCode: 0x10,
-		reasonPhrase: "not found",
-		retryInterval: 0n,
-	}).encode(wire.writer, LEGACY);
-
-	await new Promise((resolve) => setTimeout(resolve, 100));
-	track.close();
-	await new Promise((resolve) => setTimeout(resolve, 100));
-
-	// Nothing further belongs on the control stream: the request is already gone.
-	const next = await Promise.race([
-		wire.reader.u53().catch(() => undefined),
-		new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 200)),
-	]);
-
-	expect(next).toBeUndefined();
+	const consumer = subscriber.consume(Path.from("theirs"));
+	await expect(consumer.tracks().next()).rejects.toThrow("track listing requires moq-lite-07");
+	// A later reader asks again, and is refused again.
+	await expect(consumer.tracks().next()).rejects.toThrow("track listing requires moq-lite-07");
+	consumer.close();
 });
 
 /** The alias the group streams below are published on. */
@@ -907,35 +711,272 @@ function encodeObjects(deltas: number[]): Uint8Array {
  * A subscriber with one track subscribed and answered, which is what registers {@link ALIAS}
  * and lets a group stream naming it be handled.
  */
-async function subscribeTrack(
-	version: IetfVersion = VERSION,
-): Promise<{ subscriber: Subscriber; track: track.Subscriber }> {
-	const pair = createMockTransportPair(version === Version.DRAFT_16 ? ALPN.DRAFT_16 : ALPN.DRAFT_19);
+async function subscribeTrack({
+	version = VERSION,
+	properties = {},
+	subscription,
+}: {
+	version?: IetfVersion;
+	properties?: Properties;
+	subscription?: track.Subscription;
+} = {}): Promise<{
+	subscriber: Subscriber;
+	track: track.Subscriber;
+	pair: ReturnType<typeof createMockTransportPair>;
+}> {
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
 	const session = new NativeSession(pair.server, version, true);
 	const subscriber = new Subscriber({ session });
 
-	const track = subscriber.consume(Path.from("room")).track("video").subscribe();
+	const consumer = subscriber
+		.consume(Path.from("room"))
+		.track("video")
+		.subscribe(
+			subscription ??
+				withMax({
+					...track.Subscription.default(),
+					delay: { max: Duration.ZERO },
+					ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.ZERO } } }],
+				}),
+		);
 
 	const peer = await nextStream(pair.client);
-	if (!peer) throw new Error("the subscriber never opened a subscribe stream");
 	peer.reader.version = version;
 	peer.writer.version = version;
 
 	expect(await peer.reader.u53()).toBe(Subscribe.id);
-	const request = await Subscribe.decode(peer.reader, version);
+	await Subscribe.decode(peer.reader, version);
 	await peer.writer.u53(SubscribeOk.id);
-	await new SubscribeOk({ requestId: request.requestId, trackAlias: ALIAS }).encode(peer.writer, version);
+	await new SubscribeOk({ trackAlias: ALIAS, properties }).encode(peer.writer, version);
 
-	return { subscriber, track };
+	return { subscriber, track: consumer, pair };
 }
 
-test("older peer without priority property inherits wire priority 128", async () => {
+// A refusal already ended the request: a reset back would tell the publisher we failed. The
+// track fails with what the refusal asked for, so a relay can pass its Retry Interval on.
+test("a refused SUBSCRIBE or SUBSCRIBE_NAMESPACE ends its stream cleanly", async () => {
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
+	const subscriber = new Subscriber({ session: new NativeSession(pair.server, VERSION, true) });
+	const refuse = async (peer: Stream) => {
+		await peer.writer.u53(RequestError.id);
+		const refusal = new RequestError({ errorCode: 0x10, reasonPhrase: "not here", retryInterval: 5000n });
+		await refusal.encode(peer.writer, VERSION);
+		peer.writer.close();
+	};
+
+	const announced = subscriber.routes();
+	const namespace = await nextStream(pair.client);
+	expect(await namespace.reader.u53()).toBe(SubscribeNamespace.id);
+	await SubscribeNamespace.decode(namespace.reader, VERSION);
+	await refuse(namespace);
+	expect(await namespace.reader.done()).toBe(true);
+	announced.close();
+
+	const track = subscriber.consume(Path.from("room")).track("video").subscribe();
+	const subscribe = await nextStream(pair.client);
+	expect(await subscribe.reader.u53()).toBe(Subscribe.id);
+	await Subscribe.decode(subscribe.reader, VERSION);
+	await refuse(subscribe);
+	expect(await subscribe.reader.done()).toBe(true);
+	expect(await track.closed).toMatchObject({ condition: "does_not_exist", retryInterval: 5000n });
+	track.close();
+});
+
+/** One object carrying `properties` as its raw extension bytes, then a one-byte payload. */
+function encodeStamped(properties: number[]): Uint8Array {
+	// Every field here is under 64, so each is a one-byte varint.
+	return new Uint8Array([0, properties.length, ...properties, 1, 42]);
+}
+
+/** A group stream header whose objects carry extensions. */
+function stampedGroup(groupId: bigint): GroupMessage {
+	return new GroupMessage({
+		trackAlias: ALIAS,
+		groupId,
+		subGroupId: 0n,
+		publisherPriority: 0,
+		flags: { ...groupFlags(true), hasExtensions: true },
+	});
+}
+
+test("a track without TIMESCALE arrives untimed, even if an object carries a Timestamp", async () => {
 	const { subscriber, track } = await subscribeTrack();
-	expect((await track.info()).priority).toBe(0xff - 128);
+	expect((await track.info()).timescale).toBeNull();
+
+	// Property 0x10 (Timestamp) = 5, with no units to read it in.
+	await subscriber.handleGroup(stampedGroup(0n), new Reader(undefined, encodeStamped([0x10, 5]), VERSION));
+	const group = await track.ordered().nextGroup();
+	const frame = await group?.readFrame();
+	expect(frame?.payload).toEqual(new Uint8Array([42]));
+	// Its group's key, not the object's Timestamp.
+	expect(frame?.timestamp).toEqual(Timestamp.unscaled(0n));
+	track.close();
+});
+
+// A SUBSCRIBE_OK refused before its alias is bound (here, a cache window past safe milliseconds)
+// retires the alias, so a group that overtook it is dropped as a straggler rather than left waiting
+// for a binding that never comes, or handed to the next track reusing the alias.
+test("a group that overtook a refused SUBSCRIBE_OK is dropped", async () => {
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
+	const subscriber = new Subscriber({ session: new NativeSession(pair.server, VERSION, true) });
+	const track = subscriber.consume(Path.from("room")).track("video").subscribe();
+	const peer = await nextStream(pair.client);
+	expect(await peer.reader.u53()).toBe(Subscribe.id);
+	await Subscribe.decode(peer.reader, VERSION);
+	const reader = new Reader(undefined, encodeObjects([0]), VERSION);
+	const stop = spyOn(reader, "stop");
+	const early = subscriber.handleGroup(stampedGroup(0n), reader);
+	await peer.writer.u53(SubscribeOk.id);
+	await new SubscribeOk({ trackAlias: ALIAS, properties: { maxCacheDuration: 1n << 60n } }).encode(
+		peer.writer,
+		VERSION,
+	);
+	await early;
+	expect(stop.mock.calls[0]?.[0]).toBeInstanceOf(RetiredTrackAlias);
+	expect(await track.closed).toBeInstanceOf(RangeError);
+	stop.mockRestore();
+	track.close();
+});
+
+test.each(VERSIONS)(
+	"%p: a received frame's time is Group ID + Object ID - TIMESTAMP_TIE in ID_TIMESCALE",
+	async (version) => {
+		const { subscriber, track } = await subscribeTrack({ version, properties: { timescale: Timescale.MICRO } });
+		expect((await track.info()).timescale).toBe(Timescale.MICRO);
+
+		// LOC's 0x08 (Timescale) = 1 and 0x10 (Timestamp) = 5 are ignored; object 0 gets 7 + 0 = 7,
+		// and object 1 (no properties) gets 7 + 1 = 8.
+		const objects = new Uint8Array([...encodeStamped([0x08, 1, 0x08, 5]), ...encodeStamped([])]);
+		await subscriber.handleGroup(stampedGroup(7n), new Reader(undefined, objects, version));
+		const group = await track.ordered().nextGroup();
+		for (let i = 0; i < 2; i++) {
+			const frame = await group?.readFrame();
+			expect(frame?.payload).toEqual(new Uint8Array([42]));
+			expect(frame?.timestamp).toEqual(new Timestamp(7 + i, Timescale.MICRO));
+		}
+		expect(track.closed.peek()).toBeUndefined();
+		track.close();
+	},
+);
+
+test.each(VERSIONS)(
+	"%p: a timed group whose first object misses its Group ID is refused, not the track",
+	async (version) => {
+		const { subscriber, track } = await subscribeTrack({ version, properties: { timescale: Timescale.MICRO } });
+		// FIRST_OBJECT, but at Object ID 3: time 7 + 3, past the group's start.
+		const reader = new Reader(undefined, new Uint8Array([3, 0, 1, 42]), version);
+		const stop = spyOn(reader, "stop");
+		await subscriber.handleGroup(stampedGroup(7n), reader);
+
+		expect(stop).toHaveBeenCalledTimes(1);
+		expect(stop.mock.calls[0][0]).toBeInstanceOf(TimestampMismatch);
+		expect(track.closed.peek()).toBeUndefined();
+		stop.mockRestore();
+		track.close();
+	},
+);
+
+test.each(VERSIONS)(
+	"%p: a compact subgroup stream's later objects carry sparse timestamp ID deltas",
+	async (version) => {
+		const { subscriber, track } = await subscribeTrack({ version, properties: { timescale: Timescale.MICRO } });
+		// The first Object ID names subgroup 0; the next delta of 32 is Object ID 33.
+		const objects = new Uint8Array([0, 1, 42, 32, 1, 43]);
+		const header = new GroupMessage({
+			trackAlias: ALIAS,
+			groupId: 7n,
+			subGroupId: 0n,
+			publisherPriority: 0,
+			flags: { ...groupFlags(true), hasSubgroupObject: true },
+		});
+		await subscriber.handleGroup(header, new Reader(undefined, objects, version));
+		const group = await track.ordered().nextGroup();
+		const first = await group?.readFrame();
+		expect(first?.timestamp).toEqual(new Timestamp(7, Timescale.MICRO));
+		const second = await group?.readFrame();
+		expect(second?.payload).toEqual(new Uint8Array([43]));
+		expect(second?.timestamp).toEqual(new Timestamp(40, Timescale.MICRO));
+		expect(track.closed.peek()).toBeUndefined();
+		track.close();
+	},
+);
+
+test("a group whose key no timestamp holds is refused, not the track", async () => {
+	for (const properties of [{ timescale: Timescale.MICRO }, {}]) {
+		const { subscriber, track } = await subscribeTrack({ properties });
+		const reader = new Reader(undefined, encodeStamped([]), VERSION);
+		const stop = spyOn(reader, "stop");
+
+		await subscriber.handleGroup(stampedGroup(1n << 53n), reader);
+
+		expect(stop).toHaveBeenCalledTimes(1);
+		const err = stop.mock.calls[0][0];
+		expect(err).toBeInstanceOf(StreamError);
+		expect((err as StreamError).code).toBe(StreamCode.NotSupported);
+		expect(track.closed.peek()).toBeUndefined();
+		stop.mockRestore();
+		track.close();
+	}
+});
+
+test("a Prior Group ID Gap skips the keys just below its group", async () => {
+	const { subscriber, track } = await subscribeTrack();
+	await subscriber.handleGroup(stampedGroup(0n), new Reader(undefined, encodeStamped([]), VERSION));
+	// Property 0x3C (Prior Group ID Gap) = 3, inside Immutable Properties (0x0b) on the second
+	// object too: once per group, so the agreeing repeat changes nothing.
+	const objects = new Uint8Array([...encodeStamped([0x3c, 3]), ...encodeStamped([0x0b, 2, 0x3c, 3])]);
+	await subscriber.handleGroup(stampedGroup(5n), new Reader(undefined, objects, VERSION));
+
+	expect(hooks.skippedBelow(track, 5n)).toBe(3n);
+	// Group 1 is not named, so it may still arrive.
+	expect(hooks.skippedBelow(track, 2n)).toBe(0n);
+	expect(track.closed.peek()).toBeUndefined();
+	track.close();
+});
+
+test("a Prior Group ID Gap reaching below group 0 or repeated in one object is a malformed track", async () => {
+	for (const [groupId, properties] of [
+		[2n, [0x3c, 3]],
+		[5n, [0x3c, 1, 0, 1]],
+	] as const) {
+		const { subscriber, track } = await subscribeTrack();
+		const reader = new Reader(undefined, encodeStamped([...properties]), VERSION);
+		const stop = spyOn(reader, "stop");
+
+		await subscriber.handleGroup(stampedGroup(groupId), reader);
+
+		const err = stop.mock.calls[0][0];
+		expect(err).toBeInstanceOf(StreamError);
+		expect((err as StreamError).code).toBe(StreamCode.MalformedTrack);
+		expect(track.closed.peek()).toBe(err as StreamError);
+		stop.mockRestore();
+	}
+});
+
+test("a compact END_OF_TRACK at object 5 with properties is subgroup 5, refused without ending the track", async () => {
+	for (const version of [Version.DRAFT_18]) {
+		const { subscriber, track } = await subscribeTrack({ version });
+		const header = stampedGroup(0n);
+		header.flags.hasSubgroupObject = true;
+		// Object ID 5, one unknown integer property, an empty payload, then END_OF_TRACK.
+		const reader = new Reader(undefined, new Uint8Array([5, 2, 0x20, 7, 0, 4]), version);
+		const stop = spyOn(reader, "stop");
+
+		await subscriber.handleGroup(header, reader);
+
+		expect((stop.mock.calls[0][0] as Error).message).toBe("subgroups are not supported");
+		expect(track.closed.peek()).toBeUndefined();
+		stop.mockRestore();
+	}
+});
+
+test("older peer without priority property inherits the default publisher priority", async () => {
+	const { subscriber, track } = await subscribeTrack();
+	expect((await track.info()).priority).toBe(127 - 128);
 	const group = new GroupMessage({
 		trackAlias: ALIAS,
-		groupId: 3,
-		subGroupId: 0,
+		groupId: 3n,
+		subGroupId: 0n,
 		publisherPriority: 0,
 		flags: { ...groupFlags(true), hasPriority: false },
 	});
@@ -944,65 +985,509 @@ test("older peer without priority property inherits wire priority 128", async ()
 	track.close();
 });
 
-test("an info-only lookup waits for SUBSCRIBE_OK instead of abandoning", async () => {
-	const pair = createMockTransportPair(ALPN.DRAFT_19);
+test("an info-only lookup waits for TRACK_STATUS_OK instead of abandoning", async () => {
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
 	const session = new NativeSession(pair.server, VERSION, true);
 	const subscriber = new Subscriber({ session });
 	const info = subscriber.consume(Path.from("room")).track("video").info();
 	const peer = await nextStream(pair.client);
-	if (!peer) throw new Error("missing SUBSCRIBE stream");
-	expect(await peer.reader.u53()).toBe(Subscribe.id);
-	const request = await Subscribe.decode(peer.reader, VERSION);
+	expect(await peer.reader.u53()).toBe(TrackStatusRequest.id);
+	await TrackStatusRequest.decode(peer.reader, VERSION);
 
-	await peer.writer.u53(SubscribeOk.id);
-	await new SubscribeOk({
-		requestId: request.requestId,
-		trackAlias: ALIAS,
+	await peer.writer.u53(TrackStatusOk.id);
+	await new TrackStatusOk({
 		properties: { priority: 37 },
 	}).encode(peer.writer, VERSION);
-	expect((await info).priority).toBe(0xff - 37);
+	expect((await info).priority).toBe(127 - 37);
 });
 
-test("early group waits for SUBSCRIBE_OK priority before track acceptance", async () => {
-	const pair = createMockTransportPair(ALPN.DRAFT_19);
+// An open given up while it waits for the peer's stream credit leaves the line, so the stream
+// that credit returns serves a live request instead of being reset.
+test("an abandoned SUBSCRIBE gives up its wait for a stream", async () => {
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
+	const session = new NativeSession(pair.server, VERSION, true);
+	const subscriber = new Subscriber({ session });
+	const opening = Promise.withResolvers<AbortSignal | undefined>();
+	const gaveUp = Promise.withResolvers<unknown>();
+	const openBi = spyOn(session, "openBi").mockImplementation((options) => {
+		const signal = options?.signal;
+		opening.resolve(signal);
+		signal?.addEventListener("abort", () => gaveUp.resolve(signal.reason), { once: true });
+		return new Promise<Stream>((_, reject) => signal?.addEventListener("abort", () => reject(signal.reason)));
+	});
+	const broadcast = subscriber.consume(Path.from("room"));
+	try {
+		const track = broadcast.track("video").subscribe();
+		const signal = await opening.promise;
+		expect(signal?.aborted).toBe(false);
+		track.close();
+		expect(await gaveUp.promise).toBeInstanceOf(Error);
+	} finally {
+		openBi.mockRestore();
+		broadcast.close();
+		session.close();
+	}
+});
+
+test("SUBSCRIBE_OK's largest is known before any group arrives", async () => {
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
 	const session = new NativeSession(pair.server, VERSION, true);
 	const subscriber = new Subscriber({ session });
 	const track = subscriber.consume(Path.from("room")).track("video").subscribe();
 	const peer = await nextStream(pair.client);
-	if (!peer) throw new Error("missing SUBSCRIBE stream");
 	expect(await peer.reader.u53()).toBe(Subscribe.id);
-	const request = await Subscribe.decode(peer.reader, VERSION);
+	await Subscribe.decode(peer.reader, VERSION);
+
+	await peer.writer.u53(SubscribeOk.id);
+	await new SubscribeOk({
+		trackAlias: ALIAS,
+		largest: { groupId: 7n, objectId: 3n },
+	}).encode(peer.writer, VERSION);
+	// Only the group carries over, since Object IDs are not frame ordinals.
+	expect(await track.largest()).toEqual({ group: 7n, frame: 0 });
+	track.close();
+});
+
+// A relay serving this copy onward over lite-07 answers a range following the live edge only once
+// the copy knows where the edge is, which SUBSCRIBE_OK says with its Largest or none.
+test.each([
+	["a Largest", { groupId: 7n, objectId: 3n }],
+	["no Largest", undefined],
+] as const)("SUBSCRIBE_OK with %s says where the live feed is", async (_, largest) => {
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
+	const session = new NativeSession(pair.server, VERSION, true);
+	const subscriber = new Subscriber({ session });
+	const track = subscriber.consume(Path.from("room")).track("video").subscribe();
+	try {
+		const peer = await nextStream(pair.client);
+		expect(await peer.reader.u53()).toBe(Subscribe.id);
+		await Subscribe.decode(peer.reader, VERSION);
+		await peer.writer.u53(SubscribeOk.id);
+		await new SubscribeOk({ trackAlias: ALIAS, largest }).encode(peer.writer, VERSION);
+		await track.info();
+		expect(hooks.knowsEdge(track)).toBe(true);
+	} finally {
+		track.close();
+		session.close();
+	}
+});
+
+test.each(["acceptance", "refusal"])("returning demand preserves pending setup until %s", async (outcome) => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
+	const session = new NativeSession(pair.server, VERSION, true);
+	const subscriber = new Subscriber({ session });
+	const opening = spyOn(session, "openBi");
+	const broadcast = subscriber.consume(Path.from("room"));
+	const make = hooks.makeRequest;
+	let returned: track.Subscriber | undefined;
+	const resumed = Promise.withResolvers<void>();
+	const waiting = Promise.withResolvers<void>();
+	const unwanted = demandUtil.unwanted;
+	const unwantedSpy = spyOn(demandUtil, "unwanted");
+	const captured = spyOn(hooks, "makeRequest").mockImplementationOnce((options) => {
+		const request = make(options);
+		const demand = request.demand();
+		let returnedOnce = false;
+		unwantedSpy.mockImplementation(async (watched) => {
+			if (watched !== demand) return unwanted(watched);
+			if (returnedOnce) {
+				waiting.resolve();
+				return unwanted(demand);
+			}
+			returnedOnce = true;
+			await unwanted(demand);
+			const peek = demand.wanted.peek.bind(demand.wanted);
+			// Return after the watcher checks demand, before its result crosses the
+			// promise race to the setup continuation. No real-time sleeps are involved.
+			const observed = spyOn(demand.wanted, "peek").mockImplementationOnce(() => {
+				const used = peek();
+				observed.mockRestore();
+				queueMicrotask(() => {
+					returned = broadcast.track("video").subscribe();
+					resumed.resolve();
+				});
+				return used;
+			});
+		});
+		return request;
+	});
+	const first = broadcast.track("video").subscribe();
+	// Restore the ambient clock even if an injection promise outlives the test.
+	onTestFinished(() => {
+		captured.mockRestore();
+		unwantedSpy.mockRestore();
+		opening.mockRestore();
+		first.close();
+		returned?.close();
+		broadcast.close();
+		session.close();
+		installed.close();
+	});
+	const peer = await nextStream(pair.client);
+	expect(await peer.reader.u53()).toBe(Subscribe.id);
+	await Subscribe.decode(peer.reader, VERSION);
+	await clock.advance(Duration.millis(6_000));
+	first.close();
+	await resumed.promise;
+	if (!returned) throw new Error("demand did not return");
+	// Observe the result immediately so a regression is reported as the wrong
+	// result, not as an unhandled rejection while the peer writes its response.
+	const info = returned.info().then(
+		(value) => value,
+		(error: unknown) => error,
+	);
+	expect(await Promise.race([waiting.promise.then(() => true), info.then(() => false)])).toBe(true);
+	if (outcome === "acceptance") {
+		await peer.writer.u53(SubscribeOk.id);
+		await new SubscribeOk({ trackAlias: ALIAS }).encode(peer.writer, VERSION);
+		expect(await info).toMatchObject({ priority: 127 - 128 });
+		expect(returned.closed.peek()).toBeUndefined();
+	} else {
+		// No answer budget: an hour later the same setup still waits for the publisher.
+		await clock.advance(Duration.millis(3_600_000));
+		expect(returned.closed.peek()).toBeUndefined();
+		await peer.writer.u53(RequestError.id);
+		await new RequestError({ errorCode: 0x10, reasonPhrase: "not here" }).encode(peer.writer, VERSION);
+		expect(await info).toBeInstanceOf(Error);
+		expect(((await info) as Error).message).toContain("not here");
+	}
+	expect(opening).toHaveBeenCalledTimes(1);
+});
+
+test("setup abandonment closes before a queued viewer can attach", async () => {
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
+	const session = new NativeSession(pair.server, VERSION, true);
+	const subscriber = new Subscriber({ session });
+	const broadcast = subscriber.consume(Path.from("room"));
+	const make = hooks.makeRequest;
+	const resumed = Promise.withResolvers<track.Subscriber>();
+	const unwanted = demandUtil.unwanted;
+	const unwantedSpy = spyOn(demandUtil, "unwanted");
+	const captured = spyOn(hooks, "makeRequest").mockImplementationOnce((options) => {
+		const request = make(options);
+		const demand = request.demand();
+		unwantedSpy.mockImplementationOnce(async (watched) => {
+			await unwanted(watched);
+			const peek = demand.wanted.peek.bind(demand.wanted);
+			let checks = 0;
+			const observed = spyOn(demand.wanted, "peek").mockImplementation(() => {
+				const used = peek();
+				// The first check is the watcher; the second is the setup loop's
+				// final check. A queued viewer must see that cancellation committed.
+				if (++checks === 2) {
+					observed.mockRestore();
+					queueMicrotask(() => resumed.resolve(broadcast.track("video").subscribe()));
+				}
+				return used;
+			});
+		});
+		return request;
+	});
+	const first = broadcast.track("video").subscribe();
+	let returned: track.Subscriber | undefined;
+	// Runner timeouts do not unwind an async test parked on the injection promise.
+	onTestFinished(() => {
+		captured.mockRestore();
+		unwantedSpy.mockRestore();
+		first.close();
+		returned?.close();
+		broadcast.close();
+		session.close();
+	});
+	const peer = await nextStream(pair.client);
+	expect(await peer.reader.u53()).toBe(Subscribe.id);
+	await Subscribe.decode(peer.reader, VERSION);
+	first.close();
+	returned = await resumed.promise;
+	const info = returned.info().then(
+		(value) => value,
+		(error: unknown) => error,
+	);
+	const next = await Promise.race([nextStream(pair.client), info]);
+	expect(next).toBeInstanceOf(Stream);
+	if (!(next instanceof Stream)) throw new Error("returning viewer did not get a new subscribe");
+	expect(await next.reader.u53()).toBe(Subscribe.id);
+	await Subscribe.decode(next.reader, VERSION);
+	await next.writer.u53(SubscribeOk.id);
+	await new SubscribeOk({ trackAlias: ALIAS }).encode(next.writer, VERSION);
+	expect(await info).toMatchObject({ priority: 127 - 128 });
+});
+
+test("early group waits for SUBSCRIBE_OK priority before track acceptance", async () => {
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
+	const session = new NativeSession(pair.server, VERSION, true);
+	const subscriber = new Subscriber({ session });
+	const track = subscriber.consume(Path.from("room")).track("video").subscribe();
+	const peer = await nextStream(pair.client);
+	expect(await peer.reader.u53()).toBe(Subscribe.id);
+	await Subscribe.decode(peer.reader, VERSION);
 
 	const flags = { ...groupFlags(true), hasPriority: false };
-	const group = new GroupMessage({ trackAlias: ALIAS, groupId: 3, subGroupId: 0, publisherPriority: 0, flags });
+	const group = new GroupMessage({ trackAlias: ALIAS, groupId: 3n, subGroupId: 0n, publisherPriority: 0, flags });
 	const arriving = subscriber.handleGroup(group, new Reader(undefined, encodeObjects([0]), VERSION));
 	const pending = await Promise.race([arriving.then(() => false), Promise.resolve(true)]);
 	expect(pending).toBe(true);
 
 	await peer.writer.u53(SubscribeOk.id);
 	await new SubscribeOk({
-		requestId: request.requestId,
 		trackAlias: ALIAS,
 		properties: { priority: 37 },
 	}).encode(peer.writer, VERSION);
 	await arriving;
-	expect((await track.info()).priority).toBe(0xff - 37);
+	expect((await track.info()).priority).toBe(127 - 37);
 	expect(group.publisherPriority).toBe(37);
 	const ordered = track.ordered();
-	expect((await ordered.nextGroup())?.sequence).toBe(3);
+	expect((await ordered.nextGroup())?.start).toBe(3n);
 	const explicit = new GroupMessage({
 		trackAlias: ALIAS,
-		groupId: 4,
-		subGroupId: 0,
+		groupId: 4n,
+		subGroupId: 0n,
 		publisherPriority: 9,
 		flags: groupFlags(true),
 	});
 	await subscriber.handleGroup(explicit, new Reader(undefined, encodeObjects([0]), VERSION));
 	expect(explicit.publisherPriority).toBe(9);
-	expect((await track.info()).priority).toBe(0xff - 37);
-	expect((await ordered.nextGroup())?.sequence).toBe(4);
+	expect((await track.info()).priority).toBe(127 - 37);
+	expect((await ordered.nextGroup())?.start).toBe(4n);
 	ordered.close();
 	track.close();
+});
+
+test.each([Version.DRAFT_18, Version.DRAFT_20, Version.DRAFT_22, Version.DRAFT_23])(
+	"an absolute prefix survives an answer behind its first burst (%s)",
+	async (version) => {
+		const pair = createMockTransportPair(ALPN.DRAFT_18);
+		const subscriber = new Subscriber({ session: new NativeSession(pair.server, version, true) });
+		const consumer = subscriber
+			.consume(Path.from("room"))
+			.track("video")
+			.subscribe(
+				withMax({
+					...track.Subscription.default(),
+					ranges: [{ start: 1n }],
+					order: "ascending",
+					delay: { max: null },
+				}),
+			);
+		const peer = await nextStream(pair.client, version);
+		try {
+			expect(await peer.reader.u53()).toBe(Subscribe.id);
+			expect((await Subscribe.decode(peer.reader, version)).filter).toEqual({
+				kind: "absolute",
+				startGroup: 1n,
+				startObject: 0n,
+			});
+			const arrivals = [1n, 2n].map((groupId) =>
+				subscriber.handleGroup(
+					new GroupMessage({
+						trackAlias: ALIAS,
+						groupId,
+						subGroupId: 0n,
+						publisherPriority: 0,
+						flags: groupFlags(true),
+					}),
+					new Reader(undefined, encodeObjects([0, 0]), version),
+				),
+			);
+			await peer.writer.u53(SubscribeOk.id);
+			await new SubscribeOk({ trackAlias: ALIAS, largest: { groupId: 2n, objectId: 1n } }).encode(
+				peer.writer,
+				version,
+			);
+			await Promise.all(arrivals);
+			const ordered = consumer.ordered();
+			try {
+				for (const key of [1n, 2n]) {
+					const group = await ordered.nextGroup();
+					expect(group?.start).toBe(key);
+					if (!group) throw new Error("missing prefix group");
+					expect(await group.readFrame().then(frameText)).toBe("object 0");
+					expect(await group.readFrame().then(frameText)).toBe("object 0");
+					expect(await group.readFrame().then(frameText)).toBeUndefined();
+				}
+			} finally {
+				ordered.close();
+			}
+		} finally {
+			peer.close();
+			consumer.close();
+		}
+	},
+);
+
+// A range from the oldest group asks the same as one from time 0, so a publisher that answers
+// the FETCH delivers the backlog it holds.
+test.each(
+	[Version.DRAFT_18, Version.DRAFT_20, Version.DRAFT_22, Version.DRAFT_23].flatMap((version) =>
+		(
+			[
+				["time 0", { start: 0n }],
+				["the oldest group", {}],
+			] as const satisfies readonly (readonly [string, track.Range])[]
+		).map(([name, range]) => [name, version, range as track.Range] as const),
+	),
+)(
+	"a start of group 0 joins live with no filter and fetches the groups below Largest (from %s, draft %d)",
+	async (_name, version, range) => {
+		const pair = createMockTransportPair(ALPN.DRAFT_18);
+		const subscriber = new Subscriber({ session: new NativeSession(pair.server, version, true) });
+		const consumer = subscriber
+			.consume(Path.from("room"))
+			.track("video")
+			.subscribe(everyRange({ ...track.Subscription.default(), ranges: [range] }, { order: "ascending" }));
+		const peer = await nextStream(pair.client, version);
+		const ordered = consumer.ordered();
+		let fetch: Stream | undefined;
+		try {
+			expect(await peer.reader.u53()).toBe(Subscribe.id);
+			const msg = await Subscribe.decode(peer.reader, version);
+			expect(msg.filter).toEqual({ kind: "unfiltered" });
+			expect(msg.fill).toBeUndefined();
+			await peer.writer.u53(SubscribeOk.id);
+			await new SubscribeOk({ trackAlias: ALIAS, largest: { groupId: 2n, objectId: 1n } }).encode(
+				peer.writer,
+				version,
+			);
+			// Our publisher serves the filterless join from the start of the latest group.
+			await subscriber.handleGroup(
+				new GroupMessage({
+					trackAlias: ALIAS,
+					groupId: 2n,
+					subGroupId: 0n,
+					publisherPriority: 0,
+					flags: groupFlags(true),
+				}),
+				new Reader(undefined, encodeObjects([0, 0]), version),
+			);
+			// The reader waits on group 0, which only a FETCH can bring.
+			void ordered.nextGroup().catch(() => {});
+			fetch = await nextStream(pair.client, version);
+			expect(await fetch.reader.u53()).toBe(Fetch.id);
+			const { type } = await Fetch.decode(fetch.reader, version);
+			// One range for groups 0 and 1, below the live group 2.
+			if (type.kind === "standalone") {
+				expect(version).toBe(Version.DRAFT_18);
+				expect([type.start, type.end.group]).toEqual([{ group: 0n, object: 0n }, 1n]);
+			} else {
+				expect(type).toMatchObject({
+					kind: "filtered",
+					filter: { kind: "absolute", startGroup: 0n, startObject: 0n, endGroup: 1n },
+				});
+			}
+		} finally {
+			ordered.close();
+			fetch?.close();
+			peer.close();
+			consumer.close();
+		}
+	},
+);
+
+// No update re-asks a live join's range, so a reader from the oldest group joining it later reaches
+// the backlog through the copy's fills.
+test.each([Version.DRAFT_18, Version.DRAFT_20, Version.DRAFT_22])(
+	"a reader from the oldest group joining a live copy fetches the groups below Largest (draft %d)",
+	async (version) => {
+		const pair = createMockTransportPair(ALPN.DRAFT_18);
+		const subscriber = new Subscriber({ session: new NativeSession(pair.server, version, true) });
+		const video = subscriber.consume(Path.from("room")).track("video");
+		const live = video.subscribe(
+			withMax({ ...track.Subscription.default(), ranges: [{ start: { live: Duration.ZERO } }] }),
+		);
+		const peer = await nextStream(pair.client, version);
+		let oldest: track.Subscriber | undefined;
+		let fetch: Stream | undefined;
+		try {
+			expect(await peer.reader.u53()).toBe(Subscribe.id);
+			const msg = await Subscribe.decode(peer.reader, version);
+			expect(msg.filter).toEqual({ kind: "nextObject" });
+			await peer.writer.u53(SubscribeOk.id);
+			await new SubscribeOk({ trackAlias: ALIAS, largest: { groupId: 2n, objectId: 1n } }).encode(
+				peer.writer,
+				version,
+			);
+			await subscriber.handleGroup(
+				new GroupMessage({
+					trackAlias: ALIAS,
+					groupId: 3n,
+					subGroupId: 0n,
+					publisherPriority: 0,
+					flags: groupFlags(true),
+				}),
+				new Reader(undefined, encodeObjects([0, 0]), version),
+			);
+			// Draft 18 fetched the live group's head; any other stream is the backlog's.
+			if (version === Version.DRAFT_18) {
+				const head = await nextStream(pair.client, version);
+				expect(await head.reader.u53()).toBe(Fetch.id);
+				await Fetch.decode(head.reader, version);
+				await head.writer.u53(RequestError.id);
+				await new RequestError({ errorCode: 0x4, reasonPhrase: "no head" }).encode(head.writer, version);
+			}
+			oldest = video.subscribe({
+				...track.Subscription.default(),
+				ranges: [{}],
+			});
+			// The live group is held already; the next read misses the ones below it.
+			expect((await oldest.recvGroup())?.start).toBe(3n);
+			void oldest.recvGroup().catch(() => {});
+			fetch = await nextStream(pair.client, version);
+			expect(await fetch.reader.u53()).toBe(Fetch.id);
+			const { type } = await Fetch.decode(fetch.reader, version);
+			// One range for groups 0 and 1, below the live join at group 2.
+			if (type.kind === "standalone") {
+				expect(version).toBe(Version.DRAFT_18);
+				expect([type.start, type.end.group]).toEqual([{ group: 0n, object: 0n }, 1n]);
+			} else {
+				expect(type).toMatchObject({
+					kind: "filtered",
+					filter: { kind: "absolute", startGroup: 0n, startObject: 0n, endGroup: 1n },
+				});
+			}
+		} finally {
+			fetch?.close();
+			oldest?.close();
+			peer.close();
+			live.close();
+		}
+	},
+);
+
+// SUBSCRIBE_UPDATE carries no range here, so a finite end would hold the upstream copy short
+// once another reader widens the track's demand.
+test("a bounded subscription asks upstream from its start without an end", async () => {
+	const version = Version.DRAFT_22;
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
+	const subscriber = new Subscriber({ session: new NativeSession(pair.server, version, true) });
+	const consumer = subscriber
+		.consume(Path.from("room"))
+		.track("video")
+		.subscribe(
+			withMax({
+				...track.Subscription.default(),
+				ranges: [{ start: 4n, end: 9n }],
+				order: "ascending",
+				delay: { max: null },
+			}),
+		);
+	// The range reaches past the live edge TRACK_STATUS names, so it subscribes.
+	const status = await nextStream(pair.client, version);
+	expect(await status.reader.u53()).toBe(TrackStatusRequest.id);
+	await TrackStatusRequest.decode(status.reader, version);
+	await status.writer.u53(TrackStatusOk.id);
+	await new TrackStatusOk({ largest: { groupId: 5n, objectId: 0n } }).encode(status.writer, version);
+	const peer = await nextStream(pair.client, version);
+	try {
+		expect(await peer.reader.u53()).toBe(Subscribe.id);
+		const { filter } = await Subscribe.decode(peer.reader, version);
+		expect(filter).toEqual({ kind: "absolute", startGroup: 4n, startObject: 0n, endGroup: undefined });
+	} finally {
+		peer.close();
+		status.close();
+		consumer.close();
+	}
 });
 
 /**
@@ -1010,25 +1495,25 @@ test("early group waits for SUBSCRIBE_OK priority before track acceptance", asyn
  * unusable: the objects on the stream do not decode without the head the filter excluded,
  * and moq-lite cannot represent the hole at all. Delivering it would pass the group's sixth
  * frame off as the keyframe it opens with, so the group is dropped and the track resumes at
- * the next one. Our own publisher never opens such a stream; a draft-20 peer may.
+ * the next one. Our own publisher never opens such a stream; a draft-22 peer may.
  */
 test("a group served from partway through is dropped", async () => {
 	const { subscriber, track } = await subscribeTrack();
 
 	// FIRST_OBJECT clear, and the first object's delta is its absolute id.
 	const flags = groupFlags(false);
-	const header = new GroupMessage({ trackAlias: ALIAS, groupId: 3, subGroupId: 0, publisherPriority: 0, flags });
+	const header = new GroupMessage({ trackAlias: ALIAS, groupId: 3n, subGroupId: 0n, publisherPriority: 0, flags });
 	await subscriber.handleGroup(header, new Reader(undefined, encodeObjects([5, 0, 0]), VERSION));
 
 	// The next group is served whole, and it is the one the track delivers.
 	const whole = groupFlags(true);
 	await subscriber.handleGroup(
-		new GroupMessage({ trackAlias: ALIAS, groupId: 4, subGroupId: 0, publisherPriority: 0, flags: whole }),
+		new GroupMessage({ trackAlias: ALIAS, groupId: 4n, subGroupId: 0n, publisherPriority: 0, flags: whole }),
 		new Reader(undefined, encodeObjects([0, 0]), VERSION),
 	);
 
 	const group = await track.ordered().nextGroup();
-	expect(group?.sequence).toBe(4);
+	expect(group?.start).toBe(4n);
 
 	track.close();
 });
@@ -1043,14 +1528,14 @@ test("a clear FIRST_OBJECT at object 0 is the whole group", async () => {
 
 	const flags = groupFlags(false);
 	await subscriber.handleGroup(
-		new GroupMessage({ trackAlias: ALIAS, groupId: 3, subGroupId: 0, publisherPriority: 0, flags }),
+		new GroupMessage({ trackAlias: ALIAS, groupId: 3n, subGroupId: 0n, publisherPriority: 0, flags }),
 		new Reader(undefined, encodeObjects([0, 0]), VERSION),
 	);
 
 	const group = await track.ordered().nextGroup();
-	expect(group?.sequence).toBe(3);
+	expect(group?.start).toBe(3n);
 	if (!group) return;
-	expect(await group.readString()).toBe("object 0");
+	expect(await group.readFrame().then(frameText)).toBe("object 0");
 	expect(group.frameCount).toBe(2);
 
 	track.close();
@@ -1068,20 +1553,55 @@ test("an END_OF_GROUP status on a marked stream finishes the group", async () =>
 	// Objects 0..4, then object 5 as a zero-length END_OF_GROUP (0x3) status.
 	const objects = new Uint8Array([...encodeObjects([0, 0, 0, 0, 0]), 0, 0, 0x3]);
 	await subscriber.handleGroup(
-		new GroupMessage({ trackAlias: ALIAS, groupId: 3, subGroupId: 0, publisherPriority: 0, flags }),
+		new GroupMessage({ trackAlias: ALIAS, groupId: 3n, subGroupId: 0n, publisherPriority: 0, flags }),
 		new Reader(undefined, objects, VERSION),
 	);
 
 	const group = await track.ordered().nextGroup();
-	expect(group?.sequence).toBe(3);
+	expect(group?.start).toBe(3n);
 	if (!group) return;
 	for (let i = 0; i < 5; i++) {
-		expect(await group.readString()).toBe("object 0");
+		expect(await group.readFrame().then(frameText)).toBe("object 0");
 	}
 	expect(await group.readFrame()).toBeUndefined();
 	expect(await group.closed).toBeNull();
 
 	track.close();
+});
+
+/**
+ * Only the stream's end may follow an END_OF_GROUP or END_OF_TRACK status: an object past
+ * the final one makes the track malformed, rather than ending it or its group clean.
+ * Matches the Rust rule.
+ */
+test.each([
+	["END_OF_GROUP", [0], 0x3],
+	["END_OF_TRACK", [0], 0x4],
+	["a standalone END_OF_TRACK", [], 0x4],
+])("an object after %s is malformed", async (_, objects, status) => {
+	const { subscriber, track } = await subscribeTrack();
+
+	// The objects, the zero-length status object, then one more object.
+	const bytes = new Uint8Array([...encodeObjects(objects), 0, 0, status, ...encodeObjects([0])]);
+	const reader = new Reader(undefined, bytes, VERSION);
+	const stop = spyOn(reader, "stop");
+	await subscriber.handleGroup(
+		new GroupMessage({
+			trackAlias: ALIAS,
+			groupId: 3n,
+			subGroupId: 0n,
+			publisherPriority: 0,
+			flags: groupFlags(true),
+		}),
+		reader,
+	);
+
+	expect(stop).toHaveBeenCalledTimes(1);
+	const err = stop.mock.calls[0][0];
+	expect(err).toBeInstanceOf(StreamError);
+	expect((err as StreamError).code).toBe(StreamCode.MalformedTrack);
+	expect(track.closed.peek()).toBe(err as StreamError);
+	stop.mockRestore();
 });
 
 /**
@@ -1093,62 +1613,61 @@ test("a clear FIRST_OBJECT past object 0 is dropped", async () => {
 
 	const flags = groupFlags(false);
 	await subscriber.handleGroup(
-		new GroupMessage({ trackAlias: ALIAS, groupId: 3, subGroupId: 0, publisherPriority: 0, flags }),
+		new GroupMessage({ trackAlias: ALIAS, groupId: 3n, subGroupId: 0n, publisherPriority: 0, flags }),
 		new Reader(undefined, encodeObjects([3]), VERSION),
 	);
 
 	const whole = groupFlags(true);
 	await subscriber.handleGroup(
-		new GroupMessage({ trackAlias: ALIAS, groupId: 4, subGroupId: 0, publisherPriority: 0, flags: whole }),
+		new GroupMessage({ trackAlias: ALIAS, groupId: 4n, subGroupId: 0n, publisherPriority: 0, flags: whole }),
 		new Reader(undefined, encodeObjects([0]), VERSION),
 	);
 
 	const group = await track.ordered().nextGroup();
-	expect(group?.sequence).toBe(4);
+	expect(group?.start).toBe(4n);
 
 	track.close();
 });
 
 /**
- * Drafts 14-17 have no FIRST_OBJECT bit, so a subgroup that starts at the live edge
- * arrives with `firstObject` forced on and a non-zero first delta. That stream is the
- * in-progress group: drop it, keep the subscription, and deliver the next group, which
- * starts at object 0. A gap after an object was delivered still fails that group.
+ * A header-only stream with FIRST_OBJECT clear carries none of its group, so it is dropped
+ * like any headless stream. With the bit set, the same stream is an
+ * empty group. Matches the Rust rule.
  */
-test("a draft without FIRST_OBJECT drops a subgroup that starts mid-group", async () => {
-	const version = Version.DRAFT_16;
-	const { subscriber, track } = await subscribeTrack(version);
-
-	// The header cannot say otherwise on this draft: decode reports firstObject.
-	const whole = groupFlags(true);
-	await subscriber.handleGroup(
-		new GroupMessage({ trackAlias: ALIAS, groupId: 3, subGroupId: 0, publisherPriority: 0, flags: whole }),
-		new Reader(undefined, encodeObjects([2, 0]), version),
-	);
-	expect(track.latest()).toBeUndefined();
-	expect(track.closed.peek()).toBeUndefined();
+test.each([
+	[VERSION, false, [4]],
+	[VERSION, true, [4, 3]],
+])("draft %s with FIRST_OBJECT=%s: a header-only stream delivers %p", async (version, firstObject, expected) => {
+	// A budget, so the empty group outlives its successor's arrival.
+	const { subscriber, track } = await subscribeTrack({
+		version,
+		subscription: withMax({ delay: { max: Duration.millis(60_000) } }),
+	});
 
 	await subscriber.handleGroup(
-		new GroupMessage({ trackAlias: ALIAS, groupId: 4, subGroupId: 0, publisherPriority: 0, flags: whole }),
-		new Reader(undefined, encodeObjects([0, 0]), version),
+		new GroupMessage({
+			trackAlias: ALIAS,
+			groupId: 3n,
+			subGroupId: 0n,
+			publisherPriority: 0,
+			flags: groupFlags(firstObject),
+		}),
+		new Reader(undefined, new Uint8Array(), version),
 	);
-
-	const ordered = track.ordered();
-	const group = await ordered.nextGroup();
-	expect(group?.sequence).toBe(4);
-	expect(await group?.readString()).toBe("object 0");
-
 	await subscriber.handleGroup(
-		new GroupMessage({ trackAlias: ALIAS, groupId: 5, subGroupId: 0, publisherPriority: 0, flags: whole }),
-		new Reader(undefined, encodeObjects([0, 5]), version),
+		new GroupMessage({
+			trackAlias: ALIAS,
+			groupId: 4n,
+			subGroupId: 0n,
+			publisherPriority: 0,
+			flags: groupFlags(true),
+		}),
+		new Reader(undefined, encodeObjects([0]), version),
 	);
-	const gapped = await ordered.nextGroup();
-	expect(gapped?.sequence).toBe(5);
-	expect(await gapped?.readString()).toBe("object 0");
-	await expect(gapped?.readFrameSequence()).rejects.toThrow(/object IDs must start at 0/);
-	expect(track.closed.peek()).toBeUndefined();
 
-	ordered.close();
+	// This tests stream framing, independent of gaps below these groups. An ordered
+	// subscription with this budget would wait for the unreceived groups 0..2.
+	for (const key of expected) expect((await track.recvGroup())?.start).toBe(BigInt(key));
 	track.close();
 });
 
@@ -1161,15 +1680,106 @@ test("a group that claims its first object must start at zero", async () => {
 	const { subscriber, track } = await subscribeTrack();
 
 	const flags = groupFlags(true);
-	const header = new GroupMessage({ trackAlias: ALIAS, groupId: 3, subGroupId: 0, publisherPriority: 0, flags });
+	const header = new GroupMessage({ trackAlias: ALIAS, groupId: 3n, subGroupId: 0n, publisherPriority: 0, flags });
 	await subscriber.handleGroup(header, new Reader(undefined, encodeObjects([5, 0, 0]), VERSION));
 
 	const group = await track.ordered().nextGroup();
 	expect(group).toBeDefined();
 	if (!group) return;
-	await expect(group.readFrameSequence()).rejects.toThrow(/object IDs must start at 0/);
+	await expect(group.readFrameIndex()).rejects.toThrow(/object IDs must start at 0/);
 
 	track.close();
+});
+
+for (const [name, firstObject, bytes] of [
+	["the first object ID", false, []],
+	["the first object", true, []],
+	["the first payload after peeking object zero", false, [0]],
+] as const) {
+	test(`unsubscribing stops a subgroup stalled before ${name}`, async () => {
+		const { subscriber, track } = await subscribeTrack();
+		const opened = Promise.withResolvers<Tail>();
+		const open = Tail.prototype.open;
+		const opening = spyOn(Tail.prototype, "open").mockImplementation(function (this: Tail, key) {
+			opened.resolve(this);
+			return open.call(this, key);
+		});
+		const cancelled = jest.fn();
+		let controller: ReadableStreamDefaultController<Uint8Array>;
+		const readable = new ReadableStream<Uint8Array>({
+			start(value) {
+				controller = value;
+			},
+			cancel: cancelled,
+		});
+		const reader = new Reader(readable, new Uint8Array(bytes), VERSION);
+		const header = new GroupMessage({
+			trackAlias: ALIAS,
+			groupId: 3n,
+			subGroupId: 0n,
+			publisherPriority: 0,
+			flags: groupFlags(firstObject),
+		});
+		const handled = subscriber.handleGroup(header, reader);
+		onTestFinished(async () => {
+			track.close();
+			if (cancelled.mock.calls.length === 0) controller.close();
+			await handled;
+			opening.mockRestore();
+		});
+		const tail = await opened.promise;
+		track.close();
+		await handled;
+		expect(cancelled).toHaveBeenCalledTimes(1);
+		// A completed handler must also release the live Tail entry, not just stop its reader.
+		await tail.settle(() => true, new Once<null>());
+	});
+}
+
+// The relay forwards a withdrawn route's END_OF_TRACK just as the viewer's own unsubscribe
+// closes the track, so the marker lands on a track that already ended. The track is gone, not
+// the publisher wrong, so the session stays up for the route that replaces it.
+test("an END_OF_TRACK after the track closed locally leaves the session open", async () => {
+	const { subscriber, track, pair } = await subscribeTrack();
+	const close = spyOn(pair.server, "close");
+	const opened = Promise.withResolvers<void>();
+	const open = Tail.prototype.open;
+	const opening = spyOn(Tail.prototype, "open").mockImplementation(function (this: Tail, key) {
+		opened.resolve();
+		return open.call(this, key);
+	});
+	const ended = Promise.withResolvers<void>();
+	// Restored even when an assertion or a wait below fails, so no other test runs through the spies.
+	onTestFinished(() => {
+		ended.resolve();
+		opening.mockRestore();
+		close.mockRestore();
+	});
+	// A standalone END_OF_TRACK at object 0, whose stream has not ended yet.
+	const readable = new ReadableStream<Uint8Array>({
+		start(controller) {
+			controller.enqueue(new Uint8Array([0, 0, 4]));
+			void ended.promise.then(() => controller.close());
+		},
+	});
+	const reader = new Reader(readable, undefined, VERSION);
+	const handled = subscriber.handleGroup(
+		new GroupMessage({
+			trackAlias: ALIAS,
+			groupId: 3n,
+			subGroupId: 0n,
+			publisherPriority: 0,
+			flags: groupFlags(true),
+		}),
+		reader,
+	);
+	await opened.promise;
+	// Let the handler decode the marker and wait for its stream to end.
+	for (let i = 0; i < 10; i++) await yieldNow();
+	track.close();
+	await handled;
+
+	expect(close).not.toHaveBeenCalled();
 });
 
 test("every object in a chunk reaches the reader before it wakes", async () => {
@@ -1177,8 +1787,8 @@ test("every object in a chunk reaches the reader before it wakes", async () => {
 
 	const header = new GroupMessage({
 		trackAlias: ALIAS,
-		groupId: 3,
-		subGroupId: 0,
+		groupId: 3n,
+		subGroupId: 0n,
 		publisherPriority: 0,
 		flags: groupFlags(true),
 	});
@@ -1193,86 +1803,18 @@ test("every object in a chunk reaches the reader before it wakes", async () => {
 
 	const group = await track.ordered().nextGroup();
 	if (!group) throw new Error("no group");
-	expect(await group.readString()).toBe("object 0");
+	expect(await group.readFrame().then(frameText)).toBe("object 0");
 	expect(group.frameCount).toBe(10);
 
 	await handled;
 	track.close();
 });
 
-// Hold the actual legacy cancellation write so returning demand lands in the teardown gap.
-test("returning demand survives a blocked unsubscribe", async () => {
-	const version = Version.DRAFT_16;
-	const pair = createMockTransportPair(ALPN.DRAFT_16);
-	const control = await Stream.open(pair.server, { version });
-	const session = new ControlStreamAdapter(pair.server, control, version, 100n, true);
-	void session.run().catch(() => void 0);
-	const subscriber = new Subscriber({ session });
-	const peer = await nextStream(pair.client);
-	if (!peer) throw new Error("missing control stream");
-	peer.reader.version = version;
-	peer.writer.version = version;
-
-	const cancelStarted = Promise.withResolvers<void>();
-	const releaseCancel = Promise.withResolvers<void>();
-	const oldClosed = Promise.withResolvers<void>();
-	const open = session.openBi.bind(session);
-	const opening = spyOn(session, "openBi").mockImplementationOnce(() => {
-		const stream = open();
-		const write = stream.writer.u53.bind(stream.writer);
-		spyOn(stream.writer, "u53").mockImplementation(async (value) => {
-			if (value === Unsubscribe.id) {
-				cancelStarted.resolve();
-				await releaseCancel.promise;
-			}
-			await write(value);
-		});
-		const close = stream.close.bind(stream);
-		spyOn(stream, "close").mockImplementation(() => {
-			close();
-			oldClosed.resolve();
-		});
-		return stream;
-	});
-
-	const broadcast = subscriber.consume(Path.from("room"));
-	const first = broadcast.track("video").subscribe();
-	expect(await peer.reader.u53()).toBe(Subscribe.id);
-	const request = await Subscribe.decode(peer.reader, version);
-	await peer.writer.u53(SubscribeOk.id);
-	await new SubscribeOk({ requestId: request.requestId, trackAlias: ALIAS }).encode(peer.writer, version);
-
-	// Receiving a group proves setup has accepted the track before demand disappears.
-	await subscriber.handleGroup(
-		new GroupMessage({
-			trackAlias: ALIAS,
-			groupId: 0,
-			subGroupId: 0,
-			publisherPriority: 0,
-			flags: groupFlags(true),
-		}),
-		new Reader(undefined, encodeObjects([0]), VERSION),
-	);
-	const ordered = first.ordered();
-	expect(await ordered.nextGroup()).toBeDefined();
-	ordered.close();
-	first.close();
-	await cancelStarted.promise;
-	const returned = broadcast.track("video").subscribe();
-	releaseCancel.resolve();
-	await oldClosed.promise;
-	expect(returned.closed.peek()).toBeUndefined();
-	expect(opening).toHaveBeenCalledTimes(2);
-	returned.close();
-	broadcast.close();
-	session.close();
-});
-
 test("local readers filter hidden unsolicited namespaces from a legacy peer", async () => {
-	const pair = createMockTransportPair(ALPN.DRAFT_19);
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
 	const subscriber = new Subscriber({ session: new NativeSession(pair.server, VERSION, true) });
-	const plain = subscriber.announced();
-	const opted = subscriber.announced(undefined, { hidden: true });
+	const plain = subscriber.routes();
+	const opted = subscriber.routes(undefined, { hidden: true });
 	const handlers: Promise<void>[] = [];
 	const streams: Stream[] = [];
 	for (const path of [".stats/node", "visible"]) {
@@ -1311,8 +1853,8 @@ test("object extension limit accepts 64 KiB and stops one byte over before readi
 			const stop = spyOn(reader, "stop");
 			const header = new GroupMessage({
 				trackAlias: ALIAS,
-				groupId: 3,
-				subGroupId: 0,
+				groupId: 3n,
+				subGroupId: 0n,
 				publisherPriority: 0,
 				flags: { ...groupFlags(true), hasExtensions: true },
 			});
@@ -1321,7 +1863,7 @@ test("object extension limit accepts 64 KiB and stops one byte over before readi
 				expect(stop.mock.calls).toEqual([]);
 				const group = await track.ordered().nextGroup();
 				expect(group?.frameCount).toBe(first ? 1 : 2);
-				expect(await group?.readString()).toBe("*");
+				expect(await group?.readFrame().then(frameText)).toBe("*");
 			} else {
 				expect(stop).toHaveBeenCalledTimes(1);
 				const err = stop.mock.calls[0][0];
@@ -1332,4 +1874,261 @@ test("object extension limit accepts 64 KiB and stops one byte over before readi
 			track.close();
 		}
 	}
+});
+
+test("a more specific unnamed announcement replaces the consumed source", async () => {
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
+	const subscriber = new Subscriber({ session: new NativeSession(pair.server, VERSION, true) });
+	const announced = subscriber.routes();
+	await acceptSubscribeNamespace(pair.client);
+	const pool = Path.from("pool");
+	const job = Path.from("pool/job");
+	const broadStream = await Stream.open(pair.server, { version: VERSION });
+	const broad = subscriber.runPublishNamespace(
+		new PublishNamespace({ requestId: 0n, trackNamespace: pool }),
+		broadStream,
+	);
+	await announced.next();
+	const broadPeer = await nextStream(pair.client);
+	await broadPeer.reader.u53();
+	await RequestOk.decode(broadPeer.reader, VERSION);
+	const held = subscriber.consume(job);
+	const specificStream = await Stream.open(pair.server, { version: VERSION });
+	const specific = subscriber.runPublishNamespace(
+		new PublishNamespace({ requestId: 2n, trackNamespace: job }),
+		specificStream,
+	);
+	await announced.next();
+	const specificPeer = await nextStream(pair.client);
+	await specificPeer.reader.u53();
+	await RequestOk.decode(specificPeer.reader, VERSION);
+	const fresh = subscriber.consume(job);
+	expect(fresh.closed).not.toBe(held.closed);
+	expect(held.closed.peek()).toBeUndefined();
+	specificPeer.close();
+	await specific;
+	await announced.next();
+	const fallback = subscriber.consume(job);
+	expect(fallback.closed).toBe(held.closed);
+	broadPeer.close();
+	await broad;
+	for (const consumer of [held, fresh, fallback]) consumer.close();
+	announced.close();
+});
+
+for (const version of [Version.DRAFT_18, Version.DRAFT_20, Version.DRAFT_22, Version.DRAFT_23]) {
+	test(`status zero without the end bit delivers an empty object and continues (${version})`, async () => {
+		const { subscriber, track } = await subscribeTrack({ version });
+		onTestFinished(() => track.close());
+		const message = new GroupMessage({
+			trackAlias: ALIAS,
+			groupId: 0n,
+			subGroupId: 0n,
+			publisherPriority: 0,
+			flags: { ...groupFlags(true), hasEnd: false },
+		});
+		// Empty normal object, a nonempty successor, then explicit group end.
+		await subscriber.handleGroup(
+			message,
+			new Reader(undefined, new Uint8Array([0, 0, 0, 0, 1, 42, 0, 0, 3]), version),
+		);
+		const group = await track.ordered().nextGroup();
+		expect((await group?.readFrame())?.payload).toEqual(new Uint8Array());
+		expect((await group?.readFrame())?.payload).toEqual(new Uint8Array([42]));
+		expect(await group?.readFrame()).toBeUndefined();
+	});
+}
+
+/**
+ * A request on another stream can overtake a cancel, so a peer that refuses overlapping
+ * requests (PREFIX_OVERLAP) would see the broader one beside the narrower one it replaces.
+ * It goes out only once the peer has ended the narrower one's stream.
+ */
+test("a request overlapping one on its way out waits for the peer to end it", async () => {
+	const version = Version.DRAFT_22;
+	const pair = createMockTransportPair(ALPN.DRAFT_22);
+	const session = new NativeSession(pair.server, version, true);
+	const subscriber = new Subscriber({ session });
+
+	const narrow = subscriber.routes(Path.from("a/b"));
+	const stream = await acceptSubscribeNamespace(pair.client, version);
+	await inlineNamespace(stream, Path.from("x"), undefined, version);
+	expect(await narrow.next()).toMatchObject({ prefix: Path.from("a/b/x"), kind: "start" });
+
+	// A request still open is no blocker, and hears the narrower one's route go at once.
+	const watcher = subscriber.routes(Path.from("a/b"));
+	const watching = await acceptSubscribeNamespace(pair.client, version);
+	expect(await watcher.next()).toMatchObject({ prefix: Path.from("a/b/x"), kind: "start" });
+	narrow.close();
+	const broad = subscriber.routes(Path.from("a"));
+	expect(await watcher.next()).toMatchObject({ prefix: Path.from("a/b/x"), kind: "offline" });
+
+	// Draft 22 cancels with a reset, and the broader request waits on the peer's half.
+	expect(stream.reader.done()).rejects.toMatchObject({ code: StreamCode.Cancel });
+	const incoming = pair.client.incomingBidirectionalStreams.getReader();
+	let sent = false;
+	const opened = incoming.read().then((next) => {
+		sent = true;
+		return next;
+	});
+
+	// The closed reader is still registered meanwhile, and hears nothing more.
+	await inlineNamespace(watching, Path.from("y"), undefined, version);
+	expect(await watcher.next()).toMatchObject({ prefix: Path.from("a/b/y"), kind: "start" });
+	expect(sent).toBe(false);
+
+	stream.writer.close();
+	const next = await opened;
+	incoming.releaseLock();
+	if (next.done) throw new Error("the broader SUBSCRIBE_NAMESPACE never went out");
+	const asked = new Stream({ readable: next.value.readable, writable: next.value.writable, version });
+	await asked.reader.u53();
+	expect((await SubscribeNamespace.decode(asked.reader, version)).namespace).toBe(Path.from("a"));
+
+	watcher.close();
+	broad.close();
+	session.close();
+});
+
+/** Answer the next SUBSCRIBE_NAMESPACE with REQUEST_OK, carrying `activeCount` when given. */
+async function answerCounted(transport: WebTransport, activeCount: number | undefined): Promise<Stream> {
+	const stream = await nextStream(transport);
+	await stream.reader.u53();
+	await SubscribeNamespace.decode(stream.reader, VERSION);
+	const parameters = new Parameters();
+	parameters.activeCount = activeCount;
+	await stream.writer.u53(RequestOk.id);
+	await new RequestOk({ parameters }).encode(stream.writer, VERSION);
+	return stream;
+}
+
+/** The session closes with PROTOCOL_VIOLATION, not a clean code. */
+async function violationClosed(pair: ReturnType<typeof createMockTransportPair>) {
+	expect((await pair.server.closed).closeCode).toBe(new ProtocolViolation("").code);
+}
+
+const yieldTask = () => yieldNow();
+
+/** MoQ Active Count: the consumer syncs once the counted NAMESPACEs are read. */
+test("counted NAMESPACEs sync", async () => {
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
+	const session = new NativeSession(pair.server, VERSION, true);
+	const subscriber = new Subscriber({ session, activeCount: true });
+
+	const announced = subscriber.routes();
+	const subscription = await answerCounted(pair.client, 2);
+	await inlineNamespace(subscription, Path.from("a"));
+	expect(await announced.next()).toMatchObject({ prefix: Path.from("a"), kind: "start" });
+	const b = announced.next();
+	await yieldTask();
+	expect(announced.synced.peek()).toBe(false);
+
+	await inlineNamespace(subscription, Path.from("b"));
+	expect(await b).toMatchObject({ prefix: Path.from("b"), kind: "start" });
+	await yieldTask();
+	// Still handling the last of them.
+	expect(announced.synced.peek()).toBe(false);
+	void announced.next();
+	await yieldTask();
+	expect(announced.synced.peek()).toBe(true);
+	announced.close();
+});
+
+/** Without MoQ Active Count, REQUEST_OK is the best boundary there is. */
+test("an uncounted answer syncs on the OK", async () => {
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
+	const session = new NativeSession(pair.server, VERSION, true);
+	const subscriber = new Subscriber({ session });
+
+	const announced = subscriber.routes();
+	await yieldTask();
+	expect(announced.synced.peek()).toBe(false);
+	await acceptSubscribeNamespace(pair.client);
+	await yieldTask();
+	expect(announced.synced.peek()).toBe(true);
+	announced.close();
+});
+
+/** A count the negotiation did not promise, or a missing one it did, breaks the extension. */
+test("an ACTIVE_COUNT that does not match the negotiation closes the session", async () => {
+	for (const [negotiated, count] of [
+		[true, undefined],
+		[false, 0],
+	] as const) {
+		const pair = createMockTransportPair(ALPN.DRAFT_18);
+		const session = new NativeSession(pair.server, VERSION, true);
+		const subscriber = new Subscriber({ session, quic: pair.server, activeCount: negotiated });
+		const warn = spyOn(console, "warn").mockImplementation(() => void 0);
+		onTestFinished(() => warn.mockRestore());
+
+		subscriber.routes();
+		await answerCounted(pair.client, count);
+		await violationClosed(pair);
+	}
+});
+
+/** A violation on a namespace subscription closes the session through its request, once. */
+test("a namespace subscription closes the session once over a violation", async () => {
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
+	const session = new NativeSession(pair.server, VERSION, true);
+	const subscriber = new Subscriber({ session, quic: pair.server, activeCount: true });
+	const warn = spyOn(console, "warn").mockImplementation(() => void 0);
+	onTestFinished(() => warn.mockRestore());
+	const close = spyOn(pair.server, "close");
+
+	subscriber.routes();
+	await answerCounted(pair.client, undefined);
+	await violationClosed(pair);
+	await yieldTask();
+	expect(close.mock.calls.filter(([info]) => info?.closeCode !== undefined)).toHaveLength(1);
+});
+
+/** A counted set cut short, by a NAMESPACE_DONE or the stream ending, is the peer's fault. */
+test.each(["done", "fin"] as const)("a counted set cut short by %s closes the session", async (cut) => {
+	{
+		const pair = createMockTransportPair(ALPN.DRAFT_18);
+		const session = new NativeSession(pair.server, VERSION, true);
+		const subscriber = new Subscriber({ session, quic: pair.server, activeCount: true });
+		const warn = spyOn(console, "warn").mockImplementation(() => void 0);
+		onTestFinished(() => warn.mockRestore());
+
+		subscriber.routes();
+		const subscription = await answerCounted(pair.client, 2);
+		await inlineNamespace(subscription, Path.from("a"));
+		if (cut === "done") {
+			// The type alone is the violation, so the session may close before the rest is written.
+			await subscription.writer.u53(SubscribeNamespaceEntryDone.id);
+			await new SubscribeNamespaceEntryDone({ suffix: Path.from("a") })
+				.encode(subscription.writer, VERSION)
+				.catch(() => undefined);
+		} else {
+			subscription.writer.close();
+		}
+		await violationClosed(pair);
+	}
+});
+
+test("a subscriber budget is not sent on moq-transport", async () => {
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
+	const subscriber = new Subscriber({ session: new NativeSession(pair.server, VERSION, true) });
+	const track = subscriber
+		.consume(Path.from("room"))
+		.track("video")
+		.subscribe(withMax({ delay: { max: Duration.millis(250) } }));
+	const peer = await nextStream(pair.client);
+	expect(await peer.reader.u53()).toBe(Subscribe.id);
+	// The publisher refuses a parameter it does not define, so decoding proves there is none.
+	await Subscribe.decode(peer.reader, VERSION);
+	await peer.writer.u53(SubscribeOk.id);
+	await new SubscribeOk({ trackAlias: ALIAS }).encode(peer.writer, VERSION);
+	await track.info();
+	// Only the priority change is worth an update; the wider budget is not on the wire.
+	const tolerant = track.fork(withMax({ delay: { max: Duration.millis(900) }, priority: 9 }));
+	expect(await peer.reader.u53()).toBe(SubscribeUpdate.id);
+	const update = await SubscribeUpdate.decode(peer.reader, VERSION);
+	expect(update.parameters.vars.has(0x915c6n)).toBeFalse();
+	expect(update.parameters.subscriberPriority).toBe(127 - 9);
+	tolerant.close();
+	track.close();
+	peer.close();
 });

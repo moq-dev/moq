@@ -1,21 +1,24 @@
-use crate::{auth, cluster};
+use crate::{auth, cluster, incoming::Incoming, refusals::RefusalKind};
 
-use axum::http;
-use moq_tokio::server::Request;
+use futures::FutureExt as _;
+use tracing::Instrument;
+use tracing::instrument::WithSubscriber;
 
-/// An error carrying the HTTP status to send when closing the request.
+/// An admission refusal carrying the session code to close the request with.
 ///
 /// Used only on the pre-accept auth path so the caller can close once with
 /// the right code instead of sprinkling close/return at each failure site.
-struct StatusError {
-	status: http::StatusCode,
+struct Rejection {
+	code: moq_net::SessionError,
+	refusal: Option<RefusalKind>,
 	source: anyhow::Error,
 }
 
-impl From<auth::Error> for StatusError {
+impl From<auth::Error> for Rejection {
 	fn from(err: auth::Error) -> Self {
 		Self {
-			status: (&err).into(),
+			code: (&err).into(),
+			refusal: Some((&err).into()),
 			source: err.into(),
 		}
 	}
@@ -26,82 +29,178 @@ impl From<auth::Error> for StatusError {
 /// Build with [`new`](Self::new), attach the optional knobs, then call
 /// [`run`](Self::run) to admit the request through its lease, wire up
 /// publish/subscribe origins, and serve the session until it closes.
-pub struct Connection {
-	/// A numeric identifier for logging.
-	id: u64,
-	/// The raw QUIC/WebTransport request to accept or reject.
-	request: Request,
-	/// The cluster state used to resolve origins.
-	cluster: cluster::Cluster,
-	/// Where the session's grant comes from.
-	auth: auth::Auth,
-	/// Relay-wide shutdown broadcast: when it fires, the session is drained with
-	/// a GOAWAY instead of being cut off.
-	shutdown: crate::shutdown::Observer,
-	/// Live sessions on this node, so an operator can list and nudge this one.
-	sessions: Option<crate::session::Registry>,
+pub struct Connection(Request);
+
+/// The requests a [`Connection`] serves: a moq-tokio one, or an in-memory accepted
+/// session with `test-support`. An io_uring worker's runs through [`Serving`] itself,
+/// since its future is not `Send`.
+#[cfg_attr(
+	feature = "test-support",
+	expect(
+		clippy::large_enum_variant,
+		reason = "the in-memory variant exists only in tests, and each session holds one Connection"
+	)
+)]
+enum Request {
+	Tokio(Serving<moq_tokio::server::Request>),
+	#[cfg(feature = "test-support")]
+	Accepted(Serving<crate::incoming::Accepted>),
 }
 
 impl Connection {
 	/// Wrap an accepted request, resolving origins through `cluster` and
 	/// its grant through `auth`.
-	pub fn new(request: Request, cluster: cluster::Cluster, auth: auth::Auth) -> Self {
-		Self {
-			id: 0,
-			request,
-			cluster,
-			auth,
-			shutdown: crate::shutdown::Observer::disabled(),
-			sessions: None,
-		}
+	pub fn new(request: moq_tokio::server::Request, cluster: cluster::Cluster, auth: auth::Auth) -> Self {
+		Self(Request::Tokio(Serving::new(request, cluster, auth)))
+	}
+
+	/// Wrap an in-memory accepted session, as [`new`](Self::new) does a moq-tokio request.
+	#[cfg(feature = "test-support")]
+	pub fn accepted(request: crate::incoming::Accepted, cluster: cluster::Cluster, auth: auth::Auth) -> Self {
+		Self(Request::Accepted(Serving::new(request, cluster, auth)))
 	}
 
 	/// Set the identifier this connection logs under. Defaults to 0.
-	pub fn with_id(mut self, id: u64) -> Self {
-		self.id = id;
-		self
+	pub fn with_id(self, id: u64) -> Self {
+		self.map(|lifecycle| lifecycle.with_id(id))
 	}
 
 	/// Attach the relay-wide shutdown broadcast so the session drains with a
 	/// GOAWAY when it fires. Without it the session is cut off on process exit.
-	pub fn with_shutdown(mut self, shutdown: crate::shutdown::Observer) -> Self {
-		self.shutdown = shutdown;
-		self
+	pub fn with_shutdown(self, shutdown: crate::shutdown::Observer) -> Self {
+		self.map(|lifecycle| lifecycle.with_shutdown(shutdown))
 	}
 
 	/// Register this session in the node's live table after it is admitted.
 	/// Without it the session is served but cannot be listed or nudged.
-	pub fn with_sessions(mut self, sessions: crate::session::Registry) -> Self {
-		self.sessions = Some(sessions);
+	pub fn with_sessions(self, sessions: crate::session::Registry) -> Self {
+		self.map(|lifecycle| lifecycle.with_sessions(sessions))
+	}
+
+	/// Admits and serves this connection until it closes, then logs the close. A panic
+	/// ends only this connection, as an error.
+	pub fn run(self) -> impl std::future::Future<Output = ()> + Send {
+		// Picked before the task is built, so the task never holds the admission request:
+		// [`Serving::run`] boxes it into the startup future, freed once the session starts.
+		let Self(request) = self;
+		match request {
+			#[cfg(not(feature = "test-support"))]
+			Request::Tokio(serving) => serving.run(),
+			#[cfg(feature = "test-support")]
+			Request::Tokio(serving) => futures::future::Either::Left(serving.run()),
+			#[cfg(feature = "test-support")]
+			Request::Accepted(serving) => futures::future::Either::Right(serving.run()),
+		}
+	}
+
+	fn map(self, lifecycle: impl FnOnce(Lifecycle) -> Lifecycle) -> Self {
+		let Self(request) = self;
+		Self(match request {
+			Request::Tokio(serving) => Request::Tokio(serving.map(lifecycle)),
+			#[cfg(feature = "test-support")]
+			Request::Accepted(serving) => Request::Accepted(serving.map(lifecycle)),
+		})
+	}
+}
+
+/// A [`Connection`] over any [`Incoming`] request, including an io_uring worker's.
+pub(crate) struct Serving<R: Incoming> {
+	request: R,
+	lifecycle: Lifecycle,
+}
+
+/// Shared owner of admission, supervision and the connection's log span.
+#[derive(Clone)]
+pub(crate) struct Lifecycle {
+	id: u64,
+	span: tracing::Span,
+	remote: Option<std::net::SocketAddr>,
+	cluster: cluster::Cluster,
+	auth: auth::Auth,
+	shutdown: crate::shutdown::Observer,
+	sessions: Option<crate::session::Registry>,
+}
+
+impl<R: Incoming> Serving<R> {
+	/// Wrap an accepted request, resolving origins through `cluster` and
+	/// its grant through `auth`.
+	pub(crate) fn new(request: R, cluster: cluster::Cluster, auth: auth::Auth) -> Self {
+		Self {
+			lifecycle: Lifecycle::new(cluster, auth, request.remote()),
+			request,
+		}
+	}
+
+	/// Configure the session's bookkeeping, as [`Connection`]'s builders do.
+	pub(crate) fn map(mut self, lifecycle: impl FnOnce(Lifecycle) -> Lifecycle) -> Self {
+		self.lifecycle = lifecycle(self.lifecycle);
 		self
 	}
 
-	/// Admits and serves this connection until it closes.
-	#[tracing::instrument("conn", skip_all, fields(id = self.id, remote = self.request.remote_addr().map(tracing::field::display), session = tracing::field::Empty))]
-	pub async fn run(self) -> anyhow::Result<()> {
-		let (lease, registration) = match self.admit().await {
+	/// See [`Connection::run`].
+	pub(crate) fn run(self) -> impl std::future::Future<Output = ()> {
+		let Self { request, lifecycle } = self;
+		let shared = request.shared().cloned();
+		// Boxed before the task is built, so it is freed once the session starts: the task holds
+		// what it captures, and any future it awaits inline, for the connection's whole life,
+		// and starting takes several times the memory serving does.
+		let start = Box::pin(Self::start(request, lifecycle.clone()));
+		async move {
+			match lifecycle.isolate(start).await {
+				Ok(supervision) => lifecycle.serve(shared.as_ref(), supervision).await,
+				Err(err) => lifecycle.closed(Err(err)),
+			}
+		}
+	}
+
+	/// Admit the request and answer its SETUP, returning the session's supervision.
+	async fn start(mut request: R, lifecycle: Lifecycle) -> anyhow::Result<Supervision> {
+		// Only this relay's origin holds its identity, so a session declaring it is this
+		// relay dialing itself under a spelling its self filter missed. Every route
+		// from it would be dropped as reflected, so refuse it rather than serve it.
+		if let Some(id) = request
+			.declared_node()
+			.filter(|id| lifecycle.cluster.origin.is_own(*id))
+		{
+			request.reject(moq_net::SessionError::Internal).await;
+			anyhow::bail!(
+				"refused a session declaring this relay's own identity {id}: a cluster peer URL reaches this relay itself"
+			);
+		}
+		let shared = request.shared().cloned();
+		let admit = {
+			let admission = request.admission(&lifecycle.auth);
+			let pacer = request.pacer();
+			let lifecycle = lifecycle.clone();
+			async move { lifecycle.admit(admission, pacer).await }
+		};
+		// Abandoned at the drain deadline, so the deadline bounds this task and its
+		// socket like it bounds a session, and at the handshake deadline, so a peer
+		// cannot hold the connection open behind a decision that never comes.
+		// Boxed: the admission future is large, and nesting it inline overflows debug stacks.
+		let admitted = tokio::select! {
+			biased;
+			admitted = Box::pin(lifecycle.on(shared.as_ref(), admit)) => admitted?,
+			() = request.expired() => {
+				lifecycle.cluster.shared.refusals.record(RefusalKind::Unavailable);
+				return Err(anyhow::Error::new(moq_net::Error::Timeout).context("admission timed out"));
+			}
+		};
+		let (admitted, registration) = match admitted {
 			Ok(admitted) => admitted,
 			Err(err) => {
-				let reject = match err.status {
-					http::StatusCode::UNAUTHORIZED => moq_tokio::server::Reject::Unauthorized,
-					http::StatusCode::FORBIDDEN => moq_tokio::server::Reject::Forbidden,
-					status => moq_tokio::server::Reject::App(status.as_u16()),
-				};
-				let _ = self.request.reject(reject).await;
+				request.reject(err.code).await;
 				return Err(err.source);
 			}
 		};
 
-		let transport = self.request.transport();
-		let role = self.request.role();
-		let cluster_peer = self.request.peer_identity().is_some() || cluster::Cluster::is_lan_path(self.request.path());
-		let grants = match authorize(&self.cluster, lease.token(), role, cluster_peer, &transport) {
-			Ok(grants) => grants,
-			Err(err) => {
-				let _ = self.request.reject(moq_tokio::server::Reject::Forbidden).await;
-				return Err(err);
-			}
-		};
+		let transport = request.transport();
+		let cluster::Admitted {
+			lease,
+			publisher,
+			subscriber,
+			stats,
+		} = admitted;
 
 		// Accept the connection.
 		// NOTE: subscribe and publish seem backwards because of how relays work.
@@ -110,159 +209,252 @@ impl Connection {
 		//
 		// moq-net defaults the unset side to a fresh no-op origin, which is fine for a
 		// publish-only or subscribe-only session.
-		let lease = lease.with_stats(grants.stats.clone());
-		let mut request = self.request.with_stats(grants.stats);
-		if let Some(subscribe) = grants.subscribe {
-			request = request.with_publisher(subscribe);
+		let mut request = request.with_stats(stats).with_limits(lifecycle.cluster.limits(&lease));
+		if let Some(subscriber) = subscriber {
+			request = request.with_publisher(subscriber);
 		}
-		if let Some(publish) = grants.publish {
-			request = request.with_subscriber(publish);
+		if let Some(publisher) = publisher {
+			request = request.with_subscriber(publisher);
 		}
-		let session = request.ok().await?;
+		// A grant that no longer holds is refused, so the session records why it ended.
+		let lease = match lease.preparing(request.auth(), request.requests(), request.role()) {
+			Ok(lease) => lease,
+			Err(err) => {
+				request.reject(moq_net::SessionError::from(&err)).await;
+				return Err(err.into());
+			}
+		};
+		// Before SETUP OK, so the first requests see them: a peer's wider limits, and the
+		// caps the window then opens under. Other transports keep their own limits.
+		let request = request.with_quic_limits(lifecycle.cluster.quic_limits(&lease))?;
+		let serving = lifecycle.shutdown.serve();
+		// Bounded too: a peer that stalls the SETUP reply must not outlive the relay.
+		// Abandoning the reply refuses the session with the timeout code, which its stats count.
+		let expired = {
+			let shutdown = lifecycle.shutdown.clone();
+			lifecycle.on(shared.as_ref(), async move { shutdown.expired().await })
+		};
+		let (session, driver) = tokio::select! {
+			biased;
+			_ = expired => anyhow::bail!("the SETUP reply was still pending at the drain deadline"),
+			reply = request.ok() => reply?,
+		};
 
 		tracing::info!(version = %session.version(), %transport, "negotiated");
+		// Joined rather than awaited in turn, for a driver that runs only when polled. A
+		// spawned driver's panic still surfaces here, so it cannot look like cancellation.
+		// Mapped, not awaited in an async block, which would hold a second copy of the
+		// session's state beside the one `supervise` holds.
+		Ok(
+			futures::future::join(supervise(session, lease, serving, registration), R::drive(driver))
+				.map(|(result, driven)| {
+					driven?;
+					result
+				})
+				.boxed(),
+		)
+	}
+}
 
-		supervise(session, lease, self.shutdown.clone(), registration).await
+/// A started session's supervision, which runs until the session closes.
+type Supervision = futures::future::BoxFuture<'static, anyhow::Result<()>>;
+
+/// The span every line about one connection logs under, on whichever runtime emits it.
+fn span(id: u64, remote: Option<std::net::SocketAddr>) -> tracing::Span {
+	tracing::info_span!(
+		"conn",
+		id,
+		remote = remote.map(tracing::field::display),
+		session = tracing::field::Empty,
+		implementation = tracing::field::Empty
+	)
+}
+
+impl Lifecycle {
+	fn new(cluster: cluster::Cluster, auth: auth::Auth, remote: Option<std::net::SocketAddr>) -> Self {
+		Self {
+			id: 0,
+			span: span(0, remote),
+			remote,
+			cluster,
+			auth,
+			shutdown: crate::shutdown::Observer::disabled(),
+			sessions: None,
+		}
 	}
 
-	/// Admit this connection. Any failure is returned as a [`StatusError`] so
-	/// [`run`] can close the request with the mapped HTTP status exactly once.
+	pub(crate) fn with_id(mut self, id: u64) -> Self {
+		self.id = id;
+		self.span = span(id, self.remote);
+		self
+	}
+
+	pub(crate) fn with_shutdown(mut self, shutdown: crate::shutdown::Observer) -> Self {
+		self.shutdown = shutdown;
+		self
+	}
+
+	pub(crate) fn with_sessions(mut self, sessions: crate::session::Registry) -> Self {
+		self.sessions = Some(sessions);
+		self
+	}
+
+	/// Supervise a started session, on `runtime` when given, then log its close there: a
+	/// worker stopped at shutdown drops its tasks, and the close line with them.
+	async fn serve(&self, runtime: Option<&tokio::runtime::Handle>, supervision: Supervision) {
+		match runtime {
+			Some(runtime) => {
+				let lifecycle = self.clone();
+				runtime.spawn(async move { lifecycle.run(supervision).await }.with_current_subscriber());
+			}
+			None => self.run(supervision).await,
+		}
+	}
+
+	/// Supervise a started session in this connection's span, then log its close; a panic
+	/// closes it as an error.
+	async fn run(&self, supervision: Supervision) {
+		let result = self.isolate(supervision).await;
+		self.closed(result);
+	}
+
+	/// Run `task` in this connection's span, returning a panic as an error.
 	///
-	/// Every transport goes through the same lease; the request the server sees
-	/// carries what the transport knows. A LAN mesh dial is the one exception: its
-	/// credential is a secret the relay minted for itself, checked locally.
-	async fn admit(&self) -> Result<(auth::Lease, Option<crate::session::Registration>), StatusError> {
-		// Checked first so a `/.cluster` request is never routed through the public
-		// grant, and a relay without LAN discovery refuses it instead of treating the
-		// path as a broadcast root.
-		if cluster::Cluster::is_lan_path(self.request.path()) {
-			return self.admit_lan();
+	/// The task comes boxed: an async fn keeps its arguments for its whole life, so a task
+	/// passed inline would stay in the caller's state after it finished.
+	async fn isolate<T, F>(&self, task: std::pin::Pin<Box<F>>) -> anyhow::Result<T>
+	where
+		F: std::future::Future<Output = anyhow::Result<T>> + ?Sized,
+	{
+		moq_tokio::panic::isolate(task)
+			.instrument(self.span.clone())
+			.await
+			.unwrap_or_else(|| Err(anyhow::anyhow!("connection panicked")))
+	}
+
+	/// Logged here, under the span's own target, so every transport pairs its `conn{id=N}`
+	/// with its close under one log filter.
+	fn closed(&self, result: anyhow::Result<()>) {
+		let _span = self.span.enter();
+		match result {
+			Ok(()) => tracing::info!(id = self.id, "connection closed"),
+			Err(err) => tracing::warn!(id = self.id, %err, "connection closed"),
+		}
+	}
+
+	/// Run `task` on `runtime`, or in place without one; see [`shared`](Self::shared).
+	async fn on<T: Send + 'static>(
+		&self,
+		runtime: Option<&tokio::runtime::Handle>,
+		task: impl std::future::Future<Output = T> + Send + 'static,
+	) -> anyhow::Result<T> {
+		match runtime {
+			Some(runtime) => self.shared(runtime, task).await,
+			None => Ok(task.await),
+		}
+	}
+
+	/// Keep the connection span across a worker-to-shared-runtime handoff and return panics to its owner.
+	/// Dropping the returned future aborts the task, so it never outlives its connection.
+	async fn shared<T: Send + 'static>(
+		&self,
+		runtime: &tokio::runtime::Handle,
+		task: impl std::future::Future<Output = T> + Send + 'static,
+	) -> anyhow::Result<T> {
+		use anyhow::Context as _;
+
+		struct AbortOnDrop(tokio::task::AbortHandle);
+		impl Drop for AbortOnDrop {
+			fn drop(&mut self) {
+				self.0.abort();
+			}
 		}
 
-		let request = auth::request_for(&self.auth, &self.request);
-		tracing::Span::current().record("session", &request.id);
-		if self.request.peer_identity().is_some() {
+		let task = runtime.spawn(
+			moq_tokio::panic::isolate(task)
+				.instrument(self.span.clone())
+				.with_current_subscriber(),
+		);
+		let _abort = AbortOnDrop(task.abort_handle());
+		task.await
+			.context("connection task failed")?
+			.ok_or_else(|| anyhow::anyhow!("connection task panicked"))
+	}
+
+	/// Admit `request`, holding its connection to a capped grant through `pacer`, or
+	/// refusing a capped grant without one.
+	async fn admit(
+		&self,
+		request: moq_auth::Request,
+		pacer: Option<auth::Pacer>,
+	) -> Result<(cluster::Admitted, Option<crate::session::Registration>), Rejection> {
+		self.span.record("session", &request.id);
+		// Peer-controlled, so recorded escaped rather than displayed raw.
+		if let Some(implementation) = &request.implementation {
+			self.span
+				.record("implementation", tracing::field::debug(implementation));
+		}
+		let admitted = self.shutdown.admit(self.authorize(request, pacer)).await;
+		// Cluster admission records its own refusals; LAN and drain refusals are recorded here.
+		if let Err(err) = &admitted
+			&& let Some(refusal) = err.refusal
+		{
+			self.cluster.shared.refusals.record(refusal);
+		}
+		admitted
+	}
+
+	async fn authorize(
+		&self,
+		request: moq_auth::Request,
+		pacer: Option<auth::Pacer>,
+	) -> Result<(cluster::Admitted, Option<crate::session::Registration>), Rejection> {
+		if cluster::Cluster::is_lan_path(&request.path) {
+			let Some(presented) = cluster::Cluster::lan_credential(&request.path) else {
+				return Err(Rejection {
+					code: moq_net::SessionError::Unauthorized,
+					refusal: Some(RefusalKind::Membership),
+					source: anyhow::anyhow!("LAN peer did not present a membership proof"),
+				});
+			};
+			match self.cluster.verify_lan_credential(presented) {
+				Some(true) => {
+					tracing::info!("accepted LAN peer");
+					let lease = self.auth.admit_fixed("/", self.cluster.lan_peer_grant());
+					return Ok((self.cluster.scope(lease, &request)?, None));
+				}
+				Some(false) => {
+					return Err(Rejection {
+						code: moq_net::SessionError::Unauthorized,
+						refusal: Some(RefusalKind::Membership),
+						source: anyhow::anyhow!("LAN peer did not present this listener's membership proof"),
+					});
+				}
+				None => {
+					return Err(Rejection {
+						code: moq_net::SessionError::Unauthorized,
+						refusal: Some(RefusalKind::Membership),
+						source: anyhow::anyhow!("/.cluster request refused: LAN discovery is not enabled"),
+					});
+				}
+			}
+		}
+		if request.tls.is_some() {
 			tracing::debug!("client certificate verified; reported to the auth server");
 		}
-		let lease = self.auth.admit(request.clone()).await?;
+		let admitted = self
+			.cluster
+			.admit_session(&self.auth, request.clone(), pacer)
+			.await
+			.map_err(|err| {
+				// Cluster admission owns this refusal; only local/drain refusals remain here.
+				let mut error = Rejection::from(err);
+				error.refusal = None;
+				error
+			})?;
 		let registration = self.sessions.as_ref().map(|sessions| sessions.register(request));
-		Ok((lease, registration))
+		Ok((admitted, registration))
 	}
-
-	/// Authorize a `/.cluster/<credential>` dial against the live LAN advertisement.
-	fn admit_lan(&self) -> Result<(auth::Lease, Option<crate::session::Registration>), StatusError> {
-		let Some(presented) = cluster::Cluster::lan_credential(self.request.path()) else {
-			return Err(StatusError {
-				status: http::StatusCode::FORBIDDEN,
-				source: anyhow::anyhow!("LAN peer did not present a membership proof"),
-			});
-		};
-		match self.cluster.verify_lan_credential(presented) {
-			Some(true) => {
-				tracing::info!("accepted LAN peer");
-				Ok((self.auth.admit_fixed("/", self.cluster.lan_peer_grant()), None))
-			}
-			Some(false) => Err(StatusError {
-				status: http::StatusCode::FORBIDDEN,
-				source: anyhow::anyhow!("LAN peer did not present this listener's membership proof"),
-			}),
-			None => Err(StatusError {
-				status: http::StatusCode::FORBIDDEN,
-				source: anyhow::anyhow!("/.cluster request refused: LAN discovery is not enabled"),
-			}),
-		}
-	}
-}
-
-/// What an authorized session may serve: the token-scoped origin pair, pruned
-/// to the advertised role, plus its stats context.
-pub(crate) struct Grants {
-	/// What the client may publish (we subscribe to it).
-	pub(crate) publish: Option<moq_net::origin::Producer>,
-	/// What the client may subscribe to (we publish it).
-	pub(crate) subscribe: Option<moq_net::origin::Consumer>,
-	/// The session's billing/attribution context.
-	pub(crate) stats: moq_net::stats::Session,
-}
-
-/// Authorize an admitted session and resolve what it may serve, however
-/// its transport is driven (the shared runtime or a QUIC worker).
-///
-/// The client advertises which direction it intends to use in SETUP
-/// (moq-lite-05 and newer). A bidirectional connection (e.g. a cluster peer) advertises
-/// nothing, so the only requirement is that the token grants *something*. But
-/// a gateway that only publishes or only subscribes says so, and a token
-/// missing that direction's scope is rejected here during the handshake,
-/// instead of being accepted and then silently carrying no media (the bug
-/// that motivated the role hint).
-///
-/// `cluster_peer` marks an authenticated cluster peer (a verified client
-/// certificate or the LAN credential), which discovers hidden routes whether
-/// or not it asks. A peer that predates the hidden opt-in (below moq-lite-07-wip,
-/// or moq-transport without MoQ Hidden) would otherwise lose every dot path
-/// during a rolling upgrade.
-// TODO: drop the exemption once deployed peers all opt in.
-pub(crate) fn authorize(
-	cluster: &cluster::Cluster,
-	token: &auth::Token,
-	role: Option<moq_net::Role>,
-	cluster_peer: bool,
-	transport: &dyn std::fmt::Display,
-) -> anyhow::Result<Grants> {
-	let publish = cluster.publisher(token);
-	let subscribe = cluster.subscriber(token);
-
-	let authorized = match role {
-		Some(moq_net::Role::Publisher) => publish.is_some(),
-		Some(moq_net::Role::Subscriber) => subscribe.is_some(),
-		// Bidirectional or an unrecognized future role: require the token to grant
-		// something, and let the per-direction checks apply once it's used.
-		None | Some(_) => publish.is_some() || subscribe.is_some(),
-	};
-	if !authorized {
-		let wanted = role.map_or("any", moq_net::Role::as_str);
-		anyhow::bail!("grant does not allow {wanted} access to {:?}", token.root);
-	}
-
-	match (&publish, &subscribe) {
-		(Some(publish), Some(subscribe)) => {
-			tracing::info!(%transport, ?role, tier = %token.tier, root = ?token.root, publish = ?publish.allowed(), subscribe = ?subscribe.allowed(), "session accepted");
-		}
-		(Some(publish), None) => {
-			tracing::info!(%transport, ?role, tier = %token.tier, root = ?token.root, publish = ?publish.allowed(), "publisher accepted");
-		}
-		(None, Some(subscribe)) => {
-			tracing::info!(%transport, ?role, tier = %token.tier, root = ?token.root, subscribe = ?subscribe.allowed(), "subscriber accepted");
-		}
-		_ => unreachable!("authorized above guarantees at least one origin"),
-	}
-
-	// Build this session's stats context under its billing tier and auth root.
-	// The context carries the presence gauge (a client that merely connects to
-	// e.g. `/acme` is counted, even idle) and drives the model-layer counters
-	// once it tags the session's origin pair. It closes when the last clone
-	// drops (the connection ends).
-	let stats = cluster.stats.tier(token.tier.clone()).session(&token.root);
-
-	// Wire only the direction(s) the client will actually use. The token scope
-	// (enforced above) caps what it *may* do; the role caps what it *will* do.
-	// Pruning the unused half means moq-net feeds that side a no-op origin, so a
-	// publish-only ingest isn't announced every cluster broadcast it would ignore,
-	// and a subscribe-only egress issues no announce-interest. A bidirectional
-	// client (and any transport that carries no role) keeps whatever the token grants.
-	let (publish, subscribe) = match role {
-		Some(moq_net::Role::Publisher) => (publish, None),
-		Some(moq_net::Role::Subscriber) => (None, subscribe),
-		// Bidirectional or an unrecognized future role: keep whatever the token grants.
-		None | Some(_) => (publish, subscribe),
-	};
-	let subscribe = subscribe.map(|subscribe| subscribe.consume().with_hidden(cluster_peer));
-
-	Ok(Grants {
-		publish,
-		subscribe,
-		stats,
-	})
 }
 
 /// Hold an accepted session open for as long as its lease allows.
@@ -271,56 +463,75 @@ pub(crate) fn authorize(
 /// session the same way the relay does. Pass the [`session::Registration`](crate::session::Registration)
 /// from [`Registry::register`](crate::session::Registry::register) so a push on
 /// the internal listener re-checks this lease; `None` for a session that is
-/// not in the table.
+/// not in the table. Take `serving` with [`Observer::serve`](crate::shutdown::Observer::serve)
+/// before the SETUP reply.
 ///
-/// The lease is the decider's live word on the grant: when it stops covering
-/// the session ([`auth::Lease::ended`]) the session closes with the reason, and
-/// the session's own close is reported back through the lease as the `end` event.
-/// Either way, a relay shutdown drains the session with a GOAWAY instead of
-/// cutting it off, and does not exit before this returns or the drain deadline.
+/// The lease is the decider's live word on the grant: a re-check re-authorizes the
+/// session in place, narrower or wider, and when it stops covering the session
+/// ([`auth::Lease::ended`]) the session closes with the reason. The session's own
+/// close is reported back through the lease as the `end` event, and this returns only
+/// once the decider heard it (bounded by the auth client's request timeout). Either
+/// way, a relay shutdown drains the session with a GOAWAY instead of cutting it off,
+/// and its drain waits for this to return, past its deadline if the cleanup needs it.
 ///
 /// The session handle is `Send + Sync` whatever transport carries it, so this
 /// runs on the shared runtime even for sessions a pinned QUIC worker drives.
-pub async fn supervise(
+pub fn supervise(
 	session: moq_net::Session,
-	mut lease: auth::Lease,
-	mut shutdown: crate::shutdown::Observer,
+	lease: auth::Lease,
+	mut serving: crate::shutdown::Serving,
 	registration: Option<crate::session::Registration>,
-) -> anyhow::Result<()> {
-	let _serving = shutdown.serve();
-	loop {
-		let nudged = async {
-			match &registration {
-				Some(registration) => registration.nudged().await,
-				None => std::future::pending().await,
+) -> impl std::future::Future<Output = anyhow::Result<()>> {
+	let mut lease = lease.authorizing(&session);
+	let mut shutdown = serving.shutdown.clone();
+	// An async block, not an async fn: an async fn stores each argument twice, as a capture and
+	// as a local, and this future lives as long as the session.
+	// The arguments above are bound when this is called, not on the first poll: any setup that
+	// can panic belongs inside the block, where the caller's isolation catches it.
+	async move {
+		let reported = lease.reported();
+		let result = loop {
+			let nudged = async {
+				match &registration {
+					Some(registration) => registration.nudged().await,
+					None => std::future::pending().await,
+				}
+			};
+			tokio::select! {
+				// A close withdraws every in-band credential in the same step, so the lease
+				// can end with it; the close is the cause, not a revocation.
+				biased;
+				err = session.closed() => {
+					lease.close_session(&err, session_bytes(&session));
+					break Err(err.into());
+				}
+				why = lease.ended() => {
+					tracing::info!(%why, "lease ended, closing session");
+					session.abort(crate::auth::error(&why));
+					lease.close(why, session_bytes(&session));
+					break Ok(());
+				}
+				_ = shutdown.started() => {
+					tracing::info!("relay shutting down; draining session");
+					// Empty URI: "reconnect to me" (the relay is restarting). The session's
+					// machine runs on its own, so the GOAWAY still reaches the wire while
+					// we wait here, and the drain deadline closes it if the peer stays.
+					serving.drain(&session).await;
+					lease.close(moq_auth::lease::Reason::Shutdown, session_bytes(&session));
+					break Ok(());
+				}
+				() = nudged => lease.revalidate(),
 			}
 		};
-		tokio::select! {
-			err = session.closed() => {
-				let reason = match &err {
-					moq_net::Error::Cancel => "closed".to_string(),
-					other => other.to_string(),
-				};
-				lease.close(reason, session_bytes(&session));
-				return Err(err.into());
-			}
-			why = lease.ended() => {
-				tracing::info!(%why, "lease ended, closing session");
-				session.abort(moq_net::Error::Unauthorized);
-				lease.close(why, session_bytes(&session));
-				return Ok(());
-			}
-			_ = shutdown.started() => {
-				tracing::info!("relay shutting down; draining session");
-				// Empty URI: "reconnect to me" (the relay is restarting). The session's
-				// machine runs on its own, so the GOAWAY still reaches the wire while
-				// we wait here.
-				shutdown.drain_session(&session).await;
-				lease.close("shutdown", session_bytes(&session));
-				return Ok(());
-			}
-			() = nudged => lease.revalidate(),
+		// Abort requests are executed by the driver, so observe the transport close first.
+		session.closed().await;
+		serving.closed();
+		if let Some(registration) = &registration {
+			registration.closed();
 		}
+		// Keep `serving` and the registration until the end report finishes.
+		reported.await;
+		result
 	}
 }
 
@@ -331,5 +542,52 @@ pub(crate) fn session_bytes(session: &moq_net::Session) -> moq_auth::Bytes {
 	moq_auth::Bytes {
 		sent: stats.bytes_sent.unwrap_or_default(),
 		received: stats.bytes_received.unwrap_or_default(),
+	}
+}
+
+#[cfg(test)]
+#[path = "../tests/integration/logs.rs"]
+pub(crate) mod logs;
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// A panic in the ring's supervision, after the worker handed it to the shared runtime, still
+	/// logs the connection's close.
+	#[tokio::test(start_paused = true)]
+	async fn shared_supervision_panic_logs_the_connection_close() {
+		use tracing_subscriber::layer::SubscriberExt;
+		let logs = super::logs::Logs::default();
+		let subscriber = tracing_subscriber::fmt()
+			.with_ansi(false)
+			.with_writer(logs.clone())
+			.finish()
+			.with(
+				tracing_subscriber::filter::Targets::new().with_target("moq_relay::connection", tracing::Level::INFO),
+			);
+		let _logging = tracing::subscriber::set_default(subscriber);
+		let cluster = cluster::Cluster::spawn(cluster::Options::default()).unwrap();
+		let (auth, _admissions) = auth::Auth::embedded("test");
+		let lifecycle = Lifecycle::new(cluster, auth, None).with_id(42);
+		let supervision = async {
+			panic!("injected supervision panic");
+			#[expect(
+				unreachable_code,
+				reason = "the panic is the point; the `Ok` names the future's output type"
+			)]
+			Ok::<_, anyhow::Error>(())
+		};
+		lifecycle
+			.serve(Some(&tokio::runtime::Handle::current()), supervision.boxed())
+			.await;
+		logs.wait_for("connection closed").await;
+		let text = logs.text();
+		assert!(text.contains("conn{id=42}"), "{text}");
+		assert!(
+			text.contains("connection closed id=42 err=connection panicked"),
+			"{text}"
+		);
+		assert_eq!(text.matches("connection closed").count(), 1, "{text}");
 	}
 }

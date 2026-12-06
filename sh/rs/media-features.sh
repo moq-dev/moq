@@ -1,12 +1,29 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ "${GITHUB_ACTIONS:-}" != true && "${LOCAL_SUPERVISED:-}" != 1 ]]; then
+    exec bash "$(dirname "$0")/../local.sh" bash "$0" "$@"
+fi
+
+all=0
+if [[ $# == 1 && $1 == --all ]]; then
+    all=1
+elif [[ $# != 0 ]]; then
+    echo 'usage: just rs media-features [--all]' >&2
+    exit 2
+fi
+
+# shellcheck source=sh/checks.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../checks.sh"
+
+targets=(--tests)
+if ((all)); then targets=(--all-targets); fi
+
 check() {
-    echo "media features: cargo check $*"
-    cargo check --locked --all-targets "$@"
+    run cargo check --locked "${targets[@]}" "$@"
 }
 
-# Resolved for Linux, the platform every asserted dependency targets: moq-nvenc
+# Resolved for Linux, the platform every asserted dependency targets: kodecs-nvenc
 # and cpal's PipeWire host are Linux-only, so a host-native graph would fail
 # the proof on macOS or Windows.
 tree() {
@@ -17,7 +34,7 @@ require_crate() {
     local graph=$1 crate=$2 label=$3
     if ! grep -Eq "^${crate} v" <<<"$graph"; then
         echo "media features: $label must contain $crate" >&2
-        exit 1
+        failed+=("$label must contain $crate")
     fi
 }
 
@@ -25,34 +42,49 @@ forbid_crate() {
     local graph=$1 crate=$2 label=$3
     if grep -Eq "^${crate} v" <<<"$graph"; then
         echo "media features: $label unexpectedly contains $crate" >&2
-        exit 1
+        failed+=("$label unexpectedly contains $crate")
     fi
 }
 
-# Each shape is compiled independently so workspace feature unification cannot
-# hide a missing gate. The normal dependency graph then proves the expensive
-# stacks are absent rather than merely unused by this target.
+# Minimal shapes and the off-default VPX backend always compile and test, and
+# the dependency absence contracts always run. --all, which `just rs features`
+# passes, also compiles each positive path in isolation.
 check -p moq-video --no-default-features
 minimal=$(tree -p moq-video --no-default-features)
 for crate in openh264 openh264-sys2 wgpu cpal; do
     forbid_crate "$minimal" "$crate" "moq-video minimal"
 done
-cargo nextest run --locked -p moq-video --no-default-features
+run cargo nextest run --locked -p moq-video --no-default-features
 
-check -p moq-video --no-default-features --features openh264
+if ((all)); then check -p moq-video --no-default-features --features openh264; fi
 software=$(tree -p moq-video --no-default-features --features openh264)
 require_crate "$software" openh264 "moq-video software-only"
 require_crate "$software" openh264-sys2 "moq-video software-only"
 forbid_crate "$software" wgpu "moq-video software-only"
 
-check -p moq-video --no-default-features --features nvidia
+if ((all)); then check -p moq-video --no-default-features --features nvidia; fi
 native=$(tree -p moq-video --no-default-features --features nvidia)
-require_crate "$native" moq-nvenc "moq-video native-only"
+require_crate "$native" kodecs-nvenc "moq-video native-only"
 for crate in openh264 openh264-sys2 wgpu; do
     forbid_crate "$native" "$crate" "moq-video native-only"
 done
 
-check -p moq-video --no-default-features --features render
+# libvpx comes from the build host (the Nix dev shell here), so the default
+# check never compiles this backend. Its tests decode committed fixtures and
+# need no hardware, so they run here rather than waiting for the nightly.
+check -p moq-video --no-default-features --features vpx
+vpx=$(tree -p moq-video --no-default-features --features vpx)
+require_crate "$vpx" libvpx-native-sys "moq-video VP8/VP9"
+for crate in openh264 openh264-sys2 wgpu; do
+    forbid_crate "$vpx" "$crate" "moq-video VP8/VP9"
+done
+run cargo nextest run --locked -p moq-video --no-default-features --features vpx -E 'test(/::vpx::/)'
+
+# The portals' D-Bus handshake must get through a Flatpak's proxy. libpipewire
+# keeps the `pipewire` feature out of the gate's test build, so it runs here.
+run cargo nextest run --locked -p moq-video --no-default-features --features pipewire -E 'test(portal_handshake)'
+
+if ((all)); then check -p moq-video --no-default-features --features render; fi
 render=$(tree -p moq-video --no-default-features --features render)
 require_crate "$render" wgpu "moq-video rendering"
 for crate in openh264 openh264-sys2; do
@@ -61,18 +93,18 @@ done
 
 check -p moq-transcode --no-default-features
 transcode_minimal=$(tree -p moq-transcode --no-default-features)
-for crate in openh264 openh264-sys2 wgpu moq-nvenc; do
+for crate in openh264 openh264-sys2 wgpu kodecs-nvenc; do
     forbid_crate "$transcode_minimal" "$crate" "moq-transcode minimal"
 done
 
-check -p moq-transcode --no-default-features --features openh264
+if ((all)); then check -p moq-transcode --no-default-features --features openh264; fi
 transcode_software=$(tree -p moq-transcode --no-default-features --features openh264)
 require_crate "$transcode_software" openh264 "moq-transcode software-only"
 forbid_crate "$transcode_software" wgpu "moq-transcode software-only"
 
-check -p moq-transcode --no-default-features --features nvidia
+if ((all)); then check -p moq-transcode --no-default-features --features nvidia; fi
 transcode_native=$(tree -p moq-transcode --no-default-features --features nvidia)
-require_crate "$transcode_native" moq-nvenc "moq-transcode native-only"
+require_crate "$transcode_native" kodecs-nvenc "moq-transcode native-only"
 for crate in openh264 openh264-sys2 wgpu; do
     forbid_crate "$transcode_native" "$crate" "moq-transcode native-only"
 done
@@ -81,8 +113,9 @@ check -p moq-audio --no-default-features --features pipewire
 audio_host=$(tree -p moq-audio --no-default-features --features pipewire)
 forbid_crate "$audio_host" cpal "moq-audio host-only"
 
-check -p moq-audio --no-default-features --features capture,pipewire
+if ((all)); then check -p moq-audio --no-default-features --features capture,pipewire; fi
 audio_capture=$(tree -p moq-audio --no-default-features --features capture,pipewire)
 require_crate "$audio_capture" cpal "moq-audio PipeWire capture"
 
+finish
 echo "media features: dependency contracts ok"

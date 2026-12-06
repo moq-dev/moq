@@ -1,4 +1,5 @@
-import type * as Moq from "@moq/net";
+import type { Timed } from "@moq/net";
+import * as Moq from "@moq/net";
 import { race } from "@moq/signals";
 import { Decoder } from "./decoder.ts";
 import type { Config as CodecConfig } from "./encoder.ts";
@@ -20,7 +21,8 @@ export class Rolled extends Error {
 }
 
 /**
- * Consumes an ordered log of JSON records from a track, yielding every record in order.
+ * Consumes an ordered log of JSON records from a track, yielding every record in order with its
+ * frame's timestamp.
  *
  * A {@link Decoder} that owns its track, reading one record per frame. The log is a single group,
  * which is what makes the mode lossless: rolling to a second group means the records that would
@@ -38,10 +40,12 @@ export class Consumer<T> {
 	#decoder: Decoder<T>;
 
 	#group?: Moq.Group.Consumer;
-	// Whether a read is in flight, so a second concurrent one is refused rather than served wrong.
-	#reading = false;
+	// The read in flight: overlapping reads take turns in call order, since two at once would await
+	// the same `recvGroup` and the second would take the first's group for a rolled log.
+	#reading: Promise<unknown> = Promise.resolve();
 	// Whether the log's one group has been taken, so a second is a rolled log rather than the first.
 	#taken = false;
+	#closed = false;
 	// The in-flight `recvGroup`, tagged for the race and built once: a frame read that wins leaves it
 	// outstanding, a second call would take a second group off the track, and tagging it per read
 	// would chain a reaction onto it for every record in the log. Cleared only when the group it
@@ -50,24 +54,56 @@ export class Consumer<T> {
 
 	constructor(config: Consumer.Config<T>) {
 		this.#track = config.track;
-		this.#decoder = new Decoder(config);
+		// The log is read oldest first whatever order the subscription asked, so a second group a
+		// broken publisher opens is caught as Rolled rather than read ahead of the first. Mirrors
+		// the Rust `Consumer::new`.
+		const subscription = this.#track.subscription.peek();
+		const ranges = subscription?.ranges ?? Moq.Track.Subscription.default().ranges ?? [];
+		if (ranges.some((range) => range.order !== "ascending"))
+			this.#track.update({ ...subscription, ranges: ranges.map((range) => ({ ...range, order: "ascending" })) });
+		this.#decoder = new Decoder({ schema: config.schema });
 	}
 
-	/** Get the next record, or `undefined` once the track ends. */
-	next(): Promise<T | undefined> {
-		// One reader at a time. Two concurrent calls await the same `recvGroup`, so the second would
-		// take the first's group for a rolled log and fail a perfectly good one.
-		if (this.#reading) throw new Error("multiple calls to next not supported");
-		this.#reading = true;
-		return this.#read().finally(() => {
-			this.#reading = false;
-		});
+	/** End the consumer's subscription; a pending or later read returns `undefined`. Idempotent. */
+	close(): void {
+		if (this.#closed) return;
+		this.#closed = true;
+		this.#group?.close();
+		this.#group = undefined;
+		this.#track.close();
 	}
 
-	async #read(): Promise<T | undefined> {
+	/**
+	 * Get the next record with its frame's timestamp, or `undefined` once the track ends. Overlapping
+	 * reads take turns in call order.
+	 */
+	next(): Promise<Timed<T> | undefined> {
+		// A closed consumer has ended, even while a canceled read is still unwinding.
+		if (this.#closed) return Promise.resolve(undefined);
+		const read = this.#reading
+			.then(() => this.#read())
+			.then(
+				// A read the close interrupted ends quietly, even with a record in hand or a failed
+				// track, so this check settles last.
+				(record) => (this.#closed ? undefined : record),
+				(err: unknown) => {
+					if (this.#closed) return undefined;
+					throw err;
+				},
+			);
+		this.#reading = read.catch(() => undefined);
+		return read;
+	}
+
+	async #read(): Promise<Timed<T> | undefined> {
 		for (;;) {
+			if (this.#closed) return undefined;
 			if (!this.#group) {
 				const { group } = await this.#recvGroup();
+				if (this.#closed) {
+					group?.close();
+					return undefined;
+				}
 				if (!group) return undefined;
 				// The resolved `#pending` is the whole record of the failure: it is left in place, so
 				// every later read arrives back here and throws again rather than reading on.
@@ -77,13 +113,16 @@ export class Consumer<T> {
 				}
 				this.#pending = undefined;
 				this.#taken = true;
-				// Each group is its own compressed stream, so the window starts cold.
-				this.#decoder.reset();
 				this.#group = group;
 			}
 
-			const frame = await this.#readFrame(this.#group);
-			if (frame) return this.#decoder.decode(frame.payload);
+			const frame = await this.#readFrame(this.#group).catch((err: unknown) => {
+				// An aborted group carries no reason, but a producer that gives it up closes the track
+				// too, so a reader gets the track's error rather than the group's bare cancel.
+				throw this.#track.closed.peek() ?? err;
+			});
+			if (this.#closed) return undefined;
+			if (frame) return { value: this.#decoder.decode(frame.payload), at: frame.timestamp };
 
 			// The log's one group is exhausted. Keep reading the track so a clean end still
 			// reports the log as complete, and so a second group is caught as Rolled.
@@ -104,6 +143,10 @@ export class Consumer<T> {
 		const frame = group.readFrame();
 		const winner = await race([frame.then((frame) => ({ frame }) as const), this.#recvGroup()]);
 		if ("frame" in winner) return winner.frame;
+		if (this.#closed) {
+			winner.group?.close();
+			return undefined;
+		}
 
 		if (winner.group) {
 			// Close both rather than drain the rest of a log that has already lost records. Closing the
@@ -130,15 +173,17 @@ export class Consumer<T> {
 		return this.#pending;
 	}
 
-	async *[Symbol.asyncIterator](): AsyncIterator<T> {
+	/** Iterate over every record in order, until the track ends. */
+	async *[Symbol.asyncIterator](): AsyncIterator<Timed<T>> {
 		for (;;) {
-			const value = await this.next();
-			if (value === undefined) return;
-			yield value;
+			const record = await this.next();
+			if (record === undefined) return;
+			yield record;
 		}
 	}
 }
 
+/** Types for {@link Consumer}. */
 export namespace Consumer {
 	/** Stream consumer options, including the source track. */
 	export type Config<T> = CodecConfig<T> & { track: Moq.Track.Subscriber };

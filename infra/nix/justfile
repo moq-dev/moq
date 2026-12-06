@@ -1,21 +1,44 @@
 set fallback
 
+endpoint := "https://s3.us-east-005.backblazeb2.com"
+region := "us-east-005"
+
+# B2 throttles per account and answers 503 SlowDown. Nix retries it with
+# growing waits, 5 attempts by default (the Cache run's "attempt 4/5" waited
+# 39 s) and that gave up inside one throttled minute. More attempts wait out a
+# longer one. A 4xx answer such as a bad key is not retried.
+#
+# A timed-out request is never retried: since 2.36 Nix treats a curl timeout
+# as final. Nix caps connection setup at 15 s (`connect-timeout`), which B2
+# sometimes overruns; 0 leaves curl's own 300 s connect limit.
+nix_retry := "--option download-attempts 8 --option connect-timeout 0"
+
+# The `b2:` remote for rclone, with the same credentials `nix copy` reads.
+export RCLONE_CONFIG_B2_TYPE := "s3"
+export RCLONE_CONFIG_B2_PROVIDER := "Other"
+export RCLONE_CONFIG_B2_ENDPOINT := endpoint
+export RCLONE_CONFIG_B2_REGION := region
+export RCLONE_CONFIG_B2_ACCESS_KEY_ID := env("AWS_ACCESS_KEY_ID", "")
+export RCLONE_CONFIG_B2_SECRET_ACCESS_KEY := env("AWS_SECRET_ACCESS_KEY", "")
+# The CI key can write objects but not create buckets, and rclone's default
+# upload first tries to create the bucket.
+export RCLONE_CONFIG_B2_NO_CHECK_BUCKET := "true"
+
 # Deploy the nix.moq.dev worker.
 deploy:
     bun install --frozen-lockfile
     bun wrangler deploy
 
-# Create the release and CI R2 buckets and the CI bucket's lifecycle rule. Run once.
-create:
-    bun install --frozen-lockfile
-    bun wrangler r2 bucket create nix-moq-dev --update-config=false
-    bun wrangler r2 bucket create nix-ci-moq-dev --update-config=false
-    just lifecycle
-
-# Replace the CI bucket's lifecycle rules with lifecycle.json.
-lifecycle:
-    bun install --frozen-lockfile
-    bun wrangler r2 bucket lifecycle set nix-ci-moq-dev --file lifecycle.json --force
+# Replace a bucket's lifecycle rules with its entry in lifecycle.json, using that bucket's write key.
+lifecycle bucket:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    : "${AWS_ACCESS_KEY_ID:?not set}"
+    : "${AWS_SECRET_ACCESS_KEY:?not set}"
+    rules=$(jq -ce --arg bucket {{ quote(bucket) }} '.[$bucket]' lifecycle.json)
+    b2=$(nix build --no-link --print-out-paths --inputs-from ../.. nixpkgs#backblaze-b2)/bin/backblaze-b2
+    B2_APPLICATION_KEY_ID=$AWS_ACCESS_KEY_ID B2_APPLICATION_KEY=$AWS_SECRET_ACCESS_KEY \
+        "$b2" bucket update --lifecycle-rules "$rules" {{ quote(bucket) }} >/dev/null
 
 # Sign store paths and upload them, with their closures, to a nix.moq.dev bucket.
 [no-cd]
@@ -29,7 +52,72 @@ push bucket +paths:
     key=$(mktemp)
     trap 'rm -f "$key"' EXIT
     printf '%s' "$NIX_SIGNING_KEY" >"$key"
-    nix copy --to "s3://{{ bucket }}?endpoint=s3.us-east-005.backblazeb2.com&region=us-east-005&compression=zstd&secret-key=$key" {{ paths }}
+    nix copy {{ nix_retry }} --to "s3://{{ bucket }}?endpoint={{ endpoint }}&region={{ region }}&compression=zstd&secret-key=$key" {{ paths }}
+
+# Record the store paths a CI job pushed for a commit, so `refresh` can find their closures.
+[no-cd]
+roots bucket rev name +paths:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    : "${AWS_ACCESS_KEY_ID:?not set}"
+    : "${AWS_SECRET_ACCESS_KEY:?not set}"
+    PATH="$(nix build --no-link --print-out-paths --inputs-from {{ quote(source_directory() / "../..") }} nixpkgs#rclone^out)/bin:$PATH"
+    readlink -f {{ paths }} | rclone rcat "b2:{{ bucket }}/roots/{{ rev }}/{{ name }}"
+
+# Restart the upload age of every object in a commit's recorded closures older than a week.
+refresh bucket rev:
+    #!/usr/bin/env bash
+    # The bucket expires objects by upload age, and `nix copy` never rewrites
+    # one it already has, so a path every commit reuses keeps its first upload's
+    # age. Refreshed when published, the newest cached commit's closure stays
+    # inside the 14-day expiry as long as `main` merges within that window.
+    set -euo pipefail
+    : "${AWS_ACCESS_KEY_ID:?not set}"
+    : "${AWS_SECRET_ACCESS_KEY:?not set}"
+    PATH="$(nix build --no-link --print-out-paths --inputs-from ../.. nixpkgs#rclone^out)/bin:$PATH"
+    remote="b2:{{ bucket }}/"
+    store="s3://{{ bucket }}?endpoint={{ endpoint }}&region={{ region }}"
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
+
+    rclone lsf --files-only "${remote}roots/{{ rev }}/" | sed 's|^|roots/{{ rev }}/|' >"$work/roots"
+    if [[ ! -s "$work/roots" ]]; then
+        echo "no closures recorded for {{ rev }}; a Cache push run records them" >&2
+        exit 1
+    fi
+    # Store paths hold no whitespace. No mapfile: macOS runners ship Bash 3.2.
+    paths=$(rclone cat "${remote}roots/{{ rev }}/")
+
+    # Every narinfo in the closures and the NAR each points to, from one walk
+    # instead of two, which saves a local pass over the closure. A path missing
+    # from the bucket fails here: it already expired, and refreshing can't bring
+    # it back. Nix 2.35 keys the paths either by store path or, under `.info`,
+    # by basename, so read the hash off either.
+    nix path-info {{ nix_retry }} --recursive --json --store "$store" $paths |
+        jq -r '((.info // .) | keys[] | select(test("^(/nix/store/)?[0-9a-df-np-sv-z]{32}-")) | sub("^(/nix/store/)?(?<h>.{32}).*$"; "\(.h).narinfo")), (.. | objects | select(has("url")) | .url)' >"$work/keys"
+    cat "$work/roots" >>"$work/keys"
+    sort -u -o "$work/keys" "$work/keys"
+
+    # Ages come from the server's upload time, which the bucket's expiry counts,
+    # not the mtime metadata rclone writes.
+    list() { rclone lsf -R --files-only --files-from "$work/keys" --format tp --time-format unix --use-server-modtime "$remote"; }
+    cutoff=$(($(date +%s) - 7 * 24 * 60 * 60))
+    list | awk -F';' -v cutoff="$cutoff" '$1 < cutoff { print $2 }' >"$work/stale"
+    # Touching an S3 object copies it onto itself as a new version, which
+    # restarts its age; the lifecycle deletes the superseded version a day later.
+    rclone touch -R --files-from "$work/stale" "$remote"
+    echo "refreshed $(wc -l <"$work/stale") of $(wc -l <"$work/keys") objects for {{ rev }}"
+
+    list >"$work/after"
+    if [[ $(wc -l <"$work/after") -ne $(wc -l <"$work/keys") ]]; then
+        echo "objects missing from {{ bucket }} for {{ rev }}:" >&2
+        cut -d';' -f2 "$work/after" | sort | comm -23 "$work/keys" - >&2
+        exit 1
+    fi
+    if awk -F';' -v cutoff="$cutoff" '$1 < cutoff { found = 1; print $2 } END { exit !found }' "$work/after" >&2; then
+        echo "these objects kept their age after the refresh" >&2
+        exit 1
+    fi
 
 # Generate a signing key into the cache-write Environment and print its public half for flake.nix.
 keygen:

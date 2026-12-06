@@ -4,26 +4,30 @@
  * This module provides path-aware operations that respect delimiter boundaries,
  * preventing issues like "foo" matching "foobar".
  *
- * Paths are automatically trimmed of leading and trailing slashes on creation,
- * making all slashes implicit at boundaries. A path names a point in the origin's
- * tree from its root; a leading slash never escapes that root. The same type names
- * an exact broadcast and the prefix a route or announcement covers, so a broadcast's
- * own path is the prefix it announces. See {@link Relative} for `..`-style references.
+ * A path is a run of non-empty segments separated by `/`, so it has exactly one spelling:
+ * {@link from} throws on a leading, trailing, or doubled slash rather than collapsing it, and on
+ * a lone surrogate, which has no UTF-8 bytes of its own.
+ * A `\` escapes the `\` or `/` after it, which is how a moq-transport namespace field holding
+ * either one is spelled, and any other `\` is refused. An escaped `/` never splits a segment:
+ * `a\/b` is one segment, and a prefix never ends inside it.
+ * {@link parts} is the one walk every segment reading goes through. Until the previous release
+ * is gone, an escaped `/` still counts against {@link MAX_PARTS}, and one beside a bare `/` or at
+ * the end is refused, since that release splits at every `/`.
+ * The empty path is the root, which prefixes every path; a prefix needs no trailing slash.
+ * A path names a point in the origin's tree from its root. The same type names an exact
+ * broadcast and the prefix a route or announcement covers, so a broadcast's own path is
+ * the prefix it announces. See {@link Relative} for `..`-style references.
  *
- * {@link Pattern} and {@link Patterns} are re-exported from `@moq/pattern`, the owner of
- * the v1 grammar and algebra. Literal path construction and wire decoding retain
- * their existing behavior.
+ * {@link Prefix} and {@link Prefixes} name grants and scopes: each prefix covers its whole subtree.
  *
  * @example
  * ```typescript
- * // Creation automatically trims slashes
- * const path1 = Path.from("/foo/bar/");
- * const path2 = Path.from("foo/bar");
- * console.log(path1 === path2); // true
+ * // Multiple arguments are joined with "/", and an empty one is the root
+ * const path = Path.from("api", "", "v1/users");
+ * console.log(path); // "api/v1/users"
  *
- * // Multiple arguments are joined with "/"
- * const path3 = Path.from("api", "v1", "users");
- * console.log(path3); // "api/v1/users"
+ * // A slash at a boundary or a doubled one is an empty segment
+ * Path.from("/api/v1"); // throws
  *
  * // Safe prefix matching
  * const base = Path.from("api/v1");
@@ -33,7 +37,12 @@
  * const joined = Path.join(base, Path.from("users"));
  * console.log(joined); // "api/v1/users"
  * ```
+ * @module
  */
+
+import { parts as split } from "./prefix.ts";
+
+/** A broadcast path: non-empty segments separated by `/`, or the empty root. */
 export type Valid = string & { __brand: "Name" };
 
 /**
@@ -46,50 +55,148 @@ export type Valid = string & { __brand: "Name" };
 export type Relative = string & { __brand: "Relative" };
 
 /**
- * Maximum number of slash-separated parts in a path.
+ * Maximum number of segments in a path.
  *
  * Matches the IETF moq-transport limit of 32 fields in a namespace tuple.
  * moq-lite enforces the same bound when decoding paths off the wire.
+ *
+ * @internal
  */
 export const MAX_PARTS = 32;
 
-/** Build a path from one or more components, joining with "/" and trimming redundant slashes. */
+/**
+ * Maximum UTF-8 length of a path in bytes.
+ *
+ * Matches the IETF moq-transport limit of 4096 bytes for a namespace. Its tuple fields
+ * drop the path's separators and escapes, so every path fits both wires.
+ *
+ * @internal
+ */
+export const MAX_BYTES = 4096;
+
+const utf8 = new TextEncoder();
+
+/**
+ * Build a path by joining components with "/", where an empty component is the root.
+ *
+ * Throws when a component has a leading, trailing, or doubled `/`, a `\` before anything
+ * but `\` or `/`, or a lone surrogate, or when the path is longer than 4096 bytes or
+ * deeper than 32 parts.
+ */
 export function from(...paths: string[]): Valid {
-	// Join paths with "/" and then remove leading and trailing slashes, and collapse multiple slashes into one.
-	const joined = paths.join("/");
-	return joined.replace(/\/+/g, "/").replace(/^\/+/, "").replace(/\/+$/, "") as Valid;
+	for (const path of paths) {
+		const error = longer(path) ?? spelling(path);
+		if (error) throw new Error(error);
+	}
+	return bounded(paths.filter((path) => path !== "").join("/"));
 }
 
-/** Split a path into its slash-separated parts. The empty path has no parts. */
-export function parts(path: Valid): string[] {
-	return path === "" ? [] : path.split("/");
+// Why `path` passes `MAX_BYTES`, or undefined when it fits.
+function longer(path: string): string | undefined {
+	// A UTF-16 unit is at most 3 UTF-8 bytes, so only a long path needs encoding to measure.
+	if (path.length > MAX_BYTES / 3 && utf8.encode(path).length > MAX_BYTES) {
+		return `path exceeds ${MAX_BYTES} bytes`;
+	}
+	return undefined;
+}
+
+// Why the resolved `path` breaks the bounds every path keeps, or undefined when it fits. A
+// `Relative`'s `..` steps can pass `MAX_PARTS` between two valid paths, so it is exempt.
+function bounds(path: string): string | undefined {
+	return (
+		longer(path) ?? (path !== "" && split(path).length > MAX_PARTS ? `path exceeds ${MAX_PARTS} parts` : undefined)
+	);
+}
+
+// `path`, already spelled validly, as a `Valid` once it fits the bounds.
+function bounded(path: string): Valid {
+	const error = bounds(path);
+	if (error) throw new Error(error);
+	return path as Valid;
+}
+
+// Why `path` is not the one spelling of a path, or undefined when it is.
+function spelling(path: string): string | undefined {
+	// UTF-8 cannot carry a lone surrogate: the encoder writes U+FFFD, another path's bytes.
+	if (!path.isWellFormed()) return "path contains a lone surrogate";
+	if (!path.includes("\\")) {
+		// Without a `\`, every `/` separates.
+		return path.startsWith("/") || path.endsWith("/") || path.includes("//")
+			? "path contains an empty segment"
+			: undefined;
+	}
+	// Pairs of `\` are escaped backslashes, so any `\` left must escape a `/`.
+	if (/\\(?!\/)/.test(path.replaceAll("\\\\", ""))) {
+		return "path contains a `\\` that escapes neither `\\` nor `/`";
+	}
+	// TEMPORARY MIGRATION, delete at the next version cut: the previous release splits at every
+	// `/`, escaped or not, and trims and collapses the empty segments that leaves, so it would
+	// re-spell `a\//b` as `a\/b`, another broadcast's path. Refuse what it would re-spell.
+	if (path.endsWith("/") || path.includes("//")) return "path contains an empty segment";
+	// An escaped `/` is content, so only a bare one can leave a segment empty.
+	if (split(path).includes("")) return "path contains an empty segment";
+	return undefined;
 }
 
 /**
- * Validate an untrusted wire string as a path, enforcing {@link MAX_PARTS}.
+ * Split a path into its segments, only at a `/` no `\` escapes, each still escaped as written.
+ * The empty path has no parts. See {@link unescape} for a segment's content.
+ */
+export function parts(path: Valid): string[] {
+	return split(path);
+}
+
+/** The first `n` segments of `path`, or `undefined` if it has fewer. */
+export function head(path: Valid, n: number): Valid | undefined {
+	const segments = parts(path);
+	return n <= segments.length ? (segments.slice(0, n).join("/") as Valid) : undefined;
+}
+
+/**
+ * Validate an untrusted wire string as a path, enforcing {@link MAX_PARTS} and a 4096 byte limit.
  *
- * Throws when the path has too many parts; use at wire decode sites.
+ * Throws when the path has an empty segment or is too deep or too long; use at wire decode sites.
+ *
+ * @internal
  */
 export function decode(raw: string): Valid {
-	const path = from(raw);
-	return encode(path);
+	// The limits first, so a hostile path is refused before its spelling is split.
+	encode(raw as Valid);
+	return from(raw);
+}
+
+/** Like {@link decode}, but `undefined` for an invalid path rather than a throw. @internal */
+export function tryDecode(raw: string): Valid | undefined {
+	const path = raw as Valid;
+	if (check(path) !== undefined) return undefined;
+	return spelling(raw) === undefined ? path : undefined;
 }
 
 /**
- * Validate a path before writing it to the wire, enforcing {@link MAX_PARTS}.
+ * Validate a path before writing it to the wire, enforcing {@link MAX_PARTS} and a 4096 byte limit.
  *
- * Throws when the path has too many parts; use at wire encode sites so we never
+ * Throws when the path is too deep or too long; use at wire encode sites so we never
  * emit a path the remote side is required to reject.
+ *
+ * @internal
  */
 export function encode(path: Valid): Valid {
+	const error = check(path);
+	if (error) throw new Error(error);
+	return path;
+}
+
+/** Why `path` breaks the wire limits, or undefined when it fits. @internal */
+export function check(path: Valid): string | undefined {
+	// TEMPORARY MIGRATION, delete at the next version cut and count `parts` instead: the previous
+	// release splits at every `/`, escaped or not, and ends the whole announce stream on a path
+	// past 32 parts by that count, so until it is gone the limit counts every `/`.
 	// Count separators with an early exit instead of splitting, so a hostile path never allocates per part.
 	let count = path === "" ? 0 : 1;
 	for (let i = path.indexOf("/"); i !== -1; i = path.indexOf("/", i + 1)) {
-		if (++count > MAX_PARTS) {
-			throw new Error(`path exceeds ${MAX_PARTS} parts`);
-		}
+		if (++count > MAX_PARTS) return `path exceeds ${MAX_PARTS} parts`;
 	}
-	return path;
+	return longer(path);
 }
 
 /**
@@ -105,7 +212,6 @@ export function encode(path: Valid): Valid {
  * ```typescript
  * const path = Path.from("foo/bar");
  * console.log(Path.hasPrefix(Path.from("foo"), path)); // true
- * console.log(Path.hasPrefix(Path.from("foo/"), path)); // true (trailing slash ignored)
  * console.log(Path.hasPrefix(Path.from("fo"), path)); // false
  *
  * const path2 = Path.from("foobar");
@@ -141,9 +247,6 @@ export function hasPrefix(prefix: Valid, path: Valid): boolean {
  * const suffix = Path.stripPrefix(Path.from("foo"), path);
  * console.log(suffix); // "bar/baz"
  *
- * const suffix2 = Path.stripPrefix(Path.from("foo/"), path);
- * console.log(suffix2); // "bar/baz"
- *
  * const noMatch = Path.stripPrefix(Path.from("notfound"), path);
  * console.log(noMatch); // null
  * ```
@@ -168,7 +271,8 @@ export function stripPrefix(prefix: Valid, path: Valid): Valid | null {
 }
 
 /**
- * Join two path components together.
+ * Join two path components together, throwing when the result is longer than 4096 bytes
+ * or deeper than 32 parts.
  *
  * @example
  * ```typescript
@@ -178,14 +282,18 @@ export function stripPrefix(prefix: Valid, path: Valid): Valid | null {
  * ```
  */
 export function join(path: Valid, other: Valid): Valid {
-	if (path === "") {
-		return other;
-	} else if (other === "") {
-		return path;
-	} else {
-		// Since paths are trimmed, we always need to add a slash
-		return `${path}/${other}` as Valid;
-	}
+	if (path === "") return other;
+	if (other === "") return path;
+	// Neither side has a boundary slash, so exactly one joins them.
+	return bounded(`${path}/${other}`);
+}
+
+/** Like {@link join}, but `undefined` when the result is too long or too deep rather than a throw. */
+export function tryJoin(path: Valid, other: Valid): Valid | undefined {
+	if (path === "") return other;
+	if (other === "") return path;
+	const joined = `${path}/${other}`;
+	return bounds(joined) === undefined ? (joined as Valid) : undefined;
 }
 
 /** The empty path, which is a prefix of every path. */
@@ -194,20 +302,27 @@ export function empty(): Valid {
 }
 
 /**
- * Normalize a relative path reference: trim leading/trailing slashes, drop empty
- * segments, and drop redundant `.` segments. A reference made only of `.` segments
- * normalizes to `.` because it names the base's parent, while empty names the base.
- * `..` is preserved and only interpreted by {@link resolve}.
+ * Parse a relative path reference and drop its redundant `.` segments. It is spelled like
+ * a path, so this throws on a leading, trailing, or doubled `/` or a lone `\` rather than
+ * collapsing it, and an escaped `/` never splits a segment. A reference made only of `.` segments normalizes to `.` because it names
+ * the base's parent, while empty names the base. `..` is preserved and only interpreted
+ * by {@link resolve}.
  *
- * Mirrors the Rust `path::Relative::new` normalization, so JS and Rust agree
- * byte-for-byte on the stored form. Two callers comparing normalized strings can
- * detect equivalent references while preserving the distinction between `""` and `"."`.
+ * Mirrors the Rust `path::Relative::new`, so JS and Rust agree byte-for-byte on the stored
+ * form. Two callers comparing normalized strings can detect equivalent references while
+ * preserving the distinction between `""` and `"."`.
  */
 export function normalizeRelative(rel: string): Relative {
-	const raw = rel.split("/");
-	const normalized = raw.filter((s) => s !== "" && s !== ".").join("/");
+	// Unbounded: `..` steps between two valid paths can pass the limits, and only the path a
+	// reference resolves to is held to them.
+	const error = spelling(rel);
+	if (error) throw new Error(error);
+	const raw = split(rel);
+	if (!raw.includes(".")) return rel as Relative;
 
-	return (normalized === "" && raw.includes(".") ? "." : normalized) as Relative;
+	// Dropping whole segments leaves a valid path.
+	const normalized = raw.filter((s) => s !== ".").join("/");
+	return (normalized === "" ? "." : normalized) as Relative;
 }
 
 /**
@@ -215,8 +330,10 @@ export function normalizeRelative(rel: string): Relative {
  *
  * A non-empty reference replaces the last segment of the base, matching relative URL
  * resolution. `..` segments then pop another segment; other segments are appended.
- * `.` and empty segments are no-ops. Excess `..` once the base is empty is also a no-op
+ * `.` segments are no-ops. Excess `..` once the base is empty is also a no-op
  * (subsequent named segments still append). An empty `rel` returns the base unchanged.
+ *
+ * Throws when the result is longer than 4096 bytes or deeper than 32 parts.
  *
  * Mirrors the Rust `Path::resolve`, used by hang catalogs to express
  * cross-broadcast track references (a rendition's `broadcast` field).
@@ -231,11 +348,11 @@ export function normalizeRelative(rel: string): Relative {
 export function resolve(base: Valid, rel: Relative): Valid {
 	if (rel === "") return base;
 
-	const segments = base === "" ? [] : base.split("/");
+	const segments = parts(base);
 	segments.pop();
 
-	for (const seg of rel.split("/")) {
-		if (seg === "" || seg === ".") {
+	for (const seg of parts(rel as string as Valid)) {
+		if (seg === ".") {
 			continue;
 		}
 		if (seg === "..") {
@@ -245,11 +362,13 @@ export function resolve(base: Valid, rel: Relative): Valid {
 		}
 	}
 
-	return segments.join("/") as Valid;
+	// Whole segments of valid paths rejoin into a validly spelled path, unless it is too long or deep.
+	return bounded(segments.join("/"));
 }
 
 /**
- * Resolve a relative path, returning `undefined` if it escapes above the root.
+ * Resolve a relative path, returning `undefined` if it escapes above the root or
+ * {@link resolve} would throw.
  *
  * Unlike {@link resolve}, this distinguishes a valid reference to the empty root
  * path from excess `..` segments. Use it for untrusted catalog references that
@@ -258,11 +377,11 @@ export function resolve(base: Valid, rel: Relative): Valid {
 export function tryResolve(base: Valid, rel: Relative): Valid | undefined {
 	if (rel === "") return base;
 
-	const segments = base === "" ? [] : base.split("/");
+	const segments = parts(base);
 	segments.pop();
 
-	for (const seg of rel.split("/")) {
-		if (seg === "" || seg === ".") {
+	for (const seg of parts(rel as string as Valid)) {
+		if (seg === ".") {
 			continue;
 		}
 		if (seg === "..") {
@@ -272,7 +391,8 @@ export function tryResolve(base: Valid, rel: Relative): Valid | undefined {
 		}
 	}
 
-	return segments.join("/") as Valid;
+	const resolved = segments.join("/");
+	return bounds(resolved) === undefined ? (resolved as Valid) : undefined;
 }
 
 /**
@@ -309,17 +429,17 @@ export function relative(target: Valid, base: Valid): Relative | undefined {
 	if (target === base) return "" as Relative;
 
 	// Resolution replaces the base's last segment, so walk from its parent.
-	const dir = base === "" ? [] : base.split("/");
+	const dir = parts(base);
 	dir.pop();
 
-	const parts = target === "" ? [] : target.split("/");
+	const segments = parts(target);
 
 	let common = 0;
-	while (common < dir.length && common < parts.length && dir[common] === parts[common]) {
+	while (common < dir.length && common < segments.length && dir[common] === segments[common]) {
 		common += 1;
 	}
 
-	const down = parts.slice(common);
+	const down = segments.slice(common);
 	// Resolution would walk on these instead of naming them.
 	if (down.some((part) => part === "." || part === "..")) return undefined;
 
@@ -331,12 +451,5 @@ export function relative(target: Valid, base: Valid): Relative | undefined {
 	return (rel.length === 0 ? "." : rel.join("/")) as Relative;
 }
 
-/** Path patterns: grammar and algebra owned by `@moq/pattern`. */
-export {
-	compareSpecificity,
-	InvalidPattern,
-	Pattern,
-	Patterns,
-	type Segment,
-	type Specificity,
-} from "@moq/pattern";
+/** Grant prefixes and a segment's escaping. */
+export { escape, InvalidPrefix, Prefix, Prefixes, unescape } from "./prefix.ts";

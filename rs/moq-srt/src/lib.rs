@@ -6,23 +6,27 @@
 //!
 //! - `m=publish` (the default): demux the MPEG-TS the connection carries with
 //!   [`moq_mux`] and publish it into the origin as an ordinary broadcast. The
-//!   contribution-ingest analogue of `moq-cli import ... hls` and `moq-rtc`'s WHIP.
+//!   contribution-ingest analogue of `moq-cli import ... hls` and `moq-webrtc`'s WHIP.
 //! - `m=request`: re-mux a broadcast from the origin back to MPEG-TS and stream
 //!   it to the caller, so a plain SRT player (VLC, ffmpeg) can watch it.
 //!
-//! Two entry points, depending on how much control you need over each request:
+//! Loop on [`Server::accept`], inspect [`Request::resource`] /
+//! [`Request::stream_id`] (treat the stream id as a token if you like), then match
+//! on the [`Request`]: accept a [`Publish`] into an origin with an [`Import`], or accept a
+//! [`Play`] out of one with an [`Export`], at a path of your choosing (or reject it). This is
+//! how an embedder (e.g. a relay verifying a JWT and scoping the origin per token)
+//! plugs its policy in. It mirrors `moq-tokio`'s `Server` / `Request`.
 //!
-//! - [`run`]: the unauthenticated convenience. Build a [`Config`] and hand it
-//!   plus an origin to [`run`]; it accepts every publisher and subscriber and
-//!   routes by prefix + resource name. A relay embeds this with
-//!   `run(cluster.origin.clone(), config)`.
-//! - [`Server`] / [`Request`]: bring your own auth. Loop on [`Server::accept`],
-//!   inspect [`Request::resource`] / [`Request::stream_id`] (treat the stream id
-//!   as a token if you like), then match on the [`Request`]: accept a [`Publish`]
-//!   into an origin, or accept a [`Subscribe`] out of one, at a path of your
-//!   choosing (or reject it). This is how an embedder (e.g. a relay verifying a
-//!   JWT and scoping the origin per token) plugs its policy in. It mirrors
-//!   `moq-tokio`'s `Server` / `Request`.
+//! Each connection's wire bytes, the SRT packets without IP and UDP headers, accumulate in the
+//! [`Import::wire`] or [`Export::wire`] it was accepted with. Register a clone of it with
+//! `moq_net::stats::Session::wire` before accepting to count them in the relay's stats, and keep
+//! the guard it returns until the accepting future resolves: dropping it ends the registration.
+//!
+//! A connection encrypts with the [`Import::passphrase`] or [`Export::passphrase`] it was
+//! accepted with, which an embedder may pick per connection from its stream id. A caller whose
+//! encryption does not match is refused during the handshake, except an encrypted caller that
+//! advertises no key size (libsrt without `pbkeylen`) accepted without a passphrase, which
+//! still panics srt-protocol and takes the listener down.
 //!
 //! Beyond the listener, [`Client`] is the *dial-out* role: name a remote SRT
 //! listener and either [`Client::publish`] a MoQ broadcast to it (restream MoQ
@@ -38,14 +42,14 @@
 
 #![warn(missing_docs)]
 
-pub mod dial;
+mod dial;
 mod error;
-mod listen;
+mod passphrase;
 mod server;
 mod ts;
 
 pub use dial::Client;
 pub use error::{Error, Result};
-pub use listen::{Config, run};
-pub use server::{Publish, Reject, Request, Server, Subscribe};
+pub use passphrase::Passphrase;
+pub use server::{Config, Export, Import, Play, Publish, Reject, Request, Server};
 pub use ts::Program;

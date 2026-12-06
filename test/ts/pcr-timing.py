@@ -13,6 +13,8 @@ instrument pointed at another:
 
 and a constant-rate stream makes a fourth, which `schedule` grades: that the bytes
 between consecutive PCRs are the bytes the mux rate implies for that interval.
+`rate` (--live only) grades the clock's rate against arrival, within the 30 ppm
+ISO 13818-1 2.4.2.1 allows.
 
 Every check is an invariant on the stream, not an assertion about how the stream
 was produced. `release` grades arrival against the PCR's *own* values rather than
@@ -80,6 +82,8 @@ class Scan:
         self.cc_on_empty = []
         self.wraps = 0
         self.new_base = set()  # positions in self.pcr that state a new time base
+        self.pcr_pid = None  # the PID graded, once keep_busiest_pcr_pid has run
+        self.other_pcr_pids = []
         self._cc = {}
         self._dup = {}
         self._new_base = set()  # PIDs whose next PCR states a new time base
@@ -156,6 +160,21 @@ class Scan:
                 self._dup[pid] = False
         elif cc != prev:
             self.cc_on_empty.append((index, pid, prev, cc))
+
+    def keep_busiest_pcr_pid(self):
+        """Grade one clock: the PID carrying the most PCRs.
+
+        Each program may carry its own PCR, and two correct grids offset from one another
+        pool into one grid of half the interval that neither keeps.
+        """
+        pids = collections.Counter(pid for _, _, _, pid in self.pcr)
+        self.pcr_pid = pids.most_common(1)[0][0] if pids else None
+        self.other_pcr_pids = sorted(p for p in pids if p != self.pcr_pid)
+        if not self.other_pcr_pids:
+            return
+        kept = [(k, e) for k, e in enumerate(self.pcr) if e[3] == self.pcr_pid]
+        self.new_base = {n for n, (k, _) in enumerate(kept) if k in self.new_base}
+        self.pcr = [e for _, e in kept]
 
 
 def scan_file(path):
@@ -252,18 +271,6 @@ def check_continuity(scan, args):
         f"{len(scan.cc_errors)} continuity discontinuities, {len(scan.cc_on_empty)} payload-less "
         f"packets advanced the counter (ISO 13818-1 2.4.3.3)",
         detail,
-    )
-
-
-def check_pcr_single_pid(scan, args):
-    """Every PCR must ride the one PID the PMT declares."""
-    pids = collections.Counter(pid for _, _, _, pid in scan.pcr)
-    return (
-        "pcr-single-pid",
-        HARD,
-        len(pids) <= 1,
-        f"PCR carried on {len(pids)} PID(s): " + ", ".join(f"{k} ({v})" for k, v in pids.most_common()),
-        {"pids": {str(k): v for k, v in pids.items()}},
     )
 
 
@@ -429,6 +436,80 @@ def check_release(scan, args):
     )
 
 
+def check_rate(scan, args):
+    """The PCR clock must run within 30 ppm of the clock its bytes are released on.
+
+    ISO/IEC 13818-1 2.4.2.1 holds a system clock to 27 MHz +/- 810 Hz, 30 ppm. A sender
+    that steers its clock after a drifting source may use that much and no more, and a
+    receiver locks to the rate it sees the PCR arrive at. `release` cannot see this: a
+    clock running at a steady wrong rate keeps its intervals and only adds to the drift.
+    The rate is the least-squares slope of PCR value against arrival over each time base,
+    after the first third of the sample (the start-up fill).
+
+    Two things move arrival that are not the clock, and the fit is shaped to exclude both.
+    A read stamp is an upper bound on its release, so scheduling and pipe delay only ever
+    add to it: the fit takes the least-delayed PCR in each second, the floor those delays
+    sit on, rather than averaging milliseconds of one-sided wander into the slope. And a
+    floor that moves by more than the `release` tolerance from one second to the next is
+    a standing lag that changed, not a clock, so the fit breaks there and pools the runs
+    either side, each about its own mean. Fit across one, a stall the sender caught up
+    from is a step in the line, and a least-squares slope reads a step of D seconds at
+    fraction f of a span T as a rate of 6 D f (1 - f) / T: a 70 ms standing lag left
+    mid-sample fails a 30 ppm limit forty times over, though `release` already bounds it
+    as lag. A clock off rate moves the floor by microseconds a second, so it never steps
+    and stays measured.
+    """
+    stamped = [i for i, (_, _, arrival, _) in enumerate(scan.pcr) if arrival is not None]
+    if len(stamped) < 3:
+        return ("pcr-rate", HARD, True, "not measured (no arrival stamps)", {})
+    cut = len(stamped) // 3
+    bases = [[]]
+    for i in stamped[cut:]:
+        if i in scan.new_base:
+            bases.append([])
+        bases[-1].append((scan.pcr[i][2], scan.pcr[i][1] / (TICKS_PER_MS * 1000.0)))
+    rates = []
+    steps = 0
+    for points in bases:
+        # The least-delayed (arrival, PCR seconds) in each second, in order.
+        floor = {}
+        for x, y in points:
+            second = int(y - points[0][1])
+            if second not in floor or x - y < floor[second][0] - floor[second][1]:
+                floor[second] = (x, y)
+        runs = [[]]
+        for x, y in floor.values():
+            if runs[-1] and abs((x - y) - (runs[-1][-1][0] - runs[-1][-1][1])) * 1000.0 > args.release_ms:
+                runs.append([])
+                steps += 1
+            runs[-1].append((x, y))
+        runs = [run for run in runs if len(run) >= 2]
+        if sum(run[-1][0] - run[0][0] for run in runs) < 1.0:
+            continue
+        var = cov = 0.0
+        for run in runs:
+            mx = statistics.fmean(x for x, _ in run)
+            my = statistics.fmean(y for _, y in run)
+            var += sum((x - mx) ** 2 for x, _ in run)
+            cov += sum((x - mx) * (y - my) for x, y in run)
+        rates.append((cov / var - 1.0) * 1e6)
+    if not rates:
+        return ("pcr-rate", HARD, False, "no gradable span (each time base under a second)", {})
+    worst = max(rates, key=abs)
+    detail = {
+        "ppm": [round(r, 2) for r in rates],
+        "limit_ppm": args.rate_ppm,
+        "lag_steps": steps,
+    }
+    return (
+        "pcr-rate",
+        HARD,
+        abs(worst) <= args.rate_ppm,
+        f"PCR clock {worst:+.2f} ppm against arrival (limit ±{args.rate_ppm:g} ppm, ISO 13818-1 2.4.2.1)",
+        detail,
+    )
+
+
 def check_position(scan, args):
     """A PCR packet must sit among the media bytes whose arrival it describes.
 
@@ -493,16 +574,9 @@ def check_schedule(scan, args):
     hard = args.schedule_pct_min is not None
     severity = HARD if hard else SHAPE
     required = args.schedule_pct_min if hard else 99.0
-    # One PID only. Two PIDs each on a correct grid, offset from one another, pool into a
-    # grid of half the interval with half the bytes in each slot, which is a schedule
-    # neither of them keeps. pcr-single-pid already fails a stream carrying two; grading
-    # the busier one keeps this check's answer about one clock rather than about both.
-    pids = collections.Counter(pid for _, _, _, pid in scan.pcr)
-    pid = pids.most_common(1)[0][0] if pids else None
-    on_pid = [(k, e) for k, e in enumerate(scan.pcr) if e[3] == pid]
     graded = []
     skipped = 0
-    for (_, a), (kb, b) in zip(on_pid, on_pid[1:]):
+    for kb, (a, b) in enumerate(zip(scan.pcr, scan.pcr[1:]), start=1):
         seconds = (b[1] - a[1]) / TICKS_PER_MS / 1000.0
         # An interval spanning a signalled new time base measures nothing, as in the value
         # check. A non-positive one is a duplicate packet (legal) or a backwards clock (the
@@ -513,7 +587,7 @@ def check_schedule(scan, args):
         graded.append(((b[0] - a[0]) * PKT, seconds))
     if len(graded) < 3:
         # Asked to gate, an ungradable stream is a failure rather than a clean one.
-        return ("pcr-schedule", severity, not hard, "not measured (too few PCR intervals on one PID)", {})
+        return ("pcr-schedule", severity, not hard, "not measured (too few PCR intervals)", {})
 
     aggregate = 8.0 * sum(n for n, _ in graded) / sum(s for _, s in graded)
     rate = args.mux_rate if args.mux_rate else aggregate
@@ -529,8 +603,8 @@ def check_schedule(scan, args):
     within = sum(1 for (n, _), w, s in zip(graded, want, slack) if abs(n - w) <= s)
     median_s = statistics.median(s for _, s in graded)
     detail = {
-        "pid": pid,
-        "other_pcr_pids": sorted(p for p in pids if p != pid),
+        "pid": scan.pcr_pid,
+        "other_pcr_pids": scan.other_pcr_pids,
         "count": len(graded),
         "skipped": skipped,
         "rate_bps": round(rate),
@@ -565,15 +639,10 @@ def check_schedule(scan, args):
     )
 
 
-CHECKS = [
-    check_sync,
-    check_continuity,
-    check_pcr_single_pid,
-    check_value_interval,
-    check_release,
-    check_position,
-    check_schedule,
-]
+# A file is graded for sync and continuity by compliance.py, through TSDuck's tsanalyze.
+# A pipe cannot be: tsp in front of it would rebuffer the very arrivals `release` stamps.
+LIVE_CHECKS = [check_sync, check_continuity]
+CHECKS = [check_value_interval, check_release, check_rate, check_position, check_schedule]
 
 
 def coincidence(scan, args):
@@ -598,9 +667,7 @@ def coincidence(scan, args):
 
 
 def main():
-    ap = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
-    )
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("path", nargs="?", help="TS file; omit with --live to read stdin")
     ap.add_argument("--live", action="store_true", help="read stdin and stamp arrivals, grading release timing")
     ap.add_argument("--seconds", type=float, default=45.0, help="live capture window (default 45)")
@@ -630,16 +697,21 @@ def main():
         "--live-cover-pct",
         type=float,
         default=50.0,
-        help="share of the --seconds window a --live sample must span, or it is treated as "
-        "truncated (default 50)",
+        help="share of the --seconds window a --live sample must span, or it is treated as truncated (default 50)",
     )
     ap.add_argument(
         "--drift-ms",
         type=float,
-        default=500.0,
+        default=1000.0,
         help="bound on accumulated release drift, being the standing lag the sender may "
-        "hold; set it to the sender's latency budget (moq export ts --max-age, "
-        "itself 500ms by default)",
+        "hold; set it to the sender's latency budget (moq export ts --delay, "
+        "itself 1s by default)",
+    )
+    ap.add_argument(
+        "--rate-ppm",
+        type=float,
+        default=30.0,
+        help="how far the PCR clock may run off the arrival clock, in ppm (default 30, ISO 13818-1 2.4.2.1)",
     )
     ap.add_argument(
         "--adjacent-packets", type=int, default=1, help="packet gap at or below which two PCRs count as clustered"
@@ -684,7 +756,8 @@ def main():
     else:
         ap.error("give a path or --live")
 
-    results = [check(scan, args) for check in CHECKS]
+    scan.keep_busiest_pcr_pid()
+    results = [check(scan, args) for check in (LIVE_CHECKS if args.live else []) + CHECKS]
     width = max(len(r[0]) for r in results)
 
     print(f"### PCR timing report - {scan.packets} packets, {len(scan.pcr)} PCR")
@@ -720,9 +793,15 @@ def main():
                     "packets": scan.packets,
                     "pcr_count": len(scan.pcr),
                     "live": args.live,
+                    "clock": "time.monotonic" if args.live else None,
+                    "pcr_samples": scan.pcr,
+                    "new_base": sorted(scan.new_base),
+                    "wraps": scan.wraps,
+                    "pcr_pid": scan.pcr_pid,
+                    "other_pcr_pids": scan.other_pcr_pids,
+                    "parameters": vars(args),
                     "checks": [
-                        {"name": n, "severity": s, "ok": ok, "headline": h, "detail": d}
-                        for n, s, ok, h, d in results
+                        {"name": n, "severity": s, "ok": ok, "headline": h, "detail": d} for n, s, ok, h, d in results
                     ],
                 },
                 f,

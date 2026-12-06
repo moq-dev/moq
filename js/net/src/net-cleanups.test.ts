@@ -1,0 +1,227 @@
+import { expect, spyOn, test } from "bun:test";
+import { Duration } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
+import { accept } from "./connection/accept.ts";
+import { connect } from "./connection/connect.ts";
+import { ConnectTimeout } from "./error.ts";
+import { Producer as GroupProducer } from "./group.ts";
+import { hooks } from "./internal.ts";
+import { Connection as LiteConnection } from "./lite/connection.ts";
+import { ALPN_03, ALPN_04, Version } from "./lite/version.ts";
+import { createMockTransportPair, frameJson, frameText } from "./mock.ts";
+import { Timestamp } from "./time.ts";
+import { Producer as TrackProducer } from "./track.ts";
+
+test("group read handles independently replay buffered and future frames", async () => {
+	const group = new GroupProducer(0n);
+	const first = group.consume();
+	const payload = (text: string) => ({ payload: new TextEncoder().encode(text), timestamp: Timestamp.unscaled(0n) });
+	try {
+		group.writeFrame(payload("a"));
+		expect(await first.readFrame().then(frameText)).toBe("a");
+		const second = group.consume();
+		try {
+			expect(second.tryReadFrame()?.payload).toEqual(payload("a").payload);
+			group.writeFrame(payload("b"));
+			expect(await second.readFrame().then(frameText)).toBe("b");
+			expect(await first.readFrame().then(frameText)).toBe("b");
+			first.close();
+			group.writeFrame(payload("c"));
+			expect(await second.readFrame().then(frameText)).toBe("c");
+			group.finish();
+			expect(await second.readFrame()).toBeUndefined();
+		} finally {
+			second.close();
+		}
+	} finally {
+		first.close();
+		group.finish();
+	}
+});
+
+test.each(["group", "track"] as const)("%s JSON rejects an empty frame without treating it as EOF", async (kind) => {
+	const producer = new TrackProducer("json", {});
+	const subscriber = kind === "track" ? producer.subscribe().ordered() : undefined;
+	const group = kind === "track" ? hooks.createEmpty(producer, 0n) : new GroupProducer(0n);
+	const reader = subscriber ?? group.consume();
+	group.writeFrame({ payload: new Uint8Array(), timestamp: Timestamp.unscaled(group.start) });
+	for (const value of [null, false, 0, ""])
+		group.writeFrame({
+			payload: new TextEncoder().encode(JSON.stringify(value)),
+			timestamp: Timestamp.unscaled(group.start),
+		});
+	group.finish();
+	producer.finish();
+	producer.close();
+	try {
+		await expect(reader.readFrame().then(frameJson)).rejects.toThrow(SyntaxError);
+		for (const value of [null, false, 0, ""]) expect(await reader.readFrame().then(frameJson)).toBe(value);
+		expect(await reader.readFrame().then(frameJson)).toBeUndefined();
+	} finally {
+		reader.close();
+	}
+});
+
+for (const [version, alpn] of [
+	[Version.DRAFT_03, ALPN_03],
+	[Version.DRAFT_04, ALPN_04],
+] as const) {
+	test(`${alpn} two-Connection peers receive PROBE without waiting for nonexistent SETUP`, async () => {
+		const clock = new Manual();
+		const installed = clock.install();
+		const pair = createMockTransportPair(alpn, { stats: { estimatedSendRate: 8_000_000, smoothedRtt: 12 } });
+		const props = { url: new URL("https://example.com"), version };
+		const client = new LiteConnection({ ...props, quic: pair.client });
+		const server = new LiteConnection({ ...props, quic: pair.server });
+		const dispose = client.probe.subscribe(() => {});
+		try {
+			// The publisher samples on its 100ms PROBE cadence.
+			await clock.advance(Duration.millis(100));
+			expect(client.probe.peek().estimatedRecvRate).toBe(8_000_000);
+			expect(client.probe.peek().rtt).toEqual(version === Version.DRAFT_03 ? undefined : Duration.millis(12));
+		} finally {
+			dispose();
+			client.abort();
+			server.abort();
+			installed.close();
+		}
+	});
+}
+
+test("accept applies its default handshake deadline and releases a silent transport", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const pair = createMockTransportPair("moqt-18");
+	let outcome: unknown;
+	const pending = accept({ transport: pair.server, url: new URL("https://example.com") }).then(
+		(value) => {
+			outcome = value;
+		},
+		(error) => {
+			outcome = error;
+		},
+	);
+	try {
+		await clock.advance(Duration.millis(29_999));
+		expect(outcome).toBeUndefined();
+		await clock.advance(Duration.millis(1));
+		expect(outcome).toBeInstanceOf(ConnectTimeout);
+		expect((await pair.client.closed).closeCode).toBe(0);
+	} finally {
+		pair.client.close();
+		pair.server.close();
+		await pending;
+		installed.close();
+	}
+});
+
+test("accept releases the transport when protocol selection fails", async () => {
+	const pair = createMockTransportPair("unsupported");
+	const closing = spyOn(pair.server, "close");
+	try {
+		await expect(accept({ transport: pair.server, url: new URL("https://example.com") })).rejects.toThrow(
+			"unsupported WebTransport protocol",
+		);
+		expect(closing).toHaveBeenCalledTimes(1);
+	} finally {
+		pair.client.close();
+		pair.server.close();
+		closing.mockRestore();
+	}
+});
+
+test("malformed SETUP closes the accepted transport", async () => {
+	const pair = createMockTransportPair("");
+	const pending = accept({ transport: pair.server, url: new URL("https://example.com") }).catch(
+		(error: unknown) => error,
+	);
+	try {
+		const stream = await pair.client.createBidirectionalStream();
+		const writer = stream.writable.getWriter();
+		try {
+			await writer.write(new Uint8Array([0]));
+			expect(await pending).toEqual(new Error("unexpected SETUP message type: 0x0"));
+			expect((await pair.client.closed).closeCode).toBe(0);
+		} finally {
+			writer.releaseLock();
+		}
+	} finally {
+		pair.client.close();
+		pair.server.close();
+	}
+});
+
+test("zero accept timeout waits for caller cancellation and preserves its reason", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const pair = createMockTransportPair("moqt-18");
+	const controller = new AbortController();
+	const reason = new Error("caller cancelled SETUP");
+	let outcome: unknown;
+	const pending = accept({
+		transport: pair.server,
+		url: new URL("https://example.com"),
+		timeout: null,
+		signal: controller.signal,
+	}).then(
+		(value) => {
+			outcome = value;
+		},
+		(error) => {
+			outcome = error;
+		},
+	);
+	try {
+		await clock.advance(Duration.millis(60_000));
+		expect(outcome).toBeUndefined();
+		controller.abort(reason);
+		await pending;
+		expect(outcome).toBe(reason);
+		expect((await pair.client.closed).closeCode).toBe(0);
+	} finally {
+		pair.client.close();
+		pair.server.close();
+		await pending;
+		installed.close();
+	}
+});
+
+test("pre-aborted accept options never take ownership of the transport", async () => {
+	const pair = createMockTransportPair("moqt-18");
+	const closing = spyOn(pair.server, "close");
+	try {
+		const reason = new Error("already cancelled");
+		await expect(
+			accept({ transport: pair.server, url: new URL("https://example.com"), signal: AbortSignal.abort(reason) }),
+		).rejects.toBe(reason);
+		expect(closing).not.toHaveBeenCalled();
+	} finally {
+		closing.mockRestore();
+		pair.client.close();
+		pair.server.close();
+	}
+});
+
+test.each([ALPN_04, "moqt-18"])("accepted %s sessions outlive their handshake timeout and signal", async (alpn) => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const pair = createMockTransportPair(alpn);
+	const controller = new AbortController();
+	const closing = spyOn(pair.server, "close");
+	const url = new URL("https://example.com");
+	const [client, server] = await Promise.all([
+		connect({ url, transport: pair.client }),
+		accept({ url, transport: pair.server, timeout: Duration.millis(1_000), signal: controller.signal }),
+	]);
+	try {
+		controller.abort();
+		await clock.advance(Duration.millis(5_000));
+		expect(closing).not.toHaveBeenCalled();
+		expect(await server.stats()).toEqual({});
+	} finally {
+		closing.mockRestore();
+		client.abort();
+		server.abort();
+		installed.close();
+	}
+});

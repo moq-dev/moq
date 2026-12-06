@@ -6,7 +6,7 @@ use std::sync::{
 };
 
 use super::Config;
-use crate::{Error, Result, Server, abort::AbortOnDrop, listen::Socket as ShardSocket, server::SocketRetainer};
+use crate::{Error, Result, Server, abort::AbortOnDrop, listen::Socket as ShardSocket};
 
 /// A bound group of QUIC workers sharing one port.
 ///
@@ -21,7 +21,7 @@ use crate::{Error, Result, Server, abort::AbortOnDrop, listen::Socket as ShardSo
 ///
 /// let mut server = moq_tokio::server::Config::default();
 /// server.listen = listen;
-/// let workers = worker::Workers::bind(server, worker::Config::new(8))?;
+/// let workers = worker::Workers::bind(server, worker::Config::new(std::num::NonZeroU16::new(8).unwrap()))?;
 /// println!("listening on {}", workers.local_addr());
 ///
 /// // The group owns the threads, so keep it alive as long as you want the
@@ -45,7 +45,7 @@ pub struct Workers {
 	/// The reuseport group the workers bound into. Held for the group's
 	/// lifetime, because it is what holds the listen port against a second
 	/// group.
-	_group: moq_sock::shard::Bound,
+	_group: kuic_sock::shard::Bound,
 }
 
 impl std::fmt::Debug for Workers {
@@ -67,48 +67,66 @@ impl Workers {
 	/// bound more than once. Serve those from a
 	/// [`init_streams`](crate::listen::Config::init_streams) server on the
 	/// caller's own runtime.
+	///
+	/// The group's shared certificate reloads run on the caller's Tokio runtime, else
+	/// the fallback, which must outlive the group; see [`Listen::load`](crate::tls::Listen::load).
 	pub fn bind(mut server: crate::server::Config, config: Config) -> Result<Self> {
-		// Each worker loads the certificate files itself, so generating would give
-		// every member a certificate of its own and clients a different one per
-		// connection.
-		if !server.listen.tls.generate.is_empty() {
-			return Err(Error::WorkerTlsGenerate);
-		}
-
-		let cores = config.pin.then(cores).unwrap_or_default();
-
 		// One resolution for the whole group. Each worker resolves its own config
 		// otherwise, so a DNS answer that rotates between queries would hand
 		// members different addresses and fail the bind on whichever member drew a
-		// fresh one. A worker group always opens QUIC, including when the source
-		// server config also names a stream listener.
+		// fresh one.
 		let requested = materialize_bind(&mut server.listen)?;
 
 		// The group owns everything a reuseport group has to get right: it takes
 		// the port before the first member binds and holds it until the group is
 		// dropped, refuses a size the steering filter could not address, and
-		// hands out one member per slot in the order the kernel numbers them by.
-		let mut forming = moq_sock::shard::Group::acquire(requested, config.count).map_err(|err| match err {
-			moq_sock::shard::Error::Count { count, max } => Error::WorkerCount { count, max },
-			moq_sock::shard::Error::Resolve(err) => crate::noq::Error::BindSocket(err).into(),
-			// The port lock is the only other way to lose the address, and it is
-			// held by exactly one thing: another group of this UID.
-			_ => Error::WorkerOverlap { addr: requested },
-		})?;
-		let count = forming.count();
-		let mut claims = Vec::with_capacity(count as usize);
-		while let Some(member) = forming.member() {
-			claims.push(member.bind().map_err(crate::noq::Error::BindSocket)?);
+		// binds one member per slot in the order the kernel numbers them by.
+		let group = kuic_sock::shard::bind(requested, config.count).map_err(|err| group_error(err, requested))?;
+		Self::from_group(server, group, config.pin)
+	}
+
+	/// Serve every member of a reuseport group the caller bound, or adopted from
+	/// the process it replaces, one worker per member this process serves.
+	///
+	/// Like [`Self::bind`], with the group in place of [`Config::count`]: build
+	/// one with [`kuic_sock::shard::Config`] or, on Linux, take a predecessor's with
+	#[cfg_attr(target_os = "linux", doc = "[`kuic_sock::shard::Bound::adopt`].")]
+	#[cfg_attr(not(target_os = "linux"), doc = "`kuic_sock::shard::Bound::adopt`.")]
+	/// `server.listen.bind` is replaced with the group's address. The group stays
+	/// reachable through [`Self::sockets`], to steer it or hand it on.
+	///
+	/// Fails if a member was already taken with [`kuic_sock::shard::Bound::member`].
+	pub fn from_group(
+		mut server: crate::server::Config,
+		mut group: kuic_sock::shard::Bound,
+		pin: bool,
+	) -> Result<Self> {
+		if server.tls.is_some() && server.listen.tls.configured() {
+			return Err(crate::tls::Error::ConflictingServe.into());
 		}
-		let mut group = forming.complete(claims).map_err(crate::noq::Error::BindSocket)?;
+		if server.tls.is_none() {
+			server.tls = Some(server.listen.tls.load()?);
+			server.listen.tls = Default::default();
+		}
+
+		let cores = pin.then(cores).unwrap_or_default();
+
+		// The requested address, with an ephemeral port resolved. A worker group
+		// always opens QUIC, including when the source server config also names a
+		// stream listener, so the bind is written back for every worker to build.
+		let addr = group.addr();
+		server.listen.bind = Some(crate::listen::Bind::Addr(addr));
+		let count = group.count();
 
 		let shared = Arc::new(Shared::default());
 
 		let mut workers = Vec::with_capacity(count as usize);
 		let mut certificates = None;
 
-		while let Some(member) = group.member().map_err(crate::noq::Error::BindSocket)? {
-			let index = member.shard().index();
+		while let Some(member) = group.member().map_err(crate::quic::Error::BindSocket)? {
+			// The worker's position in this process, not its slot in the group: a
+			// successor serving the second generation pins from the first core too.
+			let index = member.worker();
 			// `max(1)` because an empty core list means pinning is off, not that
 			// there are no workers.
 			let core = cores.get(index as usize % cores.len().max(1)).copied();
@@ -125,8 +143,19 @@ impl Workers {
 			workers.push(worker);
 		}
 
-		// The requested address, with an ephemeral port resolved.
-		let addr = group.addr();
+		// A member taken before this call has no worker here, yet the group still steers
+		// its share of the port to it.
+		if workers.len() != usize::from(count) {
+			return Err(crate::quic::Error::BindSocket(std::io::Error::new(
+				std::io::ErrorKind::InvalidInput,
+				format!(
+					"{} of the group's {count} members were taken before it was served",
+					usize::from(count) - workers.len()
+				),
+			))
+			.into());
+		}
+
 		tracing::info!(workers = count, pinned = !cores.is_empty(), %addr, "bound QUIC workers");
 
 		Ok(Self {
@@ -139,16 +168,20 @@ impl Workers {
 		})
 	}
 
+	/// The reuseport group the workers serve, to [steer](kuic_sock::shard::Bound::steer)
+	/// or, on Linux, hand to a successor with
+	#[cfg_attr(target_os = "linux", doc = "[`Bound::handoff`](kuic_sock::shard::Bound::handoff).")]
+	#[cfg_attr(not(target_os = "linux"), doc = "`Bound::handoff`.")]
+	pub fn sockets(&self) -> &kuic_sock::shard::Bound {
+		&self._group
+	}
+
 	/// The address every worker is bound to.
 	pub fn local_addr(&self) -> SocketAddr {
 		self.addr
 	}
 
-	/// The certificates the workers are serving, tracking hot reloads.
-	///
-	/// Each worker watches the files itself, so a rotation is not atomic across
-	/// the group: for as long as the reloads take, two workers can be serving
-	/// different certificates.
+	/// The certificates every worker serves from the same live resolver.
 	pub fn certificates(&self) -> crate::tls::Certificates {
 		self.certificates.clone()
 	}
@@ -178,21 +211,6 @@ impl Workers {
 			None => Arc::new(Shared::default()),
 		};
 
-		// Retain every socket before handing any server out: dropping a server
-		// afterwards closes its endpoint, but the retainer keeps the socket in
-		// the group, so the kernel never renumbers a survivor.
-		let mut retainers = Vec::with_capacity(self.workers.len());
-		for worker in &self.workers {
-			retainers.push(
-				worker
-					.server
-					.as_ref()
-					.expect("a bound worker holds its server before the split")
-					.retain(),
-			);
-		}
-		*shared.retainers.lock().unwrap() = retainers;
-
 		Group {
 			workers: self.workers,
 			certificates: self.certificates,
@@ -215,7 +233,19 @@ impl Workers {
 
 		// Joining blocks, so it goes to the pool that exists for that rather than
 		// stalling whichever executor thread happened to run this.
-		let _ = tokio::task::spawn_blocking(move || join(threads)).await;
+		let _ = crate::runtime::scope(async move { tokio::task::spawn_blocking(move || join(threads)).await }).await;
+	}
+}
+
+/// The worker-group error for a reuseport group that could not form on `requested`.
+fn group_error(err: kuic_sock::shard::Error, requested: SocketAddr) -> Error {
+	match err {
+		kuic_sock::shard::Error::Count { count, max } => Error::WorkerCount { count, max },
+		kuic_sock::shard::Error::Overlap { .. } => Error::WorkerOverlap { addr: requested },
+		kuic_sock::shard::Error::Resolve(err)
+		| kuic_sock::shard::Error::Bind { source: err, .. }
+		| kuic_sock::shard::Error::Steer(err) => crate::quic::Error::BindSocket(err).into(),
+		err => crate::quic::Error::BindSocket(std::io::Error::other(err)).into(),
 	}
 }
 
@@ -236,7 +266,6 @@ mod tests {
 	use super::*;
 
 	#[test]
-	#[cfg(feature = "tcp")]
 	fn stream_bind_does_not_suppress_worker_quic() {
 		let mut listen = crate::listen::Config::default();
 		listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
@@ -268,7 +297,7 @@ pub struct Group {
 	/// The reuseport group the workers bound into. Held for the group's
 	/// lifetime, because it is what holds the listen port against a second
 	/// group.
-	_group: moq_sock::shard::Bound,
+	_group: kuic_sock::shard::Bound,
 }
 
 impl std::fmt::Debug for Group {
@@ -288,9 +317,17 @@ impl Group {
 		self.addr
 	}
 
+	/// The reuseport group the workers serve, to [steer](kuic_sock::shard::Bound::steer)
+	/// or, on Linux, hand to a successor with
+	#[cfg_attr(target_os = "linux", doc = "[`Bound::handoff`](kuic_sock::shard::Bound::handoff).")]
+	#[cfg_attr(not(target_os = "linux"), doc = "`Bound::handoff`.")]
+	pub fn sockets(&self) -> &kuic_sock::shard::Bound {
+		&self._group
+	}
+
 	/// The certificates the workers are serving, tracking hot reloads.
 	///
-	/// See [`Workers::certificates`]: a rotation is not atomic across members.
+	/// Every member resolves through this same live identity.
 	pub fn certificates(&self) -> crate::tls::Certificates {
 		self.certificates.clone()
 	}
@@ -357,7 +394,7 @@ impl Group {
 
 		// Joining blocks, so it goes to the pool that exists for that rather than
 		// stalling whichever executor thread happened to run this.
-		let _ = tokio::task::spawn_blocking(move || join(threads)).await;
+		let _ = crate::runtime::scope(async move { tokio::task::spawn_blocking(move || join(threads)).await }).await;
 	}
 
 	/// Tell every worker to stop and take its thread, leaving nothing for a later
@@ -426,16 +463,14 @@ fn join(threads: Vec<(u16, std::thread::JoinHandle<()>)>) {
 	}
 }
 
-/// What the workers share: the shutdown signal and the retained sockets.
+/// What the workers share: the shutdown signal.
 ///
 /// One per group, held by the group and borrowed by every spawner. Cancelling
-/// it stops every worker thread; the retainers keep every socket in the
-/// reuseport group until the group is gone.
+/// it stops every worker thread.
 #[derive(Debug, Default)]
 struct Shared {
 	shutdown: AtomicBool,
 	notify: tokio::sync::Notify,
-	retainers: std::sync::Mutex<Vec<SocketRetainer>>,
 }
 
 impl Shared {
@@ -645,13 +680,13 @@ impl Worker {
 		core: Option<CoreId>,
 		shared: Arc<Shared>,
 	) -> Result<Self> {
-		let index = member.shard().index();
+		let index = member.worker();
 		let (ready_tx, ready_rx) = std::sync::mpsc::channel();
 		let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
 		let (spawn_tx, spawn_rx) = tokio::sync::mpsc::unbounded_channel();
 
 		let thread = std::thread::Builder::new()
-			.name(format!("moq-quic-{index}"))
+			.name(format!("kuic-{index}"))
 			.spawn({
 				let shared = shared.clone();
 				move || run(member, core, server, ready_tx, stop_rx, spawn_rx, shared)
@@ -735,7 +770,6 @@ type Spawn = Box<dyn FnOnce() + Send + 'static>;
 /// built, which is what keeps this worker's packets on this thread. The server
 /// is handed back for the owner to build an accept loop from, which
 /// [`Spawner::serve`] spawns onto this same runtime.
-#[allow(clippy::too_many_arguments)]
 fn run(
 	member: ShardSocket,
 	core: Option<CoreId>,
@@ -745,7 +779,7 @@ fn run(
 	mut spawn: tokio::sync::mpsc::UnboundedReceiver<Spawn>,
 	shared: Arc<Shared>,
 ) {
-	let index = member.shard().index();
+	let index = member.worker();
 	if let Some(core) = core {
 		pin(index, core);
 	}
@@ -763,8 +797,12 @@ fn run(
 
 	let built = {
 		let _guard = runtime.enter();
-		Server::build(server, crate::server::Parts::Member(member))
-			.and_then(|server| server.local_addr().map(|addr| (server, addr)))
+		Server::build(server, crate::server::Parts::Member(member)).and_then(|server| {
+			let addr = server
+				.local_addr()
+				.ok_or(crate::Error::NoBackend("no QUIC listener configured"))?;
+			Ok((server, addr))
+		})
 	};
 
 	let (server, addr) = match built {
@@ -774,6 +812,7 @@ fn run(
 			return;
 		}
 	};
+	let closer = server.quic_closer();
 
 	if ready
 		.send(Ok(Ready {
@@ -799,21 +838,28 @@ fn run(
 				Some(spawn) = spawn.recv() => spawn(),
 			}
 		}
+
+		// Dropping the runtime drops the endpoint driver with it, so every
+		// connection's close has to be sent first. Otherwise a peer only learns
+		// the session is gone at its idle timeout.
+		if let Some(closer) = closer {
+			closer.close().await;
+		}
 	});
 	tracing::debug!(index, "QUIC worker stopped");
 }
 
 /// A core to pin a worker to.
-type CoreId = moq_sock::cpu::CoreId;
+type CoreId = kuic_sock::cpu::CoreId;
 
 /// The cores workers may be pinned to; empty disables pinning with a warning.
 fn cores() -> Vec<CoreId> {
-	moq_sock::cpu::cores()
+	kuic_sock::cpu::cores()
 }
 
 /// Pin the calling thread to `core`, warning if the platform refuses.
 fn pin(index: u16, core: CoreId) {
-	if moq_sock::cpu::pin(core) {
+	if kuic_sock::cpu::pin(core) {
 		tracing::debug!(index, core = core.id(), "pinned QUIC worker");
 	} else {
 		tracing::warn!(index, core = core.id(), "failed to pin QUIC worker");

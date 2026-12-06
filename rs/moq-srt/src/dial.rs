@@ -20,115 +20,96 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use moq_net::origin;
 use srt_tokio::SrtSocket;
+use srt_tokio::options::KeySize;
 
-use crate::server::{DEFAULT_LATENCY, configure_buffers, serve_publish, serve_subscribe};
-use crate::{Program, Result};
+use crate::server::{configure, serve_publish, serve_subscribe, settled, track};
+use crate::{Config, Export, Import, Passphrase, Result};
 
 /// An SRT caller that can publish a MoQ broadcast or pull a remote stream.
-///
-/// Construct via [`Client::new`] and chain the `with_*` setters.
 #[derive(Debug, Clone)]
-#[non_exhaustive]
 pub struct Client {
 	/// The remote SRT listener to call.
-	pub addr: SocketAddr,
-
-	/// The resource to request, sent as the stream id's `r=` value. Must not contain
-	/// `,` or `=`, which delimit the stream id.
-	pub resource: String,
-
-	/// SRT receive latency, negotiated at handshake time: the buffer that trades delay
-	/// for loss recovery. It doubles as [`publish`]'s egress skip threshold.
+	addr: SocketAddr,
+	/// The resource to request, sent as the stream id's `r=` value.
+	resource: String,
+	/// The SRT receive latency, which [`publish`](Self::publish) also uses as the MPEG-TS
+	/// release delay, but no less than a second.
 	latency: Duration,
-
-	/// How long relays keep a non-latest group of an ingested media track fetchable, or
-	/// `None` for hang's own default.
-	///
-	/// A retention budget, not a delivery one: it never makes a subscriber play further
-	/// behind live, it caps how far back a FETCH can still reach. The default suits a
-	/// segmented egress (HLS/DASH) reading the broadcast downstream, which may only
-	/// advertise segments that are still fetchable. Lower it when nothing reads history
-	/// and the memory matters. [`pull`] only; [`publish`] reads a broadcast someone else
-	/// declared.
-	max_age: Option<Duration>,
-
-	/// Connection allocator each ingested track claims its peak-hold bitrate on.
-	/// [`pull`] only; [`publish`] reads a broadcast someone else declared.
-	bandwidth: moq_net::bandwidth::Allocator,
-
-	/// The programs of a multi-program remote [`pull`] publishes, or `None` to refuse one.
-	program: Option<Program>,
 }
 
 impl Client {
-	/// Dial `addr` for `resource`, with the default SRT latency (500ms) and the
-	/// publisher's own media retention.
-	pub fn new(addr: SocketAddr, resource: impl Into<String>) -> Self {
-		Self {
+	/// Dial `addr` for `resource`, sent as the stream id's `r=` value, as `config` says.
+	///
+	/// Fails with [`Error::InvalidResource`](crate::Error::InvalidResource) if `resource`
+	/// contains `,` or `=`, which delimit the stream id.
+	pub fn new(addr: SocketAddr, resource: impl Into<String>, config: Config) -> Result<Self> {
+		let resource = resource.into();
+		if resource.contains([',', '=']) {
+			return Err(crate::Error::InvalidResource(resource));
+		}
+		let Config { latency } = config;
+		Ok(Self {
 			addr,
-			resource: resource.into(),
-			latency: DEFAULT_LATENCY,
-			max_age: None,
-			bandwidth: moq_net::bandwidth::Allocator::unlimited(),
-			program: None,
-		}
+			resource,
+			latency,
+		})
 	}
 
-	/// Override the SRT receive latency negotiated at handshake time.
-	pub fn with_latency(mut self, latency: Duration) -> Self {
-		self.latency = latency;
-		self
+	/// Push the [`Export`]'s broadcast out to the remote as MPEG-TS until the broadcast ends.
+	pub async fn publish(&self, export: Export<'_>) -> Result<()> {
+		let mut socket = self.call(Mode::Publish, export.passphrase.as_ref()).await?;
+		let tracking = track(&mut socket, export.wire.clone());
+		let options = crate::ts::Options {
+			latency: self.latency,
+			follow: export.follow,
+			stitch: export.stitch,
+		};
+		settled(
+			tracking,
+			serve_subscribe(export.subscriber, export.broadcast.as_str(), socket, options),
+		)
+		.await
 	}
 
-	/// Set how long non-latest groups created by [`pull`](Self::pull) remain fetchable.
-	pub fn with_max_age(mut self, max_age: Option<Duration>) -> Self {
-		self.max_age = max_age;
-		self
+	/// Pull a remote MPEG-TS stream into the [`Import`]'s broadcast, published as its ingest
+	/// says, until the remote ends.
+	///
+	/// The finished broadcast then stays up for the ingest's [linger](moq_mux::Ingest::linger),
+	/// as [`Publish::accept`](crate::Publish::accept) describes, and the future resolves after that.
+	pub async fn pull(&self, import: Import<'_>) -> Result<()> {
+		let Import {
+			publisher,
+			broadcast,
+			ingest,
+			program,
+			wire,
+			passphrase,
+		} = import;
+		let mut socket = self.call(Mode::Request, passphrase.as_ref()).await?;
+		let tracking = track(&mut socket, wire);
+		settled(
+			tracking,
+			serve_publish(publisher, broadcast.as_str(), socket, &ingest, program),
+		)
+		.await
 	}
 
-	/// Claim each track ingested by [`pull`](Self::pull) on `bandwidth`.
-	pub fn with_bandwidth(mut self, bandwidth: moq_net::bandwidth::Allocator) -> Self {
-		self.bandwidth = bandwidth;
-		self
-	}
-
-	/// Publish one program of a multi-program stream [`pull`](Self::pull) receives, or each as
-	/// its own broadcast under the pulled path. `None` (the default) refuses a multiplex.
-	pub fn with_program(mut self, program: impl Into<Option<Program>>) -> Self {
-		self.program = program.into();
-		self
-	}
-
-	/// Push a MoQ broadcast out to the remote as MPEG-TS until the broadcast ends.
-	pub async fn publish(&self, origin: &origin::Consumer, path: impl moq_net::AsPath) -> Result<()> {
-		let path = path.as_path();
-		let socket = self.call(Mode::Publish).await?;
-		serve_subscribe(origin, path.as_str(), socket, self.latency).await
-	}
-
-	/// Pull a remote MPEG-TS stream into `origin` at `path` until the remote ends.
-	pub async fn pull(&self, origin: &origin::Producer, path: impl moq_net::AsPath) -> Result<()> {
-		let path = path.as_path();
-		let socket = self.call(Mode::Request).await?;
-		let catalog = moq_mux::catalog::Config::default()
-			.with_max_age(self.max_age)
-			.with_bandwidth(self.bandwidth.clone());
-		serve_publish(origin, path.as_str(), socket, catalog, self.program).await
-	}
-
-	async fn call(&self, mode: Mode) -> Result<SrtSocket> {
-		if self.resource.contains([',', '=']) {
-			return Err(crate::Error::InvalidResource(self.resource.clone()));
-		}
+	/// Call the remote, encrypting with `passphrase` when there is one. It advertises AES-128,
+	/// the size it keys with, since an srt-protocol listener accepting without a passphrase
+	/// panics on a caller that advertises none.
+	async fn call(&self, mode: Mode, passphrase: Option<&Passphrase>) -> Result<SrtSocket> {
 		let stream_id = format!("#!::r={},m={}", self.resource, mode.as_str());
-		let socket = SrtSocket::builder()
-			.latency(self.latency)
-			.set(configure_buffers)
-			.call(self.addr, Some(&stream_id))
-			.await?;
-		tracing::info!(addr = %self.addr, resource = %self.resource, mode = mode.as_str(), "SRT caller connected");
+		let mut builder = SrtSocket::builder().latency(self.latency).set(configure);
+		if let Some(passphrase) = passphrase {
+			builder = builder.set(|options| {
+				options.encryption.key_size = KeySize::AES128;
+				options.encryption.passphrase = Some(passphrase.options());
+			});
+		}
+		let socket = builder.call(self.addr, Some(&stream_id)).await?;
+		let encrypted = passphrase.is_some();
+		tracing::info!(addr = %self.addr, resource = %self.resource, mode = mode.as_str(), encrypted, "SRT caller connected");
 		Ok(socket)
 	}
 }
@@ -157,7 +138,7 @@ mod tests {
 	fn produce_origin() -> moq_net::origin::Producer {
 		let (producer, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
 		if tokio::runtime::Handle::try_current().is_ok() {
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 		} else {
 			// A sync test: nothing polls the driver, and dropping it would tear
 			// the origin down, so leak it and rely on the synchronous half.
@@ -178,7 +159,10 @@ mod tests {
 
 	/// An SRT server on an ephemeral loopback port.
 	async fn loopback() -> (Server, SocketAddr) {
-		let server = Server::bind("127.0.0.1:0".parse().unwrap(), None).await.unwrap();
+		kio::clock::host_time(); // real SRT sockets
+		let server = Server::bind("127.0.0.1:0".parse().unwrap(), Config::default())
+			.await
+			.unwrap();
 		let addr = server.local_addr();
 		(server, addr)
 	}
@@ -200,23 +184,30 @@ mod tests {
 			let resource = request.resource().to_string();
 			let is_publish = matches!(request, Request::Publish(_));
 			if let Request::Publish(publish) = request {
-				// Runs until the caller disconnects; the test aborts it.
-				publish.accept(&origin, "ingested/cam0").await.ok();
+				// Runs until the caller disconnects, then closes at once.
+				let mut import = Import::new(&origin, moq_net::Path::from_static("ingested/cam0"));
+				import.ingest.linger = Duration::ZERO;
+				publish.accept(import).await.ok();
 			}
 			(resource, is_publish)
 		});
 
 		// Caller: dial with m=publish, then drop (we only assert connect + routing).
-		let caller = tokio::spawn(async move { Client::new(addr, "cam0").call(Mode::Publish).await });
+		let caller = tokio::spawn(async move {
+			Client::new(addr, "cam0", Config::default())
+				.unwrap()
+				.call(Mode::Publish, None)
+				.await
+		});
 
-		let socket = tokio::time::timeout(Duration::from_secs(10), caller)
+		let socket = kio::clock::timeout(Duration::from_secs(10), caller)
 			.await
 			.expect("caller timed out")
 			.expect("caller task")
 			.expect("SRT caller should connect");
 		drop(socket);
 
-		let (resource, is_publish) = tokio::time::timeout(Duration::from_secs(10), server_task)
+		let (resource, is_publish) = kio::clock::timeout(Duration::from_secs(10), server_task)
 			.await
 			.expect("server timed out")
 			.expect("server task");
@@ -224,42 +215,49 @@ mod tests {
 		assert!(is_publish, "m=publish should route to a server Publish request");
 	}
 
-	/// Loopback: dial with `m=request`; the server classifies it as a subscribe and
+	/// Loopback: dial with `m=request`; the server classifies it as a play and
 	/// accepts it, so the caller connects. Proves the `#!::r=..,m=request` stream id
-	/// routes to a server [`Request::Subscribe`].
+	/// routes to a server [`Request::Play`].
 	#[tokio::test]
 	async fn request_caller_connects_and_routes() {
 		let (mut server, addr) = loopback().await;
 
-		// Empty origin: the subscribe accept parks waiting for the broadcast, which is
+		// Empty origin: the play accept parks waiting for the broadcast, which is
 		// fine -- the caller still connects, and the test aborts the wait.
 		let origin = produce_origin();
 		let consumer = origin.consume();
 		let server_task = tokio::spawn(async move {
 			let request = server.accept().await.expect("a request");
 			let resource = request.resource().to_string();
-			let is_subscribe = matches!(request, Request::Subscribe(_));
-			if let Request::Subscribe(subscribe) = request {
-				subscribe.accept(&consumer, "live/cam0").await.ok();
+			let is_play = matches!(request, Request::Play(_));
+			if let Request::Play(play) = request {
+				play.accept(Export::new(&consumer, moq_net::Path::from_static("live/cam0")))
+					.await
+					.ok();
 			}
-			(resource, is_subscribe)
+			(resource, is_play)
 		});
 
-		let caller = tokio::spawn(async move { Client::new(addr, "cam0").call(Mode::Request).await });
+		let caller = tokio::spawn(async move {
+			Client::new(addr, "cam0", Config::default())
+				.unwrap()
+				.call(Mode::Request, None)
+				.await
+		});
 
-		let socket = tokio::time::timeout(Duration::from_secs(10), caller)
+		let socket = kio::clock::timeout(Duration::from_secs(10), caller)
 			.await
 			.expect("caller timed out")
 			.expect("caller task")
 			.expect("SRT caller should connect");
 		drop(socket);
 
-		let (resource, is_subscribe) = tokio::time::timeout(Duration::from_secs(10), server_task)
+		let (resource, is_play) = kio::clock::timeout(Duration::from_secs(10), server_task)
 			.await
 			.expect("server timed out")
 			.expect("server task");
 		assert_eq!(resource, "cam0");
-		assert!(is_subscribe, "m=request should route to a server Subscribe request");
+		assert!(is_play, "m=request should route to a server Play request");
 	}
 
 	/// Reject a caller server-side and hand back the error it saw.
@@ -270,17 +268,17 @@ mod tests {
 	/// rejection packet, and the caller times out instead.
 	async fn rejected(mode: Mode, reason: Reject, code: i32) {
 		let (mut server, addr) = loopback().await;
-		let client = Client::new(addr, "cam0");
+		let client = Client::new(addr, "cam0", Config::default()).unwrap();
 
 		let (_, err) = tokio::join!(
 			async {
 				match (mode, server.accept().await.expect("a request")) {
 					(Mode::Publish, Request::Publish(request)) => request.reject(reason).await.unwrap(),
-					(Mode::Request, Request::Subscribe(request)) => request.reject(reason).await.unwrap(),
+					(Mode::Request, Request::Play(request)) => request.reject(reason).await.unwrap(),
 					_ => panic!("request routed in the wrong direction"),
 				}
 			},
-			client.call(mode),
+			client.call(mode, None),
 		);
 
 		let err = match err {
@@ -297,13 +295,45 @@ mod tests {
 		);
 	}
 
+	/// A caller's passphrase reaches the listener, which connects it.
+	#[tokio::test]
+	async fn a_passphrase_encrypts_the_call() {
+		const PASSPHRASE: &str = "correct horse battery";
+		let (mut server, addr) = loopback().await;
+		let origin = produce_origin();
+		let client = Client::new(addr, "cam0", Config::default()).unwrap();
+		let passphrase: Passphrase = PASSPHRASE.parse().unwrap();
+		let (_, called) = kio::clock::timeout(Duration::from_secs(10), async {
+			tokio::join!(
+				async {
+					let Request::Publish(publish) = server.accept().await.expect("a request") else {
+						panic!("m=publish must create a publish request");
+					};
+					let mut import = Import::new(&origin, moq_net::Path::from_static("ingested/cam0"));
+					import.ingest.linger = Duration::ZERO;
+					import.passphrase = Some(PASSPHRASE.parse().unwrap());
+					// Runs until the caller hangs up, which dropping its socket below does, and
+					// then fails for want of any media, which this test does not send.
+					publish.accept(import).await.ok();
+				},
+				async {
+					let called = client.call(Mode::Publish, Some(&passphrase)).await;
+					called.map(drop)
+				},
+			)
+		})
+		.await
+		.expect("the SRT handshake hung");
+		called.expect("the caller with the passphrase connects");
+	}
+
 	#[tokio::test]
 	async fn publish_rejection_carries_unauthorized_code() {
 		rejected(Mode::Publish, Reject::Unauthorized, 1401).await;
 	}
 
 	#[tokio::test]
-	async fn subscribe_rejection_carries_unavailable_code() {
+	async fn play_rejection_carries_unavailable_code() {
 		rejected(Mode::Request, Reject::Unavailable, 1503).await;
 	}
 }

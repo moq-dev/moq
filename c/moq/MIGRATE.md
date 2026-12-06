@@ -1,0 +1,42 @@
+# Migrating moq-c
+
+How to update your code for each breaking change, newest first.
+
+## 0.22
+
+### First release
+
+There is no published moq-c package to migrate from. Start with the current header and examples, and build the package and its native library together. The generated API follows the [moq-ffi migration guide](../../rs/moq-ffi/MIGRATE.md); a libmoq 0.6 user first applies the section below.
+
+## libmoq 0.6 -> 0.22
+
+The hand-written API ships as libmoq 0.22: a libmoq 0.6 user applies [libmoq's `0.6 -> 0.22` guide](../../rs/libmoq/MIGRATE.md#06---022) before moving to the generated API.
+
+## libmoq 0.5 -> 0.6
+
+### One client config
+
+The 41 `moq_client_*` setters are one zero-initializable `moq_client_config`, whose durations are `_us`, passed to `moq_session_connect` instead of `moq_client_connect`.
+
+```c
+moq_client_config config = { .tls_disable_verify = true };
+moq_session_connect(url, url_len, &config, origin, 0, on_status, user_data);
+```
+
+### Publish split by kind
+
+`moq_publish_media` is `moq_publish_audio`, `moq_publish_video`, or `moq_publish_container`, and the raw encoders are `moq_encode_audio*` / `moq_encode_video*`.
+Formats are enums instead of strings.
+
+```c
+moq_audio_init init = { .format = MOQ_AUDIO_FORMAT_OPUS, .init = opus_head, .init_len = opus_head_len };
+int track = moq_publish_audio(broadcast, &init);
+```
+
+### Announcement renames
+
+| Before | After |
+| --- | --- |
+| `moq_announced` | `moq_announce_update` |
+| `moq_origin_consume_announced` | `moq_origin_announced_broadcast` |
+| `moq_broadcast_request_abort` | `moq_broadcast_request_reject` |

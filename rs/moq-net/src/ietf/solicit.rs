@@ -21,16 +21,8 @@ use super::Version;
 /// the value is a bare varint.
 pub const SOLICIT: u64 = 0x40B5A;
 
-/// What the peer declared, if anything.
-///
-/// The three states are distinct, and the difference between the last two is what makes
-/// the requirement enforceable:
-///
-/// - `None`: no option at all. The peer has never heard of the extension, so it cannot
-///   have honored ours and an unsolicited advertisement from it is expected.
-/// - `Some(false)`: an explicit 0. No requirement of its own, but writing the option at
-///   all proves it implements this, so it is held to ours.
-/// - `Some(true)`: advertisements to it must be solicited, and likewise held to ours.
+/// What the peer declared, if anything: `Some(true)` when advertisements to it must be
+/// solicited.
 pub fn from_setup(params: &super::Parameters, _version: Version) -> Result<Option<bool>, DecodeError> {
 	Ok(params
 		.get_varint(super::ParameterVarInt::Solicit)
@@ -39,10 +31,10 @@ pub fn from_setup(params: &super::Parameters, _version: Version) -> Result<Optio
 
 /// Declare that advertisements to us must be solicited.
 ///
-/// Unconditional, and true of every session we open or accept: we send
-/// SUBSCRIBE_NAMESPACE for every prefix we are allowed to discover, so there is nothing an
-/// unsolicited PUBLISH_NAMESPACE could tell us that we will not have asked for. A peer
-/// that honors it stops guessing which of the two we expect, which is the whole point.
+/// Declared on every session but a test's acting as a peer without it: we send
+/// SUBSCRIBE_NAMESPACE for every prefix we want discovered, so an unsolicited
+/// PUBLISH_NAMESPACE could only tell us what we have asked for or what nobody here wants. A
+/// peer that honors it stops guessing which of the two we expect, which is the whole point.
 pub fn into_setup(params: &mut super::Parameters, _version: Version) {
 	params.set_varint(super::ParameterVarInt::Solicit, 1);
 }
@@ -51,17 +43,16 @@ pub fn into_setup(params: &mut super::Parameters, _version: Version) {
 mod tests {
 	use super::*;
 
-	const VERSION: Version = Version::Draft19;
+	const VERSION: Version = Version::Draft18;
 
 	/// What we declare is what a peer reads back, on every draft that carries Setup
 	/// Options: an old peer can opt out too.
 	#[test]
 	fn every_version_round_trips() {
-		for version in [Version::Draft14, Version::Draft15, Version::Draft16, Version::Draft20] {
-			let mut params = super::super::Parameters::default();
-			into_setup(&mut params, version);
-			assert_eq!(from_setup(&params, version).unwrap(), Some(true));
-		}
+		let version = Version::Draft22;
+		let mut params = super::super::Parameters::default();
+		into_setup(&mut params, version);
+		assert_eq!(from_setup(&params, version).unwrap(), Some(true));
 	}
 
 	/// A peer that declared nothing wants to be told unasked, which is what keeps this
@@ -72,9 +63,8 @@ mod tests {
 		assert_eq!(from_setup(&params, VERSION).unwrap(), None);
 	}
 
-	/// An explicit 0 asks for the same treatment an absent option does, but it is not the
-	/// same statement: writing the option proves the peer implements this, which is what
-	/// lets us hold it to our own declaration.
+	/// An explicit 0 permits unsolicited advertisements as an absent option does, but it is
+	/// not the same statement: writing the option proves the peer implements this.
 	#[test]
 	fn zero_is_a_declaration_not_an_absence() {
 		let mut params = super::super::Parameters::default();

@@ -6,7 +6,7 @@
 //! spends its CPU on openh264.
 //!
 //! Behind the opt-in `v4l2` feature. It costs nothing at build or run time (the
-//! interface is ioctls on a device node and `moq_v4l` checks its bindings in),
+//! interface is ioctls on a device node and `kodecs-v4l` checks its bindings in),
 //! and a host with no M2M node fails at open so automatic selection falls
 //! through to the next encoder.
 //!
@@ -34,17 +34,18 @@
 //! from an implementation that also ran on a Pi Zero 2 W and a Pi 3; those two
 //! have not been re-run with this port.
 
+use kio::clock::Instant;
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use moq_net::Timestamp;
-use moq_v4l::sys::{
+use kodecs_v4l::sys::{
 	V4L2_CID_MPEG_VIDEO_BITRATE, V4L2_CID_MPEG_VIDEO_BITRATE_MODE, V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME,
-	V4L2_CID_MPEG_VIDEO_GOP_SIZE, V4L2_CID_MPEG_VIDEO_H264_LEVEL, V4L2_CID_MPEG_VIDEO_H264_PROFILE,
-	V4L2_CID_MPEG_VIDEO_HEADER_MODE, V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, V4L2_CID_MPEG_VIDEO_REPEAT_SEQ_HEADER,
-	V4L2_ENC_CMD_START, V4L2_ENC_CMD_STOP, v4l2_mpeg_video_bitrate_mode_V4L2_MPEG_VIDEO_BITRATE_MODE_CBR,
-	v4l2_mpeg_video_h264_level, v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_1_0,
+	V4L2_CID_MPEG_VIDEO_GOP_SIZE, V4L2_CID_MPEG_VIDEO_H264_LEVEL, V4L2_CID_MPEG_VIDEO_H264_MAX_QP,
+	V4L2_CID_MPEG_VIDEO_H264_MIN_QP, V4L2_CID_MPEG_VIDEO_H264_PROFILE, V4L2_CID_MPEG_VIDEO_HEADER_MODE,
+	V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, V4L2_CID_MPEG_VIDEO_REPEAT_SEQ_HEADER, V4L2_ENC_CMD_START,
+	V4L2_ENC_CMD_STOP, v4l2_mpeg_video_bitrate_mode_V4L2_MPEG_VIDEO_BITRATE_MODE_CBR, v4l2_mpeg_video_h264_level,
+	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_1_0,
 	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_1_1,
 	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_1_2,
 	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_1_3,
@@ -62,9 +63,10 @@ use moq_v4l::sys::{
 	v4l2_mpeg_video_h264_profile_V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE,
 	v4l2_mpeg_video_header_mode_V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME,
 };
+use moq_net::Timestamp;
 
-use super::super::encoder::{Config, Gop};
-use super::{Backend, Encoded};
+use super::super::encoder::{Applied, Codec, Config, Qp};
+use super::{Backend, Encoded, keyframe_annexb};
 use crate::v4l2::{self, Dequeue, Device, Dir, Planes, Queue, Rect, Request, Role};
 use crate::{Error, Frame, Size};
 
@@ -72,7 +74,6 @@ pub(crate) const NAME: &str = "v4l2";
 
 /// Which node encodes: one that takes raw 4:2:0 in and gives H.264 back.
 const ROLE: Role = Role {
-	env: "MOQ_V4L2_ENCODER",
 	input: v4l2::RAW,
 	output: &[v4l2::H264],
 };
@@ -119,6 +120,9 @@ pub(crate) struct V4l2 {
 	size: Size,
 	/// Frames the driver has taken and not yet answered with an access unit.
 	pending: Pending,
+	/// Access units dequeued and not yet received.
+	ready: VecDeque<Encoded>,
+	phase: Phase,
 	/// Whether the driver takes `VIDIOC_ENCODER_CMD`. Cleared the first time it
 	/// refuses one, after which a flush can only take what the codec has already
 	/// finished.
@@ -127,6 +131,29 @@ pub(crate) struct V4l2 {
 	/// open so a cut on a driver without it is refused up front rather than
 	/// discovered on the frame it was meant for.
 	cuts: bool,
+	/// The quantizer bounds the driver took, as [`Applied`] names them; empty
+	/// when [`Config::qp`] sets none.
+	qp: String,
+}
+
+/// Whether the queues stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+	/// Neither queue streams: no frame has gone in since open or since a drain
+	/// that failed stopped them. The next frame starts both.
+	Stopped,
+	/// Both queues stream.
+	Streaming,
+	/// The queues could not be started or stopped, so the encoder takes no
+	/// more frames.
+	Failed,
+}
+
+/// The error every call reports once the encoder has failed.
+fn failed() -> Error {
+	Error::codec(anyhow::anyhow!(
+		"the V4L2 encoder could not start or stop its queues and takes no more frames"
+	))
 }
 
 impl V4l2 {
@@ -134,7 +161,7 @@ impl V4l2 {
 		let size = config.size();
 		size.validate("V4L2 encode of")?;
 
-		let device = v4l2::open(&ROLE)?;
+		let device = v4l2::open(&ROLE, config.device.video())?;
 
 		// Before `VIDIOC_S_FMT`: bcm2835-codec picks its encoder configuration
 		// from the profile and level at format time, and a level set afterwards
@@ -144,8 +171,10 @@ impl V4l2 {
 			v4l2_mpeg_video_h264_profile_V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE as i32,
 		)?;
 		device.set_control(V4L2_CID_MPEG_VIDEO_H264_LEVEL, h264_level(config)?)?;
-		let Gop::Keyframe { interval } = config.gop;
-		device.set_control(V4L2_CID_MPEG_VIDEO_GOP_SIZE, interval.min(i32::MAX as u32) as i32)?;
+		device.set_control(
+			V4L2_CID_MPEG_VIDEO_GOP_SIZE,
+			config.keyframe_interval().min(i32::MAX as u32) as i32,
+		)?;
 		set_bitrate(&device, config.resolved_bitrate().as_bps())?;
 		// Constant rate is what a live uplink wants: the congestion controller
 		// already owns the rate, and a variable-rate encoder would spend it on the
@@ -154,6 +183,7 @@ impl V4l2 {
 			V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
 			v4l2_mpeg_video_bitrate_mode_V4L2_MPEG_VIDEO_BITRATE_MODE_CBR as i32,
 		);
+		let qp = set_qp(&device, config.qp);
 
 		// The parameter sets belong in the first access unit rather than on a coded
 		// buffer of their own. A driver left in `HEADER_MODE_SEPARATE`, which is
@@ -208,7 +238,7 @@ impl V4l2 {
 			},
 		)?;
 		if coded.pixelformat != v4l2::H264 {
-			return Err(Error::Codec(anyhow::anyhow!(
+			return Err(Error::codec(anyhow::anyhow!(
 				"V4L2 encoder answered an H264 request with {}",
 				v4l2::name(coded.pixelformat)
 			)));
@@ -252,8 +282,11 @@ impl V4l2 {
 			planes,
 			size,
 			pending: Pending::default(),
+			ready: VecDeque::new(),
+			phase: Phase::Stopped,
 			drainable: true,
 			cuts,
+			qp,
 		}))
 	}
 
@@ -262,7 +295,24 @@ impl V4l2 {
 	/// bcm2835-codec wants the first OUTPUT buffer queued before `STREAMON` and
 	/// the CAPTURE queue started last. The ordering is legal on every driver, so
 	/// it is unconditional rather than a quirk to detect.
+	///
+	/// A start that fails partway is stopped again, so the next frame starts
+	/// from the same place rather than finding one queue streaming without the
+	/// other.
 	fn start(&mut self) -> Result<(), Error> {
+		match self.start_queues() {
+			Ok(()) => {
+				self.phase = Phase::Streaming;
+				Ok(())
+			}
+			Err(err) => {
+				self.stop()?;
+				Err(err)
+			}
+		}
+	}
+
+	fn start_queues(&mut self) -> Result<(), Error> {
 		self.raw.stream_on(&self.device)?;
 		while let Some(index) = self.coded.take_free() {
 			self.coded.queue(&self.device, index, &[], Duration::ZERO)?;
@@ -270,17 +320,38 @@ impl V4l2 {
 		self.coded.stream_on(&self.device)
 	}
 
+	/// Stop both queues, which takes every buffer back from the driver and ends
+	/// a drain in progress, or leave the encoder [`Phase::Failed`].
+	///
+	/// Stopping is the only way out of a drain that did not finish:
+	/// `V4L2_ENC_CMD_START` fails with `EBUSY` while one is in progress. Stopping
+	/// CAPTURE also resets the encoder, so the next frame begins a stream that
+	/// needs nothing from before. See
+	/// `Documentation/userspace-api/media/v4l/dev-encoder.rst`, "Drain" and
+	/// "Reset".
+	fn stop(&mut self) -> Result<(), Error> {
+		self.phase = Phase::Failed;
+		self.raw.stop(&self.device)?;
+		self.coded.stop(&self.device)?;
+		// Frames the driver handed back unencoded, which no access unit answers,
+		// and a header carried for a stream the reset encoder starts over.
+		self.pending.forget();
+		self.pending.header = None;
+		self.phase = Phase::Stopped;
+		Ok(())
+	}
+
 	/// Take a raw buffer, waiting for the driver to release one if it holds them
 	/// all.
 	fn free_buffer(&mut self) -> Result<u32, Error> {
-		let deadline = Instant::now() + BUFFER_TIMEOUT;
+		let deadline = Instant::now().saturating_add(BUFFER_TIMEOUT);
 		loop {
 			self.reclaim()?;
 			if let Some(index) = self.raw.take_free() {
 				return Ok(index);
 			}
 			if Instant::now() >= deadline {
-				return Err(Error::Codec(anyhow::anyhow!(
+				return Err(Error::codec(anyhow::anyhow!(
 					"V4L2 encoder held every input buffer for {BUFFER_TIMEOUT:?}"
 				)));
 			}
@@ -303,12 +374,12 @@ impl V4l2 {
 		Ok(())
 	}
 
-	/// Collect every access unit the driver has finished, re-queueing each coded
+	/// Queue every access unit the driver has finished, re-queueing each coded
 	/// buffer as it is emptied.
 	///
 	/// Returns whether the driver marked the end of a sequence, which is how a
 	/// drain knows it is over.
-	fn drain(&mut self, out: &mut Vec<Encoded>) -> Result<bool, Error> {
+	fn drain(&mut self) -> Result<bool, Error> {
 		self.reclaim()?;
 
 		loop {
@@ -342,7 +413,9 @@ impl V4l2 {
 				// The driver copies the raw buffer's timestamp onto the coded buffer its
 				// work came out on, so this is the picture that was encoded rather than
 				// whatever went in last, and the timestamp is that frame's own.
-				out.push(Encoded::new(payload, timestamp));
+				// Read from the bitstream: drivers set `V4L2_BUF_FLAG_KEYFRAME` unevenly.
+				let keyframe = keyframe_annexb(Codec::H264, &payload);
+				self.ready.push_back(Encoded::new(timestamp, payload, keyframe));
 			}
 
 			if buffer.last() {
@@ -364,12 +437,14 @@ impl V4l2 {
 	/// the stream stopped, and a flush falls on every group boundary, so the first
 	/// boundary would time out and take the broadcast with it. bcm2835-codec
 	/// happens to be one-in-one-out, so a Pi would not have shown this.
-	fn drain_tail(&mut self) -> Result<Vec<Encoded>, Error> {
-		// The sequence needs both queues streaming. `VIDIOC_ENCODER_CMD` succeeds
-		// without starting one otherwise, and there is nothing to drain before the
-		// first frame anyway.
-		if !self.raw.streaming() || !self.coded.streaming() {
-			return Ok(Vec::new());
+	fn drain_tail(&mut self) -> Result<(), Error> {
+		match self.phase {
+			Phase::Failed => return Err(failed()),
+			// The sequence needs both queues streaming. `VIDIOC_ENCODER_CMD`
+			// succeeds without starting one otherwise, and nothing is held
+			// before a frame goes in anyway.
+			Phase::Stopped => return Ok(()),
+			Phase::Streaming => {}
 		}
 
 		if self.drainable
@@ -392,21 +467,29 @@ impl V4l2 {
 		}
 	}
 
-	/// Run the rest of the drain sequence, up to and including the restart.
-	fn drain_to_last(&mut self) -> Result<Vec<Encoded>, Error> {
-		let mut out = Vec::new();
-		let mut deadline = Instant::now() + FLUSH_TIMEOUT;
+	/// Run the rest of the drain sequence, up to and including the restart, or
+	/// stop both queues when it fails.
+	fn drain_to_last(&mut self) -> Result<(), Error> {
+		let drained = self.resume_after_last();
+		if drained.is_err() {
+			self.stop()?;
+		}
+		drained
+	}
+
+	fn resume_after_last(&mut self) -> Result<(), Error> {
+		let mut deadline = Instant::now().saturating_add(FLUSH_TIMEOUT);
 		loop {
-			let before = out.len();
-			if self.drain(&mut out)? {
+			let before = self.ready.len();
+			if self.drain()? {
 				break;
 			}
 			// Progress earns more time, so a slow encoder finishes a long tail while
 			// a stalled one still gives up after `FLUSH_TIMEOUT` of silence.
-			if out.len() > before {
-				deadline = Instant::now() + FLUSH_TIMEOUT;
+			if self.ready.len() > before {
+				deadline = Instant::now().saturating_add(FLUSH_TIMEOUT);
 			} else if Instant::now() >= deadline {
-				return Err(Error::Codec(anyhow::anyhow!(
+				return Err(Error::codec(anyhow::anyhow!(
 					"V4L2 encoder did not finish its drain within {FLUSH_TIMEOUT:?}, holding {} frame(s)",
 					self.pending.len()
 				)));
@@ -429,7 +512,7 @@ impl V4l2 {
 		// A stopped encoder accepts OUTPUT buffers but does not process them, so
 		// without this the frames after the boundary would sit in the driver.
 		self.device.encoder_cmd(V4L2_ENC_CMD_START)?;
-		Ok(out)
+		Ok(())
 	}
 
 	/// Take what the codec has already finished, for a driver that cannot be told
@@ -437,19 +520,18 @@ impl V4l2 {
 	///
 	/// Only a drain where the encoder holds nothing it has not been asked for,
 	/// which is what an empty [`Pending`] says here.
-	fn wait_out(&mut self) -> Result<Vec<Encoded>, Error> {
-		let mut out = Vec::new();
-		let mut deadline = Instant::now() + FLUSH_TIMEOUT;
+	fn wait_out(&mut self) -> Result<(), Error> {
+		let mut deadline = Instant::now().saturating_add(FLUSH_TIMEOUT);
 		loop {
-			let before = out.len();
-			self.drain(&mut out)?;
+			let before = self.ready.len();
+			self.drain()?;
 			if self.pending.is_empty() {
-				return Ok(out);
+				return Ok(());
 			}
-			if out.len() > before {
-				deadline = Instant::now() + FLUSH_TIMEOUT;
+			if self.ready.len() > before {
+				deadline = Instant::now().saturating_add(FLUSH_TIMEOUT);
 			} else if Instant::now() >= deadline {
-				return Err(Error::Codec(anyhow::anyhow!(
+				return Err(Error::codec(anyhow::anyhow!(
 					"V4L2 encoder held {} frame(s) for {FLUSH_TIMEOUT:?} without encoding them",
 					self.pending.len()
 				)));
@@ -460,9 +542,12 @@ impl V4l2 {
 }
 
 impl Backend for V4l2 {
-	fn encode(&mut self, frame: &Frame, cut: bool) -> Result<Vec<Encoded>, Error> {
+	fn encode(&mut self, frame: &Frame, cut: bool) -> Result<(), Error> {
+		if self.phase == Phase::Failed {
+			return Err(failed());
+		}
 		if frame.size() != self.size {
-			return Err(Error::Codec(anyhow::anyhow!(
+			return Err(Error::codec(anyhow::anyhow!(
 				"V4L2 encoder opened for {} was given a {} frame",
 				self.size,
 				frame.size()
@@ -479,45 +564,48 @@ impl Backend for V4l2 {
 			self.device
 				.set_control(V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 0)
 				.map_err(|err| {
-					Error::Codec(anyhow::anyhow!(
+					Error::codec(anyhow::anyhow!(
 						"driver refused the keyframe request it advertised: {err}"
 					))
 				})?;
 		}
 
+		// Ahead of taking a buffer, so a timestamp with no time leaves none claimed.
+		let key = key(frame.timestamp)?;
 		let i420 = frame.surface.to_i420()?;
 		// Also reclaims finished input buffers, so the codec is drained even when
 		// the caller never asks for output.
 		let index = self.free_buffer()?;
-		self.planes.write(&mut self.raw, index, &i420)?;
+		if let Err(err) = self.planes.write(&mut self.raw, index, &i420) {
+			self.raw.reclaim(index);
+			return Err(err);
+		}
 
-		let key = key(frame.timestamp);
 		let bytesused: Vec<u32> = self.raw.format().planes.iter().map(|plane| plane.sizeimage).collect();
 		self.raw.queue(&self.device, index, &bytesused, key)?;
 		self.pending.queued(key, frame.timestamp);
 
-		if !self.raw.streaming() {
+		if self.phase == Phase::Stopped {
 			self.start()?;
 		}
 
-		let mut out = Vec::new();
-		self.drain(&mut out)?;
-		Ok(out)
+		self.drain()?;
+		Ok(())
 	}
 
-	fn flush(&mut self) -> Result<Vec<Encoded>, Error> {
-		self.drain_tail()
+	fn receive(&mut self) -> Result<Option<Encoded>, Error> {
+		Ok(self.ready.pop_front())
 	}
 
-	fn finish(&mut self) -> Result<Vec<Encoded>, Error> {
+	fn flush(&mut self) -> Result<(), Error> {
 		self.drain_tail()
 	}
 
 	fn set_bitrate(&mut self, bitrate: u64) -> Result<(), Error> {
 		// Settable on a streaming encoder and applied without an IDR, which is
 		// exactly what the congestion controller wants. A driver that refuses gets
-		// `BitrateUnsupported`, which tells the control loop to stop adapting
-		// rather than to stop encoding.
+		// `BitrateUnsupported`, which leaves it encoding at its current rate rather
+		// than stopping it.
 		set_bitrate(&self.device, bitrate).map_err(|err| {
 			tracing::debug!(encoder = NAME, %err, "driver refused a bitrate change");
 			Error::BitrateUnsupported(NAME)
@@ -531,6 +619,79 @@ impl Backend for V4l2 {
 	fn name(&self) -> &'static str {
 		NAME
 	}
+
+	fn applied(&self) -> Applied {
+		// B-frames and the codec's queue depth are the driver's defaults: nothing
+		// here sets or reads them back.
+		Applied::unconfirmed(format!(
+			"CBR{}; frame reordering and queue depth left to the driver",
+			self.qp
+		))
+	}
+}
+
+/// Ask the driver for the quantizer bounds `qp` sets, and read back what it
+/// took: a driver clamps a value to its own range. Names the outcome for
+/// [`Applied`], empty when `qp` sets neither bound.
+///
+/// A ceiling below the driver's current floor pulls the floor down to it, and
+/// the floor goes first then, since a driver that keeps the floor at or below
+/// the ceiling refuses the ceiling otherwise. Any other ceiling goes first, so
+/// a floor above the driver's default ceiling is not refused for crossing it.
+///
+/// A floor lowered only to make room for the ceiling is lowered only when the
+/// driver has a ceiling control, and is put back when the driver refuses the
+/// ceiling, so a ceiling that does not take leaves the floor as it was. A
+/// floor `qp` asks for itself stays set either way.
+fn set_qp(device: &Device, qp: Qp) -> String {
+	const FLOOR: u32 = V4L2_CID_MPEG_VIDEO_H264_MIN_QP;
+	const CEILING: u32 = V4L2_CID_MPEG_VIDEO_H264_MAX_QP;
+	// Writes `value` and names what the driver took, `None` when it refuses.
+	let write = |id: u32, value: u8, name: &str| {
+		device.try_control(id, value.into()).then(|| match device.control(id) {
+			Ok(took) => format!(", QP {name} {took}"),
+			Err(_) => format!(", QP {name} {value} unconfirmed"),
+		})
+	};
+	let bound = |id: u32, value: Option<u8>, name: &str| {
+		let value = value?;
+		if !device.has_control(id) {
+			return Some(format!(", no QP {name}"));
+		}
+		Some(write(id, value, name).unwrap_or_else(|| format!(", QP {name} {value} refused")))
+	};
+	// The driver's floor, read only when a ceiling might have to lower it.
+	let driver_floor = qp.max.and_then(|_| device.control(FLOOR).ok());
+	let lowered = qp.max.zip(driver_floor).filter(|&(max, floor)| floor > i32::from(max));
+	let (floor, ceiling) = match (qp.min, lowered) {
+		// Only the ceiling asked for, below the driver's floor.
+		(None, Some((max, was))) => {
+			if !device.has_control(CEILING) {
+				(None, Some(", no QP ceiling".to_string()))
+			} else {
+				let floor = bound(FLOOR, Some(max), "floor");
+				match write(CEILING, max, "ceiling") {
+					Some(ceiling) => (floor, Some(ceiling)),
+					None => {
+						let ceiling = Some(format!(", QP ceiling {max} refused"));
+						match device.try_control(FLOOR, was) {
+							true => (None, ceiling),
+							false => (floor, ceiling),
+						}
+					}
+				}
+			}
+		}
+		(Some(_), Some(_)) => {
+			let floor = bound(FLOOR, qp.min, "floor");
+			(floor, bound(CEILING, qp.max, "ceiling"))
+		}
+		(_, None) => {
+			let ceiling = bound(CEILING, qp.max, "ceiling");
+			(bound(FLOOR, qp.min, "floor"), ceiling)
+		}
+	};
+	[floor, ceiling].into_iter().flatten().collect()
 }
 
 /// The `struct timeval` a frame rides the driver under.
@@ -538,9 +699,10 @@ impl Backend for V4l2 {
 /// A key rather than the timestamp itself: the buffer carries whole
 /// microseconds, and a [`Timestamp`] is an instant at its own scale, which a
 /// round trip through microseconds would change. So the frame is looked up by
-/// this and answered with the timestamp it arrived with.
-fn key(timestamp: Timestamp) -> Duration {
-	Duration::from_micros(timestamp.as_micros() as u64)
+/// this and answered with the timestamp it arrived with. Refused for an
+/// [unscaled](Timestamp::unscaled) timestamp, which has no time to carry.
+fn key(timestamp: Timestamp) -> Result<Duration, moq_net::TimeOverflow> {
+	Ok(Duration::from_micros(timestamp.as_micros()? as u64))
 }
 
 /// Which frame each coded buffer answers, and what to do with one that answers
@@ -853,7 +1015,7 @@ fn h264_level(config: &Config) -> Result<i32, Error> {
 		})
 		.map(|level| level.code as i32)
 		.ok_or_else(|| {
-			Error::Codec(anyhow::anyhow!(
+			Error::codec(anyhow::anyhow!(
 				"{size} at {}fps and {kbps} kbit/s exceeds H.264 level 6.2",
 				config.framerate
 			))
@@ -893,7 +1055,7 @@ mod tests {
 	use super::*;
 
 	fn config(width: u32, height: u32, framerate: u32) -> Config {
-		Config::new(width, height, crate::Rate::new(framerate, 1).unwrap())
+		Config::new(width, height, crate::FrameRate::new(framerate, 1).unwrap())
 	}
 
 	fn micros(micros: u64) -> Timestamp {
@@ -902,7 +1064,102 @@ mod tests {
 
 	/// Queue a frame the way [`Backend::encode`] does, keyed on its timestamp.
 	fn queue(pending: &mut Pending, timestamp: Timestamp) {
-		pending.queued(key(timestamp), timestamp);
+		pending.queued(key(timestamp).unwrap(), timestamp);
+	}
+
+	/// The quantizer bounds reach a driver that has the controls, read back off
+	/// it, and a driver without them says so. Skips without a V4L2 M2M H.264
+	/// encoder.
+	#[test]
+	fn the_qp_bounds_reach_the_driver() {
+		let config = Config {
+			backend: crate::encode::Backend::Named(NAME.into()),
+			qp: Qp::default().with_min(26).with_max(34),
+			..config(640, 360, 30)
+		};
+		let encoder = match crate::encode::Encoder::new(&config) {
+			Ok(encoder) => encoder,
+			Err(err) => {
+				eprintln!("skipping: no V4L2 H.264 encoder: {err}");
+				return;
+			}
+		};
+		let controls = encoder.applied().controls;
+		for name in ["floor", "ceiling"] {
+			assert!(reached(&controls, name), "{name}: {controls}");
+		}
+	}
+
+	/// Whether the report `controls` says the QP bound `name` reached the
+	/// driver: only a read-back value or a missing control counts, and a
+	/// refused or unconfirmed bound did not reach it.
+	fn reached(controls: &str, name: &str) -> bool {
+		let prefix = format!("QP {name} ");
+		let absent = format!("no QP {name}");
+		controls.split([',', ';']).map(str::trim).any(|part| {
+			part == absent
+				|| part
+					.strip_prefix(&prefix)
+					.is_some_and(|took| took.parse::<i32>().is_ok())
+		})
+	}
+
+	/// The report check accepts the strings [`set_qp`] and
+	/// [`Backend::applied`] write for a bound that reached the driver, with or
+	/// without the trailing note, and turns down the rest.
+	#[test]
+	fn the_qp_report_names_what_reached_the_driver() {
+		const NOTE: &str = "; frame reordering and queue depth left to the driver";
+		for tail in ["", NOTE] {
+			let report = |qp: &str| format!("CBR{qp}{tail}");
+			let read_back = report(", QP floor 26, QP ceiling 34");
+			assert!(reached(&read_back, "floor"), "{read_back}");
+			assert!(reached(&read_back, "ceiling"), "{read_back}");
+
+			let missing = report(", QP floor 26, no QP ceiling");
+			assert!(reached(&missing, "floor"), "{missing}");
+			assert!(reached(&missing, "ceiling"), "{missing}");
+
+			let refused = report(", QP floor 26, QP ceiling 34 refused");
+			assert!(reached(&refused, "floor"), "{refused}");
+			assert!(!reached(&refused, "ceiling"), "{refused}");
+
+			let unconfirmed = report(", QP floor 26 unconfirmed, QP ceiling 34");
+			assert!(!reached(&unconfirmed, "floor"), "{unconfirmed}");
+			assert!(reached(&unconfirmed, "ceiling"), "{unconfirmed}");
+
+			let unset = report("");
+			assert!(!reached(&unset, "floor"), "{unset}");
+			assert!(!reached(&unset, "ceiling"), "{unset}");
+		}
+	}
+
+	/// A still, detailed picture's periodic keyframe is held near the bitrate;
+	/// a ceiling keeps it sharp by spending past it instead. Skips without a
+	/// V4L2 M2M H.264 encoder, or one without a ceiling.
+	#[test]
+	fn a_qp_ceiling_keeps_a_still_keyframe_sharp() {
+		use super::super::test_util::still_keyframe;
+
+		let at = |qp| Config {
+			backend: crate::encode::Backend::Named(NAME.into()),
+			qp,
+			..config(640, 360, 30)
+		};
+		let Some((held, _)) = still_keyframe(&at(Qp::default())) else {
+			eprintln!("skipping: no V4L2 H.264 encoder");
+			return;
+		};
+		let (sharp, controls) = still_keyframe(&at(Qp::default().with_max(34))).unwrap();
+		if controls.contains("no QP ceiling") {
+			eprintln!("skipping: the driver has no quantizer ceiling ({controls})");
+			return;
+		}
+		eprintln!("second keyframe: {held} bytes without a ceiling, {sharp} with QP 34 ({controls})");
+		assert!(
+			sharp > 2 * held,
+			"the ceiling did not sharpen the keyframe: {held} -> {sharp}"
+		);
 	}
 
 	/// The level has to clear the resolution, or bcm2835-codec refuses the format
@@ -1027,12 +1284,15 @@ mod tests {
 	fn the_answer_carries_the_frame_timestamp_unchanged() {
 		let ninety_khz = moq_net::Timescale::new(90_000).unwrap();
 		let timestamp = Timestamp::new(3003, ninety_khz).unwrap();
-		assert_ne!(Timestamp::from_micros(timestamp.as_micros() as u64).unwrap(), timestamp);
+		assert_ne!(
+			Timestamp::from_micros(timestamp.as_micros().unwrap() as u64).unwrap(),
+			timestamp
+		);
 
 		let mut pending = Pending::default();
 		queue(&mut pending, timestamp);
 		let (_, answered) = pending
-			.matched(key(timestamp), Bytes::from_static(&[0, 0, 0, 1, 0x65]))
+			.matched(key(timestamp).unwrap(), Bytes::from_static(&[0, 0, 0, 1, 0x65]))
 			.unwrap();
 		assert_eq!(answered, timestamp);
 	}

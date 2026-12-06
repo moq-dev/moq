@@ -9,166 +9,38 @@ description: The pub/sub layer
 [![docs.rs](https://docs.rs/moq-net/badge.svg)](https://docs.rs/moq-net)
 
 The networking layer: real-time pub/sub with caching, fan-out, and
-prioritization on top of QUIC. It negotiates [moq-lite](/concept/moq-lite) or
-IETF moq-transport at setup and presents one API either way. Media is a layer
-above ([hang](/lib/rs/hang)); relays and CDNs implement only this.
+prioritization. It negotiates [moq-lite](/concept/moq-lite) or IETF
+moq-transport at setup and presents one API either way. Media is a layer above
+([hang](/lib/rs/hang)); relays and CDNs implement only this.
 
-## What it gives you
+What you use it for, beyond what the concept page already describes:
 
-- **Origins** scope what a session can see, and merge duplicate subscriptions so a broadcast is pulled upstream once no matter how many local readers.
-- **Broadcasts** are created unannounced and invisible to everyone, then announced as an exact route, or served below a prefix with `dynamic`. A consumer of the same origin sees exactly what a peer sees. Discovery accepts pattern unions; events carry the advertised prefix and captures for a complete match.
-- **Patterns** (`Pattern`, `Patterns`) are re-exported from [`moq-pattern`](https://docs.rs/moq-pattern). Literal `Path` stays a coordinate.
-- **Tracks** carry groups with a priority, a retention window, and a timescale. Subscribers set their own priority and max age and can change them live.
-- **Groups** are written frame by frame and delivered on independent streams. Old groups are cached for fetch-by-sequence; stale groups are skipped per the subscriber's budget.
-- **Track ends**: `finish()` ends a track at its live edge, while `finish_at(n)` declares the exclusive end ahead of it and still accepts the groups below. A subscriber awaits it with `finished()`. A remote track ends only once every group below its end has arrived or was dropped; one reset before its header arrived is skipped after the subscription's max age on moq-lite (one second without one), or after one second on IETF.
-- **Datagrams** send a single small frame unreliably on moq-lite 05+ and moq-transport.
-- **Routes** record the relay hops and a cost, which is what the relay [cluster](/bin/relay/cluster) routes on. A hop of 0 marks the chain anonymous: `Route::is_anonymous()` is true, and that route ranks below every fully identified one. `Route::source()` says where a delivered route entered: `Source::Local`, or `Source::Peer(hop)` when a handle marked `origin::Producer::peer()` announced it. `origin::Consumer::local()` sees only the local ones.
-- **Stats** counters per broadcast and session, drained by [`moq-stats`](https://docs.rs/moq-stats).
-
-It runs over anything implementing `web_transport_trait::poll::Session`: noq, the
-browser, iroh, or qmux over TCP, Unix sockets, and
-WebSockets. [`moq-tokio`](https://docs.rs/moq-tokio) wires those up.
+- **An origin outlives the session.** `origin.route(path, options)` returns a `Route` that owns the broadcast to fill (`route.broadcast()`) and controls its announcement: `announce()`, `withdraw()`, `set_cost()`, and dropping the last clone retracts it. `origin.claim(prefix, options)` returns a `Claim` that serves requests beneath a prefix instead: `claim.requested()` yields each one, answered with `request.serve(held)`, `request.route(options)` (the path's own exact route) or `reject`. `request.unwanted().await` resolves once nobody waits on the answer any more (each requester left, or a cheaper route took them), so a claimant can skip work no one will read. A `Claim` has the same announcement controls and no broadcast. A standalone broadcast cannot announce; publish one only through a claim's `serve`. A reconnect announces existing routes again, and closing the session does not delete them.
+- **Routes report what the mesh filled in.** An announcement's `route` gives its `identity()` and `cost()`; an application sets only `RouteOptions`. The hop chain a relay uses for loop detection stays internal. An origin's own Node ID is random for each run, and `origin::Producer::node` reads it.
+- **Requests can pin an identity.** `consumer.request(path, Some(identity))` resolves only through a route announcing that [publisher identity](/concept/moq-lite#publisher-identities); `None` takes whichever route wins. The resolved consumer names its identity in `info().identity`, pinned or not. `origin.route(path, options)` serves a random identity minted when it is created and kept across `withdraw()` and `announce()`. A claim keeps its identity whatever its jobs do, and each job (`request.route(options)`) mints its own unless named. Set one with `RouteOptions::with_identity(identity, epoch)` only for a publisher that continues its timeline across restarts, so its group starts keep rising, and raises the epoch each time. `route.identity()` names it.
+- **Rank several CDNs.** Dial each with its own subscribe handle, `origin.clone().with_priority(origin::Priority::new(rank))` (higher wins; 0 is neutral and a negative rank demotes), all on one origin. After the earlier route keys, requests use the route with the highest priority, on moq-lite 07 the lowest of any link along its path, and fail over to the next; see [multiple CDNs](/concept/moq-lite#multiple-cdns).
+- **Request one identity, or follow them all.** `consumer.request(path, None)` resolves the identity serving a path now, and fails `Unroutable` only once discovery has synced with no route for it. `consumer.follow(path, None)` hands out each publisher identity serving a path from `available()`: the first once announced, then each one that takes over, `None` once the path goes offline, and whatever serves it next, like JS `follow(path)`. `consumer.announced()` lists paths as present, then absent once no route covers one, whether the origin withdrew it or this side let go of it. Read a held route's availability from `announce.route.available()` or a `follow`. A broadcast already resolved stays on the old identity until dropped or its route goes. See [identity and recovery](/concept/identity) to choose between following and holding one identity.
+- **Discovery follows what you watch.** A client session asks the relay for announcements only under the prefixes its subscribe origin's readers watch, with `announced()`, `request`, or `follow`, stops asking about a prefix 2s after nothing at or beneath it is watched, and asks again on reconnect. A broadcast resolved through a discovered route keeps its path watched until dropped. `request` owns discovery of its path, so no separate watch is needed. A server session, or a client fed into an origin handle marked `with_link(origin::Link::Peer)` or `Link::Upstream`, asks for everything it may, so a relay discovers everything. An HTTP gateway (the moq-hls `Server`, the moq-webrtc WHEP router) watches its whole scope while it lives, so the paths its callers name never open a request each. moq-lite-03/04 sessions, whose announcements mark no initial set, still ask for everything.
+- **Relay by opting into proxying.** On moq-lite-07, the default, a session sends its peer only the routes to its origin's own claims, so an application never becomes transit for anyone else. A relay built on the library sets `proxy` on its `origin::Config` to carry what it learned from other peers too, as `moq-relay` does. A `Link::Upstream` handle on such an origin keeps traffic from crossing between upstreams but still forwards what peers announced; a session that must forward nothing needs its own origin with `proxy` off. Older versions advertise everything either way.
+- **One track per name.** Concurrent subscriptions share one request and producer. A group is keyed by its start, its first frame's timestamp in the track's timescale, and starts only rise. An untimed track has no timescale, so its frames carry `Timestamp::unscaled(key)`, the group's key, and a timestamp's `scale()` is `None`: conversions such as `as_millis()` fail on it, and it compares with no scaled timestamp. Every frame write takes a `Timestamp`, and one that doesn't match its track is refused with `TimestampMismatch`. A group is created with its first frame, so it is never empty: `append_group(Frame::new(timestamp, data))` opens the next one at that frame's `Timestamp`, converted into the track's timescale as a frame's is (`Timestamp::unscaled(key)` on an untimed track), declaring the range below it skipped; `append_frame(info)` streams the first frame instead. A group in progress ends with `finish()`, `skip()` declares it will never exist, so its readers end with `Skip` and creating it again fails with `Skipped`, and `abort()` gives this copy up for now, as dropping it unfinished does: its readers end with `Cancel`, a reader still owed it asks the `Requests` handle again, and an end declared above it settles clean only once the group is created again whole, skipped, or dropped. The producer only appends: a store replaying history or an end-to-end copy creates groups below the newest one through the track's `Requests` handle, with `create_group(frame)`, `skip_groups(range)` for starts never produced, and `drop_groups(range)` for starts the source lost, saying nothing of whether they existed, as a publisher re-created under a name an earlier one wrote does below its first group. A start below a created group stays owed to readers while a `Requests` handle lives, since it may still be created; once the last one drops, every start below the newest group that nothing produced is skipped, and creating one later fails with `Skipped`. The broadcast keeps nothing of an ended track, and a name always means the same content, so a producer that replaces it starts its groups past its predecessor's. `moq-net` doesn't enforce that: reusing a name for different content, from group 0 again or past a `finish()`, is a publisher's protocol violation, and a recreated track continuing past earlier groups calls `requests().drop_groups(0..start)` before its first `append_group` if relays may hold those groups. Readers of a track dropped unfinished resume onto the replacement when they read through an origin request, whose route always names an identity; otherwise their subscription ends with `Error::Dropped`, or `StreamError::Unroutable` once its broadcast closed.
+- **Keep a track out of listings.** `broadcast.reserve_unlisted_track(name)` reserves a track no track listing names, so only a subscriber who already knows the name reads it. It hides the track from discovery and authorizes nothing: anyone allowed to subscribe to the broadcast can read it by name. A track ends only once every `track::Producer` clone drops, so release each one you hand out, including those moved into tasks, on your own shutdown. A `Requests` handle doesn't keep it open: once the last producer drops, `requested_fill()` returns `None`, so a fill loop ends with its track.
+- **Authored tracks default to a zero `max_age`.** `track::Info::default()` sets `max_age` to `Some(Duration::ZERO)`, the live edge only; a publisher that wants readers to reach history sets a longer bound, or `with_max_age(None)` for no publisher limit. Media tracks from `hang::container::track_info` declare `hang::container::MAX_AGE` (30 seconds). `max_age` is how long a superseded group stays fresh, never the newest group; it frees no bytes, which the cache pool's expiry reclaims. Received metadata keeps absence as no limit, and an origin's `cache_duration` can only cap it lower.
+- **End content by finishing tracks.** A broadcast has no finished state. When the input ends, finish each track: `finish(self)` consumes the producer and returns a `track::Finished`, ending after the newest group, or after the highest group `Requests::drop_groups` gave up above it, with the keys between them skipped. A finished track can still take an older group below the end, or be read, but not append. Stopping without a finish is dropping the producer: there is no error to hand readers. Hold it, and the broadcast stays announced and keeps serving the track until you close it or drop its route; dropping the last handle releases the track, so new readers no longer find it. How long to keep it up for late readers is yours to decide: `moq_mux::Linger` holds a hang broadcast for a fixed window. Ending a group returns a `group::Finished`, which can still be read, while the cache decides how long to keep it: `finish_at(end)` ends it whole where its content stops, so a reader can tell the group starting there continues it, and `finish()` ends it without one.
+- **Demand says whether anyone is watching.** `demand()` on a track, group, or broadcast says whether a subscriber is attached. First-party capture does not wait for it: video encodes while enabled, so a late live join's `max`, a history range, or a FETCH finds the recent past, and audio keeps raw PCM that it encodes for the next subscription, so a standalone FETCH reads only audio already encoded. Demand gates bandwidth reservations, transcode rungs, and on-demand video where a publisher opts in, which saves the encode but leaves nothing from before the first subscriber. Holding a broadcast or track consumer is not demand: a track consumer requests nothing until it queries, subscribes, or fetches, and those count until dropped. A shared fetch stays up until its last reader leaves. Demand rolls up: a frame being read keeps its group wanted, a group a subscription or fetch handed out keeps its track wanted until read to its end, and any wanted track keeps its broadcast wanted. An on-demand publisher ends a track nobody wants by dropping its producer: a reader that joined since is served by the next request for the track while a request handler is live, if that handler served it (a track created upfront with `create_track` or `reserve_track` is never asked for again), and reads `Error::Dropped` otherwise, or once the producer serving that request drops too before another reader joins: each join buys one renewal, so a handler failing every time cannot loop. That request must be accepted with the info the track was first accepted with, which the reader holds: another aborts the track with `Error::MalformedTrack`.
+- **Use the model without a runtime.** By default `moq-net` is its `poll_*` APIs and origin driver with caller-supplied time. The `async` feature adds their async wrappers, `clock::run`, and both wire sessions.
+- **You drive the session, or `moq-tokio` does.** `connect` and `accept` return a session plus a driver that never reads the monotonic clock itself (it reads the wall clock only to time an auth grant's wall-clock expiry). `moq_net::clock::run` polls it on tokio. `moq-tokio` hides that. A custom transport implements `moq_net::transport::poll`, and `moq_net::transport::memory::pair` links two sessions in one process with no sockets, for tests or in-process links. `Server` bounds each accept with one deadline from the connection's arrival (30 s by default, `with_timeout`), across your transport handshake (`Server::deadline`), SETUP, your admission decision (`Handshake::expired`), and moq-lite 01/02's SETUP reply, and opens a receive window the transport held back once you admit (`with_receive_window`).
+- **A failed group is a gap, not the track's end.** An error reading a group belongs to that group, whatever it says: read on from the next group, as `track::Ordered::next_group` does past each group it gave up on. Only an error from the track read itself (`recv_group`, `next_group`, `next_item`) means the track ended, except a refused time start, which fails the read until the subscription's ranges change. `next_item` reports each group given up on as an `Item::Gap` with the error its read would have ended with. Never decide whether to read on by matching the error's variant.
+- **Reconnect policy comes with it.** With the `async` feature, `moq_net::Reconnect` decides which of a peer's addresses to dial, how long each dial and handshake may take, when to back off and give up, and how to follow a GOAWAY, without doing I/O: you dial each `Attempt` it asks for and report back. `moq-tokio`'s `Connection` runs it, so a client on another runtime gets the same policy rather than a copy. The first walk of the peer's addresses fails fast: if it yields no session, the policy ends with that walk's error instead of retrying, so a setup mistake such as an untrusted certificate or no version in common surfaces at once, and a client started before its relay is reachable exits for its supervisor to restart. Once a session has been established, later failures back off and retry, so relay restarts still recover. A policy given `reconnect::Dials` (`Credentials::Dials` in moq-tokio) asks you for each dial's tokens as it starts, for a credential that must be fresh when presented. It fails fast the same way; once established, each redial's `Dial` carries why the last one ended, and failing it ends the policy.
+- **A session bounds what its peer can hold.** Each request holds a stream, so the transport's stream credit bounds subscriptions and FETCHes. Once that credit runs out, a waiting open resets the lowest-priority group stream below it, which the subscriber sees dropped, so the credit it frees goes to the higher-priority group. `session::Limits` (via `Client::with_limits` and `Server::with_limits`) bounds the announcements per session. The default suits a relay mesh, so lower it for untrusted peers. Past it, the session closes with `TOO_MANY_REQUESTS`. Its `live_edges` bounds the bytes held by the newest group of every track the peer publishes, which the cache otherwise keeps past any capacity: past it, the session sheds its own live edges in delivery's priority order, the lowest-priority track and then the oldest edge first, shedding the frames readers took before any a reader is owed, except a compressed track's inflated copies. It is unbounded by default. Peer-declared lengths are capped before they are buffered.
+- **Authorization is in band.** On moq-lite 07, the default, `session.auth()` presents tokens without reconnecting and watches the grant the peer sent back. `add(token)` presents another and returns its `Credential` at once, and `credential.answered().await` waits for the peer to take it: on its AUTH stream, or at once on moq-transport without AUTH, where only a request that names it carries it. Dropping its last clone, including any a route holds, withdraws it, answered or not. A handle passed to `Client::with_auth` outlives each session, so its tokens, and the routes naming them, carry across your own reconnects. A server verifies tokens itself by taking `handshake.requests()` before `ok()`. `authorize(&grant)` narrows or widens a live session on any version: what falls outside resets with `Unauthorized` and the session stays up. A client that publishes outside its grant closes the session, naming the path.
+- **A graceful close waits.** `session.close().await` withdraws announcements and drains for up to one second. `moq-lite-05` and newer wait for the subscriber to receive finished tails; older Lite versions and IETF wait only for transport ACKs. `abort` ends immediately.
 
 ```bash
-cargo add moq-net moq-tokio
+cargo add moq-net --features async
+cargo add moq-tokio
 ```
 
 See the [Rust quick start](/lib/rs/#quick-start) and
 [docs.rs/moq-net](https://docs.rs/moq-net). The TypeScript twin is
-[`@moq/net`](/lib/js/net). The [path pattern](/concept/moq-lite#path-patterns)
-grammar lives on the concept page.
-
-## Driving sessions
-
-`Client::connect(now, transport)`, `Server::accept(now, transport)`, and
-`server::Handshake::ok()` return `(Session, Driver)`. `moq-net` never spawns
-tasks or reads the clock: the caller polls the driver and supplies the time.
-`moq_net::time::run` does that on tokio or in the browser.
-
-```rust
-let now = tokio::time::Instant::now().into_std();
-let (session, driver) = client.connect(now, transport).await?;
-tokio::spawn(moq_net::time::run(driver));
-```
-
-A custom event loop calls `driver.poll(now, waiter)` with a nondecreasing
-`moq_net::time::Instant`. `Ok(Some(at))` asks to be polled again by `at` or
-on external activity, `Ok(None)` only on external activity, and `Err` is the
-terminal error (`Error::Closed` for a clean finish): stop polling. Tests drive
-the same interface with explicitly advanced instants.
-
-Dropping the last session handle requests closure on the next poll, and
-`session.abort(err)` closes with `err`'s code. Either discards stream data the
-peer has not acknowledged yet. `session.close().await` first waits, up to one
-second, for finished tracks to deliver their last groups and FIN, returning
-`Error::Timeout` if it gave up. Finish or abort live tracks before calling it.
-moq-transport (IETF) sessions close without waiting. Dropping the driver
-cancels the session. `moq-tokio` and `moq-wasm` drive sessions for their
-callers. A deliberate local session close ends received tracks cleanly after
-their delivered groups. A peer close ends received tracks and open group
-readers with the session error, preserving its close code.
-
-`origin::Producer::new` returns a driver with the same `time::Driver`
-interface. It calls `cache::Pool::gc(now)` after each poll and folds the next
-cleanup time into its returned deadline. A standalone pool needs `gc(now)`
-called by its owner, at least by the returned deadline; `None` means expiry is
-disabled.
-
-The origin driver finishes once every owner is gone: each `origin::Producer`
-clone, published broadcast, and `origin::Dynamic`. Producer-side children pin
-their parent where no cycle exists, so a handler can drop its producer and keep
-serving. Read handles (`origin::Consumer`, announce cursors) never pin it: they
-see `Closed` once the owners are gone.
-
-Cache activity is dated lazily: reads and writes mark a group active without
-reading a clock, and the next `gc` pass stamps it with the supplied instant.
-Expiry is therefore approximate; a late `gc` extends retention.
-
-## Patterns
-
-`Pattern` describes a set of paths; `Patterns` is a union reduced by
-containment. `contains` is the authorization check (every path the other
-matches, this one matches too). `overlaps` asks whether they share any path.
-`rooted` places a pattern under a literal root; `rebase` is the inverse, and
-can return several residuals (`**/a` at `a` is both `""` and `**/a`).
-`intersect` returns the exact overlap as a union, and `captures` reports what
-one pattern's wildcards stand for in a contained pattern.
-
-```rust
-use moq_net::Pattern;
-
-let scope: Pattern = "room/**".parse()?;
-assert!(scope.matches("room/alice"));
-assert!(scope.contains(&"room/camera-*".parse()?));
-assert!(scope.overlaps(&"*/alice".parse()?));
-assert_eq!(
-    scope.intersect(&"*/alice".parse()?)?
-        .iter().map(Pattern::as_str).collect::<Vec<_>>(),
-    ["room/alice"]
-);
-assert_eq!(
-    scope.rebase("room").iter().map(Pattern::as_str).collect::<Vec<_>>(),
-    ["**"]
-);
-assert_eq!(
-    "camera-*".parse::<Pattern>()?.rooted("room")?.as_str(),
-    "room/camera-*"
-);
-```
-
-## Advertising
-
-Three operations, on an origin:
-
-- `origin.publish(path, route)` creates and advertises a broadcast in one call.
-- `origin.create_broadcast(path)` returns a producer. The broadcast is
-  invisible and unroutable, for local consumers and peers alike, until
-  `broadcast.announce(route)`.
-- `broadcast.announce(route)` / `broadcast.unannounce()` own that
-  advertisement. Announcing again re-prices the standing route, which competes
-  on cost with remote routes at the same path (a tie goes to the local
-  broadcast). The route retracts on `unannounce()`, `close()`, or the last
-  producer dropping; tracks already in flight carry on to their own end.
-- `broadcast.close()` ends the broadcast for good: it retracts, leaves local
-  discovery, and answers every later track lookup with `Unroutable`. Tracks
-  already subscribed carry on to their own end. It can never be announced
-  again. Dropping the last producer does the same.
-- `origin.dynamic(prefix, route)` claims `prefix` and every path beneath it
-  (`""` claims everything). Hold the returned `origin::Dynamic` while the
-  claim should stay advertised; drop it to retract. A request beneath it with
-  no winning announced local broadcast is a `Request` to `accept` or `reject`; reject what you
-  will not serve rather than narrowing the claim, since a route is always a
-  prefix on every wire.
-
-A route is a capability, not an inventory. Producer and consumer handles are
-scoped by any `Patterns` union. A prefix route is allowed when its subtree
-overlaps that scope; exact creates and requests must match it, so a broad
-route can advertise the wire-compatible prefix while excluded requests are
-refused locally. A disjoint route is `Unauthorized`.
-
-`origin.consume().announced()` yields `announce::Update` values: `prefix` is the
-covered prefix relative to the consumer's root, `kind` is `Announced`,
-`Updated` (a reprice in place), or `Retracted`, `captures` reports what the
-most specific matching scope member's wildcards stood for when the prefix
-pins them, and `route` carries hops and cost (on a retraction, its last
-values). The consumer is also a `futures::Stream`. A prefix is not a
-broadcast name; sessions request each scope member's literal head and filter
-locally. Routes with a `.`-prefixed segment below that head are [hidden](/concept/moq-lite#hidden-broadcasts)
-unless `with_hidden(true)` opts the consumer in. Sessions always ask the peer
-for hidden routes, so each local consumer decides.
-
-## Limiting reads
-
-Use `Subscription::default().with_groups(2..=5)` to request only groups 2
-through 5. `2..5` excludes group 5, and `..` leaves both ends unbounded.
-The range limits the data eligible under the subscription's max-age budget;
-it does not fetch historical data by itself.
-
-A reader's `set_groups(2..=5)` applies a local limit. It preserves read
-progress: a lower start does not rewind the reader, and an omitted start
-keeps its current floor. An omitted end removes the cap, making unread
-buffered groups available again. Local limits do not update the
-subscription's upstream request.
-
-Inside a group, `set_frames(...)` applies the same range syntax to frame
-indices.
+[`@moq/net`](/lib/js/net). Grant prefixes and listings
+are on the [concept page](/concept/moq-lite#grants-and-listings).

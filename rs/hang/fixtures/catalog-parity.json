@@ -1,0 +1,6440 @@
+[
+	{
+		"name": "video codec 'avc1.64001f'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f"
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "video codec 'avc3.64001F'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc3.64001F"
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "video codec 'avc1.6400'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.6400"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video codec 'avc1.64001g'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001g"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video codec 'avc1.64001f.00'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f.00"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video codec 'avc1.'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1."
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video codec 'avc1'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1"
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "video codec 'AVC1.64001f'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "AVC1.64001f"
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "video codec 'hvc1.1.6.L93.B0'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "hvc1.1.6.L93.B0"
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "video codec 'hev1.1.6.L93.90'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "hev1.1.6.L93.90"
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "video codec 'hvc1.1.6.L93'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "hvc1.1.6.L93"
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "video codec 'hvc1.A1.6.L93.B0'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "hvc1.A1.6.L93.B0"
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "video codec 'hvc1.2.4.H120.B0.0.0.0.0.0'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "hvc1.2.4.H120.B0.0.0.0.0.0"
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "video codec 'hvc1.1.6.L93.B0.'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "hvc1.1.6.L93.B0."
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "video codec 'hvc1.D1.6.L93'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "hvc1.D1.6.L93"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video codec 'hvc1.1.6.X93'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "hvc1.1.6.X93"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video codec 'hvc1.1.6'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "hvc1.1.6"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video codec 'hvc1.x.6.L93'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "hvc1.x.6.L93"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video codec 'hvc1.+1.6.L93'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "hvc1.+1.6.L93"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video codec 'hvc1.1.6.L93..B0'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "hvc1.1.6.L93..B0"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video codec 'hvc1.1.6.L93.B0.0.0.0.0.0.0'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "hvc1.1.6.L93.B0.0.0.0.0.0.0"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video codec 'hvc1.1.6.L256'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "hvc1.1.6.L256"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video codec 'hvc1.1.123456789.L93'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "hvc1.1.123456789.L93"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video codec 'hvc1.1.6.L93.100'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "hvc1.1.6.L93.100"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video codec 'vp8'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "vp8"
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "video codec 'vp09.00.10.08'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "vp09.00.10.08"
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "video codec 'vp09.02.10.10.01.09.16.09.01'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "vp09.02.10.10.01.09.16.09.01"
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "video codec 'vp09.0.10.8'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "vp09.0.10.8"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video codec 'vp09.00.10'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "vp09.00.10"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video codec 'vp09.00.10.08.01'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "vp09.00.10.08.01"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video codec 'vp09.00.10.08.01.09.16.09.01.00'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "vp09.00.10.08.01.09.16.09.01.00"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video codec 'vp09.+0.10.08'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "vp09.+0.10.08"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video codec 'av01.0.04M.08'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "av01.0.04M.08"
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "video codec 'av01.0.04M.10.0.110.01.01.01.0'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "av01.0.04M.10.0.110.01.01.01.0"
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "video codec 'av01.3.04M.08'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "av01.3.04M.08"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video codec 'av01.0.4M.08'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "av01.0.4M.08"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video codec 'av01.0.04X.08'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "av01.0.04X.08"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video codec 'av01.0.04M.08.0.110'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "av01.0.04M.08.0.110"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video codec 'future'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "future"
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "video codec ''",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": ""
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "audio codec 'mp4a.40.2'",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "mp4a.40.2",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					}
+				}
+			}
+		},
+		"audio": ["ok", "probe"]
+	},
+	{
+		"name": "audio codec 'mp4a.40.02'",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "mp4a.40.02",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					}
+				}
+			}
+		},
+		"audio": ["ok", "probe"]
+	},
+	{
+		"name": "audio codec 'mp4a.40.29'",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "mp4a.40.29",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					}
+				}
+			}
+		},
+		"audio": ["ok", "probe"]
+	},
+	{
+		"name": "audio codec 'mp4a.40.'",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "mp4a.40.",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "audio codec 'mp4a.40.x'",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "mp4a.40.x",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "audio codec 'mp4a.40.256'",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "mp4a.40.256",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "audio codec 'mp4a.40.+2'",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "mp4a.40.+2",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "audio codec 'mp4a.40.2.1'",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "mp4a.40.2.1",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "audio codec 'mp4a.67'",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "mp4a.67",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					}
+				}
+			}
+		},
+		"audio": ["ok", "probe"]
+	},
+	{
+		"name": "audio codec 'opus'",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					}
+				}
+			}
+		},
+		"audio": ["ok", "probe"]
+	},
+	{
+		"name": "audio codec 'pcm'",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "pcm",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					}
+				}
+			}
+		},
+		"audio": ["ok", "probe"]
+	},
+	{
+		"name": "audio codec 'flac'",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "flac",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					}
+				}
+			}
+		},
+		"audio": ["ok", "probe"]
+	},
+	{
+		"name": "audio codec 'mp3'",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "mp3",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					}
+				}
+			}
+		},
+		"audio": ["ok", "probe"]
+	},
+	{
+		"name": "audio codec 'mp2'",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "mp2",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					}
+				}
+			}
+		},
+		"audio": ["ok", "probe"]
+	},
+	{
+		"name": "audio codec 'ac-3'",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "ac-3",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					}
+				}
+			}
+		},
+		"audio": ["ok", "probe"]
+	},
+	{
+		"name": "audio codec 'ec-3'",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "ec-3",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					}
+				}
+			}
+		},
+		"audio": ["ok", "probe"]
+	},
+	{
+		"name": "audio codec 'future'",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "future",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					}
+				}
+			}
+		},
+		"audio": ["ok", "probe"]
+	},
+	{
+		"name": "video codedWidth 1",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"codedWidth": 1
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "video codedWidth 4294967295",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"codedWidth": 4294967295
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "video codedWidth 4294967296",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"codedWidth": 4294967296
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video codedWidth 5000000000",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"codedWidth": 5000000000
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video codedWidth 0",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"codedWidth": 0
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video codedWidth -1",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"codedWidth": -1
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video codedWidth 1.5",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"codedWidth": 1.5
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video codedWidth '1280'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"codedWidth": "1280"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video codedHeight 1",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"codedHeight": 1
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "video codedHeight 4294967295",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"codedHeight": 4294967295
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "video codedHeight 4294967296",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"codedHeight": 4294967296
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video codedHeight 5000000000",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"codedHeight": 5000000000
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video codedHeight 0",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"codedHeight": 0
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video codedHeight -1",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"codedHeight": -1
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video codedHeight 1.5",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"codedHeight": 1.5
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video codedHeight '1280'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"codedHeight": "1280"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video displayAspectWidth 1",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"displayAspectWidth": 1
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "video displayAspectWidth 4294967295",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"displayAspectWidth": 4294967295
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "video displayAspectWidth 4294967296",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"displayAspectWidth": 4294967296
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video displayAspectWidth 5000000000",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"displayAspectWidth": 5000000000
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video displayAspectWidth 0",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"displayAspectWidth": 0
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video displayAspectWidth -1",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"displayAspectWidth": -1
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video displayAspectWidth 1.5",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"displayAspectWidth": 1.5
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video displayAspectWidth '1280'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"displayAspectWidth": "1280"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video displayAspectHeight 1",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"displayAspectHeight": 1
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "video displayAspectHeight 4294967295",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"displayAspectHeight": 4294967295
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "video displayAspectHeight 4294967296",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"displayAspectHeight": 4294967296
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video displayAspectHeight 5000000000",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"displayAspectHeight": 5000000000
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video displayAspectHeight 0",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"displayAspectHeight": 0
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video displayAspectHeight -1",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"displayAspectHeight": -1
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video displayAspectHeight 1.5",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"displayAspectHeight": 1.5
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video displayAspectHeight '1280'",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"displayAspectHeight": "1280"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "audio sampleRate 1",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 1,
+						"numberOfChannels": 2
+					}
+				}
+			}
+		},
+		"audio": ["ok", "probe"]
+	},
+	{
+		"name": "audio sampleRate 4294967295",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 4294967295,
+						"numberOfChannels": 2
+					}
+				}
+			}
+		},
+		"audio": ["ok", "probe"]
+	},
+	{
+		"name": "audio sampleRate 4294967296",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 4294967296,
+						"numberOfChannels": 2
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "audio sampleRate 0",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 0,
+						"numberOfChannels": 2
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "audio sampleRate -1",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": -1,
+						"numberOfChannels": 2
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "audio sampleRate 1.5",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 1.5,
+						"numberOfChannels": 2
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "audio numberOfChannels 1",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 1
+					}
+				}
+			}
+		},
+		"audio": ["ok", "probe"]
+	},
+	{
+		"name": "audio numberOfChannels 4294967295",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 4294967295
+					}
+				}
+			}
+		},
+		"audio": ["ok", "probe"]
+	},
+	{
+		"name": "audio numberOfChannels 4294967296",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 4294967296
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "audio numberOfChannels 0",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 0
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "audio numberOfChannels -1",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": -1
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "audio numberOfChannels 1.5",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 1.5
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video bitrate 0",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"bitrate": 0
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "audio bitrate 0",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"bitrate": 0
+					}
+				}
+			}
+		},
+		"audio": ["ok", "probe"]
+	},
+	{
+		"name": "video bitrate 9007199254740991",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"bitrate": 9007199254740991
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "audio bitrate 9007199254740991",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"bitrate": 9007199254740991
+					}
+				}
+			}
+		},
+		"audio": ["ok", "probe"]
+	},
+	{
+		"name": "video bitrate 9007199254740992",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"bitrate": 9007199254740992
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "audio bitrate 9007199254740992",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"bitrate": 9007199254740992
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video bitrate -1",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"bitrate": -1
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "audio bitrate -1",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"bitrate": -1
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video bitrate 1.5",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"bitrate": 1.5
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "audio bitrate 1.5",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"bitrate": 1.5
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video jitter 0",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"jitter": 0
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "audio jitter 0",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"jitter": 0
+					}
+				}
+			}
+		},
+		"audio": ["ok", "probe"]
+	},
+	{
+		"name": "video jitter 9007199254740991",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"jitter": 9007199254740991
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "audio jitter 9007199254740991",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"jitter": 9007199254740991
+					}
+				}
+			}
+		},
+		"audio": ["ok", "probe"]
+	},
+	{
+		"name": "video jitter 9007199254740992",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"jitter": 9007199254740992
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "audio jitter 9007199254740992",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"jitter": 9007199254740992
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video jitter -1",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"jitter": -1
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "audio jitter -1",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"jitter": -1
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video jitter 1.5",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"jitter": 1.5
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "audio jitter 1.5",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"jitter": 1.5
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "audio warmup 0",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"warmup": 0
+					}
+				}
+			}
+		},
+		"audio": ["ok", "probe"]
+	},
+	{
+		"name": "audio warmup 9007199254740991",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"warmup": 9007199254740991
+					}
+				}
+			}
+		},
+		"audio": ["ok", "probe"]
+	},
+	{
+		"name": "audio warmup 9007199254740992",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"warmup": 9007199254740992
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video warmup is an unknown field",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"warmup": -1
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "audio warmup -1",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"warmup": -1
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "audio warmup 1.5",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"warmup": 1.5
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video delay 0",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"delay": 0
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "audio delay 0",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"delay": 0
+					}
+				}
+			}
+		},
+		"audio": ["ok", "probe"]
+	},
+	{
+		"name": "video delay 9007199254740991",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"delay": 9007199254740991
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "audio delay 9007199254740991",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"delay": 9007199254740991
+					}
+				}
+			}
+		},
+		"audio": ["ok", "probe"]
+	},
+	{
+		"name": "video delay 9007199254740992",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"delay": 9007199254740992
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "audio delay 9007199254740992",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"delay": 9007199254740992
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video delay -1",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"delay": -1
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "audio delay -1",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"delay": -1
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video delay 1.5",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"delay": 1.5
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "audio delay 1.5",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"delay": 1.5
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video reorder 0",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"reorder": 0
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "video reorder 255",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"reorder": 255
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "video reorder 256",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"reorder": 256
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video reorder -1",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"reorder": -1
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video preference -2147483648",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"preference": -2147483648
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "video preference 2147483647",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"preference": 2147483647
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "video preference 2147483648",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"preference": 2147483648
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video preference -2147483649",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"preference": -2147483649
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video preference 0.5",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"preference": 0.5
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video container {\"kind\": \"legacy\"}",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"container": {
+							"kind": "legacy"
+						}
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "audio container {\"kind\": \"legacy\"}",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"container": {
+							"kind": "legacy"
+						}
+					}
+				}
+			}
+		},
+		"audio": ["ok", "probe"]
+	},
+	{
+		"name": "video container {\"kind\": \"loc\"}",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"container": {
+							"kind": "loc"
+						}
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "audio container {\"kind\": \"loc\"}",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"container": {
+							"kind": "loc"
+						}
+					}
+				}
+			}
+		},
+		"audio": ["ok", "probe"]
+	},
+	{
+		"name": "video container {\"kind\": \"cmaf\", \"init\": \"AAEC\"}",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"container": {
+							"kind": "cmaf",
+							"init": "AAEC"
+						}
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "audio container {\"kind\": \"cmaf\", \"init\": \"AAEC\"}",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"container": {
+							"kind": "cmaf",
+							"init": "AAEC"
+						}
+					}
+				}
+			}
+		},
+		"audio": ["ok", "probe"]
+	},
+	{
+		"name": "video container {\"kind\": \"future\", \"magic\": 7}",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"container": {
+							"kind": "future",
+							"magic": 7
+						}
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "audio container {\"kind\": \"future\", \"magic\": 7}",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"container": {
+							"kind": "future",
+							"magic": 7
+						}
+					}
+				}
+			}
+		},
+		"audio": ["ok", "probe"]
+	},
+	{
+		"name": "video container {\"kind\": \"cmaf\"}",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"container": {
+							"kind": "cmaf"
+						}
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "audio container {\"kind\": \"cmaf\"}",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"container": {
+							"kind": "cmaf"
+						}
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video container {}",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"container": {}
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "audio container {}",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"container": {}
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video container {\"kind\": 5}",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"container": {
+							"kind": 5
+						}
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "audio container {\"kind\": 5}",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"container": {
+							"kind": 5
+						}
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video container {\"kind\": null}",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"container": {
+							"kind": null
+						}
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "audio container {\"kind\": null}",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"container": {
+							"kind": null
+						}
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video container \"legacy\"",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"container": "legacy"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "audio container \"legacy\"",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"container": "legacy"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video description odd hex",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"description": "abc"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video description base64",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"description": "AUIAKv/h"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video description uppercase hex",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"description": "ABCD"
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "video codec not a string",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": 5
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video label not a string",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"label": 5
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video enabled not a boolean",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"enabled": "yes"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video projection fov out of range",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"projection": {
+							"kind": "equirectangular",
+							"fov": 400
+						}
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video projection unknown kind",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"projection": {
+							"kind": "cubemap"
+						}
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "video undecodable hls",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"hls": {
+							"track": "video.hls"
+						}
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "audio ambisonic with 6 channels",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 6,
+						"layout": "ambisonic"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "audio ambisonic with 4 channels",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 4,
+						"layout": "ambisonic"
+					}
+				}
+			}
+		},
+		"audio": ["ok", "probe"]
+	},
+	{
+		"name": "audio unknown layout",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"layout": "5.1"
+					}
+				}
+			}
+		},
+		"audio": ["ok", "probe"]
+	},
+	{
+		"name": "video rendition not an object",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": 5
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "audio rendition not an object",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": []
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video rendition missing codec",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "audio rendition missing sampleRate",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"numberOfChannels": 2
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "every rendition malformed refuses the catalog",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"bad": {
+						"codec": "avc1.6400"
+					}
+				}
+			},
+			"audio": {
+				"renditions": {
+					"bad": {
+						"codec": "opus",
+						"sampleRate": 0,
+						"numberOfChannels": 2
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video rendition IDs are any string",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"": {
+						"codec": "avc1.64001f"
+					},
+					"__proto__": {
+						"codec": "avc1.64001f"
+					},
+					"constructor": {
+						"codec": "avc1.64001f"
+					},
+					"toString": {
+						"codec": "avc1.64001f"
+					}
+				}
+			}
+		},
+		"video": ["", "__proto__", "constructor", "toString"]
+	},
+	{
+		"name": "audio rendition IDs are any string",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"__proto__": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"constructor": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"toString": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					}
+				}
+			}
+		},
+		"audio": ["", "__proto__", "constructor", "toString"]
+	},
+	{
+		"name": "empty catalog",
+		"catalog": {}
+	},
+	{
+		"name": "video display at u32",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				},
+				"display": {
+					"width": 4294967295,
+					"height": 1
+				}
+			}
+		},
+		"video": ["ok"]
+	},
+	{
+		"name": "legacy video array",
+		"catalog": {
+			"video": [
+				{
+					"track": {
+						"name": "video"
+					},
+					"config": {
+						"codec": "avc1.64001f"
+					}
+				}
+			]
+		},
+		"refused": true
+	},
+	{
+		"name": "legacy audio track and config",
+		"catalog": {
+			"audio": {
+				"track": {
+					"name": "audio"
+				},
+				"config": {
+					"codec": "opus",
+					"sampleRate": 48000,
+					"numberOfChannels": 2
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video renditions not an object",
+		"catalog": {
+			"video": {
+				"renditions": [
+					{
+						"codec": "avc1.64001f"
+					}
+				]
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "audio renditions missing",
+		"catalog": {
+			"audio": {}
+		},
+		"refused": true
+	},
+	{
+		"name": "video display width beyond u32",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				},
+				"display": {
+					"width": 4294967296,
+					"height": 1
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video rotation not a number",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				},
+				"rotation": "90"
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "one ID for video and audio",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"main": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"audio": {
+				"renditions": {
+					"main": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "a newer version",
+		"catalog": {
+			"version": 5,
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "text IDs are any string",
+		"catalog": {
+			"text": {
+				"renditions": {
+					"": {
+						"format": "vtt"
+					},
+					"__proto__": {
+						"format": "vtt"
+					},
+					"constructor": {
+						"format": "vtt"
+					},
+					"toString": {
+						"format": "vtt"
+					}
+				}
+			}
+		},
+		"text": ["", "__proto__", "constructor", "toString"]
+	},
+	{
+		"name": "text malformed __proto__ refuses the catalog",
+		"catalog": {
+			"text": {
+				"renditions": {
+					"ok": {
+						"format": "vtt"
+					},
+					"__proto__": {}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "text malformed bad refuses the catalog",
+		"catalog": {
+			"text": {
+				"renditions": {
+					"__proto__": {
+						"format": "vtt"
+					},
+					"bad": {}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "json IDs are any string",
+		"catalog": {
+			"json": {
+				"tracks": {
+					"": {
+						"mode": "snapshot"
+					},
+					"__proto__": {
+						"mode": "snapshot"
+					},
+					"constructor": {
+						"mode": "snapshot"
+					},
+					"toString": {
+						"mode": "snapshot"
+					}
+				}
+			}
+		},
+		"json": ["", "__proto__", "constructor", "toString"]
+	},
+	{
+		"name": "json malformed __proto__ refuses the catalog",
+		"catalog": {
+			"json": {
+				"tracks": {
+					"ok": {
+						"mode": "snapshot"
+					},
+					"__proto__": {}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "json malformed bad refuses the catalog",
+		"catalog": {
+			"json": {
+				"tracks": {
+					"__proto__": {
+						"mode": "snapshot"
+					},
+					"bad": {}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "binary IDs are any string",
+		"catalog": {
+			"binary": {
+				"tracks": {
+					"": {
+						"mode": "stream"
+					},
+					"__proto__": {
+						"mode": "stream"
+					},
+					"constructor": {
+						"mode": "stream"
+					},
+					"toString": {
+						"mode": "stream"
+					}
+				}
+			}
+		},
+		"binary": ["", "__proto__", "constructor", "toString"]
+	},
+	{
+		"name": "binary malformed __proto__ refuses the catalog",
+		"catalog": {
+			"binary": {
+				"tracks": {
+					"ok": {
+						"mode": "stream"
+					},
+					"__proto__": {}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "binary malformed bad refuses the catalog",
+		"catalog": {
+			"binary": {
+				"tracks": {
+					"__proto__": {
+						"mode": "stream"
+					},
+					"bad": {}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "include IDs are any string",
+		"catalog": {
+			"include": {
+				"": {
+					"broadcast": "./a.hang"
+				},
+				"__proto__": {
+					"broadcast": "./a.hang"
+				},
+				"constructor": {
+					"broadcast": "./a.hang"
+				},
+				"toString": {
+					"broadcast": "./a.hang"
+				}
+			}
+		},
+		"include": ["", "__proto__", "constructor", "toString"]
+	},
+	{
+		"name": "include malformed __proto__ refuses the catalog",
+		"catalog": {
+			"include": {
+				"ok": {
+					"broadcast": "./a.hang"
+				},
+				"__proto__": {}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "include malformed bad refuses the catalog",
+		"catalog": {
+			"include": {
+				"__proto__": {
+					"broadcast": "./a.hang"
+				},
+				"bad": {}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped version null",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"version": null
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped version \"4\"",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"version": "4"
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped version -1",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"version": -1
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped version 1.5",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"version": 1.5
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped video null",
+		"catalog": {
+			"video": null
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped video 5",
+		"catalog": {
+			"video": 5
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped video \"x\"",
+		"catalog": {
+			"video": "x"
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped video true",
+		"catalog": {
+			"video": true
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped video []",
+		"catalog": {
+			"video": []
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped video {}",
+		"catalog": {
+			"video": {}
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped video {\"renditions\": 5}",
+		"catalog": {
+			"video": {
+				"renditions": 5
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped video {\"renditions\": {\"a\": [\"avc1.64001f\"]}}",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"a": ["avc1.64001f"]
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped audio null",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"audio": null
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped audio 5",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"audio": 5
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped audio \"x\"",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"audio": "x"
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped audio true",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"audio": true
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped audio []",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"audio": []
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped audio {\"renditions\": {\"a\": [\"opus\", 48000, 2]}}",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"audio": {
+				"renditions": {
+					"a": ["opus", 48000, 2]
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped sync null",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"sync": null
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped sync 5",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"sync": 5
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped sync \"x\"",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"sync": "x"
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped sync true",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"sync": true
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped sync []",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"sync": []
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped sync {\"clock\": null}",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"sync": {
+				"clock": null
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped sync {\"clock\": [1000]}",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"sync": {
+				"clock": [1000]
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped sync {\"clock\": {\"wall\": \"1000\"}}",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"sync": {
+				"clock": {
+					"wall": "1000"
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped sync {\"interval\": null}",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"sync": {
+				"interval": null
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped sync {\"interval\": [2000]}",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"sync": {
+				"interval": [2000]
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped sync {\"interval\": {}}",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"sync": {
+				"interval": {}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped sync {\"interval\": 0}",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"sync": {
+				"interval": 0
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped sync {\"interval\": 1.5}",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"sync": {
+				"interval": 1.5
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped text null",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"text": null
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped text 5",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"text": 5
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped text \"x\"",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"text": "x"
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped text true",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"text": true
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped text []",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"text": []
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped text {}",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"text": {}
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped text {\"overlay\": {\"x\": 1}}",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"text": {
+				"overlay": {
+					"x": 1
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped text {\"renditions\": 42}",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"text": {
+				"renditions": 42
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped text {\"renditions\": []}",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"text": {
+				"renditions": []
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped text {\"renditions\": {\"a\": [\"vtt\"]}}",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"text": {
+				"renditions": {
+					"a": ["vtt"]
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped json null",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"json": null
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped json 5",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"json": 5
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped json \"x\"",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"json": "x"
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped json true",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"json": true
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped json []",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"json": []
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped json {}",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"json": {}
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped json {\"messages\": \"chat\"}",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"json": {
+				"messages": "chat"
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped json {\"tracks\": \"chat\"}",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"json": {
+				"tracks": "chat"
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped json {\"tracks\": {\"a\": [\"snapshot\"]}}",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"json": {
+				"tracks": {
+					"a": ["snapshot"]
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped binary null",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"binary": null
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped binary 5",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"binary": 5
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped binary \"x\"",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"binary": "x"
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped binary true",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"binary": true
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped binary []",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"binary": []
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped binary {}",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"binary": {}
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped binary {\"messages\": \"chat\"}",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"binary": {
+				"messages": "chat"
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped binary {\"tracks\": \"chat\"}",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"binary": {
+				"tracks": "chat"
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped binary {\"tracks\": {\"a\": [\"stream\"]}}",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"binary": {
+				"tracks": {
+					"a": ["stream"]
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null video broadcast",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"probe": {
+						"codec": "avc1.64001f",
+						"broadcast": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null video track",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"probe": {
+						"codec": "avc1.64001f",
+						"track": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null video label",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"probe": {
+						"codec": "avc1.64001f",
+						"label": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null video container",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"probe": {
+						"codec": "avc1.64001f",
+						"container": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null video description",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"probe": {
+						"codec": "avc1.64001f",
+						"description": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null video codedWidth",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"probe": {
+						"codec": "avc1.64001f",
+						"codedWidth": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null video codedHeight",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"probe": {
+						"codec": "avc1.64001f",
+						"codedHeight": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null video displayAspectWidth",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"probe": {
+						"codec": "avc1.64001f",
+						"displayAspectWidth": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null video displayAspectHeight",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"probe": {
+						"codec": "avc1.64001f",
+						"displayAspectHeight": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null video color",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"probe": {
+						"codec": "avc1.64001f",
+						"color": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null video projection",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"probe": {
+						"codec": "avc1.64001f",
+						"projection": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null video stereo",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"probe": {
+						"codec": "avc1.64001f",
+						"stereo": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null video interlaced",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"probe": {
+						"codec": "avc1.64001f",
+						"interlaced": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null video framerate",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"probe": {
+						"codec": "avc1.64001f",
+						"framerate": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null video reorder",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"probe": {
+						"codec": "avc1.64001f",
+						"reorder": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null video bitrate",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"probe": {
+						"codec": "avc1.64001f",
+						"bitrate": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null video enabled",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"probe": {
+						"codec": "avc1.64001f",
+						"enabled": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null video preference",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"probe": {
+						"codec": "avc1.64001f",
+						"preference": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null video optimizeForLatency",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"probe": {
+						"codec": "avc1.64001f",
+						"optimizeForLatency": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null video jitter",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"probe": {
+						"codec": "avc1.64001f",
+						"jitter": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null video delay",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"probe": {
+						"codec": "avc1.64001f",
+						"delay": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null audio broadcast",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"broadcast": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null audio track",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"track": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null audio label",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"label": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null audio container",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"container": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null audio description",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"description": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null audio layout",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"layout": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null audio bitrate",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"bitrate": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null audio enabled",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"enabled": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null audio jitter",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"jitter": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null audio warmup",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"warmup": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null audio delay",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"delay": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null text broadcast",
+		"catalog": {
+			"text": {
+				"renditions": {
+					"probe": {
+						"format": "vtt",
+						"broadcast": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null text track",
+		"catalog": {
+			"text": {
+				"renditions": {
+					"probe": {
+						"format": "vtt",
+						"track": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null text role",
+		"catalog": {
+			"text": {
+				"renditions": {
+					"probe": {
+						"format": "vtt",
+						"role": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null text lang",
+		"catalog": {
+			"text": {
+				"renditions": {
+					"probe": {
+						"format": "vtt",
+						"lang": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null text label",
+		"catalog": {
+			"text": {
+				"renditions": {
+					"probe": {
+						"format": "vtt",
+						"label": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null text container",
+		"catalog": {
+			"text": {
+				"renditions": {
+					"probe": {
+						"format": "vtt",
+						"container": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null text jitter",
+		"catalog": {
+			"text": {
+				"renditions": {
+					"probe": {
+						"format": "vtt",
+						"jitter": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null text delay",
+		"catalog": {
+			"text": {
+				"renditions": {
+					"probe": {
+						"format": "vtt",
+						"delay": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null json broadcast",
+		"catalog": {
+			"json": {
+				"tracks": {
+					"probe": {
+						"mode": "snapshot",
+						"broadcast": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null json track",
+		"catalog": {
+			"json": {
+				"tracks": {
+					"probe": {
+						"mode": "snapshot",
+						"track": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null json schema",
+		"catalog": {
+			"json": {
+				"tracks": {
+					"probe": {
+						"mode": "snapshot",
+						"schema": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null json bitrate",
+		"catalog": {
+			"json": {
+				"tracks": {
+					"probe": {
+						"mode": "snapshot",
+						"bitrate": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null json jitter",
+		"catalog": {
+			"json": {
+				"tracks": {
+					"probe": {
+						"mode": "snapshot",
+						"jitter": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null json delay",
+		"catalog": {
+			"json": {
+				"tracks": {
+					"probe": {
+						"mode": "snapshot",
+						"delay": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null binary broadcast",
+		"catalog": {
+			"binary": {
+				"tracks": {
+					"probe": {
+						"mode": "stream",
+						"broadcast": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null binary track",
+		"catalog": {
+			"binary": {
+				"tracks": {
+					"probe": {
+						"mode": "stream",
+						"track": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null binary mime",
+		"catalog": {
+			"binary": {
+				"tracks": {
+					"probe": {
+						"mode": "stream",
+						"mime": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null binary bitrate",
+		"catalog": {
+			"binary": {
+				"tracks": {
+					"probe": {
+						"mode": "stream",
+						"bitrate": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null binary jitter",
+		"catalog": {
+			"binary": {
+				"tracks": {
+					"probe": {
+						"mode": "stream",
+						"jitter": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null binary delay",
+		"catalog": {
+			"binary": {
+				"tracks": {
+					"probe": {
+						"mode": "stream",
+						"delay": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null video color primaries",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"probe": {
+						"codec": "avc1.64001f",
+						"color": {
+							"primaries": null
+						}
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null video color transfer",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"probe": {
+						"codec": "avc1.64001f",
+						"color": {
+							"transfer": null
+						}
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null video color matrix",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"probe": {
+						"codec": "avc1.64001f",
+						"color": {
+							"matrix": null
+						}
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null video color range",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"probe": {
+						"codec": "avc1.64001f",
+						"color": {
+							"range": null
+						}
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null video color mastering",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"probe": {
+						"codec": "avc1.64001f",
+						"color": {
+							"mastering": null
+						}
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null video color contentLight",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"probe": {
+						"codec": "avc1.64001f",
+						"color": {
+							"contentLight": null
+						}
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null video projection fov",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"probe": {
+						"codec": "avc1.64001f",
+						"projection": {
+							"kind": "equirectangular",
+							"fov": null
+						}
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null video section display",
+		"catalog": {
+			"video": {
+				"renditions": {},
+				"display": null
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null video section rotation",
+		"catalog": {
+			"video": {
+				"renditions": {},
+				"rotation": null
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null video section flip",
+		"catalog": {
+			"video": {
+				"renditions": {},
+				"flip": null
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null root version",
+		"catalog": {
+			"version": null
+		},
+		"refused": true
+	},
+	{
+		"name": "null unknown rendition field is ignored",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f",
+						"com.example.tag": null
+					}
+				}
+			}
+		},
+		"video": ["ok"]
+	},
+	{
+		"name": "mis-shaped stats null",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"stats": null
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped stats 5",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"stats": 5
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped stats \"x\"",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"stats": "x"
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped stats true",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"stats": true
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped stats []",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"stats": []
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped stats {}",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"stats": {}
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped stats {\"track\": 5}",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"stats": {
+				"track": 5
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped stats [\"stats.json\"]",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"stats": ["stats.json"]
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped echo null",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"echo": null
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped echo 5",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"echo": 5
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped echo \"x\"",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"echo": "x"
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped echo true",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"echo": true
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped echo []",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"echo": []
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped echo {}",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"echo": {}
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped echo {\"path\": [\"a\"]}",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"echo": {
+				"path": ["a"]
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped echo [\"viewers\"]",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"echo": ["viewers"]
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped include null",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"include": null
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped include 5",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"include": 5
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped include \"x\"",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"include": "x"
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped include true",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"include": true
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped include []",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"include": []
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped include {\"a\": 5}",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"include": {
+				"a": 5
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "mis-shaped include {\"a\": [\"./a.hang\"]}",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"include": {
+				"a": ["./a.hang"]
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "sync without a clock or interval",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"sync": {}
+		},
+		"video": ["ok"]
+	},
+	{
+		"name": "sync with a clock and interval",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"sync": {
+				"clock": {
+					"wall": 1000
+				},
+				"interval": 2000
+			}
+		},
+		"video": ["ok"]
+	},
+	{
+		"name": "a retired media section is ignored",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"media": {
+				"clock": {
+					"wall": 1000
+				},
+				"join": {
+					"interval": 2000
+				}
+			}
+		},
+		"video": ["ok"]
+	},
+	{
+		"name": "an application's own root keys are ignored",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					}
+				}
+			},
+			"com.example.telemetry": [1, 2],
+			"com.example.text": null
+		},
+		"video": ["ok"]
+	},
+	{
+		"name": "a newer entry is skipped",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"compat": {
+						"codec": "avc1.64001f"
+					},
+					"next": {
+						"version": 5,
+						"codec": 42
+					}
+				}
+			},
+			"audio": {
+				"renditions": {
+					"next": {
+						"version": 6
+					}
+				}
+			},
+			"text": {
+				"renditions": {
+					"next": {
+						"version": 5
+					}
+				}
+			},
+			"json": {
+				"tracks": {
+					"next": {
+						"version": 5
+					}
+				}
+			},
+			"binary": {
+				"tracks": {
+					"next": {
+						"version": 5,
+						"mode": []
+					}
+				}
+			},
+			"include": {
+				"next": {
+					"version": 5,
+					"broadcast": 7
+				}
+			}
+		},
+		"video": ["compat"],
+		"skipped": {
+			"video": {
+				"next": 5
+			},
+			"audio": {
+				"next": 6
+			},
+			"text": {
+				"next": 5
+			},
+			"json": {
+				"next": 5
+			},
+			"binary": {
+				"next": 5
+			},
+			"include": {
+				"next": 5
+			}
+		}
+	},
+	{
+		"name": "a supported entry version is read",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"zero": {
+						"version": 0,
+						"codec": "avc1.64001f"
+					},
+					"four": {
+						"version": 4,
+						"codec": "avc1.64001f"
+					}
+				}
+			}
+		},
+		"video": ["four", "zero"]
+	},
+	{
+		"name": "a newer root version refuses despite entry versions",
+		"catalog": {
+			"version": 5,
+			"video": {
+				"renditions": {
+					"compat": {
+						"codec": "avc1.64001f"
+					},
+					"next": {
+						"version": 5
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "entry version \"5\" refuses the catalog",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"compat": {
+						"codec": "avc1.64001f"
+					},
+					"bad": {
+						"version": "5",
+						"codec": "avc1.64001f"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "entry version -1 refuses the catalog",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"compat": {
+						"codec": "avc1.64001f"
+					},
+					"bad": {
+						"version": -1,
+						"codec": "avc1.64001f"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "entry version 4.5 refuses the catalog",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"compat": {
+						"codec": "avc1.64001f"
+					},
+					"bad": {
+						"version": 4.5,
+						"codec": "avc1.64001f"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "entry version null refuses the catalog",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"compat": {
+						"codec": "avc1.64001f"
+					},
+					"bad": {
+						"version": null,
+						"codec": "avc1.64001f"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "entry version [] refuses the catalog",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"compat": {
+						"codec": "avc1.64001f"
+					},
+					"bad": {
+						"version": [],
+						"codec": "avc1.64001f"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "stats and echo name their tracks",
+		"catalog": {
+			"video": { "renditions": { "ok": { "codec": "avc1.64001f" } } },
+			"stats": { "track": "stats.json" },
+			"echo": { "path": "viewers" }
+		},
+		"video": ["ok"]
+	},
+	{
+		"name": "echo path with a leading slash",
+		"catalog": { "video": { "renditions": { "ok": { "codec": "avc1.64001f" } } }, "echo": { "path": "/viewers" } },
+		"refused": true
+	},
+	{
+		"name": "echo path with a trailing slash",
+		"catalog": { "video": { "renditions": { "ok": { "codec": "avc1.64001f" } } }, "echo": { "path": "viewers/" } },
+		"refused": true
+	},
+	{
+		"name": "echo path with an empty segment",
+		"catalog": {
+			"video": { "renditions": { "ok": { "codec": "avc1.64001f" } } },
+			"echo": { "path": "a//viewers" }
+		},
+		"refused": true
+	},
+	{
+		"name": "echo path with a lone backslash",
+		"catalog": {
+			"video": { "renditions": { "ok": { "codec": "avc1.64001f" } } },
+			"echo": { "path": "a\\viewers" }
+		},
+		"refused": true
+	},
+	{
+		"name": "video broadcast with a leading slash",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": { "codec": "avc1.64001f" },
+					"probe": { "codec": "avc1.64001f", "broadcast": "/source" }
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video broadcast with a trailing slash",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": { "codec": "avc1.64001f" },
+					"probe": { "codec": "avc1.64001f", "broadcast": "source/" }
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video broadcast with an empty segment",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": { "codec": "avc1.64001f" },
+					"probe": { "codec": "avc1.64001f", "broadcast": "a//source" }
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video broadcast with a lone backslash",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": { "codec": "avc1.64001f" },
+					"probe": { "codec": "avc1.64001f", "broadcast": "a\\source" }
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video broadcast relative",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": { "codec": "avc1.64001f" },
+					"probe": {
+						"codec": "avc1.64001f",
+						"broadcast": "./source",
+						"track": "hd",
+						"version": 4
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "include missing broadcast",
+		"catalog": { "video": { "renditions": { "ok": { "codec": "avc1.64001f" } } }, "include": { "a": {} } },
+		"refused": true
+	},
+	{
+		"name": "include broadcast with a leading slash",
+		"catalog": {
+			"video": { "renditions": { "ok": { "codec": "avc1.64001f" } } },
+			"include": { "a": { "broadcast": "/a" } }
+		},
+		"refused": true
+	},
+	{
+		"name": "sync clock timescale zero",
+		"catalog": {
+			"video": { "renditions": { "ok": { "codec": "avc1.64001f" } } },
+			"sync": { "clock": { "wall": 1000, "timescale": 0 } }
+		},
+		"refused": true
+	},
+	{
+		"name": "sync clock wall beyond 2^53",
+		"catalog": {
+			"video": { "renditions": { "ok": { "codec": "avc1.64001f" } } },
+			"sync": { "clock": { "wall": 9007199254740992 } }
+		},
+		"refused": true
+	},
+	{
+		"name": "sync clock missing wall",
+		"catalog": {
+			"video": { "renditions": { "ok": { "codec": "avc1.64001f" } } },
+			"sync": { "clock": { "timescale": 1000 } }
+		},
+		"refused": true
+	},
+	{
+		"name": "sync clock with a timescale",
+		"catalog": {
+			"video": { "renditions": { "ok": { "codec": "avc1.64001f" } } },
+			"sync": { "clock": { "wall": 1000, "timescale": 90000 } }
+		},
+		"video": ["ok"]
+	},
+	{
+		"name": "json unknown mode is kept for selection to skip",
+		"catalog": { "json": { "tracks": { "ok": { "mode": "snapshot" }, "probe": { "mode": "future" } } } },
+		"json": ["ok", "probe"]
+	},
+	{
+		"name": "binary unknown mode is kept for selection to skip",
+		"catalog": { "binary": { "tracks": { "ok": { "mode": "stream" }, "probe": { "mode": "future" } } } },
+		"binary": ["ok", "probe"]
+	},
+	{ "name": "json missing mode", "catalog": { "json": { "tracks": { "probe": {} } } }, "refused": true },
+	{
+		"name": "json mode not a string",
+		"catalog": { "json": { "tracks": { "probe": { "mode": 5 } } } },
+		"refused": true
+	},
+	{
+		"name": "json every field",
+		"catalog": {
+			"json": {
+				"tracks": {
+					"probe": {
+						"version": 4,
+						"mode": "stream",
+						"schema": "https://example.com/s.json",
+						"broadcast": "./x",
+						"track": "t",
+						"bitrate": 1,
+						"jitter": 2,
+						"delay": 3
+					}
+				}
+			}
+		},
+		"json": ["probe"]
+	},
+	{
+		"name": "binary every field",
+		"catalog": {
+			"binary": {
+				"tracks": {
+					"probe": { "mode": "snapshot", "mime": "image/jpeg", "bitrate": 1, "jitter": 2, "delay": 3 }
+				}
+			}
+		},
+		"binary": ["probe"]
+	},
+	{
+		"name": "json compression field is unknown",
+		"catalog": { "json": { "tracks": { "probe": { "mode": "snapshot", "compression": "deflate" } } } },
+		"json": ["probe"]
+	},
+	{
+		"name": "text unknown format is kept for selection to skip",
+		"catalog": { "text": { "renditions": { "ok": { "format": "vtt" }, "probe": { "format": "future" } } } },
+		"text": ["ok", "probe"]
+	},
+	{
+		"name": "text unknown role is kept",
+		"catalog": {
+			"text": {
+				"renditions": { "probe": { "format": "vtt", "role": "descriptions", "lang": "en", "label": "x" } }
+			}
+		},
+		"text": ["probe"]
+	},
+	{
+		"name": "text missing format",
+		"catalog": { "text": { "renditions": { "probe": { "role": "caption" } } } },
+		"refused": true
+	},
+	{
+		"name": "video unknown stereo is absent",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": { "codec": "avc1.64001f" },
+					"probe": { "codec": "avc1.64001f", "stereo": "anaglyph" }
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "video stalled is ignored",
+		"catalog": {
+			"video": {
+				"renditions": { "ok": { "codec": "avc1.64001f" }, "probe": { "codec": "avc1.64001f", "stalled": true } }
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "video equirectangular VR180",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": { "codec": "avc1.64001f" },
+					"probe": {
+						"codec": "avc1.64001f",
+						"projection": { "kind": "equirectangular", "fov": 180 },
+						"stereo": "left-right"
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "video projection fov zero",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": { "codec": "avc1.64001f" },
+					"probe": { "codec": "avc1.64001f", "projection": { "kind": "equirectangular", "fov": 0 } }
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video color",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": { "codec": "avc1.64001f" },
+					"probe": {
+						"codec": "avc1.64001f",
+						"color": {
+							"primaries": 9,
+							"transfer": 16,
+							"matrix": 9,
+							"range": "limited",
+							"mastering": {
+								"red": { "x": 0.708, "y": 0.292 },
+								"green": { "x": 0.17, "y": 0.797 },
+								"blue": { "x": 0.131, "y": 0.046 },
+								"white": { "x": 0.3127, "y": 0.329 },
+								"maxLuminance": 1000,
+								"minLuminance": 0.0001
+							},
+							"contentLight": { "maxCll": 1000, "maxFall": 400 }
+						}
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "video color unknown range",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": { "codec": "avc1.64001f" },
+					"probe": { "codec": "avc1.64001f", "color": { "range": "studio" } }
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video interlaced",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": { "codec": "avc1.64001f" },
+					"probe": { "codec": "avc1.64001f", "interlaced": true }
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "video displayAspect alone",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": { "codec": "avc1.64001f" },
+					"probe": { "codec": "avc1.64001f", "displayAspectWidth": 16 }
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "audio ambisonic with 1 channel",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"probe": { "codec": "opus", "sampleRate": 48000, "numberOfChannels": 1, "layout": "ambisonic" }
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "audio pcm",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"probe": { "codec": "pcm", "sampleRate": 48000, "numberOfChannels": 2, "bitrate": 3072000 }
+				}
+			}
+		},
+		"audio": ["probe"]
+	},
+	{
+		"name": "version 3 entry is read",
+		"catalog": {
+			"video": {
+				"renditions": { "ok": { "codec": "avc1.64001f" }, "probe": { "codec": "avc1.64001f", "version": 3 } }
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "root version 4 is read",
+		"catalog": { "video": { "renditions": { "ok": { "codec": "avc1.64001f" } } }, "version": 4 },
+		"video": ["ok"]
+	},
+	{
+		"name": "root version 3 is read",
+		"catalog": { "video": { "renditions": { "ok": { "codec": "avc1.64001f" } } }, "version": 3 },
+		"video": ["ok"]
+	},
+	{
+		"name": "json bitrate beyond 2^53",
+		"catalog": { "json": { "tracks": { "probe": { "mode": "snapshot", "bitrate": 9007199254740992 } } } },
+		"refused": true
+	},
+	{
+		"name": "json bitrate 2^53 - 1",
+		"catalog": { "json": { "tracks": { "probe": { "mode": "snapshot", "bitrate": 9007199254740991 } } } },
+		"json": ["probe"]
+	},
+	{
+		"name": "json jitter beyond 2^53",
+		"catalog": { "json": { "tracks": { "probe": { "mode": "snapshot", "jitter": 9007199254740992 } } } },
+		"refused": true
+	},
+	{
+		"name": "json jitter 2^53 - 1",
+		"catalog": { "json": { "tracks": { "probe": { "mode": "snapshot", "jitter": 9007199254740991 } } } },
+		"json": ["probe"]
+	},
+	{
+		"name": "json delay beyond 2^53",
+		"catalog": { "json": { "tracks": { "probe": { "mode": "snapshot", "delay": 9007199254740992 } } } },
+		"refused": true
+	},
+	{
+		"name": "json delay 2^53 - 1",
+		"catalog": { "json": { "tracks": { "probe": { "mode": "snapshot", "delay": 9007199254740991 } } } },
+		"json": ["probe"]
+	},
+	{
+		"name": "binary bitrate beyond 2^53",
+		"catalog": { "binary": { "tracks": { "probe": { "mode": "snapshot", "bitrate": 9007199254740992 } } } },
+		"refused": true
+	},
+	{
+		"name": "binary bitrate 2^53 - 1",
+		"catalog": { "binary": { "tracks": { "probe": { "mode": "snapshot", "bitrate": 9007199254740991 } } } },
+		"binary": ["probe"]
+	},
+	{
+		"name": "binary jitter beyond 2^53",
+		"catalog": { "binary": { "tracks": { "probe": { "mode": "snapshot", "jitter": 9007199254740992 } } } },
+		"refused": true
+	},
+	{
+		"name": "binary jitter 2^53 - 1",
+		"catalog": { "binary": { "tracks": { "probe": { "mode": "snapshot", "jitter": 9007199254740991 } } } },
+		"binary": ["probe"]
+	},
+	{
+		"name": "binary delay beyond 2^53",
+		"catalog": { "binary": { "tracks": { "probe": { "mode": "snapshot", "delay": 9007199254740992 } } } },
+		"refused": true
+	},
+	{
+		"name": "binary delay 2^53 - 1",
+		"catalog": { "binary": { "tracks": { "probe": { "mode": "snapshot", "delay": 9007199254740991 } } } },
+		"binary": ["probe"]
+	}
+]

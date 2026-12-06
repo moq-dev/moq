@@ -1,10 +1,36 @@
-import { defineConfig } from "vitepress";
+import { execFileSync } from "node:child_process";
+import { readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { type DefaultTheme, defineConfig } from "vitepress";
 import llmstxt from "vitepress-plugin-llms";
 import { syncDrafts } from "./drafts";
 
 // Generated before VitePress enumerates routes, so the pages and this sidebar
 // list stay in sync with the kramdown-rfc sources under drafts/.
 const drafts = syncDrafts();
+
+// The JS API reference under lib/js/api/, generated the same way from the
+// packages' TSDoc. TypeDoc runs in its own process, since it holds the whole
+// program in memory and needs its own TypeScript. It reuses a cached reference
+// while none of its inputs has changed.
+const generator = fileURLToPath(new URL("./api/index.ts", import.meta.url));
+execFileSync("bun", [generator], { stdio: "inherit" });
+const reference = (items: DefaultTheme.SidebarItem[], parent?: string): DefaultTheme.SidebarItem[] =>
+	items
+		// A package with several entrypoints lists its main one again under itself.
+		.filter((item) => item.link !== parent)
+		.map((item) => {
+			const link = item.link?.replace(/\.md$/, "");
+			return { ...item, link, items: item.items && reference(item.items, item.link) };
+		});
+const api = reference(JSON.parse(readFileSync(new URL("../lib/js/api/typedoc-sidebar.json", import.meta.url), "utf8")));
+
+const pythonGenerator = fileURLToPath(new URL("../lib/py/build-api.sh", import.meta.url));
+function buildPythonReference(output: string) {
+	rmSync(output, { recursive: true, force: true });
+	execFileSync("bash", [pythonGenerator, output], { stdio: "inherit" });
+}
 
 export default defineConfig({
 	title: "Media over QUIC",
@@ -22,9 +48,9 @@ export default defineConfig({
 				content: "Real-time latency at massive scale",
 			},
 		],
-		["meta", { property: "og:image", content: "https://doc.moq.dev/icon.png" }],
-		["meta", { property: "og:image:width", content: "163" }],
-		["meta", { property: "og:image:height", content: "150" }],
+		["meta", { property: "og:image", content: "https://doc.moq.dev/og.png" }],
+		["meta", { property: "og:image:width", content: "2400" }],
+		["meta", { property: "og:image:height", content: "1350" }],
 		["meta", { property: "og:url", content: "https://doc.moq.dev" }],
 		["meta", { property: "og:site_name", content: "Media over QUIC" }],
 		["meta", { name: "twitter:card", content: "summary_large_image" }],
@@ -36,9 +62,16 @@ export default defineConfig({
 				content: "Real-time latency at massive scale",
 			},
 		],
-		["meta", { name: "twitter:image", content: "https://doc.moq.dev/icon.png" }],
+		["meta", { name: "twitter:image", content: "https://doc.moq.dev/og.png" }],
 		["meta", { name: "theme-color", content: "#0f172a" }],
 	],
+
+	// Serves /sitemap.xml, which public/robots.txt names. It lists the clean URLs,
+	// since the host redirects `.html` ones.
+	sitemap: {
+		hostname: "https://doc.moq.dev",
+		transformItems: (items) => items.map((item) => ({ ...item, url: item.url.replace(/\.html$/, "") })),
+	},
 
 	appearance: "force-dark",
 
@@ -53,6 +86,8 @@ export default defineConfig({
 				text: "Libraries",
 				link: "/lib/",
 				items: [
+					{ text: "Choose a library", link: "/lib/" },
+					{ text: "Examples", link: "/setup/examples" },
 					{ text: "Rust", link: "/lib/rs/" },
 					{ text: "TypeScript", link: "/lib/js/" },
 					{ text: "Swift", link: "/lib/swift/" },
@@ -60,6 +95,7 @@ export default defineConfig({
 					{ text: "Python", link: "/lib/py/" },
 					{ text: "Go", link: "/lib/go/" },
 					{ text: "Dart", link: "/lib/dart/" },
+					{ text: "C++", link: "/lib/cpp/" },
 					{ text: "C", link: "/lib/c/" },
 				],
 			},
@@ -73,9 +109,13 @@ export default defineConfig({
 					link: "/setup/",
 					items: [
 						{ text: "Quick start", link: "/setup/" },
+						{ text: "Examples", link: "/setup/examples" },
 						{ text: "Install", link: "/setup/install" },
 						{ text: "Development", link: "/setup/dev" },
+						{ text: "Repository map", link: "/setup/repository" },
+						{ text: "Troubleshooting", link: "/setup/troubleshooting" },
 						{ text: "Production", link: "/setup/prod" },
+						{ text: "Redundant ingest", link: "/setup/redundancy" },
 						{ text: "Upgrade", link: "/setup/upgrade" },
 						{ text: "Coding agents", link: "/setup/agent" },
 					],
@@ -90,8 +130,11 @@ export default defineConfig({
 						{ text: "Overview", link: "/concept/" },
 						{ text: "Transport", link: "/concept/transport" },
 						{ text: "moq-lite", link: "/concept/moq-lite" },
+						{ text: "Identity and recovery", link: "/concept/identity" },
 						{ text: "hang", link: "/concept/hang" },
+						{ text: "Archives", link: "/concept/archives" },
 						{ text: "Audio jitter", link: "/concept/audio-jitter" },
+						{ text: "Compressed tracks", link: "/concept/compression" },
 						{ text: "Stats", link: "/concept/stats" },
 						{ text: "Standards", link: "/concept/standard" },
 						{
@@ -132,13 +175,21 @@ export default defineConfig({
 								{ text: "Deployment", link: "/setup/prod" },
 							],
 						},
-						{ text: "moq-cli", link: "/bin/cli" },
+						{
+							text: "moq-cli",
+							link: "/bin/cli",
+							items: [
+								{ text: "MPEG-TS", link: "/bin/ts" },
+								{ text: "Inspect a relay", link: "/bin/inspect" },
+							],
+						},
+						{ text: "moq-studio", link: "/bin/studio" },
 						{
 							text: "Gateways",
 							items: [
 								{ text: "RTMP", link: "/bin/rtmp" },
 								{ text: "SRT", link: "/bin/srt" },
-								{ text: "WebRTC", link: "/bin/rtc" },
+								{ text: "WebRTC", link: "/bin/webrtc" },
 								{ text: "HLS", link: "/bin/hls" },
 							],
 						},
@@ -159,6 +210,8 @@ export default defineConfig({
 					text: "Libraries",
 					link: "/lib/",
 					items: [
+						{ text: "Choose a library", link: "/lib/" },
+						{ text: "Examples", link: "/setup/examples" },
 						{
 							text: "Rust",
 							link: "/lib/rs/",
@@ -169,9 +222,8 @@ export default defineConfig({
 								{ text: "moq-video", link: "/lib/rs/moq-video" },
 								{ text: "moq-audio", link: "/lib/rs/moq-audio" },
 								{ text: "moq-auth", link: "/lib/rs/moq-auth" },
-								{ text: "moq-room", link: "/lib/rs/moq-room" },
 								{ text: "moq-json", link: "/lib/rs/moq-json" },
-								{ text: "moq-binary", link: "/lib/rs/moq-binary" },
+								{ text: "kio", link: "/lib/rs/kio" },
 							],
 						},
 						{
@@ -185,8 +237,10 @@ export default defineConfig({
 								{ text: "@moq/room", link: "/lib/js/room" },
 								{ text: "@moq/auth", link: "/lib/js/auth" },
 								{ text: "@moq/signals", link: "/lib/js/signals" },
+								{ text: "@moq/clock", link: "/lib/js/clock" },
 								{ text: "@moq/json", link: "/lib/js/json" },
-								{ text: "@moq/binary", link: "/lib/js/binary" },
+								{ text: "@moq/obs", link: "/lib/js/api/obs" },
+								{ text: "API reference", link: "/lib/js/api/" },
 							],
 						},
 						{ text: "Swift", link: "/lib/swift/" },
@@ -194,9 +248,16 @@ export default defineConfig({
 						{ text: "Python", link: "/lib/py/" },
 						{ text: "Go", link: "/lib/go/" },
 						{ text: "Dart", link: "/lib/dart/" },
+						{ text: "C++", link: "/lib/cpp/" },
 						{ text: "C", link: "/lib/c/" },
+						{ text: "Layers", link: "/lib/layers" },
 					],
 				},
+			],
+
+			"/lib/js/api/": [
+				{ text: "TypeScript", link: "/lib/js/" },
+				{ text: "API reference", link: "/lib/js/api/", items: api },
 			],
 		},
 
@@ -251,12 +312,30 @@ export default defineConfig({
 	// .md twin of every page so agents can read the docs without the HTML.
 	vite: {
 		plugins: [
+			{
+				name: "moq-python-reference",
+				apply: "serve",
+				config() {
+					buildPythonReference(fileURLToPath(new URL("../public/lib/py/api/", import.meta.url)));
+				},
+			},
 			llmstxt({
 				domain: "https://doc.moq.dev",
 				// Static files are already served verbatim.
 				ignoreFiles: ["public/**"],
+				// llms.txt still indexes the API reference and each page has its .md twin,
+				// but inlining its 1.2 MB of signatures would more than double llms-full.txt.
+				ignoreFilesPerOutput: { llmsFullTxt: ["lib/js/api/**"] },
 			}),
 		],
+	},
+
+	// Agent instructions, not a page.
+	srcExclude: ["AGENTS.md"],
+
+	// A build writes into its own output so a running dev server keeps its reference.
+	buildEnd({ outDir }) {
+		buildPythonReference(join(outDir, "lib/py/api"));
 	},
 
 	ignoreDeadLinks: [

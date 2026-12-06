@@ -9,7 +9,7 @@
 # moq-mux
 
 Media muxers and demuxers for [Media over QUIC](https://moq.dev). Takes
-containerized or raw-codec media in, produces a [hang](https://github.com/moq-dev/moq/tree/main/rs/hang) broadcast — or the other way around.
+containerized or raw-codec media in, produces a [hang](https://github.com/moq-dev/moq/tree/main/rs/hang) broadcast - or the other way around.
 
 **Containers:** fMP4 / CMAF, MKV / WebM, MPEG-TS, FLV, LOC, hang Legacy.
 **Codecs:** H.264, H.265, AV1, AAC, Opus.
@@ -22,8 +22,8 @@ The crate splits along two axes:
 - `codec::*` parses each codec's configuration record and provides an
   importer that publishes a raw bitstream into a broadcast.
 
-For format-string dispatch (e.g. `--format avc3`), use `import::Framed` or
-`import::Stream`. For lower-level control, instantiate a codec/container
+For format-string dispatch (e.g. `--format h264`), parse an `import::Format` and use
+`import::Track`, `import::TrackStream`, or `import::Demuxer`. For lower-level control, instantiate a codec/container
 importer directly.
 
 See the [API docs](https://docs.rs/moq-mux/) for the full module map.

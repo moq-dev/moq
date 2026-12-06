@@ -2,22 +2,46 @@
 
 use std::time::Duration;
 
+use serde::Serializer;
 use serde::de::Deserializer;
 use serde::ser::Error as _;
-use serde::{Deserialize, Serialize, Serializer};
 use serde_with::{DeserializeAs, SerializeAs};
 
-/// A [`serde_with`] adapter encoding an optional [`Duration`] as whole milliseconds, rounded up.
+/// A [`serde_with`] adapter encoding a [`Duration`] as whole milliseconds, rounded up.
 ///
 /// Every duration on the wire here is an upper bound a consumer sizes a buffer against, so
 /// rounding down is the one direction that breaks it. A 44.1 kHz AAC frame is 23.2 ms, and
 /// truncating advertises 23; anything under a millisecond truncates to 0, which reads as
 /// "flushed immediately" rather than "a little".
 ///
-/// So `0` is not a value the field carries: a track that flushes each frame immediately omits it.
-/// Reading one is how a publisher that truncated says "immediately", so it decodes as absent;
-/// writing one is a caller stating something the field can't mean, so it's refused.
+/// The optional implementation is for jitter, delay, and the sync interval: zero decodes as
+/// absent and is never written, and `null` is refused. Fields such as warmup, where zero is
+/// meaningful, use `NotNull<MillisCeil>`.
+///
+/// A stated zero `jitter` or `delay` is a publisher pinning it (so it is never measured); the
+/// field skips it with [`absent`], since a consumer reads zero and absent the same way.
 pub(crate) struct MillisCeil;
+
+/// Whether a `jitter` or `delay` is left off the wire: absent, or a stated zero, which a
+/// consumer reads the same way.
+pub(crate) fn absent(duration: &Option<Duration>) -> bool {
+	duration.is_none_or(|duration| duration.is_zero())
+}
+
+impl SerializeAs<Duration> for MillisCeil {
+	fn serialize_as<S: Serializer>(source: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
+		let millis = source.as_nanos().div_ceil(1_000_000);
+		let millis =
+			u64::try_from(millis).map_err(|_| S::Error::custom("a duration too long to express in milliseconds"))?;
+		crate::snapshot::Number::serialize_as(&millis, serializer)
+	}
+}
+
+impl<'de> DeserializeAs<'de, Duration> for MillisCeil {
+	fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
+		crate::snapshot::Number::deserialize_as(deserializer).map(Duration::from_millis)
+	}
+}
 
 impl SerializeAs<Option<Duration>> for MillisCeil {
 	fn serialize_as<S: Serializer>(source: &Option<Duration>, serializer: S) -> Result<S::Ok, S::Error> {
@@ -26,29 +50,25 @@ impl SerializeAs<Option<Duration>> for MillisCeil {
 		};
 
 		if duration.is_zero() {
-			return Err(S::Error::custom(
-				"a duration of 0 has no meaning here; omit the field for a track flushed immediately",
-			));
+			return Err(S::Error::custom("a duration of 0 has no meaning here; omit the field"));
 		}
 
-		let millis = duration.as_nanos().div_ceil(1_000_000);
-		u64::try_from(millis)
-			.map_err(|_| S::Error::custom("a duration too long to express in milliseconds"))?
-			.serialize(serializer)
+		Self::serialize_as(duration, serializer)
 	}
 }
 
 impl<'de> DeserializeAs<'de, Option<Duration>> for MillisCeil {
 	fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<Option<Duration>, D::Error> {
-		Ok(Option::<u64>::deserialize(deserializer)?
-			.filter(|millis| *millis != 0)
-			.map(Duration::from_millis))
+		// Zero reads as absent, but `null` is refused like any other field's.
+		let millis: u64 = crate::snapshot::Number::deserialize_as(deserializer)?;
+		Ok((millis != 0).then(|| Duration::from_millis(millis)))
 	}
 }
 
 #[cfg(test)]
 mod test {
 	use crate::catalog::Catalog;
+	use std::str::FromStr;
 
 	fn audio(jitter: Option<std::time::Duration>) -> Catalog {
 		let mut catalog = Catalog::default();
@@ -87,17 +107,34 @@ mod test {
 		assert!(json.contains(r#""jitter":20"#), "{json}");
 	}
 
-	/// Zero is not a value the field carries. A publisher stating it is refused; a catalog
-	/// carrying it (a publisher that truncated a sub-millisecond value) reads as absent, which is
-	/// the same thing it meant to say.
+	/// A stated zero jitter or delay is omitted, since absent already means the same to a consumer,
+	/// and reads back as absent. Both fields follow the one rule.
+	#[test]
+	fn zero_is_omitted() {
+		let mut catalog = Catalog::<()>::default();
+		let mut config = crate::catalog::AudioConfig::new(crate::catalog::AudioCodec::Opus, 48_000, 2);
+		config.jitter = Some(std::time::Duration::ZERO);
+		config.delay = Some(std::time::Duration::ZERO);
+		catalog.audio.renditions.insert("audio".to_string(), config);
+		let json = catalog.to_json().unwrap();
+		assert!(!json.contains("delay") && !json.contains("jitter"), "{json}");
+		let parsed = &Catalog::<()>::from_str(&json).unwrap().audio.renditions["audio"];
+		assert_eq!((parsed.jitter, parsed.delay), (None, None));
+
+		let config = catalog.audio.renditions.get_mut("audio").unwrap();
+		config.jitter = Some(std::time::Duration::from_micros(500));
+		config.delay = Some(std::time::Duration::from_micros(500));
+		let json = catalog.to_json().unwrap();
+		assert!(
+			json.contains(r#""delay":1"#) && json.contains(r#""jitter":1"#),
+			"{json}"
+		);
+	}
+
+	/// A catalog carrying zero (a publisher that truncated a sub-millisecond value) reads as
+	/// absent, which is the same thing it meant to say.
 	#[test]
 	fn zero_is_absent() {
-		let err = audio(Some(std::time::Duration::ZERO))
-			.to_json()
-			.unwrap_err()
-			.to_string();
-		assert!(err.contains("omit the field"), "{err}");
-
 		let json =
 			r#"{"audio":{"renditions":{"audio":{"codec":"opus","sampleRate":48000,"numberOfChannels":2,"jitter":0}}}}"#;
 		let catalog = Catalog::<()>::from_str(json).unwrap();

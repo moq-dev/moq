@@ -2,55 +2,52 @@
 
 ## Goal
 
-The work in flight now, in three independent tracks. Relay hardening: legal
-moq-transport input never fails a session ahead of Seattle interop on
-2026-10-12, every resource a peer can make the relay hold is bounded by what
-it sent or by a budget, and no peer input panics the process. Routing: a
-service claims the prefix it could serve instead of enumerating broadcasts.
-Audio playout: the target is a measured estimate of arrival timing in both
-languages, and a browser regression fails a nightly run.
+Everything that blocks a release, of any kind: the cut, a release-plz patch,
+or a backport waits while m0 holds a quest (decided 2026-12-01, see the
+[questline](/quest/README.md)). Until the `0.22.0` cut that is the cut's
+operational work: the regressions and flakes a Nightly batch or release check
+finds in a suite the release checks run. The release checks and
+[scheduled CI passing on `main`](/quest/m3/ci/nightly/README.md) moved to m3's
+ci epic on 2026-12-03 and gate no release.
+Interop gates no release. CI cost and `release`-line work that need not block a
+release live in m3, including the ci epic.
 
 ## Plan
 
+Decided 2026-12-01 (maintainer, cross-repo release model): ✅ every release candidate runs `release-checks.yml` (the nightly suites less Interop and weekly ones) on itself, ✅ batches are signal and alerts only, ✅ Interop is never a release gate, and ✅ x86_64 macOS leaves CI and release artifacts. This supersedes the 2026-11-30 rule that a red scheduled run blocks releases, and the 2026-11-29 rule below that green Interop is a cut blocker.
+
+Decided 2026-12-03 (maintainer, [moq-dev/moq#10386](https://github.com/moq-dev/moq/pull/10386#issuecomment-7382273392)): ✅ [scheduled CI passing on `main`](/quest/m3/ci/nightly/README.md) moved to m3's ci epic, next to release checks, so m0 empties and 0.22.0 can be cut with its three unreproduced flakes ([moq-dev/moq#10467](https://github.com/moq-dev/moq/issues/10467), [moq-dev/moq#10468](https://github.com/moq-dev/moq/issues/10468), [moq-dev/moq#10469](https://github.com/moq-dev/moq/issues/10469)) open as issues (rejected: keeping it in m0 until every member passes).
+
+Decided 2026-12-03 (maintainer, /quest-run, [moq-dev/moq#10311](https://github.com/moq-dev/moq/pull/10311#issuecomment-7367153433)): ✅ [release checks](/quest/m3/ci/release-checks.md) moved to m3's ci epic and no longer gate the 0.22.0 cut, since they wait on kixel-ai/quest work the maintainer parked (superseding the placement below).
+
+Decided 2026-12-01 (maintainer, `/quest-import` of [moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)): ✅ [interop green](/quest/m3/interop-green/README.md) and [test-flakes-5](https://github.com/moq-dev/moq/blob/bd9dc30c4d889a4a062d51df73f9d1654d049135/quest/m3/test-flakes-5/README.md) moved to m3, keeping their Goals as signal (rejected: keeping both in m0). Neither blocks a release: Interop gates none, and test-flakes-5's two flakes were seen in local runs, not by a Nightly batch or release check. The same import placed [release checks](/quest/m3/ci/release-checks.md) here (moved to m3 on 2026-12-03), since the cut requires them (the maintainer kept that after learning they wait on kixel-ai/quest's `release-check-target`), and a Features child of the nightly epic, since a Features run cancelled at its job limit fails the release checks. [The x86_64 macOS drop](https://github.com/moq-dev/moq/pull/10302), a breaking platform drop for the `0.22.0` cut, went to m2. The batches, the release checks' speed, and Cache's cadence joined m3's ci epic as CI cost.
+
+Decided 2026-11-29 (maintainer, /quest-run): ✅ [go-module-proxy](/quest/m3/go-module-proxy.md) and [gst-finish-late-tail](/quest/m3/gst-finish-late-tail.md) moved to `m3`, since neither blocks the cut: archiving the Go mirror waits on the next `moq-ffi` release, and the gst tail waits on its next failure. If `finish * -> gst` turns Interop red again before the cut, the gst quest moves back to m0's open `test-flakes-N` epic, since green Interop is a cut blocker. (Superseded 2026-12-01: Interop no longer blocks the cut.)
+
+Decided 2026-11-29 (maintainer, `/quest-plan`): ✅ Kotlin moves off Maven Central to a self-hosted repository at `maven.moq.dev` on Backblaze B2, published per tag (`kt-maven-b2`, replacing `kt-ffi-maven-0428` and its Sonatype request) (rejected: asking Sonatype for higher limits; Cloudflare R2; keeping a monthly Central mirror).
+
+Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-0.22 design-gate audit): ✅ added three `m0` cut blockers (`js-arrival-budget-steps`, `quic-ecn-prior-path`, and `queue-report-isolation`, overriding `#9659`/`#9660` to switch ruleset 2420853 to the build job's own context, since named `Merge queue / CI`), pulled `owed-group-pass-over` and `kt-ffi-maven-0428` back from `m3` as `cut.md` `Required` blockers, pulled [go-module-proxy](/quest/m3/go-module-proxy.md) back to `m0` as urgent `release`-line maintenance (its pre-cut `v0.4.28` backfill is noted in `cut.md` rather than in `cut.md`'s `Required` list, because archiving the mirror runs *after* `0.22.0` publishes `moq-ffi`), and deleted already-fixed `js-listing-synced-order`.
+
+Decided 2026-11-28 (maintainer, /quest-run): ✅ until the `0.22.0` cut, m0
+to m2 hold only what the cut or lite-07 finalization needs, plus
+semver-breaking API or wire changes; every other quest moved to m3 and ships
+later in a patch version (rejected: moving only m1; keeping all of m0 as an
+ops bucket). The [questline](/quest/README.md) states the rule.
+
+Here, js-listing-synced-order and release-attest-backport moved. The
+interop-green and nightly epics stay as cut blockers, and
+the test-flakes-5 epic stays because its interop finish-lane flakes fail the
+Interop run the cut's gate runs. (Superseded 2026-12-01: both moved to m3,
+above; the nightly epic followed on 2026-12-03.) The ci epic and repeatable-instruction-counts
+moved to m3 on 2026-11-28, once their claims ended (#9837, #9574).
+
 The release API gates (#3829..#3878) and the release that followed them are
-done. moq.pro tracks this repository as a submodule rather than a release, so
-no release quest gates this milestone. The Pronto GPU integration lives in
-moq.pro.
+done.
 
-The branch flip ranks first: it is a short cutover that every later PR
-targets. Relay hardening: IETF interop leads the rest, since only those
-quests block Seattle. IETF stream types came from m1 in the 2026-09-30 audit
-because a session ended by legal input is exactly what Seattle would hit. The DoS hardening
-from an external review on 2026-09-29, verified against `main`, stays in m0
-as security work. Its quests describe fixes, not exploits.
+Per-session request caps landed in #4820, idle fronts in #5054, and the
+lost demand-poll wake in #5091.
 
-Routing: the wildcard line is prefix-only on the wire; its resolve and demand
-work is done on the line branch and waits to land. Serving the relay's
-ingested-only view (`origin::Consumer::local()`) to localhost workers belongs
-to moq.pro's edge, which embeds moq-relay; it moved there on 2026-09-28.
-
-Audio playout: the jitter target replaces the round-trip guess. The browser
-audio quality harness in `test/audio-quality/` has landed; it grades playout
-nightly and records the traces it replays. Its native lane is a standalone m1
-quest, since nothing here waits on it. The [A/V clock](/quest/m1/av-clock.md)
-moved to m1 in the 2026-09-30 audit: it waits on the whole jitter line and is
-a published `@moq/watch` break on dev.
-
-Published API or wire breaks still land on dev; each quest's Plan says so.
-
-## Required
-
-- [Branch flip](/quest/m0/branch-flip.md) - `dev` becomes the default `main` trunk and today's `main` becomes `release`, where publishing runs
-- [IETF FIN semantics](/quest/m0/ietf-fin-not-cancel.md) - a request stream FIN stops updates without cancelling, and REQUEST_UPDATE on a subscribe is parsed
-- [JS unknown bidi](/quest/m0/ietf-unknown-bidi.md) - an unknown moq-transport bidi stream type closes the session in JS, as in Rust
-- [moq-lite early streams](/quest/m0/lite-early-streams.md) - a lite uni stream that arrives before SETUP is held until SETUP lands, and a second SETUP is fatal
-- [Request caps](/quest/m0/request-caps.md) - lite message sizes, IETF request IDs, and per-session announces and subscriptions are bounded
-- [noq reassembly cap](/quest/m0/noq-reassembly-cap.md) - noq carries quinn's stream reassembly cap and the connection receive window is finite by default
-- [qmux credit](/quest/m0/qmux-credit.md) - qmux returns connection credit for dropped and stopped streams and delivers its close frame, on both lines
-- [Shared fronts](/quest/m0/shared-fronts.md) - viewer sessions share a front, so fronts scale with peers, not viewers
-- [Wildcard](/quest/m0/wildcard/README.md) - a relay resolves subscriptions against advertised prefixes, a service claims the prefix it could serve and refuses the rest instead of enumerating broadcasts, and the browser player treats a covering claim as availability
-- [Audio jitter target](/quest/m0/audio-jitter-target/README.md) - the audio playout target is a measured estimate of arrival timing in both languages, not a round-trip guess
-
-## Related
-
-- [Pronto GPU integration](https://github.com/moq-dev/moq.pro/tree/main/quest/m0/pronto/gpu) - CARLA bridge, release adoption and desktop installation
+Routing: Wildcard landed in #4403, so a service claims the prefix it could
+serve instead of enumerating broadcasts. Serving the relay's ingested-only
+view (`origin::Consumer::local()`) to localhost workers belongs to moq.pro's
+edge, which embeds moq-relay; it moved there on 2026-09-28.

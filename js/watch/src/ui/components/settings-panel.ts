@@ -1,6 +1,6 @@
 import type { Effect } from "@moq/signals";
-import * as DOM from "@moq/signals/dom";
-import type MoqWatch from "../../element";
+import * as DOM from "@moq/ui/dom";
+import type MoqWatch from "../../element.ts";
 import {
 	captions as captionsIcon,
 	close,
@@ -9,12 +9,12 @@ import {
 	settings as settingsIcon,
 	stats as statsIcon,
 	video as videoIcon,
-} from "../icons";
-import type { Tab, UiState } from "../state";
-import { statsTab } from "../stats";
-import { captionsTab } from "./captions";
-import { latencyTab } from "./latency";
-import { qualityTab } from "./quality";
+} from "../icons.ts";
+import type { Tab, UiState } from "../state.ts";
+import { statsTab } from "../stats.ts";
+import { captionsTab } from "./captions.ts";
+import { latencyTab } from "./latency.ts";
+import { qualityTab } from "./quality.ts";
 
 const TABS: { id: Tab; label: string; svg: string }[] = [
 	{ id: "quality", label: "Quality", svg: videoIcon },

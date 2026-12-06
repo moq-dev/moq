@@ -1,13 +1,15 @@
 //! H.265 importer.
 //!
 //! Publishes H.265 frames on a single moq track and resolves the catalog
-//! rendition, in either wire shape: Annex-B with inline VPS/SPS/PPS ("hev1"), or
-//! length-prefixed NALU with an out-of-band hvcC ("hvc1"). Only single-layer
-//! streams are supported (VPS is cached but not parsed).
+//! rendition, in either framing: Annex-B with inline VPS/SPS/PPS (always hev1), or
+//! length-prefixed NALU with an out-of-band hvcC (hev1 when its first keyframe
+//! carries a parameter set in band, hvc1 otherwise). A layered stream
+//! (MV-HEVC, SHVC) imports as its base layer: only a base-layer SPS configures the
+//! rendition, while every layer's NAL units pass through (VPS is cached but not parsed).
 //!
 //! The codec config comes from exactly one of two places: an hvcC handed to
-//! [`initialize`](Import::initialize) (the hvc1 shape), or the SPS the splitter
-//! packages into the first keyframe (hev1). A keyframe
+//! [`initialize`](Import::initialize), or the SPS the splitter packages into the
+//! first Annex-B keyframe. A keyframe
 //! that can't be configured is an error; non-keyframes before the first config
 //! are written through to the producer, which reports
 //! [`MissingKeyframe`](crate::container::MissingKeyframe) for a mid-stream join.
@@ -16,27 +18,30 @@
 
 use bytes::Bytes;
 
-use super::{Error, split::nal_unit_type};
+use super::{Error, NalType};
 use crate::Result;
 use crate::catalog::hang::CatalogExt;
 use crate::codec::annexb::NalIterator;
 use crate::container::Frame;
 
-/// A pure-publisher importer for H.265.
-/// Only supports single layer streams (VPS is cached but not parsed).
+/// A pure-publisher importer for H.265, configured from the base layer of a layered stream.
 ///
 /// Build it with [`new`](Self::new), passing the track producer and the
 /// [`catalog::Reserved`](crate::catalog::Reserved) it reserves its rendition from, and feed it
 /// frames a [`Split`](super::Split) produced via [`decode`](Self::decode). The
-/// catalog rendition fills in lazily once the codec config is known (hvcC via
-/// [`initialize`](Self::initialize) for hvc1, the first SPS for hev1).
+/// catalog rendition fills in lazily once the codec config is known (at the first
+/// keyframe after an hvcC via [`initialize`](Self::initialize), or the first
+/// Annex-B base-layer SPS).
 pub struct Import {
-	/// True for the hvc1 shape: the codec config is out-of-band (hvcC), so
-	/// frame payloads are length-prefixed rather than Annex-B and are never scanned.
-	hvc1: bool,
-	track: crate::container::Producer<crate::catalog::hang::Container, hang::catalog::VideoConfig>,
+	/// The NALU length size for the hvc1 shape, whose codec config is out-of-band (hvcC), so
+	/// frame payloads are length-prefixed rather than Annex-B. `None` for Annex-B.
+	length_size: Option<usize>,
+	track: crate::container::Producer<crate::catalog::hang::Wire, hang::catalog::VideoConfig>,
 	catalog: crate::codec::video::Catalog,
 	last_sps: Option<Bytes>,
+	/// The hvcC's config, held until the first keyframe says whether the stream also repeats its
+	/// parameter sets in band (hev1) or keeps them in the record only (hvc1).
+	pending: Option<hang::catalog::VideoConfig>,
 }
 
 impl Import {
@@ -52,14 +57,15 @@ impl Import {
 	) -> crate::Result<Self> {
 		// The hint names the container; the writer is built from that same value so the wire
 		// cannot disagree with what the rendition advertises.
-		let wire = crate::catalog::hang::Container::try_from(&hint)?;
+		let wire = crate::catalog::hang::Wire::try_from(&hint)?;
 		let catalog = crate::codec::video::Catalog::new(hint);
 		let track = reserved.video(track, wire, None)?;
 		let mut import = Self {
-			hvc1: false,
+			length_size: None,
 			track,
 			catalog,
 			last_sps: None,
+			pending: None,
 		};
 		if let Some(config) = import.catalog.initial_config() {
 			import.apply_config(config)?;
@@ -69,11 +75,12 @@ impl Import {
 
 	/// Resolve the codec config from the codec's leading bytes.
 	///
-	/// - **hvc1** (no leading start code): parsed as an `HEVCDecoderConfigurationRecord`,
+	/// - **hvcC** (no leading start code): parsed as an `HEVCDecoderConfigurationRecord`,
 	///   which resolves the config and is stored as the catalog `description`. Required
-	///   for hvc1.
-	/// - **hev1** (leading start code): parsed as Annex-B; any SPS resolves the config.
-	///   Optional, since hev1 also self-initializes from the first keyframe.
+	///   for length-prefixed frames. The rendition publishes at the first keyframe, as hev1
+	///   when that keyframe carries a parameter set in band and hvc1 otherwise.
+	/// - **Annex-B** (leading start code): the first base-layer SPS resolves the config, as hev1.
+	///   Optional, since Annex-B also self-initializes from the first keyframe.
 	///
 	/// Takes a read-only slice: the dispatcher-owned [`Split`](super::Split) is what
 	/// consumes the stream (and reads the same hvcC for the NALU length size). The
@@ -90,37 +97,36 @@ impl Import {
 		// Only switch to hvc1 mode once the hvcC actually parses, so a parse failure leaves the
 		// importer in hev1 mode where inline-SPS keyframes still self-initialize.
 		let config = super::config_from_hvcc(hvcc_bytes)?;
-		self.hvc1 = true;
-		self.apply_config(config)?;
+		self.length_size = Some(super::Hvcc::parse(hvcc_bytes)?.length_size);
+		// A new record waits for its keyframe; the record already published holds nothing back.
+		self.pending = (self.catalog.description() != Some(hvcc_bytes)).then_some(config);
 		Ok(())
 	}
 
-	/// Resolve the config from any SPS in the buffer.
+	/// Resolve the config from the first base-layer SPS in the buffer, if it holds any SPS.
 	fn initialize_hev1(&mut self, buf: &[u8]) -> Result<()> {
-		let mut scan = Bytes::copy_from_slice(buf);
-		let mut nals = NalIterator::new(&mut scan);
-		while let Some(nal) = nals.next().transpose()? {
-			if is_sps(&nal) {
-				self.configure_from_sps(&nal)?;
-			}
-		}
-		if let Some(nal) = nals.flush()?
-			&& is_sps(&nal)
-		{
-			self.configure_from_sps(&nal)?;
+		let nals = crate::codec::annexb::complete_nals(buf)?;
+		if let Some(sps) = super::base_sps(nals.iter().filter(|nal| is_sps(nal)))? {
+			self.seed_sps(sps)?;
 		}
 		Ok(())
 	}
 
-	/// The MoQ track name this importer publishes on.
+	/// Configure from an SPS in a seed buffer. A new one starts a coded sequence, so the last one's
+	/// HDR metadata is dropped before the config publishes; the seed's own SEI arrives with its
+	/// keyframe through the splitter.
+	fn seed_sps(&mut self, sps: &Bytes) -> Result<()> {
+		if self.last_sps.as_ref() != Some(sps) {
+			self.catalog.hdr(&mut self.track, Default::default(), true)?;
+		}
+		self.configure_from_sps(sps)?;
+		Ok(())
+	}
+
+	/// The MoQ track name this importer publishes on, which a decoder identity change replaces
+	/// with a newly minted one.
 	pub fn name(&self) -> &str {
 		self.track.name()
-	}
-
-	/// The lowest timestamp the track accepts next; see
-	/// [`Producer::floor`](crate::container::Producer::floor).
-	pub(crate) fn floor(&self, keyframe: bool) -> Option<moq_net::Timestamp> {
-		self.track.floor(keyframe)
 	}
 
 	/// A watch-only handle to this track's subscriber demand.
@@ -128,20 +134,52 @@ impl Import {
 		self.track.track().demand()
 	}
 
-	/// Finish the track, flushing the current group.
-	pub fn finish(&mut self) -> Result<()> {
-		self.track.finish()?;
-		Ok(())
+	/// The track this importer publishes on, which a decoder identity change replaces with a
+	/// newly named one.
+	pub fn track(&self) -> &moq_net::track::Producer {
+		self.track.track()
 	}
 
-	/// Abort the track with `err` instead of finishing it cleanly, so subscribers
-	/// see the real cause rather than [`moq_net::Error::Dropped`]. Consumes this importer.
-	pub fn abort(self, err: moq_net::Error) {
-		self.track.abort(err);
+	/// Finish the track, flushing the current group, and return the [`Finished`](crate::container::Finished)
+	/// track, which keeps it and its catalog rendition published.
+	///
+	/// A record no keyframe followed publishes as it stands. A finish that fails drops the track
+	/// instead, so it can't be retried.
+	pub fn finish(
+		mut self,
+	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire, hang::catalog::VideoConfig>> {
+		self.publish_pending()?;
+		self.track.finish()
 	}
 
-	/// Publish what the track measured (bitrate, jitter) into the catalog rendition, filling only
-	/// the fields its config didn't supply.
+	/// [`finish`](Self::finish) the track in place, for an owner that keeps this importer.
+	pub(crate) fn finish_in_place(&mut self) -> crate::Result<()> {
+		match self.publish_pending() {
+			Ok(()) => self.track.finish_in_place(),
+			Err(err) => {
+				self.track.fail();
+				Err(err)
+			}
+		}
+	}
+
+	/// End the track unless it already ended, dropping a record no keyframe followed, for an owner
+	/// replacing this importer with a successor.
+	pub(crate) fn end(&mut self) -> crate::Result<()> {
+		self.pending = None;
+		self.track.end()
+	}
+
+	/// Publish a held record as it stands: no keyframe follows to say where the parameter sets live.
+	/// It starts a coded sequence, so the last one's in-band HDR metadata goes first.
+	fn publish_pending(&mut self) -> crate::Result<()> {
+		let Some(config) = self.pending.take() else {
+			return Ok(());
+		};
+		self.catalog.hdr(&mut self.track, Default::default(), true)?;
+		self.apply_config(config)
+	}
+
 	/// Cut the current group at `end` without finishing the track.
 	pub fn cut(&mut self, end: Option<moq_net::Timestamp>) -> Result<()> {
 		self.track.cut(end)?;
@@ -156,21 +194,30 @@ impl Import {
 		Ok(())
 	}
 
-	/// Close the current group and open the next one at `sequence`.
-	pub fn seek(&mut self, sequence: u64) -> Result<()> {
-		self.track.seek(sequence)?;
+	/// Advertise whether this rendition is being produced, as the catalog's
+	/// [`enabled`](hang::catalog::VideoConfig::enabled): a publisher that stops encoding it
+	/// disables it, so viewers select another rendition rather than wait for frames.
+	pub fn set_enabled(&mut self, enabled: bool) -> Result<()> {
+		self.catalog.set_enabled(&mut self.track, enabled)?;
 		Ok(())
 	}
 
-	/// Record a locally encoded frame's transport handoff for catalog jitter measurement.
-	pub fn flush(&mut self, timestamp: moq_net::Timestamp, now: std::time::Instant) -> crate::Result<()> {
-		self.track.flush(timestamp, now)
+	/// Report frames the encoder feeding this track skipped. See
+	/// [`Producer::report_skipped`](crate::container::Producer::report_skipped).
+	pub fn report_skipped(&self, frames: u64) {
+		self.track.report_skipped(frames);
+	}
+
+	/// Report the target bitrate of the encoder feeding this track. See
+	/// [`Producer::report_bitrate`](crate::container::Producer::report_bitrate).
+	pub fn report_bitrate(&self, bitrate: moq_net::bandwidth::Rate) {
+		self.track.report_bitrate(bitrate);
 	}
 
 	/// Record a frame's reorder delay (`PTS - DTS`) so the catalog `jitter` reflects the
 	/// B-frame reorder depth (the decode buffer a transmuxer/player must hold). The
 	/// container supplies this since the elementary stream alone carries no decode time.
-	pub fn observe_reorder(&mut self, reorder: moq_net::Timestamp) -> crate::Result<()> {
+	pub fn observe_reorder(&mut self, reorder: std::time::Duration) -> crate::Result<()> {
 		self.track.reorder(reorder);
 		Ok(())
 	}
@@ -181,16 +228,15 @@ impl Import {
 		if self.last_sps.as_ref() == Some(sps_nal) {
 			return Ok(());
 		}
-		let config = config_from_sps(sps_nal)?;
-		self.last_sps = Some(sps_nal.clone());
+		let config = super::config_from_sps(sps_nal, true)?;
+		// Own just the parameter set: the access unit it was found in is far larger.
+		self.last_sps = Some(Bytes::copy_from_slice(sps_nal));
 		self.apply_config(config)?;
 		Ok(())
 	}
 
-	/// Apply a resolved config, updating the catalog rendition in place.
+	/// Apply a resolved config, minting a track when the decoder identity changes.
 	///
-	/// A changed config just re-mirrors the rendition; there are no fixed tracks to reject a
-	/// reconfiguration.
 	fn apply_config(&mut self, config: hang::catalog::VideoConfig) -> crate::Result<()> {
 		self.catalog.publish(&mut self.track, config)
 	}
@@ -199,15 +245,12 @@ impl Import {
 	/// keyframe's inline SPS and refining the catalog jitter as it goes.
 	fn write_frames(&mut self, frames: impl IntoIterator<Item = Frame>) -> Result<()> {
 		for frame in frames {
-			// hvc1 config arrives out-of-band via initialize(); hev1 carries SPS inline on
-			// keyframes. Scanning an hvc1 payload would misread a length prefix as a start
-			// code (a 322-byte NAL prefixes as `00 00 01 42`, an SPS NAL header).
-			if !self.hvc1
-				&& frame.keyframe
-				&& let Some(sps) = find_sps(&frame.payload)
-			{
-				self.configure_from_sps(&sps)?;
+			// A delta between a new record and its keyframe decodes against neither, so it never
+			// reaches the open group, whose timestamps it is no part of.
+			if self.pending.is_some() && !frame.keyframe {
+				return Err(crate::container::MissingKeyframe.into());
 			}
+			self.configure(&frame)?;
 
 			// A keyframe we still can't configure (no SPS) is undecodable.
 			if frame.keyframe && !self.catalog.configured() {
@@ -217,27 +260,45 @@ impl Import {
 			// A pre-keyframe delta has no group to anchor it: the producer returns
 			// MissingKeyframe, which the caller (e.g. a TS mid-stream join) skips.
 			self.track.write(frame)?;
-			let demand = self.track.track().is_used();
-			self.catalog.on_frame(&mut self.track, demand)?;
 		}
 		Ok(())
 	}
 
-	/// Re-evaluate stall from source silence.
-	pub fn tick(&mut self) -> crate::Result<()> {
-		let demand = self.track.track().is_used();
-		self.catalog.tick(&mut self.track, demand)
+	/// Account for a frame its caller drops rather than writes: a keyframe still configures the
+	/// rendition. The splitter re-injects the VPS, SPS, and PPS into the next keyframe itself.
+	pub(crate) fn dropped(&mut self, frame: &Frame) -> Result<()> {
+		self.configure(frame)
 	}
 
-	/// The source is gone; this rendition is never stalled while idle.
-	pub fn idle(&mut self) -> crate::Result<()> {
-		self.catalog.idle(&mut self.track)
-	}
-
-	/// Record the encode duration before publishing its frames so the catalog can report a stall.
-	pub fn observe_lag(&mut self, lag: std::time::Duration) -> crate::Result<()> {
-		let demand = self.track.track().is_used();
-		self.catalog.observe_lag(&mut self.track, demand, lag)
+	/// Resolve the config and HDR metadata a keyframe carries inline, without publishing it.
+	fn configure(&mut self, frame: &Frame) -> Result<()> {
+		if !frame.keyframe {
+			return Ok(());
+		}
+		let hdr = crate::codec::color::access_unit(&frame.payload, self.length_size, 2, |h| {
+			NalType::of(h) == NalType::PREFIX_SEI
+		});
+		// hvc1 config arrives out-of-band via initialize(); hev1 carries the SPS inline.
+		// Scanning an hvc1 payload as Annex-B would misread a length prefix as a start
+		// code (a 322-byte NAL prefixes as `00 00 01 42`, an SPS NAL header).
+		let sps = match self.length_size {
+			Some(_) => None,
+			None => find_sps(&frame.payload)?,
+		};
+		// A new SPS starts a coded sequence whose HDR metadata replaces the last one's. It goes
+		// first, so a keyframe that also configures publishes once.
+		// So does a new record, held for this keyframe.
+		let pending = self.pending.take();
+		let sequence = pending.is_some() || sps.as_ref().is_some_and(|sps| self.last_sps.as_ref() != Some(sps));
+		self.catalog.hdr(&mut self.track, hdr, sequence)?;
+		if let Some(mut config) = pending {
+			crate::codec::video::detect_in_band(&mut config, &frame.payload)?;
+			self.apply_config(config)?;
+		}
+		if let Some(sps) = sps {
+			self.configure_from_sps(&sps)?;
+		}
+		Ok(())
 	}
 
 	/// Publish split frames, resolving the config from the first keyframe's inline
@@ -255,131 +316,30 @@ pub fn config(buf: &[u8]) -> Result<hang::catalog::VideoConfig> {
 	if crate::codec::annexb::is_config_record(buf) {
 		return Ok(super::config_from_hvcc(buf)?);
 	}
-	let sps = find_sps(buf).ok_or(Error::NotInitialized)?;
-	config_from_sps(&sps)
+	let sps = find_sps(buf)?.ok_or(Error::NotInitialized)?;
+	Ok(super::config_from_sps(&sps, true)?)
 }
 
-/// The config an inline SPS describes (`in_band: true`, the hev1 shape). No `description`: the
-/// parameter sets ride with every keyframe.
-fn config_from_sps(sps_nal: &[u8]) -> Result<hang::catalog::VideoConfig> {
-	let super::Sps { head, full } = super::Sps::parse(sps_nal)?;
-	// The VUI (frame rate, aspect ratio) only comes with scuffle_h265's full parse.
-	let vui_data = full
-		.as_ref()
-		.and_then(|sps| sps.vui_parameters.as_ref())
-		.map(VuiData::new)
-		.unwrap_or_default();
-
-	let mut config = hang::catalog::VideoConfig::new(hang::catalog::H265 {
-		in_band: true, // An inline SPS is the hev1 shape; hvc1 configs come from `config_from_hvcc`.
-		profile_space: head.profile_space,
-		profile_idc: head.profile_idc,
-		profile_compatibility_flags: head.profile_compatibility_flags,
-		tier_flag: head.tier_flag,
-		level_idc: head.level_idc,
-		constraint_flags: head.constraint_flags,
-	});
-	config.coded_width = Some(head.width);
-	config.coded_height = Some(head.height);
-	config.framerate = full
-		.as_ref()
-		.and_then(super::sps_period)
-		.map(|(units, scale)| scale as f64 / units as f64);
-	let display_aspect = vui_data.display_aspect(head.width, head.height);
-	config.display_aspect_width = display_aspect.map(|(width, _)| width);
-	config.display_aspect_height = display_aspect.map(|(_, height)| height);
-	Ok(config)
+/// Whether a NAL unit header names a parameter set (VPS, SPS, or PPS).
+pub(crate) fn is_parameter_set(header: u8) -> bool {
+	matches!(NalType::of(header), NalType::VPS | NalType::SPS | NalType::PPS)
 }
 
 fn is_sps(nal: &[u8]) -> bool {
-	nal.first()
-		.is_some_and(|h| nal_unit_type(*h) == scuffle_h265::NALUnitType::SpsNut)
+	nal.first().is_some_and(|h| NalType::of(*h) == NalType::SPS)
 }
 
-/// Find the first SPS NAL in an Annex-B payload, if any.
-fn find_sps(payload: &[u8]) -> Option<Bytes> {
+/// Find the first base-layer SPS NAL in an Annex-B payload, if it carries any SPS.
+fn find_sps(payload: &[u8]) -> super::Result<Option<Bytes>> {
 	let mut buf = Bytes::copy_from_slice(payload);
 	let mut nals = NalIterator::new(&mut buf);
-	while let Some(Ok(nal)) = nals.next() {
-		if is_sps(&nal) {
-			return Some(nal);
-		}
-	}
-	nals.flush().ok().flatten().filter(|nal| is_sps(nal))
-}
-
-#[derive(Default)]
-struct VuiData {
-	sample_aspect_width: Option<u32>,
-	sample_aspect_height: Option<u32>,
-}
-
-impl VuiData {
-	fn new(vui: &scuffle_h265::VuiParameters) -> Self {
-		let (sample_aspect_width, sample_aspect_height) = match &vui.aspect_ratio_info {
-			// Extended SAR has explicit arbitrary values for width and height.
-			scuffle_h265::AspectRatioInfo::ExtendedSar { sar_width, sar_height } => {
-				(Some(*sar_width as u32), Some(*sar_height as u32))
-			}
-			// Predefined map to known values.
-			scuffle_h265::AspectRatioInfo::Predefined(idc) => aspect_ratio_from_idc(*idc)
-				.map(|(w, h)| (Some(w), Some(h)))
-				.unwrap_or((None, None)),
-		};
-
-		VuiData {
-			sample_aspect_width,
-			sample_aspect_height,
-		}
-	}
-
-	/// The aspect a `width` by `height` picture is shown at, or none when its samples are square.
-	fn display_aspect(&self, width: u32, height: u32) -> Option<(u32, u32)> {
-		let (Some(sample_width), Some(sample_height)) = (self.sample_aspect_width, self.sample_aspect_height) else {
-			return None;
-		};
-		if sample_width == 0 || sample_height == 0 || sample_width == sample_height {
-			return None;
-		}
-		let shown_width = u64::from(width) * u64::from(sample_width);
-		let shown_height = u64::from(height) * u64::from(sample_height);
-		let divisor = gcd(shown_width, shown_height);
-		Some((
-			u32::try_from(shown_width / divisor).ok()?,
-			u32::try_from(shown_height / divisor).ok()?,
-		))
-	}
-}
-
-fn gcd(mut a: u64, mut b: u64) -> u64 {
-	while b != 0 {
-		(a, b) = (b, a % b);
-	}
-	a
-}
-
-fn aspect_ratio_from_idc(idc: scuffle_h265::AspectRatioIdc) -> Option<(u32, u32)> {
-	match idc {
-		scuffle_h265::AspectRatioIdc::Unspecified => None,
-		scuffle_h265::AspectRatioIdc::Square => Some((1, 1)),
-		scuffle_h265::AspectRatioIdc::Aspect12_11 => Some((12, 11)),
-		scuffle_h265::AspectRatioIdc::Aspect10_11 => Some((10, 11)),
-		scuffle_h265::AspectRatioIdc::Aspect16_11 => Some((16, 11)),
-		scuffle_h265::AspectRatioIdc::Aspect40_33 => Some((40, 33)),
-		scuffle_h265::AspectRatioIdc::Aspect24_11 => Some((24, 11)),
-		scuffle_h265::AspectRatioIdc::Aspect20_11 => Some((20, 11)),
-		scuffle_h265::AspectRatioIdc::Aspect32_11 => Some((32, 11)),
-		scuffle_h265::AspectRatioIdc::Aspect80_33 => Some((80, 33)),
-		scuffle_h265::AspectRatioIdc::Aspect18_11 => Some((18, 11)),
-		scuffle_h265::AspectRatioIdc::Aspect15_11 => Some((15, 11)),
-		scuffle_h265::AspectRatioIdc::Aspect64_33 => Some((64, 33)),
-		scuffle_h265::AspectRatioIdc::Aspect160_99 => Some((160, 99)),
-		scuffle_h265::AspectRatioIdc::Aspect4_3 => Some((4, 3)),
-		scuffle_h265::AspectRatioIdc::Aspect3_2 => Some((3, 2)),
-		scuffle_h265::AspectRatioIdc::Aspect2_1 => Some((2, 1)),
-		scuffle_h265::AspectRatioIdc::ExtendedSar => None,
-		_ => None, // Reserved
-	}
+	let mut sps: Vec<Bytes> = nals
+		.by_ref()
+		.map_while(|nal| nal.ok())
+		.filter(|nal| is_sps(nal))
+		.collect();
+	sps.extend(nals.flush().ok().flatten().filter(|nal| is_sps(nal)));
+	Ok(super::base_sps(&sps)?.cloned())
 }
 
 #[cfg(test)]
@@ -388,6 +348,86 @@ mod tests {
 
 	use super::*;
 	use crate::codec::h265::{Split, fixtures};
+
+	/// Seeding an Annex-B importer with a new SPS starts a new coded sequence, dropping the last
+	/// one's HDR metadata before the new config publishes.
+	#[tokio::test(start_paused = true)]
+	async fn a_new_seed_sps_drops_stale_hdr_metadata() {
+		let annexb = |nals: &[&[u8]]| {
+			let mut buf = BytesMut::new();
+			for nal in nals {
+				buf.extend_from_slice(&[0, 0, 0, 1]);
+				buf.extend_from_slice(nal);
+			}
+			buf
+		};
+		let (track, catalog) = setup("video");
+		let mut import = Import::new(track, catalog.reserve(), Default::default()).unwrap();
+		let mut split = Split::new();
+		let pts = moq_net::Timestamp::from_micros(0).unwrap();
+		let idr: &[u8] = &[0x26, 0x01, 0x80, 0xaa]; // IdrWRadl (19)
+		let au = annexb(&[
+			fixtures::VPS,
+			fixtures::SPS_HDR10,
+			fixtures::PPS,
+			fixtures::SEI_CONTENT_LIGHT,
+			fixtures::SEI_MASTERING,
+			idr,
+		]);
+		let mut frames = split.decode(&au, pts).unwrap();
+		frames.extend(split.flush(pts).unwrap());
+		import.decode(frames).unwrap();
+		let color = |name: &str| catalog.snapshot().video.renditions[name].color.clone();
+		assert!(color("video").unwrap().mastering.is_some());
+
+		// An SPS that signals no colour: nothing is left once the stale metadata goes. It is also a
+		// new profile and level, so it publishes a new track.
+		import
+			.initialize(&annexb(&[fixtures::VPS, fixtures::SPS, fixtures::PPS]))
+			.unwrap();
+		assert_eq!(import.name(), "video/1");
+		assert_eq!(color("video/1"), None);
+	}
+
+	/// An HDR10 keyframe publishes its VUI colour and the static HDR metadata its SEI carries.
+	#[tokio::test(start_paused = true)]
+	async fn hev1_keyframe_publishes_hdr10_color() {
+		let idr: &[u8] = &[0x26, 0x01, 0x80, 0xaa]; // IdrWRadl (19)
+		let mut annexb = BytesMut::new();
+		for nal in [
+			fixtures::VPS,
+			fixtures::SPS_HDR10,
+			fixtures::PPS,
+			fixtures::SEI_CONTENT_LIGHT,
+			fixtures::SEI_MASTERING,
+			idr,
+		] {
+			annexb.extend_from_slice(&[0, 0, 0, 1]);
+			annexb.extend_from_slice(nal);
+		}
+
+		let mut split = Split::new();
+		let (track, catalog) = setup("video");
+		let mut import = Import::new(track, catalog.reserve(), Default::default()).unwrap();
+		let pts = moq_net::Timestamp::from_micros(0).unwrap();
+		let mut frames = split.decode(&annexb, pts).expect("split keyframe");
+		frames.extend(split.flush(pts).expect("flush keyframe"));
+		import.decode(frames).expect("decode keyframe");
+
+		let color = catalog.snapshot().video.renditions["video"]
+			.color
+			.clone()
+			.expect("colour");
+		assert_eq!(
+			(color.primaries, color.transfer, color.matrix, color.range),
+			(Some(9), Some(16), Some(9), Some(hang::catalog::ColorRange::Limited))
+		);
+		let hdr = crate::codec::color::test::hdr10();
+		assert_eq!(
+			(color.mastering, color.content_light),
+			(hdr.mastering, hdr.content_light)
+		);
+	}
 
 	fn setup(name: &str) -> (moq_net::track::Producer, crate::catalog::Producer) {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -409,6 +449,14 @@ mod tests {
 		let mut ceiling = vec![0, 0, 0, 1];
 		ceiling.extend_from_slice(fixtures::SPS);
 		assert_eq!(config(&ceiling).unwrap().framerate, None);
+	}
+
+	/// The SPS's reorder depth at its highest sub-layer becomes the catalog's declaration.
+	#[test]
+	fn config_declares_the_sps_reorder_depth() {
+		let mut pyramid = vec![0, 0, 0, 1];
+		pyramid.extend_from_slice(fixtures::SPS_PYRAMID);
+		assert_eq!(config(&pyramid).unwrap().reorder, Some(2));
 	}
 
 	/// Square samples carry no display aspect, so the picture is shown at its own size.
@@ -437,6 +485,23 @@ mod tests {
 		);
 	}
 
+	#[test]
+	fn hvcc_resolves_display_aspect() {
+		for (sps, expected) in [
+			(fixtures::SPS_NVENC, (None, None)),
+			(fixtures::SPS_ANAMORPHIC, (Some(16), Some(9))),
+		] {
+			let hvcc = super::super::build_hvcc(
+				&[Bytes::from_static(fixtures::VPS)],
+				&[Bytes::from_static(sps)],
+				&[Bytes::from_static(fixtures::PPS)],
+			)
+			.unwrap();
+			let config = config(&hvcc).unwrap();
+			assert_eq!((config.display_aspect_width, config.display_aspect_height), expected);
+		}
+	}
+
 	/// An hvcC initializer resolves a config with the hvcC stored as `description`.
 	/// The hvc1 analogue of the avcC test in [`crate::codec::h264`]'s importer.
 	#[tokio::test(start_paused = true)]
@@ -450,16 +515,65 @@ mod tests {
 		let buf = BytesMut::from(hvcc.as_ref());
 		import.initialize(&buf).expect("initialize hvcC");
 		assert_eq!(buf.len(), hvcc.len(), "initialize must not consume the buffer");
+		assert!(
+			catalog.snapshot().video.renditions.is_empty(),
+			"the first keyframe decides where the parameter sets live"
+		);
+		import.decode([idr_frame(&[])]).unwrap();
 
 		let snapshot = catalog.snapshot();
 		let cfg = snapshot.video.renditions.get("video").expect("rendition");
 		let hang::catalog::VideoCodec::H265(h265) = &cfg.codec else {
 			panic!("expected H.265 codec")
 		};
-		assert!(!h265.in_band, "hvc1 source should land as in_band=false");
+		assert!(!h265.in_band, "parameter sets only in the hvcC land as hvc1");
 		assert_eq!(cfg.coded_width, Some(1280));
 		assert_eq!(cfg.coded_height, Some(720));
 		assert_eq!(cfg.description.as_deref(), Some(hvcc.as_ref()));
+	}
+
+	/// A length-prefixed IDR access unit, behind `params` (VPS, SPS, PPS NAL units) if any.
+	fn idr_frame(params: &[&[u8]]) -> Frame {
+		let idr: &[u8] = &[0x26, 0x01, 0x80, 0xaa]; // IdrWRadl (19)
+		let mut au = Vec::new();
+		for nal in params.iter().chain([&idr]) {
+			au.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+			au.extend_from_slice(nal);
+		}
+		crate::codec::h265::hvc1_frame(au, 4, moq_net::Timestamp::from_micros(0).unwrap()).unwrap()
+	}
+
+	/// An hvcC stream whose keyframes carry any parameter set in band lands as hev1, a VPS alone
+	/// included, or a PPS the record omits; the record still frames it.
+	#[tokio::test(start_paused = true)]
+	async fn hvcc_with_in_band_parameter_sets_lands_as_hev1() {
+		let full = fixtures::hvcc();
+		let no_pps = super::super::build_hvcc(
+			&[Bytes::from_static(fixtures::VPS)],
+			&[Bytes::from_static(fixtures::SPS)],
+			&[],
+		)
+		.unwrap();
+		for (hvcc, in_band) in [
+			(full.clone(), &[fixtures::VPS, fixtures::SPS, fixtures::PPS][..]),
+			(full, &[fixtures::VPS][..]),
+			(no_pps, &[fixtures::PPS][..]),
+		] {
+			let (track, catalog) = setup("video");
+			let mut import = Import::new(track, catalog.reserve(), Default::default()).unwrap();
+			import.initialize(&hvcc).unwrap();
+			import.decode([idr_frame(in_band)]).unwrap();
+
+			let snapshot = catalog.snapshot();
+			let cfg = &snapshot.video.renditions["video"];
+			assert_eq!(
+				cfg.codec.to_string().get(..4),
+				Some("hev1"),
+				"{} in band",
+				in_band.len()
+			);
+			assert_eq!(cfg.description.as_deref(), Some(hvcc.as_ref()));
+		}
 	}
 
 	/// An hvc1 payload is never scanned for an inline SPS. A NAL of exactly 322 bytes
@@ -532,5 +646,85 @@ mod tests {
 		assert!(cfg.description.is_none(), "hev1 has no out-of-band description");
 		assert_eq!(cfg.coded_width, Some(1280));
 		assert_eq!(cfg.coded_height, Some(720));
+	}
+
+	/// A layered stream configures from its base layer's SPS wherever it lists the enhancement
+	/// layer's first: an hvcC, an hev1 init, or a keyframe. One whose only SPS is an enhancement
+	/// layer's is refused.
+	#[tokio::test(start_paused = true)]
+	async fn layered_stream_configures_from_the_base_layer() {
+		let annexb = |nals: &[&[u8]]| {
+			let mut buf = BytesMut::new();
+			for nal in nals {
+				buf.extend_from_slice(&[0, 0, 0, 1]);
+				buf.extend_from_slice(nal);
+			}
+			buf
+		};
+		let idr: &[u8] = &[0x26, 0x01, 0x80, 0xaa]; // IdrWRadl (19)
+		let size = |catalog: &crate::catalog::Producer| {
+			let snapshot = catalog.snapshot();
+			let config = &snapshot.video.renditions["video"];
+			(config.coded_width, config.coded_height)
+		};
+		let pts = moq_net::Timestamp::from_micros(0).unwrap();
+		let layered: &[&[u8]] = &[
+			fixtures::VPS,
+			fixtures::MV_SPS_LAYER1,
+			fixtures::MV_SPS,
+			fixtures::PPS,
+			fixtures::MV_PPS_LAYER1,
+		];
+
+		let hvcc = super::super::build_hvcc(
+			&[Bytes::from_static(fixtures::VPS)],
+			&[
+				Bytes::from_static(fixtures::MV_SPS_LAYER1),
+				Bytes::from_static(fixtures::MV_SPS),
+			],
+			&[Bytes::from_static(fixtures::PPS)],
+		)
+		.unwrap();
+		let (track, catalog) = setup("video");
+		let mut import = Import::new(track, catalog.reserve(), Default::default()).unwrap();
+		import.initialize(&hvcc).unwrap();
+		import.decode([idr_frame(&[])]).unwrap();
+		assert_eq!(size(&catalog), (Some(128), Some(64)));
+
+		let (track, catalog) = setup("video");
+		let mut import = Import::new(track, catalog.reserve(), Default::default()).unwrap();
+		import.initialize(&annexb(layered)).unwrap();
+		assert_eq!(size(&catalog), (Some(128), Some(64)));
+		assert_eq!(
+			config(&annexb(layered)).unwrap().coded_width,
+			Some(128),
+			"config() reads the base layer too"
+		);
+
+		let (track, catalog) = setup("video");
+		let mut import = Import::new(track, catalog.reserve(), Default::default()).unwrap();
+		let mut split = Split::new();
+		let mut frames = split.decode(&annexb(&[layered, &[idr]].concat()), pts).unwrap();
+		frames.extend(split.flush(pts).unwrap());
+		import.decode(frames).unwrap();
+		assert_eq!(size(&catalog), (Some(128), Some(64)));
+
+		// A later keyframe redefining only the enhancement layer keeps the base layer's config.
+		let update = annexb(&[fixtures::MV_SPS_LAYER1, fixtures::MV_PPS_LAYER1, idr]);
+		let mut frames = split.decode(&update, pts).unwrap();
+		frames.extend(split.flush(pts).unwrap());
+		import.decode(frames).unwrap();
+		assert_eq!(size(&catalog), (Some(128), Some(64)));
+
+		let enhancement = annexb(&[fixtures::VPS, fixtures::MV_SPS_LAYER1, fixtures::MV_PPS_LAYER1, idr]);
+		let (track, catalog) = setup("video");
+		let mut import = Import::new(track, catalog.reserve(), Default::default()).unwrap();
+		let err = import.initialize(&enhancement).unwrap_err();
+		assert!(matches!(err, crate::Error::H265(Error::NoBaseLayerSps)), "{err:?}");
+		let mut split = Split::new();
+		let mut frames = split.decode(&enhancement, pts).unwrap();
+		frames.extend(split.flush(pts).unwrap());
+		let err = import.decode(frames).unwrap_err();
+		assert!(matches!(err, crate::Error::H265(Error::NoBaseLayerSps)), "{err:?}");
 	}
 }

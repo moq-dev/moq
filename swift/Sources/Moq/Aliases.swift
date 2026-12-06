@@ -1,104 +1,104 @@
 import MoqFFI
 
-// Plain data types (records + enums) and small objects (e.g. `AudioCodec`)
+// Plain data types (records + enums) and small objects (e.g. `Audio.Codec`)
 // are re-exported under de-prefixed names.
 // These carry no behavior, so a typealias keeps them in lockstep with the
 // `moq-ffi` crate automatically. The stateful handle types are fully wrapped
 // instead (see Client.swift, Broadcast.swift, etc.), so MoqFFI's `Moq`-prefixed
 // classes never appear in the public API.
 
+/// An exact media timestamp: `value` units at `scale` units per second, or on a scale-less track
+/// `Timestamp.unscaled(key)`, whose `value` is the group key (a datagram's key) and `scale` nil.
+public typealias Timestamp = MoqFFI.MoqTimestamp
 /// A payload plus the presentation timestamp it should play at. The unit of
 /// every raw write and raw read.
 public typealias Frame = MoqFFI.MoqFrame
-/// A media frame whose keyframe flag marks a group start or video keyframe; audio flags only group starts.
-public typealias MediaFrame = MoqFFI.MoqMediaFrame
-/// The JSON manifest describing a broadcast's tracks: video and audio
-/// renditions, display geometry, and untyped application sections.
-public typealias Catalog = MoqFFI.MoqCatalog
-/// A video rendition in the catalog: codec, dimensions, bitrate, temporary
-/// avoidance recommendation, framerate, and container.
-public typealias Video = MoqFFI.MoqVideo
-/// Caller-provided catalog fields for a video track.
-public typealias VideoHint = MoqFFI.MoqVideoHint
-/// A single audio codec an importer can parse.
-public typealias AudioFormat = MoqFFI.MoqAudioFormat
-/// A single video codec an importer can parse.
-public typealias VideoFormat = MoqFFI.MoqVideoFormat
-/// A container that publishes its own tracks.
-public typealias ContainerFormat = MoqFFI.MoqContainerFormat
-/// Catalog properties shared by every video rendition. A `nil` field clears
-/// that property from the next catalog snapshot.
-public typealias VideoProperties = MoqFFI.MoqVideoProperties
-/// An audio rendition in the catalog: codec, sample rate, channel count,
-/// bitrate, and container.
-public typealias Audio = MoqFFI.MoqAudio
-/// One raw-audio frame: PCM samples in the configured layout plus a
-/// presentation timestamp.
-public typealias AudioFrame = MoqFFI.MoqAudioFrame
-/// A width and height in pixels.
-public typealias Dimensions = MoqFFI.MoqDimensions
-/// The PCM layout (format, sample rate, channels) written to an `AudioProducer`.
-public typealias AudioEncoderInput = MoqFFI.MoqAudioEncoderInput
-/// The encoder-side config for a published audio track: codec, rate, channels,
-/// bitrate, and frame duration.
-public typealias AudioEncoderOutput = MoqFFI.MoqAudioEncoderOutput
-/// What a `VideoConsumer` decodes to: an optional pixel format and resize,
-/// plus a max age.
-public typealias VideoDecoderOutput = MoqVideoDecoderOutput
-/// One decoded video frame: packed pixels, the layout they are in, their
-/// dimensions, and a timestamp.
-public typealias VideoDecodedFrame = MoqVideoDecodedFrame
-/// The PCM layout an `AudioConsumer` decodes to, plus its max age.
-public typealias AudioDecoderOutput = MoqFFI.MoqAudioDecoderOutput
-/// A raw PCM sample format, mirroring WebCodecs `AudioData.format`.
-public typealias AudioSampleFormat = MoqFFI.MoqAudioSampleFormat
-/// Selects the audio encoder codec. Build one with `AudioCodec.opus()` or `AudioCodec.aac()`.
-public typealias AudioCodec = MoqFFI.MoqAudioCodec
-/// One raw video frame: pixels in the configured layout plus a presentation
-/// timestamp.
-public typealias VideoFrame = MoqFFI.MoqVideoFrame
-/// The pixel layout, resolution, and framerate written to a `VideoProducer`.
-public typealias VideoEncoderInput = MoqFFI.MoqVideoEncoderInput
-/// The encoder-side config for a published video track: name, codec, bitrate,
-/// keyframe interval, and backend preference.
-public typealias VideoEncoderOutput = MoqFFI.MoqVideoEncoderOutput
-/// A CPU pixel layout (I420 or RGBA): fed to a `VideoProducer`, or delivered
-/// by `decodeVideo`.
-public typealias VideoPixelFormat = MoqFFI.MoqVideoPixelFormat
-/// A video codec identifier (H.264 or H.265).
-public typealias VideoCodec = MoqFFI.MoqVideoCodec
-/// Which encoder implementation to use: automatic, hardware, software, or one
-/// named backend.
-public typealias VideoEncoderKind = MoqFFI.MoqVideoEncoderKind
-/// How a track's frames are packaged (Legacy, CMAF, or LOC), as advertised in
-/// the catalog.
-public typealias Container = MoqFFI.MoqContainer
-/// A best-effort raw-track datagram as received: sequence, timestamp, and payload.
+/// A frame's header without its payload, as a metadata subscription reads it: the declared
+/// payload `size` in bytes (0 for an empty frame) and its timestamp.
+public typealias FrameHeader = MoqFFI.MoqFrameHeader
+/// A datagram payload keyed by its timestamp.
 public typealias Datagram = MoqFFI.MoqDatagram
-/// A path-prefix route: the prefix it covers, relay hop ids (oldest first),
-/// and the advertised costs: warm `cost`, lower wins, plus undiscounted `cold`
-/// (`nil` means the same as `cost`).
-public typealias Route = MoqFFI.MoqRoute
-/// Per-subscription delivery preferences: priority, group ordering, latency
-/// budget, and group range.
+/// Names one continuous stream at a path: `Identity.parse(text:)` names one, only a session mints
+/// one, and `==` also compares `isMinted()`, so pin a reported stream with the identity, not its text.
+public typealias Identity = MoqFFI.MoqIdentity
+
+/// A continuous stream and its publisher epoch.
+public typealias StableIdentity = MoqFFI.MoqStableIdentity
+/// The read-only facts on a received route: the `Identity` of the stream it serves, its static
+/// production and link cost, lower wins, and whether a usable path reaches it.
+public typealias RouteInfo = MoqFFI.MoqRouteInfo
+/// A route over a prefix: the origin-relative `prefix` and the `route` serving it.
+/// Resolve a path with `OriginConsumer.request`.
+public typealias Announce = MoqFFI.MoqAnnounce
+/// What an `AnnounceConsumer` yields, each carrying an `Announce`: `.present` once a route
+/// covers the path, and `.absent` once none does, whether its origin withdrew it or this side
+/// let go of it. Another publisher identity taking a path over keeps it present: hold a
+/// `Following` to see the broadcast change. `.unknown` is an event this version cannot name yet.
+public typealias AnnounceEvent = MoqFFI.MoqAnnounceEvent
+/// Per-subscription delivery preferences: delay, and the ranges of the track to deliver, each
+/// with its own priority and group ordering.
 public typealias Subscription = MoqFFI.MoqSubscription
-/// Options for fetching one complete group by sequence.
+/// How far behind the live edge a subscriber or decoder plays: `min` is the target latency, and once
+/// stated, zero included, a range with no start is a live join that far behind the live edge; `nil`
+/// leaves it unstated, so such a range reaches back as far as `max` allows (a decoder starts it as
+/// zero). `max`, `nil` for no subscriber limit, is how far a non-latest group may fall behind before
+/// it is skipped, and how far newer media may run past a missing group before a decoder gives it up.
+/// A `min` past `max` starts a live join no further back than the group covering the point `max`
+/// behind the live edge.
+public typealias Delay = MoqFFI.MoqDelay
+/// Options for fetching one complete group by start.
 public typealias FetchGroupOptions = MoqFFI.MoqFetchGroupOptions
-/// Publisher-side track properties: priority, group ordering, max age,
-/// and timescale.
+/// Publisher-side track properties: priority, max age, refresh, timescale,
+/// and compression.
 public typealias TrackInfo = MoqFFI.MoqTrackInfo
+/// When a subscriber asks a track's publisher for a new group, which `TrackDemand.refresh()`
+/// reports: a join once the newest group outweighs `ratio` times its first frame (any join
+/// when `nil`), waiting out `interval` (`nil` for no wait), which caps how often the publisher
+/// makes groups however many subscribers ask. A bare `TrackRefresh()` asks for nothing.
+public typealias TrackRefresh = MoqFFI.MoqTrackRefresh
+/// How a track's frames are compressed on the wire: `Compression.deflate()`, or `nil` in `TrackInfo`
+/// for none. Compare a received one with `==` or by `name()`.
+public typealias Compression = MoqFFI.MoqCompression
 
 /// A snapshot of connection statistics (RTT, bandwidth estimates, byte/packet
 /// counters). Fields are `nil` when the transport backend doesn't report them.
 public typealias ConnectionStats = MoqFFI.MoqConnectionStats
 
-/// Retry pacing for the automatic reconnect; see `Client.setBackoff`.
+/// Retry pacing for the automatic reconnect; see `Client(backoff:)`. A `nil`
+/// field keeps its default, zero means zero (retry at once, or give up at the
+/// first failure), and `maxUnlimited` lifts the ceiling. It paces only redials
+/// of an established session: the first connect throws its error rather than
+/// retrying.
 public typealias Backoff = MoqFFI.MoqBackoff
 
-/// A connection lifecycle transition reported by `Session.status()`.
-public typealias ConnectionStatus = MoqFFI.MoqConnectionStatus
+/// Certificate trust and the mTLS identity for a `Client`.
+public typealias ClientTls = MoqFFI.MoqClientTls
 
-/// The network transport carrying an incoming session.
+/// The served TLS identity for a `Server`: PEM files or generated hostnames.
+public typealias ServerTls = MoqFFI.MoqServerTls
+
+/// QUIC transport tuning, such as the peer's inbound stream cap.
+public typealias QuicConfig = MoqFFI.MoqQuicConfig
+
+/// The idle timeout each transport uses while `QuicConfig.idleTimeout` is nil.
+public typealias IdleTimeouts = MoqFFI.MoqIdleTimeouts
+
+/// The congestion control algorithm for a QUIC connection. Build one with `CongestionControl.bbr()`,
+/// `.cubic()`, or `.unlimited()`; a new algorithm joins as a new constructor named after it.
+public typealias CongestionControl = MoqFFI.MoqCongestionControl
+
+/// The WebSocket fallback raced against QUIC: whether it runs and QUIC's head start.
+public typealias WebSocketConfig = MoqFFI.MoqWebSocketConfig
+
+/// Where a connection is in its lifecycle, carrying that phase's failure or version, or
+/// `.unknown` for a phase this version cannot name yet.
+public typealias ConnectionPhase = MoqFFI.MoqConnectionPhase
+
+/// One coherent connection lifecycle snapshot.
+public typealias ConnectionState = MoqFFI.MoqConnectionState
+
+/// The network transport carrying an incoming session, or `.unknown` for one this version cannot
+/// name yet.
 public typealias Transport = MoqFFI.MoqTransport
 
 /// The error thrown by every throwing call in this package. Already conforms to
@@ -113,3 +113,35 @@ public typealias ProtocolKind = MoqFFI.MoqProtocolKind
 
 /// A protocol failure: scope, verbatim wire code, kind, and a diagnostic message.
 public typealias ProtocolError = MoqFFI.MoqProtocolError
+
+/// What to do after a request failed: ask the same source again, find another route, or give up.
+public typealias Retry = MoqFFI.MoqRetry
+
+/// A location within a track: a group start and a frame index in it.
+public typealias Position = MoqFFI.MoqPosition
+
+// Nested rather than top-level: a module-level `Range` would shadow `Swift.Range`
+// in every file that imports Moq.
+extension Subscription {
+    /// A span of a track to deliver: from the group containing `start` through the group
+    /// containing `end`, each a `Timestamp.unscaled` time in the track's timescale (a scaled one
+    /// is refused). Every end includes its whole group. A `nil` `start` is no start, which the
+    /// subscription's `delay` places: a stated `min` is a live join that far behind the live edge
+    /// (zero is the latest group), and an unstated one reaches back as far as `max` allows. A
+    /// `nil` `end` keeps following the live edge. `priority` is how urgently its groups go out,
+    /// higher first, and `order` which of them comes first, `nil` for newest first. Before
+    /// moq-lite-07 the publisher sends every range at the highest priority any asks, newest first.
+    public typealias Range = MoqFFI.MoqRange
+    /// Which of a range's groups comes first, as the publisher sends them and `recvGroup` returns
+    /// those held: `.ascending` or `.descending`. Before moq-lite-07 the publisher sends newest
+    /// first whatever this asks.
+    public typealias Order = MoqFFI.MoqOrder
+
+    /// moq-net's defaults, whose `delay` (no `min`, a zero `max`) starts at the newest group and
+    /// skips a superseded one at once. A `nil` subscription means the same; copy this one to
+    /// change a field. A `Subscription(...)` must name `delay`.
+    public static var `default`: Subscription { moqSubscriptionDefaults() }
+}
+
+/// Publisher priority and optional timestamp scale fixed for a datagram track.
+public typealias DatagramInfo = MoqFFI.MoqDatagramInfo

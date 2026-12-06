@@ -1,62 +1,57 @@
 # Shared FFI releases
 
-`release-shared-ffi.yml` owns the existing `moq-ffi-v*` tag trigger for Go,
-Kotlin and Swift. Nightly calls the same coordinator without publisher secrets.
-It builds nine distinct default-feature targets, replacing fourteen native
-builds across those packages. Dart retains its eleven minimal-feature targets;
-Python retains its wheel builds and Python-specific environment.
+`release-shared-ffi.yml` (Release FFI) owns the `moq-ffi-v*` tag trigger for
+Go, Kotlin, Swift and Dart. Nightly calls the same coordinator without publisher
+secrets. It builds each default-feature target once and uploads
+`default-lib-<target>`; binding jobs read the built Linux library with
+`just rs package-ffi --bindings-only --library PATH` instead of compiling
+moq-ffi again. Package workflows select only their own targets and keep their
+own binding names, outputs, publisher steps and credentials. Kotlin's tag run
+publishes the bindings and the wrapper to maven.moq.dev (`kt/README.md`). Only manual
+dispatches build their own libraries. Dart ships every shared library,
+failing if any of its nine is missing.
+Python keeps its own wheel builds. Sharing produces the same native code as per-language
+builds ([#5549](https://github.com/moq-dev/moq/pull/5549)).
 
-C++ retains its host CMake builds and independent `cpp-v*` release tags. All
-four sampled C++ static libraries have different hashes from the candidates
-shared here. In particular, ARM Linux builds natively on Ubuntu 24.04 rather
-than on the shared cross-compilation host. Sharing those packages needs
-separate artifact/ABI proof and a settled prebuilt-library CMake interface.
+## Failure isolation
 
-The shared build uploads `default-lib-<target>`. Binding jobs read the built
-Linux library with `just rs package-ffi --bindings-only --library PATH`, so
-binding generation does not compile moq-ffi again. Package workflows select
-only their own targets, retain language binding names and package outputs,
-and keep their existing publisher steps and credentials. Manual calls remain
-standalone. Go's PR dry-run also remains standalone.
+- A target failure must not suppress a package that does not consume it. The
+  build and binding matrices do not fail fast; packaging refuses missing
+  artifacts.
+- Wrapper workflows (`release-go.yml`, `release-swift-lib.yml`) accept only the
+  trusted owner/push/tag inputs. Their preflight asks the
+  [jobs API](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run)
+  whether the coordinator's own language publisher succeeded, so another
+  language's failure does not block them.
+- A publisher counts only if it ran in the triggering attempt. A partial rerun
+  copies earlier successes with their original start time, so rerunning one
+  language on an old tag cannot re-cut another's wrapper from old sources
+  ([#5573](https://github.com/moq-dev/moq/pull/5573)).
+- Missing publisher names or an API error fail loudly. No publication is polled.
 
-A target failure must not suppress a package that does not consume that target.
-The build matrix and binding matrix do not fail fast; packaging still runs
-after a failed shared job and refuses missing artifacts. The wrapper workflows
-accept only the existing trusted owner/push/tag inputs. Their read-only
-preflight checks the completed coordinator's own language publisher and jobs,
-so a failed Android build does not prevent a successful Go wrapper release.
-The [jobs API](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run)
-query includes all attempts and uses each job's latest execution. A publisher
-counts only if it ran in the triggering attempt: a partial rerun copies earlier
-successes with their original start time, and their wrappers already ran when
-that attempt completed. Rerunning only Kotlin on an old tag therefore cannot
-re-cut the Go wrapper from old sources after a newer tag published, while a
-rerun publisher still releases its wrapper. Missing publisher names or an API
-error fail loudly. No publication is polled.
-The legacy per-language workflow names remain accepted for in-flight runs.
+`sh/size/release.py` reads the shared staticlibs under the existing Go size
+history keys and excludes the Android/iOS ones already counted inside their
+language packages. It also tracks every target's shared library deflated,
+from `default-lib-*`. `just gh test` covers
+these rules with local fixtures.
 
-## Evidence and validation
+## C++
 
-[The sampled Nightly](https://github.com/moq-dev/moq/actions/runs/38564590314)
-contains fourteen default-feature native builds. Downloaded library payloads
-from all nine uploads for duplicated targets confirm:
+C++ builds from source by default and keeps independent `cpp-v*` tags.
+`MOQ_FFI_DIR` (CMake) or `--ffi-dir DIR` (`just cpp package`) selects an
+extracted default-feature native input whose manifest names its version,
+commit, target, features and profile; CMake then generates bindings without
+Cargo. `cpp/moq/FFI_VERSION` pins a `moq-ffi-v*` release and `FFI_SHA256.json`
+pins each archive's hash. The pin stays unset until a release publishes all four
+validated assets, and is set only after those downloads pass the same four-host
+consumer check; publication checks same-run inputs, not the downloads. A malformed pin, missing asset, wrong hash, wrong
+feature/profile or incompatible target fails; a failed fetch never falls back to
+source.
 
-| Target | Consumers | Comparison |
-| --- | --- | --- |
-| x86\_64-unknown-linux-gnu | Go, Kotlin | static and shared libraries have identical SHA-256 hashes |
-| aarch64-unknown-linux-gnu | Go, Kotlin | static and shared libraries have identical SHA-256 hashes |
-| aarch64-apple-darwin | Go, Kotlin, Swift | static and shared libraries have identical SHA-256 hashes |
-| x86\_64-pc-windows-msvc | Go, Kotlin | import library identical; DLL and static library differ only in timestamps and DLL debug GUID |
-
-The Windows DLL has 23 differing bytes, all in PE/COFF timestamps, debug-directory
-timestamps and the CodeView GUID. The static archive has 85 differing bytes,
-all in COFF timestamps. Zeroing those metadata fields makes both payloads
-byte-identical; no executable code or binding metadata differs. The source
-build command is the same target/default-feature Cargo invocation for every
-consumer. Sharing preserves the same native code and library files.
-
-`just gh test` runs local fixtures for artifact subsets,
-build-free binding generation, independent language outcomes, failed API
-queries and workflow guards. `just gh check` validates workflow syntax and
-alert coverage. The first Nightly after landing measures actual elapsed time;
-the sampled five duplicate native builds cost about seventy runner-minutes.
+The coordinator runs `just cpp check --ffi-dir DIR` on Linux x86, Linux ARM,
+macOS ARM and Windows MSVC. Only after all four installed consumers pass may a
+tag publish `moq-ffi-default-<version>-<target>.tar.gz` with a `.sha256` each;
+the publisher never clobbers or changes an existing asset. Nightly packages C++
+from these same-run `cpp-native-<target>` artifacts; tag releases refuse
+same-run inputs, using the pin when set and building from source otherwise. Archive comparisons and the four-host consumer
+proof are in [#5740](https://github.com/moq-dev/moq/pull/5740).

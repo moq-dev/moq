@@ -26,7 +26,7 @@ on:
       - "flake.lock"
       - ".release-plz.toml"
       - ".github/workflows/release-rs.yml"
-  # Releasing by hand, e.g. after a skipped push or a cold cache. Dispatch it
+  # Releasing by hand, e.g. after a skipped push. Dispatch it
   # on `release`; the job refuses any other ref.
   workflow_dispatch:
 
@@ -37,7 +37,7 @@ jobs:
     runs-on: ubuntu-latest
     if: ${{ github.repository_owner == 'moq-dev' && github.ref == 'refs/heads/release' }}
     # Write credentials live in the `publish` Environment, which only protected
-    # refs can deploy to. The R2 cache pair stays the repository's read key.
+    # refs can deploy to. The B2 cache pair stays the repository's read key.
     environment: publish
 
     env:
@@ -45,51 +45,34 @@ jobs:
       # against the registry, so cargo-semver-checks would otherwise build
       # rustdoc for every crate, baseline and current, into a throwaway target
       # directory. Pin one absolute path instead so the ~30 crates share their
-      # dependency builds and the cache below can carry them between runs. It
-      # has to be this path: the cache action transports `./target` relative to
-      # the working directory and does not read CARGO_TARGET_DIR.
+      # dependency builds.
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
 
     steps:
-      - name: Free disk space
-        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # main
-        with:
-          tool-cache: false
-
       # Generating a GitHub token, so that PRs and tags created by
       # the release-plz-action can trigger actions workflows.
       - name: Generate GitHub token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
         id: generate-token
         with:
           client-id: ${{ secrets.APP_CLIENT_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          # Only what release-plz needs: push the release branch and tags, and open the PR.
+          permission-contents: write
+          permission-pull-requests: write
 
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          token: ${{ steps.generate-token.outputs.token }}
+          # release-plz pushes the release branch and tags with this credential.
+          token: ${{ steps.generate-token.outputs.token }} # zizmor: ignore[artipacked]
 
       # Install Nix for system dependencies (e.g. ffmpeg).
-      - uses: DeterminateSystems/nix-installer-action@1d87d45818068401a10cf16bdc5f00b24994a83f # main
-        with:
-          determinate: false
-          # Trust the flake's cachix substituter. `nixConfig` in flake.nix is
-          # untrusted by default, so nix logs "ignoring untrusted flake
-          # configuration setting 'extra-substituters'" and rebuilds from
-          # source anything missing from the public nixpkgs cache. Entering
-          # the dev shell costs ~12 minutes of uniffi-bindgen-go without it.
-          extra-conf: |
-            extra-substituters = https://kixelated.cachix.org
-            extra-trusted-public-keys = kixelated.cachix.org-1:CmFcV0lyM6KuVM2m9mih0q4SrAa0XyCsiM7GHrz3KKk=
+      - uses: ./.github/actions/nix
 
-      # Its own scope rather than the shared store cache.yml warms: this holds
-      # cargo-semver-checks rustdoc, not check and test artifacts, and mixing
-      # the two would have each restoring a target tree built for the other.
-      # This workflow only runs on `release`, so it is the sole writer of its scope.
-      # The cache action saves push runs only on the default branch, so pushes
-      # here restore without saving; a dispatch on `release` refreshes it.
+      # Read only: `release` is not a writer. Crates publish as
+      # source, so nothing this reads ends up in a release.
       #
       # The action's shim is what gets mbx in here at all. release-plz spawns
       # Cargo and cargo-semver-checks itself, so no environment variable reaches
@@ -97,11 +80,41 @@ jobs:
       - name: Rust cache
         uses: ./.github/actions/rust-cache
         with:
-          scope: release-rs
-          save-on-dispatch: true
+          access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
 
       - name: Release
         run: nix develop --command just rs release
         env:
           GITHUB_TOKEN: ${{ steps.generate-token.outputs.token }}
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
+      # release-plz bumps Cargo.lock and the manifests without regenerating
+      # nix/Cargo.nix, which the `release` merge queue's `just gate` then fails
+      # as stale, so commit it on top. The app token's push, unlike
+      # GITHUB_TOKEN's, triggers queue-pr.yml, whose skipped `Merge queue / CI`
+      # the queue needs on the PR's new head. Authoring
+      # as moq-bot, as release-plz does, keeps its next run force-pushing this
+      # PR instead of closing it to preserve a contributor's commit.
+      - name: Regenerate the release PR's nix/Cargo.nix
+        env:
+          GH_TOKEN: ${{ steps.generate-token.outputs.token }}
+          GIT_AUTHOR_NAME: moq-bot[bot]
+          GIT_AUTHOR_EMAIL: 186640430+moq-bot[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: moq-bot[bot]
+          GIT_COMMITTER_EMAIL: 186640430+moq-bot[bot]@users.noreply.github.com
+        run: |
+          branch=$(gh pr list --base release --state open --json headRefName --jq '.[].headRefName | select(startswith("release-plz-"))')
+          if [ -z "$branch" ]; then
+            echo "No open release PR."
+            exit 0
+          fi
+          git fetch --no-tags origin "refs/heads/$branch"
+          git checkout --detach FETCH_HEAD
+          nix develop --command just rs cargo-nix
+          if git diff --quiet -- nix; then
+            echo "nix/Cargo.nix is current."
+            exit 0
+          fi
+          git commit --message "chore: regenerate nix/Cargo.nix" -- nix
+          git push origin "HEAD:refs/heads/$branch"

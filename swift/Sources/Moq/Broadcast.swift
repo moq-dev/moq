@@ -9,128 +9,66 @@ public final class BroadcastConsumer: Sendable {
         self.ffi = ffi
     }
 
-    /// Subscribe to the broadcast's catalog (the description of its tracks).
-    public func subscribeCatalog() async throws -> CatalogConsumer {
-        CatalogConsumer(try await ffi.subscribeCatalog())
+    /// Wait until the broadcast ends: its publisher closed it, or every producer left.
+    public func closed() async throws {
+        try await ffi.closed()
     }
 
     /// Subscribe to a track by name, delivering raw frame payloads with no codec
     /// or container parsing. `subscription` tunes delivery priority, group range, and
     /// staleness; omit for defaults.
     public func subscribeTrack(name: String, subscription: Subscription? = nil) async throws -> TrackConsumer {
-        TrackConsumer(try await ffi.subscribeTrack(name: name, subscription: subscription))
+        try checkSubscription(subscription)
+        return TrackConsumer(try await ffi.subscribeTrack(name: name, subscription: subscription))
     }
 
-    /// Fetch one complete group by track name and group sequence without holding
+    /// Subscribe to a track's metadata by name: its groups and each frame's header, without
+    /// the payload. A subscription of its own beside any `subscribeTrack` of the same track; to
+    /// read the payload after all, subscribe to the track from the group reached.
+    /// `subscription` works as in `subscribeTrack`.
+    public func subscribeMeta(name: String, subscription: Subscription? = nil) async throws -> MetaConsumer {
+        try checkSubscription(subscription)
+        return MetaConsumer(try await ffi.subscribeMeta(name: name, subscription: subscription))
+    }
+
+    /// Fetch one complete group by track name and group start without holding
     /// a live subscription. The group may still be receiving frames.
     public func fetchGroup(
         name: String,
-        sequence: UInt64,
+        start: UInt64,
         options: FetchGroupOptions? = nil
     ) async throws -> GroupConsumer {
-        GroupConsumer(try await ffi.fetchGroup(name: name, sequence: sequence, options: options))
+        GroupConsumer(try await ffi.fetchGroup(name: name, start: start, options: options))
     }
 
-    /// Fetch one complete group and decode its track container into media frames.
-    public func fetchMediaGroup(
-        name: String,
-        sequence: UInt64,
-        container: Container,
-        options: FetchGroupOptions? = nil
-    ) async throws -> MediaGroupConsumer {
-        MediaGroupConsumer(
-            try await ffi.fetchMediaGroup(
-                name: name,
-                sequence: sequence,
-                container: container,
-                options: options
-            )
-        )
-    }
-
-    /// Subscribe to a media track, delivering frames in decode order. `container`
-    /// comes from the catalog. `subscription` tunes delivery priority, group ordering
-    /// priority, group range, and the max age; omit for defaults. Raise
-    /// `Subscription.maxAgeUs` to buffer instead of skipping a stalled group.
-    public func subscribeMedia(
-        name: String,
-        container: Container,
-        subscription: Subscription? = nil
-    ) async throws -> MediaConsumer {
-        MediaConsumer(
-            try await ffi.subscribeMedia(
-                name: name, container: container, subscription: subscription))
-    }
-
-    /// Resolve a catalog rendition's `broadcast` reference to the broadcast serving its track.
+    /// Resolve a catalog rendition to the broadcast serving its track.
     ///
-    /// `reference` is `Video.broadcast` / `Audio.broadcast`: `nil` or empty names this
-    /// broadcast, anything else names a sibling relative to it (e.g. `./source`). Call it on a
-    /// rendition that carries one before `subscribeMedia`, `subscribeTrack`, `fetchGroup`, or
-    /// `fetchMediaGroup`, which take a track name rather than a rendition; `decodeAudio` and
-    /// `decodeVideo` resolve it themselves.
+    /// The rendition's `broadcast` reference, `nil` or empty, names this broadcast; anything else
+    /// names a sibling relative to it (e.g. `./source`). Call it on a rendition that carries a
+    /// reference before `subscribeTrack` or `fetchGroup`, which take a
+    /// track name rather than a rendition: the rendition's `track`, or its ID when `nil`. The
+    /// rendition-based `Media.TrackConsumer.subscribe`, `Media.GroupConsumer.fetch`,
+    /// `Audio.Consumer.subscribe`, and `Video.Consumer.subscribe` resolve it themselves.
     ///
     /// Throws if this broadcast came from a local producer rather than an origin, since a
     /// standalone broadcast has no sibling to name.
-    public func resolve(_ reference: String?) async throws -> BroadcastConsumer {
-        BroadcastConsumer(try await ffi.resolve(reference: reference))
+    public func resolve(_ rendition: Media.Rendition) async throws -> BroadcastConsumer {
+        try checkRendition(rendition)
+        return BroadcastConsumer(try await ffi.resolve(rendition: rendition))
     }
 
-    /// Subscribe to a raw-audio track, decoding to PCM in the layout `output`
-    /// declares. `catalogAudio` is the matching rendition from the catalog.
-    public func decodeAudio(name: String, catalogAudio: Audio, output: AudioDecoderOutput) async throws -> AudioConsumer {
-        AudioConsumer(try await ffi.decodeAudio(name: name, catalogAudio: catalogAudio, output: output))
-    }
-
-    /// Subscribe to a video track and decode it inside the bindings.
-    /// `catalogVideo` is the matching rendition from the catalog.
-    ///
-    /// `output.format` picks the packed CPU layout every frame arrives in and
-    /// defaults to I420; each frame repeats the layout it was decoded to.
-    /// `output.resize` is best effort, so read each frame's own dimensions.
-    public func decodeVideo(
-        name: String,
-        catalogVideo: Video,
-        output: VideoDecoderOutput = VideoDecoderOutput()
-    ) async throws -> VideoConsumer {
-        VideoConsumer(try await ffi.decodeVideo(name: name, catalogVideo: catalogVideo, output: output))
-    }
-
-    /// Subscribe to a JSON snapshot track (lossy latest-value), decoding each value as `Value`.
-    ///
-    /// Yields only the newest value, collapsing the backlog for a reader that has fallen behind.
-    /// `compression` must match the flag the producer used.
-    public func subscribeJsonSnapshot<Value: Decodable & Sendable>(
-        name: String,
-        as _: Value.Type,
-        compression: Bool = false
-    ) async throws -> JsonSnapshotConsumer<Value> {
-        // deltaRatio is producer-only, so leave it at its default here.
-        JsonSnapshotConsumer(try await ffi.subscribeJsonSnapshot(name: name, config: MoqJsonSnapshotConfig(compression: compression)))
-    }
-
-    /// Subscribe to a JSON stream track (lossless append-log), decoding each record as `Value`.
-    ///
-    /// Yields every record in order. `compression` must match the flag the producer used.
-    public func subscribeJsonStream<Value: Decodable & Sendable>(
-        name: String,
-        as _: Value.Type,
-        compression: Bool = false
-    ) async throws -> JsonStreamConsumer<Value> {
-        JsonStreamConsumer(try await ffi.subscribeJsonStream(name: name, config: MoqJsonStreamConfig(compression: compression)))
-    }
 }
 
-/// Write side of a broadcast: open tracks and publish frames.
+/// Write side of a broadcast: open tracks and publish frames. Its `Route`,
+/// if any, announces it.
 ///
-/// Constructing one directly creates a standalone broadcast for serving dynamic
-/// requests (`BroadcastRequest.accept`) or local pub/sub. To publish at a path,
-/// use `OriginProducer.createBroadcast(path:)` instead.
+/// Constructing one directly creates a standalone broadcast for local pub/sub.
+/// To publish at a path, use `OriginProducer.route(path:)` instead.
 public final class BroadcastProducer: Sendable {
     let ffi: MoqBroadcastProducer
 
-    /// Create a standalone broadcast for serving dynamic requests or local
-    /// pub/sub. To publish at a path, use `OriginProducer.createBroadcast(path:)`.
+    /// Create a standalone broadcast for local pub/sub. To publish at a path,
+    /// use `OriginProducer.route(path:)`.
     public init() throws {
         ffi = try MoqBroadcastProducer()
     }
@@ -145,214 +83,24 @@ public final class BroadcastProducer: Sendable {
     }
 
     /// Accept subscriptions to tracks that are not published yet. Hold and iterate
-    /// the returned `BroadcastDynamic` while such requests should be served.
-    public func dynamic() throws -> BroadcastDynamic {
-        BroadcastDynamic(try ffi.dynamic())
-    }
-
-    /// Advertise this broadcast's exact path as a route.
-    ///
-    /// Announcing again re-prices the route in place. Until announced, the
-    /// broadcast is invisible and unroutable for local consumers and peers alike.
-    public func announce(route: Route = Route()) throws {
-        try ffi.announce(route: route)
-    }
-
-    /// Retract this broadcast's advertisement, if any, from local consumers and peers alike.
-    public func unannounce() throws {
-        try ffi.unannounce()
-    }
-
-    /// Replace the catalog properties shared by every video rendition.
-    public func setVideoProperties(_ properties: VideoProperties) throws {
-        try ffi.setVideoProperties(properties: properties)
-    }
-
-    /// Open a media track. `format` controls how `initData` and frame payloads
-    /// are interpreted (e.g. `"opus"`, `"avc3"`). `video` seeds catalog fields
-    /// that the stream cannot reveal before its first keyframe.
-    /// Publish one audio codec as a new track. `initData` is required: audio resolves its whole
-    /// rendition from those bytes. `track` names the track; otherwise a unique name is derived from
-    /// the format.
-    public func publishAudio(
-        format: AudioFormat,
-        initData: Data,
-        label: String? = nil,
-        track: String? = nil
-    ) throws -> MediaProducer {
-        MediaProducer(
-            try ffi.publishAudio(init: MoqAudioInit(format: format, data: initData, label: label, track: track))
-        )
-    }
-
-    /// Publish one video codec as a new track. `initData` may be empty for a format that resolves
-    /// in band; `hint` seeds catalog fields the stream can't reveal. `track` names the track;
-    /// otherwise a unique name is derived from the format.
-    public func publishVideo(
-        format: VideoFormat,
-        initData: Data = Data(),
-        label: String? = nil,
-        hint: VideoHint? = nil,
-        track: String? = nil
-    ) throws -> MediaProducer {
-        MediaProducer(
-            try ffi.publishVideo(
-                init: MoqVideoInit(format: format, data: initData, label: label, hint: hint, track: track)
-            )
-        )
-    }
-
-    /// Publish a container, which demuxes and publishes its own tracks. There is no label or hint:
-    /// a container describes each track it publishes from its own metadata.
-    public func publishContainer(
-        format: ContainerFormat,
-        initData: Data = Data()
-    ) throws -> ContainerProducer {
-        ContainerProducer(try ffi.publishContainer(init: MoqContainerInit(format: format, data: initData)))
-    }
-
-    /// Publish one audio codec onto a track requested through `BroadcastDynamic`.
-    public func publishAudio(
-        on request: TrackRequest,
-        format: AudioFormat,
-        initData: Data,
-        label: String? = nil
-    ) throws -> MediaProducer {
-        MediaProducer(
-            try ffi.publishAudioOnTrack(
-                request: request.ffi,
-                init: MoqAudioInit(format: format, data: initData, label: label)
-            )
-        )
-    }
-
-    /// Publish one video codec onto a track requested through `BroadcastDynamic`.
-    public func publishVideo(
-        on request: TrackRequest,
-        format: VideoFormat,
-        initData: Data = Data(),
-        label: String? = nil,
-        hint: VideoHint? = nil
-    ) throws -> MediaProducer {
-        MediaProducer(
-            try ffi.publishVideoOnTrack(
-                request: request.ffi,
-                init: MoqVideoInit(format: format, data: initData, label: label, hint: hint)
-            )
-        )
-    }
-
-    /// Open a video track fed by a raw byte stream with inferred frame boundaries (e.g. piped
-    /// Annex-B H.264). Only the self-delimiting formats work: `.avc3`, `.hev1`, `.av01`. Audio has
-    /// no counterpart, having no frame boundaries to infer.
-    public func publishVideoStream(
-        format: VideoFormat,
-        label: String? = nil,
-        hint: VideoHint? = nil,
-        track: String? = nil
-    ) throws -> MediaStreamProducer {
-        MediaStreamProducer(
-            try ffi.publishVideoStream(
-                init: MoqVideoInit(format: format, data: Data(), label: label, hint: hint, track: track)
-            )
-        )
-    }
-
-    /// Open a container fed by a raw byte stream, which recovers its own framing.
-    public func publishContainerStream(format: ContainerFormat) throws -> ContainerStreamProducer {
-        ContainerStreamProducer(
-            try ffi.publishContainerStream(format: format)
-        )
+    /// the returned `BroadcastRequests` while such requests should be served.
+    public func requests() throws -> BroadcastRequests {
+        BroadcastRequests(try ffi.requests())
     }
 
     /// Open a track for arbitrary byte payloads, with no codec or container.
     /// `info` sets track properties (priority, cache, timescale); omit for defaults.
     public func publishTrack(name: String, info: TrackInfo? = nil) throws -> TrackProducer {
-        TrackProducer(try ffi.publishTrack(name: name, info: info))
-    }
-
-    /// Open a raw-audio track. PCM written via `AudioProducer.write` is encoded
-    /// inside the FFI boundary per `input`/`output`. Select the codec with
-    /// `AudioCodec.opus()` or `AudioCodec.aac()`, placed in `output`.
-    ///
-    /// Pass `bandwidth` to reserve this track's bitrate against the session's
-    /// allocator so a co-resident video encoder sizes itself against what is left.
-    public func encodeAudio(
-        name: String,
-        input: AudioEncoderInput,
-        output: AudioEncoderOutput,
-        bandwidth: Bandwidth? = nil
-    ) throws -> AudioProducer {
-        AudioProducer(try ffi.encodeAudio(name: name, input: input, output: output, bandwidth: bandwidth?.ffi))
-    }
-
-    /// Open a raw-video track. Pixels written via `VideoProducer.write` are
-    /// encoded (H.264 or H.265) inside the FFI boundary per `input`/`output`.
-    ///
-    /// Set `output.track` to choose the track name; otherwise one is derived from
-    /// the codec (`.avc3` / `.hev1`). The catalog rendition is published
-    /// immediately so subscribers can discover it before the first frame exists.
-    ///
-    /// Pass `bandwidth` to reserve this track's configured bitrate and follow
-    /// the grant.
-    public func encodeVideo(
-        input: VideoEncoderInput,
-        output: VideoEncoderOutput,
-        bandwidth: Bandwidth? = nil
-    ) throws -> VideoProducer {
-        VideoProducer(try ffi.encodeVideo(input: input, output: output, bandwidth: bandwidth?.ffi))
-    }
-
-    /// Open a JSON snapshot track (lossy latest-value), encoding each value from `Value`.
-    ///
-    /// Each `update` supersedes the last; a late joiner only sees the newest value. `deltaRatio`
-    /// controls how aggressively merge-patch deltas replace full snapshots (`0` disables deltas).
-    /// Set `compression` to DEFLATE each group; the consumer must pass the same flag. Advertise
-    /// the track with `setCatalogSection` if consumers should discover it.
-    public func publishJsonSnapshot<Value: Encodable>(
-        name: String,
-        of _: Value.Type,
-        deltaRatio: UInt32 = MoqJsonSnapshotConfig().deltaRatio,
-        compression: Bool = false
-    ) throws -> JsonSnapshotProducer<Value> {
-        JsonSnapshotProducer(try ffi.publishJsonSnapshot(name: name, config: MoqJsonSnapshotConfig(deltaRatio: deltaRatio, compression: compression)))
-    }
-
-    /// Open a JSON stream track (lossless append-log), encoding each record from `Value`.
-    ///
-    /// Every appended record is preserved and delivered in order. Set `compression` to DEFLATE
-    /// the group; the consumer must pass the same flag.
-    public func publishJsonStream<Value: Encodable>(
-        name: String,
-        of _: Value.Type,
-        compression: Bool = false
-    ) throws -> JsonStreamProducer<Value> {
-        JsonStreamProducer(try ffi.publishJsonStream(name: name, config: MoqJsonStreamConfig(compression: compression)))
-    }
-
-    /// Set (or replace) an untyped application catalog section by name.
-    ///
-    /// `json` is any JSON document as a string; it rides alongside `video`/`audio` and reaches
-    /// subscribers via `Catalog.sections`. `name` must not be a reserved media section
-    /// (`video`/`audio`). The catalog is republished automatically.
-    public func setCatalogSection(name: String, json: String) throws {
-        try ffi.setCatalogSection(name: name, json: json)
-    }
-
-    /// Remove an untyped application catalog section by name. A no-op if it was absent.
-    public func removeCatalogSection(name: String) throws {
-        try ffi.removeCatalogSection(name: name)
+        try checkTrackInfo(info)
+        return TrackProducer(try ffi.publishTrack(name: name, info: info))
     }
 
     /// End the broadcast for good: retract it and serve no new tracks.
     ///
-    /// Tracks already subscribed carry on to their own end. Closing again is a no-op.
+    /// Tracks still open on it end with `Unroutable` (`Internal` to a moq-transport reader),
+    /// and their later calls throw `MoqError.Closed`; finish a track first to end it cleanly.
+    /// Closing again is a no-op.
     public func close() throws {
-        try ffi.close()
-    }
-
-    @available(*, deprecated, renamed: "close", message: "A broadcast end carries no cause.")
-    public func finish() throws {
         try ffi.close()
     }
 }

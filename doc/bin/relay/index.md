@@ -9,6 +9,10 @@ description: The MoQ relay server
 groups, merges duplicate subscriptions, and never parses the media, so one
 relay serves video, audio, and data alike.
 
+Its transport and HTTP cryptography uses [rind](https://github.com/kixel-ai/rind):
+every x86\_64 CPU, aarch64 with NEON (including Raspberry Pi 4, CM4, and
+Zero 2 W without crypto extensions), and armv7 are supported.
+
 ## Features
 
 - **QUIC, WebTransport, and WebSocket** listeners, so browsers and native clients connect to one process.
@@ -17,13 +21,13 @@ relay serves video, audio, and data alike.
 - **A group cache** with byte and age budgets, so late joiners and the HLS gateway can fetch recent history.
 - **HTTP endpoints** to list broadcasts, fetch groups, probe health, and scrape Prometheus metrics. See [HTTP](/bin/relay/http).
 - **Live stats** published as MoQ tracks per node and per tenant, split by billing tier.
-- **Plaintext TCP and Unix-socket listeners** for trusted local workers, and experimental [iroh](/concept/transport#iroh-peer-to-peer-experimental) peer-to-peer.
+- **Plaintext TCP and Unix-socket listeners** for trusted local workers.
 - **Hot reload** of certificates and trust roots.
 
 ## Run
 
 ```bash
-cargo install moq-relay          # or brew, apt, dnf, winget, docker; see Install
+cargo install moq-relay          # or crabx, brew, apt, dnf, winget, docker; see Install
 moq-relay relay.toml
 ```
 
@@ -41,22 +45,29 @@ tls.generate = ["localhost"]
 listen = "[::]:4443"   # serves the certificate fingerprint for local browsers
 
 [auth]
-public = "**"          # anonymous access to everything; development only
+public = ""           # anonymous access to everything; development only
 ```
 
 Every option is also a `--flag` or `MOQ_*` environment variable, and
-`RUST_LOG` controls logging. The
+`RUST_LOG` controls logging. A `MOQ_*` variable the relay does not read, such as
+a misspelling, stops it at startup with the variable named. The
 [configuration reference](/bin/relay/config) covers every section, and
 [`demo/relay/`](https://github.com/moq-dev/moq/tree/main/demo/relay) has
-working configs for development, production, and a cluster.
+working configs for development, production, and a cluster. Options renamed
+between releases are listed in
+[MIGRATE.md](https://github.com/moq-dev/moq/blob/main/rs/moq-relay/MIGRATE.md).
 
 ## Embed
 
-`moq-relay` is also a library. An application that wants extra HTTP routes
-or in-process workers against the cluster origin loads a `Relay` and calls
-`run`. The owner keeps the listeners, QUIC workers, and shutdown joins, so a
-new socket added in a library update cannot be dropped by a `..` pattern that
-still compiles.
+`moq-relay` is also a library, for an application that wants extra HTTP
+routes or in-process workers against the cluster origin. Load a `Relay`, take
+what you need, and call `run`, which keeps the listeners, QUIC workers, and
+shutdown inside the relay. An embedded CLI calls
+`config.relay.merge(&cli_layer)?` after its own `parse_from_with_settings` to
+load the relay file and environment, retain provenance, and refuse obsolete
+spellings. Declare `#[usage(unknown_env(prefix = "MOQ_"))]` on the embedding
+root to refuse `MOQ_*` variables it does not read. CLI-only fields on the
+embedding root stay intact.
 
 ```rust
 use axum::routing::get;
@@ -69,33 +80,45 @@ let web = relay.web().routes().route("/hello", get(|| async { "hello" }));
 relay.with_web(web).run().await?;
 ```
 
-`Relay::load` binds every socket, so a taken port fails there. Read the actual
-addresses with `quic_addr()`, `tcp_addr()`, `web_addrs()`, and
-`internal().addr()`, including ports assigned for `:0`. Clone
-`ready()` before spawning `run`, then await `ready.wait()` when startup must
-finish before other workers begin. `config()` returns the resolved settings;
-`cluster().id()` returns the chosen origin ID. `with_listeners()` registers an
-extra TCP listener's accept health at the relay's `/metrics`. The
-`test-support` feature provides `test_relay()` with ephemeral ports, generated
-TLS, and a certificate fingerprint for client pinning.
+- `Relay::load` binds every socket, so a taken port fails there, and the
+  accessors report the bound addresses, including ports assigned for `:0`.
+- `run` consumes the relay, so clone the handles your tasks need first. Stats
+  publishing starts when `run` drives the cluster; an application building a
+  `Cluster` itself sets stats in `cluster::Options` and must keep polling the
+  returned driver while serving.
+- Build on `web().routes()`: `with_web` replaces the router, so `Router::new()`
+  drops the built-in routes.
+- A route reads the connection's peer address with axum's
+  `ConnectInfo<SocketAddr>` extractor. It is the accepted socket, never a
+  forwarding header, so behind a proxy it is the proxy.
+- `run` drains on SIGTERM or SIGINT from the moment it serves. Before that they
+  keep their default action, and still do after a startup error. To own the signals, for
+  example to leave DNS before draining, call `with_signals(false)` and fire
+  `shutdown_trigger()` yourself. The drain reaches only MoQ sessions, so stop any extra listener
+  (RTMP, SRT, ...) on your own deadline.
+- To serve MoQ from your own `moq_tokio::server::Config`, set its `admission`
+  from `relay.shutdown().admission()` and pass `relay.shutdown().clone()` to
+  `Connection::with_shutdown`, so the drain waits for its handshakes too.
+- To serve a session from any other moq-net transport, such as the in-memory
+  one in tests, enable the `test-support` feature, read its SETUP with `moq_net::Server::handshake` and pass
+  `Accepted::new(handshake, transport)` to `Connection::accepted`. The client must
+  send its path in the SETUP. The server's accept timeout (`moq_net::Server::with_timeout`)
+  bounds admission and, on moq-lite 01/02, the SETUP reply too.
+- To decide admissions yourself, leave `[auth]` empty and answer
+  `relay.admissions()`; see [Authentication](/bin/relay/auth#in-process).
+- To serve WebRTC media (WHIP, WHEP) on the QUIC port, take `relay.webrtc()`:
+  ICE, DTLS, and RTP arrive on it, and its `send` answers from the same
+  port. On a wildcard bind with several local addresses, set the reply's
+  `Transmit.src_ip` to the `Datagram.local` it answers; left `None`, the kernel
+  picks the source address, which the peer may not accept. It is `None` once
+  taken, and unless the tokio runtime serves QUIC: on a stream-only relay, and
+  with `runtime.io_uring`, whose workers do not split the port yet.
+- To serve RTMP on the web ports, take `relay.rtmp()` (`None` once taken) and
+  pass each accepted stream to `moq_rtmp::Request::handshake`. The HTTP and HTTPS
+  listeners hand it plaintext RTMP, and RTMPS (TLS with no ALPN) already
+  decrypted; untaken, the relay closes them.
 
-The accessors borrow and `run` consumes the relay, so clone `cluster`,
-`auth`, `client`, `stats`, `shutdown`, and `shutdown_trigger` for application
-tasks before calling it. `trigger.start()` drains every session with a GOAWAY,
-including any that connect afterwards, and `run` returns once every session
-has left or the drain window elapses, with the listeners released and the
-workers joined. `run` also starts
-the drain on SIGTERM or SIGINT. An application that owns those signals, for
-example to withdraw the node from DNS and wait out the TTL before draining,
-calls `with_signals(false)` and fires the trigger itself. Build routes from `web().routes()` (or
-`internal().routes()`): `with_web` replaces the router, so `Router::new()`
-drops the built-in routes. Extra listeners (RTMP, SRT, ...) sit beside `run`
-in the application's `select!`. The drain reaches only MoQ sessions: an
-extra listener has no GOAWAY, so the application stops it on its own deadline
-and leaves the encoder to reconnect. `runtime.workers` and `runtime.io_uring` stay
-inside the owner; do not split the worker group yourself. An application that
-decides admissions itself leaves `[auth]` empty and answers
-`relay.admissions()`; see [Authentication](/bin/relay/auth#in-process). See
+See [docs.rs/moq-relay](https://docs.rs/moq-relay) and
 [`rs/moq-relay/examples/embed.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-relay/examples/embed.rs).
 
 ## Operate

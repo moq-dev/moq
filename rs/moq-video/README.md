@@ -23,10 +23,12 @@ Per-platform, picked at compile time:
   application), yielding zero-copy `CVPixelBuffer` surfaces straight to
   VideoToolbox.
 - **Linux**: native V4L2 (camera; YUYV resampled, MJPEG via `zune-jpeg`) and
-  xdg-desktop-portal + PipeWire on Wayland (display; behind the `pipewire`
-  feature), with native X11 monitor/window selection and capture as the X11
-  fallback. The Wayland picker dialog chooses the screen, and the portal's
-  restore token is reused so demand-driven reopens don't re-prompt.
+  native X11 monitor/window selection and capture, plus xdg-desktop-portal +
+  PipeWire for a picker-chosen screen or window (`capture::Source::Portal`,
+  behind the `pipewire` feature). `capture::Source::Display` is X11-only and
+  refuses a Wayland display rather than opening the picker. A portal selection
+  keeps its restore token, so its publication's demand-driven reopens don't
+  re-prompt.
 - **Windows**: native Media Foundation (camera; `IMFSourceReader`) and
   Windows.Graphics.Capture (display and window; Windows 10 2004/build 19041
   or newer). Screen capture honors `Config::cursor` and converts BGRA to an
@@ -37,10 +39,14 @@ Per-platform, picked at compile time:
   access is available (build 20348+) and granted.
 
 `capture::cameras()` lists AVFoundation, V4L2, or Media Foundation cameras with
-identifiers accepted by `capture::Source::Camera`. `capture::displays()` does
+identifiers accepted by `capture::Source::Camera`. With the `pipewire` feature,
+a Linux webcam that PipeWire fronts lists as `pipewire:<node name>` rather than
+`/dev/videoN`, because PipeWire lets several clients share it, and the default
+camera is PipeWire's when it lists one, else `/dev/video0`. `capture::displays()` does
 the same for macOS, Windows, and X11 displays. `capture::windows()` lists macOS,
 Windows, and X11 windows. Wayland display selection stays in the desktop portal
-picker, which does not expose a stable display identifier.
+picker, which does not expose a stable display identifier; ask it with
+`capture::Source::Portal`.
 
 Windows `display:N` selectors are enumeration indices, not persistent monitor
 identities. Switching from Desktop Duplication to WGC can change which monitor
@@ -52,7 +58,7 @@ broadcast:
 
 ```rust
 let mut config = moq_video::capture::Config::default();
-config.source = moq_video::capture::Source::Display(None);
+config.source = moq_video::capture::Source::Display(moq_video::capture::DisplaySelection::default());
 
 let mut capture = moq_video::capture::open(&config).await?;
 while let Some(frame) = capture.read().await? {
@@ -61,39 +67,45 @@ while let Some(frame) = capture.read().await? {
 }
 ```
 
+On Wayland, set `Source::Portal(portal::Selection::new(portal::Kind::Screen))`
+instead and keep that selection for the publication's reopens.
+
 The stream retains only the newest unconsumed frame, so a slow encoder adds
 drops rather than latency. `read` ends with `None` when the source stopped for
 a benign reason, such as a window resize, so reopen to follow it. Permission
 denial and a source disappearing are terminal, reported as
 `Error::PermissionDenied` and `Error::SourceUnavailable`.
-On Windows, opening an already minimized window returns `Error::SourceUnavailable`.
-After capture starts, receiving no usable first frame within five seconds also
-returns `Error::SourceUnavailable` and releases the capture session.
-An established capture pauses while the window is minimized. Unchanged Windows
-content repeats the last owned GPU texture at the configured frame rate, with
-advancing presentation timestamps, so a static share remains live.
+On Windows, opening a minimized or hidden window returns `Error::SourceUnavailable`,
+as does one that becomes so before its first frame. After capture starts,
+receiving no usable first frame within five seconds also returns
+`Error::SourceUnavailable` and releases the capture session.
+An established capture pauses while the window is minimized or hidden, and
+fails with `Error::SourceUnavailable` once the window is destroyed. Unchanged
+Windows content repeats the last owned GPU texture every 250 ms (or every frame
+interval, if longer), with advancing presentation timestamps, so a static share
+remains live.
 
-On a Windows desktop, `just rs test -p moq-video --features capture --run-ignored only -E 'test(wgc_)'` runs the opt-in WGC hardware exercises.
-Set `MOQ_WGC_WINDOW=window:HWND` to a visible, odd-sized window from
-`moq devices` first. These tests capture each monitor and the selected window
-with cursor capture on and off, reopen sessions, verify owned NV12 pixels after
-pool reuse, and check SD/HD conversion and encoder color descriptions. They
-require a GPU video processor and a hardware H.264 encoder; unsupported
-hardware fails rather than silently skipping the exercise. Cursor appearance,
-resize/close/minimize behavior, hybrid-GPU monitors, and border permissions
-still need visual checks. The conversion workload prints submission time and
-batch completion time including one final readback, not end-to-end latency.
+On a Windows desktop, `just rs wgc` runs the opt-in WGC hardware exercises.
+They capture each monitor and their own test windows: cursor on and off, an
+odd-sized window, SD/HD color through Media Foundation and openh264 to decoded
+pixels, resize, close, minimize (including during startup), and still-window
+pacing. They open windows and move the mouse, so leave the desktop alone while
+they run. They require a GPU video processor and a hardware H.264 encoder;
+unsupported hardware fails rather than silently skipping the exercise.
+Multi-monitor and hybrid-GPU machines and the Windows 10 border still need a
+manual run. The conversion workload prints submission time and batch completion
+time including one final readback, not end-to-end latency.
 
 ## Encode
 
 The codec is chosen via `encode::Codec`. Backends are tried in order (hardware
-first, then software) and the first that opens wins; `encode::Kind` narrows the
+first, then software) and the first that opens wins; `encode::Backend` narrows the
 choice (`Auto` / `Hardware` / `Software` / a named backend).
 
 | Codec | Software | macOS | Windows | Linux | Android |
 |---|---|---|---|---|---|
-| H.264 | OpenH264 (feature `openh264`, default) | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`) | MediaCodec (feature `mediacodec`, API 26+) |
-| H.265 | none | VideoToolbox | Media Foundation | NVENC (feature `nvidia`) | MediaCodec (feature `mediacodec`, API 26+) |
+| H.264 | OpenH264 (feature `openh264`) | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`) | MediaCodec (feature `mediacodec`, API 26+) |
+| H.265 | none | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`) | MediaCodec (feature `mediacodec`, API 26+) |
 
 Every backend emits Annex-B with in-band parameter sets (SPS/PPS, plus VPS for
 H.265), so the matching `moq_mux::codec` importer handles framing and catalog
@@ -101,73 +113,78 @@ registration directly. There is no software H.265 encoder (it's hardware-only).
 
 `encode::Encoder::encode` takes a raw `Frame` (a timestamp plus a `Surface`
 holding the pixels) and returns `encode::Encoded`s: one whole access unit each,
-carrying the timestamp of the picture it was encoded from. That matters for a
+carrying the timestamp of the picture it was encoded from and whether it is a
+keyframe, forced by `cut()` or on the join cadence. The timestamp matters for a
 backend that buffers, which hands back an earlier frame's access unit while a
 later one goes in, and for the tail `finish()` drains. Bring your own pixels with
 `Surface::rgba(...)`, or feed a frame straight from capture or `decode`.
 
-Group boundaries are automatic: `Config::gop` says how the stream is divided
-(`Gop::Keyframe { interval }` places a keyframe every so many frames, and an
-interval of zero is refused at open), so an application never has to think
-about them. `Encoder::cut()` opens a group at the next frame when something
-outside the encoder needs a decodable starting point there: a source group
-boundary, a scene change, a source switch. The request is held until a frame
+Group boundaries are automatic: `Config::join` is the time between join points
+(a keyframe every two seconds by default, rounded to whole frames, and a join of
+zero is refused at open), so an application never has to think about them. It
+is measured by the frames' timestamps, so a source running slower than
+`Config::framerate` still keys every join.
+`Encoder::cut()` opens a group at the next frame when something outside the
+encoder needs a decodable starting point there: a source group boundary, a scene
+change, a source switch. The request is held until a frame
 arrives, so it is safe to call before you have one. It fails with
 `Error::CutUnsupported` on a backend that cannot force a boundary (a V4L2
 driver without the force-keyframe control), and queues nothing then: groups
-keep falling where `Config::gop` puts them. `encode::Sink` answers the same
+keep falling every `Config::join`'s worth of frames at `Config::framerate`. `encode::Sink` answers the same
 way, awaited.
 
-Two public entry points:
+Public entry points:
 
-- `encode::publish_capture(...)` captures a webcam, encodes it, and publishes on
-  demand: the track and catalog are advertised up front, but the camera opens
+- `encode::publish_capture(...)` captures a webcam, encodes it, and publishes it,
+  returning a `Publication` that reports its state and the `Driver` to run:
+  the track and catalog are advertised up front, and the camera stays open
+  whether or not anyone is watching. With `Capture::on_demand`, the camera opens
   only while a subscriber is watching and is released when the last one leaves.
-- `encode::Producer` publishes frames you encoded yourself (`publish(&[Encoded])`),
+- `encode::Producer` encodes raw frames you supply and publishes them
+  (`write(frame)`), registering the catalog rendition up front. Given the
+  connection's bandwidth allocator, it retunes the encoder to its grant between
+  frames; given the next lower rendition as `Options::lower`, it is a simulcast
+  rung that stops encoding while the grant cannot fund it and resumes on a
+  keyframe. `finish()` drains the encoder and returns a `Finished` that keeps the
+  track published.
+- `encode::Publisher` publishes frames you encoded yourself (`publish(&Encoded)`),
   handling the catalog and framing. Each is published at its own timestamp.
 
-The default features are `openh264`, `nvidia`, and `mediacodec`. OpenH264 keeps
-a working software H.264 fallback but compiles vendored C++; disable defaults
-and select native features to omit it. `nvidia` is Linux-only, `dlopen`s the
-driver at runtime, and needs no build-time toolkit. `vaapi` is opt-in because
-its bindgen needs libclang on the build host, while `v4l2` is opt-in only by
-convention, since `moq-v4l` checks its bindings in. `render` is also opt-in so
-codec-only consumers do not compile wgpu.
+The default features are `nvidia`, `v4l2`, `vaapi`, and `mediacodec`, so a default
+build has no software encoder. `openh264` adds the software H.264 fallback, the
+only H.264 encoder on a GPU-less host, at the cost of compiling vendored C++;
+enable it wherever that fallback is expected. `nvidia` and `vaapi` are
+Linux-only, `dlopen` their drivers at runtime, and need no build-time toolkit
+(`kodecs-vaapi` checks its libva bindings in). `v4l2` is Linux-only and needs
+no build-time toolkit, since `kodecs-v4l` checks its bindings in. `vpx` is opt-in because
+libvpx comes from the build host through pkg-config (set `VPX_STATIC=1` to link
+the archive, as the Nix dev shell does). `render` is also opt-in so codec-only
+consumers do not compile wgpu.
 
-### Vulkan producers on NVIDIA
+### External Vulkan producers
 
-`frame::vulkan::Importer` accepts dedicated optimal-tiling
-`VK_FORMAT_R8G8B8A8_UNORM` (`Image::rgba8`) or `VK_FORMAT_B8G8R8A8_UNORM`
-(`Image::bgra8`) images exported as opaque memory FDs. The producer
-also exports a timeline semaphore and supplies the Vulkan physical-device UUID;
-imports with another CUDA device, format, layout, allocation shape, or sync
-mechanism are refused. Vulkan signals `Timeline::ready` after writes and the
-transition to `VK_IMAGE_LAYOUT_GENERAL`. CUDA waits on that value and signals
-`Timeline::complete` after all readers queued on the frame stream.
+External Linux Vulkan producers construct `frame::vulkan::Slot` from exported
+memory and timeline FDs, an `Image` describing the format, allocation, and
+memory handle type, and a guard retaining the producer's allocation. Device
+and driver UUIDs identify the exporter; opaque memory also carries its original
+memory type index, while DMA-BUF memory carries its DRM modifier and explicit
+plane offsets and row pitches, including producer padding.
 
-An imported `Slot<T>` owns the producer's `T`. `Slot::publish` consumes it and
-`Completion::wait` returns the same slot only after CUDA completion, so a pool
-cannot overwrite an in-flight image. Importer capacity bounds retained slots,
-and a dedicated worker drains completion after capture stops or a receiver is
-cancelled without blocking the producer thread. If the original application
-image is not exportable, copy it on Vulkan into a dedicated exportable slot;
-that is one GPU image copy, not zero-copy. There is no CPU mapping, download, or
-staging fallback for `Surface::Vulkan`.
+Set `encode::Config::input` to the image's device before opening or probing the
+encoder. `Backend::Auto` selects an importing backend on that device and refuses
+unsupported devices without a CPU fallback. Feed each published image through
+`Surface::Vulkan`; NVENC privately imports it into CUDA, shares one full-size
+NV12 conversion per capture and color space, and scales each rendition on the
+GPU. Pin `Config::color` when renditions cross the SD/HD color-inference boundary.
 
-`frame::cuda::Converter` turns a published Vulkan frame into the NV12
-`Surface::Cuda` that NVENC encodes in place. It runs on the GPU in one declared
-color space (matrix and range), averages 4:2:0 chroma per 2x2 block, applies no
-transfer function, and draws every buffer from a pool sized at construction;
-`cuda::Frame::resize` scales a converted frame for a smaller rendition from the
-same pool. One captured frame feeding HD and SD therefore holds a fixed number
-of buffers, and a producer that outruns its encoder gets an error rather than
-unbounded device memory. Open the encoder with `encode::Kind::Named("nvenc")`
-and the same `encode::Config::color`: `Kind::Auto` could fall back to a software
-encoder that reads the frame back, and the portable `Surface::resize` downloads
-when the GPU scaler fails. Everything under `frame::cuda` and `frame::vulkan`
-runs on the device or returns an error.
+`Slot::publish` consumes the producer slot and `Completion::wait` returns it
+only after the last reader finishes its GPU work. Publish only what you will
+encode: an unconsumed or failed frame fails completion and loses its slot for
+good, since nothing signalled its timeline, so drop excess captures before
+publishing. Non-exportable application images need a GPU copy into an exportable
+slot. External Vulkan images have no CPU mapping or download fallback.
 
-Run `just rs vulkan-cuda` for the opt-in native hardware exercise. It creates a
+Run `just rs gpu` for the opt-in native hardware exercise. It creates a
 Vulkan image independently of Unreal, imports it once into CUDA, checks repeated
 slot reuse and held-reader ordering, and tears down through cancellation; a
 second test converts RGBA and BGRA uploads to NV12, scales them, fills the pool,
@@ -178,12 +195,12 @@ instead of asserting a threshold.
 ## Decode
 
 `decode::Consumer` (the mirror of `moq_audio::decode::Consumer`) subscribes to an
-H.264, H.265, or AV1 track and returns raw `Frame`s. A hardware-decoded frame stays
+H.264, H.265, AV1, VP8, or VP9 track and returns raw `Frame`s. A hardware-decoded frame stays
 on the GPU: feeding it back to a compatible hardware `encode::Encoder` on the
 same device keeps it there (the transcode path), while `into_i420()` downloads
 it. An encoder that can't take that surface (openh264, or a different device)
 downloads it through I420 for you. Every frame carries a `Surface`, a
-`#[non_exhaustive]` enum naming where the pixels live (`PixelBuffer` on macOS,
+`#[non_exhaustive]` enum naming where the pixels live (`PixelBuffer` on macOS and iOS,
 `Texture` on Windows, `Vulkan` and `Cuda` on Linux, `HardwareBuffer` on Android,
 or CPU `I420`). Match
 it to take a GPU path for a representation you recognize, and fall back to
@@ -192,46 +209,59 @@ it to take a GPU path for a representation you recognize, and fall back to
 is the mirror: free for a hardware-decoded frame, an upload for a CPU one.
 `Surface::into_i420()` returns typed pixels with size and color intact;
 `I420::into_data()` explicitly extracts the packed bytes. `Surface::to_rgba(config)`
-and `Surface::to_bgra(config)` are the portable exits for CPU
-image and UI toolkits, returning owned, tightly packed pixels with the surface's
-color metadata applied. Both orders are there because toolkits disagree and the
-conversion is a full pass over the frame: producing the order the caller wants
-costs nothing extra, while producing the other one and swapping two channels
-afterwards costs a second pass. They borrow the surface, so a frame held behind
-an `Arc` shared with something else converts without being unwrapped first.
+is the portable exit for CPU image and UI toolkits, returning owned, tightly
+packed pixels with the surface's color metadata applied. It borrows the surface,
+so a frame held behind an `Arc` shared with something else converts without
+being unwrapped first.
 Backends are tried hardware-first, like encode:
 
 | Codec | Software | macOS | Windows | Linux | Android |
 |---|---|---|---|---|---|
-| H.264 | OpenH264 (feature `openh264`, default) | VideoToolbox | Media Foundation (DXVA) | NVDEC (feature `nvidia`), VAAPI (feature `vaapi`) | MediaCodec (feature `mediacodec`, API 26+) |
-| H.265 | none | VideoToolbox | Media Foundation (DXVA) | NVDEC (feature `nvidia`) | MediaCodec (feature `mediacodec`, API 26+) |
+| H.264 | OpenH264 (feature `openh264`) | VideoToolbox | Media Foundation (DXVA) | NVDEC (feature `nvidia`), VAAPI (feature `vaapi`) | MediaCodec (feature `mediacodec`, API 26+) |
+| H.265 | none | VideoToolbox | Media Foundation (DXVA) | NVDEC (feature `nvidia`), VAAPI (feature `vaapi`) | MediaCodec (feature `mediacodec`, API 26+) |
 | AV1 | none | none | none | NVDEC (feature `nvidia`) | MediaCodec (feature `mediacodec`, when the device provides it) |
+| VP8, VP9 | libvpx (feature `vpx`) | none | none | none | none |
 
-On macOS VideoToolbox decodes H.264 and H.265 on hardware, pulling the parameter
+On macOS and iOS VideoToolbox decodes H.264 and H.265 on hardware, pulling the parameter
 sets (SPS/PPS, plus VPS for H.265) out of each keyframe to build the format
 description. On Windows the Microsoft decoder MFT runs synchronously with a
 Direct3D11 device bound to it, so the decode happens on the GPU through DXVA
-(NVDEC / Intel / AMD). H.264 falls back to openh264 on a GPU-less host; H.265 has
+(NVDEC / Intel / AMD). H.264 falls back to openh264 (with the `openh264` feature) on a GPU-less host; H.265 has
 no software decoder, so it needs the GPU path (on Windows, an HEVC decoder MFT:
 the inbox HEVC Video Extensions or a vendor one). On Linux, NVDEC decodes H.264,
 H.265, and 8-bit 4:2:0 AV1 to CUDA NV12 frames; AV1 is decode-only and is useful
-for AV1 source to H.264/H.265 transcode rungs. VAAPI decodes H.264 to DMA-BUF
-surfaces the renderer imports without a download. A non-H.264/H.265/AV1
-rendition yields `Error::UnsupportedCodec`.
+for AV1 source to H.264/H.265 transcode rungs. VAAPI decodes H.264 and H.265
+Main to DMA-BUF surfaces the renderer imports without a download. libvpx decodes VP8 and VP9
+profile 0 to CPU I420 on every platform; other VP9 profiles (4:4:4, 10-bit) are
+refused rather than narrowed to 8-bit 4:2:0. Any other rendition yields
+`Error::UnsupportedCodec`.
 
 `decode::Config::output` says where decoded pictures live: `Output::Native`
 (the default) hands back whatever the backend decoded into, a GPU surface or
-CPU pixels, and `Output::Cpu` delivers every picture as `Surface::I420`,
+CPU pixels, `Output::Cpu` delivers every picture as `Surface::I420`,
 decoded straight to system memory where the backend can and downloaded where it
-cannot. `decode::Config::scale_hint` asks a decoder with a hardware scaler
+cannot, and `Output::Render` keeps only the surfaces `render::Renderer` imports
+and downloads the rest. The renderer refuses any other GPU surface, so a player
+decodes with `render::output(&device)`, which picks `Output::Render` for a
+device that can import and `Output::Cpu` for one that cannot (wgpu's GL
+backend, or Linux without DMA-BUF import). `capture::Config::output` makes the same choice
+for captured frames. `decode::Config::scale_hint` asks a decoder with a hardware scaler
 (NVDEC) to emit that size; it is a hint, so check `Frame::size` and use
 `Frame::resize` for the exact size. `decode::Consumer` takes `decode::Options`,
-which pairs that config with the subscription's `start` and `max_age`.
+which pairs that config with the subscription's `start` and `delay`: a
+`decode::Delay` whose `min` is your playout delay, where a cold join starts, and
+whose `max` is how far behind the live edge a stalled group may fall. Its
+`priority` (hang's video priority by default) orders the track against others on
+the session under congestion, and `decode::Consumer::set_priority` moves it in place.
+`decode::Consumer::arrival` reports when the access unit behind the latest picture
+arrived, even when the decoder reordered or held it back, so a player can feed a
+playout clock or split latency into network and decode time.
 
 Common feature sets:
 
 ```bash
-cargo add moq-video                                      # native defaults + OpenH264, no renderer
+cargo add moq-video                                      # native defaults, no software fallback or renderer
+cargo add moq-video --features openh264                  # add the OpenH264 software fallback
 cargo add moq-video --no-default-features --features openh264  # software H.264 only
 cargo add moq-video --no-default-features --features nvidia    # Linux NVIDIA only
 cargo add moq-video --features render                    # add the wgpu renderer

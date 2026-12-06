@@ -1,32 +1,43 @@
 /**
- * A reconnecting, shareable connection: one origin and one reconnect loop per relay URL.
+ * A reconnecting, shareable connection: one origin and reconnect loop per URL and version list.
  *
  * @module
  */
-import { Effect, type GetPromise, type Getter, Once, Signal } from "@moq/signals";
-import * as Announce from "../announced.ts";
-import type { Handle } from "../bandwidth.ts";
+
+import { Duration } from "@moq/clock";
+import { Derived, Effect, type GetPromise, type Getter, Once, Signal } from "@moq/signals";
+import type * as Announce from "../announce.ts";
+import { Producer as AnnounceProducer, list, type Routes } from "../announced.ts";
+import type * as Auth from "../auth.ts";
+import type { Handle, Viewers } from "../bandwidth.ts";
 import * as Origin from "../origin.ts";
 import * as Path from "../path.ts";
-import * as Time from "../time.ts";
+import { closeUnwanted } from "../util/announce.ts";
+import { Follow } from "../util/observed.ts";
+import { after } from "../util/timer.ts";
 import { type AcceptProps as AcceptPropsType, accept } from "./accept.ts";
 import { isWebTransportSupported } from "./browser.ts";
 import {
 	type CertificateHash as CertificateHashType,
 	type ConnectProps as ConnectPropsType,
 	certificateHash,
+	checkVersions,
 	connect,
+	normalizeVersions,
 	type WebSocketProps as WebSocketPropsType,
 	type WebTransportProps as WebTransportPropsType,
 } from "./connect.ts";
-import type { Established as EstablishedType } from "./established.ts";
-import type { GoawayProps, Redirect as RedirectType } from "./goaway.ts";
-import { Reload, type ReloadDelay, type ReloadStatus } from "./reload.ts";
-import type { Probe as ProbeType, Stats as StatsType } from "./stats.ts";
+import { Dials as DialsClass, type Dial as DialType } from "./dials.ts";
+import { DISCOVERY_REMOVED } from "./forward.ts";
+import type { Goaway as GoawayType, Handover as HandoverType, Redirect as RedirectType } from "./goaway.ts";
+import type { Liveness as LivenessType } from "./liveness.ts";
+import { type Backoff as BackoffType, pumpAnnounced, Reload, type ReloadStatus } from "./reload.ts";
+import type { Session as SessionType } from "./session.ts";
+import type { Probe as ProbeType, Sample as SampleType, Stats as StatsType } from "./stats.ts";
 import type { Transport as TransportType } from "./transport.ts";
 
 /** How long an unreferenced shared connection lingers before it actually closes. */
-const LINGER_MS = Time.Milli(2000);
+const LINGER = Duration.millis(2000);
 
 /** Options for {@link Connection}. */
 export interface ConnectionProps {
@@ -37,20 +48,17 @@ export interface ConnectionProps {
 	enabled?: boolean | Signal<boolean>;
 
 	/**
-	 * How long the underlying connection outlives its last handle (default: 2000ms).
-	 *
-	 * The window is what makes moving an element around the DOM free: the connection and
-	 * everything it discovered are still warm when the new owner asks for them. The longest
-	 * linger requested by any handle sharing the connection wins.
-	 */
-	linger?: Time.Milli;
-
-	/**
-	 * Share a pooled transport keyed on the URL. By default, options specific to this
-	 * handle use a private reconnect loop; otherwise connections share by URL.
+	 * Share a pooled transport keyed on the URL and ordered versions. By default, options specific to this
+	 * handle use a private reconnect loop; otherwise connections share by URL and versions.
 	 * Explicit `true` refuses options a pool cannot honor.
 	 */
 	share?: boolean;
+
+	/**
+	 * Protocol versions to offer, most preferred first, spelled like `moq-lite-06`; connections pool by
+	 * URL and this list. Pass a `Signal` to switch versions live.
+	 */
+	versions?: readonly string[] | Signal<readonly string[] | undefined>;
 
 	/** WebTransport options applied to each connection attempt (not reactive). */
 	webtransport?: WebTransportPropsType;
@@ -58,24 +66,45 @@ export interface ConnectionProps {
 	/** WebSocket fallback options applied to each connection attempt (not reactive). */
 	websocket?: WebSocketPropsType;
 
-	/** Whether the relay supports broadcast discovery. */
-	discovery?: boolean;
-
 	/** The origin whose broadcasts are served, spanning reconnects. Implies a private loop. */
 	publish?: Origin.Consumer;
 
 	/** The origin fed with the peer's announced broadcasts, spanning reconnects. Implies a private loop. */
 	consume?: Origin.Producer;
 
+	/** Price each session's link; see {@link ConnectProps.cost}. Implies a private loop. */
+	cost?: Origin.Cost;
+
 	/** Backoff settings for the reconnect loop; an unset field uses its default. */
-	delay?: ReloadDelay;
+	backoff?: BackoffType;
+
+	/**
+	 * Credentials to present, kept apart from the URL; see {@link ConnectProps.tokens}. Pass a
+	 * `Signal` to replace them before they expire, or {@link Connection.Dials} to sign a set for
+	 * each dial when it starts, which serves one connection: passing it to another throws.
+	 * Implies a private loop.
+	 */
+	tokens?: readonly string[] | Signal<readonly string[]> | DialsClass;
+
+	/**
+	 * Carry the connection credential, the first token, in the URL's `auth` query parameter
+	 * instead of SETUP and `jwt`; see {@link ConnectProps.urlAuth}. Implies a private loop.
+	 */
+	urlAuth?: boolean;
+
+	/**
+	 * Maximum time for each connection attempt, the dial and the MoQ handshake (default:
+	 * 30 s; `null` waits forever). An attempt that outlives it is retried like any other
+	 * failure. The same bound as the `timeout` option of {@link Connection.connect}.
+	 */
+	timeout?: Duration | null;
 
 	/**
 	 * How to react to the relay's GOAWAY; an unset field uses its default. Every connection
 	 * migrates on GOAWAY, dialing the replacement while the old session finishes its groups.
 	 * This only tunes where it may go and for how long the old session serves.
 	 */
-	goaway?: GoawayProps;
+	goaway?: HandoverType;
 
 	/** A Connection owns the abort signal for each connection attempt. */
 	signal?: never;
@@ -86,33 +115,36 @@ export interface ConnectionProps {
 
 /**
  * A cloneable handle on a MoQ connection: `new Connection({ url })` reconnects and, by
- * default, shares one origin and one reconnect loop with every other handle on that URL.
+ * default, shares one origin and reconnect loop with handles using the same URL and versions.
  *
  * The shared {@link origin} is wired to both directions. Everything the relay announces
  * lands in it, a publish into it is announced to the relay, and a page that publishes and
  * watches the same path resolves it locally with no round trip.
  *
- * {@link close} releases this handle; the connection survives its last handle by a short
- * linger window (see {@link ConnectionProps.linger}), so a component torn down and rebuilt
- * reuses the warm connection instead of redialing.
+ * {@link close} releases this handle; the connection survives its last handle by a two-second
+ * linger window, so a component torn down and rebuilt reuses the warm connection instead of redialing.
  *
  * The loop reconnects for as long as a handle holds it, so an outage of any length recovers
  * on its own. An auth rejection stops retrying those credentials and retires the shared
  * connection so the next handle dials fresh; a new URL on this handle starts another
- * sequence. {@link closed} settles only when this handle is released.
+ * key. {@link closed} settles only when this handle is released.
  *
  * A relay's GOAWAY migrates rather than drops: the replacement dials at once while the old
  * session finishes its groups, and the handle and its origin carry across. A redirect the
- * {@link ConnectionProps.goaway} policy refuses stops the loop like an auth rejection does.
+ * `goaway` policy refuses stops the loop like an auth rejection does.
  *
- * Options the pool cannot honor (transport options, discovery, delay, goaway, a pinned
- * certificate, caller-owned origins) use a private loop. An explicit `share: true`
+ * Options the pool cannot honor (transport options, backoff, timeout, goaway, tokens, a credential
+ * in the URL, a pinned certificate, caller-owned origins) use a private loop. An explicit `share: true`
  * refuses them. A supplied transport cannot reconnect at all; pass it to {@link Connection.connect}
  * instead.
  *
  * @public
  */
 export class Connection {
+	/** Tokens a connection asks for at each dial: pass one as `tokens` and answer its {@link Dials.next} dials. */
+	// fallow-ignore-next-line unused-class-member
+	static readonly Dials = DialsClass;
+
 	/** Establish a one-shot session; a supplied transport belongs here, not in the reconnect loop. */
 	static readonly connect = connect;
 
@@ -125,8 +157,14 @@ export class Connection {
 	/** Whether this runtime can connect with WebTransport. */
 	static readonly isWebTransportSupported = isWebTransportSupported;
 
+	/** Copy a version list that can be offered, throwing a `TypeError` if it is empty or has an unsupported or duplicate name. */
+	static readonly checkVersions = checkVersions;
+
 	/** Relay URL to connect to; updating it reconnects to that URL. */
 	url: Signal<URL | undefined>;
+
+	/** Protocol versions to offer, or undefined for the defaults; updating it reconnects with that list. */
+	versions: Signal<readonly string[] | undefined>;
 
 	/** Whether to hold a connection at all; clearing it releases this handle's share. */
 	enabled: Signal<boolean>;
@@ -137,10 +175,17 @@ export class Connection {
 	/**
 	 * The failure that stopped retrying the current URL, or undefined while the loop is live.
 	 *
-	 * Set on an auth rejection or when a private retry window expires. Cleared when a new URL
-	 * or a disable/re-enable starts another sequence, not on a page hide/show.
+	 * Set on an auth rejection, when a private retry window expires, or when {@link versions} names
+	 * one this build cannot offer. Cleared when a new URL or version list, or a disable/re-enable,
+	 * starts another key, not on a page hide/show.
 	 */
 	readonly error: Getter<Error | undefined>;
+
+	/**
+	 * Why the connection is retrying: how its last attempt or session ended, cleared once a
+	 * session serves again or a new URL starts. Mirrors Rust's `Monitor::failure()`.
+	 */
+	readonly failure: Getter<Error | undefined>;
 
 	/**
 	 * The wire transport the current session runs over, or undefined while disconnected.
@@ -150,18 +195,33 @@ export class Connection {
 	 */
 	readonly transport: Getter<TransportType | undefined>;
 
-	/** The current connection's PROBE estimates, or undefined while disconnected. */
+	/** Receive estimates while observed, or undefined while disconnected; peek does not request them. */
 	readonly probe: Getter<ProbeType | undefined>;
+
+	/** The latest transport counters, sampled while observed on a connection supporting getStats. */
+	readonly sample: Getter<SampleType | undefined>;
+
+	/** The current session's liveness, or undefined on a transport that can't probe its peer (WebTransport, qmux-00) or while disconnected. */
+	readonly liveness: Getter<LivenessType | undefined>;
 
 	/**
 	 * The send-side bandwidth allocator for the current URL, or undefined
 	 * while disabled or URL-less.
 	 *
-	 * Every handle on this URL shares the same instance, so publishers reserve
+	 * Every handle on this URL shares the same identity, so publishers reserve
 	 * against one registry. Borrowed, not owned: the type has no close, since
 	 * closing it would starve every other handle.
 	 */
-	readonly bandwidth: Getter<Handle | undefined>;
+	readonly allocator: Getter<Handle | undefined>;
+
+	/**
+	 * The receive-side registry for the current URL, or undefined while disabled or URL-less.
+	 *
+	 * Every handle on this URL shares the same identity, so players watching over one
+	 * connection split its receive estimate instead of each selecting against all of it,
+	 * and their ceilings summed are the PROBE target. Borrowed, not owned: it has no close.
+	 */
+	readonly viewers: Getter<Pick<Viewers, "watch" | "setTarget" | "target"> | undefined>;
 
 	/**
 	 * The origin for the current URL, or undefined while disabled or URL-less.
@@ -174,6 +234,17 @@ export class Connection {
 	readonly origin: Getter<Origin.Table | undefined>;
 
 	/**
+	 * The auth handle every session presents, or undefined while disabled or URL-less.
+	 *
+	 * Every session the connection makes presents the tokens it holds, so a route naming one
+	 * keeps it across a reconnect, and its grant follows the live session. A private
+	 * connection keeps one handle across URL changes, so its tokens go to the new URL, and
+	 * starts another when `versions` changes. A shared connection's is the one every other
+	 * handle on its URL uses, since they share the session.
+	 */
+	readonly auth: Getter<Auth.Handle | undefined>;
+
+	/**
 	 * Settles once this handle is released via {@link close}: `null` on a clean close, or
 	 * the abort {@link Error}. Peek it synchronously (`undefined` while open), observe it
 	 * reactively, or `await` it. Attempt failures live on {@link error} instead.
@@ -183,16 +254,22 @@ export class Connection {
 	}
 
 	#closed = new Once<Error | null>();
+	// Ended with this handle, so whoever answers its dials stops.
+	readonly #dials?: DialsClass;
 	readonly #status = new Signal<ReloadStatus>("disconnected");
-	readonly #established = new Signal<EstablishedType | undefined>(undefined);
-	readonly #probe = new Signal<ProbeType | undefined>(undefined);
+	readonly #established = new Signal<SessionType | undefined>(undefined);
+	readonly #probe = new Signal<Getter<ProbeType | undefined> | undefined>(undefined);
 	readonly #origin = new Signal<Origin.Producer | undefined>(undefined);
-	readonly #bandwidth = new Signal<Handle | undefined>(undefined);
+	readonly #allocator = new Signal<Handle | undefined>(undefined);
+	readonly #viewers = new Signal<Pick<Viewers, "watch" | "setTarget" | "target"> | undefined>(undefined);
+	readonly #auth = new Signal<Auth.Handle | undefined>(undefined);
+	readonly #loop = new Signal<Reload | undefined>(undefined);
 	readonly #error = new Signal<Error | undefined>(undefined);
+	readonly #failure = new Signal<Error | undefined>(undefined);
 	#signals: Effect;
 
 	/**
-	 * Take a handle on the connection for {@link ConnectionProps.url}.
+	 * Take a handle on the connection for the `url` option.
 	 *
 	 * Dials immediately when a URL is given and `enabled` is not false; otherwise waits for
 	 * the signals to say go. The handle owns nothing but its own share: {@link close}
@@ -200,19 +277,35 @@ export class Connection {
 	 * (plus the linger window) wants them.
 	 */
 	constructor(props?: ConnectionProps) {
+		const given = props?.versions;
+		// A plain list is checked and copied now, so a bad name throws here and mutating the array
+		// later changes nothing. A live list is checked as it changes, failing on `error`.
+		const fixed = normalizeVersions({ ...props, versions: Array.isArray(given) ? given : undefined });
 		refuse(props);
 		this.#signals = new Effect();
+		if (props?.tokens instanceof DialsClass) {
+			// One connection answers them: another would sign for this one's dials.
+			if (props.tokens.claimed) throw new TypeError("these dials already serve another connection");
+			this.#dials = props.tokens;
+		}
 
 		this.url = Signal.from(props?.url);
+		this.versions = Signal.from(Array.isArray(given) ? fixed : given);
 		this.enabled = Signal.from(props?.enabled ?? true);
 		this.status = this.#status;
 		this.error = this.#error;
-		this.probe = this.#probe;
+		this.failure = this.#failure;
+		this.probe = new Follow(this.#probe);
+		this.sample = new Follow(new Derived([this.#loop], (loop) => loop?.sample));
 		this.origin = this.#origin;
-		this.bandwidth = this.#bandwidth;
+		this.allocator = this.#allocator;
+		this.viewers = this.#viewers;
+		this.auth = this.#auth;
 		this.transport = this.#signals.computed((effect) => effect.get(this.#established)?.transport);
-
-		const linger = props?.linger;
+		this.liveness = this.#signals.computed((effect) => {
+			const liveness = effect.get(this.#established)?.liveness;
+			return liveness && effect.get(liveness);
+		});
 
 		// Key on the serialized URL: URL objects use identity equality, and an equivalent
 		// instance must not release and redial.
@@ -220,6 +313,8 @@ export class Connection {
 
 		if (props && (props.share === false || requiresPrivate(props))) {
 			this.#runPrivate(props, href);
+			// Only once nothing above threw, so a rejected config leaves the dials free.
+			this.#dials?.claim();
 			return;
 		}
 
@@ -227,18 +322,27 @@ export class Connection {
 			if (!effect.get(this.enabled)) return;
 			const key = effect.get(href);
 			if (!key) return;
+			const versions = offered(effect.get(this.versions));
+			if (versions instanceof TypeError) {
+				effect.set(this.#error, versions, undefined);
+				return;
+			}
 
-			const lease = acquire(key, linger);
+			const lease = acquire(key, versions);
 			effect.cleanup(lease.release);
 
 			effect.set(this.#origin, lease.origin, undefined);
-			effect.set(this.#bandwidth, lease.connection.bandwidth, undefined);
+			effect.set(this.#allocator, lease.connection.allocator, undefined);
+			effect.set(this.#viewers, lease.connection.viewers, undefined);
+			effect.set(this.#auth, lease.connection.auth, undefined);
+			effect.set(this.#loop, lease.connection, undefined);
 
 			// Proxy the shared loop's outputs, so this handle reads like its own connection.
 			effect.run((nested) => nested.set(this.#status, nested.get(lease.connection.status), "disconnected"));
 			effect.run((nested) => nested.set(this.#established, nested.get(lease.connection.established), undefined));
-			effect.run((nested) => nested.set(this.#probe, nested.get(lease.connection.probe), undefined));
+			effect.run((nested) => nested.set(this.#probe, lease.connection.probe, undefined));
 			effect.run((nested) => nested.set(this.#error, nested.get(lease.connection.error), undefined));
+			effect.run((nested) => nested.set(this.#failure, nested.get(lease.connection.failure), undefined));
 		});
 	}
 
@@ -247,46 +351,79 @@ export class Connection {
 		const origin = props.consume ?? new Origin.Producer();
 		if (owned) this.#signals.cleanup(() => origin.close());
 
-		const loop = new Reload({
-			url: this.url,
-			enabled: this.enabled,
-			publish: props.publish ?? (owned ? origin.consume() : undefined),
-			consume: origin,
-			webtransport: props.webtransport,
-			websocket: props.websocket,
-			discovery: props.discovery,
-			// A handle nobody watches wants unlimited retries; an auth rejection still
-			// stops this URL, and a new one starts another sequence.
-			delay: { timeout: Time.Milli(0), ...props.delay },
-			goaway: props.goaway,
-		});
-		this.#signals.cleanup(() => loop.close());
+		const publish = props.publish ?? (owned ? origin.consume() : undefined);
 
-		this.#signals.run((effect) => {
-			if (!effect.get(this.enabled) || !effect.get(href)) return;
-			effect.set(this.#origin, origin, undefined);
-			effect.set(this.#bandwidth, loop.bandwidth, undefined);
-		});
-		this.#signals.run((effect) => effect.set(this.#status, effect.get(loop.status), "disconnected"));
-		this.#signals.run((effect) => effect.set(this.#established, effect.get(loop.established), undefined));
-		this.#signals.run((effect) => effect.set(this.#probe, effect.get(loop.probe), undefined));
-		this.#signals.run((effect) => effect.set(this.#error, effect.get(loop.error), undefined));
+		// The origin spans version changes; only the loop dialing it is replaced. Each loop is built
+		// synchronously, not in an effect a microtask later, so its hold on `consume` is in place
+		// before a watcher created alongside could sync on an empty table.
+		let stop: (() => void) | undefined;
+		const start = (list: readonly string[] | undefined) => {
+			stop?.();
+			const signals = new Effect();
+			stop = () => signals.close();
+
+			const versions = offered(list);
+			if (versions instanceof TypeError) {
+				signals.run((effect) => effect.set(this.#error, versions, undefined));
+				return;
+			}
+
+			const loop = new Reload({
+				url: this.url,
+				enabled: this.enabled,
+				publish,
+				consume: origin,
+				versions,
+				webtransport: props.webtransport,
+				websocket: props.websocket,
+				backoff: props.backoff,
+				timeout: props.timeout,
+				cost: props.cost,
+				goaway: props.goaway,
+				tokens: props.tokens,
+				urlAuth: props.urlAuth,
+			});
+			signals.cleanup(() => loop.close());
+
+			signals.run((effect) => {
+				if (!effect.get(this.enabled) || !effect.get(href)) return;
+				effect.set(this.#origin, origin, undefined);
+				effect.set(this.#allocator, loop.allocator, undefined);
+				effect.set(this.#viewers, loop.viewers, undefined);
+				effect.set(this.#auth, loop.auth, undefined);
+				effect.set(this.#loop, loop, undefined);
+			});
+			signals.run((effect) => effect.set(this.#status, effect.get(loop.status), "disconnected"));
+			signals.run((effect) => effect.set(this.#established, effect.get(loop.established), undefined));
+			signals.run((effect) => effect.set(this.#probe, loop.probe, undefined));
+			signals.run((effect) => effect.set(this.#error, effect.get(loop.error), undefined));
+			signals.run((effect) => effect.set(this.#failure, effect.get(loop.failure), undefined));
+		};
+		start(this.versions.peek());
+		this.#signals.cleanup(this.versions.subscribe(start));
+		this.#signals.cleanup(() => stop?.());
 	}
 
 	/**
-	 * Subscribe to broadcast announcements matching `scope`, spanning reconnects
+	 * Subscribe to broadcast announcements at or beneath `prefix`, spanning reconnects
 	 * and URL switches: a switch retracts everything from
 	 * the old relay's origin, then the new one's arrivals stream in.
 	 */
-	announced(scope: Path.Pattern = Path.Pattern.all(), options?: Announce.Options): Announce.Consumer {
-		const producer = new Announce.Producer();
-		const consumer = producer.consume();
+	announced(prefix: Path.Valid = Path.empty(), options?: Announce.Options): Announce.Consumer {
+		return list(this.routes(prefix, options));
+	}
 
-		// Closing the consumer closes the shared state, so stop appending after that.
-		let closed = false;
-		void consumer.closed.then(() => {
-			closed = true;
-		});
+	/**
+	 * Every route change at or beneath `prefix`, spanning reconnects like {@link announced}.
+	 *
+	 * @internal
+	 */
+	routes(prefix: Path.Valid = Path.empty(), options?: Announce.Options): Routes {
+		// Throw here: inside the effect below, a refused prefix would leave the listing open and empty.
+		Path.Prefix.parse(prefix);
+		Path.encode(prefix);
+		const producer = new AnnounceProducer();
+		const consumer = producer.consume();
 
 		// A child of this handle's scope rather than a standalone Effect it merely cleans up
 		// after: the disposer run() hands back also drops itself from the parent, so opening
@@ -294,84 +431,135 @@ export class Connection {
 		// until the whole handle closes.
 		const stop = this.#signals.run((effect) => {
 			const origin = effect.get(this.#origin);
-			if (!origin) return;
-
-			const upstream = origin.announced(scope, options);
-			effect.cleanup(() => upstream.close());
-
-			// Track what this origin announced so a URL switch retracts it; the last
-			// event rides along for the retraction.
-			const active = new Map<Path.Valid, Announce.Update>();
-
-			effect.spawn(async () => {
-				try {
-					for (;;) {
-						const entry = await effect.race(upstream.next());
-						if (!entry) break;
-						if (Announce.isActive(entry.kind)) active.set(entry.prefix, entry);
-						else active.delete(entry.prefix);
-						producer.append(entry);
-					}
-				} finally {
-					if (!closed) {
-						for (const entry of active.values()) {
-							producer.append({ ...entry, kind: "retracted" });
-						}
-					}
-				}
-			});
+			if (!origin) {
+				// Like a reconnecting loop's origin: behind while enabled with nothing to deliver.
+				if (effect.get(this.enabled)) producer.behind();
+				else producer.synced();
+				return;
+			}
+			let routes: Routes;
+			try {
+				routes = origin.routes(prefix, options);
+			} catch (err) {
+				// The origin's root can still push the prefix past the wire limits: end the listing with why.
+				producer.close(err instanceof Error ? err : new Error(String(err)));
+				return;
+			}
+			// A URL switch retracts what the old origin announced.
+			pumpAnnounced(effect, routes, producer);
 		});
 
-		void consumer.closed.then(stop);
+		closeUnwanted(producer);
+		void producer.closed.then(stop);
 
 		return consumer;
 	}
 
 	/** Snapshot the live connection's transport counters, or undefined while disconnected. */
+	// fallow-ignore-next-line unused-class-member
 	async stats(): Promise<StatsType | undefined> {
 		return this.#established.peek()?.stats();
 	}
 
 	/**
-	 * Release this handle. The shared connection closes once its last handle is gone and
-	 * the linger window passes; other handles on the URL are unaffected. Idempotent.
+	 * Resolve once the peer first answers the latest {@link ConnectionProps.tokens}, as Rust's
+	 * `Tokens::poll_answered` does: each token the latest set newly presented, or the initial
+	 * ones before any set, is granted in band, or is the connection credential a dial carried and
+	 * the peer accepted. A token the set kept, the connection credential included, counts only
+	 * once the peer refuses it, and nothing is re-checked after the answer. A set replaced before
+	 * its answer moves the wait to the new one, and a connection with no tokens answers at once.
+	 *
+	 * An app that re-signs its credential for each dial can end the connection on a refusal by
+	 * aborting its {@link auth} handle, which makes the loop give up with that error.
+	 *
+	 * Waits while no connection is held, such as before a URL is set.
+	 *
+	 * @throws The peer's refusal, an `Unsupported` error when the session cannot carry a token in
+	 * band, the connection's end such as an abort of its auth handle, or the failure that stopped
+	 * it retrying its URL while no session answered, such as a refused first dial.
+	 */
+	async answered(): Promise<void> {
+		for (;;) {
+			const closed = this.#closed.peek();
+			if (closed !== undefined) throw closed ?? new Error("connection closed");
+			const loop = this.#loop.peek();
+			// A new loop, such as one a version change built, restarts the wait.
+			const { promise: moved, resolve } = Promise.withResolvers<"moved">();
+			const stop = this.#loop.changed(() => resolve("moved"));
+			// Closing this handle ends the wait, even with no loop to notice.
+			const closing = this.#closed.changed(() => resolve("moved"));
+			try {
+				const answered = loop?.answered().then(() => "answered" as const);
+				if ((await Promise.race(answered ? [answered, moved] : [moved])) === "answered") return;
+			} finally {
+				stop();
+				closing();
+			}
+		}
+	}
+
+	/**
+	 * Release this handle. The shared connection drains and closes once its last handle is
+	 * gone and the linger window passes; other handles on the URL are unaffected. Idempotent.
 	 */
 	close(abort?: Error): void {
 		this.#signals.close();
+		this.#dials?.close();
 		if (this.#closed.peek() === undefined) this.#closed.set(abort ?? null);
 	}
 }
 
 /** Types on {@link Connection}: the handle is the class, these are its associated types. */
+// fallow-ignore-file unused-namespace-member
 export namespace Connection {
-	/** Options for {@link Connection}. */
+	/** Options for {@link Connection}. @reexport */
 	export type Props = ConnectionProps;
-	/** Options for {@link Connection.connect}. */
+	/** Options for {@link Connection.connect}. @reexport */
 	export type ConnectProps = ConnectPropsType;
-	/** Options for {@link Connection.accept}. */
+	/** Options for {@link Connection.accept}. @reexport */
 	export type AcceptProps = AcceptPropsType;
-	/** Backoff settings for a private reconnect loop. */
-	export type Backoff = ReloadDelay;
-	/** How a connection reacts to the relay's GOAWAY. */
-	export type Goaway = GoawayProps;
-	/** What to do with the URI a relay names in its GOAWAY. */
+	/** Backoff settings for a private reconnect loop. @reexport */
+	export type Backoff = BackoffType;
+	/** How a connection hands over to a new session after the relay's GOAWAY. @reexport */
+	export type Handover = HandoverType;
+	/** What to do with the URI a relay names in its GOAWAY. @reexport */
 	export type Redirect = RedirectType;
-	/** Current state of a {@link Connection}. */
+	/** A relay's GOAWAY as a session received it. @reexport */
+	export type Goaway = GoawayType;
+	/** Current state of a {@link Connection}. @reexport */
 	export type Status = ReloadStatus;
-	/** The current connection's PROBE estimates. */
+	/** The current connection's PROBE estimates. @reexport */
 	export type Probe = ProbeType;
-	/** A point-in-time snapshot of the transport's counters. */
+	/** A point-in-time snapshot of the transport's counters. @reexport */
 	export type Stats = StatsType;
-	/** The wire transport a session runs over. */
+	/** Transport counters with their sampling instant. @reexport */
+	export type Sample = SampleType;
+	/** The wire transport a session runs over. @reexport */
 	export type Transport = TransportType;
-	/** Tuning for the WebSocket fallback. */
+	/** Tuning for the WebSocket fallback. @reexport */
 	export type WebSocketProps = WebSocketPropsType;
-	/** WebTransport options, including friendlier certificate pinning. */
+	/** Whether a session heard from its peer within twice its probe interval. @reexport */
+	export type Liveness = LivenessType;
+	/** WebTransport options, including friendlier certificate pinning. @reexport */
 	export type WebTransportProps = WebTransportPropsType;
-	/** A server certificate hash used to pin a self-signed server. */
+	/** A server certificate hash used to pin a self-signed server. @reexport */
 	export type CertificateHash = CertificateHashType;
-	/** An established one-shot session. */
-	export type Established = EstablishedType;
+	/** An established MoQ session, as a one-shot connect or accept returns it. @reexport */
+	export type Session = SessionType;
+	/** Tokens a connection asks for at each dial. @reexport */
+	export type Dials = DialsClass;
+	/** One dial waiting for its tokens. @reexport */
+	export type Dial = DialType;
+}
+
+/** The checked copy of `versions` to dial with, or why it cannot be offered. */
+function offered(versions: readonly string[] | undefined): string[] | undefined | TypeError {
+	try {
+		return versions === undefined ? undefined : checkVersions(versions);
+	} catch (err) {
+		if (err instanceof TypeError) return err;
+		throw err;
+	}
 }
 
 /** Throw if `props` cannot be honored, rather than silently dropping them. */
@@ -379,6 +567,7 @@ function refuse(props?: ConnectionProps): void {
 	if (!props) return;
 
 	const extra = props as ConnectionProps & { transport?: unknown; signal?: unknown };
+	if ("discovery" in props) throw new TypeError(DISCOVERY_REMOVED);
 	if (extra.transport) {
 		throw new Error("a supplied transport cannot reconnect; call Connection.connect() instead");
 	}
@@ -400,14 +589,23 @@ function refuse(props?: ConnectionProps): void {
 	if (props.websocket !== undefined) {
 		throw new Error("websocket options cannot be shared; pass share: false");
 	}
-	if (props.discovery !== undefined) {
-		throw new Error("discovery cannot be shared; pass share: false");
+	if (props.backoff !== undefined) {
+		throw new Error("backoff cannot be shared; pass share: false");
 	}
-	if (props.delay !== undefined) {
-		throw new Error("delay cannot be shared; pass share: false");
+	if (props.tokens !== undefined) {
+		throw new Error("tokens cannot be shared; pass share: false");
+	}
+	if (props.urlAuth) {
+		throw new Error("urlAuth cannot be shared; pass share: false");
+	}
+	if (props.timeout !== undefined) {
+		throw new Error("timeout cannot be shared; pass share: false");
 	}
 	if (props.goaway !== undefined) {
 		throw new Error("goaway cannot be shared; pass share: false");
+	}
+	if (props.cost !== undefined) {
+		throw new Error("cost cannot be shared; pass share: false");
 	}
 }
 
@@ -416,9 +614,12 @@ function requiresPrivate(props: ConnectionProps): boolean {
 	return (
 		props.webtransport !== undefined ||
 		props.websocket !== undefined ||
-		props.discovery !== undefined ||
-		props.delay !== undefined ||
+		props.backoff !== undefined ||
+		props.tokens !== undefined ||
+		props.urlAuth === true ||
+		props.timeout !== undefined ||
 		props.goaway !== undefined ||
+		props.cost !== undefined ||
 		props.publish !== undefined ||
 		props.consume !== undefined
 	);
@@ -426,35 +627,37 @@ function requiresPrivate(props: ConnectionProps): boolean {
 
 /** One shared connection and the handles keeping it alive. */
 interface Entry {
-	/** The pool key: the dialed URL, which a GOAWAY redirect moves. */
+	/** The pool key: the dialed URL and versions, moved together on GOAWAY. */
 	key: string;
 	origin: Origin.Producer;
 	connection: Reload;
 	refs: number;
-	linger: Time.Milli;
-	timer?: ReturnType<typeof setTimeout>;
+	timer?: () => void;
 }
 
 /** The process-wide pool backing {@link Connection}. */
 const pool = new Map<string, Entry>();
 
-/** Take a reference on the shared entry for `key`, creating it on first use. */
-function acquire(key: string, linger?: Time.Milli): Entry & { release: () => void } {
+// Preserve the ordered versions when a redirect moves the URL.
+function poolKey(url: string, versions?: readonly string[]): string {
+	return JSON.stringify([url, versions]);
+}
+
+/** Take a reference on the shared entry, creating it on first use. */
+function acquire(url: string, versions?: readonly string[]): Entry & { release: () => void } {
+	const key = poolKey(url, versions);
 	let entry = pool.get(key);
 	if (!entry) {
 		const origin = new Origin.Producer();
 		const connection = new Reload({
-			url: new URL(key),
+			url: new URL(url),
+			versions,
 			enabled: true,
 			publish: origin.consume(),
 			consume: origin,
-			// Nobody observes a shared loop's `closed`, so giving up would strand every handle
-			// on this URL offline until the page reloads. Retry for as long as the entry lives
-			// instead; an auth rejection still stops this URL, and evicts below.
-			delay: { timeout: Time.Milli(0) },
 		});
 
-		const created: Entry = { key, origin, connection, refs: 0, linger: linger ?? LINGER_MS };
+		const created: Entry = { key, origin, connection, refs: 0 };
 
 		// The loop only stops on a peer saying these credentials will never work, or on a
 		// GOAWAY redirect it refused. Drop the entry so a later handle dials fresh rather
@@ -464,14 +667,17 @@ function acquire(key: string, linger?: Time.Milli): Entry & { release: () => voi
 			if (err !== undefined && pool.get(created.key) === created) pool.delete(created.key);
 		});
 
-		// An accepted redirect moves the entry to the URL it now dials, so a later handle
-		// configured with that URL shares it, and one asking for the old URL dials fresh.
-		// A live entry already at the target wins: this one leaves the pool and serves only
-		// the handles it has until they release it.
+		// The entry follows the URL its loop dials: an accepted redirect moves it to the
+		// target, so a later handle configured with that URL shares it and one asking for
+		// the old URL dials fresh, and a dead target's dropped redirect moves it back to the
+		// configured URL. A live entry already at the new key wins: this one leaves the pool
+		// and serves only the handles it has until they release it.
+		const configured = key;
 		connection.redirect.subscribe((redirect) => {
-			if (!redirect || redirect.href === created.key) return;
+			const key = redirect ? poolKey(redirect.href, versions) : configured;
+			if (key === created.key) return;
 			if (pool.get(created.key) === created) pool.delete(created.key);
-			created.key = redirect.href;
+			created.key = key;
 			if (!pool.has(created.key)) pool.set(created.key, created);
 		});
 
@@ -480,10 +686,9 @@ function acquire(key: string, linger?: Time.Milli): Entry & { release: () => voi
 	}
 
 	const taken = entry;
-	taken.linger = Time.Milli(Math.max(taken.linger, linger ?? LINGER_MS));
 	taken.refs += 1;
 	if (taken.timer !== undefined) {
-		clearTimeout(taken.timer);
+		taken.timer();
 		taken.timer = undefined;
 	}
 
@@ -497,14 +702,16 @@ function acquire(key: string, linger?: Time.Milli): Entry & { release: () => voi
 			taken.refs -= 1;
 			if (taken.refs > 0) return;
 
-			taken.timer = setTimeout(() => {
-				if (pool.get(taken.key) === taken) pool.delete(taken.key);
-				taken.connection.close();
-				taken.origin.close();
-			}, taken.linger);
-
 			// Don't hold a Node process open for a connection nobody is using.
-			(taken.timer as { unref?: () => void }).unref?.();
+			taken.timer = after(
+				LINGER,
+				() => {
+					if (pool.get(taken.key) === taken) pool.delete(taken.key);
+					taken.connection.close();
+					taken.origin.close();
+				},
+				{ ref: false },
+			);
 		},
 	};
 }
@@ -520,7 +727,7 @@ export function resetShared(): void {
 	const entries = [...pool.values()];
 	pool.clear();
 	for (const entry of entries) {
-		if (entry.timer !== undefined) clearTimeout(entry.timer);
+		entry.timer?.();
 		entry.connection.close();
 		entry.origin.close();
 	}

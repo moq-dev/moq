@@ -9,9 +9,9 @@
 //! here, so the ioctl sequence, the buffer pool, and the plane arithmetic are
 //! written once.
 //!
-//! Built on the raw layer of the `moq_v4l` crate that the camera capture path
-//! already uses: `moq_v4l::sys` supplies the `videodev2.h` structs and
-//! `moq_v4l::v4l2::vidioc` the request codes, so nothing here hand-rolls a struct
+//! Built on the raw layer of the `kodecs-v4l` crate that the camera capture path
+//! already uses: `kodecs_v4l::sys` supplies the `videodev2.h` structs and
+//! `kodecs_v4l::v4l2::vidioc` the request codes, so nothing here hand-rolls a struct
 //! offset.
 //!
 //! The driver, not the caller, decides the raw layout. `VIDIOC_S_FMT` is a
@@ -28,19 +28,22 @@ use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::time::Duration;
 
-use moq_v4l::sys::{
+use kodecs_v4l::sys::{
 	V4L2_BUF_FLAG_ERROR, V4L2_BUF_FLAG_LAST, V4L2_CAP_DEVICE_CAPS, V4L2_CAP_STREAMING, V4L2_CAP_VIDEO_M2M,
 	V4L2_CAP_VIDEO_M2M_MPLANE, V4L2_CTRL_FLAG_DISABLED, V4L2_EVENT_SOURCE_CHANGE, V4L2_SEL_TGT_COMPOSE, timeval,
 	v4l2_buf_type_V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, v4l2_buf_type_V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, v4l2_buffer,
-	v4l2_capability, v4l2_colorspace_V4L2_COLORSPACE_REC709, v4l2_colorspace_V4L2_COLORSPACE_SMPTE170M, v4l2_control,
-	v4l2_decoder_cmd, v4l2_encoder_cmd, v4l2_event, v4l2_event_subscription, v4l2_field_V4L2_FIELD_NONE, v4l2_fmtdesc,
-	v4l2_format, v4l2_memory_V4L2_MEMORY_MMAP, v4l2_plane, v4l2_quantization_V4L2_QUANTIZATION_FULL_RANGE,
+	v4l2_capability, v4l2_colorspace_V4L2_COLORSPACE_470_SYSTEM_BG, v4l2_colorspace_V4L2_COLORSPACE_BT2020,
+	v4l2_colorspace_V4L2_COLORSPACE_REC709, v4l2_colorspace_V4L2_COLORSPACE_SMPTE170M, v4l2_control, v4l2_decoder_cmd,
+	v4l2_encoder_cmd, v4l2_event, v4l2_event_subscription, v4l2_field_V4L2_FIELD_NONE, v4l2_fmtdesc, v4l2_format,
+	v4l2_memory_V4L2_MEMORY_MMAP, v4l2_plane, v4l2_quantization_V4L2_QUANTIZATION_FULL_RANGE,
 	v4l2_quantization_V4L2_QUANTIZATION_LIM_RANGE, v4l2_queryctrl, v4l2_requestbuffers, v4l2_selection,
-	v4l2_streamparm, v4l2_xfer_func_V4L2_XFER_FUNC_709, v4l2_ycbcr_encoding_V4L2_YCBCR_ENC_601,
-	v4l2_ycbcr_encoding_V4L2_YCBCR_ENC_709,
+	v4l2_streamparm, v4l2_xfer_func_V4L2_XFER_FUNC_709, v4l2_xfer_func_V4L2_XFER_FUNC_SMPTE2084,
+	v4l2_ycbcr_encoding_V4L2_YCBCR_ENC_601, v4l2_ycbcr_encoding_V4L2_YCBCR_ENC_709,
+	v4l2_ycbcr_encoding_V4L2_YCBCR_ENC_BT2020,
 };
-use moq_v4l::v4l2::vidioc;
+use kodecs_v4l::v4l2::vidioc;
 
+use crate::color::{Matrix, Primaries, Range, Transfer};
 use crate::frame::I420;
 use crate::{Color, Error, Size};
 
@@ -167,9 +170,6 @@ pub(crate) struct Format {
 
 /// How to recognize the M2M node for one codec, since node numbering is per SoC.
 pub(crate) struct Role {
-	/// Environment variable naming a node directly, for a driver whose format
-	/// enumeration doesn't match what it can actually do.
-	pub env: &'static str,
 	/// Fourccs the OUTPUT queue has to accept, any one of them.
 	pub input: &'static [u32],
 	/// Fourccs the CAPTURE queue has to produce, any one of them.
@@ -181,16 +181,17 @@ pub(crate) struct Role {
 ///
 /// The path is per SoC (`/dev/video11` encodes on a Raspberry Pi, and other SoCs
 /// number theirs differently), so the node is identified by what it converts
-/// rather than by a table of guesses. `role.env` overrides the search.
-pub(crate) fn open(role: &Role) -> Result<Device, Error> {
-	if let Ok(path) = std::env::var(role.env) {
-		let device = Device::open(Path::new(&path))?;
+/// rather than by a table of guesses. A `named` node skips the search, for a
+/// driver whose format enumeration doesn't match what it can actually do.
+pub(crate) fn open(role: &Role, named: Option<&Path>) -> Result<Device, Error> {
+	if let Some(path) = named {
+		let device = Device::open(path)?;
 		device.check(role)?;
 		return Ok(device);
 	}
 
-	let mut nodes = moq_v4l::context::enum_devices();
-	nodes.sort_by_key(moq_v4l::context::Node::index);
+	let mut nodes = kodecs_v4l::context::enum_devices();
+	nodes.sort_by_key(kodecs_v4l::context::Node::index);
 
 	let mut refused = Vec::new();
 	for node in nodes {
@@ -203,11 +204,10 @@ pub(crate) fn open(role: &Role) -> Result<Device, Error> {
 		}
 	}
 
-	Err(Error::Codec(anyhow::anyhow!(
-		"no V4L2 M2M node converts {} to {} (set {} to name one; tried {})",
+	Err(Error::codec(anyhow::anyhow!(
+		"no V4L2 M2M node converts {} to {} (name one in the config; tried {})",
 		join_fourcc(role.input),
 		join_fourcc(role.output),
-		role.env,
 		match refused.is_empty() {
 			true => "no nodes".to_owned(),
 			false => refused.join(", "),
@@ -242,7 +242,7 @@ impl Device {
 			.write(true)
 			.custom_flags(libc::O_NONBLOCK)
 			.open(path)
-			.map_err(|err| Error::Codec(anyhow::anyhow!("{}: open: {err}", path.display())))?;
+			.map_err(|err| Error::codec(anyhow::anyhow!("{}: open: {err}", path.display())))?;
 
 		let device = Self {
 			file,
@@ -257,12 +257,12 @@ impl Device {
 				0 => "not an M2M device",
 				_ => "single-planar M2M only",
 			};
-			return Err(Error::Codec(anyhow::anyhow!("{}: {what}", path.display())));
+			return Err(Error::codec(anyhow::anyhow!("{}: {what}", path.display())));
 		}
 		// Everything below streams MMAP buffers, so a node without streaming I/O is
 		// the wrong node however its formats enumerate.
 		if caps & V4L2_CAP_STREAMING == 0 {
-			return Err(Error::Codec(anyhow::anyhow!("{}: no streaming I/O", path.display())));
+			return Err(Error::codec(anyhow::anyhow!("{}: no streaming I/O", path.display())));
 		}
 		Ok(device)
 	}
@@ -272,7 +272,7 @@ impl Device {
 		for (dir, wanted) in [(Dir::Output, role.input), (Dir::Capture, role.output)] {
 			let offered = self.formats(dir)?;
 			if !wanted.iter().any(|code| offered.contains(code)) {
-				return Err(Error::Codec(anyhow::anyhow!(
+				return Err(Error::codec(anyhow::anyhow!(
 					"offers {} where {} is needed",
 					join_fourcc(&offered),
 					join_fourcc(wanted)
@@ -295,12 +295,12 @@ impl Device {
 	unsafe fn ioctl<T>(&self, request: vidioc::_IOC_TYPE, arg: &mut T) -> std::io::Result<()> {
 		// SAFETY: the caller guarantees `arg` matches `request`, and the pointer
 		// stays valid for the call, which is the only thing the kernel needs.
-		unsafe { moq_v4l::v4l2::ioctl(self.file.as_raw_fd(), request, (arg as *mut T).cast()) }
+		unsafe { kodecs_v4l::v4l2::ioctl(self.file.as_raw_fd(), request, (arg as *mut T).cast()) }
 	}
 
 	/// Wrap an ioctl failure with the node and the operation that failed.
 	fn err(&self, what: impl std::fmt::Display, err: std::io::Error) -> Error {
-		Error::Codec(anyhow::anyhow!("{}: {what}: {err}", self.path.display()))
+		Error::codec(anyhow::anyhow!("{}: {what}: {err}", self.path.display()))
 	}
 
 	/// The capabilities of this node specifically, rather than of the driver as a
@@ -375,25 +375,27 @@ impl Device {
 				pix.plane_fmt[0].sizeimage = sizeimage;
 			}
 			if let Some(color) = request.color {
-				let (colorspace, ycbcr) = match color {
-					// SMPTE 170M primaries and matrix with the BT.709 transfer curve,
-					// the same triple the other backends emit: the two curves are
-					// defined identically and only 709 has a name everywhere.
-					Color::Bt601Limited | Color::Bt601Full => (
-						v4l2_colorspace_V4L2_COLORSPACE_SMPTE170M,
-						v4l2_ycbcr_encoding_V4L2_YCBCR_ENC_601,
-					),
-					Color::Bt709Limited | Color::Bt709Full => (
-						v4l2_colorspace_V4L2_COLORSPACE_REC709,
-						v4l2_ycbcr_encoding_V4L2_YCBCR_ENC_709,
-					),
+				// V4L2 names the primaries by colorspace and has no HLG curve.
+				pix.colorspace = match color.primaries {
+					Primaries::Smpte170m => v4l2_colorspace_V4L2_COLORSPACE_SMPTE170M,
+					Primaries::Bt470bg => v4l2_colorspace_V4L2_COLORSPACE_470_SYSTEM_BG,
+					Primaries::Bt709 => v4l2_colorspace_V4L2_COLORSPACE_REC709,
+					Primaries::Bt2020 => v4l2_colorspace_V4L2_COLORSPACE_BT2020,
 				};
-				pix.colorspace = colorspace;
+				let ycbcr = match color.matrix {
+					Matrix::Bt601 => v4l2_ycbcr_encoding_V4L2_YCBCR_ENC_601,
+					Matrix::Bt709 => v4l2_ycbcr_encoding_V4L2_YCBCR_ENC_709,
+					Matrix::Bt2020 => v4l2_ycbcr_encoding_V4L2_YCBCR_ENC_BT2020,
+				};
 				pix.__bindgen_anon_1.ycbcr_enc = ycbcr as u8;
-				pix.xfer_func = v4l2_xfer_func_V4L2_XFER_FUNC_709 as u8;
-				pix.quantization = match color.limited() {
-					true => v4l2_quantization_V4L2_QUANTIZATION_LIM_RANGE as u8,
-					false => v4l2_quantization_V4L2_QUANTIZATION_FULL_RANGE as u8,
+				pix.xfer_func = match color.transfer {
+					Transfer::Bt709 => v4l2_xfer_func_V4L2_XFER_FUNC_709,
+					Transfer::Pq => v4l2_xfer_func_V4L2_XFER_FUNC_SMPTE2084,
+					Transfer::Hlg => return Err(Error::Unsupported("V4L2 cannot signal the HLG transfer".into())),
+				} as u8;
+				pix.quantization = match color.range {
+					Range::Limited => v4l2_quantization_V4L2_QUANTIZATION_LIM_RANGE as u8,
+					Range::Full => v4l2_quantization_V4L2_QUANTIZATION_FULL_RANGE as u8,
 				};
 			}
 		}
@@ -483,7 +485,8 @@ impl Device {
 		}
 	}
 
-	/// Read a control the driver computes rather than one we set.
+	/// Read a control's current value: one the driver computes, or one we set as
+	/// the driver clamped it.
 	pub(crate) fn control(&self, id: u32) -> Result<i32, Error> {
 		let mut control = v4l2_control { id, value: 0 };
 		// SAFETY: `VIDIOC_G_CTRL` takes a `v4l2_control`.
@@ -493,7 +496,7 @@ impl Device {
 	}
 
 	/// Declare the input framerate, which rate control uses to spend the bitrate.
-	pub(crate) fn set_framerate(&self, dir: Dir, framerate: crate::Rate) -> Result<(), Error> {
+	pub(crate) fn set_framerate(&self, dir: Dir, framerate: crate::FrameRate) -> Result<(), Error> {
 		let mut parm = v4l2_streamparm::zeroed();
 		parm.type_ = dir.buf_type();
 		// SAFETY: the buffer type just written picks the arm the driver reads, so
@@ -638,6 +641,10 @@ impl Device {
 		// A negative return is `EINTR` or `ENOMEM` and leaves `revents` untouched,
 		// so there is nothing to read and the caller's own deadline still bounds it.
 		if ready > 0 && event.revents & (libc::POLLIN | libc::POLLOUT | libc::POLLPRI) == 0 {
+			#[expect(
+				clippy::disallowed_methods,
+				reason = "the device thread runs outside any runtime, so it blocks on the host clock"
+			)]
 			std::thread::sleep(timeout);
 		}
 	}
@@ -658,7 +665,7 @@ impl Drop for Mapping {
 	fn drop(&mut self) {
 		// SAFETY: the pointer and length are what `mmap` returned and this is the
 		// only owner, so nothing can still be reading the region.
-		let _ = unsafe { moq_v4l::v4l2::munmap(self.ptr.as_ptr().cast(), self.len) };
+		let _ = unsafe { kodecs_v4l::v4l2::munmap(self.ptr.as_ptr().cast(), self.len) };
 	}
 }
 
@@ -704,7 +711,7 @@ impl Queue {
 				// this plane, on an mmap queue, so `m` holds `mem_offset`. The length
 				// is the one it reported alongside.
 				let ptr = unsafe {
-					moq_v4l::v4l2::mmap(
+					kodecs_v4l::v4l2::mmap(
 						std::ptr::null_mut(),
 						len,
 						libc::PROT_READ | libc::PROT_WRITE,
@@ -779,9 +786,10 @@ impl Queue {
 	///
 	/// An M2M driver copies the OUTPUT timestamp onto the CAPTURE buffer its work
 	/// comes out on, so this is how a frame's presentation time survives a codec
-	/// that pipelines.
+	/// that pipelines. A buffer the driver refuses goes back on the free list,
+	/// since it is still ours, rather than leaving the pool one smaller.
 	pub(crate) fn queue(
-		&self,
+		&mut self,
 		device: &Device,
 		index: u32,
 		bytesused: &[u32],
@@ -805,8 +813,10 @@ impl Queue {
 
 		// SAFETY: `VIDIOC_QBUF` takes a `v4l2_buffer`, whose plane array is the one
 		// above, valid for the call and long enough for `buffer.length`.
-		unsafe { device.ioctl(vidioc::VIDIOC_QBUF, &mut buffer) }
-			.map_err(|err| device.err(format_args!("QBUF {index}"), err))
+		unsafe { device.ioctl(vidioc::VIDIOC_QBUF, &mut buffer) }.map_err(|err| {
+			self.free.push_back(index);
+			device.err(format_args!("QBUF {index}"), err)
+		})
 	}
 
 	/// Take back a buffer the driver has finished with.
@@ -866,19 +876,22 @@ impl Queue {
 		Ok(())
 	}
 
-	/// Stop and restart a queue, taking every buffer back from the driver.
-	pub(crate) fn restart(&mut self, device: &Device) -> Result<(), Error> {
-		if self.streaming {
-			device.stream(self.dir, false)?;
-			self.streaming = false;
-		}
+	/// Stop the queue, taking every buffer back from the driver.
+	///
+	/// Issued even on a queue that never streamed: buffers queued ahead of a
+	/// `STREAMON` that failed are still the driver's, and `STREAMOFF` is what
+	/// hands them back.
+	pub(crate) fn stop(&mut self, device: &Device) -> Result<(), Error> {
+		device.stream(self.dir, false)?;
+		self.streaming = false;
 		self.free = (0..self.buffers.len() as u32).collect();
-		self.stream_on(device)
+		Ok(())
 	}
 
-	/// Whether the queue has been started.
-	pub(crate) fn streaming(&self) -> bool {
-		self.streaming
+	/// Stop and restart a queue, taking every buffer back from the driver.
+	pub(crate) fn restart(&mut self, device: &Device) -> Result<(), Error> {
+		self.stop(device)?;
+		self.stream_on(device)
 	}
 
 	/// Buffers currently owned by the driver.
@@ -1058,7 +1071,7 @@ impl Planes {
 		let size = rect.size;
 		size.validate("V4L2 4:2:0 frame")?;
 		if rect.left + size.width > format.size.width || rect.top + size.height > format.size.height {
-			return Err(Error::Codec(anyhow::anyhow!(
+			return Err(Error::codec(anyhow::anyhow!(
 				"V4L2 negotiated {} for a {size} picture at {},{}",
 				format.size,
 				rect.left,
@@ -1074,7 +1087,7 @@ impl Planes {
 			NV12 | NV12M => true,
 			YUV420 | YUV420M => false,
 			other => {
-				return Err(Error::Codec(anyhow::anyhow!(
+				return Err(Error::codec(anyhow::anyhow!(
 					"V4L2 chose the unsupported raw format {}",
 					name(other)
 				)));
@@ -1084,7 +1097,7 @@ impl Planes {
 		let luma = *format
 			.planes
 			.first()
-			.ok_or_else(|| Error::Codec(anyhow::anyhow!("V4L2 reported a format with no planes")))?;
+			.ok_or_else(|| Error::codec(anyhow::anyhow!("V4L2 reported a format with no planes")))?;
 		let stride = luma.stride.max(format.size.width) as usize;
 		let y = Component {
 			plane: 0,
@@ -1137,7 +1150,7 @@ impl Planes {
 				)
 			}
 			(false, true) => {
-				return Err(Error::Codec(anyhow::anyhow!(
+				return Err(Error::codec(anyhow::anyhow!(
 					"V4L2 chose planar {} with {} planes",
 					name(format.pixelformat),
 					format.planes.len()
@@ -1306,7 +1319,7 @@ fn deinterleave(u: &mut [u8], v: &mut [u8], src: &[u8], at: Component, width: us
 }
 
 fn short(len: usize, needed: usize) -> Error {
-	Error::Codec(anyhow::anyhow!(
+	Error::codec(anyhow::anyhow!(
 		"V4L2 buffer of {len} bytes is too small for the {needed} its format implies"
 	))
 }

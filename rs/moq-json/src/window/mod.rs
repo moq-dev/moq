@@ -20,17 +20,20 @@
 //! Indices stop at 2^53 - 1, the largest integer represented exactly by both implementations.
 //!
 //! Trimming is therefore an op, not a group boundary. Dropping a record costs one small frame
-//! inside the shared compression window instead of a roll that would throw that window away.
+//! instead of a roll that restates the whole window (and, on a
+//! [compressed](moq_net::track::Info::compression) track, throws away the group's DEFLATE window).
 //!
 //! # Group boundaries are invisible
 //!
-//! The publisher rolls a group when the ops in it outgrow
-//! [`ProducerConfig::op_ratio`](ProducerConfig::op_ratio) times the header that opened it, exactly as
-//! [`snapshot`](crate::snapshot) rolls on its delta budget. That is purely a compression decision:
-//! there is no caller-driven cut and no age bound, and a [`Consumer`] never surfaces it. A header
-//! restating records a reader already has yields nothing, so however often the publisher rolls, the
-//! reader sees one continuous stream of [`Event`]s. [`ProducerConfig::checkpoint_records`] bounds
-//! the suffix repeated on each roll for a long-lived window.
+//! The publisher rolls a group when a joiner wants a fresh one, exactly as
+//! [`snapshot`](crate::snapshot) does: on a track created with a
+//! [`refresh`](moq_net::track::Info::refresh) ratio, a subscriber joining once the open group's ops
+//! outweigh that ratio times its header asks for one, and [`Producer::poll_refresh`] restates the
+//! window in it. Otherwise a group runs to the frame and byte caps. A [`Consumer`] never surfaces a
+//! roll: a header restating records a reader already has yields nothing, so however often the
+//! publisher rolls, the reader sees one continuous stream of [`Event`]s.
+//! [`Config::checkpoint_records`] bounds the suffix repeated on each roll for a long-lived
+//! window.
 //!
 //! # What a reader is told
 //!
@@ -46,61 +49,290 @@
 //! retained window and says where the group boundaries fall, and the decoder turns frames into
 //! events.
 
-mod consumer;
+pub mod consumer;
 mod decoder;
 mod encoder;
 mod op;
-mod producer;
+pub mod producer;
+
+#[cfg(test)]
+mod properties;
 
 pub use consumer::Consumer;
-pub use decoder::{ConsumerConfig, Decoder, Event, Group};
-pub use encoder::{Encoded, Encoder, Pending, ProducerConfig};
-pub use producer::Producer;
+pub use decoder::{Decoder, Event, Group};
+pub use encoder::{Config, Encoded, Encoder, Pending};
+pub use producer::{Finished, Producer};
+
+#[cfg(test)]
+use futures::FutureExt;
 
 #[cfg(test)]
 mod test {
+	use moq_net::frame::Frame;
 	use std::task::Poll;
 
 	use serde_json::{Value, json};
 
 	use super::*;
 
-	fn producer(config: ProducerConfig) -> (Producer<Value>, moq_net::track::Subscriber) {
+	/// The next key of a scale-less track, whose writes name their group keys: keys only have to
+	/// increase, so one counter serves every track a test writes.
+	fn key() -> moq_net::Timestamp {
+		thread_local!(static KEY: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+		moq_net::Timestamp::unscaled(KEY.with(|key| key.replace(key.get() + 1)))
+	}
+
+	#[test]
+	fn pushes_and_pops_keep_the_callers_timestamps() {
+		let (mut producer, mut groups) = producer_on(Config::default(), timed());
+		let first = moq_net::Timestamp::from_millis(100).unwrap();
+		let second = moq_net::Timestamp::from_millis(200).unwrap();
+		producer.push(&json!({ "n": 1 }), first).unwrap();
+		producer.pop(1u64, second).unwrap();
+		let waiter = kio::Waiter::noop();
+		let Poll::Ready(Ok(Some(mut group))) = groups.poll_recv_group(&waiter) else {
+			panic!("expected the window group");
+		};
+		for at in [first, second] {
+			let Poll::Ready(Ok(Some(frame))) = group.poll_read_frame(&waiter) else {
+				panic!("expected the timestamped window edit");
+			};
+			assert_eq!(frame.timestamp, at);
+		}
+	}
+
+	/// Refused before the header's group is published, so the window carries on cleanly.
+	#[test]
+	fn a_timed_track_refuses_a_bare_publish() {
+		let (mut producer, mut track) = producer_on(Config::default(), timed());
+		assert!(matches!(
+			producer.push(&json!({ "n": 0 }), key()),
+			Err(crate::Error::Net(moq_net::Error::Stream(
+				moq_net::StreamError::TimestampMismatch
+			)))
+		));
+		assert_eq!(
+			track.largest().now_or_never().flatten().map(|position| position.group),
+			None,
+			"a refused header published a group"
+		);
+		let at = moq_net::Timestamp::from_millis(100).unwrap();
+		producer.push(&rec(1), at).unwrap();
+		producer.push(&rec(2), at).unwrap();
+		let _finished = producer.finish().unwrap();
+		let pushed: Vec<_> = drain(&mut consumer(track))
+			.into_iter()
+			.filter_map(|event| match event {
+				Event::Push { value, .. } => Some(value),
+				_ => None,
+			})
+			.collect();
+		assert_eq!(pushed, vec![rec(1), rec(2)]);
+	}
+
+	/// A timestamp the track's millisecond scale can't hold is refused before encoding: a header
+	/// publishes no group, and an op leaves the open group to carry on rather than rolling it.
+	#[test]
+	fn a_timed_track_refuses_an_unconvertible_timestamp() {
+		let (mut producer, mut track) = producer_on(Config::default(), timed());
+		let at = moq_net::Timestamp::from_millis(100).unwrap();
+		let huge = moq_net::Timestamp::from_scale((1 << 61) - 1, 1).unwrap();
+		let largest = |track: &mut moq_net::track::Subscriber| {
+			track.largest().now_or_never().flatten().map(|position| position.group)
+		};
+		let refused = |result: crate::Result<()>| {
+			assert!(matches!(
+				result,
+				Err(crate::Error::Net(moq_net::Error::Stream(
+					moq_net::StreamError::TimestampMismatch
+				)))
+			));
+		};
+
+		refused(producer.push(&rec(1), huge));
+		assert_eq!(largest(&mut track), None, "a refused header published a group");
+
+		producer.push(&rec(1), at).unwrap();
+		refused(producer.push(&rec(2), huge));
+		refused(producer.pop(1u64, huge));
+		producer.push(&rec(2), at).unwrap();
+		assert_eq!(largest(&mut track), Some(100), "a refused op rolled the group");
+
+		let _finished = producer.finish().unwrap();
+		let pushed: Vec<_> = drain(&mut consumer(track))
+			.into_iter()
+			.filter_map(|event| match event {
+				Event::Push { value, .. } => Some(value),
+				_ => None,
+			})
+			.collect();
+		assert_eq!(pushed, vec![rec(1), rec(2)]);
+	}
+
+	#[test]
+	fn events_carry_their_frames_timestamp() {
 		let track = moq_net::broadcast::Info::new()
 			.produce()
-			.create_track("test", None)
+			.create_track("test", timed())
+			.unwrap();
+		let mut live = consumer(track.subscribe(None));
+		let mut producer = Producer::new(track, Config::default());
+		let at = |ms| moq_net::Timestamp::from_millis(ms).unwrap();
+
+		producer.push(&rec(1), at(100)).unwrap();
+		producer.push(&rec(2), at(200)).unwrap();
+		producer.pop(1u64, at(300)).unwrap();
+		let events: Vec<_> = drain_timed(&mut live).into_iter().map(|e| (e.value, e.at)).collect();
+		assert_eq!(
+			events,
+			vec![
+				(
+					Event::Push {
+						index: 0,
+						value: rec(1)
+					},
+					at(100)
+				),
+				(
+					Event::Push {
+						index: 1,
+						value: rec(2)
+					},
+					at(200)
+				),
+				(Event::Pop(0..1), at(300)),
+			]
+		);
+
+		// A reader joining at a later group learns of the retained record from its header, so it
+		// gets the header frame's time rather than the record's original push time.
+		producer.cut().unwrap();
+		producer.push(&rec(3), at(400)).unwrap();
+		// Joining at the latest group, as the default subscription does.
+		let mut late = consumer(producer.consume());
+		let events: Vec<_> = drain_timed(&mut late).into_iter().map(|e| (e.value, e.at)).collect();
+		assert_eq!(
+			events,
+			vec![
+				(
+					Event::Push {
+						index: 1,
+						value: rec(2)
+					},
+					at(400)
+				),
+				(
+					Event::Push {
+						index: 2,
+						value: rec(3)
+					},
+					at(400)
+				),
+			]
+		);
+	}
+
+	#[test]
+	fn scale_less_events_carry_their_keys() {
+		let (mut producer, track) = producer(Config::default());
+		producer.push(&rec(1), key()).unwrap();
+		producer.pop(1, key()).unwrap();
+		let events = drain_timed(&mut consumer(track));
+		assert_eq!(events.len(), 2);
+		assert!(events.iter().all(|event| event.at.scale().is_none()));
+	}
+
+	#[test]
+	fn a_bare_publish_stays_untimed() {
+		let track = moq_net::broadcast::Info::new()
+			.produce()
+			.create_track("untimed", moq_net::track::Info::default())
+			.unwrap();
+		let mut groups = track.subscribe(None);
+		let mut producer = Producer::new(track, Config::default());
+		producer.push(&json!({ "n": 1 }), key()).unwrap();
+		let waiter = kio::Waiter::noop();
+		let Poll::Ready(Ok(Some(mut group))) = groups.poll_recv_group(&waiter) else {
+			panic!("expected an untimed group");
+		};
+		let Poll::Ready(Ok(Some(frame))) = group.poll_read_frame(&waiter) else {
+			panic!("expected an untimed frame");
+		};
+		assert_eq!(frame.timestamp.scale(), None);
+	}
+
+	/// A millisecond track: the frames written here carry timestamps.
+	fn timed() -> moq_net::track::Info {
+		moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)
+	}
+
+	fn producer(config: Config) -> (Producer<Value>, moq_net::track::Subscriber) {
+		producer_on(config, moq_net::track::Info::default())
+	}
+
+	fn producer_on(config: Config, info: moq_net::track::Info) -> (Producer<Value>, moq_net::track::Subscriber) {
+		let track = moq_net::broadcast::Info::new()
+			.produce()
+			.create_track("test", info)
 			.unwrap();
 		let consumer = track.subscribe(None);
 		(Producer::new(track, config), consumer)
 	}
 
+	/// Dropping a finished window changes nothing a reader sees: every group finished, so one
+	/// still draining gets the rest of the window and the clean end.
 	#[test]
-	#[should_panic(expected = "checkpoint_records must be positive")]
-	fn zero_checkpoint_records_is_rejected() {
-		let config = ProducerConfig {
-			checkpoint_records: Some(0),
-			..Default::default()
+	fn dropping_a_finished_window_still_drains() {
+		let (mut producer, track) = producer(Config::default());
+		let mut consumer = consumer(track);
+		producer.push(&rec(0), key()).unwrap();
+		producer.push(&rec(1), key()).unwrap();
+		let waiter = kio::Waiter::noop();
+		let mut next = || match consumer.poll_next(&waiter) {
+			Poll::Ready(next) => next.unwrap().map(|event| event.value),
+			Poll::Pending => panic!("expected a window event or its end"),
 		};
-		let _ = Encoder::<Value>::new(config);
+		assert!(matches!(next(), Some(Event::Push { index: 0, .. })));
+
+		drop(producer.finish().unwrap());
+		assert!(matches!(next(), Some(Event::Push { index: 1, .. })));
+		assert!(next().is_none());
 	}
 
-	fn consumer(track: moq_net::track::Subscriber, compression: bool) -> Consumer<Value> {
-		Consumer::new(track, ConsumerConfig::default().with_compression(compression))
+	fn consumer(track: moq_net::track::Subscriber) -> Consumer<Value> {
+		Consumer::new(track, consumer::Config::default())
 	}
 
-	/// A track whose timestamp conversion rejects every frame after its group is published.
+	/// A timed track whose newest group starts at ten seconds, so a group a frame at [`rewound`]
+	/// would open is refused for starting before it.
 	fn rejecting_track() -> moq_net::track::Producer {
-		let mut info = moq_net::track::Info::default();
-		info.timescale = moq_net::Timescale::new((1u64 << 62) - 1).unwrap();
-
-		moq_net::broadcast::Info::new()
+		let track = moq_net::broadcast::Info::new()
 			.produce()
-			.create_track("test", Some(info))
+			.create_track("test", timed())
+			.unwrap();
+		track
+			.append_group(Frame::new(
+				moq_net::Timestamp::from_millis(10_000).unwrap(),
+				bytes::Bytes::from_static(b"{}"),
+			))
 			.unwrap()
+			.finish()
+			.unwrap();
+		track
+	}
+
+	/// Before [`rejecting_track`]'s newest group, so a group opened at it is refused.
+	fn rewound() -> moq_net::Timestamp {
+		moq_net::Timestamp::from_millis(1_000).unwrap()
 	}
 
 	/// Drain every event currently available without blocking.
 	fn drain(consumer: &mut Consumer<Value>) -> Vec<Event<Value>> {
+		drain_timed(consumer).into_iter().map(|event| event.value).collect()
+	}
+
+	/// Drain every event currently available, with its frame timestamp.
+	fn drain_timed(consumer: &mut Consumer<Value>) -> Vec<crate::Timed<Event<Value>>> {
 		let waiter = kio::Waiter::noop();
 		let mut out = Vec::new();
 		while let Poll::Ready(Ok(Some(event))) = consumer.poll_next(&waiter) {
@@ -125,23 +357,26 @@ mod test {
 	}
 
 	impl Live {
-		fn new(config: ProducerConfig) -> Self {
-			let compression = config.compression;
-			let (producer, track) = producer(config);
+		fn new(config: Config) -> Self {
+			Self::on(config, moq_net::track::Info::default())
+		}
+
+		fn on(config: Config, info: moq_net::track::Info) -> Self {
+			let (producer, track) = producer_on(config, info);
 			Self {
 				producer,
-				consumer: consumer(track, compression),
+				consumer: consumer(track),
 				events: Vec::new(),
 			}
 		}
 
 		fn push(&mut self, n: u64) {
-			self.producer.push(&rec(n)).unwrap();
+			self.producer.push(&rec(n), key()).unwrap();
 			self.read();
 		}
 
 		fn pop(&mut self, count: u64) {
-			self.producer.pop(count).unwrap();
+			self.producer.pop(count, key()).unwrap();
 			self.read();
 		}
 
@@ -151,11 +386,11 @@ mod test {
 
 		fn finish(self) -> Vec<Event<Value>> {
 			let Live {
-				mut producer,
+				producer,
 				mut consumer,
 				mut events,
 			} = self;
-			producer.finish().unwrap();
+			let _finished = producer.finish().unwrap();
 			events.extend(drain(&mut consumer));
 			events
 		}
@@ -174,7 +409,7 @@ mod test {
 
 	#[test]
 	fn push_and_pop_round_trip() {
-		let mut live = Live::new(ProducerConfig::default());
+		let mut live = Live::new(Config::default());
 		live.push(0);
 		live.push(1);
 		live.pop(1);
@@ -202,11 +437,11 @@ mod test {
 
 	#[test]
 	fn the_window_slides() {
-		let (mut producer, _track) = producer(ProducerConfig::default());
+		let (mut producer, _track) = producer(Config::default());
 		for n in 0..5 {
-			producer.push(&rec(n)).unwrap();
+			producer.push(&rec(n), key()).unwrap();
 			if n >= 2 {
-				producer.pop(1).unwrap();
+				producer.pop(1, key()).unwrap();
 			}
 		}
 
@@ -218,7 +453,7 @@ mod test {
 	#[test]
 	fn a_popped_record_is_never_restated() {
 		// Ops disabled, so every single edit is its own group restating the whole window.
-		let mut live = Live::new(ProducerConfig::default().with_op_ratio(0));
+		let mut live = Live::new(Config::default().with_ops(false));
 		live.push(0);
 		live.push(1);
 		live.pop(1);
@@ -248,7 +483,9 @@ mod test {
 
 	#[test]
 	fn bounded_checkpoints_keep_a_following_consumer_contiguous() {
-		let config = ProducerConfig::default().with_op_ratio(0).with_checkpoint_records(2);
+		let config = Config::default()
+			.with_ops(false)
+			.with_checkpoint_records(std::num::NonZeroUsize::new(2).unwrap());
 		let mut live = Live::new(config);
 		for n in 0..6 {
 			live.push(n);
@@ -263,7 +500,9 @@ mod test {
 
 	#[test]
 	fn a_late_consumer_skips_to_the_bounded_checkpoint() {
-		let config = ProducerConfig::default().with_op_ratio(0).with_checkpoint_records(2);
+		let config = Config::default()
+			.with_ops(false)
+			.with_checkpoint_records(std::num::NonZeroUsize::new(2).unwrap());
 		let mut encoder = Encoder::<Value>::new(config);
 		let mut latest = None;
 		for n in 0..5 {
@@ -272,7 +511,7 @@ mod test {
 			frame.commit();
 		}
 
-		let mut decoder = Decoder::<Value>::new(ConsumerConfig::default());
+		let mut decoder = Decoder::<Value>::new(consumer::Config::default());
 		decoder.group().decode(&latest.unwrap()).unwrap();
 		assert_eq!(
 			std::iter::from_fn(|| decoder.next_event()).collect::<Vec<_>>(),
@@ -292,7 +531,7 @@ mod test {
 
 	#[test]
 	fn pops_cross_the_omitted_checkpoint_prefix() {
-		let config = ProducerConfig::default().with_checkpoint_records(2);
+		let config = Config::default().with_checkpoint_records(std::num::NonZeroUsize::new(2).unwrap());
 		let mut encoder = Encoder::<Value>::new(config);
 		for n in 0..5 {
 			encoder.push(&rec(n)).unwrap().commit();
@@ -313,18 +552,17 @@ mod test {
 	fn a_fresh_consumer_adopts_the_offset_without_skipping_history() {
 		let track = moq_net::broadcast::Info::new()
 			.produce()
-			.create_track("test", None)
+			.create_track("test", moq_net::track::Info::default())
 			.unwrap();
-		let mut producer = Producer::<Value>::new(track, ProducerConfig::default().with_op_ratio(0));
+		let mut producer = Producer::<Value>::new(track, Config::default().with_ops(false));
 
 		for n in 0..5 {
-			producer.push(&rec(n)).unwrap();
+			producer.push(&rec(n), key()).unwrap();
 		}
-		producer.pop(3).unwrap();
-		let mut subscriber = producer.consume();
-		subscriber.set_groups(subscriber.latest().unwrap()..);
-		let mut fresh = consumer(subscriber, false);
-		producer.finish().unwrap();
+		producer.pop(3, key()).unwrap();
+		// The default subscription joins at the latest group, where the window starts.
+		let mut fresh = consumer(producer.consume());
+		let _finished = producer.finish().unwrap();
 
 		// Joining at offset 3 must not report 3 skips for records that were never this reader's to
 		// miss: it simply starts where the window starts.
@@ -350,8 +588,8 @@ mod test {
 		// Ops are disabled, so every edit opens a new group. Feed the first two groups to the
 		// decoder, skip the middle groups as a lagging track subscriber would, then resume at the
 		// latest header.
-		let mut encoder = Encoder::<Value>::new(ProducerConfig::default().with_op_ratio(0));
-		let mut decoder = Decoder::<Value>::new(ConsumerConfig::default());
+		let mut encoder = Encoder::<Value>::new(Config::default().with_ops(false));
+		let mut decoder = Decoder::<Value>::new(consumer::Config::default());
 		for n in 0..2 {
 			let frame = encoder.push(&rec(n)).unwrap();
 			let mut group = decoder.group();
@@ -412,24 +650,21 @@ mod test {
 
 	#[test]
 	fn consumer_resumes_at_a_checkpoint_after_losing_a_group() {
-		for err in [
-			moq_net::Error::Old,
-			moq_net::Error::Lagged,
-			moq_net::Error::Evicted,
-			moq_net::Error::GroupTooLarge,
-		] {
+		// Any failure is that group's gap: its publisher gave it up for now, or skipped it for good.
+		for skip in [false, true] {
 			let track = moq_net::broadcast::Info::new()
 				.produce()
-				.create_track("test", None)
+				.create_track("test", timed())
 				.unwrap();
-			let mut consumer = consumer(track.subscribe(None), false);
-			let mut encoder = Encoder::<Value>::new(ProducerConfig::default().with_op_ratio(0));
+			let mut consumer = consumer(track.subscribe(None));
+			let mut encoder = Encoder::<Value>::new(Config::default().with_ops(false));
 
 			let first = encoder.push(&rec(0)).unwrap();
 			let payload = first.payload.clone();
 			first.commit();
-			let mut lost = track.append_group().unwrap();
-			lost.write_frame(moq_net::Timestamp::ZERO, payload).unwrap();
+			let lost = track
+				.append_group(Frame::new(moq_net::Timestamp::ZERO, payload))
+				.unwrap();
 			assert_eq!(
 				drain(&mut consumer),
 				vec![Event::Push {
@@ -437,15 +672,20 @@ mod test {
 					value: rec(0)
 				}]
 			);
-			lost.abort(err).unwrap();
+			match skip {
+				true => lost.skip(),
+				false => lost.abort(),
+			}
 
 			let second = encoder.push(&rec(1)).unwrap();
 			let payload = second.payload.clone();
 			second.commit();
-			let mut checkpoint = track.append_group().unwrap();
-			checkpoint.write_frame(moq_net::Timestamp::ZERO, payload).unwrap();
-			checkpoint.finish().unwrap();
-			track.finish().unwrap();
+			track
+				.append_group(Frame::new(moq_net::Timestamp::from_millis(1).unwrap(), payload))
+				.unwrap()
+				.finish()
+				.unwrap();
+			let _track = track.finish().unwrap();
 
 			assert_eq!(
 				drain(&mut consumer),
@@ -457,75 +697,235 @@ mod test {
 		}
 	}
 
+	/// A joiner under the ratio reads the open group, and one over it gets the window restated in a
+	/// fresh group, where it reads the same records with none of the ops before it.
+	#[test]
+	fn a_joiner_over_the_ratio_gets_a_fresh_header() {
+		let waiter = kio::Waiter::noop();
+		let (mut producer, _track) = producer_on(
+			Config::default(),
+			moq_net::track::Info::default().with_refresh(moq_net::track::Refresh::default().with_ratio(1)),
+		);
+
+		// A 32 byte header and a 16 byte push: under the ratio.
+		producer.push(&rec(0), moq_net::Timestamp::unscaled(0)).unwrap();
+		producer.push(&rec(1), moq_net::Timestamp::unscaled(1)).unwrap();
+		let _early = producer.consume();
+		assert!(producer.poll_refresh(&waiter).is_pending(), "a join under the ratio");
+
+		producer.push(&rec(2), moq_net::Timestamp::unscaled(2)).unwrap();
+		producer.pop(1, moq_net::Timestamp::unscaled(3)).unwrap();
+		assert!(producer.poll_refresh(&waiter).is_pending(), "no join, no refresh");
+		let mut late = producer.consume();
+		assert!(matches!(producer.poll_refresh(&waiter), Poll::Ready(Ok(()))));
+		assert!(producer.poll_refresh(&waiter).is_pending(), "answered once");
+
+		let mut fresh = std::iter::from_fn(|| match late.poll_recv_group(&waiter) {
+			Poll::Ready(Ok(Some(group))) => Some(group),
+			_ => None,
+		})
+		.last()
+		.expect("the fresh group");
+		// Restated at the newest key written.
+		assert_eq!(fresh.start, 3);
+		let Poll::Ready(Ok(Some(header))) = fresh.poll_read_frame(&waiter) else {
+			panic!("expected the restating header");
+		};
+		assert_eq!(
+			serde_json::from_slice::<Value>(&header.payload).unwrap(),
+			json!({ "offset": 1, "records": [rec(1), rec(2)] })
+		);
+
+		// The next edit rides as an op in the fresh group.
+		producer.push(&rec(3), key()).unwrap();
+		let Poll::Ready(Ok(Some(op))) = fresh.poll_read_frame(&waiter) else {
+			panic!("expected an op in the fresh group");
+		};
+		assert_eq!(
+			serde_json::from_slice::<Value>(&op.payload).unwrap(),
+			json!({ "push": rec(3) })
+		);
+	}
+
+	/// A refresh restates the window at the newest timestamp written.
+	#[test]
+	fn a_refresh_reuses_the_newest_timestamp() {
+		let waiter = kio::Waiter::noop();
+		let ms = |n| moq_net::Timestamp::from_millis(n).unwrap();
+		let (mut producer, _track) = producer_on(
+			Config::default(),
+			timed().with_refresh(moq_net::track::Refresh::default().with_ratio(1)),
+		);
+		for n in 0..4 {
+			producer.push(&rec(n), ms(100 + n)).unwrap();
+		}
+		producer.pop(1, ms(200)).unwrap();
+
+		let mut late = producer.consume();
+		assert!(matches!(producer.poll_refresh(&waiter), Poll::Ready(Ok(()))));
+		let mut fresh = std::iter::from_fn(|| match late.poll_recv_group(&waiter) {
+			Poll::Ready(Ok(Some(group))) => Some(group),
+			_ => None,
+		})
+		.last()
+		.expect("the fresh group");
+		let Poll::Ready(Ok(Some(header))) = fresh.poll_read_frame(&waiter) else {
+			panic!("expected the restating header");
+		};
+		assert_eq!(header.timestamp, ms(200));
+	}
+
+	/// A group's timestamps never decrease, so an edit below the newest one is refused.
+	#[test]
+	fn an_edit_below_the_newest_is_refused() {
+		let ms = |n| moq_net::Timestamp::from_millis(n).unwrap();
+		let (mut producer, _track) = producer_on(Config::default(), timed());
+		producer.push(&rec(0), ms(130)).unwrap();
+		assert!(producer.push(&rec(1), ms(110)).is_err());
+		producer.push(&rec(2), ms(140)).unwrap();
+	}
+
+	/// Without a ratio no join asks for a group, and a finished producer stops refreshing.
+	#[test]
+	fn refresh_needs_a_ratio_and_an_open_track() {
+		let (mut producer, _track) = producer(Config::default());
+		for n in 0..8 {
+			producer.push(&rec(n), key()).unwrap();
+		}
+		let _late = producer.consume();
+		assert!(producer.poll_refresh(&kio::Waiter::noop()).is_pending());
+
+		// A clone finishes, so the shared state refuses this handle's refresh.
+		let _finished = producer.clone().finish().unwrap();
+		assert!(matches!(producer.refresh().now_or_never(), Some(Err(_))));
+	}
+
+	/// A refresh waiting for the first push ends once a clone finishes the track.
+	#[test]
+	fn a_refresh_before_the_first_push_ends_with_the_track() {
+		let (producer, _track) = producer(Config::default());
+		let (waiter, flag) = crate::refresh::flagged();
+		assert!(producer.poll_refresh(&waiter).is_pending());
+		let _finished = producer.clone().finish().unwrap();
+		assert!(flag.take(), "the finish wakes it");
+		assert!(matches!(producer.poll_refresh(&waiter), std::task::Poll::Ready(Err(_))));
+	}
+
 	#[test]
 	fn compressed_round_trip_across_rolls() {
-		let mut live = Live::new(ProducerConfig::default().with_compression(true).with_op_ratio(1));
+		let mut live = Live::on(
+			Config::default(),
+			moq_net::track::Info::default().with_compression(moq_net::track::Compression::Deflate),
+		);
 		for n in 0..40 {
 			live.push(n);
 			if n >= 10 {
 				live.pop(1);
 			}
+			if n % 7 == 6 {
+				live.producer.cut().unwrap();
+			}
 		}
 
-		// A tight ratio rolls many times; every record still arrives exactly once, in order.
+		// Cuts roll many compressed groups; every record still arrives exactly once, in order.
 		assert_eq!(Live::pushed(&live.finish()), (0..40).collect::<Vec<_>>());
 	}
 
 	#[test]
 	fn an_empty_pop_writes_nothing() {
-		let (mut producer, track) = producer(ProducerConfig::default());
-		producer.pop(5).unwrap();
-		producer.finish().unwrap();
+		let (mut producer, mut track) = producer(Config::default());
+		producer.pop(5, key()).unwrap();
+		let _finished = producer.finish().unwrap();
 
 		// Nothing was ever pushed, so there is nothing to drop and no group to publish.
-		assert_eq!(track.latest(), None);
+		assert_eq!(
+			track.largest().now_or_never().flatten().map(|position| position.group),
+			None
+		);
 	}
 
 	#[test]
 	fn a_rejected_edit_leaves_the_window_unchanged() {
 		let track = rejecting_track();
 		let mut subscriber = track.subscribe(None).ordered();
-		let mut producer = Producer::<Value>::new(track, ProducerConfig::default());
+		let mut producer = Producer::<Value>::new(track, Config::default());
 
-		assert!(producer.push(&rec(1)).is_err());
+		// Before the track's newest group, so the header group is refused and publishes nothing.
+		assert!(producer.push(&rec(1), rewound()).is_err());
 		assert_eq!(producer.range(), 0..0);
 		assert!(producer.window().is_empty());
 
 		let waiter = kio::Waiter::noop();
-		let Poll::Ready(Ok(Some(mut group))) = subscriber.poll_next_group(&waiter) else {
-			panic!("the rejected group's header was published");
+		let Poll::Ready(Ok(Some(group))) = subscriber.poll_next_group(&waiter) else {
+			panic!("the track's own group is there");
 		};
-		assert!(matches!(group.poll_read_frame(&waiter), Poll::Ready(Ok(None))));
+		assert_eq!(group.start, 10_000);
+		assert!(subscriber.poll_next_group(&waiter).is_pending());
 	}
 
 	#[test]
-	fn the_handle_remains_usable_after_finish() {
-		let (mut producer, track) = producer(ProducerConfig::default());
-		producer.push(&rec(1)).unwrap();
-		producer.finish().unwrap();
+	fn the_window_stays_readable_after_finish() {
+		let (producer, mut track) = producer(Config::default());
+		let mut clone = producer.clone();
+		clone.push(&rec(1), key()).unwrap();
+		let finished = producer.finish().unwrap();
 
-		assert_eq!(producer.window(), vec![rec(1)]);
-		assert_eq!(producer.range(), 0..1);
-		assert_eq!(producer.consume().latest(), track.latest());
-		producer.finish().unwrap();
+		assert_eq!(finished.window(), vec![rec(1)]);
+		assert_eq!(finished.range(), 0..1);
+		let mut mirror = finished.consume();
+		assert_eq!(
+			mirror.largest().now_or_never().flatten().map(|position| position.group),
+			track.largest().now_or_never().flatten().map(|position| position.group)
+		);
+		// A clone sharing the finished state refuses edits, and finishing it again does nothing.
 		assert!(matches!(
-			producer.push(&rec(2)),
+			clone.push(&rec(2), key()),
+			Err(crate::Error::Net(moq_net::Error::Closed))
+		));
+		let _finished = clone.finish().unwrap();
+	}
+
+	/// A track another handle already ended still has its open group closed by this producer's
+	/// finish, which then refuses edits even though the end leaves room below it.
+	#[test]
+	fn finish_closes_the_group_on_a_track_already_ended() {
+		let track = moq_net::broadcast::Info::new()
+			.produce()
+			.create_track("test", moq_net::track::Info::default())
+			.unwrap();
+		let mut subscriber = track.subscribe(None).ordered();
+		let mut producer = Producer::<Value>::new(track.clone(), Config::default());
+		producer.push(&rec(1), key()).unwrap();
+		let _track = track.finish().unwrap();
+		let _finished = producer.clone().finish().unwrap();
+
+		let waiter = kio::Waiter::noop();
+		let Poll::Ready(Ok(Some(mut group))) = subscriber.poll_next_group(&waiter) else {
+			panic!("expected the window group");
+		};
+		while let Poll::Ready(Ok(Some(_))) = group.poll_read_frame(&waiter) {}
+		assert!(
+			matches!(group.poll_read_frame(&waiter), Poll::Ready(Ok(None))),
+			"the group ends rather than waiting for a producer that finished"
+		);
+		assert!(matches!(
+			producer.push(&rec(2), key()),
 			Err(crate::Error::Net(moq_net::Error::Closed))
 		));
 	}
 
 	#[test]
 	fn writes_after_another_clone_finishes_are_rejected() {
-		let (mut producer, _track) = producer(ProducerConfig::default());
-		producer.push(&rec(1)).unwrap();
-		producer.clone().finish().unwrap();
+		let (mut producer, _track) = producer(Config::default());
+		producer.push(&rec(1), key()).unwrap();
+		let _finished = producer.clone().finish().unwrap();
 
 		assert!(matches!(
-			producer.push(&rec(2)),
+			producer.push(&rec(2), key()),
 			Err(crate::Error::Net(moq_net::Error::Closed))
 		));
 		assert!(matches!(
-			producer.pop(1),
+			producer.pop(1, key()),
 			Err(crate::Error::Net(moq_net::Error::Closed))
 		));
 		assert_eq!(producer.window(), vec![rec(1)]);
@@ -533,7 +933,7 @@ mod test {
 
 	#[test]
 	fn a_pop_is_clamped_to_the_window() {
-		let mut live = Live::new(ProducerConfig::default());
+		let mut live = Live::new(Config::default());
 		live.push(0);
 		live.pop(9);
 		live.push(1);
@@ -556,7 +956,7 @@ mod test {
 
 	#[test]
 	fn a_large_gap_is_one_skip_event() {
-		let mut decoder = Decoder::<Value>::new(ConsumerConfig::default());
+		let mut decoder = Decoder::<Value>::new(consumer::Config::default());
 		let mut group = decoder.group();
 		group.decode(br#"{"offset":0,"records":[]}"#).unwrap();
 		let mut group = decoder.group();
@@ -568,11 +968,11 @@ mod test {
 
 	#[test]
 	fn indices_must_fit_the_shared_safe_integer_range() {
-		let mut decoder = Decoder::<Value>::new(ConsumerConfig::default());
+		let mut decoder = Decoder::<Value>::new(consumer::Config::default());
 		let mut group = decoder.group();
 		assert!(group.decode(br#"{"offset":9007199254740992,"records":[]}"#).is_err());
 
-		let mut decoder = Decoder::<Value>::new(ConsumerConfig::default());
+		let mut decoder = Decoder::<Value>::new(consumer::Config::default());
 		let mut group = decoder.group();
 		group.decode(br#"{"offset":9007199254740991,"records":[]}"#).unwrap();
 		assert!(group.decode(br#"{"push":null}"#).is_err());
@@ -580,14 +980,14 @@ mod test {
 
 	#[test]
 	fn a_checkpoint_cannot_start_before_the_window() {
-		let mut decoder = Decoder::<Value>::new(ConsumerConfig::default());
+		let mut decoder = Decoder::<Value>::new(consumer::Config::default());
 		let mut group = decoder.group();
 		assert!(group.decode(br#"{"offset":2,"start":1,"records":[]}"#).is_err());
 	}
 
 	#[test]
 	fn every_group_requires_a_header() {
-		let mut decoder = Decoder::<Value>::new(ConsumerConfig::default());
+		let mut decoder = Decoder::<Value>::new(consumer::Config::default());
 		let mut group = decoder.group();
 		group.decode(br#"{"offset":0,"records":[]}"#).unwrap();
 		let mut group = decoder.group();
@@ -597,7 +997,7 @@ mod test {
 
 	#[test]
 	fn a_header_is_only_valid_as_frame_zero() {
-		let mut decoder = Decoder::<Value>::new(ConsumerConfig::default());
+		let mut decoder = Decoder::<Value>::new(consumer::Config::default());
 		let mut group = decoder.group();
 		group.decode(br#"{"offset":0,"records":[]}"#).unwrap();
 
@@ -605,8 +1005,45 @@ mod test {
 	}
 
 	#[test]
+	fn cut_finishes_the_group_and_the_next_edit_restates() {
+		// The superseded first group is inspected too, so it must stay fresh.
+		let track = moq_net::broadcast::Info::new()
+			.produce()
+			.create_track("test", moq_net::track::Info::default().with_max_age(None))
+			.unwrap();
+		let replay = moq_net::track::Subscription::default()
+			.with_ranges([moq_net::track::Range::ALL.with_order(moq_net::track::Order::Ascending)]);
+		let mut groups = track.subscribe(replay);
+		let mut producer = Producer::<Value>::new(track, Config::default());
+
+		producer.cut().unwrap();
+		producer.push(&rec(0), key()).unwrap();
+		producer.push(&rec(1), key()).unwrap();
+		producer.cut().unwrap();
+		producer.cut().unwrap();
+		producer.push(&rec(2), key()).unwrap();
+
+		let waiter = kio::Waiter::noop();
+		let Poll::Ready(Ok(Some(mut first))) = groups.poll_recv_group(&waiter) else {
+			panic!("the first group is published");
+		};
+		assert_eq!(first.frame_count(), 2);
+		assert!(first.poll_finished(&waiter).is_ready(), "cut finishes the open group");
+
+		let Poll::Ready(Ok(Some(mut second))) = groups.poll_recv_group(&waiter) else {
+			panic!("the next edit opens a group");
+		};
+		let Poll::Ready(Ok(Some(header))) = second.poll_read_frame(&waiter) else {
+			panic!("the group starts with a header");
+		};
+		let header: Value = serde_json::from_slice(&header.payload).unwrap();
+		assert_eq!(header, json!({ "offset": 0, "records": [rec(0), rec(1), rec(2)] }));
+		assert!(groups.poll_recv_group(&waiter).is_pending());
+	}
+
+	#[test]
 	fn trailing_data_after_a_frame_is_rejected() {
-		let mut decoder = Decoder::<Value>::new(ConsumerConfig::default());
+		let mut decoder = Decoder::<Value>::new(consumer::Config::default());
 		let mut group = decoder.group();
 		assert!(group.decode(br#"{"offset":0,"records":[]} {}"#).is_err());
 
@@ -616,11 +1053,45 @@ mod test {
 		assert_eq!(group.range(), 0..0);
 	}
 
+	/// A repeated key is refused in a header, in a record, and in the op object itself.
+	#[test]
+	fn duplicate_keys_are_refused() {
+		let vectors = crate::strict::test::vectors();
+		for record in &vectors.refused {
+			let mut decoder = Decoder::<Value>::new(consumer::Config::default());
+			let mut group = decoder.group();
+			let header = format!(r#"{{"offset":0,"records":[{record}]}}"#);
+			let err = group.decode(header.as_bytes()).unwrap_err();
+			assert!(matches!(err, crate::Error::DuplicateKey), "{header}: {err}");
+
+			group.decode(br#"{"offset":0,"records":[]}"#).unwrap();
+			let push = format!(r#"{{"push":{record}}}"#);
+			let err = group.decode(push.as_bytes()).unwrap_err();
+			assert!(matches!(err, crate::Error::DuplicateKey), "{push}: {err}");
+		}
+		for record in &vectors.accepted {
+			let mut decoder = Decoder::<Value>::new(consumer::Config::default());
+			let mut group = decoder.group();
+			group
+				.decode(format!(r#"{{"offset":0,"records":[{record}]}}"#).as_bytes())
+				.unwrap();
+			group.decode(format!(r#"{{"push":{record}}}"#).as_bytes()).unwrap();
+		}
+
+		let mut decoder = Decoder::<Value>::new(consumer::Config::default());
+		let mut group = decoder.group();
+		let err = group.decode(br#"{"offset":0,"offset":0,"records":[]}"#).unwrap_err();
+		assert!(matches!(err, crate::Error::DuplicateKey), "{err}");
+		group.decode(br#"{"offset":0,"records":[]}"#).unwrap();
+		let err = group.decode(br#"{"pop":0,"pop":0}"#).unwrap_err();
+		assert!(matches!(err, crate::Error::DuplicateKey), "{err}");
+	}
+
 	#[test]
 	fn rolling_is_invisible_to_the_consumer() {
 		// The same edits, framed two ways: one group for everything, versus a roll per edit.
-		let edits = |ratio: u32| {
-			let mut live = Live::new(ProducerConfig::default().with_op_ratio(ratio));
+		let edits = |ops: bool| {
+			let mut live = Live::new(Config::default().with_ops(ops));
 			for n in 0..6 {
 				live.push(n);
 				if n >= 3 {
@@ -630,6 +1101,6 @@ mod test {
 			live.finish()
 		};
 
-		assert_eq!(edits(1_000), edits(0));
+		assert_eq!(edits(true), edits(false));
 	}
 }

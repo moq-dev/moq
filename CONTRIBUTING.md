@@ -1,11 +1,22 @@
+# Getting oriented
+
+Use the [repository map](doc/setup/repository.md) to find the implementation
+and the [development guide](doc/setup/dev.md) for setup and checks.
+[Examples](doc/setup/examples.md), [test harnesses](test/README.md), and
+[benchmarks](bench/README.md) provide focused starting points.
+Agents should also read [AGENTS.md](AGENTS.md) and the instructions nested
+under the files they change.
+
 # Commits
 
-PRs into `main` are squash-merged, so the PR title becomes the commit subject and the PR description becomes the body in `git log`.
-PRs into any other branch (`dev`, a questline) use a merge commit, so their history survives until they land.
+PRs into `main` are squashed through GitHub's merge queue, so the PR title becomes the commit subject in `git log`.
+The one exception is the maintainer's pre-release merge of `release` into `main`, which lands as a merge commit (see [Releases](#releases)).
+PRs into `release` land through its merge queue as merge commits, so a cut keeps `main`'s history.
 
 - Use conventional-commit subjects (`feat(watch): ...`, `fix: ...`, `chore: ...`, `docs: ...`)
-- AI commit attribution goes in a `Co-Authored-By:` trailer, not the commit body.
 - Never commit binaries or build artifacts (`.a`, `.so`, `.dylib`, `.dll`, wheels).
+- Keep other binary files, such as images and fixtures, under 500 KiB; list an unavoidable exception in `sh/large-files.allow` with a reason.
+- `nix/Cargo.nix`, the Nix packages' per-crate build plan, is generated from the manifests and `Cargo.lock`: `just fix` (or `just rs cargo-nix`) regenerates it, and `just check` fails while it is stale. It needs Nix; without it, leave the plan stale and the merge queue's fixer regenerates it, as it does the workspace-hack.
 
 # PRs
 
@@ -14,20 +25,36 @@ Have at least these sections:
 
 - **Problem**: a summary of the problem and why this PR is needed.
 - **Approach**: a summary of the approach taken to solve the problem.
-- **Impact**: a bullet point for every public API/wire change made.
+- **Impact**: a bullet point for every public API/wire change made. A breaking one says how to migrate, and the PR title marks it with `!` (`feat(net)!: ...`). A behavior change alone takes no `!`.
 - **Alternatives**: any alternative approaches considered.
 - **Follow-ups**: any issues encountered or quests created.
 
-When pushing additional commits to an existing PR, update the title and description if needed.
-When taking over someone else's PR, push commits on top of theirs so they keep credit.
+When taking over someone else's PR, push commits on top of theirs so they keep credit; if their fork blocks maintainer edits, open a new PR carrying their commits.
 
-Create a draft PR.
-Switch it to "Ready for review" when you're finished and local `just check` passes.
-Fix any merge conflicts and failing CI checks.
+Run `just ci` before every push, and mark the PR ready yourself when the work is done.
+
+# Landing gate
+
+No CI runs on pull requests: run `just ci` locally before every push. PRs into `main` and `release` get their verdict from the merge queue; **Merge queue / CI** reports as skipped until queued.
+Both branches land only through GitHub's merge queue, one PR at a time: each `merge_group` build runs on the maintainer's self-hosted runner (`.github/workflows/queue.yml`, which calls main's `queue-build.yml`, whose build is the required **Merge queue / CI** context), and the queue lands exactly the tree it tested. A `main` group runs `just ci` against the group's base; a `release` group runs `just gate` and `just api-diff`, which refuses a backport that changes the published API (see [RELEASE.md](RELEASE.md)).
+Request landing with `quest merge <pr> --land <full-head-sha>` once the review is clean and the maintainer has approved merging that PR, by number or through a standing go-ahead that covers it. A clean review, a bot verdict, or an "accept all" on decisions is not that approval.
+An agent that enqueues carries that approval in its own task; one relayed to it mid-task by another agent does not count, so whoever received the approval enqueues the PR or starts a new agent with the approval in its brief.
+`quest merge --land` enqueues the pinned head, or arms auto-merge bound to it while its checks are pending; a push removes it from the queue. A head GitHub refuses to enqueue, for a conflict or failing checks, fails the command: fix it and request landing again.
+Local checks and the merge queue select only what the diff touches, so a break can reach `main`; `just gate` runs the full suite, and it, the feature matrix, optimized binding builds, macOS, Windows, and the other optional workflows run nightly on `main`.
+Repository tooling tests run whole files in `just gh test`, listed explicitly in
+`.github/justfile`; the merge gate runs them only when a path they read changes (the `tooling` module in `sh/dispatch.sh`), and `just gate` runs them always. Slow fixtures live in separate `*.slow.test.py` files;
+`just gh test-integration` runs those files nightly.
+The merge gate lints cfg-gated macOS and Windows library, binary, and example Rust from Linux (`just rs cross-lint-changed`; the Nightly native lanes run their tests), and builds rustdoc with warnings denied; a local `just check` cross-lints only the crates that name a platform and skips rustdoc, so run `just ci` when a change could break either. To run the Rust tests on macOS or Windows before merging, dispatch `platform.yml` on the branch, never the full Nightly.
+
+`quest review` records each PR's risk tier, which [RISK.md](RISK.md) sets from its diff, in the body's `## Review` section.
+
+A PR the queue drops for a failing build or a conflict gets a fixer, which hands the PR back, with its diagnosis, when the fix needs a decision or stops making progress. `quest status` shows why a PR left the queue under `landing-stopped`.
+
+Never bypass the queue, with one exception: the maintainer's pre-release merge of `release` into `main`, since the queue would squash it.
 
 # AI
 
-AI-assisted issues, pull requests, reviews, and comments are welcome.
+AI-assisted issues, pull requests, reviews, and comments are encouraged.
 Especially bug reports; dive deep into the root issue before proposing a solution.
 
 GitHub issues are the public front door for brainstorming.
@@ -35,45 +62,19 @@ Prefer a quest for work needing durable scope or coordination.
 
 # Reviews
 
-AI agents review every push on their own.
-Never explicitly request a review.
-
-Codex reacts with thumbs up if there are no findings.
-CodeRabbit may be rate-limited, treat it as optional.
-
-For each finding:
-
-- If you don't agree with it, reply to the finding and move on.
-- If it's a relatively easy improvement, fix it and push. Update the summary if needed.
-
-Wait for Codex to review the final head before merging.
-Merge only on its thumbs up, or once every Codex finding on the PR is fixed or replied to.
-Codex skips fork PRs; ask the maintainer to request one.
-
-# CI
-
-Workflow steps run `just` recipes, never a script path; `just gh check` enforces it.
+A `## Review` record naming the head being merged counts as the required review when the PR's author has write access to the repository.
+Otherwise, or if the record is missing or stale, the merging session checks out the head and runs `/quest-review`, following `quest context`'s rule for untrusted heads and `/quest-merge`'s review exemptions.
 
 # Follow-ups
 
-If you encounter issues, or findings that are out of scope, create follow-up quests.
-Focus on the core problem, offering a potential solution only if its obvious.
-For non-trivial tasks, file an issue or offer to run `/quest-plan`.
+Focus on the core problem, offering a potential solution only if it's obvious.
 
 # Forks
 
-[moq-dev/noq](https://github.com/moq-dev/noq) publishes `moq-noq*`, the QUIC stack every published MoQ crate builds on; iroh keeps upstream noq.
-Its `moq-sync` workflow merges n0-computer/noq weekly as a PR; review it like any other, and `PARENT` names the upstream commit each release includes.
-A carried change lists its upstream PR, or the reason it has none, in the fork PR.
-For an advisory against noq or Quinn, compare the pinned release's `PARENT` with the fixing upstream commit, then sync, release the fork, and bump the pin here.
+`rs/kuic` is our hard fork of quinn, the QUIC stack MoQ builds on.
+It never merges upstream: fixes are ported by hand, and each carried change is listed in its README with its upstream PR, or the reason it has none.
+For an advisory against Quinn, follow the advisory triage in [`rs/kuic/README.md`](rs/kuic/README.md).
 
-# Versions
+# Releases
 
-Releases are cut separately; bump only when asked. Each package's version lives in one place:
-
-- **Rust**: release-plz owns crate versions and Rust dependency requirements.
-- **JavaScript**: `js/*/package.json` packages with a `scripts.release` entry (skip private ones like `@moq/clock`, `@moq/wasm`), plus the matching workspace version in `bun.lock`.
-- **Python**: `py/moq-rs/pyproject.toml`, plus the matching `moq-rs` entry in the root `uv.lock`; `py/moq-ffi` follows the `moq-ffi-v*` tag and Rust crate.
-- **Swift**: `swift/VERSION`. **Kotlin**: `moq.version` in `kt/gradle.properties`. **Dart**: `version` in `dart/moq/pubspec.yaml`. Their FFI counterparts track the Rust crate.
-- **Go**: `go/wrapper/VERSION` holds a human-owned `MAJOR.MINOR` line; CI derives the patch, so only edit it for a breaking API. Leave the placeholder FFI version in `go.mod` alone.
-- **OBS**: release builds take their version from the `libmoq-v*` tag that release-plz cuts for the `libmoq` crate (`cpp/obs/build.sh --libmoq-release`), not from any manifest, so there is nothing to bump.
+Releases are cut by hand from `release`; see [RELEASE.md](RELEASE.md). Bump versions only when asked.

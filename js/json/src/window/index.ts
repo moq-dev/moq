@@ -16,12 +16,13 @@
  * are tagged `push` and `pop` ops, positional against the group header.
  * Indices stop at `Number.MAX_SAFE_INTEGER`, matching the Rust implementation's wire domain.
  * Trimming is therefore an op, not a group boundary, so dropping a record costs one small frame
- * inside the shared compression window instead of a roll that would throw that window away.
+ * instead of a roll that restates the whole window.
  *
- * The publisher rolls a group when the ops in it outgrow {@link ProducerConfig.opRatio} times the
- * header that opened it. That is purely a compression decision: there is no caller-driven cut and no
- * age bound, and a {@link Consumer} never surfaces it. `ProducerConfig.checkpointRecords` bounds the
- * suffix repeated on each roll for a long-lived window.
+ * The publisher rolls a group when a reader asks for a fresh one, judged by the track's `refresh`: a
+ * join once the ops in the open group outweigh its ratio times the header that opened it, or a
+ * subscriber's `refresh()`. The {@link Producer} restates the window there. It also rolls at the frame and
+ * byte caps, or when the caller cuts. A {@link Consumer} never surfaces a roll.
+ * `Config.checkpointRecords` bounds the suffix repeated on each roll for a long-lived window.
  *
  * A reader gets a `push` event when a record arrives, `pop` when a contiguous span leaves, and
  * `skip` when a span was dropped before this reader saw it. A reader that keeps up sees pushes and
@@ -35,7 +36,7 @@
  * @module
  */
 
-export { Consumer, type ConsumerConfig } from "./consumer.ts";
+export { Consumer } from "./consumer.ts";
 export { Decoder, type Event, type Group, type Span } from "./decoder.ts";
 export { type Config, type Encoded, Encoder, type Pending } from "./encoder.ts";
-export { Producer, type ProducerConfig } from "./producer.ts";
+export { Producer } from "./producer.ts";

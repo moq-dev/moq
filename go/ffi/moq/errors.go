@@ -2,13 +2,14 @@ package moq
 
 import "errors"
 
-// IsAuthError reports whether err is a connection rejected by the server on
-// authentication or authorization grounds: Unauthorized (HTTP 401) or Forbidden
-// (HTTP 403). Unlike a transport failure, retrying without new credentials won't
-// help, so callers should surface these rather than reconnect.
+// IsAuth reports whether err refused the credentials: HTTP 401 or 403, an
+// expired or malformed token, a protocol Unauthorized or Expired session close,
+// or a track revocation. Unlike a transport failure, retrying without new
+// credentials won't help, so callers should surface these rather than reconnect.
 //
-// The ErrMoqError* sentinels live in the generated bindings (moq.go), so this
-// file, like cgo.go, only builds once those are staged alongside it.
-func IsAuthError(err error) bool {
-	return errors.Is(err, ErrMoqErrorUnauthorized) || errors.Is(err, ErrMoqErrorForbidden)
+// MoqError lives in the generated bindings (moq.go), so this file, like cgo.go,
+// only builds once those are staged alongside it.
+func IsAuth(err error) bool {
+	var native *MoqError
+	return errors.As(err, &native) && native != nil && MoqErrorIsAuth(native)
 }

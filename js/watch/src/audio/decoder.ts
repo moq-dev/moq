@@ -1,41 +1,51 @@
+import * as Browser from "@moq/browser";
+import { Duration, type Wall } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
-import * as Util from "@moq/hang/util";
 import type * as Moq from "@moq/net";
-import { Time } from "@moq/net";
+import { type Computed, Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
+import { hosted } from "../assets.ts";
+import { base64ToBytes } from "../base64.ts";
+import { arrivedAt, type Counter, type Key, type Received, Tally } from "../feedback.ts";
+import { type Failure, failureMoved, nextMedia, subscribeMedia } from "../media.ts";
+import { DELAY_MAX, type Sync, type Track } from "../sync.ts";
+import { AudioBuffer, holeWait } from "./buffer.ts";
 import {
-	type Computed,
-	Effect,
-	type Getter,
-	getter,
-	type Inputs,
-	type Readonlys,
-	readonlys,
-	Signal,
-} from "@moq/signals";
-import { base64ToBytes } from "../base64";
-import { nextMedia, subscribeMedia } from "../media";
-
-import type { Sync } from "../sync";
-import { type AudioBuffer, createAudioBuffer } from "./buffer";
-import { type DecoderConfig, decoderConfig, type PlaybackIdentity, playbackIdentity } from "./config";
-import { Handover } from "./handover";
-import { ringSamples } from "./latency";
-import { Order } from "./order";
-// Compiled and inlined as a blob URL via vite-plugin-worklet.
+	type DecoderConfig,
+	decoderDescription,
+	frameDuration,
+	type PlaybackIdentity,
+	packetDuration,
+	playbackIdentity,
+} from "./config.ts";
+import { Handover } from "./handover.ts";
+import { bound, maxDelay, ringHold, target } from "./latency.ts";
+import { Order } from "./order.ts";
+// A blob: URL, or a hosted file when assets() is set; see vite-plugin-worklet.
 import RenderWorklet from "./render-worklet.ts?worklet";
-import type { Source } from "./source";
-import { type DecodedSpan, Terminal } from "./terminal";
-import { Warmup } from "./warmup";
+import type { Source } from "./source.ts";
+import { Terminal } from "./terminal.ts";
 
-type Next = NonNullable<Awaited<ReturnType<Container.Consumer["next"]>>>;
-type FrameNext = Next & { frame: NonNullable<Next["frame"]> };
+type FrameRead = Extract<Container.Read, { kind: "frame" }>;
 
-const LEGACY_WARMUP_CALLBACKS = 3;
+// Ranges this close are adjacent: the tolerance for float precision.
+const ADJACENT = Duration.millis(1);
 
+type Queued = {
+	// In microseconds.
+	newest: number | undefined;
+	buffered: Container.BufferedRanges;
+};
+
+/** Signals the decoder reads. */
 export type DecoderInput = {
 	// Whether to download the audio track. Defaults to true.
 	enabled: Getter<boolean>;
+	/**
+	 * Delivery priority of the audio track against the connection's other subscriptions, in
+	 * `-128..=127` with higher sent first. Defaults to `Catalog.PRIORITY.audio`.
+	 */
+	priority: Getter<number>;
 };
 
 /** Constructor properties for {@link Decoder}. */
@@ -46,31 +56,105 @@ export type DecoderProps = Inputs<DecoderInput> & {
 	sync: Sync;
 };
 
-type DecoderOutput = {
-	context: Signal<AudioContext | undefined>;
+/** Signals the decoder derives. */
+export type DecoderOutput = {
+	/** Fatal decode failure, cleared when another source is selected. */
+	error: Getter<Error | undefined>;
+	context: Getter<AudioContext | undefined>;
 
 	// The root of the audio graph, which can be used for custom visualizations.
 	// Downcast to AudioNode so it matches Publish.Audio
-	root: Signal<AudioNode | undefined>;
+	root: Getter<AudioNode | undefined>;
 
-	sampleRate: Signal<number | undefined>;
-	stats: Signal<Stats | undefined>;
+	sampleRate: Getter<number | undefined>;
+	stats: Getter<Stats | undefined>;
 
-	// Current playback timestamp from worklet
-	timestamp: Signal<Time.Milli | undefined>;
+	// The playback timestamp sounding at the speaker, as of the worklet's last report.
+	timestamp: Getter<Duration | undefined>;
 
-	// Whether the audio buffer is stalled (waiting to fill)
-	stalled: Signal<boolean>;
+	// Whether the audio buffer is stalled (waiting to fill). A silence the publisher declared, such as
+	// a push-to-talk mute, is not a stall.
+	stalled: Getter<boolean>;
+
+	// Whether the publisher finished the selected rendition and the clock reached the end of its audio.
+	ended: Getter<boolean>;
 
 	// Combined buffered ranges (network jitter + decode buffer)
-	buffered: Signal<Container.BufferedRanges>;
+	buffered: Getter<Container.BufferedRanges>;
+};
+
+// What the audio graph is built for. `catalog` is the advertised rate and `sampleRate` the rate the
+// decoder actually outputs, which can differ (Opus decodes to 48kHz on Chrome/Firefox but to the
+// configured rate on Safari). Until a frame arrives the graph is pre-built at the advertised rate.
+type Shape = {
+	catalog: number;
+	sampleRate: number;
+	channels: number;
 };
 
 /** Cumulative audio statistics since the decoder started. */
 export interface Stats {
+	/** Number of encoded frames received. */
+	frames: number;
 	/** Number of encoded bytes received. */
-	bytesReceived: number;
+	bytes: number;
+	/** How many times playback ran dry mid-stream; a rising count means the delay is too low. */
+	underruns: number;
+	/** How many times playback skipped ahead, dropping buffered audio rather than playing it faster. */
+	skips: number;
+	/** Media those skips dropped unplayed, less declared silence. */
+	trimmed: Duration;
+	/** Media the time stretch removed by playing faster. */
+	accelerated: Duration;
+	/** Frames that arrived after their playout time. */
+	late: number;
+	/** Renditions that failed to decode. */
+	errors: number;
+	/** Times playback stalled waiting for audio once it had played. */
+	stalls: number;
+	/** Total time spent in finished stalls. */
+	stalled: Duration;
+	/** The newest received media timestamp and the wall time it arrived. */
+	arrival?: { timestamp: Duration; wall: Wall };
 }
+
+// The running totals before anything is counted.
+const EMPTY: Stats = {
+	frames: 0,
+	bytes: 0,
+	underruns: 0,
+	skips: 0,
+	trimmed: Duration.ZERO,
+	accelerated: Duration.ZERO,
+	late: 0,
+	errors: 0,
+	stalls: 0,
+	stalled: Duration.ZERO,
+};
+
+// What a decode attempt reads, and where its counts go.
+type Attempt = {
+	config: DecoderConfig;
+	failure: Signal<Error | undefined>;
+	path: Moq.Path.Valid;
+	key: Key;
+	// The same track read in key order, which decides every hole.
+	ordered: Moq.Track.Ordered;
+};
+
+// The newest container consumer, the path it reads, and its codec, whose estimate a replacement
+// continues.
+type Consumed = { path: Moq.Path.Valid; codec: string; consumer: Container.Consumer };
+
+// What the decoder does with the selected rendition. Only a running rendition counts a stall.
+type Phase =
+	// Not decoding. A stop keeps the last consumer, so a rendition resumed after a pause or a mute
+	// continues its estimate: the listener's stop says nothing about the path.
+	| { kind: "stopped"; consumer?: Consumed }
+	// Decoding the rendition at `key` into the ring, which an underrun or a stall is counted against.
+	| { kind: "running"; key: Key; consumer?: Consumed }
+	// The source failed to decode, and stays failed until another source is selected.
+	| { kind: "failed"; failure: Failure };
 
 /**
  * Downloads audio from a track and emits it to an AudioContext.
@@ -78,86 +162,275 @@ export interface Stats {
  * The user is responsible for hooking up audio to speakers, an analyzer, etc.
  */
 export class Decoder {
+	/** The wired inputs, read-only. */
 	readonly in: Readonlys<DecoderInput>;
+	/** The source picking the rendition to decode. */
 	readonly source: Source;
+	/** The clock that schedules playback. */
 	readonly sync: Sync;
+	// Audio's hold on the clock: its target, startup span, and arrivals.
+	readonly #track: Track;
 
-	readonly #out: DecoderOutput = {
+	readonly #out = {
+		error: new Signal<Error | undefined>(undefined),
 		context: new Signal<AudioContext | undefined>(undefined),
 		root: new Signal<AudioNode | undefined>(undefined),
 		sampleRate: new Signal<number | undefined>(undefined),
 		stats: new Signal<Stats | undefined>(undefined),
-		timestamp: new Signal<Time.Milli | undefined>(undefined),
+		timestamp: new Signal<Duration | undefined>(undefined),
 		stalled: new Signal<boolean>(true),
+		ended: new Signal<boolean>(false),
 		buffered: new Signal<Container.BufferedRanges>([]),
 	};
-	readonly out = readonlys(this.#out);
+	/** The derived outputs, read-only. */
+	readonly out: Readonlys<DecoderOutput> = this.#out;
 
 	// Decode buffer: audio sent to worklet but not yet played
 	#decodeBuffered = new Signal<Container.BufferedRanges>([]);
+	// The publisher finishing the running rendition: "read" once every frame is decoded, then "played"
+	// once the clock reached the end of its audio.
+	#finish = new Signal<"read" | "played" | undefined>(undefined);
+	// Whether the running subscription's media all arrived, its track finished. The decode loop reads
+	// the finish only past the frames admission holds back, which wait on startup.
+	#complete = new Signal(false);
+	#queued = new Signal<Container.BufferedRanges | undefined>(undefined);
 
-	// Audio ring bridging main thread and worklet (shared memory or postMessage transport).
-	#ring: AudioBuffer | undefined;
+	// Audio ring bridging the main thread and the worklet.
+	#ring = new Signal<AudioBuffer | undefined>(undefined);
 
-	// The rate the decoder actually outputs, learned from the first decoded frame. This is the source
-	// of truth for the graph: a decoder can output a different rate than it was configured with (e.g.
-	// Opus decodes to 48kHz on Chrome/Firefox but to the configured rate on Safari). Until a frame
-	// arrives we pre-build the graph from the catalog rate; if the real rate differs we rebuild it.
-	#decodedSampleRate = new Signal<number | undefined>(undefined);
+	// The context, worklet, and ring are keyed on this alone. It outlives a rendition's absence, so
+	// the queued tail plays out and a return with the same shape reuses the graph.
+	#shape = new Signal<Shape | undefined>(undefined);
 
-	// Ordered discontinuity and endpoint state from the container consumer.
+	// The rendition is absent and the ring has drained its tail, so the graph has nothing to play.
+	readonly #idle: Computed<boolean>;
+
+	// Ordered epoch and endpoint state from the container consumer.
 	#terminal = new Terminal();
+
+	// The container consumer's arrival estimate, unset while nothing is subscribed.
+	#measured = new Signal<Duration | undefined>(undefined);
+
+	// The subscription's live join max: the shared budget, raised to the delay plus the estimator's ceiling.
+	#subscribeMaxDelay = new Signal<Duration>(Duration.ZERO);
+	// The subscription's min delay: the playout delay plus the warmup, where the publisher starts a
+	// live join.
+	#subscribeMinDelay = new Signal<Duration>(Duration.ZERO);
+	// The ordered reader's max delay, how long it waits for a missing group before reporting a gap:
+	// as long as the ring could still play it, plus the warmup the subscription adds.
+	#readMaxDelay = new Signal<Duration>(Duration.ZERO);
+	// The container consumer's delay: the playout delay to start at and the shared budget. Its warmup
+	// reaches the start further back, to the media the decoder primes on.
+	#delay = new Signal<Container.Delay>({});
+
+	// The codec's frame duration: the catalog constant, refined by each frame's own duration.
+	#frame = new Signal<Duration | undefined>(undefined);
 
 	// Which subscription the ring's buffered samples came from. See #runDecoder.
 	#handover = new Handover();
 
+	// The broadcast identity the ring's timeline belongs to. See #runDecoder.
+	#stream?: Moq.Broadcast.Consumer["closed"];
+
 	#signals = new Effect();
+	#phase = new Signal<Phase>({ kind: "stopped" });
+	readonly #running: Computed<boolean>;
+
+	// What each rendition delivered, for the feedback a viewer reports.
+	#tally = new Tally();
 
 	// The catalog fields that require a replacement subscription or decoder.
 	readonly #identity: Computed<PlaybackIdentity | undefined>;
 
-	// The decoder fields that require a new audio graph. Routing and metadata changes leave the
-	// context, worklet, and ring alone.
-	readonly #config: Computed<DecoderConfig | undefined>;
-
 	constructor(props: DecoderProps) {
 		this.in = {
 			enabled: getter(props?.enabled ?? true),
+			priority: getter(props?.priority ?? Catalog.PRIORITY.audio),
 		};
 
 		this.source = props.source;
 		this.sync = props.sync;
-		this.#signals.cleanup(this.sync.register(this.source.out.jitter));
+		// The "auto" playout target this track needs, per doc/concept/audio-jitter.md.
+		const playout = this.#signals.computed((effect) => {
+			const measured = effect.get(this.#measured);
+			if (measured === undefined) return undefined;
+			const delay = effect.get(this.source.out.config)?.delay;
+			const ring = effect.get(this.#ring);
+			return target({
+				measured,
+				advertised: effect.get(this.source.out.jitter),
+				frame: effect.get(this.#frame),
+				delay: delay !== undefined ? Duration.millis(delay) : undefined,
+				// Audio is placed on the clock where it is heard, so video waits for the output too.
+				output: ring ? effect.get(ring.output) : undefined,
+			});
+		});
+		const startup = this.#signals.computed((effect) => {
+			if (!effect.get(this.in.enabled)) return undefined;
+			if (effect.get(this.source.pending)) return null;
+			if (!effect.get(this.source.out.config)) return undefined;
+			// A rendition the publisher finished grows no further, so its span is ready however short, and
+			// one that finished without audio has nothing to start.
+			const finish = effect.get(this.#finish);
+			const span = effect.get(this.#decodeBuffered)[0];
+			if (!span) return finish ? undefined : null;
+			// Deep targets stay encoded, so count the audio queued past the decoded span. Sum it across
+			// holes: a lost packet must not hold startup, and the missing audio is not counted as buffered.
+			let queued = Duration.ZERO;
+			for (const range of effect.get(this.#queued) ?? []) {
+				queued = queued.add(range.end.saturatingSub(range.start.max(span.end)));
+			}
+			// The ring holds the delay less the output latency, which the speaker covers: the opening
+			// sounds that much after it renders, so it comes due then rather than being skipped.
+			const delay = effect.get(this.sync.out.delay);
+			const ring = effect.get(this.#ring);
+			if (ring) effect.get(ring.output);
+			const held = ring ? ring.held(delay) : delay;
+			const complete = finish !== undefined || effect.get(this.#complete);
+			return {
+				start: span.start,
+				end: span.end.add(queued.min(ringHold(held))),
+				lead: delay.saturatingSub(held),
+				complete,
+			};
+		});
+		this.#track = this.sync.track({ target: playout, startup });
+		this.#signals.cleanup(() => this.#track.close());
 		this.#identity = this.#signals.computed((effect) => {
 			const config = effect.get(this.source.out.config);
 			return config ? playbackIdentity(config) : undefined;
 		});
-		this.#config = this.#signals.computed((effect) => {
-			const config = effect.get(this.source.out.config);
-			return config ? decoderConfig(config) : undefined;
+		this.#running = this.#signals.computed((effect) => effect.get(this.#phase).kind === "running");
+		this.#idle = this.#signals.computed((effect) => {
+			if (effect.get(this.source.out.config) !== undefined) return false;
+			const ring = effect.get(this.#ring);
+			return effect.get(this.#out.stalled) || (!!ring && effect.get(ring.silent));
 		});
 
+		this.#signals.run(this.#runSubscribeMaxDelay.bind(this));
+		this.#signals.run(this.#runShape.bind(this));
 		this.#signals.run(this.#runWorklet.bind(this));
 		this.#signals.run(this.#runEnabled.bind(this));
 		this.#signals.run(this.#runLatency.bind(this));
 		this.#signals.run(this.#runDecoder.bind(this));
+		this.#signals.run(this.#runStalls.bind(this));
+		this.#signals.run((effect) => this.#out.ended.set(effect.get(this.#finish) === "played"));
+	}
+
+	/**
+	 * What this decoder received and played of each rendition in the catalog of the broadcast at
+	 * `path`, keyed by rendition ID, for the feedback a viewer reports.
+	 * @internal
+	 */
+	feedback(path: Moq.Path.Valid): Record<string, Received> {
+		return this.#tally.report(path);
+	}
+
+	// Count into a rendition's feedback and the decoder's running totals.
+	#count(key: Key | undefined, counts: Partial<Record<Counter, number>>, totals?: (stats: Stats) => Partial<Stats>) {
+		if (key) this.#tally.count(key, counts);
+		if (totals) this.#out.stats.update((current) => ({ ...(current ?? EMPTY), ...totals(current ?? EMPTY) }));
+	}
+
+	// Count a received frame and whether it arrived too late for playout.
+	#receive(key: Key, frame: Container.ReceivedFrame, timestamp: Duration, late: boolean): void {
+		// How far the playhead trails what arrived, decoded or not, is the level the ring steers on.
+		this.#ring.peek()?.received(timestamp.add(this.#frame.peek() ?? Duration.ZERO));
+		const bytes = frame.payload.byteLength;
+		const arrived = arrivedAt(frame.arrival);
+		this.#tally.arrive(key, timestamp, arrived);
+		this.#count(key, { frames: 1, bytes, late: late ? 1 : 0 }, (stats) => ({
+			frames: stats.frames + 1,
+			bytes: stats.bytes + bytes,
+			late: stats.late + (late ? 1 : 0),
+			arrival: { timestamp, wall: arrived },
+		}));
+	}
+
+	// Count each stall once audio has played, and how long it lasted. Each run of the decoder waits
+	// for its first audio, which is a startup, not a stall; a rendition swap keeps the run going.
+	#runStalls(effect: Effect): void {
+		if (!effect.get(this.#running)) return;
+
+		let played = false;
+		effect.run((inner) => {
+			if (!inner.get(this.#out.stalled)) {
+				played = true;
+				return;
+			}
+			const phase = this.#phase.peek();
+			if (!played || phase.kind !== "running") return;
+
+			const end = this.#tally.stall(phase.key);
+			this.#count(undefined, {}, (stats) => ({ stalls: stats.stalls + 1 }));
+			inner.cleanup(() => {
+				const duration = end();
+				this.#count(undefined, {}, (stats) => ({ stalled: stats.stalled.add(Duration.millis(duration)) }));
+			});
+		});
+	}
+
+	// The subscription reaches the estimator's 2 s ceiling past the delay, whatever the stretch, since a
+	// group the relay expires is never observed: a subscription cut to the target would leave the
+	// estimate rising one bucket at a time. The container consumer reads it only to observe every
+	// arrival, and drops aged media at the same max delay.
+	//
+	// The ordered reader delivering the audio decides each hole, giving up on a missing group once the
+	// ring could no longer play it: past what the ring holds of the delay and the stretch bound it still
+	// plays late audio within, which follow the delay, the stretch, and the output latency. Both carry
+	// the warmup, so the start reaches the media the decoder primes on. See doc/concept/audio-jitter.md.
+	#runSubscribeMaxDelay(effect: Effect): void {
+		const budget = this.#budget(effect);
+		const delay = budget.delay;
+		const max = maxDelay(budget);
+		const warmup = Duration.millis(effect.get(this.source.out.config)?.warmup ?? 0).min(DELAY_MAX);
+		const ring = effect.get(this.#ring);
+		if (ring) effect.get(ring.output);
+		const held = ring ? ring.held(delay) : delay;
+		this.#delay.set({ min: delay, max });
+		this.#subscribeMinDelay.set(delay.add(warmup));
+		this.#subscribeMaxDelay.set(max.add(warmup));
+		this.#readMaxDelay.set(holeWait(held, bound(budget)).add(warmup));
+	}
+
+	// The shared delay and max delay, and the stretch threshold the ring skips past.
+	#budget(effect: Effect): { delay: Duration; maxDelay: Duration; stretch: Duration } {
+		return {
+			delay: effect.get(this.sync.out.delay),
+			maxDelay: effect.get(this.sync.out.maxDelay),
+			stretch: effect.get(this.sync.in.stretch),
+		};
+	}
+
+	#runShape(effect: Effect): void {
+		// An absent rendition keeps the last shape, so the graph outlives it.
+		const config = effect.get(this.source.out.config);
+		if (!config) return;
+
+		// A rendition matching either the advertised or the decoded rate keeps the graph, and with it the
+		// rate #emit learned from the decoder.
+		const shape = this.#shape.peek();
+		const rate = shape?.catalog === config.sampleRate || shape?.sampleRate === config.sampleRate;
+		if (rate && shape?.channels === config.numberOfChannels) return;
+
+		this.#shape.set({
+			catalog: config.sampleRate,
+			sampleRate: config.sampleRate,
+			channels: config.numberOfChannels,
+		});
 	}
 
 	#runWorklet(effect: Effect): void {
 		// It takes a second or so to initialize the AudioContext/AudioWorklet, so do it even if disabled.
 		// This is less efficient for video-only playback but makes muting/unmuting instant.
+		const shape = effect.get(this.#shape);
+		if (!shape) return;
+		// Rendition absence keeps the graph warm, but a disabled broadcast releases its resources.
+		const broadcast = effect.get(this.source.in.broadcast);
+		if (!broadcast || !effect.get(broadcast.in.enabled)) return;
 
-		//const enabled = effect.get(this.enabled);
-		//if (!enabled) return;
-
-		const config = effect.get(this.#config);
-		if (!config) return;
-
-		// Pre-build the graph at the catalog rate so warm-up starts before the first frame arrives. The
-		// decoder's actual output rate is the source of truth (see #emit); if it differs, #emit sets
-		// #decodedSampleRate, which re-runs this effect and rebuilds the graph at the real rate.
-		const sampleRate = effect.get(this.#decodedSampleRate) ?? config.sampleRate;
-		const channelCount = config.numberOfChannels;
+		const { sampleRate, channels: channelCount } = shape;
+		const buffered = effect.get(this.sync.out.buffered);
 
 		// Expose the rate the graph actually runs at.
 		effect.set(this.#out.sampleRate, sampleRate);
@@ -176,7 +449,12 @@ export class Decoder {
 			// abandoned, so building against its name would throw. Gate on the race result, not
 			// `context.state`, because `AudioContext.close()` only flips `.state` to "closed" synchronously
 			// on Chrome (Firefox/Safari report "suspended").
-			const loaded = await effect.race(context.audioWorklet.addModule(RenderWorklet).then(() => true));
+			const loaded = await effect.race([
+				RenderWorklet(hosted.url).then(async (url) => {
+					await context.audioWorklet.addModule(url);
+					return true;
+				}),
+			]);
 			if (!loaded) return;
 
 			// Create the worklet node. outputChannelCount must be set explicitly
@@ -189,27 +467,68 @@ export class Decoder {
 			});
 			effect.cleanup(() => worklet.disconnect());
 
-			// Initial ring depth in samples.
-			const delay = this.sync.out.delay.peek();
-			const latencySamples = ringSamples(sampleRate, delay);
-			const buffered = this.sync.out.buffered.peek();
-
-			// Let the factory pick the best transport (SharedArrayBuffer or postMessage).
-			const ring = createAudioBuffer(worklet, channelCount, sampleRate, latencySamples, buffered);
-			this.#ring = ring;
-			effect.cleanup(() => {
-				ring.close();
-				this.#ring = undefined;
+			const ring = new AudioBuffer(worklet, {
+				channels: channelCount,
+				rate: sampleRate,
+				delay: this.sync.out.delay.peek(),
+				buffered,
+				clock: this.sync,
+				playing: this.sync.playing,
 			});
+			effect.cleanup(() => ring.close());
+			// An end read before the ring existed, such as a cold join during a mute, still declares
+			// the silence.
+			const end = this.#terminal.end;
+			if (end !== undefined) this.#declare(end - this.#terminal.delay, ring);
+			effect.set(this.#ring, ring);
 
-			// Mirror ring state (timestamp/stalled) onto our public signals.
+			// Mirror ring state (timestamp/stalled) onto our public signals, until the ring closes.
 			effect.run((inner) => {
-				const ts = Time.Milli.fromMicro(inner.get(ring.timestamp));
+				const ts = Duration.micros(inner.get(ring.timestamp));
 				this.#out.timestamp.set(ts);
 				this.#trimDecodeBuffered(ts);
 			});
+			effect.cleanup(() => this.#out.timestamp.set(undefined));
 			effect.run((inner) => {
-				this.#out.stalled.set(inner.get(ring.stalled));
+				this.#out.stalled.set(inner.get(ring.stalled) && !inner.get(ring.silent));
+			});
+			effect.cleanup(() => this.#out.stalled.set(true));
+			// Each ring counts from zero, so add only what this one counted to the cumulative stats.
+			let counted = 0;
+			effect.run((inner) => {
+				const underruns = inner.get(ring.underruns);
+				const added = underruns - counted;
+				counted = underruns;
+				if (added <= 0) return;
+				const phase = this.#phase.peek();
+				const key = phase.kind === "running" ? phase.key : undefined;
+				this.#count(key, { underruns: added }, (stats) => ({ underruns: stats.underruns + added }));
+			});
+			let skipped = 0;
+			effect.run((inner) => {
+				const skips = inner.get(ring.skips);
+				const added = skips - skipped;
+				skipped = skips;
+				if (added <= 0) return;
+				this.#count(undefined, {}, (stats) => ({ skips: stats.skips + added }));
+			});
+			// Each ring's totals start at zero too, so carry each forward by its rise.
+			let trimmed = Duration.ZERO;
+			let accelerated = Duration.ZERO;
+			effect.run((inner) => {
+				const total = inner.get(ring.trimmed);
+				const added = total.sub(trimmed);
+				trimmed = total;
+				if (added.gt(Duration.ZERO))
+					this.#count(undefined, {}, (stats) => ({ trimmed: stats.trimmed.add(added) }));
+			});
+			effect.run((inner) => {
+				const total = inner.get(ring.accelerated);
+				const added = total.sub(accelerated);
+				accelerated = total;
+				if (added.gt(Duration.ZERO)) {
+					this.#count(undefined, {}, (stats) => ({ accelerated: stats.accelerated.add(added) }));
+				}
 			});
 
 			effect.set(this.#out.root, worklet);
@@ -217,130 +536,207 @@ export class Decoder {
 	}
 
 	#runEnabled(effect: Effect): void {
+		const context = effect.get(this.#out.context);
+
+		// An idle graph stops the audio thread while it waits, so pages with many tiles pay nothing.
+		// The unlock below resumes it once the rendition returns.
+		if (context && effect.get(this.#idle)) {
+			context.suspend().catch(() => {});
+			return;
+		}
+
 		const enabled = effect.get(this.in.enabled);
 		if (!enabled) return;
-		if (effect.get(this.sync.in.delay) === "instant") {
+		if (effect.get(this.sync.out.instant)) {
 			this.reset();
 			return;
 		}
 
-		const context = effect.get(this.#out.context);
 		if (!context) return;
 
 		// The context is built at page load (see #runWorklet), before any user gesture, so it
 		// must be started from a real interaction.
-		Util.Gesture.unlock(effect, context);
+		Browser.Gesture.unlock(effect, context);
 
 		// NOTE: You should disconnect/reconnect the worklet to save power when disabled.
 	}
 
 	#runLatency(effect: Effect): void {
-		// Gate on the worklet signal so this effect re-runs once the ring is created.
-		const worklet = effect.get(this.#out.root);
-		if (!worklet) return;
-
-		const ring = this.#ring;
+		const ring = effect.get(this.#ring);
 		if (!ring) return;
 
-		// A rise parks playback until the ring refills to the new floor, which is what keeps audio in
-		// step with video. A catalog's jitter estimate can rise a millisecond at a time.
-		const delay = effect.get(this.sync.out.delay);
-		ring.setLatency(ringSamples(ring.rate, delay));
+		// The ring plays onto the shared clock, slowing down onto a rise and speeding up onto a fall,
+		// and skips onto it only audio trailing it past the stretch threshold. It holds the delay less
+		// the output latency, which moves its floor even under a fixed delay.
+		effect.get(ring.output);
+		const budget = this.#budget(effect);
+		ring.setLatency(budget.delay, bound(budget));
 	}
 
 	#runDecoder(effect: Effect): void {
-		const enabled = effect.get(this.in.enabled);
-		if (!enabled) return;
-		if (effect.get(this.sync.in.delay) === "instant") return;
-
+		// The reorder policy belongs to the playback mode, so a mode change starts a new reader.
+		effect.get(this.sync.out.buffered);
+		const running = effect.get(this.in.enabled) && !effect.get(this.sync.out.instant);
 		const broadcast = effect.get(this.source.in.broadcast);
-		if (!broadcast) return;
-
 		const track = effect.get(this.source.out.track);
-		if (!track) return;
-
-		const identity = effect.get(this.#identity);
-		if (!identity) return;
-
-		const config = identity.decoder;
+		const playback = effect.get(this.#identity);
 
 		// Honor a per-rendition `broadcast` override: subscribe on the resolved source
-		// broadcast instead of the catalog's own broadcast.
-		const active = broadcast.relativeBroadcast(effect, identity.broadcast);
-		if (!active) return;
+		// broadcast instead of the catalog's own broadcast. A stopped decoder resolves it only to
+		// tell whether a failure's source is still selected.
+		const phase = this.#phase.peek();
+		const active =
+			broadcast && track && playback && (running || phase.kind === "failed")
+				? broadcast.relativeBroadcast(effect, playback.broadcast)
+				: undefined;
+		const key = playback && JSON.stringify(playback);
 
-		// The ring outlives this effect (it's keyed on the sample rate and channel count), so a
-		// replacement subscription (a rendition swap, a republished broadcast, a reconnect) inherits
-		// whatever its predecessor decoded. Samples are timestamp indexed, so the replacement
-		// overwrites the slots it lands on, but a publisher writing ahead of real-time leaves seconds
-		// of tail beyond them. Drop that once the replacement's first frame says where it starts.
+		// A failure belongs to its source: selecting another clears it, even while muted or paused.
+		if (phase.kind === "failed") {
+			const selected = broadcast ? effect.get(broadcast.out.active)?.closed : undefined;
+			if (failureMoved(phase.failure, { broadcast: selected, media: active?.closed, track, identity: key })) {
+				this.#phase.set({ kind: "stopped" });
+				this.#out.error.set(undefined);
+			}
+		}
+
+		// A source that already failed waits for another.
+		if (!running || !broadcast || !track || !playback || !active || !key || this.#phase.peek().kind === "failed") {
+			this.#retire();
+			return;
+		}
+
+		const config = playback.decoder;
+
+		// Closing this effect releases both its container reader and track subscription.
+		const failure = new Signal<Error | undefined>(undefined);
+		const rendition: Key = { path: broadcast.in.name.peek(), id: track };
+		// A swap or a resume keeps the outgoing consumer, whose estimate the replacement may continue.
+		this.#phase.set({
+			kind: "running",
+			key: rendition,
+			consumer: phase.kind === "failed" ? undefined : phase.consumer,
+		});
+		let attempt: Effect | undefined;
+		effect.run((inner) => {
+			const error = inner.get(failure);
+			if (!error) return;
+			this.#count(rendition, { errors: 1 }, (stats) => ({ errors: stats.errors + 1 }));
+			this.#out.error.set(error);
+			attempt?.close();
+			this.#retire({
+				broadcast: broadcast.out.active.peek()?.closed,
+				media: active.closed,
+				track,
+				identity: key,
+			});
+		});
+
+		// Another broadcast (a new name, or a republish) brings its own timeline, which a ring and a
+		// clock anchored on the previous one would discard as already played.
+		// Every handle to one identity shares `closed`, so it identifies the identity where the
+		// handle itself does not.
+		if (this.#stream !== undefined && this.#stream !== active.closed) {
+			this.sync.reset();
+			this.reset();
+		} else if (this.#stream !== undefined && phase.kind === "stopped") {
+			// The picture returns at the live edge. Re-join audio to that clock immediately,
+			// rather than stretching the retained ring's lag back over several seconds. A
+			// running rendition swap keeps its seamless handover.
+			this.reset();
+		}
+		this.#stream = active.closed;
+
+		// The ring outlives this effect (it's keyed on the sample rate, channel count, and mode), so a
+		// replacement subscription on the same broadcast (a rendition swap, or a fallback that stays
+		// running) inherits whatever its predecessor decoded; a return from an absence was reset above.
+		// Samples are timestamp indexed, so the replacement overwrites the slots it lands on, but a
+		// publisher writing ahead of real-time leaves seconds of tail beyond them. Drop that once the
+		// replacement's first frame says where it starts.
 		this.#handover.opened();
 
-		const sub = subscribeMedia(effect, {
-			broadcast: active,
-			track,
-			priority: Catalog.PRIORITY.audio,
-			maxAge: this.sync.out.maxAge,
-		});
-		if (!sub) return;
+		effect.run((run) => {
+			attempt = run;
+			run.cleanup(() => this.#finish.set(undefined));
+			const sub = subscribeMedia(run, {
+				broadcast: active,
+				track: Catalog.track(playback, track),
+				priority: this.in.priority,
+				delay: new Derived([this.#subscribeMinDelay, this.#subscribeMaxDelay], (min, max) => ({ min, max })),
+			});
+			// A second subscription to the same track, read in key order, delivers the audio; `sub`
+			// only feeds the arrival estimate. Both share one upstream request, at the wider budget.
+			const read = subscribeMedia(run, {
+				broadcast: active,
+				track: Catalog.track(playback, track),
+				priority: this.in.priority,
+				delay: new Derived([this.#subscribeMinDelay, this.#readMaxDelay], (min, max) => ({ min, max })),
+			});
+			if (!sub || !read) {
+				this.#retire();
+				return;
+			}
 
-		if (config.container.kind === "cmaf") {
-			this.#runCmafDecoder(effect, sub, config);
-		} else {
-			this.#runLegacyDecoder(effect, sub, config);
-		}
+			// A config the probe accepted can still fail to parse (a malformed init segment or Opus
+			// header). Report it like a decode failure, which also retires the outgoing estimate.
+			const props: Attempt = { config, failure, path: active.path, key: rendition, ordered: read.ordered() };
+			spawnFatal(run, failure, async () => {
+				if (config.container.kind === "cmaf") await this.#runCmafDecoder(run, sub, props);
+				else this.#runLegacyDecoder(run, sub, props);
+			});
+		});
 	}
 
-	#runLegacyDecoder(effect: Effect, sub: Moq.Track.Subscriber, config: DecoderConfig): void {
+	#runLegacyDecoder(
+		effect: Effect,
+		sub: Moq.Track.Subscriber,
+		{ config, failure, path, key, ordered }: Attempt,
+	): void {
 		const preSkip =
-			config.codec === "opus" && config.description ? Util.Opus.preSkip(Util.Hex.toBytes(config.description)) : 0;
-		this.#terminal.clear(preSkip);
+			config.codec === "opus" && config.description
+				? Catalog.Opus.preSkip(Catalog.Hex.toBytes(config.description))
+				: 0;
+		this.#terminal.clear(
+			preSkip,
+			Duration.millis(config.warmup ?? 0)
+				.min(DELAY_MAX)
+				.asMicros(),
+		);
 		const format =
-			config.container.kind === "loc" ? new Container.Loc.Format("audio") : new Container.Legacy.Format(config);
+			config.container.kind === "loc"
+				? new Container.Loc.Format("audio")
+				: config.container.kind === "raw"
+					? new Container.Raw.Format(config)
+					: config.container.kind === "cts"
+						? new Container.Cts.Format(config)
+						: new Container.Legacy.Format(config);
 		// Create consumer with slightly less latency than the render worklet to avoid underflowing.
 		// TODO include JITTER_UNDERHEAD
-		const consumer = new Container.Consumer(sub, {
-			format,
-			maxAge: this.sync.out.maxAge,
-		});
-		effect.cleanup(() => consumer.close());
+		const { consumer, read } = this.#consume(effect, sub, format, { config, path, ordered });
 
-		// Combine network jitter buffer with decode buffer
-		effect.run((inner) => {
-			const network = inner.get(consumer.buffered);
-			const decode = inner.get(this.#decodeBuffered);
-			this.#out.buffered.update(() => Container.mergeBufferedRanges(network, decode));
-		});
-
-		effect.spawn(async () => {
-			const loaded = await Util.Libav.polyfill();
+		spawnFatal(effect, failure, async () => {
+			const loaded = await Browser.Libav.polyfill(hosted.url);
 			if (!loaded) return; // cancelled
 
-			const warmup = new Warmup(LEGACY_WARMUP_CALLBACKS);
-
+			// Where the PCM written so far ends, in microseconds.
+			let written: number | undefined;
 			const decoder = new AudioDecoder({
 				output: (data) => {
-					const decoded = this.#terminal.span(data);
-					if (warmup.drop()) {
-						// Drop initial callbacks to prime the decoder.
-						data.close();
-						return;
-					}
-					this.#emit(data, decoded);
+					const landed = this.#emit(data, key);
+					if (landed !== undefined) written = Math.max(written ?? landed, landed);
 				},
-				error: (error) => console.error("audio decoder error", error),
+				error: (error) => failure.set(error),
 			});
 			effect.cleanup(() => {
 				if (decoder.state !== "closed") decoder.close();
+				// Closing drops what is still decoding, which a refill would otherwise wait on.
+				this.#ring.peek()?.dropped();
 			});
 
-			// Opus in CMAF uses raw packets; dOps is not a valid OGG Identification Header.
-			const description =
-				config.codec === "opus"
-					? undefined
-					: config.description
-						? Util.Hex.toBytes(config.description)
-						: undefined;
+			const description = decoderDescription(
+				config.codec,
+				config.description ? Catalog.Hex.toBytes(config.description) : undefined,
+			);
 			const decoderConfig: AudioDecoderConfig = {
 				codec: config.codec,
 				sampleRate: config.sampleRate,
@@ -350,84 +746,85 @@ export class Decoder {
 			decoder.configure(decoderConfig);
 
 			const order = this.#order();
-			let discontinuity: number | undefined;
+			const play = (reads: FrameRead[]) => {
+				read.set({ newest: order.newest(reads), buffered: queuedRanges(reads, config) });
+				return this.#play(effect, decoder, decoderConfig, order, ordered, reads);
+			};
 			for (;;) {
-				const next = await nextMedia(consumer);
-				// The track ending, a marker, or a discontinuity cuts a held head short. A group merely
-				// completing does not.
-				if (
-					next === undefined ||
-					next.end !== undefined ||
-					next.discontinuity !== (discontinuity ?? next.discontinuity)
-				) {
-					if (!(await this.#play(effect, decoder, decoderConfig, order, order.flush(), warmup))) return;
-				}
-				if (!next) break;
-				discontinuity = next.discontinuity;
-				if (next.frame === undefined || next.end !== undefined) {
-					if (this.#onNext(next)) {
-						decoder.reset();
-						decoder.configure(decoderConfig);
-						order.reset();
+				const next = await nextMedia(consumer, effect.abort);
+				if (next?.kind !== "frame") {
+					// The track ending, or a gap or end, cuts a held head short.
+					if (!(await play(order.flush()))) return;
+					if (!next) break;
+					if (next.kind === "finish") {
+						await this.#onFinish(effect, decoder, () => written);
+						break;
 					}
+					if (!(await this.#apply(effect, decoder, decoderConfig, order, ordered, next))) return;
 					continue;
 				}
 				const { frame } = next;
 
-				// Mark that we received this frame right now.
-				const timestamp = Time.Milli.fromMicro(frame.timestamp as Time.Micro);
-				this.sync.received(timestamp, "audio");
+				// Classify ingress before decoder backpressure changes the delivery clock.
+				const timestamp = frame.timestamp;
+				const late = this.#track.received(timestamp, frame.arrival);
 
-				this.#out.stats.update((stats) => ({
-					bytesReceived: (stats?.bytesReceived ?? 0) + frame.payload.byteLength,
-				}));
+				const duration = packetDuration(config.codec, frame);
+				if (duration !== undefined) this.#frame.set(duration);
 
-				if (!(await this.#play(effect, decoder, decoderConfig, order, order.push({ ...next, frame }), warmup)))
-					return;
+				this.#receive(key, frame, timestamp, late);
+
+				if (!(await play(order.push(next)))) return;
 			}
 		});
 	}
 
-	#runCmafDecoder(effect: Effect, sub: Moq.Track.Subscriber, config: DecoderConfig): void {
+	async #runCmafDecoder(
+		effect: Effect,
+		sub: Moq.Track.Subscriber,
+		{ config, failure, path, key, ordered }: Attempt,
+	): Promise<void> {
 		if (config.container.kind !== "cmaf") return; // just to help typescript
 
+		const abort = effect.abort;
+		const Cmaf = await import("@moq/hang/cmaf");
+		if (abort.aborted) return;
+
 		const initSegment = base64ToBytes(config.container.init);
-		const init = Container.Cmaf.decodeInitSegment(initSegment);
-		const opusDescription = config.description ? Util.Hex.toBytes(config.description) : init.description;
-		const preSkip = config.codec === "opus" && opusDescription ? Util.Opus.preSkip(opusDescription) : 0;
-		this.#terminal.clear(preSkip);
-		// Opus in CMAF uses raw packets (not OGG-wrapped), so description must be omitted.
-		// The dOps box from the init segment is not a valid OGG Identification Header.
-		const description =
-			config.codec === "opus"
-				? undefined
-				: config.description
-					? Util.Hex.toBytes(config.description)
-					: init.description;
+		const init = Cmaf.decodeInitSegment(initSegment);
+		const opusDescription = config.description ? Catalog.Hex.toBytes(config.description) : init.description;
+		const preSkip = config.codec === "opus" && opusDescription ? Catalog.Opus.preSkip(opusDescription) : 0;
+		this.#terminal.clear(
+			preSkip,
+			Duration.millis(config.warmup ?? 0)
+				.min(DELAY_MAX)
+				.asMicros(),
+		);
+		// The init segment never yields Opus's dOps, which is not the OpusHead WebCodecs takes.
+		const description = decoderDescription(
+			config.codec,
+			config.description ? Catalog.Hex.toBytes(config.description) : init.description,
+		);
 
-		const consumer = new Container.Consumer(sub, {
-			format: new Container.Cmaf.Format(init),
-			maxAge: this.sync.out.maxAge,
-		});
-		effect.cleanup(() => consumer.close());
+		const { consumer, read } = this.#consume(effect, sub, new Cmaf.Format(init), { config, path, ordered });
 
-		// Combine network jitter buffer with decode buffer
-		effect.run((inner) => {
-			const network = inner.get(consumer.buffered);
-			const decode = inner.get(this.#decodeBuffered);
-			this.#out.buffered.update(() => Container.mergeBufferedRanges(network, decode));
-		});
-
-		effect.spawn(async () => {
-			const loaded = await Util.Libav.polyfill();
+		spawnFatal(effect, failure, async () => {
+			const loaded = await Browser.Libav.polyfill(hosted.url);
 			if (!loaded) return; // cancelled
 
+			// Where the PCM written so far ends, in microseconds.
+			let written: number | undefined;
 			const decoder = new AudioDecoder({
-				output: (data) => this.#emit(data),
-				error: (error) => console.error("audio decoder error", error),
+				output: (data) => {
+					const landed = this.#emit(data, key);
+					if (landed !== undefined) written = Math.max(written ?? landed, landed);
+				},
+				error: (error) => failure.set(error),
 			});
 			effect.cleanup(() => {
 				if (decoder.state !== "closed") decoder.close();
+				// Closing drops what is still decoding, which a refill would otherwise wait on.
+				this.#ring.peek()?.dropped();
 			});
 
 			// Configure decoder with description from catalog
@@ -440,252 +837,448 @@ export class Decoder {
 			decoder.configure(decoderConfig);
 
 			const order = this.#order();
-			let discontinuity: number | undefined;
+			const play = (reads: FrameRead[]) => {
+				read.set({ newest: order.newest(reads), buffered: queuedRanges(reads, config) });
+				return this.#play(effect, decoder, decoderConfig, order, ordered, reads);
+			};
 			for (;;) {
-				const next = await nextMedia(consumer);
-				// The track ending, a marker, or a discontinuity cuts a held head short. A group merely
-				// completing does not.
-				if (
-					next === undefined ||
-					next.end !== undefined ||
-					next.discontinuity !== (discontinuity ?? next.discontinuity)
-				) {
-					if (!(await this.#play(effect, decoder, decoderConfig, order, order.flush()))) return;
-				}
-				if (!next) break;
-				discontinuity = next.discontinuity;
-				if (next.frame === undefined) {
-					// Reset and re-anchor before decoding the first frame of a new codec epoch.
-					if (this.#onNext(next)) {
-						decoder.reset();
-						decoder.configure(decoderConfig);
-						order.reset();
+				const next = await nextMedia(consumer, effect.abort);
+				if (next?.kind !== "frame") {
+					// The track ending, or a gap or end, cuts a held head short.
+					if (!(await play(order.flush()))) return;
+					if (!next) break;
+					if (next.kind === "finish") {
+						await this.#onFinish(effect, decoder, () => written);
+						break;
 					}
+					if (!(await this.#apply(effect, decoder, decoderConfig, order, ordered, next))) return;
 					continue;
 				}
 				const { frame } = next;
 
-				const timestamp = Time.Milli.fromMicro(frame.timestamp);
-				this.sync.received(timestamp, "audio");
+				const timestamp = frame.timestamp;
+				const late = this.#track.received(timestamp, frame.arrival);
 
-				this.#out.stats.update((stats) => ({
-					bytesReceived: (stats?.bytesReceived ?? 0) + frame.payload.byteLength,
-				}));
+				const duration = packetDuration(config.codec, frame);
+				if (duration !== undefined) this.#frame.set(duration);
 
-				if (!(await this.#play(effect, decoder, decoderConfig, order, order.push({ ...next, frame })))) return;
+				this.#receive(key, frame, timestamp, late);
+
+				if (!(await play(order.push(next)))) return;
 			}
 		});
-	}
-
-	// A buffered subscription holds its head until it runs past the floor, which playback waits for
-	// anyway, or spans the window the relay serves.
-	#order(): Order<FrameNext> {
-		if (!this.sync.out.buffered.peek()) return new Order(undefined);
-		return new Order(() => ({
-			floor: Time.Micro.fromMilli(this.sync.out.delay.peek()),
-			maxDelay: Time.Micro.fromMilli(this.sync.out.maxAge.peek()),
-		}));
 	}
 
 	// Decode released frames, resetting the decoder before the first frame of a new codec epoch and
 	// only then dropping one that is out of order. The terminal sees them in decode order, so it
 	// anchors on the oldest. Reports whether to keep going.
+	//
+	// A new epoch (a gap, or a later group after a declared end) restarts the codec, never the
+	// timeline: publishers keep timestamps moving forward across a declared end, so the PCM decoded
+	// before it still plays and the shared clock stays anchored.
 	async #play(
 		effect: Effect,
 		decoder: AudioDecoder,
 		config: AudioDecoderConfig,
-		order: Order<FrameNext>,
-		reads: FrameNext[],
-		warmup?: Warmup,
+		order: Order<FrameRead>,
+		ordered: Moq.Track.Ordered,
+		reads: FrameRead[],
 	): Promise<boolean> {
-		for (const next of reads) {
-			if (this.#onNext(next)) {
-				decoder.reset();
-				decoder.configure(config);
-				order.reset();
-			}
-			if (!order.admit(next)) continue;
-			const { frame } = next;
-
-			// Backpressure: in buffered mode this holds the encoded frame until the playhead nears
-			// it, keeping the lookahead above the floor as Opus instead of decoded PCM. No-op live.
-			// A frame whose output the warm-up discards fills no ring space, so it skips the wait.
-			if (!warmup?.ungated()) await this.#ring?.wait(frame.timestamp as Time.Micro, effect.abort);
-
-			// A fatal decode error closes the decoder, so decoding again throws InvalidStateError out
-			// of the loop. Stop instead: the error callback already reported the real failure.
-			if (decoder.state === "closed") return false;
-			decoder.decode(
-				new EncodedAudioChunk({
-					type: frame.keyframe ? "key" : "delta",
-					data: frame.payload,
-					timestamp: frame.timestamp,
-				}),
-			);
+		for (const read of reads) {
+			if (!(await this.#apply(effect, decoder, config, order, ordered, read))) return false;
+			if (!order.admit(read)) continue;
+			// A frame stating no duration, such as AAC's, runs the codec's frame length, as queuedRanges
+			// counts it.
+			const duration = packetDuration(config.codec, read.frame) ?? frameDuration(config);
+			if (!(await this.#decode(effect, decoder, read.frame, duration))) return false;
 		}
 		return true;
 	}
 
-	#emit(sample: AudioData, decoded: DecodedSpan = this.#terminal.span(sample)) {
-		const { timestamp, frameOffset, frames } = decoded;
-		const timestampMilli = Time.Milli.fromMicro(timestamp);
+	// Apply an ordered read, restarting the codec when it ends an epoch, and report whether to keep
+	// going. The decoder first hands over what it holds, mapped on the epoch it was decoded in: a reset
+	// would drop it, and a starved decoder skipping groups can hold everything since the last skip.
+	async #apply(
+		effect: Effect,
+		decoder: AudioDecoder,
+		config: AudioDecoderConfig,
+		order: Order<FrameRead>,
+		ordered: Moq.Track.Ordered,
+		read: Container.Read,
+	): Promise<boolean> {
+		if (this.#terminal.ends(read) && decoder.state === "configured") {
+			await decoder.flush();
+			if (effect.abort.aborted) return false;
+		}
+		if (this.#onRead(read, ordered)) this.#reprime(decoder, config, order);
+		return true;
+	}
+
+	// A reset discards queued codec output, so release its accounting without clearing retained PCM.
+	#reprime(decoder: AudioDecoder, config: AudioDecoderConfig, order: Order<FrameRead>): void {
+		decoder.reset();
+		this.#ring.peek()?.dropped();
+		decoder.configure(config);
+		order.reset();
+	}
+
+	// Decode one frame once backpressure admits it, behind any pre-roll a gap left, reporting whether
+	// to keep going.
+	async #decode(
+		effect: Effect,
+		decoder: AudioDecoder,
+		frame: Container.ReceivedFrame,
+		duration: Duration | undefined,
+	): Promise<boolean> {
+		const ring = await this.#ready(effect);
+		if (!ring) return false;
+
+		// Backpressure: this holds the encoded frame until the playhead nears it or, for the part of
+		// the target above the decoded floor, until enough media is queued behind it. A no-op for live
+		// playback whose whole target fits the floor.
+		await ring.wait(frame.timestamp.asMicros(), effect.abort);
+		if (effect.abort.aborted) return false;
+
+		// A fatal decode error closes the decoder, so decoding again throws InvalidStateError out
+		// of the loop. Stop instead: the error callback already reported the real failure.
+		if (decoder.state === "closed") return false;
+		for (const preroll of this.#terminal.preroll()) {
+			decoder.decode(new EncodedAudioChunk({ type: "key", data: preroll.payload, timestamp: preroll.timestamp }));
+		}
+		decoder.decode(
+			new EncodedAudioChunk({
+				// WebCodecs audio chunks are key even inside a MoQ group.
+				type: "key",
+				data: frame.payload,
+				timestamp: frame.timestamp.asMicros(),
+			}),
+		);
+		this.#terminal.decoded(frame, duration);
+		return true;
+	}
+
+	// A buffered subscription holds its head until it runs past the floor, which playback waits for
+	// anyway, or spans the window the relay serves.
+	#order(): Order<FrameRead> {
+		if (!this.sync.out.buffered.peek()) return new Order(undefined);
+		return new Order(() => ({
+			floor: this.sync.out.delay.peek().asMicros(),
+			maxDelay: this.#subscribeMaxDelay.peek().asMicros(),
+		}));
+	}
+
+	// Reads `ordered` in key order, playing each gap it reports as the hole, and observes every arrival
+	// on `sub`. A rename is not a cold start: the path's arrivals are what they were, so the estimate
+	// continues from whatever read it before. Another path's arrivals have nothing to do with what
+	// this one learned.
+	#consume(
+		effect: Effect,
+		sub: Moq.Track.Subscriber,
+		format: Container.Format,
+		{ config, path, ordered }: { config: DecoderConfig; path: Moq.Path.Valid; ordered: Moq.Track.Ordered },
+	): { consumer: Container.Consumer; read: Signal<Queued> } {
+		const phase = this.#phase.peek();
+		if (phase.kind !== "running") throw new Error("audio: a consumer opened outside a running rendition");
+		const outgoing = phase.consumer;
+		const continues = outgoing?.path === path;
+		const consumer = new Container.Consumer(sub, {
+			format,
+			delay: this.#delay,
+			warmup: Duration.millis(config.warmup ?? 0).min(DELAY_MAX),
+			predecessor: continues ? outgoing.consumer : undefined,
+			ordered,
+		});
+		effect.cleanup(() => consumer.close());
+		this.#phase.set({ ...phase, consumer: { path, codec: config.codec, consumer } });
+
+		// Opus states its duration only per packet, so the same codec continuing keeps the outgoing
+		// one until the first packet refines it. Anything else starts from the codec's own constant.
+		const frame = frameDuration(config);
+		if (frame !== undefined || !continues || outgoing.codec !== config.codec) this.#frame.set(frame);
+
+		// Combine network jitter buffer with decode buffer
+		effect.run((inner) => {
+			const network = inner.get(consumer.buffered);
+			const decode = inner.get(this.#decodeBuffered);
+			this.#out.buffered.update(() => Container.mergeBufferedRanges(network, decode));
+		});
+
+		// What has arrived but not been decoded is what covers the part of the target held encoded, so
+		// the decode loop's held frame is released once enough is queued behind it. That includes the
+		// frames the loop has read but not decoded yet: a buffered head waits in the reorder buffer
+		// until it spans the whole target, leaving the consumer empty.
+		const read = new Signal<Queued>({ newest: undefined, buffered: [] });
+		effect.run((inner) => {
+			const ring = inner.get(this.#ring);
+			if (!ring) return;
+			const pending = inner.get(read);
+			const network = inner.get(consumer.buffered);
+			let newest = pending.newest;
+			// What the consumer holds has arrived too, so its newest end is how far the received audio
+			// reaches, though the gate keeps it encoded.
+			let arrived: Duration | undefined;
+			for (const { end } of network) {
+				const micro = end.asMicros();
+				if (newest === undefined || micro > newest) newest = micro;
+				if (arrived === undefined || end.gt(arrived)) arrived = end;
+			}
+			inner.set(this.#queued, Container.mergeBufferedRanges(network, pending.buffered));
+			ring.queued(newest);
+			if (arrived !== undefined) ring.received(arrived);
+		});
+
+		// A finished track whose media all arrived grows no further, so neither admission nor startup
+		// waits for more. The decode loop learns of the finish only past the frames admission holds,
+		// which a buffered ring releases only once startup does.
+		effect.run((inner) => {
+			if (inner.get(consumer.finished)) this.#complete.set(true);
+		});
+		effect.cleanup(() => this.#complete.set(false));
+		effect.run((inner) => {
+			const ring = inner.get(this.#ring);
+			if (!ring || !inner.get(this.#complete)) return;
+			ring.complete(true);
+			inner.cleanup(() => ring.complete(false));
+		});
+
+		// Feed the arrival estimate into the playout target. It outlives this consumer, so the target
+		// holds until the replacement takes over; see #retire.
+		effect.run((inner) => this.#measured.set(inner.get(consumer.spread)));
+		return { consumer, read };
+	}
+
+	// Leave the running phase, failed or stopped; a stop keeps an earlier failure. No consumer
+	// replaces the outgoing one, so its estimate stops holding the buffer open.
+	#retire(failure?: Failure): void {
+		const phase = this.#phase.peek();
+		if (failure) this.#phase.set({ kind: "failed", failure });
+		else if (phase.kind === "running") this.#phase.set({ kind: "stopped", consumer: phase.consumer });
+		this.#measured.set(undefined);
+		// Its arrivals stop holding the clock's reference.
+		this.#track.reset();
+	}
+
+	// The ring, once the worklet has loaded. Decoding waits for it, so the frames that arrive first
+	// queue in the consumer instead of being decoded into nowhere. Undefined once `effect` is torn down.
+	async #ready(effect: Effect): Promise<AudioBuffer | undefined> {
+		for (;;) {
+			const ring = this.#ring.peek();
+			if (ring) return ring;
+			await effect.race([Signal.race(this.#ring)]);
+			if (effect.abort.aborted) return undefined;
+		}
+	}
+
+	// The publisher finished the track. Decode what the codec still holds, then declare the end where
+	// the written audio stops, so the ring runs dry into silence rather than a stall, and mark the
+	// rendition ended once the clock reaches it.
+	async #onFinish(effect: Effect, decoder: AudioDecoder, written: () => number | undefined): Promise<void> {
+		// A cancelled attempt's cleanup already cleared the finish, which a replacement must not inherit.
+		if (effect.abort.aborted) return;
+		this.#finish.set("read");
+		if (decoder.state === "configured") await decoder.flush();
+		if (effect.abort.aborted) return;
+		const end = written();
+		this.#declare(end ?? 0);
+		if (end !== undefined) await this.#track.wait(Duration.micros(end), effect.abort);
+		if (!effect.abort.aborted) this.#finish.set("played");
+	}
+
+	// Declare where the publisher's audio ends on the ring, at `end` in microseconds.
+	#declare(end: number, ring = this.#ring.peek()): void {
+		ring?.end(end);
+		this.#handover.declared(end);
+	}
+
+	// Count and place decoded audio, returning where the PCM written ends, in microseconds.
+	#emit(sample: AudioData, key: Key | undefined): number | undefined {
+		// Whatever becomes of it, the output answers the frames it was decoded from, so the gate counts
+		// only what still decodes. Reported after any insert, so the gate always counts the frame as
+		// either decoding or in the ring.
+		// Pre-roll output answers no frame: it only primes the decoder, and the warmup trims it. It is
+		// not counted as decoded either, since the frames it came from already were.
+		const preroll = this.#terminal.primes(sample);
+		if (!preroll) this.#count(key, { decoded: 1 });
+		const decoded = sample.timestamp + (sample.numberOfFrames / sample.sampleRate) * 1_000_000;
+		let landed: number | undefined;
+		try {
+			landed = this.#place(sample);
+		} finally {
+			if (!preroll) this.#ring.peek()?.decoded(decoded, landed === undefined ? undefined : this.#terminal.delay);
+		}
+		return landed;
+	}
+
+	// Trim the output and write it to the ring, returning where the PCM written ends.
+	// Microseconds, as the ring takes them.
+	#place(sample: AudioData): number | undefined {
+		const { timestamp, frameOffset, frames } = this.#terminal.span(sample);
 		if (frames === 0) {
 			sample.close();
 			return;
 		}
 
-		const ring = this.#ring;
+		const ring = this.#ring.peek();
 		if (!ring) {
-			// We're probably in the process of closing.
+			// The graph is being rebuilt or closed.
 			sample.close();
 			return;
 		}
 
 		// sample.sampleRate is the source of truth, and it can differ from the rate we pre-built the
-		// graph against (Opus decodes to 48kHz on Chrome/Firefox but to the configured rate on Safari).
-		// If they disagree, rebuild the graph at the real rate and drop this frame; the ring being torn
-		// down can't accept it, and the next frame lands in the correctly-rated ring.
+		// graph against (see Shape). If they disagree, rebuild the graph at the real rate and drop this
+		// frame; the ring being torn down can't accept it, and the next frame lands in the new ring.
 		if (sample.sampleRate !== ring.rate) {
-			this.#decodedSampleRate.set(sample.sampleRate);
+			this.#shape.update((shape) => shape && { ...shape, sampleRate: sample.sampleRate });
 			sample.close();
 			return;
 		}
 
 		// Calculate end time from sample duration
-		const durationMicro = ((frames / sample.sampleRate) * 1_000_000) as Time.Micro;
-		const durationMilli = Time.Milli.fromMicro(durationMicro);
-		const end = Time.Milli.add(timestampMilli, durationMilli);
+		const durationMicro = (frames / sample.sampleRate) * 1_000_000;
+		const start = Duration.micros(timestamp);
+		const end = Duration.micros(timestamp + durationMicro);
+
+		// Audio the ring would skip anyway only warmed the codec. Written, it would anchor the ring behind
+		// the clock, which then skips and re-stalls on each refill until the backlog runs out.
+		if (ring.stale(end.asMicros())) {
+			sample.close();
+			return;
+		}
 
 		// A new subscription has taken over the timeline: drop the previous one's write-ahead tail
 		// rather than letting it play out after this frame. See #runDecoder.
-		if (this.#handover.takeover()) {
+		const takeover = this.#handover.takeover();
+		if (takeover) {
 			ring.truncate(timestamp);
-			this.#truncateDecodeBuffered(timestampMilli);
+			// The truncate retired the declared end, but one the replacement read before this output is
+			// its own.
+			if (takeover.end !== undefined) ring.end(takeover.end);
+			this.#truncateDecodeBuffered(start);
 		}
 
 		// Add to decode buffer
-		this.#addDecodeBuffered(timestampMilli, end);
+		this.#addDecodeBuffered(start, end);
 
 		// Firefox's Opus decoder sometimes outputs more channels than requested
 		// (e.g. 6 for stereo). Clamp to the ring's channel count.
 		const channels = Math.min(sample.numberOfChannels, ring.channels);
 		const channelData: Float32Array[] = [];
 		for (let channel = 0; channel < channels; channel++) {
-			const data = new Float32Array(frames);
-			sample.copyTo(data, { format: "f32-planar", planeIndex: channel, frameOffset, frameCount: frames });
-			channelData.push(data);
+			if (frameOffset === 0) {
+				const data = new Float32Array(frames);
+				sample.copyTo(data, { format: "f32-planar", planeIndex: channel, frameCount: frames });
+				channelData.push(data);
+				continue;
+			}
+			// WebKit's GStreamer port (Linux WebKitGTK and WPE) reads out of bounds converting
+			// interleaved audio to planar at a nonzero frameOffset, and its hardened builds abort the
+			// page. Opus pre-skip trims the first frame of every stream, so copy the whole plane and
+			// trim it here.
+			const data = new Float32Array(sample.numberOfFrames);
+			sample.copyTo(data, { format: "f32-planar", planeIndex: channel });
+			channelData.push(data.slice(frameOffset, frameOffset + frames));
 		}
 
-		// Hand off to the ring. Shared transport writes directly; post transport
-		// transfers the ArrayBuffers.
+		// Hand off to the ring, which transfers the ArrayBuffers.
 		ring.insert(timestamp, channelData);
 
 		sample.close();
+		return timestamp + durationMicro;
 	}
 
-	#addDecodeBuffered(start: Time.Milli, end: Time.Milli): void {
-		if (start > end) return;
+	#addDecodeBuffered(start: Duration, end: Duration): void {
+		if (start.gt(end)) return;
 
-		this.#decodeBuffered.mutate((current) => {
-			for (const range of current) {
-				// Extend range if new sample overlaps or is adjacent (1ms tolerance for float precision)
-				if (start <= range.end + 1 && end >= range.start) {
-					range.start = Time.Milli.min(range.start, start);
-					range.end = Time.Milli.max(range.end, end);
-					return;
-				}
+		// A new array of new ranges, since the merged copy hands them to `buffered` by reference.
+		this.#decodeBuffered.update((current) => {
+			// Extend range if new sample overlaps or is adjacent (1ms tolerance for float precision)
+			const i = current.findIndex((range) => start.le(range.end.add(ADJACENT)) && end.ge(range.start));
+			if (i >= 0) {
+				const range = current[i];
+				return current.with(i, { start: range.start.min(start), end: range.end.max(end) });
 			}
-
-			current.push({ start, end });
-			current.sort((a, b) => a.start - b.start);
+			return [...current, { start, end }].sort((a, b) => a.start.cmp(b.start));
 		});
 	}
 
 	// Drop reported decode ranges at or after `timestamp`, mirroring a ring truncation.
-	#truncateDecodeBuffered(timestamp: Time.Milli): void {
-		this.#decodeBuffered.mutate((current) => {
-			while (current.length > 0 && current[current.length - 1].start >= timestamp) current.pop();
-			const last = current[current.length - 1];
-			if (last && last.end > timestamp) last.end = timestamp;
+	#truncateDecodeBuffered(timestamp: Duration): void {
+		this.#decodeBuffered.update((current) => {
+			let n = current.length;
+			while (n > 0 && current[n - 1].start.ge(timestamp)) n--;
+			const kept = current.slice(0, n);
+			const last = kept.at(-1);
+			if (last?.end.gt(timestamp)) kept[n - 1] = { start: last.start, end: timestamp };
+			return kept;
 		});
 	}
 
-	#trimDecodeBuffered(timestamp: Time.Milli): void {
-		this.#decodeBuffered.mutate((current) => {
-			while (current.length > 0) {
-				if (current[0].end >= timestamp) {
-					current[0].start = Time.Milli.max(current[0].start, timestamp);
-					break;
-				}
-				current.shift();
-			}
+	#trimDecodeBuffered(timestamp: Duration): void {
+		this.#decodeBuffered.update((current) => {
+			// Drop the ranges that ended before `timestamp` and clip the first one left.
+			const i = current.findIndex((range) => range.end.ge(timestamp));
+			if (i < 0) return [];
+			const first = current[i];
+			return [{ start: first.start.max(timestamp), end: first.end }, ...current.slice(i + 1)];
 		});
 	}
 
-	// Flush the audio buffer and re-stall, re-anchoring playback to the next frame.
-	// Use in buffered mode at an utterance boundary (see Sync.reset).
+	/**
+	 * Flush the audio buffer and re-stall, re-anchoring playback to the next frame.
+	 * Use in buffered mode at an utterance boundary (see Sync.reset).
+	 */
 	reset(): void {
-		this.#ring?.reset();
+		this.#decodeBuffered.set([]);
+		this.#queued.set(undefined);
+		this.#ring.peek()?.reset();
 	}
 
-	// Apply ordered container metadata before handling the result. An endpoint that also
-	// starts a new epoch must survive the reset so its following drain is trimmed.
-	#onNext(next: {
-		discontinuity: number;
-		group: number;
-		end?: Time.Micro;
-		frame?: { timestamp: Time.Micro };
-	}): boolean {
-		if (!this.#terminal.update(next)) return false;
-		this.#ring?.reset();
-		this.sync.reset();
+	// Apply an ordered container read before handling it, reporting whether a codec epoch ended: a
+	// gap, or a later group after a declared end. The ring learns where a declared silence starts and
+	// that the next utterance follows it; the timeline and the shared clock carry on through both.
+	#onRead(read: Container.Read, ordered: Moq.Track.Ordered): boolean {
+		// Decoded audio stops a pre-skip short of a declared end when the publisher left its codec's
+		// lookahead unflushed, so the ring takes the end that early.
+		if (read.kind === "end") this.#declare(read.end.asMicros() - this.#terminal.delay);
+		if (!this.#terminal.update(read, ordered)) return false;
+		if (read.kind === "frame") {
+			this.#ring.peek()?.next();
+			this.#handover.declared(undefined);
+		}
 		return true;
 	}
 
+	/** Stop and release everything this holds. */
 	close() {
 		this.#signals.close();
 	}
-
-	// Whether the WebCodecs audio decoder can play this config.
-	static supported = supported;
 }
 
-async function supported(config: Catalog.AudioConfig): Promise<boolean> {
-	if (!Catalog.containerSupported(config.container)) {
-		// `kind` is the literal "unknown" tag; the container the publisher actually named is in `raw`.
-		const kind = config.container.kind === "unknown" ? config.container.raw.kind : config.container.kind;
-		console.warn(`audio: ignoring rendition with unknown container: ${kind}`);
-		return false;
-	}
-
-	// Opus only runs at its native rates, so a catalog advertising anything else is wrong and Safari
-	// refuses to decode it. Warn rather than reject: Chrome and Firefox ignore the configured rate and
-	// play these streams fine, so rejecting would silence them for a publisher they handle today.
-	if (config.codec === "opus" && !Util.Opus.supportsRate(config.sampleRate)) {
-		console.warn(`audio: opus advertised at ${config.sampleRate}Hz, which some browsers cannot decode`);
-	}
-
-	// Opus in CMAF uses raw packets; dOps is not a valid OGG Identification Header.
-	let description: Uint8Array | undefined;
-	if (config.codec !== "opus") {
-		if (config.description) {
-			description = Util.Hex.toBytes(config.description);
-		} else if (config.container.kind === "cmaf") {
-			try {
-				description = Container.Cmaf.decodeInitSegment(base64ToBytes(config.container.init)).description;
-			} catch (err) {
-				// A malformed init segment means we can't extract the codec
-				// description, so we can't probe support reliably. Reject the
-				// track rather than letting isConfigSupported pass on a
-				// description-less config and then having decode() fail later.
-				console.warn(`audio: malformed CMAF init segment for codec ${config.codec}`, err);
-				return false;
-			}
+// Run `task` for one decode attempt. A setup, read, or decode failure that is not the attempt's
+// cancellation fails its source through `failure`, which latches it and tears the attempt down.
+function spawnFatal(effect: Effect, failure: Signal<Error | undefined>, task: () => Promise<void>): void {
+	effect.spawn(async () => {
+		try {
+			await task();
+		} catch (error) {
+			if (effect.abort.aborted) return;
+			failure.set(error instanceof Error ? error : new Error(String(error)));
 		}
-	}
-	const res = await AudioDecoder.isConfigSupported({
-		...config,
-		description,
 	});
-	return res.supported ?? false;
+}
+
+// Released reads are timestamp ordered and remain owned by the decode loop while it waits. Count
+// their actual duration, not the distance to the next packet, which could include missing audio.
+function queuedRanges(reads: FrameRead[], config: DecoderConfig): Container.BufferedRanges {
+	const ranges: Container.BufferedRanges = [];
+	for (const { frame } of reads) {
+		const start = frame.timestamp;
+		const duration = packetDuration(config.codec, frame) ?? frameDuration(config) ?? Duration.ZERO;
+		const end = start.add(duration);
+		const last = ranges.at(-1);
+		if (last && start.le(last.end.add(ADJACENT))) last.end = last.end.max(end);
+		else ranges.push({ start, end });
+	}
+	return ranges;
 }

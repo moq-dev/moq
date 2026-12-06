@@ -1,0 +1,58 @@
+[package]
+name = "moq-webrtc"
+description = "Media over QUIC - WebRTC: the WHIP/WHEP gateway"
+authors = ["Luke Curley <kixelated@gmail.com>"]
+repository = "https://github.com/moq-dev/moq"
+license = "MIT OR Apache-2.0"
+
+version = "0.22.0"
+edition = "2024"
+rust-version.workspace = true
+
+keywords = ["webrtc", "whip", "whep", "moq", "media"]
+categories = ["multimedia", "network-programming", "web-programming"]
+
+[features]
+default = ["server"]
+# The bundled axum routers. An embedder that owns its HTTP
+# stack and calls `whip::accept` / `whep::accept` drops them with
+# `default-features = false`.
+server = ["dep:axum"]
+
+# Pure library: the WHIP/WHEP <-> MoQ gateway (axum routers + WHEP/WHIP client). The CLI
+# lives in `moq-cli` (the `webrtc` endpoint); embedders mount the routers / dial with
+# `Client` against their own origin.
+[dependencies]
+axum = { workspace = true, optional = true }
+bytes = { workspace = true }
+hang = { workspace = true }
+# Drives each WebRTC connection over its UDP socket.
+kio = { workspace = true, features = ["runtime"] }
+# Gives the WHIP/WHEP client rind's rustls provider.
+moq-crypto = { workspace = true, features = ["provider"] }
+moq-mux = { workspace = true, features = ["async"] }
+moq-net = { workspace = true }
+# `RedactedUrl` keeps a dialed URL's query token and userinfo out of the logs.
+moq-tokio = { workspace = true }
+reqwest = { workspace = true, features = ["rustls-no-provider"] }
+# str0m's crypto: DTLS (dimpl on rind), SRTP, and STUN MESSAGE-INTEGRITY.
+rind-str0m = { workspace = true }
+# The WebRTC stack: SDP, ICE, DTLS, RTP/RTCP, and SRTP.
+str0m = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+tracing = { workspace = true }
+url = { workspace = true }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+# The tests host their broadcasts on `origin::spawn`, and dial a session over TCP.
+moq-tokio = { workspace = true }
+# Signs the tests' STUN requests as str0m does.
+rind = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+tracing-test = { workspace = true }
+workspace-hack = { path = "../workspace-hack" }
+
+[lints]
+workspace = true

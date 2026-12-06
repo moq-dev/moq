@@ -4,7 +4,8 @@
 // It wraps the raw UniFFI bindings in moq.dev/moq-ffi with
 // idiomatic Go: context.Context cancellation, Go error returns, and Go 1.23
 // range-over-func iterators (iter.Seq2) for live streams. The raw record,
-// enum, and small object types are re-exported here without the Moq prefix (see types.go), so
+// enum, and small object types are re-exported here without the Moq prefix (see types.go),
+// media timestamps are exact Timestamp records (see records.go), so
 // most programs never need to import the ffi package directly.
 //
 // A typical full-duplex client wires a single origin as both publish source
@@ -22,13 +23,13 @@
 // a result the caller never sees is disposed of rather than left live with no
 // owner.
 //
-// What a cancel tears down depends on the call. A one-shot call (a subscribe, a
-// fetch, RequestBroadcast, Resolve, a producer's Used/Unused, Server.Accept)
-// aborts on its own and leaves the object it was made on usable, so the same
-// broadcast, producer, or server takes the next call. A stream read (any Next,
-// RecvGroup, ReadFrame, or the iterators over them) instead cancels the stream
-// it reads, which is what a range loop over a cancelled context wants: the
-// consumer is finished, not merely this read. Cancel a stream read only when you
-// are done with the stream; to bound one read, cancel the whole consumer's
-// context.
+// A cancel aborts only the call it bounds and leaves the object usable, so the
+// same broadcast, producer, consumer, or server takes the next call. A stream
+// read (any Next, RecvGroup, ReadFrame) may lose the item it was about to
+// return. A range loop over a consumer's stream (All, Groups, Frames) is the
+// exception: when its context ends, it cancels the stream too, since the loop
+// is done with it. Claim.All likewise retracts its claim when ctx ends, though a
+// break leaves it advertised, while Server.All leaves the listener open. Calls
+// that own a session or listener (Listen, a session's Closed) tear it down when
+// cancelled.
 package moq

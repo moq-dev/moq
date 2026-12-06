@@ -5,7 +5,10 @@
 
 import "@moq/publish/support/element";
 import "@moq/watch/support/element";
-import { Local, type Member, Net, Publish, Room, Signals } from "@moq/room";
+import * as Net from "@moq/net";
+import * as Publish from "@moq/publish";
+import { Local, type Member, Room } from "@moq/room";
+import * as Signals from "@moq/signals";
 
 const RELAY_URL = import.meta.env.VITE_RELAY_URL ?? "http://localhost:4443";
 
@@ -127,22 +130,24 @@ function join(): void {
 		enabled: true,
 	});
 	local = new Local({
-		connection,
+		origin: connection.origin,
+		bandwidth: connection.allocator,
 		identity,
 		enabled: true,
 		user: { id: name, name },
 	});
-	local.cameraEnabled.set(true);
-	local.microphoneEnabled.set(true);
-	room = new Room({ connection, identity });
+	local.camera.enabled.set(true);
+	local.microphone.enabled.set(true);
+	room = new Room({ origin: connection.origin, viewers: connection.viewers, identity });
 
 	const localCanvas = document.createElement("canvas");
 	tile("local", name, localCanvas, true);
 	localPreview = new Publish.Preview.Renderer({
 		canvas: localCanvas,
-		frames: local.cameraCapture.out.frames,
-		display: local.cameraCapture.out.display,
+		frames: local.camera.capture.out.frames,
+		display: local.camera.capture.out.display,
 		flip: true,
+		rotation: local.camera.capture.out.rotation,
 	});
 
 	$("controls").hidden = false;
@@ -160,11 +165,11 @@ function join(): void {
 	const members = new Map<string, Member>();
 	session.run((effect) => {
 		if (!room) return;
-		const remotes = effect.get(room.remotes);
+		const remotes = effect.get(room.out.remotes);
 		const live = new Set<string>();
 
 		for (const [id, remote] of remotes) {
-			for (const member of [effect.get(remote.camera), effect.get(remote.screen)]) {
+			for (const member of [effect.get(remote.out.camera), effect.get(remote.out.screen)]) {
 				if (!member) continue;
 				const key = `${id}/${member.kind}`;
 				live.add(key);
@@ -219,9 +224,9 @@ function arm(id: string, pick: () => Signals.Signal<boolean> | undefined): void 
 	});
 }
 
-arm("toggle-camera", () => local?.cameraEnabled);
-arm("toggle-mic", () => local?.microphoneEnabled);
-arm("toggle-screen", () => local?.screenEnabled);
+arm("toggle-camera", () => local?.camera.enabled);
+arm("toggle-mic", () => local?.microphone.enabled);
+arm("toggle-screen", () => local?.screen.enabled);
 
 if (import.meta.hot) {
 	import.meta.hot.dispose(() => {

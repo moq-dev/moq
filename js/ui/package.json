@@ -1,0 +1,26 @@
+{
+	"name": "@moq/ui",
+	"type": "module",
+	"version": "0.0.0",
+	"description": "Presentation code the @moq/watch and @moq/publish overlays share, bundled into each",
+	"license": "(MIT OR Apache-2.0)",
+	"private": true,
+	"exports": {
+		".": "./src/index.ts",
+		"./dom": "./src/dom.ts",
+		"./stats.css": "./src/stats.css"
+	},
+	"sideEffects": false,
+	"scripts": {
+		"check": "bun check --no-script",
+		"test": "bun test --pass-with-no-tests"
+	},
+	"dependencies": {
+		"@moq/signals": "workspace:^"
+	},
+	"devDependencies": {
+		"@types/bun": "^1.4.5",
+		"typescript": "7.0.2",
+		"vite": "^8.4.0"
+	}
+}

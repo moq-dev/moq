@@ -10,23 +10,25 @@ pub enum ControlType {
 	Session = 0,
 	Announce = 1,
 	Subscribe = 2,
-	Fetch = 3,
 	Probe = 4,
 	Goaway = 5,
 	Track = 6,
+	Auth = 7,
+	Tracks = 8,
+	Datagrams = 9,
 }
 
-impl Decode<Version> for ControlType {
-	fn decode<R: bytes::Buf>(r: &mut R, version: Version) -> Result<Self, DecodeError> {
-		let t = u64::decode(r, version)?;
+impl<'a> Decode<'a, Version> for ControlType {
+	fn decode(r: &mut Decoder<'a>, _: Version) -> Result<Self, DecodeError> {
+		let t = r.varint()?;
 		t.try_into().map_err(|_| DecodeError::InvalidValue)
 	}
 }
 
 impl Encode<Version> for ControlType {
-	fn encode<W: bytes::BufMut>(&self, w: &mut W, version: Version) -> Result<(), EncodeError> {
+	fn encode(&self, w: &mut Encoder<'_>, _: Version) -> Result<(), EncodeError> {
 		let v: u64 = (*self).into();
-		v.encode(w, version)?;
+		w.varint(v)?;
 		Ok(())
 	}
 }
@@ -38,19 +40,21 @@ pub enum DataType {
 	Group = 0,
 	/// The lite-05+ SETUP stream: one SETUP message, then FIN.
 	Setup = 1,
+	/// The lite-07+ Announce Stream: everything an endpoint says about routing.
+	Announce = 3,
 }
 
-impl Decode<Version> for DataType {
-	fn decode<R: bytes::Buf>(r: &mut R, version: Version) -> Result<Self, DecodeError> {
-		let t = u64::decode(r, version)?;
+impl<'a> Decode<'a, Version> for DataType {
+	fn decode(r: &mut Decoder<'a>, _: Version) -> Result<Self, DecodeError> {
+		let t = r.varint()?;
 		t.try_into().map_err(|_| DecodeError::InvalidValue)
 	}
 }
 
 impl Encode<Version> for DataType {
-	fn encode<W: bytes::BufMut>(&self, w: &mut W, version: Version) -> Result<(), EncodeError> {
+	fn encode(&self, w: &mut Encoder<'_>, _: Version) -> Result<(), EncodeError> {
 		let v: u64 = (*self).into();
-		v.encode(w, version)?;
+		w.varint(v)?;
 		Ok(())
 	}
 }

@@ -1,78 +1,13 @@
 /**
- * Branded time types (nanoseconds, microseconds, milliseconds, seconds) with conversions,
- * plus {@link Timescale} and {@link Timestamp} for presentation timing.
+ * {@link Timescale} and {@link Timestamp} for presentation timing.
+ *
+ * Durations and instants live in `@moq/clock`.
  *
  * @module
  */
-
-/** A duration in nanoseconds, branded so it can't be mixed with other units. */
-export type Nano = number & { readonly _brand: "nano" };
-
-/** Constructors, conversions, and arithmetic for {@link Nano} values. */
-// Calling `Nano(x)` brands a raw number as nanoseconds. The unit is the caller's assertion: no
-// conversion happens, so reach for `fromMicro`/`fromMilli`/`fromSecond` when the source has a unit.
-export const Nano = Object.assign((value: number): Nano => value as Nano, {
-	zero: 0 as Nano,
-	fromMicro: (us: Micro): Nano => (us * 1_000) as Nano,
-	fromMilli: (ms: Milli): Nano => (ms * 1_000_000) as Nano,
-	fromSecond: (s: Second): Nano => (s * 1_000_000_000) as Nano,
-	toMicro: (ns: Nano): Micro => (ns / 1_000) as Micro,
-	toMilli: (ns: Nano): Milli => (ns / 1_000_000) as Milli,
-	toSecond: (ns: Nano): Second => (ns / 1_000_000_000) as Second,
-	now: (): Nano => (performance.now() * 1_000_000) as Nano,
-	add: (a: Nano, b: Nano): Nano => (a + b) as Nano,
-	sub: (a: Nano, b: Nano): Nano => (a - b) as Nano,
-	mul: (a: Nano, b: number): Nano => (a * b) as Nano,
-	div: (a: Nano, b: number): Nano => (a / b) as Nano,
-	max: (a: Nano, b: Nano): Nano => Math.max(a, b) as Nano,
-	min: (a: Nano, b: Nano): Nano => Math.min(a, b) as Nano,
-});
-
-/** A duration in microseconds, branded so it can't be mixed with other units. */
-export type Micro = number & { readonly _brand: "micro" };
-
-/** Constructors, conversions, and arithmetic for {@link Micro} values. */
-// Calling `Micro(x)` brands a raw number as microseconds. See the `Nano` note: this asserts the unit
-// rather than converting, so use `fromNano`/`fromMilli`/`fromSecond` to convert from another unit.
-export const Micro = Object.assign((value: number): Micro => value as Micro, {
-	zero: 0 as Micro,
-	fromNano: (ns: Nano): Micro => (ns / 1_000) as Micro,
-	fromMilli: (ms: Milli): Micro => (ms * 1_000) as Micro,
-	fromSecond: (s: Second): Micro => (s * 1_000_000) as Micro,
-	toNano: (us: Micro): Nano => (us * 1_000) as Nano,
-	toMilli: (us: Micro): Milli => (us / 1_000) as Milli,
-	toSecond: (us: Micro): Second => (us / 1_000_000) as Second,
-	now: (): Micro => (performance.now() * 1_000) as Micro,
-	add: (a: Micro, b: Micro): Micro => (a + b) as Micro,
-	sub: (a: Micro, b: Micro): Micro => (a - b) as Micro,
-	mul: (a: Micro, b: number): Micro => (a * b) as Micro,
-	div: (a: Micro, b: number): Micro => (a / b) as Micro,
-	max: (a: Micro, b: Micro): Micro => Math.max(a, b) as Micro,
-	min: (a: Micro, b: Micro): Micro => Math.min(a, b) as Micro,
-});
-
-/** A duration in milliseconds, branded so it can't be mixed with other units. */
-export type Milli = number & { readonly _brand: "milli" };
-
-/** Constructors, conversions, and arithmetic for {@link Milli} values. */
-// Calling `Milli(x)` brands a raw number as milliseconds. See the `Nano` note: this asserts the unit
-// rather than converting, so use `fromNano`/`fromMicro`/`fromSecond` to convert from another unit.
-export const Milli = Object.assign((value: number): Milli => value as Milli, {
-	zero: 0 as Milli,
-	fromNano: (ns: Nano): Milli => (ns / 1_000_000) as Milli,
-	fromMicro: (us: Micro): Milli => (us / 1_000) as Milli,
-	fromSecond: (s: Second): Milli => (s * 1_000) as Milli,
-	toNano: (ms: Milli): Nano => (ms * 1_000_000) as Nano,
-	toMicro: (ms: Milli): Micro => (ms * 1_000) as Micro,
-	toSecond: (ms: Milli): Second => (ms / 1_000) as Second,
-	now: (): Milli => performance.now() as Milli,
-	add: (a: Milli, b: Milli): Milli => (a + b) as Milli,
-	sub: (a: Milli, b: Milli): Milli => (a - b) as Milli,
-	mul: (a: Milli, b: number): Milli => (a * b) as Milli,
-	div: (a: Milli, b: number): Milli => (a / b) as Milli,
-	max: (a: Milli, b: Milli): Milli => Math.max(a, b) as Milli,
-	min: (a: Milli, b: Milli): Milli => Math.min(a, b) as Milli,
-});
+import { Instant, now } from "@moq/clock";
+import { StreamCode, Stream as StreamError } from "./error.ts";
+import { toNumber } from "./util/bigint.ts";
 
 /** Units per second for a {@link Timestamp}'s value, e.g. `1000` for milliseconds. */
 export type Timescale = number & { readonly _brand: "timescale" };
@@ -110,23 +45,31 @@ function assertTimestampValue(value: number): void {
 }
 
 /**
- * A presentation timestamp: a raw value in a given {@link Timescale}.
+ * A presentation timestamp: a raw value in a given {@link Timescale}, or a scale-less track's
+ * group key.
  *
- * Mirrors the Rust `Timestamp`. Unlike the bare `Milli`/`Micro` aliases it carries its
+ * Mirrors the Rust `Timestamp`. Unlike a `@moq/clock` `Duration` it carries its
  * own scale, so a track can pick its units and conversions can't silently mix them up.
  *
- * The value must be finite and in `[0, Number.MAX_SAFE_INTEGER]`. Fractions are allowed
- * (`performance.now()`, scale conversion). Encoding rounds to the nearest integer at the
- * track timescale. Integer timestamps are exact through `2^53 - 1` units; this package
+ * A scaled value must be finite and in `[0, Number.MAX_SAFE_INTEGER]`. Fractions are allowed
+ * ({@link Timestamp.now}, scale conversion). Encoding rounds down to an integer at the
+ * track timescale, as the Rust `Timestamp::convert` does. Integer timestamps are exact through `2^53 - 1` units; this package
  * does not use BigInt for timestamps. {@link Timestamp.as} also refuses a converted
  * value that leaves that range, so a legal source timestamp cannot become an unencodable
  * wire timestamp after a scale change.
+ *
+ * A scale-less track has no time: each frame's timestamp is {@link Timestamp.unscaled}, whose
+ * {@link value} is its group's key and whose {@link scale} is `undefined`, as Rust's
+ * `Timestamp::unscaled(key)`. A key past `Number.MAX_SAFE_INTEGER` is refused, so such a group's
+ * frames cannot be read here. Anything that needs a scale ({@link as}, {@link asMillis},
+ * {@link asMicros}) throws a `RangeError` on one, and {@link isBefore} orders it against no
+ * scaled timestamp.
  */
 export class Timestamp {
-	/** The raw value, in `scale` units. */
+	/** The raw value in `scale` units, or an unscaled timestamp's group key. */
 	readonly value: number;
-	/** Units per second the {@link value} is measured in. */
-	readonly scale: Timescale;
+	/** Units per second the {@link value} is measured in, or `undefined` when unscaled. */
+	readonly scale: Timescale | undefined;
 
 	/** Build a timestamp of `value` units at `scale`. */
 	constructor(value: number, scale: Timescale) {
@@ -135,9 +78,31 @@ export class Timestamp {
 		this.scale = Timescale(scale);
 	}
 
-	/** Monotonic now (`performance.now()`, milliseconds since page load), not wall-clock time. */
+	/**
+	 * A scale-less track's timestamp: `key` is its group's key (or a datagram's key), with no
+	 * time. Throws a `RangeError` past `Number.MAX_SAFE_INTEGER`, which a `number` cannot hold.
+	 */
+	static unscaled(key: bigint | number): Timestamp {
+		if (typeof key === "bigint") {
+			if (key < 0n || key > BigInt(Number.MAX_SAFE_INTEGER))
+				throw new RangeError(`invalid timestamp key: ${key}`);
+			key = Number(key);
+		}
+		if (!Number.isSafeInteger(key) || key < 0) throw new RangeError(`invalid timestamp key: ${key}`);
+		const timestamp = new Timestamp(key, Timescale.SECOND);
+		// Set here rather than through the constructor, so `new Timestamp` only ever builds a scaled one.
+		(timestamp as { scale: Timescale | undefined }).scale = undefined;
+		return timestamp;
+	}
+
+	/** The installed clock's monotonic instant in milliseconds, not wall-clock time. */
 	static now(): Timestamp {
-		return new Timestamp(performance.now(), Timescale.MILLI);
+		return new Timestamp(now().since(Instant.ZERO).asMillis(), Timescale.MILLI);
+	}
+
+	/** A timestamp of `secs` seconds. */
+	static fromSecs(secs: number): Timestamp {
+		return new Timestamp(secs, Timescale.SECOND);
 	}
 
 	/** A timestamp of `ms` milliseconds. */
@@ -150,44 +115,106 @@ export class Timestamp {
 		return new Timestamp(us, Timescale.MICRO);
 	}
 
-	/** This timestamp's value re-expressed at `scale`; throws if the result is not in the safe range. */
+	/** A timestamp of `ns` nanoseconds. */
+	static fromNanos(ns: number): Timestamp {
+		return new Timestamp(ns, Timescale.NANO);
+	}
+
+	/**
+	 * This timestamp's value re-expressed at `scale`; throws a `RangeError` if it is unscaled or
+	 * the result is not in the safe range.
+	 */
 	as(scale: Timescale): number {
 		const dest = Timescale(scale);
-		const converted = dest === this.scale ? this.value : (this.value * dest) / this.scale;
+		const from = scaled(this);
+		const converted = dest === from ? this.value : (this.value * dest) / from;
 		assertTimestampValue(converted);
 		return converted;
 	}
 
-	/** The value in milliseconds. */
+	/** The value in seconds; throws a `RangeError` if it is unscaled. */
+	asSecs(): number {
+		return this.as(Timescale.SECOND);
+	}
+
+	/** The value in milliseconds; throws a `RangeError` if it is unscaled. */
 	asMillis(): number {
 		return this.as(Timescale.MILLI);
 	}
 
-	/** The value in microseconds. */
+	/** The value in microseconds; throws a `RangeError` if it is unscaled. */
 	asMicros(): number {
 		return this.as(Timescale.MICRO);
 	}
+
+	/** The value in nanoseconds; throws a `RangeError` if it is unscaled or past the safe range. */
+	asNanos(): number {
+		return this.as(Timescale.NANO);
+	}
+
+	/**
+	 * Whether this presents before `other`, whatever their scales. Two unscaled timestamps order
+	 * by key; a scaled and an unscaled one don't order, so neither is before the other.
+	 */
+	isBefore(other: Timestamp): boolean {
+		if (this.scale === undefined || other.scale === undefined) {
+			return this.scale === other.scale && this.value < other.value;
+		}
+		if (this.scale === other.scale) return this.value < other.value;
+		// Cross-scale products can pass 2^53, so they are compared exactly in BigInt, as Rust does in u128.
+		const [ma, ea] = binary(this.value);
+		const [mb, eb] = binary(other.value);
+		const e = Math.min(ea, eb);
+		return (ma * BigInt(scaled(other))) << BigInt(ea - e) < (mb * BigInt(scaled(this))) << BigInt(eb - e);
+	}
 }
 
-/** A duration in seconds, branded so it can't be mixed with other units. */
-export type Second = number & { readonly _brand: "second" };
+/**
+ * A received frame's timestamp: the one its wire carried, or on a scale-less track, which
+ * carries none, {@link Timestamp.unscaled} at its group's `key` (a datagram's key). A key past
+ * `Number.MAX_SAFE_INTEGER` is a valid group this side cannot hold, so it fails only that
+ * stream, with `NotSupported`. Mirrors Rust's `Timestamp::received`.
+ *
+ * @internal
+ */
+export function received(timestamp: Timestamp | undefined, key: bigint): Timestamp {
+	if (timestamp) return timestamp;
+	if (key > BigInt(Number.MAX_SAFE_INTEGER)) {
+		throw new StreamError(StreamCode.NotSupported, { message: `no unscaled timestamp holds key ${key}` });
+	}
+	return Timestamp.unscaled(key);
+}
 
-/** Constructors, conversions, and arithmetic for {@link Second} values. */
-// Calling `Second(x)` brands a raw number as seconds. See the `Nano` note: this asserts the unit
-// rather than converting, so use `fromNano`/`fromMicro`/`fromMilli` to convert from another unit.
-export const Second = Object.assign((value: number): Second => value as Second, {
-	zero: 0 as Second,
-	fromNano: (ns: Nano): Second => (ns / 1_000_000_000) as Second,
-	fromMicro: (us: Micro): Second => (us / 1_000_000) as Second,
-	fromMilli: (ms: Milli): Second => (ms / 1_000) as Second,
-	toNano: (s: Second): Nano => (s * 1_000_000_000) as Nano,
-	toMicro: (s: Second): Micro => (s * 1_000_000) as Micro,
-	toMilli: (s: Second): Milli => (s * 1_000) as Milli,
-	now: (): Second => (performance.now() / 1_000) as Second,
-	add: (a: Second, b: Second): Second => (a + b) as Second,
-	sub: (a: Second, b: Second): Second => (a - b) as Second,
-	mul: (a: Second, b: number): Second => (a * b) as Second,
-	div: (a: Second, b: number): Second => (a / b) as Second,
-	max: (a: Second, b: Second): Second => Math.max(a, b) as Second,
-	min: (a: Second, b: Second): Second => Math.min(a, b) as Second,
-});
+// `timestamp`'s scale, or a `RangeError` when unscaled: a group key has no time to convert.
+function scaled(timestamp: Timestamp): Timescale {
+	if (timestamp.scale === undefined) throw new RangeError("an unscaled timestamp has no time");
+	return timestamp.scale;
+}
+
+/**
+ * `timestamp`'s value at `scale`, rounded down exactly, as Rust's integer `Timestamp::convert`.
+ *
+ * A double is a dyadic rational, so the conversion runs in BigInt with no rounding before the
+ * floor: an aligned value keeps it (4611686021000000 ns is 4611686021 ms, where `as` gives
+ * 4611686020.999999), and one instant gives one result whatever scale it came from. Throws a
+ * `RangeError` past the safe integer range, or for an unscaled timestamp.
+ *
+ * @internal
+ */
+export function floorAt(timestamp: Timestamp, scale: Timescale): number {
+	const from = scaled(timestamp);
+	if (from === scale) return Math.floor(timestamp.value);
+	const [mantissa, exponent] = binary(timestamp.value);
+	return toNumber((mantissa * BigInt(scale)) / (BigInt(from) << BigInt(-exponent)));
+}
+
+// A finite, non-negative `value` exactly as `mantissa * 2^exponent`. Doubling is exact, so
+// a fraction becomes an integer within its binary digits.
+function binary(value: number): [bigint, number] {
+	let exponent = 0;
+	while (!Number.isInteger(value)) {
+		value *= 2;
+		exponent--;
+	}
+	return [BigInt(value), exponent];
+}

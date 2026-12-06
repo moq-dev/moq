@@ -1,45 +1,56 @@
-import { expect, spyOn, test } from "bun:test";
-import { Broadcast } from "@moq/net";
-import { HISTORY, Publisher, Subscriber, TRACK } from "./chat.ts";
+import { expect, test } from "bun:test";
+import { Duration } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
+import { Broadcast, StreamCode, Time } from "@moq/net";
+import { Consumer, HISTORY, info, Producer, TRACK } from "./chat.ts";
+import { defined } from "./defined.test-util.ts";
 
 test("chat expires ten-second history and late readers only see retained messages", async () => {
-	const clock = spyOn(performance, "now").mockReturnValue(0);
+	const clock = new Manual();
+	const installed = clock.install();
 	const broadcast = new Broadcast.Producer();
-	const publisher = Publisher.create(broadcast);
-	const subscriber = Subscriber.subscribe(broadcast.consume());
+	const producer = Producer.create(broadcast);
+	const consumer = Consumer.subscribe(broadcast.consume());
 	try {
-		publisher.send("first");
-		expect(await subscriber.recv()).toEqual({ push: { index: 0, value: "first" } });
-		clock.mockReturnValue(HISTORY - 1);
-		publisher.expire();
-		clock.mockReturnValue(HISTORY);
-		publisher.expire();
-		expect(await subscriber.recv()).toEqual({ pop: { start: 0, end: 1 } });
-		publisher.send("second");
-		const late = Subscriber.subscribe(broadcast.consume());
-		expect(await late.recv()).toEqual({ push: { index: 1, value: "second" } });
-		publisher.finish();
-		expect(await late.recv()).toBeUndefined();
+		producer.send("first");
+		const first = await consumer.next();
+		expect(first?.value).toEqual({ push: { index: 0, value: "first" } });
+		// A sent message carries its send time.
+		expect(first?.at).toBeDefined();
+		await clock.advance(HISTORY.sub(Duration.nanos(1)));
+		producer.expire();
+		// The producer's own timer retires the message once its history elapses.
+		const popped = consumer.next();
+		await clock.advance(Duration.nanos(1));
+		expect((await popped)?.value).toEqual({ pop: { start: 0, end: 1 } });
+		producer.send("second");
+		const late = Consumer.subscribe(broadcast.consume());
+		expect((await late.next())?.value).toEqual({ push: { index: 1, value: "second" } });
+		producer.close();
+		expect(await late.next()).toBeUndefined();
 		late.close();
 	} finally {
-		publisher.finish();
-		subscriber.close();
+		producer.close();
+		consumer.close();
 		broadcast.close();
-		clock.mockRestore();
+		installed.close();
 	}
 });
 
 test("chat rejects non-string window records and propagates track failures", async () => {
 	const broadcast = new Broadcast.Producer();
-	const track = broadcast.createTrack(TRACK);
-	const subscriber = Subscriber.subscribe(broadcast.consume());
+	const track = defined(broadcast.createTrack(TRACK, info()));
+	const consumer = Consumer.subscribe(broadcast.consume());
 	try {
-		track.writeString('{"offset":0,"records":[42]}');
-		await expect(subscriber.recv()).rejects.toThrow("chat record must be a string");
-		track.close(new Error("chat aborted"));
-		await expect(subscriber.recv()).rejects.toThrow("chat aborted");
+		track.writeFrame({
+			payload: new TextEncoder().encode('{"offset":0,"records":[42]}'),
+			timestamp: Time.Timestamp.now(),
+		});
+		await expect(consumer.next()).rejects.toThrow("chat record must be a string");
+		track.close();
+		await expect(consumer.next()).rejects.toMatchObject({ code: StreamCode.Cancel });
 	} finally {
-		subscriber.close();
+		consumer.close();
 		broadcast.close();
 	}
 });

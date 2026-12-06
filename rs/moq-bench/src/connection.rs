@@ -1,11 +1,13 @@
+use kio::clock::Wall;
+use moq_net::frame::Frame;
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
-use moq_tokio::Status;
-use moq_tokio::moq_net::{self, bytes::Bytes};
-use moq_tokio::moq_net::{broadcast, group, track};
+use bytes::Bytes;
+use moq_net::{broadcast, group, track};
+use moq_tokio::connection::Phase;
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
@@ -49,6 +51,8 @@ struct GroupHeader<'a> {
 /// broadcast it didn't publish. Extra fields on the wire are ignored.
 #[derive(Deserialize)]
 struct RecvHeader {
+	/// The publisher's count of its groups, which group starts, being times, don't give.
+	group: u64,
 	fps: u64,
 	frame_size: u64,
 	group_size: u64,
@@ -93,7 +97,7 @@ pub async fn run(ctx: Connection) {
 		stats,
 	} = ctx;
 
-	let url = config.client.url.clone().expect("url required");
+	let url = config.client.target.url.clone().expect("url required");
 
 	// Publish side: an origin we fill with our broadcasts and hand to the session.
 	let publish = moq_tokio::origin::spawn();
@@ -107,7 +111,8 @@ pub async fn run(ctx: Connection) {
 		config.name()
 	};
 
-	let mut broadcasts = Vec::new();
+	let mut routes = Vec::new();
+	let mut publishing = Vec::new();
 	let mut own = HashSet::new();
 	let mut tasks = JoinSet::new();
 
@@ -124,35 +129,41 @@ pub async fn run(ctx: Connection) {
 	};
 
 	for (relative, path) in paths {
-		let broadcast = match publish.create_broadcast(&path) {
-			Ok(broadcast) => broadcast,
+		let route = match publish.route(&path, moq_net::origin::RouteOptions::hidden()) {
+			Ok(route) => route,
 			Err(err) => {
 				tracing::error!(connection, %err, "failed to create broadcast");
 				continue;
 			}
 		};
-		let track = match broadcast.create_track(TRACK, None) {
-			Ok(track) => track,
-			Err(err) => {
-				tracing::error!(connection, %err, "failed to create track");
+		let track = match route.broadcast().create_track(
+			TRACK,
+			moq_net::track::Info::default()
+				.with_timescale(moq_net::Timescale::MILLI)
+				.with_max_age(None),
+		) {
+			Some(track) => track,
+			None => {
+				tracing::error!(connection, "the track already exists");
 				continue;
 			}
 		};
-		if let Err(err) = broadcast.announce(Default::default()) {
+		if let Err(err) = route.announce() {
 			tracing::error!(connection, %err, "failed to announce broadcast");
 			continue;
 		}
 		own.insert(relative);
-		// Hold the broadcast producer for the connection's lifetime so it stays
-		// published and advertised.
-		broadcasts.push(broadcast);
+		// Hold the route for the connection's lifetime so it stays published and
+		// advertised.
+		routes.push(route);
 
-		let stats = stats.clone();
-		tasks.spawn(produce(connection, path, rolled, track, stats));
+		let published = Published::new(stats.clone());
+		publishing.push(Arc::downgrade(&published));
+		tasks.spawn(produce(connection, path, rolled, track, published));
 	}
 
 	let client = client.with_publisher(&publish).with_subscriber(consume.clone());
-	let mut reconnect = client.connect(url);
+	let reconnect = client.connect(url);
 
 	match &role {
 		Role::Mesh if rolled.subscribe > 0 => {
@@ -161,35 +172,42 @@ pub async fn run(ctx: Connection) {
 				own,
 				rolled.subscribe,
 				config.startup(),
+				config.max_delay(),
 				stats.clone(),
 			));
 		}
 		Role::FanoutSubscriber { path } => {
-			tasks.spawn(subscribe_named(consume.consume(), path.clone(), stats.clone()));
+			tasks.spawn(subscribe_named(
+				consume.consume(),
+				path.clone(),
+				config.max_delay(),
+				stats.clone(),
+			));
 		}
 		Role::Mesh | Role::FanoutPublisher { .. } => {}
 	}
 
-	// The status loop doubles as the keep-alive: it tracks connect/disconnect for
+	// The state loop doubles as the keep-alive: it tracks connect/disconnect for
 	// the gauge and returns once the reconnect loop gives up.
+	let monitor = reconnect.monitor();
+	let mut observed = monitor.state();
 	let mut connected = false;
 	loop {
+		// A GOAWAY's migration still serves on the old session, so it stays connected.
+		let serving = matches!(observed.phase, Phase::Connected { .. } | Phase::Migrating { .. });
+		// Edge-triggered so repeated same-state events can't drift the gauge.
+		if serving && !connected {
+			stats.connections.fetch_add(1, Ordering::Relaxed);
+			for published in publishing.iter().filter_map(std::sync::Weak::upgrade) {
+				published.establish();
+			}
+		} else if !serving && connected {
+			stats.connections.fetch_sub(1, Ordering::Relaxed);
+		}
+		connected = serving;
 		tokio::select! {
-			status = reconnect.status() => match status {
-				// Edge-triggered so repeated same-state events can't drift the gauge.
-				Ok(Status::Connected) => {
-					if !connected {
-						connected = true;
-						stats.connections.fetch_add(1, Ordering::Relaxed);
-					}
-				}
-				Ok(Status::Disconnected) => {
-					if connected {
-						connected = false;
-						stats.connections.fetch_sub(1, Ordering::Relaxed);
-					}
-				}
-				Ok(_) => {}
+			changed = monitor.state_changed(observed.revision) => match changed {
+				Ok(next) => observed = next,
 				Err(err) => {
 					tracing::warn!(connection, %err, "connection gave up");
 					break;
@@ -209,6 +227,12 @@ pub async fn run(ctx: Connection) {
 	}
 }
 
+/// Milliseconds on this process's monotonic clock since its origin, what frames are stamped with.
+fn millis() -> u64 {
+	let elapsed = kio::clock::now().saturating_duration_since(kio::clock::origin().0);
+	u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+}
+
 /// Produce frames for one track at `fps`, opening a new group every `group_size`
 /// frames. Each group starts with a JSON keyframe; the rest are zeroed.
 async fn produce(
@@ -216,8 +240,9 @@ async fn produce(
 	path: String,
 	rolled: Rolled,
 	track: track::Producer,
-	stats: Arc<Stats>,
+	published: Arc<Published>,
 ) -> anyhow::Result<()> {
+	let stats = &published.stats;
 	let _gauge = Gauge::inc(&stats.broadcasts);
 
 	// Zero fps means an idle track: keep it published but never produce.
@@ -228,15 +253,18 @@ async fn produce(
 
 	let zeros = Bytes::from(vec![0u8; rolled.frame_size as usize]);
 	let period = Duration::from_secs_f64(1.0 / rolled.fps as f64);
-	let mut ticker = tokio::time::interval(period);
-	ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+	let mut ticker = kio::clock::interval(period);
+	ticker.set_missed_tick_behavior(kio::clock::MissedTickBehavior::Delay);
 
 	let mut sequence = 0u64;
+	let mut previous = None;
 	loop {
-		let mut group = track.append_group()?;
-
 		// Keyframe: the JSON header describing this connection's rolled parameters.
 		ticker.tick().await;
+		// A group starts at its keyframe, in the track's milliseconds. Starts strictly increase,
+		// so one landing in the same millisecond as the last starts a millisecond later.
+		let start = previous.map_or(millis(), |previous: u64| millis().max(previous + 1));
+		previous = Some(start);
 		let mut header = GroupHeader {
 			connection,
 			broadcast: &path,
@@ -246,9 +274,8 @@ async fn produce(
 			group_size: rolled.group_size,
 			broadcasts: rolled.broadcasts,
 			subscribe: rolled.subscribe,
-			timestamp_ms: SystemTime::now()
-				.duration_since(UNIX_EPOCH)
-				.unwrap_or_default()
+			timestamp_ms: kio::clock::wall()
+				.saturating_duration_since(Wall::UNIX_EPOCH)
 				.as_millis(),
 			pad: String::new(),
 		};
@@ -263,17 +290,23 @@ async fn produce(
 			payload = serde_json::to_vec(&header)?;
 		}
 		let header = Bytes::from(payload);
-		group.write_frame(moq_net::Timestamp::now(), header.clone())?;
+		let mut group = track.append_group(Frame::new(moq_net::Timestamp::from_millis(start)?, header.clone()))?;
 		stats.frame_sent(header.len());
 
 		// The remaining frames in the group are zeroed payload.
 		for _ in 0..rolled.group_size {
 			ticker.tick().await;
-			group.write_frame(moq_net::Timestamp::now(), zeros.clone())?;
+			group.write_frame(Frame::new(
+				moq_net::Timestamp::from_millis(millis().max(start))?,
+				zeros.clone(),
+			))?;
 			stats.frame_sent(zeros.len());
 		}
 
 		group.finish()?;
+		if sequence == 0 {
+			published.establish();
+		}
 		sequence += 1;
 	}
 }
@@ -286,18 +319,23 @@ async fn produce(
 fn discover(consume: &moq_net::origin::Producer, name: &str) -> moq_net::origin::Consumer {
 	consume
 		.consume()
-		.scope(name, &moq_net::Patterns::from(moq_net::Pattern::all()))
+		.scope(name, &moq_net::Prefixes::all())
 		.expect("origin must permit the bench namespace")
 }
 
 /// Wait for one exact broadcast and drain it for the lifetime of the source.
-async fn subscribe_named(consume: moq_net::origin::Consumer, path: String, stats: Arc<Stats>) -> anyhow::Result<()> {
-	consume
-		.routed(path.as_str())
-		.await
-		.ok_or_else(|| anyhow::anyhow!("target broadcast was never announced: {path}"))?;
-	let broadcast = consume.request_broadcast(path.as_str()).await?;
-	drain(broadcast, &stats).await
+async fn subscribe_named(
+	consume: moq_net::origin::Consumer,
+	path: String,
+	max_delay: Duration,
+	stats: Arc<Stats>,
+) -> anyhow::Result<()> {
+	let broadcast = consume
+		.follow(path.as_str(), None)?
+		.available()
+		.await?
+		.ok_or_else(|| anyhow::anyhow!("the first change is an identity"))?;
+	drain(broadcast, max_delay, &stats).await
 }
 
 /// Watch announcements and drain up to `want` peer broadcasts (excluding our own).
@@ -317,6 +355,7 @@ async fn subscribe(
 	own: HashSet<String>,
 	want: u64,
 	startup: Duration,
+	max_delay: Duration,
 	stats: Arc<Stats>,
 ) -> anyhow::Result<()> {
 	let mut announced = consume.announced();
@@ -326,7 +365,7 @@ async fn subscribe(
 	let mut eligible = 0;
 
 	// Gather candidates until the startup window closes (or the announce stream ends).
-	let deadline = tokio::time::sleep(startup);
+	let deadline = kio::clock::sleep(startup);
 	tokio::pin!(deadline);
 	loop {
 		tokio::select! {
@@ -335,10 +374,13 @@ async fn subscribe(
 			biased;
 			_ = &mut deadline => break,
 			update = announced.next() => {
-				let Some(update) = update else { break };
-				if !update.kind.is_active() {
-					continue;
-				}
+				let update = match update {
+					Some(
+						moq_net::announce::Event::Present(update),
+					) => update,
+					Some(_) => continue,
+					None => break,
+				};
 				let path = update.prefix.to_string();
 				if own.contains(&path) || !seen.insert(path.clone()) {
 					continue;
@@ -351,30 +393,29 @@ async fn subscribe(
 
 	let mut selected = pool.len() as u64;
 	for path in pool {
-		let Ok(broadcast) = consume.request_broadcast(path.as_str()).await else {
+		let Ok(broadcast) = consume.request(path.as_str(), None).await else {
 			continue;
 		};
-		spawn_drain(&mut tasks, path, broadcast, stats.clone());
+		spawn_drain(&mut tasks, path, broadcast, max_delay, stats.clone());
 	}
 
 	// Top up from late announcements, first-come: the pool was too small, so
 	// there is nothing to spread over.
 	while selected < want {
-		let Some(update) = announced.next().await else {
-			break;
+		let update = match announced.next().await {
+			Some(moq_net::announce::Event::Present(update)) => update,
+			Some(_) => continue,
+			None => break,
 		};
-		if !update.kind.is_active() {
-			continue;
-		}
 		let path = update.prefix.to_string();
 		if own.contains(&path) || !seen.insert(path.clone()) {
 			continue;
 		}
-		let Ok(broadcast) = consume.request_broadcast(path.as_str()).await else {
+		let Ok(broadcast) = consume.request(path.as_str(), None).await else {
 			continue;
 		};
 		selected += 1;
-		spawn_drain(&mut tasks, path, broadcast, stats.clone());
+		spawn_drain(&mut tasks, path, broadcast, max_delay, stats.clone());
 	}
 
 	// Keep the drain tasks alive; they run until their broadcasts close.
@@ -399,51 +440,91 @@ fn reservoir_push<T>(pool: &mut Vec<T>, want: usize, eligible: usize, item: T) {
 
 /// Queue one broadcast for draining. No extra delay: the caller's gather window
 /// and main's connection stagger already spread subscription starts.
-fn spawn_drain(tasks: &mut JoinSet<()>, path: String, broadcast: broadcast::Consumer, stats: Arc<Stats>) {
+fn spawn_drain(
+	tasks: &mut JoinSet<()>,
+	path: String,
+	broadcast: broadcast::Consumer,
+	max_delay: Duration,
+	stats: Arc<Stats>,
+) {
 	tasks.spawn(async move {
-		if let Err(err) = drain(broadcast, &stats).await {
+		if let Err(err) = drain(broadcast, max_delay, &stats).await {
 			tracing::debug!(%path, %err, "subscription ended");
 		}
 	});
 }
 
-/// Subscribe to the broadcast's track, counting every frame received and tracking
-/// group-sequence gaps to report skipped groups.
+/// Subscribe to the broadcast's track and read it in key order, counting every frame
+/// received and the groups skipped between those delivered.
 ///
 /// Only a track- or session-level failure ends the subscription. A group that
 /// fails mid-read is the relay giving up on that one group, which a real player
 /// skips over while it keeps watching.
-async fn drain(broadcast: broadcast::Consumer, stats: &Stats) -> anyhow::Result<()> {
+///
+/// `max_delay` is the player's staleness budget: the ordered read waits that long for a
+/// group still in flight before it gives the group up and moves on.
+async fn drain(broadcast: broadcast::Consumer, max_delay: Duration, stats: &Stats) -> anyhow::Result<()> {
 	let _gauge = Gauge::inc(&stats.subscriptions);
 
-	let mut track = broadcast.track(TRACK)?.subscribe(None).await?;
-	let mut gaps = GapTracker::new(stats);
+	let subscription = track::Subscription::default().with_ranges([track::Range::from(track::Start::Live {
+		min: Some(max_delay),
+		max: Some(max_delay),
+	})]);
+	let mut track = broadcast.track(TRACK)?.subscribe(subscription).await?.ordered();
+	let mut sequence = Sequence::new(stats);
 	let mut learned_shape = false;
+	let mut established = None;
 
-	// `recv_group` yields groups in arrival order, including out of sequence, so we
-	// can spot holes. `next_group` would silently drop late arrivals and hide them.
-	while let Some(mut group) = track.recv_group().await? {
-		let sequence = group.sequence;
-		match read_group(&mut group, &mut learned_shape, stats).await {
+	while let Some(item) = track.next_item().await? {
+		// A gap names the starts given up, which are times rather than a count of groups, so
+		// loss is counted from the sequence numbers either side of it instead.
+		let mut group = match item {
+			track::Item::Group(group) => group,
+			track::Item::Gap { range, error, .. } => {
+				tracing::debug!(?range, %error, "groups given up");
+				continue;
+			}
+			_ => continue,
+		};
+		let mut number = None;
+		match read_group(&mut group, &mut learned_shape, &mut number, stats).await {
 			// Only a group read end to end counts as delivered.
-			Ok(()) => gaps.complete(sequence),
-			// The relay failed this one group: `Error::Lagged` once we fall behind.
+			Ok(()) => {
+				if established.is_none() {
+					established = Some(Gauge::inc(&stats.subscriptions_established));
+				}
+				stats.groups_recv.fetch_add(1, Ordering::Relaxed);
+				if let Some(number) = number {
+					sequence.reached(number, true)?;
+				}
+			}
+			// The relay failed this one group: `Error::Lagged` once we fall behind. One that
+			// failed before its header named it is counted by the next group's gap instead.
 			Err(err) => {
-				gaps.fail(sequence);
-				tracing::debug!(sequence, %err, "group ended early");
+				if let Some(number) = number {
+					sequence.reached(number, false)?;
+				}
+				tracing::debug!(start = group.start, ?number, %err, "group ended early");
 			}
 		}
 	}
 	Ok(())
 }
 
-/// Read one group to its end, counting every frame and sampling the keyframe header.
-async fn read_group(group: &mut group::Consumer, learned_shape: &mut bool, stats: &Stats) -> moq_net::Result<()> {
+/// Read one group to its end, counting every frame and sampling the keyframe header, whose
+/// group number lands in `sequence`.
+async fn read_group(
+	group: &mut group::Consumer,
+	learned_shape: &mut bool,
+	sequence: &mut Option<u64>,
+	stats: &Stats,
+) -> moq_net::Result<()> {
 	let mut first = true;
 	while let Some(frame) = group.read_frame().await? {
 		// The first frame of every group is the JSON keyframe. Parse it once to
 		// learn the publisher's shape (we may be watching a peer, not ourselves).
 		if first && let Ok(header) = serde_json::from_slice::<RecvHeader>(&frame.payload) {
+			*sequence = Some(header.group);
 			stats.latency(header.timestamp_ms);
 			if !*learned_shape {
 				tracing::debug!(
@@ -461,104 +542,79 @@ async fn read_group(group: &mut group::Consumer, learned_shape: &mut bool, stats
 	Ok(())
 }
 
-/// Tracks group-sequence continuity for one subscription so we can report skipped
-/// groups. Groups arrive out of order, so rather than diffing consecutive sequences
-/// we measure how many sequences the received groups span against how many actually
-/// landed: a span wider than the count means groups in between never showed up.
+/// Counts one subscription's lost groups from the numbers their keyframe headers carry.
 ///
-/// The highest sequence (`max`) is the live frontier and is left out of the
-/// accounting: groups just below it may still be in flight (reordered behind the
-/// newest stream), so blaming them the instant `max` jumps would be a false
-/// positive. We only count up to `cap`, the second-highest sequence seen, which is
-/// settled once a higher group has confirmed it. A truly skipped group is counted
-/// once the frontier moves past it.
-///
-/// A group that explicitly fails is known lost immediately, even when it is the
-/// first or live-frontier group. Each observation feeds the shared [`Stats`]
-/// incrementally so the reporter sees losses live and many subscriptions sum
-/// correctly: `groups_expected - groups_present` is the gaps still outstanding.
-///
-/// `groups_lost` only grows: one observation either fills a counted gap or adds
-/// new ones, never both, so summing the gap's increases counts each skipped or
-/// failed group once, and a late arrival cannot cancel a later loss.
-struct GapTracker<'a> {
+/// The ordered read hands out groups in increasing order, so every number skipped
+/// between two groups it reached was given up, as is a reached group that failed. The
+/// first group reached sets the baseline: groups before the subscription's start are
+/// not loss. A number that does not increase, as from a publisher that restarted its
+/// count, sets a new baseline.
+struct Sequence<'a> {
 	stats: &'a Stats,
-	min: u64,
-	max: u64,
-	/// Second-highest sequence seen: the settled frontier we count up to. `None`
-	/// until a second group arrives.
-	cap: Option<u64>,
-	/// Number of groups that completed, including the live frontier when it completed.
-	complete: u64,
-	/// Whether the live frontier completed rather than failed.
-	frontier_complete: bool,
-	/// This subscription's current contributions, remembered so each update pushes
-	/// only the delta into the shared counters.
-	expected: u64,
-	present: u64,
-	started: bool,
+	/// The last group number reached, delivered or failed.
+	last: Option<u64>,
 }
 
-impl<'a> GapTracker<'a> {
+impl<'a> Sequence<'a> {
 	fn new(stats: &'a Stats) -> Self {
-		Self {
-			stats,
-			min: 0,
-			max: 0,
-			cap: None,
-			complete: 0,
-			frontier_complete: false,
-			expected: 0,
-			present: 0,
-			started: false,
+		Self { stats, last: None }
+	}
+
+	/// The ordered read reached group `number`, which was `delivered` end to end or failed.
+	///
+	/// Fails when a peer's numbers jump far enough to overflow the shared count, rather
+	/// than wrap it and report less loss.
+	fn reached(&mut self, number: u64, delivered: bool) -> anyhow::Result<()> {
+		let skipped = match self.last {
+			Some(last) if number > last => number - last - 1,
+			_ => 0,
+		};
+		if skipped > 0 {
+			tracing::debug!(last = ?self.last, number, "groups skipped");
 		}
-	}
-
-	fn complete(&mut self, sequence: u64) {
-		self.stats.groups_recv.fetch_add(1, Ordering::Relaxed);
-		self.record(sequence, true);
-	}
-
-	fn fail(&mut self, sequence: u64) {
-		self.record(sequence, false);
-	}
-
-	fn record(&mut self, sequence: u64, complete: bool) {
-		self.complete += u64::from(complete);
-		if !self.started {
-			self.started = true;
-			self.min = sequence;
-			self.max = sequence;
-			self.frontier_complete = complete;
-		} else {
-			self.min = self.min.min(sequence);
-			if sequence > self.max {
-				// New frontier: the old `max` is now settled and becomes the cap.
-				self.cap = Some(self.max);
-				self.max = sequence;
-				self.frontier_complete = complete;
-			} else if self.cap.is_none_or(|cap| sequence > cap) {
-				self.cap = Some(sequence);
-			}
-		}
-
-		// The frontier stays out of inferred spans, but a failed frontier is already
-		// known lost. Completed groups below the frontier are present.
-		let expected = self.cap.map_or(0, |cap| cap - self.min + 1) + u64::from(!self.frontier_complete);
-		let present = self.complete - u64::from(self.frontier_complete);
-		let grown = (expected - present).saturating_sub(self.expected - self.present);
-		// Grow the denominator first and release the counters bounded by it, so a
-		// snapshot that acquires them before reading `groups_expected` never sees
-		// more lost or present groups than expected.
+		// Grow the denominator first, so a snapshot that acquires `groups_lost` before
+		// reading `groups_expected` never sees more lost than expected. Lost never exceeds
+		// expected, so only expected can overflow.
 		self.stats
 			.groups_expected
-			.fetch_add(expected - self.expected, Ordering::Relaxed);
-		self.stats.groups_lost.fetch_add(grown, Ordering::Release);
+			.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |expected| {
+				skipped.checked_add(1).and_then(|grown| expected.checked_add(grown))
+			})
+			.map_err(|_| anyhow::anyhow!("group number {number} overflows the expected count"))?;
+		self.last = Some(number);
 		self.stats
-			.groups_present
-			.fetch_add(present - self.present, Ordering::Release);
-		self.expected = expected;
-		self.present = present;
+			.groups_lost
+			.fetch_add(skipped + u64::from(!delivered), Ordering::Release);
+		Ok(())
+	}
+}
+
+/// Shared only while the producer lives; the connection keeps a weak handle.
+/// Connecting and completing the first group may race, but count this broadcast once.
+struct Published {
+	stats: Arc<Stats>,
+	established: AtomicBool,
+}
+
+impl Published {
+	fn new(stats: Arc<Stats>) -> Arc<Self> {
+		Arc::new(Self {
+			stats,
+			established: AtomicBool::new(false),
+		})
+	}
+	fn establish(&self) {
+		if !self.established.swap(true, Ordering::Relaxed) {
+			self.stats.broadcasts_established.fetch_add(1, Ordering::Relaxed);
+		}
+	}
+}
+
+impl Drop for Published {
+	fn drop(&mut self) {
+		if *self.established.get_mut() {
+			self.stats.broadcasts_established.fetch_sub(1, Ordering::Relaxed);
+		}
 	}
 }
 
@@ -582,6 +638,152 @@ impl Drop for Gauge<'_> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use moq_net::frame::Frame;
+
+	#[test]
+	fn a_broadcast_is_established_once_and_its_gauge_drops_with_the_producer() {
+		let stats = Arc::new(Stats::new(crate::stats::Targets {
+			broadcasts: 1,
+			..Default::default()
+		}));
+		let published = Published::new(stats.clone());
+		assert!(!stats.ready());
+		assert_eq!(stats.broadcasts_established.load(Ordering::Relaxed), 0);
+		published.establish(); // connected
+		published.establish(); // first group
+		assert_eq!(stats.broadcasts_established.load(Ordering::Relaxed), 1);
+		assert!(stats.ready());
+		drop(published);
+		assert_eq!(stats.broadcasts_established.load(Ordering::Relaxed), 0);
+		assert!(stats.ready());
+	}
+
+	#[tokio::test]
+	async fn a_subscription_is_established_only_after_a_complete_group() {
+		tokio::time::pause();
+		let stats = Arc::new(Stats::new(crate::stats::Targets {
+			subscriptions: 1,
+			..Default::default()
+		}));
+		let broadcast = broadcast::Info::new().produce();
+		let track = broadcast.create_track(TRACK, timed()).unwrap();
+		let consumer = broadcast.consume();
+		let task = {
+			let stats = stats.clone();
+			tokio::spawn(async move { drain(consumer, Duration::ZERO, &stats).await })
+		};
+		let failed = track
+			.append_group(Frame::new(moq_net::Timestamp::ZERO, Bytes::from_static(b"{}")))
+			.unwrap();
+		wait_for(&stats.frames_recv, 1).await;
+		assert!(!stats.ready());
+		assert_eq!(stats.subscriptions.load(Ordering::Relaxed), 1);
+		assert_eq!(stats.subscriptions_established.load(Ordering::Relaxed), 0);
+		failed.abort();
+		let complete = track
+			.append_group(Frame::new(
+				moq_net::Timestamp::from_millis(1).unwrap(),
+				Bytes::from_static(b"{}"),
+			))
+			.unwrap();
+		wait_for(&stats.frames_recv, 2).await;
+		assert!(!stats.ready());
+		complete.finish().unwrap();
+		wait_for(&stats.subscriptions_established, 1).await;
+		assert!(stats.ready());
+		let _track = track.finish().unwrap();
+		task.await.unwrap().unwrap();
+		assert_eq!(stats.subscriptions_established.load(Ordering::Relaxed), 0);
+		assert!(stats.ready());
+	}
+
+	#[tokio::test]
+	async fn an_idle_producer_counts_before_it_establishes() {
+		tokio::time::pause();
+		let stats = Arc::new(Stats::new(crate::stats::Targets {
+			broadcasts: 1,
+			..Default::default()
+		}));
+		let broadcast = broadcast::Info::new().produce();
+		let track = broadcast.create_track(TRACK, timed()).unwrap();
+		let published = Published::new(stats.clone());
+		let connection = Arc::downgrade(&published);
+		let task = tokio::spawn(produce(0, "bench/test".into(), rolled(0, 0, 0), track, published));
+		wait_for(&stats.broadcasts, 1).await;
+		assert_eq!(stats.broadcasts_established.load(Ordering::Relaxed), 0);
+		assert!(!stats.ready());
+		connection.upgrade().unwrap().establish();
+		assert_eq!(stats.broadcasts_established.load(Ordering::Relaxed), 1);
+		assert!(stats.ready());
+		task.abort();
+		assert!(task.await.unwrap_err().is_cancelled());
+		assert_eq!(stats.broadcasts.load(Ordering::Relaxed), 0);
+		assert_eq!(stats.broadcasts_established.load(Ordering::Relaxed), 0);
+		assert!(stats.ready());
+	}
+
+	/// Sweep connection count and the broadcast fan-out touched by connection establishment.
+	#[test]
+	#[ignore = "benchmark, run nightly"]
+	#[expect(
+		clippy::disallowed_methods,
+		clippy::disallowed_types,
+		reason = "the benchmark measures real establishment time"
+	)]
+	fn benchmark_readiness_establishment() {
+		println!("connections,broadcasts_per_connection,elapsed_ns");
+		for connections in [1, 16, 128] {
+			for broadcasts in [1, 16, 128] {
+				let count = connections * broadcasts;
+				let stats = Arc::new(Stats::new(crate::stats::Targets {
+					connections,
+					broadcasts: count,
+					subscriptions: 0,
+				}));
+				let publishers: Vec<_> = (0..connections)
+					.map(|_| {
+						(0..broadcasts)
+							.map(|_| Published::new(stats.clone()))
+							.collect::<Vec<_>>()
+					})
+					.collect();
+				let weak: Vec<Vec<_>> = publishers
+					.iter()
+					.map(|connection| connection.iter().map(Arc::downgrade).collect())
+					.collect();
+				let start = std::time::Instant::now();
+				for connection in &weak {
+					stats.connections.fetch_add(1, Ordering::Relaxed);
+					for published in connection.iter().filter_map(std::sync::Weak::upgrade) {
+						published.establish();
+					}
+				}
+				assert!(std::hint::black_box(stats.ready()));
+				println!("{connections},{broadcasts},{}", start.elapsed().as_nanos());
+				assert_eq!(stats.broadcasts_established.load(Ordering::Relaxed), count);
+			}
+		}
+	}
+
+	/// A millisecond track with no publisher max age, for tests that write timestamps and
+	/// rely on the subscription's own delay rather than the authored zero default.
+	fn timed() -> moq_net::track::Info {
+		moq_net::track::Info::default()
+			.with_timescale(moq_net::Timescale::MILLI)
+			.with_max_age(None)
+	}
+
+	/// A keyframe header numbering its group `group`.
+	fn header(group: u64) -> Bytes {
+		let header = serde_json::json!({
+			"group": group,
+			"fps": 1,
+			"frame_size": 0,
+			"group_size": 0,
+			"timestamp_ms": 0,
+		});
+		Bytes::from(serde_json::to_vec(&header).unwrap())
+	}
 
 	async fn wait_for(counter: &AtomicU64, value: u64) {
 		while counter.load(Ordering::Relaxed) < value {
@@ -600,7 +802,7 @@ mod tests {
 	}
 
 	fn replay() -> track::Subscription {
-		track::Subscription::default().with_max_age(Duration::from_secs(30))
+		track::Subscription::default().with_ranges([track::Range::ALL])
 	}
 
 	/// A produced group must start with the JSON keyframe describing the rolled
@@ -611,11 +813,17 @@ mod tests {
 
 		let stats = Arc::new(Stats::default());
 		let broadcast = broadcast::Info::new().produce();
-		let track = broadcast.create_track(TRACK, None).unwrap();
+		let track = broadcast.create_track(TRACK, timed()).unwrap();
 		let consumer = broadcast.consume();
 
 		// 10fps (100ms/frame), 8-byte frames, 2 payload frames per group.
-		let task = tokio::spawn(produce(7, "bench/test".into(), rolled(10, 8, 2), track, stats.clone()));
+		let task = tokio::spawn(produce(
+			7,
+			"bench/test".into(),
+			rolled(10, 8, 2),
+			track,
+			Published::new(stats.clone()),
+		));
 
 		// Advance past one full group (keyframe + 2 payload) into the next.
 		tokio::time::advance(Duration::from_millis(350)).await;
@@ -655,10 +863,16 @@ mod tests {
 
 		let stats = Arc::new(Stats::default());
 		let broadcast = broadcast::Info::new().produce();
-		let track = broadcast.create_track(TRACK, None).unwrap();
+		let track = broadcast.create_track(TRACK, timed()).unwrap();
 		let consumer = broadcast.consume();
 
-		let task = tokio::spawn(produce(0, "bench/test".into(), rolled(10, 4, 0), track, stats.clone()));
+		let task = tokio::spawn(produce(
+			0,
+			"bench/test".into(),
+			rolled(10, 4, 0),
+			track,
+			Published::new(stats.clone()),
+		));
 		tokio::time::advance(Duration::from_millis(250)).await;
 
 		let mut sub = consumer
@@ -686,7 +900,7 @@ mod tests {
 
 		let stats = Arc::new(Stats::default());
 		let broadcast = broadcast::Info::new().produce();
-		let track = broadcast.create_track(TRACK, None).unwrap();
+		let track = broadcast.create_track(TRACK, timed()).unwrap();
 		let consumer = broadcast.consume();
 
 		// 10fps, 300-byte messages, lone-keyframe groups (the chat shape).
@@ -695,7 +909,7 @@ mod tests {
 			"bench/test".into(),
 			rolled(10, 300, 0),
 			track,
-			stats.clone(),
+			Published::new(stats.clone()),
 		));
 		tokio::time::advance(Duration::from_millis(250)).await;
 
@@ -719,11 +933,17 @@ mod tests {
 
 		let stats = Arc::new(Stats::default());
 		let broadcast = broadcast::Info::new().produce();
-		let track = broadcast.create_track(TRACK, None).unwrap();
+		let track = broadcast.create_track(TRACK, timed()).unwrap();
 		let consumer = broadcast.consume();
 
 		// 50 bytes is well under the serialized header (roughly 170 bytes).
-		let task = tokio::spawn(produce(3, "bench/test".into(), rolled(10, 50, 0), track, stats.clone()));
+		let task = tokio::spawn(produce(
+			3,
+			"bench/test".into(),
+			rolled(10, 50, 0),
+			track,
+			Published::new(stats.clone()),
+		));
 		tokio::time::advance(Duration::from_millis(250)).await;
 
 		let mut sub = consumer.track(TRACK).unwrap().subscribe(None).await.unwrap().ordered();
@@ -749,31 +969,34 @@ mod tests {
 		let origin = moq_tokio::origin::spawn();
 
 		// The relay-internal broadcast: announced, but with no bench data track.
-		let _internal = origin.create_broadcast(".stats/node/host").unwrap();
-		_internal.announce(Default::default()).unwrap();
+		let _internal = origin
+			.route(".stats/node/host", moq_net::origin::RouteOptions::default())
+			.unwrap();
 
 		// Our own broadcast: in the namespace, but excluded via the `own` set
 		// (paths relative to the namespace, matching the scoped announce consumer).
-		let _previous = origin.create_broadcast("bench/previous/0/0").unwrap();
-		_previous.announce(Default::default()).unwrap();
+		let _previous = origin
+			.route("bench/previous/0/0", moq_net::origin::RouteOptions::default())
+			.unwrap();
 
-		let _own = origin.create_broadcast("bench/current/9/9").unwrap();
-		_own.announce(Default::default()).unwrap();
+		let _own = origin
+			.route("bench/current/9/9", moq_net::origin::RouteOptions::default())
+			.unwrap();
 		let own = HashSet::from(["9/9".to_string()]);
 
 		// One legitimate peer under the bench namespace with a single finished group.
-		let peer = origin.create_broadcast("bench/current/0/0").unwrap();
-		peer.announce(Default::default()).unwrap();
-		let track = peer.create_track(TRACK, None).unwrap();
-		let mut group = track.append_group().unwrap();
-		group
-			.write_frame(moq_net::Timestamp::now(), Bytes::from_static(b"{}"))
+		let peer = origin
+			.route("bench/current/0/0", moq_net::origin::RouteOptions::default())
+			.unwrap();
+		let track = peer.broadcast().create_track(TRACK, timed()).unwrap();
+		let group = track
+			.append_group(Frame::new(moq_net::Timestamp::ZERO, Bytes::from_static(b"{}")))
 			.unwrap();
 		group.finish().unwrap();
-		track.finish().unwrap();
+		let _track = track.finish().unwrap();
 
 		let announced = discover(&origin, "bench/current");
-		subscribe(announced, own, 1, Duration::ZERO, stats.clone())
+		subscribe(announced, own, 1, Duration::ZERO, Duration::ZERO, stats.clone())
 			.await
 			.unwrap();
 
@@ -787,28 +1010,36 @@ mod tests {
 		let stats = Arc::new(Stats::default());
 		let origin = moq_tokio::origin::spawn();
 		let consume = origin.consume();
-		let task = tokio::spawn(subscribe_named(consume, "bench/run/chat".into(), stats.clone()));
+		let task = tokio::spawn(subscribe_named(
+			consume,
+			"bench/run/chat".into(),
+			Duration::ZERO,
+			stats.clone(),
+		));
 
-		let broadcast = origin.create_broadcast("bench/run/chat").unwrap();
-		broadcast.announce(Default::default()).unwrap();
-		let track = broadcast.create_track(TRACK, None).unwrap();
+		let broadcast = origin
+			.route("bench/run/chat", moq_net::origin::RouteOptions::default())
+			.unwrap();
+		let track = broadcast.broadcast().create_track(TRACK, timed()).unwrap();
 		tokio::task::yield_now().await;
-		let mut group = track.append_group().unwrap();
 		let header = serde_json::json!({
 			"fps": 1,
 			"frame_size": 200,
 			"group_size": 0,
 			"timestamp_ms": 0,
 		});
-		group
-			.write_frame(moq_net::Timestamp::now(), serde_json::to_vec(&header).unwrap())
+		let group = track
+			.append_group(Frame::new(
+				moq_net::Timestamp::ZERO,
+				serde_json::to_vec(&header).unwrap(),
+			))
 			.unwrap();
 		group.finish().unwrap();
-		track.finish().unwrap();
+		let _track = track.finish().unwrap();
 
 		task.await.unwrap().unwrap();
 		assert_eq!(stats.groups_recv.load(Ordering::Relaxed), 1);
-		broadcast.close();
+		broadcast.broadcast().close();
 	}
 
 	/// The relay fails a group it gave up on (`Error::Lagged` once a subscriber
@@ -818,27 +1049,27 @@ mod tests {
 	/// measured under fewer subscribers than it was asked to serve.
 	#[tokio::test]
 	async fn drain_survives_a_failed_group() {
-		fn write_group(track: &mut track::Producer) {
-			let mut group = track.append_group().unwrap();
-			group
-				.write_frame(moq_net::Timestamp::now(), Bytes::from_static(b"{}"))
+		// Group `n` starts at `n` milliseconds.
+		fn write_group(track: &mut track::Producer, n: u64) {
+			let group = track
+				.append_group(Frame::new(moq_net::Timestamp::from_millis(n).unwrap(), header(n)))
 				.unwrap();
 			group.finish().unwrap();
 		}
 
 		let stats = Arc::new(Stats::default());
 		let broadcast = broadcast::Info::new().produce();
-		let mut track = broadcast.create_track(TRACK, None).unwrap();
+		let mut track = broadcast.create_track(TRACK, timed()).unwrap();
 		let consumer = broadcast.consume();
 
 		// Group 0 lands intact.
-		write_group(&mut track);
+		write_group(&mut track, 0);
 
 		let task = {
 			let stats = stats.clone();
-			tokio::spawn(async move { drain(consumer, &stats).await })
+			tokio::spawn(async move { drain(consumer, Duration::ZERO, &stats).await })
 		};
-		// `subscribe(None)` starts at the live frontier. Let the drain consume
+		// A zero max delay starts at the live frontier. Let the drain consume
 		// group 0 before opening group 1, or the task may subscribe to group 1
 		// and the frame count can never reach two.
 		wait_for(&stats.frames_recv, 1).await;
@@ -846,19 +1077,18 @@ mod tests {
 		// Group 1 opens and is picked up by the drain, then the relay gives up on it.
 		// Aborting a group nobody is reading drops its cached frames, so wait for the
 		// drain to be parked inside it before failing it.
-		let mut group = track.append_group().unwrap();
-		group
-			.write_frame(moq_net::Timestamp::now(), Bytes::from_static(b"{}"))
+		let group = track
+			.append_group(Frame::new(moq_net::Timestamp::from_millis(1).unwrap(), header(1)))
 			.unwrap();
 		wait_for(&stats.frames_recv, 2).await;
-		group.abort(moq_net::Error::Lagged).unwrap();
+		group.abort();
 
 		// Groups 2 and 3 land intact, then the publisher is done.
-		write_group(&mut track);
+		write_group(&mut track, 2);
 		wait_for(&stats.groups_recv, 2).await;
-		write_group(&mut track);
+		write_group(&mut track, 3);
 		wait_for(&stats.groups_recv, 3).await;
-		track.finish().unwrap();
+		let _track = track.finish().unwrap();
 		broadcast.close();
 
 		task.await
@@ -867,6 +1097,65 @@ mod tests {
 
 		assert_eq!(stats.groups_recv.load(Ordering::Relaxed), 3, "the three intact groups");
 		assert_eq!(lost(&stats), 1, "the failed group counts as a gap");
+	}
+
+	/// Drain a group that a newer one overtook, then report the groups lost and expected.
+	///
+	/// The drain is parked in group 0 while groups 1 and 2 are written, so when it
+	/// asks for the next group, group 1 already trails group 2 by 500ms of media
+	/// time. Timestamps are explicit, so no wall clock is involved.
+	async fn lost_to_an_overtaken_group(max_delay: Duration) -> (u64, u64) {
+		// Group `n` starts at its first frame, which carries the header numbering it.
+		fn write_group(track: &mut track::Producer, n: u64, millis: &[u64]) {
+			let mut group = track
+				.append_group(Frame::new(
+					moq_net::Timestamp::from_millis(millis[0]).unwrap(),
+					header(n),
+				))
+				.unwrap();
+			for &millis in &millis[1..] {
+				let at = moq_net::Timestamp::from_millis(millis).unwrap();
+				group.write_frame(Frame::new(at, Bytes::from_static(b"{}"))).unwrap();
+			}
+			group.finish().unwrap();
+		}
+
+		let stats = Arc::new(Stats::default());
+		let broadcast = broadcast::Info::new().produce();
+		let mut track = broadcast.create_track(TRACK, timed()).unwrap();
+		let consumer = broadcast.consume();
+
+		let task = {
+			let stats = stats.clone();
+			tokio::spawn(async move { drain(consumer, max_delay, &stats).await })
+		};
+
+		let first = track
+			.append_group(Frame::new(moq_net::Timestamp::from_millis(1_000).unwrap(), header(0)))
+			.unwrap();
+		wait_for(&stats.frames_recv, 1).await;
+
+		write_group(&mut track, 1, &[1_100]);
+		write_group(&mut track, 2, &[1_500, 1_600]);
+		first.finish().unwrap();
+		wait_for(&stats.groups_recv, 2).await;
+
+		// A last group, then the track's end settles every group.
+		write_group(&mut track, 3, &[2_000]);
+		let _track = track.finish().unwrap();
+		broadcast.close();
+
+		task.await.unwrap().unwrap();
+		(lost(&stats), stats.groups_expected.load(Ordering::Relaxed))
+	}
+
+	/// A player waits out a late group within its budget. A zero budget skips group 1
+	/// as soon as group 2 is ahead of it, which charged short groups as loss that no
+	/// player would see.
+	#[tokio::test]
+	async fn drain_waits_for_a_late_group_within_max_delay() {
+		assert_eq!(lost_to_an_overtaken_group(Duration::from_secs(2)).await, (0, 4));
+		assert_eq!(lost_to_an_overtaken_group(Duration::ZERO).await, (1, 4));
 	}
 
 	/// Subscription targets must be picked at random from the announced stream.
@@ -898,109 +1187,52 @@ mod tests {
 		stats.groups_lost.load(Ordering::Relaxed)
 	}
 
-	fn outstanding(stats: &Stats) -> u64 {
-		stats.groups_expected.load(Ordering::Relaxed) - stats.groups_present.load(Ordering::Relaxed)
+	fn expected(stats: &Stats) -> u64 {
+		stats.groups_expected.load(Ordering::Relaxed)
 	}
 
-	/// A hole below the frontier (group 2 never arrives, but 3 and 4 do) is one skip.
+	/// Numbers skipped between groups reached are lost; the first group reached is the baseline.
 	#[test]
-	fn gap_tracker_counts_skips() {
+	fn sequence_counts_skipped_numbers() {
 		let stats = Stats::default();
-		let mut gaps = GapTracker::new(&stats);
-		for seq in [0, 1, 3, 4] {
-			gaps.complete(seq);
+		let mut sequence = Sequence::new(&stats);
+		for number in [10, 11, 14, 15] {
+			sequence.reached(number, true).unwrap();
 		}
-		assert_eq!(stats.groups_recv.load(Ordering::Relaxed), 4);
-		assert_eq!(lost(&stats), 1);
+		assert_eq!((lost(&stats), expected(&stats)), (2, 6));
 	}
 
-	/// A group that lands after the frontier settled past it closes the gap but
-	/// stays lost, so recovering an old gap cannot hide a new loss.
+	/// A failed group is lost, and the groups after it count from it, so it is counted once.
 	#[test]
-	fn gap_tracker_late_arrival_stays_lost() {
+	fn sequence_counts_a_failed_group_once() {
 		let stats = Stats::default();
-		let mut gaps = GapTracker::new(&stats);
+		let mut sequence = Sequence::new(&stats);
+		sequence.reached(0, false).unwrap();
+		assert_eq!((lost(&stats), expected(&stats)), (1, 1));
+		sequence.reached(1, true).unwrap();
+		sequence.reached(2, false).unwrap();
+		sequence.reached(4, true).unwrap();
+		assert_eq!((lost(&stats), expected(&stats)), (3, 5));
+	}
 
-		for seq in [0, 1, 3, 4] {
-			gaps.complete(seq);
+	/// A number that does not increase starts a new baseline rather than counting backwards.
+	#[test]
+	fn sequence_rebases_on_a_restarted_count() {
+		let stats = Stats::default();
+		let mut sequence = Sequence::new(&stats);
+		for number in [7, 8, 0, 1, 3] {
+			sequence.reached(number, true).unwrap();
 		}
-		assert_eq!((lost(&stats), outstanding(&stats)), (1, 1));
-
-		gaps.complete(2);
-		assert_eq!(stats.groups_recv.load(Ordering::Relaxed), 5);
-		assert_eq!((lost(&stats), outstanding(&stats)), (1, 0), "the late group stays lost");
-
-		// 6 is skipped; 8 settles 7, confirming it.
-		for seq in [5, 7, 8] {
-			gaps.complete(seq);
-		}
-		assert_eq!((lost(&stats), outstanding(&stats)), (2, 1));
+		assert_eq!((lost(&stats), expected(&stats)), (1, 6));
 	}
 
-	/// Out-of-order arrivals that fill the whole span count as zero loss.
+	/// A jump that would overflow the shared count fails and counts nothing, instead of wrapping.
 	#[test]
-	fn gap_tracker_handles_out_of_order() {
+	fn sequence_refuses_an_overflowing_jump() {
 		let stats = Stats::default();
-		let mut gaps = GapTracker::new(&stats);
-		for seq in [2, 0, 1, 3] {
-			gaps.complete(seq);
-		}
-		assert_eq!(stats.groups_recv.load(Ordering::Relaxed), 4);
-		assert_eq!(lost(&stats), 0);
-	}
-
-	/// The newest group is the live frontier: a hole directly behind it isn't blamed
-	/// yet (it may still be in flight), but once the frontier moves past, it counts.
-	#[test]
-	fn gap_tracker_excludes_live_frontier() {
-		let stats = Stats::default();
-		let mut gaps = GapTracker::new(&stats);
-
-		// 3 is missing, 4 is the live frontier: nothing is settled past 2 yet.
-		for seq in [0, 1, 2, 4] {
-			gaps.complete(seq);
-		}
-		assert_eq!(lost(&stats), 0);
-
-		// 5 advances the frontier, settling 4 and confirming 3 was skipped.
-		gaps.complete(5);
-		assert_eq!(lost(&stats), 1);
-	}
-
-	/// An explicitly failed first group is lost even before a frontier can settle it.
-	#[test]
-	fn gap_tracker_counts_failed_first_group() {
-		let stats = Stats::default();
-		let mut gaps = GapTracker::new(&stats);
-
-		gaps.fail(0);
-		assert_eq!(stats.groups_recv.load(Ordering::Relaxed), 0);
-		assert_eq!(lost(&stats), 1);
-
-		gaps.complete(1);
-		assert_eq!(
-			lost(&stats),
-			1,
-			"advancing the frontier must not count the failure twice"
-		);
-	}
-
-	/// An explicitly failed live frontier is lost without waiting for another group.
-	#[test]
-	fn gap_tracker_counts_failed_final_group() {
-		let stats = Stats::default();
-		let mut gaps = GapTracker::new(&stats);
-
-		gaps.complete(0);
-		gaps.fail(1);
-		assert_eq!(stats.groups_recv.load(Ordering::Relaxed), 1);
-		assert_eq!(lost(&stats), 1);
-
-		gaps.complete(2);
-		assert_eq!(
-			lost(&stats),
-			1,
-			"advancing the frontier must not count the failure twice"
-		);
+		let mut sequence = Sequence::new(&stats);
+		sequence.reached(0, true).unwrap();
+		assert!(sequence.reached(u64::MAX, true).is_err());
+		assert_eq!((lost(&stats), expected(&stats)), (0, 1));
 	}
 }

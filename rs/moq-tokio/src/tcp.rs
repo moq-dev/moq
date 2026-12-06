@@ -1,11 +1,14 @@
-//! Plain-TCP qmux transport, reachable via the `tcp://` URL scheme.
+//! Qmux over TCP: plaintext via the `tcp://` URL scheme, TLS via `tls://`.
 //!
-//! Runs the QMux wire format directly over TCP with no TLS or WebSocket
-//! framing. There is no transport encryption and no authentication, so only
-//! use this on a trusted network (loopback, a private VPC interface, etc.).
+//! Both run the QMux wire format directly over TCP with no WebSocket framing.
+//! Plaintext `tcp://` has no transport encryption and no authentication, so only
+//! use it on a trusted network (loopback, a private VPC interface, etc.).
+//! `tls://` encrypts and verifies the server with the same TLS settings as the
+//! other transports, for links that need neither QUIC nor a WebSocket, and its
+//! listener verifies client certificates as the QUIC listener does.
 //!
-//! TCP has no TLS handshake, so the application protocol (the moq ALPN) is
-//! negotiated in-band: pass the offered/supported protocols and the resulting
+//! Plaintext TCP has no TLS handshake, so the application protocol (the moq
+//! ALPN) is negotiated in-band; TLS negotiates it in its handshake. Either way
 //! `qmux::Session::protocol()` is populated before connect/accept returns.
 
 use std::net;
@@ -15,19 +18,20 @@ use url::Url;
 /// negotiated) since there's no TLS ALPN to carry it.
 const WIRE_VERSION: qmux::Version = qmux::Version::QMux01;
 
-/// Plaintext-TCP qmux listener settings (no TLS, no UDP).
+/// Qmux TCP listener settings, plaintext or TLS (no UDP).
 ///
-/// Flattened onto [`crate::listen::Config::tcp`]. TCP carries no peer identity, so
-/// the listener must only be reachable from trusted clients. Bind it to loopback
-/// or a private interface; a non-loopback bind logs a warning but is allowed.
+/// Flattened onto [`crate::listen::Config::tcp`]. Plaintext carries no peer
+/// identity and no encryption, so bind it to loopback or a private interface; a
+/// non-loopback plaintext bind logs a warning but is allowed. With
+/// [`tls`](Self::tls) the listener serves the listen TLS certificate instead.
 // The derived arg group is named after the struct, so it needs an explicit id to
 // stay unique across the flattened sections.
-#[derive(usage::Args, Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(usage_rs::Args, Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde(deny_unknown_fields, default)]
 #[non_exhaustive]
 pub struct Config {
-	/// Bind a plaintext qmux TCP listener on this address.
+	/// Bind a qmux TCP listener on this address, plaintext unless `--listen-tcp-tls` is set.
 	#[usage(
 		long = "listen-tcp-bind",
 		name = "listen-tcp-bind",
@@ -36,6 +40,21 @@ pub struct Config {
 	)]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub bind: Option<net::SocketAddr>,
+
+	/// Serve TLS on the TCP listener with the listen certificate, for `tls://`
+	/// dials. It asks for a client certificate as the QUIC listener does: optionally
+	/// under CA roots, so a peer on it authenticates with mTLS or a token.
+	#[usage(
+		long = "listen-tcp-tls",
+		name = "listen-tcp-tls",
+		env = "MOQ_LISTEN_TCP_TLS",
+		setting = "listen.tcp.tls",
+		default_missing = "true",
+		num_args = 0..=1,
+		require_equals = true,
+	)]
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub tls: Option<bool>,
 
 	/// The released `--server-tcp-bind` spelling and its env var, folded in by
 	/// [`Config::resolved`].
@@ -48,7 +67,7 @@ pub struct Config {
 ///
 /// A separate arg rather than a Usage alias, since an alias renames the flag but
 /// leaves its env var behind.
-#[derive(usage::Args, Clone, Debug, Default)]
+#[derive(usage_rs::Args, Clone, Debug, Default)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 pub(crate) struct Legacy {
 	#[usage(
@@ -76,7 +95,7 @@ impl Config {
 	}
 }
 
-/// Errors specific to the plain-TCP qmux transport.
+/// Errors specific to the qmux TCP transport.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -86,11 +105,11 @@ pub enum Error {
 	#[error(transparent)]
 	Io(#[from] std::io::Error),
 
-	/// The `tcp://` URL had no host.
+	/// The `tcp://` or `tls://` URL had no host.
 	#[error("missing hostname")]
 	MissingHostname,
 
-	/// The `tcp://` URL had no port. Unlike `https`, there is no default.
+	/// The `tcp://` or `tls://` URL had no port. Unlike `https`, there is no default.
 	#[error("missing port")]
 	MissingPort,
 
@@ -141,6 +160,7 @@ type Result<T> = std::result::Result<T, Error>;
 pub(crate) async fn connect(
 	url: Url,
 	protocols: &[&str],
+	session: &qmux::Config,
 	failover_delay: std::time::Duration,
 	resolution_delay: std::time::Duration,
 ) -> Result<qmux::Session> {
@@ -149,7 +169,51 @@ pub(crate) async fn connect(
 
 	tracing::debug!(peer = %crate::connect::Endpoint(&url), "connecting via TCP");
 	let candidates = crate::resolve::Candidates::resolve(host, port, resolution_delay);
-	connect_addrs(candidates, protocols, failover_delay).await
+	connect_addrs(candidates, protocols, session, failover_delay).await
+}
+
+/// Dial a `tls://host:port` URL: qmux over TLS over TCP, negotiating one of
+/// `protocols` as the TLS ALPN and verifying the server with `tls`, whose ALPN qmux
+/// replaces. `host_name` overrides the URL's host for SNI and verification.
+///
+/// Resolves and races addresses exactly like [`connect`], through the TLS and
+/// qmux handshakes. The port is required.
+pub(crate) async fn connect_tls(
+	url: Url,
+	protocols: &[&str],
+	tls: &rustls::ClientConfig,
+	host_name: Option<&str>,
+	session: &qmux::Config,
+	failover_delay: std::time::Duration,
+	resolution_delay: std::time::Duration,
+) -> crate::Result<qmux::Session> {
+	let host = url.host().ok_or(Error::MissingHostname)?;
+	let port = url.port().ok_or(Error::MissingPort)?;
+	let name = host_name.map(str::to_string).unwrap_or_else(|| match &host {
+		url::Host::Domain(name) => name.to_string(),
+		url::Host::Ipv4(ip) => ip.to_string(),
+		url::Host::Ipv6(ip) => ip.to_string(),
+	});
+	crate::tls::server_name(&name)?;
+	let client = qmux::tls::Client::new(std::sync::Arc::new(tls.clone()))
+		.with_protocols(protocols.iter().map(|&alpn| (alpn, &[WIRE_VERSION][..])))
+		.require_protocol()
+		.with_session_config(session.clone());
+
+	tracing::debug!(peer = %crate::connect::Endpoint(&url), "connecting via TLS over TCP");
+	let candidates = crate::resolve::Candidates::resolve(host, port, resolution_delay);
+	Ok(crate::failover::race(candidates, failover_delay, |addr| {
+		let client = client.clone();
+		let name = name.clone();
+		async move {
+			client
+				.connect(addr, &name)
+				.await
+				.map(crate::spawn_qmux)
+				.map_err(|err| Error::Connect(crate::error::message(err)))
+		}
+	})
+	.await?)
 }
 
 /// Dial `candidates` in Happy Eyeballs order, performing the qmux handshake on
@@ -157,50 +221,177 @@ pub(crate) async fn connect(
 async fn connect_addrs(
 	candidates: crate::resolve::Candidates,
 	protocols: &[&str],
+	session: &qmux::Config,
 	failover_delay: std::time::Duration,
 ) -> Result<qmux::Session> {
 	crate::failover::race(candidates, failover_delay, |addr| {
 		let protocols: Vec<String> = protocols.iter().map(|&p| p.to_owned()).collect();
+		let mut config = session.clone();
 		async move {
-			qmux::tcp::Config::new(WIRE_VERSION)
-				.protocols(protocols.iter().map(String::as_str))
-				.session_config(crate::qmux_config())
-				.connect(addr)
+			config.version = WIRE_VERSION;
+			config.protocol = qmux::Protocol::Negotiate(protocols);
+			qmux::tcp::connect(addr, config)
 				.await
+				.map(crate::spawn_qmux)
 				.map_err(|err| Error::Connect(crate::error::message(err)))
 		}
 	})
 	.await
 }
 
-/// Listens for incoming plain-TCP qmux connections on a TCP port.
-pub struct Listener {
+/// Serves `tls://` on TCP connections another listener accepted, such as a web
+/// server that reads each ClientHello so HTTPS and `tls://` share its port.
+///
+/// From [`crate::Server::tls_acceptor`]: the listen TLS identity, offering the
+/// same `qmux-01.<protocol>` ALPNs as the server's own `tls://` listener.
+#[derive(Clone)]
+pub struct TlsAcceptor {
+	config: std::sync::Arc<rustls::ServerConfig>,
+	/// Builds each accepted client's identity against the listener's current roots.
+	tls: crate::tls::Serve,
+	qmux: qmux::tls::Server,
+	server: moq_net::Server,
+}
+
+impl TlsAcceptor {
+	pub(crate) fn new(
+		config: std::sync::Arc<rustls::ServerConfig>,
+		tls: crate::tls::Serve,
+		session: qmux::Config,
+		server: moq_net::Server,
+	) -> Self {
+		let qmux = qmux::tls::Server::new(config.clone()).with_session_config(session);
+		Self {
+			config,
+			tls,
+			qmux,
+			server,
+		}
+	}
+
+	/// The config to finish the TLS handshake with: the listen identity and its moq ALPNs.
+	pub fn config(&self) -> std::sync::Arc<rustls::ServerConfig> {
+		self.config.clone()
+	}
+
+	/// Whether a ClientHello offering `alpns` asks for `tls://`: it names one of
+	/// [`config`](Self::config)'s ALPNs.
+	pub fn offered<'a>(&self, mut alpns: impl Iterator<Item = &'a [u8]>) -> bool {
+		alpns.any(|offered| self.config.alpn_protocols.iter().any(|alpn| alpn == offered))
+	}
+
+	/// Run the qmux handshake and read SETUP on a connection whose TLS handshake
+	/// finished with [`config`](Self::config).
+	///
+	/// The negotiated ALPN picks the qmux wire format. The request reports the
+	/// socket's addresses, the SNI, the negotiated ALPN, and a client certificate
+	/// the config's verifier accepted, as the server's own `tls://` listener does.
+	/// The listen timeout bounds the handshake from this call, and `active` keeps
+	/// the connection counted toward the drain.
+	pub async fn accept<T>(
+		&self,
+		stream: tokio_rustls::server::TlsStream<T>,
+		active: kuic_sock::admission::Admitted,
+	) -> crate::Result<crate::server::Request>
+	where
+		T: tokio::io::AsyncRead + tokio::io::AsyncWrite + AsRef<tokio::net::TcpStream> + Send + Unpin + 'static,
+	{
+		crate::runtime::scope(async move {
+			let deadline = self.server.deadline(kio::clock::now());
+			let tcp: &tokio::net::TcpStream = stream.get_ref().0.as_ref();
+			let remote = tcp.peer_addr().ok();
+			let local = tcp.local_addr().ok();
+			let stats = qmux::tcp::adopt(tcp).map_err(Error::Io)?;
+			let alpn = stream
+				.get_ref()
+				.1
+				.alpn_protocol()
+				.and_then(|alpn| std::str::from_utf8(alpn).ok())
+				.map(str::to_owned);
+			let established = qmux::tls::Established::new(stream.get_ref().1);
+			let handshake = async {
+				self.qmux
+					.accept_established(stream, established, stats)
+					.await
+					.map(crate::spawn_qmux)
+					.map_err(|err| Error::Accept(crate::error::message(err)))
+			};
+			let session = crate::server::within(deadline, handshake).await?;
+			let incoming = crate::server::Incoming::tcp(&session, Some(&self.tls), remote, local, deadline, active)
+				.with_alpn(alpn);
+			crate::server::Request::accept_qmux(&self.server, session, incoming).await
+		})
+		.await
+	}
+}
+
+/// Listens for incoming qmux connections on a TCP port, plaintext or TLS.
+///
+/// Crate-private: embedders serve TCP through [`crate::server::Config`].
+pub(crate) struct Listener {
 	listener: tokio::net::TcpListener,
 	protocols: Vec<String>,
 	health: crate::accept::Health,
+	/// The settings each accepted qmux session starts with.
+	session: qmux::Config,
+	/// Present when the listener serves TLS; it negotiates the ALPN itself.
+	tls: Option<qmux::tls::Server>,
+	/// The TLS policy behind `tls`, which builds each accepted client's identity.
+	pub(crate) serve: Option<crate::tls::Serve>,
 }
 
 impl Listener {
 	/// Bind a TCP listener to the given address.
 	pub async fn bind(addr: net::SocketAddr) -> Result<Self> {
-		let listener = tokio::net::TcpListener::bind(addr).await?;
+		crate::runtime::scope(async move {
+			let listener = tokio::net::TcpListener::bind(addr).await?;
+			Ok(Self {
+				listener,
+				protocols: Vec::new(),
+				health: crate::accept::Health::new("tcp"),
+				session: crate::qmux_default(),
+				tls: None,
+				serve: None,
+			})
+		})
+		.await
+	}
+
+	/// Serve a listening socket the caller bound, such as one taken over from the
+	/// process this one replaces.
+	pub(crate) fn from_std(listener: std::net::TcpListener) -> Result<Self> {
+		listener.set_nonblocking(true)?;
 		Ok(Self {
-			listener,
+			listener: tokio::net::TcpListener::from_std(listener)?,
 			protocols: Vec::new(),
 			health: crate::accept::Health::new("tcp"),
+			session: crate::qmux_default(),
+			tls: None,
+			serve: None,
 		})
 	}
 
-	/// A live handle to this listener's accept-loop health, for an embedder that
-	/// publishes it (see [`crate::accept`]).
-	pub fn accept_health(&self) -> crate::accept::Health {
-		self.health.clone()
+	/// Serve TLS with `config`, built from `serve`, accepting each `qmux-01.<protocol>`
+	/// pair of [`with_protocols`](Self::with_protocols).
+	pub(crate) fn with_tls(mut self, serve: crate::tls::Serve, config: std::sync::Arc<rustls::ServerConfig>) -> Self {
+		self.tls = Some(qmux::tls::Server::new(config).with_session_config(self.session.clone()));
+		self.serve = Some(serve);
+		self
+	}
+
+	/// Open each accepted session with `quic`'s windows and stream count, the `[quic]`
+	/// section, rather than its defaults. A session admitted with
+	/// [`crate::server::Request::with_quic_limits`] then takes those.
+	pub fn with_quic(mut self, quic: &crate::quic::Resolved) -> Self {
+		self.session = crate::qmux_config(quic);
+		self.tls = self.tls.map(|tls| tls.with_session_config(self.session.clone()));
+		self
 	}
 
 	/// Report into `health` instead of the one this listener made for itself.
 	///
 	/// For an owner that has to hand the handle out *before* the listener exists:
-	/// [`crate::Server`] binds these lazily (they need a runtime), but an embedder
+	/// [`crate::Server`] binds these lazily (they bind asynchronously), but an embedder
 	/// registering them with a metrics endpoint does so at startup.
 	pub fn with_accept_health(mut self, health: crate::accept::Health) -> Self {
 		self.health = health;
@@ -223,18 +414,11 @@ impl Listener {
 		Ok(self.listener.local_addr()?)
 	}
 
-	/// Accept the next connection, performing the qmux handshake over plain TCP.
-	///
-	/// A failed `accept(2)` is handled here rather than yielded: it is classified,
-	/// counted, logged, and paced by [`accept_health`](Self::accept_health), then
-	/// retried, because the caller has no better answer than to ask again. A
-	/// per-connection *handshake* failure is still yielded as `Some(Err(..))`.
-	///
-	/// The `Option` no longer has a `None` case to report: nothing ends the accept
-	/// loop, so this always yields. It stays because dropping it is a breaking change
-	/// to a published signature.
-	pub async fn accept(&self) -> Option<Result<qmux::Session>> {
-		Some(self.accept_pending().await.await.map(|(session, _)| session))
+	/// Accept the next connection, performing the TLS (when configured) and qmux
+	/// handshakes.
+	#[cfg(test)]
+	pub(crate) async fn accept(&self) -> Result<qmux::Session> {
+		crate::runtime::scope(async move { self.accept_pending().await.await.map(|(session, _)| session) }).await
 	}
 
 	/// Accept a socket and return its independently driven qmux handshake.
@@ -243,14 +427,20 @@ impl Listener {
 	) -> impl Future<Output = Result<(qmux::Session, net::SocketAddr)>> + use<> {
 		let (stream, addr) = self.accept_socket().await;
 		tracing::debug!(%addr, "accepted TCP connection");
-		let config = qmux::tcp::Config::new(WIRE_VERSION)
-			.protocols(self.protocols.iter().map(String::as_str))
-			.session_config(crate::qmux_config());
+		let mut config = self.session.clone();
+		config.version = WIRE_VERSION;
+		config.protocol = qmux::Protocol::Negotiate(self.protocols.clone());
+		// The ALPN names the wire format too, so only the prefixed pairs are accepted.
+		let tls = self.tls.clone().map(|tls| {
+			tls.with_protocols(self.protocols.iter().map(|alpn| (alpn.as_str(), &[WIRE_VERSION][..])))
+				.require_protocol()
+		});
 		async move {
-			let session = config
-				.accept(stream)
-				.await
-				.map_err(|err| Error::Accept(crate::error::message(err)))?;
+			let session = match tls {
+				Some(tls) => tls.accept(stream).await.map(crate::spawn_qmux),
+				None => qmux::tcp::accept(stream, config).await.map(crate::spawn_qmux),
+			}
+			.map_err(|err| Error::Accept(crate::error::message(err)))?;
 			Ok((session, addr))
 		}
 	}
@@ -265,7 +455,7 @@ impl Listener {
 				}
 				Err(err) => {
 					if let Some(delay) = self.health.failed(&err) {
-						tokio::time::sleep(delay).await;
+						kio::clock::sleep(delay).await;
 					}
 				}
 			}
@@ -276,27 +466,255 @@ impl Listener {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use moq_net::transport::poll::Session as _;
 	use std::time::Duration;
-	use web_transport_trait::Session as _;
+
+	/// TLS needs a TCP listener to serve on; asking for it alone is refused.
+	#[test]
+	fn tls_without_a_bind_is_refused() {
+		let mut listen = crate::listen::Config::default();
+		listen.tcp.tls = Some(true);
+		assert!(matches!(
+			listen.init(Default::default()),
+			Err(crate::Error::NoBackend(_))
+		));
+	}
+
+	/// A `tls://` dial carries qmux and the request target over TLS, and a client
+	/// that does not trust the certificate is refused.
+	#[tokio::test]
+	async fn tls_carries_qmux_and_refuses_an_untrusted_certificate() {
+		crate::crypto::install_default();
+		let mut listen = crate::listen::Config::default();
+		listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+		listen.tcp.tls = Some(true);
+		listen.tls.generate = vec!["localhost".into()];
+		tls_round_trip(listen).await;
+	}
+
+	/// A provider that can't run QUIC still dials and serves `tls://`, and a QUIC dial names
+	/// the suite it lacks.
+	#[tokio::test]
+	async fn tls_runs_on_a_provider_without_quic() {
+		let mut provider = (*moq_crypto::provider::rind()).clone();
+		provider
+			.cipher_suites
+			.retain(|suite| suite.suite() != rustls::CipherSuite::TLS13_AES_128_GCM_SHA256);
+		provider.install_default().unwrap();
+
+		let client = crate::connect::Config::default().init(Default::default()).unwrap();
+		assert!(!client.reaches(&"moqt://localhost:1/".parse().unwrap()));
+		assert!(client.reaches(&"tls://localhost:1/".parse().unwrap()));
+		// WebSocket is its only HTTP transport, so a session on it probes no QUIC.
+		assert!(!client.on_fallback(&"https://localhost:1/".parse().unwrap(), crate::Transport::WebSocket));
+
+		let mut listen = crate::listen::Config::default();
+		listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+		listen.tcp.tls = Some(true);
+		listen.tls.generate = vec!["localhost".into()];
+		tls_round_trip(listen).await;
+	}
+
+	/// A `tls://` listener with no QUIC beside it verifies client certificates
+	/// as QUIC does: CA roots accept a chained certificate or a token-only client.
+	/// The request reports the chain
+	/// and the SNI.
+	#[tokio::test]
+	async fn tls_verifies_a_client_certificate() {
+		use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer};
+		use rind_rcgen::KeyPair;
+
+		crate::crypto::install_default();
+		let dir = tempfile::tempdir().unwrap();
+		let write = |name: &str, contents: String| {
+			let path = dir.path().join(name);
+			std::fs::write(&path, contents).unwrap();
+			path
+		};
+
+		let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+		let mut ca_params = CertificateParams::new(Vec::new())
+			.map(|mut params| {
+				params.serial_number = Some(1u64.into());
+				params
+			})
+			.unwrap();
+		ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+		let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+		let issuer = Issuer::from_params(&ca_params, &ca_key);
+		let client_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+		let mut client_params = CertificateParams::new(vec!["client.example".to_string()])
+			.map(|mut params| {
+				params.serial_number = Some(1u64.into());
+				params
+			})
+			.unwrap();
+		client_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+		let client_cert = client_params.signed_by(&client_key, &issuer).unwrap();
+		let fingerprint = crate::tls::PeerIdentity::from_chain(vec![client_cert.der().clone()])
+			.fingerprint()
+			.unwrap();
+		let ca_fingerprint = crate::tls::PeerIdentity::from_chain(vec![ca_cert.der().clone()])
+			.fingerprint()
+			.unwrap();
+		let ca = write("ca.pem", ca_cert.pem());
+		let cert = (
+			write("client.pem", client_cert.pem()),
+			write(
+				"client.key",
+				pem::encode(&pem::Pem::new("PRIVATE KEY", client_key.serialized_der())),
+			),
+		);
+
+		let listen = |set: &dyn Fn(&mut crate::listen::Config)| {
+			let mut listen = crate::listen::Config::default();
+			listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+			listen.tcp.tls = Some(true);
+			listen.tls.generate = vec!["localhost".into()];
+			set(&mut listen);
+			listen
+		};
+
+		// CA roots: a certificate is optional, so the token path still works.
+		let server = listen(&|l| l.tls.root = vec![ca.clone()]);
+		let server = server.init(Default::default()).unwrap().listen().await.unwrap();
+		let (server, identity, sni) = mtls_dial(server, Some(&cert), false)
+			.await
+			.expect("CA-rooted certificate refused");
+		let identity = identity.expect("the chain is reported");
+		assert_eq!(identity.name().as_deref(), Some("client.example"));
+		assert_eq!(
+			identity.lineage().unwrap(),
+			[fingerprint.clone(), ca_fingerprint],
+			"lineage ends at the listener root the client did not send"
+		);
+		assert_eq!(sni.as_deref(), Some("localhost"));
+		let (server, identity, _) = mtls_dial(server, None, false).await.expect("token-only client refused");
+		assert!(identity.is_none());
+
+		// The dial presents what the client read when it was built, not the files now.
+		let moved = (dir.path().join("moved.pem"), dir.path().join("moved.key"));
+		std::fs::copy(&cert.0, &moved.0).unwrap();
+		std::fs::copy(&cert.1, &moved.1).unwrap();
+		let (_server, identity, _) = mtls_dial(server, Some(&moved), true)
+			.await
+			.expect("certificate files removed after the client was built");
+		assert_eq!(identity.unwrap().name().as_deref(), Some("client.example"));
+	}
+
+	/// Dial `server` over `tls://localhost`, presenting `cert` (a PEM cert and key)
+	/// if given, and deleting those files once the client is built when `remove`.
+	/// Returns the server with the accepted request's identity and SNI, or `None`
+	/// when the dial is refused.
+	async fn mtls_dial(
+		mut server: crate::Listener,
+		cert: Option<&(std::path::PathBuf, std::path::PathBuf)>,
+		remove: bool,
+	) -> Option<(crate::Listener, Option<crate::tls::PeerIdentity>, Option<String>)> {
+		// Real sockets: `localhost` resolves to both families, and where the unused one is slow
+		// to refuse (Windows retries a refused SYN), the race's stagger runs out on the host clock.
+		kio::clock::host_time();
+		let port = server.tcp_local_addr().unwrap().port();
+		let url: Url = format!("tls://localhost:{port}/room?jwt=credential").parse().unwrap();
+		let mut config = crate::connect::Config::default();
+		config.tls.insecure = Some(true);
+		if let Some((cert, key)) = cert {
+			config.tls.cert = Some(cert.clone());
+			config.tls.key = Some(key.clone());
+		}
+		let client = config.init(Default::default()).unwrap().with_reconnect(false);
+		if let (true, Some((cert, key))) = (remove, cert) {
+			std::fs::remove_file(cert).unwrap();
+			std::fs::remove_file(key).unwrap();
+		}
+
+		let accept = tokio::spawn(async move {
+			let request = server.accept().await.unwrap();
+			let identity = request.peer_identity();
+			let sni = request.server_name().map(str::to_owned);
+			assert_eq!(request.authority(), sni.as_deref());
+			let session = request.ok().await.unwrap();
+			(server, identity, sni, session)
+		});
+		let dialed = kio::clock::timeout(Duration::from_secs(5), client.connect(url))
+			.await
+			.expect("dial timed out");
+		if dialed.is_err() {
+			accept.abort();
+			return None;
+		}
+		let (server, identity, sni, _session) = kio::clock::timeout(Duration::from_secs(5), accept)
+			.await
+			.expect("accept timed out")
+			.expect("accept task panicked");
+		Some((server, identity, sni))
+	}
+
+	async fn tls_round_trip(listen: crate::listen::Config) {
+		// Real sockets: `localhost` resolves to both families, and where the unused one is slow
+		// to refuse (Windows retries a refused SYN), the race's stagger runs out on the host clock.
+		kio::clock::host_time();
+		let mut server = listen.init(Default::default()).unwrap().listen().await.unwrap();
+		let port = server.tcp_local_addr().unwrap().port();
+		let url: Url = format!("tls://localhost:{port}/room?jwt=credential").parse().unwrap();
+		let accept = tokio::spawn(async move {
+			let request = server.accept().await.unwrap();
+			assert_eq!(request.transport(), crate::Transport::Tls);
+			assert_eq!(request.path(), "/room");
+			assert_eq!(request.query(), Some("jwt=credential"));
+			let session = request.ok().await.unwrap();
+			(server, session)
+		});
+
+		let dial = |insecure: bool| {
+			let mut config = crate::connect::Config::default();
+			config.tls.insecure = Some(insecure);
+			config
+				.init(Default::default())
+				.unwrap()
+				.with_reconnect(false)
+				.connect(url.clone())
+		};
+		let untrusted = kio::clock::timeout(Duration::from_secs(5), dial(false)).await;
+		assert!(
+			matches!(untrusted, Ok(Err(_))),
+			"an untrusted certificate must be refused"
+		);
+		let session = kio::clock::timeout(Duration::from_secs(5), dial(true))
+			.await
+			.expect("trusted dial timed out")
+			.expect("trusted dial failed");
+		assert_eq!(session.transport(), Some(crate::Transport::Tls));
+		let (_server, _accepted) = kio::clock::timeout(Duration::from_secs(5), accept)
+			.await
+			.expect("accept timed out")
+			.expect("accept task panicked");
+	}
 
 	/// End-to-end failover: the preferred candidate blackholes (TEST-NET-1 never
 	/// answers, or is unroutable outright in a sandbox), so the race must fall
 	/// through to the loopback listener within the stagger delay.
 	#[tokio::test]
 	async fn failover_recovers_from_blackhole_candidate() {
+		kio::clock::host_time(); // a real dial that blackholes
 		let listener = Listener::bind("127.0.0.1:0".parse().unwrap())
 			.await
 			.expect("bind listener")
 			.with_protocols(["moq-test"]);
 		let addr = listener.local_addr().expect("local addr");
 
-		let accept = tokio::spawn(async move { listener.accept().await.expect("listener gone").expect("accept") });
+		let accept = tokio::spawn(async move { listener.accept().await.expect("accept") });
 
 		let blackhole: net::SocketAddr = "192.0.2.1:9".parse().unwrap();
 		let candidates = crate::resolve::Candidates::fixed([blackhole, addr]);
-		let session = tokio::time::timeout(
+		let session = kio::clock::timeout(
 			Duration::from_secs(5),
-			connect_addrs(candidates, &["moq-test"], Duration::from_millis(50)),
+			connect_addrs(
+				candidates,
+				&["moq-test"],
+				&crate::qmux_default(),
+				Duration::from_millis(50),
+			),
 		)
 		.await
 		.expect("failover timed out")
@@ -317,20 +735,20 @@ mod tests {
 			.expect("bind listener")
 			.with_protocols(["moq-test"]);
 		let addr = listener.local_addr().expect("local addr");
-		let accept = tokio::spawn(async move { listener.accept().await.expect("listener gone").expect("accept") });
+		let accept = tokio::spawn(async move { listener.accept().await.expect("accept") });
 		let candidates = crate::resolve::Candidates::fixed([addr]);
-		let client = connect_addrs(candidates, &["moq-test"], Duration::ZERO)
+		let client = connect_addrs(candidates, &["moq-test"], &crate::qmux_default(), Duration::ZERO)
 			.await
 			.expect("connect failed");
 		let server = accept.await.expect("accept task panicked");
 
 		// Both handshakes are done, so each end knows its peer's grant, and an open
 		// with credit left completes without waiting.
-		for (end, session) in [("client", &client), ("server", &server)] {
+		for (end, session) in [("client", client), ("server", server)] {
 			let mut held = Vec::new();
 			for opened in 0..1_000 {
-				let bi = session.open_bi().now_or_never();
-				let uni = session.open_uni().now_or_never();
+				let bi = session.open_bi(Default::default()).now_or_never();
+				let uni = session.open_uni(Default::default()).now_or_never();
 				let (Some(bi), Some(uni)) = (bi, uni) else {
 					panic!("{end} stalled on stream credit after opening {opened} stream pairs");
 				};
@@ -342,7 +760,7 @@ mod tests {
 	#[tokio::test]
 	async fn connect_addrs_rejects_empty() {
 		let candidates = crate::resolve::Candidates::fixed([]);
-		let res = connect_addrs(candidates, &["moq-test"], Duration::ZERO).await;
+		let res = connect_addrs(candidates, &["moq-test"], &crate::qmux_default(), Duration::ZERO).await;
 		assert!(matches!(res, Err(Error::NoAddresses)));
 	}
 }
@@ -350,7 +768,7 @@ mod tests {
 #[cfg(test)]
 mod legacy_tests {
 	use super::*;
-	#[derive(usage::Cli)]
+	#[derive(usage_rs::Cli)]
 	#[usage(unknown_flags = "error", args_override_self = false)]
 	#[usage(settings)]
 	struct Cli {

@@ -8,33 +8,69 @@ name: Nightly
 # different reason: it compiles the workspace at feature sets that share almost
 # no artifacts with the default one, which is several minutes of duplicate work
 # that a PR gate can't justify for how rarely it catches something. `obs` is
-# diff-independent because its PR-time counterpart can't be: release-gate.yml's
-# OBS filter has to name the paths that can break an external link to
-# libmoq.a, and no list of paths covers every one of them (see obs.yml).
+# diff-independent because its push-to-release counterpart can't be: obs.yml has to
+# name the paths that can break an external link to a Rust staticlib, and no
+# list of paths covers every one of them (see the comment there).
 #
 # The `release-*` jobs are diff-independent because the release workflows only
 # ever run on a tag: a change that compiles under plain cargo can still break a
-# release artifact (crane vendors and stubs sources in ways cargo never does,
+# release artifact (the per-crate Nix build resolves features and filters sources itself,
 # the wheel builds in a manylinux container, the Kotlin/Swift/Go/Dart packages
 # link the FFI on every platform) and nothing notices until the tag is pushed.
 #
-# `audio-quality` is here because of what it measures. It plays twenty-four rows of
+# `audio-quality` is here because of what it measures. It plays twenty-eight rows of
 # audio in real time, a minute each, which no merge gate should carry, and every
 # number it grades is a timing one that moves with whatever else the runner is
 # doing. A per-PR arm would fail on unrelated load often enough to be ignored;
 # nightly it competes with nothing, and a regression surfaces a day late against
 # a budget that still means something. The recorded-trace replays are the
-# exception: deterministic and seconds long, so audio-quality.yml also gates
-# PRs on them.
+# exception: deterministic and seconds long, so `just ci` gates every diff that
+# can move them, and the `gate` job below reruns them over every package.
+#
+# `Mesh replay` runs real relays meshed over shaped links through link reopens, a
+# crash, and a roll between the newest release and this commit, about ten minutes a
+# cell. It reports what each fault cost rather than gating on it, so it belongs where
+# a number moving overnight is read, not where a merge waits.
+#
+# `route-proof` type-checks the route rule's convergence proof with Agda, about
+# two minutes. The Rust side of its binding, the generated `Vectors.agda` and
+# `ClaimVectors.agda`, is checked current by every PR's tests; the proof itself only changes when the
+# rule does, which review checks.
+#
+# `kio-verify` runs the Verus proofs: kio's log (rs/kio/src/log.rs) and moq-net's
+# timestamp arithmetic (rs/moq-net/src/model/time.rs, src/lite/group.rs), about a
+# minute. A proof only fails on a change to the code it covers, which review checks
+# (see rs/kio/AGENTS.md and rs/moq-net/AGENTS.md).
+#
+# `quic-interop` runs kuic against other QUIC stacks through the QUIC
+# Interop Runner, an hour of simulated links per peer, which only a kuic
+# change or a bumped pin moves.
+#
+# `tla` model-checks every TLA+ config: TLC explores every ordering a model
+# allows, which takes minutes per config, and a model only changes when the code
+# it covers does, which review checks (see REVIEW.md). A config whose inputs fix
+# its result, as with an exhaustive model or a pinned seed, reruns only when its
+# spec, config, or TLC changed; a simulation without a seed runs every night. It
+# also fails when an open finding's config starts passing, so the fix promotes
+# its rule.
+#
+# Pull requests run no CI and the merge queue runs only the diff's selection,
+# so every path-filtered gate (Android, C, C++, X11, the audio replays, the OSS
+# Scanner image, platform.yml and the release dry-runs) runs here on main.
 #
 # A failure here lands on main rather than being caught in review, which is the
-# accepted trade. Anything that must block a merge belongs in check.yml.
+# accepted trade. Anything that must block a merge belongs in `just ci`.
 
 permissions:
   contents: read
 
 on:
   workflow_dispatch:
+    inputs:
+      bench-base:
+        description: Revision the paired Rust benchmarks compare against; the run's own commit gives an A/A run. Empty is the previous scheduled Nightly's commit.
+        type: string
+        default: ""
   schedule:
     - cron: "0 7 * * *"
 
@@ -43,237 +79,686 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  features:
+    uses: ./.github/workflows/features.yml
+    secrets: inherit
+
+  ietf-conformance:
+    uses: ./.github/workflows/ietf-conformance.yml
+    secrets: inherit
+
+  quic-interop:
+    uses: ./.github/workflows/quic-interop.yml
+    secrets: inherit
+
+  runner-vm:
+    uses: ./.github/workflows/runner-vm.yml
+
+  # The path-filtered gates the merge queue skips.
+  x11:
+    uses: ./.github/workflows/x11.yml
+    secrets: inherit
+
+  android:
+    uses: ./.github/workflows/android.yml
+
+  c:
+    uses: ./.github/workflows/c.yml
+
+  cpp:
+    uses: ./.github/workflows/cpp.yml
+
+  oss-scanner:
+    uses: ./.github/workflows/oss-scanner.yml
+
+  # Refuses a public API break on main while the cycle is additive, and skips
+  # otherwise (see RELEASE.md's Releases).
+  api-diff:
+    uses: ./.github/workflows/api-diff.yml
+    secrets: inherit
+
+  # Each independent workload gets its own hour. Each benchmark group keeps one
+  # build environment, so a benchmark reuses the dependencies its group already
+  # compiled. The Rust benchmarks outgrew one hour, so they split by harness:
+  # nextest's ignored benchmark tests and cargo's bench targets share few builds.
+  # The benchmark tests split again by layer, since fat LTO links each test binary.
+  # A paired group also builds and runs the previous nightly's commit beside this
+  # one on the same runner, which is what fails the job on a regression; the
+  # cross-night history on the benchmark site stays informational.
   nightly:
-    name: Nightly
+    name: Nightly (${{ matrix.name }})
     runs-on: ubuntu-24.04-arm
+    # Hosted `main` jobs write the Rust cache; see .github/actions/rust-cache.
+    environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
     timeout-minutes: 60
-
-    steps:
-      - name: Free disk space
-        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # main
-        with:
-          tool-cache: false
-
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: DeterminateSystems/nix-installer-action@1d87d45818068401a10cf16bdc5f00b24994a83f # main
-        with:
-          determinate: false
-          # Trust the flake's cachix substituter, as check.yml does, so the dev
-          # shell is substituted rather than built from source.
-          extra-conf: |
-            extra-substituters = https://kixelated.cachix.org
-            extra-trusted-public-keys = kixelated.cachix.org-1:CmFcV0lyM6KuVM2m9mih0q4SrAa0XyCsiM7GHrz3KKk=
-
-      # Restore only, like `tests` below. Saving its own store cost 3.6 GB of the
-      # repository's 10 GB budget and evicted the one every pull request restores.
-      - name: Rust cache
-        uses: ./.github/actions/rust-cache
-
-      # Runs even if the audit fails: a fresh advisory shouldn't hide a
-      # compile break in the feature permutations.
-      - name: Features
-        run: nix develop --command just rs features
-        env:
-          NEXTEST_PROFILE: ci
-
-      # A single route re-price should expose any slope over the route table or
-      # over independent observers of the new live broadcast map.
-      - name: JS origin broadcast map benchmark
-        if: ${{ !cancelled() }}
-        run: nix develop --command just js bench broadcasts
-
-      # A route above several interest heads lands once per head, so its re-price
-      # should expose any slope over heads times received routes.
-      - name: JS origin announce forwarding benchmark
-        if: ${{ !cancelled() }}
-        run: nix develop --command just js bench forward
-
-      # Fails if reading a fragmented frame costs more per byte as the frame grows.
-      - name: JS stream reader benchmark
-        if: ${{ !cancelled() }}
-        run: nix develop --command just js bench reader
-
-      # Fails if a chunk carrying many small frames costs as much per frame as one
-      # carrying a single frame, on either the lite or moq-transport group stream,
-      # which means decoding went back to a wakeup per frame.
-      - name: JS group frame benchmark
-        if: ${{ !cancelled() }}
-        run: nix develop --command just js bench frames
-
-      # Times one varint encode and decode per wire format. No threshold: it only
-      # has to keep running, and its numbers are the baseline for the generated codec.
-      - name: JS varint benchmark
-        if: ${{ !cancelled() }}
-        run: nix develop --command just js bench varint
-
-      # Report malformed-input growth separately from deterministic unit tests.
-      - name: JS parsing benchmark
-        if: ${{ !cancelled() }}
-        run: nix develop --command just js bench parsing
-
-      # Bytes and time for lite-06 against lite-07 frames, groups, and requests. No
-      # threshold: it only has to keep running.
-      - name: JS lite varint benchmark
-        if: ${{ !cancelled() }}
-        run: nix develop --command just js bench lite-varint
-
-      # Fails if publishing a group costs more as the track retains more groups,
-      # which means the latency guard or the cache went back to scanning them all.
-      - name: JS track retention benchmark
-        if: ${{ !cancelled() }}
-        run: nix develop --command just js bench track
-
-      - name: Latency observation benchmark
-        if: ${{ !cancelled() }}
-        run: nix develop --command just rs test -p moq-bench --release --run-ignored only -E 'test(benchmark_observation_contention)' --success-output immediate
-
-      # Runs each moq-net Criterion routine once, so a bench that panics (an
-      # unparsable version, a shape that deadlocks) fails here instead of on the
-      # next manual run. Timing is not compared; nextest never runs a
-      # `harness = false` target. `fuzz` enables the announce bench, which the
-      # `'*'` glob otherwise refuses.
-      - name: moq-net benchmark smoke
-        if: ${{ !cancelled() }}
-        run: nix develop --command cargo bench --locked -p moq-net --features fuzz --bench '*' -- --test
-
-      - name: BBB rendition alignment
-        if: ${{ !cancelled() }}
-        run: nix develop --command just pub check-bbb
-
-      - name: Audit
-        if: ${{ !cancelled() }}
-        run: nix develop --command just rs audit
-
-      # The OBS plugin and libmoq's C fixtures are the only things that link
-      # libmoq.a from outside cargo, so a stale `rs/libmoq/native-libs/*.txt`
-      # breaks them and nothing else. release-gate.yml's OBS filter lists the
-      # inputs that can do that, but a list of paths can't be complete: a build script emitting
-      # `cargo::rustc-link-lib` needs no manifest change, and widening that
-      # filter to `rs/**` would run a link on nearly every PR. Being
-      # diff-independent, this run covers whatever the filter misses, at the
-      # cost of surfacing a day late rather than in review.
-      - name: OBS
-        if: ${{ !cancelled() }}
-        run: nix develop .#obs --command just obs ci
-
-      - name: libmoq C fixtures
-        if: ${{ !cancelled() }}
-        run: nix develop --command just rs c-tests
-
-      # The TS exporter's PCR release timing. Everything else about the stream
-      # can be graded from a capture, but *when* the bytes were handed over
-      # cannot: the grader has to sit on the exporter's stdout for the length of
-      # the run, stamping each packet. That is a real-time window no per-PR gate
-      # should pay for, so it lives here (see test/ts/README.md).
-      #
-      # 120 s rather than the 20 s default, because the drift term needs it. The
-      # exporter builds its mux buffer once and holds it, and a window that ends
-      # while it is still filling cannot tell that from a pipe running slow: the
-      # lag reaches ~480 ms over the first ~48 s and is flat after. Nightly is the
-      # one arm with the wall-clock time to see the flat part.
-      - name: TS timing
-        if: ${{ !cancelled() }}
-        run: nix develop --command just test ts --live --duration 120
-
-  tests:
-    name: Tests (${{ matrix.recipe }})
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
+    permissions:
+      contents: read
+      # Paired groups look up the previous scheduled Nightly's commit.
+      actions: read
     strategy:
       fail-fast: false
       matrix:
-        # `rs uring` is a separate feature compile (off the default set) and
-        # kernel-gated below 6.12. The embedding tests for io_uring live there.
+        # Unset keys default to the plain dev shell, the Rust cache, and
+        # nextest's default profile.
+        include:
+          - name: Rust benchmark tests
+            recipe: gh nightly rust-test
+            artifact: bench-rust-test
+            artifact-path: target/bench/nightly/rust-test
+            benchmark: true
+          - name: Rust application benchmark tests
+            recipe: gh nightly rust-test-apps
+            artifact: bench-rust-test-apps
+            artifact-path: target/bench/nightly/rust-test-apps
+            benchmark: true
+          - name: Binding benchmark runners
+            recipe: gh nightly bindings
+          - name: Rust bench targets
+            recipe: gh nightly rust-bench
+            artifact: bench-rust
+            artifact-path: target/bench/nightly/rust-bench
+            benchmark: true
+            paired: true
+          - name: Rust shared bench targets
+            recipe: gh nightly rust-shared
+            artifact: bench-rust-shared
+            artifact-path: target/bench/nightly/rust-shared
+            benchmark: true
+            paired: true
+          - name: Relay session benchmarks
+            recipe: gh nightly rust-relay
+            artifact: bench-rust-relay
+            artifact-path: target/bench/nightly/rust-relay
+            benchmark: true
+            paired: true
+          - name: Rust supplemental benchmarks
+            recipe: gh nightly rust-extra
+            artifact: bench-rust-extra
+            artifact-path: target/bench/nightly/rust-extra
+            benchmark: true
+            paired: true
+          - name: io_uring benchmarks
+            recipe: gh nightly rust-uring
+            artifact: bench-rust-uring
+            artifact-path: target/bench/nightly/rust-uring
+            benchmark: true
+            paired: true
+          - name: JS benchmarks
+            recipe: gh nightly js
+            artifact: bench-js
+            artifact-path: target/bench/nightly/js
+            benchmark: true
+            uncached: true
+          - name: BBB rendition alignment
+            recipe: pub check-bbb
+            uncached: true
+          # Bounded: fails on crashes, missing output, or invalid samples, never on timing.
+          - name: Browser benchmark smoke
+            recipe: bench-browser --smoke
+            artifact: bench-browser
+            artifact-path: target/bench/browser
+          - name: Audit
+            recipe: rs audit
+            uncached: true
+          - name: JS audit
+            recipe: js audit
+            uncached: true
+          # Builds moq-ffi to stage the modules it checks, so it keeps the Rust cache.
+          - name: Go audit
+            recipe: go audit
+          - name: Python audit
+            recipe: py audit
+            uncached: true
+          # Uncached: the instrumented build bypasses mbx, so the cache can't serve it.
+          - name: Rust coverage
+            recipe: rs coverage
+            uncached: true
+            artifact: rust-coverage
+            artifact-path: target/coverage/workspace
+          - name: JS coverage
+            recipe: js coverage
+            uncached: true
+            artifact: js-coverage
+            artifact-path: target/coverage/js
+          # OBS (over moq-ffi) and libmoq's C fixtures link a Rust staticlib from
+          # outside cargo, so a stale `rs/libmoq/native-libs/*.txt` breaks them and
+          # no cargo build. No path filter lists every such input, so this
+          # diff-independent run catches the break, a day late.
+          - name: OBS
+            recipe: obs ci
+            shell: .#obs
+          # The OBS unit tests under ThreadSanitizer, against stubbed libobs, so
+          # the plain shell suffices. A loaded run of moq-output-test can take
+          # 60 to 90 s instead of about 8; the suite took 2 to 4.5 min locally.
+          - name: OBS TSan
+            recipe: obs test
+          - name: libmoq C fixtures
+            recipe: rs c-tests
+          # Reports what each fault costs a mesh of real relays, swept over relays and
+          # broadcasts per relay; fails only on an unfed reader, a broadcast shown after its
+          # source ended, or a mesh that never goes quiet. About 10 minutes a cell. A failed
+          # run keeps its directory under the hidden .tmp/, so its relay and reader logs ride along.
+          - name: Mesh replay (4 relays)
+            recipe: test mesh-replay --mesh test/mesh-replay/ring4.toml --broadcasts 4,32 --report target/bench/nightly/mesh-replay
+            artifact: mesh-replay-ring4
+            hidden-files: true
+            artifact-path: |
+              target/bench/nightly/mesh-replay
+              .tmp/harness/mesh-replay-*/*/*.log
+              .tmp/harness/mesh-replay-*/*/*.jsonl
+          - name: Mesh replay (6 relays)
+            recipe: test mesh-replay --mesh test/mesh-replay/ring6.toml --broadcasts 4,32 --report target/bench/nightly/mesh-replay
+            artifact: mesh-replay-ring6
+            hidden-files: true
+            artifact-path: |
+              target/bench/nightly/mesh-replay
+              .tmp/harness/mesh-replay-*/*/*.log
+              .tmp/harness/mesh-replay-*/*/*.jsonl
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # mbx inherits a prediction manifest from earlier Cargo.lock states in history.
+          fetch-depth: 0
+          filter: blob:none
+
+      - uses: ./.github/actions/nix
+
+      # Writes from `main`, like every Rust cache user there.
+      - name: Rust cache
+        if: ${{ !matrix.uncached }}
+        uses: ./.github/actions/rust-cache
+        with:
+          access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
+
+      # Inside the job's hour, so a workload that overruns fails the job, where the
+      # failure-based triage sees it, instead of cancelling it, and later steps still run.
+      - name: Run workload
+        id: workload
+        timeout-minutes: 55
+        run: nix develop ${{ matrix.shell }} --command just ${{ matrix.recipe }}
+        env:
+          NEXTEST_PROFILE: default
+          BENCH_BASE: ${{ matrix.paired && (inputs.bench-base || 'previous-nightly') || '' }}
+          # The previous Nightly's copy is the paired base's executables (see sh/gh/nightly.sh).
+          BENCH_BUILDS_ARTIFACT: ${{ matrix.paired && format('builds-{0}', matrix.artifact) || '' }}
+          GH_TOKEN: ${{ matrix.paired && github.token || '' }}
+
+      - name: Record benchmark outcome
+        if: ${{ matrix.benchmark && !cancelled() }}
+        run: nix develop --command just gh benchmark-report status "${{ steps.workload.outcome }}" "${{ matrix.artifact-path }}"
+
+      - name: Preserve results
+        if: ${{ matrix.artifact && !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.artifact-path }}
+          include-hidden-files: ${{ matrix.hidden-files || false }}
+          retention-days: 45
+
+      # Only scheduled runs serve as a later run's base.
+      - name: Keep bench executables
+        if: ${{ matrix.paired && github.event_name == 'schedule' && !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: builds-${{ matrix.artifact }}
+          path: target/bench/builds
+          if-no-files-found: ignore
+          retention-days: 3
+
+      # After the upload, so the benchmark site still records tonight's history and
+      # publishes the comparison that failed this job before the alert links to it.
+      - name: Fail on paired regressions
+        if: ${{ matrix.paired && steps.workload.outcome == 'success' }}
+        run: nix develop --command just gh benchmark-report gate "${{ matrix.artifact-path }}"
+
+  # gh-pages is the one Pages site, and each directory has one writer: this job owns
+  # bench/ (the regression table and its history) and the root index listing every
+  # report, smoke.yml owns relays/, and interop.yml owns interop/. Each commits only
+  # its own directory, deploys the whole branch, and holds the benchmark-pages group
+  # so they never race. `queue: max` keeps every waiting writer; the default queue
+  # holds one and cancels the older, which would silently drop a night's report.
+  # Explicit Pages deployment works with GITHUB_TOKEN; a branch push alone does not.
+  benchmark-site:
+    name: Benchmark site
+    needs: [nightly, sizes]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    concurrency:
+      group: benchmark-pages
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Only main-branch publishers push the shared history branch.
+          persist-credentials: true
+      - uses: ./.github/actions/nix
+      # No dev shell: these recipes need only just, the runner's python3 and git.
+      # Building the shell's uncached tools outlasted this job's timeout.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: bench-*
+          path: benchmark-inputs
+      - name: Validate completed reports
+        id: reports
+        run: nix shell --inputs-from . nixpkgs#just --command just gh benchmark-report prepare benchmark-inputs benchmark-reports
+      - name: Prepare history
+        run: nix shell --inputs-from . nixpkgs#just --command just gh benchmark-publish init
+      - name: Store time, CPU and ratio history
+        if: steps.reports.outputs.costs == 'true'
+        uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
+        with:
+          name: MoQ nightly costs
+          tool: customSmallerIsBetter
+          output-file-path: benchmark-reports/costs.json
+          benchmark-data-dir-path: bench/costs
+          skip-fetch-gh-pages: true
+          github-token: ${{ github.token }}
+          ref: ${{ github.sha }}
+          auto-push: false
+          comment-on-alert: false
+          fail-on-alert: false
+      - name: Store throughput history
+        if: steps.reports.outputs.rates == 'true'
+        uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
+        with:
+          name: MoQ nightly throughput
+          tool: customBiggerIsBetter
+          output-file-path: benchmark-reports/rates.json
+          benchmark-data-dir-path: bench/rates
+          skip-fetch-gh-pages: true
+          github-token: ${{ github.token }}
+          ref: ${{ github.sha }}
+          auto-push: false
+          comment-on-alert: false
+          fail-on-alert: false
+      - name: Publish shared history
+        run: nix shell --inputs-from . nixpkgs#just --command just gh benchmark-publish finish benchmark-site benchmark-reports/paired.json
+      # Each Pages publisher names its own artifact: a run's names must be unique.
+      - id: pages
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          name: pages-bench
+          path: benchmark-site
+      - name: Deploy site
+        id: deploy
+        run: nix shell --inputs-from . nixpkgs#just --command just gh pages-deploy "$ARTIFACT"
+        env:
+          ARTIFACT: ${{ steps.pages.outputs.artifact_id }}
+          GH_TOKEN: ${{ github.token }}
+
+      # Apart from the site, so either failing leaves the other published.
+      - name: Write Kixel Quest metrics
+        id: kixel
+        if: ${{ !cancelled() && steps.reports.outcome == 'success' }}
+        run: nix shell --inputs-from . nixpkgs#just --command just gh benchmark-report nightly-metrics benchmark-inputs kixel-metrics/metrics.json
+      # Kixel Quest reads it once the run attempt finishes; a rerun overwrites it.
+      # No file when every source failed: their series are missing, not zero.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !cancelled() && steps.kixel.outcome == 'success' }}
+        with:
+          name: kixel-metrics
+          path: kixel-metrics/metrics.json
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 30
+
+  tests:
+    name: Tests (${{ matrix.recipe }})
+    runs-on: ${{ matrix.runner || 'ubuntu-24.04-arm' }}
+    # Hosted `main` jobs write the Rust cache; see .github/actions/rust-cache.
+    environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
+    timeout-minutes: ${{ matrix.recipe == 'test steady' && 115 || 90 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # `rs uring` runs the io_uring tests under CI_STRICT, which fails them below
+        # the 6.12 kernel floor.
         # `test drain` stands up two relays and drains one under a live JS
         # viewer: diff-independent, since a break can arrive through the relay,
         # js/net, or the wire between them.
-        # `gh test` exercises the release tooling, which no pull request runs.
-        recipe: ["rs doctest --workspace", "rs loom", "test drill-sensitivity", "rs uring", "test drain", "gh test"]
+        # `rs quic-sim` sweeps kuic's simulated workloads from a fresh seed; PRs run a fixed 64.
+        # It also runs the bandwidth probe's acceptance suite, of which PRs run the short cases.
+        # `rs rung-disable` proves FFI simulcast disable and recovery on a shaped BBR3 uplink.
+        # `test resume-model` sweeps resume against its model from a fresh seed; PRs run a fixed 64.
+        # `test route-sweep` checks random lite-07 meshes against the route rules from a fresh seed; PRs run a fixed 8.
+        # It also runs the multicast router's ignored sweeps.
+        # `test route-bench` prints the route benchmarks' tables (multicast router, warmth) in a job of its own.
+        # `test route-race` races a lite-07 relay's session tasks in seeded orders from a fresh seed; PRs run a fixed 16.
+        # `test drill impaired` runs the relay drills over a freshly seeded shaper; PRs run loopback.
+        # `rs cli-export` runs moq-cli's export process tests, which take tens of seconds of real time.
+        # `rs hls-conformance` probes every segment moq-hls serves with ffprobe, against its playlists and manifest.
+        # `rs audio-devices` plays moq-audio's device tests into a private null sink.
+        # `rs multicast` runs the mDNS tests, which loop multicast back on the runner.
+        # `rs render-sw` renders through wgpu on Mesa's software Vulkan driver.
+        # `test qmux` runs js/qmux against the in-tree Rust qmux, per draft.
+        # `rs v4l2` streams moq-video V4L2 capture from the kernel's vivid
+        # virtual camera, a module load no pull request job should make.
+        # `js worklet-matrix` loads `?worklet` output through the bundlers pinned in test/worklet.
+        # `rs sweep` runs kio's suite under its adversarial sim schedules with the lost-wakeup probe.
+        # `test steady` runs one passthrough broadcast at 60 groups/s for 15 minutes over lite-07,
+        # then over lite-06, and fails on a heap slope after warm-up, too long for a pull request
+        # (see test/steady).
+        recipe: ["gh test-integration", "rs sweep", "rs doctest --workspace", "test drill-sensitivity", "rs uring", "test drain", "test json-properties", "test resume-model", "test route-sweep", "test route-bench", "test route-race", "rs quic-sim", "rs rung-disable", "test drill impaired", "rs cli-export", "rs hls-conformance", "rs quic-stress", "rs audio-devices", "rs multicast", "rs render-sw", "test qmux", "rs v4l2", "js worklet-matrix", "test steady"]
+        include:
+          # Miri interprets kio's and moq-net's in-memory unsafe and kuic-sock's and moq-uring's
+          # control-message walks; too slow for the merge gate.
+          - recipe: rs miri
+            nightly: true
+            components: miri, rust-src
+          # kio's thread-spawning tests across many random Miri schedules, beside the
+          # single-schedule lane above. Random, not exhaustive.
+          - recipe: rs miri-seeds
+            nightly: true
+            components: miri, rust-src
+          # kio's library suite under ThreadSanitizer, at near-native speed. On x86: the
+          # test binary segfaults at startup on the ARM runner (11-28, 11-29), before any
+          # test runs, which points at TSan's shadow layout against its address space.
+          - recipe: rs tsan
+            runner: ubuntu-24.04
+            nightly: true
+            components: rust-src
     steps:
-      - name: Free disk space
-        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # main
-        with:
-          tool-cache: false
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: DeterminateSystems/nix-installer-action@1d87d45818068401a10cf16bdc5f00b24994a83f # main
-        with:
-          determinate: false
-          # Trust the flake's cachix substituter, as check.yml does, so the dev
-          # shell is substituted rather than built from source.
-          extra-conf: |
-            extra-substituters = https://kixelated.cachix.org
-            extra-trusted-public-keys = kixelated.cachix.org-1:CmFcV0lyM6KuVM2m9mih0q4SrAa0XyCsiM7GHrz3KKk=
+          fetch-depth: 0
+          filter: blob:none
+      - uses: ./.github/actions/nix
       - name: Rust cache
         uses: ./.github/actions/rust-cache
+        with:
+          access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
+      - name: Install nightly Rust
+        if: matrix.nightly
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: nightly
+          components: ${{ matrix.components }}
+      - name: Add a second IPv6 loopback address
+        if: matrix.recipe == 'rs uring'
+        # moq-uring's local address test reaches a wildcard socket on it.
+        run: sudo ip -6 addr add fd6d:6f71::2/128 dev lo nodad
+      - name: Load the vivid virtual camera
+        if: matrix.recipe == 'rs v4l2'
+        # Azure kernels from 7.0 ship vivid in the base modules package and have
+        # no linux-modules-extra; older ones split it out there.
+        run: |
+          if ! modinfo vivid > /dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+          fi
+          sudo modprobe vivid
+          sudo udevadm settle
+          # The runner user is not in the video group.
+          sudo chmod a+rw /dev/video*
+      # Inside the job's timeout, so a recipe that overruns fails the job, where the
+      # failure-based triage sees it, instead of cancelling it. `test steady` builds, then
+      # samples for about 31 minutes, so it and its job get longer.
       - name: Test
+        id: test
+        timeout-minutes: ${{ matrix.recipe == 'test steady' && 80 || 55 }}
         run: nix develop --command just ${{ matrix.recipe }}
         env:
           NEXTEST_PROFILE: ci
-          MOQ_STRICT: 1
-
-  # Plays the matrix in headless Chromium through moq-shaper and grades what the
-  # listener heard against test/audio-quality/budgets.json. ARM64 like wasm.yml,
-  # the only architecture cache.yml warms a Rust store for.
-  audio-quality:
-    name: Audio quality
-    runs-on: ubuntu-24.04-arm
-    # Twenty-four rows at a minute each, plus the relay, CLI, and shaper built from source.
-    timeout-minutes: 60
-    steps:
-      - name: Free disk space
-        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # main
+          CI_STRICT: 1
+      - name: Upload the steady run
+        # Its samples, heap dumps, and binaries name the stacks that grew (`jeprof --base`).
+        if: ${{ always() && steps.test.outcome != 'success' && matrix.recipe == 'test steady' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          tool-cache: false
+          name: steady
+          path: .tmp/harness/steady-*
+          include-hidden-files: true
+          retention-days: 14
+
+  tla:
+    name: TLA+ (${{ matrix.name }})
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        # The largest model gets a runner of its own, as do the warm model
+        # (its configs take about an hour together), the credit models
+        # (about 35 minutes), and the four large subscribe configs over two legs
+        # (about 100 minutes each here, past one leg's limit together;
+        # SubscribeDedupThree's estimate is scaled from a local run); the
+        # `rest` leg takes every other config, so a new one is checked without
+        # editing this list. A new leg goes last, since each leg's cache key
+        # holds its index.
+        # sh/gh/nightly.test.py fails on a path that no longer exists.
+        include:
+          - name: resume
+            paths: rs/moq-net/verify/resume
+          - name: warm
+            paths: rs/moq-net/verify/warm
+          - name: rest
+            paths: ":!rs/moq-net/verify/resume :!rs/moq-net/verify/warm :!rs/moq-net/verify/credit :!rs/moq-net/verify/subscribe/SubscribeAccounting.cfg :!rs/moq-net/verify/subscribe/SubscribeAccountingPlainReset.cfg :!rs/moq-net/verify/subscribe/SubscribeDedup.cfg :!rs/moq-net/verify/subscribe/SubscribeDedupThree.cfg"
+          - name: credit
+            paths: rs/moq-net/verify/credit
+          - name: subscribe
+            paths: rs/moq-net/verify/subscribe/SubscribeAccounting.cfg rs/moq-net/verify/subscribe/SubscribeAccountingPlainReset.cfg rs/moq-net/verify/subscribe/SubscribeDedup.cfg
+          - name: subscribe dedup three
+            paths: rs/moq-net/verify/subscribe/SubscribeDedupThree.cfg
+    steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: DeterminateSystems/nix-installer-action@1d87d45818068401a10cf16bdc5f00b24994a83f # main
+      - uses: ./.github/actions/nix
+      # Passing results, one marker per config (see sh/tla.sh). The key changes
+      # with anything a result reads, so a hit means nothing needs saving; a miss
+      # starts from the last markers and saves them only if the leg passes.
+      - name: Restore passing results
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          determinate: false
-          extra-conf: |
-            extra-substituters = https://kixelated.cachix.org
-            extra-trusted-public-keys = kixelated.cachix.org-1:CmFcV0lyM6KuVM2m9mih0q4SrAa0XyCsiM7GHrz3KKk=
+          path: .tmp/tla-cache
+          key: tla-v1-${{ strategy.job-index }}-${{ hashFiles('rs/**/verify/**', 'js/**/verify/**', 'sh/tla.sh', 'sh/tlc.py', 'flake.lock') }}
+          restore-keys: tla-v1-${{ strategy.job-index }}-
+      # No dev shell: the recipes fetch TLC themselves.
+      - name: Model-check
+        run: nix shell --inputs-from . nixpkgs#just --command just test tla ${{ matrix.paths }}
+        env:
+          TLA_CACHE: .tmp/tla-cache
+
+  route-proof:
+    name: Route proof (Agda)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/nix
+      # No dev shell: the proof brings its own Agda pin (nix/route-proof.nix).
+      - name: Type-check
+        run: nix shell --inputs-from . nixpkgs#just --command just test route-proof
+
+  kio-verify:
+    name: Verus proofs
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/nix
+      # Not the dev shell: Verus brings its own toolchain pin (nix/verus.nix).
+      - name: Prove
+        run: nix develop .#verus --command just rs verify
+
+  # Media QA with a Firefox player against a Chromium fixture. The Chromium
+  # player already runs in interop.yml, nightly. WebKit has
+  # engine defects this cannot pass; see test/interop/README.md.
+  media-firefox:
+    name: Media (firefox player)
+    runs-on: ubuntu-24.04-arm
+    # Hosted `main` jobs write the Rust cache; see .github/actions/rust-cache.
+    environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+      - uses: ./.github/actions/nix
       - name: Rust cache
         uses: ./.github/actions/rust-cache
-      # Playwright's Chromium isn't in the nix devShell; `--with-deps` installs
-      # its apt runtime libs, and run.sh's own install then no-ops.
-      - name: Playwright Chromium
-        run: nix develop --command bash -c "bun install --frozen-lockfile && bunx playwright install --with-deps chromium"
+        with:
+          access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
+      - name: Install publisher and player engines
+        # Firefox loads libpulse at runtime; Playwright's engine dependencies omit it.
+        run: |
+          nix develop --command env PLAYWRIGHT_BROWSERS_PATH="${{ runner.temp }}/playwright" bash -c "just js install frozen && bunx playwright install --with-deps chromium firefox"
+          sudo apt-get install -y libpulse0
+      - name: Media and negative controls
+        run: nix develop --command env PLAYWRIGHT_BROWSERS_PATH="${{ runner.temp }}/playwright" just test media --media-engines firefox
+        env:
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+          # Playwright checks a browser's libraries with the `ldd` on PATH, which in the
+          # dev shell is Nix glibc's and can't see the ones `--with-deps` installed, so
+          # it refuses a Firefox that launches fine.
+          PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS: 1
+      - name: Preserve measurements and traces
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: media-firefox
+          path: ${{ runner.temp }}/moq-test-runs
+          if-no-files-found: error
+
+  # The only macOS and Windows coverage main gets; pushes to release run it too.
+  platform:
+    uses: ./.github/workflows/platform.yml
+    secrets: inherit
+    with:
+      benchmarks: true
+
+  # Plays the matrix in headless Chromium and the native player through moq-shaper
+  # and grades what the listener heard against test/audio-quality/budgets.json.
+  audio-quality:
+    name: Audio quality
+    runs-on: ubuntu-24.04-arm
+    # Hosted `main` jobs write the Rust cache; see .github/actions/rust-cache.
+    environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
+    # Twenty-eight rows at a minute each, plus the relay, CLI, and shaper built from source.
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+      - uses: ./.github/actions/nix
+      - name: Rust cache
+        id: setup
+        uses: ./.github/actions/rust-cache
+        with:
+          access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
+      # Independent checks keep running after a failure; the job still finishes red.
+      - name: WebSocket fallback startup benchmark
+        run: nix develop --command just js qmux-bench
+
+      - name: Browser publisher fairness benchmark
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: nix develop --command just js serve-bench
         shell: bash -leo pipefail {0}
-      - name: Audio quality
-        run: nix develop --command just test audio-quality --enforce
+      - name: Raw audio encoding benchmark
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: nix develop --command just js raw-audio-bench
+        shell: bash -leo pipefail {0}
+      - name: Audio ring benchmark
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: nix develop --command just js ring-bench
+        shell: bash -leo pipefail {0}
+      - name: Native headless playback
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: nix develop --command just test native-play
         shell: bash -leo pipefail {0}
         env:
-          # Somewhere upload-artifact can reach; the harness default is under $TMPDIR.
-          MOQ_TEST_RUNS: ${{ runner.temp }}/moq-test-runs
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+      - name: Audio quality
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: nix develop --command just test audio-quality --runtimes chromium --enforce --capture
+        shell: bash -leo pipefail {0}
+        env:
+          # Somewhere upload-artifact can reach; the harness default is the checkout's .tmp/.
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+          # A passing run is kept too: budgets.json is measured from these nights.
+          HARNESS_KEEP: 1
+      - name: Push-to-talk
+        if: ${{ !cancelled() }}
+        run: nix develop --command just test push-to-talk
+        shell: bash -leo pipefail {0}
+        env:
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+          HARNESS_KEEP: 1
+      # The native player's rows, graded but not enforced: an intermittent device
+      # stall voids about one AAC row in seven, which would fail most nights until
+      # it is fixed. Kept beside the browser run so its ceilings can be re-measured.
+      - name: Native audio quality
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: nix develop --command just test audio-quality --runtimes native
+        shell: bash -leo pipefail {0}
+        env:
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+          HARNESS_KEEP: 1
       # The run directory is the diagnosis: each process's log, the shaper's
-      # counters, the raw samples, and every row's summary. The harness keeps it
-      # on a failure without being asked.
-      - name: Keep the failing run
-        if: ${{ failure() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      # counters, the raw samples, and every row's summary.
+      - name: Keep the run
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: audio-quality-run
           path: ${{ runner.temp }}/moq-test-runs/
           retention-days: 7
           if-no-files-found: ignore
 
-  # Every tag-driven release workflow, run against main with publishing skipped:
-  # the workflows gate their publish jobs on `github.ref_type == 'tag'` (Kotlin's
-  # on Release FFI's own push event), and no secrets are passed, so a dry-run
-  # cannot publish even by accident.
+  # Every release workflow, run against main with publishing skipped: the
+  # workflows gate their publish jobs on `github.ref_type == 'tag'`, a push, or
+  # (Kotlin) a dry-run input, and no secrets are passed, so a dry-run cannot
+  # publish even by accident.
   #
   # A caller has to grant every permission a nested job declares, skipped or
   # not, so these carry the release-time grants. Nothing that runs here uses
   # them.
+  release-dart:
+    name: Release Dart
+    uses: ./.github/workflows/release-dart.yml
+    permissions:
+      contents: read
+      id-token: write
+
+  release-js:
+    name: Release JS
+    uses: ./.github/workflows/release-js.yml
+    permissions:
+      contents: read
+      id-token: write
+
   release-py-ffi:
     name: Release Py FFI
     uses: ./.github/workflows/release-py-ffi.yml
@@ -281,25 +766,46 @@ jobs:
       contents: read
       id-token: write
 
+  release-swift-lib:
+    name: Release Swift Lib
+    uses: ./.github/workflows/release-swift-lib.yml
+    # Its publisher check reads upstream run jobs; a called workflow can't
+    # exceed the permissions granted here.
+    permissions:
+      contents: read
+      actions: read
+
   release-shared-ffi:
     name: Release FFI
     uses: ./.github/workflows/release-shared-ffi.yml
-    # Its Kotlin jobs declare actions: read; a caller grants every permission a
-    # nested job declares, used or not.
-    permissions:
-      contents: write
-      actions: read
-
-  release-dart-ffi:
-    name: Release Dart FFI
-    uses: ./.github/workflows/release-dart-ffi.yml
+    # The coordinator's Dart job declares id-token for pub.dev, and its Kotlin jobs
+    # actions: read; a caller grants every permission a nested job declares, used or not.
     permissions:
       contents: write
       id-token: write
+      actions: read
 
   release-libmoq:
     name: libmoq
     uses: ./.github/workflows/libmoq.yml
+    permissions:
+      contents: write
+
+  release-cpp:
+    name: Release Cpp
+    needs: [release-shared-ffi]
+    uses: ./.github/workflows/release-cpp.yml
+    with:
+      reuse-native: true
+    permissions:
+      contents: write
+
+  release-c:
+    name: Release C
+    needs: [release-shared-ffi]
+    uses: ./.github/workflows/release-c.yml
+    with:
+      reuse-native: true
     permissions:
       contents: write
 
@@ -327,6 +833,7 @@ jobs:
     permissions:
       contents: write
       actions: write
+      packages: read
 
   # The three Docker images share one Dockerfile, so one package covers it.
   release-docker:
@@ -337,6 +844,93 @@ jobs:
     permissions:
       contents: read
 
+  sizes:
+    name: Shipping sizes
+    # Measures what these release jobs upload rather than rebuilding it.
+    needs: [release-py-ffi, release-shared-ffi, release-libmoq, release-c, release-moq-relay, release-moq-cli]
+    runs-on: ubuntu-24.04-arm
+    # Hosted `main` jobs write the Rust cache; see .github/actions/rust-cache.
+    environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+      - uses: ./.github/actions/nix
+      - uses: ./.github/actions/rust-cache
+        with:
+          access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
+      - name: Collect and compare sizes
+        id: sizes
+        run: nix develop --command just gh size-nightly size-report "$GITHUB_RUN_ID"
+        env:
+          GH_TOKEN: ${{ github.token }}
+      # Only after the comparison ran, so a setup failure stays the job's only error.
+      - name: Preserve sizes and attribution
+        if: ${{ !cancelled() && steps.sizes.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: nightly-size-history
+          path: |
+            size-report/history.json
+            size-report/sizes.json
+            size-report/summary.md
+            size-report/ffi-bloat.txt
+            size-report/js/bytes.json
+            size-report/js/*.metafile.json
+          retention-days: 45
+          if-no-files-found: error
+      # The benchmark table records tonight's sizes even when the comparison fails on growth.
+      - name: Convert sizes for the benchmark table
+        id: size-table
+        if: ${{ !cancelled() && hashFiles('size-report/sizes.json') != '' }}
+        run: nix develop --command just gh benchmark-report size size-report target/bench/size/report.json
+      - name: Record benchmark outcome
+        if: ${{ !cancelled() }}
+        run: nix develop --command just gh benchmark-report status "${{ steps.size-table.outcome }}" target/bench/size
+      - name: Preserve benchmark report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: bench-size
+          path: target/bench/size
+          retention-days: 45
+
+  # The merge queue's gate over every package, catching what a diff-scoped
+  # queue run let into main. It reads the Rust cache without writing it, the
+  # setup in which this build fits a hosted runner's disk; a cold read-write
+  # build ran out of space. On arm it skips what only x86_64 Linux has, the
+  # runner VM checks and swift-format, which the x86_64 queue still runs per
+  # diff.
+  gate:
+    name: Gate
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Full history for the dispatcher's base comparison.
+          fetch-depth: 0
+      - uses: ./.github/actions/nix
+      - name: Rust cache
+        uses: ./.github/actions/rust-cache
+        with:
+          access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
+          write: false
+      - name: Check every package
+        # exec, so a cancel reaches the dispatcher (see queue-build.yml).
+        run: exec nix develop --command just gate
+
   fuzz:
     name: Fuzz (${{ matrix.target }})
     runs-on: ubuntu-24.04-arm
@@ -344,36 +938,64 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [lite, announce, ietf, varint, path, pattern]
+        target: [lite, announce, ietf, varint, path, ingest, request, session_lite, session_ietf, packet, params, streamid, streams, frame, connection, fmp4, mkv, ts, flv, cmaf, annexb, catalog, mp4_repair, sock_cmsg, uring_cmsg, qmux, token, jwk, archive, loc]
+        # A whole session runs at 50 to 90 inputs a second, and its coverage still climbs
+        # after five minutes, so it gets fifteen.
+        include:
+          - target: session_lite
+            seconds: 900
+          - target: session_ietf
+            seconds: 900
+          - target: qmux
+            seconds: 900
     steps:
-      - name: Free disk space
-        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # main
-        with:
-          tool-cache: false
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: DeterminateSystems/nix-installer-action@1d87d45818068401a10cf16bdc5f00b24994a83f # main
-        with:
-          determinate: false
-          # Trust the flake's cachix substituter, as check.yml does, so the dev
-          # shell is substituted rather than built from source.
-          extra-conf: |
-            extra-substituters = https://kixelated.cachix.org
-            extra-trusted-public-keys = kixelated.cachix.org-1:CmFcV0lyM6KuVM2m9mih0q4SrAa0XyCsiM7GHrz3KKk=
+      - uses: ./.github/actions/nix
       - name: Install nightly Rust
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           toolchain: nightly
       - name: Install cargo-fuzz
         run: cargo install --locked cargo-fuzz
+      # Cache the target's corpus under the crate that owns it today. A glob over rs/* would
+      # restore a renamed crate's old directory, which Cargo's rs/* workspace then fails to load.
+      # A rename starts its targets' corpora over. Matches sh/rs/fuzz.sh's lookup.
+      - name: Locate corpus
+        id: corpus
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          shopt -s nullglob
+          shims=(rs/*/fuzz/fuzz_targets/"$TARGET".rs)
+          if [[ ${#shims[@]} -ne 1 ]]; then
+            echo "::error::expected one fuzz target named $TARGET, found ${#shims[@]}"
+            exit 1
+          fi
+          echo "path=${shims[0]%/fuzz_targets/*}/corpus/$TARGET" >> "$GITHUB_OUTPUT"
+      - name: Restore corpus
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.corpus.outputs.path }}
+          key: fuzz-corpus-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            fuzz-corpus-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-
       - name: Fuzz
-        run: nix develop --command just rs fuzz ${{ matrix.target }} -- -max_total_time=300
+        # A low per-input timeout, so unbounded work an input causes is a finding.
+        run: nix develop --command just rs fuzz ${{ matrix.target }} -- -max_total_time=${{ matrix.seconds || 300 }} -timeout=10
+      - name: Minimize corpus
+        run: nix develop --command just rs fuzz --minimize ${{ matrix.target }}
+      - name: Save corpus
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.corpus.outputs.path }}
+          key: fuzz-corpus-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Preserve failure inputs
         if: ${{ failure() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: fuzz-${{ matrix.target }}
-          path: rs/moq-net/fuzz/artifacts/
+          path: rs/*/fuzz/artifacts/
           if-no-files-found: ignore

@@ -10,8 +10,11 @@
  *
  * @module
  */
+import { Duration } from "@moq/clock";
+import { Effect } from "@moq/signals";
 import type MoqWatch from "@moq/watch/element";
-import { type Environment, SAMPLE_INTERVAL_MS, type Sample, SILENCE_RMS, type Stall } from "./schema.ts";
+import { Capture } from "./capture.ts";
+import { type Arrival, type Environment, SAMPLE_INTERVAL_MS, type Sample, SILENCE_RMS, type Stall } from "./schema.ts";
 import { type Tap, tap } from "./tap.ts";
 
 /** Chromium's render capacity surface, which is not in lib.dom. */
@@ -25,6 +28,10 @@ type RenderCapacity = {
 export type Probe = {
 	/** Samples taken since the last drain. */
 	drain(): Sample[];
+	/** Arrivals on the same session, before the container orders them, when capture is enabled. */
+	arrivals(): Arrival[];
+	/** The failure that stopped arrival capture, if any. */
+	error(): string | undefined;
 	/** End the measurement: take one last sample, with any gap still open closed into it. */
 	finish(): Promise<void>;
 	/** What the page is, once the catalog says the session is up. */
@@ -36,25 +43,54 @@ export type Probe = {
 };
 
 /** Start sampling `watch`, from before it has produced anything, so startup is on the record too. */
-export function probe(watch: MoqWatch): Probe {
+export function probe(watch: MoqWatch, capture = false): Probe {
 	const samples: Sample[] = [];
 	const notes: string[] = [];
 	const note = (line: string) => {
 		if (notes.length < 200) notes.push(line.slice(0, 200));
 	};
 
-	const { audio, sync, broadcast } = watch.player;
+	const { audio, sync, broadcast } = watch;
+	const recording = capture
+		? new Capture({
+				broadcast: audio.source.in.broadcast,
+				track: audio.source.out.track,
+				config: audio.source.out.config,
+				delay: sync.out.delay,
+				maxDelay: sync.out.maxDelay,
+			})
+		: undefined;
+
+	const signals = new Effect();
+	// Peeking does not request PROBE reports on an audio-only page.
+	signals.watch(watch.connection.probe, () => {});
 
 	// Stall changes are taken as they happen: a re-stall shorter than the sample grid is exactly the
 	// one a 250 ms read would miss, and it is what tells a stall from an underrun.
 	let stalls: Stall[] = [];
-	audio.out.stalled.subscribe((stalled) => {
-		const context = audio.out.context.peek();
-		if (context) stalls.push({ at: context.currentTime * 1000, stalled });
-	});
+	signals.cleanup(
+		audio.out.stalled.subscribe((stalled) => {
+			const context = audio.out.context.peek();
+			if (context) stalls.push({ at: context.currentTime * 1000, stalled });
+		}),
+	);
 
 	// The tap follows the output node, which the player rebuilds with its graph. A tap left on the old
 	// node would report a perfect run as one long silence.
+	// The playhead the player last reported, and when. It reports once per render callback, so a sample
+	// projects it at real time to the instant it is read, as the native player's is.
+	// A stall ending re-anchors it too: the playhead held through the stall, so it resumes from now.
+	let reported: { timestamp: number; at: number } | undefined;
+	signals.run((effect) => {
+		const timestamp = effect.get(audio.out.timestamp);
+		effect.get(audio.out.stalled);
+		reported = timestamp === undefined ? undefined : { timestamp: timestamp.asMillis(), at: performance.now() };
+	});
+	const playhead = (at: number): number | undefined => {
+		if (!reported) return undefined;
+		return audio.out.stalled.peek() ? reported.timestamp : reported.timestamp + (at - reported.at);
+	};
+
 	let tapped: AudioNode | undefined;
 	let current: Tap | undefined;
 	let renderLoad: number | undefined;
@@ -98,13 +134,22 @@ export function probe(watch: MoqWatch): Probe {
 		const gaps = current?.take() ?? [];
 		const taken = stalls;
 		stalls = [];
+		const at = performance.now();
 		return {
 			// Read back to back, so the pair calibrates the render clock against the viewer's.
-			at: performance.now(),
+			at,
 			render: context ? context.currentTime * 1000 : undefined,
-			timestamp: audio.out.timestamp.peek(),
+			timestamp: playhead(at),
 			stalled: audio.out.stalled.peek(),
-			delay: sync.out.delay.peek(),
+			clock: sync.now()?.asMillis(),
+			delay: sync.out.delay.peek().asMillis(),
+			playerUnderruns: audio.out.stats.peek()?.underruns,
+			playerSkips: audio.out.stats.peek()?.skips,
+			trimmed: audio.out.stats.peek()?.trimmed.asMillis(),
+			accelerated: audio.out.stats.peek()?.accelerated.asMillis(),
+			rtt: watch.connection.probe.peek()?.rtt?.asMillis(),
+			jitter: audio.source.out.config.peek()?.jitter,
+			renditionDelay: audio.source.out.config.peek()?.delay,
 			outputLatency: context ? context.outputLatency * 1000 : undefined,
 			baseLatency: context ? context.baseLatency * 1000 : undefined,
 			renderLoad,
@@ -122,16 +167,26 @@ export function probe(watch: MoqWatch): Probe {
 			note(`${level}: ${args.map(String).join(" ")}`);
 			original(...args);
 		};
+		signals.cleanup(() => {
+			console[level] = original;
+		});
 	}
 
-	setInterval(() => samples.push(sample()), SAMPLE_INTERVAL_MS);
+	signals.interval(() => samples.push(sample()), Duration.millis(SAMPLE_INTERVAL_MS));
 
 	return {
 		drain: () => samples.splice(0, samples.length),
+		arrivals: () => recording?.drain() ?? [],
+		error: () => recording?.error(),
 		async finish() {
-			attach();
-			await current?.finish();
-			samples.push(sample());
+			try {
+				attach();
+				await current?.finish();
+				samples.push(sample());
+				await recording?.close();
+			} finally {
+				signals.close();
+			}
 		},
 		environment() {
 			const catalog = broadcast.out.catalog.peek();
@@ -139,11 +194,12 @@ export function probe(watch: MoqWatch): Probe {
 			// One rendition is published per broadcast here, so the first is the one playing.
 			const config = Object.values(catalog.audio?.renditions ?? {})[0];
 			return {
-				crossOriginIsolated: globalThis.crossOriginIsolated === true,
 				transport: watch.connection.transport.peek(),
 				codec: config?.codec,
 				rate: config?.sampleRate,
 				jitter: config?.jitter,
+				config,
+				largest: recording?.largest(),
 				contextRate: audio.out.context.peek()?.sampleRate,
 			};
 		},

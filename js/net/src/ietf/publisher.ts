@@ -1,45 +1,86 @@
-import { type Dispose, type Getter, race, Signal } from "@moq/signals";
+import { Duration, type Instant, now, sleep } from "@moq/clock";
+import { type Dispose, type Getter, Once, race, Signal } from "@moq/signals";
+import type { Credential, Grant } from "../auth.ts";
+import { Gate } from "../auth_gate.ts";
+import type { AuthSession } from "../auth_session.ts";
+import { enforceGrant } from "../auth_session.ts";
 import type * as broadcast from "../broadcast.ts";
-import { controlTimeout, error, reason, StreamCode, StreamError } from "../error.ts";
+import { Withdrawal } from "../connection/withdrawal.ts";
+import type * as datagram from "../datagram.ts";
+import * as DatagramStream from "../datagram_stream.ts";
+import {
+	controlTimeout,
+	error,
+	NotFound,
+	ProtocolViolation,
+	reason,
+	SessionCode,
+	SessionError,
+	StreamCode,
+	StreamError,
+	unauthorized,
+} from "../error.ts";
 import type * as group from "../group.ts";
-import type { Hop, Route } from "../hop.ts";
-import { hiddenBelow, hooks, presented } from "../internal.ts";
+import type { Hop, WireRoute } from "../hop.ts";
+import { datagramTrackInfo, firstEligible, hiddenBelow, hooks, presented, type ReadGroupFrame } from "../internal.ts";
 import type { Consumer as OriginConsumer } from "../origin.ts";
 import * as Path from "../path.ts";
+import { sendPayload } from "../payload.ts";
+import { Priority, sendOrder } from "../priority.ts";
+import { routeFailed } from "../resume.ts";
 import { type Stream, Writer } from "../stream.ts";
-import { Milli, Timescale } from "../time.ts";
-import type { Subscriber as TrackSubscriber } from "../track.ts";
+import { floorAt, type Timescale } from "../time.ts";
+import {
+	type Groups,
+	type Info,
+	type Range,
+	type Subscription,
+	type Position as TrackPosition,
+	Producer as TrackProducer,
+	type Subscriber as TrackSubscriber,
+} from "../track.ts";
+import { untilAborted } from "../util/abort.ts";
+import { toNumber } from "../util/bigint.ts";
+import { nextChange } from "../util/change.ts";
+import { Deadline, REQUEST_TIMEOUT_MS } from "../util/deadline.ts";
+import { GivenUp } from "../util/given_up.ts";
+import { max, saturatingSub } from "../util/key.ts";
 import { TimeoutError, withTimeout } from "../util/timeout.ts";
-import * as Varint from "../varint.ts";
-import { type Advertised, type Advertisements, wireOf } from "../wire.ts";
-import type { Session } from "./adapter.ts";
+import { latestAt, type Policy, rangesPolicy, withPolicy } from "../window.ts";
+import { type Advertised, type Advertisements, sameIdentity, wireOf } from "../wire.ts";
 import * as Cluster from "./cluster.ts";
-import { type RequestKind, requestReason, toRequestCode } from "./error.ts";
-import { type Fetch, FetchError, FetchHeader } from "./fetch.ts";
+import { encodeDatagram } from "./datagram.ts";
+import { type RequestCondition, requestReason, SubscribeRefused } from "./error.ts";
+import { FetchHeader } from "./fetch.ts";
 import * as Filter from "./filter.ts";
 import * as Message from "./message.ts";
-import { FetchFrame, Frame, Group as GroupMessage } from "./object.ts";
+import * as Namespace from "./namespace.ts";
+import { FetchFrame, Frame, Group as GroupMessage, timestampObjectId } from "./object.ts";
 import { Parameters } from "./parameters.ts";
 import { fromWire, toWire } from "./priority.ts";
 import * as Properties from "./properties.ts";
 import { PublishDone, PublishDoneStatus } from "./publish.ts";
-import {
-	PublishNamespace,
-	PublishNamespaceDone,
-	PublishNamespaceOk,
-	PublishNamespaceUpdate,
-} from "./publish_namespace.ts";
+import { type AdvertParams, PublishNamespace, PublishNamespaceUpdate } from "./publish_namespace.ts";
 import { RequestError, RequestOk } from "./request.ts";
-import { cancelled, finCancels } from "./request_stream.ts";
-import { type Subscribe, SubscribeError, SubscribeOk } from "./subscribe.ts";
+import {
+	type Framed,
+	malformed,
+	namespaceUpdate,
+	type Refusal,
+	RequestStream,
+	refuseReserved,
+	refuseUpdate,
+} from "./request_stream.ts";
+import type { Session } from "./session.ts";
+import { GroupOrder, type Subscribe, SubscribeOk } from "./subscribe.ts";
 import {
 	type SubscribeNamespace,
 	SubscribeNamespaceEntry,
 	SubscribeNamespaceEntryDone,
-	SubscribeNamespaceOk,
 } from "./subscribe_namespace.ts";
-import type { TrackStatusRequest } from "./track.ts";
-import { type IetfVersion, Version } from "./version.ts";
+import { MalformedAuthToken } from "./token.ts";
+import { TrackStatusOk, type TrackStatusRequest } from "./track.ts";
+import { type IetfVersion, isDraft23 } from "./version.ts";
 
 /** First wait before re-offering a namespace the peer refused or we couldn't open for. */
 const RETRY_BASE = 100;
@@ -47,23 +88,33 @@ const RETRY_BASE = 100;
 /** Ceiling on that wait. The loop retries for the life of the session, so it must not spin. */
 const RETRY_MAX = 5000;
 
+/**
+ * First wait before offering again a namespace the peer refused with a retry interval of 0.
+ * The peer asked not to be asked, so this is far slower than {@link RETRY_BASE}, yet short
+ * enough that a name another session was letting go of is taken up within the handover.
+ */
+const REOFFER_BASE = 5000;
+
+/** Ceiling on that wait: a peer that never wants the namespace hears of it once a minute. */
+const REOFFER_MAX = 60_000;
+
 /** Cluster parameters for one snapshot: the advertised hops, then our own id last. */
-function clusterFor(base: Cluster.Advert | undefined, route: Route): Cluster.Advert | undefined {
+function clusterFor(base: Cluster.Advert | undefined, route: WireRoute): Cluster.Advert | undefined {
 	if (!base) return undefined;
 	const self = base.hops.at(-1);
 	if (self === undefined) return undefined;
 	const hops = route.hops.at(-1) === self ? [...route.hops] : [...route.hops, self];
-	return { hops, cost: route.cost.warm };
+	return { hops, cost: route.cost };
 }
 
 /**
  * What it takes to move the peer from `held` to `next`.
  *
- * - `"same"`: the peer would decode the same advertisement. The cold cost, and the whole
- *   route without Cluster, never reach the wire, so a change there sends nothing.
+ * - `"same"`: the peer would decode the same advertisement. The route without Cluster
+ *   never reaches the wire, so a change there sends nothing.
  * - `"restart"`: nothing is held, nothing is wanted, or a different broadcast, which is
  *   withdrawn and advertised again.
- * - Otherwise the same broadcast at a new hop chain or warm cost: the cluster parameters
+ * - Otherwise the same broadcast at a new hop chain or static cost: the cluster parameters
  *   the peer holds and the ones it should, for the target to update.
  */
 function change(
@@ -71,7 +122,9 @@ function change(
 	held: Advertised | undefined,
 	next: Advertised | undefined,
 ): "same" | "restart" | Reprice {
-	if (held === undefined || next === undefined || held.identity !== next.identity) return "restart";
+	// Another publisher identity: moq-transport has no restart, so the peer sees the namespace
+	// end and start again, and resubscribes.
+	if (held === undefined || next === undefined || !sameIdentity(held, next)) return "restart";
 	const from = clusterFor(base, held.route);
 	const to = clusterFor(base, next.route);
 	if (from === undefined || to === undefined) return from === to ? "same" : "restart";
@@ -79,10 +132,15 @@ function change(
 	return { from, to };
 }
 
-/** A held advertisement's cluster parameters, and the ones the peer should hold instead. */
+/**
+ * What changed for a namespace the peer holds: its cluster parameters (from what it holds
+ * to what it should), its token, or both.
+ */
 interface Reprice {
-	from: Cluster.Advert;
-	to: Cluster.Advert;
+	from?: Cluster.Advert;
+	to?: Cluster.Advert;
+	/** The token the request should carry instead, when it changed. */
+	token?: Credential;
 }
 
 /** Whether two hop paths list the same hops in the same order. */
@@ -91,46 +149,77 @@ function sameHops(a: Hop[], b: Hop[]): boolean {
 }
 
 /**
- * How long one advertisement may take to be answered. Matches the Rust publisher, and the
- * peer accepting the stream is only half the exchange: one it never answers on holds the
+ * How long one advertisement may take to be answered. Accepting the stream is only half
+ * the exchange: one it never answers on holds the
  * loop just as effectively as one it never grants.
  */
-const ADVERTISE_TIMEOUT_MS = 5000;
+const ADVERTISE_TIMEOUT_MS = REQUEST_TIMEOUT_MS;
+const ADVERTISE_TIMEOUT = Duration.millis(ADVERTISE_TIMEOUT_MS);
 
 /** Sleep `delay`, jittered, so a relay's namespaces don't all retry on the same tick. */
 function retryAfter(delay: number): Promise<void> {
-	return new Promise((resolve) => setTimeout(resolve, delay * (0.5 + Math.random() / 2)));
+	return sleep(Duration.millis(delay * (0.5 + Math.random() / 2)));
 }
 
 /**
- * What a refusal said about re-offering the namespace.
+ * What prevents re-offering the namespace.
  *
  * A peer answers a request it declines with a retry interval, and ignoring it is how a
  * permanent refusal (unauthorized, uninterested) turns into a request every few seconds
- * for the life of the session. `"never"` is an interval of 0; a number is the epoch
- * milliseconds before which we must not come back.
+ * for the life of the session. `"never"` is an interval past the clock's range or a
+ * terminal local failure; an instant is when we may come back.
  */
-type Refused = "never" | number;
+type Refused = "never" | Instant;
 
 /**
  * How the peer answered an advertisement or an update: it holds the namespace, it does
- * not and said nothing about coming back (`"dropped"`), or it refused.
+ * not and said nothing about coming back (`"dropped"`), it refused with a retry interval
+ * of 0 (`"declined"`), or it refused otherwise.
+ *
+ * An interval of 0 asks not to be offered the namespace again. It is also all a relay can
+ * say when another session still holds the name, as the old one does for a moment when a
+ * publisher moves between sessions, and it sends nothing when the name frees up. Read as
+ * forever, the name is then published by nobody for the rest of the session, so it is
+ * honored as a long wait instead ({@link REOFFER_BASE}, doubling to {@link REOFFER_MAX}).
  */
-type Answer = "held" | "dropped" | Refused;
+type Answer = "held" | "dropped" | "declined" | Refused;
+
+/** One open PUBLISH_NAMESPACE request. */
+type NamespaceRequest = {
+	path: Path.Valid;
+	requestId: bigint;
+	stream: RequestStream;
+	auth?: Credential;
+	reply?: Promise<Framed | undefined>;
+	updating?: boolean;
+};
 
 /** The open PUBLISH_NAMESPACE request per advertised path. */
-type Requests = Map<Path.Valid, { path: Path.Valid; requestId: bigint; stream: Stream }>;
+type Requests = Map<Path.Valid, NamespaceRequest>;
 
 /** What one announce loop knows about the peer, keyed the way that loop names namespaces. */
 interface Namespaces {
-	/** What the peer holds, by identity plus route. */
+	/** What the peer holds, by ref plus route. */
 	active: Map<Path.Valid, Advertised>;
 
 	/** What the peer refused, and whether coming back is worth anything. */
 	refused: Map<Path.Valid, Refused>;
 
-	/** The identity each refusal was about, so a republish at the same path clears it. */
-	offered: Map<Path.Valid, object>;
+	/** The advertisement each refusal was about, so a republish or new epoch at the same path clears it. */
+	offered: Map<Path.Valid, Advertised>;
+
+	/**
+	 * How long, in milliseconds, to stay away the next time the peer refuses each namespace
+	 * with a retry interval of 0. Cleared with the refusal it belongs to.
+	 */
+	reoffer: Map<Path.Valid, number>;
+}
+
+/** The bytes a request carries for a token this session issued. */
+interface Carrier {
+	carried(token: Credential | undefined): Uint8Array | undefined;
+	/** Bumps whenever one of the session's tokens ends, so a request carrying it drops it. */
+	readonly ended: Getter<number>;
 }
 
 /** Where one announce loop sends its advertisements. */
@@ -143,57 +232,74 @@ interface Target {
 
 	/** Withdraw a namespace the peer holds. */
 	withdraw(key: Path.Valid): Promise<void>;
+
+	/** The token the peer holds a namespace under, or undefined when its advertisement carries none. */
+	held(key: Path.Valid): Credential | undefined;
+
+	/** The token an advertisement naming `auth` carries: only a request can carry one. */
+	carry(auth: Credential | undefined): Credential | undefined;
 }
 
 /** What {@link Publisher.runGroup} needs to serve one group. */
 interface RunGroup {
+	/** The source retaining the exact terminal independently of cached groups. */
+	track: TrackSubscriber;
 	/** The subscription's request ID, doubling as the track alias. */
 	requestId: bigint;
 
 	/** The group to serve. */
 	group: group.Consumer;
 
-	/** The track's advertised timescale, applied to every frame timestamp. */
-	timescale: Timescale;
-
 	/** The publisher's tie-break priority, already converted to the IETF wire convention. */
 	publisherPriority: number;
 
-	/**
-	 * Whether objects carry their presentation timestamp.
-	 *
-	 * False once the subscriber sends INCLUDE_PROPERTIES=0: that drops TIMESCALE from
-	 * SUBSCRIBE_OK, and a timestamp whose units were never declared is worse than none. Our
-	 * own reader discards it; another may read it as some default and time the media wrong.
-	 */
-	stamped: boolean;
+	/** The subscription's ranking, which orders its group streams by priority and GROUP_ORDER. */
+	ranking: Priority;
 
-	/** The objects of this group the subscription's filter selects. */
-	slice: GroupSlice;
+	/** The objects of this group the subscription's filter selects, marked once a narrowing retires them. */
+	live: LiveGroup;
+	/** The requested range, whose narrowing may give this stream up. */
+	bounds: Getter<ServeRange>;
 
 	/** Settles when the subscriber leaves, dropping a group still queued for a stream slot. */
 	unsubscribed: Promise<void>;
 
 	/** The subscription's data stream count, which PUBLISH_DONE reports. */
 	streams: StreamCount;
+	/** The track's timescale when this subscription carries moq-timestamp Object IDs and TIMESTAMP_TIE. */
+	timescale?: Timescale;
 }
 
 /** How many data streams a subscription opened, fill streams included. */
-type StreamCount = { opened: number };
+type StreamCount = { opened: number; terminalSent?: boolean };
+
+/** Stop forwarding without ending the subscription. */
+class Paused extends Error {
+	/** Whether an update asked for the pause, which is answered once forwarding stopped. */
+	readonly answer: boolean;
+
+	constructor(answer = false) {
+		super("paused");
+		this.answer = answer;
+	}
+}
 
 /** What {@link Publisher.runFill} needs to serve one subscription's backfill. */
 interface RunFill {
-	/** The subscription's request ID, which the fetch stream names. */
+	/** The initial SUBSCRIBE or producing update's request ID, which the fetch stream names. */
 	requestId: bigint;
 
-	/**
-	 * The subscriber's delivery priority, applied to the cache subscription the fill reads.
-	 *
-	 * Deliberately not the fetch stream's send order: this publisher leaves its group
-	 * streams at the transport's default, so ranking the fill alone would put backfill
-	 * ahead of the live groups it is catching up to.
-	 */
+	/** The subscriber's delivery priority, applied to the cache subscription the fill reads. */
 	priority: number;
+
+	/** The track's Publisher Priority on the wire, which the fill's first object states. */
+	publisherPriority: number;
+
+	/**
+	 * The subscription's ranking. The fill joins it as the group it fills, so backfill goes out
+	 * in the subscription's GROUP_ORDER rather than ahead of the live groups or behind them all.
+	 */
+	ranking: Priority;
 
 	/** The range the fill resolved to. */
 	fill: FillServe;
@@ -204,17 +310,49 @@ interface RunFill {
 	 */
 	cache: TrackSubscriber;
 
-	/** The track's advertised timescale, applied to every frame timestamp. */
-	timescale: Timescale;
-
-	/** Whether objects carry their presentation timestamp; see {@link RunGroup.stamped}. */
-	stamped: boolean;
-
 	/** Settles when the subscriber leaves, releasing a fill still waiting on its group. */
 	unsubscribed: Promise<void>;
+	/** Interrupts a fill's pending reads and flow-controlled writes. */
+	cancelled: AbortSignal;
 
 	/** The subscription's data stream count, which PUBLISH_DONE reports. */
 	streams: StreamCount;
+	/** The track's timescale when this subscription carries moq-timestamp Object IDs and TIMESTAMP_TIE. */
+	timescale?: Timescale;
+}
+
+// The condition a request that failed for `err` is refused with, mirroring Rust's `to_code`: a
+// verdict stays one, so the peer is never invited to retry it.
+function refusedAs(err: Error): RequestCondition {
+	if (err instanceof SubscribeRefused) return err.condition;
+	if (err instanceof SessionError) {
+		switch (err.code) {
+			case SessionCode.Unauthorized:
+				return "unauthorized";
+			case SessionCode.Expired:
+				return "expired";
+			case SessionCode.Timeout:
+				return "timeout";
+			case SessionCode.Version:
+			case SessionCode.Unsupported:
+				return "not_supported";
+		}
+	} else if (err instanceof StreamError) {
+		switch (err.code) {
+			case StreamCode.Unauthorized:
+				return "unauthorized";
+			case StreamCode.DeliveryTimeout:
+				return "timeout";
+			case StreamCode.MalformedTrack:
+				return "malformed_track";
+			case StreamCode.GoingAway:
+				return "going_away";
+			case StreamCode.NotFound:
+			case StreamCode.Unroutable:
+				return "does_not_exist";
+		}
+	}
+	return "internal";
 }
 
 /**
@@ -224,22 +362,45 @@ interface RunFill {
  * @internal
  */
 export class Publisher {
+	#withdrawal = new Withdrawal();
+
+	withdraw(): Promise<void> {
+		return this.#withdrawal.close();
+	}
 	#quic: WebTransport;
+	#datagramWriter?: ReturnType<typeof DatagramStream.datagramWriter>;
 	#session: Session;
 	#requiresSolicitation: boolean;
+
 	#hidden: boolean;
+	// Whether a SUBSCRIBE_NAMESPACE's REQUEST_OK counts the NAMESPACEs that follow it (MoQ Active Count).
+	#activeCount: boolean;
 
 	// The origin this session serves, borrowed: it outlives the session, and closing the
-	// session leaves its broadcasts alone. The namespaces are advertised with an unsolicited
-	// PUBLISH_NAMESPACE (see {@link runPublishNamespaces}), or on request if the peer asked
-	// for that (see {@link runSubscribeNamespace}).
+	// session leaves its broadcasts alone. Namespaces go out as an unsolicited
+	// PUBLISH_NAMESPACE (see {@link runPublishNamespaces}) unless the peer asked to be
+	// told on request. On draft-16 and later {@link runSubscribeNamespace} also carries
+	// every match: a NAMESPACE is discovery, not a second route.
 	#advertised: Getter<Advertisements | undefined>;
+	// Bumped when an idle draft-18+ advertisement ends without an update, so the announce
+	// loop re-offers it instead of holding a request the peer dropped.
+	#lapsed = new Signal(0);
 	#publish?: OriginConsumer;
 
 	// What every advertisement carries on a session that negotiated the MoQ Cluster
 	// extension: a hop path holding our own id, so the peer can tell that what it hears
 	// back came from us. `undefined` when nothing negotiated it.
 	#advert?: Cluster.Advert;
+
+	// Our grant: only what it lets us publish is advertised and served, and a
+	// shrink withdraws what it no longer covers. Undefined until the peer answers, which
+	// allows everything.
+	#grant: Getter<Grant | undefined>;
+	// Holds every incoming request to that grant from dispatch to its end.
+	#gate: Gate;
+
+	// The bytes a request carries for a route's token, for only the tokens this session issued.
+	#auth?: Carrier;
 
 	/**
 	 * Creates a new Publisher instance.
@@ -252,7 +413,10 @@ export class Publisher {
 		publish,
 		requiresSolicitation,
 		hidden = false,
+		activeCount = false,
 		cluster,
+		grant = new Signal<Grant | undefined>(undefined),
+		auth,
 	}: {
 		/** The WebTransport session, for uni streams. */
 		quic: WebTransport;
@@ -264,17 +428,34 @@ export class Publisher {
 		requiresSolicitation: boolean;
 		/** Whether the peer declared MoQ Hidden. */
 		hidden?: boolean;
+		/** Whether both SETUPs declared MoQ Active Count. */
+		activeCount?: boolean;
 		/** The Hop IDs the SETUP exchange settled (MoQ Cluster). */
 		cluster?: Cluster.Hops;
+		/** The union of our tokens' grants, which bounds what we publish. */
+		grant?: Getter<Grant | undefined>;
+		/** This session's tokens, which a route names for its request to carry. */
+		auth?: Carrier;
 	}) {
 		this.#quic = quic;
+		this.#datagramWriter = DatagramStream.datagramWriter(quic);
+		this.#grant = grant;
+		this.#gate = new Gate(grant);
+		this.#auth = auth;
 		this.#session = session;
 		const origin = publish && wireOf(publish);
 		this.#advertised = origin?.advertised ?? new Signal(new Map());
 		this.#publish = publish;
 		this.#requiresSolicitation = requiresSolicitation;
 		this.#hidden = hidden;
+		this.#activeCount = activeCount;
 		this.#advert = Cluster.advertise(cluster);
+	}
+
+	/** The origin owns broadcasts; transport teardown ends this publisher's served requests. @internal */
+	close(): void {
+		this.#datagramWriter?.close();
+		this.#datagramWriter = undefined;
 	}
 
 	/**
@@ -283,81 +464,319 @@ export class Publisher {
 	 *
 	 * @internal
 	 */
-	async runSubscribe(msg: Subscribe, stream: Stream) {
+	runSubscribe(msg: Subscribe, stream: Stream): Promise<void> {
+		const request = new RequestStream(stream, this.#session, this.#quic);
+		return request.serve(this.#runSubscribe(msg, request));
+	}
+
+	async #runSubscribe(msg: Subscribe, request: RequestStream) {
+		if (Namespace.reserved(msg.trackNamespace, this.#session.version)) {
+			await refuseReserved(request);
+			return;
+		}
+		await this.#serveSubscribe(msg, request);
+	}
+
+	async #serveSubscribe(msg: Subscribe, request: RequestStream) {
 		const version = this.#session.version;
 		const name = msg.trackNamespace;
 		let broadcast: broadcast.Consumer | undefined;
-		let refusal: { errorCode: number; reasonPhrase: string } | undefined;
+		let refusal: Refusal | undefined;
 
-		// Legal requests we can't honor are refused one at a time. A subscription that
-		// forwards nothing is only useful to a subscriber that later turns forwarding on,
-		// and serving a Range Filter unfiltered would deliver objects it excluded.
-		const unsupported = !msg.forward
-			? "FORWARD=0 not supported"
-			: msg.rangeFilters
-				? "range filters not supported"
-				: undefined;
+		// The requester leaving while the broadcast and track resolve ends the request, so a
+		// cancelled subscription gives back its slot instead of holding it until the track
+		// is answered, which may be never.
+		const left = new AbortController();
+		const cancel = new StreamError(StreamCode.Cancel, { message: "cancel" });
+		void request.ended.then(() => left.abort(cancel));
 
-		if (unsupported) {
-			refusal = { errorCode: toRequestCode("not_supported", "subscribe", version), reasonPhrase: unsupported };
+		// Legal requests we can't honor are refused one at a time: serving a Range Filter
+		// unfiltered would deliver objects it excluded.
+		const rendezvous = msg.rendezvous;
+
+		if (msg.rangeFilters) {
+			refusal = { condition: "invalid_filter", reasonPhrase: "range filters not supported" };
+		} else if (countsBack(msg.filter)) {
+			refusal = { condition: "not_supported", reasonPhrase: "relative filter past the current group" };
+		} else if (!this.#gate.allows(name)) {
+			// Serve only what our grant lets us publish. Checked before resolving, so a denied
+			// request never reaches the origin.
+			refusal = { condition: "unauthorized", reasonPhrase: "not granted" };
 		} else {
 			try {
-				broadcast =
-					this.#publish && (wireOf(this.#publish).local(name) ?? (await wireOf(this.#publish).demand(name)));
-				if (!broadcast) {
-					refusal = {
-						errorCode: toRequestCode("does_not_exist", "subscribe", version),
-						reasonPhrase: "broadcast not found",
-					};
-				}
+				broadcast = await this.#resolve(name, left.signal);
 			} catch (err: unknown) {
-				const e = error(err);
-				const condition =
-					e instanceof StreamError && e.code === StreamCode.NotFound ? "does_not_exist" : "internal";
-				refusal = { errorCode: toRequestCode(condition, "subscribe", version), reasonPhrase: reason(e) };
+				// Nobody is left to refuse.
+				if (left.signal.aborted) {
+					request.abort(cancel);
+					return;
+				}
+				refusal = this.#failed(err, rendezvous);
 			}
 		}
 
 		if (refusal) {
-			if (version === Version.DRAFT_14) {
-				await stream.writer.u53(SubscribeError.id);
-				const err = new SubscribeError({
-					requestId: msg.requestId,
-					errorCode: refusal.errorCode,
-					reasonPhrase: refusal.reasonPhrase,
-				});
-				await err.encode(stream.writer, version);
-			} else {
-				await stream.writer.u53(RequestError.id);
-				const err = new RequestError({
-					requestId: version === Version.DRAFT_15 || version === Version.DRAFT_16 ? msg.requestId : undefined,
-					errorCode: refusal.errorCode,
-					reasonPhrase: refusal.reasonPhrase,
-				});
-				await err.encode(stream.writer, version);
-			}
-			stream.close();
+			await request.refuse("subscribe", refusal);
 			return;
 		}
 		if (!broadcast) return;
 
-		const priority = fromWire(msg.subscriberPriority);
-		const track = wireOf(broadcast).subscribe(msg.trackName, {
-			priority,
-			// moq-transport has no subscriber latency parameter. Keep everything the
-			// producer retained and let the receiving subscriber enforce its own budget.
-			// Keep the sentinel encodable if this demand crosses a Lite hop before the
-			// producer's retention bound is known.
-			maxAge: Milli(Varint.MAX_U53),
-		});
+		const subscribe = (source: broadcast.Consumer) => {
+			// A range that resolves without the live edge has a fixed start, which is no join:
+			// bound the subscription before subscribing so the refresh ratio never judges it.
+			const fixed = filterRange(msg.filter, {}, this.#session.version);
+			// Parked past a bounded window's end: the peer reads this stream's end as the track's.
+			// Every other filter starts at the live edge, which resolves once subscribed.
+			return hooks.parked(
+				source.track(msg.trackName).subscribe(
+					atPolicy(fixed.start ? serveRequest(fixed) : LIVE_JOIN, {
+						priority: fromWire(msg.subscriberPriority),
+						order: msg.groupOrder,
+					}),
+				),
+			);
+		};
+		// Before any await, so a subscriber waiting on this priority is not stuck behind setup.
+		// A transport without datagrams never asks: the lookup would open an upstream
+		// subscription nothing here can carry.
+		// Set once the stream track answers a source that keeps the kinds apart: this draft keys
+		// a datagram and a group the same way, so the stream track alone answers its name.
+		let suppressed = false;
+		const datagramOf = () => {
+			if (suppressed || DatagramStream.maxDatagramSize(this.#quic) === 0) return;
+			const local = wireOf(broadcast).localDatagrams;
+			const consumer = local
+				? broadcast.datagrams(msg.trackName)
+				: wireOf(broadcast).liveDatagrams(msg.trackName);
+			if (local) consumer?.setPriority(fromWire(msg.subscriberPriority));
+			return consumer;
+		};
+		let datagrams = datagramOf();
+		let track = subscribe(broadcast);
 
-		let cache: TrackSubscriber | undefined;
-
+		let datagramTrack: TrackProducer | undefined;
+		const resolve = async () => {
+			// A relay learns both halves from the same stream response. Only local
+			// application handlers can answer either kind independently.
+			const streamInfo = track.info().then((info) => ({ kind: "stream" as const, info }));
+			const consumer = datagrams;
+			// A name its source already publishes as a stream track is answered by that track alone,
+			// so the datagram metadata never races it.
+			const selected = await untilAborted(
+				consumer && wireOf(broadcast).localDatagrams && !wireOf(broadcast).publishesTrack(msg.trackName)
+					? Promise.any([
+							streamInfo,
+							consumer.info().then((info) => ({ kind: "datagram" as const, info })),
+						]).catch(() => streamInfo)
+					: streamInfo,
+				left.signal,
+			);
+			if (selected.kind === "stream" && wireOf(broadcast).distinguishesKinds) {
+				suppressed = true;
+				datagrams?.close();
+				datagrams = undefined;
+			}
+			if (selected.kind === "datagram") {
+				track.close();
+				datagramTrack = new TrackProducer(msg.trackName, selected.info);
+				track = hooks.parked(datagramTrack.subscribe(latestAt(fromWire(msg.subscriberPriority))));
+				return datagramTrackInfo(selected.info);
+			}
+			return selected.info;
+		};
 		try {
-			// Declaring the timescale is what opts the track into timestamps; every object
-			// Timestamp below is in these units.
-			const info = await track.info();
-			const timescale = info.timescale;
+			const info = await resolve().catch(async (err) => {
+				if (left.signal.aborted) request.abort(cancel);
+				else {
+					const refusal = this.#failed(err, rendezvous, true);
+					// An upstream's refusal goes on with the Retry Interval it asked for.
+					if (err instanceof SubscribeRefused) refusal.retryInterval = err.retryInterval;
+					await request.refuse("subscribe", refusal);
+				}
+				return undefined;
+			});
+			if (!info) return;
+			datagrams ??= datagramOf();
+			// Every subscription a resume makes counts toward the same PUBLISH_DONE.
+			const streams: StreamCount = { opened: 0 };
+			let paused = await this.#forward({
+				msg,
+				request,
+				track,
+				info,
+				streams,
+				datagrams,
+				datagramDemand: wireOf(broadcast).localDatagrams,
+				datagramTrack,
+			});
+			// A pause drops the subscription, and its demand with it; a resume subscribes again as
+			// a new SUBSCRIBE would, so nothing carries across but the request.
+			while (paused) {
+				track.close();
+				if (datagramTrack) hooks.abortTrack(datagramTrack, cancel);
+				datagramTrack = undefined;
+				datagrams?.close();
+				datagrams = undefined;
+				if (paused.answer) await Message.write(request.writer, RequestOk.id, new RequestOk(), version);
+				const answer = await this.#pausedSubscribe(msg, request, streams);
+				if (!answer) return;
+				track = subscribe(broadcast);
+				// A fresh lookup, as a new SUBSCRIBE would make: the stream track may be gone.
+				suppressed = false;
+				datagrams = datagramOf();
+				let resumed: Info;
+				try {
+					resumed = await resolve();
+					datagrams ??= datagramOf();
+					// A resume answers with the live edge, which only a granted subscriber learns.
+					if (!this.#gate.allows(name)) throw unauthorized(name);
+				} catch (err) {
+					if (left.signal.aborted) return;
+					const refusal = this.#failed(err);
+					if (err instanceof SubscribeRefused) refusal.retryInterval = err.retryInterval;
+					await refuseUpdate(request.writer, version, "subscribe", refusal);
+					await this.#publishFailed(request, streams);
+					request.close();
+					return;
+				}
+				paused = await this.#forward({
+					msg,
+					request,
+					track,
+					info: resumed,
+					streams,
+					answer,
+					datagrams,
+					datagramDemand: wireOf(broadcast).localDatagrams,
+					datagramTrack,
+				});
+			}
+		} finally {
+			track.close();
+			if (datagramTrack) hooks.abortTrack(datagramTrack, cancel);
+			datagrams?.close();
+		}
+	}
+
+	/**
+	 * Hold a paused SUBSCRIBE, answering its updates, until one resumes it: the update to
+	 * answer then, or none once the request ended.
+	 *
+	 * A paused subscription holds nothing upstream, so only its priority and max age change
+	 * while it waits. It still ends once our grant stops covering it, as a forwarding one does.
+	 */
+	async #pausedSubscribe(
+		msg: Subscribe,
+		request: RequestStream,
+		streams: StreamCount,
+	): Promise<{ requestId: bigint } | undefined> {
+		const version = this.#session.version;
+		for (;;) {
+			const revoked = new Once<true>();
+			const gate = this.#gate.watch(msg.trackNamespace, () => revoked.set(true));
+			if (gate.revoked()) revoked.set(true);
+			let framed: Framed | undefined | true;
+			try {
+				framed = await race([request.next(), revoked]);
+			} finally {
+				gate.dispose();
+			}
+			if (framed === true) {
+				const done = new PublishDone({
+					statusCode: PublishDoneStatus.UNAUTHORIZED,
+					streamCount: BigInt(streams.opened),
+					reasonPhrase: "not granted",
+				});
+				await Message.write(request.writer, PublishDone.id, done, version);
+				request.close();
+				return undefined;
+			}
+			if (framed === undefined) {
+				await request.ended;
+				return undefined;
+			}
+			let update: { params: Parameters; requestId: bigint };
+			try {
+				update = await this.#decodeUpdate(request, framed);
+			} catch (err) {
+				if (!(err instanceof UpdateFailed)) throw err;
+				await this.#publishFailed(request, streams);
+				request.close();
+				return undefined;
+			}
+			this.#applyPublished(msg, update.params);
+			if (update.params.forward === true) return { requestId: update.requestId };
+			await Message.write(request.writer, RequestOk.id, new RequestOk(), version);
+		}
+	}
+
+	/**
+	 * Decode a SUBSCRIBE's REQUEST_UPDATE. One this publisher cannot apply is refused on the
+	 * wire, and the thrown {@link UpdateFailed} ends the subscription.
+	 */
+	async #decodeUpdate(request: RequestStream, framed: Framed): Promise<{ params: Parameters; requestId: bigint }> {
+		const version = this.#session.version;
+		if (framed.type !== 0x02)
+			throw new ProtocolViolation(`unexpected message on a subscription: 0x${framed.type.toString(16)}`);
+		const refused = async (condition: "not_supported" | "malformed_auth_token", reasonPhrase: string) => {
+			await refuseUpdate(request.writer, version, "subscribe", { condition, reasonPhrase });
+			return new UpdateFailed();
+		};
+		let params: Parameters;
+		let requestId: bigint;
+		try {
+			({ params, requestId } = await this.#subscriptionUpdate(framed));
+		} catch (err) {
+			// Section 8.9 rejects the update, which says more than that we do not support it.
+			if (err instanceof MalformedAuthToken) throw await refused("malformed_auth_token", err.message);
+			throw malformed(err, "REQUEST_UPDATE");
+		}
+		if (params.trackPropertyFilter)
+			throw new ProtocolViolation("TRACK_PROPERTY_FILTER is only allowed on SUBSCRIBE_TRACKS updates");
+		const unsupported =
+			[...params.bytes.keys()].some((key) => key !== 0x21n && key !== 0x23n) ||
+			params.rangeFilters ||
+			[...params.vars.keys()].some((key) => key !== 0x02n && key !== 0x06n && key !== 0x20n && key !== 0x22n);
+		if (unsupported) throw await refused("not_supported", "REQUEST_UPDATE parameters not supported");
+		return { params, requestId };
+	}
+
+	async #forward({
+		msg,
+		request,
+		track,
+		info,
+		streams = { opened: 0 },
+		answer,
+		datagrams,
+		datagramDemand,
+		datagramTrack,
+	}: {
+		msg: Subscribe;
+		request: RequestStream;
+		track: TrackSubscriber;
+		info: Awaited<ReturnType<TrackSubscriber["info"]>>;
+		/** The data streams opened over every time the subscription forwarded. */
+		streams?: StreamCount;
+		/** The update a resumed SUBSCRIBE answers with REQUEST_OK instead of SUBSCRIBE_OK. */
+		answer?: { requestId: bigint };
+		/** A datagram track of the same name, forwarded as OBJECT_DATAGRAM beside the groups. */
+		datagrams?: datagram.Consumer;
+		datagramDemand: boolean;
+		/** Metadata-only track whose lifetime follows the datagram sender. */
+		datagramTrack?: TrackProducer;
+	}): Promise<Paused | undefined> {
+		const version = this.#session.version;
+		const name = msg.trackNamespace;
+		const priority = fromWire(msg.subscriberPriority);
+		const datagramPriority = new Signal(priority);
+		const order = msg.groupOrder;
+		let cache: TrackSubscriber | undefined;
+		let ranking: Priority | undefined;
+		// Assigned once forwarding starts. An early pause returns before that, and the finally
+		// still waits so a task begun on another path cannot outlive the subscription.
+		let datagramTask: Promise<void> = Promise.resolve();
+		try {
 			// The model ranks higher-first, the IETF wire lower-first. Every group this
 			// subscription serves carries the same publisher priority, which is what lets a
 			// relay prefer catalog and audio over video when it has no subscriber preference
@@ -367,227 +786,354 @@ export class Publisher {
 			// The filter and any fill are relative to the live edge, so snapshot it once: the
 			// fill ends exactly where a Next Object subscription begins, which is what lets
 			// the draft's current-group join (Next Object plus a StartGroup=1 fill) cover the
-			// group with no gap and no overlap.
-			const edge = liveEdge(track);
-			const range = subscribeRange(msg, edge, version);
+			// group with no gap and no overlap. A timed track's Object IDs are timestamp offsets
+			// whether or not the request asked for track properties, so an Object ID names one frame.
+			const timescale = info.timescale ?? undefined;
+			const edge = liveEdge(track, timescale);
+			const fill =
+				msg.fill && msg.forward && Filter.isDraft20(version)
+					? fillRange(msg.fill, msg.filter, edge.largest)
+					: undefined;
+			const requested = filterRange(msg.filter, edge, version);
+			// A copy, since an update moves the cursor in place and must not move the bounds too.
+			const range = { ...afterFill(requested, fill, edge) };
+			// What the subscriber asked for, which only a narrowing changes: the fill's split
+			// moves the cursor alone, so it never gives up a stream still in range.
+			const bounds = new Signal(requested);
 
 			// The wire request tells an upstream what we need; the cursor is what actually
 			// trims this subscriber, since the producer fans every cached group out to every
 			// sink regardless. An absent start joins at the latest group, which is what
 			// moq-lite means by joining a live track. The range's end is the inclusive last
 			// group; the model's `endGroup` is exclusive.
-			track.update({
-				priority,
-				maxAge: Milli(Varint.MAX_U53),
-				groups: {
-					start: range.start ? { included: Number(range.start.group) } : undefined,
-					end: range.end ? { included: Number(range.end.group) } : undefined,
-				},
-			});
-			const startGroup = range.start ? Number(range.start.group) : track.latest();
-			if (startGroup !== undefined) track.setGroups({ start: { included: startGroup } });
+			track.update(atPolicy(serveRequest(range, msg.filter, edge), { priority, order }));
+			const startGroup = range.start ? range.start.group : hooks.latestKey(track);
+			if (startGroup !== undefined) track.withRange({ ...rangeGroups(range), start: { included: startGroup } });
+			// The live cursor's lowest group, which a fill-only update never lowers.
+			let floor = startGroup ?? 0n;
 
 			// A fill reads the group cache through its own consumer, independent of the
 			// subscription's cursor. Forked from this subscriber rather than resolved through
 			// the broadcast again: a dynamic serve is one request per peer subscription, so
 			// asking the broadcast would mint a second producer nobody has accepted.
-			const fill =
-				msg.fill && Filter.isDraft20(version) ? fillRange(msg.fill, msg.filter, edge.largest) : undefined;
-			cache = fill && fill.kind !== "empty" ? track.fork({ priority, maxAge: Milli(Varint.MAX_U53) }) : undefined;
+			cache =
+				fill && fill.kind !== "empty" ? track.fork(atPolicy({ ranges: [{}] }, { priority, order })) : undefined;
 
-			// Send SUBSCRIBE_OK
-			await stream.writer.u53(SubscribeOk.id);
-			const ok = new SubscribeOk({
-				requestId:
-					version === Version.DRAFT_14 || version === Version.DRAFT_15 || version === Version.DRAFT_16
-						? msg.requestId
-						: undefined,
-				trackAlias: msg.requestId,
-				// Required once the track has content; a fill-requesting subscriber sizes its
-				// backfill against this. Below draft-20 round it down to the start of its
-				// group, matching what the subscription serves there: a draft-20 subscriber
-				// recovers a group's head with a FILL, which we serve, while older drafts
-				// recover it with a joining FETCH, which we do not, so naming a mid-group
-				// start would strand them.
-				largest:
-					edge.largest &&
-					(Filter.isDraft20(version)
-						? { groupId: edge.largest.group, objectId: edge.largest.object }
-						: { groupId: edge.largest.group, objectId: 0n }),
-				properties: msg.propertiesWanted
-					? // Declaring the timescale is what opts the track into timestamps; every
-						// object Timestamp below is in these units. We serve the newest group
-						// first, matching moq-lite.
-						{ timescale, priority: publisherPriority, groupOrder: Properties.DESCENDING }
-					: // INCLUDE_PROPERTIES=0. The block stays present but empty, which also means
-						// the track opts out of timestamps for this subscriber.
-						{},
-			});
-			await ok.encode(stream.writer, version);
+			const ranked = new Priority(track, info.priority);
+			ranking = ranked;
+			const properties = trackProperties(info, msg.propertiesWanted);
+
+			if (answer) {
+				// The resuming update learns where the subscription now joins.
+				const parameters = new Parameters();
+				if (edge.largest) parameters.largest = { groupId: edge.largest.group, objectId: edge.largest.object };
+				await Message.write(request.writer, RequestOk.id, new RequestOk({ parameters }), version);
+			} else {
+				// Send SUBSCRIBE_OK
+				const ok = new SubscribeOk({
+					trackAlias: msg.requestId,
+					// Required once the track has content. A Next Object subscription starts right
+					// after it and recovers the group's head with a FILL from draft 20, which ends
+					// here. On draft 18 it carries the group whole from object 0 instead.
+					largest: edge.largest && { groupId: edge.largest.group, objectId: edge.largest.object },
+					properties,
+				});
+				await Message.write(request.writer, SubscribeOk.id, ok, version);
+				// A SUBSCRIBE may start paused, forwarding nothing until an update resumes it.
+				if (!msg.forward) {
+					msg.forward = true;
+					return new Paused();
+				}
+			}
 			console.debug(`publish ok: broadcast=${name} track=${track.name}`);
+
+			// Groups are served below; datagrams ride beside them and must not fail this subscription.
+			// A burst stays behind the group's send order, so it cannot starve the groups.
+			datagramTask = datagrams
+				? this.#sendDatagrams(datagrams, {
+						alias: msg.requestId,
+						priority: datagramPriority,
+					}).then(
+						() => {
+							datagramTrack?.finish();
+						},
+						(err: unknown) => {
+							if (datagramTrack) hooks.abortTrack(datagramTrack, error(err));
+							else console.debug(`stopping datagrams on this subscription: ${reason(err)}`);
+						},
+					)
+				: Promise.resolve();
 
 			// Cancels groups still queued for a stream slot. Only the subscriber leaving counts:
 			// a track that ran out of groups still has to flush the ones already queued, and we
 			// close the stream ourselves below to say so.
 			let finished = false;
 			let unsubscribe!: () => void;
+			const fillAbort = new AbortController();
 			const unsubscribed = new Promise<void>((resolve) => {
-				unsubscribe = resolve;
+				unsubscribe = () => {
+					fillAbort.abort(
+						new StreamError(StreamCode.Cancel, { message: "unsubscribed before the fill finished" }),
+					);
+					resolve();
+				};
 			});
-
-			// Update replies and PUBLISH_DONE come from separate tasks but share this stream, and a
-			// message is written in several pieces. Chain them so each goes out whole, in order,
-			// and nothing follows PUBLISH_DONE.
-			let replies: Promise<void> = Promise.resolve();
-			let replied = false;
-			const reply = (write: () => Promise<void>): Promise<void> => {
-				const sent = replies.then(() => (replied ? undefined : write()));
-				replies = sent.catch(() => undefined);
-				return sent;
+			// The fill in flight. It never rejects.
+			let filling: Promise<void> | undefined;
+			const startFill = (requestId: bigint, selected: FillServe, source: TrackSubscriber) => {
+				const fill: Promise<void> = this.#runFill({
+					requestId,
+					priority: fromWire(msg.subscriberPriority),
+					publisherPriority,
+					ranking: ranked,
+					fill: selected,
+					cache: source,
+					unsubscribed,
+					cancelled: fillAbort.signal,
+					streams,
+					timescale,
+				}).finally(() => {
+					if (filling === fill) filling = undefined;
+				});
+				filling = fill;
 			};
-			let publishError: Error | undefined;
-
-			const updates = (async () => {
-				if (version === Version.DRAFT_14 || version === Version.DRAFT_15 || version === Version.DRAFT_16)
-					return stream.reader.closed;
-				for (;;) {
-					if (await stream.reader.done()) {
-						if (finCancels(version)) return;
-						return stream.writer.closed;
-					}
-					if ((await stream.reader.u53()) !== 0x02) throw new Error("unexpected message on subscribe stream");
-					const params = await Message.decode(stream.reader, async (r) => {
-						await r.u62();
-						if (version === Version.DRAFT_17) await r.u62();
-						return Parameters.decode(r, version);
-					});
-					const unsupported =
-						params.forward === false ||
-						params.bytes.size > 0 ||
-						params.subscriptionFilter !== undefined ||
-						params.largest !== undefined ||
-						params.rangeFilters ||
-						params.trackPropertyFilter ||
-						params.authorizationToken ||
-						[...params.vars.keys()].some((key) => key !== 0x10n && key !== 0x20n);
-					if (unsupported) {
-						// Recorded before the reply, so a PUBLISH_DONE queued behind it reports the failure.
-						const failed = new UpdateFailed();
-						publishError = failed;
-						await reply(async () => {
-							await stream.writer.u53(RequestError.id);
-							await new RequestError({
-								requestId: undefined,
-								errorCode: toRequestCode("not_supported", "subscribe", version),
-								reasonPhrase: "REQUEST_UPDATE parameters not supported",
-							}).encode(stream.writer, version);
-						});
-						throw failed;
-					}
-					// update() replaces every option, so carry the rest over as Rust does.
-					if (params.subscriberPriority !== undefined)
-						track.update({ ...track.subscription.peek(), priority: fromWire(params.subscriberPriority) });
-					await reply(async () => {
-						await stream.writer.u53(RequestOk.id);
-						await new RequestOk({ requestId: undefined }).encode(stream.writer, version);
-					});
-				}
-			})();
-			const requestEnded =
-				version === Version.DRAFT_14 || version === Version.DRAFT_15 || version === Version.DRAFT_16
-					? updates
-					: race([updates, stream.writer.closed]);
-			void requestEnded.then(
-				() => {
-					if (!finished) unsubscribe();
-				},
-				// Updates can fail after the serving loop ends while its last groups drain.
-				(err: unknown) => {
-					publishError = error(err);
-					unsubscribe();
-				},
-			);
+			// The update being applied, from its decode until it is answered or fails.
+			let updating: Promise<void> | undefined;
+			if (fill && cache) startFill(answer?.requestId ?? msg.requestId, fill, cache);
 
 			// Every group started, until its stream finishes or resets, and the data streams
 			// opened for PUBLISH_DONE to report.
 			const groups = new Set<Promise<void>>();
-			const streams: StreamCount = { opened: 0 };
+			// The stream serving the highest group, where a widening fill's tail resumes.
+			let live: LiveGroup | undefined;
+			const serveGroup = (group: group.Consumer, slice: GroupSlice) => {
+				const stream: LiveGroup = { key: group.start, slice, retired: false };
+				if (!live || group.start >= live.key) live = stream;
+				const task = this.#runGroup({
+					track,
+					requestId: msg.requestId,
+					group,
+					publisherPriority,
+					ranking: ranked,
+					live: stream,
+					bounds,
+					unsubscribed,
+					streams,
+					timescale,
+				});
+				groups.add(task);
+				void task.finally(() => groups.delete(task));
+			};
 
-			// Serve groups until the track ends or the requester cancels.
+			const updates = (async () => {
+				for (;;) {
+					const framed = await request.next();
+					// The requester sent its last message, which ends the request only where FIN cancels.
+					if (framed === undefined) return request.ended;
+					// A drained track waits this out, decode included, since the update may reopen its range.
+					const applied = Promise.withResolvers<void>();
+					updating = applied.promise;
+					try {
+						const { params, requestId: ownRequestId } = await this.#decodeUpdate(request, framed);
+						// update() replaces every option, so carry the rest over as Rust does.
+						if (params.subscriberPriority !== undefined) {
+							const priority = fromWire(params.subscriberPriority);
+							const held = track.subscription.peek() ?? { ranges: [] };
+							track.update(atPolicy(held, { ...rangesPolicy(held.ranges ?? []), priority }));
+							datagramPriority.set(priority);
+							if (datagramDemand) datagrams?.setPriority(priority);
+						}
+						// A fill holds one cache view. At most this decoded update waits behind
+						// it; request parsing then backpressures any further fill requests.
+						if (params.fillParameters) await filling;
+						const snapshot = liveEdge(track, timescale);
+						this.#applyPublished(msg, params);
+						const selected =
+							msg.fill && Filter.isDraft20(version)
+								? fillRange(msg.fill, msg.filter, snapshot.largest)
+								: undefined;
+						// Refused as the SUBSCRIBE would have been, and ending the subscription as Rust's does.
+						if (params.subscriptionFilter !== undefined && countsBack(msg.filter)) {
+							throw new StreamError(StreamCode.Internal, {
+								message: "relative filter past the current group",
+							});
+						}
+						if (params.subscriptionFilter !== undefined || selected) {
+							// An update's unfiltered range explicitly lowers the floor to zero;
+							// an initial unfiltered subscription still joins the live group. A
+							// fill-only update keeps the range it already has.
+							const requested: ServeRange =
+								params.subscriptionFilter === undefined
+									? bounds.peek()
+									: msg.filter.kind === "unfiltered"
+										? { start: { group: 0n, object: 0n } }
+										: filterRange(msg.filter, snapshot, version);
+							const tail = afterFill(requested, selected, snapshot);
+							range.start = tail.start;
+							range.end = tail.end;
+							bounds.set(requested, true);
+							// Only a new filter moves the request: the edge an old one resolved against has moved.
+							if (params.subscriptionFilter !== undefined)
+								track.update({
+									...track.subscription.peek(),
+									...serveRequest(range, msg.filter, snapshot),
+								});
+							// Below its floor the live cursor already passed every group or never owned it,
+							// so lowering it for a fill-only update would hand those groups out a second time.
+							let start = range.start ? range.start.group : 0n;
+							if (params.subscriptionFilter === undefined) start = max(start, floor);
+							floor = start;
+							track.withRange({ ...rangeGroups(range), start: { included: start } });
+							// The fill took the current group's head. The cursor never hands a group out
+							// twice, so what its stream no longer carries resumes from the cache.
+							const next = tail !== requested ? tail.start : undefined;
+							const at = next?.group;
+							if (next && at !== undefined && hooks.handedOut(track, at)) {
+								const slice = groupSlice(range, at);
+								// A stream still serving this group from the fill's edge keeps what it
+								// covers, so the tail resumes where that stream stops.
+								const streaming =
+									live?.key === at &&
+									live.slice.skip <= slice.skip &&
+									!live.retired &&
+									!excludes(requested, at, live.slice)
+										? live
+										: undefined;
+								const resume = streaming ? streaming.slice.until : slice.skip;
+								if (resume !== undefined) slice.skip = Math.max(slice.skip, resume);
+								const group =
+									resume !== undefined &&
+									(!range.end || range.end.group >= next.group) &&
+									(slice.until === undefined || slice.until > slice.skip)
+										? hooks.cachedGroup(track, at)
+										: undefined;
+								if (group) serveGroup(group, slice);
+							}
+						}
+						if (params.groupOrder !== undefined) {
+							const held = track.subscription.peek() ?? { ranges: [] };
+							track.update(atPolicy(held, { ...rangesPolicy(held.ranges ?? []), order: msg.groupOrder }));
+						}
+						// Every data stream closes before the pause is answered.
+						if (params.forward === false) throw new Paused(true);
+						const parameters = new Parameters();
+						if (snapshot.largest)
+							parameters.largest = { groupId: snapshot.largest.group, objectId: snapshot.largest.object };
+						const source =
+							selected && selected.kind !== "empty"
+								? track.fork(
+										atPolicy(
+											{ ranges: [{}] },
+											{ priority: fromWire(msg.subscriberPriority), order: msg.groupOrder },
+										),
+									)
+								: undefined;
+						try {
+							await Message.write(request.writer, RequestOk.id, new RequestOk({ parameters }), version);
+						} catch (err) {
+							source?.close();
+							throw err;
+						}
+						if (selected && source) startFill(ownRequestId, selected, source);
+					} finally {
+						updating = undefined;
+						applied.resolve();
+					}
+				}
+			})();
+			const requestEnded = race([updates, request.ended]);
+			void requestEnded.then(
+				() => {
+					if (!finished) unsubscribe();
+				},
+				// A reset is always the peer.
+				() => unsubscribe(),
+			);
+
+			// Serve groups until the track ends or the requester cancels. Serving ends with the
+			// track only once no update or fill is in flight: an update may reopen the range, and
+			// a reopened group the cursor never handed out is still the cursor's to serve.
 			const serving = (async () => {
 				for (;;) {
-					const group = await track.recvGroup();
-					if (!group) return;
-
-					// Past the filter's end. Dropped here rather than through `setGroups`, which
-					// parks a capped group instead: this range is fixed for the life of the
-					// subscription, so a group above it is never coming back in, and holding
-					// one keeps the loop from ever ending. A producer that publishes beyond
-					// the end and then closes would otherwise strand PUBLISH_DONE.
-					if (range.end !== undefined && BigInt(group.sequence) > range.end.group) {
-						group.close();
+					const group = await servingGroup(track);
+					if (group) {
+						serveGroup(group, groupSlice(range, group.start));
 						continue;
 					}
-
-					const task = this.#runGroup({
-						requestId: msg.requestId,
-						group,
-						timescale,
-						publisherPriority,
-						stamped: msg.propertiesWanted,
-						slice: groupSlice(range, group.sequence),
-						unsubscribed,
-						streams,
-					});
-					groups.add(task);
-					void task.finally(() => groups.delete(task));
+					const pending = updating ?? filling;
+					if (!pending) return;
+					await pending;
 				}
 			})();
 
-			// The fill (when one was requested) runs alongside on its own fetch stream; its
-			// failures reset that stream and never touch the subscription.
-			const filling =
-				fill && cache
-					? this.#runFill({
-							requestId: msg.requestId,
-							priority,
-							fill,
-							cache,
-							timescale,
-							stamped: msg.propertiesWanted,
-							unsubscribed,
-							streams,
-						})
-					: Promise.resolve();
+			// Losing the grant ends the subscription, leaving the session alone.
+			let revoke!: () => void;
+			const revoked = new Promise<"revoked">((resolve) => {
+				revoke = () => resolve("revoked");
+			});
+			const watch = this.#gate.watch(name, revoke);
+			// The grant may have shrunk during setup, before this watcher existed.
+			if (watch.revoked()) revoke();
 
+			let publishError: Error | undefined;
+			let unauthorized = false;
 			let ended = false;
 			try {
 				const served = Symbol("served");
-				ended = (await race([Promise.all([serving, filling]).then(() => served), requestEnded])) === served;
+				const end = await race([serving.then(() => served), requestEnded, revoked]);
+				if (end === "revoked") {
+					console.info(`subscription no longer authorized: broadcast=${name} track=${track.name}`);
+					unauthorized = true;
+					unsubscribe();
+				}
+				ended = end === served;
 			} catch (err: unknown) {
 				publishError = error(err);
+				// Stop forwarding at once: a pause answers only after every data stream closed.
+				if (publishError instanceof Paused) {
+					unsubscribe();
+					track.close();
+				}
+			} finally {
+				watch.dispose();
 			}
+			// An update that broke the protocol, such as one whose AUTHORIZATION TOKEN names an
+			// alias, closes the session: the connection answers a thrown violation with its code.
+			if (publishError || !ended) unsubscribe();
+			await filling;
+			if (publishError instanceof ProtocolViolation) throw publishError;
 
 			// PUBLISH_DONE waits until every stream this subscription will open is closed, as
 			// the draft requires, so its count is final. The subscriber leaving cancels the
 			// ones still queued instead.
 			await race([Promise.all(groups), unsubscribed]);
-			// An error of our own (a refused or malformed update, a failed track) ends the
-			// subscription while the requester may still listen, so its open streams reset
-			// rather than finish as if complete, and PUBLISH_DONE still follows them. A stream
-			// error is the requester cancelling, which the shortcut above already covers.
-			if (publishError && !(publishError instanceof StreamError)) {
-				track.close(publishError);
-				await Promise.all([...groups, filling]);
+			if (publishError instanceof Paused) {
+				track.close();
+				await Promise.all(groups);
+				return publishError;
 			}
 
-			// Draft 14 on has no end location in PUBLISH_DONE: an END_OF_TRACK object is what
-			// tells the subscriber where the track ended.
-			const final = track.final();
-			if (ended && !publishError && final !== undefined) {
+			// PUBLISH_DONE has no end location: an END_OF_TRACK object is what tells the
+			// subscriber where the track ended. A range that stopped short of the end never saw
+			// it, and claiming it would end the subscriber's track early.
+			const final = hooks.subscriberEnd(track);
+			const wireEnd = final !== undefined ? this.#wireEnd(track, final, timescale) : undefined;
+			const reached =
+				wireEnd !== undefined &&
+				(range.end === undefined ||
+					(wireEnd.object === 0
+						? range.end.group >= wireEnd.group ||
+							(range.end.group + 1n === wireEnd.group &&
+								(range.end.object === undefined ||
+									this.#objectCapReachesEnd(track, range.end.group, range.end.object, timescale)))
+						: range.end.group > wireEnd.group ||
+							(range.end.group === wireEnd.group &&
+								(range.end.object === undefined || range.end.object + 1n >= BigInt(wireEnd.object)))));
+			if (!datagramTrack && ended && !publishError && wireEnd !== undefined && reached && !streams.terminalSent) {
 				await this.#runEndOfTrack({
 					requestId: msg.requestId,
-					final,
+					group: wireEnd.group,
+					wireObject: wireEnd.object,
 					publisherPriority,
 					unsubscribed,
 					streams,
@@ -599,49 +1145,137 @@ export class Publisher {
 				console.warn(`publish error: broadcast=${name} track=${track.name} error=${reason(publishError)}`);
 			}
 
+			// A revocation bridged from upstream, such as a moq-lite UNAUTHORIZED reset, is one here too.
+			// Before draft-23 PUBLISH_DONE's EXPIRED means the subscription's own lifetime ran out,
+			// so an expired token is reported as no longer granted. Draft-23 registers
+			// EXPIRED_AUTH_TOKEN for it (section 12.4).
+			const tokenExpired = publishError instanceof SessionError && publishError.code === SessionCode.Expired;
+			if (
+				(publishError instanceof StreamError && publishError.code === StreamCode.Unauthorized) ||
+				(publishError instanceof SessionError &&
+					(publishError.code === SessionCode.Unauthorized || publishError.code === SessionCode.Expired))
+			) {
+				unauthorized = true;
+			}
+
 			// PUBLISH_DONE is required for every supported draft. The peer may have already
 			// closed its side to unsubscribe, in which case there is nowhere to send it.
+			const updateFailed = publishError instanceof UpdateFailed;
+			// A malformed upstream, such as a moq-lite MALFORMED_TRACK reset, is passed on as one.
+			const malformed = publishError instanceof StreamError && publishError.code === StreamCode.MalformedTrack;
 			try {
-				await reply(async () => {
-					replied = true;
-					await stream.writer.u53(PublishDone.id);
-					const done = new PublishDone({
-						requestId:
-							version === Version.DRAFT_14 || version === Version.DRAFT_15 || version === Version.DRAFT_16
-								? msg.requestId
-								: undefined,
-						statusCode:
-							publishError instanceof UpdateFailed
-								? PublishDoneStatus.UPDATE_FAILED
+				const done = new PublishDone({
+					statusCode: unauthorized
+						? tokenExpired && isDraft23(version)
+							? PublishDoneStatus.EXPIRED_AUTH_TOKEN
+							: PublishDoneStatus.UNAUTHORIZED
+						: updateFailed
+							? PublishDoneStatus.UPDATE_FAILED
+							: malformed
+								? PublishDoneStatus.MALFORMED_TRACK
 								: publishError
 									? PublishDoneStatus.INTERNAL_ERROR
 									: PublishDoneStatus.TRACK_ENDED,
-						streamCount: BigInt(streams.opened),
-						reasonPhrase:
-							publishError instanceof UpdateFailed
-								? "update failed"
+					streamCount: BigInt(streams.opened),
+					reasonPhrase: unauthorized
+						? tokenExpired
+							? "token expired"
+							: "not granted"
+						: updateFailed
+							? "update failed"
+							: malformed
+								? "malformed track"
 								: publishError
 									? "internal error"
 									: "track ended",
-					});
-					await done.encode(stream.writer, version);
 				});
+				await Message.write(request.writer, PublishDone.id, done, version);
 			} catch {
 				// Stream might already be closed by peer.
 			}
 
 			// Our close follows PUBLISH_DONE; it must not cancel data still queued for delivery.
 			finished = true;
-			stream.close();
+			request.close();
 		} catch (err: unknown) {
+			if (err instanceof ProtocolViolation) throw err;
 			const e = error(err);
 			console.warn(`publish error: broadcast=${name} track=${track.name} error=${reason(e)}`);
-			stream.abort(e);
+			request.abort(e);
 		} finally {
+			// Groups still draining keep being ranked until they finish.
+			ranking?.close();
+			datagrams?.close();
+			await datagramTask;
 			track.close();
 			// Idempotent, and the backstop for a throw between the fork and the fill starting:
 			// #runFill closes it itself on every path it reaches.
 			cache?.close();
+		}
+		return undefined;
+	}
+
+	/**
+	 * Forward one datagram track as OBJECT_DATAGRAM beside a stream subscription.
+	 *
+	 * Best-effort: a missing track, an oversized payload, or a datagram the draft cannot
+	 * encode is dropped. The datagram track ending does not end the stream subscription.
+	 */
+	async #sendDatagrams(
+		datagrams: datagram.Consumer,
+		options: { alias: bigint; priority: Signal<number> },
+	): Promise<void> {
+		let info: datagram.Info;
+		try {
+			info = await datagrams.info();
+		} catch (err) {
+			console.debug(`serving the stream track without datagrams: ${reason(err)}`);
+			return;
+		}
+		const opened = this.#datagramWriter;
+		if (!opened) return;
+		const publisher = info.priority;
+		const rank = () => sendOrder({ priority: options.priority.peek(), publisher, position: 2 ** 36 - 1 });
+		const sender = opened.open(rank());
+		const dispose = options.priority.subscribe(() => sender.setPriority(rank()));
+		const version = this.#session.version;
+		const max = DatagramStream.maxDatagramSize(this.#quic);
+		const left = hooks.datagramClosed(datagrams);
+		try {
+			for (;;) {
+				const next = await hooks.recvDatagramWire(datagrams);
+				if (!next) return;
+				const { datagram, wire } = next;
+				let body: Uint8Array;
+				try {
+					body = await encodeDatagram(
+						datagram,
+						{
+							trackAlias: options.alias,
+							publisherPriority: toWire(publisher),
+							wire,
+						},
+						version,
+					);
+				} catch (err) {
+					console.debug(`dropping a datagram this draft cannot encode: ${reason(err)}`);
+					continue;
+				}
+				if (body.byteLength > max) {
+					console.debug(
+						`dropping datagram larger than the transport limit: size=${body.byteLength} max=${max}`,
+					);
+					continue;
+				}
+				// A paused subscription must release its consumer even when transport writes stall.
+				await race([sender.writer.ready, left]);
+				if (left.peek() !== undefined) return;
+				await race([sender.writer.write(body), left]);
+				if (left.peek() !== undefined) return;
+			}
+		} finally {
+			dispose();
+			await race([sender.close(), left]);
 		}
 	}
 
@@ -649,106 +1283,286 @@ export class Publisher {
 	 * Runs a group and sends its frames using ObjectStream (Subgroup delivery mode).
 	 */
 	async #runGroup(options: RunGroup) {
-		const { requestId, group, timescale, publisherPriority, stamped, slice, unsubscribed, streams } = options;
+		const { requestId, track, group, publisherPriority, ranking, live, bounds, unsubscribed, streams, timescale } =
+			options;
+		const { slice } = live;
+		const excluded = Promise.withResolvers<void>();
+		let rangeError: Error | undefined;
+		// Set once the FIN is written, which keeps what the stream delivered.
+		let finished = false;
+		const narrowed = () => {
+			if (excludes(bounds.peek(), group.start, slice)) {
+				if (!finished) live.retired = true;
+				rangeError = new StreamError(StreamCode.Cancel, { message: "group excluded by range update" });
+				hooks.releaseGroupReader(group, rangeError);
+				excluded.resolve();
+			}
+		};
+		const changed = bounds.subscribe(narrowed);
+		narrowed();
+		// The subscription's budget, or an eviction of what is left to read, may give up on the
+		// group mid-write, which abandons the stream. A group already given up never starts the write.
+		const givenUp = new GivenUp(group);
 		try {
-			// One stream per group is faster than a peer at its limit can retire them, so this
-			// is the one path that doesn't wait for a slot: the transport would serve the opens
-			// in the order we asked, which is oldest-first, exactly backwards for live media.
-			// Failing here drops the group and lets the next one compete for the next slot.
-			const stream = await Writer.tryOpen(this.#quic, {
-				cancel: unsubscribed,
-				version: this.#session.version,
-				waitUntilAvailable: false,
-			});
+			// Opens wait for stream credit in send order, and the place ranks this one against
+			// the subscription's other groups while it waits.
+			// Watch the group while the open waits, and release that watch once it settles.
+			const place = ranking.reserve(group.start, slice.skip);
+			const opened = Promise.withResolvers<void>();
+			let failure: Error | undefined;
+			const abandoned = givenUp
+				.write(() => opened.promise)
+				.then((stop) => {
+					failure = stop;
+				});
+			let stream: Writer | undefined;
+			try {
+				stream = await Writer.tryOpen(this.#quic, {
+					version: this.#session.version,
+					sendOrder: place.rank,
+					cancel: race([unsubscribed, abandoned, excluded.promise]),
+					group: true,
+				});
+			} finally {
+				opened.resolve();
+				place.release();
+			}
 			if (!stream) {
-				group.close(new Error("no stream slot"));
+				hooks.releaseGroupReader(group, failure ?? new Error("unsubscribed while waiting for a stream"));
 				return;
 			}
 			streams.opened += 1;
+			// A REQUEST_UPDATE re-ranks the subscription, so a group already on the wire follows it.
+			ranking.add(stream, group.start, slice.skip);
 
+			// Object 0 names the keys just below this group the track declared skipped, a
+			// best-effort drop signal; a stream starting past object 0 carries no object 0.
+			const groupGap = slice.skip === 0 ? hooks.skippedBelow(track, group.start) : 0n;
 			const header = new GroupMessage({
 				trackAlias: requestId,
-				groupId: group.sequence,
-				subGroupId: 0,
+				groupId: group.start,
+				subGroupId: 0n,
 				publisherPriority,
 				flags: {
-					// The object properties carry the timestamp, so there is nothing to write
-					// when the track declared no units to read one in.
-					hasExtensions: stamped,
+					// A timed track may emit TIMESTAMP_TIE on any frame, so carry extension lengths.
+					hasExtensions: groupGap > 0n || timescale !== undefined,
 					hasSubgroup: false,
 					hasSubgroupObject: false,
-					// A stream capped by the range stops before the group may end, so its FIN
-					// cannot claim END_OF_GROUP.
-					hasEnd: slice.until === undefined,
+					// A FIN never claims the group's end: an explicit END_OF_GROUP does, once the
+					// group finished, as in Rust.
+					hasEnd: false,
 					hasPriority: true,
 					// Only honest when the stream really starts at the group's first object;
-					// a trimmed head starts partway through.
+					// a trimmed head starts partway through. A timed slice past Object 0 may still
+					// start at frame 0, which its first read below settles.
 					firstObject: slice.skip === 0,
 				},
 			});
 
+			// A pause or the subscriber leaving resets the stream, even mid-write: a write
+			// parked on flow control would otherwise hold the pause's answer indefinitely.
+			// CANCELLED, as the draft asks of a reset the subscriber caused: 0 would read as our failure.
+			let left: StreamError | undefined;
+			const cancelled = unsubscribed.then(() => {
+				left = new StreamError(StreamCode.Cancel, { message: "unsubscribed while serving the group" });
+			});
+			// Either ends serving the group: made once, so each read and write races one promise for both.
+			const stopped = race([cancelled, excluded.promise]).then(() => false as const);
+			// The stream closing ends the read too, told apart from the group finishing. Made once,
+			// so a long group's reads all race the same promise.
+			const closed = stream.closed.then(() => false as const);
+			// A reset with no read left to race it is handled where the stream is.
+			closed.catch(() => {});
+			const write = async (op: () => Promise<unknown>) => {
+				const stop = await givenUp.write(op);
+				if (stop) throw stop;
+			};
+			// Writing the group stops for the pause too; the drain below answers it without a reset.
+			// One race covers the budget and both, rather than racing the budget's race again.
+			const send = async (op: () => Promise<unknown>) => {
+				const stop = await givenUp.write(op, stopped);
+				if (stop) throw stop;
+				if (left) throw left;
+				if (rangeError) throw rangeError;
+			};
+
 			try {
-				await hooks.guardGroup(group, () => header.encode(stream, this.#session.version));
-				// The first written object goes on the wire as its absolute id, so a trimmed
-				// head shows the true numbering rather than a silently renumbered group.
-				let first = true;
-				// The next object id that could be written, which starts at the filter rather
-				// than at zero. A backwards range (`startObject` above `endObject` in the same
-				// group) is empty, and starting here is what lets the check below see that
-				// before the read parks on an object the range already excludes.
+				const ids = timescale && new TimedIds(group.start, timescale);
+				// Reading from the filter's start drops the objects below it: they are outside the
+				// requested range, so skipping them is not a gap. A moq-timestamp ID follows the
+				// one before it, so a timed read walks from frame 0.
+				const readNext = () =>
+					race([hooks.readGroupFrame(group, false, ids ? 0 : slice.skip), closed, stopped]);
+				// A timed slice past Object 0 starts at frame 0 only when frame 0's ID reaches it, so its
+				// header waits on the first read, which the loop below then sends, as the Rust
+				// `describe` waits for a write. A slice that selects nothing needs no frame.
+				let held: { read: Awaited<ReturnType<typeof readNext>> } | undefined;
+				if (
+					timescale !== undefined &&
+					slice.skip > 0 &&
+					(slice.until === undefined || slice.until > slice.skip)
+				) {
+					const read = await readNext();
+					// Frame 0's ID counts from the group's start alone.
+					if (read && read.index === 0) {
+						const dts = BigInt(floorAt(read.frame.timestamp, timescale));
+						header.flags.firstObject =
+							timestampObjectId(group.start, undefined, dts).id >= BigInt(slice.skip);
+					}
+					held = { read };
+				}
+				await send(() => header.encode(stream, this.#session.version));
+				let priorObject: bigint | undefined;
 				let next = slice.skip;
+				// Whether the group finished, rather than the range or a stop ending the read.
+				let ended = false;
 
 				for (;;) {
 					// The filter ends inside this group: everything at `until` and beyond is
 					// outside the requested range, so stop without waiting for the group's end.
 					if (slice.until !== undefined && next >= slice.until) break;
 
-					// Reading from the filter's start drops the objects below it: they are outside
-					// the requested range, so skipping them is not a gap.
-					const read = await race([hooks.readGroupFrame(group, slice.skip), stream.closed]);
+					const read = held ? held.read : await readNext();
+					held = undefined;
+					if (left) throw left;
+					if (rangeError) throw rangeError;
+					if (read === undefined) ended = true;
 					if (!read) break;
-					next = read.sequence + 1;
-					if (slice.until !== undefined && read.sequence >= slice.until) {
-						read.complete();
-						break;
-					}
 
-					try {
-						const obj = new Frame({ payload: read.frame.payload, timestamp: read.frame.timestamp });
-						const delta = first ? read.sequence : 0;
-						first = false;
-						await hooks.guardGroup(group, () =>
-							obj.encode(stream, header.flags, timescale, this.#session.version, delta),
-						);
-					} finally {
-						read.complete();
-					}
+					const { id, tie } = ids ? ids.next(read) : { id: BigInt(read.index), tie: undefined };
+					next = Number(id) + 1;
+					if (slice.until !== undefined && Number(id) >= slice.until) break;
+					if (Number(id) < slice.skip) continue;
+
+					// A frame written in pieces streams its payload after the header.
+					const chunks = read.chunks;
+					const gap = read.index === 0 ? groupGap : undefined;
+					const obj = chunks?.size
+						? new Frame({ streamed: chunks.size, groupGap: gap, tie })
+						: new Frame({ payload: chunks ? new Uint8Array(0) : read.frame.payload, groupGap: gap, tie });
+					const delta = priorObject === undefined ? id : id - priorObject - 1n;
+					priorObject = id;
+					await send(() => obj.encode(stream, header.flags, this.#session.version, delta));
+					// Even an empty one: it is an object only once committed, and may still be aborted.
+					if (chunks) await send(() => sendPayload(chunks, (chunk) => stream.write(chunk), stream.closed));
+				}
+
+				// The track ends right after this group's last object, so the marker rides this
+				// stream rather than a separate one.
+				const last = ids ? ids.nextMin() : group.frameCount;
+				const end = hooks.subscriberEnd(track);
+				const inRange = last >= slice.skip && (slice.until === undefined || last < slice.until);
+				const marked = ended && inRange && end?.group === group.start && end.frame === group.frameCount;
+				// A finished group ends with END_OF_GROUP one past its last object, unless the
+				// END_OF_TRACK below marks that place or the range misses it: a filter starting
+				// past the group's end, or one stopping short of it.
+				if (ended && !marked && inRange) {
+					const endDelta = priorObject === undefined ? BigInt(last) : BigInt(last) - priorObject - 1n;
+					await send(() => new Frame().encode(stream, header.flags, this.#session.version, endDelta));
+				} else if (marked) {
+					const endDelta = priorObject === undefined ? BigInt(last) : BigInt(last) - priorObject - 1n;
+					await send(() =>
+						new Frame({ endOfTrack: true }).encode(stream, header.flags, this.#session.version, endDelta),
+					);
 				}
 
 				stream.close();
+				finished = true;
+				// The stream holds every byte it owes, so frames past a range's end failing upstream
+				// can no longer give it up: release the read, leaving the budget.
+				group.close();
+				// Its bytes still hold the connection until acknowledged, so a group gone stale
+				// meanwhile is reset like one still serving, as the Rust `GroupServe` does. Awaited
+				// even without a marker: PUBLISH_DONE waits on this group, so the track, whose
+				// timeline judges the budget, stays open until the stream settles.
+				const delivered = await race([
+					write(() => stream.closed).then(() => true),
+					unsubscribed.then(() => false),
+					excluded.promise.then(() => false),
+				]);
+				// Only a stream that closed cleanly delivered the marker: one reset after its FIN
+				// may not have, which leaves the standalone fallback in place, as in Rust.
+				if (marked) streams.terminalSent = delivered === true;
 			} catch (err: unknown) {
 				stream.reset(error(err));
+			} finally {
+				// A closed stream may still have data queued behind its FIN, so it keeps
+				// competing at its rank until the stream settles.
+				void stream.closed.catch(() => {}).then(() => ranking.remove(stream));
 			}
+		} catch (err: unknown) {
+			// A failed open has no stream to reset, but still ends only this group.
+			hooks.releaseGroupReader(group, error(err));
 		} finally {
+			changed();
+			givenUp.close();
 			group.close();
 		}
 	}
 
 	/**
-	 * Mark the track's end with an END_OF_TRACK object on its own stream, at object 0 of the
-	 * group that will never exist.
-	 *
-	 * The last group's stream has usually finished before the track ends, so the marker cannot
-	 * ride on it. A failure only costs the subscriber the early boundary.
+	 * Where the track ends on this subscription's wire: past the moq-timestamp ID of the last frame
+	 * before `final` when `timescale` is set, else `final` itself. Undefined when this copy cannot
+	 * prove that ID, which is no end to declare. Mirrors the Rust `wire_end`.
 	 */
+	#wireEnd(
+		track: TrackSubscriber,
+		final: TrackPosition,
+		timescale: Timescale | undefined,
+	): { group: bigint; object: number } | undefined {
+		if (!timescale || final.frame <= 0) return { group: final.group, object: final.frame };
+		const cached = hooks.cachedGroup(track, final.group);
+		if (!cached) return undefined;
+		try {
+			const settled = hooks.groupSettledFrames(cached);
+			// An empty finished group was delivered, moving the subscriber's live edge past it.
+			if (settled === 0) return { group: final.group + 1n, object: 0 };
+			const frame = settled === undefined ? final.frame : Math.min(final.frame, settled);
+			const id = hooks.groupTimedId(cached, frame - 1, timescale);
+			return id === undefined ? undefined : { group: final.group, object: Number(id) + 1 };
+		} finally {
+			cached.close();
+		}
+	}
+
+	/**
+	 * Whether a range ending at object `cap` of `group` reaches that group's last object, on this
+	 * subscription's wire. A timed group this copy cannot prove the last ID of doesn't.
+	 */
+	#objectCapReachesEnd(
+		track: TrackSubscriber,
+		group: bigint,
+		cap: bigint,
+		timescale: Timescale | undefined,
+	): boolean {
+		const cached = hooks.cachedGroup(track, group);
+		if (cached) {
+			try {
+				const count = hooks.groupSettledFrames(cached) ?? cached.frameCount;
+				if (count === 0) return true;
+				const last = timescale ? hooks.groupTimedId(cached, count - 1, timescale) : BigInt(count - 1);
+				return last !== undefined && cap >= last;
+			} finally {
+				cached.close();
+			}
+		}
+		const largest = hooks.objectLargest(track);
+		if (largest === undefined || largest.group < group) return true;
+		// An ordinal only bounds a moq-timestamp ID from below.
+		if (largest.group === group && !timescale) return cap >= BigInt(largest.frame);
+		return false;
+	}
+
+	/** Preserve the original terminal on a separate stream when its group already sent FIN. */
 	async #runEndOfTrack(options: {
 		requestId: bigint;
-		final: number;
+		group: bigint;
+		wireObject: number;
 		publisherPriority: number;
 		unsubscribed: Promise<void>;
 		streams: StreamCount;
 	}) {
-		const { requestId, final, publisherPriority, unsubscribed, streams } = options;
+		const { requestId, group, wireObject, publisherPriority, unsubscribed, streams } = options;
 		const version = this.#session.version;
 		const stream = await Writer.tryOpen(this.#quic, { cancel: unsubscribed, version }).catch(() => undefined);
 		if (!stream) return;
@@ -757,8 +1571,8 @@ export class Publisher {
 		try {
 			const header = new GroupMessage({
 				trackAlias: requestId,
-				groupId: final,
-				subGroupId: 0,
+				groupId: group,
+				subGroupId: 0n,
 				publisherPriority,
 				flags: {
 					hasExtensions: false,
@@ -766,11 +1580,11 @@ export class Publisher {
 					hasSubgroupObject: false,
 					hasEnd: false,
 					hasPriority: true,
-					firstObject: true,
+					firstObject: wireObject === 0,
 				},
 			});
 			await header.encode(stream, version);
-			await new Frame({ endOfTrack: true }).encode(stream, header.flags, Timescale.MILLI, version);
+			await new Frame({ endOfTrack: true }).encode(stream, header.flags, version, wireObject);
 			stream.close();
 		} catch (err: unknown) {
 			stream.reset(error(err));
@@ -778,15 +1592,15 @@ export class Publisher {
 	}
 
 	/**
-	 * Serve a draft-20 fill on its own fetch stream: the requested range, read from the
-	 * group cache, capped at the Largest Object snapshot.
+	 * Serve the largest group's head on its own draft-22 fetch stream.
 	 *
 	 * A fill is a promise once requested. An empty range opens no stream, but a range we
 	 * cannot serve still opens one and resets it right after the FETCH_HEADER, the draft's
 	 * fill-failure signal. Nothing here touches the subscription either way.
 	 */
 	async #runFill(options: RunFill) {
-		const { requestId, fill, cache, timescale, stamped, unsubscribed, streams } = options;
+		const { requestId, ranking, fill, cache, publisherPriority, unsubscribed, cancelled, streams, timescale } =
+			options;
 		const version = this.#session.version;
 
 		// Everything is inside the try so the cache fork is released on every path out,
@@ -795,27 +1609,55 @@ export class Publisher {
 		try {
 			if (fill.kind === "empty") return;
 
-			stream = await Writer.tryOpen(this.#quic, { cancel: unsubscribed, version });
+			// A fill we cannot serve is reset right after its header, so it needs no rank.
+			const key = fill.kind === "group" ? fill.start.group : undefined;
+			const object = fill.kind === "group" ? frameBound(fill.start.object) : 0;
+			stream = await Writer.tryOpen(this.#quic, {
+				cancel: unsubscribed,
+				version,
+				sendOrder: key === undefined ? undefined : ranking.rank(key, object),
+			});
 			if (!stream) {
 				console.debug(`fill stream failed to open: fill=${requestId}`);
 				return;
 			}
 			streams.opened += 1;
+			if (key !== undefined) ranking.add(stream, key, object);
 
-			await new FetchHeader({ requestId }).encode(stream, version);
+			await untilAborted(new FetchHeader({ requestId }).encode(stream, version), cancelled);
 
 			if (fill.kind !== "group") {
-				throw new Error("a fill spanning several groups is not supported");
+				throw new Error("fill is not supported");
 			}
 
-			const group = takeGroup(cache, Number(fill.sequence));
+			const out = new FetchWriter({ stream, version, priority: publisherPriority });
+			// Judged by the subscription's budget, as the Rust fill's fetched group is, so a fill
+			// parked on flow control or awaiting its acknowledgement gives up once it goes stale.
+			const group = hooks.judgedGroup(cache, fill.start.group);
+			if (!group) throw new NotFound("fill group unavailable");
+			const given = untilGivenUp(group, cancelled);
 			try {
-				await this.#writeFillGroup(stream, group, fill, timescale, stamped, unsubscribed);
+				await this.#writeFetchGroup({
+					out,
+					group,
+					slice: groupSlice(fill, group.start),
+					timescale,
+					cancelled: given.signal,
+				});
+				stream.close();
+				// The stream holds every byte it owes, so frames past its range failing upstream can
+				// no longer give it up: release the read, leaving the budget, as `#runGroup` does.
+				group.close();
+				// Its bytes still hold the connection until acknowledged, so a group gone stale
+				// meanwhile, or the subscriber leaving, resets it, as the Rust `RunFill` does.
+				await untilAborted(
+					stream.closed.catch(() => undefined),
+					given.signal,
+				);
 			} finally {
+				given.release();
 				group.close();
 			}
-
-			stream.close();
 			console.debug(`fill complete: fill=${requestId}`);
 		} catch (err: unknown) {
 			// A fill never fails the subscription; its own stream carries the failure.
@@ -823,165 +1665,219 @@ export class Publisher {
 			console.debug(`fill failed, resetting its stream: fill=${requestId} error=${reason(e)}`);
 			stream?.reset(e);
 		} finally {
+			// Ranked until it settles, like a group stream.
+			if (stream) {
+				const opened = stream;
+				void opened.closed.catch(() => {}).then(() => ranking.remove(opened));
+			}
 			cache.close();
 		}
 	}
 
 	/**
-	 * Write one cached group's frames as draft-20 fetch objects.
-	 *
-	 * The cap is the Largest Object snapshot: the group may keep growing, but everything
-	 * past the snapshot belongs to the subscription, not the fill.
+	 * Stream one group's selected objects for a FETCH or subscription fill.
+	 * A bound ends the response without waiting for the live group's end.
 	 */
-	async #writeFillGroup(
-		stream: Writer,
-		group: group.Consumer,
-		fill: FillGroup,
-		timescale: Timescale,
-		stamped: boolean,
-		unsubscribed: Promise<void>,
-	) {
-		let first = true;
-		let next = 0n;
+	async #writeFetchGroup({
+		out,
+		group,
+		slice,
+		timescale,
+		cancelled,
+	}: {
+		out: FetchWriter;
+		group: group.Consumer;
+		slice: GroupSlice;
+		timescale?: Timescale;
+		cancelled: AbortSignal;
+	}): Promise<void> {
+		let next = slice.skip;
+		const ids = timescale && new TimedIds(group.start, timescale);
 
 		// The subscriber leaving has to end the fill too. An absolute filter ending below the
 		// edge with no end object leaves `until` unset, so this reads until the group closes,
 		// which a still-open past group may never do. Watching only the fetch stream would
 		// then pin the group and the cache subscription behind it for the life of the track.
-		let left = false;
-		const cancelled = unsubscribed.then(() => {
-			left = true;
-			return undefined;
-		});
-
 		for (;;) {
 			// The group may keep growing, but everything at `until` and beyond belongs to the
 			// subscription, so stop without waiting for the group's end.
-			if (fill.until !== undefined && next >= fill.until) break;
+			if (slice.until !== undefined && next >= slice.until) break;
 
 			// Reading from the fill's start drops everything below it; see the same read in #runGroup.
-			const frame = await race([group.readFrameSequence({ from: Number(fill.skip) }), stream.closed, cancelled]);
-			if (left) throw new Error("unsubscribed before the fill finished");
-			if (!frame) break;
-			next = BigInt(frame.sequence) + 1n;
-			if (fill.until !== undefined && BigInt(frame.sequence) >= fill.until) break;
-
-			const obj = new FetchFrame({ payload: frame.payload, timestamp: stamped ? frame.timestamp : undefined });
-			await obj.encode(
-				stream,
-				{ group: Number(fill.sequence), object: frame.sequence, first },
-				timescale,
-				this.#session.version,
+			const frame = await untilAborted(
+				race([hooks.readGroupFrame(group, false, ids ? 0 : slice.skip), out.stream.closed]),
+				cancelled,
 			);
-			first = false;
+			if (!frame) break;
+			const timed = ids?.next(frame);
+			const oid = timed ? Number(timed.id) : frame.index;
+			const tie = timed?.tie;
+			next = oid + 1;
+			if (slice.until !== undefined && oid >= slice.until) break;
+			if (oid < slice.skip) continue;
+			await out.object(group.start, frame, cancelled, oid, tie);
 		}
+	}
+
+	/**
+	 * Close the session when our origin publishes a broadcast our grant does not cover;
+	 * see {@link enforceGrant}.
+	 *
+	 * @internal
+	 */
+	async runEnforce(setupAnswered: Promise<void>, auth?: AuthSession): Promise<void> {
+		await enforceGrant({ quic: this.#quic, advertised: this.#advertised, grant: this.#grant, setupAnswered, auth });
 	}
 
 	/**
 	 * Handles an incoming SUBSCRIBE_NAMESPACE on a bidi stream.
 	 *
-	 * Draft-16+ fills the stream with every visible match, independently of unsolicited
-	 * discovery. Draft-14/15 use PUBLISH_NAMESPACE requests instead and suppress matches
-	 * already announced on the unsolicited path. Hidden visibility applies to both.
+	 * On draft-16 and later every visible match is a NAMESPACE on this stream, whatever
+	 * the peer's SETUP said. A NAMESPACE is discovery, not a route, so a peer that also
+	 * hears the unsolicited PUBLISH_NAMESPACE still gets the match here.
 	 *
 	 * @internal
 	 */
-	async runSubscribeNamespace(msg: SubscribeNamespace, stream: Stream) {
+	runSubscribeNamespace(msg: SubscribeNamespace, stream: Stream): Promise<void> {
+		const request = new RequestStream(stream, this.#session, this.#quic);
+		return this.#withdrawal.track(request.serve(this.#runSubscribeNamespace(msg, request)));
+	}
+
+	async #runSubscribeNamespace(msg: SubscribeNamespace, request: RequestStream) {
+		if (Namespace.reserved(msg.namespace, this.#session.version)) {
+			await refuseReserved(request);
+			return;
+		}
+		if (this.#withdrawal.closing.peek()) return;
 		const version = this.#session.version;
-		const prefix = msg.namespace;
-		const legacy = version === Version.DRAFT_14 || version === Version.DRAFT_15;
+		let prefix = msg.namespace;
 
-		// Draft-14/15: the open PUBLISH_NAMESPACE request per advertised suffix.
-		const requests: Requests = new Map();
-
-		const ending = cancelled(stream, version);
+		const ending = request.ended;
+		const readUpdate = () =>
+			(async () => {
+				const framed = await request.next();
+				return { update: framed && (await namespaceUpdate(framed, version)) };
+			})().catch((err: unknown) => ({ error: error(err) }));
+		let updating: ReturnType<typeof readUpdate> | undefined = readUpdate();
 		try {
-			// Send OK response
-			if (version === Version.DRAFT_14) {
-				await stream.writer.u53(SubscribeNamespaceOk.id);
-				const ok = new SubscribeNamespaceOk({ requestId: msg.requestId });
-				await ok.encode(stream.writer, version);
-			} else {
-				await stream.writer.u53(RequestOk.id);
-				const ok = new RequestOk({
-					requestId: version === Version.DRAFT_15 || version === Version.DRAFT_16 ? msg.requestId : undefined,
-				});
-				await ok.encode(stream.writer, version);
-			}
+			const answer = async (activeCount?: number) => {
+				const parameters = new Parameters();
+				parameters.activeCount = activeCount;
+				await Message.write(request.writer, RequestOk.id, new RequestOk({ parameters }), version);
+			};
 
-			// Only legacy requests create another route; inline entries always fill the query.
-			// Hidden namespaces still require opt-in unless the prefix names them directly.
-			const carries = (covered: Path.Valid) =>
-				(!this.#hidden || msg.hidden || !hiddenBelow(prefix, covered)) &&
-				(!legacy || this.#requiresSolicitation || (this.#hidden && hiddenBelow(Path.empty(), covered)));
+			// MoQ Active Count: the OK counts what the first pass below sends, so it waits for
+			// that pass. Otherwise answer now.
+			let answered = !this.#activeCount;
+			if (answered) await answer();
+
+			// Hidden namespaces are left out unless the peer opted in (MoQ Hidden).
+			const visible = (covered: Path.Valid) => !this.#hidden || msg.hidden || !hiddenBelow(prefix, covered);
+			const carries = (covered: Path.Valid) => visible(covered) && this.#gate.allows(covered);
 
 			// Inline entries always land, and the receiver treats a repeated NAMESPACE as a
 			// replacement, so repricing one is just sending it again, a new original
-			// publisher included, as Rust does. Only a legacy PUBLISH_NAMESPACE request can
-			// be declined.
+			// publisher included, as Rust does.
 			const namespace = async (suffix: Path.Valid, snap: Advertised): Promise<Answer> => {
-				await stream.writer.u53(SubscribeNamespaceEntry.id);
-				const cluster = clusterFor(this.#advert, snap.route);
-				await new SubscribeNamespaceEntry({ suffix, cluster }).encode(stream.writer, version);
+				// MoQ Cluster puts the Parameters field on NAMESPACE.
+				const params = this.#advert !== undefined ? this.#params(snap.route) : undefined;
+				const entry = new SubscribeNamespaceEntry({ suffix, params });
+				await Message.write(request.writer, SubscribeNamespaceEntry.id, entry, version);
 				return "held";
 			};
-			const target: Target = legacy
-				? {
-						advertise: (suffix, snap) =>
-							this.#advertise(Path.join(prefix, suffix), requests, clusterFor(this.#advert, snap.route)),
-						update: (suffix, _snap, reprice) => this.#update(Path.join(prefix, suffix), requests, reprice),
-						withdraw: (suffix) => this.#withdraw(Path.join(prefix, suffix), requests),
-					}
-				: {
-						advertise: namespace,
-						update: namespace,
-						withdraw: async (suffix) => {
-							await stream.writer.u53(SubscribeNamespaceEntryDone.id);
-							await new SubscribeNamespaceEntryDone({ suffix }).encode(stream.writer, version);
-						},
-					};
+			const target: Target = {
+				advertise: namespace,
+				update: namespace,
+				held: () => undefined,
+				carry: () => undefined,
+				withdraw: async (suffix) => {
+					const done = new SubscribeNamespaceEntryDone({ suffix });
+					await Message.write(request.writer, SubscribeNamespaceEntryDone.id, done, version);
+				},
+			};
 
 			// Keyed by suffix, as the entries name them.
-			const ns: Namespaces = { active: new Map(), refused: new Map(), offered: new Map() };
+			const ns: Namespaces = { active: new Map(), refused: new Map(), offered: new Map(), reoffer: new Map() };
 			let retry = 0;
 
 			for (;;) {
 				// Subscribe BEFORE reconciling, for the same reason as
 				// {@link runPublishNamespaces}: a publish landing while an advertisement
 				// waits for its reply only notifies listeners already registered.
-				// TODO Make a better helper within Signals.
-				let dispose!: Dispose;
-				const changed = new Promise<Advertisements | undefined>((resolve) => {
-					dispose = this.#advertised.changed(resolve);
-				});
+				// A grant change re-diffs the same way, withdrawing what it no longer covers.
+				// The loop top re-reads the table, so an ended origin still stops it there.
+				// A token that ended leaves the request carrying it to be made again without.
+				const { changed, dispose } = nextChange(this.#advertised, this.#grant, this.#auth?.ended);
 
 				const advertised = this.#advertised.peek();
+				const root = this.#publish && wireOf(this.#publish).root;
+				const updated = advertised
+					? presented(prefix, advertised, carries, { root })
+					: new Map<Path.Valid, Advertised>();
+				// A fresh pass sends a NAMESPACE for every entry, ahead of any change.
+				if (!answered) {
+					answered = true;
+					await answer(updated.size);
+				}
 				if (!advertised) {
 					dispose();
 					break;
 				}
 
-				const outstanding = await this.#reconcile(ns, presented(prefix, advertised, carries), target);
+				const outstanding = await this.#reconcile(ns, updated, target);
+
 				retry = outstanding ? Math.min(retry ? retry * 2 : RETRY_BASE, RETRY_MAX) : 0;
 
 				// Wait for the next change, or for the peer to unsubscribe.
 				const next = await (retry
-					? race([changed, ending, retryAfter(retry).then(() => advertised)])
-					: race([changed, ending]));
+					? race([
+							changed,
+							this.#withdrawal.closing,
+							ending,
+							...(updating !== undefined ? [updating] : []),
+							retryAfter(retry).then(() => advertised),
+						])
+					: race([changed, this.#withdrawal.closing, ending, ...(updating !== undefined ? [updating] : [])]));
 				dispose();
-				if (!next) break;
+				if (!next || next === true) break;
+				if (typeof next === "object" && "error" in next) throw next.error;
+				if (typeof next === "object" && "update" in next) {
+					const update = next.update;
+					updating = undefined;
+					if (!update) continue;
+					this.#session.checkRequestId(update.requestId);
+					if (update.refused || (update.prefix !== undefined && Namespace.reserved(update.prefix, version))) {
+						await refuseUpdate(request.writer, version, "subscribe_namespace", {
+							condition: update.refused ?? "does_not_exist",
+							reasonPhrase: "namespace update refused",
+						});
+						break;
+					}
+					if (update.prefix !== undefined && update.prefix !== prefix) {
+						for (const suffix of ns.active.keys()) await target.withdraw(suffix);
+						ns.active.clear();
+						ns.offered.clear();
+						ns.refused.clear();
+						ns.reoffer.clear();
+						prefix = update.prefix;
+						// A new cursor starts its backoff fresh, as in Rust.
+						retry = 0;
+					}
+					await Message.write(request.writer, RequestOk.id, new RequestOk(), version);
+					updating = readUpdate();
+				}
 			}
 
-			stream.close();
+			request.close();
+			await request.writer.closed;
 		} catch (err: unknown) {
 			const e = error(err);
 			console.debug(`subscribe_namespace stream error: ${reason(e)}`);
-			stream.abort(e);
+			request.abort(e);
+			if (e instanceof ProtocolViolation || this.#withdrawal.closing.peek()) throw e;
 		} finally {
-			// This subscription's advertisements die with it.
-			for (const path of [...requests.keys()]) {
-				await this.#withdraw(path, requests);
-			}
+			// Closing stopped the read, which settles it.
+			await updating;
 		}
 	}
 
@@ -991,13 +1887,19 @@ export class Publisher {
 	 *
 	 * The peers that never send SUBSCRIBE_NAMESPACE are exactly the ones expecting a
 	 * publisher to announce itself, so announcing is the default. A peer that would
-	 * rather ask says so in its SETUP (MoQ Solicit) and this does nothing, leaving
-	 * {@link runSubscribeNamespace} to carry the advertisements instead. Modern peers
-	 * may also discover the namespace through an inline subscription fill.
+	 * rather ask says so in its SETUP (MoQ Solicit) and this does nothing.
+	 * {@link runSubscribeNamespace} also carries every match, so a peer that
+	 * did not ask hears each namespace both ways. A NAMESPACE is discovery only, not a
+	 * second route.
 	 *
 	 * @internal
 	 */
-	async runPublishNamespaces() {
+	runPublishNamespaces(): Promise<void> {
+		return this.#withdrawal.track(this.#runPublishNamespaces());
+	}
+
+	async #runPublishNamespaces() {
+		if (this.#withdrawal.closing.peek()) return;
 		if (this.#requiresSolicitation) {
 			// The peer asked to be told on request; runSubscribeNamespace answers it.
 			return;
@@ -1006,9 +1908,11 @@ export class Publisher {
 		// The open PUBLISH_NAMESPACE request per advertised path.
 		const requests: Requests = new Map();
 		const target: Target = {
-			advertise: (path, snap) => this.#advertise(path, requests, clusterFor(this.#advert, snap.route)),
+			advertise: (path, snap) => this.#advertise(path, requests, snap.route),
 			update: (path, _snap, reprice) => this.#update(path, requests, reprice),
 			withdraw: (path) => this.#withdraw(path, requests),
+			held: (path) => requests.get(path)?.auth,
+			carry: (auth) => this.#carry(auth),
 		};
 
 		// The origin outlives the session and its signal never ends, so this loop needs the
@@ -1024,7 +1928,10 @@ export class Publisher {
 		let dispose: Dispose | undefined;
 		try {
 			// Keyed by path.
-			const ns: Namespaces = { active: new Map(), refused: new Map(), offered: new Map() };
+			const ns: Namespaces = { active: new Map(), refused: new Map(), offered: new Map(), reoffer: new Map() };
+			// How long to stay away the next time the peer ends each advertisement while idle,
+			// and the identity that wait is about.
+			const lapses = new Map<Path.Valid, { snap: Advertised; wait: number }>();
 			let retry = 0;
 
 			for (;;) {
@@ -1032,11 +1939,23 @@ export class Publisher {
 				// for the peer's reply, and a publish that lands in that window notifies
 				// only the listeners already registered; one created afterwards would sleep
 				// through it and leave the namespace unadvertised until something unrelated
-				// changed.
-				// TODO Make a better helper within Signals.
-				const changed = new Promise<Advertisements | undefined>((resolve) => {
-					dispose = this.#advertised.changed(resolve);
-				});
+				// changed. A grant change re-diffs the same way, withdrawing what it no longer
+				// covers; the loop top re-reads the table, so an ended origin still stops it there.
+				// A token that ended leaves the request carrying it to be made again without.
+				const change = nextChange(this.#advertised, this.#grant, this.#auth?.ended, this.#lapsed);
+				dispose = change.dispose;
+
+				// The peer no longer holds a namespace whose request ended while idle. The wait
+				// before offering it again doubles each time, so a peer that ends every one it
+				// accepts sees them on a backoff rather than in a loop.
+				for (const [key, snap] of [...ns.active]) {
+					if (requests.has(key)) continue;
+					ns.active.delete(key);
+					const wait = lapses.get(key)?.wait ?? RETRY_BASE;
+					lapses.set(key, { snap, wait: Math.min(wait * 2, RETRY_MAX) });
+					ns.refused.set(key, now().saturatingAdd(Duration.millis(wait)));
+					ns.offered.set(key, snap);
+				}
 
 				const advertised = this.#advertised.peek();
 				if (!advertised) {
@@ -1046,9 +1965,16 @@ export class Publisher {
 
 				const updated = new Map<Path.Valid, Advertised>();
 				for (const [covered, candidates] of advertised) {
-					// Only peers that declared MoQ Hidden filter unsolicited discovery.
-					if ((this.#hidden && hiddenBelow(Path.empty(), covered)) || candidates.length === 0) continue;
-					updated.set(covered, candidates[0]);
+					// Only peers that declared MoQ Hidden filter unsolicited discovery, and
+					// nothing our grant does not cover reaches the peer at all.
+					if ((this.#hidden && hiddenBelow(Path.empty(), covered)) || !this.#gate.allows(covered)) continue;
+					const best = firstEligible(candidates);
+					if (best) updated.set(covered, best);
+				}
+				// Another broadcast at the path starts its backoff fresh, as a refusal does.
+				for (const [key, lapse] of lapses) {
+					const snap = updated.get(key);
+					if (snap === undefined || !sameIdentity(lapse.snap, snap)) lapses.delete(key);
 				}
 
 				const outstanding = await this.#reconcile(ns, updated, target);
@@ -1056,15 +1982,16 @@ export class Publisher {
 
 				// Wait for the next change, which has already fired if one landed above.
 				const next = await (retry
-					? race([changed, closed, retryAfter(retry).then(() => advertised)])
-					: race([changed, closed]));
+					? race([change.changed, this.#withdrawal.closing, closed, retryAfter(retry).then(() => advertised)])
+					: race([change.changed, this.#withdrawal.closing, closed]));
 				dispose?.();
-				if (!next) break;
+				if (!next || next === true) break;
 			}
 		} catch (err: unknown) {
 			// Nothing restarts this loop, so whatever got us here cost the session its
 			// discovery. Not a debug-level event.
 			console.warn(`publish_namespace loop failed: ${reason(error(err))}`);
+			if (this.#withdrawal.closing.peek()) throw err;
 		} finally {
 			dispose?.();
 			// Close out every open PUBLISH_NAMESPACE request.
@@ -1079,7 +2006,7 @@ export class Publisher {
 	 * whether anything it should hold is still missing and worth coming back for.
 	 *
 	 * Nothing the peer cannot see is sent, a reprice updates the namespace in place, and
-	 * anything else is withdrawn first so a republish reads as withdraw-then-advertise.
+	 * a changed identity is withdrawn before it is advertised again.
 	 * `ns` records what the peer holds rather than what we attempted: a declined
 	 * advertisement or update stays out of it, so the next turn offers it fresh instead
 	 * of believing it is already up.
@@ -1092,22 +2019,26 @@ export class Publisher {
 		// by rebuilding the watched entry.
 		for (const key of [...ns.refused.keys()]) {
 			const snap = updated.get(key);
-			if (snap === undefined || ns.offered.get(key) !== snap.identity) {
+			const offered = ns.offered.get(key);
+			// Another publisher identity is another broadcast too.
+			if (snap === undefined || offered === undefined || !sameIdentity(offered, snap)) {
 				ns.refused.delete(key);
 				ns.offered.delete(key);
+				ns.reoffer.delete(key);
 			}
 		}
 
 		const held = new Map(ns.active);
 		for (const [key, snap] of ns.active) {
-			if (change(this.#advert, snap, updated.get(key)) !== "restart") continue;
+			const next = updated.get(key);
+			if (this.#change(key, snap, next, target) !== "restart") continue;
 			await target.withdraw(key);
 			held.delete(key);
 		}
 
 		for (const [key, snap] of updated) {
 			const prev = held.get(key);
-			const diff = change(this.#advert, prev, snap);
+			const diff = this.#change(key, prev, snap, target);
 			if (diff === "same") continue;
 
 			let answer: Answer;
@@ -1123,35 +2054,72 @@ export class Publisher {
 				held.set(key, snap);
 				ns.refused.delete(key);
 				ns.offered.delete(key);
+				// Taken: the next refusal starts its wait over.
+				ns.reoffer.delete(key);
 			} else {
 				held.delete(key);
-				if (answer !== "dropped") {
+				if (answer === "declined") {
+					// The wait doubles each time, so a peer that could not take the name yet is
+					// asked again soon, and one that never wants it once a REOFFER_MAX.
+					const wait = ns.reoffer.get(key) ?? REOFFER_BASE;
+					ns.reoffer.set(key, Math.min(wait * 2, REOFFER_MAX));
+					ns.refused.set(key, now().saturatingAdd(Duration.millis(wait)));
+					ns.offered.set(key, snap);
+				} else if (answer !== "dropped") {
 					ns.refused.set(key, answer);
-					ns.offered.set(key, snap.identity);
+					ns.offered.set(key, snap);
 				}
 			}
 		}
 
 		ns.active = held;
 
-		// Whatever we wanted up and could not get up. Stream credit freeing, a transient
-		// failure clearing, or the peer starting to answer raises no signal of its own, so
-		// the only way back is to ask again on a timer.
+		// Keep the backoff only for a peer refusal that permits another offer. Local
+		// credit failures and unanswered requests are terminal for this broadcast identity.
 		return [...updated].some(
-			([key, snap]) => change(this.#advert, held.get(key), snap) !== "same" && this.#pending(key, ns.refused),
+			([key, snap]) =>
+				this.#change(key, held.get(key), snap, target) !== "same" && this.#pending(key, ns.refused),
 		);
+	}
+
+	/**
+	 * What it takes to move the peer from `held` to `next` at `key`: {@link change}, plus
+	 * the token the request carries.
+	 *
+	 * moq-transport renames a request's token with REQUEST_UPDATE, but cannot name one on a
+	 * request that had none, nor drop one: those withdraw the request and make it again.
+	 */
+	#change(
+		key: Path.Valid,
+		held: Advertised | undefined,
+		next: Advertised | undefined,
+		target: Target,
+	): "same" | "restart" | Reprice {
+		const diff = change(this.#advert, held, next);
+		if (diff === "restart" || held === undefined || next === undefined) return diff;
+		const from = target.held(key);
+		const to = target.carry(next.route.auth);
+		if (from === to) return diff;
+		if (from === undefined || to === undefined) return "restart";
+		return { ...(diff === "same" ? {} : diff), token: to };
+	}
+
+	/** `auth` when a request of this session can carry it. */
+	#carry(auth: Credential | undefined): Credential | undefined {
+		return this.#auth?.carried(auth) === undefined ? undefined : auth;
 	}
 
 	/**
 	 * Whether a namespace may be offered to the peer right now.
 	 *
-	 * A peer that asked never to be offered it again means it, whatever brought us back;
-	 * one that named a minimum wait gets it, even when our own backoff comes round sooner.
+	 * A refusal there is no coming back from stays one, whatever brought us back; a peer
+	 * that named a minimum wait gets it, even when our own backoff comes round sooner, and
+	 * so does one that asked not to be offered the namespace again (see {@link Answer}).
 	 */
 	#offerable(key: Path.Valid, refused: Map<Path.Valid, Refused>): boolean {
 		const entry = refused.get(key);
 		if (entry === undefined) return true;
-		return entry !== "never" && Date.now() >= entry;
+		return entry !== "never" && now().ge(entry);
 	}
 
 	/**
@@ -1160,7 +2128,8 @@ export class Publisher {
 	 * Distinct from {@link offerable}, and the difference is what arms the retry: a
 	 * namespace waiting out a minimum is not offerable yet but is still pending, and
 	 * gating the timer on offerable instead would disarm it for exactly the wait it is
-	 * supposed to be counting. Only a refusal that forbids retrying ends it.
+	 * supposed to be counting. A terminal local failure or a refusal past the clock's range
+	 * ends it.
 	 */
 	#pending(key: Path.Valid, refused: Map<Path.Valid, Refused>): boolean {
 		return refused.get(key) !== "never";
@@ -1168,15 +2137,19 @@ export class Publisher {
 
 	/**
 	 * What a REQUEST_ERROR's retry interval, in milliseconds, says about re-offering the
-	 * namespace.
-	 *
-	 * Draft-14/15 carry no such field, so a 0 there says nothing and our own backoff
-	 * stands; everywhere else 0 means the peer does not want this again.
+	 * namespace: 0 means the peer does not want this again, which the caller turns into a
+	 * long wait, and an interval past the clock's range has no coming back.
 	 */
 	#refusal(err: RequestError): Answer {
-		const version = this.#session.version;
-		if (version === Version.DRAFT_14 || version === Version.DRAFT_15) return "dropped";
-		return err.retryInterval === 0n ? "never" : Date.now() + Number(err.retryInterval);
+		if (err.retryInterval === 0n) return "declined";
+		return now().checkedAdd(Duration.millis(toNumber(err.retryInterval))) ?? "never";
+	}
+
+	/**
+	 * The extension parameters an advertisement of `route` carries.
+	 */
+	#params(route: WireRoute): AdvertParams {
+		return { cluster: clusterFor(this.#advert, route) };
 	}
 
 	/**
@@ -1184,37 +2157,35 @@ export class Publisher {
 	 * is logged and skipped: a peer that wants none of this rejects each one and stays
 	 * connected.
 	 */
-	async #advertise(
-		path: Path.Valid,
-		requests: Requests,
-		cluster: Cluster.Advert | undefined = this.#advert,
-	): Promise<Answer> {
+	async #advertise(path: Path.Valid, requests: Requests, route: WireRoute): Promise<Answer> {
+		const params = this.#params(route);
+		const auth = this.#carry(route.auth);
 		const requestId = await this.#session.nextRequestId();
 		if (requestId === undefined) return "dropped";
 
 		// Opening is inside the try because it fails like any other advertisement does:
 		// a peer out of stream credit rejects here, and letting that escape would unwind
 		// the announce loop and take discovery down for the whole session, rather than
-		// costing this one namespace a turn.
-		let request: Stream | undefined;
+		// leaving this one namespace unadvertised.
+		let request: RequestStream | undefined;
 		try {
-			request = await this.#session.openBi();
-			const stream = request;
-
-			// Bounded, like the subscriber's own request: the loop is single-threaded over
-			// advertisements, so a peer that takes the stream and answers nothing strands
-			// every publish and withdrawal behind it. Timing out costs this namespace a
-			// turn and leaves it outstanding, which the retry above re-offers.
-			const answer = await withTimeout(
+			const deadline = new Deadline(Duration.millis(ADVERTISE_TIMEOUT_MS));
+			const answer = await deadline.wait(
 				(async (): Promise<Answer> => {
-					await stream.writer.u53(PublishNamespace.id);
-					const msg = new PublishNamespace({ requestId, trackNamespace: path, cluster });
-					await msg.encode(stream.writer, this.#session.version);
+					const opened = await RequestStream.open(this.#session, deadline, { quic: this.#quic });
+					request = opened;
+					const version = this.#session.version;
+					const token = this.#auth?.carried(auth);
+					const msg = new PublishNamespace({ requestId, trackNamespace: path, params, token });
+					await deadline.send(opened, async () => {
+						await Message.write(opened.writer, PublishNamespace.id, msg, version);
+					});
 
-					// Read response (RequestOk and PublishNamespaceOk share 0x07)
-					const respTypeId = await stream.reader.u53();
-					if (respTypeId === RequestError.id) {
-						const err = await RequestError.decode(stream.reader, this.#session.version);
+					// Read response
+					const response = await opened.next();
+					if (response === undefined) throw new Error("advertisement ended before its response");
+					if (response.type === RequestError.id) {
+						const err = await RequestError.decode(response.reader, this.#session.version);
 						const why = requestReason(
 							err.errorCode,
 							err.reasonPhrase,
@@ -1222,33 +2193,71 @@ export class Publisher {
 							this.#session.version,
 						);
 						console.warn(`announce refused: broadcast=${path} error=${why}`);
-						stream.abort(new Error(`PublishNamespace rejected: ${why}`));
+						opened.abort(new Error(`PublishNamespace rejected: ${why}`));
 						return this.#refusal(err);
 					}
-					if (respTypeId !== RequestOk.id) {
-						throw new Error(`PublishNamespace rejected: typeId=0x${respTypeId.toString(16)}`);
+					if (response.type !== RequestOk.id) {
+						throw new Error(`PublishNamespace rejected: typeId=0x${response.type.toString(16)}`);
 					}
 					// Draft-14 sends PublishNamespaceOk (requestId only, no parameters)
-					if (this.#session.version === Version.DRAFT_14) {
-						await PublishNamespaceOk.decode(stream.reader, this.#session.version);
-					} else {
-						await RequestOk.decode(stream.reader, this.#session.version);
-					}
+					this.#answered(await RequestOk.decode(response.reader, this.#session.version));
 					return "held";
 				})(),
-				ADVERTISE_TIMEOUT_MS,
-				`advertisement timed out after ${ADVERTISE_TIMEOUT_MS}ms waiting for the peer's answer`,
 			);
 
-			if (answer === "held") requests.set(path, { path, requestId, stream });
+			if (answer === "held" && request) {
+				const held: NamespaceRequest = { path, requestId, stream: request, auth };
+				requests.set(path, held);
+				held.reply = this.#readAdvertisement(held, requests);
+			}
 			return answer;
 		} catch (err: unknown) {
 			// The peer never answered the advertisement: a control timeout, not late content.
 			const e = err instanceof TimeoutError ? controlTimeout(err) : error(err);
 			console.warn(`announce failed: broadcast=${path} error=${reason(e)}`);
 			request?.abort(e);
-			return "dropped";
+			return e instanceof StreamError && e.code === StreamCode.ControlTimeout ? "never" : "dropped";
 		}
+	}
+
+	/**
+	 * Keep reading while an advertisement is idle, so GOAWAY validation never waits for an
+	 * update. A stream that ends while idle drops the request, and the announce loop re-offers it
+	 * after a backoff.
+	 */
+	#readAdvertisement(request: NamespaceRequest, requests: Requests): Promise<Framed | undefined> {
+		const reply = request.stream.next().then((framed) => {
+			if (framed !== undefined && !request.updating)
+				throw new ProtocolViolation("unexpected message on an idle advertisement");
+			return framed;
+		});
+		// A later update consumes an answer; an end is acted on as soon as it arrives.
+		void reply.then(
+			(framed) => framed === undefined && this.#lapse(request, requests),
+			(err: unknown) => {
+				if (err instanceof ProtocolViolation) request.stream.abort(err);
+				this.#lapse(request, requests);
+			},
+		);
+		return reply;
+	}
+
+	/** Drop an idle advertisement whose stream ended, unless an update already took it over. */
+	#lapse(request: NamespaceRequest, requests: Requests) {
+		if (request.updating || requests.get(request.path) !== request) return;
+		requests.delete(request.path);
+		request.stream.abort(new StreamError(StreamCode.Cancel, { message: "advertisement ended" }));
+		this.#lapsed.update((n) => n + 1);
+	}
+
+	/**
+	 * Check a REQUEST_OK answering a PUBLISH_NAMESPACE. ACTIVE_COUNT only answers
+	 * SUBSCRIBE_NAMESPACE (MoQ Active Count), and reading one too large to hold throws the
+	 * same violation.
+	 */
+	#answered(ok: RequestOk) {
+		if (ok.parameters.activeCount !== undefined)
+			throw new ProtocolViolation("ACTIVE_COUNT on a PUBLISH_NAMESPACE answer");
 	}
 
 	/**
@@ -1259,20 +2268,21 @@ export class Publisher {
 	 * MAX_REQUEST_UPDATES the peer set without reading it; a change landing meanwhile waits
 	 * for the next turn. The answer decides whether the peer still holds the namespace: a
 	 * REQUEST_ERROR closes the peer's side and withdraws the advertisement, so ours is
-	 * finished too, and an unanswered update is dropped abruptly, since a peer that ignored
-	 * it cannot be assumed to hold either price. Either way the retry re-offers it fresh.
+	 * finished too, and an unanswered update is dropped, since a peer that
+	 * ignored it cannot be assumed to hold either price. Either way the retry re-offers it fresh.
 	 *
 	 * A different original publisher is an update like any other: the receiver drains what
 	 * it already serves from the old one and never splices the two.
 	 */
-	async #update(path: Path.Valid, requests: Requests, { from, to }: Reprice): Promise<Answer> {
+	async #update(path: Path.Valid, requests: Requests, { from, to, token: auth }: Reprice): Promise<Answer> {
 		const request = requests.get(path);
 		if (!request) return "dropped";
 
 		const update: Cluster.Update = {
-			hops: sameHops(from.hops, to.hops) ? undefined : to.hops,
-			cost: from.cost === to.cost ? undefined : to.cost,
+			hops: from && to && !sameHops(from.hops, to.hops) ? to.hops : undefined,
+			cost: from && to && from.cost !== to.cost ? to.cost : undefined,
 		};
+		const token = auth && this.#auth?.carried(auth);
 		const version = this.#session.version;
 		let answer: Answer;
 		try {
@@ -1281,24 +2291,28 @@ export class Publisher {
 
 			answer = await withTimeout(
 				(async (): Promise<Answer> => {
-					const { writer, reader } = request.stream;
-					await writer.u53(PublishNamespaceUpdate.id);
-					await new PublishNamespaceUpdate({ requestId, update }).encode(writer, version);
+					const writer = request.stream.writer;
+					request.updating = true;
+					const msg = new PublishNamespaceUpdate({ requestId, update, token });
+					await Message.write(writer, PublishNamespaceUpdate.id, msg, version);
 
-					const typeId = await reader.u53();
-					if (typeId === RequestError.id) {
-						const err = await RequestError.decode(reader, version);
+					const response = await (request.reply ?? request.stream.next());
+					if (response === undefined) throw new Error("advertisement ended before its update response");
+					if (response.type === RequestError.id) {
+						const err = await RequestError.decode(response.reader, version);
 						const why = requestReason(err.errorCode, err.reasonPhrase, "publish_namespace", version);
 						console.warn(`publish_namespace update refused: broadcast=${path} error=${why}`);
 						return this.#refusal(err);
 					}
-					if (typeId !== RequestOk.id) {
-						throw new Error(`unexpected answer to the update: typeId=0x${typeId.toString(16)}`);
+					if (response.type !== RequestOk.id) {
+						throw new Error(`unexpected answer to the update: typeId=0x${response.type.toString(16)}`);
 					}
-					await RequestOk.decode(reader, version);
+					this.#answered(await RequestOk.decode(response.reader, version));
+					request.updating = false;
+					request.reply = this.#readAdvertisement(request, requests);
 					return "held";
 				})(),
-				ADVERTISE_TIMEOUT_MS,
+				ADVERTISE_TIMEOUT,
 				`update timed out after ${ADVERTISE_TIMEOUT_MS}ms waiting for the peer's answer`,
 			);
 		} catch (err: unknown) {
@@ -1309,99 +2323,185 @@ export class Publisher {
 			return "dropped";
 		}
 
-		// The peer may already have closed out a refused request. Ending it again is the
-		// withdrawal finishing, not a reason to end the loop.
-		if (answer !== "held") await this.#withdraw(path, requests).catch(() => undefined);
+		if (answer === "held") {
+			if (auth) request.auth = auth;
+			return answer;
+		}
+		// The peer already closed out a refused request, and its STOP_SENDING can
+		// reject the wait on our FIN. That is the withdrawal finishing, not a reason to end
+		// the loop.
+		await this.#withdraw(path, requests).catch(() => undefined);
 		return answer;
 	}
 
-	/**
-	 * End a namespace's PUBLISH_NAMESPACE request: PUBLISH_NAMESPACE_DONE then FIN before
-	 * draft-17, a cancel in both directions after. Neither waits on the peer.
-	 */
 	async #withdraw(path: Path.Valid, requests: Requests) {
 		const request = requests.get(path);
 		if (!request) return;
 		requests.delete(path);
+		await this.#end(request);
+	}
 
-		// Draft-17+ withdraws by cancelling the request in both directions; a FIN is only
-		// allowed to end SUBSCRIBE_NAMESPACE and SUBSCRIBE_TRACKS.
+	/**
+	 * Withdraw one PUBLISH_NAMESPACE request, already out of its map, by cancelling it in both
+	 * directions: a FIN is only allowed to end SUBSCRIBE_NAMESPACE and SUBSCRIBE_TRACKS.
+	 */
+	async #end(request: NamespaceRequest) {
+		request.stream.abort(new StreamError(StreamCode.Cancel, { message: "withdrawn" }));
+	}
+
+	/**
+	 * Answers an incoming TRACK_STATUS with what a SUBSCRIBE_OK for the track would carry,
+	 * without subscribing.
+	 *
+	 * The track resolves as it would for a SUBSCRIBE, dynamic handlers included, and the
+	 * answer waits on its info. The Largest Location is whatever the cache holds now.
+	 *
+	 * @internal
+	 */
+	runTrackStatusRequest(msg: TrackStatusRequest, stream: Stream): Promise<void> {
+		// Nothing can follow a TRACK_STATUS, so a FIN only ends the requester's input; a reset or
+		// STOP_SENDING withdraws it.
+		const request = new RequestStream(stream, this.#session, this.#quic, { finCancels: false });
+		return request.serve(this.#runTrackStatusRequest(msg, request));
+	}
+
+	async #runTrackStatusRequest(msg: TrackStatusRequest, request: RequestStream) {
+		if (Namespace.reserved(msg.trackNamespace, this.#session.version)) {
+			await refuseReserved(request);
+			return;
+		}
 		const version = this.#session.version;
-		if (version !== Version.DRAFT_14 && version !== Version.DRAFT_15 && version !== Version.DRAFT_16) {
-			request.stream.abort(new StreamError(StreamCode.Cancel, { message: "withdrawn" }));
+		const name = msg.trackNamespace;
+		const denied: Refusal = { condition: "unauthorized", reasonPhrase: "not granted" };
+
+		// Answer only for what our grant lets us publish. Checked before the track resolves,
+		// so a denied request never reaches the origin.
+		if (!this.#gate.allows(name)) {
+			await request.refuse("track_status", denied);
 			return;
 		}
 
+		// Holds the track wanted until the answer is out. The requester leaving is owed
+		// nothing, and lets go of the broadcast and track lookups.
+		const hold = new AbortController();
+		const cancel = new StreamError(StreamCode.Cancel, { message: "cancel" });
+		void request.ended.then(() => hold.abort(cancel));
+		// Nothing may follow the request.
+		void request.next().then(
+			(framed) => framed && request.abort(new ProtocolViolation("unexpected request stream message")),
+			// The request ended, which the hold already heard.
+			() => undefined,
+		);
+
+		// A grant that narrows abandons the lookup, and resets an answer the transport has
+		// not taken yet rather than delivering it.
+		let answering = false;
+		const watch = this.#gate.watch(name, () => {
+			hold.abort();
+			if (answering) request.abort(unauthorized(name));
+		});
+
 		try {
-			await request.stream.writer.u53(PublishNamespaceDone.id);
-			const done = new PublishNamespaceDone({ trackNamespace: request.path, requestId: request.requestId });
-			await done.encode(request.stream.writer, version);
-		} catch {
-			// Stream might already be closed
+			let answer: TrackStatusOk;
+			try {
+				const broadcast = await this.#resolve(name, hold.signal);
+				const info = await wireOf(broadcast).resolveTrackInfo(msg.trackName, hold.signal);
+				const timescale = info.timescale ?? undefined;
+				const largest = wireOf(broadcast).largest(msg.trackName, timescale);
+				answer = new TrackStatusOk({
+					largest: largest && { groupId: largest.group, objectId: BigInt(largest.frame) },
+					properties: trackProperties(info, msg.propertiesWanted),
+				});
+			} catch (err: unknown) {
+				if (hold.signal.reason === cancel) {
+					request.abort(cancel);
+					return;
+				}
+				const refusal = !this.#gate.allows(name) ? denied : this.#failed(err);
+				await request.refuse("track_status", refusal);
+				return;
+			}
+
+			answering = true;
+			await Message.write(request.writer, TrackStatusOk.id, answer, version);
+			// The answer is all this stream carries.
+			request.close();
+			await request.writer.closed.catch(() => undefined);
+		} finally {
+			watch.dispose();
+			hold.abort();
 		}
-		request.stream.close();
 	}
 
-	/**
-	 * Handles an incoming TRACK_STATUS_REQUEST on a bidi stream.
-	 *
-	 * @internal
-	 */
-	async runTrackStatusRequest(msg: TrackStatusRequest, stream: Stream) {
-		// TRACK_STATUS_ERROR is 0x0f on draft-14.
-		await this.#refuseUnsupported(stream, msg.requestId, "track_status", 0x0f, "TRACK_STATUS is not supported");
-	}
-
-	/**
-	 * Refuses an incoming SUBSCRIBE_TRACKS (draft-18+): we never send the PUBLISH it asks for.
-	 * The reply carries no Request ID, so the message body is left unread.
-	 *
-	 * @internal
-	 */
-	async runSubscribeTracks(stream: Stream) {
+	async #subscriptionUpdate(framed: Framed): Promise<{ params: Parameters; requestId: bigint }> {
 		const version = this.#session.version;
-		await stream.writer.u53(RequestError.id);
-		await new RequestError({
-			errorCode: toRequestCode("not_supported", "subscribe_namespace", version),
-			reasonPhrase: "SUBSCRIBE_TRACKS is not supported",
-		}).encode(stream.writer, version);
-		stream.close();
+		const update = await Message.decode(framed.reader, async (body) => {
+			const requestId = await body.u62();
+			this.#session.checkRequestId(requestId);
+			const params = await Parameters.decode(body, version, "request-update");
+			return { params, requestId };
+		});
+		if (update.params.trackPropertyFilter)
+			throw new ProtocolViolation("TRACK_PROPERTY_FILTER is only allowed on SUBSCRIBE_TRACKS updates");
+		return update;
 	}
 
-	/**
-	 * Handles an incoming FETCH on a bidi stream. We serve none.
-	 *
-	 * @internal
-	 */
-	async runFetch(msg: Fetch, stream: Stream) {
-		await this.#refuseUnsupported(stream, msg.requestId, "fetch", FetchError.id, "FETCH is not supported");
+	/** End a subscription whose update failed. */
+	async #publishFailed(request: RequestStream, streams: StreamCount) {
+		await Message.write(
+			request.writer,
+			PublishDone.id,
+			new PublishDone({
+				statusCode: PublishDoneStatus.UPDATE_FAILED,
+				streamCount: BigInt(streams.opened),
+				reasonPhrase: "update failed",
+			}),
+			this.#session.version,
+		);
 	}
 
-	/**
-	 * Refuse a request NOT_SUPPORTED. Draft-14 gives each request its own error message,
-	 * `errorId14`, with the SUBSCRIBE_ERROR body; later drafts use REQUEST_ERROR.
-	 */
-	async #refuseUnsupported(
-		stream: Stream,
-		requestId: bigint,
-		kind: RequestKind,
-		errorId14: number,
-		reasonPhrase: string,
-	) {
-		const version = this.#session.version;
-		const errorCode = toRequestCode("not_supported", kind, version);
-		if (version === Version.DRAFT_14) {
-			await stream.writer.u53(errorId14);
-			await new SubscribeError({ requestId, errorCode, reasonPhrase }).encode(stream.writer, version);
-		} else {
-			await stream.writer.u53(RequestError.id);
-			await new RequestError({
-				requestId: version === Version.DRAFT_15 || version === Version.DRAFT_16 ? requestId : undefined,
-				errorCode,
-				reasonPhrase,
-			}).encode(stream.writer, version);
+	#applyPublished(msg: Subscribe, params: Parameters) {
+		msg.subscriberPriority = params.subscriberPriority ?? msg.subscriberPriority;
+		msg.groupOrder =
+			params.groupOrder === undefined
+				? msg.groupOrder
+				: params.groupOrder === GroupOrder.Ascending
+					? "ascending"
+					: "descending";
+		msg.filter = params.subscriptionFilter ?? msg.filter;
+		try {
+			msg.fill = params.fillParameters
+				? Filter.decodeFill(params.fillParameters, this.#session.version)
+				: undefined;
+		} catch (err) {
+			throw malformed(err, "FILL_PARAMETERS");
 		}
-		stream.close();
+	}
+
+	/**
+	 * What a request that failed to resolve is refused with. A missing publisher a rendezvous
+	 * waited for is a timeout, which, like Rust's `rendezvous_error`, invites no retry.
+	 */
+	#failed(err: unknown, wait = false, resolved = false): Refusal {
+		const e = error(err);
+		const reasonPhrase = reason(e);
+		const missing =
+			e instanceof StreamError &&
+			(e.code === StreamCode.Unroutable || (e.code === StreamCode.NotFound && !resolved));
+		if (wait && missing) return { condition: "timeout", reasonPhrase };
+		return { condition: refusedAs(e), reasonPhrase, retryable: routeFailed(e) };
+	}
+
+	/**
+	 * Resolve the broadcast a request names for serving: a local publish, or else the
+	 * origin's routes and dynamic handlers. Rejects with the abort once `signal` aborts.
+	 */
+	async #resolve(name: Path.Valid, signal: AbortSignal): Promise<broadcast.Consumer> {
+		const broadcast =
+			this.#publish &&
+			(wireOf(this.#publish).local(name) ?? (await wireOf(this.#publish).demand(name, undefined, signal)));
+		if (!broadcast) throw new NotFound(`broadcast ${name}`);
+		return broadcast;
 	}
 }
 
@@ -1426,7 +2526,7 @@ interface EndLocation {
  * the fill cap, and the advertised LARGEST_OBJECT all agree on where it is.
  */
 interface LiveEdge {
-	/** The newest group sequence, absent before any group exists. */
+	/** The newest group key, absent before any group exists. */
 	latest?: bigint;
 
 	/**
@@ -1450,9 +2550,174 @@ interface ServeRange {
 
 	/**
 	 * Where the range ends, inclusive, or open ended when absent. The subscription stays open
-	 * once the range is exhausted; draft-20 removed the notion of a filter ending one.
+	 * once the range is exhausted; draft-22 has no notion of a filter ending one.
 	 */
 	end?: EndLocation;
+}
+
+// A filter keeps its peer-chosen Object IDs as bigint. Its derived frame selection
+// bound can stop at the model's count ceiling: no object exists at or above it,
+// so clamping either a skip or an exclusive end selects exactly the same frames.
+function frameBound(object: bigint): number {
+	return object > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(object);
+}
+
+/** Write one group's fetch objects, inheriting the first object's priority. */
+class FetchWriter {
+	readonly stream: Writer;
+	readonly #version: IetfVersion;
+	/** The track's Publisher Priority on the wire, which the first object states for all. */
+	readonly #priority: number;
+	#written = false;
+	#previousObject?: number;
+
+	constructor({ stream, version, priority }: { stream: Writer; version: IetfVersion; priority: number }) {
+		this.stream = stream;
+		this.#version = version;
+		this.#priority = priority;
+	}
+
+	/** Write `read` of group `key`, following the prior object of that group, if any. */
+	async object(
+		key: bigint,
+		read: ReadGroupFrame,
+		stop: AbortSignal,
+		object = read.index,
+		tie?: bigint,
+	): Promise<void> {
+		const chunks = read.chunks;
+		const obj = new FetchFrame({
+			payload: chunks ? undefined : read.frame.payload,
+			streamed: chunks?.size || undefined,
+			priority: this.#priority,
+			tie,
+		});
+		const position = {
+			group: key,
+			object,
+			first: !this.#written,
+			previousObject: this.#previousObject,
+		};
+		await untilAborted(obj.encode(this.stream, position, this.#version), stop);
+		// Even an empty payload: the object exists only once committed, and may still be aborted.
+		if (chunks)
+			await untilAborted(
+				sendPayload(chunks, (chunk) => this.stream.write(chunk), this.stream.closed),
+				stop,
+			);
+		this.#written = true;
+		this.#previousObject = object;
+	}
+}
+
+/**
+ * `signal`, also aborted with why `group` was given up: its copy failed with no route to continue
+ * it, it was evicted, or it expired. A write parked on flow control never reads the group, so
+ * without this a FETCH would hold its reader until the request ends. Release once nothing is
+ * left to write.
+ */
+function untilGivenUp(group: group.Consumer, signal: AbortSignal): { signal: AbortSignal; release(): void } {
+	const givenUp = new GivenUp(group);
+	const failed = new AbortController();
+	const released = Promise.withResolvers<void>();
+	void givenUp
+		.write(() => released.promise)
+		.then((reason) => {
+			if (reason) failed.abort(reason);
+		});
+	return {
+		signal: AbortSignal.any([signal, failed.signal]),
+		release: () => {
+			givenUp.close();
+			released.resolve();
+		},
+	};
+}
+
+/**
+ * The Track Properties a SUBSCRIBE_OK, TRACK_STATUS, or FETCH_OK answers with.
+ *
+ * @internal Exported for tests.
+ */
+export function trackProperties(info: Info, wanted: boolean): Properties.Properties {
+	// INCLUDE_PROPERTIES=0. The block stays present but empty.
+	if (!wanted) return {};
+	// ID_TIMESCALE declares the units of the track's Group IDs, which are its groups' starts.
+	return {
+		// An untimed track declares none, so it stays untimed downstream.
+		timescale: info.timescale ?? undefined,
+		priority: toWire(info.priority),
+		// The publisher's default, newest first.
+		groupOrder: Properties.DESCENDING,
+		// No MAX_CACHE_DURATION: our max age expires only superseded groups, while that
+		// property expires every object, the newest included, after the given time.
+	};
+}
+
+/** Read within a fixed filter, ending at its cap once the track itself finishes. */
+async function servingGroup(track: TrackSubscriber): Promise<group.Consumer | undefined> {
+	for (;;) {
+		const recv = hooks.tryRecvGroup(track, false);
+		if (recv.kind === "group") return recv.group;
+		if (recv.kind === "error") throw recv.error;
+		// A boundary only follows the source's real end. Its cached excluded groups
+		// cannot delay PUBLISH_DONE; while the source is live the cursor reports idle.
+		if (recv.kind === "done" || recv.kind === "boundary") return undefined;
+		if (recv.kind === "drop") continue;
+		await new Promise<void>((resolve) => {
+			const dispose = hooks.groupChanged(track, () => {
+				dispose();
+				resolve();
+			});
+		});
+	}
+}
+
+/**
+ * A live join with no lag, as a SUBSCRIBE without an absolute start asks: a range from the oldest
+ * group would have a relay's route replay everything it retains, and SUBSCRIBE_OK then name the
+ * oldest group replayed so far as Largest. No group of it expires short of the publisher's max
+ * age, since moq-transport's SUBSCRIBE carries none. Mirrors the Rust `live_join`.
+ */
+const LIVE_JOIN: Pick<Subscription, "ranges"> = {
+	ranges: [{ start: { live: { min: Duration.ZERO, max: null } } }],
+};
+
+// `subscription` with every range at `policy`: moq-transport carries one priority and group order
+// for a whole subscription.
+function atPolicy(subscription: Subscription, policy: Policy): Subscription {
+	return { ...subscription, ranges: (subscription.ranges ?? []).map((range) => withPolicy(range, policy)) };
+}
+
+/**
+ * What to ask for a {@link ServeRange} resolved from `filter` against `edge`. A filter other
+ * than an absolute one starting at the latest group or past it stays a {@link LIVE_JOIN}, which
+ * the serve's cursor trims to the range: a time start there would also have the route replay
+ * what it retains. On a track with no group yet it asks from the oldest group, since nothing is
+ * retained, and a live join would start at whichever group lands first. Mirrors the Rust
+ * `ServeRange::request`.
+ */
+function serveRequest(range: ServeRange, filter?: Filter.Filter, edge?: LiveEdge): Pick<Subscription, "ranges"> {
+	const latest = edge?.latest;
+	const live =
+		filter !== undefined &&
+		filter.kind !== "absolute" &&
+		range.end === undefined &&
+		latest !== undefined &&
+		(range.start === undefined || range.start.group >= latest);
+	if (live) return LIVE_JOIN;
+	// From time zero rather than with no start: replacing a live join's range with an equal one
+	// would leave it where it already resolved.
+	const out: Range = { start: range.start?.group ?? 0n };
+	if (range.end) out.end = range.end.group;
+	return { ranges: [out] };
+}
+
+function rangeGroups(range: ServeRange): Groups {
+	return {
+		start: range.start ? { included: range.start.group } : undefined,
+		end: range.end ? { included: range.end.group } : undefined,
+	};
 }
 
 /** The slice of one group a subscription's {@link ServeRange} selects. */
@@ -1464,100 +2729,119 @@ interface GroupSlice {
 	until?: number;
 }
 
-/** A fill resolved to a single group of the cache. */
-interface FillGroup {
-	kind: "group";
-	/** The group to serve. */
-	sequence: bigint;
-	/** Objects dropped from the front. */
-	skip: bigint;
-	/** One past the last object to write, capping the fill at the Largest Object snapshot. */
-	until?: bigint;
+/** The stream serving a subscription's highest group, as it was opened. */
+interface LiveGroup {
+	key: bigint;
+	slice: GroupSlice;
+	/** Set once a narrowing gave the stream up before its FIN. */
+	retired: boolean;
 }
 
-/** What a draft-20 fill request resolves to. */
+/** What a draft-22 fill request resolves to. */
 type FillServe =
 	/** The range is empty, so no fetch stream is opened at all. */
 	| { kind: "empty" }
-	| FillGroup
-	/**
-	 * A range spanning several groups, which we do not serve: multi-group fetch
-	 * serialization depends on a negotiated group order we do not implement, so the stream is
-	 * reset instead, the draft's fill-failure signal.
-	 */
+	| {
+			kind: "group";
+			start: Location;
+			end: EndLocation;
+	  }
+	/** Range Filters require object properties this publisher cannot select. */
 	| { kind: "unsupported" };
 
 /**
- * Take one group out of a cache view, without waiting.
- *
- * A fill's group is at or below the Largest Object snapshot, so it is either still in the
- * retained window or gone for good: nothing republishes an old sequence, and waiting for one
- * would park for the life of the track. Scanning past it, or running dry, is a cache miss,
- * which the caller turns into the draft's fill-failure reset.
+ * Assigns moq-timestamp Object IDs to a group's frames as one stream reads them in order from frame
+ * 0 (draft-lcurley-moq-timestamp): each is its timestamp's offset from the group start, or one past
+ * the previous ID when a run of tied timestamps pushed that ID higher. Mirrors the Rust `TimedIds`.
  */
-function takeGroup(cache: TrackSubscriber, sequence: number): group.Consumer {
-	for (;;) {
-		const group = cache.tryRecvGroup();
-		if (!group) throw new Error(`group not found: ${sequence}`);
-		if (group.sequence === sequence) return group;
+class TimedIds {
+	readonly #start: bigint;
+	readonly #timescale: Timescale;
+	#prior?: bigint;
+	// The frame `next` reads, which follows the last.
+	#index = 0;
 
-		group.close();
-		if (group.sequence > sequence) throw new Error(`group not found: ${sequence}`);
+	constructor(start: bigint, timescale: Timescale) {
+		this.#start = start;
+		this.#timescale = timescale;
+	}
+
+	/** The lowest ID the next frame can take. */
+	nextMin(): number {
+		return this.#prior === undefined ? 0 : Number(this.#prior) + 1;
+	}
+
+	/**
+	 * The ID of `read`, the next frame, and its `TIMESTAMP_TIE` when non-zero. A copy that no longer
+	 * holds the frames before it cannot prove its ID, so the read fails.
+	 */
+	next(read: ReadGroupFrame): { id: bigint; tie?: bigint } {
+		if (read.index !== this.#index)
+			throw new StreamError(StreamCode.Internal, {
+				message: "the group's head is gone, so its Object IDs are unknown",
+			});
+		const dts = BigInt(floorAt(read.frame.timestamp, this.#timescale));
+		this.#index++;
+		const { id, tie } = timestampObjectId(this.#start, this.#prior, dts);
+		this.#prior = id;
+		return { id, tie: tie > 0n ? tie : undefined };
 	}
 }
 
-/** `a - b`, saturating at zero the way the draft's unsigned arithmetic does. */
-function saturatingSub(a: bigint, b: bigint): bigint {
-	return a > b ? a - b : 0n;
-}
+/** Snapshot the live edge of a track, in moq-timestamp Object IDs at `timescale` when set. */
+function liveEdge(track: TrackSubscriber, timescale: Timescale | undefined): LiveEdge {
+	const latest = hooks.latestKey(track);
+	const largest = hooks.objectLargest(track);
+	if (!largest) return latest === undefined ? {} : { latest, next: { group: latest, object: 0n } };
 
-/** Snapshot the live edge of a track. */
-function liveEdge(track: TrackSubscriber): LiveEdge {
-	const latest = track.latest();
-	if (latest === undefined) return {};
-
-	const largest = track.largest();
-	if (!largest) return { latest: BigInt(latest), next: { group: BigInt(latest), object: 0n } };
-
-	const group = BigInt(largest.group);
-	const object = BigInt(largest.frame);
-	return { latest: BigInt(latest), largest: { group, object }, next: { group, object: object + 1n } };
+	const group = largest.group;
+	const object = timescale ? timedObject(track, largest, timescale) : BigInt(largest.frame);
+	return {
+		latest,
+		largest: { group, object },
+		next: { group, object: object + 1n },
+	};
 }
 
 /**
- * Resolve a SUBSCRIBE's Location Filter into the range to serve.
- *
- * Only draft-20 is honored. Earlier drafts have a Filter Type tag whose absolute forms we
- * never served, and starting to interpret them now would change what an existing peer
- * receives; draft-20 is also the first version whose relative forms can name a past group
- * without the subscriber knowing Largest Object.
+ * The moq-timestamp Object ID of frame `at`, from the group cached for it. A copy that cannot prove
+ * it answers the frame's ordinal, which the ID is never below: a Next Object subscription then
+ * starts at or before the true edge rather than past objects still to come.
  */
-function subscribeRange(msg: Subscribe, edge: LiveEdge, version: IetfVersion): ServeRange {
-	if (!Filter.isDraft20(version)) {
-		if (msg.filter.kind !== "nextObject" && msg.filter.kind !== "unfiltered") {
-			console.warn(`filter not supported before draft-20, ignoring: ${msg.filter.kind}`);
-		}
-		return {};
-	}
+function timedObject(track: TrackSubscriber, at: TrackPosition, timescale: Timescale): bigint {
+	return hooks.cachedTimedId(track, at.group, at.frame, timescale) ?? BigInt(at.frame);
+}
 
-	return filterRange(msg.filter, edge);
+/**
+ * Whether `filter` counts groups back past the current one, which we refuse with
+ * NOT_SUPPORTED: keys are group starts, so no arithmetic on one counts groups, and a moq-lite
+ * range has no such start to serve it with.
+ */
+function countsBack(filter: Filter.Filter): boolean {
+	return filter.kind === "relative" && filter.groups > 1n;
 }
 
 /** The Locations a single Location Filter selects, resolved against the live edge. */
-function filterRange(filter: Filter.Filter, edge: LiveEdge): ServeRange {
+function filterRange(filter: Filter.Filter, edge: LiveEdge, version: IetfVersion): ServeRange {
 	switch (filter.kind) {
 		// No restriction. moq-lite starts at the beginning of the latest group, which is the
 		// join point it is built around; a subscription passes objects as they are published,
-		// so an absent filter is not a request to replay history.
+		// so an absent filter is not a request to replay history. A subscriber that wants the
+		// track from its start fetches the groups before the live one.
 		case "unfiltered":
 			return {};
 		// `{Largest.Group, Largest.Object + 1}`. Everything below it, including the already
 		// published head of the current group, is outside the requested range, so the join is
-		// mid-group by construction. The draft pairs this with a fill when the subscriber
-		// wants the head; see {@link Publisher.runFill}.
+		// mid-group by construction. From draft-20 the draft pairs this with a fill when the
+		// subscriber wants the head. Before it, the head comes from a joining FETCH, which we
+		// refuse, so the subscription carries the current group whole instead: a subscriber
+		// starting at object 0 takes it as the whole group, and the head still reaches one that
+		// sends no joining FETCH.
 		case "nextObject":
-			return { start: edge.next };
-		// `{Largest.Group + 1 - groups, 0}`: 0 is the next group and 1 is the current one.
+			if (!edge.next || Filter.isDraft20(version)) return { start: edge.next };
+			return { start: { group: edge.next.group, object: 0n } };
+		// `{Largest.Group + 1 - groups, 0}`: 0 is the next group and 1 is the current one, a
+		// live join; anything further back is refused before this (see `countsBack`).
 		// Counted from `Largest.Group`, which sits below the newest group while that group has
 		// no objects yet; only with no largest at all does the newest group stand in for it.
 		case "relative": {
@@ -1577,19 +2861,44 @@ function filterRange(filter: Filter.Filter, edge: LiveEdge): ServeRange {
  * Trim a group to the filter's object bounds, so nothing outside the requested range is
  * sent. Interior groups are served whole.
  */
-function groupSlice(range: ServeRange, sequence: number): GroupSlice {
-	const at = BigInt(sequence);
+function groupSlice(range: ServeRange, key: bigint): GroupSlice {
 	return {
-		skip: range.start?.group === at ? Number(range.start.object) : 0,
-		until: range.end?.group === at && range.end.object !== undefined ? Number(range.end.object) + 1 : undefined,
+		skip: range.start?.group === key ? frameBound(range.start.object) : 0,
+		until:
+			range.end?.group === key && range.end.object !== undefined ? frameBound(range.end.object + 1n) : undefined,
 	};
+}
+
+/** Whether `range` drops objects a stream serving `slice` of group `key` would send. */
+function excludes(range: ServeRange, key: bigint, slice: GroupSlice): boolean {
+	const ours = groupSlice(range, key);
+	return (
+		(range.start !== undefined && key < range.start.group) ||
+		(range.end !== undefined && key > range.end.group) ||
+		ours.skip > slice.skip ||
+		(ours.until !== undefined && (slice.until === undefined || ours.until < slice.until))
+	);
+}
+
+/** A fill covering the whole requested prefix owns it; the live cursor starts after its snapshot. */
+function afterFill(range: ServeRange, fill: FillServe | undefined, edge: LiveEdge): ServeRange {
+	if (fill?.kind !== "group" || !edge.largest || !edge.next) return range;
+	const start = range.start ?? { group: edge.latest ?? 0n, object: 0n };
+	if (start.group > edge.next.group || (start.group === edge.next.group && start.object >= edge.next.object))
+		return range;
+	const coversStart =
+		fill.start.group < start.group || (fill.start.group === start.group && fill.start.object <= start.object);
+	const coversEnd =
+		fill.end.group === edge.largest.group &&
+		(fill.end.object === undefined || fill.end.object >= edge.largest.object);
+	return coversStart && coversEnd ? { ...range, start: edge.next } : range;
 }
 
 /**
  * Resolve a fill request using the Fetch rules: relative to Largest Object and never
  * extending beyond it. An omitted Location Filter inherits the subscription's.
  */
-function fillRange(fill: Filter.Fill, subscription: Filter.Filter, largest?: Location): FillServe {
+function fillRange(fill: Filter.Fill, subscription: Filter.Filter, largest: Location | undefined): FillServe {
 	// A Range Filter narrows which objects pass, which we do not implement; serving the
 	// unfiltered range instead would deliver objects the peer excluded, so refuse it.
 	if (fill.rangeFilters) return { kind: "unsupported" };
@@ -1631,13 +2940,12 @@ function fillRange(fill: Filter.Fill, subscription: Filter.Filter, largest?: Loc
 	) {
 		return { kind: "empty" };
 	}
-	if (start.group !== end.group) return { kind: "unsupported" };
+	if (start.group !== largest.group || end.group !== largest.group) return { kind: "unsupported" };
 
 	return {
 		kind: "group",
-		sequence: start.group,
-		skip: start.object,
-		until: end.object === undefined ? undefined : end.object + 1n,
+		start,
+		end,
 	};
 }
 

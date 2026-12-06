@@ -1,23 +1,33 @@
 # Fuzzing moq-net
 
 Coverage-guided fuzzing of the wire codecs: the moq-lite and moq-transport control
-messages, stream and datagram headers, both varint codecs, and `Path`. These are the
+messages, stream and datagram headers, group streams through the incremental ingest,
+moq-transport request-stream framing, both varint codecs, and `Path`. These are the
 bytes a relay parses from an untrusted peer, so they are the surface worth fuzzing.
+Two more targets drive a whole session, one per protocol, as a relay runs it against a
+peer that does anything.
 
 ```bash
 cargo install --locked cargo-fuzz
 just rs fuzz lite
 ```
 
-The targets are `lite`, `announce`, `ietf`, `varint`, `path`, and `pattern`. Extra arguments pass through to
-libFuzzer, so `just rs fuzz lite -- -max_total_time=300` bounds a run.
+The targets are `lite`, `announce`, `ietf`, `varint`, `path`, `ingest`, `request`,
+`session_lite`, and `session_ietf`. Extra arguments pass through to libFuzzer, so
+`just rs fuzz lite -- -max_total_time=300` bounds a run.
 
-The Nightly workflow runs every target for five minutes and uploads failure inputs
-as workflow artifacts.
+The `ietf` and `request` targets use selector byte 23 for draft-23. The `ingest`
+and `varint` targets split that byte between the two protocols, so their
+draft-23 selector is 47. Other selectors in those targets keep their original
+draft mapping so saved inputs replay the same draft.
+
+The Nightly workflow runs every codec target for five minutes and each session target for
+fifteen, with a 10 second per-input timeout. Each resumes from the previous run's minimized
+corpus and uploads failure inputs as workflow artifacts.
 
 ## How it fits together
 
-The target bodies are not in `fuzz_targets/`; they are in `moq-net`'s hidden `fuzz`
+The target bodies are not in `fuzz_targets/`; they are in `moq-net`'s `fuzz`
 module (`src/fuzz.rs`), and the files here are one-line shims. Two reasons:
 
 - `lite` and `ietf` are private modules, so an outside crate cannot reach a single
@@ -28,35 +38,82 @@ module (`src/fuzz.rs`), and the files here are one-line shims. Two reasons:
 `just rs fuzz` regenerates `seeds/` from `moq_net::fuzz::seeds()` before each run, so
 the corpus follows the dispatch instead of rotting beside it. libFuzzer writes what it
 discovers to `corpus/<target>/`, which is kept across runs and gitignored along with
-`seeds/` and `artifacts/`. `cargo +nightly fuzz cmin --fuzz-dir rs/moq-net/fuzz <target>`
-shrinks the corpus once it has grown.
+`seeds/` and `artifacts/`. `just rs fuzz --minimize <target>` shrinks
+the corpus once it has grown.
+
+Calling `cargo fuzz` directly skips `just rs fuzz`, which turns off the release
+profile's fat LTO (it drops the sanitizer-coverage globals, so the link fails) and
+symbol stripping. Prefix direct calls with
+`CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_STRIP=none`.
 
 ## What the targets assert
 
 Beyond "does not panic":
 
+- A short decode requires more outer input. A field running short inside a complete
+  length-prefixed body is malformed and cannot ask for bytes from the next message.
 - Whatever we encode, we decode back, consuming every byte. The peer's decoder is this
   same code, so emitting something we would reject is a bug on the wire.
 - Encoding is stable: encode, decode, encode again yields identical bytes. Skipped
   where a parameter map reaches the wire, since those encoders walk a `HashMap` and its
-  iteration order differs per instance (moq-lite SETUP, and draft-14/15, which unlike
-  draft-16+ do not sort by key first).
+  iteration order differs per identity (moq-lite SETUP).
 - A lite-07 announce stream our decoder accepts, recompressed by our encoder, resolves
   to the same announcements.
+- Every path decoded from the wire (a moq-lite path, an IETF namespace or Full Track
+  Name) or resolved from an announce stream parses back to itself under the strict
+  constructor, and so does each run of its leading segments.
+- Setup Options a client accepts from its server, a server accepts from its client: only
+  PATH and AUTHORITY are one-sided.
 - `Path::relative` inverts `Path::resolve`, and never produces a reference that walks
   above the root.
+- A group stream ingests to the same frames and the same ending whether it arrives whole,
+  a byte at a time, or in chunks the input picks, and never stalls once complete while a
+  reader takes each frame as it lands. Every frame matches its track's timeline, Object
+  IDs only rise, and the frames hold no more bytes than the stream carried. On a clean
+  end, where no block length is hidden, every byte is a frame, a header field, or a
+  property block.
+- A request-stream message is its type, its draft's length field (a varint in draft-23,
+  two bytes in earlier drafts), and exactly that body. At most one GOAWAY migrates it.
+  The request and control stream readers agree on whether the body decodes and on the
+  decoded message. The REQUEST\_UPDATE readers stop where the framing did.
 
-A decode that fails is not a finding, and neither is an encode that fails: a value can
-decode at a version that cannot express it again.
+The session targets (`src/fuzz/session.rs`) take a version byte, then a script of peer
+actions: open or accept a stream, write raw bytes or a framed message, finish, reset, stop,
+read, send a datagram, advance the clock, or close. A relay origin serves the peer beside a
+bystander that publishes a group a second over one session and reads it back over another.
+It all runs over the in-memory transport on the simulated clock with a fixed seed, so a
+failing input replays exactly. Beyond "does not panic":
+
+- The bystander reads every group it published, in order and byte for byte.
+- Once the peer is gone and the clock runs past every timeout, the origin is back to what
+  it held for the bystander alone: its pool charge, tasks, routes, announce cursors, and
+  listeners. The peer's session task has finished, and the relay holds no handle to the
+  peer's transport or any stream the peer opened.
+- Unbounded work trips the per-input timeout. A script advances the clock at most ten
+  minutes in all, since idle sessions still wake for their timers.
+
+Their seeds are transcripts of a real client recorded against the same relay (announce and
+serve a group, subscribe, fetch) at every version, so the fuzzer starts past SETUP. A five
+minute run makes about 25,000 executions at 50 to 90 a second, and coverage still climbs at
+the end: the next fifteen minutes add about 4% more edges.
+
+`seeds/` also holds length prefixes at and one past each cap (a moq-lite message's size,
+a moq-transport length, a frame, a property or extension block), so every rejection path
+starts with an input beside it.
+
+A refused decode is not a finding unless it asks for more bytes despite a complete
+body. An encode failure is legitimate: a value can decode at a version that cannot
+express it again.
 
 ## When something crashes
 
-libFuzzer writes the input to `artifacts/<target>/crash-<hash>` and prints the command
-to reproduce it. Fix the bug, then commit the input:
+libFuzzer writes the input to `artifacts/<target>/crash-<hash>` and prints the `cargo fuzz`
+command to reproduce it (add the prefix above). Fix the bug, then commit the input:
 
 ```bash
-cp rs/moq-net/fuzz/artifacts/lite/crash-<hash> rs/moq-net/fuzz/regressions/lite/
+cp rs/moq-net/fuzz/artifacts/ingest/crash-<hash> rs/moq-net/fuzz/regressions/ingest/
 ```
 
 `fuzz::tests::regressions` replays everything under `regressions/<target>/` as part of
-the normal test suite, so the case stays covered.
+the normal test suite, so the case stays covered. A crash on a single moq-lite message
+becomes a case in `../fixtures/lite.json` instead, which `js/net` replays too.

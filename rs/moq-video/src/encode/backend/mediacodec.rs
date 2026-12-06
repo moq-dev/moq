@@ -24,7 +24,7 @@
 //!   under this name instead of falling through to openh264. MediaCodec hands
 //!   back the device's preferred encoder, which is the hardware one wherever
 //!   there is one. The visible consequence is that
-//!   [`Kind::Hardware`](crate::encode::Kind::Hardware) cannot be enforced here:
+//!   [`Backend::Hardware`](crate::encode::Backend::Hardware) cannot be enforced here:
 //!   this backend sits in the hardware table and answers even where the device
 //!   has only a software encoder.
 //!
@@ -44,9 +44,10 @@ use ndk::media::media_codec::{
 use ndk::media::media_format::MediaFormat;
 use ndk::media_error::MediaError;
 
-use super::super::encoder::{Codec, Config, Gop};
+use super::super::encoder::{Applied, Codec, Config, Qp};
 use super::{Backend, Encoded};
-use crate::{Color, Error, Frame, I420};
+use crate::color::{Matrix, Primaries, Range, Transfer};
+use crate::{Error, Frame, I420};
 
 pub(crate) const NAME: &str = "mediacodec";
 
@@ -74,6 +75,10 @@ const KEY_MAX_B_FRAMES: &str = "max-bframes";
 const KEY_PRIORITY: &str = "priority";
 const KEY_REQUEST_SYNC_FRAME: &str = "request-sync";
 const KEY_VIDEO_BITRATE: &str = "video-bitrate";
+/// `KEY_VIDEO_QP_MIN` and `KEY_VIDEO_QP_MAX`, Android 12 (API 31): bounds on
+/// every frame type's quantizer. An older device ignores keys it does not know.
+const KEY_VIDEO_QP_MIN: &str = "video-qp-min";
+const KEY_VIDEO_QP_MAX: &str = "video-qp-max";
 
 /// `COLOR_FormatYUV420SemiPlanar`: NV12, a full-size luma plane followed by one
 /// interleaved chroma plane. The one raw format every MediaCodec encoder
@@ -90,8 +95,12 @@ const PRIORITY_REALTIME: i32 = 0;
 // `MediaFormat.COLOR_STANDARD_*` / `COLOR_TRANSFER_*` / `COLOR_RANGE_*`, the
 // codes MediaCodec translates into the bitstream's VUI.
 const COLOR_STANDARD_BT709: i32 = 1;
+const COLOR_STANDARD_BT601_PAL: i32 = 2;
 const COLOR_STANDARD_BT601_NTSC: i32 = 4;
+const COLOR_STANDARD_BT2020: i32 = 6;
 const COLOR_TRANSFER_SDR_VIDEO: i32 = 3;
+const COLOR_TRANSFER_ST2084: i32 = 6;
+const COLOR_TRANSFER_HLG: i32 = 7;
 const COLOR_RANGE_FULL: i32 = 1;
 const COLOR_RANGE_LIMITED: i32 = 2;
 
@@ -100,11 +109,15 @@ const FLAG_KEY_FRAME: u32 = 1;
 const FLAG_CODEC_CONFIG: u32 = 2;
 const FLAG_END_OF_STREAM: u32 = 4;
 
-/// How long to wait for a free input buffer before dropping the frame. A codec
-/// that has not freed one within about a third of a frame interval at 30 fps is
-/// backed up behind its own output, and a live encoder that blocks instead
-/// builds latency it can never give back.
+/// How long to wait for a free input buffer, with frames in flight, before
+/// dropping the frame. A codec that has not freed one within about a third of a
+/// frame interval at 30 fps is backed up behind its own output, and a live
+/// encoder that blocks instead builds latency it can never give back.
 const INPUT_TIMEOUT: Duration = Duration::from_millis(10);
+
+/// How long to wait for an input buffer with nothing in flight before calling
+/// the codec wedged: the same second a tail drain gives it.
+const IDLE_INPUT_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Poll for finished output without waiting. [`MediaCodec::encode`] drains on
 /// both sides of every submission, so output that isn't ready yet is collected
@@ -120,13 +133,15 @@ const DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
 const DRAIN_ROUNDS: u32 = 20;
 
 pub(crate) struct MediaCodec {
-	codec: media_codec::MediaCodec,
+	session: Session,
+	/// What the codec is configured with, to open a fresh one after a flush.
+	format: MediaFormat,
 	/// Which codec's NAL headers to read, for spotting a keyframe that already
 	/// carries its own parameter sets.
 	kind: Codec,
 	width: usize,
 	height: usize,
-	framerate: crate::Rate,
+	framerate: crate::FrameRate,
 	/// The parameter sets (SPS/PPS, plus VPS for H.265) as the codec-config
 	/// buffer delivered them: Annex-B, ahead of the first picture. Kept because
 	/// every keyframe has to carry them for a subscriber joining there.
@@ -141,30 +156,52 @@ pub(crate) struct MediaCodec {
 	/// kinder to a consumer than the jump to zero the alternative would produce.
 	last_timestamp: Option<Timestamp>,
 	frame_index: i64,
-	/// Set while an IDR is owed: asked for by the caller, or by a flush that
-	/// dropped the reference frames the next picture would predict from.
+	/// Set while an IDR the caller asked for is owed, until a picture is accepted.
 	keyframe_pending: bool,
-	/// True once end of input has been signalled and before the flush that takes
-	/// it back, since a codec in that state refuses input.
-	ended: bool,
+	/// Access units the codec handed back and `receive` has not popped yet.
+	ready: VecDeque<Encoded>,
+	/// The quantizer bounds requested in `format`, for [`Applied`].
+	qp: Qp,
+}
+
+/// Where the encoder is between opening and the end of its stream.
+enum Session {
+	/// A codec taking frames.
+	Open(media_codec::MediaCodec),
+	/// A flush took the codec through end of stream and released it, and the next
+	/// picture opens a fresh one. Android promises no way back out of end of
+	/// stream: Codec2's software AVC encoder (an emulator's) stays there through
+	/// both `AMediaCodec_flush` and a stop and restart, dropping the next pictures
+	/// and opening with a P-frame.
+	Drained,
+	/// A drain or a reopen failed, so it takes no more input.
+	Ended,
+}
+
+impl Session {
+	/// The open codec, failing when there is none.
+	fn codec(&self) -> Result<&media_codec::MediaCodec, Error> {
+		match self {
+			Self::Open(codec) => Ok(codec),
+			Self::Drained => Err(Error::codec(anyhow::anyhow!(
+				"the MediaCodec encoder has no codec open after its flush"
+			))),
+			Self::Ended => Err(ended()),
+		}
+	}
+}
+
+/// What every call on an encoder whose stream has ended fails with.
+fn ended() -> Error {
+	Error::codec(anyhow::anyhow!(
+		"the MediaCodec encoder has ended its stream and takes no more input"
+	))
 }
 
 impl MediaCodec {
 	pub(crate) fn open(config: &Config) -> Result<Box<dyn Backend>, Error> {
-		// backend::open only routes codecs this backend advertises, so the match is
-		// exhaustive; a new Codec variant won't compile here until it's handled.
-		let mime = match config.codec {
-			Codec::H264 => MIME_H264,
-			Codec::H265 => MIME_H265,
-		};
-
-		let codec = media_codec::MediaCodec::from_encoder_type(mime)
-			.ok_or_else(|| Error::Codec(anyhow::anyhow!("no MediaCodec encoder for {mime}")))?;
-		let format = encoder_format(config, mime);
-		codec
-			.configure(&format, None, MediaCodecDirection::Encoder)
-			.map_err(|e| codec_err("configure", e))?;
-		codec.start().map_err(|e| codec_err("start", e))?;
+		let format = encoder_format(config, mime(config.codec))?;
+		let codec = start(config.codec, &format)?;
 
 		tracing::info!(
 			encoder = NAME,
@@ -174,7 +211,8 @@ impl MediaCodec {
 			"opened video encoder"
 		);
 		Ok(Box::new(Self {
-			codec,
+			session: Session::Open(codec),
+			format,
 			kind: config.codec,
 			width: config.width as usize,
 			height: config.height as usize,
@@ -184,7 +222,8 @@ impl MediaCodec {
 			last_timestamp: None,
 			frame_index: 0,
 			keyframe_pending: false,
-			ended: false,
+			ready: VecDeque::new(),
+			qp: config.qp,
 		}))
 	}
 
@@ -202,13 +241,14 @@ impl MediaCodec {
 	fn request_keyframe(&self) -> Result<(), Error> {
 		let mut params = MediaFormat::new();
 		params.set_i32(KEY_REQUEST_SYNC_FRAME, 0);
-		self.codec
+		self.session
+			.codec()?
 			.set_parameters(params)
 			.map_err(|e| codec_err("request a sync frame", e))
 	}
 
-	/// Write one frame into a free input buffer, dropping it if the codec has
-	/// none.
+	/// Write one frame into a free input buffer, dropping it if the codec is
+	/// backed up behind frames already in flight.
 	fn submit(&mut self, frame: &Frame, cut: bool) -> Result<(), Error> {
 		if cut {
 			// Keep the request pending until a frame is actually accepted. A full
@@ -222,17 +262,37 @@ impl MediaCodec {
 		let size = I420::len(crate::Size::new(self.width as u32, self.height as u32))?;
 		let sample_time = self.sample_time();
 
-		let submitted = match self
-			.codec
-			.dequeue_input_buffer(INPUT_TIMEOUT)
+		// With nothing in flight the codec owes no output, so a missing input buffer
+		// is not backpressure but a codec that has just started or flushed and not
+		// handed its buffers out yet, which can take longer than `INPUT_TIMEOUT` on a
+		// loaded device. Dropping the frame there would relieve nothing, and a lone
+		// frame followed by a flush would encode to nothing at all.
+		let idle = self.pending.is_empty();
+		let timeout = if idle { IDLE_INPUT_TIMEOUT } else { INPUT_TIMEOUT };
+
+		let codec = self.session.codec()?;
+		let submitted = match codec
+			.dequeue_input_buffer(timeout)
 			.map_err(|e| codec_err("dequeue an input buffer", e))?
 		{
 			DequeuedInputBufferResult::Buffer(mut buffer) => {
-				fill_nv12(buffer.buffer_mut(), &i420, self.width, self.height)?;
-				self.codec
+				if let Err(err) = fill_nv12(buffer.buffer_mut(), &i420, self.width, self.height) {
+					// Handed back empty: a dequeued buffer the codec never gets back is
+					// one fewer for the rest of the stream.
+					codec
+						.queue_input_buffer(buffer, 0, 0, sample_time as u64, 0)
+						.map_err(|e| codec_err("return an unused input buffer", e))?;
+					return Err(err);
+				}
+				codec
 					.queue_input_buffer(buffer, 0, size, sample_time as u64, 0)
 					.map_err(|e| codec_err("queue an input buffer", e))?;
 				true
+			}
+			DequeuedInputBufferResult::TryAgainLater if idle => {
+				return Err(Error::codec(anyhow::anyhow!(
+					"MediaCodec handed out no input buffer within {IDLE_INPUT_TIMEOUT:?} with nothing in flight"
+				)));
 			}
 			// Every input buffer is still with the codec, which means it is behind
 			// on encoding rather than on anything we can hand it. Drop the frame:
@@ -251,13 +311,13 @@ impl MediaCodec {
 		Ok(())
 	}
 
-	/// Collect every access unit the codec has ready, waiting `timeout` on each
+	/// Queue every access unit the codec has ready, waiting `timeout` on each
 	/// round. Returns whether it reported end of stream, which is the only thing
 	/// that says the tail is out rather than still coming.
-	fn drain(&mut self, timeout: Duration, out: &mut Vec<Encoded>) -> Result<bool, Error> {
+	fn drain(&mut self, timeout: Duration) -> Result<bool, Error> {
+		let codec = self.session.codec()?;
 		loop {
-			let taken = match self
-				.codec
+			let taken = match codec
 				.dequeue_output_buffer(timeout)
 				.map_err(|e| codec_err("dequeue an output buffer", e))?
 			{
@@ -266,7 +326,7 @@ impl MediaCodec {
 					let unit = access_unit(&buffer, &info);
 					// Released before anything else can fail: the slot belongs to the
 					// codec, and an early return still holding it would starve encoding.
-					self.codec
+					codec
 						.release_output_buffer(buffer, false)
 						.map_err(|e| codec_err("release an output buffer", e))?;
 					Some((info, unit))
@@ -286,12 +346,13 @@ impl MediaCodec {
 			} else if !unit.is_empty() {
 				let timestamp =
 					take_timestamp(&mut self.pending, &mut self.last_timestamp, info.presentation_time_us());
-				let payload = if flags & FLAG_KEY_FRAME != 0 {
+				let keyframe = flags & FLAG_KEY_FRAME != 0;
+				let payload = if keyframe {
 					with_parameter_sets(self.parameter_sets.as_ref(), self.kind, unit)
 				} else {
 					unit
 				};
-				out.push(Encoded::new(payload, timestamp));
+				self.ready.push_back(Encoded::new(timestamp, payload, keyframe));
 			}
 
 			if flags & FLAG_END_OF_STREAM != 0 {
@@ -300,7 +361,7 @@ impl MediaCodec {
 		}
 	}
 
-	/// Signal end of input and wait the codec's tail out, returning everything it
+	/// Signal end of input and wait the codec's tail out, queueing everything it
 	/// was still holding.
 	///
 	/// The wait is the point. An encoder that buffers won't part with the frames
@@ -308,28 +369,19 @@ impl MediaCodec {
 	/// happens to be ready already truncates the stream: that is one access unit
 	/// lost per group, and on a live track the frame does not vanish but
 	/// reappears ahead of the next group's keyframe.
-	fn drain_tail(&mut self) -> Result<Vec<Encoded>, Error> {
-		let mut out = Vec::new();
-		// Every frame fed has already come back out, so there is no tail to wait
-		// for and no reason to cycle the codec through end of stream. This is the
-		// common case: the format asks for a one-frame pipeline.
-		if self.ended || self.pending.is_empty() {
-			return Ok(out);
-		}
-
-		self.signal_end_of_input(&mut out)?;
-		self.ended = true;
+	fn drain_tail(&mut self) -> Result<(), Error> {
+		self.signal_end_of_input()?;
 
 		for _ in 0..DRAIN_ROUNDS {
-			if self.drain(DRAIN_TIMEOUT, &mut out)? {
+			if self.drain(DRAIN_TIMEOUT)? {
 				// Anything still outstanding was discarded by the codec rather than
 				// encoded, so it will never be paired with an output.
 				self.pending.clear();
-				return Ok(out);
+				return Ok(());
 			}
 		}
 
-		Err(Error::Codec(anyhow::anyhow!(
+		Err(Error::codec(anyhow::anyhow!(
 			"MediaCodec did not reach end of stream within {:?}",
 			DRAIN_TIMEOUT * DRAIN_ROUNDS
 		)))
@@ -339,16 +391,16 @@ impl MediaCodec {
 	///
 	/// ByteBuffer mode has no `AMediaCodec_signalEndOfInputStream`: that one is
 	/// for a codec fed through a surface.
-	fn signal_end_of_input(&mut self, out: &mut Vec<Encoded>) -> Result<(), Error> {
+	fn signal_end_of_input(&mut self) -> Result<(), Error> {
 		let sample_time = self.sample_time();
 		for _ in 0..DRAIN_ROUNDS {
-			let queued = match self
-				.codec
+			let codec = self.session.codec()?;
+			let queued = match codec
 				.dequeue_input_buffer(INPUT_TIMEOUT)
 				.map_err(|e| codec_err("dequeue an input buffer", e))?
 			{
 				DequeuedInputBufferResult::Buffer(buffer) => {
-					self.codec
+					codec
 						.queue_input_buffer(buffer, 0, 0, sample_time as u64, FLAG_END_OF_STREAM)
 						.map_err(|e| codec_err("queue end of stream", e))?;
 					true
@@ -360,45 +412,62 @@ impl MediaCodec {
 			}
 			// Every input buffer is still with the codec; collecting its output is
 			// what frees one.
-			self.drain(OUTPUT_TIMEOUT, out)?;
+			self.drain(OUTPUT_TIMEOUT)?;
 		}
 
-		Err(Error::Codec(anyhow::anyhow!(
+		Err(Error::codec(anyhow::anyhow!(
 			"MediaCodec never freed an input buffer for the end of stream"
 		)))
 	}
 }
 
 impl Backend for MediaCodec {
-	fn encode(&mut self, frame: &Frame, cut: bool) -> Result<Vec<Encoded>, Error> {
-		let mut out = Vec::new();
+	fn encode(&mut self, frame: &Frame, cut: bool) -> Result<(), Error> {
+		if let Session::Drained = self.session {
+			self.session = match start(self.kind, &self.format) {
+				Ok(codec) => Session::Open(codec),
+				Err(err) => {
+					self.session = Session::Ended;
+					return Err(err);
+				}
+			};
+		}
 		// Collect whatever the codec finished while the caller was elsewhere, so
 		// the input buffer asked for below isn't stuck behind an output nobody
 		// picked up.
-		self.drain(OUTPUT_TIMEOUT, &mut out)?;
+		self.drain(OUTPUT_TIMEOUT)?;
 		self.submit(frame, cut || self.keyframe_pending)?;
-		self.drain(OUTPUT_TIMEOUT, &mut out)?;
-		Ok(out)
+		self.drain(OUTPUT_TIMEOUT)?;
+		Ok(())
 	}
 
-	fn flush(&mut self) -> Result<Vec<Encoded>, Error> {
-		let out = self.drain_tail()?;
-		if self.ended {
-			// End of input leaves the codec refusing input, and only a flush takes
-			// that back. Nothing more is needed in synchronous mode: the NDK
-			// documents the `AMediaCodec_start` after a flush as an asynchronous-mode
-			// requirement.
-			self.codec.flush().map_err(|e| codec_err("flush", e))?;
-			self.ended = false;
-			// A flush drops the reference frames, so the next picture has to be an
-			// IDR. Asked for rather than assumed: not every encoder inserts one.
-			self.keyframe_pending = true;
+	fn receive(&mut self) -> Result<Option<Encoded>, Error> {
+		Ok(self.ready.pop_front())
+	}
+
+	fn flush(&mut self) -> Result<(), Error> {
+		if let Session::Ended = self.session {
+			return Err(ended());
 		}
-		Ok(out)
-	}
+		// Every frame fed has already come back out, so there is no tail to wait
+		// for and no reason to cycle the codec through end of stream. This is the
+		// common case: the format asks for a one-frame pipeline. A drained session
+		// has nothing pending either.
+		if self.pending.is_empty() {
+			return Ok(());
+		}
 
-	fn finish(&mut self) -> Result<Vec<Encoded>, Error> {
-		self.drain_tail()
+		let tail = self.drain_tail();
+		// Whatever the codec still held goes with it, so none of it will be paired
+		// with an output.
+		self.pending.clear();
+		// Released either way, since end of input leaves it refusing more, a drain
+		// cut short included. A codec whose drain failed gets no successor.
+		self.session = match tail {
+			Ok(()) => Session::Drained,
+			Err(_) => Session::Ended,
+		};
+		tail
 	}
 
 	fn set_bitrate(&mut self, bitrate: u64) -> Result<(), Error> {
@@ -406,11 +475,21 @@ impl Backend for MediaCodec {
 		// rate control loop wants. The NDK does warn that a parameter change may
 		// silently fail to apply, and nothing in the API distinguishes that from
 		// one that took, so a device that ignores this reports success.
-		let mut params = MediaFormat::new();
-		params.set_i32(KEY_VIDEO_BITRATE, clamp_i32(bitrate));
-		self.codec
-			.set_parameters(params)
-			.map_err(|e| codec_err("set the bitrate", e))
+		let bitrate = clamp_i32(bitrate);
+		match &self.session {
+			Session::Open(codec) => {
+				let mut params = MediaFormat::new();
+				params.set_i32(KEY_VIDEO_BITRATE, bitrate);
+				codec
+					.set_parameters(params)
+					.map_err(|e| codec_err("set the bitrate", e))?;
+			}
+			Session::Drained => {}
+			Session::Ended => return Err(ended()),
+		}
+		// Only once accepted: it is also what a codec reopened after a flush starts at.
+		self.format.set_i32(KEY_BIT_RATE, bitrate);
+		Ok(())
 	}
 
 	fn can_cut(&self) -> bool {
@@ -420,10 +499,55 @@ impl Backend for MediaCodec {
 	fn name(&self) -> &'static str {
 		NAME
 	}
+
+	fn applied(&self) -> Applied {
+		// Hints an older device drops silently, and the NDK does not say which.
+		let qp = match (self.qp.min, self.qp.max) {
+			(Some(min), Some(max)) => format!(", QP {min}-{max} requested"),
+			(Some(min), None) => format!(", QP floor {min} requested"),
+			(None, Some(max)) => format!(", QP ceiling {max} requested, no floor"),
+			(None, None) => String::new(),
+		};
+		Applied::unconfirmed(format!(
+			"low-latency and no-B-frame hints requested, unconfirmed; CBR{qp}"
+		))
+	}
+}
+
+/// The quantizer floor to request: [`Qp::min`], or 0 under a ceiling alone.
+///
+/// A ceiling below the codec's own floor has to pull it down, and the NDK
+/// cannot read that floor before the codec is configured, so a ceiling alone
+/// asks for no lower bound rather than leave a floor above it. Under CBR the
+/// codec aims at the bitrate either way.
+fn requested_floor(qp: Qp) -> Option<u8> {
+	qp.min.or(qp.max.map(|_| 0))
+}
+
+/// The MIME type MediaCodec names `codec` by.
+fn mime(codec: Codec) -> &'static str {
+	// backend::open only routes codecs this backend advertises, so the match is
+	// exhaustive; a new Codec variant won't compile here until it's handled.
+	match codec {
+		Codec::H264 => MIME_H264,
+		Codec::H265 => MIME_H265,
+	}
+}
+
+/// Create, configure, and start the device's preferred encoder for `codec`.
+fn start(codec: Codec, format: &MediaFormat) -> Result<media_codec::MediaCodec, Error> {
+	let mime = mime(codec);
+	let encoder = media_codec::MediaCodec::from_encoder_type(mime)
+		.ok_or_else(|| Error::codec(anyhow::anyhow!("no MediaCodec encoder for {mime}")))?;
+	encoder
+		.configure(format, None, MediaCodecDirection::Encoder)
+		.map_err(|e| codec_err("configure", e))?;
+	encoder.start().map_err(|e| codec_err("start", e))?;
+	Ok(encoder)
 }
 
 /// The `AMediaFormat` describing what we want encoded and how.
-fn encoder_format(config: &Config, mime: &str) -> MediaFormat {
+fn encoder_format(config: &Config, mime: &str) -> Result<MediaFormat, Error> {
 	let mut format = MediaFormat::new();
 	format.set_str(KEY_MIME, mime);
 	format.set_i32(KEY_WIDTH, config.width as i32);
@@ -436,8 +560,7 @@ fn encoder_format(config: &Config, mime: &str) -> MediaFormat {
 	// MediaCodec takes the keyframe interval in seconds rather than frames, and
 	// reads it as a float, so a sub-second GOP survives instead of rounding to
 	// zero (which would mean an IDR on every frame).
-	let Gop::Keyframe { interval } = config.gop;
-	format.set_f32(KEY_I_FRAME_INTERVAL, interval as f32 / config.framerate.as_f64() as f32);
+	format.set_f32(KEY_I_FRAME_INTERVAL, config.effective_join().as_secs_f32());
 	// Ask for the shortest pipeline the device offers: output a frame after
 	// input, and no B-frames, whose reorder delay a live track has no use for.
 	// Both are hints an older device drops, which is why `flush` still drains the
@@ -445,29 +568,47 @@ fn encoder_format(config: &Config, mime: &str) -> MediaFormat {
 	format.set_i32(KEY_LATENCY, 1);
 	format.set_i32(KEY_LOW_LATENCY, 1);
 	format.set_i32(KEY_MAX_B_FRAMES, 0);
+	// Quantizer bounds are requests too: a codec may ignore them, and none
+	// reports whether it did.
+	if let Some(min) = requested_floor(config.qp) {
+		format.set_i32(KEY_VIDEO_QP_MIN, min.into());
+	}
+	if let Some(max) = config.qp.max {
+		format.set_i32(KEY_VIDEO_QP_MAX, max.into());
+	}
 
 	// State the color space so the encoder writes it into the bitstream's VUI and
-	// a decoder doesn't fall back to guessing it from the frame height. BT.601
-	// goes out as the NTSC standard (SMPTE 170M primaries and matrix, both code
-	// point 6) with the BT.709 transfer curve, which is what every other backend
-	// emits: the two curves are defined identically and 709 is the only one all
-	// of them can name.
+	// a decoder doesn't fall back to guessing it from the frame height. A color
+	// standard names primaries and matrix together, so a pair it has no standard
+	// for is refused rather than signalled as its nearest neighbour.
 	let color = config.resolved_color();
-	let standard = match color {
-		Color::Bt601Limited | Color::Bt601Full => COLOR_STANDARD_BT601_NTSC,
-		Color::Bt709Limited | Color::Bt709Full => COLOR_STANDARD_BT709,
+	let standard = match (color.primaries, color.matrix) {
+		(Primaries::Bt709, Matrix::Bt709) => COLOR_STANDARD_BT709,
+		(Primaries::Bt470bg, Matrix::Bt601) => COLOR_STANDARD_BT601_PAL,
+		(Primaries::Smpte170m, Matrix::Bt601) => COLOR_STANDARD_BT601_NTSC,
+		(Primaries::Bt2020, Matrix::Bt2020) => COLOR_STANDARD_BT2020,
+		_ => {
+			return Err(Error::Unsupported(format!(
+				"MediaCodec has no color standard for {:?} primaries with the {:?} matrix",
+				color.primaries, color.matrix
+			)));
+		}
+	};
+	let transfer = match color.transfer {
+		Transfer::Bt709 => COLOR_TRANSFER_SDR_VIDEO,
+		Transfer::Pq => COLOR_TRANSFER_ST2084,
+		Transfer::Hlg => COLOR_TRANSFER_HLG,
 	};
 	format.set_i32(KEY_COLOR_STANDARD, standard);
-	format.set_i32(KEY_COLOR_TRANSFER, COLOR_TRANSFER_SDR_VIDEO);
+	format.set_i32(KEY_COLOR_TRANSFER, transfer);
 	format.set_i32(
 		KEY_COLOR_RANGE,
-		if color.limited() {
-			COLOR_RANGE_LIMITED
-		} else {
-			COLOR_RANGE_FULL
+		match color.range {
+			Range::Limited => COLOR_RANGE_LIMITED,
+			Range::Full => COLOR_RANGE_FULL,
 		},
 	);
-	format
+	Ok(format)
 }
 
 /// Write `i420` into a MediaCodec input buffer as tightly packed NV12.
@@ -481,7 +622,7 @@ fn fill_nv12(buffer: &mut [MaybeUninit<u8>], i420: &I420, width: usize, height: 
 	let luma_len = width * height;
 	let needed = luma_len + luma_len / 2;
 	if buffer.len() < needed {
-		return Err(Error::Codec(anyhow::anyhow!(
+		return Err(Error::codec(anyhow::anyhow!(
 			"MediaCodec input buffer is {} bytes, needs {needed} for {width}x{height} NV12",
 			buffer.len()
 		)));
@@ -596,7 +737,7 @@ fn opens_with_parameter_set(unit: &[u8], codec: Codec) -> bool {
 
 /// Wrap an NDK media error, naming the call that produced it.
 fn codec_err(what: &str, error: MediaError) -> Error {
-	Error::Codec(anyhow::anyhow!("failed to {what} on the MediaCodec encoder: {error}"))
+	Error::codec(anyhow::anyhow!("failed to {what} on the MediaCodec encoder: {error}"))
 }
 
 fn clamp_i32(value: u64) -> i32 {
@@ -665,22 +806,96 @@ mod tests {
 		assert_eq!(take_timestamp(&mut pending, &mut last, 12_345), timestamp(1_000));
 	}
 
+	/// The format asks for exactly the bounds the config sets, a floor of 0
+	/// under a ceiling alone, and none when it sets none, so the codec keeps
+	/// its own.
 	#[test]
-	#[ignore = "needs an Android device with a MediaCodec H.264 encoder"]
+	fn the_qp_bounds_reach_the_format() {
+		for qp in [
+			Qp::default(),
+			Qp::default().with_min(24),
+			Qp::default().with_max(34),
+			Qp::default().with_min(24).with_max(34),
+		] {
+			let config = Config {
+				qp,
+				..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
+			};
+			let format = encoder_format(&config, MIME_H264).unwrap();
+			let floor = qp.min.or(qp.max.map(|_| 0));
+			assert_eq!(format.i32(KEY_VIDEO_QP_MIN), floor.map(i32::from), "{qp:?}");
+			assert_eq!(format.i32(KEY_VIDEO_QP_MAX), qp.max.map(i32::from), "{qp:?}");
+		}
+	}
+
+	/// A ceiling sharpens a still, detailed picture's periodic keyframe on a
+	/// codec that honors it. Reported rather than asserted: the bounds are
+	/// requests a codec may ignore.
+	#[test]
+	#[ignore = "needs an Android device or emulator: just rs android-test"]
+	fn a_qp_ceiling_requests_a_sharper_keyframe() {
+		use super::super::test_util::still_keyframe;
+
+		let at = |qp| Config {
+			backend: crate::encode::Backend::Named(NAME.into()),
+			qp,
+			..Config::new(640, 360, crate::FrameRate::new(30, 1).unwrap())
+		};
+		let (held, _) = still_keyframe(&at(Qp::default())).expect("a MediaCodec encoder");
+		let (sharp, controls) = still_keyframe(&at(Qp::default().with_max(34))).expect("a MediaCodec encoder");
+		assert!(controls.contains("QP ceiling 34 requested"), "{controls}");
+		eprintln!("second keyframe: {held} bytes without a ceiling, {sharp} with QP 34 requested");
+	}
+
+	#[test]
+	#[ignore = "needs an Android device or emulator: just rs android-test"]
 	fn encodes_a_keyframe_with_parameter_sets_inline() {
-		let config = Config::new(320, 240, crate::Rate::new(30, 1).unwrap());
+		let config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
 		let mut backend = MediaCodec::open(&config).expect("a MediaCodec encoder");
 
 		let size = config.size();
 		let i420 = I420::new(size, vec![0x80; I420::len(size).unwrap()]).unwrap();
-		let frame = Frame::new(crate::Surface::I420(i420), timestamp(0));
+		let frame = Frame::new(timestamp(0), crate::Surface::I420(i420));
 
-		let mut encoded = backend.encode(&frame, true).unwrap();
-		if encoded.is_empty() {
-			encoded = backend.flush().unwrap();
-		}
+		// One frame into a codec that just started, so it lands before the codec may
+		// have handed out an input buffer, and it must not be dropped for that.
+		let mut encoded = backend.encode_all(&frame, true).unwrap();
+		encoded.extend(backend.flush_all().unwrap());
+		let first = encoded.first().expect("the only frame was encoded");
+		assert!(first.keyframe);
+		moq_mux::codec::h264::config(&first.payload).expect("a keyframe carrying its own parameter sets");
+	}
 
-		let annexb: Vec<u8> = encoded.iter().flat_map(|frame| frame.payload.iter().copied()).collect();
-		moq_mux::codec::h264::config(&annexb).expect("a keyframe carrying its own parameter sets");
+	/// The pictures after a flush still encode, and the group cut after it opens
+	/// with a keyframe. That holds whether the flush drained a held frame through
+	/// end of stream, reopening the codec, or found nothing held and skipped it.
+	#[test]
+	#[ignore = "needs an Android device or emulator: just rs android-test"]
+	fn encodes_again_after_a_flush() {
+		let config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
+		let mut backend = MediaCodec::open(&config).expect("a MediaCodec encoder");
+
+		let size = config.size();
+		let i420 = I420::new(size, vec![0x80; I420::len(size).unwrap()]).unwrap();
+		// Each run is a group, cut at its first frame, as a publisher flushing at
+		// group boundaries does.
+		let mut run = |frames: std::ops::Range<u64>| {
+			let mut encoded = Vec::new();
+			let start = frames.start;
+			for index in frames {
+				let frame = Frame::new(timestamp(index * 33_333), crate::Surface::I420(i420.clone()));
+				encoded.extend(backend.encode_all(&frame, index == start).unwrap());
+			}
+			encoded.extend(backend.flush_all().unwrap());
+			encoded
+		};
+
+		// The encoder may drop a picture when no input buffer frees in time, so
+		// count none exactly; a codec stuck at end of stream encodes nothing.
+		assert!(!run(0..5).is_empty(), "nothing encoded before the flush");
+		let after = run(5..10);
+		let first = after.first().expect("nothing encoded after the flush");
+		assert!(first.keyframe, "the group after a flush opens with a keyframe");
+		assert!(after.iter().all(|unit| unit.timestamp >= timestamp(5 * 33_333)));
 	}
 }

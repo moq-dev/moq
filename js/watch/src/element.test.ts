@@ -12,7 +12,7 @@ globalThis.customElements = {
 } as unknown as CustomElementRegistry;
 
 // The audio worklet is inlined by a bundler plugin, which the test runner has no equivalent for.
-mock.module("./audio/render-worklet.ts?worklet", () => ({ default: "blob:worklet" }));
+mock.module("./audio/render-worklet.ts?worklet", () => ({ default: async () => "blob:worklet" }));
 
 // A framework binds the raw node (Svelte's `bind:this`, React's ref) and reads properties from it.
 // Until the browser upgrades that node, every field the class sets is absent, so `el.broadcast` is
@@ -24,4 +24,11 @@ mock.module("./audio/render-worklet.ts?worklet", () => ({ default: "blob:worklet
 test("importing the entrypoint registers <moq-watch> before the import finishes", () => {
 	require("./element");
 	expect(registry.get("moq-watch")).toBeDefined();
+});
+
+test("catalog formats refuse unknown values rather than selecting detection", () => {
+	const { parseCatalogFormat } = require("./element");
+	for (const format of ["hang", "msf", "manual"]) expect(parseCatalogFormat(format)).toBe(format);
+	expect(parseCatalogFormat(null)).toBeUndefined();
+	for (const invalid of ["", "guess"]) expect(() => parseCatalogFormat(invalid)).toThrow("catalog-format");
 });

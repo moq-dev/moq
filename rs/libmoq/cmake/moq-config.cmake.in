@@ -1,4 +1,4 @@
-# moq CMake configuration file
+# find_package(moq): the libmoq C API as the moq::moq target.
 
 # Compute installation prefix relative to this file
 get_filename_component(_moq_prefix "${CMAKE_CURRENT_LIST_FILE}" PATH)

@@ -1,36 +1,74 @@
-//! One rendition's view of the broadcast timeline, as a `Producer`/[`Consumer`] pair.
+//! One rendition's segments, as a `Producer`/[`Consumer`] pair.
 //!
-//! The broadcast has a single timeline track; the catalog watcher reads it and fans each
-//! record out to every rendition as a row: the segment's number, timing, and this
-//! rendition's group ranges (empty when the record carries no content for it, a gap). Records
-//! are self-contained (the timeline only publishes a segment once its content is final on
-//! every track), so every row is immediately listable and fetchable. Two things read the
-//! window:
+//! Each rendition numbers its media groups into segments on the broadcast's grid (see the `grid`
+//! module): segment `n` holds the groups placed in slot `n`. The rendition's media watcher appends
+//! a row once a later segment starts. Two things read the window:
 //!
-//! * the HTTP serve path, synchronously, to render a media playlist and look up a segment's
-//!   group ranges (nothing here touches media bytes on that path); and
+//! * the HTTP serve path, synchronously, to render a media playlist and resolve a segment's
+//!   groups (nothing here touches media bytes on that path); and
 //! * a [`Consumer`] cursor, for a recorder that wants every segment *with its media*, in
-//!   order, exactly once. `next()` waits for the next row, FETCHes and transmuxes its groups
+//!   order, exactly once. `next()` waits for the next row, fetches and transmuxes its groups
 //!   (via [`Rendition`]), and yields the CMAF bytes.
 //!
-//! Rows carry the broadcast's aligned segment numbers, so a segment is addressed by that
-//! number everywhere (the `seg/{segment}.m4s` URI, `EXT-X-MEDIA-SEQUENCE`, the recorder
-//! cursor), and the same number names the same span of content time on every rendition.
+//! A segment is addressed by its track's tag and its number (the `seg/{tag}.{segment}.m4s`
+//! URI); the number alone is its `EXT-X-MEDIA-SEQUENCE` and the recorder cursor's position. Each
+//! rendition numbers its own segments, so a number means the same on every edge and reload of
+//! that rendition, but nothing across renditions: players match renditions by timestamp.
 
+use kio::clock::Wall;
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::task::Poll;
-use std::time::{Duration, SystemTime};
+use std::task::{Poll, ready};
+use std::time::Duration;
 
 use bytes::Bytes;
-use hang::timeline::Range;
 
 use super::Rendition;
+use super::rendition::{Fetch, LoadInit};
 use crate::Result;
 
-/// The producing side of a rendition's timeline window.
+/// A segment as its URL names it: `seg/[{generation}.]{tag}.{sequence}.m4s`, or `t{pts}` in
+/// place of the sequence for the DASH `$Time$` form. Parsed by
+/// [`Route::parse`](super::Route::parse) and answered by [`Rendition::segment`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Id {
+	/// The publisher run the URL names, if the broadcaster carries one.
+	pub generation: Option<String>,
+	/// A short hash of the track numbering the segment, its interval, and its config.
+	pub tag: String,
+	/// Where the segment sits in that numbering.
+	pub at: At,
+}
+
+/// Where a segment sits in its track's numbering: two names for the same bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum At {
+	/// The segment's number, as HLS playlists address it.
+	Sequence(u64),
+	/// The segment's start in milliseconds, as the DASH manifest addresses it.
+	Pts(u64),
+}
+
+impl Id {
+	/// Parse a segment file name without its `.m4s` extension.
+	pub(crate) fn parse(stem: &str) -> Option<Self> {
+		let (generation, tag, at) = match stem.split('.').collect::<Vec<_>>().as_slice() {
+			[tag, at] => (None, tag.to_string(), *at),
+			[generation, tag, at] => (Some(generation.to_string()), tag.to_string(), *at),
+			_ => return None,
+		};
+		let at = match at.strip_prefix('t') {
+			Some(pts) => At::Pts(pts.parse().ok()?),
+			None => At::Sequence(at.parse().ok()?),
+		};
+		Some(Self { generation, tag, at })
+	}
+}
+
+/// The producing side of a rendition's segment window.
 ///
-/// The catalog watcher appends rows via [`push`](Self::push) and marks the stream
+/// The media watcher appends rows via [`push`](Self::push) and marks the stream
 /// [`end`](Self::end)ed. Cheap to share behind an `Arc`; the window state lives in a
 /// [`kio::Producer`] so a [`Consumer`] can await changes without a separate signal.
 pub(crate) struct Producer {
@@ -42,154 +80,229 @@ struct State {
 	rows: VecDeque<Row>,
 	/// The first listed segment, or the segment that would follow an empty trimmed window.
 	sequence: u64,
-	/// The timeline track ended: the broadcast is over (`EXT-X-ENDLIST`).
-	ended: bool,
+	/// The newest discontinuity seen, retained when the playlist window becomes empty.
+	discontinuity: u64,
+	/// Whether rows still arrive, and if not, why.
+	phase: Phase,
+	/// Bumped whenever the window is cleared, so a cursor can tell its position is stale.
+	resets: u64,
+	/// Total rows appended, so a cursor can detect eviction even before its first read.
+	produced: u64,
 }
 
-/// Numbers the broadcast's content timeline: the sequence bumps wherever the timeline breaks.
+/// Whether a window still lists new rows, and if not, why. Each later phase is final.
+enum Phase {
+	/// Rows arrive as the media watcher reads them.
+	Live,
+	/// The media track ended, or the bound sibling did: the rendition is over (`EXT-X-ENDLIST`).
+	Ended,
+	/// The run was replaced: the listed rows are final, so nothing appends, trims, or fails them.
+	Cut,
+	/// The media track or the catalog failed, so every listing refuses with this error.
+	Failed(crate::Error),
+}
+
+/// The most segments a playlist window lists, however short they are.
 ///
-/// Held once by the timeline fanout rather than per rendition, so every rendition stamps a
-/// record with the same sequence even when one isn't listing rows (waiting to rebind) or
-/// cleared its own window.
-#[derive(Default)]
-pub(crate) struct Discontinuities {
-	sequence: u64,
-	/// The end of the last stamped record.
-	last_end: Option<Duration>,
-	/// Records were skipped, so the next one can't continue the timeline.
-	broken: bool,
+/// Bounds the window however short its segments are, so an edge that joined long ago lists no
+/// more than one joining now, and so a long pause lists at most this many gaps.
+pub(crate) const MAX_SEGMENTS: usize = 256;
+
+/// Whether a window of `len` rows, whose rows after the oldest span `rest`, should drop its
+/// oldest: it lists more than [`MAX_SEGMENTS`], or the rest still covers `window`.
+pub(crate) fn evicts(window: Duration, len: usize, rest: Duration) -> bool {
+	len > MAX_SEGMENTS || (len >= 2 && rest >= window)
 }
 
-impl Discontinuities {
-	/// The sequence of a record spanning `pts..end`, bumped if it doesn't continue the last one.
-	pub fn stamp(&mut self, pts: Duration, end: Duration) -> u64 {
-		// Tolerate sub-millisecond drift from timescale rounding.
-		let jumped = self
-			.last_end
-			.is_some_and(|last| pts.saturating_sub(last).max(last.saturating_sub(pts)) > Duration::from_millis(1));
-		if self.broken || jumped {
-			self.sequence += 1;
-		}
-		self.broken = false;
-		self.last_end = Some(end);
-		self.sequence
-	}
-
-	/// Records were skipped (or a new run started): the next one starts a new discontinuity.
-	pub fn interrupt(&mut self) {
-		self.broken = true;
-	}
+/// The URI tag naming the segments one config muxes from a track: a hash of the track name
+/// and the normalized `config`, so every edge derives the same one and it never contains a URI
+/// separator. A reconfigured rendition keeps its record track but muxes it differently, so its
+/// segments get new URLs rather than new bytes under the old ones.
+pub(crate) fn tag(track: &str, config: &[u8]) -> String {
+	let mut hash = rind::digest::Context::new(&rind::digest::SHA256);
+	hash.update(track.as_bytes());
+	hash.update(&[0]);
+	hash.update(config);
+	let hash = hash.finish();
+	// 32 bits: the tag only has to tell apart the configs one rendition name ever carries.
+	hash.as_ref()[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// One playlist segment: its aligned number, timing, and this rendition's group ranges.
+/// The tag of a segment under `tag` cut short after its group starting at `last`, ending at
+/// `end`; `None` for a cut that holds no group.
+///
+/// A retired rendition cuts its last segment where its edge stopped reading, which another edge
+/// may place elsewhere, so a cut is named by where it ends rather than by its number alone.
+pub(crate) fn cut(tag: &str, last: Option<u64>, end: Duration) -> String {
+	let last = last.map(|last| last.to_string()).unwrap_or_default();
+	self::tag(&format!("{tag}/{last}/{}", end.as_nanos()), b"")
+}
+
+/// One playlist segment: its number, timing, and the groups it holds.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Row {
-	/// The source timeline record index, used to mirror exact window trims.
+	/// The row's index, its segment number.
 	pub index: u64,
-	/// The aligned segment number (its URI: `seg/{segment}.m4s`), shared across renditions.
+	/// The segment's number on the grid: its `EXT-X-MEDIA-SEQUENCE` and, with the tag, its URI
+	/// (`seg/{tag}.{segment}.m4s`).
 	pub segment: u64,
-	/// This rendition's group ranges within the segment. Empty means the rendition has no
-	/// content for the span (`EXT-X-GAP`).
-	pub ranges: Vec<Range>,
+	/// The [tag](tag) of the track numbering the segment.
+	pub tag: Arc<str>,
+	/// The groups the segment holds, by start.
+	pub groups: super::grid::Groups,
 	/// Presentation duration.
 	pub duration: Duration,
-	/// The segment's starting presentation timestamp.
+	/// Where its `EXTINF` starts on the grid, which numbers and times the playlist.
 	pub pts: moq_net::Timestamp,
-	/// The segment's ending presentation timestamp (`pts + duration`), for window eviction
-	/// and discontinuity detection.
+	/// Where its media starts: its first group's first sample, which its CMAF `tfdt` carries, and
+	/// so what its DASH `S@t` and wall-clock time name. Its line for a gap.
+	pub media: moq_net::Timestamp,
+	/// The segment's ending presentation timestamp (`pts + duration`), for window eviction.
 	pub end: Duration,
-	/// The broadcast's [`Discontinuities`] sequence for this record, shared by every rendition,
-	/// so renditions mark the same breaks however many segments each one skipped.
+	/// The rendition's discontinuity sequence for this segment.
 	pub discontinuity: u64,
+	/// Nothing to fetch: no group starts a segment in this grid slot, as after an overrun or
+	/// across a pause. Listed as a gap so the numbering stays consecutive.
+	pub stop: bool,
+	/// Whether a later segment started after this one, so its groups are all complete. A gap has
+	/// no groups.
+	pub complete: bool,
+	/// Where its last group's content ends, when known: its GROUP_END, else the next group's or a
+	/// marker's pts. It times its last sample when neither its codec nor a duration marker does.
+	pub content: Option<Duration>,
 }
 
 /// A consistent read of the window, for rendering one playlist (the serve path only).
-#[cfg_attr(not(feature = "server"), allow(dead_code))]
+#[cfg_attr(
+	not(feature = "server"),
+	allow(dead_code, reason = "only the `server` feature uses it")
+)]
 pub(crate) struct Window {
-	/// The `EXT-X-MEDIA-SEQUENCE` of the first listed segment: its aligned segment number, so
-	/// sequence numbers line up across renditions.
+	/// The `EXT-X-MEDIA-SEQUENCE` of the first listed segment.
 	pub sequence: u64,
+	/// The first listed discontinuity, or the newest seen when the window is empty.
+	pub discontinuity: u64,
 	/// Listed segments, oldest first.
 	pub segments: Vec<Row>,
-	/// Whether the timeline (and so the playlist) has ended.
+	/// Whether the media track (and so the playlist) has ended.
 	pub ended: bool,
+	/// Why the window failed, if it did.
+	pub failed: Option<crate::Error>,
+	/// Whether the window is closed, so these are all the rows it will ever list (see
+	/// [`Producer::closed`]).
+	pub closed: bool,
 }
 
 /// The next segment a [`Consumer`] should emit, resolved from the window.
 enum Next {
 	/// A segment is ready to fetch.
 	Ready(Row),
-	/// No further segment will ever appear (the timeline ended).
-	Ended,
+	/// No further segment will ever appear (the media track ended or failed).
+	Done,
 	/// Nothing new yet; wait for the next window change.
 	Pending,
 }
 
 impl State {
 	/// Snapshot the current window. Every row is a complete segment, so all are listed.
-	#[cfg_attr(not(feature = "server"), allow(dead_code))]
+	#[cfg_attr(
+		not(feature = "server"),
+		allow(dead_code, reason = "only the `server` feature uses it")
+	)]
 	fn window(&self) -> Window {
 		Window {
 			sequence: self.sequence,
+			discontinuity: self.rows.front().map_or(self.discontinuity, |row| row.discontinuity),
 			segments: self.rows.iter().cloned().collect(),
-			ended: self.ended,
+			ended: matches!(self.phase, Phase::Ended | Phase::Cut),
+			failed: self.failure(),
+			closed: false,
 		}
 	}
 
-	/// The first segment numbered past `after`, for a cursor.
-	///
-	/// Rows are complete the moment they arrive. Segments evicted from the front of the
-	/// window before the cursor reached them are skipped: the cursor resumes at the oldest
-	/// row still in the window.
-	fn next_after(&self, after: Option<u64>) -> Next {
-		let next = self.rows.iter().find(|r| match after {
-			Some(after) => r.segment > after,
-			None => true,
-		});
-		match next {
+	/// The row at a cursor's append position, refusing any lost prefix or reset.
+	fn next_at(&self, position: (u64, u64)) -> Result<Next> {
+		let first = self.produced - self.rows.len() as u64;
+		if position.0 != self.resets || position.1 < first {
+			return Err(crate::Error::RecordingLagged);
+		}
+		Ok(match self.rows.get((position.1 - first) as usize) {
 			Some(row) => Next::Ready(row.clone()),
-			None if self.ended => Next::Ended,
-			None => Next::Pending,
+			None if self.live() => Next::Pending,
+			None => Next::Done,
+		})
+	}
+
+	fn live(&self) -> bool {
+		matches!(self.phase, Phase::Live)
+	}
+
+	/// Whether a row lists segment `at` of the track tagged `tag`, as [`Producer::row`] and
+	/// [`Producer::segment_number_at`] find it.
+	fn holds(&self, tag: &str, at: At) -> bool {
+		self.rows.iter().any(|row| {
+			&*row.tag == tag
+				&& match at {
+					At::Sequence(segment) => row.segment == segment,
+					At::Pts(time) => !row.stop && row.media.as_millis() == Ok(time as u128),
+				}
+		})
+	}
+
+	fn failure(&self) -> Option<crate::Error> {
+		match &self.phase {
+			Phase::Failed(err) => Some(err.clone()),
+			_ => None,
 		}
 	}
 }
 
 impl Producer {
-	/// An empty window.
-	pub fn new() -> Self {
+	/// An empty window whose first segment is numbered `start` or later: those before it belong
+	/// to another window.
+	pub fn new(start: u64) -> Self {
 		Self {
 			state: kio::Producer::new(State {
 				rows: VecDeque::new(),
-				sequence: 0,
-				ended: false,
+				sequence: start,
+				discontinuity: 0,
+				phase: Phase::Live,
+				resets: 0,
+				produced: 0,
 			}),
 		}
 	}
 
-	/// Append a row, evicting the front of the window past `window`.
+	/// Append a row, evicting the front of the window past `window` (see [`evicts`]). A window
+	/// that ended, failed, or was cut lists nothing more.
 	pub fn push(&self, row: Row, window: Duration) {
 		let Ok(mut state) = self.state.write() else {
 			return;
 		};
+		if !state.live() {
+			return;
+		}
 
 		if let Some(back) = state.rows.back() {
 			// A backward jump in pts or segment number means the publisher restarted its timeline;
 			// the old window can't be stitched onto the new one, so start over.
-			if Duration::from(row.pts) < Duration::from(back.pts) || row.segment <= back.segment {
-				tracing::warn!("timeline jumped backwards; resetting the playlist window");
+			if super::span(row.pts) < super::span(back.pts) || row.segment <= back.segment {
+				tracing::warn!("HLS segments jumped backwards; resetting the playlist window");
 				state.rows.clear();
+				state.resets += 1;
 			}
 		}
-		if state.rows.is_empty() {
-			state.sequence = row.segment;
-		}
 
+		state.discontinuity = row.discontinuity;
 		state.rows.push_back(row);
+		state.produced += 1;
 
-		// Evict from the front while the remaining rows still cover the window.
-		while state.rows.len() >= 2 {
-			let span = state.rows.back().unwrap().end.saturating_sub(state.rows[1].pts.into());
-			if span < window {
+		loop {
+			let rest = match state.rows.get(1) {
+				Some(second) => state.rows.back().unwrap().end.saturating_sub(super::span(second.pts)),
+				None => Duration::ZERO,
+			};
+			if !evicts(window, state.rows.len(), rest) {
 				break;
 			}
 			state.rows.pop_front();
@@ -197,160 +310,291 @@ impl Producer {
 		state.sequence = state.rows.front().unwrap().segment;
 	}
 
-	/// Remove rows whose source timeline indices fall within `range`.
-	pub fn pop(&self, range: std::ops::Range<u64>) {
-		if let Ok(mut state) = self.state.write() {
-			let after = state
-				.rows
-				.iter()
-				.filter(|row| range.contains(&row.index))
-				.map(|row| row.segment.saturating_add(1))
-				.max();
-			state.rows.retain(|row| !range.contains(&row.index));
-			state.sequence = state
-				.rows
-				.front()
-				.map(|row| row.segment)
-				.or(after)
-				.unwrap_or(state.sequence);
-		}
-	}
-
-	/// Clear every retained row after an unrecoverable gap in the source timeline.
+	/// Clear every retained row, after the media timestamps went back or a new publisher run
+	/// replaced them. An ended or failed window stays so; a cut window keeps what it listed.
 	pub fn clear(&self) {
-		if let Ok(mut state) = self.state.write() {
+		if let Ok(mut state) = self.state.write()
+			&& !matches!(state.phase, Phase::Cut)
+		{
 			state.rows.clear();
+			state.resets += 1;
 		}
 	}
 
-	/// Mark the timeline ended (the broadcast finished cleanly): the playlist gets
-	/// `EXT-X-ENDLIST` and cursors end once drained.
+	/// Mark the media finished: the playlist gets `EXT-X-ENDLIST` and cursors end once drained.
 	pub fn end(&self) {
-		if let Ok(mut state) = self.state.write() {
-			state.ended = true;
+		if let Ok(mut state) = self.state.write()
+			&& state.live()
+		{
+			state.phase = Phase::Ended;
 		}
+	}
+
+	/// Mark the window failed with `err`: every listing refuses with it instead of ending, and
+	/// cursors return it once drained. No row is pushed after. The first failure stays, and a cut
+	/// window keeps the rows it listed.
+	pub fn fail(&self, err: crate::Error) {
+		if let Ok(mut state) = self.state.write()
+			&& matches!(state.phase, Phase::Live | Phase::Ended)
+		{
+			state.phase = Phase::Failed(err);
+		}
+	}
+
+	/// End the window at the rows listed now, because another run replaced this one: the
+	/// playlist gets `EXT-X-ENDLIST`, cursors drain those rows and then end, and whatever the
+	/// replaced run sends later is refused. A window that already failed keeps its failure.
+	pub fn cut(&self) {
+		if let Ok(mut state) = self.state.write()
+			&& matches!(state.phase, Phase::Live | Phase::Ended)
+		{
+			state.phase = Phase::Cut;
+		}
+		self.close();
+	}
+
+	/// Whether no further segment will ever be listed: the media ended, the window failed,
+	/// or it was closed.
+	#[cfg(feature = "server")]
+	pub fn finished(&self) -> bool {
+		let state = self.state.read();
+		!state.live() || state.is_closed()
+	}
+
+	/// Whether the window still lists new rows: it has not ended, failed, or been cut.
+	pub(crate) fn lists(&self) -> bool {
+		self.state.read().live()
+	}
+
+	/// Why the window failed, if it did.
+	pub fn failure(&self) -> Option<crate::Error> {
+		self.state.read().failure()
 	}
 
 	/// Close the channel: no more rows will arrive. A [`Consumer`] drains the segments it
-	/// can still see and then ends; the serve path keeps reading the frozen window. Call after
-	/// [`end`](Self::end) on a clean finish, or on its own when the source is lost mid-stream.
+	/// can still see and then errors unless [`end`](Self::end) or [`fail`](Self::fail) confirmed
+	/// how it ended. The serve path keeps reading the frozen window.
 	pub fn close(&self) {
 		let _ = self.state.close();
 	}
 
 	/// Snapshot the current window (serve path).
-	#[cfg_attr(not(feature = "server"), allow(dead_code))]
+	#[cfg_attr(
+		not(feature = "server"),
+		allow(dead_code, reason = "only the `server` feature uses it")
+	)]
 	pub fn window(&self) -> Window {
-		self.state.read().window()
-	}
-
-	/// The group ranges segment `segment` covers for this rendition, or `None` if it isn't in
-	/// the window. An empty vec means the segment is a gap for this rendition.
-	pub fn segment_ranges(&self, segment: u64) -> Option<Vec<Range>> {
 		let state = self.state.read();
-		let row = state.rows.iter().find(|r| r.segment == segment)?;
-		Some(row.ranges.clone())
+		Window {
+			closed: state.is_closed(),
+			..state.window()
+		}
 	}
 
-	/// The number of the segment whose `pts` is exactly `time` in the timeline's timescale
-	/// (DASH `$Time$` addressing), or `None` when no listed row starts there. Exact match is
-	/// safe because the rendered `S@t` and this lookup convert the same [`Row::pts`] the same
-	/// way.
-	#[cfg_attr(not(feature = "server"), allow(dead_code))]
-	pub fn segment_number_at(&self, time: u64, timescale: moq_net::Timescale) -> Option<u64> {
+	/// The row of segment `segment` numbered by the track tagged `tag`, or `None` if it
+	/// isn't in the window.
+	pub fn row(&self, tag: &str, segment: u64) -> Option<Row> {
 		let state = self.state.read();
 		state
 			.rows
 			.iter()
-			.find(|row| row.pts.as_scale(timescale) == time as u128)
+			.find(|row| row.segment == segment && &*row.tag == tag)
+			.cloned()
+	}
+
+	/// The number of the segment whose media starts exactly at `time` milliseconds (DASH `$Time$`
+	/// addressing), or `None` when no listed row starts there. Exact match is safe because the
+	/// rendered `S@t` and this lookup convert the same [`Row::media`] the same way. A stop is never
+	/// rendered, so it never answers, even where content resumes at its pts.
+	pub fn segment_number_at(&self, tag: &str, time: u64) -> Option<u64> {
+		let state = self.state.read();
+		state
+			.rows
+			.iter()
+			.find(|row| !row.stop && row.media.as_millis() == Ok(time as u128) && &*row.tag == tag)
 			.map(|row| row.segment)
 	}
 
-	/// The newest group known to start with a keyframe, used to bootstrap an init segment for
-	/// inline-parameter-set codecs.
-	pub fn latest_keyframe_group(&self) -> Option<u64> {
+	/// The first groups of the newest segments holding media, to bootstrap an inline-parameter-set
+	/// codec's init from (a segment starts at a group, and a group at a keyframe), in the order to
+	/// try them: the newest whose first group is complete, read from cache at once, then the
+	/// newest when its group may still be open.
+	pub fn init_groups(&self) -> Vec<u64> {
 		let state = self.state.read();
-		state
-			.rows
-			.iter()
-			.rev()
-			.flat_map(|row| row.ranges.iter().rev())
-			.find(|range| range.keyframe)
-			.map(|range| range.start)
+		let complete = |row: &Row| row.complete || row.groups.len() > 1;
+		let mut media = state.rows.iter().rev().filter(|row| !row.stop);
+		let Some(newest) = media.next().and_then(|row| Some((row, row.groups.first()?))) else {
+			return Vec::new();
+		};
+		if complete(newest.0) {
+			return vec![newest.1];
+		}
+		let older = media.find(|row| complete(row)).and_then(|row| row.groups.first());
+		older.into_iter().chain([newest.1]).collect()
 	}
 
-	/// Whether the playlist has anything to serve yet (at least one segment, or the broadcast
-	/// already ended).
-	#[cfg_attr(not(feature = "server"), allow(dead_code))]
-	pub fn is_playable(&self) -> bool {
-		let state = self.state.read();
-		state.ended || !state.rows.is_empty()
-	}
-
-	/// Poll until [`is_playable`](Self::is_playable), for the serve path's long-poll.
-	#[cfg_attr(not(feature = "server"), allow(dead_code))]
-	pub fn poll_playable(&self, waiter: &kio::Waiter) -> Poll<()> {
-		let poll = self.state.poll_ref(waiter, |state| {
-			if state.ended || !state.rows.is_empty() {
-				Poll::Ready(())
-			} else {
-				Poll::Pending
-			}
-		});
-		match poll {
-			// Ready, or the channel closed (no more rows will arrive): stop waiting either way.
+	/// Poll until the window lists a row, ends, fails, or closes.
+	pub fn poll_listed(&self, waiter: &kio::Waiter) -> Poll<()> {
+		match self
+			.state
+			.poll_ref(waiter, |state| match !state.rows.is_empty() || !state.live() {
+				true => Poll::Ready(()),
+				false => Poll::Pending,
+			}) {
 			Poll::Ready(_) => Poll::Ready(()),
 			Poll::Pending => Poll::Pending,
 		}
 	}
 
-	/// A cursor over segments, starting from the oldest still in the window.
+	/// Poll until the window lists segment `at` of the track tagged `tag`, or never will: it lists
+	/// a later segment of that track, or stops listing.
+	#[cfg(feature = "server")]
+	pub fn poll_indexed(&self, waiter: &kio::Waiter, tag: &str, at: At) -> Poll<()> {
+		let reached = |row: &Row| match at {
+			At::Sequence(segment) => row.segment >= segment,
+			At::Pts(time) => !row.stop && row.media.as_millis().is_ok_and(|media| media >= u128::from(time)),
+		};
+		match self.state.poll_ref(waiter, |state| {
+			match !state.live() || state.rows.iter().any(|row| &*row.tag == tag && reached(row)) {
+				true => Poll::Ready(()),
+				false => Poll::Pending,
+			}
+		}) {
+			Poll::Ready(_) => Poll::Ready(()),
+			Poll::Pending => Poll::Pending,
+		}
+	}
+
+	/// Poll until the window lists a row, even after it closed: a predecessor whose rows its
+	/// replacement still lists (see [`Rendition::after`]).
+	pub fn poll_rows(&self, waiter: &kio::Waiter) -> Poll<()> {
+		match self.state.poll_ref(waiter, |state| match state.rows.is_empty() {
+			false => Poll::Ready(()),
+			true => Poll::Pending,
+		}) {
+			Poll::Ready(Ok(())) => Poll::Ready(()),
+			Poll::Ready(Err(state)) if !state.rows.is_empty() => Poll::Ready(()),
+			_ => Poll::Pending,
+		}
+	}
+
+	/// Ready once the window is closed: its media watcher lists no more rows.
+	pub fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<()> {
+		self.state.poll_closed(waiter)
+	}
+
+	/// Whether the window lists segment `at` of the record track tagged `tag`.
+	pub fn holds(&self, tag: &str, at: At) -> bool {
+		self.state.read().holds(tag, at)
+	}
+
+	/// Poll until the window lists segment `at` of the track tagged `tag`.
+	#[cfg(feature = "server")]
+	pub fn poll_holds(&self, waiter: &kio::Waiter, tag: &str, at: At) -> Poll<()> {
+		match self.state.poll_ref(waiter, |state| match state.holds(tag, at) {
+			true => Poll::Ready(()),
+			false => Poll::Pending,
+		}) {
+			Poll::Ready(Ok(())) => Poll::Ready(()),
+			Poll::Ready(Err(state)) if state.holds(tag, at) => Poll::Ready(()),
+			_ => Poll::Pending,
+		}
+	}
+
+	/// Poll until the window fails.
+	#[cfg_attr(
+		not(feature = "server"),
+		allow(dead_code, reason = "only the `server` feature uses it")
+	)]
+	pub fn poll_failed(&self, waiter: &kio::Waiter) -> Poll<()> {
+		match self.state.poll_ref(waiter, |state| match state.phase {
+			Phase::Failed(_) => Poll::Ready(()),
+			_ => Poll::Pending,
+		}) {
+			Poll::Ready(Ok(())) => Poll::Ready(()),
+			_ => Poll::Pending,
+		}
+	}
+
+	/// A cursor over segments, starting from the oldest in the window whose media is still
+	/// served.
 	pub fn subscribe(&self, rendition: Arc<Rendition>) -> Consumer {
+		let consumer = self.state.consume();
+		let state = self.state.read();
 		Consumer {
-			state: self.state.consume(),
+			state: consumer,
 			rendition,
-			position: Position::default(),
+			position: (state.resets, state.produced - state.rows.len() as u64),
+			listed: Some(state.produced),
 			feed: None,
+			fetch: None,
 		}
 	}
 }
 
-/// A segment with its transmuxed media, yielded by a [`Consumer`].
-pub struct Segment {
-	/// The aligned segment number (also its `seg/{segment}.m4s` URI stem), shared across the
-	/// broadcast's renditions.
+/// A segment without its media, reported by [`Consumer::peek`].
+pub struct Info {
+	/// The segment number, as [`Segment::segment`].
 	pub segment: u64,
-	/// The transmuxed CMAF fragment (`moof`+`mdat`), fetched on demand by [`Consumer::next`].
-	pub media: Bytes,
+	/// The bytes its groups carry on the wire; 0 for a gap. Its fragment is a little larger,
+	/// adding ~12-16 bytes per frame plus a small fixed header, so treat this as a lower bound.
+	pub bytes: usize,
 	/// Presentation duration.
 	pub duration: Duration,
-	/// Wall-clock start time, when the timeline advertises an anchor.
-	pub program_date_time: Option<SystemTime>,
-	/// The content timeline breaks before this segment (the source skipped or restarted), so a
-	/// recorder marks an `EXT-X-DISCONTINUITY` here. Every rendition marks the same breaks, as
-	/// HLS requires. Segments this cursor skipped (evicted, uncached, or gaps with no content
-	/// for this rendition) leave a hole on a continuous timeline, not a discontinuity.
-	pub discontinuity: bool,
+	/// Wall-clock start time, as [`Segment::program_date_time`].
+	pub program_date_time: Option<Wall>,
+	/// The absolute discontinuity sequence, as [`Segment::discontinuity`].
+	pub discontinuity: u64,
 }
 
-/// A cursor over one rendition's segments, in timeline order.
+/// A segment with its transmuxed media, yielded by a [`Consumer`].
+pub struct Segment {
+	/// The segment number (its URI is `seg/{tag}.{segment}.m4s`).
+	pub segment: u64,
+	/// The transmuxed CMAF fragment (`moof`+`mdat`), fetched on demand by [`Consumer::next`],
+	/// or `None` for a gap: the rendition has no media for this span (`EXT-X-GAP`), but the
+	/// segment keeps its number.
+	pub media: Option<Bytes>,
+	/// Presentation duration.
+	pub duration: Duration,
+	/// Wall-clock time of its first sample, when the catalog advertises its broadcast clock.
+	pub program_date_time: Option<Wall>,
+	/// The absolute discontinuity sequence within this broadcaster.
+	///
+	/// Use the first retained segment's value as `EXT-X-DISCONTINUITY-SEQUENCE`, then write
+	/// `current - previous` `EXT-X-DISCONTINUITY` tags before each later segment; a skipped
+	/// epoch makes that more than one. Cursors share this sequence regardless of when
+	/// they start or which segments they skip. Recreating the broadcaster starts a new
+	/// namespace: start a new recording or map it into a recording-wide sequence.
+	pub discontinuity: u64,
+}
+
+/// A cursor over one rendition's segments, in order.
 ///
 /// Obtained from [`Rendition::segments`](super::Rendition::segments). Each
-/// [`next`](Self::next) awaits the next segment, then FETCHes and transmuxes it through the
+/// [`next`](Self::next) awaits the next segment, then fetches and transmuxes it through the
 /// path the HTTP serve path uses. The cursor also holds a live subscription to the media
-/// track, so each group reaches the cache as it is published and that FETCH is a hit. A
-/// cursor reads every group anyway, so this costs no extra traffic, and a source without
-/// FETCH (moq-lite before 05) can serve a group no other way.
+/// track, so each group reaches the cache as it is published and that fetch is a hit. A
+/// cursor reads every group anyway, so this costs no extra traffic, and a source that can't
+/// serve history (moq-lite before 05) can serve a group no other way.
 pub struct Consumer {
 	state: kio::Consumer<State>,
 	rendition: Arc<Rendition>,
-	position: Position,
+	/// The reset epoch and next append position; errors leave it unchanged.
+	position: (u64, u64),
+	/// The append position the window had reached when the cursor opened, until it first peeks or
+	/// yields media. A row listed before it whose media the source no longer serves is skipped
+	/// rather than refused: a cursor opened mid-broadcast lists rows older than the source keeps,
+	/// and has omitted nothing by starting after them. Rows listed later are never skipped.
+	listed: Option<u64>,
 	feed: Option<Feed>,
+	/// The next row's media being fetched or sized, kept across polls.
+	fetch: Option<Fetch>,
 }
 
 /// The live subscription a [`Consumer`] holds on its rendition's media track.
 struct Feed {
-	/// What it subscribed through: a rebound sibling publisher gets a fresh feed.
+	/// What it subscribed through: a re-issued sibling bind gets a fresh feed.
 	binding: Arc<moq_mux::Binding>,
 	state: FeedState,
 }
@@ -364,85 +608,148 @@ enum FeedState {
 	Failed,
 }
 
-/// Where a [`Consumer`] is in the timeline. Only advanced once a segment is fetched or
-/// skipped, so a transient fetch error re-tries the same segment instead of losing it.
-#[derive(Default)]
-struct Position {
-	/// The number of the last segment passed; the cursor resumes strictly after it.
-	after: Option<u64>,
-	/// The discontinuity sequence of the last segment passed.
-	discontinuity: Option<u64>,
-}
-
-impl Position {
-	/// Pass `row` without returning it. A skipped first row still sets the baseline, so a break
-	/// before this cursor's first fetch is reported, as a sibling that fetched it would.
-	fn skip(&mut self, row: &Row) {
-		self.after = Some(row.segment);
-		self.discontinuity.get_or_insert(row.discontinuity);
-	}
-
-	/// Pass `row` as returned, reporting whether it starts a new discontinuity.
-	fn emit(&mut self, row: &Row) -> bool {
-		self.after = Some(row.segment);
-		let previous = self.discontinuity.replace(row.discontinuity);
-		previous.is_some_and(|previous| previous != row.discontinuity)
-	}
-}
-
 impl Consumer {
 	/// The rendition's CMAF init segment, built once and cached; `None` until it can be built
 	/// (an inline-parameter-set codec needs the first segment first).
 	pub async fn init(&self) -> Result<Option<Bytes>> {
-		self.rendition.init().await
+		let mut load = LoadInit::default();
+		kio::wait(|waiter| self.rendition.poll_latest_init(waiter, &mut load)).await
 	}
 
-	/// The next segment, with its media; `None` once the rendition ends.
+	/// The next segment's [`Info`], so a caller can reserve memory and time before
+	/// [`next`](Self::next) builds its media.
 	///
-	/// Waits for the next segment, then FETCHes and transmuxes its groups. A segment whose
-	/// groups already left the relay cache (or that is a gap for this rendition) is skipped,
-	/// resuming at the next one, rather than surfaced as an error; a real fetch/transmux
-	/// failure is returned, leaving the cursor to retry it on the next call.
-	pub async fn next(&mut self) -> Result<Option<Segment>> {
-		loop {
-			let Some(row) = kio::wait(|waiter| self.poll_next(waiter)).await else {
-				return Ok(None);
-			};
-			match self.rendition.segment(row.segment).await? {
-				Some(media) => {
-					return Ok(Some(Segment {
-						segment: row.segment,
-						media,
-						duration: row.duration,
-						program_date_time: self.rendition.wall_clock(row.pts),
-						discontinuity: self.position.emit(&row),
-					}));
-				}
-				None => self.position.skip(&row),
-			}
+	/// Counts each frame of the segment's groups as it is read, without decoding or keeping any,
+	/// so nothing is held while the caller waits, and `next` reads them again. `None` once the
+	/// rendition ends cleanly. Skips and fails as `next` would on a missing segment, and otherwise
+	/// never advances the cursor.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_peek(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Info>>> {
+		if self.fetch.as_ref().is_some_and(|fetch| !fetch.sizes()) {
+			self.fetch = None;
 		}
+		let (row, bytes) = loop {
+			let Some(fetch) = &mut self.fetch else {
+				let Some(row) = ready!(self.poll_row(waiter))? else {
+					return Poll::Ready(Ok(None));
+				};
+				if row.stop {
+					break (row, 0);
+				}
+				self.fetch = Some(Fetch::sizing(row));
+				continue;
+			};
+			let bytes = ready!(fetch.poll_size(&self.rendition, waiter));
+			let row = self.fetch.take().expect("fetching above").row().clone();
+			match bytes? {
+				// `next` yields this row, never skipping past it.
+				Some(bytes) => {
+					self.listed = None;
+					break (row, bytes);
+				}
+				None if self.skips() => self.position.1 += 1,
+				None => return Poll::Ready(Err(crate::Error::SegmentUnavailable { segment: row.segment })),
+			}
+		};
+		Poll::Ready(Ok(Some(Info {
+			segment: row.segment,
+			bytes,
+			duration: row.duration,
+			program_date_time: self.rendition.wall_clock(row.media),
+			discontinuity: row.discontinuity,
+		})))
 	}
 
-	fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Option<Row>> {
-		self.poll_feed(waiter);
-		let poll = self
-			.state
-			.poll(waiter, |state| match state.next_after(self.position.after) {
-				Next::Ready(row) => Poll::Ready(Some(row)),
-				Next::Ended => Poll::Ready(None),
-				Next::Pending => Poll::Pending,
-			});
-		match poll {
-			Poll::Ready(Ok(found)) => Poll::Ready(found),
-			// The producer closed without a clean end (broadcast dropped): no more segments.
-			Poll::Ready(Err(_)) => Poll::Ready(None),
-			Poll::Pending => Poll::Pending,
+	/// The next segment, with its media; `None` only once the rendition ends cleanly, so a
+	/// recording that reads to `None` is complete.
+	///
+	/// Once the rendition's records fail, the cursor drains the segments it still covers, then
+	/// fails every call with [`MediaFailed`](crate::Error::MediaFailed), as
+	/// [`Rendition::playlist`] does; a failed catalog likewise with
+	/// [`CatalogFailed`](crate::Error::CatalogFailed). A denied referenced broadcast fails every
+	/// call with its authorization error.
+	///
+	/// Fetches and transmuxes the next segment's groups. A stop, or a record its successor can't
+	/// bound, is yielded without media, so every segment number is accounted for, except across a
+	/// pause longer than the playlist window: only its newest
+	/// `MAX_SEGMENTS` gaps are listed, since older ones would slide out of every window before
+	/// the next segment, so the numbers before them are skipped. Until the first segment with media,
+	/// rows already listed when the cursor opened whose media the source no longer serves are
+	/// skipped too, so a cursor opened mid-broadcast starts at the oldest segment it can record.
+	/// Otherwise missing window rows or unavailable media fail the recording with
+	/// [`SegmentUnavailable`](crate::Error::SegmentUnavailable) instead of silently omitting
+	/// segments. Fetch/transmux errors leave the cursor in place so the caller can retry. A bound identity's retained media drains after End or Restart; a replacement's
+	/// media is never read under the old rows.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Segment>>> {
+		if self.fetch.as_ref().is_some_and(Fetch::sizes) {
+			self.fetch = None;
 		}
+		let (row, media) = loop {
+			let Some(fetch) = &mut self.fetch else {
+				let Some(row) = ready!(self.poll_row(waiter))? else {
+					return Poll::Ready(Ok(None));
+				};
+				if row.stop {
+					break (row, None);
+				}
+				self.fetch = Some(Fetch::new(row));
+				continue;
+			};
+			let media = ready!(fetch.poll(&self.rendition, waiter));
+			// A failure leaves the position for a retry to fetch the row afresh.
+			let row = self.fetch.take().expect("fetching above").row().clone();
+			match media? {
+				Some(media) => {
+					self.listed = None;
+					break (row, Some(media));
+				}
+				None if self.skips() => self.position.1 += 1,
+				None => return Poll::Ready(Err(crate::Error::SegmentUnavailable { segment: row.segment })),
+			}
+		};
+		self.position.1 += 1;
+		Poll::Ready(Ok(Some(Segment {
+			segment: row.segment,
+			media,
+			duration: row.duration,
+			program_date_time: self.rendition.wall_clock(row.media),
+			discontinuity: row.discontinuity,
+		})))
+	}
+
+	/// Whether the next row, its media gone, is skipped rather than refused; see `listed`.
+	fn skips(&self) -> bool {
+		self.listed.is_some_and(|listed| self.position.1 < listed)
+	}
+
+	fn poll_row(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Row>>> {
+		self.poll_feed(waiter);
+		// A refused binding never held media, so there is nothing to drain. `poll_feed` registered
+		// the wake for a refusal that arrives while the window waits for rows.
+		if let Err(err) = self.rendition.authorize() {
+			return Poll::Ready(Err(err));
+		}
+		let found = match ready!(self.state.poll(waiter, |state| -> Poll<Result<Option<Row>>> {
+			match state.next_at(self.position)? {
+				Next::Ready(row) => Poll::Ready(Ok(Some(row))),
+				Next::Done => Poll::Ready(Ok(None)),
+				Next::Pending => Poll::Pending,
+			}
+		})) {
+			Ok(found) => found?,
+			Err(_) => return Poll::Ready(Err(crate::Error::IncompleteRecording)),
+		};
+		if found.is_some() {
+			return Poll::Ready(Ok(found));
+		}
+		Poll::Ready(self.rendition.check().map(|()| None))
 	}
 
 	/// Hold a live subscription on the media track the rendition is bound to now.
 	fn poll_feed(&mut self, waiter: &kio::Waiter) {
-		let binding = self.rendition.binding();
+		// Also ends the window on an ended sibling, which nothing else may wake this cursor for.
+		let binding = self.rendition.poll_media(waiter);
 		let feed = match &mut self.feed {
 			Some(feed) if Arc::ptr_eq(&feed.binding, &binding) => feed,
 			feed => feed.insert(Feed {
@@ -483,17 +790,39 @@ mod tests {
 		Row {
 			index: segment,
 			segment,
-			ranges: vec![Range::new(group, group)],
+			tag: Arc::from(tag("video.hls", b"")),
+			groups: super::super::grid::Groups::one(group),
 			duration: Duration::from_millis(duration_ms),
 			pts,
-			end: Duration::from(pts) + Duration::from_millis(duration_ms),
+			media: pts,
+			end: Duration::try_from(pts).unwrap() + Duration::from_millis(duration_ms),
 			discontinuity: 0,
+			stop: false,
+			complete: true,
+			content: None,
 		}
+	}
+
+	// Content that resumes at the pts it stopped shares a `$Time$` with the stop, which the MPD
+	// omits, so the time names the resumed segment.
+	#[test]
+	fn a_time_names_the_resumed_segment_not_the_stop() {
+		let live = Producer::new(0);
+		let window = Duration::from_secs(30);
+		live.push(row(0, 0, 0, 4_000), window);
+		let mut stop = row(1, 1, 4_000, 0);
+		stop.groups = Default::default();
+		stop.stop = true;
+		live.push(stop, window);
+		live.push(row(2, 1, 4_000, 4_000), window);
+		let tag = tag("video.hls", b"");
+		assert_eq!(live.segment_number_at(&tag, 4_000), Some(2));
+		assert_eq!(live.segment_number_at(&tag, 0), Some(0));
 	}
 
 	#[test]
 	fn every_row_is_listed() {
-		let live = Producer::new();
+		let live = Producer::new(0);
 		live.push(row(0, 0, 0, 2_000), Duration::from_secs(30));
 		live.push(row(1, 1, 2_000, 2_000), Duration::from_secs(30));
 
@@ -508,9 +837,61 @@ mod tests {
 		assert!(live.window().ended);
 	}
 
+	// An ended window lists nothing more: the playlist already went out with `EXT-X-ENDLIST`.
+	#[test]
+	fn an_ended_window_refuses_rows() {
+		let live = Producer::new(0);
+		let window = Duration::from_secs(30);
+		live.push(row(0, 0, 0, 2_000), window);
+		live.end();
+		live.push(row(1, 1, 2_000, 2_000), window);
+		let snapshot = live.window();
+		assert!(snapshot.ended);
+		let segments: Vec<_> = snapshot.segments.iter().map(|row| row.segment).collect();
+		assert_eq!(segments, [0]);
+	}
+
+	// A restart still drops an ended window's rows, so the new run's generation never lists the
+	// previous run's segments. The window stays ended.
+	#[test]
+	fn an_ended_window_still_clears() {
+		let live = Producer::new(0);
+		let window = Duration::from_secs(30);
+		live.push(row(0, 0, 0, 2_000), window);
+		live.end();
+		live.clear();
+		let snapshot = live.window();
+		assert!(snapshot.ended);
+		assert!(snapshot.segments.is_empty());
+	}
+
+	// A cut freezes the listed rows: later records, trims, resets, and failures are refused, and
+	// the window reads as ended. One that failed first keeps its failure.
+	#[test]
+	fn a_cut_window_keeps_what_it_listed() {
+		let live = Producer::new(0);
+		let window = Duration::from_secs(30);
+		live.push(row(0, 0, 0, 2_000), window);
+		live.push(row(1, 1, 2_000, 2_000), window);
+		live.cut();
+		live.push(row(2, 2, 4_000, 2_000), window);
+		live.clear();
+		live.fail(crate::Error::IncompleteRecording);
+		let snapshot = live.window();
+		assert!(snapshot.ended);
+		assert!(snapshot.failed.is_none());
+		let segments: Vec<_> = snapshot.segments.iter().map(|row| row.segment).collect();
+		assert_eq!(segments, [0, 1]);
+
+		let failed = Producer::new(0);
+		failed.fail(crate::Error::IncompleteRecording);
+		failed.cut();
+		assert!(failed.failure().is_some());
+	}
+
 	#[test]
 	fn window_evicts_and_advances_sequence() {
-		let live = Producer::new();
+		let live = Producer::new(0);
 		let window = Duration::from_secs(4);
 		for i in 0..6u64 {
 			live.push(row(i, i, i * 2_000, 2_000), window);
@@ -518,7 +899,7 @@ mod tests {
 
 		let snapshot = live.window();
 		// Segments still cover >= 4s after eviction, and the sequence is the first listed
-		// segment's aligned number.
+		// segment's number.
 		assert!(snapshot.sequence > 0);
 		let span: Duration = snapshot.segments.iter().map(|s| s.duration).sum();
 		assert!(span >= Duration::from_secs(4));
@@ -526,32 +907,8 @@ mod tests {
 	}
 
 	#[test]
-	fn source_window_pop_removes_playlist_rows() {
-		let live = Producer::new();
-		let window = Duration::from_secs(30);
-		for i in 0..4u64 {
-			let mut row = row(i, i, i * 2_000, 2_000);
-			row.index = i + 10;
-			live.push(row, window);
-		}
-
-		live.pop(10..12);
-		let snapshot = live.window();
-		assert_eq!(snapshot.sequence, 2);
-		assert_eq!(
-			snapshot.segments.iter().map(|row| row.segment).collect::<Vec<_>>(),
-			vec![2, 3]
-		);
-
-		live.pop(12..14);
-		let snapshot = live.window();
-		assert_eq!(snapshot.sequence, 4);
-		assert!(snapshot.segments.is_empty());
-	}
-
-	#[test]
-	fn a_skipped_source_range_clears_rows_before_the_next_segment() {
-		let live = Producer::new();
+	fn a_reset_clears_rows_before_the_next_segment() {
+		let live = Producer::new(0);
 		live.push(row(4, 4, 8_000, 2_000), Duration::from_secs(10));
 		live.clear();
 		live.push(row(10, 10, 20_000, 2_000), Duration::from_secs(10));
@@ -564,92 +921,53 @@ mod tests {
 		);
 	}
 
-	fn secs(s: u64) -> Duration {
-		Duration::from_secs(s)
-	}
-
-	fn stamped(segment: u64, discontinuity: u64) -> Row {
-		Row {
-			discontinuity,
-			..row(segment, segment, segment * 2_000, 2_000)
-		}
-	}
-
 	#[test]
-	fn skipped_rows_do_not_hide_or_invent_breaks() {
-		// Skipping a row on a continuous timeline is a hole, not a discontinuity.
-		let mut position = Position::default();
-		assert!(!position.emit(&stamped(0, 0)), "a clean start");
-		position.skip(&stamped(1, 0));
-		assert!(!position.emit(&stamped(2, 0)));
-
-		// A break before the first fetch still counts: a sibling that fetched row 0 marks row 1.
-		let mut position = Position::default();
-		position.skip(&stamped(0, 0));
-		assert!(position.emit(&stamped(1, 1)));
-	}
-
-	#[test]
-	fn a_continuous_timeline_keeps_one_discontinuity() {
-		// A cursor that skips a record (uncached, or a gap for its rendition) must not mark the
-		// next one: a sibling that fetched it wouldn't, and players require renditions to agree.
-		let mut timeline = Discontinuities::default();
-		assert_eq!(timeline.stamp(secs(0), secs(2)), 0);
-		assert_eq!(timeline.stamp(secs(2), secs(4)), 0);
-		assert_eq!(timeline.stamp(secs(4), secs(6)), 0);
-	}
-
-	#[test]
-	fn a_content_time_jump_starts_a_new_discontinuity() {
-		let mut timeline = Discontinuities::default();
-		assert_eq!(timeline.stamp(secs(0), secs(2)), 0);
-		assert_eq!(timeline.stamp(secs(10), secs(12)), 1);
-		assert_eq!(timeline.stamp(secs(12), secs(14)), 1);
-	}
-
-	#[test]
-	fn skipped_records_start_a_new_discontinuity() {
-		let mut timeline = Discontinuities::default();
-		assert_eq!(timeline.stamp(secs(0), secs(2)), 0);
-		timeline.interrupt();
-		assert_eq!(
-			timeline.stamp(secs(2), secs(4)),
-			1,
-			"skipped records break the timeline even when the next one lines up"
-		);
-	}
-
-	#[test]
-	fn segment_ranges_and_gaps() {
-		let live = Producer::new();
+	fn rows_and_the_init_groups() {
+		let live = Producer::new(0);
 		let window = Duration::from_secs(30);
+		assert!(live.init_groups().is_empty());
 		live.push(row(0, 0, 0, 1_000), window);
-		// Segment 1 is a gap for this rendition: no ranges.
+		assert_eq!(live.init_groups(), [0], "a listed row's successor already started");
 		live.push(
 			Row {
-				index: 1,
-				segment: 1,
-				ranges: Vec::new(),
-				duration: Duration::from_secs(1),
-				pts: moq_net::Timestamp::from_millis(1_000).unwrap(),
-				end: Duration::from_millis(2_000),
-				discontinuity: 0,
+				stop: true,
+				..row(1, 1, 1_000, 0)
 			},
 			window,
 		);
-		live.push(row(2, 100, 2_000, 1_000), window);
 
-		assert_eq!(live.segment_ranges(0), Some(vec![Range::new(0, 0)]));
-		assert_eq!(live.segment_ranges(1), Some(vec![]), "a gap is present but empty");
-		assert_eq!(live.segment_ranges(7), None, "unknown segments miss");
-
-		// The gap row carries no keyframe group; the bootstrap group comes from segment 2.
-		assert_eq!(live.latest_keyframe_group(), Some(100));
+		let tag = tag("video.hls", b"");
+		assert_eq!(live.row(&tag, 0).unwrap().groups, super::super::grid::Groups::one(0));
+		assert_eq!(live.row(&tag, 7), None, "unknown segments miss");
+		assert_eq!(live.row("00000000", 0), None, "another record track's numbering misses");
+		assert_eq!(live.init_groups(), [0], "a stop holds no media");
+		live.push(row(2, 1, 1_000, 1_000), window);
+		// Only the stop after it bounds group 2, which the row says before the stop is listed.
+		live.push(
+			Row {
+				complete: false,
+				..row(3, 2, 2_000, 1_000)
+			},
+			window,
+		);
+		assert_eq!(
+			live.init_groups(),
+			[1, 2],
+			"a group only a stop bounds may be open, so a complete one goes first"
+		);
+		live.push(
+			Row {
+				stop: true,
+				..row(4, 3, 3_000, 0)
+			},
+			window,
+		);
+		assert_eq!(live.init_groups(), [1, 2]);
 	}
 
 	#[test]
 	fn backwards_jump_resets_the_window() {
-		let live = Producer::new();
+		let live = Producer::new(0);
 		let window = Duration::from_secs(30);
 		live.push(row(0, 0, 10_000, 2_000), window);
 		live.push(row(1, 1, 12_000, 2_000), window);
@@ -662,29 +980,73 @@ mod tests {
 		// A segment number that rewinds (a restarted publisher) resets the same way.
 		live.push(row(0, 0, 2_000, 2_000), window);
 		assert_eq!(live.window().segments.len(), 1);
+		assert_eq!(live.state.read().resets, 2);
 	}
 
 	#[test]
-	fn next_after_walks_segments() {
-		let live = Producer::new();
+	fn cursor_walks_segments() {
+		let live = Producer::new(0);
 		let window = Duration::from_secs(30);
 		live.push(row(0, 0, 0, 2_000), window);
 		live.push(row(1, 1, 2_000, 2_000), window);
 
-		let Next::Ready(first) = live.state.read().next_after(None) else {
+		let Next::Ready(first) = live.state.read().next_at((0, 0)).unwrap() else {
 			panic!("expected a segment");
 		};
 		assert_eq!(first.segment, 0);
-		let Next::Ready(second) = live.state.read().next_after(Some(0)) else {
+		let next = |segment| (0, segment);
+		let Next::Ready(second) = live.state.read().next_at(next(1)).unwrap() else {
 			panic!("expected a segment");
 		};
 		assert_eq!(second.segment, 1);
 		assert!(
-			matches!(live.state.read().next_after(Some(1)), Next::Pending),
+			matches!(live.state.read().next_at(next(2)).unwrap(), Next::Pending),
 			"nothing further while live"
 		);
 
 		live.end();
-		assert!(matches!(live.state.read().next_after(Some(1)), Next::Ended));
+		assert!(matches!(live.state.read().next_at(next(2)).unwrap(), Next::Done));
+	}
+
+	#[test]
+	fn cursors_refuse_lost_rows_and_resets() {
+		let live = Producer::new(0);
+		// Two rows cover the window, so a third evicts the first.
+		let window = Duration::from_secs(4);
+		for segment in 5..8 {
+			live.push(row(segment, segment, segment * 2_000, 2_000), window);
+		}
+		// One cursor consumed the evicted row, another has not read anything yet.
+		assert!(matches!(
+			live.state.read().next_at((0, 0)),
+			Err(crate::Error::RecordingLagged)
+		));
+		assert!(matches!(live.state.read().next_at((0, 1)), Ok(Next::Ready(_))));
+		live.push(row(8, 8, 16_000, 2_000), window);
+		assert!(matches!(
+			live.state.read().next_at((0, 1)),
+			Err(crate::Error::RecordingLagged)
+		));
+		assert!(matches!(live.state.read().next_at((0, 3)), Ok(Next::Ready(_))));
+		assert!(matches!(live.state.read().next_at((0, 4)), Ok(Next::Pending)));
+		live.clear();
+		live.push(row(0, 0, 0, 2_000), window);
+		assert!(matches!(
+			live.state.read().next_at((0, 4)),
+			Err(crate::Error::RecordingLagged)
+		));
+		assert!(matches!(live.state.read().next_at((1, 4)), Ok(Next::Ready(_))));
+	}
+
+	#[test]
+	fn tags_tell_tracks_apart() {
+		assert_ne!(tag("video.hls", b""), tag("video2.hls", b""));
+		assert_ne!(tag("video.hls", b"a"), tag("video.hls", b"b"));
+		// The separator keeps a name's tail from passing for a config's head.
+		assert_ne!(tag("video.hls", b"x"), tag("video.hlsx", b""));
+		assert_eq!(tag("video.hls", b"").len(), 8);
+		// Edges on other releases derive the same URLs: the first 4 bytes of SHA-256("video.hls\0a").
+		assert_eq!(tag("video.hls", b"a"), "93317179");
+		assert!(tag("a.b/c", b"").chars().all(|c| c.is_ascii_hexdigit()));
 	}
 }

@@ -1,19 +1,36 @@
-import { Effect, type Getter, getter, type Inputs, type Readonlys, readonlys, Signal } from "@moq/signals";
-import { Fanout } from "../fanout";
-import { TrackProcessor } from "./processor";
-import { normalizeSource, type Source } from "./types";
+import { Duration, Instant, now, sleepUntil } from "@moq/clock";
+import { Effect, type Getter, getter, type Inputs, type Readonlys, race, Signal } from "@moq/signals";
+import { Fanout } from "../fanout.ts";
+import * as MediaClock from "../media-clock.ts";
+import { TrackProcessor } from "./processor.ts";
+import { normalizeSource, type Source } from "./types.ts";
 
-// The raw capture source to pump frames from.
+/** Signals the capture reads. */
 export type CaptureInput = {
+	// The raw capture source to pump frames from.
 	source: Getter<Source | undefined>;
+	// Clockwise turn a landscape frame needs to appear upright, usually a Camera's `orientation`.
+	// Ignored for portrait frames and for frames that carry their own rotation. Defaults to 0.
+	orientation: Getter<number>;
 };
 
-type CaptureOutput = {
-	// The captured frames, replaced whenever the source changes. Subscribe for a stream of your own;
-	// each reader owns the frames it receives and must close them.
-	frames: Signal<Fanout<VideoFrame> | undefined>;
+/** Constructor options for {@link Capture}. */
+export type CaptureProps = Inputs<CaptureInput>;
+
+// The captured dimensions and source scale of one frame.
+type CaptureDisplay = { width: number; height: number; scale?: number };
+
+/** Signals the capture derives. */
+export type CaptureOutput = {
+	// The captured frames, replaced whenever the source changes. Subscribe for a stream of your own,
+	// starting with a copy of the current picture; each reader owns the frames it receives and must
+	// close them.
+	frames: Getter<Fanout<VideoFrame> | undefined>;
 	// The captured dimensions and source scale, sampled together for each frame.
-	display: Signal<{ width: number; height: number; scale?: number } | undefined>;
+	display: Getter<{ width: number; height: number; scale?: number } | undefined>;
+	// Clockwise rotation needed to show the live frames upright. Frames never carry their own
+	// VideoFrame.rotation: it is moved here, so every reader applies exactly one turn.
+	rotation: Getter<number>;
 };
 
 /**
@@ -21,67 +38,314 @@ type CaptureOutput = {
  *
  * Split out of the encoders so one capture feeds every rendition, the preview, and the stats. Each
  * reader gets its own copy of every frame and closes what it receives; a reader that falls behind
- * loses its own oldest rather than stalling the capture.
+ * loses its own oldest rather than stalling the capture. A new reader starts with the current
+ * picture, so a still source (a screen share of an unchanging slide) is visible to it, and a source
+ * that goes quiet repeats its last picture at least every 250 ms while anyone reads.
  */
 export class Capture {
+	/** The wired inputs, read-only. */
 	readonly in: Readonlys<CaptureInput>;
 
-	readonly #out: CaptureOutput = {
+	readonly #out = {
 		frames: new Signal<Fanout<VideoFrame> | undefined>(undefined),
-		display: new Signal<{ width: number; height: number; scale?: number } | undefined>(undefined),
+		display: new Signal<CaptureDisplay | undefined>(undefined),
+		rotation: new Signal(0),
 	};
-	readonly out = readonlys(this.#out);
+	/** The derived outputs, read-only. */
+	readonly out: Readonlys<CaptureOutput> = this.#out;
+
+	// The turn the newest frame declared via VideoFrame.rotation, or undefined where unsupported.
+	#native = new Signal<number | undefined>(undefined);
 
 	#signals = new Effect();
 
-	constructor(props?: Inputs<CaptureInput>) {
+	constructor(props?: CaptureProps) {
 		this.in = {
 			source: getter(props?.source),
+			orientation: getter(props?.orientation ?? 0),
 		};
 
 		this.#signals.run(this.#run.bind(this));
+		this.#signals.run(this.#runRotation.bind(this));
 	}
 
 	#run(effect: Effect) {
 		const source = effect.get(this.in.source);
 		if (!source) return;
 
-		// A capture track goes through MediaStreamTrackProcessor, which rewrites timestamps onto our
-		// wall clock so they stay consistent when the source changes or the encoder reloads. A
-		// FrameSource already stamps against that clock, so take its frames as they are.
-		const stream = "frames" in source ? source.frames : TrackProcessor(normalizeSource(source).track);
-
-		const fanout = new Fanout(stream.pipeThrough(this.#measure(source)), {
-			// A frame is a resource with an explicit lifetime, so every reader needs its own handle
-			// and closes it. Sharing one would let the first reader close it under the others.
-			clone: (frame) => frame.clone(),
-			release: (frame) => frame.close(),
-		});
+		const fanout = new Frames(source, { display: this.#out.display, native: this.#native });
 		effect.cleanup(() => fanout.close());
 
 		effect.set(this.#out.frames, fanout, undefined);
 		effect.cleanup(() => {
 			this.#out.display.set(undefined);
+			this.#native.set(undefined);
 		});
 	}
 
-	// Sample live source metadata even when the coded dimensions stay unchanged.
-	#measure(source: Source): TransformStream<VideoFrame, VideoFrame> {
-		return new TransformStream<VideoFrame, VideoFrame>({
-			transform: (frame, controller) => {
-				try {
-					const scale = "frames" in source ? undefined : normalizeSource(source).scale;
-					this.#out.display.set({ width: frame.codedWidth, height: frame.codedHeight, scale });
-					controller.enqueue(frame);
-				} catch (error) {
-					frame.close();
-					throw error;
-				}
-			},
-		});
+	// Derived from the live frames rather than the track settings: Safari reports the requested size
+	// until the first frame arrives, then the delivered size without an event.
+	#runRotation(effect: Effect) {
+		const display = effect.get(this.#out.display);
+		if (!display) return;
+
+		// A browser that exposes VideoFrame.rotation describes the frame fully, even when it says 0.
+		const native = effect.get(this.#native);
+		const landscape = display.width > display.height;
+		const rotation = native ?? (landscape ? effect.get(this.in.orientation) : 0);
+		effect.set(this.#out.rotation, rotation, 0);
 	}
 
+	/** Stop and release everything this holds. */
 	close() {
 		this.#signals.close();
 	}
 }
+
+// The longest a still source goes without a frame. A player shows a stall after 500 ms without one,
+// and a viewer joining mid-stillness waits for the next frame to open its group. An unchanged
+// picture encodes as a skip frame of a few dozen bytes, so this costs next to nothing.
+const REPEAT = Duration.millis(250);
+
+// A fanout that holds the newest frame and opens every new reader with a copy of it. A still source
+// delivers a frame only when its picture changes, so without this a reader that attaches later (a
+// late viewer, an encoder resuming after a demand gap) waits for a change that may never come. For
+// the readers already attached, the held frame repeats once the source is quiet for REPEAT.
+// Video only: replaying audio would repeat sound.
+class Frames extends Fanout<VideoFrame> {
+	// The newest frame through, owned here and dropped once closed. Boxed because the source pull
+	// that fills it is built before super().
+	readonly #held: Held;
+
+	// Zero parks the source; -1 wakes a parked pull during cancellation.
+	readonly #active: Signal<number>;
+
+	// Copies handed to new readers and not yet read, released on close like the fanout's own queues.
+	readonly #unread = new Set<VideoFrame>();
+
+	constructor(
+		source: Source,
+		state: { display: Signal<CaptureDisplay | undefined>; native: Signal<number | undefined> },
+	) {
+		// Track capture rewrites timestamps onto our epoch; FrameSource already uses that clock.
+		const stream = "frames" in source ? source.frames : TrackProcessor(normalizeSource(source).track);
+		// Metadata is sampled only for a frame we pull, before it is held or distributed.
+		const measure = (input: VideoFrame): VideoFrame => {
+			let frame = input;
+			try {
+				const scale = "frames" in source ? undefined : normalizeSource(source).scale;
+				state.display.set({ width: frame.codedWidth, height: frame.codedHeight, scale });
+
+				// Readers would otherwise turn a tagged frame twice: once natively when drawing, again
+				// for `out.rotation`. The encoder would also copy it into its decoder config. A
+				// constructor rotation adds to the frame's own, so cancel it here.
+				const tagged = frame as VideoFrame & { rotation?: number; flip?: boolean };
+				let native = tagged.rotation;
+				if (native) {
+					// A mirrored frame subtracts a constructor rotation, and its mirror, drawn natively first,
+					// makes the picture need the opposite turn.
+					frame = new VideoFrame(input, {
+						rotation: tagged.flip ? native : 360 - native,
+					} as VideoFrameInit);
+					input.close();
+					if (tagged.flip) native = 360 - native;
+				}
+				state.native.set(native);
+
+				return frame;
+			} catch (error) {
+				frame.close();
+				throw error;
+			}
+		};
+		const held: Held = { at: Instant.ZERO, media: 0, replayed: 0 };
+		// A stopped track is no longer live, so its last picture stops repeating. Stopping fires no
+		// event, and the <video> fallback never ends the read it has pending, so check before each repeat.
+		const ended = () => !("frames" in source) && normalizeSource(source).track.readyState === "ended";
+		const active = new Signal(0);
+		const reader = stream.getReader();
+		// The first picture supplies dimensions for encoder setup and a replay for still sources.
+		let initial = true;
+		// A read that lost to a repeat, kept for the next pull so its frame is not lost.
+		let pending: ReturnType<typeof reader.read> | undefined;
+		// Hold `frame` as the newest and pass it on.
+		const deliver = (controller: ReadableStreamDefaultController<VideoFrame>, frame: VideoFrame) => {
+			held.frame?.close();
+			held.frame = frame.clone();
+			held.at = now();
+			held.media = MediaClock.capture(held.at).asMicros();
+			controller.enqueue(frame);
+		};
+		const demand = new ReadableStream<VideoFrame>(
+			{
+				async pull(controller) {
+					for (;;) {
+						while (!initial && active.peek() === 0) await active.changed();
+						if (active.peek() < 0) return;
+						initial = false;
+						pending ??= reader.read();
+						const read = pending;
+
+						const last = held.frame;
+						if (last && !ended()) {
+							const stop = new AbortController();
+							const due = sleepUntil(held.at.saturatingAdd(REPEAT), { signal: stop.signal }).then(
+								() => undefined,
+								() => undefined,
+							);
+							const result = await race([read, due]);
+							stop.abort();
+							if (!result) {
+								// Every reader left while this waited; park instead of repeating to nobody.
+								if (active.peek() <= 0 || held.frame !== last || ended()) continue;
+								// Stamped on the source's own timeline, which can run ahead of the clock, but never
+								// below the clock or a replay: a frame that resolved while capture was parked is held
+								// with its old stamp, and a reader that attached since drops anything not past its own.
+								// Held time is measured on the media clock, so repeats follow its slew.
+								const clock = MediaClock.capture(now()).asMicros();
+								const elapsed = Math.max(clock - held.media, 0);
+								const timestamp = Math.max(
+									Math.round(Math.max(last.timestamp + elapsed, clock)),
+									last.timestamp + 1,
+									held.replayed + 1,
+								);
+								deliver(controller, new VideoFrame(last, { timestamp }));
+								return;
+							}
+						}
+
+						const { value } = await read;
+						pending = undefined;
+						if (active.peek() < 0) value?.close();
+						else if (value) {
+							let frame = measure(value);
+							// A frame captured before a repeat was stamped would run time backwards, so it goes
+							// just past the repeat instead.
+							if (held.frame && frame.timestamp <= held.frame.timestamp) {
+								const after = new VideoFrame(frame, { timestamp: held.frame.timestamp + 1 });
+								frame.close();
+								frame = after;
+							}
+							deliver(controller, frame);
+						} else {
+							// A finished source has no current picture to replay, so a reader attaching
+							// now gets a clean end. Frames already queued or replayed still drain.
+							held.frame?.close();
+							held.frame = undefined;
+							controller.close();
+						}
+						return;
+					}
+				},
+				async cancel(reason) {
+					active.set(-1);
+					// A read left open by a repeat or a park may resolve to a frame nobody will pull. Closing
+					// twice is harmless, so this also covers a pull already awaiting it.
+					pending?.then(
+						({ value }) => value?.close(),
+						() => {},
+					);
+					await reader.cancel(reason);
+				},
+			},
+			{ highWaterMark: 0 },
+		);
+
+		super(demand, {
+			// A frame is a resource with an explicit lifetime, so every reader needs its own handle
+			// and closes it. Sharing one would let the first reader close it under the others.
+			clone: (frame) => frame.clone(),
+			release: (frame) => frame.close(),
+		});
+
+		this.#held = held;
+		this.#active = active;
+	}
+
+	override subscribe(effect: Effect, queue?: number): ReadableStream<VideoFrame> {
+		const live = super.subscribe(effect, queue);
+		const held = this.#held.frame;
+
+		// Re-stamped to now. The held frame may be minutes old, and publishing it at its capture time
+		// would deliver it that late, a delay the jitter estimate keeps for the life of the stream.
+		// Capture stamps can run ahead of the clock (the first frame's arrival anchors them), so now
+		// alone could fall below frames an earlier reader published, rewinding a track resumed after a
+		// gap. Never stamp below the held stamp plus how long it was held, nor below an earlier replay.
+		const clock = MediaClock.now().asMicros();
+		const elapsed = Math.max(clock - this.#held.media, 0);
+		const at = Math.round(Math.max(held ? held.timestamp + elapsed : 0, clock, this.#held.replayed));
+		this.#held.replayed = at;
+		let first = held ? new VideoFrame(held, { timestamp: at }) : undefined;
+		if (first) this.#unread.add(first);
+		let attached = this.#active.peek() >= 0;
+		if (attached) this.#active.set(this.#active.peek() + 1);
+		const release = () => {
+			if (attached) {
+				attached = false;
+				if (this.#active.peek() >= 0) this.#active.set(this.#active.peek() - 1);
+			}
+			if (first && this.#unread.delete(first)) first.close();
+			first = undefined;
+		};
+		effect.cleanup(release);
+
+		const reader = live.getReader();
+		let cancelled = false;
+		return new ReadableStream<VideoFrame>(
+			{
+				pull: async (controller) => {
+					const copy = first;
+					first = undefined;
+					// Already released if the capture closed first.
+					if (copy && this.#unread.delete(copy)) {
+						controller.enqueue(copy);
+						return;
+					}
+
+					for (;;) {
+						const { value } = await reader.read();
+						if (!value) {
+							if (!cancelled) controller.close();
+							return;
+						}
+
+						// Cancelled while this read was resolving, so the stream can no longer take it.
+						if (cancelled) {
+							value.close();
+							return;
+						}
+
+						// A frame captured just before the copy's stamp would run time backwards.
+						if (!held || value.timestamp > at) {
+							controller.enqueue(value);
+							return;
+						}
+
+						value.close();
+					}
+				},
+				cancel: async (reason) => {
+					cancelled = true;
+					release();
+					await reader.cancel(reason);
+				},
+			},
+			// Pull on demand, so the fanout's queue stays the only buffer and its drop policy holds.
+			{ highWaterMark: 0 },
+		);
+	}
+
+	override close(): void {
+		super.close();
+		this.#held.frame?.close();
+		this.#held.frame = undefined;
+
+		for (const frame of this.#unread) frame.close();
+		this.#unread.clear();
+	}
+}
+
+// The newest frame and when it came through, and the latest stamp handed to a new reader. Live frames
+// follow the source's order, but a replay is stamped at the clock, and a later frame can be held below it.
+// `at` is when the frame was held, and `media` the media clock then, in microseconds.
+type Held = { frame?: VideoFrame; at: Instant; media: number; replayed: number };

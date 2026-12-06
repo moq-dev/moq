@@ -1,98 +1,69 @@
 [workspace]
+# TODO(delete after the 0.22.0 cut): a checkout from before the kuic-sock rename or the moq-loc
+# fold into moq-mux keeps its gitignored fuzz corpus in rs/moq-sock or rs/moq-loc, which the
+# rs/* glob would load as a member with no manifest.
+exclude = ["rs/moq-loc", "rs/moq-sock"]
+# Keep source-only members discoverable in Maturin's dependency-pruned archive,
+# including the separately packaged UniFFI generator.
 members = [
-    "rs/bench-harness",
-    "rs/hang",
-    "rs/kio",
-    "rs/libmoq",
-    "rs/moq-archive",
-    "rs/moq-audio",
-    "rs/moq-auth",
-    "rs/moq-bench",
-    "rs/moq-binary",
-    "rs/moq-boy",
-    "rs/moq-cli",
-    "rs/moq-e2ee",
-    "rs/moq-ffi",
-    "rs/moq-flate",
-    "rs/moq-gst",
-    "rs/moq-hls",
-    "rs/moq-json",
-    "rs/moq-loc",
-    "rs/moq-msf",
-    "rs/moq-mux",
-    "rs/moq-native",
-    "rs/moq-net",
+    "rs/*",
+    "rs/kio/macros",
+    "rs/kuic-sock/fuzz",
+    "rs/kuic/fuzz",
+    "rs/moq-archive/fuzz",
+    "rs/moq-auth/fuzz",
+    "rs/moq-mux/fuzz",
     "rs/moq-net/fuzz",
-    "rs/moq-nvenc",
-    "rs/moq-pattern",
-    "rs/moq-relay",
-    "rs/moq-room",
-    "rs/moq-rtc",
-    "rs/moq-rtmp",
-    "rs/moq-shaper",
-    "rs/moq-sock",
-    "rs/moq-srt",
-    "rs/moq-stats",
-    "rs/moq-tokio",
-    "rs/moq-transcode",
-    "rs/moq-uring",
-    "rs/moq-v4l",
-    "rs/moq-video",
-    "rs/moq-wasm",
-    "rs/test-env",
-    "rs/uniffi-bindgen",
+    "rs/moq-uring/fuzz",
+    "rs/qmux/fuzz",
 ]
 default-members = [
+    "rs/bench-harness",
     "rs/kio",
+    "rs/kio/macros",
+    "rs/kongest",
+    "rs/kuic",
+    "rs/kuic-sock",
     "rs/hang",
-    # "rs/libmoq",    # requires C toolchain
+    # "rs/libmoq",     # requires C toolchain
     "rs/moq-archive",
     "rs/moq-auth",
     "rs/moq-boy",
     "rs/moq-audio",
     "rs/moq-bench",
-    "rs/moq-binary",
     "rs/moq-cli",
+    "rs/moq-crypto",
     "rs/moq-e2ee",
     # "rs/moq-ffi",   # requires Python/maturin
     # "rs/moq-gst",   # requires GStreamer
-    "rs/moq-flate",
     "rs/moq-hls",
     "rs/moq-json",
-    "rs/moq-loc",
     "rs/moq-msf",
     "rs/moq-net",
+    "rs/moq-net-tests",
     "rs/moq-mux",
-    "rs/moq-native",
-    "rs/moq-nvenc",
-    "rs/moq-pattern",
     "rs/moq-relay",
-    "rs/moq-room",
-    "rs/moq-rtc",
     "rs/moq-rtmp",
+    "rs/moq-rtsp",
     "rs/moq-shaper",
-    "rs/moq-sock",
     "rs/moq-srt",
     "rs/moq-stats",
     "rs/moq-tokio",
     "rs/moq-transcode",
     "rs/moq-uring",
-    "rs/moq-v4l",
     "rs/moq-video",
-    # "rs/moq-wasm",  # wasm32-unknown-unknown target only
+    "rs/moq-webrtc",
+    "rs/qmux",
+    "rs/test-env",
     # Maturin runs the workspace's `uniffi-bindgen` binary from the root to
-    # generate the Python wheel, and that only searches default members. A
-    # `cargo build -p moq-ffi` still never compiles it.
+    # generate the Python wheel, and that only searches default members. Its
+    # `cli` feature keeps a plain check from compiling the generator.
     "rs/uniffi-bindgen",
 ]
 resolver = "2"
 
-[workspace.metadata.cargo-shear]
-# Feature-only dependency selecting the wasm_js backend for browser consumers.
-ignored = ["getrandom"]
-
 [workspace.package]
-# Floor for the library surface: iroh 1.0 (via moq-tokio) needs 1.91. This is
+# Floor for the library surface: usage-rs 7.1 (via moq-tokio) needs 1.91. This is
 # what consumers of moq-net / hang / moq-tokio / etc. see. moq-relay overrides
 # it to 1.95 (sysinfo 0.39), and moq-cli does too because it depends on that
 # library. Those crates are applications; the point of the per-crate override
@@ -102,18 +73,33 @@ ignored = ["getrandom"]
 # That pin sits above every MSRV here; rust-toolchain.toml says why.
 rust-version = "1.91"
 
+[workspace.lints.clippy]
+# Every suppression says why, so the next lint audit can judge it.
+allow_attributes_without_reason = "warn"
+
 [workspace.dependencies]
 anyhow = "1"
 ash = "0.38"
-aws-lc-rs = "1"
-axum = { version = "0.8", features = ["tokio"] }
-axum-server = { version = "0.8", features = ["tls-rustls"] }
+async-trait = "0.1"
+# Keep axum's defaults except tower-log, which enables tracing-to-log macros workspace-wide.
+axum = { version = "0.8", default-features = false, features = [
+    "form",
+    "http1",
+    "json",
+    "matched-path",
+    "original-uri",
+    "query",
+    "tokio",
+    "tracing",
+] }
+# Features off so each consumer picks its rustls provider.
+axum-server = "0.9"
 base64 = "0.23"
-bitflags = "2"
+# MSB-first bit reading for codec configs.
+bitstream-io = "4.10"
 block2 = "0.6.2"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
-criterion = "0.8"
 # CUDA driver bindings for the NVENC/NVDEC path. dlopen'd at runtime
 # (`fallback-dynamic-loading`), so nothing links against libcuda at build time.
 cudarc = { version = "0.19", default-features = false, features = ["driver", "fallback-dynamic-loading", "cuda-12020"] }
@@ -121,83 +107,88 @@ dispatch2 = "0.3.1"
 ebml-iterable = "0.7.1"
 flate2 = { version = "1.1", default-features = false }
 futures = "0.3"
-getrandom = { version = "0.4", features = ["wasm_js"] }
-hang = { version = "0.21.25", path = "rs/hang" }
+h2 = "0.4"
+hang = { version = "0.22.0", path = "rs/hang" }
+hashbrown = { version = "0.17.1", default-features = false }
+hashlink = "0.12.2"
 hex = "0.4"
-# HMAC-SHA256 for the mDNS membership proofs (moq-tokio's `mdns` feature).
-hmac = "0.13"
+http-body = "1.0.1"
+httparse = "1.10"
 humantime = "2.3"
 humantime-serde = "1.1.1"
+hyper = "1.11"
 hyper-util = { version = "0.1.21", features = ["tokio"] }
-io-uring = "0.7.14"
-jsonwebtoken = "11"
-# The release line's crates stay on the published kio 0.6, while `rs/kio` is main's kio,
-# published here as 0.7.0 ahead of the 0.22.0 cut. The cut's merge of main moves them all to 0.7.
-kio = "0.6.4"
-# kio 0.7's macros, unchanged since kio-macros 0.1.0 published.
-kio-macros = "0.1.0"
-lazy_static = "1.5"
+indexmap = "2.14.2"
+io-uring = "0.7.15"
+jni = "0.22"
+jsonwebtoken = "12"
+kio = { version = "0.7.0", path = "rs/kio" }
+kio-macros = { version = "0.1.0", path = "rs/kio/macros" }
+# H.264 bitstream syntax, published from moq-dev/kodecs.
+kodecs-h264 = "0.3.0"
+# H.265 bitstream syntax, published from moq-dev/kodecs.
+kodecs-h265 = "0.2.2"
+# NVENC and NVDEC bindings from moq-dev/kodecs (formerly moq-nvenc), dlopening
+# the driver at runtime. Compiles on any platform but only used by moq-video on Linux.
+kodecs-nvenc = "0.1.0"
+# Opus, published from moq-dev/kodecs; its notice ships as LICENSE-OPUS.
+kodecs-opus = "0.1.0"
+# RTMP chunk, message, and session protocol (fork of rml_rtmp), published from moq-dev/kodecs.
+kodecs-rtmp = "0.2.2"
+# Fork of `v4l` (moq-dev/kodecs) with the videodev2.h bindings checked in, so
+# moq-video's `capture` and `v4l2` need no libclang or kernel headers. Linux
+# only; an empty stub elsewhere.
+kodecs-v4l = "0.1.0"
+# Fork of cros-libva + cros-codecs (moq-dev/kodecs) with the libva bindings
+# checked in. dlopen's libva at runtime (no libva-dev at build, no NEEDED libva
+# in the binary).
+kodecs-vaapi = "0.3.0"
+kongest = { version = "0.1.0", path = "rs/kongest" }
+# default-features off so each consumer picks its crypto provider.
+kuic = { version = "0.1.0", path = "rs/kuic", default-features = false }
+kuic-sock = { version = "0.1.0", path = "rs/kuic-sock" }
 libc = "0.2"
 libloading = "0.9"
 linux-raw-sys = { version = "0.12.1", features = ["ioctl"] }
-# Permutation testing for the kio primitives (and everything built on them).
-# Only compiled under `--cfg loom`; see `just rs loom`.
-loom = { version = "0.7.2", features = ["futures"] }
-# DNS-SD advertisement and browsing for LAN peer discovery (moq-tokio's `mdns` feature).
+# DNS-SD advertisement and browsing for LAN peer discovery, in moq-tokio's `mdns` module.
 # `async` awaits the event channel instead of blocking a thread on it.
-mdns-sd = { version = "0.21", features = ["async"] }
-moq-audio = { version = "0.1.24", path = "rs/moq-audio", default-features = false }
-moq-auth = { version = "0.2.4", path = "rs/moq-auth" }
-moq-binary = { version = "0.1.24", path = "rs/moq-binary" }
-moq-flate = { version = "0.2.0", path = "rs/moq-flate" }
-moq-hls = { version = "0.5.25", path = "rs/moq-hls", default-features = false }
-moq-json = { version = "0.5.22", path = "rs/moq-json" }
-moq-loc = { version = "0.2.33", path = "rs/moq-loc" }
-moq-msf = { version = "0.5.2", path = "rs/moq-msf" }
-moq-mux = { version = "0.10.25", path = "rs/moq-mux" }
-moq-net = { version = "0.3.24", path = "rs/moq-net" }
-# The MoQ fork of noq (moq-dev/noq). iroh keeps upstream noq, so a build with the
-# iroh feature carries both stacks.
-moq-noq-proto = { version = "1.3.5", default-features = false }
-moq-noq-udp = "1.3.5"
-# NVENC bindings, forked from ViliamVadocz/nvidia-video-codec-sdk to dlopen the
-# driver at runtime. Compiles on any platform (macOS included) but only actually
-# used by moq-video on Linux.
-moq-nvenc = { version = "0.1.3", path = "rs/moq-nvenc" }
-moq-pattern = { version = "0.1.4", path = "rs/moq-pattern" }
-moq-relay = { version = "0.17.19", path = "rs/moq-relay", default-features = false }
-moq-rtc = { version = "0.3.28", path = "rs/moq-rtc" }
-moq-rtmp = { version = "0.3.25", path = "rs/moq-rtmp" }
-moq-sock = { version = "0.2.0", path = "rs/moq-sock" }
-moq-srt = { version = "0.3.25", path = "rs/moq-srt" }
-moq-stats = { version = "0.2.26", path = "rs/moq-stats" }
-moq-tokio = { version = "0.19.38", path = "rs/moq-tokio", default-features = false }
+mdns-sd = { version = "0.22", features = ["async"] }
+moq-archive = { version = "0.0.26", path = "rs/moq-archive" }
+moq-audio = { version = "0.22.0", path = "rs/moq-audio", default-features = false }
+moq-auth = { version = "0.22.0", path = "rs/moq-auth" }
+# default-features off: dependents opt into only the pieces they use, such as `cpu`.
+moq-crypto = { version = "0.22.0", path = "rs/moq-crypto", default-features = false }
+moq-hls = { version = "0.22.0", path = "rs/moq-hls", default-features = false }
+moq-json = { version = "0.22.0", path = "rs/moq-json" }
+moq-msf = { version = "0.22.0", path = "rs/moq-msf" }
+moq-mux = { version = "0.22.0", path = "rs/moq-mux" }
+moq-net = { version = "0.22.0", path = "rs/moq-net" }
+moq-relay = { version = "0.22.0", path = "rs/moq-relay", default-features = false }
+moq-rtmp = { version = "0.22.0", path = "rs/moq-rtmp" }
+moq-rtsp = { version = "0.0.1", path = "rs/moq-rtsp" }
+moq-srt = { version = "0.22.0", path = "rs/moq-srt" }
+moq-stats = { version = "0.22.0", path = "rs/moq-stats" }
+moq-tokio = { version = "0.22.0", path = "rs/moq-tokio", default-features = false }
 # Default features off on moq-transcode and moq-video so each workspace consumer
-# chooses native codecs, OpenH264, and rendering explicitly. Both crates still
-# provide working native plus software defaults when depended on directly.
-# VAAPI is opt-in everywhere; its decoder is hardware-validated, while its
-# encoder is not yet.
-moq-transcode = { version = "0.1.25", path = "rs/moq-transcode", default-features = false }
-# default-features off (the noq backend) so the consumer picks which QUIC
+# chooses native codecs and rendering explicitly. OpenH264 is opt-in everywhere:
+# each consumer forwards an `openh264` feature that release builds turn on.
+# NVIDIA and VAAPI dlopen their drivers and need nothing on the build host, so
+# the consumers that build video turn both on.
+moq-transcode = { version = "0.22.0", path = "rs/moq-transcode", default-features = false }
+# default-features off (the `quic` backend) so the consumer opts into the QUIC
 # stack the io_uring path compiles; cargo features are additive, so a default-on
 # backend could not be opted out of.
-moq-uring = { version = "0.0.26", path = "rs/moq-uring", default-features = false }
-# In-tree fork of `v4l` with the videodev2.h bindings checked in, so moq-video's
-# `capture` and `v4l2` need no libclang or kernel headers. Linux only; an empty
-# stub elsewhere.
-moq-v4l = { version = "0.1.1", path = "rs/moq-v4l" }
-# Standalone crate (moq-dev/vaapi); vendored from cros-libva + cros-codecs.
-# dlopen's libva at runtime (no libva-dev at build, no NEEDED libva in the binary).
-moq-vaapi = "0.1.0"
+moq-uring = { version = "0.22.0", path = "rs/moq-uring", default-features = false }
 # `default-features = false` is here for `capture` (V4L2, libclang), which the
 # cross-compiled Python, Swift, Kotlin, and Go builds have no use for: adding
 # `features = ["capture"]` to a consumer that ships in those bindings pulls the
 # whole device graph into every one of them. Codec features are independent of
-# that argument, so moq-ffi and libmoq opt NVIDIA, OpenH264, and VAAPI back in.
-moq-video = { version = "0.1.25", path = "rs/moq-video", default-features = false }
-nix = { version = "0.31.3", features = ["net", "socket", "uio"] }
-# Upstream noq-proto, only for iroh's controller factory types.
-noq-proto = { version = "1.2", default-features = false }
+# that argument, so moq-ffi and libmoq opt NVIDIA and VAAPI back in (OpenH264
+# through their own `openh264` feature, which release builds enable).
+moq-video = { version = "0.22.0", path = "rs/moq-video", default-features = false }
+moq-webrtc = { version = "0.22.0", path = "rs/moq-webrtc" }
+mp4-atom = "0.17.1"
+nix = { version = "0.32.0", features = ["net", "socket", "uio"] }
 num_enum = "0.7"
 objc2 = "0.6.4"
 objc2-av-foundation = "0.3.2"
@@ -207,51 +198,65 @@ objc2-screen-capture-kit = "0.3.2"
 # Default features off so a consumer that only needs InMemory does not pull the
 # local-filesystem stack; `fs` (and cloud backends) are opted in by the caller.
 object_store = { version = "0.14", default-features = false }
+pem = "4.0.0"
 percent-encoding = "2"
+pkcs1 = { version = "0.8.0", features = ["alloc"] }
+pkcs8 = "0.11.0"
 pollster = "1.0"
-qmux = { version = "0.5.4", default-features = false }
+# default-features off to skip the fork and timeout machinery; crates opt into what they use.
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+qlog = "0.18"
+qmux = { version = "0.8.0", path = "rs/qmux", default-features = false }
 rand = "0.10.1"
+rand_pcg = "0.10"
+rangemap = "1.8"
+# default-features off so each consumer picks its crypto provider.
+rcgen = { version = "0.14", default-features = false }
 # default-features off so each consumer picks its own TLS backend and body
 # features; nothing here wants the default native-tls stack.
 reqwest = { version = "0.13", default-features = false }
+rind = { version = "0.5.0", default-features = false }
+rind-jsonwebtoken = "12.0.1"
+rind-object-store = "0.14.5"
+rind-rcgen = "0.14.5"
+rind-rustls = "0.23.5"
+rind-str0m = "0.26.0"
 rustc-hash = "2.1.3"
 sd-notify = "0.5"
+send_wrapper = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_with = "3"
-sha2 = "0.11"
 slab = "0.4.12"
 socket2 = "0.6"
-subtle = "2.6"
+# default-features off drops str0m's aws-lc-rs crypto provider; rind-str0m supplies rind's.
+str0m = { version = "0.26", default-features = false }
 tempfile = "3"
 thiserror = "2"
+time = "0.3"
 tokio = "1.48"
 tokio-rustls = { version = "0.26", default-features = false }
+tokio-tungstenite = { version = "0.30", default-features = false }
+tokio-util = "0.7"
 toml = "1.1"
 tower-http = { version = "0.7", features = ["cors"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"
 tracing-test = "0.2"
-# The runtime pin and the bindgen CLI pin must not drift; the `uniffi-bindgen`
-# package owns the `cli` feature, moq-ffi the rest.
+# Runtime used by the published moq-ffi crate. The unpublished bindgen CLI
+# carries generator-only patches against this release in its own manifest.
 uniffi = "0.32"
 url = "2"
-usage = { package = "usage-rs", version = "6.11.1" }
+usage-rs = "7.3.0"
 uuid = { version = "1.26", features = ["v7"] }
-web-async = { version = "0.1.5", features = ["tracing"] }
-web-transport-iroh = "0.7"
-# default-features off so the QUIC crypto provider is chosen by moq-tokio's
-# aws-lc-rs / ring features.
-# The WebTransport adapter released with moq-noq, from the same repository.
-web-transport-moq = { version = "1.3.5", default-features = false }
-web-transport-proto = "0.6.4"
-web-transport-trait = "0.4"
-web-transport-wasm = "0.6"
+web-transport-proto = "0.7.0"
+web-transport-trait = "0.5"
+wgpu = "30"
 x11rb = { version = "0.14.0", features = ["randr", "xfixes"] }
+x509-parser = "0.18"
 zeroize = { version = "1", features = ["derive"] }
 
 [profile.dev]
-panic = "abort"
 # Full DWARF is what makes a debug build enormous: the debug `libmoq_ffi.a`
 # measured 619 MiB against a 100 MiB ceiling for the published one, and a
 # workspace of those fills a laptop (and a CI runner) fast. Line tables keep
@@ -261,24 +266,8 @@ panic = "abort"
 # in lldb. `profile.test` inherits this.
 debug = "line-tables-only"
 
-# Optimize the bignum crates even in dev/test builds. RSA keygen is bignum
-# arithmetic in a loop, and unoptimized it is orders of magnitude slower: the
-# moq-auth key tests spend ~16s generating 2048-bit keys, versus well under a
-# second here. These are dependencies we never step through in a debugger, so
-# optimizing them costs nothing an unoptimized build was buying us, and the
-# tests keep exercising production key sizes rather than being weakened to
-# stay fast. `profile.test` inherits these overrides.
-[profile.dev.package.num-bigint-dig]
-opt-level = 3
-
-[profile.dev.package.crypto-bigint]
-opt-level = 3
-
-[profile.dev.package.rsa]
-opt-level = 3
-
-# Same for the sonora echo canceller. Its hot loops are `core::arch` NEON/SSE
-# intrinsics, which at opt-level 0 compile to out-of-line calls carrying the
+# Optimize the sonora echo canceller even in dev/test builds. Its hot loops
+# are `core::arch` NEON/SSE intrinsics, which at opt-level 0 compile to out-of-line calls carrying the
 # debug UB preconditions of `read_unaligned` and `copy_nonoverlapping`: a
 # profile of `aec::tests::survives_a_moving_echo_delay` spends 65% of its
 # samples in those checks and intrinsic shims and only 20% in sonora's own
@@ -306,24 +295,45 @@ opt-level = 3
 [profile.dev.package.sonora-simd]
 opt-level = 3
 
+# Same for the rubato resampler, whose SIMD intrinsics are all of
+# `resample::tests::duration_and_samples_are_invariant_across_partitions_and_epochs`:
+# 0.9 CPU-seconds unoptimized, 0.14 optimized.
+[profile.dev.package.rubato]
+opt-level = 3
+
+# Same for zlib-rs, whose deflate/inflate hot loops use SIMD intrinsics: unoptimized,
+# the 32 MiB compressed-group shedding tests spend 15+ s inside deflate/inflate.
+[profile.dev.package.zlib-rs]
+opt-level = 3
+
+# The Go mirror stores native staticlibs in Git, whose per-file limit is 100 MB.
+# Keep all release entry points on the same compact native profile.
+# nix/crates.nix restates this profile for the Nix packages; change both.
 [profile.release]
-panic = "abort"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+
+# UniFFI reads ELF's regular symbol table to generate bindings, including in
+# maturin and downstream generators. Remove debug data but retain that metadata;
+# rs/moq-ffi/build.rs drops the local symbols at link time.
+[profile.release.package.moq-ffi]
+strip = "debuginfo"
 
 [profile.profiling]
 inherits = "release"
 debug = "line-tables-only"
+strip = "none"
 # frame pointers: pass RUSTFLAGS="-C force-frame-pointers=yes" when building
+
+# Package overrides are inherited too and take precedence over the profile.
+[profile.profiling.package.moq-ffi]
+strip = "none"
 
 [profile.release-with-debug]
 inherits = "release"
 debug = true
+strip = "none"
 
-# Size-optimized build for the browser/WASM bindings (rs/moq-wasm). Shipping over
-# the wire, so optimize for size, not speed (~579KB -> ~471KB gzipped vs the
-# default release profile). `just js wasm` builds with `--profile wasm-release`.
-[profile.wasm-release]
-inherits = "release"
-opt-level = "z"
-lto = "fat"
-codegen-units = 1
-strip = true
+[profile.release-with-debug.package.moq-ffi]
+strip = "none"

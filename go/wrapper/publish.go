@@ -2,83 +2,23 @@ package moq
 
 import (
 	"context"
-	"errors"
 	"iter"
 
 	ffi "moq.dev/moq-ffi/moq"
+	"moq.dev/moq/internal/bridge"
 )
 
-// AudioOption configures an audio publish.
-type AudioOption func(*ffi.MoqAudioInit)
-
-// VideoOption configures a video publish.
-type VideoOption func(*ffi.MoqVideoInit)
-
-var errNilTrackRequest = errors.New("moq: nil track request")
-
-// WithAudioLabel sets the human-readable rendition name stored in the catalog.
-func WithAudioLabel(label string) AudioOption {
-	return func(init *ffi.MoqAudioInit) {
-		init.Label = &label
-	}
-}
-
-// WithVideoLabel sets the human-readable rendition name stored in the catalog.
-func WithVideoLabel(label string) VideoOption {
-	return func(init *ffi.MoqVideoInit) {
-		init.Label = &label
-	}
-}
-
-// WithAudioTrack names the track instead of deriving a unique name from the
-// format. A requested track already has a name, so the OnTrack variant refuses it.
-func WithAudioTrack(track string) AudioOption {
-	return func(init *ffi.MoqAudioInit) {
-		init.Track = &track
-	}
-}
-
-// WithVideoTrack names the track instead of deriving a unique name from the
-// format. A requested track already has a name, so the OnTrack variant refuses it.
-func WithVideoTrack(track string) VideoOption {
-	return func(init *ffi.MoqVideoInit) {
-		init.Track = &track
-	}
-}
-
-// WithVideoHint seeds catalog fields that a video stream cannot reveal itself.
-func WithVideoHint(hint VideoHint) VideoOption {
-	return func(init *ffi.MoqVideoInit) {
-		init.Hint = &hint
-	}
-}
-
-func audioInit(format AudioFormat, init []byte, opts []AudioOption) ffi.MoqAudioInit {
-	cfg := ffi.MoqAudioInit{Format: format, Data: init}
-	for _, opt := range opts {
-		opt(&cfg)
-	}
-	return cfg
-}
-
-func videoInit(format VideoFormat, init []byte, opts []VideoOption) ffi.MoqVideoInit {
-	cfg := ffi.MoqVideoInit{Format: format, Data: init}
-	for _, opt := range opts {
-		opt(&cfg)
-	}
-	return cfg
-}
-
 // BroadcastProducer publishes a collection of tracks. Create one at a path with
-// [OriginProducer.CreateBroadcast] (or [Client.CreateBroadcast]), then publish
-// tracks onto it.
+// [OriginProducer.Route] (or [Client.Route]) and take it from the [Route], then
+// publish tracks onto it.
 type BroadcastProducer struct {
 	inner *ffi.MoqBroadcastProducer
 }
 
 // NewBroadcastProducer creates a standalone broadcast, not attached to any
-// origin: use it to serve a dynamic request ([BroadcastRequest.Accept]) or for
-// local pub/sub. To publish at a path, use [OriginProducer.CreateBroadcast].
+// origin: pass its [BroadcastProducer.Consume] result to [BroadcastRequest.Serve]
+// for a dynamic request, or use it for local pub/sub. To publish at a path, use
+// [OriginProducer.Route].
 func NewBroadcastProducer() (*BroadcastProducer, error) {
 	inner, err := ffi.NewMoqBroadcastProducer()
 	if err != nil {
@@ -87,152 +27,24 @@ func NewBroadcastProducer() (*BroadcastProducer, error) {
 	return &BroadcastProducer{inner: inner}, nil
 }
 
-// Dynamic accepts requests for tracks that are not published yet.
-func (b *BroadcastProducer) Dynamic() (*BroadcastDynamic, error) {
-	inner, err := b.inner.Dynamic()
+// Requests accepts requests for tracks that are not published yet.
+func (b *BroadcastProducer) Requests() (*BroadcastRequests, error) {
+	inner, err := b.inner.Requests()
 	if err != nil {
 		return nil, err
 	}
-	return &BroadcastDynamic{inner: inner}, nil
-}
-
-// Announce advertises this broadcast's exact path as a route.
-//
-// Announcing again re-prices the route in place. Until announced, the
-// broadcast is invisible and unroutable for local consumers and peers alike.
-func (b *BroadcastProducer) Announce(route Route) error {
-	return b.inner.Announce(route)
-}
-
-// Unannounce retracts this broadcast's exact-path advertisement, if any, from
-// local consumers and peers alike. Tracks already in flight carry on.
-func (b *BroadcastProducer) Unannounce() error {
-	return b.inner.Unannounce()
-}
-
-// SetVideoProperties replaces the catalog properties shared by every video rendition.
-func (b *BroadcastProducer) SetVideoProperties(properties VideoProperties) error {
-	return b.inner.SetVideoProperties(properties)
-}
-
-// PublishAudio publishes one audio codec as a new track, fed frame by frame with
-// explicit timestamps. init carries the codec init bytes, which audio requires.
-func (b *BroadcastProducer) PublishAudio(format AudioFormat, init []byte, opts ...AudioOption) (*MediaProducer, error) {
-	inner, err := b.inner.PublishAudio(audioInit(format, init, opts))
-	if err != nil {
-		return nil, err
-	}
-	return &MediaProducer{inner: inner}, nil
-}
-
-// PublishVideo publishes one video codec as a new track. init may be nil for a
-// format that resolves in band.
-func (b *BroadcastProducer) PublishVideo(format VideoFormat, init []byte, opts ...VideoOption) (*MediaProducer, error) {
-	inner, err := b.inner.PublishVideo(videoInit(format, init, opts))
-	if err != nil {
-		return nil, err
-	}
-	return &MediaProducer{inner: inner}, nil
-}
-
-// PublishContainer publishes a container, which demuxes and publishes its own
-// tracks. There is no label or hint: a container describes each track itself.
-func (b *BroadcastProducer) PublishContainer(format ContainerFormat, init []byte) (*ContainerProducer, error) {
-	inner, err := b.inner.PublishContainer(ffi.MoqContainerInit{Format: format, Data: init})
-	if err != nil {
-		return nil, err
-	}
-	return &ContainerProducer{inner: inner}, nil
-}
-
-// PublishAudioOnTrack publishes one audio codec onto a subscriber-requested track.
-func (b *BroadcastProducer) PublishAudioOnTrack(request *TrackRequest, format AudioFormat, init []byte, opts ...AudioOption) (*MediaProducer, error) {
-	if request == nil {
-		return nil, errNilTrackRequest
-	}
-	inner, err := b.inner.PublishAudioOnTrack(request.inner, audioInit(format, init, opts))
-	if err != nil {
-		return nil, err
-	}
-	return &MediaProducer{inner: inner}, nil
-}
-
-// PublishVideoOnTrack publishes one video codec onto a subscriber-requested track.
-func (b *BroadcastProducer) PublishVideoOnTrack(request *TrackRequest, format VideoFormat, init []byte, opts ...VideoOption) (*MediaProducer, error) {
-	if request == nil {
-		return nil, errNilTrackRequest
-	}
-	inner, err := b.inner.PublishVideoOnTrack(request.inner, videoInit(format, init, opts))
-	if err != nil {
-		return nil, err
-	}
-	return &MediaProducer{inner: inner}, nil
-}
-
-// PublishVideoStream publishes a video track fed by a raw byte stream with
-// unknown frame boundaries (e.g. Annex-B H.264). Only the self-delimiting
-// formats work: Avc3, Hev1, Av01. Audio has no counterpart, having no frame
-// boundaries to infer.
-func (b *BroadcastProducer) PublishVideoStream(format VideoFormat, opts ...VideoOption) (*MediaStreamProducer, error) {
-	inner, err := b.inner.PublishVideoStream(videoInit(format, nil, opts))
-	if err != nil {
-		return nil, err
-	}
-	return &MediaStreamProducer{inner: inner}, nil
-}
-
-// PublishContainerStream publishes a container fed by a raw byte stream, which
-// recovers its own framing.
-func (b *BroadcastProducer) PublishContainerStream(format ContainerFormat) (*ContainerStreamProducer, error) {
-	inner, err := b.inner.PublishContainerStream(format)
-	if err != nil {
-		return nil, err
-	}
-	return &ContainerStreamProducer{inner: inner}, nil
-}
-
-// EncodeAudio publishes a raw-audio track with an in-process encoder.
-//
-// Select the codec with OpusAudioCodec or AacAudioCodec.
-// Pass bandwidth to reserve this track's bitrate against the session's
-// allocator so a co-resident video encoder sizes itself against what is left.
-func (b *BroadcastProducer) EncodeAudio(name string, input AudioEncoderInput, output AudioEncoderOutput, bandwidth *Bandwidth) (*AudioProducer, error) {
-	var innerBw **ffi.MoqBandwidth
-	if bandwidth != nil {
-		innerBw = &bandwidth.inner
-	}
-	inner, err := b.inner.EncodeAudio(name, input, output, innerBw)
-	if err != nil {
-		return nil, err
-	}
-	return &AudioProducer{inner: inner}, nil
-}
-
-// EncodeVideo publishes a raw-video track with an in-process H.264/H.265
-// encoder.
-//
-// Set output.Track to choose the track name; otherwise one is derived from the
-// codec (.avc3 / .hev1). The catalog rendition is published immediately so
-// subscribers can discover it before the first frame exists.
-//
-// Pass bandwidth to reserve this track's configured bitrate and follow the grant.
-func (b *BroadcastProducer) EncodeVideo(input VideoEncoderInput, output VideoEncoderOutput, bandwidth *Bandwidth) (*VideoProducer, error) {
-	var innerBw **ffi.MoqBandwidth
-	if bandwidth != nil {
-		innerBw = &bandwidth.inner
-	}
-	inner, err := b.inner.EncodeVideo(input, output, innerBw)
-	if err != nil {
-		return nil, err
-	}
-	return &VideoProducer{inner: inner}, nil
+	return &BroadcastRequests{inner: inner}, nil
 }
 
 // PublishTrack creates a track that carries arbitrary byte payloads with no
 // codec validation. info sets track properties (priority, cache, timescale);
 // pass nil for defaults.
 func (b *BroadcastProducer) PublishTrack(name string, info *TrackInfo) (*TrackProducer, error) {
-	inner, err := b.inner.PublishTrack(name, info)
+	ffiInfo, err := trackInfoFFI(info)
+	if err != nil {
+		return nil, err
+	}
+	inner, err := b.inner.PublishTrack(name, ffiInfo)
 	if err != nil {
 		return nil, err
 	}
@@ -248,54 +60,37 @@ func (b *BroadcastProducer) Consume() (*BroadcastConsumer, error) {
 	return &BroadcastConsumer{inner: inner}, nil
 }
 
-// SetCatalogSection sets (or replaces) an untyped application catalog section by
-// name. json is any JSON document as a string; it rides alongside video/audio and
-// reaches subscribers via Catalog.Sections. name must not be a reserved media
-// section ("video"/"audio"). The catalog is republished automatically.
-func (b *BroadcastProducer) SetCatalogSection(name string, json string) error {
-	return b.inner.SetCatalogSection(name, json)
-}
-
-// RemoveCatalogSection removes an untyped application catalog section by name. It
-// is a no-op if the section was absent.
-func (b *BroadcastProducer) RemoveCatalogSection(name string) error {
-	return b.inner.RemoveCatalogSection(name)
-}
-
 // Close ends the broadcast for good: it retracts and serves no new tracks.
-// Tracks already subscribed carry on to their own end. Closing again is a no-op.
+// Tracks still open on it end with Unroutable (Internal to a moq-transport
+// reader), and their later calls fail with ErrClosed; finish a track first to
+// end it cleanly. Closing again is a no-op.
 func (b *BroadcastProducer) Close() error {
 	return b.inner.Close()
 }
 
-// Finish ends the broadcast.
-//
-// Deprecated: use [BroadcastProducer.Close]; a broadcast end carries no cause.
-func (b *BroadcastProducer) Finish() error {
-	return b.inner.Close()
+// BroadcastRequests is a stream of subscriber-requested tracks.
+type BroadcastRequests struct {
+	inner *ffi.MoqBroadcastRequests
 }
 
-// BroadcastDynamic is a stream of subscriber-requested tracks.
-type BroadcastDynamic struct {
-	inner *ffi.MoqBroadcastDynamic
-}
-
-// RequestedTrack waits for the next subscriber-requested track.
-func (d *BroadcastDynamic) RequestedTrack(ctx context.Context) (*TrackRequest, error) {
-	inner, err := runHandle(ctx, d.inner.Cancel, d.inner.RequestedTrack)
-	if err != nil {
+// RequestedTrack waits for the next subscriber-requested track, returning (nil, nil) once
+// the broadcast closes.
+func (d *BroadcastRequests) RequestedTrack(ctx context.Context) (*TrackRequest, error) {
+	inner, err := bridge.Call(ctx, nil, d.inner.RequestedTrack)
+	if err != nil || inner == nil {
 		return nil, err
 	}
-	return &TrackRequest{inner: inner}, nil
+	return &TrackRequest{inner: *inner}, nil
 }
 
-// Requests ranges over subscriber-requested tracks until the dynamic source ends.
-func (d *BroadcastDynamic) Requests(ctx context.Context) iter.Seq2[*TrackRequest, error] {
-	return streamSeq(ctx, d.RequestedTrack)
+// All ranges over subscriber-requested tracks until the broadcast closes, a call errors, or
+// the loop breaks.
+func (d *BroadcastRequests) All(ctx context.Context) iter.Seq2[*TrackRequest, error] {
+	return bridge.Seq(ctx, d.inner.Cancel, d.RequestedTrack)
 }
 
 // Cancel stops the dynamic request stream.
-func (d *BroadcastDynamic) Cancel() {
+func (d *BroadcastRequests) Cancel() {
 	d.inner.Cancel()
 }
 
@@ -309,162 +104,46 @@ func (r *TrackRequest) Name() (string, error) {
 	return r.inner.Name()
 }
 
-// Dynamic creates a fetch handler before accepting this requested track.
-func (r *TrackRequest) Dynamic() (*TrackDynamic, error) {
-	inner, err := r.inner.Dynamic()
-	if err != nil {
-		return nil, err
-	}
-	return &TrackDynamic{inner: inner}, nil
-}
-
-// Accept accepts the request as a raw track. For media, use PublishAudioOnTrack or PublishVideoOnTrack.
-func (r *TrackRequest) Accept(info *TrackInfo) (*TrackProducer, error) {
-	inner, err := r.inner.Accept(info)
-	if err != nil {
-		return nil, err
-	}
-	return &TrackProducer{inner: inner}, nil
-}
-
-// Abort rejects the request with an application error code.
-func (r *TrackRequest) Abort(errorCode uint16) error {
-	return r.inner.Abort(errorCode)
-}
-
-// MediaProducer writes timestamped frames into a media track.
-type MediaProducer struct {
-	inner *ffi.MoqMediaProducer
-}
-
-// Name is the generated media track name.
-func (m *MediaProducer) Name() (string, error) {
-	return m.inner.Name()
-}
-
-// Demand returns a watch-only handle to whether the track has subscribers.
-func (m *MediaProducer) Demand() (*TrackDemand, error) {
-	inner, err := m.inner.Demand()
+// Demand watches this track's subscribers, including after accepting it.
+func (r *TrackRequest) Demand() (*TrackDemand, error) {
+	inner, err := r.inner.Demand()
 	if err != nil {
 		return nil, err
 	}
 	return &TrackDemand{inner: inner}, nil
 }
 
-// Used blocks until the track has at least one active subscriber. Prefer Demand.
-func (m *MediaProducer) Used(ctx context.Context) error {
-	return m.inner.Used(ctx)
+// Requests creates a fetch handler before accepting this requested track.
+func (r *TrackRequest) Requests() (*TrackRequests, error) {
+	inner, err := r.inner.Requests()
+	if err != nil {
+		return nil, err
+	}
+	return &TrackRequests{inner: inner}, nil
 }
 
-// Unused blocks until the track has no active subscribers. Prefer Demand.
-func (m *MediaProducer) Unused(ctx context.Context) error {
-	return m.inner.Unused(ctx)
+// Accept accepts the request as a raw track. For media, pass the request as media.Requested to an importer constructor.
+// A track asked for again, because its producer was closed while read, must be accepted with
+// the info it was published with: another ends the track, and the producer's writes fail.
+func (r *TrackRequest) Accept(info *TrackInfo) (*TrackProducer, error) {
+	ffiInfo, err := trackInfoFFI(info)
+	if err != nil {
+		return nil, err
+	}
+	inner, err := r.inner.Accept(ffiInfo)
+	if err != nil {
+		return nil, err
+	}
+	return &TrackProducer{inner: inner}, nil
 }
 
-// WriteFrame appends frame to the media track. The importer derives keyframe status from
-// the bitstream, so a Frame carries only the payload and its timestamp.
-func (m *MediaProducer) WriteFrame(frame Frame) error {
-	return m.inner.WriteFrame(frame)
+// Reject rejects the request with an application error code.
+func (r *TrackRequest) Reject(errorCode uint16) error {
+	return r.inner.Reject(errorCode)
 }
 
-// Flush records a local encoder's frame handoff on the broadcast media clock.
-// Call after WriteFrame only for local encoder output, not file or network imports.
-func (m *MediaProducer) Flush(timestampUs uint64) error {
-	return m.inner.Flush(timestampUs)
-}
-
-// Discontinuity marks a timeline break and restarts handoff measurement, preserving advertised jitter.
-func (m *MediaProducer) Discontinuity() error {
-	return m.inner.Discontinuity()
-}
-
-// Cut draws a group boundary here.
-//
-// Audio has no boundary of its own (every packet is independently decodable), so this is
-// the only thing that gives it groups: call it after every frame for one group (one QUIC
-// stream) the relay forwards without waiting, or at a segment cadence to align with video.
-// Video groups at its own keyframes and needs this only to override that.
-//
-// On a container this declares a new segment, rolling a group on every track it publishes.
-func (m *MediaProducer) Cut() error {
-	return m.inner.Cut()
-}
-
-// Seek draws a group boundary and numbers the next group sequence.
-//
-// Cut with an explicit sequence, for a publisher whose group numbers have to be
-// deterministic: two encoders aligning per GOP so a consumer can fail over between them.
-func (m *MediaProducer) Seek(sequence uint64) error {
-	return m.inner.Seek(sequence)
-}
-
-// Finish closes the media track.
-func (m *MediaProducer) Finish() error {
-	return m.inner.Finish()
-}
-
-// ContainerProducer publishes a container, which demuxes and publishes its own
-// tracks. Unlike MediaProducer there is no per-frame timestamp: a container
-// carries its tracks' timing itself.
-type ContainerProducer struct {
-	inner *ffi.MoqContainerProducer
-}
-
-// Write pushes a whole chunk of container bytes.
-func (c *ContainerProducer) Write(payload []byte) error {
-	return c.inner.Write(payload)
-}
-
-// Cut declares that the next chunk starts a new segment, rolling a group on
-// every track. An fMP4 source carrying styp atoms declares its own, so this is
-// only needed when it doesn't; MKV, TS, and FLV ignore it.
-func (c *ContainerProducer) Cut() error {
-	return c.inner.Cut()
-}
-
-// Seek starts a new segment and numbers its groups sequence.
-func (c *ContainerProducer) Seek(sequence uint64) error {
-	return c.inner.Seek(sequence)
-}
-
-// Finish finishes every track this container publishes.
-func (c *ContainerProducer) Finish() error {
-	return c.inner.Finish()
-}
-
-// ContainerStreamProducer publishes a container fed by a raw byte stream, which
-// recovers its own framing.
-type ContainerStreamProducer struct {
-	inner *ffi.MoqContainerStreamProducer
-}
-
-// Write pushes raw container bytes; chunk boundaries don't matter.
-func (c *ContainerStreamProducer) Write(payload []byte) error {
-	return c.inner.Write(payload)
-}
-
-// Finish finishes every track this container publishes.
-func (c *ContainerStreamProducer) Finish() error {
-	return c.inner.Finish()
-}
-
-// MediaStreamProducer feeds a raw encoder byte stream; whole frames are emitted
-// as they complete.
-type MediaStreamProducer struct {
-	inner *ffi.MoqMediaStreamProducer
-}
-
-// Write pushes raw stream bytes.
-func (m *MediaStreamProducer) Write(payload []byte) error {
-	return m.inner.Write(payload)
-}
-
-// Finish closes the stream.
-func (m *MediaStreamProducer) Finish() error {
-	return m.inner.Finish()
-}
-
-// TrackDemand watches whether a published track has subscribers.
+// TrackDemand watches whether a published track has subscribers, and when they
+// ask for a new group.
 //
 // It is weak: holding it neither keeps the track open nor locks the producer, so
 // a wait can park here while the producer keeps publishing. Waits return
@@ -478,19 +157,32 @@ func (d *TrackDemand) Name() string {
 	return d.inner.Name()
 }
 
-// IsUsed reports whether the track has at least one active subscriber right now.
-func (d *TrackDemand) IsUsed() bool {
-	return d.inner.IsUsed()
+// Wanted reports whether anyone consumes the track: a subscription, fetch, or a
+// group one of them is still reading.
+func (d *TrackDemand) Wanted() bool {
+	return d.inner.Wanted()
 }
 
-// Used blocks until the track has at least one active subscriber.
-func (d *TrackDemand) Used(ctx context.Context) error {
-	return d.inner.Used(ctx)
+// WantedChanged blocks until Wanted changes and returns it. The first call returns at once. End a
+// track nobody wants by closing its producer once this returns false: a reader that joined since
+// reads Dropped, unless the producer served a track request and a request handler is live, which
+// the next request for the track then serves.
+func (d *TrackDemand) WantedChanged(ctx context.Context) (bool, error) {
+	return d.inner.WantedChanged(ctx)
 }
 
-// Unused blocks until the track has no active subscribers.
-func (d *TrackDemand) Unused(ctx context.Context) error {
-	return d.inner.Unused(ctx)
+// Refresh blocks until a subscriber asks for a new group: the first group of a
+// track with none, or a join judged by the track's TrackRefresh once its interval
+// passed. It returns at once while the request is pending, and the next group
+// written answers it, so loop: wait here, then write a group that starts with a
+// keyframe or a snapshot.
+func (d *TrackDemand) Refresh(ctx context.Context) error {
+	return d.inner.Refresh(ctx)
+}
+
+// Cancel fails every current and future WantedChanged and Refresh. Terminal.
+func (d *TrackDemand) Cancel() {
+	d.inner.Cancel()
 }
 
 // TrackProducer writes arbitrary byte payloads with no codec required.
@@ -498,12 +190,7 @@ type TrackProducer struct {
 	inner *ffi.MoqTrackProducer
 }
 
-// Name is the track name.
-func (t *TrackProducer) Name() (string, error) {
-	return t.inner.Name()
-}
-
-// Demand returns a watch-only handle to whether the track has subscribers.
+// Demand returns a watch-only handle to the track's name and the group its subscribers want.
 func (t *TrackProducer) Demand() (*TrackDemand, error) {
 	inner, err := t.inner.Demand()
 	if err != nil {
@@ -512,78 +199,70 @@ func (t *TrackProducer) Demand() (*TrackDemand, error) {
 	return &TrackDemand{inner: inner}, nil
 }
 
-// Used blocks until the track has at least one active subscriber. Prefer Demand.
-func (t *TrackProducer) Used(ctx context.Context) error {
-	return t.inner.Used(ctx)
-}
-
-// Unused blocks until the track has no active subscribers. Prefer Demand.
-func (t *TrackProducer) Unused(ctx context.Context) error {
-	return t.inner.Unused(ctx)
-}
-
-// Dynamic serves fetches for groups that are not currently cached.
-func (t *TrackProducer) Dynamic() (*TrackDynamic, error) {
-	inner, err := t.inner.Dynamic()
+// Requests serves fetches for groups that are not currently cached.
+func (t *TrackProducer) Requests() (*TrackRequests, error) {
+	inner, err := t.inner.Requests()
 	if err != nil {
 		return nil, err
 	}
-	return &TrackDynamic{inner: inner}, nil
+	return &TrackRequests{inner: inner}, nil
 }
 
-// AppendGroup starts a new group; write frames into it, then Finish.
-func (t *TrackProducer) AppendGroup() (*GroupProducer, error) {
-	inner, err := t.inner.AppendGroup()
+// AppendGroup starts the next group with frame as its first frame, starting at the
+// frame's timestamp converted to the track's timescale (on a scale-less track, Unscaled
+// at the group's key); write more frames into it, then Finish. A start at or before a
+// group the track holds is refused.
+func (t *TrackProducer) AppendGroup(frame Frame) (*GroupProducer, error) {
+	inner, err := t.inner.AppendGroup(frame)
 	if err != nil {
 		return nil, err
 	}
 	return &GroupProducer{inner: inner}, nil
 }
 
-// CreateGroup creates a group with an explicit sequence number.
-func (t *TrackProducer) CreateGroup(sequence uint64) (*GroupProducer, error) {
-	inner, err := t.inner.CreateGroup(sequence)
-	if err != nil {
-		return nil, err
-	}
-	return &GroupProducer{inner: inner}, nil
-}
-
-// WriteFrame writes frame as a single-frame group.
+// WriteFrame writes frame as a single-frame group, which starts at its timestamp: on a
+// scale-less track, moq.Unscaled at the new group's key.
 func (t *TrackProducer) WriteFrame(frame Frame) error {
 	return t.inner.WriteFrame(frame)
 }
 
-// AppendDatagram sends frame as a best-effort datagram and returns the sequence number
-// assigned to it. Payloads are capped at 1200 bytes. There is no stream fallback.
-func (t *TrackProducer) AppendDatagram(frame Frame) (uint64, error) {
-	return t.inner.AppendDatagram(frame)
+// Largest reports the newest group written, at its newest frame, or nil
+// before any.
+func (t *TrackProducer) Largest() (*Position, error) {
+	return t.inner.Largest()
 }
 
-// Abort closes the track with an application error code.
-func (t *TrackProducer) Abort(errorCode uint16) error {
-	return t.inner.Abort(errorCode)
-}
+// Close releases the producer on the calling goroutine without finishing its track: a track nobody
+// wants ends cleanly, and a reader that joined since reads Dropped, unless this track served a
+// request and a request handler is live, which the next request for it then serves. The producer is
+// unusable afterwards.
+func (t *TrackProducer) Close() { t.inner.Destroy() }
 
 // Consume reads directly from this producer's track. subscription tunes delivery
 // (delivery priority, group range); pass nil for defaults.
 func (t *TrackProducer) Consume(subscription *Subscription) (*TrackConsumer, error) {
-	inner, err := t.inner.Consume(subscription)
+	sub, err := subscriptionFFI(subscription)
+	if err != nil {
+		return nil, err
+	}
+	inner, err := t.inner.Consume(sub)
 	if err != nil {
 		return nil, err
 	}
 	return &TrackConsumer{inner: inner}, nil
 }
 
-// Finish ends the track at the live edge. The handle remains so Abort can still run.
+// Finish ends the track at the live edge, or past the highest group a requests drop gave up
+// above it. The handle remains for groups below its end until Close.
 func (t *TrackProducer) Finish() error {
 	return t.inner.Finish()
 }
 
-// FinishAt declares the exclusive final group sequence ahead of the live edge.
-// The producer remains open for groups below the boundary.
-func (t *TrackProducer) FinishAt(finalSequence uint64) error {
-	return t.inner.FinishAt(finalSequence)
+// FinishAt declares the exclusive final group start ahead of the live edge, failing at or
+// below a group a requests drop gave up. The producer remains open for groups below the
+// boundary.
+func (t *TrackProducer) FinishAt(finalStart uint64) error {
+	return t.inner.FinishAt(finalStart)
 }
 
 // GroupProducer writes frames into a single group on a track.
@@ -591,9 +270,9 @@ type GroupProducer struct {
 	inner *ffi.MoqGroupProducer
 }
 
-// Sequence is this group's sequence number within the track.
-func (g *GroupProducer) Sequence() uint64 {
-	return g.inner.Sequence()
+// Start is this group's start within the track.
+func (g *GroupProducer) Start() uint64 {
+	return g.inner.Start()
 }
 
 // Consume reads frames from this group.
@@ -605,7 +284,19 @@ func (g *GroupProducer) Consume() (*GroupConsumer, error) {
 	return &GroupConsumer{inner: inner}, nil
 }
 
-// WriteFrame appends frame to the group.
+// Ready blocks until a frame of size bytes fits a window ahead of the fastest
+// reader. Call it before each WriteFrame so that reader paces the writer, as TCP
+// backpressure does, instead of the group shedding frames it has not taken, which
+// fails it with Evicted; slower readers are not waited on. It also waits until a reader holds
+// the group, and returns once the group is closed so the next write reports why.
+// It fails with Closed after Abort.
+func (g *GroupProducer) Ready(ctx context.Context, size uint64) error {
+	return g.inner.Ready(ctx, size)
+}
+
+// WriteFrame appends frame to the group. It never blocks: without Ready, a writer
+// that outpaces its readers sheds the front of the group instead. On a scale-less track
+// the frame's timestamp is Unscaled at this group's Start.
 func (g *GroupProducer) WriteFrame(frame Frame) error {
 	return g.inner.WriteFrame(frame)
 }
@@ -615,185 +306,166 @@ func (g *GroupProducer) Finish() error {
 	return g.inner.Finish()
 }
 
-// Abort terminates the group with an application error code.
-func (g *GroupProducer) Abort(errorCode uint16) error {
-	return g.inner.Abort(errorCode)
+// FinishAt marks the group complete with its exclusive end in the track's timescale.
+// No other group may start before end. The handle remains so Abort can still run.
+func (g *GroupProducer) FinishAt(end uint64) error {
+	return g.inner.FinishAt(end)
 }
 
-// TrackDynamic yields uncached groups requested by fetch consumers.
-type TrackDynamic struct {
-	inner *ffi.MoqTrackDynamic
+// Abort gives up this copy of the group for now: its readers end with a cancel, and a
+// reader still owed it asks the track's requests for it again. A finished group only
+// releases this handle. Use Skip for a group that will never exist.
+func (g *GroupProducer) Abort() error {
+	return g.inner.Abort()
 }
 
-// RequestedGroup waits for the next uncached group request.
-func (d *TrackDynamic) RequestedGroup(ctx context.Context) (*GroupRequest, error) {
-	inner, err := runHandle(ctx, d.inner.Cancel, d.inner.RequestedGroup)
-	if err != nil {
+// Skip gives up the group for good: it will never be produced. Its readers end with a
+// skip, and creating it again fails. A finished group was produced after all, so it fails
+// with Closed.
+func (g *GroupProducer) Skip() error {
+	return g.inner.Skip()
+}
+
+// TrackRequests yields the fills readers of one track need: runs of groups the cache lacks.
+type TrackRequests struct {
+	inner *ffi.MoqTrackRequests
+}
+
+// RequestedFill waits for the next fill, failing with the track's cause once it is aborted, and
+// as cancelled or (nil, nil), whichever comes first, once its broadcast closes. It returns
+// (nil, nil) once the track ends: when its producer closes unfinished, or for a finished track,
+// which its broadcast keeps for late readers, when the broadcast closes. This handler doesn't
+// keep the track open, so a fill loop ends with it. Cancel it to stop serving sooner.
+func (d *TrackRequests) RequestedFill(ctx context.Context) (*Fill, error) {
+	inner, err := bridge.Call(ctx, nil, d.inner.RequestedFill)
+	if err != nil || inner == nil {
 		return nil, err
 	}
-	return &GroupRequest{inner: inner}, nil
+	return &Fill{inner: *inner}, nil
 }
 
-// Requests ranges over uncached group requests until the dynamic source ends.
-func (d *TrackDynamic) Requests(ctx context.Context) iter.Seq2[*GroupRequest, error] {
-	return streamSeq(ctx, d.RequestedGroup)
+// All ranges over fills until the track ends, a call errors, or the loop breaks.
+func (d *TrackRequests) All(ctx context.Context) iter.Seq2[*Fill, error] {
+	return bridge.Seq(ctx, d.inner.Cancel, d.RequestedFill)
 }
 
-// Cancel stops current and future requested-group waits.
-func (d *TrackDynamic) Cancel() {
-	d.inner.Cancel()
-}
-
-// GroupRequest requests one uncached group from a track producer.
-type GroupRequest struct {
-	inner *ffi.MoqGroupRequest
-}
-
-// Sequence is the requested group sequence within the track.
-func (r *GroupRequest) Sequence() uint64 {
-	return r.inner.Sequence()
-}
-
-// Priority is the consumer's delivery priority for this fetch.
-func (r *GroupRequest) Priority() uint8 {
-	return r.inner.Priority()
-}
-
-// Accept accepts the request and returns a producer for the group.
-func (r *GroupRequest) Accept() (*GroupProducer, error) {
-	inner, err := r.inner.Accept()
+// CreateGroup creates a group at its first frame's timestamp, below the newest group or
+// not, for out-of-order or replayed tracks. A group below it the track never produced
+// stays owed while this handle (or another) lives, so a reader waits on it; once the
+// last one is cancelled or released, those groups are skipped. A group already skipped
+// is refused.
+func (d *TrackRequests) CreateGroup(frame Frame) (*GroupProducer, error) {
+	inner, err := d.inner.CreateGroup(frame)
 	if err != nil {
 		return nil, err
 	}
 	return &GroupProducer{inner: inner}, nil
 }
 
-// Abort rejects the fetch with an application error code.
-func (r *GroupRequest) Abort(errorCode uint16) error {
-	return r.inner.Abort(errorCode)
+// SkipGroups declares that groups start up to the exclusive end, below the newest group
+// or not, will never be produced, so readers move past them. A skip is final: creating a
+// group there then fails, while a group already finished keeps what it is and one still
+// being written ends skipped.
+func (d *TrackRequests) SkipGroups(start, end uint64) error {
+	return d.inner.SkipGroups(start, end)
 }
 
-// AudioProducer pushes raw PCM and lets libopus encode it on the way out.
-type AudioProducer struct {
-	inner *ffi.MoqAudioProducer
+// DropGroups declares that groups start up to the exclusive end, below the newest group
+// or not, will not be produced: each drops as not found, so readers move past it. Unlike
+// a skip it says nothing of whether a group ever existed, and a drop is not final:
+// CreateGroup may create one again, though a reader the drop already moved past never
+// sees it. A group already written keeps what it is. Once the track's end is declared,
+// naming a group at or past it returns an error and records nothing.
+func (d *TrackRequests) DropGroups(start, end uint64) error {
+	return d.inner.DropGroups(start, end)
 }
 
-// Name returns the audio track's name.
-func (a *AudioProducer) Name() (string, error) {
-	return a.inner.Name()
+// Cancel stops current and future requested-fill waits.
+func (d *TrackRequests) Cancel() {
+	d.inner.Cancel()
 }
 
-// Demand returns a watch-only handle to whether the audio track has subscribers.
-func (a *AudioProducer) Demand() (*TrackDemand, error) {
-	inner, err := a.inner.Demand()
-	if err != nil {
-		return nil, err
-	}
-	return &TrackDemand{inner: inner}, nil
-}
-
-// Used blocks until the audio track has at least one active subscriber. Prefer Demand.
-func (a *AudioProducer) Used(ctx context.Context) error {
-	return a.inner.Used(ctx)
-}
-
-// Unused blocks until the audio track has no active subscribers. Prefer Demand.
-func (a *AudioProducer) Unused(ctx context.Context) error {
-	return a.inner.Unused(ctx)
-}
-
-// ResetEpoch re-anchors the timeline to the next frame after an idle gap.
-func (a *AudioProducer) ResetEpoch() error {
-	return a.inner.ResetEpoch()
-}
-
-// Write pushes one frame of PCM in the configured input format.
-func (a *AudioProducer) Write(frame AudioFrame) error {
-	return a.inner.Write(frame)
-}
-
-// Reservation returns this encoder's bandwidth reservation, or nil if it was
-// published without an allocator.
-func (a *AudioProducer) Reservation() *Reservation {
-	inner := a.inner.Reservation()
-	if inner == nil || *inner == nil {
-		return nil
-	}
-	return &Reservation{inner: *inner}
-}
-
-// Finish flushes pending samples and finalizes the track.
-func (a *AudioProducer) Finish() error {
-	return a.inner.Finish()
-}
-
-// VideoProducer pushes raw pictures and lets a native encoder compress them on
-// the way out.
-type VideoProducer struct {
-	inner *ffi.MoqVideoProducer
-}
-
-// Name returns the video track's name.
-func (v *VideoProducer) Name() (string, error) {
-	return v.inner.Name()
-}
-
-// Demand returns a watch-only handle to whether the video track has subscribers.
-func (v *VideoProducer) Demand() (*TrackDemand, error) {
-	inner, err := v.inner.Demand()
-	if err != nil {
-		return nil, err
-	}
-	return &TrackDemand{inner: inner}, nil
-}
-
-// Used blocks until the video track has at least one active subscriber. Prefer Demand.
-func (v *VideoProducer) Used(ctx context.Context) error {
-	return v.inner.Used(ctx)
-}
-
-// Unused blocks until the video track has no active subscribers. Prefer Demand.
-func (v *VideoProducer) Unused(ctx context.Context) error {
-	return v.inner.Unused(ctx)
-}
-
-// Write encodes and publishes one frame in the configured input format. A
-// hardware encoder pipelines, so a call that puts nothing on the wire is normal
-// rather than an error.
-func (v *VideoProducer) Write(frame VideoFrame) error {
-	return v.inner.Write(frame)
-}
-
-// Cut starts a new group at the next written frame.
+// Fill is a run of groups readers miss, for a TrackRequests to serve.
 //
-// Optional: the encoder keyframes every Gop frames on its own, and each of
-// those cuts a group, so a subscriber can always join without this. Reach for it
-// only to place the boundaries yourself, aligning groups with something the
-// encoder can't see such as a scene change. An error means the selected encoder
-// cannot force a keyframe; nothing is queued and groups keep their interval.
-func (v *VideoProducer) Cut() error {
-	return v.inner.Cut()
+// Accept each group you have and DropGroups the rest, one group at a time as
+// WantedChanged returns them; Wanted names what is still owed, in the fill's
+// order. Releasing the fill names whatever is left as dropped
+// while a reader still wants it; once nobody does, it is withdrawn, so stop
+// serving it once Wanted is nil. Stop serving a single group when Unwanted
+// returns for it, and move on to Wanted. Serve the fills you take
+// concurrently: each waits on its own readers.
+type Fill struct {
+	inner *ffi.MoqFill
 }
 
-// SetBitrate retunes the live encoder, in bits per second. Cheap enough to drive
-// from a congestion controller: no keyframe is forced. An error means this
-// backend can't retune while running, which is not fatal; the encoder keeps its
-// current rate.
-func (v *VideoProducer) SetBitrate(bitrate uint64) error {
-	return v.inner.SetBitrate(bitrate)
+// Start is the first group to fill, and the frame within it to start from.
+func (f *Fill) Start() Position {
+	return f.inner.Start()
 }
 
-// Reservation returns this encoder's bandwidth reservation, or nil if it was
-// published without an allocator.
-func (v *VideoProducer) Reservation() *Reservation {
-	inner := v.inner.Reservation()
-	if inner == nil || *inner == nil {
-		return nil
+// End is the exclusive end group.
+func (f *Fill) End() uint64 {
+	return f.inner.End()
+}
+
+// Priority is the most urgent delivery priority among the readers waiting on it.
+// Errors with ErrCancelled after Cancel.
+func (f *Fill) Priority() (int8, error) {
+	return f.inner.Priority()
+}
+
+// Order is which end to fill first now, as the readers waiting on it change.
+// It fails with ErrCancelled after Cancel.
+func (f *Fill) Order() (Order, error) {
+	return f.inner.Order()
+}
+
+// Wanted is the next group still owed in the fill's order, or nil once every
+// group is answered or no reader waits on the fill. It does not wait for the
+// readers; WantedChanged does.
+func (f *Fill) Wanted() *uint64 {
+	return f.inner.Wanted()
+}
+
+// WantedChanged blocks until Wanted changed and every group this fill accepted
+// reached a reader, which picks it up when it next reads, and returns it. Nil,
+// once the fill is done, never waits; the first call returns at once unless an
+// accepted group has yet to reach a reader.
+func (f *Fill) WantedChanged(ctx context.Context) (*uint64, error) {
+	return f.inner.WantedChanged(ctx)
+}
+
+// Accept inserts group start and returns a producer for it. The first group
+// starts at Start's frame, so its frames keep their indices. On a timed track,
+// frame 0 must be stamped at start, the group's name, or its write fails.
+func (f *Fill) Accept(start uint64) (*GroupProducer, error) {
+	inner, err := f.inner.Accept(start)
+	if err != nil {
+		return nil, err
 	}
-	return &Reservation{inner: *inner}
+	return &GroupProducer{inner: inner}, nil
 }
 
-// Finish flushes any frames the codec is holding and finalizes the track.
-func (v *VideoProducer) Finish() error {
-	return v.inner.Finish()
+// DropGroups names groups start up to the exclusive end as never to be delivered.
+func (f *Fill) DropGroups(start, end uint64) {
+	f.inner.DropGroups(start, end)
+}
+
+// IsWanted reports whether a reader still waits for group start from this fill:
+// false once every reader took it or narrowed past it, or nobody waits on the fill.
+func (f *Fill) IsWanted(start uint64) bool {
+	return f.inner.IsWanted(start)
+}
+
+// Unwanted blocks until no reader waits for group start from this fill, so stop
+// serving it.
+func (f *Fill) Unwanted(ctx context.Context, start uint64) error {
+	return f.inner.Unwanted(ctx, start)
+}
+
+// Cancel releases the fill now, from any goroutine, naming whatever is left as
+// dropped while a reader still wants it. Current and future waits fail with
+// ErrCancelled; groups already accepted keep filling. Terminal.
+func (f *Fill) Cancel() {
+	f.inner.Cancel()
 }

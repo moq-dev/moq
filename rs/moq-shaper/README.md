@@ -45,7 +45,11 @@ As a library, `Shaper::bind` takes a `Config`: where to listen and forward, the 
 per direction. It also takes a `Setup`, which is a `Config` plus the opt-in options below, each off by
 default. `Shaper::verify` fails when the shaper stopped forwarding, when an impairment the profile
 configures never acted and the traffic makes that silence implausible, or when a direction carried
-traffic but no datagram saw one of its phases, before the first step or after one. The relay's drills
+traffic but no datagram saw one of its phases, before the first step or after one. `Shaper::cut` takes
+the path down both ways until the `Outage` it returns drops, so a test can sever a link mid-run and
+restore it when it chooses rather than on a timer. `Shaper::retarget` forwards to a new target from then
+on, keeping each client's flow, so a restarted server can come back on a fresh port behind the address
+clients already dial. The relay's drills
 (`rs/moq-relay/tests/drills.rs`, described in `test/drill/README.md`) run every scenario through it.
 
 ## What a seed does and does not fix
@@ -89,10 +93,12 @@ since the datagram that fills a batch never waits.
 
 ## Steps
 
-A step changes a direction's delay, jitter, loss or reorder once the run reaches `at`, counted from when
-forwarding started. It changes only what it names, so a later step puts one knob back. The rate limit
-never steps, since datagrams already queued behind it would keep the old rate's departures and a new
-rate would reorder them. A step that leaves the profile as it was, or comes at zero, is refused. Steps
+A step changes a direction's delay, jitter, loss, reorder or rate once the run reaches `at`, counted from
+when forwarding started. It changes only what it names, so a later step puts one knob back. A rate step
+sets the rate limit's `bits_per_second`, so it needs a direction with a rate limit. It keeps the order:
+datagrams already queued keep their departures, and those after the step queue behind them at the new
+rate, with the same `queue` limit on how long they wait. A step that leaves the profile as it was, or comes
+at zero, is refused. Steps
 come from a profile file. `verify` holds each phase's impairments only to the traffic that phase treated.
 A direction that carried traffic fails `verify` unless some datagram saw each phase: the profile before
 the first step and after every step. Traffic that starts late, ends early, or goes quiet across a step
@@ -133,12 +139,16 @@ delay = "60ms"
 at = "60s"
 delay = "5ms"
 
+[[up.steps]]               # at 90s the rate drops
+at = "90s"
+bits_per_second = 500000
+
 [down]
 delay = "5ms"
 ```
 
 `--profile` takes a file's path, or one of the built-ins in `profiles/`, embedded in the binary. The
-audio-quality lane (`test/audio-quality/`) uses `bursty` and `step`, plus its own flag profiles.
+audio-quality lane (`test/audio-quality/`) uses `bursty`, `step`, and `congestion`, plus its own flag profiles.
 
 | Name | What it models |
 | --- | --- |
@@ -146,8 +156,13 @@ audio-quality lane (`test/audio-quality/`) uses `bursty` and `step`, plus its ow
 | `mild` | A healthy wired LAN: 5ms delay, 5ms sigma, in order. |
 | `bursty` | A paced hop: seven datagrams per 160ms window, released together. |
 | `step` | 5ms for thirty seconds, then 60ms, with no recovery. |
+| `congestion` | A 1 Mbit/s downlink behind a 1s queue that collapses to 16 kbit/s from 25s to 26.5s. |
+| `cellular-step` | A 2 Mbit/s uplink behind a 500ms queue that drops to 500 kbit/s at 10s and recovers at 20s. |
+| `cellular-bursty` | A 2 Mbit/s uplink released in scheduler grants of five datagrams or 20ms, at 1 Mbit/s from 10s to 20s. |
+| `cellular-deep` | A 1 Mbit/s uplink behind a 2s queue that drops to 300 kbit/s at 10s and recovers at 20s. |
 
-Each built-in is a shared path, as a browser page's sessions on one host would be.
+Each built-in is a shared path, as a browser page's sessions on one host would be. The `cellular-*` ones
+shape only the uplink and keep a plain delay on the way back, so the acknowledgments are not impaired.
 
 ## Counters
 

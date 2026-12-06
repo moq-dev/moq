@@ -5,7 +5,7 @@ authors = ["Luke Curley <kixelated@gmail.com>"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.3.25"
+version = "0.22.0"
 edition = "2024"
 rust-version.workspace = true
 
@@ -13,21 +13,28 @@ keywords = ["srt", "moq", "media", "live", "mpeg-ts"]
 categories = ["multimedia", "network-programming", "web-programming"]
 
 # Pure library: the SRT <-> MoQ gateway. The CLI lives in `moq-cli` (the `srt`
-# subcommand); a relay can also embed `moq_srt::run` / `Server` against its own
-# origin.
+# subcommand); a relay can also embed `moq_srt::Server` against its own origin.
 [dependencies]
 bytes = { workspace = true }
 futures = { workspace = true }
-moq-mux = { workspace = true }
+# The media max age an ingest declares by default.
+hang = { workspace = true }
+moq-mux = { workspace = true, features = ["async"] }
 moq-net = { workspace = true }
 # Pure-Rust SRT (no libsrt / ffmpeg). SRT carries MPEG-TS, demuxed by moq-mux.
+# srt-protocol supplies the per-connection key settings srt-tokio does not re-export.
+srt-protocol = "0.4"
 srt-tokio = "0.4"
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
-# Builds the synthetic broadcasts the egress tests mux back to TS.
-hang = { path = "../hang" }
-srt-protocol = "0.4"
-tracing-test = { workspace = true, features = ["no-env-filter"] }
+# `Catalog::subscribe` in the tests.
+hang = { path = "../hang", features = ["async"] }
+kio = { workspace = true, features = ["runtime"] }
+tracing-subscriber = { workspace = true }
+workspace-hack = { path = "../workspace-hack" }
+
+[lints]
+workspace = true

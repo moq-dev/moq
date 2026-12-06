@@ -1,7 +1,7 @@
 //! [`Frame`]: one raw picture, and [`Surface`]: its pixels and where they live.
 //!
 //! Representations chosen so the common path stays zero-copy:
-//! - `Surface::PixelBuffer` is a macOS `CVPixelBuffer` (IOSurface-backed NV12).
+//! - `Surface::PixelBuffer` is an Apple `CVPixelBuffer` (IOSurface-backed NV12).
 //!   Capture and the VideoToolbox decoder both produce it, and the VideoToolbox
 //!   encoder consumes it directly, no copy and no color conversion.
 //! - `Surface::Texture` is a Windows Direct3D11 NV12 texture, produced by Media
@@ -16,10 +16,9 @@
 //! - `Surface::DmaBuf` is a Linux DRM allocation, produced by PipeWire capture.
 //!   The Vulkan renderer imports supported packed formats directly, while CPU
 //!   consumers map linear allocations only.
-//! - `Surface::Vulkan` is a Linux/NVIDIA Vulkan RGBA or BGRA image imported into
-//!   CUDA with an explicit timeline semaphore. It deliberately has no CPU
-//!   download fallback: a `cuda::Converter` turns it into a `Surface::Cuda` on
-//!   the GPU, and consumers return its producer slot after CUDA completion.
+//! - `Surface::Vulkan` is an external Linux Vulkan image with an explicit
+//!   timeline semaphore. Encoders import and convert it on its device, with
+//!   no CPU download fallback, then return its producer slot after GPU completion.
 //! - `Surface::HardwareBuffer` is an Android `AHardwareBuffer`, produced by the
 //!   MediaCodec decoder rendering into an `ImageReader`. A GPU consumer imports
 //!   it as a GL or Vulkan image; `into_i420` reads the planes back instead.
@@ -28,13 +27,13 @@
 //!
 //! A backend that consumes a GPU surface takes the frame as-is; a CPU encoder
 //! asks for I420 via [`Surface::into_i420`], which downloads GPU frames that
-//! permit readback. Vulkan/CUDA surfaces intentionally refuse that fallback.
+//! permit readback. External Vulkan surfaces intentionally refuse that fallback.
 
 use std::borrow::Cow;
 
-#[cfg(all(target_os = "linux", feature = "dmabuf"))]
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
-#[cfg(all(target_os = "linux", feature = "dmabuf"))]
+#[cfg(target_os = "linux")]
 use std::sync::Arc;
 
 use moq_net::Timestamp;
@@ -65,7 +64,7 @@ pub struct Frame {
 
 impl Frame {
 	/// A frame shown at `timestamp`.
-	pub fn new(surface: Surface, timestamp: Timestamp) -> Self {
+	pub fn new(timestamp: Timestamp, surface: Surface) -> Self {
 		Self { timestamp, surface }
 	}
 
@@ -76,7 +75,8 @@ impl Frame {
 
 	/// A copy of this frame scaled to exactly `size` (both dimensions even and
 	/// non-zero), preserving the timestamp. GPU-backed surfaces scale on the GPU
-	/// and stay there unless `config` says otherwise. The exact-size operation;
+	/// and stay there unless `config` says otherwise or the device can't, as
+	/// [`Surface::resize`] lists. The exact-size operation;
 	/// [`decode::Config::scale_hint`](crate::decode::Config::scale_hint) is the
 	/// best-effort request that lets a decoder with a hardware scaler skip it.
 	pub fn resize(&self, size: Size, config: &crate::resize::Config) -> Result<Frame, Error> {
@@ -91,11 +91,11 @@ impl Frame {
 ///
 /// The four bytes are the kernel DRM fourcc, kept as a newtype so a stride,
 /// PipeWire format id, or another bare integer cannot be passed accidentally.
-#[cfg(all(target_os = "linux", feature = "dmabuf"))]
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DrmFormat(u32);
 
-#[cfg(all(target_os = "linux", feature = "dmabuf"))]
+#[cfg(target_os = "linux")]
 impl DrmFormat {
 	/// Semi-planar 8-bit 4:2:0 YUV: one luma plane, one interleaved Cb/Cr plane.
 	pub const NV12: Self = Self::from_bytes(*b"NV12");
@@ -122,21 +122,17 @@ impl DrmFormat {
 }
 
 /// One plane within a Linux DMA-BUF allocation.
-#[cfg(all(target_os = "linux", feature = "dmabuf"))]
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DmaBufPlane {
 	offset: u32,
 	stride: u32,
 }
 
-#[cfg(all(target_os = "linux", feature = "dmabuf"))]
+#[cfg(target_os = "linux")]
 impl DmaBufPlane {
-	// The producers that build a real one: PipeWire capture and, since it can
-	// hand its decode surfaces out, the VA-API decoder. Plus the importer's own
-	// tests, which build them without a producer to check how a layout is split
-	// up, and so need `render`.
-	#[cfg(any(feature = "pipewire", feature = "vaapi", all(feature = "render", test)))]
-	pub(crate) const fn new(offset: u32, stride: u32) -> Self {
+	/// Describe a plane's byte offset and row stride.
+	pub const fn new(offset: u32, stride: u32) -> Self {
 		Self { offset, stride }
 	}
 
@@ -156,13 +152,16 @@ impl DmaBufPlane {
 /// Keep this value alive for as long as an external device may read from the
 /// descriptor returned by [`as_fd`](Self::as_fd). Dropping it releases the
 /// producer's buffer when no other frame or export still owns that lease.
-#[cfg(all(target_os = "linux", feature = "dmabuf"))]
+#[cfg(target_os = "linux")]
 pub struct DmaBufExport {
 	fd: OwnedFd,
-	// The producer's lease, held so its buffer outlives the descriptor. Only the
-	// renderer ever reads it back out, through `into_parts`, so without that feature
-	// the field is pure keepalive rather than dead.
-	#[cfg_attr(not(feature = "render"), allow(dead_code))]
+	#[cfg_attr(
+		not(feature = "render"),
+		allow(
+			dead_code,
+			reason = "the producer's lease, held so its buffer outlives the descriptor. Only the renderer ever reads it back out, through `into_parts`, so without that feature the field is pure keepalive rather than dead"
+		)
+	)]
 	inner: Arc<dyn DmaBufFrame>,
 }
 
@@ -172,21 +171,21 @@ pub struct DmaBufExport {
 /// it here. A screen frame's fence signals within a frame time; anything past
 /// this is a wedged compositor, and the caller's CPU fallback beats blocking a
 /// render thread forever.
-#[cfg(all(target_os = "linux", feature = "dmabuf"))]
+#[cfg(target_os = "linux")]
 const DMA_BUF_FENCE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
-#[cfg(all(target_os = "linux", feature = "dmabuf"))]
+#[cfg(target_os = "linux")]
 pub(crate) fn wait_dma_buf_readable(fd: BorrowedFd<'_>) -> std::io::Result<()> {
 	let mut event = libc::pollfd {
 		fd: fd.as_raw_fd(),
 		events: libc::POLLIN,
 		revents: 0,
 	};
-	let deadline = std::time::Instant::now() + DMA_BUF_FENCE_TIMEOUT;
+	let deadline = kio::clock::now().saturating_add(DMA_BUF_FENCE_TIMEOUT);
 	loop {
 		// A signal restarts the wait against the same deadline rather than
 		// granting a fresh budget, so the total stall stays bounded.
-		let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+		let remaining = deadline.saturating_duration_since(kio::clock::now());
 		if remaining.is_zero() {
 			return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
 		}
@@ -219,7 +218,7 @@ pub(crate) fn wait_dma_buf_readable(fd: BorrowedFd<'_>) -> std::io::Result<()> {
 	}
 }
 
-#[cfg(all(target_os = "linux", feature = "dmabuf"))]
+#[cfg(target_os = "linux")]
 impl DmaBufExport {
 	/// Borrow the exported descriptor without separating it from its producer lease.
 	pub fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
@@ -234,14 +233,14 @@ impl DmaBufExport {
 	}
 }
 
-#[cfg(all(target_os = "linux", feature = "dmabuf"))]
+#[cfg(target_os = "linux")]
 impl std::os::fd::AsFd for DmaBufExport {
 	fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
 		std::os::fd::AsFd::as_fd(&self.fd)
 	}
 }
 
-#[cfg(all(target_os = "linux", feature = "dmabuf"))]
+#[cfg(target_os = "linux")]
 impl std::fmt::Debug for DmaBufExport {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_struct("DmaBufExport").finish_non_exhaustive()
@@ -255,7 +254,7 @@ impl std::fmt::Debug for DmaBufExport {
 /// consumer is ready to import it, avoiding one open fd for every buffered
 /// frame. Dropping the last clone or [`DmaBufExport`] releases the producer's
 /// buffer.
-#[cfg(all(target_os = "linux", feature = "dmabuf"))]
+#[cfg(target_os = "linux")]
 #[derive(Clone)]
 pub struct DmaBuf {
 	format: DrmFormat,
@@ -267,7 +266,7 @@ pub struct DmaBuf {
 	inner: Arc<dyn DmaBufFrame>,
 }
 
-#[cfg(all(target_os = "linux", feature = "dmabuf"))]
+#[cfg(target_os = "linux")]
 impl std::fmt::Debug for DmaBuf {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_struct("DmaBuf")
@@ -280,29 +279,39 @@ impl std::fmt::Debug for DmaBuf {
 	}
 }
 
-#[cfg(all(target_os = "linux", feature = "dmabuf"))]
+#[cfg(target_os = "linux")]
 impl DmaBuf {
-	// The two producers: PipeWire capture, and the VA-API decoder describing a
-	// picture it is handing out rather than downloading.
-	#[cfg(any(feature = "pipewire", feature = "vaapi"))]
-	pub(crate) fn new(
-		format: DrmFormat,
-		modifier: u64,
-		width: u32,
-		height: u32,
-		planes: Vec<DmaBufPlane>,
-		color: Option<Color>,
-		inner: Arc<dyn DmaBufFrame>,
-	) -> Result<Self, Error> {
-		Size::new(width, height).validate("DMA-BUF")?;
-		if planes.is_empty() {
-			return Err(Error::Codec(anyhow::anyhow!("DMA-BUF has no planes")));
+	/// Retain an external DMA-BUF and its producer's release guard.
+	///
+	/// Clones share the descriptor and guard; exports duplicate the FD as needed.
+	/// External buffers refuse CPU download, including linear allocations.
+	#[cfg_attr(
+		not(test),
+		allow(dead_code, reason = "only tests build one until an external producer needs it")
+	)]
+	pub(crate) fn new<T: Send + Sync + 'static>(fd: OwnedFd, layout: DmaBufLayout, owner: T) -> Result<Self, Error> {
+		Self::adopt(layout, Arc::new(ExternalDmaBuf { fd, _owner: owner }))
+	}
+
+	pub(crate) fn adopt(layout: DmaBufLayout, inner: Arc<dyn DmaBufFrame>) -> Result<Self, Error> {
+		let DmaBufLayout {
+			format,
+			modifier,
+			size,
+			planes,
+			color,
+		} = layout;
+		size.validate("DMA-BUF")?;
+		if planes.is_empty() || planes.len() > 4 || planes.iter().any(|plane| plane.stride == 0) {
+			return Err(Error::Unsupported(
+				"DMA-BUF requires one to four planes with non-zero strides".into(),
+			));
 		}
 		Ok(Self {
 			format,
 			modifier,
-			width,
-			height,
+			width: size.width,
+			height: size.height,
 			planes,
 			color,
 			inner,
@@ -359,11 +368,60 @@ impl DmaBuf {
 	}
 }
 
+/// The format, tiling, and plane layout of an external DMA-BUF.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug)]
+pub(crate) struct DmaBufLayout {
+	/// DRM fourcc describing the pixel format.
+	pub(crate) format: DrmFormat,
+	/// DRM modifier describing memory tiling; defaults to linear.
+	pub(crate) modifier: u64,
+	/// Visible image dimensions.
+	pub(crate) size: Size,
+	/// Plane offsets and row strides, in format order.
+	pub(crate) planes: Vec<DmaBufPlane>,
+	/// Color space of YUV samples, when the producer knows it.
+	pub(crate) color: Option<Color>,
+}
+
+#[cfg(target_os = "linux")]
+impl DmaBufLayout {
+	/// Describe linear planes and set optional tiling and color fields afterward.
+	#[cfg(test)]
+	pub(crate) fn new(format: DrmFormat, size: Size, planes: Vec<DmaBufPlane>) -> Self {
+		Self {
+			format,
+			modifier: 0,
+			size,
+			planes,
+			color: None,
+		}
+	}
+}
+
+#[cfg(target_os = "linux")]
+struct ExternalDmaBuf<T: Send + Sync + 'static> {
+	fd: OwnedFd,
+	_owner: T,
+}
+
+#[cfg(target_os = "linux")]
+impl<T: Send + Sync + 'static> DmaBufFrame for ExternalDmaBuf<T> {
+	fn export(&self) -> std::io::Result<OwnedFd> {
+		self.fd.try_clone()
+	}
+	fn download_i420(&self) -> Result<I420, Error> {
+		Err(Error::Unsupported(
+			"external DMA-BUF surfaces have no CPU download fallback".into(),
+		))
+	}
+}
+
 /// The producer-owned half of a DMA-BUF surface.
 ///
 /// Kept private to the crate so backend lifetimes and download mechanisms do
 /// not become public implementable API. [`DmaBuf`] is the stable consumer seam.
-#[cfg(all(target_os = "linux", feature = "dmabuf"))]
+#[cfg(target_os = "linux")]
 pub(crate) trait DmaBufFrame: Send + Sync {
 	fn export(&self) -> std::io::Result<OwnedFd>;
 	fn download_i420(&self) -> Result<I420, Error>;
@@ -378,7 +436,7 @@ pub(crate) trait DmaBufFrame: Send + Sync {
 ///
 /// ```ignore
 /// match surface {
-///     #[cfg(target_os = "macos")]
+///     #[cfg(any(target_os = "macos", target_os = "ios"))]
 ///     Surface::PixelBuffer(buffer) => draw_metal(buffer),
 ///     other => upload(other.into_i420()?),
 /// }
@@ -389,23 +447,22 @@ pub(crate) trait DmaBufFrame: Send + Sync {
 /// building everywhere.
 #[non_exhaustive]
 pub enum Surface {
-	/// Zero-copy GPU surface (macOS `CVPixelBuffer`), from capture or a
+	/// Zero-copy GPU surface (Apple `CVPixelBuffer`), from capture or a
 	/// VideoToolbox decode.
-	#[cfg(target_os = "macos")]
-	PixelBuffer(macos::PixelBuffer),
+	#[cfg(apple)]
+	PixelBuffer(apple::PixelBuffer),
 	/// Zero-copy GPU texture (Windows Direct3D11 NV12).
 	#[cfg(target_os = "windows")]
 	Texture(d3d11::Texture),
-	/// Zero-copy GPU buffer (Linux CUDA NV12). Produced by the NVDEC decoder or
-	/// a [`cuda::Converter`], consumed in place by the NVENC encoder.
+	/// GPU buffer (Linux CUDA NV12). Produced by the NVDEC decoder or the GPU
+	/// color converter, and scaled on the GPU into the NVENC encoder's input.
 	#[cfg(all(target_os = "linux", feature = "nvidia"))]
 	Cuda(cuda::Frame),
-	/// Vulkan RGBA8 / BGRA8 image imported into CUDA with explicit GPU
-	/// synchronization. A [`cuda::Converter`] turns it into `Cuda` on the GPU.
-	#[cfg(all(target_os = "linux", feature = "nvidia"))]
+	/// External Vulkan RGBA8 / BGRA8 image with explicit GPU synchronization.
+	#[cfg(target_os = "linux")]
 	Vulkan(vulkan::Frame),
 	/// Linux DMA-BUF, exported on access and retained until the last clone drops.
-	#[cfg(all(target_os = "linux", feature = "dmabuf"))]
+	#[cfg(target_os = "linux")]
 	DmaBuf(DmaBuf),
 	/// Zero-copy GPU buffer (Android `AHardwareBuffer`, 4:2:0 8-bit). Produced
 	/// only by the MediaCodec decoder.
@@ -419,15 +476,15 @@ impl Surface {
 	/// The frame width in pixels.
 	pub fn width(&self) -> u32 {
 		match self {
-			#[cfg(target_os = "macos")]
+			#[cfg(apple)]
 			Surface::PixelBuffer(s) => s.width,
 			#[cfg(target_os = "windows")]
 			Surface::Texture(t) => t.width,
 			#[cfg(all(target_os = "linux", feature = "nvidia"))]
 			Surface::Cuda(c) => c.width,
-			#[cfg(all(target_os = "linux", feature = "nvidia"))]
+			#[cfg(target_os = "linux")]
 			Surface::Vulkan(v) => v.width(),
-			#[cfg(all(target_os = "linux", feature = "dmabuf"))]
+			#[cfg(target_os = "linux")]
 			Surface::DmaBuf(d) => d.width,
 			#[cfg(all(target_os = "android", feature = "mediacodec"))]
 			Surface::HardwareBuffer(b) => b.width,
@@ -438,20 +495,53 @@ impl Surface {
 	/// The frame height in pixels.
 	pub fn height(&self) -> u32 {
 		match self {
-			#[cfg(target_os = "macos")]
+			#[cfg(apple)]
 			Surface::PixelBuffer(s) => s.height,
 			#[cfg(target_os = "windows")]
 			Surface::Texture(t) => t.height,
 			#[cfg(all(target_os = "linux", feature = "nvidia"))]
 			Surface::Cuda(c) => c.height,
-			#[cfg(all(target_os = "linux", feature = "nvidia"))]
+			#[cfg(target_os = "linux")]
 			Surface::Vulkan(v) => v.height(),
-			#[cfg(all(target_os = "linux", feature = "dmabuf"))]
+			#[cfg(target_os = "linux")]
 			Surface::DmaBuf(d) => d.height,
 			#[cfg(all(target_os = "android", feature = "mediacodec"))]
 			Surface::HardwareBuffer(b) => b.height,
 			Surface::I420(i) => i.height,
 		}
+	}
+
+	/// A second handle on this picture, which capture keeps to repeat a still
+	/// screen. A GPU surface is retained rather than copied. `None` for an Android
+	/// buffer, which holds a decoder's queue slot and never comes from capture.
+	#[cfg(feature = "capture")]
+	pub(crate) fn retain(&self) -> Option<Self> {
+		Some(match self {
+			#[cfg(apple)]
+			Surface::PixelBuffer(s) => Surface::PixelBuffer(apple::PixelBuffer {
+				buffer: s.buffer.clone(),
+				width: s.width,
+				height: s.height,
+				color: s.color,
+			}),
+			#[cfg(target_os = "windows")]
+			Surface::Texture(t) => Surface::Texture(d3d11::Texture {
+				device: t.device.clone(),
+				texture: t.texture.clone(),
+				width: t.width,
+				height: t.height,
+				color: t.color,
+			}),
+			#[cfg(all(target_os = "linux", feature = "nvidia"))]
+			Surface::Cuda(c) => Surface::Cuda(c.clone()),
+			#[cfg(target_os = "linux")]
+			Surface::Vulkan(v) => Surface::Vulkan(v.clone()),
+			#[cfg(target_os = "linux")]
+			Surface::DmaBuf(d) => Surface::DmaBuf(d.clone()),
+			#[cfg(all(target_os = "android", feature = "mediacodec"))]
+			Surface::HardwareBuffer(_) => return None,
+			Surface::I420(i) => Surface::I420(i.clone()),
+		})
 	}
 
 	/// Convert tightly-packed RGBA (`width * height * 4` bytes, no row padding) to
@@ -466,7 +556,7 @@ impl Surface {
 		size.validate("RGBA frame")?;
 		let expected = size.byte_len(4, "RGBA frame")?;
 		if rgba.len() != expected {
-			return Err(Error::Codec(anyhow::anyhow!(
+			return Err(Error::codec(anyhow::anyhow!(
 				"RGBA buffer is {} bytes, expected {expected} for {size}",
 				rgba.len()
 			)));
@@ -474,7 +564,7 @@ impl Surface {
 		Ok(Surface::I420(I420::from_rgba(
 			rgba,
 			size.width.checked_mul(4).ok_or_else(|| {
-				Error::Codec(anyhow::anyhow!(
+				Error::codec(anyhow::anyhow!(
 					"RGBA frame {size}: row stride is too large to represent"
 				))
 			})?,
@@ -482,25 +572,34 @@ impl Surface {
 		)?))
 	}
 
-	/// A copy scaled to `size`. GPU-backed surfaces stay on the GPU. The pixel
-	/// half of [`Frame::resize`],
+	/// A copy scaled to `size`. GPU-backed surfaces stay on the GPU, except as
+	/// below. The pixel half of [`Frame::resize`],
 	/// which is what you usually want since it carries the timestamp across too.
 	///
 	/// A GPU scaler that a driver refuses falls back to downloading and scaling
-	/// on the CPU where the surface permits readback. Vulkan/CUDA surfaces fail
-	/// instead because their contract forbids CPU pixel access.
+	/// on the CPU where the surface permits readback. A Direct3D 11 texture
+	/// resized along one axis only, such as 1920x1080 to 640x1080, also scales on
+	/// the CPU, because the video processor can corrupt that shape. External
+	/// Vulkan surfaces fail instead because their contract forbids CPU pixel access.
+	///
+	/// The result keeps the source's [`color`](Self::color). An unlabelled source
+	/// means what [`Color::infer`] guesses for its own size, so the result is
+	/// labelled with that: scaling across 576 lines would otherwise change the
+	/// guess without changing the samples.
 	pub fn resize(&self, size: Size, config: &crate::resize::Config) -> Result<Surface, Error> {
+		let output = config.output.resolve(self);
 		// Counts as a use on builds where every GPU arm is compiled out.
-		let _ = config;
+		let _ = output;
 		size.validate("resize to")?;
 
-		Ok(match self {
+		let implied = self
+			.color()
+			.unwrap_or_else(|| Color::infer(Size::new(self.width(), self.height())));
+		let mut resized = match self {
 			Surface::I420(i420) => Surface::I420(i420.resize(size)?),
-			#[cfg(target_os = "macos")]
-			Surface::PixelBuffer(pixels) if config.output == crate::Output::Cpu => {
-				Surface::I420(pixels.download_i420()?.resize(size)?)
-			}
-			#[cfg(target_os = "macos")]
+			#[cfg(apple)]
+			Surface::PixelBuffer(pixels) if output == crate::Output::Cpu => Surface::I420(pixels.download_i420()?.resize(size)?),
+			#[cfg(apple)]
 			Surface::PixelBuffer(pixels) => match pixels.resize(size.width, size.height) {
 				Ok(scaled) => Surface::PixelBuffer(scaled),
 				// A transfer session or pool can fail on older hardware. Keep the
@@ -512,7 +611,7 @@ impl Surface {
 				}
 			},
 			#[cfg(all(target_os = "linux", feature = "nvidia"))]
-			Surface::Cuda(cuda) if config.output == crate::Output::Cpu => Surface::I420(cuda.download_i420()?.resize(size)?),
+			Surface::Cuda(cuda) if output == crate::Output::Cpu => Surface::I420(cuda.download_i420()?.resize(size)?),
 			#[cfg(all(target_os = "linux", feature = "nvidia"))]
 			Surface::Cuda(cuda) => match cuda.resize(size) {
 				Ok(scaled) => Surface::Cuda(scaled),
@@ -524,14 +623,18 @@ impl Surface {
 					Surface::I420(cuda.download_i420()?.resize(size)?)
 				}
 			},
-			#[cfg(all(target_os = "linux", feature = "nvidia"))]
+			#[cfg(target_os = "linux")]
 			Surface::Vulkan(_) => {
 				return Err(Error::Unsupported(
-					"Vulkan/CUDA surfaces require a GPU consumer and cannot be resized or downloaded".into(),
+					"External Vulkan surfaces require a GPU consumer and cannot be resized or downloaded".into(),
 				));
 			}
 			#[cfg(target_os = "windows")]
-			Surface::Texture(texture) if config.output == crate::Output::Cpu => {
+			Surface::Texture(texture) if output == crate::Output::Cpu => Surface::I420(texture.download_i420()?.resize(size)?),
+			// The video processor can corrupt a resize along one axis, so that
+			// shape always scales on the CPU, without the warning below.
+			#[cfg(target_os = "windows")]
+			Surface::Texture(texture) if processor::Plan::one_axis(Size::new(texture.width, texture.height), size) => {
 				Surface::I420(texture.download_i420()?.resize(size)?)
 			}
 			#[cfg(target_os = "windows")]
@@ -551,17 +654,24 @@ impl Surface {
 			// encoder to import. If VA-API is missing or refuses the buffer,
 			// download and resize on the CPU.
 			#[cfg(all(target_os = "linux", feature = "vaapi"))]
-			Surface::DmaBuf(buffer) if config.output == crate::Output::Native => match vaapi::resize(buffer, size) {
-				Ok(scaled) => Surface::DmaBuf(scaled),
-				Err(err) => {
-					static WARN_ONCE: std::sync::Once = std::sync::Once::new();
-					WARN_ONCE.call_once(|| tracing::warn!(%err, "GPU resize failed; falling back to the CPU"));
-					Surface::I420(buffer.inner.download_i420()?.resize(size)?)
+			Surface::DmaBuf(buffer) if output == crate::Output::Native => {
+				match vaapi::resize(buffer, size, config.device.render()) {
+					Ok(scaled) => Surface::DmaBuf(scaled),
+					Err(err) => {
+						static WARN_ONCE: std::sync::Once = std::sync::Once::new();
+						WARN_ONCE.call_once(|| tracing::warn!(%err, "GPU resize failed; falling back to the CPU"));
+						Surface::I420(buffer.inner.download_i420()?.resize(size)?)
+					}
 				}
-			},
-			#[allow(unreachable_patterns)]
+			}
+			#[allow(
+				unreachable_patterns,
+				reason = "the other surfaces exist only on some platforms and features"
+			)]
 			other => Surface::I420(other.to_i420()?.into_owned().resize(size)?),
-		})
+		};
+		resized.label(implied);
+		Ok(resized)
 	}
 
 	/// The pixels as tightly-packed I420 (YUV 4:2:0): Y (`width * height` bytes),
@@ -569,12 +679,15 @@ impl Surface {
 	///
 	/// Free for `Surface::I420`; downloads native GPU surfaces that permit
 	/// readback, so it is the universal arm of a `match` on every other
-	/// platform. A Vulkan/CUDA surface returns [`Error::Unsupported`] because
+	/// platform. A external Vulkan surface returns [`Error::Unsupported`] because
 	/// its contract deliberately exposes no CPU pixel path.
 	pub fn into_i420(self) -> Result<I420, Error> {
 		match self {
 			Surface::I420(i420) => Ok(i420),
-			#[allow(unreachable_patterns)]
+			#[allow(
+				unreachable_patterns,
+				reason = "the other surfaces exist only on some platforms and features"
+			)]
 			other => Ok(other.to_i420()?.into_owned()),
 		}
 	}
@@ -582,22 +695,11 @@ impl Surface {
 	/// Convert to owned, tightly packed RGBA8 pixels on the CPU.
 	///
 	/// Native GPU surfaces that permit readback are downloaded first; CPU I420 is
-	/// converted directly. Vulkan/CUDA surfaces return [`Error::Unsupported`].
+	/// converted directly. External Vulkan surfaces return [`Error::Unsupported`].
 	/// The conversion honors [`color`](Self::color) and otherwise falls back to
 	/// [`Color::infer`].
 	pub fn to_rgba(&self, config: &crate::convert::Config) -> Result<crate::convert::Rgba, Error> {
 		crate::convert::rgba(self, config)
-	}
-
-	/// Convert to owned, tightly packed BGRA8 pixels on the CPU.
-	///
-	/// The same conversion as [`to_rgba`](Self::to_rgba) with red and blue
-	/// exchanged. Reach for it when the destination wants that order, which is
-	/// most of them: GPUI's `RenderImage`, Direct2D, and Win32 generally. Doing
-	/// it here is one pass over the frame; converting to RGBA and swapping the
-	/// channels afterwards is two.
-	pub fn to_bgra(&self, config: &crate::convert::Config) -> Result<crate::convert::Bgra, Error> {
-		crate::convert::bgra(self, config)
 	}
 
 	/// The pixels as a CoreVideo pixel buffer, the mirror of
@@ -605,72 +707,100 @@ impl Surface {
 	///
 	/// Free for `Surface::PixelBuffer` (a retain, staying on the GPU);
 	/// a CPU frame is uploaded into a fresh buffer, so this always yields something
-	/// drawable rather than making you write the upload. Wrap it in a
-	/// `CVMetalTextureCache` to render it.
+	/// drawable rather than making you write the upload. Wrap its
+	/// [`buffer`](apple::PixelBuffer::buffer) in a `CVMetalTextureCache` to render it.
 	///
 	/// Check `CVPixelBufferGetPixelFormatType` before sampling: a hardware decode
 	/// gives NV12 (bi-planar), an uploaded CPU frame planar I420.
 	///
 	/// A decoded buffer comes from the decoder's pool, so holding many frames holds
 	/// pool slots and eventually stalls decoding. Draw and drop.
-	#[cfg(target_os = "macos")]
-	pub fn into_pixel_buffer(
-		self,
-	) -> Result<objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>, Error> {
+	#[cfg(apple)]
+	pub fn into_pixel_buffer(self) -> Result<apple::PixelBuffer, Error> {
 		match self {
-			Surface::PixelBuffer(pixels) => Ok(pixels.buffer),
-			Surface::I420(i420) => macos::upload_i420(&i420),
+			Surface::PixelBuffer(pixels) => Ok(pixels),
+			Surface::I420(i420) => {
+				let mut pixels = apple::PixelBuffer::new(apple::upload_i420(&i420)?, i420.width, i420.height);
+				pixels.color = i420.color;
+				Ok(pixels)
+			}
 		}
 	}
 
 	/// The color space these samples are in, when it is known rather than
-	/// guessed. `None` for a GPU surface whose format names none, and for pixels
-	/// that merely passed through without anything naming their space.
+	/// guessed. A decoded frame carries its stream's; `None` for pixels that
+	/// merely passed through without anything naming their space, a camera's raw
+	/// YUYV among them.
 	///
-	/// Worth reading before encoding pixels you resized: [`resize`](Self::resize)
-	/// carries the space across, so a frame scaled past 576 lines no longer
-	/// matches what an encoder sized for the result would infer. Pass this to
+	/// Worth reading before encoding pixels you resized or decoded: they keep
+	/// their source's space, which need not match what an encoder sized for them
+	/// would infer. Pass this to
 	/// [`encode::Config::color`](crate::encode::Config::color) to keep the label
-	/// honest.
+	/// honest; the encoder refuses a frame that disagrees with it.
 	pub fn color(&self) -> Option<Color> {
 		match self {
-			#[cfg(target_os = "macos")]
+			#[cfg(apple)]
 			Surface::PixelBuffer(s) => s.color(),
 			#[cfg(target_os = "windows")]
 			Surface::Texture(texture) => texture.color,
 			#[cfg(all(target_os = "linux", feature = "nvidia"))]
 			Surface::Cuda(c) => c.color(),
-			#[cfg(all(target_os = "linux", feature = "nvidia"))]
+			#[cfg(target_os = "linux")]
 			Surface::Vulkan(_) => None,
-			#[cfg(all(target_os = "linux", feature = "dmabuf"))]
+			#[cfg(target_os = "linux")]
 			Surface::DmaBuf(d) => d.color,
 			#[cfg(all(target_os = "android", feature = "mediacodec"))]
-			Surface::HardwareBuffer(_) => None,
+			Surface::HardwareBuffer(b) => b.color,
 			Surface::I420(i) => i.color(),
 		}
+	}
+
+	/// Name the space of a surface that names none, leaving one that does alone.
+	///
+	/// For what the crate knows and the surface cannot carry on its own: the
+	/// stream a decoder read, or the size a frame had before a resize. A CoreVideo
+	/// buffer's attachment names only the matrix, so a label overrides it; an
+	/// external Vulkan image is RGB and takes none.
+	pub(crate) fn label(&mut self, color: Color) {
+		let slot = match self {
+			#[cfg(apple)]
+			Surface::PixelBuffer(buffer) => &mut buffer.color,
+			#[cfg(target_os = "windows")]
+			Surface::Texture(texture) => &mut texture.color,
+			#[cfg(all(target_os = "linux", feature = "nvidia"))]
+			Surface::Cuda(cuda) => &mut cuda.color,
+			#[cfg(target_os = "linux")]
+			Surface::Vulkan(_) => return,
+			#[cfg(target_os = "linux")]
+			Surface::DmaBuf(buffer) => &mut buffer.color,
+			#[cfg(all(target_os = "android", feature = "mediacodec"))]
+			Surface::HardwareBuffer(buffer) => &mut buffer.color,
+			Surface::I420(i420) => &mut i420.color,
+		};
+		slot.get_or_insert(color);
 	}
 
 	/// A CPU I420 view, downloading a GPU frame only if necessary.
 	///
 	/// Borrowed for `Surface::I420`, owned for a GPU surface that permits
-	/// readback, and unsupported for Vulkan/CUDA. The borrowing counterpart to
+	/// readback, and unsupported for external Vulkan. The borrowing counterpart to
 	/// [`into_i420`](Self::into_i420), for a
 	/// caller that cannot give up the surface: a publisher's preview frame is
 	/// shared with every rendition's encoder, so its `Arc` never has a refcount
 	/// of one and no consuming exit is reachable from it.
 	pub fn to_i420(&self) -> Result<Cow<'_, I420>, Error> {
 		match self {
-			#[cfg(target_os = "macos")]
+			#[cfg(apple)]
 			Surface::PixelBuffer(s) => Ok(Cow::Owned(s.download_i420()?)),
 			#[cfg(target_os = "windows")]
 			Surface::Texture(t) => Ok(Cow::Owned(t.download_i420()?)),
 			#[cfg(all(target_os = "linux", feature = "nvidia"))]
 			Surface::Cuda(c) => Ok(Cow::Owned(c.download_i420()?)),
-			#[cfg(all(target_os = "linux", feature = "nvidia"))]
+			#[cfg(target_os = "linux")]
 			Surface::Vulkan(_) => Err(Error::Unsupported(
-				"Vulkan/CUDA surfaces have no CPU mapping or download fallback".into(),
+				"External Vulkan surfaces have no CPU mapping or download fallback".into(),
 			)),
-			#[cfg(all(target_os = "linux", feature = "dmabuf"))]
+			#[cfg(target_os = "linux")]
 			Surface::DmaBuf(d) => Ok(Cow::Owned(d.inner.download_i420()?)),
 			#[cfg(all(target_os = "android", feature = "mediacodec"))]
 			Surface::HardwareBuffer(b) => Ok(Cow::Owned(b.download_i420()?)),
@@ -705,7 +835,7 @@ impl I420 {
 		size.validate("I420")?;
 		let expected = Self::len(size)?;
 		if data.len() != expected {
-			return Err(Error::Codec(anyhow::anyhow!(
+			return Err(Error::codec(anyhow::anyhow!(
 				"I420 {size} needs {expected} bytes, got {}",
 				data.len()
 			)));
@@ -766,7 +896,7 @@ impl I420 {
 		size.validate("I420")?;
 		let luma = size.byte_len(1, "I420")?;
 		luma.checked_add(luma / 2)
-			.ok_or_else(|| Error::Codec(anyhow::anyhow!("I420 {size}: byte length is too large to represent")))
+			.ok_or_else(|| Error::codec(anyhow::anyhow!("I420 {size}: byte length is too large to represent")))
 	}
 
 	/// Convert RGBA (`stride` bytes per row, >= `width * 4`) to I420 in
@@ -780,16 +910,15 @@ impl I420 {
 		let (range, matrix) = color.yuv();
 		let mut planar = YuvPlanarImageMut::alloc(width, height, YuvChromaSubsampling::Yuv420);
 		rgba_to_yuv420(&mut planar, rgba, stride, range, matrix, YuvConversionMode::Balanced)
-			.map_err(|e| Error::Codec(anyhow::anyhow!("rgba_to_yuv420 failed for {width}x{height}: {e}")))?;
+			.map_err(|e| Error::codec(anyhow::anyhow!("rgba_to_yuv420 failed for {width}x{height}: {e}")))?;
 		Self::pack(&planar, size, Some(color))
 	}
 
 	/// Convert BGRA to I420 in [`Color::infer`]'s color space for this size.
 	/// `stride` is the source row pitch in bytes (>= `width * 4`), so a padded
-	/// surface maps directly. Used by the screen-capture paths: Windows Desktop
-	/// Duplication (BGRA staging texture) and Linux PipeWire (BGRx/BGRA
-	/// shared-memory buffers).
-	#[cfg(any(target_os = "windows", all(target_os = "linux", feature = "pipewire")))]
+	/// surface maps directly. Used by PipeWire capture's BGRx/BGRA shared-memory
+	/// buffers.
+	#[cfg(all(target_os = "linux", feature = "pipewire"))]
 	pub(crate) fn from_bgra(bgra: &[u8], stride: u32, size: Size) -> Result<Self, Error> {
 		use yuv::bgra_to_yuv420;
 
@@ -799,7 +928,7 @@ impl I420 {
 		let (range, matrix) = color.yuv();
 		let mut planar = YuvPlanarImageMut::alloc(width, height, YuvChromaSubsampling::Yuv420);
 		bgra_to_yuv420(&mut planar, bgra, stride, range, matrix, YuvConversionMode::Balanced)
-			.map_err(|e| Error::Codec(anyhow::anyhow!("bgra_to_yuv420 failed for {width}x{height}: {e}")))?;
+			.map_err(|e| Error::codec(anyhow::anyhow!("bgra_to_yuv420 failed for {width}x{height}: {e}")))?;
 		Self::pack(&planar, size, Some(color))
 	}
 
@@ -808,7 +937,10 @@ impl I420 {
 	/// strides, which a decoder may pad wider than the visible width. Used by the
 	/// software H.264 decode backend, whose `DecodedYUV` exposes strided planes.
 	/// Width and height must be even (4:2:0 chroma).
-	#[cfg_attr(not(feature = "openh264"), allow(dead_code))]
+	#[cfg_attr(
+		not(feature = "openh264"),
+		allow(dead_code, reason = "only the `openh264` feature uses it")
+	)]
 	pub(crate) fn from_planes(
 		y: &[u8],
 		u: &[u8],
@@ -822,18 +954,18 @@ impl I420 {
 		let (w, h) = (width as usize, height as usize);
 		let (cw, ch) = (w / 2, h / 2);
 		if y_stride < w || uv_stride < cw {
-			return Err(Error::Codec(anyhow::anyhow!(
+			return Err(Error::codec(anyhow::anyhow!(
 				"I420 {size}: strides {y_stride}/{uv_stride} are smaller than plane widths {w}/{cw}"
 			)));
 		}
 		let y_need = y_stride
 			.checked_mul(h)
-			.ok_or_else(|| Error::Codec(anyhow::anyhow!("I420 {size}: luma plane length overflows")))?;
+			.ok_or_else(|| Error::codec(anyhow::anyhow!("I420 {size}: luma plane length overflows")))?;
 		let uv_need = uv_stride
 			.checked_mul(ch)
-			.ok_or_else(|| Error::Codec(anyhow::anyhow!("I420 {size}: chroma plane length overflows")))?;
+			.ok_or_else(|| Error::codec(anyhow::anyhow!("I420 {size}: chroma plane length overflows")))?;
 		if y.len() < y_need || u.len() < uv_need || v.len() < uv_need {
-			return Err(Error::Codec(anyhow::anyhow!(
+			return Err(Error::codec(anyhow::anyhow!(
 				"I420 {size}: source planes are shorter than their declared strides"
 			)));
 		}
@@ -867,7 +999,7 @@ impl I420 {
 		size.validate("RGB frame")?;
 		let Size { width, height } = size;
 		let stride = width.checked_mul(3).ok_or_else(|| {
-			Error::Codec(anyhow::anyhow!(
+			Error::codec(anyhow::anyhow!(
 				"RGB frame {size}: row stride is too large to represent"
 			))
 		})?;
@@ -875,7 +1007,7 @@ impl I420 {
 		let (range, matrix) = color.yuv();
 		let mut planar = YuvPlanarImageMut::alloc(width, height, YuvChromaSubsampling::Yuv420);
 		rgb_to_yuv420(&mut planar, rgb, stride, range, matrix, YuvConversionMode::Balanced)
-			.map_err(|e| Error::Codec(anyhow::anyhow!("rgb_to_yuv420 failed for {width}x{height}: {e}")))?;
+			.map_err(|e| Error::codec(anyhow::anyhow!("rgb_to_yuv420 failed for {width}x{height}: {e}")))?;
 		Self::pack(&planar, size, Some(color))
 	}
 
@@ -893,12 +1025,12 @@ impl I420 {
 		let mut decoder = zune_jpeg::JpegDecoder::new(ZCursor::new(jpeg));
 		let rgb = decoder
 			.decode()
-			.map_err(|e| Error::Codec(anyhow::anyhow!("MJPEG decode: {e:?}")))?;
+			.map_err(|e| Error::codec(anyhow::anyhow!("MJPEG decode: {e:?}")))?;
 		let (w, h) = decoder
 			.dimensions()
-			.ok_or_else(|| Error::Codec(anyhow::anyhow!("MJPEG frame had no dimensions")))?;
+			.ok_or_else(|| Error::codec(anyhow::anyhow!("MJPEG frame had no dimensions")))?;
 		if w as u32 != size.width || h as u32 != size.height {
-			return Err(Error::Codec(anyhow::anyhow!(
+			return Err(Error::codec(anyhow::anyhow!(
 				"MJPEG frame is {w}x{h}, not the negotiated {size}"
 			)));
 		}
@@ -922,7 +1054,7 @@ impl I420 {
 			height,
 		};
 		yuyv422_to_yuv420(&mut planar, &packed)
-			.map_err(|e| Error::Codec(anyhow::anyhow!("yuyv422_to_yuv420 failed for {width}x{height}: {e}")))?;
+			.map_err(|e| Error::codec(anyhow::anyhow!("yuyv422_to_yuv420 failed for {width}x{height}: {e}")))?;
 		// A chroma resample, not a color conversion: these samples are in
 		// whatever space the camera produced, which the caller names if it can.
 		Self::pack(&planar, size, None)
@@ -943,7 +1075,7 @@ impl I420 {
 		let chroma = luma / 4;
 		let need = Self::len(size)?;
 		if nv12.len() < need {
-			return Err(Error::Codec(anyhow::anyhow!(
+			return Err(Error::codec(anyhow::anyhow!(
 				"NV12 buffer too small: {} < {need} for {width}x{height}",
 				nv12.len()
 			)));
@@ -990,12 +1122,12 @@ impl I420 {
 		             dh: u32|
 		 -> Result<(), Error> {
 			let src = ImageRef::new(sw, sh, src, PixelType::U8)
-				.map_err(|e| Error::Codec(anyhow::anyhow!("resize source: {e}")))?;
+				.map_err(|e| Error::codec(anyhow::anyhow!("resize source: {e}")))?;
 			let mut dst = Image::from_slice_u8(dw, dh, dst, PixelType::U8)
-				.map_err(|e| Error::Codec(anyhow::anyhow!("resize destination: {e}")))?;
+				.map_err(|e| Error::codec(anyhow::anyhow!("resize destination: {e}")))?;
 			resizer
 				.resize(&src, &mut dst, &options)
-				.map_err(|e| Error::Codec(anyhow::anyhow!("resize: {e}")))
+				.map_err(|e| Error::codec(anyhow::anyhow!("resize: {e}")))
 		};
 
 		let Size { width, height } = size;
@@ -1092,14 +1224,14 @@ pub(crate) fn deinterleave_uv(uv: &[u8], u: &mut [u8], v: &mut [u8]) {
 /// once, while a rendition ladder resizes on a thread per rung. So each key owns
 /// a serialized value, rungs share rather than contend, and a long-lived process
 /// does not retain every size it has ever seen.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(apple, target_os = "windows"))]
 struct Cache<K, T> {
 	values: std::collections::HashMap<K, std::sync::Arc<std::sync::Mutex<T>>>,
 	order: std::collections::VecDeque<K>,
 	capacity: usize,
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(apple, target_os = "windows"))]
 impl<K: Clone + Eq + std::hash::Hash, T> Cache<K, T> {
 	fn new(capacity: usize) -> Self {
 		Self {
@@ -1149,7 +1281,7 @@ impl<K: Clone + Eq + std::hash::Hash, T> Cache<K, T> {
 	}
 }
 
-#[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
+#[cfg(all(test, any(apple, target_os = "windows")))]
 mod cache_tests {
 	use super::Cache;
 
@@ -1218,13 +1350,14 @@ pub mod android {
 	//! Android graphics surfaces: the [`HardwareBuffer`] behind
 	//! `Surface::HardwareBuffer`, plus the read-back to CPU I420.
 
+	use std::ffi::c_void;
+	use std::ptr::NonNull;
 	use std::sync::Arc;
 
-	use ndk::hardware_buffer::HardwareBufferRef;
 	use ndk::media::image_reader::{Image, ImageReader};
 
 	use super::I420;
-	use crate::{Error, Size};
+	use crate::{Color, Error, Size};
 
 	// Plane indices of an `AIMAGE_FORMAT_YUV_420_888` image. The format always
 	// reports three planes in this order, whether the device laid the picture out
@@ -1277,32 +1410,55 @@ pub mod android {
 		/// decoder has to keep the reader alive too.
 		_reader: Arc<Reader>,
 		image: Image,
+		/// The image's own `AHardwareBuffer`, borrowed: valid while `image` is.
+		buffer: NonNull<c_void>,
 		pub(crate) left: u32,
 		pub(crate) top: u32,
 		pub(crate) width: u32,
 		pub(crate) height: u32,
+		/// The space the samples are in, from the stream the decoder read.
+		pub(crate) color: Option<Color>,
 	}
 
 	// SAFETY: an `AImage` is an owned handle to one buffer-queue slot, so it is not
 	// tied to the thread that acquired it. Every method here is a read
-	// (`AImage_getPlane*`, `AImage_getHardwareBuffer`) of an image nothing else can
-	// reach: the decoder acquires it and hands ownership straight out, and it is
-	// never re-acquired. The reader alongside it carries its own assertion. `Sync`
-	// is load-bearing the same way it is for the macOS pixel buffer, since
+	// (`AImage_getPlane*`) of an image nothing else can reach: the decoder acquires
+	// it and hands ownership straight out, and it is never re-acquired. The cached
+	// `AHardwareBuffer*` is the image's own, only ever handed out, and valid for as
+	// long as the image is. The reader alongside it carries its own assertion. `Sync`
+	// is load-bearing the same way it is for the CoreVideo pixel buffer, since
 	// moq-transcode fans decoded frames out as `Arc<Frame>`.
 	unsafe impl Send for HardwareBuffer {}
 	unsafe impl Sync for HardwareBuffer {}
 
 	impl HardwareBuffer {
-		pub(crate) fn new(reader: Arc<Reader>, image: Image, left: u32, top: u32, width: u32, height: u32) -> Self {
-			Self {
+		/// Fails when the image has no hardware buffer behind it, which is what a
+		/// reader created without hardware buffer usage reports.
+		pub(crate) fn new(
+			reader: Arc<Reader>,
+			image: Image,
+			left: u32,
+			top: u32,
+			width: u32,
+			height: u32,
+		) -> Result<Self, Error> {
+			// The getter borrows: the handle belongs to the image and lives as long as it.
+			let buffer = image
+				.hardware_buffer()
+				.map_err(|e| Error::codec(anyhow::anyhow!("AImage_getHardwareBuffer failed: {e}")))?;
+			let buffer = NonNull::new(buffer.as_ptr())
+				.expect("AImage_getHardwareBuffer never returns null")
+				.cast();
+			Ok(Self {
 				_reader: reader,
 				image,
+				buffer,
 				left,
 				top,
 				width,
 				height,
-			}
+				color: None,
+			})
 		}
 
 		/// The visible picture's horizontal offset within the hardware buffer.
@@ -1325,29 +1481,19 @@ pub mod android {
 			self.height
 		}
 
-		/// The `AHardwareBuffer` holding the pixels, with a reference acquired for
-		/// the caller, to import as a GL image (`EGL_ANDROID_image_native_buffer`) or
-		/// a Vulkan one (`VK_ANDROID_external_memory_android_hardware_buffer`).
+		/// The borrowed `AHardwareBuffer*` holding the pixels, valid while this is
+		/// held, to import as a GL image (`EGL_ANDROID_image_native_buffer`) or a
+		/// Vulkan one (`VK_ANDROID_external_memory_android_hardware_buffer`).
 		///
-		/// The reference keeps the allocation alive, but only this surface keeps the
-		/// *picture* in it: dropping the surface returns the slot to the decoder,
-		/// which writes the next picture over the same memory. Sample the visible
-		/// rectangle reported by [`left`](Self::left), [`top`](Self::top),
+		/// A raw pointer, so this crate's NDK bindings are not part of its API. Call
+		/// `AHardwareBuffer_acquire` to keep the allocation past this surface, but
+		/// only this surface keeps the *picture* in it: dropping it returns the slot
+		/// to the decoder, which writes the next picture over the same memory. Sample
+		/// the visible rectangle reported by [`left`](Self::left), [`top`](Self::top),
 		/// [`width`](Self::width), and [`height`](Self::height) while you still hold
 		/// the surface.
-		///
-		/// # Errors
-		///
-		/// Fails when the image has no hardware buffer behind it, which is what a
-		/// software `ImageReader` allocation reports.
-		pub fn buffer(&self) -> Result<HardwareBufferRef, Error> {
-			let buffer = self
-				.image
-				.hardware_buffer()
-				.map_err(|e| Error::Codec(anyhow::anyhow!("AImage_getHardwareBuffer failed: {e}")))?;
-			// The getter borrows: it hands back the image's own handle without
-			// touching the refcount, so the caller needs a reference of its own.
-			Ok(buffer.acquire())
+		pub fn buffer(&self) -> NonNull<c_void> {
+			self.buffer
 		}
 
 		/// Read the picture back to packed I420 (the CPU path).
@@ -1375,14 +1521,14 @@ pub mod android {
 				width: self.width,
 				height: self.height,
 				data,
-				color: None,
+				color: self.color,
 			})
 		}
 
 		/// One plane's bytes and the two strides needed to walk them.
 		fn plane(&self, index: i32) -> Result<Plane<'_>, Error> {
 			let fail = |what: &str, e: ndk::media_error::MediaError| {
-				Error::Codec(anyhow::anyhow!("AImage_getPlane{what} failed for plane {index}: {e}"))
+				Error::codec(anyhow::anyhow!("AImage_getPlane{what} failed for plane {index}: {e}"))
 			};
 			Ok(Plane {
 				data: self.image.plane_data(index).map_err(|e| fail("Data", e))?,
@@ -1423,9 +1569,9 @@ pub mod android {
 						.and_then(|col| offset.checked_add(col))
 				})
 				.and_then(|offset| offset.checked_add(1))
-				.ok_or_else(|| Error::Codec(anyhow::anyhow!("image plane strides overflow the address space")))?;
+				.ok_or_else(|| Error::codec(anyhow::anyhow!("image plane strides overflow the address space")))?;
 			if self.data.len() < needed {
-				return Err(Error::Codec(anyhow::anyhow!(
+				return Err(Error::codec(anyhow::anyhow!(
 					"image plane is {} bytes, needs {needed} for {width}x{height} at ({left}, {top}), row stride {}, and pixel stride {}",
 					self.data.len(),
 					self.row,
@@ -1467,9 +1613,9 @@ pub mod android {
 	}
 }
 
-#[cfg(target_os = "macos")]
-pub mod macos {
-	//! macOS CoreVideo surfaces: the [`PixelBuffer`] behind
+#[cfg(apple)]
+pub mod apple {
+	//! CoreVideo surfaces on macOS and iOS: the [`PixelBuffer`] behind
 	//! `Surface::PixelBuffer`, GPU resize, and download/upload between it and CPU
 	//! I420.
 
@@ -1481,10 +1627,11 @@ pub mod macos {
 	use objc2_core_foundation::{CFDictionary, CFNumber, CFNumberType, CFRetained, CFString};
 	use objc2_core_video::{
 		CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane,
-		CVPixelBufferGetPixelFormatType, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferPool,
-		CVPixelBufferUnlockBaseAddress, kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
-		kCVImageBufferYCbCrMatrixKey, kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey,
-		kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+		CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType, CVPixelBufferGetPlaneCount,
+		CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferPool, CVPixelBufferUnlockBaseAddress,
+		kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVImageBufferYCbCrMatrixKey,
+		kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferPixelFormatTypeKey,
+		kCVPixelBufferWidthKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
 		kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr8Planar,
 	};
 	use objc2_video_toolbox::VTPixelTransferSession;
@@ -1511,6 +1658,9 @@ pub mod macos {
 		pub(crate) buffer: CFRetained<CVPixelBuffer>,
 		pub(crate) width: u32,
 		pub(crate) height: u32,
+		/// The space the decoder read from the stream's VUI, which names the
+		/// primaries and transfer the matrix attachment leaves out.
+		pub(crate) color: Option<Color>,
 	}
 
 	// SAFETY: CVPixelBuffer is a reference-counted CoreFoundation wrapper around
@@ -1526,10 +1676,12 @@ pub mod macos {
 	unsafe impl Sync for PixelBuffer {}
 
 	impl PixelBuffer {
-		/// The underlying CoreVideo buffer, to hand to Metal or another CoreVideo
-		/// consumer. Borrowing keeps it on the GPU.
-		pub fn buffer(&self) -> &CVPixelBuffer {
-			&self.buffer
+		/// The borrowed `CVPixelBufferRef`, to hand to Metal or another CoreVideo
+		/// consumer, valid while this is held. Borrowing keeps it on the GPU.
+		///
+		/// A raw pointer, so this crate's CoreVideo bindings are not part of its API.
+		pub fn buffer(&self) -> NonNull<c_void> {
+			NonNull::from(&*self.buffer).cast()
 		}
 
 		/// The buffer width in pixels.
@@ -1543,7 +1695,12 @@ pub mod macos {
 		}
 
 		pub(crate) fn new(buffer: CFRetained<CVPixelBuffer>, width: u32, height: u32) -> Self {
-			Self { buffer, width, height }
+			Self {
+				buffer,
+				width,
+				height,
+				color: None,
+			}
 		}
 
 		/// Scale into an NV12 buffer owned by the destination-size pool.
@@ -1551,13 +1708,13 @@ pub mod macos {
 			let scaler = {
 				let mut scalers = SCALERS
 					.lock()
-					.map_err(|_| Error::Codec(anyhow::anyhow!("pixel-transfer scaler cache lock poisoned")))?;
+					.map_err(|_| Error::codec(anyhow::anyhow!("pixel-transfer scaler cache lock poisoned")))?;
 				scalers.get_or_insert_with((width, height), || Scaler::new(width, height))?
 			};
 
 			let result = scaler
 				.lock()
-				.map_err(|_| Error::Codec(anyhow::anyhow!("pixel-transfer scaler lock poisoned")))?
+				.map_err(|_| Error::codec(anyhow::anyhow!("pixel-transfer scaler lock poisoned")))?
 				.resize(self);
 			drop(scaler);
 			if let Ok(mut scalers) = SCALERS.lock() {
@@ -1586,29 +1743,30 @@ pub mod macos {
 			// Compare against the constants rather than the string literals: these
 			// are CFString identities Apple owns, not values we should spell out.
 			if name == unsafe { kCVImageBufferYCbCrMatrix_ITU_R_709_2 } {
-				Color::Bt709Limited
+				Color::BT709
 			} else if name == unsafe { kCVImageBufferYCbCrMatrix_ITU_R_601_4 } {
-				Color::Bt601Limited
+				Color::BT601
 			} else {
-				// BT.2020 and the P3 matrices land here. We have no variant for them,
-				// so the size guess is the least wrong answer available.
+				// BT.2020 and the P3 matrices land here. A decoded buffer carries the
+				// decoder's label instead, so only an unlabelled one guesses.
 				inferred
 			}
 		}
 
-		/// The color space these samples are in: the matrix from the buffer's
-		/// attachment paired with the range its pixel format names. `None` for a
-		/// format that names neither.
+		/// The color space these samples are in: the decoder's label, or else the
+		/// matrix from the buffer's attachment, paired with the range its pixel
+		/// format names (VideoToolbox converts to the format it was asked for).
+		/// `None` for a format that names no range.
 		pub(crate) fn color(&self) -> Option<Color> {
 			let format = CVPixelBufferGetPixelFormatType(&self.buffer);
-			let limited = if format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
-				true
+			let range = if format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
+				crate::color::Range::Limited
 			} else if format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange {
-				false
+				crate::color::Range::Full
 			} else {
 				return None;
 			};
-			Some(self.matrix().with_range(limited))
+			Some(self.color.unwrap_or_else(|| self.matrix()).with_range(range))
 		}
 
 		/// Download an NV12 surface to packed I420 (the CPU encode path).
@@ -1622,7 +1780,7 @@ pub mod macos {
 			if format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
 				&& format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
 			{
-				return Err(Error::Codec(anyhow::anyhow!(
+				return Err(Error::codec(anyhow::anyhow!(
 					"cannot download pixel format {format:#x}; expected NV12"
 				)));
 			}
@@ -1632,21 +1790,14 @@ pub mod macos {
 			let (w, h) = (self.width as usize, self.height as usize);
 			let (cw, ch) = (w / 2, h / 2);
 
-			let status = unsafe { CVPixelBufferLockBaseAddress(&self.buffer, LOCK_READ_ONLY) };
-			if status != 0 {
-				return Err(Error::Codec(anyhow::anyhow!(
-					"CVPixelBufferLockBaseAddress failed: {status}"
-				)));
-			}
-			let _guard = UnlockGuard(&self.buffer);
+			let locked = Locked::new(&self.buffer, LOCK_READ_ONLY)?;
 
 			let mut data = vec![0u8; I420::len(Size::new(self.width, self.height))?];
 			let (luma, chroma) = data.split_at_mut(w * h);
 			let (u_plane, v_plane) = chroma.split_at_mut(cw * ch);
 
 			// Plane 0: Y, copied row by row honoring stride.
-			let y_base = CVPixelBufferGetBaseAddressOfPlane(&self.buffer, 0) as *const u8;
-			let y_stride = CVPixelBufferGetBytesPerRowOfPlane(&self.buffer, 0);
+			let (y_base, y_stride) = locked.plane(0, w, h)?;
 			for row in 0..h {
 				unsafe {
 					ptr::copy_nonoverlapping(y_base.add(row * y_stride), luma[row * w..].as_mut_ptr(), w);
@@ -1654,8 +1805,7 @@ pub mod macos {
 			}
 
 			// Plane 1: interleaved UV -> split into U and V.
-			let uv_base = CVPixelBufferGetBaseAddressOfPlane(&self.buffer, 1) as *const u8;
-			let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(&self.buffer, 1);
+			let (uv_base, uv_stride) = locked.plane(1, cw * 2, ch)?;
 			for row in 0..ch {
 				let src = unsafe { uv_base.add(row * uv_stride) };
 				for col in 0..cw {
@@ -1697,7 +1847,7 @@ pub mod macos {
 			let session = NonNull::new(session_ptr)
 				.filter(|_| status == 0)
 				.map(|ptr| unsafe { CFRetained::from_raw(ptr) })
-				.ok_or_else(|| Error::Codec(anyhow::anyhow!("VTPixelTransferSessionCreate failed: {status}")))?;
+				.ok_or_else(|| Error::codec(anyhow::anyhow!("VTPixelTransferSessionCreate failed: {status}")))?;
 
 			let attributes = pool_attributes(width, height)?;
 			let mut pool_ptr: *mut CVPixelBufferPool = std::ptr::null_mut();
@@ -1712,7 +1862,7 @@ pub mod macos {
 			let pool = NonNull::new(pool_ptr)
 				.filter(|_| status == 0)
 				.map(|ptr| unsafe { CFRetained::from_raw(ptr) })
-				.ok_or_else(|| Error::Codec(anyhow::anyhow!("CVPixelBufferPoolCreate failed: {status}")))?;
+				.ok_or_else(|| Error::codec(anyhow::anyhow!("CVPixelBufferPoolCreate failed: {status}")))?;
 
 			Ok(Self {
 				session,
@@ -1734,11 +1884,11 @@ pub mod macos {
 			let output = NonNull::new(output_ptr)
 				.filter(|_| status == 0)
 				.map(|ptr| unsafe { CFRetained::from_raw(ptr) })
-				.ok_or_else(|| Error::Codec(anyhow::anyhow!("CVPixelBufferPoolCreatePixelBuffer failed: {status}")))?;
+				.ok_or_else(|| Error::codec(anyhow::anyhow!("CVPixelBufferPoolCreatePixelBuffer failed: {status}")))?;
 
 			let status = unsafe { self.session.transfer_image(&source.buffer, &output) };
 			if status != 0 {
-				return Err(Error::Codec(anyhow::anyhow!(
+				return Err(Error::codec(anyhow::anyhow!(
 					"VTPixelTransferSessionTransferImage failed: {status}"
 				)));
 			}
@@ -1750,9 +1900,9 @@ pub mod macos {
 	/// Build a reusable NV12 IOSurface pool for one output size.
 	fn pool_attributes(width: u32, height: u32) -> Result<CFRetained<CFDictionary>, Error> {
 		let width =
-			i32::try_from(width).map_err(|_| Error::Codec(anyhow::anyhow!("pixel-buffer width is too large")))?;
+			i32::try_from(width).map_err(|_| Error::codec(anyhow::anyhow!("pixel-buffer width is too large")))?;
 		let height =
-			i32::try_from(height).map_err(|_| Error::Codec(anyhow::anyhow!("pixel-buffer height is too large")))?;
+			i32::try_from(height).map_err(|_| Error::codec(anyhow::anyhow!("pixel-buffer height is too large")))?;
 		let format = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange as i32;
 
 		let width = cf_number(width)?;
@@ -1768,7 +1918,7 @@ pub mod macos {
 				&objc2_core_foundation::kCFTypeDictionaryValueCallBacks,
 			)
 		}
-		.ok_or_else(|| Error::Codec(anyhow::anyhow!("failed to build IOSurface attributes dictionary")))?;
+		.ok_or_else(|| Error::codec(anyhow::anyhow!("failed to build IOSurface attributes dictionary")))?;
 
 		let mut keys = [
 			(unsafe { kCVPixelBufferPixelFormatTypeKey } as *const CFString).cast::<c_void>(),
@@ -1793,7 +1943,7 @@ pub mod macos {
 			)
 		}
 		.ok_or_else(|| {
-			Error::Codec(anyhow::anyhow!(
+			Error::codec(anyhow::anyhow!(
 				"failed to build pixel-buffer pool attributes dictionary"
 			))
 		})
@@ -1801,14 +1951,56 @@ pub mod macos {
 
 	fn cf_number(value: i32) -> Result<CFRetained<CFNumber>, Error> {
 		unsafe { CFNumber::new(None, CFNumberType::SInt32Type, (&value as *const i32).cast::<c_void>()) }
-			.ok_or_else(|| Error::Codec(anyhow::anyhow!("failed to build CFNumber")))
+			.ok_or_else(|| Error::codec(anyhow::anyhow!("failed to build CFNumber")))
 	}
 
-	struct UnlockGuard<'a>(&'a CVPixelBuffer);
+	/// A pixel buffer with its base address locked, unlocked on drop so no early
+	/// return leaks the lock.
+	struct Locked<'a> {
+		buffer: &'a CVPixelBuffer,
+		flags: CVPixelBufferLockFlags,
+	}
 
-	impl Drop for UnlockGuard<'_> {
+	impl<'a> Locked<'a> {
+		fn new(buffer: &'a CVPixelBuffer, flags: CVPixelBufferLockFlags) -> Result<Self, Error> {
+			let status = unsafe { CVPixelBufferLockBaseAddress(buffer, flags) };
+			if status != 0 {
+				return Err(Error::codec(anyhow::anyhow!(
+					"CVPixelBufferLockBaseAddress failed: {status}"
+				)));
+			}
+			Ok(Self { buffer, flags })
+		}
+
+		/// Plane `index`'s base address and row stride, checked to hold `rows`
+		/// rows of `row_bytes` each, so copying that much stays inside it.
+		fn plane(&self, index: usize, row_bytes: usize, rows: usize) -> Result<(*mut u8, usize), Error> {
+			let planes = CVPixelBufferGetPlaneCount(self.buffer);
+			if index >= planes {
+				return Err(Error::codec(anyhow::anyhow!(
+					"pixel buffer has {planes} planes, not plane {index}"
+				)));
+			}
+			let base = CVPixelBufferGetBaseAddressOfPlane(self.buffer, index).cast::<u8>();
+			let stride = CVPixelBufferGetBytesPerRowOfPlane(self.buffer, index);
+			let height = CVPixelBufferGetHeightOfPlane(self.buffer, index);
+			if base.is_null() {
+				return Err(Error::codec(anyhow::anyhow!(
+					"pixel buffer plane {index} has no base address"
+				)));
+			}
+			if stride < row_bytes || height < rows {
+				return Err(Error::codec(anyhow::anyhow!(
+					"pixel buffer plane {index} is {stride} bytes by {height} rows, too small for {row_bytes} by {rows}"
+				)));
+			}
+			Ok((base, stride))
+		}
+	}
+
+	impl Drop for Locked<'_> {
 		fn drop(&mut self) {
-			unsafe { CVPixelBufferUnlockBaseAddress(self.0, LOCK_READ_ONLY) };
+			unsafe { CVPixelBufferUnlockBaseAddress(self.buffer, self.flags) };
 		}
 	}
 
@@ -1892,41 +2084,37 @@ pub mod macos {
 		let buffer = NonNull::new(ptr)
 			.filter(|_| status == 0)
 			.map(|p| unsafe { CFRetained::from_raw(p) })
-			.ok_or_else(|| Error::Codec(anyhow::anyhow!("CVPixelBufferCreate failed: {status}")))?;
+			.ok_or_else(|| Error::codec(anyhow::anyhow!("CVPixelBufferCreate failed: {status}")))?;
 
-		let flags = CVPixelBufferLockFlags(0);
-		let status = unsafe { CVPixelBufferLockBaseAddress(&buffer, flags) };
-		if status != 0 {
-			return Err(Error::Codec(anyhow::anyhow!(
-				"CVPixelBufferLockBaseAddress failed: {status}"
-			)));
+		{
+			let locked = Locked::new(&buffer, CVPixelBufferLockFlags(0))?;
+			copy_plane(&locked, 0, frame.y(), w, h)?;
+			copy_plane(&locked, 1, frame.u(), cw, ch)?;
+			copy_plane(&locked, 2, frame.v(), cw, ch)?;
 		}
-
-		copy_plane(&buffer, 0, frame.y(), w, h);
-		copy_plane(&buffer, 1, frame.u(), cw, ch);
-		copy_plane(&buffer, 2, frame.v(), cw, ch);
-
-		unsafe { CVPixelBufferUnlockBaseAddress(&buffer, flags) };
 		Ok(buffer)
 	}
 
 	/// Copy a tightly-packed source plane into a pixel-buffer plane, honoring its
 	/// (possibly padded) row stride.
-	fn copy_plane(buffer: &CVPixelBuffer, plane: usize, src: &[u8], row_bytes: usize, rows: usize) {
-		let base = CVPixelBufferGetBaseAddressOfPlane(buffer, plane) as *mut u8;
-		let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, plane);
+	fn copy_plane(locked: &Locked, plane: usize, src: &[u8], row_bytes: usize, rows: usize) -> Result<(), Error> {
+		let (base, stride) = locked.plane(plane, row_bytes, rows)?;
 		for y in 0..rows {
-			unsafe {
-				let dst = base.add(y * stride);
-				std::ptr::copy_nonoverlapping(src[y * row_bytes..].as_ptr(), dst, row_bytes);
-			}
+			let row = &src[y * row_bytes..(y + 1) * row_bytes];
+			// SAFETY: `plane` checked the plane holds `rows` rows of `row_bytes`.
+			unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), base.add(y * stride), row_bytes) };
 		}
+		Ok(())
 	}
 }
 
-#[cfg(all(target_os = "linux", feature = "nvidia"))]
+#[cfg(target_os = "linux")]
 #[path = "frame/vulkan.rs"]
 pub mod vulkan;
+
+#[cfg(all(target_os = "linux", feature = "nvidia"))]
+#[path = "frame/cuda_vulkan.rs"]
+mod cuda_vulkan;
 
 #[cfg(all(target_os = "linux", feature = "nvidia"))]
 #[path = "frame/cuda.rs"]
@@ -1948,10 +2136,11 @@ pub mod d3d11 {
 
 	use std::ffi::c_void;
 	use std::ptr;
+	use std::ptr::NonNull;
 	use std::sync::{LazyLock, Mutex};
 
 	use windows::Win32::Foundation::{HMODULE, RECT};
-	use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+	use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN};
 	use windows::Win32::Graphics::Direct3D10::ID3D10Multithread;
 	use windows::Win32::Graphics::Direct3D11::{
 		D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_VIDEO_ENCODER, D3D11_BOX,
@@ -1970,6 +2159,7 @@ pub mod d3d11 {
 	};
 	use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_RATIONAL, DXGI_SAMPLE_DESC};
 	use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12};
+	use windows::Win32::Graphics::Dxgi::IDXGIAdapter;
 	use windows::Win32::Media::MediaFoundation::{IMFDXGIBuffer, IMFSample};
 	use windows::core::Interface;
 
@@ -1978,19 +2168,25 @@ pub mod d3d11 {
 	use crate::{Color, Error, Size};
 
 	fn err(ctx: &str, e: windows::core::Error) -> Error {
-		Error::Codec(anyhow::anyhow!("{ctx}: {e}"))
+		Error::codec(anyhow::anyhow!("{ctx}: {e}"))
 	}
 
-	/// Create a hardware Direct3D11 device, multithread-protected (Media
-	/// Foundation's internal threads or WGC and our capture thread
-	/// both touch it). The shared low-level constructor behind the Media
-	/// Foundation device manager and Windows.Graphics.Capture.
-	pub(crate) fn create_device() -> Result<ID3D11Device, Error> {
+	/// Create a hardware Direct3D11 device on `adapter`, or the default one,
+	/// multithread-protected (Media Foundation's internal threads or WGC and our
+	/// capture thread both touch it). The shared low-level constructor behind the
+	/// Media Foundation device manager, Windows.Graphics.Capture, and the render
+	/// export.
+	pub(crate) fn create_device(adapter: Option<&IDXGIAdapter>) -> Result<ID3D11Device, Error> {
+		// A named adapter picks the driver itself.
+		let driver = match adapter {
+			Some(_) => D3D_DRIVER_TYPE_UNKNOWN,
+			None => D3D_DRIVER_TYPE_HARDWARE,
+		};
 		let mut device: Option<ID3D11Device> = None;
 		unsafe {
 			D3D11CreateDevice(
-				None,
-				D3D_DRIVER_TYPE_HARDWARE,
+				adapter,
+				driver,
 				HMODULE::default(),
 				D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
 				None,
@@ -2001,7 +2197,7 @@ pub mod d3d11 {
 			)
 			.map_err(|e| err("D3D11CreateDevice", e))?;
 		}
-		let device = device.ok_or_else(|| Error::Codec(anyhow::anyhow!("D3D11CreateDevice returned null")))?;
+		let device = device.ok_or_else(|| Error::codec(anyhow::anyhow!("D3D11CreateDevice returned null")))?;
 
 		let multithread = device
 			.cast::<ID3D10Multithread>()
@@ -2085,14 +2281,68 @@ pub mod d3d11 {
 			})
 		}
 
-		/// Convert a recycled WGC BGRA surface to an owned, even-sized NV12 texture.
-		#[cfg(feature = "capture")]
-		pub(crate) fn capture(device: &ID3D11Device, source: &ID3D11Texture2D, size: Size) -> Result<Self, Error> {
-			let plan = Plan::capture(size)?;
+		/// Converts a BGRA surface someone else recycles (a WGC frame, an exported
+		/// render target) to an owned, even-sized NV12 texture.
+		///
+		/// With `scaled` set, the texture has that size instead, so that a
+		/// capture that wants a small picture of a large screen never converts
+		/// it at full size. The conversion scales each axis by at most a half,
+		/// and the NV12 scaler does the rest, on both axes or not at all
+		/// ([`Plan::capture_stage`]). A driver
+		/// that refuses the NV12 pass gets one conversion straight to `scaled`.
+		/// Either way the frame has the color [`Color::infer`] gives its output
+		/// size.
+		#[cfg(any(feature = "capture", feature = "render"))]
+		pub(crate) fn capture(
+			device: &ID3D11Device,
+			source: &ID3D11Texture2D,
+			size: Size,
+			scaled: Option<Size>,
+		) -> Result<Self, Error> {
+			// Validates the size the caller asked for, and evens it.
+			let direct = Plan::capture(size, scaled)?;
+			let target = direct.target;
+			// The color of the output size, not of the stage, so that a source
+			// does not change its color when its size crosses a halving.
+			let color = Color::infer(target);
+			let stage = Plan::capture_stage(direct.picture, target);
+			if stage == target {
+				return Self::convert(device, source, size, direct, color);
+			}
+			// A driver that refused the NV12 pass refuses it again, so skip the
+			// stage it would throw away. A transient failure is not remembered,
+			// so the next frame tries both passes again.
+			if refused(device, Plan::resize(stage, target, Some(color))?) {
+				return Self::convert(device, source, size, direct, color);
+			}
+			let plan = Plan::capture(size, Some(stage))?.with_color(color)?;
+			match Self::convert(device, source, size, plan, color)?.resize(target.width, target.height) {
+				Ok(scaled) => Ok(scaled),
+				// E.g. no video-processor input view over NV12. One BGRA pass
+				// can alias where the two passes would not, but it keeps the
+				// capture running, as `Surface::resize` does.
+				Err(err) => {
+					static WARN_ONCE: std::sync::Once = std::sync::Once::new();
+					WARN_ONCE.call_once(|| tracing::warn!(%err, "NV12 scale failed; converting in one pass"));
+					Self::convert(device, source, size, direct, color)
+				}
+			}
+		}
+
+		/// Converts `source` to NV12 in one video-processor pass, as `plan` says,
+		/// into `color`, which `plan` converts to.
+		#[cfg(any(feature = "capture", feature = "render"))]
+		fn convert(
+			device: &ID3D11Device,
+			source: &ID3D11Texture2D,
+			size: Size,
+			plan: Plan,
+			color: Color,
+		) -> Result<Self, Error> {
 			let mut desc = D3D11_TEXTURE2D_DESC::default();
 			unsafe { source.GetDesc(&mut desc) };
 			if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || desc.Width < size.width || desc.Height < size.height {
-				return Err(Error::Codec(anyhow::anyhow!(
+				return Err(Error::codec(anyhow::anyhow!(
 					"invalid WGC BGRA surface geometry or format"
 				)));
 			}
@@ -2101,7 +2351,7 @@ pub mod d3d11 {
 				texture: process(device, source, plan)?,
 				width: plan.target.width,
 				height: plan.target.height,
-				color: Some(Color::infer(plan.target)),
+				color: Some(color),
 			})
 		}
 
@@ -2113,14 +2363,17 @@ pub mod d3d11 {
 		/// for the format: sampling in a shader, drawing into, and the hardware
 		/// encoder. This crate allocated it, so none of that is the producer's
 		/// choice leaking through.
-		pub fn texture(&self) -> &ID3D11Texture2D {
-			&self.texture
+		///
+		/// The borrowed `ID3D11Texture2D*`, valid while this is held: a raw pointer, so
+		/// this crate's Windows bindings are not part of its API.
+		pub fn texture(&self) -> NonNull<c_void> {
+			NonNull::new(self.texture.as_raw()).expect("a COM interface is never null")
 		}
 
-		/// The Direct3D11 device the texture belongs to. Anything reading the
-		/// texture has to run on this device.
-		pub fn device(&self) -> &ID3D11Device {
-			&self.device
+		/// The Direct3D11 device the texture belongs to, as a borrowed `ID3D11Device*`
+		/// valid while this is held. Anything reading the texture has to run on this device.
+		pub fn device(&self) -> NonNull<c_void> {
+			NonNull::new(self.device.as_raw()).expect("a COM interface is never null")
 		}
 
 		/// The frame width in pixels.
@@ -2155,7 +2408,7 @@ pub mod d3d11 {
 					.CreateTexture2D(&desc, None, Some(&mut staging))
 					.map_err(|e| err("CreateTexture2D (staging)", e))?;
 			}
-			let staging = staging.ok_or_else(|| Error::Codec(anyhow::anyhow!("CreateTexture2D returned null")))?;
+			let staging = staging.ok_or_else(|| Error::codec(anyhow::anyhow!("CreateTexture2D returned null")))?;
 
 			unsafe {
 				context.CopySubresourceRegion(&staging, 0, 0, 0, 0, &self.texture, 0, None);
@@ -2221,11 +2474,13 @@ pub mod d3d11 {
 		/// driver can refuse: rendering to NV12 at all (no output view, so no
 		/// scale), and an input view over a texture bound only for shader
 		/// sampling. [`bind_flags`] asks for render-target and video-encoder
-		/// support up front, so both come down to what the driver granted.
+		/// support up front, so both come down to what the driver granted. It
+		/// also refuses a resize that keeps one axis, which a video processor
+		/// can corrupt ([`Plan::resize`]).
 		pub(crate) fn resize(&self, width: u32, height: u32) -> Result<Self, Error> {
 			let source = Size::new(self.width, self.height);
 			let target = Size::new(width, height);
-			let texture = process(&self.device, &self.texture, Plan::resize(source, target, self.color))?;
+			let texture = process(&self.device, &self.texture, Plan::resize(source, target, self.color)?)?;
 			Ok(Self {
 				device: self.device.clone(),
 				texture,
@@ -2244,7 +2499,7 @@ pub mod d3d11 {
 		let scaler = {
 			let mut scalers = SCALERS
 				.lock()
-				.map_err(|_| Error::Codec(anyhow::anyhow!("video-processor cache lock poisoned")))?;
+				.map_err(|_| Error::codec(anyhow::anyhow!("video-processor cache lock poisoned")))?;
 			scalers
 				.get_or_insert_with(key, || {
 					Ok::<_, std::convert::Infallible>(ScalerState::discover(device, plan))
@@ -2253,11 +2508,11 @@ pub mod d3d11 {
 		};
 		let mut state = scaler
 			.lock()
-			.map_err(|_| Error::Codec(anyhow::anyhow!("video processor lock poisoned")))?;
+			.map_err(|_| Error::codec(anyhow::anyhow!("video processor lock poisoned")))?;
 		let result = match &*state {
 			ScalerState::Ready(scaler) => scaler.scale(source),
 			ScalerState::Unsupported { reason, .. } => {
-				return Err(Error::Codec(anyhow::anyhow!("GPU processing is unsupported: {reason}")));
+				return Err(Error::codec(anyhow::anyhow!("GPU processing is unsupported: {reason}")));
 			}
 		};
 		let texture = match result {
@@ -2277,6 +2532,26 @@ pub mod d3d11 {
 			scalers.prune();
 		}
 		Ok(texture)
+	}
+
+	/// Whether `device` has refused `plan` before, as [`process`] remembers a
+	/// capability failure. Looks without building a processor.
+	#[cfg(any(feature = "capture", feature = "render"))]
+	fn refused(device: &ID3D11Device, plan: Plan) -> bool {
+		let key = ScalerKey {
+			device: device.as_raw() as usize,
+			plan,
+		};
+		let Some(scaler) = SCALERS
+			.lock()
+			.ok()
+			.and_then(|scalers| scalers.values.get(&key).cloned())
+		else {
+			return false;
+		};
+		scaler
+			.lock()
+			.is_ok_and(|state| matches!(*state, ScalerState::Unsupported { .. }))
 	}
 
 	/// Enough reusable video processors for a large rendition ladder without
@@ -2385,7 +2660,7 @@ pub mod d3d11 {
 				let support = unsafe { enumerator.CheckVideoProcessorFormat(format) }
 					.map_err(|e| err("CheckVideoProcessorFormat", e))?;
 				if support & required.0 as u32 == 0 {
-					return Err(Error::Codec(anyhow::anyhow!(
+					return Err(Error::codec(anyhow::anyhow!(
 						"video processor does not support {format:?} as {required:?}"
 					)));
 				}
@@ -2439,7 +2714,7 @@ pub mod d3d11 {
 			let mut desc = D3D11_TEXTURE2D_DESC::default();
 			unsafe { source.GetDesc(&mut desc) };
 			if desc.Format != self.input_format {
-				return Err(ScaleError::Transient(Error::Codec(anyhow::anyhow!(
+				return Err(ScaleError::Transient(Error::codec(anyhow::anyhow!(
 					"video processor input format changed"
 				))));
 			}
@@ -2463,7 +2738,7 @@ pub mod d3d11 {
 					.map_err(|e| ScaleError::Unsupported(err("CreateVideoProcessorInputView", e)))?;
 			}
 			let input =
-				input.ok_or_else(|| ScaleError::Unsupported(Error::Codec(anyhow::anyhow!("input view is null"))))?;
+				input.ok_or_else(|| ScaleError::Unsupported(Error::codec(anyhow::anyhow!("input view is null"))))?;
 
 			let output_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
 				ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
@@ -2478,7 +2753,7 @@ pub mod d3d11 {
 					.map_err(|e| ScaleError::Unsupported(err("CreateVideoProcessorOutputView", e)))?;
 			}
 			let view =
-				view.ok_or_else(|| ScaleError::Unsupported(Error::Codec(anyhow::anyhow!("output view is null"))))?;
+				view.ok_or_else(|| ScaleError::Unsupported(Error::codec(anyhow::anyhow!("output view is null"))))?;
 
 			let streams = [D3D11_VIDEO_PROCESSOR_STREAM {
 				Enable: true.into(),
@@ -2528,7 +2803,7 @@ pub mod d3d11 {
 				.CreateTexture2D(&desc, None, Some(&mut texture))
 				.map_err(|e| err("CreateTexture2D", e))?;
 		}
-		texture.ok_or_else(|| Error::Codec(anyhow::anyhow!("CreateTexture2D returned null")))
+		texture.ok_or_else(|| Error::codec(anyhow::anyhow!("CreateTexture2D returned null")))
 	}
 
 	/// Upload packed I420 as an NV12 texture on `device`, the inverse of
@@ -2657,7 +2932,7 @@ pub mod d3d11 {
 		#[test]
 		#[ignore = "requires a Windows GPU with BGRA-to-NV12 video processing"]
 		fn wgc_conversion_crops_odd_edges_and_preserves_color() {
-			let device = create_device().expect("D3D11 hardware device");
+			let device = create_device(None).expect("D3D11 hardware device");
 			for size in [Size::new(641, 481), Size::new(1281, 721)] {
 				let mut pixels = Vec::with_capacity(size.pixels() as usize * 4);
 				for y in 0..size.height {
@@ -2671,7 +2946,7 @@ pub mod d3d11 {
 					}
 				}
 				let source = upload_bgra(&device, size, &pixels);
-				let output = Texture::capture(&device, &source, size).expect("BGRA to NV12");
+				let output = Texture::capture(&device, &source, size, None).expect("BGRA to NV12");
 				let expected_size = Size::new(size.width & !1, size.height & !1);
 				let color = Color::infer(expected_size);
 				assert_eq!(Size::new(output.width, output.height), expected_size);
@@ -2700,32 +2975,112 @@ pub mod d3d11 {
 			}
 		}
 
+		#[test]
+		#[ignore = "requires a Windows GPU with BGRA-to-NV12 video processing"]
+		fn wgc_conversion_scales_to_the_asked_size() {
+			let device = create_device(None).expect("D3D11 hardware device");
+			let size = Size::new(3072, 1920);
+			let source = upload_bgra(&device, size, &[0, 0, 255, 255].repeat(size.pixels() as usize));
+			// Two passes halving both axes, two passes halving one, one pass for
+			// an axis kept at the picture size, and one pass for less than a
+			// halving.
+			for scaled in [
+				Size::new(641, 360),
+				Size::new(640, 960),
+				Size::new(640, 1500),
+				Size::new(640, 1920),
+				Size::new(2000, 1500),
+			] {
+				let output = Texture::capture(&device, &source, size, Some(scaled)).expect("BGRA to NV12");
+				let expected = Size::new(scaled.width & !1, scaled.height & !1);
+				let color = Color::infer(expected);
+				assert_eq!(Size::new(output.width, output.height), expected);
+				assert_eq!(output.color, Some(color));
+				assert_red(&output.download_i420().unwrap(), color);
+			}
+		}
+
+		#[test]
+		#[ignore = "requires a Windows GPU with BGRA-to-NV12 video processing"]
+		fn a_refused_nv12_pass_skips_the_stage() {
+			let device = create_device(None).expect("D3D11 hardware device");
+			let key = |plan| ScalerKey {
+				device: device.as_raw() as usize,
+				plan,
+			};
+			let (size, target) = (Size::new(2562, 1442), Size::new(640, 360));
+			let stage = Plan::capture_stage(size, target);
+			assert_ne!(stage, target, "the test needs a two-pass capture");
+			let color = Color::infer(target);
+			// What `process` remembers when the driver refuses the NV12 pass.
+			SCALERS
+				.lock()
+				.unwrap()
+				.get_or_insert_with(key(Plan::resize(stage, target, Some(color)).unwrap()), || {
+					Ok::<_, std::convert::Infallible>(ScalerState::Unsupported {
+						_device: device.clone(),
+						reason: "refused in a test".into(),
+					})
+				})
+				.unwrap();
+
+			let source = upload_bgra(&device, size, &[0, 0, 255, 255].repeat(size.pixels() as usize));
+			let output = Texture::capture(&device, &source, size, Some(target)).expect("one-pass fallback");
+			assert_eq!(Size::new(output.width, output.height), target);
+			assert_red(&output.download_i420().unwrap(), color);
+			let staged = key(Plan::capture(size, Some(stage)).unwrap().with_color(color).unwrap());
+			assert!(
+				!SCALERS.lock().unwrap().values.contains_key(&staged),
+				"converted to the stage anyway"
+			);
+		}
+
 		fn assert_red(frame: &I420, color: Color) {
 			assert_eq!(frame.color(), Some(color));
 			let expected = color.coefficients().apply([255, 0, 0]);
-			for (plane, value) in [frame.y(), frame.u(), frame.v()].into_iter().zip(expected) {
-				assert!(
-					plane.iter().all(|sample| sample.abs_diff(value) <= 3),
-					"{color:?}: expected {value}"
-				);
+			let width = frame.width();
+			let planes = [
+				("Y", frame.y(), width),
+				("U", frame.u(), width / 2),
+				("V", frame.v(), width / 2),
+			];
+			for ((name, plane, stride), value) in planes.into_iter().zip(expected) {
+				let off = |sample: &u8| sample.abs_diff(value) > 3;
+				if let Some(index) = plane.iter().position(off) {
+					panic!(
+						"{}x{} {color:?}: {name} expected {value}, saw {} at ({}, {}), {} of {} samples off",
+						width,
+						frame.height(),
+						plane[index],
+						index as u32 % stride,
+						index as u32 / stride,
+						plane.iter().filter(|sample| off(sample)).count(),
+						plane.len(),
+					);
+				}
 			}
 		}
 
 		#[test]
 		#[ignore = "Windows GPU workload; reports submission and batch completion, not capture latency"]
+		#[expect(
+			clippy::disallowed_methods,
+			clippy::disallowed_types,
+			reason = "the workload measures itself on the host clock"
+		)]
 		fn wgc_conversion_workload() {
-			let device = create_device().expect("D3D11 hardware device");
+			let device = create_device(None).expect("D3D11 hardware device");
 			for size in [Size::new(640, 480), Size::new(1280, 720), Size::new(1920, 1080)] {
 				let pixels = [0, 0, 255, 255].repeat(size.pixels() as usize);
 				let source = upload_bgra(&device, size, &pixels);
-				Texture::capture(&device, &source, size)
+				Texture::capture(&device, &source, size, None)
 					.unwrap()
 					.download_i420()
 					.unwrap();
 				let start = std::time::Instant::now();
 				let mut output = None;
 				for _ in 0..32 {
-					output = Some(Texture::capture(&device, &source, size).unwrap());
+					output = Some(Texture::capture(&device, &source, size, None).unwrap());
 				}
 				let submitted = start.elapsed();
 				// Mapping the final result fences the preceding ordered GPU blits.
@@ -2759,19 +3114,51 @@ mod tests {
 		let converted = I420::from_rgba(&rgba, size.width * 4, size).expect("rgba to i420");
 		assert_eq!(
 			converted.color(),
-			Some(Color::Bt601Limited),
+			Some(Color::BT601),
 			"an RGB conversion knows the matrix it used"
 		);
 
 		// Resampling moves samples around; it does not reinterpret them.
 		let resized = converted.resize(Size::new(32, 32)).expect("resize");
-		assert_eq!(resized.color(), Some(Color::Bt601Limited), "resize preserves the space");
+		assert_eq!(resized.color(), Some(Color::BT601), "resize preserves the space");
 
 		// A passthrough leaves it open for the consumer to infer.
 		let size = Size::new(64, 64);
 		let raw = I420::new(size, vec![0; I420::len(size).unwrap()]).expect("i420");
 		assert_eq!(raw.color(), None);
-		assert_eq!(raw.with_color(Color::Bt709Full).color(), Some(Color::Bt709Full));
+		assert_eq!(
+			raw.with_color(Color::BT709.with_range(crate::color::Range::Full))
+				.color(),
+			Some(Color::BT709.with_range(crate::color::Range::Full))
+		);
+	}
+
+	/// An unlabelled 720p frame means BT.709 to every player. Scaled to 480p it
+	/// would read as BT.601, so the resize names the space it came from.
+	#[test]
+	fn resize_labels_the_space_an_unlabelled_source_implied() {
+		use super::{I420, Surface};
+		use crate::{Color, Size};
+
+		let hd = Size::new(1280, 720);
+		let sd = Size::new(640, 480);
+		let raw = Surface::I420(I420::new(hd, vec![0x80; I420::len(hd).unwrap()]).unwrap());
+		assert_eq!(raw.color(), None);
+
+		let config = crate::resize::Config::default();
+		let scaled = raw.resize(sd, &config).unwrap();
+		assert_eq!(scaled.color(), Some(Color::BT709));
+
+		// A labelled source keeps its own label, not the size guess.
+		let full = Surface::I420(
+			I420::new(hd, vec![0x80; I420::len(hd).unwrap()])
+				.unwrap()
+				.with_color(Color::BT601.with_range(crate::color::Range::Full)),
+		);
+		assert_eq!(
+			full.resize(sd, &config).unwrap().color(),
+			Some(Color::BT601.with_range(crate::color::Range::Full))
+		);
 	}
 
 	/// V4L2 hands back YUYV already in the camera's color space, so the 4:2:2 ->
@@ -2786,6 +3173,83 @@ mod tests {
 		let yuyv = vec![0u8; width as usize * height as usize * 2];
 		let frame = super::I420::from_yuyv(&yuyv, width * 2, Size::new(width, height)).expect("yuyv to i420");
 		assert_eq!(frame.color(), None, "a chroma resample names no color space");
+	}
+
+	/// The MJPEG half of camera capture, which the nightly `vivid` lane cannot
+	/// reach: the driver offers raw formats only. The fixture is one solid red
+	/// 32x16 baseline JPEG, as a UVC camera would send it.
+	#[cfg(all(target_os = "linux", feature = "capture"))]
+	#[test]
+	fn mjpeg_capture_decodes_at_the_negotiated_size() {
+		const RED: &[u8] = include_bytes!("frame/test_data/red_32x16.jpg");
+		let size = Size::new(32, 16);
+		let frame = super::I420::from_mjpeg(RED, size).expect("mjpeg to i420");
+		assert_eq!(frame.size(), size);
+		let luma = size.pixels() as usize;
+		let (u, v) = frame.data()[luma..].split_at(luma / 4);
+		assert!(
+			u.iter().all(|&u| u < 128) && v.iter().all(|&v| v > 192),
+			"red decodes to low U and high V"
+		);
+
+		assert!(
+			super::I420::from_mjpeg(RED, Size::new(16, 16)).is_err(),
+			"size mismatch"
+		);
+		assert!(
+			super::I420::from_mjpeg(&RED[..RED.len() / 2], size).is_err(),
+			"truncated"
+		);
+	}
+
+	/// A real frame from a Sony ZV-E10 (MJPEG-only UVC, 4:2:2, sent without an
+	/// end-of-image marker), byte for byte as the V4L2 and PipeWire paths
+	/// receive it. Each 80x80 block of the luma, and the mean of each chroma
+	/// plane, must match ffmpeg's decode of the same file, so a squashed,
+	/// shifted, or torn picture fails. ffmpeg's full-to-limited range scaling
+	/// rounds a little higher than the RGB round trip does, up to 4 on a block.
+	#[cfg(all(target_os = "linux", feature = "capture"))]
+	#[test]
+	fn mjpeg_capture_decodes_a_real_camera_frame() {
+		const FRAME: &[u8] = include_bytes!("frame/test_data/zv_e10_1280x720.jpg");
+		#[rustfmt::skip]
+		const FFMPEG_LUMA: [u8; 144] = [
+			18, 17, 19, 25, 39, 34, 33, 27, 21, 19, 20, 19, 23, 31, 30, 24,
+			18, 18, 20, 24, 29, 26, 35, 28, 56, 21, 36, 25, 27, 30, 31, 27,
+			18, 19, 20, 20, 20, 40, 51, 55, 66, 19, 32, 17, 24, 31, 30, 24,
+			18, 18, 19, 17, 20, 36, 114, 54, 30, 18, 32, 19, 28, 29, 29, 24,
+			17, 18, 17, 18, 19, 48, 121, 69, 39, 20, 26, 21, 23, 26, 20, 22,
+			17, 17, 16, 28, 24, 35, 80, 62, 53, 24, 24, 25, 28, 25, 19, 21,
+			17, 17, 16, 34, 43, 61, 86, 62, 20, 22, 24, 27, 26, 24, 20, 18,
+			19, 18, 16, 21, 38, 27, 54, 30, 18, 18, 24, 20, 22, 19, 17, 20,
+			19, 19, 16, 16, 19, 18, 54, 23, 17, 17, 19, 17, 19, 17, 17, 17,
+		];
+		let size = Size::new(1280, 720);
+		let frame = super::I420::from_mjpeg(FRAME, size).expect("camera frame to i420");
+		assert_eq!(frame.size(), size);
+		let luma = size.pixels() as usize;
+		let (width, block) = (1280, 80);
+		for (index, want) in FFMPEG_LUMA.iter().enumerate() {
+			let (column, row) = (index % 16, index / 16);
+			let sum: usize = (0..block)
+				.flat_map(|y| (0..block).map(move |x| (row * block + y) * width + column * block + x))
+				.map(|offset| usize::from(frame.data()[offset]))
+				.sum();
+			let got = sum / (block * block);
+			assert!(
+				got.abs_diff(usize::from(*want)) <= 4,
+				"block {column},{row}: {got}, ffmpeg {want}"
+			);
+		}
+		let chroma = luma / 4;
+		let mean = |plane: &[u8]| plane.iter().map(|&c| usize::from(c)).sum::<usize>() / chroma;
+		let (u, v) = frame.data()[luma..].split_at(chroma);
+		assert!(
+			mean(u).abs_diff(125) <= 1 && mean(v).abs_diff(133) <= 1,
+			"chroma {} {}",
+			mean(u),
+			mean(v)
+		);
 	}
 
 	/// A short buffer is rejected at construction rather than panicking later: the
@@ -2844,13 +3308,13 @@ mod tests {
 
 		let pixels = I420::new(size, vec![0x80; I420::len(size).unwrap()])
 			.unwrap()
-			.with_color(Color::Bt709Full);
+			.with_color(Color::BT709.with_range(crate::color::Range::Full));
 		let allocation = pixels.data().as_ptr();
 		let pixels = Surface::I420(pixels).into_i420().unwrap();
 
 		assert_eq!(pixels.size(), size);
 		assert_ne!(pixels.size(), transposed);
-		assert_eq!(pixels.color(), Some(Color::Bt709Full));
+		assert_eq!(pixels.color(), Some(Color::BT709.with_range(crate::color::Range::Full)));
 		assert_eq!(pixels.data().as_ptr(), allocation);
 		assert_eq!(pixels.into_data().len(), I420::len(size).unwrap());
 	}
@@ -2867,7 +3331,7 @@ mod tests {
 		assert!(matches!(surface.to_i420().unwrap(), Cow::Borrowed(_)));
 	}
 
-	#[cfg(all(target_os = "linux", feature = "dmabuf"))]
+	#[cfg(target_os = "linux")]
 	#[test]
 	fn to_i420_owns_downloaded_native_pixels() {
 		use std::borrow::Cow;
@@ -2959,10 +3423,10 @@ mod tests {
 		};
 
 		for (size, expected) in [
-			(Size::new(720, 480), Color::Bt601Limited),
-			(Size::new(720, 576), Color::Bt601Limited),
-			(Size::new(1280, 720), Color::Bt709Limited),
-			(Size::new(1920, 1080), Color::Bt709Limited),
+			(Size::new(720, 480), Color::BT601),
+			(Size::new(720, 576), Color::BT601),
+			(Size::new(1280, 720), Color::BT709),
+			(Size::new(1920, 1080), Color::BT709),
 		] {
 			let i420 = red(size);
 			assert_eq!(i420.color(), Some(expected), "{size} reported color");
@@ -2984,7 +3448,7 @@ mod tests {
 		let rgba = vec![0x80u8; 64 * 32 * 4];
 		let surface = Surface::rgba(&rgba, Size::new(64, 32)).unwrap();
 
-		let frame = Frame::new(surface, moq_net::Timestamp::from_micros(1234).unwrap());
+		let frame = Frame::new(moq_net::Timestamp::from_micros(1234).unwrap(), surface);
 		assert_eq!(frame.size(), Size::new(64, 32));
 
 		let scaled = frame
@@ -2997,18 +3461,18 @@ mod tests {
 	/// `into_pixel_buffer` is total: a CPU frame uploads rather than failing, so a
 	/// renderer never has to write the upload itself. Software-decoded frames take
 	/// this path.
-	#[cfg(target_os = "macos")]
+	#[cfg(apple)]
 	#[test]
 	fn into_pixel_buffer_uploads_a_cpu_frame() {
 		use objc2_core_video::{CVPixelBufferGetHeight, CVPixelBufferGetWidth};
 
 		let size = Size::new(64, 32);
 		let i420 = I420::new(size, vec![0x80; I420::len(size).unwrap()]).unwrap();
-		let frame = Frame::new(Surface::I420(i420), moq_net::Timestamp::from_micros(0).unwrap());
+		let frame = Frame::new(moq_net::Timestamp::from_micros(0).unwrap(), Surface::I420(i420));
 
 		let buffer = frame.surface.into_pixel_buffer().expect("upload a CPU frame");
-		assert_eq!(CVPixelBufferGetWidth(&buffer), 64);
-		assert_eq!(CVPixelBufferGetHeight(&buffer), 32);
+		assert_eq!(CVPixelBufferGetWidth(&buffer.buffer), 64);
+		assert_eq!(CVPixelBufferGetHeight(&buffer.buffer), 32);
 	}
 
 	/// A gradient I420 frame with structure in every plane, so resize bugs
@@ -3061,7 +3525,7 @@ mod tests {
 
 	/// VideoToolbox and the CPU convolution agree on a smooth NV12 gradient.
 	/// The result remains a pixel buffer, pinning the residency regression.
-	#[cfg(target_os = "macos")]
+	#[cfg(apple)]
 	#[test]
 	fn pixel_buffer_resize_matches_cpu() {
 		let src_i420 = gradient_i420(320, 240);
@@ -3082,8 +3546,8 @@ mod tests {
 		assert!(mae(gpu.v(), cpu.v()) < 4, "GPU and CPU v disagree");
 	}
 
-	/// CPU output downloads a macOS pixel buffer before scaling.
-	#[cfg(target_os = "macos")]
+	/// CPU output downloads a CoreVideo pixel buffer before scaling.
+	#[cfg(apple)]
 	#[test]
 	fn pixel_buffer_resize_can_force_the_cpu() {
 		let config = crate::resize::Config {
@@ -3098,7 +3562,7 @@ mod tests {
 
 	/// The packed-pixel exit is total for a hardware surface and produces the
 	/// same image as its CPU representation, including padded CoreVideo rows.
-	#[cfg(target_os = "macos")]
+	#[cfg(apple)]
 	#[test]
 	fn pixel_buffer_converts_to_rgba() {
 		let source = gradient_i420(322, 242);
@@ -3115,15 +3579,28 @@ mod tests {
 		assert_eq!(actual.data(), expected.data());
 	}
 
-	#[cfg(target_os = "macos")]
-	use super::macos::nv12_surface;
+	/// A pixel buffer that claims a larger picture than CoreVideo allocated is
+	/// refused rather than read past its planes, and leaves it unlocked.
+	#[cfg(apple)]
+	#[test]
+	fn pixel_buffer_download_refuses_a_size_past_its_planes() {
+		let surface = nv12_surface(&gradient_i420(64, 48));
+		let oversized = super::apple::PixelBuffer::new(surface.buffer.clone(), 64, 480);
+		assert!(oversized.download_i420().is_err());
+
+		// The failed download released its lock, so the buffer still reads.
+		assert_eq!(surface.download_i420().unwrap().height, 48);
+	}
+
+	#[cfg(apple)]
+	use super::apple::nv12_surface;
 
 	/// A Direct3D11 texture stays on the GPU by default.
 	#[cfg(target_os = "windows")]
 	#[test]
 	#[ignore = "D3D11 GPU reproducer; VideoProcessorBlt can hang on affected drivers"]
 	fn d3d11_resize_defaults_to_the_gpu() {
-		let Ok(device) = super::d3d11::create_device() else {
+		let Ok(device) = super::d3d11::create_device(None) else {
 			eprintln!("skipping: no Direct3D11 hardware device");
 			return;
 		};
@@ -3150,7 +3627,7 @@ mod tests {
 	#[cfg(target_os = "windows")]
 	#[test]
 	fn d3d11_resize_can_force_the_cpu() {
-		let Ok(device) = super::d3d11::create_device() else {
+		let Ok(device) = super::d3d11::create_device(None) else {
 			eprintln!("skipping: no Direct3D11 hardware device");
 			return;
 		};
@@ -3176,7 +3653,7 @@ mod tests {
 	#[test]
 	#[ignore = "explicit D3D11 GPU probe; VideoProcessorBlt can hang on affected drivers"]
 	fn d3d11_resize_matches_cpu() {
-		let Ok(device) = super::d3d11::create_device() else {
+		let Ok(device) = super::d3d11::create_device(None) else {
 			eprintln!("skipping: no Direct3D11 hardware device");
 			return;
 		};
@@ -3197,6 +3674,81 @@ mod tests {
 		assert!(mae(gpu.y(), cpu.y()) < 4, "GPU and CPU luma disagree");
 		assert!(mae(gpu.u(), cpu.u()) < 4, "GPU and CPU u disagree");
 		assert!(mae(gpu.v(), cpu.v()) < 4, "GPU and CPU v disagree");
+	}
+
+	/// A Direct3D11 resize matches an explicit CPU resize row by row, whether it
+	/// changes one axis (which the video processor can corrupt, so it takes the
+	/// CPU) or both (which stays on the GPU). Luma steps 9 levels a row, so a
+	/// doubled or shifted row shows; a solid picture would hide it.
+	#[cfg(target_os = "windows")]
+	#[test]
+	#[ignore = "explicit D3D11 GPU probe; VideoProcessorBlt can hang on affected drivers"]
+	fn d3d11_resize_along_one_axis_keeps_every_row() {
+		let device = super::d3d11::create_device(None).expect("D3D11 hardware device");
+		let source = banded_i420(1920, 1080);
+		let texture = super::d3d11::upload_i420(&device, &source).expect("NV12 texture");
+		assert!(
+			super::d3d11::supports_nv12_render_target(&device),
+			"driver cannot render to NV12"
+		);
+		let surface = Surface::Texture(texture);
+		let cpu_config = crate::resize::Config {
+			output: crate::Output::Cpu,
+			..Default::default()
+		};
+		for (target, gpu) in [
+			(crate::Size::new(640, 1080), false),
+			(crate::Size::new(1920, 360), false),
+			(crate::Size::new(640, 360), true),
+		] {
+			let native = surface.resize(target, &crate::resize::Config::default()).unwrap();
+			assert_eq!(matches!(native, Surface::Texture(_)), gpu, "{target:?}");
+			let cpu = surface.resize(target, &cpu_config).unwrap();
+			let (native, cpu) = (native.to_i420().unwrap(), cpu.to_i420().unwrap());
+			assert_eq!((native.width, native.height), (target.width, target.height));
+			let planes = [
+				("Y", native.y(), cpu.y(), target.width),
+				("U", native.u(), cpu.u(), target.width / 2),
+				("V", native.v(), cpu.v(), target.width / 2),
+			];
+			for (name, native, cpu, width) in planes {
+				let rows = native.chunks(width as usize).zip(cpu.chunks(width as usize));
+				for (row, (native, cpu)) in rows.enumerate() {
+					assert!(
+						mae(native, cpu) < 4,
+						"{target:?}: {name} row {row} differs from the CPU"
+					);
+				}
+			}
+		}
+	}
+
+	/// Luma in a triangle wave down the rows, 9 levels a row with a 48-row
+	/// period, and smooth chroma ramps across each axis.
+	#[cfg(target_os = "windows")]
+	fn banded_i420(width: u32, height: u32) -> I420 {
+		let (w, h) = (width as usize, height as usize);
+		let (cw, ch) = (w / 2, h / 2);
+		let mut data = vec![0u8; I420::len(Size::new(width, height)).unwrap()];
+		let (y, chroma) = data.split_at_mut(w * h);
+		let (u, v) = chroma.split_at_mut(cw * ch);
+		for row in 0..h {
+			let phase = row % 48;
+			let level = 16 + 9 * phase.min(48 - phase);
+			y[row * w..(row + 1) * w].fill(level as u8);
+		}
+		for row in 0..ch {
+			for col in 0..cw {
+				u[row * cw + col] = (16 + (col * 224) / cw) as u8;
+				v[row * cw + col] = (16 + (row * 224) / ch) as u8;
+			}
+		}
+		I420 {
+			width,
+			height,
+			data,
+			color: None,
+		}
 	}
 
 	/// GPU (box filter) and CPU (bilinear convolution) resizes agree on a
@@ -3223,7 +3775,7 @@ mod tests {
 
 		// Upload as pitched NV12: Y rows, then interleaved UV rows.
 		let pitch = 512u32;
-		let frame = cuda::Frame::alloc(&ctx, w, h, pitch).unwrap();
+		let frame = cuda::Frames::new(&ctx).alloc(Size::new(w, h), pitch).unwrap();
 		let mut host = vec![0u8; pitch as usize * h as usize * 3 / 2];
 		for row in 0..h as usize {
 			let dst = row * pitch as usize;
@@ -3248,5 +3800,47 @@ mod tests {
 		assert!(mae(gpu.y(), cpu.y()) < 4, "GPU and CPU luma disagree");
 		assert!(mae(gpu.u(), cpu.u()) < 4, "GPU and CPU u disagree");
 		assert!(mae(gpu.v(), cpu.v()) < 4, "GPU and CPU v disagree");
+	}
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod external_dmabuf_tests {
+	use super::*;
+	use std::sync::atomic::{AtomicUsize, Ordering};
+
+	#[test]
+	fn external_buffer_retains_lease_and_refuses_cpu_download() {
+		struct Guard(Arc<AtomicUsize>);
+		impl Drop for Guard {
+			fn drop(&mut self) {
+				self.0.fetch_add(1, Ordering::SeqCst);
+			}
+		}
+		let released = Arc::new(AtomicUsize::new(0));
+		let layout = DmaBufLayout::new(
+			DrmFormat::NV12,
+			Size::new(4, 2),
+			vec![DmaBufPlane::new(0, 4), DmaBufPlane::new(8, 4)],
+		);
+		let buffer = DmaBuf::new(
+			std::fs::File::open("/dev/zero").unwrap().into(),
+			layout,
+			Guard(released.clone()),
+		)
+		.unwrap();
+		assert!(Surface::DmaBuf(buffer.clone()).to_i420().is_err());
+		let export = buffer.export().unwrap();
+		drop(buffer);
+		assert_eq!(released.load(Ordering::SeqCst), 0);
+		drop(export);
+		assert_eq!(released.load(Ordering::SeqCst), 1);
+	}
+
+	#[test]
+	fn external_buffer_refuses_empty_or_zero_stride_planes() {
+		for planes in [vec![], vec![DmaBufPlane::new(0, 0)]] {
+			let layout = DmaBufLayout::new(DrmFormat::NV12, Size::new(4, 2), planes);
+			assert!(DmaBuf::new(std::fs::File::open("/dev/zero").unwrap().into(), layout, ()).is_err());
+		}
 	}
 }

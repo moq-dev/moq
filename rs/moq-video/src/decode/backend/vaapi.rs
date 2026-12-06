@@ -1,32 +1,38 @@
-//! Intel/AMD VAAPI hardware H.264 decode via the opt-in `moq-vaapi` crate on Linux.
+//! Intel/AMD VAAPI hardware H.264 and H.265 decode via the `kodecs-vaapi` crate on Linux.
 //!
-//! The decode half of [`encode::backend::vaapi`](crate::encode). `moq-vaapi` is a
-//! focused VA-API H.264 codec vendored and trimmed from cros-libva +
+//! The decode half of [`encode::backend::vaapi`](crate::encode). `kodecs-vaapi` is a
+//! focused VA-API H.264 and H.265 codec forked and trimmed from cros-libva +
 //! discord/cros-codecs. Its decoder takes one Annex-B access unit with the
 //! parameter sets inline and hands back tightly-packed NV12, which this
 //! deinterleaves to the CPU I420 the rest of the crate speaks.
 //!
 //! libva is `dlopen`'d at runtime, so a VAAPI-enabled build needs no libva at
 //! build time and the binary carries no `NEEDED libva`. A libva-less host, a
-//! missing render node, or a driver with no H.264 decode entrypoint makes
-//! `Decoder::new` return an error; under automatic selection
+//! missing render node, or a driver with no decode entrypoint for the codec
+//! makes `Decoder::new` return an error; under automatic selection
 //! [`backend::open`](super::open) then moves on to the next candidate, like the
-//! NVDEC backend. The render node is the one the encoder and the GPU resize
-//! share, which `MOQ_VAAPI_DEVICE` can name; see `frame::vaapi::device`.
+//! NVDEC backend. When every render node's driver answers that it has no decode
+//! entrypoint for the profile the catalog declares, or for H.265 Main at all,
+//! that is a refusal of the stream rather than a fault. For H.265, which has no
+//! software decoder behind this one, that refusal is what lets a player pick
+//! another rendition. The render node is the one the encoder and the GPU resize
+//! share, unless that one cannot decode H.265, and `Config::device` can name
+//! it; see `frame::vaapi::device`.
 //!
 //! Progressive 8-bit 4:2:0 only, which is everything a browser's `VideoEncoder`,
-//! WebRTC, or this crate's own encoders emit. The decoder rejects an interlaced or
-//! high-bit-depth sequence at its first SPS, which surfaces here as a decode
-//! error rather than wrong pixels. Left and top cropping are also rejected.
+//! WebRTC, or this crate's own encoders emit; H.265 is the Main profile. The
+//! decoder rejects an interlaced or high-bit-depth sequence at its first SPS,
+//! which surfaces here as a decode error rather than wrong pixels. Left and top
+//! cropping are also rejected.
 //!
-//! Unlike NVDEC, which cuvid lets us pin to zero display delay, output trails the
-//! input even without B-frames: H.264's DPB releases a picture only once a later
-//! one needs its slot, and the slot count comes from the sequence's reference and
-//! reorder limits rather than the reorder depth actually used. A stream coded with
-//! three reference frames therefore keeps three pictures in hand, which is why
-//! this backend implements [`Backend::flush`] and the layers above call it when
-//! the track ends. The decoded frames carry their own timestamps, so the delay
-//! itself needs nothing downstream.
+//! Output trails the input by the reorder depth the stream declares and no
+//! more: `kodecs-vaapi` releases a picture as soon as the SPS's reorder limit
+//! allows, so a stream without B-frames, which is what this crate's encoders,
+//! WebRTC, and openh264 emit, comes out as it decodes. A stream with B-frames
+//! keeps pictures in hand, which is why this backend implements
+//! [`Backend::flush`] and the layers above call it when the track ends. The
+//! decoded frames carry their own timestamps, so the delay itself needs nothing
+//! downstream.
 //!
 //! Under [`Output::Native`](crate::Output::Native) each picture comes back as
 //! the zero-copy [`Surface::DmaBuf`] the hardware decoded it into. Measured on
@@ -45,16 +51,19 @@
 //! picture and lets it go gets the surface decoded into again rather than a new
 //! allocation per picture. One that still wants pixels is not stranded:
 //! [`Surface::into_i420`](crate::Surface::into_i420) answers, because
-//! `moq-vaapi` keeps the surface alongside the descriptor and reads it back
+//! `kodecs-vaapi` keeps the surface alongside the descriptor and reads it back
 //! through `vaDeriveImage` rather than trying to read a tiled buffer as rows.
 
-use std::path::Path;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
+use kodecs_vaapi::decode::{Config as VaapiConfig, Decoder, ExportedFrame};
+use kodecs_vaapi::{Display, DrmDeviceIterator, VAEntrypoint, VAProfile};
 use moq_net::Timestamp;
-use moq_vaapi::decode::{Config as VaapiConfig, Decoder, ExportedFrame};
 
-use super::{Backend, Codec, Config};
+use super::submitted::Submitted;
+use super::{Backend, Codec, Config, Stream};
 use crate::frame::{I420, Surface, vaapi};
 use crate::{Error, Frame, Output};
 
@@ -62,55 +71,111 @@ pub(crate) const NAME: &str = "vaapi";
 
 pub(crate) struct Vaapi {
 	decoder: Decoder,
-	/// Whether pictures are handed out as DMA-BUFs rather than downloaded, from
-	/// [`Config::output`]. Cleared if the driver turns out not to export, so a
-	/// host that decodes but cannot share what it decoded loses the fast path
-	/// rather than the stream.
-	exporting: bool,
-	/// Whether a picture has ever come back as a descriptor, which is what
-	/// settles the question above. See [`Vaapi::exported`].
-	has_exported: bool,
+	export: Export,
+	/// Access units the decoder has taken, for the timestamp to give their
+	/// pictures: the decoder carries whole microseconds, which would change a
+	/// [`Timestamp`] at its own scale.
+	submitted: Submitted,
+	ready: VecDeque<Frame>,
+}
+
+/// Whether pictures are handed out as DMA-BUFs rather than downloaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Export {
+	/// [`Config::output`] asked for shared pictures, and none has come back yet,
+	/// so a failure is read as the driver being unable to export. See
+	/// [`Vaapi::exported`].
+	Trying,
+	/// A picture has come back as a descriptor, which settles it.
+	Exporting,
+	/// Downloaded: asked for, or the driver turned out not to export, so a host
+	/// that decodes but cannot share what it decoded loses the fast path rather
+	/// than the stream.
+	Downloading,
 }
 
 impl Vaapi {
-	/// VA-API H.265 and AV1 decode exist but are not wired up in `moq-vaapi`, so
-	/// this handles H.264 only. `config` carries no hardware scaler request we can
+	/// VA-API AV1 decode exists but is not wired up in `kodecs-vaapi`, so this
+	/// handles H.264 and H.265. `config` carries no hardware scaler request we can
 	/// honor: VA-API's scaler is a separate VPP pipeline, so callers scale the
 	/// frames themselves.
-	pub(crate) fn open(codec: Codec, config: &Config) -> Result<Box<dyn Backend>, Error> {
-		if codec != Codec::H264 {
-			return Err(Error::Codec(anyhow::anyhow!("VAAPI cannot decode {}", codec.label())));
+	pub(crate) fn open(stream: &Stream, config: &Config) -> Result<Box<dyn Backend>, Error> {
+		let (codec, required) = match stream.codec {
+			Codec::H264 => {
+				let required = match stream.h264_profile {
+					// `kodecs-vaapi` fails a profile it has no mapping for at the first
+					// SPS, whatever the driver offers, so a declared one is refused
+					// here.
+					Some(profile_idc) => match va_profile(profile_idc) {
+						Some(profile) => Some((profile, format!("H.264 profile_idc {profile_idc}"))),
+						None => {
+							return Err(Error::UnsupportedCodec(format!(
+								"VA-API decodes no H.264 profile_idc {profile_idc}"
+							)));
+						}
+					},
+					None => None,
+				};
+				(kodecs_vaapi::Codec::H264, required)
+			}
+			Codec::H265 => (
+				kodecs_vaapi::Codec::H265,
+				Some((VAProfile::VAProfileHEVCMain, "H.265 Main".to_owned())),
+			),
+			other => return Err(Error::codec(anyhow::anyhow!("VAAPI cannot decode {}", other.label()))),
+		};
+		if let Some((profile, name)) = required
+			&& offered(codec, config.device.render(), profile) == Some(false)
+		{
+			return Err(Error::UnsupportedCodec(format!("no VA-API driver here decodes {name}")));
 		}
 
 		let vaapi = VaapiConfig {
-			device: vaapi::device().map(Path::to_path_buf),
+			codec,
+			device: vaapi::device(codec, config.device.render()),
 		};
-		let decoder = Decoder::new(vaapi).map_err(|e| Error::Codec(anyhow::anyhow!("VAAPI decoder init: {e:?}")))?;
+		let decoder = Decoder::new(vaapi).map_err(|e| Error::codec(anyhow::anyhow!("VAAPI decoder init: {e:?}")))?;
 
-		let exporting = config.output == Output::Native;
-		tracing::info!(decoder = NAME, exporting, "opened H.264 decoder");
+		// The renderer imports the NV12 this exports, so `Render` keeps it too
+		// in a build that has the renderer; without one it would only download.
+		let exporting = match config.output {
+			Output::Native => true,
+			Output::Cpu => false,
+			Output::Render => cfg!(feature = "render"),
+		};
+		let export = match exporting {
+			true => Export::Trying,
+			false => Export::Downloading,
+		};
+		tracing::info!(
+			decoder = NAME,
+			codec = stream.codec.label(),
+			exporting,
+			"opened decoder"
+		);
 		Ok(Box::new(Self {
 			decoder,
-			exporting,
-			has_exported: false,
+			export,
+			submitted: Submitted::default(),
+			ready: VecDeque::new(),
 		}))
 	}
 
 	/// Decodes one access unit into GPU-resident frames, or `None` once the
 	/// driver has shown it will not export.
-	fn decode_shared(&mut self, access_unit: &Bytes, timestamp: u64) -> Option<Result<Vec<Frame>, Error>> {
-		if !self.exporting {
+	fn decode_shared(&mut self, access_unit: &Bytes, key: u64) -> Option<Result<(), Error>> {
+		if self.export == Export::Downloading {
 			return None;
 		}
 
-		let exported = self.decoder.decode_exported(access_unit, timestamp).and_then(share);
+		let exported = self.decoder.decode_exported(access_unit, key).and_then(share);
 		Some(self.exported(exported))
 	}
 
 	/// The same for the stream's tail, so a track that ends does not switch to
 	/// downloading for its last few pictures.
-	fn flush_shared(&mut self) -> Option<Result<Vec<Frame>, Error>> {
-		if !self.exporting {
+	fn flush_shared(&mut self) -> Option<Result<(), Error>> {
+		if self.export == Export::Downloading {
 			return None;
 		}
 
@@ -118,8 +183,8 @@ impl Vaapi {
 		Some(self.exported(exported))
 	}
 
-	/// Hands back the pictures a shared decode produced, and decides what a
-	/// failure to produce any means.
+	/// Queues the pictures a shared decode produced, and decides what a failure
+	/// to produce any means.
 	///
 	/// A driver can decode without being able to share what it decoded, and
 	/// native output permits CPU pictures, so until one picture
@@ -132,53 +197,68 @@ impl Vaapi {
 	/// is a decode error rather than a verdict on the driver. Reporting it as
 	/// one keeps a corrupt access unit from silently costing the rest of the
 	/// session its fast path.
-	fn exported(&mut self, exported: anyhow::Result<Vec<Frame>>) -> Result<Vec<Frame>, Error> {
+	fn exported(&mut self, exported: anyhow::Result<Vec<(u64, Surface)>>) -> Result<(), Error> {
 		match exported {
-			Ok(frames) => {
+			Ok(pictures) => {
 				// An access unit whose pictures are all still in the DPB proves
 				// nothing about exporting, so only a non-empty answer counts.
-				self.has_exported |= !frames.is_empty();
-				Ok(frames)
+				if !pictures.is_empty() {
+					self.export = Export::Exporting;
+				}
+				for (key, surface) in pictures {
+					let timestamp = self.submitted.restore(key)?;
+					self.ready.push_back(Frame::new(timestamp, surface));
+				}
+				Ok(())
 			}
-			Err(err) if self.has_exported => Err(Error::Codec(err.context("VAAPI decode to a shared surface"))),
+			Err(err) if self.export == Export::Exporting => {
+				Err(Error::codec(err.context("VAAPI decode to a shared surface")))
+			}
 			Err(err) => {
 				tracing::warn!(%err, "VAAPI cannot hand out decoded surfaces; downloading them instead");
-				self.exporting = false;
-				Ok(Vec::new())
+				self.export = Export::Downloading;
+				Ok(())
 			}
 		}
 	}
 }
 
 impl Backend for Vaapi {
-	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, _keyframe: bool) -> Result<Vec<Frame>, Error> {
-		// The timestamp rides through the decoder with the picture, so it
-		// survives the DPB reordering a stream with B-frames goes through.
-		let timestamp = timestamp.as_micros() as u64;
-		if let Some(frames) = self.decode_shared(&access_unit, timestamp) {
+	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, _keyframe: bool) -> Result<(), Error> {
+		// The microseconds ride through the decoder with the picture, so they
+		// survive the DPB reordering a stream with B-frames goes through, and name
+		// the exact timestamp to give it back.
+		let key = self.submitted.key(timestamp)?;
+		self.submitted.remember(key, timestamp);
+		if let Some(frames) = self.decode_shared(&access_unit, key) {
 			return frames;
 		}
 
 		let decoded = self
 			.decoder
-			.decode(&access_unit, timestamp)
-			.map_err(|e| Error::Codec(anyhow::anyhow!("VAAPI decode: {e:?}")))?;
+			.decode(&access_unit, key)
+			.map_err(|e| Error::codec(anyhow::anyhow!("VAAPI decode: {e:?}")))?;
 
-		convert(decoded)
+		self.convert(decoded)
 	}
 
-	/// Return the tail held by the DPB at the end of the stream.
-	fn flush(&mut self) -> Result<Vec<Frame>, Error> {
-		if let Some(frames) = self.flush_shared() {
-			return frames;
-		}
+	fn receive(&mut self) -> Result<Option<Frame>, Error> {
+		Ok(self.ready.pop_front())
+	}
 
-		let decoded = self
-			.decoder
-			.flush()
-			.map_err(|e| Error::Codec(anyhow::anyhow!("VAAPI flush: {e:?}")))?;
-
-		convert(decoded)
+	/// Queue the tail held by the DPB at the end of the stream.
+	fn flush(&mut self) -> Result<(), Error> {
+		let flushed = match self.flush_shared() {
+			Some(frames) => frames,
+			None => self
+				.decoder
+				.flush()
+				.map_err(|e| Error::codec(anyhow::anyhow!("VAAPI flush: {e:?}")))
+				.and_then(|decoded| self.convert(decoded)),
+		};
+		// The drain released every picture, so none is still owed a timestamp.
+		self.submitted.clear();
+		flushed
 	}
 
 	fn name(&self) -> &str {
@@ -186,29 +266,69 @@ impl Backend for Vaapi {
 	}
 }
 
-/// Deinterleave each decoded picture's NV12 into the CPU I420 the rest of the
-/// crate speaks, keeping the timestamp the picture was coded with.
-fn convert(decoded: Vec<moq_vaapi::decode::Frame>) -> Result<Vec<Frame>, Error> {
-	decoded
-		.into_iter()
-		.map(|frame| {
-			let i420 = I420::from_nv12(&frame.data, crate::Size::new(frame.width, frame.height))?;
-			let timestamp = Timestamp::from_micros(frame.timestamp).unwrap_or(Timestamp::ZERO);
-			Ok(Frame::new(Surface::I420(i420), timestamp))
-		})
-		.collect()
+/// The VA profile an H.264 `profile_idc` decodes under, the mapping `kodecs-vaapi`
+/// opens its config with; `None` for a profile it can't decode, such as High
+/// 4:4:4 Predictive (244), which its SPS parser rejects.
+fn va_profile(profile_idc: u8) -> Option<VAProfile::Type> {
+	match profile_idc {
+		66 => Some(VAProfile::VAProfileH264ConstrainedBaseline),
+		77 | 88 => Some(VAProfile::VAProfileH264Main),
+		100 | 110 | 122 => Some(VAProfile::VAProfileH264High),
+		_ => None,
+	}
 }
 
-/// Wrap each exported picture as the DMA-BUF surface a renderer imports, keeping
-/// the timestamp the picture was coded with.
-fn share(exported: Vec<ExportedFrame>) -> anyhow::Result<Vec<Frame>> {
+/// Whether a render node a `codec` decoder could open offers VLD decode for
+/// `profile`.
+///
+/// `Some(false)` only when every node answered and none does. A node that can't
+/// be asked, such as one whose VA driver is missing, leaves the answer unknown,
+/// since a missing driver is a fault rather than the device's refusal.
+fn offered(codec: kodecs_vaapi::Codec, named: Option<&Path>, profile: VAProfile::Type) -> Option<bool> {
+	let nodes: Vec<PathBuf> = match vaapi::device(codec, named) {
+		Some(node) => vec![node],
+		None => DrmDeviceIterator::default().collect(),
+	};
+	if nodes.is_empty() {
+		return None;
+	}
+	for node in nodes {
+		let display = Display::open_drm_display(&node).ok()?;
+		if display.query_config_profiles().ok()?.contains(&profile)
+			&& display
+				.query_config_entrypoints(profile)
+				.ok()?
+				.contains(&VAEntrypoint::VAEntrypointVLD)
+		{
+			return Some(true);
+		}
+	}
+	Some(false)
+}
+
+impl Vaapi {
+	/// Deinterleave each decoded picture's NV12 into the CPU I420 the rest of the
+	/// crate speaks, keeping the timestamp the picture was coded with.
+	fn convert(&mut self, decoded: Vec<kodecs_vaapi::decode::Frame>) -> Result<(), Error> {
+		for frame in decoded {
+			let i420 = I420::from_nv12(&frame.data, crate::Size::new(frame.width, frame.height))?;
+			let timestamp = self.submitted.restore(frame.timestamp)?;
+			self.ready.push_back(Frame::new(timestamp, Surface::I420(i420)));
+		}
+		Ok(())
+	}
+}
+
+/// Wrap each exported picture as the DMA-BUF surface a renderer imports, with the
+/// microseconds the picture was coded with.
+fn share(exported: Vec<ExportedFrame>) -> anyhow::Result<Vec<(u64, Surface)>> {
 	exported
 		.into_iter()
 		.map(|frame| {
-			let timestamp = Timestamp::from_micros(frame.timestamp).unwrap_or(Timestamp::ZERO);
+			let key = frame.timestamp;
 			// A decode target names no color space, so the renderer infers one
 			// from the frame size exactly as it does for a downloaded picture.
-			Ok(Frame::new(Surface::DmaBuf(vaapi::adopt(frame, None)?), timestamp))
+			Ok((key, Surface::DmaBuf(vaapi::adopt(frame, None)?)))
 		})
 		.collect()
 }
@@ -216,8 +336,8 @@ fn share(exported: Vec<ExportedFrame>) -> anyhow::Result<Vec<Frame>> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::decode::{Config as DecodeConfig, Kind as DecodeKind};
-	use crate::encode::{Config as EncodeConfig, Encoder, Kind as EncodeKind};
+	use crate::decode::{Backend as DecodeBackend, Config as DecodeConfig};
+	use crate::encode::{Backend as EncodeBackend, Config as EncodeConfig, Encoder};
 
 	/// Real hardware only: skip on a box with no libva or no VA-API H.264 decode
 	/// entrypoint, so these are no-ops on CI and validate on an Intel or AMD box.
@@ -227,7 +347,7 @@ mod tests {
 
 	fn decode_config() -> DecodeConfig {
 		DecodeConfig {
-			kind: DecodeKind::Named(NAME.into()),
+			backend: DecodeBackend::Named(NAME.into()),
 			output: Output::Cpu,
 			..DecodeConfig::new()
 		}
@@ -241,14 +361,29 @@ mod tests {
 	}
 
 	/// On a host with no usable VA stack, opening must return an `Err` (so
-	/// `Kind::Auto` falls through to openh264) rather than panicking inside libva.
+	/// `Backend::Auto` falls through to openh264) rather than panicking inside libva.
 	/// A no-op on a box that does have one.
 	#[test]
 	fn missing_driver_errors_instead_of_panicking() {
 		if hw_available() {
 			return;
 		}
-		assert!(Vaapi::open(Codec::H264, &decode_config()).is_err());
+		assert!(Vaapi::open(&Codec::H264.into(), &decode_config()).is_err());
+	}
+
+	/// A declared profile `kodecs-vaapi` can't decode, such as High 4:4:4 Predictive,
+	/// is refused before any driver is asked, on any host.
+	#[test]
+	fn an_unmapped_profile_is_refused() {
+		let stream = Stream {
+			h264_profile: Some(244),
+			..Codec::H264.into()
+		};
+		match Vaapi::open(&stream, &decode_config()) {
+			Err(Error::UnsupportedCodec(reason)) => assert!(reason.contains("244"), "{reason}"),
+			Err(other) => panic!("expected a refusal, got {other:?}"),
+			Ok(_) => panic!("opened a High 4:4:4 Predictive decoder"),
+		}
 	}
 
 	/// A static RGBA gradient that varies in both axes, so the chroma planes have
@@ -288,11 +423,11 @@ mod tests {
 		let expected = I420::from_rgba(&rgba, w * 4, crate::Size::new(w, h)).unwrap();
 
 		let mut encoder = Encoder::new(&EncodeConfig {
-			kind: EncodeKind::Software,
-			..EncodeConfig::new(w, h, crate::Rate::new(30, 1).unwrap())
+			backend: EncodeBackend::Software,
+			..EncodeConfig::new(w, h, crate::FrameRate::new(30, 1).unwrap())
 		})
 		.unwrap();
-		let mut decoder = Vaapi::open(Codec::H264, &decode_config()).expect("VAAPI H.264 decoder");
+		let mut decoder = Vaapi::open(&Codec::H264.into(), &decode_config()).expect("VAAPI H.264 decoder");
 
 		let mut decoded = Vec::new();
 		for i in 0..10u64 {
@@ -300,9 +435,9 @@ mod tests {
 				encoder.cut().unwrap();
 			}
 			let surface = Surface::rgba(&rgba, crate::Size::new(w, h)).unwrap();
-			let frame = Frame::new(surface, Timestamp::from_micros(i * 33_333).unwrap());
-			for encoded in encoder.encode(&frame).unwrap() {
-				decoded.extend(decoder.decode(encoded.payload, encoded.timestamp, i == 0).unwrap());
+			let frame = Frame::new(Timestamp::from_micros(i * 33_333).unwrap(), surface);
+			for encoded in encoder.encode_all(&frame).unwrap() {
+				decoded.extend(decoder.decode_all(encoded.payload, encoded.timestamp, i == 0).unwrap());
 			}
 		}
 
@@ -310,7 +445,7 @@ mod tests {
 		for (i, frame) in decoded.iter().enumerate() {
 			// openh264 encodes IPPP, so the pictures come back in feed order.
 			assert_eq!(
-				frame.timestamp.as_micros(),
+				frame.timestamp.as_micros().unwrap(),
 				i as u128 * 33_333,
 				"timestamp did not ride the picture"
 			);
@@ -341,12 +476,12 @@ mod tests {
 		let rgba = gradient_rgba(w, h);
 
 		let mut encoder = Encoder::new(&EncodeConfig {
-			kind: EncodeKind::Software,
-			..EncodeConfig::new(w, h, crate::Rate::new(30, 1).unwrap())
+			backend: EncodeBackend::Software,
+			..EncodeConfig::new(w, h, crate::FrameRate::new(30, 1).unwrap())
 		})
 		.unwrap();
-		let mut exporting = Vaapi::open(Codec::H264, &gpu_decode_config()).expect("VAAPI H.264 decoder");
-		let mut downloading = Vaapi::open(Codec::H264, &decode_config()).expect("a second decoder");
+		let mut exporting = Vaapi::open(&Codec::H264.into(), &gpu_decode_config()).expect("VAAPI H.264 decoder");
+		let mut downloading = Vaapi::open(&Codec::H264.into(), &decode_config()).expect("a second decoder");
 
 		let mut exported = Vec::new();
 		let mut downloaded = Vec::new();
@@ -355,11 +490,11 @@ mod tests {
 				encoder.cut().unwrap();
 			}
 			let surface = Surface::rgba(&rgba, crate::Size::new(w, h)).unwrap();
-			let frame = Frame::new(surface, Timestamp::from_micros(i * 33_333).unwrap());
-			for encoded in encoder.encode(&frame).unwrap() {
+			let frame = Frame::new(Timestamp::from_micros(i * 33_333).unwrap(), surface);
+			for encoded in encoder.encode_all(&frame).unwrap() {
 				let (payload, timestamp) = (encoded.payload, encoded.timestamp);
-				exported.extend(exporting.decode(payload.clone(), timestamp, i == 0).unwrap());
-				downloaded.extend(downloading.decode(payload, timestamp, i == 0).unwrap());
+				exported.extend(exporting.decode_all(payload.clone(), timestamp, i == 0).unwrap());
+				downloaded.extend(downloading.decode_all(payload, timestamp, i == 0).unwrap());
 			}
 		}
 		assert!(!exported.is_empty(), "VAAPI produced no frames");
@@ -398,13 +533,11 @@ mod tests {
 
 	/// Regression: every picture fed in comes back out, which needs the flush.
 	///
-	/// H.264 releases a picture from the DPB only once a later one needs its slot,
-	/// so a stream simply stopping leaves its tail there. How many depends on the
-	/// sequence's reference and reorder limits, not on the reorder depth the
-	/// stream used: openh264 codes one reference frame and loses the last picture,
-	/// x264's default three loses three. The `decode` half of the assertion is
-	/// what keeps this honest, since a decoder that held nothing back would pass
-	/// the rest of it without a flush ever running.
+	/// A stream with B-frames keeps pictures in the DPB until later ones come
+	/// out ahead of them, so a stream simply stopping leaves its tail there. The
+	/// fixture is libx264 at High profile with three B-frames. The `decode` half
+	/// of the assertion is what keeps this honest, since a decoder that held
+	/// nothing back would pass the rest of it without a flush ever running.
 	#[test]
 	fn flushing_returns_the_tail_the_dpb_holds() {
 		if !hw_available() {
@@ -416,7 +549,7 @@ mod tests {
 	/// The same for GPU-resident output, which drains through `flush_exported`
 	/// rather than `flush`. Without its own case it would be the one path where a
 	/// track's last pictures go missing, since the two drains are separate calls
-	/// into `moq-vaapi` and only one of them is on the default path.
+	/// into `kodecs-vaapi` and only one of them is on the default path.
 	#[test]
 	fn flushing_returns_the_tail_of_a_gpu_stream() {
 		if !hw_available() {
@@ -426,44 +559,73 @@ mod tests {
 	}
 
 	fn flushing_returns_the_tail(config: &DecodeConfig) {
-		const FRAMES: u64 = 5;
-		let (w, h) = (320u32, 240u32);
-		let rgba = gradient_rgba(w, h);
-
-		let mut encoder = Encoder::new(&EncodeConfig {
-			kind: EncodeKind::Software,
-			..EncodeConfig::new(w, h, crate::Rate::new(30, 1).unwrap())
-		})
-		.unwrap();
-		let mut decoder = Vaapi::open(Codec::H264, config).expect("VAAPI H.264 decoder");
+		let units = crate::decode::conformance::split(include_bytes!("../test_data/bframes_64x64_pattern_30f.h264"));
+		let mut decoder = Vaapi::open(&Codec::H264.into(), config).expect("VAAPI H.264 decoder");
 
 		let mut streamed = Vec::new();
-		for i in 0..FRAMES {
-			if i == 0 {
-				encoder.cut().unwrap();
-			}
-			let surface = Surface::rgba(&rgba, crate::Size::new(w, h)).unwrap();
-			let frame = Frame::new(surface, Timestamp::from_micros(i * 33_333).unwrap());
-			for encoded in encoder.encode(&frame).unwrap() {
-				streamed.extend(decoder.decode(encoded.payload, encoded.timestamp, i == 0).unwrap());
-			}
+		for unit in &units {
+			streamed.extend(
+				decoder
+					.decode_all(unit.payload.clone(), unit.timestamp, unit.keyframe)
+					.unwrap(),
+			);
 		}
 		assert!(
-			(streamed.len() as u64) < FRAMES,
+			streamed.len() < units.len(),
 			"the DPB held nothing back, so this test proves nothing"
 		);
 
-		let flushed = decoder.flush().unwrap();
-		let timestamps: Vec<u128> = streamed
+		let flushed = decoder.flush_all().unwrap();
+		// Timestamps have no total order across scales, so they compare as microseconds.
+		let mut timestamps: Vec<u128> = streamed
 			.iter()
 			.chain(&flushed)
-			.map(|frame| frame.timestamp.as_micros())
+			.map(|frame| frame.timestamp.as_micros().unwrap())
 			.collect();
-		let expected: Vec<u128> = (0..FRAMES as u128).map(|i| i * 33_333).collect();
+		timestamps.sort_unstable();
+		let expected: Vec<u128> = units.iter().map(|unit| unit.timestamp.as_micros().unwrap()).collect();
 		assert_eq!(timestamps, expected, "the stream lost pictures at its end");
 
 		// A second flush has nothing left to hand back, so the drain is idempotent
 		// and a caller that flushes twice does not see a picture twice.
-		assert!(decoder.flush().unwrap().is_empty());
+		assert!(decoder.flush_all().unwrap().is_empty());
+	}
+
+	/// A stream without B-frames comes out as it decodes, one picture per
+	/// access unit with nothing left for the flush.
+	///
+	/// openh264 declares one frame buffer, so a decoder that waits for the next
+	/// picture to need it hands each picture out one access unit late. A player
+	/// that keeps only the newest picture would show every one a frame interval
+	/// behind.
+	#[test]
+	fn a_stream_without_b_frames_is_not_held_back() {
+		if !hw_available() {
+			return;
+		}
+		for config in [decode_config(), gpu_decode_config()] {
+			let (w, h) = (320u32, 240u32);
+			let rgba = gradient_rgba(w, h);
+			let mut encoder = Encoder::new(&EncodeConfig {
+				backend: EncodeBackend::Software,
+				..EncodeConfig::new(w, h, crate::FrameRate::new(30, 1).unwrap())
+			})
+			.unwrap();
+			let mut decoder = Vaapi::open(&Codec::H264.into(), &config).expect("VAAPI H.264 decoder");
+
+			for i in 0..5u64 {
+				if i == 0 {
+					encoder.cut().unwrap();
+				}
+				let surface = Surface::rgba(&rgba, crate::Size::new(w, h)).unwrap();
+				let timestamp = Timestamp::from_micros(i * 33_333).unwrap();
+				for encoded in encoder.encode_all(&Frame::new(timestamp, surface)).unwrap() {
+					let decoded = decoder.decode_all(encoded.payload, encoded.timestamp, i == 0).unwrap();
+					let timestamps: Vec<Timestamp> = decoded.iter().map(|frame| frame.timestamp).collect();
+					assert_eq!(timestamps, [timestamp], "picture {i} was held back");
+				}
+			}
+			assert!(decoder.flush_all().unwrap().is_empty());
+		}
 	}
 }

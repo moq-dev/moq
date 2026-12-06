@@ -9,64 +9,116 @@
 
 set working-directory := '..'
 
-# `moq-net-fuzz` is a workspace member only so it shares the root lockfile; libFuzzer
+# The `*-fuzz` crates are workspace members only so they share the root lockfile; libFuzzer
 # needs a nightly toolchain and sanitizer flags, so `just rs fuzz` is the one recipe
 # that may compile it. Every `--workspace` below therefore carries this, as does
 # sh/rs/select.sh, since it cannot read this.
-no_fuzz := "--exclude moq-net-fuzz"
+no_fuzz := "--exclude moq-net-fuzz --exclude kuic-fuzz --exclude moq-mux-fuzz --exclude kuic-sock-fuzz --exclude moq-uring-fuzz --exclude qmux-fuzz --exclude moq-auth-fuzz --exclude moq-archive-fuzz"
 
 default:
     just check
 
-# Default features for the selected packages. The full workspace permutations
-# each cost a separate compile, so `features` covers them nightly. No `cargo
-# check` pass: clippy is a superset of it, and the two use different rustc
-# wrappers, so running both compiles the workspace twice.
+# Model-check a TLA+ spec with TLC, e.g. `just rs tla moq-net/verify/failover/FailoverChain.tla`.
+# Pass `-config rs/<path>.cfg` for a config not named after the spec, and
+# `../<path>.tla` for a spec outside `rs/`, such as a generated one in `.tmp/`.
+# sh/tlc.py says how a run shares the host.
+tla spec *args:
+    python3 sh/tlc.py rs/{{ spec }} {{ args }}
+
+# Default features for the selected packages; `features` covers the feature
+# matrix nightly. No `cargo check` pass: clippy is a
+# superset of it, and the two use different rustc wrappers, so running both
+# compiles the workspace twice.
 #
 # A bare `just rs check` is default-members, which skips libmoq, moq-ffi,
-# moq-gst, and moq-wasm; pass `--workspace` for all of it.
+# and moq-gst; pass `--workspace` for all of it.
 
-# Compile, lint, format-check, doc-check, and verify dependency hygiene.
+# Compile, lint, format-check, doc-check (under CI_STRICT), and verify dependency hygiene.
 [positional-arguments]
 check *args:
-    cargo clippy --locked --all-targets "$@" -- -D warnings
-    just rs _lint "$@"
+    bash sh/local.sh cargo clippy --locked --all-targets "$@" -- -D warnings
+    just rs lint "$@"
 
-# `check` with clippy replaced by the `test` build, whose clippy-driver reports
-# the same findings. `build.warnings` turns them into errors without entering
-# cargo's fingerprint, so a later plain `test` reuses the artifacts. A
-# selection can hold nothing testable (moq-wasm has no host tests).
+# `check` with clippy enforced by the `test` build. A selection can hold
+# nothing testable.
 
 # Compile, lint, and test in one build, plus everything else `check` verifies.
 [positional-arguments]
 check-test *args:
-    CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ require("clippy-driver") }} cargo nextest run --locked --all-targets --no-tests=pass "$@"
-    just rs _lint "$@"
+    just rs test --no-tests=pass "$@"
+    just rs lint "$@"
 
 # Everything `check` verifies besides clippy.
 [positional-arguments]
-_lint *args:
-    python3 sh/rs/stats-docs.py
-    cargo fmt --all --check
-    RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps "$@"
-    cargo shear
-    cargo sort --workspace --check --no-format
+lint *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    run() { "$@" || { echo "error: $* failed" >&2; return 1; }; }
+    pids=()
+    run python3 sh/rs/stats-docs.py & pids+=($!)
+    # The environment is process-wide, so nothing writes it. A text check, because the
+    # clock lint's test allowances also silence clippy's disallowed_methods.
+    (
+        rc=0
+        git grep --untracked -nE '(^|[^[:alnum:]_])(set_var|remove_var)[[:space:]]*\(' -- 'rs/*.rs' || rc=$?
+        [ "$rc" -eq 1 ] || { echo "error: a write to the process environment: pass the value down, or run a test in a child with test_env::Env" >&2; exit 1; }
+    ) & pids+=($!)
+    run cargo fmt --all --check & pids+=($!)
+    # Rustdoc is never shared across checkouts by the build cache, so only
+    # `just ci` (CI_STRICT), which the merge queue runs, builds the docs.
+    if [[ -n "${CI_STRICT:-}" ]]; then
+        RUSTDOCFLAGS="-D warnings" run bash sh/local.sh cargo doc --locked --no-deps "$@" & pids+=($!)
+    fi
+    run cargo shear --deny-warnings & pids+=($!)
+    # The workspace-hack's table order is `cargo hakari`'s, which `cargo sort` disagrees with.
+    (
+        mapfile -t manifests < <(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name != "workspace-hack") | .manifest_path | rtrimstr("/Cargo.toml")')
+        run cargo sort --check --no-format . "${manifests[@]}"
+    ) & pids+=($!)
+    run cargo hakari generate --diff & pids+=($!)
+    # The Verus proofs build in their own workspaces, whose lockfiles a version bump of a path
+    # dependency such as kio leaves stale, and `verify` (nightly) refuses a stale one.
+    for manifest in rs/kio/verify/Cargo.toml rs/moq-net/verify-verus/Cargo.toml; do
+        run cargo metadata --locked --format-version 1 --manifest-path "$manifest" >/dev/null & pids+=($!)
+    done
+    run python3 sh/rs/hakari.py & pids+=($!)
+    run python3 sh/rs/crypto.py & pids+=($!)
+    run just rs bans & pids+=($!)
+    fail=0
+    for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
+    exit "$fail"
 
 # Auto-fix clippy/format/shear/sort.
 [positional-arguments]
 fix *args:
-    cargo clippy --locked --fix --allow-staged --allow-dirty --all-targets "$@"
+    bash sh/local.sh cargo clippy --locked --fix --allow-staged --allow-dirty --all-targets "$@"
     cargo fmt --all
     cargo shear --fix
-    cargo sort --workspace --no-format
+    cargo hakari generate
+    cargo sort --no-format . $(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name != "workspace-hack") | .manifest_path | rtrimstr("/Cargo.toml")')
+
+# Regenerate nix/Cargo.nix, the per-crate Nix build, after a manifest or lock change.
+[positional-arguments]
+cargo-nix *args:
+    sh/rs/cargo-nix.sh "$@"
 
 # Like `check`, but only the crates in a changed-file list plus their dependents.
 check-changed $LIST:
     sh/rs/select.sh check "$LIST"
 
+# Like `lint`, but only the crates in a changed-file list plus their dependents.
+lint-changed $LIST:
+    sh/rs/select.sh lint "$LIST"
+
 # Like `check-test`, but only the crates in a changed-file list plus their dependents.
 check-test-changed $LIST:
     sh/rs/select.sh check-test "$LIST"
+
+# Clippy for macOS and Windows from this host, on the crates in a changed-file
+# list (or `--all`) plus their dependents; the gate runs it on every Rust diff.
+# Outside CI_STRICT it lints only those that name a platform (sh/rs/select.sh).
+cross-lint-changed $LIST:
+    sh/rs/select.sh cross "$LIST"
 
 # Like `fix`, but only the crates in a changed-file list plus their dependents.
 fix-changed $LIST:
@@ -76,186 +128,472 @@ fix-changed $LIST:
 test-changed $LIST:
     sh/rs/select.sh test "$LIST"
 
-# Compile moq-tokio by itself at the feature extremes and with each crypto provider.
-tokio-features:
-    sh/rs/tokio-features.sh
-
 # Runs the `#[cfg(windows)]` code past the compiler, which the Linux gate
-# skips; platform.yml runs it on a Windows runner, scoped like `check-changed`
-# so a one-crate PR compiles one crate on these slow runners too. Default
+# skips; platform.yml runs it on a Windows runner over every package. Default
 # features, since jemalloc doesn't build on MSVC.
 
 # Compile what the branch changed since BASE on a Windows host, or everything with `--all`.
 windows $BASE="":
     sh/rs/platform.sh "$BASE"
 
-# Compile and test the io_uring relay path, which is off the default feature set.
-# Linux-only, and the tests below the 6.12 kernel floor skip themselves.
+# Test the platform-sensitive crates on Windows, independent of the diff.
+windows-test:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source sh/checks.sh
+    run just rs test --manifest-path rs/moq-auth/Cargo.toml
+    run just rs test -p kio -p hang -p moq-tokio -p kuic-sock -p moq-relay
+    run just rs test -p moq-cli --bin moq --no-default-features --features capture -E 'test(=devices::tests::video_enumeration_after_wasapi)'
+    run just rs test -p moq-video --no-default-features --features render -E 'test(/^render::export::/)'
+    finish
+
+# Test the io_uring relay path on a kernel that supports it.
+# Linux-only; CI_STRICT requires a supported kernel instead of skipping tests.
 [positional-arguments]
 uring *args:
-    just rs uring-check "$@"
-    cargo nextest run --locked -p moq-uring -p moq-relay --features moq-relay/io-uring --all-targets "$@"
-    cargo clippy --locked -p moq-uring -p moq-relay --features moq-relay/io-uring,moq-relay/qlog --all-targets "$@" -- -D warnings
-    cargo nextest run --locked -p moq-uring --features qlog --all-targets "$@"
+    bash sh/rs/nextest.sh cargo nextest run --locked -p moq-uring -p moq-relay --tests "$@"
+    # Signal ownership and scoped tracing must also survive sharing one process.
+    cargo test --locked -p moq-relay --test integration
+    # Needs a second IPv6 address on lo, which the io_uring CI lanes add.
+    bash sh/rs/nextest.sh cargo nextest run --locked -p moq-uring --test integration --run-ignored only -E 'test(=local_addr::a_v6_wildcard_answers_from_the_address_reached)' "$@"
 
-# Compile the io_uring relay path, off the default feature set.
-[positional-arguments]
-uring-check *args:
-    cargo clippy --locked -p moq-uring -p moq-relay --features moq-relay/io-uring --all-targets "$@" -- -D warnings
-
-# The Apple-gated code in moq-video, moq-audio, and moq-sock, which
+# The Apple-gated code in moq-video, moq-audio, and kuic-sock, which
 # platform.yml compiles on a Mac runner alongside `windows`.
 
 # Compile what the branch changed since BASE on a macOS host, or everything with `--all`.
 macos $BASE="":
     sh/rs/platform.sh "$BASE"
 
-# Compile and lint the capture feature, which the default check skips.
+# Test the platform-sensitive crates on macOS, independent of the diff.
+macos-test:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source sh/checks.sh
+    run just rs test --manifest-path rs/moq-auth/Cargo.toml
+    run just rs test -p kio -p hang -p moq-tokio -p kuic-sock
+    # AVFoundation, the reader behind QuickTime Player and Safari, lists a finished MP4's chapters.
+    run just rs test -p moq-mux --lib -E 'test(=container::mp4::tests::apple_lists_the_chapters)'
+    run just rs test -p moq-video --no-default-features -E 'test(encode::backend::videotoolbox::tests)'
+    # With the bindings' OpenH264 fallback in, automatic selection still opens VideoToolbox.
+    run just rs test -p moq-video --no-default-features --features openh264 -E 'test(=decode::decoder::tests::auto_prefers_hardware_over_openh264)'
+    # Runner has no camera; these tests need none.
+    run just rs test -p moq-video --no-default-features --features capture -E 'test(/^capture::avfoundation::tests::/)'
+    run just rs test -p moq-video --no-default-features --features render -E 'test(/^render::export::/)'
+    # The runner's paravirtual Metal device proves the IOSurface import, ignored elsewhere.
+    run just rs test -p moq-video --no-default-features --features render --lib --run-ignored only \
+        -E 'test(/^render::renderer::tests::(the_metal_import_matches_the_cpu_path|imports_survive_decoder_pool_recycling)$/)'
+    finish
+
+# Compile and lint the capture and playback features, which the default check skips.
 [positional-arguments]
 capture *args:
-    cargo clippy --locked -p moq-video -p moq-audio --all-targets --features moq-video/capture,moq-audio/capture "$@" -- -D warnings
+    bash sh/local.sh cargo clippy --locked -p moq-video -p moq-audio --all-targets --features moq-video/capture,moq-audio/capture,moq-audio/playback "$@" -- -D warnings
 
-# The capture tests drive synthetic devices, so they need no hardware.
+# moq-net without its `async` feature: the lib, its tests, and (under CI_STRICT, as for `lint`) its docs.
+no-async:
+    bash sh/local.sh cargo clippy --locked -p moq-net --no-default-features --lib --tests -- -D warnings
+    [ -z "${CI_STRICT:-}" ] || RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p moq-net --no-default-features --no-deps
 
-# Test the capture feature, which the default test pass skips.
+# moq-net's `fuzz` module alone, as the fuzz crates build it: every other build
+# unifies `test-support` back in, which hides a call into a test-only door.
+net-fuzz:
+    bash sh/local.sh cargo clippy --locked -p moq-net --features fuzz --lib -- -D warnings
+
+# Lint media tests without the device features the gate's test build enables.
+media-defaults:
+    bash sh/local.sh cargo clippy --locked -p moq-audio -p moq-video --tests -- -D warnings
+
+# The capture and playback tests drive synthetic devices, so they need no hardware.
+
+# Test the capture and playback features, which the default test pass skips.
 [positional-arguments]
 capture-test *args:
-    just rs test -p moq-video -p moq-audio --features moq-video/capture,moq-audio/capture "$@"
+    just rs test -p moq-video -p moq-audio --features moq-video/capture,moq-audio/capture,moq-audio/playback "$@"
+
+# Stream V4L2 capture from the kernel's vivid virtual camera (`sudo modprobe vivid`
+# first); without one the tests skip, or fail under CI_STRICT.
+v4l2:
+    just rs test -p moq-video --no-default-features --features capture --lib --run-ignored only -E 'test(/^capture::v4l2::tests::vivid::/)'
+
+# Run the Windows.Graphics.Capture matrix on an interactive Windows desktop with a
+# GPU and a Media Foundation H.264 encoder. It opens, resizes, minimizes, and
+# closes its own test windows and moves the mouse, so leave the desktop alone.
+wgc:
+    just rs test -p moq-video --features capture,openh264 --lib --run-ignored only --test-threads 1 -E 'test(/wgc_/)'
+
+# Compare SHM and GetImage through production capture on the current X11 display.
+x11-bench:
+    just rs test --release -p moq-video --no-default-features --features capture -E 'test(x11_capture_workload)' --run-ignored only --no-capture
+
+# Compare RGB conversion allocation separately, without an X server.
+x11-rgb-bench:
+    just rs test --release -p moq-video --no-default-features --features capture -E 'test(x11_rgb_workload)' --run-ignored only --no-capture
+
+# Use an isolated virtual X server and retain paired measurements for comparison.
+x11-bench-ci:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    log="${MOQ_X11_BENCH_LOG:-.tmp/x11-capture-benchmark.log}"
+    mkdir -p "$(dirname "$log")"
+    {
+        git rev-parse HEAD
+        rustc --version
+        xvfb-run -a -s "-screen 0 1920x1080x24 -nolisten tcp" just rs x11-bench
+        just rs x11-rgb-bench
+    } 2>&1 | tee "$log"
 
 # moq-video's MediaCodec code is `#[cfg(target_os = "android")]`. Needs an NDK,
-# which the dev shell lacks, so android.yml runs it outside Nix. `check` rather
+# which the dev shell lacks, so android.yml runs it outside Nix with the
+# workspace-hack disabled (`cargo hakari disable && cargo update --workspace`).
+# Do the same locally, then restore Cargo.lock and rs/workspace-hack. `check` rather
 # than a denying clippy: the capture plumbing is dead on a target without a
 # capture backend.
 
-# Compile the Android backends, which the host-target check skips.
+# Compile the Android backends, which the host-target check skips, and assert the
+# moq-ffi library links logcat (`Log::init` is silent on Android without it) and
+# MediaCodec (without it, video falls back to OpenH264), and carries its whole
+# C++ runtime rather than needing libc++_shared.so, which the AAR does not ship,
+# or leaving the C++ ABI undefined, as an exported RUSTFLAGS would by dropping
+# .cargo/config.toml's Android link flags. The tools' output is captured before
+# the refusals search it, so a missing or failing tool fails the recipe.
 [positional-arguments]
 android *args:
-    cargo ndk -t arm64-v8a --platform 26 check --locked -p moq-video --all-targets "$@"
+    bash sh/local.sh cargo ndk -t arm64-v8a --platform 26 check --locked -p moq-video --all-targets "$@"
+    bash sh/local.sh cargo ndk -t arm64-v8a --platform 26 -o target/android-jni build-ffi "$@"
+    nm -D --undefined-only target/android-jni/arm64-v8a/libmoq_ffi.so | grep -q __android_log_
+    nm -D --undefined-only target/android-jni/arm64-v8a/libmoq_ffi.so | grep -q AMediaCodec_createEncoderByType
+    dynamic="$(readelf -d target/android-jni/arm64-v8a/libmoq_ffi.so)" && ! printf '%s' "$dynamic" | grep -q 'libc++_shared'
+    undefined="$(nm -D --undefined-only target/android-jni/arm64-v8a/libmoq_ffi.so)" && ! printf '%s' "$undefined" | grep -Eq '__cxa_(begin_catch|guard_acquire|pure_virtual)|__gxx_personality'
 
-# moq-wasm's crate root is `#![cfg(target_arch = "wasm32")]`, so only a wasm32
-# build sees the code. Not to be confused with `just js wasm`, which builds the
-# shippable `@moq/wasm` package. `moq-mux` and `moq-ffi` share the invocation
-# because moq-mux needs the getrandom backend only its siblings declare, and
-# features unify only within one cargo invocation.
-
-# Compile and lint the browser/WASM bindings, which the host-target check skips.
+# Run moq-video's ignored MediaCodec tests on the Android device or emulator adb
+# reaches. Needs an NDK and the workspace-hack disabled, like `android`;
+# android.yml's `emulator` job runs it on an x86_64 emulator.
 [positional-arguments]
-wasm *args:
-    cargo clippy --locked -p moq-wasm -p moq-mux -p moq-ffi --target wasm32-unknown-unknown --lib "$@" -- -D warnings
+android-test *args:
+    sh/rs/android-test.sh "$@"
 
-# Auto-fix the browser/WASM bindings.
-[positional-arguments]
-wasm-fix *args:
-    cargo clippy --locked --fix --allow-staged --allow-dirty -p moq-wasm -p moq-mux -p moq-ffi --target wasm32-unknown-unknown --lib "$@"
-    cargo fmt -p moq-wasm -p moq-mux -p moq-ffi
+# Check deny.toml's bans, such as one rind per binary, which only a fat-LTO release link
+# would otherwise catch. `lint` runs it; advisories change without a diff, so they stay in `audit`.
+bans:
+    cargo deny --locked --log-level error check bans
 
 # Audit dependencies against deny.toml. Nightly: advisories land without a diff.
 audit:
-    cargo deny check --show-stats
-
-# Verify relay startup validation without a QUIC backend.
-relay-minimal:
-    cargo nextest run --locked -p moq-relay --no-default-features --lib -E 'test(workers_require_a_quic_backend)'
+    bash sh/local.sh cargo deny check --show-stats
 
 # Outside nextest because the staticlib link alone outlasts its hang budget.
 
-# Compile and run libmoq's C fixtures, and the C doc samples, against libmoq.a. Must run on Unix.
-c-tests:
-    sh/rs/c-tests.sh
+# Compile and run libmoq's C fixtures, and the C doc samples, against libmoq.a; `--syntax` only compiles them against moq.h. Must run on Unix.
+[positional-arguments]
+c-tests *args:
+    sh/rs/c-tests.sh "$@"
 
-# The feature permutations `check` leaves out, nightly. `--all-features` is the
-# only thing that compiles moq-cli's play/capture, the device features, the
-# Linux bindgen codecs, PipeWire, and jemalloc; `--no-default-features` the only
-# thing that compiles the `#[cfg(not(feature = ...))]` arms.
+# The workspace-hack would supply third-party features a crate forgets to
+# declare, so CI runs this after `cargo hakari disable && cargo update
+# --workspace`; do the same locally, then `git checkout Cargo.lock rs/workspace-hack`.
 
-# Compile the workspace at the feature extremes.
-features:
-    cargo check --locked --workspace {{ no_fuzz }} --all-targets --no-default-features
-    cargo hack check --locked -p moq-tokio --each-feature --exclude-features _transport --features aws-lc-rs
-    cargo check --locked -p moq-relay --no-default-features
-    just rs relay-minimal
-    cargo check --locked -p moq-cli --no-default-features
-    cargo check --locked -p moq-bench --no-default-features
-    cargo check --locked -p moq-boy --no-default-features
-    cargo check --locked -p moq-hls -p moq-rtmp -p moq-rtc --no-default-features --all-targets
-    cargo clippy --locked --workspace {{ no_fuzz }} --all-targets --all-features -- -D warnings
-    RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace {{ no_fuzz }} --all-features --no-deps
-    cargo nextest run --locked --workspace {{ no_fuzz }} --all-targets --all-features
+# Each shard is one of CI's parallel Features jobs, sized to finish well inside
+# its hour.
+#
+# isolated: per-crate feature subsets that a workspace build would unify away.
+# media: the media boundaries and their dependency absence contracts.
+# crates: no-default-features crate builds and moq-cli's capture tests.
+# lint: workspace all-features clippy and docs.
+# test: workspace all-features nextest, moq's only all-features test run.
 
-# Compile the media crates at supported feature boundaries and prove expensive
+# Compile the full feature matrix, including isolated combinations and their tests, or only the named shards.
+[positional-arguments]
+features *shards:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source sh/checks.sh
+    all=(isolated media crates lint test)
+    shards=("$@")
+    ((${#shards[@]})) || shards=("${all[@]}")
+    for shard in "${shards[@]}"; do
+        known=0
+        for name in "${all[@]}"; do [[ $shard == "$name" ]] && known=1; done
+        if ((!known)); then
+            (IFS="|"; echo "usage: just rs features [${all[*]}]..." >&2)
+            exit 2
+        fi
+    done
+    for shard in "${shards[@]}"; do
+        case $shard in
+            isolated)
+                run just rs net-features --all
+                run just rs coroutines
+                run just rs quic-features --all
+                ;;
+            media)
+                run just rs media-features --all
+                ;;
+            crates)
+                run bash sh/local.sh cargo check --locked --workspace {{ no_fuzz }} --all-targets --no-default-features
+                run bash sh/local.sh cargo check --locked -p moq-cli --no-default-features
+                run just rs test -p moq-cli --no-default-features --features capture -E 'test(capture_window)'
+                run just rs test -p moq-cli --no-default-features --features capture,pipewire -E 'test(capture_window)'
+                # Alone, since the workspace's `kio/sim` dev-dependencies would unify `kio/async` back in.
+                run bash sh/local.sh cargo check --locked --manifest-path rs/moq-auth/Cargo.toml --lib --all-features
+                run bash sh/local.sh cargo check --locked -p moq-hls -p moq-rtmp -p moq-webrtc --no-default-features --all-targets
+                ;;
+            lint)
+                run bash sh/local.sh cargo clippy --locked --workspace {{ no_fuzz }} --all-targets --all-features -- -D warnings
+                run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked --workspace {{ no_fuzz }} --all-features --no-deps
+                ;;
+            test)
+                run bash sh/rs/nextest.sh cargo nextest run --locked --workspace {{ no_fuzz }} --all-targets --all-features
+                ;;
+        esac
+    done
+    finish
+
+# Compile and test the explicit-time model without async helpers or sessions.
+[positional-arguments]
+net-features *args:
+    bash sh/rs/net-features.sh "$@"
+
+# Prove the poll-only library builds compile no coroutines and document cleanly.
+coroutines:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source sh/checks.sh
+    run bash sh/rs/coroutines.sh kio -- --no-default-features --features macros,runtime,manual,serde
+    run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p kio --no-deps --no-default-features --features macros,runtime,manual,serde
+    run bash sh/rs/coroutines.sh moq-net -- --no-default-features
+    run bash sh/rs/coroutines.sh moq-json -- --no-default-features
+    run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p moq-json --no-deps --no-default-features
+    run bash sh/rs/coroutines.sh hang -- --no-default-features
+    run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p hang --no-deps --no-default-features
+    run bash sh/rs/coroutines.sh moq-mux -- --no-default-features
+    run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p moq-mux --no-deps --no-default-features
+    run bash sh/rs/coroutines.sh moq-hls -- --no-default-features
+    run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p moq-hls --no-deps --no-default-features
+    run bash sh/rs/coroutines.sh moq-stats -- --no-default-features
+    run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p moq-stats --no-deps --no-default-features
+    run bash sh/rs/coroutines.sh moq-crypto -- --no-default-features --features provider
+    run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p moq-crypto --no-deps --no-default-features --features provider
+    run bash sh/rs/coroutines.sh moq-e2ee
+    run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p moq-e2ee --no-deps
+    run bash sh/rs/coroutines.sh rs/moq-auth/Cargo.toml -- --no-default-features
+    finish
+
+# Prove kuic leaves kio's dev-only clock runtime to its consumers, and lints without its default features; a workspace build unifies both back in.
+[positional-arguments]
+quic-features *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    targets=(--tests)
+    if [[ $# == 1 && $1 == --all ]]; then
+        targets=(--all-targets)
+    elif [[ $# != 0 ]]; then
+        echo 'usage: just rs quic-features [--all]' >&2
+        exit 2
+    fi
+    source sh/checks.sh
+    dependencies() {
+        graph=$(cargo tree --locked -p kuic -e normal --prefix none) || return
+        if grep -E '^tokio ' <<<"$graph"; then
+            echo "kuic must not depend on a native runtime" >&2
+            return 1
+        fi
+    }
+    run dependencies
+    run bash sh/local.sh cargo clippy --locked -p kuic "${targets[@]}" --no-default-features -- -D warnings
+    # The tests' self dev-dependency turns `_quiesce` on, so check the library without it too.
+    run bash sh/local.sh cargo clippy --locked -p kuic --lib --no-default-features -- -D warnings
+    finish
+
+# Compile media boundaries (--all isolates every mode) and prove expensive
 # native/render dependencies are absent when their features are excluded.
-media-features:
-    sh/rs/media-features.sh
+[positional-arguments]
+media-features *args:
+    sh/rs/media-features.sh "$@"
 
 # nextest kills a wedged test (`.config/nextest.toml` sets the timeout), but
 # skips doctests; `just rs doctest` covers those. clippy-driver as the workspace
-# wrapper reports lint findings from the same compile, as warnings: `check-test`
-# is the gate. It is part of cargo's fingerprint, and RUSTFLAGS would split the
-# artifact cache, which is why neither is set any other way.
+# wrapper enforces lint findings from the same compile. `--tests` builds library,
+# binary, and integration-test targets, including binary-only crates. Benches
+# and examples stay out of nextest so they are not codegenned or linked (mbx
+# bypasses them as uncacheable binaries); `lint-targets` checks them with
+# clippy-driver in metadata-only mode instead. `build.warnings` denies warnings
+# without changing cargo's artifact fingerprint, unlike RUSTFLAGS.
 
-# Run the test suite, reporting clippy findings from the same compile.
+# A test whose timer waits on the host clock aborts (see `kio::clock::host_time`).
+# The ignored tests are benchmarks and hardware tests, which run on real time by design.
+
+# Run library, binary, and integration tests, enforcing clippy from the same compile.
 [positional-arguments]
 test *args:
-    RUSTC_WORKSPACE_WRAPPER="$(command -v clippy-driver || true)" cargo nextest run --locked --all-targets "$@"
+    {{ if args =~ '--run-ignored' { '' } else { 'KIO_DENY_HOST_TIMERS=1' } }} CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/rs/nextest.sh cargo nextest run --locked --tests "$@"
 
-# Exercise Vulkan -> CUDA -> NVENC on Linux/NVIDIA hardware.
-vulkan-cuda:
-    sh/rs/vulkan-cuda.sh
+# Lint benches and examples in check mode without codegen or linking.
+[positional-arguments]
+lint-targets *args:
+    CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/local.sh cargo check --locked --benches --examples "$@"
+
+# Exercise the ignored hardware tests for every GPU vendor on this Linux host.
+gpu:
+    sh/rs/gpu.sh
 
 # The media tasks run against a recorder rather than a device (see
-# `rs/moq-cli/src/play/fake.rs`), so this needs no speaker or display.
+# `rs/moq-cli/src/play/fake.rs`), so this needs no speaker or display. Only the
+# binary's own tests: the integration tests spawn verbs `play` leaves alone,
+# and the default pass already runs them.
 
 # Test moq-cli's `play` feature, which default features leave out.
 [positional-arguments]
 play *args:
-    just rs test -p moq-cli --features play "$@"
+    CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/rs/nextest.sh cargo nextest run --locked -p moq-cli --features play,openh264 --bins "$@"
 
 # Compile and run the `/// ```` examples, which nextest skips.
 [positional-arguments]
 doctest *args:
-    cargo test --locked --doc "$@"
+    bash sh/local.sh cargo test --locked --doc "$@"
 
-# `--cfg loom` swaps kio's primitives for loom's, so it rebuilds the world and
-# stays out of `check`. `--release` because a model check runs the body once
-# per interleaving (411s -> 51s); the assertions are plain `assert!`. moq-net's
-# models cap preemptions (see `tests/loom.rs`, `LOOM_MAX_PREEMPTIONS`). kio 0.7
-# has no loom models, and moq-net runs them on the published kio 0.6.
+# Needs nightly with miri and rust-src; executes only in Nightly. See sh/rs/miri.sh
+# for what runs and why it splits in two.
 
-# Permutation-test the concurrent handoffs with loom.
+# Run kio's and moq-net's hand-written in-memory unsafe under Miri.
 [positional-arguments]
-loom *args:
-    RUSTFLAGS="--cfg loom" cargo test --locked --release -p moq-net --test loom "$@"
+miri *args:
+    bash sh/rs/miri.sh "$@"
 
-# Needs nightly and cargo-fuzz; CI replays the corpus on stable through
-# moq-net's own tests instead. See rs/moq-net/fuzz/README.md.
+# Run thread-spawning unit tests in kio and moq-net across Miri scheduler seeds (nightly with miri). A pass covers only the sampled schedules.
+[positional-arguments]
+miri-seeds seeds="8":
+    bash sh/rs/miri-seeds.sh "$1"
 
-# Fuzz the moq-net wire codecs: `just rs fuzz lite -- -max_total_time=300`.
+# Run kio's and moq-net's library tests under ThreadSanitizer (nightly with rust-src, Linux). A pass covers only the schedules exercised.
+tsan:
+    bash sh/rs/tsan.sh
+
+# Run kio's suite under each adversarial sim schedule with the lost-wakeup probe. Each run draws a fresh seed and prints it on failure.
+sweep:
+    for schedule in random pct; do KIO_SIM_PROBE=1 KIO_SIM_SCHEDULE=$schedule just rs test -p kio || exit 1; done
+
+# Prove the Verus proofs: rs/kio/src/log.rs's, and moq-net's timestamp arithmetic. Needs
+# Verus: run it in `nix develop .#verus` (Linux only). Each verify package builds its crate's
+# sources with `vstd`, which the crate itself never depends on.
+verify:
+    cargo verus verify --locked --manifest-path rs/kio/verify/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}/verus"
+    cargo verus verify --locked --manifest-path rs/moq-net/verify-verus/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}/verus"
+
+# Run the kuic simulation's random workloads from a fresh seed, each datagram checked against QUIC's rules, printing the settings that replay it, then the bandwidth probe's acceptance suite, the receive-timestamps comparison, and the realtime controllers' comparison.
+quic-sim:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export MOQ_QUIC_SEED=${MOQ_QUIC_SEED:-$((RANDOM << 15 | RANDOM))}
+    export MOQ_QUIC_CASES=${MOQ_QUIC_CASES:-4096}
+    echo "MOQ_QUIC_SEED=$MOQ_QUIC_SEED MOQ_QUIC_CASES=$MOQ_QUIC_CASES"
+    # Release keeps the sweep inside nextest's hang budget; the checks stay on so it still catches what a debug run would.
+    export CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true
+    bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib -E 'test(/^tests::sim::/)'
+    # The bandwidth probe's acceptance suite, over fixed seeds: the merge gate runs only its short cases.
+    bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib --run-ignored only -E 'test(/^tests::probe::/)'
+    # SCReAMv2's queue, throughput and reaction on sim replicas of the cellular presets, beside BBR3.
+    bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib --run-ignored only --no-capture -E 'test(/^tests::scream::/)'
+    # Forward delay against RTT as a queue-growth signal, deterministic in the simulation.
+    bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib --run-ignored only --no-capture -E 'test(/^tests::receive_ts::/)'
+    # A hundred bulk transfers on one relay connection, past its live-edge budget: the highest-priority ones arrive losslessly. The merge gate runs three.
+    bash sh/rs/nextest.sh cargo nextest run --locked --release -p moq-relay --features test-support --test integration --run-ignored only -E 'test(/^quic_sim::many_/)'
+    # Each realtime congestion controller against BBR3 over sim replicas of the cellular presets: queueing delay, throughput, reaction to the drop, and share beside CUBIC.
+    bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib --run-ignored only --no-capture -E 'test(/^tests::realtime::/)'
+
+# Prove the FFI simulcast publisher disables and resumes over a shaped BBR3 uplink.
+rung-disable:
+    just rs test -p moq-ffi --lib --run-ignored only --no-capture -E 'test(/^test::rung::/)'
+
+# Prove the session driver and downstream futures are Send at the default recursion limit on the
+# flake's pinned nightly. The gate's rs lint phase runs it when moq-net is selected; Nightly runs it too.
+send-depth:
+    bash sh/rs/send-depth.sh
+
+# Run moq-cli's `moq export` process tests, which feed a real relay and wait out follows in real time.
+[positional-arguments]
+cli-export *args:
+    just rs test -p moq-cli --test integration --run-ignored only -E 'test(/^export::/)' "$@"
+
+# Probe every segment moq-hls serves with ffprobe against its HLS playlists and DASH manifest.
+[positional-arguments]
+hls-conformance *args:
+    just rs test -p moq-hls --test integration --run-ignored only -E 'test(/^conformance::/)' "$@"
+
+# Exercise small connection and stream receive windows over real QUIC sockets.
+quic-stress:
+    just rs test -p moq-tokio --lib --run-ignored only -E 'test(/^quic::driver::tests::stress_/)'
+
+# Render CPU frames and export them for encoding through wgpu on Mesa's software
+# Vulkan driver, so no GPU is needed.
+render-sw:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mesa=$(nix build --inputs-from . --no-link --print-out-paths nixpkgs#mesa)
+    loader=$(nix build --inputs-from . --no-link --print-out-paths nixpkgs#vulkan-loader)
+    icd=("$mesa"/share/vulkan/icd.d/lvp_icd.*.json)
+    LD_LIBRARY_PATH="$loader/lib" VK_DRIVER_FILES="${icd[0]}" \
+        just rs test -p moq-video --features render --lib --run-ignored only \
+        -E 'test(/^render::renderer::tests::(the_declared_color_space_beats_the_size_guess|cpu_frames_survive_the_round_trip|config_size_overrides_the_frame_size|an_unimportable_gpu_frame_is_refused|the_output_follows_the_device)$/)'
+    # Mesa's software driver exports no memory, so this covers the readback route.
+    LD_LIBRARY_PATH="$loader/lib" VK_DRIVER_FILES="${icd[0]}" \
+        just rs test -p moq-video --features render,openh264 --lib --run-ignored only -E 'test(/^render::(readback::|export::(nv12::)?)tests::/)'
+
+# Run the ignored mDNS tests, which multicast on the host's network interfaces.
+multicast:
+    just rs test -p moq-tokio --lib --run-ignored only -E 'test(=mdns::tests::same_app_peers_find_each_other) | test(/^mdns::tests::daemon_/)'
+    just rs test -p moq-relay --run-ignored only -E 'test(/^lan_mesh::/)'
+
+# Run the long TS recovery arms; a failing arm keeps its export and ledgers under $HARNESS_RUNS.
+ts-recovery:
+    just rs test -p moq-mux --lib --run-ignored only -E 'test(/^container::ts::recovery_test::long_/)'
+
+# Run moq-audio's ignored output-device tests against a private PulseAudio null sink.
+audio-devices:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    dir=$(mktemp -d)
+    trap 'rm -rf "$dir"' EXIT
+    python3 test/lib/pulse.py --dir "$dir/run" -- \
+        just rs test -p moq-audio --features capture,playback,pulseaudio --run-ignored only -E 'not test(/benchmark_/)'
+
+# Needs nightly and cargo-fuzz; CI replays the corpus on stable through each
+# crate's own tests instead. See the README in each rs/<crate>/fuzz/.
+
+# Fuzz a target of any rs/<crate>/fuzz/ by name: `just rs fuzz lite -- -max_total_time=300`.
+# `just rs fuzz --minimize lite` shrinks its corpus instead.
 [positional-arguments]
 fuzz target *args:
     sh/rs/fuzz.sh "$@"
 
+# No threshold: the report is for finding untested paths, not gating.
+# The LLVM tools come from the toolchain's `llvm-tools`.
+
+# Report native workspace or one crate's coverage under target/coverage/<crate>.
+coverage crate="workspace":
+    bash sh/rs/coverage.sh '{{ crate }}'
+
 # Build the default workspace members.
 build:
-    cargo build --locked
+    bash sh/local.sh cargo build --locked
 
 # Run the comparable epoll and io_uring UDP matrices.
 [positional-arguments]
 bench-udp *args:
-    cargo bench -p moq-uring --bench udp_tokio -- "$@"
-    cargo bench -p moq-uring --bench udp_uring -- "$@"
+    bash sh/local.sh cargo bench -p moq-uring --bench udp_tokio -- "$@"
+    bash sh/local.sh cargo bench -p moq-uring --bench udp_uring -- "$@"
 
-# Measure a noq echo through the io_uring worker, ablating receive
+# Measure a QUIC echo through the io_uring worker, ablating receive
 # batching, GRO, and GSO one at a time. Linux 6.12+ (skips loudly otherwise).
 [positional-arguments]
 bench-echo *args:
-    cargo bench -p moq-uring --bench echo_noq -- "$@"
+    bash sh/local.sh cargo bench -p moq-uring --bench echo_quic -- "$@"
 
 # Measure a full moq-lite session (publisher to subscriber) through the
 # io_uring worker, same ablations and per-iteration unit as bench-echo.
 # Linux 6.12+ (skips loudly otherwise).
 [positional-arguments]
 bench-session *args:
-    cargo bench -p moq-uring --bench session_lite -- "$@"
+    bash sh/local.sh cargo bench -p moq-uring --bench session_lite -- "$@"
 
 # Publish crates before proposing the next release, so merged versions aren't proposed again.
 release:
@@ -286,6 +624,12 @@ package-nfpm *args:
 package-ffi *args:
     rs/moq-ffi/build.sh "$@"
 
+# Report the raw and deflated bytes of moq-ffi's release libraries for each target (default:
+# the host), which Nightly tracks per target. Run it before and after a change that may grow them.
+[positional-arguments]
+ffi-size *targets:
+    sh/size/ffi.sh "$@"
+
 # Build and package libmoq.
 [positional-arguments]
 package-libmoq *args:
@@ -300,3 +644,47 @@ package-gst *args:
 [positional-arguments]
 gst-smoke *args:
     rs/moq-gst/smoke.sh "$@"
+
+# Count the deterministic Criterion benches' instructions under stock Valgrind with swole
+# (x86-64 Linux), as CI's nightly count does: `just rs instructions run --out metrics.json`,
+# `just rs instructions compare <base>` for each bench's change since a commit, or `just rs
+# instructions fingerprint`. `--benchmarks <file>` counts, and builds the targets of, only the
+# benchmarks it names; bench/README.md has the rest.
+[positional-arguments]
+instructions *args:
+    sh/rs/instructions.sh "$@"
+
+# Run the tests the arguments select in a release build, printing their output; benchmarks add `--run-ignored only`.
+[positional-arguments]
+bench-tests *args:
+    bash sh/rs/nextest.sh cargo nextest run --locked --release --success-output immediate "$@"
+
+# Refresh one credential across unrelated sessions and held token counts.
+[positional-arguments]
+bench-relay-auth *args:
+    bash sh/local.sh cargo bench --locked -p moq-relay --bench auth -- "$@"
+
+# One relay's stats tick, plus the decode and aggregate tables. `--test` runs each tick once; the tables ignore it and print every configuration.
+[positional-arguments]
+bench-stats *args:
+    bash sh/local.sh cargo bench --locked -p moq-stats --features bench --bench producer_tick --bench decode --bench aggregate -- "$@"
+
+# Exact TS receiver scheduling across PID and queued-unit fanout.
+[positional-arguments]
+bench-ts-schedule *args:
+    bash sh/local.sh cargo bench --locked -p moq-mux --bench ts_schedule -- "$@"
+
+# Ingest an MPTS across program count, bitrate and stray PIDs, the strays against null packets that skip the accounting.
+[positional-arguments]
+bench-ts-programs *args:
+    cargo bench --locked -p moq-mux --bench ts_programs -- "$@"
+
+# Sweep container export tracks and queued frames independently.
+[positional-arguments]
+bench-export *args:
+    bash sh/local.sh cargo bench --locked -p moq-mux --bench export -- "$@"
+
+# Requested-pad catalog gating and resolved EOS lookup across renditions x touched pads.
+[positional-arguments]
+bench-gst-catalog *args:
+    bash sh/local.sh cargo bench -p moq-gst --bench catalog "$@"

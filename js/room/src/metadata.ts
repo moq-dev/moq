@@ -3,35 +3,28 @@
  * snapshot tracks on the same broadcast.
  *
  * Core carries `user.json` (id, name, avatar) and `preview.json` (presence
- * booleans). Location (and hang.live's JSON chat) ride the same catalog
- * section as app-defined extensions; this module does not serve or consume
- * them. The JSON window `chat` track is `Chat.TRACK` (`"chat"`), not
- * `hang/chat.json`.
+ * booleans). An app may add its own entries to the same catalog section; this
+ * module passes them through untouched. Room chat is `Chat.TRACK`.
  *
  * @module
  */
 
+import { Duration } from "@moq/clock";
 import type { Root as CatalogRoot } from "@moq/hang/catalog";
 import * as Json from "@moq/json";
 import * as Moq from "@moq/net";
 import type * as Publish from "@moq/publish";
 import { Effect, type Getter, type Readonlys, readonlys, Signal } from "@moq/signals";
 import type * as Watch from "@moq/watch";
+import * as z from "zod/mini";
 
 /** Delivery priority for hang metadata tracks: below the catalog, above audio. */
 export const PRIORITY = 90;
 
-/**
- * Well-known hang catalog tracks.
- *
- * `user` and `preview` are served by this package. `chat` and `location` are
- * app-defined extensions of the same catalog section (hang.live uses both).
- */
+/** The hang catalog tracks this package serves and reads. */
 export const TRACK = {
 	user: "hang/user.json",
 	preview: "hang/preview.json",
-	chat: "hang/chat.json",
-	location: "hang/location.json",
 } as const;
 
 /** Display name, id, and avatar published on `hang/user.json`. */
@@ -53,16 +46,43 @@ export type Preview = {
 	typing?: boolean;
 };
 
-type TrackRef = {
+// A remote publisher's values are untrusted, so a consumer validates each against these. Keep them
+// in step with the types above, which stay spelled out for the API docs.
+const UserSchema: z.ZodMiniType<User> = z.object({
+	id: z.optional(z.string()),
+	name: z.optional(z.string()),
+	avatar: z.optional(z.string()),
+	color: z.optional(z.string()),
+});
+
+const PreviewSchema: z.ZodMiniType<Preview> = z.object({
+	audio: z.optional(z.boolean()),
+	video: z.optional(z.boolean()),
+	screen: z.optional(z.boolean()),
+	name: z.optional(z.string()),
+	avatar: z.optional(z.string()),
+	chat: z.optional(z.boolean()),
+	typing: z.optional(z.boolean()),
+});
+
+// `hang/preview.json` wraps the presence in `info`.
+const PreviewTrackSchema = z.object({ info: z.optional(PreviewSchema) });
+
+const TrackRefSchema = z.object({ track: z.string() });
+
+// Validates only the entries this module reads, so an app's own entries pass through.
+const HangSchema = z.looseObject({ user: z.optional(TrackRefSchema), preview: z.optional(TrackRefSchema) });
+
+/** Points a `hang` catalog section at a track. */
+export type TrackRef = {
+	/** The track name. */
 	track: string;
 };
 
-/** The `hang` catalog section. Extra keys (chat, location) pass through. */
+/** The `hang` catalog section. An app's own keys pass through. */
 export type HangCatalog = {
 	user?: TrackRef;
 	preview?: TrackRef;
-	chat?: TrackRef;
-	location?: TrackRef;
 };
 
 /** A hang catalog with the optional `hang` section. */
@@ -104,12 +124,30 @@ export function userFields(props?: UserProps): UserFields {
 	};
 }
 
+/** The publication returned by {@link serve}. */
+export type Served = {
+	/** Finish the metadata tracks and remove their catalog entries. */
+	close: () => void;
+};
+
+// Subscribers may skip the catalog update that removes the tracks when a publication closes.
+const servedBroadcasts = new WeakSet<Publish.Broadcast>();
+
 /**
- * Publish `user.json` and `preview.json` on `broadcast`, and advertise them in
- * the catalog's `hang` section. Extra hang keys already on the catalog are left
- * alone so an app can add chat/location without fighting this.
+ * Publish the fixed {@link TRACK} names and advertise them in the catalog's
+ * `hang` section, preserving app-owned entries.
+ *
+ * @throws If metadata was already served on this broadcast, even if its
+ * publication has been closed. Use a new broadcast to serve again.
  */
-export function serve(broadcast: Publish.Broadcast, user: UserInput, preview: Getter<Preview>, effect: Effect): void {
+export function serve(
+	broadcast: Publish.Broadcast,
+	{ user, preview }: { user: UserInput; preview: Getter<Preview> },
+): Served {
+	if (servedBroadcasts.has(broadcast)) {
+		throw new Error("Metadata was already served on this broadcast. Use a new broadcast to serve again.");
+	}
+
 	broadcast.catalog.mutate((catalog) => {
 		const extended = catalog as ExtendedCatalog;
 		if (!extended.hang) extended.hang = {};
@@ -117,28 +155,32 @@ export function serve(broadcast: Publish.Broadcast, user: UserInput, preview: Ge
 		extended.hang.preview = { track: TRACK.preview };
 	});
 
-	effect.cleanup(() => {
+	const signals = new Effect();
+	signals.cleanup(() => {
 		broadcast.catalog.mutate((catalog) => {
 			const hang = (catalog as ExtendedCatalog).hang;
 			if (!hang) return;
 			delete hang.user;
 			delete hang.preview;
-			if (!hang.chat && !hang.location) {
+			if (Object.keys(hang).length === 0) {
 				delete (catalog as ExtendedCatalog).hang;
 			}
 		});
 	});
 
-	serveSnapshot(broadcast, TRACK.user, effect, (effect) => ({
+	serveSnapshot(broadcast, TRACK.user, signals, (effect) => ({
 		id: effect.get(user.id),
 		name: effect.get(user.name),
 		avatar: effect.get(user.avatar),
 		color: effect.get(user.color),
 	}));
 
-	serveSnapshot(broadcast, TRACK.preview, effect, (effect) => ({
+	serveSnapshot(broadcast, TRACK.preview, signals, (effect) => ({
 		info: effect.get(preview),
 	}));
+
+	servedBroadcasts.add(broadcast);
+	return { close: () => signals.close() };
 }
 
 function serveSnapshot<T>(
@@ -148,23 +190,33 @@ function serveSnapshot<T>(
 	value: (effect: Effect) => T,
 ): void {
 	effect.run((effect) => {
-		const net = effect.get(broadcast.net);
+		const net = effect.get(broadcast.out.active);
 		if (!net) return;
 
-		// A day-long cache so a late joiner still replays the latest value.
-		const track = net.createTrack(name, { maxAge: Moq.Time.Milli(86_400_000), priority: PRIORITY });
-		effect.cleanup(() => track.close());
+		// A day-long cache so a late joiner still replays the latest value. Each value is stamped
+		// when written, so the track is timed.
+		const track = net.createTrack(name, {
+			timescale: Moq.Time.Timescale.MILLI,
+			maxAge: Duration.millis(86_400_000),
+			priority: PRIORITY,
+		});
+		if (!track) throw new Error(`the track ${name} already exists`);
+		effect.cleanup(() => {
+			track.finish();
+			track.close();
+		});
 
 		const producer = new Json.Snapshot.Producer<T>({ track });
 		effect.cleanup(() => producer.finish());
 
 		effect.run((effect) => {
-			producer.update(value(effect));
+			producer.update(value(effect), Json.next(track, Moq.Time.Timestamp.now()));
 		});
 	});
 }
 
-type Consumed = {
+/** The signals {@link consume} reads, and how to stop reading them. */
+export type Consumed = {
 	user: Readonlys<UserInput>;
 	preview: Getter<Preview>;
 	close: () => void;
@@ -186,30 +238,44 @@ export function consume(broadcast: Watch.Broadcast): Consumed {
 	const preview = new Signal<Preview>({});
 	const signals = new Effect();
 
+	// Each track name is its own computed, so a catalog update that leaves it alone, such as an
+	// unrelated rendition or an app's own `hang` entry, keeps its subscription instead of clearing and reopening it.
+	const hang = signals.computed((effect) => {
+		const section = (effect.get(broadcast.out.catalog) as ExtendedCatalog | undefined)?.hang;
+		if (section === undefined) return undefined;
+		const parsed = HangSchema.safeParse(section);
+		if (parsed.success) return parsed.data;
+		console.warn("refused invalid hang catalog section:", parsed.error);
+		return undefined;
+	});
+	const userTrack = signals.computed((effect) => effect.get(hang)?.user?.track);
+	const previewTrack = signals.computed((effect) => effect.get(hang)?.preview?.track);
+
 	signals.run((effect) => {
-		const catalog = effect.get(broadcast.out.catalog) as ExtendedCatalog | undefined;
-		const hang = catalog?.hang;
 		const active = effect.get(broadcast.out.active);
+		const track = effect.get(userTrack);
 		effect.cleanup(() => {
 			for (const field of Object.values(user)) field.set(undefined);
-			preview.set({});
 		});
-		if (!active || !hang) return;
+		if (!active || track === undefined) return;
 
-		if (hang.user) {
-			subscribeJson<User>(active, hang.user.track, effect, (value) => {
-				user.id.set(value.id);
-				user.name.set(value.name);
-				user.avatar.set(value.avatar);
-				user.color.set(value.color);
-			});
-		}
+		subscribeJson(active, track, UserSchema, effect, (value) => {
+			user.id.set(value.id);
+			user.name.set(value.name);
+			user.avatar.set(value.avatar);
+			user.color.set(value.color);
+		});
+	});
 
-		if (hang.preview) {
-			subscribeJson<{ info?: Preview }>(active, hang.preview.track, effect, (value) => {
-				preview.set(value.info ?? {});
-			});
-		}
+	signals.run((effect) => {
+		const active = effect.get(broadcast.out.active);
+		const track = effect.get(previewTrack);
+		effect.cleanup(() => preview.set({}));
+		if (!active || track === undefined) return;
+
+		subscribeJson(active, track, PreviewTrackSchema, effect, (value) => {
+			preview.set(value.info ?? {});
+		});
 	});
 
 	return {
@@ -219,21 +285,32 @@ export function consume(broadcast: Watch.Broadcast): Consumed {
 	};
 }
 
+/**
+ * Feed each value on `name` that matches `schema` to `update`.
+ *
+ * A value that does not match ends the subscription, as any failed read does: it never reaches the
+ * UI and the last valid one stays.
+ */
 function subscribeJson<T>(
 	broadcast: Moq.Broadcast.Consumer,
 	name: string,
+	schema: z.ZodMiniType<T>,
 	effect: Effect,
 	update: (value: T) => void,
 ): void {
-	const track = broadcast.track(name).subscribe({ priority: PRIORITY });
-	effect.cleanup(() => track.close());
+	const consumer = new Json.Snapshot.Consumer<T>({ track: broadcast.track(name), schema, priority: PRIORITY });
+	effect.cleanup(() => consumer.close());
 
-	const consumer = new Json.Snapshot.Consumer<T>({ track });
 	effect.spawn(async () => {
-		for (;;) {
-			const value = await effect.race(consumer.next());
-			if (value === undefined) break;
-			update(value);
+		// A failed read ends the loop, so release the subscription instead of downloading what nothing reads.
+		try {
+			for (;;) {
+				const state = await effect.race([consumer.latest()]);
+				if (state === undefined) break;
+				update(state.value);
+			}
+		} finally {
+			consumer.close();
 		}
 	});
 }

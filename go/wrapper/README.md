@@ -19,99 +19,186 @@ so `go get moq.dev/moq@latest` always pulls the latest native core.
 go get moq.dev/moq@latest
 ```
 
-```go
-import "moq.dev/moq"
-```
-
 `CGO_ENABLED=1` is required (the default on Unix); the prebuilt `libmoq_ffi.a` comes transitively from `moq.dev/moq-ffi`, so there is no Rust toolchain or shared-library setup.
 
 ## Quick start
 
 ```go
+import (
+	"context"
+	"fmt"
+	"log"
+	"moq.dev/moq"
+)
+
 ctx := context.Background()
 
-client, err := moq.Dial(ctx, "https://relay.example.com")
+client, err := moq.Dial(ctx, "https://relay.example.com", moq.ClientConfig{})
 if err != nil {
 	log.Fatal(err)
 }
 defer client.Close()
 
-announced, err := client.Announced(moq.AnnounceOptions{Prefix: "demos/"})
+announced, err := client.Announced(moq.AnnounceOptions{Prefix: "demos"})
 if err != nil {
 	log.Fatal(err)
 }
-for ann, err := range announced.All(ctx) {
+for event, err := range announced.All(ctx) {
 	if err != nil {
 		if moq.IsShutdown(err) {
 			break
 		}
 		log.Fatal(err)
 	}
-	// Prefix stays origin-relative; Captures reports wildcard matches.
-	fmt.Println("got broadcast", ann.Prefix())
-	fmt.Println("captures", ann.Captures())
+	switch event := event.(type) {
+	case moq.AnnounceEventPresent:
+		// Prefix stays origin-relative; Captures reports wildcard matches.
+		fmt.Println("broadcast online", event.Announce.Prefix)
+	case moq.AnnounceEventAbsent:
+		fmt.Println("broadcast ended", event.Announce.Prefix)
+	}
 }
 ```
 
+The listing reports only whether each path is present. A restarted publisher or another
+identity taking the path over keeps it present: to read the broadcast across them, hold
+`client.Follow(path, nil)` and read each new identity from `Available`, which returns nil
+while the path is offline.
+
 ## Common APIs
 
-Client TLS can be configured with `WithTLSRoots`, `WithTLSSystemRoots`, and
-`WithTLSFingerprints`. Use `WithClientTLSCert` and `WithClientTLSKey` for mTLS.
+`Dial` takes a `ClientConfig` whose names and nesting mirror moq-ffi's
+`MoqClientConfig`. Client TLS is configured in `ClientConfig.TLS` with `Roots`,
+`SystemRoots`, and `Fingerprints`; set `Cert` and `Key` for mTLS.
 Use fingerprints with `Server.CertFingerprints()` when
 pinning a generated self-signed certificate.
 
 `Client.Session().Stats()` returns a connection stats snapshot. Fields are nil
 when the transport backend does not report that metric yet.
 
+An encoder you manage can claim a share of `Client.Session().Allocator()` with
+`Reserve(demand, maxBps)`, using the track's `Demand()`. Keep one reservation and change its ceiling
+with `Update(maxBps)`. Call `Update(0)` before abandoning or replacing it to
+return its share and automatic probe ceiling immediately, even while the track
+stays subscribed. A later update can resume the same claim; `Cancel()` releases
+it for good. While the track
+stays open, dropping the Go reference alone leaves release to garbage collection.
+
+A player divides the receive estimate among the broadcasts it watches with
+`Client.Session().Viewers()`. `Watch(maxBps)` claims up to what the largest
+rendition it would switch to needs; the viewer's `Rate()` is its slice, nil
+while there is no estimate, and `Update(maxBps)` changes the ceiling. The
+session sends the viewers' summed ceilings as its PROBE target, which
+`SetTarget` overrides. Ceilings or a target summing above 2^53 - 1 fail with
+`moq.ErrOutOfRange`. Holding a viewer requests PROBE, so `Close()` it, or
+`Cancel()` it from another goroutine, once the broadcast stops being watched.
+
+`Listen` takes a `ServerConfig` mirroring moq-ffi's `MoqServerConfig`, as `ClientConfig`
+does. It gives each accepted session its own origins unless `ServerConfig.Publish` or
+`ServerConfig.Consume` shares one; create routes on a shared publish origin to serve
+them to every session. `ServerConfig.QUIC` takes the same `QUICConfig` as `ClientConfig.QUIC`.
+Both configs take an `Implementation` of your own `name/version` tokens, advertised
+ahead of `moq-go`'s.
 Incoming server requests expose the query-free `Path()` before `Accept()`. It
 is consistent across transports and returns an empty string for the root or
 missing path. `Query()` returns the encoded query and may contain credentials.
+`Reject(ctx, code)` refuses a request with an application code, and
+`RejectUnauthorized(ctx)` refuses its credentials.
 
-`BroadcastProducer.Dynamic()` accepts subscriber-requested tracks. Call
-`TrackRequest.Accept()` for raw tracks, or `BroadcastProducer.PublishAudioOnTrack()` /
-`PublishVideoOnTrack()`
-for media tracks whose timescale should be selected by the importer.
+Media lives in `moq.dev/moq/media`. `NewAudioTrackProducer` / `NewVideoTrackProducer`
+take a broadcast, a `Named` or `Requested` target, and an `AudioInit` / `VideoInit`.
+A `Named` target chooses a track name or lets the importer derive one; a `Requested`
+target takes over a subscriber's pending request. A duplicate name fails.
+`VideoInit.Hint` seeds fields the bitstream cannot supply. `NewContainerProducer` demuxes
+a container from chunks split anywhere, such as a byte stream, into its own tracks.
+Share `NewTimebase(broadcast)` in its `ContainerInit` for containers on one source
+timeline; omitting it gives each an independent offset. Timebases belong to one broadcast and do not keep it open. Call `Close` to
+release the timebase handle on the calling goroutine.
+`NewCatalogProducer` holds its broadcast weakly and owns catalog properties and sections.
+`NewCatalogConsumer`, `NewTrackConsumer`, and `FetchGroup` read
+catalog snapshots, live media, and one fetched media group. The last two take a `Rendition`
+(`VideoRendition` or `AudioRendition`: a catalog ID and its config) and follow its broadcast
+and track themselves. `NewGroupConsumer` takes one too, decoding a raw group, such as one from
+`moq.TrackConsumer.RecvGroup` for arrival-order reads, with its container and media role.
+Frames carry exact `moq.Timestamp` records; `Demand()` owns track names and subscriber waits.
 
-`PublishAudio`, `PublishVideo`, `PublishContainer`, their `OnTrack` variants, and
-`PublishVideoStream` / `PublishContainerStream` accept
-`WithVideoHint(moq.VideoHint{...})` for video catalog fields that are known
-before the stream reveals them.
+`BroadcastProducer.Requests()` accepts subscriber-requested tracks. Call
+`TrackRequest.Accept()` for raw tracks, or pass the request as `media.Requested`
+so the media importer selects the timescale.
 
-`WithAudioTrack(name)` / `WithVideoTrack(name)` name the track instead of
-deriving a unique name from the format. A duplicate name fails, and the
-`OnTrack` variants refuse it because the request already names the track.
-
-JSON tracks are available in two modes. `PublishJSONSnapshot` / `SubscribeJSONSnapshot`
-carry lossy latest state, while `PublishJSONStream` / `SubscribeJSONStream` carry every
-record in order. Producers accept any `encoding/json` value; consumers return
+JSON tracks live in the `moq.dev/moq/json` subpackage, mirroring the `moq-json` crate.
+Import it under an alias next to `encoding/json`. Each type wraps a track:
+`NewSnapshotProducer` / `NewStreamProducer` take over a `TrackProducer` and advertise it
+in the broadcast's catalog, `NewStreamConsumer` takes over a `TrackConsumer` that has not
+read a group yet, and `NewSnapshotConsumer` takes the `BroadcastConsumer` and track name and
+subscribes itself at a zero `Delay.Max` and `SnapshotConsumerOptions.Priority`. Snapshots carry lossy latest state; streams
+carry every record in order. `NewWindowProducer` / `NewWindowConsumer` carry a sliding window
+of records a reader can join at any point; the catalog has no window mode, so the producer
+takes only the track. Producers accept any `encoding/json` value; consumers return
 `json.RawMessage` so callers choose their own decoded type.
+`Update` / `Append` / `Push` / `Pop` take a final `moq.Timestamp` on the broadcast clock, so their track needs a timescale.
+Raw tracks with a nil timescale are scale-less: each frame's timestamp is `moq.Unscaled` at its group's key.
+Timed tracks require matching timestamps; build one with `moq.TimestampFromScale` or `moq.TimestampFromDuration`.
+`media.CatalogProducer.Now()` samples and fixes the broadcast clock, the epoch every track in the broadcast shares; stamp media and JSON from it.
+Opaque bytes go on a plain `TrackProducer`.
 
-Publishing takes `JSONSnapshotOptions` or `JSONStreamOptions`; both subscribe calls take
-`JSONSubscribeOptions`, where only `Compression` has to match the producer.
+```go
+import (
+	moqjson "moq.dev/moq/json"
+	moqmedia "moq.dev/moq/media"
+)
+
+route, _ := client.Route("room", moq.RouteOptions{Hidden: true})
+broadcast := route.Broadcast()
+// Every JSON write is stamped, so the track is timed. JSON is small and repetitive, so
+// compress it on the wire.
+scale := uint64(1_000)
+track, _ := broadcast.PublishTrack("status", &moq.TrackInfo{Timescale: &scale, Compression: moq.DeflateCompression()})
+status, _ := moqjson.NewSnapshotProducer(broadcast, track, moqjson.SnapshotOptions{})
+catalog, _ := moqmedia.NewCatalogProducer(broadcast)
+now, _ := catalog.Now()
+_ = status.Update(map[string]any{"viewers": 42}, now)
+_ = route.Announce()
+```
+
+Snapshot and window producers take `SnapshotOptions` or `WindowOptions`; the stream producer and
+the stream and window consumers take only the track. Every consumer reads a compressed track like a
+plain one.
 
 ## Errors
 
 All FFI errors come back as the `moq.Error` type. The error variants are
 re-exported as sentinels (`moq.ErrClosed`, `moq.ErrUnauthorized`, ...) so you can
-`errors.Is` against them without importing `moq.dev/moq-ffi`. Two helpers cover the
+`errors.Is` against them without importing `moq.dev/moq-ffi`. Helpers cover the
 common cases: `moq.IsShutdown(err)` (a stream ended because it was cancelled or
-the session closed, i.e. not a real failure) and `moq.IsAuthError(err)` (HTTP
-401/403).
+the session closed, i.e. not a real failure), `moq.IsAuth(err)` (HTTP
+401/403, an expired or malformed token, or a protocol refusal), and
+`moq.RetryOf(err)` (`RetrySame`, `RetryReroute`, or `RetryNever`: whether asking
+again may succeed). `moq.ProtocolErrorOf(err)` returns the peer's protocol code.
+These ask moq-ffi, so every binding classifies alike; a bare sentinel is not a
+native error and matches none of them.
 
 Every call that can block takes a `context.Context` and aborts cleanly when it is
 cancelled, leaving nothing running in the background. A one-shot call (a subscribe,
-a fetch, `RequestBroadcast`, `Resolve`, `Used`/`Unused`, `Server.Accept`) aborts on
-its own and leaves the object usable; a stream read cancels the stream it reads.
+a fetch, `Request`, `media.Resolve`, `WantedChanged`, `Server.Accept`) aborts on
+its own and leaves the object usable, a stream read included; a range loop over a consumer's stream or a `Claim` cancels it when its context ends (a break leaves a claim advertised), while `Server.All` leaves the listener open.
 See the package doc for details.
 
 ## Raw datagrams
 
-Raw tracks support best-effort datagrams alongside groups: `TrackProducer.AppendDatagram`
-sends one `Frame` and returns its sequence number, while `TrackConsumer.RecvDatagram`
-and `TrackConsumer.Datagrams` receive them in arrival order. Payloads are capped at
-1200 bytes. Datagram delivery requires a datagram-capable transport and lite-05 or
-newer moq-lite, or moq-transport; pre-lite-05, WebSocket, and TCP paths do not
-deliver them, and there is no stream fallback.
+Create a separate live track with `BroadcastProducer.CreateDatagrams(name, info)` and
+subscribe with `BroadcastConsumer.Datagrams(name)`. `DatagramProducer.Write(Datagram)`
+keys each datagram by its timestamp (on a scale-less track, a bare `moq.Unscaled(key)`), and `DatagramConsumer.Recv(ctx)` or
+`All(ctx)` reads in arrival order. Stream tracks of the same name are independent.
+Watch aggregate subscriber demand with `Priority()` / `PriorityChanged(ctx, last)`, and
+serve on-demand datagram tracks with `BroadcastRequests.Datagrams()`.
+Keep payloads well below the path MTU. Delivery requires a datagram-capable transport and
+lite-05 or newer; there is no stream fallback.
+
+On lite-05/06, a local datagram handler is asked for an on-demand name without waiting
+for the stream handler, and answers it unless a stream track of that name is published. A
+relayed broadcast asks its upstream for the datagram track only once the stream track is
+not found. lite-07 uses independent requests.
 
 ## Versioning
 

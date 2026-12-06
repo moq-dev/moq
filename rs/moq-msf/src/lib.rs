@@ -17,8 +17,11 @@
 //! - <https://www.ietf.org/archive/id/draft-ietf-moq-msf-01.txt>
 //! - <https://www.ietf.org/archive/id/draft-ietf-moq-cmsf-00.txt>
 
+#![warn(missing_docs)]
+
 use std::fmt;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -27,7 +30,7 @@ use serde_with::DurationMilliSecondsWithFrac;
 /// The default track name for the MSF catalog.
 pub const DEFAULT_NAME: &str = "catalog";
 
-/// Maximum serialized catalog bytes and aggregate resolved initData string bytes.
+/// Maximum serialized catalog bytes, and maximum initData bytes summed across resolved tracks.
 const MAX_CATALOG_BYTES: usize = 32 * 1024 * 1024;
 
 /// A snapshot of an MSF catalog: the tracks currently in a broadcast.
@@ -112,8 +115,35 @@ pub struct Track {
 	/// Unique track name (case-sensitive).
 	pub name: String,
 
+	/// The track's absolute namespace; absent inherits the catalog's namespace.
+	pub namespace: Option<String>,
+
 	/// Packaging mode.
 	pub packaging: Packaging,
+
+	/// MPEG-2 TS carriage mode, such as `unmodified-program` or `unmodified-multiplex`.
+	#[serde(rename = "mpeg2tsMode")]
+	pub mpeg2ts_mode: Option<String>,
+
+	/// MPEG-2 TS source packet size in bytes.
+	#[serde(rename = "mpeg2tsPacketSize")]
+	pub mpeg2ts_packet_size: Option<u16>,
+
+	/// MPEG-2 TS program number, or the reference program of a multiplex.
+	#[serde(rename = "mpeg2tsProgramNumber")]
+	pub mpeg2ts_program_number: Option<u16>,
+
+	/// PID carrying the reference program clock.
+	#[serde(rename = "mpeg2tsPcrPid")]
+	pub mpeg2ts_pcr_pid: Option<u16>,
+
+	/// Whether every group's first object contains a random access point.
+	#[serde(rename = "mpeg2tsRandomAccess")]
+	pub mpeg2ts_random_access: Option<bool>,
+
+	/// MPEG-2 TS stuffing target in bits per second, for derived tracks.
+	#[serde(rename = "mpeg2tsMuxRate")]
+	pub mpeg2ts_mux_rate: Option<u64>,
 
 	/// Whether new objects will be appended.
 	///
@@ -125,6 +155,12 @@ pub struct Track {
 
 	/// Content role.
 	pub role: Option<Role>,
+
+	/// A human-readable label for the track.
+	pub label: Option<String>,
+
+	/// The BCP-47 language tag of the track.
+	pub lang: Option<String>,
 
 	/// WebCodecs codec string.
 	pub codec: Option<String>,
@@ -147,17 +183,12 @@ pub struct Track {
 	/// Bitrate in bits per second.
 	pub bitrate: Option<u64>,
 
-	/// Whether the publisher recommends temporarily avoiding this track.
-	///
-	/// This is a non-standard extension shared with the hang catalog.
-	pub stalled: Option<bool>,
-
-	/// Resolved base64 initialization data.
+	/// Resolved base64 initialization data, shared by tracks with the same `initRef`.
 	///
 	/// On the wire this is carried indirectly through draft-01's `initDataList` +
 	/// `initRef`; [`Catalog`] (de)serialization resolves it so callers always see
 	/// the inline payload here. draft-00's inline `initData` is also accepted.
-	pub init_data: Option<String>,
+	pub init_data: Option<Arc<str>>,
 
 	/// Wire-only pointer into the catalog's `initDataList` (draft-01). Populated
 	/// only while (de)serializing; resolved into `init_data` on parse and never
@@ -222,11 +253,14 @@ impl<E: CatalogExt> Catalog<E> {
 	pub fn to_json(&self) -> Result<String, serde_json::Error> {
 		serde_json::to_string(self)
 	}
+}
 
-	/// Deserialize an MSF catalog from a JSON string.
-	#[allow(clippy::should_implement_trait)]
-	pub fn from_str(s: &str) -> Result<Self, serde_json::Error> {
-		// Reject oversized wire input before allocating any catalog fields.
+impl<E: CatalogExt> FromStr for Catalog<E> {
+	type Err = serde_json::Error;
+
+	/// Deserialize an MSF catalog from a JSON string, refusing one over 32 MiB.
+	fn from_str(s: &str) -> Result<Self, Self::Err> {
+		// A catalog is peer input: refuse an oversized one before parsing any of it.
 		if s.len() > MAX_CATALOG_BYTES {
 			return Err(serde::de::Error::custom(format!(
 				"MSF catalog exceeds {MAX_CATALOG_BYTES} serialized bytes"
@@ -283,13 +317,19 @@ impl<E: CatalogExt> Serialize for Catalog<E> {
 		// point each track at its entry via initRef. That's the draft-01 wire
 		// shape; identical payloads across tracks collapse to one entry.
 		let mut init_data_list: Vec<InitData> = Vec::new();
-		let mut ids: HashMap<String, String> = HashMap::new();
+		let mut ids: HashMap<Arc<str>, String> = HashMap::new();
+		let mut pointers: HashMap<(usize, usize), String> = HashMap::new();
 		let mut tracks = Vec::with_capacity(self.tracks.len());
 
 		for track in &self.tracks {
 			let mut track = track.clone();
 			if let Some(payload) = track.init_data.take() {
-				let id = if let Some(id) = ids.get(&payload) {
+				// A parsed initRef shares one Arc across tracks. Avoid hashing its
+				// entire payload again for each track when writing a catalog.
+				let pointer = (payload.as_ptr() as usize, payload.len());
+				let id = if let Some(id) = pointers.get(&pointer) {
+					id.clone()
+				} else if let Some(id) = ids.get(&payload) {
 					id.clone()
 				} else {
 					let id = format!("init{}", init_data_list.len());
@@ -301,6 +341,7 @@ impl<E: CatalogExt> Serialize for Catalog<E> {
 					ids.insert(payload, id.clone());
 					id
 				};
+				pointers.insert(pointer, id.clone());
 				track.init_ref = Some(id);
 			}
 			tracks.push(track);
@@ -326,13 +367,25 @@ impl<'de, E: CatalogExt> Deserialize<'de> for Catalog<E> {
 		let init_data_list = wire.init_data_list.unwrap_or_default();
 
 		// id -> init data entry, built once so resolution is linear in the number
-		// of tracks rather than tracks x entries.
-		let by_id: HashMap<&str, &InitData> = init_data_list.iter().map(|e| (e.id.as_str(), e)).collect();
+		// of tracks rather than tracks x entries. A repeated id is refused: readers
+		// that kept different entries would disagree on a track's init bytes.
+		let mut by_id: HashMap<&str, &InitData> = HashMap::with_capacity(init_data_list.len());
+		for entry in &init_data_list {
+			if by_id.insert(entry.id.as_str(), entry).is_some() {
+				return Err(serde::de::Error::custom(format!(
+					"MSF catalog has duplicate initData id {:?}",
+					entry.id
+				)));
+			}
+		}
 
-		// Preflight the complete resolved size before ANY
-		// initRef payload is cloned. Inline data is already owned and counts once,
-		// including when it also carries a matching reference. Missing references
-		// and conflicting data retain the upstream errors in the resolution below.
+		// Bound the initData callers see summed across tracks, counting a track's inline data
+		// once even when it also carries a matching initRef. Resolved tracks share one
+		// allocation, but a caller copying each track's payload must not multiply one entry
+		// past the limit. `Deserialize` never sees the serialized bytes (a caller may use
+		// `serde_json::from_reader`), so this is the only bound a generic serde caller gets.
+		// Checked before resolving, so an oversized catalog fails here rather than on a later
+		// missing reference.
 		let mut remaining = MAX_CATALOG_BYTES;
 		for track in &wire.tracks {
 			let data = track.init_data.as_ref().or_else(|| {
@@ -341,7 +394,7 @@ impl<'de, E: CatalogExt> Deserialize<'de> for Catalog<E> {
 					.as_ref()
 					.and_then(|id| by_id.get(id.as_str()).map(|entry| &entry.data))
 			});
-			let len = data.map_or(0, String::len);
+			let len = data.map_or(0, |data| data.len());
 			remaining = remaining.checked_sub(len).ok_or_else(|| {
 				<D::Error as serde::de::Error>::custom(format!(
 					"MSF catalog exceeds {MAX_CATALOG_BYTES} resolved initData bytes"
@@ -354,8 +407,9 @@ impl<'de, E: CatalogExt> Deserialize<'de> for Catalog<E> {
 			.into_iter()
 			.map(|mut track| -> Result<Track, D::Error> {
 				// Resolve draft-01 initRef into inline init_data so callers never
-				// see the indirection. Inline init_data (draft-00) is kept as-is,
-				// but a catalog that carries both forms must not disagree.
+				// see the indirection. Inline init_data (draft-00) that matches its
+				// initRef entry shares that entry's allocation; a catalog that
+				// carries both forms must not disagree.
 				if let Some(id) = track.init_ref.take() {
 					let entry = by_id.get(id.as_str()).ok_or_else(|| {
 						serde::de::Error::custom(format!(
@@ -371,16 +425,13 @@ impl<'de, E: CatalogExt> Deserialize<'de> for Catalog<E> {
 						)));
 					}
 
-					match &track.init_data {
-						Some(inline) if inline != &entry.data => {
-							return Err(serde::de::Error::custom(format!(
-								"MSF track {:?} carries conflicting initData and initRef {:?}",
-								track.name, id
-							)));
-						}
-						Some(_) => {}
-						None => track.init_data = Some(entry.data.clone()),
+					if track.init_data.as_ref().is_some_and(|inline| inline != &entry.data) {
+						return Err(serde::de::Error::custom(format!(
+							"MSF track {:?} carries conflicting initData and initRef {:?}",
+							track.name, id
+						)));
 					}
+					track.init_data = Some(entry.data.clone());
 				}
 				track.init_ref = None;
 				Ok(track)
@@ -487,7 +538,7 @@ struct InitData {
 	#[serde(rename = "type")]
 	kind: String,
 	/// The init payload, interpreted per `kind`. For `"inline"`, base64.
-	data: String,
+	data: Arc<str>,
 }
 
 impl Track {
@@ -500,9 +551,18 @@ impl Track {
 	pub fn new(name: impl Into<String>, packaging: Packaging) -> Self {
 		Self {
 			name: name.into(),
+			namespace: None,
 			packaging,
+			mpeg2ts_mode: None,
+			mpeg2ts_packet_size: None,
+			mpeg2ts_program_number: None,
+			mpeg2ts_pcr_pid: None,
+			mpeg2ts_random_access: None,
+			mpeg2ts_mux_rate: None,
 			is_live: false,
 			role: None,
+			label: None,
+			lang: None,
 			codec: None,
 			width: None,
 			height: None,
@@ -510,7 +570,6 @@ impl Track {
 			samplerate: None,
 			channel_config: None,
 			bitrate: None,
-			stalled: None,
 			init_data: None,
 			init_ref: None,
 			render_group: None,
@@ -525,6 +584,7 @@ impl Track {
 
 /// Packaging mode for an MSF track.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Packaging {
 	/// Low Overhead Container (MSF).
 	Loc,
@@ -536,6 +596,12 @@ pub enum Packaging {
 	MediaTimeline,
 	/// Event timeline.
 	EventTimeline,
+	/// Raw codec payload with no header, presented at the transport timestamp.
+	Raw,
+	/// A QUIC varint composition time offset (in the track's timescale), then the raw codec payload.
+	Cts,
+	/// Whole MPEG-2 transport stream packets (MSFTS).
+	Mpeg2ts,
 	/// Unknown packaging type.
 	Unknown(String),
 }
@@ -548,6 +614,9 @@ impl fmt::Display for Packaging {
 			Packaging::Legacy => write!(f, "legacy"),
 			Packaging::MediaTimeline => write!(f, "mediatimeline"),
 			Packaging::EventTimeline => write!(f, "eventtimeline"),
+			Packaging::Raw => write!(f, "raw"),
+			Packaging::Cts => write!(f, "cts"),
+			Packaging::Mpeg2ts => write!(f, "mpeg2ts"),
 			Packaging::Unknown(s) => write!(f, "{s}"),
 		}
 	}
@@ -563,6 +632,9 @@ impl FromStr for Packaging {
 			"legacy" => Packaging::Legacy,
 			"mediatimeline" => Packaging::MediaTimeline,
 			"eventtimeline" => Packaging::EventTimeline,
+			"raw" => Packaging::Raw,
+			"cts" => Packaging::Cts,
+			"mpeg2ts" => Packaging::Mpeg2ts,
 			other => Packaging::Unknown(other.to_string()),
 		})
 	}
@@ -584,6 +656,7 @@ impl<'de> Deserialize<'de> for Packaging {
 
 /// Content role for an MSF track.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Role {
 	/// Visual content.
 	Video,
@@ -647,8 +720,6 @@ impl<'de> Deserialize<'de> for Role {
 
 #[cfg(test)]
 mod test {
-	use super::*;
-
 	// Both the string parser and serde's Value path enforce the resolved byte limit.
 	fn assert_bound_error_both(value: serde_json::Value, expected: &str) {
 		let json = serde_json::to_string(&value).unwrap();
@@ -774,12 +845,35 @@ mod test {
 		);
 	}
 
+	#[test]
+	fn track_namespace_round_trips() {
+		for version in ["1", "\"draft-01\""] {
+			let wire = format!(
+				r#"{{"version": {version}, "tracks": [{{"name": "video", "namespace": "room/left", "packaging": "loc"}}]}}"#
+			);
+			let catalog = Catalog::<()>::from_str(&wire).unwrap();
+			let encoded: serde_json::Value = serde_json::from_str(&catalog.to_json().unwrap()).unwrap();
+			assert_eq!(encoded["tracks"][0]["namespace"], "room/left");
+		}
+	}
+
+	use super::*;
+
 	fn video_track() -> Track {
 		Track {
 			name: "video0".to_string(),
+			namespace: None,
 			packaging: Packaging::Legacy,
+			mpeg2ts_mode: None,
+			mpeg2ts_packet_size: None,
+			mpeg2ts_program_number: None,
+			mpeg2ts_pcr_pid: None,
+			mpeg2ts_random_access: None,
+			mpeg2ts_mux_rate: None,
 			is_live: true,
 			role: Some(Role::Video),
+			label: None,
+			lang: None,
 			codec: Some("avc3.64001f".to_string()),
 			width: Some(1280),
 			height: Some(720),
@@ -787,7 +881,6 @@ mod test {
 			samplerate: None,
 			channel_config: None,
 			bitrate: Some(6_000_000),
-			stalled: Some(true),
 			init_data: None,
 			init_ref: None,
 			render_group: Some(1),
@@ -802,9 +895,18 @@ mod test {
 	fn audio_track() -> Track {
 		Track {
 			name: "audio0".to_string(),
+			namespace: None,
 			packaging: Packaging::Legacy,
+			mpeg2ts_mode: None,
+			mpeg2ts_packet_size: None,
+			mpeg2ts_program_number: None,
+			mpeg2ts_pcr_pid: None,
+			mpeg2ts_random_access: None,
+			mpeg2ts_mux_rate: None,
 			is_live: true,
 			role: Some(Role::Audio),
+			label: None,
+			lang: None,
 			codec: Some("opus".to_string()),
 			width: None,
 			height: None,
@@ -812,7 +914,6 @@ mod test {
 			samplerate: Some(48_000),
 			channel_config: Some("2".to_string()),
 			bitrate: Some(128_000),
-			stalled: None,
 			init_data: None,
 			init_ref: None,
 			render_group: Some(1),
@@ -827,9 +928,18 @@ mod test {
 	fn track_with_sap_and_jitter() -> Track {
 		Track {
 			name: "video0".to_string(),
+			namespace: None,
 			packaging: Packaging::Cmaf,
+			mpeg2ts_mode: None,
+			mpeg2ts_packet_size: None,
+			mpeg2ts_program_number: None,
+			mpeg2ts_pcr_pid: None,
+			mpeg2ts_random_access: None,
+			mpeg2ts_mux_rate: None,
 			is_live: true,
 			role: Some(Role::Video),
+			label: None,
+			lang: None,
 			codec: Some("avc1.640028".to_string()),
 			width: Some(1920),
 			height: Some(1080),
@@ -837,7 +947,6 @@ mod test {
 			samplerate: None,
 			channel_config: None,
 			bitrate: Some(5_000_000),
-			stalled: None,
 			init_data: None,
 			init_ref: None,
 			render_group: Some(1),
@@ -868,7 +977,6 @@ mod test {
 		assert!(track.get("maxObjSapStartingType").is_none());
 		assert!(track.get("jitter").is_none());
 		assert!(track.get("delay").is_none());
-		assert_eq!(track["stalled"], true);
 	}
 
 	#[test]
@@ -895,6 +1003,9 @@ mod test {
 			("legacy", Packaging::Legacy),
 			("mediatimeline", Packaging::MediaTimeline),
 			("eventtimeline", Packaging::EventTimeline),
+			("raw", Packaging::Raw),
+			("cts", Packaging::Cts),
+			("mpeg2ts", Packaging::Mpeg2ts),
 			("custom", Packaging::Unknown("custom".to_string())),
 		] {
 			let packaging: Packaging = s.parse().unwrap();
@@ -936,7 +1047,7 @@ mod test {
 		track.max_grp_sap_starting_type = None;
 		track.max_obj_sap_starting_type = None;
 		track.jitter = None;
-		track.init_data = Some("AQID".to_string());
+		track.init_data = Some("AQID".into());
 
 		let catalog = Catalog::new(vec![track]);
 
@@ -1061,12 +1172,6 @@ mod test {
 	}
 
 	#[test]
-	fn draft01_string_version_decodes() {
-		let catalog = Catalog::<()>::from_str(r#"{"version":"draft-01","tracks":[]}"#).unwrap();
-		assert!(catalog.tracks.is_empty());
-	}
-
-	#[test]
 	fn unknown_version_string_is_accepted() {
 		// A future draft we don't specifically recognize still decodes; we don't
 		// expose the version, so callers are unaffected.
@@ -1126,6 +1231,29 @@ mod test {
 	}
 
 	#[test]
+	fn duplicate_init_data_id_errors() {
+		// Keeping either entry would let two readers hand different init bytes to
+		// different parties for the same broadcast.
+		let json = r#"{
+			"version": "draft-01",
+			"initDataList": [
+				{ "id": "v", "type": "inline", "data": "AQID" },
+				{ "id": "v", "type": "inline", "data": "BAUG" }
+			],
+			"tracks": [
+				{ "name": "video0", "packaging": "cmaf", "isLive": true, "role": "video",
+				  "codec": "avc1.640028", "initRef": "v" }
+			]
+		}"#;
+
+		let err = Catalog::<()>::from_str(json).expect_err("duplicate initData id must fail");
+		assert!(
+			err.to_string().contains("duplicate initData"),
+			"unexpected error: {err}"
+		);
+	}
+
+	#[test]
 	fn inline_init_data_and_init_ref_must_agree() {
 		let json = r#"{
 			"version": "draft-01",
@@ -1151,12 +1279,18 @@ mod test {
 			],
 			"tracks": [
 				{ "name": "video0", "packaging": "cmaf", "isLive": true, "role": "video",
+				  "codec": "avc1.640028", "initData": "AQID", "initRef": "v0" },
+				{ "name": "video1", "packaging": "cmaf", "isLive": true, "role": "video",
 				  "codec": "avc1.640028", "initData": "AQID", "initRef": "v0" }
 			]
 		}"#;
 
 		let catalog = Catalog::<()>::from_str(json).unwrap();
-		assert_eq!(catalog.tracks[0].init_data.as_deref(), Some("AQID"));
+		let first = catalog.tracks[0].init_data.as_ref().unwrap();
+		let second = catalog.tracks[1].init_data.as_ref().unwrap();
+		assert_eq!(first.as_ref(), "AQID");
+		// The matching inline copies are dropped in favor of the shared initRef payload.
+		assert!(Arc::ptr_eq(first, second));
 	}
 
 	#[test]
@@ -1179,16 +1313,46 @@ mod test {
 	}
 
 	#[test]
+	fn draft01_shared_init_ref_keeps_one_payload() {
+		let data = "A".repeat(64 * 1024);
+		let tracks = (0..32)
+			.map(|n| {
+				serde_json::json!({
+					"name": format!("video{n}"), "packaging": "cmaf",
+					"isLive": true, "role": "video", "initRef": "shared"
+				})
+			})
+			.collect::<Vec<_>>();
+		let json = serde_json::json!({
+			"version": "draft-01",
+			"initDataList": [{ "id": "shared", "type": "inline", "data": data }],
+			"tracks": tracks
+		})
+		.to_string();
+
+		let catalog = Catalog::<()>::from_str(&json).unwrap();
+		let first = catalog.tracks[0].init_data.as_ref().unwrap();
+		assert!(
+			catalog
+				.tracks
+				.iter()
+				.all(|track| Arc::ptr_eq(first, track.init_data.as_ref().unwrap()))
+		);
+		let encoded: serde_json::Value = serde_json::from_str(&catalog.to_json().unwrap()).unwrap();
+		assert_eq!(encoded["initDataList"].as_array().unwrap().len(), 1);
+	}
+
+	#[test]
 	fn serialize_hoists_and_dedups_init_data() {
 		// Two tracks sharing the same init payload must collapse to a single
 		// initDataList entry, with both tracks referencing it via initRef and no
 		// inline initData left on the tracks.
 		let mut a = video_track();
 		a.name = "a".to_string();
-		a.init_data = Some("AQID".to_string());
+		a.init_data = Some("AQID".into());
 		let mut b = video_track();
 		b.name = "b".to_string();
-		b.init_data = Some("AQID".to_string());
+		b.init_data = Some("AQID".into());
 
 		let catalog = Catalog::new(vec![a, b]);
 		let value: serde_json::Value = serde_json::from_str(&catalog.to_json().unwrap()).unwrap();
@@ -1214,7 +1378,7 @@ mod test {
 	fn draft00_example_av_decodes() {
 		// Example 1 from draft-ietf-moq-msf-00: time-aligned audio/video. Exercises the
 		// numeric version, integer framerate into an f64 field, preserved generatedAt,
-		// and unmodeled fields (namespace, targetLatency) which must be ignored.
+		// and unmodeled fields (targetLatency) which must be ignored.
 		let json = r#"{
 			"version": 1,
 			"generatedAt": 1746104606044,
@@ -1396,5 +1560,18 @@ mod test {
 		let value: serde_json::Value = serde_json::from_str(&catalog.to_json().unwrap()).unwrap();
 		assert_eq!(value["mpegts"]["program"]["pmtPid"], serde_json::json!(100));
 		assert_eq!(value["somethingElse"], serde_json::json!([1, 2, 3]));
+	}
+
+	#[test]
+	fn shared_extension_names_roundtrip() {
+		type Extra = serde_json::Map<String, serde_json::Value>;
+		let raw = include_str!("../fixtures/catalog-names.json");
+		let mut expected: Extra = serde_json::from_str(raw).unwrap();
+		expected.remove("version");
+		expected.remove("tracks");
+		let catalog = Catalog::<Extra>::from_str(raw).unwrap();
+		assert_eq!(catalog.ext, expected);
+		let wire: serde_json::Value = serde_json::from_str(&catalog.to_json().unwrap()).unwrap();
+		assert_eq!(wire, serde_json::from_str::<serde_json::Value>(raw).unwrap());
 	}
 }

@@ -12,17 +12,33 @@
 //! WebTransport layering disabled, so native peers and browsers run the same
 //! machinery. Stream and session error codes map through the HTTP/3 error
 //! space ([`web_transport_proto::error_to_http3`]) in web mode and pass
-//! through untouched in raw mode.
+//! through untouched in raw mode, except that a received stream code in the
+//! HTTP/3 range is unmapped, since older raw peers send that form.
 
+use futures::{StreamExt, stream::FuturesUnordered};
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, ready};
 
 use bytes::{Buf, Bytes, BytesMut};
 use web_transport_proto as proto;
+/// The HTTP/3 ALPN used by WebTransport.
+pub const ALPN: &str = "h3";
 
-use super::{Connection, Error};
+use super::{Connection, VarInt, recv as driver_recv, send as driver_send};
+
+/// Incoming WebTransport streams and their errors.
+pub mod recv;
+/// Outgoing WebTransport streams and their errors.
+pub mod send;
+use self::{recv::Stream as RecvStream, send::Stream as SendStream};
+
+mod error;
+mod message;
+pub use error::{ConnectError, Error, HandshakeError, SettingsError};
+pub use message::{ConnectRequest, ConnectResponse};
 
 /// The frame type WebTransport bidirectional streams lead with.
 const FRAME_WEBTRANSPORT: u64 = 0x41;
@@ -46,19 +62,6 @@ const CLOSE_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
 /// frame and dribble it until the process runs out of memory. Everything
 /// parsed here is a few hundred bytes; no real peer meets this.
 const MESSAGE_LIMIT: usize = 64 * 1024;
-/// How many unidirectional streams a peer may open before its control stream
-/// arrives.
-///
-/// The handshake holds each arrival (QPACK, the control stream) or parks it as
-/// an early WebTransport stream, so without a cap a peer that never sends a
-/// control stream could open them without end. A real client opens three
-/// before its CONNECT, plus whatever it pipelines.
-const HANDSHAKE_STREAMS: usize = 64;
-/// How many of a peer's critical streams to hold open once the session is
-/// running. HTTP/3 defines one control stream and two QPACK streams; the
-/// slack is for a peer that greases, and anything past it is dropped rather
-/// than retained.
-const HELD_STREAMS: usize = 8;
 /// `H3_GENERAL_PROTOCOL_ERROR`, for closing a connection whose HTTP/3
 /// handshake never produced a session.
 const H3_GENERAL_PROTOCOL_ERROR: u64 = 0x0101;
@@ -75,29 +78,32 @@ pub struct Request {
 	conn: Connection,
 	/// Closes the connection on every way out of here that is not an answer.
 	guard: Guard,
-	request: proto::ConnectRequest,
-	send: super::SendStream,
-	recv: super::RecvStream,
+	request: ConnectRequest,
+	send: driver_send::Stream,
+	recv: driver_recv::Stream,
+	/// What `recv` delivered past the CONNECT headers, such as a pipelined capsule, which
+	/// the capsule reader starts from.
+	rest: BytesMut,
 	/// The peer's control and QPACK streams, held open for the session's
 	/// life: closing them reads as tearing the H3 connection down.
-	held: Vec<super::RecvStream>,
+	held: [Option<driver_recv::Stream>; 3],
 	/// Our control stream, same deal.
-	control: super::SendStream,
+	control: driver_send::Stream,
 	/// WebTransport streams a pipelining peer opened before its CONNECT was
 	/// answered, headers consumed, keyed by the session id they claimed.
-	early: Vec<(u64, super::RecvStream)>,
+	early: Vec<(u64, driver_recv::Stream)>,
 	/// Streams that arrived during the handshake and are still mid-header;
 	/// the session goes on classifying them.
-	pending: Vec<PendingUni>,
+	pending: FuturesUnordered<PendingUni>,
 }
 
 /// Closes a connection whose handshake was abandoned, disarmed once the peer
 /// has an answer.
 ///
-/// Dropping a [`Connection`] does not close QUIC: the endpoint keeps it, its
-/// routes, and its driver task until the driver sees a terminal state, and the
-/// backlog stopped counting it at accept. The peer picks the path it asks for
-/// and the subprotocols it offers, so it decides which of [`Request::respond`]'s
+/// Dropping every handle would close QUIC with code 0, which is no HTTP/3
+/// error, and any handle the caller still holds would keep the connection open
+/// with no answer coming. The peer picks the path it asks for and the
+/// subprotocols it offers, so it decides which of [`Request::respond`]'s
 /// early returns the server takes; a guard covers every way out rather than
 /// each one remembering.
 struct Guard {
@@ -132,28 +138,33 @@ impl Request {
 	/// take the CONNECT request.
 	///
 	/// Everything the session later spawns runs on the worker already driving
-	/// `conn`. There is no timeout here; a peer that stalls mid-handshake is
-	/// bounded by the connection's idle timeout.
-	pub async fn accept(conn: Connection) -> Result<Self, Error> {
+	/// `conn`. No deadline here: a caller bounding the handshake, say by
+	/// [`Info::deadline`](super::handshake::Info::deadline), drops this
+	/// future, which closes the connection with an HTTP/3 error, even if it
+	/// was never polled.
+	pub fn accept(conn: Connection) -> impl Future<Output = Result<Self, Error>> {
 		// The endpoint and driver retain this connection after the future is
-		// dropped. Own its close before the first await; the returned Request
-		// takes over that duty once the handshake succeeds.
+		// dropped. Own its close before returning, not at the first poll, so a
+		// deadline that has already passed cannot drop the future unguarded.
+		// The returned Request takes over that duty once the handshake succeeds.
 		let mut guard = Guard::new(conn.clone());
-		match Self::handshake(conn).await {
-			Ok(request) => {
-				guard.disarm();
-				Ok(request)
-			}
-			Err(err) => {
-				guard.close(&err.to_string());
-				Err(err)
+		async move {
+			match Self::handshake(conn).await {
+				Ok(request) => {
+					guard.disarm();
+					Ok(request)
+				}
+				Err(err) => {
+					guard.close(&err.to_string());
+					Err(err)
+				}
 			}
 		}
 	}
 
-	async fn handshake(mut conn: Connection) -> Result<Self, Error> {
+	async fn handshake(conn: Connection) -> Result<Self, Error> {
 		// Our control stream: the SETTINGS advertising WebTransport support.
-		let mut control = open_uni(&mut conn).await?;
+		let mut control = conn.open_uni(Default::default()).await?;
 		let mut settings = proto::Settings::default();
 		settings.enable_webtransport(1);
 		let mut buf = Vec::new();
@@ -166,65 +177,34 @@ impl Request {
 		// Taking them one at a time would let a stream that sends its type
 		// byte and then stalls hold off a control stream that has already
 		// fully arrived, for as long as the peer keeps the connection alive.
-		let mut pending: Vec<PendingUni> = Vec::new();
-		let mut held = Vec::new();
+		let mut pending: FuturesUnordered<PendingUni> = FuturesUnordered::new();
+		let mut held = [None, None, None];
 		let mut early = Vec::new();
-		// Every arrival counts, not just the ones kept: a stream of unknown
-		// type is dropped here, and a dropped stream returns its credit, so
-		// counting what we retain would let a peer loop this forever while
-		// never sending a control stream.
-		let mut arrivals = 0usize;
 		let mut peer_control = None;
-		std::future::poll_fn(|cx| {
+		kio::wait(|waiter| {
+			let mut cx = waiter.context();
 			loop {
-				// Stop adopting past the cap, but do not give up on what is
-				// already here: the control stream may be sitting at the head
-				// of a queue a pipelining peer filled behind it, and refusing
-				// that peer is the bug the cap is not for. The one that tips
-				// it over is kept rather than dropped, since dropping it would
-				// cancel a legitimate stream on a handshake that then succeeds.
-				let mut over = false;
-				while !over {
-					match web_transport_trait::poll::Session::poll_accept_uni(&mut conn, cx) {
-						Poll::Ready(Ok(recv)) => {
-							arrivals += 1;
-							pending.push(PendingUni::new(recv));
-							over = arrivals > HANDSHAKE_STREAMS;
-						}
-						Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-						Poll::Pending => break,
-					}
+				while let Poll::Ready(recv) = conn.poll_accept_uni(waiter) {
+					pending.push(PendingUni::new(recv?));
 				}
 
 				// Each mid-header stream parks the caller in its own stream's
 				// waiters, so progress on any of them re-polls us.
 				let mut progressed = false;
-				let mut index = 0;
-				while index < pending.len() {
-					let Poll::Ready(class) = pending[index].poll_classify(cx) else {
-						index += 1;
-						continue;
-					};
-					// Whatever was last takes this slot, so it is polled by
-					// this same pass rather than waited for.
-					let stream = pending.swap_remove(index);
+				while let Poll::Ready(Some((class, recv))) = pending.poll_next_unpin(&mut cx) {
 					progressed = true;
 					match class {
 						UniClass::Control => {
-							peer_control = Some(stream.recv);
-							return Poll::Ready(Ok(()));
+							peer_control = Some(recv);
+							return Poll::Ready(Ok::<(), Error>(()));
 						}
-						UniClass::Qpack => held.push(stream.recv),
-						UniClass::Web(session) => early.push((session, stream.recv)),
+						UniClass::QpackEncoder => held[1] = Some(recv),
+						UniClass::QpackDecoder => held[2] = Some(recv),
+						UniClass::Web(session) => early.push((session, recv)),
 						UniClass::Unknown => {}
 					}
 				}
 
-				// Only now, with everything adopted classified: the peer sent
-				// this many streams and none of them was a control stream.
-				if over {
-					return Poll::Ready(Err(Error::Web("too many streams before the control stream".into())));
-				}
 				if !progressed {
 					return Poll::Pending;
 				}
@@ -235,15 +215,15 @@ impl Request {
 		let mut peer_control = peer_control.expect("the loop only ends with a control stream");
 		let settings = read_settings(&mut peer_control).await?;
 		if settings.supports_webtransport() == 0 {
-			return Err(Error::Web("peer does not support WebTransport".into()));
+			return Err(HandshakeError::Unsupported.into());
 		}
-		held.push(peer_control);
+		held[0] = Some(peer_control);
 
 		// The CONNECT request rides the client's first bidirectional stream,
 		// which arrives first: QUIC creates lower-numbered streams
 		// implicitly, and the accept queue is in id order.
-		let (send, mut recv) = accept_bi(&mut conn).await?;
-		let request = read_connect(&mut recv).await?;
+		let (send, mut recv) = conn.accept_bi().await?;
+		let (request, rest) = read_connect(&mut recv).await?;
 
 		Ok(Self {
 			guard: Guard::new(conn.clone()),
@@ -251,6 +231,7 @@ impl Request {
 			request,
 			send,
 			recv,
+			rest,
 			held,
 			control,
 			early,
@@ -258,45 +239,41 @@ impl Request {
 		})
 	}
 
-	/// The URL the peer connected to; the path and query are what a server
-	/// routes and authenticates on. The `url` crate is
-	/// [re-exported](crate::url) so naming this type needs no dependency of
-	/// your own.
-	pub fn url(&self) -> &url::Url {
-		&self.request.url
-	}
-
-	/// The subprotocols the peer offered, the WebTransport equivalent of ALPN.
-	/// Pick one and name it in [`respond`](Self::respond).
-	pub fn protocols(&self) -> &[String] {
-		&self.request.protocols
-	}
-
-	/// Accept with a `200`, answering as `response` describes.
-	pub async fn respond(mut self, response: Response) -> Result<Session, Error> {
-		let Response { protocol } = response;
-
-		let mut encoded = proto::ConnectResponse::OK;
-		if let Some(protocol) = &protocol {
-			if !self.request.protocols.iter().any(|offered| offered == protocol) {
-				return Err(Error::Web(format!("subprotocol {protocol:?} was not offered")));
-			}
-			encoded = encoded.with_protocol(protocol);
+	/// Reply to the CONNECT request with a successful WebTransport response.
+	pub async fn respond(mut self, response: impl Into<ConnectResponse>) -> Result<Session, Error> {
+		let response = response.into();
+		if response.status != http::StatusCode::OK {
+			return Err(HandshakeError::Status(response.status.as_u16()).into());
+		}
+		if let Some(protocol) = &response.protocol
+			&& !self.request.protocols.contains(protocol)
+		{
+			return Err(HandshakeError::Protocol(protocol.clone()).into());
 		}
 		let mut buf = Vec::new();
-		encoded.encode(&mut buf).map_err(|err| Error::Web(err.to_string()))?;
+		response.to_proto().encode(&mut buf).map_err(Error::connect)?;
 		write_all(&mut self.send, &buf).await?;
 		self.guard.disarm();
+		Ok(Session::establish(self, response))
+	}
 
-		Ok(Session::establish(self, protocol))
+	/// The client's CONNECT request.
+	pub fn request(&self) -> &ConnectRequest {
+		&self.request
+	}
+
+	/// The QUIC connection carrying this handshake.
+	pub fn connection(&self) -> &Connection {
+		&self.conn
 	}
 
 	/// Accept with a `200` and no subprotocol.
 	pub async fn ok(self) -> Result<Session, Error> {
-		self.respond(Response::default()).await
+		self.respond(ConnectResponse::new(http::StatusCode::OK)).await
 	}
 
-	/// Refuse with `reason`, ending the handshake.
+	/// Refuse with a 4xx or 5xx response, which may carry headers such as `Retry-After`,
+	/// ending the handshake.
 	///
 	/// Returns once the peer has the response, or after a grace period if it
 	/// never acknowledges one, and closes the connection deliberately. The
@@ -304,21 +281,27 @@ impl Request {
 	/// ours) stay open until then: RFC 9114 makes closing one a connection
 	/// error, so tearing them down here would show the peer an H3 failure
 	/// instead of the status it was sent.
-	pub async fn reject(mut self, reason: Rejected) -> Result<(), Error> {
-		let response = proto::ConnectResponse::new(reason.status());
+	pub async fn reject(mut self, response: impl Into<ConnectResponse>) -> Result<(), Error> {
+		let response = response.into();
+		if !response.status.is_client_error() && !response.status.is_server_error() {
+			return Err(HandshakeError::Status(response.status.as_u16()).into());
+		}
+		if let Some(protocol) = &response.protocol
+			&& !self.request.protocols.contains(protocol)
+		{
+			return Err(HandshakeError::Protocol(protocol.clone()).into());
+		}
 		let mut buf = Vec::new();
-		response.encode(&mut buf).map_err(|err| Error::Web(err.to_string()))?;
+		response.to_proto().encode(&mut buf).map_err(Error::connect)?;
 		write_all(&mut self.send, &buf).await?;
-		web_transport_trait::poll::SendStream::finish(&mut self.send)?;
+		let send = self.send.finish();
 
 		// The guard stays armed across the wait below. Cancelling this future
 		// mid-grace would otherwise skip the deliberate close and leak the
 		// connection, which is the very thing the guard is here to prevent.
 		let mut deadline = self.conn.owner().after(CLOSE_GRACE);
-		let send = &mut self.send;
 		kio::wait(|waiter| {
-			let mut cx = Context::from_waker(waiter.waker());
-			if web_transport_trait::poll::SendStream::poll_closed(send, &mut cx).is_ready() {
+			if send.poll_closed(waiter).is_ready() {
 				return Poll::Ready(());
 			}
 			deadline.poll(waiter)
@@ -333,58 +316,7 @@ impl Request {
 	}
 }
 
-/// How to answer a CONNECT the server is accepting.
-///
-/// Built with [`default`](Self::default) and the setters below, so a knob
-/// added later stays additive.
-#[derive(Clone, Debug, Default)]
-pub struct Response {
-	protocol: Option<String>,
-}
-
-impl Response {
-	/// Select a subprotocol from the ones the peer
-	/// [offered](Request::protocols), the WebTransport equivalent of ALPN.
-	/// Answering with one the peer did not offer is an error.
-	pub fn with_protocol(mut self, protocol: impl Into<String>) -> Self {
-		self.protocol = Some(protocol.into());
-		self
-	}
-}
-
-/// Why a CONNECT is being refused.
-///
-/// Named rather than numeric so callers need no HTTP crate of their own, and
-/// so this stays a contract of moq-uring's rather than of whichever `http`
-/// version it happens to build against.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Rejected {
-	/// The peer is not allowed here (`401`).
-	Unauthorized,
-	/// The peer is known and still not allowed here (`403`).
-	Forbidden,
-	/// Nothing is served at the requested path (`404`).
-	NotFound,
-	/// The request was malformed (`400`).
-	BadRequest,
-	/// The server cannot take it right now (`503`).
-	Unavailable,
-}
-
-impl Rejected {
-	fn status(self) -> http::StatusCode {
-		match self {
-			Self::Unauthorized => http::StatusCode::UNAUTHORIZED,
-			Self::Forbidden => http::StatusCode::FORBIDDEN,
-			Self::NotFound => http::StatusCode::NOT_FOUND,
-			Self::BadRequest => http::StatusCode::BAD_REQUEST,
-			Self::Unavailable => http::StatusCode::SERVICE_UNAVAILABLE,
-		}
-	}
-}
-
-/// Safe to log: [`proto::ConnectRequest`]'s `Debug` redacts the URL's
+/// Safe to log: [`ConnectRequest`]'s `Debug` redacts the URL's
 /// userinfo, query, and fragment and every header value but `origin` and
 /// `user-agent`, so a `?jwt=` or `Authorization` credential stays out.
 impl std::fmt::Debug for Request {
@@ -401,67 +333,114 @@ struct Web {
 	header_uni: Bytes,
 	header_bi: Bytes,
 	header_datagram: Bytes,
-	state: RefCell<State>,
+	state: kio::Bridge<State>,
 	/// The session's terminal error, in WebTransport code space: a received
 	/// `CloseWebTransportSession` capsule, or the local [`Session::close`].
 	/// First writer wins.
 	closed: RefCell<Option<Error>>,
+	request: ConnectRequest,
+	/// The response sent, with the subprotocol it selected.
+	response: ConnectResponse,
 }
 
 struct State {
+	uni_park: kio::Park,
+	bi_park: kio::Park,
 	/// Incoming streams whose headers are still being read.
-	pending_uni: Vec<PendingUni>,
-	pending_bi: Vec<PendingBi>,
+	pending_uni: FuturesUnordered<PendingUni>,
+	pending_bi: FuturesUnordered<PendingBi>,
 	/// Classified application streams nobody has accepted yet.
-	ready_uni: VecDeque<super::RecvStream>,
-	ready_bi: VecDeque<(super::SendStream, super::RecvStream)>,
+	ready_uni: VecDeque<driver_recv::Stream>,
+	ready_bi: VecDeque<(driver_send::Stream, driver_recv::Stream)>,
 	/// Streams held open, never read: control and QPACK, ours and theirs.
-	held_recv: Vec<super::RecvStream>,
-	_control_send: Option<super::SendStream>,
+	held_recv: [Option<driver_recv::Stream>; 3],
+	control_send: Option<driver_send::Stream>,
 	/// The CONNECT stream's send half; taken exactly once by the close path.
-	connect_send: Option<super::SendStream>,
+	connect_send: Option<driver_send::Stream>,
 }
 
 /// A MoQ transport over the worker: raw QUIC, or a WebTransport session.
 ///
 /// [`Request::respond`] builds the web
 /// flavor; [`Session::raw`] wraps a raw-QUIC [`Connection`] with the layering
-/// disabled. Clones share the session.
+/// disabled. Clones share the session, which closes with code 0 once its last
+/// clone and stream are gone.
 pub struct Session {
+	handles: Rc<Handles>,
 	conn: Connection,
+	/// The WebTransport layering, or `None` for raw QUIC.
 	web: Option<Rc<Web>>,
-	/// What [`protocol`](web_transport_trait::poll::Session::protocol)
-	/// reports: the selected subprotocol in web mode, the ALPN in raw mode.
-	protocol: Option<String>,
 }
 
 impl Session {
+	/// The wire counters the connection updates as it sends and receives.
+	pub(crate) fn wire(&self) -> moq_net::transport::Wire {
+		self.conn.wire()
+	}
+
+	/// The target the connection probes up to, or `None` when it cannot probe.
+	pub(crate) fn probe(&self) -> Option<moq_net::transport::Probe> {
+		self.conn.probe()
+	}
+
+	/// The receive windows now in force: the connection's, and the most one stream holds.
+	pub(crate) fn receive_window(&self) -> moq_net::transport::ReceiveWindow {
+		self.conn.receive_window()
+	}
+
+	/// Open a send group at `priority`, for streams to join with
+	/// [`SendStream::set_group`]. The HTTP/3 streams stay outside every
+	/// group, so they go first.
+	pub fn send_group(&self, priority: i64) -> driver_send::Group {
+		self.conn.send_group(priority)
+	}
+
+	/// Send a datagram scheduled by `options`, like one of its group's streams.
+	///
+	/// See [`Connection::send_datagram`].
+	pub fn send_datagram(&self, payload: impl Buf, options: driver_send::Options<'_>) -> Result<(), Error> {
+		let result = match &self.web {
+			None => self.conn.send_datagram(payload, options),
+			// The session id goes ahead of the payload as its own chunk, so neither is copied.
+			Some(web) => self
+				.conn
+				.send_datagram(web.header_datagram.clone().chain(payload), options),
+		};
+		result.map_err(|err| self.handles.map(err.into()))
+	}
+
 	/// Wrap a raw-QUIC connection in a session, with no
 	/// WebTransport layering: streams and datagrams pass through untouched.
 	pub fn raw(conn: Connection) -> Self {
-		let protocol = web_transport_trait::poll::Session::protocol(&conn).map(str::to_owned);
 		Self {
+			handles: Handles::new(&conn, None),
 			conn,
 			web: None,
-			protocol,
 		}
 	}
 
+	/// Change the underlying connection's flow-control limits; see
+	/// [`Connection::set_limits`].
+	pub fn set_limits(&self, limits: super::Limits) -> Result<(), super::LimitsError> {
+		self.conn.set_limits(limits)
+	}
+
 	/// Assemble the web flavor and spawn its capsule reader.
-	fn establish(request: Request, protocol: Option<String>) -> Self {
+	fn establish(request: Request, response: ConnectResponse) -> Self {
 		let Request {
 			conn,
 			guard: _,
-			request: _,
+			request,
 			send,
 			recv,
+			rest,
 			held,
 			control,
 			early,
 			pending,
 		} = request;
 
-		let session_id = send.id();
+		let session_id = u64::from(send.id());
 		let mut header_uni = Vec::new();
 		encode_varint(STREAM_WEBTRANSPORT, &mut header_uni);
 		encode_varint(session_id, &mut header_uni);
@@ -483,19 +462,23 @@ impl Session {
 			header_uni: header_uni.into(),
 			header_bi: header_bi.into(),
 			header_datagram: header_datagram.into(),
-			state: RefCell::new(State {
+			state: kio::Bridge::new(State {
+				uni_park: Default::default(),
+				bi_park: Default::default(),
 				// Still mid-header when the control stream turned up; the
 				// session finishes classifying them, so a pipelined
 				// WebTransport stream is not lost to the handshake ending.
 				pending_uni: pending,
-				pending_bi: Vec::new(),
+				pending_bi: FuturesUnordered::new(),
 				ready_uni,
 				ready_bi: VecDeque::new(),
 				held_recv: held,
-				_control_send: Some(control),
+				control_send: Some(control),
 				connect_send: Some(send),
 			}),
 			closed: RefCell::new(None),
+			request,
+			response,
 		});
 
 		// The peer signals session close with a capsule on the CONNECT
@@ -503,30 +486,27 @@ impl Session {
 		let capsules = web.clone();
 		let capsule_conn = conn.clone();
 		conn.owner()
-			.spawn(async move { read_capsules(capsules, capsule_conn, recv).await });
+			.spawn(async move { read_capsules(capsules, capsule_conn, recv, rest).await });
 
 		Self {
+			handles: Handles::new(&conn, Some(&web)),
 			conn,
 			web: Some(web),
-			protocol,
 		}
 	}
 
-	/// Rewrite error codes out of the HTTP/3 mapping in web mode.
-	fn map_err(&self, err: Error) -> Error {
-		match self.web {
-			Some(_) => unmap_err(err),
-			None => err,
-		}
+	/// Report a connection error as the session's close reason.
+	fn map_err(&self, err: super::Error) -> Error {
+		self.handles.map(err.into())
 	}
 }
 
 impl Clone for Session {
 	fn clone(&self) -> Self {
 		Self {
+			handles: self.handles.clone(),
 			conn: self.conn.clone(),
 			web: self.web.clone(),
-			protocol: self.protocol.clone(),
 		}
 	}
 }
@@ -535,504 +515,555 @@ impl std::fmt::Debug for Session {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_struct("Session")
 			.field("web", &self.web.is_some())
-			.field("protocol", &self.protocol)
+			.field("protocol", &self.protocol())
 			.finish()
 	}
 }
 
-impl web_transport_trait::poll::Session for Session {
-	type SendStream = SendStream;
-	type RecvStream = RecvStream;
-	type Error = Error;
-
-	fn poll_accept_uni(&mut self, cx: &mut Context<'_>) -> Poll<Result<Self::RecvStream, Self::Error>> {
-		let Some(web) = self.web.clone() else {
-			let inner = ready!(web_transport_trait::poll::Session::poll_accept_uni(&mut self.conn, cx))?;
-			return Poll::Ready(Ok(RecvStream { inner, web: false }));
+impl Session {
+	/// The next unidirectional stream, after its session header.
+	#[kio::wrapper]
+	pub fn poll_accept_uni(&self, waiter: &kio::Waiter) -> Poll<Result<RecvStream, Error>> {
+		let Some(web) = &self.web else {
+			return self
+				.conn
+				.poll_accept_uni(waiter)
+				.map_ok(|recv| RecvStream::new(recv, &self.handles))
+				.map_err(|err| self.map_err(err));
 		};
-
-		loop {
-			if let Some(inner) = web.state.borrow_mut().ready_uni.pop_front() {
-				return Poll::Ready(Ok(RecvStream { inner, web: true }));
-			}
-
-			// Adopt every new arrival, then try to classify the pending set.
-			// Each mid-header stream parks the caller in its own stream's
-			// waiters, so progress on any of them re-polls us.
+		web.state.poll(waiter, |state, cx| {
 			loop {
-				match web_transport_trait::poll::Session::poll_accept_uni(&mut self.conn, cx) {
-					Poll::Ready(Ok(recv)) => web.state.borrow_mut().pending_uni.push(PendingUni::new(recv)),
-					Poll::Ready(Err(err)) => return Poll::Ready(Err(unmap_err(err))),
-					Poll::Pending => break,
+				if let Some(recv) = state.ready_uni.pop_front() {
+					return Poll::Ready(Ok(RecvStream::new(recv, &self.handles)));
+				}
+				let ended = loop {
+					match self.conn.poll_accept_uni(state.uni_park.hold(cx)) {
+						Poll::Ready(Ok(recv)) => state.pending_uni.push(PendingUni::new(recv)),
+						Poll::Ready(Err(err)) => break Some(err),
+						Poll::Pending => break None,
+					}
+				};
+				if !classify_uni(web.session_id, state, cx) {
+					if state.pending_uni.is_empty()
+						&& let Some(err) = ended
+					{
+						return Poll::Ready(Err(self.map_err(err)));
+					}
+					return Poll::Pending;
 				}
 			}
-
-			if !classify_uni(&web, cx) {
-				return Poll::Pending;
-			}
-		}
+		})
 	}
 
-	fn poll_accept_bi(
-		&mut self,
-		cx: &mut Context<'_>,
-	) -> Poll<Result<(Self::SendStream, Self::RecvStream), Self::Error>> {
-		let Some(web) = self.web.clone() else {
-			let (send, recv) = ready!(web_transport_trait::poll::Session::poll_accept_bi(&mut self.conn, cx))?;
-			return Poll::Ready(Ok((
-				SendStream {
-					inner: send,
-					prefix: Bytes::new(),
-					finishing: false,
-					web: false,
-				},
-				RecvStream {
-					inner: recv,
-					web: false,
-				},
-			)));
+	/// The next bidirectional stream, after its session header.
+	#[kio::wrapper]
+	pub fn poll_accept_bi(&self, waiter: &kio::Waiter) -> Poll<Result<(SendStream, RecvStream), Error>> {
+		let Some(web) = &self.web else {
+			return self
+				.conn
+				.poll_accept_bi(waiter)
+				.map_ok(|(send, recv)| {
+					(
+						SendStream::new(send, &self.handles, Bytes::new()),
+						RecvStream::new(recv, &self.handles),
+					)
+				})
+				.map_err(|err| self.map_err(err));
 		};
-
-		loop {
-			if let Some((send, recv)) = web.state.borrow_mut().ready_bi.pop_front() {
-				return Poll::Ready(Ok((
-					SendStream {
-						inner: send,
-						prefix: Bytes::new(),
-						finishing: false,
-						web: true,
-					},
-					RecvStream { inner: recv, web: true },
-				)));
-			}
-
+		web.state.poll(waiter, |state, cx| {
 			loop {
-				match web_transport_trait::poll::Session::poll_accept_bi(&mut self.conn, cx) {
-					Poll::Ready(Ok((send, recv))) => web.state.borrow_mut().pending_bi.push(PendingBi::new(send, recv)),
-					Poll::Ready(Err(err)) => return Poll::Ready(Err(unmap_err(err))),
-					Poll::Pending => break,
+				if let Some((send, recv)) = state.ready_bi.pop_front() {
+					return Poll::Ready(Ok((
+						SendStream::new(send, &self.handles, Bytes::new()),
+						RecvStream::new(recv, &self.handles),
+					)));
+				}
+				let ended = loop {
+					match self.conn.poll_accept_bi(state.bi_park.hold(cx)) {
+						Poll::Ready(Ok((send, recv))) => state.pending_bi.push(PendingBi::new(send, recv)),
+						Poll::Ready(Err(err)) => break Some(err),
+						Poll::Pending => break None,
+					}
+				};
+				if !classify_bi(web.session_id, state, cx) {
+					if state.pending_bi.is_empty()
+						&& let Some(err) = ended
+					{
+						return Poll::Ready(Err(self.map_err(err)));
+					}
+					return Poll::Pending;
 				}
 			}
-
-			if !classify_bi(&web, cx) {
-				return Poll::Pending;
-			}
-		}
+		})
 	}
 
-	fn poll_open_uni(&mut self, cx: &mut Context<'_>) -> Poll<Result<Self::SendStream, Self::Error>> {
-		let inner = ready!(web_transport_trait::poll::Session::poll_open_uni(&mut self.conn, cx))
-			.map_err(|err| self.map_err(err))?;
-		let prefix = self.web.as_ref().map(|web| web.header_uni.clone()).unwrap_or_default();
-		Poll::Ready(Ok(SendStream {
-			inner,
-			prefix,
-			finishing: false,
-			web: self.web.is_some(),
-		}))
+	/// Open a unidirectional stream scheduled by `options`, pending only for the peer's stream
+	/// credit. The stream writes its session header ahead of its first data.
+	#[kio::wrapper]
+	pub fn poll_open_uni(
+		&self,
+		waiter: &kio::Waiter,
+		options: driver_send::Options<'_>,
+	) -> Poll<Result<SendStream, Error>> {
+		let send = ready!(self.conn.poll_open_uni(waiter, options)).map_err(|err| self.map_err(err))?;
+		let header = self.web.as_ref().map(|web| web.header_uni.clone()).unwrap_or_default();
+		Poll::Ready(Ok(SendStream::new(send, &self.handles, header)))
 	}
 
-	fn poll_open_bi(
-		&mut self,
-		cx: &mut Context<'_>,
-	) -> Poll<Result<(Self::SendStream, Self::RecvStream), Self::Error>> {
-		let (send, recv) = ready!(web_transport_trait::poll::Session::poll_open_bi(&mut self.conn, cx))
-			.map_err(|err| self.map_err(err))?;
-		let prefix = self.web.as_ref().map(|web| web.header_bi.clone()).unwrap_or_default();
+	/// Open a bidirectional stream scheduled by `options`, pending only for the peer's stream
+	/// credit. The stream writes its session header ahead of its first data.
+	#[kio::wrapper]
+	pub fn poll_open_bi(
+		&self,
+		waiter: &kio::Waiter,
+		options: driver_send::Options<'_>,
+	) -> Poll<Result<(SendStream, RecvStream), Error>> {
+		let (send, recv) = ready!(self.conn.poll_open_bi(waiter, options)).map_err(|err| self.map_err(err))?;
+		let header = self.web.as_ref().map(|web| web.header_bi.clone()).unwrap_or_default();
 		Poll::Ready(Ok((
-			SendStream {
-				inner: send,
-				prefix,
-				finishing: false,
-				web: self.web.is_some(),
-			},
-			RecvStream {
-				inner: recv,
-				web: self.web.is_some(),
-			},
+			SendStream::new(send, &self.handles, header),
+			RecvStream::new(recv, &self.handles),
 		)))
 	}
 
-	fn poll_send_datagram(&mut self, cx: &mut Context<'_>, payload: &[u8]) -> Poll<Result<(), Self::Error>> {
-		let Some(web) = &self.web else {
-			return web_transport_trait::poll::Session::poll_send_datagram(&mut self.conn, cx, payload);
-		};
-		let mut framed = Vec::with_capacity(web.header_datagram.len() + payload.len());
-		framed.extend_from_slice(&web.header_datagram);
-		framed.extend_from_slice(payload);
-		web_transport_trait::poll::Session::poll_send_datagram(&mut self.conn, cx, &framed).map_err(unmap_err)
-	}
-
-	fn poll_recv_datagram(&mut self, cx: &mut Context<'_>) -> Poll<Result<Bytes, Self::Error>> {
-		let Some(web) = self.web.clone() else {
-			return web_transport_trait::poll::Session::poll_recv_datagram(&mut self.conn, cx);
-		};
+	/// The next datagram, with its session header removed.
+	///
+	/// A datagram that does not name this session, such as another session's on the same
+	/// connection, is dropped: datagrams are unreliable, so a stray one must not end the session.
+	#[kio::wrapper]
+	pub fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<Bytes, Error>> {
 		loop {
-			let datagram = ready!(web_transport_trait::poll::Session::poll_recv_datagram(
-				&mut self.conn,
-				cx
-			))
-			.map_err(unmap_err)?;
-			// The prefix names the session; anything else is not ours.
+			let datagram = ready!(self.conn.poll_recv_datagram(waiter)).map_err(|e| self.map_err(e))?;
+			let Some(web) = &self.web else {
+				return Poll::Ready(Ok(datagram));
+			};
 			let mut peek: &[u8] = &datagram;
 			match decode_varint(&mut peek) {
 				Some(id) if id == web.session_id => {
-					let start = datagram.len() - peek.len();
-					return Poll::Ready(Ok(datagram.slice(start..)));
+					return Poll::Ready(Ok(datagram.slice(datagram.len() - peek.len()..)));
 				}
 				_ => tracing::debug!("dropping a datagram for an unknown session"),
 			}
 		}
 	}
 
-	fn max_datagram_size(&self) -> usize {
-		let inner = web_transport_trait::poll::Session::max_datagram_size(&self.conn);
+	/// The maximum datagram payload, excluding its session header.
+	pub fn max_datagram_size(&self) -> usize {
+		self.conn
+			.max_datagram_size()
+			.unwrap_or(0)
+			.saturating_sub(self.web.as_ref().map_or(0, |web| web.header_datagram.len()))
+	}
+	/// The CONNECT request, or `None` for raw QUIC.
+	pub fn request(&self) -> Option<&ConnectRequest> {
+		self.web.as_ref().map(|web| &web.request)
+	}
+	/// The CONNECT response, or `None` for raw QUIC.
+	pub fn response(&self) -> Option<&ConnectResponse> {
+		self.web.as_ref().map(|web| &web.response)
+	}
+	/// The negotiated WebTransport subprotocol, or raw QUIC ALPN.
+	pub fn protocol(&self) -> Option<&str> {
 		match &self.web {
-			Some(web) => inner.saturating_sub(web.header_datagram.len()),
-			None => inner,
+			Some(web) => web.response.protocol.as_deref(),
+			None => self.conn.protocol(),
 		}
 	}
+	/// Close the session with an application code and reason.
+	///
+	/// Over HTTP/3, every stream either side sends on, the HTTP/3 ones aside, is first ended with
+	/// `WT_SESSION_GONE`: writers see their streams stopped, and the close capsule waits until the
+	/// peer acknowledged what was written and reset its own streams, for up to the close's 1 s
+	/// grace, since Chrome crashes on a capsule arriving under live streams
+	/// (<https://issues.chromium.org/issues/589817008>).
+	pub fn close(&self, code: u32, reason: &str) {
+		close(&self.conn, self.web.as_ref(), code, reason);
+	}
+	/// Why the session's connection closed, once it has.
+	#[kio::wrapper]
+	pub fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Error> {
+		let err = ready!(self.conn.poll_closed(waiter));
+		Poll::Ready(self.map_err(err))
+	}
+	/// Return connection-level QUIC statistics.
+	pub fn stats(&self) -> kuic::connection::Stats {
+		self.conn.stats()
+	}
+	/// The QUIC connection carrying this session.
+	pub fn connection(&self) -> &Connection {
+		&self.conn
+	}
+}
 
+impl moq_net::transport::poll::Session for Session {
+	type SendStream = SendStream;
+	type RecvStream = RecvStream;
+	type Error = Error;
+	fn poll_accept_uni(&self, waiter: &kio::Waiter) -> Poll<Result<RecvStream, Error>> {
+		Self::poll_accept_uni(self, waiter)
+	}
+	fn poll_accept_bi(&self, waiter: &kio::Waiter) -> Poll<Result<(SendStream, RecvStream), Error>> {
+		Self::poll_accept_bi(self, waiter)
+	}
+	fn poll_open_uni(
+		&self,
+		waiter: &kio::Waiter,
+		options: moq_net::transport::poll::SendOptions<'_, driver_send::Group>,
+	) -> Poll<Result<SendStream, Error>> {
+		Self::poll_open_uni(
+			self,
+			waiter,
+			driver_send::Options {
+				group: options.group,
+				priority: options.priority,
+			},
+		)
+	}
+	fn poll_open_bi(
+		&self,
+		waiter: &kio::Waiter,
+		options: moq_net::transport::poll::SendOptions<'_, driver_send::Group>,
+	) -> Poll<Result<(SendStream, RecvStream), Error>> {
+		Self::poll_open_bi(
+			self,
+			waiter,
+			driver_send::Options {
+				group: options.group,
+				priority: options.priority,
+			},
+		)
+	}
+	fn send_group(&self, priority: i64) -> Option<driver_send::Group> {
+		Some(Self::send_group(self, priority))
+	}
+	fn send_datagram(
+		&self,
+		payload: Bytes,
+		options: moq_net::transport::poll::SendOptions<'_, driver_send::Group>,
+	) -> Result<(), Error> {
+		Self::send_datagram(
+			self,
+			payload,
+			driver_send::Options {
+				group: options.group,
+				priority: options.priority,
+			},
+		)
+	}
+	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<Bytes, Error>> {
+		Self::poll_recv_datagram(self, waiter)
+	}
+	fn max_datagram_size(&self) -> usize {
+		Self::max_datagram_size(self)
+	}
 	fn protocol(&self) -> Option<&str> {
-		self.protocol.as_deref()
+		Self::protocol(self)
+	}
+	fn address(&self) -> moq_net::transport::Address {
+		if self.web.is_some() {
+			moq_net::transport::Address::Uri
+		} else {
+			moq_net::transport::Address::Setup
+		}
+	}
+	fn close(&self, code: u32, reason: &str) {
+		Self::close(self, code, reason);
+	}
+	fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Error> {
+		Self::poll_closed(self, waiter)
+	}
+	fn metrics(&self) -> impl moq_net::transport::Metrics {
+		self.conn.transport_stats()
+	}
+	fn wire(&self) -> Option<moq_net::transport::Wire> {
+		Some(Self::wire(self))
+	}
+	fn probe(&self) -> Option<moq_net::transport::Probe> {
+		Self::probe(self)
+	}
+	fn receive_window(&self) -> Option<moq_net::transport::ReceiveWindow> {
+		Some(Self::receive_window(self))
+	}
+	/// Only raw QUIC: a browser's WebTransport API may discard a reset stream's prefix unread
+	/// even when its QUIC stack negotiated RESET_STREAM_AT, and nothing here tells a browser apart.
+	fn reliable_reset(&self) -> bool {
+		self.web.is_none() && self.conn.reset_stream_at()
+	}
+	/// The connection's limits, which every WebTransport session on it shares.
+	fn set_limits(&self, limits: moq_net::transport::Limits) -> Result<(), moq_net::transport::LimitsError> {
+		let mut quic = super::Limits::default();
+		quic.receive_window = limits.receive_window;
+		Self::set_limits(self, quic).map_err(|err| moq_net::transport::LimitsError::Refused(err.to_string()))
+	}
+	/// QUIC probes a quiet peer, so every WebTransport session on the connection shares its liveness.
+	fn probes(&self) -> bool {
+		true
+	}
+	fn poll_liveness(
+		&self,
+		waiter: &kio::Waiter,
+		last: moq_net::transport::Liveness,
+	) -> Poll<moq_net::transport::Liveness> {
+		let stale = last == moq_net::transport::Liveness::Stale;
+		self.conn.poll_stale(waiter, stale).map(|stale| match stale {
+			true => moq_net::transport::Liveness::Stale,
+			false => moq_net::transport::Liveness::Live,
+		})
+	}
+}
+
+/// Close the session: in web mode with a `CloseWebTransportSession` capsule
+/// ahead of the connection close, which carries the code and reason to a
+/// browser.
+fn close(conn: &Connection, web: Option<&Rc<Web>>, code: u32, reason: &str) {
+	let Some(web) = web else {
+		return conn.close_code(u64::from(code), reason);
+	};
+
+	{
+		let mut closed = web.closed.borrow_mut();
+		if closed.is_some() {
+			return;
+		}
+		*closed = Some(Error::Closed(code, reason.to_string()));
 	}
 
-	fn close(&mut self, code: u32, reason: &str) {
-		let Some(web) = &self.web else {
-			return web_transport_trait::poll::Session::close(&mut self.conn, code, reason);
-		};
+	let connect_send = web.state.lock().connect_send.take();
+	let http3 = proto::error_to_http3(code);
+	let Some(send) = connect_send else {
+		conn.close_code(http3, reason);
+		return;
+	};
+	let connect = send.id();
 
-		{
-			let mut closed = web.closed.borrow_mut();
-			if closed.is_some() {
-				return;
+	// The capsule is what carries the code and reason to a browser
+	// (`WebTransport.closed`); the connection close alone would lose the
+	// reason and squash the code through the H3 mapping.
+	let capsule = proto::Capsule::CloseWebTransportSession {
+		code,
+		reason: reason.to_string(),
+	};
+	let mut payload = Vec::new();
+	capsule.encode(&mut payload);
+	let mut frame = Vec::new();
+	encode_varint(FRAME_DATA, &mut frame);
+	encode_varint(payload.len() as u64, &mut frame);
+	frame.extend_from_slice(&payload);
+
+	// First end every stream either side sends on: Chrome's renderer crashes
+	// when the capsule arrives while the page still reads and writes streams
+	// (https://issues.chromium.org/issues/589817008). The session is closed,
+	// so the resets and stops carry WT_SESSION_GONE. A peer that leaves its
+	// streams open past the grace gets the capsule anyway.
+	//
+	// Then finish the capsule and give the peer a moment to act on it,
+	// closing either way once the grace period is up. The write goes in
+	// the task rather than here because flow control can take it in
+	// pieces, and abandoning a partial frame would leave the browser with
+	// neither the code nor the reason.
+	let mut deadline = conn.owner().after(CLOSE_GRACE);
+	let reason = reason.to_string();
+	let owner = conn.owner().clone();
+	let conn = conn.clone();
+	// The caller may drop every handle right after this, so the task holds
+	// the H3 control and QPACK streams itself: RFC 9114 makes closing one a
+	// connection error, which a browser reports instead of the capsule.
+	let web = web.clone();
+	owner.spawn(async move {
+		let mut frame = Bytes::from(frame);
+		// Only empty mid-transition.
+		let mut closing = Some(Closing::Quiescing(send));
+		kio::wait(|waiter| {
+			// Stop writing once the connection is gone; the deadline is the
+			// only other thing that ends this.
+			if conn.poll_closed(waiter).is_ready() {
+				return Poll::Ready(());
 			}
-			*closed = Some(Error::App {
-				code: u64::from(code),
-				reason: reason.to_string(),
-			});
-		}
-
-		let connect_send = web.state.borrow_mut().connect_send.take();
-		let http3 = proto::error_to_http3(code);
-		let Some(mut send) = connect_send else {
-			self.conn.close_code(http3, reason);
-			return;
-		};
-
-		// The capsule is what carries the code and reason to a browser
-		// (`WebTransport.closed`); the connection close alone would lose the
-		// reason and squash the code through the H3 mapping.
-		let capsule = proto::Capsule::CloseWebTransportSession {
-			code,
-			reason: reason.to_string(),
-		};
-		let mut payload = Vec::new();
-		capsule.encode(&mut payload);
-		let mut frame = Vec::new();
-		encode_varint(FRAME_DATA, &mut frame);
-		encode_varint(payload.len() as u64, &mut frame);
-		frame.extend_from_slice(&payload);
-
-		// Finish the capsule and then give the peer a moment to act on it,
-		// closing either way once the grace period is up. The write goes in
-		// the task rather than here because flow control can take it in
-		// pieces, and abandoning a partial frame would leave the browser with
-		// neither the code nor the reason.
-		let mut deadline = self.conn.owner().after(CLOSE_GRACE);
-		let reason = reason.to_string();
-		let mut conn = self.conn.clone();
-		self.conn.owner().spawn(async move {
-			let mut offset = 0;
-			kio::wait(|waiter| {
-				let mut cx = Context::from_waker(waiter.waker());
-
-				// Stop writing once the connection is gone; the deadline is the
-				// only other thing that ends this.
-				if web_transport_trait::poll::Session::poll_closed(&mut conn, &mut cx).is_ready() {
-					return Poll::Ready(());
+			if let Some(Closing::Quiescing(_)) = closing {
+				match quiesce(&conn, &web, connect, waiter) {
+					Poll::Ready(Ok(())) => {}
+					Poll::Ready(Err(_)) => return Poll::Ready(()),
+					Poll::Pending => {
+						ready!(deadline.poll(waiter));
+						tracing::debug!("peer left streams open past the grace; closing anyway");
+						abandon_quiesce(&conn, &web, connect);
+					}
 				}
-				while offset < frame.len() {
-					match web_transport_trait::poll::SendStream::poll_write(&mut send, &mut cx, &frame[offset..]) {
-						Poll::Ready(Ok(n)) => offset += n,
+				closing = closing.take().map(Closing::write);
+				deadline.set(conn.owner().now().checked_add(CLOSE_GRACE));
+			}
+			if let Some(Closing::Writing(stream)) = &mut closing {
+				while frame.has_remaining() {
+					match stream.poll_write_buf(waiter, &mut frame) {
+						Poll::Ready(Ok(_)) => {}
 						// The stream is unusable, so the connection close below
 						// is all the peer is going to get.
 						Poll::Ready(Err(_)) => return Poll::Ready(()),
 						Poll::Pending => break,
 					}
-					if offset == frame.len() {
-						let _ = web_transport_trait::poll::SendStream::finish(&mut send);
-					}
 				}
-
-				deadline.poll(waiter)
-			})
-			.await;
-			conn.close_code(http3, &reason);
-		});
-	}
-
-	fn poll_closed(&mut self, cx: &mut Context<'_>) -> Poll<Self::Error> {
-		let err = ready!(web_transport_trait::poll::Session::poll_closed(&mut self.conn, cx));
-		let Some(web) = &self.web else {
-			return Poll::Ready(err);
-		};
-		// A recorded close (capsule or local) is the truth; the connection
-		// error is just its H3-mangled echo.
-		if let Some(recorded) = web.closed.borrow().clone() {
-			return Poll::Ready(recorded);
-		}
-		Poll::Ready(unmap_err(err))
-	}
-
-	fn stats(&self) -> impl web_transport_trait::Stats {
-		web_transport_trait::poll::Session::stats(&self.conn)
-	}
-}
-
-/// An outgoing stream, WebTransport-framed when its session is.
-///
-/// [`finish`](web_transport_trait::poll::SendStream::finish) can leave the
-/// WebTransport header owed, when the connection has no flow-control credit
-/// for it. The FIN then goes out on a later
-/// [`poll_closed`](web_transport_trait::poll::SendStream::poll_closed), or on
-/// `Drop` if credit has returned by then. Dropping immediately after
-/// finishing, with no poll in between, leaves no moment for it to return and
-/// cancels the stream instead, so pair the two when a clean end matters.
-pub struct SendStream {
-	inner: super::SendStream,
-	/// Header bytes still owed to the wire before any payload.
-	prefix: Bytes,
-	/// [`finish`](web_transport_trait::poll::SendStream::finish) ran with the
-	/// header still owed, so [`poll_closed`](web_transport_trait::poll::SendStream::poll_closed)
-	/// writes the rest and finishes then.
-	finishing: bool,
-	web: bool,
-}
-
-impl SendStream {
-	fn map(&self, err: Error) -> Error {
-		match self.web {
-			true => unmap_err(err),
-			false => err,
-		}
-	}
-}
-
-impl web_transport_trait::poll::SendStream for SendStream {
-	type Error = Error;
-
-	fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<Result<usize, Self::Error>> {
-		// The FIN is owed the moment the header lands, so there is no room
-		// left for a payload; the inner stream refuses a post-FIN write the
-		// same way.
-		if self.finishing {
-			return Poll::Ready(Err(Error::Quic("stream already finished".to_string())));
-		}
-		while !self.prefix.is_empty() {
-			let n = ready!(web_transport_trait::poll::SendStream::poll_write(
-				&mut self.inner,
-				cx,
-				&self.prefix
-			))
-			.map_err(|err| self.map(err))?;
-			self.prefix.advance(n);
-		}
-		match web_transport_trait::poll::SendStream::poll_write(&mut self.inner, cx, buf) {
-			Poll::Ready(Err(err)) => Poll::Ready(Err(self.map(err))),
-			other => other,
-		}
-	}
-
-	fn poll_write_buf<B: Buf>(&mut self, cx: &mut Context<'_>, buf: &mut B) -> Poll<Result<usize, Self::Error>> {
-		if self.finishing {
-			return Poll::Ready(Err(Error::Quic("stream already finished".to_string())));
-		}
-		while !self.prefix.is_empty() {
-			ready!(web_transport_trait::poll::SendStream::poll_write_buf(
-				&mut self.inner,
-				cx,
-				&mut self.prefix
-			))
-			.map_err(|err| self.map(err))?;
-		}
-		match web_transport_trait::poll::SendStream::poll_write_buf(&mut self.inner, cx, buf) {
-			Poll::Ready(Err(err)) => Poll::Ready(Err(self.map(err))),
-			other => other,
-		}
-	}
-
-	fn set_priority(&mut self, order: u8) {
-		web_transport_trait::poll::SendStream::set_priority(&mut self.inner, order);
-	}
-
-	fn finish(&mut self) -> Result<(), Self::Error> {
-		// A stream finished before any write still owes its header, or the
-		// peer sees an unframed (and thus invalid) stream.
-		if !self.prefix.is_empty() {
-			let n = self.inner.try_write(&self.prefix);
-			self.prefix.advance(n);
-			if !self.prefix.is_empty() {
-				// Zero capacity here is ordinary flow control, which clears
-				// once the peer reads. Reporting it terminally would have the
-				// caller drop (and so reset) a stream that is finishing
-				// cleanly, so the FIN becomes this stream's debt: `poll_closed`
-				// writes the rest, and `Drop` pays what it can if nobody polls.
-				self.finishing = true;
-				return Ok(());
-			}
-		}
-		web_transport_trait::poll::SendStream::finish(&mut self.inner).map_err(|err| self.map(err))
-	}
-
-	fn reset(&mut self, code: u32) {
-		match self.web {
-			true => self.inner.reset_code(proto::error_to_http3(code)),
-			false => web_transport_trait::poll::SendStream::reset(&mut self.inner, code),
-		}
-	}
-
-	fn poll_closed(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-		// `finish` left the header owed, so finishing is still this call's job.
-		while self.finishing {
-			match ready!(web_transport_trait::poll::SendStream::poll_write(
-				&mut self.inner,
-				cx,
-				&self.prefix
-			)) {
-				Ok(n) => self.prefix.advance(n),
-				Err(err) => return Poll::Ready(Err(self.map(err))),
-			}
-			if self.prefix.is_empty() {
-				self.finishing = false;
-				if let Err(err) = web_transport_trait::poll::SendStream::finish(&mut self.inner) {
-					return Poll::Ready(Err(self.map(err)));
+				if !frame.has_remaining() {
+					closing = closing.take().map(Closing::finish);
 				}
 			}
+
+			deadline.poll(waiter)
+		})
+		.await;
+		conn.close_code(http3, &reason);
+		// Only now, so the critical streams end with the connection.
+		drop((web, closing));
+	});
+}
+
+/// Where a close's CONNECT stream is: waiting for the session's streams to
+/// end, carrying the capsule, then finished and kept until the connection
+/// closes.
+enum Closing {
+	Quiescing(driver_send::Stream),
+	Writing(driver_send::Stream),
+	Finished(
+		#[allow(dead_code, reason = "held so the finished stream lives until the connection closes")]
+		driver_send::Finished,
+	),
+}
+
+impl Closing {
+	/// On to writing the capsule.
+	fn write(self) -> Self {
+		match self {
+			Self::Quiescing(stream) => Self::Writing(stream),
+			other => other,
 		}
-		match web_transport_trait::poll::SendStream::poll_closed(&mut self.inner, cx) {
-			Poll::Ready(Err(err)) => Poll::Ready(Err(self.map(err))),
+	}
+
+	/// Finish the stream, the capsule all written.
+	fn finish(self) -> Self {
+		match self {
+			Self::Writing(stream) => Self::Finished(stream.finish()),
 			other => other,
 		}
 	}
 }
 
-impl Drop for SendStream {
-	fn drop(&mut self) {
-		// `finish` returned `Ok` with the header still owed, so the FIN is
-		// this stream's debt rather than the caller's. Pay it if the credit
-		// has since arrived, instead of letting a stream the caller finished
-		// cleanly go out as a cancellation.
-		if self.finishing {
-			let n = self.inner.try_write(&self.prefix);
-			self.prefix.advance(n);
-			if self.prefix.is_empty() {
-				let _ = web_transport_trait::poll::SendStream::finish(&mut self.inner);
-			}
-		}
-		// The inner `Drop` resets with a raw 0, which reads to a browser as an
-		// HTTP/3 stream error rather than the WebTransport cancellation that
-		// dropping a stream means. moq cancels subscriptions by dropping, so
-		// this is the ordinary path.
-		if self.web && !self.inner.ended() {
-			self.inner.reset_code(proto::error_to_http3(0));
-		}
-	}
-}
-
-impl std::fmt::Debug for SendStream {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		self.inner.fmt(f)
-	}
-}
-
-/// An incoming stream; its WebTransport header was consumed on accept.
-pub struct RecvStream {
-	inner: super::RecvStream,
-	web: bool,
-}
-
-impl RecvStream {
-	fn map(&self, err: Error) -> Error {
-		match self.web {
-			true => unmap_err(err),
-			false => err,
-		}
-	}
-}
-
-impl web_transport_trait::poll::RecvStream for RecvStream {
-	type Error = Error;
-
-	fn poll_read(&mut self, cx: &mut Context<'_>, dst: &mut [u8]) -> Poll<Result<Option<usize>, Self::Error>> {
-		match web_transport_trait::poll::RecvStream::poll_read(&mut self.inner, cx, dst) {
-			Poll::Ready(Err(err)) => Poll::Ready(Err(self.map(err))),
-			other => other,
-		}
-	}
-
-	fn stop(&mut self, code: u32) {
-		match self.web {
-			true => self.inner.stop_code(proto::error_to_http3(code)),
-			false => web_transport_trait::poll::RecvStream::stop(&mut self.inner, code),
-		}
-	}
-
-	fn poll_closed(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-		match web_transport_trait::poll::RecvStream::poll_closed(&mut self.inner, cx) {
-			Poll::Ready(Err(err)) => Poll::Ready(Err(self.map(err))),
-			other => other,
-		}
-	}
-}
-
-impl Drop for RecvStream {
-	fn drop(&mut self) {
-		// Same as the send side: the inner `Drop` stops with a raw 0.
-		if self.web && !self.inner.ended() {
-			self.inner.stop_code(proto::error_to_http3(0));
-		}
-	}
-}
-
-impl std::fmt::Debug for RecvStream {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		self.inner.fmt(f)
-	}
-}
-
-/// Rewrite HTTP/3-mapped error codes back into WebTransport code space.
+/// End every stream either side sends on, as [`Connection::poll_quiesce`] does
+/// with WT_SESSION_GONE, sparing the CONNECT stream, `connect`, which carries
+/// the capsules, and the control and QPACK streams, since ending one ends the
+/// HTTP/3 connection before the capsule.
 ///
-/// Only a sparse range of HTTP/3 codes names a WebTransport error. Anything
-/// else is HTTP/3's own failure rather than a code the peer's application
-/// chose, so it becomes [`Error::Http3`]: keeping the `App`/`Reset`/`Stop`
-/// variant would advertise it through `session_error()`/`stream_error()` as
-/// the very thing this mapping exists to tell it apart from.
-fn unmap_err(err: Error) -> Error {
-	fn unmap(code: u64) -> Option<u64> {
-		proto::error_from_http3(code).map(u64::from)
+/// Nobody else accepts once the session closed, so this accepts and classifies
+/// the peer's streams itself; the session's own wait in their queues to be
+/// ended like any other. A stream still mid-header may be a QPACK stream, so
+/// it is spared, without waiting on it: Chrome opens its QPACK streams without
+/// writing to them, and waiting out the grace lets the page open more streams
+/// under the capsule.
+fn quiesce(conn: &Connection, web: &Web, connect: super::stream::Id, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
+	web.state.poll(waiter, |state, cx| {
+		while let Poll::Ready(Ok(recv)) = conn.poll_accept_uni(state.uni_park.hold(cx)) {
+			state.pending_uni.push(PendingUni::new(recv));
+		}
+		while let Poll::Ready(Ok((send, recv))) = conn.poll_accept_bi(state.bi_park.hold(cx)) {
+			state.pending_bi.push(PendingBi::new(send, recv));
+		}
+		classify_uni(web.session_id, state, cx);
+		classify_bi(web.session_id, state, cx);
+		conn.poll_quiesce(waiter, http3_code(WT_SESSION_GONE), &quiesce_keep(state, connect))
+			.map_err(Error::from)
+	})
+}
+
+/// Give up a [`quiesce`] that is not ready, as [`Connection::abandon_quiesce`]
+/// does, sparing what it last spared.
+fn abandon_quiesce(conn: &Connection, web: &Web, connect: super::stream::Id) {
+	let keep = quiesce_keep(&web.state.lock(), connect);
+	conn.abandon_quiesce(http3_code(WT_SESSION_GONE), &keep);
+}
+
+// The streams a quiesce spares: `connect`, the control and QPACK streams, and
+// those still mid-header.
+fn quiesce_keep(state: &State, connect: super::stream::Id) -> Vec<super::stream::Id> {
+	let held = state.held_recv.iter().flatten().map(driver_recv::Stream::id);
+	let pending = state.pending_uni.iter().filter_map(|header| header.recv.as_ref());
+	let pending = pending.chain(state.pending_bi.iter().filter_map(|header| header.recv.as_ref()));
+	let ours = state.control_send.iter().map(driver_send::Stream::id);
+	held.chain(pending.map(driver_recv::Stream::id))
+		.chain(ours)
+		.chain([connect])
+		.collect()
+}
+
+/// What every session clone and stream it handed out shares: the last to drop
+/// closes the session.
+///
+/// Background tasks (the capsule reader, a graceful close) hold the connection
+/// and its HTTP/3 streams but never this, so they cannot keep a session nobody
+/// can use open.
+struct Handles {
+	conn: Connection,
+	web: Option<Rc<Web>>,
+}
+
+impl Handles {
+	fn new(conn: &Connection, web: Option<&Rc<Web>>) -> Rc<Self> {
+		Rc::new(Self {
+			conn: conn.clone(),
+			web: web.cloned(),
+		})
 	}
-	match err {
-		Error::Reset(code) => match unmap(code) {
-			Some(code) => Error::Reset(code),
-			None => Error::Http3 {
-				code,
-				reason: String::new(),
-			},
-		},
-		Error::Stop(code) => match unmap(code) {
-			Some(code) => Error::Stop(code),
-			None => Error::Http3 {
-				code,
-				reason: String::new(),
-			},
-		},
-		Error::App { code, reason } => match unmap(code) {
-			Some(code) => Error::App { code, reason },
-			None => Error::Http3 { code, reason },
-		},
-		other => other,
+}
+
+impl Handles {
+	/// The QUIC code to reset or stop a stream with: WT_SESSION_GONE once the session closed,
+	/// which tells the peer to read the session's close reason instead (draft-ietf-webtrans-http3 §4.4).
+	fn encode_stream_code(&self, code: u32) -> VarInt {
+		match &self.web {
+			Some(web) if web.closed.borrow().is_some() => http3_code(WT_SESSION_GONE),
+			Some(_) => http3_code(proto::error_to_http3(code)),
+			None => code.into(),
+		}
 	}
+	fn decode_stream_code(&self, code: VarInt) -> Option<u32> {
+		decode_stream_code(self.web.is_none(), code)
+	}
+
+	/// Poll the session's close reason when the peer reset or stopped a stream with
+	/// WT_SESSION_GONE, which tears down the streams of a closed session
+	/// (draft-ietf-webtrans-http3 §4.4), or None for any other code.
+	///
+	/// The reset can beat the close capsule, so this waits for it, or for the connection's
+	/// close, which reading the capsule always ends with.
+	fn poll_session_gone(&self, waiter: &kio::Waiter, code: VarInt) -> Option<Poll<Error>> {
+		let web = self.web.as_ref().filter(|_| code.into_inner() == WT_SESSION_GONE)?;
+		if let Some(reason) = web.closed.borrow().clone() {
+			return Some(Poll::Ready(reason));
+		}
+		Some(self.conn.poll_closed(waiter).map(|err| self.map(err.into())))
+	}
+	/// Replace an error caused by the connection closing with the recorded close reason, or
+	/// decode the peer's close code when none was recorded.
+	fn map(&self, err: Error) -> Error {
+		if !err.is_close() {
+			return err;
+		}
+		if let Some(reason) = self.web.as_ref().and_then(|web| web.closed.borrow().clone()) {
+			return reason;
+		}
+		err.decode(self.web.is_some())
+	}
+}
+
+impl Drop for Handles {
+	fn drop(&mut self) {
+		close(&self.conn, self.web.as_ref(), 0, "dropped");
+	}
+}
+
+/// The HTTP/3 code a closed session's streams are reset and stopped with.
+const WT_SESSION_GONE: u64 = 0x170d7b68;
+
+/// An HTTP/3 code as a QUIC varint.
+fn http3_code(code: u64) -> VarInt {
+	VarInt::from_u64(code).expect("HTTP/3 codes are varints")
 }
 
 // ── Incoming stream classification ──────────────────────────────────
@@ -1040,6 +1071,7 @@ fn unmap_err(err: Error) -> Error {
 /// Incrementally reads one QUIC varint off a stream, never past it.
 #[derive(Default)]
 struct VarRead {
+	park: kio::Park,
 	buf: [u8; 8],
 	have: usize,
 }
@@ -1051,7 +1083,7 @@ enum VarPoll {
 }
 
 impl VarRead {
-	fn poll(&mut self, cx: &mut Context<'_>, recv: &mut super::RecvStream) -> Poll<VarPoll> {
+	fn poll(&mut self, cx: &mut Context<'_>, recv: &mut driver_recv::Stream) -> Poll<VarPoll> {
 		loop {
 			let need = match self.have {
 				0 => 1,
@@ -1064,11 +1096,7 @@ impl VarRead {
 				}
 				return Poll::Ready(VarPoll::Value(value));
 			}
-			match ready!(web_transport_trait::poll::RecvStream::poll_read(
-				recv,
-				cx,
-				&mut self.buf[self.have..need]
-			)) {
+			match ready!(recv.poll_read_buf(self.park.hold(cx), &mut &mut self.buf[self.have..need])) {
 				Ok(Some(n)) => self.have += n,
 				Ok(None) | Err(_) => return Poll::Ready(VarPoll::End),
 			}
@@ -1109,7 +1137,8 @@ enum UniClass {
 	/// The H3 control stream, positioned right after its type varint.
 	Control,
 	/// A QPACK stream: keep it open, never read it.
-	Qpack,
+	QpackEncoder,
+	QpackDecoder,
 	/// A WebTransport stream claiming this session id.
 	Web(u64),
 	/// Noise (GREASE included); dropping it stops it.
@@ -1118,16 +1147,16 @@ enum UniClass {
 
 /// An incoming unidirectional stream mid-header.
 struct PendingUni {
-	recv: super::RecvStream,
+	recv: Option<driver_recv::Stream>,
 	typ: VarRead,
 	session: VarRead,
 	typ_value: Option<u64>,
 }
 
 impl PendingUni {
-	fn new(recv: super::RecvStream) -> Self {
+	fn new(recv: driver_recv::Stream) -> Self {
 		Self {
-			recv,
+			recv: Some(recv),
 			typ: VarRead::default(),
 			session: VarRead::default(),
 			typ_value: None,
@@ -1137,7 +1166,7 @@ impl PendingUni {
 	fn poll_classify(&mut self, cx: &mut Context<'_>) -> Poll<UniClass> {
 		let typ = match self.typ_value {
 			Some(typ) => typ,
-			None => match ready!(self.typ.poll(cx, &mut self.recv)) {
+			None => match ready!(self.typ.poll(cx, self.recv.as_mut().expect("not yet classified"))) {
 				VarPoll::Value(typ) => {
 					self.typ_value = Some(typ);
 					typ
@@ -1146,12 +1175,14 @@ impl PendingUni {
 			},
 		};
 		match typ {
-			STREAM_WEBTRANSPORT => match ready!(self.session.poll(cx, &mut self.recv)) {
+			STREAM_WEBTRANSPORT => match ready!(self.session.poll(cx, self.recv.as_mut().expect("not yet classified")))
+			{
 				VarPoll::Value(session) => Poll::Ready(UniClass::Web(session)),
 				VarPoll::End => Poll::Ready(UniClass::Unknown),
 			},
 			STREAM_CONTROL => Poll::Ready(UniClass::Control),
-			STREAM_QPACK_ENCODER | STREAM_QPACK_DECODER => Poll::Ready(UniClass::Qpack),
+			STREAM_QPACK_ENCODER => Poll::Ready(UniClass::QpackEncoder),
+			STREAM_QPACK_DECODER => Poll::Ready(UniClass::QpackDecoder),
 			_ => {
 				tracing::debug!(typ, "ignoring an unknown unidirectional stream");
 				Poll::Ready(UniClass::Unknown)
@@ -1160,55 +1191,52 @@ impl PendingUni {
 	}
 }
 
-/// Progress every pending unidirectional stream; whether any became ready.
-fn classify_uni(web: &Rc<Web>, cx: &mut Context<'_>) -> bool {
-	// Taken out of the RefCell so classification can push into the other
-	// queues without a re-entrant borrow; everything is single-threaded.
-	let pending = std::mem::take(&mut web.state.borrow_mut().pending_uni);
-	let mut keep = Vec::new();
-	let mut progressed = false;
+impl Future for PendingUni {
+	type Output = (UniClass, driver_recv::Stream);
+	fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+		let class = ready!(self.poll_classify(cx));
+		Poll::Ready((class, self.recv.take().expect("not yet classified")))
+	}
+}
 
-	for mut stream in pending {
-		match stream.poll_classify(cx) {
-			Poll::Pending => keep.push(stream),
-			Poll::Ready(UniClass::Web(session)) if session == web.session_id => {
-				web.state.borrow_mut().ready_uni.push_back(stream.recv);
+/// Poll only newly arrived or woken headers.
+fn classify_uni(session_id: u64, state: &mut State, cx: &mut Context<'_>) -> bool {
+	let mut progressed = false;
+	while let Poll::Ready(Some((class, recv))) = state.pending_uni.poll_next_unpin(cx) {
+		match class {
+			UniClass::Web(session) if session == session_id => {
+				state.ready_uni.push_back(recv);
 				progressed = true;
 			}
-			// A second control stream (or a stray QPACK one) is bogus but
-			// harmless; holding it beats closing it, which the peer would
-			// read as tearing down the H3 connection. Only up to a point: a
-			// finished stream returns its credit, so a peer that keeps opening
-			// them would grow this vector for as long as it cared to.
-			Poll::Ready(UniClass::Control | UniClass::Qpack) => {
-				let mut state = web.state.borrow_mut();
-				if state.held_recv.len() < HELD_STREAMS {
-					state.held_recv.push(stream.recv);
-				}
+			UniClass::Control => {
+				state.held_recv[0].get_or_insert(recv);
 			}
-			Poll::Ready(_) => {}
+			UniClass::QpackEncoder => {
+				state.held_recv[1].get_or_insert(recv);
+			}
+			UniClass::QpackDecoder => {
+				state.held_recv[2].get_or_insert(recv);
+			}
+			_ => {}
 		}
 	}
-
-	let mut state = web.state.borrow_mut();
-	state.pending_uni.extend(keep);
 	progressed
 }
 
 /// An incoming bidirectional stream mid-header: frame type, then session id.
 struct PendingBi {
-	send: super::SendStream,
-	recv: super::RecvStream,
+	send: Option<driver_send::Stream>,
+	recv: Option<driver_recv::Stream>,
 	typ: VarRead,
 	session: VarRead,
 	typ_value: Option<u64>,
 }
 
 impl PendingBi {
-	fn new(send: super::SendStream, recv: super::RecvStream) -> Self {
+	fn new(send: driver_send::Stream, recv: driver_recv::Stream) -> Self {
 		Self {
-			send,
-			recv,
+			send: Some(send),
+			recv: Some(recv),
 			typ: VarRead::default(),
 			session: VarRead::default(),
 			typ_value: None,
@@ -1219,7 +1247,7 @@ impl PendingBi {
 	fn poll_classify(&mut self, cx: &mut Context<'_>) -> Poll<Option<u64>> {
 		let typ = match self.typ_value {
 			Some(typ) => typ,
-			None => match ready!(self.typ.poll(cx, &mut self.recv)) {
+			None => match ready!(self.typ.poll(cx, self.recv.as_mut().expect("not yet classified"))) {
 				VarPoll::Value(typ) => {
 					self.typ_value = Some(typ);
 					typ
@@ -1231,64 +1259,54 @@ impl PendingBi {
 			tracing::debug!(typ, "ignoring an unknown bidirectional stream");
 			return Poll::Ready(None);
 		}
-		match ready!(self.session.poll(cx, &mut self.recv)) {
+		match ready!(self.session.poll(cx, self.recv.as_mut().expect("not yet classified"))) {
 			VarPoll::Value(session) => Poll::Ready(Some(session)),
 			VarPoll::End => Poll::Ready(None),
 		}
 	}
 }
 
-/// Progress every pending bidirectional stream; whether any became ready.
-fn classify_bi(web: &Rc<Web>, cx: &mut Context<'_>) -> bool {
-	let pending = std::mem::take(&mut web.state.borrow_mut().pending_bi);
-	let mut keep = Vec::new();
-	let mut progressed = false;
+impl Future for PendingBi {
+	type Output = (Option<u64>, driver_send::Stream, driver_recv::Stream);
+	fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+		let class = ready!(self.poll_classify(cx));
+		Poll::Ready((
+			class,
+			self.send.take().expect("not yet classified"),
+			self.recv.take().expect("not yet classified"),
+		))
+	}
+}
 
-	for mut stream in pending {
-		match stream.poll_classify(cx) {
-			Poll::Pending => keep.push(stream),
-			Poll::Ready(Some(session)) if session == web.session_id => {
-				web.state.borrow_mut().ready_bi.push_back((stream.send, stream.recv));
-				progressed = true;
-			}
-			Poll::Ready(_) => {}
+/// Poll only newly arrived or woken headers.
+fn classify_bi(session_id: u64, state: &mut State, cx: &mut Context<'_>) -> bool {
+	let mut progressed = false;
+	while let Poll::Ready(Some((class, send, recv))) = state.pending_bi.poll_next_unpin(cx) {
+		if class == Some(session_id) {
+			state.ready_bi.push_back((send, recv));
+			progressed = true;
 		}
 	}
-
-	let mut state = web.state.borrow_mut();
-	state.pending_bi.extend(keep);
 	progressed
 }
 
 // ── Handshake plumbing ──────────────────────────────────────────────
 
-async fn open_uni(conn: &mut Connection) -> Result<super::SendStream, Error> {
-	std::future::poll_fn(|cx| web_transport_trait::poll::Session::poll_open_uni(conn, cx)).await
-}
-
-async fn accept_bi(conn: &mut Connection) -> Result<(super::SendStream, super::RecvStream), Error> {
-	std::future::poll_fn(|cx| web_transport_trait::poll::Session::poll_accept_bi(conn, cx)).await
-}
-
-async fn write_all(send: &mut super::SendStream, mut buf: &[u8]) -> Result<(), Error> {
-	while !buf.is_empty() {
-		let n = std::future::poll_fn(|cx| web_transport_trait::poll::SendStream::poll_write(send, cx, buf)).await?;
-		buf = &buf[n..];
-	}
-	Ok(())
+async fn write_all(send: &mut driver_send::Stream, buf: &[u8]) -> Result<(), Error> {
+	Ok(send.write_all(buf).await?)
 }
 
 /// Read another chunk into `buf`; `false` once the stream has ended.
 ///
 /// Fails rather than letting `buf` grow past [`MESSAGE_LIMIT`], which is what
 /// bounds a peer that declares a huge frame and never finishes it.
-async fn read_some(recv: &mut super::RecvStream, buf: &mut BytesMut) -> Result<bool, Error> {
+async fn read_some(recv: &mut driver_recv::Stream, buf: &mut BytesMut) -> Result<bool, Error> {
 	let mut chunk = [0u8; 4096];
-	let n = std::future::poll_fn(|cx| web_transport_trait::poll::RecvStream::poll_read(recv, cx, &mut chunk)).await?;
+	let n = recv.read(&mut &mut chunk[..]).await?;
 	match n {
 		Some(n) => {
 			if buf.len() + n > MESSAGE_LIMIT {
-				return Err(Error::Web("an HTTP/3 message exceeded the buffer limit".into()));
+				return Err(HandshakeError::TooLarge.into());
 			}
 			buf.extend_from_slice(&chunk[..n]);
 			Ok(true)
@@ -1299,7 +1317,7 @@ async fn read_some(recv: &mut super::RecvStream, buf: &mut BytesMut) -> Result<b
 
 /// Read the SETTINGS off a control stream whose type varint was already
 /// consumed by classification.
-async fn read_settings(recv: &mut super::RecvStream) -> Result<proto::Settings, Error> {
+async fn read_settings(recv: &mut driver_recv::Stream) -> Result<proto::Settings, Error> {
 	let mut buf = BytesMut::new();
 	// The decoder expects the stream to start with its type; re-seed the one
 	// byte classification took.
@@ -1309,27 +1327,39 @@ async fn read_settings(recv: &mut super::RecvStream) -> Result<proto::Settings, 
 		match proto::Settings::decode(&mut peek) {
 			Ok(settings) => return Ok(settings),
 			Err(proto::SettingsError::UnexpectedEnd) => {}
-			Err(err) => return Err(Error::Web(err.to_string())),
+			Err(err) => return Err(Error::settings(err)),
 		}
 		if !read_some(recv, &mut buf).await? {
-			return Err(Error::Web("control stream ended before SETTINGS".into()));
+			return Err(HandshakeError::UnexpectedEnd.into());
 		}
 	}
 }
 
-/// Read the CONNECT request off the first bidirectional stream.
-async fn read_connect(recv: &mut super::RecvStream) -> Result<proto::ConnectRequest, Error> {
+/// Read the CONNECT request off the first bidirectional stream, with whatever
+/// arrived after it.
+async fn read_connect(recv: &mut driver_recv::Stream) -> Result<(ConnectRequest, BytesMut), Error> {
 	let mut buf = BytesMut::new();
 	loop {
-		let mut peek: &[u8] = &buf;
-		match proto::ConnectRequest::decode(&mut peek) {
-			Ok(request) => return Ok(request),
-			Err(proto::ConnectError::UnexpectedEnd) => {}
-			Err(err) => return Err(Error::Web(err.to_string())),
+		if let Some(request) = take_connect(&mut buf)? {
+			return Ok((request, buf));
 		}
 		if !read_some(recv, &mut buf).await? {
-			return Err(Error::Web("stream ended before the CONNECT request".into()));
+			return Err(HandshakeError::UnexpectedEnd.into());
 		}
+	}
+}
+
+/// Split a whole CONNECT request off the front of `buf`, or `None` until one has arrived.
+fn take_connect(buf: &mut BytesMut) -> Result<Option<ConnectRequest>, Error> {
+	let mut peek: &[u8] = buf;
+	match proto::ConnectRequest::decode(&mut peek) {
+		Ok(request) => {
+			let consumed = buf.len() - peek.len();
+			buf.advance(consumed);
+			Ok(Some(ConnectRequest::from_proto(request)))
+		}
+		Err(proto::ConnectError::UnexpectedEnd) => Ok(None),
+		Err(err) => Err(Error::connect(err)),
 	}
 }
 
@@ -1337,9 +1367,13 @@ async fn read_connect(recv: &mut super::RecvStream) -> Result<proto::ConnectRequ
 
 /// Read the CONNECT stream until it ends, surfacing the peer's
 /// `CloseWebTransportSession` capsule (carried in HTTP/3 DATA frames) as the
-/// session's error, then close the connection.
-async fn read_capsules(web: Rc<Web>, conn: Connection, mut recv: super::RecvStream) {
-	let mut capsules = Capsules::default();
+/// session's error, then close the connection. `frames` holds what arrived
+/// with the CONNECT headers.
+async fn read_capsules(web: Rc<Web>, conn: Connection, mut recv: driver_recv::Stream, frames: BytesMut) {
+	let mut capsules = Capsules {
+		frames,
+		body: BytesMut::new(),
+	};
 	let capsule = loop {
 		match capsules.take() {
 			Ok(Some(proto::Capsule::CloseWebTransportSession { code, reason })) => {
@@ -1364,10 +1398,9 @@ async fn read_capsules(web: Rc<Web>, conn: Connection, mut recv: super::RecvStre
 
 	match capsule {
 		Some((code, reason)) => {
-			web.closed.borrow_mut().get_or_insert(Error::App {
-				code: u64::from(code),
-				reason: reason.clone(),
-			});
+			web.closed
+				.borrow_mut()
+				.get_or_insert(Error::Closed(code, reason.clone()));
 			conn.close_code(proto::error_to_http3(code), &reason);
 		}
 		// The CONNECT stream ending closes the session with no error.
@@ -1391,7 +1424,7 @@ struct Capsules {
 
 impl Capsules {
 	/// Take the next whole capsule, or `None` until one has fully arrived.
-	fn take(&mut self) -> Result<Option<proto::Capsule>, Error> {
+	fn take(&mut self) -> Result<Option<proto::Capsule>, CapsuleError> {
 		self.demux()?;
 
 		let mut peek: &[u8] = &self.body;
@@ -1403,13 +1436,13 @@ impl Capsules {
 			}
 			// A short header and a short body are both just "not yet".
 			Err(proto::CapsuleError::UnexpectedEnd | proto::CapsuleError::VarInt(_)) => Ok(None),
-			Err(err) => Err(Error::Web(err.to_string())),
+			Err(err) => Err(CapsuleError::Malformed(err)),
 		}
 	}
 
 	/// Move every whole DATA payload into [`body`](Self::body), skipping other
 	/// frame types entirely.
-	fn demux(&mut self) -> Result<(), Error> {
+	fn demux(&mut self) -> Result<(), CapsuleError> {
 		loop {
 			let mut peek: &[u8] = &self.frames;
 			let Some(typ) = decode_varint(&mut peek) else {
@@ -1418,7 +1451,7 @@ impl Capsules {
 			let Some(len) = decode_varint(&mut peek) else {
 				return Ok(());
 			};
-			let len = usize::try_from(len).map_err(|_| Error::Web("oversized HTTP/3 frame".into()))?;
+			let len = usize::try_from(len).map_err(|_| CapsuleError::TooLarge)?;
 			if peek.len() < len {
 				return Ok(());
 			}
@@ -1428,7 +1461,7 @@ impl Capsules {
 				// Bounded like the frame buffer: a capsule nothing ever
 				// completes must not grow here either.
 				if self.body.len() + len > MESSAGE_LIMIT {
-					return Err(Error::Web("a capsule exceeded the buffer limit".into()));
+					return Err(CapsuleError::TooLarge);
 				}
 				self.body.extend_from_slice(&peek[..len]);
 			}
@@ -1437,64 +1470,92 @@ impl Capsules {
 	}
 }
 
+/// Why the CONNECT stream's capsules could not be read. Only logged: the session is over
+/// either way.
+#[derive(Debug, thiserror::Error)]
+enum CapsuleError {
+	#[error("malformed capsule: {0}")]
+	Malformed(proto::CapsuleError),
+	#[error("a capsule exceeded the buffer limit")]
+	TooLarge,
+}
+
+impl std::fmt::Debug for Handles {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		self.conn.fmt(f)
+	}
+}
+
+/// Decode only this stream code registry; raw QUIC also accepts older peers' mapped codes.
+fn decode_stream_code(raw: bool, code: VarInt) -> Option<u32> {
+	proto::error_from_http3(code.into_inner()).or_else(|| raw.then(|| u32::try_from(code.into_inner()).ok()).flatten())
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
 
-	/// A code with a WebTransport meaning comes back out as itself; one
-	/// without is HTTP/3's own failure, and must stop advertising itself as an
-	/// application error through the trait accessors.
 	#[test]
-	fn an_unmappable_code_is_not_an_application_error() {
-		use web_transport_trait::Error as _;
-
-		let app = unmap_err(Error::App {
-			code: proto::error_to_http3(7),
-			reason: "seven".into(),
-		});
-		assert!(
-			matches!(&app, Error::App { code: 7, reason } if reason == "seven"),
-			"got {app:?}"
-		);
-		assert_eq!(app.session_error(), Some((7, "seven".to_string())));
-
-		// H3_NO_ERROR: HTTP/3's, and no WebTransport code at all.
-		let h3 = unmap_err(Error::App {
-			code: 0x100,
-			reason: "done".into(),
-		});
-		assert!(
-			matches!(&h3, Error::Http3 { code: 0x100, reason } if reason == "done"),
-			"got {h3:?}"
-		);
-		assert_eq!(h3.session_error(), None, "not a code the peer's application chose");
-
-		let reset = unmap_err(Error::Reset(0x100));
-		assert!(matches!(reset, Error::Http3 { code: 0x100, .. }), "got {reset:?}");
-		assert_eq!(reset.stream_error(), None, "not a MoQ stream code");
-		assert!(matches!(
-			unmap_err(Error::Stop(proto::error_to_http3(3))),
-			Error::Stop(3)
-		));
+	fn stream_codes_preserve_their_registry() {
+		let mapped = http3_code(proto::error_to_http3(5));
+		for raw in [false, true] {
+			assert_eq!(decode_stream_code(raw, mapped), Some(5));
+			assert_eq!(decode_stream_code(raw, http3_code(1 << 40)), None);
+		}
+		assert_eq!(decode_stream_code(true, 5u32.into()), Some(5));
+		assert_eq!(decode_stream_code(false, 5u32.into()), None);
 	}
 
-	/// The CONNECT request is logged here and by the `web-transport-moq` and
-	/// `web-transport-iroh` transports, so its `Debug` must keep credentials
-	/// out: `web-transport-proto` redacts them from 0.6.4.
+	/// The CONNECT request is logged here, so its `Debug` must keep credentials out.
 	#[test]
 	fn connect_debug_redacts_credentials() {
 		let url = url::Url::parse("https://user:hunter2@relay.example/anon?jwt=SECRET#SECRET").unwrap();
-		let request = proto::ConnectRequest::new(url)
-			.with_header(
-				http::header::AUTHORIZATION,
-				http::HeaderValue::from_static("Bearer SECRET"),
-			)
-			.with_header(http::header::COOKIE, http::HeaderValue::from_static("session=SECRET"));
+		let mut request = ConnectRequest::new(url);
+		request.headers.append(
+			http::header::AUTHORIZATION,
+			http::HeaderValue::from_static("Bearer SECRET"),
+		);
+		request
+			.headers
+			.append(http::header::COOKIE, http::HeaderValue::from_static("session=SECRET"));
 		let debug = format!("{request:?}");
 		assert!(debug.contains("relay.example/anon"), "{debug}");
 		for secret in ["SECRET", "hunter2", "jwt="] {
 			assert!(!debug.contains(secret), "{secret} leaked: {debug}");
 		}
+	}
+
+	/// A capsule pipelined in the same read as the CONNECT headers still reaches the
+	/// capsule reader, framing intact.
+	#[test]
+	fn bytes_after_connect_reach_the_capsule_reader() {
+		let url = url::Url::parse("https://relay.example/anon").unwrap();
+		let mut buf = BytesMut::new();
+		proto::ConnectRequest::new(url).encode(&mut buf).expect("encode");
+		let headers = buf.len();
+		buf.extend_from_slice(&frame(FRAME_DATA, &close_capsule(9, "pipelined")));
+
+		let mut partial = BytesMut::from(&buf[..headers - 1]);
+		assert!(
+			take_connect(&mut partial).expect("parse").is_none(),
+			"the headers are cut short"
+		);
+
+		let request = take_connect(&mut buf).expect("parse").expect("whole headers");
+		assert_eq!(request.url.path(), "/anon");
+
+		let mut capsules = Capsules {
+			frames: buf,
+			body: BytesMut::new(),
+		};
+		let capsule = capsules.take().expect("parse").expect("the pipelined capsule");
+		assert_eq!(
+			capsule,
+			proto::Capsule::CloseWebTransportSession {
+				code: 9,
+				reason: "pipelined".to_string()
+			}
+		);
 	}
 
 	/// Wrap `payload` in an HTTP/3 frame of type `typ`.
@@ -1607,7 +1668,7 @@ mod tests {
 			}
 			capsules.frames.extend_from_slice(&frame(FRAME_DATA, &chunk));
 		};
-		assert!(matches!(err, Error::Web(_)), "refused with {err}");
+		assert!(matches!(err, CapsuleError::TooLarge), "refused with {err}");
 		assert!(capsules.body.len() <= MESSAGE_LIMIT, "the buffer stayed bounded");
 	}
 }

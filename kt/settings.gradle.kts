@@ -17,7 +17,7 @@ pluginManagement {
     // the script classpath; the actual `apply` only happens when
     // `-Pandroid.enabled=true`.
     plugins {
-        id("com.android.library") version "9.4.1"
+        id("com.android.library") version "9.5.3"
     }
 }
 
@@ -30,4 +30,5 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "moq"
+
 include(":moq-ffi", ":moq")

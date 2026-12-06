@@ -1,0 +1,555 @@
+// Exercises the installed package end to end over a real QUIC session: connect, subscribe,
+// read a frame through a future, a continuation, and (on C++20) a coroutine, cancel pending
+// reads, and observe errors as returned values. Built with exceptions and RTTI disabled.
+
+#include <moq/moq.hpp>
+
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstring>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <variant>
+#include <vector>
+
+using namespace std::chrono_literals;
+
+// Unlike assert, this survives a release build.
+#define CHECK(expr)                                                                        \
+    do {                                                                                   \
+        if (!(expr)) {                                                                     \
+            std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #expr); \
+            std::abort();                                                                  \
+        }                                                                                  \
+    } while (0)
+
+namespace {
+
+[[noreturn]] void fail(const char *what, const moq::Error &error)
+{
+	std::fprintf(stderr, "%s failed: %s\n", what, error.to_string().c_str());
+	std::abort();
+}
+
+// Unwraps a result the probe expects to succeed.
+template<typename T> T ok(moq::expected<T> result, const char *what)
+{
+	if (!result) {
+		fail(what, result.error());
+	}
+	return std::move(*result);
+}
+
+void ok(moq::expected<void> result, const char *what)
+{
+	if (!result) {
+		fail(what, result.error());
+	}
+}
+
+std::vector<uint8_t> bytes(const std::string &text)
+{
+	return std::vector<uint8_t>(text.begin(), text.end());
+}
+
+// Blocks main until a continuation or coroutine on the executor thread reports back.
+class Latch {
+public:
+	// Notifies under the lock: the waiter may destroy the latch as soon as it sees done_.
+	void set()
+	{
+		std::lock_guard<std::mutex> guard(mutex_);
+		done_ = true;
+		ready_.notify_all();
+	}
+
+	bool wait_for(std::chrono::milliseconds timeout)
+	{
+		std::unique_lock<std::mutex> lock(mutex_);
+		return ready_.wait_for(lock, timeout, [this] { return done_; });
+	}
+
+private:
+	std::mutex mutex_;
+	std::condition_variable ready_;
+	bool done_ = false;
+};
+
+#ifdef MOQ_COROUTINES
+// Just enough of a coroutine type to start one from main. It frees itself when it finishes,
+// and main destroys one that is still suspended.
+struct Coroutine {
+	struct promise_type {
+		Coroutine get_return_object() noexcept
+		{
+			return Coroutine{std::coroutine_handle<promise_type>::from_promise(*this)};
+		}
+		std::suspend_never initial_suspend() noexcept { return {}; }
+		std::suspend_never final_suspend() noexcept { return {}; }
+		void return_void() noexcept {}
+		void unhandled_exception() noexcept { std::abort(); }
+	};
+
+	std::coroutine_handle<promise_type> handle;
+};
+
+Coroutine read_one(std::shared_ptr<moq::TrackConsumer> consumer, std::optional<moq::Frame> &out, Latch &done)
+{
+	auto frame = co_await consumer->read_frame();
+	out = ok(std::move(frame), "co_await read_frame");
+	done.set();
+}
+#endif
+
+// Whether two scaled timestamps name the same instant at any scales; the probe's values are
+// small enough that the cross products cannot overflow.
+bool same_time(const moq::Timestamp &a, const moq::Timestamp &b)
+{
+	return a.scale && b.scale && a.value * *b.scale == b.value * *a.scale;
+}
+
+// A datagram-only request reaches its own handler and demand.
+void datagram_tracks()
+{
+	auto broadcast = ok(moq::BroadcastProducer::init(), "datagram broadcast");
+	auto stream = ok(broadcast->publish_track("events", std::nullopt), "stream");
+	auto requests = ok(broadcast->requests(), "requests");
+	auto datagrams = ok(requests->datagrams(), "datagram requests");
+	auto source = ok(broadcast->consume(), "broadcast consumer");
+	auto consumer = ok(source->datagrams("events"), "datagram consumer");
+	ok(consumer->set_priority(12), "priority update");
+	auto request = ok(datagrams->requested().get(), "datagram request");
+	CHECK(request != nullptr);
+	CHECK(ok(request->name(), "request name") == "events");
+	auto producer = ok(request->accept(std::nullopt), "accept datagrams");
+	CHECK(ok(producer->priority(), "aggregate priority") == 12);
+	CHECK(!ok(stream->demand(), "stream demand")->wanted());
+	// A scale-less datagram track has no time: its key is the bare unscaled timestamp.
+	ok(producer->write({moq::Timestamp{7, std::nullopt}, bytes("seven")}), "write datagram");
+	auto received = ok(consumer->recv().get(), "receive datagram");
+	CHECK(received && received->payload == bytes("seven"));
+	CHECK(received->timestamp.value == 7 && !received->timestamp.scale);
+	consumer->cancel();
+	CHECK(!ok(producer->priority_changed(12).get(), "released demand"));
+	ok(producer->finish(), "finish datagrams");
+	datagrams->cancel();
+	ok(broadcast->close(), "close datagram broadcast");
+}
+
+// Timestamps are exact records: a 90 kHz tick and a present zero read back as written, a
+// scale-less track's unscaled group key reads back unscaled, and a record past the bounds is
+// refused.
+void timestamp_roundtrip()
+{
+	auto broadcast = ok(moq::BroadcastProducer::init(), "timestamp broadcast");
+	moq::TrackInfo timed;
+	timed.max_age = std::chrono::nanoseconds::zero();
+	timed.timescale = 90000;
+	auto track = ok(broadcast->publish_track("timed", timed), "publish timed track");
+	auto consumer = ok(track->consume(std::nullopt), "consume timed track");
+	for (uint64_t value : {0, 1}) {
+		ok(track->write_frame({bytes("tick"), moq::Timestamp{value, 90000}}), "write tick");
+		auto frame = ok(consumer->read_frame().get(), "read tick");
+		CHECK(frame);
+		CHECK(frame->timestamp.value == value && frame->timestamp.scale == uint64_t(90000));
+	}
+	for (const moq::Timestamp &invalid :
+	     {moq::Timestamp{0, 0}, moq::Timestamp{0, uint64_t(1) << 62}, moq::Timestamp{uint64_t(1) << 61, 90000}}) {
+		auto refused = track->write_frame({bytes("tick"), invalid});
+		CHECK(!refused);
+		CHECK(std::holds_alternative<moq::Error::kTimeOverflow>(refused.error().get_variant()));
+	}
+
+	auto untimed = ok(broadcast->publish_track("untimed", std::nullopt), "publish scale-less track");
+	auto untimed_consumer = ok(untimed->consume(std::nullopt), "consume scale-less track");
+	// An unscaled timestamp on a timed track is refused.
+	CHECK(!track->write_frame({bytes("tick"), moq::Timestamp{2, std::nullopt}}));
+	ok(untimed->write_frame({bytes("untimed"), moq::Timestamp{3, std::nullopt}}), "write unscaled");
+	auto frame = ok(untimed_consumer->read_frame().get(), "read unscaled");
+	CHECK(frame && frame->timestamp.value == 3 && !frame->timestamp.scale);
+	ok(broadcast->close(), "close timestamp broadcast");
+}
+
+// A group finishes at its known end, and an end below its start is refused.
+void group_finish_at()
+{
+	auto broadcast = ok(moq::BroadcastProducer::init(), "finish_at broadcast");
+	auto track = ok(broadcast->publish_track("ends", std::nullopt), "publish ends track");
+	auto at = [](uint64_t key) {
+		return moq::Frame{bytes(""), moq::Timestamp{key, std::nullopt}};
+	};
+	ok(ok(track->append_group(at(10)), "append group 10")->finish_at(20), "finish group at 20");
+	CHECK(!ok(track->append_group(at(30)), "append group 30")->finish_at(25));
+	ok(track->finish(), "finish ends track");
+	ok(broadcast->close(), "close finish_at broadcast");
+}
+
+// A refresh reads back as published, and the first subscriber of a track with no group asks
+// for one.
+void track_refresh()
+{
+	auto broadcast = ok(moq::BroadcastProducer::init(), "refresh broadcast");
+	moq::TrackInfo info;
+	info.max_age = std::chrono::nanoseconds::zero();
+	info.refresh.ratio = 0;
+	info.refresh.interval = std::chrono::milliseconds(500);
+	auto track = ok(broadcast->publish_track("refresh", info), "publish refreshed track");
+	auto demand = ok(track->demand(), "refresh demand");
+	auto consumer = ok(track->consume(std::nullopt), "consume refreshed track");
+	auto got = consumer->info();
+	CHECK(got.refresh.ratio == uint32_t(0));
+	CHECK(got.refresh.interval == std::chrono::nanoseconds(std::chrono::milliseconds(500)));
+	ok(demand->refresh().get(), "refresh");
+	// A track with no group has nothing more to send: its first is already asked for.
+	ok(consumer->refresh().get(), "subscriber refresh");
+	ok(broadcast->close(), "close refresh broadcast");
+}
+
+// Only the defaults carry moq-net's zero max delay, with no min; a bare record leaves both unset.
+void subscription_defaults()
+{
+	auto defaults = moq::subscription_defaults();
+	CHECK(!defaults.delay.min.has_value());
+	CHECK(defaults.delay.max == std::chrono::nanoseconds::zero());
+	CHECK(!moq::Subscription{}.delay.max.has_value());
+}
+
+// Exercise the installed audio publisher and consumer rather than only generated signatures.
+void audio_roundtrip()
+{
+	auto broadcast = ok(moq::BroadcastProducer::init(), "audio broadcast");
+	auto receiver = ok(broadcast->consume(), "audio receiver");
+	auto catalogs = ok(moq::MediaCatalogConsumer::subscribe(receiver, {}).get(), "audio catalog consumer");
+	auto catalog = ok(moq::MediaCatalogProducer::init(broadcast), "audio catalog producer");
+	moq::AudioEncoderInput input{moq::AudioSampleFormat::f32(), 48000, 2};
+	moq::AudioEncoderOutput output{};
+	output.codec = moq::AudioCodec::opus();
+	output.frame_duration = std::chrono::milliseconds(20);
+	auto audio = ok(moq::AudioProducer::init(catalog, {input, output, "tone", nullptr}), "audio producer");
+	auto snapshot = ok(catalogs->next().get(), "audio catalog");
+	CHECK(snapshot.has_value());
+	moq::AudioDecoderOutput decoded{};
+	decoded.format = moq::AudioSampleFormat::f32();
+	CHECK(decoded.format->name() == "f32");
+	CHECK(decoded.format->eq(input.format));
+	// The track's whole max age: reading starts only after finish, and the budget ages
+	// groups by wall clock, so a stalled host would otherwise skip the start.
+	decoded.delay = moq::Delay{std::chrono::seconds(0), std::chrono::seconds(30)};
+	auto consumer = ok(moq::AudioConsumer::subscribe(receiver, {"tone", snapshot->audio.at("tone"), decoded}).get(),
+			   "audio consumer");
+	for (size_t packet = 0; packet < 8; packet++) {
+		std::vector<uint8_t> data(960 * 2 * sizeof(float));
+		for (size_t sample = 0; sample < 960; sample++) {
+			for (size_t channel = 0; channel < 2; channel++) {
+				float value =
+					0.4f * std::sin(2.0 * 3.141592653589793 * (channel == 0 ? 400.0 : 1000.0) *
+							(packet * 960 + sample) / 48000.0);
+				std::memcpy(data.data() + (sample * 2 + channel) * sizeof(float), &value,
+					    sizeof(value));
+			}
+		}
+		ok(audio->write({{250000 + packet * 20000, 1000000}, data}), "write audio");
+	}
+	ok(audio->finish(), "finish audio");
+	size_t frames = 0;
+	double real[2][2] = {}, imag[2][2] = {};
+	for (;;) {
+		auto read = ok(consumer->next().get(), "decoded audio");
+		if (!read)
+			break;
+		CHECK(!std::holds_alternative<moq::AudioRead::kGap>(read->get_variant()));
+		// The finish ends the encoder where its eight 20 ms frames stop.
+		if (const auto *end = std::get_if<moq::AudioRead::kEnd>(&read->get_variant())) {
+			CHECK(same_time(end->end, {250000 + 8 * 20000, 1000000}));
+			continue;
+		}
+		const auto *variant = std::get_if<moq::AudioRead::kFrame>(&read->get_variant());
+		CHECK(variant != nullptr);
+
+		const auto *next = &variant->frame;
+
+		CHECK(same_time(next->timestamp, {250 * 48000 + frames * 1000, 48000000}));
+		CHECK(next->data.size() % (2 * sizeof(float)) == 0);
+		for (size_t sample = 0; sample < next->data.size() / (2 * sizeof(float)); sample++) {
+			for (size_t channel = 0; channel < 2; channel++) {
+				float value;
+				std::memcpy(&value, next->data.data() + (sample * 2 + channel) * sizeof(float),
+					    sizeof(value));
+				for (size_t tone = 0; tone < 2; tone++) {
+					double phase = 2.0 * 3.141592653589793 * (tone == 0 ? 400.0 : 1000.0) *
+						       (frames + sample) / 48000.0;
+					real[channel][tone] += value * std::cos(phase);
+					imag[channel][tone] += value * std::sin(phase);
+				}
+			}
+		}
+		frames += next->data.size() / (2 * sizeof(float));
+	}
+	CHECK(frames == 8 * 960);
+	for (size_t channel = 0; channel < 2; channel++) {
+		auto power = [&](size_t tone) {
+			return real[channel][tone] * real[channel][tone] + imag[channel][tone] * imag[channel][tone];
+		};
+		CHECK(power(channel) > power(1 - channel));
+	}
+	CHECK(!audio->write({{0, 1000000}, std::vector<uint8_t>(8)}));
+	ok(broadcast->close(), "close audio broadcast");
+}
+
+// Over moq-lite-06, whose wire carries no identity, the session mints the announced one.
+// Passed back as is, it pins request and follow; its text, parsed, names another identity.
+void minted_identity()
+{
+	CHECK(std::holds_alternative<moq::Error::kInvalidIdentity>(moq::Identity::parse("").error().get_variant()));
+
+	auto origin = moq::OriginProducer::init({});
+	auto route = ok(origin->route("live", {}), "minted route");
+
+	moq::ServerConfig server_config;
+	server_config.bind = "127.0.0.1:0";
+	server_config.versions = {"moq-lite-06"};
+	server_config.tls.generate = {"localhost"};
+	server_config.publish = origin;
+	auto server = ok(moq::Server::init(server_config), "lite-06 server init");
+	auto addr = ok(server->listen().get(), "lite-06 listen");
+
+	moq::ClientConfig client_config;
+	client_config.tls.insecure = true;
+	client_config.versions = server_config.versions;
+	client_config.implementation = moq::IMPLEMENTATION;
+	auto client = ok(moq::Client::init(client_config), "lite-06 client init");
+	auto accepting = server->accept();
+	auto connecting = client->connect("https://" + addr);
+	auto request = ok(accepting.get(), "lite-06 accept");
+	CHECK(request != nullptr);
+	// Connect resolves only once the server accepts, so accept before waiting on it.
+	auto serving = request->accept(nullptr, nullptr);
+	auto session = ok(connecting.get(), "lite-06 connect");
+	auto served = ok(serving.get(), "lite-06 request accept");
+
+	auto consumer = session->consume();
+	auto announced = ok(consumer->announced({}), "announced");
+	auto event = ok(announced->next().get(), "announce event");
+	CHECK(event);
+	const auto *present = std::get_if<moq::AnnounceEvent::kPresent>(&event->get_variant());
+	CHECK(present != nullptr);
+	auto minted = present->announce.route.identity;
+	CHECK(minted->is_minted());
+
+	ok(consumer->request("live", minted).get(), "request the minted identity");
+	auto following = ok(consumer->follow("live", minted), "follow the minted identity");
+	CHECK(ok(following->available().get(), "available the minted identity"));
+
+	// A shared_ptr's == compares handles, so the generated eq() compares identities.
+	auto named = ok(moq::Identity::parse(minted->text()), "parse the minted text");
+	CHECK(!named->is_minted());
+	CHECK(named->to_string() == minted->to_string());
+	CHECK(!named->eq(minted));
+	auto refused = consumer->request("live", named).get();
+	CHECK(!refused);
+	CHECK(std::holds_alternative<moq::Error::kProtocol>(refused.error().get_variant()));
+
+	following->cancel();
+	announced->cancel();
+	session->cancel(0);
+	served->cancel(0);
+	server->cancel();
+	route->cancel();
+}
+
+} // namespace
+
+int main()
+{
+	timestamp_roundtrip();
+	group_finish_at();
+	track_refresh();
+	datagram_tracks();
+	subscription_defaults();
+	audio_roundtrip();
+	minted_identity();
+	auto timebase_owner = ok(moq::BroadcastProducer::init(), "timebase owner");
+	auto timebase_other = ok(moq::BroadcastProducer::init(), "timebase other");
+	auto timebase = ok(moq::MediaTimebase::init(timebase_owner), "timebase");
+	auto foreign = moq::MediaContainerProducer::init(timebase_other, {moq::ContainerFormat::fmp4(), {}, timebase});
+	CHECK(!foreign);
+	CHECK(std::holds_alternative<moq::Error::kCodec>(foreign.error().get_variant()));
+	ok(timebase_owner->close(), "close timebase owner");
+	CHECK(!moq::MediaTimebase::init(timebase_owner));
+	ok(timebase_other->close(), "close timebase other");
+
+	// A finished catalog leaves the broadcast up, still serving its finished tracks, until it closes.
+	auto finished = ok(moq::BroadcastProducer::init(), "finished broadcast");
+	auto finished_catalog = ok(moq::MediaCatalogProducer::init(finished), "finished catalog");
+	ok(ok(finished->publish_track("status", {}), "publish track")->finish(), "finish track");
+	ok(finished_catalog->finish(), "catalog finish");
+	ok(finished->consume(), "consume a finished broadcast");
+	ok(finished->close(), "close finished broadcast");
+	CHECK(!finished_catalog->finish());
+
+	// A synchronous error is a returned value, not an exception.
+	auto unbound = ok(moq::Server::init({}), "server init");
+	auto fingerprints = unbound->cert_fingerprints();
+	CHECK(!fingerprints);
+	CHECK(std::holds_alternative<moq::Error::kBind>(fingerprints.error().get_variant()));
+	CHECK(std::get<moq::Error::kBind>(fingerprints.error().get_variant()).reason ==
+	      "not listening; call listen() first");
+	// It prints the message Rust's Display gives.
+	CHECK(fingerprints.error().to_string() == "bind: not listening; call listen() first");
+
+	// Publisher: a server whose origin serves one broadcast with one track. The route, created
+	// hidden until its track exists, keeps the broadcast announced while it is held.
+	auto origin = moq::OriginProducer::init({});
+	moq::RouteOptions hidden;
+	hidden.hidden = true;
+	auto stable = ok(moq::Identity::parse("probe"), "parse probe identity");
+	hidden.identity = moq::StableIdentity{stable, 1};
+	auto route = ok(origin->route("probe", hidden), "route");
+	CHECK(route->identity()->eq(stable));
+	auto broadcast = route->broadcast();
+	moq::TrackInfo info;
+	info.max_age = std::chrono::nanoseconds::zero();
+	info.timescale = 1000000;
+	auto track = ok(broadcast->publish_track("data", info), "publish_track");
+	ok(route->announce(), "announce");
+
+	// A route whose broadcast closed can no longer announce.
+	auto stale = ok(origin->route("stale", {}), "route");
+	ok(stale->broadcast()->close(), "close stale broadcast");
+	auto reannounced = stale->announce();
+	CHECK(!reannounced);
+	CHECK(std::holds_alternative<moq::Error::kClosed>(reannounced.error().get_variant()));
+
+	moq::ServerConfig server_config;
+	server_config.bind = "127.0.0.1:0";
+	server_config.versions = {"moq-lite-07"};
+	server_config.tls.generate = {"localhost"};
+	server_config.publish = origin;
+	auto server = ok(moq::Server::init(server_config), "server init");
+	auto addr = ok(server->listen().get(), "listen");
+
+	// Both halves of the handshake are futures, so they run concurrently while this
+	// thread blocks on one at a time.
+	moq::ClientConfig client_config;
+	client_config.tls.insecure = true;
+	client_config.versions = server_config.versions;
+	client_config.implementation = moq::IMPLEMENTATION;
+	auto client = ok(moq::Client::init(client_config), "client init");
+	auto accepting = server->accept();
+	auto connecting = client->connect("https://" + addr);
+	auto request = ok(accepting.get(), "accept");
+	CHECK(request != nullptr);
+	// The package names itself ahead of moq-ffi, so a server can tell bindings apart.
+	auto implementation = request->peer_implementation();
+	CHECK(implementation && implementation->rfind("moq-cpp/", 0) == 0);
+	// Connect resolves only once the server accepts, so accept before waiting on it.
+	auto serving = request->accept(nullptr, nullptr);
+	auto session = ok(connecting.get(), "connect");
+	auto served = ok(serving.get(), "request accept");
+
+	// Subscriber: resolve the announced broadcast and subscribe to its track.
+	auto announced = ok(session->consume()->follow("probe", nullptr), "follow");
+	// The first available() is never offline.
+	auto remote = ok(announced->available().get(), "available");
+	CHECK(remote);
+	auto consumer = ok(remote->subscribe_track("data", std::nullopt).get(), "subscribe_track");
+
+	// Cancel a read that has nothing to deliver yet.
+	auto pending = consumer->read_frame();
+	CHECK(pending.wait_for(0ms) == std::future_status::timeout);
+	CHECK(pending.valid());
+	pending.cancel();
+	CHECK(!pending.valid());
+
+	// A move takes the state, so the source is invalid and the destination is not.
+	{
+		auto source = consumer->read_frame();
+		CHECK(source.valid());
+		auto destination = std::move(source);
+		CHECK(!source.valid());
+		CHECK(destination.valid());
+	}
+
+	// The consumer survives the cancelled read and delivers the next frame.
+	auto reading = consumer->read_frame();
+	ok(track->write_frame({bytes("hello"), moq::Timestamp{1000, 1000000}}), "write_frame");
+	auto frame = ok(reading.get(), "read_frame");
+	// get() consumed the state.
+	CHECK(!reading.valid());
+	CHECK(frame.has_value());
+	CHECK(frame->payload == bytes("hello"));
+	// Lite-07 carries both the Implementation parameter and frame timestamps.
+	CHECK(same_time(frame->timestamp, {1000, 1000000}));
+
+	// A continuation receives the next frame on the executor.
+	{
+		Latch done;
+		std::optional<moq::Frame> received;
+		auto reading_next = consumer->read_frame();
+		auto continuation =
+			std::move(reading_next)
+				.then(moq::inline_executor, [&](moq::expected<std::optional<moq::Frame>> result) {
+					received = ok(std::move(result), "then read_frame");
+					done.set();
+				});
+		// then() took the future's state.
+		CHECK(!reading_next.valid());
+		ok(track->write_frame({bytes("then"), moq::Timestamp{2000, 1000000}}), "write_frame");
+		CHECK(done.wait_for(5s));
+		CHECK(received && received->payload == bytes("then"));
+	}
+
+#ifdef MOQ_COROUTINES
+	// Destroying a coroutine suspended on a read cancels the read, and it never resumes.
+	{
+		Latch done;
+		std::optional<moq::Frame> received;
+		auto abandoned = read_one(consumer, received, done);
+		CHECK(!done.wait_for(0ms));
+		abandoned.handle.destroy();
+	}
+
+	// A coroutine resumes with the next frame.
+	{
+		Latch done;
+		std::optional<moq::Frame> received;
+		auto reader = read_one(consumer, received, done);
+		ok(track->write_frame({bytes("co_await"), moq::Timestamp{3000, 1000000}}), "write_frame");
+		CHECK(done.wait_for(5s));
+		CHECK(received && received->payload == bytes("co_await"));
+		(void)reader;
+	}
+#endif
+
+	// An async error arrives through the future as a returned value too: this track
+	// finished, so reading past its end reports it.
+	ok(track->finish(), "track finish");
+	auto ended = consumer->read_frame().get();
+	CHECK(ended && !ended->has_value());
+
+	auto closed = ok(moq::Client::init({}), "client init");
+	closed->cancel();
+	auto refused = closed->connect("https://" + addr).get();
+	CHECK(!refused);
+	CHECK(std::holds_alternative<moq::Error::kCancelled>(refused.error().get_variant()));
+
+	ok(broadcast->close(), "broadcast close");
+	session->cancel(0);
+	served->cancel(0);
+	server->cancel();
+
+	// Stop the runtime and the executor before the process tears down. The handles above
+	// stay safe to drop afterwards.
+	moq::shutdown();
+
+#ifdef MOQ_COROUTINES
+	std::printf("probe: ok (with coroutines)\n");
+#else
+	std::printf("probe: ok\n");
+#endif
+	return 0;
+}

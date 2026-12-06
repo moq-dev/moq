@@ -1,7 +1,6 @@
 use super::MAX_AGE;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use derive_more::Debug;
-use moq_net::VarInt;
 
 use crate::Error;
 
@@ -9,7 +8,7 @@ pub use moq_net::{Timescale, Timestamp};
 
 /// Canonical timescale for the hang legacy wire format: microseconds.
 ///
-/// The legacy container's on-wire timestamp is a single VarInt with no scale tag,
+/// The legacy container's on-wire timestamp is a single varint with no scale tag,
 /// so encoders normalize to this scale and decoders attach it.
 pub const TIMESCALE: Timescale = Timescale::MICRO;
 
@@ -17,27 +16,28 @@ pub const TIMESCALE: Timescale = Timescale::MICRO;
 /// [`create_track`](moq_net::broadcast::Producer::create_track) or
 /// [`accept`](moq_net::track::Request::accept).
 ///
-/// Pins the track's timescale to [`TIMESCALE`]. `moq_net::track::Info::default()` is milliseconds,
-/// which would quantize the net-level frame timestamps that moq-lite-05 and later delta-encode on
-/// the wire, even though the container prefix stays at microseconds. Chain
+/// Pins the track's timescale to [`TIMESCALE`], since `moq_net::track::Info::default()` is
+/// untimed and refuses timestamped frames. Microseconds match the container prefix, so the
+/// net-level frame timestamps that moq-lite-05 and later delta-encode on the wire aren't
+/// quantized. Chain
 /// [`with_timescale`](moq_net::track::Info::with_timescale) for a container that carries the
 /// source's own scale instead (CMAF and Matroska both do).
 ///
-/// Also declares a retention long enough for a segmented egress to serve a full playlist window,
-/// which is why every media track should start here rather than at `Info::default()`. It is a
-/// retention budget and a CEILING on what a subscriber may ask to wait for, so it never makes
-/// anyone play further behind live: a subscriber's own
-/// [`Subscription::max_age`](moq_net::track::Subscription::max_age) defaults to
-/// [`std::time::Duration::ZERO`](std::time::Duration::ZERO) (skip the moment a newer group arrives).
+/// Also declares [`MAX_AGE`], long enough for a segmented egress to serve a full playlist window,
+/// which is why every media track should start here rather than at `Info::default()`, whose max
+/// age is zero. It bounds how long a superseded group stays fresh and caps what a subscriber may
+/// ask to wait for, so it never makes anyone play further behind live: the default subscription
+/// joins at [`Start::LATEST`](moq_net::track::Start::LATEST), whose `max` is zero (skip the moment
+/// a newer group arrives).
 ///
 /// `priority` is the publisher's tie-break priority, and should come from
 /// [`PRIORITY`](crate::catalog::PRIORITY) so every publisher orders its kinds the
 /// same way (`PRIORITY.video` for a video track, and so on). It's a parameter
 /// rather than a default because there is no correct value for "some media
-/// track": leaving it at zero is what puts audio and video in one undifferentiated
+/// track": leaving it at the unset 0 is what puts audio and video in one undifferentiated
 /// tier, both on the wire and in
 /// [`bandwidth::Allocator`](moq_net::bandwidth::Allocator).
-pub fn track_info(priority: u8) -> moq_net::track::Info {
+pub fn track_info(priority: i8) -> moq_net::track::Info {
 	moq_net::track::Info::default()
 		.with_timescale(TIMESCALE)
 		.with_max_age(MAX_AGE)
@@ -67,7 +67,7 @@ pub struct Frame {
 }
 
 impl Frame {
-	/// Encode the frame: VarInt timestamp prefix followed by the raw codec payload.
+	/// Encode the frame: varint timestamp prefix followed by the raw codec payload.
 	///
 	/// The timestamp is normalized to [`TIMESCALE`] (microseconds) so peers using a
 	/// different source scale (e.g. nanoseconds from MKV) can decode without knowing
@@ -78,12 +78,12 @@ impl Frame {
 		Ok(())
 	}
 
-	/// Decode a frame from raw bytes (VarInt timestamp prefix + payload).
+	/// Decode a frame from raw bytes (varint timestamp prefix + payload).
 	///
 	/// Attaches [`TIMESCALE`] (microseconds) to the decoded timestamp, matching what
 	/// [`Self::encode`] writes. Inverse of [`Self::encode`].
 	pub fn decode(mut buf: impl Buf) -> Result<Self, Error> {
-		let value: u64 = VarInt::decode_quic(&mut buf).map_err(moq_net::Error::from)?.into();
+		let value: u64 = moq_net::varint::decode_quic(&mut buf).map_err(moq_net::Error::from)?;
 		let timestamp = Timestamp::new(value, TIMESCALE)?;
 		let payload = buf.copy_to_bytes(buf.remaining());
 
@@ -92,36 +92,31 @@ impl Frame {
 
 	/// Write the frame to `group` as a single moq-lite frame, in the [`Self::encode`] format.
 	///
-	/// Prefer this over [`Self::encode`] when writing to a group: it streams the header and
-	/// payload as separate chunks rather than copying the payload into one buffer, and stamps
-	/// the moq-net frame timestamp so moq-lite-05 and later can delta-encode it on the wire
-	/// independently of the container-level prefix.
+	/// Prefer this over [`Self::encode`] when writing to a group: it stamps the moq-net frame
+	/// timestamp so moq-lite-05 and later can delta-encode it on the wire independently of the
+	/// container-level prefix.
 	pub fn write_to(&self, group: &mut moq_net::group::Producer) -> Result<(), Error> {
-		let mut header = BytesMut::new();
-		self.encode_header(&mut header)?;
-		let header = header.freeze();
+		// The header and payload share one buffer: a frame written in chunks is copied into
+		// one anyway, so building it here costs the same copy.
+		let mut buf = BytesMut::with_capacity(8 + self.payload.len());
+		self.encode_header(&mut buf)?;
+		buf.extend_from_slice(&self.payload);
 
-		let size = (header.len() + self.payload.len()) as u64;
-
-		// `create_frame` converts the timestamp into the track's timescale; older drafts
-		// simply don't put it on the wire.
-		let info = moq_net::frame::Info {
-			size,
-			timestamp: self.timestamp,
+		// The prefix keeps the presentation time, while the transport time never decreases within
+		// a group: a B-frame rides at the newest time so far. `write_frame` converts it into the
+		// track's timescale.
+		let transport = match group.latest() {
+			Some(latest) if self.timestamp < latest => latest,
+			_ => self.timestamp,
 		};
-		let mut chunked = group.create_frame(info)?;
-		chunked.write(header)?;
-		chunked.write(self.payload.clone())?;
-		chunked.finish()?;
-
+		group.write_frame(moq_net::frame::Frame::new(transport, buf.freeze()))?;
 		Ok(())
 	}
 
-	/// Write the VarInt timestamp prefix, normalized to [`TIMESCALE`].
+	/// Write the varint timestamp prefix, normalized to [`TIMESCALE`].
 	fn encode_header(&self, buf: &mut impl BufMut) -> Result<(), Error> {
 		let timestamp = self.timestamp.convert(TIMESCALE)?;
-		let value = VarInt::try_from(timestamp.value()).map_err(moq_net::Error::from)?;
-		value.encode_quic(buf).map_err(moq_net::Error::from)?;
+		moq_net::varint::encode_quic(timestamp.value(), buf).map_err(moq_net::Error::from)?;
 
 		Ok(())
 	}
@@ -161,44 +156,14 @@ mod test {
 		assert_eq!(decoded.timestamp, Timestamp::from_micros(1_234_567).expect("timestamp"));
 	}
 
-	/// Publishers stamp the kind's priority, which is what keeps audio ahead of video
-	/// both on the wire and in `bandwidth::Allocator`. It is a parameter precisely so
-	/// this can't silently fall back to the undifferentiated default.
 	#[test]
-	fn track_info_carries_the_publisher_priority() {
-		use crate::catalog::PRIORITY;
-
-		assert_eq!(track_info(PRIORITY.video).priority, PRIORITY.video);
-		assert_eq!(track_info(PRIORITY.audio).priority, PRIORITY.audio);
-	}
-
-	#[test]
-	fn track_info_uses_container_timescale() {
-		assert_eq!(track_info(crate::catalog::PRIORITY.video).timescale, TIMESCALE);
-	}
-
-	#[test]
-	fn media_tracks_declare_their_retention() {
+	fn media_tracks_declare_their_max_age() {
 		// A media track is read as history (a segmented egress FETCHes segments a playlist
-		// advertised), so it declares a retention rather than inheriting the live-edge default.
-		assert_eq!(track_info(crate::catalog::PRIORITY.video).max_age, MAX_AGE);
-		assert!(MAX_AGE > moq_net::track::DEFAULT_MAX_AGE);
-
-		// Retimescaling for a container that carries the source's own scale keeps it, since that
-		// is the shape that would otherwise reach for `Info::default()` and lose the retention.
+		// advertised), so it declares a finite max age, kept through a retimescale.
+		let max_age = Some(MAX_AGE);
+		assert_eq!(track_info(crate::catalog::PRIORITY.video).max_age, max_age);
 		let at = track_info(crate::catalog::PRIORITY.video).with_timescale(Timescale::MILLI);
-		assert_eq!(at.timescale, Timescale::MILLI);
-		assert_eq!(at.max_age, MAX_AGE);
-	}
-
-	#[test]
-	fn non_media_tracks_keep_the_default_retention() {
-		// The catalog is snapshot mode and the timeline is a single never-rolled group: in both
-		// the useful value is the live edge, which is retained unconditionally, so neither pays
-		// for history it never serves.
-		assert_eq!(
-			crate::Catalog::default_track_info().max_age,
-			moq_net::track::DEFAULT_MAX_AGE
-		);
+		assert_eq!(at.timescale, Some(Timescale::MILLI));
+		assert_eq!(at.max_age, max_age);
 	}
 }

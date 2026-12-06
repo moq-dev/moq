@@ -1,40 +1,46 @@
+import { Duration } from "@moq/clock";
 import type * as Catalog from "@moq/hang/catalog";
-import type * as Moq from "@moq/net";
-import { Effect, type Getter, getter, type Inputs, type Readonlys, readonlys, Signal } from "@moq/signals";
-import type { Broadcast } from "../broadcast";
-import { playbackJitter } from "./config";
+import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
+import type { Broadcast } from "../broadcast.ts";
+import { SupportProbe } from "../support-probe.ts";
+import { decoderConfigKey } from "./config.ts";
+import { supported } from "./supported.ts";
 
+/** What the viewer wants from the audio rendition. */
 export type Target = {
 	// Optional manual override for the selected rendition name.
 	name?: string;
 };
 
-/**
- * A function that checks if an audio configuration can be played.
- *
- * `Decoder.supported` is the WebCodecs probe used by `<moq-watch>`.
- */
-export type Supported = (config: Catalog.AudioConfig) => Promise<boolean>;
-
+/** Signals the source reads. */
 export type SourceInput = {
 	broadcast: Getter<Broadcast | undefined>;
 
 	// The desired rendition/bitrate of the audio.
 	target: Getter<Target | undefined>;
-
-	// A function that checks if an audio configuration can be played. Renditions that fail the
-	// probe are filtered out. Nothing is selected until one is provided.
-	supported: Getter<Supported | undefined>;
 };
 
-type SourceOutput = {
-	catalog: Signal<Catalog.Audio | undefined>;
-	available: Signal<Record<string, Catalog.AudioConfig>>;
-	track: Signal<string | undefined>;
-	config: Signal<Catalog.AudioConfig | undefined>;
+/** Constructor options for {@link Source}. */
+export type SourceProps = Inputs<SourceInput>;
 
-	// The per-rendition jitter (ms) to add to the sync buffer. Wired into Sync by the parent.
-	jitter: Signal<Moq.Time.Milli | undefined>;
+/** Signals the source derives. */
+export type SourceOutput = {
+	catalog: Getter<Catalog.Audio | undefined>;
+	available: Getter<Record<string, Catalog.AudioConfig>>;
+
+	// Why no rendition can be chosen, or undefined while healthy or still probing. A
+	// `NotSupportedError` means the browser can decode none of the catalog's renditions.
+	error: Getter<Error | undefined>;
+
+	track: Getter<string | undefined>;
+	config: Getter<Catalog.AudioConfig | undefined>;
+
+	/**
+	 * The jitter the selected rendition advertises: a floor on the decoder's playout target.
+	 *
+	 * @internal Feeds the decoder.
+	 */
+	jitter: Getter<Duration | undefined>;
 };
 
 /**
@@ -42,24 +48,31 @@ type SourceOutput = {
  * for audio playback. The Decoder consumes whichever rendition it picks.
  */
 export class Source {
+	/** The wired inputs, read-only. */
 	readonly in: Readonlys<SourceInput>;
 
-	readonly #out: SourceOutput = {
+	// Renditions the WebCodecs decoder, or its polyfill, cannot play are filtered out.
+	#probe = new SupportProbe<Catalog.AudioConfig>("audio", { supported, key: decoderConfigKey });
+
+	readonly #out = {
 		catalog: new Signal<Catalog.Audio | undefined>(undefined),
 		available: new Signal<Record<string, Catalog.AudioConfig>>({}),
+		error: this.#probe.error,
 		track: new Signal<string | undefined>(undefined),
 		config: new Signal<Catalog.AudioConfig | undefined>(undefined),
-		jitter: new Signal<Moq.Time.Milli | undefined>(undefined),
+		jitter: new Signal<Duration | undefined>(undefined),
 	};
-	readonly out = readonlys(this.#out);
+	/** The derived outputs, read-only. */
+	readonly out: Readonlys<SourceOutput> = this.#out;
+	/** Whether rendition support is still being resolved. @internal */
+	readonly pending: Getter<boolean> = this.#probe.pending;
 
 	#signals = new Effect();
 
-	constructor(props?: Inputs<SourceInput>) {
+	constructor(props?: SourceProps) {
 		this.in = {
 			broadcast: getter(props?.broadcast),
 			target: getter(props?.target),
-			supported: getter(props?.supported),
 		};
 
 		this.#signals.run(this.#runCatalog.bind(this));
@@ -78,85 +91,43 @@ export class Source {
 	}
 
 	#runSupported(effect: Effect): void {
-		const renditions = effect.get(this.#out.catalog)?.renditions ?? {};
-		const supported = effect.get(this.in.supported);
-		if (!supported) return;
-
-		effect.spawn(async () => {
-			const available: Record<string, Catalog.AudioConfig> = {};
-
-			for (const [name, config] of Object.entries(renditions)) {
-				// `supported` comes from the consumer, so we cannot assume it ever settles. A rerun
-				// waits for the tasks it spawned, so an unraced probe would hold the next run shut.
-				const isSupported = await effect.race(supported(config));
-
-				// Torn down: stop probing and publish nothing, since the rerun redoes this.
-				if (effect.abort.aborted) return;
-
-				if (isSupported) available[name] = config;
-			}
-
-			if (Object.keys(available).length === 0 && Object.keys(renditions).length > 0) {
-				console.warn("no supported audio renditions found:", renditions);
-			}
-
-			this.#out.available.set(available);
-		});
+		// Read the catalog from the broadcast itself, so the probe result is tagged with the right one.
+		const broadcast = effect.get(this.in.broadcast);
+		const renditions = (broadcast && effect.get(broadcast.out.catalog)?.audio?.renditions) ?? {};
+		this.#probe.run(effect, renditions, (available) => this.#out.available.set(available));
 	}
 
 	#runSelected(effect: Effect): void {
-		const available = effect.get(this.#out.available);
-		if (Object.keys(available).length === 0) return;
-
 		const target = effect.get(this.in.target);
 
-		let selected: { track: string; config: Catalog.AudioConfig } | undefined;
+		// A disabled rendition has no frames coming, so it is never selected, even by name.
+		const available = Object.fromEntries(
+			Object.entries(effect.get(this.#out.available)).filter(([, config]) => config.enabled !== false),
+		);
 
-		// Manual selection by name
-		if (target?.name && target.name in available) {
-			selected = { track: target.name, config: available[target.name] };
-		} else {
-			// Automatic selection
-			selected = this.#select(available);
-			if (!selected) return;
-		}
+		const track = target?.name && target.name in available ? target.name : this.#select(available);
+		if (!track) return;
 
-		effect.set(this.#out.track, selected.track);
-		effect.set(this.#out.config, selected.config);
-
-		effect.set(this.#out.jitter, playbackJitter(selected.config));
+		const config = available[track];
+		effect.set(this.#out.track, track);
+		effect.set(this.#out.config, config);
+		effect.set(this.#out.jitter, config.jitter !== undefined ? Duration.millis(config.jitter) : undefined);
 	}
 
 	/**
 	 * Select rendition based on the configured strategy.
 	 */
-	#select(
-		renditions: Record<string, Catalog.AudioConfig>,
-	): { track: string; config: Catalog.AudioConfig } | undefined {
+	#select(renditions: Record<string, Catalog.AudioConfig>): string | undefined {
 		const entries = Object.entries(renditions);
-		if (entries.length === 0) return undefined;
-
-		for (const [track, config] of entries) {
-			if (config.container.kind === "legacy") {
-				return { track, config };
-			}
+		// Raw and CTS time frames by the transport alone, so they are picked only when nothing else fits.
+		for (const kind of ["legacy", "loc", "cmaf", "raw", "cts"]) {
+			const found = entries.find(([, config]) => config.container.kind === kind);
+			if (found) return found[0];
 		}
-
-		for (const [track, config] of entries) {
-			if (config.container.kind === "loc") {
-				return { track, config };
-			}
-		}
-
-		for (const [track, config] of entries) {
-			if (config.container.kind === "cmaf") {
-				return { track, config };
-			}
-		}
-
 		return undefined;
 	}
 
+	/** Stop and release everything this holds. */
 	close(): void {
 		this.#signals.close();
 	}

@@ -2,200 +2,279 @@ package moq
 
 import (
 	"context"
-	"fmt"
+	"runtime/debug"
+	"strings"
 	"sync"
 	"time"
 
 	ffi "moq.dev/moq-ffi/moq"
+	"moq.dev/moq/internal/bridge"
 )
 
-// ClientOption configures a client created with Dial.
-type ClientOption func(*clientConfig)
+// implementation is this module's product token, which its sessions advertise
+// ahead of moq-ffi's. The module version comes from the build info Go embeds in
+// every binary; a source-tree build, which has none, reports dev.
+var implementation = func() string {
+	version := "dev"
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, module := range append([]*debug.Module{&info.Main}, info.Deps...) {
+			if module.Path == "moq.dev/moq" && module.Replace == nil && strings.HasPrefix(module.Version, "v") {
+				version = strings.TrimPrefix(module.Version, "v")
+			}
+		}
+	}
+	return "moq-go/" + version
+}()
 
-type clientConfig struct {
-	tlsVerify          bool
-	tlsRoots           []string
-	tlsRootsSet        bool
-	tlsSystemRoots     bool
-	tlsSystemRootsSet  bool
-	tlsFingerprints    []string
-	tlsFingerprintsSet bool
-	tlsCert            *string
-	tlsKey             *string
-	bind               *string
-	quicMaxStreams     *uint64
-	websocketEnabled   *bool
-	websocketDelay     *time.Duration
-	reconnect          *bool
-	backoff            *Backoff
-	publish            *OriginProducer
-	subscribe          *OriginProducer
+// productTokens is the caller's product tokens, if any, then this module's.
+func productTokens(prefix string) *string {
+	tokens := implementation
+	if prefix != "" {
+		tokens = prefix + " " + implementation
+	}
+	return &tokens
+}
+
+// ClientConfig configures a client created with Dial, mirroring moq-ffi's
+// MoqClientConfig. The zero value dials with the native defaults: an empty
+// string, a zero MaxStreams, or a nil pointer keeps each one.
+type ClientConfig struct {
+	// Bind is the local UDP address to bind, e.g. "0.0.0.0:0". Empty binds an
+	// ephemeral dual-stack port.
+	Bind string
+	// Versions restricts the protocol versions offered, most preferred first,
+	// spelled like "moq-lite-03". Empty offers every supported version, which
+	// the Versions function lists.
+	Versions []string
+	// Tokens are the credentials every dial presents. The first is the
+	// connection credential, unless the URL carries its own ?jwt=; each other
+	// one widens the session's grant. Replace them with Session.Tokens.
+	Tokens []string
+	// Timeout bounds one connect, dial and handshake together. Nil uses 30s, and
+	// zero is refused.
+	Timeout *time.Duration
+	// TimeoutUnlimited waits forever for a connect instead. Refused with Timeout set.
+	TimeoutUnlimited bool
+	// Race is the Happy Eyeballs stagger: how long before the next resolved
+	// address is also dialed. Zero dials every address at once.
+	Race *time.Duration
+	// ResolutionDelay is how long IPv4 waits for the full DNS answer before
+	// dialing alone (Happy Eyeballs).
+	ResolutionDelay *time.Duration
+	// TLS sets certificate trust and the mTLS identity.
+	TLS ClientTLS
+	// QUIC tunes the QUIC transport; the WebSocket fallback takes only its
+	// MaxStreams, IdleTimeout, IdleTimeoutUnlimited, and PingInterval.
+	QUIC QUICConfig
+	// WebSocket configures the fallback raced against QUIC for http(s) URLs.
+	WebSocket WebSocketConfig
+	// Once dials a single time instead of redialing with Backoff whenever the
+	// transport drops, so the transport's close ends the session.
+	Once bool
+	// Backoff paces the automatic reconnect.
+	Backoff Backoff
+	// Publish is the origin whose broadcasts are published to the remote.
+	// With neither Publish nor Consume set, both sides share one fresh origin,
+	// so a broadcast announced here is also discoverable here.
+	Publish *OriginProducer
+	// Consume is the origin that receives broadcasts consumed from the remote.
+	Consume *OriginProducer
+	// Implementation is your own space-separated "name/version" product tokens,
+	// advertised in SETUP ahead of this module's, like "myapp/1.2".
+	Implementation string
+}
+
+// ClientTLS is the certificate trust and mTLS identity for a ClientConfig.
+type ClientTLS struct {
+	// Insecure skips certificate verification. Local development only.
+	Insecure bool
+	// Roots are PEM root certificate files to trust instead of the platform roots.
+	Roots []string
+	// SystemRoots is whether to also trust the platform roots. Nil trusts them
+	// only when Roots is empty.
+	SystemRoots *bool
+	// Fingerprints pins the peer to one of these hex SHA-256 certificate
+	// fingerprints, such as Server.CertFingerprints reports.
+	Fingerprints []string
+	// Cert is the path to a PEM certificate chain to present for mTLS. Pair with Key.
+	Cert string
+	// Key is the path to a PEM private key to present for mTLS. Pair with Cert.
+	Key string
+	// HostName is the server name to verify the certificate against (SNI)
+	// instead of the URL's host, so a relay can be dialed by IP.
+	HostName string
+}
+
+// QUICConfig tunes the QUIC transport of a client (ClientConfig.QUIC) or server
+// (ServerConfig.QUIC). Zero and nil fields leave the choice to the library or backend.
+type QUICConfig struct {
+	// MaxStreams caps the concurrent QUIC streams the peer may open toward this
+	// connection; zero keeps the default. MoQ opens a stream per group, and for
+	// a subscriber those arrive from the peer, so an endpoint subscribing to
+	// many tracks wants this raised.
+	MaxStreams uint64
+	// IdleTimeout is how long an idle connection survives before it is dropped.
+	// Nil keeps each transport's own default, which IdleTimeoutDefaults reports; set,
+	// it governs the WebSocket fallback too. Zero is refused.
+	IdleTimeout *time.Duration
+	// IdleTimeoutUnlimited never drops an idle connection locally; the peer's idle
+	// timeout still applies. Refused with IdleTimeout set.
+	IdleTimeoutUnlimited bool
+	// PingInterval is how long the peer may go unheard before a PING probes it.
+	// Nil derives it from the effective idle timeout, and zero is refused.
+	PingInterval *time.Duration
+	// GSO toggles UDP generic segmentation offload, which batches sends into one syscall.
+	GSO *bool
+	// MTUDiscovery toggles path MTU discovery.
+	MTUDiscovery *bool
+	// CongestionControl picks the congestion control algorithm; nil runs BBR v3.
+	CongestionControl *CongestionControl
+	// Qlog is a directory, which must exist, to write qlog traces into.
+	Qlog string
+	// Keylog writes TLS session secrets to the file SSLKEYLOGFILE names, for
+	// decrypting a capture. Without SSLKEYLOGFILE, Dial or Listen fails.
+	Keylog bool
+}
+
+func (q QUICConfig) ffi() (ffi.MoqQuicConfig, error) {
+	// The generated converter panics on a negative duration.
+	if err := bridge.NonNegative(q.IdleTimeout, "QUIC idle timeout"); err != nil {
+		return ffi.MoqQuicConfig{}, err
+	}
+	if err := bridge.NonNegative(q.PingInterval, "QUIC ping interval"); err != nil {
+		return ffi.MoqQuicConfig{}, err
+	}
+	// The native side refuses zero streams and an empty qlog directory, and reads a null
+	// keylog as off, so Go's zero values map to null.
+	cfg := ffi.MoqQuicConfig{
+		IdleTimeout:          q.IdleTimeout,
+		IdleTimeoutUnlimited: q.IdleTimeoutUnlimited,
+		PingInterval:         q.PingInterval,
+		Gso:                  q.GSO,
+		MtuDiscovery:         q.MTUDiscovery,
+		CongestionControl:    optional(q.CongestionControl),
+	}
+	if q.MaxStreams != 0 {
+		cfg.MaxStreams = &q.MaxStreams
+	}
+	if q.Qlog != "" {
+		cfg.Qlog = &q.Qlog
+	}
+	if q.Keylog {
+		cfg.Keylog = &q.Keylog
+	}
+	return cfg, nil
+}
+
+// WebSocketConfig is the WebSocket fallback, raced against QUIC for http(s) URLs.
+type WebSocketConfig struct {
+	// Enabled toggles the fallback; nil enables it. Disable it against a relay
+	// that only serves QUIC, so a failed QUIC dial reports its own error.
+	Enabled *bool
+	// Delay is the head start QUIC gets before the fallback joins the race.
+	// Nil uses 200ms, and zero races both at once.
+	Delay *time.Duration
+}
+
+func (c ClientConfig) ffi() (ffi.MoqClientConfig, error) {
+	backoff, err := c.Backoff.ffi()
+	if err != nil {
+		return ffi.MoqClientConfig{}, err
+	}
+	// The generated converter panics on a negative duration, so the first one fails the whole config.
+	for _, d := range []struct {
+		name  string
+		value *time.Duration
+	}{
+		{"connect timeout", c.Timeout},
+		{"race", c.Race},
+		{"resolution delay", c.ResolutionDelay},
+		{"websocket delay", c.WebSocket.Delay},
+	} {
+		if err := bridge.NonNegative(d.value, d.name); err != nil {
+			return ffi.MoqClientConfig{}, err
+		}
+	}
+	// Go's empty string is the native null: none of these fields accepts "".
+	str := func(s string) *string {
+		if s == "" {
+			return nil
+		}
+		return &s
+	}
+	quic, err := c.QUIC.ffi()
+	if err != nil {
+		return ffi.MoqClientConfig{}, err
+	}
+	cfg := ffi.MoqClientConfig{
+		Bind:             str(c.Bind),
+		Versions:         c.Versions,
+		Tokens:           c.Tokens,
+		Timeout:          c.Timeout,
+		TimeoutUnlimited: c.TimeoutUnlimited,
+		Race:             c.Race,
+		ResolutionDelay:  c.ResolutionDelay,
+		Tls: ffi.MoqClientTls{
+			Insecure:     c.TLS.Insecure,
+			Roots:        c.TLS.Roots,
+			SystemRoots:  c.TLS.SystemRoots,
+			Fingerprints: c.TLS.Fingerprints,
+			Cert:         str(c.TLS.Cert),
+			Key:          str(c.TLS.Key),
+			HostName:     str(c.TLS.HostName),
+		},
+		Quic:           quic,
+		Websocket:      ffi.MoqWebSocketConfig{Enabled: c.WebSocket.Enabled, Delay: c.WebSocket.Delay},
+		Once:           c.Once,
+		Backoff:        backoff,
+		Implementation: productTokens(c.Implementation),
+	}
+	if c.Publish != nil {
+		cfg.Publish = &c.Publish.inner
+	}
+	if c.Consume != nil {
+		cfg.Consume = &c.Consume.inner
+	}
+	return cfg, nil
 }
 
 // Backoff is the retry pacing for automatic reconnects: the delay starts at
 // Initial, multiplies by Multiplier after each failed attempt, and caps at Max.
-// After Timeout of consecutive failures the connection gives up for good.
+// After Timeout of consecutive failures the connection gives up for good. It
+// paces only redials of an established session: Dial returns the first dial's
+// error rather than retrying.
 //
-// Every field is optional: the zero value means the default beside it, so a
-// partial Backoff overrides only what it sets. Pass RetryForever as Timeout to
-// keep retrying indefinitely.
+// A nil duration means the native default (1s, 5s, and no give-up), so a partial
+// Backoff overrides only what it sets, and zero means zero: Initial or Max of 0
+// retries at once, and a Timeout of 0 gives up at the first failure. A zero
+// Multiplier keeps the default of x2. MaxUnlimited lifts the cap instead of Max.
 type Backoff struct {
-	Initial    time.Duration // delay before the first retry (default 1s)
-	Multiplier uint32        // applied to the delay after each failure (default 2)
-	Max        time.Duration // ceiling on the delay (default 5s)
-	Timeout    time.Duration // give up after this long (default 10s)
+	Initial      *time.Duration // delay before the first retry
+	Multiplier   uint32         // applied to the delay after each failure
+	Max          *time.Duration // ceiling on the delay
+	MaxUnlimited bool           // no ceiling on the delay; exclusive with Max
+	Timeout      *time.Duration // give up after this long
 }
 
-// RetryForever, passed as Backoff.Timeout, keeps a reconnecting session retrying
-// indefinitely instead of giving up.
-const RetryForever time.Duration = -1
-
-const (
-	defaultBackoffInitial    = time.Second
-	defaultBackoffMultiplier = 2
-	defaultBackoffMax        = 5 * time.Second
-	defaultBackoffTimeout    = 10 * time.Second
-)
-
-// ffi resolves the unset fields, which is load-bearing rather than cosmetic:
-// the native side reads a zero timeout as "retry forever" and a zero delay as
-// no pacing at all, so passing Go's zero value straight through would turn
-// Backoff{} into an unthrottled dial loop.
-func (b Backoff) ffi() ffi.MoqBackoff {
-	multiplier := b.Multiplier
-	if multiplier == 0 {
-		multiplier = defaultBackoffMultiplier
+// ffi refuses a negative duration, which the generated converter would panic on.
+func (b Backoff) ffi() (ffi.MoqBackoff, error) {
+	out := ffi.MoqBackoff{Initial: b.Initial, Max: b.Max, MaxUnlimited: b.MaxUnlimited, Timeout: b.Timeout}
+	if b.Multiplier != 0 {
+		out.Multiplier = &b.Multiplier
 	}
-
-	// Zero is the native encoding of "forever" and also Go's zero value, so the
-	// two are spelled apart here: Backoff{} keeps the documented default and
-	// forever is explicit at the call site.
-	timeoutUs := backoffUs(b.Timeout, defaultBackoffTimeout)
-	if b.Timeout == RetryForever {
-		timeoutUs = 0
+	for _, d := range []struct {
+		name  string
+		value *time.Duration
+	}{{"backoff initial", b.Initial}, {"backoff max", b.Max}, {"backoff timeout", b.Timeout}} {
+		if err := bridge.NonNegative(d.value, d.name); err != nil {
+			return out, err
+		}
 	}
-
-	return ffi.MoqBackoff{
-		InitialUs:  backoffUs(b.Initial, defaultBackoffInitial),
-		Multiplier: multiplier,
-		MaxUs:      backoffUs(b.Max, defaultBackoffMax),
-		TimeoutUs:  timeoutUs,
-	}
-}
-
-// backoffUs converts d to microseconds, substituting def when it is unset or
-// negative (a negative would wrap when cast to uint64) and flooring at 1us so a
-// sub-microsecond duration doesn't truncate to an unpaced zero.
-func backoffUs(d, def time.Duration) uint64 {
-	if d <= 0 {
-		d = def
-	}
-	us := d.Microseconds()
-	if us < 1 {
-		us = 1
-	}
-	return uint64(us)
-}
-
-// WithTLSVerify toggles TLS certificate verification. Verification is on by
-// default; pass false only against a relay with a self-signed certificate
-// during development.
-func WithTLSVerify(verify bool) ClientOption {
-	return func(c *clientConfig) { c.tlsVerify = verify }
-}
-
-// WithTLSRoots trusts PEM root certificate files instead of the system roots.
-func WithTLSRoots(paths ...string) ClientOption {
-	roots := append([]string(nil), paths...)
-	return func(c *clientConfig) {
-		c.tlsRoots = roots
-		c.tlsRootsSet = true
-	}
-}
-
-// WithTLSSystemRoots controls whether platform roots are trusted with custom roots.
-func WithTLSSystemRoots(systemRoots bool) ClientOption {
-	return func(c *clientConfig) {
-		c.tlsSystemRoots = systemRoots
-		c.tlsSystemRootsSet = true
-	}
-}
-
-// WithTLSFingerprints pins the peer to one of these SHA-256 certificate fingerprints.
-func WithTLSFingerprints(fingerprints ...string) ClientOption {
-	pins := append([]string(nil), fingerprints...)
-	return func(c *clientConfig) {
-		c.tlsFingerprints = pins
-		c.tlsFingerprintsSet = true
-	}
-}
-
-// WithClientTLSCert sets the path to a PEM certificate chain for mTLS.
-func WithClientTLSCert(path string) ClientOption {
-	return func(c *clientConfig) { c.tlsCert = &path }
-}
-
-// WithClientTLSKey sets the path to a PEM private key for mTLS.
-func WithClientTLSKey(path string) ClientOption {
-	return func(c *clientConfig) { c.tlsKey = &path }
-}
-
-// WithBind sets the local UDP socket bind address (default "[::]:0").
-func WithBind(addr string) ClientOption {
-	return func(c *clientConfig) { c.bind = &addr }
-}
-
-// WithQUICMaxStreams caps the concurrent QUIC streams the peer may open toward
-// this connection (default 1024). MoQ opens a stream per group, and for a
-// subscriber those arrive from the relay, so a client subscribing to many tracks
-// wants this raised. A publisher's own streams are bounded by the relay's
-// advertised limit, not this one. Ignored by the WebSocket fallback.
-func WithQUICMaxStreams(maxStreams uint64) ClientOption {
-	return func(c *clientConfig) { c.quicMaxStreams = &maxStreams }
-}
-
-// WithWebSocketEnabled toggles the WebSocket fallback, which races QUIC for
-// http(s) URLs. It is on by default; pass false against a relay that only
-// serves QUIC.
-func WithWebSocketEnabled(enabled bool) ClientOption {
-	return func(c *clientConfig) { c.websocketEnabled = &enabled }
-}
-
-// WithWebSocketDelay sets the head start QUIC gets before the WebSocket
-// fallback joins the race (default 200ms). Zero races both at once, and a
-// negative delay fails Dial.
-func WithWebSocketDelay(delay time.Duration) ClientOption {
-	return func(c *clientConfig) { c.websocketDelay = &delay }
-}
-
-// WithReconnect toggles automatic reconnecting. It is on by default: the
-// session redials with backoff whenever the transport drops, and broadcasts
-// consumed through it ride out the gap. Pass false for a one-shot dial whose
-// transport close ends the session.
-func WithReconnect(enabled bool) ClientOption {
-	return func(c *clientConfig) { c.reconnect = &enabled }
-}
-
-// WithBackoff sets retry pacing for the automatic reconnect.
-func WithBackoff(backoff Backoff) ClientOption {
-	return func(c *clientConfig) { c.backoff = &backoff }
-}
-
-// WithPublishOrigin sets the origin whose broadcasts are published to the
-// remote. Pair with WithSubscribeOrigin for full control; omit both to get a
-// shared internal origin.
-func WithPublishOrigin(o *OriginProducer) ClientOption {
-	return func(c *clientConfig) { c.publish = o }
-}
-
-// WithSubscribeOrigin sets the origin that receives broadcasts consumed from
-// the remote.
-func WithSubscribeOrigin(o *OriginProducer) ClientOption {
-	return func(c *clientConfig) { c.subscribe = o }
+	return out, nil
 }
 
 // Client is a connected MoQ client with automatic origin wiring. When no origin
-// option is given, both sides share one origin, so a broadcast announced here is
+// is configured, both sides share one origin, so a broadcast announced here is
 // also discoverable here.
 type Client struct {
 	inner     *ffi.MoqClient
@@ -203,74 +282,28 @@ type Client struct {
 	consumer  *OriginConsumer
 	session   *Session
 	closeOnce sync.Once
+	closeErr  error
 }
 
-// Dial connects to a MoQ server and returns the established client. Cancel ctx
-// to abort an in-flight connect.
-func Dial(ctx context.Context, url string, opts ...ClientOption) (*Client, error) {
-	// Verification is on unless WithTLSVerify(false) says otherwise; the zero
-	// value would mean the opposite.
-	cfg := clientConfig{tlsVerify: true}
-	for _, opt := range opts {
-		opt(&cfg)
-	}
-
-	c := &Client{}
-	inner := ffi.NewMoqClient()
-	var err error
-	if !cfg.tlsVerify {
-		err = inner.SetTlsVerify(false)
-	}
-	if err == nil && cfg.tlsRootsSet {
-		err = inner.SetTlsRoots(cfg.tlsRoots)
-	}
-	if err == nil && cfg.tlsSystemRootsSet {
-		err = inner.SetTlsSystemRoots(cfg.tlsSystemRoots)
-	}
-	if err == nil && cfg.tlsFingerprintsSet {
-		err = inner.SetTlsFingerprints(cfg.tlsFingerprints)
-	}
-	if err == nil && cfg.tlsCert != nil {
-		err = inner.SetTlsCert(cfg.tlsCert)
-	}
-	if err == nil && cfg.tlsKey != nil {
-		err = inner.SetTlsKey(cfg.tlsKey)
-	}
-	if err == nil && cfg.bind != nil {
-		err = inner.SetBind(*cfg.bind)
-	}
-	if err == nil && cfg.quicMaxStreams != nil {
-		err = inner.SetQuicMaxStreams(*cfg.quicMaxStreams)
-	}
-	if err == nil && cfg.websocketEnabled != nil {
-		err = inner.SetWebsocketEnabled(*cfg.websocketEnabled)
-	}
-	if err == nil && cfg.websocketDelay != nil {
-		if *cfg.websocketDelay < 0 {
-			err = fmt.Errorf("negative websocket delay: %v", *cfg.websocketDelay)
-		} else {
-			err = inner.SetWebsocketDelay(uint64(cfg.websocketDelay.Microseconds()))
-		}
-	}
-	if err == nil && cfg.reconnect != nil {
-		err = inner.SetReconnect(*cfg.reconnect)
-	}
-	if err == nil && cfg.backoff != nil {
-		err = inner.SetBackoff(cfg.backoff.ffi())
-	}
-	if err == nil && cfg.publish != nil {
-		err = inner.SetPublish(&cfg.publish.inner)
-	}
-	if err == nil && cfg.subscribe != nil {
-		err = inner.SetConsume(&cfg.subscribe.inner)
-	}
+// Dial connects to url and returns once the first session is established: the peer
+// accepted its credential or drained it with a GOAWAY, or, on moq-lite 03/04, which
+// never answer it, it stayed up 1s. It returns the error instead if the first dial
+// fails or the peer closes the session before then, such as ErrConnect or a refused
+// credential (see IsAuth), and never retries it: call Dial again. Once established,
+// the session reconnects with Backoff unless Once is set. Cancel ctx to abort the dial.
+func Dial(ctx context.Context, url string, config ClientConfig) (*Client, error) {
+	native, err := config.ffi()
 	if err != nil {
-		inner.Cancel()
 		return nil, err
 	}
-	c.inner = inner
 
-	session, err := runHandle(ctx, inner.Cancel, func(ctx context.Context) (*ffi.MoqSession, error) {
+	inner, err := ffi.NewMoqClient(native)
+	if err != nil {
+		return nil, err
+	}
+	c := &Client{inner: inner}
+
+	session, err := bridge.CallHandle(ctx, inner.Cancel, func(ctx context.Context) (*ffi.MoqSession, error) {
 		return inner.Connect(ctx, url)
 	})
 	if err != nil {
@@ -279,7 +312,7 @@ func Dial(ctx context.Context, url string, opts ...ClientOption) (*Client, error
 	}
 	c.session = &Session{inner: session}
 
-	// The session always exposes both sides, wired from the options above or auto-created,
+	// The session always exposes both sides, wired from the config above or auto-created,
 	// so publishing and discovery always have somewhere to go.
 	c.publisher = c.session.Publish()
 	c.consumer = c.session.Consume()
@@ -287,30 +320,31 @@ func Dial(ctx context.Context, url string, opts ...ClientOption) (*Client, error
 	return c, nil
 }
 
-// CreateBroadcast creates an unannounced broadcast at path, invisible to everyone until announced. Announce it after populating tracks.
+// Route creates a route at exactly path on the publish origin, owning a new broadcast to fill.
 //
-// See [OriginProducer.CreateBroadcast].
-func (c *Client) CreateBroadcast(path string) (*BroadcastProducer, error) {
-	return c.publisher.CreateBroadcast(path)
+// See [OriginProducer.Route].
+func (c *Client) Route(path string, options RouteOptions) (*Route, error) {
+	return c.publisher.Route(path, options)
 }
 
-// Announced streams routes announced by the remote under a pattern scope.
+// Announced lists the paths the remote announces at or beneath a prefix, as each becomes present or absent.
 func (c *Client) Announced(options AnnounceOptions) (*AnnounceConsumer, error) {
 	return c.consumer.Announced(options)
 }
 
-// AnnouncedBroadcast waits for a route covering path, then resolves the
-// broadcast there.
-func (c *Client) AnnouncedBroadcast(path string) (*AnnouncedBroadcast, error) {
-	return c.consumer.AnnouncedBroadcast(path)
+// Follow follows path, resolving each stream that serves it. A non-nil
+// identity follows only that stream.
+func (c *Client) Follow(path string, identity *Identity) (*Following, error) {
+	return c.consumer.Follow(path, identity)
 }
 
-// RequestBroadcast resolves a broadcast at path as soon as it can be served: an
-// existing exact-path broadcast, a covering announced route, or a dynamic
-// fallback on the origin, or an error. Unlike AnnouncedBroadcast, it does not wait
-// for a future announcement.
-func (c *Client) RequestBroadcast(ctx context.Context, path string) (*BroadcastConsumer, error) {
-	return c.consumer.RequestBroadcast(ctx, path)
+// Request resolves one publisher identity of the broadcast at path as soon as
+// it can be served: an existing exact-path broadcast, a covering announced
+// route, or a dynamic fallback on the origin, or an error. Unlike Follow, it
+// does not wait for a future announcement. A non-nil identity refuses any other
+// stream.
+func (c *Client) Request(ctx context.Context, path string, identity *Identity) (*BroadcastConsumer, error) {
+	return c.consumer.Request(ctx, path, identity)
 }
 
 // Session returns the underlying session. Hold the client (or session) to keep
@@ -320,15 +354,16 @@ func (c *Client) Session() *Session {
 }
 
 // Close gracefully shuts down the session and stops the client. Safe to call
-// more than once.
+// more than once. After Session().Cancel it returns the cancel's error.
 func (c *Client) Close() error {
 	c.closeOnce.Do(func() {
 		if c.session != nil {
 			c.session.Shutdown()
+			c.closeErr = c.session.Closed(context.Background())
 		}
 		if c.inner != nil {
 			c.inner.Cancel()
 		}
 	})
-	return nil
+	return c.closeErr
 }

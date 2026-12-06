@@ -15,10 +15,10 @@ pub struct AV1 {
 	pub profile: u8,
 	/// AV1 level (determines resolution and bitrate constraints)
 	pub level: u8,
-	/// Tier ('M' for Main, 'H' for High)
-	pub tier: char,
+	/// Tier (`M` or `H` in the codec string).
+	pub tier: crate::catalog::Tier,
 	/// Bit depth (8, 10, or 12 bits per sample)
-	pub bitdepth: u8,
+	pub bit_depth: u8,
 	/// Whether the stream is monochrome (grayscale)
 	pub mono_chrome: bool,
 	/// Horizontal chroma subsampling
@@ -38,6 +38,7 @@ pub struct AV1 {
 }
 
 impl AV1 {
+	/// The codec string prefix that identifies AV1.
 	pub const PREFIX: &'static str = "av01";
 }
 
@@ -48,14 +49,20 @@ impl std::fmt::Display for AV1 {
 		write!(
 			f,
 			"av01.{:01}.{:02}{}.{:02}",
-			self.profile, self.level, self.tier, self.bitdepth
+			self.profile,
+			self.level,
+			match self.tier {
+				crate::catalog::Tier::Main => 'M',
+				crate::catalog::Tier::High => 'H',
+			},
+			self.bit_depth
 		)?;
 
 		let short = AV1 {
 			profile: self.profile,
 			level: self.level,
 			tier: self.tier,
-			bitdepth: self.bitdepth,
+			bit_depth: self.bit_depth,
 			..Default::default()
 		};
 
@@ -78,50 +85,56 @@ impl std::fmt::Display for AV1 {
 	}
 }
 
-lazy_static::lazy_static! {
-	static ref AV1_REGEX: regex::Regex = regex::Regex::new(&r"
-		^av01
-		\.(?<profile>[0-2])
-		\.(?<level>\d{2})(?<tier>\w)
-		\.(?<bitdepth>\d{2})
-		(?<extra>
-			\.(?<mono>\d)
-			\.(?<chroma_subsampling_x>[01])(?<chroma_subsampling_y>[01])(?<chroma_sample_position>[0-3])
-			\.(?<color>\d{2})
-			\.(?<transfer>\d{2})
-			\.(?<matrix>\d{2})
-			\.(?<full>[01])
-		)?
-		$".replace(['\n', ' ', '\t'], "")
-	).unwrap();
-}
-
 impl std::str::FromStr for AV1 {
 	type Err = Error;
 
 	fn from_str(s: &str) -> Result<Self, Self::Err> {
-		let captures = AV1_REGEX.captures(s).ok_or(Error::InvalidCodec)?;
+		fn number(field: Option<&str>, width: usize, max: u8) -> Result<u8, Error> {
+			let field = field.filter(|field| field.len() == width).ok_or(Error::InvalidCodec)?;
+			let value = crate::catalog::codec_number(field, 10)?;
+			if value > max {
+				return Err(Error::InvalidCodec);
+			}
+			Ok(value)
+		}
 
+		let mut fields = s.strip_prefix("av01.").ok_or(Error::InvalidCodec)?.split('.');
+		let profile = number(fields.next(), 1, 2)?;
+		let [tens @ b'0'..=b'9', ones @ b'0'..=b'9', tier @ (b'M' | b'H')] =
+			fields.next().ok_or(Error::InvalidCodec)?.as_bytes()
+		else {
+			return Err(Error::InvalidCodec);
+		};
 		let mut av1 = AV1 {
-			profile: u8::from_str(&captures["profile"])?,
-			level: u8::from_str(&captures["level"])?,
-			tier: captures["tier"].chars().next().unwrap(),
-			bitdepth: u8::from_str(&captures["bitdepth"])?,
+			profile,
+			level: (tens - b'0') * 10 + (ones - b'0'),
+			tier: match tier {
+				b'H' => crate::catalog::Tier::High,
+				_ => crate::catalog::Tier::Main,
+			},
+			bit_depth: number(fields.next(), 2, 99)?,
 			..Default::default()
 		};
 
-		if captures.name("extra").is_none() {
+		let Some(mono) = fields.next() else {
 			return Ok(av1);
+		};
+		av1.mono_chrome = number(Some(mono), 1, 1)? == 1;
+		let [x @ b'0'..=b'1', y @ b'0'..=b'1', position @ b'0'..=b'3'] =
+			fields.next().ok_or(Error::InvalidCodec)?.as_bytes()
+		else {
+			return Err(Error::InvalidCodec);
+		};
+		av1.chroma_subsampling_x = *x == b'1';
+		av1.chroma_subsampling_y = *y == b'1';
+		av1.chroma_sample_position = position - b'0';
+		av1.color_primaries = number(fields.next(), 2, 99)?;
+		av1.transfer_characteristics = number(fields.next(), 2, 99)?;
+		av1.matrix_coefficients = number(fields.next(), 2, 99)?;
+		av1.full_range = number(fields.next(), 1, 1)? == 1;
+		if fields.next().is_some() {
+			return Err(Error::InvalidCodec);
 		}
-
-		av1.mono_chrome = &captures["mono"] == "1";
-		av1.chroma_subsampling_x = &captures["chroma_subsampling_x"] == "1";
-		av1.chroma_subsampling_y = &captures["chroma_subsampling_y"] == "1";
-		av1.chroma_sample_position = u8::from_str(&captures["chroma_sample_position"])?;
-		av1.color_primaries = u8::from_str(&captures["color"])?;
-		av1.transfer_characteristics = u8::from_str(&captures["transfer"])?;
-		av1.matrix_coefficients = u8::from_str(&captures["matrix"])?;
-		av1.full_range = &captures["full"] == "1";
 
 		Ok(av1)
 	}
@@ -133,8 +146,8 @@ impl Default for AV1 {
 		Self {
 			profile: 0,
 			level: 0,
-			tier: 'M',
-			bitdepth: 8,
+			tier: crate::catalog::Tier::Main,
+			bit_depth: 8,
 			mono_chrome: false,
 			chroma_subsampling_x: true,
 			chroma_subsampling_y: true,
@@ -161,8 +174,8 @@ mod test {
 		let decoded = AV1 {
 			profile: 0,
 			level: 4,
-			tier: 'M',
-			bitdepth: 10,
+			tier: crate::catalog::Tier::Main,
+			bit_depth: 10,
 			mono_chrome: false,
 			chroma_subsampling_x: true,
 			chroma_subsampling_y: true,
@@ -187,8 +200,8 @@ mod test {
 		let decoded = AV1 {
 			profile: 0,
 			level: 1,
-			tier: 'M',
-			bitdepth: 8,
+			tier: crate::catalog::Tier::Main,
+			bit_depth: 8,
 			..Default::default()
 		}
 		.into();
@@ -219,6 +232,25 @@ mod test {
 			let json = serde_json::to_string(&config).unwrap();
 			let output: VideoConfig = serde_json::from_str(&json).unwrap();
 			assert_eq!(output, config);
+		}
+	}
+
+	#[test]
+	fn field_boundaries() {
+		for encoded in [
+			"av01.0.04M.08.",
+			"av01.0.04M.08.0.110",
+			"av01.0.04M.08.0.110.01.01.01.0.extra",
+			"av01.0.04M.08.2.110.01.01.01.0",
+			"av01.0.04M.08.0.210.01.01.01.0",
+			"av01.0.04M.08.0.114.01.01.01.0",
+			"av01.0.04M.08.0.110.01.01.01.2",
+			"av01.0.04M.+8",
+			"av01.0.04M.٠٨",
+			"av01.0.04M.08\n",
+			"av01.0.04M.08.0.110.1.01.01.0",
+		] {
+			assert!(AV1::from_str(encoded).is_err(), "{encoded:?}");
 		}
 	}
 

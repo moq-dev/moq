@@ -1,139 +1,93 @@
-//! Media time: the playout clock, and the audio track's own timeline.
+//! Sample accounting for the player's speaker.
 
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use hang::moq_net::Timestamp;
+use kio::clock::Instant;
 
-/// The playout clock: one anchor the window and the speaker both present
-/// against.
+/// The media time the speaker is sounding, which `--metrics` reports.
 ///
-/// Every arriving frame is folded into a single [`Pacer`](moq_mux::Pacer), which
-/// maps media time onto the wall clock and holds each result back by the
-/// configured delay. That is what pulls playback toward live: a frame arriving
-/// earlier than the anchor predicted re-pins it, and the delay is measured from
-/// the edge it just set rather than from wherever the first frame happened to
-/// land.
+/// The speaker converges on the shared clock rather than owning it, so where it
+/// actually is stays its own: it runs dry in a stall and skips ahead to catch up.
 ///
-/// While audio is playing it is the only half allowed to move the anchor. The
-/// speaker drains on its own clock and cannot skip forward with a re-anchor, so
-/// a video tune-in burst re-anchoring would leave the picture ahead of the
-/// sound. Video reads the anchor and follows it.
-pub(super) struct Presentation {
-	pacer: moq_mux::Pacer,
-	/// How far behind the live edge playback runs.
-	delay: Duration,
-	/// Whether the speaker owns the anchor.
-	speaker: bool,
-	/// Set when the speaker restarts on a new timeline mid-track, so the next
-	/// audio frame pins the anchor outright instead of pacing against media it
-	/// will never play.
+/// Clones write one broadcast's speaker; [`reset`](Self::reset) starts the next
+/// broadcast's, which readers follow while the old one's late writes go nowhere.
+#[derive(Clone)]
+pub(super) struct Playhead {
+	own: Arc<Mutex<Written>>,
+	current: Arc<Mutex<Arc<Mutex<Written>>>>,
+}
+
+impl Default for Playhead {
+	fn default() -> Self {
+		let own = Arc::new(Mutex::new(Written::default()));
+		Self {
+			current: Arc::new(Mutex::new(own.clone())),
+			own,
+		}
+	}
+}
+
+#[derive(Default)]
+struct Written {
+	/// The last write: the media time it ends at, when that sounds, and the
+	/// playhead it may not fall back behind on the same timeline.
+	last: Option<(Duration, Instant, Option<Duration>)>,
+	/// The next write starts a new timeline.
 	restart: bool,
 }
 
-impl Presentation {
-	pub(super) fn new(delay: Duration) -> Self {
+impl Playhead {
+	/// Start the next broadcast's playhead and switch readers to it.
+	#[must_use = "use the returned playhead for the replacement broadcast"]
+	pub(super) fn reset(self) -> Self {
+		let own = Arc::new(Mutex::new(Written::default()));
+		*self.current.lock().unwrap() = own.clone();
 		Self {
-			pacer: moq_mux::Pacer::default().with_delay(delay),
-			delay,
-			speaker: false,
-			restart: false,
+			own,
+			current: self.current,
 		}
 	}
 
-	/// Fold an arriving video frame into the anchor, unless the speaker owns it,
-	/// reporting whether that moved the schedule.
-	///
-	/// A move makes every queued frame due earlier, so the window has to recompute
-	/// the deadline it is already asleep on.
-	pub(super) fn video(&mut self, timestamp: Timestamp, now: Instant) -> bool {
-		if self.speaker {
-			return false;
-		}
-
-		let before = self.pacer.due(timestamp);
-		before != Some(self.pacer.pace(timestamp, now))
-	}
-
-	/// Start a new video timeline without taking ownership from a speaker.
-	pub(super) fn video_restarted(&mut self) {
-		if !self.speaker {
-			self.pacer = moq_mux::Pacer::default().with_delay(self.delay);
-		}
-	}
-
-	/// Fold the speaker's position into the anchor, reporting whether that moved
-	/// the schedule.
-	///
-	/// `end` is the media time of the last sample written and `buffered` is how
-	/// much of the write is still queued, so `end` does not sound until
-	/// `buffered` from now. The anchor is pinned at the instant that leaves
-	/// exactly the delay before it does, which is where the live edge sits on a
-	/// clock trailing by that delay. Pinning the sample sounding *now* instead
-	/// would schedule video a whole delay behind the speaker.
-	///
-	/// A move makes every queued video frame due earlier, so the window has to
-	/// recompute the deadline it is already asleep on.
-	pub(super) fn audio(&mut self, end: Duration, buffered: Duration, now: Instant) -> bool {
-		let timestamp = media(end);
-		let edge = now
-			.checked_add(buffered)
-			.and_then(|at| at.checked_sub(self.delay))
-			.unwrap_or(now);
-
-		// Taking ownership re-pins outright rather than pacing. Whatever set the
-		// anchor before is either video, which the speaker cannot follow, or a
-		// track that has since ended, and a timestamp that maps into the past under
-		// that anchor would never re-anchor on its own: the sink would play now
-		// while the picture stayed on a timeline nothing is feeding.
-		let before = self.pacer.due(timestamp);
-		let after = if !self.speaker || std::mem::take(&mut self.restart) {
-			self.pacer.hurry(timestamp, edge)
+	/// Record a write ending at media `end`, of which `buffered` is still queued at `now`.
+	pub(super) fn wrote(&self, end: Duration, buffered: Duration, now: Instant) {
+		let mut written = self.own.lock().unwrap();
+		// Silence padded ahead of the frame to refill the speaker is not media: the
+		// playhead holds where it was until the padding has played, rather than
+		// projecting back over media already heard. A new timeline starts afresh.
+		let floor = if std::mem::take(&mut written.restart) {
+			None
 		} else {
-			self.pacer.pace(timestamp, edge)
+			written.playhead(now)
 		};
-		self.speaker = true;
-
-		before != Some(after)
+		written.last = now.checked_add(buffered).map(|sounds| (end, sounds, floor));
 	}
 
-	/// The speaker restarted on a new timeline, so the media either side of the
-	/// break is unrelated: re-pin the anchor on the next audio frame rather than
-	/// pacing across a jump the speaker never plays.
-	pub(super) fn restarted(&mut self) {
-		self.restart = true;
+	/// The speaker moved onto an unrelated timeline: a fresh sink or rendition.
+	pub(super) fn restart(&self) {
+		self.own.lock().unwrap().restart = true;
 	}
 
-	/// The speaker went quiet, so nothing holds playback to its cadence any
-	/// more and video takes the anchor back.
-	///
-	/// A replacement rendition takes ownership again on its first frame, and
-	/// re-pins there: it is a track boundary, so its timestamps are not
-	/// necessarily continuous with what just ended. That covers a pending
-	/// restart, which would otherwise re-pin the frame after it too.
-	pub(super) fn stopped(&mut self) {
-		self.speaker = false;
-		self.restart = false;
+	/// The speaker went quiet.
+	pub(super) fn clear(&self) {
+		*self.own.lock().unwrap() = Written::default();
 	}
 
-	/// When `timestamp` should be presented, or `None` before any frame has
-	/// anchored the clock. `None` means as soon as possible: there is nothing
-	/// left to wait for.
-	pub(super) fn due(&self, timestamp: Timestamp) -> Option<Instant> {
-		self.pacer.due(timestamp)
+	/// The media time sounding at `now`, or `None` with no speaker.
+	pub(super) fn at(&self, now: Instant) -> Option<Duration> {
+		self.current.lock().unwrap().lock().unwrap().playhead(now)
 	}
 }
 
-/// A wire timestamp as a duration from the start of the track.
-pub(super) fn timestamp(timestamp: Timestamp) -> Duration {
-	Duration::from_micros(timestamp.as_micros().min(u64::MAX as u128) as u64)
-}
-
-/// A duration from the start of the track as a wire timestamp, the inverse of
-/// [`timestamp`].
-fn media(duration: Duration) -> Timestamp {
-	// A wire timestamp caps at 2^62 - 1, which is ~146,000 years of microseconds.
-	const MAX: u128 = (1 << 62) - 1;
-	Timestamp::from_micros(duration.as_micros().min(MAX) as u64).expect("clamped to the wire maximum")
+impl Written {
+	/// Projected from the last write at the wall rate, held at its end (a speaker
+	/// with nothing left plays nothing further), and never behind where it stood
+	/// at that write (refill padding plays no media).
+	fn playhead(&self, now: Instant) -> Option<Duration> {
+		let (end, sounds, floor) = self.last?;
+		let projected = end.saturating_sub(sounds.saturating_duration_since(now));
+		Some(floor.map_or(projected, |floor| projected.max(floor)).min(end))
+	}
 }
 
 /// Where the audio track has reached, measured from its own origin so
@@ -176,13 +130,20 @@ impl AudioTimeline {
 		// keeps the next frame contiguous with the new timeline position.
 		let origin = *self.origin.get_or_insert(start);
 		let expected = (start.saturating_sub(origin).as_secs_f64() * sample_rate as f64).round() as u64;
+		// A hole within that rounding is the same jitter, not missing audio: the frame continues
+		// the last one rather than playing a few samples of silence ahead of it.
 		let hole = expected.saturating_sub(self.written);
+		let hole = if (hole as f64) <= tolerance.as_secs_f64() * sample_rate as f64 {
+			0
+		} else {
+			hole
+		};
 		let skipped = hole > fill_max;
 		let silence = if skipped { 0 } else { hole };
 		let reset_sink = rewound || skipped;
 		self.written = self
 			.written
-			.max(expected)
+			.saturating_add(hole)
 			.saturating_add(u64::try_from(samples).unwrap_or(u64::MAX));
 		self.end = Some(end);
 
@@ -200,162 +161,60 @@ mod tests {
 
 	const DELAY: Duration = Duration::from_millis(100);
 
-	fn ms(millis: u64) -> Timestamp {
-		Timestamp::from_millis(millis).unwrap()
+	/// The playhead runs at the wall rate from the last write and stops at its
+	/// end, which is what a speaker that ran dry is still sounding.
+	#[test]
+	fn the_playhead_projects_the_last_write_and_holds_at_its_end() {
+		let now = Instant::ZERO.saturating_add(Duration::from_secs(1));
+		let playhead = Playhead::default();
+		assert_eq!(playhead.at(now), None);
+
+		playhead.wrote(Duration::from_secs(10), Duration::from_millis(200), now);
+		assert_eq!(playhead.at(now), Some(Duration::from_millis(9_800)));
+		let later = now.saturating_add(Duration::from_millis(150));
+		assert_eq!(playhead.at(later), Some(Duration::from_millis(9_950)));
+		let dry = now.saturating_add(Duration::from_secs(1));
+		assert_eq!(playhead.at(dry), Some(Duration::from_secs(10)));
+
+		playhead.clear();
+		assert_eq!(playhead.at(dry), None);
 	}
 
-	/// Earlier arrivals pull the anchor forward so playback converges on the live
-	/// edge without giving up the configured delay.
+	/// A replaced broadcast's late writes never reach the reader.
 	#[test]
-	fn a_late_first_frame_catches_up_to_live() {
-		let start = Instant::now();
-		let mut presentation = Presentation::new(DELAY);
-
-		// Produced 500ms ago, though nothing here knows that yet. The window is
-		// asleep on the deadline the anchor last gave it, so every move is reported.
-		assert!(presentation.video(ms(0), start), "the first anchor");
-		assert_eq!(presentation.due(ms(0)), Some(start + DELAY));
-
-		// 40ms of media later, but only 20ms of wall clock: the anchor was 480ms
-		// behind live, so it moves onto this frame.
-		let now = start + Duration::from_millis(20);
-		assert!(presentation.video(ms(40), now), "an early frame left the anchor alone");
-		assert_eq!(presentation.due(ms(40)), Some(now + DELAY));
-
-		// A frame that merely arrives late keeps its media instant. The delay is
-		// the room it has to be late in.
-		let late = now + Duration::from_millis(70);
-		assert!(!presentation.video(ms(80), late), "a late arrival moved the anchor");
-		assert_eq!(presentation.due(ms(80)), Some(now + Duration::from_millis(140)));
+	fn a_reset_playhead_isolates_the_old_broadcast() {
+		let now = Instant::ZERO.saturating_add(Duration::from_secs(1));
+		let reader = Playhead::default();
+		let old = reader.clone();
+		let new = reader.clone().reset();
+		old.wrote(Duration::from_secs(10), DELAY, now);
+		assert_eq!(reader.at(now), None);
+		new.wrote(Duration::from_secs(2), DELAY, now);
+		assert_eq!(reader.at(now), Some(Duration::from_millis(1_900)));
 	}
 
-	/// The speaker cannot skip forward with a re-anchor, so while it is playing a
-	/// video burst must not move the anchor out from under it.
+	/// Silence padded ahead of a frame after the speaker ran dry plays no media,
+	/// so the playhead holds instead of replaying media already heard.
 	#[test]
-	fn the_speaker_owns_the_anchor_while_it_plays() {
-		let start = Instant::now();
-		let mut presentation = Presentation::new(DELAY);
+	fn the_playhead_holds_through_refill_padding() {
+		let now = Instant::ZERO.saturating_add(Duration::from_secs(1));
+		let playhead = Playhead::default();
+		playhead.wrote(Duration::from_secs(10), Duration::from_millis(200), now);
+		let dry = now.saturating_add(Duration::from_secs(1));
+		assert_eq!(playhead.at(dry), Some(Duration::from_secs(10)));
 
-		presentation.audio(Duration::from_secs(1), DELAY, start);
-		let anchored = presentation.due(ms(1_000));
+		// 100 ms of padding, then a 20 ms frame continuing from 10 s.
+		playhead.wrote(Duration::from_millis(10_020), Duration::from_millis(120), dry);
+		assert_eq!(playhead.at(dry), Some(Duration::from_secs(10)));
+		let padded = dry.saturating_add(Duration::from_millis(100));
+		assert_eq!(playhead.at(padded), Some(Duration::from_secs(10)));
+		let played = dry.saturating_add(Duration::from_millis(110));
+		assert_eq!(playhead.at(played), Some(Duration::from_millis(10_010)));
 
-		// A tune-in burst: seconds of video arriving at once.
-		presentation.video(ms(1_040), start);
-		presentation.video(ms(4_000), start);
-		assert_eq!(
-			presentation.due(ms(1_000)),
-			anchored,
-			"video moved the speaker's anchor"
-		);
-
-		// Once audio stops, video anchors again.
-		presentation.stopped();
-		presentation.video(ms(4_040), start);
-		assert_eq!(presentation.due(ms(4_040)), Some(start + DELAY));
-	}
-
-	/// The speaker reports the sample sounding now, which is a delay behind the
-	/// edge. Pinning that instant directly would schedule video a second delay
-	/// behind the sound.
-	#[test]
-	fn the_speaker_anchors_at_the_live_edge() {
-		let start = Instant::now();
-		let mut presentation = Presentation::new(DELAY);
-
-		// The last sample written is a full delay from sounding, which is exactly
-		// where a settled sink sits: media time and the picture agree.
-		presentation.audio(Duration::from_secs(1), DELAY, start);
-		assert_eq!(presentation.due(ms(1_000)), Some(start + DELAY));
-
-		// Filling up, with only 40ms queued: that sample sounds in 40ms, so the
-		// picture that goes with it is due then too.
-		let now = start + Duration::from_millis(500);
-		presentation.audio(Duration::from_millis(1_500), Duration::from_millis(40), now);
-		assert_eq!(presentation.due(ms(1_500)), Some(now + Duration::from_millis(40)));
-	}
-
-	/// Video usually anchors first, and audio's first frame can sit behind that
-	/// anchor. Pacing it would map it into the past, which never re-anchors, so
-	/// the sink would play now while the picture stayed on video's timeline.
-	#[test]
-	fn the_speaker_re_anchors_when_it_takes_over() {
-		let start = Instant::now();
-		let mut presentation = Presentation::new(DELAY);
-		presentation.video(ms(4_000), start);
-
-		presentation.audio(Duration::from_secs(1), DELAY, start);
-		assert_eq!(presentation.due(ms(1_000)), Some(start + DELAY));
-
-		// A replacement rendition is a track boundary too: its timestamps need not
-		// continue the one that just ended.
-		presentation.stopped();
-		let now = start + Duration::from_millis(20);
-		presentation.audio(Duration::from_millis(200), DELAY, now);
-		assert_eq!(presentation.due(ms(200)), Some(now + DELAY));
-	}
-
-	/// A hole too large to play through drops the buffered audio and starts a new
-	/// sink, and a rewind restarts the timeline outright. Pacing across either
-	/// would schedule video against samples the speaker never plays.
-	#[test]
-	fn a_restarted_speaker_re_anchors() {
-		let start = Instant::now();
-		let mut presentation = Presentation::new(DELAY);
-		presentation.audio(Duration::from_secs(10), DELAY, start);
-
-		// The publisher rewound: without the restart this pins media 9 seconds
-		// behind the anchor, leaving the picture 9 seconds in the past.
-		let now = start + Duration::from_millis(20);
-		presentation.restarted();
-		presentation.audio(Duration::from_secs(1), DELAY, now);
-		assert_eq!(presentation.due(ms(1_000)), Some(now + DELAY));
-	}
-
-	/// A retired rendition marks a restart for its replacement, which may never
-	/// come. The next track re-pins on its first frame for taking ownership, so a
-	/// restart left over would re-pin the frame after it onto that frame's jitter.
-	#[test]
-	fn a_stopped_speaker_drops_a_pending_restart() {
-		let start = Instant::now();
-		let mut presentation = Presentation::new(DELAY);
-		presentation.audio(Duration::from_secs(10), DELAY, start);
-		presentation.restarted();
-		presentation.stopped();
-
-		presentation.audio(Duration::from_secs(1), DELAY, start);
-		// 20ms of media, 40ms of wall clock: a late frame paces and leaves the
-		// anchor where it was.
-		let now = start + Duration::from_millis(40);
-		presentation.audio(Duration::from_millis(1_020), DELAY, now);
-		assert_eq!(
-			presentation.due(ms(1_020)),
-			Some(start + Duration::from_millis(20) + DELAY)
-		);
-	}
-
-	/// The window sleeps on the deadline it last computed, so an anchor the
-	/// speaker moved has to say so or the queue presents late by that much.
-	#[test]
-	fn a_moved_anchor_is_reported() {
-		let start = Instant::now();
-		let mut presentation = Presentation::new(DELAY);
-		assert!(
-			presentation.audio(Duration::from_secs(1), DELAY, start),
-			"the first anchor"
-		);
-
-		// On schedule: 40ms of media, 40ms of wall clock, same sink depth.
-		let now = start + Duration::from_millis(40);
-		assert!(
-			!presentation.audio(Duration::from_millis(1_040), DELAY, now),
-			"a frame on the anchor moved it"
-		);
-
-		// Arriving early re-anchors, and the window has to hear about it.
-		assert!(
-			presentation.audio(Duration::from_millis(1_100), DELAY, now),
-			"an early frame left the anchor alone"
-		);
+		// A new timeline may start anywhere.
+		playhead.restart();
+		playhead.wrote(Duration::from_secs(2), DELAY, played);
+		assert_eq!(playhead.at(played), Some(Duration::from_millis(1_900)));
 	}
 
 	#[test]
@@ -382,6 +241,12 @@ mod tests {
 		// 1024 frames end at 23.22 ms, but an FLV timestamp carries 23 ms.
 		let rounded = timeline.push(Duration::from_millis(23), 1024, 44_100, 22_050);
 		assert!(!rounded.reset_sink);
+		assert_eq!(rounded.silence, 0);
+
+		// The third frame starts at 46.44 ms, a 47 ms stamp: no silence ahead of it either.
+		let late = timeline.push(Duration::from_millis(47), 1024, 44_100, 22_050);
+		assert!(!late.reset_sink);
+		assert_eq!(late.silence, 0);
 	}
 
 	#[test]

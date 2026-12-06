@@ -5,8 +5,6 @@ use std::sync::Arc;
 /// Dependency errors are stored as messages so their crates stay out of this crate's public
 /// API. Several of them (reqwest above all) keep the useful detail in `source()`, which a
 /// plain `to_string()` would drop.
-// A build with no transport feature compiles no backend module, so nothing calls this.
-#[allow(dead_code)]
 pub(crate) fn message(err: impl std::error::Error) -> String {
 	use std::fmt::Write;
 
@@ -21,7 +19,6 @@ pub(crate) fn message(err: impl std::error::Error) -> String {
 
 /// Generates `From` conversions into message-carrying variants of the enclosing module's `Error`,
 /// so `?` still works on a dependency's error without that dependency reaching our public API.
-#[allow(unused_macros)]
 macro_rules! from_message {
 	($($ty:ty => $variant:ident),* $(,)?) => {
 		$(
@@ -34,7 +31,6 @@ macro_rules! from_message {
 	};
 }
 
-#[allow(unused_imports)]
 pub(crate) use from_message;
 
 /// Whether an HTTP response status means "ask again later".
@@ -83,27 +79,48 @@ pub enum Error {
 	#[error("failed to initialize Android logcat layer")]
 	Logcat(#[source] Arc<std::io::Error>),
 
-	/// No backend feature is compiled in that can serve this URL. The string names the features to enable.
+	/// No configured backend or listener can serve this. The string names what is missing.
 	#[error("{0}")]
 	NoBackend(&'static str),
 
-	/// A qlog directory was configured but this build can't capture traces.
-	#[error("qlog capture requires the 'qlog' feature")]
-	QlogUnsupported,
+	/// Key logging was enabled without a destination, including a boolean binding's missing env path.
+	#[error("quic.keylog needs a nonempty path; boolean keylog settings require SSLKEYLOGFILE")]
+	KeylogUnset,
+
+	/// A zero `Backoff::healthy`, which would count every session as healthy.
+	#[error("the healthy backoff bar must be non-zero")]
+	BackoffHealthy,
 
 	/// The config was parsed from released spellings that no longer work. The
 	/// payload is the migration to print.
 	#[error("{0}")]
 	Deprecated(crate::cli::Deprecated),
 
-	/// The idle timeout is longer than QUIC's millisecond varint can carry.
-	#[error("idle timeout must be under 2^62 milliseconds")]
+	/// The idle timeout is zero, or longer than QUIC's millisecond varint can carry.
+	#[error("quic.idle_timeout must be from 1ms to under 2^62 milliseconds, or \"none\" for no limit")]
 	IdleTimeoutRange,
+
+	/// The PING interval is zero.
+	#[error("quic.ping_interval must be non-zero; leave it unset to derive it from the idle timeout")]
+	PingIntervalZero,
+
+	/// A timeout that `none` turns off is zero. The payload names the setting.
+	#[error("{0} must be non-zero, or \"none\" for no limit")]
+	ZeroBound(&'static str),
 
 	/// A QUIC flow-control window is zero or too large to express. The payload names
 	/// which one.
 	#[error("quic {0} must be non-zero and fit a QUIC varint")]
 	WindowRange(&'static str),
+
+	/// A QUIC stream limit is zero or past the 2^60 a peer accepts.
+	#[error("quic max_streams must be between 1 and 2^60")]
+	StreamsRange,
+
+	/// The QUIC connection receive window can't fit the largest message a session
+	/// assembles. The payload is the minimum, in bytes.
+	#[error("quic receive_window must be at least {0} bytes to fit the largest message")]
+	ReceiveWindowTooSmall(u64),
 
 	/// Every backend we tried gave up without reporting why.
 	#[error("failed to connect to server")]
@@ -119,12 +136,22 @@ pub enum Error {
 	#[error("connect timed out after {0:?}")]
 	ConnectTimeout(std::time::Duration),
 
+	/// A client certificate is configured, but the URL's scheme can't present it to a
+	/// server authenticated by a trusted root. The payload is the scheme.
+	#[error("{0}:// can't present the client certificate; dial https://, wss://, moqt://, moql://, or tls:// instead")]
+	ClientCertScheme(String),
+
+	/// A client on a simulated host dials only QUIC, since every other transport opens a real
+	/// socket. The payload is the scheme.
+	#[cfg(feature = "test-support")]
+	#[error("{0}:// can't be dialed from a simulated host; dial https://, moqt://, or moql:// instead")]
+	SimScheme(String),
+
 	/// The server rejected the connection with an auth status. See [`crate::ConnectError`].
 	#[error(transparent)]
 	Connect(#[from] crate::ConnectError),
 
 	/// Both halves of the QUIC/WebSocket race failed, so neither error alone tells the story.
-	#[cfg(feature = "websocket")]
 	#[error("failed to connect to server: QUIC failed: {quic}; WebSocket failed: {websocket}")]
 	TransportRace {
 		/// Why the QUIC attempt failed.
@@ -133,13 +160,10 @@ pub enum Error {
 		websocket: Arc<Error>,
 	},
 
-	/// An `iroh://` URL was dialed but the client was built without an Iroh endpoint.
-	#[cfg(feature = "iroh")]
-	#[error("Iroh support is not enabled")]
-	IrohDisabled,
-
-	/// A client certificate was configured, but this QUIC backend can't do mTLS.
-	#[error("tls.root (mTLS) is not supported by the selected QUIC backend")]
+	/// A client CA was configured on a server with no QUIC or `tls://` listener to verify it.
+	#[error(
+		"mTLS (--listen-tls-root) needs a QUIC listener (--listen) or a TLS TCP listener (--listen-tcp-tls); the plaintext TCP and Unix listeners never ask for a client certificate"
+	)]
 	MtlsUnsupported,
 
 	/// A worker group was asked for more members than the connection ID's one-byte
@@ -151,11 +175,6 @@ pub enum Error {
 		/// The ceiling, set by the byte the steering filter reads.
 		max: u16,
 	},
-
-	/// A worker group was asked to generate its own certificate, which would give
-	/// every member a different one.
-	#[error("QUIC workers cannot generate certificates; configure a certificate and key instead")]
-	WorkerTlsGenerate,
 
 	/// Another worker group already holds this listen port.
 	///
@@ -194,41 +213,51 @@ pub enum Error {
 	#[error("{0}")]
 	Reconnect(String),
 
-	/// The connection was stopped locally, by closing it or dropping the last handle.
+	/// The connection or listener was stopped locally, by closing it or dropping the last handle.
 	///
 	/// Not a failure: it is what a caller asked for. Distinct from [`Self::Reconnect`]
 	/// so a status watcher can tell an expected teardown from a connection that gave up.
-	#[error("connection stopped")]
+	#[error("stopped locally")]
 	Stopped,
+
+	/// A task serving this connection panicked. The panic itself is logged.
+	#[error("panicked")]
+	Panic,
+
+	/// A listener's endpoint stopped, so [`Listener::accept`](crate::Listener::accept) can never
+	/// yield another session. The endpoint's own failure is logged where it happened.
+	#[error("the {0} listener stopped accepting")]
+	Accept(crate::Transport),
 
 	/// Loading certificates or building the TLS config failed.
 	#[error(transparent)]
 	Tls(Arc<crate::tls::Error>),
 
-	/// The noq backend failed.
-	#[cfg(feature = "noq")]
+	/// The QUIC backend failed.
 	#[error(transparent)]
-	Noq(Arc<crate::noq::Error>),
-
-	/// The Iroh backend failed.
-	#[cfg(feature = "iroh")]
-	#[error(transparent)]
-	Iroh(Arc<crate::iroh::Error>),
+	Quic(Arc<crate::quic::Error>),
 
 	/// The WebSocket fallback transport failed.
-	#[cfg(feature = "websocket")]
 	#[error(transparent)]
 	WebSocket(Arc<crate::websocket::Error>),
 
 	/// The TCP (qmux) transport failed.
-	#[cfg(feature = "tcp")]
 	#[error(transparent)]
 	Tcp(Arc<crate::tcp::Error>),
 
 	/// The Unix socket transport failed.
-	#[cfg(all(feature = "uds", unix))]
+	#[cfg(unix)]
 	#[error(transparent)]
 	Unix(Arc<crate::unix::Error>),
+
+	/// `watch::Files` could not watch a file's directory. The string has the details.
+	#[error("failed to watch files: {0}")]
+	Watch(String),
+
+	/// A qmux session refused the limits [`crate::server::Request::with_quic_limits`] set,
+	/// such as a rate cap, which qmux cannot pace.
+	#[error("qmux refused the session limits: {0}")]
+	QmuxLimits(String),
 }
 
 impl Error {
@@ -237,13 +266,11 @@ impl Error {
 		match self {
 			Self::Connect(err) => Some(*err),
 			Self::MoqNet(
-				moq_net::Error::Unauthorized | moq_net::Error::Session(moq_net::SessionError::Unauthorized),
+				moq_net::Error::Stream(moq_net::StreamError::Unauthorized)
+				| moq_net::Error::Session(moq_net::SessionError::Unauthorized),
 			) => Some(crate::ConnectError::Unauthorized),
-			#[cfg(feature = "noq")]
-			Self::Noq(err) => err.connect_error(),
-			#[cfg(feature = "websocket")]
+			Self::Quic(err) => err.connect_error(),
 			Self::TransportRace { quic, websocket } => quic.connect_error().or_else(|| websocket.connect_error()),
-			#[cfg(feature = "websocket")]
 			Self::WebSocket(err) => err.connect_error(),
 			_ => None,
 		}
@@ -251,7 +278,14 @@ impl Error {
 
 	/// True if the server rejected us for auth reasons, so retrying won't help without new credentials.
 	pub fn is_auth(&self) -> bool {
-		self.connect_error().is_some_and(|err| err.is_auth())
+		// Neither code has an HTTP status, so neither has a `ConnectError` to report.
+		matches!(
+			self,
+			Self::MoqNet(err) if matches!(
+				moq_net::SessionError::from(err),
+				moq_net::SessionError::Expired | moq_net::SessionError::MalformedAuthToken
+			)
+		) || self.connect_error().is_some_and(|err| err.is_auth())
 	}
 
 	/// The HTTP status a server answered a connection attempt with, if it answered with one at all.
@@ -259,25 +293,34 @@ impl Error {
 	/// `None` covers everything else: a dial that never got a response, a QUIC handshake that
 	/// failed, a URL we couldn't parse. Only a status the peer actually sent shows up here, and
 	/// whether it invites another attempt is the caller's call (`408`, `429`, `502`, `503`, and
-	/// `504` are the ones worth repeating). This deliberately does not try to say whether some
-	/// *other* kind of failure is worth retrying; that's a guess, and a backoff budget bounds it
-	/// instead.
+	/// `504` are the ones worth repeating). This reports only HTTP responses; local configuration errors are
+	/// classified separately by the reconnect loop.
 	pub fn status(&self) -> Option<u16> {
 		match self {
 			// A race is only settled when both halves were answered, and answered with something not
 			// worth repeating: one transport being refused says nothing about the other, so a `404`
 			// over QUIC alongside a dead WebSocket is still just a failed dial.
-			#[cfg(feature = "websocket")]
 			Self::TransportRace { quic, websocket } => match (quic.status(), websocket.status()) {
 				(Some(quic), Some(websocket)) if !status_retryable(quic) && !status_retryable(websocket) => Some(quic),
 				_ => None,
 			},
 
-			#[cfg(feature = "noq")]
-			Self::Noq(err) => err.status(),
-			#[cfg(feature = "websocket")]
+			Self::Quic(err) => err.status(),
 			Self::WebSocket(err) => err.status(),
 			_ => None,
+		}
+	}
+}
+
+/// What a connection reports when moq-net's reconnect policy fails an attempt or gives up.
+impl From<moq_net::reconnect::Failure> for Error {
+	fn from(failure: moq_net::reconnect::Failure) -> Self {
+		use moq_net::reconnect::Failure;
+		match failure {
+			Failure::Timeout(timeout) => Self::ConnectTimeout(timeout),
+			Failure::Refused(reason) => Self::RefusedRedirect(reason.to_string()),
+			Failure::Fixed => Self::PinnedRedirect,
+			failure => Self::Reconnect(failure.to_string()),
 		}
 	}
 }
@@ -303,25 +346,16 @@ impl From<crate::tls::Error> for Error {
 	}
 }
 
-#[cfg(feature = "noq")]
-impl From<crate::noq::Error> for Error {
-	fn from(err: crate::noq::Error) -> Self {
+impl From<crate::quic::Error> for Error {
+	fn from(err: crate::quic::Error) -> Self {
 		if let Some(err) = err.connect_error() {
 			return Self::Connect(err);
 		}
 
-		Self::Noq(Arc::new(err))
+		Self::Quic(Arc::new(err))
 	}
 }
 
-#[cfg(feature = "iroh")]
-impl From<crate::iroh::Error> for Error {
-	fn from(err: crate::iroh::Error) -> Self {
-		Self::Iroh(Arc::new(err))
-	}
-}
-
-#[cfg(feature = "websocket")]
 impl From<crate::websocket::Error> for Error {
 	fn from(err: crate::websocket::Error) -> Self {
 		if let Some(err) = err.connect_error() {
@@ -332,14 +366,13 @@ impl From<crate::websocket::Error> for Error {
 	}
 }
 
-#[cfg(feature = "tcp")]
 impl From<crate::tcp::Error> for Error {
 	fn from(err: crate::tcp::Error) -> Self {
 		Self::Tcp(Arc::new(err))
 	}
 }
 
-#[cfg(all(feature = "uds", unix))]
+#[cfg(unix)]
 impl From<crate::unix::Error> for Error {
 	fn from(err: crate::unix::Error) -> Self {
 		Self::Unix(Arc::new(err))
@@ -349,9 +382,16 @@ impl From<crate::unix::Error> for Error {
 /// Convenience alias for results produced by this crate.
 pub type Result<T> = std::result::Result<T, Error>;
 
-#[cfg(all(test, feature = "websocket"))]
+#[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn expired_and_malformed_credentials_are_auth_rejections() {
+		assert!(Error::MoqNet(moq_net::Error::Expired).is_auth());
+		assert!(Error::MoqNet(moq_net::SessionError::Expired.into()).is_auth());
+		assert!(Error::MoqNet(moq_net::SessionError::MalformedAuthToken.into()).is_auth());
+	}
 
 	#[test]
 	fn transport_race_propagates_nested_connect_errors() {

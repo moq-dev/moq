@@ -1,46 +1,36 @@
 name: Alert
 
-# Posts to the Discord #alerts channel when a workflow fails outside of a pull
-# request.
-#
-# Why this exists: GitHub only notifies the user who *triggered* a run, and the
-# runs that matter most here are triggered by moq-bot (release tags) or by cron,
-# so without this nobody is notified when a release breaks.
-#
-# Pull request failures are deliberately excluded, both pull_request and
-# pull_request_target. The author already sees them as a check on the PR, and
-# that noise is what drives people to mute Actions notifications wholesale.
+# Posts cron, release, and deployment failures to the Discord #alerts channel,
+# and files each failed publishing run as a GitHub issue.
+# PRs and branch validation stay on GitHub; the landing gate runs on the
+# maintainer's host.
 #
 # Needs a DISCORD_WEBHOOK secret in the `alert` Environment (Discord: Channel >
 # Integrations > Webhooks). Nothing else reads it.
 
 on:
-  workflow_run:
-    # Matched by workflow `name:`, not filename. Every workflow that can run
-    # outside a pull request belongs here; the pull-request-only ones (Check,
-    # Release gate, and what only it calls, like Android) are omitted so they
-    # don't spawn a skipped Alert run on every push to every PR. `just gh check`
-    # enforces both halves of that.
-    #
-    # Swift, OBS, and Platform are here despite also running on pull requests:
-    # Swift warms its own Rust cache on `main`, and OBS and Platform build every
-    # merge to `main` and `dev`. Those push runs are nobody's check, so a break in them
-    # would otherwise go unseen.
+  # Reads only the run's metadata; it never checks out or runs the run's code.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    # Matched by workflow `name:`, not filename. Watch cron and publishing
+    # workflows only, avoiding a skipped Alert run on every CI completion.
+    # `just gh check` enforces coverage and the exclusions in alert.sh.
     workflows:
       - apt-repo
       - Cache
       - Central check
       - Docker
+      - GStreamer CI image
+      - Instructions
       - Interop
       - libmoq
       - moq-cli
       - moq-gst
       - moq-relay
+      - moq.sh
       - Nightly
-      - OBS
-      - Platform
-      - Quest
       - release-brew
+      - Release C
+      - Release Cpp
       - Release Dart
       - Release Dart FFI
       - Release FFI
@@ -52,12 +42,16 @@ on:
       - Release Nix
       - Release Py
       - Release Py FFI
+      - Release remeasure
       - Release RS
       - Release Swift FFI
       - Release Swift Lib
       - release-winget
       - rpm-repo
-      - Swift
+      - Smoke
+      - Smoke toolchain update
+      - TS
+      - Video
     types:
       - completed
 
@@ -65,23 +59,44 @@ permissions:
   contents: read
 
 jobs:
-  discord:
-    name: Discord
+  alert:
+    name: Alert
     # `cancelled` is excluded: concurrency groups cancel in-flight runs as a
-    # matter of course, and paging on that would be pure noise.
+    # matter of course, and paging on that would be pure noise. The exception is
+    # the package-repo and maven.moq.dev publishers, whose `queue: max` never
+    # cancels a run: one cancelled there is a dropped publish (a full queue or a
+    # person), which must not pass silently. A tag's Kotlin publish runs inside
+    # Release FFI, which still cancels its branch runs (quest/m3/ffi-tag-queue.md).
     #
     # Note the chained cases (a release tag -> release-brew -> here) sit at the
     # third and final level workflow_run supports; a fourth would never fire.
+    # Cron suites alert only for schedules; publishing workflows also alert
+    # when dispatched manually or chained after another release.
     if: >-
       (github.event.workflow_run.conclusion == 'failure' ||
-      github.event.workflow_run.conclusion == 'timed_out') &&
+      github.event.workflow_run.conclusion == 'timed_out' ||
+      (github.event.workflow_run.conclusion == 'cancelled' &&
+      contains(fromJSON('["apt-repo", "Release Kotlin FFI", "Release Kotlin lib", "release-brew", "rpm-repo"]'), github.event.workflow_run.name))) &&
       github.event.workflow_run.event != 'pull_request' &&
-      github.event.workflow_run.event != 'pull_request_target'
+      github.event.workflow_run.event != 'pull_request_target' &&
+      (github.event.workflow_run.event == 'schedule' ||
+      !contains(fromJSON('["GStreamer CI image", "Instructions", "Interop", "Nightly", "Smoke", "Smoke toolchain update", "TS", "Video"]'), github.event.workflow_run.name))
     runs-on: ubuntu-latest
     # The webhook lives in the `alert` Environment, which admits only `main`,
     # where workflow_run runs. It is not a release credential, so it stays out
     # of `publish`, which admits only release refs.
     environment: alert
+    # File a failed publish as an issue (`just gh alert issue`). This job
+    # reads only the run's metadata and never runs the run's code.
+    permissions:
+      contents: read
+      issues: write
+    # Publishers on one ref can fail seconds apart. Serialize per ref so a
+    # repeat failure finds the first one's issue; `queue: max` keeps every
+    # run, where the default queue would cancel all but one pending alert.
+    concurrency:
+      group: alert-${{ github.event.workflow_run.head_branch }}
+      queue: max
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -101,3 +116,16 @@ jobs:
           RUN_TITLE: ${{ github.event.workflow_run.display_title }}
           RUN_ACTOR: ${{ github.event.workflow_run.triggering_actor.login }}
         run: just gh alert discord
+
+      # Runs even when Discord rejects the post, so a dead webhook can't also
+      # drop the issue.
+      - name: File an issue
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_NAME: ${{ github.event.workflow_run.name }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+          RUN_REF: ${{ github.event.workflow_run.head_branch }}
+        run: just gh alert issue

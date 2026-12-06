@@ -1,17 +1,20 @@
-import type { Reader, Writer } from "../stream.ts";
+import { Cursor, type Reader, type Writer } from "../stream.ts";
 import { Timescale } from "../time.ts";
-import { type IetfVersion, Version } from "./version.ts";
+import { toNumber } from "../util/bigint.ts";
 
-// TIMESCALE (0x08), from the MOQ Properties registry shared with draft-ietf-moq-loc-04.
-// Track scope: it declares the units of every object Timestamp on the track, and its
-// presence is what opts the track into timestamps at all.
-const TIMESCALE = 0x08n;
+// ID_TIMESCALE (0x40B70), from draft-lcurley-moq-timestamp.
+// Track scope: it declares the units of the track's Group IDs and Object IDs (`dts =
+// Group ID + Object ID - TIMESTAMP_TIE`), and its presence is what makes the track timed.
+// Distinct from LOC's TIMESCALE (0x08), which is skipped as an unknown property on every draft.
+const TIMESCALE = 0x40b70n;
 
 // DEFAULT_PUBLISHER_GROUP_ORDER (0x22), the publisher's delivery preference for the track.
 // It shares its number with the GROUP_ORDER *message parameter*, which is a different
 // registry: that one is only legal in SUBSCRIBE, PUBLISH_OK, and FETCH, where the
 // subscriber states its own preference.
 const DEFAULT_PUBLISHER_PRIORITY = 0x0en;
+/** Immutable Properties: a nested block of properties the publisher sealed. */
+const IMMUTABLE = 0x0bn;
 const DEFAULT_PUBLISHER_GROUP_ORDER = 0x22n;
 
 /**
@@ -22,12 +25,15 @@ export const DESCENDING = 0x02;
 
 /// The Track Properties block carried at the end of SUBSCRIBE_OK, PUBLISH, and FETCH_OK.
 export interface Properties {
-	/// The track's Timescale, which declares the units of every object Timestamp on it.
+	/** The publisher's cache window in milliseconds, omitted when unconstrained. */
+	maxCacheDuration?: bigint;
+
+	/// The track's Timescale, which declares the units of its Group IDs.
 	///
-	/// `undefined` declares no timeline, so the subscriber times objects by arrival.
+	/// `undefined` declares no timeline, so the track and its objects are untimed.
 	timescale?: Timescale;
 
-	/// Publisher priority for a group header without its priority flag. The wire default is 128.
+	/// Publisher priority for a group header without its priority flag. Omitted, it is the wire default 128, priority -1.
 	priority?: number;
 
 	/// The publisher's preference for prioritizing groups within a subscription,
@@ -41,21 +47,13 @@ export interface Properties {
 /// the caller must not append anything after it.
 ///
 /// Properties are serialized in ascending order by type, delta-encoded.
-export async function encode(w: Writer, properties: Properties, version: IetfVersion): Promise<void> {
-	// Draft-16 carries the same block under the name Track Extensions, but we only write it
-	// from draft-17 on: a draft-16 peer running an older build rejects any trailing bytes it
-	// doesn't parse, and draft-16 never registered TIMESCALE (0x08). We still read the block
-	// on draft-16, so a peer that sends one is understood.
-	if (version === Version.DRAFT_14 || version === Version.DRAFT_15 || version === Version.DRAFT_16) {
-		return;
-	}
-
+export async function encode(w: Writer, properties: Properties): Promise<void> {
 	let prevType = 0n;
 
-	if (properties.timescale !== undefined) {
-		await w.u62(TIMESCALE);
-		await w.u62(BigInt(properties.timescale));
-		prevType = TIMESCALE;
+	if (properties.maxCacheDuration !== undefined) {
+		await w.u62(4n);
+		await w.u62(properties.maxCacheDuration);
+		prevType = 4n;
 	}
 
 	if (properties.priority !== undefined) {
@@ -70,6 +68,13 @@ export async function encode(w: Writer, properties: Properties, version: IetfVer
 	if (properties.groupOrder !== undefined) {
 		await w.u62(DEFAULT_PUBLISHER_GROUP_ORDER - prevType);
 		await w.u62(BigInt(properties.groupOrder));
+		prevType = DEFAULT_PUBLISHER_GROUP_ORDER;
+	}
+
+	if (properties.timescale !== undefined) {
+		await w.u62(TIMESCALE - prevType);
+		await w.u62(BigInt(properties.timescale));
+		prevType = TIMESCALE;
 	}
 }
 
@@ -81,16 +86,38 @@ export async function encode(w: Writer, properties: Properties, version: IetfVer
 ///
 /// Unlike an unknown message parameter, an unknown property is skipped rather than fatal,
 /// which is what lets a relay forward properties it does not implement.
-///
-/// Drafts before 16 have no such block, so this reads nothing and leaves the reader alone.
-export async function decode(r: Reader, version: IetfVersion): Promise<Properties> {
-	// Draft-16 calls the block Track Extensions, draft-17+ Track Properties. Same encoding, so
-	// read either rather than faulting the message for trailing bytes.
-	if (version === Version.DRAFT_14 || version === Version.DRAFT_15) {
-		return {};
-	}
-
+export async function decode(r: Reader): Promise<Properties> {
 	const properties: Properties = {};
+	// Each understood property holds one value, searched in both the top-level list and the
+	// Immutable Properties block, so a second occurrence is malformed, as in Rust.
+	const seen = new Set<bigint>();
+	const once = (key: bigint) => {
+		if (seen.has(key)) throw new Error(`repeated property: ${key}`);
+		seen.add(key);
+	};
+	const apply = (abs: bigint, value: bigint) => {
+		if (abs === 4n) {
+			once(abs);
+			properties.maxCacheDuration = value;
+		} else if (abs === TIMESCALE) {
+			once(abs);
+			// A zero timescale is invalid; treat it as no declaration rather than
+			// failing the whole message over one property we could have ignored.
+			if (value > 0n) properties.timescale = Timescale(toNumber(value));
+		} else if (abs === DEFAULT_PUBLISHER_PRIORITY) {
+			once(abs);
+			if (value > 255n) throw new Error(`invalid publisher priority: ${value}`);
+			properties.priority = Number(value);
+		} else if (abs === DEFAULT_PUBLISHER_GROUP_ORDER) {
+			once(abs);
+			// Only Ascending (0x1) and Descending (0x2) are defined here. Unlike the draft-14
+			// fields, 0x0 has no "publisher decides" meaning to fall back on.
+			if (value < 1n || value > 2n) {
+				throw new Error(`unknown group order: ${value}`);
+			}
+			properties.groupOrder = Number(value);
+		}
+	};
 	let prevType = 0n;
 	let i = 0;
 
@@ -102,26 +129,24 @@ export async function decode(r: Reader, version: IetfVersion): Promise<Propertie
 
 		if (abs % 2n === 0n) {
 			// Even type: single varint value
-			const value = await r.u62();
-			if (abs === TIMESCALE && value > 0n) {
-				// A zero timescale is invalid; treat it as no declaration rather than
-				// failing the whole message over one property we could have ignored.
-				properties.timescale = Timescale(Number(value));
-			} else if (abs === DEFAULT_PUBLISHER_PRIORITY) {
-				if (value > 255n) throw new Error(`invalid publisher priority: ${value}`);
-				properties.priority = Number(value);
-			} else if (abs === DEFAULT_PUBLISHER_GROUP_ORDER) {
-				// Only Ascending (0x1) and Descending (0x2) are defined here. Unlike the draft-14
-				// fields, 0x0 has no "publisher decides" meaning to fall back on.
-				if (value < 1n || value > 2n) {
-					throw new Error(`unknown group order: ${value}`);
-				}
-				properties.groupOrder = Number(value);
-			}
-		} else {
-			// Odd type: length-prefixed bytes
-			const len = await r.u53();
-			await r.read(len);
+			apply(abs, await r.u62());
+			continue;
+		}
+		// Odd type: length-prefixed bytes
+		const bytes = await r.read(await r.u53());
+		if (abs !== IMMUTABLE) continue;
+		// One block, never nested, as in Rust: a second would leave the sealed keys ambiguous.
+		once(IMMUTABLE);
+		// A sealed property applies as a mutable one does: ID_TIMESCALE there still picks the
+		// Object ID scheme.
+		const block = new Cursor(bytes, r.version);
+		let prev = 0n;
+		while (block.remaining > 0) {
+			const id = prev + block.u62();
+			prev = id;
+			if (id === IMMUTABLE) throw new Error("nested Immutable Properties");
+			if (id % 2n === 0n) apply(id, block.u62());
+			else block.read(block.u53());
 		}
 	}
 

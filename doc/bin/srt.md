@@ -7,13 +7,12 @@ description: SRT contribution and playback
 
 `moq import srt` accepts SRT pushes (`--listen`) or pulls from a remote SRT
 source (`--connect`); `moq export srt` serves SRT to players or pushes to a
-remote. The payload is MPEG-TS, so the same codecs as [`import ts`](/bin/cli)
-apply: H.264/H.265 video and AAC, MP2, AC-3, or E-AC-3 audio. Ingest logs the
-same per-stream lines as `import ts`, under an `srt{path=...}` span: an
-elementary stream that stopped delivering access units, audio frame sync lost,
-and damaged units refused. Damage drops that unit and keeps the session alive;
-video closes its group at the break and resumes at its next keyframe, freezing
-for up to one GOP.
+remote. The payload is MPEG-TS, so the same codecs and behavior as
+[`import ts`](/bin/ts) apply: H.264/H.265 video and AAC, MP2, AC-3, E-AC-3, or
+Opus audio. A lost or flagged-corrupt packet drops only its unit and the session
+stays up; video freezes until the next keyframe that arrives intact. A unit,
+PES header, or adaptation field that arrives whole but does not parse ends the
+session with the cause.
 
 ```bash
 # Accept a contribution feed and publish it
@@ -27,18 +26,28 @@ ffplay srt://localhost:9000
 moq --connect https://relay.example.com/anon --broadcast event.hang import srt --connect 'srt://encoder.example.com:9000?streamid=live/cam'
 ```
 
-A multi-program feed is refused, as with `import ts`, unless `--program`
-picks one: `--program 2` imports program 2 alone, and `--program all`
-publishes each program as its own broadcast (`event.hang` becomes
-`event/1.hang`, `event/2.hang`, and so on).
+Each connection publishes under a fresh
+[identity](/concept/moq-lite#publisher-identities), so an encoder that reconnects
+while its stale connection is still open replaces it once the new feed has
+declared its tracks: viewers see the broadcast restart, and their next
+subscribe reaches the new feed. A source that steps onto another timeline
+republishes on the same connection, as [`import ts`](/bin/ts#programs-and-changes)
+does; under `--program all` it ends the ingest instead. An
+`export srt` stream ends with its broadcast; `--follow` and `--stitch` follow a
+return or a replacement on the same connection, as they do for
+[`export ts`](/bin/cli#retention-and-latency).
+
+A multi-program feed is refused unless `--program`
+picks one, as for [`import ts`](/bin/ts#programs-and-changes). SRT has no
+passthrough mode.
 
 ```bash
 moq --connect https://relay.example.com/anon --broadcast event.hang import srt --listen '[::]:9000' --program all
 ```
 
-`--latency` sets the SRT receive buffer and doubles as the skip threshold on
-export. Export paces each SRT payload on the media clock, and re-anchors that
-pacing on a declared marker, so a restarted timeline plays out from the
-live edge instead of stalling until it catches up. A `--connect` URL needs a `streamid` query or a path; a listener
-bridges one `--broadcast` and ignores the stream id it is offered. The
-library is [`moq-srt`](https://docs.rs/moq-srt).
+`--latency` (default 500 ms) sets the SRT receive buffer and doubles as the
+export's delay, like `export ts --delay` in the [CLI](/bin/cli#export), but no
+less than that flag's 1 s default: the send-ahead that fills a receiver's
+buffers comes out of the delay. A frame arriving later than that is dropped. A `--connect` URL needs a
+`streamid` query or a path; a listener bridges one `--broadcast` and ignores
+the stream id it is offered. The library is [`moq-srt`](https://docs.rs/moq-srt).

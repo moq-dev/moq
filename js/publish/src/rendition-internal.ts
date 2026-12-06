@@ -1,0 +1,114 @@
+import type { Duration } from "@moq/clock";
+import type { Stats } from "@moq/hang";
+import type * as Moq from "@moq/net";
+import { type Getter, Signal } from "@moq/signals";
+import type { Slot } from "./publication.ts";
+
+/** The media kind of a rendition, selecting its catalog section (`video`, `audio`, or `text`). */
+export type Kind = "video" | "audio" | "text";
+
+/** @internal Register a handle whose track and teardown belong to its broadcast. */
+export let makeRendition: <Config>(
+	name: string,
+	kind: Kind,
+	track: Getter<Moq.Track.Producer | undefined>,
+	slot: Getter<Slot<Config> | undefined>,
+	close: () => void,
+) => Rendition<Config>;
+
+/**
+ * A registered rendition track on a {@link Broadcast}: the catalog slot plus its track.
+ *
+ * Constructed by {@link Broadcast} via `broadcast.video(name)`, `broadcast.audio(name)`, or
+ * `broadcast.text(name)`. The producer sets {@link config} and writes media while {@link track}
+ * is available.
+ */
+export class Rendition<Config> {
+	/** The stable catalog ID and initial track name, e.g. `"video/hd"`. */
+	readonly name: string;
+
+	/** Which catalog section this rendition lands in. */
+	readonly kind: Kind;
+
+	/**
+	 * The catalog entry for this rendition, written by its producer (usually an encoder).
+	 * `undefined` omits it from the catalog (e.g. while disabled). An identity change ends the
+	 * current track and serves the rendition under a fresh catalog `track` name.
+	 *
+	 * - Video identity uses `codec`, `description`, `container`, `displayAspectWidth`,
+	 *   `displayAspectHeight`, and `interlaced`.
+	 * - Audio identity uses `codec`, `description`, `container`, `sampleRate`, and `numberOfChannels`.
+	 * - Text identity uses `format` and `container`.
+	 *
+	 * Other fields update the current track in place. The broadcast owns `broadcast` and `track`,
+	 * so a config setting either is refused.
+	 */
+	readonly config = new Signal<Config | undefined>(undefined);
+
+	/**
+	 * The time between join points the producer holds to, the longest a video or audio rendition's
+	 * tracks run between group starts outside a pause, when known: the effective value of an
+	 * encoder's `join`, after any rounding to whole frames. Undefined, or not a positive duration,
+	 * contributes nothing.
+	 *
+	 * When the broadcast first lists a video or audio rendition in a network broadcast, it declares
+	 * the longest of these as the catalog's `sync.interval`, rounded up to whole milliseconds,
+	 * so an HLS or DASH export can cut its segments before any media is encoded. That declaration
+	 * is fixed for the network broadcast, so a later change here does not move it.
+	 */
+	readonly join = new Signal<Duration | undefined>(undefined);
+
+	/**
+	 * What the producer has sent under this rendition, written by the producer and reported under
+	 * its ID on the broadcast's stats track. Counters are cumulative and a missing one means zero;
+	 * `bitrate` is a gauge, absent when unknown. `undefined` leaves the rendition out of the report.
+	 */
+	readonly stats = new Signal<Stats.RenditionInput | undefined>(undefined);
+
+	/**
+	 * The open track producer, or `undefined` while the network broadcast is down, after the track
+	 * closes, and, for non-audio tracks with the broadcast's `onDemand: "all"`, while no subscriber is attached.
+	 * Producers should
+	 * encode only while this is set, and only media matching the current {@link config}: a new
+	 * identity swaps in a new track.
+	 */
+	readonly track: Getter<Moq.Track.Producer | undefined>;
+
+	/**
+	 * @internal What the producer keeps for this rendition in the current network broadcast, or
+	 * `undefined` while there is none. Setting its `error` ends the track.
+	 */
+	readonly slot: Getter<Slot<Config> | undefined>;
+
+	readonly #close: () => void;
+	#closed = false;
+
+	private constructor(
+		name: string,
+		kind: Kind,
+		track: Getter<Moq.Track.Producer | undefined>,
+		slot: Getter<Slot<Config> | undefined>,
+		close: () => void,
+	) {
+		this.name = name;
+		this.kind = kind;
+		this.track = track;
+		this.slot = slot;
+		this.#close = close;
+	}
+
+	static {
+		makeRendition = (name, kind, track, slot, close) => new Rendition(name, kind, track, slot, close);
+	}
+
+	/**
+	 * Unregister: removes the catalog entry and detaches the track. The broadcast keeps the
+	 * network track open, so registering the name again continues it. A closed track is
+	 * replaced under a fresh catalog `track` name instead. Idempotent.
+	 */
+	close(): void {
+		if (this.#closed) return;
+		this.#closed = true;
+		this.#close();
+	}
+}

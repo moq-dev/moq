@@ -1,7 +1,7 @@
 {
 	"name": "@moq/net",
 	"type": "module",
-	"version": "0.4.8",
+	"version": "0.22.0",
 	"description": "The networking layer for Media over QUIC: real-time pub/sub with built-in caching, fan-out, and prioritization.",
 	"license": "(MIT OR Apache-2.0)",
 	"repository": {
@@ -12,31 +12,25 @@
 	"sideEffects": false,
 	"exports": {
 		".": "./src/index.ts",
-		"./zod": "./src/zod.ts"
+		"./prefix": "./src/prefix.ts"
 	},
 	"scripts": {
-		"build": "rimraf dist && tsc -b tsconfig.build.json && bun ../common/package.ts",
-		"check": "tsc --noEmit && tsc -b examples/tsconfig.json",
+		"build": "rm -rf dist && tsc -b tsconfig.build.json && bun ../common/package.ts && tsc --project test-dts/tsconfig.json",
+		"check": "bun check --no-script && bun check --no-script -p examples/tsconfig.json && bun check --no-script -p bench/tsconfig.json",
 		"test": "bun test --only-failures",
 		"release": "bun ../common/release.ts"
 	},
 	"dependencies": {
-		"@moq/pattern": "workspace:^",
-		"@moq/qmux": "^0.3.5",
+		"@moq/clock": "workspace:^",
+		"@moq/qmux": "workspace:^",
 		"@moq/signals": "workspace:*",
-		"async-mutex": "^0.5.0",
-		"bowser": "^2.14.1"
-	},
-	"peerDependencies": {
-		"@zod/mini": "^4.5.0",
-		"zod": "^4.5.0"
+		"pako": "^3.0.3"
 	},
 	"devDependencies": {
-		"@types/bun": "^1.4.2",
-		"@types/node": "^26.6.2",
-		"@typescript/lib-dom": "npm:@types/web@^0.0.350",
-		"rimraf": "^6.1.3",
-		"typescript": "7.0.2",
-		"vite-plugin-html": "^3.2.2"
+		"@types/bun": "^1.4.5",
+		"@types/node": "^26.6.11",
+		"fast-check": "^4.11.0",
+		"playwright": "1.64.1",
+		"typescript": "7.0.2"
 	}
 }

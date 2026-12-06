@@ -1,7 +1,7 @@
 import type { Effect } from "@moq/signals";
-import type MoqPublish from "../../element";
-import { icon, micOff, microphone } from "../icons";
-import { controlButton } from "./button";
+import { controlButton } from "@moq/ui";
+import type MoqPublish from "../../element.ts";
+import { icon, micOff, microphone } from "../icons.ts";
 
 /** Toggles whether audio is published (publish.muted). Red when muted. */
 export function audioToggle(parent: Effect, publish: MoqPublish): HTMLElement {
@@ -9,7 +9,7 @@ export function audioToggle(parent: Effect, publish: MoqPublish): HTMLElement {
 
 	parent.run((effect) => {
 		const hasSource = effect.get(publish.controls.source) !== undefined;
-		const muted = effect.get(publish.controls.muted);
+		const muted = effect.get(publish.controls.audio.muted);
 		button.disabled = !hasSource;
 		button.classList.toggle("control--off", hasSource && muted);
 		button.title = muted ? "Unmute microphone" : "Mute microphone";

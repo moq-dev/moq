@@ -1,108 +1,89 @@
+import Foundation
 import MoqFFI
 
-/// A MoQ client. Configure the optional knobs, then `connect(to:)`.
-///
-/// Setters write the configuration `connect` snapshots. They throw `.Busy` while
-/// a connect is in flight and `.Cancelled` after `cancel()`. A finished connect
-/// does not freeze the handle: later setters apply to the next dial until cancel.
+/// A MoQ client, built from its configuration and then dialed with `connect(to:)`.
 public final class Client: Sendable {
     let ffi: MoqClient
 
-    /// Create a client with default settings, ready to configure and `connect(to:)`.
-    public init() {
-        ffi = MoqClient()
-    }
-
-    /// Toggle TLS certificate verification. Defaults to on; pass `false` only
-    /// against a relay with a self-signed certificate during development.
-    public func setTlsVerify(_ verify: Bool) throws {
-		try ffi.setTlsVerify(verify: verify)
-    }
-
-    /// Trust these PEM root certificate file path(s) instead of the system roots.
-    public func setTlsRoots(_ paths: [String]) throws {
-        try ffi.setTlsRoots(paths: paths)
-    }
-
-    /// Configure whether platform roots are trusted in addition to custom roots.
-    public func setTlsSystemRoots(_ enabled: Bool) throws {
-        try ffi.setTlsSystemRoots(systemRoots: enabled)
-    }
-
-    /// Pin the peer certificate to these hex SHA-256 fingerprints, the native
-    /// equivalent of `serverCertificateHashes`. Accepts the values a server
-    /// reports via `Server.certFingerprints`, so a self-signed certificate can be
-    /// trusted without disabling verification.
-    public func setTlsFingerprints(_ fingerprints: [String]) throws {
-        try ffi.setTlsFingerprints(fingerprints: fingerprints)
-    }
-
-    /// Set the path to a PEM certificate chain to present when the relay requires mTLS.
-    public func setTlsCert(_ path: String?) throws {
-        try ffi.setTlsCert(path: path)
-    }
-
-    /// Set the path to a PEM private key to present when the relay requires mTLS.
-    public func setTlsKey(_ path: String?) throws {
-        try ffi.setTlsKey(path: path)
-    }
-
-    /// Set the local UDP socket bind address (defaults to `[::]:0`). Throws if
-    /// the address cannot be parsed, if a connect is in flight, or after cancel.
-    public func bind(_ addr: String) throws {
-        try ffi.setBind(addr: addr)
-    }
-
-    /// Cap the concurrent QUIC streams the peer may open toward this connection
-    /// (defaults to 1024). MoQ opens a stream per group, and for a subscriber
-    /// those arrive from the relay, so subscribing to many tracks may want this
-    /// raised. Ignored by the WebSocket fallback.
-    public func setQuicMaxStreams(_ maxStreams: UInt64) throws {
-        try ffi.setQuicMaxStreams(maxStreams: maxStreams)
-    }
-
-    /// Enable or disable the WebSocket fallback (on by default), which races QUIC
-    /// for `http(s)` URLs. Disable it against a relay that only serves QUIC.
-    public func setWebsocketEnabled(_ enabled: Bool) throws {
-        try ffi.setWebsocketEnabled(enabled: enabled)
-    }
-
-    /// Set the head start, in microseconds, QUIC gets before the WebSocket
-    /// fallback joins the race (defaults to 200ms). Zero races both at once.
-    public func setWebsocketDelay(_ delayUs: UInt64) throws {
-        try ffi.setWebsocketDelay(delayUs: delayUs)
-    }
-
-    /// Wire the origin whose local broadcasts get advertised to the remote. If
-    /// left unset, `connect` auto-creates one, reachable via `Session.publish`.
-    public func setPublish(_ origin: OriginProducer?) throws {
-        try ffi.setPublish(origin: origin?.ffi)
-    }
-
-    /// Wire the origin used to receive the remote's announcements. If left
-    /// unset, `connect` auto-creates one, reachable via `Session.consume`.
-    public func setConsume(_ origin: OriginProducer?) throws {
-        try ffi.setConsume(origin: origin?.ffi)
-    }
-
-    /// Enable or disable automatic reconnecting (on by default). When enabled, the
-    /// session redials with backoff whenever the transport drops, and broadcasts
-    /// consumed through it ride out the gap. Disable for a one-shot dial whose
-    /// transport close ends the session.
-    public func setReconnect(_ enabled: Bool) throws {
-        try ffi.setReconnect(enabled: enabled)
-    }
-
-    /// Configure retry pacing for the automatic reconnect.
-    public func setBackoff(_ backoff: Backoff) throws {
-        try ffi.setBackoff(backoff: backoff)
-    }
-
-    /// Connect and wait for the session to be established. Cancellable via `cancel()`.
+    /// Create a client. Every argument has a default, so pass only what you need.
     ///
-    /// With neither `setPublish` nor `setConsume` wired, both sides of the session share one
-    /// origin, so a broadcast announced via `Session.publish` is also discoverable through
-    /// `Session.consume`. Wiring either side opts out and isolates the two directions.
+    /// - Parameters:
+    ///   - bind: The local UDP address to bind; `nil` binds an ephemeral dual-stack port.
+    ///   - versions: Protocol versions to offer, most preferred first (`"moq-lite-03"`);
+    ///     empty offers every supported version, which `versions()` lists.
+    ///   - tokens: Credentials every dial presents. The first is the connection credential,
+    ///     sent in SETUP and, while an offered version can't carry it there, the URL's `?jwt=`;
+    ///     each other one widens the session's grant over in-band AUTH. A URL that already
+    ///     carries `?jwt=` keeps it, and then every token rides AUTH. Replace a session's
+    ///     through `Session.tokens()`.
+    ///   - timeout: How long one connect may take, dial and handshake together; 0 is refused.
+    ///   - timeoutUnlimited: Wait forever for a connect instead. Refused with `timeout` set.
+    ///   - race: Happy Eyeballs: how long before the next resolved address is also dialed.
+    ///   - resolutionDelay: Happy Eyeballs: how long IPv4 waits for the full DNS answer.
+    ///   - tls: Certificate trust (`insecure`, `roots`, `fingerprints`, ...), the SNI override,
+    ///     and the mTLS identity.
+    ///   - quic: QUIC tuning, such as the peer's inbound stream cap and the idle timeout.
+    ///   - websocket: The WebSocket fallback raced against QUIC for `http(s)` URLs.
+    ///   - once: Dial once instead of redialing with backoff whenever the transport drops.
+    ///   - backoff: Retry pacing for the automatic reconnect.
+    ///   - implementation: The caller's own space-separated product tokens (`myapp/1.2`),
+    ///     advertised in SETUP ahead of this package's.
+    ///   - publish: The origin whose broadcasts are published to the remote.
+    ///   - consume: The origin that receives the remote's broadcasts. With neither origin
+    ///     given, both sides of each session share one, so a broadcast announced via
+    ///     `Session.publish` is also discoverable through `Session.consume`.
+    /// - Throws: `MoqError.Config` for a value the native side cannot use.
+    public init(
+        bind: String? = nil,
+        versions: [String] = [],
+        tokens: [String] = [],
+        timeout: TimeInterval? = nil,
+        timeoutUnlimited: Bool = false,
+        race: TimeInterval? = nil,
+        resolutionDelay: TimeInterval? = nil,
+        tls: ClientTls = ClientTls(),
+        quic: QuicConfig = QuicConfig(),
+        websocket: WebSocketConfig = WebSocketConfig(),
+        once: Bool = false,
+        backoff: Backoff = Backoff(),
+        implementation: String? = nil,
+        publish: OriginProducer? = nil,
+        consume: OriginProducer? = nil
+    ) throws {
+        try checkDuration(timeout, "timeout")
+        try checkDuration(race, "race")
+        try checkDuration(resolutionDelay, "resolutionDelay")
+        try checkQuic(quic)
+        try checkDuration(websocket.delay, "websocket.delay")
+        try checkBackoff(backoff)
+        ffi = try MoqClient(
+            config: MoqClientConfig(
+                bind: bind,
+                versions: versions,
+                tokens: tokens,
+                timeout: timeout,
+                timeoutUnlimited: timeoutUnlimited,
+                race: race,
+                resolutionDelay: resolutionDelay,
+                tls: tls,
+                quic: quic,
+                websocket: websocket,
+                once: once,
+                backoff: backoff,
+                implementation: implementationTokens(implementation),
+                publish: publish?.ffi,
+                consume: consume?.ffi
+            ))
+    }
+
+    /// Connect, returning once the first session is established: the peer accepted its
+    /// credential or drained it with a GOAWAY, or, on moq-lite 03/04, which never answer it,
+    /// it stayed up 1s.
+    ///
+    /// Throws the first dial's error instead, such as `MoqError.Connect` or a refused credential
+    /// (see `isAuth`), and never retries it: call again to retry. Once established, the session
+    /// reconnects with backoff unless `once` is set. Cancelling the surrounding `Task`, or
+    /// `cancel()`, stops the dial.
     public func connect(to url: String) async throws -> Session {
         Session(try await ffi.connect(url: url))
     }
@@ -111,9 +92,22 @@ public final class Client: Sendable {
     public func cancel() {
         ffi.cancel()
     }
+
 }
 
-/// An established MoQ session.
+/// The protocol versions offered by default, most preferred first, spelled the way
+/// `Client(versions:)` takes them.
+public func versions() -> [String] {
+    moqVersions()
+}
+
+/// The default idle timeouts for QUIC and QMux (including WebSocket), for display while
+/// `QuicConfig.idleTimeout` is unset.
+public func idleTimeoutDefaults() -> IdleTimeouts {
+    moqIdleTimeoutDefaults()
+}
+
+/// A MoQ session, established by `Client.connect(to:)` or `Request.accept`.
 public final class Session: Sendable {
     let ffi: MoqSession
 
@@ -122,44 +116,34 @@ public final class Session: Sendable {
     }
 
     /// The publish-side origin: where local broadcasts are advertised to the
-    /// remote. Either the one wired via `Client.setPublish`, or auto-created.
+    /// remote. Either the one wired via `Client(publish:)`, or auto-created.
     public var publish: OriginProducer {
         OriginProducer(ffi.publish())
     }
 
     /// The subscribe-side origin: a read handle for the remote's announcements.
-    /// Either derived from `Client.setConsume`, or auto-created.
+    /// Either derived from `Client(consume:)`, or auto-created.
     public var consume: OriginConsumer {
         OriginConsumer(ffi.consume())
     }
 
     /// Suspend until the session is over: an error when the connection gave up for
-    /// good, a normal return after a local `shutdown()`/`cancel()`. Transient drops
-    /// the reconnect loop rides out don't resolve this; watch `status()` for those.
+    /// good, a normal return after a local `cancel()`. After `shutdown()`, wait for
+    /// the drain and throw on delivery failure, or throw the cancel's error if
+    /// `cancel()` came first. Transient drops
+    /// the reconnect loop rides out don't resolve this; watch `stateChanged(after:)` for those.
     public func closed() async throws {
         try await ffi.closed()
     }
 
-    /// Suspend until the connection status differs from the one last reported. A
-    /// client session reports `.connected` first, then follows the reconnect loop
-    /// (`.disconnected` while redialing, `.migrating` during a GOAWAY handover) and
-    /// throws once the connection stops for good. A server-accepted session's only
-    /// transition is terminal: this waits for the close and throws its reason.
-    ///
-    /// This is the current status, not a queue of every edge: a drop that
-    /// reconnects before you ask again is coalesced away, so the outages it hides
-    /// are the ones that already healed. Don't count outages with it.
-    public func status() async throws -> ConnectionStatus {
-        try await ffi.status()
+    /// Read one coherent lifecycle snapshot without advancing a watcher.
+    public func state() -> ConnectionState {
+        ffi.state()
     }
 
-    /// The connection epoch: 1 for the connect that built this session, one more
-    /// on each reconnect. A server-accepted session stays at 1.
-    ///
-    /// Pair it with `status()` to log each reconnect by number: a `.connected`
-    /// status whose epoch grew is a reconnect.
-    public func epoch() -> UInt64 {
-        ffi.epoch()
+    /// Wait for a revision different from `after`; independent callers retain their own revisions.
+    public func stateChanged(after: UInt64) async throws -> ConnectionState {
+        try await ffi.stateChanged(after: after)
     }
 
     /// Close the session with the given error code. Code 0 means "no error";
@@ -168,15 +152,12 @@ public final class Session: Sendable {
         ffi.cancel(code: code)
     }
 
-    /// Graceful shutdown. Alias for `cancel(code: 0)`.
+    /// Request a draining close now; await `closed()` for its result. After `cancel()`
+    /// there is nothing to drain, and `closed()` throws the cancel's error.
+    /// `moq-lite-05` and newer wait for the peer to receive finished tails; older
+    /// Lite versions and IETF wait only for transport ACKs.
     public func shutdown() {
         ffi.shutdown()
-    }
-
-    /// Drain finished tracks within one second, then close, throwing if the drain fails.
-    /// Finish or abort live tracks first; `shutdown()` and `cancel(code:)` stay immediate.
-    public func drain() async throws {
-        try await ffi.drain()
     }
 
     /// Snapshot the current connection statistics (RTT, bandwidth estimates,
@@ -186,13 +167,53 @@ public final class Session: Sendable {
         ffi.stats()
     }
 
+    /// Follow the grant the peer gave this session.
+    ///
+    /// Each call returns an independent consumer. A client session's grant follows
+    /// each reconnect, reading `nil` while offline.
+    public func grants() -> GrantConsumer {
+        GrantConsumer(ffi.grants())
+    }
+
+    /// Present a request token on this session, for a `Route` or `Claim` to carry with
+    /// `setAuth`.
+    ///
+    /// On moq-transport it rides each naming route's announcing request; on moq-lite it needs
+    /// AUTH, where it earns a grant. A client session presents it again on every reconnect,
+    /// and with no session live it waits for the next one.
+    /// - Throws: `MoqError.Config` for an empty token.
+    public func credential(_ token: String) throws -> Credential {
+        Credential(try ffi.credential(token: token))
+    }
+
+    /// The credentials a native client session presents, to replace while it runs;
+    /// `nil` for a server-accepted session, which presents none.
+    public func tokens() -> Tokens? {
+        ffi.tokens().map(Tokens.init)
+    }
+
+    /// Hold receive-estimate demand until the returned consumer is released.
+    public func recvBandwidth() -> BandwidthConsumer? {
+        ffi.recvBandwidth().map(BandwidthConsumer.init)
+    }
+
     /// The session's bandwidth allocator.
     ///
     /// Every call returns a handle to the same registry, so reservations made
     /// through one are visible to the others. A client handle survives
     /// reconnects: the grant is `nil` while disconnected and resumes on the
     /// next connection.
-    public func bandwidth() -> Bandwidth {
-        Bandwidth(ffi.bandwidth())
+    public func allocator() -> Allocator {
+        Allocator(ffi.allocator())
+    }
+
+    /// The session's viewers, dividing the receive estimate among watched broadcasts.
+    ///
+    /// Every call returns a handle to the same registry, and the session sends what
+    /// its viewers' ceilings add up to as its PROBE target. A client handle survives
+    /// reconnects: a viewer reads `nil` while disconnected and resumes on the next
+    /// connection.
+    public func viewers() -> Viewers {
+        Viewers(ffi.viewers())
     }
 }

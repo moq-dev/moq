@@ -3,14 +3,20 @@
 //! Wayland capture goes through the desktop portal because direct global
 //! capture is intentionally forbidden there. An X11 session does expose stable
 //! monitor and window ids, so this backend enumerates them with RandR and pulls
-//! pixels with `GetImage`. It is also the fallback when the `pipewire` feature
-//! is disabled on an X11 desktop.
+//! pixels through MIT-SHM, falling back to `GetImage` without local shared
+//! memory. It is the only Linux backend for `Source::Display`, so a display
+//! that X11 cannot reach is refused rather than handed to the portal.
 
-use std::time::{Duration, Instant};
+use kio::clock::Instant;
+use std::os::fd::AsRawFd;
+use std::ptr::NonNull;
+use std::sync::Arc;
+use std::time::Duration;
 
-use x11rb::connection::Connection;
+use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::Event;
-use x11rb::protocol::randr::ConnectionExt as _;
+use x11rb::protocol::randr::{self, ConnectionExt as _};
+use x11rb::protocol::shm::{self, ConnectionExt as _};
 use x11rb::protocol::xfixes::{ConnectionExt as _, GetCursorImageReply};
 use x11rb::protocol::xproto::{
 	AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, Drawable, EventMask, ImageFormat, ImageOrder, MapState,
@@ -28,8 +34,8 @@ use crate::frame::{I420, Surface};
 const DEFAULT_FRAMERATE: u32 = 30;
 
 /// Whether a display selector belongs to X11. A desktop without Wayland also
-/// selects X11 by default, making it the no-portal fallback.
-pub(super) fn selected(selector: Option<&str>) -> bool {
+/// selects X11 by default.
+fn selected(selector: Option<&str>) -> bool {
 	selects_x11(selector, std::env::var_os("WAYLAND_DISPLAY").is_some())
 }
 
@@ -112,9 +118,12 @@ pub(super) fn windows() -> Result<Vec<Window>, Error> {
 
 pub(super) async fn open_display(config: &Config, selector: Option<&str>) -> Result<Stream, Error> {
 	if !selected(selector) {
-		return Err(Error::Unsupported(
-			"screen capture on Wayland without the `pipewire` feature".to_string(),
-		));
+		let display = selector.map_or("the main display".to_string(), |selector| {
+			format!("display {selector:?}")
+		});
+		return Err(Error::Unsupported(format!(
+			"{display} on Wayland; only XWayland `x11:` displays are capturable by id, and the system portal picker chooses Wayland screens"
+		)));
 	}
 	let selector = selector.map(|selector| parse_selector(selector, "x11:")).transpose()?;
 	open(config, Target::Display(selector)).await
@@ -165,14 +174,17 @@ enum Target {
 }
 
 struct Capture {
-	connection: RustConnection,
+	connection: Arc<RustConnection>,
 	drawable: Drawable,
 	x: i16,
 	y: i16,
 	width: u32,
 	height: u32,
 	format: PixelFormat,
-	framerate: crate::Rate,
+	shm: Option<SharedMemory>,
+	rgb: Vec<u8>,
+	observed: Observed,
+	framerate: crate::FrameRate,
 	interval: Duration,
 	next: Instant,
 	name: String,
@@ -187,7 +199,7 @@ struct Capture {
 
 /// What the backend watches for a change: window size or destruction, or
 /// whether the selected monitor is still the one the stream opened with.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Observed {
 	Size(u32, u32),
 	Monitor(bool),
@@ -197,12 +209,14 @@ enum Observed {
 impl Capture {
 	fn open(config: &Config, target: Target) -> Result<Self, Error> {
 		let (connection, screen_index) = connect()?;
+		let connection = Arc::new(connection);
 		let (root, root_depth, root_visual) = {
 			let screen = &connection.setup().roots[screen_index];
 			(screen.root, screen.root_depth, screen.root_visual)
 		};
 		let (drawable, x, y, width, height, depth, visual, name, display) = match target {
 			Target::Display(selector) => {
+				watch_display(&connection, root)?;
 				let monitors = monitors(&connection, root)?;
 				let index = select_monitor(&monitors, selector).ok_or_else(|| match selector {
 					Some(index) => {
@@ -275,9 +289,11 @@ impl Capture {
 			return Err(Error::SourceUnavailable(format!("{name} has no capturable area")));
 		}
 		let format = PixelFormat::new(connection.setup(), depth, visual)?;
-		let framerate = config.framerate.unwrap_or(crate::Rate::integer(DEFAULT_FRAMERATE));
+		let shm = SharedMemory::open(connection.clone(), format.required_len(width, height)?)?;
+		tracing::debug!(source = %name, shared_memory = shm.is_some(), "X11 capture opened");
+		let framerate = config.framerate.unwrap_or(crate::FrameRate::integer(DEFAULT_FRAMERATE));
 		let interval = Duration::from_secs_f64(1.0 / framerate.as_f64());
-		let cursor = config.cursor
+		let cursor = config.cursor.drawn()
 			&& connection
 				.xfixes_query_version(5, 0)
 				.ok()
@@ -296,6 +312,9 @@ impl Capture {
 			width,
 			height,
 			format,
+			shm,
+			rgb: Vec::new(),
+			observed: opened,
 			framerate,
 			interval,
 			next: Instant::now(),
@@ -311,9 +330,13 @@ impl Capture {
 	fn read(&mut self) -> Result<pump::Read, Error> {
 		let now = Instant::now();
 		if self.next > now {
+			#[expect(
+				clippy::disallowed_methods,
+				reason = "the capture thread runs outside any runtime, so it blocks on the host clock"
+			)]
 			std::thread::sleep(self.next - now);
 		}
-		self.next = Instant::now() + self.interval;
+		self.next = Instant::now().saturating_add(self.interval);
 		// The encoder's geometry is fixed at open, so a settled change ends the
 		// stream and the caller reopens against the new size.
 		match self.settled()? {
@@ -322,40 +345,19 @@ impl Capture {
 			Settled::Changed => return Ok(pump::Read::Done),
 		}
 
-		let width = u16::try_from(self.width).map_err(|_| Error::Codec(anyhow::anyhow!("X11 width is too large")))?;
+		let width = u16::try_from(self.width).map_err(|_| Error::codec(anyhow::anyhow!("X11 width is too large")))?;
 		let height =
-			u16::try_from(self.height).map_err(|_| Error::Codec(anyhow::anyhow!("X11 height is too large")))?;
-		// Bound to a local so the cookie, which borrows the connection, is dropped
-		// before the error arm asks the source what it is doing now.
-		let reply = self
-			.connection
-			.get_image(
-				ImageFormat::Z_PIXMAP,
-				self.drawable,
-				self.x,
-				self.y,
-				width,
-				height,
-				u32::MAX,
-			)
-			.map_err(source)?
-			.reply();
-		let image = match reply {
-			Ok(image) => image,
-			// The check above and this request are separate round trips, so a
-			// resize or a minimize lands between them often enough to matter. Only
-			// a change we can still confirm is recoverable: anything else stays
-			// terminal, so a persistent failure surfaces instead of spinning the
-			// caller's reopen loop.
-			Err(error) => {
-				return match self.settled() {
-					Ok(Settled::Waiting) => Ok(pump::Read::Idle),
-					Ok(Settled::Changed) => Ok(pump::Read::Done),
-					_ => Err(Error::SourceUnavailable(format!("X11 source: {error}"))),
-				};
-			}
-		};
-		let mut rgb = self.format.rgb(&image.data, self.width, self.height)?;
+			u16::try_from(self.height).map_err(|_| Error::codec(anyhow::anyhow!("X11 height is too large")))?;
+		if let Err(error) = self.capture_image(width, height) {
+			// A resize can land after the state check but before the image request.
+			// The reply has queued the preceding events; only a confirmed source
+			// change can turn a failed read into a hold or an orderly close.
+			return match self.settled() {
+				Ok(Settled::Waiting) => Ok(pump::Read::Idle),
+				Ok(Settled::Changed) => Ok(pump::Read::Done),
+				_ => Err(error),
+			};
+		}
 		if self.cursor
 			&& let Some(cursor) = self
 				.connection
@@ -364,12 +366,56 @@ impl Capture {
 				.and_then(|cookie| cookie.reply().ok())
 		{
 			let (x, y) = self.origin()?;
-			blend_cursor(&mut rgb, self.width, self.height, x, y, &cursor);
+			blend_cursor(&mut self.rgb, self.width, self.height, x, y, &cursor);
 		}
 		Ok(pump::Read::Frame(Surface::I420(I420::from_rgb(
-			&rgb,
+			&self.rgb,
 			crate::Size::new(self.width, self.height),
 		)?)))
+	}
+
+	fn capture_image(&mut self, width: u16, height: u16) -> Result<(), Error> {
+		if let Some(shm) = &mut self.shm {
+			let reply = self
+				.connection
+				.shm_get_image(
+					self.drawable,
+					self.x,
+					self.y,
+					width,
+					height,
+					u32::MAX,
+					u8::from(ImageFormat::Z_PIXMAP),
+					shm.segment,
+					0,
+				)
+				.map_err(source)?
+				.reply()
+				.map_err(source)?;
+			if reply.size as usize != shm.len {
+				return Err(codec("unexpected XShm image size"));
+			}
+			// The reply fences the server's write. No further SHM request is sent
+			// until conversion finishes, and no slice escapes this capture read.
+			let data = unsafe { std::slice::from_raw_parts(shm.ptr.as_ptr(), shm.len) };
+			self.format.rgb(data, self.width, self.height, &mut self.rgb)
+		} else {
+			let image = self
+				.connection
+				.get_image(
+					ImageFormat::Z_PIXMAP,
+					self.drawable,
+					self.x,
+					self.y,
+					width,
+					height,
+					u32::MAX,
+				)
+				.map_err(source)?
+				.reply()
+				.map_err(source)?;
+			self.format.rgb(&image.data, self.width, self.height, &mut self.rgb)
+		}
 	}
 
 	/// Whether the frame that is due now can be captured, and if not, whether the
@@ -380,7 +426,13 @@ impl Capture {
 		// An unmapped window (minimized, or on a workspace that isn't showing) has
 		// nothing to copy and GetImage on it fails outright. Hold the capture
 		// rather than ending it, so the broadcast resumes when the window returns.
-		if self.hidden()? {
+		let hidden = self.hidden()?;
+		let current = self.observe()?;
+		if current == Observed::Destroyed {
+			tracing::info!(source = %self.name, reason = "window destroyed", "X11 source changed; ending capture");
+			return Ok(Settled::Changed);
+		}
+		if hidden {
 			if !self.unmapped {
 				self.unmapped = true;
 				tracing::info!(source = %self.name, "X11 window unmapped; holding capture");
@@ -392,11 +444,6 @@ impl Capture {
 			tracing::info!(source = %self.name, "X11 window mapped; resuming capture");
 		}
 
-		let current = self.observe()?;
-		if current == Observed::Destroyed {
-			tracing::info!(source = %self.name, reason = "window destroyed", "X11 source changed; ending capture");
-			return Ok(Settled::Changed);
-		}
 		let settled = self.settle.observe(&current, Instant::now());
 		if settled == Settled::Changed {
 			let reason = match current {
@@ -412,7 +459,9 @@ impl Capture {
 	}
 
 	/// Whether a captured window is currently unmapped. A display target draws
-	/// from the root window, which is always mapped.
+	/// from the root window, which is always mapped. Query attributes rather
+	/// than trusting MapNotify: an ancestor may become unmapped without a
+	/// notification on the captured child. Its reply also fences queued events.
 	fn hidden(&self) -> Result<bool, Error> {
 		if self.display.is_some() {
 			return Ok(false);
@@ -426,51 +475,16 @@ impl Capture {
 		Ok(attributes.map_state != MapState::VIEWABLE)
 	}
 
-	/// The source's geometry right now: a round trip per call.
-	fn observe(&self) -> Result<Observed, Error> {
-		match &self.display {
-			Some(display) => {
-				let monitors = monitors(&self.connection, self.root)?;
-				Ok(Observed::Monitor(display.matches(&monitors)))
-			}
-			None => {
-				let geometry = self
-					.connection
-					.get_geometry(self.drawable)
-					.map_err(source)?
-					.reply()
-					.map_err(source)?;
-				// Drained after that round trip, not before: the server writes events
-				// and replies down one ordered stream, so a DestroyNotify it generated
-				// before this reply is already queued here. A destroyed window whose id
-				// nobody took makes the request above fail instead, which is equally
-				// terminal.
-				if self.destroyed()? {
-					return Ok(Observed::Destroyed);
-				}
-				Ok(Observed::Size(
-					u32::from(geometry.width) & !1,
-					u32::from(geometry.height) & !1,
-				))
-			}
-		}
-	}
-
-	/// Whether the captured window has been destroyed, draining the events the
-	/// StructureNotify subscription queues up. Draining every frame is also what
-	/// keeps that queue from growing for the life of the stream.
-	///
-	/// `ConfigureNotify` rides the same subscription and could stand in for the
-	/// per-frame `get_geometry` round trip.
-	fn destroyed(&self) -> Result<bool, Error> {
-		let mut destroyed = false;
+	/// Drain every frame, but re-query monitors only after a layout event.
+	fn observe(&mut self) -> Result<Observed, Error> {
+		let mut layout_changed = false;
 		while let Some(event) = self.connection.poll_for_event().map_err(source)? {
-			// Nothing else on the queue is ours to act on: x11rb routes an error to
-			// the cookie waiting for it, so an `Event::Error` reaching here belongs
-			// to a request we already gave up on.
-			destroyed |= destroys(&event, self.drawable);
+			layout_changed |= self.observed.event(&event, self.drawable);
 		}
-		Ok(destroyed)
+		if layout_changed && let Some(display) = &self.display {
+			self.observed = Observed::Monitor(display.matches(&monitors(&self.connection, self.root)?));
+		}
+		Ok(self.observed)
 	}
 
 	fn origin(&self) -> Result<(i32, i32), Error> {
@@ -484,6 +498,106 @@ impl Capture {
 			.reply()
 			.map_err(source)?;
 		Ok((translated.dst_x.into(), translated.dst_y.into()))
+	}
+}
+
+/// The server owns the fd-backed segment; dropping capture detaches it and
+/// unmaps our view even when opening or conversion fails.
+struct SharedMemory {
+	connection: Arc<RustConnection>,
+	segment: shm::Seg,
+	ptr: NonNull<u8>,
+	len: usize,
+}
+
+impl SharedMemory {
+	fn open(connection: Arc<RustConnection>, len: usize) -> Result<Option<Self>, Error> {
+		// DISPLAY's spelling is not a transport check (localhost may be SSH
+		// forwarding). FD segments work only across a Unix-domain connection.
+		let mut domain: libc::c_int = 0;
+		let mut size = std::mem::size_of_val(&domain) as libc::socklen_t;
+		// SAFETY: both output pointers name live, correctly sized integers.
+		let status = unsafe {
+			libc::getsockopt(
+				connection.stream().as_raw_fd(),
+				libc::SOL_SOCKET,
+				libc::SO_DOMAIN,
+				(&mut domain as *mut libc::c_int).cast(),
+				&mut size,
+			)
+		};
+		if status != 0 {
+			return Err(codec(std::io::Error::last_os_error()));
+		}
+		if domain != libc::AF_UNIX
+			|| connection
+				.extension_information(shm::X11_EXTENSION_NAME)
+				.map_err(source)?
+				.is_none()
+		{
+			return Ok(None);
+		}
+		let version = connection
+			.shm_query_version()
+			.map_err(source)?
+			.reply()
+			.map_err(source)?;
+		if (version.major_version, version.minor_version) < (1, 2) {
+			return Ok(None);
+		}
+		let size = u32::try_from(len).map_err(|_| codec("XShm frame is too large"))?;
+		let segment = connection.generate_id().map_err(source)?;
+		let reply = connection
+			.shm_create_segment(segment, size, false)
+			.map_err(source)?
+			.reply()
+			.map_err(source)?;
+		// SAFETY: the server returned an owned fd for this size. The mapping is
+		// read only here; shm_get_image writes through the server's mapping.
+		let mapped = unsafe {
+			libc::mmap(
+				std::ptr::null_mut(),
+				len,
+				libc::PROT_READ,
+				libc::MAP_SHARED,
+				reply.shm_fd.as_raw_fd(),
+				0,
+			)
+		};
+		if mapped == libc::MAP_FAILED {
+			let error = std::io::Error::last_os_error();
+			let _ = connection.shm_detach(segment);
+			let _ = connection.flush();
+			return Err(codec(error));
+		}
+		let Some(ptr) = NonNull::new(mapped.cast::<u8>()) else {
+			// SAFETY: even address zero is a successful mapping, but Rust slices
+			// cannot represent it. Release both sides before refusing capture.
+			unsafe {
+				libc::munmap(mapped, len);
+			}
+			let _ = connection.shm_detach(segment);
+			let _ = connection.flush();
+			return Err(codec("XShm mapped a null address"));
+		};
+		Ok(Some(Self {
+			connection,
+			segment,
+			ptr,
+			len,
+		}))
+	}
+}
+
+impl Drop for SharedMemory {
+	fn drop(&mut self) {
+		// All reads wait for their reply, so no server write is outstanding.
+		let _ = self.connection.shm_detach(self.segment);
+		let _ = self.connection.flush();
+		// SAFETY: this object uniquely owns the mapping returned by mmap.
+		unsafe {
+			libc::munmap(self.ptr.as_ptr().cast(), self.len);
+		}
 	}
 }
 
@@ -571,11 +685,65 @@ fn select_monitor(monitors: &[Monitor], selector: Option<usize>) -> Option<usize
 		.or_else(|| selector.is_none().then_some(0).filter(|_| !monitors.is_empty()))
 }
 
-/// Whether an event says the captured window is gone. StructureNotify reports
-/// only the window it was selected on, but a recycled id is exactly what this
-/// guards against, so match the id rather than assume it.
-fn destroys(event: &Event, window: XWindow) -> bool {
-	matches!(event, Event::DestroyNotify(destroy) if destroy.window == window)
+impl Observed {
+	/// Update window state, or mark the monitor snapshot dirty. Destruction is
+	/// terminal even if the server reuses the XID before the next capture read.
+	fn event(&mut self, event: &Event, drawable: Drawable) -> bool {
+		if *self == Self::Destroyed {
+			return false;
+		}
+		match event {
+			Event::DestroyNotify(event) if event.window == drawable => *self = Self::Destroyed,
+			Event::ConfigureNotify(event) if event.window == drawable => {
+				if matches!(self, Self::Monitor(_)) {
+					return true;
+				}
+				*self = Self::Size(u32::from(event.width) & !1, u32::from(event.height) & !1);
+			}
+			Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) => {
+				return matches!(self, Self::Monitor(_));
+			}
+			_ => {}
+		}
+		false
+	}
+}
+
+fn watch_display(connection: &RustConnection, root: XWindow) -> Result<(), Error> {
+	// Also watch the root for servers without RandR. Subscribe before reading
+	// the initial geometry, so a change during open cannot go unnoticed.
+	connection
+		.change_window_attributes(
+			root,
+			&ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
+		)
+		.map_err(source)?
+		.check()
+		.map_err(source)?;
+	if connection
+		.extension_information(randr::X11_EXTENSION_NAME)
+		.map_err(source)?
+		.is_some()
+	{
+		let version = connection
+			.randr_query_version(1, 5)
+			.map_err(source)?
+			.reply()
+			.map_err(source)?;
+		let mut mask = randr::NotifyMask::SCREEN_CHANGE;
+		if (version.major_version, version.minor_version) >= (1, 2) {
+			mask |= randr::NotifyMask::CRTC_CHANGE | randr::NotifyMask::OUTPUT_CHANGE;
+		}
+		if (version.major_version, version.minor_version) >= (1, 4) {
+			mask |= randr::NotifyMask::RESOURCE_CHANGE;
+		}
+		connection
+			.randr_select_input(root, mask)
+			.map_err(source)?
+			.check()
+			.map_err(source)?;
+	}
+	Ok(())
 }
 
 fn client_windows(connection: &RustConnection, root: XWindow) -> Result<Vec<XWindow>, Error> {
@@ -656,9 +824,9 @@ impl PixelFormat {
 			.flat_map(|screen| &screen.allowed_depths)
 			.flat_map(|depth| &depth.visuals)
 			.find(|visual| visual.visual_id == visual_id)
-			.ok_or_else(|| Error::Codec(anyhow::anyhow!("X11 root visual is missing")))?;
+			.ok_or_else(|| Error::codec(anyhow::anyhow!("X11 root visual is missing")))?;
 		if visual.class != VisualClass::TRUE_COLOR {
-			return Err(Error::Codec(anyhow::anyhow!(
+			return Err(Error::codec(anyhow::anyhow!(
 				"unsupported X11 visual class: {:?}",
 				visual.class
 			)));
@@ -667,7 +835,7 @@ impl PixelFormat {
 			.pixmap_formats
 			.iter()
 			.find(|format| format.depth == depth)
-			.ok_or_else(|| Error::Codec(anyhow::anyhow!("X11 pixel format for depth {depth} is missing")))?;
+			.ok_or_else(|| Error::codec(anyhow::anyhow!("X11 pixel format for depth {depth} is missing")))?;
 		Ok(Self {
 			byte_order: setup.image_byte_order,
 			bits_per_pixel: format.bits_per_pixel,
@@ -678,31 +846,44 @@ impl PixelFormat {
 		})
 	}
 
-	fn rgb(&self, data: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Error> {
-		let pixel_bytes = usize::from(self.bits_per_pixel.div_ceil(8));
-		if !(2..=4).contains(&pixel_bytes) {
-			return Err(Error::Codec(anyhow::anyhow!(
-				"unsupported X11 pixel depth: {} bits per pixel",
-				self.bits_per_pixel
-			)));
+	fn stride(&self, width: u32) -> Result<usize, Error> {
+		if !matches!(self.bits_per_pixel, 16 | 24 | 32) || !matches!(self.scanline_pad, 8 | 16 | 32) {
+			return Err(codec("unsupported X11 pixel layout"));
 		}
-		let row_bits = usize::try_from(width)
-			.ok()
-			.and_then(|width| width.checked_mul(usize::from(self.bits_per_pixel)))
-			.ok_or_else(|| Error::Codec(anyhow::anyhow!("X11 row size overflow")))?;
+		let row_bits = (width as usize)
+			.checked_mul(usize::from(self.bits_per_pixel))
+			.ok_or_else(|| codec("X11 row size overflow"))?;
 		let pad = usize::from(self.scanline_pad);
-		let stride = row_bits.div_ceil(pad) * pad / 8;
-		let required = stride
+		row_bits
+			.div_ceil(pad)
+			.checked_mul(pad / 8)
+			.ok_or_else(|| codec("X11 row size overflow"))
+	}
+
+	fn required_len(&self, width: u32, height: u32) -> Result<usize, Error> {
+		self.stride(width)?
 			.checked_mul(height as usize)
-			.ok_or_else(|| Error::Codec(anyhow::anyhow!("X11 frame size overflow")))?;
+			.filter(|len| *len > 0)
+			.ok_or_else(|| codec("invalid X11 frame size"))
+	}
+
+	fn rgb(&self, data: &[u8], width: u32, height: u32, rgb: &mut Vec<u8>) -> Result<(), Error> {
+		let pixel_bytes = usize::from(self.bits_per_pixel / 8);
+		let stride = self.stride(width)?;
+		let required = self.required_len(width, height)?;
 		if data.len() < required {
-			return Err(Error::Codec(anyhow::anyhow!(
+			return Err(Error::codec(anyhow::anyhow!(
 				"short X11 frame: got {} bytes, need {required}",
 				data.len()
 			)));
 		}
 
-		let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
+		let len = (width as usize)
+			.checked_mul(height as usize)
+			.and_then(|len| len.checked_mul(3))
+			.ok_or_else(|| codec("X11 RGB size overflow"))?;
+		rgb.clear();
+		rgb.reserve(len);
 		for row in data[..required].chunks_exact(stride) {
 			for bytes in row[..width as usize * pixel_bytes].chunks_exact(pixel_bytes) {
 				let mut pixel = 0u32;
@@ -723,7 +904,7 @@ impl PixelFormat {
 				rgb.push(component(pixel, self.blue_mask));
 			}
 		}
-		Ok(rgb)
+		Ok(())
 	}
 }
 
@@ -776,7 +957,7 @@ fn wm_class(value: &str) -> String {
 }
 
 fn codec(error: impl std::fmt::Display) -> Error {
-	Error::Codec(anyhow::anyhow!("X11: {error}"))
+	Error::codec(anyhow::anyhow!("X11: {error}"))
 }
 
 fn source(error: impl std::fmt::Display) -> Error {
@@ -836,9 +1017,13 @@ mod tests {
 				..Default::default()
 			})
 		};
-		assert!(destroys(&destroy(0x40_0001), 0x40_0001));
-		assert!(!destroys(&destroy(0x40_0002), 0x40_0001));
-		assert!(!destroys(&Event::Unknown(Vec::new()), 0x40_0001));
+		let mut observed = Observed::Size(640, 480);
+		observed.event(&destroy(0x40_0002), 0x40_0001);
+		assert_eq!(observed, Observed::Size(640, 480));
+		observed.event(&destroy(0x40_0001), 0x40_0001);
+		assert_eq!(observed, Observed::Destroyed);
+		observed.event(&Event::Unknown(Vec::new()), 0x40_0001);
+		assert_eq!(observed, Observed::Destroyed);
 	}
 
 	#[test]
@@ -846,6 +1031,8 @@ mod tests {
 		assert!(is_available(true, true));
 		assert!(!selects_x11(None, true));
 		assert!(selects_x11(Some("x11:0"), true));
+		// A non-X11 id under Wayland is refused, never handed to the portal picker.
+		assert!(!selects_x11(Some("0"), true));
 	}
 
 	#[test]
@@ -884,7 +1071,289 @@ mod tests {
 			green_mask: 0x07e0,
 			blue_mask: 0x001f,
 		};
-		let rgb = format.rgb(&[0x00, 0xf8, 0xe0, 0x07], 2, 1).unwrap();
+		let mut rgb = Vec::new();
+		format.rgb(&[0x00, 0xf8, 0xe0, 0x07], 2, 1, &mut rgb).unwrap();
 		assert_eq!(rgb, [255, 0, 0, 0, 255, 0]);
+	}
+	fn configure(window: XWindow, width: u16, height: u16) -> Event {
+		Event::ConfigureNotify(x11rb::protocol::xproto::ConfigureNotifyEvent {
+			event: window,
+			window,
+			width,
+			height,
+			..Default::default()
+		})
+	}
+
+	#[test]
+	fn window_events_update_geometry_without_reviving_a_destroyed_source() {
+		let mut observed = Observed::Size(640, 480);
+		assert!(!observed.event(&configure(7, 801, 603), 7));
+		assert_eq!(observed, Observed::Size(800, 602));
+		observed.event(&configure(8, 320, 240), 7);
+		assert_eq!(observed, Observed::Size(800, 602));
+		observed.event(
+			&Event::DestroyNotify(DestroyNotifyEvent {
+				window: 7,
+				..Default::default()
+			}),
+			7,
+		);
+		observed.event(&configure(7, 640, 480), 7);
+		assert_eq!(observed, Observed::Destroyed);
+	}
+
+	#[test]
+	fn a_window_resize_settles_without_another_event() {
+		let now = Instant::now();
+		let mut observed = Observed::Size(640, 480);
+		let mut settle = Settle::new(observed);
+		observed.event(&configure(7, 800, 600), 7);
+		assert_eq!(settle.observe(&observed, now), Settled::Waiting);
+		assert_eq!(
+			settle.observe(&observed, now.saturating_add(super::super::settle::HOLD)),
+			Settled::Changed
+		);
+		observed.event(&configure(7, 640, 480), 7);
+		assert_eq!(settle.observe(&observed, now), Settled::Open);
+	}
+
+	#[test]
+	fn only_layout_events_invalidate_the_monitor_snapshot() {
+		let screen = Event::RandrScreenChangeNotify(Default::default());
+		let resource = Event::RandrNotify(randr::NotifyEvent {
+			response_type: 0,
+			sequence: 0,
+			sub_code: randr::Notify::RESOURCE_CHANGE,
+			u: randr::ResourceChange::default().into(),
+		});
+		let mut display = Observed::Monitor(true);
+		assert!(!display.event(&Event::Unknown(Vec::new()), 1));
+		assert!(!display.event(&configure(2, 1280, 720), 1));
+		assert!(display.event(&configure(1, 1280, 720), 1));
+		assert!(display.event(&screen, 1));
+		assert!(display.event(&resource, 1));
+		assert_eq!(display, Observed::Monitor(true));
+		let mut window = Observed::Size(640, 480);
+		assert!(!window.event(&screen, 2));
+		assert!(!window.event(&resource, 2));
+	}
+
+	fn bgra() -> PixelFormat {
+		PixelFormat {
+			byte_order: ImageOrder::LSB_FIRST,
+			bits_per_pixel: 32,
+			scanline_pad: 32,
+			red_mask: 0xff0000,
+			green_mask: 0xff00,
+			blue_mask: 0xff,
+		}
+	}
+
+	#[test]
+	fn rgb_reuses_storage_and_overwrites_the_previous_frame() {
+		let format = bgra();
+		let mut rgb = Vec::new();
+		format.rgb(&[0, 0, 255, 0, 0, 255, 0, 0], 2, 1, &mut rgb).unwrap();
+		assert_eq!(rgb, [255, 0, 0, 0, 255, 0]);
+		let ptr = rgb.as_ptr();
+		let capacity = rgb.capacity();
+		format.rgb(&[255, 0, 0, 0, 255, 255, 255, 0], 2, 1, &mut rgb).unwrap();
+		assert_eq!(rgb, [0, 0, 255, 255, 255, 255]);
+		assert_eq!(rgb.as_ptr(), ptr);
+		assert_eq!(rgb.capacity(), capacity);
+	}
+
+	#[test]
+	fn rgb_handles_row_padding_and_big_endian_pixels() {
+		let mut format = bgra();
+		format.byte_order = ImageOrder::MSB_FIRST;
+		format.bits_per_pixel = 24;
+		let mut rgb = Vec::new();
+		assert_eq!(format.required_len(1, 2).unwrap(), 8);
+		format.rgb(&[255, 0, 0, 99, 0, 255, 0, 99], 1, 2, &mut rgb).unwrap();
+		assert_eq!(rgb, [255, 0, 0, 0, 255, 0]);
+		assert!(format.rgb(&[0; 7], 1, 2, &mut rgb).is_err());
+		assert!(format.required_len(0, 1).is_err());
+		format.scanline_pad = 0;
+		assert!(format.required_len(1, 1).is_err());
+	}
+
+	// The display must be a dedicated local server with a >=1920x1080 screen.
+	// Xvfb exercises the actual protocol and shared segment, not GPU capture.
+	#[test]
+	#[ignore = "local X11 capture benchmark; run with just rs x11-bench (also run nightly)"]
+	fn x11_capture_workload() {
+		use x11rb::protocol::xproto::{CreateGCAux, CreateWindowAux, Rectangle, WindowClass};
+
+		const WARMUP: usize = 8;
+		const SAMPLES: usize = 41;
+		let (drawing, screen) = connect().expect("a dedicated local X11 display is required");
+		let screen = &drawing.setup().roots[screen];
+		assert!(
+			screen.width_in_pixels >= 1920 && screen.height_in_pixels >= 1080,
+			"the X11 benchmark needs a screen of at least 1920x1080"
+		);
+		let config = Config {
+			cursor: crate::capture::Cursor::Hidden,
+			..Default::default()
+		};
+		for (width, height) in [(640u16, 480u16), (1280, 720), (1920, 1080)] {
+			let window = drawing.generate_id().unwrap();
+			drawing
+				.create_window(
+					screen.root_depth,
+					window,
+					screen.root,
+					0,
+					0,
+					width,
+					height,
+					0,
+					WindowClass::INPUT_OUTPUT,
+					screen.root_visual,
+					&CreateWindowAux::new().override_redirect(1).background_pixel(0),
+				)
+				.unwrap()
+				.check()
+				.unwrap();
+			drawing.map_window(window).unwrap().check().unwrap();
+			let mut shared = Capture::open(&config, Target::Window(window as usize)).unwrap();
+			assert!(
+				shared.shm.is_some(),
+				"the benchmark requires active MIT-SHM, not fallback"
+			);
+			let mut socket = Capture::open(&config, Target::Window(window as usize)).unwrap();
+			// Select the existing production fallback on the same server and drawable.
+			drop(socket.shm.take());
+			let black = drawing.generate_id().unwrap();
+			let white = drawing.generate_id().unwrap();
+			drawing
+				.create_gc(black, window, &CreateGCAux::new().foreground(0))
+				.unwrap()
+				.check()
+				.unwrap();
+			drawing
+				.create_gc(
+					white,
+					window,
+					&CreateGCAux::new()
+						.foreground(shared.format.red_mask | shared.format.green_mask | shared.format.blue_mask),
+				)
+				.unwrap()
+				.check()
+				.unwrap();
+			let expected: Vec<_> = [false, true]
+				.into_iter()
+				.map(|inverted| {
+					let rgb: Vec<_> = (0..height)
+						.flat_map(|_| (0..width).flat_map(|x| [if (x < width / 2) ^ inverted { 0 } else { 255 }; 3]))
+						.collect();
+					let frame = I420::from_rgb(&rgb, crate::Size::new(width.into(), height.into())).unwrap();
+					(rgb, frame)
+				})
+				.collect();
+			for mode in ["static", "dynamic"] {
+				let mut shared_times = Vec::with_capacity(SAMPLES);
+				let mut socket_times = Vec::with_capacity(SAMPLES);
+				for sample in 0..WARMUP + SAMPLES {
+					let inverted = mode == "dynamic" && !sample.is_multiple_of(2);
+					// Drawing and its server round-trip are outside both measured reads.
+					// Static samples leave the drawable untouched after the first draw.
+					if sample == 0 || mode == "dynamic" {
+						for (x, gc) in [
+							(0, if inverted { white } else { black }),
+							(width / 2, if inverted { black } else { white }),
+						] {
+							drawing
+								.poly_fill_rectangle(
+									window,
+									gc,
+									&[Rectangle {
+										x: x as i16,
+										y: 0,
+										width: width / 2,
+										height,
+									}],
+								)
+								.unwrap();
+						}
+						drawing.get_input_focus().unwrap().reply().unwrap();
+					}
+					let (shared_read, socket_read) = if sample.is_multiple_of(2) {
+						(measure_capture(&mut shared), measure_capture(&mut socket))
+					} else {
+						let socket_read = measure_capture(&mut socket);
+						(measure_capture(&mut shared), socket_read)
+					};
+					let (rgb, frame) = &expected[usize::from(inverted)];
+					assert!(&shared.rgb == rgb, "SHM pixels differ from the drawn pattern");
+					assert!(&socket.rgb == rgb, "GetImage pixels differ from the drawn pattern");
+					assert_eq!(shared_read.1.size(), frame.size());
+					assert_eq!(socket_read.1.size(), frame.size());
+					assert!(shared_read.1.data() == frame.data(), "SHM output differs");
+					assert!(socket_read.1.data() == frame.data(), "GetImage output differs");
+					if sample >= WARMUP {
+						shared_times.push(shared_read.0.as_nanos());
+						socket_times.push(socket_read.0.as_nanos());
+					}
+				}
+				shared_times.sort_unstable();
+				socket_times.sort_unstable();
+				let shm = shared_times[SAMPLES / 2];
+				let get_image = socket_times[SAMPLES / 2];
+				// Keep the paired baseline instead of asserting a machine-specific time.
+				println!(
+					"X11_CAPTURE_BENCH {{\"width\":{width},\"height\":{height},\"mode\":\"{mode}\",\"samples\":{SAMPLES},\"shm_median_ns\":{shm},\"get_image_median_ns\":{get_image},\"shm_over_get_image\":{:.6}}}",
+					shm as f64 / get_image as f64
+				);
+			}
+			drop(shared);
+			drop(socket);
+			drawing.free_gc(black).unwrap().check().unwrap();
+			drawing.free_gc(white).unwrap().check().unwrap();
+			drawing.destroy_window(window).unwrap().check().unwrap();
+		}
+	}
+
+	fn measure_capture(capture: &mut Capture) -> (Duration, I420) {
+		// Bypass only frame-rate sleeping; geometry checks, transport, buffer reuse
+		// and RGB-to-I420 conversion remain on the production Capture::read path.
+		capture.next = Instant::now();
+		let start = Instant::now();
+		let result = capture.read().expect("X11 capture read failed");
+		let elapsed = start.elapsed();
+		let pump::Read::Frame(Surface::I420(frame)) = result else {
+			panic!("the unchanged benchmark window must yield an I420 frame");
+		};
+		(elapsed, frame)
+	}
+
+	#[test]
+	#[ignore = "conversion benchmark; run with just rs x11-rgb-bench"]
+	fn x11_rgb_workload() {
+		use std::hint::black_box;
+		let format = bgra();
+		for (width, height) in [(640, 480), (1280, 720), (1920, 1080)] {
+			let data = [0x12, 0x34, 0x56, 0].repeat(width * height);
+			let mut rgb = Vec::new();
+			format.rgb(&data, width as u32, height as u32, &mut rgb).unwrap();
+			let expected = rgb.clone();
+			for reuse in [false, true] {
+				let start = Instant::now();
+				for _ in 0..32 {
+					if !reuse {
+						rgb = Vec::new();
+					}
+					format
+						.rgb(black_box(&data), width as u32, height as u32, &mut rgb)
+						.unwrap();
+					black_box(&rgb);
+				}
+				let elapsed = start.elapsed();
+				assert_eq!(rgb, expected);
+				eprintln!("X11 RGB {width}x{height}, reuse={reuse}: 32 frames in {elapsed:?}");
+			}
+		}
 	}
 }

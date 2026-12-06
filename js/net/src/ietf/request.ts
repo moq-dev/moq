@@ -1,79 +1,21 @@
 import type { Reader, Writer } from "../stream.ts";
+import { toNumber } from "../util/bigint.ts";
 import * as Message from "./message.ts";
 import { Parameters } from "./parameters.ts";
 import * as Properties from "./properties.ts";
-import { type IetfVersion, Version } from "./version.ts";
+import { type IetfVersion, isDraft23 } from "./version.ts";
 
-export class MaxRequestId {
-	static id = 0x15;
-
-	requestId: bigint;
-
-	constructor({ requestId }: { requestId: bigint }) {
-		this.requestId = requestId;
-	}
-
-	async #encode(w: Writer): Promise<void> {
-		await w.u62(this.requestId);
-	}
-
-	async encode(w: Writer, _version: IetfVersion): Promise<void> {
-		return Message.encode(w, this.#encode.bind(this));
-	}
-
-	static async #decode(r: Reader): Promise<MaxRequestId> {
-		return new MaxRequestId({ requestId: await r.u62() });
-	}
-
-	static async decode(r: Reader, _version: IetfVersion): Promise<MaxRequestId> {
-		return Message.decode(r, MaxRequestId.#decode);
-	}
-}
-
-export class RequestsBlocked {
-	static id = 0x1a;
-
-	requestId: bigint;
-
-	constructor({ requestId }: { requestId: bigint }) {
-		this.requestId = requestId;
-	}
-
-	async #encode(w: Writer): Promise<void> {
-		await w.u62(this.requestId);
-	}
-
-	async encode(w: Writer, _version: IetfVersion): Promise<void> {
-		return Message.encode(w, this.#encode.bind(this));
-	}
-
-	static async #decode(r: Reader): Promise<RequestsBlocked> {
-		return new RequestsBlocked({ requestId: await r.u62() });
-	}
-
-	static async decode(r: Reader, _version: IetfVersion): Promise<RequestsBlocked> {
-		return Message.decode(r, RequestsBlocked.#decode);
-	}
-}
-
-/// REQUEST_OK (0x07 in v15) - Generic success response for any request.
-/// Replaces PublishNamespaceOk, SubscribeNamespaceOk in v15.
+/// REQUEST_OK (0x07) - Generic success response for any request.
 export class RequestOk {
 	static id = 0x07;
 
-	requestId: bigint | undefined;
 	parameters: Parameters;
 
-	constructor({ requestId, parameters = new Parameters() }: { requestId?: bigint; parameters?: Parameters }) {
-		this.requestId = requestId;
+	constructor({ parameters = new Parameters() }: { parameters?: Parameters } = {}) {
 		this.parameters = parameters;
 	}
 
 	async #encode(w: Writer, version: IetfVersion): Promise<void> {
-		if (version === Version.DRAFT_14 || version === Version.DRAFT_15 || version === Version.DRAFT_16) {
-			if (this.requestId === undefined) throw new Error("requestId required for draft14-16");
-			await w.u62(this.requestId);
-		}
 		await this.parameters.encode(w, version);
 	}
 
@@ -82,13 +24,9 @@ export class RequestOk {
 	}
 
 	static async #decode(r: Reader, version: IetfVersion): Promise<RequestOk> {
-		const requestId =
-			version === Version.DRAFT_14 || version === Version.DRAFT_15 || version === Version.DRAFT_16
-				? await r.u62()
-				: undefined;
-		const parameters = await Parameters.decode(r, version);
-		await Properties.decode(r, version);
-		return new RequestOk({ requestId, parameters });
+		const parameters = await Parameters.decode(r, version, "request-ok");
+		await Properties.decode(r);
+		return new RequestOk({ parameters });
 	}
 
 	static async decode(r: Reader, version: IetfVersion): Promise<RequestOk> {
@@ -96,61 +34,68 @@ export class RequestOk {
 	}
 }
 
-/// REQUEST_ERROR (0x05 in v15) - Generic error response for any request.
-/// Replaces SubscribeError, PublishError, PublishNamespaceError, etc. in v15.
+/// REQUEST_ERROR (0x05) - Generic error response for any request.
 export class RequestError {
 	static id = 0x05;
 
-	requestId: bigint | undefined;
 	errorCode: number;
 	reasonPhrase: string;
 	retryInterval: bigint;
 
 	constructor({
-		requestId,
 		errorCode,
 		reasonPhrase,
 		retryInterval = 0n,
 	}: {
-		requestId?: bigint;
 		errorCode: number;
 		reasonPhrase: string;
 		retryInterval?: bigint;
 	}) {
-		this.requestId = requestId;
 		this.errorCode = errorCode;
 		this.reasonPhrase = reasonPhrase;
 		this.retryInterval = retryInterval;
 	}
 
-	async #encode(w: Writer, version: IetfVersion): Promise<void> {
-		if (version === Version.DRAFT_14 || version === Version.DRAFT_15 || version === Version.DRAFT_16) {
-			if (this.requestId === undefined) throw new Error("requestId required for draft14-16");
-			await w.u62(this.requestId);
-		}
-		await w.u62(BigInt(this.errorCode));
-		if (version !== Version.DRAFT_14 && version !== Version.DRAFT_15) {
-			await w.u62(this.retryInterval);
-		}
+	async #encode(w: Writer): Promise<void> {
+		await w.u53(this.errorCode);
+		await w.u62(this.retryInterval);
 		await w.string(this.reasonPhrase);
 	}
 
-	async encode(w: Writer, version: IetfVersion): Promise<void> {
-		return Message.encode(w, (wr) => this.#encode(wr, version));
+	async encode(w: Writer, _version: IetfVersion): Promise<void> {
+		return Message.encode(w, (wr) => this.#encode(wr));
 	}
 
 	static async #decode(r: Reader, version: IetfVersion): Promise<RequestError> {
-		const requestId =
-			version === Version.DRAFT_14 || version === Version.DRAFT_15 || version === Version.DRAFT_16
-				? await r.u62()
-				: undefined;
-		const errorCode = Number(await r.u62());
-		const retryInterval = version === Version.DRAFT_14 || version === Version.DRAFT_15 ? 0n : await r.u62();
+		const errorCode = await r.u53();
+		const retryInterval = await r.u62();
+		toNumber(retryInterval); // The namespace re-offer timer uses numeric milliseconds.
 		const reasonPhrase = await r.string();
-		return new RequestError({ requestId, errorCode, reasonPhrase, retryInterval });
+		if (isDraft23(version)) await skipDetails(r);
+		return new RequestError({ errorCode, reasonPhrase, retryInterval });
 	}
 
 	static async decode(r: Reader, version: IetfVersion): Promise<RequestError> {
 		return Message.decode(r, (rd) => RequestError.#decode(rd, version));
+	}
+}
+
+/** The largest Error Detail type: the summed Delta Types must fit in 64 bits, as in Rust. */
+const MAX_DETAIL_TYPE = 0xffff_ffff_ffff_ffffn;
+
+/**
+ * Read past draft-23's Error Details (section 9.4.2): Key-Value-Pairs running to the end of
+ * the message. None is acted on (a REDIRECT is not followed) and unknown ones must be ignored,
+ * so each only has to be well formed: an even type is a varint, an odd one length-prefixed.
+ * A type may repeat, and nothing is kept, so the framed message bounds the walk.
+ */
+async function skipDetails(r: Reader): Promise<void> {
+	let kind = 0n;
+	while (!(await r.done())) {
+		// The first Delta Type counts from 0, so one sum covers every pair.
+		kind += await r.u62();
+		if (kind > MAX_DETAIL_TYPE) throw new Error("Error Detail type overflows 64 bits");
+		if (kind % 2n === 0n) await r.u62();
+		else await r.read(await r.u53());
 	}
 }

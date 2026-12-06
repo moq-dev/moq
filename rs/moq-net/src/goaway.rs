@@ -1,9 +1,7 @@
-//! GOAWAY, the graceful drain signal, split into a [Producer] and [Consumer] handle.
+//! GOAWAY, the graceful drain signal.
 //!
-//! A session sends its own GOAWAY through the [Producer] from
-//! [`Session::drain`](crate::Session::drain), and observes the peer's on the
-//! [Consumer] from [`Session::draining`](crate::Session::draining). A session
-//! sends at most one, which is why [`Producer::send`] consumes the handle.
+//! A session sends its own [Goaway] with `Session::goaway`, at most once, and
+//! observes the peer's on the [Consumer] from `Session::draining`.
 //!
 //! Draining works the same on a version with no GOAWAY message: the deadline is
 //! the sender's own timer, so it force-closes on schedule whether or not the peer
@@ -21,7 +19,7 @@ use std::{
 	time::Duration,
 };
 
-use crate::{Error, Result, SessionError};
+use crate::{Error, Result};
 
 /// Maximum New Session URI length, in bytes. Both wires cap it here, and a
 /// receiver treats anything longer as a protocol violation.
@@ -37,9 +35,9 @@ pub struct Goaway {
 	pub(crate) uri: String,
 
 	/// How long the sender waits before force-closing with
-	/// [`Error::GoawayTimeout`]. `None` means no deadline.
+	/// [`SessionError::GoawayTimeout`]. `None` means no deadline.
 	///
-	/// Only moq-transport draft-17+ carries this on the wire. Elsewhere it still
+	/// Only moq-transport carries this on the wire. Elsewhere it still
 	/// applies locally, so the sender enforces a deadline the peer cannot see.
 	pub(crate) timeout: Option<Duration>,
 }
@@ -70,15 +68,18 @@ impl Goaway {
 		}
 	}
 
-	/// Force-close the session with [`Error::GoawayTimeout`] if the peer is still
-	/// around after `timeout`.
+	/// Force-close the session with [`SessionError::GoawayTimeout`](crate::SessionError::GoawayTimeout) if the peer is still
+	/// around after `timeout`, or never with `None` (the default).
 	///
-	/// Zero means no deadline. Positive values round up to the next millisecond
-	/// and saturate at the wire's 62-bit millisecond limit, so the local deadline
-	/// agrees with what a moq-transport peer receives.
-	pub fn with_timeout(mut self, timeout: Duration) -> Self {
-		let millis = timeout.as_nanos().div_ceil(1_000_000).min(u128::from(MAX_TIMEOUT_MS)) as u64;
-		self.timeout = (millis != 0).then(|| Duration::from_millis(millis));
+	/// Zero closes the session at once, without waiting for the GOAWAY to be written, so
+	/// the peer may never receive it or its redirect URI; a redirect needs a nonzero
+	/// timeout to arrive. Other values round up to the next millisecond and saturate at
+	/// the wire's 62-bit millisecond limit, so the local deadline agrees with what a
+	/// moq-transport peer receives.
+	pub fn with_timeout(mut self, timeout: Option<Duration>) -> Self {
+		self.timeout = timeout.map(|timeout| {
+			Duration::from_millis(timeout.as_nanos().div_ceil(1_000_000).min(u128::from(MAX_TIMEOUT_MS)) as u64)
+		});
 		self
 	}
 
@@ -93,58 +94,9 @@ impl Goaway {
 	}
 }
 
-/// Sends this session's single GOAWAY.
-///
-/// Obtained from [`Session::drain`](crate::Session::drain).
-pub struct Producer {
-	trigger: kio::Producer<Option<Goaway>>,
-	/// Whether this side may name a redirect URI. A moq-transport client may not,
-	/// since it cannot tell a server to open connections (draft-19 sect 10.4).
-	redirect: bool,
-}
-
-impl Producer {
-	/// Send the GOAWAY, consuming the handle: a session may only send one.
-	///
-	/// The session must stay driven for the message to reach the wire. With
-	/// [`Goaway::timeout`] set, the driver force-closes the session once the
-	/// deadline passes, so awaiting [`Session::closed`](crate::Session::closed)
-	/// is how a caller observes the drain finishing either way. That holds on a
-	/// version with no GOAWAY message too, where the deadline is all the peer gets.
-	///
-	/// # Errors
-	///
-	/// Returns [`Error::ProtocolViolation`] when a moq-transport client names a
-	/// redirect URI, which the peer would be required to close the session over,
-	/// or when the URI exceeds the 8,192-byte wire cap.
-	///
-	/// Returns [`Error::Duplicate`] if this session already sent one. The wire
-	/// carries at most one either way, so the second message is dropped rather
-	/// than replacing the first, but the caller is told rather than left guessing.
-	pub fn send(self, goaway: Goaway) -> Result<()> {
-		if !self.redirect && !goaway.uri.is_empty() {
-			return Err(Error::ProtocolViolation);
-		}
-		// Both wires cap the URI, so sending a longer one would just get the session
-		// closed by the peer. Refuse it here, the one chokepoint both wires funnel
-		// through, rather than at each encoder.
-		if goaway.uri.len() > MAX_URI {
-			return Err(Error::ProtocolViolation);
-		}
-		// The session closing first is not an error: there is nothing left to drain.
-		if let Ok(mut state) = self.trigger.write() {
-			if state.is_some() {
-				return Err(Error::Duplicate);
-			}
-			*state = Some(goaway);
-		}
-		Ok(())
-	}
-}
-
 /// Observes the peer's GOAWAY.
 ///
-/// Obtained from [`Session::draining`](crate::Session::draining). Cheap to
+/// Obtained from `Session::draining`. Cheap to
 /// clone; every clone reports the same GOAWAY.
 #[derive(Clone)]
 pub struct Consumer {
@@ -152,14 +104,6 @@ pub struct Consumer {
 }
 
 impl Consumer {
-	/// The peer's GOAWAY, or `None` if it has not sent one.
-	///
-	/// The synchronous read behind [`recv`](Self::recv), for callers that only
-	/// want to know whether the session is draining.
-	pub fn peek(&self) -> Option<Goaway> {
-		self.state.read().clone()
-	}
-
 	/// Poll for the peer's GOAWAY.
 	///
 	/// `Ready(Err)` once the session closes without one, so a caller can stop
@@ -174,19 +118,14 @@ impl Consumer {
 			Poll::Pending => Poll::Pending,
 		}
 	}
-
-	/// Wait for the peer's GOAWAY, or `None` if the session closes without one.
-	pub async fn recv(&self) -> Option<Goaway> {
-		kio::wait(|waiter| self.poll(waiter)).await.ok()
-	}
 }
 
 /// The receive-side GOAWAY signal handed to a subscriber.
 ///
 /// Carries the flag and the channel together because a subscriber needs both: an
-/// atomic load before opening a request stream (the hot path, which is why the
-/// flag is not merely a read of the channel), and a wakeup for the per-source
-/// tasks, which have to react to a peer that drains and then goes quiet.
+/// atomic load when pricing each received announcement (the hot path, which is
+/// why the flag is not merely a read of the channel), and a wakeup for the
+/// per-source tasks, which have to react to a peer that drains and then goes quiet.
 #[derive(Clone)]
 pub(crate) struct GoingAway {
 	flag: Arc<AtomicBool>,
@@ -226,6 +165,73 @@ impl GoingAway {
 	}
 }
 
+/// Whether a session's routes rank as draining: the peer sent a GOAWAY, which lasts, or it
+/// went unheard for twice its PING interval, which clears once it is heard again.
+///
+/// A stale peer is demoted the way a draining one is, never closed: it still serves when
+/// nothing else does, and recovers its rank the moment it is heard.
+#[derive(Clone)]
+pub(crate) struct Draining {
+	pub going_away: GoingAway,
+	/// The peer's liveness, on a transport that probes it.
+	liveness: Option<kio::Consumer<crate::transport::Liveness>>,
+}
+
+impl Draining {
+	pub fn new(going_away: GoingAway, liveness: Option<kio::Consumer<crate::transport::Liveness>>) -> Self {
+		Self { going_away, liveness }
+	}
+
+	/// Whether the session's routes rank as draining now.
+	pub fn is_set(&self) -> bool {
+		self.going_away.is_set() || self.stale()
+	}
+
+	fn stale(&self) -> bool {
+		(self.liveness.as_ref()).is_some_and(|liveness| *liveness.read() == crate::transport::Liveness::Stale)
+	}
+
+	/// Ready with whether the session's routes rank as draining once that differs from `last`.
+	pub fn poll_changed(&self, waiter: &kio::Waiter, last: bool) -> Poll<bool> {
+		loop {
+			let stale = self.stale();
+			let now = self.going_away.poll(waiter).is_ready() || stale;
+			if now != last {
+				return Poll::Ready(now);
+			}
+			std::task::ready!(self.poll_stale(waiter, stale));
+		}
+	}
+
+	/// Ready with whether the peer is stale once that differs from `last`. Pending forever
+	/// on a transport that doesn't probe, or once the session ends.
+	pub fn poll_stale(&self, waiter: &kio::Waiter, last: bool) -> Poll<bool> {
+		let Some(liveness) = &self.liveness else {
+			return Poll::Pending;
+		};
+		let changed = liveness.poll(waiter, |now| {
+			let stale = **now == crate::transport::Liveness::Stale;
+			match stale != last {
+				true => Poll::Ready(stale),
+				false => Poll::Pending,
+			}
+		});
+		match changed {
+			Poll::Ready(Ok(stale)) => Poll::Ready(stale),
+			// The session ended, and the caller's own loop with it.
+			Poll::Ready(Err(_)) | Poll::Pending => Poll::Pending,
+		}
+	}
+}
+
+/// A detached signal for tests that build a subscriber without a session.
+#[cfg(test)]
+impl Default for Draining {
+	fn default() -> Self {
+		Self::new(GoingAway::default(), None)
+	}
+}
+
 /// A detached signal for tests that build a subscriber without a session. Its
 /// channel is already closed, so it never reports a GOAWAY.
 #[cfg(test)]
@@ -248,7 +254,7 @@ pub(crate) struct Protocol {
 	trigger: kio::Consumer<Option<Goaway>>,
 	/// Written by the driver's receive path when a GOAWAY is decoded.
 	received: kio::Producer<Option<Goaway>>,
-	/// Set alongside `received`; checked before opening new request streams.
+	/// Set alongside `received`; ranks this session's routes last.
 	pub going_away: GoingAway,
 }
 
@@ -258,7 +264,7 @@ impl Protocol {
 	/// # Errors
 	///
 	/// Returns [`Error::ProtocolViolation`] on a second GOAWAY, which both drafts
-	/// require the session be closed over (draft-19 sect 10.4). Keeping the first
+	/// require the session be closed over (draft-22 section 9.2). Keeping the first
 	/// payload instead would leave an observer acting on a URI the peer has since
 	/// replaced, with no way to tell.
 	pub fn record(&self, goaway: Goaway) -> Result<()> {
@@ -287,64 +293,47 @@ impl Protocol {
 	}
 }
 
-/// Enforces a sent GOAWAY's deadline: closes the session once it passes.
+/// The drain deadline, watched independently of the wire's send progress.
 ///
-/// The draft makes the deadline the sender's promise, not the peer's, so the
-/// driver arms this after the message hits the wire rather than making the
-/// caller hold a handle and await it.
-pub(crate) struct Enforce<S: crate::transport::poll::Session> {
-	session: S,
-	/// The armed deadline, or `None` when the GOAWAY carried no timeout (ready
-	/// immediately: there is nothing to enforce).
-	deadline: Option<(crate::runtime::Deadline<crate::time::Clock>, Duration)>,
+/// Armed from the instant of the driver poll that observes the send, which the
+/// send wakes. The queue's instant at the send itself is the driver's last poll,
+/// as stale as the session has been idle, so arming from it would cut the peer's
+/// window short.
+pub(crate) struct Deadline {
+	runtime: crate::clock::Deadlines,
+	trigger: Option<kio::Consumer<Option<Goaway>>>,
+	armed: Option<(crate::clock::Deadline, Duration)>,
 }
 
-impl<S: crate::transport::poll::Session> Enforce<S> {
-	pub fn new(runtime: &crate::time::Clock, session: S, timeout: Option<Duration>) -> Self {
-		Self {
-			session,
-			deadline: timeout.map(|timeout| (crate::runtime::Deadline::after(runtime, timeout), timeout)),
+impl Deadline {
+	/// Ready with the timeout once it expires, or without one if nothing is to enforce.
+	pub fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Option<Duration>> {
+		if let Some(trigger) = &self.trigger {
+			let timeout = match std::task::ready!(trigger.poll(waiter, |state| match &**state {
+				Some(goaway) => Poll::Ready(goaway.timeout),
+				None => Poll::Pending,
+			})) {
+				Ok(timeout) => timeout,
+				Err(_) => return Poll::Ready(None),
+			};
+			self.trigger = None;
+			self.armed = timeout.map(|timeout| (crate::clock::Deadline::after(&self.runtime, timeout), timeout));
 		}
-	}
-
-	/// Ready once the session closes on its own or the deadline passes (closing it).
-	pub fn poll(&mut self, waiter: &kio::Waiter) -> Poll<()> {
-		let Some((deadline, timeout)) = &mut self.deadline else {
-			return Poll::Ready(());
+		let Some((deadline, timeout)) = &mut self.armed else {
+			return Poll::Ready(None);
 		};
-
-		let mut cx = std::task::Context::from_waker(waiter.waker());
-		if self.session.poll_closed(&mut cx).is_ready() {
-			return Poll::Ready(());
-		}
 		std::task::ready!(deadline.poll(waiter));
-
-		tracing::warn!(?timeout, "peer did not leave before the GOAWAY deadline; closing");
-		self.session
-			.close(SessionError::GoawayTimeout.to_code(), &Error::GoawayTimeout.to_string());
-		Poll::Ready(())
+		Poll::Ready(Some(*timeout))
 	}
-}
-
-/// Enforce a sent GOAWAY's deadline: close the session once it passes.
-///
-/// The async form of [`Enforce`], for drivers that are still `async` themselves.
-pub(crate) async fn enforce<S: crate::transport::poll::Session>(
-	runtime: &crate::time::Clock,
-	session: &mut S,
-	timeout: Option<Duration>,
-) {
-	let mut enforce = Enforce::new(runtime, session.clone(), timeout);
-	kio::wait(|waiter| enforce.poll(waiter)).await
 }
 
 /// The halves held by the public [`crate::Session`].
 pub(crate) struct Handle {
-	/// Cloned into each [`Producer`] handed out by [`crate::Session::drain`].
+	/// Fired once by [`Self::send`].
 	trigger: kio::Producer<Option<Goaway>>,
 	/// Whether this side may name a redirect URI in its own GOAWAY.
 	redirect: bool,
-	/// Handed out by [`crate::Session::draining`].
+	/// Handed out by `crate::Session::draining`.
 	consumer: Consumer,
 }
 
@@ -377,13 +366,33 @@ impl Handle {
 		(handle, protocol)
 	}
 
-	/// A send half. Handing one out is always allowed; sending twice is what
-	/// [`Producer::send`] refuses, so a caller never has to ask whether the slot
-	/// is still free before deciding how to shut down.
-	pub fn producer(&self) -> Producer {
-		Producer {
-			trigger: self.trigger.clone(),
-			redirect: self.redirect,
+	/// Send this session's GOAWAY; see `crate::Session::goaway`.
+	pub fn send(&self, goaway: Goaway) -> Result<()> {
+		if !self.redirect && !goaway.uri.is_empty() {
+			return Err(Error::ProtocolViolation);
+		}
+		// Both wires cap the URI, so sending a longer one would just get the session
+		// closed by the peer. Refuse it here, the one chokepoint both wires funnel
+		// through, rather than at each encoder.
+		if goaway.uri.len() > MAX_URI {
+			return Err(Error::ProtocolViolation);
+		}
+		// The session closing first is not an error: there is nothing left to drain.
+		if let Ok(mut state) = self.trigger.write() {
+			if state.is_some() {
+				return Err(Error::Duplicate);
+			}
+			*state = Some(goaway);
+		}
+		Ok(())
+	}
+
+	/// Watch the local deadline on the driver's `runtime` without holding up the protocol's writes.
+	pub fn deadline(&self, runtime: &crate::clock::Deadlines) -> Deadline {
+		Deadline {
+			runtime: runtime.clone(),
+			trigger: Some(self.trigger.consume()),
+			armed: None,
 		}
 	}
 
@@ -391,11 +400,41 @@ impl Handle {
 	pub fn consumer(&self) -> Consumer {
 		self.consumer.clone()
 	}
+
+	/// Whether either side sent a GOAWAY, so the session is draining.
+	pub fn draining(&self) -> bool {
+		self.trigger.read().is_some() || self.consumer.state.read().is_some()
+	}
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// A session idle since its last poll still gives the peer the full timeout:
+	/// the window opens at the poll that observes the send, not the stale last one.
+	#[test]
+	fn an_idle_session_gives_the_peer_the_whole_timeout() {
+		let runtime = crate::clock::Deadlines::new(crate::clock::Instant::ZERO);
+		let (handle, _protocol) = Handle::new(true);
+		let mut deadline = handle.deadline(&runtime);
+		let waiter = kio::Waiter::noop();
+		assert!(deadline.poll(&waiter).is_pending());
+
+		handle
+			.send(Goaway::new().with_timeout(Some(Duration::from_secs(1))))
+			.unwrap();
+		let sent = crate::clock::Instant::ZERO.saturating_add(Duration::from_secs(5));
+		runtime.advance(sent);
+		assert!(deadline.poll(&waiter).is_pending());
+		runtime.advance(
+			sent.saturating_add(Duration::from_secs(1))
+				.saturating_sub(Duration::from_nanos(1)),
+		);
+		assert!(deadline.poll(&waiter).is_pending());
+		runtime.advance(sent.saturating_add(Duration::from_secs(1)));
+		assert_eq!(deadline.poll(&waiter), Poll::Ready(Some(Duration::from_secs(1))));
+	}
 
 	/// A session sends at most one GOAWAY. Handing out the handle is always
 	/// allowed, so a caller never has to ask whether the slot is free; sending
@@ -404,15 +443,9 @@ mod tests {
 	fn only_the_first_send_wins() {
 		let (handle, protocol) = Handle::new(true);
 
-		handle
-			.producer()
-			.send(Goaway::redirect("https://first.example/"))
-			.unwrap();
+		handle.send(Goaway::redirect("https://first.example/")).unwrap();
 
-		let err = handle
-			.producer()
-			.send(Goaway::redirect("https://second.example/"))
-			.unwrap_err();
+		let err = handle.send(Goaway::redirect("https://second.example/")).unwrap_err();
 		assert!(matches!(err, Error::Duplicate));
 
 		assert_eq!(
@@ -428,7 +461,6 @@ mod tests {
 	fn client_redirect_is_refused() {
 		let (handle, _protocol) = Handle::new(false);
 		let err = handle
-			.producer()
 			.send(Goaway {
 				uri: "https://elsewhere.example/".to_string(),
 				..Default::default()
@@ -438,20 +470,35 @@ mod tests {
 
 		// An empty URI ("I am going away") is still allowed.
 		let (handle, _protocol) = Handle::new(false);
-		handle.producer().send(Goaway::default()).unwrap();
+		handle.send(Goaway::default()).unwrap();
 	}
 
 	#[test]
 	fn timeout_matches_wire_milliseconds() {
-		assert_eq!(Goaway::new().with_timeout(Duration::ZERO).timeout(), None);
+		assert_eq!(Goaway::new().with_timeout(None).timeout(), None);
 		assert_eq!(
-			Goaway::new().with_timeout(Duration::from_micros(1)).timeout(),
+			Goaway::new().with_timeout(Some(Duration::ZERO)).timeout(),
+			Some(Duration::ZERO)
+		);
+		assert_eq!(
+			Goaway::new().with_timeout(Some(Duration::from_micros(1))).timeout(),
 			Some(Duration::from_millis(1))
 		);
 		assert_eq!(
-			Goaway::new().with_timeout(Duration::MAX).timeout(),
+			Goaway::new().with_timeout(Some(Duration::MAX)).timeout(),
 			Some(Duration::from_millis(MAX_TIMEOUT_MS))
 		);
+	}
+
+	/// A zero timeout closes the session at once, not never.
+	#[test]
+	fn a_zero_timeout_closes_at_once() {
+		let runtime = crate::clock::Deadlines::new(crate::clock::Instant::ZERO);
+		let (handle, _protocol) = Handle::new(true);
+		let mut deadline = handle.deadline(&runtime);
+		let waiter = kio::Waiter::noop();
+		handle.send(Goaway::new().with_timeout(Some(Duration::ZERO))).unwrap();
+		assert_eq!(deadline.poll(&waiter), Poll::Ready(Some(Duration::ZERO)));
 	}
 
 	/// A URI past the wire cap is refused at the send chokepoint rather than
@@ -459,15 +506,11 @@ mod tests {
 	#[test]
 	fn oversized_uri_is_refused() {
 		let (handle, _protocol) = Handle::new(true);
-		let err = handle
-			.producer()
-			.send(Goaway::redirect("x".repeat(MAX_URI + 1)))
-			.unwrap_err();
+		let err = handle.send(Goaway::redirect("x".repeat(MAX_URI + 1))).unwrap_err();
 		assert!(matches!(err, Error::ProtocolViolation));
 
 		let (handle, _protocol) = Handle::new(true);
 		handle
-			.producer()
 			.send(Goaway::redirect("x".repeat(MAX_URI)))
 			.expect("exactly at the cap is fine");
 	}
@@ -481,12 +524,12 @@ mod tests {
 		assert!(matches!(err, Error::ProtocolViolation));
 	}
 
-	/// The consumer reports the recorded GOAWAY both synchronously and by polling.
-	#[tokio::test]
-	async fn consumer_observes_the_recorded_goaway() {
+	/// The consumer reports the recorded GOAWAY once it arrives.
+	#[test]
+	fn consumer_observes_the_recorded_goaway() {
 		let (handle, protocol) = Handle::new(true);
 		let consumer = handle.consumer();
-		assert_eq!(consumer.peek(), None);
+		assert!(consumer.poll(&kio::Waiter::noop()).is_pending());
 
 		let goaway = Goaway {
 			uri: "https://elsewhere.example/".to_string(),
@@ -494,17 +537,22 @@ mod tests {
 		};
 		protocol.record(goaway.clone()).unwrap();
 
-		assert_eq!(consumer.peek(), Some(goaway.clone()));
-		assert_eq!(consumer.recv().await, Some(goaway));
+		let Poll::Ready(Ok(received)) = consumer.poll(&kio::Waiter::noop()) else {
+			panic!("the recorded GOAWAY");
+		};
+		assert_eq!(received, goaway);
 	}
 
-	/// A session that closes without a GOAWAY resolves `recv` rather than parking
+	/// A session that closes without a GOAWAY resolves the poll rather than parking
 	/// forever, so a caller watching for one can stop.
-	#[tokio::test]
-	async fn recv_resolves_when_the_session_closes() {
+	#[test]
+	fn poll_resolves_when_the_session_closes() {
 		let (handle, protocol) = Handle::new(true);
 		let consumer = handle.consumer();
 		drop(protocol);
-		assert_eq!(consumer.recv().await, None);
+		assert!(matches!(
+			consumer.poll(&kio::Waiter::noop()),
+			Poll::Ready(Err(Error::Closed))
+		));
 	}
 }

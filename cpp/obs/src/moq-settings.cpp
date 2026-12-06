@@ -2,12 +2,11 @@
 #include "moq-settings.h"
 #include "logger.h"
 
-#include <algorithm>
+#include <chrono>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <vector>
-
-#include "moq.h"
 
 namespace MoQSettings {
 
@@ -31,80 +30,117 @@ constexpr const char *BACKOFF_TIMEOUT = "backoff_timeout_ms";
 
 constexpr const char *QUIC_CONGESTION_CONTROL = "quic_congestion_control";
 constexpr const char *QUIC_MAX_STREAMS = "quic_max_streams";
+constexpr const char *QUIC_IDLE_TIMEOUT_MODE = "quic_idle_timeout";
 constexpr const char *QUIC_IDLE_TIMEOUT = "quic_idle_timeout_ms";
-constexpr const char *QUIC_KEEP_ALIVE = "quic_keep_alive_ms";
+// The released storage key, kept so an interval saved before the rename still applies.
+constexpr const char *QUIC_PING_INTERVAL = "quic_keep_alive_ms";
 constexpr const char *QUIC_GSO = "quic_gso";
 constexpr const char *QUIC_MTU_DISCOVERY = "quic_mtu_discovery";
 constexpr const char *QUIC_QLOG = "quic_qlog";
+constexpr const char *QUIC_KEYLOG = "quic_keylog";
 
 constexpr const char *WEBSOCKET_ENABLED = "websocket_enabled";
 constexpr const char *WEBSOCKET_DELAY = "websocket_delay_ms";
 
-// Read a string setting, returning nullptr when it's unset or empty. libmoq's optional
-// string setters take exactly that: NULL means "leave at the default".
+// Read a string setting, returning nullptr when it's unset or empty, which leaves the
+// knob at the library default.
 const char *OptionalString(obs_data_t *settings, const char *key)
 {
 	const char *value = obs_data_get_string(settings, key);
 	return (value && *value) ? value : nullptr;
 }
 
-// Resolve a tri-state choice (AUTO / "on" / "off") into an override, if any.
-bool TriState(obs_data_t *settings, const char *key, bool *out)
+// Keep the first reason a setting can't be applied, so Configure reports the earliest.
+void Refuse(std::string &error, std::string reason)
+{
+	if (error.empty())
+		error = std::move(reason);
+}
+
+// Resolve a tri-state choice (AUTO / "on" / "off") into an override, or nothing to leave
+// the choice to the transport. Any other stored value is refused.
+std::optional<bool> TriState(obs_data_t *settings, const char *key, std::string &error)
 {
 	const char *value = OptionalString(settings, key);
 	if (!value)
+		return std::nullopt;
+	if (strcmp(value, "on") == 0)
+		return true;
+	if (strcmp(value, "off") == 0)
 		return false;
-	*out = strcmp(value, "on") == 0;
-	return true;
+	Refuse(error, std::string("unknown ") + key + ": " + value);
+	return std::nullopt;
 }
 
-// Read an integer setting inside the range declared by its Field. Scene collections
-// are editable JSON, so the widget bounds alone do not protect the unsigned C API.
-uint64_t Amount(obs_data_t *settings, const char *key)
+// A library default as the milliseconds the UI edits. moq-ffi reports every duration
+// this table shows; one it stops reporting reads as zero and is logged.
+template<typename Duration> long long Millis(const std::optional<Duration> &duration, const char *key)
+{
+	if (!duration) {
+		LOG_ERROR("moq-ffi reported no default for %s", key);
+		return 0;
+	}
+	return static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(*duration).count());
+}
+
+// The idle timeout mode that applies QUIC_IDLE_TIMEOUT to every transport; AUTO leaves each
+// transport at its own default.
+constexpr const char *IDLE_TIMEOUT_CUSTOM = "custom";
+
+// What releases before QUIC_IDLE_TIMEOUT_MODE showed, and so stored, for the library default.
+constexpr long long LEGACY_IDLE_TIMEOUT_DEFAULT_MS = 10000;
+
+// The stored idle timeout mode, or for settings saved before it existed, the one they meant:
+// custom unless the stored timeout is absent or the default those releases showed.
+const char *IdleTimeoutMode(obs_data_t *settings)
+{
+	if (obs_data_has_user_value(settings, QUIC_IDLE_TIMEOUT_MODE))
+		return obs_data_get_string(settings, QUIC_IDLE_TIMEOUT_MODE);
+	if (obs_data_has_user_value(settings, QUIC_IDLE_TIMEOUT) &&
+	    obs_data_get_int(settings, QUIC_IDLE_TIMEOUT) != LEGACY_IDLE_TIMEOUT_DEFAULT_MS)
+		return IDLE_TIMEOUT_CUSTOM;
+	return AUTO;
+}
+
+// The idle timeout modes, labeled with each transport's default from the library. Option
+// borrows its pointers, so the label lives as long as the field table.
+std::vector<Option> IdleTimeoutOptions()
+{
+	static const std::string automatic = [] {
+		const moq::IdleTimeouts d = moq::idle_timeout_defaults();
+		const auto ms = [](auto duration) {
+			return std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(duration).count());
+		};
+		return "Per transport (QUIC " + ms(d.quic) + " ms, WebSocket " + ms(d.qmux) + " ms)";
+	}();
+	return {{automatic.c_str(), AUTO}, {"Custom", IDLE_TIMEOUT_CUSTOM}};
+}
+
+// Read an integer setting, refusing one outside the range its Field declares. Scene
+// collections are editable JSON, so the widget bounds alone do not protect the unsigned
+// API, and clamping would turn a malformed value into a different setting: a negative
+// timeout into "wait forever".
+uint64_t Amount(obs_data_t *settings, const char *key, std::string &error)
 {
 	const long long value = obs_data_get_int(settings, key);
 	for (const Field &field : Fields()) {
-		if (strcmp(field.key, key) == 0)
-			return static_cast<uint64_t>(std::clamp(value, field.min, field.max));
+		if (strcmp(field.key, key) != 0)
+			continue;
+		if (value < field.min || value > field.max) {
+			Refuse(error, std::string(key) + " out of range: " + std::to_string(value));
+			return 0;
+		}
+		return static_cast<uint64_t>(value);
 	}
 
-	LOG_ERROR("Advanced integer setting has no Field: %s", key);
+	Refuse(error, std::string("advanced integer setting has no field: ") + key);
 	return 0;
 }
 
-// Enumerate a libmoq capability into menu options. The names live beside the caller's
-// static field table because Option borrows their pointers.
-std::vector<Option> CapabilityOptions(int (*enumerate)(moq_string *, size_t), const char *automatic,
-				      std::vector<std::string> &names)
+// Read a millisecond setting through Amount.
+std::chrono::milliseconds Milliseconds(obs_data_t *settings, const char *key, std::string &error)
 {
-	std::vector<Option> options = {{automatic, AUTO}};
-
-	int count = enumerate(nullptr, 0);
-	if (count <= 0)
-		return options;
-
-	std::vector<moq_string> raw(static_cast<size_t>(count));
-	const int reported = enumerate(raw.data(), raw.size());
-	if (reported < 0)
-		return options;
-	const size_t written = std::min(raw.size(), static_cast<size_t>(reported));
-
-	names.clear();
-	names.reserve(written);
-	for (size_t i = 0; i < written; ++i)
-		names.emplace_back(raw[i].data, raw[i].len);
-
-	for (const std::string &name : names)
-		options.push_back({name.c_str(), name.c_str()});
-	return options;
-}
-
-// The protocol versions this build of libmoq offers, so the menu can't drift from what
-// a dial accepts.
-std::vector<Option> VersionOptions()
-{
-	static std::vector<std::string> names;
-	return CapabilityOptions(moq_versions, "Automatic (offer all)", names);
+	return std::chrono::milliseconds(static_cast<std::chrono::milliseconds::rep>(Amount(settings, key, error)));
 }
 
 // Shorthands so the table below reads as data rather than aggregate initializers.
@@ -146,60 +182,16 @@ std::vector<Option> AutoOnOff()
 	return {{"Automatic", AUTO}, {"Enabled", "on"}, {"Disabled", "off"}};
 }
 
-// libmoq's own defaults, so the table below doesn't repeat numbers that live in
-// moq-tokio and drift the moment one is retuned. Same reason Fields() reads the
-// version list from moq_versions instead of listing drafts.
-//
-// moq_client_defaults reports them in one shot. Local to the plugin rather than a
-// libmoq type, since the UI edits signed integers.
-struct DefaultValues {
-	long long connect_timeout_ms = 0;
-	long long failover_delay_ms = 0;
-	long long backoff_initial_ms = 0;
-	long long backoff_max_ms = 0;
-	long long backoff_timeout_ms = 0;
-	long long quic_max_streams = 0;
-	long long quic_idle_timeout_ms = 0;
-	long long quic_keep_alive_ms = 0;
-	long long websocket_delay_ms = 0;
-	bool websocket_enabled = false;
-	bool loaded = false;
-};
-
-// The library's defaults, read once. A failure leaves `loaded` false, which
-// BuildConfig refuses on rather than writing zeros into a scene collection.
-const DefaultValues &LibraryDefaults()
+// The protocol versions this build offers, so the menu can't drift from what a dial
+// accepts. Option borrows its pointers, so the names live as long as the field table.
+std::vector<Option> VersionOptions()
 {
-	static const DefaultValues defaults = [] {
-		DefaultValues d;
+	static const std::vector<std::string> names = moq::versions();
 
-		const moq_client_config config = moq_client_defaults();
-
-		// Every knob the UI edits must be one libmoq reports a default for, or the
-		// field would be built around a zero nobody chose.
-		if (!config.has_connect_timeout || !config.has_failover_delay || !config.has_backoff_initial ||
-		    !config.has_backoff_max || !config.has_backoff_timeout || !config.has_quic_max_streams ||
-		    !config.has_quic_idle_timeout || !config.has_websocket_enabled) {
-			LOG_ERROR("libmoq reported an incomplete set of defaults");
-			return d;
-		}
-
-		d.connect_timeout_ms = (long long)(config.connect_timeout_us / 1000);
-		d.failover_delay_ms = (long long)(config.failover_delay_us / 1000);
-		d.backoff_initial_ms = (long long)(config.backoff_initial_us / 1000);
-		d.backoff_max_ms = (long long)(config.backoff_max_us / 1000);
-		d.backoff_timeout_ms = (long long)(config.backoff_timeout_us / 1000);
-		d.quic_max_streams = (long long)config.quic_max_streams;
-		d.quic_idle_timeout_ms = (long long)(config.quic_idle_timeout_us / 1000);
-		// Absent means "no keep-alive", which the UI shows as zero.
-		d.quic_keep_alive_ms = config.has_quic_keep_alive ? (long long)(config.quic_keep_alive_us / 1000) : 0;
-		d.websocket_delay_ms = config.has_websocket_delay ? (long long)(config.websocket_delay_us / 1000) : 0;
-		d.websocket_enabled = config.websocket_enabled;
-		d.loaded = true;
-		return d;
-	}();
-
-	return defaults;
+	std::vector<Option> options = {{"Automatic (offer all)", AUTO}};
+	for (const std::string &name : names)
+		options.push_back({name.c_str(), name.c_str()});
+	return options;
 }
 
 } // namespace
@@ -207,7 +199,9 @@ const DefaultValues &LibraryDefaults()
 const std::vector<Field> &Fields()
 {
 	static const std::vector<Field> fields = [] {
-		const DefaultValues &d = LibraryDefaults();
+		// The library's own defaults, so the table doesn't repeat numbers that drift the
+		// moment one is retuned.
+		const moq::ClientConfig d = moq::client_defaults();
 		std::vector<Field> f;
 
 		// Protocol. Editable so a work-in-progress draft, which is never offered by
@@ -217,11 +211,12 @@ const std::vector<Field> &Fields()
 		f.push_back(Text(BIND, "Bind address",
 				 "Local UDP address to send from, e.g. 192.0.2.7:0 to pin the outgoing "
 				 "interface. Leave empty for any."));
-		f.push_back(Number(CONNECT_TIMEOUT, "Connect timeout (ms)", d.connect_timeout_ms, 0, 600000, 1000,
+		f.push_back(Number(CONNECT_TIMEOUT, "Connect timeout (ms)", Millis(d.timeout, CONNECT_TIMEOUT), 0,
+				   600000, 1000,
 				   "How long one connection attempt may take, dial and handshake together. "
 				   "0 waits forever."));
-		f.push_back(Number(FAILOVER_DELAY, "Happy Eyeballs delay (ms)", d.failover_delay_ms, 0, 10000, 50,
-				   "How long to wait before also trying the next address DNS returned."));
+		f.push_back(Number(FAILOVER_DELAY, "Happy Eyeballs delay (ms)", Millis(d.race, FAILOVER_DELAY), 0,
+				   10000, 50, "How long to wait before also trying the next address DNS returned."));
 
 		// TLS.
 		f.push_back(Toggle(TLS_DISABLE_VERIFY, "Skip certificate verification", false,
@@ -240,45 +235,56 @@ const std::vector<Field> &Fields()
 				 "URL, so a relay can be reached by IP."));
 
 		// Reconnect.
-		f.push_back(Number(BACKOFF_INITIAL, "Reconnect delay (ms)", d.backoff_initial_ms, 1, 60000, 100,
-				   "Delay before the first reconnect attempt; it grows from here."));
-		f.push_back(Number(BACKOFF_MAX, "Reconnect delay cap (ms)", d.backoff_max_ms, 1, 600000, 1000,
-				   "Ceiling on the growing reconnect delay."));
-		f.push_back(Number(BACKOFF_TIMEOUT, "Give up after (ms)", d.backoff_timeout_ms, 0, 3600000, 1000,
-				   "Total time to keep retrying before the stream fails. Also how long the "
-				   "broadcast lingers for viewers across the gap. 0 retries forever."));
+		f.push_back(Number(BACKOFF_INITIAL, "Reconnect delay (ms)", Millis(d.backoff.initial, BACKOFF_INITIAL),
+				   1, 60000, 100, "Delay before the first reconnect attempt; it grows from here."));
+		f.push_back(Number(BACKOFF_MAX, "Reconnect delay cap (ms)", Millis(d.backoff.max, BACKOFF_MAX), 1,
+				   600000, 1000, "Ceiling on the growing reconnect delay."));
+		// The library's default never gives up, which this field spells as 0.
+		f.push_back(Number(BACKOFF_TIMEOUT, "Give up after (ms)",
+				   d.backoff.timeout ? Millis(d.backoff.timeout, BACKOFF_TIMEOUT) : 0, 0, 3600000, 1000,
+				   "Total time to keep reconnecting after a drop before the stream fails. 0 retries "
+				   "forever. A first connect that reaches no server fails the stream at once."));
 
 		// QUIC transport.
-		f.push_back(Choose(
-			QUIC_CONGESTION_CONTROL, "Congestion control",
-			{{"Automatic", AUTO}, {"Delay-based (BBR)", "delay"}, {"Loss-based (CUBIC)", "loss"}}, false,
-			"Delay-based keeps queues short and the send rate steady enough for an "
-			"encoder to track. Loss-based chases throughput instead."));
-		f.push_back(Number(QUIC_MAX_STREAMS, "Max concurrent streams", d.quic_max_streams, 1, 65536, 1,
+		f.push_back(Choose(QUIC_CONGESTION_CONTROL, "Congestion control",
+				   {{"Automatic", AUTO}, {"BBR", "bbr"}, {"CUBIC", "cubic"}}, false,
+				   "BBR, the default, keeps queues short and the send rate steady enough for an "
+				   "encoder to track. CUBIC chases throughput instead."));
+		f.push_back(Number(QUIC_MAX_STREAMS, "Max concurrent streams",
+				   static_cast<long long>(d.quic.max_streams.value_or(0)), 1, 65536, 1,
 				   "MoQ opens a stream per group, so a busy publisher wants this high."));
-		f.push_back(Number(QUIC_IDLE_TIMEOUT, "Idle timeout (ms)", d.quic_idle_timeout_ms, 0, 600000, 1000,
-				   "How long an idle connection survives before it is dropped."));
-		f.push_back(Number(QUIC_KEEP_ALIVE, "Keep-alive interval (ms)", d.quic_keep_alive_ms, 0, 60000, 100,
-				   "0 disables the keep-alive pings."));
+		f.push_back(Choose(QUIC_IDLE_TIMEOUT_MODE, "Idle timeout", IdleTimeoutOptions(), false,
+				   "How long an idle connection survives before it is dropped. Per transport "
+				   "gives the WebSocket fallback longer, since its probes wait behind TCP's "
+				   "retransmits; Custom applies the value below to both."));
+		f.push_back(Number(
+			QUIC_IDLE_TIMEOUT, "Custom idle timeout (ms)",
+			std::chrono::duration_cast<std::chrono::milliseconds>(moq::idle_timeout_defaults().quic).count(),
+			0, 600000, 1000,
+			"The idle timeout over QUIC and the WebSocket fallback alike, when Idle "
+			"timeout is Custom. 0 never drops an idle connection locally."));
+		f.push_back(Number(QUIC_PING_INTERVAL, "PING interval (ms)", 0, 0, 60000, 100,
+				   "0 derives the interval from the effective idle timeout."));
 		f.push_back(Choose(QUIC_GSO, "UDP segmentation offload", AutoOnOff(), false,
 				   "Batches sends into one syscall. Turn it off if large sends vanish; some "
 				   "NICs and middleboxes mangle segmented packets."));
 		f.push_back(Choose(QUIC_MTU_DISCOVERY, "Path MTU discovery", AutoOnOff(), false,
 				   "Probe the path so packets use the largest size it allows. Turn it "
 				   "off if discovery itself causes drops."));
-		// Only when this build can capture: setting a directory without support
-		// fails the dial, so offering it would be a control that only breaks things.
-		if (moq_qlog_supported()) {
-			f.push_back(Directory(QUIC_QLOG, "qlog directory",
-					      "Write QUIC connection traces here for diagnosing stalls. Leave "
-					      "empty to disable; the files get large."));
-		}
+		f.push_back(Directory(QUIC_QLOG, "qlog directory",
+				      "Write QUIC connection traces here for diagnosing stalls. Leave "
+				      "empty to disable; the files get large."));
+		f.push_back(Toggle(QUIC_KEYLOG, "TLS key log", false,
+				   "Write TLS session secrets to the file the SSLKEYLOGFILE environment "
+				   "variable names, to decrypt a packet capture. Anyone holding that file "
+				   "can read the stream. Going live fails if SSLKEYLOGFILE is unset."));
 
 		// WebSocket fallback.
-		f.push_back(Toggle(WEBSOCKET_ENABLED, "WebSocket fallback", d.websocket_enabled,
+		f.push_back(Toggle(WEBSOCKET_ENABLED, "WebSocket fallback", d.websocket.enabled.value_or(true),
 				   "Race a WebSocket connection against QUIC so a network that blocks UDP "
 				   "still goes live. Turn it off to measure the QUIC path alone."));
-		f.push_back(Number(WEBSOCKET_DELAY, "WebSocket fallback delay (ms)", d.websocket_delay_ms, 0, 10000, 50,
+		f.push_back(Number(WEBSOCKET_DELAY, "WebSocket fallback delay (ms)",
+				   Millis(d.websocket.delay, WEBSOCKET_DELAY), 0, 10000, 50,
 				   "How long QUIC gets a head start before the WebSocket attempt joins in."));
 
 		return f;
@@ -307,6 +313,13 @@ void Defaults(obs_data_t *settings)
 			break;
 		}
 	}
+}
+
+void Migrate(obs_data_t *settings)
+{
+	// A controller can still update the legacy timeout until a mode is explicitly selected.
+	if (!obs_data_has_user_value(settings, QUIC_IDLE_TIMEOUT_MODE))
+		obs_data_set_default_string(settings, QUIC_IDLE_TIMEOUT_MODE, IdleTimeoutMode(settings));
 }
 
 void AddProperties(obs_properties_t *props)
@@ -351,108 +364,76 @@ void AddProperties(obs_properties_t *props)
 	obs_properties_add_group(props, ENABLED, "Advanced", OBS_GROUP_CHECKABLE, group);
 }
 
-bool BuildConfig(obs_data_t *settings, Config *out)
+std::string Configure(obs_data_t *settings, moq::ClientConfig &config)
 {
-	*out = Config{};
 	if (!settings || !obs_data_get_bool(settings, ENABLED))
-		return true; // advanced off: Pointer() stays NULL, so the dial uses the defaults
+		return {}; // advanced off: the client keeps the library defaults
 
-	// Every numeric field defaulted to zero, so the settings on hand describe a config
-	// nobody chose. Refusing beats dialing with a 0ms idle timeout the user never asked
-	// for. LibraryDefaults() already logged why.
-	if (!LibraryDefaults().loaded) {
-		LOG_ERROR("Advanced settings unavailable: libmoq did not report its defaults");
-		return false;
+	std::string error;
+
+	if (const char *version = OptionalString(settings, VERSION))
+		config.versions = {version};
+	if (const char *bind = OptionalString(settings, BIND))
+		config.bind = bind;
+	// These fields spell "off" as 0, which the library refuses: it takes a separate flag.
+	if (const auto timeout = Milliseconds(settings, CONNECT_TIMEOUT, error); timeout.count() != 0)
+		config.timeout = timeout;
+	else
+		config.timeout_unlimited = true;
+	config.race = Milliseconds(settings, FAILOVER_DELAY, error);
+
+	if (obs_data_get_bool(settings, TLS_DISABLE_VERIFY))
+		config.tls.insecure = true;
+	if (const char *fingerprint = OptionalString(settings, TLS_FINGERPRINT))
+		config.tls.fingerprints = {fingerprint};
+	if (const char *root = OptionalString(settings, TLS_ROOT))
+		config.tls.roots = {root};
+	if (const char *host_name = OptionalString(settings, TLS_HOST_NAME))
+		config.tls.host_name = host_name;
+
+	config.backoff.initial = Milliseconds(settings, BACKOFF_INITIAL, error);
+	config.backoff.max = Milliseconds(settings, BACKOFF_MAX, error);
+	// 0 here means never give up, which the library spells as no timeout: its zero gives up
+	// at the first failure.
+	if (const auto timeout = Milliseconds(settings, BACKOFF_TIMEOUT, error); timeout.count() != 0)
+		config.backoff.timeout = timeout;
+
+	// Automatic leaves the tri-states and the congestion control unset, which keeps the
+	// library default. A scene saved with a released family name (`delay`, `loss`) is
+	// refused rather than mapped, and the message tells the user how to fix it.
+	if (const char *algorithm = OptionalString(settings, QUIC_CONGESTION_CONTROL)) {
+		if (strcmp(algorithm, "bbr") == 0)
+			config.quic.congestion_control = moq::CongestionControl::bbr();
+		else if (strcmp(algorithm, "cubic") == 0)
+			config.quic.congestion_control = moq::CongestionControl::cubic();
+		else
+			Refuse(error, std::string("congestion control '") + algorithm +
+					      "' is not supported: pick BBR or CUBIC for Congestion control in "
+					      "the output's Advanced settings");
 	}
-
-	out->enabled = true;
-	moq_client_config &config = out->value;
-
-	// Each string is copied into `out` first, so the pointer libmoq reads at dial
-	// time survives this function and the settings object it came from.
-	auto borrow = [](const char *value, std::string *storage, const char **ptr, uintptr_t *len) {
-		if (!value)
-			return;
-		*storage = value;
-		*ptr = storage->c_str();
-		*len = storage->size();
-	};
-
-	if (const char *version = OptionalString(settings, VERSION)) {
-		out->version = version;
-		out->version_item = {out->version.c_str(), out->version.size()};
-		config.versions = &out->version_item;
-		config.versions_len = 1;
+	config.quic.max_streams = Amount(settings, QUIC_MAX_STREAMS, error);
+	// Per transport leaves the idle timeout unset, so each transport keeps its own default.
+	const char *idle_mode = IdleTimeoutMode(settings);
+	if (strcmp(idle_mode, IDLE_TIMEOUT_CUSTOM) == 0) {
+		if (const auto idle = Milliseconds(settings, QUIC_IDLE_TIMEOUT, error); idle.count() != 0)
+			config.quic.idle_timeout = idle;
+		else
+			config.quic.idle_timeout_unlimited = true;
+	} else if (strcmp(idle_mode, AUTO) != 0) {
+		Refuse(error, std::string("unknown ") + QUIC_IDLE_TIMEOUT_MODE + ": " + idle_mode);
 	}
+	// 0 derives the interval, which the library spells as unset.
+	if (const auto ping = Milliseconds(settings, QUIC_PING_INTERVAL, error); ping.count() != 0)
+		config.quic.ping_interval = ping;
+	config.quic.gso = TriState(settings, QUIC_GSO, error);
+	config.quic.mtu_discovery = TriState(settings, QUIC_MTU_DISCOVERY, error);
+	if (const char *qlog = OptionalString(settings, QUIC_QLOG))
+		config.quic.qlog = qlog;
+	config.quic.keylog = obs_data_get_bool(settings, QUIC_KEYLOG);
 
-	borrow(OptionalString(settings, BIND), &out->bind, &config.bind, &config.bind_len);
-
-	config.connect_timeout_us = (uint64_t)Amount(settings, CONNECT_TIMEOUT) * 1000;
-	config.has_connect_timeout = true;
-	config.failover_delay_us = (uint64_t)Amount(settings, FAILOVER_DELAY) * 1000;
-	config.has_failover_delay = true;
-
-	config.tls_disable_verify = obs_data_get_bool(settings, TLS_DISABLE_VERIFY);
-
-	if (const char *fingerprint = OptionalString(settings, TLS_FINGERPRINT)) {
-		out->fingerprint = fingerprint;
-		out->fingerprint_item = {out->fingerprint.c_str(), out->fingerprint.size()};
-		config.tls_fingerprints = &out->fingerprint_item;
-		config.tls_fingerprints_len = 1;
-	}
-
-	if (const char *root = OptionalString(settings, TLS_ROOT)) {
-		out->root = root;
-		out->root_item = {out->root.c_str(), out->root.size()};
-		config.tls_roots = &out->root_item;
-		config.tls_roots_len = 1;
-	}
-
-	borrow(OptionalString(settings, TLS_HOST_NAME), &out->host_name, &config.tls_host_name,
-	       &config.tls_host_name_len);
-
-	config.backoff_initial_us = (uint64_t)Amount(settings, BACKOFF_INITIAL) * 1000;
-	config.has_backoff_initial = true;
-	config.backoff_max_us = (uint64_t)Amount(settings, BACKOFF_MAX) * 1000;
-	config.has_backoff_max = true;
-	config.backoff_timeout_us = (uint64_t)Amount(settings, BACKOFF_TIMEOUT) * 1000;
-	config.has_backoff_timeout = true;
-
-	config.quic_max_streams = (uint64_t)Amount(settings, QUIC_MAX_STREAMS);
-	config.has_quic_max_streams = true;
-	config.quic_idle_timeout_us = (uint64_t)Amount(settings, QUIC_IDLE_TIMEOUT) * 1000;
-	config.has_quic_idle_timeout = true;
-	config.quic_keep_alive_us = (uint64_t)Amount(settings, QUIC_KEEP_ALIVE) * 1000;
-	config.has_quic_keep_alive = true;
-
-	// The tri-states stay unset when the user left them on Automatic, which is what
-	// keeps the transport free to pick. That is exactly what the has_* flag carries.
-	bool toggle = false;
-	if (TriState(settings, QUIC_GSO, &toggle)) {
-		config.quic_gso = toggle;
-		config.has_quic_gso = true;
-	}
-
-	if (TriState(settings, QUIC_MTU_DISCOVERY, &toggle)) {
-		config.quic_mtu_discovery = toggle;
-		config.has_quic_mtu_discovery = true;
-	}
-
-	borrow(OptionalString(settings, QUIC_CONGESTION_CONTROL), &out->congestion, &config.quic_congestion_control,
-	       &config.quic_congestion_control_len);
-
-	// A scene collection written by a qlog-capable build keeps the key even where the
-	// field is hidden, and applying it there would fail the dial for a setting the user
-	// can no longer see, let alone clear.
-	borrow(moq_qlog_supported() ? OptionalString(settings, QUIC_QLOG) : nullptr, &out->qlog, &config.quic_qlog,
-	       &config.quic_qlog_len);
-
-	config.websocket_enabled = obs_data_get_bool(settings, WEBSOCKET_ENABLED);
-	config.has_websocket_enabled = true;
-	config.websocket_delay_us = (uint64_t)Amount(settings, WEBSOCKET_DELAY) * 1000;
-	config.has_websocket_delay = true;
-
-	return true;
+	config.websocket.enabled = obs_data_get_bool(settings, WEBSOCKET_ENABLED);
+	config.websocket.delay = Milliseconds(settings, WEBSOCKET_DELAY, error);
+	return error;
 }
 
 } // namespace MoQSettings

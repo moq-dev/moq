@@ -1,19 +1,21 @@
-import * as z from "@zod/mini";
-import { MOQ_EPOCH_UNIX_MILLIS } from "./archive";
-import { u53Schema } from "./integers";
+import { Wall } from "@moq/clock";
+import * as z from "zod/mini";
+import { u53Schema } from "./integers.ts";
+
+/** The moq epoch (2020-01-01T00:00:00Z) in Unix-epoch milliseconds. */
+export const MOQ_EPOCH_UNIX_MILLIS = 1_577_836_800_000;
 
 /** Units per second for a catalog clock. Matches Rust `u32`; zero is refused. */
 const clockTimescaleSchema = z.number().check(z.int(), z.positive(), z.lte(4_294_967_295));
 
 /**
- * The broadcast's one continuous clock, advertised at the catalog root.
+ * The broadcast's one continuous clock, advertised as the catalog's `sync.clock`.
  *
  * `wall` is the wall-clock time of PTS zero, in `timescale` units since the moq epoch
- * ({@link MOQ_EPOCH_UNIX_MILLIS}, 2020-01-01). Every media track and the archive index refer
- * to this one mapping after timescale conversion, so there are no competing wall epochs. The
+ * ({@link MOQ_EPOCH_UNIX_MILLIS}, 2020-01-01). Every media track refers to this one mapping
+ * after timescale conversion, so there are no competing wall epochs. The
  * publisher fixes it once and never overwrites it: a discontinuity marker is a delivery event,
- * not a new epoch, and a system-clock adjustment never retimes it. It is independent of the
- * `archive` entry: a live-only publisher exposes its clock without creating a segment index.
+ * not a new epoch, and a system-clock adjustment never retimes it.
  */
 export const ClockSchema = z.object({
 	// The wall-clock time of PTS zero, in `timescale` units since the moq epoch. Must fit in a
@@ -33,10 +35,11 @@ export type Clock = z.infer<typeof ClockSchema>;
  * The wall-clock time of `pts`, given in `ptsTimescale` units per second, under the broadcast's
  * fixed clock mapping (`wall + pts` after conversion into the clock's timescale).
  *
+ * Floored to the millisecond, and only once: the sum is exact until then.
  * Throws on a zero timescale, a non-integer or unsafe value, or a result outside the JSON-safe
- * integer range, rather than truncating.
+ * integer range.
  */
-export function wallClockTime(clock: Clock, pts: number, ptsTimescale: number): Date {
+export function wallClockTime(clock: Clock, pts: number, ptsTimescale: number): Wall {
 	if (!Number.isSafeInteger(clock.wall)) throw new RangeError(`invalid wall clock: ${clock.wall}`);
 	if (!Number.isSafeInteger(clock.timescale) || clock.timescale <= 0 || clock.timescale > 4_294_967_295)
 		throw new RangeError(`invalid timescale: ${clock.timescale}`);
@@ -44,10 +47,15 @@ export function wallClockTime(clock: Clock, pts: number, ptsTimescale: number): 
 	if (!Number.isSafeInteger(ptsTimescale) || ptsTimescale <= 0)
 		throw new RangeError(`invalid timescale: ${ptsTimescale}`);
 
-	const units = Math.floor((pts * clock.timescale) / ptsTimescale);
-	const total = clock.wall + units;
-	if (!Number.isSafeInteger(total)) throw new RangeError(`invalid wall clock: ${total}`);
+	// Sum as one exact fraction of a second, `num / den`, so neither side is rounded into the
+	// other's units first.
+	const wallScale = BigInt(clock.timescale);
+	const ptsScale = BigInt(ptsTimescale);
+	const num = BigInt(clock.wall) * ptsScale + BigInt(pts) * wallScale;
+	const den = wallScale * ptsScale;
+	// `num / ptsScale` is the result in the wall's units; any fraction past the limit is past it.
+	if (num > BigInt(Number.MAX_SAFE_INTEGER) * ptsScale)
+		throw new RangeError(`invalid wall clock: ${num / ptsScale} past ${Number.MAX_SAFE_INTEGER}`);
 
-	const unixMillis = MOQ_EPOCH_UNIX_MILLIS + Math.floor((total * 1000) / clock.timescale);
-	return new Date(unixMillis);
+	return Wall.unixMillis(MOQ_EPOCH_UNIX_MILLIS + Number((num * 1000n) / den));
 }

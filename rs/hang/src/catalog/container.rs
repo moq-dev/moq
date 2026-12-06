@@ -12,10 +12,11 @@ use serde_with::{base64::Base64, serde_as};
 ///
 /// An unrecognized `kind` decodes to [`Container::Unknown`] instead of failing, so one
 /// rendition using a future container does not take down the rest of the catalog. Such a
-/// rendition must be ignored by consumers.
+/// rendition must be ignored by consumers. A `kind` that is absent or not a string is malformed.
 #[derive(Debug, Clone, PartialEq, Default)]
+#[non_exhaustive]
 pub enum Container {
-	/// A QUIC VarInt timestamp prefix followed by the raw codec payload.
+	/// A QUIC varint timestamp prefix followed by the raw codec payload.
 	/// Timestamps are in microseconds.
 	#[default]
 	Legacy,
@@ -30,6 +31,14 @@ pub enum Container {
 	/// property block followed by the codec payload.
 	Loc,
 
+	/// No container header: each frame is the raw codec payload and its presentation
+	/// timestamp is the MoQ transport timestamp (DTS == PTS). Requires a timed track.
+	Raw,
+
+	/// A QUIC varint composition time offset (CTS, in the track's timescale) followed
+	/// by the raw codec payload; PTS is transport timestamp + CTS. Requires a timed track.
+	Cts,
+
 	/// A container this build does not recognize, preserved verbatim.
 	Unknown(UnknownContainer),
 }
@@ -42,9 +51,13 @@ pub enum Container {
 pub struct UnknownContainer(serde_json::Map<String, serde_json::Value>);
 
 impl UnknownContainer {
-	/// The `kind` as it appeared on the wire, or `None` if it was absent or not a string.
-	pub fn kind(&self) -> Option<&str> {
-		self.0.get("kind").and_then(serde_json::Value::as_str)
+	/// The `kind` as it appeared on the wire.
+	pub fn kind(&self) -> &str {
+		// Deserialize refuses a container without a string kind, so this is never empty.
+		self.0
+			.get("kind")
+			.and_then(serde_json::Value::as_str)
+			.unwrap_or_default()
 	}
 
 	/// The full JSON object, including `kind`.
@@ -68,6 +81,8 @@ enum Known {
 		init: Bytes,
 	},
 	Loc,
+	Raw,
+	Cts,
 }
 
 impl Serialize for Container {
@@ -77,6 +92,8 @@ impl Serialize for Container {
 			// Bytes is refcounted, so this clone is cheap.
 			Self::Cmaf { init } => Known::Cmaf { init: init.clone() },
 			Self::Loc => Known::Loc,
+			Self::Raw => Known::Raw,
+			Self::Cts => Known::Cts,
 			Self::Unknown(unknown) => return unknown.0.serialize(serializer),
 		};
 
@@ -91,15 +108,18 @@ impl<'de> Deserialize<'de> for Container {
 		// Only route to the derived enum for kinds we know, so a malformed known container is
 		// still a hard error instead of silently becoming Unknown.
 		match object.get("kind").and_then(serde_json::Value::as_str) {
-			Some("legacy" | "cmaf" | "loc") => {
+			Some("legacy" | "cmaf" | "loc" | "raw" | "cts") => {
 				let known = Known::deserialize(serde_json::Value::Object(object)).map_err(de::Error::custom)?;
 				Ok(match known {
 					Known::Legacy => Self::Legacy,
 					Known::Cmaf { init } => Self::Cmaf { init },
 					Known::Loc => Self::Loc,
+					Known::Raw => Self::Raw,
+					Known::Cts => Self::Cts,
 				})
 			}
-			_ => Ok(Self::Unknown(UnknownContainer(object))),
+			Some(_) => Ok(Self::Unknown(UnknownContainer(object))),
+			None => Err(de::Error::custom("container `kind` must be a string")),
 		}
 	}
 }
@@ -138,6 +158,17 @@ mod tests {
 	}
 
 	#[test]
+	fn raw_and_cts_roundtrip() {
+		let raw: Container = serde_json::from_str(r#"{"kind":"raw"}"#).unwrap();
+		assert_eq!(raw, Container::Raw);
+		assert_eq!(serde_json::to_string(&raw).unwrap(), r#"{"kind":"raw"}"#);
+
+		let cts: Container = serde_json::from_str(r#"{"kind":"cts"}"#).unwrap();
+		assert_eq!(cts, Container::Cts);
+		assert_eq!(serde_json::to_string(&cts).unwrap(), r#"{"kind":"cts"}"#);
+	}
+
+	#[test]
 	fn unknown_roundtrip() {
 		// Keys are sorted because serde_json::Map is a BTreeMap by default.
 		let json = r#"{"extra":{"nested":[1,2]},"flag":true,"kind":"future"}"#;
@@ -146,7 +177,7 @@ mod tests {
 		let Container::Unknown(unknown) = &parsed else {
 			panic!("expected unknown: {parsed:?}");
 		};
-		assert_eq!(unknown.kind(), Some("future"));
+		assert_eq!(unknown.kind(), "future");
 		assert_eq!(unknown.fields().len(), 3);
 
 		assert_eq!(serde_json::to_string(&parsed).unwrap(), json);
@@ -156,5 +187,12 @@ mod tests {
 	fn malformed_known_kind_errors() {
 		// cmaf without init is not a valid cmaf container and must not degrade to Unknown.
 		serde_json::from_str::<Container>(r#"{"kind":"cmaf"}"#).unwrap_err();
+	}
+
+	#[test]
+	fn kindless_container_errors() {
+		for json in [r#"{}"#, r#"{"kind":5}"#, r#"{"kind":null}"#] {
+			serde_json::from_str::<Container>(json).unwrap_err();
+		}
 	}
 }

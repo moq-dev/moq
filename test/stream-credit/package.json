@@ -1,0 +1,16 @@
+{
+	"name": "@moq/stream-credit-test",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"check": "bun check --no-script"
+	},
+	"dependencies": {
+		"@moq/net": "workspace:*"
+	},
+	"devDependencies": {
+		"@types/bun": "^1.4.5",
+		"typescript": "7.0.2",
+		"vite": "^8.4.0"
+	}
+}

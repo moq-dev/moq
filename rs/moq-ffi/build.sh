@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Build and package moq-ffi native libraries for release.
-# Usage: ./build.sh [--target TARGET] [--version VERSION] [--output DIR] [--bindings-only [--library PATH]] [--no-default-features]
+# Usage: ./build.sh [--target TARGET] [--version VERSION] [--output DIR] [--bindings-only [--library PATH]]
 #
 # Examples:
 #   ./build.sh                                    # Build for host, detect version from Cargo.toml
@@ -14,23 +14,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 WORKSPACE_DIR="$(cd "$RS_DIR/.." && pwd)"
 
-# Shrink the release staticlib. The Go mirror commits the native libs straight
-# into git, and GitHub's pre-receive hook hard-rejects any file over 100 MB
-# (GH001). An unstripped moq-ffi staticlib is ~110 MB on Linux, which silently
-# blocked every moq-go mirror push and pinned consumers to a stale release.
-# Thin LTO with a single codegen unit dead-strips the unused monomorphizations
-# Rust bakes into a staticlib, cutting it by ~60% (~110 MB to ~35 MB) with no
-# source or ABI changes. (Swift ships an XCFramework release asset and Kotlin a
-# Maven .so, so neither hits the git limit, but both still get smaller libs.)
-# Scoped here via env vars so a plain `cargo build --release` stays fast; a
-# caller can still override.
-export CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:-thin}"
-export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-1}"
-
 # Resolve cargo target directory (respects CARGO_TARGET_DIR, .cargo/config, etc.)
-TARGET_BASE_DIR=$(cargo metadata --format-version 1 --manifest-path "$WORKSPACE_DIR/Cargo.toml" --no-deps 2>/dev/null |
-    sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p' ||
-    echo "$WORKSPACE_DIR/target")
+TARGET_BASE_DIR=$(cargo metadata --format-version 1 --manifest-path "$WORKSPACE_DIR/Cargo.toml" --no-deps |
+    jq -er .target_directory)
 
 # Defaults
 TARGET=""
@@ -39,7 +25,6 @@ OUTPUT_DIR="dist"
 BINDINGS_ONLY=false
 LIBRARY=""
 ARCHIVE=false
-NO_DEFAULT_FEATURES=false
 
 # Parse arguments
 while [[ $# -gt 0 ]]; do
@@ -70,12 +55,8 @@ while [[ $# -gt 0 ]]; do
             ARCHIVE=true
             shift
             ;;
-        --no-default-features)
-            NO_DEFAULT_FEATURES=true
-            shift
-            ;;
         -h | --help)
-            echo "Usage: $0 [--target TARGET] [--version VERSION] [--output DIR] [--bindings-only [--library PATH]] [--archive] [--no-default-features]"
+            echo "Usage: $0 [--target TARGET] [--version VERSION] [--output DIR] [--bindings-only [--library PATH]] [--archive]"
             exit 0
             ;;
         *)
@@ -123,13 +104,37 @@ can_run_on_host() {
     [[ "$target" == "$HOST_TARGET" ]]
 }
 
+# The Android library links its C++ runtime statically, through link flags in
+# .cargo/config.toml that an exported RUSTFLAGS drops. Refuse a library that
+# needs libc++_shared.so, which no package ships, or leaves the C++ ABI
+# undefined: either fails only in the app's `System.loadLibrary`.
+check_android_library() {
+    local clang bin
+    # The NDK cargo-ndk built with, which it may have found without ANDROID_NDK_HOME.
+    clang=$(cd "$WORKSPACE_DIR" && cargo ndk-env --target "$2" --json | jq -er .CLANG_PATH)
+    bin=$(dirname "$clang")
+    if [[ ! -x "$bin/llvm-nm" || ! -x "$bin/llvm-readelf" ]]; then
+        echo "Error: no llvm-nm / llvm-readelf beside the NDK's clang ('$clang')" >&2
+        exit 1
+    fi
+    # Captured first, so a tool that fails stops the build rather than reading as a clean library.
+    local dynamic undefined
+    dynamic=$("$bin/llvm-readelf" -d "$1")
+    undefined=$("$bin/llvm-nm" -D --undefined-only "$1")
+    if grep -q 'libc++_shared' <<<"$dynamic" ||
+        grep -Eq '__cxa_(begin_catch|guard_acquire|pure_virtual)|__gxx_personality' <<<"$undefined"; then
+        echo "Error: $1 does not carry its C++ runtime; is RUSTFLAGS set?" >&2
+        exit 1
+    fi
+}
+
 # Build the library for a single target
 build_target() {
     local target="$1"
-    local cargo_args=(build --locked --release --package moq-ffi)
-    if [[ "$NO_DEFAULT_FEATURES" == true ]]; then
-        cargo_args+=(--no-default-features)
-    fi
+    # The shared default build (.cargo/config.toml): releases carry the OpenH264
+    # software fallback, for when no hardware codec opens, as on the Apple
+    # simulators.
+    local cargo_args=(build-ffi --release --message-format=json-render-diagnostics --target-dir "$TARGET_BASE_DIR" --manifest-path "$WORKSPACE_DIR/Cargo.toml")
     echo "Building moq-ffi for $target..."
 
     # Ensure the target's std is installed for the pinned toolchain Cargo
@@ -140,32 +145,36 @@ build_target() {
         rustup target add "$target"
     fi
 
+    local messages
     if is_android "$target"; then
-        # Android targets use cargo-ndk
-        cargo ndk --target "$target" --platform 24 -- \
-            "${cargo_args[@]}" --manifest-path "$WORKSPACE_DIR/Cargo.toml"
+        # cargo-ndk consumes Cargo's artifact messages. It always passes an
+        # explicit target, so its output directory is unambiguous. API 26 is
+        # MediaCodec's floor, matching kt/'s minSdk.
+        (cd "$WORKSPACE_DIR" && cargo ndk --target "$target" --platform 26 -- "${cargo_args[@]}")
+        BUILT_LIBRARY="$TARGET_BASE_DIR/$target/release/libmoq_ffi.so"
+        check_android_library "$BUILT_LIBRARY" "$target"
+        return
     else
         # Set up cross-compilation for Linux ARM64
-        if [[ "$target" == "aarch64-unknown-linux-gnu" ]]; then
+        if [[ "$target" == "aarch64-unknown-linux-gnu" && "$target" != "$HOST_TARGET" ]]; then
             export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
         fi
 
-        cargo "${cargo_args[@]}" --target "$target" --manifest-path "$WORKSPACE_DIR/Cargo.toml"
+        # An explicit host --target changes dependency cache identities too.
+        if [[ "$target" != "$HOST_TARGET" ]]; then
+            cargo_args+=(--target "$target")
+        fi
+        messages=$(cd "$WORKSPACE_DIR" && cargo "${cargo_args[@]}")
     fi
-}
-
-# Find the cdylib for binding generation
-find_cdylib() {
-    local target="$1"
-    local target_dir="$TARGET_BASE_DIR/$target/release"
-
-    if [[ "$target" == *"-apple-"* ]]; then
-        echo "$target_dir/libmoq_ffi.dylib"
-    elif [[ "$target" == *"-windows-"* ]]; then
-        echo "$target_dir/moq_ffi.dll"
-    else
-        echo "$target_dir/libmoq_ffi.so"
-    fi
+    local library
+    case "$target" in
+        *-apple-*) library=libmoq_ffi.dylib ;;
+        *-windows-*) library=moq_ffi.dll ;;
+        *) library=libmoq_ffi.so ;;
+    esac
+    BUILT_LIBRARY=$(jq -ers --arg root "$TARGET_BASE_DIR" --arg target "$target" \
+        --arg host "$HOST_TARGET" --arg profile release --arg library "$library" \
+        -f "$WORKSPACE_DIR/sh/rs/ffi-artifact.jq" <<<"$messages")
 }
 
 # Generate language bindings into $OUTPUT_DIR/bindings/<lang>/. Tarring is
@@ -177,14 +186,14 @@ generate_bindings() {
 
     for lang in kotlin swift python; do
         echo "  Generating $lang bindings..."
-        cargo run --locked --release --package uniffi-bindgen --manifest-path "$WORKSPACE_DIR/Cargo.toml" -- \
+        cargo run --locked --release --package uniffi-bindgen --features cli --manifest-path "$WORKSPACE_DIR/Cargo.toml" -- \
             generate --library "$lib_path" \
             --language "$lang" --out-dir "$OUTPUT_DIR/bindings/$lang"
     done
 
     # Go uses a separate, third-party bindgen. Upstream has no uniffi 0.32
     # release yet, so install the compatible generator fork with:
-    # cargo install --locked uniffi-bindgen-go --git https://github.com/kixelated/uniffi-bindgen-go --rev v0.10.0-kixelated.1+v0.32.0
+    # cargo install --locked uniffi-bindgen-go --git https://github.com/kixelated/uniffi-bindgen-go --rev v0.10.0-kixelated.3+v0.32.0
     if command -v uniffi-bindgen-go >/dev/null 2>&1; then
         echo "  Generating go bindings..."
         uniffi-bindgen-go --library "$lib_path" --out-dir "$OUTPUT_DIR/bindings/go"
@@ -201,8 +210,20 @@ generate_bindings() {
         echo "  Skipping dart bindings: uniffi_bindgen_dart not on PATH"
     fi
 
+    # C++ uses a third-party bindgen too: a fork carrying LiveKit's async support
+    # ported to uniffi 0.32, which upstream has not released. Install it with:
+    # cargo install --locked uniffi-bindgen-cpp --git https://github.com/kixelated/uniffi-bindgen-cpp --tag v0.11.0-kixelated.8+v0.32.2
+    if command -v uniffi-bindgen-cpp >/dev/null 2>&1; then
+        echo "  Generating cpp bindings..."
+        uniffi-bindgen-cpp --library "$lib_path" \
+            --config "$WORKSPACE_DIR/cpp/moq/uniffi.toml" \
+            --out-dir "$OUTPUT_DIR/bindings/cpp"
+    else
+        echo "  Skipping cpp bindings: uniffi-bindgen-cpp not on PATH"
+    fi
+
     if [[ "$ARCHIVE" == true ]]; then
-        for lang in kotlin swift python go dart; do
+        for lang in kotlin swift python go dart cpp; do
             if [[ -d "$OUTPUT_DIR/bindings/$lang" ]]; then
                 local archive="moq-ffi-${VERSION}-${lang}.tar.gz"
                 tar -czf "$OUTPUT_DIR/$archive" -C "$OUTPUT_DIR/bindings" "$lang"
@@ -221,7 +242,7 @@ if [[ "$BINDINGS_ONLY" == true ]]; then
         cdylib="$LIBRARY"
     else
         build_target "$HOST_TARGET"
-        cdylib=$(find_cdylib "$HOST_TARGET")
+        cdylib="$BUILT_LIBRARY"
     fi
     if [[ ! -f "$cdylib" ]]; then
         echo "Error: cdylib not found at $cdylib" >&2
@@ -244,9 +265,9 @@ echo "Packaging $NAME..."
 
 rm -rf "$PACKAGE_DIR"
 mkdir -p "$PACKAGE_DIR/lib"
+TARGET_DIR=$(dirname "$BUILT_LIBRARY")
 
 if [[ "$TARGET" == *"-windows-"* ]]; then
-    TARGET_DIR="$TARGET_BASE_DIR/$TARGET/release"
     cp "$TARGET_DIR/moq_ffi.dll" "$PACKAGE_DIR/lib/"
     cp "$TARGET_DIR/moq_ffi.dll.lib" "$PACKAGE_DIR/lib/" 2>/dev/null || true
     cp "$TARGET_DIR/moq_ffi.lib" "$PACKAGE_DIR/lib/" 2>/dev/null || true
@@ -256,24 +277,20 @@ elif is_ios "$TARGET"; then
     # Assets hook bundles the cdylib (the SDK does not implement static
     # linking). rustc emits a PLATFORM_IOS dylib for device and simulator
     # alike, so this is a packaging choice rather than a platform limit.
-    TARGET_DIR="$TARGET_BASE_DIR/$TARGET/release"
     cp "$TARGET_DIR/libmoq_ffi.a" "$PACKAGE_DIR/lib/"
     cp "$TARGET_DIR/libmoq_ffi.dylib" "$PACKAGE_DIR/lib/"
 
 elif is_android "$TARGET"; then
     # Android: shared library only
-    TARGET_DIR="$TARGET_BASE_DIR/$TARGET/release"
     cp "$TARGET_DIR/libmoq_ffi.so" "$PACKAGE_DIR/lib/"
 
 elif [[ "$TARGET" == *"-apple-"* ]]; then
-    TARGET_DIR="$TARGET_BASE_DIR/$TARGET/release"
     cp "$TARGET_DIR/libmoq_ffi.a" "$PACKAGE_DIR/lib/"
     cp "$TARGET_DIR/libmoq_ffi.dylib" "$PACKAGE_DIR/lib/"
 
 else
     # Linux: ship both the cdylib (.so, consumed by JNA/Kotlin and
     # maturin/Python) and the staticlib (.a, linked by the Go module's cgo).
-    TARGET_DIR="$TARGET_BASE_DIR/$TARGET/release"
     cp "$TARGET_DIR/libmoq_ffi.so" "$PACKAGE_DIR/lib/"
     cp "$TARGET_DIR/libmoq_ffi.a" "$PACKAGE_DIR/lib/"
 fi
@@ -306,7 +323,7 @@ fi
 # Generate bindings if we can run the library on this host
 cd "$WORKSPACE_DIR"
 if can_run_on_host "$TARGET"; then
-    cdylib=$(find_cdylib "$TARGET")
+    cdylib="$BUILT_LIBRARY"
 
     if [[ -f "$cdylib" ]]; then
         generate_bindings "$cdylib"

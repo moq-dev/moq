@@ -5,64 +5,76 @@ authors = ["Luke Curley"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.3.24"
+version = "0.22.0"
 edition = "2024"
 rust-version.workspace = true
 
 keywords = ["quic", "http3", "webtransport", "media", "live"]
 categories = ["multimedia", "network-programming", "web-programming"]
 
-[package.metadata.cargo-shear]
-ignored = ["getrandom"]
+[package.metadata.docs.rs]
+features = ["async"]
 
 [features]
-# Exposes the wire codecs to the `fuzz/` harness and the announce, varint, and frame benches
-# through the hidden `fuzz` module. Off by default and hidden from the docs.
-fuzz = []
+default = []
+# The Lite/IETF sessions, runtime-backed helpers, and the generated async wrappers for the
+# poll methods. Off by default: enable it where you connect, accept, or `.await`. The poll
+# methods and explicit-time model drivers stay available without it.
+async = ["dep:futures", "kio/async", "kio/runtime"]
+
+# Exposes the wire codecs to the `fuzz/` harness and the announce, codec, path, varint, frame, canonical storage, and live-edge benches,
+# session views of an origin to the viewers bench, the lite publisher's run loop to the
+# publisher bench, and a lite-07 publisher's frame bounds to the ranges bench, through the
+# `fuzz` module. Its session targets run on kio's simulated clock. Off by default.
+fuzz = ["async", "kio/sim"]
+
+# `Client::with_ietf` and `Server::with_ietf`, which offer the lite-07 `ietf` extension:
+# private to moq-relay's own links. Off by default and left out of docs.rs.
+_relay = []
+
+# `Client::with_solicit` and `Server::with_solicit`, which let a test act as a moq-transport
+# peer without MoQ Solicit. Meant for dev-dependencies. Off by default and left out of docs.rs.
+test-support = []
 
 [dependencies]
 arrayvec = "0.7"
 bytes = { workspace = true }
-futures = { workspace = true }
-kio = { workspace = true }
-moq-pattern = { workspace = true, features = ["serde"] }
+# zlib-rs, not the default miniz_oxide: miniz_oxide 0.9.1 can return from a sync flush with output
+# space left but the flush unfinished, silently truncating the frame.
+flate2 = { workspace = true, features = ["zlib-rs", "runtime_detection"] }
+futures = { workspace = true, optional = true }
+hashbrown = { workspace = true }
+hashlink = { workspace = true }
+kio = { workspace = true, features = ["macros"] }
 num_enum = { workspace = true }
 rand = { workspace = true }
+rangemap = { workspace = true }
 serde = { workspace = true }
 slab = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-web-async = { workspace = true }
-web-transport-trait = { workspace = true }
+url = { workspace = true }
 
 [dev-dependencies]
-criterion = { workspace = true }
+criterion = { package = "bench-harness", path = "../bench-harness" }
+# Runs the group log's deferred frees before the backing bench reads the live heap.
+crossbeam-epoch = "0.9.21"
+futures = { workspace = true }
+# The tests' executor, with simulated time, and the exhaustive model checker.
+kio = { path = "../kio", features = ["model", "runtime", "sim"] }
+# This crate's own doors, for its integration tests and benches.
+moq-net = { path = ".", default-features = false, features = ["_relay", "test-support"] }
+proptest = { workspace = true }
 serde_json = { workspace = true }
-# test-util (tokio::time::pause/advance) is test-only and is NOT supported on
-# wasm, so it must not leak into the normal dependency feature set. The session
-# fanout bench runs across worker threads.
-tokio = { workspace = true, features = ["macros", "io-util", "sync", "test-util", "time", "rt", "rt-multi-thread"] }
-tracing-test = { workspace = true, features = ["no-env-filter"] }
+# The benches run on tokio, the session fanout bench across worker threads. test-util
+# (tokio::time::pause/advance) is test-only, so it must not leak into the normal
+# dependency feature set.
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "test-util", "time"] }
+workspace-hack = { path = "../workspace-hack" }
 
-# Model checks for the kio-backed model layer (tests/loom.rs). `cfg(loom)` is only
-# set by `just rs loom`, and the whole test file compiles away without it.
-[target.'cfg(loom)'.dev-dependencies]
-loom = { workspace = true }
-
-# wasm model-layer tests (tests/wasm.rs). getrandom's wasm backend is enabled
-# only here (dev), so it isn't forced on downstream consumers. They select
-# their own backend in the leaf binary.
-[target.'cfg(target_family = "wasm")'.dev-dependencies]
-getrandom = { workspace = true }
-# Keep this in lockstep with rs/moq-wasm's pinned wasm-bindgen CLI schema.
-wasm-bindgen-test = "=0.3.77"
-
-# Process CPU timing in the session benchmark.
+# Thread and process CPU timing in the session benchmark.
 [target.'cfg(unix)'.dev-dependencies]
 libc = { workspace = true }
-
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
 
 # Writes the generated fuzzer corpus to disk. Needs the `fuzz` feature, so a default
 # `--all-targets` build skips it rather than failing to find the module.
@@ -71,44 +83,179 @@ name = "fuzz-seeds"
 path = "examples/fuzz-seeds.rs"
 required-features = ["fuzz"]
 
+# Lands peer claims through the `fuzz` module, as a session does.
 [[bench]]
 name = "origin"
 harness = false
+required-features = ["fuzz"]
 
-# Reaches the private announce codec through the hidden `fuzz` module.
+# Reaches the crate-private session view of an origin through the `fuzz` module.
+[[bench]]
+name = "viewers"
+harness = false
+required-features = ["fuzz"]
+
+# Reaches the private announce codec through the `fuzz` module.
 [[bench]]
 name = "announce"
 harness = false
 required-features = ["fuzz"]
 
-# Reaches the private lite codec through the hidden `fuzz` module.
+# Reaches the crate-private session snapshot through the `fuzz` module.
+[[bench]]
+name = "synced"
+harness = false
+required-features = ["fuzz"]
+
+# Reaches the crate-private session interests through the `fuzz` module.
+[[bench]]
+name = "interests"
+harness = false
+required-features = ["fuzz"]
+
+# Reaches the crate-private route layer through the `fuzz` module.
+[[bench]]
+name = "routes"
+harness = false
+required-features = ["fuzz"]
+
+# Reaches the private message codecs through the `fuzz` module.
+[[bench]]
+name = "codec"
+harness = false
+required-features = ["fuzz"]
+
+# Isolates the full fuzz round trip from the message-codec executable.
+[[bench]]
+name = "parameters"
+harness = false
+required-features = ["fuzz"]
+
+# Reaches the private lite codec through the `fuzz` module.
 [[bench]]
 name = "varint"
 harness = false
 required-features = ["fuzz"]
 
-# Reaches the private frame ingest through the hidden `fuzz` module.
+# Reaches the private frame ingest through the `fuzz` module.
 [[bench]]
 name = "frame"
+harness = false
+required-features = ["fuzz"]
+
+# Reaches a lite-07 publisher's frame bounds through the `fuzz` module.
+[[bench]]
+name = "ranges"
+harness = false
+required-features = ["fuzz"]
+
+# Receives frames through the private session reader via the `fuzz` module.
+[[bench]]
+name = "backing"
 harness = false
 required-features = ["fuzz"]
 
 [[bench]]
 name = "group"
 harness = false
+required-features = ["fuzz"]
 
 [[bench]]
 name = "track"
 harness = false
+required-features = ["async"]
+
+[[bench]]
+name = "tracks"
+harness = false
+
+[[bench]]
+name = "demand"
+harness = false
+
+[[bench]]
+name = "tail"
+harness = false
+required-features = ["fuzz"]
+
+# Drives the lite publisher's run loop through the `fuzz` module.
+[[bench]]
+name = "publisher"
+harness = false
+required-features = ["fuzz"]
 
 [[bench]]
 name = "priority"
 harness = false
+required-features = ["async"]
+
+# Compiles kuic's send scheduler from source to compare it with the priority queue.
+[[bench]]
+name = "schedule"
+harness = false
+required-features = ["async"]
 
 [[bench]]
 name = "stats"
 harness = false
+required-features = ["fuzz"]
 
 [[bench]]
 name = "session"
 harness = false
+required-features = ["fuzz"]
+
+[[bench]]
+name = "refresh"
+harness = false
+
+# Follows the session's probe target through the `fuzz` module.
+[[bench]]
+name = "bandwidth"
+harness = false
+required-features = ["fuzz"]
+
+# Uses the `fuzz` module to observe source selection without public API.
+[[bench]]
+name = "retirement"
+harness = false
+required-features = ["fuzz"]
+
+[[bench]]
+name = "auth"
+harness = false
+required-features = ["async"]
+
+[[bench]]
+name = "memory"
+harness = false
+required-features = ["async"]
+
+[[bench]]
+name = "prefixes"
+harness = false
+
+[[bench]]
+name = "path"
+harness = false
+required-features = ["fuzz"]
+
+# Uses private weak-index ownership rather than timing deferred log retirement.
+[[bench]]
+name = "canonical"
+harness = false
+required-features = ["fuzz"]
+
+[[bench]]
+name = "edges"
+harness = false
+required-features = ["fuzz"]
+
+# Not the workspace's lints: Verus sets the cfgs below when it proves the timestamp
+# arithmetic (see verify-verus/). The clippy lints repeat the workspace's.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)", "cfg(verus_keep_ghost)", "cfg(verus_keep_ghost_body)"] }
+
+[lints.clippy]
+# Every suppression says why, so the next lint audit can judge it.
+allow_attributes_without_reason = "warn"

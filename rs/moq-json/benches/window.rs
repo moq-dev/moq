@@ -4,13 +4,18 @@
 //! frames are built outside the measured section.
 //!
 //! Run `cargo bench -p moq-json --bench window` and compare the table across revisions.
+#![expect(
+	clippy::disallowed_methods,
+	clippy::disallowed_types,
+	reason = "host time measures benchmark throughput"
+)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use moq_json::window::{ConsumerConfig, Decoder};
+use moq_json::window::{Decoder, consumer};
 
 struct Counter;
 
@@ -49,7 +54,7 @@ unsafe impl GlobalAlloc for Counter {
 
 /// A stats-shaped record: flat counters plus one nested object, nothing owned on the heap.
 #[derive(serde::Deserialize)]
-#[allow(dead_code)]
+#[allow(dead_code, reason = "the bench only measures deserializing it")]
 struct Record {
 	bytes: u64,
 	frames: u64,
@@ -59,7 +64,7 @@ struct Record {
 }
 
 #[derive(serde::Deserialize)]
-#[allow(dead_code)]
+#[allow(dead_code, reason = "the bench only measures deserializing it")]
 struct Nested {
 	bytes: u64,
 	frames: u64,
@@ -103,7 +108,7 @@ fn run(records: usize) -> ((usize, Duration), (usize, Duration)) {
 	let (mut header_allocs, mut header_time) = (0, Duration::ZERO);
 	let (mut push_allocs, mut push_time) = (0, Duration::ZERO);
 	for _ in 0..RUNS {
-		let mut decoder = Decoder::<Record>::new(ConsumerConfig::default());
+		let mut decoder = Decoder::<Record>::new(consumer::Config::default());
 		let mut group = decoder.group();
 
 		let (allocs, time) = measure(|| group.decode(&header).unwrap());

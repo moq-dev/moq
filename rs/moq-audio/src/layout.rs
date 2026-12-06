@@ -1,3 +1,5 @@
+use std::num::NonZeroU32;
+
 use crate::Error;
 
 /// Speaker meaning and interleaving order for PCM channels.
@@ -17,7 +19,7 @@ pub enum Layout {
 	/// Channels with no declared speaker positions, in source order.
 	///
 	/// Passes through unchanged but can't be remixed into another layout.
-	Discrete(u32),
+	Discrete(NonZeroU32),
 	/// 2.1: left, right, LFE.
 	TwoPointOne,
 	/// 3.0: left, right, center.
@@ -57,26 +59,28 @@ impl Layout {
 	/// Any other count is [`Discrete`](Self::Discrete), since there is no
 	/// convention to take speaker positions from.
 	pub fn from_channels(channels: u32) -> Result<Self, Error> {
-		match channels {
-			0 => Err(Error::Unsupported(
+		let Some(count) = NonZeroU32::new(channels) else {
+			return Err(Error::Unsupported(
 				"audio layout must contain at least one channel".into(),
-			)),
-			1 => Ok(Self::Mono),
-			2 => Ok(Self::Stereo),
-			3 => Ok(Self::TwoPointOne),
-			4 => Ok(Self::Quad),
-			5 => Ok(Self::FivePointZero),
-			6 => Ok(Self::FivePointOne),
-			7 => Ok(Self::SixPointOne),
-			8 => Ok(Self::SevenPointOne),
-			channels => Ok(Self::Discrete(channels)),
-		}
+			));
+		};
+		Ok(match channels {
+			1 => Self::Mono,
+			2 => Self::Stereo,
+			3 => Self::TwoPointOne,
+			4 => Self::Quad,
+			5 => Self::FivePointZero,
+			6 => Self::FivePointOne,
+			7 => Self::SixPointOne,
+			8 => Self::SevenPointOne,
+			_ => Self::Discrete(count),
+		})
 	}
 
 	/// Number of interleaved channels in this layout.
 	pub fn channels(self) -> u32 {
 		match self {
-			Self::Discrete(channels) => channels,
+			Self::Discrete(channels) => channels.get(),
 			layout => layout.speakers().map_or(0, <[_]>::len) as u32,
 		}
 	}
@@ -109,15 +113,6 @@ impl Layout {
 			],
 		})
 	}
-
-	pub(crate) fn validate(self) -> Result<(), Error> {
-		if self.channels() == 0 {
-			return Err(Error::Unsupported(
-				"audio layout must contain at least one channel".into(),
-			));
-		}
-		Ok(())
-	}
 }
 
 #[cfg(test)]
@@ -141,7 +136,10 @@ mod tests {
 			assert_eq!(layout.channels(), count);
 		}
 
-		assert_eq!(Layout::from_channels(9).unwrap(), Layout::Discrete(9));
+		assert_eq!(
+			Layout::from_channels(9).unwrap(),
+			Layout::Discrete(9.try_into().unwrap())
+		);
 		assert!(Layout::from_channels(0).is_err());
 	}
 

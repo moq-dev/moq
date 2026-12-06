@@ -4,6 +4,8 @@
  * @module
  */
 
+import type { Duration } from "@moq/clock";
+import { transportOf } from "./connection/transport.ts";
 import { sharedStreamCode } from "./ietf/error.ts";
 import type { IetfVersion } from "./ietf/version.ts";
 import { TimeoutError } from "./util/timeout.ts";
@@ -17,35 +19,44 @@ export type SessionCode = number & { readonly [SESSION_CODE]: true };
 /**
  * Codes a peer sends when terminating the session, mirroring the Rust `Session`.
  *
- * Specified by moq-lite, which reuses moq-transport's codes unchanged. Call `SessionCode(code)`
- * to construct an application code in the 64+ range. {@link StreamCode} is the other registry,
- * and the two are disjoint, so the same integer means different things in each.
+ * moq-lite's registry, which reuses moq-transport's value for each code the two share. Call
+ * `SessionCode.app(code)` to construct an application code: `code` is 0-based and sent as
+ * `64 + code`, as the Rust `SessionError::App` is. {@link StreamCode} is
+ * the other registry, and the two are disjoint, so the same integer means different things in
+ * each.
  *
  * Codes 32-47 are reserved: nothing is sent there, and the draft gives a received one no
- * meaning, so treat anything not listed below as an unspecified error rather than guessing.
+ * meaning. A code only moq-transport defines arrives as its number too, so treat anything not
+ * listed below as an unspecified error rather than guessing.
  *
  * @public
  */
-export const SessionCode = Object.freeze(
-	Object.assign((code: number): SessionCode => applicationCode(code) as SessionCode, {
-		/** Ending the session normally, with no error. */
-		Cancel: 0x0 as SessionCode,
-		/** Something went wrong that isn't worth a dedicated code. */
-		Internal: 0x1 as SessionCode,
-		/** The credentials don't grant the requested path or operation. Retrying will fail again. */
-		Unauthorized: 0x2 as SessionCode,
-		/** A protocol rule was broken; the session is unusable. */
-		ProtocolViolation: 0x3 as SessionCode,
-		/** A key-value pair was malformed or repeated more than allowed. */
-		KeyValueFormatting: 0x6 as SessionCode,
-		/** The peer did not close within the GOAWAY drain deadline. */
-		GoawayTimeout: 0x10 as SessionCode,
-		/** A control message took too long. */
-		Timeout: 0x11 as SessionCode,
-		/** No version could be negotiated. */
-		Version: 0x15 as SessionCode,
-	} as const),
-);
+export const SessionCode = Object.freeze({
+	/** An application's own code, 0 through 65535, sent past the library's range as `64 + code`. */
+	app: (code: number): SessionCode => applicationCode(code) as SessionCode,
+	/** Ending the session normally, with no error. */
+	Cancel: 0x0 as SessionCode,
+	/** Something went wrong that isn't worth a dedicated code. */
+	Internal: 0x1 as SessionCode,
+	/** The credentials don't grant the requested path or operation. Retrying will fail again. */
+	Unauthorized: 0x2 as SessionCode,
+	/** The authorization token expired. Retrying with refreshed credentials may succeed. */
+	Expired: 0x18 as SessionCode,
+	/** A protocol rule was broken; the session is unusable. */
+	ProtocolViolation: 0x3 as SessionCode,
+	/** The peer went past what the session allows: a request ID past MAX_REQUEST_ID, or too many announcements. */
+	TooManyRequests: 0x7 as SessionCode,
+	/** The peer did not close within the GOAWAY drain deadline. */
+	GoawayTimeout: 0x10 as SessionCode,
+	/** A control message took too long. */
+	Timeout: 0x11 as SessionCode,
+	/** No version could be negotiated. */
+	Version: 0x15 as SessionCode,
+	/** The token could not be parsed. Retrying with the same token will fail again. */
+	MalformedAuthToken: 0x16 as SessionCode,
+	/** The peer cannot support the requested feature, token, or grant. */
+	Unsupported: 0x30 as SessionCode,
+} as const);
 
 /** The nominal brand for stream reset codes. */
 declare const STREAM_CODE: unique symbol;
@@ -57,8 +68,9 @@ export type StreamCode = number & { readonly [STREAM_CODE]: true };
  * Codes a peer sends when resetting a stream, mirroring the Rust `Stream`.
  *
  * The counterpart to {@link SessionCode}, and a disjoint space: a stream reset of 0 is
- * {@link StreamCode.Internal}, not a cancellation ({@link StreamCode.Cancel} is 1). Call
- * `StreamCode(code)` to construct an application code in the 64+ range.
+ * `StreamCode.Internal`, not a cancellation (`StreamCode.Cancel` is 1). Call
+ * `StreamCode.app(code)` to construct an application code: `code` is 0-based and sent as
+ * `64 + code`, as the Rust `StreamError::App` is.
  *
  * Conditions the shared codes don't cover are assigned in moq-lite's own 48-63 range, so a
  * received one is the named code. 32 through 47 is reserved: nothing is sent there and a
@@ -66,44 +78,55 @@ export type StreamCode = number & { readonly [STREAM_CODE]: true };
  *
  * @public
  */
-export const StreamCode = Object.freeze(
-	Object.assign((code: number): StreamCode => applicationCode(code) as StreamCode, {
-		/** Something went wrong that isn't worth a dedicated code. */
-		Internal: 0x0 as StreamCode,
-		/** The sender is done with this stream, not failing. A routine unsubscribe. */
-		Cancel: 0x1 as StreamCode,
-		/** The content missed its delivery deadline. */
-		DeliveryTimeout: 0x2 as StreamCode,
-		/** The session ended, taking this stream with it. */
-		SessionClosed: 0x3 as StreamCode,
-		/** The session is going away (a GOAWAY was received). */
-		GoingAway: 0x4 as StreamCode,
-		/** The reader fell too far behind and content was dropped to catch up. */
-		TooFarBehind: 0x5 as StreamCode,
-		/** The track's content could not be parsed. */
-		MalformedTrack: 0x12 as StreamCode,
-		/** The peer took too long to answer a control request. */
-		ControlTimeout: 0x31 as StreamCode,
-		/** The requested broadcast or track does not exist at the peer. */
-		NotFound: 0x33 as StreamCode,
-		/** The group was superseded by a newer one and dropped. */
-		Old: 0x34 as StreamCode,
-		/** The group was dropped under memory pressure, so it can be re-fetched. */
-		Evicted: 0x35 as StreamCode,
-		/** A frame declared a payload larger than the receiver accepts. */
-		FrameTooLarge: 0x38 as StreamCode,
-		/** The publisher could serve this request but has no capacity for it now. */
-		NoCapacity: 0x30 as StreamCode,
-		/** A group grew past its cache budget and was aborted. */
-		GroupTooLarge: 0x32 as StreamCode,
-	} as const),
-);
+export const StreamCode = Object.freeze({
+	/** An application's own code, 0 through 65535, sent past the library's range as `64 + code`. */
+	app: (code: number): StreamCode => applicationCode(code) as StreamCode,
+	/** Something went wrong that isn't worth a dedicated code. */
+	Internal: 0x0 as StreamCode,
+	/** The sender is done with this stream, not failing. A routine unsubscribe. */
+	Cancel: 0x1 as StreamCode,
+	/** The content missed its delivery deadline. */
+	DeliveryTimeout: 0x2 as StreamCode,
+	/** The session ended, taking this stream with it. */
+	SessionClosed: 0x3 as StreamCode,
+	/** The session is going away (a GOAWAY was received). */
+	GoingAway: 0x4 as StreamCode,
+	/** The reader fell too far behind and content was dropped to catch up. */
+	TooFarBehind: 0x5 as StreamCode,
+	/** The track's content could not be parsed. */
+	MalformedTrack: 0x12 as StreamCode,
+	/** The request asks what the publisher can't serve on this track, such as a time on a live-only one. */
+	NotSupported: 0x30 as StreamCode,
+	/** The peer took too long to answer a control request. */
+	ControlTimeout: 0x31 as StreamCode,
+	/** The requested broadcast or track does not exist at the peer. */
+	NotFound: 0x33 as StreamCode,
+	/** The group was superseded by a newer one and dropped. */
+	Old: 0x34 as StreamCode,
+	/** The group was dropped under memory pressure, so it can be re-fetched. */
+	Evicted: 0x35 as StreamCode,
+	/** A frame declared a payload larger than the receiver accepts. */
+	FrameTooLarge: 0x38 as StreamCode,
+	/** A frame ended at a different size than declared. */
+	WrongSize: 0x37 as StreamCode,
+	/** The broadcast is neither announced nor served, so there is no route to it. */
+	Unroutable: 0x36 as StreamCode,
+	/** The grant does not cover this request, or no longer does. The session stays up. */
+	Unauthorized: 0x3b as StreamCode,
+	/** A group grew past its cache budget and was aborted. */
+	GroupTooLarge: 0x32 as StreamCode,
+	/** A frame's timedness or timestamp doesn't match its track's timescale. */
+	TimestampMismatch: 0x39 as StreamCode,
+	/** The group start will never be produced (declared skipped, or a discontinuity). */
+	Skip: 0x3a as StreamCode,
+} as const);
 
+// The wire code for an application's 0-based `code`, bounded to u16 as Rust bounds `App`.
 function applicationCode(code: number): number {
-	if (!Number.isInteger(code) || code < 64 || code > 0xffffffff) {
+	if (!Number.isInteger(code) || code < 0 || code > 0xffff) {
 		throw new RangeError(`invalid application error code: ${code}`);
 	}
-	return code;
+	return code + 64;
 }
 
 /**
@@ -151,7 +174,7 @@ export interface StreamOptions {
  * This surfaces on every transport, so catch this type rather than feature-detecting
  * `WebTransportError`, which a non-browser runtime never defines and the WebSocket fallback
  * never throws. Local conditions with a code of their own subclass it ({@link TooFarBehind},
- * {@link FrameTooLarge}, {@link GroupTooLarge}, {@link NotFound}), so the same `code` check catches a condition
+ * {@link FrameTooLarge}, {@link GroupTooLarge}, {@link TimestampMismatch}, {@link NotFound}), so the same `code` check catches a condition
  * whether it was raised here or reported by the peer.
  *
  * ```ts
@@ -202,7 +225,7 @@ export class TooFarBehind extends Stream {
  * A frame is larger than a group can cache, so appending it would exceed the budget by itself.
  *
  * Raised locally by a frame write, and decoded from a moq-lite peer's `FRAME_TOO_LARGE` reset.
- * Mirrors the Rust `Error::FrameTooLarge`, which rejects the same frame before touching any state.
+ * Mirrors the Rust `StreamError::FrameTooLarge`, which rejects the same frame before touching any state.
  *
  * @public
  */
@@ -217,10 +240,10 @@ export class FrameTooLarge extends Stream {
 }
 
 /**
- * A write grew the group past its cache budget, so the group is aborted.
+ * A peer could not retain a group and aborted it.
  *
- * Raised locally by a frame write, and decoded from a moq-lite peer's `GROUP_TOO_LARGE`
- * reset. Mirrors the Rust `Error::GroupTooLarge`.
+ * Decoded from a moq-lite peer's `GROUP_TOO_LARGE` reset. Local groups shed their front
+ * instead of aborting when their retained tail exceeds its budget.
  *
  * @public
  */
@@ -231,6 +254,25 @@ export class GroupTooLarge extends Stream {
 			message: "group too large: exceeded the cache budget",
 		});
 		this.name = "GroupTooLarge";
+	}
+}
+
+/**
+ * A frame's timestamp doesn't fit its track: a timestamp on a track with no timescale, none
+ * on a track that has one, or a group's first frame starting before the group below it.
+ *
+ * Raised locally by a frame or datagram write, and decoded from a moq-lite peer's
+ * `TIMESTAMP_MISMATCH` reset. Mirrors the Rust `StreamError::TimestampMismatch`.
+ *
+ * @public
+ */
+export class TimestampMismatch extends Stream {
+	constructor(options?: { cause?: unknown }) {
+		super(StreamCode.TimestampMismatch, {
+			...options,
+			message: "frame timestamp doesn't fit its track",
+		});
+		this.name = "TimestampMismatch";
 	}
 }
 
@@ -262,6 +304,24 @@ export class RefusedRedirect extends Error {
 }
 
 /**
+ * The dial and the MoQ handshake together outlived the connect's `timeout` option.
+ *
+ * A caller can retry it. Mirrors the Rust `Error::ConnectTimeout`.
+ *
+ * @public
+ */
+export class ConnectTimeout extends Error {
+	/** The timeout that elapsed. */
+	readonly timeout: Duration;
+
+	constructor(timeout: Duration) {
+		super(`connect timed out after ${timeout}`);
+		this.name = "ConnectTimeout";
+		this.timeout = timeout;
+	}
+}
+
+/**
  * A peer broke the protocol in a way the spec says must end the session.
  *
  * Thrown where the violation is detected, rather than handled there: a decoder has no session
@@ -271,21 +331,28 @@ export class RefusedRedirect extends Error {
  * @public
  */
 export class ProtocolViolation extends Error {
-	constructor(message: string, options?: { cause?: unknown }) {
+	/** The session code to close with: `ProtocolViolation` unless the draft names a more specific one. */
+	readonly code: SessionCode;
+
+	constructor(message: string, options?: { cause?: unknown; code?: SessionCode }) {
 		super(message, options);
 		this.name = "ProtocolViolation";
+		this.code = options?.code ?? SessionCode.ProtocolViolation;
 	}
 }
 
 /** Package-internal compatibility names used by the wire implementation. */
 export { Session as SessionError, Stream as StreamError, TooFarBehind as Lagged };
-/** Package-internal compatibility name used by the wire implementation. */
-export type StreamErrorOptions = StreamOptions;
 
 /** The WebTransport-shaped fields a stream reset code arrives in. */
 type StreamErrorLike = { source?: unknown; streamErrorCode?: unknown };
 
-function streamCode(err: unknown): StreamCode | undefined {
+/**
+ * The raw code a transport's stream error carries, or undefined for any other error.
+ *
+ * @internal
+ */
+export function streamCode(err: unknown): StreamCode | undefined {
 	if (typeof err !== "object" || err === null) return undefined;
 
 	const { source, streamErrorCode } = err as StreamErrorLike;
@@ -308,9 +375,12 @@ interface TransportErrorOptions {
  * means. Mirrors the Rust `From<&Error> for Stream`.
  *
  * Lossy on purpose. An error describes what went wrong here, while the registry is what the peer
- * can act on, so anything without a code of its own degrades to {@link StreamCode.Internal}
- * rather than inventing one. A {@link Session} lands there too: the two registries are
- * disjoint, so forwarding its code onto a stream would mistranslate it.
+ * can act on, so anything without a code of its own degrades to {@link StreamCode | StreamCode.Internal}
+ * rather than inventing one. A {@link Session} is {@link StreamCode | StreamCode.Unroutable}: a stream that
+ * can still be reset outlived the session that failed, so that was the route it was served
+ * through, and forwarding the session's code would mistranslate it across disjoint registries.
+ * An application code is the exception, since both registries share the 64+ range. A session
+ * that failed at the transport, with no code at all, is {@link StreamCode | StreamCode.Unroutable} too.
  *
  * On an IETF stream the code has to be one the negotiated draft assigns the same meaning to,
  * so a condition it does not register degrades to INTERNAL_ERROR as well. See
@@ -321,7 +391,7 @@ interface TransportErrorOptions {
 export function toStreamCode(err: unknown, options?: TransportErrorOptions): StreamCode {
 	const code = localStreamCode(err);
 	if (options?.version === undefined) return code;
-	return sharedStreamCode(code, options.version) ? code : StreamCode.Internal;
+	return sharedStreamCode(code) ? code : StreamCode.Internal;
 }
 
 /** The moq-lite code for a local failure, before any draft has a say. */
@@ -330,14 +400,90 @@ function localStreamCode(err: unknown): StreamCode {
 	if (err instanceof TimeoutError) return StreamCode.DeliveryTimeout;
 	// Session-scoped: the peer learns which rule it broke from the session close, not from here.
 	if (err instanceof ProtocolViolation) return StreamCode.SessionClosed;
+	// App codes share the 64+ range in both registries.
+	if (err instanceof Session) return err.code >= 64 ? (err.code as number as StreamCode) : StreamCode.Unroutable;
+	// A session that failed underneath without a close code, as on a network or idle failure.
+	const source = typeof err === "object" && err !== null ? (err as { source?: unknown }).source : undefined;
+	if (source === "session") return StreamCode.Unroutable;
 	return StreamCode.Internal;
 }
 
 /**
- * The {@link StreamCode.ControlTimeout} error for a control request the peer never answered.
+ * What a caller does after a request fails, as {@link retry} answers it. Mirrors the Rust `Retry`.
+ *
+ * @public
+ */
+export const Retry = Object.freeze({
+	/**
+	 * The source failed to deliver rather than judging the request, so asking it again may
+	 * succeed: its connection dropped, its session ended, or it is going away.
+	 */
+	Same: "same",
+	/**
+	 * The source lost its route to the content, so only another route continues it. Asking the
+	 * same source again can only replace the withdrawal's cause with a refusal.
+	 */
+	Reroute: "reroute",
+	/**
+	 * The answer judged the request or what it carried, so it repeats on every attempt: refused,
+	 * not found, or malformed.
+	 */
+	Never: "never",
+} as const);
+
+/** One of the {@link Retry} answers. @public */
+export type Retry = (typeof Retry)[keyof typeof Retry];
+
+// Stream codes that report the source failing to deliver rather than judging what it carried.
+const DELIVERY_FAILURES: ReadonlySet<number> = new Set([
+	StreamCode.Internal,
+	StreamCode.Cancel,
+	StreamCode.SessionClosed,
+	StreamCode.GoingAway,
+	StreamCode.ControlTimeout,
+]);
+
+/**
+ * What to do after a request failed with `err`: ask the same source again, find another route,
+ * or give up. Mirrors the Rust `Error::retry`.
+ *
+ * A session closing, whatever its code, is the route failing to deliver: whether the session
+ * comes back is the connection's call, not the request's.
+ *
+ * @public
+ */
+export function retry(err: unknown): Retry {
+	if (err instanceof Stream) {
+		if (err.code === StreamCode.Unroutable) return Retry.Reroute;
+		return DELIVERY_FAILURES.has(err.code) ? Retry.Same : Retry.Never;
+	}
+	return err instanceof Session || sessionClosed(err) ? Retry.Same : Retry.Never;
+}
+
+/**
+ * A group was created at a start its track declared skipped.
+ *
+ * A skip says the start will never be produced, so it is final. See the group producer's
+ * `skip`, the gaps an append leaves, and `Requests.skipGroups`. Mirrors the Rust `Error::Skipped`.
+ *
+ * @public
+ */
+export class Skipped extends Error {
+	/** The start that was refused. */
+	readonly start: bigint;
+
+	constructor(start: bigint) {
+		super(`group start ${start} was skipped`);
+		this.name = "Skipped";
+		this.start = start;
+	}
+}
+
+/**
+ * The {@link StreamCode | StreamCode.ControlTimeout} error for a control request the peer never answered.
  *
  * A control request that outlives its deadline is not late content, so it does not go out as
- * {@link StreamCode.DeliveryTimeout} the way a bare {@link TimeoutError} would. Callers that
+ * {@link StreamCode | StreamCode.DeliveryTimeout} the way a bare {@link TimeoutError} would. Callers that
  * bound a request's response build this instead.
  *
  * @internal
@@ -345,6 +491,16 @@ function localStreamCode(err: unknown): StreamCode {
 export function controlTimeout(cause: unknown): Stream {
 	const message = cause instanceof Error && cause.message ? cause.message : "control request timed out";
 	return new Stream(StreamCode.ControlTimeout, { cause, message });
+}
+
+/**
+ * The {@link StreamCode | StreamCode.Unauthorized} error for a request the grant does not cover, naming
+ * the broadcast. Unlike {@link SessionCode.Unauthorized}, it ends only this stream.
+ *
+ * @internal
+ */
+export function unauthorized(broadcast: string): Stream {
+	return new Stream(StreamCode.Unauthorized, { message: `unauthorized: ${broadcast}` });
 }
 
 /**
@@ -359,9 +515,8 @@ export function controlTimeout(cause: unknown): Stream {
  * the same `instanceof` as one raised here.
  *
  * On an IETF stream a code keeps its value unless moq-lite claims that number for something
- * the draft does not: `0x4` is GOING_AWAY here but UNKNOWN_OBJECT_STATUS on draft-16 and 17,
- * and reading one back as the other would retire a session that is not going anywhere. Those
- * read as {@link StreamCode.Internal} with the wire value kept in the message, since
+ * the draft does not, such as its own 48-63 range. Those read as
+ * {@link StreamCode | StreamCode.Internal} with the wire value kept in the message, since
  * {@link StreamCode} is one numeric space and cannot hold a foreign code without lying about
  * it. A code moq-lite names nothing for survives intact: nothing can misread it.
  *
@@ -370,21 +525,24 @@ export function controlTimeout(cause: unknown): Stream {
 export function fromTransport(err: unknown, options?: TransportErrorOptions): Error {
 	const code = streamCode(err);
 	if (code === undefined) return error(err);
-	if (options?.version !== undefined && !sharedStreamCode(code, options.version) && claimedLocally(code)) {
+	if (options?.version !== undefined && !sharedStreamCode(code) && claimedLocally(code)) {
 		return new Stream(StreamCode.Internal, { cause: err, message: `remote error: ${code}` });
 	}
 	if (code === StreamCode.TooFarBehind) return new TooFarBehind({ cause: err });
 	if (code === StreamCode.FrameTooLarge) return new FrameTooLarge({ cause: err });
 	if (code === StreamCode.GroupTooLarge) return new GroupTooLarge({ cause: err });
+	if (code === StreamCode.TimestampMismatch) return new TimestampMismatch({ cause: err });
 	return new Stream(code, { cause: err });
 }
 
 /** The codes moq-lite names, which a foreign one must not borrow. */
-const NAMED_CODES: ReadonlySet<number> = new Set(Object.values(StreamCode));
+const NAMED_CODES: ReadonlySet<number> = new Set(
+	Object.values(StreamCode).filter((code): code is StreamCode => typeof code === "number"),
+);
 
 /**
  * Whether moq-lite could give `code` a meaning of its own: one of its named codes, or
- * anywhere in the 64+ range, where `StreamCode(code)` mints an application code and an
+ * anywhere in the 64+ range, where `StreamCode.app(code)` mints an application code and an
  * application compares against its own. moq-transport registers nothing above 0x12 and has
  * no application range at all, so a foreign code landing there is never what it looks like.
  */
@@ -399,7 +557,7 @@ const legacyWebTransportErrors = new WeakSet<object>();
  *
  * Both the WebTransport spec and the WebSocket fallback take the reset code from a
  * `WebTransportError`'s `streamErrorCode` and send 0 for anything else, a plain `Error`
- * included. Since 0 is {@link StreamCode.Internal}, cancelling with a bare `Error` tells the
+ * included. Since 0 is {@link StreamCode | StreamCode.Internal}, cancelling with a bare `Error` tells the
  * peer we failed rather than that we are done.
  *
  * The native constructor exists exactly where native WebTransport does, which is where the
@@ -439,6 +597,24 @@ export function fromClose(info: WebTransportCloseInfo): Session | null {
 	return new Session(code, { reason: info.reason });
 }
 
+// WebTransport rejects a close reason over 1024 bytes of UTF-8 by throwing, so a reason
+// built from peer-supplied data has to be bounded before it gets there. A broadcast path
+// is peer-supplied and long enough to reach this on its own.
+const MAX_CLOSE_REASON = 1024;
+
+/**
+ * The longest prefix of `text` that fits a session close reason. `encodeInto` stops on a
+ * whole code point, so `read` never lands mid-character the way slicing bytes would.
+ *
+ * @internal
+ */
+export function closeReason(text: string): string {
+	const encoder = new TextEncoder();
+	const buf = new Uint8Array(MAX_CLOSE_REASON);
+	const { read } = encoder.encodeInto(text, buf);
+	return text.slice(0, read);
+}
+
 /**
  * The session's close as the error it ends everything with, carrying the peer's code. A clean
  * close code is still an error here: whatever the close cut off did not end.
@@ -453,14 +629,39 @@ export function closeError(quic: WebTransport): Promise<Error> {
 }
 
 /**
+ * Whether a stream failed because its whole session closed, rather than on its own.
+ *
+ * @internal
+ */
+export function sessionClosed(err: unknown): boolean {
+	return typeof err === "object" && err !== null && (err as { source?: unknown }).source === "session";
+}
+
+/**
+ * Whether a stream of `quic` failed because the peer reset or stopped it without an application
+ * code of its own, as a browser reports a closing session's WT_SESSION_GONE (as code 0), either raw
+ * or through {@link fromTransport}, rather than on a local error, a session close, or a reset with a
+ * code. Only native WebTransport cannot tell the two apart: the WebSocket fallback reports a
+ * session's close as such, so a code-0 reset there is the peer's internal error.
+ *
+ * @internal
+ */
+export function peerEnded(quic: WebTransport, err: unknown): boolean {
+	if (transportOf(quic) !== "webtransport") return false;
+	const raw = err instanceof Stream ? err.cause : err;
+	if (typeof raw !== "object" || raw === null) return false;
+	const { source, streamErrorCode } = raw as StreamErrorLike;
+	return source === "stream" && (streamErrorCode === 0 || streamErrorCode === null);
+}
+
+/**
  * Report a failure the session's close caused as the session's own error, which carries the
  * peer's close code; any other failure passes through.
  *
  * @internal
  */
 export async function sessionCause(quic: WebTransport | undefined, err: unknown): Promise<Error> {
-	const source = typeof err === "object" && err !== null ? (err as { source?: unknown }).source : undefined;
-	if (quic && source === "session") return closeError(quic);
+	if (quic && sessionClosed(err)) return closeError(quic);
 	return error(err);
 }
 

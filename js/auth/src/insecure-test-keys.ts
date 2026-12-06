@@ -13,7 +13,7 @@
  * sign/verify coverage cost nothing; generation keeps its own dedicated test.
  *
  * Regenerated with the Rust CLI, one invocation per algorithm:
- * `moq auth generate --algorithm RS256 --id insecure-test-RS256 --out - --public -`
+ * `moq auth generate --algorithm RS256 --id insecure-test-RS256 --out private.jwk --public public.jwk`
  *
  * `tsconfig.build.json` excludes this file, so it never reaches `dist/` or a
  * published package.
@@ -30,7 +30,7 @@ export interface InsecureTestKeyPair {
 }
 
 /** Every RSA algorithm with a committed key pair. */
-export const INSECURE_TEST_RSA_ALGORITHMS = ["RS256", "RS384", "RS512", "PS256", "PS384", "PS512"] as const;
+const INSECURE_TEST_RSA_ALGORITHMS = ["RS256", "RS384", "RS512", "PS256", "PS384", "PS512"] as const;
 
 /** Throwaway key pairs keyed by algorithm. Test-only: see the module comment. */
 export const INSECURE_TEST_RSA_KEYS: Readonly<

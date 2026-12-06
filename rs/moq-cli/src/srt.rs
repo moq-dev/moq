@@ -5,8 +5,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::Context;
-use hang::moq_net;
-use moq_srt::{Reject, Request, Server};
+use moq_srt::{Export, Import, Reject, Request, Server};
 use moq_tokio::RedactedUrl;
 use url::Url;
 
@@ -14,7 +13,7 @@ use crate::args::TsProgram;
 use crate::moq::{ImportTarget, notify_ready};
 
 /// SRT endpoint args: exactly one of `--connect` (dial) / `--listen` (bind).
-#[derive(usage::Args, Clone)]
+#[derive(usage_rs::Args, Clone)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[usage(group("srt-mode", required))]
 pub struct Args {
@@ -29,11 +28,11 @@ pub struct Args {
 
 	/// SRT receive latency: the buffering delay traded for loss-recovery headroom.
 	#[usage(long, default = "500ms")]
-	pub latency: crate::duration::Duration,
+	pub latency: moq_tokio::cli::Duration,
 }
 
 /// SRT import args: the endpoint, plus which programs of a multiplex to publish.
-#[derive(usage::Args, Clone)]
+#[derive(usage_rs::Args, Clone)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 pub struct ImportArgs {
 	#[usage(flatten)]
@@ -46,6 +45,26 @@ pub struct ImportArgs {
 	pub program: Option<TsProgram>,
 }
 
+/// SRT export args: the endpoint, plus how a broadcast ending or being replaced is followed.
+#[derive(usage_rs::Args, Clone)]
+#[usage(unknown_flags = "error", args_override_self = false)]
+pub struct ExportArgs {
+	#[usage(flatten)]
+	pub endpoint: Args,
+
+	/// How long to wait for the same publisher identity, or with `--stitch` a replacement, to
+	/// come back once the broadcast ends (e.g. `10s`), then carry on with the same stream.
+	/// Zero follows only an identity already serving. A replacement ends the stream unless
+	/// `--stitch` is passed.
+	#[usage(long, default = "0s")]
+	pub follow: moq_tokio::cli::Duration,
+
+	/// Follow another publisher identity that replaces the broadcast, as a full program switch
+	/// on the same SRT connection.
+	#[usage(long)]
+	pub stitch: bool,
+}
+
 impl ImportArgs {
 	/// The library's selection for `--program`.
 	pub fn program(&self) -> Option<moq_srt::Program> {
@@ -56,10 +75,21 @@ impl ImportArgs {
 	}
 }
 
+/// The library config for `--latency`.
+fn config(latency: Duration) -> moq_srt::Config {
+	let mut config = moq_srt::Config::default();
+	config.latency = latency;
+	config
+}
+
 /// Point a multi-program refusal at the flag that resolves it.
 fn suggest_program(err: moq_srt::Error) -> anyhow::Error {
-	let multiplex = matches!(&err, moq_srt::Error::Mux(moq_mux::Error::Other(inner))
-		if inner.is::<moq_mux::container::ts::MultipleProgramsError>());
+	let multiplex = matches!(
+		err,
+		moq_srt::Error::Mux(moq_mux::Error::Ts(
+			moq_mux::container::ts::Error::MultiplePrograms { .. }
+		))
+	);
 	let err = anyhow::Error::from(err);
 	if multiplex {
 		err.context("choose one with `--program <n>`, or publish each with `--program all`")
@@ -75,13 +105,9 @@ pub async fn listen_import(
 	latency: Duration,
 	program: Option<moq_srt::Program>,
 ) -> anyhow::Result<()> {
-	let ImportTarget {
-		origin,
-		name,
-		max_age,
-		bandwidth,
-	} = target;
-	let mut server = Server::bind(addr, latency).await?;
+	let ImportTarget { origin, name, ingest } = target;
+	let name = moq_net::Path::new(&name)?;
+	let mut server = Server::bind(addr, config(latency)).await?;
 	tracing::info!(%addr, %name, "SRT listening (import)");
 	notify_ready();
 
@@ -90,23 +116,20 @@ pub async fn listen_import(
 			Request::Publish(publish) => {
 				let origin = origin.clone();
 				let name = name.clone();
-				let bandwidth = bandwidth.clone();
+				let ingest = ingest.clone();
 				tokio::spawn(async move {
-					if let Err(err) = publish
-						.with_max_age(max_age)
-						.with_bandwidth(bandwidth)
-						.with_program(program)
-						.accept(&origin, &name)
-						.await
-					{
+					let mut import = Import::new(&origin, name.clone());
+					import.ingest = ingest;
+					import.program = program;
+					if let Err(err) = publish.accept(import).await {
 						let err = suggest_program(err);
 						tracing::warn!(%name, err = format!("{err:#}"), "SRT ingest ended with error");
 					}
 				});
 			}
-			Request::Subscribe(subscribe) => {
+			Request::Play(play) => {
 				tokio::spawn(async move {
-					let _ = subscribe.reject(Reject::Forbidden).await;
+					let _ = play.reject(Reject::Forbidden).await;
 				});
 			}
 			_ => {}
@@ -121,19 +144,24 @@ pub async fn listen_export(
 	origin: moq_net::origin::Consumer,
 	addr: SocketAddr,
 	name: String,
-	latency: Duration,
+	args: ExportArgs,
 ) -> anyhow::Result<()> {
-	let mut server = Server::bind(addr, latency).await?;
+	let name = moq_net::Path::new(&name)?;
+	let mut server = Server::bind(addr, config(args.endpoint.latency.into())).await?;
+	let (follow, stitch) = (args.follow.into(), args.stitch);
 	tracing::info!(%addr, %name, "SRT listening (export)");
 	notify_ready();
 
 	while let Some(request) = server.accept().await {
 		match request {
-			Request::Subscribe(subscribe) => {
+			Request::Play(play) => {
 				let origin = origin.clone();
 				let name = name.clone();
 				tokio::spawn(async move {
-					if let Err(err) = subscribe.accept(&origin, &name).await {
+					let mut export = Export::new(&origin, name.clone());
+					export.follow = follow;
+					export.stitch = stitch;
+					if let Err(err) = play.accept(export).await {
 						tracing::warn!(%name, %err, "SRT request ended with error");
 					}
 				});
@@ -158,16 +186,15 @@ pub async fn connect_import(
 	program: Option<moq_srt::Program>,
 ) -> anyhow::Result<()> {
 	let (addr, resource) = parse_url(&url).await?;
-	let name = &target.name;
+	let name = moq_net::Path::new(&target.name)?;
 	tracing::info!(url = %RedactedUrl::new(&url), %name, "SRT client pulling");
 	notify_ready();
 
-	let client = moq_srt::Client::new(addr, resource)
-		.with_latency(latency)
-		.with_max_age(target.max_age)
-		.with_bandwidth(target.bandwidth)
-		.with_program(program);
-	client.pull(&target.origin, name).await.map_err(suggest_program)
+	let client = moq_srt::Client::new(addr, resource, config(latency)).map_err(suggest_program)?;
+	let mut import = Import::new(&target.origin, name);
+	import.ingest = target.ingest;
+	import.program = program;
+	client.pull(import).await.map_err(suggest_program)
 }
 
 /// Push a broadcast from the Origin to a remote SRT server (export).
@@ -175,14 +202,18 @@ pub async fn connect_export(
 	origin: moq_net::origin::Consumer,
 	url: Url,
 	name: String,
-	latency: Duration,
+	args: ExportArgs,
 ) -> anyhow::Result<()> {
+	let name = moq_net::Path::new(&name)?;
 	let (addr, resource) = parse_url(&url).await?;
 	tracing::info!(url = %RedactedUrl::new(&url), %name, "SRT client pushing");
 	notify_ready();
 
-	let client = moq_srt::Client::new(addr, resource).with_latency(latency);
-	Ok(client.publish(&origin, &name).await?)
+	let client = moq_srt::Client::new(addr, resource, config(args.endpoint.latency.into()))?;
+	let mut export = Export::new(&origin, name);
+	export.follow = args.follow.into();
+	export.stitch = args.stitch;
+	Ok(client.publish(export).await?)
 }
 
 /// Parse `srt://host:port?streamid=<resource>` into a resolved address and resource.
@@ -237,12 +268,15 @@ mod tests {
 	/// A multiplex refusal names the flag that resolves it; other errors pass through unchanged.
 	#[test]
 	fn a_multiplex_suggests_the_program_flag() {
-		let refused = moq_mux::container::ts::MultipleProgramsError { programs: vec![1, 2] };
-		let err = suggest_program(moq_srt::Error::Mux(anyhow::Error::from(refused).into()));
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let mut import = moq_mux::container::ts::Import::new(broadcast, catalog.reserve());
+		let refused = import.decode(&crate::publish::tests::two_programs()).unwrap_err();
+		let err = suggest_program(moq_srt::Error::Mux(refused.into()));
 		let err = format!("{err:#}");
 		assert!(err.contains("--program") && err.contains("programs (1, 2)"), "{err}");
 
-		let err = format!("{:#}", suggest_program(moq_srt::Error::ListenerClosed));
+		let err = format!("{:#}", suggest_program(moq_srt::Error::InvalidResource("a=b".into())));
 		assert!(!err.contains("--program"), "{err}");
 	}
 

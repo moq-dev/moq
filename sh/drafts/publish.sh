@@ -12,33 +12,25 @@ version=${2:?$usage}
 email=${3:?$usage}
 
 cd "$(git rev-parse --show-toplevel)/drafts"
-case "$version" in
-    [0-9][0-9]) ;;
-    *)
-        echo "version must be two digits, e.g. 05" >&2
-        exit 1
-        ;;
-esac
-doc="$name-$version"
-if [ ! -f "$name.md" ]; then
+if [[ ! $version =~ ^[0-9][0-9]$ ]]; then
+    echo "version must be two digits, e.g. 05" >&2
+    exit 1
+fi
+if [[ ! -f "$name.md" ]]; then
     echo "no such draft: $name.md" >&2
     exit 1
 fi
+
+if grep -n ' (in progress)$' "$name.md" >&2; then
+    echo "$name.md still has an (in progress) heading; close it before publishing" >&2
+    exit 1
+fi
+
+doc="$name-$version"
 echo "Building $doc.xml"
 sed "s/$name-latest/$doc/g" "$name.md" | kramdown-rfc --v3 >"$doc.xml"
 echo "Submitting $doc.xml to the datatracker as $email"
-resp="$(mktemp)"
-code="$(curl -sS -o "$resp" -w '%{http_code}' \
-    -F "user=$email" -F "xml=@$doc.xml" \
-    https://datatracker.ietf.org/api/submission)"
-echo "HTTP $code"
-cat "$resp"
+curl -sS --fail-with-body -F "user=$email" -F "xml=@$doc.xml" \
+    https://datatracker.ietf.org/api/submission
 echo
-rm -f "$resp"
-case "$code" in
-    200 | 201) echo "Submitted. Check $email for the confirmation link." ;;
-    *)
-        echo "Submission failed." >&2
-        exit 1
-        ;;
-esac
+echo "Submitted. Check $email for the confirmation link."

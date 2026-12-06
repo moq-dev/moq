@@ -1,4 +1,5 @@
-import { Decoder as Flate } from "@moq/flate";
+import { parse } from "../parse.ts";
+import type { Schema } from "../schema.ts";
 
 function object(value: unknown, label: string): Record<string, unknown> {
 	if (value === null || typeof value !== "object" || Array.isArray(value)) {
@@ -12,12 +13,6 @@ function index(value: unknown, label: string): number {
 		throw new Error(`${label} must be a nonnegative safe integer`);
 	}
 	return value;
-}
-
-/** Options for a {@link Decoder}. */
-export interface ConsumerConfig {
-	/** Read frames written with `Config.compression` on. Defaults to `false`. */
-	compression?: boolean;
 }
 
 /**
@@ -54,12 +49,15 @@ export interface Group {
  *
  * Group rolls are invisible here on purpose. A header restates the window, and this decoder emits
  * only what is new, so a reader sees one continuous stream of edits no matter how often the
- * publisher rolled for compression's sake.
+ * publisher rolled.
  *
  * @public
  */
 export class Decoder<T> {
-	#compress: boolean;
+	#schema?: Schema<T>;
+	// The schema failure that ended delivery: the rejected record is already consumed, so reading
+	// on would leave a gap that a later pop covers.
+	#failed?: { error: unknown };
 	#generation = 0;
 
 	// Absolute index of the window's front, once a group header has positioned us.
@@ -71,22 +69,21 @@ export class Decoder<T> {
 	#events: Queued<T>[] = [];
 	#nextEvent = 0;
 
-	constructor(config: ConsumerConfig = {}) {
-		this.#compress = config.compression ?? false;
+	/** Create a decoder that has not yet been positioned by a group header. */
+	constructor(config: Decoder.Config<T> = {}) {
+		this.#schema = config.schema;
 	}
 
 	/** Create the decoder for one MoQ group. */
 	group(): Group {
 		const generation = ++this.#generation;
-		let flate: Flate | undefined;
 		let positioned = false;
 
 		return {
 			decode: (payload) => {
+				if (this.#failed) throw this.#failed.error;
 				if (generation !== this.#generation) throw new Error("stale window group");
-				if (this.#compress) flate ??= new Flate();
-				const bytes = flate ? flate.frame(payload) : payload;
-				const frame = object(JSON.parse(new TextDecoder().decode(bytes)) as unknown, "window frame");
+				const frame = object(parse(payload), "window frame");
 
 				if (!positioned) {
 					if (!Array.isArray(frame.records)) throw new Error("window header records must be an array");
@@ -119,8 +116,23 @@ export class Decoder<T> {
 		return this.#front;
 	}
 
-	/** Take the next event produced by the frames decoded so far. */
+	/** Absolute index of the next record to arrive. */
+	get end(): number {
+		return this.#front + this.#len;
+	}
+
+	/** Absolute index of the oldest record in the window, and of the next to arrive. */
+	get range(): Span {
+		return { start: this.offset, end: this.end };
+	}
+
+	/**
+	 * Take the next event produced by the frames decoded so far. A pushed record that fails the
+	 * `schema` throws here, when it is delivered: the publisher broke the track's contract, so
+	 * every later call throws the same error.
+	 */
 	next(): Event<T> | undefined {
+		if (this.#failed) throw this.#failed.error;
 		const queued = this.#events[this.#nextEvent];
 		if (!queued) {
 			this.#clearEvents();
@@ -129,13 +141,25 @@ export class Decoder<T> {
 
 		if ("records" in queued) {
 			const next = queued.next++;
-			const event = { push: { index: queued.offset + next, value: queued.records[next] as T } };
 			if (queued.next >= queued.records.length) this.#advanceEvent();
-			return event;
+			return { push: { index: queued.offset + next, value: this.#validate(queued.records[next]) } };
 		}
 
 		this.#advanceEvent();
+		if ("push" in queued) return { push: { index: queued.push.index, value: this.#validate(queued.push.value) } };
 		return queued;
+	}
+
+	#validate(value: unknown): T {
+		if (!this.#schema) return value as T;
+		try {
+			return this.#schema.parse(value);
+		} catch (error) {
+			this.#failed = { error };
+			// Nothing is delivered after a failure, so hold nothing either.
+			this.#clearEvents();
+			throw error;
+		}
 	}
 
 	#advanceEvent(): void {
@@ -213,5 +237,14 @@ export class Decoder<T> {
 	#range(kind: "pop" | "skip", start: number, end: number): void {
 		if (start >= end) return;
 		this.#events.push(kind === "pop" ? { pop: { start, end } } : { skip: { start, end } });
+	}
+}
+
+/** Types for {@link Decoder}. */
+export namespace Decoder {
+	/** Window decoder options. */
+	export interface Config<T> {
+		/** Validate each record as it is delivered. */
+		schema?: Schema<T>;
 	}
 }

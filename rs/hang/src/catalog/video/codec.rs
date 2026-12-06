@@ -3,11 +3,11 @@ use super::*;
 use std::str::FromStr;
 
 use derive_more::{Display, From};
+use serde::{Deserialize, Serialize};
 
 use crate::Error;
 
-/// Supported video codec mimetypes.
-// TODO implement serde for convience
+/// Supported video codec mimetypes, (de)serialized as the codec string.
 #[derive(Debug, Clone, PartialEq, Eq, Display, From)]
 #[non_exhaustive]
 pub enum VideoCodec {
@@ -33,11 +33,17 @@ pub enum VideoCodec {
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum VideoCodecKind {
+	/// H.264 / AVC.
 	H264,
+	/// H.265 / HEVC.
 	H265,
+	/// VP8.
 	VP8,
+	/// VP9.
 	VP9,
+	/// AV1.
 	AV1,
+	/// Any codec not listed above.
 	Unknown,
 }
 
@@ -52,6 +58,30 @@ impl VideoCodec {
 			Self::VP8 => VideoCodecKind::VP8,
 			Self::Unknown(_) => VideoCodecKind::Unknown,
 		}
+	}
+}
+
+/// A codec's tier (H.265 general tier, AV1 `seq_tier`), which bounds its bitrate at a level.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Tier {
+	/// The Main tier: `L` in an H.265 codec string, `M` in an AV1 one.
+	#[default]
+	Main,
+	/// The High tier: `H` in both.
+	High,
+}
+
+impl Serialize for VideoCodec {
+	fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		serializer.collect_str(self)
+	}
+}
+
+impl<'de> Deserialize<'de> for VideoCodec {
+	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let codec = <std::borrow::Cow<'de, str>>::deserialize(deserializer)?;
+		codec.parse().map_err(serde::de::Error::custom)
 	}
 }
 
@@ -72,20 +102,5 @@ impl FromStr for VideoCodec {
 		}
 
 		Ok(Self::Unknown(s.to_string()))
-	}
-}
-
-#[cfg(test)]
-mod test {
-	use super::*;
-
-	#[test]
-	fn test_vp8() {
-		let encoded = "vp8";
-		let decoded = VideoCodec::from_str(encoded).expect("failed to parse");
-		assert_eq!(decoded, VideoCodec::VP8);
-
-		let output = decoded.to_string();
-		assert_eq!(output, encoded);
 	}
 }

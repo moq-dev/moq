@@ -2,12 +2,17 @@ set fallback
 
 mod apt
 mod rpm
-# `just infra nix push` for Release Nix. Deploy its worker from main, not from
-# here, so a release checkout never rolls nix.moq.dev back.
+mod moq-sh
+mod mbx
 mod nix
+mod corpus
+mod go
 mod maven
 
 # Deploy all infra workers.
 deploy:
     just apt deploy
     just rpm deploy
+    just moq-sh deploy
+    just nix deploy
+    just go deploy

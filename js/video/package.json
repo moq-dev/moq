@@ -1,0 +1,24 @@
+{
+	"name": "@moq/video",
+	"type": "module",
+	"version": "0.1.0",
+	"description": "Render Media over QUIC video frames to a canvas through WebGPU or Canvas2D",
+	"license": "(MIT OR Apache-2.0)",
+	"private": true,
+	"sideEffects": false,
+	"exports": {
+		".": "./src/index.ts"
+	},
+	"scripts": {
+		"check": "bun check --no-script",
+		"test": "bun test --only-failures"
+	},
+	"dependencies": {
+		"@moq/signals": "workspace:^"
+	},
+	"devDependencies": {
+		"@moq/clock": "workspace:^",
+		"@types/bun": "^1.4.5",
+		"typescript": "7.0.2"
+	}
+}

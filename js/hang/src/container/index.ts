@@ -1,14 +1,19 @@
 /**
  * Per-frame container formats (timestamp plus codec bitstream): the legacy varint
- * container, CMAF (fMP4), and LOC, with consumers and producers to read/write them.
+ * container and LOC, with consumers and producers to read/write them.
  *
  * @module
  */
 
-export * as Loc from "@moq/loc";
-export * as Cmaf from "./cmaf";
-export { Consumer, type ConsumerProps } from "./consumer";
-export type { Format } from "./format";
-export * as Legacy from "./legacy";
-export { type TrackInfoOptions, trackInfo } from "./track";
-export * from "./types";
+export { Consumer, type ConsumerProps, DELAY_MAX, type Delay, type Read, subscription, update } from "./consumer.ts";
+/** The CTS varint container (PTS = transport timestamp + CTS). */
+export * as Cts from "./cts.ts";
+export type { Format } from "./format.ts";
+/** The legacy varint container. */
+export * as Legacy from "./legacy.ts";
+/** The LOC container, plus its single-frame wire encoding. */
+export * as Loc from "./loc.ts";
+/** The raw zero-header container (PTS = transport timestamp). */
+export * as Raw from "./raw.ts";
+export { JOIN, MAX_AGE, type TrackInfoOptions, trackInfo } from "./track.ts";
+export * from "./types.ts";

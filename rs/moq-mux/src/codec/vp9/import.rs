@@ -12,7 +12,7 @@ use super::FrameHeader;
 /// [`catalog::Reserved`](crate::catalog::Reserved) it reserves its rendition from.
 pub struct Import {
 	// The track being produced.
-	track: crate::container::Producer<crate::catalog::hang::Container, hang::catalog::VideoConfig>,
+	track: crate::container::Producer<crate::catalog::hang::Wire, hang::catalog::VideoConfig>,
 
 	catalog: crate::codec::video::Catalog,
 }
@@ -30,7 +30,7 @@ impl Import {
 	) -> crate::Result<Self> {
 		// The hint names the container; the writer is built from that same value so the wire
 		// cannot disagree with what the rendition advertises.
-		let wire = crate::catalog::hang::Container::try_from(&hint)?;
+		let wire = crate::catalog::hang::Wire::try_from(&hint)?;
 		let catalog = crate::codec::video::Catalog::new(hint);
 		let track = reserved.video(track, wire, None)?;
 		let mut import = Self { track, catalog };
@@ -54,7 +54,8 @@ impl Import {
 	}
 
 	fn init(&mut self, vp9: hang::catalog::VP9, width: u32, height: u32) -> crate::Result<()> {
-		let mut config = hang::catalog::VideoConfig::new(vp9);
+		let mut config = hang::catalog::VideoConfig::new(vp9.clone());
+		config.color = super::color(&vp9);
 		config.coded_width = Some(width);
 		config.coded_height = Some(height);
 
@@ -62,10 +63,8 @@ impl Import {
 		Ok(())
 	}
 
-	/// Apply a resolved config, updating the catalog rendition in place.
+	/// Apply a resolved config, minting a track when the decoder identity changes.
 	///
-	/// A changed config just re-mirrors the rendition; there are no fixed tracks to reject a
-	/// reconfiguration.
 	fn apply_config(&mut self, config: hang::catalog::VideoConfig) -> crate::Result<()> {
 		self.catalog.publish(&mut self.track, config)
 	}
@@ -84,31 +83,13 @@ impl Import {
 		let pts = self.track.timestamp(pts)?;
 		self.track.write(Frame {
 			timestamp: pts,
+			decode: None,
 			payload: frame.into_bytes(),
 			keyframe: header.keyframe,
 			duration: None,
 		})?;
-		let demand = self.track.track().is_used();
-		self.catalog.on_frame(&mut self.track, demand)?;
 
 		Ok(())
-	}
-
-	/// Re-evaluate stall from source silence.
-	pub fn tick(&mut self) -> crate::Result<()> {
-		let demand = self.track.track().is_used();
-		self.catalog.tick(&mut self.track, demand)
-	}
-
-	/// The source is gone; this rendition is never stalled while idle.
-	pub fn idle(&mut self) -> crate::Result<()> {
-		self.catalog.idle(&mut self.track)
-	}
-
-	/// Record the encode duration before publishing its frames so the catalog can report a stall.
-	pub fn observe_lag(&mut self, lag: std::time::Duration) -> crate::Result<()> {
-		let demand = self.track.track().is_used();
-		self.catalog.observe_lag(&mut self.track, demand, lag)
 	}
 
 	/// A watch-only handle to this track's subscriber demand.
@@ -116,25 +97,16 @@ impl Import {
 		self.track.track().demand()
 	}
 
-	/// Record a locally encoded frame's transport handoff for catalog jitter measurement.
-	pub fn flush(&mut self, timestamp: moq_net::Timestamp, now: std::time::Instant) -> crate::Result<()> {
-		self.track.flush(timestamp, now)
+	/// Finish the track, flushing the current group, and return the [`Finished`](crate::container::Finished)
+	/// track, which keeps it and its catalog rendition published.
+	///
+	/// A finish that fails drops the track instead, so it can't be retried.
+	pub fn finish(
+		self,
+	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire, hang::catalog::VideoConfig>> {
+		self.track.finish()
 	}
 
-	/// Finish the track, flushing the current group.
-	pub fn finish(&mut self) -> crate::Result<()> {
-		self.track.finish()?;
-		Ok(())
-	}
-
-	/// Abort the track with `err` instead of finishing it cleanly, so subscribers
-	/// see the real cause rather than [`moq_net::Error::Dropped`]. Consumes this importer.
-	pub fn abort(self, err: moq_net::Error) {
-		self.track.abort(err);
-	}
-
-	/// Publish what the track measured (bitrate, jitter) into the catalog rendition, filling only
-	/// the fields its config didn't supply.
 	/// Cut the current group at `end` without finishing the track.
 	pub fn cut(&mut self, end: Option<moq_net::Timestamp>) -> crate::Result<()> {
 		self.track.cut(end)?;
@@ -146,10 +118,11 @@ impl Import {
 		self.track.discontinuity()
 	}
 
-	/// Close the current group and open the next one at `sequence`.
-	pub fn seek(&mut self, sequence: u64) -> crate::Result<()> {
-		self.track.seek(sequence)?;
-		Ok(())
+	/// Advertise whether this rendition is being produced, as the catalog's
+	/// [`enabled`](hang::catalog::VideoConfig::enabled): a publisher that stops encoding it
+	/// disables it, so viewers select another rendition rather than wait for frames.
+	pub fn set_enabled(&mut self, enabled: bool) -> crate::Result<()> {
+		self.catalog.set_enabled(&mut self.track, enabled)
 	}
 }
 
@@ -194,7 +167,7 @@ mod tests {
 			.decode(&[0x84, 0x00, 0x00], Some(Timestamp::from_micros(33_000).unwrap()))
 			.unwrap();
 
-		import.finish().unwrap();
+		let _finished = import.finish().unwrap();
 	}
 
 	#[tokio::test(start_paused = true)]

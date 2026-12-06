@@ -1,6 +1,6 @@
 ---
 title: MoQ vs RTMP/SRT
-description: Pull-based contribution, on-demand encoding, and redundant ingest
+description: Pull-based contribution, optional on-demand encoding, and failover
 ---
 
 # MoQ vs RTMP/SRT
@@ -15,21 +15,29 @@ downstream wants the second one.
 A MoQ viewer's first act is subscribing to the catalog. It then subscribes to
 the renditions it wants, and that subscription travels upstream (merging with
 duplicates) until one copy reaches the publisher. No subscribers, no
-transmission, and a publisher can go further and not encode either.
+transmission.
 
 That matters for long-tail content: hundreds of security cameras uploading
-360p, with 1080p pulled only when someone zooms in. It matters for AI too, where
-a captions track backed by an expensive model runs only while someone has
-captions on.
+360p, with 1080p pulled only when someone zooms in.
 
-## Redundant ingest for free
+Encoding is a separate choice. MoQ's own publishers keep encoding video while a
+source is enabled, and keep raw audio to encode once someone listens, so a
+viewer who arrives late can still fetch the last few seconds. A publisher can
+opt in to encoding on demand instead, which saves the work while nobody watches
+at the cost of that past. It pays off when the encode is the expensive part,
+such as a captions track backed by an AI model that runs only while someone has
+captions on, or a transcoder's extra renditions.
 
-Because tracks are only pulled where they're needed, a publisher can open
-several connections that might be used. Primary and secondary ingest is two
-connections and no business logic: subscriptions ride the primary until it
-fails, then move. Two encoders sharing a Hop ID become interchangeable
-sources that relays fail over between at a group boundary; see
-[redundant publishers](/bin/cli#redundant-publishers).
+## Failover and restarts
+
+A broadcast can be announced over several connections. Seamless failover
+between them needs a [publisher identity](/concept/moq-lite#publisher-identities)
+carried on every hop (moq-lite 07), which names the stream behind a
+broadcast: replicas sharing one fail over mid-group, and a restart is a new
+identity that viewers switch to instead of stalling on the old group numbers.
+The RTMP, SRT, and WHIP ingests mint one per connection. Over an older wire the
+receiving relay mints an identity per announcement, so failover onto such a
+route is a restart.
 
 ## One protocol both ways
 

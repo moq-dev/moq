@@ -1,196 +1,218 @@
-//! The SPS fields moq-mux reads, with a fallback for an SPS that scuffle_h265 refuses.
+//! H.265 sequence parameter sets (ITU-T H.265 7.3.2.2.1), read with kodecs-h265.
 //!
-//! scuffle_h265 turns semantic constraints deep in the SPS (VUI colour fields, HRD, extensions)
-//! into parse errors, and real encoders break some of them: cameras ship `matrix_coeffs` 0 on
-//! 4:2:0, which ITU-T H.265 E.3.1 forbids and libavcodec and GStreamer decode anyway. The codec
-//! string, coded size and hvcC header only need the SPS head, which ends at
-//! `bit_depth_chroma_minus8`. So when scuffle_h265 refuses a value (`InvalidData`), [`Sps::parse`]
-//! reads the head itself. A truncated SPS, or one whose head is invalid, is still an error.
+//! Real encoders break constraints deep in the SPS: a complete SPS whose VUI values the parser
+//! refuses still leaves the fields before it, which the codec string, coded size and hvcC header
+//! need, so [`Sps::parse_or_head`] falls back to them. Cameras also ship `matrix_coeffs` 0 on 4:2:0,
+//! which E.3.1 forbids and libavcodec and GStreamer decode anyway; such a colour description
+//! reads as absent here, while the rest of the VUI stands.
 
-use h264_parser::{bitreader::BitReader, eg::read_ue};
-use scuffle_h265::{NALUnitType, SpsNALUnit};
+use kodecs_h264::BitReader;
 
 use super::{Error, Result};
 
-/// The SPS fields up to `bit_depth_chroma_minus8` (ITU-T H.265 7.3.2.2.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SpsHead {
-	pub profile_space: u8,
-	pub tier_flag: bool,
-	pub profile_idc: u8,
-	pub profile_compatibility_flags: [u8; 4],
-	/// As [`pack_constraint_flags`](super::pack_constraint_flags) packs them.
-	pub constraint_flags: [u8; 6],
-	pub level_idc: u8,
-	pub max_sub_layers_minus1: u8,
-	pub temporal_id_nesting_flag: bool,
-	pub chroma_format_idc: u8,
-	pub bit_depth_luma_minus8: u8,
-	pub bit_depth_chroma_minus8: u8,
-	/// The picture size inside the conformance window.
-	pub width: u32,
-	pub height: u32,
+type ReadResult<T> = std::result::Result<T, kodecs_h264::Error>;
+
+/// An SPS with its cropped picture size and any parsed VUI signal.
+#[derive(Debug, Clone)]
+pub struct Sps {
+	/// The parsed SPS. Without its VUI when the VUI or what follows it was refused.
+	pub(crate) sps: kodecs_h265::Sps,
 }
 
-/// A parsed SPS: its head, plus scuffle_h265's full parse (with the VUI) when it accepted the SPS.
-pub(crate) struct Sps {
-	pub head: SpsHead,
-	pub full: Option<scuffle_h265::SpsRbsp>,
+/// The colour code points and range signalled by an H.265 VUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoSignal {
+	/// The colour primaries code point.
+	pub primaries: u8,
+	/// The transfer characteristics code point.
+	pub transfer: u8,
+	/// The matrix coefficients code point.
+	pub matrix: u8,
+	/// Whether the samples use the full numeric range.
+	pub full_range: bool,
 }
 
 impl Sps {
-	/// Parse an SPS NAL unit, keeping only its head when scuffle_h265 refuses a later value.
-	pub(crate) fn parse(nal: &[u8]) -> Result<Self> {
-		match SpsNALUnit::parse(&mut &nal[..]) {
-			Ok(sps) => Ok(Self {
-				head: SpsHead::from_rbsp(&sps.rbsp)?,
-				full: Some(sps.rbsp),
-			}),
-			// A value scuffle_h265 refused, not a bitstream that ran out.
-			Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
-				let head = SpsHead::parse(nal).ok_or(Error::SpsParse)?;
-				tracing::warn!(%err, "H.265 SPS refused by scuffle_h265; using its head, without the VUI");
-				Ok(Self { head, full: None })
-			}
-			Err(_) => Err(Error::SpsParse),
-		}
+	/// Parse a complete SPS NAL unit, including its header, refusing any invalid or truncated field.
+	pub fn parse(nal: &[u8]) -> Result<Self> {
+		let sps = kodecs_h265::Sps::parse(nal).map_err(|_| Error::SpsParse)?;
+		Ok(Self { sps })
 	}
-}
 
-impl SpsHead {
-	fn from_rbsp(rbsp: &scuffle_h265::SpsRbsp) -> Result<Self> {
-		let profile = &rbsp.profile_tier_level.general_profile;
-		// scuffle_h265's `cropped_width` subtracts unchecked, so crop here and refuse a conformance
-		// window that leaves no picture, as `read` does.
-		let window = &rbsp.conformance_window;
-		let crop = |size: u64, sub: u8, start: u64, end: u64| {
-			let offset = start.checked_add(end)?.checked_mul(sub.into())?;
-			u32::try_from(size.checked_sub(offset)?).ok().filter(|size| *size > 0)
-		};
-		let width = crop(
-			rbsp.pic_width_in_luma_samples.get(),
-			rbsp.sub_width_c(),
-			window.conf_win_left_offset,
-			window.conf_win_right_offset,
-		)
-		.ok_or(Error::SpsParse)?;
-		let height = crop(
-			rbsp.pic_height_in_luma_samples.get(),
-			rbsp.sub_height_c(),
-			window.conf_win_top_offset,
-			window.conf_win_bottom_offset,
-		)
-		.ok_or(Error::SpsParse)?;
-		Ok(Self {
-			profile_space: profile.profile_space,
-			tier_flag: profile.tier_flag,
-			profile_idc: profile.profile_idc,
-			profile_compatibility_flags: profile.profile_compatibility_flag.bits().to_be_bytes(),
-			constraint_flags: super::pack_constraint_flags(profile),
-			level_idc: profile.level_idc.ok_or(Error::MissingLevelIdc)?,
-			max_sub_layers_minus1: rbsp.sps_max_sub_layers_minus1,
-			temporal_id_nesting_flag: rbsp.sps_temporal_id_nesting_flag,
-			chroma_format_idc: rbsp.chroma_format_idc,
-			bit_depth_luma_minus8: rbsp.bit_depth_luma_minus8,
-			bit_depth_chroma_minus8: rbsp.bit_depth_chroma_minus8,
-			width,
-			height,
+	/// Return the picture size inside its conformance window.
+	pub fn size(&self) -> (u32, u32) {
+		let visible = self.sps.visible_rectangle();
+		(visible.max.x - visible.min.x, visible.max.y - visible.min.y)
+	}
+
+	/// Return the VUI's video signal when present.
+	///
+	/// A colour description that breaks E.3.1's `matrix_coeffs` constraints reads as absent: identity
+	/// (0) needs 4:4:4 at one bit depth, and YCgCo (8) one bit depth, or 4:4:4 with chroma a bit
+	/// deeper.
+	pub fn video_signal(&self) -> Option<VideoSignal> {
+		let sps = &self.sps;
+		let vui = &sps.vui_parameters;
+		if !sps.vui_parameters_present_flag || !vui.video_signal_type_present_flag {
+			return None;
+		}
+		let (luma, chroma) = (sps.bit_depth_luma_minus8, sps.bit_depth_chroma_minus8);
+		let yuv444 = sps.chroma_format_idc == 3;
+		let matrix = vui.matrix_coeffs;
+		let valid = (matrix != 0 || (luma == chroma && yuv444))
+			&& (matrix != 8 || luma == chroma || (chroma == luma + 1 && yuv444));
+		if !valid {
+			return None;
+		}
+		// kodecs-h265 fills an absent colour description with 2, unspecified (E.3.1).
+		Some(VideoSignal {
+			primaries: vui.colour_primaries,
+			transfer: vui.transfer_characteristics,
+			matrix,
+			full_range: vui.video_full_range_flag,
 		})
 	}
 
-	/// Read the head of an SPS NAL unit (header included). `None` when the NAL is not an SPS, ends
-	/// before `bit_depth_chroma_minus8`, or breaks a constraint on the head.
-	fn parse(nal: &[u8]) -> Option<Self> {
-		let [header, header2, payload @ ..] = nal else {
-			return None;
-		};
-		// forbidden_zero_bit, nal_unit_type, and TemporalId 0 for an SPS (7.4.2.2).
-		if header & 0x80 != 0 || super::split::nal_unit_type(*header) != NALUnitType::SpsNut || header2 & 0x07 != 1 {
-			return None;
-		}
-		let rbsp = h264_parser::nal::ebsp_to_rbsp(payload);
-		Self::read(&mut BitReader::new(&rbsp)).ok()?
+	/// Parse an SPS NAL unit, falling back to the fields before its VUI when the VUI's values are
+	/// refused. A truncated SPS is refused either way.
+	pub(crate) fn parse_or_head(nal: &[u8]) -> Result<Self> {
+		let sps = kodecs_h265::Sps::parse(nal)
+			.inspect_err(|err| tracing::warn!(?err, "H.265 SPS refused; using the fields before its VUI"))
+			.or_else(|_| kodecs_h265::Sps::parse_without_vui(nal))
+			.map_err(|_| Error::SpsParse)?;
+		Ok(Self { sps })
 	}
 
-	/// Read the head from the SPS RBSP: `Ok(None)` for an out-of-range value.
-	fn read(r: &mut BitReader<'_>) -> h264_parser::Result<Option<Self>> {
-		r.skip_bits(4)?; // sps_video_parameter_set_id
-		let max_sub_layers_minus1 = r.read_bits(3)? as u8;
-		let temporal_id_nesting_flag = r.read_flag()?;
-		// 7.4.3.2.1: at most 7 sub-layers, and a single sub-layer is nested.
-		if max_sub_layers_minus1 > 6 || (max_sub_layers_minus1 == 0 && !temporal_id_nesting_flag) {
-			return Ok(None);
+	/// The colour the VUI's video signal type carries.
+	pub(crate) fn color(&self) -> Option<hang::catalog::Color> {
+		let signal = self.video_signal()?;
+		// Unspecified code points in limited range are what an absent signal infers (E.3.1), so
+		// only a departure from them was signalled. A stream that signals limited range and
+		// nothing else reads as unsignalled, which a renderer assumes anyway.
+		if (signal.primaries, signal.transfer, signal.matrix, signal.full_range) == (2, 2, 2, false) {
+			return None;
 		}
-
-		// profile_tier_level(1, sps_max_sub_layers_minus1), 7.3.3
-		let profile_space = r.read_bits(2)? as u8;
-		let tier_flag = r.read_flag()?;
-		let profile_idc = r.read_bits(5)? as u8;
-		let profile_compatibility_flags = r.read_bits(32)?.to_be_bytes();
-		// progressive_source, interlaced_source, non_packed_constraint and frame_only_constraint.
-		let constraint_flags = [(r.read_bits(4)? as u8) << 4, 0, 0, 0, 0, 0];
-		r.skip_bits(44)?; // the other 43 constraint and reserved bits, and general_inbld_flag
-		let level_idc = r.read_u8()?;
-		let sub_layers = usize::from(max_sub_layers_minus1);
-		let mut present = [(false, false); 6];
-		for flags in &mut present[..sub_layers] {
-			*flags = (r.read_flag()?, r.read_flag()?);
-		}
-		if sub_layers > 0 {
-			r.skip_bits(2 * (8 - u32::from(max_sub_layers_minus1)))?; // reserved_zero_2bits
-		}
-		for &(profile, level) in &present[..sub_layers] {
-			// A sub-layer profile is the same 88 bits as the general one; sub_layer_level_idc is 8.
-			r.skip_bits(88 * u32::from(profile) + 8 * u32::from(level))?;
-		}
-
-		let sps_seq_parameter_set_id = read_ue(r)?;
-		let chroma_format_idc = read_ue(r)?;
-		if sps_seq_parameter_set_id > 15 || chroma_format_idc > 3 {
-			return Ok(None);
-		}
-		if chroma_format_idc == 3 {
-			r.skip_bits(1)?; // separate_colour_plane_flag
-		}
-		let pic_width = read_ue(r)?;
-		let pic_height = read_ue(r)?;
-		// conformance_window_flag, then the left, right, top and bottom offsets.
-		let [left, right, top, bottom] = if r.read_flag()? {
-			[read_ue(r)?, read_ue(r)?, read_ue(r)?, read_ue(r)?]
-		} else {
-			[0; 4]
-		};
-		let bit_depth_luma_minus8 = read_ue(r)?;
-		let bit_depth_chroma_minus8 = read_ue(r)?;
-		if bit_depth_luma_minus8 > 8 || bit_depth_chroma_minus8 > 8 {
-			return Ok(None);
-		}
-
-		// The window offsets count chroma samples: SubWidthC and SubHeightC from Table 6-1.
-		let sub_width_c = if matches!(chroma_format_idc, 1 | 2) { 2 } else { 1 };
-		let sub_height_c = if chroma_format_idc == 1 { 2 } else { 1 };
-		let width = pic_width.checked_sub(left.saturating_add(right).saturating_mul(sub_width_c));
-		let height = pic_height.checked_sub(top.saturating_add(bottom).saturating_mul(sub_height_c));
-		let (Some(width @ 1..), Some(height @ 1..)) = (width, height) else {
-			return Ok(None);
-		};
-
-		Ok(Some(Self {
-			profile_space,
-			tier_flag,
-			profile_idc,
-			profile_compatibility_flags,
-			constraint_flags,
-			level_idc,
-			max_sub_layers_minus1,
-			temporal_id_nesting_flag,
-			chroma_format_idc: chroma_format_idc as u8,
-			bit_depth_luma_minus8: bit_depth_luma_minus8 as u8,
-			bit_depth_chroma_minus8: bit_depth_chroma_minus8 as u8,
-			width,
-			height,
-		}))
+		crate::codec::color::cicp(
+			signal.primaries,
+			signal.transfer,
+			signal.matrix,
+			Some(signal.full_range),
+		)
 	}
+
+	/// `sps_max_num_reorder_pics` at the highest sub-layer.
+	pub(crate) fn reorder_depth(&self) -> u32 {
+		let highest = usize::from(self.sps.max_sub_layers_minus1);
+		self.sps.max_num_reorder_pics[highest].into()
+	}
+
+	/// The VUI's sample aspect ratio, when signalled with a registered `aspect_ratio_idc` or as a
+	/// SAR.
+	pub(crate) fn sample_aspect(&self) -> Option<(u32, u32)> {
+		let vui = self.vui()?;
+		if !vui.aspect_ratio_info_present_flag {
+			return None;
+		}
+		match vui.aspect_ratio_idc {
+			// EXTENDED_SAR
+			255 => Some((vui.sar_width.into(), vui.sar_height.into())),
+			idc => crate::codec::video::sample_aspect(idc),
+		}
+	}
+
+	/// One picture's duration at the highest sub-layer as `(units, scale)`, when the HRD
+	/// parameters fix the picture rate within the CVS (E.3.2). Without that the VUI tick only
+	/// bounds the rate from above.
+	pub(crate) fn period(&self) -> Option<(u64, u64)> {
+		let vui = self.vui()?;
+		if !vui.timing_info_present_flag {
+			return None;
+		}
+		let highest = vui.hrd.sub_layers.last()?;
+		if !highest.fixed_pic_rate_within_cvs_flag {
+			return None;
+		}
+		let elemental = u64::from(highest.elemental_duration_in_tc_minus1) + 1;
+		let units = elemental.checked_mul(u64::from(vui.num_units_in_tick))?;
+		Some((units, u64::from(vui.time_scale)))
+	}
+
+	/// The HRD the VUI declares at the highest sub-layer: the NAL HRD's last schedule, or the VCL
+	/// HRD's when that is all there is.
+	pub(crate) fn hrd(&self) -> Option<crate::codec::video::Hrd> {
+		let vui = self.vui()?;
+		let highest = vui.hrd.sub_layers.last()?;
+		let spec = highest.nal.last().or(highest.vcl.last())?;
+		// (E-75) and (E-76).
+		Some(crate::codec::video::Hrd {
+			bit_rate: (u64::from(spec.bit_rate_value_minus1) + 1) << (6 + u32::from(vui.hrd.bit_rate_scale)),
+			cpb_size: (u64::from(spec.cpb_size_value_minus1) + 1) << (4 + u32::from(vui.hrd.cpb_size_scale)),
+		})
+	}
+
+	/// The general profile's progressive, interlaced, non-packed and frame-only flags in the first
+	/// byte's high bits, as the hvcC and codec string carry them.
+	pub(crate) fn constraint_flags(&self) -> [u8; 6] {
+		let general = &self.sps.profile_tier_level.general;
+		let flags = [
+			general.progressive_source_flag,
+			general.interlaced_source_flag,
+			general.non_packed_constraint_flag,
+			general.frame_only_constraint_flag,
+		];
+		let first = flags.iter().fold(0, |byte, &flag| byte << 1 | u8::from(flag)) << 4;
+		[first, 0, 0, 0, 0, 0]
+	}
+
+	/// The general profile's `general_profile_compatibility_flag`s, the first in the high bit.
+	pub(crate) fn profile_compatibility_flags(&self) -> [u8; 4] {
+		self.sps
+			.profile_tier_level
+			.general
+			.profile_compatibility_flags()
+			.to_be_bytes()
+	}
+
+	/// The VUI, when the SPS carries one that parsed.
+	fn vui(&self) -> Option<&kodecs_h265::Vui> {
+		self.sps.vui_parameters_present_flag.then_some(&self.sps.vui_parameters)
+	}
+}
+
+/// Read `sps_seq_parameter_set_id` from an SPS RBSP (the payload after the NAL header) in layer
+/// `layer`, whose `nuh_layer_id` picks the layout (F.7.3.2.2.1).
+pub(crate) fn id(r: &mut BitReader<'_>, layer: u8) -> ReadResult<u32> {
+	r.skip_bits(4)?;
+	let max_sub_layers_minus1 = r.read_bits(3)? as u8;
+	// MultiLayerExtSpsFlag: an enhancement layer's SPS that inherits its profile_tier_level.
+	if layer > 0 && max_sub_layers_minus1 == 7 {
+		return r.read_ue_max(15);
+	}
+	r.skip_bits(1)?;
+	r.skip_bits(96)?; // the general profile's 88 bits and general_level_idc
+	skip_sub_layers(r, max_sub_layers_minus1)?;
+	r.read_ue_max(15)
+}
+
+/// Skip the sub-layer half of profile_tier_level (7.3.3), which follows `general_level_idc`.
+fn skip_sub_layers(r: &mut BitReader<'_>, max_sub_layers_minus1: u8) -> ReadResult<()> {
+	// 7.4.3.2.1: at most 7 sub-layers.
+	if max_sub_layers_minus1 > 6 {
+		return Err(kodecs_h264::Error::Range);
+	}
+	let sub_layers = usize::from(max_sub_layers_minus1);
+	let mut present = [(false, false); 6];
+	for flags in &mut present[..sub_layers] {
+		*flags = (r.read_bit()?, r.read_bit()?);
+	}
+	if sub_layers > 0 {
+		r.skip_bits((2 * (8 - u32::from(max_sub_layers_minus1))) as usize)?;
+	}
+	for &(profile, level) in &present[..sub_layers] {
+		// A sub-layer profile is the same 88 bits as the general one; sub_layer_level_idc is 8.
+		r.skip_bits((88 * u32::from(profile) + 8 * u32::from(level)) as usize)?;
+	}
+	Ok(())
 }
 
 #[cfg(test)]
@@ -198,102 +220,82 @@ mod tests {
 	use super::super::fixtures;
 	use super::*;
 
-	/// The x265 fixture with `sps_max_sub_layers_minus1 = 2`: sub-layer 0 signals its profile,
-	/// sub-layer 1 its level, so the head walks both sub-layer branches of 7.3.3.
-	const SPS_SUB_LAYERS: &[u8] = &[
-		0x42, 0x01, 0x05, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x5d,
-		0x90, 0x00, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x5d, 0xa0,
-		0x02, 0x80, 0x80, 0x2d, 0x16, 0x51, 0x59, 0xa4, 0x93, 0x2b, 0xc0, 0x5a, 0x02, 0x00, 0x00, 0x03, 0x00, 0x02,
-		0x00, 0x00, 0x03, 0x00, 0x3c, 0x10,
-	];
-
-	/// As [`SPS_SUB_LAYERS`], but sub-layer 0 signals both its profile and its level.
-	const SPS_SUB_LAYER_PROFILE_AND_LEVEL: &[u8] = &[
-		0x42, 0x01, 0x05, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x5d,
-		0xd0, 0x00, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x5a, 0x5d,
-		0xa0, 0x02, 0x80, 0x80, 0x2d, 0x16, 0x51, 0x59, 0xa4, 0x93, 0x2b, 0xc0, 0x5a, 0x02, 0x00, 0x00, 0x03, 0x00,
-		0x02, 0x00, 0x00, 0x03, 0x00, 0x3c, 0x10,
-	];
-
-	/// The head reader agrees with scuffle_h265 on every SPS scuffle_h265 accepts.
+	/// The fields callers read, from x265's HDR10 and B-pyramid encodes and nvenc's anamorphic one.
 	#[test]
-	fn head_matches_the_full_parse() {
-		for nal in [fixtures::SPS, fixtures::SPS_PYRAMID, SPS_SUB_LAYERS] {
-			let sps = Sps::parse(nal).unwrap();
-			assert!(sps.full.is_some(), "scuffle_h265 accepts this SPS");
-			assert_eq!(SpsHead::parse(nal), Some(sps.head));
-		}
-		assert_eq!(SpsHead::parse(SPS_SUB_LAYERS).unwrap().max_sub_layers_minus1, 2);
-	}
-
-	/// scuffle_h265 0.2.2 reads that `sub_layer_level_idc` twice and refuses the SPS; the head
-	/// reads it as GStreamer's parser does.
-	#[test]
-	fn sub_layer_profile_and_level() {
-		let expected = SpsHead {
-			max_sub_layers_minus1: 2,
-			..SpsHead::parse(fixtures::SPS).unwrap()
-		};
-		assert_eq!(Sps::parse(SPS_SUB_LAYER_PROFILE_AND_LEVEL).unwrap().head, expected);
-	}
-
-	/// Zeroed VUI colour fields on 4:2:0: scuffle_h265 refuses the SPS, the head carries on.
-	#[test]
-	fn zeroed_colour_description_falls_back_to_the_head() {
-		let sps = Sps::parse(fixtures::SPS_ZERO_COLOUR).unwrap();
-		assert!(sps.full.is_none(), "scuffle_h265 refuses this SPS");
+	fn fixtures_read_their_fields() {
+		let hdr10 = Sps::parse(fixtures::SPS_HDR10).unwrap();
+		assert_eq!(hdr10.size(), (64, 64));
 		assert_eq!(
-			sps.head,
-			SpsHead {
-				profile_space: 0,
-				tier_flag: false,
-				profile_idc: 1,
-				profile_compatibility_flags: [0x60, 0, 0, 0],
-				constraint_flags: [0; 6],
-				level_idc: 150,
-				max_sub_layers_minus1: 0,
-				temporal_id_nesting_flag: true,
-				chroma_format_idc: 1,
-				bit_depth_luma_minus8: 0,
-				bit_depth_chroma_minus8: 0,
-				width: 1920,
-				height: 1080,
-			}
+			hdr10.video_signal(),
+			Some(VideoSignal {
+				primaries: 9,
+				transfer: 16,
+				matrix: 9,
+				full_range: false,
+			})
 		);
+		assert_eq!(hdr10.constraint_flags(), [0x90, 0, 0, 0, 0, 0]);
+		assert_eq!(hdr10.profile_compatibility_flags(), [0x20, 0, 0, 0]);
+
+		let pyramid = Sps::parse(fixtures::SPS_PYRAMID).unwrap();
+		assert_eq!(pyramid.reorder_depth(), 2);
+		assert_eq!(pyramid.period(), Some((1, 25)));
+		assert!(pyramid.hrd().is_some());
+
+		let anamorphic = Sps::parse(fixtures::SPS_ANAMORPHIC).unwrap();
+		assert_eq!(anamorphic.size(), (1440, 1080));
+		assert_eq!(anamorphic.sample_aspect(), Some((4, 3)));
 	}
 
-	/// A conformance window that crops away the whole picture, or past it, is refused rather than
-	/// handing a zero (or wrapped) size to the display aspect.
+	/// Zeroed VUI colour fields on 4:2:0 break E.3.1: the colour reads as absent, and the rest of
+	/// the SPS stands.
 	#[test]
-	fn empty_conformance_window_is_refused() {
-		let rbsp = SpsNALUnit::parse(&mut &fixtures::SPS[..]).unwrap().rbsp;
-		let width = rbsp.pic_width_in_luma_samples.get() / u64::from(rbsp.sub_width_c());
-		for right in [width, width + 1] {
-			let mut rbsp = rbsp.clone();
-			rbsp.conformance_window.conf_win_left_offset = 0;
-			rbsp.conformance_window.conf_win_right_offset = right;
-			assert!(SpsHead::from_rbsp(&rbsp).is_err());
-		}
-		let height = rbsp.pic_height_in_luma_samples.get() / u64::from(rbsp.sub_height_c());
-		let mut rbsp = rbsp.clone();
-		rbsp.conformance_window.conf_win_top_offset = 0;
-		rbsp.conformance_window.conf_win_bottom_offset = height;
-		assert!(SpsHead::from_rbsp(&rbsp).is_err());
+	fn zeroed_colour_description_reads_as_absent() {
+		let sps = Sps::parse(fixtures::SPS_ZERO_COLOUR).unwrap();
+		assert_eq!(sps.size(), (1920, 1080));
+		assert_eq!(sps.video_signal(), None);
+		assert_eq!(sps.color(), None);
 	}
 
-	/// The fallback covers a refusal after the head, not a truncated or invalid head.
+	/// The fallback covers a refused VUI, not a refused field before it or a truncated SPS.
 	#[test]
-	fn truncated_or_invalid_head_is_still_an_error() {
-		assert!(Sps::parse(&fixtures::SPS[..8]).is_err());
-		assert!(Sps::parse(&fixtures::SPS_ZERO_COLOUR[..20]).is_err());
-		assert!(Sps::parse(&fixtures::SPS[..fixtures::SPS.len() - 6]).is_err());
+	fn the_fields_before_the_vui_must_parse() {
+		assert!(Sps::parse_or_head(&fixtures::SPS[..8]).is_err());
+		assert!(Sps::parse(fixtures::SPS).unwrap().vui().is_some());
+		assert!(Sps::parse_or_head(&fixtures::SPS[..fixtures::SPS.len() - 6]).is_err());
+		assert!(Sps::parse_or_head(fixtures::PPS).is_err());
+		assert!(Sps::parse_or_head(fixtures::VPS).is_err());
 		// TemporalId 1, then a single sub-layer without temporal nesting.
 		for (index, byte) in [(1, 0x02), (2, 0x00)] {
 			let mut nal = fixtures::SPS_ZERO_COLOUR.to_vec();
 			nal[index] = byte;
-			assert!(Sps::parse(&nal).is_err());
+			assert!(Sps::parse_or_head(&nal).is_err());
 		}
-		assert_eq!(SpsHead::parse(fixtures::PPS), None);
-		assert_eq!(SpsHead::parse(fixtures::VPS), None);
+	}
+
+	/// The id peek agrees with the parser, and reads an enhancement layer's SPS that inherits its
+	/// profile_tier_level, whose id follows `sps_ext_or_max_sub_layers_minus1`.
+	fn read_id(nal: &[u8], layer: u8) -> ReadResult<u32> {
+		let rbsp = crate::codec::annexb::rbsp_prefix(nal, 2);
+		id(&mut BitReader::new(&rbsp)?, layer)
+	}
+
+	#[test]
+	fn ids() {
+		for nal in [
+			fixtures::SPS,
+			fixtures::SPS_HDR10,
+			fixtures::SPS_PYRAMID,
+			fixtures::SPS_NVENC,
+			fixtures::SPS_ANAMORPHIC,
+			fixtures::MV_SPS,
+		] {
+			let sps = Sps::parse(nal).unwrap();
+			let id = read_id(nal, 0).unwrap();
+			assert_eq!(id, u32::from(sps.sps.seq_parameter_set_id));
+		}
+		let nal = fixtures::MV_SPS_LAYER1;
+		assert_eq!(read_id(nal, 1).unwrap(), 1);
+		assert!(read_id(nal, 0).is_err());
 	}
 }

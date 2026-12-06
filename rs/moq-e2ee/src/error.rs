@@ -4,15 +4,17 @@
 #[derive(thiserror::Error, Debug, Clone)]
 #[non_exhaustive]
 pub enum Error {
-	/// An integer is outside the profile bounds, a `bytes` field exceeds 65535, an epoch is empty or contains `/`, or a name is not 22 base64url characters.
+	/// The credential names a profile other than `moq-e2ee-01`.
+	#[error("profile")]
+	Profile,
+
+	/// An integer is outside the profile bounds, a `bytes` field exceeds 65535, an instance was
+	/// minted by a session, or a physical name does not parse.
 	#[error("identity")]
 	Identity,
 
-	/// The next AEAD operation would exceed `2^24` uses of that key or `2^36` plaintext bytes under that key.
-	#[error("exhausted")]
-	Exhausted,
-
-	/// Encrypting at a sequence this generation already allocated, or producing a track it already claimed.
+	/// Encrypting at a group start or datagram timestamp this generation already allocated for the
+	/// track's semantic name.
 	#[error("reuse")]
 	Reuse,
 
@@ -20,7 +22,7 @@ pub enum Error {
 	#[error("oversize")]
 	Oversize,
 
-	/// AEAD open failed, including relocation across any identity field.
+	/// AEAD open failed, including relocation across any identity field, or a physical name does not open under its generation.
 	#[error("authentication")]
 	Authentication,
 
@@ -29,5 +31,5 @@ pub enum Error {
 	Net(#[from] moq_net::Error),
 }
 
-/// A [`Result`](std::result::Result) using this crate's [`Error`].
+/// A [`Result`](std::result::Result) using this module's [`Error`].
 pub type Result<T> = std::result::Result<T, Error>;

@@ -4,8 +4,10 @@
 //! H.264 access units (SPS/PPS inline ahead of each keyframe) and returns packed
 //! I420.
 
+mod output_order;
+
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, VecDeque};
 
 use bytes::Bytes;
 use moq_net::Timestamp;
@@ -17,7 +19,7 @@ use openh264_sys2::{
 	dsRefListNullPtrs, dsRefLost,
 };
 
-use super::{Backend, Codec, Config};
+use super::{Backend, Codec, Config, Stream};
 use crate::frame::{I420, Surface};
 use crate::{Error, Frame};
 
@@ -74,6 +76,25 @@ const DECODER_RESET: DECODING_STATE = dsOutOfMemory | dsRefListNullPtrs;
 /// growing without bound.
 const MAX_PENDING: usize = 32;
 
+/// An outstanding access unit's timestamp, ordered by time.
+///
+/// [`Timestamp`] has no [`Ord`], since an unscaled one orders against no scaled
+/// one. `decode` refuses an unscaled timestamp, and scaled ones order totally.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Pending(Timestamp);
+
+impl Ord for Pending {
+	fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+		self.0.partial_cmp(&other.0).unwrap_or(std::cmp::Ordering::Equal)
+	}
+}
+
+impl PartialOrd for Pending {
+	fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+		Some(self.cmp(other))
+	}
+}
+
 pub(crate) struct Openh264 {
 	decoder: Decoder,
 	/// The timestamps of access units whose picture has not come out yet.
@@ -84,10 +105,16 @@ pub(crate) struct Openh264 {
 	/// A conforming decoder never releases a picture before every picture that
 	/// displays ahead of it has been fed in, so the oldest timestamp still
 	/// outstanding always belongs to the next picture out.
-	pending: BinaryHeap<Reverse<Timestamp>>,
+	pending: BinaryHeap<Reverse<Pending>>,
 	/// Access units the decoder has refused since the last picture came out, so
 	/// a run of them logs once rather than once per picture.
 	lost: u64,
+	/// Whether openh264 holds the current sequence's pictures in its reordering
+	/// buffer, rather than outputting each as it decodes.
+	reordering: bool,
+	/// The parameter sets seen, to tell which SPS each picture uses.
+	sequences: output_order::Sequences,
+	ready: VecDeque<Frame>,
 }
 
 /// Builds an openh264 decoder configured the way this backend needs one.
@@ -103,13 +130,14 @@ pub(crate) struct Openh264 {
 fn new_decoder() -> Result<Decoder, Error> {
 	let config = DecoderConfig::new().flush_after_decode(Flush::NoFlush);
 	Decoder::with_api_config(OpenH264API::from_source(), config)
-		.map_err(|e| Error::Codec(anyhow::anyhow!("openh264 decoder init: {e}")))
+		.map_err(|e| Error::codec(anyhow::anyhow!("openh264 decoder init: {e}")))
 }
 
 impl Openh264 {
 	/// openh264 decodes H.264 only; `config` is accepted for signature parity
 	/// (no hardware scaler; callers scale the CPU frames themselves).
-	pub(crate) fn open(codec: Codec, config: &Config) -> Result<Box<dyn Backend>, Error> {
+	pub(crate) fn open(stream: &Stream, config: &Config) -> Result<Box<dyn Backend>, Error> {
+		let codec = stream.codec;
 		Ok(Box::new(Self::new(codec, config)?))
 	}
 
@@ -117,7 +145,7 @@ impl Openh264 {
 	/// drain it through a method the [`Backend`] trait does not carry.
 	fn new(codec: Codec, _config: &Config) -> Result<Self, Error> {
 		if codec != Codec::H264 {
-			return Err(Error::Codec(anyhow::anyhow!(
+			return Err(Error::codec(anyhow::anyhow!(
 				"openh264 cannot decode {}",
 				codec.label()
 			)));
@@ -140,22 +168,25 @@ impl Openh264 {
 			decoder,
 			pending: BinaryHeap::new(),
 			lost: 0,
+			reordering: false,
+			sequences: output_order::Sequences::default(),
+			ready: VecDeque::new(),
 		})
 	}
 
 	/// Records an access unit the decoder refused.
 	///
-	/// Returns no frames for a state that describes the picture, so playback
-	/// carries on and recovers at the next keyframe, and the error itself for a
-	/// state that describes the decoder.
+	/// Succeeds with no picture for a state that describes the picture, so
+	/// playback carries on and recovers at the next keyframe, and returns the
+	/// error itself for a state that describes the decoder.
 	///
 	/// Only a state in [`DECODER_RESET`] takes the outstanding timestamps with
 	/// it. After the others the decoder still holds the pictures those
 	/// timestamps belong to.
-	fn picture_lost(&mut self, timestamp: Timestamp, err: &openh264::Error) -> Result<Vec<Frame>, Error> {
+	fn picture_lost(&mut self, timestamp: Timestamp, err: &openh264::Error) -> Result<(), Error> {
 		let state = i32::try_from(err.native_code()).unwrap_or(dsErrorFree);
 		if state == dsErrorFree || state & !PICTURE_LOST != 0 {
-			return Err(Error::Codec(anyhow::anyhow!("openh264 decode: {err}")));
+			return Err(Error::codec(anyhow::anyhow!("openh264 decode: {err}")));
 		}
 
 		if state & DECODER_RESET != 0 {
@@ -166,7 +197,7 @@ impl Openh264 {
 			// timestamp in the heap when access units arrive in decode order.
 			let mut removed = false;
 			self.pending.retain(|pending| {
-				if !removed && pending.0 == timestamp {
+				if !removed && pending.0.0 == timestamp {
 					removed = true;
 					false
 				} else {
@@ -184,7 +215,7 @@ impl Openh264 {
 		} else {
 			tracing::trace!(decoder = NAME, state = format_args!("{state:#06x}"), "picture lost");
 		}
-		Ok(Vec::new())
+		Ok(())
 	}
 
 	/// Takes the timestamp the next picture out belongs to, reporting a recovery
@@ -194,12 +225,12 @@ impl Openh264 {
 			tracing::info!(decoder = NAME, lost = self.lost, "picture recovered");
 			self.lost = 0;
 		}
-		self.pending.pop().map(|Reverse(timestamp)| timestamp)
+		self.pending.pop().map(|Reverse(Pending(timestamp))| timestamp)
 	}
 
 	/// Remembers `timestamp` as belonging to a picture still to come.
 	fn picture_in(&mut self, timestamp: Timestamp) {
-		self.pending.push(Reverse(timestamp));
+		self.pending.push(Reverse(Pending(timestamp)));
 		if self.pending.len() > MAX_PENDING {
 			// Preserve the oldest timestamps, which are the pictures the decoder
 			// could still hand out next, and discard the newest. Only a stream that
@@ -211,13 +242,56 @@ impl Openh264 {
 			self.pending = kept.into_iter().collect();
 		}
 	}
+
+	/// Queue the pictures the decoder still holds, each stamped with its access
+	/// unit's timestamp.
+	fn drain_tail(&mut self) -> Result<(), Error> {
+		let tail = self
+			.decoder
+			.flush_remaining()
+			.map_err(|e| Error::codec(anyhow::anyhow!("openh264 flush: {e}")))?;
+		// `tail` borrows the decoder, so copy the pictures before taking their
+		// timestamps. The placeholder is replaced before any frame reaches a
+		// caller; an unstamped picture is dropped below.
+		let start = self.ready.len();
+		for yuv in tail.iter() {
+			match picture(yuv, Timestamp::ZERO) {
+				Ok(frame) => self.ready.push_back(frame),
+				Err(err) => {
+					self.ready.truncate(start);
+					return Err(err);
+				}
+			}
+		}
+		drop(tail);
+
+		// Once the timestamps run out they stay out, so the unstamped pictures are
+		// the trailing ones.
+		let mut stamped = start;
+		while stamped < self.ready.len()
+			&& let Some(timestamp) = self.picture_out()
+		{
+			self.ready[stamped].timestamp = timestamp;
+			stamped += 1;
+		}
+		let unstamped = self.ready.len() - stamped;
+		if unstamped > 0 {
+			self.ready.truncate(stamped);
+			tracing::warn!(
+				decoder = NAME,
+				dropped = unstamped,
+				"flushed pictures had no timestamp waiting for them"
+			);
+		}
+		Ok(())
+	}
 }
 
 /// Copies one decoded picture out of openh264's own buffers.
 fn picture(yuv: &impl YUVSource, timestamp: Timestamp) -> Result<Frame, Error> {
 	let (width, height) = yuv.dimensions();
 	if width % 2 != 0 || height % 2 != 0 {
-		return Err(Error::Codec(anyhow::anyhow!(
+		return Err(Error::codec(anyhow::anyhow!(
 			"decoded frame has odd dimensions {width}x{height}, expected 4:2:0"
 		)));
 	}
@@ -231,13 +305,31 @@ fn picture(yuv: &impl YUVSource, timestamp: Timestamp) -> Result<Frame, Error> {
 		uv_stride,
 		crate::Size::new(width as u32, height as u32),
 	)?;
-	Ok(Frame::new(Surface::I420(frame), timestamp))
+	Ok(Frame::new(timestamp, Surface::I420(frame)))
 }
 
 impl Backend for Openh264 {
-	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, _keyframe: bool) -> Result<Vec<Frame>, Error> {
-		self.picture_in(timestamp);
+	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, _keyframe: bool) -> Result<(), Error> {
+		// Video is timed: pictures are reordered by time, which an unscaled one lacks.
+		if timestamp.scale().is_none() {
+			return Err(moq_net::TimeOverflow.into());
+		}
 
+		// openh264 holds a picture of a Main or High stream until the next one
+		// even when the SPS rules reordering out; relabelled, it does not.
+		let relabelled = self.sequences.relabel(&access_unit);
+		if let Some(immediate) = relabelled.immediate {
+			// A sequence openh264 outputs immediately skips its reordering buffer,
+			// abandoning the pictures held there while their timestamps stay
+			// queued, which would stamp every later picture early. So drain them
+			// first, as at the end of a stream.
+			if immediate && self.reordering {
+				self.flush()?;
+			}
+			self.reordering = !immediate;
+		}
+		let access_unit = relabelled.access_unit.unwrap_or(access_unit);
+		self.picture_in(timestamp);
 		// `None` means the decoder took the access unit but has no picture yet:
 		// parameter sets only, or a picture its reordering buffer is holding.
 		// The timestamp is corrected below, once the borrow of the decoder ends.
@@ -247,56 +339,30 @@ impl Backend for Openh264 {
 			Err(err) => return self.picture_lost(timestamp, &err),
 		};
 
-		match decoded {
-			Some(mut frame) => {
-				if let Some(timestamp) = self.picture_out() {
-					frame.timestamp = timestamp;
-				}
-				Ok(vec![frame])
+		if let Some(mut frame) = decoded {
+			if let Some(timestamp) = self.picture_out() {
+				frame.timestamp = timestamp;
 			}
-			None => Ok(Vec::new()),
+			self.ready.push_back(frame);
 		}
+		Ok(())
 	}
 
-	/// Return the reordered pictures still buffered at the end of the stream.
-	fn flush(&mut self) -> Result<Vec<Frame>, Error> {
-		let tail = self
-			.decoder
-			.flush_remaining()
-			.map_err(|e| Error::Codec(anyhow::anyhow!("openh264 flush: {e}")))?;
-		// `tail` borrows the decoder, so copy the pictures before taking their
-		// timestamps. The placeholder is replaced before any frame reaches a
-		// caller; an unstamped picture is dropped below.
-		let decoded: Vec<Frame> = tail
-			.iter()
-			.map(|yuv| picture(yuv, Timestamp::ZERO))
-			.collect::<Result<_, _>>()?;
-		drop(tail);
+	fn receive(&mut self) -> Result<Option<Frame>, Error> {
+		Ok(self.ready.pop_front())
+	}
 
-		let mut frames = Vec::with_capacity(decoded.len());
-		let mut unstamped = 0usize;
-		for mut frame in decoded {
-			match self.picture_out() {
-				Some(timestamp) => {
-					frame.timestamp = timestamp;
-					frames.push(frame);
-				}
-				None => unstamped += 1,
-			}
-		}
-		if unstamped > 0 {
-			tracing::warn!(
-				decoder = NAME,
-				dropped = unstamped,
-				"flushed pictures had no timestamp waiting for them"
-			);
-		}
+	/// Queue the reordered pictures still buffered at the end of the stream.
+	fn flush(&mut self) -> Result<(), Error> {
+		let tail = self.drain_tail();
 		self.pending.clear();
 		self.lost = 0;
-		// `FlushFrame` leaks a single-threaded decoder's picture-pool slots, so
-		// replace the drained decoder before it is reused for another stream.
-		self.decoder = new_decoder()?;
-		Ok(frames)
+		self.reordering = false;
+		// Replaced whatever the drain did, so a failed one does not carry its
+		// state into the next stream. `FlushFrame` also leaks a single-threaded
+		// decoder's picture-pool slots, so a drained decoder is never reused.
+		self.decoder = new_decoder().map_err(|err| Error::CodecGone(format!("openh264 decoder replacement: {err}")))?;
+		tail
 	}
 
 	fn name(&self) -> &str {
@@ -388,11 +454,11 @@ mod tests {
 			};
 			frames.extend(
 				decoder
-					.decode(payload, at(index), keyframe)
+					.decode_all(payload, at(index), keyframe)
 					.unwrap_or_else(|e| panic!("access unit {index} ended the stream: {e}")),
 			);
 		}
-		frames.extend(decoder.flush().expect("the drain works"));
+		frames.extend(decoder.flush_all().expect("the drain works"));
 		frames
 	}
 
@@ -410,33 +476,13 @@ mod tests {
 			let mut decoded = 0;
 			for (index, (payload, keyframe)) in access_units().into_iter().enumerate() {
 				decoded += decoder
-					.decode(payload, at(index), keyframe)
+					.decode_all(payload, at(index), keyframe)
 					.unwrap_or_else(|e| panic!("round {round} access unit {index}: {e}"))
 					.len();
 			}
-			decoded += decoder.flush().expect("the drain works").len();
+			decoded += decoder.flush_all().expect("the drain works").len();
 			assert_eq!(decoded, PICTURES, "round {round} lost pictures");
 		}
-	}
-
-	/// Regression: a stream that reorders used to exhaust openh264's picture pool
-	/// within a second, because the crate's flush-after-decode released the
-	/// reordering slot without releasing the picture. Every access unit after
-	/// that failed with `dsOutOfMemory` until the next keyframe, which a player
-	/// sees as a picture that appears for a third of a second and then freezes.
-	#[test]
-	fn a_stream_with_b_frames_decodes_all_the_way_through() {
-		let mut decoder = open();
-		let mut decoded = 0;
-		for (index, (payload, keyframe)) in access_units().into_iter().enumerate() {
-			decoded += decoder
-				.decode(payload, at(index), keyframe)
-				.unwrap_or_else(|e| panic!("access unit {index} failed: {e}"))
-				.len();
-		}
-		decoded += decoder.flush().expect("the drain works").len();
-
-		assert_eq!(decoded, PICTURES, "the stream lost pictures");
 	}
 
 	/// A reordered picture carries the timestamp of the access unit it was coded
@@ -448,15 +494,15 @@ mod tests {
 		let mut decoder = open();
 		let mut timestamps = Vec::new();
 		for (index, (payload, keyframe)) in access_units().into_iter().enumerate() {
-			for frame in decoder.decode(payload, at(index), keyframe).expect("decodes") {
-				timestamps.push(frame.timestamp.as_micros());
+			for frame in decoder.decode_all(payload, at(index), keyframe).expect("decodes") {
+				timestamps.push(frame.timestamp.as_micros().unwrap());
 			}
 		}
-		for frame in decoder.flush().expect("the drain works") {
-			timestamps.push(frame.timestamp.as_micros());
+		for frame in decoder.flush_all().expect("the drain works") {
+			timestamps.push(frame.timestamp.as_micros().unwrap());
 		}
 
-		let expected: Vec<u128> = (0..PICTURES).map(|i| at(i).as_micros()).collect();
+		let expected: Vec<u128> = (0..PICTURES).map(|i| at(i).as_micros().unwrap()).collect();
 		assert_eq!(timestamps, expected, "pictures came out mis-stamped");
 	}
 
@@ -476,7 +522,7 @@ mod tests {
 				payload
 			};
 			let frames = decoder
-				.decode(payload, at(index), keyframe)
+				.decode_all(payload, at(index), keyframe)
 				.unwrap_or_else(|e| panic!("access unit {index} ended the stream: {e}"))
 				.len();
 			decoded += frames;
@@ -516,6 +562,124 @@ mod tests {
 			}
 		}
 		assert!(recovered > 0, "the second GOP never recovered clean pictures");
+	}
+
+	/// A Main stream whose SPS rules reordering out comes out picture by
+	/// picture, as a Baseline one does, though openh264 itself would hold each
+	/// picture until the next: libx264's with picture order count type 2, and
+	/// kodecs-vaapi's with type 0 and a VUI that bounds reordering at 0 frames.
+	/// The pictures are the ones openh264 decodes from the stream as it is.
+	#[test]
+	fn a_main_stream_without_reordering_is_not_held_back() {
+		for (name, stream) in [
+			("libx264", &include_bytes!("../test_data/main_64x64_yellow_5f.h264")[..]),
+			(
+				"kodecs-vaapi",
+				&include_bytes!("../test_data/main_poc0_64x64_pattern_5f.h264")[..],
+			),
+		] {
+			let units = crate::decode::conformance::split(stream);
+			assert_eq!(units.len(), 5, "{name}: the fixture split wrongly");
+
+			let mut unchanged = new_decoder().expect("the software decoder always opens");
+			let mut expected = Vec::new();
+			for unit in &units {
+				if let Some(yuv) = unchanged.decode(&unit.payload).expect("decode") {
+					expected.push(pixels(&picture(&yuv, unit.timestamp).unwrap()));
+				}
+			}
+			for yuv in unchanged.flush_remaining().expect("flush") {
+				expected.push(pixels(&picture(&yuv, Timestamp::ZERO).unwrap()));
+			}
+			assert_eq!(expected.len(), units.len(), "{name}: openh264 lost a picture");
+
+			let mut decoder = open();
+			for (index, unit) in units.into_iter().enumerate() {
+				let decoded = decoder
+					.decode_all(unit.payload, unit.timestamp, unit.keyframe)
+					.expect("decode");
+				let timestamps: Vec<_> = decoded.iter().map(|frame| frame.timestamp).collect();
+				assert_eq!(
+					timestamps,
+					[unit.timestamp],
+					"{name}: access unit {index} was held back"
+				);
+				assert!(
+					pixels(&decoded[0]) == expected[index],
+					"{name}: picture {index} differs"
+				);
+			}
+			assert!(decoder.flush_all().expect("flush").is_empty(), "{name}");
+		}
+	}
+
+	/// A sequence openh264 outputs immediately, following one it reorders with
+	/// no flush between, first hands out the reordered sequence's held pictures,
+	/// each with its own timestamp, then its own pictures on time.
+	#[test]
+	fn switching_to_immediate_output_keeps_held_pictures() {
+		let mut decoder = open();
+		let mut timestamps = Vec::new();
+		for (index, (payload, keyframe)) in access_units().into_iter().enumerate() {
+			for frame in decoder.decode_all(payload, at(index), keyframe).expect("decodes") {
+				timestamps.push(frame.timestamp);
+			}
+		}
+		let vaapi = crate::decode::conformance::split(include_bytes!("../test_data/main_poc0_64x64_pattern_5f.h264"));
+		for (index, unit) in vaapi.into_iter().enumerate() {
+			let timestamp = at(PICTURES + index);
+			let decoded = decoder
+				.decode_all(unit.payload, timestamp, unit.keyframe)
+				.expect("decodes");
+			assert_eq!(
+				decoded.last().map(|frame| frame.timestamp),
+				Some(timestamp),
+				"access unit {index} of the immediate sequence was held back"
+			);
+			timestamps.extend(decoded.iter().map(|frame| frame.timestamp));
+		}
+		assert!(decoder.flush_all().expect("flush").is_empty());
+
+		let expected: Vec<_> = (0..PICTURES + 5).map(at).collect();
+		assert_eq!(timestamps, expected, "pictures were lost or mis-stamped");
+	}
+
+	/// A relabelled stream keeps decoding through a change of SPS and of picture
+	/// size, back and forth. A relabelled SPS turns on openh264's SVC checks for
+	/// the rest of the decoder's life, the picture width among them, so this
+	/// changes size after one, and goes through a Baseline sequence that is not
+	/// relabelled itself on the way.
+	#[test]
+	fn a_relabelled_stream_changes_size() {
+		let sequences: [&'static [u8]; 4] = [
+			include_bytes!("../test_data/main_64x64_yellow_5f.h264"),
+			include_bytes!("../test_data/seq_100x66_pattern_5f.h264"),
+			include_bytes!("../test_data/main_poc0_64x64_pattern_5f.h264"),
+			include_bytes!("../test_data/seq_100x66_pattern_5f.h264"),
+		];
+		let mut decoder = open();
+		let mut at = 0;
+		for stream in sequences {
+			let mut alone = open();
+			for unit in crate::decode::conformance::split(stream) {
+				let expected = alone
+					.decode_all(unit.payload.clone(), unit.timestamp, unit.keyframe)
+					.expect("decode");
+				let timestamp = Timestamp::from_micros(at * FRAME_MICROS).expect("timestamp");
+				at += 1;
+				let decoded = decoder
+					.decode_all(unit.payload, timestamp, unit.keyframe)
+					.expect("decode");
+				assert_eq!(
+					decoded.len(),
+					1,
+					"access unit {at} came out as {} pictures",
+					decoded.len()
+				);
+				assert!(pixels(&decoded[0]) == pixels(&expected[0]), "picture {at} differs");
+			}
+		}
+		assert!(decoder.flush_all().expect("flush").is_empty());
 	}
 
 	/// A malformed stream can code pictures OpenH264 never returns. The bound on

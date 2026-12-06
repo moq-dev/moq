@@ -1,173 +1,155 @@
 package dev.moq
 
-import kotlinx.coroutines.flow.Flow
-import kotlin.time.Duration
-
 /**
- * A connected MoQ session with publish/subscribe conveniences.
+ * A MoQ session with publish/subscribe conveniences.
  *
- * Build one with [Moq.connect]. The underlying [session] always exposes a
- * publisher and a subscriber (wired from the origins you pass to [connect], or
- * auto-created), so you can [createBroadcast] and iterate [announcements]
- * without touching the raw [Client] handle.
+ * Build one with [Moq.connect]. The underlying [session] always exposes a publisher and a
+ * subscriber (wired from the origins in its [ClientConfig], or auto-created), so you can [route]
+ * and collect [announced] updates without touching the raw [Client] handle.
  *
- * [Moq] is [AutoCloseable]; `use { ... }` (or [close]) gracefully shuts down
- * the session and cancels the client.
+ * Call [shutdown], then await [Session.closed] to drain finished tracks before disconnecting.
+ * [AutoCloseable] disposal through `use { ... }` or [close] cancels immediately.
  */
-class Moq internal constructor(
-    /** The established session. Use it for [Session.closed]/[Session.shutdown]. */
-    val session: Session,
-    private val client: Client,
+class Moq
+internal constructor(
+    /**
+     * The connecting or connected session, owned by this [Moq]: [close] releases it. Use it for
+     * [Session.closed]/[Session.shutdown].
+     */
+    val session: Session
 ) : AutoCloseable {
+    private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+
     /**
-     * Create an unannounced broadcast at [path], invisible to everyone until announced.
+     * Create a route at exactly [path], owning a new broadcast to fill.
      *
-     * Advertise it with `announce` after populating tracks. `end()` ends it immediately;
-     * `close()` (or `use`) ends it once no `dynamic()` handle remains.
+     * Visible at once unless [options] is `hidden`: then fill `broadcast()` and advertise it with
+     * `announce()`. Hold the route while it should stay announced: closing it retracts it, and the
+     * broadcast's `end()` ends both.
      */
-    fun createBroadcast(path: String): BroadcastProducer = session.publish().createBroadcast(path)
+    fun route(path: String, options: RouteOptions = RouteOptions()): Route =
+        session.publish().route(path, options)
 
     /**
-     * Discover routes matching [config] as a [Flow]. Each update stays relative
-     * to the origin. The subscription is acquired on
-     * collection and cancelled when collection ends. Use [announced] for the raw handle.
+     * List the paths matching [config] as each becomes present or absent; prefixes stay relative to
+     * the origin. Collect `announced(config).updates()` for a [Flow] of [AnnounceEvent] that
+     * cancels the handle when collection ends. A new publisher identity keeps its path present, so
+     * use [follow] to see it.
      */
-    fun announcements(config: AnnounceConfig = AnnounceConfig()): Flow<AnnounceUpdate> =
-        session.consume().announcements(config)
-
-    /** Raw announcement handle for [config]; update prefixes stay relative to the origin. */
     fun announced(config: AnnounceConfig = AnnounceConfig()): AnnounceConsumer =
         session.consume().announced(config)
 
     /**
-     * Await a route covering exactly [path], then resolve the broadcast there.
+     * Follow exactly [path], resolving each stream that serves it.
      *
-     * Unlike [requestBroadcast] this waits indefinitely for a future
-     * announcement. Cancel the returned handle to stop waiting.
+     * Unlike [request] this waits indefinitely for a future announcement, and each later
+     * `available()` waits for the next stream, such as a restarted publisher, or returns null once
+     * the path goes offline. Pass an [identity] to follow only that stream; another one taking over
+     * also returns null. Cancel the returned handle to stop waiting.
      */
-    fun announcedBroadcast(path: String): AnnouncedBroadcast = session.consume().announcedBroadcast(path)
+    fun follow(path: String, identity: Identity? = null): Following =
+        session.consume().follow(path, identity)
 
     /**
-     * Resolve the broadcast at [path] as soon as it can be served: a local
-     * broadcast at the exact path, the best announced route covering it, or a
-     * dynamic fallback on the origin.
+     * Resolve one stream of the broadcast at [path] as soon as it can be served: a local broadcast
+     * at the exact path, the best announced route covering it, or a dynamic fallback on the origin.
      *
-     * Unlike [announcedBroadcast] this does not wait for a future announcement;
-     * it throws when neither can serve the path.
+     * Unlike [follow] this does not wait for a future announcement; it throws when neither can
+     * serve the path. Pass an [identity] to refuse any other stream.
      */
-    suspend fun requestBroadcast(path: String): BroadcastConsumer = session.consume().requestBroadcast(path)
-
-    /**
-     * The connection epoch: 1 for the connect that built this session, one more on
-     * each reconnect. A server-accepted session stays at 1.
-     *
-     * Pair it with [Session.status] to log each reconnect by number.
-     */
-    fun epoch(): ULong = session.epoch()
+    suspend fun request(path: String, identity: Identity? = null): BroadcastConsumer =
+        session.consume().request(path, identity)
 
     /**
      * The session's bandwidth allocator.
      *
-     * Every call returns a handle to the same registry. [Bandwidth.reserve] a
-     * share for an app-owned encoder, or pass the handle to `encodeVideo` /
-     * `encodeAudio`.
+     * Every call returns a handle to the same registry. [Allocator.reserve] a share for an
+     * app-owned encoder, or pass the handle to an audio or video producer.
      */
-    fun bandwidth(): Bandwidth = session.bandwidth()
+    fun allocator(): Allocator = session.allocator()
 
     /**
-     * Drain finished tracks within one second, then close the session and cancel the
-     * client, throwing if the drain fails. Finish or abort live tracks first; [close]
-     * stays immediate.
+     * The session's viewers, dividing the connection's receive estimate among the broadcasts
+     * watched over it.
+     *
+     * Every call returns a handle to the same registry, and the session sends what its viewers'
+     * ceilings add up to as its PROBE target. [Viewers.watch] a broadcast with the ceiling of the
+     * largest rendition the player would switch to, read its slice with [Viewer.rate], and
+     * [Viewer.close] it once the broadcast stops being watched.
      */
-    suspend fun drain() {
-        try {
-            session.drain()
-        } finally {
-            client.cancel()
-        }
+    fun viewers(): Viewers = session.viewers()
+
+    /**
+     * Follow the grant the peer gave this session.
+     *
+     * Collect `grants().updates()` for the current grant and each change. Every call returns an
+     * independent consumer.
+     */
+    fun grants(): GrantConsumer = session.grants()
+
+    /**
+     * The credentials every dial presents ([ClientConfig.tokens]), to replace while running.
+     *
+     * [Tokens.set] replaces them, such as before the current ones expire: the next dial presents
+     * them, and a live session with in-band AUTH presents them at once, withdrawing each replaced
+     * token once its replacements are answered, even when one is refused. An empty token throws
+     * `MoqException.Config`. Suspend on [Tokens.answered] for the relay's verdict.
+     */
+    fun tokens(): Tokens = checkNotNull(session.tokens()) { "a client session presents tokens" }
+
+    /**
+     * Present a request token, for a [Route] or [Claim] to carry with `setAuth`.
+     *
+     * On moq-transport it rides each naming route's announcing request; on moq-lite it needs AUTH,
+     * where it earns a grant. The session presents it again on every reconnect. Suspend on
+     * [Credential.answered] for the peer's verdict. An empty token throws `MoqException.Config`.
+     */
+    fun credential(token: String): Credential = session.credential(token)
+
+    /**
+     * Request a draining close now; await `session.closed()` for its result, then [close] to
+     * release the session. `moq-lite-05` and newer wait for the peer to receive finished tails;
+     * older Lite versions and IETF wait only for transport ACKs. After `session.cancel()` there is
+     * nothing to drain, and `session.closed()` throws the cancel's error.
+     */
+    fun shutdown() {
+        session.shutdown()
     }
 
-    /** Gracefully shut down the session and cancel the client, releasing the native handles. */
+    /**
+     * Cancel the session immediately, aborting a drain [shutdown] started, and release its native
+     * handle. Never blocks, so it is safe on a UI thread.
+     */
     override fun close() {
-        session.shutdown()
-        client.cancel()
+        // One-shot: a second close (such as `use` after an explicit close) would hit a released
+        // handle.
+        if (!closed.compareAndSet(false, true)) return
+        session.cancel(0u)
+        session.close()
     }
 
     companion object {
         /**
-         * Connect to a relay at [url] and return the live [Moq] connection.
+         * Connect to a relay at [url], returning once the first session is established.
          *
-         * @param tlsVerify set false to skip certificate verification (local dev only).
-         * @param tlsRoots PEM root certificate paths to trust instead of platform roots.
-         * @param tlsSystemRoots whether to also trust platform roots when custom roots are set.
-         * @param tlsFingerprints peer certificate SHA-256 fingerprints to pin.
-         * @param tlsCert path to a PEM certificate chain to present for mTLS.
-         * @param tlsKey path to a PEM private key to present for mTLS.
-         * @param bind local socket address to bind, e.g. "0.0.0.0:0".
-         * @param maxStreams cap on the concurrent QUIC streams the peer may open toward
-         *   this connection; MoQ opens one stream per group, and for a subscriber those
-         *   arrive from the relay, so subscribing to many tracks may want this raised.
-         * @param reconnect set false for a one-shot dial. By default the session redials
-         *   with backoff whenever the transport drops; watch [Session.status] for the
-         *   transitions.
-         * @param backoff retry pacing for the automatic reconnect.
-         * @param websocketEnabled set false to stop the WebSocket fallback racing QUIC,
-         *   e.g. against a relay that only serves QUIC. On by default.
-         * @param websocketDelay head start QUIC gets before the WebSocket fallback joins
-         *   the race; 200ms by default, and zero races both at once.
-         * @param publish origin to announce broadcasts through; auto-created when null.
-         * @param subscribe origin to discover broadcasts through; auto-created when null.
+         * Throws the first dial's error instead, such as `MoqException.Connect` or a refused
+         * credential (see `isAuth`), and never retries it: call again to retry. Once established,
+         * the session reconnects with backoff unless [ClientConfig.once] is set; watch
+         * `session.state()` for its reconnects. Cancelling the call stops the dial.
          *
-         * With neither [publish] nor [subscribe] given, both sides share one origin, so a
-         * broadcast announced on this connection is discoverable via its own [announcements]
-         * (loopback). Wiring either side opts out and isolates the two directions.
+         * [config] carries the TLS trust, bind address, protocol versions, QUIC and WebSocket
+         * tuning, reconnect pacing, and origins; every field has a default. A value the native side
+         * cannot use throws `MoqException.Config`.
+         *
+         * With neither [ClientConfig.publish] nor [ClientConfig.consume] set, both sides share one
+         * origin, so a broadcast announced on this connection is discoverable via its own
+         * [announced] (loopback). Wiring either side opts out and isolates the two directions.
          */
-        suspend fun connect(
-            url: String,
-            tlsVerify: Boolean = true,
-            tlsRoots: List<String>? = null,
-            tlsSystemRoots: Boolean? = null,
-            tlsFingerprints: List<String>? = null,
-            tlsCert: String? = null,
-            tlsKey: String? = null,
-            bind: String? = null,
-            reconnect: Boolean? = null,
-            backoff: Backoff? = null,
-            publish: OriginProducer? = null,
-            subscribe: OriginProducer? = null,
-            maxStreams: ULong? = null,
-            websocketEnabled: Boolean? = null,
-            websocketDelay: Duration? = null,
-        ): Moq {
-            require(websocketDelay == null || !websocketDelay.isNegative()) {
-                "websocketDelay must not be negative: $websocketDelay"
+        suspend fun connect(url: String, config: ClientConfig = ClientConfig()): Moq =
+            // The session owns its reconnects once established, so the client is released as
+            // soon as it hands the session back.
+            Client(config.copy(implementation = implementation(config.implementation))).use {
+                Moq(it.connect(url))
             }
-            val client = Client()
-            try {
-				if (!tlsVerify) client.setTlsVerify(false)
-                if (tlsRoots != null) client.setTlsRoots(tlsRoots)
-                if (tlsSystemRoots != null) client.setTlsSystemRoots(tlsSystemRoots)
-                if (tlsFingerprints != null) client.setTlsFingerprints(tlsFingerprints)
-                if (tlsCert != null) client.setTlsCert(tlsCert)
-                if (tlsKey != null) client.setTlsKey(tlsKey)
-                if (bind != null) client.setBind(bind)
-                if (maxStreams != null) client.setQuicMaxStreams(maxStreams)
-                if (websocketEnabled != null) client.setWebsocketEnabled(websocketEnabled)
-                if (websocketDelay != null) {
-                    client.setWebsocketDelay(websocketDelay.inWholeMicroseconds.toULong())
-                }
-                if (reconnect != null) client.setReconnect(reconnect)
-                if (backoff != null) client.setBackoff(backoff)
-                if (publish != null) client.setPublish(publish)
-                if (subscribe != null) client.setConsume(subscribe)
-
-                val session = client.connect(url)
-                return Moq(session, client)
-            } catch (e: Throwable) {
-                // connect() failed: don't leak the client handle.
-                client.cancel()
-                throw e
-            }
-        }
     }
 }

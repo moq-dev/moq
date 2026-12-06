@@ -15,10 +15,10 @@
 //! reformatted; only the descriptor is duplicated, once per plane.
 //!
 //! What that leaves is the modifier itself. A buffer whose modifier the driver
-//! lists for neither format has nowhere to go at all, and the import fails so
-//! the renderer downloads the frame instead. Nothing here re-tiles such a
-//! buffer into a layout Vulkan would take: on the hardware this was measured on,
-//! a VA-API decode target already lands on an importable modifier.
+//! lists for neither format has nowhere to go at all, and the import fails.
+//! Nothing here re-tiles such a buffer into a layout Vulkan would take: on the
+//! hardware this was measured on, a VA-API decode target already lands on an
+//! importable modifier.
 
 use std::os::fd::{AsFd, BorrowedFd};
 
@@ -28,25 +28,15 @@ use super::source::{Layout, Source};
 use crate::{Color, DmaBuf, DmaBufPlane, DrmFormat, Error, Size};
 
 fn err(message: impl std::fmt::Display) -> Error {
-	Error::Render(anyhow::anyhow!("{message}"))
+	Error::render(anyhow::anyhow!("{message}"))
 }
 
 /// Alias one DMA-BUF allocation as the sampled Vulkan textures of a frame.
-pub(super) fn import(device: &wgpu::Device, buffer: &DmaBuf) -> Result<Option<Source>, Error> {
-	if !device
-		.features()
-		.contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF)
-	{
-		return Ok(None);
-	}
-
-	// A device carrying the feature above is Vulkan-backed, so this is not a
-	// route anything takes. It is here for what it returns rather than for what
-	// it catches: `Ok(None)` sends the frame to the CPU path without the strike
-	// an `Err` from the import itself would cost.
-	// SAFETY: the guard is only asked whether it exists, and drops here.
-	if unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }.is_none() {
-		return Ok(None);
+pub(super) fn import(device: &wgpu::Device, buffer: &DmaBuf) -> Result<Source, Error> {
+	if !supports(device.features()) {
+		return Err(err(
+			"the wgpu device cannot import DMA-BUFs: open it on Vulkan with Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF, or decode or capture with render::output(&device)",
+		));
 	}
 
 	let size = Size::new(buffer.width(), buffer.height());
@@ -63,7 +53,7 @@ pub(super) fn import(device: &wgpu::Device, buffer: &DmaBuf) -> Result<Option<So
 	// planes follow it.
 	let export = buffer
 		.export()
-		.map_err(|e| Error::Render(anyhow::Error::new(e).context("export DMA-BUF")))?;
+		.map_err(|e| Error::render(anyhow::Error::new(e).context("export DMA-BUF")))?;
 	let (fd, lease) = export.into_parts();
 
 	// SAFETY: `fd` is a live descriptor for this DMA-BUF, and `adopt`
@@ -82,7 +72,19 @@ pub(super) fn import(device: &wgpu::Device, buffer: &DmaBuf) -> Result<Option<So
 		)
 	}?;
 
-	Ok(Some(source))
+	Ok(source)
+}
+
+/// Whether [`import`] runs on a device opened with `features` at all.
+pub(super) fn supports(features: wgpu::Features) -> bool {
+	// The feature is only offered on Vulkan, so it also proves the backend.
+	features.contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF)
+}
+
+/// Whether [`import`] takes a buffer of `format`.
+pub(super) fn imports(format: DrmFormat) -> bool {
+	// Any even size will do: only the format decides whether there is a shape.
+	Shape::of(format, Size::new(2, 2)).is_ok()
 }
 
 /// How a DRM format is sampled: the shader layout it feeds, and the Vulkan
@@ -136,7 +138,12 @@ impl Shape {
 					plane2: Some((wgpu::TextureFormat::R8Unorm, half)),
 				}
 			}
-			format => return Err(err(format!("cannot import DMA-BUF format {:#x}", format.as_raw()))),
+			format => {
+				return Err(err(format!(
+					"cannot import DMA-BUF format {:#x}; decode or capture with render::output(&device), which delivers it as CPU frames",
+					format.as_raw()
+				)));
+			}
 		})
 	}
 
@@ -203,7 +210,7 @@ unsafe fn adopt(
 		// cannot serve two imports.
 		let dup = fd
 			.try_clone_to_owned()
-			.map_err(|e| Error::Render(anyhow::Error::new(e).context("duplicate DMA-BUF")))?;
+			.map_err(|e| Error::render(anyhow::Error::new(e).context("duplicate DMA-BUF")))?;
 		// SAFETY: the caller's contract, narrowed to this plane.
 		views.push(unsafe { adopt_plane(device, dup, modifier, plane) }?);
 	}
@@ -299,29 +306,10 @@ unsafe fn adopt_plane(
 /// would produce, with pixels it chose itself.
 #[cfg(all(test, feature = "vaapi"))]
 pub(super) mod fixture {
-	use std::os::fd::OwnedFd;
 	use std::sync::Arc;
 
 	use super::*;
-
-	/// A DMA-BUF built from an already exported descriptor.
-	///
-	/// The export holds its own reference on the underlying allocation, so the
-	/// VA-API surface it came from is long gone by the time anything imports
-	/// this. Downloading is not implemented: the point of the fixture is the
-	/// zero-copy path, and a test comparing against the CPU one builds its
-	/// reference from the bytes it uploaded rather than reading them back.
-	struct Exported(OwnedFd);
-
-	impl crate::frame::DmaBufFrame for Exported {
-		fn export(&self) -> std::io::Result<OwnedFd> {
-			self.0.try_clone()
-		}
-
-		fn download_i420(&self) -> Result<crate::frame::I420, Error> {
-			Err(err("the DMA-BUF fixture does not implement downloading"))
-		}
-	}
+	use crate::frame::DmaBufLayout;
 
 	/// The VA-API fourcc naming the same layout as a DRM format.
 	///
@@ -330,12 +318,12 @@ pub(super) mod fixture {
 	/// planar formats' two vocabularies agree.
 	fn va_fourcc(format: DrmFormat) -> Result<u32, Error> {
 		match format {
-			DrmFormat::XRGB8888 => Ok(moq_vaapi::VA_FOURCC_BGRX),
-			DrmFormat::ARGB8888 => Ok(moq_vaapi::VA_FOURCC_BGRA),
-			DrmFormat::XBGR8888 => Ok(moq_vaapi::VA_FOURCC_RGBX),
-			DrmFormat::ABGR8888 => Ok(moq_vaapi::VA_FOURCC_RGBA),
-			DrmFormat::NV12 => Ok(moq_vaapi::VA_FOURCC_NV12),
-			DrmFormat::YUV420 => Ok(moq_vaapi::VA_FOURCC_I420),
+			DrmFormat::XRGB8888 => Ok(kodecs_vaapi::VA_FOURCC_BGRX),
+			DrmFormat::ARGB8888 => Ok(kodecs_vaapi::VA_FOURCC_BGRA),
+			DrmFormat::XBGR8888 => Ok(kodecs_vaapi::VA_FOURCC_RGBX),
+			DrmFormat::ABGR8888 => Ok(kodecs_vaapi::VA_FOURCC_RGBA),
+			DrmFormat::NV12 => Ok(kodecs_vaapi::VA_FOURCC_NV12),
+			DrmFormat::YUV420 => Ok(kodecs_vaapi::VA_FOURCC_I420),
 			format => Err(err(format!(
 				"no VA-API format for DMA-BUF format {:#x}",
 				format.as_raw()
@@ -366,17 +354,17 @@ pub(super) mod fixture {
 	/// than failing there. It says which on the way out.
 	pub(in crate::render) fn surface(format: DrmFormat, size: Size, pixels: &[u8]) -> Option<DmaBuf> {
 		let fourcc = va_fourcc(format).expect("a VA-API format");
-		let display = moq_vaapi::Display::open()?;
-		let surface = display
+		let display = kodecs_vaapi::Display::open()?;
+		let mut surface = display
 			.create_surfaces::<()>(
-				moq_vaapi::VA_RT_FORMAT_YUV420,
+				kodecs_vaapi::VA_RT_FORMAT_YUV420,
 				Some(fourcc),
 				size.width,
 				size.height,
 				// The hint a decoder uses, so the driver picks the layout it
 				// would pick for real decoded frames rather than a friendlier
 				// one it keeps for uploads.
-				Some(moq_vaapi::UsageHint::USAGE_HINT_DECODER | moq_vaapi::UsageHint::USAGE_HINT_EXPORT),
+				Some(kodecs_vaapi::UsageHint::USAGE_HINT_DECODER | kodecs_vaapi::UsageHint::USAGE_HINT_EXPORT),
 				vec![()],
 			)
 			.map_err(|e| eprintln!("no {fourcc:#x} surface on this driver: {e}"))
@@ -384,7 +372,7 @@ pub(super) mod fixture {
 			.pop()
 			.expect("one surface");
 
-		upload(&display, &surface, format, size, pixels)?;
+		upload(&display, &mut surface, format, size, pixels)?;
 
 		let exported = surface
 			.export_prime()
@@ -406,7 +394,7 @@ pub(super) mod fixture {
 	/// importer cannot read: the offsets would address memory it never sees, and
 	/// the comparison would fail somewhere far from the cause.
 	pub(in crate::render) fn adopt(
-		exported: &moq_vaapi::DrmPrimeSurfaceDescriptor,
+		exported: &kodecs_vaapi::DrmPrimeSurfaceDescriptor,
 		format: DrmFormat,
 		size: Size,
 	) -> DmaBuf {
@@ -422,24 +410,19 @@ pub(super) mod fixture {
 			.collect();
 		let fd = object.fd.try_clone().expect("duplicate the exported descriptor");
 
-		DmaBuf::new(
-			format,
-			object.drm_format_modifier,
-			size.width,
-			size.height,
-			planes,
-			None,
-			Arc::new(Exported(fd)),
-		)
-		.expect("a well-formed DMA-BUF")
+		// The export holds its own reference on the allocation, so the VA-API
+		// surface it came from can go away before anything imports this.
+		let mut layout = DmaBufLayout::new(format, size, planes);
+		layout.modifier = object.drm_format_modifier;
+		DmaBuf::new(fd, layout, ()).expect("a well-formed DMA-BUF")
 	}
 
 	/// Copy tightly packed planes into a surface, honoring the image's own plane
 	/// offsets and pitches. A `vaCreateImage` upload rather than a derived one,
 	/// so the driver writes the pixels into whatever layout the surface has.
 	fn upload(
-		display: &Arc<moq_vaapi::Display>,
-		surface: &moq_vaapi::Surface<()>,
+		display: &Arc<kodecs_vaapi::Display>,
+		surface: &mut kodecs_vaapi::Surface<()>,
 		format: DrmFormat,
 		size: Size,
 		pixels: &[u8],
@@ -455,7 +438,7 @@ pub(super) mod fixture {
 				None
 			})?;
 
-		let mut image = moq_vaapi::Image::create_from(surface, image_format, surface.size(), surface.size())
+		let mut image = kodecs_vaapi::ImageMut::create_uninitialized(surface, image_format)
 			.map_err(|e| eprintln!("this driver will not create a {fourcc:#x} image: {e}"))
 			.ok()?;
 		let va_image = *image.image();
@@ -471,10 +454,7 @@ pub(super) mod fixture {
 			source = &source[rows * length..];
 		}
 
-		// `vaPutImage` runs on drop, and the surface has to be idle before
-		// anything exports it.
-		drop(image);
-		surface.sync().expect("sync the uploaded surface");
+		image.put().expect("put the uploaded image");
 		Some(())
 	}
 }

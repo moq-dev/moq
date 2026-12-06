@@ -1,52 +1,82 @@
-import { expect, test } from "bun:test";
-import { TRACK, userFields } from "./metadata.ts";
-
-test("userFields seeds from values", () => {
-	const user = userFields({ id: "a", name: "Ada", avatar: "ada.png" });
-	expect(user.id.peek()).toBe("a");
-	expect(user.name.peek()).toBe("Ada");
-	expect(user.avatar.peek()).toBe("ada.png");
-	expect(user.color.peek()).toBeUndefined();
-});
-
-test("core tracks are hang/*.json and extras share the section", () => {
-	expect(TRACK.user).toBe("hang/user.json");
-	expect(TRACK.preview).toBe("hang/preview.json");
-	expect(TRACK.chat).toBe("hang/chat.json");
-	expect(TRACK.location).toBe("hang/location.json");
-});
-
+import { expect, spyOn, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
 import * as Json from "@moq/json";
 import * as Net from "@moq/net";
 import type * as Publish from "@moq/publish";
 import { Effect, Signal } from "@moq/signals";
 import type * as Watch from "@moq/watch";
-import { consume, type ExtendedCatalog, type Preview, serve } from "./metadata.ts";
+import { defined } from "./defined.test-util.ts";
+import { consume, type ExtendedCatalog, type Preview, serve, TRACK, userFields } from "./metadata.ts";
 
 // Drain queued effects and their asynchronous subscription continuations.
 async function flush() {
 	for (let i = 0; i < 30; i++) await Promise.resolve();
 }
 
-test("metadata updates keep the same track and reach an existing subscriber", async () => {
+// Track names are wire identifiers shared with every other publisher and subscriber.
+test("track names match the hang catalog section", () => {
+	expect({ ...TRACK }).toEqual({
+		user: "hang/user.json",
+		preview: "hang/preview.json",
+	});
+});
+
+test("metadata updates reach existing subscribers until the serving handle closes", async () => {
 	const net = new Net.Broadcast.Producer();
+	const extra = { location: { track: "hang/location.json" } };
 	const catalog = new Signal<ExtendedCatalog>({});
-	const broadcast = { net: new Signal(net), catalog } as unknown as Publish.Broadcast;
+	const broadcast = { out: { active: new Signal(net) }, catalog } as unknown as Publish.Broadcast;
 	const user = userFields({ name: "Alice" });
-	const effect = new Effect();
+	const served = serve(broadcast, { user, preview: new Signal<Preview>({ video: true }) });
+	const clock = new Manual().install();
+	await flush();
+	const reader = net.consume();
+	const profile = new Json.Snapshot.Consumer<{ name: string }>({ track: reader.track(TRACK.user) });
+	const presence = new Json.Snapshot.Consumer<{ info: Preview }>({ track: reader.track(TRACK.preview) });
 	try {
-		serve(broadcast, user, new Signal<Preview>({}), effect);
-		await flush();
-		const track = net.consume().track(TRACK.user).subscribe();
-		const consumer = new Json.Snapshot.Consumer<{ name: string }>({ track });
-		expect((await consumer.next())?.name).toBe("Alice");
+		expect(catalog.peek().hang).toEqual({ user: { track: TRACK.user }, preview: { track: TRACK.preview } });
+		expect((await profile.latest())?.value.name).toBe("Alice");
+		expect((await presence.latest())?.value.info).toEqual({ video: true });
 		user.name.set("Bob");
 		await flush();
-		expect((await consumer.next())?.name).toBe("Bob");
-		track.close();
+		expect((await profile.latest())?.value.name).toBe("Bob");
+
+		catalog.mutate((value) => {
+			value.hang = { ...value.hang, ...extra };
+		});
+		served.close();
+		expect(Object.entries(defined(catalog.peek().hang))).toEqual(Object.entries(extra));
+		expect(await Promise.all([profile.latest(), presence.latest()])).toEqual([undefined, undefined]);
+		expect(net.closed.peek()).toBeUndefined();
 	} finally {
-		effect.close();
+		served.close();
+		profile.close();
+		presence.close();
+		reader.close();
 		net.close();
+		clock.close();
+	}
+});
+
+test("metadata cannot restart on the same live broadcast after close", async () => {
+	const clock = new Manual().install();
+	const net = new Net.Broadcast.Producer();
+	const catalog = new Signal<ExtendedCatalog>({});
+	const broadcast = { out: { active: new Signal(net) }, catalog } as unknown as Publish.Broadcast;
+	const input = { user: userFields(), preview: new Signal<Preview>({}) };
+	const served = serve(broadcast, input);
+	try {
+		await flush();
+		expect(() => serve(broadcast, input)).toThrow("Metadata was already served on this broadcast");
+		served.close();
+
+		expect(() => serve(broadcast, input)).toThrow("Metadata was already served on this broadcast");
+		expect(catalog.peek().hang).toBeUndefined();
+		expect(net.closed.peek()).toBeUndefined();
+	} finally {
+		served.close();
+		net.close();
+		clock.close();
 	}
 });
 
@@ -56,10 +86,14 @@ test("metadata clears when entries disappear or broadcast becomes inactive", asy
 		hang: { user: { track: TRACK.user }, preview: { track: TRACK.preview } },
 	});
 	const active = new Signal<Net.Broadcast.Consumer | undefined>(net.consume());
-	const user = new Json.Snapshot.Producer({ track: net.createTrack(TRACK.user) });
-	const preview = new Json.Snapshot.Producer({ track: net.createTrack(TRACK.preview) });
-	user.update({ name: "Alice" });
-	preview.update({ info: { video: true } });
+	const user = new Json.Snapshot.Producer({
+		track: defined(net.createTrack(TRACK.user, { timescale: Net.Time.Timescale.MILLI })),
+	});
+	const preview = new Json.Snapshot.Producer({
+		track: defined(net.createTrack(TRACK.preview, { timescale: Net.Time.Timescale.MILLI })),
+	});
+	user.update({ name: "Alice" }, Net.Time.Timestamp.now());
+	preview.update({ info: { video: true } }, Net.Time.Timestamp.now());
 	const consumed = consume({ out: { catalog, active } } as unknown as Watch.Broadcast);
 	try {
 		await flush();
@@ -76,6 +110,120 @@ test("metadata clears when entries disappear or broadcast becomes inactive", asy
 		consumed.close();
 		user.finish();
 		preview.finish();
+		net.close();
+	}
+});
+
+test("a value that does not match its schema ends that track's subscription only", async () => {
+	const net = new Net.Broadcast.Producer();
+	const catalog = new Signal<ExtendedCatalog | undefined>({
+		hang: { user: { track: TRACK.user }, preview: { track: TRACK.preview } },
+	});
+	const active = new Signal<Net.Broadcast.Consumer | undefined>(net.consume());
+	// Unvalidated producers, standing in for a remote publisher that sends anything.
+	const user = new Json.Snapshot.Producer<unknown>({
+		track: defined(net.createTrack(TRACK.user, { timescale: Net.Time.Timescale.MILLI })),
+	});
+	const preview = new Json.Snapshot.Producer<unknown>({
+		track: defined(net.createTrack(TRACK.preview, { timescale: Net.Time.Timescale.MILLI })),
+	});
+	const error = spyOn(console, "error").mockImplementation(() => {});
+	const consumed = consume({ out: { catalog, active } } as unknown as Watch.Broadcast);
+	try {
+		// Each write opens a group at its time, so the writes take distinct ones.
+		user.update({ name: "Alice" }, Net.Time.Timestamp.fromMillis(1));
+		preview.update({ info: { video: true } }, Net.Time.Timestamp.fromMillis(1));
+		await flush();
+		expect(consumed.user.name.peek()).toBe("Alice");
+		expect(consumed.preview.peek()).toEqual({ video: true });
+
+		// A refused value ends its subscription: the last valid value stays and later ones are never read.
+		user.update({ name: 42 }, Net.Time.Timestamp.fromMillis(2));
+		await flush();
+		expect(error).toHaveBeenCalledTimes(1);
+		user.update({ name: "Bob" }, Net.Time.Timestamp.fromMillis(3));
+		await flush();
+		expect(consumed.user.name.peek()).toBe("Alice");
+
+		// The other track is its own subscription.
+		preview.update({ info: { video: false } }, Net.Time.Timestamp.fromMillis(2));
+		await flush();
+		expect(consumed.preview.peek()).toEqual({ video: false });
+	} finally {
+		consumed.close();
+		error.mockRestore();
+		user.finish();
+		preview.finish();
+		net.close();
+	}
+});
+
+test("an unrelated catalog update keeps the metadata subscriptions", async () => {
+	const net = new Net.Broadcast.Producer();
+	const hang = { user: { track: TRACK.user }, preview: { track: TRACK.preview } };
+	const catalog = new Signal<ExtendedCatalog | undefined>({ hang });
+	const active = new Signal<Net.Broadcast.Consumer | undefined>(net.consume());
+	const user = new Json.Snapshot.Producer({
+		track: defined(net.createTrack(TRACK.user, { timescale: Net.Time.Timescale.MILLI })),
+	});
+	const preview = new Json.Snapshot.Producer({
+		track: defined(net.createTrack(TRACK.preview, { timescale: Net.Time.Timescale.MILLI })),
+	});
+	user.update({ name: "Alice" }, Net.Time.Timestamp.now());
+	preview.update({ info: { video: true } }, Net.Time.Timestamp.now());
+	const consumed = consume({ out: { catalog, active } } as unknown as Watch.Broadcast);
+	const names: (string | undefined)[] = [];
+	const previews: Preview[] = [];
+	const watcher = new Effect();
+	watcher.run((effect) => {
+		names.push(effect.get(consumed.user.name));
+	});
+	watcher.run((effect) => {
+		previews.push(effect.get(consumed.preview));
+	});
+	try {
+		await flush();
+		expect(names.at(-1)).toBe("Alice");
+		const seen = [names.length, previews.length];
+
+		// A new rendition and an app's own entry leave both track names alone.
+		const extra = { ...hang, chat: { track: "hang/chat.json" } };
+		catalog.set({ video: { renditions: {} }, hang: extra });
+		await flush();
+		expect([names.length, previews.length]).toEqual(seen);
+
+		// Renaming one track resubscribes only that one.
+		const other = defined(net.createTrack("other.json", { timescale: Net.Time.Timescale.MILLI }));
+		catalog.set({ hang: { ...hang, user: { track: "other.json" } } });
+		await flush();
+		expect(names.at(-1)).toBeUndefined();
+		expect(previews.length).toBe(seen[1]);
+		other.close();
+	} finally {
+		watcher.close();
+		consumed.close();
+		user.finish();
+		preview.finish();
+		net.close();
+	}
+});
+
+test("a malformed hang catalog section is refused as absent", async () => {
+	const net = new Net.Broadcast.Producer();
+	const catalog = new Signal<ExtendedCatalog | undefined>(
+		JSON.parse('{"hang":{"user":{"track":5},"preview":"hang/preview.json"}}'),
+	);
+	const active = new Signal<Net.Broadcast.Consumer | undefined>(net.consume());
+	const warn = spyOn(console, "warn").mockImplementation(() => {});
+	const consumed = consume({ out: { catalog, active } } as unknown as Watch.Broadcast);
+	try {
+		await flush();
+		expect(consumed.user.name.peek()).toBeUndefined();
+		expect(consumed.preview.peek()).toEqual({});
+		expect(warn).toHaveBeenCalledTimes(1);
+	} finally {
+		consumed.close();
+		warn.mockRestore();
 		net.close();
 	}
 });

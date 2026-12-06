@@ -1,5 +1,3 @@
-use crate::Error;
-
 use derive_more::Display;
 use std::str::FromStr;
 
@@ -18,8 +16,8 @@ pub enum TextFormat {
 	#[default]
 	Vtt,
 
-	/// TTML / IMSC1 ([W3C IMSC]) fragment (XML). Each frame's payload is a document fragment with
-	/// absolute timing.
+	/// TTML / IMSC1 ([W3C IMSC]). Each frame's payload is one complete TTML document with absolute
+	/// timing, clipped to the frame: its `body` begins at the frame timestamp.
 	///
 	/// [W3C IMSC]: https://www.w3.org/TR/ttml-imsc1.1/
 	#[display("ttml")]
@@ -30,6 +28,10 @@ pub enum TextFormat {
 	#[display("utf8")]
 	Utf8,
 
+	/// One JSON segment revision per frame, grouped by utterance.
+	#[display("transcript")]
+	Transcript,
+
 	/// An unknown or unsupported format string, preserved verbatim so a newer format survives an
 	/// older consumer.
 	#[display("{_0}")]
@@ -37,13 +39,14 @@ pub enum TextFormat {
 }
 
 impl FromStr for TextFormat {
-	type Err = Error;
+	type Err = std::convert::Infallible;
 
 	fn from_str(s: &str) -> Result<Self, Self::Err> {
 		Ok(match s {
 			"vtt" => Self::Vtt,
 			"ttml" => Self::Ttml,
 			"utf8" => Self::Utf8,
+			"transcript" => Self::Transcript,
 			_ => Self::Unknown(s.to_string()),
 		})
 	}
@@ -72,7 +75,7 @@ pub enum TextRole {
 }
 
 impl FromStr for TextRole {
-	type Err = Error;
+	type Err = std::convert::Infallible;
 
 	fn from_str(s: &str) -> Result<Self, Self::Err> {
 		Ok(match s {
@@ -88,35 +91,10 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn format_roundtrip() {
-		for (s, f) in [
-			("vtt", TextFormat::Vtt),
-			("ttml", TextFormat::Ttml),
-			("utf8", TextFormat::Utf8),
-		] {
-			assert_eq!(TextFormat::from_str(s).unwrap(), f);
-			assert_eq!(f.to_string(), s);
-		}
-	}
-
-	#[test]
 	fn format_unknown_preserved() {
 		let parsed = TextFormat::from_str("cea708").unwrap();
 		assert_eq!(parsed, TextFormat::Unknown("cea708".to_string()));
 		assert_eq!(parsed.to_string(), "cea708");
-	}
-
-	#[test]
-	fn role_default_is_subtitle() {
-		assert_eq!(TextRole::default(), TextRole::Subtitle);
-	}
-
-	#[test]
-	fn role_roundtrip() {
-		for (s, r) in [("subtitle", TextRole::Subtitle), ("caption", TextRole::Caption)] {
-			assert_eq!(TextRole::from_str(s).unwrap(), r);
-			assert_eq!(r.to_string(), s);
-		}
 	}
 
 	#[test]

@@ -6,48 +6,82 @@
 
 import type * as Moq from "@moq/net";
 import * as Publish from "@moq/publish";
-import { Effect, type Getter, type GetterInit, getter, Signal } from "@moq/signals";
+import { Effect, type Getter, type GetterInit, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { type Preview, serve, type UserProps, userFields } from "./metadata.ts";
 import { broadcastPath, KIND } from "./path.ts";
 
-/** Constructor options for {@link Local}. */
-export interface LocalProps {
-	/** Reconnecting connection to publish through. */
-	connection: Moq.Connection;
+/** Signals the local participant reads. */
+export type LocalInput = {
+	/** The origin to publish into, normally a connection's `origin`. Nothing publishes while undefined. */
+	origin: Getter<Moq.Origin.Table | undefined>;
+	/** The bandwidth allocator the encoders draw from, normally the connection's `allocator`. */
+	bandwidth: Getter<Moq.Bandwidth.Handle | undefined>;
+	/** Participant identity; broadcast names are `{identity}/camera.hang` and `{identity}/screen.hang`. */
+	identity: Getter<Moq.Path.Valid>;
+};
+
+/** Constructor options: the wired inputs, the switches, and the audio and user seeds. */
+export type LocalProps = Inputs<LocalInput> & {
 	/** Participant identity; broadcast names are `{identity}/camera.hang` and `{identity}/screen.hang`. */
 	identity: GetterInit<Moq.Path.Valid>;
-	/** When true, announce the camera broadcast (joining the room). Defaults to false. */
-	enabled?: GetterInit<boolean>;
-	/** Capture the camera. Pass a Signal to share it with the app (hang.live Settings). */
-	cameraEnabled?: GetterInit<boolean>;
-	/** Capture the microphone. Pass a Signal to share it with the app. */
-	microphoneEnabled?: GetterInit<boolean>;
-	/** Prompt for and capture a screen. Pass a Signal to share it with the app. */
-	screenEnabled?: GetterInit<boolean>;
+	/**
+	 * When true, announce the camera broadcast (joining the room). Pass a Signal to share it with the app. Defaults to false.
+	 * Each switch is a writable Signal since the app and Local both write it, so a read-only input could not stay in step.
+	 */
+	enabled?: boolean | Signal<boolean>;
+	/** The camera's switch. */
+	camera?: {
+		/** Capture the camera. Pass a Signal to share it with the app. Defaults to false. */
+		enabled?: boolean | Signal<boolean>;
+	};
+	/** The microphone's switch. */
+	microphone?: {
+		/** Capture the microphone. Pass a Signal to share it with the app. Defaults to false. */
+		enabled?: boolean | Signal<boolean>;
+		/** The microphone encoder's codec and join; see {@link Publish.Audio.Encoder.config}. */
+		config?: Publish.Audio.Config | Signal<Publish.Audio.Config | undefined>;
+	};
+	/** The screen share's switch. */
+	screen?: {
+		/** Prompt for and capture a screen; turns off when the share ends. Pass a Signal to share it with the app. Defaults to false. */
+		enabled?: boolean | Signal<boolean>;
+		/** The share's audio. */
+		audio?: {
+			/** The share audio encoder's codec and join; see {@link Publish.Audio.Encoder.config}. */
+			config?: Publish.Audio.Config | Signal<Publish.Audio.Config | undefined>;
+		};
+	};
 	/** Seed the published user.json fields. */
 	user?: UserProps;
-}
+};
+
+/** Signals the local participant derives. */
+export type LocalOutput = {
+	/** Latest preview.json value this participant is publishing. */
+	preview: Getter<Preview>;
+};
 
 /**
  * Local camera and screen broadcasts for one participant.
  *
  * Enable {@link enabled} to join (announce `{identity}/camera.hang`). Camera and
  * microphone capture are separate knobs; the screenshare broadcast is
- * announced only while a share is live.
+ * announced only while joined and a share is live, so nothing is published
+ * before joining or after leaving.
  */
 export class Local {
-	/** Participant identity. */
-	readonly identity: Getter<Moq.Path.Valid>;
+	/** The wired inputs, read-only. */
+	readonly in: Readonlys<LocalInput>;
 
 	/** Announce the camera broadcast (join the room). */
 	readonly enabled: Signal<boolean>;
 
-	/** Capture the camera. */
-	readonly cameraEnabled: Signal<boolean>;
-	/** Capture the microphone. */
-	readonly microphoneEnabled: Signal<boolean>;
-	/** Prompt for and capture a screen. Unannounce when the share ends. */
-	readonly screenEnabled: Signal<boolean>;
+	/** The camera: its switch, device, capture, and the broadcast it publishes. */
+	readonly camera: Local.Camera;
+	/** The microphone: its switch, device, and gain. It publishes on the camera's broadcast. */
+	readonly microphone: Local.Microphone;
+	/** The screen share: its switch, picker, capture, and the broadcast it publishes. */
+	readonly screen: Local.Screen;
 
 	/** True while the local participant is composing a chat message. */
 	readonly typing: Signal<boolean>;
@@ -57,55 +91,44 @@ export class Local {
 	/** Published user.json fields. */
 	readonly user: ReturnType<typeof userFields>;
 
-	/** Camera capture source. */
-	readonly webcam: Publish.Source.Camera;
-	/** Microphone capture source. */
-	readonly microphone: Publish.Source.Microphone;
-	/** Screen capture source. */
-	readonly share: Publish.Source.Screen;
+	readonly #out = {
+		preview: new Signal<Preview>({}),
+	};
+	/** The derived outputs, read-only. */
+	readonly out: Readonlys<LocalOutput> = this.#out;
 
-	/** Camera+mic broadcast at `{identity}/camera.hang`. */
-	readonly camera: Publish.Broadcast;
-	/** Screenshare broadcast at `{identity}/screen.hang`. */
-	readonly screen: Publish.Broadcast;
-
-	/** Shared capture feeding the camera renditions. */
-	readonly cameraCapture: Publish.Video.Capture;
-	/** Shared capture feeding the screen renditions. */
-	readonly screenCapture: Publish.Video.Capture;
-	#preview = new Signal<Preview>({});
 	#cameraVideo = new Signal<Publish.Video.Source | undefined>(undefined);
 	#cameraAudio = new Signal<Publish.Audio.Source | undefined>(undefined);
 	#screenVideo = new Signal<Publish.Video.Source | undefined>(undefined);
 	#screenAudioSource = new Signal<Publish.Audio.Source | undefined>(undefined);
 	#screenLive = new Signal(false);
 
-	#signals = new Effect();
+	// The screen broadcast and its encoders run only while joined and sharing.
+	#screenPublished = new Signal(false);
 
-	#control(value: GetterInit<boolean> | undefined): Signal<boolean> {
-		const input = getter(value ?? false);
-		if (input instanceof Signal) return input;
-
-		const output = new Signal(input.peek());
-		this.#signals.proxy(output, input);
-		return output;
-	}
+	// Created only once every switch is accepted, so a refused one leaves nothing to close.
+	#signals: Effect;
 
 	constructor(props: LocalProps) {
-		this.identity = getter(props.identity);
-		this.enabled = this.#control(props.enabled);
-		this.cameraEnabled = this.#control(props.cameraEnabled);
-		this.microphoneEnabled = this.#control(props.microphoneEnabled);
-		this.screenEnabled = this.#control(props.screenEnabled);
+		this.in = {
+			origin: getter(props.origin),
+			bandwidth: getter(props.bandwidth),
+			identity: getter(props.identity),
+		};
+		this.enabled = knob("enabled", props.enabled);
+		const cameraEnabled = knob("camera.enabled", props.camera?.enabled);
+		const microphoneEnabled = knob("microphone.enabled", props.microphone?.enabled);
+		const screenEnabled = knob("screen.enabled", props.screen?.enabled);
+		this.#signals = new Effect();
 		this.typing = new Signal(false);
 		this.chatting = new Signal(false);
 		this.user = userFields(props.user);
 
-		const origin = props.connection.origin;
-		const bandwidth = props.connection.bandwidth;
+		const origin = this.in.origin;
+		const bandwidth = this.in.bandwidth;
 
-		this.webcam = new Publish.Source.Camera({
-			enabled: this.cameraEnabled,
+		const webcam = new Publish.Source.Camera({
+			enabled: cameraEnabled,
 			constraints: {
 				width: { ideal: 1280 },
 				height: { ideal: 720 },
@@ -113,10 +136,10 @@ export class Local {
 				facingMode: { ideal: "user" },
 			},
 		});
-		this.#signals.cleanup(() => this.webcam.close());
+		this.#signals.cleanup(() => webcam.close());
 
-		this.microphone = new Publish.Source.Microphone({
-			enabled: this.microphoneEnabled,
+		const mic = new Publish.Source.Microphone({
+			enabled: microphoneEnabled,
 			constraints: {
 				channelCount: { ideal: 1, max: 2 },
 				autoGainControl: { ideal: true },
@@ -124,10 +147,10 @@ export class Local {
 				echoCancellation: { ideal: true },
 			},
 		});
-		this.#signals.cleanup(() => this.microphone.close());
+		this.#signals.cleanup(() => mic.close());
 
-		this.share = new Publish.Source.Screen({
-			enabled: this.screenEnabled,
+		const share = new Publish.Source.Screen({
+			enabled: screenEnabled,
 			video: {
 				frameRate: { ideal: 30 },
 				width: { max: 1920 },
@@ -140,88 +163,100 @@ export class Local {
 				noiseSuppression: { ideal: false },
 			},
 		});
-		this.#signals.cleanup(() => this.share.close());
+		this.#signals.cleanup(() => share.close());
 		this.#signals.run((effect) => {
-			effect.set(this.#cameraVideo, effect.get(this.webcam.out.source)?.video);
-			effect.set(this.#cameraAudio, effect.get(this.microphone.out.source)?.audio);
+			effect.set(this.#cameraVideo, effect.get(webcam.out.source)?.video);
+			effect.set(this.#cameraAudio, effect.get(mic.out.source)?.audio);
 		});
 
-		this.cameraCapture = new Publish.Video.Capture({ source: this.#cameraVideo });
-		this.#signals.cleanup(() => this.cameraCapture.close());
+		const cameraCapture = new Publish.Video.Capture({
+			source: this.#cameraVideo,
+			orientation: webcam.out.orientation,
+		});
+		this.#signals.cleanup(() => cameraCapture.close());
 
-		this.screenCapture = new Publish.Video.Capture({ source: this.#screenVideo });
-		this.#signals.cleanup(() => this.screenCapture.close());
+		const screenCapture = new Publish.Video.Capture({ source: this.#screenVideo });
+		this.#signals.cleanup(() => screenCapture.close());
 
-		const cameraName = new Signal(broadcastPath(this.identity.peek(), KIND.camera));
-		const screenName = new Signal(broadcastPath(this.identity.peek(), KIND.screen));
+		const cameraName = new Signal(broadcastPath(this.in.identity.peek(), KIND.camera));
+		const screenName = new Signal(broadcastPath(this.in.identity.peek(), KIND.screen));
 		this.#signals.run((effect) => {
-			const identity = effect.get(this.identity);
+			const identity = effect.get(this.in.identity);
 			cameraName.set(broadcastPath(identity, KIND.camera));
 			screenName.set(broadcastPath(identity, KIND.screen));
 		});
 
-		this.camera = new Publish.Broadcast({
+		const cameraBroadcast = new Publish.Broadcast({
 			origin,
 			enabled: this.enabled,
 			name: cameraName,
-			display: this.cameraCapture.out.display,
-			flip: true,
+			display: cameraCapture.out.display,
+			rotation: cameraCapture.out.rotation,
 		});
-		this.#signals.cleanup(() => this.camera.close());
+		this.#signals.cleanup(() => cameraBroadcast.close());
 
-		this.screen = new Publish.Broadcast({
-			origin,
-			enabled: this.#screenLive,
-			name: screenName,
-			display: this.screenCapture.out.display,
+		this.#signals.run((effect) => {
+			this.#screenPublished.set(effect.get(this.enabled) && effect.get(this.#screenLive));
 		});
-		this.#signals.cleanup(() => this.screen.close());
+
+		const screenBroadcast = new Publish.Broadcast({
+			origin,
+			enabled: this.#screenPublished,
+			name: screenName,
+			display: screenCapture.out.display,
+		});
+		this.#signals.cleanup(() => screenBroadcast.close());
 
 		const cameraHd = new Publish.Video.Encoder("video/hd", {
-			broadcast: this.camera,
-			capture: this.cameraCapture,
-			enabled: this.cameraEnabled,
+			broadcast: cameraBroadcast,
+			capture: cameraCapture,
+			enabled: cameraEnabled,
 			bandwidth,
 			config: { maxPixels: 1280 * 720 },
 		});
 		this.#signals.cleanup(() => cameraHd.close());
 
 		const cameraSd = new Publish.Video.Encoder("video/sd", {
-			broadcast: this.camera,
-			capture: this.cameraCapture,
-			enabled: this.cameraEnabled,
+			broadcast: cameraBroadcast,
+			capture: cameraCapture,
+			enabled: cameraEnabled,
 			bandwidth,
 			config: { maxPixels: 640 * 360 },
 		});
 		this.#signals.cleanup(() => cameraSd.close());
 
-		const cameraAudioCapture = new Publish.Audio.Capture({
+		const microphoneCapture = new Publish.Audio.Capture({
 			source: this.#cameraAudio,
-			enabled: this.microphoneEnabled,
+			enabled: microphoneEnabled,
 		});
-		this.#signals.cleanup(() => cameraAudioCapture.close());
+		this.#signals.cleanup(() => microphoneCapture.close());
 
-		const cameraAudio = new Publish.Audio.Encoder("audio", {
-			broadcast: this.camera,
-			capture: cameraAudioCapture,
-			enabled: this.microphoneEnabled,
+		// A muted microphone stays in the catalog and its listeners stay subscribed, so the next word
+		// reaches them at once; its capture is still released.
+		const microphoneMuted = new Signal(!microphoneEnabled.peek());
+		this.#signals.run((effect) => microphoneMuted.set(!effect.get(microphoneEnabled)));
+		const microphoneAudio = new Publish.Audio.Encoder("audio", {
+			broadcast: cameraBroadcast,
+			capture: microphoneCapture,
+			muted: microphoneMuted,
 			bandwidth,
+			config: props.microphone?.config,
 		});
-		this.#signals.cleanup(() => cameraAudio.close());
+		this.#signals.cleanup(() => microphoneAudio.close());
 
 		const screenHd = new Publish.Video.Encoder("video/hd", {
-			broadcast: this.screen,
-			capture: this.screenCapture,
-			enabled: this.#screenLive,
+			broadcast: screenBroadcast,
+			capture: screenCapture,
+			enabled: this.#screenPublished,
 			bandwidth,
 			config: { maxPixels: 1920 * 1080 },
 		});
 		this.#signals.cleanup(() => screenHd.close());
 
 		const screenSd = new Publish.Video.Encoder("video/sd", {
-			broadcast: this.screen,
-			capture: this.screenCapture,
-			enabled: this.#screenLive,
+			broadcast: screenBroadcast,
+			capture: screenCapture,
+			enabled: this.#screenPublished,
 			bandwidth,
 			config: { maxPixels: 960 * 540 },
 		});
@@ -234,29 +269,45 @@ export class Local {
 		this.#signals.cleanup(() => screenAudioCapture.close());
 
 		const screenAudio = new Publish.Audio.Encoder("audio", {
-			broadcast: this.screen,
+			broadcast: screenBroadcast,
 			capture: screenAudioCapture,
-			enabled: this.#screenLive,
+			enabled: this.#screenPublished,
 			bandwidth,
+			config: props.screen?.audio?.config,
 		});
 		this.#signals.cleanup(() => screenAudio.close());
 
+		this.camera = { enabled: cameraEnabled, source: webcam, capture: cameraCapture, broadcast: cameraBroadcast };
+		this.microphone = {
+			enabled: microphoneEnabled,
+			source: mic,
+			volume: microphoneAudio.volume,
+			config: microphoneAudio.config,
+			root: microphoneCapture.out.root,
+		};
+		this.screen = {
+			enabled: screenEnabled,
+			source: share,
+			capture: screenCapture,
+			broadcast: screenBroadcast,
+			audio: { root: screenAudioCapture.out.root, config: screenAudio.config },
+		};
+
 		this.#signals.run((effect) => {
-			const source = effect.get(this.share.out.source);
-			effect.set(this.#screenVideo, source?.video);
-			effect.set(this.#screenAudioSource, source?.audio);
-			const live = !!source?.video || !!source?.audio;
-			const wasLive = this.#screenLive.peek();
-			this.#screenLive.set(live);
-			if (!live && wasLive) {
-				this.screenEnabled.set(false);
-			}
+			const state = effect.get(share.out.state);
+			const media = state.kind === "live" ? state.media : undefined;
+			effect.set(this.#screenVideo, media?.video);
+			effect.set(this.#screenAudioSource, media?.audio);
+			this.#screenLive.set(media !== undefined);
+			// A share that ended for any reason, including a dismissed picker, turns sharing off, so the
+			// next share takes a new toggle. `screen.source.out.state` keeps the reason.
+			if (state.kind === "ended") screenEnabled.set(false);
 		});
 
 		this.#signals.run((effect) => {
-			this.#preview.set({
-				video: !!effect.get(this.webcam.out.source)?.video,
-				audio: !!effect.get(this.microphone.out.source)?.audio,
+			this.#out.preview.set({
+				video: !!effect.get(webcam.out.source)?.video,
+				audio: !!effect.get(mic.out.source)?.audio,
 				screen: effect.get(this.#screenLive),
 				name: effect.get(this.user.name),
 				avatar: effect.get(this.user.avatar),
@@ -265,16 +316,68 @@ export class Local {
 			});
 		});
 
-		serve(this.camera, this.user, this.#preview, this.#signals);
-	}
-
-	/** Latest preview.json value this participant is publishing. */
-	get preview(): Getter<Preview> {
-		return this.#preview;
+		const metadata = serve(cameraBroadcast, { user: this.user, preview: this.#out.preview });
+		this.#signals.cleanup(() => metadata.close());
 	}
 
 	/** Release this participant's subscriptions and media resources. */
 	close() {
 		this.#signals.close();
+	}
+}
+
+// A switch as a writable Signal. A read-only readable, as this once accepted, would be stored as the
+// value and read as truthy, so it is refused before anything captures or announces.
+function knob(name: string, value: boolean | Signal<boolean> | undefined): Signal<boolean> {
+	const signal = Signal.from(value ?? false);
+	if (typeof signal.peek() !== "boolean") throw new TypeError(`Local ${name} takes a boolean or a Signal<boolean>`);
+	return signal;
+}
+
+/** Types on {@link Local}: one per device, each holding that device's switch and what it feeds. */
+export namespace Local {
+	/** The camera: its switch, device, capture, and broadcast. */
+	export interface Camera {
+		/** Capture the camera. */
+		readonly enabled: Signal<boolean>;
+		/** The camera device. */
+		readonly source: Publish.Source.Camera;
+		/** Shared capture feeding the hd and sd renditions. */
+		readonly capture: Publish.Video.Capture;
+		/** Camera+mic broadcast at `{identity}/camera.hang`. */
+		readonly broadcast: Publish.Broadcast;
+	}
+
+	/** The microphone: its switch, device, and gain. It publishes on the camera's broadcast. */
+	export interface Microphone {
+		/** Capture the microphone. Off mutes the rendition rather than removing it. */
+		readonly enabled: Signal<boolean>;
+		/** The microphone device. */
+		readonly source: Publish.Source.Microphone;
+		/** Linear gain applied before encoding, where 1 is unity. */
+		readonly volume: Signal<number>;
+		/** The microphone encoder's codec and join; see {@link Publish.Audio.Encoder.config}. */
+		readonly config: Signal<Publish.Audio.Config | undefined>;
+		/** Raw microphone graph while capture is running; its context may render silently. */
+		readonly root: Getter<AudioNode | undefined>;
+	}
+
+	/** The screen share: its switch, picker, capture, broadcast, and audio. */
+	export interface Screen {
+		/** Prompt for and capture a screen. Turns off when the share ends, and `source.out.state` says why. */
+		readonly enabled: Signal<boolean>;
+		/** The screen picker and its share. */
+		readonly source: Publish.Source.Screen;
+		/** Shared capture feeding the hd and sd renditions. */
+		readonly capture: Publish.Video.Capture;
+		/** Screenshare broadcast at `{identity}/screen.hang`. */
+		readonly broadcast: Publish.Broadcast;
+		/** The share's audio. */
+		readonly audio: {
+			/** Raw screen audio graph while capture is running; its context may render silently. */
+			readonly root: Getter<AudioNode | undefined>;
+			/** The share audio encoder's codec and join; see {@link Publish.Audio.Encoder.config}. */
+			readonly config: Signal<Publish.Audio.Config | undefined>;
+		};
 	}
 }

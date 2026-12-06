@@ -3,38 +3,38 @@ use std::str::FromStr;
 
 use crate::{coding, ietf, lite};
 
-/// The versions of MoQ that are negotiated via SETUP.
+/// The versions of MoQ that a session without a version ALPN (`moql`, or WebTransport
+/// with no subprotocol) can negotiate in the bidi SETUP.
 ///
-/// Ordered by preference, with the client's preference taking priority.
-/// This intentionally includes only SETUP-negotiated versions (Lite02, Lite01, Draft14);
-/// Lite03 and newer IETF drafts negotiate via dedicated ALPNs instead.
-pub(crate) const NEGOTIATED: [Version; 3] = [
-	Version::Lite(lite::Version::Lite02),
-	Version::Lite(lite::Version::Lite01),
-	Version::Ietf(ietf::Version::Draft14),
+/// Ordered by preference, with the client's preference taking priority. Lite03 and newer
+/// hand off (see [`Version::hands_off`]).
+/// moq-transport negotiates only by ALPN.
+#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+pub(crate) const NEGOTIATED: [Version; 7] = [
+	Version::lite(lite::Version::Lite07),
+	Version::lite(lite::Version::Lite06),
+	Version::lite(lite::Version::Lite05),
+	Version::lite(lite::Version::Lite04),
+	Version::lite(lite::Version::Lite03),
+	Version::lite(lite::Version::Lite02),
+	Version::lite(lite::Version::Lite01),
 ];
 
 /// ALPN strings for supported versions, most-preferred first. `ALPNS[0]` is the
 /// newest moq-lite ALPN that both sides converge on.
 ///
-/// `ALPN_LITE_07_WIP` is deliberately absent: lite-07's wire format is still
-/// work-in-progress, so it is never advertised or negotiated by default. It is only
-/// reachable when both peers explicitly opt in (e.g. `--version moq-lite-07-wip`).
+/// `ALPN_23` is absent: the draft-23 port is a spike, so it is only offered by a caller
+/// that names `moq-transport-23`.
 pub const ALPNS: &[&str] = &[
+	ALPN_LITE_07,
 	ALPN_LITE_06,
 	ALPN_LITE_05,
 	ALPN_LITE_04,
 	ALPN_LITE_03,
 	ALPN_LITE,
 	ALPN_22,
-	ALPN_21,
 	ALPN_20,
-	ALPN_19,
 	ALPN_18,
-	ALPN_17,
-	ALPN_16,
-	ALPN_15,
-	ALPN_14,
 ];
 
 // ALPN constants
@@ -43,187 +43,163 @@ pub(crate) const ALPN_LITE_03: &str = "moq-lite-03";
 pub(crate) const ALPN_LITE_04: &str = "moq-lite-04";
 pub(crate) const ALPN_LITE_05: &str = "moq-lite-05";
 pub(crate) const ALPN_LITE_06: &str = "moq-lite-06";
-pub(crate) const ALPN_LITE_07_WIP: &str = "moq-lite-07-wip";
-pub(crate) const ALPN_14: &str = "moq-00";
-pub(crate) const ALPN_15: &str = "moqt-15";
-pub(crate) const ALPN_16: &str = "moqt-16";
-pub(crate) const ALPN_17: &str = "moqt-17";
+pub(crate) const ALPN_LITE_07: &str = "moq-lite-07";
 pub(crate) const ALPN_18: &str = "moqt-18";
-pub(crate) const ALPN_19: &str = "moqt-19";
 pub(crate) const ALPN_20: &str = "moqt-20";
-pub(crate) const ALPN_21: &str = "moqt-21";
 pub(crate) const ALPN_22: &str = "moqt-22";
+pub(crate) const ALPN_23: &str = "moqt-23";
 
-const ALL: [Version; 16] = [
-	Version::Lite(lite::Version::Lite07),
-	Version::Lite(lite::Version::Lite06),
-	Version::Lite(lite::Version::Lite05),
-	Version::Lite(lite::Version::Lite04),
-	Version::Lite(lite::Version::Lite03),
-	Version::Lite(lite::Version::Lite02),
-	Version::Lite(lite::Version::Lite01),
-	Version::Ietf(ietf::Version::Draft22),
-	Version::Ietf(ietf::Version::Draft21),
-	Version::Ietf(ietf::Version::Draft20),
-	Version::Ietf(ietf::Version::Draft19),
-	Version::Ietf(ietf::Version::Draft18),
-	Version::Ietf(ietf::Version::Draft17),
-	Version::Ietf(ietf::Version::Draft16),
-	Version::Ietf(ietf::Version::Draft15),
-	Version::Ietf(ietf::Version::Draft14),
+const ALL: [Version; 11] = [
+	Version::lite(lite::Version::Lite07),
+	Version::lite(lite::Version::Lite06),
+	Version::lite(lite::Version::Lite05),
+	Version::lite(lite::Version::Lite04),
+	Version::lite(lite::Version::Lite03),
+	Version::lite(lite::Version::Lite02),
+	Version::lite(lite::Version::Lite01),
+	Version::ietf(ietf::Version::Draft23),
+	Version::ietf(ietf::Version::Draft22),
+	Version::ietf(ietf::Version::Draft20),
+	Version::ietf(ietf::Version::Draft18),
 ];
 
-/// A MoQ protocol version.
+/// The draft a [`Version`] names, which only this crate tells apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Version {
+pub(crate) enum Draft {
 	/// A `moq-lite` draft, the simplified protocol this project specifies.
 	Lite(lite::Version),
 	/// An IETF `moq-transport` draft.
 	Ietf(ietf::Version),
 }
 
+/// A MoQ protocol version, such as `moq-lite-06`.
+///
+/// Opaque: parse it ([`FromStr`]), print it, and ask [`is_lite`](Self::is_lite) or
+/// [`alpn`](Self::alpn), so adding or dropping a draft is never an API change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Version(pub(crate) Draft);
+
 impl Version {
-	/// Iterate the names accepted by [`FromStr`].
-	pub fn names() -> impl Iterator<Item = &'static str> {
-		ALL.iter().map(Self::as_str)
+	pub(crate) const fn lite(version: lite::Version) -> Self {
+		Self(Draft::Lite(version))
 	}
 
-	/// Handshake / config name, e.g. `moq-lite-05` or `moq-transport-20`.
+	pub(crate) const fn ietf(version: ietf::Version) -> Self {
+		Self(Draft::Ietf(version))
+	}
+
+	/// Every version this crate speaks, newest first, including the opt-in drafts that
+	/// [`Versions::default`] leaves out.
+	pub const ALL: &'static [Version] = &ALL;
+
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn session_code(self, error: &crate::SessionError) -> u32 {
+		match self.0 {
+			Draft::Lite(_) => crate::lite::error::to_session_code(error),
+			Draft::Ietf(_) => crate::ietf::error::to_session_code(error),
+		}
+	}
+
+	/// Whether the client's SETUP can carry its connection credential (see
+	/// `Client::with_token`, behind the `async` feature). Every moq-transport draft can;
+	/// moq-lite gained it in lite-07, so older versions need the credential in the URL.
+	pub(crate) fn has_setup_token(self) -> bool {
+		match self.0 {
+			Draft::Lite(version) => version.has_auth(),
+			Draft::Ietf(_) => true,
+		}
+	}
+
+	/// Whether SETUP carries the request path, so a transport with no request URI (native
+	/// QUIC, qmux over TCP) can still name its target: moq-lite-05 and newer, and every
+	/// moq-transport draft.
+	pub fn has_request_path(&self) -> bool {
+		match self.0 {
+			Draft::Lite(version) => version.has_setup_stream(),
+			Draft::Ietf(_) => true,
+		}
+	}
+
+	/// Handshake / config name, e.g. `moq-lite-05` or `moq-transport-22`.
 	pub fn as_str(&self) -> &'static str {
-		match self {
-			Self::Lite(lite::Version::Lite01) => "moq-lite-01",
-			Self::Lite(lite::Version::Lite02) => "moq-lite-02",
-			Self::Lite(lite::Version::Lite03) => "moq-lite-03",
-			Self::Lite(lite::Version::Lite04) => "moq-lite-04",
-			Self::Lite(lite::Version::Lite05) => "moq-lite-05",
-			Self::Lite(lite::Version::Lite06) => "moq-lite-06",
-			Self::Lite(lite::Version::Lite07) => "moq-lite-07-wip",
-			Self::Ietf(ietf::Version::Draft14) => "moq-transport-14",
-			Self::Ietf(ietf::Version::Draft15) => "moq-transport-15",
-			Self::Ietf(ietf::Version::Draft16) => "moq-transport-16",
-			Self::Ietf(ietf::Version::Draft17) => "moq-transport-17",
-			Self::Ietf(ietf::Version::Draft18) => "moq-transport-18",
-			Self::Ietf(ietf::Version::Draft19) => "moq-transport-19",
-			Self::Ietf(ietf::Version::Draft20) => "moq-transport-20",
-			Self::Ietf(ietf::Version::Draft21) => "moq-transport-21",
-			Self::Ietf(ietf::Version::Draft22) => "moq-transport-22",
+		match self.0 {
+			Draft::Lite(lite::Version::Lite01) => "moq-lite-01",
+			Draft::Lite(lite::Version::Lite02) => "moq-lite-02",
+			Draft::Lite(lite::Version::Lite03) => "moq-lite-03",
+			Draft::Lite(lite::Version::Lite04) => "moq-lite-04",
+			Draft::Lite(lite::Version::Lite05) => "moq-lite-05",
+			Draft::Lite(lite::Version::Lite06) => "moq-lite-06",
+			Draft::Lite(lite::Version::Lite07) => "moq-lite-07",
+			Draft::Ietf(ietf::Version::Draft18) => "moq-transport-18",
+			Draft::Ietf(ietf::Version::Draft20) => "moq-transport-20",
+			Draft::Ietf(ietf::Version::Draft22) => "moq-transport-22",
+			Draft::Ietf(ietf::Version::Draft23) => "moq-transport-23",
 		}
 	}
 
 	/// Parse from wire version code (used during SETUP negotiation).
-	pub fn from_code(code: u64) -> Option<Self> {
+	pub(crate) fn from_code(code: u64) -> Option<Self> {
 		match code {
-			0xff0dad01 => Some(Self::Lite(lite::Version::Lite01)),
-			0xff0dad02 => Some(Self::Lite(lite::Version::Lite02)),
-			0xff0dad03 => Some(Self::Lite(lite::Version::Lite03)),
-			0xff0dad04 => Some(Self::Lite(lite::Version::Lite04)),
-			0xff0dad05 => Some(Self::Lite(lite::Version::Lite05)),
-			0xff0dad06 => Some(Self::Lite(lite::Version::Lite06)),
-			0xff0dad07 => Some(Self::Lite(lite::Version::Lite07)),
-			0xff00000e => Some(Self::Ietf(ietf::Version::Draft14)),
-			0xff00000f => Some(Self::Ietf(ietf::Version::Draft15)),
-			0xff000010 => Some(Self::Ietf(ietf::Version::Draft16)),
-			0xff000011 => Some(Self::Ietf(ietf::Version::Draft17)),
-			0xff000012 => Some(Self::Ietf(ietf::Version::Draft18)),
-			0xff000013 => Some(Self::Ietf(ietf::Version::Draft19)),
-			0xff000014 => Some(Self::Ietf(ietf::Version::Draft20)),
-			0xff000015 => Some(Self::Ietf(ietf::Version::Draft21)),
-			0xff000016 => Some(Self::Ietf(ietf::Version::Draft22)),
+			0xff0dad01 => Some(Self::lite(lite::Version::Lite01)),
+			0xff0dad02 => Some(Self::lite(lite::Version::Lite02)),
+			0xff0dad03 => Some(Self::lite(lite::Version::Lite03)),
+			0xff0dad04 => Some(Self::lite(lite::Version::Lite04)),
+			0xff0dad05 => Some(Self::lite(lite::Version::Lite05)),
+			0xff0dad06 => Some(Self::lite(lite::Version::Lite06)),
+			0xff0dad07 => Some(Self::lite(lite::Version::Lite07)),
+			0xff000012 => Some(Self::ietf(ietf::Version::Draft18)),
+			0xff000014 => Some(Self::ietf(ietf::Version::Draft20)),
+			0xff000016 => Some(Self::ietf(ietf::Version::Draft22)),
+			0xff000017 => Some(Self::ietf(ietf::Version::Draft23)),
 			_ => None,
 		}
 	}
 
 	/// Get the wire version code.
-	pub fn code(&self) -> u64 {
-		match self {
-			Self::Lite(lite::Version::Lite01) => 0xff0dad01,
-			Self::Lite(lite::Version::Lite02) => 0xff0dad02,
-			Self::Lite(lite::Version::Lite03) => 0xff0dad03,
-			Self::Lite(lite::Version::Lite04) => 0xff0dad04,
-			Self::Lite(lite::Version::Lite05) => 0xff0dad05,
-			Self::Lite(lite::Version::Lite06) => 0xff0dad06,
-			Self::Lite(lite::Version::Lite07) => 0xff0dad07,
-			Self::Ietf(ietf::Version::Draft14) => 0xff00000e,
-			Self::Ietf(ietf::Version::Draft15) => 0xff00000f,
-			Self::Ietf(ietf::Version::Draft16) => 0xff000010,
-			Self::Ietf(ietf::Version::Draft17) => 0xff000011,
-			Self::Ietf(ietf::Version::Draft18) => 0xff000012,
-			Self::Ietf(ietf::Version::Draft19) => 0xff000013,
-			Self::Ietf(ietf::Version::Draft20) => 0xff000014,
-			Self::Ietf(ietf::Version::Draft21) => 0xff000015,
-			Self::Ietf(ietf::Version::Draft22) => 0xff000016,
-		}
-	}
-
-	/// Parse from ALPN string.
-	///
-	/// Returns `None` for `ALPN_LITE` since multiple versions share
-	/// that ALPN, requiring SETUP negotiation to determine the version.
-	pub fn from_alpn(alpn: &str) -> Option<Self> {
-		match alpn {
-			ALPN_LITE => None, // Multiple versions share this ALPN, need SETUP negotiation
-			ALPN_LITE_03 => Some(Self::Lite(lite::Version::Lite03)),
-			ALPN_LITE_04 => Some(Self::Lite(lite::Version::Lite04)),
-			ALPN_LITE_05 => Some(Self::Lite(lite::Version::Lite05)),
-			ALPN_LITE_06 => Some(Self::Lite(lite::Version::Lite06)),
-			ALPN_LITE_07_WIP => Some(Self::Lite(lite::Version::Lite07)),
-			ALPN_14 => Some(Self::Ietf(ietf::Version::Draft14)),
-			ALPN_15 => Some(Self::Ietf(ietf::Version::Draft15)),
-			ALPN_16 => Some(Self::Ietf(ietf::Version::Draft16)),
-			ALPN_17 => Some(Self::Ietf(ietf::Version::Draft17)),
-			ALPN_18 => Some(Self::Ietf(ietf::Version::Draft18)),
-			ALPN_19 => Some(Self::Ietf(ietf::Version::Draft19)),
-			ALPN_20 => Some(Self::Ietf(ietf::Version::Draft20)),
-			ALPN_21 => Some(Self::Ietf(ietf::Version::Draft21)),
-			ALPN_22 => Some(Self::Ietf(ietf::Version::Draft22)),
-			_ => None,
+	pub(crate) fn code(&self) -> u64 {
+		match self.0 {
+			Draft::Lite(lite::Version::Lite01) => 0xff0dad01,
+			Draft::Lite(lite::Version::Lite02) => 0xff0dad02,
+			Draft::Lite(lite::Version::Lite03) => 0xff0dad03,
+			Draft::Lite(lite::Version::Lite04) => 0xff0dad04,
+			Draft::Lite(lite::Version::Lite05) => 0xff0dad05,
+			Draft::Lite(lite::Version::Lite06) => 0xff0dad06,
+			Draft::Lite(lite::Version::Lite07) => 0xff0dad07,
+			Draft::Ietf(ietf::Version::Draft18) => 0xff000012,
+			Draft::Ietf(ietf::Version::Draft20) => 0xff000014,
+			Draft::Ietf(ietf::Version::Draft22) => 0xff000016,
+			Draft::Ietf(ietf::Version::Draft23) => 0xff000017,
 		}
 	}
 
 	/// Returns the ALPN string for this version.
 	pub fn alpn(&self) -> &'static str {
-		match self {
-			Self::Lite(lite::Version::Lite07) => ALPN_LITE_07_WIP,
-			Self::Lite(lite::Version::Lite06) => ALPN_LITE_06,
-			Self::Lite(lite::Version::Lite05) => ALPN_LITE_05,
-			Self::Lite(lite::Version::Lite04) => ALPN_LITE_04,
-			Self::Lite(lite::Version::Lite03) => ALPN_LITE_03,
-			Self::Lite(lite::Version::Lite01 | lite::Version::Lite02) => ALPN_LITE,
-			Self::Ietf(ietf::Version::Draft14) => ALPN_14,
-			Self::Ietf(ietf::Version::Draft15) => ALPN_15,
-			Self::Ietf(ietf::Version::Draft16) => ALPN_16,
-			Self::Ietf(ietf::Version::Draft17) => ALPN_17,
-			Self::Ietf(ietf::Version::Draft18) => ALPN_18,
-			Self::Ietf(ietf::Version::Draft19) => ALPN_19,
-			Self::Ietf(ietf::Version::Draft20) => ALPN_20,
-			Self::Ietf(ietf::Version::Draft21) => ALPN_21,
-			Self::Ietf(ietf::Version::Draft22) => ALPN_22,
+		match self.0 {
+			Draft::Lite(lite::Version::Lite07) => ALPN_LITE_07,
+			Draft::Lite(lite::Version::Lite06) => ALPN_LITE_06,
+			Draft::Lite(lite::Version::Lite05) => ALPN_LITE_05,
+			Draft::Lite(lite::Version::Lite04) => ALPN_LITE_04,
+			Draft::Lite(lite::Version::Lite03) => ALPN_LITE_03,
+			Draft::Lite(lite::Version::Lite01 | lite::Version::Lite02) => ALPN_LITE,
+			Draft::Ietf(ietf::Version::Draft18) => ALPN_18,
+			Draft::Ietf(ietf::Version::Draft20) => ALPN_20,
+			Draft::Ietf(ietf::Version::Draft22) => ALPN_22,
+			Draft::Ietf(ietf::Version::Draft23) => ALPN_23,
 		}
 	}
 
-	/// Whether this version uses SETUP version-code negotiation
-	/// (as opposed to ALPN-only).
-	pub fn uses_setup_negotiation(&self) -> bool {
-		matches!(
-			self,
-			Self::Lite(lite::Version::Lite01 | lite::Version::Lite02) | Self::Ietf(ietf::Version::Draft14)
-		)
+	/// Whether SETUP selecting this version ends the SETUP stream, the session continuing
+	/// as this version's ALPN would rather than on that stream.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn hands_off(self) -> bool {
+		matches!(self.0, Draft::Lite(v) if !matches!(v, lite::Version::Lite01 | lite::Version::Lite02))
 	}
 
 	/// Whether this is a lite protocol version.
 	pub fn is_lite(&self) -> bool {
-		match self {
-			Self::Lite(_) => true,
-			Self::Ietf(_) => false,
-		}
-	}
-
-	/// Whether this is an IETF protocol version.
-	pub fn is_ietf(&self) -> bool {
-		match self {
-			Self::Ietf(_) => true,
-			Self::Lite(_) => false,
+		match self.0 {
+			Draft::Lite(_) => true,
+			Draft::Ietf(_) => false,
 		}
 	}
 }
@@ -266,14 +242,14 @@ impl TryFrom<coding::Version> for Version {
 	}
 }
 
-impl coding::Decode<Version> for Version {
-	fn decode<R: bytes::Buf>(r: &mut R, version: Version) -> Result<Self, coding::DecodeError> {
+impl<'a> coding::Decode<'a, Version> for Version {
+	fn decode(r: &mut coding::Decoder<'_>, version: Version) -> Result<Self, coding::DecodeError> {
 		coding::Version::decode(r, version).and_then(|v| v.try_into().map_err(|_| coding::DecodeError::InvalidValue))
 	}
 }
 
 impl coding::Encode<Version> for Version {
-	fn encode<W: bytes::BufMut>(&self, w: &mut W, v: Version) -> Result<(), coding::EncodeError> {
+	fn encode(&self, w: &mut coding::Encoder<'_>, v: Version) -> Result<(), coding::EncodeError> {
 		coding::Version::from(*self).encode(w, v)
 	}
 }
@@ -296,20 +272,6 @@ impl From<Vec<Version>> for coding::Versions {
 pub struct Versions(Vec<Version>);
 
 impl Versions {
-	/// All versions exposed by default.
-	///
-	/// `Lite07` is intentionally excluded: its wire format is still work-in-progress,
-	/// so it is not advertised until a caller opts in explicitly (e.g. a pinned
-	/// `version = ["moq-lite-07-wip"]`). An opt-in set that includes it negotiates normally.
-	pub fn all() -> Self {
-		Self(
-			ALL.iter()
-				.filter(|version| !matches!(version, Version::Lite(lite::Version::Lite07)))
-				.copied()
-				.collect(),
-		)
-	}
-
 	/// Compute the unique ALPN strings needed for these versions.
 	pub fn alpns(&self) -> Vec<&'static str> {
 		let mut alpns = Vec::new();
@@ -348,9 +310,18 @@ impl Versions {
 	}
 }
 
+/// The stable versions, newest first.
+///
+/// `Draft23` is excluded while its port is incomplete, so it is offered only when a
+/// caller names it; [`Version::ALL`] includes it.
 impl Default for Versions {
 	fn default() -> Self {
-		Self::all()
+		Self(
+			ALL.iter()
+				.filter(|version| !matches!(version.0, Draft::Ietf(ietf::Version::Draft23)))
+				.copied()
+				.collect(),
+		)
 	}
 }
 
@@ -384,28 +355,23 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn default_versions_prefer_lite_06() {
-		let newest = Version::Lite(lite::Version::Lite06);
-		assert_eq!(newest.alpn(), "moq-lite-06");
-		assert_eq!(Version::from_alpn("moq-lite-06-wip"), None);
-		assert!("moq-lite-06-wip".parse::<Version>().is_err());
-		assert_eq!(Versions::all().iter().next(), Some(&newest));
-		assert_eq!(Versions::all().alpns().first(), Some(&newest.alpn()));
+	fn default_versions_prefer_lite_07() {
+		let newest = Version::lite(lite::Version::Lite07);
+		assert_eq!(newest.alpn(), "moq-lite-07");
+		assert_eq!(newest.to_string(), "moq-lite-07");
+		assert_eq!("moq-lite-07".parse::<Version>(), Ok(newest));
+		assert_eq!(Versions::default().iter().next(), Some(&newest));
+		assert_eq!(Versions::default().alpns().first(), Some(&newest.alpn()));
 		assert_eq!(ALPNS.first(), Some(&newest.alpn()));
+
+		// Older versions remain the fallback.
+		assert!(Versions::default().contains(&Version::lite(lite::Version::Lite06)));
 	}
 
 	#[test]
-	fn lite_07_wip_is_opt_in_only() {
-		let wip = Version::Lite(lite::Version::Lite07);
-		assert_eq!(wip.alpn(), "moq-lite-07-wip");
-		assert_eq!(wip.to_string(), "moq-lite-07-wip");
-		assert_eq!("moq-lite-07-wip".parse::<Version>(), Ok(wip));
-		assert_eq!(Version::from_alpn("moq-lite-07-wip"), Some(wip));
-		assert!("moq-lite-07".parse::<Version>().is_err());
-		assert_eq!(Version::from_alpn("moq-lite-07"), None);
-
-		assert!(!Versions::all().contains(&wip));
-		assert!(!ALPNS.contains(&wip.alpn()));
-		assert_eq!(Versions::from(wip).alpns(), [wip.alpn()]);
+	fn wip_identifiers_are_unknown() {
+		assert!("moq-lite-07-wip".parse::<Version>().is_err());
+		assert!("moq-lite-06-wip".parse::<Version>().is_err());
+		assert!(!ALPNS.contains(&"moq-lite-07-wip"));
 	}
 }

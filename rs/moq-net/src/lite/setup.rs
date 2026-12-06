@@ -11,17 +11,23 @@ const PARAM_PROBE: u64 = 0x1;
 const PARAM_PATH: u64 = 0x2;
 /// Setup Parameter id for the client's intended [`Role`] (client-only).
 const PARAM_ROLE: u64 = 0x3;
-/// Setup Parameter id for the link cost the dialer assigns to this connection.
+/// Setup Parameter id for the link cost the sender assigns to this connection.
 const PARAM_COST: u64 = 0x4;
-/// Setup Parameter id for the endpoint's Hop ID.
+/// Setup Parameter id for the endpoint's Hop ID before lite-07, and its Node ID from lite-07.
 const PARAM_HOP: u64 = 0x5;
+/// Setup Parameter id for the sender's implementation, as `name/version` product tokens.
+const PARAM_IMPLEMENTATION: u64 = 0x6;
+/// Setup Parameter id for the client's connection credential (client-only, lite-07+).
+const PARAM_TOKEN: u64 = 0x7;
+/// Setup Parameter id offering the `ietf` extension (draft-lcurley-moq-ietf): "IETF" in ASCII.
+const PARAM_IETF: u64 = 0x4945_5446;
 
 /// The cost of crossing a link that neither end priced.
 ///
 /// One, so a mesh that configures no costs accumulates a route cost equal to the
-/// hop count and ranks routes exactly as pre-lite-06 shortest-path routing did. Pricing
-/// a link at 0 makes it free (a sibling in the same datacenter); pricing it higher
-/// makes it a last resort (a metered backbone).
+/// hop count and ranks routes exactly as pre-lite-06 shortest-path routing did. Before
+/// lite-07, pricing a link at 0 makes it free (a sibling in the same datacenter); pricing
+/// it higher makes it a last resort (a metered backbone).
 pub const DEFAULT_COST: u64 = 1;
 
 /// The probe capability an endpoint advertises in SETUP.
@@ -54,12 +60,21 @@ impl ProbeLevel {
 	/// Both metrics are sampled rather than declared, so this only works for a
 	/// transport whose figures exist by the time the session starts. QUIC and TCP
 	/// both qualify: their RTT comes from the handshake, which has already happened.
-	pub fn detect<S: crate::transport::poll::Session>(session: &S) -> Self {
-		use web_transport_trait::Stats as _;
-		let stats = session.stats();
-		match stats.estimated_send_rate().is_some() || stats.rtt().is_some() {
-			true => Self::Report,
-			false => Self::None,
+	///
+	/// [`Increase`](Self::Increase) additionally needs a sender, a transport
+	/// [`Probe`](crate::transport::Probe), since the session probes to the peer's
+	/// target through it. Without one a peer's target could never be honored.
+	#[cfg(feature = "async")]
+	pub fn detect(session: &crate::driver::Transport) -> Self {
+		use crate::transport::Metrics as _;
+		use crate::transport::poll::Session as _;
+		let metrics = session.metrics();
+		if metrics.estimated_send_rate().is_none() && metrics.rtt().is_none() {
+			return Self::None;
+		}
+		match session.probe().is_some() {
+			true => Self::Increase,
+			false => Self::Report,
 		}
 	}
 
@@ -162,9 +177,9 @@ pub struct Setup {
 	/// The request path, for transports that carry no request URI (native QUIC,
 	/// qmux over TCP/TLS, unix sockets), with `?` and the URI query appended when
 	/// there is one. Sent only by the client; a server never sends one and a relay
-	/// never forwards it. `None` on URI-carrying bindings, where it would be a
-	/// protocol violation. An empty path means the same thing as `None`; both are
-	/// on the wire so a client need not special-case the root.
+	/// never forwards it. `None` when the transport URI carries the target, where it would
+	/// be a protocol violation, even empty. Otherwise an empty path selects the root, like
+	/// `None`.
 	pub path: Option<String>,
 	/// The single direction the client intends to use, or `None` for a bidirectional
 	/// session. `None` is sent as the absence of the parameter, which is also how a
@@ -174,14 +189,30 @@ pub struct Setup {
 	/// route cost of every announcement we forward it.
 	///
 	/// Directional: it prices the sender's own egress, so both ends declare their own
-	/// and the two need not match. `None` means the default cost of 1.
+	/// and the two need not match. `None` means the default cost of 1. Lite-07 refuses 0
+	/// both ways: a free link would leave a route as close as the one it came from.
 	pub cost: Option<u64>,
-	/// This endpoint's Hop ID, the identity it stamps onto forwarded
-	/// announcements. The peer uses it to serve this endpoint's subscriptions from
-	/// a route that does not flow through it (the same split horizon the announce
-	/// filter applies). `None` when the endpoint has no meaningful identity (a
-	/// leaf that never forwards); a wire value of 0 decodes as `None`.
+	/// This endpoint's Hop ID, the identity forwarded announcements name it by.
+	/// The peer uses it to serve this endpoint's subscriptions from a route that
+	/// does not flow through it (the same split horizon the announce filter
+	/// applies). `None` when the endpoint has no meaningful identity (a
+	/// leaf that never forwards); a wire value of 0 decodes as `None`. Lite-07 declares
+	/// [`node`](Self::node) instead, so it never sends one.
 	pub hop: Option<crate::Hop>,
+	/// This endpoint's Node ID (lite-07+): it forwards, and trusts the peer with the
+	/// whole tree. Two endpoints that both declare one exchange routes; any other pair
+	/// exchanges claims alone.
+	pub node: Option<crate::route::NodeName>,
+	/// The connection credential (lite-07+), which the empty-token Auth Stream names.
+	/// Sent only by the client. The parameter carries no Token Type, so it is always
+	/// [`Token::OUT_OF_BAND`](crate::setup::Token::OUT_OF_BAND).
+	pub token: Option<crate::setup::Token>,
+	/// Whether this endpoint offers the `ietf` extension (lite-07+). Negotiated only when
+	/// both endpoints offer it.
+	pub ietf: bool,
+	/// The sender's implementation, as space-separated `name/version` product tokens
+	/// (`moq-net-rs/0.3.10`). Opaque; `None` omits the parameter.
+	pub implementation: Option<String>,
 }
 
 impl std::fmt::Debug for Setup {
@@ -196,50 +227,23 @@ impl std::fmt::Debug for Setup {
 			.field("role", &self.role)
 			.field("cost", &self.cost)
 			.field("hop", &self.hop)
+			.field("node", &self.node)
+			.field("token", &self.token)
+			.field("ietf", &self.ietf)
+			.field("implementation", &self.implementation)
 			.finish()
 	}
 }
 
-impl Message for Setup {
-	const CONTROL: Option<crate::stats::Control> = Some(crate::stats::Control::Session);
+impl<'a> Message<'a> for Setup {
+	const CONTROL: Option<crate::stats::Message> = Some(crate::stats::Message::Session);
 	const MAX_SIZE: usize = crate::setup::MAX_SETUP_SIZE;
 
-	fn decode_msg<R: bytes::Buf>(r: &mut R, version: Version) -> Result<Self, DecodeError> {
-		if !version.has_setup_stream() {
-			return Err(DecodeError::Version);
-		}
-
-		let params = Parameters::decode(r, version)?;
-		let probe = params
-			.get_varint(PARAM_PROBE, version)?
-			.map(ProbeLevel::from_code)
-			.unwrap_or_default();
-		let path = match params.get_bytes(PARAM_PATH) {
-			Some(bytes) => Some(
-				std::str::from_utf8(bytes)
-					.map_err(|_| DecodeError::InvalidValue)?
-					.to_string(),
-			),
-			None => None,
-		};
-		let role = params.get_varint(PARAM_ROLE, version)?.and_then(Role::from_code);
-		let cost = params.get_varint(PARAM_COST, version)?;
-		// 0 is legal on the wire but carries no identity (it can't be excluded),
-		// so it decodes as "not declared" rather than an error.
-		let hop = params
-			.get_varint(PARAM_HOP, version)?
-			.and_then(|id| crate::Hop::new(id).ok());
-
-		Ok(Self {
-			probe,
-			path,
-			role,
-			cost,
-			hop,
-		})
+	fn decode_msg(r: &mut Decoder<'a>, version: Version) -> Result<Self, DecodeError> {
+		ReceivedSetup::decode_msg(r, version).map(|received| received.setup)
 	}
 
-	fn encode_msg<W: bytes::BufMut>(&self, w: &mut W, version: Version) -> Result<(), EncodeError> {
+	fn encode_msg(&self, w: &mut Encoder<'_>, version: Version) -> Result<(), EncodeError> {
 		if !version.has_setup_stream() {
 			return Err(EncodeError::Version);
 		}
@@ -258,13 +262,149 @@ impl Message for Setup {
 			params.set_varint(PARAM_ROLE, role.to_code(), version)?;
 		}
 		if let Some(cost) = self.cost {
+			if cost == 0 && version.has_routes() {
+				return Err(EncodeError::InvalidState);
+			}
 			params.set_varint(PARAM_COST, cost, version)?;
 		}
-		if let Some(hop) = self.hop {
-			params.set_varint(PARAM_HOP, hop.id(), version)?;
+		if let Some(hop) = self.hop.filter(|_| !version.has_routes()) {
+			params.set_varint(PARAM_HOP, hop.wire_id(version.into()), version)?;
+		}
+		if let Some(node) = self.node {
+			if !version.has_routes() {
+				return Err(EncodeError::Version);
+			}
+			if node.relay == 0 || node.marked {
+				return Err(EncodeError::InvalidState);
+			}
+			let mut value = Vec::new();
+			let mut body = Encoder::new(&mut value, version.into());
+			body.varint(node.relay)?;
+			body.bool(false);
+			params.set_bytes(PARAM_HOP, value);
+		}
+		if let Some(implementation) = &self.implementation {
+			params.set_bytes(PARAM_IMPLEMENTATION, implementation.as_bytes().to_vec());
+		}
+		if let Some(token) = &self.token {
+			if !version.has_auth() {
+				return Err(EncodeError::Version);
+			}
+			// An empty value is no credential, and the untyped parameter cannot carry another type.
+			if token.kind != crate::setup::Token::OUT_OF_BAND || token.value.is_empty() {
+				return Err(EncodeError::Unsupported);
+			}
+			params.set_bytes(PARAM_TOKEN, token.value.clone());
+		}
+		if self.ietf {
+			// The framing it changes is unpublished, so a published version cannot offer it.
+			if !version.has_ietf() {
+				return Err(EncodeError::Version);
+			}
+			params.set_bytes(PARAM_IETF, Vec::new());
 		}
 
 		params.encode(w, version)
+	}
+}
+
+/// Raw presence is needed even when an unknown Role decodes as bidirectional.
+#[derive(Debug)]
+pub(super) struct ReceivedSetup {
+	pub setup: Setup,
+	role_present: bool,
+}
+
+impl<'a> Message<'a> for ReceivedSetup {
+	const CONTROL: Option<crate::stats::Message> = Some(crate::stats::Message::Session);
+	const MAX_SIZE: usize = Setup::MAX_SIZE;
+
+	fn decode_msg(r: &mut Decoder<'a>, version: Version) -> Result<Self, DecodeError> {
+		if !version.has_setup_stream() {
+			return Err(DecodeError::Version);
+		}
+
+		let params = Parameters::decode(r, version)?;
+		let probe = params
+			.get_varint(PARAM_PROBE, version)?
+			.map(ProbeLevel::from_code)
+			.unwrap_or_default();
+		let path = match params.get_bytes(PARAM_PATH) {
+			Some(bytes) => Some(
+				std::str::from_utf8(bytes)
+					.map_err(|_| DecodeError::InvalidValue)?
+					.to_string(),
+			),
+			None => None,
+		};
+		let role_code = params.get_varint(PARAM_ROLE, version)?;
+		let role = role_code.and_then(Role::from_code);
+		let cost = params.get_varint(PARAM_COST, version)?;
+		if cost == Some(0) && version.has_routes() {
+			return Err(DecodeError::InvalidValue);
+		}
+		// Before lite-07, 0 is legal on the wire but carries no identity (it can't be
+		// excluded), so it decodes as "not declared" rather than an error. A lite-07
+		// Node ID is never 0.
+		let (hop, node) = match version.has_routes() {
+			true => match params.get_bytes(PARAM_HOP) {
+				None => (None, None),
+				Some(value) => {
+					let mut body = Decoder::new(value, version.into());
+					let relay = body.varint()?;
+					// A session's node is never a marked identity, which holds none.
+					let marked = body.bool()?;
+					if relay == 0 || marked || !body.is_empty() {
+						return Err(DecodeError::InvalidValue);
+					}
+					(None, Some(crate::route::NodeName::new(relay)))
+				}
+			},
+			false => {
+				let declared = params.get_varint(PARAM_HOP, version)?;
+				(declared.and_then(std::num::NonZeroU64::new).map(crate::Hop::from), None)
+			}
+		};
+		let implementation = if version.has_implementation() {
+			crate::setup::decode_implementation(params.get_bytes(PARAM_IMPLEMENTATION))?
+		} else {
+			None
+		};
+		// An older version does not know these parameters, so it ignores them like any other.
+		let token = match params.get_bytes(PARAM_TOKEN) {
+			Some([]) if version.has_auth() => return Err(DecodeError::InvalidValue),
+			Some(value) if version.has_auth() => Some(crate::setup::Token {
+				kind: crate::setup::Token::OUT_OF_BAND,
+				value: value.to_vec(),
+			}),
+			_ => None,
+		};
+		let ietf = match params.get_bytes(PARAM_IETF) {
+			Some(value) if version.has_ietf() => match value.is_empty() {
+				true => true,
+				false => return Err(DecodeError::InvalidValue),
+			},
+			_ => false,
+		};
+
+		Ok(Self {
+			role_present: role_code.is_some(),
+			setup: Setup {
+				probe,
+				path,
+				role,
+				cost,
+				hop,
+				node,
+				token,
+				ietf,
+				implementation,
+			},
+		})
+	}
+
+	fn encode_msg(&self, w: &mut Encoder<'_>, version: Version) -> Result<(), EncodeError> {
+		self.setup.encode_msg(w, version)
 	}
 }
 
@@ -273,31 +413,150 @@ impl Message for Setup {
 /// Streams whose encoding depends on a negotiated capability (e.g. the PROBE
 /// stream) wait on this before deciding what to do. Cheap to clone: every handle
 /// shares the same slot.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct PeerSetup(kio::Shared<PeerSetupState>);
 
-#[derive(Default)]
 struct PeerSetupState {
-	seen: bool,
-	setup: Option<Setup>,
+	client: bool,
+	address: crate::transport::Address,
+	/// Whether our own SETUP offers the `ietf` extension.
+	ietf: bool,
+	peer: Peer,
+	/// Where the peer's advertised implementation is published for the session handle.
+	implementation: crate::setup::PeerImplementation,
+	/// The session's auth link to tell once the peer's SETUP accepts the connection.
+	accept: Option<crate::auth::Link>,
+	/// Unique to the session, so the route layer tells its streams' sessions apart.
+	tag: u64,
+}
+
+/// Where the peer's SETUP stands.
+enum Peer {
+	/// No Setup Stream yet.
+	Waiting,
+	/// The Setup Stream is claimed and its body still decoding, so no other may arrive.
+	Claimed,
+	Received(Box<Setup>),
+}
+
+impl PeerSetupState {
+	/// Record the peer's SETUP, refusing a second one.
+	fn set(&mut self, setup: Setup) -> Result<(), crate::Error> {
+		if let Peer::Received(_) = self.peer {
+			return Err(crate::Error::ProtocolViolation);
+		}
+		self.implementation.set(setup.implementation.clone());
+		self.peer = Peer::Received(Box::new(setup));
+		Ok(())
+	}
+
+	/// The peer's SETUP, once it arrived.
+	fn setup(&self) -> Option<&Setup> {
+		match &self.peer {
+			Peer::Received(setup) => Some(setup),
+			Peer::Waiting | Peer::Claimed => None,
+		}
+	}
+}
+
+/// A tag no other session holds: every route stream of one session shares it.
+pub(crate) fn session_tag() -> u64 {
+	static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+	NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl PeerSetup {
-	/// Record the peer's SETUP.
-	pub fn set(&self, setup: Setup) {
+	pub fn new(client: bool, address: crate::transport::Address) -> Self {
+		Self(kio::Shared::new(PeerSetupState {
+			client,
+			address,
+			ietf: false,
+			peer: Peer::Waiting,
+			implementation: Default::default(),
+			accept: None,
+			tag: session_tag(),
+		}))
+	}
+
+	/// Unique to this session: every route stream of the session shares it.
+	pub fn tag(&self) -> u64 {
+		self.0.read().tag
+	}
+
+	/// Poll for the Node ID the peer's SETUP declared (lite-07), waiting until it arrives.
+	pub fn poll_node(&self, waiter: &kio::Waiter) -> std::task::Poll<Option<crate::route::NodeName>> {
+		self.poll_get(waiter, |setup| setup.node)
+	}
+
+	/// Tell `link` once the peer's SETUP arrives that it accepted the connection credential.
+	pub fn accepting(self, link: crate::auth::Link) -> Self {
+		link.await_acceptance();
+		self.0.lock().accept = Some(link);
+		self
+	}
+
+	/// Publish the peer's advertised implementation to `slot` once its SETUP arrives.
+	pub fn with_implementation(self, slot: crate::setup::PeerImplementation) -> Self {
+		self.0.lock().implementation = slot;
+		self
+	}
+
+	pub(super) fn receive(&self, received: ReceivedSetup) -> Result<(), crate::Error> {
 		let mut state = self.0.lock();
-		state.seen = true;
-		state.setup = Some(setup);
+		if ((state.client || state.address == crate::transport::Address::Uri) && received.setup.path.is_some())
+			|| (state.client && (received.role_present || received.setup.token.is_some()))
+		{
+			return Err(crate::Error::ProtocolViolation);
+		}
+		state.set(received.setup)?;
+		let accept = state.accept.take();
+		drop(state);
+		if let Some(link) = accept {
+			link.accepted();
+		}
+		Ok(())
+	}
+
+	/// Note whether our own SETUP offers the `ietf` extension, before any stream depends on it.
+	pub fn offer_ietf(self, ietf: bool) -> Self {
+		self.0.lock().ietf = ietf;
+		self
+	}
+
+	/// Poll whether the `ietf` extension is negotiated: both SETUPs offer it.
+	///
+	/// Resolves at once when we did not offer it, and otherwise once the peer's SETUP arrives.
+	pub fn poll_ietf(&self, waiter: &kio::Waiter) -> std::task::Poll<bool> {
+		if !self.0.lock().ietf {
+			return std::task::Poll::Ready(false);
+		}
+		self.poll_get(waiter, |setup| setup.ietf)
+	}
+
+	/// Whether the `ietf` extension is negotiated, or `None` before the peer's SETUP arrives.
+	pub fn ietf(&self) -> Option<bool> {
+		let state = self.0.lock();
+		match state.ietf {
+			false => Some(false),
+			true => state.setup().map(|setup| setup.ietf),
+		}
+	}
+
+	/// Record the peer's SETUP.
+	pub fn set(&self, setup: Setup) -> Result<(), crate::Error> {
+		self.0.lock().set(setup)
 	}
 
 	/// Claim the Setup Stream before decoding its body, refusing any second stream.
 	pub fn claim(&self) -> Result<(), crate::Error> {
 		let mut state = self.0.lock();
-		if state.seen {
-			return Err(crate::Error::ProtocolViolation);
+		match state.peer {
+			Peer::Waiting => {
+				state.peer = Peer::Claimed;
+				Ok(())
+			}
+			Peer::Claimed | Peer::Received { .. } => Err(crate::Error::ProtocolViolation),
 		}
-		state.seen = true;
-		Ok(())
 	}
 
 	/// Poll for the peer's advertised probe level, waiting until its SETUP arrives.
@@ -305,7 +564,7 @@ impl PeerSetup {
 		self.poll_get(waiter, |setup| setup.probe)
 	}
 
-	/// Poll for the link cost the peer (the dialing side) declared in its SETUP.
+	/// Poll for the link cost the peer declared in its SETUP.
 	/// `None` when it declared none, meaning the default cost of 1.
 	pub fn poll_cost(&self, waiter: &kio::Waiter) -> std::task::Poll<Option<u64>> {
 		self.poll_get(waiter, |setup| setup.cost)
@@ -323,14 +582,11 @@ impl PeerSetup {
 	/// Pends forever if it never does; the caller is session state, dropped with the
 	/// driver.
 	fn poll_get<T>(&self, waiter: &kio::Waiter, f: impl FnOnce(&Setup) -> T) -> std::task::Poll<T> {
-		let slot = std::task::ready!(self.0.poll(waiter, |setup| {
-			if setup.setup.is_some() {
-				std::task::Poll::Ready(())
-			} else {
-				std::task::Poll::Pending
-			}
+		let state = std::task::ready!(self.0.poll(waiter, |state| match state.setup() {
+			Some(_) => std::task::Poll::Ready(()),
+			None => std::task::Poll::Pending,
 		}));
-		std::task::Poll::Ready(f(slot.setup.as_ref().expect("waited for Some")))
+		std::task::Poll::Ready(f(state.setup().expect("judged under this lock")))
 	}
 }
 
@@ -339,67 +595,145 @@ mod tests {
 	use super::*;
 
 	fn round_trip(msg: &Setup) -> Setup {
-		let mut buf = bytes::BytesMut::new();
-		msg.encode(&mut buf, Version::Lite05).unwrap();
+		let mut buf = Vec::new();
+		msg.encode(&mut Encoder::new(&mut buf, Version::Lite05.into()), Version::Lite05)
+			.unwrap();
 		let mut slice = &buf[..];
-		let got = Setup::decode(&mut slice, Version::Lite05).unwrap();
+		let got = crate::coding::decode_buf(&mut slice, Version::Lite05, |r, v| Setup::decode(r, v)).unwrap();
 		assert!(bytes::Buf::remaining(&slice) == 0, "trailing bytes after decode");
 		got
 	}
 
+	/// Each field survives a round trip. A zero cost is a meaningful price before lite-07 (a
+	/// free same-datacenter link), so it must survive as `Some(0)` rather than collapse into
+	/// "unpriced"; an empty path is distinct from absent only on the wire, both meaning the root.
 	#[test]
-	fn empty_round_trip() {
-		let msg = Setup::default();
-		assert_eq!(round_trip(&msg), msg);
+	fn fields_round_trip() {
+		let path = || Some("/room/123".to_string());
+		let mut cases = vec![
+			Setup::default(),
+			Setup {
+				probe: ProbeLevel::Report,
+				path: path(),
+				..Default::default()
+			},
+			Setup {
+				path: Some(String::new()),
+				..Default::default()
+			},
+			Setup {
+				hop: Some(crate::Hop::new(42).unwrap()),
+				..Default::default()
+			},
+		];
+		cases.extend(
+			[ProbeLevel::None, ProbeLevel::Report, ProbeLevel::Increase].map(|probe| Setup {
+				probe,
+				..Default::default()
+			}),
+		);
+		cases.extend([Some(0), Some(1), Some(7)].map(|cost| Setup {
+			cost,
+			..Default::default()
+		}));
+		cases.extend([Some(Role::Publisher), Some(Role::Subscriber)].map(|role| Setup {
+			path: path(),
+			role,
+			..Default::default()
+		}));
+		for msg in &cases {
+			assert_eq!(&round_trip(msg), msg);
+		}
+
+		// Lite-07 also carries the implementation, but refuses a zero cost.
+		let implementation = Some("moq-ffi/0.4.12 moq-net-rs/0.3.10".to_string());
+		let cases = [
+			Setup::default(),
+			Setup {
+				cost: Some(7),
+				..Default::default()
+			},
+			Setup {
+				implementation,
+				..Default::default()
+			},
+		];
+		for msg in cases {
+			let buf = msg.encode_bytes(Version::Lite07).unwrap();
+			assert_eq!(Setup::decode_slice(&buf, Version::Lite07).unwrap().0, msg);
+		}
 	}
 
 	/// A transport exposing neither metric can't honour a `Report` claim, and the
 	/// draft makes such a publisher reset any Probe Stream a subscriber opens. It
 	/// must advertise `None` so the subscriber never opens one.
 	#[test]
+	#[cfg(feature = "async")]
 	fn detect_reports_nothing_without_stats() {
 		use crate::lite::test_transport::{SinkSession, SinkStats};
 		let session = SinkSession::new(Default::default()).with_stats(SinkStats::default());
-		assert_eq!(ProbeLevel::detect(&session), ProbeLevel::None);
+		assert_eq!(
+			ProbeLevel::detect(&crate::driver::Transport::new(session.clone())),
+			ProbeLevel::None
+		);
 	}
 
 	/// Either metric alone is enough to report, since the two PROBE fields are
 	/// independent on the wire.
 	#[test]
+	#[cfg(feature = "async")]
 	fn detect_reports_with_either_metric() {
 		use crate::lite::test_transport::{SinkSession, SinkStats};
 
 		let rtt_only = SinkStats::default().with_rtt(std::time::Duration::from_millis(40));
 		let session = SinkSession::new(Default::default()).with_stats(rtt_only);
-		assert_eq!(ProbeLevel::detect(&session), ProbeLevel::Report);
+		assert_eq!(
+			ProbeLevel::detect(&crate::driver::Transport::new(session.clone())),
+			ProbeLevel::Report
+		);
 
 		let rate_only = SinkStats::default().with_send_rate(1_000_000);
 		let session = SinkSession::new(Default::default()).with_stats(rate_only);
-		assert_eq!(ProbeLevel::detect(&session), ProbeLevel::Report);
+		assert_eq!(
+			ProbeLevel::detect(&crate::driver::Transport::new(session.clone())),
+			ProbeLevel::Report
+		);
 	}
 
+	/// A sender probes to the peer's target as well as its own, so it promises the peer
+	/// `Increase`. Without one, `detect_reports_with_either_metric` stays at `Report`.
 	#[test]
-	fn probe_levels_round_trip() {
-		for probe in [ProbeLevel::None, ProbeLevel::Report, ProbeLevel::Increase] {
-			let msg = Setup {
-				probe,
-				..Default::default()
-			};
-			assert_eq!(round_trip(&msg), msg);
-		}
+	#[cfg(feature = "async")]
+	fn a_sender_advertises_increase() {
+		use crate::lite::test_transport::{SinkSession, SinkStats};
+
+		let stats = SinkStats::default().with_send_rate(1_000_000);
+		let session = SinkSession::new(Default::default()).with_stats(stats).with_probe();
+		assert_eq!(
+			ProbeLevel::detect(&crate::driver::Transport::new(session.clone())),
+			ProbeLevel::Increase
+		);
 	}
 
+	/// Lite-07 refuses a free link both ways: selection converges only because every
+	/// link adds at least 1.
 	#[test]
-	fn cost_round_trip() {
-		// Zero is a meaningful price (a free same-datacenter link), so it must survive
-		// the round trip as `Some(0)` rather than collapsing into "unpriced".
-		for cost in [None, Some(0), Some(1), Some(7)] {
-			let msg = Setup {
-				cost,
-				..Default::default()
-			};
-			assert_eq!(round_trip(&msg), msg);
-		}
+	fn lite07_refuses_a_zero_cost() {
+		let msg = Setup {
+			cost: Some(0),
+			..Default::default()
+		};
+		assert!(matches!(
+			msg.encode_bytes(Version::Lite07),
+			Err(EncodeError::InvalidState)
+		));
+		// Length, one parameter, Cost, a one-byte value of 0.
+		let wire = [0x04, 0x01, 0x04, 0x01, 0x00];
+		assert!(matches!(
+			Setup::decode_slice(&wire, Version::Lite07),
+			Err(DecodeError::InvalidValue)
+		));
+		assert_eq!(Setup::decode_slice(&wire, Version::Lite06).unwrap().0, msg);
 	}
 
 	/// Parameter values follow the session's varint codec, not a fixed one: a value that
@@ -414,11 +748,107 @@ mod tests {
 			(Version::Lite06, &[0x05, 0x01, 0x04, 0x02, 0x40, 0x64][..]),
 			(Version::Lite07, &[0x04, 0x01, 0x04, 0x01, 0x64][..]),
 		] {
-			let mut buf = Vec::new();
-			msg.encode(&mut buf, version).unwrap();
+			let buf = msg.encode_bytes(version).unwrap();
 			assert_eq!(buf, wire, "{version}");
-			assert_eq!(Setup::decode(&mut &buf[..], version).unwrap(), msg, "{version}");
+			assert_eq!(
+				Setup::decode_slice(&buf, version).unwrap(),
+				(msg.clone(), buf.len()),
+				"{version}"
+			);
 		}
+	}
+
+	/// The `ietf` offer is an empty parameter that only a version with the extension sends,
+	/// and an older one ignores like any unknown parameter.
+	#[test]
+	fn ietf_offer_is_lite07_only() {
+		let msg = Setup {
+			ietf: true,
+			..Default::default()
+		};
+		let buf = msg.encode_bytes(Version::Lite07).unwrap();
+		assert_eq!(Setup::decode_slice(&buf, Version::Lite07).unwrap().0, msg);
+		assert!(msg.encode_bytes(Version::Lite06).is_err());
+
+		// Length, one parameter, its 8-byte QUIC varint ID, and an empty value.
+		let older = [0x0a, 0x01, 0xc0, 0, 0, 0, 0x49, 0x45, 0x54, 0x46, 0x00];
+		assert_eq!(
+			Setup::decode_slice(&older, Version::Lite06).unwrap().0,
+			Setup::default()
+		);
+
+		// A value it does not define is refused.
+		let mut valued = buf.to_vec();
+		assert_eq!(valued.pop(), Some(0), "the offer ends in its empty value");
+		valued.extend([1, 7]);
+		valued[0] += 1;
+		assert!(Setup::decode_slice(&valued, Version::Lite07).is_err());
+	}
+
+	/// The connection credential rides lite-07+, which an older version ignores like any
+	/// unknown parameter, and only an untyped, non-empty token can be sent.
+	#[test]
+	fn token_is_lite07_only() {
+		let token = crate::setup::Token {
+			kind: crate::setup::Token::OUT_OF_BAND,
+			value: b"jwt".to_vec(),
+		};
+		let msg = Setup {
+			token: Some(token.clone()),
+			..Default::default()
+		};
+		let buf = msg.encode_bytes(Version::Lite07).unwrap();
+		// Length, one parameter, its id, then the token's length and bytes.
+		assert_eq!(&buf[..], [0x06, 0x01, 0x07, 0x03, b'j', b'w', b't']);
+		assert_eq!(Setup::decode_slice(&buf, Version::Lite07).unwrap().0, msg);
+		assert!(matches!(msg.encode_bytes(Version::Lite06), Err(EncodeError::Version)));
+		assert_eq!(Setup::decode_slice(&buf, Version::Lite06).unwrap().0, Setup::default());
+
+		for unsendable in [
+			crate::setup::Token {
+				// Any registered type but out-of-band, which moq-lite cannot carry.
+				kind: 0x1,
+				..token.clone()
+			},
+			crate::setup::Token {
+				value: Vec::new(),
+				..token
+			},
+		] {
+			let msg = Setup {
+				token: Some(unsendable),
+				..Default::default()
+			};
+			assert!(matches!(
+				msg.encode_bytes(Version::Lite07),
+				Err(EncodeError::Unsupported)
+			));
+		}
+
+		// An empty value carries no credential, so it is refused rather than read as none.
+		assert!(Setup::decode_slice(&[0x03, 0x01, 0x07, 0x00], Version::Lite07).is_err());
+	}
+
+	/// Only the client presents a connection credential.
+	#[test]
+	fn a_server_token_is_a_protocol_violation() {
+		let setup = Setup {
+			token: Some(crate::setup::Token {
+				kind: crate::setup::Token::OUT_OF_BAND,
+				value: b"jwt".to_vec(),
+			}),
+			..Default::default()
+		};
+		let buf = setup.encode_bytes(Version::Lite07).unwrap();
+		let received = |buf: &[u8]| ReceivedSetup::decode_slice(buf, Version::Lite07).unwrap().0;
+
+		let client = PeerSetup::new(true, crate::transport::Address::Setup);
+		assert!(matches!(
+			client.receive(received(&buf)),
+			Err(crate::Error::ProtocolViolation)
+		));
+		let server = PeerSetup::new(false, crate::transport::Address::Setup);
+		server.receive(received(&buf)).unwrap();
 	}
 
 	/// Never emit a SETUP our own receiver would refuse.
@@ -436,31 +866,88 @@ mod tests {
 			path: Some("a".repeat(at_limit + 1)),
 			..Default::default()
 		};
-		let mut buf = bytes::BytesMut::new();
+		let mut buf = Vec::new();
 		assert!(matches!(
-			msg.encode(&mut buf, Version::Lite05),
+			msg.encode(&mut Encoder::new(&mut buf, Version::Lite05.into()), Version::Lite05),
 			Err(EncodeError::TooLarge)
 		));
 		assert!(buf.is_empty());
 	}
 
+	/// The value is UTF-8, so bytes that are not refuse the whole SETUP.
 	#[test]
-	fn path_round_trip() {
+	fn implementation_must_be_utf8() {
 		let msg = Setup {
-			probe: ProbeLevel::Report,
-			path: Some("/room/123".to_string()),
+			implementation: Some("ab".to_string()),
 			..Default::default()
 		};
-		assert_eq!(round_trip(&msg), msg);
+		let mut buf = msg.encode_bytes(Version::Lite07).unwrap().to_vec();
+		let last = buf.len() - 1;
+		buf[last] = 0xff;
+		assert!(matches!(
+			Setup::decode_slice(&buf, Version::Lite07),
+			Err(DecodeError::InvalidValue)
+		));
 	}
 
 	#[test]
-	fn hop_round_trip() {
+	fn older_versions_ignore_implementation_before_parsing_it() {
+		for version in [Version::Lite05, Version::Lite06] {
+			for value in [b"x/1".as_slice(), &[0xff]] {
+				let mut params = Parameters::default();
+				params.set_bytes(PARAM_IMPLEMENTATION, value.to_vec());
+				let mut data = Vec::new();
+				let mut writer = Encoder::new(&mut data, version.into());
+				let prefix = writer.prefix_varint();
+				params.encode(&mut writer, version).unwrap();
+				writer.fill(prefix).unwrap();
+				assert!(Setup::decode_slice(&data, version).unwrap().0.implementation.is_none());
+			}
+		}
+	}
+
+	// A hop past 2^62 - 1 travels as 0 on a QUIC-varint version, which reads as undeclared.
+	#[test]
+	fn wide_hop_reads_as_undeclared_on_lite06() {
 		let msg = Setup {
-			hop: Some(crate::Hop::new(42).unwrap()),
+			hop: Some(crate::Hop::new(u64::MAX).unwrap()),
 			..Default::default()
 		};
-		assert_eq!(round_trip(&msg), msg);
+		let buf = msg.encode_bytes(Version::Lite06).unwrap();
+		assert_eq!(Setup::decode_slice(&buf, Version::Lite06).unwrap().0.hop, None);
+	}
+
+	/// Lite-07 carries the endpoint's Node ID in the parameter that names its Hop ID before.
+	#[test]
+	fn lite07_declares_the_node_instead_of_the_hop() {
+		let version = Version::Lite07;
+		let msg = Setup {
+			hop: Some(crate::Hop::new(42).unwrap()),
+			node: Some(crate::route::NodeName::new(7)),
+			..Default::default()
+		};
+		let got = Setup::decode_slice(&msg.encode_bytes(version).unwrap(), version)
+			.unwrap()
+			.0;
+		assert_eq!(got.hop, None);
+		assert_eq!(got.node, msg.node);
+		assert!(
+			msg.encode_bytes(Version::Lite06).is_err(),
+			"only lite-07 carries a Node ID"
+		);
+
+		// A Node ID of 0 names nobody, Marked must follow it, a session's node is never
+		// marked, and nothing may follow that.
+		for value in [&[0, 0][..], &[7], &[7, 1], &[7, 2], &[7, 0, 1]] {
+			let mut params = Parameters::default();
+			params.set_bytes(super::PARAM_HOP, value.to_vec());
+			let mut data = Vec::new();
+			let mut writer = Encoder::new(&mut data, version.into());
+			let prefix = writer.prefix_varint();
+			params.encode(&mut writer, version).unwrap();
+			writer.fill(prefix).unwrap();
+			assert!(Setup::decode_slice(&data, version).is_err(), "Node ID {value:?}");
+		}
 	}
 
 	// A declared id of 0 carries no identity (it cannot be excluded), so it
@@ -472,38 +959,19 @@ mod tests {
 		let version = Version::Lite05;
 		let mut params = Parameters::default();
 		params.set_varint(super::PARAM_HOP, 0, version).unwrap();
-		let mut body = bytes::BytesMut::new();
-		params.encode(&mut body, version).unwrap();
+		let mut body = Vec::new();
+		params
+			.encode(&mut Encoder::new(&mut body, version.into()), version)
+			.unwrap();
 		// Frame the body with the Message Length prefix `Setup::decode` expects.
-		let mut buf = bytes::BytesMut::new();
-		(body.len() as u64).encode(&mut buf, version).unwrap();
+		let mut buf = Vec::new();
+		Encoder::new(&mut buf, version.into())
+			.varint(body.len() as u64)
+			.unwrap();
 		buf.extend_from_slice(&body);
 		let mut slice = &buf[..];
-		let got = Setup::decode(&mut slice, version).unwrap();
+		let got = crate::coding::decode_buf(&mut slice, version, |r, v| Setup::decode(r, v)).unwrap();
 		assert_eq!(got.hop, None);
-	}
-
-	#[test]
-	fn empty_path_round_trips() {
-		// An empty path is valid and distinct from absent only on the wire; both mean
-		// the root, so a client doesn't have to special-case it.
-		let msg = Setup {
-			path: Some(String::new()),
-			..Default::default()
-		};
-		assert_eq!(round_trip(&msg), msg);
-	}
-
-	#[test]
-	fn roles_round_trip() {
-		for role in [Some(Role::Publisher), Some(Role::Subscriber), None] {
-			let msg = Setup {
-				path: Some("/room/123".to_string()),
-				role,
-				..Default::default()
-			};
-			assert_eq!(round_trip(&msg), msg);
-		}
 	}
 
 	#[test]
@@ -513,24 +981,28 @@ mod tests {
 		let mut params = Parameters::default();
 		params.set_varint(PARAM_PROBE, 99, Version::Lite05).unwrap();
 		let mut body = Vec::new();
-		params.encode(&mut body, Version::Lite05).unwrap();
+		params
+			.encode(&mut Encoder::new(&mut body, Version::Lite05.into()), Version::Lite05)
+			.unwrap();
 
-		let mut buf = bytes::BytesMut::new();
-		body.len().encode(&mut buf, Version::Lite05).unwrap();
+		let mut buf = Vec::new();
+		Encoder::new(&mut buf, Version::Lite05.into())
+			.varint(body.len() as u64)
+			.unwrap();
 		buf.extend_from_slice(&body);
 
 		let mut slice = &buf[..];
-		let got = Setup::decode(&mut slice, Version::Lite05).unwrap();
+		let got = crate::coding::decode_buf(&mut slice, Version::Lite05, |r, v| Setup::decode(r, v)).unwrap();
 		assert_eq!(got.probe, ProbeLevel::Increase);
 	}
 
+	/// Roles, pinned to the draft. A swap still round trips against our own decoder but
+	/// breaks every other implementation.
 	#[test]
-	fn role_wire_codes() {
-		// The draft pins Publisher=1 / Subscriber=2. A swap here would still round-trip
-		// against our own decoder, but break every other implementation.
-		for (role, code) in [(Role::Publisher, 1u64), (Role::Subscriber, 2)] {
-			assert_eq!(role.to_code(), code);
-			assert_eq!(Role::from_code(code), Some(role));
+	fn role_code_points() {
+		for (role, spec) in [(Role::Publisher, 1u64), (Role::Subscriber, 2)] {
+			assert_eq!(role.to_code(), spec, "{role:?}");
+			assert_eq!(Role::from_code(spec), Some(role));
 		}
 	}
 
@@ -543,14 +1015,18 @@ mod tests {
 			let mut params = Parameters::default();
 			params.set_varint(PARAM_ROLE, code, Version::Lite05).unwrap();
 			let mut body = Vec::new();
-			params.encode(&mut body, Version::Lite05).unwrap();
+			params
+				.encode(&mut Encoder::new(&mut body, Version::Lite05.into()), Version::Lite05)
+				.unwrap();
 
-			let mut buf = bytes::BytesMut::new();
-			body.len().encode(&mut buf, Version::Lite05).unwrap();
+			let mut buf = Vec::new();
+			Encoder::new(&mut buf, Version::Lite05.into())
+				.varint(body.len() as u64)
+				.unwrap();
 			buf.extend_from_slice(&body);
 
 			let mut slice = &buf[..];
-			let got = Setup::decode(&mut slice, Version::Lite05).unwrap();
+			let got = crate::coding::decode_buf(&mut slice, Version::Lite05, |r, v| Setup::decode(r, v)).unwrap();
 			assert_eq!(got.role, None, "role code {code} should decode as bidirectional");
 		}
 	}
@@ -558,9 +1034,9 @@ mod tests {
 	#[test]
 	fn rejects_before_lite05() {
 		let msg = Setup::default();
-		let mut buf = bytes::BytesMut::new();
+		let mut buf = Vec::new();
 		assert!(matches!(
-			msg.encode(&mut buf, Version::Lite04),
+			msg.encode(&mut Encoder::new(&mut buf, Version::Lite04.into()), Version::Lite04),
 			Err(EncodeError::Version)
 		));
 	}
@@ -573,15 +1049,19 @@ mod tests {
 		params.set_bytes(0xbeef, b"whatever".to_vec());
 
 		let mut body = Vec::new();
-		params.encode(&mut body, Version::Lite05).unwrap();
+		params
+			.encode(&mut Encoder::new(&mut body, Version::Lite05.into()), Version::Lite05)
+			.unwrap();
 
 		// Wrap with the message size prefix the Message impl expects.
-		let mut buf = bytes::BytesMut::new();
-		body.len().encode(&mut buf, Version::Lite05).unwrap();
+		let mut buf = Vec::new();
+		Encoder::new(&mut buf, Version::Lite05.into())
+			.varint(body.len() as u64)
+			.unwrap();
 		buf.extend_from_slice(&body);
 
 		let mut slice = &buf[..];
-		let got = Setup::decode(&mut slice, Version::Lite05).unwrap();
+		let got = crate::coding::decode_buf(&mut slice, Version::Lite05, |r, v| Setup::decode(r, v)).unwrap();
 		assert_eq!(got.path.as_deref(), Some("/foo"));
 	}
 }

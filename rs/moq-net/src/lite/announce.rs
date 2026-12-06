@@ -1,23 +1,45 @@
-use bytes::{Buf, BufMut};
 use num_enum::{IntoPrimitive, TryFromPrimitive};
 
-use crate::{Hop, Hops, Path, coding::*, origin::Cost};
+use crate::{
+	Hop, Hops, Identity, Path,
+	coding::*,
+	origin::Cost,
+	route::{
+		self,
+		node::{Attr, Claim},
+		relay::{Hop as RouteHop, NodeName, Offer},
+	},
+};
 
-use super::{Message, Version, message::decode_size};
+use super::{
+	Message, Version,
+	message::{MAX_MESSAGE_SIZE, decode_size},
+};
 
 // lite-06 announce message types: an outer discriminator carried before the length
 // prefix, so each announcement is an independently-typed, length-delimited message
 // (mirroring SUBSCRIBE_START/END/DROP on the subscribe stream).
 const ANNOUNCE_START: u64 = 0;
 const ANNOUNCE_END: u64 = 1;
-const ANNOUNCE_RESTART: u64 = 2;
+const ANNOUNCE_UPDATE: u64 = 2;
+// lite-07: one claims message per change on a routing neighbour's stream is closed by a floor.
+const ANNOUNCE_FLOOR: u64 = 3;
+const SYNCED: u64 = 4;
+// lite-07: an edit of the prefixes the sender wants, and the marker answering one.
+const ANNOUNCE_REQUEST: u64 = 5;
+const ANNOUNCE_OK: u64 = 6;
+// lite-07: the routes between forwarding nodes.
+const ROUTE: u64 = 7;
+const ROUTE_END: u64 = 8;
+const DEAD: u64 = 9;
+const DRAIN: u64 = 10;
 
-/// Whether the negotiated version carries restart (REANNOUNCE) semantics. On lite-05 a restart
-/// travels as a duplicate ANNOUNCE (a second `active` for an already-announced path); on lite-06+
-/// it is the explicit `restart` status referencing an announce id. Older versions never defined
-/// this, so we neither send nor interpret it there; their peers keep the hop chain from the
-/// original announce.
-pub fn restart_supported(version: Version) -> bool {
+/// Whether the negotiated version can update a live advertisement's metadata. On lite-05 an
+/// update travels as a duplicate ANNOUNCE (a second `active` for an already-announced path); on
+/// lite-06+ it is ANNOUNCE_UPDATE referencing an announce id. Older versions never defined this,
+/// so we neither send nor interpret it there; their peers keep the hop chain from the original
+/// announce.
+pub fn update_supported(version: Version) -> bool {
 	// Explicitly list older versions so future versions default to supported.
 	!matches!(
 		version,
@@ -25,41 +47,387 @@ pub fn restart_supported(version: Version) -> bool {
 	)
 }
 
-/// An announcement on the Announce Stream, advertising or retracting a broadcast.
+/// A message on the Announce Stream, advertising or retracting a broadcast.
 ///
-/// On lite-06+ these are independently-typed messages (`ANNOUNCE_START`,
-/// `ANNOUNCE_END`, `ANNOUNCE_RESTART`), each framed as `Type | Length | Body`
-/// like the subscribe stream's responses. Each `Active` (ANNOUNCE_START)
-/// implicitly assigns the next announce id (a per-stream ordinal starting at
-/// 0); `EndedId` (ANNOUNCE_END) and `Restart` (ANNOUNCE_RESTART) reference
-/// that id instead of repeating the path. Older versions send a single
+/// Lite-07 carries everything one side says about routing on its one unidirectional
+/// stream: the edits of the prefixes it wants (`Request`), and the markers (`Ok`,
+/// `Synced`), routes, and claims answering the prefixes its peer wants.
+///
+/// On lite-06+ these are independently-typed messages, each framed as
+/// `Type | Length | Body` like the subscribe stream's responses. Each ANNOUNCE_START
+/// implicitly assigns the next announce id (a per-stream ordinal starting at 0); the
+/// others reference that id instead of repeating the path. Older versions send a single
 /// `ANNOUNCE_BROADCAST` message that retracts by path (`Ended`).
 ///
-/// The path and hop chain are as they appear on the wire: on lite-07 they may name a
-/// base announcement, resolved against the stream's history by
-/// [`AnnounceDecoder`](super::AnnounceDecoder).
+/// The path is as it appears on the wire: on lite-07 it may name a base announcement,
+/// resolved against the stream's history by [`AnnounceDecoder`](super::AnnounceDecoder).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AnnounceBroadcast<'a> {
+pub enum AnnounceBroadcast {
 	/// ANNOUNCE_START (lite-06) / active (older): a broadcast is now available.
-	/// Carries the path suffix, the hop chain, and (lite-06+) the warm and cold
-	/// route costs, and assigns the next announce id.
-	Active {
-		suffix: PathRef<'a>,
-		hops: HopsRef,
-		cost: Cost,
-	},
+	/// Carries the path suffix, the hop chain, and (lite-06) the cost, and assigns the
+	/// next announce id.
+	Active { suffix: PathRef, hops: Hops, cost: Cost },
 	/// Pre-lite-06: a broadcast is no longer available, retracted by path.
-	Ended { suffix: Path<'a>, hops: Hops },
-	/// ANNOUNCE_END (lite-06+): a broadcast is no longer available, retracted by
+	Ended { suffix: Path, hops: Hops },
+	/// ANNOUNCE_END (lite-06): a broadcast is no longer available, retracted by
 	/// announce id. The id is retired; referencing it again is a protocol violation.
 	EndedId { id: u64 },
-	/// ANNOUNCE_RESTART (lite-06+): atomically replace the announcement with this id
-	/// (e.g. a new hop chain after a relay failover, or a route whose cost moved).
-	/// The id stays live.
-	Restart { id: u64, hops: HopsRef, cost: Cost },
-	/// An unknown lite-06+ announce type. The length-prefixed body was skipped so
-	/// the stream stays up; it does not assign an announce id.
+	/// ANNOUNCE_UPDATE (lite-06): atomically replace the hop chain and cost of the
+	/// announcement with this id. The id stays live.
+	Update { id: u64, hops: Hops, cost: Cost },
+	/// ANNOUNCE_START (lite-07): a claim of the broadcast at `suffix` serving
+	/// `identity`, which assigns it the next announce id.
+	Start {
+		suffix: PathRef,
+		identity: Identity,
+		claim: Claim,
+	},
+	/// ANNOUNCE_UPDATE (lite-07): the claim with this id now stands as `claim`.
+	Change { id: u64, claim: Claim },
+	/// ANNOUNCE_END (lite-07): the claim with this id is gone, and the id retired. Its
+	/// publisher withdrew it unless `lost`, when the sender only lost its way to it.
+	End { id: u64, lost: bool },
+	/// An unknown lite-06 announce type. The length-prefixed body was skipped so
+	/// the stream stays up; it does not assign an announce id. lite-07 refuses it instead.
 	Skipped,
+	/// SYNCED (lite-07+): the initial set of the prefix the receiver assigned this Prefix
+	/// ID has been delivered.
+	Synced { prefix: u64 },
+	/// ANNOUNCE_REQUEST (lite-07+): the sender edits the prefixes it wants claims for,
+	/// removing those with the Prefix IDs in `remove` and then adding each of `add`,
+	/// with whether it also wants hidden claims there, which assigns it the next Prefix
+	/// ID. With `more`, the edit continues in the next message, and takes effect whole
+	/// with its last (see [`request_parts`]).
+	Request {
+		more: bool,
+		remove: Vec<u64>,
+		add: Vec<(Path, bool)>,
+	},
+	/// ANNOUNCE_OK (lite-07+): the receiver's oldest unanswered edit takes effect here.
+	Ok,
+	/// ROUTE (lite-07+): the sender's route to the forwarding node its path begins
+	/// with, replacing the one it sent before, or else assigned the next Route ID.
+	Route { offer: Offer },
+	/// ROUTE_END (lite-07+): the sender let go of the route with this id, and of every
+	/// claim under it.
+	RouteEnd { id: u64 },
+	/// DEAD (lite-07+): the session `hop` names closed, at the node `far` at its other
+	/// end, which ends every route the sender offered through it.
+	Dead { hop: RouteHop, far: NodeName },
+	/// DRAIN (lite-07+): `node` sent GOAWAY, so every route through it ranks below every available one.
+	Drain { node: NodeName },
+	/// ANNOUNCE_FLOOR (lite-07+): closes the batch of claim messages since the last
+	/// one, which change the claims of the node the route with this id leads to, and
+	/// are complete as of that node's `revision`.
+	Floor { id: u64, revision: route::Rev },
+}
+
+/// Route flag: a marked link is on the path, so it is never sent over another.
+const MARKED: u8 = 0x1;
+/// Route and claim flag: a node on the way sent GOAWAY.
+const DRAINING: u8 = 0x2;
+/// Claim flag: no route reaches the claim from the node that told it.
+const UNAVAILABLE: u8 = 0x1;
+/// Claim flag: a marked link lies on the way to the claim, so it is never told over another.
+const CLAIM_MARKED: u8 = 0x4;
+
+/// Encode a Node ID: its relay and Marked. No node names itself 0.
+pub(super) fn encode_node(w: &mut Encoder<'_>, node: NodeName) -> Result<(), EncodeError> {
+	if node.relay == 0 {
+		return Err(EncodeError::InvalidState);
+	}
+	w.varint(node.relay)?;
+	w.bool(node.marked);
+	Ok(())
+}
+
+/// Decode a Node ID. A relay of 0, or a Marked other than 0 or 1, fails the stream.
+pub(super) fn decode_node(r: &mut Decoder<'_>) -> Result<NodeName, DecodeError> {
+	let relay = match r.varint()? {
+		0 => return Err(DecodeError::InvalidValue),
+		relay => relay,
+	};
+	let marked = r.bool()?;
+	Ok(NodeName { relay, marked })
+}
+
+/// Decode the Node ID of a node that holds sessions, which is never a marked one.
+fn decode_session_node(r: &mut Decoder<'_>) -> Result<NodeName, DecodeError> {
+	match decode_node(r)? {
+		node if node.marked => Err(DecodeError::InvalidValue),
+		node => Ok(node),
+	}
+}
+
+fn encode_hop(w: &mut Encoder<'_>, hop: RouteHop) -> Result<(), EncodeError> {
+	encode_node(w, hop.node)?;
+	w.varint(hop.session)
+}
+
+fn decode_hop(r: &mut Decoder<'_>) -> Result<RouteHop, DecodeError> {
+	Ok(RouteHop {
+		node: decode_node(r)?,
+		session: r.varint()?,
+	})
+}
+
+/// Encode a route: the path, then flags, priority, and cost. No node offers an empty
+/// path or one past the hop limit.
+fn encode_offer(w: &mut Encoder<'_>, offer: &Offer) -> Result<(), EncodeError> {
+	if offer.path.is_empty() || offer.path.len() > route::MAX_HOPS {
+		return Err(EncodeError::InvalidState);
+	}
+	w.varint(offer.path.len() as u64)?;
+	for hop in offer.path.iter() {
+		encode_hop(w, *hop)?;
+	}
+	let mut flags = 0;
+	if offer.marked {
+		flags |= MARKED;
+	}
+	if offer.draining {
+		flags |= DRAINING;
+	}
+	w.u8(flags);
+	w.u8(super::priority::to_wire(offer.priority));
+	w.varint(offer.cost)
+}
+
+/// Decode a route. A sender within the limit never sends an empty path, one past the
+/// hop limit, or a flag this version does not define, so each fails the stream.
+fn decode_offer(r: &mut Decoder<'_>) -> Result<Offer, DecodeError> {
+	let count = r.varint()?;
+	if count == 0 {
+		return Err(DecodeError::InvalidValue);
+	}
+	if count > route::MAX_HOPS as u64 {
+		return Err(DecodeError::TooMany);
+	}
+	let path = (0..count).map(|_| decode_hop(r)).collect::<Result<Vec<_>, _>>()?;
+	// Only the node a route leads to may be a marked identity.
+	if path.iter().skip(1).any(|hop| hop.node.marked) {
+		return Err(DecodeError::InvalidValue);
+	}
+	let flags = r.u8()?;
+	if flags & !(MARKED | DRAINING) != 0 {
+		return Err(DecodeError::InvalidValue);
+	}
+	let priority = super::priority::from_wire(r.u8()?);
+	let cost = r.varint()?;
+	Ok(Offer {
+		path: path.into(),
+		draining: flags & DRAINING != 0,
+		priority,
+		cost,
+		marked: flags & MARKED != 0,
+	})
+}
+
+/// Encode what a claim says after its epoch: cost, above, flags, priority, and chain.
+fn encode_claim(w: &mut Encoder<'_>, claim: &Claim) -> Result<(), EncodeError> {
+	if claim.chain.len() >= route::MAX_HOPS || claim.chain.contains(&0) {
+		return Err(EncodeError::InvalidState);
+	}
+	w.varint(claim.cost)?;
+	w.varint(claim.item.above)?;
+	let mut flags = 0;
+	if claim.unavailable {
+		flags |= UNAVAILABLE;
+	}
+	if claim.draining {
+		flags |= DRAINING;
+	}
+	if claim.marked {
+		flags |= CLAIM_MARKED;
+	}
+	w.u8(flags);
+	w.u8(super::priority::to_wire(claim.priority));
+	w.varint(claim.chain.len() as u64)?;
+	for relay in &claim.chain {
+		w.varint(*relay)?;
+	}
+	Ok(())
+}
+
+/// Decode a claim of `epoch`. A chain at the hop limit, or naming Node ID 0, and a
+/// flag this version does not define fail the stream: no sender builds one.
+fn decode_claim(r: &mut Decoder<'_>, epoch: u64) -> Result<Claim, DecodeError> {
+	// A cost saturates at the ceiling, so one above it reads as the ceiling and is never
+	// forwarded raw.
+	let cost = r.varint()?.min(route::MAX_COST);
+	let above = r.varint()?;
+	let flags = r.u8()?;
+	if flags & !(UNAVAILABLE | DRAINING | CLAIM_MARKED) != 0 {
+		return Err(DecodeError::InvalidValue);
+	}
+	let priority = super::priority::from_wire(r.u8()?);
+	let count = r.varint()?;
+	// A chain reaches the hop limit only with the Relay of a node that then does not take
+	// the claim, so none that long is sent.
+	if count >= route::MAX_HOPS as u64 {
+		return Err(DecodeError::TooMany);
+	}
+	let mut chain = Vec::with_capacity(count as usize);
+	for _ in 0..count {
+		match r.varint()? {
+			0 => return Err(DecodeError::InvalidValue),
+			relay => chain.push(relay),
+		}
+	}
+	Ok(Claim {
+		item: Attr { epoch, above },
+		cost,
+		priority,
+		draining: flags & DRAINING != 0,
+		unavailable: flags & UNAVAILABLE != 0,
+		chain,
+		marked: flags & CLAIM_MARKED != 0,
+	})
+}
+
+/// Encode an ANNOUNCE_REQUEST body: the Prefix IDs to remove, then the prefixes to add,
+/// each with its `Hidden`.
+fn encode_request(
+	w: &mut Encoder<'_>,
+	version: Version,
+	more: bool,
+	remove: &[u64],
+	add: &[(Path, bool)],
+) -> Result<(), EncodeError> {
+	w.bool(more);
+	w.varint(remove.len() as u64)?;
+	for id in remove {
+		w.varint(*id)?;
+	}
+	w.varint(add.len() as u64)?;
+	for (prefix, hidden) in add {
+		prefix.encode(w, version)?;
+		w.bool(*hidden);
+	}
+	Ok(())
+}
+
+/// The bytes `value` takes as a varint of `version`.
+fn varint_size(value: u64, version: Version) -> usize {
+	crate::coding::varint::size(value, version.into()).unwrap_or(usize::MAX)
+}
+
+/// The bytes one Add of `prefix` takes: its length, its bytes, and its flag.
+fn add_size(prefix: &Path, version: Version) -> usize {
+	let len = prefix.as_str().len();
+	varint_size(len as u64, version).saturating_add(len + 1)
+}
+
+/// The bytes an ANNOUNCE_REQUEST body takes with `removes` Prefix IDs totalling `ids`
+/// bytes and `adds` Adds totalling `added` bytes.
+fn request_size(removes: usize, ids: usize, adds: usize, added: usize, version: Version) -> usize {
+	(1 + varint_size(removes as u64, version) + varint_size(adds as u64, version))
+		.saturating_add(ids)
+		.saturating_add(added)
+}
+
+/// Whether the prefixes `set` fit the Adds of one ANNOUNCE_REQUEST, as a subscriber's
+/// whole set must.
+pub(crate) fn request_fits<'a>(set: impl Iterator<Item = &'a Path>, version: Version) -> bool {
+	let mut size = RequestSize::new(version);
+	set.for_each(|prefix| size.add(prefix));
+	size.fits()
+}
+
+/// The Adds of one ANNOUNCE_REQUEST, counted as they arrive, so checking that they still
+/// fit costs only the latest.
+#[derive(Debug)]
+pub(crate) struct RequestSize {
+	version: Version,
+	count: usize,
+	bytes: usize,
+}
+
+impl RequestSize {
+	/// No Adds yet, sized for `version`.
+	pub fn new(version: Version) -> Self {
+		Self {
+			version,
+			count: 0,
+			bytes: 0,
+		}
+	}
+
+	/// Count one more Add of `prefix`.
+	pub fn add(&mut self, prefix: &Path) {
+		self.count += 1;
+		self.bytes = self.bytes.saturating_add(add_size(prefix, self.version));
+	}
+
+	/// Whether the Adds counted fit one message.
+	pub fn fits(&self) -> bool {
+		request_size(0, 0, self.count, self.bytes, self.version) <= super::message::MAX_MESSAGE_SIZE
+	}
+}
+
+/// The ANNOUNCE_REQUESTs of one edit removing the Prefix IDs `remove` and adding `add`:
+/// as many as it takes for each to fit one message, every one but the last with `more`.
+/// The receiver applies them together at the last, so how they split changes nothing.
+pub(crate) fn request_parts(remove: Vec<u64>, add: Vec<(Path, bool)>, version: Version) -> Vec<AnnounceBroadcast> {
+	let mut parts = Vec::new();
+	let mut part = (Vec::new(), Vec::new());
+	// The removes' count and bytes, then the adds'.
+	let mut size = (0, 0);
+	let fits = |part: &(Vec<u64>, Vec<(Path, bool)>), size: (usize, usize), more: (usize, usize)| {
+		let (removes, adds) = (
+			part.0.len() + usize::from(more.0 > 0),
+			part.1.len() + usize::from(more.1 > 0),
+		);
+		request_size(removes, size.0 + more.0, adds, size.1 + more.1, version) <= super::message::MAX_MESSAGE_SIZE
+	};
+	for id in remove {
+		let bytes = varint_size(id, version);
+		if !fits(&part, size, (bytes, 0)) {
+			parts.push(std::mem::take(&mut part));
+			size = (0, 0);
+		}
+		part.0.push(id);
+		size.0 += bytes;
+	}
+	for (prefix, hidden) in add {
+		let bytes = add_size(&prefix, version);
+		if !fits(&part, size, (0, bytes)) {
+			parts.push(std::mem::take(&mut part));
+			size = (0, 0);
+		}
+		part.1.push((prefix, hidden));
+		size.1 += bytes;
+	}
+	parts.push(part);
+	let last = parts.len() - 1;
+	(parts.into_iter().enumerate())
+		.map(|(i, (remove, add))| AnnounceBroadcast::Request {
+			more: i < last,
+			remove,
+			add,
+		})
+		.collect()
+}
+
+/// Decode an ANNOUNCE_REQUEST body. The prefixes are the sender's own, so one that is
+/// no path fails the message rather than being refused.
+fn decode_request(r: &mut Decoder<'_>, version: Version) -> Result<AnnounceBroadcast, DecodeError> {
+	let more = r.bool()?;
+	let count = r.varint()?;
+	// Each id takes at least a byte, so the body bounds the count.
+	if count > r.remaining() as u64 {
+		return Err(DecodeError::TooMany);
+	}
+	let remove = (0..count).map(|_| r.varint()).collect::<Result<_, _>>()?;
+	let count = r.varint()?;
+	// Each prefix takes at least its length and its flag.
+	if count > (r.remaining() / 2) as u64 {
+		return Err(DecodeError::TooMany);
+	}
+	let add = (0..count)
+		.map(|_| Ok((Path::decode(r, version)?, r.bool()?)))
+		.collect::<Result<_, DecodeError>>()?;
+	Ok(AnnounceBroadcast::Request { more, remove, add })
 }
 
 /// A path suffix as it travels: the first `keep` segments of a base announcement's
@@ -69,24 +437,24 @@ pub enum AnnounceBroadcast<'a> {
 /// so 1 is the latest ANNOUNCE_START, and 0 names no base (`keep` must be 0 too). Only
 /// lite-07 carries a base; every other version is `rest` alone.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PathRef<'a> {
+pub struct PathRef {
 	pub base: u64,
 	pub keep: u64,
-	pub rest: Path<'a>,
+	pub rest: Path,
 }
 
-impl<'a> PathRef<'a> {
+impl PathRef {
 	/// The whole suffix, with no base.
-	pub fn literal(rest: Path<'a>) -> Self {
+	pub fn literal(rest: Path) -> Self {
 		Self { base: 0, keep: 0, rest }
 	}
 }
 
-impl Encode<Version> for PathRef<'_> {
-	fn encode<W: BufMut>(&self, w: &mut W, version: Version) -> Result<(), EncodeError> {
+impl Encode<Version> for PathRef {
+	fn encode(&self, w: &mut Encoder<'_>, version: Version) -> Result<(), EncodeError> {
 		if version.has_announce_compression() {
-			self.base.encode(w, version)?;
-			self.keep.encode(w, version)?;
+			w.varint(self.base)?;
+			w.varint(self.keep)?;
 		} else if self.base != 0 || self.keep != 0 {
 			return Err(EncodeError::Version);
 		}
@@ -94,13 +462,13 @@ impl Encode<Version> for PathRef<'_> {
 	}
 }
 
-impl Decode<Version> for PathRef<'_> {
-	fn decode<B: Buf>(buf: &mut B, version: Version) -> Result<Self, DecodeError> {
+impl<'a> Decode<'a, Version> for PathRef {
+	fn decode(buf: &mut Decoder<'a>, version: Version) -> Result<Self, DecodeError> {
 		if !version.has_announce_compression() {
 			return Ok(Self::literal(Path::decode(buf, version)?));
 		}
-		let base = u64::decode(buf, version)?;
-		let keep = u64::decode(buf, version)?;
+		let base = buf.varint()?;
+		let keep = buf.varint()?;
 		if base == 0 && keep != 0 {
 			return Err(DecodeError::InvalidValue);
 		}
@@ -109,236 +477,249 @@ impl Decode<Version> for PathRef<'_> {
 	}
 }
 
-/// A hop chain as it travels: `literal` leading hops, followed by the last `keep`
-/// entries of a base announcement's chain.
-///
-/// `base` counts back like [`PathRef::base`], independently of it. Only lite-07
-/// carries a base; every other version is `literal` alone.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct HopsRef {
-	pub base: u64,
-	pub literal: Hops,
-	pub keep: u64,
-}
-
-impl HopsRef {
-	/// The whole chain, with no base.
-	pub fn literal(literal: Hops) -> Self {
-		Self {
-			base: 0,
-			literal,
-			keep: 0,
-		}
-	}
-}
-
-impl Encode<Version> for HopsRef {
-	fn encode<W: BufMut>(&self, w: &mut W, version: Version) -> Result<(), EncodeError> {
-		if !version.has_announce_compression() {
-			if self.base != 0 || self.keep != 0 {
-				return Err(EncodeError::Version);
-			}
-			return self.literal.encode(w, version);
-		}
-		self.base.encode(w, version)?;
-		self.literal.encode(w, version)?;
-		self.keep.encode(w, version)
-	}
-}
-
-impl Decode<Version> for HopsRef {
-	fn decode<B: Buf>(buf: &mut B, version: Version) -> Result<Self, DecodeError> {
-		if !version.has_announce_compression() {
-			return Ok(Self::literal(Hops::decode(buf, version)?));
-		}
-		let base = u64::decode(buf, version)?;
-		let literal = Hops::decode(buf, version)?;
-		let keep = u64::decode(buf, version)?;
-		if base == 0 && keep != 0 {
-			return Err(DecodeError::InvalidValue);
-		}
-		Ok(Self { base, literal, keep })
-	}
-}
-
-impl AnnounceBroadcast<'_> {
-	/// Re-own a decoded message so it can outlive the decode buffer.
-	#[cfg(test)]
-	pub fn into_owned(self) -> AnnounceBroadcast<'static> {
-		match self {
-			Self::Active { suffix, hops, cost } => AnnounceBroadcast::Active {
-				suffix: PathRef {
-					base: suffix.base,
-					keep: suffix.keep,
-					rest: suffix.rest.into_owned(),
-				},
-				hops,
-				cost,
-			},
-			Self::Ended { suffix, hops } => AnnounceBroadcast::Ended {
-				suffix: suffix.into_owned(),
-				hops,
-			},
-			Self::EndedId { id } => AnnounceBroadcast::EndedId { id },
-			Self::Restart { id, hops, cost } => AnnounceBroadcast::Restart { id, hops, cost },
-			Self::Skipped => AnnounceBroadcast::Skipped,
-		}
-	}
-}
-
 impl Encode<Version> for Cost {
-	fn encode<W: BufMut>(&self, w: &mut W, version: Version) -> Result<(), EncodeError> {
+	fn encode(&self, w: &mut Encoder<'_>, version: Version) -> Result<(), EncodeError> {
 		if !version.has_route_cost() {
 			return Ok(());
 		}
-		self.warm.encode(w, version)?;
-		self.cold.encode(w, version)
+		w.varint(self.value())?;
+		if version == Version::Lite06 {
+			// lite-06 also carries Cold; write the ceiling so it ranks last on old readers.
+			w.varint(Cost::MAX.value())?;
+		}
+		Ok(())
 	}
 }
 
-impl Decode<Version> for Cost {
-	fn decode<B: Buf>(buf: &mut B, version: Version) -> Result<Self, DecodeError> {
+impl<'a> Decode<'a, Version> for Cost {
+	fn decode(buf: &mut Decoder<'a>, version: Version) -> Result<Self, DecodeError> {
 		if !version.has_route_cost() {
 			return Ok(Cost::UNKNOWN);
 		}
 		// Costs saturate at 2^62-1 on every version, so a larger one (lite-07's varints
 		// reach 2^64-1) reads as the ceiling and still forwards to an older peer.
-		let cost = Cost {
-			warm: u64::decode(buf, version)?,
-			cold: u64::decode(buf, version)?,
-		};
-		Ok(cost.clamped())
+		let cost = Cost::new(buf.varint()?);
+		if version == Version::Lite06 {
+			// lite-06's Cold has no selection rule; read and ignore it.
+			buf.varint()?;
+		}
+		Ok(cost)
 	}
 }
 
-impl Encode<Version> for AnnounceBroadcast<'_> {
-	fn control(&self, _: Version) -> Option<crate::stats::Control> {
-		Some(crate::stats::Control::Announce)
-	}
-
-	fn encode<W: BufMut>(&self, w: &mut W, version: Version) -> Result<(), EncodeError> {
+impl Encode<Version> for AnnounceBroadcast {
+	fn encode(&self, w: &mut Encoder<'_>, version: Version) -> Result<(), EncodeError> {
+		w.control = Some(crate::stats::Message::Announce);
 		if version.has_announce_id() {
 			// Lite06+: outer type discriminator, then a size-prefixed body (like the
-			// subscribe stream). The body varies by type. Announce messages are small and
-			// infrequent, so the scratch buffer is cheap.
-			let mut body = Vec::new();
+			// subscribe stream). The body varies by type.
+			let routes = version.has_routes();
 			let typ = match self {
-				Self::Active { suffix, hops, cost } => {
-					suffix.encode(&mut body, version)?;
-					hops.encode(&mut body, version)?;
-					cost.encode(&mut body, version)?;
-					ANNOUNCE_START
-				}
-				Self::EndedId { id } => {
-					id.encode(&mut body, version)?;
-					ANNOUNCE_END
-				}
-				Self::Restart { id, hops, cost } => {
-					id.encode(&mut body, version)?;
-					hops.encode(&mut body, version)?;
-					cost.encode(&mut body, version)?;
-					ANNOUNCE_RESTART
-				}
-				// The pre-lite-06 path-form retraction has no place on lite-06.
-				Self::Ended { .. } => return Err(EncodeError::Version),
+				// Each version has its own form of a claim.
+				Self::Active { .. } if !routes => ANNOUNCE_START,
+				Self::EndedId { .. } if !routes => ANNOUNCE_END,
+				Self::Update { .. } if !routes => ANNOUNCE_UPDATE,
+				Self::Start { .. } if routes => ANNOUNCE_START,
+				Self::End { .. } if routes => ANNOUNCE_END,
+				Self::Change { .. } if routes => ANNOUNCE_UPDATE,
+				Self::Synced { .. } if routes => SYNCED,
+				Self::Request { .. } if routes => ANNOUNCE_REQUEST,
+				Self::Ok if routes => ANNOUNCE_OK,
+				Self::Route { .. } if routes => ROUTE,
+				Self::RouteEnd { .. } if routes => ROUTE_END,
+				Self::Dead { .. } if routes => DEAD,
+				Self::Drain { .. } if routes => DRAIN,
+				Self::Floor { .. } if routes => ANNOUNCE_FLOOR,
 				// Decode-only: an unknown type is never sent.
 				Self::Skipped => return Err(EncodeError::Unsupported),
+				// The pre-lite-06 path-form retraction has no place on lite-06.
+				_ => return Err(EncodeError::Version),
 			};
-			typ.encode(w, version)?;
-			(body.len() as u64).encode(w, version)?;
-			w.put_slice(&body);
-			return Ok(());
+			w.varint(typ)?;
+
+			let prefix = w.prefix_varint();
+			match self {
+				Self::Active { suffix, hops, cost } => {
+					suffix.encode(w, version)?;
+					hops.encode(w, version)?;
+					cost.encode(w, version)?;
+				}
+				Self::EndedId { id } => w.varint(*id)?,
+				Self::Update { id, hops, cost } => {
+					w.varint(*id)?;
+					hops.encode(w, version)?;
+					cost.encode(w, version)?;
+				}
+				Self::Start {
+					suffix,
+					identity,
+					claim,
+				} => {
+					suffix.encode(w, version)?;
+					super::identity::encode_route(w, version, Some(identity), claim.item.epoch)?;
+					encode_claim(w, claim)?;
+				}
+				Self::Change { id, claim } => {
+					w.varint(*id)?;
+					w.varint(claim.item.epoch)?;
+					encode_claim(w, claim)?;
+				}
+				Self::End { id, lost } => {
+					w.varint(*id)?;
+					w.bool(*lost);
+				}
+				Self::Synced { prefix } => w.varint(*prefix)?,
+				Self::Request { more, remove, add } => encode_request(w, version, *more, remove, add)?,
+				Self::Ok => {}
+				Self::Route { offer } => encode_offer(w, offer)?,
+				Self::RouteEnd { id } => w.varint(*id)?,
+				Self::Dead { hop, far } => {
+					encode_hop(w, *hop)?;
+					encode_node(w, *far)?;
+				}
+				Self::Drain { node } => encode_node(w, *node)?,
+				Self::Floor { id, revision } => {
+					w.varint(*id)?;
+					w.varint(*revision)?;
+				}
+				Self::Ended { .. } | Self::Skipped => unreachable!("refused above"),
+			}
+			if w.since(&prefix) > MAX_MESSAGE_SIZE {
+				w.discard(prefix);
+				return Err(EncodeError::TooLarge);
+			}
+			return w.fill(prefix);
 		}
 
 		// Older versions: a single ANNOUNCE_BROADCAST message, size-prefixed, with the
 		// status carried inside the body.
-		let mut body = Vec::new();
+		let prefix = w.prefix_varint();
 		match self {
 			// The cost is a lite-06 addition, so it is simply not on the wire here.
 			Self::Active { suffix, hops, .. } => {
-				// Bases are a lite-07 addition; PathRef and HopsRef refuse one here.
-				if suffix.base != 0 || hops.base != 0 {
+				// Bases are a lite-07 addition; PathRef refuses one here.
+				if suffix.base != 0 {
 					return Err(EncodeError::Version);
 				}
-				AnnounceStatus::Active.encode(&mut body, version)?;
-				suffix.rest.encode(&mut body, version)?;
-				encode_hops(&mut body, version, &hops.literal)?;
+				AnnounceStatus::Active.encode(w, version)?;
+				suffix.rest.encode(w, version)?;
+				encode_hops(w, version, hops)?;
 			}
 			Self::Ended { suffix, hops } => {
-				AnnounceStatus::Ended.encode(&mut body, version)?;
-				suffix.encode(&mut body, version)?;
-				encode_hops(&mut body, version, hops)?;
+				AnnounceStatus::Ended.encode(w, version)?;
+				suffix.encode(w, version)?;
+				encode_hops(w, version, hops)?;
 			}
-			// The id-referencing forms only exist on lite-06+.
-			Self::EndedId { .. } | Self::Restart { .. } | Self::Skipped => {
-				return Err(EncodeError::Version);
-			}
+			// Everything else only exists on lite-06+.
+			_ => return Err(EncodeError::Version),
 		}
-		(body.len() as u64).encode(w, version)?;
-		w.put_slice(&body);
-		Ok(())
+		if w.since(&prefix) > MAX_MESSAGE_SIZE {
+			w.discard(prefix);
+			return Err(EncodeError::TooLarge);
+		}
+		w.fill(prefix)
 	}
 }
 
-impl Decode<Version> for AnnounceBroadcast<'_> {
-	fn control(&self, _: Version) -> Option<crate::stats::Control> {
-		Some(crate::stats::Control::Announce)
-	}
-
-	fn decode<B: Buf>(buf: &mut B, version: Version) -> Result<Self, DecodeError> {
+impl<'a> Decode<'a, Version> for AnnounceBroadcast {
+	fn decode(buf: &mut Decoder<'a>, version: Version) -> Result<Self, DecodeError> {
+		buf.control = Some(crate::stats::Message::Announce);
 		if version.has_announce_id() {
 			// Lite06+: outer type, then a size-prefixed body decoded within its bounds.
-			let typ = u64::decode(buf, version)?;
-			let size = decode_size(buf, version)?;
-			if buf.remaining() < size {
-				return Err(DecodeError::Short);
-			}
-			let mut body = buf.take(size);
-			let msg = match typ {
-				ANNOUNCE_START => Self::Active {
-					suffix: PathRef::decode(&mut body, version)?,
-					hops: HopsRef::decode(&mut body, version)?,
-					cost: Cost::decode(&mut body, version)?,
-				},
-				ANNOUNCE_END => Self::EndedId {
-					id: u64::decode(&mut body, version)?,
-				},
-				ANNOUNCE_RESTART => Self::Restart {
-					id: u64::decode(&mut body, version)?,
-					hops: HopsRef::decode(&mut body, version)?,
-					cost: Cost::decode(&mut body, version)?,
-				},
-				// Unknown types are skipped by length so an earlier Lite06 build
-				// negotiating the same ALPN does not kill the announce stream.
-				_ => {
-					let remaining = body.remaining();
-					bytes::Buf::advance(&mut body, remaining);
-					Self::Skipped
-				}
-			};
-			if body.remaining() > 0 {
+			let typ = buf.varint()?;
+			let size = decode_size(buf, MAX_MESSAGE_SIZE)?;
+			let mut body = buf.sub(size)?;
+			let msg = (|| {
+				Ok(match typ {
+					ANNOUNCE_START if version.has_routes() => {
+						let suffix = PathRef::decode(&mut body, version)?;
+						// Every lite-07 claim names its identity.
+						let (identity, epoch) = super::identity::decode_forwarded(&mut body)?;
+						let claim = decode_claim(&mut body, epoch)?;
+						Self::Start {
+							suffix,
+							identity,
+							claim,
+						}
+					}
+					ANNOUNCE_UPDATE if version.has_routes() => {
+						let id = body.varint()?;
+						let epoch = body.varint()?;
+						Self::Change {
+							id,
+							claim: decode_claim(&mut body, epoch)?,
+						}
+					}
+					ANNOUNCE_END if version.has_routes() => Self::End {
+						id: body.varint()?,
+						lost: body.bool()?,
+					},
+					ANNOUNCE_START => {
+						let suffix = PathRef::decode(&mut body, version)?;
+						let hops = Hops::decode(&mut body, version)?;
+						let cost = Cost::decode(&mut body, version)?;
+						Self::Active { suffix, hops, cost }
+					}
+					ANNOUNCE_END => Self::EndedId { id: body.varint()? },
+					ANNOUNCE_UPDATE => {
+						let id = body.varint()?;
+						let hops = Hops::decode(&mut body, version)?;
+						let cost = Cost::decode(&mut body, version)?;
+						Self::Update { id, hops, cost }
+					}
+					SYNCED if version.has_routes() => Self::Synced { prefix: body.varint()? },
+					ANNOUNCE_REQUEST if version.has_routes() => decode_request(&mut body, version)?,
+					ANNOUNCE_OK if version.has_routes() => Self::Ok,
+					ROUTE if version.has_routes() => Self::Route {
+						offer: decode_offer(&mut body)?,
+					},
+					ROUTE_END if version.has_routes() => Self::RouteEnd { id: body.varint()? },
+					// A marked Node ID holds no session, so it neither loses one nor drains.
+					DEAD if version.has_routes() => Self::Dead {
+						hop: RouteHop {
+							node: decode_session_node(&mut body)?,
+							session: body.varint()?,
+						},
+						far: decode_session_node(&mut body)?,
+					},
+					DRAIN if version.has_routes() => Self::Drain {
+						node: decode_session_node(&mut body)?,
+					},
+					ANNOUNCE_FLOOR if version.has_routes() => Self::Floor {
+						id: body.varint()?,
+						revision: body.varint()?,
+					},
+					// lite-07 defines every type its streams carry, so an unknown one is a
+					// violation. Lite06 skips it by length, so a build that predates a type
+					// negotiating the same ALPN does not kill the announce stream.
+					_ if version.has_routes() => return Err(DecodeError::InvalidMessage(typ)),
+					_ => {
+						body.rest();
+						Self::Skipped
+					}
+				})
+			})()
+			.map_err(DecodeError::complete)?;
+			if !body.is_empty() {
 				return Err(DecodeError::Long);
 			}
 			return Ok(msg);
 		}
 
 		// Older versions: a single size-prefixed ANNOUNCE_BROADCAST with an inner status.
-		let size = decode_size(buf, version)?;
-		if buf.remaining() < size {
-			return Err(DecodeError::Short);
-		}
-		let mut body = buf.take(size);
-		let msg = Self::decode_legacy(&mut body, version)?;
-		if body.remaining() > 0 {
+		let size = decode_size(buf, MAX_MESSAGE_SIZE)?;
+		let mut body = buf.sub(size)?;
+		let msg = Self::decode_legacy(&mut body, version).map_err(DecodeError::complete)?;
+		if !body.is_empty() {
 			return Err(DecodeError::Long);
 		}
 		Ok(msg)
 	}
 }
 
-impl AnnounceBroadcast<'_> {
+impl AnnounceBroadcast {
 	/// Decode the body of a pre-lite-06 ANNOUNCE_BROADCAST (inner status + path + hops).
-	fn decode_legacy<R: Buf>(r: &mut R, version: Version) -> Result<Self, DecodeError> {
+	fn decode_legacy(r: &mut Decoder<'_>, version: Version) -> Result<Self, DecodeError> {
 		let status = AnnounceStatus::decode(r, version)?;
 
 		let suffix = Path::decode(r, version)?;
@@ -347,7 +728,7 @@ impl AnnounceBroadcast<'_> {
 			Version::Lite03 => {
 				// Lite03 sends only a hop count, not individual ids. Fill with UNKNOWN placeholders.
 				// push() enforces MAX_HOPS and `?` lifts the overflow to DecodeError::BoundsExceeded.
-				let count = u64::decode(r, version)? as usize;
+				let count = r.varint()? as usize;
 				let mut list = Hops::new();
 				for _ in 0..count {
 					list.push(Hop::UNKNOWN)?;
@@ -360,76 +741,72 @@ impl AnnounceBroadcast<'_> {
 		Ok(match status {
 			AnnounceStatus::Active => Self::Active {
 				suffix: PathRef::literal(suffix),
-				hops: HopsRef::literal(hops),
+				hops,
 				cost: Cost::UNKNOWN,
 			},
 			AnnounceStatus::Ended => Self::Ended { suffix, hops },
-			// On lite-05 a restart travels as a duplicate ANNOUNCE (a second `Active`), so accept
-			// the draft's explicit `restart` status and treat it the same. Either way the
-			// subscriber re-prices an already-announced path in place; for an unknown path it's a
-			// fresh announce. Older versions never defined this status, so it's an
+			// On lite-05 an update travels as a duplicate ANNOUNCE (a second `Active`), so accept
+			// the explicit `restart` status the lite-05 draft named and treat it the same. Either
+			// way the subscriber re-prices an already-announced path in place; for an unknown
+			// path it's a fresh announce. Older versions never defined this status, so it's an
 			// invalid value there.
-			AnnounceStatus::Restart if restart_supported(version) => Self::Active {
+			AnnounceStatus::Update if update_supported(version) => Self::Active {
 				suffix: PathRef::literal(suffix),
-				hops: HopsRef::literal(hops),
+				hops,
 				cost: Cost::UNKNOWN,
 			},
-			AnnounceStatus::Restart => return Err(DecodeError::InvalidValue),
+			AnnounceStatus::Update => return Err(DecodeError::InvalidValue),
 		})
 	}
 }
 
-fn encode_hops<W: bytes::BufMut>(w: &mut W, version: Version, hops: &Hops) -> Result<(), EncodeError> {
+fn encode_hops(w: &mut Encoder<'_>, version: Version, hops: &Hops) -> Result<(), EncodeError> {
 	match version {
 		Version::Lite01 | Version::Lite02 => Ok(()),
-		Version::Lite03 => (hops.len() as u64).encode(w, version),
+		Version::Lite03 => {
+			w.varint(hops.len() as u64)?;
+			Ok(())
+		}
 		_ => hops.encode(w, version),
 	}
 }
 
-/// ANNOUNCE_REQUEST: sent by the subscriber to request ANNOUNCE_BROADCAST messages
-/// for a path prefix. Renamed from ANNOUNCE_INTEREST in lite-05.
+/// ANNOUNCE_REQUEST before lite-07: sent by the subscriber to request
+/// ANNOUNCE_BROADCAST messages for a path prefix, opening a bidirectional Announce
+/// Stream. Renamed from ANNOUNCE_INTEREST in lite-05. Lite-07 edits a set of prefixes on
+/// its one stream instead ([`AnnounceBroadcast::Request`]).
 #[derive(Clone, Debug)]
-pub struct AnnounceRequest<'a> {
+pub struct AnnounceRequest {
 	// Request tracks with this prefix.
-	pub prefix: Path<'a>,
-	// Lite04/05 only: if non-zero, the publisher SHOULD skip announces whose hop IDs
+	pub prefix: Path,
+	// Lite04/05 only: unless unknown, the publisher SHOULD skip announces whose hop IDs
 	// contain this value. Not on the wire elsewhere, so the value set here is ignored
-	// when encoding for another version and decodes as zero; lite-06 carries the
+	// when encoding for another version and decodes as unknown; lite-06 carries the
 	// identity session-wide in the SETUP Hop parameter instead.
-	pub exclude_hop: u64,
-	// Lite07+: also announce routes with a `.`-prefixed segment below the prefix.
-	// Not on the wire earlier, so the value set here is ignored when encoding for an
-	// older version and decodes as false.
-	pub hidden: bool,
+	pub exclude_hop: Hop,
 }
 
-impl Message for AnnounceRequest<'_> {
-	const CONTROL: Option<crate::stats::Control> = Some(crate::stats::Control::Announce);
-	fn decode_msg<R: bytes::Buf>(r: &mut R, version: Version) -> Result<Self, DecodeError> {
+impl<'a> Message<'a> for AnnounceRequest {
+	const CONTROL: Option<crate::stats::Message> = Some(crate::stats::Message::Announce);
+	fn decode_msg(r: &mut Decoder<'a>, version: Version) -> Result<Self, DecodeError> {
+		if version.has_routes() {
+			return Err(DecodeError::Version);
+		}
 		let prefix = Path::decode(r, version)?;
 		let exclude_hop = match version.has_exclude_hop() {
-			true => u64::decode(r, version)?,
-			false => 0,
+			true => Hop::decode(r, version)?,
+			false => Hop::UNKNOWN,
 		};
-		let hidden = match version.has_hidden() {
-			true => bool::decode(r, version)?,
-			false => false,
-		};
-		Ok(Self {
-			prefix,
-			exclude_hop,
-			hidden,
-		})
+		Ok(Self { prefix, exclude_hop })
 	}
 
-	fn encode_msg<W: bytes::BufMut>(&self, w: &mut W, version: Version) -> Result<(), EncodeError> {
+	fn encode_msg(&self, w: &mut Encoder<'_>, version: Version) -> Result<(), EncodeError> {
+		if version.has_routes() {
+			return Err(EncodeError::Version);
+		}
 		self.prefix.encode(w, version)?;
 		if version.has_exclude_hop() {
 			self.exclude_hop.encode(w, version)?;
-		}
-		if version.has_hidden() {
-			self.hidden.encode(w, version)?;
 		}
 
 		Ok(())
@@ -442,29 +819,25 @@ impl Message for AnnounceRequest<'_> {
 enum AnnounceStatus {
 	Ended = 0,
 	Active = 1,
-	/// The explicit restart status, accepted on decode for forward/cross-compatibility. We never
-	/// encode it: a lite-05 restart goes out as a duplicate `Active`.
-	Restart = 2,
+	/// The explicit update status (`restart` in the lite-05 draft), accepted on decode for
+	/// forward/cross-compatibility. We never encode it: a lite-05 update goes out as a
+	/// duplicate `Active`.
+	Update = 2,
 }
 
-impl Decode<Version> for AnnounceStatus {
-	fn control(&self, _: Version) -> Option<crate::stats::Control> {
-		Some(crate::stats::Control::Announce)
-	}
-
-	fn decode<R: bytes::Buf>(r: &mut R, version: Version) -> Result<Self, DecodeError> {
-		let status = u8::decode(r, version)?;
+impl<'a> Decode<'a, Version> for AnnounceStatus {
+	fn decode(r: &mut Decoder<'a>, _: Version) -> Result<Self, DecodeError> {
+		r.control = Some(crate::stats::Message::Announce);
+		let status = r.u8()?;
 		status.try_into().map_err(|_| DecodeError::InvalidValue)
 	}
 }
 
 impl Encode<Version> for AnnounceStatus {
-	fn control(&self, _: Version) -> Option<crate::stats::Control> {
-		Some(crate::stats::Control::Announce)
-	}
-
-	fn encode<W: bytes::BufMut>(&self, w: &mut W, version: Version) -> Result<(), EncodeError> {
-		(*self as u8).encode(w, version)
+	fn encode(&self, w: &mut Encoder<'_>, _: Version) -> Result<(), EncodeError> {
+		w.control = Some(crate::stats::Message::Announce);
+		w.u8(*self as u8);
+		Ok(())
 	}
 }
 
@@ -472,14 +845,19 @@ impl Encode<Version> for AnnounceStatus {
 ///
 /// Used by Draft01/Draft02 only. Draft03 uses individual Announce messages instead.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AnnounceInit<'a> {
+pub struct AnnounceInit {
 	/// List of currently active broadcasts, encoded as suffixes to be combined with the prefix.
-	pub suffixes: Vec<Path<'a>>,
+	pub suffixes: Vec<Path>,
 }
 
-impl Message for AnnounceInit<'_> {
-	const CONTROL: Option<crate::stats::Control> = Some(crate::stats::Control::Announce);
-	fn decode_msg<R: bytes::Buf>(r: &mut R, version: Version) -> Result<Self, DecodeError> {
+impl AnnounceInit {
+	/// Decode one size-prefixed ANNOUNCE_INIT, refusing one that lists more than `budget`
+	/// suffixes before decoding any, so the set grows no larger than what may be announced.
+	pub(crate) fn decode_within(r: &mut Decoder<'_>, version: Version, budget: usize) -> Result<Self, DecodeError> {
+		super::message::decode_with(r, |body| Self::decode_suffixes(body, version, budget))
+	}
+
+	fn decode_suffixes(r: &mut Decoder<'_>, version: Version, budget: usize) -> Result<Self, DecodeError> {
 		match version {
 			Version::Lite01 | Version::Lite02 => {}
 			_ => {
@@ -487,19 +865,37 @@ impl Message for AnnounceInit<'_> {
 			}
 		}
 
-		let count = u64::decode(r, version)?;
+		let count = r.varint()?;
+		if count > budget as u64 {
+			return Err(DecodeError::TooMany);
+		}
+		// Each suffix takes at least its length byte, so the body bounds the count too.
+		if count > r.remaining() as u64 {
+			return Err(DecodeError::Short);
+		}
 
-		// Don't allocate more than 1024 elements upfront
-		let mut paths = Vec::with_capacity(count.min(1024) as usize);
-
+		let mut paths = Vec::with_capacity(count as usize);
 		for _ in 0..count {
 			paths.push(Path::decode(r, version)?);
 		}
 
 		Ok(Self { suffixes: paths })
 	}
+}
 
-	fn encode_msg<W: bytes::BufMut>(&self, w: &mut W, version: Version) -> Result<(), EncodeError> {
+impl<'a> Message<'a> for AnnounceInit {
+	const CONTROL: Option<crate::stats::Message> = Some(crate::stats::Message::Announce);
+	// Published lite01/02 carry the whole initial set in one message. Capped so it fits one
+	// storage segment with its type and size prefixes (a varint of at most 8 bytes each), which
+	// keeps the smallest receive window a leasing transport may offer at one segment. A larger
+	// set is refused on both ends rather than raising every session's window for it.
+	const MAX_SIZE: usize = crate::frame::SEGMENT - 16;
+
+	fn decode_msg(r: &mut Decoder<'a>, version: Version) -> Result<Self, DecodeError> {
+		Self::decode_suffixes(r, version, usize::MAX)
+	}
+
+	fn encode_msg(&self, w: &mut Encoder<'_>, version: Version) -> Result<(), EncodeError> {
 		match version {
 			Version::Lite01 | Version::Lite02 => {}
 			_ => {
@@ -507,7 +903,7 @@ impl Message for AnnounceInit<'_> {
 			}
 		}
 
-		(self.suffixes.len() as u64).encode(w, version)?;
+		w.varint(self.suffixes.len() as u64)?;
 		for path in &self.suffixes {
 			path.encode(w, version)?;
 		}
@@ -521,438 +917,95 @@ impl Message for AnnounceInit<'_> {
 ///
 /// `origin` is the responder's session origin id. In Lite05 the publisher no
 /// longer stamps it onto each Announce's hop chain; the subscriber appends it on
-/// receipt instead. `active` is the number of currently-active broadcasts the
-/// publisher sends as the initial set immediately after this message, letting the
-/// receiver block until the initial set has arrived.
+/// receipt instead. Lite05/06 carry it and `active`, the number of starts immediately
+/// following. Lite07 answers on its one stream instead ([`AnnounceBroadcast::Ok`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AnnounceOk {
 	pub origin: Hop,
 	pub active: u64,
 }
 
-impl Message for AnnounceOk {
-	const CONTROL: Option<crate::stats::Control> = Some(crate::stats::Control::Announce);
-	fn decode_msg<R: bytes::Buf>(r: &mut R, version: Version) -> Result<Self, DecodeError> {
-		if !version.has_announce_ok() {
+impl<'a> Message<'a> for AnnounceOk {
+	const CONTROL: Option<crate::stats::Message> = Some(crate::stats::Message::Announce);
+	fn decode_msg(r: &mut Decoder<'a>, version: Version) -> Result<Self, DecodeError> {
+		if !version.has_announce_ok() || version.has_routes() {
 			return Err(DecodeError::Version);
 		}
 
 		let origin = Hop::decode(r, version)?;
-		let active = u64::decode(r, version)?;
+		let active = r.varint()?;
 		Ok(Self { origin, active })
 	}
 
-	fn encode_msg<W: bytes::BufMut>(&self, w: &mut W, version: Version) -> Result<(), EncodeError> {
-		if !version.has_announce_ok() {
+	fn encode_msg(&self, w: &mut Encoder<'_>, version: Version) -> Result<(), EncodeError> {
+		if !version.has_announce_ok() || version.has_routes() {
 			return Err(EncodeError::Version);
 		}
 
 		self.origin.encode(w, version)?;
-		self.active.encode(w, version)
+		w.varint(self.active)
 	}
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(all(test, feature = "async"))]
+mod chain_tests {
 	use super::*;
-	use bytes::Buf;
 
-	// Forge an ANNOUNCE_BROADCAST with the draft's explicit `restart` status (2) for the given version.
-	fn encode_forged_restart(version: Version) -> bytes::Bytes {
-		// Encode a normal Active, then flip its status byte (1 -> 2).
-		let mut buf = bytes::BytesMut::new();
-		AnnounceBroadcast::Active {
-			suffix: PathRef::literal(Path::new("foo/bar")),
-			hops: HopsRef::default(),
-			cost: Cost::default(),
-		}
-		.encode(&mut buf, version)
-		.expect("encode");
-
-		// Layout: <size varint><status u8><...>. The message is small, so the size is one byte and
-		// the status byte sits at index 1.
-		assert_eq!(
-			buf[1],
-			u8::from(AnnounceStatus::Active),
-			"expected an Active status byte"
-		);
-		buf[1] = u8::from(AnnounceStatus::Restart);
-		buf.freeze()
-	}
-
-	// On lite-05+ the explicit `restart` status is accepted and surfaced as an `Active` (the
-	// subscriber retires an already-announced path before republishing it).
+	/// A claim's chain names at most 31 relays: one more would be the Relay of a node that
+	/// does not take the claim, so the codec refuses it in both directions.
 	#[test]
-	fn decodes_explicit_restart_status_as_active_on_lite05() {
-		let version = Version::Lite05;
-		let mut slice = encode_forged_restart(version);
-		let decoded = AnnounceBroadcast::decode(&mut slice, version).expect("explicit restart must decode");
-		assert!(!slice.has_remaining(), "trailing bytes after decode");
-		assert!(
-			matches!(decoded, AnnounceBroadcast::Active { .. }),
-			"restart should decode as Active"
-		);
-	}
-
-	// Older versions never defined the restart status, so it's an invalid value there.
-	#[test]
-	fn rejects_explicit_restart_status_before_lite05() {
-		let version = Version::Lite04;
-		let mut slice = encode_forged_restart(version);
-		assert!(
-			matches!(
-				AnnounceBroadcast::decode(&mut slice, version),
-				Err(DecodeError::InvalidValue)
-			),
-			"restart status must be rejected before lite-05"
-		);
-	}
-
-	fn round_trip(msg: &AnnounceOk) -> AnnounceOk {
-		let mut buf = bytes::BytesMut::new();
-		msg.encode(&mut buf, Version::Lite05).unwrap();
-		let mut slice = &buf[..];
-		let got = AnnounceOk::decode(&mut slice, Version::Lite05).unwrap();
-		assert!(slice.is_empty(), "trailing bytes after decode");
-		got
-	}
-
-	#[test]
-	fn announce_ok_round_trip() {
-		let msg = AnnounceOk {
-			origin: Hop::new(42).unwrap(),
-			active: 3,
+	fn a_claim_chain_at_the_hop_limit_is_refused() {
+		let form = Version::Lite07.into();
+		let claim = |relays: u64| Claim {
+			item: route::node::Attr { epoch: 0, above: 0 },
+			cost: 0,
+			priority: i8::MAX,
+			draining: false,
+			unavailable: false,
+			chain: (1..=relays).collect(),
+			marked: false,
 		};
-		assert_eq!(round_trip(&msg), msg);
-	}
-
-	#[test]
-	fn announce_ok_zero_active() {
-		let msg = AnnounceOk {
-			origin: Hop::new(7).unwrap(),
-			active: 0,
-		};
-		assert_eq!(round_trip(&msg), msg);
-	}
-
-	fn broadcast_round_trip(msg: &AnnounceBroadcast, version: Version) -> AnnounceBroadcast<'static> {
-		let mut buf = bytes::BytesMut::new();
-		msg.encode(&mut buf, version).unwrap();
-		let mut slice = &buf[..];
-		let got = AnnounceBroadcast::decode(&mut slice, version).unwrap();
-		assert!(slice.is_empty(), "trailing bytes after decode");
-		got.into_owned()
-	}
-
-	#[test]
-	fn announce_broadcast_round_trip_on_lite05() {
-		let mut hops = Hops::new();
-		hops.push(Hop::new(7).unwrap()).unwrap();
-		let msg = AnnounceBroadcast::Active {
-			suffix: PathRef::literal(Path::new("room/cam")),
-			hops: HopsRef::literal(hops.clone()),
-			cost: Cost::UNKNOWN,
-		};
-		assert_eq!(broadcast_round_trip(&msg, Version::Lite05), msg);
-
-		let ended = AnnounceBroadcast::Ended {
-			suffix: Path::new("room/cam"),
-			hops: Hops::new(),
-		};
-		assert_eq!(broadcast_round_trip(&ended, Version::Lite05), ended);
-	}
-
-	#[test]
-	fn announce_broadcast_round_trip_on_lite06() {
-		let mut hops = Hops::new();
-		hops.push(Hop::new(7).unwrap()).unwrap();
-
-		// Asymmetric on purpose: the two magnitudes travel independently, so a
-		// swapped or shared encode would round-trip a symmetric pair unnoticed.
-		let cost = Cost { warm: 12, cold: 30 };
-
-		let active = AnnounceBroadcast::Active {
-			suffix: PathRef::literal(Path::new("room/cam")),
-			hops: HopsRef::literal(hops.clone()),
-			cost,
-		};
-		assert_eq!(broadcast_round_trip(&active, Version::Lite06), active);
-
-		let ended = AnnounceBroadcast::EndedId { id: 3 };
-		assert_eq!(broadcast_round_trip(&ended, Version::Lite06), ended);
-
-		let restart = AnnounceBroadcast::Restart {
-			id: 3,
-			hops: HopsRef::literal(hops),
-			cost,
-		};
-		assert_eq!(broadcast_round_trip(&restart, Version::Lite06), restart);
-	}
-
-	// Lite07 carries both bases as they travel; the codec resolves nothing.
-	#[test]
-	fn announce_broadcast_round_trip_on_lite07() {
-		let mut hops = Hops::new();
-		hops.push(Hop::new(7).unwrap()).unwrap();
-		let cost = Cost { warm: 12, cold: 30 };
-
-		let active = AnnounceBroadcast::Active {
-			suffix: PathRef {
-				base: 2,
-				keep: 3,
-				rest: Path::new("cam"),
-			},
-			hops: HopsRef {
-				base: 1,
-				literal: hops.clone(),
-				keep: 2,
-			},
-			cost,
-		};
-		assert_eq!(broadcast_round_trip(&active, Version::Lite07), active);
-
-		let restart = AnnounceBroadcast::Restart {
-			id: 3,
-			hops: HopsRef {
-				base: 4,
-				literal: hops,
-				keep: 1,
-			},
-			cost,
-		};
-		assert_eq!(broadcast_round_trip(&restart, Version::Lite07), restart);
-	}
-
-	// A keep copies from a base, so one without a base is malformed.
-	#[test]
-	fn a_keep_without_a_base_is_rejected() {
-		for (path_keep, hop_keep) in [(1u8, 0u8), (0, 1)] {
-			// Path base, path keep, empty rest, hop base, no hops, hop keep, cost.
-			let body = [0, path_keep, 0, 0, 0, hop_keep, 0, 0];
-			let mut buf = vec![ANNOUNCE_START as u8, body.len() as u8];
-			buf.extend_from_slice(&body);
-			assert!(matches!(
-				AnnounceBroadcast::decode(&mut &buf[..], Version::Lite07),
-				Err(DecodeError::InvalidValue)
-			));
-		}
-	}
-
-	// Only lite-07 has room for a base.
-	#[test]
-	fn a_base_needs_lite07() {
-		let msg = AnnounceBroadcast::Active {
-			suffix: PathRef {
-				base: 1,
-				keep: 1,
-				rest: Path::new("cam"),
-			},
-			hops: HopsRef::default(),
-			cost: Cost::default(),
-		};
-		for version in [Version::Lite05, Version::Lite06] {
-			let mut buf = bytes::BytesMut::new();
-			assert!(matches!(msg.encode(&mut buf, version), Err(EncodeError::Version)));
-		}
-	}
-
-	// The id-referencing forms don't exist before lite-06, and the path form is gone on lite-06.
-	#[test]
-	fn announce_broadcast_rejects_cross_version_forms() {
-		let mut buf = bytes::BytesMut::new();
-		assert!(matches!(
-			AnnounceBroadcast::EndedId { id: 1 }.encode(&mut buf, Version::Lite05),
-			Err(EncodeError::Version)
-		));
-		assert!(matches!(
-			AnnounceBroadcast::Restart {
-				id: 1,
-				hops: HopsRef::default(),
-				cost: Cost::default()
-			}
-			.encode(&mut buf, Version::Lite05),
-			Err(EncodeError::Version)
-		));
-		assert!(matches!(
-			AnnounceBroadcast::Ended {
-				suffix: Path::new("room/cam"),
-				hops: Hops::new()
-			}
-			.encode(&mut buf, Version::Lite06),
-			Err(EncodeError::Version)
-		));
-	}
-
-	// Pre-lite-06 has no room for a cost on the wire, so one set locally is simply
-	// not sent and the peer decodes [`Cost::UNKNOWN`]: free to reach, which keeps a
-	// mixed-version mesh ranking those routes on hop count exactly as it did before,
-	// with a cold path that ranks last rather than pretending to be the publisher's.
-	#[test]
-	fn route_cost_is_dropped_before_lite06() {
-		let msg = AnnounceBroadcast::Active {
-			suffix: PathRef::literal(Path::new("room/cam")),
-			hops: HopsRef::default(),
-			cost: Cost { warm: 9, cold: 9 },
-		};
-		let got = broadcast_round_trip(&msg, Version::Lite05);
-		assert_eq!(
-			got,
-			AnnounceBroadcast::Active {
-				suffix: PathRef::literal(Path::new("room/cam")),
-				hops: HopsRef::default(),
-				cost: Cost::UNKNOWN,
-			}
-		);
-	}
-
-	// Costs saturate at 2^62-1 on every version, lite-07's 64-bit varints included, so
-	// charging a link on top of the ceiling still re-encodes for a peer on any version.
-	#[test]
-	fn charged_cost_stays_encodable() {
-		let cost = Cost::new(u64::MAX).charged(1);
-		assert_eq!(cost, Cost::new((1 << 62) - 1));
-		assert_eq!(Cost::MAX.charged(1), cost);
-		for version in [Version::Lite06, Version::Lite07] {
+		let encode = |relays: u64| {
 			let mut buf = Vec::new();
-			cost.encode(&mut buf, version)
-				.expect("a charged cost must stay encodable");
-			assert_eq!(Cost::decode(&mut &buf[..], version).unwrap(), cost, "{version}");
-		}
+			encode_claim(&mut Encoder::new(&mut buf, form), &claim(relays)).map(|()| buf)
+		};
+		let longest = route::MAX_HOPS as u64 - 1;
+
+		let buf = encode(longest).expect("the longest chain");
+		let decoded = decode_claim(&mut Decoder::new(&buf, form), 0).expect("the longest chain");
+		assert_eq!(decoded.chain.len() as u64, longest);
+		assert!(encode(longest + 1).is_err());
+
+		// One relay more, as only a peer outside the rule sends: every field is one byte.
+		let mut buf = vec![0, 0, 0, 0, route::MAX_HOPS as u8];
+		buf.extend(1..=route::MAX_HOPS as u8);
+		let refused = decode_claim(&mut Decoder::new(&buf, form), 0);
+		assert!(matches!(refused, Err(DecodeError::TooMany)), "{refused:?}");
 	}
 
+	/// A cost above the draft's ceiling, which lite-07's varint can still carry, reads as
+	/// the ceiling, so this node never forwards it raw.
 	#[test]
-	fn unknown_announce_type_is_skipped() {
-		let mut body = Vec::new();
-		Path::new("room/cam").encode(&mut body, Version::Lite06).unwrap();
-		Hops::new().encode(&mut body, Version::Lite06).unwrap();
-		Cost::default().encode(&mut body, Version::Lite06).unwrap();
-
-		let mut buf = bytes::BytesMut::new();
-		4u64.encode(&mut buf, Version::Lite06).unwrap();
-		(body.len() as u64).encode(&mut buf, Version::Lite06).unwrap();
-		buf.extend_from_slice(&body);
-
-		let mut slice = &buf[..];
-		let got =
-			AnnounceBroadcast::decode(&mut slice, Version::Lite06).expect("unknown type must not kill the stream");
-		assert!(slice.is_empty());
-		assert_eq!(got, AnnounceBroadcast::Skipped);
-	}
-
-	// An ANNOUNCE_END message on lite-06 is tiny: type byte, size prefix, id varint.
-	#[test]
-	fn ended_by_id_is_three_bytes() {
-		let mut buf = bytes::BytesMut::new();
-		AnnounceBroadcast::EndedId { id: 42 }
-			.encode(&mut buf, Version::Lite06)
-			.unwrap();
-		assert_eq!(buf.len(), 3);
-	}
-
-	fn request_round_trip(msg: &AnnounceRequest, version: Version) -> AnnounceRequest<'static> {
-		let mut buf = bytes::BytesMut::new();
-		msg.encode(&mut buf, version).unwrap();
-		let mut slice = &buf[..];
-		let got = AnnounceRequest::decode(&mut slice, version).unwrap();
-		assert!(slice.is_empty(), "trailing bytes after decode");
-		AnnounceRequest {
-			prefix: got.prefix.to_owned(),
-			exclude_hop: got.exclude_hop,
-			hidden: got.hidden,
-		}
-	}
-
-	// Lite07 carries the hidden opt-in; every earlier version decodes as not opted in.
-	#[test]
-	fn announce_request_carries_hidden_from_lite07() {
-		for hidden in [false, true] {
-			let msg = AnnounceRequest {
-				prefix: Path::new("room/"),
-				exclude_hop: 0,
-				hidden,
+	fn a_claim_cost_saturates_at_the_ceiling() {
+		let form = Version::Lite07.into();
+		for (sent, read) in [
+			(route::MAX_COST, route::MAX_COST),
+			(route::MAX_COST + 1, route::MAX_COST),
+			(u64::MAX, route::MAX_COST),
+		] {
+			let claim = Claim {
+				item: route::node::Attr { epoch: 0, above: 0 },
+				cost: sent,
+				priority: i8::MAX,
+				draining: false,
+				unavailable: false,
+				chain: Vec::new(),
+				marked: false,
 			};
-			assert_eq!(request_round_trip(&msg, Version::Lite07).hidden, hidden);
-			assert!(!request_round_trip(&msg, Version::Lite06).hidden);
+			let mut buf = Vec::new();
+			encode_claim(&mut Encoder::new(&mut buf, form), &claim).unwrap();
+			let decoded = decode_claim(&mut Decoder::new(&buf, form), 0).unwrap();
+			assert_eq!(decoded.cost, read, "{sent}");
 		}
-	}
-
-	// A flag byte other than 0 or 1 is malformed, not a future extension.
-	#[test]
-	fn announce_request_rejects_a_bad_hidden_flag() {
-		let mut buf = bytes::BytesMut::new();
-		let mut body = Vec::new();
-		Path::new("room").encode(&mut body, Version::Lite07).unwrap();
-		body.push(2);
-		(body.len() as u64).encode(&mut buf, Version::Lite07).unwrap();
-		buf.extend_from_slice(&body);
-		assert!(AnnounceRequest::decode(&mut &buf[..], Version::Lite07).is_err());
-	}
-
-	// Lite04/05 carry the subscriber's origin id so the publisher can skip reflected
-	// announces before they hit the wire.
-	#[test]
-	fn announce_request_carries_exclude_hop_on_lite05() {
-		let msg = AnnounceRequest {
-			prefix: Path::new("room/"),
-			exclude_hop: 42,
-			hidden: false,
-		};
-		assert_eq!(request_round_trip(&msg, Version::Lite05).exclude_hop, 42);
-	}
-
-	// Lite06 dropped the field: the receiver's reflected-announce check catches the same
-	// loops, so a value set locally is simply not sent and decodes as zero.
-	#[test]
-	fn announce_request_drops_exclude_hop_on_lite06() {
-		let msg = AnnounceRequest {
-			prefix: Path::new("room/"),
-			exclude_hop: 42,
-			hidden: false,
-		};
-		assert_eq!(request_round_trip(&msg, Version::Lite06).exclude_hop, 0);
-
-		// And it costs nothing on the wire: the body is just the prefix.
-		let mut with = bytes::BytesMut::new();
-		msg.encode(&mut with, Version::Lite05).unwrap();
-		let mut without = bytes::BytesMut::new();
-		msg.encode(&mut without, Version::Lite06).unwrap();
-		assert!(
-			without.len() < with.len(),
-			"lite06 must not encode the exclude_hop varint"
-		);
-	}
-
-	#[test]
-	fn announce_ok_rejects_old_versions() {
-		let msg = AnnounceOk {
-			origin: Hop::new(1).unwrap(),
-			active: 0,
-		};
-		let mut buf = bytes::BytesMut::new();
-		assert!(matches!(
-			msg.encode(&mut buf, Version::Lite04),
-			Err(EncodeError::Version)
-		));
-	}
-
-	#[test]
-	fn announce_ok_accepts_zero_origin() {
-		// Encode a well-formed message then patch the origin to 0 on the wire.
-		let mut buf = bytes::BytesMut::new();
-		AnnounceOk {
-			origin: Hop::new(1).unwrap(),
-			active: 0,
-		}
-		.encode(&mut buf, Version::Lite05)
-		.unwrap();
-		// origin id 1 sits right after the size prefix; rewrite it to 0.
-		let bytes = &buf[..];
-		let mut patched = bytes.to_vec();
-		// size(1 byte) | origin varint(1 byte = 0x01) | active varint(1 byte)
-		patched[1] = 0x00;
-		let mut slice = &patched[..];
-		let got = AnnounceOk::decode(&mut slice, Version::Lite05).unwrap();
-		assert_eq!(got.origin.id(), 0);
-		assert_eq!(got.active, 0);
 	}
 }

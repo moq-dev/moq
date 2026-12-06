@@ -1,22 +1,22 @@
 // cargo run --example basic
 
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 fn main() -> anyhow::Result<()> {
 	// Generate an HMAC key with a random key ID.
 	let key = moq_auth::Key::generate(moq_auth::Algorithm::HS256, Some(moq_auth::KeyId::random()))?;
 
-	// Serialize the key to a JWK JSON string.
-	let key_str = key.to_str()?;
+	// Serialize the key as base64url JWK JSON, the form `moq auth generate` writes.
+	let key_str = key.to_base64()?;
 	println!("Generated key:\n{key_str}\n");
 
 	// Create claims for the token.
 	let claims = moq_auth::Claims::default()
 		.with_root("demo")
-		.with_publish(["my-stream/**".parse()?]) // Can publish to demo/my-stream and below
-		.with_subscribe(["**".parse()?]) // Can subscribe to anything under demo/
-		.with_expires(SystemTime::now() + Duration::from_secs(3600))
-		.with_issued(SystemTime::now());
+		.with_publish(["my-stream".parse()?]) // Can publish to demo/my-stream and below
+		.with_subscribe([moq_auth::Prefix::all()]) // Can subscribe to anything under demo/
+		.with_expires(kio::clock::wall() + Duration::from_secs(3600))
+		.with_issued(kio::clock::wall());
 
 	// Validate the claims (ensures at least one publish or subscribe path).
 	claims.validate()?;
@@ -41,7 +41,7 @@ fn main() -> anyhow::Result<()> {
 	println!("  subscribe: {:?}", permissions.subscribe);
 
 	// Load the key back from its serialized form.
-	let loaded = moq_auth::Key::from_str(&key_str)?;
+	let loaded: moq_auth::Key = key_str.parse()?;
 	let also_verified = loaded.verify(&token)?;
 	assert_eq!(also_verified.root, verified.root);
 	println!("\nKey round-trip successful!");

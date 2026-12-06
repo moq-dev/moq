@@ -1,68 +1,57 @@
 /**
  * The moq-transport error code registries, per negotiated draft.
  *
- * A code only means something once you know which draft carried it: the registries grew,
- * moved values, and in draft-15 collapsed five per-message tables into one. Mirrors the
- * Rust `moq_net::ietf::error` module, and the two have to agree value for value.
+ * Draft-22 added INVALID_FILTER and removed INVALID_JOINING_REQUEST_ID; the rest
+ * holds from draft-18 on. Mirrors the Rust `moq_net::ietf::error` module, and the two have
+ * to agree value for value.
  *
  * @module
  */
 
+import type { SessionCode } from "../error.ts";
 import { type IetfVersion, Version } from "./version.ts";
 
 /**
- * Whether `code` means the same thing in the negotiated draft's stream reset registry as it
- * does in moq-lite's.
+ * Session close codes only moq-transport defines.
  *
- * The two registries agree on most of what they both assign, but this one grew across the
- * drafts we negotiate and moved a value on the way:
- *
- * | Code | draft-14/15 | draft-16/17 | draft-18+ |
- * |------|-------------|-------------|-----------|
- * | 0x0  | INTERNAL_ERROR | INTERNAL_ERROR | INTERNAL_ERROR |
- * | 0x1  | CANCELLED | CANCELLED | CANCELLED |
- * | 0x2  | DELIVERY_TIMEOUT | DELIVERY_TIMEOUT | DELIVERY_TIMEOUT |
- * | 0x3  | SESSION_CLOSED | SESSION_CLOSED | SESSION_CLOSED |
- * | 0x4  | - | UNKNOWN_OBJECT_STATUS | GOING_AWAY |
- * | 0x5  | - | TOO_FAR_BEHIND (17) | TOO_FAR_BEHIND |
- * | 0x12 | - | MALFORMED_TRACK | MALFORMED_TRACK |
- *
- * So GOING_AWAY sent to a draft-17 peer reads as UNKNOWN_OBJECT_STATUS, and that peer's
- * UNKNOWN_OBJECT_STATUS read as GOING_AWAY would retire a session that is not going
- * anywhere. Anything this says `false` about is sent as, and read as, INTERNAL_ERROR: the
- * codes moq-lite assigns in its own 48-63 range, and the ones the draft assigns that
- * moq-lite has no name for (UNKNOWN_OBJECT_STATUS, EXPIRED_AUTH_TOKEN, EXCESSIVE_LOAD).
+ * moq-lite assigns none of them, so {@link SessionCode} names none: this layer sends them, and
+ * one a peer sends reads back as its number. Mirrors the Rust `ietf::error::session` module.
  *
  * @internal
  */
-export function sharedStreamCode(code: number, version: IetfVersion): boolean {
-	switch (code) {
-		case 0x0:
-		case 0x1:
-		case 0x2:
-		case 0x3:
-			return true;
-		// Draft-16 and 17 give 0x4 to UNKNOWN_OBJECT_STATUS, which draft-18 moved to 0x6 when
-		// it took 0x4 for GOING_AWAY. Draft-14 and 15 assign it nothing.
-		case 0x4:
-			return version >= Version.DRAFT_18;
-		// TOO_FAR_BEHIND arrived in draft-17.
-		case 0x5:
-			return version >= Version.DRAFT_17;
-		// MALFORMED_TRACK arrived in draft-16.
-		case 0x12:
-			return version >= Version.DRAFT_16;
-		default:
-			return false;
-	}
+export const IetfSessionCode = Object.freeze({
+	/** A request ID was reused or broke the negotiated draft's order or parity rules. */
+	InvalidRequestId: 0x4 as SessionCode,
+	/** A key-value pair was malformed or repeated more than allowed. */
+	KeyValueFormatting: 0x6 as SessionCode,
+	/** A PATH the peer may not send, such as a server sending one at all. */
+	InvalidPath: 0x8 as SessionCode,
+	/** A token registration would exceed the advertised token cache size, which is 0 when unadvertised. */
+	AuthTokenCacheOverflow: 0x13 as SessionCode,
+	/** A token named an alias that was never registered. */
+	UnknownAuthTokenAlias: 0x17 as SessionCode,
+	/** An AUTHORITY the peer may not send, such as a server sending one at all. */
+	InvalidAuthority: 0x19 as SessionCode,
+} as const);
+
+/**
+ * Whether `code` means the same thing in the moq-transport stream reset registry as it does
+ * in moq-lite's.
+ *
+ * The two agree on 0x0-0x5 (INTERNAL_ERROR, CANCELLED, DELIVERY_TIMEOUT, SESSION_CLOSED,
+ * GOING_AWAY, TOO_FAR_BEHIND) and 0x12 (MALFORMED_TRACK). Anything else is sent as, and read
+ * as, INTERNAL_ERROR: the codes moq-lite assigns in its own 48-63 range, and the ones the
+ * draft assigns that moq-lite has no name for (UNKNOWN_OBJECT_STATUS, EXPIRED_AUTH_TOKEN,
+ * EXCESSIVE_LOAD).
+ *
+ * @internal
+ */
+export function sharedStreamCode(code: number): boolean {
+	return (code >= 0x0 && code <= 0x5) || code === 0x12;
 }
 
 /**
- * Which request a rejection answers, so draft-14 picks the right registry.
- *
- * Draft-14 gives each error message its own registry and they disagree about 0x4; draft-15
- * folded them all into REQUEST_ERROR with a single registry, so from there on the kind
- * changes nothing.
+ * Which request a rejection answers: some codes are registered for only some requests.
  *
  * @internal
  */
@@ -87,18 +76,23 @@ export type RequestCondition =
 	| "internal"
 	/** The peer's credentials do not cover the request. */
 	| "unauthorized"
+	/** The token expired and can be refreshed. */
+	| "expired"
 	/** The request outlived an implementation-specific deadline. */
 	| "timeout"
 	/** This endpoint does not implement the request at all. */
 	| "not_supported"
 	/** The broadcast or track the peer asked for is not here. */
 	| "invalid_range"
+	| "invalid_filter"
 	| "invalid_joining_request_id"
 	| "does_not_exist"
 	/** The content the peer offered is not wanted here, so it should stop offering it. */
 	| "uninterested"
 	/** The track's content could not be parsed. */
 	| "malformed_track"
+	/** A well-formed AUTHORIZATION TOKEN this endpoint cannot use, such as a repeat. */
+	| "malformed_auth_token"
 	/** A GOAWAY is draining the session, so no new request is accepted. */
 	| "going_away";
 
@@ -108,59 +102,26 @@ const UNAUTHORIZED = 0x1;
 const TIMEOUT = 0x2;
 const NOT_SUPPORTED = 0x3;
 
-/** A draining session. Draft-17 and later. */
 const GOING_AWAY = 0x6;
+const MALFORMED_AUTH_TOKEN = 0x4;
+const EXPIRED_AUTH_TOKEN = 0x5;
+const DOES_NOT_EXIST = 0x10;
+const MALFORMED_TRACK = 0x12;
+const UNINTERESTED = 0x20;
 
-/** FETCH-only errors. INVALID_JOINING_REQUEST_ID was removed in draft-20. */
-const INVALID_RANGE_14 = 0x5;
+/** FETCH-only errors. Draft-22 has no INVALID_JOINING_REQUEST_ID. */
 const INVALID_RANGE = 0x11;
-const INVALID_JOINING_REQUEST_ID_14 = 0x7;
 const INVALID_JOINING_REQUEST_ID = 0x32;
 
-function invalidRange(kind: RequestKind, version: IetfVersion): number | undefined {
-	if (kind !== "fetch") return undefined;
-	return version === Version.DRAFT_14 ? INVALID_RANGE_14 : INVALID_RANGE;
+/** Draft-22 added it. */
+const INVALID_FILTER = 0x36;
+
+function invalidRange(kind: RequestKind): number | undefined {
+	return kind === "fetch" ? INVALID_RANGE : undefined;
 }
 
 function invalidJoiningRequestId(kind: RequestKind, version: IetfVersion): number | undefined {
-	if (kind !== "fetch") return undefined;
-	if (version === Version.DRAFT_14) return INVALID_JOINING_REQUEST_ID_14;
-	return version <= Version.DRAFT_19 ? INVALID_JOINING_REQUEST_ID : undefined;
-}
-
-/** Draft-14 calls it TRACK_DOES_NOT_EXIST; draft-15 renamed it and moved it off 0x4. */
-const DOES_NOT_EXIST_14 = 0x4;
-const DOES_NOT_EXIST = 0x10;
-
-/** Draft-14 assigns UNINTERESTED only to the two requests that offer content. */
-const UNINTERESTED_14 = 0x4;
-const UNINTERESTED = 0x20;
-
-/** Draft-14 assigns MALFORMED_TRACK to FETCH_ERROR only. */
-const MALFORMED_TRACK_14 = 0x9;
-const MALFORMED_TRACK = 0x12;
-
-/** The value for "the thing you asked for is not here", or undefined where none is assigned. */
-function doesNotExist(kind: RequestKind, version: IetfVersion): number | undefined {
-	if (version !== Version.DRAFT_14) return DOES_NOT_EXIST;
-	return kind === "subscribe" || kind === "fetch" || kind === "track_status" ? DOES_NOT_EXIST_14 : undefined;
-}
-
-/** The value for "we do not want this", or undefined where none is assigned. */
-function uninterested(kind: RequestKind, version: IetfVersion): number | undefined {
-	if (version !== Version.DRAFT_14) return UNINTERESTED;
-	return kind === "publish" || kind === "publish_namespace" ? UNINTERESTED_14 : undefined;
-}
-
-/** The value for a track we could not parse, or undefined where none is assigned. */
-function malformedTrack(kind: RequestKind, version: IetfVersion): number | undefined {
-	if (version !== Version.DRAFT_14) return MALFORMED_TRACK;
-	return kind === "fetch" ? MALFORMED_TRACK_14 : undefined;
-}
-
-/** The value for a draining session, or undefined before draft-17 registered one. */
-function goingAway(version: IetfVersion): number | undefined {
-	return version >= Version.DRAFT_17 ? GOING_AWAY : undefined;
+	return kind === "fetch" && version <= Version.DRAFT_18 ? INVALID_JOINING_REQUEST_ID : undefined;
 }
 
 /**
@@ -168,39 +129,41 @@ function goingAway(version: IetfVersion): number | undefined {
  *
  * A condition the draft does not register for this request falls back to INTERNAL_ERROR
  * rather than borrowing a number from another draft, which would say something the peer's
- * registry gives a different meaning. The renumbering is the trap: draft-14 SUBSCRIBE_ERROR
- * gives 0x4 to TRACK_DOES_NOT_EXIST and 0x10 to MALFORMED_AUTH_TOKEN, and draft-15 swaps
- * the two.
+ * registry gives a different meaning.
  *
  * @internal
  */
 export function toRequestCode(condition: RequestCondition, kind: RequestKind, version: IetfVersion): number {
 	switch (condition) {
+		case "invalid_filter":
+			return version >= Version.DRAFT_20 ? INVALID_FILTER : INTERNAL_ERROR;
 		case "internal":
 			return INTERNAL_ERROR;
 		case "unauthorized":
 			return UNAUTHORIZED;
+		case "expired":
+			return EXPIRED_AUTH_TOKEN;
 		case "timeout":
 			return TIMEOUT;
 		case "not_supported":
 			return NOT_SUPPORTED;
 		case "invalid_range":
-			return invalidRange(kind, version) ?? INTERNAL_ERROR;
+			return invalidRange(kind) ?? INTERNAL_ERROR;
 		case "invalid_joining_request_id":
 			return invalidJoiningRequestId(kind, version) ?? INTERNAL_ERROR;
 		case "does_not_exist":
-			return doesNotExist(kind, version) ?? INTERNAL_ERROR;
+			return DOES_NOT_EXIST;
 		// A subscriber that asked for content cannot act on "we do not want it": what it needs
 		// to know is that we do not have it, which is the same refusal from its side. Only the
 		// requests that offer content say UNINTERESTED.
 		case "uninterested":
-			return kind === "subscribe" || kind === "fetch" || kind === "track_status"
-				? (doesNotExist(kind, version) ?? INTERNAL_ERROR)
-				: (uninterested(kind, version) ?? INTERNAL_ERROR);
+			return kind === "subscribe" || kind === "fetch" || kind === "track_status" ? DOES_NOT_EXIST : UNINTERESTED;
 		case "malformed_track":
-			return malformedTrack(kind, version) ?? INTERNAL_ERROR;
+			return MALFORMED_TRACK;
+		case "malformed_auth_token":
+			return MALFORMED_AUTH_TOKEN;
 		case "going_away":
-			return goingAway(version) ?? INTERNAL_ERROR;
+			return GOING_AWAY;
 	}
 }
 
@@ -222,12 +185,14 @@ export function fromRequestCode(code: number, kind: RequestKind, version: IetfVe
 			return "not_supported";
 	}
 
-	if (code === doesNotExist(kind, version)) return "does_not_exist";
-	if (code === invalidRange(kind, version)) return "invalid_range";
+	if (code === INVALID_FILTER && version >= Version.DRAFT_20) return "invalid_filter";
+	if (code === DOES_NOT_EXIST) return "does_not_exist";
+	if (code === invalidRange(kind)) return "invalid_range";
 	if (code === invalidJoiningRequestId(kind, version)) return "invalid_joining_request_id";
-	if (code === uninterested(kind, version)) return "uninterested";
-	if (code === malformedTrack(kind, version)) return "malformed_track";
-	if (code === goingAway(version)) return "going_away";
+	if (code === EXPIRED_AUTH_TOKEN) return "expired";
+	if (code === UNINTERESTED) return "uninterested";
+	if (code === MALFORMED_TRACK) return "malformed_track";
+	if (code === GOING_AWAY) return "going_away";
 	return undefined;
 }
 
@@ -239,4 +204,24 @@ export function fromRequestCode(code: number, kind: RequestKind, version: IetfVe
 export function requestReason(code: number, reasonPhrase: string, kind: RequestKind, version: IetfVersion): string {
 	const condition = fromRequestCode(code, kind, version) ?? "unregistered";
 	return `${condition} (code=${code}) ${reasonPhrase}`;
+}
+
+/**
+ * A peer's REQUEST_ERROR refusing a SUBSCRIBE: what it reads as, and the Retry Interval it asked
+ * for, which a relay forwards to its own readers unchanged.
+ *
+ * @internal
+ */
+export class SubscribeRefused extends Error {
+	/** The condition the code reads as, `internal` for one the draft does not register. */
+	readonly condition: RequestCondition;
+	/** The Retry Interval, in milliseconds. */
+	readonly retryInterval: bigint;
+
+	constructor(code: number, reasonPhrase: string, retryInterval: bigint, version: IetfVersion) {
+		super(`SUBSCRIBE error: ${requestReason(code, reasonPhrase, "subscribe", version)}`);
+		this.name = "SubscribeRefused";
+		this.condition = fromRequestCode(code, "subscribe", version) ?? "internal";
+		this.retryInterval = retryInterval;
+	}
 }

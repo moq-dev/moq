@@ -1,13 +1,19 @@
 mod av1;
 mod codec;
+mod color;
 mod h264;
 mod h265;
+mod projection;
+mod stereo;
 mod vp9;
 
 pub use av1::*;
 pub use codec::*;
+pub use color::*;
 pub use h264::*;
 pub use h265::*;
+pub use projection::*;
+pub use stereo::*;
 pub use vp9::*;
 
 use std::collections::{BTreeMap, btree_map};
@@ -38,21 +44,30 @@ pub struct Video {
 	/// A map of track name to rendition configuration.
 	/// This is not an array in order for it to work with JSON Merge Patch.
 	/// We use a BTreeMap so keys are sorted alphabetically for *some* deterministic behavior.
+	///
+	/// A malformed rendition refuses the whole catalog when decoding.
+	#[serde(
+		deserialize_with = "crate::catalog::deserialize_entries",
+		serialize_with = "crate::catalog::serialize_entries"
+	)]
 	pub renditions: BTreeMap<String, VideoConfig>,
 
 	/// Render the video at this size in pixels.
 	/// This is separate from the display aspect ratio because it does not require reinitialization.
 	#[serde(default)]
+	#[serde_as(as = "crate::catalog::NotNull")]
 	pub display: Option<Display>,
 
 	/// The clockwise rotation of the video in degrees.
 	/// Default: 0
 	#[serde(default)]
+	#[serde_as(as = "crate::catalog::NotNull")]
 	pub rotation: Option<f64>,
 
 	/// If true, the decoder will flip the video horizontally
 	/// Default: false
 	#[serde(default)]
+	#[serde_as(as = "crate::catalog::NotNull")]
 	pub flip: Option<bool>,
 }
 
@@ -106,18 +121,56 @@ impl Video {
 		self.renditions.remove(name)
 	}
 
-	/// Iterate the renditions best first: largest picture, then highest bitrate.
+	/// True when there are no renditions, so the section can be omitted from the catalog.
+	///
+	/// Display, rotation, and flip ride this section, so they are omitted too when nothing is published.
+	pub fn is_empty(&self) -> bool {
+		self.renditions.is_empty()
+	}
+
+	/// Iterate enabled renditions in quality order.
+	pub fn enabled(&self) -> impl Iterator<Item = (&String, &VideoConfig)> {
+		self.ranked().filter(|(_, config)| config.enabled)
+	}
+
+	/// Iterate the renditions best first: enabled, then highest [preference](VideoConfig::preference),
+	/// then largest picture, then highest bitrate.
 	///
 	/// A consumer that carries one rendition takes the first it supports, so the
-	/// picture doesn't depend on how the tracks are named. Unknown dimensions or
+	/// picture doesn't depend on how the tracks are named, and a lower preference
+	/// is taken only when nothing preferred is supported. Unknown dimensions or
 	/// bitrate rank below known ones, and exact ties keep name order.
 	pub fn ranked(&self) -> impl Iterator<Item = (&String, &VideoConfig)> {
 		let mut ranked: Vec<_> = self.renditions.iter().collect();
 		ranked.sort_by_key(|(_, config)| {
 			let area = u64::from(config.coded_width.unwrap_or(0)) * u64::from(config.coded_height.unwrap_or(0));
-			std::cmp::Reverse((area, config.bitrate))
+			std::cmp::Reverse((config.enabled, config.preference, area, config.bitrate))
 		});
 		ranked.into_iter()
+	}
+
+	/// Which way `config` is shown once rotated, or `None` when square or of unknown size.
+	///
+	/// The section's display size decides it when set, else the rendition's display aspect
+	/// ratio or coded size, turned by the section's rotation. A player with a viewport keeps
+	/// the renditions shaped like it, so [preference](VideoConfig::preference) ranks within
+	/// an orientation.
+	pub fn orientation(&self, config: &VideoConfig) -> Option<Orientation> {
+		if let Some(display) = &self.display {
+			return Orientation::of(display.width, display.height);
+		}
+		let (width, height) = match (config.display_aspect_width, config.display_aspect_height) {
+			(Some(width), Some(height)) => (width, height),
+			_ => (config.coded_width?, config.coded_height?),
+		};
+		let orientation = Orientation::of(width, height)?;
+		// An odd quarter turn swaps the sides, rounded the way the catalog normalizes it; a
+		// non-finite rotation is ignored.
+		let rotation = self
+			.rotation
+			.and_then(|rotation| normalize_video_rotation(rotation).ok());
+		let turned = (rotation.unwrap_or(0.0) / QUARTER_TURN_DEGREES).rem_euclid(2.0) == 1.0;
+		Some(if turned { orientation.turned() } else { orientation })
 	}
 
 	/// Normalize and replace the properties shared by every video rendition.
@@ -130,11 +183,40 @@ impl Video {
 	}
 }
 
+/// Which side of a picture or viewport is longer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Orientation {
+	/// Wider than tall.
+	Landscape,
+	/// Taller than wide.
+	Portrait,
+}
+
+impl Orientation {
+	/// The orientation of a `width` by `height` picture, or `None` when square.
+	pub fn of(width: u32, height: u32) -> Option<Self> {
+		match width.cmp(&height) {
+			std::cmp::Ordering::Greater => Some(Self::Landscape),
+			std::cmp::Ordering::Less => Some(Self::Portrait),
+			std::cmp::Ordering::Equal => None,
+		}
+	}
+
+	fn turned(self) -> Self {
+		match self {
+			Self::Landscape => Self::Portrait,
+			Self::Portrait => Self::Landscape,
+		}
+	}
+}
+
 /// Display size for rendering video
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Display {
+	/// Width in pixels.
 	pub width: u32,
+	/// Height in pixels.
 	pub height: u32,
 }
 
@@ -166,10 +248,23 @@ pub struct VideoConfig {
 	/// Resolve it with [`Path::resolve`](moq_net::Path::resolve): a reference that walks
 	/// above the root names no broadcast, so the catalog is rejected.
 	#[serde(default)]
-	pub broadcast: Option<moq_net::path::RelativeOwned>,
+	#[serde_as(as = "crate::catalog::NotNull")]
+	pub broadcast: Option<moq_net::path::Relative>,
+
+	/// The track's name in its broadcast, when it differs from this entry's ID: its key in the
+	/// catalog. Absent means the ID is the track name, as in every catalog before this field.
+	///
+	/// Set it only when the ID can't be the name, such as two renditions of same-named tracks
+	/// from different broadcasts. Readers resolve the name with
+	/// [`Reference::track`](crate::catalog::Reference::track); one that predates the
+	/// field subscribes to the ID instead.
+	#[serde(default)]
+	#[serde_as(as = "crate::catalog::NotNull")]
+	pub track: Option<String>,
 
 	/// Human-readable rendition name for track pickers.
 	#[serde(default)]
+	#[serde_as(as = "crate::catalog::NotNull")]
 	pub label: Option<String>,
 
 	/// The codec, see the registry for details:
@@ -182,49 +277,103 @@ pub struct VideoConfig {
 	/// One of the best examples is H264, which needs the sps/pps to function.
 	/// If not provided, this information is (automatically) inserted before each key-frame (marginally higher overhead).
 	#[serde(default)]
-	#[serde_as(as = "Option<Hex>")]
+	#[serde_as(as = "crate::catalog::NotNull<Hex>")]
 	pub description: Option<Bytes>,
 
-	/// The encoded width/height of the media.
+	/// The largest encoded width/height the track carries, fixed for its name, never zero.
 	///
-	/// This is optional because it can be changed in-band for some codecs.
-	/// It's primarily a hint to allocate the correct amount of memory up-front.
+	/// The picture resizes in band at a keyframe below these ceilings, unless the
+	/// `description` pins it. Absent means unknown; a publisher may fill it once.
+	#[serde_as(as = "crate::catalog::NotNull")]
+	#[serde(default)]
 	pub coded_width: Option<u32>,
+	/// The height counterpart of `coded_width`.
+	#[serde_as(as = "crate::catalog::NotNull")]
+	#[serde(default)]
 	pub coded_height: Option<u32>,
 
 	/// The aspect ratio the whole picture is displayed at, as WebCodecs'
-	/// `VideoDecoderConfig.displayAspectWidth` / `displayAspectHeight`.
+	/// `VideoDecoderConfig.displayAspectWidth` / `displayAspectHeight`, never zero.
 	///
 	/// Absent means the decoded picture's own shape. A publisher with non-square
 	/// samples sets the picture's aspect here, never the sample aspect.
-	///
-	/// The `displayRatio*` aliases decode catalogs from publishers predating the
-	/// rename to `displayAspect*`; the current name is what we emit.
-	#[serde(alias = "displayRatioWidth")]
+	#[serde_as(as = "crate::catalog::NotNull")]
+	#[serde(default)]
 	pub display_aspect_width: Option<u32>,
-	#[serde(alias = "displayRatioHeight")]
+	/// The height counterpart of `display_aspect_width`.
+	#[serde_as(as = "crate::catalog::NotNull")]
+	#[serde(default)]
 	pub display_aspect_height: Option<u32>,
 
-	// TODO color space
-	/// The maximum bitrate of the video track, if known.
+	/// The colour the decoded pixels carry, so a renderer need not guess or reparse the bitstream.
+	///
+	/// Live state, not identity: a publisher may fill it in once the bitstream reveals it.
 	#[serde(default)]
+	#[serde_as(as = "crate::catalog::NotNull")]
+	pub color: Option<Color>,
+
+	/// How the picture maps onto the viewer's field of view. Absent means rectilinear.
+	///
+	/// Live state, like [`color`](Self::color).
+	#[serde(default)]
+	#[serde_as(as = "crate::catalog::NotNull")]
+	pub projection: Option<Projection>,
+
+	/// How each eye's view is packed into the frame. Absent means mono.
+	///
+	/// Live state, like [`color`](Self::color).
+	#[serde(default)]
+	#[serde_as(as = "crate::catalog::NotNull<DisplayFromStr>")]
+	pub stereo: Option<Stereo>,
+
+	/// Each picture weaves two fields, so a renderer deinterlaces it. Only written when true.
+	///
+	/// Decides decoder configuration, since some hardware decoders refuse interlaced streams.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub interlaced: bool,
+
+	/// The maximum bitrate of the video track, if known, at most 2^53 - 1.
+	#[serde(default)]
+	#[serde_as(as = "crate::catalog::NotNull<crate::snapshot::Number>")]
 	pub bitrate: Option<u64>,
 
-	/// Whether the publisher recommends temporarily avoiding this rendition.
-	///
-	/// The track remains available. Consumers may still select it when no
-	/// unstalled rendition is suitable.
-	#[serde(default)]
-	pub stalled: Option<bool>,
+	/// Whether this rendition may be selected. When false, no frames are coming and a consumer
+	/// must not select it. Only written when false.
+	#[serde(
+		default = "crate::catalog::enabled_default",
+		skip_serializing_if = "crate::catalog::enabled_skip"
+	)]
+	pub enabled: bool,
 
-	/// The frame rate of the video track, if known.
+	/// Higher is preferred: a consumer selects among the highest preference it can decode,
+	/// then by picture and bitrate within it. A compatibility transcode is `-1` so only a
+	/// consumer that can't decode the source pulls it. A player with a viewport first keeps
+	/// the renditions of its [orientation](Video::orientation), so preference ranks within
+	/// one: a publisher ranks its secondary orientation lower, and a consumer without a
+	/// viewport takes the main one. Only written when nonzero.
+	#[serde(default, skip_serializing_if = "is_zero")]
+	pub preference: i32,
+
+	/// The maximum frame rate of the video track, if known.
 	#[serde(default)]
+	#[serde_as(as = "crate::catalog::NotNull")]
 	pub framerate: Option<f64>,
+
+	/// The most frames that can precede a frame in decode order and follow it in presentation
+	/// order, as H.264 `max_num_reorder_frames` and HEVC `sps_max_num_reorder_pics` count them.
+	///
+	/// `0` declares that presentation order is decode order. Absent declares nothing: a consumer
+	/// that authors decode times infers them from the timestamps instead. A publisher that
+	/// declares it keeps it for the track's life, and never reorders deeper.
+	#[serde(default)]
+	#[serde_as(as = "crate::catalog::NotNull")]
+	pub reorder: Option<u8>,
 
 	/// If true, the decoder will optimize for latency.
 	///
 	/// Default: true
 	#[serde(default)]
+	#[serde_as(as = "crate::catalog::NotNull")]
 	pub optimize_for_latency: Option<bool>,
 
 	/// Container format for frame encoding.
@@ -232,34 +381,42 @@ pub struct VideoConfig {
 	#[serde(default)]
 	pub container: Container,
 
-	/// The maximum delay between a frame being ready and the publisher flushing it.
-	/// The player's jitter buffer should be larger than this value.
-	/// If not provided, the player should assume each frame is flushed immediately.
+	/// The largest media span the publisher hands to the transport behind a frame's presentation
+	/// timestamp: the reorder delay of a frame presented after frames decoded behind it, or the span
+	/// of a batch written together, such as an fMP4 fragment. A consumer's jitter buffer should be at
+	/// least this large. Absent when the publisher measured none.
 	///
-	/// This is measured at the publisher (encoder latency, segment size, B-frame
-	/// reordering), never on the network a consumer sees. It only ever grows over the life of a
-	/// stream.
+	/// Measured from media timestamps alone, so a frame written in presentation order adds nothing,
+	/// whatever the frame rate; encoder latency and the network don't count. It only ever grows
+	/// over the life of a stream.
 	///
 	/// Serialized as a whole number of milliseconds, rounded up, so an upper bound never
-	/// rounds down into a promise the publisher can't keep.
-	///
-	/// ex:
-	/// - If each frame is flushed immediately, this would be 1000/fps.
-	/// - If there can be up to 3 b-frames in a row, this would be 3 * 1000/fps.
-	/// - If frames are buffered into 2s segments, this would be 2s.
+	/// rounds down into a promise the publisher can't keep. A publisher that knows it adds none
+	/// states `Some(Duration::ZERO)`, which is never measured and is omitted on the wire like
+	/// [`delay`](Self::delay)'s.
 	#[serde_as(as = "MillisCeil")]
-	#[serde(default)]
+	#[serde(default, skip_serializing_if = "crate::catalog::millis::absent")]
 	pub jitter: Option<std::time::Duration>,
 
-	/// How far this rendition's frames reach the transport behind the broadcast's earliest
-	/// rendition, measured at the publisher from each rendition's minimum flush lateness.
-	/// Absent on the earliest rendition and on any rendition the publisher did not measure.
+	/// How far this rendition's frames reach the transport behind the broadcast's other
+	/// renditions: a constant offset, either supplied by the publisher or measured as the least
+	/// its frames trailed the others' over a window of a second of media, keeping the largest
+	/// window. Lateness only some frames have, such as B-frame reorder, is left out, since a
+	/// consumer measures it. Absent on a rendition that trails nothing, and on any rendition the
+	/// publisher neither supplied nor measured.
+	///
+	/// A consumer adds a frame duration on top, so a publisher that knows its frames trail by no
+	/// more than their own duration, such as an encoder configured not to reorder or queue, states
+	/// `Some(Duration::ZERO)`. It is never measured, and is omitted on the
+	/// wire like an absent value, which means the same to a consumer. `None` leaves it to
+	/// measurement.
 	///
 	/// A consumer holds `delay + jitter` for this rendition and MUST NOT subtract one rendition's
-	/// `delay` from another's: each is a lifetime maximum, so two need not share an origin. It only
-	/// ever grows over the life of a stream, and is serialized like [`jitter`](Self::jitter).
+	/// `delay` from another's: each is taken against whichever rendition was ahead, so two need not
+	/// share an origin. It only ever grows over the life of a stream, and is serialized like
+	/// [`jitter`](Self::jitter).
 	#[serde_as(as = "MillisCeil")]
-	#[serde(default)]
+	#[serde(default, skip_serializing_if = "crate::catalog::millis::absent")]
 	pub delay: Option<std::time::Duration>,
 }
 
@@ -273,6 +430,7 @@ impl VideoConfig {
 	pub fn new(codec: impl Into<VideoCodec>) -> Self {
 		Self {
 			broadcast: None,
+			track: None,
 			label: None,
 			codec: codec.into(),
 			description: None,
@@ -280,15 +438,64 @@ impl VideoConfig {
 			coded_height: None,
 			display_aspect_width: None,
 			display_aspect_height: None,
+			color: None,
+			projection: None,
+			stereo: None,
+			interlaced: false,
 			bitrate: None,
-			stalled: None,
+			enabled: true,
+			preference: 0,
 			framerate: None,
+			reorder: None,
 			optimize_for_latency: None,
 			container: Container::default(),
 			jitter: None,
 			delay: None,
 		}
 	}
+
+	/// Whether `other` keeps this config's track identity: the fields a consumer cannot change
+	/// without reinitializing its decoder or demuxer (`codec`, `description`, `container`,
+	/// `display_aspect_width`, `display_aspect_height`, and `interlaced`).
+	///
+	/// A track name always means the same content, so a publisher that changes any of them
+	/// publishes under a new name; every other field may update in place. See the draft's
+	/// [Track Identity](https://github.com/moq-dev/moq/blob/main/drafts/draft-lcurley-moq-hang.md#identity).
+	pub fn same_identity(&self, other: &Self) -> bool {
+		self.codec == other.codec
+			&& self.description == other.description
+			&& self.container == other.container
+			&& self.display_aspect_width == other.display_aspect_width
+			&& self.display_aspect_height == other.display_aspect_height
+			&& self.interlaced == other.interlaced
+	}
+}
+
+impl crate::catalog::Entry for VideoConfig {
+	fn check(&self) -> crate::Result<()> {
+		for (field, value) in [
+			("codedWidth", self.coded_width),
+			("codedHeight", self.coded_height),
+			("displayAspectWidth", self.display_aspect_width),
+			("displayAspectHeight", self.display_aspect_height),
+		] {
+			if value == Some(0) {
+				return Err(crate::Error::Zero(field));
+			}
+		}
+		if let Some(projection) = &self.projection {
+			projection.check()?;
+		}
+		Ok(())
+	}
+
+	fn version(&self, id: &str) -> Option<u64> {
+		crate::catalog::renamed_version(self, id)
+	}
+}
+
+fn is_zero(value: &i32) -> bool {
+	*value == 0
 }
 
 #[cfg(test)]
@@ -296,6 +503,66 @@ mod test {
 	use crate::catalog::{Container, H264};
 
 	use super::*;
+
+	#[test]
+	fn reorder_keeps_zero_distinct_from_absent() {
+		let mut config = VideoConfig::new(VideoCodec::VP8);
+		assert!(serde_json::to_value(&config).unwrap().get("reorder").is_none());
+		for depth in [0, 2] {
+			config.reorder = Some(depth);
+			let encoded = serde_json::to_value(&config).unwrap();
+			assert_eq!(encoded["reorder"], depth);
+			let decoded: VideoConfig = serde_json::from_value(encoded).unwrap();
+			assert_eq!(decoded.reorder, Some(depth));
+		}
+	}
+
+	#[test]
+	fn orientation_follows_the_shown_shape() {
+		let sized = |width, height| {
+			let mut config = VideoConfig::new(VideoCodec::VP8);
+			config.coded_width = Some(width);
+			config.coded_height = Some(height);
+			config
+		};
+		let mut video = Video::default();
+		assert_eq!(video.orientation(&sized(1920, 1080)), Some(Orientation::Landscape));
+		assert_eq!(video.orientation(&sized(1080, 1920)), Some(Orientation::Portrait));
+		assert_eq!(video.orientation(&sized(720, 720)), None);
+		assert_eq!(video.orientation(&VideoConfig::new(VideoCodec::VP8)), None);
+
+		// The display aspect ratio, not the coded size, is the picture's shape.
+		let mut anamorphic = sized(1440, 1080);
+		anamorphic.display_aspect_width = Some(9);
+		anamorphic.display_aspect_height = Some(16);
+		assert_eq!(video.orientation(&anamorphic), Some(Orientation::Portrait));
+
+		// Only an odd quarter turn swaps the sides, however the rotation is written.
+		for (rotation, expected) in [
+			(90.0, Orientation::Portrait),
+			(-90.0, Orientation::Portrait),
+			(180.0, Orientation::Landscape),
+			(269.0, Orientation::Portrait),
+			// Halfway rounds the same whichever way round the turn is written.
+			(-45.0, Orientation::Landscape),
+			(315.0, Orientation::Landscape),
+			(-135.0, Orientation::Portrait),
+			(225.0, Orientation::Portrait),
+			// Just under halfway stays under it.
+			(44.99999999999999, Orientation::Landscape),
+			(f64::NAN, Orientation::Landscape),
+		] {
+			video.rotation = Some(rotation);
+			assert_eq!(video.orientation(&sized(1920, 1080)), Some(expected), "{rotation}");
+		}
+
+		// The display size is the shape after rotation, shared by every rendition.
+		video.display = Some(Display {
+			width: 1080,
+			height: 1920,
+		});
+		assert_eq!(video.orientation(&sized(1920, 1080)), Some(Orientation::Portrait));
+	}
 
 	#[test]
 	fn ranked_orders_by_picture_then_bitrate() {
@@ -324,17 +591,26 @@ mod test {
 
 		let names: Vec<_> = video.ranked().map(|(name, _)| name.as_str()).collect();
 		assert_eq!(names, ["f", "d", "e", "c", "b", "a"]);
+
+		// Disabled renditions rank last, so catalog transforms can retain their metadata.
+		video.renditions.get_mut("f").unwrap().enabled = false;
+		let names: Vec<_> = video.ranked().map(|(name, _)| name.as_str()).collect();
+		assert_eq!(names, ["d", "e", "c", "b", "a", "f"]);
+		let names: Vec<_> = video.enabled().map(|(name, _)| name.as_str()).collect();
+		assert_eq!(names, ["d", "e", "c", "b", "a"]);
 	}
 
 	#[test]
-	fn label_round_trips() {
-		let mut config = VideoConfig::new(VideoCodec::VP8);
-		config.label = Some("Main camera".to_string());
-
-		let encoded = serde_json::to_value(&config).expect("failed to encode");
-		assert_eq!(encoded["label"], "Main camera");
-		let decoded: VideoConfig = serde_json::from_value(encoded).expect("failed to decode");
-		assert_eq!(decoded.label.as_deref(), Some("Main camera"));
+	fn disabled_renditions_are_ineligible_until_reenabled() {
+		let mut catalog = Video::default();
+		let config = VideoConfig::new(VideoCodec::VP8);
+		catalog.renditions.insert("track".into(), config);
+		assert_eq!(catalog.enabled().count(), 1);
+		catalog.renditions.get_mut("track").unwrap().enabled = false;
+		assert_eq!(catalog.enabled().count(), 0);
+		assert_eq!(catalog.ranked().count(), 1);
+		catalog.renditions.get_mut("track").unwrap().enabled = true;
+		assert_eq!(catalog.enabled().count(), 1);
 	}
 
 	#[test]
@@ -343,7 +619,7 @@ mod test {
 			profile: 0x64,
 			constraints: 0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		config.display_aspect_width = Some(4);
 		config.display_aspect_height = Some(3);
@@ -357,31 +633,79 @@ mod test {
 	}
 
 	#[test]
-	fn decodes_legacy_display_ratio_keys() {
-		// A catalog serialized by a pre-0.20 publisher used displayRatio*; the
-		// alias keeps the aspect ratio from being silently dropped.
-		let json = serde_json::json!({
-			"codec": "avc1.640028",
-			"displayRatioWidth": 16,
-			"displayRatioHeight": 9,
-		});
-		let config: VideoConfig = serde_json::from_value(json).expect("failed to decode legacy keys");
-		assert_eq!(config.display_aspect_width, Some(16));
-		assert_eq!(config.display_aspect_height, Some(9));
+	fn enabled_is_written_only_when_false() {
+		let mut config = VideoConfig::new(VideoCodec::VP8);
+		let encoded = serde_json::to_value(&config).expect("failed to encode");
+		assert!(encoded.get("enabled").is_none());
+
+		config.enabled = false;
+		let encoded = serde_json::to_value(&config).expect("failed to encode");
+		assert_eq!(encoded["enabled"], false);
+
+		let decoded: VideoConfig = serde_json::from_value(encoded).expect("failed to decode");
+		assert!(!decoded.enabled);
 	}
 
 	#[test]
-	fn stalled_is_optional_and_round_trips() {
+	fn interlaced_is_written_only_when_true() {
 		let mut config = VideoConfig::new(VideoCodec::VP8);
 		let encoded = serde_json::to_value(&config).expect("failed to encode");
-		assert!(encoded.get("stalled").is_none());
+		assert!(encoded.get("interlaced").is_none());
 
-		config.stalled = Some(true);
+		config.interlaced = true;
 		let encoded = serde_json::to_value(&config).expect("failed to encode");
-		assert_eq!(encoded["stalled"], true);
+		assert_eq!(encoded["interlaced"], true);
 
 		let decoded: VideoConfig = serde_json::from_value(encoded).expect("failed to decode");
-		assert_eq!(decoded.stalled, Some(true));
+		assert!(decoded.interlaced);
+	}
+
+	#[test]
+	fn preference_is_written_only_when_nonzero() {
+		let mut config = VideoConfig::new(VideoCodec::VP8);
+		let encoded = serde_json::to_value(&config).expect("failed to encode");
+		assert!(encoded.get("preference").is_none());
+
+		config.preference = -1;
+		let encoded = serde_json::to_value(&config).expect("failed to encode");
+		assert_eq!(encoded["preference"], -1);
+
+		let decoded: VideoConfig = serde_json::from_value(encoded).expect("failed to decode");
+		assert_eq!(decoded.preference, -1);
+	}
+
+	#[test]
+	fn ranked_orders_by_preference_before_picture() {
+		let mut source = VideoConfig::new(VideoCodec::VP8);
+		source.coded_width = Some(640);
+		source.coded_height = Some(360);
+		source.bitrate = Some(500_000);
+
+		let mut fallback = VideoConfig::new(VideoCodec::VP8);
+		fallback.coded_width = Some(1920);
+		fallback.coded_height = Some(1080);
+		fallback.bitrate = Some(6_000_000);
+		fallback.preference = -1;
+
+		let mut video = Video::default();
+		video.insert("a", fallback).unwrap();
+		video.insert("b", source).unwrap();
+
+		let names: Vec<_> = video.ranked().map(|(name, _)| name.as_str()).collect();
+		assert_eq!(names, ["b", "a"]);
+
+		// A disabled source ranks last whatever its preference.
+		video.renditions.get_mut("b").unwrap().enabled = false;
+		let names: Vec<_> = video.ranked().map(|(name, _)| name.as_str()).collect();
+		assert_eq!(names, ["a", "b"]);
+	}
+
+	#[test]
+	fn legacy_stalled_is_ignored() {
+		let json = serde_json::json!({ "codec": "vp8", "stalled": true });
+		let config: VideoConfig = serde_json::from_value(json).expect("failed to decode");
+		assert!(config.enabled);
+		assert!(serde_json::to_value(&config).unwrap().get("stalled").is_none());
 	}
 
 	#[test]
@@ -445,7 +769,7 @@ mod test {
 					profile: 0x64,
 					constraints: 0,
 					level: 0x1f,
-					inline: false,
+					in_band: false,
 				}),
 			)
 			.unwrap();

@@ -1,16 +1,16 @@
 {
   description = "MoQ - Media over QUIC";
 
-  # Release Nix pushes each tagged package to nix.moq.dev, so pin the flake
-  # ref to a tag to get a hit. The `release` branch HEAD is not cached and
-  # builds from source:
-  #   nix run github:moq-dev/moq/moq-relay-v0.17.13#moq-relay --accept-flake-config
-  # Tags cut before Release Nix existed name kixelated.cachix.org instead.
+  # nix.moq.dev caches the default branch's dev shell, along with moq-relay
+  # and moq on x86 Linux, with a 14-day expiry:
+  #   nix run github:moq-dev/moq#moq-relay --accept-flake-config
+  # Release Nix retains tagged packages permanently once a release cut
+  # carries that workflow from main; earlier tags still build from source.
   #
   # --accept-flake-config opts into the nixConfig below for one command. To
   # trust the cache permanently instead, add these settings to nix.conf.
   #
-  # The CI paths expire 30 days after upload, possibly before a path
+  # The CI paths expire 14 days after upload, possibly before a path
   # that depends on them; `fallback` builds whatever is missing instead of
   # failing the substitution.
   nixConfig = {
@@ -22,9 +22,10 @@
   };
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+    # quest's nixpkgs, so every repository's dev shell gets the same C compiler and mbx
+    # shares build scripts, proc-macros, and the crates built on them across repositories.
+    nixpkgs.follows = "quest/nixpkgs";
     flake-utils.url = "github:numtide/flake-utils";
-    crane.url = "github:ipetkov/crane";
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -32,11 +33,18 @@
     # The quest CLI, which also serves the quest guide and skills the stubs in
     # .claude/skills call. Bump the rev to upgrade them.
     quest = {
-      url = "github:kixelated/quest/362489bcf02833d8674cff339463b086442cf92d";
-      inputs.nixpkgs.follows = "nixpkgs";
+      url = "github:kixel-ai/quest";
       inputs.flake-utils.follows = "flake-utils";
-      inputs.crane.follows = "crane";
-      inputs.rust-overlay.follows = "rust-overlay";
+    };
+    # swole, which counts each bench's instructions under the Valgrind its own nixpkgs
+    # pins (`just rs instructions`). A bump that moves that Valgrind, or the library swole
+    # preloads into each counted process, starts new Kixel Quest series, since either can
+    # count differently.
+    swole = {
+      url = "github:kixel-ai/swole";
+      # No `quest` follows: swole's nixpkgs follows its quest, so a bump of moq's quest
+      # would move Valgrind and restart every series.
+      inputs.flake-utils.follows = "flake-utils";
     };
   };
 
@@ -45,7 +53,6 @@
       self,
       nixpkgs,
       flake-utils,
-      crane,
       rust-overlay,
       quest,
       ...
@@ -60,9 +67,10 @@
     {
       nixosModules = {
         moq-relay = import ./nix/modules/moq-relay.nix;
+        github-runner-vm = import ./nix/modules/github-runner-vm.nix;
       };
 
-      overlays.default = import ./nix/overlay.nix { inherit crane; };
+      overlays.default = import ./nix/overlay.nix;
     }
     // eachSupportedSystem (
       system:
@@ -79,7 +87,8 @@
         # string pool 4-byte aligned, which macOS 27's dyld refuses to load, so
         # release-profile proc macros and cdylibs are a coin flip there. The
         # crates still declare their own lower floors (Cargo.toml rust-version).
-        rust-toolchain = pkgs.rust-bin.stable."1.98.1".minimal.override {
+        rust-stable = pkgs.rust-bin.stable."1.98.1".minimal;
+        rust-toolchain = rust-stable.override {
           # `minimal` rather than `default`, which adds 740 MB of offline HTML
           # docs to a closure every CI job downloads.
           extensions = [
@@ -87,14 +96,11 @@
             "clippy"
             "rust-src"
             "rust-analyzer"
-            # llvm-ar/objcopy/objdump for sh/go/package-ffi.sh's bitcode strip,
-            # which must read rustc's own LLVM output.
+            # llvm-cov and llvm-profdata for `just rs coverage`, which must
+            # match rustc's LLVM. cargo-llvm-cov finds them in the sysroot.
             "llvm-tools"
           ];
-          targets = [
-            "wasm32-unknown-unknown"
-          ]
-          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
+          targets = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
             "aarch64-apple-darwin"
           ];
         };
@@ -115,6 +121,23 @@
           }
         );
 
+        # rpm 6.1.0 callocs its string pool without constructing the pool's
+        # std::shared_mutex, so on Darwin any query that builds a dependency
+        # set (--provides, -l) aborts with "mutex lock failed". Backport the
+        # upstream fix for 6.1.0 only, so a bump past it drops the patch on its
+        # own; Linux keeps the cached build.
+        rpm = pkgs.rpm.overrideAttrs (
+          old:
+          pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.isDarwin && old.version == "6.1.0") {
+            patches = (old.patches or [ ]) ++ [
+              (pkgs.fetchpatch {
+                url = "https://github.com/rpm-software-management/rpm/commit/c1fe256483b4802af27c2fe67a31443ac4045bd4.patch";
+                hash = "sha256-Kb9umLIxIJcp8VTx8+kVPTiHLjCiYWQSSqf4tkI1Cl4=";
+              })
+            ];
+          }
+        );
+
         # Rust dependencies
         rustDeps =
           with pkgs;
@@ -131,6 +154,10 @@
             glib
             libressl
             ffmpeg
+            # moq-video's `vpx` feature (VP8/VP9 software decode): libvpx-native-sys
+            # finds it through pkg-config, and `VPX_STATIC` below links the archive
+            # so nothing built here needs libvpx.so at runtime.
+            libvpx
             curl
             # MPEG-TS validation (tsp, tsanalyze) for the ts-compliance harness.
             tsduck
@@ -139,19 +166,27 @@
             cargo-edit
             cargo-semver-checks
             cargo-deny
-            # Per-crate feature matrices (`just rs features`), where workspace
-            # unification would otherwise hide a broken single-crate build.
-            cargo-hack
+            cargo-bloat
+            # The workspace-hack that gives every build one feature set per dependency.
+            cargo-hakari
             cargo-nextest
-            # Browser/WASM bindings (rs/moq-wasm -> @moq/wasm via `just js wasm`).
-            # wasm-bindgen-cli must match the `wasm-bindgen` crate version (the
-            # crate is pinned to nixpkgs' CLI version); bump both together.
-            wasm-bindgen-cli
+            # Sets versions for a release cut; `sh/version.py` needs 0.4.1 or newer.
+            release-plz
+            # Source-based test coverage (`just rs coverage`).
+            # Its LLVM test helpers must read the compiler's profile format.
+            (cargo-llvm-cov.override {
+              rustPlatform = makeRustPlatform {
+                cargo = rust-toolchain;
+                # nixpkgs reads the LLVM its tests use from `rustc.llvmPackages`,
+                # which rust-overlay's toolchain lacks.
+                rustc = rust-toolchain // {
+                  llvmPackages = llvmPackages_22;
+                };
+              };
+            })
           ]
           ++ gstreamerDeps
           ++ pkgs.lib.optionals (!pkgs.stdenv.hostPlatform.isDarwin) [
-            # Marked broken on Darwin in nixpkgs, but builds fine on Linux.
-            pkgs.release-plz
             # cpal's `alsa-sys` (moq-audio `capture` / `playback` features) links
             # libasound on Linux via pkg-config; macOS uses CoreAudio, so no dep
             # there. See `alsaPlugins` below for reaching the default device at
@@ -161,11 +196,17 @@
             # PulseAudio rather than the `pipewire` PCM below. Loaded at runtime
             # only, via `alsaPlugins`.
             pkgs.alsa-plugins
+            # A private clocked null device for native playback tests.
+            (pkgs.lib.getBin pkgs.pulseaudio)
+            # A shared session bus for the concurrent private audio server test.
+            pkgs.dbus
             # moq-video's `pipewire` screen-capture feature: the pipewire crate
             # links libpipewire-0.3 via pkg-config and generates bindings at build
             # time (bindgenHook above provides libclang). Linux-only; macOS uses
             # ScreenCaptureKit.
             pkgs.pipewire
+            # Isolated X11 server for SHM/GetImage capture measurements.
+            pkgs.xvfb-run
           ];
 
         # Where the shell's libasound looks for PCM plugins.
@@ -192,6 +233,8 @@
           bun
           # Only for NPM publishing
           nodejs_24
+          # One browser build for local and CI Playwright checks.
+          playwright-driver.browsers
         ];
 
         # Python dependencies
@@ -247,19 +290,37 @@
         # `cargo metadata` in `just rs check-changed`.
         devTools = with pkgs; [
           jq
+          # Runs the moq.sh installer tests under a strict POSIX shell.
+          dash
+          # Proves the temporary bench relay owns its TCP and UDP sockets.
+          lsof
         ];
 
         # Linters / formatters used by `just check` and `just fix`, which
-        # skip a module whose tools aren't on $PATH. CI sets MOQ_STRICT=1,
+        # skip a module whose tools aren't on $PATH. CI sets CI_STRICT=1,
         # which turns that skip into an error (see the tools map in
         # sh/dispatch.sh), so this list and that one have to stay in step.
-        lintDeps = with pkgs; [
-          shellcheck
-          shfmt
-          actionlint
-          taplo
-          nixfmt
-        ];
+        lintDeps =
+          with pkgs;
+          [
+            shellcheck
+            shfmt
+            actionlint
+            zizmor
+            taplo
+            nixfmt
+            # Formats and lints every Python file; the same version uv.lock pins.
+            ruff
+          ]
+          # Apple's formatter, so `just swift check` checks formatting off macOS
+          # too; the x86_64-linux merge queue is what enforces it. Elsewhere the
+          # check skips: nixpkgs marks the Swift compiler broken on aarch64-linux,
+          # and cache.nixos.org stopped carrying a Darwin swift-format, so a Mac
+          # would compile the whole Swift toolchain for one formatter; macOS uses
+          # Xcode's instead (sh/swift/format.sh).
+          ++ lib.optionals (stdenv.hostPlatform.isLinux && stdenv.hostPlatform.isx86_64) [
+            swift-format
+          ];
 
         # Kotlin wrapper (kt/) toolchain so `just kt check` actually compiles
         # the wrapper and runs :moq:jvmTest instead of silently skipping.
@@ -269,6 +330,8 @@
         ktDeps = with pkgs; [
           jdk17
           gradle_8
+          # `just kt check` fails on Kotlin it would reformat; `just kt fix` applies it.
+          ktfmt
         ];
 
         # uniffi-bindgen-go renders rs/moq-ffi into the generated half of
@@ -276,11 +339,12 @@
         # check` skips itself, which reads as a pass in CI.
         #
         # The tag pairs the generator's own version with the uniffi release it
-        # targets (v0.10.0-kixelated.1+v0.32.0 -> uniffi 0.32), and it only
+        # targets (v0.10.0-kixelated.3+v0.32.0 -> uniffi 0.32), and it only
         # understands metadata emitted by that uniffi, so it moves with the `uniffi`
         # dependency in rs/moq-ffi/Cargo.toml. Five other places name the same
-        # generator version and must be bumped together: the repo and revision
-        # in release-ffi.yml, and the `cargo install` line in
+        # generator version and must be bumped together: the commit the tag
+        # peels to in .github/actions/uniffi-bindgen, which CI jobs outside
+        # the dev shell build, and the `cargo install` line in
         # rs/moq-ffi/build.sh, go/ffi/README.md, sh/go/check.sh, and
         # sh/go/stage.sh.
         #
@@ -288,21 +352,24 @@
         # uniffi 0.32 generator: the metadata encoding changed in 0.32 even
         # though the contract version did not, so v0.7.1+v0.31.0 fails to read a
         # 0.32-built cdylib at all. The fork carries the port, tracked upstream
-        # as NordSecurity/uniffi-bindgen-go#96, and renders an enum error's
-        # exported Display as its Error(). Move back to NordSecurity once they
-        # tag a 0.32 release carrying both.
+        # as NordSecurity/uniffi-bindgen-go#96, renders an enum error's
+        # exported Display as its Error(), destroys an async result whose
+        # context was cancelled as it completed, and renders each call binding's
+        # FFI call once, which cuts its own build from about 15 GB of memory to
+        # under 2 GB. Move back to NordSecurity once they tag a 0.32 release
+        # carrying all four.
         uniffi-bindgen-go = pkgs.rustPlatform.buildRustPackage rec {
           pname = "uniffi-bindgen-go";
-          version = "0.10.0-kixelated.1+v0.32.0";
+          version = "0.10.0-kixelated.3+v0.32.0";
 
           src = pkgs.fetchFromGitHub {
             owner = "kixelated";
             repo = "uniffi-bindgen-go";
             rev = "v${version}";
-            hash = "sha256-0DCIgHt4R5ndtLkeXw/KF500HidB13L2HeuS4eLvLHU=";
+            hash = "sha256-+vg+jvYzsdUjOz5qVsfoDmj78fE5zPajvpPREERATDQ=";
           };
 
-          cargoHash = "sha256-wD+5Ghd4WFFQWAY2PXedXVPG+oPGozG9HbOhXB0fWco=";
+          cargoHash = "sha256-VWLi97JMQjBo3RCJI2rbdTqK4956dcvsiLGq1xVNcl4=";
 
           # The tag is a virtual workspace whose other members are uniffi test
           # fixtures. Building from the root would compile all of them, and CI
@@ -320,6 +387,8 @@
         goDeps = [
           pkgs.go
           uniffi-bindgen-go
+          # `just go audit`, nightly.
+          pkgs.govulncheck
         ];
 
         # uniffi-bindgen-dart renders rs/moq-ffi into dart/moq_ffi. The fork
@@ -328,20 +397,24 @@
         # `-kixelated.N` pre-release so they never collide with upstream's.
         uniffi-bindgen-dart = pkgs.rustPlatform.buildRustPackage rec {
           pname = "uniffi-bindgen-dart";
-          version = "0.3.1-kixelated.5+v0.32.0";
+          version = "0.3.1-kixelated.7+v0.32.0";
 
           src = pkgs.fetchFromGitHub {
             owner = "kixelated";
             repo = "uniffi-dart";
             rev = "v${version}";
-            hash = "sha256-MobLv4aov+ySk3X8bd6Sr5MLiXxCprkoFqEFt5xOerw=";
+            hash = "sha256-uSApyCocEhADWu8Koj5vXIt0fMYQVjnBVKctDWQHqLM=";
           };
 
           # The upstream repository ignores Cargo.lock so cargo installs test
           # the unlocked resolver. Nix still consumes committed lock data.
           cargoLock.lockFile = ./nix/uniffi-dart-Cargo.lock;
-          # Enum fields must use the record's converter name without renaming it.
-          patches = [ ./nix/uniffi-dart-record-error.patch ];
+          # Carry record converter, per-operation cancellation, and negative duration fixes at the source.
+          patches = [
+            ./nix/uniffi-dart-record-error.patch
+            ./nix/uniffi-dart-cancellation.patch
+            ./nix/uniffi-dart-duration-negative.patch
+          ];
           postPatch = ''
             cp ${./nix/uniffi-dart-Cargo.lock} Cargo.lock
           '';
@@ -349,6 +422,53 @@
           cargoBuildFlags = [ "--bin=uniffi_bindgen_dart" ];
           doCheck = false;
         };
+
+        # uniffi-bindgen-cpp renders rs/moq-ffi for the CMake builds of cpp/moq and,
+        # with its C backend, c/moq. Not in nixpkgs, so build it from source;
+        # without it `just check` skips the c and cpp modules, which CI_STRICT
+        # turns into a failure in CI.
+        #
+        # Like uniffi-bindgen-go, the tag pairs the generator's version with the
+        # uniffi release it reads, so it moves with the `uniffi` dependency in
+        # rs/moq-ffi/Cargo.toml. The other places name the same tag and must be
+        # bumped together: the commit the tag peels to in
+        # .github/actions/uniffi-bindgen, which CI jobs outside the dev shell
+        # (Windows among them) build, and the `cargo install` lines in
+        # rs/moq-ffi/build.sh and cpp/moq/README.md.
+        #
+        # This points at a fork of LiveKit's async branch (livekit/uniffi-bindgen-cpp
+        # PR #1): neither LiveKit nor NordSecurity has a uniffi 0.32 generator,
+        # and the fork adds `error_style = "expected"`, `strip_type_prefix`, and
+        # `strip_function_prefix`, which cpp/moq/uniffi.toml turns on, and C
+        # functions for an object's exported traits (`moq_identity_eq`). Its tags
+        # add a `-kixelated.N` pre-release so they never collide with upstream's.
+        # Move back upstream once one tags both.
+        uniffi-bindgen-cpp = pkgs.rustPlatform.buildRustPackage rec {
+          pname = "uniffi-bindgen-cpp";
+          version = "0.11.0-kixelated.8+v0.32.2";
+
+          src = pkgs.fetchFromGitHub {
+            owner = "kixelated";
+            repo = "uniffi-bindgen-cpp";
+            rev = "v${version}";
+            hash = "sha256-ziqwP54PsSOmOzZXax6WZDtrnEtwzyMhTHD1g7aPraM=";
+          };
+
+          cargoHash = "sha256-jWMxmzxU815OhdDnoVfIdOkOC+HijX/gs6BOdDIDTyY=";
+
+          # The workspace's other member is the fixture crate, which pulls the
+          # uniffi examples in from git; build only the generator.
+          buildAndTestSubdir = "bindgen";
+
+          # The upstream tests generate fixtures and compile them with CMake,
+          # which is a lot of build for a binary we only invoke.
+          doCheck = false;
+        };
+
+        # C++ binding generator; CMake comes from rustDeps and the compiler from stdenv.
+        cppDeps = [
+          uniffi-bindgen-cpp
+        ];
 
         # Dart bindings plus the pinned external generator.
         dartDeps = [
@@ -415,6 +535,7 @@
             # too. Same 0.8.2 that obs-deps carries.
             simde
             qt6.qtbase
+            # clang-format, for the plugin and the c/ and cpp/moq packages.
             clang-tools
             gersemi
           ]
@@ -465,7 +586,10 @@
             moq-gst
             ;
 
-          inherit uniffi-bindgen-dart;
+          inherit uniffi-bindgen-cpp uniffi-bindgen-dart;
+
+          # The @moq/libav npm package, which js/libav/build.ts copies into js/libav/dist.
+          moq-libav = pkgs.callPackage ./js/libav/package.nix { };
 
           # The quest CLI alone, so quest.yml can validate the tree without
           # realising the whole dev shell.
@@ -491,6 +615,64 @@
         legacyPackages = {
           inherit (pkgs) gst_all_1;
 
+          # Nightly conformance needs both pinned Moxygen endpoints. Keep this
+          # C++ dependency build out of the default shell and flake checks.
+          moxygen = pkgs.callPackage ./nix/moxygen.nix { };
+
+          runner-userns-profile = import ./nix/runner/unshare.nix { inherit pkgs; };
+
+          # Nightly `just test route-proof` type-checks the route rule's convergence
+          # proof. Its own Agda pin, so neither the dev shell nor `nix flake check`
+          # fetches it.
+          route-proof = import ./nix/route-proof.nix { inherit system; };
+
+          # Nightly `just rs verify` proves kio's log and moq-net's timestamp
+          # arithmetic with Verus. Its own toolchain
+          # pin (nix/verus.nix), so neither the dev shell nor `nix flake check`
+          # fetches it; Linux only, as Verus's release is.
+          verus = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
+            let
+              verus = pkgs.callPackage ./nix/verus.nix { inherit (pkgs) rust-bin; };
+            in
+            pkgs.mkShell {
+              packages = [
+                verus
+                verus.toolchain
+                pkgs.just
+              ];
+            }
+          );
+
+          # The QUIC Interop Runner's host tools (`just test quic-interop`): tshark
+          # reads its pcaps, OpenSSL makes its certificates (the dev shell's LibreSSL
+          # has no config for them), and Compose drives Podman where Docker's plugin is
+          # absent. Kept out of the dev shell, which every CI job downloads.
+          quic-interop = pkgs.buildEnv {
+            name = "quic-interop-tools";
+            paths = [
+              pkgs.docker-compose
+              pkgs.openssl
+              pkgs.wireshark-cli
+            ];
+          };
+
+          # The gate's `just rs send-depth` proves moq-net's Send futures on it.
+          # Pinned so a toolchain release alone never fails that check;
+          # bump it on purpose, like the stable toolchain above. Kept out of
+          # the dev shell, which every CI job downloads.
+          rust-nightly = pkgs.rust-bin.nightly."2026-10-18".minimal;
+
+          # The gate's `just rs cross-lint` runs clippy for the macOS and Windows
+          # targets from Linux with it: the dev shell's compiler plus those
+          # targets' std, kept out of the dev shell, which every CI job downloads.
+          rust-cross = rust-stable.override {
+            extensions = [ "clippy" ];
+            targets = [
+              "aarch64-apple-darwin"
+              "x86_64-pc-windows-msvc"
+            ];
+          };
+
           # `nix develop .#obs`: the default shell plus obs-studio, which linking
           # the plugin on Linux needs (`just obs build`, `just obs ci`). Kept out
           # of the default shell because it pulls in ~3 GB (CEF, mostly) that
@@ -513,9 +695,16 @@
             ++ obsDeps
             ++ ktDeps
             ++ goDeps
+            ++ cppDeps
             ++ dartDeps
             ++ devTools
-            ++ [ quest-cli ];
+            ++ [ quest-cli ]
+            # `just bench-profile`: perf records relay waits and CPU stacks, and
+            # jemalloc's jeprof symbolizes heap snapshots.
+            ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+              pkgs.perf
+              pkgs.jemalloc
+            ];
 
           # jemalloc's configure uses -O0 test builds, which conflict with
           # Nix's _FORTIFY_SOURCE hardening (requires -O).
@@ -525,60 +714,142 @@
           # host had, which shadows the Cargo shim `mbx setup` installs. Put it
           # back in front, so a bare `cargo` in this shell reaches the same
           # wrapper it reaches outside. `setup --status` is what knows where
-          # that shim lives; it exits non-zero when there is none, which is
-          # every machine that made a different caching choice.
+          # that shim lives, naming it on its first line even when it is
+          # missing. Its exit code is no guide: it also fails over unrelated
+          # setup, such as a rust-analyzer config `mbx setup` never wrote, so
+          # only the shim existing decides.
           #
           # CI included: `.github/actions/rust-cache` runs `mbx setup` so this
           # finds a shim there too. That is the only way mbx reaches a build
           # that spawns Cargo itself, which release-plz does.
           shellHook = ''
-            if status=$(mbx setup --status 2>/dev/null); then
-              shim=$(printf '%s\n' "$status" | sed -n '1s/.*: //p')
-              if [ -x "$shim" ]; then
-                export PATH="$(dirname "$shim"):$PATH"
-              fi
+            # `nix develop` points TMPDIR at a fresh nix-shell.* dir that it
+            # never removes. Drop it and keep the caller's TMPDIR, as nix-direnv
+            # does, so nothing piles up there.
+            if [[ ''${NIX_BUILD_TOP-} == */nix-shell.* && -d $NIX_BUILD_TOP ]]; then
+              rm -rf "$NIX_BUILD_TOP"
+              export TMPDIR=''${NIX_BUILD_TOP%/*}
+              unset NIX_BUILD_TOP TMP TEMP TEMPDIR
             fi
+
+            status=$(mbx setup --status 2>/dev/null || true)
+            shim=$(printf '%s\n' "$status" | sed -n '1s/.*: //p')
+            if [ -x "$shim" ]; then
+              export PATH="$(dirname "$shim"):$PATH"
+            fi
+
+            # Skills also invoke quest directly, so keep it ahead of host installs.
+            export PATH="${quest-cli}/bin:$PATH"
+
+            # Each nested shell (direnv, then `nix develop`, then another
+            # inside a gate) prepends this shell's ~160 store paths again,
+            # about 10 KB. mbx copies PATH into two variables at ~3.6 times
+            # its size, and Linux rejects any one variable over 128 KiB, so
+            # four nested shells failed every Cargo launch with E2BIG. Keep
+            # each directory's first entry only: lookups resolve as before.
+            PATH=$(printf '%s' "$PATH" | awk -v RS=: '!seen[$0]++ { printf "%s%s", sep, $0; sep = ":" }')
           '';
 
-          env = {
-            # What sh/dispatch.sh checks before a scoped `just check` or `just
-            # fix`. IN_NIX_SHELL would also pass inside another project's shell.
-            MOQ_DEV_SHELL = "1";
+          # moq binaries reject any MOQ_* variable they don't read, so the
+          # shell must export none.
+          env =
+            let
+              vars = {
+                # What sh/dispatch.sh checks before a scoped `just check` or `just
+                # fix`. IN_NIX_SHELL would also pass inside another project's shell.
+                IN_MOQ_DEV_SHELL = "1";
 
-            # Where `just obs compile` and `just obs test` look for libobs. Set
-            # on every platform so the plugin type-checks against the pinned OBS
-            # release everywhere, rather than whatever the host happens to have.
-            OBS_INCLUDE_DIR = "${obs-headers}/include/obs";
+                # Without it, stdenv links every binary with an RPATH to
+                # `<checkout>/outputs/out/lib`, which never exists, so the same
+                # code built in two checkouts differs by its path and counts
+                # different instructions (quest/m3/repeatable-instruction-counts.md).
+                NIX_NO_SELF_RPATH = "1";
 
-            # What `just obs check` compares the two in-repo OBS pins against.
-            # Exported rather than read back out of nix, so the guard costs a
-            # variable lookup instead of a nested evaluation of this flake.
-            OBS_LINKED_VERSION = obs-linked-version;
-          }
-          // pkgs.lib.optionalAttrs (!pkgs.stdenv.hostPlatform.isDarwin) {
-            ALSA_PLUGIN_DIR = "${alsaPlugins}/lib/alsa-lib";
-          };
+                # Local launchers need the exact build without evaluating the flake again.
+                # QUEST_* belongs to quest itself.
+                DEV_SHELL_QUEST = "${quest-cli}/bin/quest";
+
+                PLAYWRIGHT_BROWSERS_PATH = "${pkgs.playwright-driver.browsers}";
+                PLAYWRIGHT_VERSION = pkgs.playwright-driver.version;
+                PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS = "true";
+
+                # Where `just obs compile` and `just obs test` look for libobs. Set
+                # on every platform so the plugin type-checks against the pinned OBS
+                # release everywhere, rather than whatever the host happens to have.
+                OBS_INCLUDE_DIR = "${obs-headers}/include/obs";
+
+                # What `just obs check` compares the two in-repo OBS pins against.
+                # Exported rather than read back out of nix, so the guard costs a
+                # variable lookup instead of a nested evaluation of this flake.
+                OBS_LINKED_VERSION = obs-linked-version;
+
+                # Link libvpx statically for moq-video's `vpx` feature, the shape the
+                # quest ships: no system codec library at runtime.
+                VPX_STATIC = "1";
+              }
+              // pkgs.lib.optionalAttrs (!pkgs.stdenv.hostPlatform.isDarwin) {
+                ALSA_PLUGIN_DIR = "${alsaPlugins}/lib/alsa-lib";
+                # Firefox loads these at runtime; harness.ts exposes them only to its process.
+                PLAYWRIGHT_FIREFOX_LIBRARY_PATH = pkgs.lib.makeLibraryPath [
+                  pkgs.ffmpeg
+                  pkgs.libpulseaudio
+                ];
+              };
+              moq = builtins.filter (pkgs.lib.hasPrefix "MOQ_") (builtins.attrNames vars);
+            in
+            assert pkgs.lib.assertMsg (
+              moq == [ ]
+            ) "dev shell must not export MOQ_* (moq binaries reject them): ${toString moq}";
+            vars;
         };
 
         formatter = pkgs.nixfmt-tree;
 
         # Heavy Rust CI (clippy / doc / test) runs via `just check` and `just
         # test` (see rs/justfile), reaching mbx through the Cargo shim the dev
-        # shell puts on PATH. Neither path goes through crane.
-        # `nix flake check` is kept -- it still validates flake eval + builds the
-        # dev shell -- but no longer compiles the workspace, so it's cheap
-        # enough that `just check` runs it on any Nix/Rust input change. Release
-        # artifacts still build via crane `buildPackage` (see `packages` above /
-        # release-*.yml).
+        # shell puts on PATH. `nix flake check` validates flake eval and builds
+        # the checks below; the dispatcher runs it for Nix and packaging
+        # inputs. Release artifacts build per crate (nix/crates.nix).
         #
         # Which compiler cache those runs get is a workflow concern
         # (`.github/actions/rust-cache`); nothing here configures it.
         checks = {
-          package-source-assets = pkgs.runCommand "package-source-assets" { } ''
-            test -f "${overlayPkgs.moq-boy.src}/rs/moq-video/src/frame/nv12_resize.ptx"
-            touch "$out"
-          '';
-        };
+          # The per-crate source filter keeps what moq-video embeds.
+          package-source-assets =
+            let
+              moq-video = pkgs.lib.findFirst (
+                crate: crate.crateName == "moq-video"
+              ) (throw "moq-boy links no moq-video") overlayPkgs.moq-boy.completeDeps;
+            in
+            pkgs.runCommand "package-source-assets" { } ''
+                test -f "${moq-video.src}/src/frame/nv12_resize.ptx"
+              touch "$out"
+            '';
+
+          # nix/target-features.nix matches what the pinned rustc enables.
+          rust-target-features =
+            let
+              table = import ./nix/target-features.nix;
+              lines = pkgs.lib.concatStringsSep "\n" (
+                pkgs.lib.mapAttrsToList (t: fs: "${t} ${pkgs.lib.concatStringsSep "," fs}") table
+              );
+            in
+            pkgs.runCommand "rust-target-features" { nativeBuildInputs = [ rust-stable ]; } ''
+              while read -r target want; do
+                got=$(rustc --print cfg --target "$target" | sed -n 's/^target_feature="\(.*\)"$/\1/p' | sort | paste -sd,)
+                if [ "$got" != "$want" ]; then
+                  echo "nix/target-features.nix: $target lists $want, rustc enables $got" >&2
+                  exit 1
+                fi
+              done <<'EOF'
+              ${lines}
+              EOF
+              touch "$out"
+            '';
+        }
+        // pkgs.lib.optionalAttrs (system == "x86_64-linux") (
+          import ./nix/runner/checks.nix { inherit pkgs; }
+        );
       }
     );
 }

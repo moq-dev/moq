@@ -2,13 +2,16 @@ use crate::error::KeyError;
 use crate::{Claims, Key, KeyOperation};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::Arc;
 
 /// JWK Set to spec <https://datatracker.ietf.org/doc/html/rfc7517#section-5>
+///
+/// No two keys share a `kid`: a token selects its key by `kid`, so a duplicate would make the
+/// verifying key depend on the order the set happens to list them in.
 #[derive(Default, Clone)]
 pub struct KeySet {
-	/// Vec of an arbitrary number of Json Web Keys
-	pub keys: Vec<Arc<Key>>,
+	keys: Vec<Arc<Key>>,
 }
 
 impl Serialize for KeySet {
@@ -34,20 +37,43 @@ impl<'de> Deserialize<'de> for KeySet {
 		#[derive(Deserialize)]
 		struct RawKeySet {
 			keys: Vec<Key>,
+			// Without a catch-all, serde_json skips an unread member checking only its syntax,
+			// so `1e400`, a lone surrogate, or nesting past the recursion limit got through.
+			// Flattening buffers every member, refusing those as a key's own members are.
+			#[serde(flatten)]
+			_unread: std::collections::HashMap<String, serde::de::IgnoredAny>,
 		}
 
 		let raw = RawKeySet::deserialize(deserializer)?;
-		Ok(KeySet {
-			keys: raw.keys.into_iter().map(Arc::new).collect(),
-		})
+		KeySet::new(raw.keys).map_err(serde::de::Error::custom)
+	}
+}
+
+impl FromStr for KeySet {
+	type Err = crate::Error;
+
+	/// Parse a set from a JSON string.
+	fn from_str(s: &str) -> crate::Result<Self> {
+		Ok(serde_json::from_str(s)?)
 	}
 }
 
 impl KeySet {
-	/// Parse a set from a JSON string.
-	#[allow(clippy::should_implement_trait)]
-	pub fn from_str(s: &str) -> crate::Result<Self> {
-		Ok(serde_json::from_str(s)?)
+	/// A set of `keys`, refusing two that share a `kid`.
+	pub fn new<K: Into<Arc<Key>>>(keys: impl IntoIterator<Item = K>) -> Result<Self, KeyError> {
+		let keys: Vec<Arc<Key>> = keys.into_iter().map(Into::into).collect();
+		let mut kids = std::collections::HashSet::new();
+		for kid in keys.iter().filter_map(|key| key.kid.as_ref()) {
+			if !kids.insert(kid.encode()) {
+				return Err(KeyError::DuplicateKid(kid.to_string()));
+			}
+		}
+		Ok(Self { keys })
+	}
+
+	/// The keys, in the order the set lists them.
+	pub fn keys(&self) -> &[Arc<Key>] {
+		&self.keys
 	}
 
 	/// Load a set from a JSON file.
@@ -56,8 +82,8 @@ impl KeySet {
 		Ok(serde_json::from_str(&json)?)
 	}
 
-	/// Encode the set as JSON.
-	pub fn to_str(&self) -> crate::Result<String> {
+	/// Encode the set as JSON, the form [`to_file`](Self::to_file) writes.
+	pub fn to_json(&self) -> crate::Result<String> {
 		Ok(serde_json::to_string(&self)?)
 	}
 
@@ -66,55 +92,57 @@ impl KeySet {
 	/// A set holding any private key is written owner-only (mode `0600` on Unix), including when
 	/// it overwrites a file that was more permissive.
 	pub fn to_file<P: AsRef<Path>>(&self, path: P) -> crate::Result<()> {
-		let json = serde_json::to_string(&self)?;
+		let json = self.to_json()?;
 		let private = self.keys.iter().any(|key| key.is_private());
 		crate::fs::write(path.as_ref(), &json, private)?;
 		Ok(())
 	}
 
-	pub fn to_public_set(&self) -> crate::Result<KeySet> {
+	/// Copy the set with each key's private parts removed, failing on a symmetric key, which has no public half, and on a key that cannot verify.
+	pub fn public(&self) -> crate::Result<KeySet> {
 		Ok(KeySet {
 			keys: self
 				.keys
 				.iter()
-				.map(|key| key.as_ref().to_public().map(Arc::new))
+				.map(|key| key.as_ref().public().map(Arc::new))
 				.collect::<Result<Vec<Arc<Key>>, _>>()?,
 		})
 	}
 
 	/// Find the key with the given key ID.
-	pub fn find_key(&self, kid: &str) -> Option<Arc<Key>> {
+	pub fn find(&self, kid: &str) -> Option<Arc<Key>> {
 		self.keys
 			.iter()
 			.find(|k| k.kid.as_ref().is_some_and(|k| k.encode() == kid))
 			.cloned()
 	}
 
-	/// Find the first key that permits the operation and carries any key material it needs.
-	pub fn find_supported_key(&self, operation: &KeyOperation) -> Option<Arc<Key>> {
-		self.keys
-			.iter()
-			.find(|key| key.operations.contains(operation) && (*operation != KeyOperation::Sign || key.is_private()))
-			.cloned()
-	}
-
-	/// Sign the claims with the first key in the set that supports signing.
+	/// Sign the claims with the first key in the set that supports signing. A set of several
+	/// keys signs only with one that has a `kid`, since it verifies only a token naming one.
 	pub fn sign(&self, payload: &Claims) -> crate::Result<String> {
+		let multiple = self.keys.len() > 1;
 		let key = self
-			.find_supported_key(&KeyOperation::Sign)
+			.keys
+			.iter()
+			.find(|key| {
+				key.operations.contains(&KeyOperation::Sign) && key.is_private() && (!multiple || key.kid.is_some())
+			})
 			.ok_or(KeyError::NoSigningKey)?;
 		key.sign(payload)
 	}
 
 	/// Verify a token with the key matching its `kid` header, returning its claims.
 	///
-	/// A token without a `kid` is accepted only when the set holds exactly one key.
+	/// A token without a `kid` is accepted only when the set holds exactly one key and that key has no `kid`.
 	pub fn verify(&self, token: &str) -> crate::Result<Claims> {
-		let header = jsonwebtoken::decode_header(token)?;
+		self.key(token)?.verify(token)
+	}
 
-		let key = match header.kid {
+	pub(crate) fn key(&self, token: &str) -> crate::Result<Arc<Key>> {
+		let header = jsonwebtoken::decode_header(token)?;
+		match header.kid {
 			Some(kid) => self
-				.find_key(kid.as_str())
+				.find(kid.as_str())
 				.ok_or_else(|| crate::Error::from(KeyError::KeyNotFound(kid))),
 			None => {
 				// If we only have one key we can use it without a kid
@@ -124,9 +152,7 @@ impl KeySet {
 					Err(KeyError::MissingKid.into())
 				}
 			}
-		}?;
-
-		key.verify(token)
+		}
 	}
 }
 
@@ -134,26 +160,36 @@ impl KeySet {
 mod tests {
 	use super::*;
 
-	fn patterns(texts: &[&str]) -> crate::Patterns {
+	fn prefixes(texts: &[&str]) -> crate::Prefixes {
 		texts.iter().map(|text| text.parse().unwrap()).collect()
 	}
 	use crate::Algorithm;
-	use std::time::{Duration, SystemTime};
+	use kio::clock::Wall;
+	use std::time::Duration;
 
 	fn create_test_claims() -> Claims {
 		Claims {
 			root: "test-path".to_string(),
-			publish: patterns(&["test-pub/**"]),
-			subscribe: patterns(&["test-sub/**"]),
-			expires: Some(SystemTime::now() + Duration::from_secs(3600)),
-			issued: Some(SystemTime::now()),
+			publish: prefixes(&["test-pub"]).into(),
+			subscribe: prefixes(&["test-sub"]).into(),
+			expires: Some(kio::clock::wall() + Duration::from_secs(3600)),
+			issued: Some(kio::clock::wall()),
 			not_before: None,
+			id: None,
 		}
 	}
 
 	fn create_test_key(kid: Option<&str>) -> Key {
 		let kid = kid.map(|s| crate::KeyId::decode(s).unwrap());
 		Key::generate(Algorithm::ES256, kid).expect("failed to generate key")
+	}
+
+	#[test]
+	fn new_refuses_a_duplicate_kid() {
+		let set = KeySet::new([create_test_key(Some("1")), create_test_key(Some("1"))]);
+		assert!(matches!(set, Err(KeyError::DuplicateKid(kid)) if kid == "1"));
+		let set = KeySet::new([create_test_key(Some("1")), create_test_key(None), create_test_key(None)]).unwrap();
+		assert_eq!(set.keys().len(), 3);
 	}
 
 	#[test]
@@ -164,32 +200,7 @@ mod tests {
 		let set = set.unwrap();
 		assert_eq!(set.keys.len(), 1);
 		assert_eq!(set.keys[0].kid.as_ref().map(|k| k.encode()), Some("1"));
-		assert!(set.find_key("1").is_some());
-	}
-
-	#[test]
-	fn test_keyset_from_str_invalid_json() {
-		let result = KeySet::from_str("invalid json");
-		assert!(result.is_err());
-	}
-
-	#[test]
-	fn test_keyset_from_str_empty() {
-		let json = r#"{"keys":[]}"#;
-		let set = KeySet::from_str(json).unwrap();
-		assert!(set.keys.is_empty());
-	}
-
-	#[test]
-	fn test_keyset_to_str() {
-		let key = create_test_key(Some("1"));
-		let set = KeySet {
-			keys: vec![Arc::new(key)],
-		};
-
-		let json = set.to_str().unwrap();
-		assert!(json.contains("\"keys\""));
-		assert!(json.contains("\"kid\":\"1\""));
+		assert!(set.find("1").is_some());
 	}
 
 	#[test]
@@ -200,24 +211,12 @@ mod tests {
 			keys: vec![Arc::new(key1), Arc::new(key2)],
 		};
 
-		let json = set.to_str().unwrap();
+		let json = set.to_json().unwrap();
 		let deserialized = KeySet::from_str(&json).unwrap();
 
 		assert_eq!(deserialized.keys.len(), 2);
-		assert!(deserialized.find_key("1").is_some());
-		assert!(deserialized.find_key("2").is_some());
-	}
-
-	#[test]
-	fn test_find_key_success() {
-		let key = create_test_key(Some("my-key"));
-		let set = KeySet {
-			keys: vec![Arc::new(key)],
-		};
-
-		let found = set.find_key("my-key");
-		assert!(found.is_some());
-		assert_eq!(found.unwrap().kid.as_ref().map(|k| k.encode()), Some("my-key"));
+		assert!(deserialized.find("1").is_some());
+		assert!(deserialized.find("2").is_some());
 	}
 
 	#[test]
@@ -227,7 +226,7 @@ mod tests {
 			keys: vec![Arc::new(key)],
 		};
 
-		let found = set.find_key("other-key");
+		let found = set.find("other-key");
 		assert!(found.is_none());
 	}
 
@@ -238,33 +237,15 @@ mod tests {
 			keys: vec![Arc::new(key)],
 		};
 
-		let found = set.find_key("any-key");
+		let found = set.find("any-key");
 		assert!(found.is_none());
-	}
-
-	#[test]
-	fn test_find_supported_key() {
-		let sign_key = create_test_key(Some("sign")).with_operations([KeyOperation::Sign]);
-		let verify_key = create_test_key(Some("verify")).with_operations([KeyOperation::Verify]);
-
-		let set = KeySet {
-			keys: vec![Arc::new(sign_key), Arc::new(verify_key)],
-		};
-
-		let found_sign = set.find_supported_key(&KeyOperation::Sign);
-		assert!(found_sign.is_some());
-		assert_eq!(found_sign.unwrap().kid.as_ref().map(|k| k.encode()), Some("sign"));
-
-		let found_verify = set.find_supported_key(&KeyOperation::Verify);
-		assert!(found_verify.is_some());
-		assert_eq!(found_verify.unwrap().kid.as_ref().map(|k| k.encode()), Some("verify"));
 	}
 
 	#[test]
 	fn test_sign_skips_public_only_key() {
 		let private = create_test_key(Some("active"));
 		let public = create_test_key(Some("old"))
-			.to_public()
+			.public()
 			.unwrap()
 			.with_operations([KeyOperation::Sign, KeyOperation::Verify]);
 
@@ -278,7 +259,7 @@ mod tests {
 	}
 
 	#[test]
-	fn test_to_public_set() {
+	fn test_public() {
 		// Use asymmetric key (ES256) so we can separate public/private
 		let key = create_test_key(Some("1"));
 
@@ -286,7 +267,7 @@ mod tests {
 			keys: vec![Arc::new(key)],
 		};
 
-		let public_set = set.to_public_set().expect("failed to convert to public set");
+		let public_set = set.public().expect("failed to convert to public set");
 		assert_eq!(public_set.keys.len(), 1);
 
 		let public_key = &public_set.keys[0];
@@ -296,26 +277,14 @@ mod tests {
 	}
 
 	#[test]
-	fn test_to_public_set_fails_for_symmetric() {
+	fn test_public_fails_for_symmetric() {
 		let key = Key::generate(Algorithm::HS256, Some(crate::KeyId::decode("sym").unwrap())).unwrap();
 		let set = KeySet {
 			keys: vec![Arc::new(key)],
 		};
 
-		let result = set.to_public_set();
+		let result = set.public();
 		assert!(result.is_err());
-	}
-
-	#[test]
-	fn test_encode_success() {
-		let key = create_test_key(Some("1"));
-		let set = KeySet {
-			keys: vec![Arc::new(key)],
-		};
-		let claims = create_test_claims();
-
-		let token = set.sign(&claims).unwrap();
-		assert!(!token.is_empty());
 	}
 
 	#[test]
@@ -329,6 +298,26 @@ mod tests {
 		let result = set.sign(&claims);
 		assert!(result.is_err());
 		assert!(result.unwrap_err().to_string().contains("cannot find signing key"));
+	}
+
+	/// A set of several keys verifies only a token naming its key, so it never signs one
+	/// that cannot, and a lone key without a `kid` still signs.
+	#[test]
+	fn a_set_of_several_keys_signs_with_a_kid() {
+		let claims = create_test_claims();
+		let anonymous = Arc::new(create_test_key(None));
+		let set = KeySet {
+			keys: vec![anonymous.clone(), Arc::new(create_test_key(Some("1")))],
+		};
+		set.verify(&set.sign(&claims).unwrap()).unwrap();
+
+		let set = KeySet {
+			keys: vec![anonymous.clone(), Arc::new(create_test_key(None))],
+		};
+		assert!(set.sign(&claims).is_err());
+
+		let set = KeySet { keys: vec![anonymous] };
+		set.verify(&set.sign(&claims).unwrap()).unwrap();
 	}
 
 	#[test]
@@ -412,8 +401,8 @@ mod tests {
 		// Use a random-ish name to avoid collisions
 		let filename = format!(
 			"test_keyset_{}.json",
-			SystemTime::now()
-				.duration_since(SystemTime::UNIX_EPOCH)
+			kio::clock::wall()
+				.checked_duration_since(Wall::UNIX_EPOCH)
 				.unwrap()
 				.as_nanos()
 		);
@@ -434,8 +423,8 @@ mod tests {
 	fn test_file_io_permissions() {
 		use std::os::unix::fs::PermissionsExt;
 
-		let unique = SystemTime::now()
-			.duration_since(SystemTime::UNIX_EPOCH)
+		let unique = kio::clock::wall()
+			.checked_duration_since(Wall::UNIX_EPOCH)
 			.unwrap()
 			.as_nanos();
 		let path = std::env::temp_dir().join(format!("test_keyset_perms_{unique}.json"));

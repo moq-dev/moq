@@ -14,6 +14,7 @@ type Job = {
 	needs?: string[];
 	environment?: string | { name?: string };
 	with?: Record<string, string | boolean>;
+	steps?: { id?: string; if?: string }[];
 };
 type Workflow = { on: Record<string, unknown>; jobs: Record<string, Job> };
 
@@ -50,19 +51,20 @@ test("tag runs reach their publishers without workflow_run", async () => {
 	// Nightly's, sets the call's publish input. A dispatch names a tag and runs
 	// on `release`, a ref the `publish` Environment admits.
 	const shared = await read("release-shared-ffi");
-	expect(shared.jobs["kotlin-lib"]).toBeUndefined();
 	expect(shared.jobs.kotlin.with).toEqual({ "reuse-native": true, publish: "${{ github.event_name == 'push' }}" });
+	// The publish Environment's signing and maven.moq.dev keys reach a called workflow only this way.
+	expect(shared.jobs.kotlin.secrets).toBe("inherit");
 	const ffi = await read("release-kt-ffi");
 	expect(Object.keys(ffi.on).sort()).toEqual(["workflow_call", "workflow_dispatch"]);
 	expect(ffi.jobs.package.environment).toBe("${{ needs.source.outputs.publish == 'true' && 'publish' || '' }}");
 	expect(ffi.jobs.publish.environment).toBe("publish");
 	expect(ffi.jobs.publish.if).toBe("needs.source.outputs.publish == 'true'");
 	const kt = await read("release-kt-lib");
-	expect(kt.on.workflow_run).toBeUndefined();
-	// A call inherits its caller's event and ref; its dry-run input, not the
-	// event, keeps it from publishing.
-	expect(kt.jobs.publish.if).toBe("${{ !inputs.dry-run }}");
-	// Every maven.moq.dev writer shares one concurrency group.
+	// Only `release`'s push or dispatch runs it: no caller can lend it another
+	// event, and its staging job publishes only from `release`.
+	expect(Object.keys(kt.on).sort()).toEqual(["push", "workflow_dispatch"]);
+	expect(kt.jobs.package.if).toStartWith("github.ref == 'refs/heads/release' &&");
+	// Every maven.moq.dev writer shares one queue, so none drops another's version.
 	for (const job of [ffi.jobs.publish, kt.jobs.publish]) {
 		expect((job as { concurrency?: { group?: string } }).concurrency?.group).toBe("maven-moq-dev");
 	}
@@ -77,6 +79,20 @@ test("release dispatches name a release ref", async () => {
 	expect(dispatches).toEqual([
 		'gh workflow run apt-repo.yml --ref release -f "tag=$TAG"',
 		'gh workflow run rpm-repo.yml --ref release -f "tag=$TAG"',
+		"gh workflow run moq-sh.yml --ref release",
 		'gh workflow run release-winget.yml --ref "$TAG"',
 	]);
+});
+
+test("Python release retries share the release ref and FFI gates with pushes", async () => {
+	const workflow = await read("release-py");
+	expect(Object.keys(workflow.on)).toContain("workflow_dispatch");
+	const build = workflow.jobs.build;
+	expect(build.if?.replace(/\s+/g, " ")).toContain(
+		"(github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/release'",
+	);
+	for (const id of ["ffi-gate", "ffi-pypi"]) {
+		const step = build.steps?.find((step) => step.id === id);
+		expect(step?.if).toContain("github.event_name != 'workflow_run'");
+	}
 });

@@ -1,19 +1,25 @@
-//! Cost of one merged traffic frame from [`moq_stats::aggregate`], swept over live nodes and
-//! nodes that have come and gone.
+//! Cost of one merged bucket frame from [`moq_stats::aggregate`], swept over live nodes and
+//! nodes that have come and gone, with and without the grace that folds departed nodes away.
+//! Compare steady nodes with live nodes that resumed after their open pairs were closed.
 //!
-//! Each node reports the same broadcast paths, like a restarted node under a new name. This
-//! aggregate keeps every departed node's totals, so it also pays for every departed node on each
-//! frame.
+//! Each node reports the same broadcast paths, like a restarted node under a new name. A bounded
+//! aggregate's cost follows the live nodes; an unbounded one (`grace` never elapsing) also pays for
+//! every departed node on each frame. Time is paused, so the churn ages past the grace instantly.
 //!
 //! Run `cargo bench -p moq-stats --bench aggregate` and compare the table across revisions.
 
-// Custom timings measure the real time the work took, not the ambient clock.
-#![allow(clippy::disallowed_methods)]
+#![expect(
+	clippy::disallowed_methods,
+	clippy::disallowed_types,
+	reason = "custom timings measure the real time the work took, not the ambient clock"
+)]
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use moq_net::origin;
-use moq_stats::{Role, Tier, Traffic, TrafficFrame, aggregate, traffic_track};
+use moq_net::stats::Traffic;
+use moq_stats::{Bucket, aggregate, bucket_track};
 
 /// Broadcast paths each node reports.
 const KEYS: usize = 16;
@@ -21,68 +27,106 @@ const KEYS: usize = 16;
 /// Frames measured per configuration, after one warm-up frame.
 const FRAMES: u32 = 64;
 
-/// A hand-published node stats broadcast with a default-tier publisher traffic track.
+/// The grace configured when folding; the churn ages past it before measuring.
+const GRACE: Duration = Duration::from_secs(1);
+
+/// A bucket frame as the producer writes it.
+#[derive(serde::Serialize)]
+struct Body {
+	epoch: String,
+	tiers: BTreeMap<String, Bucket>,
+}
+
+/// A hand-published node stats broadcast with one bucket track carrying
+/// default-tier egress.
 struct Node {
-	/// Held so the node stays announced until dropped.
-	_source: moq_net::broadcast::Producer,
-	traffic: moq_json::snapshot::Producer<TrafficFrame>,
-	frame: TrafficFrame,
+	source: moq_net::origin::Route,
+	bucket: moq_json::snapshot::Producer<Body>,
+	frame: Body,
+	/// How many snapshots it published, which stamps the next a millisecond after the last.
+	published: u64,
 }
 
 impl Node {
 	fn new(origin: &origin::Producer, name: &str) -> Self {
 		let source = origin
-			.create_broadcast(format!(".stats/acme/node/{name}").as_str())
+			.route(format!(".stats/node/{name}").as_str(), origin::RouteOptions::default())
 			.unwrap();
-		source.announce(origin::Route::default()).unwrap();
 		let track = source
+			.broadcast()
 			.create_track(
-				traffic_track(&Tier::default(), Role::Publisher, false),
-				moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI),
+				bucket_track(
+					moq_net::Path::from_static("acme"),
+					&"01900000-0000-7000-8000-000000000001".parse().unwrap(),
+				),
+				moq_net::track::Info::default()
+					.with_max_age(None)
+					.with_timescale(moq_net::Timescale::MILLI),
 			)
 			.unwrap();
-		let config = moq_json::snapshot::Config::default().with_delta_ratio(0);
-		let frame = (0..KEYS)
-			.map(|key| {
-				let mut traffic = Traffic::default();
-				traffic.subscriptions_started = 1;
-				(format!("acme/room-{key:02}"), traffic)
-			})
-			.collect();
+		let config = moq_json::snapshot::Config::default().with_deltas(false);
+		let mut bucket = Bucket::default();
+		for key in 0..KEYS {
+			let mut traffic = Traffic::default();
+			traffic.subscriptions_started = 1;
+			bucket.paths.entry(format!("acme/room-{key:02}")).or_default().publisher = traffic;
+		}
+		let frame = Body {
+			epoch: "01900000-0000-7000-8000-000000000001".to_string(),
+			tiers: BTreeMap::from([(String::new(), bucket)]),
+		};
 		Self {
-			_source: source,
-			traffic: moq_json::snapshot::Producer::new(track, config),
+			source,
+			bucket: moq_json::snapshot::Producer::new(track, config),
 			frame,
+			published: 0,
 		}
 	}
 
 	/// Bump every path's byte counter and publish the whole snapshot.
 	fn publish(&mut self, bytes: u64) {
-		for traffic in self.frame.values_mut() {
-			traffic.bytes += bytes;
+		for usage in self
+			.frame
+			.tiers
+			.values_mut()
+			.flat_map(|bucket| bucket.paths.values_mut())
+		{
+			usage.publisher.bytes += bytes;
 		}
-		self.traffic
-			.update(moq_net::Timed::from(&self.frame).at(moq_net::Timestamp::now()))
-			.unwrap();
+		let at = moq_net::Timestamp::from_millis(self.published).unwrap();
+		self.published += 1;
+		self.bucket.update(&self.frame, at).unwrap();
 	}
 }
 
+/// The first path's merged egress.
+fn first(frame: &BTreeMap<String, Bucket>) -> Option<Traffic> {
+	let usage = frame.get("")?.paths.values().next()?;
+	Some(usage.publisher)
+}
+
 /// Read merged frames until the first path reaches `want` bytes.
-async fn read_until(traffic: &mut aggregate::TrafficConsumer, want: u64) {
+async fn read_until(traffic: &mut aggregate::BucketConsumer, want: u64) {
 	loop {
 		let frame = traffic.next().await.unwrap().unwrap();
-		if frame.values().next().is_some_and(|t| t.bytes >= want) {
+		if first(&frame).is_some_and(|t| t.bytes >= want) {
 			return;
 		}
 	}
 }
 
+#[derive(Clone, Copy)]
+enum State {
+	Known,
+	Resumed,
+}
+
 /// Mean wall time per merged frame with `live` nodes publishing after `departed` nodes left.
-async fn measure(live: usize, departed: usize) -> Duration {
+async fn measure(live: usize, departed: usize, grace: Duration, state: State) -> Duration {
 	let (origin, driver) = origin::Producer::new(origin::Config::default());
-	let driver = tokio::spawn(moq_net::time::run(driver));
-	let agg = aggregate::Consumer::new(origin.consume(), aggregate::Config::new().with_depth(1));
-	let mut traffic = agg.traffic(&Tier::default(), Role::Publisher);
+	let driver = tokio::spawn(moq_net::clock::run(driver));
+	let agg = aggregate::Consumer::new(origin.consume(), aggregate::Config::new().with_grace(grace)).unwrap();
+	let mut traffic = agg.bucket(moq_net::Path::from_static("acme"));
 
 	// Every node contributes 1 byte per path, so the total counts nodes seen.
 	let mut total = 0;
@@ -101,6 +145,24 @@ async fn measure(live: usize, departed: usize) -> Duration {
 		total += 1;
 		read_until(&mut traffic, total).await;
 	}
+	if matches!(state, State::Resumed) {
+		for node in &mut nodes {
+			node.source.withdraw();
+			loop {
+				let frame = traffic.next().await.unwrap().unwrap();
+				if first(&frame).unwrap().active_subscriptions() == live as u64 - 1 {
+					break;
+				}
+			}
+			node.source.announce().unwrap();
+			node.publish(1);
+			total += 1;
+			read_until(&mut traffic, total).await;
+		}
+	}
+	// Advance only after a read has seen the last departure, so every departed
+	// node is past its grace.
+	tokio::time::advance(GRACE * 2).await;
 
 	let mut elapsed = Duration::ZERO;
 	for frame in 0..=FRAMES {
@@ -109,7 +171,7 @@ async fn measure(live: usize, departed: usize) -> Duration {
 		node.publish(1);
 		total += 1;
 		read_until(&mut traffic, total).await;
-		// The first frame is the warm-up.
+		// The first frame folds the departed nodes; it is the warm-up.
 		if frame > 0 {
 			elapsed += start.elapsed();
 		}
@@ -134,11 +196,13 @@ fn main() {
 	println!("live departed grace metadata    us/frame");
 	for live in [1, 16, 128] {
 		for departed in [0, 256, 4096] {
-			// Rows match main's unbounded (`grace` never elapsing) rows with known metadata.
-			let (label, metadata) = ("never", "known");
-			let elapsed = runtime.block_on(measure(live, departed));
-			let micros = elapsed.as_secs_f64() * 1e6;
-			println!("{live:>4} {departed:>8} {label:>5} {metadata:>8} {micros:>11.1}");
+			for (label, grace) in [("1s", GRACE), ("never", Duration::MAX)] {
+				for (metadata, state) in [("known", State::Known), ("resumed", State::Resumed)] {
+					let elapsed = runtime.block_on(measure(live, departed, grace, state));
+					let micros = elapsed.as_secs_f64() * 1e6;
+					println!("{live:>4} {departed:>8} {label:>5} {metadata:>8} {micros:>11.1}");
+				}
+			}
 		}
 	}
 }

@@ -1,4 +1,4 @@
-import { SetupOption, type SetupOptions } from "./parameters.ts";
+import { SetupOption, type SetupOptions } from "./setup_options.ts";
 
 /**
  * The MoQ Solicit extension (draft-lcurley-moq-solicit-00).
@@ -16,16 +16,7 @@ import { SetupOption, type SetupOptions } from "./parameters.ts";
  */
 
 /**
- * What the peer declared, if anything.
- *
- * The three states are distinct, and the difference between the last two is what makes the
- * requirement enforceable:
- *
- * - `undefined`: no option at all. The peer has never heard of the extension, so it cannot
- *   have honored ours and an unsolicited advertisement from it is expected.
- * - `false`: an explicit 0. No requirement of its own, but writing the option at all proves
- *   it implements this, so it is held to ours.
- * - `true`: advertisements to it must be solicited, and likewise held to ours.
+ * What the peer declared, if anything: `true` when advertisements to it must be solicited.
  *
  * @internal
  */
@@ -37,9 +28,8 @@ export function solicitFromSetup(params: SetupOptions): boolean | undefined {
 /**
  * Declare that advertisements to us must be solicited.
  *
- * Unconditional, and true of every session: we send SUBSCRIBE_NAMESPACE for each prefix
- * we want, so there is nothing an unsolicited PUBLISH_NAMESPACE could tell us that we
- * will not have asked for.
+ * Always declared: we send SUBSCRIBE_NAMESPACE for each prefix we want, so there is
+ * nothing an unsolicited PUBLISH_NAMESPACE could tell us that we will not have asked for.
  *
  * @internal
  */

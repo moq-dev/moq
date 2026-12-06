@@ -1,186 +1,460 @@
 //! This module contains the structs and functions for the MoQ catalog format
 use crate::Result;
+use crate::catalog::skipped::Probe;
 use crate::catalog::{Audio, Binary, Json, PRIORITY, Text, Video};
 use serde::de::DeserializeOwned;
+use std::str::FromStr;
 
-/// Maximum number of video, audio, and text renditions accepted in one catalog update.
-pub const MAX_RENDITIONS: usize = 64;
 use serde::{Deserialize, Serialize};
 
 /// A catalog track, created by a broadcaster to describe the tracks available in a broadcast.
 ///
-/// The base catalog carries the media sections (`video`, `audio`, `text`), the optional
-/// `archive` (the segment index and any durable recording), the optional `clock` (the
-/// broadcast's one wall-clock mapping), and the data sections
-/// (`json`, `binary`) for application tracks that aren't media.
-/// Applications extend it with their own root sections (e.g. `scte35`) through `E`. The catalog
+/// The base catalog carries the media sections (`video`, `audio`, `text`), the optional `sync`
+/// section (the broadcast's one wall-clock mapping and join interval), the data sections
+/// (`json`, `binary`) for application tracks that aren't media, plus `stats` naming the
+/// publisher's media snapshot track, `echo` soliciting viewer feedback under a relative broadcast
+/// prefix, and `include` naming whole broadcasts for explicit selection.
+/// Applications extend it with their own root sections (e.g. `com.example.scte35`, or moq-mux's
+/// `mpegts`) through `E`. The catalog
 /// does not deny unknown fields, so a base consumer ignores the extra sections and an extended
 /// catalog stays wire-compatible. See the `extension_roundtrip` test.
+///
+/// Every section this crate defines must have its shape when present, or decoding refuses the
+/// whole catalog: a section that silently read as empty would hide a publisher bug. An
+/// application's own root data goes under a namespaced key (`com.example.telemetry`) instead.
 ///
 /// Marked `#[non_exhaustive]` so a future base section can be added without bumping the major
 /// version. External callers start from [`Catalog::default`] and fill in the sections they
 /// publish; struct-literal construction (with or without `..base`) is not available outside
 /// this crate.
-#[serde_with::serde_as]
-#[serde_with::skip_serializing_none]
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
-#[serde(default, rename_all = "camelCase")]
-#[serde(bound(serialize = "E: Serialize", deserialize = "E: DeserializeOwned + Default"))]
+#[derive(Debug, Clone, PartialEq, Default)]
 #[non_exhaustive]
 pub struct Catalog<E = ()> {
 	/// Video track information with multiple renditions.
 	///
 	/// Contains a map of video track renditions that the viewer can choose from
-	/// based on their preferences (resolution, bitrate, codec, etc).
-	#[serde(default)]
+	/// based on their preferences (resolution, bitrate, codec, etc). Omitted from the
+	/// wire when it has no renditions.
 	pub video: Video,
 
 	/// Audio track information with multiple renditions.
 	///
 	/// Contains a map of audio track renditions that the viewer can choose from
-	/// based on their preferences (codec, bitrate, language, etc).
-	#[serde(default)]
+	/// based on their preferences (codec, bitrate, language, etc). Omitted from the
+	/// wire when it has no renditions.
 	pub audio: Audio,
 
-	/// The broadcast's segment index and any durable archive, if the publisher offers one.
-	/// See [`Archive`](crate::catalog::Archive) and the [`timeline`](crate::timeline) module.
-	/// An undecodable entry is absent so incompatible archive metadata cannot reject media.
-	#[serde_as(as = "serde_with::DefaultOnError<_>")]
-	pub archive: Option<crate::catalog::Archive>,
-
-	/// The broadcast's one continuous clock, if the publisher exposes one.
+	/// The broadcast's timeline: its clock and join interval.
 	///
-	/// `wall` is the wall-clock time of PTS zero in `timescale` units since the moq epoch
-	/// (2020-01-01); every media track and the archive index refer to this mapping after
-	/// timescale conversion. Independent of [`archive`](Self::archive): a live-only publisher
-	/// exposes its clock without creating a segment index. See
-	/// [`Clock`](crate::catalog::Clock).
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub clock: Option<crate::catalog::Clock>,
+	/// Omitted from the wire when it holds nothing. See [`Timeline`](crate::catalog::Timeline).
+	pub sync: crate::catalog::Timeline,
 
 	/// Text (caption/subtitle) track information with multiple renditions.
 	///
 	/// Contains a map of text track renditions that the viewer can choose from
 	/// based on their preferences (language, role). Omitted from the wire when empty, so a
 	/// broadcast without captions stays byte-identical to before this section existed.
-	///
-	/// A `text` value that isn't a caption section decodes as empty rather than failing the
-	/// catalog, since applications could carry their own `text` key before this was reserved.
-	#[serde(
-		default,
-		skip_serializing_if = "Text::is_empty",
-		deserialize_with = "crate::catalog::deserialize_section"
-	)]
 	pub text: Text,
 
 	/// JSON tracks: application data published as live JSON documents or logs.
 	///
 	/// Omitted from the wire when empty, so a media-only catalog is unchanged.
-	///
-	/// A `json` value that isn't a data-track section decodes as empty rather than failing the
-	/// catalog, the same as [`text`](Self::text): `json` is a generic enough key that an
-	/// application could have been carrying its own before this one was reserved, and losing the
-	/// tracks we can't read beats losing the whole catalog.
-	#[serde(
-		default,
-		skip_serializing_if = "Json::is_empty",
-		deserialize_with = "crate::catalog::deserialize_section"
-	)]
 	pub json: Json,
 
 	/// Binary tracks: application data published as opaque payloads.
 	///
-	/// Omitted from the wire when empty, so a media-only catalog is unchanged. Decoded leniently
-	/// for the same reason as [`json`](Self::json).
+	/// Omitted from the wire when empty, so a media-only catalog is unchanged.
+	pub binary: Binary,
+
+	/// The publisher's optional media snapshot track.
+	pub stats: Option<crate::catalog::Stats>,
+
+	/// The optional prefix soliciting viewer feedback broadcasts.
+	pub echo: Option<crate::catalog::Echo>,
+
+	/// Whole broadcasts listed for explicit, lazy selection, keyed by include ID.
+	///
+	/// Each shares this catalog's PTS timeline and root settings, including `sync.clock` and
+	/// `sync.interval`; its own settings are ignored. Listing one subscribes to nothing;
+	/// see [`Include`](crate::catalog::Include). Omitted from the wire when empty.
+	pub include: std::collections::BTreeMap<String, crate::catalog::Include>,
+
+	/// Application-defined root sections, flattened alongside the base catalog sections.
+	///
+	/// The root `version` and every section name are reserved: serializing fails if the extension
+	/// names one.
+	pub ext: E,
+
+	/// The entries decoding skipped because a newer moq-hang draft defines them.
+	///
+	/// Filled when a catalog is decoded and never written.
+	pub skipped: crate::catalog::Skipped,
+}
+
+/// The wire shape of [`Catalog`]: its sections, without the root `version`.
+///
+/// The root `version` is the oldest moq-hang draft that reads the catalog correctly, absent while
+/// that is 3. [`Probe`] checks it before any section is decoded. No moq-hang-04 field reshapes the
+/// root, so this crate never writes it; a field one entry uses raises that entry's `version`.
+#[serde_with::serde_as]
+#[serde_with::skip_serializing_none]
+#[derive(Serialize, Deserialize)]
+// Field defaults rather than a container one: a remote container default would be a `Catalog`.
+#[serde(remote = "Catalog", rename_all = "camelCase")]
+#[serde(bound(serialize = "E: Serialize", deserialize = "E: DeserializeOwned + Default"))]
+struct Wire<E> {
+	#[serde(
+		default,
+		skip_serializing_if = "Video::is_empty",
+		deserialize_with = "crate::catalog::deserialize_object"
+	)]
+	video: Video,
+
+	#[serde(
+		default,
+		skip_serializing_if = "Audio::is_empty",
+		deserialize_with = "crate::catalog::deserialize_object"
+	)]
+	audio: Audio,
+
+	#[serde(
+		default,
+		skip_serializing_if = "crate::catalog::Timeline::is_empty",
+		deserialize_with = "crate::catalog::deserialize_object"
+	)]
+	sync: crate::catalog::Timeline,
+
+	#[serde(
+		default,
+		skip_serializing_if = "Text::is_empty",
+		deserialize_with = "crate::catalog::deserialize_object"
+	)]
+	text: Text,
+
+	#[serde(
+		default,
+		skip_serializing_if = "Json::is_empty",
+		deserialize_with = "crate::catalog::deserialize_object"
+	)]
+	json: Json,
+
 	#[serde(
 		default,
 		skip_serializing_if = "Binary::is_empty",
-		deserialize_with = "crate::catalog::deserialize_section"
+		deserialize_with = "crate::catalog::deserialize_object"
 	)]
-	pub binary: Binary,
+	binary: Binary,
 
-	/// Application-defined root sections, flattened alongside the base catalog sections.
-	#[serde(flatten)]
-	pub ext: E,
+	#[serde(default, deserialize_with = "crate::catalog::deserialize_some")]
+	stats: Option<crate::catalog::Stats>,
+
+	#[serde(default, deserialize_with = "crate::catalog::deserialize_some")]
+	echo: Option<crate::catalog::Echo>,
+
+	#[serde(
+		default,
+		skip_serializing_if = "std::collections::BTreeMap::is_empty",
+		deserialize_with = "crate::catalog::deserialize_entries",
+		serialize_with = "crate::catalog::serialize_entries"
+	)]
+	include: std::collections::BTreeMap<String, crate::catalog::Include>,
+
+	#[serde(flatten, serialize_with = "serialize_ext")]
+	ext: E,
+
+	// Filled from `Probe` by `Catalog::from_value`.
+	#[serde(skip)]
+	skipped: crate::catalog::Skipped,
+}
+
+/// The root members this specification defines: `version` and each [`Wire`] section.
+pub(crate) const RESERVED: [&str; 10] = [
+	"version", "video", "audio", "sync", "text", "json", "binary", "stats", "echo", "include",
+];
+
+/// Refuse an extension member the specification reserves. One beside a section would write a
+/// duplicate key that a reader resolves to either copy, and an extension `version` would claim a
+/// newer draft that a reader refuses.
+fn serialize_ext<E: Serialize, S: serde::Serializer>(ext: &E, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+	use serde::ser::Error;
+
+	// Inspected as a `Value` but written from `ext` itself, which keeps its member order.
+	let value = serde_json::to_value(ext).map_err(S::Error::custom)?;
+	if let Some(key) = RESERVED.into_iter().find(|key| value.get(key).is_some()) {
+		return Err(S::Error::custom(format!(
+			"catalog extension must not name the reserved member `{key}`"
+		)));
+	}
+	ext.serialize(serializer)
+}
+
+// Exhaustive on both sides, so a `Catalog` field missing from `Wire` fails to compile.
+impl<E> From<Wire<E>> for Catalog<E> {
+	fn from(wire: Wire<E>) -> Self {
+		let Wire {
+			video,
+			audio,
+			sync,
+			text,
+			json,
+			binary,
+			stats,
+			echo,
+			include,
+			ext,
+			skipped,
+		} = wire;
+		Self {
+			video,
+			audio,
+			sync,
+			text,
+			json,
+			binary,
+			stats,
+			echo,
+			include,
+			ext,
+			skipped,
+		}
+	}
+}
+
+impl<E: Serialize> Serialize for Catalog<E> {
+	fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+		Wire::serialize(self, serializer)
+	}
+}
+
+impl<'de, E: DeserializeOwned + Default> Deserialize<'de> for Catalog<E> {
+	/// Buffered, so every `version` is read before any section, which a newer draft may have
+	/// reshaped. An entry needing a newer draft is skipped and listed in [`skipped`](Self::skipped).
+	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+		Self::from_value(Strict::deserialize(deserializer)?.0).map_err(serde::de::Error::custom)
+	}
+}
+
+/// A JSON value that refuses an object repeating a member, which a [`Value`](serde_json::Value)
+/// would silently collapse to its last. Without it, `{"version":5,"version":3}` would read as 3.
+struct Strict(serde_json::Value);
+
+impl<'de> Deserialize<'de> for Strict {
+	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+		struct Visitor;
+
+		impl<'de> serde::de::Visitor<'de> for Visitor {
+			type Value = serde_json::Value;
+
+			fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+				f.write_str("any JSON value")
+			}
+
+			fn visit_bool<E>(self, v: bool) -> std::result::Result<Self::Value, E> {
+				Ok(v.into())
+			}
+
+			fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E> {
+				Ok(v.into())
+			}
+
+			fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E> {
+				Ok(v.into())
+			}
+
+			fn visit_f64<E>(self, v: f64) -> std::result::Result<Self::Value, E> {
+				Ok(serde_json::Number::from_f64(v).map_or(serde_json::Value::Null, serde_json::Value::Number))
+			}
+
+			fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
+				Ok(v.into())
+			}
+
+			fn visit_string<E>(self, v: String) -> std::result::Result<Self::Value, E> {
+				Ok(v.into())
+			}
+
+			fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+				Ok(serde_json::Value::Null)
+			}
+
+			fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+				Ok(serde_json::Value::Null)
+			}
+
+			fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error> {
+				let mut items = Vec::new();
+				while let Some(Strict(item)) = seq.next_element()? {
+					items.push(item);
+				}
+				Ok(items.into())
+			}
+
+			fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
+				let mut object = serde_json::Map::new();
+				while let Some((key, Strict(value))) = map.next_entry::<String, Strict>()? {
+					if object.insert(key.clone(), value).is_some() {
+						return Err(serde::de::Error::custom(format!("duplicate member `{key}`")));
+					}
+				}
+				Ok(object.into())
+			}
+		}
+
+		deserializer.deserialize_any(Visitor).map(Self)
+	}
 }
 
 impl Catalog<()> {
 	/// The default name for the catalog track.
 	pub const DEFAULT_NAME: &str = "catalog.json";
 
-	/// The track name for the DEFLATE-compressed catalog: the `.z` sibling of [`DEFAULT_NAME`](Self::DEFAULT_NAME).
-	///
-	/// Carries the identical catalog JSON, compressed per group (see `moq-json`). A publisher serves
-	/// both tracks; a consumer reads whichever it prefers.
-	pub const COMPRESSED_NAME: &str = "catalog.json.z";
-
 	/// Track properties for creating the catalog track via
 	/// [`create_track`](moq_net::broadcast::Producer::create_track) at
 	/// [`DEFAULT_NAME`](Self::DEFAULT_NAME).
 	///
-	/// Keeps the bare `moq_net` retention rather than the media one: the catalog is
-	/// snapshot mode, so the useful value is the live edge, which is always kept.
+	/// Timed in milliseconds, so snapshots share the broadcast clock with media, fresh for the media's
+	/// [`MAX_AGE`](crate::container::MAX_AGE), so a reader playing behind the live edge still
+	/// receives each update it holds until its timestamp, and
+	/// [compressed](moq_net::track::Info::compression), since catalog JSON is small and repetitive.
 	pub fn default_track_info() -> moq_net::track::Info {
-		moq_net::track::Info::default().with_priority(PRIORITY.catalog)
+		moq_net::track::Info::default()
+			.with_timescale(moq_net::Timescale::MILLI)
+			.with_max_age(crate::container::MAX_AGE)
+			.with_priority(PRIORITY.catalog)
+			.with_compression(moq_net::track::Compression::Deflate)
 	}
 
 	/// The subscription preferences used for the catalog track (high priority so
 	/// it preempts media tracks).
 	pub fn default_subscription() -> moq_net::track::Subscription {
-		moq_net::track::Subscription::default().with_priority(PRIORITY.catalog)
+		moq_net::track::Subscription::default()
+			.with_ranges([moq_net::track::Range::default().with_priority(PRIORITY.catalog)])
 	}
 }
 
 impl<E> Catalog<E> {
-	/// Refuse a catalog with more renditions than a consumer can hold.
+	/// Refuse a catalog with an ID naming both a video and an audio rendition, or with a
+	/// rendition field out of range, such as a zero sample rate or a projection out of bounds.
+	///
+	/// Decoding already runs this, so it catches a catalog built by hand.
 	pub fn check_renditions(&self) -> Result<()> {
-		let count = self.video.renditions.len() + self.audio.renditions.len() + self.text.renditions.len();
-		if count > MAX_RENDITIONS {
-			return Err(crate::Error::TooManyRenditions {
-				count,
-				max: MAX_RENDITIONS,
-			});
+		use crate::catalog::Entry;
+
+		if let Some(id) = self
+			.video
+			.renditions
+			.keys()
+			.find(|id| self.audio.renditions.contains_key(*id))
+		{
+			return Err(crate::Error::DuplicateRendition(id.clone()));
+		}
+		for config in self.video.renditions.values() {
+			config.check()?;
+		}
+		for config in self.audio.renditions.values() {
+			config.check()?;
 		}
 		Ok(())
 	}
 
-	/// Copy the media sections into a catalog with no application extension.
-	pub fn media(&self) -> Catalog<()> {
+	/// Copy every section into a catalog with no application extension.
+	pub fn without_ext(&self) -> Catalog<()> {
+		// Destructured without `..`, so a new field fails to compile until it is carried over.
+		let Catalog {
+			video,
+			audio,
+			sync,
+			text,
+			json,
+			binary,
+			stats,
+			echo,
+			include,
+			ext: _,
+			skipped,
+		} = self;
 		Catalog {
-			video: self.video.clone(),
-			audio: self.audio.clone(),
-			archive: self.archive.clone(),
-			clock: self.clock,
-			text: self.text.clone(),
-			..Default::default()
+			video: video.clone(),
+			audio: audio.clone(),
+			sync: *sync,
+			text: text.clone(),
+			json: json.clone(),
+			binary: binary.clone(),
+			stats: stats.clone(),
+			echo: echo.clone(),
+			include: include.clone(),
+			ext: (),
+			skipped: skipped.clone(),
 		}
 	}
 }
 
-impl<E: DeserializeOwned + Default> Catalog<E> {
-	/// Subscribe to catalog updates on a broadcast.
-	pub async fn subscribe(broadcast: &moq_net::broadcast::Consumer) -> Result<super::Consumer<E>> {
-		let track = broadcast
-			.track(Catalog::DEFAULT_NAME)?
-			.subscribe(Catalog::default_subscription())
-			.await?;
-		Ok(super::Consumer::new(track))
-	}
+impl<E: DeserializeOwned + Default> FromStr for Catalog<E> {
+	type Err = crate::Error;
 
 	/// Parse a catalog from a string.
-	#[allow(clippy::should_implement_trait)]
-	pub fn from_str(s: &str) -> Result<Self> {
-		Ok(serde_json::from_str(s)?)
+	///
+	/// Fails with [`Error::UnsupportedVersion`](crate::Error::UnsupportedVersion) if the catalog
+	/// needs a newer moq-hang draft than this crate reads.
+	fn from_str(s: &str) -> Result<Self> {
+		Self::from_slice(s.as_bytes())
+	}
+}
+
+impl<E: DeserializeOwned + Default> Catalog<E> {
+	/// Subscribe to catalog updates on a broadcast, reading only the newest.
+	///
+	/// For a reader that applies each update on arrival; one that holds updates until their
+	/// timestamp builds a [`Consumer`](super::Consumer) with its playout delay.
+	///
+	/// Fails here, not on the first read, when the catalog track is refused or missing.
+	#[cfg(feature = "async")]
+	pub async fn subscribe(broadcast: &moq_net::broadcast::Consumer) -> Result<super::Consumer<E>> {
+		let track = broadcast.track(Catalog::DEFAULT_NAME)?;
+		// Resolved on the consumer's own subscription, so a refusal fails here with no extra request.
+		let mut consumer = super::Consumer::new(track, std::time::Duration::ZERO);
+		consumer.info().await?;
+		Ok(consumer)
 	}
 
 	/// Parse a catalog from a slice of bytes.
+	///
+	/// Fails with [`Error::UnsupportedVersion`](crate::Error::UnsupportedVersion) if the catalog
+	/// needs a newer moq-hang draft than this crate reads.
 	pub fn from_slice(v: &[u8]) -> Result<Self> {
-		Ok(serde_json::from_slice(v)?)
+		// Probed straight from the bytes first, so an unsupported root `version` is reported before
+		// any other fault; `Strict` then refuses a repeated member, which a `Value` would collapse.
+		serde_json::from_slice::<Probe>(v)?.check()?;
+		Self::from_value(serde_json::from_slice::<Strict>(v)?.0)
 	}
 
 	/// Parse a catalog from a reader.
-	pub fn from_reader(reader: impl std::io::Read) -> Result<Self> {
-		Ok(serde_json::from_reader(reader)?)
+	///
+	/// Fails with [`Error::UnsupportedVersion`](crate::Error::UnsupportedVersion) if the catalog
+	/// needs a newer moq-hang draft than this crate reads.
+	pub fn from_reader(mut reader: impl std::io::Read) -> Result<Self> {
+		let mut buf = Vec::new();
+		reader.read_to_end(&mut buf).map_err(serde_json::Error::io)?;
+		Self::from_slice(&buf)
+	}
+
+	/// Parse a catalog from a JSON value.
+	///
+	/// Fails with [`Error::UnsupportedVersion`](crate::Error::UnsupportedVersion) if the catalog
+	/// needs a newer moq-hang draft than this crate reads. Every `version` is read before any
+	/// section, which the newer draft may have reshaped; an entry needing a newer draft is
+	/// skipped and reported in [`skipped`](Self::skipped).
+	pub(crate) fn from_value(mut value: serde_json::Value) -> Result<Self> {
+		let probe = Probe::deserialize(&value)?;
+		probe.check()?;
+		// Checked, so taken out of what an extension would otherwise receive.
+		if let Some(root) = value.as_object_mut() {
+			root.remove("version");
+		}
+		let mut catalog: Self = Wire::deserialize(value)?;
+		catalog.check_renditions()?;
+		catalog.skipped = probe.skipped;
+		Ok(catalog)
 	}
 }
 
@@ -188,11 +462,6 @@ impl<E: Serialize> Catalog<E> {
 	/// Serialize the catalog to a JSON string.
 	pub fn to_json(&self) -> Result<String> {
 		Ok(serde_json::to_string(self)?)
-	}
-
-	/// Serialize the catalog to a pretty-printed JSON string.
-	pub fn to_json_pretty(&self) -> Result<String> {
-		Ok(serde_json::to_string_pretty(self)?)
 	}
 
 	/// Serialize the catalog to a vector of bytes.
@@ -210,32 +479,219 @@ impl<E: Serialize> Catalog<E> {
 mod test {
 	use std::collections::BTreeMap;
 
-	use crate::catalog::{
-		AudioCodec::Opus, AudioConfig, BinaryConfig, Compression, Container, H264, JsonConfig, Mode, VideoConfig,
-	};
+	use crate::catalog::{AudioCodec::Opus, AudioConfig, BinaryConfig, Container, H264, JsonConfig, Mode, VideoConfig};
 
 	use super::*;
 
+	#[derive(Deserialize)]
+	struct ParityCase {
+		name: String,
+		catalog: serde_json::Value,
+		#[serde(default)]
+		refused: bool,
+		#[serde(default)]
+		video: Vec<String>,
+		#[serde(default)]
+		audio: Vec<String>,
+		#[serde(default)]
+		text: Vec<String>,
+		#[serde(default)]
+		json: Vec<String>,
+		#[serde(default)]
+		binary: Vec<String>,
+		#[serde(default)]
+		include: Vec<String>,
+		#[serde(default)]
+		skipped: BTreeMap<String, BTreeMap<String, u64>>,
+	}
+
+	/// The corpus `js/hang` also loads: both languages accept the same catalogs and keep the same
+	/// rendition, data track, and include IDs, and skip the same newer entries, so a divergence
+	/// fails CI on whichever side drifts.
 	#[test]
-	fn too_many_renditions_is_a_typed_refusal() {
+	fn shared_parity_fixtures() {
+		let cases: Vec<ParityCase> = serde_json::from_str(include_str!("../../fixtures/catalog-parity.json")).unwrap();
+		let mut failures = Vec::new();
+		for case in cases {
+			let parsed = Catalog::<()>::from_str(&case.catalog.to_string());
+			match (parsed, case.refused) {
+				(Err(_), true) => {}
+				(Ok(catalog), true) => failures.push(format!("{}: accepted {catalog:?}", case.name)),
+				(Err(err), false) => failures.push(format!("{}: refused: {err}", case.name)),
+				(Ok(catalog), false) => {
+					let video: Vec<_> = catalog.video.renditions.keys().cloned().collect();
+					let audio: Vec<_> = catalog.audio.renditions.keys().cloned().collect();
+					let text: Vec<_> = catalog.text.renditions.keys().cloned().collect();
+					let json: Vec<_> = catalog.json.tracks.keys().cloned().collect();
+					let binary: Vec<_> = catalog.binary.tracks.keys().cloned().collect();
+					let include: Vec<_> = catalog.include.keys().cloned().collect();
+					if (&video, &audio, &text, &json, &binary, &include)
+						!= (
+							&case.video,
+							&case.audio,
+							&case.text,
+							&case.json,
+							&case.binary,
+							&case.include,
+						) {
+						failures.push(format!(
+							"{}: kept video {video:?} audio {audio:?} text {text:?} json {json:?} binary {binary:?} include {include:?}",
+							case.name
+						));
+					}
+					let skipped = &catalog.skipped;
+					let skipped: BTreeMap<String, BTreeMap<String, u64>> = [
+						("video", &skipped.video),
+						("audio", &skipped.audio),
+						("text", &skipped.text),
+						("json", &skipped.json),
+						("binary", &skipped.binary),
+						("include", &skipped.include),
+					]
+					.into_iter()
+					.filter(|(_, ids)| !ids.is_empty())
+					.map(|(section, ids)| (section.to_string(), ids.clone()))
+					.collect();
+					if skipped != case.skipped {
+						failures.push(format!("{}: skipped {skipped:?}", case.name));
+					}
+				}
+			}
+		}
+		assert!(failures.is_empty(), "{}", failures.join("\n"));
+	}
+
+	/// The rendition count is the publisher's to choose: a catalog listing many is accepted.
+	#[test]
+	fn many_renditions_are_accepted() {
 		let mut catalog = Catalog::<()>::default();
-		for i in 0..MAX_RENDITIONS {
+		for i in 0..1000 {
 			catalog
 				.audio
 				.renditions
 				.insert(format!("audio{i}"), AudioConfig::new(Opus, 48_000, 2));
 		}
+		catalog.check_renditions().unwrap();
+		let decoded = Catalog::<()>::from_str(&catalog.to_json().unwrap()).unwrap();
+		assert_eq!(decoded.audio.renditions.len(), 1000);
+	}
+
+	#[test]
+	fn track_name_defaults_to_the_id() {
+		use crate::catalog::Reference;
+
+		let catalog = Catalog::<()>::from_str(
+			r#"{
+				"video": {"renditions": {"hd": {"codec": "avc1.64001f", "container": {"kind": "legacy"}}}},
+				"audio": {"renditions": {"en": {"codec": "opus", "sampleRate": 48000, "numberOfChannels": 2, "container": {"kind": "legacy"}}}}
+			}"#,
+		)
+		.unwrap();
+		assert_eq!(catalog.video.renditions["hd"].track("hd"), "hd");
+		assert_eq!(catalog.audio.renditions["en"].track("en"), "en");
+		assert!(!catalog.to_json().unwrap().contains("\"track\""));
+	}
+
+	#[test]
+	fn one_track_name_in_two_broadcasts() {
+		use crate::catalog::Reference;
+
+		let encoded = r#"{
+			"video": {"renditions": {
+				"left": {"broadcast": "./left", "track": "video", "codec": "avc1.64001f", "container": {"kind": "legacy"}},
+				"right": {"broadcast": "./right", "track": "video", "codec": "avc1.64001f", "container": {"kind": "legacy"}}
+			}}
+		}"#;
+		let catalog = Catalog::<()>::from_str(encoded).unwrap();
 		assert!(catalog.check_renditions().is_ok());
-		catalog
-			.audio
-			.renditions
-			.insert("one-more".into(), AudioConfig::new(Opus, 48_000, 2));
+		for id in ["left", "right"] {
+			let config = &catalog.video.renditions[id];
+			assert_eq!(config.track(id), "video");
+			assert_eq!(config.broadcast().map(|b| b.as_str()), Some(id));
+		}
+		assert_eq!(Catalog::<()>::from_str(&catalog.to_json().unwrap()).unwrap(), catalog);
+	}
+
+	/// An include round-trips, stays off the wire when none is listed, and a malformed entry
+	/// refuses the catalog rather than being dropped.
+	#[test]
+	fn includes_roundtrip_and_refuse_malformed_entries() {
+		let json = r#"{"include":{"alice":{"broadcast":"./alice.hang"}},"video":{"renditions":{"alice":{"codec":"avc1.64001f","container":{"kind":"legacy"}}}}}"#;
+		let catalog = Catalog::<()>::from_str(json).unwrap();
+		assert_eq!(
+			catalog.include["alice"],
+			crate::catalog::Include::new(moq_net::path::Relative::new("./alice.hang").unwrap())
+		);
+		// Include IDs are their own namespace, so one may share a rendition's ID.
+		assert!(catalog.check_renditions().is_ok());
+		assert!(catalog.video.renditions.contains_key("alice"));
+		assert_eq!(Catalog::<()>::from_str(&catalog.to_json().unwrap()).unwrap(), catalog);
+		assert!(!Catalog::<()>::default().to_json().unwrap().contains("include"));
+
+		for bad in [
+			r#"{"include":[]}"#,
+			r#"{"include":{"alice":null}}"#,
+			r#"{"include":{"alice":{}}}"#,
+			r#"{"include":{"alice":{"broadcast":42}}}"#,
+		] {
+			assert!(Catalog::<()>::from_str(bad).is_err(), "{bad} must be refused");
+		}
+	}
+
+	/// Decoding refuses an ID naming both a video and an audio rendition, through `FromStr` and
+	/// `Deserialize` alike.
+	#[test]
+	fn cross_kind_duplicate_id_is_refused() {
+		let json = r#"{
+			"video": {"renditions": {"main": {"codec": "avc1.64001f", "container": {"kind": "legacy"}}}},
+			"audio": {"renditions": {"main": {"codec": "opus", "sampleRate": 48000, "numberOfChannels": 2, "container": {"kind": "legacy"}}}}
+		}"#;
+		assert!(matches!(
+			Catalog::<()>::from_str(json),
+			Err(crate::Error::DuplicateRendition(id)) if id == "main"
+		));
+		let err = serde_json::from_str::<Catalog<()>>(json).unwrap_err();
+		assert!(err.to_string().contains("main"), "{err}");
+	}
+
+	/// A publisher building the catalog by hand is caught before it writes a value every reader refuses.
+	#[test]
+	fn fields_out_of_range_are_refused() {
+		use crate::catalog::{AudioLayout, Projection, VideoCodec, VideoConfig};
+
+		let mut catalog = Catalog::<()>::default();
+		let mut amb = AudioConfig::new(Opus, 48_000, 6);
+		amb.layout = Some(AudioLayout::Ambisonic);
+		catalog.audio.insert("amb", amb).unwrap();
 		assert!(matches!(
 			catalog.check_renditions(),
-			Err(crate::Error::TooManyRenditions {
-				count: 65,
-				max: MAX_RENDITIONS
-			})
+			Err(crate::Error::InvalidAmbisonicChannels(6))
+		));
+		catalog.audio.renditions.get_mut("amb").unwrap().channel_count = 4;
+		catalog.check_renditions().unwrap();
+
+		catalog.audio.renditions.get_mut("amb").unwrap().sample_rate = 0;
+		assert!(matches!(
+			catalog.check_renditions(),
+			Err(crate::Error::Zero("sampleRate"))
+		));
+		catalog.audio.renditions.get_mut("amb").unwrap().sample_rate = 48_000;
+
+		let mut config = VideoConfig::new(VideoCodec::VP8);
+		config.coded_width = Some(0);
+		catalog.video.insert("empty", config).unwrap();
+		assert!(matches!(
+			catalog.check_renditions(),
+			Err(crate::Error::Zero("codedWidth"))
+		));
+		catalog.video.remove("empty");
+
+		let mut config = VideoConfig::new(VideoCodec::VP8);
+		config.projection = Some(Projection::Equirectangular { fov: Some(400.0) });
+		catalog.video.insert("vr", config).unwrap();
+		assert!(matches!(
+			catalog.check_renditions(),
+			Err(crate::Error::InvalidFieldOfView(_))
 		));
 	}
 
@@ -274,7 +730,7 @@ mod test {
 			profile: 0x64,
 			constraints: 0x00,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		video_config.coded_width = Some(1280);
 		video_config.coded_height = Some(720);
@@ -339,12 +795,13 @@ mod test {
 			"video".to_string(),
 			VideoConfig {
 				broadcast: None,
+				track: None,
 				label: None,
 				codec: H264 {
 					profile: 0x64,
 					constraints: 0x00,
 					level: 0x1f,
-					inline: false,
+					in_band: false,
 				}
 				.into(),
 				description: None,
@@ -352,9 +809,15 @@ mod test {
 				coded_height: None,
 				display_aspect_width: None,
 				display_aspect_height: None,
+				color: None,
+				projection: None,
+				stereo: None,
+				interlaced: false,
 				bitrate: None,
-				stalled: None,
+				enabled: true,
+				preference: 0,
 				framerate: None,
+				reorder: None,
 				optimize_for_latency: None,
 				container: Container::Legacy,
 				jitter: Some(std::time::Duration::from_millis(100)),
@@ -367,13 +830,17 @@ mod test {
 			"audio".to_string(),
 			AudioConfig {
 				broadcast: None,
+				track: None,
 				label: None,
 				codec: Opus,
 				sample_rate: 48_000,
 				channel_count: 2,
+				layout: None,
 				bitrate: None,
+				enabled: true,
 				description: None,
 				container: Container::Legacy,
+				warmup: None,
 				jitter: Some(std::time::Duration::from_millis(40)),
 				delay: None,
 			},
@@ -431,7 +898,7 @@ mod test {
 			profile: 0x64,
 			constraints: 0x00,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		video_config.container = Container::Legacy;
 
@@ -476,6 +943,24 @@ mod test {
 			Some(true),
 			"empty broadcast should deserialize as Some(empty)"
 		);
+	}
+
+	#[test]
+	fn rendition_with_misspelled_broadcast_is_refused() {
+		// Spelled like a path, so an empty segment or a lone backslash makes the rendition malformed,
+		// which refuses the catalog. Mirrors the JS `rendition broadcast reference is parsed and normalized`.
+		for broadcast in ["./source/", "/source", "a//b", r"a\b"] {
+			let encoded = serde_json::json!({
+				"video": {"renditions": {"video": {
+					"broadcast": broadcast,
+					"codec": "avc1.64001f",
+					"container": {"kind": "legacy"}
+				}}}
+			})
+			.to_string();
+
+			Catalog::<()>::from_str(&encoded).expect_err(&format!("{broadcast:?} should be refused"));
+		}
 	}
 
 	#[test]
@@ -531,7 +1016,7 @@ mod test {
 		let Container::Unknown(unknown) = &future.container else {
 			panic!("expected unknown container: {:?}", future.container);
 		};
-		assert_eq!(unknown.kind(), Some("future"));
+		assert_eq!(unknown.kind(), "future");
 
 		// The unknown rendition survives a republish intact.
 		let output = parsed.to_json().expect("failed to encode");
@@ -541,12 +1026,33 @@ mod test {
 	}
 
 	#[test]
-	fn empty_text_section_omitted() {
-		// A catalog without captions must stay byte-identical to before the text section existed:
-		// the empty section is skipped, unlike the always-present video/audio sections.
-		let catalog = Catalog::<()>::default();
-		let output = catalog.to_json().expect("failed to encode");
-		assert!(!output.contains("text"), "empty text section leaked: {output}");
+	fn empty_video_and_audio_sections_omitted() {
+		// A data-only broadcast must not advertise media it does not have. An old publisher's
+		// empty objects still decode, and a republish drops them.
+		assert_eq!(Catalog::<()>::default().to_json().expect("failed to encode"), "{}");
+
+		let mut audio_only = Catalog::<()>::default();
+		audio_only
+			.audio
+			.insert("audio", AudioConfig::new(Opus, 48_000, 2))
+			.unwrap();
+		let output = audio_only.to_json().expect("failed to encode");
+		assert!(output.contains("\"audio\""), "audio section missing: {output}");
+		assert!(!output.contains("\"video\""), "empty video section leaked: {output}");
+
+		let mut video_only = Catalog::<()>::default();
+		video_only.video.display = Some(crate::catalog::Display { width: 16, height: 9 });
+		assert_eq!(
+			video_only.to_json().expect("failed to encode"),
+			"{}",
+			"display without a rendition must not keep an empty video section"
+		);
+
+		let legacy = Catalog::<()>::from_str(r#"{"video":{"renditions":{}},"audio":{"renditions":{}}}"#)
+			.expect("failed to decode");
+		assert!(legacy.video.is_empty());
+		assert!(legacy.audio.is_empty());
+		assert_eq!(legacy.to_json().expect("failed to encode"), "{}");
 	}
 
 	#[test]
@@ -573,35 +1079,6 @@ mod test {
 	}
 
 	#[test]
-	fn legacy_text_section_keeps_the_catalog() {
-		// `text` was an ordinary application section before captions reserved it, so a value with
-		// the wrong shape must cost its captions and nothing else. Audio and video keep playing.
-		for legacy in [
-			r#""a caption overlay""#,
-			r#"["a","b"]"#,
-			r#"{"overlay":{"x":1}}"#,
-			r#"{"renditions":42}"#,
-		] {
-			let json = format!(r#"{{"video":{{"renditions":{{}}}},"audio":{{"renditions":{{}}}},"text":{legacy}}}"#);
-			let catalog =
-				Catalog::<()>::from_str(&json).unwrap_or_else(|e| panic!("legacy text {legacy} broke it: {e}"));
-			assert!(catalog.text.is_empty(), "legacy text {legacy} decoded as captions");
-		}
-	}
-
-	/// The counterpart to the above: the fallback covers someone else's key, not our own bugs. A
-	/// value that *is* a text section still has to decode, or a rendition with no format would
-	/// silently cost a publisher every caption it advertised.
-	#[test]
-	fn a_malformed_text_section_still_fails() {
-		let json = r#"{"text":{"renditions":{"captions":{"container":{"kind":"legacy"}}}}}"#;
-		assert!(
-			Catalog::<()>::from_str(json).is_err(),
-			"a format-less text rendition decoded instead of failing"
-		);
-	}
-
-	#[test]
 	fn unknown_text_role_keeps_the_catalog() {
 		// A future `role` value must not take down the whole catalog: audio and video have to keep
 		// playing even when a caption rendition is classified with a vocabulary we don't know yet.
@@ -614,166 +1091,101 @@ mod test {
 			encoded.contains(r#""role":"commentary""#),
 			"unknown role was not preserved: {encoded}"
 		);
-	}
-
-	/// A section name is only reserved from the version that defines it, and `json` and `binary` are
-	/// generic enough that an application could already be using one. Dropping the section we can't
-	/// read keeps video and audio playable, instead of failing the whole catalog over that key.
-	#[test]
-	fn a_foreign_data_section_does_not_fail_the_catalog() {
-		for section in ["json", "binary"] {
-			let wire = format!(r#"{{"video":{{"renditions":{{}}}},"{section}":{{"messages":"chat"}}}}"#);
-			let catalog =
-				Catalog::<()>::from_str(&wire).unwrap_or_else(|err| panic!("{section} took the catalog down: {err}"));
-			assert!(catalog.json.is_empty(), "{section}");
-			assert!(catalog.binary.is_empty(), "{section}");
-		}
-	}
-
-	/// The counterpart to the above: the fallback covers someone else's key, not our own bugs. A
-	/// value that *is* a data section still has to decode, or a mode-less track would silently cost
-	/// a publisher every data track it advertised.
-	#[test]
-	fn a_malformed_data_section_still_fails() {
-		for section in ["json", "binary"] {
-			let wire = format!(r#"{{"{section}":{{"tracks":{{"chat":{{"compression":"deflate"}}}}}}}}"#);
-			assert!(
-				Catalog::<()>::from_str(&wire).is_err(),
-				"a mode-less {section} track decoded instead of failing"
-			);
-		}
+		assert!(!encoded.contains("\"video\""), "empty video section leaked: {encoded}");
+		assert!(!encoded.contains("\"audio\""), "empty audio section leaked: {encoded}");
 	}
 
 	#[test]
 	fn data_sections_stay_off_the_wire_when_empty() {
-		// A media-only catalog must serialize exactly as it did before the data sections existed,
-		// or every existing publisher's bytes change.
+		// Empty sections stay off the wire, video and audio included.
 		let output = Catalog::<()>::default().to_json().expect("failed to encode");
-		assert_eq!(output, r#"{"video":{"renditions":{}},"audio":{"renditions":{}}}"#);
+		assert_eq!(output, "{}");
 	}
 
 	#[test]
-	fn clock_roundtrips_at_the_root() {
+	fn sync_roundtrips_at_the_root() {
 		let clock =
 			crate::catalog::Clock::new(moq_net::Timestamp::from_micros(1_751_846_400_000_000).unwrap()).unwrap();
-		let catalog = Catalog::<()> {
-			clock: Some(clock),
-			..Default::default()
-		};
+		let mut catalog = Catalog::<()>::default();
+		catalog.sync.clock = Some(clock);
+		catalog.sync.interval = Some(std::time::Duration::from_secs(2));
 
 		let json = catalog.to_json().expect("failed to encode");
-		assert!(json.contains(r#""clock":{"wall":1751846400000000"#), "{json}");
 		assert_eq!(
-			Catalog::<()>::from_str(&json).expect("failed to decode").clock,
-			Some(clock)
+			json,
+			r#"{"sync":{"clock":{"wall":1751846400000000,"timescale":1000000},"interval":2000}}"#
 		);
+		assert_eq!(Catalog::<()>::from_str(&json).expect("failed to decode"), catalog);
 	}
 
+	/// Retired shapes are someone else's keys, ignored rather than read: the root `clock` and the
+	/// `media` section that each held the clock before `sync`, and a rendition `hls` record.
 	#[test]
-	fn clock_stays_off_the_wire_when_absent() {
-		// A catalog without a clock serializes exactly as before the section existed.
-		let output = Catalog::<()>::default().to_json().expect("failed to encode");
-		assert_eq!(output, r#"{"video":{"renditions":{}},"audio":{"renditions":{}}}"#);
+	fn a_retired_clock_media_and_hls_field_are_ignored() {
+		let rendition = serde_json::json!({"codec": "avc1.64001f", "container": {"kind": "legacy"}});
+		let plain =
+			Catalog::<()>::from_str(&serde_json::json!({"video": {"renditions": {"video": rendition}}}).to_string())
+				.unwrap();
+		let mut retired = rendition.clone();
+		retired["hls"] = serde_json::json!({"track": "video.hls", "duration": 2000});
+		let json = serde_json::json!({
+			"video": {"renditions": {"video": retired}},
+			"clock": {"wall": 1000, "timescale": 1000000},
+			"media": {"clock": {"wall": 1000}, "join": {"interval": 2000}},
+		});
+		let catalog = Catalog::<()>::from_str(&json.to_string()).expect("retired fields must not reject media");
+		assert_eq!(catalog, plain);
+		assert_eq!(catalog.sync, crate::catalog::Timeline::default());
+		assert_eq!(catalog.to_json().unwrap(), plain.to_json().unwrap());
 	}
 
 	#[test]
 	fn packaged_clock_fixture_decodes() {
-		// The canonical new shape: the root clock plus an archive without a wall field.
-		// A reader maps archive timestamps through the root clock after timescale conversion.
+		// The canonical shape: the clock and join interval under `sync`. A reader maps media
+		// timestamps through the clock after timescale conversion.
 		let json = include_str!("../../fixtures/catalog-clock.json");
 		let catalog = Catalog::<()>::from_str(json).expect("the packaged fixture must decode");
 
-		let clock = catalog.clock.expect("the fixture carries a root clock");
-		assert_eq!(clock.wall.scale().as_u64(), 1_000_000);
+		let clock = catalog.sync.clock.expect("the fixture carries a clock");
+		assert_eq!(clock.wall().scale().map(moq_net::Timescale::as_u64), Some(1_000_000));
+		assert_eq!(catalog.sync.interval, Some(std::time::Duration::from_secs(2)));
 
-		let archive = catalog.archive.expect("the fixture carries an archive");
-		assert_eq!(archive.track, "timeline.z");
-		assert_eq!(archive.timescale, 1000);
-
-		// Archive PTS 2000 (ms) lands 2s after the wall epoch, whatever the track timescale.
-		let expected = std::time::UNIX_EPOCH
-			+ std::time::Duration::from_millis(crate::catalog::MOQ_EPOCH_UNIX_MILLIS + 1_751_846_402_000);
+		// PTS 2000 ms lands 2s after the wall epoch, whatever the track timescale.
+		let expected = moq_net::clock::EPOCH + std::time::Duration::from_millis(1_751_846_402_000);
 		assert_eq!(
 			clock
-				.wall_clock(moq_net::Timestamp::from_scale(2000, archive.timescale as u64).unwrap())
+				.wall_clock(moq_net::Timestamp::from_millis(2000).unwrap())
 				.unwrap(),
 			expected
 		);
 	}
 
 	#[test]
-	fn archive_roundtrips_at_the_root() {
-		let mut archive = crate::catalog::Archive::new("timeline.z");
-		archive.duration_max = Some(2000);
-		archive.replay = Some(moq_net::path::RelativeOwned::new("recordings/clip"));
-		archive.version = Some(crate::catalog::Archive::VERSION);
-
-		let catalog = Catalog::<()> {
-			archive: Some(archive.clone()),
-			..Default::default()
-		};
-
-		let json = catalog.to_json().expect("failed to encode");
-		assert!(json.contains(r#""archive":{"track":"timeline.z""#), "{json}");
-		assert!(
-			!json.contains(r#""timeline":"#),
-			"the old root key must not appear: {json}"
-		);
-		assert_eq!(
-			Catalog::<()>::from_str(&json).expect("failed to decode").archive,
-			Some(archive)
-		);
-	}
-
-	#[test]
-	fn an_incompatible_archive_leaves_media_playable() {
+	fn a_retired_root_archive_is_ignored() {
 		let video = serde_json::json!({
 			"renditions": {"video": {"codec": "avc1.64001f", "container": {"kind": "legacy"}}}
 		});
 		let media = Catalog::<()>::from_str(&serde_json::json!({"video": video}).to_string()).unwrap();
-		for archive in [
-			serde_json::json!({"timelines": {"video": "video.timeline.z"}, "timescale": 1000}),
-			serde_json::json!({"track": "timeline.z", "store": "not a url"}),
-			serde_json::json!({"track": 42}),
-			serde_json::json!({"future": "archive"}),
-			serde_json::json!("archive"),
-			serde_json::json!([]),
-			serde_json::Value::Null,
-		] {
-			let json = serde_json::json!({"video": video, "archive": archive}).to_string();
-			let catalog = Catalog::<()>::from_str(&json).expect("archive metadata must not reject media");
-			assert_eq!(catalog.archive, None);
-			assert_eq!(catalog.video, media.video);
-			assert!(!catalog.to_json().unwrap().contains("\"archive\""));
-		}
-	}
-
-	#[test]
-	fn an_incompatible_archive_does_not_hide_invalid_media() {
-		Catalog::<()>::from_str(
-			r#"{"archive":{"timelines":{}},"video":{"renditions":{"video":{"codec":42,"container":{"kind":"legacy"}}}}}"#,
-		)
-		.expect_err("invalid media must still reject the catalog");
-	}
-
-	#[test]
-	fn a_legacy_root_timeline_is_not_an_archive() {
-		// No alias or fallback: a catalog that still names `timeline` at the root has no archive.
-		let catalog =
-			Catalog::<()>::from_str(r#"{"timeline":{"track":"timeline.z"}}"#).expect("legacy timeline broke decode");
-		assert_eq!(catalog.archive, None);
+		let archive = serde_json::json!({
+			"timelines": {"video": {"track": "video.timeline.z", "duration": 2000}},
+			"timescale": 1000,
+			"replay": "./recordings/clip",
+			"store": "https://objects.example/rec/",
+			"version": 3
+		});
+		let json = serde_json::json!({"video": video, "archive": archive}).to_string();
+		let catalog = Catalog::<()>::from_str(&json).expect("a retired archive must not reject the catalog");
+		assert_eq!(catalog, media);
+		assert!(!catalog.to_json().unwrap().contains("archive"));
 	}
 
 	#[test]
 	fn data_tracks_roundtrip() {
 		let mut encoded = r#"{
-			"video": {"renditions": {}},
-			"audio": {"renditions": {}},
 			"json": {
 				"tracks": {
 					"chat": {
 						"mode": "stream",
-						"compression": "deflate",
 						"schema": "https://example.com/chat.schema.json"
 					},
 					"status": {
@@ -795,11 +1207,10 @@ mod test {
 		encoded.retain(|c| !c.is_whitespace());
 
 		let mut chat = JsonConfig::new(Mode::Stream);
-		chat.compression = Some(Compression::Deflate);
 		chat.schema = Some("https://example.com/chat.schema.json".to_string());
 
 		let mut status = JsonConfig::new(Mode::Snapshot);
-		status.broadcast = Some(moq_net::path::RelativeOwned::new("source"));
+		status.broadcast = Some(moq_net::path::Relative::new("source").unwrap());
 
 		let mut thumbnail = BinaryConfig::new(Mode::Snapshot);
 		thumbnail.mime = Some("image/jpeg".to_string());
@@ -820,7 +1231,7 @@ mod test {
 	/// media.
 	#[test]
 	fn data_track_bitrate_and_jitter() {
-		let encoded = r#"{"video":{"renditions":{}},"audio":{"renditions":{}},"json":{"tracks":{"gps":{"mode":"stream","bitrate":8000,"jitter":100,"delay":250}}},"binary":{"tracks":{"frames":{"mode":"snapshot","bitrate":64000,"jitter":34}}}}"#;
+		let encoded = r#"{"json":{"tracks":{"gps":{"mode":"stream","bitrate":8000,"jitter":100,"delay":250}}},"binary":{"tracks":{"frames":{"mode":"snapshot","bitrate":64000,"jitter":34}}}}"#;
 
 		let mut gps = JsonConfig::new(Mode::Stream);
 		gps.bitrate = Some(8_000);
@@ -853,14 +1264,13 @@ mod test {
 		);
 	}
 
-	/// An application lists a data track in its own section by flattening a data config beside its
-	/// own fields, so the reading rules and the application's fields share one entry.
+	/// An application lists a data track in its own section with a nested data config, keeping config
+	/// fields separate from the application's own fields.
 	#[test]
-	fn a_data_config_flattens_into_an_application_entry() {
+	fn a_data_config_nests_in_an_application_entry() {
 		#[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
 		struct Mavlink {
-			#[serde(flatten)]
-			binary: BinaryConfig,
+			config: BinaryConfig,
 			sysid: u8,
 		}
 
@@ -870,29 +1280,25 @@ mod test {
 			mavlink: BTreeMap<String, Mavlink>,
 		}
 
-		let encoded = r#"{"video":{"renditions":{}},"audio":{"renditions":{}},"com.example.mavlink":{"telemetry":{"mode":"stream","compression":"deflate","sysid":1}}}"#;
+		let encoded = r#"{"com.example.mavlink":{"telemetry":{"config":{"mode":"stream","mime":"application/mavlink"},"sysid":1}}}"#;
 
 		let catalog = Catalog::<Ext>::from_str(encoded).unwrap();
 		let entry = &catalog.ext.mavlink["telemetry"];
 		assert_eq!(entry.sysid, 1);
-		assert_eq!(entry.binary.mode, Mode::Stream);
-		assert_eq!(entry.binary.compression, Some(Compression::Deflate));
-		assert!(
-			entry.binary.extra.is_empty(),
-			"the application's own fields are not unknown data-track fields"
-		);
+		assert_eq!(entry.config.mode, Mode::Stream);
+		assert_eq!(entry.config.mime.as_deref(), Some("application/mavlink"));
 		assert_eq!(catalog.to_json().unwrap(), encoded);
 	}
 
-	/// A track using a future mode or compression must survive a reparse-and-republish intact, so a
-	/// relay doesn't corrupt what it can't read. Its siblings stay readable.
+	/// A track using a future mode must survive a reparse-and-republish intact, so a relay doesn't
+	/// corrupt what it can't read. Its siblings stay readable.
 	#[test]
-	fn unknown_mode_and_compression_keep_siblings() {
+	fn unknown_mode_keeps_siblings() {
 		let encoded = r#"{
 			"json": {
 				"tracks": {
-					"future": {"mode": "windowed", "compression": "zstd"},
-					"known": {"mode": "stream", "compression": "deflate"}
+					"future": {"mode": "windowed"},
+					"known": {"mode": "stream"}
 				}
 			}
 		}"#;
@@ -901,11 +1307,9 @@ mod test {
 
 		let known = parsed.json.tracks.get("known").expect("missing track");
 		assert_eq!(known.mode, Mode::Stream);
-		assert_eq!(known.compression, Some(Compression::Deflate));
 
 		let future = parsed.json.tracks.get("future").expect("missing track");
 		assert_eq!(future.mode, Mode::Unknown("windowed".to_string()));
-		assert_eq!(future.compression, Some(Compression::Unknown("zstd".to_string())));
 
 		let output = parsed.to_json().expect("failed to encode");
 		assert!(
@@ -937,7 +1341,7 @@ mod test {
 	/// last, so an entry without a mode is malformed rather than assumed.
 	#[test]
 	fn a_track_without_a_mode_is_rejected() {
-		Catalog::<()>::from_str(r#"{"json":{"tracks":{"chat":{"compression":"deflate"}}}}"#)
+		Catalog::<()>::from_str(r#"{"json":{"tracks":{"chat":{"schema":"chat"}}}}"#)
 			.expect_err("a mode-less track must not decode");
 	}
 
@@ -984,5 +1388,349 @@ mod test {
 		// The extended consumer round-trips its own section.
 		let decoded: AppCatalog = serde_json::from_str(&json).expect("failed to decode app");
 		assert_eq!(decoded, app);
+	}
+
+	/// A newer draft may reshape a section, so the version is refused before any section is read,
+	/// wherever it sits in the object.
+	#[test]
+	fn a_newer_version_is_refused() {
+		for json in [
+			r#"{"version":5}"#,
+			r#"{"video":{"renditions":{"hd":{"codec":42}}},"version":5}"#,
+		] {
+			assert!(
+				matches!(Catalog::<()>::from_str(json), Err(crate::Error::UnsupportedVersion(5))),
+				"{json}"
+			);
+		}
+
+		// Plain serde refuses too, without the typed error.
+		let err = serde_json::from_str::<Catalog>(r#"{"version":5}"#).unwrap_err();
+		assert!(err.to_string().contains("unsupported catalog version 5"), "{err}");
+	}
+
+	/// A repeated `version` is refused rather than resolved to either copy, so a newer catalog can't
+	/// slip past the check by also claiming an old version.
+	#[test]
+	fn a_duplicate_version_is_refused() {
+		for json in [r#"{"version":5,"version":3}"#, r#"{"version":3,"version":3}"#] {
+			let err = Catalog::<()>::from_str(json).unwrap_err();
+			assert!(err.to_string().contains("duplicate field `version`"), "{json}: {err}");
+			assert!(Catalog::<()>::from_reader(json.as_bytes()).is_err(), "{json}");
+			// So does plain serde, at the root and in an entry.
+			assert!(serde_json::from_str::<Catalog>(json).is_err(), "{json}");
+		}
+		let entry = r#"{"video":{"renditions":{"hd":{"version":5,"version":3,"codec":"avc1.64001f"}}}}"#;
+		assert!(Catalog::<()>::from_str(entry).is_err(), "{entry}");
+		assert!(serde_json::from_str::<Catalog>(entry).is_err(), "{entry}");
+
+		// Any repeated member, not only `version`.
+		let repeated = r#"{"video":{"renditions":{"hd":{"codec":"avc1.64001f","codec":"vp8"}}}}"#;
+		assert!(Catalog::<()>::from_str(repeated).is_err(), "{repeated}");
+		assert!(serde_json::from_str::<Catalog>(repeated).is_err(), "{repeated}");
+	}
+
+	#[test]
+	fn a_supported_version_is_read() {
+		for json in [r#"{}"#, r#"{"version":3}"#, r#"{"version":4}"#] {
+			assert_eq!(Catalog::<()>::from_str(json).unwrap(), Catalog::default(), "{json}");
+		}
+		for malformed in [r#"{"version":"4"}"#, r#"{"version":-1}"#, r#"{"version":4.5}"#] {
+			assert!(
+				matches!(Catalog::<()>::from_str(malformed), Err(crate::Error::Json(_))),
+				"{malformed}"
+			);
+		}
+	}
+
+	/// The version is the root's, so an extension never sees it, even one that passes every
+	/// unknown member through.
+	#[test]
+	fn the_version_is_not_an_extension_member() {
+		type Passthrough = serde_json::Map<String, serde_json::Value>;
+		let catalog = Catalog::<Passthrough>::from_str(r#"{"version":4,"scte35":{}}"#).unwrap();
+		assert!(catalog.ext.contains_key("scte35"));
+		assert!(!catalog.ext.contains_key("version"));
+	}
+
+	/// An extension member the specification reserves would sit beside the base member as a
+	/// duplicate key: an extension `version` could override what the catalog actually needs.
+	#[test]
+	fn an_extension_reserved_member_is_refused() {
+		#[derive(Serialize, Default)]
+		struct Ext {
+			version: u64,
+		}
+
+		let catalog = Catalog {
+			ext: Ext { version: 3 },
+			..Default::default()
+		};
+		let err = catalog.to_json().unwrap_err();
+		assert!(err.to_string().contains("reserved member `version`"), "{err}");
+
+		// Every section name too, which would otherwise sit beside the section as a duplicate key.
+		for key in RESERVED {
+			let mut passthrough = Catalog::<serde_json::Map<String, serde_json::Value>>::default();
+			passthrough.ext.insert(key.into(), serde_json::json!({}));
+			let err = passthrough.to_json().unwrap_err();
+			assert!(err.to_string().contains(&format!("`{key}`")), "{key}: {err}");
+		}
+
+		// Any other member still flattens beside the base sections.
+		let ok = Catalog {
+			ext: serde_json::json!({ "scte35": {} }),
+			..Default::default()
+		};
+		assert_eq!(ok.to_json().unwrap(), r#"{"scte35":{}}"#);
+	}
+
+	fn h264() -> VideoConfig {
+		let mut config = VideoConfig::new(H264 {
+			profile: 0x64,
+			constraints: 0x00,
+			level: 0x1f,
+			in_band: false,
+		});
+		config.container = Container::Legacy;
+		config
+	}
+
+	/// Only a field an older reader would misread raises an entry's version; one it would merely
+	/// ignore leaves the entry readable by moq-hang-03. No moq-hang-04 field raises the root's.
+	#[test]
+	fn the_version_is_written_only_when_needed() {
+		let versions = |catalog: &Catalog| {
+			let value = serde_json::to_value(catalog).unwrap();
+			assert_eq!(value.get("version"), None, "the root version is never written");
+			let mut versions = BTreeMap::new();
+			for (section, map) in [
+				("video", "/video/renditions"),
+				("audio", "/audio/renditions"),
+				("json", "/json/tracks"),
+				("include", "/include"),
+			] {
+				for (id, entry) in value.pointer(map).and_then(|v| v.as_object()).into_iter().flatten() {
+					if let Some(version) = entry.get("version") {
+						versions.insert(format!("{section}.{id}"), version.as_u64().unwrap());
+					}
+				}
+			}
+			versions
+		};
+
+		let mut catalog = Catalog::<()>::default();
+		catalog.video.renditions.insert("hd".into(), h264());
+		let mut audio = AudioConfig::new(Opus, 48_000, 2);
+		audio.warmup = Some(std::time::Duration::from_millis(80));
+		catalog.audio.renditions.insert("en".into(), audio);
+		catalog.include.insert(
+			"extra".into(),
+			crate::catalog::Include::new(moq_net::path::Relative::new("../extra").unwrap()),
+		);
+		assert_eq!(
+			versions(&catalog),
+			BTreeMap::new(),
+			"an older reader still plays audio warmup"
+		);
+
+		// A `track` naming the ID is what an older reader subscribes to anyway.
+		catalog.video.renditions.get_mut("hd").unwrap().track = Some("hd".into());
+		assert_eq!(versions(&catalog), BTreeMap::new());
+
+		catalog.video.renditions.get_mut("hd").unwrap().track = Some("video".into());
+		assert_eq!(versions(&catalog), BTreeMap::from([("video.hd".into(), 4)]));
+		let json = catalog.to_json().unwrap();
+		assert!(json.contains(r#""hd":{"version":4,"#), "{json}");
+		assert_eq!(Catalog::<()>::from_str(&json).unwrap(), catalog);
+
+		let mut chat = JsonConfig::new(Mode::Stream);
+		chat.track = Some("chat.json".into());
+		catalog.json.insert("chat", chat).unwrap();
+		assert_eq!(
+			versions(&catalog),
+			BTreeMap::from([("video.hd".into(), 4), ("json.chat".into(), 4)])
+		);
+	}
+
+	/// moq-hang-04 defines `warmup` for audio only, so a video rendition's is an unknown field: read
+	/// past, never written back, and no reason for a `version`.
+	#[test]
+	fn a_video_warmup_is_ignored() {
+		let json = r#"{"video":{"renditions":{"hd":{"codec":"vp8","container":{"kind":"legacy"},"warmup":500}}}}"#;
+		let catalog = Catalog::<()>::from_str(json).unwrap();
+		assert_eq!(catalog.video.renditions["hd"].codec, crate::catalog::VideoCodec::VP8);
+		assert_eq!(
+			catalog.to_json().unwrap(),
+			r#"{"video":{"renditions":{"hd":{"codec":"vp8","container":{"kind":"legacy"}}}}}"#
+		);
+	}
+
+	/// Versions are computed, never carried: republishing a catalog that claimed more than it
+	/// uses writes what it actually needs.
+	#[test]
+	fn a_republish_recomputes_the_version() {
+		let json = r#"{"version":4,"video":{"renditions":{"hd":{"version":4,"codec":"avc1.64001f"}}},
+			"json":{"tracks":{"chat":{"version":4,"mode":"stream"}}}}"#;
+		let catalog = Catalog::<()>::from_str(json).unwrap();
+		assert!(
+			catalog.json.tracks["chat"].extra.is_empty(),
+			"the entry version is not an extension"
+		);
+		assert!(!catalog.to_json().unwrap().contains("version"));
+	}
+
+	/// An entry a newer draft defines is skipped and reported, even one this reader would call
+	/// malformed, while the rest of the catalog plays.
+	#[test]
+	fn a_newer_entry_is_skipped() {
+		let json = r#"{
+			"video": {"renditions": {
+				"compat": {"codec": "avc1.64001f"},
+				"next": {"version": 5, "codec": 42}
+			}},
+			"audio": {"renditions": {"next": {"version": 6}}},
+			"text": {"renditions": {"next": {"version": 5}}},
+			"json": {"tracks": {"next": {"version": 5}}},
+			"binary": {"tracks": {"next": {"version": 5, "mode": []}}},
+			"include": {"next": {"version": 5, "broadcast": 7}}
+		}"#;
+
+		let check = |catalog: Catalog| {
+			assert_eq!(catalog.video.renditions.keys().collect::<Vec<_>>(), ["compat"]);
+			assert!(catalog.audio.is_empty() && catalog.text.is_empty() && catalog.include.is_empty());
+			assert!(catalog.json.is_empty() && catalog.binary.is_empty());
+
+			let next = |version| BTreeMap::from([("next".to_string(), version)]);
+			assert_eq!(catalog.skipped.video, next(5));
+			assert_eq!(catalog.skipped.audio, next(6));
+			assert_eq!(catalog.skipped.text, next(5));
+			assert_eq!(catalog.skipped.json, next(5));
+			assert_eq!(catalog.skipped.binary, next(5));
+			assert_eq!(catalog.skipped.include, next(5));
+			assert_eq!(catalog.skipped.version(), Some(6));
+
+			// Never written, so a republish lists only what this reader read.
+			let republished = Catalog::<()>::from_str(&catalog.to_json().unwrap()).unwrap();
+			assert!(republished.skipped.is_empty());
+			assert_eq!(republished.skipped.version(), None);
+		};
+		check(Catalog::from_str(json).unwrap());
+		check(serde_json::from_str(json).unwrap());
+
+		// The root version still refuses the whole catalog.
+		let root = json.replacen('{', r#"{"version":5,"#, 1);
+		assert!(matches!(
+			Catalog::<()>::from_str(&root),
+			Err(crate::Error::UnsupportedVersion(5))
+		));
+
+		// Even when the newer draft reshaped an entry's own `version`, wherever the root's sits.
+		for entry in [r#"{"version":"new-shape"}"#, r#"{"version":5,"version":3}"#] {
+			for json in [
+				format!(r#"{{"version":5,"video":{{"renditions":{{"hd":{entry}}}}}}}"#),
+				format!(r#"{{"video":{{"renditions":{{"hd":{entry}}}}},"version":5}}"#),
+			] {
+				assert!(
+					matches!(Catalog::<()>::from_str(&json), Err(crate::Error::UnsupportedVersion(5))),
+					"{json}"
+				);
+			}
+		}
+	}
+
+	/// An entry readable by this draft is read whatever version it claims.
+	#[test]
+	fn a_supported_entry_version_is_read() {
+		for version in [0, 3, 4] {
+			let json =
+				format!(r#"{{"video":{{"renditions":{{"hd":{{"version":{version},"codec":"avc1.64001f"}}}}}}}}"#);
+			let catalog = Catalog::<()>::from_str(&json).unwrap();
+			assert!(catalog.video.renditions.contains_key("hd"), "{json}");
+			assert!(catalog.skipped.is_empty(), "{json}");
+		}
+	}
+
+	/// An entry's version is refused, with the catalog, when malformed or repeated, as the root's is:
+	/// otherwise a newer entry could slip past the check by also claiming an old version.
+	#[test]
+	fn a_malformed_entry_version_is_refused() {
+		for version in [r#""5""#, "-1", "4.5", "null", "[]"] {
+			let json = format!(r#"{{"json":{{"tracks":{{"chat":{{"version":{version},"mode":"stream"}}}}}}}}"#);
+			assert!(Catalog::<()>::from_str(&json).is_err(), "{json}");
+			assert!(serde_json::from_str::<Catalog>(&json).is_err(), "{json}");
+		}
+
+		for versions in [r#""version":5,"version":3"#, r#""version":3,"version":3"#] {
+			let json = format!(r#"{{"video":{{"renditions":{{"hd":{{{versions},"codec":"avc1.64001f"}}}}}}}}"#);
+			let err = Catalog::<()>::from_str(&json).unwrap_err();
+			assert!(err.to_string().contains("duplicate field `version`"), "{json}: {err}");
+			assert!(Catalog::<()>::from_reader(json.as_bytes()).is_err(), "{json}");
+		}
+	}
+
+	/// A data track extension member named `version` would sit beside the computed one.
+	#[test]
+	fn an_entry_extension_version_is_refused() {
+		let mut catalog = Catalog::<()>::default();
+		let mut chat = JsonConfig::new(Mode::Stream);
+		chat.extra.insert("version".into(), 3.into());
+		catalog.json.insert("chat", chat).unwrap();
+		let err = catalog.to_json().unwrap_err();
+		assert!(err.to_string().contains("must not carry a member `version`"), "{err}");
+	}
+
+	/// `without_ext` clears only the extension: every other field, including those a decoder fills,
+	/// survives the copy.
+	#[test]
+	fn without_ext_keeps_every_other_field() {
+		let mut catalog = Catalog::<serde_json::Map<String, serde_json::Value>> {
+			echo: Some(crate::catalog::Echo::new(moq_net::path::Relative::new("echo").unwrap())),
+			stats: Some(crate::catalog::Stats::new("stats")),
+			..Default::default()
+		};
+		catalog.ext.insert("app".into(), 1.into());
+		catalog.video.renditions.insert(
+			"video".into(),
+			VideoConfig::new(H264 {
+				profile: 0x64,
+				constraints: 0,
+				level: 0x28,
+				in_band: false,
+			}),
+		);
+		catalog
+			.audio
+			.renditions
+			.insert("audio".into(), AudioConfig::new(Opus, 48_000, 2));
+		catalog.sync.interval = Some(std::time::Duration::from_secs(2));
+		catalog.json.insert("chat", JsonConfig::new(Mode::Stream)).unwrap();
+		catalog
+			.binary
+			.insert("blob", BinaryConfig::new(Mode::Snapshot))
+			.unwrap();
+		catalog.include.insert(
+			"other".into(),
+			crate::catalog::Include::new(moq_net::path::Relative::new("other").unwrap()),
+		);
+		catalog.skipped.video.insert("future".into(), 9);
+
+		let stripped = catalog.without_ext();
+		let expected = Catalog::<()> {
+			video: catalog.video.clone(),
+			audio: catalog.audio.clone(),
+			sync: catalog.sync,
+			text: catalog.text.clone(),
+			json: catalog.json.clone(),
+			binary: catalog.binary.clone(),
+			stats: catalog.stats.clone(),
+			echo: catalog.echo.clone(),
+			include: catalog.include.clone(),
+			ext: (),
+			skipped: catalog.skipped.clone(),
+		};
+		assert_eq!(stripped, expected);
+		assert!(!stripped.json.tracks.is_empty() && !stripped.skipped.video.is_empty());
+		assert!(stripped.stats.is_some() && stripped.echo.is_some() && !stripped.include.is_empty());
 	}
 }

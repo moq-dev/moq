@@ -1,12 +1,64 @@
 //! Subscribe to an encoded audio track and emit raw PCM.
 
 use std::collections::VecDeque;
+use std::task::Poll;
+
+use kio::clock::Instant;
+use moq_mux::container::Read as Encoded;
+use std::time::Duration;
 
 use bytes::Bytes;
 
+use super::backpressure::{self, Backpressure};
 use super::decoder::{Config, Decoder};
+use crate::jitter::{self, Target};
 use crate::resample::{Remix, Resampler};
 use crate::{Activity, Error, Format, Frame, Layout};
+pub use moq_mux::container::Delay;
+
+/// The most lost media concealed per gap; the rest is a [`Read::Gap`]. libopus CELT turns to
+/// noise past five lost packets (100 ms at 20 ms), still about -20 dB below the speech it
+/// replaces, and the audio after a longer concealment recovers twice as far from the original.
+/// SILK fades to near silence over the same span.
+const CONCEAL_MAX: Duration = Duration::from_millis(100);
+
+/// One item of a [`Consumer`] read, in delivery order: decoded PCM, or a break in it.
+///
+/// The decoded counterpart of [`moq_mux::container::Read`], and the same shape
+/// `moq_video::decode::Read` has, so a player handles loss and ends alike for
+/// every media type.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum Read {
+	/// Decoded PCM.
+	Frame(Frame),
+	/// Media after what was already read was lost: a group was skipped or never arrived,
+	/// or a packet's timestamp did not continue the previous one. What follows does not
+	/// continue what came before, and every sample decoded before the loss precedes it.
+	///
+	/// A codec that conceals loss (Opus) fills up to the first 100 ms of the
+	/// loss with [`Read::Frame`]s first, so the gap covers only the rest, and a shorter loss
+	/// reads as no gap at all. A loss across a declared [`Read::End`] is never concealed.
+	///
+	/// The span is an upper bound, and `timestamp` is in the scale of the frame that follows.
+	#[non_exhaustive]
+	Gap {
+		/// The furthest presentation point already read.
+		timestamp: moq_net::Timestamp,
+		/// How long until the next frame resumes.
+		duration: Duration,
+	},
+	/// The publisher stopped its encoder: it paused, switched source, or finished.
+	///
+	/// Frames that follow and start before `end` are the stopped encoder's remaining
+	/// media: its codec drain, trimmed at `end`, and the resampler's tail. The first frame
+	/// at or past `end` comes from a fresh encoder, since a timeline only moves forward.
+	#[non_exhaustive]
+	End {
+		/// Where the stopped encoder's media stops.
+		end: moq_net::Timestamp,
+	},
+}
 
 /// Where a consumer starts on a track that already holds groups.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -15,8 +67,20 @@ pub enum Start {
 	/// Decode every cached group.
 	#[default]
 	Oldest,
-	/// Start at the newest cached group.
+	/// Start at the group covering the live edge less the playout delay and the catalog's
+	/// warmup, skipping the older cached groups. Opening waits for the track's live edge, or
+	/// its end.
 	Latest,
+}
+
+/// The delay a subscription for `options` carries: theirs, with the playout delay `stated` as the
+/// min, where a live join starts. [`Start::Oldest`] states none, which reaches back as far as the
+/// max delay allows rather than join the live edge.
+fn subscribed(options: &Options, stated: Duration) -> Delay {
+	match options.start {
+		Start::Oldest => options.delay.with_min(None),
+		Start::Latest => options.delay.with_min(stated),
+	}
 }
 
 /// PCM output conversion requested from [`Consumer`].
@@ -31,18 +95,64 @@ pub struct Output {
 	pub layout: Option<Layout>,
 }
 
+/// What a [`Consumer`] has read and decoded, cumulative for its life.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct Stats {
+	/// Packets read off the track, including any a [`Backpressure`] gate still holds encoded.
+	pub frames: u64,
+	/// Payload bytes of those packets.
+	pub bytes: u64,
+	/// Packets decoded.
+	pub decoded: u64,
+	/// Packets the decoder refused.
+	pub errors: u64,
+	/// The newest packet's media timestamp and the wall time it was read, once one was.
+	pub arrival: Option<hang::echo::Arrival>,
+}
+
 /// Subscription, decoder, and output policy for [`Consumer`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Options {
 	/// Low-level decoder configuration.
 	pub decoder: Config,
 	/// PCM output conversion.
 	pub output: Output,
-	/// Maximum media age accepted from the subscription.
-	pub max_age: std::time::Duration,
+	/// How far behind the live edge playback runs.
+	///
+	/// [`Delay::min`] is the playout delay: the jitter buffer a player holds ahead of the
+	/// playhead, reported by [`Consumer::delay`], and where a cold join starts. With
+	/// [`estimate`](Self::estimate) it is a floor under the measured delay instead. A
+	/// [`Start::Latest`] subscription states whichever delay the player holds as its min,
+	/// following the estimate; a [`Start::Oldest`] one states none, reaching back to the oldest
+	/// group.
+	/// A `min` beyond the track's max age is refused. [`Delay::max`] is how far a group may fall
+	/// behind the live edge before the subscription skips it, and how long a missing group is
+	/// waited for; it adds no buffering.
+	pub delay: Delay,
+	/// Measure the playout delay from arrival timing, never below [`Delay::min`] (default:
+	/// `true`). `false` holds exactly `delay.min`.
+	pub estimate: bool,
 	/// Initial cached-group policy.
 	pub start: Start,
+	/// The subscription priority, ordering this track against the others on the session under
+	/// congestion: higher is sent first. Defaults to hang's `PRIORITY.audio`;
+	/// [`Consumer::set_priority`] moves it while running.
+	pub priority: i8,
+}
+
+impl Default for Options {
+	fn default() -> Self {
+		Self {
+			decoder: Config::default(),
+			output: Output::default(),
+			delay: Delay::default(),
+			estimate: true,
+			start: Start::default(),
+			priority: hang::catalog::PRIORITY.audio,
+		}
+	}
 }
 
 impl Options {
@@ -57,16 +167,30 @@ impl Options {
 ///
 /// The mirror of [`encode::Producer`](crate::encode::Producer): output format /
 /// sample rate / layout are fixed at construction, and
-/// [`read`](Self::read) returns [`Frame`]s carrying the codec activity they
-/// were decoded from.
+/// [`read`](Self::read) returns [`Read`] events carrying decoded samples and track boundaries.
 pub struct Consumer {
 	decoder: Decoder,
-	track: moq_mux::container::Consumer<moq_mux::catalog::hang::Container>,
+	track: moq_mux::container::Consumer<moq_mux::catalog::hang::Wire>,
+	/// The subscription's preferences, for a priority change, until the track ends: holding them
+	/// past that would keep the publisher's demand the container released.
+	control: Option<moq_net::track::Control>,
 	resampler: Option<Resampler>,
 	/// Converts the decoded layout to the output's, when they differ.
 	remix: Option<Remix>,
 	options: Options,
-	max_age: std::time::Duration,
+	max_delay: std::time::Duration,
+	/// The track's max age, which clamps the max delay.
+	max_age: Option<std::time::Duration>,
+	/// Prime after a join or loss, never after a declared endpoint or at the track's
+	/// first packet, which the codec's own delay already primes.
+	warmup: Duration,
+	warmup_pending: bool,
+	/// Media decoded so far, up to the warmup. A gap keeps the codec's history, which primes
+	/// it as the browser's pre-roll does, so only what this falls short of is trimmed.
+	primed: Duration,
+	/// Whether a packet was read or lost yet, so the track's first packet can be told apart.
+	started: bool,
+	warmup_until: Option<moq_net::Timestamp>,
 	resolved_sample_rate: u32,
 	resolved_layout: Layout,
 	/// Where the next packet's timestamp should land: the last packet's timestamp
@@ -75,7 +199,7 @@ pub struct Consumer {
 	next_start: Option<moq_net::Timestamp>,
 	/// Frames decoded and not yet handed back, so a gap's tail can be returned
 	/// ahead of the packet that exposed it.
-	ready: VecDeque<Frame>,
+	ready: VecDeque<Read>,
 	/// Codec activity spans the resampler's buffered output still covers.
 	spans: VecDeque<ActivitySpan>,
 	/// Activity of the last span the output ran past, for the rounding samples the
@@ -90,15 +214,45 @@ pub struct Consumer {
 	frames_decoded: usize,
 	/// Logical endpoint carried by an empty legacy frame before terminal packets.
 	end: Option<moq_net::Timestamp>,
+	/// The group `end` came from: it bounds only the terminal packets that follow it there.
+	end_group: u64,
 	/// Presentation time of the first decoded terminal frame.
 	terminal_start: Option<moq_net::Timestamp>,
-	/// Last container playhead generation applied to timeline state.
-	discontinuity: u64,
+	/// The playout delay, fixed or estimated from arrivals.
+	target: Target,
+	/// The playout delay the subscription states as its [`Delay::min`] in place of
+	/// [`Options::delay`]'s.
+	stated: Duration,
+	/// Where arrival times are measured from.
+	origin: Instant,
+	/// Packets read and observed but not yet decoded, held by the [`Backpressure`] gate,
+	/// each with when it arrived, and how many of them are gaps or ends.
+	pending: VecDeque<(Encoded, kio::clock::Instant)>,
+	breaks: usize,
+	/// When the latest packet decoded arrived.
+	arrived: Option<kio::clock::Instant>,
+	/// The track ended, or failed with this error, behind whatever is pending.
+	ended: Option<Option<Error>>,
+	/// The gate, while its [`Backpressure`] handle lives.
+	gate: Option<kio::Consumer<backpressure::State>>,
+	/// The latest gap or end handed over: a playhead at or before it is from the timeline it ended.
+	boundary: Option<Duration>,
+	/// The duration of the latest decoded packet, which the next one is taken to match.
+	frame: Duration,
+	/// The group of the latest end read, until a later group or a loss arrives.
+	declared: Option<u64>,
+	/// What [`stats`](Self::stats) reports.
+	stats: Stats,
 }
 
 struct ActivitySpan {
 	end: moq_net::Timestamp,
 	activity: Activity,
+}
+
+/// A target in `f64` milliseconds as a [`Duration`].
+fn from_millis(millis: f64) -> Duration {
+	Duration::from_secs_f64(millis / 1000.0)
 }
 
 impl Consumer {
@@ -110,68 +264,103 @@ impl Consumer {
 		name: impl Into<String>,
 		options: Options,
 	) -> Result<Self, Error> {
-		let decoder = Decoder::new(catalog, &options.decoder)?;
+		Self::from_binding(&moq_mux::Binding::new(broadcast.clone()), catalog, name, options).await
+	}
+
+	/// [`new`](Self::new), subscribing through `binding`, which follows a cold on-demand claim
+	/// onto its job (see [`moq_mux::Binding::subscribe`]).
+	pub async fn from_binding(
+		binding: &moq_mux::Binding,
+		catalog: &hang::catalog::AudioConfig,
+		name: impl Into<String>,
+		options: Options,
+	) -> Result<Self, Error> {
+		// Only a codec, layout, or description the decoder refuses is a capability refusal.
+		// Codec faults and conditions learned from the subscription, such as retention,
+		// keep their original errors.
+		let setup = |err| match err {
+			Error::Unsupported(reason) => Error::UnsupportedConfig(reason),
+			err => err,
+		};
+		let decoder = Decoder::new(catalog, &options.decoder).map_err(setup)?;
 		let sample_rate = options.output.sample_rate.unwrap_or_else(|| decoder.sample_rate());
 		let layout = options.output.layout.unwrap_or_else(|| decoder.layout());
 		let remix = (decoder.layout() != layout)
 			.then(|| Remix::new(decoder.layout(), layout))
-			.transpose()?;
+			.transpose()
+			.map_err(setup)?;
 
-		let resampler = if sample_rate == decoder.sample_rate() {
-			None
-		} else {
-			let chunk_frames = (decoder.sample_rate() as usize * 20) / 1000;
-			Some(Resampler::new(
-				decoder.sample_rate(),
-				sample_rate,
-				decoder.layout().channels(),
-				chunk_frames,
-			)?)
-		};
+		if sample_rate == 0 {
+			return Err(Error::Unsupported("output sample rate must be > 0".into()));
+		}
 
 		let name = name.into();
-		let track = broadcast.track(&name)?;
-		let mut subscriber = track
+		let warmup = catalog.warmup.unwrap_or_default().min(moq_mux::container::DELAY_MAX);
+		let target = Target::new(options.delay.min.unwrap_or_default(), options.estimate, catalog.jitter);
+		// The subscription states the playout delay as its min from the start, the estimate's cold
+		// start included, so a live join reaches back by it (see `next`).
+		let stated = from_millis(target.millis());
+		let playout = moq_mux::container::Playout::new(subscribed(&options, stated), warmup);
+		// The whole delay from the start, as the container keeps it: the transport enforces the
+		// max too, so a narrower one while joining would drop the groups queued behind a reader
+		// slow to take its first, and the publisher should never see a stated zero min first.
+		let (_, mut subscriber) = binding
 			.subscribe(
-				moq_net::track::Subscription::default()
-					.with_priority(hang::catalog::PRIORITY.audio)
-					.with_max_age(options.max_age),
+				hang::catalog::Reference::track(catalog, &name),
+				playout.subscription(
+					moq_net::track::Subscription::default()
+						.with_ranges([moq_net::track::Range::ALL.with_priority(options.priority)]),
+				),
 			)
-			.await?;
-		// A decoder often opens on a track that is already cached: a replacement
-		// decoder subscribes while its predecessor still holds groups, and a
-		// rendition switched away from and back to stays warm on the origin for
-		// `TRACK_IDLE_LINGER` (cached groups, not an upstream subscription). A
-		// caller that asked for `Start::Latest` wants none of that backlog,
-		// because a cursor starting at sequence zero replays every cached group
-		// at decode speed before reaching live media, which on a thirty-second
-		// retention is half a minute of sound raced through.
-		//
-		// This moves the local read cursor and deliberately not
-		// `Subscription::group_start`. That field is a request to the publisher,
-		// aggregated across every live subscriber, so naming a stale cached
-		// sequence there asks the publisher to rewind the track for everyone
-		// reading it. What a player wants is to skip what it already has.
-		if options.start == Start::Latest
-			&& let Some(live_edge) = track.latest()
-		{
-			subscriber.set_groups(live_edge..);
+			.await
+			.map_err(Error::from_mux)?;
+		// The live edge is known only once the feed is live, so wait for it rather than read the
+		// backlog of a warm copy still waiting on its source; the wait ends with the track.
+		if options.start == Start::Latest {
+			subscriber.largest().await;
 		}
+		let control = subscriber.control();
 		let track = subscriber;
-		let max_age = options.max_age.min(track.info().max_age);
+		let max_age = track.info().max_age;
+		let max_delay = options
+			.delay
+			.max
+			.unwrap_or(Duration::MAX)
+			.min(max_age.unwrap_or(Duration::MAX));
+		// Holding longer than the publisher's max age would wait on groups that go stale
+		// before they play, so the caller asked for something impossible.
+		let delay = options.delay.min.unwrap_or_default();
+		if let Some(max_age) = max_age
+			&& delay > max_age
+		{
+			return Err(Error::Unsupported(format!(
+				"playout delay {delay:?} exceeds the track's max age of {max_age:?}"
+			)));
+		}
 		// The catalog says how the track is framed, and it is not always the legacy
 		// wire: `moq import fmp4` publishes CMAF. Reading a moof+mdat fragment as a
 		// varint timestamp plus a payload decodes to garbage rather than failing.
-		let container = moq_mux::catalog::hang::Container::try_from(catalog)?;
-		let track = moq_mux::container::Consumer::new(track, container);
+		let container = moq_mux::catalog::hang::Wire::try_from(catalog)?;
+		// The start reaches the playout delay plus the warmup back, while the container skips at
+		// the max delay alone.
+		let track = playout.consumer(track, container);
 
 		Ok(Self {
+			target,
+			stated,
 			decoder,
 			track,
-			resampler,
+			control: Some(control),
+			resampler: None,
 			remix,
 			options,
+			max_delay,
 			max_age,
+			warmup,
+			warmup_pending: !warmup.is_zero(),
+			primed: Duration::ZERO,
+			warmup_until: None,
+			started: false,
 			resolved_sample_rate: sample_rate,
 			resolved_layout: layout,
 			next_start: None,
@@ -182,8 +371,18 @@ impl Consumer {
 			delay_trimmed: 0,
 			frames_decoded: 0,
 			end: None,
+			end_group: 0,
 			terminal_start: None,
-			discontinuity: 0,
+			origin: now(),
+			pending: VecDeque::new(),
+			breaks: 0,
+			arrived: None,
+			ended: None,
+			gate: None,
+			boundary: None,
+			frame: Duration::ZERO,
+			declared: None,
+			stats: Stats::default(),
 		})
 	}
 
@@ -197,9 +396,58 @@ impl Consumer {
 		&self.options
 	}
 
-	/// The effective age budget after clamping to the publisher's retention window.
-	pub fn max_age(&self) -> std::time::Duration {
-		self.max_age
+	/// The effective skip budget after clamping to the track's max age, excluding decoder warmup.
+	pub fn max_delay(&self) -> std::time::Duration {
+		self.max_delay
+	}
+
+	/// Move [`Delay::max`] mid-stream, clamped to the track's max age like [`Options::delay`].
+	///
+	/// A player whose playout delay moves calls this to keep the subscription reaching as far
+	/// behind it, as `moq play` keeps it at the delay plus its time stretch.
+	///
+	/// A history subscription, [`Start::Oldest`] with no [`Delay::max`], reads every group in
+	/// order and ignores it: the transport delivers nothing past a missing group, so there is no
+	/// budget to skip at.
+	pub fn set_max_delay(&mut self, max: std::time::Duration) {
+		if self.options.start == Start::Oldest && self.options.delay.max.is_none() {
+			return;
+		}
+		self.options.delay = self.options.delay.with_max(max);
+		self.track.set_delay(self.stated());
+		self.max_delay = max.min(self.max_age.unwrap_or(std::time::Duration::MAX));
+	}
+
+	/// Move [`Options::priority`] mid-stream, updating the subscription in place rather than
+	/// resubscribing, so nothing already fetched is dropped or fetched again.
+	pub fn set_priority(&mut self, priority: i8) {
+		self.options.priority = priority;
+		let Some(control) = &self.control else {
+			return;
+		};
+		let mut subscription = control.subscription();
+		if subscription.ranges.iter().any(|range| range.priority != priority) {
+			for range in &mut subscription.ranges {
+				range.priority = priority;
+			}
+			// Closed only once the track ended, when there is nothing left to prioritize.
+			let _ = control.update(subscription);
+		}
+	}
+
+	/// The playout delay to hold ahead of the playhead right now: the fixed
+	/// [`Delay::min`], or with [`Options::estimate`] the estimate from every frame read so far.
+	///
+	/// The estimate measures when each packet landed in this node's cache
+	/// ([`moq_mux::container::Consumer::arrival`]), so neither a hole the container waits out nor
+	/// a late read holds the packets behind it as jitter.
+	pub fn delay(&self) -> Duration {
+		from_millis(self.target.millis())
+	}
+
+	// The delay the subscription carries; see [`subscribed`].
+	fn stated(&self) -> Delay {
+		subscribed(&self.options, self.stated)
 	}
 
 	/// Sample rate samples are actually delivered at, which is
@@ -213,7 +461,30 @@ impl Consumer {
 		self.resolved_layout
 	}
 
-	/// Read the next decoded PCM frame, or `None` when the track ends.
+	/// Gate decoding behind the returned [`Backpressure`], replacing any earlier gate.
+	///
+	/// [`read`](Self::read) keeps reading packets as they arrive and holds them encoded
+	/// until the gate admits them. Dropping the handle decodes every packet as it arrives
+	/// again.
+	pub fn backpressure(&mut self) -> Backpressure {
+		let (backpressure, gate) = Backpressure::new();
+		self.gate = Some(gate);
+		backpressure
+	}
+
+	/// When the packet behind the latest decoded frame landed in this node's cache
+	/// ([`moq_mux::container::Consumer::arrival`]), which a hole or a gate holding it encoded
+	/// may have kept well before [`read`](Self::read) handed the frame over.
+	pub fn arrival(&self) -> Option<kio::clock::Instant> {
+		self.arrived
+	}
+
+	/// What this consumer has read and decoded so far.
+	pub fn stats(&self) -> Stats {
+		self.stats.clone()
+	}
+
+	/// Read decoded PCM or a track boundary, or `None` when the track ends.
 	///
 	/// [`Frame::activity`] reports whether the packet these samples came from
 	/// coded audio. It describes where the frame begins, so a resampled
@@ -225,142 +496,466 @@ impl Consumer {
 	/// side stay anchored to their own packet timeline, so the hole is there to
 	/// see. "Doesn't continue" allows for the quantization the stamps carry, which
 	/// on a millisecond-stamped ingest is most of a millisecond.
-	pub async fn read(&mut self) -> Result<Option<Frame>, Error> {
+	pub async fn read(&mut self) -> Result<Option<Read>, Error> {
 		loop {
 			if let Some(frame) = self.ready.pop_front() {
 				return Ok(Some(frame));
 			}
 
-			let mux_frame = self.track.read().await?;
-			self.apply_discontinuity()?;
-			let Some(mux_frame) = mux_frame else {
-				return self.flush();
+			let (mux_frame, track_start) = match self.next().await? {
+				Some(Encoded::Frame { group, frame, .. }) => {
+					let first = !std::mem::replace(&mut self.started, true);
+					// A later group after a declared end comes from a fresh encoder; the end's
+					// own group carries the stopped encoder's final packets, trimmed below.
+					if self.end.is_some() && group != self.end_group {
+						self.restart()?;
+						self.fresh_encoder();
+					}
+					// A group with nothing below it, which its publisher declares by skipping
+					// every start before it, is the track's first, and a group delivers from its
+					// frame 0 or not at all, so reading it first means decoding from the
+					// encoder's first packet. A finished group's end marker may come first; it
+					// carries no media.
+					(frame, first && self.track.is_skipped(0..group))
+				}
+				// Behind whatever the resampler held from before the loss.
+				Some(Encoded::Gap {
+					timestamp, duration, ..
+				}) => {
+					self.started = true;
+					let resume = resume(timestamp, duration)?;
+					// Groups lost past a declared end were the fresh encoder's, so the packet
+					// after them still comes from it, and decodes as its first, unprimed: a wire
+					// before lite-07 names the run the publisher skipped across its silence a
+					// drop, so after every pause this gap is that silence, not lost media, and
+					// stays silent rather than concealed.
+					let fresh = self.end.is_some();
+					// Lost media continues the codec's history as far as it conceals, and only
+					// the rest is a hole.
+					let timestamp = match self.conceal(resume)? {
+						Some(end) if !discontinuous(end, resume)? => continue,
+						Some(end) => earlier(end.convert(resume.scale().ok_or(moq_net::TimeOverflow)?)?, resume),
+						None => timestamp,
+					};
+					self.boundary = Some(Duration::try_from(timestamp)?);
+					self.restart()?;
+					self.warmup_pending = !self.warmup.is_zero();
+					if fresh {
+						self.fresh_encoder();
+					}
+					self.ready.push_back(Read::Gap {
+						timestamp,
+						duration: resume.checked_sub(timestamp)?.try_into()?,
+					});
+					continue;
+				}
+				// The resampler keeps running: the stopped encoder's final packets follow in
+				// the marker's group and continue its media. What it still holds comes out
+				// after the end, starting before it, once a fresh encoder or the track's end
+				// drains it.
+				Some(Encoded::End { group, end, .. }) => {
+					self.boundary = Some(Duration::try_from(end)?);
+					self.end = Some(end);
+					self.end_group = group;
+					self.frames_decoded = 0;
+					self.terminal_start = None;
+					self.ready.push_back(Read::End { end });
+					continue;
+				}
+				// A read kind added later carries nothing this decoder plays.
+				Some(_) => continue,
+				None => return Ok(self.flush()?.map(Read::Frame)),
 			};
 
-			if let Some(end) = self.track.end()
-				&& self.end != Some(end)
-			{
-				self.end = Some(end);
-				self.frames_decoded = 0;
-				self.terminal_start = None;
-			}
+			let timestamp = mux_frame.timestamp;
 
 			// Undeclared holes are routine: a skipped stalled group, a packet the
-			// decoder refused, an ingest that resynced. Drop every stage's state at
+			// decoder refused, an ingest that resynced. Drop the timeline's state at
 			// the edge, before the packet after it goes anywhere near the decoder.
 			//
 			// Skipped once an end marker arrives, because from there the terminal
 			// phase reconstructs each batch's time from the marker rather than
 			// reading it off the packet, so there is nothing left to compare.
 			if self.end.is_none()
-				&& self
-					.next_start
-					.is_some_and(|next| discontinuous(next, mux_frame.timestamp))
-				&& let Some(frame) = self.gap()?
+				&& let Some(next) = self.next_start
+				&& discontinuous(next, timestamp)?
 			{
-				self.ready.push_back(frame);
-			}
-
-			let rate = self.decoder.sample_rate();
-			let epoch = *self.epoch.get_or_insert(mux_frame.timestamp);
-			let delay = self.decoder.delay_remaining();
-			let decoded = self.decoder.decode(&mux_frame.payload)?;
-			// Codec delay trimmed off the front is media this packet covered even
-			// though no samples came out, so it still moves the packet after it along.
-			let trimmed = delay - self.decoder.delay_remaining();
-			self.delay_trimmed += trimmed;
-			let activity = decoded.activity;
-			let mut decoded = decoded.samples;
-			if let Some(end) = self.end {
-				let terminal_start = *self
-					.terminal_start
-					.get_or_insert(rewind(mux_frame.timestamp, self.delay_trimmed, rate)?.max(epoch));
-				let total = frames_between(terminal_start, end, rate)?;
-				let remaining = total.saturating_sub(self.frames_decoded);
-				decoded.truncate(remaining.saturating_mul(self.decoder.layout().channels() as usize));
-			}
-
-			let frames = decoded.len() / self.decoder.layout().channels() as usize;
-			let decoded_at = if let Some(terminal_start) = self.terminal_start {
-				advance(terminal_start, self.frames_decoded, rate)?
-			} else {
-				// The codec delay is padding before the epoch, not a hole after the
-				// first short frame. Keep later output contiguous by moving it back over
-				// everything trimmed since this decoder epoch began.
-				rewind(mux_frame.timestamp, self.delay_trimmed, rate)?.max(epoch)
-			};
-			if self.end.is_some() {
-				self.frames_decoded += frames;
-			}
-			// Packet continuity stays on the encoded timeline. `decoded_at` may be
-			// earlier because codec pre-skip is padding before the decoded epoch.
-			self.next_start = Some(advance(mux_frame.timestamp, frames + trimmed, rate)?);
-			if decoded.is_empty() {
-				continue;
-			}
-
-			let (pcm, timestamp) = match self.resampler.as_mut() {
-				// The resampler works in fixed chunks, so it holds back whatever didn't
-				// fill one. What comes out next starts with those held-back samples, which
-				// arrived before this packet did, so it is stamped where they arrived.
-				// Reading that off this packet instead would place the audio late by up to
-				// a chunk, sawtoothing A/V sync, and drag it the whole way whenever the
-				// source jumps forward without declaring a hole.
-				Some(r) => {
-					let held = if r.pending_frames() == 0 {
-						decoded_at
-					} else {
-						r.held_at().unwrap_or(decoded_at)
-					};
-					let skipped = r.skipped();
-					let pcm = r.process(&decoded, decoded_at)?;
-					(pcm, rewind(held, skipped, self.resolved_sample_rate)?)
+				// A hole is lost media, concealed as far as the codec can.
+				let next = self.conceal(timestamp)?.unwrap_or(next);
+				if discontinuous(next, timestamp)? {
+					if let Some(frame) = self.gap()? {
+						self.ready.push_back(Read::Frame(frame));
+					}
+					// From where the timeline should have continued to where it did, which an
+					// overlap leaves empty.
+					let start = earlier(
+						next.convert(timestamp.scale().ok_or(moq_net::TimeOverflow)?)?,
+						timestamp,
+					);
+					self.ready.push_back(Read::Gap {
+						timestamp: start,
+						duration: timestamp.checked_sub(start)?.try_into()?,
+					});
 				}
-				None => (decoded, decoded_at),
-			};
-
-			let decoded_end = advance(decoded_at, frames, rate)?;
-
-			// The resampler hands back samples it was holding from earlier packets,
-			// so what comes out starts before the packet that filled its chunk. Track
-			// where each packet's activity ends so the output can be labelled by
-			// where it actually begins, not by the packet just submitted.
-			let resampled = self.resampler.is_some();
-			if resampled {
-				self.spans.push_back(ActivitySpan {
-					end: decoded_end,
-					activity,
-				});
 			}
 
-			// A packet shorter than the resampler's chunk leaves nothing to hand
-			// over yet. Read on rather than returning a frame with no samples, which
-			// a caller would otherwise see as audio arriving.
-			if pcm.is_empty() {
-				continue;
-			}
-
-			let activity = if resampled {
-				self.activity_at(timestamp)
+			let decoded = self.decode(&mux_frame.payload, timestamp, track_start);
+			if decoded.is_ok() {
+				self.stats.decoded += 1;
 			} else {
-				activity
-			};
-			// Queued rather than returned, so a tail drained at a gap earlier in this
-			// same iteration still comes out first. The next turn of the loop pops it.
-			let frame = self.frame(pcm, timestamp, activity)?;
-			self.ready.push_back(frame);
+				self.stats.errors += 1;
+			}
+			decoded?;
 		}
 	}
 
-	/// A playhead event re-applies startup delay and skip. The decoder is not reset:
-	/// the next group already starts on a keyframe, and pre-skip is a play-path concern.
-	fn apply_discontinuity(&mut self) -> Result<(), Error> {
-		let discontinuity = self.track.discontinuity();
-		if discontinuity == self.discontinuity {
+	/// Conceal the packets lost between where the timeline should continue and `resume`, up to
+	/// [`CONCEAL_MAX`], returning where the concealed audio ends. `None` when nothing is
+	/// concealed: nothing decoded since the last break, a declared end is pending, or the codec
+	/// cannot conceal.
+	fn conceal(&mut self, resume: moq_net::Timestamp) -> Result<Option<moq_net::Timestamp>, Error> {
+		let Some(start) = self.next_start else {
+			return Ok(None);
+		};
+		if self.end.is_some() || self.frame.is_zero() || !self.decoder.conceals() {
+			return Ok(None);
+		}
+		// A millisecond-stamped resume may land up to a millisecond before the packet ending there.
+		let lost = Duration::try_from(resume)?
+			.saturating_sub(Duration::try_from(start)?)
+			.saturating_add(Duration::from_millis(1));
+		let packets = (lost.min(CONCEAL_MAX).as_nanos() / self.frame.as_nanos()) as usize;
+		if packets == 0 {
+			return Ok(None);
+		}
+		// Each concealed packet is placed by the samples before it, not by the previous one's
+		// stamp, which a coarse timescale would round down packet by packet.
+		let rate = self.decoder.sample_rate();
+		let samples = ((self.frame.as_nanos() * u128::from(rate) + 500_000_000) / 1_000_000_000) as usize;
+		for packet in 0..packets {
+			self.decode(&[], advance(start, packet * samples, rate)?, false)?;
+		}
+		let end = advance(start, packets * samples, rate)?;
+		self.next_start = Some(end);
+		Ok(Some(end))
+	}
+
+	/// Decode one packet, an empty one concealing a lost packet, and queue its output.
+	fn decode(&mut self, payload: &[u8], timestamp: moq_net::Timestamp, track_start: bool) -> Result<(), Error> {
+		let rate = self.decoder.sample_rate();
+		let epoch = *self.epoch.get_or_insert(timestamp);
+		let delay = self.decoder.delay_remaining();
+		self.decoder.decode(payload)?;
+		// Each packet is placed by its own samples, which a decoder that holds or splits
+		// its output would hand back somewhere else.
+		let contract = |name: &str| {
+			Error::Codec(format!(
+				"{name} did not ready exactly one output for one packet, and playback places exactly one"
+			))
+		};
+		let Some(decoded) = self.decoder.receive()? else {
+			return Err(contract(self.decoder.name()));
+		};
+		if self.decoder.receive()?.is_some() {
+			return Err(contract(self.decoder.name()));
+		}
+		// Anchored only once a packet decodes: a refused one primed nothing. The track's
+		// first packet has no history to warm up from: the codec's pre-skip, trimmed by
+		// the decoder, is all the priming its encoder declared.
+		if std::mem::take(&mut self.warmup_pending) && !track_start {
+			let warmup = self.warmup.saturating_sub(self.primed);
+			if !warmup.is_zero() {
+				let warmup =
+					moq_net::Timestamp::try_from(warmup)?.convert(timestamp.scale().ok_or(moq_net::TimeOverflow)?)?;
+				self.warmup_until = Some(timestamp.checked_add(warmup)?);
+			}
+		}
+		// Codec delay trimmed off the front is media this packet covered even
+		// though no samples came out, so it still moves the packet after it along.
+		let trimmed = delay - self.decoder.delay_remaining();
+		self.delay_trimmed += trimmed;
+		let activity = decoded.activity;
+		let mut decoded = decoded.samples;
+		// The packet's duration as the codec states it, never read off the
+		// timestamps: those carry every tune-in and hole along with the spacing.
+		let covered = decoded.len() / self.decoder.layout().channels() as usize + trimmed;
+		// Concealment is the same length as the packet before it, and primes nothing.
+		if covered > 0 && !payload.is_empty() {
+			self.target.set_frame(covered as f64 * 1000.0 / rate as f64);
+			self.frame = Duration::from_secs_f64(covered as f64 / rate as f64);
+			self.primed = self.primed.saturating_add(self.frame).min(self.warmup);
+		}
+		if let Some(end) = self.end {
+			let terminal_start = *self
+				.terminal_start
+				.get_or_insert(later(rewind(timestamp, self.delay_trimmed, rate)?, epoch));
+			let total = frames_between(terminal_start, end, rate)?;
+			let remaining = total.saturating_sub(self.frames_decoded);
+			decoded.truncate(remaining.saturating_mul(self.decoder.layout().channels() as usize));
+		}
+
+		let frames = decoded.len() / self.decoder.layout().channels() as usize;
+		let decoded_at = if let Some(terminal_start) = self.terminal_start {
+			advance(terminal_start, self.frames_decoded, rate)?
+		} else {
+			// The codec delay is padding before the epoch, not a hole after the
+			// first short frame. Keep later output contiguous by moving it back over
+			// everything trimmed since this decoder epoch began.
+			later(rewind(timestamp, self.delay_trimmed, rate)?, epoch)
+		};
+		if self.end.is_some() {
+			self.frames_decoded += frames;
+		}
+		// Packet continuity stays on the encoded timeline. `decoded_at` may be
+		// earlier because codec pre-skip is padding before the decoded epoch.
+		self.next_start = Some(advance(timestamp, frames + trimmed, rate)?);
+		if decoded.is_empty() {
 			return Ok(());
 		}
 
-		self.discontinuity = discontinuity;
+		if self.resampler.is_none() && rate != self.resolved_sample_rate {
+			// A decoded frame pays for the channel count. Bound the input
+			// window in frames, and its duration at low rates, so neither
+			// side's allocation grows with a catalog's rate declaration.
+			let chunk_frames = (rate as usize / 50).clamp(1, 960);
+			self.resampler = Some(Resampler::new(
+				rate,
+				self.resolved_sample_rate,
+				self.decoder.layout().channels(),
+				chunk_frames,
+			)?);
+		}
+
+		let (pcm, timestamp) = match self.resampler.as_mut() {
+			// The resampler works in fixed chunks, so it holds back whatever didn't
+			// fill one. What comes out next starts with those held-back samples, which
+			// arrived before this packet did, so it is stamped where they arrived.
+			// Reading that off this packet instead would place the audio late by up to
+			// a chunk, sawtoothing A/V sync, and drag it the whole way whenever the
+			// source jumps forward without declaring a hole.
+			Some(r) => {
+				let held = if r.pending_frames() == 0 {
+					decoded_at
+				} else {
+					r.held_at().unwrap_or(decoded_at)
+				};
+				let timestamp = r.output_at(held)?;
+				let pcm = r.process(&decoded, decoded_at)?;
+				(pcm, timestamp)
+			}
+			None => (decoded, decoded_at),
+		};
+
+		let decoded_end = advance(decoded_at, frames, rate)?;
+
+		// The resampler hands back samples it was holding from earlier packets,
+		// so what comes out starts before the packet that filled its chunk. Track
+		// where each packet's activity ends so the output can be labelled by
+		// where it actually begins, not by the packet just submitted.
+		let resampled = self.resampler.is_some();
+		if resampled {
+			self.spans.push_back(ActivitySpan {
+				end: decoded_end,
+				activity,
+			});
+		}
+
+		// A packet shorter than the resampler's chunk leaves nothing to hand
+		// over yet. Read on rather than returning a frame with no samples, which
+		// a caller would otherwise see as audio arriving.
+		if pcm.is_empty() {
+			return Ok(());
+		}
+
+		let activity = if resampled {
+			self.activity_at(timestamp)
+		} else {
+			activity
+		};
+		// Queued rather than returned, so a tail drained at a gap earlier in this
+		// same iteration still comes out first. The next turn of the loop pops it.
+		if let Some(frame) = self.frame(pcm, timestamp, activity)? {
+			self.ready.push_back(Read::Frame(frame));
+		}
+		Ok(())
+	}
+
+	/// The next packet or boundary the gate admits, reading and observing every packet
+	/// that arrives meanwhile, or `None` once the track ends.
+	async fn next(&mut self) -> Result<Option<Encoded>, Error> {
+		loop {
+			// The subscription states the playout delay as its min, where a join starts; the
+			// container gives a missing group up by the max delay alone. Checked before every poll,
+			// since each arrival and each decoded frame can move it; the estimate moves in whole
+			// buckets, so each move is one update.
+			if self.stated != self.delay() {
+				self.stated = self.delay();
+				self.track.set_delay(self.stated());
+			}
+			// Read before judging the head, so any update after that wakes the wait.
+			let seen = self.gate.as_ref().map_or(0, |gate| gate.read().version);
+			let deadline = match self.pending.front() {
+				Some((Encoded::Frame { frame, .. }, arrived)) => {
+					match self.admit(Duration::try_from(frame.timestamp)?, *arrived) {
+						None => return Ok(self.pop()),
+						due => due,
+					}
+				}
+				Some(_) => return Ok(self.pop()),
+				None => match self.ended.as_mut() {
+					Some(failed) => return failed.take().map_or(Ok(None), Err),
+					None => None,
+				},
+			};
+
+			let gate = self.gate.as_ref().filter(|gate| !gate.is_closed());
+			let mut sleep = std::pin::pin!(deadline.map(kio::clock::sleep_until));
+			let track = &mut self.track;
+			let ended = self.ended.is_some();
+			let read = kio::wait(|waiter| {
+				if !ended && let Poll::Ready(read) = track.poll_read(waiter) {
+					return Poll::Ready(Some(read));
+				}
+				if let Some(gate) = gate
+					&& gate
+						.poll(waiter, |state| match state.version != seen {
+							true => Poll::Ready(()),
+							false => Poll::Pending,
+						})
+						.is_ready()
+				{
+					return Poll::Ready(None);
+				}
+				if let Some(sleep) = sleep.as_mut().as_pin_mut()
+					&& waiter.poll_future(sleep).is_ready()
+				{
+					return Poll::Ready(None);
+				}
+				Poll::Pending
+			})
+			.await;
+
+			match read {
+				// A scale-less track carries group keys, not times, so there is nothing to place.
+				Some(Ok(Some(Encoded::Frame { frame, .. }))) if frame.timestamp.scale().is_none() => {
+					self.ended = Some(Some(
+						moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch).into(),
+					));
+				}
+				Some(Ok(Some(read))) => {
+					// The estimator times arrivals, so it learns of a declared silence as the
+					// packets around it arrive rather than as they decode. The end's own group
+					// carries the stopped encoder's final packets, which end the speech before
+					// the silence, so only a later group, or a loss, says the silence it
+					// measures across was declared. A loss forgets the end, but the silence
+					// across it stays declared.
+					match &read {
+						Encoded::End { group, .. } => self.declared = Some(*group),
+						Encoded::Frame { group, .. } if self.declared.is_some_and(|end| end != *group) => {
+							self.declared = None;
+							self.target.end();
+						}
+						Encoded::Gap { .. } if self.declared.take().is_some() => self.target.end(),
+						_ => {}
+					}
+					// A backlog group the container dropped unread is never observed, so the
+					// estimator learns when it arrived instead: a join lasts until its skipped
+					// backlog has.
+					if let Some(backlog) = self.track.backlog() {
+						self.target.backlog(jitter::millis(backlog.duration_since(self.origin)));
+					}
+					// Every packet the container hands over is an arrival, including one the
+					// decoder will refuse, so it is observed before anything can fail.
+					// When the packet landed, not when it was read: a hole the container waits out
+					// holds the packets behind it, which arrived on time. The estimator and the
+					// gate's hold both count from it.
+					let landed = self.track.arrival().unwrap_or_else(now);
+					match &read {
+						Encoded::Frame { frame, .. } => {
+							// Counted as read, not as the gate admits it, so a packet held encoded is
+							// in the stats and its arrival is not delayed by the hold.
+							self.stats.frames += 1;
+							self.stats.bytes += frame.payload.len() as u64;
+							self.stats.arrival = Some(hang::echo::Arrival::new(frame.timestamp, kio::clock::wall()));
+							if let Some(scale) = frame.timestamp.scale() {
+								let arrival = jitter::millis(landed.duration_since(self.origin));
+								let media = frame.timestamp.value() as f64 * 1000.0 / scale.as_u64() as f64;
+								self.target.observe(arrival, media);
+							}
+						}
+						_ => self.breaks += 1,
+					}
+					self.pending.push_back((read, landed));
+				}
+				Some(Ok(None)) => self.ended = Some(None),
+				Some(Err(err)) => self.ended = Some(Some(err.into())),
+				None => {}
+			}
+			if self.ended.is_some() {
+				self.control = None;
+			}
+		}
+	}
+
+	/// Take the oldest pending packet or boundary.
+	fn pop(&mut self) -> Option<Encoded> {
+		let (read, arrived) = self.pending.pop_front()?;
+		match read {
+			Encoded::Frame { .. } => self.arrived = Some(arrived),
+			_ => self.breaks -= 1,
+		}
+		Some(read)
+	}
+
+	/// When the pending packet at `timestamp`, which arrived at `arrived`, may decode, or
+	/// `None` if it may now.
+	fn admit(&self, timestamp: Duration, arrived: kio::clock::Instant) -> Option<kio::clock::Instant> {
+		let gate = self.gate.as_ref().filter(|gate| !gate.is_closed())?;
+		let state = gate.read();
+		if state.hold.is_zero() || self.ended.is_some() {
+			return None;
+		}
+		// Media queued behind the packet covers the hold, or nothing more continues it.
+		let covered = self.breaks > 0
+			|| matches!(self.pending.back(), Some((Encoded::Frame { frame, .. }, _))
+				if Duration::try_from(frame.timestamp).is_ok_and(|end| end >= timestamp + state.hold));
+		if covered {
+			return None;
+		}
+
+		// A packet waits at most the hold, which bounds what the gate keeps by arrival time,
+		// whatever the timestamps say.
+		let mut due = arrived.checked_add(state.hold);
+		let boundary = self.boundary;
+		if let Some((playhead, at)) = state
+			.playhead
+			.filter(|(playhead, _)| boundary.is_none_or(|boundary| *playhead > boundary))
+		{
+			// Due once the playhead is within the floor of where this packet's output ends.
+			let end = timestamp + self.frame;
+			let reach = playhead + state.floor;
+			let played = match end.checked_sub(reach) {
+				Some(ahead) => at.checked_add(ahead),
+				// Before the clock's origin is long past, so it decodes now.
+				None => Some(at.checked_sub(reach - end)?),
+			};
+			due = due.into_iter().chain(played).min();
+		}
+		// Past the clock's range never comes, so decode now rather than hold it forever.
+		due.filter(|due| *due > kio::clock::Instant::now())
+	}
+
+	/// Start a new timeline after a gap or past a declared end. The decoder is not reset:
+	/// the next group already starts on a keyframe, and the history it keeps primes the
+	/// packets after the break, so a gap trims no more warmup than the decoder still lacks,
+	/// and no pre-skip, which only a fresh encoder starts with.
+	///
+	/// Samples the resampler still holds arrived before the break, so they are drained
+	/// as their own frame first rather than filtered together with what follows it.
+	fn restart(&mut self) -> Result<(), Error> {
+		if let Some(frame) = self.drain()? {
+			self.ready.push_back(Read::Frame(frame));
+		}
 		self.next_start = None;
 		self.spans.clear();
 		self.trailing = Activity::Active;
@@ -369,35 +964,49 @@ impl Consumer {
 		self.terminal_start = None;
 		self.epoch = None;
 		self.delay_trimmed = 0;
-		self.decoder.reapply_delay();
+		self.warmup_until = None;
 		Ok(())
 	}
 
-	/// Reset codec prediction and resampling state at a hole, returning whatever the
-	/// resampler was still holding from before it.
+	/// Expect a fresh encoder's packets: its pre-skip is trimmed again, and the stopped
+	/// encoder's history primes none of its warmup. Its first packet needs no warmup either, so
+	/// one a join or a gap left pending is dropped.
+	fn fresh_encoder(&mut self) {
+		self.decoder.reapply_delay();
+		self.primed = Duration::ZERO;
+		self.warmup_pending = false;
+	}
+
+	/// Reset resampling state at a hole, returning whatever the resampler was still
+	/// holding from before it.
 	///
 	/// Those samples arrived before the hole and belong before it, so they come
 	/// out as their own frame rather than being filtered together with the audio
 	/// on the far side. The resampler starts over from there, which is what makes
 	/// the next packet's output stamp from the packet itself: nothing is buffered
-	/// to reach back over.
+	/// to reach back over. The codec keeps its history, which primes the packets
+	/// after the hole as a pre-roll would.
 	fn gap(&mut self) -> Result<Option<Frame>, Error> {
-		self.decoder.reset_prediction()?;
-
-		let mut frame = None;
-		if let Some(resampler) = self.resampler.as_mut() {
-			let held = resampler.held_at();
-			let skipped = resampler.skipped();
-			let pcm = resampler.drain()?;
-			frame = self.tail(pcm, held, skipped)?;
-		}
+		let frame = self.drain()?;
 
 		self.next_start = None;
 		self.spans.clear();
 		self.trailing = Activity::Active;
 		self.epoch = None;
 		self.delay_trimmed = 0;
+		self.warmup_pending = !self.warmup.is_zero();
+		self.warmup_until = None;
 		Ok(frame)
+	}
+
+	/// Drain what the resampler holds while keeping it for what follows.
+	fn drain(&mut self) -> Result<Option<Frame>, Error> {
+		let Some(resampler) = self.resampler.as_mut() else {
+			return Ok(None);
+		};
+		let timestamp = resampler.held_at().map(|held| resampler.output_at(held)).transpose()?;
+		let pcm = resampler.drain()?;
+		self.tail(pcm, timestamp)
 	}
 
 	/// The tail the resampler is still holding when the track ends, once.
@@ -411,29 +1020,21 @@ impl Consumer {
 			return Ok(None);
 		};
 
-		let held = resampler.held_at();
-		let skipped = resampler.skipped();
-		self.tail(resampler.flush()?, held, skipped)
+		let timestamp = resampler.held_at().map(|held| resampler.output_at(held)).transpose()?;
+		self.tail(resampler.flush()?, timestamp)
 	}
 
 	/// Stamp and pack a tail the resampler handed back, if it handed back one.
 	///
-	/// `held` is where the samples it was holding arrived, which is where the tail
-	/// begins once the startup frames it dropped of its own are taken off. `None`
-	/// there means the resampler never ran, so there is nothing to place.
-	fn tail(
-		&mut self,
-		pcm: Vec<f32>,
-		held: Option<moq_net::Timestamp>,
-		skipped: usize,
-	) -> Result<Option<Frame>, Error> {
-		let Some(held) = held.filter(|_| !pcm.is_empty()) else {
+	/// `timestamp` includes the filter's retained fractional phase. `None` means
+	/// the resampler never ran, so there is nothing to place.
+	fn tail(&mut self, pcm: Vec<f32>, timestamp: Option<moq_net::Timestamp>) -> Result<Option<Frame>, Error> {
+		let Some(timestamp) = timestamp.filter(|_| !pcm.is_empty()) else {
 			return Ok(None);
 		};
 
-		let timestamp = rewind(held, skipped, self.resolved_sample_rate)?;
 		let activity = self.activity_at(timestamp);
-		Ok(Some(self.frame(pcm, timestamp, activity)?))
+		self.frame(pcm, timestamp, activity)
 	}
 
 	/// The codec activity covering `timestamp`, dropping the spans it has passed.
@@ -447,7 +1048,27 @@ impl Consumer {
 	}
 
 	/// Remix and pack decoded PCM into an output frame.
-	fn frame(&self, pcm: Vec<f32>, timestamp: moq_net::Timestamp, activity: Activity) -> Result<Frame, Error> {
+	fn frame(
+		&self,
+		mut pcm: Vec<f32>,
+		mut timestamp: moq_net::Timestamp,
+		activity: Activity,
+	) -> Result<Option<Frame>, Error> {
+		// Warmup must prime the resampler too; trim only what reaches presentation.
+		if let Some(until) = self.warmup_until
+			&& timestamp < until
+		{
+			let channels = self.decoder.layout().channels() as usize;
+			let frames = pcm.len() / channels;
+			let duration = Duration::try_from(until.checked_sub(timestamp)?)?;
+			let trim = (duration.as_nanos() * u128::from(self.resolved_sample_rate)).div_ceil(1_000_000_000);
+			let trim = usize::try_from(trim).unwrap_or(usize::MAX).min(frames);
+			pcm.drain(..trim * channels);
+			timestamp = advance(timestamp, trim, self.resolved_sample_rate)?;
+		}
+		if pcm.is_empty() {
+			return Ok(None);
+		}
 		let pcm = match &self.remix {
 			Some(remix) => remix.process(&pcm),
 			None => pcm,
@@ -458,12 +1079,17 @@ impl Consumer {
 			.output
 			.format
 			.from_interleaved_f32(&pcm, self.resolved_layout.channels())?;
-		Ok(Frame {
+		Ok(Some(Frame {
 			timestamp,
 			data: Bytes::from(bytes),
 			activity,
-		})
+		}))
 	}
+}
+
+/// The receiver's monotonic clock.
+fn now() -> Instant {
+	Instant::now()
 }
 
 /// Whether `timestamp` fails to continue `expected`, leaving a hole (or an
@@ -482,18 +1108,43 @@ impl Consumer {
 /// So a packet is discontinuous when it misses `expected` by more than one unit of
 /// the coarsest timescale on the path, plus one unit of the stamp's own scale for
 /// the rounding in the arithmetic that produced `expected`. The coarsest timescale
-/// is the stamp's own scale floored at [`Timescale::default`](moq_net::Timescale):
+/// is the stamp's own scale floored at [`Timescale::MILLI`](moq_net::Timescale::MILLI):
 /// the legacy hang container re-stamps every frame in microseconds whatever the
 /// source used, and a wire that cannot carry a timescale at all (moq-lite before
 /// 05, IETF moq-transport) falls back to milliseconds, so a millisecond is the
 /// finest quantization a packet can be assumed to have kept. That floor stays under
 /// the shortest packet anything here can send, 2.5 ms of Opus, so it never
 /// swallows a lost one.
-fn discontinuous(expected: moq_net::Timestamp, timestamp: moq_net::Timestamp) -> bool {
-	let scale = expected.scale().max(timestamp.scale());
-	let quantum = scale.min(moq_net::Timescale::default());
+fn discontinuous(expected: moq_net::Timestamp, timestamp: moq_net::Timestamp) -> Result<bool, Error> {
+	let unscaled = moq_net::TimeOverflow;
+	let scale = expected
+		.scale()
+		.ok_or(unscaled)?
+		.max(timestamp.scale().ok_or(unscaled)?);
+	let quantum = scale.min(moq_net::Timescale::MILLI);
 	let tolerance = (scale.as_u64() as u128).div_ceil(quantum.as_u64() as u128) + 1;
-	expected.as_scale(scale).abs_diff(timestamp.as_scale(scale)) > tolerance
+	Ok(expected.as_scale(scale)?.abs_diff(timestamp.as_scale(scale)?) > tolerance)
+}
+
+/// Where a gap from `timestamp` lasting `duration` resumes, in the timestamp's scale.
+///
+/// The span came from whole ticks of that scale, truncated to nanoseconds, so rounding it up
+/// recovers them exactly for any scale no finer than a nanosecond.
+fn resume(timestamp: moq_net::Timestamp, duration: Duration) -> Result<moq_net::Timestamp, Error> {
+	let scale = timestamp.scale().ok_or(moq_net::TimeOverflow)?;
+	let ticks = (duration.as_nanos() * scale.as_u64() as u128).div_ceil(1_000_000_000);
+	let ticks = u64::try_from(ticks).map_err(|_| moq_net::TimeOverflow)?;
+	Ok(timestamp.checked_add(moq_net::Timestamp::new(ticks, scale)?)?)
+}
+
+/// The later of two timestamps on one timeline, `a` when they don't compare.
+fn later(a: moq_net::Timestamp, b: moq_net::Timestamp) -> moq_net::Timestamp {
+	if b > a { b } else { a }
+}
+
+/// The earlier of two timestamps on one timeline, `a` when they don't compare.
+fn earlier(a: moq_net::Timestamp, b: moq_net::Timestamp) -> moq_net::Timestamp {
+	if b < a { b } else { a }
 }
 
 /// `timestamp` moved forward by `frames` at `sample_rate`, in its own timescale.
@@ -502,14 +1153,16 @@ fn advance(timestamp: moq_net::Timestamp, frames: usize, sample_rate: u32) -> Re
 		return Ok(timestamp);
 	}
 
-	let offset = moq_net::Timestamp::from_scale(frames as u64, sample_rate as u64)?.convert(timestamp.scale())?;
+	let offset = moq_net::Timestamp::from_scale(frames as u64, sample_rate as u64)?
+		.convert(timestamp.scale().ok_or(moq_net::TimeOverflow)?)?;
 	Ok(timestamp.checked_add(offset)?)
 }
 
 /// Codec-rate frames in the interval, rounding a microsecond marker to the nearest frame.
 fn frames_between(start: moq_net::Timestamp, end: moq_net::Timestamp, sample_rate: u32) -> Result<usize, Error> {
 	let duration = end.checked_sub(start)?;
-	let frames = (std::time::Duration::from(duration).as_nanos() * sample_rate as u128 + 500_000_000) / 1_000_000_000;
+	let frames =
+		(std::time::Duration::try_from(duration)?.as_nanos() * sample_rate as u128 + 500_000_000) / 1_000_000_000;
 	usize::try_from(frames).map_err(|_| Error::Unsupported("audio duration does not fit in memory".into()))
 }
 
@@ -522,21 +1175,1403 @@ fn rewind(timestamp: moq_net::Timestamp, frames: usize, sample_rate: u32) -> Res
 		return Ok(timestamp);
 	}
 
-	let offset = moq_net::Timestamp::from_scale(frames as u64, sample_rate as u64)?.convert(timestamp.scale())?;
+	let scale = timestamp.scale().ok_or(moq_net::TimeOverflow)?;
+	let offset = moq_net::Timestamp::from_scale(frames as u64, sample_rate as u64)?.convert(scale)?;
 	Ok(timestamp
 		.checked_sub(offset)
-		.unwrap_or(moq_net::Timestamp::new(0, timestamp.scale())?))
+		.unwrap_or(moq_net::Timestamp::new(0, scale)?))
 }
 
 #[cfg(test)]
 mod tests {
+	async fn next_frame(consumer: &mut Consumer) -> Result<Option<Frame>, Error> {
+		loop {
+			match consumer.read().await? {
+				Some(Read::Frame(frame)) => return Ok(Some(frame)),
+				Some(Read::Gap { .. } | Read::End { .. }) => {}
+				None => return Ok(None),
+			}
+		}
+	}
+
 	use moq_net::Timestamp;
 
 	use super::*;
-	use crate::encode::{Encoder, Input, Options as EncodeOptions, Producer, Settings};
+	use crate::encode::{Config as EncodeConfig, Encoder, Input, Options as EncodeOptions, Producer};
 	use crate::{Format, Layout};
 
-	#[tokio::test]
+	/// A gap's span, truncated to nanoseconds, resumes on the exact tick it was measured to, for
+	/// every scale from seconds to nanoseconds and spans that leave a fraction of a nanosecond.
+	#[test]
+	fn a_gap_resumes_on_its_exact_tick() {
+		for scale in [1, 1_000, 44_100, 48_000, 90_000, 1_000_000_000] {
+			let scale = moq_net::Timescale::new(scale).unwrap();
+			let start = Timestamp::new(12_345, scale).unwrap();
+			for ticks in [0, 1, 2, 3, 1_023, 1_024, 48_000, 90_001, 1 << 40] {
+				let span = Duration::try_from(Timestamp::new(ticks, scale).unwrap()).unwrap();
+				let expected = start.checked_add(Timestamp::new(ticks, scale).unwrap()).unwrap();
+				assert_eq!(resume(start, span).unwrap(), expected, "{ticks} ticks at {scale:?}");
+			}
+		}
+	}
+
+	/// The staleness budget of `subscription`'s one live join.
+	fn live_max(subscription: &moq_net::track::Subscription) -> Option<Duration> {
+		match subscription.ranges.as_slice() {
+			[
+				moq_net::track::Range {
+					start: moq_net::track::Start::Live { max, .. },
+					..
+				},
+			] => *max,
+			ranges => panic!("expected one live join, got {ranges:?}"),
+		}
+	}
+
+	/// The first request already states the min and max delay, each plus the warmup: a latest
+	/// start waits for the live edge with its subscription open, before the container could
+	/// update it.
+	#[kio::test]
+	async fn the_first_subscription_states_the_min_delay() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let mut track = broadcast
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let mut catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 1);
+		catalog.warmup = Some(Duration::from_millis(100));
+		let delay = Delay {
+			min: Some(Duration::from_millis(300)),
+			max: Some(Duration::from_millis(500)),
+		};
+		let consume = broadcast.consume();
+		let mut open = Box::pin(Consumer::new(
+			&consume,
+			&catalog,
+			"audio",
+			Options {
+				start: Start::Latest,
+				delay,
+				..Default::default()
+			},
+		));
+		// The open waits for the live edge with its subscription open, so the first aggregate
+		// the publisher sees is the request itself.
+		let first = tokio::select! {
+			opened = &mut open => panic!("the open finished with no live edge (ok: {})", opened.is_ok()),
+			first = track.subscription_changed() => first.unwrap(),
+		};
+		assert_eq!(
+			first.map(|sub| sub.ranges),
+			Some(vec![
+				moq_net::track::Range::from(moq_net::track::Start::Live {
+					min: Some(Duration::from_millis(400)),
+					max: Some(Duration::from_millis(600)),
+				})
+				.with_priority(hang::catalog::PRIORITY.audio)
+			])
+		);
+	}
+
+	/// The priority reaches the publisher's aggregate subscription at hang's audio default, and a
+	/// change moves that subscription in place, keeping the moved delay with it.
+	#[tokio::test(start_paused = true)]
+	async fn priority_reaches_the_subscription_and_moves_in_place() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 1);
+		let mut consumer = Consumer::new(&broadcast.consume(), &catalog, "audio", Options::new())
+			.await
+			.unwrap();
+		assert_eq!(
+			track.subscription().map(|sub| sub.ranges[0].priority),
+			Some(hang::catalog::PRIORITY.audio)
+		);
+
+		consumer.set_priority(-20);
+		assert_eq!(consumer.options().priority, -20);
+		assert_eq!(track.subscription().map(|sub| sub.ranges[0].priority), Some(-20));
+
+		// A later delay change rewrites the subscription without undoing the priority.
+		consumer.set_max_delay(Duration::from_secs(2));
+		let subscription = track.subscription().unwrap();
+		assert_eq!(subscription.ranges[0].priority, -20);
+		assert_eq!(live_max(&subscription), Some(Duration::from_secs(2)));
+	}
+
+	/// A moved max delay reaches the subscription, plus the warmup, clamped to the max age.
+	#[tokio::test(start_paused = true)]
+	async fn a_moved_max_delay_reaches_the_subscription() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast
+			.create_track(
+				"audio",
+				hang::container::track_info(hang::catalog::PRIORITY.audio).with_max_age(Duration::from_secs(5)),
+			)
+			.unwrap();
+		let mut catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 1);
+		catalog.warmup = Some(Duration::from_millis(100));
+		let mut consumer = Consumer::new(
+			&broadcast.consume(),
+			&catalog,
+			"audio",
+			Options {
+				delay: Delay {
+					max: Some(Duration::from_millis(500)),
+					..Delay::default()
+				},
+				..Options::new()
+			},
+		)
+		.await
+		.unwrap();
+		assert_eq!(consumer.max_delay(), Duration::from_millis(500));
+
+		consumer.set_max_delay(Duration::from_secs(2));
+		assert_eq!(consumer.max_delay(), Duration::from_secs(2));
+		assert_eq!(
+			live_max(&track.subscription().unwrap()),
+			Some(Duration::from_millis(2_100))
+		);
+
+		consumer.set_max_delay(Duration::from_secs(9));
+		assert_eq!(consumer.max_delay(), Duration::from_secs(5));
+	}
+
+	/// A history subscription reads every group in order, so a moved max delay leaves it, and the
+	/// budget it reports, as they were.
+	#[tokio::test(start_paused = true)]
+	async fn a_history_subscription_ignores_a_moved_max_delay() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 1);
+		let mut consumer = Consumer::new(
+			&broadcast.consume(),
+			&catalog,
+			"audio",
+			Options {
+				start: Start::Oldest,
+				delay: Delay {
+					max: None,
+					..Delay::default()
+				},
+				..Options::new()
+			},
+		)
+		.await
+		.unwrap();
+		let before = track.subscription().unwrap();
+		let budget = consumer.max_delay();
+		consumer.set_max_delay(Duration::ZERO);
+		assert_eq!(consumer.options().delay.max, None);
+		assert_eq!(consumer.max_delay(), budget);
+		assert_eq!(track.subscription().unwrap(), before);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn conversion_waits_for_decoded_samples() {
+		for (rate, channels) in [(44_100, 1), (4_000_000_000, 8), (48_000, u32::MAX)] {
+			let broadcast = moq_net::broadcast::Info::new().produce();
+			let _track = broadcast
+				.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+				.unwrap();
+			let catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, rate, channels);
+			let consumer = Consumer::new(
+				&broadcast.consume(),
+				&catalog,
+				"audio",
+				Options {
+					output: Output {
+						sample_rate: Some(96_000),
+						..Default::default()
+					},
+					..Default::default()
+				},
+			)
+			.await
+			.unwrap();
+			assert!(consumer.resampler.is_none(), "catalog allocated the resampler");
+		}
+	}
+
+	/// Every packet read counts with its payload, and lands as decoded or refused, with the newest
+	/// one's media time as the arrival.
+	#[tokio::test(start_paused = true)]
+	async fn stats_count_read_decoded_and_refused_packets() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 8);
+		let mut producer = moq_mux::container::Producer::new(
+			track,
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
+		);
+		let mut consumer = Consumer::new(&broadcast.consume(), &catalog, "audio", Options::default())
+			.await
+			.unwrap();
+		assert_eq!(consumer.stats(), Stats::default());
+		let mut write = |timestamp: Timestamp, bytes: usize| {
+			producer
+				.write(moq_mux::container::Frame::new(timestamp, vec![0; bytes]).with_keyframe(true))
+				.unwrap();
+		};
+		// Not a whole sample frame, so the decoder refuses it.
+		write(Timestamp::ZERO, 4);
+		assert!(matches!(consumer.read().await, Err(Error::Misaligned { .. })));
+		write(Timestamp::from_millis(20).unwrap(), 960 * 8 * 4);
+		assert!(matches!(consumer.read().await, Ok(Some(Read::Frame(_)))));
+
+		let stats = consumer.stats();
+		assert_eq!((stats.frames, stats.bytes), (2, 4 + 960 * 8 * 4));
+		assert_eq!((stats.decoded, stats.errors), (1, 1));
+		let arrival = stats.arrival.expect("an arrival").timestamp;
+		assert_eq!(arrival.as_millis().unwrap(), 20);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn conversion_allocation_is_bounded_after_data_arrives() {
+		use std::future::Future;
+		use std::task::{Context, Poll};
+
+		let mut baseline = None;
+		for rate in [96_000, 4_000_000_000] {
+			let broadcast = moq_net::broadcast::Info::new().produce();
+			let track = broadcast
+				.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+				.unwrap();
+			let catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, rate, 8);
+			let mut producer = moq_mux::container::Producer::new(
+				track,
+				moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
+			);
+			let mut consumer = Consumer::new(
+				&broadcast.consume(),
+				&catalog,
+				"audio",
+				Options {
+					output: Output {
+						sample_rate: Some(48_000),
+						..Default::default()
+					},
+					..Default::default()
+				},
+			)
+			.await
+			.unwrap();
+			producer
+				.write(moq_mux::container::Frame::new(Timestamp::ZERO, vec![0; 4]).with_keyframe(true))
+				.unwrap();
+			assert!(matches!(consumer.read().await, Err(Error::Misaligned { .. })));
+			assert!(consumer.resampler.is_none(), "a refused packet allocated the resampler");
+			producer
+				.write(moq_mux::container::Frame::new(Timestamp::ZERO, vec![0; 960 * 8 * 4]).with_keyframe(true))
+				.unwrap();
+			let (read, stats) = crate::allocation::measure(|| {
+				let mut read = std::pin::pin!(consumer.read());
+				read.as_mut().poll(&mut Context::from_waker(std::task::Waker::noop()))
+			});
+			assert!(!matches!(read, Poll::Ready(Err(_))), "{read:?}");
+			assert!(consumer.resampler.is_some());
+			let baseline = *baseline.get_or_insert(stats.bytes);
+			assert!(
+				stats.bytes <= baseline,
+				"{rate} Hz allocated {} bytes, baseline {baseline}",
+				stats.bytes
+			);
+		}
+	}
+
+	/// How the timeline breaks between `warmup_output`'s two runs of packets.
+	#[derive(Clone, Copy, Debug)]
+	enum Break {
+		/// A declared end, so a fresh encoder follows.
+		Declared,
+		/// A lost group: a seek opens the next without declaring the starts before it skipped.
+		Lost,
+		/// A timestamp jump across contiguous groups.
+		Undeclared,
+		/// A declared end, then a seek past the starts after it, as a wire before lite-07 delivers
+		/// the run a publisher skipped across a pause.
+		DeclaredGap,
+	}
+
+	/// Decodes `first` packets, then six more a second later, past a `cut` in the timeline. The
+	/// first run starts a second in, joined mid-stream.
+	async fn warmup_output(cut: Break, first: u64) -> (Vec<u128>, usize) {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let mut catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 1);
+		catalog.warmup = Some(Duration::from_millis(80));
+		let mut producer = moq_mux::container::Producer::new(
+			track.clone(),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
+		);
+		let payload = Bytes::from(vec![0; 960 * size_of::<f32>()]);
+		// Joined during a pause: the reader's first group is the end marker of what came before.
+		if first == 0 {
+			create_after_loss(&track, Timestamp::from_micros(1_000_000).unwrap(), Bytes::new());
+		}
+		for epoch in 1..3 {
+			// Created rather than appended, so nothing declares the starts below it skipped: the
+			// run's first packet is joined mid-stream, and one after a cut follows lost groups.
+			let mut created = epoch == 1 && first > 0;
+			if epoch != 1 {
+				match cut {
+					Break::Declared => producer.discontinuity().unwrap(),
+					Break::Lost => created = true,
+					Break::Undeclared => {}
+					Break::DeclaredGap => {
+						producer.discontinuity().unwrap();
+						created = true;
+					}
+				}
+			}
+			for packet in 0..if epoch == 1 { first } else { 6 } {
+				let timestamp = Timestamp::from_micros(epoch * 1_000_000 + packet * 20_000).unwrap();
+				if std::mem::take(&mut created) {
+					create_after_loss(&track, timestamp, payload.clone());
+					continue;
+				}
+				producer
+					.write(moq_mux::container::Frame::new(timestamp, payload.clone()).with_keyframe(true))
+					.unwrap();
+				producer.cut(None).unwrap();
+			}
+		}
+		let _finished = producer.finish().unwrap();
+		let mut consumer = Consumer::new(
+			&broadcast.consume(),
+			&catalog,
+			"audio",
+			Options {
+				delay: Delay {
+					max: Some(Duration::from_secs(10)),
+					..Delay::default()
+				},
+				..Options::new()
+			},
+		)
+		.await
+		.unwrap();
+		let mut stamps = Vec::new();
+		let mut frames = 0;
+		while let Some(frame) = next_frame(&mut consumer).await.unwrap() {
+			stamps.push(frame.timestamp.as_micros().unwrap());
+			frames += frame.data.len() / size_of::<f32>();
+		}
+		(stamps, frames)
+	}
+
+	/// Publish one Legacy audio packet as its own group, naming the starts since the track's
+	/// newest group lost: a reader joins it mid-stream, or reads what lies between as lost. An
+	/// empty `payload` is an end marker.
+	fn create_packet(track: &moq_net::track::Producer, timestamp: Timestamp, payload: Bytes) {
+		let from = track.largest().map_or(0, |largest| largest.group + 1);
+		let writer = track.requests();
+		let group = writer.create_group(legacy(timestamp, payload)).unwrap();
+		writer.drop_groups(from..group.start).unwrap();
+		group.finish().unwrap();
+	}
+
+	/// [`create_packet`] for a track that appends after it: the source loses a group produced
+	/// just past the newest one.
+	fn create_after_loss(track: &moq_net::track::Producer, timestamp: Timestamp, payload: Bytes) {
+		let from = track.largest().map_or(0, |largest| largest.group + 1);
+		let writer = track.requests();
+		let lost = Timestamp::from_micros(from).unwrap();
+		let lost = writer
+			.create_group(moq_net::frame::Frame::new(lost, Bytes::new()))
+			.unwrap();
+		writer.drop_groups(lost.start..lost.start + 1).unwrap();
+		writer
+			.create_group(legacy(timestamp, payload))
+			.unwrap()
+			.finish()
+			.unwrap();
+	}
+
+	/// `payload` at `timestamp` in the hang `legacy` container.
+	fn legacy(timestamp: Timestamp, payload: Bytes) -> moq_net::frame::Frame {
+		let mut buf = bytes::BytesMut::new();
+		hang::container::Frame { timestamp, payload }.encode(&mut buf).unwrap();
+		moq_net::frame::Frame::new(timestamp, buf.freeze())
+	}
+
+	/// A 20 ms packet at `micros`, created through `writer`, saying no group starts between it
+	/// and the packet before it when `follows`, so only a packet that never arrives is a hole,
+	/// owed while `writer` lives.
+	fn create_spaced(writer: &moq_net::track::Requests, micros: u64, follows: bool, payload: Bytes) {
+		if follows {
+			writer.skip_groups(micros - 19_999..micros);
+		}
+		let timestamp = Timestamp::from_micros(micros).unwrap();
+		writer
+			.create_group(legacy(timestamp, payload))
+			.unwrap()
+			.finish()
+			.unwrap();
+	}
+
+	/// An origin, its driver spawned.
+	fn origin() -> moq_net::origin::Producer {
+		let config = moq_net::origin::Config::default();
+		let (producer, driver) = moq_net::origin::Producer::new(config);
+		tokio::spawn(moq_net::clock::run(driver));
+		producer
+	}
+
+	/// A lite-07 session over memory carrying `from`'s broadcasts into `to`, open while held.
+	async fn link(
+		from: &moq_net::origin::Producer,
+		to: &moq_net::origin::Producer,
+	) -> (moq_net::Session, moq_net::Session) {
+		use moq_net::transport::memory;
+
+		let version: moq_net::Version = "moq-lite-07".parse().unwrap();
+		let mut config = memory::Config::default();
+		config.protocol = Some(version.alpn().to_string());
+		let (client_transport, server_transport) = memory::pair(config);
+		let client = moq_net::Client::new()
+			.with_versions(version.into())
+			.with_publisher(from.consume());
+		let server = moq_net::Server::new()
+			.with_versions(version.into())
+			.with_subscriber(to.clone());
+		tokio::join!(
+			async {
+				let (session, driver) = client
+					.connect(moq_net::clock::Instant::now(), client_transport)
+					.await
+					.unwrap();
+				tokio::spawn(moq_net::clock::run(driver));
+				session
+			},
+			async {
+				let (session, driver) = server
+					.accept(moq_net::clock::Instant::now(), server_transport)
+					.await
+					.unwrap();
+				tokio::spawn(moq_net::clock::run(driver));
+				session
+			}
+		)
+	}
+
+	/// A relay copy whose upstream subscription went idle keeps the groups it cached. A
+	/// latest start waits for the copy to go live and joins at its live edge less the playout
+	/// delay, rather than replaying that backlog.
+	#[tokio::test(start_paused = true)]
+	async fn latest_skips_a_warm_copys_backlog() {
+		let publisher = origin();
+		let broadcast = publisher
+			.route("bcast", moq_net::origin::RouteOptions::hidden())
+			.unwrap();
+		let track = broadcast
+			.broadcast()
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		broadcast.announce().unwrap();
+		let mut demand = track.demand();
+		let mut producer = moq_mux::container::Producer::new(
+			track,
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
+		);
+		let mut write = |packet: u64| {
+			producer
+				.write(
+					moq_mux::container::Frame::new(
+						Timestamp::from_micros(packet * 20_000).unwrap(),
+						vec![0; 960 * size_of::<f32>()],
+					)
+					.with_keyframe(true),
+				)
+				.unwrap();
+			producer.cut(None).unwrap();
+		};
+		for packet in 0..4 {
+			write(packet);
+		}
+
+		let relay = origin();
+		let _link = link(&publisher, &relay).await;
+		let consumer = relay.consume();
+		let remote = consumer
+			.follow("bcast", None)
+			.unwrap()
+			.available()
+			.await
+			.unwrap()
+			.unwrap();
+
+		// A first reader warms the relay's copy with every group.
+		{
+			let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+				moq_net::track::Start::Live {
+					min: Some(Duration::from_secs(10)),
+					max: Some(Duration::from_secs(10)),
+				},
+			)]);
+			let mut warm = remote.track("audio").unwrap().subscribe(subscription).await.unwrap();
+			let mut groups = 0;
+			while groups < 4 {
+				warm.recv_group().await.unwrap().unwrap();
+				groups += 1;
+			}
+		}
+		// The relay cancels the unread upstream subscription; its copy keeps the groups.
+		while demand.wanted_changed().await.unwrap() {}
+		write(4);
+
+		let catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 1);
+		let mut consumer = Consumer::new(
+			&remote,
+			&catalog,
+			"audio",
+			Options {
+				start: Start::Latest,
+				delay: Delay {
+					max: Some(Duration::from_secs(10)),
+					..Delay::default()
+				},
+				// No playout delay to reach back by, so the start is the live edge's group.
+				estimate: false,
+				..Options::new()
+			},
+		)
+		.await
+		.unwrap();
+		let frame = next_frame(&mut consumer).await.unwrap().unwrap();
+		assert_eq!(frame.timestamp.as_micros().unwrap(), 80_000, "the backlog was replayed");
+	}
+
+	/// A latest join on a paused track reads its end and none of the stopped encoder's media,
+	/// though the reach covers it in media time.
+	#[tokio::test(start_paused = true)]
+	async fn latest_on_a_paused_track_replays_nothing_before_the_end() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let mut producer = moq_mux::container::Producer::new(
+			track.clone(),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
+		);
+		for packet in 0..10u64 {
+			producer
+				.write(
+					moq_mux::container::Frame::new(
+						Timestamp::from_micros(1_000_000 + packet * 20_000).unwrap(),
+						vec![0; 960 * size_of::<f32>()],
+					)
+					.with_keyframe(true),
+				)
+				.unwrap();
+			producer.cut(None).unwrap();
+		}
+		// Paused a minute ago.
+		producer.discontinuity().unwrap();
+		kio::clock::sleep(Duration::from_secs(60)).await;
+		let mut catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 1);
+		catalog.warmup = Some(Duration::from_millis(80));
+		let options = Options {
+			start: Start::Latest,
+			..Options::new()
+		};
+		let mut consumer = Consumer::new(&broadcast.consume(), &catalog, "audio", options)
+			.await
+			.unwrap();
+		let read = kio::clock::timeout(Duration::from_secs(1), consumer.read()).await;
+		assert!(
+			matches!(read, Ok(Ok(Some(Read::End { .. })))),
+			"expected the end, got {read:?}"
+		);
+		let read = kio::clock::timeout(Duration::from_secs(1), consumer.read()).await;
+		assert!(read.is_err(), "nothing plays until media resumes, got {read:?}");
+	}
+
+	/// A cold latest join over the network starts at the group covering the live edge less the
+	/// playout delay and the warmup, two groups back here, and decodes from there with the warmup
+	/// trimmed. With neither, it starts at the live edge's group.
+	#[tokio::test(start_paused = true)]
+	async fn latest_reaches_back_by_the_min_delay_plus_the_warmup() {
+		for (min, warmup, first) in [
+			(Duration::from_millis(150), Duration::from_millis(80), 1_380_000),
+			(Duration::ZERO, Duration::ZERO, 1_500_000),
+		] {
+			let publisher = origin();
+			let broadcast = publisher
+				.route("bcast", moq_net::origin::RouteOptions::hidden())
+				.unwrap();
+			let track = broadcast
+				.broadcast()
+				.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+				.unwrap();
+			broadcast.announce().unwrap();
+			let mut producer = moq_mux::container::Producer::new(
+				track.clone(),
+				moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
+			);
+			// Six groups of five contiguous 20 ms packets, 100 ms each, from a second in. The live
+			// edge is the newest packet at 1.58 s, so a 230 ms reach lands in the group starting at
+			// 1.3 s, and the warmup trims its first 80 ms.
+			for group in 0..6u64 {
+				for packet in 0..5u64 {
+					producer
+						.write(
+							moq_mux::container::Frame::new(
+								Timestamp::from_micros(1_000_000 + group * 100_000 + packet * 20_000).unwrap(),
+								vec![0; 960 * size_of::<f32>()],
+							)
+							.with_keyframe(packet == 0),
+						)
+						.unwrap();
+				}
+				producer.cut(None).unwrap();
+			}
+
+			let subscriber = origin();
+			let _link = link(&publisher, &subscriber).await;
+			let remote = subscriber
+				.consume()
+				.follow("bcast", None)
+				.unwrap()
+				.available()
+				.await
+				.unwrap()
+				.unwrap();
+
+			let mut catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 1);
+			catalog.warmup = Some(warmup);
+			let mut consumer = Consumer::new(
+				&remote,
+				&catalog,
+				"audio",
+				Options {
+					start: Start::Latest,
+					delay: Delay {
+						min: Some(min),
+						max: Some(Duration::from_secs(1)),
+					},
+					estimate: false,
+					..Options::new()
+				},
+			)
+			.await
+			.unwrap();
+			let _finished = producer.finish().unwrap();
+
+			let mut stamps = Vec::new();
+			while let Some(read) = consumer.read().await.unwrap() {
+				match read {
+					Read::Frame(frame) => stamps.push(frame.timestamp.as_micros().unwrap()),
+					Read::Gap { timestamp, duration } => panic!("a gap of {duration:?} after {timestamp:?}"),
+					Read::End { .. } => {}
+				}
+			}
+			let expected: Vec<u128> = (first..1_600_000).step_by(20_000).collect();
+			assert_eq!(stamps, expected, "min {min:?}, warmup {warmup:?}");
+		}
+	}
+
+	/// A latest join with a warmup loses no group the publisher bursts before its first
+	/// frame decodes. A join that put only the warmup on the wire, widening it once the
+	/// first packet was read, let the publisher skip every group of such a burst a warmup
+	/// behind its newest, a gap no later update recovers.
+	#[tokio::test(start_paused = true)]
+	async fn latest_loses_no_group_the_publisher_bursts_before_its_first_frame() {
+		let publisher = origin();
+		let broadcast = publisher
+			.route("bcast", moq_net::origin::RouteOptions::hidden())
+			.unwrap();
+		let track = broadcast
+			.broadcast()
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		broadcast.announce().unwrap();
+		let mut producer = moq_mux::container::Producer::new(
+			track.clone(),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
+		);
+		// One 20 ms packet per group, a second in.
+		let at = |packet: u64| Timestamp::from_micros(1_000_000 + packet * 20_000).unwrap();
+		let payload = Bytes::from(vec![0; 960 * size_of::<f32>()]);
+		// Joined mid-stream: created rather than appended, so it isn't the track's first packet,
+		// which needs no warmup.
+		create_packet(&track, at(0), payload.clone());
+		let mut write = |packet: u64| {
+			producer
+				.write(moq_mux::container::Frame::new(at(packet), payload.clone()).with_keyframe(true))
+				.unwrap();
+			producer.cut(None).unwrap();
+		};
+
+		let subscriber = origin();
+		let _link = link(&publisher, &subscriber).await;
+		let consumer = subscriber.consume();
+		let remote = consumer
+			.follow("bcast", None)
+			.unwrap()
+			.available()
+			.await
+			.unwrap()
+			.unwrap();
+
+		let mut catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 1);
+		catalog.warmup = Some(Duration::from_millis(80));
+		let mut consumer = Consumer::new(
+			&remote,
+			&catalog,
+			"audio",
+			Options {
+				start: Start::Latest,
+				delay: Delay {
+					max: Some(Duration::from_secs(1)),
+					..Delay::default()
+				},
+				..Options::new()
+			},
+		)
+		.await
+		.unwrap();
+
+		// Written in one pass, before the publisher's session runs again.
+		for packet in 1..=20 {
+			write(packet);
+		}
+		let _finished = producer.finish().unwrap();
+
+		let mut stamps = Vec::new();
+		while let Some(read) = consumer.read().await.unwrap() {
+			match read {
+				Read::Frame(frame) => stamps.push(frame.timestamp.as_micros().unwrap()),
+				Read::Gap { timestamp, duration } => panic!("a gap of {duration:?} after {timestamp:?}"),
+				Read::End { .. } => {}
+			}
+		}
+		let expected: Vec<u128> = (4..=20).map(|packet| 1_000_000 + packet * 20_000).collect();
+		assert_eq!(stamps, expected, "the burst reached the decoder whole");
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn the_join_trim_stops_at_the_warmup_ceiling() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let mut catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 1);
+		catalog.warmup = Some(Duration::from_secs(3600));
+		let mut producer = moq_mux::container::Producer::new(
+			track.clone(),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
+		);
+		let ceiling = moq_mux::container::DELAY_MAX.as_micros() as u64;
+		let payload = Bytes::from(vec![0; 960 * size_of::<f32>()]);
+		// Joined mid-stream, a second in, then contiguous, so no gap re-arms the warmup.
+		create_after_loss(&track, Timestamp::from_micros(1_000_000).unwrap(), payload.clone());
+		for micros in (20_000..=ceiling).step_by(20_000) {
+			producer
+				.write(
+					moq_mux::container::Frame::new(
+						Timestamp::from_micros(1_000_000 + micros).unwrap(),
+						payload.clone(),
+					)
+					.with_keyframe(true),
+				)
+				.unwrap();
+			producer.cut(None).unwrap();
+		}
+		let _finished = producer.finish().unwrap();
+		let options = Options {
+			delay: Delay {
+				max: Some(moq_mux::container::DELAY_MAX),
+				..Delay::default()
+			},
+			..Options::new()
+		};
+		let mut consumer = Consumer::new(&broadcast.consume(), &catalog, "audio", options)
+			.await
+			.unwrap();
+		let mut stamps = Vec::new();
+		while let Some(frame) = next_frame(&mut consumer).await.unwrap() {
+			stamps.push(frame.timestamp.as_micros().unwrap());
+		}
+		assert_eq!(
+			stamps,
+			[1_000_000 + ceiling as u128],
+			"an hour of warmup trims only up to the ceiling"
+		);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn warmup_trims_the_join_without_trimming_groups_or_declared_returns() {
+		let (stamps, frames) = warmup_output(Break::Declared, 6).await;
+		assert_eq!(
+			stamps,
+			[
+				1_080_000, 1_100_000, 2_000_000, 2_020_000, 2_040_000, 2_060_000, 2_080_000, 2_100_000
+			]
+		);
+		assert_eq!(frames, 8 * 960);
+	}
+
+	/// A join during a pause reaches a fresh encoder's first packet, which needs no warmup, past a
+	/// gap or not.
+	#[tokio::test(start_paused = true)]
+	async fn a_join_during_a_pause_trims_no_warmup() {
+		for cut in [Break::Declared, Break::DeclaredGap] {
+			let (stamps, frames) = warmup_output(cut, 0).await;
+			assert_eq!(
+				stamps,
+				[2_000_000, 2_020_000, 2_040_000, 2_060_000, 2_080_000, 2_100_000],
+				"{cut:?}"
+			);
+			assert_eq!(frames, 6 * 960, "{cut:?}");
+		}
+	}
+
+	/// The codec's history primes it across a gap, so only the warmup it falls short of is trimmed.
+	#[tokio::test(start_paused = true)]
+	async fn a_gap_trims_the_warmup_the_history_leaves() {
+		for cut in [Break::Lost, Break::Undeclared] {
+			let (stamps, frames) = warmup_output(cut, 2).await;
+			assert_eq!(stamps, [2_040_000, 2_060_000, 2_080_000, 2_100_000], "{cut:?}");
+			assert_eq!(frames, 4 * 960, "{cut:?}");
+			// A primed decoder trims nothing after the gap.
+			let (stamps, _) = warmup_output(cut, 6).await;
+			assert_eq!(
+				stamps[2..],
+				[2_000_000, 2_020_000, 2_040_000, 2_060_000, 2_080_000, 2_100_000],
+				"{cut:?}"
+			);
+		}
+	}
+
+	/// A latest join skips the cached backlog its reach leaves out and primes the decoder on the
+	/// live edge's own group here, as any other join does, while asking the publisher for its whole budget: the
+	/// transport enforces it too, so a narrower one would drop the groups queued behind a
+	/// reader slow to take its first.
+	#[tokio::test(start_paused = true)]
+	async fn warmup_latest_joins_at_the_live_edge_with_its_whole_budget() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let mut producer = moq_mux::container::Producer::new(
+			track.clone(),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
+		);
+		for (start, packets) in [(0, 5), (1_000_000, 6)] {
+			for packet in 0..packets {
+				producer
+					.write(
+						moq_mux::container::Frame::new(
+							Timestamp::from_micros(start + packet * 20_000).unwrap(),
+							vec![0; 960 * size_of::<f32>()],
+						)
+						.with_keyframe(packet == 0),
+					)
+					.unwrap();
+			}
+			producer.cut(None).unwrap();
+		}
+		let _finished = producer.finish().unwrap();
+
+		let mut catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 1);
+		catalog.warmup = Some(Duration::from_millis(80));
+		let mut consumer = Consumer::new(
+			&broadcast.consume(),
+			&catalog,
+			"audio",
+			Options {
+				start: Start::Latest,
+				delay: Delay {
+					max: Some(Duration::from_secs(10)),
+					..Delay::default()
+				},
+				..Options::new()
+			},
+		)
+		.await
+		.unwrap();
+		assert_eq!(
+			live_max(&track.subscription().unwrap()),
+			Some(Duration::from_millis(10_080))
+		);
+
+		let mut stamps = Vec::new();
+		while let Some(frame) = next_frame(&mut consumer).await.unwrap() {
+			stamps.push(frame.timestamp.as_micros().unwrap());
+		}
+		assert_eq!(stamps, [1_080_000, 1_100_000]);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn warmup_primes_the_resampler_before_presenting_samples() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let mut catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 1);
+		catalog.warmup = Some(Duration::from_millis(80));
+		// Joined mid-stream: the track's first packet needs no warmup.
+		create_packet(
+			&track,
+			Timestamp::from_micros(1_000_000).unwrap(),
+			[0, 0, 0x80, 0x3e].repeat(7680).into(),
+		);
+		let _finished = track.finish().unwrap();
+		let mut consumer = Consumer::new(
+			&broadcast.consume(),
+			&catalog,
+			"audio",
+			Options {
+				delay: Delay {
+					max: Some(Duration::from_secs(1)),
+					..Delay::default()
+				},
+				output: Output {
+					sample_rate: Some(44_100),
+					..Output::default()
+				},
+				..Options::new()
+			},
+		)
+		.await
+		.unwrap();
+		let frame = next_frame(&mut consumer).await.unwrap().unwrap();
+		assert!(frame.timestamp.as_micros().unwrap() >= 1_080_000);
+		let first = f32::from_le_bytes(frame.data[..4].try_into().unwrap());
+		assert!(
+			(first - 0.25).abs() < 0.0001,
+			"the resampler must be converged too: {first}"
+		);
+	}
+
+	/// Decodes a finished track of `packets` 20 ms Opus packets in one group, from the track's
+	/// start or `joined` mid-stream a second in, keeping the encoder's declared warmup, and
+	/// returns the first frame's stamp and the frames decoded.
+	async fn opus_track_output(joined: bool, packets: u64) -> (Option<u128>, usize) {
+		let mut encoder = Encoder::new(&EncodeConfig::new(48_000, Layout::Mono)).unwrap();
+		let catalog = encoder.catalog();
+		assert_eq!(catalog.warmup, Some(Duration::from_millis(80)));
+
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let pcm = vec![0.25f32; encoder.frame_size()];
+		let base = if joined { 48_000 } else { 0 };
+		let mut group: Option<moq_net::group::Producer> = None;
+		for packet in 0..packets {
+			let frame = hang::container::Frame {
+				timestamp: Timestamp::from_scale(base + packet * encoder.frame_size() as u64, 48_000).unwrap(),
+				payload: crate::single(encoder.encode_all(&pcm).unwrap()).payload,
+			};
+			match group.as_mut() {
+				Some(group) => frame.write_to(group).unwrap(),
+				None => {
+					let mut buf = bytes::BytesMut::new();
+					frame.encode(&mut buf).unwrap();
+					// Appending skips the starts below it, the track's start; a join names them lost.
+					group = Some(match joined {
+						true => {
+							// The history below a join is lost to this reader.
+							let writer = track.requests();
+							let group = writer
+								.create_group(moq_net::frame::Frame::new(frame.timestamp, buf.freeze()))
+								.unwrap();
+							writer.drop_groups(0..group.start).unwrap();
+							group
+						}
+						false => track
+							.append_group(moq_net::frame::Frame::new(frame.timestamp, buf.freeze()))
+							.unwrap(),
+					});
+				}
+			}
+		}
+		group.unwrap().finish().unwrap();
+		let _finished = track.finish().unwrap();
+
+		let mut consumer = Consumer::new(
+			&broadcast.consume(),
+			&catalog,
+			"audio",
+			Options {
+				delay: Delay {
+					max: Some(Duration::from_secs(10)),
+					..Delay::default()
+				},
+				..Options::new()
+			},
+		)
+		.await
+		.unwrap();
+		let (mut first, mut frames) = (None, 0);
+		while let Some(frame) = next_frame(&mut consumer).await.unwrap() {
+			first.get_or_insert(frame.timestamp.as_micros().unwrap());
+			frames += frame.data.len() / size_of::<f32>();
+		}
+		(first, frames)
+	}
+
+	/// Decoding from the track's first packet drops only the codec's pre-skip: the encoder
+	/// started there, so there is no history to warm up from. A track shorter than the
+	/// warmup still decodes.
+	#[tokio::test(start_paused = true)]
+	async fn the_tracks_first_packet_keeps_all_but_pre_skip() {
+		assert_eq!(opus_track_output(false, 2).await, (Some(0), 2 * 960 - 312));
+	}
+
+	/// A join past the track's first group still drops its warmup after the pre-skip.
+	#[tokio::test(start_paused = true)]
+	async fn a_mid_stream_join_drops_its_warmup() {
+		assert_eq!(
+			opus_track_output(true, 6).await,
+			(Some(1_080_000), 6 * 960 - 312 - 3_840)
+		);
+	}
+
+	/// How [`opus_loss`] loses its packets.
+	#[derive(Clone, Copy, Debug)]
+	enum Loss {
+		/// Their groups never arrive.
+		Groups,
+		/// Their groups are skipped from the sequence, so only the stamps jump.
+		Stamps,
+		/// The publisher declares an end first, then its groups never arrive.
+		Declared,
+	}
+
+	/// What [`opus_loss`] reads: frames as (start, samples, RMS) and gaps as (start, duration), in µs.
+	#[derive(Debug, PartialEq)]
+	enum Event {
+		Frame(u128, usize, f32),
+		Gap(u128, u128),
+		End(u128),
+	}
+
+	/// Publishes 20 packets of a 20 ms Opus sine, each its own group, losing the `lost`
+	/// packets, and reads the track from its first packet.
+	async fn opus_loss(config: EncodeConfig, lost: std::ops::Range<u64>, loss: Loss) -> Vec<Event> {
+		let mut encoder = Encoder::new(&config).unwrap();
+		let catalog = encoder.catalog();
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let mut producer = moq_mux::container::Producer::new(
+			track.clone(),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
+		);
+		let frames = encoder.frame_size() as u64;
+		for packet in 0..20 {
+			let pcm: Vec<f32> = (packet * frames..(packet + 1) * frames)
+				.map(|i| (std::f32::consts::TAU * 440.0 * i as f32 / 48_000.0).sin() * 0.5)
+				.collect();
+			let payload = crate::single(encoder.encode_all(&pcm).unwrap()).payload;
+			let timestamp = Timestamp::from_scale(packet * frames, 48_000).unwrap();
+			// The end marker a unit before the live edge, as the producer's discontinuity places it.
+			if matches!(loss, Loss::Declared) && packet == lost.start {
+				let edge = timestamp.convert(hang::container::TIMESCALE).unwrap().value();
+				create_packet(&track, Timestamp::from_micros(edge - 1).unwrap(), Bytes::new());
+			}
+			if lost.contains(&packet) {
+				continue;
+			}
+			// Created rather than appended, so nothing declares the lost starts skipped.
+			if !matches!(loss, Loss::Stamps) {
+				create_packet(&track, timestamp, payload);
+				continue;
+			}
+			producer
+				.write(
+					moq_mux::container::Frame::new(Timestamp::from_scale(packet * frames, 48_000).unwrap(), payload)
+						.with_keyframe(true),
+				)
+				.unwrap();
+			producer.cut(None).unwrap();
+		}
+		let _finished = producer.finish().unwrap();
+
+		let options = Options {
+			delay: Delay {
+				max: Some(Duration::from_secs(10)),
+				..Delay::default()
+			},
+			..Options::new()
+		};
+		let mut consumer = Consumer::new(&broadcast.consume(), &catalog, "audio", options)
+			.await
+			.unwrap();
+		let mut events = Vec::new();
+		while let Some(read) = consumer.read().await.unwrap() {
+			events.push(match read {
+				Read::Frame(frame) => {
+					let pcm: Vec<f32> = frame
+						.data
+						.as_chunks::<4>()
+						.0
+						.iter()
+						.map(|b| f32::from_le_bytes(*b))
+						.collect();
+					let rms = (pcm.iter().map(|s| s * s).sum::<f32>() / pcm.len() as f32).sqrt();
+					Event::Frame(frame.timestamp.as_micros().unwrap(), pcm.len(), rms)
+				}
+				Read::Gap { timestamp, duration } => Event::Gap(timestamp.as_micros().unwrap(), duration.as_micros()),
+				Read::End { end } => Event::End(end.as_micros().unwrap()),
+			});
+		}
+		events
+	}
+
+	fn gaps(events: &[Event]) -> Vec<(u128, u128)> {
+		events
+			.iter()
+			.filter_map(|event| match event {
+				Event::Gap(at, duration) => Some((*at, *duration)),
+				_ => None,
+			})
+			.collect()
+	}
+
+	/// Each frame starts where the one before it ended, up to a microsecond of rounding.
+	fn contiguous(events: &[Event]) -> bool {
+		let frames: Vec<(u128, usize)> = events
+			.iter()
+			.filter_map(|event| match event {
+				Event::Frame(at, len, _) => Some((*at, *len)),
+				_ => None,
+			})
+			.collect();
+		frames
+			.windows(2)
+			.all(|pair| (pair[0].0 + pair[0].1 as u128 * 1_000_000 / 48_000).abs_diff(pair[1].0) <= 1)
+	}
+
+	/// The samples read in total, and how loud those starting in `range` (µs) are at their quietest.
+	fn heard(events: &[Event], range: std::ops::Range<u128>) -> (usize, f32) {
+		let mut total = 0;
+		let mut quietest = f32::MAX;
+		for event in events {
+			if let Event::Frame(at, len, rms) = event {
+				total += len;
+				if range.contains(at) {
+					quietest = quietest.min(*rms);
+				}
+			}
+		}
+		(total, quietest)
+	}
+
+	/// CELT-coded Opus conceals a short loss whole: the audio carries on through it with no gap,
+	/// by lost groups or by a hole in the stamps alike.
+	#[tokio::test(start_paused = true)]
+	async fn opus_conceals_a_short_loss() {
+		for loss in [Loss::Groups, Loss::Stamps] {
+			let events = opus_loss(EncodeConfig::new(48_000, Layout::Mono), 5..7, loss).await;
+			assert_eq!(gaps(&events), [], "{loss:?}");
+			assert!(contiguous(&events), "{loss:?}: {events:?}");
+			let (total, quietest) = heard(&events, 93_000..133_000);
+			assert_eq!(total, 20 * 960 - 312, "{loss:?}");
+			// The sine runs at 0.35 RMS; silence would be zero.
+			assert!(quietest > 0.1, "{loss:?}: concealed at {quietest}");
+		}
+	}
+
+	/// Short packets conceal on a sample-exact timeline: four lost 2.5 ms packets play as four.
+	#[tokio::test(start_paused = true)]
+	async fn opus_conceals_short_packets_back_to_back() {
+		let config = EncodeConfig {
+			frame_duration: Duration::from_micros(2_500),
+			..EncodeConfig::new(48_000, Layout::Mono)
+		};
+		let events = opus_loss(config, 5..9, Loss::Groups).await;
+		assert_eq!(gaps(&events), []);
+		assert!(contiguous(&events), "{events:?}");
+		let (total, _) = heard(&events, 0..0);
+		assert_eq!(total, 20 * 120 - 312);
+	}
+
+	/// A loss past [`CONCEAL_MAX`] conceals its first 100 ms and reads the rest as a gap.
+	#[tokio::test(start_paused = true)]
+	async fn opus_conceals_the_start_of_a_long_loss() {
+		for loss in [Loss::Groups, Loss::Stamps] {
+			let events = opus_loss(EncodeConfig::new(48_000, Layout::Mono), 5..15, loss).await;
+			assert_eq!(gaps(&events), [(200_000, 100_000)], "{loss:?}");
+			let (total, _) = heard(&events, 0..0);
+			assert_eq!(total, 15 * 960 - 312, "{loss:?}");
+		}
+	}
+
+	/// Concealment primes nothing: past a long loss, the packet after it trims the warmup that
+	/// the media decoded before the loss fell short of.
+	#[tokio::test(start_paused = true)]
+	async fn opus_concealment_primes_no_warmup() {
+		let events = opus_loss(EncodeConfig::new(48_000, Layout::Mono), 2..12, Loss::Groups).await;
+		assert_eq!(gaps(&events), [(140_000, 100_000)]);
+		let (total, _) = heard(&events, 0..0);
+		// Two packets less the pre-skip, five concealed, and eight less the 40 ms of the 80 ms warmup
+		// the first two left.
+		assert_eq!(total, 2 * 960 - 312 + 5 * 960 + 8 * 960 - 1_920);
+	}
+
+	/// A declared end is silence, never concealed.
+	#[tokio::test(start_paused = true)]
+	async fn opus_never_conceals_across_a_declared_end() {
+		let events = opus_loss(EncodeConfig::new(48_000, Layout::Mono), 5..7, Loss::Declared).await;
+		assert!(events.iter().any(|event| matches!(event, Event::End(_))), "{events:?}");
+		assert_eq!(gaps(&events), [(100_000, 40_000)]);
+		let (total, quietest) = heard(&events, 90_000..140_000);
+		assert_eq!(quietest, f32::MAX, "nothing plays in the declared silence");
+		// The fresh encoder after the silence trims its own pre-skip.
+		assert_eq!(total, 18 * 960 - 2 * 312);
+	}
+
+	/// SILK and hybrid Opus conceal a short loss whole too, fading the audio rather than
+	/// playing it at full scale.
+	#[tokio::test(start_paused = true)]
+	async fn opus_conceals_a_short_silk_and_hybrid_loss() {
+		// 12 kbps codes SILK, 32 kbps hybrid, as `decoder::opus_conceals_silk_and_hybrid` checks.
+		for bitrate in [12_000, 32_000] {
+			let config = EncodeConfig {
+				kind: Some(crate::encode::Kind::Voice),
+				bitrate: Some(moq_net::bandwidth::Rate::from_bps(bitrate)),
+				..EncodeConfig::new(48_000, Layout::Mono)
+			};
+			let events = opus_loss(config, 5..7, Loss::Groups).await;
+			assert_eq!(gaps(&events), [], "{bitrate}");
+			assert!(contiguous(&events), "{bitrate}: {events:?}");
+			let (total, quietest) = heard(&events, 100_000..140_000);
+			assert_eq!(total, 20 * 960 - 312, "{bitrate}");
+			assert!(quietest > 0.02, "{bitrate}: concealed at {quietest}");
+			// The sine runs at 0.35 RMS; saturated concealment reads about 1.0.
+			let loudest = events
+				.iter()
+				.filter_map(|event| match event {
+					Event::Frame(at, _, rms) if (100_000..140_000).contains(at) => Some(*rms),
+					_ => None,
+				})
+				.fold(0f32, f32::max);
+			assert!(loudest < 0.5, "{bitrate}: concealed at {loudest}");
+		}
+	}
+
+	/// A refused packet primed nothing, so the window starts at the first one that decodes.
+	#[tokio::test(start_paused = true)]
+	async fn warmup_starts_at_the_first_decoded_packet() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let mut catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 1);
+		catalog.warmup = Some(Duration::from_millis(80));
+		let mut producer = moq_mux::container::Producer::new(
+			track,
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
+		);
+		for packet in 0..7 {
+			let payload = if packet == 0 {
+				vec![0; 3]
+			} else {
+				vec![0; 960 * size_of::<f32>()]
+			};
+			producer
+				.write(
+					moq_mux::container::Frame::new(Timestamp::from_micros(packet * 20_000).unwrap(), payload)
+						.with_keyframe(true),
+				)
+				.unwrap();
+		}
+		let _finished = producer.finish().unwrap();
+		let mut consumer = Consumer::new(
+			&broadcast.consume(),
+			&catalog,
+			"audio",
+			Options {
+				delay: Delay {
+					max: Some(Duration::from_secs(10)),
+					..Delay::default()
+				},
+				..Options::new()
+			},
+		)
+		.await
+		.unwrap();
+		assert!(next_frame(&mut consumer).await.is_err());
+		let mut stamps = Vec::new();
+		while let Some(frame) = next_frame(&mut consumer).await.unwrap() {
+			stamps.push(frame.timestamp.as_micros().unwrap());
+		}
+		assert_eq!(stamps, [100_000, 120_000]);
+	}
+
+	/// What the resampler holds at a marker belongs before it: draining it after the next
+	/// packet would splice it onto the resumed audio and stamp that late.
+	#[tokio::test(start_paused = true)]
+	async fn resampled_tail_stays_before_a_marker() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let subscriber = broadcast.consume();
+		let catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 44_100, 1);
+		let mut producer = moq_mux::container::Producer::new(
+			track,
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
+		);
+		let mut consumer = Consumer::new(
+			&subscriber,
+			&catalog,
+			"audio",
+			Options {
+				delay: Delay {
+					max: Some(Duration::from_secs(10)),
+					..Delay::default()
+				},
+				output: Output {
+					sample_rate: Some(48_000),
+					..Output::default()
+				},
+				..Options::new()
+			},
+		)
+		.await
+		.unwrap();
+		for index in 0..2 {
+			if index != 0 {
+				producer.discontinuity().unwrap();
+			}
+			producer
+				.write(
+					moq_mux::container::Frame::new(
+						Timestamp::from_micros(index * 1_000_000).unwrap(),
+						vec![0u8; 1024 * size_of::<f32>()],
+					)
+					.with_keyframe(true),
+				)
+				.unwrap();
+		}
+		let _finished = producer.finish().unwrap();
+		let mut stamps = Vec::new();
+		while let Some(frame) = next_frame(&mut consumer).await.unwrap() {
+			stamps.push(frame.timestamp.as_micros().unwrap());
+		}
+		assert_eq!(stamps.len(), 4, "each span's body and tail: {stamps:?}");
+		assert!(
+			stamps[1] < 1_000_000,
+			"the old tail stays before the marker: {stamps:?}"
+		);
+		assert_eq!(stamps[2], 1_000_000, "the resumed span starts on its source timestamp");
+	}
+
+	#[kio::test]
 	async fn remixes_mono_stream_to_stereo_output() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
@@ -548,13 +2583,15 @@ mod tests {
 		};
 		let options = EncodeOptions {
 			track: Some("audio".to_string()),
-			settings: Settings::new(48_000, Layout::Mono),
+			config: EncodeConfig::new(48_000, Layout::Mono),
 			..EncodeOptions::default()
 		};
-		let mut producer = Producer::new(&mut broadcast, catalog, input.clone(), &options).unwrap();
-		let catalog = Encoder::new(&Settings::new(input.sample_rate, input.layout))
+		let mut producer = Producer::new(&broadcast, catalog, input.clone(), &options).unwrap();
+		let mut catalog = Encoder::new(&EncodeConfig::new(input.sample_rate, input.layout))
 			.unwrap()
 			.catalog();
+		// Every packet counts here; the warmup tests cover trimming.
+		catalog.warmup = None;
 		let mut consumer = Consumer::new(
 			&subscriber,
 			&catalog,
@@ -575,9 +2612,9 @@ mod tests {
 		for sample in samples {
 			data.extend_from_slice(&sample.to_le_bytes());
 		}
-		producer.write(&Frame::new(data.into(), Timestamp::ZERO)).unwrap();
+		producer.write(&Frame::new(Timestamp::ZERO, data.into())).unwrap();
 
-		let frame = consumer.read().await.unwrap().expect("decoded frame");
+		let frame = next_frame(&mut consumer).await.unwrap().expect("decoded frame");
 		let samples = Format::F32.as_interleaved_f32(&frame.data, 2).unwrap();
 		assert_eq!(samples.len(), (960 - 312) * 2);
 		for pair in samples.as_chunks::<2>().0.iter() {
@@ -588,7 +2625,7 @@ mod tests {
 	/// An imported 44.1 kHz Opus stream decodes on the 48 kHz clock: the pre-skip
 	/// is trimmed once as padding before the first packet, and every later frame
 	/// is stamped where its samples fall.
-	#[tokio::test]
+	#[kio::test]
 	async fn opus_timestamps_follow_the_48k_clock() {
 		use crate::decode::decoder::tests::{opus_catalog, opus_packets};
 
@@ -601,7 +2638,7 @@ mod tests {
 		let catalog = opus_catalog(moq_mux::codec::opus::Config::new(44_100, 1).with_pre_skip(312));
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 		let mut consumer = Consumer::new(&subscriber, &catalog, "audio", Options::new())
 			.await
@@ -610,21 +2647,141 @@ mod tests {
 
 		for (packet, payload) in opus_packets(3).into_iter().enumerate() {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::from_micros(packet as u64 * 20_000).unwrap(),
-					duration: None,
-					payload,
-					keyframe: packet == 0,
-				})
+				.write(
+					moq_mux::container::Frame::new(Timestamp::from_micros(packet as u64 * 20_000).unwrap(), payload)
+						.with_keyframe(packet == 0),
+				)
 				.unwrap();
 		}
 
 		// 312 samples at 48 kHz is 6.5 ms.
 		for (micros, frames) in [(0, 960 - 312), (13_500, 960), (33_500, 960)] {
-			let frame = consumer.read().await.unwrap().expect("decoded frame");
-			assert_eq!(frame.timestamp.as_micros(), micros);
+			let frame = next_frame(&mut consumer).await.unwrap().expect("decoded frame");
+			assert_eq!(frame.timestamp.as_micros().unwrap(), micros);
 			assert_eq!(frame.data.len() / size_of::<f32>(), frames);
 		}
+	}
+
+	#[tokio::test]
+	async fn an_undeclared_timestamp_hole_is_a_gap() {
+		tokio::time::pause();
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let mut producer = moq_mux::container::Producer::new(
+			track,
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
+		);
+		let catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 1);
+		let options = Options {
+			delay: Delay {
+				max: Some(Duration::from_secs(1)),
+				..Delay::default()
+			},
+			..Options::new()
+		};
+		let mut consumer = Consumer::new(&broadcast.consume(), &catalog, "audio", options)
+			.await
+			.unwrap();
+		// Contiguous groups, so the container sees no gap: only the stamps jump.
+		for micros in [0, 20_000, 500_000] {
+			producer
+				.write(
+					moq_mux::container::Frame::new(
+						Timestamp::from_micros(micros).unwrap(),
+						(0..960).flat_map(|_| 0.25f32.to_le_bytes()).collect::<Vec<_>>(),
+					)
+					.with_keyframe(true)
+					.with_duration(Some(Timestamp::from_micros(20_000).unwrap())),
+				)
+				.unwrap();
+		}
+		let _finished = producer.finish().unwrap();
+		let mut reads = Vec::new();
+		while let Some(event) = consumer.read().await.unwrap() {
+			reads.push(match event {
+				Read::Frame(frame) => format!("frame {}", frame.timestamp.as_micros().unwrap()),
+				Read::Gap { timestamp, duration } => {
+					format!("gap {}+{}", timestamp.as_micros().unwrap(), duration.as_micros())
+				}
+				Read::End { end } => format!("end {}", end.as_micros().unwrap()),
+			});
+		}
+		assert_eq!(reads, ["frame 0", "frame 20000", "gap 40000+460000", "frame 500000"]);
+	}
+
+	/// What the resampler holds at a marker comes out after the end, starting before it,
+	/// and ahead of the fresh encoder's first frame at or past it.
+	#[tokio::test]
+	async fn a_resampler_tail_after_an_end_starts_before_it() {
+		tokio::time::pause();
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let mut producer = moq_mux::container::Producer::new(
+			track,
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
+		);
+		let catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 44_100, 1);
+		let mut consumer = Consumer::new(
+			&broadcast.consume(),
+			&catalog,
+			"audio",
+			Options {
+				output: Output {
+					sample_rate: Some(48_000),
+					..Output::default()
+				},
+				delay: Delay {
+					max: Some(Duration::from_secs(1)),
+					..Delay::default()
+				},
+				..Options::new()
+			},
+		)
+		.await
+		.unwrap();
+		for (micros, sample) in [(0, 0.25f32), (30_000, 0.5)] {
+			producer
+				.write(
+					moq_mux::container::Frame::new(
+						Timestamp::from_micros(micros).unwrap(),
+						(0..1024).flat_map(|_| sample.to_le_bytes()).collect::<Vec<_>>(),
+					)
+					.with_keyframe(true)
+					.with_duration(Some(Timestamp::from_scale(1024, 44_100).unwrap())),
+				)
+				.unwrap();
+			if micros == 0 {
+				producer.discontinuity().unwrap();
+			}
+		}
+		let _finished = producer.finish().unwrap();
+		let mut before = Vec::new();
+		let mut ended = None;
+		let mut after = Vec::new();
+		while let Some(event) = consumer.read().await.unwrap() {
+			match event {
+				Read::Frame(frame) if ended.is_none() => before.push(frame.timestamp),
+				Read::Frame(frame) => after.push(frame.timestamp),
+				Read::End { end } => ended = Some(end),
+				Read::Gap { .. } => panic!("nothing was lost"),
+			}
+		}
+		let end = ended.expect("the marker reads as an end");
+		assert!(
+			before.iter().all(|timestamp| *timestamp < end),
+			"{before:?} past {end:?}"
+		);
+		let tail = after.iter().take_while(|timestamp| **timestamp < end).count();
+		assert_eq!(tail, 1, "the stopped encoder's resampler tail leads: {after:?}");
+		assert!(after.len() > tail, "a later group opens a fresh decoded timeline");
+		assert!(
+			after[tail..].iter().all(|timestamp| *timestamp >= end),
+			"{after:?} before {end:?}"
+		);
 	}
 
 	/// A packet whose sample count isn't a multiple of the resampler's chunk leaves
@@ -633,7 +2790,7 @@ mod tests {
 	/// which is a sawtooth in A/V sync rather than a constant offset. Any codec
 	/// whose frame is not a whole number of chunks reaches it: a 1024-sample frame
 	/// at 44.1 kHz never fills the 882-frame chunk evenly.
-	#[tokio::test]
+	#[kio::test]
 	async fn resampled_timestamps_follow_the_samples() {
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let track = broadcast
@@ -644,7 +2801,7 @@ mod tests {
 		let catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 44_100, 1);
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 
 		let mut consumer = Consumer::new(
@@ -656,7 +2813,10 @@ mod tests {
 					sample_rate: Some(48_000),
 					..Output::default()
 				},
-				max_age: std::time::Duration::from_secs(1),
+				delay: Delay {
+					max: Some(std::time::Duration::from_secs(1)),
+					..Delay::default()
+				},
 				..Options::new()
 			},
 		)
@@ -668,34 +2828,35 @@ mod tests {
 		let payload: Bytes = vec![0u8; FRAMES as usize * size_of::<f32>()].into();
 		for packet in 0..2 {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: moq_net::Timestamp::from_scale(packet * FRAMES, 44_100).unwrap(),
-					duration: None,
-					payload: payload.clone(),
-					keyframe: true,
-				})
+				.write(
+					moq_mux::container::Frame::new(
+						moq_net::Timestamp::from_scale(packet * FRAMES, 44_100).unwrap(),
+						payload.clone(),
+					)
+					.with_keyframe(true),
+				)
 				.unwrap();
 		}
 
-		let first = consumer.read().await.unwrap().expect("decoded frame");
-		assert_eq!(first.timestamp.as_micros(), 0);
+		let first = next_frame(&mut consumer).await.unwrap().expect("decoded frame");
+		assert_eq!(first.timestamp.as_micros().unwrap(), 0);
 
 		// Continuity, not a fixed number: the second frame starts where the first
 		// one's samples end, whatever they came to. Within a few frames rather than
 		// exactly, because the resampler emits whole frames and its count per chunk
 		// wobbles around the nominal ratio; a real hole (the samples it held back, or
 		// the startup silence it dropped) is twenty times this tolerance.
-		let second = consumer.read().await.unwrap().expect("decoded frame");
+		let second = next_frame(&mut consumer).await.unwrap().expect("decoded frame");
 		let first_frames = (first.data.len() / size_of::<f32>()) as u128;
 		let ends_at = first_frames * 1_000_000 / 48_000;
-		let gap = second.timestamp.as_micros().abs_diff(ends_at);
+		let gap = second.timestamp.as_micros().unwrap().abs_diff(ends_at);
 		assert!(gap < 100, "expected the frames to meet, got a {gap} us gap");
 	}
 
 	/// The resampler only converts whole chunks, so the last partial one has to be
 	/// flushed at end of track or its audio is simply gone. A 1024-sample frame at
 	/// 44.1 kHz guarantees a remainder, never filling the 882-frame chunk evenly.
-	#[tokio::test]
+	#[kio::test]
 	async fn resampled_tail_survives_the_end_of_the_track() {
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let track = broadcast
@@ -706,7 +2867,7 @@ mod tests {
 		let catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 44_100, 1);
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 
 		let mut consumer = Consumer::new(
@@ -728,19 +2889,14 @@ mod tests {
 		const FRAMES: usize = 1024;
 		let payload: Bytes = vec![0u8; FRAMES * size_of::<f32>()].into();
 		producer
-			.write(moq_mux::container::Frame {
-				timestamp: moq_net::Timestamp::ZERO,
-				duration: None,
-				payload,
-				keyframe: true,
-			})
+			.write(moq_mux::container::Frame::new(moq_net::Timestamp::ZERO, payload).with_keyframe(true))
 			.unwrap();
-		producer.finish().unwrap();
+		let _finished = producer.finish().unwrap();
 
-		let first = consumer.read().await.unwrap().expect("decoded frame");
+		let first = next_frame(&mut consumer).await.unwrap().expect("decoded frame");
 		let first_frames = first.data.len() / size_of::<f32>();
 
-		let tail = consumer.read().await.unwrap().expect("flushed tail");
+		let tail = next_frame(&mut consumer).await.unwrap().expect("flushed tail");
 		let tail_frames = tail.data.len() / size_of::<f32>();
 
 		// The 142 held-back frames at 44.1 kHz are ~155 at 48 kHz, plus the 69 the
@@ -750,7 +2906,7 @@ mod tests {
 		// It picks up where the first frame's samples ended, within the same few
 		// frames of whole-frame rounding as above.
 		let ends_at = (first_frames as u128) * 1_000_000 / 48_000;
-		let gap = tail.timestamp.as_micros().abs_diff(ends_at);
+		let gap = tail.timestamp.as_micros().unwrap().abs_diff(ends_at);
 		assert!(gap < 100, "expected the tail to meet the body, got a {gap} us gap");
 
 		// Together they cover the packet and no more: 1024 frames at 44.1 kHz is
@@ -758,16 +2914,16 @@ mod tests {
 		// what the drain adds here is what the start dropped off the front.
 		let total = first_frames + tail_frames;
 		assert!((1105..=1120).contains(&total), "unexpected total: {total}");
-		assert!(consumer.read().await.unwrap().is_none());
+		assert!(next_frame(&mut consumer).await.unwrap().is_none());
 	}
 
-	#[tokio::test]
+	#[kio::test]
 	async fn resampling_keeps_the_activity_boundary_on_its_source() {
-		let mut encoder = Encoder::new(&Settings {
-			dtx: true,
+		let mut encoder = Encoder::new(&EncodeConfig {
+			kind: Some(crate::encode::Kind::Voice),
 			bitrate: Some(moq_net::bandwidth::Rate::from_bps(24_000)),
 			frame_duration: std::time::Duration::from_millis(10),
-			..Settings::new(48_000, Layout::Mono)
+			..EncodeConfig::new(48_000, Layout::Mono)
 		})
 		.unwrap();
 		let catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 1);
@@ -779,7 +2935,7 @@ mod tests {
 		let subscriber = broadcast.consume();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 		let mut consumer = Consumer::new(
 			&subscriber,
@@ -790,7 +2946,10 @@ mod tests {
 					sample_rate: Some(44_100),
 					..Output::default()
 				},
-				max_age: std::time::Duration::from_secs(1),
+				delay: Delay {
+					max: Some(std::time::Duration::from_secs(1)),
+					..Delay::default()
+				},
 				..Options::new()
 			},
 		)
@@ -801,26 +2960,21 @@ mod tests {
 		let silence = vec![0.0; encoder.frame_size()];
 		let mut first_dtx = None;
 		for index in 0..40u64 {
-			let packet = encoder.encode(if index == 0 { &active } else { &silence }).unwrap();
+			let packet = crate::single(encoder.encode_all(if index == 0 { &active } else { &silence }).unwrap());
 			let timestamp = Timestamp::from_scale(index * encoder.frame_size() as u64, 48_000).unwrap();
 			if first_dtx.is_none() && packet.activity.is_dtx() {
 				first_dtx = Some(timestamp);
 			}
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp,
-					payload: packet.payload,
-					keyframe: true,
-					duration: None,
-				})
+				.write(moq_mux::container::Frame::new(timestamp, packet.payload).with_keyframe(true))
 				.unwrap();
 			producer.cut(None).unwrap();
 		}
-		producer.finish().unwrap();
+		let _finished = producer.finish().unwrap();
 
 		let expected = first_dtx.expect("silence should enter Opus DTX");
 		let mut actual = None;
-		while let Some(frame) = consumer.read().await.unwrap() {
+		while let Some(frame) = next_frame(&mut consumer).await.unwrap() {
 			// 10 ms packets do not fill the 20 ms chunk, so the resampler hands back
 			// nothing every other packet. Those must not surface as frames: a frame
 			// with no samples reads as audio arriving, and carries an activity
@@ -839,7 +2993,7 @@ mod tests {
 		// what labelling by the packet most recently submitted does, since the
 		// resampler is handing back audio from before that packet. It puts the
 		// boundary a chunk early instead of a fraction of a chunk late.
-		let delay = actual.as_micros() as i128 - expected.as_micros() as i128;
+		let delay = actual.as_micros().unwrap() as i128 - expected.as_micros().unwrap() as i128;
 		let chunk_us = 20_000i128;
 		assert!(
 			(0..chunk_us).contains(&delay),
@@ -859,7 +3013,7 @@ mod tests {
 		let catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, rate, 1);
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 		let mut consumer = Consumer::new(
 			&subscriber,
@@ -873,7 +3027,10 @@ mod tests {
 					sample_rate: Some(out_rate),
 					..Output::default()
 				},
-				max_age: std::time::Duration::from_secs(1),
+				delay: Delay {
+					max: Some(std::time::Duration::from_secs(1)),
+					..Delay::default()
+				},
 				..Options::new()
 			},
 		)
@@ -883,21 +3040,109 @@ mod tests {
 		let payload: Bytes = vec![0u8; frames * size_of::<f32>()].into();
 		for stamp in stamps {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: *stamp,
-					duration: None,
-					payload: payload.clone(),
-					keyframe: true,
-				})
+				.write(moq_mux::container::Frame::new(*stamp, payload.clone()).with_keyframe(true))
 				.unwrap();
 		}
-		producer.finish().unwrap();
+		let _finished = producer.finish().unwrap();
 
 		let mut read = Vec::new();
-		while let Some(frame) = consumer.read().await.unwrap() {
-			read.push((frame.timestamp.as_micros(), frame.data.len() / size_of::<f32>()));
+		while let Some(frame) = next_frame(&mut consumer).await.unwrap() {
+			read.push((
+				frame.timestamp.as_micros().unwrap(),
+				frame.data.len() / size_of::<f32>(),
+			));
 		}
 		read
+	}
+
+	/// Backpressure holds packets encoded while still reading and timing every one:
+	/// stalled, a packet decodes once the media behind it covers the hold, with a
+	/// playhead, once that is within the floor of where the packet ends, and either
+	/// way once it has waited the hold, whatever its timestamp says.
+	#[tokio::test(start_paused = true)]
+	async fn backpressure_holds_packets_encoded_until_the_ring_has_room() {
+		const PACKET: Duration = Duration::from_millis(20);
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 1);
+		let mut producer = moq_mux::container::Producer::new(
+			track,
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
+		);
+		let mut consumer = Consumer::new(
+			&broadcast.consume(),
+			&catalog,
+			"audio",
+			Options {
+				delay: Delay {
+					max: Some(Duration::from_secs(1)),
+					..Delay::default()
+				},
+				..Options::new()
+			},
+		)
+		.await
+		.unwrap();
+		let backpressure = consumer.backpressure();
+		backpressure.set_latency(Duration::from_millis(100), Duration::from_secs(2));
+
+		let payload: Bytes = vec![0u8; 960 * size_of::<f32>()].into();
+		let mut write = |index: u32| {
+			producer
+				.write(
+					moq_mux::container::Frame::new(Timestamp::try_from(PACKET * index).unwrap(), payload.clone())
+						.with_keyframe(true),
+				)
+				.unwrap();
+		};
+		let read = async |consumer: &mut Consumer, wait: Duration| {
+			kio::clock::timeout(wait, next_frame(consumer))
+				.await
+				.ok()
+				.map(|frame| Duration::try_from(frame.unwrap().unwrap().timestamp).unwrap())
+		};
+
+		// Ten packets cover 180 ms behind the first, short of the hold.
+		for index in 0..10 {
+			write(index);
+		}
+		assert_eq!(read(&mut consumer, Duration::from_secs(1)).await, None);
+		assert_eq!(consumer.pending.len(), 10, "every packet is read and held encoded");
+		let stats = consumer.stats();
+		assert_eq!(
+			(stats.frames, stats.decoded),
+			(10, 0),
+			"a held packet counts as read, not decoded"
+		);
+		let arrival = stats.arrival.expect("the newest read packet's arrival").timestamp;
+		assert_eq!(Duration::try_from(arrival).unwrap(), PACKET * 9);
+		write(100);
+		assert_eq!(read(&mut consumer, Duration::ZERO).await, Some(Duration::ZERO));
+
+		// The first packet ends sounding in half a second, so the next one, ending
+		// 20 ms later, is within the 100 ms floor of the playhead 80 ms before that.
+		let sounds = kio::clock::Instant::now()
+			.checked_add(Duration::from_millis(500))
+			.unwrap();
+		backpressure.observe(Timestamp::try_from(PACKET).unwrap(), sounds);
+		assert_eq!(read(&mut consumer, Duration::from_millis(419)).await, None);
+		assert_eq!(read(&mut consumer, Duration::from_millis(1)).await, Some(PACKET));
+
+		// With the playhead far off, the next packet waits out the hold from its arrival.
+		let far = kio::clock::Instant::now().checked_add(Duration::from_secs(10)).unwrap();
+		backpressure.observe(Timestamp::try_from(PACKET * 2).unwrap(), far);
+		assert_eq!(read(&mut consumer, Duration::from_millis(579)).await, None);
+		assert_eq!(read(&mut consumer, Duration::from_millis(1)).await, Some(PACKET * 2));
+
+		// The track's end leaves nothing to wait for.
+		let _finished = producer.finish().unwrap();
+		let mut rest = 0;
+		while next_frame(&mut consumer).await.unwrap().is_some() {
+			rest += 1;
+		}
+		assert_eq!(rest, 8);
 	}
 
 	/// A packet that doesn't continue the last one is a hole, not a splice: the
@@ -926,7 +3171,7 @@ mod tests {
 		// The audio after the hole is stamped by its own packet. Rewinding over the
 		// resampler's buffer instead would put it ~3 ms early, in the middle of the
 		// hole, and splice the two sides together through the filter.
-		assert_eq!(read[2].0, stamps[1].as_micros());
+		assert_eq!(read[2].0, stamps[1].as_micros().unwrap());
 
 		// And the hole is the packet that never arrived: 1024 frames at 44.1 kHz.
 		let ends_at = read[1].0 + (read[1].1 as u128) * 1_000_000 / 48_000;
@@ -969,7 +3214,7 @@ mod tests {
 		let read = pcm_gaps(44_100, 48_000, 882, &stamps).await;
 		let mut r = crate::resample::Resampler::new(44_100, 48_000, 1, 882).unwrap();
 		r.process(&[0.25; 882], stamps[0]).unwrap();
-		let expected = rewind(stamps[1], r.skipped(), 48_000).unwrap().as_micros();
+		let expected = r.output_at(stamps[1]).unwrap().as_micros().unwrap();
 		assert_eq!(read[1].0, expected);
 	}
 
@@ -978,24 +3223,26 @@ mod tests {
 	/// packet. A packet that jumps forward then still moves whatever the resampler
 	/// is holding, and the activity that lands with it: those samples came from
 	/// before the jump and are labelled by the packet they came from.
-	#[tokio::test]
+	#[kio::test]
 	async fn a_terminal_jump_leaves_the_held_samples_alone() {
-		let mut encoder = Encoder::new(&Settings {
-			dtx: true,
+		let mut encoder = Encoder::new(&EncodeConfig {
+			kind: Some(crate::encode::Kind::Voice),
 			bitrate: Some(moq_net::bandwidth::Rate::from_bps(24_000)),
-			..Settings::new(48_000, Layout::Mono)
+			..EncodeConfig::new(48_000, Layout::Mono)
 		})
 		.unwrap();
-		let catalog = encoder.catalog();
+		let mut catalog = encoder.catalog();
+		// Every packet counts here; the warmup tests cover trimming.
+		catalog.warmup = None;
 
 		// One coded packet, then a withheld one to follow it. Taken from the same
 		// encoder rather than published in between, so nothing fills the resampler's
 		// chunk between the two.
-		let active = encoder.encode(&vec![0.5f32; encoder.frame_size()]).unwrap();
+		let active = crate::single(encoder.encode_all(&vec![0.5f32; encoder.frame_size()]).unwrap());
 		assert!(active.activity.is_active());
 		let silence = vec![0.0f32; encoder.frame_size()];
 		let dtx = (0..200)
-			.map(|_| encoder.encode(&silence).unwrap())
+			.map(|_| crate::single(encoder.encode_all(&silence).unwrap()))
 			.find(|packet| packet.activity.is_dtx())
 			.expect("silence should enter Opus DTX");
 
@@ -1006,7 +3253,7 @@ mod tests {
 		let subscriber = broadcast.consume();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 		let mut consumer = Consumer::new(
 			&subscriber,
@@ -1027,12 +3274,10 @@ mod tests {
 		// so it doesn't fill the 960-frame chunk and is held whole.
 		let write = |producer: &mut moq_mux::container::Producer<_>, frames: u64, payload: Bytes, keyframe: bool| {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::from_scale(frames, 48_000).unwrap(),
-					duration: None,
-					payload,
-					keyframe,
-				})
+				.write(
+					moq_mux::container::Frame::new(Timestamp::from_scale(frames, 48_000).unwrap(), payload)
+						.with_keyframe(keyframe),
+				)
 				.unwrap();
 		};
 		write(&mut producer, 0, active.payload, true);
@@ -1040,13 +3285,17 @@ mod tests {
 		// Same group: a new group at 1s would sit below the marker's live edge.
 		write(&mut producer, 3 * 48_000, Bytes::new(), false);
 		write(&mut producer, 48_000, dtx.payload, false);
-		producer.finish().unwrap();
+		let _finished = producer.finish().unwrap();
 
-		let frame = consumer.read().await.unwrap().expect("decoded frame");
+		let frame = next_frame(&mut consumer).await.unwrap().expect("decoded frame");
 		// The output begins with the first packet's samples, so it is stamped and
 		// labelled from that packet. Rewinding from the terminal one instead drops it
 		// most of a second into the future, carrying the DTX label with it.
-		assert_eq!(frame.timestamp.as_micros(), 0, "held samples moved with the jump");
+		assert_eq!(
+			frame.timestamp.as_micros().unwrap(),
+			0,
+			"held samples moved with the jump"
+		);
 		assert!(
 			frame.activity.is_active(),
 			"held samples took the terminal packet's label"
@@ -1092,15 +3341,17 @@ mod tests {
 	/// The tolerance can't come from a frame duration. Opus packets run from 2.5 ms
 	/// to 60 ms with nothing in the catalog to say which, so a rule read off the
 	/// 20 ms packet before it would splice straight across a lost 2.5 ms one.
-	#[tokio::test]
+	#[kio::test]
 	async fn a_lost_opus_packet_shorter_than_its_neighbour_is_a_gap() {
 		let input = Input {
 			format: Format::F32,
 			sample_rate: 48_000,
 			layout: Layout::Mono,
 		};
-		let mut encoder = Encoder::new(&Settings::new(input.sample_rate, input.layout)).unwrap();
-		let catalog = encoder.catalog();
+		let mut encoder = Encoder::new(&EncodeConfig::new(input.sample_rate, input.layout)).unwrap();
+		let mut catalog = encoder.catalog();
+		// Every packet counts here; the warmup tests cover trimming.
+		catalog.warmup = None;
 
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let track = broadcast
@@ -1109,14 +3360,17 @@ mod tests {
 		let subscriber = broadcast.consume();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 		let mut consumer = Consumer::new(
 			&subscriber,
 			&catalog,
 			"audio",
 			Options {
-				max_age: std::time::Duration::from_secs(1),
+				delay: Delay {
+					max: Some(std::time::Duration::from_secs(1)),
+					..Delay::default()
+				},
 				..Options::new()
 			},
 		)
@@ -1132,12 +3386,10 @@ mod tests {
 			Timestamp::from_micros(42_500).unwrap(),
 		] {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp,
-					duration: None,
-					payload: encoder.encode(&pcm).unwrap().payload,
-					keyframe: true,
-				})
+				.write(
+					moq_mux::container::Frame::new(timestamp, crate::single(encoder.encode_all(&pcm).unwrap()).payload)
+						.with_keyframe(true),
+				)
 				.unwrap();
 			producer.cut(None).unwrap();
 		}
@@ -1145,17 +3397,20 @@ mod tests {
 		// The pre-skip is trimmed off the first packet, so it decodes short. That
 		// shortfall is codec delay, not a hole: without counting it the packet after
 		// every stream start would read as a gap.
-		let first = consumer.read().await.unwrap().expect("decoded frame");
+		let first = next_frame(&mut consumer).await.unwrap().expect("decoded frame");
 		let frames = first.data.len() / size_of::<f32>();
 		assert!(frames < 960, "the pre-skip should be trimmed, got {frames} frames");
 
-		// The hole is real, so codec prediction starts over but stream-level pre-skip
-		// does not. The audio is stamped where the packet says rather than 2.5 ms early.
-		let second = consumer.read().await.unwrap().expect("decoded frame");
-		assert_eq!(second.timestamp.as_micros(), 22_500);
+		// The hole is real, but stream-level pre-skip does not start over. The audio is
+		// stamped where the packet says rather than 2.5 ms early.
+		let second = next_frame(&mut consumer).await.unwrap().expect("decoded frame");
+		assert_eq!(second.timestamp.as_micros().unwrap(), 22_500);
 		assert_eq!(second.data.len() / size_of::<f32>(), 960, "pre-skip was reapplied");
 
-		let third = consumer.read().await.unwrap().expect("decoded frame after gap");
+		let third = next_frame(&mut consumer)
+			.await
+			.unwrap()
+			.expect("decoded frame after gap");
 		let second_frames = second.data.len() / size_of::<f32>();
 		assert_eq!(
 			third.timestamp,
@@ -1163,8 +3418,590 @@ mod tests {
 		);
 	}
 
-	#[tokio::test]
-	async fn max_age_is_clamped_to_publisher_retention() {
+	/// A lost group leaves the same encoder running, so its pre-skip, trimmed once at the
+	/// stream's start, is not trimmed again off the media after the loss.
+	#[tokio::test(start_paused = true)]
+	async fn a_lost_group_does_not_trim_the_pre_skip_again() {
+		assert_eq!(after_loss(false, None).await[0], (1_000_000, 960));
+	}
+
+	/// Groups lost past a declared end were the fresh encoder's, so the packet after them
+	/// still comes from it: its pre-skip is trimmed, leaving its media at the packet's stamp.
+	#[tokio::test(start_paused = true)]
+	async fn a_loss_after_a_declared_end_trims_the_fresh_encoders_pre_skip() {
+		assert_eq!(after_loss(true, None).await[0], (1_000_000, 960 - 312));
+	}
+
+	/// A gap after a declared end reaches the fresh encoder's first packet, which plays from its
+	/// own stamp rather than a warmup later: before lite-07 the run skipped across every pause
+	/// arrives as a drop, so priming there would clip the start of each utterance.
+	#[tokio::test(start_paused = true)]
+	async fn a_gap_after_a_declared_end_trims_no_warmup() {
+		let warmup = Some(Duration::from_millis(10));
+		assert_eq!(after_loss(true, warmup).await[0], (1_000_000, 960 - 312));
+	}
+
+	/// Decodes two Opus packets, then, past lost groups and a declared end if `declared`, one
+	/// more a second later, returning the stamp and length of each frame after the loss.
+	async fn after_loss(declared: bool, warmup: Option<Duration>) -> Vec<(u128, usize)> {
+		let input = Input {
+			format: Format::F32,
+			sample_rate: 48_000,
+			layout: Layout::Mono,
+		};
+		let config = EncodeConfig::new(input.sample_rate, input.layout);
+		let mut encoder = Encoder::new(&config).unwrap();
+		let mut catalog = encoder.catalog();
+		catalog.warmup = warmup;
+
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let mut producer = moq_mux::container::Producer::new(
+			track.clone(),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
+		);
+		let pcm = vec![0.25f32; encoder.frame_size()];
+		for packet in 0..2 {
+			producer
+				.write(
+					moq_mux::container::Frame::new(
+						Timestamp::from_micros(packet * 20_000).unwrap(),
+						crate::single(encoder.encode_all(&pcm).unwrap()).payload,
+					)
+					.with_keyframe(true),
+				)
+				.unwrap();
+			producer.cut(None).unwrap();
+		}
+		if declared {
+			producer.discontinuity().unwrap();
+			encoder = Encoder::new(&config).unwrap();
+		}
+		// Created rather than appended, so nothing declares the starts before it skipped.
+		let payload = crate::single(encoder.encode_all(&pcm).unwrap()).payload;
+		create_packet(&track, Timestamp::from_micros(1_000_000).unwrap(), payload);
+		let _finished = producer.finish().unwrap();
+		let mut consumer = Consumer::new(
+			&broadcast.consume(),
+			&catalog,
+			"audio",
+			Options {
+				delay: Delay {
+					max: Some(Duration::from_secs(10)),
+					..Delay::default()
+				},
+				..Options::new()
+			},
+		)
+		.await
+		.unwrap();
+
+		let mut lost = false;
+		let mut after = Vec::new();
+		while let Some(read) = consumer.read().await.unwrap() {
+			match read {
+				Read::Gap { .. } => lost = true,
+				Read::Frame(frame) if lost => after.push((
+					frame.timestamp.as_micros().unwrap(),
+					frame.data.len() / size_of::<f32>(),
+				)),
+				Read::Frame(_) | Read::End { .. } => {}
+			}
+		}
+		assert!(!after.is_empty(), "no frame after the loss");
+		after
+	}
+
+	/// Replay a corpus trace through the whole decode path, one PCM packet per group
+	/// written at its recorded arrival and read straight back, and return the
+	/// consumer's delay after each packet in milliseconds.
+	///
+	/// PCM rather than Opus only for speed: the frame term comes from the decoded
+	/// sample count either way, and an unoptimized Opus codec takes minutes over
+	/// the whole corpus. [`opus_states_its_own_frame_duration`] covers Opus. The
+	/// lowest common rate keeps each packet small, since only its duration counts.
+	/// With `hole`, the publisher leaves the starts between each end marker and what resumes
+	/// undeclared, so whatever lay there may have been lost: a group after the marker that never
+	/// arrived.
+	async fn replay(case: &crate::jitter::tests::Case, hole: bool) -> Vec<f64> {
+		use crate::jitter::tests::duration;
+
+		let rate = 8_000;
+		let samples = (case.frame * rate as f64 / 1000.0) as usize;
+		let mut catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, rate, 1);
+		catalog.jitter = case.advertised.map(duration);
+
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let subscriber = broadcast.consume();
+		let mut producer = moq_mux::container::Producer::new(
+			track.clone(),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
+		);
+
+		let origin = Instant::now();
+		let mut consumer = Consumer::new(
+			&subscriber,
+			&catalog,
+			"audio",
+			Options {
+				delay: Delay {
+					min: Some(case.delay.map_or(Duration::ZERO, duration)),
+					..Delay::default()
+				},
+				estimate: case.delay.is_none(),
+				..Options::new()
+			},
+		)
+		.await
+		.unwrap();
+
+		let payload: Bytes = vec![0u8; samples * size_of::<f32>()].into();
+		let mut series = Vec::with_capacity(case.arrival.len());
+		for (index, (&arrival, &media)) in case.arrival.iter().zip(&case.media).enumerate() {
+			// The track's timescale is microseconds, so this is also the packet group's start.
+			let micros = media as u64 * 1000;
+			// The marker goes out as the utterance stops, so it is read during the silence
+			// rather than alongside what resumes it.
+			if case.ends.contains(&index) {
+				producer.discontinuity().unwrap();
+				match consumer.read().await.unwrap() {
+					Some(Read::End { .. }) => {}
+					other => panic!("packet {index} is preceded by {other:?}, not its end"),
+				}
+			}
+			// On tokio's paused clock, which moq-net's landing times follow.
+			tokio::time::advance(duration(arrival).saturating_sub(origin.elapsed())).await;
+			let timestamp = Timestamp::from_micros(micros).unwrap();
+			if hole && case.ends.contains(&index) {
+				// Created rather than appended, so nothing declares the starts before it skipped.
+				create_packet(&track, timestamp, payload.clone());
+			} else {
+				producer
+					.write(moq_mux::container::Frame::new(timestamp, payload.clone()).with_keyframe(true))
+					.unwrap();
+				producer.cut(None).unwrap();
+			}
+
+			next_frame(&mut consumer)
+				.await
+				.unwrap()
+				.expect("one decoded frame per packet");
+			series.push(crate::jitter::millis(consumer.delay()));
+		}
+		series
+	}
+
+	/// The decode path measures what the corpus says it should: arrival when the
+	/// container hands a packet over, media from its timestamp, and the frame term
+	/// from what the codec decoded. `reorder` and `backlog` are left to the
+	/// estimator's own test, since the container refuses a timestamp that runs
+	/// backwards. `silence` publishes a discontinuity marker ahead of each frame its
+	/// `ends` lists, so the consumer has to find the declared end on its own.
+	#[tokio::test(start_paused = true)]
+	async fn the_decode_path_conforms_to_the_corpus() {
+		for name in [
+			"advertised",
+			"buildup",
+			"fixed",
+			"flush",
+			"idle",
+			"paced",
+			"silence",
+			"spike",
+			"tunein",
+		] {
+			let case = crate::jitter::tests::case(name);
+			let expected = case.series();
+			for (index, actual) in replay(&case, false).await.into_iter().enumerate() {
+				// A Duration is whole nanoseconds, so the round trip through one costs up
+				// to a nanosecond on top of the corpus tolerance.
+				assert!(
+					(actual - expected[index]).abs() <= 1e-5,
+					"{name}: packet {index} delays {actual} ms, expected {}",
+					expected[index]
+				);
+			}
+		}
+	}
+
+	/// Paced packets for the first minute of `budget`'s trace: long enough to spend the
+	/// prior and settle the target at its floor.
+	const PACED: usize = 3000;
+
+	/// `@moq/watch`'s `playout.test.ts` "subscription budget" trace, `(arrival, media)` in ms
+	/// per packet: a minute of 20 ms packets over a 50 ms path, then six seconds of them
+	/// flushed six at a time.
+	fn flushes() -> Vec<(u64, u64)> {
+		let base = 20 * PACED as u64;
+		(0..PACED as u64)
+			.map(|i| (50 + 20 * i, 20 * i))
+			.chain((0..300).map(|i| (base + 50 + 20 * (i / 6 * 6 + 5), base + 20 * i)))
+			.collect()
+	}
+
+	/// [`flushes`] through the whole decode path, one PCM packet per group. Every packet
+	/// sharing an arrival lands before any is read, so the oldest of a flush trails the newest by
+	/// 100 ms. After each arrival, `budget` turns the consumer's delay into its max delay.
+	/// Returns the delay after each arrival in milliseconds, and how many packets were decoded
+	/// rather than skipped.
+	async fn budget(budget: impl Fn(Duration) -> Duration) -> (Vec<f64>, usize) {
+		use moq_mux::container::Container as _;
+
+		let events = flushes();
+		let catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 8_000, 1);
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let subscriber = broadcast.consume();
+		let options = Options {
+			delay: Delay {
+				max: Some(budget(Duration::ZERO)),
+				..Delay::default()
+			},
+			estimate: true,
+			..Options::new()
+		};
+		let mut consumer = Consumer::new(&subscriber, &catalog, "audio", options).await.unwrap();
+
+		let container = moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio);
+		let payload: Bytes = vec![0u8; 160 * size_of::<f32>()].into();
+		let start = kio::clock::now();
+		let mut series = Vec::new();
+		let mut delivered = 0;
+		let mut next = 0;
+		while next < events.len() {
+			let at = events[next].0;
+			tokio::time::advance(Duration::from_millis(at).saturating_sub(start.elapsed())).await;
+			let mut newest = 0;
+			for (sequence, &(_, media)) in events.iter().enumerate().skip(next) {
+				if events[sequence].0 != at {
+					break;
+				}
+				let mut group = None;
+				let frame =
+					moq_mux::container::Frame::new(Timestamp::from_micros(media * 1000).unwrap(), payload.clone())
+						.with_keyframe(true);
+				container
+					.write(&mut moq_mux::container::Writer::new(&track, &mut group), &[frame])
+					.unwrap();
+				group.unwrap().finish().unwrap();
+				newest = media;
+				next = sequence + 1;
+			}
+			// Read through the newest packet, which the max delay never gives up; what it gives
+			// up below that reads as a gap.
+			loop {
+				let frame = next_frame(&mut consumer).await.unwrap().expect("one frame per packet");
+				delivered += 1;
+				if frame.timestamp == Timestamp::from_micros(newest * 1000).unwrap() {
+					break;
+				}
+			}
+			series.push(crate::jitter::millis(consumer.delay()));
+			consumer.set_max_delay(budget(consumer.delay()));
+		}
+		(series, delivered)
+	}
+
+	/// The targets across the first twenty flushes, 2.4 s of them.
+	fn onset(series: &[f64]) -> f64 {
+		series[PACED..PACED + 20].iter().copied().fold(f64::MIN, f64::max)
+	}
+
+	/// `moq play`'s subscription reaches the estimator's 2 s ceiling past its delay, never below
+	/// the 2 s it opened with (`rs/moq-cli/src/play/media.rs`, here with audio's delay as the
+	/// shared one), so a flush that starts after the target settled at its floor still lands
+	/// whole and moves it, as the browser's does.
+	#[tokio::test(start_paused = true)]
+	async fn the_subscription_reaches_a_flush_that_starts_after_the_target_settled() {
+		let reach = Duration::from_secs(2);
+		let (series, delivered) = budget(|delay| (delay + reach).max(reach)).await;
+		assert_eq!(series[PACED - 1], 40.0);
+		assert_eq!(delivered, PACED + 300);
+
+		// Every packet observed: the estimator fed the same arrivals directly, after each one.
+		let mut target = crate::jitter::Target::new(Duration::ZERO, true, None);
+		target.set_frame(20.0);
+		let mut direct = Vec::new();
+		let events = flushes();
+		for (index, &(at, media)) in events.iter().enumerate() {
+			target.observe(at as f64, media as f64);
+			if events.get(index + 1).is_none_or(|next| next.0 != at) {
+				direct.push(target.millis());
+			}
+		}
+		assert_eq!(series, direct);
+		// Every flush lands whole, so its 100 ms reaches the 95th percentile within a few intervals.
+		assert!(onset(&series) >= 120.0, "{:?}", &series[PACED..PACED + 20]);
+	}
+
+	/// The counter-case: a max delay that only follows the delay gives up the oldest of each
+	/// flush before the consumer observes it, so the estimate only ever sees what the delay it
+	/// already holds allows.
+	#[tokio::test(start_paused = true)]
+	async fn a_budget_following_the_delay_drops_the_flush_it_should_measure() {
+		let (series, delivered) = budget(|delay| delay).await;
+		assert!(delivered < PACED + 300, "{delivered} delivered");
+		assert!(onset(&series) < 120.0, "{:?}", &series[PACED..PACED + 20]);
+	}
+
+	/// Write `events`, `(arrival, group, media)` in ms in arrival order, through the whole
+	/// decode path, one PCM packet per group, reading each one `read` admits as it lands.
+	/// The publisher answers that its feed starts at the first event's group, as a session's
+	/// does. Returns the delay once they have all landed, and whether the container reported a
+	/// backlog.
+	async fn play(events: &[(u64, u64, u64)], read: impl Fn(u64) -> bool) -> (f64, bool) {
+		let catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 8_000, 1);
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		// Held, so the late groups below the newest may still be created. Nothing serves one
+		// before it lands, so a reader that reaches it first passes it as lost.
+		let writer = track.requests();
+		let handler = writer.clone();
+		tokio::spawn(async move {
+			while let Ok(Some(fill)) = handler.requested_fill().await {
+				fill.drop_groups(fill.start().group..fill.end());
+			}
+		});
+		let subscriber = broadcast.consume();
+		// The estimate's 2 s ceiling past the delay, as `moq play` subscribes.
+		let options = Options {
+			delay: Delay {
+				max: Some(Duration::from_secs(2)),
+				..Delay::default()
+			},
+			estimate: true,
+			..Options::new()
+		};
+		let mut consumer = Consumer::new(&subscriber, &catalog, "audio", options).await.unwrap();
+
+		let payload: Bytes = vec![0u8; 160 * size_of::<f32>()].into();
+		let start = kio::clock::now();
+		let first = events.iter().map(|&(_, _, media)| media).min();
+		for &(at, sequence, media) in events {
+			tokio::time::advance(Duration::from_millis(at).saturating_sub(start.elapsed())).await;
+			create_spaced(&writer, media * 1000, Some(media) != first, payload.clone());
+			if read(sequence) {
+				next_frame(&mut consumer).await.unwrap().expect("one frame per packet");
+			}
+		}
+		(
+			crate::jitter::millis(consumer.delay()),
+			consumer.track.backlog().is_some(),
+		)
+	}
+
+	/// The live edge, group 200 onward, a packet every 20 ms over a 40 ms path, its arrivals
+	/// moved by `delay`, which never lets one overtake another.
+	fn live(delay: impl Fn(u64) -> u64) -> Vec<(u64, u64, u64)> {
+		let mut last = 0;
+		(0..300)
+			.map(|k| {
+				let at = delay(20 * k).max(last);
+				last = at;
+				(at, 200 + k, 100_000 + 20 * k)
+			})
+			.collect()
+	}
+
+	/// A path that delivers every fifth packet 300 ms late from the start: each lands after
+	/// the cursor passed it and is dropped unread, but was produced after the subscription
+	/// began, so it is no backlog and holds no join open. The estimator measures the path
+	/// from what it observes, as if the late packets never arrived.
+	#[tokio::test(start_paused = true)]
+	async fn late_groups_dropped_from_the_start_hold_no_join_open() {
+		let late = |sequence: u64| sequence > 200 && sequence.is_multiple_of(5);
+		let mut events: Vec<_> = live(|produced| produced + 40)
+			.into_iter()
+			.map(|(at, sequence, media)| (at + if late(sequence) { 300 } else { 0 }, sequence, media))
+			.collect();
+		events.sort_by_key(|&(at, sequence, _)| (at, sequence));
+		let (dropped, backlog) = play(&events, |sequence| !late(sequence)).await;
+		assert!(!backlog);
+		let never: Vec<_> = events
+			.iter()
+			.copied()
+			.filter(|&(_, sequence, _)| !late(sequence))
+			.collect();
+		let (lost, _) = play(&never, |_| true).await;
+		assert_eq!(dropped, lost);
+	}
+
+	/// A hole the container waits out up to the max delay holds the packets behind it, which
+	/// landed on time: the estimate and [`Consumer::arrival`] use when they landed, not when
+	/// they were read, so the wait reads as no jitter.
+	#[tokio::test(start_paused = true)]
+	async fn a_hole_waited_out_to_the_max_delay_leaves_the_estimate() {
+		let publisher = origin();
+		let route = publisher
+			.route("bcast", moq_net::origin::RouteOptions::hidden())
+			.unwrap();
+		let track = route
+			.broadcast()
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		// Held, so a packet that never arrives stays owed: a hole waited out to the max delay.
+		let writer = track.requests();
+		route.announce().unwrap();
+		let payload: Bytes = vec![0u8; 160 * size_of::<f32>()].into();
+		let write = |sequence: u64| create_spaced(&writer, sequence * 20_000, sequence > 0, payload.clone());
+
+		// A received copy: its feed owes the missing group, so the reader waits for it.
+		let relay = origin();
+		let _link = link(&publisher, &relay).await;
+		let remote = relay
+			.consume()
+			.follow("bcast", None)
+			.unwrap()
+			.available()
+			.await
+			.unwrap()
+			.unwrap();
+		let catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 8_000, 1);
+		let max = Duration::from_secs(2);
+		let options = Options {
+			delay: Delay {
+				max: Some(max),
+				..Delay::default()
+			},
+			estimate: true,
+			..Options::new()
+		};
+		let mut consumer = Consumer::new(&remote, &catalog, "audio", options).await.unwrap();
+
+		write(0);
+		next_frame(&mut consumer).await.unwrap().expect("the first packet");
+		let estimate = consumer.delay();
+
+		// Packet 1 never arrives; the ones after it land on time, 20 ms apart.
+		for sequence in 2..6 {
+			tokio::time::advance(Duration::from_millis(if sequence == 2 { 40 } else { 20 })).await;
+			write(sequence);
+		}
+		let since = kio::clock::now();
+		assert!(matches!(consumer.read().await.unwrap(), Some(Read::Gap { .. })));
+		assert!(
+			since.elapsed() >= max / 2,
+			"the hole was not waited: {:?}",
+			since.elapsed()
+		);
+		for _ in 2..6 {
+			next_frame(&mut consumer)
+				.await
+				.unwrap()
+				.expect("a packet past the hole");
+		}
+		// They report when they landed too, which a gate's hold counts from.
+		assert!(
+			consumer.arrival().is_some_and(|arrived| arrived <= since),
+			"a packet past the hole reports when it was read: {:?}, read from {since:?}",
+			consumer.arrival()
+		);
+		// Steady arrivals after it, read as they land, close the interval that measured the wait.
+		let resumed = 6 + (since.elapsed().as_millis() / 20) as u64;
+		for sequence in resumed..resumed + 100 {
+			write(sequence);
+			next_frame(&mut consumer).await.unwrap().expect("a steady packet");
+			tokio::time::advance(Duration::from_millis(20)).await;
+		}
+		assert!(
+			consumer.delay() <= estimate,
+			"the wait read as jitter: {:?} after, {estimate:?} before",
+			consumer.delay()
+		);
+	}
+
+	/// A group lost between a declared end and what resumes leaves the end declared, as the
+	/// browser's consumer does: the estimator measures the same as when nothing was lost.
+	#[tokio::test(start_paused = true)]
+	async fn a_declared_end_survives_a_lost_group() {
+		let case = crate::jitter::tests::case("silence");
+		assert!(!case.ends.is_empty());
+		assert_eq!(replay(&case, true).await, replay(&case, false).await);
+	}
+
+	/// The frame term is the packet's full duration, pre-skip included: Opus trims
+	/// codec delay off the first packet, and reading the frame off what came out
+	/// would shrink the term by exactly that much.
+	#[kio::test]
+	async fn opus_states_its_own_frame_duration() {
+		let mut encoder = Encoder::new(&EncodeConfig::new(48_000, Layout::Mono)).unwrap();
+		let mut catalog = encoder.catalog();
+		// Every packet counts here; the warmup tests cover trimming.
+		catalog.warmup = None;
+
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let subscriber = broadcast.consume();
+		let mut producer = moq_mux::container::Producer::new(
+			track,
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
+		);
+		let mut consumer = Consumer::new(&subscriber, &catalog, "audio", Options::new())
+			.await
+			.unwrap();
+
+		producer
+			.write(
+				moq_mux::container::Frame::new(
+					Timestamp::from_micros(0).unwrap(),
+					crate::single(encoder.encode_all(&vec![0.25f32; encoder.frame_size()]).unwrap()).payload,
+				)
+				.with_keyframe(true),
+			)
+			.unwrap();
+		producer.cut(None).unwrap();
+
+		let frame = next_frame(&mut consumer).await.unwrap().expect("decoded frame");
+		assert!(
+			frame.data.len() / size_of::<f32>() < encoder.frame_size(),
+			"pre-skip is trimmed"
+		);
+		// The cold-start prior reads 100 ms, plus one 20 ms packet.
+		assert_eq!(consumer.delay(), std::time::Duration::from_millis(120));
+	}
+
+	#[kio::test]
+	async fn a_delay_beyond_max_age_is_refused() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let info = hang::container::track_info(hang::catalog::PRIORITY.audio)
+			.with_max_age(std::time::Duration::from_millis(100));
+		let _track = broadcast.create_track("audio", info).unwrap();
+		let subscriber = broadcast.consume();
+		let catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 1);
+
+		let options = |delay| Options {
+			delay: Delay {
+				min: Some(std::time::Duration::from_millis(delay)),
+				..Delay::default()
+			},
+			estimate: false,
+			..Options::new()
+		};
+		let err = Consumer::new(&subscriber, &catalog, "audio", options(101))
+			.await
+			.err()
+			.expect("a delay the publisher cannot hold");
+		assert!(matches!(err, Error::Unsupported(_)), "{err}");
+
+		let consumer = Consumer::new(&subscriber, &catalog, "audio", options(100))
+			.await
+			.unwrap();
+		assert_eq!(consumer.delay(), std::time::Duration::from_millis(100));
+	}
+
+	#[kio::test]
+	async fn max_delay_is_clamped_to_publisher_max_age() {
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let info = hang::container::track_info(hang::catalog::PRIORITY.audio)
 			.with_max_age(std::time::Duration::from_millis(100));
@@ -1177,28 +4014,33 @@ mod tests {
 			&catalog,
 			"audio",
 			Options {
-				max_age: std::time::Duration::from_millis(500),
+				delay: Delay {
+					max: Some(std::time::Duration::from_millis(500)),
+					..Delay::default()
+				},
 				..Options::new()
 			},
 		)
 		.await
 		.unwrap();
 
-		assert_eq!(consumer.max_age(), std::time::Duration::from_millis(100));
+		assert_eq!(consumer.max_delay(), std::time::Duration::from_millis(100));
 	}
 
 	/// Opus pre-skip is padding before the decoded epoch, not missing media after
 	/// the first short frame. The second frame must meet the first or playback
 	/// fills the codec delay with silence and creates a startup glitch.
-	#[tokio::test]
+	#[kio::test]
 	async fn opus_pre_skip_does_not_leave_a_timestamp_hole() {
 		let input = Input {
 			format: Format::F32,
 			sample_rate: 48_000,
 			layout: Layout::Mono,
 		};
-		let mut encoder = Encoder::new(&Settings::new(input.sample_rate, input.layout)).unwrap();
-		let catalog = encoder.catalog();
+		let mut encoder = Encoder::new(&EncodeConfig::new(input.sample_rate, input.layout)).unwrap();
+		let mut catalog = encoder.catalog();
+		// Every packet counts here; the warmup tests cover trimming.
+		catalog.warmup = None;
 
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let track = broadcast
@@ -1207,14 +4049,17 @@ mod tests {
 		let subscriber = broadcast.consume();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 		let mut consumer = Consumer::new(
 			&subscriber,
 			&catalog,
 			"audio",
 			Options {
-				max_age: std::time::Duration::from_secs(1),
+				delay: Delay {
+					max: Some(std::time::Duration::from_secs(1)),
+					..Delay::default()
+				},
 				..Options::new()
 			},
 		)
@@ -1224,32 +4069,35 @@ mod tests {
 		let pcm = vec![0.25f32; encoder.frame_size()];
 		for packet in 0..2 {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::from_scale(packet * encoder.frame_size() as u64, 48_000).unwrap(),
-					duration: None,
-					payload: encoder.encode(&pcm).unwrap().payload,
-					keyframe: true,
-				})
+				.write(
+					moq_mux::container::Frame::new(
+						Timestamp::from_scale(packet * encoder.frame_size() as u64, 48_000).unwrap(),
+						crate::single(encoder.encode_all(&pcm).unwrap()).payload,
+					)
+					.with_keyframe(true),
+				)
 				.unwrap();
 			producer.cut(None).unwrap();
 		}
 
-		let first = consumer.read().await.unwrap().expect("first decoded frame");
-		let second = consumer.read().await.unwrap().expect("second decoded frame");
+		let first = next_frame(&mut consumer).await.unwrap().expect("first decoded frame");
+		let second = next_frame(&mut consumer).await.unwrap().expect("second decoded frame");
 		let first_frames = first.data.len() / size_of::<f32>();
 		let expected = advance(first.timestamp, first_frames, 48_000).unwrap();
 		assert_eq!(second.timestamp, expected);
 	}
 
-	#[tokio::test]
+	#[kio::test]
 	async fn a_playhead_event_reapplies_opus_pre_skip() {
 		let input = Input {
 			format: Format::F32,
 			sample_rate: 48_000,
 			layout: Layout::Mono,
 		};
-		let mut encoder = Encoder::new(&Settings::new(input.sample_rate, input.layout)).unwrap();
-		let catalog = encoder.catalog();
+		let mut encoder = Encoder::new(&EncodeConfig::new(input.sample_rate, input.layout)).unwrap();
+		let mut catalog = encoder.catalog();
+		// Every packet counts here; the warmup tests cover trimming.
+		catalog.warmup = None;
 		let frame_size = encoder.frame_size();
 
 		let broadcast = moq_net::broadcast::Info::new().produce();
@@ -1259,14 +4107,17 @@ mod tests {
 		let subscriber = broadcast.consume();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 		let mut consumer = Consumer::new(
 			&subscriber,
 			&catalog,
 			"audio",
 			Options {
-				max_age: std::time::Duration::from_secs(1),
+				delay: Delay {
+					max: Some(std::time::Duration::from_secs(1)),
+					..Delay::default()
+				},
 				..Options::new()
 			},
 		)
@@ -1276,24 +4127,37 @@ mod tests {
 		let pcm = vec![0.25f32; frame_size];
 		let write = |producer: &mut moq_mux::container::Producer<_>, packet: u64, payload: bytes::Bytes| {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::from_scale(packet * frame_size as u64, 48_000).unwrap(),
-					duration: None,
-					payload,
-					keyframe: true,
-				})
+				.write(
+					moq_mux::container::Frame::new(
+						Timestamp::from_scale(packet * frame_size as u64, 48_000).unwrap(),
+						payload,
+					)
+					.with_keyframe(true),
+				)
 				.unwrap();
 			producer.cut(None).unwrap();
 		};
-		write(&mut producer, 0, encoder.encode(&pcm).unwrap().payload);
-		write(&mut producer, 1, encoder.encode(&pcm).unwrap().payload);
+		write(
+			&mut producer,
+			0,
+			crate::single(encoder.encode_all(&pcm).unwrap()).payload,
+		);
+		write(
+			&mut producer,
+			1,
+			crate::single(encoder.encode_all(&pcm).unwrap()).payload,
+		);
 		producer.discontinuity().unwrap();
-		write(&mut producer, 2, encoder.encode(&pcm).unwrap().payload);
-		producer.finish().unwrap();
+		write(
+			&mut producer,
+			2,
+			crate::single(encoder.encode_all(&pcm).unwrap()).payload,
+		);
+		let _finished = producer.finish().unwrap();
 
-		let first = consumer.read().await.unwrap().expect("first decoded frame");
-		let _second = consumer.read().await.unwrap().expect("second decoded frame");
-		let resumed = consumer.read().await.unwrap().expect("resumed decoded frame");
+		let first = next_frame(&mut consumer).await.unwrap().expect("first decoded frame");
+		let _second = next_frame(&mut consumer).await.unwrap().expect("second decoded frame");
+		let resumed = next_frame(&mut consumer).await.unwrap().expect("resumed decoded frame");
 		let first_frames = first.data.len() / size_of::<f32>();
 		let resumed_frames = resumed.data.len() / size_of::<f32>();
 		assert!(first_frames < frame_size, "the first epoch trims pre-skip");
@@ -1303,7 +4167,7 @@ mod tests {
 		);
 	}
 
-	#[tokio::test]
+	#[kio::test]
 	async fn reads_the_container_the_catalog_declares() {
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let track = broadcast
@@ -1317,34 +4181,32 @@ mod tests {
 
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::Loc(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::loc(moq_mux::container::Kind::Audio),
 		);
-		let max_age = std::time::Duration::from_millis(250);
+		let max_delay = std::time::Duration::from_millis(250);
 		let mut consumer = Consumer::new(
 			&subscriber,
 			&catalog,
 			"audio",
 			Options {
-				max_age,
+				delay: Delay {
+					max: Some(max_delay),
+					..Delay::default()
+				},
 				..Options::new()
 			},
 		)
 		.await
 		.unwrap();
-		assert_eq!(observed.subscription().unwrap().max_age, max_age);
+		assert_eq!(live_max(&observed.subscription().unwrap()), Some(max_delay));
 
 		let samples = [0.25f32, -0.5, 0.75, -1.0];
 		let payload: Vec<u8> = samples.iter().flat_map(|sample| sample.to_le_bytes()).collect();
 		producer
-			.write(moq_mux::container::Frame {
-				timestamp: Timestamp::ZERO,
-				duration: None,
-				payload: payload.into(),
-				keyframe: true,
-			})
+			.write(moq_mux::container::Frame::new(Timestamp::ZERO, payload).with_keyframe(true))
 			.unwrap();
 
-		let frame = consumer.read().await.unwrap().expect("decoded frame");
+		let frame = next_frame(&mut consumer).await.unwrap().expect("decoded frame");
 		assert_eq!(
 			Format::F32.as_interleaved_f32(&frame.data, 1).unwrap().as_ref(),
 			samples
@@ -1355,7 +4217,7 @@ mod tests {
 	/// read a CMAF fragment as a varint timestamp plus a payload, which handed the
 	/// codec garbage instead of failing, so anything published by `moq import
 	/// fmp4` was undecodable.
-	#[tokio::test]
+	#[kio::test]
 	async fn decodes_a_cmaf_framed_track() {
 		let input = Input {
 			format: Format::F32,
@@ -1364,10 +4226,12 @@ mod tests {
 		};
 
 		// One real Opus packet, so a mis-framed read can't accidentally decode.
-		let mut encoder = Encoder::new(&Settings::new(input.sample_rate, input.layout)).unwrap();
+		let mut encoder = Encoder::new(&EncodeConfig::new(input.sample_rate, input.layout)).unwrap();
 		let mut catalog = encoder.catalog();
+		// Every packet counts here; the warmup tests cover trimming.
+		catalog.warmup = None;
 		let pcm = vec![0.0f32; encoder.frame_size() * encoder.codec_channels() as usize];
-		let packet = encoder.encode(&pcm).unwrap();
+		let packet = crate::single(encoder.encode_all(&pcm).unwrap());
 
 		// Re-describe the same rendition as CMAF and publish it that way.
 		let muxer = moq_mux::container::fmp4::Muxer::audio(&catalog).unwrap();
@@ -1376,10 +4240,10 @@ mod tests {
 
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let subscriber = broadcast.consume();
-		let track = broadcast
-			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
-			.unwrap();
-		let container = moq_mux::catalog::hang::Container::try_from(&catalog).unwrap();
+		// A CMAF track counts in its init's ticks.
+		let info = hang::container::track_info(hang::catalog::PRIORITY.audio).with_timescale(muxer.timescale());
+		let track = broadcast.create_track("audio", info).unwrap();
+		let container = moq_mux::catalog::hang::Wire::try_from(&catalog).unwrap();
 		let mut producer = moq_mux::container::Producer::new(track, container);
 
 		let mut consumer = Consumer::new(&subscriber, &catalog, "audio", Options::new())
@@ -1387,22 +4251,17 @@ mod tests {
 			.unwrap();
 
 		producer
-			.write(moq_mux::container::Frame {
-				timestamp: Timestamp::ZERO,
-				payload: packet.payload,
-				keyframe: true,
-				duration: None,
-			})
+			.write(moq_mux::container::Frame::new(Timestamp::ZERO, packet.payload).with_keyframe(true))
 			.unwrap();
 		producer.cut(None).unwrap();
 
 		// The whole packet decodes: one 20 ms Opus frame at 48 kHz, less the pre-skip
 		// trimmed off the first packet. Reading the fragment as legacy hands the codec
 		// a slice of the moof instead, which still decodes, just to a shorter buffer.
-		let frame = consumer.read().await.unwrap().expect("decoded frame");
+		let frame = next_frame(&mut consumer).await.unwrap().expect("decoded frame");
 		// `as_micros`, not `==`: the CMAF path carries the fmp4 timescale and
 		// `Timestamp`'s equality is structural, so the scales would have to match too.
-		assert_eq!(frame.timestamp.as_micros(), 0);
+		assert_eq!(frame.timestamp.as_micros().unwrap(), 0);
 		let samples = Format::F32.as_interleaved_f32(&frame.data, 2).unwrap();
 		assert_eq!(samples.len(), (960 - 312) * 2);
 	}

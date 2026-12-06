@@ -1,12 +1,10 @@
 //! Encoded playback retention in media time.
 
-use hang::moq_net;
 use moq_mux::container::Frame;
 use std::collections::VecDeque;
 use std::time::Duration;
 
 /// Encoded access units stay in decode order, even when their PTS reorders.
-#[derive(Default)]
 pub(super) struct Buffer {
 	pub frames: VecDeque<Frame>,
 	pub bytes: usize,
@@ -14,21 +12,30 @@ pub(super) struct Buffer {
 	// Monotone minimum: PTS can reorder behind the front of decode order.
 	oldest: VecDeque<moq_net::Timestamp>,
 	pub generation: u64,
+	/// The keyframe the buffer last resumed at. A picture presenting before it references
+	/// media the buffer never had, so it is neither decoded nor shown.
 	pub floor: Option<moq_net::Timestamp>,
 	waiting_keyframe: bool,
 	pub ended: bool,
 }
 
-impl Buffer {
-	pub fn clear(&mut self) {
-		self.frames.clear();
-		self.oldest.clear();
-		self.bytes = 0;
-		self.edge = None;
-		self.generation += 1;
-		self.waiting_keyframe = true;
+impl Default for Buffer {
+	fn default() -> Self {
+		Self {
+			frames: VecDeque::new(),
+			bytes: 0,
+			edge: None,
+			oldest: VecDeque::new(),
+			generation: 0,
+			floor: None,
+			// A join resumes at its first keyframe, like any other break.
+			waiting_keyframe: true,
+			ended: false,
+		}
 	}
+}
 
+impl Buffer {
 	/// The earliest presentation time still buffered, wherever it sits in
 	/// decode order.
 	pub fn oldest(&self) -> Option<moq_net::Timestamp> {
@@ -44,27 +51,28 @@ impl Buffer {
 		Some(frame)
 	}
 
-	pub fn push(&mut self, frame: Frame, max_age: Duration) {
+	/// Return the number of frames evicted when media exceeds the playout budget.
+	pub fn push(&mut self, frame: Frame, max_delay: Duration) -> usize {
 		let edge = *self.edge.get_or_insert(frame.timestamp);
-		self.edge = Some(edge.max(frame.timestamp));
+		// Timestamp has no `Ord`; one that doesn't compare keeps the edge.
+		self.edge = Some(if frame.timestamp > edge { frame.timestamp } else { edge });
 		if frame.keyframe {
 			if self.waiting_keyframe {
 				self.floor = Some(frame.timestamp);
 			}
 			self.waiting_keyframe = false;
 		}
-		if self.waiting_keyframe {
-			return;
+		if self.waiting_keyframe || self.below_floor(&frame) {
+			return 0;
 		}
-		while self.oldest.back().is_some_and(|at| *at > frame.timestamp) {
-			self.oldest.pop_back();
-		}
-		self.oldest.push_back(frame.timestamp);
-		self.bytes += frame.payload.len();
-		self.frames.push_back(frame);
+		self.index(frame);
 		let edge = self.edge.unwrap();
-		let stale =
-			|oldest: &moq_net::Timestamp| edge.as_micros().saturating_sub(oldest.as_micros()) > max_age.as_micros();
+		// An unscaled timestamp has no age, so it never goes stale.
+		let stale = |oldest: &moq_net::Timestamp| match (edge.as_micros(), oldest.as_micros()) {
+			(Ok(edge), Ok(oldest)) => edge.saturating_sub(oldest) > max_delay.as_micros(),
+			_ => false,
+		};
+		let before = self.frames.len();
 		if self.oldest.front().is_some_and(stale) {
 			// Dropping a reference picture invalidates the rest of its GOP. Resume
 			// only at a retained keyframe, never feed a broken chain to the codec.
@@ -75,7 +83,30 @@ impl Buffer {
 			self.generation += 1;
 			self.waiting_keyframe = self.frames.is_empty();
 			self.floor = self.frames.front().map(|frame| frame.timestamp);
+			// The retained keyframe's leading pictures referenced what was just dropped.
+			let mut frames = std::mem::take(&mut self.frames);
+			frames.retain(|frame| !self.below_floor(frame));
+			self.bytes = 0;
+			self.oldest.clear();
+			for frame in frames {
+				self.index(frame);
+			}
 		}
+		before - self.frames.len()
+	}
+
+	/// Append a frame, tracking its bytes and the earliest presentation time.
+	fn index(&mut self, frame: Frame) {
+		while self.oldest.back().is_some_and(|at| *at > frame.timestamp) {
+			self.oldest.pop_back();
+		}
+		self.oldest.push_back(frame.timestamp);
+		self.bytes += frame.payload.len();
+		self.frames.push_back(frame);
+	}
+
+	fn below_floor(&self, frame: &Frame) -> bool {
+		self.floor.is_some_and(|floor| frame.timestamp < floor)
 	}
 }
 
@@ -84,12 +115,11 @@ mod tests {
 	use super::*;
 
 	fn frame(ms: u64, keyframe: bool) -> Frame {
-		Frame {
-			timestamp: moq_net::Timestamp::from_millis(ms).unwrap(),
-			duration: None,
-			payload: bytes::Bytes::from_static(b"encoded"),
-			keyframe,
-		}
+		Frame::new(
+			moq_net::Timestamp::from_millis(ms).unwrap(),
+			bytes::Bytes::from_static(b"encoded"),
+		)
+		.with_keyframe(keyframe)
 	}
 
 	#[test]
@@ -100,7 +130,7 @@ mod tests {
 		buffer.push(frame(50, false), age);
 		buffer.push(frame(100, true), age);
 		buffer.push(frame(150, false), age);
-		assert_eq!(buffer.frames.front().unwrap().timestamp.as_millis(), 100);
+		assert_eq!(buffer.frames.front().unwrap().timestamp.as_millis().unwrap(), 100);
 		assert_eq!(buffer.bytes, 14);
 		buffer.pop();
 		assert_eq!(buffer.bytes, 7);
@@ -114,6 +144,30 @@ mod tests {
 	}
 
 	#[test]
+	fn eviction_drops_the_retained_keyframes_leading_pictures() {
+		let mut buffer = Buffer::default();
+		let age = Duration::from_millis(100);
+		for (ms, keyframe) in [
+			(0, true),
+			(50, false),
+			(100, true),
+			(80, false),
+			(90, false),
+			(110, false),
+		] {
+			buffer.push(frame(ms, keyframe), age);
+		}
+		buffer.push(frame(95, false), age);
+		let kept: Vec<_> = buffer.frames.iter().map(|f| f.timestamp.as_millis().unwrap()).collect();
+		assert_eq!(kept, [100, 110], "80, 90 and 95 reference the evicted group");
+		assert_eq!(buffer.bytes, 14);
+		assert_eq!(buffer.oldest().unwrap().as_millis().unwrap(), 100);
+		buffer.push(frame(200, true), age);
+		buffer.push(frame(180, false), age);
+		assert_eq!(buffer.frames.len(), 4, "a continuous group keeps its leading pictures");
+	}
+
+	#[test]
 	fn reordered_timestamps_keep_decode_order_and_the_newest_edge() {
 		let mut buffer = Buffer::default();
 		for (ms, keyframe) in [(0, true), (99, false), (33, false), (66, false)] {
@@ -123,16 +177,11 @@ mod tests {
 			buffer
 				.frames
 				.iter()
-				.map(|f| f.timestamp.as_millis())
+				.map(|f| f.timestamp.as_millis().unwrap())
 				.collect::<Vec<_>>(),
 			[0, 99, 33, 66]
 		);
-		assert_eq!(buffer.edge.unwrap().as_millis(), 99);
-		buffer.clear();
-		assert_eq!(buffer.bytes, 0);
-		assert!(buffer.frames.is_empty());
-		buffer.push(frame(1, true), Duration::ZERO);
-		assert_eq!(buffer.edge.unwrap().as_millis(), 1);
+		assert_eq!(buffer.edge.unwrap().as_millis().unwrap(), 99);
 	}
 	#[test]
 	fn age_expiry_finds_a_reordered_picture_behind_the_front() {

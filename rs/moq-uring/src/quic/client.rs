@@ -1,61 +1,55 @@
 //! Dialing: everything one outgoing connection needs.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 
-use super::{Connection, Error, Identity};
+use super::{Connection, Error};
 use crate::udp;
 
-/// Where to dial, as whom, and who to trust.
+/// How to dial: the TLS policy and the transport settings.
+///
+/// Where to dial is an argument to [`connect`] and
+/// [`Endpoint::connect`](super::Endpoint::connect), so one config serves every peer.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Config {
-	/// The address to dial.
-	pub peer: SocketAddr,
-	/// The name sent as SNI and verified against the server's certificate.
-	pub server_name: String,
-	/// ALPN protocols to offer, in preference order. Required: QUIC without an
-	/// application protocol is refused.
-	pub alpn: Vec<String>,
-	/// Verify the server's certificate against the roots below (default).
-	/// Turn it off only for tests or a pinned local deployment.
-	pub verify: bool,
-	/// PEM root certificate files to trust, on top of the system store.
-	pub roots: Vec<std::path::PathBuf>,
-	/// Trust the platform's root store as well, on by default. Turn it off to
-	/// trust only [`roots`](Self::roots), which is a real restriction here:
-	/// the trust store is built from scratch rather than added to.
-	pub system_roots: bool,
-	/// A certificate to present when the server asks for one (mTLS).
-	pub identity: Option<Identity>,
+	/// The TLS policy every dial uses: who to trust, any client certificate,
+	/// and the ALPNs to offer. It must allow TLS 1.3 and name at least one ALPN.
+	pub tls: Arc<rustls::ClientConfig>,
 	/// The per-connection transport settings (timeouts, stream limits,
 	/// congestion control).
-	pub transport: super::Transport,
+	pub transport: super::transport::Config,
 }
 
 impl Config {
-	/// Dial `peer`, verifying it as `server_name`, with default settings.
-	pub fn new(peer: SocketAddr, server_name: impl Into<String>) -> Self {
+	/// Dial with `tls` and the default transport settings.
+	pub fn new(tls: Arc<rustls::ClientConfig>) -> Self {
 		Self {
-			peer,
-			server_name: server_name.into(),
-			alpn: Vec::new(),
-			verify: true,
-			roots: Vec::new(),
-			system_roots: true,
-			identity: None,
-			transport: super::Transport::default(),
+			tls,
+			transport: super::transport::Config::default(),
 		}
 	}
 }
 
-/// Dial [`Config::peer`] over `socket`, driving the handshake to completion.
+/// Dial `remote` over `socket`, verifying it as `server_name`, and drive the
+/// handshake to completion.
 ///
 /// Shorthand for a dial-only [`Endpoint`](super::Endpoint) and one
 /// [`connect`](super::Endpoint::connect) through it. The connection's driver
-/// runs as a task on the worker that adopted `socket`, so the returned
-/// [`Connection`] just works: hand it to `moq_net::Client::connect_lite` or
-/// use the stream API directly.
-pub async fn connect(socket: udp::Socket, config: &Config) -> Result<Connection, Error> {
-	let endpoint = super::Endpoint::new(socket, super::endpoint::Config::default())?;
-	endpoint.connect(config).await
+/// runs as a task on the worker that adopted `socket`. Wrap the returned
+/// [`Connection`] with [`super::web::Session::raw`], then [`crate::transport::Local`], to
+/// hand it to `moq_net::Client::connect`, or use the stream API directly.
+pub async fn connect(
+	socket: udp::Socket,
+	config: &Config,
+	remote: SocketAddr,
+	server_name: &str,
+) -> Result<Connection, Error> {
+	// The endpoint is this dial's alone, so it runs on the dial's provider.
+	let endpoint_config = super::endpoint::Config {
+		provider: Some(config.tls.crypto_provider().clone()),
+		..Default::default()
+	};
+	let endpoint = super::Endpoint::new(endpoint_config, socket)?;
+	endpoint.connect(config, remote, server_name).await
 }

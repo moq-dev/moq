@@ -1,12 +1,11 @@
 import type { Effect } from "@moq/signals";
-import * as DOM from "@moq/signals/dom";
-import type MoqPublish from "../../element";
-import type { UiState } from "../state";
-import { audioToggle } from "./audio-toggle";
-import { fullscreenButton } from "./fullscreen-button";
-import { settingsButton } from "./settings-button";
-import { statusBadge } from "./status-badge";
-import { videoToggle } from "./video-toggle";
+import { fullscreenButton, settingsButton } from "@moq/ui";
+import * as DOM from "@moq/ui/dom";
+import type MoqPublish from "../../element.ts";
+import type { UiState } from "../state.ts";
+import { audioToggle } from "./audio-toggle.ts";
+import { statusBadge } from "./status-badge.ts";
+import { videoToggle } from "./video-toggle.ts";
 
 /** The bottom control bar: capture toggles + status on the left, settings + fullscreen on the right. */
 export function controlBar(parent: Effect, publish: MoqPublish, state: UiState, player: HTMLElement): HTMLElement {
@@ -18,7 +17,7 @@ export function controlBar(parent: Effect, publish: MoqPublish, state: UiState, 
 	const spacer = DOM.create("div", { className: "controls-spacer" });
 
 	const right = DOM.create("div", { className: "controls-group" });
-	right.append(settingsButton(parent, state), fullscreenButton(parent, player));
+	right.append(settingsButton(parent, state.panel), fullscreenButton(parent, player));
 
 	bar.append(left, spacer, right);
 	return bar;

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
-import { Device } from "./device";
-import { Microphone } from "./microphone";
+import { Signal } from "@moq/signals";
+import { Device } from "./device.ts";
+import { Microphone } from "./microphone.ts";
 
 // Android's Chromium enumerates communication devices (output routes) as audioinput, and lists the
 // earpiece first. The "default" alias carries a groupId of its own, matching nothing.
@@ -24,6 +25,7 @@ function info(deviceId: string, label: string, groupId: string): MediaDeviceInfo
 // Enough of MediaDevices for Device and Microphone, recording what getUserMedia was asked for.
 class FakeMediaDevices extends EventTarget {
 	requests: MediaStreamConstraints[] = [];
+	enumerations = 0;
 	readonly devices: MediaDeviceInfo[];
 	readonly settled: string;
 
@@ -34,6 +36,7 @@ class FakeMediaDevices extends EventTarget {
 	}
 
 	async enumerateDevices(): Promise<MediaDeviceInfo[]> {
+		this.enumerations++;
 		return this.devices;
 	}
 
@@ -71,6 +74,29 @@ const flush = () => new Promise<void>((resolve) => queueMicrotask(resolve));
 async function settle(times = 10): Promise<void> {
 	for (let i = 0; i < times; i++) await flush();
 }
+
+test.each(["prompt", "granted"])("empty device inventory preserves %s permission", async (state) => {
+	using media = install([]);
+	const original = Object.getOwnPropertyDescriptor(navigator, "permissions");
+	const status = Object.assign(new EventTarget(), { state });
+	Object.defineProperty(navigator, "permissions", {
+		configurable: true,
+		value: { query: async () => status },
+	});
+	const device = new Device("audio");
+	try {
+		await settle();
+		expect(device.out.available.peek()).toEqual([]);
+		expect(device.out.permission.peek()).toBe(state === "granted");
+
+		device.requestPermission();
+		expect(media.requests).toEqual(state === "prompt" ? [{ audio: true }] : []);
+	} finally {
+		device.close();
+		if (original) Object.defineProperty(navigator, "permissions", original);
+		else Reflect.deleteProperty(navigator, "permissions");
+	}
+});
 
 test("an unresolvable default pins nothing", async () => {
 	using _media = install(ANDROID);
@@ -133,7 +159,24 @@ test("a capture without a preference stays unpinned", async () => {
 	mic.close();
 });
 
-test("installing media devices preserves browser identity", () => {
-	using _media = install(DESKTOP);
-	expect(typeof navigator.userAgent).toBe("string");
+test("a disabled device ignores device changes and rediscovers when enabled", async () => {
+	using media = install(DESKTOP);
+
+	const enabled = new Signal(true);
+	const device = new Device("audio", { enabled });
+	await settle();
+	const discovered = media.enumerations;
+	expect(discovered).toBeGreaterThan(0);
+
+	enabled.set(false);
+	await settle();
+	media.dispatchEvent(new Event("devicechange"));
+	await settle();
+	expect(media.enumerations).toBe(discovered);
+
+	enabled.set(true);
+	await settle();
+	expect(media.enumerations).toBeGreaterThan(discovered);
+
+	device.close();
 });

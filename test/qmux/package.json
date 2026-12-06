@@ -1,0 +1,15 @@
+{
+	"name": "@moq/qmux-interop",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"check": "bun check --no-script"
+	},
+	"dependencies": {
+		"@moq/qmux": "workspace:*"
+	},
+	"devDependencies": {
+		"@types/bun": "^1.4.5",
+		"typescript": "7.0.2"
+	}
+}

@@ -1,11 +1,32 @@
 name: Install just
-description: Install the pinned just for jobs outside the nix dev shell, which already provides it.
+description: Install the pinned just for jobs outside the nix dev shell, which already provides it, and make Windows' jq write LF for the scripts it runs.
 
 runs:
   using: composite
   steps:
     # A checksum-verified prebuilt, so it costs seconds rather than a
     # `cargo install`. Keep the version in step with nixpkgs' just in flake.lock.
-    - uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2.87.21
+    - name: Use the NixOS runner toolchain
+      if: runner.environment == 'self-hosted'
+      shell: bash
+      run: just --version
+
+    - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+      if: runner.environment != 'self-hosted'
       with:
         tool: just@1.58.0
+
+    # The runner's native jq.exe writes CRLF unless given `--binary`, and Git
+    # Bash's `$(...)` strips only a trailing CR, so every line of a multi-line
+    # result but the last would keep one. Shadow it for every later bash step.
+    - name: Make jq write LF
+      if: runner.os == 'Windows'
+      shell: bash
+      run: | # zizmor: ignore[github-env] a runner-temp shim over the image's own jq; nothing from the event names it.
+        jq=$(type -P jq.exe)
+        dir="$RUNNER_TEMP/jq-lf"
+        mkdir -p "$dir"
+        printf '#!/usr/bin/env bash\nexec %q --binary "$@"\n' "$jq" >"$dir/jq"
+        chmod +x "$dir/jq"
+        [[ $("$dir/jq" -rn '"a", "b"' | od -An -c | tr -d ' \n') == 'a\nb\n' ]]
+        cygpath -w "$dir" >>"$GITHUB_PATH"

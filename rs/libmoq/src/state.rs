@@ -1,6 +1,8 @@
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
+use crate::auth::Auth;
 use crate::bandwidth::Bandwidth;
+use crate::encoder::Encoders;
 use crate::{Consume, Origin, Publish, Server, Session, audio::Audio, video::Video};
 
 pub struct State {
@@ -12,6 +14,8 @@ pub struct State {
 	pub audio: Audio,
 	pub video: Video,
 	pub bandwidth: Bandwidth,
+	pub auth: Auth,
+	pub encoders: Encoders,
 }
 
 impl State {
@@ -25,15 +29,17 @@ impl State {
 			audio: Audio::default(),
 			video: Video::default(),
 			bandwidth: Bandwidth::default(),
+			auth: Auth::default(),
+			encoders: Encoders::default(),
 		}
 	}
 
 	pub fn lock<'a>() -> MutexGuard<'a, Self> {
-		STATE.lock().unwrap()
+		STATE.lock().unwrap_or_else(PoisonError::into_inner)
 	}
 }
 
-/// Global shared state instance.
+/// Global shared state identity.
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::new()));
 
 /// A resource a C call works on with the global [`State`] lock released.
@@ -60,7 +66,7 @@ impl<T> Shared<T> {
 	/// under the global lock at the same moment, so that is only what a call which
 	/// resolved the handle just before the end sees.
 	pub fn lock(&self) -> MutexGuard<'_, Option<T>> {
-		self.0.lock().unwrap()
+		self.0.lock().unwrap_or_else(PoisonError::into_inner)
 	}
 
 	/// Take the resource, for the call that ends it and needs to consume it.

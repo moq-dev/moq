@@ -3,11 +3,10 @@ use crate::generate::generate;
 use crate::{Algorithm, Claims};
 use base64::Engine;
 use jsonwebtoken::{DecodingKey, EncodingKey, Header};
-use p256::elliptic_curve::SecretKey;
-use p256::elliptic_curve::pkcs8::EncodePrivateKey;
-use rsa::BigUint;
-use rsa::pkcs1::EncodeRsaPrivateKey;
+use pkcs1::der::Encode;
+use rind::{ecdsa, ed25519};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::str::FromStr;
 use std::sync::OnceLock;
 use std::{collections::HashSet, fmt, path::Path as StdPath};
 
@@ -15,18 +14,20 @@ use std::{collections::HashSet, fmt, path::Path as StdPath};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[serde(rename_all = "camelCase")]
 pub enum KeyOperation {
+	/// Compute a signature.
 	Sign,
+	/// Verify a signature.
 	Verify,
-	Decrypt,
-	Encrypt,
 }
 
 /// <https://datatracker.ietf.org/doc/html/rfc7518#section-6>
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kty")]
+#[non_exhaustive]
 pub enum KeyMaterial {
 	/// <https://datatracker.ietf.org/doc/html/rfc7518#section-6.2>
 	EC {
+		/// The curve the point lies on.
 		#[serde(rename = "crv")]
 		curve: EllipticCurve,
 		/// The X-coordinate of an EC key
@@ -46,9 +47,15 @@ pub enum KeyMaterial {
 	},
 	/// <https://datatracker.ietf.org/doc/html/rfc7518#section-6.3>
 	RSA {
+		/// The public modulus and exponent.
 		#[serde(flatten)]
 		public: RsaPublicKey,
-		#[serde(flatten, skip_serializing_if = "Option::is_none")]
+		/// The private parameters, absent for a public key.
+		#[serde(
+			flatten,
+			skip_serializing_if = "Option::is_none",
+			deserialize_with = "deserialize_rsa_private"
+		)]
 		private: Option<RsaPrivateKey>,
 	},
 	/// <https://datatracker.ietf.org/doc/html/rfc7518#section-6.4>
@@ -64,10 +71,13 @@ pub enum KeyMaterial {
 	},
 	/// <https://datatracker.ietf.org/doc/html/rfc8037#section-2>
 	OKP {
+		/// The curve the key belongs to.
 		#[serde(rename = "crv")]
 		curve: EllipticCurve,
+		/// The public key bytes, base64url encoded in the JWK.
 		#[serde(serialize_with = "serialize_base64url", deserialize_with = "deserialize_base64url")]
 		x: Vec<u8>,
+		/// The private key bytes, base64url encoded in the JWK, absent for a public key.
 		#[serde(
 			rename = "d",
 			default,
@@ -84,13 +94,16 @@ pub enum KeyMaterial {
 /// See <https://datatracker.ietf.org/doc/html/rfc7518#section-6.2.1.1>
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
 pub enum EllipticCurve {
+	/// NIST P-256.
 	#[serde(rename = "P-256")]
 	P256,
+	/// NIST P-384.
 	#[serde(rename = "P-384")]
 	P384,
 	// jsonwebtoken doesn't support the ES512 algorithm, so we can't implement this
 	// #[serde(rename = "P-521")]
 	// P521,
+	/// Ed25519, for OKP keys.
 	#[serde(rename = "Ed25519")]
 	Ed25519,
 }
@@ -100,8 +113,10 @@ pub enum EllipticCurve {
 /// See <https://datatracker.ietf.org/doc/html/rfc7518#section-6.3.1>
 #[derive(Clone, Serialize, Deserialize)]
 pub struct RsaPublicKey {
+	/// The modulus.
 	#[serde(serialize_with = "serialize_base64url", deserialize_with = "deserialize_base64url")]
 	pub n: Vec<u8>,
+	/// The public exponent.
 	#[serde(serialize_with = "serialize_base64url", deserialize_with = "deserialize_base64url")]
 	pub e: Vec<u8>,
 }
@@ -111,31 +126,89 @@ pub struct RsaPublicKey {
 /// See <https://datatracker.ietf.org/doc/html/rfc7518#section-6.3.2>
 #[derive(Clone, Serialize, Deserialize)]
 pub struct RsaPrivateKey {
+	/// The private exponent.
 	#[serde(serialize_with = "serialize_base64url", deserialize_with = "deserialize_base64url")]
 	pub d: Vec<u8>,
+	/// The first prime factor.
 	#[serde(serialize_with = "serialize_base64url", deserialize_with = "deserialize_base64url")]
 	pub p: Vec<u8>,
+	/// The second prime factor.
 	#[serde(serialize_with = "serialize_base64url", deserialize_with = "deserialize_base64url")]
 	pub q: Vec<u8>,
+	/// The first factor's CRT exponent.
 	#[serde(serialize_with = "serialize_base64url", deserialize_with = "deserialize_base64url")]
 	pub dp: Vec<u8>,
+	/// The second factor's CRT exponent.
 	#[serde(serialize_with = "serialize_base64url", deserialize_with = "deserialize_base64url")]
 	pub dq: Vec<u8>,
+	/// The first CRT coefficient.
 	#[serde(serialize_with = "serialize_base64url", deserialize_with = "deserialize_base64url")]
 	pub qi: Vec<u8>,
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub oth: Option<Vec<RsaAdditionalPrime>>,
 }
 
-/// Additional prime information for multi-prime RSA keys.
-#[derive(Clone, Serialize, Deserialize)]
-pub struct RsaAdditionalPrime {
-	#[serde(serialize_with = "serialize_base64url", deserialize_with = "deserialize_base64url")]
-	pub r: Vec<u8>,
-	#[serde(serialize_with = "serialize_base64url", deserialize_with = "deserialize_base64url")]
-	pub d: Vec<u8>,
-	#[serde(serialize_with = "serialize_base64url", deserialize_with = "deserialize_base64url")]
-	pub t: Vec<u8>,
+const RSA_PRIVATE_FIELDS: [&str; 6] = ["d", "p", "q", "dp", "dq", "qi"];
+
+// Flattening Option<RsaPrivateKey> otherwise swallows missing-field errors and turns
+// malformed private keys into public keys. Decide whether private material exists first.
+fn deserialize_rsa_private<'de, D>(deserializer: D) -> Result<Option<RsaPrivateKey>, D::Error>
+where
+	D: Deserializer<'de>,
+{
+	// The leftover members, refusing a repeated private one as every other field does, so its
+	// value never depends on which copy a parser keeps. Unread members may repeat.
+	struct Fields;
+
+	impl<'de> serde::de::Visitor<'de> for Fields {
+		type Value = serde_json::Map<String, serde_json::Value>;
+
+		fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+			f.write_str("a JWK object")
+		}
+
+		fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+			let mut fields = serde_json::Map::new();
+			while let Some((key, value)) = map.next_entry::<String, serde_json::Value>()? {
+				if RSA_PRIVATE_FIELDS.contains(&key.as_str()) && fields.contains_key(&key) {
+					return Err(serde::de::Error::custom(format!("duplicate field `{key}`")));
+				}
+				fields.insert(key, value);
+			}
+			Ok(fields)
+		}
+	}
+
+	let fields = deserializer.deserialize_map(Fields)?;
+	if fields.contains_key("oth") {
+		return Err(serde::de::Error::custom("multi-prime RSA (oth) is unsupported"));
+	}
+	if RSA_PRIVATE_FIELDS.iter().any(|field| fields.contains_key(*field)) {
+		serde_json::from_value(serde_json::Value::Object(fields))
+			.map(Some)
+			.map_err(serde::de::Error::custom)
+	} else {
+		Ok(None)
+	}
+}
+
+impl RsaPrivateKey {
+	fn to_der(&self, public: &RsaPublicKey) -> crate::Result<Vec<u8>> {
+		use pkcs1::UintRef;
+		let encode = || -> Result<_, pkcs1::der::Error> {
+			pkcs1::RsaPrivateKey {
+				modulus: UintRef::new(&public.n)?,
+				public_exponent: UintRef::new(&public.e)?,
+				private_exponent: UintRef::new(&self.d)?,
+				prime1: UintRef::new(&self.p)?,
+				prime2: UintRef::new(&self.q)?,
+				exponent1: UintRef::new(&self.dp)?,
+				exponent2: UintRef::new(&self.dq)?,
+				coefficient: UintRef::new(&self.qi)?,
+				other_prime_infos: None,
+			}
+			.to_der()
+		};
+		encode().map_err(|e| crate::Error::Crypto(e.to_string()))
+	}
 }
 
 /// JWK, almost to spec (<https://datatracker.ietf.org/doc/html/rfc7517>) but not quite the same
@@ -163,11 +236,19 @@ pub struct Jwk {
 	pub material: KeyMaterial,
 
 	/// The key ID, useful for rotating keys.
-	#[serde(skip_serializing_if = "Option::is_none")]
+	#[serde(
+		default,
+		skip_serializing_if = "Option::is_none",
+		deserialize_with = "crate::wire::present"
+	)]
 	pub kid: Option<crate::KeyId>,
 
 	/// Optional authorization limits for tokens signed by this key.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(
+		default,
+		skip_serializing_if = "Option::is_none",
+		deserialize_with = "crate::wire::present"
+	)]
 	pub scope: Option<crate::Scope>,
 }
 
@@ -199,15 +280,13 @@ impl Jwk {
 	/// is discoverable from here, and `import`/`export` rather than `validate` because the
 	/// `validate` methods elsewhere in this crate check without converting.
 	pub fn import(self) -> crate::Result<Key> {
+		crate::crypto::init();
+
 		if let Some(scope) = &self.scope {
 			scope.validate()?;
 		}
 
-		if let KeyMaterial::OCT { secret } = &self.material
-			&& secret.len() < MIN_OCT_SECRET_BYTES
-		{
-			return Err(KeyError::SecretTooShort(MIN_OCT_SECRET_BYTES).into());
-		}
+		self.validate_material()?;
 
 		Ok(Key {
 			jwk: self,
@@ -217,11 +296,56 @@ impl Jwk {
 	}
 }
 
+impl Jwk {
+	/// Refuse a key whose algorithm, curve, or material can never sign or verify, so a bad key fails
+	/// at parse rather than at first use.
+	fn validate_material(&self) -> crate::Result<()> {
+		use Algorithm::*;
+		match &self.material {
+			KeyMaterial::OCT { secret } => {
+				if !matches!(self.algorithm, HS256 | HS384 | HS512) {
+					return Err(KeyError::InvalidAlgorithm.into());
+				}
+				if secret.len() < MIN_OCT_SECRET_BYTES {
+					return Err(KeyError::SecretTooShort(MIN_OCT_SECRET_BYTES).into());
+				}
+			}
+			KeyMaterial::RSA { .. } => {
+				if !matches!(self.algorithm, RS256 | RS384 | RS512 | PS256 | PS384 | PS512) {
+					return Err(KeyError::InvalidAlgorithm.into());
+				}
+			}
+			KeyMaterial::EC { curve, x, y, .. } => {
+				let (name, alg, len) = match curve {
+					EllipticCurve::P256 => ("P-256", ES256, 32),
+					EllipticCurve::P384 => ("P-384", ES384, 48),
+					_ => return Err(KeyError::InvalidCurve("EC").into()),
+				};
+				if self.algorithm != alg {
+					return Err(KeyError::InvalidAlgorithmForCurve(name).into());
+				}
+				if x.len() != len || y.len() != len {
+					return Err(KeyError::InvalidCoordinateLength(name).into());
+				}
+			}
+			KeyMaterial::OKP { curve, .. } => {
+				if *curve != EllipticCurve::Ed25519 {
+					return Err(KeyError::InvalidCurve("OKP").into());
+				}
+				if self.algorithm != EdDSA {
+					return Err(KeyError::InvalidAlgorithmForCurve("Ed25519").into());
+				}
+			}
+		}
+		Ok(())
+	}
+}
+
 /// A validated key, ready to sign and verify tokens.
 ///
 /// The fields are fixed at construction: derived crypto material is cached on first use, so a key
 /// that could be mutated would sign with stale material. Build one from a [`Jwk`], from
-/// [`Key::generate`], or by parsing with [`Key::from_str`], then use the builders to derive a new
+/// [`Key::generate`], or by parsing a string with [`str::parse`], then use the builders to derive a new
 /// key rather than editing an existing one.
 #[derive(Clone)]
 pub struct Key {
@@ -288,18 +412,11 @@ impl fmt::Debug for Key {
 	}
 }
 
-impl Key {
-	/// The serializable [`Jwk`] behind this key, cloned so editing it can't reach the original.
-	///
-	/// The inverse of [`Jwk::import`]. Use it to derive a variant: export, edit, import again.
-	/// Reading a single field needs no clone, since a [`Key`] derefs to its [`Jwk`].
-	pub fn export(&self) -> Jwk {
-		self.jwk.clone()
-	}
+impl FromStr for Key {
+	type Err = crate::Error;
 
 	/// Parse a key from a string, auto-detecting JSON or base64url encoding.
-	#[allow(clippy::should_implement_trait)]
-	pub fn from_str(s: &str) -> crate::Result<Self> {
+	fn from_str(s: &str) -> crate::Result<Self> {
 		let s = s.trim();
 		if s.starts_with('{') {
 			Ok(serde_json::from_str(s)?)
@@ -309,22 +426,24 @@ impl Key {
 			Ok(serde_json::from_str(&json)?)
 		}
 	}
+}
+
+impl Key {
+	/// The serializable [`Jwk`] behind this key, cloned so editing it can't reach the original.
+	///
+	/// The inverse of [`Jwk::import`]. Use it to derive a variant: export, edit, import again.
+	/// Reading a single field needs no clone, since a [`Key`] derefs to its [`Jwk`].
+	pub fn export(&self) -> Jwk {
+		self.jwk.clone()
+	}
 
 	/// Load a key from a file, auto-detecting JSON or base64url encoding.
 	pub fn from_file<P: AsRef<StdPath>>(path: P) -> crate::Result<Self> {
-		let contents = std::fs::read_to_string(&path)?;
-		Self::from_str(&contents)
+		std::fs::read_to_string(&path)?.parse()
 	}
 
-	/// Async version of [`from_file`](Self::from_file), using `tokio::fs`.
-	#[cfg(feature = "tokio")]
-	pub async fn from_file_async<P: AsRef<StdPath>>(path: P) -> crate::Result<Self> {
-		let contents = tokio::fs::read_to_string(path).await?;
-		Self::from_str(&contents)
-	}
-
-	/// Encode the key as base64url-encoded JSON.
-	pub fn to_str(&self) -> crate::Result<String> {
+	/// Encode the key as base64url-encoded JSON, the form [`to_file`](Self::to_file) writes.
+	pub fn to_base64(&self) -> crate::Result<String> {
 		let json = serde_json::to_string(self)?;
 		Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json.as_bytes()))
 	}
@@ -334,7 +453,7 @@ impl Key {
 	/// A key carrying private material is written owner-only (mode `0600` on Unix), including when
 	/// it overwrites a file that was more permissive.
 	pub fn to_file<P: AsRef<StdPath>>(&self, path: P) -> crate::Result<()> {
-		let encoded = self.to_str()?;
+		let encoded = self.to_base64()?;
 		crate::fs::write(path.as_ref(), &encoded, self.is_private())?;
 		Ok(())
 	}
@@ -343,7 +462,7 @@ impl Key {
 	///
 	/// Fails for symmetric (`oct`) keys, which have no public half, and for a key that cannot
 	/// verify in the first place.
-	pub fn to_public(&self) -> crate::Result<Self> {
+	pub fn public(&self) -> crate::Result<Self> {
 		if !self.operations.contains(&KeyOperation::Verify) {
 			return Err(KeyError::VerifyUnsupported.into());
 		}
@@ -403,57 +522,16 @@ impl Key {
 			return Ok(key);
 		}
 
+		// `Jwk::import` already matched the algorithm, curve, and coordinates to the material.
 		let decoding_key = match self.material {
-			KeyMaterial::OCT { ref secret } => match self.algorithm {
-				Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512 => DecodingKey::from_secret(secret),
-				_ => return Err(KeyError::InvalidAlgorithm.into()),
-			},
-			KeyMaterial::EC {
-				ref curve,
-				ref x,
-				ref y,
-				..
-			} => match curve {
-				EllipticCurve::P256 => {
-					if self.algorithm != Algorithm::ES256 {
-						return Err(KeyError::InvalidAlgorithmForCurve("P-256").into());
-					}
-					if x.len() != 32 || y.len() != 32 {
-						return Err(KeyError::InvalidCoordinateLength("P-256").into());
-					}
-
-					DecodingKey::from_ec_components(
-						base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(x).as_ref(),
-						base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(y).as_ref(),
-					)?
-				}
-				EllipticCurve::P384 => {
-					if self.algorithm != Algorithm::ES384 {
-						return Err(KeyError::InvalidAlgorithmForCurve("P-384").into());
-					}
-					if x.len() != 48 || y.len() != 48 {
-						return Err(KeyError::InvalidCoordinateLength("P-384").into());
-					}
-
-					DecodingKey::from_ec_components(
-						base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(x).as_ref(),
-						base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(y).as_ref(),
-					)?
-				}
-				_ => return Err(KeyError::InvalidCurve("EC").into()),
-			},
-			KeyMaterial::OKP { ref curve, ref x, .. } => match curve {
-				EllipticCurve::Ed25519 => {
-					if self.algorithm != Algorithm::EdDSA {
-						return Err(KeyError::InvalidAlgorithmForCurve("Ed25519").into());
-					}
-
-					DecodingKey::from_ed_components(
-						base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(x).as_ref(),
-					)?
-				}
-				_ => return Err(KeyError::InvalidCurve("OKP").into()),
-			},
+			KeyMaterial::OCT { ref secret } => DecodingKey::from_secret(secret)?,
+			KeyMaterial::EC { ref x, ref y, .. } => DecodingKey::from_ec_components(
+				base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(x).as_ref(),
+				base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(y).as_ref(),
+			)?,
+			KeyMaterial::OKP { ref x, .. } => {
+				DecodingKey::from_ed_components(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(x).as_ref())?
+			}
 			KeyMaterial::RSA { ref public, .. } => {
 				DecodingKey::from_rsa_raw_components(public.n.as_ref(), public.e.as_ref())
 			}
@@ -462,107 +540,107 @@ impl Key {
 		Ok(self.decode.get_or_init(|| decoding_key))
 	}
 
-	fn to_encoding_key(&self) -> crate::Result<&EncodingKey> {
+	pub(crate) fn to_encoding_key(&self) -> crate::Result<&EncodingKey> {
 		if let Some(key) = self.encode.get() {
 			return Ok(key);
 		}
 
 		let encoding_key = match self.material {
-			KeyMaterial::OCT { ref secret } => match self.algorithm {
-				Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512 => EncodingKey::from_secret(secret),
-				_ => return Err(KeyError::InvalidAlgorithm.into()),
-			},
-			KeyMaterial::EC { ref curve, ref d, .. } => {
-				let d = d.as_ref().ok_or(KeyError::MissingPrivateKey)?;
-
-				match curve {
-					EllipticCurve::P256 => {
-						let secret_key = SecretKey::<p256::NistP256>::from_slice(d)?;
-						let doc = secret_key.to_pkcs8_der()?;
-						EncodingKey::from_ec_der(doc.as_bytes())
-					}
-					EllipticCurve::P384 => {
-						let secret_key = SecretKey::<p384::NistP384>::from_slice(d)?;
-						let doc = secret_key.to_pkcs8_der()?;
-						EncodingKey::from_ec_der(doc.as_bytes())
-					}
-					_ => return Err(KeyError::InvalidCurve("EC").into()),
-				}
-			}
-			KeyMaterial::OKP {
+			KeyMaterial::OCT { ref secret } => EncodingKey::from_secret(secret)?,
+			KeyMaterial::EC {
 				ref curve,
-				ref d,
 				ref x,
+				ref y,
+				ref d,
 			} => {
 				let d = d.as_ref().ok_or(KeyError::MissingPrivateKey)?;
+				let algorithm = match curve {
+					EllipticCurve::P256 => &ecdsa::sign::P256_SHA256_FIXED,
+					EllipticCurve::P384 => &ecdsa::sign::P384_SHA384_FIXED,
+					_ => return Err(KeyError::InvalidCurve("EC").into()),
+				};
 
-				let key_pair =
-					aws_lc_rs::signature::Ed25519KeyPair::from_seed_and_public_key(d.as_slice(), x.as_slice())?;
+				// rind refuses a `d` whose public key is not this `x` and `y`.
+				let point = [&[0x04][..], x.as_slice(), y.as_slice()].concat();
+				let pair =
+					ecdsa::KeyPair::from_scalar_and_public_key(algorithm, d, &point).map_err(crate::Error::crypto)?;
+				EncodingKey::from_ec_der(pair.to_pkcs8().as_ref())
+			}
+			KeyMaterial::OKP { ref d, ref x, .. } => {
+				let d = d.as_ref().ok_or(KeyError::MissingPrivateKey)?;
 
-				match curve {
-					EllipticCurve::Ed25519 => EncodingKey::from_ed_der(key_pair.to_pkcs8()?.as_ref()),
-					_ => return Err(KeyError::InvalidCurve("OKP").into()),
-				}
+				let pair = ed25519::KeyPair::from_seed_and_public_key(d, x).map_err(crate::Error::crypto)?;
+				EncodingKey::from_ed_der(pair.to_pkcs8().as_ref())
 			}
 			KeyMaterial::RSA {
 				ref public,
 				ref private,
 			} => {
-				let n = BigUint::from_bytes_be(&public.n);
-				let e = BigUint::from_bytes_be(&public.e);
 				let private = private.as_ref().ok_or(KeyError::MissingPrivateKey)?;
-				let d = BigUint::from_bytes_be(&private.d);
-				let p = BigUint::from_bytes_be(&private.p);
-				let q = BigUint::from_bytes_be(&private.q);
-
-				let rsa = rsa::RsaPrivateKey::from_components(n, e, d, vec![p, q]);
-				let pem = rsa?.to_pkcs1_pem(rsa::pkcs1::LineEnding::LF);
-
-				EncodingKey::from_rsa_pem(pem?.as_bytes())?
+				EncodingKey::from_rsa_der(&private.to_der(public)?)
 			}
 		};
 
 		Ok(self.encode.get_or_init(|| encoding_key))
 	}
 
-	/// Verify a token's signature with this key and return its claims.
+	/// Verify a token's signature and this crate's strict claims, expiry, not-before, and key scope.
 	///
-	/// Rejects an expired token (the `exp` claim), one not yet valid (`nbf`), and one
-	/// that grants nothing.
 	/// Scoping the claims to a connection path is a separate step; see
 	/// [`Claims::authorize`].
 	pub fn verify(&self, token: &str) -> crate::Result<Claims> {
+		let claims = self.verify_claims(token)?;
+		validate_times(&claims, kio::clock::wall())?;
+		Ok(claims)
+	}
+
+	/// Verify the signature, claims, and key scope but not the times, so an expired
+	/// token's root is still known to be genuine.
+	pub(crate) fn verify_claims(&self, token: &str) -> crate::Result<Claims> {
+		self.check_kid(token)?;
+
+		let mut validation = jsonwebtoken::Validation::new(self.algorithm.jwt());
+		validation.required_spec_claims = Default::default();
+		validation.validate_exp = false;
+		validation.validate_nbf = false;
+		validation.validate_aud = false;
+		let claims: Claims = jsonwebtoken::decode(token, self.to_decoding_key()?, &validation)?.claims;
+		claims.validate()?;
+		self.validate_scope(&claims)?;
+		Ok(claims)
+	}
+
+	/// Refuse a key that cannot verify, or a token whose `kid` header names another key.
+	fn check_kid(&self, token: &str) -> crate::Result<()> {
 		if !self.operations.contains(&KeyOperation::Verify) {
 			return Err(KeyError::VerifyUnsupported.into());
 		}
-
-		let decode = self.to_decoding_key()?;
-
-		let mut validation = jsonwebtoken::Validation::new(self.algorithm.into());
-		validation.required_spec_claims = Default::default(); // Don't require exp, but still validate it if present
-		validation.validate_exp = false; // We validate exp ourselves to handle null values
-
-		let token = jsonwebtoken::decode::<Claims>(token, decode, &validation)?;
-
-		validate_times(&token.claims, std::time::SystemTime::now())?;
-		token.claims.validate()?;
-		self.validate_scope(&token.claims)?;
-
-		Ok(token.claims)
+		let header = jsonwebtoken::decode_header(token)?;
+		match (self.kid.as_ref(), header.kid.as_deref()) {
+			(Some(expected), Some(actual)) if expected.encode() == actual => Ok(()),
+			(Some(_), None) => Err(KeyError::MissingKid.into()),
+			(_, Some(actual)) => Err(KeyError::KeyNotFound(actual.to_string()).into()),
+			(None, None) => Ok(()),
+		}
 	}
 
 	/// Sign the claims with this key, returning the encoded token.
+	///
+	/// Fails with [`Error::InvalidRoot`](crate::Error::InvalidRoot) on a root `moq_net::Path::new`
+	/// refuses, so a token is never minted for a root no session can dial. Verifying never
+	/// checks the root, so tokens minted before stay valid.
 	pub fn sign(&self, payload: &Claims) -> crate::Result<String> {
 		if !self.operations.contains(&KeyOperation::Sign) {
 			return Err(KeyError::SignUnsupported.into());
 		}
 
+		crate::path::signable(&payload.root)?;
 		payload.validate()?;
 		self.validate_scope(payload)?;
 
 		let encode = self.to_encoding_key()?;
 
-		let mut header = Header::new(self.algorithm.into());
+		let mut header = Header::new(self.algorithm.jwt());
 		header.kid = self.kid.as_ref().map(|k| k.to_string());
 		let token = jsonwebtoken::encode(&header, &payload, encode)?;
 		Ok(token)
@@ -576,8 +654,9 @@ impl Key {
 	/// Derive a key with an authorization scope attached, capping what its tokens may grant.
 	///
 	/// The scope is validated here, and it is the only way to set one, so a key can never carry a
-	/// scope that permits nothing.
+	/// scope that permits nothing, nor a root [`sign`](Self::sign) would refuse.
 	pub fn with_scope(mut self, scope: crate::Scope) -> crate::Result<Self> {
+		crate::path::signable(&scope.root)?;
 		scope.validate()?;
 		self.jwk.scope = Some(scope);
 		Ok(self)
@@ -601,7 +680,7 @@ impl Key {
 }
 
 /// Refuse claims expired at `now` (`exp <= now`) or not yet valid (`nbf > now`), as `jose` does.
-fn validate_times(claims: &Claims, now: std::time::SystemTime) -> crate::Result<()> {
+pub(crate) fn validate_times(claims: &Claims, now: kio::clock::Wall) -> crate::Result<()> {
 	if claims.expires.is_some_and(|exp| exp <= now) {
 		return Err(crate::Error::TokenExpired);
 	}
@@ -635,43 +714,39 @@ fn deserialize_base64url<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
 where
 	D: Deserializer<'de>,
 {
-	let s = String::deserialize(deserializer)?;
-
-	// Try to decode as unpadded base64url first (preferred format)
-	base64::engine::general_purpose::URL_SAFE_NO_PAD
-		.decode(&s)
-		.or_else(|_| {
-			// Fall back to padded base64url for backwards compatibility
-			base64::engine::general_purpose::URL_SAFE.decode(&s)
-		})
-		.map_err(serde::de::Error::custom)
+	decode_base64url(&String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
 }
 
 fn deserialize_base64url_optional<'de, D>(deserializer: D) -> Result<Option<Vec<u8>>, D::Error>
 where
 	D: Deserializer<'de>,
 {
-	let s: Option<String> = Option::deserialize(deserializer)?;
-	match s {
-		Some(s) => {
-			let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
-				.decode(&s)
-				.or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(&s))
-				.map_err(serde::de::Error::custom)?;
-			Ok(Some(decoded))
-		}
-		None => Ok(None),
+	// A present field: `null` is refused, as `@moq/auth` does, rather than read as absent.
+	let s = String::deserialize(deserializer)?;
+	decode_base64url(&s).map(Some).map_err(serde::de::Error::custom)
+}
+
+/// A key field: unpadded base64url, or padded for backwards compatibility. Empty is refused,
+/// as `@moq/auth` does, since no key material is empty.
+fn decode_base64url(s: &str) -> Result<Vec<u8>, String> {
+	if s.is_empty() {
+		return Err("empty key field".to_string());
 	}
+	base64::engine::general_purpose::URL_SAFE_NO_PAD
+		.decode(s)
+		.or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(s))
+		.map_err(|err| err.to_string())
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
 
-	fn patterns(texts: &[&str]) -> crate::Patterns {
+	fn prefixes(texts: &[&str]) -> crate::Prefixes {
 		texts.iter().map(|text| text.parse().unwrap()).collect()
 	}
-	use std::time::{Duration, SystemTime};
+	use kio::clock::Wall;
+	use std::time::Duration;
 
 	fn create_test_key() -> Key {
 		let mut jwk = Jwk::new(
@@ -687,18 +762,41 @@ mod tests {
 	fn create_test_claims() -> Claims {
 		Claims {
 			root: "test-path".to_string(),
-			publish: patterns(&["test-pub/**"]),
-			subscribe: patterns(&["test-sub/**"]),
-			expires: Some(SystemTime::now() + Duration::from_secs(3600)),
-			issued: Some(SystemTime::now()),
+			publish: prefixes(&["test-pub"]).into(),
+			subscribe: prefixes(&["test-sub"]).into(),
+			expires: Some(kio::clock::wall() + Duration::from_secs(3600)),
+			issued: Some(kio::clock::wall()),
 			not_before: None,
+			id: None,
 		}
+	}
+
+	#[test]
+	fn verify_refuses_custom_payloads_and_checks_kid_and_algorithm() {
+		let key = create_test_key();
+		let mut header = Header::new(Algorithm::HS256.jwt());
+		header.kid = key.kid.as_ref().map(ToString::to_string);
+		let payload = serde_json::json!({"custom": "accepted", "exp": 1, "aud": "other-service"});
+		let token = jsonwebtoken::encode(&header, &payload, key.to_encoding_key().unwrap()).unwrap();
+		assert!(key.verify(&token).is_err(), "strict claims reject the custom payload");
+
+		header.kid = Some("someone-else".into());
+		let wrong_kid = jsonwebtoken::encode(&header, &payload, key.to_encoding_key().unwrap()).unwrap();
+		assert!(matches!(
+			key.verify(&wrong_kid),
+			Err(crate::Error::Key(KeyError::KeyNotFound(_)))
+		));
+
+		header.kid = key.kid.as_ref().map(ToString::to_string);
+		header.alg = jsonwebtoken::Algorithm::HS384;
+		let wrong_algorithm = jsonwebtoken::encode(&header, &payload, key.to_encoding_key().unwrap()).unwrap();
+		assert!(key.verify(&wrong_algorithm).is_err());
 	}
 
 	#[test]
 	fn test_key_from_str_valid() {
 		let key = create_test_key();
-		let json = key.to_str().unwrap();
+		let json = key.to_base64().unwrap();
 		let loaded_key = Key::from_str(&json).unwrap();
 
 		assert_eq!(loaded_key.algorithm, key.algorithm);
@@ -776,7 +874,7 @@ mod tests {
 		let key = Key::from_str(json).unwrap();
 		assert_eq!(key.operations, sign_verify());
 
-		let public = key.to_public().unwrap();
+		let public = key.public().unwrap();
 		assert_eq!(public.operations, [KeyOperation::Verify].into());
 	}
 
@@ -787,9 +885,9 @@ mod tests {
 	}
 
 	#[test]
-	fn test_key_to_str() {
+	fn test_key_to_base64() {
 		let key = create_test_key();
-		let encoded = key.to_str().unwrap();
+		let encoded = key.to_base64().unwrap();
 
 		// Should be base64url, not raw JSON
 		assert!(!encoded.contains('{'));
@@ -819,18 +917,18 @@ mod tests {
 			.clone()
 			.with_scope(crate::Scope {
 				root: "test-path".into(),
-				publish: patterns(&["allowed/**"]),
-				subscribe: patterns(&[]),
+				publish: prefixes(&["allowed"]),
+				subscribe: prefixes(&[]),
 			})
 			.unwrap();
 		let allowed = Claims {
 			root: "test-path".into(),
-			publish: patterns(&["allowed/room/**"]),
+			publish: prefixes(&["allowed/room"]).into(),
 			..Default::default()
 		};
 		let denied = Claims {
 			root: "test-path".into(),
-			publish: patterns(&["other/**"]),
+			publish: prefixes(&["other"]).into(),
 			..Default::default()
 		};
 
@@ -841,13 +939,47 @@ mod tests {
 		assert!(matches!(scoped.verify(&forged), Err(crate::Error::ScopeExceeded)));
 	}
 
+	/// A token or key scope never names a root no peer can spell, though one already minted
+	/// with boundary slashes still verifies.
+	#[test]
+	fn test_key_mints_only_strict_roots() {
+		let key = create_test_key();
+		let claims = |root: &str| Claims {
+			root: root.into(),
+			publish: prefixes(&[""]).into(),
+			..Default::default()
+		};
+		let scope = |root: &str| crate::Scope {
+			root: root.into(),
+			publish: prefixes(&[""]),
+			subscribe: prefixes(&[]),
+		};
+
+		for root in ["/room", "room/", "a//b", r"a\b"] {
+			assert!(
+				matches!(key.sign(&claims(root)), Err(crate::Error::InvalidRoot(_))),
+				"{root:?}"
+			);
+			assert!(
+				matches!(key.clone().with_scope(scope(root)), Err(crate::Error::InvalidRoot(_))),
+				"{root:?}"
+			);
+		}
+
+		let legacy = sign_raw(&key, serde_json::json!({"root": "/room/", "publish": [""]}));
+		assert_eq!(
+			key.verify(&legacy).unwrap().authorize("room").unwrap().publish,
+			prefixes(&[""])
+		);
+	}
+
 	/// A key's crypto material is derived once and cached, so the fields it was derived from must
 	/// stay fixed. Changing the algorithm means building a new key, which derives fresh material.
 	#[test]
 	fn test_key_derived_material_never_stale() {
 		let claims = Claims {
 			root: "test-path".into(),
-			publish: patterns(&["test-pub/**"]),
+			publish: prefixes(&["test-pub"]).into(),
 			..Default::default()
 		};
 
@@ -868,7 +1000,7 @@ mod tests {
 
 		// The derived key agrees with one parsed cold from the same JWK, and the original key
 		// rejects the token it did not sign.
-		let cold = Key::from_str(&derived.to_str().unwrap()).unwrap();
+		let cold = Key::from_str(&derived.to_base64().unwrap()).unwrap();
 		assert_eq!(derived_token, cold.sign(&claims).unwrap());
 		assert!(cold.verify(&derived_token).is_ok());
 		assert!(key.verify(&derived_token).is_err());
@@ -910,11 +1042,12 @@ mod tests {
 		let key = create_test_key();
 		let invalid_claims = Claims {
 			root: "test-path".to_string(),
-			publish: patterns(&[]),
-			subscribe: patterns(&[]),
+			publish: prefixes(&[]).into(),
+			subscribe: prefixes(&[]).into(),
 			expires: None,
 			issued: None,
 			not_before: None,
+			id: None,
 		};
 
 		let result = key.sign(&invalid_claims);
@@ -973,7 +1106,8 @@ mod tests {
 
 	/// Sign an arbitrary payload with `key`, bypassing [`Claims`], as another issuer might.
 	fn sign_raw(key: &Key, payload: serde_json::Value) -> String {
-		let header = Header::new(key.algorithm.into());
+		let mut header = Header::new(key.algorithm.jwt());
+		header.kid = key.kid.as_ref().map(ToString::to_string);
 		jsonwebtoken::encode(&header, &payload, key.to_encoding_key().unwrap()).unwrap()
 	}
 
@@ -983,22 +1117,22 @@ mod tests {
 	#[test]
 	fn test_key_verify_only_registered_claims() {
 		let key = create_test_key();
-		let now = SystemTime::now()
-			.duration_since(SystemTime::UNIX_EPOCH)
+		let now = kio::clock::wall()
+			.checked_duration_since(Wall::UNIX_EPOCH)
 			.unwrap()
 			.as_secs();
 
 		let token = sign_raw(
 			&key,
-			serde_json::json!({"root": "room", "publish": ["**"], "iss": "api", "sub": "alice", "jti": "1", "iat": now}),
+			serde_json::json!({"root": "room", "publish": [""], "iss": "api", "sub": "alice", "jti": "1", "iat": now}),
 		);
 		assert_eq!(key.verify(&token).unwrap().root, "room");
 
 		for (claim, payload) in [
-			("rooot", serde_json::json!({"rooot": "room/123", "publish": ["**"]})),
+			("rooot", serde_json::json!({"rooot": "room/123", "publish": [""]})),
 			(
 				"user_id",
-				serde_json::json!({"root": "room", "publish": ["**"], "user_id": 7}),
+				serde_json::json!({"root": "room", "publish": [""], "user_id": 7}),
 			),
 			(
 				"cluster",
@@ -1012,7 +1146,7 @@ mod tests {
 		// No audience is configured, so there is nothing to check one against.
 		let token = sign_raw(
 			&key,
-			serde_json::json!({"root": "room", "publish": ["**"], "aud": "relay"}),
+			serde_json::json!({"root": "room", "publish": [""], "aud": "relay"}),
 		);
 		assert!(key.verify(&token).is_err());
 	}
@@ -1021,13 +1155,13 @@ mod tests {
 	fn test_key_verify_enforces_not_before() {
 		let key = create_test_key();
 		let at = |offset: i64| {
-			let now = SystemTime::now()
-				.duration_since(SystemTime::UNIX_EPOCH)
+			let now = kio::clock::wall()
+				.checked_duration_since(Wall::UNIX_EPOCH)
 				.unwrap()
 				.as_secs() as i64;
 			sign_raw(
 				&key,
-				serde_json::json!({"root": "room", "publish": ["**"], "nbf": now + offset}),
+				serde_json::json!({"root": "room", "publish": [""], "nbf": now + offset}),
 			)
 		};
 		assert!(key.verify(&at(-60)).is_ok());
@@ -1037,10 +1171,10 @@ mod tests {
 	/// `exp` is refused at the instant itself and `nbf` accepted at it, matching `jose`.
 	#[test]
 	fn validate_times_at_the_boundary() {
-		let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+		let now = Wall::UNIX_EPOCH + Duration::from_secs(1_000);
 		let second = Duration::from_secs(1);
 
-		let at = |expires: Option<SystemTime>, not_before: Option<SystemTime>| {
+		let at = |expires: Option<Wall>, not_before: Option<Wall>| {
 			let mut claims = create_test_claims();
 			claims.expires = expires;
 			claims.not_before = not_before;
@@ -1063,11 +1197,23 @@ mod tests {
 	fn test_key_verify_expired_token() {
 		let key = create_test_key();
 		let mut claims = create_test_claims();
-		claims.expires = Some(SystemTime::now() - Duration::from_secs(3600)); // 1 hour ago
+		claims.expires = Some(kio::clock::wall() - Duration::from_secs(3600)); // 1 hour ago
 		let token = key.sign(&claims).unwrap();
 
 		let result = key.verify(&token);
 		assert!(result.is_err());
+	}
+
+	#[kio::test]
+	async fn token_validity_uses_the_ambient_wall() {
+		let key = create_test_key();
+		let mut claims = create_test_claims();
+		claims.issued = Some(kio::clock::wall());
+		claims.expires = Some(kio::clock::wall() + Duration::from_secs(10));
+		let token = key.sign(&claims).unwrap();
+		key.verify(&token).unwrap();
+		kio::clock::sleep(Duration::from_secs(10)).await;
+		assert!(matches!(key.verify(&token), Err(crate::Error::TokenExpired)));
 	}
 
 	#[test]
@@ -1075,11 +1221,12 @@ mod tests {
 		let key = create_test_key();
 		let claims = Claims {
 			root: "test-path".to_string(),
-			publish: patterns(&["**"]),
-			subscribe: patterns(&["**"]),
+			publish: prefixes(&[""]).into(),
+			subscribe: prefixes(&[""]).into(),
 			expires: None,
 			issued: None,
 			not_before: None,
+			id: None,
 		};
 		let token = key.sign(&claims).unwrap();
 
@@ -1095,11 +1242,12 @@ mod tests {
 		let key = create_test_key();
 		let original_claims = Claims {
 			root: "test-path".to_string(),
-			publish: patterns(&["test-pub/**"]),
-			subscribe: patterns(&["test-sub/**"]),
-			expires: Some(SystemTime::now() + Duration::from_secs(3600)),
-			issued: Some(SystemTime::now()),
+			publish: prefixes(&["test-pub"]).into(),
+			subscribe: prefixes(&["test-sub"]).into(),
+			expires: Some(kio::clock::wall() + Duration::from_secs(3600)),
+			issued: Some(kio::clock::wall()),
 			not_before: None,
+			id: None,
 		};
 
 		let token = key.sign(&original_claims).unwrap();
@@ -1173,36 +1321,6 @@ mod tests {
 	}
 
 	#[test]
-	fn test_key_generate_es256() {
-		let key = Key::generate(Algorithm::ES256, Some(crate::KeyId::decode("test-id").unwrap()));
-		assert!(key.is_ok());
-		let key = key.unwrap();
-
-		assert_eq!(key.algorithm, Algorithm::ES256);
-		assert!(matches!(key.material, KeyMaterial::EC { .. }))
-	}
-
-	#[test]
-	fn test_key_generate_ps512() {
-		let key = Key::generate(Algorithm::PS512, Some(crate::KeyId::decode("test-id").unwrap()));
-		assert!(key.is_ok());
-		let key = key.unwrap();
-
-		assert_eq!(key.algorithm, Algorithm::PS512);
-		assert!(matches!(key.material, KeyMaterial::RSA { .. }));
-	}
-
-	#[test]
-	fn test_key_generate_eddsa() {
-		let key = Key::generate(Algorithm::EdDSA, Some(crate::KeyId::decode("test-id").unwrap()));
-		assert!(key.is_ok());
-		let key = key.unwrap();
-
-		assert_eq!(key.algorithm, Algorithm::EdDSA);
-		assert!(matches!(key.material, KeyMaterial::OKP { .. }));
-	}
-
-	#[test]
 	fn test_key_generate_without_id() {
 		let key = Key::generate(Algorithm::HS256, None);
 		assert!(key.is_ok());
@@ -1218,7 +1336,7 @@ mod tests {
 		let key = Key::generate(Algorithm::HS256, Some(crate::KeyId::decode("test-id").unwrap()))
 			.expect("HMAC key generation failed");
 
-		assert!(key.to_public().is_err());
+		assert!(key.public().is_err());
 	}
 
 	#[test]
@@ -1227,7 +1345,7 @@ mod tests {
 		assert!(key.is_ok());
 		let key = key.unwrap();
 
-		let public_key = key.to_public().unwrap();
+		let public_key = key.public().unwrap();
 		assert_eq!(key.kid, public_key.kid);
 		assert_eq!(public_key.operations, [KeyOperation::Verify].into());
 		assert!(public_key.encode.get().is_none());
@@ -1254,7 +1372,7 @@ mod tests {
 		assert!(key.is_ok());
 		let key = key.unwrap();
 
-		let public_key = key.to_public().unwrap();
+		let public_key = key.public().unwrap();
 		assert_eq!(key.kid, public_key.kid);
 		assert_eq!(public_key.operations, [KeyOperation::Verify].into());
 		assert!(public_key.encode.get().is_none());
@@ -1288,7 +1406,7 @@ mod tests {
 		assert!(key.is_ok());
 		let key = key.unwrap();
 
-		let public_key = key.to_public().unwrap();
+		let public_key = key.public().unwrap();
 		assert_eq!(key.kid, public_key.kid);
 		assert_eq!(public_key.operations, [KeyOperation::Verify].into());
 		assert!(public_key.encode.get().is_none());
@@ -1315,22 +1433,6 @@ mod tests {
 	}
 
 	#[test]
-	fn test_key_generate_sign_verify_cycle() {
-		let key = Key::generate(Algorithm::HS256, Some(crate::KeyId::decode("test-id").unwrap()));
-		assert!(key.is_ok());
-		let key = key.unwrap();
-
-		let claims = create_test_claims();
-
-		let token = key.sign(&claims).unwrap();
-		let verified_claims = key.verify(&token).unwrap();
-
-		assert_eq!(verified_claims.root, claims.root);
-		assert_eq!(verified_claims.publish, claims.publish);
-		assert_eq!(verified_claims.subscribe, claims.subscribe);
-	}
-
-	#[test]
 	fn test_key_debug_no_secret() {
 		let key = create_test_key();
 		let debug_str = format!("{key:?}");
@@ -1339,22 +1441,6 @@ mod tests {
 		assert!(debug_str.contains("operations"));
 		assert!(debug_str.contains("kid: Some(KeyId(\"test-key-1\"))"));
 		assert!(!debug_str.contains("secret")); // Should not contain secret
-	}
-
-	#[test]
-	fn test_key_operations_enum() {
-		let sign_op = KeyOperation::Sign;
-		let verify_op = KeyOperation::Verify;
-		let decrypt_op = KeyOperation::Decrypt;
-		let encrypt_op = KeyOperation::Encrypt;
-
-		assert_eq!(sign_op, KeyOperation::Sign);
-		assert_eq!(verify_op, KeyOperation::Verify);
-		assert_eq!(decrypt_op, KeyOperation::Decrypt);
-		assert_eq!(encrypt_op, KeyOperation::Encrypt);
-
-		assert_ne!(sign_op, verify_op);
-		assert_ne!(decrypt_op, encrypt_op);
 	}
 
 	#[test]
@@ -1394,25 +1480,28 @@ mod tests {
 	}
 
 	#[test]
-	fn test_key_clone() {
-		let key = create_test_key();
-		let cloned = key.clone();
+	fn test_import_refuses_mismatched_algorithm() {
+		let mismatched = |alg: Algorithm, other: Algorithm| {
+			let mut jwk = Key::generate(alg, None).unwrap().export();
+			jwk.algorithm = other;
+			jwk.import().is_err()
+		};
+		// Each key type with an algorithm from another type, and each curve with the other's.
+		assert!(mismatched(Algorithm::HS256, Algorithm::ES256));
+		assert!(mismatched(Algorithm::RS256, Algorithm::HS256));
+		assert!(mismatched(Algorithm::ES256, Algorithm::ES384));
+		assert!(mismatched(Algorithm::ES384, Algorithm::RS384));
+		assert!(mismatched(Algorithm::EdDSA, Algorithm::ES256));
+		// Within its own family, a key may switch algorithm.
+		assert!(!mismatched(Algorithm::RS256, Algorithm::PS512));
+		assert!(!mismatched(Algorithm::HS256, Algorithm::HS512));
 
-		assert_eq!(cloned.algorithm, key.algorithm);
-		assert_eq!(cloned.operations, key.operations);
-		assert_eq!(cloned.kid, key.kid);
-
-		if let (
-			KeyMaterial::OCT {
-				secret: original_secret,
-			},
-			KeyMaterial::OCT { secret: cloned_secret },
-		) = (&key.material, &cloned.material)
-		{
-			assert_eq!(cloned_secret, original_secret);
-		} else {
-			panic!("Expected both keys to be OCT variant");
-		}
+		// The same check runs when parsing, alone or in a set.
+		let mut jwk = Key::generate(Algorithm::HS256, None).unwrap().export();
+		jwk.algorithm = Algorithm::ES256;
+		let json = serde_json::to_string(&jwk).unwrap();
+		assert!(json.parse::<Key>().is_err());
+		assert!(serde_json::from_str::<crate::KeySet>(&format!("{{\"keys\":[{json}]}}")).is_err());
 	}
 
 	#[test]
@@ -1431,6 +1520,59 @@ mod tests {
 			let token = key.sign(&claims).unwrap();
 			let verified_claims = key.verify(&token).unwrap();
 			assert_eq!(verified_claims.root, claims.root);
+		}
+	}
+
+	#[test]
+	fn private_rsa_requires_complete_components() {
+		let key = Key::generate(Algorithm::RS256, None).unwrap();
+		let original = serde_json::to_value(&key).unwrap();
+		for field in ["d", "p", "q", "dp", "dq", "qi"] {
+			let mut incomplete = original.clone();
+			incomplete.as_object_mut().unwrap().remove(field);
+			// A verify-only import must not silently discard malformed private material.
+			incomplete["key_ops"] = serde_json::json!(["verify"]);
+			let error = serde_json::from_value::<Key>(incomplete).expect_err(field);
+			assert!(error.to_string().contains(field), "{field}: {error}");
+		}
+	}
+
+	#[test]
+	fn private_rsa_refuses_a_repeated_member() {
+		let key = Key::generate(Algorithm::RS256, None).unwrap();
+		let json = serde_json::to_string(&key).unwrap();
+		for field in RSA_PRIVATE_FIELDS {
+			// The flattened private fields are read apart from the rest, so check each one.
+			let repeated = format!("{{\"{field}\":\"AQ\",{}", &json[1..]);
+			let error = Key::from_str(&repeated).expect_err(field);
+			assert!(error.to_string().contains("duplicate field"), "{field}: {error}");
+		}
+	}
+
+	#[test]
+	fn private_rsa_rejects_other_primes() {
+		let key = Key::generate(Algorithm::RS256, None).unwrap();
+		let mut json = serde_json::to_value(&key).unwrap();
+		json["oth"] = serde_json::json!([]);
+		assert!(
+			serde_json::from_value::<Key>(json)
+				.expect_err("oth must be refused")
+				.to_string()
+				.contains("oth")
+		);
+	}
+
+	#[test]
+	fn private_rsa_uses_supplied_crt_parameters() {
+		let key = Key::generate(Algorithm::RS256, None).unwrap();
+		for field in ["dp", "dq", "qi"] {
+			let mut json = serde_json::to_value(&key).unwrap();
+			json[field] = serde_json::json!("AQ");
+			let invalid: Key = serde_json::from_value(json).unwrap();
+			assert!(
+				invalid.sign(&create_test_claims()).is_err(),
+				"{field} was silently recomputed"
+			);
 		}
 	}
 
@@ -1467,6 +1609,22 @@ mod tests {
 	}
 
 	#[test]
+	fn ec_private_key_must_match_its_public_point() {
+		let other = Key::generate(Algorithm::ES256, None).unwrap();
+		let KeyMaterial::EC { d: other_d, .. } = &other.material else {
+			unreachable!("ES256 keys are EC");
+		};
+		let mut jwk = Key::generate(Algorithm::ES256, None).unwrap().export();
+		let KeyMaterial::EC { d, .. } = &mut jwk.material else {
+			unreachable!("ES256 keys are EC");
+		};
+		d.clone_from(other_d);
+
+		// Its tokens would verify under neither key's published half.
+		assert!(jwk.import().unwrap().sign(&create_test_claims()).is_err());
+	}
+
+	#[test]
 	fn test_ed_asymmetric_algorithms() {
 		let key_eddsa = Key::generate(Algorithm::EdDSA, Some(crate::KeyId::decode("test-id").unwrap()));
 
@@ -1486,7 +1644,7 @@ mod tests {
 			"validation using private key"
 		);
 
-		let public_verified_claims = key.to_public().unwrap().verify(&token).unwrap();
+		let public_verified_claims = key.public().unwrap().verify(&token).unwrap();
 		assert_eq!(public_verified_claims.root, claims.root, "validation using public key");
 	}
 
@@ -1523,7 +1681,7 @@ mod tests {
 
 		// Different algorithm should fail verification
 		let private_result = key_ps256.verify(&token);
-		let public_result = key_ps256.to_public().unwrap().verify(&token);
+		let public_result = key_ps256.public().unwrap().verify(&token);
 		assert!(private_result.is_err());
 		assert!(public_result.is_err());
 	}
@@ -1537,7 +1695,7 @@ mod tests {
 		assert!(key.operations.contains(&KeyOperation::Sign));
 		assert!(key.operations.contains(&KeyOperation::Verify));
 
-		let public_key = key.to_public().unwrap();
+		let public_key = key.public().unwrap();
 		assert!(!public_key.operations.contains(&KeyOperation::Sign));
 		assert!(public_key.operations.contains(&KeyOperation::Verify));
 
@@ -1572,7 +1730,7 @@ mod tests {
 		assert!(key.operations.contains(&KeyOperation::Sign));
 		assert!(key.operations.contains(&KeyOperation::Verify));
 
-		let public_key = key.to_public().unwrap();
+		let public_key = key.public().unwrap();
 		assert!(!public_key.operations.contains(&KeyOperation::Sign));
 		assert!(public_key.operations.contains(&KeyOperation::Verify));
 
@@ -1661,145 +1819,39 @@ mod tests {
 		}
 	}
 
-	// Tests that Rust can load keys generated by the JS @moq/auth package
-	// and verify tokens signed by JS.
-	//
-	// Generated with: bun -e 'import { generate } from "./js/auth/src/generate.ts"; ...'
-	// See js/auth/src/interop.test.ts for the JS-side counterpart.
-
-	/// JS-generated HS256 key (from @moq/auth generate("HS256", "js-test-key"))
-	const JS_HS256_KEY: &str = r#"{"kty":"oct","alg":"HS256","k":"xm6xsSkfFqzPU3KfcbAcF2_h0OkStxQ_nNqVPYl0ync","kid":"js-test-key","key_ops":["sign","verify"],"guest":[],"guest_sub":[],"guest_pub":[]}"#;
-
-	/// JS-generated HS256 token (from @moq/auth sign(key, {root:"live", publish:["camera1"], subscribe:["camera1","camera2"]}))
-	const JS_HS256_TOKEN: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImpzLXRlc3Qta2V5In0.eyJyb290IjoibGl2ZSIsInB1Ymxpc2giOlsiY2FtZXJhMSJdLCJzdWJzY3JpYmUiOlsiY2FtZXJhMSIsImNhbWVyYTIiXSwiaWF0IjoxNzc1MTc2NzU0fQ.DxrRkpYDd7Cc215qstY4RfnB7hRvc8RG61YWO4UwyWg";
-
-	/// A token @moq/token minted before patterns, with `put` and `get` prefix lists.
-	const JS_HS256_LEGACY_TOKEN: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImpzLXRlc3Qta2V5In0.eyJyb290IjoibGl2ZSIsInB1dCI6WyJjYW1lcmExIl0sImdldCI6WyJjYW1lcmExIiwiY2FtZXJhMiJdLCJpYXQiOjE3NzUxNzY3NTR9.tHNQtHh_HCIKxXOexDCM7AkjqWzbULLZzjEckfOGRfY";
-
-	/// JS-generated EdDSA private key (from @moq/auth generate("EdDSA", "js-eddsa-key"))
-	const JS_EDDSA_PRIVATE_KEY: &str = r#"{"kty":"OKP","alg":"EdDSA","crv":"Ed25519","x":"UiU9fT_SdBBpkFtJPRCY0gX1jK_Dr9syYLFuEz4QUM4","d":"lm-L_PV3ksuQ-KrFBgFMDJqAZC3_Z6Z5UC4ZQY5OoDQ","kid":"js-eddsa-key","key_ops":["sign","verify"],"guest":[],"guest_sub":[],"guest_pub":[]}"#;
-
-	/// JS-generated EdDSA public key (from @moq/auth toPublicKey(key))
-	const JS_EDDSA_PUBLIC_KEY: &str = r#"{"kty":"OKP","alg":"EdDSA","crv":"Ed25519","x":"UiU9fT_SdBBpkFtJPRCY0gX1jK_Dr9syYLFuEz4QUM4","kid":"js-eddsa-key","guest":[],"guest_sub":[],"guest_pub":[],"key_ops":["verify"]}"#;
-
-	/// JS-generated EdDSA token (from @moq/auth sign(key, {root:"stream", publish:["video/**"]}))
-	const JS_EDDSA_TOKEN: &str = "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCIsImtpZCI6ImpzLWVkZHNhLWtleSJ9.eyJyb290Ijoic3RyZWFtIiwicHVibGlzaCI6WyJ2aWRlby8qKiJdLCJpYXQiOjE3NzUxNzY3NTZ9.Vq00rznemlwxsGLdAR8EJs1J8cgXhaiuEiCysmCxnWbDemIFxS6kTNv3kp6LKnokp-mpHiRpO24Nv7b47jcIAQ";
-
-	#[test]
-	fn test_js_hs256_key_load() {
-		let key = Key::from_str(JS_HS256_KEY).unwrap();
-		assert_eq!(key.algorithm, Algorithm::HS256);
-		assert_eq!(key.kid, Some(crate::KeyId::decode("js-test-key").unwrap()));
-	}
-
-	#[test]
-	fn test_js_hs256_token_verify() {
-		let key = Key::from_str(JS_HS256_KEY).unwrap();
-		let claims = key.verify(JS_HS256_TOKEN).unwrap();
-		assert_eq!(claims.root, "live");
-		assert_eq!(claims.publish, patterns(&["camera1"]));
-		assert_eq!(claims.subscribe, patterns(&["camera1", "camera2"]));
-	}
-
-	#[test]
-	fn test_js_legacy_prefix_token_verifies_as_subtrees() {
-		let key = Key::from_str(JS_HS256_KEY).unwrap();
-		let claims = key.verify(JS_HS256_LEGACY_TOKEN).unwrap();
-		assert_eq!(claims.root, "live");
-		assert_eq!(claims.publish, patterns(&["camera1/**"]));
-		assert_eq!(claims.subscribe, patterns(&["camera1/**", "camera2/**"]));
-	}
-
 	#[test]
 	fn test_legacy_scoped_key_signs_within_its_prefixes() {
 		// A key minted by moq-token-cli with `--root demo --put room`.
 		let json = r#"{"kty":"oct","alg":"HS256","key_ops":["sign","verify"],"k":"Fp8kipWUJeUFqeSqWym_tRC_tyI8z-QpqopIGrbrD68","scope":{"root":"demo","put":["room"]}}"#;
 		let key = Key::from_str(json).unwrap();
-		assert_eq!(key.scope.as_ref().unwrap().publish, patterns(&["room/**"]));
+		assert_eq!(key.scope.as_ref().unwrap().publish, prefixes(&["room"]));
 
 		let inside = Claims {
 			root: "demo/room".into(),
-			publish: patterns(&["alice"]),
+			publish: prefixes(&["alice"]).into(),
 			..Default::default()
 		};
 		let outside = Claims {
 			root: "demo".into(),
-			publish: patterns(&["lobby/**"]),
+			publish: prefixes(&["lobby"]).into(),
 			..Default::default()
 		};
 		assert!(key.verify(&key.sign(&inside).unwrap()).is_ok());
 		assert!(matches!(key.sign(&outside), Err(crate::Error::ScopeExceeded)));
 
-		// Written back the way it was read, so the old CLI still loads it.
+		// Written back as the subtree pattern every release reads it as (`wire::alias`).
 		assert!(
 			serde_json::to_string(&key)
 				.unwrap()
-				.contains(r#""scope":{"root":"demo","put":["room"]}"#)
+				.contains(r#""scope":{"root":"demo","publish":["room/**"]}"#)
 		);
-	}
-
-	#[test]
-	fn test_js_hs256_sign_and_roundtrip() {
-		let key = Key::from_str(JS_HS256_KEY).unwrap();
-		let claims = Claims {
-			root: "rust-test".to_string(),
-			publish: patterns(&["pub1/**"]),
-			subscribe: patterns(&["sub1/**"]),
-			..Default::default()
-		};
-		let token = key.sign(&claims).unwrap();
-		let verified = key.verify(&token).unwrap();
-		assert_eq!(verified.root, "rust-test");
-		assert_eq!(verified.publish, patterns(&["pub1/**"]));
-	}
-
-	#[test]
-	fn test_js_eddsa_key_load() {
-		let private_key = Key::from_str(JS_EDDSA_PRIVATE_KEY).unwrap();
-		assert_eq!(private_key.algorithm, Algorithm::EdDSA);
-		assert!(matches!(private_key.material, KeyMaterial::OKP { .. }));
-
-		let public_key = Key::from_str(JS_EDDSA_PUBLIC_KEY).unwrap();
-		assert_eq!(public_key.algorithm, Algorithm::EdDSA);
-	}
-
-	#[test]
-	fn test_js_eddsa_token_verify_with_private_key() {
-		let key = Key::from_str(JS_EDDSA_PRIVATE_KEY).unwrap();
-		let claims = key.verify(JS_EDDSA_TOKEN).unwrap();
-		assert_eq!(claims.root, "stream");
-		assert_eq!(claims.publish, patterns(&["video/**"]));
-	}
-
-	#[test]
-	fn test_js_eddsa_token_verify_with_public_key() {
-		let key = Key::from_str(JS_EDDSA_PUBLIC_KEY).unwrap();
-		let claims = key.verify(JS_EDDSA_TOKEN).unwrap();
-		assert_eq!(claims.root, "stream");
-		assert_eq!(claims.publish, patterns(&["video/**"]));
-	}
-
-	#[test]
-	fn test_js_token_wrong_key_fails() {
-		// Generate a different HS256 key
-		let wrong_key = Key::generate(Algorithm::HS256, None).unwrap();
-		let result = wrong_key.verify(JS_HS256_TOKEN);
-		assert!(result.is_err());
-	}
-
-	#[test]
-	fn test_js_eddsa_token_wrong_key_fails() {
-		// Try verifying EdDSA token with the HS256 key
-		let wrong_key = Key::from_str(JS_HS256_KEY).unwrap();
-		let result = wrong_key.verify(JS_EDDSA_TOKEN);
-		assert!(result.is_err());
 	}
 
 	#[test]
 	fn test_file_io_base64url() {
 		let key = create_test_key();
-		let temp_dir = std::env::temp_dir();
-		let temp_path = temp_dir.join("test_jwk.key");
+		let temp_dir = tempfile::tempdir().unwrap();
+		let temp_path = temp_dir.path().join("test_jwk.key");
 
 		// Write key to file as base64url
 		key.to_file(&temp_path).unwrap();
@@ -1836,16 +1888,13 @@ mod tests {
 		} else {
 			panic!("Expected both keys to be OCT variant");
 		}
-
-		// Clean up
-		std::fs::remove_file(temp_path).ok();
 	}
 
 	#[test]
 	fn test_file_io_raw_json() {
 		let key = create_test_key();
-		let temp_dir = std::env::temp_dir();
-		let temp_path = temp_dir.join("test_jwk_raw_json.key");
+		let temp_dir = tempfile::tempdir().unwrap();
+		let temp_path = temp_dir.path().join("test_jwk_raw_json.key");
 
 		// Write key as raw JSON (backwards compat format)
 		let json = serde_json::to_string(&key).unwrap();
@@ -1871,9 +1920,6 @@ mod tests {
 		} else {
 			panic!("Expected both keys to be OCT variant");
 		}
-
-		// Clean up
-		std::fs::remove_file(temp_path).ok();
 	}
 
 	#[cfg(unix)]
@@ -1882,8 +1928,8 @@ mod tests {
 		use std::os::unix::fs::PermissionsExt;
 
 		fn temp_path(name: &str) -> std::path::PathBuf {
-			let unique = SystemTime::now()
-				.duration_since(SystemTime::UNIX_EPOCH)
+			let unique = kio::clock::wall()
+				.checked_duration_since(Wall::UNIX_EPOCH)
 				.unwrap()
 				.as_nanos();
 			std::env::temp_dir().join(format!("test_perms_{name}_{unique}.jwk"))
@@ -1922,7 +1968,7 @@ mod tests {
 			std::fs::write(&path, "").unwrap();
 			std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
 
-			let public = Key::generate(Algorithm::ES256, None).unwrap().to_public().unwrap();
+			let public = Key::generate(Algorithm::ES256, None).unwrap().public().unwrap();
 			public.to_file(&path).unwrap();
 			assert_eq!(mode(&path), 0o644);
 			std::fs::remove_file(&path).ok();

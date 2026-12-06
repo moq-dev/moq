@@ -3,23 +3,27 @@
  *
  * @module
  */
+
+import { Hacks } from "@moq/browser";
 import { Connection } from "@moq/net";
+import type { Level } from "@moq/ui";
 
-// https://bugzilla.mozilla.org/show_bug.cgi?id=1967793
-const isFirefox = navigator.userAgent.toLowerCase().includes("firefox");
+/** How well a feature works: natively, through a fallback, or not at all. */
+export type { Level };
 
-export type Level = "full" | "partial" | "none";
-
+/** Whether a codec decodes in hardware and in software. */
 export type Codec = {
 	hardware?: boolean; // undefined when we can't detect hardware acceleration
 	software: boolean;
 };
 
+/** Which audio codecs decode. */
 export type Audio = {
-	aac: boolean;
+	aac: Level;
 	opus: Level;
 };
 
+/** Which video codecs decode. */
 export type Video = {
 	h264: Codec;
 	h265: Codec;
@@ -28,6 +32,7 @@ export type Video = {
 	av1: Codec;
 };
 
+/** The full playback support report. */
 export type Full = {
 	webtransport: Level;
 	audio: {
@@ -76,7 +81,11 @@ async function videoDecoderSupported(codec: keyof typeof CODECS): Promise<Codec>
 	});
 
 	// We can't reliably detect hardware encoding on Firefox: https://github.com/w3c/webcodecs/issues/896
-	const unknown = isFirefox || hardware.config?.hardwareAcceleration !== "prefer-hardware";
+	const firefox = navigator.userAgent.match(/Firefox\/(\d+)/i)?.[1];
+	const unknown =
+		Hacks.isSafari ||
+		(firefox !== undefined && Number(firefox) < 143) ||
+		hardware.config?.hardwareAcceleration !== "prefer-hardware";
 
 	return {
 		hardware: unknown ? undefined : hardware.supported === true,
@@ -84,16 +93,18 @@ async function videoDecoderSupported(codec: keyof typeof CODECS): Promise<Codec>
 	};
 }
 
+/** Detect what this browser supports for playback. */
 export async function isSupported(): Promise<Full> {
 	return {
 		// Report "partial" when @moq/net forces the WebSocket fallback.
 		webtransport: Connection.isWebTransportSupported() ? "full" : "partial",
 		audio: {
 			decoding: {
-				aac: await audioDecoderSupported("aac"),
+				// The libav fallback decodes AAC only where it installs, which is wherever AudioDecoder is missing.
+				aac: (await audioDecoderSupported("aac")) ? "full" : globalThis.AudioDecoder ? "none" : "partial",
 				opus: (await audioDecoderSupported("opus")) ? "full" : "partial",
 			},
-			render: typeof AudioContext !== "undefined" && typeof AudioBufferSourceNode !== "undefined",
+			render: typeof AudioContext !== "undefined" && typeof AudioWorkletNode !== "undefined",
 		},
 		video: {
 			decoding:
@@ -106,7 +117,8 @@ export async function isSupported(): Promise<Full> {
 							av1: await videoDecoderSupported("av1"),
 						}
 					: undefined,
-			render: typeof OffscreenCanvas !== "undefined" && typeof CanvasRenderingContext2D !== "undefined",
+			render:
+				typeof HTMLCanvasElement !== "undefined" && document.createElement("canvas").getContext("2d") !== null,
 		},
 	};
 }

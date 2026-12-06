@@ -2,41 +2,55 @@ use std::{
 	collections::HashMap,
 	path::PathBuf,
 	sync::{
-		Arc, Mutex,
+		Arc, Mutex, PoisonError,
 		atomic::{AtomicU64, Ordering},
 	},
 	time::Duration,
 };
 
 use anyhow::Context;
+use futures::{FutureExt as _, StreamExt as _};
 use moq_net::origin;
-use moq_net::{Hop, stats::Tier};
+use moq_net::{Path, stats::Tier};
 use reqwest_middleware::ClientWithMiddleware;
-use tokio::task::AbortHandle;
+use std::num::NonZeroUsize;
+use std::task::Poll;
+
+use crate::critical::Child;
 use tracing::Instrument as _;
 use url::Url;
 
 use crate::auth;
 
+/// Dynamic cluster peer-list configuration.
+pub mod api;
+mod key;
+pub mod listen;
+
+pub(crate) use key::PeerKey;
+
 /// The request path prefix a LAN mesh dial presents, marking it as a peer rather
 /// than an ordinary publisher or viewer on the same listener.
 pub(crate) const CLUSTER_PATH: &str = "/.cluster";
 
-/// How often the relay re-checks an http(s) `--cluster-connect-api` endpoint. The
+/// How often the relay re-checks an http(s) `--cluster-api-url` endpoint. The
 /// HTTP cache middleware suppresses the actual network round-trip while the cached
 /// list is still fresh (per the response's `Cache-Control`), so this is the floor
 /// on responsiveness, not on origin load: a tighter `max-age` means more of these
 /// ticks turn into real conditional GETs.
 const CONNECT_API_POLL_INTERVAL: Duration = Duration::from_secs(30);
 
+/// How long a peer client's reconnect loop retries before the redial loop takes over,
+/// with a fresh socket.
+const PEER_RETRY: Duration = Duration::from_secs(10);
+
 /// One cluster peer to dial, as listed in [`Config::connect`] or returned
-/// by a `connect_api` endpoint.
+/// by an `api.url` endpoint.
 ///
 /// Accepts a URL string or an object with `url` plus
-/// policy: `cost` prices the link, `egress` declares this relay's own price to
-/// the peer, and `token` carries the peer's credential. `egress` defaults to
-/// `cost`; a different effective value is rejected until asymmetric routing
-/// lands. An object `token` behaves exactly like an inline `?jwt=` and is
+/// policy: `cost` prices the link, `token` carries the peer's credential, and
+/// `upstream` marks the link upstream, so it is never offered a route learned
+/// on another upstream link. An object `token` behaves exactly like an inline `?jwt=` and is
 /// redacted the same way. Unknown object fields are rejected, as is an object
 /// that sets policy while its `url` still carries `?cost=` or `?jwt=`.
 #[derive(Clone, PartialEq, Eq)]
@@ -44,8 +58,8 @@ const CONNECT_API_POLL_INTERVAL: Duration = Duration::from_secs(30);
 pub struct Peer {
 	url: String,
 	cost: Option<u64>,
-	egress: Option<u64>,
 	token: Option<String>,
+	upstream: bool,
 }
 
 impl std::fmt::Debug for Peer {
@@ -56,8 +70,8 @@ impl std::fmt::Debug for Peer {
 		f.debug_struct("Peer")
 			.field("url", &url.as_ref().map(moq_tokio::RedactedUrl::new))
 			.field("cost", &self.cost)
-			.field("egress", &self.egress)
 			.field("token", &self.token.as_ref().map(|_| "..."))
+			.field("upstream", &self.upstream)
 			.finish()
 	}
 }
@@ -68,8 +82,8 @@ impl Peer {
 		Self {
 			url: url.into(),
 			cost: None,
-			egress: None,
 			token: None,
+			upstream: false,
 		}
 	}
 
@@ -84,15 +98,15 @@ impl Peer {
 		self.cost
 	}
 
-	/// What this relay declares in SETUP as its own price toward the peer.
-	/// Defaults to [`Self::cost`]; anything else is rejected for now.
-	pub fn egress(&self) -> Option<u64> {
-		self.egress
-	}
-
 	/// The peer's credential, replacing an inline `?jwt=`.
 	pub fn token(&self) -> Option<&str> {
 		self.token.as_deref()
+	}
+
+	/// Whether the link is upstream: it is never offered a route learned on
+	/// another upstream link.
+	pub fn upstream(&self) -> bool {
+		self.upstream
 	}
 
 	/// Price the link this peer is dialed on.
@@ -101,15 +115,15 @@ impl Peer {
 		self
 	}
 
-	/// Declare this relay's own price toward the peer. Must match the cost.
-	pub fn with_egress(mut self, egress: u64) -> Self {
-		self.egress = Some(egress);
-		self
-	}
-
 	/// Present this credential instead of an inline `?jwt=`.
 	pub fn with_token(mut self, token: impl Into<String>) -> Self {
 		self.token = Some(token.into());
+		self
+	}
+
+	/// Mark the link upstream.
+	pub fn with_upstream(mut self, upstream: bool) -> Self {
+		self.upstream = upstream;
 		self
 	}
 }
@@ -132,9 +146,9 @@ struct PeerObject {
 	#[serde(default)]
 	cost: Option<u64>,
 	#[serde(default)]
-	egress: Option<u64>,
-	#[serde(default)]
 	token: Option<String>,
+	#[serde(default)]
+	upstream: bool,
 }
 
 /// A bare string is the URL form; a map is the object form. Dispatching on the
@@ -151,7 +165,7 @@ impl<'de> serde::Deserialize<'de> for Peer {
 			type Value = Peer;
 
 			fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-				f.write_str("a peer URL string or an object with url, cost, egress, token")
+				f.write_str("a peer URL string or an object with url, cost, token, upstream")
 			}
 
 			fn visit_str<E: serde::de::Error>(self, url: &str) -> Result<Peer, E> {
@@ -164,8 +178,8 @@ impl<'de> serde::Deserialize<'de> for Peer {
 				Ok(Peer {
 					url: object.url,
 					cost: object.cost,
-					egress: object.egress,
 					token: object.token,
+					upstream: object.upstream,
 				})
 			}
 		}
@@ -179,7 +193,7 @@ impl serde::Serialize for Peer {
 	where
 		S: serde::Serializer,
 	{
-		if self.cost.is_none() && self.egress.is_none() && self.token.is_none() {
+		if self.cost.is_none() && self.token.is_none() && !self.upstream {
 			return serializer.serialize_str(&self.url);
 		}
 		use serde::ser::SerializeStruct as _;
@@ -187,10 +201,10 @@ impl serde::Serialize for Peer {
 		if self.cost.is_some() {
 			len += 1;
 		}
-		if self.egress.is_some() {
+		if self.token.is_some() {
 			len += 1;
 		}
-		if self.token.is_some() {
+		if self.upstream {
 			len += 1;
 		}
 		let mut state = serializer.serialize_struct("Peer", len)?;
@@ -198,21 +212,23 @@ impl serde::Serialize for Peer {
 		if let Some(cost) = &self.cost {
 			state.serialize_field("cost", cost)?;
 		}
-		if let Some(egress) = &self.egress {
-			state.serialize_field("egress", egress)?;
-		}
 		if let Some(token) = &self.token {
 			state.serialize_field("token", token)?;
+		}
+		if self.upstream {
+			state.serialize_field("upstream", &true)?;
 		}
 		state.end()
 	}
 }
 
-/// One peer's stable identity and the dial-affecting configuration currently
-/// supplied by a discovery source.
+/// One peer's stable identity and the dial configuration currently supplied by
+/// a discovery source.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DialTarget {
-	key: String,
+	key: PeerKey,
+	/// Never carries `?jwt=`: the credential is [`Self::token`], presented through the
+	/// connection's live tokens so a rotation reaches the running session.
 	url: Url,
 	/// Extra candidates after [`Self::url`], in dial order. Empty for a
 	/// static or API peer, which has one address.
@@ -223,9 +239,36 @@ struct DialTarget {
 	/// Present the mDNS credential on `/.cluster/<credential>` and skip
 	/// [`Config::token`]. LAN only.
 	lan: bool,
+	/// Never offer this peer a route learned on another upstream link.
+	upstream: bool,
+	/// The peer's own credential, from an inline `?jwt=` or an object `token`,
+	/// which [`Config::token`] never overrides.
+	token: Option<String>,
 }
 
 impl DialTarget {
+	/// Whether `other` dials the same session as this, differing at most in its
+	/// [`token`](Self::token), which a live session renews rather than redials.
+	fn same_dial(&self, other: &Self) -> bool {
+		let Self {
+			key,
+			url,
+			urls,
+			cost,
+			fingerprint,
+			lan,
+			upstream,
+			token: _,
+		} = self;
+		*key == other.key
+			&& *url == other.url
+			&& *urls == other.urls
+			&& *cost == other.cost
+			&& *fingerprint == other.fingerprint
+			&& *lan == other.lan
+			&& *upstream == other.upstream
+	}
+
 	/// Parse a bare peer URL, keeping its inline `?cost=` / `?jwt=`.
 	#[cfg(test)]
 	fn parse(peer: &str) -> anyhow::Result<Self> {
@@ -235,48 +278,48 @@ impl DialTarget {
 	/// Normalize a configured [`Peer`] into dial state. A bare URL keeps its
 	/// inline `?cost=` / `?jwt=`; an object carries policy in its fields instead.
 	/// Mixing the two (object policy plus URL params) is rejected rather than
-	/// given a precedence a migration could silently get wrong. `egress`
-	/// defaults to `cost`; anything else is rejected, never ignored.
+	/// given a precedence a migration could silently get wrong.
 	fn from_peer(peer: &Peer) -> anyhow::Result<Self> {
 		let mut url = peer_url(&peer.url)?;
+		// Spellings that share a key dial alike, so they never conflict.
+		key::normalize(&mut url);
 		let has_cost = url.query_pairs().any(|(key, _)| key == "cost");
-		let has_jwt = url.query_pairs().any(|(key, value)| key == "jwt" && !value.is_empty());
-		if peer.cost.is_some() || peer.egress.is_some() {
+		// An empty `?jwt=` counts as absent, as `moq auth serve` reads it.
+		let inline = url
+			.query_pairs()
+			.find(|(key, value)| key == "jwt" && !value.is_empty())
+			.map(|(_, value)| value.into_owned());
+		let has_jwt = inline.is_some();
+		if url.query_pairs().any(|(key, _)| key == "jwt") {
+			strip_jwt(&mut url);
+		}
+		if peer.cost.is_some() {
 			anyhow::ensure!(
 				!has_cost,
-				"cluster peer sets cost/egress alongside a URL ?cost=; use one or the other"
+				"cluster peer sets cost alongside a URL ?cost=; use one or the other"
 			);
 		}
-		let token = peer.token.as_deref().filter(|token| !token.is_empty());
+		let token = peer.token.clone().filter(|token| !token.is_empty());
 		if token.is_some() {
 			anyhow::ensure!(
 				!has_jwt,
 				"cluster peer sets token alongside a URL ?jwt=; use one or the other"
 			);
 		}
-		let cost = peer.cost.or(take_cost(&mut url)?);
-		// An unpriced link costs 1 (see `moq_net::Client::with_cost`), so `egress`
-		// alone is symmetric only at that price.
-		let charged = cost.unwrap_or(1);
 		anyhow::ensure!(
-			peer.egress.unwrap_or(charged) == charged,
-			"cluster peer sets egress different from cost; asymmetric costs are not supported yet"
+			peer.cost != Some(0),
+			"cluster peer sets a cost of 0; a link costs at least 1, the price of an unpriced link"
 		);
-		if let Some(token) = token {
-			url.query_pairs_mut().append_pair("jwt", token);
-		}
-		let key = {
-			let mut identity = url.clone();
-			identity.set_query(None);
-			identity.into()
-		};
+		let cost = peer.cost.or(take_cost(&mut url)?);
 		Ok(Self {
-			key,
+			key: PeerKey::canonicalize(&peer.url),
 			url,
 			urls: Vec::new(),
 			cost,
 			fingerprint: None,
 			lan: false,
+			upstream: peer.upstream,
+			token: token.or(inline),
 		})
 	}
 
@@ -290,7 +333,6 @@ impl DialTarget {
 	}
 
 	/// A LAN peer's advertised addresses, each carrying that peer's credential.
-	#[cfg(feature = "cluster-lan")]
 	fn from_lan_peer(peer: &moq_tokio::mdns::Peer) -> anyhow::Result<Self> {
 		let mut urls = peer.urls();
 		anyhow::ensure!(!urls.is_empty(), "peer advertised no reachable address");
@@ -305,12 +347,14 @@ impl DialTarget {
 			url.set_path(&format!("{CLUSTER_PATH}/{}", peer.credential));
 		}
 		Ok(Self {
-			key: canonicalize_peer_key(&peer.id),
+			key: PeerKey::canonicalize(&peer.id),
 			url: urls[0].clone(),
 			urls,
 			cost,
 			fingerprint: peer.fingerprint.clone(),
 			lan: true,
+			upstream: false,
+			token: None,
 		})
 	}
 }
@@ -318,14 +362,10 @@ impl DialTarget {
 /// Parse a complete dynamic peer list before mutating the live dial set. A bad
 /// entry or conflicting duplicate rejects the whole update, preserving the
 /// last-known-good topology.
-fn parse_peer_list(list: Vec<Peer>, node: Option<&str>) -> anyhow::Result<HashMap<String, DialTarget>> {
-	let self_key = node.map(canonicalize_peer_key);
+fn parse_peer_list(list: Vec<Peer>) -> anyhow::Result<HashMap<PeerKey, DialTarget>> {
 	let mut desired = HashMap::new();
 	for (index, peer) in list.into_iter().enumerate() {
 		let target = DialTarget::from_peer(&peer).with_context(|| format!("invalid peer at index {index}"))?;
-		if Some(&target.key) == self_key.as_ref() {
-			continue;
-		}
 		if let Some(previous) = desired.insert(target.key.clone(), target.clone())
 			&& previous != target
 		{
@@ -336,7 +376,7 @@ fn parse_peer_list(list: Vec<Peer>, node: Option<&str>) -> anyhow::Result<HashMa
 }
 
 /// A mechanism that wants a dial kept alive. A single peer can be wanted by more
-/// than one at once (e.g. found on the LAN *and* listed by `--cluster-connect-api`), so
+/// than one at once (e.g. found on the LAN *and* listed by `--cluster-api-url`), so
 /// [`DialEntry`] tracks a set of these and only tears the dial down when the last
 /// one releases it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -344,12 +384,11 @@ enum DialSource {
 	/// Seeded from `--cluster-connect`. Never released, so the dial retries forever
 	/// (operator intent says "always dial").
 	Static,
-	/// Supplied by `--cluster-connect-api`. Released when a fetched peer list no
+	/// Supplied by `--cluster-api-url`. Released when a fetched peer list no
 	/// longer contains the peer.
 	Api,
 	/// Discovered on the LAN via mDNS (`--cluster-lan`). Released as soon as the
 	/// advertisement goes away.
-	#[cfg(feature = "cluster-lan")]
 	Mdns,
 }
 
@@ -358,7 +397,6 @@ enum DialSource {
 struct DialSources {
 	seeded: Option<DialTarget>,
 	api: Option<DialTarget>,
-	#[cfg(feature = "cluster-lan")]
 	mdns: Option<DialTarget>,
 }
 
@@ -367,7 +405,6 @@ impl DialSources {
 		match source {
 			DialSource::Static => self.seeded.as_ref(),
 			DialSource::Api => self.api.as_ref(),
-			#[cfg(feature = "cluster-lan")]
 			DialSource::Mdns => self.mdns.as_ref(),
 		}
 	}
@@ -376,7 +413,6 @@ impl DialSources {
 		match source {
 			DialSource::Static => self.seeded = Some(target),
 			DialSource::Api => self.api = Some(target),
-			#[cfg(feature = "cluster-lan")]
 			DialSource::Mdns => self.mdns = Some(target),
 		}
 	}
@@ -385,7 +421,6 @@ impl DialSources {
 		match source {
 			DialSource::Static => self.seeded = None,
 			DialSource::Api => self.api = None,
-			#[cfg(feature = "cluster-lan")]
 			DialSource::Mdns => self.mdns = None,
 		}
 	}
@@ -394,92 +429,123 @@ impl DialSources {
 	/// first: operator intent, then the API list, then LAN discovery, whose
 	/// targets come and go on their own.
 	fn fallback(&self) -> Option<(DialSource, &DialTarget)> {
-		let fallback = self
-			.seeded
+		self.seeded
 			.as_ref()
 			.map(|target| (DialSource::Static, target))
-			.or_else(|| self.api.as_ref().map(|target| (DialSource::Api, target)));
-		#[cfg(feature = "cluster-lan")]
-		let fallback = fallback.or_else(|| self.mdns.as_ref().map(|target| (DialSource::Mdns, target)));
-		fallback
+			.or_else(|| self.api.as_ref().map(|target| (DialSource::Api, target)))
+			.or_else(|| self.mdns.as_ref().map(|target| (DialSource::Mdns, target)))
 	}
 }
+
+/// A peer's own [`DialTarget::token`], which its dial task follows live.
+type PeerToken = tokio::sync::watch::Receiver<Option<String>>;
 
 /// One entry in [`DialMap`].
 struct DialEntry {
-	handle: AbortHandle,
+	/// The live dial, or a finished one's stale key, which names nothing.
+	task: kio::TaskKey,
 	sources: DialSources,
 	active: DialSource,
+	/// The active target's token, which the live dial presents.
+	token: tokio::sync::watch::Sender<Option<String>>,
 }
 
-/// Map of in-flight cluster dials, keyed by canonical peer identity. Cloneable: the inner
-/// map is shared via `Arc<Mutex<_>>` so the discovery tasks and the static-seed
-/// phase write to the same set of entries.
-#[derive(Clone, Default)]
-struct DialMap {
-	inner: Arc<Mutex<HashMap<String, DialEntry>>>,
-}
-
-impl DialMap {
-	/// True if `peer` is already being dialed.
-	fn contains(&self, peer: &str) -> bool {
-		self.inner.lock().expect("dial map poisoned").contains_key(peer)
+impl DialEntry {
+	/// Make `to` the live dial's target in place of `from`: a token-only change
+	/// reaches the running dial, and anything else replaces it.
+	fn switch<T>(
+		&mut self,
+		tasks: &mut kio::Tasks<T>,
+		from: &DialTarget,
+		to: DialTarget,
+		dial: &mut impl FnMut(DialTarget, PeerToken) -> T,
+	) {
+		if *from == to {
+			return;
+		}
+		self.token.send_replace(to.token.clone());
+		if !from.same_dial(&to) {
+			tasks.remove(self.task);
+			self.task = tasks.insert(dial(to, self.token.subscribe()));
+		}
 	}
+}
 
-	/// Record an already-spawned dial under `source`. If the source is redundant,
-	/// abort its task instead of leaking a second session.
-	fn insert(&self, target: DialTarget, handle: AbortHandle, source: DialSource) {
-		let mut handle = Some(handle);
-		self.upsert(target, source, &mut |_| handle.take().expect("dial handle used once"));
-		if let Some(handle) = handle {
-			handle.abort();
+/// The in-flight cluster dials, keyed by canonical peer identity, and the tasks
+/// running them. A replaced or released dial's task is removed, which cancels it,
+/// and dropping the map cancels them all.
+///
+/// Generic over the dial task so tests can stand in a placeholder.
+struct DialMap<T> {
+	/// This relay's own [`Config::node`], which no source may dial.
+	own: Option<PeerKey>,
+	entries: HashMap<PeerKey, DialEntry>,
+	tasks: kio::Tasks<T>,
+}
+
+impl<T> DialMap<T> {
+	/// An empty dial set that refuses to dial `own`.
+	fn new(own: Option<PeerKey>) -> Self {
+		Self {
+			own,
+			entries: HashMap::new(),
+			tasks: kio::Tasks::new(),
 		}
 	}
 
-	/// Add or update one source's target, replacing the live dial only when that
-	/// source already owns it. Other sources retain their latest target as a
-	/// fallback without changing the first source's active configuration.
-	fn upsert<F>(&self, target: DialTarget, source: DialSource, spawn: &mut F)
-	where
-		F: FnMut(DialTarget) -> AbortHandle,
-	{
-		let mut map = self.inner.lock().expect("dial map poisoned");
-		if let Some(entry) = map.get_mut(&target.key) {
-			let replace = entry.active == source && entry.sources.get(source) != Some(&target);
+	/// True if `peer` is already being dialed.
+	fn contains(&self, peer: &PeerKey) -> bool {
+		self.entries.contains_key(peer)
+	}
+
+	/// Add or update one source's target, changing the live dial only when that
+	/// source already owns it: a token-only change renews the running session's
+	/// credential, and any other change replaces the dial. Other sources retain their
+	/// latest target as a fallback without changing the first source's active
+	/// configuration. `dial` builds the task for a target that needs one, following
+	/// the peer's token. This relay's own node is skipped, so a peer list shared by
+	/// every node can name it.
+	fn upsert(&mut self, target: DialTarget, source: DialSource, dial: &mut impl FnMut(DialTarget, PeerToken) -> T) {
+		if self.own.as_ref() == Some(&target.key) {
+			tracing::debug!(peer = %target.key, ?source, "skipping this relay's own node");
+			return;
+		}
+		if let Some(entry) = self.entries.get_mut(&target.key) {
+			let previous = entry.sources.get(source).cloned();
 			entry.sources.set(source, target.clone());
-			if replace {
-				entry.handle.abort();
-				entry.handle = spawn(target);
+			if entry.active == source
+				&& let Some(previous) = previous
+			{
+				entry.switch(&mut self.tasks, &previous, target, dial);
 			}
 			return;
 		}
 
 		let key = target.key.clone();
-		let handle = spawn(target.clone());
+		let token = tokio::sync::watch::Sender::new(target.token.clone());
+		let task = self.tasks.insert(dial(target.clone(), token.subscribe()));
 		let mut sources = DialSources::default();
 		sources.set(source, target);
-		map.insert(
+		self.entries.insert(
 			key,
 			DialEntry {
-				handle,
+				task,
 				sources,
 				active: source,
+				token,
 			},
 		);
 	}
 
 	/// Release one source. If it owned the live dial, switch to a remaining
 	/// source's latest target or abandon the peer when no source remains.
-	fn release<F>(&self, peer: &str, source: DialSource, spawn: &mut F)
-	where
-		F: FnMut(DialTarget) -> AbortHandle,
-	{
-		let mut map = self.inner.lock().expect("dial map poisoned");
-		let Some(entry) = map.get_mut(peer) else { return };
-		if entry.sources.get(source).is_none() {
+	fn release(&mut self, peer: &PeerKey, source: DialSource, dial: &mut impl FnMut(DialTarget, PeerToken) -> T) {
+		let Some(entry) = self.entries.get_mut(peer) else {
 			return;
-		}
-		let active_target = entry.sources.get(source).cloned();
+		};
+		let Some(active_target) = entry.sources.get(source).cloned() else {
+			return;
+		};
 		entry.sources.clear(source);
 		if entry.active != source {
 			return;
@@ -488,73 +554,223 @@ impl DialMap {
 		if let Some((next_source, next_target)) = entry.sources.fallback() {
 			let next_target = next_target.clone();
 			entry.active = next_source;
-			if active_target.as_ref() != Some(&next_target) {
-				entry.handle.abort();
-				entry.handle = spawn(next_target);
-			}
+			entry.switch(&mut self.tasks, &active_target, next_target, dial);
 			return;
 		}
 
-		let entry = map.remove(peer).expect("entry exists");
-		entry.handle.abort();
+		if let Some(entry) = self.entries.remove(peer) {
+			self.tasks.remove(entry.task);
+		}
 	}
 
 	/// Reconcile the API source against `desired`, including changes to a peer's
-	/// dial-affecting URL or link cost while its canonical identity stays fixed.
-	fn reconcile_api<F>(&self, desired: &HashMap<String, DialTarget>, mut spawn: F)
-	where
-		F: FnMut(DialTarget) -> AbortHandle,
-	{
+	/// URL, link cost, or token while its canonical identity stays fixed.
+	fn reconcile_api(
+		&mut self,
+		desired: &HashMap<PeerKey, DialTarget>,
+		dial: &mut impl FnMut(DialTarget, PeerToken) -> T,
+	) {
 		for target in desired.values() {
-			self.upsert(target.clone(), DialSource::Api, &mut spawn);
+			self.upsert(target.clone(), DialSource::Api, dial);
 		}
 
-		let removed: Vec<String> = self
-			.inner
-			.lock()
-			.expect("dial map poisoned")
+		let removed: Vec<PeerKey> = self
+			.entries
 			.iter()
 			.filter(|(peer, entry)| entry.sources.api.is_some() && !desired.contains_key(*peer))
 			.map(|(peer, _)| peer.clone())
 			.collect();
 		for peer in removed {
-			self.release(&peer, DialSource::Api, &mut spawn);
+			self.release(&peer, DialSource::Api, dial);
 		}
+	}
+}
+
+/// A change to the dial set from a peer source running beside the dials, which
+/// [`Mesh`] applies on its own poll: the sources cannot reach the [`DialMap`]
+/// whose task set is polling them.
+enum DialCommand {
+	/// The latest valid `--cluster-api-url` peer list.
+	Api(HashMap<PeerKey, DialTarget>),
+	/// A LAN peer this node should dial appeared or changed.
+	Found(DialTarget),
+	/// A LAN peer's advertisement went away, by canonical key.
+	Lost(PeerKey),
+}
+
+/// Where the peer sources queue their [`DialCommand`]s.
+type DialCommands = Arc<kio::Queue<DialCommand>>;
+
+/// Every dial task and QUIC client the cluster dials peers with, so
+/// [`Cluster::close`] can end each link and send the peer its close before the
+/// runtime stops: a dropped QUIC link only queues the close, and the peer then
+/// keeps the link and its routes until its idle timeout.
+#[derive(Clone)]
+struct Dialers {
+	state: Arc<Mutex<DialersPhase>>,
+	/// Set on close. Each dial task holds a receiver, so [`watch::Sender::closed`]
+	/// waits for every one of them to end.
+	///
+	/// [`watch::Sender::closed`]: tokio::sync::watch::Sender::closed
+	stop: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+enum DialersPhase {
+	/// Boxed: kio's sim build adds a `Vec` to `Tasks`, so inline it would dwarf `Closing`.
+	Open(Box<DialersState>),
+	/// Closed, which refuses any further dial. The shutdown the first close
+	/// started, which every close awaits, so none returns before it is done.
+	Closing(futures::future::Shared<futures::future::BoxFuture<'static, ()>>),
+}
+
+struct DialersState {
+	clients: HashMap<u64, moq_tokio::Client>,
+	next: u64,
+	/// The closes of clients whose [`Held`] guard dropped, polled by
+	/// [`Started::run`] and drained by the shutdown.
+	closing: kio::Tasks<Child<()>>,
+}
+
+impl DialersState {
+	fn new() -> Self {
+		Self {
+			clients: HashMap::new(),
+			next: 0,
+			closing: kio::Tasks::new(),
+		}
+	}
+}
+
+impl Dialers {
+	fn new() -> Self {
+		Self {
+			state: Arc::new(Mutex::new(DialersPhase::Open(Box::new(DialersState::new())))),
+			stop: Arc::new(tokio::sync::watch::Sender::new(false)),
+		}
+	}
+
+	fn lock(&self) -> std::sync::MutexGuard<'_, DialersPhase> {
+		self.state.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+
+	/// Keep `client` until [`Self::close`].
+	fn insert(&self, client: &moq_tokio::Client) -> anyhow::Result<u64> {
+		let mut phase = self.lock();
+		let DialersPhase::Open(state) = &mut *phase else {
+			anyhow::bail!("cluster closed");
+		};
+		let id = state.next;
+		state.next += 1;
+		state.clients.insert(id, client.clone());
+		Ok(id)
+	}
+
+	/// Keep `client` until [`Self::close`] or until the guard drops, which queues its
+	/// close for [`Self::poll_closing`].
+	fn hold(&self, client: &moq_tokio::Client) -> anyhow::Result<Held> {
+		Ok(Held {
+			id: self.insert(client)?,
+			dialers: self.clone(),
+		})
+	}
+
+	/// Run one dial task until it ends or [`Self::close`] stops it.
+	async fn supervise(&self, dial: impl std::future::Future<Output = ()>) {
+		let mut stop = self.stop.subscribe();
+		tokio::select! {
+			// First, so a dial spawned just before the close never starts.
+			biased;
+			_ = stop.wait_for(|stopped| *stopped) => {}
+			() = dial => {}
+		}
+	}
+
+	/// Advance the closes of clients whose guard dropped. Never resolves the dials'
+	/// lifetime: an empty set is only drained for now.
+	fn poll_closing(&self, waiter: &kio::Waiter) {
+		if let DialersPhase::Open(state) = &mut *self.lock() {
+			let _ = state.closing.poll_each(waiter, |_, res| {
+				if let Err(err) = res {
+					tracing::warn!(%err, "cluster client close failed");
+				}
+			});
+		}
+	}
+
+	/// Stop every dial task and close every client, including those a dropped
+	/// guard is still closing, and refuse further dials.
+	async fn close(&self) {
+		let closing = {
+			let mut phase = self.lock();
+			match &mut *phase {
+				DialersPhase::Closing(closing) => closing.clone(),
+				DialersPhase::Open(state) => {
+					let state = std::mem::replace(&mut **state, DialersState::new());
+					let closing = Self::shutdown(state, self.stop.clone()).boxed().shared();
+					*phase = DialersPhase::Closing(closing.clone());
+					closing
+				}
+			}
+		};
+		closing.await;
+	}
+
+	async fn shutdown(state: DialersState, stop: Arc<tokio::sync::watch::Sender<bool>>) {
+		stop.send_replace(true);
+		let DialersState {
+			clients, mut closing, ..
+		} = state;
+		futures::future::join_all(clients.into_values().map(moq_tokio::Client::close)).await;
+		kio::wait(|waiter| closing.poll_each(waiter, |_, _| {})).await;
+		// Each stopped task dropped its link, which ends a non-QUIC one.
+		stop.closed().await;
+	}
+}
+
+/// A dial's claim on its client in [`Dialers`].
+struct Held {
+	dialers: Dialers,
+	id: u64,
+}
+
+impl Drop for Held {
+	fn drop(&mut self) {
+		let mut phase = self.dialers.lock();
+		// Already taken by `Dialers::close`, which closes the client itself.
+		let DialersPhase::Open(state) = &mut *phase else {
+			return;
+		};
+		let Some(client) = state.clients.remove(&self.id) else {
+			return;
+		};
+		state.closing.push(Child::new("cluster client close", client.close()));
 	}
 }
 
 /// Configuration for relay clustering.
 ///
-/// [`Self::connect`] / [`Self::connect_api`] list peers to dial, and
+/// [`Self::connect`] / [`Self::api`] list peers to dial, and
 /// [`Self::node`] is this relay's own URL (identity). A relay only dials peers
 /// configured here or found on the LAN; it never dials a URL learned from an
 /// announcement.
 ///
-/// Hop-based routing on broadcasts prevents announcement loops regardless of topology.
+/// A relay drops any route that names it, so announcements never loop whatever the
+/// topology: a moq-lite-07 route names each relay it crossed, and older versions
+/// carry that hop list on each broadcast.
 #[serde_with::serde_as]
-#[derive(usage::Args, Clone, Debug, serde::Serialize, serde::Deserialize, Default)]
+#[derive(usage_rs::Args, Clone, Debug, serde::Serialize, serde::Deserialize, Default)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde_with::skip_serializing_none]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Config {
-	/// Fixed origin (hop) id for this relay, identifying it in the hop chains
-	/// carried on each broadcast for loop detection and shortest-path routing.
+	/// Legacy: longest hop path accepted or forwarded on moq-lite-03 to 06, from 1 to 32
+	/// (default 32).
 	///
-	/// Unset (the default) picks a fresh random id on every start. Set it to give
-	/// a node a stable identity across restarts. Must be non-zero and below 2^62
-	/// (the wire varint limit); an out-of-range value errors at startup. Keep it
-	/// below 2^53 for compatibility with older `@moq/lite` JS clients, which
-	/// decode hop ids as a `u53` and reject anything larger.
-	#[usage(
-		name = "cluster-id",
-		long = "cluster-id",
-		env = "MOQ_CLUSTER_ID",
-		setting = "cluster.id"
-	)]
-	pub id: Option<u64>,
-
-	/// Longest hop path accepted or forwarded, from 1 to 32 (default 32).
+	/// Also bounds moq-transport's MoQ Cluster extension. A moq-lite-07 route stops at
+	/// 32 nodes whatever this is, so the setting leaves with moq-lite-06. Until then, a
+	/// moq-lite-07 route that crossed in from moq-lite-06 is dropped when the chain it
+	/// carries, plus its publisher, is longer than this.
 	#[usage(
 		name = "cluster-max-hops",
 		long = "cluster-max-hops",
@@ -564,18 +780,18 @@ pub struct Config {
 	pub max_hops: Option<usize>,
 
 	/// Connect to one or more other cluster nodes. Each entry is a full URL, e.g.
-	/// `https://host/?jwt=TOKEN`, or an object with `url`, `cost`, `egress`,
-	/// and `token`; see [`Peer`]. A bare host or `host:port` is refused; pass the
+	/// `https://host/?jwt=TOKEN`, or an object with `url`, `cost`,
+	/// `token`, and `upstream`. A bare host or `host:port` is refused; pass the
 	/// full URL instead. Accepts a comma-separated list on the CLI or repeat the
 	/// flag; in config files use a TOML array of URLs and/or objects.
 	///
 	/// A `?cost=N` query param (or object `cost`) prices the link (moq-lite-06+):
 	/// every announcement crossing it adds `N` to its route cost, so routing
-	/// prefers cheap paths over short ones. Use `0` for a same-datacenter sibling
-	/// and something large for a metered backbone; an unpriced link costs 1,
-	/// which reproduces plain hop counting. The param is consumed by this relay,
-	/// not sent to the peer. Object `egress` defaults to `cost`; anything else is
-	/// rejected until asymmetric routing lands.
+	/// prefers cheap paths over short ones. The minimum and the price of an
+	/// unpriced link is 1, which reproduces plain hop counting: use it for a
+	/// same-datacenter sibling and something large for a metered backbone. A
+	/// cost of 0 is refused. The param is consumed by this relay, not sent to the
+	/// peer.
 	#[usage(
 		name = "cluster-connect",
 		long = "cluster-connect",
@@ -586,43 +802,35 @@ pub struct Config {
 	#[serde_as(as = "serde_with::OneOrMany<_>")]
 	pub connect: Vec<Peer>,
 
-	/// Fetch the list of peers to dial from HTTPS, loopback HTTP, or a local
-	/// file, refusing redirects, reloading at runtime without a restart. The source returns a JSON array
-	/// of peers: bare URL strings and/or objects with `url`, `cost`, `egress`,
-	/// and `token`, exactly as [`Self::connect`] accepts, e.g.
-	/// `["https://a.pop.example/?cost=1", {"url": "https://b.pop.example/", "cost": 2}]`.
-	/// An http(s) URL is re-checked on a fixed cadence, with caching, conditional revalidation
-	/// (`ETag` / `Last-Modified`), and stale-if-error handled by the shared HTTP
-	/// cache client, so the response's `Cache-Control` controls how often a real
-	/// fetch hits the endpoint; a local path is watched via OS filesystem
-	/// notifications (with a periodic re-check fallback). This relay's own
-	/// [`Self::node`] value, when set, is sent as a `?node=` query param so the
-	/// server can return this node's peers. The relay keeps the last good list if
-	/// a fetch fails. Composes with [`Self::connect`].
-	#[usage(
-		name = "cluster-connect-api",
-		long = "cluster-connect-api",
-		env = "MOQ_CLUSTER_CONNECT_API",
-		setting = "cluster.connect_api"
-	)]
-	pub connect_api: Option<String>,
+	/// Dynamic peer-list source and its independent server trust.
+	#[usage(flatten)]
+	pub api: api::Config,
 
-	/// PEM roots to use instead of system roots, verifying the
-	/// [`Self::connect_api`] URL's hostname. Mesh roots, fingerprints, insecure
-	/// mode, and hostname overrides never apply to the API.
+	#[usage(long = "cluster-connect-api", env = "MOQ_CLUSTER_CONNECT_API", hide = true)]
+	#[serde(skip)]
+	pub(crate) legacy_api: Option<String>,
 	#[usage(
-		name = "cluster-connect-api-tls-root",
 		long = "cluster-connect-api-tls-root",
 		env = "MOQ_CLUSTER_CONNECT_API_TLS_ROOT",
-		setting = "cluster.connect_api_tls_root"
+		hide = true
 	)]
-	#[usage(value_hint = usage::ValueHint::FilePath, extensions("pem", "crt", "cer"))]
-	#[serde(skip_serializing_if = "Vec::is_empty")]
-	#[serde_as(as = "serde_with::OneOrMany<_>")]
-	pub connect_api_tls_root: Vec<PathBuf>,
+	#[serde(skip)]
+	pub(crate) legacy_api_root: Vec<PathBuf>,
+	#[usage(skip)]
+	#[serde(rename = "connect_api", skip_serializing)]
+	pub(crate) removed_api: Option<serde::de::IgnoredAny>,
+	#[usage(skip)]
+	#[serde(rename = "connect_api_tls_root", skip_serializing)]
+	pub(crate) removed_api_root: Option<serde::de::IgnoredAny>,
+	#[usage(long = "cluster-id", env = "MOQ_CLUSTER_ID", hide = true)]
+	#[serde(skip)]
+	pub(crate) removed_id: Option<String>,
+	#[usage(skip)]
+	#[serde(rename = "id", skip_serializing)]
+	pub(crate) removed_id_toml: Option<serde::de::IgnoredAny>,
 
 	/// This relay's own externally-reachable URL (identity). Sent to
-	/// [`Self::connect_api`] as a `?node=` query param so the endpoint can return
+	/// `--cluster-api-url` as a `?node=` query param so the endpoint can return
 	/// this node's peers, and advertised over mDNS when LAN discovery is on. On
 	/// its own it neither opens nor accepts a connection.
 	#[usage(
@@ -633,30 +841,23 @@ pub struct Config {
 	)]
 	pub node: Option<String>,
 
-	/// Released spelling of the removed gossip discovery, kept so
-	/// [`Self::deprecated`] can refuse it. Any value, boolean or the older URL
-	/// form, is refused.
-	#[doc(hidden)]
-	#[usage(
-		name = "cluster-mesh",
-		long = "cluster-mesh",
-		env = "MOQ_CLUSTER_MESH",
-		setting = "cluster.mesh",
-		default_missing = "true",
-		num_args = 0..=1,
-		require_equals = true,
-		hide = true,
-	)]
-	#[serde(default, deserialize_with = "deserialize_bool_or_string")]
-	pub mesh: Option<String>,
+	/// The cluster's own QUIC listener (`[cluster.listen]`), requiring a client
+	/// certificate. Disabled unless `cluster.listen.bind` is set.
+	#[usage(flatten)]
+	#[serde(default)]
+	pub listen: listen::Config,
 
 	/// LAN discovery over mDNS (`[cluster.lan]`).
-	#[cfg(feature = "cluster-lan")]
 	#[usage(flatten)]
 	#[serde(default)]
 	pub lan: LanConfig,
 
-	/// JWT presented on outbound cluster dials, read from this file. Applied to
+	/// JWT presented on outbound cluster dials, read from this file and re-read
+	/// whenever it changes, so a rotated token reaches every live peer session
+	/// without a restart: in band where the session carries AUTH (moq-lite-07),
+	/// otherwise on a replacement session that takes over before the old one
+	/// drains. Only a token replaces the token: a file read empty, as a rewrite that
+	/// truncates first is mid-write, keeps the current one. Applied to
 	/// any static or API peer whose URL doesn't already carry a `?jwt=` and
 	/// whose object entry sets no `token`. An inline `?jwt=` or object `token`
 	/// provides a per-peer credential instead. LAN peers never receive it; they
@@ -670,7 +871,8 @@ pub struct Config {
 	pub token: Option<PathBuf>,
 
 	/// Billing tier label that cluster-peer (relay-to-relay) traffic records
-	/// stats under. Defaults to the unprefixed tier.
+	/// stats under: `/`-joined segments of ASCII letters, digits, `.`, `_`, and `-`.
+	/// Defaults to the unprefixed tier.
 	#[usage(
 		name = "cluster-tier",
 		long = "cluster-tier",
@@ -678,43 +880,64 @@ pub struct Config {
 		setting = "cluster.tier"
 	)]
 	pub tier: Option<String>,
-	/// Released spelling, kept so [`Self::deprecated`] can name that linger is gone.
-	#[doc(hidden)]
-	#[usage(skip)]
-	#[serde(with = "crate::duration::serde_option")]
-	pub linger: Option<std::time::Duration>,
-
-	#[usage(
-		name = "cluster-linger",
-		long = "cluster-linger",
-		env = "MOQ_CLUSTER_LINGER",
-		setting = "cluster.linger",
-		hide = true
-	)]
-	#[serde(default, rename = "__cli_linger", skip_serializing_if = "Option::is_none")]
-	linger_arg: Option<crate::duration::Duration>,
 }
 
 impl Config {
+	/// Whether this relay dials a static or API peer. A static list naming only this
+	/// relay dials nothing, so it runs standalone rather than as a mesh that finishes
+	/// at once.
+	pub(crate) fn dials_statics(&self) -> bool {
+		let own = self.node.as_deref().map(PeerKey::canonicalize);
+		self.connect
+			.iter()
+			.any(|peer| own.as_ref() != Some(&PeerKey::canonicalize(&peer.url)))
+			|| self.api.url.is_some()
+	}
+
+	/// Refuse a setting that only a dialed peer or API reads, set with none to read it.
+	pub(crate) fn check_dials(&self) -> anyhow::Result<()> {
+		anyhow::ensure!(
+			self.api.root.is_empty() || self.api.url.is_some(),
+			"--cluster-api-root requires --cluster-api-url"
+		);
+		anyhow::ensure!(
+			self.token.is_none() || self.dials_statics(),
+			"--cluster-token requires a peer to dial: --cluster-connect naming another relay, or --cluster-api-url (LAN peers never receive it)"
+		);
+		Ok(())
+	}
+
 	/// Released spellings this config was parsed from, each paired with what replaced it.
 	pub fn deprecated(&self) -> moq_tokio::cli::Deprecated {
 		let mut found = moq_tokio::cli::Deprecated::default();
-		if self.linger.is_some() || self.linger_arg.is_some() {
-			found.changed(
-				"--cluster-linger",
-				Some("MOQ_CLUSTER_LINGER"),
-				"(removed)",
-				"a broadcast closes as soon as its last publisher is lost",
+		if self.legacy_api.is_some() {
+			found.flag(
+				"--cluster-connect-api",
+				Some("MOQ_CLUSTER_CONNECT_API"),
+				"--cluster-api-url",
 			);
 		}
-		if self.mesh.is_some() {
-			found.changed(
-				"--cluster-mesh",
-				Some("MOQ_CLUSTER_MESH"),
-				"--cluster-connect or --cluster-connect-api",
-				"gossip discovery is removed; list every peer this relay dials",
+		if !self.legacy_api_root.is_empty() {
+			found.flag(
+				"--cluster-connect-api-tls-root",
+				Some("MOQ_CLUSTER_CONNECT_API_TLS_ROOT"),
+				"--cluster-api-root",
 			);
 		}
+		if self.removed_api.is_some() {
+			found.toml("[cluster] connect_api", "[cluster.api] url", None);
+		}
+		if self.removed_api_root.is_some() {
+			found.toml("[cluster] connect_api_tls_root", "[cluster.api] root", None);
+		}
+		const ID: &str = "the Hop ID is random on every start and nothing pins it";
+		if self.removed_id.is_some() {
+			found.removed("--cluster-id", Some("MOQ_CLUSTER_ID"), ID);
+		}
+		if self.removed_id_toml.is_some() {
+			found.toml("[cluster] id", "removed", Some(ID));
+		}
+
 		if self.connect.iter().any(|peer| is_legacy_peer(peer.url())) {
 			found.changed(
 				"--cluster-connect",
@@ -733,16 +956,15 @@ impl Config {
 /// so a rack or a home lab meshes with no seed list and no shared rendezvous.
 /// A LAN peer authenticates with its mDNS credential on `/.cluster/<credential>`
 /// and is never handed [`Config::token`].
-#[derive(usage::Args, Clone, Debug, serde::Serialize, serde::Deserialize, Default)]
+#[derive(usage_rs::Args, Clone, serde::Serialize, serde::Deserialize, Default)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde_with::skip_serializing_none]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
-#[cfg(feature = "cluster-lan")]
 pub struct LanConfig {
 	/// Enable mDNS discovery. Boolean flag: pass `--cluster-lan` (or `=true` /
 	/// `=false`). Advertises the listener fingerprint when the certificate was
-	/// generated or supplied in-memory, the [`Config::node`] URL when one
+	/// generated or supplied in-memory, the `--cluster-node` URL when one
 	/// is configured, and needs at least one of them.
 	#[usage(
 		name = "cluster-lan",
@@ -753,8 +975,8 @@ pub struct LanConfig {
 	)]
 	pub enabled: bool,
 
-	/// The shared key admitting a peer to the LAN mesh, as 64 hexadecimal
-	/// characters or a path to a file containing them.
+	/// A file holding the shared key admitting a peer to the LAN mesh, as 64
+	/// hexadecimal characters (`openssl rand -hex 32`).
 	///
 	/// Optional. Without it, anyone who can reach the listener joins, so leave
 	/// it unset only on networks you trust. With it, only peers that prove they
@@ -763,10 +985,10 @@ pub struct LanConfig {
 		name = "cluster-lan-secret",
 		long = "cluster-lan-secret",
 		env = "MOQ_CLUSTER_LAN_SECRET",
-		value_name = "HEX_OR_PATH",
 		setting = "cluster.lan.secret"
 	)]
-	pub secret: Option<String>,
+	#[usage(value_hint = usage_rs::ValueHint::FilePath)]
+	pub secret: Option<std::path::PathBuf>,
 
 	/// DNS-SD application this relay advertises under. Peers using a different
 	/// name never discover this one. Defaults to `default`, which moq-cli
@@ -782,7 +1004,17 @@ pub struct LanConfig {
 	pub app: Option<moq_tokio::mdns::App>,
 }
 
-#[cfg(feature = "cluster-lan")]
+impl std::fmt::Debug for LanConfig {
+	/// Redact an inline key: [`crate::Config::load`] traces the whole resolved config.
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("LanConfig")
+			.field("enabled", &self.enabled)
+			.field("secret", &self.secret.as_deref().map(moq_tokio::secret::Redacted))
+			.field("app", &self.app)
+			.finish()
+	}
+}
+
 impl LanConfig {
 	/// Reject a secret or app configured without the mesh that would read it.
 	pub fn validate(&self) -> anyhow::Result<()> {
@@ -831,27 +1063,52 @@ impl LanAdvertise {
 /// The per-advertisement credential [`Connection::authenticate`] checks on
 /// `/.cluster/<credential>`. Shared via `Arc` so clones taken before
 /// [`Cluster::start`] still see it.
-#[cfg(feature = "cluster-lan")]
 struct LanAuth {
 	credential: String,
 }
 
-/// Construction settings for a [`Cluster`]: identity, discovery, and the origin cache.
+/// Construction settings for a [`Cluster`]: identity, discovery, the origin cache,
+/// and stats publishing.
 ///
 /// The origin is built once from these, so cache settings cannot detach a handle
-/// taken after construction. Independent services ([`Cluster::with_client`],
-/// [`Cluster::with_stats`]) attach afterwards without rebuilding it.
+/// taken after construction, and the stats publisher joins the [`Driver`] from the
+/// start. Independent services ([`Cluster::with_connect`]) attach afterwards
+/// without rebuilding it.
 #[derive(Default)]
 #[non_exhaustive]
 pub struct Options {
+	/// Session limits for ordinary client sessions.
+	pub client: crate::limits::Client,
+	/// Session and QUIC limits for authenticated peers and outbound cluster links.
+	pub peer: crate::limits::Peer,
 	/// Cluster identity, peers, and discovery.
 	pub config: Config,
 
-	/// Shared group pool and per-track retention ceiling.
+	/// Shared group pool and per-track max age ceiling.
 	///
 	/// `None` uses an unbounded pool with the standard LRU window and no
-	/// media-timestamp ceiling.
+	/// max age ceiling.
 	pub cache: Option<crate::cache::Cache>,
+
+	/// Stats publishing on the cluster's origin. Disabled by default.
+	pub stats: crate::stats::Config,
+
+	/// Holds the stats publisher back until this resolves, or its sender drops, so a
+	/// relay serving beside the one it replaces announces the node's broadcast only once
+	/// that one is gone. `None` publishes from the start. Counters still accumulate
+	/// meanwhile, and the first publish carries them.
+	pub stats_hold: Option<tokio::sync::oneshot::Receiver<()>>,
+
+	/// The relay's drain, which every peer link this cluster dialed joins: once it
+	/// starts, each link stops redialing and sends its peer a GOAWAY, and the drain
+	/// holds it open until the peer leaves or the deadline passes. `None` closes
+	/// dialed links only on [`Cluster::close`].
+	pub shutdown: Option<crate::shutdown::Observer>,
+
+	/// What peer dials go from in place of real sockets, for tests on `kio::clock::sim`;
+	/// see [`moq_tokio::client::Sim`]. `None` dials over sockets.
+	#[cfg(feature = "test-support")]
+	pub sim: Option<moq_tokio::client::Sim>,
 }
 
 impl Options {
@@ -868,6 +1125,54 @@ impl Options {
 		self.cache = Some(cache);
 		self
 	}
+
+	/// Publish stats on the cluster's origin with this config.
+	pub fn with_stats(mut self, stats: crate::stats::Config) -> Self {
+		self.stats = stats;
+		self
+	}
+}
+
+/// The work a [`Cluster`] needs to serve: its origin's lifecycle driver, cache
+/// governor, and stats publisher. Returned by [`Cluster::new`].
+///
+/// Nothing runs on its own: poll it, or await [`run`](Self::run), for as long as the
+/// cluster serves. Dropping it tears the origin down, failing every later mutation.
+#[must_use = "the origin makes no progress unless its driver is polled"]
+pub struct Driver {
+	work: kio::Tasks<Child<()>>,
+}
+
+impl Driver {
+	/// Drive the cluster's work until all of it has finished, which the origin only
+	/// does once every owner of it is gone, or until any of it panics.
+	///
+	/// Resolves `Ok` once finished, or with the first panic as
+	/// `"<task> panicked: <message>"`, the error [`Relay::run`](crate::Relay::run)
+	/// exits with. Polling on after that keeps driving the rest.
+	pub fn poll(&mut self, waiter: &kio::Waiter) -> Poll<anyhow::Result<()>> {
+		let mut failed = None;
+		let poll = self.work.poll_each(waiter, |_, res| {
+			if let Err(err) = res {
+				failed.get_or_insert(err);
+			}
+		});
+		match failed {
+			Some(err) => Poll::Ready(Err(err)),
+			None => poll.map(Ok),
+		}
+	}
+
+	/// [`poll`](Self::poll) until it resolves.
+	pub async fn run(mut self) -> anyhow::Result<()> {
+		kio::wait(move |waiter| self.poll(waiter)).await
+	}
+}
+
+impl std::fmt::Debug for Driver {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Driver").field("tasks", &self.work.len()).finish()
+	}
 }
 
 /// A [`Cluster`] whose config is validated and whose resources are bound,
@@ -883,24 +1188,53 @@ impl Options {
 /// live, so dropping it without running retires that advertisement.
 pub struct Started {
 	cluster: Cluster,
-	/// `None` when nothing is configured, so [`run`](Self::run) returns immediately.
+	/// `None` when nothing is configured, so [`run`](Self::run) dials nothing.
 	work: Option<Work>,
 }
 
 impl Started {
-	/// True when nothing is configured, so [`run`](Self::run) returns immediately.
+	/// True when nothing is configured, so [`run`](Self::run) dials nothing.
 	pub fn standalone(&self) -> bool {
 		self.work.is_none()
 	}
 
-	/// Run the cluster until it stops.
+	/// Run the cluster's dials and peer sources on this task until they stop, or
+	/// until one of them or a task the relay cannot serve without (its
+	/// certificate reload) panics. The origin, cache governor, and
+	/// stats publisher are the [`Driver`]'s work.
 	///
-	/// Returns immediately when nothing is configured (standalone).
+	/// Standalone, this only waits for such a panic. Returning, a failure
+	/// included, closes every dial as [`Cluster::close`] does. A cancelled `run`
+	/// drops its dials but leaves their links' close to [`Cluster::close`], so a
+	/// caller that must have peers told before exiting awaits it or lets `run`
+	/// return.
 	pub async fn run(self) -> anyhow::Result<()> {
-		match self.work {
-			Some(work) => self.cluster.run_work(work).await,
-			None => Ok(()),
+		// Registered only now, so a start that fails or never runs drops its client
+		// and frees the bind. A closed cluster has nothing left to run.
+		if let Some(dial) = &self.cluster.shared.dial
+			&& self.cluster.shared.dialers.insert(dial).is_err()
+		{
+			return Ok(());
 		}
+		let critical = self.cluster.shared.critical.clone();
+		let dialers = self.cluster.shared.dialers.clone();
+		let work = async move {
+			match self.work {
+				Some(work) => {
+					let mut mesh = self.cluster.mesh(work)?;
+					kio::wait(move |waiter| mesh.poll(waiter)).await
+				}
+				None => std::future::pending().await,
+			}
+		};
+		let result = tokio::select! {
+			res = work => res,
+			err = critical.failed() => Err(err),
+		};
+		// The dial tasks went with `work`, and a caller that consumed the cluster
+		// has no handle left to close it, so each peer gets its close here.
+		dialers.close().await;
+		result
 	}
 }
 
@@ -915,15 +1249,262 @@ impl std::fmt::Debug for Started {
 	}
 }
 
+/// The shared cluster credential, read from [`Config::token`] at startup and
+/// again whenever the file changes, so a rotated or renewed token reaches every
+/// live peer session without a restart.
+#[derive(Clone, Default)]
+struct ClusterToken(Option<PathBuf>);
+
+impl ClusterToken {
+	/// The current token, or `None` when unset or the file is empty.
+	fn read(&self) -> anyhow::Result<Option<String>> {
+		let Some(path) = &self.0 else { return Ok(None) };
+		let token = std::fs::read_to_string(path)
+			.with_context(|| format!("failed to read cluster token {}", path.display()))?;
+		let token = token.trim();
+		Ok((!token.is_empty()).then(|| token.to_string()))
+	}
+}
+
+/// The credential one peer dial presents, following its sources live: the peer's
+/// own token, else the shared cluster token. A LAN dial presents neither; it
+/// authenticates with its mDNS credential in the request path.
+struct Credential {
+	peer: PeerToken,
+	/// `None` for a LAN dial, which never presents [`Config::token`].
+	cluster: Option<PeerToken>,
+}
+
+impl Credential {
+	/// What a dial of `target` presents: `peer`, its own token, else `cluster`.
+	fn new(target: &DialTarget, peer: PeerToken, cluster: &PeerToken) -> Self {
+		Self {
+			peer,
+			cluster: (!target.lan).then(|| cluster.clone()),
+		}
+	}
+
+	/// The tokens to present now, marking every source seen.
+	fn current(&mut self) -> Vec<moq_net::auth::Token> {
+		let own = self.peer.borrow_and_update().clone();
+		let shared = self
+			.cluster
+			.as_mut()
+			.and_then(|cluster| cluster.borrow_and_update().clone());
+		// Both sources hold only non-empty tokens, which always parse.
+		own.or(shared)
+			.and_then(|token| token.parse().ok())
+			.into_iter()
+			.collect()
+	}
+
+	/// Resolve once a source changes. A source whose sender is gone never changes again.
+	async fn changed(&mut self) {
+		async fn changed(source: &mut PeerToken) {
+			if source.changed().await.is_err() {
+				std::future::pending::<()>().await;
+			}
+		}
+		match &mut self.cluster {
+			Some(cluster) => tokio::select! {
+				() = changed(&mut self.peer) => {}
+				() = changed(cluster) => {}
+			},
+			None => changed(&mut self.peer).await,
+		}
+	}
+}
+
 /// The resolved settings behind a [`Started`] that has work to do.
 struct Work {
 	node: Option<String>,
-	token: String,
-	/// The `connect_api` HTTP client, built by [`Cluster::start`] for an http(s) source.
+	token: ClusterToken,
+	/// Watches [`Self::token`]'s file, when one is set.
+	rotation: Option<moq_tokio::watch::Files>,
 	http: Option<ClientWithMiddleware>,
 	/// The live mDNS advertisement, bound by [`Cluster::start`].
-	#[cfg(feature = "cluster-lan")]
 	discovery: Option<moq_tokio::mdns::Discovery>,
+}
+
+/// The peer dials and the sources feeding them, all polled on the task running
+/// [`Started::run`] rather than spawned.
+struct Mesh {
+	cluster: Cluster,
+	/// The shared cluster token, for static and API dials with no token of their own.
+	token: PeerToken,
+	/// Every peer dial, however many sources want it.
+	dialed: DialMap<Child<()>>,
+	/// The `api.url` reconciler and LAN discovery, which feed `commands`.
+	sources: kio::Tasks<Child<anyhow::Result<()>>>,
+	commands: DialCommands,
+}
+
+impl Mesh {
+	/// Drive the dials and their sources.
+	///
+	/// Resolves `Ok` once nothing is left to run: every dial ended and no source
+	/// can add another. Resolves with an error once a source fails or any of it
+	/// panics.
+	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<anyhow::Result<()>> {
+		let mut failed = None;
+		// Sources first, so whatever a finishing source queued is applied below.
+		let sources = self.sources.poll_each(waiter, |_, res| {
+			if let Err(err) = res.and_then(|res| res) {
+				failed.get_or_insert(err);
+			}
+		});
+		while let Poll::Ready(Ok(command)) = self.commands.poll_pop(waiter) {
+			self.apply(command);
+		}
+		// Each dial attempt contains its own panic, so one here is in the dial loop itself.
+		let dials = self.dialed.tasks.poll_each(waiter, |_, res| {
+			if let Err(err) = res {
+				failed.get_or_insert(err);
+			}
+		});
+		self.cluster.shared.dialers.poll_closing(waiter);
+
+		if let Some(err) = failed {
+			return Poll::Ready(Err(err));
+		}
+		match (sources, dials) {
+			(Poll::Ready(()), Poll::Ready(())) => Poll::Ready(Ok(())),
+			_ => Poll::Pending,
+		}
+	}
+
+	/// Apply one source's change to the dial set.
+	fn apply(&mut self, command: DialCommand) {
+		// Once the relay drains, the dial set is frozen: replacing or releasing a dial
+		// would drop its link mid-drain, and a new one would only return at once.
+		if self.cluster.shared.shutdown.deadline().is_some() {
+			return;
+		}
+		let mut dial = dialer(&self.cluster, &self.token);
+		match command {
+			DialCommand::Api(desired) => self.dialed.reconcile_api(&desired, &mut dial),
+			DialCommand::Found(target) => self.dialed.upsert(target, DialSource::Mdns, &mut dial),
+			DialCommand::Lost(peer) => self.dialed.release(&peer, DialSource::Mdns, &mut dial),
+		}
+		// A replaced dial keeps its peer's `/nodes` history; a peer that left the
+		// dial set takes it along.
+		self.cluster.shared.nodes.retain(|peer| self.dialed.contains(peer));
+	}
+}
+
+impl Drop for Mesh {
+	fn drop(&mut self) {
+		self.cluster.shared.nodes.retain(|_| false);
+	}
+}
+
+/// One session a peer dial runs, with its latest observation.
+struct Leg {
+	/// The `conn` id `/nodes` lists it under.
+	id: u64,
+	connecting: moq_tokio::Connecting,
+	monitor: moq_tokio::connection::Monitor,
+	observation: moq_tokio::connection::Observation,
+}
+
+impl Leg {
+	fn new(id: u64, connecting: moq_tokio::Connecting) -> Self {
+		let monitor = connecting.monitor();
+		let observation = monitor.state();
+		Self {
+			id,
+			connecting,
+			monitor,
+			observation,
+		}
+	}
+
+	/// Resolve once the observation changes, with an error once the connection ends.
+	async fn changed(&mut self) -> moq_tokio::Result<()> {
+		self.observation = self.monitor.state_changed(self.observation.revision).await?;
+		Ok(())
+	}
+
+	/// The connection to drain, or `None` while the first dial runs, which carries nothing.
+	fn established(self) -> Option<moq_tokio::Connection> {
+		match self.connecting.poll_established(&kio::Waiter::noop()) {
+			std::task::Poll::Ready(Ok(connection)) => Some(connection),
+			_ => None,
+		}
+	}
+
+	/// Whether a session serves now, as opposed to having connected once.
+	fn serving(&self) -> bool {
+		use moq_tokio::connection::Phase;
+		matches!(
+			self.observation.phase,
+			Phase::Connected { .. } | Phase::Migrating { .. }
+		)
+	}
+
+	/// Drain a replaced session with an empty-URI GOAWAY, then clear it from `/nodes`.
+	async fn retire(self, dial: &crate::nodes::Dial, timeout: Duration) {
+		let (id, monitor) = (self.id, self.monitor.clone());
+		if let Some(connection) = self.established()
+			&& let Err(err) = connection.drain(timeout).await
+		{
+			tracing::debug!(%err, "replaced session did not leave before its drain deadline");
+		}
+		dial.observe(id, &monitor.state());
+	}
+}
+
+/// Where a peer dial stands in presenting its newest tokens on the live session.
+enum Renewal {
+	/// The live session presents them, or nothing has changed.
+	Settled,
+	/// Set on the live session, awaiting its first answer.
+	Answering(futures::future::BoxFuture<'static, moq_net::Result<()>>),
+	/// A session dialed with them, which replaces the live one once it serves.
+	Replacing(Box<Leg>),
+	/// The peer refused the last replacement; the next is dialed when this sleep ends.
+	Waiting(std::pin::Pin<Box<kio::clock::Sleep>>),
+}
+
+/// What moved a [`Renewal`] along.
+enum Renewed {
+	/// The replacement has a new observation, or ended with an error.
+	Replacement(moq_tokio::Result<()>),
+	/// The live session's answer to the tokens set on it.
+	Answered(moq_net::Result<()>),
+	/// A refused replacement may be dialed again.
+	Retry,
+}
+
+impl Renewal {
+	/// The next event of the current phase; pending while settled.
+	async fn next(&mut self) -> Renewed {
+		match self {
+			Self::Settled => std::future::pending().await,
+			Self::Answering(answer) => Renewed::Answered(answer.await),
+			Self::Replacing(next) => Renewed::Replacement(next.changed().await),
+			Self::Waiting(sleep) => {
+				sleep.await;
+				Renewed::Retry
+			}
+		}
+	}
+}
+
+/// Build the task that dials and redials one peer.
+fn dialer<'a>(cluster: &'a Cluster, token: &'a PeerToken) -> impl FnMut(DialTarget, PeerToken) -> Child<()> + 'a {
+	move |target, peer| {
+		// Logged by key, never by the target's URL, so an inline query stays out of the logs.
+		tracing::info!(peer = %target.key, lan = target.lan, "dialing cluster peer");
+		// Registered now, so `/nodes` lists the peer before its first attempt.
+		let dial = cluster.shared.nodes.dial(&target.key);
+		Child::new(
+			"cluster dial",
+			cluster
+				.clone()
+				.supervise_remote(Credential::new(&target, peer, token), target, dial),
+		)
+	}
 }
 
 /// A relay cluster built around a single [`origin::Producer`].
@@ -932,36 +1513,14 @@ struct Work {
 /// origin. Loop prevention and route preference come from the hop list carried
 /// on each announced route (see [`moq_net::origin::Route`]).
 ///
-/// Construct with [`Cluster::new`], then attach a QUIC client and (optionally)
-/// a [`stats::Registry`](moq_net::stats::Registry) with the `with_*` builder
-/// methods. Those builders do not rebuild the origin. A cluster without a
-/// client can serve local sessions but cannot dial remote peers.
+/// Construct with [`Cluster::new`]: its [`Options`] carry the limits, cache, and
+/// stats ([`Options::with_stats`]), and [`Cluster::stats`] is the resulting
+/// registry. Then attach a dial template with [`Cluster::with_connect`] and a LAN
+/// advertisement with [`Cluster::with_advertise`]; neither rebuilds the origin. A
+/// cluster without a dial template can serve local sessions but cannot dial
+/// remote peers.
 #[derive(Clone)]
 pub struct Cluster {
-	config: Config,
-	client: Option<moq_tokio::Client>,
-	/// Dial template for LAN peers that pin a fingerprint; static and API
-	/// dials keep [`Self::client`].
-	connect: Option<moq_tokio::connect::Config>,
-	quic: Option<moq_tokio::quic::Config>,
-	/// Bound listen port and optional generated-certificate fingerprint.
-	advertise: Option<LanAdvertise>,
-	/// Set by [`Self::start`] when LAN discovery is on, so inbound
-	/// `/.cluster/<credential>` can be verified on every clone.
-	#[cfg(feature = "cluster-lan")]
-	lan_auth: Arc<std::sync::OnceLock<LanAuth>>,
-	pub(crate) nodes: crate::nodes::Nodes,
-
-	/// Hands out the `conn` id every session logs under, inbound and outbound
-	/// alike, so one id space covers the whole process and an id in the `/nodes`
-	/// view always points at the same session in the logs.
-	connection_ids: Arc<AtomicU64>,
-
-	/// Client TLS config used to build the `--cluster-connect-api` HTTP client, so
-	/// peer-list fetches present the same cluster cert the QUIC dials do. `Arc` so
-	/// cloning a `Cluster` per connection stays cheap.
-	client_tls: Option<Arc<rustls::ClientConfig>>,
-
 	/// All broadcasts, local and remote. Downstream sessions read from here
 	/// (filtered by their auth token) and remote dials both read and write here.
 	pub origin: origin::Producer,
@@ -969,99 +1528,369 @@ pub struct Cluster {
 	/// Stats registry. One instance per relay; sessions pick a billing tier via
 	/// [`stats::Registry::tier`](moq_net::stats::Registry::tier) at acceptance time
 	/// (the default tier unless configured otherwise, or any label the auth API
-	/// returns) so traffic classes land in separate counter sets. Defaults
-	/// to a disabled (no-op) registry until [`with_stats`](Self::with_stats) is called.
+	/// returns) so traffic classes land in separate counter sets. A disabled
+	/// (no-op) registry unless [`Options::stats`] enabled publishing.
 	pub stats: moq_net::stats::Registry,
 
-	/// Keeps the stats publish task running for as long as any handle on this
-	/// cluster lives. The task holds only a `Weak` to its producer, so it stops
-	/// when the last [`moq_stats::Producer`] clone drops; parking one here means
-	/// serving and publishing end together, instead of publishing ending early
-	/// because a caller dropped a producer it never asked for.
-	_stats_publisher: Option<moq_stats::Producer>,
+	pub(crate) shared: Arc<Shared>,
 }
 
 impl Cluster {
-	/// The origin ID used by this relay on the wire.
-	pub fn id(&self) -> u64 {
-		self.origin.hop().id()
+	/// The shared state to configure, copied first so no clone changes.
+	pub(crate) fn shared_mut(&mut self) -> &mut Shared {
+		Arc::make_mut(&mut self.shared)
+	}
+}
+
+/// The state a [`Cluster`] handle shares among its clones.
+///
+/// Held once because the handle is cloned for every connection and every task serving it,
+/// and these fields are about a kilobyte.
+#[derive(Clone)]
+pub(crate) struct Shared {
+	client_limits: moq_net::session::Limits,
+	peer_limits: moq_net::session::Limits,
+	peer_quic: crate::limits::Quic,
+	config: Config,
+	/// Dial template every peer dial is built from; see [`Cluster::peer_client`].
+	/// The dial state sits behind `Arc`s because it is several KiB inline, and every
+	/// clone and every future holding one would copy it, on the stack in debug builds.
+	connect: Option<Arc<moq_tokio::connect::Config>>,
+	quic: Option<Arc<moq_tokio::quic::Config>>,
+	/// What peer dials go from in place of real sockets; see [`Options::sim`].
+	#[cfg(feature = "test-support")]
+	sim: Option<moq_tokio::client::Sim>,
+	/// The client static and API peers share when the template binds a fixed
+	/// `[connect]` port, so that port stays the cluster's egress port. Otherwise
+	/// `None`, and every session builds its own client on an ephemeral port. Built
+	/// by [`Cluster::start`] and joins [`Self::dialers`] once [`Started::run`] begins.
+	dial: Option<Arc<moq_tokio::Client>>,
+	/// Every dial client, shared by all clones, for [`Cluster::close`].
+	dialers: Dialers,
+	/// The drain each dialed link joins; see [`Options::shutdown`].
+	shutdown: crate::shutdown::Observer,
+	/// Bound listen port and optional generated-certificate fingerprint.
+	advertise: Option<LanAdvertise>,
+	/// Set by [`Cluster::start`] when LAN discovery is on, so inbound
+	/// `/.cluster/<credential>` can be verified on every clone.
+	lan_auth: Arc<std::sync::OnceLock<LanAuth>>,
+	pub(crate) nodes: crate::nodes::Nodes,
+
+	/// Sessions admission turned away, by reason. Shared by every listener and
+	/// runtime so `/metrics` sees every refusal on the node.
+	pub(crate) refusals: crate::refusals::Refusals,
+
+	/// Hands out the `conn` id every session logs under, inbound and outbound
+	/// alike, so one id space covers the whole process and an id in the `/nodes`
+	/// view always points at the same session in the logs.
+	connection_ids: Arc<AtomicU64>,
+
+	/// Certificate reload: a panic stops
+	/// [`Relay::run`](crate::Relay::run).
+	pub(crate) critical: crate::critical::Critical,
+
+	/// Keeps the stats publisher alive while any cluster handle lives and its
+	/// driver runs. The publisher holds only a `Weak` to its producer, so it stops
+	/// when the last [`moq_stats::Producer`] clone drops; parking one here means
+	/// serving and publishing end together.
+	pub(crate) stats_producer: moq_stats::Producer,
+
+	/// Where the relay's own stats publisher writes, when enabled.
+	stats_paths: Option<StatsPaths>,
+}
+
+/// Where a relay's stats live on its origin.
+#[derive(Clone, Debug)]
+pub(crate) struct StatsPaths {
+	/// The top-level prefix. Only cluster peers may publish there; client sessions
+	/// cannot, whatever their grant, since the registry leaves that subtree unmetered.
+	pub prefix: Path,
+	/// Whether each root's view is mounted read-only at `<root>/<prefix>`.
+	pub roots: bool,
+}
+
+/// A gateway or network session admitted with its lease, scoped origins, and stats.
+#[non_exhaustive]
+pub(crate) struct Admitted {
+	/// The live authorization that must be held for the session's lifetime.
+	pub lease: auth::Lease,
+	/// Where an admitted publisher writes its broadcasts.
+	pub publisher: Option<origin::Producer>,
+	/// Where an admitted subscriber reads broadcasts.
+	pub subscriber: Option<origin::Consumer>,
+	/// The session's root and tier attribution.
+	pub stats: moq_net::stats::Session,
+}
+
+impl Cluster {
+	/// The request caps for an admitted session: only a `peer` grant gets the peer policy.
+	pub(crate) fn limits(&self, lease: &auth::Lease) -> moq_net::session::Limits {
+		if lease.granted().link.is_some() {
+			self.shared.peer_limits
+		} else {
+			self.shared.client_limits
+		}
 	}
 
-	/// Creates a cluster with one origin, using [`Options`] for identity
-	/// and cache.
-	///
-	/// Use [`with_client`](Self::with_client) to enable dialing remote peers
-	/// (required when `config.connect` is non-empty), and
-	/// [`with_stats`](Self::with_stats) to enable metrics publishing. Those
-	/// builders do not rebuild the origin.
-	///
-	/// Must be called within a tokio runtime: the origin's lifecycle driver is
-	/// spawned here, so the origin serves sessions whether or not
-	/// [`start`](Self::start) (the mesh half) is ever called.
-	///
-	/// Errors if `config.id` is set but invalid: it must be non-zero and below
-	/// 2^62 (the wire varint limit). An unset id picks a fresh random origin.
-	pub fn new(options: Options) -> anyhow::Result<Self> {
-		let Options { config, cache } = options;
-		let id = match config.id {
-			Some(0) => anyhow::bail!("--cluster-id must be non-zero"),
-			Some(id) if id >= 1 << 62 => {
-				anyhow::bail!("--cluster-id must be below 2^62 (wire varint limit), got {id}")
-			}
-			Some(id) => Hop::new(id).expect("cluster id already validated"),
-			None => Hop::random(),
+	/// The QUIC limits an admitted session runs under once it is answered: a `peer`
+	/// grant's wider ones, and the lease's bitrate caps. A receive window left unset opens
+	/// to the configured one.
+	pub(crate) fn quic_limits(&self, lease: &auth::Lease) -> kuic::Limits {
+		let mut limits = match lease.granted().link.is_some() {
+			true => self.shared.peer_quic.limits(),
+			false => kuic::Limits::default(),
 		};
+		let caps = lease.caps().limits();
+		limits.receive_rate = caps.receive_rate;
+		limits.send_rate = caps.send_rate;
+		limits
+	}
+
+	/// The origin ID used by this relay on the wire.
+	pub fn id(&self) -> u64 {
+		self.origin.node().get()
+	}
+
+	/// Creates a cluster with one origin, using [`Options`] for identity, cache,
+	/// and stats publishing.
+	///
+	/// Use [`with_connect`](Self::with_connect) to enable dialing remote peers
+	/// (required when `config.connect` is non-empty). That builder does not
+	/// rebuild the origin.
+	///
+	/// Returns the cluster with its [`Driver`]: the origin's lifecycle work, the
+	/// cache governor, and the stats publisher. They run only while the owner polls
+	/// it. Poll it for as long as the cluster serves, whether or not
+	/// [`start`](Self::start) (the mesh half) is ever called;
+	/// [`Relay::run`](crate::Relay::run) does. Dropping it tears the origin down
+	/// and stops publishing stats. A stats publisher panic ends the driver like
+	/// its other work. Needs no Tokio runtime.
+	///
+	/// The origin takes a fresh random Hop ID on every call.
+	///
+	/// Errors if the `peer.quic` receive window does not fit a QUIC varint,
+	/// `config.tier` is not a valid stats tier, a LAN option is set without
+	/// `--cluster-lan`, or the stats config is invalid.
+	pub fn new(options: Options) -> anyhow::Result<(Self, Driver)> {
+		let Options {
+			config,
+			cache,
+			client,
+			peer,
+			stats,
+			stats_hold,
+			shutdown,
+			#[cfg(feature = "test-support")]
+			sim,
+		} = options;
 		let deprecated = config.deprecated();
 		anyhow::ensure!(deprecated.is_empty(), "{deprecated}");
 		// Reject a repeated static identity with conflicting policy up front,
-		// matching the `--cluster-connect-api` validation, instead of silently
+		// matching the `--cluster-api-url` validation, instead of silently
 		// keeping the first entry when dials spawn.
-		parse_peer_list(config.connect.clone(), None).context("invalid --cluster-connect peer list")?;
-		let mut origin_config = origin::Config::new(id);
+		parse_peer_list(config.connect.clone()).context("invalid --cluster-connect peer list")?;
+		if let Some(tier) = &config.tier {
+			moq_auth::tier::validate(tier).context("invalid --cluster-tier")?;
+		}
+		crate::configured_tier(config.tier.clone()).context("invalid --cluster-tier")?;
+		peer.quic.validate()?;
+		config.lan.validate()?;
+		config.check_dials()?;
+		stats.check(&config)?;
+		let mut work = kio::Tasks::new();
+		let mut origin_config = origin::Config::default();
 		if let Some(max) = config.max_hops {
-			origin_config.max_hops = origin::HopLimit::new(max).context("--cluster-max-hops must be from 1 to 32")?;
+			origin_config.max_hops = NonZeroUsize::new(max)
+				.filter(|max| max.get() <= 32)
+				.context("--cluster-max-hops must be from 1 to 32")?;
 		}
 		if let Some(cache) = cache {
 			origin_config.pool = cache.pool;
 			origin_config.cache_duration = cache.duration;
+			if let Some(governor) = cache.governor {
+				work.push(Child::new("cache governor", governor));
+			}
 		}
-		let origin = moq_tokio::origin::spawn_config(origin_config);
+		// A relay carries every peer's traffic to every other (moq-lite-07).
+		origin_config.proxy = true;
+		let (origin, driver) = origin::Producer::new(origin_config);
+		work.push(Child::new("origin driver", async move {
+			moq_net::clock::run(driver).await;
+		}));
+		// Publish through the same origin cluster peers read from.
+		let stats_paths = stats.reserved()?;
+		let (stats_producer, publisher) = stats.build(origin.clone())?;
+		if let Some(publisher) = publisher {
+			work.push(Child::new("stats publisher", async move {
+				if let Some(hold) = stats_hold {
+					// A dropped sender releases it as well as a send.
+					let _ = hold.await;
+				}
+				publisher.run().await;
+			}));
+		}
+		let stats = stats_producer.registry().clone();
 		let nodes = crate::nodes::Nodes::default();
-		tracing::info!(hop_id = %origin.hop(), configured = config.id.is_some(), "cluster initialized");
-		Ok(Cluster {
-			config,
-			client: None,
-			connect: None,
-			quic: None,
-			advertise: None,
-			#[cfg(feature = "cluster-lan")]
-			lan_auth: Arc::new(std::sync::OnceLock::new()),
-			nodes,
-			connection_ids: Arc::default(),
-			client_tls: None,
+		tracing::info!(hop_id = %origin.node(), "cluster initialized");
+		let refusals = crate::refusals::Refusals::new(&stats);
+		let cluster = Cluster {
 			origin,
-			stats: moq_net::stats::Registry::disabled(),
-			_stats_publisher: None,
+			stats,
+			shared: Arc::new(Shared {
+				client_limits: client.resolve()?,
+				peer_limits: peer.resolve()?,
+				peer_quic: peer.quic,
+				config,
+				connect: None,
+				quic: None,
+				#[cfg(feature = "test-support")]
+				sim,
+				dial: None,
+				dialers: Dialers::new(),
+				shutdown: shutdown.unwrap_or_else(crate::shutdown::Observer::disabled),
+				advertise: None,
+				lan_auth: Arc::new(std::sync::OnceLock::new()),
+				nodes,
+				refusals,
+				connection_ids: Arc::default(),
+				critical: Default::default(),
+				stats_paths,
+				stats_producer,
+			}),
+		};
+		Ok((cluster, Driver { work }))
+	}
+
+	/// Admit a gateway session and scope both origin directions from its grant.
+	///
+	/// Waits on the decider for as long as the caller does; the caller owns the
+	/// deadline, as for [`auth::Auth::admit`].
+	#[cfg(test)]
+	pub(crate) async fn admit(&self, auth: &auth::Auth, request: moq_auth::Request) -> Result<Admitted, auth::Error> {
+		let result = async {
+			if !matches!(request.event, moq_auth::Event::Connect) {
+				return Err(auth::Error::Request("admission requires a connect event".into()));
+			}
+			let lease = auth.admit(request.clone()).await?;
+			self.scope(lease, &request)
+		}
+		.await;
+		result.inspect_err(|err| self.shared.refusals.record_auth(err))
+	}
+
+	/// Network sessions enforce changing grants in AUTH, within a fixed root and SETUP role.
+	pub(crate) async fn admit_session(
+		&self,
+		auth: &auth::Auth,
+		request: moq_auth::Request,
+		pacer: Option<auth::Pacer>,
+	) -> Result<Admitted, auth::Error> {
+		let result = async {
+			let lease = auth.admit_paced(request.clone(), pacer).await?;
+			self.scope_session(lease, &request)
+		}
+		.await;
+		result.inspect_err(|err| self.shared.refusals.record_auth(err))
+	}
+
+	pub(crate) fn scope_session(
+		&self,
+		lease: auth::Lease,
+		request: &moq_auth::Request,
+	) -> Result<Admitted, auth::Error> {
+		let mut admitted = self.scope(lease, request)?;
+		let mut bound = admitted.lease.granted().clone();
+		bound.publish.path = moq_net::Prefixes::all();
+		bound.subscribe.path = moq_net::Prefixes::all();
+		if request.role != Some(moq_auth::Role::Subscriber) {
+			admitted.publisher = self
+				.publisher(&bound)
+				.map(|origin| origin.with_stats(admitted.stats.clone()));
+		}
+		if request.role != Some(moq_auth::Role::Publisher) {
+			admitted.subscriber = self.subscriber(&bound).map(|origin| {
+				origin
+					.consume()
+					.with_hidden(bound.link.is_some())
+					.with_stats(admitted.stats.clone())
+			});
+		}
+		Ok(admitted)
+	}
+
+	/// Resolve origin handles for a lease already admitted by a local relay rule.
+	pub(crate) fn scope(&self, lease: auth::Lease, request: &moq_auth::Request) -> Result<Admitted, auth::Error> {
+		let token = lease.granted();
+		let publisher = self.publisher(token);
+		let subscriber = self.subscriber(token);
+		let allowed = match request.role {
+			Some(moq_auth::Role::Publisher) => publisher.is_some(),
+			Some(moq_auth::Role::Subscriber) => subscriber.is_some(),
+			// A direction this relay does not know admits nothing.
+			Some(_) => false,
+			None => publisher.is_some() || subscriber.is_some(),
+		};
+		if !allowed {
+			let wanted = match request.role {
+				Some(moq_auth::Role::Publisher) => "publisher",
+				Some(moq_auth::Role::Subscriber) => "subscriber",
+				Some(_) => "an unknown kind of",
+				None => "any",
+			};
+			return Err(auth::Error::Forbidden(format!(
+				"grant does not allow {wanted} access to {}",
+				token.root
+			)));
+		}
+
+		let stats = self
+			.stats
+			.tier(token.tier.clone())
+			.session(moq_net::stats::SessionInfo::new(&token.label).with_root(token.root.clone()));
+		tracing::info!(transport = %request.transport, ?request.role, tier = %token.tier, root = ?token.root,
+			publish = ?publisher.as_ref().map(origin::Producer::allowed),
+			subscribe = ?subscriber.as_ref().map(origin::Producer::allowed),
+			"session accepted");
+		let publisher = match request.role {
+			Some(moq_auth::Role::Subscriber) => None,
+			_ => publisher.map(|origin| origin.with_stats(stats.clone())),
+		};
+		// A cluster peer (a `peer` grant, which the LAN credential also gets) discovers
+		// hidden routes whether or not it asks. A peer that predates the hidden opt-in
+		// (below moq-lite-07, or moq-transport without MoQ Hidden) would otherwise
+		// lose every dot path during a rolling upgrade. A client certificate alone is a
+		// fact for the auth server, never this exemption.
+		// TODO: drop the exemption once deployed peers all opt in.
+		let subscriber = match request.role {
+			Some(moq_auth::Role::Publisher) => None,
+			_ => subscriber.map(|origin| {
+				origin
+					.consume()
+					.with_hidden(token.link.is_some())
+					.with_stats(stats.clone())
+			}),
+		};
+		Ok(Admitted {
+			lease: lease.with_stats(stats.clone()),
+			publisher,
+			subscriber,
+			stats,
 		})
 	}
 
-	/// Attach a QUIC client used to dial cluster peers.
+	/// Attach the dial template every peer dial is built from, with the
+	/// [`Options::peer`] QUIC limits. Each peer session binds its own ephemeral
+	/// port on the template's bind address, so a redial leaves from a fresh one.
+	/// A fixed bind port is kept instead: static and API peers share one socket
+	/// on it, while LAN dials still take ephemeral ports.
 	///
-	/// Required when `config.connect` is non-empty; [`start`](Self::start) returns
-	/// an error otherwise.
-	pub fn with_client(mut self, client: moq_tokio::Client) -> Self {
-		self.client = Some(client);
-		self
-	}
-
-	/// Attach the dial template used to build a per-peer client for LAN mesh
-	/// dials (fingerprint pinning, request-path versions, ephemeral bind).
+	/// A peer is handed only `cluster.token` or its own `token`.
 	///
-	/// Required when `--cluster-lan` is on; [`start`](Self::start) returns an
+	/// Required when any peer is configured; [`start`](Self::start) returns an
 	/// error otherwise.
 	pub fn with_connect(mut self, connect: moq_tokio::connect::Config, quic: moq_tokio::quic::Config) -> Self {
-		self.connect = Some(connect);
-		self.quic = Some(quic);
+		self.shared_mut().connect = Some(Arc::new(connect));
+		self.shared_mut().quic = Some(Arc::new(quic));
 		self
 	}
 
@@ -1071,17 +1900,7 @@ impl Cluster {
 	/// error otherwise. The fingerprint is set when the certificate was
 	/// generated or supplied in-memory, so peers can pin it.
 	pub fn with_advertise(mut self, advertise: LanAdvertise) -> Self {
-		self.advertise = Some(advertise);
-		self
-	}
-
-	/// Attach the client TLS config used for `--cluster-connect-api` peer-list
-	/// fetches. Required when `config.connect_api` is set; pass the same config
-	/// used to build the QUIC [`with_client`](Self::with_client) so the endpoint
-	/// sees this relay's cluster certificate. Only its client identity is used:
-	/// the API server is verified with `connect_api_tls_root` or system roots.
-	pub fn with_client_tls(mut self, tls: rustls::ClientConfig) -> Self {
-		self.client_tls = Some(Arc::new(tls));
+		self.shared_mut().advertise = Some(advertise);
 		self
 	}
 
@@ -1092,53 +1911,52 @@ impl Cluster {
 	/// [`Connection::with_id`](crate::Connection::with_id) for every request you
 	/// accept, rather than counting separately.
 	pub fn next_connection_id(&self) -> u64 {
-		self.connection_ids.fetch_add(1, Ordering::Relaxed)
-	}
-
-	/// Attach a stats producer, replacing the default disabled registry with its
-	/// registry and taking over keeping its publish task alive.
-	///
-	/// Build one with [`stats::Config::build`](crate::stats::Config::build), passing
-	/// [`Self::origin`] so it publishes through the same origin cluster peers read
-	/// from. The cluster holds the producer from here on, so the caller may drop
-	/// its own handle: publishing lasts exactly as long as the cluster does.
-	pub fn with_stats(mut self, stats: moq_stats::Producer) -> Self {
-		self.stats = stats.registry().clone();
-		self._stats_publisher = Some(stats);
-		self
+		self.shared.connection_ids.fetch_add(1, Ordering::Relaxed)
 	}
 
 	/// Billing tier cluster-peer traffic records under (`--cluster-tier`).
 	/// An absent or empty label selects the default unprefixed tier.
 	fn cluster_tier(&self) -> Tier {
-		crate::configured_tier(self.config.tier.clone())
+		crate::configured_tier(self.shared.config.tier.clone()).expect("validated by Cluster::new")
 	}
 
 	/// Returns an [`origin::Producer`] scoped to this session's subscribe permissions.
 	///
 	/// Passed by reference to [`moq_net::Server::with_publisher`] (or the
-	/// equivalent per-request setter), which derives the read handle.
-	pub fn subscriber(&self, token: &auth::Token) -> Option<origin::Producer> {
-		self.mounted(token)?.scope(&token.root, &token.subscribe).ok()
+	/// equivalent per-request setter), which derives the read handle. On an
+	/// upstream grant that handle never sees a route learned from another upstream.
+	pub fn subscriber(&self, token: &auth::Granted) -> Option<origin::Producer> {
+		self.mounted(token)?.scope(&token.root, &token.subscribe.path).ok()
 	}
 
 	/// Returns an [`origin::Producer`] scoped to this session's publish permissions,
-	/// marked [`origin::Producer::peer`] when the grant names a cluster peer.
-	/// Nothing is published beneath the grant's mounts.
-	pub fn publisher(&self, token: &auth::Token) -> Option<origin::Producer> {
-		let publisher = self.mounted(token)?.scope(&token.root, &token.publish).ok()?;
-		Some(match token.peer {
-			true => publisher.peer(),
-			false => publisher,
-		})
+	/// linked as [`origin::Link::Peer`] when the grant names a cluster peer and
+	/// [`origin::Link::Upstream`] when that peer is upstream.
+	/// Nothing is published beneath the grant's mounts, nor a hidden path beneath its
+	/// hidden exclusions.
+	pub fn publisher(&self, token: &auth::Granted) -> Option<origin::Producer> {
+		let mut origin = self.mounted(token)?;
+		if let Some(stats) = self.shared.stats_paths.as_ref().filter(|_| token.link.is_none()) {
+			origin = origin.exclude(&stats.prefix).ok()?;
+		}
+		for prefix in &token.exclude_hidden {
+			origin = origin.exclude_hidden(token.root.join(prefix).ok()?).ok()?;
+		}
+		origin.scope(&token.root, &token.publish.path).ok()
 	}
 
-	/// The origin with the grant's mounts applied, before it is scoped to the
-	/// session. A mount the origin refuses (overlapping another) admits nothing.
-	fn mounted(&self, token: &auth::Token) -> Option<origin::Producer> {
-		let mut origin = self.origin.clone();
+	/// The origin marked with the grant's link and with its mounts applied,
+	/// before it is scoped to the session. A mount the origin refuses
+	/// (overlapping another) admits nothing.
+	fn mounted(&self, token: &auth::Granted) -> Option<origin::Producer> {
+		let mut origin = match token.link {
+			Some(moq_auth::Link::Upstream) => self.origin.clone().with_link(origin::Link::Upstream),
+			Some(moq_auth::Link::Peer) => self.origin.clone().with_link(origin::Link::Peer),
+			None => self.origin.clone(),
+		};
 		for (at, target) in &token.mounts {
-			origin = match origin.mount(token.root.join(at), target) {
+			let mounted = token.root.join(at).map_err(moq_net::Error::from);
+			origin = match mounted.and_then(|at| origin.mount(at, target)) {
 				Ok(origin) => origin,
 				Err(err) => {
 					tracing::warn!(root = ?token.root, ?at, ?target, ?err, "grant mount refused");
@@ -1146,15 +1964,35 @@ impl Cluster {
 				}
 			};
 		}
+		if let Some(stats) = self.shared.stats_paths.as_ref().filter(|stats| stats.roots)
+			&& !token.root.is_empty()
+		{
+			origin = Self::mount_stats(origin, &token.root, &stats.prefix)?;
+		}
 		Some(origin)
+	}
+
+	/// Present `root`'s own stats at `<root>/<prefix>`, read-only, so nothing a session
+	/// under the root publishes there is mistaken for them or read unmetered. When the
+	/// mount is refused, such as when a grant's mount overlaps it or the root is too
+	/// long to nest, the subtree is excluded instead. `None` if that fails too.
+	fn mount_stats(origin: origin::Producer, root: &Path, prefix: &Path) -> Option<origin::Producer> {
+		let at = root.join(prefix).ok()?;
+		let mounted = moq_stats::root_prefix(prefix, root)
+			.map_err(moq_net::Error::from)
+			.and_then(|target| origin.mount(&at, target));
+		match mounted {
+			Ok(origin) => Some(origin),
+			Err(err) => {
+				tracing::debug!(?root, ?err, "root stats mount refused, excluding it");
+				origin.exclude(at).ok()
+			}
+		}
 	}
 
 	/// Whether `--cluster-lan` asked this relay to discover peers over mDNS.
 	fn lan(&self) -> bool {
-		#[cfg(feature = "cluster-lan")]
-		return self.config.lan.enabled;
-		#[cfg(not(feature = "cluster-lan"))]
-		false
+		self.shared.config.lan.enabled
 	}
 
 	/// The credential a LAN path carries, if `path` is `/.cluster/<credential>`.
@@ -1178,37 +2016,22 @@ impl Cluster {
 	///
 	/// `None` means this cluster has no LAN discovery, so the path must be
 	/// refused rather than routed through JWT or public prefixes.
-	#[cfg(feature = "cluster-lan")]
 	pub(crate) fn verify_lan_credential(&self, presented: &str) -> Option<bool> {
-		self.lan_auth
+		self.shared
+			.lan_auth
 			.get()
-			.map(|auth| moq_tokio::mdns::ct_eq(&auth.credential, presented))
-	}
-
-	/// Verify a presented `/.cluster/<credential>` against the live advertisement.
-	///
-	/// Without the `cluster-lan` feature there is no discovery to consult.
-	#[cfg(not(feature = "cluster-lan"))]
-	pub(crate) fn verify_lan_credential(&self, _presented: &str) -> Option<bool> {
-		None
+			// Constant time, so the comparison leaks nothing of the credential through timing.
+			.map(|auth| rind::constant_time::verify(auth.credential.as_bytes(), presented.as_bytes()).is_ok())
 	}
 
 	/// The grant a LAN peer gets once its membership proof checks out: everything,
 	/// billed under `--cluster-tier`. The proof is a secret this relay minted for
 	/// itself, so no auth server is asked.
 	pub(crate) fn lan_peer_grant(&self) -> moq_auth::Grant {
-		let mut grant = moq_auth::Grant::new(
-			[moq_auth::Pattern::all()].into_iter().collect(),
-			[moq_auth::Pattern::all()].into_iter().collect(),
-		);
-		grant.tier = self.config.tier.clone().filter(|tier| !tier.is_empty());
-		grant.peer = true;
+		let mut grant = moq_auth::Grant::new(moq_auth::Prefix::all(), moq_auth::Prefix::all());
+		grant.tier = self.shared.config.tier.clone().filter(|tier| !tier.is_empty());
+		grant.link = Some(moq_auth::Link::Peer);
 		grant
-	}
-
-	/// Whether a protocol version carries the request path used to mark a mesh dial.
-	pub(crate) fn carries_request_path(version: &moq_net::Version) -> bool {
-		!version.is_lite() || version.code() >= 0xff0dad05
 	}
 
 	/// Reject version restrictions that leave a LAN dial with no request path.
@@ -1221,10 +2044,20 @@ impl Cluster {
 		anyhow::ensure!(
 			client
 				.iter()
-				.any(|version| Self::carries_request_path(version) && server.contains(version)),
+				.any(|version| version.has_request_path() && server.contains(version)),
 			"--cluster-lan needs --connect-version and --listen-version to share a version that carries a request path (moq-lite-05 and newer, or any moq-transport version)"
 		);
 		Ok(())
+	}
+
+	/// Close every peer link this cluster dialed, on any transport, and wait until
+	/// each peer has been sent its close. Call it before the runtime stops: a
+	/// dropped link only queues its close, so the peer would keep the link and its
+	/// routes until its idle timeout. Dialing stops for good, on every clone, and
+	/// every caller waits for the same shutdown. [`Relay::run`](crate::Relay::run)
+	/// calls it on the way out.
+	pub async fn close(&self) {
+		self.shared.dialers.close().await;
 	}
 
 	/// Validate the cluster config and bind anything that can fail, returning a
@@ -1236,16 +2069,13 @@ impl Cluster {
 	/// would release systemd's dependent units on a relay that is about to exit.
 	/// Call this before signalling readiness, and hand the result to `run`.
 	///
-	/// Bails when peers are configured to dial but no client was attached via
-	/// [`with_client`](Self::with_client).
-	pub async fn start(self) -> anyhow::Result<Started> {
-		let node = self.config.node.clone();
+	/// Bails when peers are configured to dial but no usable dial template was
+	/// attached via [`with_connect`](Self::with_connect).
+	pub async fn start(mut self) -> anyhow::Result<Started> {
+		let node = self.shared.config.node.clone();
 		let lan = self.lan();
-		#[cfg(feature = "cluster-lan")]
-		self.config.lan.validate()?;
-		#[cfg(feature = "cluster-lan")]
 		if lan {
-			let advertise = self.advertise.as_ref();
+			let advertise = self.shared.advertise.as_ref();
 			anyhow::ensure!(
 				advertise.is_some(),
 				"`--cluster-lan` needs a QUIC listener (call Cluster::with_advertise). \
@@ -1256,9 +2086,9 @@ impl Cluster {
 				"`--cluster-lan` needs `--cluster-node <self-url>` or a generated certificate to advertise. \
 				 See https://doc.moq.dev/bin/relay/cluster."
 			);
-			if let Some(connect) = &self.connect {
+			if let Some(connect) = &self.shared.connect {
 				anyhow::ensure!(
-					connect.versions().iter().any(Self::carries_request_path),
+					connect.versions().iter().any(moq_net::Version::has_request_path),
 					"--cluster-lan needs --connect-version to include a version that carries a request path (moq-lite-05 and newer, or any moq-transport version)"
 				);
 			} else {
@@ -1266,7 +2096,8 @@ impl Cluster {
 			}
 		}
 
-		let can_dial = !self.config.connect.is_empty() || self.config.connect_api.is_some() || lan;
+		let statics = self.shared.config.dials_statics();
+		let can_dial = statics || lan;
 		if !can_dial {
 			tracing::info!("no cluster peers configured; running standalone");
 			return Ok(Started {
@@ -1275,136 +2106,150 @@ impl Cluster {
 			});
 		}
 
-		// Only http(s) sources need the TLS client; a local file doesn't. Build
-		// here so malformed API roots fail startup, before background work.
-		let http = match self
+		// Build here so malformed API roots fail startup, before background work.
+		let http = if self
+			.shared
 			.config
-			.connect_api
+			.api
+			.url
 			.as_deref()
 			.map(connect_api_is_http)
 			.transpose()?
+			.unwrap_or(false)
 		{
-			Some(true) => {
-				let tls = self.client_tls.as_ref().context(
-					"cluster.connect_api with an http(s) URL needs client TLS (call Cluster::with_client_tls)",
-				)?;
-				Some(crate::http_client::build(tls, &self.config.connect_api_tls_root)?)
-			}
-			_ => None,
+			let tls = self
+				.shared
+				.connect
+				.as_ref()
+				.context("cluster.api.url with an http(s) URL needs a dial template (call Cluster::with_connect)")?
+				.tls
+				.build()?;
+			Some(crate::http_client::build(&tls, &self.shared.config.api.root)?)
+		} else {
+			None
 		};
 
-		anyhow::ensure!(
-			self.client.is_some(),
-			"cluster peers configured but no QUIC client attached (call Cluster::with_client)"
-		);
-
-		// Token presented on outbound dials whose URL doesn't already carry a
-		// `?jwt=`. This remains the shared credential for any peer without a
-		// per-peer inline token.
-		let token = match &self.config.token {
-			Some(path) => std::fs::read_to_string(path)
-				.context("failed to read cluster token")?
-				.trim()
-				.to_string(),
-			None => String::new(),
+		// Token presented on static and API dials with no token of their own. Read
+		// again on every change; this read fails a bad path at startup, and the watch
+		// fails here rather than leave sessions on a token that silently stops rotating.
+		let token = ClusterToken(self.shared.config.token.clone());
+		token.read()?;
+		let rotation = match &token.0 {
+			Some(path) => Some(
+				moq_tokio::watch::Files::new(std::slice::from_ref(path))
+					.with_context(|| format!("failed to watch cluster token {}", path.display()))?,
+			),
+			None => None,
 		};
 
 		// Binds the multicast socket and reads the key, so it belongs here rather
 		// than in `run`: both fail loudly, and the whole point of `--cluster-lan` is
 		// that a relay which cannot join the mesh is misconfigured, not degraded.
-		#[cfg(feature = "cluster-lan")]
 		let discovery = match lan {
 			true => {
 				let advertise = self
+					.shared
 					.advertise
 					.as_ref()
 					.expect("--cluster-lan needs Cluster::with_advertise");
-				let secret = self.config.lan.secret.as_deref();
-				let app = self.config.lan.app.clone().unwrap_or_default();
-				let discovery = lan_discovery(advertise, node.as_deref(), secret, app).await?;
-				let _ = self.lan_auth.set(LanAuth {
-					credential: discovery.credential().to_string(),
-				});
-				Some(discovery)
+				let secret = self.shared.config.lan.secret.as_deref();
+				let app = self.shared.config.lan.app.clone().unwrap_or_default();
+				Some(lan_discovery(advertise, node.as_deref(), secret, app).await?)
 			}
 			false => None,
 		};
 
+		// Built here, so a bad template fails startup rather than every dial, and
+		// last, so a start that fails earlier never binds a fixed `[connect]` port.
+		// Static and API peers share this client only on a fixed bind port, which
+		// names one source port. Otherwise every session builds its own (see
+		// `run_remote_session`), and this one only checks the template.
+		let fixed = self
+			.shared
+			.connect
+			.as_ref()
+			.is_some_and(|connect| connect.resolve().bind.port() != 0);
+		let shared = statics && fixed;
+		let client = self
+			.peer_client(!shared, None)
+			.context("cluster peers configured but the dial template is unusable")?;
+		self.shared_mut().dial = shared.then(|| Arc::new(client));
+
+		// After everything fallible, so a failed start leaves no credential behind.
+		if let Some(discovery) = &discovery {
+			let _ = self.shared.lan_auth.set(LanAuth {
+				credential: discovery.credential().to_string(),
+			});
+		}
+
 		Ok(Started {
 			work: Some(Work {
+				http,
 				node,
 				token,
-				http,
-				#[cfg(feature = "cluster-lan")]
+				rotation,
 				discovery,
 			}),
 			cluster: self,
 		})
 	}
 
-	/// Runs the cluster event loop against the work [`start`](Self::start)
-	/// resolved: dials the static peers, then keeps the `connect_api` list and
-	/// LAN discovery reconciled into the same dial set.
-	async fn run_work(self, work: Work) -> anyhow::Result<()> {
+	/// The dials and peer sources for the work [`start`](Self::start) resolved:
+	/// the static peers dialed at once, and the `api.url` reconciler and LAN
+	/// discovery queued to feed the same dial set.
+	fn mesh(self, work: Work) -> anyhow::Result<Mesh> {
 		let Work {
+			http,
 			node,
 			token,
-			http,
-			#[cfg(feature = "cluster-lan")]
+			rotation,
 			discovery,
 		} = work;
 
-		// Every source shares one dial map so a peer reached via several only
-		// opens a single dial.
-		let dialed = DialMap::default();
-		let mut tasks = tokio::task::JoinSet::new();
-		// Tasks whose ending is a failure rather than an ordinary lifecycle event,
-		// so their result has to be looked at instead of drained.
-		#[allow(unused_mut, reason = "only the cluster-lan feature spawns into it")]
-		let mut supervised: tokio::task::JoinSet<anyhow::Result<()>> = tokio::task::JoinSet::new();
+		let (rotated, current) = tokio::sync::watch::channel(token.read()?);
+		let commands = DialCommands::default();
+		let mut mesh = Mesh {
+			cluster: self.clone(),
+			token: current,
+			dialed: DialMap::new(node.as_deref().map(PeerKey::canonicalize)),
+			sources: kio::Tasks::new(),
+			commands: commands.clone(),
+		};
 
-		for peer in &self.config.connect {
+		for peer in &self.shared.config.connect {
 			let target = DialTarget::from_peer(peer).context("invalid --cluster-connect peer URL")?;
-			if dialed.contains(&target.key) {
-				continue;
+			if !mesh.dialed.contains(&target.key) {
+				let mut dial = dialer(&mesh.cluster, &mesh.token);
+				mesh.dialed.upsert(target, DialSource::Static, &mut dial);
 			}
-			let this = self.clone();
-			let token = token.clone();
-			let peer_for_task = target.clone();
-			let handle = tasks.spawn(this.supervise_remote(peer_for_task, token));
-			dialed.insert(target, handle, DialSource::Static);
 		}
 
-		if let Some(source) = self.config.connect_api.clone() {
-			let this = self.clone();
-			let token = token.clone();
-			let dialed = dialed.clone();
-			let node = node.clone();
-			tasks.spawn(async move {
-				this.run_connect_api(source, node, token, dialed, http).await;
-			});
+		if let Some(rotation) = rotation {
+			// Ends once the relay drains, when the dial set is frozen.
+			let shutdown = self.shared.shutdown.clone();
+			mesh.sources.push(Child::new("cluster token watch", async move {
+				Self::run_token_rotation(token, rotation, rotated, shutdown).await;
+				Ok(())
+			}));
 		}
 
-		#[cfg(feature = "cluster-lan")]
+		if let Some(source) = self.shared.config.api.url.clone() {
+			let commands = commands.clone();
+			// Its ending is ordinary: it only stops when updates are disabled.
+			mesh.sources.push(Child::new("cluster.api.url reconciler", async move {
+				Self::run_connect_api(source, node, commands, http).await;
+				Ok(())
+			}));
+		}
+
 		if let Some(discovery) = discovery {
-			let this = self.clone();
-			let dialed = dialed.clone();
-			// Supervised rather than fire-and-forget: a dial task ending is ordinary
-			// (that peer went away), but discovery ending is the relay going blind.
-			supervised.spawn(async move { this.run_mdns(dialed, discovery).await });
+			// A dial ending is ordinary (that peer went away), but discovery ending is
+			// the relay going blind, so `run_mdns` only returns an error.
+			mesh.sources
+				.push(Child::new("LAN discovery", Self::run_mdns(commands, discovery)));
 		}
 
-		loop {
-			tokio::select! {
-				// A supervised task ending at all is a failure, so its result decides
-				// the cluster's. A panic surfaces too rather than being swallowed.
-				Some(res) = supervised.join_next() => res.context("cluster task panicked")??,
-				// A dial task ending is ordinary: that peer went away.
-				Some(_) = tasks.join_next() => {}
-				else => break,
-			}
-		}
-		Ok(())
+		Ok(mesh)
 	}
 
 	/// Dial every process that advertises itself on the LAN.
@@ -1414,16 +2259,8 @@ impl Cluster {
 	/// pinned. The lower discovery id dials; the other waits inbound. A LAN dial
 	/// never carries `?jwt=`: [`Config::token`] is for static and API peers
 	/// only.
-	#[cfg(feature = "cluster-lan")]
-	async fn run_mdns(self, dialed: DialMap, mut discovery: moq_tokio::mdns::Discovery) -> anyhow::Result<()> {
+	async fn run_mdns(commands: DialCommands, mut discovery: moq_tokio::mdns::Discovery) -> anyhow::Result<()> {
 		use moq_tokio::mdns::Event;
-
-		// Logged by key, never by the target's URL, so an inline query stays out of
-		// the logs. Empty token: LAN authenticates with the mDNS credential.
-		let mut spawn = |target: DialTarget| {
-			tracing::info!(peer = %target.key, "dialing LAN cluster peer");
-			tokio::spawn(self.clone().supervise_remote(target, String::new())).abort_handle()
-		};
 
 		while let Some(event) = discovery.recv().await {
 			match event {
@@ -1438,9 +2275,11 @@ impl Cluster {
 							continue;
 						}
 					};
-					dialed.upsert(target, DialSource::Mdns, &mut spawn);
+					let _ = commands.try_push(DialCommand::Found(target));
 				}
-				Event::Lost(id) => dialed.release(&canonicalize_peer_key(&id), DialSource::Mdns, &mut spawn),
+				Event::Lost(id) => {
+					let _ = commands.try_push(DialCommand::Lost(PeerKey::canonicalize(&id)));
+				}
 				_ => continue,
 			}
 		}
@@ -1452,31 +2291,26 @@ impl Cluster {
 		anyhow::bail!("LAN discovery stopped unexpectedly");
 	}
 
-	/// Drive `--cluster-connect-api`: an http(s) URL is polled, a local path (or
+	/// Drive `--cluster-api-url`: an http(s) URL is polled, a local path (or
 	/// `file://` URL) is watched for changes. Either way the source yields a JSON
 	/// array of peers that's reconciled into the shared dial map.
 	async fn run_connect_api(
-		self,
 		source: String,
 		node: Option<String>,
-		token: String,
-		dialed: DialMap,
+		commands: DialCommands,
 		http: Option<ClientWithMiddleware>,
 	) {
 		match Url::parse(&source) {
 			Ok(url) if matches!(url.scheme(), "http" | "https") => {
 				let http = http.expect("http(s) connect_api client built at startup");
-				self.run_connect_api_http(url, node, token, dialed, http).await;
+				Self::run_connect_api_http(url, node, commands, http).await;
 			}
 			Ok(url) if url.scheme() == "file" => match url.to_file_path() {
-				Ok(path) => self.run_connect_api_file(path, node, token, dialed).await,
-				Err(()) => tracing::error!(%source, "cluster.connect_api file URL is not a valid local path"),
+				Ok(path) => Self::run_connect_api_file(path, commands).await,
+				Err(()) => tracing::error!(%source, "cluster.api.url file URL is not a valid local path"),
 			},
 			// Anything that isn't a URL we recognize is treated as a filesystem path.
-			_ => {
-				self.run_connect_api_file(PathBuf::from(&source), node, token, dialed)
-					.await
-			}
+			_ => Self::run_connect_api_file(PathBuf::from(&source), commands).await,
 		}
 	}
 
@@ -1487,18 +2321,11 @@ impl Cluster {
 	/// (`ETag` / `Last-Modified`) and serves the cached body if revalidation fails.
 	/// Fails static: a failed fetch logs and keeps the current dials rather than
 	/// tearing the cluster down.
-	async fn run_connect_api_http(
-		&self,
-		url: Url,
-		node: Option<String>,
-		token: String,
-		dialed: DialMap,
-		http: ClientWithMiddleware,
-	) {
-		let mut tick = tokio::time::interval(CONNECT_API_POLL_INTERVAL);
+	async fn run_connect_api_http(url: Url, node: Option<String>, commands: DialCommands, http: ClientWithMiddleware) {
+		let mut tick = kio::clock::interval(CONNECT_API_POLL_INTERVAL);
 		// A slow fetch must not bank missed ticks into a catch-up burst; just resume
 		// the cadence from the next whole interval.
-		tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+		tick.set_missed_tick_behavior(kio::clock::MissedTickBehavior::Skip);
 		loop {
 			tick.tick().await;
 
@@ -1508,9 +2335,48 @@ impl Cluster {
 			}
 
 			match Self::fetch_peer_list(&http, req_url).await {
-				Ok(list) => self.apply_peer_list(list, &node, &token, &dialed),
-				Err(err) => tracing::warn!(%err, "cluster.connect_api fetch failed; keeping current peers"),
+				Ok(list) => Self::apply_peer_list(list, &commands),
+				Err(err) => tracing::warn!(%err, "cluster.api.url fetch failed; keeping current peers"),
 			}
+		}
+	}
+
+	/// Publish the cluster token to `rotated` whenever its file changes, until the
+	/// relay drains. An unreadable or empty file keeps the last token, so a rotation
+	/// caught mid-write never strands a peer, and the next change reads it again.
+	async fn run_token_rotation(
+		token: ClusterToken,
+		mut files: moq_tokio::watch::Files,
+		rotated: tokio::sync::watch::Sender<Option<String>>,
+		mut shutdown: crate::shutdown::Observer,
+	) {
+		loop {
+			tokio::select! {
+				biased;
+				() = shutdown.started() => return,
+				() = files.changed() => {}
+			}
+			Self::reload_token(&token, &rotated);
+		}
+	}
+
+	/// Publish the cluster token file's current token to `rotated`, if it changed.
+	///
+	/// Only a token replaces a token. A rewrite that truncates before it writes
+	/// (`echo $JWT > token`) reads empty in between, which no read can tell apart from
+	/// a file left empty on purpose, and taking it as a removal would replace every
+	/// peer session with one presenting nothing, then again once the write lands.
+	fn reload_token(token: &ClusterToken, rotated: &tokio::sync::watch::Sender<Option<String>>) {
+		match token.read() {
+			Ok(Some(current)) => {
+				rotated.send_if_modified(|token| {
+					let changed = token.as_deref() != Some(current.as_str());
+					*token = Some(current);
+					changed
+				});
+			}
+			Ok(None) => tracing::debug!("the cluster token file is empty; keeping the current token"),
+			Err(err) => tracing::warn!(err = format!("{err:#}"), "keeping the current cluster token"),
 		}
 	}
 
@@ -1518,20 +2384,20 @@ impl Cluster {
 	/// [`moq_tokio::watch::Files`] (OS notifications with a polling fallback).
 	/// Fails static: a missing or malformed file keeps the current dials, and the
 	/// next change triggers a fresh attempt.
-	async fn run_connect_api_file(&self, path: PathBuf, node: Option<String>, token: String, dialed: DialMap) {
-		self.reload_connect_api_file(&path, &node, &token, &dialed);
+	async fn run_connect_api_file(path: PathBuf, commands: DialCommands) {
+		Self::reload_connect_api_file(&path, &commands);
 
 		let mut watcher = match moq_tokio::watch::Files::new(std::slice::from_ref(&path)) {
 			Ok(watcher) => watcher,
 			Err(err) => {
-				tracing::error!(%err, ?path, "failed to watch cluster.connect_api file; updates disabled");
+				tracing::error!(%err, ?path, "failed to watch cluster.api.url file; updates disabled");
 				return;
 			}
 		};
 
 		loop {
 			watcher.changed().await;
-			self.reload_connect_api_file(&path, &node, &token, &dialed);
+			Self::reload_connect_api_file(&path, &commands);
 		}
 	}
 
@@ -1539,15 +2405,15 @@ impl Cluster {
 	/// current dials; the [`Files`](moq_tokio::watch::Files) only
 	/// re-invokes this on a real change, so a malformed file isn't re-warned on a
 	/// loop.
-	fn reload_connect_api_file(&self, path: &std::path::Path, node: &Option<String>, token: &str, dialed: &DialMap) {
+	fn reload_connect_api_file(path: &std::path::Path, commands: &DialCommands) {
 		match std::fs::read_to_string(path) {
 			Ok(body) => match serde_json::from_str::<Vec<Peer>>(&body) {
-				Ok(list) => self.apply_peer_list(list, node, token, dialed),
+				Ok(list) => Self::apply_peer_list(list, commands),
 				Err(err) => {
-					tracing::warn!(%err, ?path, "cluster.connect_api file is not a JSON array of peers; keeping current peers")
+					tracing::warn!(%err, ?path, "cluster.api.url file is not a JSON array of peers; keeping current peers")
 				}
 			},
-			Err(err) => tracing::warn!(%err, ?path, "failed to read cluster.connect_api file; keeping current peers"),
+			Err(err) => tracing::warn!(%err, ?path, "failed to read cluster.api.url file; keeping current peers"),
 		}
 	}
 
@@ -1555,140 +2421,168 @@ impl Cluster {
 	/// stale-if-error are handled by the HTTP cache middleware on `http`, so this
 	/// just issues the request and parses the (possibly cache-served) body.
 	async fn fetch_peer_list(http: &ClientWithMiddleware, url: Url) -> anyhow::Result<Vec<Peer>> {
-		let response = http
-			.get(url)
-			.send()
-			.await
-			.context("cluster.connect_api request failed")?;
+		let response = http.get(url).send().await.context("cluster.api.url request failed")?;
 		anyhow::ensure!(
 			response.status().is_success(),
-			"cluster.connect_api returned {}",
+			"cluster.api.url returned {}",
 			response.status()
 		);
-		let body = response
-			.text()
-			.await
-			.context("failed to read cluster.connect_api body")?;
+		let body = response.text().await.context("failed to read cluster.api.url body")?;
 
-		serde_json::from_str(&body).context("cluster.connect_api response is not a JSON array of peers")
+		serde_json::from_str(&body).context("cluster.api.url response is not a JSON array of peers")
 	}
 
-	/// Reconcile a freshly fetched peer list into the dial map: dial peers that
-	/// are new and drop API peers that disappeared. The relay's own [`node`] URL
-	/// is filtered out so it never dials itself.
-	fn apply_peer_list(&self, list: Vec<Peer>, node: &Option<String>, token: &str, dialed: &DialMap) {
-		// Dedupe against the shared dial map (and filter out self) on stable identity,
-		// while retaining the full dial configuration so a cost or credential update
-		// replaces the existing session.
-		let desired = match parse_peer_list(list, node.as_deref()) {
+	/// Queue a freshly fetched peer list for the dial map to reconcile: dial peers
+	/// that are new and drop API peers that disappeared. An invalid list queues
+	/// nothing, keeping the current dials.
+	fn apply_peer_list(list: Vec<Peer>, commands: &DialCommands) {
+		// Dedupe on stable identity, while retaining the full dial configuration so a
+		// cost or credential update replaces the existing session.
+		let desired = match parse_peer_list(list) {
 			Ok(desired) => desired,
 			Err(err) => {
-				tracing::warn!(%err, "invalid cluster.connect_api peer list; keeping current peers");
+				tracing::warn!(%err, "invalid cluster.api.url peer list; keeping current peers");
 				return;
 			}
 		};
 
-		dialed.reconcile_api(&desired, |target| {
-			tracing::info!(peer = %target.key, "cluster.connect_api peer; dialing");
-			let handle = tokio::spawn(self.clone().supervise_remote(target, token.to_string()));
-			handle.abort_handle()
-		});
+		let _ = commands.try_push(DialCommand::Api(desired));
 	}
 
-	async fn supervise_remote(self, target: DialTarget, token: String) {
+	async fn supervise_remote(self, credential: Credential, target: DialTarget, dial: crate::nodes::Dial) {
 		let log_peer = target.key.clone();
-		if let Err(err) = self.run_remote(&target, token).await {
-			tracing::warn!(%err, peer = %log_peer, "cluster peer connection ended");
-		}
+		let dialers = self.shared.dialers.clone();
+		dialers
+			.supervise(async move {
+				if let Err(err) = self.run_remote(&target, credential, &dial).await {
+					tracing::warn!(%err, peer = %log_peer, "cluster peer connection ended");
+				}
+			})
+			.await;
 	}
 
 	#[tracing::instrument("remote", skip_all, err, fields(remote = %target.key))]
-	async fn run_remote(self, target: &DialTarget, token: String) -> anyhow::Result<()> {
-		let mut urls = target.addrs();
-		let cost = target.cost;
-		// Apply the shared cluster token unless the URL already carries its own
-		// non-empty `?jwt=` (a per-peer inline token or object `token` wins; the
-		// shared token still covers peers that have none). An empty
-		// `?jwt=` counts as absent, as `moq auth serve` reads it.
-		// LAN dials never get the token: they authenticate with the mDNS credential.
-		if !target.lan && !token.is_empty() {
-			for url in &mut urls {
-				if !url.query_pairs().any(|(key, value)| key == "jwt" && !value.is_empty()) {
-					url.query_pairs_mut().append_pair("jwt", &token);
-				}
-			}
-		}
-
-		let addrs = moq_tokio::Addrs::collect(urls).context("peer advertised no reachable address")?;
-
+	async fn run_remote(
+		self,
+		target: &DialTarget,
+		mut credential: Credential,
+		dial: &crate::nodes::Dial,
+	) -> anyhow::Result<()> {
 		let mut redial = Redial::default();
+		let mut shutdown = self.shared.shutdown.clone();
 
 		loop {
+			// A draining relay dials nothing new: its peers would only be drained again.
+			if shutdown.deadline().is_some() {
+				return Ok(());
+			}
 			let mut connected = false;
-			// An attempt only ends in an error: its own reconnects retry until they give up.
-			let Err(err) = self
-				.run_remote_once(&addrs, cost, target.lan, target.fingerprint.as_deref(), &mut connected)
-				.await;
+			let result = match moq_tokio::Addrs::collect(target.addrs()).context("peer advertised no reachable address")
+			{
+				Ok(addrs) => {
+					self.run_remote_once(&addrs, target, &mut credential, dial, &mut connected)
+						.await
+				}
+				Err(err) => Err(err),
+			};
+			dial.disconnected();
+
+			// An attempt ends in an error, its own reconnects having given up, or drained.
+			let err = match result {
+				Ok(()) => return Ok(()),
+				Err(err) => err,
+			};
 			tracing::warn!(%err, "cluster peer error; will retry");
 
-			let wait = redial.next(connected, &mut rand::rng());
-			tokio::time::sleep(wait).await;
+			let wait = redial.next(connected, &mut kio::clock::rng());
+			tokio::select! {
+				biased;
+				() = shutdown.started() => return Ok(()),
+				() = kio::clock::sleep(wait) => {}
+			}
 		}
 	}
 
-	/// One session to `target` over `addrs`. It runs until the session gives up, and
+	/// One session to `target` over `addrs`, presenting `credential` as it changes. It
+	/// runs until the session gives up, or until the relay's drain has drained it, and
 	/// sets `connected` once the peer has accepted it.
 	async fn run_remote_once(
 		&self,
 		addrs: &moq_tokio::Addrs,
-		cost: Option<u64>,
-		lan: bool,
-		fingerprint: Option<&str>,
+		target: &DialTarget,
+		credential: &mut Credential,
+		dial: &crate::nodes::Dial,
 		connected: &mut bool,
-	) -> anyhow::Result<std::convert::Infallible> {
+	) -> anyhow::Result<()> {
 		// Each attempt is its own session, so it gets its own id. Matches the span an
 		// accepted connection runs under, so both directions log the same way.
 		let id = self.next_connection_id();
-		self.run_remote_session(id, addrs, cost, lan, fingerprint, connected)
+		// A panic fails this attempt like any other error, so the peer is redialed.
+		moq_tokio::panic::isolate(self.run_remote_session(id, addrs, target, credential, dial, connected))
 			.instrument(tracing::info_span!("conn", id))
 			.await
+			.context("cluster peer session panicked")?
 	}
 
 	async fn run_remote_session(
 		&self,
 		id: u64,
 		addrs: &moq_tokio::Addrs,
-		cost: Option<u64>,
-		lan: bool,
-		fingerprint: Option<&str>,
+		target: &DialTarget,
+		credential: &mut Credential,
+		dial: &crate::nodes::Dial,
 		connected: &mut bool,
-	) -> anyhow::Result<std::convert::Infallible> {
-		// The peer URL may carry the cluster JWT in its query, so neither the log
+	) -> anyhow::Result<()> {
+		// A LAN peer's URL carries its mDNS credential in the path, so neither the log
 		// line nor the node label below may show the raw URL.
 		let first = addrs.as_slice().first().expect("Addrs is non-empty").url();
 		let redacted = moq_tokio::RedactedUrl::new(first);
 		tracing::info!(url = %redacted, "dialing cluster peer");
 
-		let client = if lan {
-			self.lan_client(fingerprint)?
-		} else {
-			self.client
-				.clone()
-				.context("internal: cluster peer dial without an attached QUIC client")?
+		// Each session gets its own client, so its own UDP socket and source port: a
+		// path that drops one 5-tuple strands this peer only until the reconnect loop
+		// gives up, and the next session leaves from a fresh port. A fixed `[connect]`
+		// bind port names a single source port, so static and API peers share the
+		// client bound to it instead.
+		let (client, _held) = match (&self.shared.dial, target.lan) {
+			(Some(shared), false) => (moq_tokio::Client::clone(shared), None),
+			_ => {
+				let client = self.peer_client(true, Some(target))?;
+				let held = self.shared.dialers.hold(&client)?;
+				(client, Some(held))
+			}
 		};
 
 		// Cluster dials use their configured stats tier. Cluster peers carry no auth
 		// root, so presence is keyed under the empty root within the cluster tier.
-		// The peer's routes entered the cluster elsewhere. A peer that predates the
-		// hidden opt-in still discovers our hidden routes; see `connection::authorize`.
-		let origin = self.origin.clone().peer();
+		// The peer's routes entered the cluster elsewhere, and an upstream peer is
+		// never offered another upstream's. A peer that predates the hidden opt-in
+		// still discovers our hidden routes; see `Cluster::scope`.
+		let origin = match target.upstream {
+			true => self.origin.clone().with_link(origin::Link::Upstream),
+			false => self.origin.clone().with_link(origin::Link::Peer),
+		};
+		// The link is one presence across reconnects: each session it dials records how it
+		// ended, and the last one to end decides whether the link failed.
+		let stats = self
+			.stats
+			.tier(self.cluster_tier())
+			.session(moq_net::stats::SessionInfo::new(Path::empty()));
 		let mut client = client
 			.with_publisher(origin.consume().with_hidden(true))
 			.with_subscriber(origin)
-			.with_stats(self.stats.tier(self.cluster_tier()).session(""));
-		if let Some(cost) = cost {
+			.with_stats(stats)
+			.with_limits(self.shared.peer_limits);
+		if let Some(cost) = target.cost {
 			client = client.with_cost(cost);
 		}
+		// One node for every session this attempt dials, so a replacement that takes over
+		// from a session that could not renew its token in band is the same peer
+		// reconnecting: routes learned on either stay off both.
+		let client = client.with_peer_node(moq_net::NodeId::random());
+		// Counted by the relay's drain before the first dial, so a drain that starts
+		// while the session connects still waits for it.
+		let serving = self.shared.shutdown.serve_link();
 		// The GOAWAY lifecycle lives in the reconnect loop: on an upstream GOAWAY it
 		// dials the replacement while the old session keeps serving, so the old
 		// routes stay attached and the origin hands live tracks over at a group
@@ -1697,78 +2591,197 @@ impl Cluster {
 		// through backoff and eventually gives up instead of migrating forever.
 		// Downstream sessions never see a GOAWAY of their own.
 		//
-		// Forced on regardless of `--client-reconnect`: that flag is about the
-		// relay's own upstream dial, and a cluster peer link that stopped following
-		// GOAWAY would break rolling handoff, redialing the drained URL after the
-		// old session finally closed instead of migrating to the replacement.
+		// Forced on, whatever the template client says: a cluster peer link that
+		// stopped following GOAWAY would break rolling handoff, redialing the drained
+		// URL after the old session finally closed instead of migrating to the
+		// replacement.
 		//
 		// A GOAWAY naming no URI is a relay draining to restart. A peer URL names
-		// that one node, so a redial would only reach the draining process again
-		// and replay both announce tables there for the rest of its window. Its
-		// routes are already re-priced to the maximum, so the session serves on
-		// until the node closes it, and the redial after that finds the replacement.
-		let mut reconnect = client
-			.with_reconnect(true)
-			.with_restart(moq_tokio::Restart::Wait)
-			.connect(addrs.clone());
-		let mut connection = None;
+		// that one node, so the loop redials it once: a node that hands its port to
+		// a replacement serving beside it (see `handoff`) is reached that way, and
+		// the drained session leaves within its handover. A redial that reaches the
+		// draining process again is drained at once, and serves on until the node
+		// closes it rather than redialing for the rest of its window; its routes
+		// already rank as draining, below the replacement's once those are eligible in the
+		// same claim, and the redial after that close finds the replacement.
+		let client = client.with_reconnect(true).with_restart(moq_tokio::Restart::Handoff);
+		let connect = |id: u64, tokens: Vec<moq_net::auth::Token>| {
+			Leg::new(id, client.clone().with_credentials(tokens).connect(addrs.clone()))
+		};
+
+		let mut presented = credential.current();
+		let mut live = connect(id, presented.clone());
+		let mut renewal = Renewal::Settled;
+		// Spaces out replacements the peer keeps refusing, while the live session serves.
+		let mut retry = Redial::default();
+		let mut retiring = futures::stream::FuturesUnordered::new();
+		let mut shutdown = self.shared.shutdown.clone();
 		loop {
-			match reconnect.status().await? {
-				moq_tokio::Status::Connected if connection.is_none() => {
-					*connected = true;
-					connection = Some(self.nodes.connect_outbound(id, redacted.to_string()));
+			dial.observe(live.id, &live.observation);
+			*connected |= live.observation.connects > 0;
+			tokio::select! {
+				biased;
+				() = shutdown.started() => break,
+				changed = live.changed() => {
+					if let Err(err) = changed {
+						// The live session gave up: a replacement already dialed carries on.
+						let Renewal::Replacing(next) = std::mem::replace(&mut renewal, Renewal::Settled) else {
+							return Err(err.into());
+						};
+						live = *next;
+					}
 				}
-				moq_tokio::Status::Disconnected => connection = None,
-				moq_tokio::Status::Migrating => {}
-				_ => {}
+				renewed = renewal.next() => match renewed {
+				Renewed::Replacement(changed) => {
+					let Renewal::Replacing(next) = &renewal else { unreachable!("only a replacement changes") };
+					match changed {
+						Ok(()) if next.serving() => {
+							let Renewal::Replacing(next) = std::mem::replace(&mut renewal, Renewal::Settled) else {
+								unreachable!("checked above");
+							};
+							let old = std::mem::replace(&mut live, *next);
+							tracing::info!("a session presenting the new token connected; draining the old one");
+							retiring.push(old.retire(dial, self.shared.shutdown.drain_timeout));
+							retry = Redial::default();
+						}
+						Ok(()) => dial.observe(next.id, &next.observation),
+						Err(err) => {
+							let wait = retry.next(false, &mut kio::clock::rng());
+							tracing::warn!(%err, ?wait, "the peer refused a session presenting the new token; the current one serves until a retry");
+							renewal = Renewal::Waiting(Box::pin(kio::clock::sleep(wait)));
+						}
+					}
+				}
+				Renewed::Answered(answered) => match answered {
+					Ok(()) => {
+						tracing::info!("the peer accepted the new token on the live session");
+						renewal = Renewal::Settled;
+					}
+					// Refused, or a session that carries no token in band (before lite-07):
+					// either way, a new session presenting it is the only way to renew it.
+					Err(err) => {
+						tracing::info!(%err, "the live session did not take the new token; dialing a replacement");
+						renewal = Renewal::Replacing(Box::new(connect(self.next_connection_id(), presented.clone())));
+					}
+				},
+				Renewed::Retry => {
+					renewal = Renewal::Replacing(Box::new(connect(self.next_connection_id(), presented.clone())));
+				}
+				},
+				() = credential.changed() => {
+					let tokens = credential.current();
+					if tokens == presented {
+						continue;
+					}
+					presented = tokens;
+					// Every later dial presents them, and the live session tries them in band.
+					let set = live.connecting.tokens();
+					set.set(presented.clone());
+					retry = Redial::default();
+					renewal = match (&renewal, presented.is_empty()) {
+						// In band only adds a token: a session's connection credential lasts as long
+						// as it does, so dropping every token takes a session dialed without one. So
+						// does a replacement under way, which presents what it was dialed with.
+						(_, true) | (Renewal::Replacing(_) | Renewal::Waiting(_), false) => {
+							Renewal::Replacing(Box::new(connect(self.next_connection_id(), presented.clone())))
+						}
+						(Renewal::Settled | Renewal::Answering(_), false) => {
+							Renewal::Answering(Box::pin(async move { set.answered().await }))
+						}
+					};
+				}
+				() = async { retiring.next().await; }, if !retiring.is_empty() => {}
 			}
 		}
+		// A replacement still connecting has nothing to drain.
+		drop(renewal);
+		// Drained like an accepted session, so the peer hears GOAWAY and moves its
+		// routes before this relay goes, rather than seeing the link drop as a crash.
+		let ((), ()) = tokio::join!(
+			async {
+				match live.established() {
+					Some(connection) => serving.drain_link(connection).await,
+					// A first dial still running has nothing to drain.
+					None => drop(serving),
+				}
+			},
+			async { while retiring.next().await.is_some() {} }
+		);
+		Ok(())
 	}
 
-	/// A client for one LAN dial: request-path versions, ephemeral bind, and
-	/// the advertised fingerprint pinned on a clean TLS config so the relay's
-	/// CA roots cannot combine with it.
-	fn lan_client(&self, fingerprint: Option<&str>) -> anyhow::Result<moq_tokio::Client> {
+	/// A peer client from the dial template, with the [`Options::peer`] QUIC
+	/// limits, since every dial is a peer.
+	///
+	/// An `ephemeral` client is one session's alone: it binds an ephemeral port on
+	/// the template's bind address, and its reconnect loop always gives up, so a
+	/// redial moves to a fresh socket rather than retrying one the path may be
+	/// dropping.
+	///
+	/// Every peer client's reconnect loop gives up eventually: an unset or `none`
+	/// backoff timeout, which would retry forever, takes [`PEER_RETRY`] instead. The
+	/// redial loop already retries forever from a fresh socket.
+	///
+	/// A LAN `target` keeps only request-path versions. A `target` fingerprint is
+	/// pinned on a clean TLS config, so the relay's CA roots cannot combine with it.
+	fn peer_client(&self, ephemeral: bool, target: Option<&DialTarget>) -> anyhow::Result<moq_tokio::Client> {
 		let mut connect = self
+			.shared
 			.connect
-			.clone()
-			.context("internal: LAN dial without Cluster::with_connect")?;
-		connect.backoff.timeout = std::time::Duration::ZERO;
-		connect.once = Some(false);
-		let mut bind = connect.resolve().bind;
-		bind.set_port(0);
-		connect.bind = Some(bind);
-		connect.version = connect
-			.versions()
-			.iter()
-			.filter(|version| Self::carries_request_path(version))
-			.copied()
-			.collect();
-		if let Some(fingerprint) = fingerprint {
+			.as_deref()
+			.cloned()
+			.context("cluster dial without a dial template (call Cluster::with_connect)")?;
+		if ephemeral {
+			let mut bind = connect.resolve().bind;
+			bind.set_port(0);
+			connect.bind = Some(bind);
+		}
+		if connect.backoff.timeout().is_none() {
+			connect.backoff.timeout = Some(PEER_RETRY.into());
+		}
+		if target.is_some_and(|target| target.lan) {
+			connect.version = connect
+				.versions()
+				.iter()
+				.filter(|version| version.has_request_path())
+				.copied()
+				.collect();
+		}
+		if let Some(fingerprint) = target.and_then(|target| target.fingerprint.as_deref()) {
 			connect.tls = moq_tokio::tls::Connect::default();
 			connect.tls.fingerprint = vec![fingerprint.to_string()];
 		}
-		let quic = self.quic.clone().unwrap_or_default();
-		Ok(connect.init(quic)?)
+		let mut quic = self.shared.quic.as_deref().cloned().unwrap_or_default();
+		self.shared.peer_quic.dial(&mut quic);
+		let mut config = moq_tokio::client::Config::default();
+		config.connect = connect;
+		config.quic = quic;
+		#[cfg(feature = "test-support")]
+		{
+			config.sim = self.shared.sim.clone();
+		}
+		Ok(config.init()?)
 	}
 
 	/// Start a reconnecting LAN session from discovered details. Tests wire this
 	/// without multicast.
-	#[cfg(all(test, feature = "cluster-lan"))]
-	fn dial_lan_target(&self, target: &DialTarget) -> anyhow::Result<moq_tokio::Connection> {
+	#[cfg(test)]
+	fn dial_lan_target(&self, target: &DialTarget) -> anyhow::Result<moq_tokio::Connecting> {
 		let addrs = moq_tokio::Addrs::collect(target.addrs()).context("peer advertised no reachable address")?;
+		let origin = self.origin.clone().with_link(origin::Link::Peer);
 		let mut client = self
-			.lan_client(target.fingerprint.as_deref())?
-			.with_origin(self.origin.clone().peer());
+			.peer_client(true, Some(target))?
+			.with_publisher(&origin)
+			.with_subscriber(origin);
 		if let Some(cost) = target.cost {
 			client = client.with_cost(cost);
 		}
 		Ok(client.connect(addrs))
 	}
 
-	#[cfg(all(test, feature = "cluster-lan"))]
+	#[cfg(test)]
 	fn set_lan_credential(&self, credential: impl Into<String>) {
-		let _ = self.lan_auth.set(LanAuth {
+		let _ = self.shared.lan_auth.set(LanAuth {
 			credential: credential.into(),
 		});
 	}
@@ -1776,11 +2789,10 @@ impl Cluster {
 
 /// Advertise this listener on the LAN: fingerprint when the certificate was
 /// generated, node URL when configured, secret when shared.
-#[cfg(feature = "cluster-lan")]
 async fn lan_discovery(
 	advertise: &LanAdvertise,
 	node: Option<&str>,
-	secret: Option<&str>,
+	secret: Option<&std::path::Path>,
 	app: moq_tokio::mdns::App,
 ) -> anyhow::Result<moq_tokio::mdns::Discovery> {
 	let mut config = moq_tokio::mdns::Config::new(app, advertise.port);
@@ -1808,10 +2820,12 @@ async fn lan_discovery(
 			 Only `?cost=` may be advertised; pass credentials with `--cluster-token` instead.",
 			published.join(", ")
 		);
+		// Every LAN peer skips an advertised cost that is malformed or 0, so refuse it here.
+		take_cost(&mut url.clone()).context("invalid --cluster-node")?;
 		config = config.with_node(url);
 	}
 	if let Some(secret) = secret {
-		let secret = moq_tokio::mdns::Secret::load(secret).context("invalid --cluster-lan-secret")?;
+		let secret = moq_tokio::secret::Secret::read(secret).context("invalid --cluster-lan-secret")?;
 		config = config.with_secret(secret);
 	}
 	Ok(config.advertise().await?)
@@ -1822,7 +2836,9 @@ async fn lan_discovery(
 /// The param is dial-side configuration, not something the peer reads off the
 /// URL (it rides SETUP instead), so it is stripped before connecting. An
 /// unparseable value is an error rather than a silent default: a mispriced link
-/// skews routing for every broadcast crossing it.
+/// skews routing for every broadcast crossing it. So is 0: route selection
+/// converges only because every link costs something, so extending a route never
+/// leaves it as cheap as the one it came from.
 fn take_cost(url: &mut Url) -> anyhow::Result<Option<u64>> {
 	let Some(value) = url
 		.query_pairs()
@@ -1833,6 +2849,10 @@ fn take_cost(url: &mut Url) -> anyhow::Result<Option<u64>> {
 	let cost: u64 = value
 		.parse()
 		.with_context(|| format!("invalid cost {value:?} on cluster peer URL"))?;
+	anyhow::ensure!(
+		cost > 0,
+		"cost 0 on cluster peer URL; a link costs at least 1, the price of an unpriced link"
+	);
 
 	let remaining: Vec<(String, String)> = url
 		.query_pairs()
@@ -1850,8 +2870,7 @@ fn take_cost(url: &mut Url) -> anyhow::Result<Option<u64>> {
 	Ok(Some(cost))
 }
 
-/// Drop `?jwt=` so a LAN dial never presents [`Config::token`].
-#[cfg(feature = "cluster-lan")]
+/// Drop `?jwt=` so a dial never presents [`Config::token`] in its URL.
 fn strip_jwt(url: &mut Url) {
 	let remaining: Vec<(String, String)> = url
 		.query_pairs()
@@ -1867,7 +2886,7 @@ fn strip_jwt(url: &mut Url) {
 	}
 }
 
-/// Whether a `--cluster-connect-api` source is an http(s) URL (otherwise it's
+/// Whether a `--cluster-api-url` source is an http(s) URL (otherwise it's
 /// treated as a local file path, which needs no TLS client).
 fn connect_api_is_http(source: &str) -> anyhow::Result<bool> {
 	let Ok(url) = Url::parse(source) else { return Ok(false) };
@@ -1878,7 +2897,7 @@ fn connect_api_is_http(source: &str) -> anyhow::Result<bool> {
 			Some(url::Host::Domain(host)) => host == "localhost",
 			None => false,
 		};
-		anyhow::ensure!(loopback, "--cluster-connect-api requires HTTPS except on loopback");
+		anyhow::ensure!(loopback, "--cluster-api-url requires HTTPS except on loopback");
 	}
 	Ok(matches!(url.scheme(), "http" | "https"))
 }
@@ -1887,7 +2906,7 @@ fn connect_api_is_http(source: &str) -> anyhow::Result<bool> {
 ///
 /// The modern form is a full URL, e.g. `https://host/?jwt=TOKEN`, which is used
 /// verbatim. A bare host or `host:port` is wrapped in `https://.../` for
-/// `--cluster-connect-api` lists; user-supplied `--cluster-connect` entries
+/// `--cluster-api-url` lists; user-supplied `--cluster-connect` entries
 /// refuse that form through [`Config::deprecated`].
 fn peer_url(peer: &str) -> anyhow::Result<Url> {
 	// A full URL has a scheme separator; a bare host or `host:port` does not
@@ -1904,39 +2923,6 @@ fn peer_url(peer: &str) -> anyhow::Result<Url> {
 /// `--cluster-connect` entries that still use it.
 fn is_legacy_peer(peer: &str) -> bool {
 	!peer.contains("://")
-}
-
-/// Canonical dedupe key for a cluster peer, so the same relay reached via
-/// different spellings (a full URL vs a bare `host:port`, with or without an
-/// inline `?jwt=`) shares one [`DialMap`] entry instead of opening a duplicate
-/// session. Drops the query (the jwt isn't part of a peer's identity) and lets
-/// `Url` normalize the scheme, host case, and default port. Falls back to the
-/// raw string if the peer can't be parsed.
-///
-/// It has to absorb every normalization a discovery path applies on the way in,
-/// or one relay gets two keys and is dialed twice.
-pub(crate) fn canonicalize_peer_key(peer: &str) -> String {
-	match peer_url(peer) {
-		Ok(mut url) => {
-			url.set_query(None);
-			// mDNS strips these before advertising, so a key that kept them would
-			// give one relay two identities.
-			url.set_fragment(None);
-			url.set_username("").ok();
-			url.set_password(None).ok();
-			// Trim and collapse path slashes: a non-special scheme like `moqt` keeps
-			// its trailing slash otherwise, and `moqt://a.example:4443/` is an
-			// ordinary way to spell the same node as `moqt://a.example:4443`.
-			let segments: Vec<&str> = url.path().split('/').filter(|s| !s.is_empty()).collect();
-			let path = match segments.is_empty() {
-				true => String::new(),
-				false => format!("/{}", segments.join("/")),
-			};
-			url.set_path(&path);
-			url.into()
-		}
-		Err(_) => peer.to_string(),
-	}
 }
 
 /// The wait between dials of one cluster peer: exponential with full jitter, so a
@@ -1971,63 +2957,137 @@ impl Default for Redial {
 	}
 }
 
-/// Deserialize a field that accepts either a TOML boolean or string into an
-/// `Option<String>` (booleans become `"true"` / `"false"`). Lets the removed
-/// `cluster.mesh` parse in both its released forms, `mesh = true` and
-/// `mesh = "<url>"`, so it is refused by name rather than as an unknown type.
-fn deserialize_bool_or_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
-where
-	D: serde::Deserializer<'de>,
-{
-	use serde::Deserialize as _;
-
-	#[derive(serde::Deserialize)]
-	#[serde(untagged)]
-	enum BoolOrString {
-		Bool(bool),
-		Str(String),
+#[cfg(test)]
+impl Driver {
+	/// How many of its tasks are still running.
+	pub(crate) fn len(&self) -> usize {
+		self.work.len()
 	}
 
-	Ok(
-		Option::<BoolOrString>::deserialize(deserializer)?.map(|value| match value {
-			BoolOrString::Bool(value) => value.to_string(),
-			BoolOrString::Str(value) => value,
-		}),
-	)
+	/// Add a task named `name` that panics on its first poll.
+	pub(crate) fn inject_panic(&mut self, name: &'static str) {
+		self.work.push(Child::new(name, async { panic!("injected") }));
+	}
+}
+
+#[cfg(test)]
+impl Cluster {
+	/// [`Self::new`] with its [`Driver`] spawned onto the ambient runtime, the way a
+	/// test edge runs it. A failed driver panics its task.
+	pub(crate) fn spawn(options: Options) -> anyhow::Result<Self> {
+		let (cluster, driver) = Self::new(options)?;
+		tokio::spawn(async move {
+			if let Err(err) = driver.run().await {
+				panic!("cluster driver failed: {err:#}");
+			}
+		});
+		Ok(cluster)
+	}
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
 	use crate::Config as RelayConfig;
-
-	fn new_cluster(config: Config) -> anyhow::Result<Cluster> {
-		Cluster::new(Options::new(config))
-	}
+	use moq_net::frame::Frame;
 
 	#[tokio::test]
-	async fn cluster_hop_limit_reaches_the_shared_origin() {
-		assert_eq!(
-			new_cluster(Config::default()).unwrap().origin.config().max_hops.get(),
-			32
-		);
-		for cap in [1, 6, 32] {
-			let cluster = new_cluster(Config {
-				max_hops: Some(cap),
-				..Default::default()
-			})
-			.unwrap();
-			assert_eq!(cluster.origin.config().max_hops.get(), cap);
+	async fn session_limits_follow_the_admitted_grant() {
+		let mut options = Options::default();
+		options.client.announces = 2;
+		options.peer.announces = 20;
+		let cluster = Cluster::spawn(options).unwrap();
+		for (link, expected) in [
+			(None, 2),
+			(Some(moq_auth::Link::Peer), 20),
+			(Some(moq_auth::Link::Upstream), 20),
+		] {
+			let mut grant = moq_auth::Grant::new(moq_net::Prefix::all(), moq_net::Prefix::all());
+			grant.link = link;
+			let (_producer, consumer) = moq_auth::lease::Producer::new(grant);
+			// A cluster-looking path alone never selects the peer policy.
+			let lease = auth::Lease::new("/.cluster/untrusted", consumer).unwrap();
+			let limits = cluster.limits(&lease);
+			assert_eq!(limits.announces, expected);
 		}
-		for cap in [0, 33, usize::MAX] {
-			let err = new_cluster(Config {
-				max_hops: Some(cap),
-				..Default::default()
-			})
-			.err()
-			.unwrap();
-			assert!(err.to_string().contains("--cluster-max-hops"), "{err}");
+	}
+
+	/// A verified certificate is a fact for the auth server: only a `peer` grant
+	/// discovers hidden routes without asking, on both scoping paths.
+	#[tokio::test]
+	async fn only_a_peer_grant_discovers_hidden_routes() {
+		let cluster = new_cluster(Config::default()).expect("cluster");
+		let _hidden = cluster
+			.origin
+			.route(".stats/node", moq_net::origin::RouteOptions::default());
+		let _visible = cluster.origin.route("room", moq_net::origin::RouteOptions::default());
+		let mut request = moq_auth::Request::new("test", moq_auth::Transport::Quic, "/");
+		request.tls = Some({
+			let mut peer = moq_auth::Peer::new("edge0", "ab".repeat(32));
+			peer.chain = vec!["ab".repeat(32)];
+			peer.issuer = "CN=cluster".into();
+			peer
+		});
+		for peer in [false, true] {
+			for session in [false, true] {
+				let mut grant = moq_auth::Grant::new(moq_auth::Prefix::all(), moq_auth::Prefix::all());
+				grant.link = peer.then_some(moq_auth::Link::Peer);
+				let lease = auth::Lease::new("/", moq_auth::lease::Consumer::fixed(grant)).unwrap();
+				let admitted = match session {
+					true => cluster.scope_session(lease, &request),
+					false => cluster.scope(lease, &request),
+				}
+				.expect("admitted");
+				let mut announced = admitted.subscriber.expect("subscribe grant").routes();
+				let mut seen = Vec::new();
+				while let Some(route) = try_next_announced(&mut announced) {
+					seen.push(route.prefix.to_string());
+				}
+				let expected: &[&str] = if peer { &[".stats/node", "room"] } else { &["room"] };
+				assert_eq!(seen, expected, "peer={peer}, session={session}");
+			}
 		}
+	}
+
+	/// A millisecond track: the frames written here carry timestamps.
+	fn timed() -> moq_net::track::Info {
+		moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)
+	}
+
+	/// The next route and whether it is active.
+	async fn next_update(announced: &mut moq_net::origin::Routes) -> Option<(moq_net::announce::Announce, bool)> {
+		match announced.next().await? {
+			moq_net::origin::RouteEvent {
+				kind:
+					moq_net::origin::RouteKind::Start
+					| moq_net::origin::RouteKind::Update
+					| moq_net::origin::RouteKind::Restart,
+				announce: route,
+				..
+			} => Some((route, true)),
+			moq_net::origin::RouteEvent {
+				kind: moq_net::origin::RouteKind::End | moq_net::origin::RouteKind::Offline,
+				announce: route,
+				..
+			} => Some((route, false)),
+			other => panic!("unexpected route event {other:?}"),
+		}
+	}
+
+	/// The next announcement without blocking.
+	fn try_next_announced(announced: &mut moq_net::origin::Routes) -> Option<moq_net::announce::Announce> {
+		match announced.try_next()? {
+			moq_net::origin::RouteEvent {
+				kind: moq_net::origin::RouteKind::Start,
+				announce: route,
+				..
+			} => Some(route),
+			other => panic!("expected an announcement: got {other:?}"),
+		}
+	}
+
+	fn new_cluster(config: Config) -> anyhow::Result<Cluster> {
+		Cluster::spawn(Options::new(config))
 	}
 
 	/// A grant's mount reaches the target for subscribe and refuses publish, both
@@ -2035,31 +3095,55 @@ mod tests {
 	#[tokio::test]
 	async fn session_handles_apply_grant_mounts() {
 		let cluster = new_cluster(Config::default()).expect("cluster");
-		let everything = || moq_net::Patterns::from(moq_net::Pattern::all());
+		let everything = || moq_net::Prefixes::all();
 		let mut grant = moq_auth::Grant::new(everything(), everything());
 		grant.mounts.insert(".svc".into(), ".svc/pid".into());
-		let token = auth::Token::new("/pid", &grant);
+		let token = auth::Granted::new("/pid", &grant).unwrap();
 
 		let _worker = cluster
 			.origin
-			.publish(".svc/pid/foo", origin::Route::default())
+			.route(".svc/pid/foo", moq_net::origin::RouteOptions::default())
 			.expect("publish at the fleet path");
 		let subscriber = cluster.subscriber(&token).expect("subscribe grant").consume();
 		let broadcast = subscriber
-			.request_broadcast(".svc/foo")
+			.request(".svc/foo", None)
 			.await
 			.expect("resolves through the mount");
 		assert_eq!(broadcast.info().path.as_str(), ".svc/foo");
 
 		let publisher = cluster.publisher(&token).expect("publish grant");
-		assert!(publisher.create_broadcast(".svc/foo").is_err());
-		publisher.create_broadcast("cam").expect("publish outside the mount");
+		assert!(
+			publisher
+				.route(".svc/foo", moq_net::origin::RouteOptions::hidden())
+				.is_err()
+		);
+		let _cam = publisher
+			.route("cam", moq_net::origin::RouteOptions::hidden())
+			.expect("publish outside the mount");
 
 		// A mount the origin refuses admits nothing rather than half a grant.
 		grant.mounts.insert(".svc/x".into(), ".other".into());
-		let token = auth::Token::new("/pid", &grant);
+		let token = auth::Granted::new("/pid", &grant).unwrap();
 		assert!(cluster.subscriber(&token).is_none());
 		assert!(cluster.publisher(&token).is_none());
+	}
+
+	/// A grant's hidden exclusion, named from the session's root, keeps the publisher off
+	/// the hidden paths beneath it, while its plain paths, and hidden ones elsewhere, publish.
+	#[tokio::test]
+	async fn session_handles_apply_grant_hidden_exclusions() {
+		let cluster = new_cluster(Config::default()).expect("cluster");
+		let everything = || moq_net::Prefixes::all();
+		let mut grant = moq_auth::Grant::new(everything(), everything());
+		grant.publish.exclude_hidden = "robot/d".parse::<moq_net::Prefix>().unwrap().into();
+		let token = auth::Granted::new("/pid", &grant).unwrap();
+		let publisher = cluster.publisher(&token).expect("publish grant");
+		let options = moq_net::origin::RouteOptions::hidden;
+		assert!(publisher.route("robot/d/cam/.server", options()).is_err());
+		let _cam = publisher.route("robot/d/cam", options()).expect("a plain path beneath");
+		let _role = publisher
+			.route("robot/.server/d", options())
+			.expect("a hidden path elsewhere");
 	}
 
 	/// A grant whose mounts chain, or whose mount point is a wildcard, admits
@@ -2068,62 +3152,217 @@ mod tests {
 	#[tokio::test]
 	async fn session_handles_refuse_invalid_grant_mounts() {
 		let cluster = new_cluster(Config::default()).expect("cluster");
-		let everything = || moq_net::Patterns::from(moq_net::Pattern::all());
+		let everything = || moq_net::Prefixes::all();
 		let invalid: [&[(&str, &str)]; 2] = [&[(".a", "pid/.z"), (".z", "secret")], &[("*", ".svc/pid")]];
 		for mounts in invalid {
 			let mut grant = moq_auth::Grant::new(everything(), everything());
 			for (at, target) in mounts {
 				grant.mounts.insert((*at).into(), (*target).into());
 			}
-			let token = auth::Token::new("/pid", &grant);
+			let token = auth::Granted::new("/pid", &grant).unwrap();
 			assert!(cluster.subscriber(&token).is_none(), "{mounts:?}");
 			assert!(cluster.publisher(&token).is_none(), "{mounts:?}");
 		}
 	}
 
+	fn with_stats() -> Options {
+		Options::default().with_stats(crate::stats::Config {
+			enabled: true,
+			..Default::default()
+		})
+	}
+
+	#[test]
+	fn stats_build_without_a_runtime() {
+		let (cluster, driver) = Cluster::new(with_stats()).unwrap();
+		assert!(cluster.stats.is_enabled());
+		drop((cluster, driver));
+	}
+
+	#[test]
+	fn invalid_stats_config_errors() {
+		let options = Options::default().with_stats(crate::stats::Config {
+			enabled: true,
+			interval: Some(Duration::ZERO.into()),
+			..Default::default()
+		});
+		let err = Cluster::new(options).err().expect("a zero interval is refused");
+		assert!(format!("{err}").contains("stats.interval"), "got: {err}");
+	}
+
+	#[kio::test]
+	async fn stats_end_with_the_driver() {
+		let (cluster, driver) = Cluster::new(with_stats()).unwrap();
+		let consumer = cluster.origin.consume();
+		let path = Path::from_static(".stats/node");
+		let announced = async {
+			consumer
+				.follow(&path, None)
+				.unwrap()
+				.available()
+				.await
+				.unwrap()
+				.unwrap()
+		};
+		let futures::future::Either::Right((broadcast, driver)) =
+			futures::future::select(Box::pin(driver.run()), Box::pin(announced)).await
+		else {
+			panic!("the driver stopped before publishing stats");
+		};
+		assert!(!broadcast.is_closed());
+		drop(driver);
+		assert!(broadcast.is_closed(), "dropping the driver stopped the publisher");
+		drop(cluster);
+	}
+
+	/// Only cluster peers publish under the stats prefix: a client grant of everything
+	/// can neither route nor announce there, yet still reads the relay's stats.
+	#[kio::test]
+	async fn only_peers_publish_under_the_stats_prefix() {
+		let (cluster, driver) = Cluster::new(with_stats()).unwrap();
+		let options = || moq_net::origin::RouteOptions::default();
+		for link in [None, Some(moq_auth::Link::Peer), Some(moq_auth::Link::Upstream)] {
+			let peer = link.is_some();
+			let mut grant = moq_auth::Grant::new(moq_auth::Prefix::all(), moq_auth::Prefix::all());
+			grant.link = link;
+			let token = auth::Lease::new("/", moq_auth::lease::Consumer::fixed(grant)).unwrap();
+			let publisher = cluster.publisher(token.granted()).expect("publish grant");
+			assert!(publisher.route("room", options()).is_ok());
+			for path in [".stats", ".stats/node", ".stats/node/evil"] {
+				assert_eq!(
+					publisher.route(path, options()).is_ok(),
+					peer,
+					"route {path}, peer={peer}"
+				);
+				assert_eq!(
+					publisher.claim(path, options()).is_ok(),
+					peer,
+					"claim {path}, peer={peer}"
+				);
+			}
+			assert!(publisher.route(".statsish", options()).is_ok());
+		}
+
+		let grant = moq_auth::Grant::new(moq_auth::Prefix::all(), moq_auth::Prefix::all());
+		let token = auth::Lease::new("/", moq_auth::lease::Consumer::fixed(grant)).unwrap();
+		let consumer = cluster.subscriber(token.granted()).expect("subscribe grant").consume();
+		let path = Path::from_static(".stats/node");
+		let read = async {
+			consumer
+				.follow(&path, None)
+				.unwrap()
+				.available()
+				.await
+				.unwrap()
+				.unwrap()
+		};
+		let futures::future::Either::Right(_) = futures::future::select(Box::pin(driver.run()), Box::pin(read)).await
+		else {
+			panic!("the driver stopped before publishing stats");
+		};
+	}
+
+	/// With root stats on, a client scoped to a root reads that root's view at
+	/// `.stats/node` under it, cannot publish there, and reading it counts nowhere.
+	#[tokio::test(start_paused = true)]
+	async fn a_root_reads_its_own_stats() {
+		let cluster = Cluster::spawn(Options::default().with_stats(crate::stats::Config {
+			enabled: true,
+			roots: true,
+			..Default::default()
+		}))
+		.expect("cluster");
+		let grant = || moq_auth::Grant::new(moq_auth::Prefix::all(), moq_auth::Prefix::all());
+		let lease = |root| auth::Lease::new(root, moq_auth::lease::Consumer::fixed(grant())).unwrap();
+		let (a, b) = (lease("/a"), lease("/b"));
+		let session = |lease: &auth::Lease| {
+			cluster.stats.tier(lease.granted().tier.clone()).session(
+				moq_net::stats::SessionInfo::new(&lease.granted().label).with_root(lease.granted().root.clone()),
+			)
+		};
+		let (session_a, _session_b) = (session(&a), session(&b));
+
+		let options = moq_net::origin::RouteOptions::default;
+		let publisher = cluster.publisher(a.granted()).expect("publish grant");
+		let _live = publisher
+			.route("live", options())
+			.expect("a client publishes in its root");
+		for path in [".stats", ".stats/node", ".stats/node/evil"] {
+			assert!(publisher.route(path, options()).is_err(), "route {path}");
+		}
+
+		let consumer = cluster
+			.subscriber(a.granted())
+			.expect("subscribe grant")
+			.consume()
+			.with_stats(session_a);
+		let path = Path::from_static(".stats/node");
+		let broadcast = kio::clock::timeout(
+			std::time::Duration::from_secs(5),
+			consumer.follow(&path, None).unwrap().available(),
+		)
+		.await
+		.expect("root a's view is published")
+		.unwrap()
+		.unwrap();
+		let stats = moq_stats::Consumer::new(broadcast);
+		let mut totals = stats.totals().expect("totals");
+		let frame = kio::wait(|waiter| totals.poll_next(waiter))
+			.await
+			.expect("read")
+			.expect("frame");
+		assert_eq!(
+			frame[""].sessions.sessions_started, 1,
+			"root a's own session, not root b's"
+		);
+
+		let mut report = moq_net::stats::Report::default();
+		cluster.stats.report(&mut report, moq_net::clock::Instant::now());
+		assert!(
+			report.traffic.iter().all(|row| !row.path.as_str().contains(".stats")),
+			"reading root stats is uncounted: {:?}",
+			report.traffic
+		);
+	}
+
 	/// The publish task holds only a `Weak` to its producer, so it stops when the
-	/// last `moq_stats::Producer` clone drops. Attaching one must therefore hand
-	/// its lifetime to the cluster: an embedder clones handles off a `Relay` and
-	/// does not have to keep the producer, and a relay that keeps serving while
-	/// silently publishing nothing is exactly the class of failure this API
-	/// exists to rule out. Moving the ONLY handle in must keep it alive.
+	/// last `moq_stats::Producer` clone drops. The cluster must therefore hold the
+	/// producer itself: a relay that keeps serving while silently publishing
+	/// nothing is exactly the class of failure this rules out.
 	///
 	/// Asserts the broadcast is still live AFTER a few publish intervals, not
 	/// merely that one appeared: the task publishes once before it can notice its
 	/// producer is gone, so a first announcement races through either way and
 	/// proves nothing.
-	#[tokio::test]
-	async fn stats_publishing_outlives_the_producer_handle() {
+	#[tokio::test(start_paused = true)]
+	async fn stats_publishing_lasts_with_the_cluster() {
 		let config = crate::stats::Config {
 			enabled: true,
 			node: Some("test".to_string()),
 			..Default::default()
 		};
 
-		let cluster = new_cluster(Config::default()).expect("cluster");
-		let stats = config.build(cluster.origin.clone());
-		let cluster = cluster.with_stats(stats);
+		let cluster = Cluster::spawn(Options::default().with_stats(config)).expect("cluster");
 
-		let path = moq_net::Path::new(".stats").join("node").join("test");
+		let path = moq_net::Path::from_static(".stats/node/test");
 		let consumer = cluster.origin.consume();
-		tokio::time::timeout(std::time::Duration::from_secs(5), consumer.routed(&path))
-			.await
-			.expect("stats broadcast announced within 5s")
-			.expect("stats broadcast present");
-		let broadcast = consumer
-			.request_broadcast(&path)
-			.await
-			.expect("stats broadcast resolves");
+		let broadcast = kio::clock::timeout(
+			std::time::Duration::from_secs(5),
+			consumer.follow(&path, None).unwrap().available(),
+		)
+		.await
+		.expect("stats broadcast announced within 5s")
+		.expect("stats broadcast resolves")
+		.unwrap();
+		assert!(broadcast.info().identity.is_some(), "stats announce under an identity");
 
-		// Several publish intervals (1s each by default) after the handle went out
-		// of scope, the task is still running and its broadcast still open. The
-		// re-check is bounded: without the keepalive the broadcast is gone and
-		// `routed` waits forever, which must read as a failure rather
-		// than a hung test.
-		tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
-		let still_live = tokio::time::timeout(std::time::Duration::from_secs(2), consumer.routed(&path)).await;
+		// Several publish intervals (1s each by default) later, the task is still
+		// running and its broadcast still announced: a request refuses a front whose
+		// route retracted.
+		kio::clock::sleep(std::time::Duration::from_millis(2500)).await;
+		let still_live = consumer.request(&path, None).await;
 		assert!(
-			matches!(still_live, Ok(Some(_))),
+			still_live.is_ok(),
 			"stats broadcast unannounced after the producer handle was dropped: \
 			 the publish task stopped while the cluster kept serving"
 		);
@@ -2172,8 +3411,8 @@ mod tests {
 	/// silent default.
 	#[test]
 	fn cost_param_is_consumed() {
-		let mut url = Url::parse("https://peer.example/?jwt=abc&cost=0").unwrap();
-		assert_eq!(take_cost(&mut url).unwrap(), Some(0));
+		let mut url = Url::parse("https://peer.example/?jwt=abc&cost=1").unwrap();
+		assert_eq!(take_cost(&mut url).unwrap(), Some(1));
 		assert_eq!(url.as_str(), "https://peer.example/?jwt=abc");
 
 		let mut url = Url::parse("https://peer.example/").unwrap();
@@ -2194,246 +3433,304 @@ mod tests {
 			..Default::default()
 		})
 		.expect("cluster");
-		assert_eq!(cluster.cluster_tier(), Tier::new("region/sjc"));
+		assert_eq!(
+			cluster.cluster_tier(),
+			Tier::new(moq_net::Path::from_static("region/sjc"))
+		);
+
+		let quoted = new_cluster(Config {
+			tier: Some("region\"".to_string()),
+			..Default::default()
+		});
+		let err = quoted.err().expect("a tier a metrics label would escape is refused");
+		assert!(format!("{err:#}").contains("--cluster-tier"), "{err:#}");
 	}
 
-	/// Stand-in dial task: never makes progress, exposes an AbortHandle.
-	fn placeholder_handle() -> AbortHandle {
-		tokio::spawn(std::future::pending::<()>()).abort_handle()
+	/// Stand-in dial task: never makes progress.
+	type Placeholder = fn(&kio::Waiter) -> Poll<()>;
+
+	fn placeholder(_: &kio::Waiter) -> Poll<()> {
+		Poll::Pending
 	}
 
-	fn target(key: &str) -> DialTarget {
+	/// Dials nothing: fails the test if the dial map starts a dial.
+	fn no_dial(target: DialTarget, _: PeerToken) -> Placeholder {
+		panic!("must not dial {}", target.key)
+	}
+
+	/// Records each dial the map starts.
+	fn recording(dialed: &mut Vec<DialTarget>) -> impl FnMut(DialTarget, PeerToken) -> Placeholder + '_ {
+		|target, _| {
+			dialed.push(target);
+			placeholder
+		}
+	}
+
+	fn key(peer: &str) -> PeerKey {
+		PeerKey::canonicalize(peer)
+	}
+
+	/// A token source that holds no token and never changes.
+	fn no_token() -> PeerToken {
+		tokio::sync::watch::Sender::new(None).subscribe()
+	}
+
+	fn target(peer: &str) -> DialTarget {
 		DialTarget {
-			key: key.to_string(),
-			url: Url::parse(&format!("https://{key}/")).expect("test URL"),
+			key: key(peer),
+			url: Url::parse(&format!("https://{peer}/")).expect("test URL"),
 			urls: Vec::new(),
 			cost: None,
 			fingerprint: None,
 			lan: false,
+			upstream: false,
+			token: None,
 		}
 	}
 
-	fn desired(keys: &[&str]) -> HashMap<String, DialTarget> {
-		keys.iter().map(|key| ((*key).to_string(), target(key))).collect()
+	fn desired(peers: &[&str]) -> HashMap<PeerKey, DialTarget> {
+		peers.iter().map(|peer| (key(peer), target(peer))).collect()
+	}
+
+	/// Seed a dial for `target` under `source`.
+	fn seeded(dialed: &mut DialMap<Placeholder>, target: DialTarget, source: DialSource) {
+		dialed.upsert(target, source, &mut |_, _| placeholder);
 	}
 
 	/// A peer wanted by both a static seed and the API survives losing either
 	/// source: the dial is only torn down once the last source releases it.
-	#[tokio::test]
-	async fn multi_source_peer_survives_until_last_release() {
-		let dialed = DialMap::default();
+	#[test]
+	fn multi_source_peer_survives_until_last_release() {
+		let mut dialed = DialMap::new(None);
 		// Seeded first, then also appears in the API list.
-		dialed.insert(target("both:4443"), placeholder_handle(), DialSource::Static);
-		dialed.reconcile_api(&desired(&["both:4443"]), |_| panic!("already dialed"));
+		seeded(&mut dialed, target("both:4443"), DialSource::Static);
+		dialed.reconcile_api(&desired(&["both:4443"]), &mut no_dial);
 
 		// Dropped from the API list -> still wanted by the seed.
-		dialed.reconcile_api(&HashMap::new(), |_| panic!("static dial stays active"));
-		assert!(dialed.contains("both:4443"), "the seed still wants it");
+		dialed.reconcile_api(&HashMap::new(), &mut no_dial);
+		assert!(dialed.contains(&key("both:4443")), "the seed still wants it");
+		assert_eq!(dialed.tasks.len(), 1);
 
-		dialed.release("both:4443", DialSource::Static, &mut |_| panic!("must not redial"));
-		assert!(!dialed.contains("both:4443"));
+		dialed.release(&key("both:4443"), DialSource::Static, &mut no_dial);
+		assert!(!dialed.contains(&key("both:4443")));
+		assert!(dialed.tasks.is_empty(), "the abandoned dial is cancelled");
 	}
 
-	/// `insert` for an already-dialed peer merges the source onto the existing
-	/// entry (and aborts the redundant handle) rather than opening a second dial.
-	#[tokio::test]
-	async fn insert_merges_redundant_dial() {
-		let dialed = DialMap::default();
-		dialed.insert(target("p:4443"), placeholder_handle(), DialSource::Static);
-		dialed.insert(target("p:4443"), placeholder_handle(), DialSource::Api);
+	/// A second source for an already-dialed peer merges onto the existing entry
+	/// rather than opening a second dial.
+	#[test]
+	fn upsert_merges_redundant_dial() {
+		let mut dialed = DialMap::new(None);
+		seeded(&mut dialed, target("p:4443"), DialSource::Static);
+		dialed.upsert(target("p:4443"), DialSource::Api, &mut no_dial);
+		assert_eq!(dialed.tasks.len(), 1);
 
 		// Dropping the API source leaves the static source holding the dial.
-		dialed.reconcile_api(&HashMap::new(), |_| panic!("static dial stays active"));
-		assert!(dialed.contains("p:4443"), "static source still holds the dial");
+		dialed.reconcile_api(&HashMap::new(), &mut no_dial);
+		assert!(dialed.contains(&key("p:4443")), "static source still holds the dial");
 	}
 
-	/// `reconcile_api` drops API dials missing from the desired set, reports the
-	/// newly desired ones for the caller to spawn, and never touches Static dials
-	/// (even when they're absent from the API list).
-	#[tokio::test]
-	async fn reconcile_api_adds_and_removes_only_api() {
-		let dialed = DialMap::default();
-		dialed.insert(target("static:4443"), placeholder_handle(), DialSource::Static);
-		dialed.insert(target("api-keep:4443"), placeholder_handle(), DialSource::Api);
-		dialed.insert(target("api-drop:4443"), placeholder_handle(), DialSource::Api);
+	/// `reconcile_api` drops API dials missing from the desired set, dials the
+	/// newly desired ones, and never touches Static dials (even when they're absent
+	/// from the API list).
+	#[test]
+	fn reconcile_api_adds_and_removes_only_api() {
+		let mut dialed = DialMap::new(None);
+		seeded(&mut dialed, target("static:4443"), DialSource::Static);
+		seeded(&mut dialed, target("api-keep:4443"), DialSource::Api);
+		seeded(&mut dialed, target("api-drop:4443"), DialSource::Api);
 
 		// Desired: keep one existing API peer, drop the other, add a new one.
 		// The static peer is not in the list but must survive.
-		let mut to_add = Vec::new();
-		dialed.reconcile_api(&desired(&["api-keep:4443", "api-new:4443"]), |target| {
-			to_add.push(target.key);
-			placeholder_handle()
-		});
-		to_add.sort();
+		let mut added = Vec::new();
+		dialed.reconcile_api(&desired(&["api-keep:4443", "api-new:4443"]), &mut recording(&mut added));
 
-		assert_eq!(to_add, vec!["api-new:4443".to_string()]);
-		assert!(dialed.contains("api-keep:4443"));
-		assert!(!dialed.contains("api-drop:4443"), "dropped API peer must be removed");
-		assert!(dialed.contains("static:4443"), "static peer must survive reconcile");
+		let added: Vec<_> = added.into_iter().map(|target| target.key).collect();
+		assert_eq!(added, [key("api-new:4443")]);
+		assert!(dialed.contains(&key("api-keep:4443")));
+		assert!(
+			!dialed.contains(&key("api-drop:4443")),
+			"dropped API peer must be removed"
+		);
+		assert!(
+			dialed.contains(&key("static:4443")),
+			"static peer must survive reconcile"
+		);
+		assert_eq!(dialed.tasks.len(), 3, "the dropped dial is cancelled");
 	}
 
-	/// A peer already dialed via another source is not re-reported for dialing,
-	/// so the API reconcile can't open a duplicate connection.
-	#[tokio::test]
-	async fn reconcile_api_dedupes_against_other_sources() {
-		let dialed = DialMap::default();
-		dialed.insert(target("shared:4443"), placeholder_handle(), DialSource::Static);
+	/// A peer already dialed via another source is not dialed again, so the API
+	/// reconcile can't open a duplicate connection.
+	#[test]
+	fn reconcile_api_dedupes_against_other_sources() {
+		let mut dialed = DialMap::new(None);
+		seeded(&mut dialed, target("shared:4443"), DialSource::Static);
 
-		dialed.reconcile_api(&desired(&["shared:4443"]), |_| panic!("already dialed"));
-		assert!(dialed.contains("shared:4443"));
+		dialed.reconcile_api(&desired(&["shared:4443"]), &mut no_dial);
+		assert!(dialed.contains(&key("shared:4443")));
 	}
 
 	/// A secondary source can update its target without disturbing the source that
 	/// opened the session. If the active source disappears, its latest fallback
 	/// configuration is used for the replacement.
-	#[tokio::test]
-	async fn inactive_source_update_applies_on_takeover() {
-		let dialed = DialMap::default();
-		let seeded = DialTarget::parse("https://peer.example/?cost=1").unwrap();
+	#[test]
+	fn inactive_source_update_applies_on_takeover() {
+		let mut dialed = DialMap::new(None);
+		let seed = DialTarget::parse("https://peer.example/?cost=1").unwrap();
 		let api = DialTarget::parse("https://peer.example/?cost=3").unwrap();
-		let old_task = tokio::spawn(std::future::pending::<()>());
-		dialed.insert(seeded.clone(), old_task.abort_handle(), DialSource::Static);
+		seeded(&mut dialed, seed.clone(), DialSource::Static);
+		let old = dialed.entries[&seed.key].task;
 
 		let desired = [(api.key.clone(), api.clone())].into_iter().collect();
-		dialed.reconcile_api(&desired, |_| panic!("inactive source must not redial"));
-		assert!(!old_task.is_finished());
+		dialed.reconcile_api(&desired, &mut no_dial);
+		assert_eq!(dialed.entries[&seed.key].task, old, "inactive source must not redial");
 
 		let mut spawned = Vec::new();
-		dialed.release(&seeded.key, DialSource::Static, &mut |target| {
-			spawned.push(target);
-			placeholder_handle()
-		});
+		dialed.release(&seed.key, DialSource::Static, &mut recording(&mut spawned));
 
-		tokio::task::yield_now().await;
-		assert!(old_task.is_finished(), "old source must be aborted");
+		assert!(dialed.tasks.remove(old).is_none(), "old source must be cancelled");
+		assert_eq!(dialed.tasks.len(), 1);
 		assert_eq!(spawned.len(), 1);
 		assert!(spawned[0] == api);
 	}
 
 	/// If the fallback source requests the same target, ownership transfers without
 	/// interrupting the healthy session.
-	#[tokio::test]
-	async fn identical_fallback_takeover_keeps_task() {
-		let dialed = DialMap::default();
+	#[test]
+	fn identical_fallback_takeover_keeps_task() {
+		let mut dialed = DialMap::new(None);
 		let target = DialTarget::parse("https://peer.example/?cost=1").unwrap();
-		let task = tokio::spawn(std::future::pending::<()>());
-		dialed.insert(target.clone(), task.abort_handle(), DialSource::Static);
+		seeded(&mut dialed, target.clone(), DialSource::Static);
+		let task = dialed.entries[&target.key].task;
 
 		let desired = [(target.key.clone(), target.clone())].into_iter().collect();
-		dialed.reconcile_api(&desired, |_| panic!("inactive source must not redial"));
+		dialed.reconcile_api(&desired, &mut no_dial);
+		dialed.release(&target.key, DialSource::Static, &mut no_dial);
 
-		dialed.release(&target.key, DialSource::Static, &mut |_| {
-			panic!("identical fallback must not redial")
-		});
-
-		assert!(!task.is_finished(), "healthy dial must be preserved");
-		let map = dialed.inner.lock().expect("dial map");
-		let entry = map.get(&target.key).expect("current dial");
+		let entry = dialed.entries.get(&target.key).expect("current dial");
+		assert_eq!(entry.task, task, "healthy dial must be preserved");
 		assert_eq!(entry.active, DialSource::Api);
 		assert!(entry.sources.get(entry.active) == Some(&target));
-		drop(map);
-		task.abort();
+		assert_eq!(dialed.tasks.len(), 1);
+	}
+
+	/// Replacing `old` with `new` through the API redials exactly once and cancels
+	/// the old dial.
+	fn assert_api_replaces(old: DialTarget, new: DialTarget) {
+		assert_eq!(old.key, new.key);
+		let mut dialed = DialMap::new(None);
+		seeded(&mut dialed, old.clone(), DialSource::Api);
+		let old_task = dialed.entries[&old.key].task;
+
+		let desired = [(new.key.clone(), new.clone())].into_iter().collect();
+		let mut spawned = Vec::new();
+		dialed.reconcile_api(&desired, &mut recording(&mut spawned));
+
+		assert!(dialed.tasks.remove(old_task).is_none(), "old dial must be cancelled");
+		assert_eq!(dialed.tasks.len(), 1);
+		assert_eq!(spawned.len(), 1);
+		assert!(spawned[0] == new);
 	}
 
 	/// A cost-only API update has the same identity but different SETUP input, so
 	/// it must replace the live task instead of being mistaken for an unchanged
 	/// peer.
-	#[tokio::test]
-	async fn reconcile_api_replaces_cost_only_change() {
-		let dialed = DialMap::default();
+	#[test]
+	fn reconcile_api_replaces_cost_only_change() {
 		let old = DialTarget::parse("https://peer.example/?cost=1").unwrap();
 		let new = DialTarget::parse("https://peer.example/?cost=2").unwrap();
-		assert_eq!(old.key, new.key);
 		assert!(old != new);
-
-		let old_task = tokio::spawn(std::future::pending::<()>());
-		dialed.insert(old, old_task.abort_handle(), DialSource::Api);
-		let desired = [(new.key.clone(), new.clone())].into_iter().collect();
-		let mut spawned = Vec::new();
-		dialed.reconcile_api(&desired, |target| {
-			spawned.push(target);
-			placeholder_handle()
-		});
-
-		tokio::task::yield_now().await;
-		assert!(old_task.is_finished(), "old dial must be aborted");
-		assert_eq!(spawned.len(), 1);
-		assert!(spawned[0] == new);
+		assert_api_replaces(old, new);
 	}
 
 	/// An identical API render keeps the live task, avoiding connection churn.
-	#[tokio::test]
-	async fn reconcile_api_identical_target_is_noop() {
-		let dialed = DialMap::default();
+	#[test]
+	fn reconcile_api_identical_target_is_noop() {
+		let mut dialed = DialMap::new(None);
 		let target = DialTarget::parse("https://peer.example/?cost=2&jwt=secret").unwrap();
-		let task = tokio::spawn(std::future::pending::<()>());
-		dialed.insert(target.clone(), task.abort_handle(), DialSource::Api);
-		let desired = [(target.key.clone(), target)].into_iter().collect();
+		seeded(&mut dialed, target.clone(), DialSource::Api);
+		let task = dialed.entries[&target.key].task;
+		let desired = [(target.key.clone(), target.clone())].into_iter().collect();
 
-		dialed.reconcile_api(&desired, |_| panic!("identical target must not redial"));
-		assert!(!task.is_finished(), "live dial must be preserved");
-		task.abort();
+		dialed.reconcile_api(&desired, &mut no_dial);
+		assert_eq!(dialed.entries[&target.key].task, task, "live dial must be preserved");
+		assert_eq!(dialed.tasks.len(), 1);
 	}
 
-	/// Inline credentials are dial-affecting even though they are excluded from
-	/// peer identity, so rotating one replaces the session too.
-	#[tokio::test]
-	async fn reconcile_api_replaces_inline_credential() {
-		let dialed = DialMap::default();
+	/// A token-only API update keeps the live dial and hands it the new token, which
+	/// it renews on its running session instead of redialing.
+	#[test]
+	fn reconcile_api_renews_a_rotated_token_in_place() {
+		let mut dialed: DialMap<Placeholder> = DialMap::new(None);
+		let mut tokens = Vec::new();
 		let old = DialTarget::parse("https://peer.example/?jwt=old").unwrap();
-		let new = DialTarget::parse("https://peer.example/?jwt=new").unwrap();
-		assert_eq!(old.key, new.key);
-
-		let old_task = tokio::spawn(std::future::pending::<()>());
-		dialed.insert(old, old_task.abort_handle(), DialSource::Api);
-		let desired = [(new.key.clone(), new.clone())].into_iter().collect();
-		let mut spawned = Vec::new();
-		dialed.reconcile_api(&desired, |target| {
-			spawned.push(target);
-			placeholder_handle()
+		dialed.upsert(old.clone(), DialSource::Api, &mut |_, token| {
+			tokens.push(token);
+			placeholder
 		});
+		let task = dialed.entries[&old.key].task;
 
-		tokio::task::yield_now().await;
-		assert!(old_task.is_finished(), "old dial must be aborted");
-		assert_eq!(spawned.len(), 1);
-		assert!(spawned[0] == new);
+		let new = DialTarget::parse("https://peer.example/?jwt=new").unwrap();
+		assert!(old.same_dial(&new) && old != new);
+		dialed.reconcile_api(&[(new.key.clone(), new)].into_iter().collect(), &mut no_dial);
+		assert_eq!(dialed.entries[&old.key].task, task, "the live dial is kept");
+		let [token] = &mut tokens[..] else {
+			panic!("one dial");
+		};
+		assert!(token.has_changed().unwrap());
+		assert_eq!(token.borrow_and_update().as_deref(), Some("new"));
+
+		// Anything else about the dial still replaces it, with the latest token.
+		let moved = DialTarget::parse("https://peer.example/?jwt=newer&cost=2").unwrap();
+		let mut spawned = Vec::new();
+		dialed.reconcile_api(
+			&[(moved.key.clone(), moved)].into_iter().collect(),
+			&mut recording(&mut spawned),
+		);
+		assert_eq!(spawned.len(), 1, "a cost change redials");
+		assert_eq!(token.borrow_and_update().as_deref(), Some("newer"));
+	}
+
+	/// Falling back to another source whose target differs only in its token keeps
+	/// the live dial too.
+	#[test]
+	fn release_to_a_token_only_fallback_keeps_the_dial() {
+		let mut dialed: DialMap<Placeholder> = DialMap::new(None);
+		let seed = DialTarget::parse("https://peer.example/?jwt=seed").unwrap();
+		let api = DialTarget::parse("https://peer.example/?jwt=api").unwrap();
+		let mut tokens = Vec::new();
+		dialed.upsert(api.clone(), DialSource::Api, &mut |_, token| {
+			tokens.push(token);
+			placeholder
+		});
+		seeded(&mut dialed, seed.clone(), DialSource::Static);
+		let task = dialed.entries[&api.key].task;
+
+		dialed.release(&api.key, DialSource::Api, &mut no_dial);
+		assert_eq!(dialed.entries[&api.key].task, task, "the live dial is kept");
+		assert_eq!(tokens[0].borrow().as_deref(), Some("seed"));
 	}
 
 	/// A malformed replacement is rejected before reconciliation, so it cannot
 	/// tear down or reconfigure the last-known-good dial set.
-	#[tokio::test]
-	async fn malformed_peer_list_preserves_current_dial() {
-		let cluster = new_cluster(Config::default()).expect("cluster");
-		let dialed = DialMap::default();
-		let current = DialTarget::parse("https://peer.example/?cost=1").unwrap();
-		let task = tokio::spawn(std::future::pending::<()>());
-		dialed.insert(current.clone(), task.abort_handle(), DialSource::Api);
+	#[test]
+	fn malformed_peer_list_preserves_current_dial() {
+		let commands = DialCommands::default();
+		Cluster::apply_peer_list(vec![Peer::new("https://peer.example/?cost=invalid")], &commands);
+		assert!(commands.is_empty(), "an invalid list must not reach the dial map");
 
-		cluster.apply_peer_list(
-			vec![Peer::new("https://peer.example/?cost=invalid")],
-			&None,
-			"",
-			&dialed,
-		);
-
-		assert!(!task.is_finished(), "last-known-good dial must stay active");
-		let map = dialed.inner.lock().expect("dial map");
-		let entry = map.get(&current.key).expect("current dial");
-		assert!(entry.sources.get(entry.active) == Some(&current));
-		task.abort();
+		Cluster::apply_peer_list(vec![Peer::new("https://peer.example/?cost=1")], &commands);
+		assert_eq!(commands.len(), 1, "a valid list is queued");
 	}
 
 	/// The same identity cannot appear twice with different SETUP inputs because
 	/// input ordering must not choose which configuration wins.
 	#[test]
 	fn peer_list_rejects_conflicting_duplicate() {
-		let Err(err) = parse_peer_list(
-			vec![
-				Peer::new("https://peer.example/?cost=1"),
-				Peer::new("https://peer.example/?cost=2"),
-			],
-			None,
-		) else {
+		let Err(err) = parse_peer_list(vec![
+			Peer::new("https://peer.example/?cost=1"),
+			Peer::new("https://peer.example/?cost=2"),
+		]) else {
 			panic!("conflicting duplicate must fail");
 		};
 		assert!(format!("{err:#}").contains("conflicting configurations"));
@@ -2458,15 +3755,14 @@ mod tests {
 		let from_object = DialTarget::from_peer(&object).unwrap();
 		assert_eq!(from_url, from_object);
 
-		let desired = parse_peer_list(vec![Peer::new("https://peer.example/?cost=2"), object], None)
-			.expect("equivalent forms dedupe");
+		let desired =
+			parse_peer_list(vec![Peer::new("https://peer.example/?cost=2"), object]).expect("equivalent forms dedupe");
 		assert_eq!(desired.len(), 1);
 		assert_eq!(desired.values().next().expect("one peer"), &from_url);
 	}
 
-	/// An object `token` rides the same inline credential path: the dial URL
-	/// carries `?jwt=`, the identity drops it, and the shared token does not
-	/// override it.
+	/// An object `token` and an inline `?jwt=` are the same per-peer credential,
+	/// which the identity and the dial URL both drop.
 	#[test]
 	fn peer_object_token_matches_inline_credential() {
 		let inline = DialTarget::from_peer(&Peer::new("https://peer.example/?jwt=secret")).unwrap();
@@ -2474,54 +3770,35 @@ mod tests {
 			serde_json::from_str(r#"{"url": "https://peer.example/", "token": "secret"}"#).expect("parse object peer");
 		let from_object = DialTarget::from_peer(&object).unwrap();
 		assert_eq!(inline, from_object);
-		assert_eq!(inline.key, "https://peer.example/");
-		assert!(
-			inline
-				.url
-				.query_pairs()
-				.any(|(key, value)| key == "jwt" && value == "secret"),
-			"the credential must reach the dial URL: {}",
-			inline.url
+		assert_eq!(inline.key, key("https://peer.example/"));
+		assert_eq!(inline.token.as_deref(), Some("secret"));
+		assert_eq!(
+			inline.url.query(),
+			None,
+			"the dial presents it through its tokens, not its URL"
 		);
 	}
 
-	/// `egress` defaults to `cost`, so a matching value is accepted and prices
-	/// the link exactly like the bare URL form. An unpriced link costs 1, so
-	/// `egress = 1` alone is symmetric too.
+	/// `upstream` is object-only policy: it round-trips, reaches the dial target,
+	/// and flipping it is a different configuration, so the API redials.
 	#[test]
-	fn peer_symmetric_egress_is_supported() {
-		let cost_only = DialTarget::from_peer(&Peer::new("https://peer.example/?cost=2")).unwrap();
-		let symmetric: Peer = serde_json::from_str(r#"{"url": "https://peer.example/", "cost": 2, "egress": 2}"#)
-			.expect("parse symmetric peer");
-		assert_eq!(DialTarget::from_peer(&symmetric).unwrap(), cost_only);
-
-		let unpriced = DialTarget::from_peer(&Peer::new("https://peer.example/")).unwrap();
-		let default_egress = DialTarget::from_peer(&Peer::new("https://peer.example/").with_egress(1)).unwrap();
-		assert_eq!(default_egress, unpriced);
-	}
-
-	/// An `egress` that differs from the effective cost is refused, never
-	/// silently ignored. That includes an egress with no cost at all.
-	#[test]
-	fn peer_asymmetric_egress_is_rejected() {
-		for peer in [
-			Peer::new("https://peer.example/").with_cost(1).with_egress(2),
-			Peer::new("https://peer.example/").with_egress(2),
-		] {
-			let err = DialTarget::from_peer(&peer).expect_err("asymmetric egress must fail");
-			assert!(
-				format!("{err:#}").contains("not supported"),
-				"egress refusal must say so: {err:#}"
-			);
-		}
-
-		let Err(err) = parse_peer_list(
-			vec![Peer::new("https://peer.example/").with_cost(1).with_egress(2)],
-			None,
-		) else {
-			panic!("asymmetric egress must reject the list");
-		};
-		assert!(format!("{err:#}").contains("not supported"));
+	fn peer_object_upstream() {
+		let object: Peer =
+			serde_json::from_str(r#"{"url": "https://core.example/", "upstream": true}"#).expect("parse upstream peer");
+		assert_eq!(object, Peer::new("https://core.example/").with_upstream(true));
+		assert_eq!(
+			serde_json::to_string(&object).unwrap(),
+			r#"{"url":"https://core.example/","upstream":true}"#
+		);
+		let upstream = DialTarget::from_peer(&object).unwrap();
+		assert!(upstream.upstream);
+		let plain = DialTarget::from_peer(&Peer::new("https://core.example/")).unwrap();
+		assert_eq!(upstream.key, plain.key);
+		assert_ne!(upstream, plain);
+		assert_eq!(
+			serde_json::to_string(&Peer::new("https://core.example/")).unwrap(),
+			r#""https://core.example/""#
+		);
 	}
 
 	/// Object policy and URL params each get one home. Setting both is rejected
@@ -2548,24 +3825,12 @@ mod tests {
 
 		#[derive(Debug, serde::Deserialize)]
 		struct Doc {
-			#[allow(dead_code)]
+			#[allow(dead_code, reason = "the test only checks that deserializing fails")]
 			connect: Vec<Peer>,
 		}
 		let err = toml::from_str::<Doc>("connect = [{ url = \"https://peer.example/\", cost = \"cheap\" }]")
 			.expect_err("wrong type must fail");
 		assert!(err.to_string().contains("cost"), "error must name the field: {err}");
-	}
-
-	/// Equivalent URL and object forms of one peer dedupe, while differing
-	/// policies for one identity conflict, whatever their forms.
-	#[test]
-	fn peer_list_mixed_forms_conflict_on_policy() {
-		let object: Peer =
-			serde_json::from_str(r#"{"url": "https://peer.example/", "cost": 3}"#).expect("parse object peer");
-		let Err(err) = parse_peer_list(vec![Peer::new("https://peer.example/?cost=1"), object], None) else {
-			panic!("differing policies must conflict");
-		};
-		assert!(format!("{err:#}").contains("conflicting configurations"));
 	}
 
 	/// `Config::load` traces the whole resolved config, so `Peer` redacts its
@@ -2589,7 +3854,7 @@ mod tests {
 	}
 
 	/// Static `--cluster-connect` entries get the same all-or-nothing
-	/// validation as `--cluster-connect-api` lists: a repeated identity with
+	/// validation as `--cluster-api-url` lists: a repeated identity with
 	/// conflicting policy fails construction instead of silently keeping the
 	/// first entry, while equivalent entries dedupe.
 	#[tokio::test]
@@ -2619,54 +3884,148 @@ mod tests {
 		new_cluster(equivalent).expect("equivalent static peers dedupe");
 	}
 
-	/// A malformed object entry keeps the last-good dials, exactly like a
-	/// malformed URL does.
-	#[tokio::test]
-	async fn malformed_object_peer_list_preserves_current_dial() {
-		let cluster = new_cluster(Config::default()).expect("cluster");
-		let dialed = DialMap::default();
-		let current = DialTarget::from_peer(&Peer::new("https://peer.example/?cost=1")).unwrap();
-		let task = tokio::spawn(std::future::pending::<()>());
-		dialed.insert(current.clone(), task.abort_handle(), DialSource::Api);
-
-		let asymmetric = Peer::new("https://peer.example/").with_cost(1).with_egress(2);
-		cluster.apply_peer_list(vec![asymmetric], &None, "", &dialed);
-
-		assert!(!task.is_finished(), "last-known-good dial must stay active");
-		let map = dialed.inner.lock().expect("dial map");
-		let entry = map.get(&current.key).expect("current dial");
-		assert!(entry.sources.get(entry.active) == Some(&current));
-		task.abort();
+	fn test_mesh() -> (Mesh, DialCommands) {
+		let commands = DialCommands::default();
+		let mesh = Mesh {
+			cluster: new_cluster(Config::default()).expect("cluster"),
+			token: tokio::sync::watch::Sender::new(None).subscribe(),
+			dialed: DialMap::new(None),
+			sources: kio::Tasks::new(),
+			commands: commands.clone(),
+		};
+		(mesh, commands)
 	}
 
-	/// Gossip discovery is removed, so every released `--cluster-mesh` form, the
-	/// boolean and the older self-URL, stops construction and names the
-	/// replacement instead of leaving a relay without the peers it expected.
+	/// A peer source feeds the dial set through the mesh's queue, on the mesh's own
+	/// poll, and a source failing ends the mesh with its error.
 	#[tokio::test]
-	async fn removed_mesh_is_refused() {
-		for value in ["true", "false", "rendezvous.example.com:4443"] {
-			let err = new_cluster(Config {
-				mesh: Some(value.to_string()),
-				..Default::default()
-			})
-			.err()
-			.expect("mesh must be refused");
-			let msg = format!("{err}");
-			assert!(msg.contains("--cluster-mesh / MOQ_CLUSTER_MESH"), "{value}: {msg}");
-			assert!(msg.contains("--cluster-connect"), "{value}: {msg}");
-		}
+	async fn mesh_dials_what_a_source_queues_and_fails_with_it() {
+		let (mut mesh, commands) = test_mesh();
+		let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+		mesh.sources.push(Child::new("test source", async move {
+			Cluster::apply_peer_list(vec![Peer::new("https://peer.example/")], &commands);
+			let _ = stopped.await;
+			anyhow::bail!("source stopped")
+		}));
+
+		let waiter = kio::Waiter::noop();
+		assert!(mesh.poll(&waiter).is_pending());
+		assert!(
+			mesh.dialed.contains(&key("https://peer.example/")),
+			"the queued peer is dialed"
+		);
+		assert_eq!(mesh.dialed.tasks.len(), 1);
+
+		drop(stop);
+		let Poll::Ready(Err(err)) = mesh.poll(&waiter) else {
+			panic!("a failed source must end the mesh");
+		};
+		assert_eq!(err.to_string(), "source stopped");
 	}
 
-	/// A valid `cluster.id` is used verbatim as the relay's Hop ID, giving the
-	/// node a stable identity across restarts.
+	/// `/nodes` lists a peer from the moment it is configured, keeps its connect
+	/// history when a new cost or credential replaces its dial, and forgets it only
+	/// once the peer leaves the dial set.
 	#[tokio::test]
-	async fn cluster_id_sets_origin() {
-		let cluster = new_cluster(Config {
-			id: Some(42),
-			..Default::default()
-		})
-		.expect("valid id");
-		assert_eq!(cluster.origin.hop().id(), 42);
+	async fn mesh_keeps_peer_history_until_the_peer_is_removed() {
+		let (mut mesh, _commands) = test_mesh();
+		let api = |peer: &str| {
+			let target = DialTarget::parse(peer).unwrap();
+			DialCommand::Api(HashMap::from([(target.key.clone(), target)]))
+		};
+		let nodes = mesh.cluster.shared.nodes.clone();
+
+		mesh.apply(api("https://peer.example/?cost=1"));
+		let snapshot = nodes.snapshot();
+		assert_eq!(snapshot.nodes.len(), 1, "listed before its first attempt");
+		assert!(snapshot.nodes[0].last_connected_seconds_ago.is_none());
+
+		// Stand in for the dial task's own session, which these unpolled tasks never open.
+		let session = nodes.dial(&key("https://peer.example/"));
+		session.observe(
+			0,
+			&moq_tokio::connection::Observation::connected(moq_tokio::Transport::Quic, moq_net::Version::ALL[0]),
+		);
+		drop(session);
+
+		mesh.apply(api("https://peer.example/?cost=2"));
+		assert_eq!(mesh.dialed.tasks.len(), 1, "the cost change replaced the dial");
+		assert!(
+			nodes.snapshot().nodes[0].last_connected_seconds_ago.is_some(),
+			"a replaced dial keeps its history"
+		);
+
+		mesh.apply(DialCommand::Api(HashMap::new()));
+		assert!(nodes.snapshot().nodes.is_empty(), "a removed peer takes its history");
+	}
+
+	/// Once the relay drains, no source change replaces, releases, or adds a dial, so
+	/// each link's own task finishes its drain.
+	#[tokio::test]
+	async fn mesh_freezes_its_dials_once_the_relay_drains() {
+		let (trigger, shutdown) = crate::shutdown::Observer::new(Duration::from_secs(10));
+		let mut options = Options::new(Config::default());
+		options.shutdown = Some(shutdown);
+		let mut mesh = Mesh {
+			cluster: Cluster::spawn(options).expect("cluster"),
+			token: tokio::sync::watch::Sender::new(None).subscribe(),
+			dialed: DialMap::new(None),
+			sources: kio::Tasks::new(),
+			commands: DialCommands::default(),
+		};
+		let api = |peers: &[&str]| {
+			DialCommand::Api(
+				peers
+					.iter()
+					.map(|peer| {
+						let target = DialTarget::parse(peer).unwrap();
+						(target.key.clone(), target)
+					})
+					.collect(),
+			)
+		};
+		mesh.apply(api(&["https://a.example/?cost=1", "https://b.example/"]));
+		let task = mesh.dialed.entries[&key("https://a.example/")].task;
+
+		trigger.start();
+		mesh.apply(api(&["https://a.example/?cost=2", "https://c.example/"]));
+		assert_eq!(
+			mesh.dialed.entries[&key("https://a.example/")].task,
+			task,
+			"a changed target must not replace a draining dial"
+		);
+		assert!(
+			mesh.dialed.contains(&key("https://b.example/")),
+			"a removed peer must keep draining"
+		);
+		assert!(
+			!mesh.dialed.contains(&key("https://c.example/")),
+			"a draining relay dials nothing new"
+		);
+		assert_eq!(mesh.dialed.tasks.len(), 2);
+	}
+
+	/// A dial task's panic ends the mesh with it, rather than unwinding the task
+	/// polling the mesh.
+	#[tokio::test]
+	async fn mesh_reports_a_dial_panic() {
+		let (mut mesh, _commands) = test_mesh();
+		mesh.dialed
+			.tasks
+			.insert(Child::new("cluster dial", async { panic!("injected") }));
+
+		let Poll::Ready(Err(err)) = mesh.poll(&kio::Waiter::noop()) else {
+			panic!("a dial panic must end the mesh");
+		};
+		assert_eq!(err.to_string(), "cluster dial panicked: injected");
+	}
+
+	/// With every source finished and no dial left, the mesh has nothing to run.
+	#[tokio::test]
+	async fn mesh_finishes_once_nothing_is_left() {
+		let (mut mesh, _commands) = test_mesh();
+		mesh.sources.push(Child::new("test source", async { Ok(()) }));
+		assert!(matches!(mesh.poll(&kio::Waiter::noop()), Poll::Ready(Ok(()))));
 	}
 
 	/// Cache settings land on the one origin serving and stats share. A handle
@@ -2674,111 +4033,90 @@ mod tests {
 	#[tokio::test]
 	async fn constructed_origin_keeps_cache_and_handles() {
 		let duration = Duration::from_secs(5);
-		let mut cache = crate::cache::Config::default();
-		cache.duration = Some(duration);
+		let cache = crate::cache::Config {
+			duration: Some(duration.into()),
+			..Default::default()
+		};
 		let cache = cache.init().expect("cache");
 		let pool = cache.pool.clone();
 
-		let cluster = Cluster::new(
-			Options::new(Config {
-				id: Some(42),
+		let cluster = Cluster::spawn(Options::new(Config::default()).with_cache(cache).with_stats(
+			crate::stats::Config {
+				enabled: true,
+				node: Some("test".to_string()),
 				..Default::default()
-			})
-			.with_cache(cache),
-		)
+			},
+		))
 		.expect("cluster");
 
 		let origin = cluster.origin.clone();
-		assert_eq!(origin.hop().id(), 42);
-		assert_eq!(origin.config().cache_duration, duration);
+		assert_eq!(origin.config().cache_duration, Some(duration));
 		assert_eq!(origin.config().pool.expiry(), Some(duration));
 
-		let stats = crate::stats::Config {
-			enabled: true,
-			node: Some("test".to_string()),
-			..Default::default()
-		}
-		.build(origin.clone());
-		let cluster = cluster.with_stats(stats);
-
-		assert_eq!(cluster.origin.hop().id(), origin.hop().id());
-		assert_eq!(cluster.origin.config().cache_duration, duration);
-		assert_eq!(cluster.origin.config().pool.expiry(), Some(duration));
-
-		let broadcast = origin.create_broadcast("cam").expect("create");
-		broadcast.announce(Default::default()).expect("announce");
-		let mut track = broadcast.create_track("data", None).expect("track");
-		track.write_frame(moq_net::Timestamp::ZERO, b"hello").expect("write");
+		let broadcast = origin
+			.route("cam", moq_net::origin::RouteOptions::default())
+			.expect("create");
+		let mut track = broadcast.broadcast().create_track("data", timed()).expect("track");
+		track
+			.write_frame(Frame::new(moq_net::Timestamp::ZERO, b"hello"))
+			.expect("write");
 		assert!(pool.used() > 0, "writes charge the constructed cache pool");
 
 		let consumer = cluster.origin.consume();
-		tokio::time::timeout(Duration::from_secs(2), consumer.request_broadcast("cam"))
+		kio::clock::timeout(Duration::from_secs(2), consumer.request("cam", None))
 			.await
 			.expect("broadcast resolves")
 			.expect("broadcast present");
 
-		let stats_path = moq_net::Path::new(".stats").join("node").join("test");
-		tokio::time::timeout(Duration::from_secs(5), consumer.routed(&stats_path))
-			.await
-			.expect("stats announced")
-			.expect("stats present");
+		let stats_path = moq_net::Path::from_static(".stats/node/test");
+		kio::clock::timeout(
+			Duration::from_secs(5),
+			consumer.follow(&stats_path, None).unwrap().available(),
+		)
+		.await
+		.expect("stats announced")
+		.expect("stats present")
+		.unwrap();
 	}
 
-	/// A reserved (0) or out-of-range (>= 2^62) `cluster.id` is rejected rather
-	/// than producing an unencodable hop id.
+	/// A link costs at least 1, so a static peer priced at 0 stops startup, in the
+	/// URL or the object form.
 	#[test]
-	fn cluster_id_out_of_range_errors() {
-		for bad in [0, 1u64 << 62] {
-			let err = new_cluster(Config {
-				id: Some(bad),
+	fn zero_cost_peer_errors() {
+		for peer in [
+			Peer::new("https://peer.example/?cost=0"),
+			Peer::new("https://peer.example/").with_cost(0),
+		] {
+			let config = Config {
+				connect: vec![peer.clone()],
 				..Default::default()
-			})
-			.err()
-			.expect("should error");
-			assert!(format!("{err}").contains("--cluster-id"), "got: {err}");
+			};
+			assert!(new_cluster(config).is_err(), "{peer:?} was accepted");
 		}
 	}
 
-	/// `cluster.node` (identity) round-trips through TOML and survives the CLI
-	/// re-parse when no flags override it.
-	#[test]
-	fn cluster_node_round_trip() {
-		// Usage reads the environment while parsing, so serialize with the tests
-		// that mutate it.
-		let _env = crate::test_env::EnvGuard::lock();
-
-		let toml = "[cluster]\nnode = \"us-east.example.com:4443\"\nconnect = [\"https://root.example.com:4443/\"]\n";
-		let dir = std::env::temp_dir().join("moq-relay-cluster-test");
-		std::fs::create_dir_all(&dir).unwrap();
-		let path = dir.join("cluster-node-toml.toml");
-		std::fs::write(&path, toml).unwrap();
-
-		let args = vec![std::ffi::OsString::from("moq-relay"), std::ffi::OsString::from(&path)];
-		let config = RelayConfig::parse_and_merge(args).expect("config load");
-		assert_eq!(config.cluster.node.as_deref(), Some("us-east.example.com:4443"));
+	#[tokio::test]
+	async fn cluster_hop_limit_reaches_the_shared_origin() {
 		assert_eq!(
-			config.cluster.connect,
-			vec![Peer::new("https://root.example.com:4443/")]
+			new_cluster(Config::default()).unwrap().origin.config().max_hops.get(),
+			32
 		);
-	}
-
-	/// A TOML `mesh` in either released type is refused by name at load, so a
-	/// config file that relied on gossip stops instead of starting without peers.
-	#[test]
-	fn toml_mesh_is_refused() {
-		// Usage reads the environment while parsing, so serialize with the tests
-		// that mutate it.
-		let _env = crate::test_env::EnvGuard::lock();
-
-		let dir = std::env::temp_dir().join("moq-relay-cluster-test");
-		std::fs::create_dir_all(&dir).unwrap();
-		for (name, value) in [("bool", "true"), ("url", "\"us-east.example.com:4443\"")] {
-			let path = dir.join(format!("cluster-mesh-{name}-toml.toml"));
-			std::fs::write(&path, format!("[cluster]\nmesh = {value}\n")).unwrap();
-
-			let args = vec![std::ffi::OsString::from("moq-relay"), std::ffi::OsString::from(&path)];
-			let err = RelayConfig::parse_and_merge(args).expect_err("mesh must be refused");
-			assert!(err.to_string().contains("--cluster-mesh"), "{name}: {err}");
+		for cap in [1, 6, 32] {
+			let cluster = new_cluster(Config {
+				max_hops: Some(cap),
+				..Default::default()
+			})
+			.unwrap();
+			assert_eq!(cluster.origin.config().max_hops.get(), cap);
+		}
+		for cap in [0, 33, usize::MAX] {
+			let err = new_cluster(Config {
+				max_hops: Some(cap),
+				..Default::default()
+			})
+			.err()
+			.unwrap();
+			assert!(err.to_string().contains("--cluster-max-hops"), "{err}");
 		}
 	}
 
@@ -2786,31 +4124,35 @@ mod tests {
 	/// type the connect API parses.
 	#[test]
 	fn cluster_connect_object_form_round_trip() {
-		// Usage reads the environment while parsing, so serialize with the tests
-		// that mutate it.
-		let _env = crate::test_env::EnvGuard::lock();
-
-		let toml = "[cluster]\nconnect = [\"https://a.example/?cost=1\", { url = \"https://b.example/\", cost = 2, egress = 2, token = \"secret\" }]\n";
-		let dir = std::env::temp_dir().join("moq-relay-cluster-test");
-		std::fs::create_dir_all(&dir).unwrap();
-		let path = dir.join("cluster-connect-object-toml.toml");
+		let toml = "[cluster]\nconnect = [\"https://a.example/?cost=1\", { url = \"https://b.example/\", cost = 2, token = \"secret\", upstream = true }]\n";
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("cluster-connect-object-toml.toml");
 		std::fs::write(&path, toml).unwrap();
 
 		let args = vec![std::ffi::OsString::from("moq-relay"), std::ffi::OsString::from(&path)];
-		let config = RelayConfig::parse_and_merge(args).expect("config load");
+		let config = RelayConfig::parse(args).expect("config load");
 		assert_eq!(
 			config.cluster.connect,
 			vec![
 				Peer::new("https://a.example/?cost=1"),
 				Peer::new("https://b.example/")
 					.with_cost(2)
-					.with_egress(2)
-					.with_token("secret"),
+					.with_token("secret")
+					.with_upstream(true),
 			]
 		);
 		// The object normalizes exactly like its URL spellings.
-		let desired = parse_peer_list(config.cluster.connect, None).expect("static peers parse");
+		let desired = parse_peer_list(config.cluster.connect).expect("static peers parse");
 		assert_eq!(desired.len(), 2);
+	}
+
+	/// A peer object still setting the removed `egress` field is refused, not
+	/// silently ignored.
+	#[test]
+	fn peer_egress_field_is_refused() {
+		let err = serde_json::from_str::<Peer>(r#"{"url": "https://peer.example/", "cost": 2, "egress": 2}"#)
+			.expect_err("egress is no longer a field");
+		assert!(err.to_string().contains("egress"), "error must name the field: {err}");
 	}
 
 	/// `--cluster-connect` accepts a full URL verbatim (preserving its `?jwt=`)
@@ -2835,17 +4177,15 @@ mod tests {
 		assert!(!is_legacy_peer("https://cdn.example.com/?jwt=abc"));
 	}
 
-	/// Linger and a bare `--cluster-connect` host still parse so the process can
-	/// name what replaced them, but they configure nothing and must stop a run.
+	/// A bare `--cluster-connect` host still parses so the process can name what
+	/// replaced it, but it configures nothing and must stop a run.
 	#[test]
 	fn released_cluster_spellings_are_reported_not_applied() {
 		let config = Config {
-			linger: Some(std::time::Duration::from_secs(5)),
 			connect: vec![Peer::new("root.example.com:4443")],
 			..Default::default()
 		};
 		let reported = config.deprecated().to_string();
-		assert!(reported.contains("--cluster-linger / MOQ_CLUSTER_LINGER"), "{reported}");
 		assert!(
 			reported.contains("a full URL like https://host/?jwt=TOKEN"),
 			"{reported}"
@@ -2861,88 +4201,56 @@ mod tests {
 		assert!(!format!("{err:#}").contains("top-secret"));
 	}
 
-	/// The same relay spelled as a bare `host:port`, a full URL, or a URL with an
-	/// inline jwt all canonicalize to one key, so they share a single dial entry.
-	#[tokio::test]
-	async fn canonicalize_peer_key_dedupes_spellings() {
-		let key = canonicalize_peer_key("host:4443");
-		assert_eq!(key, "https://host:4443/");
-		assert_eq!(canonicalize_peer_key("https://host:4443/"), key);
-		assert_eq!(canonicalize_peer_key("https://host:4443/?jwt=abc"), key);
-
-		// A URL form and the legacy host:port form dedupe against each other.
-		let dialed = DialMap::default();
-		dialed.insert(
-			DialTarget::parse("https://host:4443/?jwt=abc").unwrap(),
-			placeholder_handle(),
+	/// Spellings of one relay that differ in query, userinfo, or slashes share one
+	/// dial, and this relay's own node is never dialed, whichever source names it.
+	#[test]
+	fn one_relay_one_dial_and_never_itself() {
+		let mut dialed = DialMap::new(Some(key("https://self.example/")));
+		seeded(
+			&mut dialed,
+			DialTarget::parse("https://user:pw@host:4443//?jwt=abc").unwrap(),
 			DialSource::Static,
 		);
-		assert!(dialed.contains(&canonicalize_peer_key("host:4443")));
+		dialed.reconcile_api(&desired(&["host:4443"]), &mut no_dial);
+		assert!(dialed.contains(&key("host:4443")));
+		assert_eq!(dialed.tasks.len(), 1);
 
-		// Different ports stay distinct.
-		assert_ne!(canonicalize_peer_key("host:4443"), canonicalize_peer_key("host:5555"));
+		let own = DialTarget::parse("https://SELF.example:443/?jwt=x").unwrap();
+		dialed.upsert(own, DialSource::Static, &mut no_dial);
+		dialed.reconcile_api(&desired(&["host:4443", "self.example"]), &mut no_dial);
+		assert!(!dialed.contains(&key("self.example")));
+		assert_eq!(dialed.tasks.len(), 1);
 	}
 
-	/// The nested `[cluster.lan]` table survives the TOML-to-CLI merge.
-	#[cfg(feature = "cluster-lan")]
-	#[test]
-	fn cluster_lan_survives_toml_merge() {
-		// Usage reads the environment while parsing, so serialize with the tests
-		// that mutate it.
-		let _env =
-			crate::test_env::EnvGuard::clear(&["MOQ_CLUSTER_LAN", "MOQ_CLUSTER_LAN_SECRET", "MOQ_CLUSTER_LAN_APP"]);
-
-		let toml = "[cluster]\nnode = \"https://relay.example.com\"\n\n[cluster.lan]\nenabled = true\nsecret = \"cluster.key\"\napp = \"custom\"\n";
-		let dir = std::env::temp_dir().join("moq-relay-cluster-test");
-		std::fs::create_dir_all(&dir).unwrap();
-		let path = dir.join("cluster-lan-toml.toml");
-		std::fs::write(&path, toml).unwrap();
-
-		let args = vec![std::ffi::OsString::from("moq-relay"), std::ffi::OsString::from(&path)];
-		let config = RelayConfig::parse_and_merge(args).expect("config load");
-		assert!(config.cluster.lan.enabled);
-		assert_eq!(config.cluster.lan.secret.as_deref(), Some("cluster.key"));
-		assert_eq!(
-			config.cluster.lan.app.as_ref().map(ToString::to_string).as_deref(),
-			Some("custom")
-		);
-		assert_eq!(config.cluster.node.as_deref(), Some("https://relay.example.com"));
-	}
-
-	/// A CLI flag overrides the same key from TOML, rather than the nesting
-	/// hiding it from `update_from`.
-	#[cfg(feature = "cluster-lan")]
-	#[test]
-	fn cli_overrides_toml_cluster_lan() {
-		let _env =
-			crate::test_env::EnvGuard::clear(&["MOQ_CLUSTER_LAN", "MOQ_CLUSTER_LAN_SECRET", "MOQ_CLUSTER_LAN_APP"]);
-
-		let toml = "[cluster.lan]\nenabled = true\nsecret = \"from-toml.key\"\napp = \"from-toml\"\n";
-		let dir = std::env::temp_dir().join("moq-relay-cluster-test");
-		std::fs::create_dir_all(&dir).unwrap();
-		let path = dir.join("cluster-lan-override.toml");
-		std::fs::write(&path, toml).unwrap();
-
-		let args = vec![
-			std::ffi::OsString::from("moq-relay"),
-			std::ffi::OsString::from(&path),
-			std::ffi::OsString::from("--cluster-lan-secret"),
-			std::ffi::OsString::from("from-cli.key"),
-			std::ffi::OsString::from("--cluster-lan-app"),
-			std::ffi::OsString::from("from-cli"),
-		];
-		let config = RelayConfig::parse_and_merge(args).expect("config load");
-		assert_eq!(config.cluster.lan.secret.as_deref(), Some("from-cli.key"));
-		assert_eq!(
-			config.cluster.lan.app.as_ref().map(ToString::to_string).as_deref(),
-			Some("from-cli")
-		);
-		assert!(config.cluster.lan.enabled, "the untouched key survives");
+	/// A `cluster.connect` list shared by every node names this one too; the mesh
+	/// dials the others and never itself.
+	#[tokio::test]
+	async fn static_peers_skip_this_relays_own_node() {
+		let config = Config {
+			connect: vec![
+				Peer::new("https://a.example/"),
+				Peer::new("https://b.example:443//?jwt=x"),
+			],
+			node: Some("https://B.example".to_string()),
+			..Default::default()
+		};
+		let cluster = new_cluster(config).expect("cluster");
+		let mesh = cluster
+			.mesh(Work {
+				node: Some("https://B.example".to_string()),
+				token: ClusterToken::default(),
+				rotation: None,
+				http: None,
+				discovery: None,
+			})
+			.expect("mesh");
+		assert!(mesh.dialed.contains(&key("https://a.example/")));
+		assert!(!mesh.dialed.contains(&key("https://b.example/")));
+		assert_eq!(mesh.dialed.tasks.len(), 1);
 	}
 
 	/// A path-capable client version that the listener does not offer cannot
 	/// negotiate, so start-up must refuse it rather than retry forever.
-	#[cfg(feature = "cluster-lan")]
 	#[test]
 	fn lan_versions_must_overlap_on_a_path_capable_version() {
 		let lite04: moq_net::Version = "moq-lite-04".parse().unwrap();
@@ -2966,7 +4274,6 @@ mod tests {
 
 	/// A LAN mesh without a node URL still starts when the listener has a
 	/// generated certificate to advertise.
-	#[cfg(feature = "cluster-lan")]
 	#[tokio::test]
 	async fn lan_without_node_needs_a_fingerprint() {
 		let config = Config {
@@ -2998,7 +4305,6 @@ mod tests {
 	/// The secret is optional: without one the mesh is open, and start-up does
 	/// not refuse it. Binding mDNS is skipped here by not attaching a client;
 	/// the missing-fingerprint/node check still runs first.
-	#[cfg(feature = "cluster-lan")]
 	#[tokio::test]
 	async fn lan_without_a_secret_is_open() {
 		let config = Config {
@@ -3025,7 +4331,6 @@ mod tests {
 	}
 
 	/// A secret or app without the mesh is an error, not a silently ignored flag.
-	#[cfg(feature = "cluster-lan")]
 	#[test]
 	fn lan_secret_and_app_require_the_mesh() {
 		assert!(
@@ -3054,7 +4359,6 @@ mod tests {
 
 	/// A LAN dial presents the peer's credential on the mesh path and drops
 	/// `?jwt=` even when the advertised node URL carried one.
-	#[cfg(feature = "cluster-lan")]
 	#[test]
 	fn lan_dial_urls_carry_the_credential_not_the_token() {
 		let mut url = Url::parse("https://relay.example.com/anon?jwt=secret&cost=2").expect("url");
@@ -3082,95 +4386,64 @@ mod tests {
 	/// mDNS is just another wanter: a peer also reached by a static seed keeps
 	/// its dial when the advertisement goes away, and only the last release
 	/// tears it down.
-	#[cfg(feature = "cluster-lan")]
-	#[tokio::test]
-	async fn mdns_release_respects_the_other_sources() {
-		let dialed = DialMap::default();
+	#[test]
+	fn mdns_release_respects_the_other_sources() {
+		let mut dialed = DialMap::new(None);
 		let peer = target("peer:4443");
-		dialed.insert(peer.clone(), placeholder_handle(), DialSource::Mdns);
-		dialed.insert(peer.clone(), placeholder_handle(), DialSource::Static);
+		seeded(&mut dialed, peer.clone(), DialSource::Mdns);
+		dialed.upsert(peer.clone(), DialSource::Static, &mut no_dial);
 
 		// The static seed wants the same target, so the takeover reuses the dial.
-		dialed.release(&peer.key, DialSource::Mdns, &mut |_| panic!("must not redial"));
+		dialed.release(&peer.key, DialSource::Mdns, &mut no_dial);
 		assert!(dialed.contains(&peer.key), "the static seed still wants it");
 
-		dialed.release(&peer.key, DialSource::Static, &mut |_| panic!("must not redial"));
+		dialed.release(&peer.key, DialSource::Static, &mut no_dial);
 		assert!(!dialed.contains(&peer.key), "the last release abandons the dial");
+		assert!(dialed.tasks.is_empty(), "the abandoned dial is cancelled");
 
 		// Releasing an unknown peer is a no-op, not a panic.
-		dialed.release("never-dialed", DialSource::Mdns, &mut |_| panic!("must not redial"));
+		dialed.release(&key("never-dialed"), DialSource::Mdns, &mut no_dial);
 	}
 
+	/// A removed cluster ID still parses, from the flag, the variable, or the file, so
+	/// the process can say why it stops instead of refusing an unknown setting.
 	#[test]
-	fn cluster_connect_api_survives_toml_merge() {
-		// Usage reads the environment while parsing, so serialize with the tests
-		// that mutate it.
-		let _env = crate::test_env::EnvGuard::lock();
-
-		let toml = "[cluster]\nconnect_api = \"https://api.example.com/cluster/connect\"\n";
-		let dir = std::env::temp_dir().join("moq-relay-cluster-test");
-		std::fs::create_dir_all(&dir).unwrap();
-		let path = dir.join("cluster-connect-api-toml.toml");
-		std::fs::write(&path, toml).unwrap();
-
-		let args = vec![std::ffi::OsString::from("moq-relay"), std::ffi::OsString::from(&path)];
-		let config = RelayConfig::parse_and_merge(args).expect("config load");
-		assert_eq!(
-			config.cluster.connect_api.as_deref(),
-			Some("https://api.example.com/cluster/connect")
+	fn a_removed_cluster_id_is_reported() {
+		let flagged = Config {
+			removed_id: Some("7".into()),
+			..Default::default()
+		};
+		let reported = flagged.deprecated().to_string();
+		assert!(
+			reported.contains("--cluster-id / MOQ_CLUSTER_ID -> removed"),
+			"{reported}"
 		);
-	}
+		assert!(new_cluster(flagged).is_err());
 
-	#[test]
-	fn cluster_connect_api_tls_root_survives_toml_merge() {
-		let _env = crate::test_env::EnvGuard::clear(&["MOQ_CLUSTER_CONNECT_API_TLS_ROOT"]);
 		let dir = tempfile::tempdir().unwrap();
-		let path = dir.path().join("relay.toml");
-		std::fs::write(
-			&path,
-			"[cluster]\nconnect_api = 'https://api.example/'\nconnect_api_tls_root = 'api.pem'\n[connect.tls]\nroot = ['mesh.pem']\n",
-		)
-		.unwrap();
-		let config = RelayConfig::parse_and_merge(["moq-relay", path.to_str().unwrap()]).unwrap();
-		assert_eq!(config.cluster.connect_api_tls_root, vec![PathBuf::from("api.pem")]);
-		assert_eq!(config.connect.tls.root, vec![PathBuf::from("mesh.pem")]);
-		let config = RelayConfig::parse_and_merge([
-			"moq-relay",
-			path.to_str().unwrap(),
-			"--cluster-connect-api-tls-root",
-			"cli.pem",
-		])
-		.unwrap();
-		assert_eq!(config.cluster.connect_api_tls_root, vec![PathBuf::from("cli.pem")]);
+		let path = dir.path().join("cluster-id.toml");
+		std::fs::write(&path, "[cluster]\nid = 7\n").unwrap();
+		let args = vec![std::ffi::OsString::from("moq-relay"), std::ffi::OsString::from(&path)];
+		let Err(err) = RelayConfig::parse(args) else {
+			panic!("a removed cluster ID loaded");
+		};
+		assert!(format!("{err:#}").contains("[cluster] id -> removed"), "{err:#}");
 	}
 
 	#[tokio::test]
 	async fn remote_plaintext_api_refuses_startup() {
-		let _ = moq_tokio::crypto::install_default();
+		moq_tokio::crypto::install_default();
 		for url in ["http://api.example.com/", "http://192.0.2.1/", "http://[2001:db8::1]/"] {
-			let config = Config {
-				connect_api: Some(url.into()),
-				..Default::default()
-			};
-			let tls = moq_tokio::tls::Connect::default().build().unwrap();
-			let result = new_cluster(config).unwrap().with_client_tls(tls).start().await;
+			let mut config = Config::default();
+			config.api.url = Some(url.into());
+			let result = new_cluster(config)
+				.unwrap()
+				.with_connect(Default::default(), Default::default())
+				.start()
+				.await;
 			let Err(err) = result else { panic!("accepted {url}") };
 			assert!(err.to_string().contains("loopback"), "{err}");
 		}
-	}
-
-	#[tokio::test]
-	async fn malformed_api_roots_refuse_startup() {
-		let _ = moq_tokio::crypto::install_default();
-		let dir = tempfile::tempdir().unwrap();
-		let config = Config {
-			connect_api: Some("https://api.example.com/".into()),
-			connect_api_tls_root: vec![dir.path().join("missing.pem")],
-			..Default::default()
-		};
-		let tls = moq_tokio::tls::Connect::default().build().unwrap();
-		let result = new_cluster(config).unwrap().with_client_tls(tls).start().await;
-		assert!(result.is_err(), "malformed API roots must fail before polling");
 	}
 
 	#[test]
@@ -3192,7 +4465,7 @@ mod tests {
 	#[tokio::test]
 	async fn cluster_api_rejects_redirect_bodies() {
 		use tokio::io::{AsyncReadExt, AsyncWriteExt};
-		let _ = moq_tokio::crypto::install_default();
+		moq_tokio::crypto::install_default();
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let url = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
 		let server = async move {
@@ -3217,17 +4490,18 @@ mod tests {
 	/// exercise `run_mdns`, `Peer::urls()` order, or `discovery.should_dial`;
 	/// the names "node" and "fingerprint" are the two origins, not two
 	/// advertising modes.
-	#[cfg(feature = "cluster-lan")]
 	#[tokio::test]
 	async fn lan_cluster_path_carries_broadcasts_both_ways() {
 		const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-		let _ = moq_tokio::crypto::install_default();
+		moq_tokio::crypto::install_default();
 
 		let node = new_cluster(Config::default()).expect("node cluster");
 		let fingerprint = new_cluster(Config::default()).expect("fingerprint cluster");
 
-		let _from_node = node.origin.create_broadcast("from-node").expect("create");
-		_from_node.announce(Default::default()).expect("announce");
+		let _from_node = node
+			.origin
+			.route("from-node", moq_net::origin::RouteOptions::default())
+			.expect("create");
 
 		let mut listen = moq_tokio::listen::Config::default();
 		listen.bind = Some("127.0.0.1:0".parse().unwrap());
@@ -3244,18 +4518,21 @@ mod tests {
 
 		node.set_lan_credential("listener-proof");
 		let accept = node.clone();
+		// The id the acceptor's session assigns the dialer, pinned so the route it lands
+		// can be matched against it.
+		let accepted_node = moq_net::NodeId::random();
 		tokio::spawn(async move {
 			let mut listener = listener;
-			while let Some(request) = listener.accept().await {
+			while let Ok(request) = listener.accept().await {
+				let request = request.with_peer_node(accepted_node);
 				let conn = crate::Connection::new(request, accept.clone(), crate::auth::Auth::refuse("test"));
 				tokio::spawn(async move {
-					let _ = conn.run().await;
+					conn.run().await;
 				});
 			}
 		});
 
-		let mut connect = moq_tokio::connect::Config::default();
-		connect.once = Some(true);
+		let connect = moq_tokio::connect::Config::default();
 		let fingerprint = fingerprint
 			.with_connect(connect, Default::default())
 			.with_advertise(LanAdvertise::new(port).with_fingerprint(fp.clone()));
@@ -3263,45 +4540,688 @@ mod tests {
 			.parse()
 			.expect("url");
 		let target = DialTarget {
-			key: format!("moqt://127.0.0.1:{port}/"),
+			key: PeerKey::canonicalize(&format!("moqt://127.0.0.1:{port}/")),
 			url: url.clone(),
 			urls: vec![url],
 			cost: None,
 			fingerprint: Some(fp),
 			lan: true,
+			upstream: false,
+			token: None,
 		};
-		let _dial = fingerprint.dial_lan_target(&target).expect("dial");
+		let dial = fingerprint.dial_lan_target(&target).expect("dial");
 
-		let mut announced = fingerprint.origin.consume().announced();
-		let update = tokio::time::timeout(TIMEOUT, announced.next())
+		let mut announced = fingerprint.origin.consume().routes();
+		let (update, _) = kio::clock::timeout(TIMEOUT, next_update(&mut announced))
 			.await
 			.expect("timed out waiting for from-node")
 			.expect("origin closed");
 		assert_eq!(update.prefix.as_str(), "from-node");
-		// The dialer marks what the peer forwards: it entered at `node`, not here.
-		assert_eq!(update.route.source(), origin::Source::Peer(node.origin.hop()));
+		// The dialer marks what the peer forwards as entering through the session, by
+		// the id the connection assigned the peer rather than the node `node` declares.
+		let entered = update
+			.route
+			.peer_node()
+			.expect("a peer's route counted as entering here");
+		assert_eq!(entered, dial.peer_node());
+		assert_ne!(entered, node.origin.node());
 
-		let _from_fp = fingerprint.origin.create_broadcast("from-fingerprint").expect("create");
-		_from_fp.announce(Default::default()).expect("announce");
-		let mut announced = node.origin.consume().announced();
+		let _from_fp = fingerprint
+			.origin
+			.route("from-fingerprint", moq_net::origin::RouteOptions::default())
+			.expect("create");
+		let mut announced = node.origin.consume().routes();
 		loop {
-			let update = tokio::time::timeout(TIMEOUT, announced.next())
+			let (update, _) = kio::clock::timeout(TIMEOUT, next_update(&mut announced))
 				.await
 				.expect("timed out waiting for from-fingerprint")
 				.expect("origin closed");
 			if update.prefix.as_str() == "from-fingerprint" {
-				// The acceptor marks a LAN peer the same way.
-				assert_eq!(update.route.source(), origin::Source::Peer(fingerprint.origin.hop()));
+				// The acceptor marks a LAN peer the same way, by the id its session assigned
+				// the peer rather than the node the dialer declares.
+				let entered = update
+					.route
+					.peer_node()
+					.expect("a peer's route counted as entering here");
+				assert_eq!(entered, accepted_node);
+				assert_ne!(entered, fingerprint.origin.node());
 				break;
 			}
 		}
 
 		// Each relay's local view holds only what it ingested itself.
-		let mut local = node.origin.consume().local().announced();
-		let update = local.try_next().expect("from-node is local");
+		let mut local = node.origin.consume().local().routes();
+		let update = try_next_announced(&mut local).expect("from-node is local");
 		assert_eq!(update.prefix.as_str(), "from-node");
-		assert_eq!(update.route.source(), origin::Source::Local);
-		assert!(local.try_next().is_none(), "a peer's broadcast is not local");
+		assert_eq!(update.route.peer_node(), None);
+		assert!(
+			try_next_announced(&mut local).is_none(),
+			"a peer's broadcast is not local"
+		);
+	}
+
+	/// A dial presents its peer's own token over the shared one, and follows
+	/// either as it changes; a LAN dial never presents the shared one.
+	#[tokio::test]
+	async fn a_credential_follows_its_sources() {
+		let names = |tokens: Vec<moq_net::auth::Token>| {
+			tokens
+				.iter()
+				.map(|token| token.as_str().to_string())
+				.collect::<Vec<_>>()
+		};
+		let shared = tokio::sync::watch::Sender::new(Some("first".to_string()));
+		let own = tokio::sync::watch::Sender::new(None);
+		let target = DialTarget::parse("https://peer.example/").unwrap();
+		let mut credential = Credential::new(&target, own.subscribe(), &shared.subscribe());
+		assert_eq!(names(credential.current()), ["first"]);
+
+		shared.send_replace(Some("second".to_string()));
+		credential.changed().await;
+		assert_eq!(names(credential.current()), ["second"]);
+
+		own.send_replace(Some("own".to_string()));
+		credential.changed().await;
+		assert_eq!(names(credential.current()), ["own"], "a peer's own token wins");
+
+		let mut lan = target.clone();
+		lan.lan = true;
+		let mut credential = Credential::new(&lan, no_token(), &shared.subscribe());
+		assert!(credential.current().is_empty(), "a LAN dial presents no token");
+	}
+
+	/// A rewritten token file reaches the dials, and an unreadable one keeps the
+	/// last token rather than stranding them.
+	#[tokio::test]
+	async fn a_rotated_token_file_reaches_the_dials() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let path = dir.path().join("token");
+		std::fs::write(&path, "first\n").unwrap();
+		let token = ClusterToken(Some(path.clone()));
+		let files = moq_tokio::watch::Files::new(std::slice::from_ref(&path)).expect("watch");
+		let (rotated, mut current) = tokio::sync::watch::channel(token.read().unwrap());
+		let watch = tokio::spawn(Cluster::run_token_rotation(
+			token,
+			files,
+			rotated,
+			crate::shutdown::Observer::disabled(),
+		));
+
+		std::fs::write(&path, "second").unwrap();
+		current
+			.wait_for(|token| token.as_deref() == Some("second"))
+			.await
+			.unwrap();
+
+		std::fs::remove_file(&path).unwrap();
+		std::fs::write(&path, "third").unwrap();
+		current
+			.wait_for(|token| token.as_deref() == Some("third"))
+			.await
+			.unwrap();
+		watch.abort();
+	}
+
+	/// What the peer's decider saw for one credential: whether it was presented in
+	/// band on a live session, and the token, from SETUP or the dialed `?jwt=`.
+	#[cfg(feature = "test-support")]
+	#[derive(Clone, Debug, PartialEq, Eq)]
+	struct Presented {
+		attached: bool,
+		token: String,
+	}
+
+	/// Dial a relay at `b` over `version` with the peer token `old`, change it to `new`,
+	/// and report every credential `b`'s decider saw, how many sessions `b` accepted,
+	/// and whether the first session's lease ended, all on the simulator's clock. The
+	/// decider refuses the first `refuse` sessions dialed after the change.
+	#[cfg(feature = "test-support")]
+	async fn rotate_over(
+		version: &'static str,
+		new: Option<&'static str>,
+		refuse: usize,
+	) -> (Vec<Presented>, usize, bool) {
+		use std::time::Duration;
+
+		let spawn = |options: Options| {
+			let (cluster, driver) = Cluster::new(options).expect("cluster");
+			drop(kio::clock::sim::spawn(
+				async move { driver.run().await.expect("driver") },
+			));
+			cluster
+		};
+		let net = crate::sim::Net::new();
+		let b = spawn(net.options("b", &[]));
+		let (auth, mut admissions) = crate::auth::Auth::embedded("b");
+		let seen = Arc::new(Mutex::new(Vec::new()));
+		let leases = Arc::new(Mutex::new(Vec::new()));
+		drop(kio::clock::sim::spawn({
+			let (seen, leases) = (seen.clone(), leases.clone());
+			async move {
+				while let Some(admission) = admissions.next().await {
+					let request = &admission.request;
+					let token = match &request.token {
+						Some(token) => String::from_utf8(token.value.clone()).unwrap(),
+						None => url::form_urlencoded::parse(request.query.as_deref().unwrap_or_default().as_bytes())
+							.find(|(key, _)| key == "jwt")
+							.map(|(_, value)| value.into_owned())
+							.unwrap_or_default(),
+					};
+					let mut seen = seen.lock().unwrap();
+					let fresh = !admission.attached() && !seen.is_empty();
+					seen.push(Presented {
+						attached: admission.attached(),
+						token,
+					});
+					let refused = seen.iter().skip(1).filter(|seen| !seen.attached).count();
+					drop(seen);
+					if fresh && refused <= refuse {
+						admission.refuse(crate::auth::Error::Refused(Default::default()));
+						continue;
+					}
+					let all = moq_net::Prefixes::all();
+					let mut grant = moq_auth::Grant::new(all.clone(), all);
+					grant.link = Some(moq_auth::Link::Peer);
+					let (producer, consumer) = moq_auth::lease::Producer::new(grant);
+					leases.lock().unwrap().push(producer);
+					admission.grant(consumer);
+				}
+			}
+		}));
+		let _accepted = net.relay("b", &b, &auth, &crate::shutdown::Observer::disabled());
+
+		let mut connect = moq_tokio::connect::Config::default();
+		connect.version = vec![version.parse().unwrap()];
+		let a = spawn(net.options("a", &[])).with_connect(connect, Default::default());
+		let target = DialTarget::parse(&net.url("b")).unwrap();
+		let own = tokio::sync::watch::Sender::new(Some("old".to_string()));
+		let credential = Credential::new(&target, own.subscribe(), &no_token());
+		let dial = a.shared.nodes.dial(&target.key);
+		drop(kio::clock::sim::spawn(
+			a.clone().supervise_remote(credential, target, dial),
+		));
+
+		kio::clock::sleep(Duration::from_secs(5)).await;
+		own.send_replace(new.map(str::to_string));
+		kio::clock::sleep(Duration::from_secs(60)).await;
+
+		let first = leases.lock().unwrap().remove(0);
+		let ended = first.closed().now_or_never().is_some();
+		let seen = seen.lock().unwrap().clone();
+		(seen, net.accepted("b"), ended)
+	}
+
+	/// lite-07 renews a rotated peer token in band: one session, which the peer
+	/// asks its decider about the new token on, and which lives on.
+	#[cfg(feature = "test-support")]
+	#[test]
+	fn a_rotated_peer_token_renews_in_band_on_lite_07() {
+		let (seen, accepted, ended) = run_sim(|| rotate_over("moq-lite-07", Some("new"), 0));
+		let presented = |attached, token: &str| Presented {
+			attached,
+			token: token.to_string(),
+		};
+		assert_eq!(seen, [presented(false, "old"), presented(true, "new")]);
+		assert_eq!(accepted, 1, "renewed without a redial");
+		assert!(!ended, "the session lives on");
+	}
+
+	/// A session that carries no token in band is replaced by one presenting the new
+	/// token, which connects before the old one drains.
+	#[cfg(feature = "test-support")]
+	#[test]
+	fn a_rotated_peer_token_replaces_a_lite_06_session() {
+		let (seen, accepted, ended) = run_sim(|| rotate_over("moq-lite-06", Some("new"), 0));
+		let presented = |attached, token: &str| Presented {
+			attached,
+			token: token.to_string(),
+		};
+		assert_eq!(seen, [presented(false, "old"), presented(false, "new")]);
+		assert_eq!(accepted, 2, "one replacement session");
+		assert!(ended, "the old session drained");
+	}
+
+	/// A replacement the peer refuses leaves the old session serving, and the next one,
+	/// after a backoff, takes over.
+	#[cfg(feature = "test-support")]
+	#[test]
+	fn a_refused_replacement_is_retried() {
+		let (seen, accepted, ended) = run_sim(|| rotate_over("moq-lite-06", Some("new"), 1));
+		let tokens: Vec<_> = seen.iter().map(|seen| (seen.attached, seen.token.as_str())).collect();
+		assert_eq!(tokens, [(false, "old"), (false, "new"), (false, "new")]);
+		assert_eq!(accepted, 3, "a refused replacement, then one that serves");
+		assert!(ended, "the old session drained once the retry served");
+	}
+
+	/// Removing the token takes a session dialed without one even on lite-07, whose
+	/// connection credential lasts as long as its session.
+	#[cfg(feature = "test-support")]
+	#[test]
+	fn a_removed_peer_token_replaces_the_session() {
+		let (seen, accepted, ended) = run_sim(|| rotate_over("moq-lite-07", None, 0));
+		let tokens: Vec<_> = seen.iter().map(|seen| (seen.attached, seen.token.as_str())).collect();
+		assert_eq!(tokens, [(false, "old"), (false, "")]);
+		assert_eq!(accepted, 2);
+		assert!(ended, "the session holding the removed token drained");
+	}
+
+	/// Run `test` on the simulator, on a thread with room for the relay's large futures.
+	#[cfg(feature = "test-support")]
+	fn run_sim<T: Send + 'static, F: std::future::Future<Output = T> + 'static>(test: fn() -> F) -> T {
+		std::thread::Builder::new()
+			.stack_size(32 * 1024 * 1024)
+			.spawn(move || kio::clock::sim::run(test()))
+			.expect("spawn test thread")
+			.join()
+			.expect("test thread panicked")
+	}
+
+	/// A rewrite that truncates before it writes, as `echo $JWT > token` does, is
+	/// read empty in between: that read keeps the current token, so no dial drops it.
+	#[test]
+	fn a_truncated_token_file_keeps_the_token() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let path = dir.path().join("token");
+		let token = ClusterToken(Some(path.clone()));
+		let (rotated, mut current) = tokio::sync::watch::channel(Some("first".to_string()));
+		current.mark_unchanged();
+
+		for empty in ["", " \n"] {
+			std::fs::write(&path, empty).unwrap();
+			Cluster::reload_token(&token, &rotated);
+			assert!(!current.has_changed().unwrap(), "an empty read changed the token");
+			assert_eq!(current.borrow().as_deref(), Some("first"));
+		}
+
+		std::fs::write(&path, "second\n").unwrap();
+		Cluster::reload_token(&token, &rotated);
+		assert_eq!(current.borrow_and_update().as_deref(), Some("second"));
+	}
+
+	/// A fragment is never sent, so a list naming one peer with and without one
+	/// dedupes instead of conflicting.
+	#[test]
+	fn peer_list_ignores_a_fragment() {
+		let desired = parse_peer_list(vec![
+			Peer::new("https://peer.example/"),
+			Peer::new("https://peer.example/#frag"),
+		])
+		.expect("one peer");
+		assert_eq!(desired.len(), 1);
+	}
+
+	/// Spellings that share a key also dial alike, so a list naming both is one
+	/// peer rather than a conflict.
+	#[test]
+	fn peer_list_merges_every_spelling_of_one_key() {
+		let desired = parse_peer_list(vec![
+			Peer::new("https://peer.example/relay"),
+			Peer::new("https://user:pw@peer.example//relay/"),
+			Peer::new("https://PEER.example/relay/#frag"),
+		])
+		.expect("one peer");
+		let [target] = desired.values().collect::<Vec<_>>()[..] else {
+			panic!("one peer: {desired:?}");
+		};
+		assert_eq!(target.url.as_str(), "https://peer.example/relay");
+
+		let desired = parse_peer_list(vec![
+			Peer::new("moqt://PEER.example:4443/"),
+			Peer::new("moqt://peer.example:4443"),
+		])
+		.expect("one peer");
+		assert_eq!(desired.len(), 1);
+	}
+
+	/// An empty `?jwt=` is absent, so an object token is allowed beside it, and the
+	/// dial URL never carries a credential.
+	#[test]
+	fn an_empty_jwt_is_dropped_before_a_token() {
+		let target = DialTarget::from_peer(&Peer {
+			token: Some("tok".to_string()),
+			..Peer::new("https://peer.example/?jwt=")
+		})
+		.unwrap();
+		assert_eq!(target.url.as_str(), "https://peer.example/");
+		assert_eq!(target.token.as_deref(), Some("tok"));
+		let inline = DialTarget::parse("https://peer.example/?x=1&jwt=own").unwrap();
+		assert_eq!(inline.url.as_str(), "https://peer.example/?x=1");
+		assert_eq!(inline.token.as_deref(), Some("own"));
+		assert_eq!(
+			DialTarget::parse("https://peer.example/?jwt=&x=1")
+				.unwrap()
+				.url
+				.as_str(),
+			"https://peer.example/?x=1"
+		);
+	}
+
+	/// A static list naming only this relay runs standalone, rather than as a mesh
+	/// that finishes at once and stops watching for critical failures.
+	#[tokio::test]
+	async fn a_static_list_of_only_this_relay_runs_standalone() {
+		let config = Config {
+			connect: vec![Peer::new("https://self.example/")],
+			node: Some("https://SELF.example".to_string()),
+			..Default::default()
+		};
+		let started = new_cluster(config).unwrap().start().await.expect("start");
+		assert!(started.standalone());
+	}
+
+	/// A start that fails binds no dial socket, so a corrected start on the same
+	/// fixed `[connect]` port succeeds. One that never runs registers nothing, so
+	/// dropping it releases its client rather than leaving it to `close`.
+	#[tokio::test]
+	async fn a_failed_start_leaves_the_dial_bind_free() {
+		moq_tokio::crypto::install_default();
+		let dir = tempfile::tempdir().expect("tempdir");
+		let token = dir.path().join("token");
+		let config = Config {
+			connect: vec![Peer::new("moql://127.0.0.1:9/")],
+			token: Some(token.clone()),
+			..Default::default()
+		};
+		let mut connect = moq_tokio::connect::Config::default();
+		// Borrow a free port from the OS, then hand it to the dial template.
+		connect.bind = Some(
+			std::net::UdpSocket::bind("127.0.0.1:0")
+				.expect("probe socket")
+				.local_addr()
+				.expect("probe addr"),
+		);
+		let cluster = new_cluster(config)
+			.expect("cluster")
+			.with_connect(connect, Default::default());
+
+		let err = cluster.clone().start().await.expect_err("the token file is missing");
+		assert!(format!("{err:#}").contains("cluster token"), "{err:#}");
+		std::fs::write(&token, "secret").expect("write token");
+		let _started = cluster.clone().start().await.expect("a corrected start binds the port");
+		let registered = match &*cluster.shared.dialers.lock() {
+			DialersPhase::Open(state) => state.clients.len(),
+			DialersPhase::Closing(_) => panic!("closed"),
+		};
+		assert_eq!(registered, 0, "a start registers its client only once it runs");
+	}
+
+	/// A QUIC endpoint that accepts the ALPNs of `connect` and speaks no MoQ, so a
+	/// test sees the transport close of the dial itself. `idle` outlasts any wait.
+	fn bare_quic_server(
+		connect: &moq_tokio::connect::Config,
+		idle: std::time::Duration,
+	) -> moq_tokio::quic::driver::endpoint::Endpoint {
+		use moq_tokio::quic::driver;
+		let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("keypair");
+		let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+			.map(|mut params| {
+				params.serial_number = Some(1u64.into());
+				params
+			})
+			.expect("cert params")
+			.self_signed(&key)
+			.expect("self-signed cert");
+		let mut tls = rustls::ServerConfig::builder()
+			.with_no_client_auth()
+			.with_single_cert(
+				vec![cert.der().clone()],
+				rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+			)
+			.expect("server tls");
+		tls.alpn_protocols = connect
+			.versions()
+			.alpns()
+			.iter()
+			.map(|alpn| alpn.as_bytes().to_vec())
+			.collect();
+		let mut transport = driver::transport::Config::default();
+		transport.idle_timeout = Some(idle);
+		let mut server_config = driver::server::Config::new(Arc::new(tls));
+		server_config.transport = transport;
+		driver::endpoint::Endpoint::new(
+			driver::endpoint::Config::default().with_server(server_config),
+			std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+		)
+		.expect("server")
+	}
+
+	/// Cancelling `run` aborts the dials a peer list started, which run outside
+	/// the tasks of `run` itself, so none keeps redialing with nothing left to close it.
+	#[tokio::test]
+	async fn cancelling_run_stops_its_dynamic_dials() {
+		const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+		const IDLE: std::time::Duration = std::time::Duration::from_secs(300);
+		moq_tokio::crypto::install_default();
+
+		let mut connect = moq_tokio::connect::Config::default();
+		connect.tls.insecure = Some(true);
+		let server = bare_quic_server(&connect, IDLE);
+		let port = server.local_addr().port();
+		let dir = tempfile::tempdir().expect("tempdir");
+		let peers = dir.path().join("peers.json");
+		std::fs::write(&peers, format!(r#"["moql://127.0.0.1:{port}/"]"#)).expect("write peers");
+
+		let config = Config {
+			api: api::Config {
+				url: Some(peers.display().to_string()),
+				..Default::default()
+			},
+			..Default::default()
+		};
+		let mut quic = moq_tokio::quic::Config::default();
+		quic.idle_timeout = Some((IDLE).into());
+		let cluster = new_cluster(config).expect("cluster").with_connect(connect, quic);
+		let started = cluster.clone().start().await.expect("start");
+		let running = tokio::spawn(started.run());
+
+		let _conn = kio::clock::timeout(TIMEOUT, server.accept())
+			.await
+			.expect("dial timeout")
+			.expect("incoming")
+			.accept()
+			.expect("accept")
+			.await
+			.expect("handshake");
+		running.abort();
+		let _ = running.await;
+		// Each dial holds a stop receiver until its task ends.
+		kio::clock::timeout(TIMEOUT, cluster.shared.dialers.stop.closed())
+			.await
+			.expect("a peer-list dial outlived its cancelled run");
+	}
+
+	/// A critical failure ends `run`, which closes the dials on the way out: the
+	/// caller consumed the cluster, so nothing else could. The dialing runtime stops
+	/// right after, as a process exit would, and the peer's idle timeout is far past
+	/// the wait, so only the close explains the link ending.
+	#[tokio::test]
+	async fn a_critical_failure_closes_the_dials() {
+		use moq_tokio::quic::driver;
+		const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+		const IDLE: std::time::Duration = std::time::Duration::from_secs(300);
+		moq_tokio::crypto::install_default();
+
+		let mut connect = moq_tokio::connect::Config::default();
+		connect.tls.insecure = Some(true);
+		let server = bare_quic_server(&connect, IDLE);
+		let port = server.local_addr().port();
+
+		let config = Config {
+			connect: vec![Peer::new(format!("moql://127.0.0.1:{port}/"))],
+			..Default::default()
+		};
+		let mut quic = moq_tokio::quic::Config::default();
+		quic.idle_timeout = Some((IDLE).into());
+		let runtime = tokio::runtime::Builder::new_multi_thread()
+			.worker_threads(1)
+			.enable_all()
+			.build()
+			.expect("dialer runtime");
+		let (cluster, running) = runtime
+			.spawn(async move {
+				let cluster = new_cluster(config).expect("cluster").with_connect(connect, quic);
+				let started = cluster.clone().start().await.expect("start");
+				(cluster, tokio::spawn(started.run()))
+			})
+			.await
+			.expect("dialer task");
+
+		let conn = kio::clock::timeout(TIMEOUT, server.accept())
+			.await
+			.expect("dial timeout")
+			.expect("incoming")
+			.accept()
+			.expect("accept")
+			.await
+			.expect("handshake");
+		cluster
+			.shared
+			.critical
+			.fail(anyhow::anyhow!("injected critical failure"));
+		let result = kio::clock::timeout(TIMEOUT, running)
+			.await
+			.expect("run returns on a critical failure")
+			.expect("run task");
+		assert!(result.is_err(), "a critical failure fails run");
+		runtime.shutdown_background();
+
+		let err = kio::clock::timeout(TIMEOUT, conn.closed())
+			.await
+			.expect("the peer heard no close before its idle timeout");
+		match err {
+			driver::connection::Error::ApplicationClosed(close) => assert_eq!(close.reason, "client shutdown"),
+			other => panic!("the link ended with {other:?}, not the shutdown close"),
+		}
+	}
+
+	/// A second close awaits the shutdown the first started, and still finishes it
+	/// when the first caller gives up, so no caller returns while links are open.
+	#[tokio::test]
+	async fn concurrent_closes_share_one_shutdown() {
+		let dialers = Dialers::new();
+		// Stands in for a dropped guard's close, which holds the shutdown open.
+		let (background, closed) = tokio::sync::oneshot::channel::<()>();
+		match &mut *dialers.lock() {
+			DialersPhase::Open(state) => state.closing.push(Child::new("held close", async move {
+				let _ = closed.await;
+			})),
+			DialersPhase::Closing(_) => panic!("closed"),
+		}
+		let first = tokio::spawn({
+			let dialers = dialers.clone();
+			async move { dialers.close().await }
+		});
+		while matches!(*dialers.lock(), DialersPhase::Open(_)) {
+			tokio::task::yield_now().await;
+		}
+
+		let mut second = std::pin::pin!(dialers.close());
+		assert!(
+			futures::poll!(second.as_mut()).is_pending(),
+			"a second close returned before the shutdown finished"
+		);
+		first.abort();
+		let _ = first.await;
+		drop(background);
+		kio::clock::timeout(std::time::Duration::from_secs(5), second)
+			.await
+			.expect("the second close finishes the shutdown");
+	}
+
+	/// A LAN dial owns its client, so closing the cluster closes that too: the peer
+	/// drops the dialer's routes at once, though the dialing runtime stops right
+	/// after, as a process exit would. Both idle timeouts are far past the wait.
+	#[tokio::test]
+	async fn closing_a_cluster_closes_its_lan_dials() {
+		const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+		const IDLE: std::time::Duration = std::time::Duration::from_secs(300);
+		moq_tokio::crypto::install_default();
+		let mut quic = moq_tokio::quic::Config::default();
+		quic.idle_timeout = Some((IDLE).into());
+
+		let node = new_cluster(Config::default()).expect("node cluster");
+		let mut listen = moq_tokio::listen::Config::default();
+		listen.bind = Some("127.0.0.1:0".parse().unwrap());
+		listen.tls.generate = vec!["moq-cluster-lan".to_string()];
+		let server = listen.init(quic.clone()).expect("bind");
+		let port = server.local_addr().expect("local addr").port();
+		let fp = server
+			.certificates()
+			.fingerprints()
+			.into_iter()
+			.next()
+			.expect("generated fingerprint");
+		let listener = server.listen().await.expect("listen");
+		node.set_lan_credential("listener-proof");
+		let accept = node.clone();
+		tokio::spawn(async move {
+			let mut listener = listener;
+			while let Ok(request) = listener.accept().await {
+				let conn = crate::Connection::new(request, accept.clone(), crate::auth::Auth::refuse("test"));
+				tokio::spawn(conn.run());
+			}
+		});
+
+		let url: Url = format!("moqt://127.0.0.1:{port}{CLUSTER_PATH}/listener-proof")
+			.parse()
+			.expect("url");
+		let target = DialTarget {
+			key: PeerKey::canonicalize(&format!("moqt://127.0.0.1:{port}/")),
+			url: url.clone(),
+			urls: vec![url],
+			cost: None,
+			fingerprint: Some(fp),
+			lan: true,
+			upstream: false,
+			token: None,
+		};
+		let runtime = tokio::runtime::Builder::new_multi_thread()
+			.worker_threads(1)
+			.enable_all()
+			.build()
+			.expect("dialer runtime");
+		let (dialer, broadcast) = runtime
+			.spawn(async move {
+				let dialer = new_cluster(Config::default())
+					.expect("dialer cluster")
+					.with_connect(Default::default(), quic);
+				let broadcast = dialer
+					.origin
+					.route("from-dialer", moq_net::origin::RouteOptions::default())
+					.expect("create");
+				let dial = dialer.shared.nodes.dial(&target.key);
+				let credential = Credential::new(&target, no_token(), &no_token());
+				tokio::spawn(dialer.clone().supervise_remote(credential, target, dial));
+				(dialer, broadcast)
+			})
+			.await
+			.expect("dialer task");
+
+		let mut announced = node.origin.consume().routes();
+		loop {
+			let (update, active) = kio::clock::timeout(TIMEOUT, next_update(&mut announced))
+				.await
+				.expect("timed out waiting for from-dialer")
+				.expect("origin closed");
+			if update.prefix.as_str() == "from-dialer" && active {
+				break;
+			}
+		}
+
+		runtime.spawn(async move { dialer.close().await }).await.expect("close");
+		runtime.shutdown_background();
+		// Held throughout: dropping it would unannounce over a live link instead.
+		let _broadcast = broadcast;
+
+		loop {
+			let (update, active) = kio::clock::timeout(TIMEOUT, next_update(&mut announced))
+				.await
+				.expect("the peer kept the dialer's route past the close")
+				.expect("origin closed");
+			if update.prefix.as_str() == "from-dialer" && !active {
+				break;
+			}
+		}
 	}
 
 	/// A grant naming a cluster peer marks the session's routes as a peer's, so the
@@ -3309,36 +5229,82 @@ mod tests {
 	#[tokio::test]
 	async fn peer_grant_marks_the_session_publisher() {
 		let cluster = new_cluster(Config::default()).expect("cluster");
-		let all: moq_net::Patterns = [moq_net::Pattern::all()].into_iter().collect();
+		let all = moq_net::Prefixes::all();
 
-		let client = auth::Token::new("/", &moq_auth::Grant::new(all.clone(), all.clone()));
+		let client = auth::Granted::new("/", &moq_auth::Grant::new(all.clone(), all.clone())).unwrap();
 		let mut grant = moq_auth::Grant::new(all.clone(), all);
-		grant.peer = true;
-		let peer = auth::Token::new("/", &grant);
+		grant.link = Some(moq_auth::Link::Peer);
+		let peer = auth::Granted::new("/", &grant).unwrap();
 
 		let _ingest = cluster
 			.publisher(&client)
 			.expect("client")
-			.publish("ingest", Default::default());
+			.route("ingest", Default::default());
 		let _forwarded = cluster
 			.publisher(&peer)
 			.expect("peer")
-			.publish("forwarded", Default::default());
+			.route("forwarded", Default::default());
 
-		let mut announced = cluster.origin.consume().announced();
-		let forwarded = announced.try_next().expect("forwarded");
+		let mut announced = cluster.origin.consume().routes();
+		let forwarded = try_next_announced(&mut announced).expect("forwarded");
 		assert_eq!(forwarded.prefix.as_str(), "forwarded");
-		assert!(matches!(forwarded.route.source(), origin::Source::Peer(_)));
-		let ingest = announced.try_next().expect("ingest");
-		assert_eq!(ingest.route.source(), origin::Source::Local);
+		// Announced in process, so no session landed it: the peer link shows only in the
+		// local view leaving it out below.
+		assert_eq!(forwarded.route.peer_node(), None);
+		let ingest = try_next_announced(&mut announced).expect("ingest");
+		assert_eq!(ingest.route.peer_node(), None);
 
-		let mut local = cluster.origin.consume().local().announced();
-		assert_eq!(local.try_next().expect("ingest").prefix.as_str(), "ingest");
-		assert!(local.try_next().is_none());
+		let mut local = cluster.origin.consume().local().routes();
+		assert_eq!(
+			try_next_announced(&mut local).expect("ingest").prefix.as_str(),
+			"ingest"
+		);
+		assert!(try_next_announced(&mut local).is_none());
+	}
+
+	/// An upstream grant's session is a peer that never reads another upstream's
+	/// routes: two accepted cores never transit through this relay.
+	#[tokio::test]
+	async fn upstream_grant_hides_other_upstreams() {
+		let cluster = new_cluster(Config::default()).expect("cluster");
+		let all = moq_net::Prefixes::all();
+
+		let client = auth::Granted::new("/", &moq_auth::Grant::new(all.clone(), all.clone())).unwrap();
+		let mut grant = moq_auth::Grant::new(all.clone(), all);
+		grant.link = Some(moq_auth::Link::Peer);
+		let peer = auth::Granted::new("/", &grant).unwrap();
+		grant.link = Some(moq_auth::Link::Upstream);
+		let core = auth::Granted::new("/", &grant).unwrap();
+
+		let _ingest = cluster
+			.publisher(&client)
+			.expect("client")
+			.route("ingest", Default::default());
+		let _mesh = cluster
+			.publisher(&peer)
+			.expect("peer")
+			.route("mesh", Default::default());
+		let _core = cluster
+			.publisher(&core)
+			.expect("core")
+			.route("core", Default::default());
+
+		let mut everyone = cluster.subscriber(&client).expect("client").consume().routes();
+		let mut prefixes = std::iter::from_fn(|| try_next_announced(&mut everyone))
+			.map(|announce| announce.prefix.to_string())
+			.collect::<Vec<_>>();
+		prefixes.sort();
+		assert_eq!(prefixes, ["core", "ingest", "mesh"]);
+
+		let mut toward_core = cluster.subscriber(&core).expect("core").consume().routes();
+		let mut prefixes = std::iter::from_fn(|| try_next_announced(&mut toward_core))
+			.map(|announce| announce.prefix.to_string())
+			.collect::<Vec<_>>();
+		prefixes.sort();
+		assert_eq!(prefixes, ["ingest", "mesh"]);
 	}
 
 	/// A `/.cluster` request on a cluster without LAN discovery is refused.
-	#[cfg(feature = "cluster-lan")]
 	#[tokio::test]
 	async fn lan_path_without_discovery_is_refused() {
 		assert_eq!(

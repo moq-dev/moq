@@ -5,141 +5,56 @@ use std::marker::PhantomData;
 use bytes::Bytes;
 use serde::Serialize;
 
-use crate::{Compression, Error, Result};
+use crate::Result;
 
 /// Codec options for an [`Encoder`], and so for the [`Producer`](super::Producer) wrapping one.
 ///
-/// Build from [`Default`] and override fields (the struct is `#[non_exhaustive]`, so new
-/// options stay additive).
+/// Empty for now. Build from [`Default`]; the struct is `#[non_exhaustive]`, so new options stay
+/// additive.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
-pub struct Config {
-	/// Compress the group as one sync-flushed DEFLATE stream, so each record reuses the earlier
-	/// ones as context and shrinks sharply.
-	///
-	/// [`Compression::None`] (the default) emits plaintext JSON frames. A [`Decoder`](super::Decoder)
-	/// reading them must set the same [`compression`](Self::compression).
-	pub compression: Compression,
-}
+pub struct Config {}
 
-/// An encoded record the caller has not yet acknowledged writing.
-///
-/// Returned by [`Encoder::encode`]. Write the [`payload`](Self::payload), then
-/// [`commit`](Self::commit).
-///
-/// A frame that is never committed never reached the wire. With compression on that is
-/// unrecoverable within the group: the window is ahead of what the consumer holds, and a log has no
-/// keyframe to resynchronize on the way [`snapshot`](crate::snapshot) does. So the encoder refuses
-/// to encode anything further ([`Error::Desync`]) until the caller rolls a new group and calls
-/// [`Encoder::reset`]. Without compression each record stands alone, so a dropped one leaves a gap
-/// in the log but nothing undecodable, and encoding continues.
-#[must_use = "write and commit the record; an uncommitted compressed record stops the encoder"]
-pub struct Pending<'a, T> {
-	encoder: &'a mut Encoder<T>,
-	payload: Bytes,
-	committed: bool,
-}
-
-impl<T> Pending<'_, T> {
-	/// The frame payload to write.
-	pub fn payload(&self) -> &Bytes {
-		&self.payload
-	}
-
-	/// Acknowledge that the record reached the wire, keeping the encoder's window.
-	///
-	/// Only call this once the write has actually succeeded.
-	pub fn commit(mut self) {
-		self.committed = true;
-	}
-}
-
-impl<T> Drop for Pending<'_, T> {
-	fn drop(&mut self) {
-		if !self.committed {
-			self.encoder.desync();
-		}
-	}
-}
-
-/// Encodes JSON records into frame payloads, sharing one DEFLATE window across the log.
+/// Encodes JSON records into frame payloads.
 ///
 /// The track-free core of [`Producer`](super::Producer). Unlike
 /// [`snapshot::Encoder`](crate::snapshot::Encoder) there are no group boundaries to report: a log is
 /// an unbroken sequence of self-contained records, so every payload is simply the next frame.
 ///
-/// The window spans everything encoded so far, so payloads must reach the wire in order and be
-/// decoded in the same order. If the caller does roll a group, call [`reset`](Self::reset) so the
-/// next record starts a cold window that the new group's decoder can follow.
+/// Payloads must reach the wire in order. A group has no size cap, so the encoder keeps no budget.
 pub struct Encoder<T> {
-	/// The DEFLATE encoder (one window for the whole log), `Some` while compressing.
-	flate: Option<moq_flate::Encoder>,
-	compression: bool,
-
-	/// Set when a compressed record was encoded but never written. The window is then ahead of the
-	/// consumer for the rest of the group, so encoding stops until the caller rolls a new one.
-	desynced: bool,
+	/// The most bytes one record may hold. A field rather than the constant so a test can shrink it
+	/// to a size it can reach.
+	pub(super) max_frame_bytes: u64,
 
 	_marker: PhantomData<fn(T)>,
 }
 
 impl<T> Encoder<T> {
-	/// Create an encoder with a cold window.
-	pub fn new(config: Config) -> Self {
+	/// Create an encoder.
+	pub fn new(_config: Config) -> Self {
 		Self {
-			flate: config.compression.is_deflate().then(moq_flate::Encoder::new),
-			compression: config.compression.is_deflate(),
-			desynced: false,
+			max_frame_bytes: crate::MAX_GROUP_BYTES,
 			_marker: PhantomData,
 		}
-	}
-
-	/// Start a cold DEFLATE window, for a caller that has just rolled a group.
-	///
-	/// This is also how a caller clears an [`Error::Desync`]: roll a new group so the consumer starts
-	/// its own cold window, then reset.
-	pub fn reset(&mut self) {
-		self.flate = self.compression.then(moq_flate::Encoder::new);
-		self.desynced = false;
-	}
-
-	/// Mark the window as ahead of the consumer, after a record that was never written.
-	///
-	/// Only meaningful while compressing: an uncompressed record carries no shared state, so losing
-	/// one leaves a gap in the log rather than an undecodable stream.
-	fn desync(&mut self) {
-		self.desynced = self.compression;
 	}
 }
 
 impl<T: Serialize> Encoder<T> {
 	/// Encode one record into the next frame payload.
 	///
-	/// The record comes back as a [`Pending`] the caller writes and then
-	/// [`commit`](Pending::commit)s. Errors with [`Error::Desync`] if a previous compressed record
-	/// was left uncommitted, since every frame after it would be undecodable.
-	pub fn encode(&mut self, value: &T) -> Result<Pending<'_, T>> {
-		if self.desynced {
-			return Err(Error::Desync);
+	/// Each record stands alone, so one that never reaches the wire leaves a gap in the log but
+	/// nothing undecodable.
+	///
+	/// Errors with [`moq_net::StreamError::FrameTooLarge`] if the record is larger than one frame may be
+	/// (32 MiB, what moq-net's group cache holds), and with [`crate::Error::Json`] if it nests too
+	/// deeply for a decoder to read. The refused record leaves the encoder untouched.
+	pub fn encode(&mut self, value: &T) -> Result<Bytes> {
+		let payload = Bytes::from(crate::strict::to_vec(value, 0)?);
+		if payload.len() as u64 > self.max_frame_bytes {
+			return Err(moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge).into());
 		}
 
-		let bytes = serde_json::to_vec(value)?;
-
-		// Every consumer decodes with moq-flate's default output cap, so a record past it would be
-		// unreadable however small it compresses to. Reject it here, where the caller still learns
-		// why, rather than publishing something only the producer can read.
-		if self.compression && bytes.len() as u64 > moq_flate::DEFAULT_MAX_FRAME_SIZE {
-			return Err(moq_flate::Error::TooLarge(moq_flate::DEFAULT_MAX_FRAME_SIZE).into());
-		}
-		let payload = match self.flate.as_mut() {
-			Some(flate) => flate.frame(&bytes),
-			None => Bytes::from(bytes),
-		};
-
-		Ok(Pending {
-			encoder: self,
-			payload,
-			committed: false,
-		})
+		Ok(payload)
 	}
 }
