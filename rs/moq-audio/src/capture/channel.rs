@@ -2,7 +2,7 @@
 //!
 //! [`Sender::push`] never blocks: when the reader falls behind, the newest
 //! buffer is dropped and counted, and the next buffer that fits carries the
-//! [`gap`](Receiver::gap). The reader re-anchors its timeline there, since the
+//! [`gap`](Receiver::gap) with the number of samples lost. The reader re-anchors its timeline there, since the
 //! encoder's PTS advances by sample count and would otherwise compress the
 //! missing audio out and drift behind wall clock forever.
 
@@ -35,11 +35,12 @@ pub(super) fn bounded<T>() -> (Sender<T>, Receiver<T>) {
 		tx,
 		dropped: dropped.clone(),
 		pending: AtomicBool::new(false),
+		lost: AtomicU64::new(0),
 	};
 	let receiver = Receiver {
 		rx,
 		dropped,
-		gap: false,
+		gap: None,
 		unreported: 0,
 		last_report: None,
 	};
@@ -47,10 +48,11 @@ pub(super) fn bounded<T>() -> (Sender<T>, Receiver<T>) {
 	(sender, receiver)
 }
 
-/// One queued item and whether items were dropped just before it.
+/// One queued item and, when items were dropped just before it, how many
+/// samples they held.
 struct Item<T> {
 	value: T,
-	gap: bool,
+	gap: Option<u64>,
 }
 
 /// The realtime end of the queue.
@@ -59,24 +61,32 @@ pub(super) struct Sender<T> {
 	dropped: Arc<AtomicU64>,
 	/// An item was dropped and no later one has been queued to carry the gap.
 	pending: AtomicBool,
+	/// Samples in the items dropped since the last queued one.
+	lost: AtomicU64,
 }
 
 impl<T> Sender<T> {
 	/// Enqueue without ever blocking, dropping the newest item when the queue is
 	/// full. Drop-newest keeps the buffers already queued for the in-order
-	/// encoder; either choice leaves the same gap.
-	pub(super) fn push(&self, value: T) {
-		let gap = self.pending.load(Ordering::Relaxed);
+	/// encoder; either choice leaves the same gap. `samples` is the item's length,
+	/// counted as lost if it is dropped.
+	pub(super) fn push(&self, value: T, samples: u64) {
+		let gap = self
+			.pending
+			.load(Ordering::Relaxed)
+			.then(|| self.lost.load(Ordering::Relaxed));
 		match self.tx.try_send(Item { value, gap }) {
 			Ok(()) => {
-				if gap {
+				if gap.is_some() {
 					self.pending.store(false, Ordering::Relaxed);
+					self.lost.store(0, Ordering::Relaxed);
 				}
 			}
 			// A closed queue means the reader is gone, i.e. we're shutting down.
 			Err(mpsc::error::TrySendError::Closed(_)) => {}
 			Err(mpsc::error::TrySendError::Full(_)) => {
 				self.pending.store(true, Ordering::Relaxed);
+				self.lost.fetch_add(samples, Ordering::Relaxed);
 				self.dropped.fetch_add(1, Ordering::Relaxed);
 			}
 		}
@@ -87,7 +97,7 @@ impl<T> Sender<T> {
 pub(super) struct Receiver<T> {
 	rx: mpsc::Receiver<Item<T>>,
 	dropped: Arc<AtomicU64>,
-	gap: bool,
+	gap: Option<u64>,
 	unreported: u64,
 	last_report: Option<Instant>,
 }
@@ -102,9 +112,9 @@ impl<T> Receiver<T> {
 		Some(item.value)
 	}
 
-	/// Whether anything was dropped just before the item just returned, i.e. it
-	/// is not contiguous with the previous one. Clears the flag.
-	pub(super) fn gap(&mut self) -> bool {
+	/// The samples dropped just before the item just returned, or `None` if it is
+	/// contiguous with the previous one. Clears the gap.
+	pub(super) fn gap(&mut self) -> Option<u64> {
 		std::mem::take(&mut self.gap)
 	}
 
@@ -142,7 +152,7 @@ mod tests {
 	async fn drops_newest_when_full() {
 		let (tx, mut rx) = bounded();
 		for id in 0..DEPTH + 2 {
-			tx.push(id);
+			tx.push(id, 1);
 		}
 		drop(tx);
 
@@ -158,39 +168,40 @@ mod tests {
 	#[tokio::test]
 	async fn drop_marks_a_gap() {
 		let (tx, mut rx) = bounded();
-		for id in 0..DEPTH + 1 {
-			tx.push(id);
+		for id in 0..DEPTH + 2 {
+			tx.push(id, 10 + id as u64);
 		}
 
-		// The dropped item was newer than everything queued, so the gap belongs
-		// to the next item that fits, not to those already waiting.
+		// The dropped items were newer than everything queued, so the gap and
+		// their samples belong to the next item that fits, not to those already
+		// waiting.
 		assert_eq!(rx.recv().await, Some(0));
-		assert!(!rx.gap());
-		tx.push(DEPTH + 1);
+		assert_eq!(rx.gap(), None);
+		tx.push(DEPTH + 2, 1);
 		for id in 1..DEPTH {
 			assert_eq!(rx.recv().await, Some(id));
-			assert!(!rx.gap(), "{id}");
+			assert_eq!(rx.gap(), None, "{id}");
 		}
-		assert_eq!(rx.recv().await, Some(DEPTH + 1));
-		assert!(rx.gap());
-		tx.push(DEPTH + 2);
 		assert_eq!(rx.recv().await, Some(DEPTH + 2));
-		assert!(!rx.gap());
+		assert_eq!(rx.gap(), Some(2 * 10 + DEPTH as u64 + DEPTH as u64 + 1));
+		tx.push(DEPTH + 3, 1);
+		assert_eq!(rx.recv().await, Some(DEPTH + 3));
+		assert_eq!(rx.gap(), None);
 	}
 
 	#[tokio::test]
 	async fn no_gap_without_drops() {
 		let (tx, mut rx) = bounded();
-		tx.push(1);
+		tx.push(1, 1);
 
 		assert_eq!(rx.recv().await, Some(1));
-		assert!(!rx.gap());
+		assert_eq!(rx.gap(), None);
 	}
 
 	#[tokio::test]
 	async fn close_returns_none_after_draining() {
 		let (tx, mut rx) = bounded();
-		tx.push(1);
+		tx.push(1, 1);
 		drop(tx);
 
 		// Buffered items drain first, then `None` signals the source ended.

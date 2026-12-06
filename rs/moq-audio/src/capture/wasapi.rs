@@ -173,8 +173,13 @@ impl Loopback {
 	pub(super) async fn read(&mut self) -> Result<Option<Samples>, Error> {
 		match self.rx.recv().await {
 			Some(packet) => {
-				let gap = packet.gap | self.rx.gap();
-				Ok(Some(Samples::timed(packet.samples, gap, packet.captured)))
+				let dropped = self.rx.gap();
+				Ok(Some(Samples::timed(
+					packet.samples,
+					packet.gap || dropped.is_some(),
+					dropped.unwrap_or(0),
+					packet.captured,
+				)))
 			}
 			None => match take(&self.failure) {
 				Some(err) => Err(err),
@@ -396,11 +401,15 @@ impl Stream {
 				unsafe { std::slice::from_raw_parts(data.cast::<f32>(), len) }.to_vec()
 			};
 			unsafe { self.capture.ReleaseBuffer(frames) }.map_err(|err| wasapi_err("release loopback audio", err))?;
-			tx.push(Packet {
-				samples,
-				captured,
-				gap: flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0,
-			});
+			let len = samples.len() as u64;
+			tx.push(
+				Packet {
+					samples,
+					captured,
+					gap: flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0,
+				},
+				len,
+			);
 		}
 	}
 }

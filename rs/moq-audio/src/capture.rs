@@ -133,11 +133,11 @@ pub(crate) struct Samples {
 impl Samples {
 	/// Samples whose allocation belongs to the ordinary async path.
 	#[cfg(any(test, target_os = "macos"))]
-	pub(crate) fn plain(data: Vec<f32>, gap: bool) -> Self {
+	pub(crate) fn plain(data: Vec<f32>, gap: bool, dropped_samples: u64) -> Self {
 		Self {
 			data,
 			gap,
-			dropped_samples: 0,
+			dropped_samples,
 			captured: None,
 			recycle: None,
 		}
@@ -145,11 +145,11 @@ impl Samples {
 
 	/// Samples from the ordinary async path that carry their capture time.
 	#[cfg(target_os = "windows")]
-	pub(crate) fn timed(data: Vec<f32>, gap: bool, captured: Option<Instant>) -> Self {
+	pub(crate) fn timed(data: Vec<f32>, gap: bool, dropped_samples: u64, captured: Option<Instant>) -> Self {
 		Self {
 			data,
 			gap,
-			dropped_samples: 0,
+			dropped_samples,
 			captured,
 			recycle: None,
 		}
@@ -945,9 +945,9 @@ mod tests {
 	async fn an_empty_gap_buffer_marks_the_next_samples() {
 		let (producer, samples) = test_source();
 		let mut reader = producer.consume();
-		samples.try_push(Ok(Samples::plain(Vec::new(), true))).unwrap();
-		samples.try_push(Ok(Samples::plain(vec![0.25; 960], false))).unwrap();
-		samples.try_push(Ok(Samples::plain(vec![0.5; 960], false))).unwrap();
+		samples.try_push(Ok(Samples::plain(Vec::new(), true, 0))).unwrap();
+		samples.try_push(Ok(Samples::plain(vec![0.25; 960], false, 0))).unwrap();
+		samples.try_push(Ok(Samples::plain(vec![0.5; 960], false, 0))).unwrap();
 		tokio::select! {
 			result = producer.run() => panic!("capture stopped: {result:?}"),
 			_ = async {
@@ -1006,7 +1006,7 @@ mod tests {
 		let (_samples, errors, mut reader) = reader();
 		fail(&errors, "device lost");
 
-		let result = reader.pending(Samples::plain(vec![1.0], false)).await;
+		let result = reader.pending(Samples::plain(vec![1.0], false, 0)).await;
 		let err = match result {
 			Err(err) => err,
 			Ok(_) => panic!("the pending sample hid a stream error"),

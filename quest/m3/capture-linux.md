@@ -33,8 +33,7 @@ unimplemented, because xdg-desktop-portal owns source selection:
   `moq_audio::capture::Source::System` works on macOS and Windows and returns
   `Unsupported` on Linux. This is independent of the screencast portal.
 - **Applications** have no portal concept behind them. Decided 2026-11-15
-  (maintainer, /quest-complete, with
-  Windows capture parity): ✅ (A) Linux offers
+  (maintainer, /quest-complete, alongside the Windows capture work): ✅ (A) Linux offers
   window capture only: `Source::App` stays macOS-only and fails with its
   reason here, and a listing uses apps only to group windows
   (rejected: (B) build app capture by composing an app's windows). No

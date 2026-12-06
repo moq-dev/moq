@@ -626,7 +626,9 @@ mod tests {
 				while !(listed(moq_hls::export::Kind::Video, "video") && listed(moq_hls::export::Kind::Audio, "audio"))
 				{
 					assert!(frame < 1_000, "the viewer never got both renditions listed");
-					samples.try_push(Ok(Samples::plain(vec![0.25; 1920], false))).unwrap();
+					samples
+						.try_push(Ok(Samples::plain(vec![0.25; 1920], false, 0)))
+						.unwrap();
 					if frame.is_multiple_of(5) && wanted.wanted() {
 						// A 2s GOP, opening with a keyframe once the capture starts.
 						let keyframe = video.needs_keyframe() || frame.is_multiple_of(100);
@@ -701,7 +703,7 @@ mod tests {
 				for (index, gap) in [false, true, false].into_iter().enumerate() {
 					let captured = epoch.saturating_add(Duration::from_millis([100, 200, 220][index]));
 					let value = (index + 1) as f32 / 8.0;
-					let mut block = Samples::plain(vec![value; 1920], gap);
+					let mut block = Samples::plain(vec![value; 1920], gap, 0);
 					block.captured = Some(captured);
 					samples.try_push(Ok(block)).unwrap();
 					let observed = observer.read().await.unwrap();
@@ -733,7 +735,7 @@ mod tests {
 				assert_eq!(&bus_pcm[4800..], expected);
 				drop(bus_run);
 				let captured = epoch.saturating_add(Duration::from_millis(240));
-				let mut block = Samples::plain(vec![0.625; 1920], false);
+				let mut block = Samples::plain(vec![0.625; 1920], false, 0);
 				block.captured = Some(captured);
 				samples.try_push(Ok(block)).unwrap();
 				observer.read().await.unwrap();
@@ -741,7 +743,9 @@ mod tests {
 				encode_task.abort();
 				assert!(encode_task.await.unwrap_err().is_cancelled());
 				// The capture and independent observer remain live after the encoder goes away too.
-				samples.try_push(Ok(Samples::plain(vec![0.75; 1920], false))).unwrap();
+				samples
+					.try_push(Ok(Samples::plain(vec![0.75; 1920], false, 0)))
+					.unwrap();
 				assert_eq!(observer.read().await.unwrap().data[0], 0.75);
 				capture_task.abort();
 				assert!(capture_task.await.unwrap_err().is_cancelled());
@@ -803,7 +807,7 @@ mod tests {
 					let capture_task = tokio::task::spawn_local(capture.run());
 					let encode_task = tokio::spawn(driver.run());
 					status(&mut publication, |status| matches!(status, Status::Waiting)).await;
-					let mut block = Samples::plain(vec![0.25; 1920], false);
+					let mut block = Samples::plain(vec![0.25; 1920], false, 0);
 					block.captured = Some(epoch.saturating_add(Duration::from_millis(100)));
 					samples.try_push(Ok(block)).unwrap();
 					observer.read().await.unwrap();
@@ -815,7 +819,7 @@ mod tests {
 					let mut track = subscribe(&broadcast, Duration::from_secs(30)).await;
 					if expire {
 						// Only fresh capture, resuming after the discontinuity, reaches the subscriber.
-						samples.try_push(Ok(Samples::plain(vec![0.5; 1920], true))).unwrap();
+						samples.try_push(Ok(Samples::plain(vec![0.5; 1920], true, 0))).unwrap();
 						observer.read().await.unwrap();
 						assert!(packet(&mut track).await.timestamp.as_micros().unwrap() > 30_000_000);
 					} else {
@@ -851,7 +855,7 @@ mod tests {
 				let capture_task = tokio::task::spawn_local(capture.run());
 				let encode_task = tokio::spawn(driver.run());
 				status(&mut publication, |status| matches!(status, Status::Waiting)).await;
-				let mut block = Samples::plain(vec![0.25; 1920], false);
+				let mut block = Samples::plain(vec![0.25; 1920], false, 0);
 				block.captured = Some(epoch.saturating_add(Duration::from_millis(100)));
 				samples.try_push(Ok(block)).unwrap();
 				observer.read().await.unwrap();
@@ -892,7 +896,7 @@ mod tests {
 				let capture_task = tokio::task::spawn_local(capture.run());
 				let encode_task = tokio::spawn(driver.run());
 				status(&mut publication, |status| matches!(status, Status::Waiting)).await;
-				let mut block = Samples::plain(vec![0.25; 1920], false);
+				let mut block = Samples::plain(vec![0.25; 1920], false, 0);
 				block.captured = Some(epoch.saturating_add(Duration::from_millis(100)));
 				samples.try_push(Ok(block)).unwrap();
 				observer.read().await.unwrap();
@@ -959,13 +963,13 @@ mod tests {
 						2 => (Some(now.saturating_add(Duration::from_secs(1))), 1_000_000),
 						_ => (None, 1_000_000),
 					};
-					let mut block = Samples::plain(vec![0.25; 1920], false);
+					let mut block = Samples::plain(vec![0.25; 1920], false, 0);
 					block.captured = captured;
 					samples.try_push(Ok(block)).unwrap();
 					let observed = observer.read().await.unwrap();
 					assert_eq!(observed.captured, captured.unwrap_or(now));
 					assert_eq!(packet(&mut track).await.timestamp.as_micros().unwrap(), expected);
-					let mut block = Samples::plain(vec![0.5; 1920], true);
+					let mut block = Samples::plain(vec![0.5; 1920], true, 0);
 					block.captured = Some(now);
 					samples.try_push(Ok(block)).unwrap();
 					assert!(observer.read().await.unwrap().gap);

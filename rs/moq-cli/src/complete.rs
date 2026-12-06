@@ -112,11 +112,11 @@ pub async fn answer(argv: &[OsString]) -> Option<String> {
 /// value; the list still shows it unquoted.
 fn quote_for_powershell(answer: &mut usage_rs::complete::Completions<'_>) {
 	for candidate in &mut answer.candidates {
-		if candidate
-			.value
-			.chars()
-			.any(|c| c.is_whitespace() || POWERSHELL_SINGLE_QUOTES.contains(c) || "\"`$&|;,(){}@#<>".contains(c))
-		{
+		if candidate.value.chars().any(|c| {
+			c.is_whitespace()
+				|| POWERSHELL_SINGLE_QUOTES.contains(c)
+				|| "\"\u{201C}\u{201D}\u{201E}`$&|;,(){}@#<>".contains(c)
+		}) {
 			candidate.display.get_or_insert_with(|| candidate.value.clone().into());
 			let mut quoted = String::with_capacity(candidate.value.len() + 2);
 			quoted.push('\'');
@@ -390,6 +390,7 @@ mod tests {
 				Candidate::new("it's"),
 				Candidate::new("C:\\O\u{2019}Neil\\tone.exe"),
 				Candidate::new("\u{2018}a\u{201A}b\u{201B}"),
+				Candidate::new("C:\\\u{201C}Best\u{201D}\\game.exe"),
 				Candidate::new("plain"),
 			],
 			files: None,
@@ -415,6 +416,10 @@ mod tests {
 				(
 					"'\u{2018}\u{2018}a\u{201A}\u{201A}b\u{201B}\u{201B}'",
 					Some("\u{2018}a\u{201A}b\u{201B}")
+				),
+				(
+					"'C:\\\u{201C}Best\u{201D}\\game.exe'",
+					Some("C:\\\u{201C}Best\u{201D}\\game.exe")
 				),
 				("plain", None),
 			]
