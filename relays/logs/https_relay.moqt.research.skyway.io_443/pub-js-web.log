@@ -1,4 +1,4 @@
-publishing smoke-js-web-4320-12225.hang (fake camera, vite) to https://relay.moqt.research.skyway.io:443
+publishing smoke-js-web-4377-25042.hang (fake camera, vite) to https://relay.moqt.research.skyway.io:443
 [page] negotiated protocol: moqt-18
 [page] subscribe_namespace written: requestId=2
-[page] announce refused: broadcast=smoke-js-web-4320-12225.hang error=unauthorized (code=1) namespace does not belong to the token's appId
+[page] announce refused: broadcast=smoke-js-web-4377-25042.hang error=unauthorized (code=1) namespace does not belong to the token's appId

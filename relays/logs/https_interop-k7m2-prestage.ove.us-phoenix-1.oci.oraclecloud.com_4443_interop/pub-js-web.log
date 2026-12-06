@@ -1,4 +1,7 @@
-publishing smoke-js-web-4320-6059.hang (fake camera, vite) to https://interop-k7m2-prestage.ove.us-phoenix-1.oci.oraclecloud.com:4443/interop
+publishing smoke-js-web-4377-30827.hang (fake camera, vite) to https://interop-k7m2-prestage.ove.us-phoenix-1.oci.oraclecloud.com:4443/interop
 [page] negotiated protocol: moqt-22
 [page] subscribe_namespace written: requestId=0
-[page] announced: broadcast=smoke-js-web-4320-6059.hang active=true
+[page] announced: broadcast=smoke-rust-4172-596.hang active=true
+[page] announced: broadcast=smoke-js-web-4377-30827.hang active=true
+[page] announced: broadcast=smoke-rust-4172-596.hang active=false
+[page] announced: broadcast=smoke-js-web-4172-16357.hang active=true

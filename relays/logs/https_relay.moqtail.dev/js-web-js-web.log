@@ -1,20 +1,30 @@
 [page] negotiated protocol: moqt-22
-[page] announced: broadcast=moqtail/ch00 active=true
 [page] announced: broadcast=moqtail/ch07_vod active=true
+[page] announced: broadcast=moqtail/ch07 active=true
 [page] subscribe_namespace written: requestId=0
-[page] announced: broadcast=moqtail/ch04 active=true
 [page] announced: broadcast=moqtail/ch06 active=true
-[page] announced: broadcast=moqtail/ch03 active=true
-[page] announced: broadcast=moqtail/ch00_all active=true
-[page] announced: broadcast=moqtail/ch05 active=true
 [page] announced: broadcast=moqtail/testsrc active=true
+[page] announced: broadcast=moqtail/ch03 active=true
+[page] announced: broadcast=moqtail/ch04 active=true
 [page] announced: broadcast=moqtail/ch07_all active=true
 [page] announced: broadcast=moqtail/ch02 active=true
+[page] announced: broadcast=moqtail/ch05 active=true
+[page] announced: broadcast=moqtail/ch00_all active=true
 [page] announced: broadcast=moqtail/ch01 active=true
-[page] announced: broadcast=moqtail/ch07 active=true
-[page] announced: broadcast=smoke-js-web-4320-29733.hang active=true
-[page] subscribe start: id=2 broadcast=smoke-js-web-4320-29733.hang track=catalog.json
-[page] subscribe written: id=2 broadcast=smoke-js-web-4320-29733.hang track=catalog.json
-[page] subscribe ok: id=2 broadcast=smoke-js-web-4320-29733.hang track=catalog.json
-[page] announced: broadcast=smoke-js-web-4320-29733.hang rerouted
-decoded 0 frames from smoke-js-web-4320-29733.hang (vite)
+[page] announced: broadcast=smoke-js-web-4172-11427.hang active=true
+[page] announced: broadcast=moqtail/ch00 active=true
+[page] announced: broadcast=smoke-js-web-4377-24501.hang active=true
+[page] subscribe start: id=2 broadcast=smoke-js-web-4377-24501.hang track=catalog.json
+[page] subscribe written: id=2 broadcast=smoke-js-web-4377-24501.hang track=catalog.json
+[page] subscribe ok: id=2 broadcast=smoke-js-web-4377-24501.hang track=catalog.json
+[page] announced: broadcast=smoke-js-web-4377-24501.hang rerouted
+[page] announced: broadcast=smoke-js-web-4172-11427.hang rerouted
+[page] announced: broadcast=smoke-js-web-4172-11427.hang active=false
+[page] error processing bidi stream Stream: remote error: 0
+    at Ge (http://localhost:46533/assets/index-DYbY3AOv.js:1:15528)
+    at http://localhost:46533/assets/index-DYbY3AOv.js:1:98650
+    at async #s (http://localhost:46533/assets/index-DYbY3AOv.js:1:98613)
+    at async bs.done (http://localhost:46533/assets/index-DYbY3AOv.js:1:100714)
+    at async Sf.runPublishNamespace (http://localhost:46533/assets/index-DYbY3AOv.js:1:223424)
+    at async #p (http://localhost:46533/assets/index-DYbY3AOv.js:1:229325)
+decoded 0 frames from smoke-js-web-4377-24501.hang (vite)
