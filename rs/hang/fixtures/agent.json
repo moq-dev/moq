@@ -319,6 +319,16 @@
 			}
 		}
 	],
+	"invalidTimeline": [
+		{
+			"version": 2,
+			"turn": "turn-1",
+			"at": 0,
+			"event": {
+				"kind": "frameArrival"
+			}
+		}
+	],
 	"invalidEvents": [
 		{
 			"epoch": "reply-1",

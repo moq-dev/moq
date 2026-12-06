@@ -162,6 +162,7 @@ An optional timeline window exposes diagnostic records of the form:
 }
 ~~~
 
+A receiver MUST refuse a timeline record whose `version` it does not support.
 `at` is the observation time in microseconds on this publisher's Hang clock.
 All `span` values are objects with inclusive `start` and exclusive `end` PTS in the same units, with `end` at or after `start`.
 A publisher retains only its current exchange or its most recent completed exchange while idle. It also applies independent byte and record bounds to that exchange, evicting oldest measurements first.

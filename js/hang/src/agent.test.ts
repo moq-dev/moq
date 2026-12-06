@@ -13,6 +13,7 @@ test("Rust and TypeScript use the same agent catalog and records", () => {
 	for (const value of fixture.events) expect(RecordSchema.parse(value)).toEqual(value);
 	for (const value of fixture.timeline) expect(TimelineSchema.parse(value)).toEqual(value);
 	for (const value of fixture.invalidEvents) expect(RecordSchema.safeParse(value).success).toBe(false);
+	for (const value of fixture.invalidTimeline) expect(TimelineSchema.safeParse(value).success).toBe(false);
 });
 
 test("a future agent section leaves base catalog tracks readable", () => {

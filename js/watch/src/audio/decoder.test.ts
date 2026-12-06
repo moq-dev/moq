@@ -428,6 +428,8 @@ async function play(initial: Delay, buffered = false, cmaf = false) {
 			track.finish();
 			finish();
 		},
+		// Drop the track's producer without finishing it, as a barge-in does.
+		abandon: () => track.close(),
 		queued,
 		enabled,
 		decoding,
@@ -1117,6 +1119,24 @@ describe("Decoder across a rendition's absence", () => {
 		expect(contexts.map((context) => context.calls.close)).toEqual([1, 1]);
 	});
 
+	// A barge-in's successor is a new rendition, so its support probe runs before the selection moves.
+	it("cuts withdrawn unfinished audio while the successor's support probe is pending", async () => {
+		const playback = await play(Duration.millis(100));
+		try {
+			await playback.play(12);
+			const [ring] = playback.rings();
+			expect(ring.read([new Float32Array(128), new Float32Array(128)])).toBe(128);
+			audioSupport = () => new Promise(() => {});
+			playback.abandon();
+			playback.successor();
+			await waitFor(playback.resets, (value) => value > 0);
+			expect(playback.track()).toBe("audio");
+			expect(drain(ring)).toBe(0);
+		} finally {
+			playback.close();
+		}
+	});
+
 	it("cuts the outgoing audio when the catalog coalesces straight to the successor", async () => {
 		const playback = await play(Duration.millis(100));
 		try {
@@ -1460,10 +1480,11 @@ describe("Decoder across a rendition's absence", () => {
 		});
 	}
 
-	it("rebuilds the graph on a new channel count", async () => {
+	it("rebuilds the graph on a new channel count, playing the old one until the new audio starts", async () => {
 		const playback = await play(Duration.millis(100));
 		try {
 			await playback.play();
+			const [ring] = playback.rings();
 			playback.restore({ numberOfChannels: 1 });
 			await waitFor(
 				() => contexts.length,
@@ -1471,7 +1492,16 @@ describe("Decoder across a rendition's absence", () => {
 			);
 
 			expect(contexts).toHaveLength(2);
-			expect(contexts[0].calls.close).toBe(1);
+			expect(contexts[0].calls.close).toBe(0);
+			// The new audio's first frame ends the old graph's tail where it starts.
+			const timestamps = await playback.play();
+			expect(ring.end).toBe(timestamps[0]);
+			expect(drain(ring)).toBeGreaterThan(0);
+			await waitFor(
+				() => contexts[0].calls.close,
+				(value) => value === 1,
+			);
+			expect(contexts[1].calls.close).toBe(0);
 		} finally {
 			playback.close();
 		}

@@ -427,7 +427,7 @@ export namespace Agent {
 			track: ZodMiniString<string>;
 		}, $strip>], "kind">;
 		turn: ZodMiniString<string>;
-		version: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
+		version: ZodMiniLiteral<1>;
 	}, $strip>;
 	export const VERSION: 1;
 }

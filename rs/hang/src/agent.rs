@@ -40,6 +40,27 @@ fn supported_config<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result
 	Config::deserialize(&value).map(Some).map_err(serde::de::Error::custom)
 }
 
+// A record's version, refusing one this crate does not support.
+mod record_version {
+	use serde_with::{DeserializeAs, SerializeAs};
+
+	use super::{Number, VERSION};
+
+	pub fn serialize<S: serde::Serializer>(version: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+		Number::serialize_as(version, serializer)
+	}
+
+	pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+		let version: u64 = Number::deserialize_as(deserializer)?;
+		if version != VERSION {
+			return Err(serde::de::Error::custom(format!(
+				"unsupported record version {version}"
+			)));
+		}
+		Ok(version)
+	}
+}
+
 /// The conversational role of the catalog's publisher.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -228,8 +249,8 @@ pub enum Event {
 #[serde_with::serde_as]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Timeline {
-	/// The timeline record format version.
-	#[serde_as(as = "Number")]
+	/// The timeline record format version, which must be [`VERSION`].
+	#[serde(with = "record_version")]
 	pub version: u64,
 	/// Turn identifier from the conversation events.
 	pub turn: String,
@@ -341,6 +362,9 @@ mod tests {
 		}
 		for value in fixture["invalidEvents"].as_array().unwrap() {
 			assert!(serde_json::from_value::<Record>(value.clone()).is_err(), "{value}");
+		}
+		for value in fixture["invalidTimeline"].as_array().unwrap() {
+			assert!(serde_json::from_value::<Timeline>(value.clone()).is_err(), "{value}");
 		}
 	}
 }

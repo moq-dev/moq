@@ -92,6 +92,14 @@ type Shape = {
 	channels: number;
 };
 
+// How the running subscription's track is ending: `finishing` once it declared a clean end, `drained`
+// once its reader flushed everything, and `abandoned` once it ended without finishing.
+type Delivery = {
+	finishing: () => boolean;
+	drained: Signal<boolean>;
+	abandoned: Signal<boolean>;
+};
+
 // One shape's audio context, with the effect owning it, its worklet, and its ring once loaded.
 type Graph = {
 	context: AudioContext;
@@ -168,7 +176,7 @@ type Phase =
 			catalog: Moq.Broadcast.Consumer["closed"] | undefined;
 			buffered: boolean;
 			close: () => void;
-			delivery: { finishing: () => boolean; drained: Signal<boolean> };
+			delivery: Delivery;
 			retiring?: boolean;
 			consumer?: Consumed;
 	  }
@@ -344,6 +352,7 @@ export class Decoder {
 		this.#signals.run(this.#runEnabled.bind(this));
 		this.#signals.run(this.#runLatency.bind(this));
 		this.#signals.run(this.#runDecoder.bind(this));
+		this.#signals.run(this.#runWithdrawal.bind(this));
 		this.#signals.run(this.#runStalls.bind(this));
 		this.#signals.run((effect) => this.#out.ended.set(effect.get(this.#finish) === "played"));
 	}
@@ -447,21 +456,28 @@ export class Decoder {
 		});
 	}
 
-	// Rebuild the graph for `shape`. Audio the outgoing ring is playing keeps its graph until it runs
+	// Rebuild the graph for `shape`. Audio the outgoing ring still holds keeps its graph until it plays
 	// out, so a successor with another rate or channel count starts beside the tail instead of cutting it.
 	#reshape(shape: Shape): void {
 		const graph = this.#graph;
 		const ring = graph?.ring;
-		if (graph && ring && graph.context.state === "running" && !ring.silent.peek() && !ring.stalled.peek()) {
+		// The decode buffer counts what reached the ring unplayed, which a clip flushed before the
+		// worklet reports it playing still holds.
+		const queued = this.#decodeBuffered.peek().length > 0 || (ring !== undefined && !ring.stalled.peek());
+		if (graph && ring && graph.context.state === "running" && !ring.silent.peek() && queued) {
 			graph.retained = true;
 			const release = () => {
 				if (!this.#tails.delete(ring)) return;
 				graph.effect.close();
 			};
 			this.#tails.set(ring, release);
-			// Closed from outside the run that saw it end, which is still executing.
+			// Played out once it reaches its declared end, or runs dry after it started.
+			let started = false;
 			graph.effect.run((effect) => {
-				if (effect.get(ring.silent) || effect.get(ring.stalled)) queueMicrotask(release);
+				const stalled = effect.get(ring.stalled);
+				started ||= !stalled;
+				// Closed from outside the run that saw it end, which is still executing.
+				if (effect.get(ring.silent) || (started && stalled)) queueMicrotask(release);
 			});
 		}
 		this.#shape.set(shape);
@@ -637,6 +653,20 @@ export class Decoder {
 		ring.setLatency(budget.delay, bound(budget));
 	}
 
+	// A withdrawn rendition whose track ended unfinished is cut as soon as both are known, even while a
+	// replacement's support probe holds the selection, which is when #runDecoder next runs and decides
+	// on whatever it knows by then.
+	#runWithdrawal(effect: Effect): void {
+		const phase = effect.get(this.#phase);
+		if (phase.kind !== "running" || phase.retiring) return;
+		if (!effect.get(phase.delivery.abandoned)) return;
+		const broadcast = effect.get(this.source.in.broadcast);
+		const renditions = broadcast ? effect.get(broadcast.out.catalog)?.audio?.renditions : undefined;
+		const outgoing = renditions && Object.hasOwn(renditions, phase.key.id) ? renditions[phase.key.id] : undefined;
+		if (outgoing && outgoing.enabled !== false) return;
+		this.#retire();
+	}
+
 	#runDecoder(effect: Effect): void {
 		// The reorder policy belongs to the playback mode, so a mode change starts a new reader.
 		const buffered = effect.get(this.sync.out.buffered);
@@ -710,7 +740,6 @@ export class Decoder {
 		if (this.#stream !== undefined && this.#stream !== active.closed) {
 			this.sync.reset();
 			this.reset();
-			this.#closeTails();
 		} else if (phase.kind === "stopped" && phase.paused && this.#ring.peek()?.ending) {
 			// Resume a local pause at the live edge, even if the paused audio had a declared end.
 			this.reset();
@@ -731,7 +760,11 @@ export class Decoder {
 		// replacement's first frame says where it starts.
 		this.#handover.opened();
 
-		const delivery = { finishing: (): boolean => false, drained: new Signal(false) };
+		const delivery: Delivery = {
+			finishing: (): boolean => false,
+			drained: new Signal(false),
+			abandoned: new Signal(false),
+		};
 		// The attempt belongs to the decoder, so a catalog rerun can leave a clean tail decoding.
 		const close = this.#signals.run((run) => {
 			// A referenced broadcast is held by the selection effect. Keep its handle for a
@@ -778,6 +811,7 @@ export class Decoder {
 					finished = true;
 				} catch {
 					// A withdrawn subscription has no clean track end.
+					if (!run.abort.aborted) delivery.abandoned.set(true);
 				}
 			});
 
@@ -1394,6 +1428,7 @@ export class Decoder {
 		this.#decodeBuffered.set([]);
 		this.#queued.set(undefined);
 		this.#ring.peek()?.reset();
+		this.#closeTails();
 	}
 
 	// Apply an ordered container read before handling it, reporting whether a codec epoch ended: a

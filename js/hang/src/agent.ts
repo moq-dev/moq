@@ -123,7 +123,7 @@ const milestone = z.discriminatedUnion("kind", [
 
 /** A measurement in a publisher's latency timeline window. */
 export const TimelineSchema = z.object({
-	version: u53Schema,
+	version: z.literal(VERSION),
 	turn: z.string(),
 	at: u53Schema,
 	event: milestone,
