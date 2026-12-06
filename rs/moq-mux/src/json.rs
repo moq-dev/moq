@@ -1033,7 +1033,7 @@ mod test {
 		};
 		let reject_old = async {
 			let req = requests.requested_track().await.unwrap();
-			req.reject(moq_net::Error::Unroutable);
+			req.reject(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
 		};
 		let (n, ()) = tokio::join!(subscribe, reject_old);
 		assert_eq!(n, 42);

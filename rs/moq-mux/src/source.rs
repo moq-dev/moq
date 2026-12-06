@@ -1857,7 +1857,7 @@ mod tests {
 			.await
 			.expect("old receives fast request")
 			.unwrap();
-		fast_req.reject(moq_net::Error::Unroutable);
+		fast_req.reject(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
 
 		let (fast_broadcast, _) = kio::clock::timeout(timeout, fast_task)
 			.await
