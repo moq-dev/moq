@@ -99,7 +99,7 @@ pub enum Preset {
 /// nothing (openh264, VideoToolbox, and some V4L2 and MediaCodec drivers), so the
 /// frame produces no access unit; others raise the quantizer instead. Each
 /// backend maps this onto its own control, and [`Applied::frame_drops`] reports
-/// what it could rule out.
+/// what it rules out.
 ///
 /// Covers rate control only. A caller that hands frames in faster than the
 /// encoder takes them still decides which ones to skip.
@@ -118,9 +118,13 @@ pub enum FrameDrops {
 	/// quantizer aims at, and the stream runs over it while a scene needs more
 	/// than the cap at the coarsest quantizer [`Config::qp`] allows.
 	///
-	/// Takes precedence over [`Qp::max`]: VideoToolbox may drop frames to keep
-	/// under a quantizer ceiling, so it leaves the ceiling unset and says so in
-	/// [`Applied::controls`].
+	/// A guarantee: a backend that cannot confirm it refuses to open, so
+	/// [`Backend::Auto`] falls past it to one that can, [`Backend::Hardware`]
+	/// fails when no hardware can, and [`Backend::Named`] fails with the reason.
+	/// openh264, VA-API, NVENC, and VideoToolbox confirm it, and V4L2 where the
+	/// driver takes a frame-skip control; Media Foundation and MediaCodec, which
+	/// can only ask, refuse it. VideoToolbox's rests on measurement rather than
+	/// on Apple's word.
 	Never,
 }
 
@@ -136,16 +140,17 @@ pub struct Applied {
 	/// not confirm them (a refused or advisory low-latency setting).
 	pub preset: Option<Preset>,
 	/// The backend controls that took effect, for display, e.g.
-	/// `"p1, low-latency tuning, no B-frames, CQ 30 under the cap, 3-frame VBV"`. Not a parse target.
+	/// `"p1, low-latency tuning, no B-frames, CQ 30 under the cap, 3-frame VBV, no frame skipping"`.
+	/// Not a parse target.
 	pub controls: String,
 	/// Whether [`Encoder::cut`] can force a group boundary; one that cannot (a V4L2
 	/// driver without the force-keyframe control) refuses every cut.
 	pub cut: bool,
 	/// Whether rate control may drop a frame: [`FrameDrops::Never`] when the
 	/// backend rules drops out, whether asked to or by design (VA-API and NVENC
-	/// never drop), and [`FrameDrops::Allowed`] when it may drop or cannot
-	/// confirm that it won't (Media Foundation, MediaCodec, and a V4L2 driver
-	/// without a frame-skip control).
+	/// never drop), and [`FrameDrops::Allowed`] when it may. Always `Never` when
+	/// [`Config::frame_drops`] asked for it, since a backend that cannot confirm
+	/// it refuses to open.
 	pub frame_drops: FrameDrops,
 }
 
@@ -236,10 +241,13 @@ impl Applied {
 ///   floor to 12 and refuses a lower ceiling. It holds the cap by skipping
 ///   frames, so under a ceiling a scene the cap cannot afford both loses frames
 ///   and runs somewhat over the cap (noise under 500 kbit/s spent 560 with a
-///   ceiling of 34, against 415 without).
+///   ceiling of 34, against 415 without). Under [`FrameDrops::Never`] it skips
+///   none and runs further over instead.
 /// - VideoToolbox: `MinAllowedFrameQP` (macOS 13 and iOS 16) and
 ///   `MaxAllowedFrameQP` (macOS 12 and iOS 15), where the session lists them.
-///   VideoToolbox may drop a frame rather than break the cap under a ceiling.
+///   Apple says it may drop a frame to hold the cap under a ceiling; under
+///   [`FrameDrops::Never`], which leaves only the average set, it was measured
+///   coding every frame and running over the cap instead.
 /// - Media Foundation: `CODECAPI_AVEncVideoMinQP` and `CODECAPI_AVEncVideoMaxQP`,
 ///   where the encoder supports them. A ceiling or a floor other than 24
 ///   outside the range the encoder advertises fails at open. A floor of 24,
@@ -372,10 +380,8 @@ pub struct Config {
 	/// With [`FrameDrops::Never`] the catalog still advertises the cap as the
 	/// rendition's bitrate, as the target the stream runs over only while a
 	/// scene needs more than the cap at the coarsest quantizer [`Config::qp`]
-	/// allows. A backend that cannot rule drops out opens anyway, reports
-	/// [`FrameDrops::Allowed`] in [`Applied::frame_drops`], and logs a warning.
-	/// VideoToolbox rules drops out by leaving any [`Qp::max`] unset, since it
-	/// may drop frames to keep under one.
+	/// allows. A backend that cannot rule drops out refuses to open, so
+	/// selection falls past it; see [`FrameDrops::Never`].
 	pub frame_drops: FrameDrops,
 	/// The quantizers the rate control may pick between. The default keeps each
 	/// backend's own floor and no ceiling; see [`Qp`].
@@ -632,13 +638,6 @@ impl Encoder {
 		let backend = backend::open(config)?;
 		let applied = backend.applied();
 		tracing::debug!(encoder = backend.name(), requested = ?config.preset, applied = ?applied.preset, frame_drops = ?applied.frame_drops, controls = %applied.controls, "encoder preset");
-		if config.frame_drops == FrameDrops::Never && applied.frame_drops != FrameDrops::Never {
-			tracing::warn!(
-				encoder = backend.name(),
-				controls = %applied.controls,
-				"encoder cannot rule out dropping frames to hold the bitrate"
-			);
-		}
 		Ok(Self {
 			backend,
 			codec: config.codec,

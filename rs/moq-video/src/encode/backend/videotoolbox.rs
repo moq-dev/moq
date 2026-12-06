@@ -24,8 +24,12 @@
 //! coming back with no sample. [`Config::frame_drops`] set to
 //! [`FrameDrops::Never`] leaves the limit off and keeps the average alone, which
 //! VideoToolbox aims at without dropping but overshoots under a scene that needs
-//! more (noise under 250 kbit/s ran to 720). It leaves the QP ceiling off too,
-//! since Apple documents that the encoder may drop frames to keep under it.
+//! more (noise under 250 kbit/s ran to 720). Apple promises neither: that
+//! `Never` holds is measured. Apple also says a QP ceiling may drop frames "to
+//! maintain bitrate and QP goals", but with only the average set, an M5 Pro
+//! coded every frame under a held ceiling of 20, 30, or 40 (H.264 and H.265,
+//! noise and still pictures, 320x240 and 720p, caps of 50 kbit/s to 1 Mbit/s),
+//! running over the cap instead, so `Never` keeps the ceiling.
 //!
 //! Hand-written on the raw `objc2-video-toolbox` bindings; there's no
 //! higher-level crate we trust. The backend is `!Send` and a direct `Encoder` is
@@ -442,23 +446,13 @@ fn set_rate(
 }
 
 /// Set the quantizer floor, and the ceiling [`Config::qp`] asks for, where the
-/// session offers them, returning what took effect for [`Applied`]. The
-/// ceiling stays unset under [`FrameDrops::Never`], since Apple lets the
-/// encoder drop frames to keep under it.
+/// session offers them, returning what took effect for [`Applied`].
 fn set_qp(session: &VTCompressionSession, config: &Config) -> Result<Option<String>, Error> {
 	let default = default_min_qp(config.codec);
 	let ceiling_key = CFString::from_static_str(MAX_QP);
-	// VideoToolbox may drop a frame to keep under a ceiling, so ruling drops out
-	// leaves it unset, like a session that cannot hold one.
-	let never = config.frame_drops == FrameDrops::Never;
 	let ceiling = match config.qp.max {
-		Some(_) if never => Some(false),
 		Some(_) => Some(supports(session, &ceiling_key)?),
 		None => None,
-	};
-	let unheld = match never {
-		true => "no QP ceiling, which drops frames",
-		false => "no QP ceiling",
 	};
 	// A ceiling the session cannot hold does not pull the floor down either: a
 	// lower floor alone spends more on calm scenes without sharpening anything.
@@ -476,12 +470,9 @@ fn set_qp(session: &VTCompressionSession, config: &Config) -> Result<Option<Stri
 	}
 	Ok(match (floor, ceiling) {
 		(true, None | Some(true)) => Some(format!("QP {min}-{max}")),
-		(true, Some(false)) => Some(format!("QP {min}-51, {unheld}")),
+		(true, Some(false)) => Some(format!("QP {min}-51, no QP ceiling")),
 		(false, Some(true)) => Some(format!("no QP floor, QP ceiling {max}")),
-		(false, Some(false)) => Some(match never {
-			true => format!("no QP floor, {unheld}"),
-			false => "no QP floor or ceiling".into(),
-		}),
+		(false, Some(false)) => Some("no QP floor or ceiling".into()),
 		(false, None) => None,
 	})
 }
@@ -932,52 +923,30 @@ mod tests {
 	}
 
 	/// With frame drops ruled out, every frame comes out under a cap far below
-	/// what fresh noise costs.
+	/// what fresh noise costs, with or without a QP ceiling, which reaches the
+	/// session.
 	#[test]
 	fn with_frame_drops_ruled_out_every_frame_comes_out() {
 		use super::super::test_util::noise_units;
 
+		let ceiling_key = CFString::from_static_str(MAX_QP);
 		for codec in [Codec::H264, Codec::H265] {
-			let mut config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
-			config.backend = crate::encode::Backend::Named(NAME.into());
-			config.codec = codec;
-			config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(50_000));
-			config.frame_drops = FrameDrops::Never;
-			assert_eq!(
-				VideoToolbox::new(&config).unwrap().applied().frame_drops,
-				FrameDrops::Never,
-				"{codec:?}"
-			);
-			let (fed, units) = noise_units(&config, 30).unwrap();
-			assert_eq!(units, fed, "{codec:?} dropped a frame");
-		}
-	}
-
-	/// With frame drops ruled out, a requested QP ceiling stays unset, since
-	/// VideoToolbox may drop frames to keep under it, and the floor stays put.
-	#[test]
-	fn with_frame_drops_ruled_out_the_qp_ceiling_stays_unset() {
-		for codec in [Codec::H264, Codec::H265] {
-			let mut config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
-			config.codec = codec;
-			config.frame_drops = FrameDrops::Never;
-			config.qp = Qp::default().with_max(20);
-			let encoder = VideoToolbox::new(&config).unwrap();
-			let applied = encoder.applied();
-			assert_eq!(applied.frame_drops, FrameDrops::Never, "{codec:?}");
-			assert!(
-				applied.controls.contains("no QP ceiling, which drops frames"),
-				"{codec:?}: {}",
-				applied.controls
-			);
-			let floor_key = CFString::from_static_str(MIN_QP);
-			if supports(&encoder.session, &floor_key).unwrap() {
-				// A held ceiling of 20 would pull the floor down to 20.
-				assert_eq!(
-					read_number(&encoder.session, &floor_key),
-					i32::from(default_min_qp(codec)),
-					"{codec:?}"
-				);
+			for max in [None, Some(20), Some(40)] {
+				let mut config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
+				config.backend = crate::encode::Backend::Named(NAME.into());
+				config.codec = codec;
+				config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(50_000));
+				config.frame_drops = FrameDrops::Never;
+				config.qp = Qp::default().with_max(max);
+				let encoder = VideoToolbox::new(&config).unwrap();
+				assert_eq!(encoder.applied().frame_drops, FrameDrops::Never, "{codec:?}");
+				if let Some(max) = max
+					&& supports(&encoder.session, &ceiling_key).unwrap()
+				{
+					assert_eq!(read_number(&encoder.session, &ceiling_key), i32::from(max), "{codec:?}");
+				}
+				let (fed, units) = noise_units(&config, 30).unwrap();
+				assert_eq!(units, fed, "{codec:?} under {max:?} dropped a frame");
 			}
 		}
 	}

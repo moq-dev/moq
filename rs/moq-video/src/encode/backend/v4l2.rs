@@ -134,8 +134,9 @@ pub(crate) struct V4l2 {
 	/// open so a cut on a driver without it is refused up front rather than
 	/// discovered on the frame it was meant for.
 	cuts: bool,
-	/// Whether the driver may skip a frame to hold the rate: ruled out only when
-	/// it took a frame-skip control set to disabled.
+	/// Whether the driver may skip a frame to hold the rate: ruled out once it
+	/// took a frame-skip control set to disabled, which open requires under
+	/// [`FrameDrops::Never`].
 	frame_drops: FrameDrops,
 	/// The quantizer bounds the driver took, as [`Applied`] names them; empty
 	/// when [`Config::qp`] sets none.
@@ -192,24 +193,23 @@ impl V4l2 {
 		// A driver that skips frames to hold the rate (s5p-mfc's level and buffer
 		// limits) does so by default, so only a request to rule skips out touches
 		// it. Both spellings, since s5p-mfc took the MFC51 one before the generic
-		// one existed. A driver with neither may still skip, so it confirms nothing.
-		let frame_drops = match config.frame_drops {
-			FrameDrops::Allowed => FrameDrops::Allowed,
-			FrameDrops::Never => {
-				let disabled = device.try_control(
-					V4L2_CID_MPEG_VIDEO_FRAME_SKIP_MODE,
-					v4l2_mpeg_video_frame_skip_mode_V4L2_MPEG_VIDEO_FRAME_SKIP_MODE_DISABLED as i32,
-				) | device.try_control(
-					V4L2_CID_MPEG_MFC51_VIDEO_FRAME_SKIP_MODE,
-					v4l2_mpeg_mfc51_video_frame_skip_mode_V4L2_MPEG_MFC51_VIDEO_FRAME_SKIP_MODE_DISABLED as i32,
-				);
-				if disabled {
-					FrameDrops::Never
-				} else {
-					FrameDrops::Allowed
-				}
+		// one existed. A driver that takes neither may still skip, so it refuses.
+		if config.frame_drops == FrameDrops::Never {
+			let disabled = device.try_control(
+				V4L2_CID_MPEG_VIDEO_FRAME_SKIP_MODE,
+				v4l2_mpeg_video_frame_skip_mode_V4L2_MPEG_VIDEO_FRAME_SKIP_MODE_DISABLED as i32,
+			) | device.try_control(
+				V4L2_CID_MPEG_MFC51_VIDEO_FRAME_SKIP_MODE,
+				v4l2_mpeg_mfc51_video_frame_skip_mode_V4L2_MPEG_MFC51_VIDEO_FRAME_SKIP_MODE_DISABLED as i32,
+			);
+			if !disabled {
+				return Err(super::refuse_frame_drops(
+					NAME,
+					"the driver took no frame-skip control set to disabled",
+				));
 			}
-		};
+		}
+		let frame_drops = config.frame_drops;
 		let qp = set_qp(&device, config.qp);
 
 		// The parameter sets belong in the first access unit rather than on a coded
@@ -1433,8 +1433,8 @@ mod tests {
 	}
 
 	/// A driver that took the frame-skip control codes every frame, even under a
-	/// cap far below what fresh noise costs. Skips without an M2M encoder node,
-	/// and on a driver without the control, which confirms nothing.
+	/// cap far below what fresh noise costs, and one without it refuses to open.
+	/// Skips without an M2M encoder node.
 	#[test]
 	fn a_driver_without_frame_skipping_codes_every_frame() {
 		use super::super::test_util::noise_units;
@@ -1446,13 +1446,9 @@ mod tests {
 			..config(320, 240, 30)
 		};
 		match crate::encode::Encoder::new(&config) {
-			Ok(encoder) if encoder.applied().frame_drops == FrameDrops::Never => {}
-			Ok(_) => {
-				eprintln!("skipping: the driver has no frame-skip control");
-				return;
-			}
+			Ok(encoder) => assert_eq!(encoder.applied().frame_drops, FrameDrops::Never),
 			Err(err) => {
-				eprintln!("skipping: no V4L2 H.264 encoder: {err}");
+				eprintln!("skipping: no V4L2 H.264 encoder that rules out frame skipping: {err}");
 				return;
 			}
 		}

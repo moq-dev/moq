@@ -44,7 +44,7 @@ use ndk::media::media_codec::{
 use ndk::media::media_format::MediaFormat;
 use ndk::media_error::MediaError;
 
-use super::super::encoder::{Applied, Codec, Config, Qp};
+use super::super::encoder::{Applied, Codec, Config, FrameDrops, Qp};
 use super::{Backend, Encoded};
 use crate::color::{Matrix, Primaries, Range, Transfer};
 use crate::{Error, Frame, I420};
@@ -200,6 +200,14 @@ fn ended() -> Error {
 
 impl MediaCodec {
 	pub(crate) fn open(config: &Config) -> Result<Box<dyn Backend>, Error> {
+		// Plain CBR rather than `BITRATE_MODE_CBR_FD` only asks for no frame
+		// drops: a vendor's rate control may still drop one.
+		if config.frame_drops == FrameDrops::Never {
+			return Err(super::refuse_frame_drops(
+				NAME,
+				"a vendor's rate control may drop frames under CBR",
+			));
+		}
 		let format = encoder_format(config, mime(config.codec))?;
 		let codec = start(config.codec, &format)?;
 
@@ -502,8 +510,7 @@ impl Backend for MediaCodec {
 
 	fn applied(&self) -> Applied {
 		// Hints an older device drops silently, and the NDK does not say which.
-		// Plain CBR rather than `BITRATE_MODE_CBR_FD` asks for no frame drops,
-		// but a vendor's rate control may still drop, so they stay allowed.
+		// Frame drops stay allowed: open refuses `FrameDrops::Never`.
 		let qp = match (self.qp.min, self.qp.max) {
 			(Some(min), Some(max)) => format!(", QP {min}-{max} requested"),
 			(Some(min), None) => format!(", QP floor {min} requested"),
@@ -847,6 +854,32 @@ mod tests {
 		let (sharp, controls) = still_keyframe(&at(Qp::default().with_max(34))).expect("a MediaCodec encoder");
 		assert!(controls.contains("QP ceiling 34 requested"), "{controls}");
 		eprintln!("second keyframe: {held} bytes without a ceiling, {sharp} with QP 34 requested");
+	}
+
+	/// MediaCodec refuses `FrameDrops::Never`, so `Auto` opens openh264 instead
+	/// and `Hardware` fails naming the refusal.
+	#[cfg(feature = "openh264")]
+	#[test]
+	#[ignore = "needs an Android device or emulator: just rs android-test"]
+	fn ruling_out_frame_drops_falls_past_mediacodec() {
+		use crate::encode::{Backend as Choice, Encoder};
+
+		let never = |backend| Config {
+			backend,
+			frame_drops: FrameDrops::Never,
+			..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
+		};
+		let encoder = Encoder::new(&never(Choice::Auto)).unwrap();
+		assert_eq!(encoder.name(), super::super::openh264::NAME);
+		assert_eq!(encoder.applied().frame_drops, FrameDrops::Never);
+
+		match Encoder::new(&never(Choice::Hardware)) {
+			Err(Error::NoEncoder(reason)) => {
+				assert!(reason.contains("mediacodec cannot rule out frame drops"), "{reason}")
+			}
+			Err(other) => panic!("expected NoEncoder, got {other:?}"),
+			Ok(_) => panic!("expected NoEncoder, opened an encoder"),
+		}
 	}
 
 	#[test]

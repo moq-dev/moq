@@ -240,6 +240,10 @@ impl Backend for Openh264 {
 			self.apply_bitrate(bitrate)?;
 		}
 
+		// The request survives a frame rate control skips, so no cut needs carrying
+		// here: openh264 skips only P frames before coding, keeps the request
+		// (`bEncCurFrmAsIdrFlag`) until it codes an IDR, and re-requests one for
+		// the next frame when it discards a coded IDR to hold the rate.
 		if cut {
 			self.encoder.force_intra_frame();
 		}
@@ -499,6 +503,56 @@ mod tests {
 		assert!(allowed.len() < fed.len(), "nothing skipped to hold the cap");
 		let (fed, never) = noise_units(&at(FrameDrops::Never), 30).unwrap();
 		assert_eq!(never, fed, "a frame dropped with drops ruled out");
+	}
+
+	/// A cut on a frame rate control would skip still opens a group: the first
+	/// access unit at or after it is an IDR, as `Backend::encode` promises.
+	#[test]
+	fn a_cut_on_a_skipped_frame_still_opens_a_group() {
+		let config = Config {
+			bitrate: Some(moq_net::bandwidth::Rate::from_bps(200_000)),
+			..config()
+		};
+		let size = crate::Size::new(config.width, config.height);
+		let mut noise = 0x2545_f491_4f6c_dd1du64;
+		let frames: Vec<Frame> = (0..30u64)
+			.map(|index| {
+				let pixels = (0..I420::len(size).unwrap())
+					.map(|_| {
+						noise ^= noise << 13;
+						noise ^= noise >> 7;
+						noise ^= noise << 17;
+						noise as u8
+					})
+					.collect();
+				let timestamp = moq_net::Timestamp::from_micros(index * 33_333).unwrap();
+				Frame::new(timestamp, Surface::I420(I420::new(size, pixels).unwrap()))
+			})
+			.collect();
+		// openh264 is deterministic, so a run without cuts finds the frames it
+		// skips once a delta frame has gone out.
+		let mut enc = Openh264::new(&config).unwrap();
+		let coded: Vec<bool> = frames
+			.iter()
+			.map(|frame| !enc.encode_all(frame, false).unwrap().is_empty())
+			.collect();
+		let skipped: Vec<usize> = (1..coded.len())
+			.filter(|&index| !coded[index] && coded[..index].iter().filter(|&&c| c).count() > 1)
+			.collect();
+		assert!(!skipped.is_empty(), "nothing skipped to hold the cap: {coded:?}");
+
+		for cut in skipped {
+			let mut enc = Openh264::new(&config).unwrap();
+			let mut units = Vec::new();
+			for (index, frame) in frames.iter().enumerate() {
+				let out = enc.encode_all(frame, index == cut).unwrap();
+				if index >= cut {
+					units.extend(out);
+				}
+			}
+			let next = units.first().expect("nothing came out after the cut");
+			assert!(next.keyframe, "the cut on frame {cut} was lost");
+		}
 	}
 
 	/// Without the floor, a calm scene buys a finer quantizer with more of a
