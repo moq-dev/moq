@@ -933,7 +933,11 @@ mod tests {
 		assert!(recv(&mut stalled).is_pending());
 		assert!(recv(&mut fresh).is_pending());
 		producer.write(Datagram::new(seq(3), "new")).unwrap();
-		assert_eq!(producer.state.read().held.borrow().buffer.len(), 1, "the expired ones went");
+		assert_eq!(
+			producer.state.read().held.borrow().buffer.len(),
+			1,
+			"the expired ones went"
+		);
 		assert_eq!(sequence(&mut stalled), 3);
 		assert_eq!(sequence(&mut fresh), 3);
 		// Within the age, a write survives the wait.
