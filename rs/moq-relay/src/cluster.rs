@@ -4632,6 +4632,17 @@ mod tests {
 			.to_string()
 			.contains("--cluster-lan-app")
 		);
+		assert!(
+			LanConfig {
+				enabled: false,
+				priority: Some(1),
+				..Default::default()
+			}
+			.validate()
+			.unwrap_err()
+			.to_string()
+			.contains("--cluster-lan-priority")
+		);
 	}
 
 	/// A LAN dial presents the peer's credential on the mesh path and drops

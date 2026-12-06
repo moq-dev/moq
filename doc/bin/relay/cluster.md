@@ -164,6 +164,83 @@ and the hub stops forwarding between them. A relay that predates the mark treats
 transit, so a cluster migrates one region at a time. There are no roles and no
 topology check; whatever generates the peer list applies the layout's rules.
 
+## Federation
+
+A local cluster behind a firewall joins a CDN by dialing out: the CDN never
+dials in. Each local relay lists its CDN uplinks in `connect`, marked
+`upstream`, and its local peers as ordinary links. One outbound session
+carries both directions: the CDN reaches every local broadcast its grant
+covers, and the local relays reach every CDN broadcast it covers.
+
+```toml
+# local-a.toml: the primary uplink
+[cluster]
+connect = [
+  { url = "https://cdn-1.example.com/", token = "TENANT_A", upstream = true, root = "tenant-a" },
+]
+
+# local-b.toml: a backup uplink, ranked below the local peers
+[cluster]
+connect = [
+  { url = "https://cdn-2.example.com/", token = "TENANT_A", upstream = true, root = "tenant-a", priority = -1 },
+  "https://local-a.lan/",
+]
+```
+
+The CDN admits each local relay with a [grant](/bin/relay/auth#the-contract)
+that sets `"link": "peer"` and confines it to part of the tree, such as
+`"root": "tenant-a"`. A link confined that way carries claims, never routes:
+the CDN relay announces each claim it takes under its own identity, with a
+chain naming every relay that passed it across a grant, and refuses a claim
+whose chain already names it, so nested federation (a relay scoped behind a
+scoped local relay) never loops. A broadcast outside the grant stays where it
+is; the link carries the rest.
+
+Every relay forwards what it learns from one peer to the others, so CDN
+content reaches a local relay whose own uplink died through a local peer, and
+its broadcasts leave the same way. The `upstream` mark keeps the CDN's own
+traffic off the local network: nothing learned over one uplink goes out
+another, so two CDN relays never reach each other through the local cluster.
+
+### Peer scope
+
+A dialed peer's object can scope the link from this relay's side, as a grant
+scopes a peer that dials in:
+
+| Field | Meaning |
+| --- | --- |
+| `root` | The local path the link is rooted at: the peer's `x` is this relay's `root/x`. Match it to the CDN grant's root so paths line up on both sides. |
+| `import` | Prefixes, relative to `root`, the peer may publish here. Absent takes everything. |
+| `export` | Prefixes, relative to `root`, the peer may read from here. Absent offers everything. |
+| `mounts` | Subtrees the peer reads from elsewhere: each path, relative to `root`, resolves at the absolute local path it maps to. Read-only. |
+
+`import = []` or `export = []` makes the link one-way; a link that does
+neither is refused. A scoped link carries claims alone, like a scoped grant.
+A scope that names an invalid path, or mounts the origin refuses, fails
+startup, or rejects the whole [`api.url`](#dynamic-peer-lists) list.
+
+### Priority
+
+`priority`, from -128 to 127 (default 0), ranks the routes learned on a link
+before their cost: the higher wins, so a strictly cheaper route on a
+lower-priority link still loses. A route ranks by the lowest priority on its
+path, so raising a link above the ones before it gains nothing: lower the
+fallback instead. `cluster.lan.priority` (`--cluster-lan-priority`) ranks
+links to [LAN](#lan-discovery) peers the same way.
+
+That gives each CDN broadcast one copy into the local network. In the example
+above, `local-b` reaches a CDN broadcast through `local-a` at priority 0 rather
+than over its own uplink at -1, even when that uplink is cheaper, so both
+local relays share the copy crossing `local-a`'s uplink. When that uplink
+dies, `local-b` fails over to its own, and `local-a` reaches the CDN through
+`local-b`. Several local relays with uplinks at one priority each pull their
+own copy over their own uplink, the cheapest first.
+
+Two uplinks from one local relay to two CDN relays are two claims of one
+stream there, so a CDN reader moves to the other claim without a restart
+when one uplink is lost. A local relay that restarts is a new stream, which
+CDN readers request again.
+
 ## TLS links
 
 A link inside a region is rarely congested, so it can skip QUIC: a `tls://`
@@ -218,8 +295,9 @@ it picked. Routes learned over an older version rank as above.
 connect = ["https://sibling.same-dc/?cost=1", "https://us-east.example.com/?cost=10"]
 ```
 
-The same policy reads as an object, the only form that accepts `token` and
-[`upstream`](#upstream-links):
+The same policy reads as an object, the only form that accepts `token`,
+[`upstream`](#upstream-links), and the [federation](#federation) fields
+`priority`, `root`, `import`, `export`, and `mounts`:
 
 ```toml
 [cluster]
