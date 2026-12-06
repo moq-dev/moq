@@ -147,12 +147,22 @@ impl Decoder {
 	/// the segment still open there, and for `utf8` on the cue still showing.
 	pub fn settled(&self) -> Option<Timestamp> {
 		let latest = self.latest?;
-		let open = match &self.format {
+		Some(
+			self.pending()
+				.map_or(latest, |open| crate::container::earlier(latest, open)),
+		)
+	}
+
+	/// Where the cue still being decided starts: a `utf8` cue still showing, or a transcript
+	/// segment awaiting its final revision. `None` when every cue decoded so far has been returned,
+	/// so a segmented exporter may close a span with no newer frame once the rest of the broadcast
+	/// has passed it.
+	pub fn pending(&self) -> Option<Timestamp> {
+		match &self.format {
 			Format::Utf8(Some(held)) => Some(held.start),
 			Format::Transcript(Some(pending)) => Some(pending.start),
 			_ => None,
-		};
-		Some(open.map_or(latest, |open| crate::container::earlier(latest, open)))
+		}
 	}
 }
 
@@ -199,7 +209,13 @@ mod tests {
 
 	fn texts(cues: &[Cue]) -> Vec<(u128, u128, &str)> {
 		cues.iter()
-			.map(|cue| (cue.start.as_millis().unwrap(), cue.end.as_millis().unwrap(), cue.text.as_str()))
+			.map(|cue| {
+				(
+					cue.start.as_millis().unwrap(),
+					cue.end.as_millis().unwrap(),
+					cue.text.as_str(),
+				)
+			})
 			.collect()
 	}
 
@@ -208,9 +224,16 @@ mod tests {
 		let mut decoder = Decoder::new(&TextFormat::Utf8).unwrap();
 		assert!(decoder.decode(&frame(1000, "hello")).unwrap().is_empty());
 		assert_eq!(decoder.settled(), Some(ms(1000)));
-		assert_eq!(texts(&decoder.decode(&frame(2000, "a < b")).unwrap()), [(1000, 2000, "hello")]);
+		assert_eq!(decoder.pending(), Some(ms(1000)));
+		assert_eq!(
+			texts(&decoder.decode(&frame(2000, "a < b")).unwrap()),
+			[(1000, 2000, "hello")]
+		);
 		// An empty payload clears the caption without a cue of its own.
-		assert_eq!(texts(&decoder.decode(&frame(2500, "")).unwrap()), [(2000, 2500, "a &lt; b")]);
+		assert_eq!(
+			texts(&decoder.decode(&frame(2500, "")).unwrap()),
+			[(2000, 2500, "a &lt; b")]
+		);
 		assert_eq!(decoder.settled(), Some(ms(2500)));
 		assert!(decoder.decode(&frame(3000, "last")).unwrap().is_empty());
 		assert_eq!(texts(&[decoder.end(ms(4000)).unwrap()]), [(3000, 4000, "last")]);
@@ -229,8 +252,12 @@ mod tests {
 				.is_empty()
 		);
 		assert_eq!(decoder.settled(), Some(ms(1000)));
-		let cues = decoder.decode(&frame(1000, &revision(0, true, 1.0, 1.5, "hello"))).unwrap();
+		assert_eq!(decoder.pending(), Some(ms(1000)));
+		let cues = decoder
+			.decode(&frame(1000, &revision(0, true, 1.0, 1.5, "hello")))
+			.unwrap();
 		assert_eq!(texts(&cues), [(1000, 1500, "hello")]);
+		assert_eq!(decoder.pending(), None);
 		assert!(
 			decoder
 				.decode(&frame(1600, &revision(1, false, 1.6, 2.0, "wor")))

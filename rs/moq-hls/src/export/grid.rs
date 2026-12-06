@@ -121,6 +121,17 @@ impl Groups {
 	}
 }
 
+impl FromIterator<u64> for Groups {
+	/// The groups starting at each of `starts`, oldest first.
+	fn from_iter<I: IntoIterator<Item = u64>>(starts: I) -> Self {
+		let mut groups = Self::default();
+		for start in starts {
+			groups.push(start);
+		}
+		groups
+	}
+}
+
 /// One segment the grid completed, oldest first.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Slot {

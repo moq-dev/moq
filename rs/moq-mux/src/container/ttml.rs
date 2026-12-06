@@ -132,7 +132,11 @@ pub(crate) fn paragraphs(document: &[u8]) -> Result<Vec<Paragraph>, &'static str
 		for attribute in element.attributes().filter(|attribute| attribute.namespace().is_none()) {
 			let value = attribute.value();
 			match attribute.name() {
-				"begin" => begin = parent_begin.checked_add(rates.time(value)?).ok_or("TTML time overflow")?,
+				"begin" => {
+					begin = parent_begin
+						.checked_add(rates.time(value)?)
+						.ok_or("TTML time overflow")?
+				}
 				"end" => end = Some(rates.time(value)?),
 				"dur" => dur = Some(rates.time(value)?),
 				"timeContainer" if value != "par" => return Err("unsupported TTML time container"),
@@ -164,7 +168,11 @@ pub(crate) fn paragraphs(document: &[u8]) -> Result<Vec<Paragraph>, &'static str
 			continue;
 		}
 		// Reversed, so siblings pop in document order.
-		for child in element.children().rev().filter(|child| child.is_element() && is_ttml(*child)) {
+		for child in element
+			.children()
+			.rev()
+			.filter(|child| child.is_element() && is_ttml(*child))
+		{
 			pending.push((child, begin, end));
 		}
 	}

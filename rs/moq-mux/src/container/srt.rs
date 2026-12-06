@@ -60,7 +60,10 @@ fn text(value: &str) -> String {
 		} else {
 			// The longest reference decoded is short, so the search stays linear in the text.
 			let window = &rest.as_bytes()[1..rest.len().min(12)];
-			let reference = window.iter().position(|&byte| byte == b';').map(|end| &rest[1..end + 1]);
+			let reference = window
+				.iter()
+				.position(|&byte| byte == b';')
+				.map(|end| &rest[1..end + 1]);
 			let decoded = match reference {
 				Some("amp") => Some('&'),
 				Some("lt") => Some('<'),

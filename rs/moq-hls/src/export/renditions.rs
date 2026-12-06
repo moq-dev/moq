@@ -21,8 +21,8 @@ use super::driver::{Owner, Spawner};
 use super::master;
 use super::rendition::{Kind, Rendition};
 
-/// The `(kind, name)` identity of a rendition. Video and audio are separate axes, so a video
-/// and an audio rendition may share a name without colliding.
+/// The `(kind, name)` identity of a rendition. Video, audio, and text are separate axes, so
+/// renditions of different kinds may share a name without colliding.
 pub(crate) type Key = (Kind, String);
 
 /// Numbers each rendition's content breaks: its segments after its media timestamps went back, or
@@ -69,7 +69,7 @@ pub enum Event {
 	Added(Arc<Rendition>),
 	/// A rendition disappeared (removed from the catalog, or replaced by a reconfigure).
 	Removed {
-		/// Which axis (video or audio) the removed rendition was on.
+		/// Which axis (video, audio, or text) the removed rendition was on.
 		kind: Kind,
 		/// The removed rendition's name.
 		name: String,
@@ -315,20 +315,24 @@ impl Producer {
 		}
 	}
 
-	/// Snapshot video by name and audio in catalog quality order (for the master playlist).
+	/// Snapshot video by name, audio in catalog quality order, then text by name (for the master
+	/// playlist).
 	pub fn snapshot(&self) -> Vec<Arc<Rendition>> {
 		let current = self.state.read();
 		let (renditions, audio) = current.listed();
-		let mut snapshot: Vec<_> = renditions
-			.values()
-			.filter(|rendition| rendition.kind == Kind::Video)
-			.cloned()
-			.collect();
+		let of = |kind: Kind| {
+			renditions
+				.values()
+				.filter(move |rendition| rendition.kind == kind)
+				.cloned()
+		};
+		let mut snapshot: Vec<_> = of(Kind::Video).collect();
 		snapshot.extend(
 			audio
 				.iter()
 				.map(|rendition| rendition.upgrade().expect("ranked audio is held in the rendition map")),
 		);
+		snapshot.extend(of(Kind::Text));
 		snapshot
 	}
 
@@ -341,7 +345,8 @@ impl Producer {
 		self.state.read().listed().0.is_empty()
 	}
 
-	/// Whether any rendition could still be listed: enabled and not failed on its own.
+	/// Whether any video or audio rendition could still be listed: enabled and not failed on its
+	/// own. Subtitles alone play nothing.
 	#[cfg_attr(
 		not(feature = "server"),
 		allow(dead_code, reason = "only the `server` feature uses it")
@@ -352,7 +357,7 @@ impl Producer {
 			.listed()
 			.0
 			.values()
-			.any(|rendition| rendition.is_enabled() && !rendition.failed_alone())
+			.any(|rendition| rendition.kind != Kind::Text && rendition.is_enabled() && !rendition.failed_alone())
 	}
 
 	/// Release every rendition the map is holding.
@@ -456,6 +461,24 @@ impl Fanout {
 		self.feed.read().failed.clone()
 	}
 
+	/// The oldest and newest segments the video and audio renditions list, registering `waiter` to
+	/// wake when they may move: the media's window on the grid, whose live edge a text rendition
+	/// closes its quiet spans by.
+	pub fn poll_media_edge(&self, waiter: &kio::Waiter) -> Option<(u64, u64)> {
+		// Collected under the lock and released after it: dropping the last handle to a rendition
+		// may reach the feed again.
+		let mut renditions = Vec::new();
+		let _ = self.feed.poll_ref(waiter, |feed| {
+			renditions.extend(feed.targets.iter().filter_map(Weak::upgrade));
+			Poll::<()>::Pending
+		});
+		renditions
+			.iter()
+			.filter(|rendition| rendition.kind != Kind::Text)
+			.filter_map(|rendition| rendition.poll_listed(waiter))
+			.reduce(|(oldest, newest), (first, last)| (oldest.min(first), newest.max(last)))
+	}
+
 	/// List every rendition under `generation` from now on.
 	///
 	/// Replacing a generation drops what was listed under it and the inits built from it: those
@@ -518,14 +541,15 @@ impl Fanout {
 }
 
 impl Producer {
-	/// Ready once at least one rendition has a playable media playlist, or the set closed.
+	/// Ready once at least one video or audio rendition has a playable media playlist, or the set
+	/// closed. Text never holds it back nor stands in for media.
 	pub fn poll_ready(&self, waiter: &kio::Waiter) -> Poll<()> {
 		self.state
 			.poll_ref(waiter, |current| {
 				if current
 					.renditions
 					.values()
-					.any(|rendition| rendition.poll_playable(waiter).is_ready())
+					.any(|rendition| rendition.kind != Kind::Text && rendition.poll_playable(waiter).is_ready())
 				{
 					Poll::Ready(())
 				} else {
@@ -545,8 +569,11 @@ impl Producer {
 	pub(crate) fn poll_advertised(&self, waiter: &kio::Waiter) -> Poll<()> {
 		self.state
 			.poll_ref(waiter, |current| {
+				// Subtitles never hold back a master, which lists them whenever they are listed.
 				let advertised = |rendition: &Arc<Rendition>| {
-					rendition.is_enabled() && (self.fanout.lazy || rendition.poll_advertised(waiter).is_ready())
+					rendition.kind != Kind::Text
+						&& rendition.is_enabled()
+						&& (self.fanout.lazy || rendition.poll_advertised(waiter).is_ready())
 				};
 				let mut video = current
 					.renditions
@@ -769,6 +796,11 @@ impl Producer {
 					.renditions
 					.get(name)
 					.is_some_and(|config| rendition.matches_audio(config)),
+				Kind::Text => !catalog
+					.text
+					.renditions
+					.get(name)
+					.is_some_and(|config| rendition.matches_text(config)),
 			})
 			.map(|(key, _)| key.clone())
 			.collect();
@@ -780,7 +812,7 @@ impl Producer {
 			if let Some(rendition) = current.renditions.remove(&key) {
 				let successor = match &key {
 					(Kind::Video, name) => catalog.video.renditions.get(name),
-					(Kind::Audio, _) => None,
+					(Kind::Audio | Kind::Text, _) => None,
 				};
 				handoffs.insert(key.clone(), rendition.retire(successor));
 				removed.insert(key, rendition);
@@ -837,6 +869,30 @@ impl Producer {
 			match Rendition::audio(name.clone(), audio, source, interval, clock, self.fanout()) {
 				Ok(rendition) => added.push(rendition.after(handoffs.get(&key))),
 				Err(err) => tracing::warn!(rendition = name, %err, "ignoring unservable audio rendition"),
+			}
+		}
+		// Every text rendition this build turns into cues, as WebVTT subtitles.
+		let text =
+			catalog.text.renditions.iter().filter(|(_, config)| {
+				interval.is_some() && moq_mux::container::text::Decoder::supports(&config.format)
+			});
+		for (name, text) in text {
+			if !master::is_path_segment(name) {
+				tracing::warn!(
+					rendition = name,
+					"ignoring text rendition not named as a URL path segment"
+				);
+				continue;
+			}
+			let key = (Kind::Text, name.clone());
+			if let Some(rendition) = current.renditions.get(&key) {
+				rendition.refresh_text(text);
+				continue;
+			}
+			let interval = interval.expect("filtered above");
+			match Rendition::text(name.clone(), text, source, interval, clock, self.fanout()) {
+				Ok(rendition) => added.push(rendition.after(handoffs.get(&key))),
+				Err(err) => tracing::warn!(rendition = name, %err, "ignoring unservable text rendition"),
 			}
 		}
 		for rendition in self.register(added) {

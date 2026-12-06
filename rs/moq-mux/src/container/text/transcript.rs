@@ -31,7 +31,9 @@ impl Revision {
 			serde_json::from_slice(payload).map_err(|err| Error::InvalidTranscript(err.to_string()))?;
 		let valid = |value: f64| value.is_finite() && value >= 0.0;
 		if !valid(revision.start) || !valid(revision.end) {
-			return Err(Error::InvalidTranscript("start and end must be nonnegative seconds".into()));
+			return Err(Error::InvalidTranscript(
+				"start and end must be nonnegative seconds".into(),
+			));
 		}
 		if revision.end < revision.start {
 			return Err(Error::InvalidTranscript("segment ends before it starts".into()));

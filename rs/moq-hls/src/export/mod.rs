@@ -30,6 +30,12 @@
 //! * a recorder (push): the [`renditions::Consumer`] and [`segments::Consumer`] cursors, which
 //!   yield every rendition and every finalized segment in order, for mirroring a broadcast to
 //!   storage.
+//!
+//! A text rendition in a format with cues (`vtt`, `ttml`, `utf8`, `transcript`) is served as
+//! WebVTT subtitles ([`Kind::Text`]): an HLS subtitles rendition and a DASH text adaptation set,
+//! whose segments span the same grid lines, so they share the media's segment numbers. A segment
+//! is listed once every cue starting in it is final, and a quiet span once the media passed it;
+//! it is decoded from the track's groups per request, like any segment.
 
 #[cfg(test)]
 mod archive_tests;
@@ -44,6 +50,8 @@ mod route;
 
 pub mod renditions;
 pub mod segments;
+#[cfg(test)]
+mod text_tests;
 
 use std::sync::{Arc, Mutex};
 use std::task::{Poll, ready};
@@ -284,8 +292,8 @@ impl Broadcaster {
 		self.broadcast.poll_closed(waiter)
 	}
 
-	/// Look up a rendition by kind and name. Video and audio are separate axes, so a
-	/// video and an audio rendition may share a name without colliding. A rendition is found
+	/// Look up a rendition by kind and name. Video, audio, and text are separate axes, so
+	/// renditions of different kinds may share a name without colliding. A rendition is found
 	/// only once the catalog declares its join interval.
 	pub fn rendition(&self, kind: Kind, name: &str) -> Option<Arc<Rendition>> {
 		self.renditions.get(kind, name)
@@ -364,17 +372,42 @@ impl Broadcaster {
 	///
 	/// Lists only enabled own renditions a player can start, i.e. ones listing at least one segment,
 	/// so an early render may list audio alone, or nothing at all. A disabled rendition (catalog `enabled: false`) is left out until
-	/// it re-enables, while its media playlist keeps serving.
+	/// it re-enables, while its media playlist keeps serving. Each text rendition the catalog lists
+	/// in a format this build turns into cues is offered as a subtitles rendition every variant
+	/// references.
 	pub fn master_playlist(&self, query: Option<&str>) -> String {
-		let (video, audio) = self.variants(query);
-		master::render(&video, &audio)
+		let (video, audio, subtitles) = self.variants(query);
+		master::render(&video, &audio, &subtitles)
 	}
 
 	/// The variants [`master_playlist`](Self::master_playlist) lists.
-	pub(crate) fn variants(&self, query: Option<&str>) -> (Vec<master::VideoVariant>, Vec<master::AudioVariant>) {
+	///
+	/// A text rendition is listed as subtitles as soon as it is known, without waiting for its first
+	/// segment: a player keeps the renditions of the first master it loads, and a subtitles playlist
+	/// lists its first segment once the media does.
+	pub(crate) fn variants(
+		&self,
+		query: Option<&str>,
+	) -> (
+		Vec<master::VideoVariant>,
+		Vec<master::AudioVariant>,
+		Vec<master::SubtitleVariant>,
+	) {
 		let mut video = Vec::new();
 		let mut audio = Vec::new();
+		let mut subtitles = Vec::new();
 		for rendition in self.renditions.snapshot() {
+			if let Some(config) = rendition.text_config() {
+				if !rendition.failed_alone() {
+					subtitles.push(master::SubtitleVariant {
+						name: config.label.clone().unwrap_or_else(|| rendition.name.clone()),
+						language: config.lang.clone(),
+						caption: rendition.is_caption(),
+						uri: master::rendition_uri(&self.token, Kind::Text, &rendition.name, query),
+					});
+				}
+				continue;
+			}
 			if !rendition.is_enabled() || !rendition.is_advertised() {
 				continue;
 			}
@@ -392,6 +425,7 @@ impl Broadcaster {
 					bandwidth: rendition.bandwidth(),
 					codec: rendition.codec.clone(),
 				}),
+				Kind::Text => unreachable!("listed as subtitles above"),
 			}
 		}
 		if let Some(include) = &self.include {
@@ -399,7 +433,7 @@ impl Broadcaster {
 			video.extend(extra_video);
 			audio.extend(extra_audio);
 		}
-		(video, audio)
+		(video, audio, subtitles)
 	}
 
 	/// The include rendition `at` names, once the catalog is read.
@@ -427,8 +461,9 @@ impl Broadcaster {
 	/// finished broadcast renders `static`. `query` propagates to every child URL exactly as
 	/// in [`master_playlist`](Self::master_playlist).
 	///
-	/// A disabled rendition is left out, as in the master playlist. Each representation names
-	/// its init by a hash of the bytes, so a rendition is left out until its init is known. An
+	/// A text rendition is an adaptation set of WebVTT segments on the same timeline, never holding
+	/// the rest back. A disabled rendition is left out, as in the master playlist. Each video or
+	/// audio representation names its init by a hash of the bytes, so a rendition is left out until its init is known. An
 	/// inline-parameter-set codec only learns it from media, so rendering starts building each
 	/// missing init in the background and a later render lists that rendition; no render waits
 	/// on one.
@@ -442,6 +477,7 @@ impl Broadcaster {
 		}
 		let mut video = Vec::new();
 		let mut audio = Vec::new();
+		let mut text = Vec::new();
 		let mut availability_start = None;
 		// A failure left out of the listing, answered if no other rendition lists, now or once
 		// its init is built.
@@ -464,7 +500,7 @@ impl Broadcaster {
 			pending |= rendition.init_pending();
 			let representation = match rendition.representation() {
 				Ok(representation) => {
-					listable = true;
+					listable |= rendition.kind != Kind::Text;
 					representation
 				}
 				// Its own playlist answers the error, while its siblings stay listed.
@@ -477,12 +513,14 @@ impl Broadcaster {
 			match rendition.kind {
 				Kind::Video => video.extend(representation),
 				Kind::Audio => audio.extend(representation),
+				Kind::Text => text.extend(representation),
 			}
 		}
 
 		if let (false, Some(err)) = (listable, skipped) {
 			return Err(err);
 		}
+		// Subtitles alone play nothing, and never hold the presentation dynamic.
 		let representations = || video.iter().chain(&audio);
 		if representations().all(|rep| rep.segments.is_empty()) {
 			return Ok(None);
@@ -508,6 +546,7 @@ impl Broadcaster {
 				finished,
 				video,
 				audio,
+				text,
 			},
 			query,
 		)))
@@ -1400,6 +1439,7 @@ mod tests {
 							Kind::Audio => {
 								catalog.audio.renditions.insert(name.into(), opus());
 							}
+							Kind::Text => unreachable!("no text rendition is refused here"),
 						}
 					}
 				},

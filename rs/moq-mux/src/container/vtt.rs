@@ -25,7 +25,10 @@ pub(crate) fn parse(payload: &str) -> Result<Vec<Cue>, Error> {
 		.trim_start_matches('\u{feff}')
 		.replace("\r\n", "\n")
 		.replace('\r', "\n");
-	let mut blocks = value.split("\n\n").map(|block| block.trim_matches('\n')).filter(|block| !block.is_empty());
+	let mut blocks = value
+		.split("\n\n")
+		.map(|block| block.trim_matches('\n'))
+		.filter(|block| !block.is_empty());
 	let header = blocks.next().ok_or(Error::InvalidVtt("missing WEBVTT header"))?;
 	let first = header.lines().next().unwrap_or_default();
 	if first != "WEBVTT" && !first.starts_with("WEBVTT ") && !first.starts_with("WEBVTT\t") {
@@ -39,7 +42,11 @@ pub(crate) fn parse(payload: &str) -> Result<Vec<Cue>, Error> {
 			// Comments, styles, regions, and blocks the format says to ignore.
 			_ => continue,
 		};
-		if timing == 1 && ["NOTE", "STYLE", "REGION"].iter().any(|kind| lines[0].starts_with(kind)) {
+		if timing == 1
+			&& ["NOTE", "STYLE", "REGION"]
+				.iter()
+				.any(|kind| lines[0].starts_with(kind))
+		{
 			continue;
 		}
 		let id = if timing == 1 { lines[0] } else { "" };
