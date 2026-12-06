@@ -2,7 +2,7 @@
 
 ## Goal
 
-Every Rust landing on `main` is counted within about six hours by a Nightly batch suite, which compares exact swole instruction counts at the ends of the batch's range. A rise over 1% is bisected to the PR that landed it and filed as an m0 quest. A regression offset by an improvement in the same batch goes unnamed. Anything in m0 blocks every release through moq's m0 gate, so the regression either gets fixed, or a maintainer accepts it by deleting the quest with the decision recorded. The release checks run the same suite over the landings no batch has counted yet, so nothing ships uncounted.
+Every Rust landing on `main` is counted within about six hours by a Nightly batch suite, which compares exact swole instruction counts at the ends of the batch's range. A rise over 1% is bisected to the PR that landed it and filed as an m0 quest. A regression offset by an improvement in the same batch goes unnamed. Anything in m0 blocks every release through moq's m0 gate, so the regression either gets fixed, or a maintainer accepts it by deleting the quest with the decision recorded. The release checks run the same suite over the landings no batch has passed or filed yet, so nothing ships uncounted.
 
 Non-goals:
 
@@ -49,7 +49,7 @@ Public API: none. Wire: none.
 
 ## Waiting
 
-- kixel-ai/quest: the [red suites](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/red-suites.md) filer's quest lists the failing tests, the first failing run, and the range, but not the count suite's bisected PR and moved rows, which this epic's end-to-end check expects. The jobs API omits a job's step summary, so check that kixel-ai/quest plans downloading the count suite's uploaded report artifact and copying its culprit PR, moved rows, and swole table into the filed quest.
+- kixel-ai/quest: the [red suites](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/red-suites.md) filer's quest lists the failing tests, the first failing run, and the range, but not the count suite's bisected PR and moved rows, which this epic's end-to-end check expects. The jobs API omits a job's step summary, so check that kixel-ai/quest plans downloading the count suite's uploaded report artifact and copying its culprit PR, moved rows, and swole table into the filed quest. The [release count](/quest/m3/landing-counts/release-count.md) also needs one filed quest per red run of the count suite, naming that run's ID.
 
 ## Related
 
