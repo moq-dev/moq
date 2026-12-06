@@ -521,8 +521,8 @@ impl Lifecycle {
 /// is one call rather than a block to remember.
 struct Shared {
 	state: kio::Producer<State>,
-	send_bw: Published,
-	recv_bw: Published,
+	send_bw: BandwidthProducer,
+	recv_bw: BandwidthProducer,
 	closed: CloseGuard,
 	/// The auth handle every session is built on, ended after the loop and any close drain.
 	auth: moq_net::auth::Handle,
@@ -530,10 +530,14 @@ struct Shared {
 
 impl Shared {
 	/// What the handle's estimates read now, which a GOAWAY freezes for the draining session.
+	///
+	/// Reads through short-lived consumers, which are demand: call it only with no forward
+	/// running, so the momentary demand reaches no session (the next [`Forward`] reads
+	/// demand afresh).
 	fn published(&self) -> Estimates {
 		Estimates {
-			send: self.send_bw.last(),
-			recv: self.recv_bw.last(),
+			send: self.send_bw.consume().peek(),
+			recv: self.recv_bw.consume().peek(),
 		}
 	}
 
@@ -1193,8 +1197,8 @@ impl Connection {
 
 		// The loop feeds these across every reconnect, so a consumer's handle survives session churn
 		// (unlike a session's own bandwidth consumer, which dies with the session).
-		let send_bw = Published::default();
-		let recv_bw = Published::default();
+		let send_bw = BandwidthProducer::new();
+		let recv_bw = BandwidthProducer::new();
 		let send_bandwidth = send_bw.weak();
 		let recv_bandwidth = recv_bw.weak();
 		// Holds the estimate passively: only its reservations request it.
@@ -1536,9 +1540,10 @@ impl Connection {
 				Action::Migrating => {
 					left_fallback(&mut probe, &mut fallback);
 					// What the handle published, not what the forward mirrors: a GOAWAY before the
-					// forward first polls still freezes the estimate the connect seeded.
-					let frozen = shared.published();
+					// forward first polls still freezes the estimate the connect seeded. Read after
+					// the forward drops, so the read's demand reaches no session.
 					forward = None;
+					let frozen = shared.published();
 					// One write publishes the predecessor with this status, so a close woken by
 					// it finds the predecessor and honors its handover deadline.
 					if let Some((session, deadline)) = policy.predecessor() {
@@ -1752,33 +1757,6 @@ fn quic_scheme(url: &url::Url) -> bool {
 	matches!(url.scheme(), "http" | "https" | "moqt" | "moql")
 }
 
-/// A persistent estimate the handle reads, remembering the value it last set, since reading
-/// it back through a consumer would itself be demand.
-#[derive(Default)]
-struct Published {
-	producer: BandwidthProducer,
-	last: std::sync::Mutex<Option<moq_net::bandwidth::Rate>>,
-}
-
-impl Published {
-	fn set(&self, rate: Option<moq_net::bandwidth::Rate>) -> moq_net::Result<()> {
-		*self.last.lock().unwrap() = rate;
-		self.producer.set(rate)
-	}
-
-	fn last(&self) -> Option<moq_net::bandwidth::Rate> {
-		*self.last.lock().unwrap()
-	}
-
-	fn weak(&self) -> moq_net::bandwidth::Weak {
-		self.producer.weak()
-	}
-
-	fn demand(&self) -> moq_net::bandwidth::Demand {
-		self.producer.demand()
-	}
-}
-
 /// Mirrors one live session's send and receive estimates into the persistent producers, so
 /// [`Connection`] consumers track the live estimates across the connection.
 ///
@@ -1809,7 +1787,12 @@ struct Mirror {
 }
 
 impl Mirror {
-	fn poll(&mut self, out: &Published, waiter: &kio::Waiter, source: impl FnOnce() -> Option<BandwidthConsumer>) {
+	fn poll(
+		&mut self,
+		out: &BandwidthProducer,
+		waiter: &kio::Waiter,
+		source: impl FnOnce() -> Option<BandwidthConsumer>,
+	) {
 		let demand = self.demand.get_or_insert_with(|| out.demand());
 		// Drain every edge, so `waiter` is armed for the next one. Demand can arrive during
 		// retirement, which the next turn of the loop reports.
@@ -1846,7 +1829,7 @@ impl Mirror {
 ///
 /// A `None` estimate is forwarded but keeps the arm alive: the backend reporting nothing right now
 /// isn't the same as the session ending, and the caller resets `out` to `None` on disconnect anyway.
-fn poll_forward(bw: &mut Option<BandwidthConsumer>, out: &Published, waiter: &kio::Waiter) {
+fn poll_forward(bw: &mut Option<BandwidthConsumer>, out: &BandwidthProducer, waiter: &kio::Waiter) {
 	loop {
 		let Some(consumer) = bw.as_mut() else { return };
 		let Poll::Ready(res) = consumer.poll_changed(waiter) else {
@@ -2036,7 +2019,7 @@ mod tests {
 	#[test]
 	fn poll_forward_mirrors_until_the_source_closes() {
 		let src = BandwidthProducer::new();
-		let out = Published::default();
+		let out = BandwidthProducer::new();
 		let out_rx = out.weak().consume();
 		let waiter = kio::Waiter::noop();
 
@@ -2073,7 +2056,7 @@ mod tests {
 
 	#[test]
 	fn demand_is_forwarded_across_sessions_without_becoming_demand() {
-		let out = Published::default();
+		let out = BandwidthProducer::new();
 		let handle = out.weak();
 		let waiter = kio::Waiter::noop();
 		let first = BandwidthProducer::new();
@@ -2135,7 +2118,7 @@ mod tests {
 			}
 		}
 
-		let out = Published::default();
+		let out = BandwidthProducer::new();
 		out.set(Some(moq_net::bandwidth::Rate::from_bps(123))).unwrap();
 		let demand = Arc::new(Demand {
 			handle: out.weak(),
@@ -2370,8 +2353,8 @@ mod tests {
 	fn shared() -> Shared {
 		Shared {
 			state: kio::Producer::default(),
-			send_bw: Published::default(),
-			recv_bw: Published::default(),
+			send_bw: BandwidthProducer::new(),
+			recv_bw: BandwidthProducer::new(),
 			closed: CloseGuard::default(),
 			auth: moq_net::auth::Tokens::new(Vec::new()).handle(),
 		}
