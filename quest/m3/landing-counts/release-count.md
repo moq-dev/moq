@@ -2,22 +2,27 @@
 
 ## Goal
 
-`release-checks.yml` calls the [batch count](/quest/m3/landing-counts/batch-count.md) suite on a backport's candidate, and on a promotion's or direct cut's (a tag or dispatch) candidate unless a passing count already covers its commit, so a landing no batch has counted is counted before it ships. A regression fails the release check, and the suite's failure files its m0 quest the same way a batch's does.
+A release candidate never ships a `main` landing that no [batch count](/quest/m3/landing-counts/batch-count.md) has counted. `release-checks.yml` runs no count of its own: it finds the newest `main` commit the candidate contains (`git merge-base <candidate> origin/main`), and if the batch checkpoint is behind that commit, it runs the ordinary batch count up to it in Nightly's concurrency group and reports that run's result. A regression fails the release check, and the batch run files its m0 quest as any batch does.
 
 ## Plan
 
-Settled in the [epic](/quest/m3/landing-counts/README.md): the release checks run the count suite over its range.
+Settled in the [epic](/quest/m3/landing-counts/README.md): the release checks have the count suite cover the candidate's landings.
 
-Decided 2026-12-02 (maintainer, `/quest-run`): ✅ count backports, plus promotions and direct cuts that no passing count covers, revising the same day's skip for promotions (rejected: every promotion, since a failed run counted as tested, so a promotion's retry counted an empty range and passed a regression that kixel-ai/quest's red-suites files no m0 quest for when the refusal is blamed on the candidate; skipping promotions and requiring kixel-ai/quest's release-check-target to pin them to a commit whose count passed, since [release checks](/quest/m3/ci/release-checks.md) no longer limits releases to a nightly-green commit, so a promotion queued right after a regression lands could ship uncounted). Found re-reviewing [moq-dev/moq#10141](https://github.com/moq-dev/moq/pull/10141) and [moq-dev/moq#10173](https://github.com/moq-dev/moq/pull/10173).
+Decided 2026-12-06 (maintainer, [comment](https://github.com/moq-dev/moq/pull/10288#issuecomment-7464781668), after `/quest-advice`, superseding the 2026-12-02 decisions to count backports, promotions, and direct cuts over their own ranges): ✅ the release check runs the batch count up to the candidate's merge base with `main`, only when the checkpoint is behind it (rejected: accepting round 6's four findings on per-kind ranges; fixing only the promotion's merge-parent lookup and release-plz PRs; dropping the release count). This deletes the per-kind ranges, the rule that a passing count covering a commit skips it, and the retry that passes rows of an accepted backport regression. A backport's own change is counted where it landed on `main`, and a release-plz PR's merge base is the `main` commit its release last promoted, so neither needs a range of its own.
 
-- A backport's candidate is on `release`, not `main`. Its range is the previous release's commit to the candidate. A backport's m0 quest names its base, candidate, and the rows that rose. When the maintainer accepts the regression by deleting that quest with the decision recorded, a retry passes those rows unless one rose further over the same base; any other row still fails. Without that, every retry would compare against the same base and fail forever.
-- A promotion's or direct cut's candidate is a commit on `main`'s first-parent history. A passing count whose range ends at or after the candidate and starts before it covers it, and the count is skipped. Otherwise its range runs from the newest passing count at or before the candidate to the candidate. A tag on an older commit is never compared against counts that later landings lowered.
-- A release-check run records counts for its candidate but never moves the batch checkpoint, so the checkpoint stays one series of batch runs on `main`'s first-parent history (a backport's run is on `release`, which a batch must never bisect through). The batch checkpoint advances past a red batch run only once that run's m0 quest is on `main`, so a red run never counts as tested before the m0 gate can see it.
-- The range is usually empty or a few landings, which keeps the suite inside the release checks' 20-minute target. A range that selects everything (a toolchain or pin bump) takes longer. Record its time in [release-checks-fast](/quest/m3/ci/release-checks-fast.md)'s table rather than leaving it out.
+- **Merge base.** A promotion or cut is a merge commit on `release` whose second parent is the `main` commit it promotes, a backport sits on `release` above the last promotion, and a direct cut's tag is on `main` itself, so `git merge-base` names the right `main` commit for each without branching on kind. The batch run's range ends there, on `main`'s first-parent history, so a bisect never walks `release`.
+- **Checkpoint.** The batch run is an ordinary batch: it counts from the suite's newest tested run, moves the checkpoint, and is held to the batch count's rule that a red run counts as tested only once its m0 quest is on `main`. When the checkpoint already covers the merge base, the check passes without running the suite. An open m0 quest, not a red run, is what holds the release.
+- **Concurrency.** The run joins Nightly's concurrency group (`cancel-in-progress: false`), so it never counts a range a scheduled batch is counting at the same time, and the next scheduled batch counts only what landed after it.
+- **Time.** The range is usually empty or a few landings, which keeps the check inside the release checks' 20-minute target. A range that selects everything (a toolchain or pin bump) takes longer. Record its time in [release-checks-fast](/quest/m3/ci/release-checks-fast.md)'s table rather than leaving it out.
+- **Backports.** Add a line to [RELEASE.md](/RELEASE.md)'s backport rule when this lands: queue a backport's port into `release` only after the batch that counts its `main` landing has run, so a regression it brings is filed in m0 before the port can ship.
 
 Public API: none. Wire: none.
 
+## Waiting
+
+- kixel-ai/quest: [kixel-ai/quest#1489](https://github.com/kixel-ai/quest/issues/1489) lands, so the shared batch step runs on a named `main` commit, counts that run as tested, and files its red suites as from a scheduled run; today it tests only `main`'s tip and counts only `schedule` runs. Check that the issue is closed and that `quest/m0/ci/nightly-batch.md` and `quest/m0/ci/red-suites.md` there describe it.
+
 ## Required
 
-- [Every release candidate runs moq's release checks](/quest/m3/ci/release-checks.md) - creates `release-checks.yml`, which calls this suite
-- [Nightly batches count each range and bisect a regression to its landing](/quest/m3/landing-counts/batch-count.md) - the suite it calls
+- [Every release candidate runs moq's release checks](/quest/m3/ci/release-checks.md) - creates `release-checks.yml`, which runs this count
+- [Nightly batches count each range and bisect a regression to its landing](/quest/m3/landing-counts/batch-count.md) - the batch count it runs

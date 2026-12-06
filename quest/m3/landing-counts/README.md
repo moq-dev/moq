@@ -2,13 +2,14 @@
 
 ## Goal
 
-Each six-hour Nightly batch range of Rust landings on `main` gets exact swole instruction counts from a batch suite, comparing the range's head against its base. A net rise over 1% across the range is bisected to the PR that landed it and filed as an m0 quest. Rises that offset within one range are not caught. Anything in m0 blocks every release, so the regression either gets fixed, or a maintainer accepts it by deleting the quest with the decision recorded. The release checks run the same suite over the landings no batch has counted yet, so nothing ships uncounted.
+Each six-hour Nightly batch range of Rust landings on `main` gets exact swole instruction counts from a batch suite, comparing the range's head against its base. A net rise over 1% across the range is bisected to the PR that landed it and filed as an m0 quest. Rises that offset within one range are not caught. Anything in m0 blocks every release, so the regression either gets fixed, or a maintainer accepts it by deleting the quest with the decision recorded. A release check has a batch count the candidate's `main` landings that no batch has counted yet, so nothing ships uncounted.
 
 Non-goals:
 
 - Counting in the merge queue. A count is not worth holding a landing, but it is worth holding a deploy.
 - Hardware counters or wall-clock timing per landing. Byte-identical binaries differ by up to about 9% in cycles per instruction, from where the binary's pages land ([moq-dev/moq#10021 comment](https://github.com/moq-dev/moq/pull/10021#issuecomment-7297240993)). Nightly's paired timing stays weekly signal.
 - Benches swole cannot count exactly (threaded, I/O). Triage bisects those locally with `swole bisect`.
+- A rise at a release's own commit that a later landing in the same batch range offsets. A batch compares only its range's ends, so once a batch has counted past a cut's commit, a row that rose there and fell back by the batch's head passes, and the cut ships the rise. This is the per-range promise applied to releases (decided 2026-12-06, [comment](https://github.com/moq-dev/moq/pull/10288#issuecomment-7464781668)).
 
 ## Plan
 
@@ -16,7 +17,7 @@ Decided 2026-12-01 (maintainer, `/quest-plan` of "how useful is swole, and can i
 
 - ✅ Count in Nightly and block deploys, not merges (rejected: counting in the merge queue, first in the required `build` job and then as a separate queue job, since a count is "not worth blocking a merge to main, but it is worth blocking a deploy"; a post-merge job on a hosted runner, which builds cold; scoping this to kuic in [moq-dev/moq#10021](https://github.com/moq-dev/moq/pull/10021); dropping it).
 - ✅ The count is a `batch`-tier suite of the 6-hour [Nightly batches](/quest/m3/ci/nightly-batch.md), first planned in [moq-dev/moq#10094](https://github.com/moq-dev/moq/pull/10094). It bisects inside its range to name the landing (rejected: the weekly tier #10094 planned, whose week-long range needs a long bisect). This supersedes #10094's placement of Instructions under `weekly`.
-- ✅ The release checks also run the count suite, over its range up to the candidate (rejected: batch only, which can ship the last six hours' landings uncounted).
+- ✅ The release checks also run the count suite, over its range up to the candidate (rejected: batch only, which can ship the last six hours' landings uncounted). Revised 2026-12-06: the release check runs an ordinary batch count up to the candidate's merge base with `main` when the checkpoint is behind it ([release count](/quest/m3/landing-counts/release-count.md)).
 - Decided 2026-12-02 (maintainer, `/quest-run`): ✅ the guarantee is per six-hour range, and the Goal says so (rejected: per landing, counting every adjacent pair, which multiplies the count's cost by the range's landing count). Found re-reviewing [moq-dev/moq#10141](https://github.com/moq-dev/moq/pull/10141): a -5% landing followed by +4.2% in one range nets out and is never filed.
 - ✅ A quest is filed when any exact row rises more than 1%, or a sampled row rises beyond its spread (rejected: any increase, since most hot-path landings would file a quest only to accept it; per-crate bounds in a config file nobody keeps current).
 - ✅ A count that fails (a bench that won't build, a swole error) fails the suite like any other suite failure.
