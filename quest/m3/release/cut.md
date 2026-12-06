@@ -191,10 +191,9 @@ Each run follows its kind (matching the `additive`, `api`, and `wire` phases in
 - **API or wire** (`phase = "api"` or `phase = "wire"`, carrying m3 work): first
   re-create the [API shape review](https://github.com/moq-dev/moq/blob/ee835bbcde6de70c1da077e6c79134ff5131bce6/quest/m3/release/api-review.md), the
   [feature review](https://github.com/moq-dev/moq/blob/ee835bbcde6de70c1da077e6c79134ff5131bce6/quest/m3/release/feature-review.md), the [Cargo feature
-  review](https://github.com/moq-dev/moq/blob/ee835bbcde6de70c1da077e6c79134ff5131bce6/quest/m3/release/feature-flags.md) (their last versions, deleted by the
-  2026-12-05 decision below), and the [migration
-  audit](/quest/m3/release/migrate-audit.md) in m1's release epic, each keeping
-  its Goal and recurrence paragraph, scoped to what changed since the last
+  review](https://github.com/moq-dev/moq/blob/ee835bbcde6de70c1da077e6c79134ff5131bce6/quest/m3/release/feature-flags.md) (their last versions, deleted 2026-12-05),
+  and the [migration audit](/quest/m3/release/migrate-audit.md) in m1's release
+  epic, each keeping its recurrence paragraph, with its Goal rescoped to what changed since the last
   breaking cut and requiring nothing, and add them to the cut's `Required`.
   Then advance the shared minor with `just version`.
 - **Cycle cut (wire/breaking)**, which ends the cycle: finalize any unpublished
