@@ -124,6 +124,7 @@ test:
     slot; run python3 sh/rs/config.test.py & pids+=($!)
     slot; run python3 sh/rs/hakari.test.py & pids+=($!)
     slot; run python3 sh/rs/arch.test.py & pids+=($!)
+    slot; run python3 sh/parity.test.py & pids+=($!)
     slot; run python3 sh/rs/test-lints.test.py & pids+=($!)
     slot; run python3 sh/js/install.test.py & pids+=($!)
     slot; run python3 sh/js/workspace.test.py & pids+=($!)

@@ -95,4 +95,39 @@ describe("sideEffectLeaks", () => {
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});
+
+	/** A package whose main entry imports `./src/helper.ts`, with `helper` as its source. */
+	function leaks(helper: string, sideEffects = ["./src/element.ts"]): string[] {
+		const dir = mkdtempSync(join(tmpdir(), "moq-deps-test-"));
+		try {
+			mkdirSync(join(dir, "src"));
+			writeFileSync(join(dir, "src/index.ts"), 'export * from "./helper.ts";\n');
+			writeFileSync(join(dir, "src/helper.ts"), helper);
+			writeFileSync(join(dir, "src/element.ts"), "export type T = 1;\nexport const el = 1;\n");
+			return sideEffectLeaks(dir, { exports: { ".": "./src/index.ts" }, sideEffects });
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}
+
+	test("skips declarations whose every specifier is type-only", () => {
+		expect(leaks('export { type T } from "./element.ts";\nimport { type T as U } from "./element.ts";\n')).toEqual(
+			[],
+		);
+		expect(leaks('export { type T, el } from "./element.ts";\n')).toEqual(["src/helper.ts -> src/element.ts"]);
+	});
+
+	test("resolves a .js specifier to its TypeScript source", () => {
+		expect(leaks('import "./element.js";\n')).toEqual(["src/helper.ts -> src/element.ts"]);
+	});
+
+	test("reports relative imports it cannot resolve", () => {
+		expect(leaks('import "./missing.ts";\n')).toEqual(["src/helper.ts imports unresolved ./missing.ts"]);
+	});
+
+	test("rejects glob sideEffects entries", () => {
+		expect(leaks("export const ok = 1;\n", ["./src/*.ts"])).toEqual([
+			"sideEffects entry ./src/*.ts is a glob; list each file",
+		]);
+	});
 });

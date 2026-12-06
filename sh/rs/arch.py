@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Enforce Rust crate boundaries, naming, Verus manifest sync, and auth Scope wire parity.
+"""Enforce Rust crate boundaries, naming, and Verus manifest sync.
 
 Run from `just rs lint`.
 """
@@ -24,15 +24,18 @@ QUIC_DEP_ALLOWLIST = {
 
 FORBIDDEN_QUIC_PREFIXES = ("quinn", "noq", "web-transport")
 
-# moq-relay is media-agnostic: payload and media logic belong in gateways or moq-mux.
-MEDIA_CRATES = {
-    "hang",
-    "moq-audio",
-    "moq-loc",
-    "moq-msf",
-    "moq-mux",
-    "moq-transcode",
-    "moq-video",
+# moq-relay is media-agnostic: payload and media logic belong in gateways or moq-mux, so
+# it builds on these workspace crates only (dev-dependencies such as test harnesses aside).
+RELAY_DEP_ALLOWLIST = {
+    "kio",
+    "kuic",
+    "kuic-sock",
+    "moq-auth",
+    "moq-net",
+    "moq-stats",
+    "moq-tokio",
+    "moq-uring",
+    "qmux",
 }
 
 # Verus proof workspaces mirror their parent crate's non-optional dependencies.
@@ -44,40 +47,6 @@ VERUS_PAIRS = (
 TOKIO_CALL = re.compile(r"\btokio::")
 
 
-def _rust_struct_fields(source: str, struct_name: str) -> set[str] | None:
-    match = re.search(rf"pub(?:\(crate\))?\s+struct\s+{re.escape(struct_name)}\s*\{{([^}}]*)\}}", source, re.S)
-    if not match:
-        return None
-    fields: set[str] = set()
-    for line in match.group(1).splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("//") or stripped.startswith("#"):
-            continue
-        m = re.match(r"(?:pub(?:\([^)]*\))?\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*:", stripped)
-        if m:
-            fields.add(m.group(1))
-    return fields
-
-
-def _ts_scope_schema_fields(source: str) -> set[str] | None:
-    match = re.search(
-        r"export\s+const\s+ScopeSchema\b.*?z\.strictObject\(\s*\{(.*?)\}\s*\)",
-        source,
-        re.S,
-    )
-    if not match:
-        return None
-    fields: set[str] = set()
-    for line in match.group(1).splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("//") or stripped.startswith("/*") or stripped.startswith("*"):
-            continue
-        m = re.match(r"([a-zA-Z_][a-zA-Z0-9_]*)\s*:", stripped)
-        if m:
-            fields.add(m.group(1))
-    return fields
-
-
 def _dep_tables(manifest: dict) -> dict[str, dict]:
     """Each dependency table keyed by its target (`""` for plain `[dependencies]`)."""
     tables = {"": manifest.get("dependencies", {})}
@@ -85,6 +54,10 @@ def _dep_tables(manifest: dict) -> dict[str, dict]:
         if "dependencies" in spec:
             tables[target] = spec["dependencies"]
     return tables
+
+
+def _optional(spec) -> bool:
+    return isinstance(spec, dict) and bool(spec.get("optional"))
 
 
 def _effective(name: str, spec, workspace_deps: dict) -> dict:
@@ -119,12 +92,10 @@ def verus_sync(root: Path) -> list[str]:
         verus_tables = _dep_tables(tomllib.loads(verus_path.read_text()))
         for target in sorted(set(main_tables) | set(verus_tables)):
             where = f" ({target})" if target else ""
-            required = {
-                name: spec
-                for name, spec in main_tables.get(target, {}).items()
-                if not (isinstance(spec, dict) and spec.get("optional"))
-            }
+            required = {name: spec for name, spec in main_tables.get(target, {}).items() if not _optional(spec)}
             actual = {name: spec for name, spec in verus_tables.get(target, {}).items() if name != "vstd"}
+            if optional := sorted(name for name in set(required) & set(actual) if _optional(actual[name])):
+                errors.append(f"{verus_rel}{where}: optional dependencies {main_rel} requires: {', '.join(optional)}")
             if missing := sorted(set(required) - set(actual)):
                 errors.append(f"{verus_rel}{where}: missing dependencies from {main_rel}: {', '.join(missing)}")
             if extra := sorted(set(actual) - set(required)):
@@ -134,34 +105,6 @@ def verus_sync(root: Path) -> list[str]:
                 have = _effective(name, actual[name], workspace_deps)
                 if want != have:
                     errors.append(f"{verus_rel}{where}: `{name}` builds with {have}, but {main_rel} with {want}")
-    return errors
-
-
-def scope_parity(root: Path) -> list[str]:
-    """Rust moq-auth wire::Scope and JS @moq/auth ScopeSchema expose the same wire JSON fields."""
-    errors: list[str] = []
-    rs_wire = root / "rs/moq-auth/src/wire.rs"
-    js_claims = root / "js/auth/src/claims.ts"
-    rs_fields = _rust_struct_fields(rs_wire.read_text(), "Scope") if rs_wire.is_file() else None
-    js_fields = _ts_scope_schema_fields(js_claims.read_text()) if js_claims.is_file() else None
-    if rs_fields is None:
-        errors.append("rs/moq-auth/src/wire.rs: could not locate `struct Scope` for JS wire parity check")
-    elif js_fields is None:
-        errors.append("js/auth/src/claims.ts: could not locate `ScopeSchema` strictObject for Rust wire parity check")
-    else:
-        rs_only = sorted(rs_fields - js_fields)
-        js_only = sorted(js_fields - rs_fields)
-        if rs_only:
-            errors.append(
-                "moq-auth/js-auth Scope wire drift: Rust wire::Scope has fields missing from "
-                f"js/auth ScopeSchema: {', '.join(rs_only)}"
-            )
-        if js_only:
-            errors.append(
-                "moq-auth/js-auth Scope wire drift: js/auth ScopeSchema has fields missing from "
-                f"Rust wire::Scope: {', '.join(js_only)}"
-            )
-
     return errors
 
 
@@ -178,6 +121,7 @@ def check(root: Path = ROOT) -> list[str]:
         ).stdout
     )
 
+    members = {pkg["name"] for pkg in metadata["packages"]}
     for pkg in metadata["packages"]:
         name = pkg["name"]
 
@@ -200,8 +144,11 @@ def check(root: Path = ROOT) -> list[str]:
                 errors.append(f"{name}: must remain MoQ-agnostic; cannot depend on `{dep_name}`")
 
             # moq-relay is media-agnostic.
-            if name == "moq-relay" and dep_name in MEDIA_CRATES:
-                errors.append(f"moq-relay: must remain media-agnostic; cannot depend on `{dep_name}`")
+            if name == "moq-relay" and kind != "dev" and dep_name in members and dep_name not in RELAY_DEP_ALLOWLIST:
+                errors.append(
+                    f"moq-relay: `{dep_name}` is not in RELAY_DEP_ALLOWLIST; "
+                    "media logic belongs in a gateway or moq-mux"
+                )
 
             # moq-net library stays runtime-agnostic (no normal tokio dependency).
             if name == "moq-net" and kind is None and (dep_name == "tokio" or dep_name.startswith("tokio-")):
@@ -222,13 +169,11 @@ def check(root: Path = ROOT) -> list[str]:
                     errors.append(f"{rel}:{lineno}: moq-net library/unit tests must not call `tokio::`; use kio")
 
     errors.extend(verus_sync(root))
-    errors.extend(scope_parity(root))
     return errors
 
 
 def main() -> int:
-    # `--scope` runs only the auth Scope parity, for the JS checks that skip the Rust lint.
-    errors = scope_parity(ROOT) if sys.argv[1:] == ["--scope"] else check()
+    errors = check()
     if errors:
         for err in errors:
             print(f"error: {err}", file=sys.stderr)

@@ -69,6 +69,14 @@ function literal(value: unknown): string | undefined {
 	return typeof cooked === "string" ? cooked : undefined;
 }
 
+function typeOnly(specifiers: unknown): boolean {
+	return (
+		Array.isArray(specifiers) &&
+		specifiers.length > 0 &&
+		specifiers.every((spec) => node(spec) && (spec.importKind === "type" || spec.exportKind === "type"))
+	);
+}
+
 function visit(value: unknown, found: string[], types: boolean) {
 	if (Array.isArray(value)) {
 		for (const child of value) visit(child, found, types);
@@ -77,6 +85,8 @@ function visit(value: unknown, found: string[], types: boolean) {
 	if (!node(value)) return;
 	// TypeScript erases type-only imports and exports, so they evaluate nothing.
 	if (!types && (value.importKind === "type" || value.exportKind === "type" || value.type === "TSImportType")) return;
+	// Without `verbatimModuleSyntax`, a declaration whose every specifier is `type` is erased too.
+	if (!types && typeOnly(value.specifiers)) return;
 
 	if (
 		value.type === "ImportDeclaration" ||
@@ -149,24 +159,29 @@ function preloaded(dir: string): boolean {
 	return (Array.isArray(preload) ? preload : [preload]).some((entry) => resolve(dir, entry) === PRELOAD);
 }
 
-/** Resolve a local relative import specifier to an existing file on disk. */
+/** Resolve a relative import specifier to an existing file on disk, as Bun and TypeScript do. */
 function resolveLocal(fromFile: string, specifier: string): string | undefined {
-	if (!specifier.startsWith(".")) return undefined;
 	const base = resolve(dirname(fromFile), specifier);
+	// A `.js` specifier names the TypeScript source it compiles from.
+	const source = base.endsWith(".js") ? base.slice(0, -3) : undefined;
 	const candidates = [
 		base,
 		`${base}.ts`,
 		`${base}.tsx`,
 		`${base}.js`,
+		...(source ? [`${source}.ts`, `${source}.tsx`] : []),
 		join(base, "index.ts"),
 		join(base, "index.tsx"),
 	];
 	return candidates.find((candidate) => existsSync(candidate) && statSync(candidate).isFile());
 }
 
-/** Return any side-effectful files reachable from the package's main `.` entry. */
+/** Side-effectful files reachable from the package's main `.` entry, and anything stopping the walk. */
 export function sideEffectLeaks(dir: string, pkg: Manifest): string[] {
 	if (!Array.isArray(pkg.sideEffects) || pkg.sideEffects.length === 0) return [];
+	// The walk compares resolved files, so it cannot follow a pattern; fail rather than skip one.
+	const globs = pkg.sideEffects.filter((file) => /[*?[\]{}]/.test(file));
+	if (globs.length > 0) return globs.map((file) => `sideEffects entry ${file} is a glob; list each file`);
 	const entryRel = pkg.exports?.["."];
 	if (entryRel === undefined) return [];
 	// The walk needs one source file to start from; fail rather than skip a shape it cannot follow.
@@ -188,9 +203,15 @@ export function sideEffectLeaks(dir: string, pkg: Manifest): string[] {
 		seen.add(current);
 
 		for (const specifier of specifiers(readFileSync(current, "utf8"), false)) {
-			const target = resolveLocal(current, specifier);
-			if (!target) continue;
-			if (forbidden.has(target)) {
+			// Packages are checked as dependencies; only the package's own files can leak here.
+			if (!specifier.startsWith(".")) continue;
+			const [path, query] = specifier.split("?", 2);
+			const target = resolveLocal(current, path);
+			if (!target) {
+				leaks.add(`${relative(dir, current)} imports unresolved ${specifier}`);
+			} else if (query !== undefined) {
+				// A query import (`?worklet`) loads the file as a separate asset, evaluating nothing here.
+			} else if (forbidden.has(target)) {
 				leaks.add(`${relative(dir, current)} -> ${relative(dir, target)}`);
 			} else if (!seen.has(target)) {
 				queue.push(target);
@@ -242,7 +263,7 @@ function main() {
 		]);
 
 		for (const leak of sideEffectLeaks(dir, pkg)) {
-			problems.add(`${workspace}: main entry reaches side-effectful module (${leak})`);
+			problems.add(`${workspace}: main entry side-effect check: ${leak}`);
 		}
 
 		for (const file of sources(dir)) {

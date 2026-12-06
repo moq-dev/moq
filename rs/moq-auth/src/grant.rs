@@ -23,9 +23,8 @@ pub(crate) const MIN_REVALIDATE: Duration = Duration::from_secs(1);
 ///
 /// Each prefix is written as the subtree pattern a relay before 0.22 reads (`alice/**`,
 /// `**`), and read back alike, as [`Claims`](crate::Claims) are.
-///
-/// Keep `Grant` scoped to session access, lease bounds, quotas, peer trust role, and
-/// stats/billing attribution; do not add routing cost, transport keep-alive, or liveness tuning.
+// `Grant` carries session access (`publish` with its `exclude_hidden`, `subscribe`, `root`, `mounts`), lease bounds (`expires`, `revalidate`), quotas (`rate`), peer trust role (`link`), and stats/billing attribution (`tier`, `label`).
+// Do not add routing cost, transport keep-alive or liveness tuning, or other non-auth controls to `Grant`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(try_from = "crate::wire::Object<crate::wire::Grant>", into = "crate::wire::Grant")]
 #[non_exhaustive]
