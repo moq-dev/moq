@@ -43,6 +43,114 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from groups, never move `largest`, and reach a subscription from its first
   `recv_datagram` on. See `MIGRATE.md`.
 
+## [0.4.29](https://github.com/moq-dev/moq/compare/moq-ffi-v0.4.28...moq-ffi-v0.4.29) - 2026-12-01
+
+### Other
+
+- updated the following local packages: moq-video
+
+## [0.4.28](https://github.com/moq-dev/moq/compare/moq-ffi-v0.4.27...moq-ffi-v0.4.28) - 2026-11-23
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-tokio, moq-json, moq-mux, moq-audio, moq-video
+
+## [0.4.27](https://github.com/moq-dev/moq/compare/moq-ffi-v0.4.26...moq-ffi-v0.4.27) - 2026-11-15
+
+### Other
+
+- updated the following local packages: moq-tokio
+
+## [0.4.26](https://github.com/moq-dev/moq/compare/moq-ffi-v0.4.25...moq-ffi-v0.4.26) - 2026-11-12
+
+### Fixed
+
+- Go module static libraries no longer embed LLVM bitcode, which newer Go cgo toolchains reject ([#8585](https://github.com/moq-dev/moq/pull/8585))
+
+## [0.4.25](https://github.com/moq-dev/moq/compare/moq-ffi-v0.4.24...moq-ffi-v0.4.25) - 2026-11-11
+
+### Other
+
+- updated the following local packages: moq-net, moq-tokio, moq-json, hang, moq-mux, moq-audio, moq-video
+
+## [0.4.24](https://github.com/moq-dev/moq/compare/moq-ffi-v0.4.23...moq-ffi-v0.4.24) - 2026-11-08
+
+### Other
+
+- updated the following local packages: moq-net, moq-json, hang, moq-mux, moq-tokio, moq-audio, moq-video
+
+## [0.4.23](https://github.com/moq-dev/moq/compare/moq-ffi-v0.4.22...moq-ffi-v0.4.23) - 2026-11-05
+
+### Other
+
+- updated the following local packages: moq-net, moq-json, hang, moq-mux, moq-tokio, moq-audio, moq-video
+
+## [0.4.22](https://github.com/moq-dev/moq/compare/moq-ffi-v0.4.21...moq-ffi-v0.4.22) - 2026-11-03
+
+### Other
+
+- updated the following local packages: moq-net, moq-tokio, moq-json, hang, moq-mux, moq-audio, moq-video
+
+## [0.4.21](https://github.com/moq-dev/moq/compare/moq-ffi-v0.4.20...moq-ffi-v0.4.21) - 2026-11-03
+
+### Other
+
+- updated the following local packages: kio, moq-net, moq-mux, moq-tokio, moq-json, hang, moq-audio, moq-video
+
+## [0.4.20](https://github.com/moq-dev/moq/compare/moq-ffi-v0.4.19...moq-ffi-v0.4.20) - 2026-10-30
+
+### Other
+
+- updated the following local packages: moq-net, moq-mux, moq-tokio, moq-json, hang, moq-audio, moq-video
+
+## [0.4.19](https://github.com/moq-dev/moq/compare/moq-ffi-v0.4.18...moq-ffi-v0.4.19) - 2026-10-28
+
+### Added
+
+- *(ffi)* add an async MoqSession.drain()
+
+### Other
+
+- share default FFI artifacts across Go, Kotlin and Swift ([#5549](https://github.com/moq-dev/moq/pull/5549))
+- Merge pull request #6642 from moq-dev/fix/release-ffi-drain
+- *(ffi)* say IETF sessions close without draining on release
+
+## [0.4.18](https://github.com/moq-dev/moq/compare/moq-ffi-v0.4.17...moq-ffi-v0.4.18) - 2026-10-22
+
+### Fixed
+
+- *(ffi)* preserve cancelled reads and accepts on release ([#6355](https://github.com/moq-dev/moq/pull/6355))
+
+## [0.4.17](https://github.com/moq-dev/moq/compare/moq-ffi-v0.4.16...moq-ffi-v0.4.17) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net, moq-json, hang, moq-mux, moq-tokio, moq-audio, moq-video
+
+## [0.4.16](https://github.com/moq-dev/moq/compare/moq-ffi-v0.4.15...moq-ffi-v0.4.16) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net, moq-json, hang, moq-mux, moq-tokio, moq-audio, moq-video
+
+## [0.4.15](https://github.com/moq-dev/moq/compare/moq-ffi-v0.4.14...moq-ffi-v0.4.15) - 2026-10-14
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux, moq-tokio, moq-json, moq-audio, moq-video
+
+## [0.4.14](https://github.com/moq-dev/moq/compare/moq-ffi-v0.4.13...moq-ffi-v0.4.14) - 2026-10-13
+
+### Other
+
+- updated the following local packages: moq-net, moq-json, hang, moq-mux, moq-tokio, moq-audio, moq-video
+
+## [0.4.13](https://github.com/moq-dev/moq/compare/moq-ffi-v0.4.12...moq-ffi-v0.4.13) - 2026-10-11
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux, moq-tokio, moq-json, moq-audio, moq-video
+
 ## [0.4.12](https://github.com/moq-dev/moq/compare/moq-ffi-v0.4.11...moq-ffi-v0.4.12) - 2026-10-06
 
 ### Other
