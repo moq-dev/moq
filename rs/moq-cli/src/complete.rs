@@ -408,7 +408,10 @@ mod tests {
 					Some(r"C:\Program Files\Mozilla Firefox\firefox.exe")
 				),
 				("'it''s'", Some("it's")),
-				("'C:\\O\u{2019}\u{2019}Neil\\tone.exe'", Some("C:\\O\u{2019}Neil\\tone.exe")),
+				(
+					"'C:\\O\u{2019}\u{2019}Neil\\tone.exe'",
+					Some("C:\\O\u{2019}Neil\\tone.exe")
+				),
 				(
 					"'\u{2018}\u{2018}a\u{201A}\u{201A}b\u{201B}\u{201B}'",
 					Some("\u{2018}a\u{201A}b\u{201B}")

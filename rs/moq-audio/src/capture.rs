@@ -149,6 +149,7 @@ impl Samples {
 		Self {
 			data,
 			gap,
+			dropped_samples: 0,
 			captured,
 			recycle: None,
 		}
