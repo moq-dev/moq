@@ -424,7 +424,10 @@ async function play(initial: Delay, buffered = false, cmaf = false) {
 			producer.removeTrack("audio");
 			track = publish();
 		},
-		finishTrack: () => track.finish(),
+		finishTrack: () => {
+			track.finish();
+			finish();
+		},
 		queued,
 		enabled,
 		decoding,
@@ -978,19 +981,37 @@ describe("Decoder across a rendition's absence", () => {
 		}
 	});
 
-	it("drains the decoded tail if the track finishes before catalog withdrawal", async () => {
-		const playback = await play(Duration.millis(100));
+	it.each([false, true])("drains a finished track withdrawn with coalescing=%s", async (coalesced) => {
+		const playback = await play(Duration.millis(100), true);
 		try {
 			await playback.play(12);
 			const [ring] = playback.rings();
 			expect(ring.read([new Float32Array(128), new Float32Array(128)])).toBe(128);
-			// The track has reached its end. The mocked container still has a read parked.
+			for (let i = 0; i < 12; i++) playback.push(frame());
+			await playback.caughtUp();
+			const last = frameTimestamp;
+			expect(audioInputs).not.toContain(last);
 			playback.finishTrack();
-			playback.remove();
-			await waitFor(playback.track, (value) => value === undefined);
+			if (coalesced) playback.successor();
+			else playback.remove();
+			await waitFor(playback.track, (value) => value === (coalesced ? "audio-2" : undefined));
 			await yieldNow();
 			expect(playback.resets()).toBe(0);
-			expect(drain(ring)).toBeGreaterThan(0);
+			expect(playback.codecs()).toBe(1);
+			expect(await playOut(ring)).toBeGreaterThan(0);
+			expect(playback.inserted()).toContain(last);
+			expect(ring.end).toBe(last + 20_000);
+			if (coalesced) {
+				await waitFor(playback.codecs, (value) => value === 2);
+				const before = playback.inserted().length;
+				// A buffered subscription needs to run past the 100ms floor before decoding.
+				const timestamps = await playback.play(7);
+				await waitFor(
+					() => playback.inserted().length,
+					(value) => value > before,
+				);
+				expect(playback.inserted()[before]).toBe(timestamps[0]);
+			}
 		} finally {
 			playback.close();
 		}
@@ -2211,6 +2232,7 @@ it("a rejected audio support probe does not leave buffered video waiting on a pe
 		broadcast: {
 			in: { enabled: new Signal(true), name: new Signal(Moq.Path.from("watched")) },
 			out: {
+				active: new Signal(undefined),
 				catalog: new Signal({
 					audio: {
 						renditions: {
