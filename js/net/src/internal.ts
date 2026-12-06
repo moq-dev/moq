@@ -13,7 +13,7 @@ import type * as datagram from "./datagram.ts";
 import type { Delivered, Judged } from "./delivered.ts";
 import type { Edit, Prefs, Subscriptions } from "./demand.ts";
 import { NotFound, StreamCode, StreamError, toStreamCode } from "./error.ts";
-import type { Consumer as FrameConsumer, Producer as FrameProducer } from "./frame.ts";
+import type { Consumer as FrameConsumer } from "./frame.ts";
 import type { Frame, Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import { isAnonymous, type WireRoute } from "./hop.ts";
 import * as Identity from "./identity.ts";

@@ -3981,7 +3981,9 @@ impl Handle {
 	/// with the cause. Finishing alone does not end it.
 	// Sessions and track scans watch for an abort that frees a group, finished or not.
 	pub(crate) fn poll_aborted(&self, waiter: &kio::Waiter) -> Poll<Error> {
-		self.state.poll_closed(waiter).map(|()| self.state.read().abort_reason())
+		self.state
+			.poll_closed(waiter)
+			.map(|()| self.state.read().abort_reason())
 	}
 
 	/// Watch reader demand without keeping the group alive.

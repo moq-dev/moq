@@ -300,7 +300,11 @@ impl Wakes {
 			self.landing_waiters.store(false, Ordering::Relaxed);
 			std::mem::take(&mut *parked)
 		};
-		let lists = parked.deadlines.lists.into_values().chain(parked.landings.into_values());
+		let lists = parked
+			.deadlines
+			.lists
+			.into_values()
+			.chain(parked.landings.into_values());
 		let lists = lists
 			.chain(parked.held.lists.into_values())
 			.chain(parked.wall.lists.into_values())
