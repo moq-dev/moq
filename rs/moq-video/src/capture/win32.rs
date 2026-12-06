@@ -1474,13 +1474,13 @@ mod tests {
 		let pid = child.id();
 		let desktop = until(&mut watch, "Character Map and Calculator listed", |desktop| {
 			let spawned = windows_of(pid);
-			desktop
-				.windows
-				.iter()
-				.any(|window| spawned.iter().any(|handle| window.id == format!("window:{}", handle.0 as usize)))
-				&& [charmap, CALCULATOR]
+			desktop.windows.iter().any(|window| {
+				spawned
 					.iter()
-					.all(|app| desktop.apps.iter().any(|listed| listed.id.eq_ignore_ascii_case(app)))
+					.any(|handle| window.id == format!("window:{}", handle.0 as usize))
+			}) && [charmap, CALCULATOR]
+				.iter()
+				.all(|app| desktop.apps.iter().any(|listed| listed.id.eq_ignore_ascii_case(app)))
 		})
 		.await;
 
