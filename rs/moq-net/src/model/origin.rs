@@ -5934,7 +5934,9 @@ impl kio::Task for FrontServe {
 					let released = renewals.load(Ordering::Acquire) != asked_renewals;
 					let result = match result {
 						_ if released => Err(Error::Stream(crate::StreamError::Unroutable)),
-						Ok(_) if self.alternate_stale(route, &asked) => Err(Error::Stream(crate::StreamError::Unroutable)),
+						Ok(_) if self.alternate_stale(route, &asked) => {
+							Err(Error::Stream(crate::StreamError::Unroutable))
+						}
 						Ok(source) => Ok(self.register(source, asked)),
 						Err(err) => Err(err),
 					};
