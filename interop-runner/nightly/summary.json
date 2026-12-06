@@ -1,17 +1,6 @@
 {
   "runs": [
     {
-      "client": "moq-mbt",
-      "relay": "moq-dev-rs",
-      "version": "draft-18",
-      "classification": "at",
-      "mode": "docker",
-      "target": "moq-interop-relay:local",
-      "status": "fail",
-      "exit_code": 2,
-      "negotiated_versions": []
-    },
-    {
       "client": "moq-rs-draft-18",
       "relay": "moq-dev-rs",
       "version": "draft-18",
@@ -121,6 +110,17 @@
       "target": "moq-interop-relay:local",
       "status": "pass",
       "exit_code": 0,
+      "negotiated_versions": []
+    },
+    {
+      "client": "moq-mbt",
+      "relay": "moq-dev-rs",
+      "version": "draft-22",
+      "classification": "ahead",
+      "mode": "docker",
+      "target": "moq-interop-relay:local",
+      "status": "fail",
+      "exit_code": 2,
       "negotiated_versions": []
     },
     {
@@ -469,5 +469,5 @@
     }
   ],
   "target_version": "draft-18",
-  "timestamp": "2026-12-05T17:09:24Z"
+  "timestamp": "2026-12-06T17:16:03Z"
 }
