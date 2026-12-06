@@ -486,6 +486,15 @@ impl Serving {
 		self.shutdown.drain(session, counted).await;
 	}
 
+	/// Move `session` to a fresh one as a shutdown drains it, with a GOAWAY back to
+	/// this relay and the same deadline, while the relay keeps running: the shutdown's
+	/// deadline once one started, else [`drain_timeout`](Observer::drain_timeout) from
+	/// now. Not counted as draining, so a later shutdown's [`Drained`] reports only
+	/// what the shutdown itself moved.
+	pub(crate) async fn reconnect(&self, session: &moq_net::Session) {
+		self.shutdown.drain(session, false).await;
+	}
+
 	/// Drain a cluster link this relay dialed; see [`Observer::drain_link`].
 	pub(crate) async fn drain_link(&self, link: moq_tokio::Connection) {
 		let counted = !matches!(self.count, Count::Uncounted);
