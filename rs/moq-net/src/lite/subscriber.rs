@@ -48,7 +48,7 @@ pub(super) struct SubscriberConfig {
 	/// Local policy for what pulling from this peer costs, overriding whatever it
 	/// declared in its SETUP. `None` charges the peer's declared price.
 	pub cost: Option<u64>,
-	/// Set once the peer sends a GOAWAY; this session's routes then rank below every
+	/// Set once either side sends a GOAWAY; this session's routes then rank below every
 	/// available route (draining), so a replacement session outranks it.
 	pub going_away: crate::goaway::GoingAway,
 	/// Our tokens' grants: a subscription the union stops covering is cancelled.
@@ -139,7 +139,7 @@ pub(super) struct Shared {
 	/// Lite-07: the Announce Streams the peer opened, for the route layer to read. It
 	/// allows the peer one.
 	announce_streams: kio::Queue<route_stream::Reader>,
-	/// Whether this session's routes rank as draining: the peer sent a GOAWAY or is stale.
+	/// Whether this session's routes rank as draining: either side sent a GOAWAY, or the peer is stale.
 	draining: crate::goaway::Draining,
 	auth: crate::auth::Link,
 	/// Broadcasts the peer may have announced at once (`session::Limits::announces`).

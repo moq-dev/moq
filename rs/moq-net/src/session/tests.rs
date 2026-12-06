@@ -1,5 +1,7 @@
 //! [`Session::poll_idle`] reports a session that carries no subscription or fetch in either
-//! direction, which is when a migrated session can close without cutting anything off.
+//! direction, which is when a migrated session can close without cutting anything off, and
+//! [`Session::poll_synced`] one that holds its peer's initial announcements, which is when its
+//! predecessor can.
 //!
 //! Deterministic: simulated time over the in-memory transport.
 
@@ -269,4 +271,93 @@ async fn a_track_ended_under_a_datagram_flood_keeps_its_stream() {
 		assert!(end.unwrap().is_none(), "{version}");
 		settles(&pair.server, &format!("{version}: the track never released its stream")).await;
 	}
+}
+
+fn synced(session: &Session) -> bool {
+	session.poll_synced(&kio::Waiter::noop()).is_ready()
+}
+
+/// A session that asks its peer about a prefix is synced only once the peer's initial
+/// announcements there are all in its origin, and again pending while it asks about another;
+/// one asking about nothing, as a server with no subscribe origin, is synced at once.
+async fn synced_once_the_initial_announcements_land(version: &str) {
+	let version: Version = version.parse().unwrap();
+	let publisher = origin(1);
+	let routes: Vec<_> = ["a/one", "a/two", "b/three"]
+		.into_iter()
+		.map(|path| {
+			let route = publisher.route(path, crate::origin::RouteOptions::hidden()).unwrap();
+			route.announce().unwrap();
+			route
+		})
+		.collect();
+	let subscriber = origin(2);
+	let (client, server) = crate::transport::memory::pair(crate::transport::memory::Config {
+		protocol: Some(version.alpn().to_string()),
+		latency: Duration::from_millis(50),
+		..Default::default()
+	});
+	let dial = crate::Client::new()
+		.with_versions(version.into())
+		.with_subscriber(subscriber.clone());
+	let serve = crate::Server::new()
+		.with_versions(version.into())
+		.with_publisher(publisher.consume());
+	let (client, server) = futures::join!(
+		async {
+			let (session, driver) = dial.connect(kio::clock::now(), client).await.unwrap();
+			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
+			session
+		},
+		async {
+			let (session, driver) = serve.accept(kio::clock::now(), server).await.unwrap();
+			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
+			session
+		},
+	);
+	assert!(synced(&server), "a session asking about nothing is synced");
+
+	// A reader watching `a` makes the client ask about it.
+	let mut watched = subscriber
+		.consume()
+		.scope("a", &crate::Prefixes::all())
+		.unwrap()
+		.routes();
+	assert!(!synced(&client), "synced before the peer answered");
+	kio::clock::timeout(TIMEOUT, kio::wait(|waiter| client.poll_synced(waiter)))
+		.await
+		.expect("never synced");
+	let mut landed = Vec::new();
+	while let std::task::Poll::Ready(Some(event)) = watched.poll_next(&kio::Waiter::noop()) {
+		landed.push(event.announce.prefix.to_string());
+	}
+	landed.sort();
+	assert_eq!(landed, ["one", "two"], "synced before every initial route landed");
+
+	// Watching `b` too asks again, and the session waits for that answer.
+	let _also = subscriber
+		.consume()
+		.scope("b", &crate::Prefixes::all())
+		.unwrap()
+		.routes();
+	assert!(!synced(&client), "synced before the new request was answered");
+	kio::clock::timeout(TIMEOUT, kio::wait(|waiter| client.poll_synced(waiter)))
+		.await
+		.expect("never synced again");
+	drop(routes);
+}
+
+#[kio::test]
+async fn synced_once_the_initial_announcements_land_lite_05() {
+	synced_once_the_initial_announcements_land("moq-lite-05").await;
+}
+
+#[kio::test]
+async fn synced_once_the_initial_announcements_land_lite_07() {
+	synced_once_the_initial_announcements_land("moq-lite-07").await;
+}
+
+#[kio::test]
+async fn synced_once_the_initial_announcements_land_moq_transport_23() {
+	synced_once_the_initial_announcements_land("moq-transport-23").await;
 }

@@ -9,6 +9,7 @@ import * as Path from "../path.ts";
 import { Timestamp } from "../time.ts";
 import { wireOf } from "../wire.ts";
 import { accept } from "./accept.ts";
+import { busy } from "./busy.test-util.ts";
 import { connect } from "./connect.ts";
 import { Connection, resetShared } from "./pool.ts";
 import { Reload } from "./reload.ts";
@@ -152,6 +153,55 @@ test("handover() during a dial hands over once that session serves, and calls co
 		await clock.advance(Duration.secs(5));
 		await elapse(clock, () => dials[0]?.closed === true);
 		expect(dials.length).toBe(2);
+	} finally {
+		reload.close();
+		installed.close();
+	}
+});
+
+test("handover() while a predecessor still drains waits until it is gone", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	// Only the first session serves what keeps it busy, so its reader has nowhere to move.
+	const served = new OriginProducer();
+	const dials: Dial[] = [];
+	const stub = function StubWebTransport(to: string | URL) {
+		const pair = createMockTransportPair(Lite.ALPN_07);
+		const dial: Dial = { server: pair.server, closed: false };
+		const closed = () => {
+			dial.closed = true;
+		};
+		void pair.server.closed.then(closed, closed);
+		const publish = dials.length === 0 ? served : new OriginProducer();
+		dials.push(dial);
+		void accept({ transport: pair.server, url: new URL(to), publish: publish.consume() });
+		return pair.client;
+	};
+	globalThis.WebTransport = stub as unknown as typeof WebTransport;
+	const reload = new Reload({
+		url,
+		websocket: { enabled: false },
+		versions: [Lite.ALPN_07],
+		goaway: { handover: Duration.secs(5) },
+	});
+	try {
+		await elapse(clock, () => reload.established.peek() !== undefined);
+		busy(reload.established.peek(), served);
+		await clock.advance(Duration.secs(2));
+		const first = reload.established.peek();
+		reload.handover();
+		await elapse(clock, () => dials.length === 2 && reload.established.peek() !== first);
+		const second = reload.established.peek();
+
+		// Held while the busy predecessor drains: no third dial until its window ends.
+		await clock.advance(Duration.secs(2));
+		reload.handover();
+		await clock.advance(Duration.secs(1));
+		expect(dials.length).toBe(2);
+		expect(dials[0]?.closed).toBe(false);
+		await elapse(clock, () => dials[0]?.closed === true);
+		await elapse(clock, () => dials.length === 3 && reload.established.peek() !== second);
+		expect(reload.status.peek()).toBe("connected");
 	} finally {
 		reload.close();
 		installed.close();

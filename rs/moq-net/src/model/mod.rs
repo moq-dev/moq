@@ -92,9 +92,9 @@ pub use origin_impl::Consume;
 // plain ids.
 pub(crate) use origin_impl::{Hop, Hops, InvalidHop};
 
-// Held by a session while its peer's initial announcements arrive.
+// Held by a session while its peer's initial announcements arrive, and counted on its landing.
 #[cfg(feature = "async")]
-pub(crate) use origin_impl::Snapshot;
+pub(crate) use origin_impl::{Landing, Snapshot};
 
 // What a client session asks its peer to announce, as the origin's readers change.
 #[cfg(feature = "async")]

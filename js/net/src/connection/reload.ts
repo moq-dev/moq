@@ -430,6 +430,8 @@ export class Reload {
 
 	// Set by `handover()` until the live session hands over; see there.
 	#handover = new Signal(false);
+	// Bumped as each predecessor retires, which a handover held for it waits on.
+	#retired = new Signal(0);
 
 	// True after the browser freezes or hides the page until it visibly resumes.
 	#suspended = new Signal(false);
@@ -997,6 +999,7 @@ export class Reload {
 		// A session we left has no peer deadline: its window starts once its replacement serves.
 		const draining = new Draining(connection, cap, !ours, () => {
 			if (this.#draining === draining) this.#draining = undefined;
+			this.#retired.update((count) => count + 1);
 			// If nothing replaced it yet, nothing is serving.
 			if (this.established.peek() === connection) this.#serve(undefined);
 		});
@@ -1215,14 +1218,23 @@ export class Reload {
 	}
 
 	// Settles with HANDOVER once `handover()` asks, or never once `signal` aborts.
+	// A predecessor still draining holds the call until it is gone, rather than being cut short
+	// with readers yet to move, as Rust's `Reconnect::handover` does.
 	#asked(signal: AbortSignal): Promise<typeof HANDOVER> {
 		return new Promise((resolve) => {
 			if (signal.aborted) return;
-			if (this.#handover.peek()) return resolve(HANDOVER);
-			const stop = this.#handover.subscribe((asked) => {
-				if (asked) resolve(HANDOVER);
-			});
-			signal.addEventListener("abort", stop, { once: true });
+			const check = () => {
+				if (this.#handover.peek() && !this.#draining?.serving()) resolve(HANDOVER);
+			};
+			const stops = [this.#handover.subscribe(check), this.#retired.subscribe(check)];
+			signal.addEventListener(
+				"abort",
+				() => {
+					for (const stop of stops) stop();
+				},
+				{ once: true },
+			);
+			check();
 		});
 	}
 

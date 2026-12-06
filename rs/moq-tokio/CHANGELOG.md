@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `server::Request::poll_expired` and `expired` resolve once the handshake deadline passes, having closed the session with the timeout code, so a caller races admission against them.
 
+- `Connection::handover` hands the live session over to a successor dialed at once with the latest tokens, as after renewing them: `Monitor` reports `Migrating` and then `Connected`, and live subscriptions carry over.
+
 ## [0.19.23](https://github.com/moq-dev/moq/compare/moq-tokio-v0.19.22...moq-tokio-v0.19.23) - 2026-10-06
 
 ### Fixed

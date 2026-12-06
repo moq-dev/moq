@@ -32,6 +32,8 @@ pub(crate) struct SessionStart {
 	/// Counts the datagrams the subscriber could route to no datagram track, on a version
 	/// with datagrams.
 	pub datagrams_unrouted: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+	/// How many announce snapshots the subscriber has yet to land, for [`crate::Session::poll_synced`].
+	pub synced: kio::Consumer<usize>,
 }
 
 /// Server: reads the peer's single SETUP message off its Setup Stream before starting
@@ -294,6 +296,9 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 	let subscribe = subscribe.unwrap_or_else(|| origin::Producer::empty().with_stats(stats.clone()));
 	// Budgets of its own, so what the peer publishes crowds out no other session.
 	let subscribe = subscribe.with_own_budgets(limits.live_edges);
+	// Tagged before discovery takes its first snapshots, so none goes uncounted.
+	let (landing, synced) = crate::model::Landing::new();
+	let subscribe = subscribe.with_landing(landing);
 	let subscriptions = crate::session::Slots::default().with_stats(publish.stats(), crate::stats::Cap::Subscriptions);
 	let announces =
 		crate::session::Slots::new(limits.announces).with_stats(subscribe.stats(), crate::stats::Cap::Announces);
@@ -428,6 +433,7 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 		credential: setup_token,
 		peer_implementation,
 		datagrams_unrouted,
+		synced,
 	})
 }
 

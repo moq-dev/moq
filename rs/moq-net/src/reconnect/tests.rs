@@ -1436,7 +1436,7 @@ async fn a_dropped_replacement_migrates_back_to_the_serving_predecessor() {
 	assert!(matches!(next(&mut machine).await, Action::Dial(_)));
 	let action = next(&mut machine).await;
 	assert!(matches!(action, Action::Retired), "{action:?}");
-	assert!(kio::clock::now() >= deadline);
+	assert!(kio::clock::now() >= deadline.expect("a GOAWAY sets the deadline"));
 	let action = next(&mut machine).await;
 	assert!(matches!(action, Action::Offline(None)), "{action:?}");
 }
@@ -1481,7 +1481,7 @@ async fn a_dropped_replacement_goes_offline_over_a_closing_predecessor() {
 		}
 	}
 	assert_eq!(actions, ["retired", "offline"]);
-	assert!(kio::clock::now() < deadline);
+	assert!(kio::clock::now() < deadline.expect("a GOAWAY sets the deadline"));
 }
 
 /// A target that never reaches the preferred transport keeps its fallback session and
@@ -1924,4 +1924,495 @@ async fn an_unanswered_dial_times_out_and_a_dropped_one_ends_the_policy() {
 		failures[1].as_deref(),
 		Some(Failure::Timeout(TIMEOUT).to_string().as_str())
 	);
+}
+
+/// A live millisecond track at `bcast/video`, announced behind its own origin.
+struct Feed {
+	publisher: crate::origin::Producer,
+	_route: crate::origin::Route,
+	/// How many single-frame groups the writer wrote, each frame carrying its number.
+	written: std::sync::Arc<std::sync::atomic::AtomicU64>,
+	/// Set to stop the writer, which keeps the track open.
+	stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Feed {
+	/// Announce the track, writing nothing yet.
+	fn new() -> (Self, crate::track::Producer) {
+		use crate::model::ProduceTest;
+		let publisher = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
+		let route = publisher.route("bcast", crate::origin::RouteOptions::hidden()).unwrap();
+		let track = route
+			.broadcast()
+			.create_track(
+				"video",
+				crate::track::Info::default().with_timescale(crate::Timescale::MILLI),
+			)
+			.unwrap();
+		route.announce().unwrap();
+		let feed = Self {
+			publisher,
+			_route: route,
+			written: Default::default(),
+			stopped: Default::default(),
+		};
+		(feed, track)
+	}
+
+	/// Write a group every 100 ms until [`stop`](Self::stop).
+	fn write(&mut self, track: crate::track::Producer) {
+		let (written, stopped) = (self.written.clone(), self.stopped.clone());
+		drop(kio::clock::sim::spawn(async move {
+			while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+				let n = written.load(std::sync::atomic::Ordering::Relaxed);
+				// A group's key is its first frame's timestamp.
+				let at = crate::Timestamp::from_millis(n).unwrap();
+				let group = track.append_group(Frame::new(at, n.to_string().into_bytes())).unwrap();
+				group.finish().unwrap();
+				written.store(n + 1, std::sync::atomic::Ordering::Relaxed);
+				kio::clock::sleep(Duration::from_millis(100)).await;
+			}
+			// Held open, so its readers see no end.
+			std::future::pending::<()>().await;
+			drop(track);
+		}));
+	}
+
+	/// Stop writing, returning how many groups were written.
+	fn stop(&mut self) -> u64 {
+		self.stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+		self.written.load(std::sync::atomic::Ordering::Relaxed)
+	}
+}
+
+/// A lite-07 session pair over memory: the client feeds `subscriber` with what the server's
+/// `publisher` serves. Every client session names the same peer node, as each session of one
+/// `moq_tokio::Connection` does.
+async fn link(subscriber: &crate::origin::Producer, publisher: &crate::origin::Producer) -> (Session, Session) {
+	let (client, server) = crate::transport::memory::pair(crate::transport::memory::Config {
+		protocol: Some(version().alpn().to_string()),
+		latency: Duration::from_millis(50),
+		..Default::default()
+	});
+	let dial = crate::Client::new()
+		.with_versions(version().into())
+		.with_peer_node(crate::NodeId::TEST_PEER)
+		.with_subscriber(subscriber.clone());
+	let serve = crate::Server::new()
+		.with_versions(version().into())
+		.with_publisher(publisher.consume());
+	futures::join!(
+		async {
+			let (session, driver) = dial.connect(kio::clock::now(), client).await.unwrap();
+			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
+			session
+		},
+		async {
+			let (session, driver) = serve.accept(kio::clock::now(), server).await.unwrap();
+			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
+			session
+		},
+	)
+}
+
+/// Every frame a subscription delivers, by the number it carries, or the error ending it.
+fn read(mut sub: crate::track::Subscriber) -> std::sync::Arc<std::sync::Mutex<Vec<Result<u64, String>>>> {
+	let frames = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+	let out = frames.clone();
+	drop(kio::clock::sim::spawn(async move {
+		loop {
+			let mut group = match sub.recv_group().await {
+				Ok(Some(group)) => group,
+				Ok(None) => return,
+				Err(err) => return out.lock().unwrap().push(Err(format!("track: {err}"))),
+			};
+			loop {
+				match group.read_frame().await {
+					Ok(Some(frame)) => {
+						let n = String::from_utf8_lossy(&frame.payload).parse().unwrap();
+						out.lock().unwrap().push(Ok(n));
+					}
+					Ok(None) => break,
+					Err(err) => return out.lock().unwrap().push(Err(format!("frame: {err}"))),
+				}
+			}
+		}
+	}));
+	frames
+}
+
+/// How a test leaves its first session.
+#[derive(Clone, Copy, Debug)]
+enum Leave {
+	/// [`Reconnect::handover`].
+	Handover,
+	/// A probe of the preferred transport gets through while the session runs on a fallback.
+	Fallback,
+}
+
+/// A subscription through a session that leaves, by `leave`, reads every frame of a live
+/// lite-07 track across the move, however long the successor's handshake takes: the
+/// predecessor serves with no deadline until the successor is established, the reader moves
+/// to the successor's route at a group boundary, and the predecessor, idle then, closes long
+/// before its handover ends instead of being aborted at it with [`Error::GoawayTimeout`].
+async fn a_live_subscription_carries_across(leave: Leave) {
+	use crate::model::ProduceTest;
+	let (mut feed, track) = Feed::new();
+	let subscriber = crate::origin::Config::new(std::num::NonZeroU64::new(2).unwrap()).produce();
+	let peer = url("https://peer:1/");
+	let config = Config::default();
+	let mut machine: Reconnect<Url, TestError> = Reconnect::new(config, vec![peer], kio::clock::now()).unwrap();
+
+	assert!(matches!(next(&mut machine).await, Action::Dial(_)));
+	let (first, _first_server) = link(&subscriber, &feed.publisher).await;
+	machine.connected(kio::clock::now(), first.clone());
+	assert!(matches!(next_any(&mut machine).await, Action::Established(_)));
+	if let Leave::Fallback = leave {
+		machine.fallback(kio::clock::now());
+	}
+
+	feed.write(track);
+	let remote = subscriber
+		.consume()
+		.follow("bcast", None)
+		.unwrap()
+		.available()
+		.await
+		.expect("the broadcast resolves")
+		.unwrap();
+	let frames = read(remote.track("video").unwrap().subscribe(None).await.unwrap());
+
+	match leave {
+		Leave::Handover => {
+			kio::clock::sleep(Duration::from_secs(2)).await;
+			machine.handover(kio::clock::now());
+			assert!(matches!(next_any(&mut machine).await, Action::Migrating));
+			assert!(matches!(next_any(&mut machine).await, Action::Dial(_)));
+		}
+		Leave::Fallback => {
+			probe(&mut machine).await;
+			assert!(machine.probed(kio::clock::now(), Ok(())));
+			assert!(matches!(next_any(&mut machine).await, Action::Migrating));
+		}
+	}
+	let (_, deadline) = machine.predecessor().expect("the session drains as the predecessor");
+	assert_eq!(deadline, None, "a handover this side starts has no deadline yet");
+	// A handshake slower than the whole handover, as QUIC on a loaded host.
+	kio::clock::sleep(config.goaway.handover + Duration::from_secs(2)).await;
+	assert!(
+		matches!(machine.poll(kio::clock::now(), &kio::Waiter::noop()), Action::Wait(_)),
+		"the predecessor gave up on a successor still connecting"
+	);
+	let (predecessor, _) = machine.predecessor().expect("the predecessor still serves");
+	assert!(predecessor.poll_closed(&kio::Waiter::noop()).is_pending());
+	let (second, _second_server) = link(&subscriber, &feed.publisher).await;
+	machine.connected(kio::clock::now(), second.clone());
+	assert!(matches!(next_any(&mut machine).await, Action::Established(_)));
+	let established = kio::clock::now();
+
+	let action = next_any(&mut machine).await;
+	assert!(matches!(action, Action::Retired), "{action:?}");
+	assert!(
+		kio::clock::now() < established.saturating_add(config.goaway.handover),
+		"the predecessor held its reader until the handover ended"
+	);
+	assert!(first.poll_closed(&kio::Waiter::noop()).is_ready());
+	assert!(second.poll_closed(&kio::Waiter::noop()).is_pending());
+
+	// The reader carries on over the successor alone.
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	let written = feed.stop();
+	// The last group's delivery, which the sessions' own timers never let the runtime idle for.
+	kio::clock::sleep(Duration::from_millis(100)).await;
+	let frames = frames.lock().unwrap().clone();
+	let frames: Vec<u64> = frames
+		.iter()
+		.cloned()
+		.collect::<Result<_, _>>()
+		.unwrap_or_else(|err| panic!("the subscription failed: {err} after {frames:?}"));
+	let first = *frames.first().expect("frames were read");
+	assert_eq!(
+		frames,
+		(first..written).collect::<Vec<_>>(),
+		"a frame was lost or repeated across the move"
+	);
+}
+
+/// [`Reconnect::handover`] carries a live subscription onto the successor.
+#[kio::test]
+async fn a_handover_keeps_every_frame_of_a_live_track() {
+	a_live_subscription_carries_across(Leave::Handover).await;
+}
+
+/// Leaving the WebSocket fallback for QUIC carries a live subscription onto the preferred
+/// session rather than aborting it with [`Error::GoawayTimeout`] at the handover's end.
+#[kio::test]
+async fn leaving_the_fallback_keeps_a_live_subscription() {
+	a_live_subscription_carries_across(Leave::Fallback).await;
+}
+
+/// A broadcast both sessions announce, which nobody subscribes to, never reads as gone across
+/// a migration: the idle predecessor closes only once the successor has synced its peer's
+/// announcements, so the successor's route is in before the predecessor's goes.
+#[kio::test]
+async fn a_broadcast_announced_on_both_sessions_shows_no_end_across_a_migration() {
+	use crate::model::ProduceTest;
+	let (feed, _track) = Feed::new();
+	let subscriber = crate::origin::Config::new(std::num::NonZeroU64::new(2).unwrap()).produce();
+	// Watched, so each client session asks its peer about the scope, and read as each change
+	// lands, so none is folded into a later one.
+	let mut routes = subscriber.consume().routes();
+	let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+	let seen = events.clone();
+	drop(kio::clock::sim::spawn(async move {
+		while let Some(event) = routes.next().await {
+			seen.lock()
+				.unwrap()
+				.push((event.announce.prefix.to_string(), event.kind));
+		}
+	}));
+	let peer = url("https://peer:1/");
+	let mut machine: Reconnect<Url, TestError> =
+		Reconnect::new(Config::default(), vec![peer], kio::clock::now()).unwrap();
+
+	assert!(matches!(next(&mut machine).await, Action::Dial(_)));
+	let (first, _first_server) = link(&subscriber, &feed.publisher).await;
+	machine.connected(kio::clock::now(), first);
+	assert!(matches!(next_any(&mut machine).await, Action::Established(_)));
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	assert_eq!(
+		*events.lock().unwrap(),
+		[("bcast".to_string(), crate::origin::RouteKind::Start)]
+	);
+
+	kio::clock::sleep(Duration::from_secs(2)).await;
+	machine.handover(kio::clock::now());
+	assert!(matches!(next_any(&mut machine).await, Action::Migrating));
+	assert!(matches!(next_any(&mut machine).await, Action::Dial(_)));
+	let (second, _second_server) = link(&subscriber, &feed.publisher).await;
+	machine.connected(kio::clock::now(), second.clone());
+	assert!(matches!(next_any(&mut machine).await, Action::Established(_)));
+	let action = next_any(&mut machine).await;
+	assert!(matches!(action, Action::Retired), "{action:?}");
+
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	let events = events.lock().unwrap().clone();
+	assert!(
+		!events
+			.iter()
+			.any(|(_, kind)| matches!(kind, crate::origin::RouteKind::End | crate::origin::RouteKind::Offline)),
+		"the broadcast read as gone across the migration: {events:?}"
+	);
+}
+
+/// A predecessor still carrying a reader its successor cannot take serves it until the
+/// handover ends, counted from the successor's establishment, and a handover asked for
+/// meanwhile waits for it, so one successor is dialed at a time.
+#[kio::test]
+async fn a_busy_predecessor_serves_until_the_cap_and_holds_the_next_handover() {
+	let peer = url("https://peer:1/");
+	let config = Config::default();
+	let mut machine: Reconnect<Url, TestError> = Reconnect::new(config, vec![peer], kio::clock::now()).unwrap();
+	assert!(matches!(next(&mut machine).await, Action::Dial(_)));
+	let (busy, _busy_server, _held) = busy_handshake().await;
+	machine.connected(kio::clock::now(), busy.clone());
+	assert!(matches!(next_any(&mut machine).await, Action::Established(_)));
+
+	kio::clock::sleep(Duration::from_secs(2)).await;
+	machine.handover(kio::clock::now());
+	assert!(matches!(next_any(&mut machine).await, Action::Migrating));
+	assert!(matches!(next_any(&mut machine).await, Action::Dial(_)));
+	// The successor's peer serves nothing, so the reader stays on the predecessor.
+	let (successor, _successor_server) = handshake().await;
+	machine.connected(kio::clock::now(), successor);
+	assert!(matches!(next_any(&mut machine).await, Action::Established(_)));
+	let established = kio::clock::now();
+	let (_, deadline) = machine.predecessor().unwrap();
+	assert_eq!(deadline, Some(established.saturating_add(config.goaway.handover)));
+
+	kio::clock::sleep(Duration::from_secs(2)).await;
+	machine.handover(kio::clock::now());
+	let action = next_any(&mut machine).await;
+	assert!(matches!(action, Action::Retired), "{action:?}");
+	assert_eq!(kio::clock::now(), established.saturating_add(config.goaway.handover));
+	busy.closed().await;
+	// The held handover follows at once.
+	assert!(matches!(next_any(&mut machine).await, Action::Migrating));
+	assert!(matches!(next_any(&mut machine).await, Action::Dial(_)));
+	assert_eq!(kio::clock::now(), established.saturating_add(config.goaway.handover));
+}
+
+/// Calls during a dial coalesce into one handover once its session is established, and a
+/// session younger than the healthy bar is handed over only after the backoff's delay, which
+/// escalates while sessions stay young and resets once one is healthy.
+#[kio::test]
+async fn handovers_coalesce_and_are_paced() {
+	let peer = url("https://peer:1/");
+	let mut machine: Reconnect<Url, TestError> =
+		Reconnect::new(config(INITIAL, None), vec![peer], kio::clock::now()).unwrap();
+	assert!(matches!(next(&mut machine).await, Action::Dial(_)));
+	machine.handover(kio::clock::now());
+	machine.handover(kio::clock::now());
+
+	let mut delay = INITIAL;
+	let mut sessions = Vec::new();
+	for _ in 0..3 {
+		let (client, server) = handshake().await;
+		sessions.push(server);
+		machine.connected(kio::clock::now(), client);
+		assert!(matches!(next_any(&mut machine).await, Action::Established(_)));
+		// The calls made during the dial hand over once, now, or once the idle predecessor
+		// this session replaced has gone.
+		let action = match next_any(&mut machine).await {
+			Action::Retired => next_any(&mut machine).await,
+			action => action,
+		};
+		assert!(matches!(action, Action::Migrating), "{action:?}");
+		let left = kio::clock::now();
+		// Young, so the successor's dial waits out the backoff.
+		let mut retired = false;
+		let action = loop {
+			match next_any(&mut machine).await {
+				Action::Retired => retired = true,
+				action => break action,
+			}
+		};
+		assert!(matches!(action, Action::Dial(_)), "{action:?}");
+		let waited = kio::clock::now() - left;
+		assert!(
+			waited >= delay / 2 && waited <= delay,
+			"waited {waited:?}, outside the jittered {delay:?}"
+		);
+		assert!(!retired, "the predecessor retired with no successor serving");
+		delay = (delay * 2).min(MAX);
+		// Again during this dial.
+		machine.handover(kio::clock::now());
+		machine.handover(kio::clock::now());
+	}
+
+	// The calls during the last dial hand over once more, and a healthy session at once.
+	let (client, server) = handshake().await;
+	sessions.push(server);
+	machine.connected(kio::clock::now(), client);
+	assert!(matches!(next_any(&mut machine).await, Action::Established(_)));
+	assert!(matches!(next_any(&mut machine).await, Action::Retired));
+	assert!(matches!(next_any(&mut machine).await, Action::Migrating));
+	assert!(matches!(next_any(&mut machine).await, Action::Dial(_)));
+	let (client, server) = handshake().await;
+	sessions.push(server);
+	machine.connected(kio::clock::now(), client);
+	assert!(matches!(next_any(&mut machine).await, Action::Established(_)));
+	assert!(matches!(next_any(&mut machine).await, Action::Retired));
+	kio::clock::sleep(Duration::from_secs(2)).await;
+	machine.handover(kio::clock::now());
+	assert!(matches!(next_any(&mut machine).await, Action::Migrating));
+	let asked = kio::clock::now();
+	assert!(matches!(next_any(&mut machine).await, Action::Dial(_)));
+	assert_eq!(kio::clock::now(), asked, "a healthy session waited to hand over");
+	let (client, server) = handshake().await;
+	sessions.push(server);
+	machine.connected(kio::clock::now(), client);
+	assert!(matches!(next_any(&mut machine).await, Action::Established(_)));
+	assert!(matches!(next_any(&mut machine).await, Action::Retired));
+	assert!(
+		kio::clock::timeout(Duration::from_secs(60), next_any(&mut machine))
+			.await
+			.is_err(),
+		"a coalesced call handed over again"
+	);
+}
+
+/// With neither a session nor a dial, or when connecting once, a handover does nothing: the
+/// next dial takes the latest tokens anyway.
+#[kio::test]
+async fn a_handover_with_nothing_to_hand_over_does_nothing() {
+	// Before the first dial.
+	let peer = url("https://peer:1/");
+	let mut machine: Reconnect<Url, TestError> =
+		Reconnect::new(config(INITIAL, None), vec![peer.clone()], kio::clock::now()).unwrap();
+	machine.handover(kio::clock::now());
+	assert!(matches!(next(&mut machine).await, Action::Dial(_)));
+	let (client, server) = handshake().await;
+	machine.connected(kio::clock::now(), client);
+	assert!(matches!(next_any(&mut machine).await, Action::Established(_)));
+	assert!(
+		kio::clock::timeout(Duration::from_secs(60), next_any(&mut machine))
+			.await
+			.is_err(),
+		"a call before the first dial handed over"
+	);
+
+	// While backing off.
+	drop(server);
+	assert!(matches!(next(&mut machine).await, Action::Offline(Some(_))));
+	assert!(matches!(machine.phase, Phase::Backoff { .. }));
+	machine.handover(kio::clock::now());
+	assert!(matches!(next(&mut machine).await, Action::Dial(_)));
+	let (client, _server) = handshake().await;
+	machine.connected(kio::clock::now(), client);
+	assert!(matches!(next_any(&mut machine).await, Action::Established(_)));
+	assert!(
+		kio::clock::timeout(Duration::from_secs(60), next_any(&mut machine))
+			.await
+			.is_err(),
+		"a call while backing off handed over"
+	);
+
+	// Connecting once.
+	let mut config = config(INITIAL, None);
+	config.once = true;
+	let mut machine: Reconnect<Url, TestError> = Reconnect::new(config, vec![peer], kio::clock::now()).unwrap();
+	assert!(matches!(next(&mut machine).await, Action::Dial(_)));
+	machine.handover(kio::clock::now());
+	let (client, _server) = handshake().await;
+	machine.connected(kio::clock::now(), client);
+	assert!(matches!(next_any(&mut machine).await, Action::Established(_)));
+	kio::clock::sleep(Duration::from_secs(2)).await;
+	machine.handover(kio::clock::now());
+	assert!(
+		kio::clock::timeout(Duration::from_secs(60), next_any(&mut machine))
+			.await
+			.is_err(),
+		"a one-shot policy handed over"
+	);
+}
+
+/// A handover presents fresh tokens through [`Dials`], and its successor's failed dials retry
+/// on the backoff while the predecessor serves with no deadline, until one connects.
+#[kio::test]
+async fn a_handover_signs_its_successor_and_retries_while_the_predecessor_serves() {
+	let peer = url("tcp://peer:1/");
+	let dials = Dials::new();
+	let failures = answer(&dials, |_| Reply::Sign);
+	let mut machine = Reconnect::new(config(INITIAL, None), vec![peer], kio::clock::now())
+		.unwrap()
+		.with_dials(dials);
+	let Action::Dial(attempt) = next(&mut machine).await else {
+		panic!("expected a dial");
+	};
+	assert_eq!(attempt.token.as_deref(), Some("sig-1"));
+	let (client, _server) = handshake().await;
+	machine.connected(kio::clock::now(), client.clone());
+	assert!(matches!(next_any(&mut machine).await, Action::Established(_)));
+
+	kio::clock::sleep(Duration::from_secs(2)).await;
+	machine.handover(kio::clock::now());
+	assert!(matches!(next_any(&mut machine).await, Action::Migrating));
+	let Action::Dial(attempt) = next_any(&mut machine).await else {
+		panic!("expected the successor's dial");
+	};
+	assert_eq!(
+		attempt.token.as_deref(),
+		Some("sig-2"),
+		"the successor reused the old tokens"
+	);
+	for _ in 0..4 {
+		machine.failed(kio::clock::now(), TestError::Dial, Verdict::Retry);
+		assert!(matches!(next_any(&mut machine).await, Action::Retrying(_)));
+		assert!(matches!(next_any(&mut machine).await, Action::Dial(_)));
+	}
+	let (_, deadline) = machine.predecessor().expect("the predecessor still serves");
+	assert_eq!(deadline, None);
+	assert!(client.poll_closed(&kio::Waiter::noop()).is_pending());
+	assert_eq!(failures.lock().unwrap().len(), 6);
 }

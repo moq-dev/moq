@@ -272,6 +272,8 @@ pub struct Session {
 	credential: Option<auth::Credential>,
 	/// The subscriptions and fetches the protocol tasks carry.
 	work: Work,
+	/// How many announce snapshots the subscriber has yet to land; see [`Self::poll_synced`].
+	synced: kio::Consumer<usize>,
 	/// What [`Stats::datagrams_unrouted`] reads.
 	datagrams_unrouted: Option<Arc<AtomicU64>>,
 	/// The peer's liveness, on a transport that probes it.
@@ -494,7 +496,9 @@ impl Session {
 	/// Drain the peer gracefully: send this session's single GOAWAY.
 	///
 	/// The graceful counterpart to [`abort`](Self::abort). Await
-	/// [`closed`](Self::closed) afterwards to observe the peer leaving.
+	/// [`closed`](Self::closed) afterwards to observe the peer leaving. The session's
+	/// routes then rank as draining here too, as after the peer's GOAWAY (see
+	/// [`draining`](Self::draining)), so readers move to a replacement's routes as they land.
 	///
 	/// Only a [`Goaway`](goaway::Goaway) carrying a [`timeout`](goaway::Goaway::timeout)
 	/// schedules a close of our own, so without one this waits for a peer that may
@@ -544,6 +548,26 @@ impl Session {
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_idle(&self, waiter: &kio::Waiter) -> Poll<()> {
 		self.work.poll_idle(waiter)
+	}
+
+	/// Ready once the session has delivered the initial announcements of every prefix it
+	/// asked its peer about, and pending again while it asks about a new one.
+	///
+	/// Ready at once while it asks about nothing, as a session with no subscribe origin, and
+	/// once it closes. A version that marks no boundary (moq-lite-03/04, and moq-transport
+	/// without MoQ Active Count) is ready once the peer accepts each request, or once it is sent
+	/// when nothing answers, the same bound the origin's announce consumers sync on. A session
+	/// replacing another serves the same routes once this is ready, so the old one can close.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_synced(&self, waiter: &kio::Waiter) -> Poll<()> {
+		match self.synced.poll(waiter, |count| match **count {
+			0 => Poll::Ready(()),
+			_ => Poll::Pending,
+		}) {
+			// Closed once the session and every snapshot it took are gone.
+			Poll::Ready(_) => Poll::Ready(()),
+			Poll::Pending => Poll::Pending,
+		}
 	}
 
 	/// Whether the peer was heard lately, or `None` on a transport that can't probe it, such as
@@ -625,6 +649,8 @@ pub(super) struct Handles {
 	/// The driver's count of datagrams it routed to no datagram track, for a version that
 	/// carries datagrams.
 	pub datagrams_unrouted: Option<Arc<AtomicU64>>,
+	/// How many announce snapshots the subscriber has yet to land.
+	pub synced: kio::Consumer<usize>,
 }
 
 impl Session {
@@ -648,6 +674,7 @@ impl Session {
 			peer_target,
 			peer_implementation,
 			datagrams_unrouted,
+			synced,
 		} = handles;
 		let goaway = Arc::new(goaway);
 		auth.drain_with(goaway.clone());
@@ -728,6 +755,7 @@ impl Session {
 			link: auth.clone(),
 			credential,
 			work,
+			synced,
 			datagrams_unrouted,
 			liveness: session_liveness,
 		};
