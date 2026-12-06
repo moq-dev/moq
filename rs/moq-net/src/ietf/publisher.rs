@@ -16500,7 +16500,9 @@ mod serve_tests {
 		let h = serve(Version::Draft23);
 		h.track.received();
 		let mut group = h.track.create_empty(0u64.into()).unwrap();
-		group.write_frame(Frame::new(group.key_time(), b"0-0".as_slice())).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"0-0".as_slice()))
+			.unwrap();
 		group.finish().unwrap();
 		// Group 3 arrives whole and empty before groups 1 and 2.
 		h.track.report_largest(track::Position::group(3), true);
