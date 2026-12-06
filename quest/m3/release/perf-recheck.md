@@ -39,6 +39,3 @@ Record `/proc/loadavg`, re-run every slower or larger case in alternating rounds
 
 Public API: none. Wire: none.
 
-## Required
-
-- [Breaking release readiness](/quest/m2/README.md) - run on the final m2 candidate so the baseline does not go stale again before the cut
