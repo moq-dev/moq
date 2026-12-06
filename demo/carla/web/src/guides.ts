@@ -10,7 +10,7 @@
  */
 import type { DriveState } from "./schemas.ts";
 
-export interface GuideStyle {
+interface GuideStyle {
 	/** Stroke color (CSS). */
 	color: string;
 	/** Line width in CSS pixels. */
@@ -179,7 +179,7 @@ function arrow(ctx: CanvasRenderingContext2D, pts: Pt[], color: string, width: n
 	ctx.restore();
 }
 
-export interface LongitudinalIndicator {
+interface LongitudinalIndicator {
 	pedal: "throttle" | "brake";
 	amount: number;
 	from: number;

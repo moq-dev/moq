@@ -737,7 +737,6 @@ export default class MoqPublish extends HTMLElement {
 	}
 
 	/** @internal Replaced by {@link visible}; throws so a plain-JS caller can't publish video by mistake. TODO: delete after 0.22. */
-	// fallow-ignore-next-line unused-class-member
 	set invisible(value: unknown) {
 		// Fail closed: hide the video the caller asked to hide before reporting the rename.
 		if (value) this.visible = "never";
