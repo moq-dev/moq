@@ -569,14 +569,14 @@ release in flight between steps 3 and 5.
 
 ## Bootstrapping the video corpus
 
-The nightly video-quality job, which [the harness
-quest](../quest/m3/video-quality/harness.md) adds, reads its clips from two
-buckets.
+The nightly video-quality job ([`test/video-quality`](../test/video-quality/README.md))
+reads its clips from two buckets.
 `corpus-moq-dev` holds open clips and is public at `corpus.moq.dev`.
 `corpus-private-moq-dev` holds clips that cannot be redistributed. It has no
 custom domain and its r2.dev URL is off, since R2's public access exposes a
 whole bucket. The harness's manifest records each object's sha256, so a
-replaced clip fails the run. Uploading clips is a maintainer action.
+replaced clip fails the run. Uploading clips is a maintainer action; the
+harness README's "Adding an open clip" has the commands.
 
 The private bucket's read key lives in the `corpus` Environment, deployable
 from `main` only. A dispatched run uses the workflow file from the branch it

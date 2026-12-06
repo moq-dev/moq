@@ -40,6 +40,5 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Harness](/quest/m3/video-quality/harness.md) - the scorer and row format
 - [GPU CI](/quest/m3/gpu-ci.md) - `nixos`'s runner gains its GPU
 - [GPU runners](/quest/m3/video-quality/gpu-runners.md) - `nixos2` and the desktop host runners
