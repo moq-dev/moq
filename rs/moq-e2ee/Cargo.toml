@@ -28,7 +28,7 @@ zeroize = { workspace = true }
 [dev-dependencies]
 criterion = { package = "bench-harness", path = "../bench-harness" }
 hex = { workspace = true }
-kio = { workspace = true, features = ["runtime"] }
+kio = { workspace = true, features = ["manual", "runtime"] }
 # Compile the generated wrappers used by the tests and benches.
 moq-e2ee = { path = ".", features = ["async"] }
 moq-net = { path = "../moq-net", features = ["async"] }
