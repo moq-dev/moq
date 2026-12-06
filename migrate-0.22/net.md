@@ -511,15 +511,20 @@ Writing a timed frame below its group's previous frame fails with `Error::Timest
 `Position::after`, `after_group`, and `group_end` are removed: `after(g, f)` is `Position::new(g, f + 1)`, and `after_group(g)` is `Position::group(g + 1)`.
 `group_end()` bounded a reader's groups; end the subscription's range at the last group to read (`Range::with_end`) instead.
 
-#### `set_groups` and `set_frames` are `with_range` ([#6138](https://github.com/moq-dev/moq/pull/6138))
+#### `set_groups` is removed and `set_frames` is `with_range` ([#6138](https://github.com/moq-dev/moq/pull/6138))
 
-`track::Subscriber::set_groups` and `track::Ordered::set_groups` are removed; nothing public narrows a reader in place ([#10682](https://github.com/moq-dev/moq/pull/10682) made their `with_range` replacement crate-private). To change what is requested, set the subscription's `ranges` (`update`); to skip groups already read, filter `group.start` in the read loop. `group::Consumer::set_frames` is `group::Consumer::with_range`.
+`track::Subscriber::set_groups` and `track::Ordered::set_groups` are removed; nothing public narrows a reader in place ([#10682](https://github.com/moq-dev/moq/pull/10682) made their `with_range` replacement crate-private). To skip groups below a floor, filter `group.start` in the read loop, which keeps the subscription's live range and age budget; set the subscription's `ranges` (`update`) only to change what is requested, such as asking for history. `group::Consumer::set_frames` is `group::Consumer::with_range`.
 
 ```rust
 // Before
 subscriber.set_groups(5..);
 // After
-subscriber.update(track::Subscription::from(track::Start::Time(5)))?;
+while let Some(group) = subscriber.recv_group().await? {
+	if group.start < 5 {
+		continue;
+	}
+	// ...
+}
 ```
 
 #### A backlog is read newest first ([#9529](https://github.com/moq-dev/moq/pull/9529))
@@ -774,7 +779,7 @@ No open decision came up for these packages.
 
 ## Notes for the cut
 
-- Several entries now describe the same subject as a Missing note, and the cut should keep them adjacent: "Subscriptions are ranges", "A backlog is read newest first", and "`set_groups` and `set_frames` are `with_range`"; "Groups are keyed by their start...", "A timed track never rewinds", "A replacement track keeps its group starts moving forward", and "`track::Position` is built with constructors"; "Datagrams are their own track kind" and "A track is timed or untimed".
+- Several entries now describe the same subject as a Missing note, and the cut should keep them adjacent: "Subscriptions are ranges", "A backlog is read newest first", and "`set_groups` is removed and `set_frames` is `with_range`"; "Groups are keyed by their start...", "A timed track never rewinds", "A replacement track keeps its group starts moving forward", and "`track::Position` is built with constructors"; "Datagrams are their own track kind" and "A track is timed or untimed".
 - Every code block in the corrections and notes was written against HEAD source but not compiled (the brief forbids builds); the cut's compile-check must cover them, especially the fills loop (`spawn` is a placeholder for the caller's executor) and the moq-pattern table.
 - Pending m2 work will overturn parts of this: `quest/m2/api-audit/net-and-clock.md` plans `moq_net::time` -> `moq_net::clock` (touches "`time::Instant` is `kio::clock::Instant`", "Stats reports take the time"), `Versions::all()` -> `default()`/`stable()` (touches the drafts entry and the `Version` bullets), collapsing flat duplicate `Error` variants (touches "`Error::SessionClosed` and ...", "Transport failures keep their meaning"), and moving `server::Admission` to moq-tokio. The delta pass should recheck those entries.
 - Stale doc comments seen on HEAD (not migration items): `frame::Frame`'s doc says "an optional timestamp"; `track::Producer::append_group`'s doc says "Datagram sequences name no cached content", which #9965 removed; `origin::Consumer::covering()`'s doc cites a `**/*.chat` scope, which #9800 removed.
