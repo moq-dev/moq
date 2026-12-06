@@ -103,7 +103,8 @@ fn micros(value: Timestamp) -> Result<u128, &'static str> {
 	value.as_micros().map_err(|_| "cue timestamp has no timescale")
 }
 
-fn stamp(value: Timestamp) -> Result<String, &'static str> {
+/// A cue time as a WebVTT timestamp, at millisecond precision.
+pub(crate) fn stamp(value: Timestamp) -> Result<String, &'static str> {
 	Ok(format_millis(micros(value)? / 1000))
 }
 

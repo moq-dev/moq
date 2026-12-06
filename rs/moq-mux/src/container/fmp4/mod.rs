@@ -9,11 +9,13 @@
 mod edit;
 mod export;
 mod import;
+mod language;
 pub(crate) mod metadata;
 mod muxer;
 mod sample;
 pub mod stats;
 mod text;
+mod wvtt;
 
 pub use export::*;
 pub use import::*;
