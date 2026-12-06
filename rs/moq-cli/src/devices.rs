@@ -2,7 +2,7 @@
 //!
 //! Each section prints the identifier `moq import capture` expects in the first
 //! column, so the output can be read and pasted straight into `--camera`,
-//! `--display`, `--window`, `--app`, or `--microphone`.
+//! `--display`, `--window`, `--app`, `--microphone`, or `--app-audio`.
 
 use std::fmt::Write;
 
@@ -86,6 +86,17 @@ pub async fn run() -> anyhow::Result<()> {
 		},
 	);
 
+	section(
+		&mut out,
+		"Audio applications",
+		moq_audio::capture::apps().await,
+		|out, apps| {
+			for app in apps {
+				writeln!(out, "  {}  {}", app.id, app.name).unwrap();
+			}
+		},
+	);
+
 	print!("{out}");
 	Ok(())
 }
@@ -105,4 +116,25 @@ fn section<T, E: std::fmt::Display>(
 		Err(err) => writeln!(out, "  ({err})").unwrap(),
 	}
 	writeln!(out).unwrap();
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+	#[test]
+	fn video_enumeration_after_wasapi() {
+		// WASAPI leaves the blocking worker in STA until it exits. Limit the
+		// pool to one worker so it cannot hide an apartment conflict by chance.
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.max_blocking_threads(1)
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			moq_audio::capture::devices().await.expect("list WASAPI inputs");
+			moq_video::capture::cameras().await.expect("list cameras after WASAPI");
+			moq_video::capture::displays()
+				.await
+				.expect("list displays after WASAPI");
+			moq_video::capture::windows().await.expect("list windows after WASAPI");
+		});
+	}
 }

@@ -1,7 +1,7 @@
 import { expect, onTestFinished, spyOn, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
-import { type Group, Error as NetError, StreamCode, Time, Track } from "@moq/net";
+import { type Group, Errors as NetError, StreamCode, Time, Track } from "@moq/net";
 import { hooks } from "../../../net/src/internal.ts";
 import { within } from "../subscription.test-util.ts";
 import { Consumer, type Read } from "./consumer.ts";
@@ -13,7 +13,7 @@ function setup(maxDelay = 100) {
 	const installed = clock.install();
 	// Drain the in-memory readers and their continuations without moving time.
 	const flush = () => clock.advance(Duration.ZERO);
-	const track = new Track.Producer("video").accept({ timescale: Time.Timescale.MICRO, maxAge: null });
+	const track = new Track.Producer("video", { timescale: Time.Timescale.MICRO, maxAge: null });
 	const consumer = new Consumer(track.subscribe(within(Duration.millis(maxDelay))), {
 		format: new Format("video"),
 		delay: { min: null, max: Duration.millis(maxDelay) },
@@ -75,7 +75,7 @@ for (const emptySuccessor of [false, true]) {
 				empty.finish();
 				await flush();
 			}
-			stale.abort(new NetError.Stream(StreamCode.Old));
+			hooks.abortGroup(stale, new NetError.Stream(StreamCode.Old));
 			await flush();
 			expect(results).toEqual([]);
 
@@ -142,7 +142,7 @@ test.each([false, true])("Consumer still waits for a gap after media (playhead r
 
 	// Supply the missing, timestamp-contiguous bridge and prove the queued frame survives. The key
 	// below it was never produced, as an appending publisher declares.
-	track.skipGroups(sequence - 2n, sequence - 1n);
+	hooks.skipTrackGroups(track, sequence - 2n, sequence - 1n);
 	const bridge = hooks.createEmpty(track, sequence - 1n);
 	write(bridge, 0);
 	bridge.finish();

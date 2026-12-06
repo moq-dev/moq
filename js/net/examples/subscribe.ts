@@ -19,12 +19,12 @@ async function main() {
 		if (!group) break;
 
 		for (;;) {
-			let frame: string | undefined;
+			let frame: Moq.Group.Frame | undefined;
 			try {
-				frame = await group.readString();
+				frame = await group.readFrame();
 			} catch (err) {
 				// The publisher reset the group. The code reads the same way on every transport.
-				if (err instanceof Moq.Error.Stream) {
+				if (err instanceof Moq.Errors.Stream) {
 					console.warn("group reset with code", err.code);
 					break;
 				}
@@ -32,7 +32,7 @@ async function main() {
 			}
 
 			if (!frame) break;
-			console.log("Received:", frame);
+			console.log("Received:", new TextDecoder().decode(frame.payload));
 		}
 	}
 

@@ -16,6 +16,11 @@ The targets are `lite`, `announce`, `ietf`, `varint`, `path`, `ingest`, `request
 `session_lite`, and `session_ietf`. Extra arguments pass through to libFuzzer, so
 `just rs fuzz lite -- -max_total_time=300` bounds a run.
 
+The `ietf` and `request` targets use selector byte 23 for draft-23. The `ingest`
+and `varint` targets split that byte between the two protocols, so their
+draft-23 selector is 47. Other selectors in those targets keep their original
+draft mapping so saved inputs replay the same draft.
+
 The Nightly workflow runs every codec target for five minutes and each session target for
 fifteen, with a 10 second per-input timeout. Each resumes from the previous run's minimized
 corpus and uploads failure inputs as workflow artifacts.
@@ -67,10 +72,10 @@ Beyond "does not panic":
   IDs only rise, and the frames hold no more bytes than the stream carried. On a clean
   end, where no block length is hidden, every byte is a frame, a header field, or a
   property block.
-- A request-stream message is its type, a two-byte length, and exactly that body; at
-  most one GOAWAY migrates it. Its body decodes as each message its type names exactly
-  when the control stream's length-prefixed reading accepts it, as the same message, and
-  the REQUEST\_UPDATE readers stop where the framing did.
+- A request-stream message is its type, its draft's length field (a varint in draft-23,
+  two bytes in earlier drafts), and exactly that body. Any GOAWAY before it is skipped.
+  The request and control stream readers agree on whether the body decodes and on the
+  decoded message. The REQUEST\_UPDATE readers stop where the framing did.
 
 The session targets (`src/fuzz/session.rs`) take a version byte, then a script of peer
 actions: open or accept a stream, write raw bytes or a framed message, finish, reset, stop,

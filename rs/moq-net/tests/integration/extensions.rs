@@ -67,8 +67,7 @@ fn announced(origin: &origin::Producer, path: &str) -> bool {
 }
 
 /// A side that declines MoQ Solicit invites unsolicited advertisements, so its peer
-/// announces unasked and that is not held against the peer, even though the peer
-/// implements the extension itself.
+/// announces unasked.
 #[kio::test]
 async fn a_side_that_declines_solicit_takes_unsolicited_announces() {
 	for name in MOQT {

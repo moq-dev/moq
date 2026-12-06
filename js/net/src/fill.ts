@@ -6,13 +6,15 @@
  * the newest group the producer wrote: nothing above it is a miss, since it arrives live. While a
  * {@link Requests} handle is open, each run of misses queues a {@link FillGroups} for it to serve, and
  * readers missing the same groups join the one fill rather than asking twice. With none open, a
- * miss is given up as it always was.
+ * miss is given up as it always was. A handle is also the only writer of a group below the newest
+ * one, so the last one closing skips what the track's own publisher left unproduced there.
  *
  * @module
  */
 import { type GetPromise, type Getter, Signal } from "@moq/signals";
-import { NotFound, StreamCode, toStreamCode } from "./error.ts";
-import type { Producer as GroupProducer } from "./group.ts";
+import type { Skipped, TimestampMismatch } from "./error.ts";
+import type { Info as FrameInfo, Producer as FrameProducer } from "./frame.ts";
+import type { Frame, Producer as GroupProducer } from "./group.ts";
 import { cutRun, hooks, insertRun, runGaps, runsFrom } from "./internal.ts";
 import type { Info, Order } from "./track.ts";
 import { checkEnd, checkKey, max, min } from "./util/key.ts";
@@ -31,11 +33,8 @@ export interface FillTrack {
 	readonly name: string;
 	/** Insert group `key` into the cache, committing `info` first if the track has none. */
 	accept(key: bigint, info: Info | undefined): GroupProducer;
-	/**
-	 * Record `[start, end)` as never to be delivered, with `error`. With `stale`, judged too old
-	 * under that budget in milliseconds: a verdict only on readers no more tolerant.
-	 */
-	drop(start: bigint, end: bigint, hole: { error: Error; stale?: number }): void;
+	/** Record `[start, end)` as never to be delivered: the source does not have them. */
+	drop(start: bigint, end: bigint): void;
 	/**
 	 * Whether the track still caches group `key`, not failed: `"headless"` for a copy missing
 	 * its first frames, which a fill from frame 0 replaces.
@@ -47,6 +46,19 @@ export interface FillTrack {
 	closed(): boolean;
 	/** Settles once the track closes. */
 	readonly released: GetPromise<unknown>;
+	/** Create a group at any key, as {@link Requests.createGroup} does. */
+	createGroup(frame: Frame): GroupProducer;
+	/** Create a group at any key with its first frame streamed, as {@link Requests.createFrame} does. */
+	createFrame(info: FrameInfo): FrameProducer;
+	/** Give up `[start, end)` as not found, as {@link Requests.dropGroups} does. */
+	dropGroups(start: bigint, end: bigint): void;
+	/** Skip `[start, end)`, as {@link Requests.skipGroups} does. */
+	skipGroups(start: bigint, end: bigint): void;
+	/**
+	 * Once no handler is left to create them, skip the keys below the newest group the track's own
+	 * publisher never produced, except `taken`, which a fill already handed out still answers.
+	 */
+	skipUnclaimed(taken: readonly Run[]): void;
 }
 
 /**
@@ -69,10 +81,11 @@ export interface Asker {
 let fillOps: {
 	accept(state: FillState, pending: Pending, key: bigint, info: Info | undefined): GroupProducer | undefined;
 	answerCached(state: FillState, pending: Pending, key: bigint): boolean;
-	drop(state: FillState, pending: Pending, start: bigint, end: bigint, hole?: { error: Error; stale?: number }): void;
+	drop(state: FillState, pending: Pending, start: bigint, end: bigint): void;
 	refuse(state: FillState, pending: Pending, start: bigint, end: bigint, error: Error): void;
 	settle(state: FillState, pending: Pending): void;
 	name(state: FillState): string;
+	track(state: FillState): FillTrack;
 };
 
 // A part of a fill's run it still owes.
@@ -245,6 +258,14 @@ export class FillState {
 		if (run) yield run;
 	}
 
+	/** The parts of `[start, end)` a fill out, queued or taken, still owes, in order. */
+	owing(start: bigint, end: bigint): Run[] {
+		return this.#overlapping(start, end).map((live) => ({
+			start: max(live.start, start),
+			end: min(live.end, end),
+		}));
+	}
+
 	/** `asker` left `only`, or every fill: the fills it alone waited on are withdrawn. */
 	leave(asker: Asker, only?: Pending): void {
 		for (const pending of only ? [only] : this.#pending) {
@@ -293,6 +314,20 @@ export class FillState {
 		for (const pending of owing) this.#resolve(pending, start, end);
 	}
 
+	// The keys a fill a handler already took still answers, but `ending`'s. A time start covers no
+	// key, but until answered may answer any from its floor through its time.
+	#taken(ending?: Pending): Run[] {
+		const taken: Run[] = [];
+		for (const live of this.#live) {
+			if (!live.pending.queued && live.pending !== ending) insertRun(taken, live.start, live.end);
+		}
+		for (const pending of this.#pending) {
+			const open = !pending.queued && !pending.done && pending.answer === undefined;
+			if (pending.exclusive && open && pending !== ending) insertRun(taken, pending.floor, pending.end);
+		}
+		return taken;
+	}
+
 	// The live parts overlapping `[start, end)`, lowest first.
 	#overlapping(start: bigint, end: bigint): Live[] {
 		const found: Live[] = [];
@@ -319,10 +354,16 @@ export class FillState {
 		this.#opened.update((opened) => opened + 1);
 	}
 
-	/** Close a handler. The last one leaving names every queued miss dropped, as with none open. */
+	/**
+	 * Close a handler. The last one leaving was the only writer that could create a key below the
+	 * newest group, so what the track's own publisher left unproduced there is skipped first, then
+	 * every queued miss is named dropped, as with none open: a reader waiting on a skipped key sees
+	 * the skip, not the dropped fill. A key a fill already handed out still answers stays with it.
+	 */
 	removeHandler(): void {
 		this.#handlers--;
 		if (this.#handlers > 0) return;
+		this.#track.skipUnclaimed(this.#taken());
 		// A time start nobody took is left unanswered, as the Rust `release_queued` ends it.
 		for (const pending of this.#queue.splice(0)) {
 			if (pending.exclusive) this.#finish(pending);
@@ -380,7 +421,7 @@ export class FillState {
 	#settle(pending: Pending): void {
 		const owed = pending.owed();
 		if (pending.exclusive && owed.length > 0) pending.answer ??= { kind: "dropped" };
-		for (const run of owed) this.#track.drop(run.start, run.end, { error: new NotFound(`group ${run.start}`) });
+		for (const run of owed) this.#track.drop(run.start, run.end);
 		this.#finish(pending);
 	}
 
@@ -437,16 +478,13 @@ export class FillState {
 				} else state.#resolve(pending, key, key + 1n);
 				return true;
 			},
-			drop: (state, pending, start, end, hole) => {
+			drop: (state, pending, start, end) => {
 				const owed = pending.owed(start, end);
 				if (pending.exclusive && owed.length > 0) pending.answer ??= { kind: "dropped" };
 				for (const run of owed) {
-					state.#track.drop(run.start, run.end, hole ?? { error: new NotFound(`group ${run.start}`) });
+					state.#track.drop(run.start, run.end);
 				}
-				// A stale verdict settles only readers that read every group above it, so the readers
-				// waiting now are refused as well, as the Rust `Inner::drop_groups` does.
-				if (hole?.stale !== undefined) fillOps.refuse(state, pending, start, end, hole.error);
-				else state.#resolve(pending, start, end);
+				state.#resolve(pending, start, end);
 			},
 			refuse: (state, pending, start, end, error) => {
 				// A time start's refusal reaches its reader through the lookup, as the error its
@@ -463,8 +501,15 @@ export class FillState {
 				}
 				state.#resolve(pending, start, end);
 			},
-			settle: (state, pending) => state.#settle(pending),
+			settle: (state, pending) => {
+				// The last handler may have left while this fill was out, leaving no one to create what
+				// it still owes: that is skipped with the rest left unproduced below the newest group,
+				// as the handler's close would have, before the fill names what remains dropped.
+				if (state.#handlers === 0) state.#track.skipUnclaimed(state.#taken(pending));
+				state.#settle(pending);
+			},
 			name: (state) => state.#track.name,
+			track: (state) => state.#track,
 		};
 	}
 }
@@ -505,23 +550,6 @@ export interface Lookup {
 	leave(): void;
 }
 
-/**
- * Answer `[start, end)` of `fill` with its source's refusal of a request for them. An OLD one,
- * past the publisher's max age `bound` in milliseconds, says every older group of the fill is
- * stale too, since a timed track's starts never rewind: it binds every reader, so the track
- * records it as a stale verdict under that age, which a new upstream subscription or the drop
- * set's expiry window forgets. Any other refusal, or an OLD one with no max age known here,
- * answers only `[start, end)`, for now. Mirrors the Rust `Inner::reject`.
- * @internal
- */
-export let rejectGroups: (
-	fill: FillGroups,
-	start: bigint,
-	end: bigint,
-	error: Error,
-	bound: number | undefined,
-) => void;
-
 // Constructs the public handles from within this module; assigned in their static blocks.
 let makeGroups: (state: FillState, pending: Pending) => FillGroups;
 let makeRequests: (state: FillState) => Requests;
@@ -552,6 +580,9 @@ export function requestsOf(state: FillState): Requests {
  * {@link FillGroups} here; with none open, the miss is given up. {@link close} it once done, and keep
  * taking fills until then: a reader waits on its fill until it is answered or closed, so a handle
  * left open but unread stalls that reader.
+ *
+ * It is also the only way to create a group below the newest one, with {@link createGroup}, as a
+ * store replaying history or an end-to-end copy does: the producer itself only appends.
  *
  * @public
  */
@@ -587,8 +618,78 @@ export class Requests {
 	}
 
 	/**
-	 * Stop serving. The last handle closing names every miss still queued dropped, so its
-	 * readers stop waiting; a fill already handed out keeps its own handle. Idempotent.
+	 * Create a group whose first frame is `frame`: the group starts at its timestamp, its key on the
+	 * track, converted as {@link Producer.appendGroup} converts it. Unlike that, it may start below
+	 * the newest group. Mirrors the Rust `Requests::create_group`.
+	 *
+	 * It says nothing about the keys around it. A key below it the track's own publisher never
+	 * produced stays owed while a handle lives, since that handle may still create it: an ordered
+	 * reader waits on it, locally or through a relay. Once the last handle closes, every such key is
+	 * skipped, except those a fill already handed out still answers. A key already skipped throws
+	 * {@link Skipped}, a timestamp that doesn't match the track {@link TimestampMismatch}, and the
+	 * reserved key 2^64-1 a `RangeError`.
+	 *
+	 * A key another group holds is replaced: the new group takes the slot, and readers already
+	 * draining the old one keep it. The same broadcast, track, and group key always name the same
+	 * content, and nothing checks it, as with {@link Producer.appendGroup}.
+	 */
+	createGroup(frame: Frame): GroupProducer {
+		this.#open();
+		return fillOps.track(this.#state).createGroup(frame);
+	}
+
+	/**
+	 * {@link createGroup} with its first frame streamed: the group exists once this returns, and
+	 * {@link FrameProducer.finish} hands it back to write the rest. Mirrors the Rust `create_frame`.
+	 */
+	createFrame(info: FrameInfo): FrameProducer {
+		this.#open();
+		return fillOps.track(this.#state).createFrame(info);
+	}
+
+	/**
+	 * Record that the publisher does not have `[start, end)`, at any key: a reader waiting on one
+	 * moves past it as not found, the declared end does not wait for them, and a relay serving this
+	 * track forwards the drop. Unlike a skip it is not permanent: a group created there later is
+	 * served, but only to a reader that has not yet moved past it. A reader the drop already
+	 * settled, here or through a relay, never sees it: the same broadcast, track, and group key
+	 * always name the same content, so a publisher that re-creates a group it dropped breaks that
+	 * for its own broadcast alone. For a producer that knows a group existed but cannot produce it,
+	 * such as a replay whose copy was pruned; one that never will produce it says so with
+	 * {@link skipGroups}. Once the track declared its end, naming any key at or past it throws and
+	 * records nothing. Mirrors the Rust
+	 * `Requests::drop_groups`.
+	 */
+	dropGroups(start: bigint, end: bigint): void {
+		checkKey(start);
+		checkEnd(end);
+		this.#open();
+		fillOps.track(this.#state).dropGroups(start, end);
+	}
+
+	/**
+	 * Declare that the track will never hold `[start, end)`, at any key. A skip is final: creating a group there throws
+	 * {@link Skipped}. A group that finished here keeps what it is, since it was produced after all;
+	 * one still arriving, or aborted, ends for good, as `GroupProducer.skip` ends one. Mirrors the
+	 * Rust `Requests::skip_groups`.
+	 */
+	skipGroups(start: bigint, end: bigint): void {
+		checkKey(start);
+		checkEnd(end);
+		this.#open();
+		fillOps.track(this.#state).skipGroups(start, end);
+	}
+
+	// Refuse a write through a closed handle: the close already skipped what it left unproduced.
+	#open(): void {
+		if (this.#closed.peek()) throw new Error("requests handle is closed");
+	}
+
+	/**
+	 * Stop serving. The last handle closing skips every key below the newest group the track's own
+	 * publisher never produced, since no handle is left to create it, except those a fill already
+	 * handed out still answers; then it names every miss still queued dropped, so its readers stop
+	 * waiting. A fill already handed out keeps its own handle. Idempotent.
 	 */
 	close(): void {
 		if (this.#closed.peek()) return;
@@ -656,10 +757,6 @@ export class FillGroups {
 		makeGroups = (state, pending) => new FillGroups(state, pending);
 		wantedRuns = (fill) => fill.#pending.owed();
 		fillChanged = (fill) => Signal.race(fill.#pending.revision);
-		rejectGroups = (fill, start, end, error, bound) => {
-			if (toStreamCode(error) !== StreamCode.Old || bound === undefined) fill.refuseGroups(start, end, error);
-			else fillOps.drop(fill.#state, fill.#pending, fill.start, end, { error, stale: bound });
-		};
 	}
 
 	/** The most urgent delivery priority among the readers waiting on it now. */

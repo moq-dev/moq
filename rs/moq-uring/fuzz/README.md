@@ -20,8 +20,8 @@ The target body is not in `fuzz_targets/`; it is in `moq-uring`'s `udp::fuzz` mo
 (`src/udp/fuzz.rs`), because the walk is private, and so `just check` replays it on the
 pinned stable toolchain and `just rs miri` runs its seeds under Miri.
 
-Inputs use moq-sock's format and seeds, `moq_sock::udp::fuzz::Control`, described in
-[moq-sock's README](../../moq-sock/fuzz/README.md), so a buffer that splits the two walks
+Inputs use kuic-sock's format and seeds, `kuic_sock::udp::fuzz::Control`, described in
+[kuic-sock's README](../../kuic-sock/fuzz/README.md), so a buffer that splits the two walks
 replays against both. See [moq-mux's README](../../moq-mux/fuzz/README.md) for the corpus
 layout and calling `cargo fuzz` directly.
 
@@ -31,7 +31,7 @@ Beyond "does not panic": the walk reports exactly what a reference model reads f
 well-formed messages' bytes, with or without the malformed end after them, so a malformed
 length stops the walk and keeps everything before it. The model reads each field at its
 byte offset rather than through the C structs and applies messages in order; unlike
-moq-sock, a recognized message without a valid value clears its field. The reported
+kuic-sock, a recognized message without a valid value clears its field. The reported
 stride is never zero.
 
 ## When something fails

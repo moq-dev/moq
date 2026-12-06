@@ -12,6 +12,8 @@ use crate::{Error, Transport};
 use moq_net::Session;
 use url::Url;
 
+pub use kuic_sock::admission::{Admission, Admitted};
+
 // Only the transports that finish their handshake in a spawned future need `.boxed()`;
 // the stream listeners hand back an already-built `Request`.
 use futures::FutureExt;
@@ -54,7 +56,7 @@ impl crate::listen::Config {
 	/// Returns the configured versions, defaulting to all if none specified.
 	pub fn versions(&self) -> moq_net::Versions {
 		if self.version.is_empty() {
-			moq_net::Versions::all()
+			moq_net::Versions::default()
 		} else {
 			moq_net::Versions::from(self.version.clone())
 		}
@@ -68,7 +70,7 @@ impl crate::listen::Config {
 		let mut server = moq_net::Server::new()
 			.with_timeout(self.resolved_timeout()?)
 			.with_versions(self.versions());
-		#[cfg(feature = "relay")]
+		#[cfg(feature = "_relay")]
 		{
 			server = server.with_ietf(self.ietf);
 		}
@@ -169,7 +171,7 @@ pub struct Config {
 	pub tls: Option<crate::tls::Serve>,
 
 	/// Tracks accepted transports through their handshake and session lifetime.
-	pub admission: moq_net::server::Admission,
+	pub admission: kuic_sock::admission::Admission,
 	/// The accept side of the endpoint: what to listen on and how to be trusted.
 	pub listen: crate::listen::Config,
 
@@ -256,7 +258,7 @@ impl Config {
 /// (`--listen-tcp-bind`) and Unix sockets (`--listen-unix-bind`). Create via
 /// [`crate::listen::Config::init`] or [`Server::new`].
 pub struct Server {
-	admission: moq_net::server::Admission,
+	admission: kuic_sock::admission::Admission,
 	moq: moq_net::Server,
 	versions: moq_net::Versions,
 	/// Pending handshakes, each isolated: one panicking (`None`) must not end the listener.
@@ -398,7 +400,6 @@ impl Server {
 		if let Some(addr) = config.tcp.bind.filter(|_| build_streams) {
 			let tls = match config.tcp.tls == Some(true) {
 				true => Some(TcpTls::new(
-					&config,
 					&versions,
 					tls.clone().expect("TLS stream needs an identity"),
 				)?),
@@ -421,7 +422,7 @@ impl Server {
 			unix_allow,
 		);
 
-		let tls_stream = tls.map(|tls| TcpTls::new(&config, &versions, tls)).transpose()?;
+		let tls_stream = tls.map(|tls| TcpTls::new(&versions, tls)).transpose()?;
 
 		let mut moq = config.server()?.with_stats(stats);
 		if let Some(window) = window {
@@ -445,39 +446,6 @@ impl Server {
 			quic,
 			websocket,
 		})
-	}
-
-	/// Accept sessions until the listener stops, serving `origin` to each subscriber.
-	///
-	/// Spawns a task per session and logs (rather than propagates) per-session
-	/// errors, so one bad peer never tears down the listener. Only fails: on a bind
-	/// failure, or with the error [`Listener::accept`] reports once a listener dies.
-	/// No process signal ends it, so race it against your own ctrl-C future to stop
-	/// on one. For per-session
-	/// auth or routing, [`listen`](Self::listen) and drive [`Listener::accept`]
-	/// yourself instead.
-	pub async fn serve_publish(self, origin: moq_net::origin::Consumer) -> crate::Result<()> {
-		let mut server = self;
-		server.moq = server.moq.with_publisher(origin);
-		server.serve().await
-	}
-
-	/// Shared accept loop for the `serve_*` entry points; the origin is already
-	/// attached. Private so a server can't be served with no direction at all, which
-	/// would accept and handshake sessions that carry nothing.
-	async fn serve(self) -> crate::Result<()> {
-		let mut listener = self.listen().await?;
-		if let Some(addr) = listener.local_addr() {
-			tracing::info!(%addr, "listening");
-		}
-		loop {
-			let request = listener.accept().await?;
-			crate::runtime::Spawner::current().spawn(crate::panic::isolate(async move {
-				if let Err(err) = serve_session(request).await {
-					tracing::warn!(%err, "session ended with error");
-				}
-			}));
-		}
 	}
 
 	/// Serve `tls://` on connections another listener accepts, such as an HTTPS
@@ -818,16 +786,10 @@ impl Drop for Listener {
 	}
 }
 
-/// Complete one accepted [`Request`] and wait for the session to close.
-async fn serve_session(request: Request) -> crate::Result<()> {
-	let session = request.ok().await?;
-	Err(session.closed().await.into())
-}
-
 /// The MoQ server an accepted connection handshakes against.
 #[derive(Clone)]
 struct Setup {
-	admission: moq_net::server::Admission,
+	admission: kuic_sock::admission::Admission,
 	server: moq_net::Server,
 }
 
@@ -911,11 +873,7 @@ struct TcpTls {
 impl TcpTls {
 	// The same certificate resolver and client-certificate policy as the QUIC
 	// listeners, so CA roots mean the same on `tls://`.
-	fn new(
-		_config: &crate::listen::Config,
-		versions: &moq_net::Versions,
-		serve: crate::tls::Serve,
-	) -> crate::Result<Self> {
+	fn new(versions: &moq_net::Versions, serve: crate::tls::Serve) -> crate::Result<Self> {
 		let alpn = stream_versions(versions)
 			.alpns()
 			.iter()
@@ -930,9 +888,10 @@ impl TcpTls {
 
 /// A bound stream listener, before its accept loop is spawned.
 enum BoundListener {
-	Tcp(crate::tcp::Listener),
+	// Boxed, as each carries a whole session config and the two differ by a TLS one.
+	Tcp(Box<crate::tcp::Listener>),
 	#[cfg(unix)]
-	Unix(crate::unix::Listener),
+	Unix(Box<crate::unix::Listener>),
 }
 
 impl StreamBind {
@@ -1035,7 +994,7 @@ impl StreamListeners {
 					let local = listener.local_addr()?;
 					tracing::info!(addr = %local, tls = encrypted, "listening (tcp)");
 					self.tcp_local_addr = Some(local);
-					pending.push(BoundListener::Tcp(listener));
+					pending.push(BoundListener::Tcp(Box::new(listener)));
 				}
 				#[cfg(unix)]
 				StreamBind::Unix(path, prebound) => {
@@ -1051,7 +1010,7 @@ impl StreamListeners {
 					// directory or uid/gid/pid allowlist is the access gate.
 					listener.set_mode(0o666)?;
 					tracing::info!(path = %path.display(), allow = ?self.unix_allow, "listening (unix)");
-					pending.push(BoundListener::Unix(listener));
+					pending.push(BoundListener::Unix(Box::new(listener)));
 				}
 			}
 		}
@@ -1064,7 +1023,7 @@ impl StreamListeners {
 	/// No-op when nothing is waiting: either nothing was configured, or the loops
 	/// are already running. `server` is the configuration each accepted session
 	/// handshakes against, fixed by the time this runs.
-	fn serve(&mut self, server: &moq_net::Server, admission: &moq_net::server::Admission) {
+	fn serve(&mut self, server: &moq_net::Server, admission: &kuic_sock::admission::Admission) {
 		if self.pending.is_empty() {
 			return;
 		}
@@ -1076,9 +1035,9 @@ impl StreamListeners {
 		let (tx, rx) = tokio::sync::mpsc::channel(16);
 		for listener in self.pending.drain(..) {
 			let task = match listener {
-				BoundListener::Tcp(listener) => spawn_tcp_loop(listener, setup.clone(), tx.clone()),
+				BoundListener::Tcp(listener) => spawn_tcp_loop(*listener, setup.clone(), tx.clone()),
 				#[cfg(unix)]
-				BoundListener::Unix(listener) => spawn_unix_loop(listener, setup.clone(), self.unix_allow.clone(), tx.clone()),
+				BoundListener::Unix(listener) => spawn_unix_loop(*listener, setup.clone(), self.unix_allow.clone(), tx.clone()),
 			};
 			self.tasks.push(task);
 		}
@@ -1216,7 +1175,7 @@ pub(crate) struct Incoming {
 	pub identity: Option<crate::tls::PeerIdentity>,
 	/// When the whole accept must finish; see [`moq_net::Server::deadline`].
 	pub deadline: Option<kio::clock::Instant>,
-	pub active: moq_net::server::Admitted,
+	pub active: kuic_sock::admission::Admitted,
 }
 
 impl Incoming {
@@ -1225,7 +1184,7 @@ impl Incoming {
 	pub(crate) fn new(
 		transport: Transport,
 		deadline: Option<kio::clock::Instant>,
-		active: moq_net::server::Admitted,
+		active: kuic_sock::admission::Admitted,
 	) -> Self {
 		Self {
 			transport,
@@ -1259,7 +1218,7 @@ impl Incoming {
 		remote: Option<std::net::SocketAddr>,
 		local: Option<std::net::SocketAddr>,
 		deadline: Option<kio::clock::Instant>,
-		active: moq_net::server::Admitted,
+		active: kuic_sock::admission::Admitted,
 	) -> Self {
 		let server_name = session.server_name().map(str::to_owned);
 		let identity = tls
@@ -1361,7 +1320,7 @@ impl std::fmt::Debug for QuicLimits {
 /// otherwise the Server's configuration is used by default. Call [Self::ok] to start the
 /// session, or [Self::reject] to reject it (which closes the just-established session).
 pub struct Request {
-	active: moq_net::server::Admitted,
+	active: kuic_sock::admission::Admitted,
 	transport: Transport,
 	/// The request URL for WebTransport/WebSocket. `None` for bindings whose path rides SETUP.
 	url: Option<Url>,
@@ -1401,7 +1360,7 @@ impl Request {
 			active,
 		} = incoming;
 		let handshake = server
-			.handshake(moq_net::time::Instant::now(), session)
+			.handshake(moq_net::clock::Instant::now(), session)
 			.with_deadline(deadline)
 			.await?;
 		Ok(Self {
@@ -1448,7 +1407,7 @@ impl Request {
 	/// Assign the Node ID this peer's routes are attributed to; see
 	/// [`moq_net::server::Handshake::with_peer_node`]. Derive it from [`Self::peer_identity`],
 	/// never from something coarser.
-	pub fn with_peer_node(mut self, node: std::num::NonZeroU64) -> Self {
+	pub fn with_peer_node(mut self, node: moq_net::NodeId) -> Self {
 		*self.handshake = (*self.handshake).with_peer_node(node);
 		self
 	}
@@ -1544,7 +1503,7 @@ impl Request {
 			async move {
 				crate::panic::isolate(async move {
 					let _active = active;
-					moq_net::time::run(driver).await;
+					moq_net::clock::run(driver).await;
 					Ok(())
 				})
 				.await
@@ -1645,16 +1604,18 @@ impl Request {
 		self.handshake.requests()
 	}
 
-	/// The identity the peer declared in its SETUP (moq-lite-05+).
+	/// Returns the Node ID the peer declared for itself; see
+	/// [`moq_net::server::Handshake::declared_node`].
 	///
 	/// A peer declares this when it attaches a publish or subscribe origin:
 	/// its Hop ID, or from moq-lite-07 its Node ID.
-	/// Older versions and peers without one return `None`.
+	/// Older versions and peers without one return `None`. It is not the id the session
+	/// assigns the peer ([`moq_net::Session::peer_node`]).
 	///
 	/// Self-declared, so treat it as a correlation hint rather than an
 	/// authenticated identity: authorize on the token or client certificate.
-	pub fn peer_node(&self) -> Option<std::num::NonZeroU64> {
-		self.handshake.peer_node()
+	pub fn declared_node(&self) -> Option<moq_net::NodeId> {
+		self.handshake.declared_node()
 	}
 
 	/// The implementation the client advertised in its SETUP, such as
@@ -1856,7 +1817,7 @@ mod tests {
 	async fn tcp_stalled_handshake_does_not_block_accept() {
 		use futures::FutureExt;
 		use tokio::io::AsyncReadExt;
-		let admission = moq_net::server::Admission::default();
+		let admission = kuic_sock::admission::Admission::default();
 		let listener = crate::tcp::Listener::bind("127.0.0.1:0".parse().unwrap())
 			.await
 			.unwrap()
@@ -1894,7 +1855,7 @@ mod tests {
 	/// handshake it would then cut off.
 	#[tokio::test]
 	async fn tcp_closed_activity_refuses_at_accept() {
-		let admission = moq_net::server::Admission::default();
+		let admission = kuic_sock::admission::Admission::default();
 		admission.close().await;
 		let listener = crate::tcp::Listener::bind("127.0.0.1:0".parse().unwrap())
 			.await
@@ -1985,7 +1946,7 @@ mod tests {
 	async fn unix_stalled_handshake_does_not_block_accept() {
 		use futures::FutureExt;
 		use tokio::io::AsyncReadExt;
-		let admission = moq_net::server::Admission::default();
+		let admission = kuic_sock::admission::Admission::default();
 		let dir = tempfile::tempdir().unwrap();
 		let path = dir.path().join("listener.sock");
 		let listener = crate::unix::Listener::bind(&path)
@@ -2098,7 +2059,7 @@ mod tests {
 	async fn upgraded_websocket_preserves_request_metadata() {
 		use moq_net::transport::poll::{SendOptions, SendStream as _, Session as _};
 		let (client, server) = tokio::io::duplex(64 * 1024);
-		let admission = moq_net::server::Admission::default();
+		let admission = kuic_sock::admission::Admission::default();
 		let url = "wss://example.com/room?jwt=token".parse().unwrap();
 		let mut options = crate::websocket::Options::new(url, moq_net::Server::new(), admission.enter().unwrap());
 		options.link = Link {
@@ -2143,7 +2104,7 @@ mod tests {
 			.enable_all()
 			.build()
 			.unwrap();
-		let admission = moq_net::server::Admission::default();
+		let admission = kuic_sock::admission::Admission::default();
 		let (mut request, _client) = runtime.block_on(async {
 			let (client, server) = session_pair().await;
 			let mut setup = client.open_uni(SendOptions::default()).await.unwrap();
@@ -2155,7 +2116,7 @@ mod tests {
 			}
 			let handshake = moq_net::Server::new()
 				.with_timeout(Some(std::time::Duration::from_secs(60)))
-				.handshake(moq_net::time::Instant::now(), server)
+				.handshake(moq_net::clock::Instant::now(), server)
 				.await
 				.expect("a buffered SETUP");
 			let request = Request {
@@ -2181,7 +2142,7 @@ mod tests {
 		for protocol in ["qmux-01.moq-lite-06", "qmux-01.moqt-18", "qmux-01.moqt-22"] {
 			for path in ["", "/room?jwt=url-token", "/other?jwt=setup-token"] {
 				let (client, server) = tokio::io::duplex(64 * 1024);
-				let admission = moq_net::server::Admission::default();
+				let admission = kuic_sock::admission::Admission::default();
 				let mut options = crate::websocket::Options::new(
 					"wss://example.com/room?jwt=url-token".parse().unwrap(),
 					moq_net::Server::new(),
@@ -2393,7 +2354,7 @@ mod tests {
 			server: moq_net::Server::new().with_timeout(Some(timeout)),
 		};
 		let start = kio::clock::now();
-		let accept = setup.server.handshake(moq_net::time::Instant::now(), peer.clone());
+		let accept = setup.server.handshake(moq_net::clock::Instant::now(), peer.clone());
 		let Err(err) = accept.with_deadline(setup.deadline()).await else {
 			panic!("a peer that never sent SETUP was accepted");
 		};
@@ -2419,7 +2380,7 @@ mod tests {
 			async move {
 				let _ = moq_net::Client::new()
 					.with_versions("moq-lite-02".parse::<moq_net::Version>().unwrap().into())
-					.connect(moq_net::time::Instant::now(), recorder)
+					.connect(moq_net::clock::Instant::now(), recorder)
 					.await;
 			}
 		});
@@ -2478,19 +2439,19 @@ mod tests {
 		let transport = client.clone();
 		let connect = tokio::spawn(async move {
 			let (session, driver) = moq_net::Client::new()
-				.connect(moq_net::time::Instant::now(), transport)
+				.connect(moq_net::clock::Instant::now(), transport)
 				.await
 				.expect("client handshake");
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 			session
 		});
 
-		let accept = setup.server.handshake(moq_net::time::Instant::now(), server);
+		let accept = setup.server.handshake(moq_net::clock::Instant::now(), server);
 		let Ok(request) = accept.with_deadline(deadline).await else {
 			panic!("a prompt SETUP was refused");
 		};
 		let (_session, driver) = request.ok().await.expect("server handshake");
-		tokio::spawn(moq_net::time::run(driver));
+		tokio::spawn(moq_net::clock::run(driver));
 		let _client = connect.await.unwrap();
 
 		kio::clock::sleep(timeout * 2).await;
@@ -2524,10 +2485,10 @@ mod tests {
 					.expect("upgrade"),
 			);
 			let (_session, driver) = moq_net::Client::new()
-				.connect(moq_net::time::Instant::now(), session)
+				.connect(moq_net::clock::Instant::now(), session)
 				.await
 				.expect("client handshake");
-			moq_net::time::run(driver).await
+			moq_net::clock::run(driver).await
 		});
 
 		let request = kio::clock::timeout(std::time::Duration::from_secs(5), listener.accept())
@@ -2627,14 +2588,13 @@ mod tests {
 	}
 
 	/// The stream listeners must hand accepted sessions to the *configured*
-	/// [`moq_net::Server`]. [`Server::serve_publish`] sets the publisher there
-	/// rather than on the request, so a session that handshakes against any other
-	/// server accepts and then serves nothing.
+	/// [`moq_net::Server`]. [`Config::publisher`] sets the publisher there rather
+	/// than on the request, so a session that handshakes against any other server
+	/// accepts and then serves nothing.
 	#[cfg(unix)]
 	#[tokio::test]
 	async fn unix_listener_serves_the_configured_publisher() {
 		kio::clock::host_time(); // a real Unix socket
-		use rand::RngExt;
 
 		// macOS caps AF_UNIX paths near 104 bytes and the system temp dir is long,
 		// so bind under /tmp with a name unique to this process.
@@ -2657,26 +2617,21 @@ mod tests {
 			.expect("append group");
 		group.finish().expect("finish group");
 
-		let mut config = crate::listen::Config::default();
-		config.unix.bind = Some(path.clone());
-		let server = config.init(Default::default()).expect("server init");
-
+		let mut listen = crate::listen::Config::default();
+		listen.unix.bind = Some(path.clone());
 		// The publisher lives on the server, never on the accepted request.
-		let serve = tokio::spawn(server.serve_publish(origin.consume()));
-
-		// `serve` binds the socket; wait for it. Keep the last error, since a bind
-		// failure is the only clue to why it never showed up.
-		const MAX_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
-		let deadline = kio::clock::now().saturating_add(std::time::Duration::from_secs(5));
-		let mut delay = std::time::Duration::from_millis(1);
-		while let Err(err) = tokio::net::UnixStream::connect(&path).await {
-			assert!(kio::clock::now() < deadline, "unix listener never bound: {err}");
-			// Bound to its own statement so the (non-Send) rng doesn't live across the
-			// await, which would make this future unspawnable.
-			let wait = delay.mul_f64(0.5 + rand::rng().random::<f64>() / 2.0);
-			kio::clock::sleep(wait).await;
-			delay = (delay * 2).min(MAX_DELAY);
+		let server = Config {
+			listen,
+			publisher: Some(origin.consume()),
+			..Default::default()
 		}
+		.init_streams()
+		.expect("server init");
+		let mut listener = server.listen().await.expect("listen");
+		let serve = tokio::spawn(async move {
+			let session = listener.accept().await.expect("accept").ok().await.expect("handshake");
+			session.closed().await
+		});
 
 		const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -2886,15 +2841,13 @@ mod tests {
 		assert!(matches!(err, Error::Accept(Transport::Quic)), "{err}");
 	}
 
-	/// A server with nothing to accept from fails `serve_*` at once rather than
-	/// returning as if it had served and stopped.
+	/// A server with nothing to accept from fails its first accept at once rather than
+	/// waiting for a session that can never come.
 	#[tokio::test]
 	async fn serving_nothing_is_an_error() {
 		let server = Config::default().init_streams().expect("server");
-		let err = server
-			.serve_publish(crate::origin::spawn().consume())
-			.await
-			.unwrap_err();
+		let mut listener = server.listen().await.expect("listen");
+		let err = listener.accept().await.err().expect("nothing to accept from");
 		assert!(matches!(err, Error::NoBackend(_)), "{err}");
 	}
 

@@ -47,7 +47,7 @@ pub struct Publisher {
 	// The importer's per-stream counters, logged as `moq import ts` logs them, under a
 	// span naming the path, since one server carries many ingests.
 	log: ts::stats::Log,
-	sampled: moq_net::time::Instant,
+	sampled: moq_net::clock::Instant,
 	span: tracing::Span,
 }
 
@@ -101,7 +101,7 @@ impl Publisher {
 		Ok(Self {
 			importer,
 			log: ts::stats::Log::default(),
-			sampled: moq_net::time::Instant::now(),
+			sampled: moq_net::clock::Instant::now(),
 			span: tracing::info_span!("srt", %path),
 		})
 	}
@@ -129,7 +129,7 @@ impl Publisher {
 			Importer::All(programs) => programs.decode(&data).map_err(moq_mux::Error::from)?,
 		}
 		if self.sampled.elapsed() >= ts::stats::Log::INTERVAL {
-			self.sampled = moq_net::time::Instant::now();
+			self.sampled = moq_net::clock::Instant::now();
 			let _span = self.span.enter();
 			self.log.sample(self.stats());
 		}
@@ -177,17 +177,6 @@ impl Publisher {
 		// The drain at end of input can publish a frame nothing vouched for.
 		span.in_scope(|| log.finish(&stats));
 		Ok(moq_mux::Linger::new(broadcasts, ended, linger))
-	}
-
-	/// Abort the published tracks with `err` so subscribers see the real cause
-	/// (the SRT caller dropped, a demux error) rather than a generic `Error::Dropped`.
-	///
-	/// Consumes the publisher and closes the broadcasts.
-	pub fn abort(self, err: moq_net::Error) {
-		match self.importer {
-			Importer::One(republish) => republish.abort(err),
-			Importer::All(programs) => programs.abort(err),
-		}
 	}
 }
 
@@ -248,6 +237,8 @@ impl Subscriber {
 			Err(moq_net::Error::Closed) => return Ok(None),
 			Err(err) => return Err(err.into()),
 		};
+		// The first identity followed may be a cold claim's, which the catalog follows onto its
+		// job; the follower governs every change after that.
 		let source = moq_mux::Source::new(origin.clone(), broadcast);
 		let catalog = source.catalog::<ts::Ext>(moq_mux::catalog::CatalogFormat::Hang).await?;
 		let export = ts::Export::new(source, catalog, options.latency.max(MIN_DELAY));
@@ -286,7 +277,7 @@ mod tests {
 	fn produce_origin() -> moq_net::origin::Producer {
 		let (producer, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
 		if tokio::runtime::Handle::try_current().is_ok() {
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 		} else {
 			// A sync test: nothing polls the driver, and dropping it would tear
 			// the origin down, so leak it and rely on the synchronous half.
@@ -666,7 +657,7 @@ mod tests {
 		assert!(
 			matches!(
 				origin.consume().request("ingest", None).await,
-				Err(moq_net::Error::Unroutable)
+				Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable))
 			),
 			"nothing is published on the bare path"
 		);
@@ -915,7 +906,7 @@ mod tests {
 		loop {
 			match reader.read().await.unwrap()? {
 				moq_mux::container::Read::Frame { frame, .. } => return Some(frame),
-				moq_mux::container::Read::Gap { .. } | moq_mux::container::Read::End { .. } => continue,
+				_ => continue,
 			}
 		}
 	}

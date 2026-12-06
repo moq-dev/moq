@@ -3,7 +3,6 @@ import { parseArgs } from "node:util";
 import * as Auth from "@moq/auth";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
-import { Hex, Libav } from "@moq/hang/util";
 import * as Json from "@moq/json";
 import * as Moq from "@moq/net";
 import { install } from "@moq/web-transport";
@@ -23,6 +22,32 @@ const duration = (ms: number): unknown => (Clock ? Clock.Duration.millis(ms) : m
 const micros = (timestamp: unknown): number =>
 	typeof timestamp === "number" ? timestamp : Math.floor((timestamp as { asMicros(): number }).asMicros());
 type TimestampMicros = Parameters<typeof Moq.Time.Timestamp.fromMicros>[0];
+
+// Released packages up to 0.5 hex-decode and load the libav polyfill through `@moq/hang/util`.
+// From 0.22, hex is `Catalog.Hex` and the polyfill is loaded here from the published @moq/libav
+// (these lanes send Opus alone, so libav's own codecs suffice). The specifier is a variable so the
+// checkout's type-check skips the subpath it no longer has.
+type Util = { Hex: { toBytes(hex: string): Uint8Array }; Libav: { polyfill(): Promise<boolean> } };
+const HANG_UTIL = "@moq/hang/util";
+const { Hex, Libav }: Util =
+	"Hex" in Catalog
+		? { Hex: Catalog.Hex, Libav: { polyfill } }
+		: // fallow-ignore-next-line unresolved-import
+			((await import(HANG_UTIL)) as Util);
+
+async function polyfill(): Promise<boolean> {
+	if (globalThis.AudioDecoder) return true;
+	const [{ default: LibAV }, libav] = await Promise.all([
+		import("@moq/libav"),
+		import("@kixelated/libavjs-webcodecs-polyfill"),
+	]);
+	await libav.load({ LibAV, polyfill: true });
+	return true;
+}
+
+// The error namespace was `Error` before the checkout renamed it `Errors`; read whichever exists.
+const Errors = ((Moq as { Errors?: typeof Moq.Errors }).Errors ??
+	(Moq as unknown as { Error: typeof Moq.Errors }).Error) as typeof Moq.Errors;
 
 // Group completion was renamed after @moq/net 0.4.7. Select the installed API
 // once before connecting, so the same client can publish with either package.
@@ -55,7 +80,7 @@ async function catalog<T>(bc: Moq.Broadcast.Consumer, pick: (root: Catalog.Root)
 			}
 		} catch (err) {
 			// The relay resets a group a newer snapshot supersedes; resync from the next.
-			if (!(err instanceof Moq.Error.Stream)) throw err;
+			if (!(err instanceof Errors.Stream)) throw err;
 		}
 	}
 }
@@ -89,7 +114,7 @@ async function video(bc: Moq.Broadcast.Consumer, [name, config]: [string, Catalo
 			}
 		} catch (err) {
 			// The relay resets a group a newer one supersedes; move on to the next.
-			if (!(err instanceof Moq.Error.Stream)) throw err;
+			if (!(err instanceof Errors.Stream)) throw err;
 		}
 	}
 	throw new Error("no frame data received");

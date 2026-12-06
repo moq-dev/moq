@@ -6,10 +6,8 @@ import { MAX_FRAME_BYTES } from "../util/limits.ts";
 import { FetchHeader } from "./fetch.ts";
 import {
 	decodeFetchObject,
-	decodeGroupGap,
 	decodeObjectProperties,
 	EndOfRange,
-	encodeGroupGap,
 	encodeObjectProperties,
 	Frame,
 	Group,
@@ -25,12 +23,13 @@ function block(...values: (number | bigint)[]): Uint8Array {
 	return concat(values.map((value) => encodeVarint(value, VERSION)));
 }
 
-function readGap(properties: Uint8Array): bigint | undefined {
-	return new Cursor(properties, VERSION).exact(properties.byteLength, decodeGroupGap);
+function readGap(properties: Uint8Array = new Uint8Array()): bigint | undefined {
+	return new Cursor(properties, VERSION).exact(properties.byteLength, decodeObjectProperties).groupGap;
 }
 
 test("a Prior Group ID Gap round trips", () => {
-	for (const gap of [1n, 63n, 64n, 1n << 40n]) expect(readGap(encodeGroupGap(gap, VERSION))).toBe(gap);
+	for (const gap of [1n, 63n, 64n, 1n << 40n])
+		expect(readGap(encodeObjectProperties({ groupGap: gap }, VERSION))).toBe(gap);
 });
 
 test("a Prior Group ID Gap is read among other properties, a Timestamp only skipped", () => {
@@ -62,10 +61,18 @@ test("a repeated Prior Group ID Gap is a malformed track", () => {
 test("a received object's time is its group's key", () => {
 	expect(objectTime(Timescale.MILLI, 1234n)).toEqual(Timestamp.fromMillis(1234));
 	expect(objectTime(undefined, 1234n)).toEqual(Timestamp.unscaled(1234n));
-	// A key past what a Timestamp holds at a scale refuses the group; unscaled, any key is fine.
+	// A key past what a Timestamp holds refuses the group as unsupported here, scaled or not.
 	const huge = BigInt(Number.MAX_SAFE_INTEGER) + 1n;
-	expect(() => objectTime(Timescale.MILLI, huge)).toThrow(RangeError);
-	expect(objectTime(undefined, huge).key).toBe(huge);
+	for (const timescale of [Timescale.MILLI, undefined]) {
+		let err: unknown;
+		try {
+			objectTime(timescale, huge);
+		} catch (e) {
+			err = e;
+		}
+		expect(err).toBeInstanceOf(StreamError);
+		expect((err as StreamError).code).toBe(StreamCode.NotSupported);
+	}
 });
 
 test("an object's header goes out in one write, ahead of its payload", async () => {

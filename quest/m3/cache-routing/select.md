@@ -56,7 +56,7 @@ on warmth; starting only after the cut, as decided 2026-11-17). The cut now
 waits on the mesh replay (`test/mesh-replay/`) and the flaws the audit found, so the port has that long. If it has landed and been
 through the mesh replay when the cut is made, its wire is in lite-07; if
 not, lite-07 freezes without it and the wire moves to the next wip version.
-[The cut](/quest/m2/lite07-finalize.md) checks it as one of its steps. The
+[The cut](https://github.com/moq-dev/moq/pull/10595) checks it as one of its steps. The
 reason for the change: a deployment expects warm pulls to cut what its
 backbone carries by a large part, and a release is the only way its
 production mesh gets them.
@@ -407,21 +407,23 @@ uplink hands it to one other drone, not four (94 against settled pulls'
   and the churn sweep onto production relays: pops, drones in turn and at
   once, the lost uplink, the ring, the tiers, and random churned mesh 503.
 - Port the rule the `verify-warm` model checks as `Rule = "order"`, moved here
-  from [moq-net-reconnect-warm](/quest/m4/formal-invariants/moq-net-reconnect-warm.md)
+  from [moq-net-reconnect-warm](/quest/m3/formal-invariants/moq-net-reconnect-warm.md)
   after the 2026-11-29 decision on
   [moq-dev/moq#9992](https://github.com/moq-dev/moq/pull/9992):
-  - If [kio-model-liveness](/quest/m4/formal-invariants/kio-model-liveness.md)
+  - If [moq's model checks run on kla](/quest/m3/formal-invariants/kla.md)
     has landed, replace `rs/moq-net/verify/warm/` (`WarmSettle.tla`) and
-    `.agents/skills/verify-warm/` with a pure `kio::model` liveness proof
-    (`PullsQuiet` / `EventuallyFed` over bounded topologies including
-    `Drones`, `Flap`, and `Mesh503`, plus negative witnesses matching the
-    rejected `Pick` and `Orderless` rules).
-  - If `kio-model-liveness` has not landed yet when this port runs (since `m3`
-    cannot require an `m4` quest), keep `verify-warm` (`WarmSettle.tla`) in
-    step with the port and move its Coverage table from the simulator onto the
-    port; [formal-invariants](/quest/m4/formal-invariants/README.md)'s closing
-    work then replaces `WarmSettle.tla` and retires `verify-warm` once
-    `kio-model-liveness` lands.
+    `.agents/skills/verify-warm/` with a pure `kla` liveness proof
+    (`kla::live` checking `PullsQuiet` / `EventuallyFed` over bounded
+    topologies including `Drones`, `Flap`, and `Mesh503`, plus negative
+    witnesses matching the rejected `Pick` and `Orderless` rules). `kla`
+    replaced the planned `kio::model` liveness checker (decided 2026-12-01,
+    maintainer, /quest-import of
+    [#10155](https://github.com/moq-dev/moq/issues/10155)).
+  - If it has not landed yet when this port runs (while `kla` waits on
+    crates.io publication), keep `verify-warm` (`WarmSettle.tla`) in step with the
+    port and move its Coverage table from the simulator onto the port;
+    [formal-invariants](/quest/m3/formal-invariants/README.md)'s closing work
+    then replaces `WarmSettle.tla` and retires `verify-warm` once it lands.
   - If the maintainer drops this quest under Waiting, retire
     `rs/moq-net/verify/warm/` and `.agents/skills/verify-warm/` in the dropping
     PR.
@@ -553,10 +555,9 @@ lite-07 freezes changes.
 
 ## Required
 
-- [The lite-07 cut](/quest/m2/lite07-finalize.md) - the port's wire goes in the first wip version after it
 - [Track failover](/quest/m3/route-health/failover.md) - owns the shared per-Instance copy layer below `Front` that ranked-reader routing reuses
 
 ## Related
 
 - `test/mesh-replay/` - run the post-cut port against the mesh with `just test mesh-replay --new <its relay>`
-- [Reconnect and routing invariants](/quest/m4/formal-invariants/moq-net-reconnect-warm.md) - sibling `kio::model` verification quest; warm-pull liveness and `WarmSettle.tla` retirement moved here so reconnect verification is not blocked on this port
+- [Reconnect and routing invariants](/quest/m3/formal-invariants/moq-net-reconnect-warm.md) - sibling `kio::model` verification quest; warm-pull liveness and `WarmSettle.tla` retirement moved here so reconnect verification is not blocked on this port

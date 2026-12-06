@@ -31,7 +31,7 @@ pub(crate) fn egress(info: &crate::track::Info, compression: bool) -> Result<(),
 			.as_ref()
 			.is_some_and(|p| p.sealed().any(|id| id == COMPRESSION))
 	{
-		return Err(crate::Error::Unsupported);
+		return Err(crate::Error::Stream(crate::StreamError::NotSupported));
 	}
 	Ok(())
 }
@@ -55,7 +55,10 @@ mod tests {
 
 	#[test]
 	fn negotiation_requires_an_offer() {
-		for version in crate::Versions::all().iter().filter_map(|v| Version::try_from(*v).ok()) {
+		for version in crate::Versions::default()
+			.iter()
+			.filter_map(|v| Version::try_from(*v).ok())
+		{
 			let mut parameters = Parameters::default();
 			assert!(!from_setup(&parameters).unwrap());
 			into_setup(&mut parameters);

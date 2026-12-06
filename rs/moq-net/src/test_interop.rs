@@ -344,7 +344,7 @@ fn lite_varint_interop() {
 
 		let datagram = lite::Datagram {
 			subscribe: (1 << 40) + 1,
-			sequence: 300,
+			sequence: Some(300),
 			timestamp: (1 << 50) + 5,
 			payload: bytes::Bytes::from_static(b"x"),
 		}
@@ -714,7 +714,7 @@ fn ietf_track_status_interop() {
 		assert!(
 			matches!(
 				request::from_code(code, request::Kind::TrackStatus, version),
-				crate::Error::NotFound
+				crate::Error::Stream(crate::StreamError::NotFound)
 			),
 			"{version}: missing broadcast refused with {code}"
 		);

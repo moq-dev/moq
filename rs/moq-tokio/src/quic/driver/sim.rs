@@ -24,7 +24,7 @@ use std::{
 };
 
 pub use kuic::sim::{Bottleneck, Link, QueueStats, Rules};
-use moq_sock::udp::{EcnCodepoint, RecvMeta, Transmit};
+use kuic_sock::udp::{EcnCodepoint, RecvMeta, Transmit};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 
 use super::{Duration, endpoint::AsyncUdpSocket};
@@ -161,7 +161,7 @@ impl Network {
 
 /// One machine's address on a [`Network`]
 ///
-/// Set it as [`client::Config::sim`](crate::client::Config::sim) or
+/// Set it as [`client::Sim::Host`](crate::client::Sim::Host) or
 /// [`server::Config::sim`](crate::server::Config::sim) to bind that side's QUIC endpoint
 /// here, on the configured bind port, instead of opening a UDP socket. Each endpoint it binds
 /// draws its random seed from the network's, so a seed replays the endpoints too.

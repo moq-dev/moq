@@ -73,6 +73,12 @@ class Trends(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing or renamed: artifact"):
             report.compare(renamed, [row("2026-10-09")])
 
+    def test_admits_retired_artifacts(self):
+        older = row("2026-10-09")
+        (name,) = sorted(report.RETIRED)[:1]
+        older["bytes"][name] = 100
+        self.assertEqual(report.compare(row("2026-10-10"), [older]), [])
+
     def test_retains_last_same_date_anchor(self):
         first, second = row("2026-10-10"), row("2026-10-10")
         second["bytes"]["added"] = 100

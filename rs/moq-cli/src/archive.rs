@@ -404,7 +404,10 @@ mod tests {
 				if path.is_dir() {
 					pending.push(path);
 				} else {
-					files.push(path.strip_prefix(dir).unwrap().to_string_lossy().into_owned());
+					// Joined with `/` like the object keys, whatever the host's separator.
+					let relative = path.strip_prefix(dir).unwrap().components();
+					let parts: Vec<_> = relative.map(|part| part.as_os_str().to_string_lossy()).collect();
+					files.push(parts.join("/"));
 				}
 			}
 		}
@@ -436,7 +439,7 @@ mod tests {
 			let broadcast = origin.route(path, moq_net::origin::RouteOptions::hidden()).unwrap();
 			let track = broadcast.broadcast().create_track("video", info.clone()).unwrap();
 			let group = track
-				.create_group(Frame::new(Timestamp::from_millis(0).unwrap(), path))
+				.append_group(Frame::new(Timestamp::from_millis(0).unwrap(), path))
 				.unwrap();
 			group.finish().unwrap();
 			broadcast.announce().unwrap();
@@ -494,7 +497,7 @@ mod tests {
 		let broadcast = origin.route(path, moq_net::origin::RouteOptions::hidden()).unwrap();
 		let track = broadcast.broadcast().create_track("video", info).unwrap();
 		let group = track
-			.create_group(Frame::new(Timestamp::from_millis(0).unwrap(), path))
+			.append_group(Frame::new(Timestamp::from_millis(0).unwrap(), path))
 			.unwrap();
 		group.finish().unwrap();
 		broadcast.announce().unwrap();
@@ -585,7 +588,7 @@ mod tests {
 			.await
 			.expect("the export follows the listed path")
 			.unwrap();
-		request.reject(moq_net::Error::NotFound);
+		request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 
 		let good = publish(&origin, "live/b", Timescale::MILLI);
 		let good_end = format!("live/b/@{}/.end", moq_hls::export::token(&good.0.identity()));
@@ -595,11 +598,11 @@ mod tests {
 		recording.abort();
 	}
 
-	/// A track aborted with an error code, then its route dropped, ends only its own recording.
-	/// The archive records the abort as an end and returns `Ok`, so this does not reach the
+	/// A track dropped unfinished, then its route dropped, ends only its own recording. The
+	/// archive stores no end for the dropped track and returns `Ok`, so this does not reach the
 	/// failure isolation the tests above pin.
 	#[tokio::test(start_paused = true)]
-	async fn an_aborted_track_leaves_the_others_recording() {
+	async fn a_dropped_track_leaves_the_others_recording() {
 		let dir = tempfile::tempdir().unwrap();
 		let args = ExportArgs {
 			store: Url::from_directory_path(dir.path()).unwrap(),
@@ -614,7 +617,7 @@ mod tests {
 			.await
 			.expect("the export subscribes")
 			.unwrap();
-		track.abort(moq_net::Error::Cancel).unwrap();
+		drop(track);
 		drop(gone);
 		kio::clock::sleep(Duration::from_secs(1)).await;
 		assert!(!recording.is_finished(), "a dropped publisher ended the export");
@@ -644,7 +647,7 @@ mod tests {
 		for sequence in 0..2 {
 			let pts = Timestamp::from_millis(sequence * 1000).unwrap();
 			video
-				.create_group(Frame::new(pts, format!("frame {sequence}")))
+				.append_group(Frame::new(pts, format!("frame {sequence}")))
 				.unwrap()
 				.finish()
 				.unwrap();

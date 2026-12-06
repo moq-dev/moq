@@ -182,6 +182,7 @@ export class Producer {
 
 	static {
 		makeProducer = (info, ops) => new Producer(info, ops);
+		hooks.abortFrame = (frame, error) => frame.#fail(error);
 	}
 
 	/** Bytes still needed to complete the frame. */
@@ -204,9 +205,16 @@ export class Producer {
 		return this.#ops.finish();
 	}
 
-	/** Fail the frame and its group with `error`. A no-op once the frame finished or aborted. */
+	/**
+	 * Give the frame and its group up for now, as {@link GroupProducer.abort} does. A no-op once the
+	 * frame finished or aborted. Mirrors the Rust `frame::Producer::abort`.
+	 */
 	// fallow-ignore-next-line unused-class-member
-	abort(error: Error): void {
+	abort(): void {
+		this.#fail(new StreamError(StreamCode.Cancel, { message: "frame aborted" }));
+	}
+
+	#fail(error: Error): void {
 		if (this.#done) return;
 		this.#done = true;
 		this.#ops.abort(error);

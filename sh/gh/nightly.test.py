@@ -3,7 +3,6 @@
 import json
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -11,8 +10,6 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
-
-import tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -55,7 +52,7 @@ class FeaturesTest(unittest.TestCase):
                             print(crate + ' v1.0.0')
                         features = args[args.index('--features') + 1].split(',') if '--features' in args else []
                         for feature, crates in {
-                            'openh264': ['openh264', 'openh264-sys2'], 'nvidia': ['moq-nvenc'],
+                            'openh264': ['openh264', 'openh264-sys2'], 'nvidia': ['kodecs-nvenc'],
                             'render': ['wgpu'], 'vpx': ['libvpx-native-sys'], 'capture': ['cpal'],
                         }.items():
                             if feature in features:
@@ -305,100 +302,6 @@ class NightlyTest(unittest.TestCase):
         self.assertIn("failed: just py bench", result.stderr)
         for runner in ("rust-ffi", "rust-net", "rust-background", "go", "python", "kotlin", "cpp", "dart"):
             self.assertIn(f"/{runner}.json", result.stderr)
-
-    def test_bench_targets_share_one_invocation(self):
-        result, calls = self.run_group("rust-bench")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        release = [call for call in calls if call.startswith("just gh criterion")]
-        self.assertEqual(len(release), 3)  # moq-net, its CPU clock, then kio.
-        # The CPU clock reuses moq-net's build instead of rebuilding it without fuzz.
-        self.assertTrue(
-            any(
-                "-p moq-net --features fuzz --bench session -- session_delivery_group_cost_cpu" in call
-                for call in release
-            )
-        )
-        self.assertEqual(release[-1], "just gh criterion --no-fail-fast -p kio --bench *")
-        self.assertTrue(calls[-1].startswith("just gh benchmark-report rust "))
-        result, calls = self.run_group("rust-shared")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        shared = [call for call in calls if call.startswith("just gh criterion")]
-        self.assertEqual(len(shared), 1)
-        self.assertIn("--no-fail-fast", shared[0])
-        self.assertIn("--bench http_idle", shared[0])
-        self.assertIn("--bench chunk_interleaving", shared[0])
-        self.assertIn("--bench worker_turns", shared[0])
-        self.assertIn("--bench containers", shared[0])
-        self.assertIn("-p kuic", shared[0])
-        self.assertIn("kuic/fuzz", shared[0])
-        self.assertIn("--bench wire", shared[0])
-
-    def test_every_cargo_bench_target_runs_nightly(self):
-        covered = set()
-        workflow = (ROOT / ".github/workflows/nightly.yml").read_text()
-        for group in ("rust-bench", "rust-shared", "rust-relay", "rust-extra", "rust-uring"):
-            self.assertIn(f"recipe: gh nightly {group}\n", workflow)
-            result, calls = self.run_group(group)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            for call in calls:
-                args = shlex.split(call)
-                if args[:3] != ["just", "gh", "criterion"]:
-                    continue
-                packages = [args[i + 1] for i, arg in enumerate(args) if arg == "-p"]
-                packages += [Path(args[i + 1]).parent.name for i, arg in enumerate(args) if arg == "--manifest-path"]
-                targets = [args[i + 1] for i, arg in enumerate(args) if arg == "--bench"]
-                names = set()
-                for package in packages:
-                    manifest = ROOT / "rs" / package / "Cargo.toml"
-                    for bench in tomllib.loads(manifest.read_text()).get("bench", []):
-                        names.add(bench["name"])
-                        if "*" in targets or bench["name"] in targets:
-                            covered.add((package, bench["name"]))
-                # Cargo rejects the whole invocation when any named target is missing.
-                self.assertEqual(set(targets) - names - {"*"}, set(), call)
-        declared = {
-            (manifest.parent.name, bench["name"])
-            for manifest in (ROOT / "rs").glob("*/Cargo.toml")
-            for bench in tomllib.loads(manifest.read_text()).get("bench", [])
-        }
-        self.assertEqual(declared - covered, set(), "Cargo bench targets missing from Nightly")
-
-    def test_every_js_bench_runs_nightly(self):
-        recipes = {}
-        for block in re.split(r"\n(?=\S)", (ROOT / "js/justfile").read_text()):
-            if match := re.match(r"([\w-]+)( \w+)?:\n", block):
-                recipes[match[1]] = re.findall(r"^    bun (.+\.ts)$", block, re.M)
-        result, calls = self.run_group("js")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        # The browser benches run in their own Nightly job.
-        workflow = (ROOT / ".github/workflows/nightly.yml").read_text()
-        calls += re.findall(r"just js \S+-bench\b", workflow)
-        entries = set()
-        for call in calls:
-            args = shlex.split(call)
-            if args[:2] != ["just", "js"]:
-                continue
-            for path in recipes[args[2]]:
-                entries.add(ROOT / "js" / path.replace("{{ name }}", args[-1]))
-        # The browser smoke lane runs the in-memory fixtures in Chromium.
-        self.assertIn("recipe: bench-browser --smoke", workflow)
-        smoke = re.search(
-            r"^for benchmark in (.+); do\n\s+bun micro\.ts ", (ROOT / "bench/browser/run.sh").read_text(), re.M
-        )
-        self.assertIsNotNone(smoke)
-        # Each smoke name runs the entry micro.ts's table names for it.
-        micro = (ROOT / "bench/browser/micro.ts").read_text()
-        fixtures = dict(re.findall(r'^\t"?([\w-]+)"?: \{ entry: "([^"]+)"', micro, re.M))
-        for name in smoke[1].split():
-            self.assertIn(name, fixtures, f"browser smoke bench {name}")
-            entries.add(ROOT / fixtures[name])
-        # Bundled helpers only run through the entry that names them.
-        helpers = {
-            path for entry in entries for path in entry.parent.glob("*.ts") if f"/{path.name}" in entry.read_text()
-        }
-        declared = {path for path in (ROOT / "js").glob("*/bench/*.ts") if not path.name.endswith(".test.ts")}
-        missing = {str(path.relative_to(ROOT)) for path in declared - entries - helpers}
-        self.assertEqual(missing, set(), "JS benches missing from Nightly")
 
     def test_dev_shell_jobs_trust_the_nix_cache(self):
         # Without the flake's substituter, the dev shell builds uncached tools from

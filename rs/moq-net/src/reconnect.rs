@@ -10,7 +10,7 @@
 //! reports it [`Action::Established`], so a caller never shows a refusal as connected.
 //!
 //! The policy fails fast until a session is established: the peer accepts the connection
-//! credential (its SETUP, or on moq-lite-07-wip the AUTH_OK to the connection's own
+//! credential (its SETUP, or on moq-lite-07 the AUTH_OK to the connection's own
 //! credential) or drains the session with a GOAWAY. On moq-lite 03/04, which answer the
 //! credential with nothing, staying up past [`Backoff::healthy`] establishes it too; a
 //! version with an answer waits for it however long the session stays up. A failed walk,
@@ -43,7 +43,7 @@ use std::{collections::VecDeque, task::Poll, time::Duration};
 use rand::RngExt;
 use url::Url;
 
-use crate::{Error, Session, auth, goaway, time::Instant};
+use crate::{Error, Session, auth, clock::Instant, goaway};
 use redirect::{Redirects, Shown, endpoint};
 
 /// How long one address gets before the walk moves to the peer's next one.
@@ -1566,7 +1566,7 @@ struct Redirected {
 impl Predecessor {
 	/// Close the old session now, whatever remains of its window.
 	fn retire(self) {
-		self.session.abort(Error::GoawayTimeout);
+		self.session.abort(Error::Session(crate::SessionError::GoawayTimeout));
 	}
 
 	/// Close the old session gracefully once it carries no subscription or fetch.
@@ -1590,7 +1590,7 @@ impl Predecessor {
 		}
 		if now >= self.deadline {
 			tracing::warn!("old session did not drain in time; closing");
-			self.session.abort(Error::GoawayTimeout);
+			self.session.abort(Error::Session(crate::SessionError::GoawayTimeout));
 			return true;
 		}
 		false

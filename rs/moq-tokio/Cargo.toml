@@ -5,7 +5,7 @@ authors = ["Luke Curley"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.19.23"
+version = "0.22.0"
 edition = "2024"
 rust-version.workspace = true
 
@@ -29,8 +29,8 @@ jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
 # which acts as a moq-transport peer without MoQ Solicit.
 test-support = ["kio/sim", "kuic/sim", "moq-net/test-support"]
 # The `ietf` field of `connect::Config` and `listen::Config`, which offers the lite-07 `ietf`
-# extension: moq-relay's door for its own links, not a setting. Hidden from the docs.
-relay = ["moq-net/relay"]
+# extension on moq-relay's own links. Private and hidden from the docs.
+_relay = ["moq-net/_relay"]
 # Reload TLS files and QUIC-LB peers when they change on disk, and publish `watch`. Without
 # it, those files are read once at startup.
 watch = ["dep:notify"]
@@ -57,12 +57,12 @@ kio = { workspace = true, features = ["async", "runtime"] }
 kongest = { workspace = true }
 # The QUIC state machine `quic::driver` drives, on the shared rustls provider.
 kuic = { workspace = true, features = ["_quiesce"] }
+kuic-sock = { workspace = true }
 mdns-sd = { workspace = true }
 # The shared rustls provider, the process default (rind's when none is), re-exported as `crypto`.
 # Needs no moq-net.
 moq-crypto = { workspace = true, features = ["provider"] }
 moq-net = { workspace = true, features = ["async"] }
-moq-sock = { workspace = true }
 notify = { version = "9", optional = true }
 qmux = { workspace = true }
 rand = "0.10.1"
@@ -117,9 +117,6 @@ criterion = { package = "bench-harness", path = "../bench-harness" }
 # be driven with synthetic daemon events.
 flume = "0.12"
 kio = { path = "../kio", features = ["manual", "sim"] }
-# The integration tests build congestion controllers directly, including the candidates the
-# real-socket comparisons run.
-kongest = { path = "../kongest", features = ["lab"] }
 # A bufferbloated path for the receive-credit tests and benchmark.
 moq-shaper = { path = "../moq-shaper" }
 # The tests drive the QUIC driver directly and run sessions on the simulator. Only
@@ -152,6 +149,5 @@ workspace-hack = { path = "../workspace-hack" }
 [[bench]]
 name = "fanout"
 harness = false
-
 [lints]
 workspace = true

@@ -100,14 +100,16 @@ async function read(
 				(async () => {
 					try {
 						for (;;) {
-							const frame = await group.readString();
+							const frame = await group
+								.readFrame()
+								.then((frame) => frame && new TextDecoder().decode(frame.payload));
 							if (frame === undefined) break;
 							entry.frames.push(frame);
 						}
 						entry.at = performance.now() - started;
 					} catch (err) {
 						entry.error = String(err);
-						if (err instanceof Moq.Error.Stream && err.code === Moq.StreamCode.Old) return;
+						if (err instanceof Moq.Errors.Stream && err.code === Moq.StreamCode.Old) return;
 						entry.stopped = true;
 						if (plan.fetch) entry.fetched = await fetch(consumer, group.start);
 					}
@@ -131,12 +133,12 @@ async function fetch(consumer: Moq.Track.Consumer, sequence: bigint): Promise<st
 		try {
 			const group = await consumer.fetchGroup(sequence);
 			for (;;) {
-				const frame = await group.readString();
+				const frame = await group.readFrame().then((frame) => frame && new TextDecoder().decode(frame.payload));
 				if (frame === undefined) return frames;
 				frames.push(frame);
 			}
 		} catch (err) {
-			if (err instanceof Moq.Error.Stream && err.code === Moq.StreamCode.TooFarBehind) continue;
+			if (err instanceof Moq.Errors.Stream && err.code === Moq.StreamCode.TooFarBehind) continue;
 			return `${frames.length} frames, then ${err}`;
 		}
 	}

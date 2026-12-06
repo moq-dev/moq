@@ -45,6 +45,17 @@ pub use producer::{Finished, Guard, Producer};
 pub(crate) use source::{ExportSource, Resume};
 pub use writer::Writer;
 
+// Every use of a producer's catalog rendition goes through `&mut self`, so a `!Sync` rendition
+// would cost these their `Sync` for nothing.
+const _: () = {
+	const fn assert_sync<T: Sync>() {}
+	assert_sync::<Producer<crate::catalog::hang::Wire, hang::catalog::VideoConfig>>();
+	assert_sync::<fmp4::Import>();
+	assert_sync::<mkv::Import>();
+	assert_sync::<flv::Import>();
+	assert_sync::<ts::Import>();
+};
+
 /// The media role that determines how a container represents frame durations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -58,8 +69,10 @@ pub enum Kind {
 
 /// One item of a [`Consumer`] read, in delivery order.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum Read {
 	/// A media frame from `group`.
+	#[non_exhaustive]
 	Frame {
 		/// The group's sequence number. Only equality means anything: numbers may skip.
 		group: u64,
@@ -71,6 +84,7 @@ pub enum Read {
 	/// state that media built. Joining mid-track is not a gap: nothing was read before it.
 	///
 	/// The span is an upper bound, and `timestamp` is in the scale of the item that follows.
+	#[non_exhaustive]
 	Gap {
 		/// The furthest presentation point already read. Without a per-frame duration this
 		/// is the last frame's timestamp, one frame early.
@@ -82,6 +96,7 @@ pub enum Read {
 	/// finished. Frames that follow from the same `group` are the stopped encoder's final
 	/// packets (an audio codec's drain), whose output at or past `end` is padding. The next
 	/// group starts fresh.
+	#[non_exhaustive]
 	End {
 		/// The group's sequence number. Only equality means anything: numbers may skip.
 		group: u64,
@@ -94,8 +109,9 @@ pub enum Read {
 ///
 /// `payload` is the raw codec bitstream that gets handed to the decoder.
 /// The exact shape depends on the codec (Annex B for H.264/H.265, OBU for
-/// AV1, and so on).
+/// AV1, and so on). Build one with [`Frame::new`] and its `with_*` setters.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Frame {
 	/// Presentation timestamp.
 	///
@@ -145,6 +161,37 @@ pub struct Frame {
 	pub keyframe: bool,
 }
 
+impl Frame {
+	/// A frame presented and decoded at `timestamp`, with no known duration, that opens no group.
+	pub fn new(timestamp: moq_net::Timestamp, payload: impl Into<Bytes>) -> Self {
+		Self {
+			timestamp,
+			decode: None,
+			duration: None,
+			payload: payload.into(),
+			keyframe: false,
+		}
+	}
+
+	/// Set whether this frame opens a group, or is a video keyframe.
+	pub fn with_keyframe(mut self, keyframe: bool) -> Self {
+		self.keyframe = keyframe;
+		self
+	}
+
+	/// Set the decode timestamp, when it differs from the presentation one.
+	pub fn with_decode(mut self, decode: impl Into<Option<moq_net::Timestamp>>) -> Self {
+		self.decode = decode.into();
+		self
+	}
+
+	/// Set the sample duration, in the frame's own scale.
+	pub fn with_duration(mut self, duration: impl Into<Option<moq_net::Timestamp>>) -> Self {
+		self.duration = duration.into();
+		self
+	}
+}
+
 /// A media timestamp's time since its track's zero, or `None` when [unscaled](moq_net::Timestamp::unscaled).
 ///
 /// A [`Consumer`] refuses an unscaled frame as it decodes, so every frame an export reads has a
@@ -178,10 +225,14 @@ pub(crate) fn decode_time(
 	presentation: moq_net::Timestamp,
 	delay: moq_net::Timestamp,
 ) -> Result<moq_net::Timestamp, moq_net::Error> {
-	let scale = presentation.scale().ok_or(moq_net::Error::TimestampMismatch)?;
-	let delay = delay.convert(scale).map_err(|_| moq_net::Error::TimestampMismatch)?;
+	let scale = presentation
+		.scale()
+		.ok_or(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
+	let delay = delay
+		.convert(scale)
+		.map_err(|_| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
 	moq_net::Timestamp::new(presentation.value().saturating_sub(delay.value()), scale)
-		.map_err(|_| moq_net::Error::TimestampMismatch)
+		.map_err(|_| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))
 }
 
 /// Stamp `frame` with the duration that ends at `bound`, unless it already has one.

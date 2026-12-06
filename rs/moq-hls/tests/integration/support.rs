@@ -27,7 +27,7 @@ pub struct Pair {
 impl Pair {
 	/// Connect on moq-lite-07: HLS reads segments by time, which a moq-lite-05/06 copy refuses.
 	pub async fn connect() -> Self {
-		Self::new("moq-lite-07-wip".parse().unwrap(), Default::default()).await
+		Self::new("moq-lite-07".parse().unwrap(), Default::default()).await
 	}
 
 	/// Connect on `version`, with the publisher's origin built from `config`.
@@ -49,7 +49,7 @@ impl Pair {
 					.connect(kio::clock::now(), client_transport)
 					.await
 					.expect("client session");
-				tokio::spawn(moq_net::time::run(driver));
+				tokio::spawn(moq_net::clock::run(driver));
 				session
 			},
 			async {
@@ -57,7 +57,7 @@ impl Pair {
 					.accept(kio::clock::now(), server_transport)
 					.await
 					.expect("server session");
-				tokio::spawn(moq_net::time::run(driver));
+				tokio::spawn(moq_net::clock::run(driver));
 				session
 			}
 		);
@@ -82,7 +82,7 @@ impl Pair {
 
 fn origin(config: moq_net::origin::Config) -> moq_net::origin::Producer {
 	let (origin, driver) = moq_net::origin::Producer::new(config);
-	tokio::spawn(moq_net::time::run(driver));
+	tokio::spawn(moq_net::clock::run(driver));
 	origin
 }
 
@@ -179,13 +179,8 @@ pub fn frame(second: u64, payload: u8) -> moq_mux::container::Frame {
 		vec![0x31, 0x00, 0x00]
 	};
 	bytes.extend_from_slice(&[payload; 8]);
-	moq_mux::container::Frame {
-		timestamp: moq_net::Timestamp::from_secs(second).expect("timestamp"),
-		decode: None,
-		payload: bytes.into(),
-		keyframe,
-		duration: None,
-	}
+	moq_mux::container::Frame::new(moq_net::Timestamp::from_secs(second).expect("timestamp"), bytes)
+		.with_keyframe(keyframe)
 }
 
 /// The rendition `server` exports for `path` once its catalog lists it.

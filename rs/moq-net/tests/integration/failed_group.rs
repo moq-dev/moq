@@ -17,7 +17,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const VERSIONS: &[&str] = &[
 	"moq-lite-03",
 	"moq-lite-06",
-	"moq-lite-07-wip",
+	"moq-lite-07",
 	"moq-transport-18",
 	"moq-transport-22",
 	"moq-transport-23",
@@ -147,7 +147,7 @@ async fn reads_past_a_group_its_publisher_aborted() {
 
 		let open = track.append_group(Frame::new(at(0), b"cut".as_slice())).unwrap();
 		let mut held = hold(&mut reader).await;
-		open.abort(moq_net::Error::App(7)).unwrap();
+		open.abort();
 
 		read_failure(&mut held).await;
 		reads_on(&track, &mut reader, version).await;

@@ -71,7 +71,13 @@ impl Driver {
 		let node = &mut self.drain.node;
 		let label = Path::new(label).expect("label fits");
 		node.adopt_presence(&self.drain.report, label.clone(), None, stamp);
-		node.presence[&label].output.snapshot.track.subscribe(None)
+		node.presence[&label]
+			.output
+			.snapshot
+			.track
+			.as_ref()
+			.unwrap()
+			.subscribe(None)
 	}
 
 	/// Hold broadcast prefix `path`'s track as a reader would; see
@@ -87,6 +93,12 @@ impl Driver {
 			tick,
 			stamp,
 		);
-		node.prefixes[path].output.snapshot.track.subscribe(None)
+		node.prefixes[path]
+			.output
+			.snapshot
+			.track
+			.as_ref()
+			.unwrap()
+			.subscribe(None)
 	}
 }

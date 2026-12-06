@@ -40,6 +40,9 @@ pub(super) struct PathData {
 	pub(super) sending_ecn: bool,
 	/// Congestion controller state
 	pub(super) congestion: Box<dyn congestion::Controller>,
+	/// The delivery counters stamped on every packet the controller hears of, built, cloned, and
+	/// reset with it.
+	pub(super) delivery: congestion::Delivery,
 	/// The PATH_CHALLENGE validating this path, until it is answered or abandoned
 	pub(super) challenge: Option<Challenge>,
 	/// Whether we're certain the peer can both send and receive on this address
@@ -58,6 +61,10 @@ pub(super) struct PathData {
 	/// Used in persistent congestion determination.
 	pub(super) first_packet_after_rtt_sample: Option<(SpaceId, u64)>,
 	pub(super) in_flight: InFlight,
+	/// How far past a packet an acknowledgement may reach before the packet counts as lost: the
+	/// configured packet threshold, raised to the farthest reordering a late ACK showed here, up
+	/// to `MAX_REORDERING` (RFC 9002 section 6.1.1)
+	pub(super) reordering: u32,
 	/// Number of the first packet sent on this path
 	///
 	/// Used to determine whether a packet was sent on an earlier path. Insufficient to determine if
@@ -74,12 +81,9 @@ pub(super) struct PathData {
 /// Builds the configured congestion controller for a path starting now at `mtu`, randomized
 /// from `seed`.
 fn build_congestion(now: Instant, mtu: u16, seed: u64, config: &transport::Config) -> Box<dyn congestion::Controller> {
-	config.congestion.clone().build(congestion::Init {
-		now,
-		mtu,
-		rtt: config.initial_rtt,
-		seed,
-	})
+	let mut init = congestion::Init::new(now, mtu, config.initial_rtt);
+	init.seed = seed;
+	config.congestion.clone().build(init)
 }
 
 impl PathData {
@@ -92,10 +96,12 @@ impl PathData {
 		seed: u64,
 		config: &transport::Config,
 	) -> Self {
-		let mut mtud = config.mtu.as_ref().filter(|_| allow_mtud).map_or_else(
-			|| MtuDiscovery::disabled(config.get_initial_mtu(), config.min_mtu),
-			|mtud_config| MtuDiscovery::new(config.get_initial_mtu(), config.min_mtu, mtud_config.clone()),
-		);
+		let initial_mtu = config.get_initial_mtu();
+		let mut mtud = if allow_mtud && config.mtu_discovery {
+			MtuDiscovery::new(initial_mtu, config.min_mtu, transport::mtu::Config::default())
+		} else {
+			MtuDiscovery::disabled(initial_mtu, config.min_mtu)
+		};
 		// A migration's new path already knows the peer's limit, which binds with or without
 		// discovery.
 		if let Some(peer_max_udp_payload_size) = peer_max_udp_payload_size {
@@ -107,6 +113,7 @@ impl PathData {
 			sending_ecn: true,
 			// Sized for the MTU discovery starts at, which a known peer limit may have lowered
 			congestion: build_congestion(now, mtud.current_mtu(), seed, config),
+			delivery: congestion::Delivery::default(),
 			challenge: None,
 			validated: false,
 			total_sent: 0,
@@ -114,6 +121,7 @@ impl PathData {
 			mtud,
 			first_packet_after_rtt_sample: None,
 			in_flight: InFlight::new(),
+			reordering: config.packet_threshold,
 			first_packet: None,
 			recovery_metrics: RecoveryMetrics::default(),
 			generation,
@@ -126,6 +134,7 @@ impl PathData {
 			rtt: prev.rtt,
 			sending_ecn: true,
 			congestion: prev.congestion.clone_box(),
+			delivery: prev.delivery.clone(),
 			challenge: None,
 			validated: false,
 			total_sent: 0,
@@ -133,20 +142,23 @@ impl PathData {
 			mtud: prev.mtud.fork(),
 			first_packet_after_rtt_sample: prev.first_packet_after_rtt_sample,
 			in_flight: InFlight::new(),
+			reordering: prev.reordering,
 			first_packet: None,
 			recovery_metrics: prev.recovery_metrics.clone(),
 			generation,
 		}
 	}
 
-	/// Resets RTT, congestion control, pacing and MTU states.
+	/// Resets RTT, reordering, congestion control, pacing and MTU states.
 	///
 	/// This is useful when it is known the underlying path has changed.
 	#[cfg(test)]
 	pub(super) fn reset(&mut self, now: Instant, seed: u64, config: &transport::Config) {
 		self.rtt = RttEstimator::new(config.initial_rtt);
+		self.reordering = config.packet_threshold;
 		self.mtud.reset(config.get_initial_mtu(), config.min_mtu);
 		self.congestion = build_congestion(now, self.mtud.current_mtu(), seed, config);
+		self.delivery = congestion::Delivery::default();
 	}
 
 	/// Indicates whether we're a server that hasn't validated the peer's address and hasn't

@@ -124,12 +124,30 @@ export function userFields(props?: UserProps): UserFields {
 	};
 }
 
+/** The publication returned by {@link serve}. */
+export type Served = {
+	/** Finish the metadata tracks and remove their catalog entries. */
+	close: () => void;
+};
+
+// Subscribers may skip the catalog update that removes the tracks when a publication closes.
+const servedBroadcasts = new WeakSet<Publish.Broadcast>();
+
 /**
- * Publish `user.json` and `preview.json` on `broadcast`, and advertise them in
- * the catalog's `hang` section. Extra hang keys already on the catalog are left
- * alone so an app can add its own without fighting this.
+ * Publish the fixed {@link TRACK} names and advertise them in the catalog's
+ * `hang` section, preserving app-owned entries.
+ *
+ * @throws If metadata was already served on this broadcast, even if its
+ * publication has been closed. Use a new broadcast to serve again.
  */
-export function serve(broadcast: Publish.Broadcast, user: UserInput, preview: Getter<Preview>, effect: Effect): void {
+export function serve(
+	broadcast: Publish.Broadcast,
+	{ user, preview }: { user: UserInput; preview: Getter<Preview> },
+): Served {
+	if (servedBroadcasts.has(broadcast)) {
+		throw new Error("Metadata was already served on this broadcast. Use a new broadcast to serve again.");
+	}
+
 	broadcast.catalog.mutate((catalog) => {
 		const extended = catalog as ExtendedCatalog;
 		if (!extended.hang) extended.hang = {};
@@ -137,7 +155,8 @@ export function serve(broadcast: Publish.Broadcast, user: UserInput, preview: Ge
 		extended.hang.preview = { track: TRACK.preview };
 	});
 
-	effect.cleanup(() => {
+	const signals = new Effect();
+	signals.cleanup(() => {
 		broadcast.catalog.mutate((catalog) => {
 			const hang = (catalog as ExtendedCatalog).hang;
 			if (!hang) return;
@@ -149,16 +168,19 @@ export function serve(broadcast: Publish.Broadcast, user: UserInput, preview: Ge
 		});
 	});
 
-	serveSnapshot(broadcast, TRACK.user, effect, (effect) => ({
+	serveSnapshot(broadcast, TRACK.user, signals, (effect) => ({
 		id: effect.get(user.id),
 		name: effect.get(user.name),
 		avatar: effect.get(user.avatar),
 		color: effect.get(user.color),
 	}));
 
-	serveSnapshot(broadcast, TRACK.preview, effect, (effect) => ({
+	serveSnapshot(broadcast, TRACK.preview, signals, (effect) => ({
 		info: effect.get(preview),
 	}));
+
+	servedBroadcasts.add(broadcast);
+	return { close: () => signals.close() };
 }
 
 function serveSnapshot<T>(
@@ -283,7 +305,7 @@ function subscribeJson<T>(
 		// A failed read ends the loop, so release the subscription instead of downloading what nothing reads.
 		try {
 			for (;;) {
-				const state = await effect.race(consumer.latest());
+				const state = await effect.race([consumer.latest()]);
 				if (state === undefined) break;
 				update(state.value);
 			}

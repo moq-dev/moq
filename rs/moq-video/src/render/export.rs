@@ -92,7 +92,7 @@ impl Exporter {
 	/// Export textures drawn on `device` to an encoder `config` allows, and
 	/// return the settled encoder config and the rendition it produces.
 	///
-	/// Tries the encoders [`encode::Config::kind`](crate::encode::Config::kind)
+	/// Tries the encoders [`encode::Config::backend`](crate::encode::Config::backend)
 	/// allows in priority order, probing each as
 	/// [`encode::Config::probe`](crate::encode::Config::probe) does but with a
 	/// frame exported from `device`. One that reads this platform's GPU surface

@@ -11,8 +11,8 @@ use crate::{Error, Identity, Path, broadcast};
 /// and the cursor is rooted at the path, so it presents only the one a request resolves through,
 /// ranked as a request ranks them. Another route taking over is a
 /// [`Restart`](RouteKind::Restart), unless both carry the same identity: those serve one
-/// continuous stream, so it is an [`Update`](RouteKind::Update), as for a job's route
-/// continuing the prefix route it answered. An end followed by a start is a gap that ended any
+/// continuous stream, so it is an [`Update`](RouteKind::Update), as for a job's route that
+/// names its claim's identity. An end followed by a start is a gap that ended any
 /// request on the old route, even when both routes carry one identity. Routes beneath the path
 /// serve other broadcasts and are ignored.
 pub(crate) struct Follow {
@@ -700,7 +700,7 @@ mod tests {
 		);
 		assert!(matches!(
 			result.expect("the selected refusal must answer"),
-			Err(Error::Unroutable)
+			Err(Error::Stream(crate::StreamError::Unroutable))
 		));
 		// The refusing route is not asked again, and the next announcement is handed out.
 		let ((), again) = futures::join!(
@@ -727,12 +727,14 @@ mod tests {
 		let (result, ()) = futures::join!(
 			kio::clock::timeout(Duration::from_secs(1), announced.available()),
 			async {
-				requested(&claim).await.reject(Error::Unroutable);
+				requested(&claim)
+					.await
+					.reject(Error::Stream(crate::StreamError::Unroutable));
 			}
 		);
 		assert!(matches!(
 			result.expect("the refusal must answer"),
-			Err(Error::Unroutable)
+			Err(Error::Stream(crate::StreamError::Unroutable))
 		));
 		let _exact = origin.route("live", options(&identity)).unwrap();
 		assert_eq!(
@@ -753,12 +755,14 @@ mod tests {
 		let (result, ()) = futures::join!(
 			kio::clock::timeout(Duration::from_secs(1), announced.available()),
 			async {
-				requested(&exact).await.reject(Error::Unroutable);
+				requested(&exact)
+					.await
+					.reject(Error::Stream(crate::StreamError::Unroutable));
 			}
 		);
 		assert!(matches!(
 			result.expect("the refusal must answer"),
-			Err(Error::Unroutable)
+			Err(Error::Stream(crate::StreamError::Unroutable))
 		));
 
 		drop(exact);
@@ -780,12 +784,14 @@ mod tests {
 		let (result, ()) = futures::join!(
 			kio::clock::timeout(Duration::from_secs(1), announced.available()),
 			async {
-				requested(&second).await.reject(Error::Unroutable);
+				requested(&second)
+					.await
+					.reject(Error::Stream(crate::StreamError::Unroutable));
 			}
 		);
 		assert!(matches!(
 			result.expect("the refusal must answer"),
-			Err(Error::Unroutable)
+			Err(Error::Stream(crate::StreamError::Unroutable))
 		));
 
 		drop(second);
@@ -804,9 +810,16 @@ mod tests {
 		let mut announced = origin.consume().follow("live", None).unwrap();
 		let (result, ()) = futures::join!(
 			kio::clock::timeout(Duration::from_secs(1), announced.available()),
-			async { requested(&claim).await.reject(Error::NotFound) }
+			async {
+				requested(&claim)
+					.await
+					.reject(Error::Stream(crate::StreamError::NotFound))
+			}
 		);
-		assert!(matches!(result.expect("the refusal answers"), Err(Error::NotFound)));
+		assert!(matches!(
+			result.expect("the refusal answers"),
+			Err(Error::Stream(crate::StreamError::NotFound))
+		));
 		none(&mut announced).await;
 		let again = kio::clock::timeout(Duration::from_secs(1), claim.requested()).await;
 		assert!(again.is_err(), "the refusing handler was asked again");
@@ -830,9 +843,16 @@ mod tests {
 		drop(exact);
 		let (result, ()) = futures::join!(
 			kio::clock::timeout(Duration::from_secs(1), announced.available()),
-			async { requested(&dynamic).await.reject(Error::NotFound) }
+			async {
+				requested(&dynamic)
+					.await
+					.reject(Error::Stream(crate::StreamError::NotFound))
+			}
 		);
-		assert!(matches!(result.expect("the refusal answers"), Err(Error::NotFound)));
+		assert!(matches!(
+			result.expect("the refusal answers"),
+			Err(Error::Stream(crate::StreamError::NotFound))
+		));
 		none(&mut announced).await;
 		let again = kio::clock::timeout(Duration::from_secs(1), dynamic.requested()).await;
 		assert!(again.is_err(), "the refusing handler was asked again");
@@ -849,6 +869,9 @@ mod tests {
 		let origin = Hop::new(1).unwrap().produce();
 		let scope = Prefixes::from(Prefix::try_from("pool/job/cam").unwrap());
 		let scoped = origin.consume().scope("", &scope).unwrap();
-		assert!(matches!(scoped.path_routes("pool/job"), Err(Error::Unauthorized)));
+		assert!(matches!(
+			scoped.path_routes("pool/job"),
+			Err(Error::Stream(crate::StreamError::Unauthorized))
+		));
 	}
 }

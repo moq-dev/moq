@@ -129,14 +129,14 @@ pub struct Rendition<C> {
 }
 
 impl<C: hang::catalog::Reference> Rendition<C> {
-	/// The broadcast serving the rendition, honoring its reference like
-	/// [`moq_consume_video`](crate::moq_consume_video) does. Awaited inside the decode task.
-	pub(crate) async fn resolve(
+	/// The binding serving the rendition, honoring its reference like
+	/// [`moq_consume_video`](crate::moq_consume_video) does.
+	pub(crate) fn resolve(
 		broadcast: moq_net::broadcast::Consumer,
 		origin: Option<crate::origin::Consumer>,
 		config: &C,
-	) -> Result<moq_net::broadcast::Consumer, Error> {
-		resolve(broadcast, origin, config.broadcast().cloned()).await
+	) -> Result<moq_mux::Binding, Error> {
+		resolve(broadcast, origin, config.broadcast().cloned())
 	}
 }
 
@@ -152,26 +152,25 @@ struct ConsumeBroadcast {
 	origin: Option<crate::origin::Consumer>,
 }
 
-/// The broadcast serving a rendition, honoring its catalog `broadcast` reference.
+/// The binding serving a rendition, honoring its catalog `broadcast` reference.
 ///
 /// An absent or empty reference names the catalog's own broadcast; anything else resolves
 /// against that broadcast's path through the origin, which deduplicates the subscription the
-/// catalog itself already holds. Awaited inside the track task, never under the state lock, so
-/// `origin` is cloned out rather than borrowed.
-pub(crate) async fn resolve(
+/// catalog itself already holds. A sibling on a cold on-demand path is followed onto the job its
+/// claim starts once a track opens through the binding. Made inside the track task, never under
+/// the state lock, so `origin` is cloned out rather than borrowed.
+pub(crate) fn resolve(
 	broadcast: moq_net::broadcast::Consumer,
 	origin: Option<crate::origin::Consumer>,
 	reference: Option<moq_net::path::Relative>,
-) -> Result<moq_net::broadcast::Consumer, Error> {
+) -> Result<moq_mux::Binding, Error> {
 	let Some(reference) = reference.filter(|reference| !reference.is_empty()) else {
-		return Ok(broadcast);
+		return Ok(moq_mux::Binding::new(broadcast));
 	};
 	let origin = origin.ok_or_else(|| Error::UnresolvableBroadcast(reference.as_str().to_string()))?;
-	let source = moq_mux::Source::new(origin.inner, broadcast);
-	origin
-		.driver
-		.watch(async { Ok(source.resolve(Some(&reference)).await?) })
-		.await
+	// The catalog's own broadcast is held, since it supplied the rendition's config; a sibling
+	// still follows a cold claim.
+	Ok(moq_mux::Source::pinned(origin.inner, broadcast).bind(Some(&reference))?)
 }
 
 /// A raw track task also accepts subscription updates and refreshes while it is running.
@@ -726,8 +725,8 @@ impl Consume {
 						);
 						// Resolving a sibling broadcast can wait too, so the close races both steps.
 						let setup = async {
-							let broadcast = resolve(broadcast, origin, reference).await?;
-							Self::subscribe(&broadcast, &name, subscription).await
+							let binding = resolve(broadcast, origin, reference)?;
+							Self::subscribe_bound(&binding, &name, subscription).await
 						};
 						let Some(track) = Self::until_closed(&mut close, setup).await? else {
 							return Ok(());
@@ -755,8 +754,10 @@ impl Consume {
 						let timestamp = frame.timestamp;
 						Read::Frame(Timed::new(frame, timestamp))
 					}
-					Some(moq_mux::container::Read::Gap { timestamp, duration }) => Read::gap(timestamp, duration)?,
+					Some(moq_mux::container::Read::Gap { timestamp, duration, .. }) => Read::gap(timestamp, duration)?,
 					Some(moq_mux::container::Read::End { end, .. }) => Read::end(end),
+					// A read kind the C API can't express carries no media: read past it.
+					Some(_) => continue,
 					None => return Ok(()),
 				},
 			};
@@ -809,6 +810,21 @@ impl Consume {
 		subscription: impl Into<Option<moq_net::track::Subscription>>,
 	) -> Result<moq_net::track::Subscriber, Error> {
 		Ok(broadcast.track(name)?.subscribe(subscription).await?)
+	}
+
+	/// [`subscribe`](Self::subscribe) through `binding`, which follows a cold on-demand claim
+	/// onto its job.
+	async fn subscribe_bound(
+		binding: &moq_mux::Binding,
+		name: &str,
+		subscription: impl Into<Option<moq_net::track::Subscription>>,
+	) -> Result<moq_net::track::Subscriber, Error> {
+		match binding.subscribe(name, subscription).await {
+			Ok((_, subscriber)) => Ok(subscriber),
+			// A lost track keeps its protocol code, as a direct subscription's did.
+			Err(moq_mux::Error::Moq(err)) => Err(Error::Moq(err)),
+			Err(err) => Err(err.into()),
+		}
 	}
 
 	/// Run a consumer's `setup`, or return `None` once `close` fires first.
@@ -1353,7 +1369,7 @@ impl Consume {
 		}
 	}
 
-	/// Fill `dst` with a datagram's payload, timestamp, and sequence. The pointer is
+	/// Fill `dst` with a datagram's payload and timestamp. The pointer is
 	/// valid until the datagram is released with [`Self::datagram_close`].
 	pub fn datagram(&self, datagram: Id, dst: &mut moq_datagram) -> Result<(), Error> {
 		let value = self.datagram.get(datagram).ok_or(Error::FrameNotFound)?;
@@ -1362,7 +1378,6 @@ impl Consume {
 			payload: value.item.payload.as_ptr(),
 			payload_size: value.item.payload.len(),
 			timestamp: value.timestamp(),
-			sequence: value.item.sequence,
 		};
 
 		Ok(())
@@ -1701,10 +1716,11 @@ mod rendition_tests {
 	}
 }
 
-/// A group of `track` whose first frame is `payload` at `at`, in the hang `legacy` container.
+/// A group created through `track`, whose first frame is `payload` at `at`, in the hang
+/// `legacy` container.
 #[cfg(test)]
 fn legacy_group(
-	track: &moq_net::track::Producer,
+	track: &moq_net::track::Requests,
 	at: moq_net::Timestamp,
 	payload: bytes::Bytes,
 ) -> moq_net::group::Producer {
@@ -1745,7 +1761,9 @@ mod read_tests {
 			format(),
 		);
 		let timestamp = |us| moq_net::Timestamp::from_micros(us).unwrap();
-		let write = |us, payload: bytes::Bytes| legacy_group(&track, timestamp(us), payload).finish().unwrap();
+		// Created, so the keys between the groups stay owed: a break, not a skip.
+		let requests = track.requests();
+		let write = |us, payload: bytes::Bytes| legacy_group(&requests, timestamp(us), payload).finish().unwrap();
 		let mut ids = Vec::<i32>::new();
 		let callback = unsafe { OnStatus::new((&mut ids as *mut Vec<i32>).cast(), Some(received)) }.unwrap();
 		let (_close, closed) = oneshot::channel();
@@ -1812,6 +1830,8 @@ mod tests {
 	struct MediaConsumer {
 		_broadcast: moq_net::broadcast::Producer,
 		track: moq_net::track::Producer,
+		/// Writes groups out of order, as a publisher replaying history does, until released.
+		requests: Option<moq_net::track::Requests>,
 		task: Id,
 		initial: moq_net::track::Subscription,
 		reads: Box<kio::Queue<i32>>,
@@ -1862,6 +1882,7 @@ mod tests {
 			let track = request.accept(hang::container::track_info(hang::catalog::PRIORITY.audio));
 			Self {
 				_broadcast: broadcast,
+				requests: Some(track.requests()),
 				track,
 				task,
 				initial,
@@ -1871,7 +1892,7 @@ mod tests {
 
 		fn write(&mut self, micros: u64) {
 			let at = moq_net::Timestamp::from_micros(micros).unwrap();
-			legacy_group(&self.track, at, bytes::Bytes::from_static(b"frame"))
+			legacy_group(self.requests.as_ref().unwrap(), at, bytes::Bytes::from_static(b"frame"))
 				.finish()
 				.unwrap();
 		}
@@ -1944,6 +1965,8 @@ mod tests {
 			consumer.write(5_000_000);
 			consumer.write(4_700_000);
 			consumer.write(4_400_000);
+			// Released, so the keys between the groups are skipped rather than awaited.
+			consumer.requests = None;
 			drop(consumer.track.clone().finish().unwrap());
 			let warming = warmup.is_some_and(|warmup| !warmup.is_zero());
 			let mut stamps = Vec::new();

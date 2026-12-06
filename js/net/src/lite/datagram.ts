@@ -14,8 +14,9 @@ import { fromWire, toWire } from "./priority.ts";
 import { hasDatagrams, hasDatagramTracks, type Version } from "./version.ts";
 
 /**
- * A QUIC datagram body: `subscribe (i) | sequence (i) | timestamp (i) | payload (b)`. Lite-07
- * prefixes datagram-track bodies with type 0x0, its only datagram type.
+ * A QUIC datagram body: lite-05/06 carry `subscribe (i) | sequence (i) | timestamp (i) | payload (b)`;
+ * lite-07 carries `type (i) = 0x0 | subscribe (i) | timestamp (i) | payload (b)`, its only
+ * datagram type, with no sequence.
  *
  * The payload runs to the datagram boundary, so unlike a size-prefixed lite message there is no
  * inner length prefix. Mirrors the Rust `lite::Datagram`; the model counterpart is
@@ -27,17 +28,17 @@ export class Datagram {
 
 	/** Subscribe ID this datagram is delivered on. */
 	subscribe: bigint;
-	/** The datagram track's sequence, mapped to a group sequence on lite-05/06. */
-	sequence: bigint;
+	/** The datagram's group sequence on lite-05/06; `undefined` on lite-07, which has none. */
+	sequence: bigint | undefined;
 	/**
-	 * Absolute presentation timestamp in the track's wire timescale. A scale-less track's is the
-	 * bare value its producer gave, which is the datagram's sequence.
+	 * The datagram's key in the track's wire timescale. A scale-less track's is the bare value its
+	 * producer gave.
 	 */
 	timestamp: bigint;
 	/** The frame payload, delimited by the datagram boundary. */
 	payload: Uint8Array;
 
-	constructor(subscribe: bigint, sequence: bigint, timestamp: bigint, payload: Uint8Array) {
+	constructor(subscribe: bigint, sequence: bigint | undefined, timestamp: bigint, payload: Uint8Array) {
 		this.subscribe = subscribe;
 		this.sequence = sequence;
 		this.timestamp = timestamp;
@@ -48,7 +49,11 @@ export class Datagram {
 	encode(version: Version): Uint8Array {
 		if (!hasDatagrams(version)) throw new Error("datagrams require lite-05 or newer");
 		const subscribe = encodeVarint(this.subscribe, version);
-		const sequence = encodeVarint(this.sequence, version);
+		let sequence: Uint8Array = new Uint8Array();
+		if (!hasDatagramTracks(version)) {
+			if (this.sequence === undefined) throw new Error("a lite-05/06 datagram needs its sequence");
+			sequence = encodeVarint(this.sequence, version);
+		}
 		const timestamp = encodeVarint(this.timestamp, version);
 		const type = hasDatagramTracks(version) ? encodeVarint(0x0, version) : new Uint8Array();
 
@@ -81,7 +86,7 @@ export class Datagram {
 			if (type !== 0n) throw new Error(`unknown datagram type: ${type}`);
 		}
 		const subscribe = await r.u62();
-		const sequence = await r.u62();
+		const sequence = hasDatagramTracks(version) ? undefined : await r.u62();
 		const timestamp = await r.u62();
 		const payload = await r.readAll();
 		return new Datagram(subscribe, sequence, timestamp, payload);

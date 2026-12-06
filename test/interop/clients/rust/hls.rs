@@ -46,13 +46,10 @@ fn write<R: Clone + Send + 'static>(
 			producer.discontinuity()?;
 		}
 		for (ms, keyframe) in part {
-			producer.write(Frame {
-				decode: None,
-				timestamp: moq_net::Timestamp::from_millis(ms)?,
-				payload: bytes::Bytes::from_static(&[1]),
-				keyframe,
-				duration: None,
-			})?;
+			producer.write(
+				Frame::new(moq_net::Timestamp::from_millis(ms)?, bytes::Bytes::from_static(&[1]))
+					.with_keyframe(keyframe),
+			)?;
 		}
 	}
 	Ok(producer.finish()?)
@@ -70,7 +67,7 @@ async fn main() -> anyhow::Result<()> {
 	let mut config = moq_tokio::connect::Config::default();
 	config.websocket.enabled = Some(false);
 	// The reader takes each rendition's groups from history, which a moq-lite-05/06 copy never serves.
-	config.version = vec!["moq-lite-07-wip".parse().map_err(anyhow::Error::msg)?];
+	config.version = vec!["moq-lite-07".parse().map_err(anyhow::Error::msg)?];
 	let client = config.init(Default::default())?.with_reconnect(false);
 	let origin = moq_tokio::origin::spawn();
 

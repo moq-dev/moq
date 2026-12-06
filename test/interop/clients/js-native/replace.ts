@@ -28,22 +28,25 @@ const serving = (async () => {
 	for await (const request of claim.requested()) request.serve(broadcast);
 })();
 
-// The aborted track no longer holds the name, so its replacement takes it.
+// The closed track no longer holds the name, so its replacement takes it.
 function replacement(): Moq.Track.Producer {
 	const created = broadcast.createTrack("value", { maxAge: null });
 	if (!created) throw new Error("the track already exists");
 	return created;
 }
 
-function write(sequence: bigint): void {
-	const group = track.createGroup({
+// Through `requests` when a handle is open, so the keys below stay owed to it; otherwise
+// appended, skipping them.
+function write(sequence: bigint, requests?: Moq.Track.Requests): void {
+	const frame = {
 		payload: new TextEncoder().encode(String(sequence)),
 		timestamp: Moq.Time.Timestamp.unscaled(sequence),
-	});
+	};
+	const group = requests ? requests.createGroup(frame) : track.appendGroup(frame);
 	group.finish();
 }
 
-const options = { versions: ["moq-lite-07-wip"], websocket: { enabled: transport === "websocket" } };
+const options = { versions: ["moq-lite-07"], websocket: { enabled: transport === "websocket" } };
 const publisher = await Moq.Connection.connect({ ...options, url: endpoint(publishUrl), publish: published.consume() });
 const readers = await Promise.all(
 	received.map((origin) => Moq.Connection.connect({ ...options, url: endpoint(subscribeUrl), consume: origin })),
@@ -85,11 +88,11 @@ try {
 	write(0n);
 	ordered = subscribe(0, 0n);
 	check(await ordered.readFrame(), 0n);
-	// Leave the old-group miss to the relay, as a failed live source does. This loop checks
+	// Leave the old-group miss to the relay, as a stopped live source does. This loop checks
 	// only that each reader reaches the replacement; the explicit fetches below assert the codec.
 	for (let sequence = 1n; sequence <= 64n; sequence++) {
 		const continued = ordered.readFrame();
-		track.abort(new Moq.Error.Stream(Moq.StreamCode.Internal, { message: "source failed" }));
+		track.close();
 		track = replacement();
 		write(sequence);
 		check(await continued, sequence);
@@ -99,10 +102,10 @@ try {
 	}
 	for (const [index, sequence] of [66n, 68n].entries()) {
 		const continued: ReturnType<Moq.Track.Ordered["readFrame"]> = ordered.readFrame();
-		track.abort(new Moq.Error.Stream(Moq.StreamCode.Internal, { message: "source failed" }));
+		track.close();
 		track = replacement();
 		const requests = track.requests();
-		write(sequence);
+		write(sequence, requests);
 		const future = sequence + 1n;
 		// Turn down every fill: a relay moving its range below the replacement's first group asks
 		// for history the replacement no longer holds, and an unanswered fill holds back the
@@ -137,11 +140,14 @@ try {
 			const [resumed] = await Promise.all([continued, reach(next, sequence)]);
 			check(resumed, sequence);
 			assert(!settled, "a fetch past the live edge waits for its group");
-			write(future);
+			write(future, requests);
 			const fetched = await fetching;
 			try {
 				assert.equal(fetched.start, future);
-				assert.equal(await fetched.readString(), String(future));
+				assert.equal(
+					await fetched.readFrame().then((frame) => frame && new TextDecoder().decode(frame.payload)),
+					String(future),
+				);
 			} finally {
 				fetched.close();
 			}

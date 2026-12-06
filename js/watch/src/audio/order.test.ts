@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
-import { Order } from "./order";
+import { Order } from "./order.ts";
 
 type Read = { group: bigint; frame: { timestamp: Duration } };
 const read = (group: bigint, timestamp: number): Read => ({ group, frame: { timestamp: Duration.micros(timestamp) } });

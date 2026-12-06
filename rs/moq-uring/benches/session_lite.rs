@@ -112,7 +112,7 @@ mod linux {
 					.build()
 					.expect("tokio runtime");
 				rt.block_on(async move {
-					tokio::join!(moq_net::time::run(pub_driver), moq_net::time::run(sub_driver));
+					tokio::join!(moq_net::clock::run(pub_driver), moq_net::clock::run(sub_driver));
 				});
 			});
 
@@ -144,7 +144,7 @@ mod linux {
 				let (session, driver) = moq_net::Server::new()
 					.with_publisher(&pub_origin)
 					.accept(
-						moq_net::time::Instant::now(),
+						moq_net::clock::Instant::now(),
 						moq_uring::transport::Local::new(quic::web::Session::raw(conn)),
 					)
 					.await
@@ -162,7 +162,7 @@ mod linux {
 					let (session, driver) = moq_net::Client::new()
 						.with_subscriber(sub_origin.clone())
 						.connect(
-							moq_net::time::Instant::now(),
+							moq_net::clock::Instant::now(),
 							moq_uring::transport::Local::new(quic::web::Session::raw(conn)),
 						)
 						.await

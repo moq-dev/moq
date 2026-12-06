@@ -1,14 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type * as Catalog from "@moq/hang/catalog";
 import { Signal } from "@moq/signals";
-import type { Decoder } from "./decoder";
-import { Renderer } from "./renderer";
-
-const flush = () => new Promise<void>((resolve) => queueMicrotask(resolve));
-
-async function settle(): Promise<void> {
-	for (let i = 0; i < 5; i++) await flush();
-}
+import { waitFor } from "../wait-for.test-util.ts";
+import type { Decoder } from "./decoder.ts";
+import { Renderer } from "./renderer.ts";
 
 describe("Renderer", () => {
 	let callbacks: Map<number, FrameRequestCallback>;
@@ -93,12 +88,18 @@ describe("Renderer", () => {
 		const renderer = new Renderer({ decoder, canvas, visible: "never", backend: "2d" });
 
 		try {
-			await settle();
+			await waitFor(
+				() => callbacks.size,
+				(value) => value > 0,
+			);
 			expect(paint()).toBe(1);
 			expect(draws).toHaveLength(1);
 
 			catalog.set({ renditions: {}, rotation: 90 });
-			await settle();
+			await waitFor(
+				() => callbacks.size,
+				(value) => value > 0,
+			);
 
 			expect(paint()).toBe(1);
 			expect(draws).toHaveLength(2);
@@ -108,7 +109,10 @@ describe("Renderer", () => {
 			// The rendition's interlacing rides the same presentation: the line above and below blend
 			// in, offset by one source line along the rotated picture's height.
 			(decoder.out.interlaced as Signal<boolean>).set(true);
-			await settle();
+			await waitFor(
+				() => callbacks.size,
+				(value) => value > 0,
+			);
 
 			expect(paint()).toBe(1);
 			expect(draws.slice(2).map((draw) => draw.slice(1))).toEqual([
@@ -155,12 +159,12 @@ describe("Renderer", () => {
 		const renderer = new Renderer({ decoder, canvas, visible: "20%", backend: "2d" });
 
 		try {
-			await settle();
+			await waitFor(renderer.out.visible, (value) => value === true);
 			expect(renderer.out.visible.peek()).toBe(true);
 
 			page.hidden = true;
 			for (const fn of listeners) fn();
-			await settle();
+			await waitFor(renderer.out.visible, (value) => value === false);
 			expect(renderer.out.visible.peek()).toBe(false);
 		} finally {
 			renderer.close();
@@ -190,7 +194,7 @@ describe("Renderer", () => {
 		const canvas = new Offscreen() as unknown as OffscreenCanvas;
 		const renderer = new Renderer({ decoder, canvas, visible: "20%", backend: "2d" });
 		try {
-			await settle();
+			await waitFor(renderer.out.visible, (value) => value === true);
 			expect(renderer.out.visible.peek()).toBe(true);
 		} finally {
 			renderer.close();

@@ -47,16 +47,18 @@ impl Lifecycle {
 		Self {
 			connects: state.connects,
 			phase: match state.phase {
-				Phase::Connecting { failure: err } => Stage::Connecting { failure: failure(err) },
+				Phase::Connecting { failure: err, .. } => Stage::Connecting { failure: failure(err) },
 				Phase::Connected { version, .. } => Stage::Connected { version },
-				Phase::Disconnected { failure: err } => Stage::Disconnected { failure: failure(err) },
+				Phase::Disconnected { failure: err, .. } => Stage::Disconnected { failure: failure(err) },
 				Phase::Migrating {
 					version, failure: err, ..
 				} => Stage::Migrating {
 					version,
 					failure: failure(err),
 				},
-				Phase::Closed { failure: err } => Stage::Closed { failure: failure(err) },
+				Phase::Closed { failure: err, .. } => Stage::Closed { failure: failure(err) },
+				// A phase this binding doesn't know yet reads as nothing serving.
+				_ => Stage::Disconnected { failure: None },
 			},
 		}
 	}
@@ -168,7 +170,8 @@ impl Connect {
 			.connect
 			.clone()
 			.init(self.config.quic.clone())
-			.map_err(|err| Error::InvalidConfig(err.to_string()))?;
+			.map_err(|err| Error::InvalidConfig(err.to_string()))?
+			.with_credentials(self.config.tokens.clone());
 		client = client.with_reconnect(!self.config.once);
 		if let Some(publish) = &self.publish {
 			client = client.with_publisher(&publish.producer);
@@ -324,7 +327,9 @@ impl Session {
 						if res.is_ok() {
 							accepted.session.clone().close().await?;
 						} else {
-							accepted.session.abort(moq_net::Error::Cancel);
+							accepted
+								.session
+								.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 							let _ = accepted.session.closed().await;
 						}
 						Ok(())
@@ -451,7 +456,7 @@ impl Session {
 	) -> Result<(), Error> {
 		// The loop may have moved before we got here; the untouched initial state says nothing.
 		let mut state = monitor.state();
-		let initial = matches!(state.phase, Phase::Connecting { failure: None }) && state.connects == 0;
+		let initial = matches!(state.phase, Phase::Connecting { failure: None, .. }) && state.connects == 0;
 		let closed = |state: &moq_tokio::connection::Observation| matches!(state.phase, Phase::Closed { .. });
 		if !initial && !closed(&state) {
 			callback.call(&Lifecycle::observed(state.clone()));
@@ -486,7 +491,7 @@ fn map_connect_error(err: moq_tokio::Error) -> Error {
 	match err {
 		// Local auth stays the dedicated C status. A scoped protocol close is `Error::Moq`
 		// so `moq_error_protocol` can recover the registry and code.
-		moq_tokio::Error::MoqNet(moq_net::Error::Unauthorized) => Error::Unauthorized,
+		moq_tokio::Error::MoqNet(moq_net::Error::Stream(moq_net::StreamError::Unauthorized)) => Error::Unauthorized,
 		moq_tokio::Error::Panic => Error::Panic,
 		moq_tokio::Error::MoqNet(err) => err.into(),
 		err => match err.connect_error() {
@@ -513,7 +518,7 @@ mod tests {
 			Error::Forbidden
 		));
 		assert!(matches!(
-			map_connect_error(moq_net::Error::Unauthorized.into()),
+			map_connect_error(moq_net::Error::Stream(moq_net::StreamError::Unauthorized).into()),
 			Error::Unauthorized
 		));
 		assert!(matches!(
@@ -526,7 +531,10 @@ mod tests {
 		));
 		assert_eq!(Error::Unauthorized.code(), -34);
 		assert_eq!(Error::Forbidden.code(), -35);
-		assert_eq!(map_connect_error(moq_net::Error::Unauthorized.into()).code(), -34);
+		assert_eq!(
+			map_connect_error(moq_net::Error::Stream(moq_net::StreamError::Unauthorized).into()).code(),
+			-34
+		);
 		// A refused request's expiry is not a session close, so it has its own status.
 		let expired = map_connect_error(moq_net::Error::Expired.into());
 		assert_eq!(expired.code(), -42);

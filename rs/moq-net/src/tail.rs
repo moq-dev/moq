@@ -4,27 +4,27 @@
 //! but QUIC does not order streams, so one opened before the end can still reach us after
 //! it. The subscriber keeps the subscription routable until each owed group is accounted
 //! for, or a grace expires for a group whose stream was reset before its header arrived.
-//! A lite-07 publisher names every start: a group's GROUP_END proves its span, SUBSCRIBE_DROP
-//! with SKIP names any other start it declared empty, a reset delivers the header (reliable reset) or
-//! names the group in a drop, and SUBSCRIBE_END names every start past the last group. So a lite-07 tail waits for no
+//! A lite-07 publisher names every start: a group's GROUP_END proves its span, SUBSCRIBE_SKIP
+//! names any other start it declared empty, a reset delivers the header (reliable reset) or
+//! names the group in SUBSCRIBE_DROP, SUBSCRIBE_SKIP, or SUBSCRIBE_OLD, and SUBSCRIBE_END names every start past the last group. So a lite-07 tail waits for no
 //! grace: it settles once everything owed is accounted for.
 //!
 //! A stream whose header arrived is read to its end whatever the grace says: a group ends
 //! on its own stream's FIN or reset, never because its track ended. A lost datagram is not
 //! owed: it leaves a hole that waits out the grace like a stream reset before its header.
 
-use std::{ops::Range, task::Poll, time::Duration};
+use std::{collections::BTreeMap, ops::Range, task::Poll, time::Duration};
 
 pub(crate) use crate::ledger::{GRACE, grace};
 use crate::{
 	cache,
+	clock::{Deadline, Instant},
+	group,
 	ledger::{Ledger, RUN_OVERHEAD},
-	time::{Deadline, Instant},
 	track,
 };
 
 /// The data streams a subscription has received, and the groups they account for.
-#[derive(Debug)]
 pub(crate) struct Tail {
 	ledger: Ledger,
 	// What the ledger's gaps bill to the copy's account, once it has one. A publisher's drops
@@ -36,6 +36,8 @@ pub(crate) struct Tail {
 	first: Option<u64>,
 	// Streams whose header arrived and that are still being read.
 	active: u64,
+	// Lite-07 writers owned by this subscription, bounded by the receive stream credit.
+	writers: BTreeMap<(u64, u64), group::Handle>,
 	// The publisher's FIN ended the track, its only end before lite-05, so a session that
 	// dies before the tail settles declares that end before aborting.
 	ended: bool,
@@ -56,6 +58,7 @@ impl Tail {
 			streams: 0,
 			first: None,
 			active: 0,
+			writers: BTreeMap::new(),
 			ended: false,
 		}
 	}
@@ -153,6 +156,17 @@ impl Tail {
 		self.expire(now);
 	}
 
+	/// Account for a DROP and find the writers it can end.
+	pub fn drop_groups(&mut self, groups: Range<u64>, now: Instant) -> Vec<group::Handle> {
+		let writers = self
+			.writers
+			.range((groups.start, 0)..(groups.end, 0))
+			.map(|(_, group)| group.clone())
+			.collect();
+		self.account(groups, now);
+		writers
+	}
+
 	/// Restart the age of every gap reaching into `groups`, which the demand newly asks for.
 	pub fn demand(&mut self, groups: Range<u64>, now: Instant) {
 		self.ledger.demand(groups, now);
@@ -174,12 +188,6 @@ impl Tail {
 		self.ledger.accounted(groups)
 	}
 
-	/// See [`Ledger::folds_at`].
-	#[cfg(test)]
-	pub fn folds_at(&self, group: u64) -> Option<Instant> {
-		self.ledger.folds_at(group, self.ledger.grace())
-	}
-
 	/// Whether a data stream whose header arrived is still being read.
 	pub fn is_reading(&self) -> bool {
 		self.active > 0
@@ -199,7 +207,9 @@ impl Tail {
 /// A data stream whose header arrived, holding its subscription's end open until dropped.
 pub(crate) struct Reading {
 	tail: Option<kio::Producer<Tail>>,
+	stream: u64,
 	active: bool,
+	writer: Option<u64>,
 }
 
 impl Reading {
@@ -208,7 +218,9 @@ impl Reading {
 		let Ok(mut state) = tail.write() else {
 			return Self {
 				tail: None,
+				stream: 0,
 				active: false,
+				writer: None,
 			};
 		};
 		state.streams += 1;
@@ -219,7 +231,19 @@ impl Reading {
 		}
 		Self {
 			tail: Some(tail.clone()),
+			stream: state.streams,
 			active: true,
+			writer: None,
+		}
+	}
+
+	/// Track a lite-07 writer until this stream ends.
+	pub fn writing(&mut self, group: &group::Handle) {
+		if let Some(tail) = &self.tail
+			&& let Ok(mut state) = tail.write()
+		{
+			state.writers.insert((group.start, self.stream), group.clone());
+			self.writer = Some(group.start);
 		}
 	}
 
@@ -261,20 +285,27 @@ impl Reading {
 
 impl Drop for Reading {
 	fn drop(&mut self) {
-		self.set_active(false);
+		if let Some(tail) = &self.tail
+			&& let Ok(mut state) = tail.write()
+		{
+			state.active -= u64::from(self.active);
+			if let Some(key) = self.writer {
+				state.writers.remove(&(key, self.stream));
+			}
+		}
 	}
 }
 
 /// Waits out a subscription's tail: until the owed streams are accounted for, or the grace.
 pub(crate) struct Settle {
-	runtime: crate::time::Deadlines,
+	runtime: crate::clock::Deadlines,
 	tail: kio::Consumer<Tail>,
 	grace: Deadline,
 }
 
 impl Settle {
 	/// Start waiting on `tail`, giving up on missing streams after its grace.
-	pub fn new(runtime: &crate::time::Deadlines, tail: kio::Consumer<Tail>) -> Self {
+	pub fn new(runtime: &crate::clock::Deadlines, tail: kio::Consumer<Tail>) -> Self {
 		let grace = tail.read().ledger.grace();
 		Self {
 			runtime: runtime.clone(),
@@ -318,7 +349,7 @@ mod tests {
 	/// its group, or the END_OF_TRACK it carries, still belongs to the track.
 	#[kio::test]
 	async fn the_grace_waits_for_a_stream_being_read() {
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let tail = kio::Producer::new(Tail::default());
 		let reading = Reading::open(&tail, Some(0), runtime.now());
 		let mut settle = Settle::new(&runtime, tail.consume());
@@ -337,7 +368,7 @@ mod tests {
 	/// A proven tail waits for what it owes however long that takes, and settles once it has it.
 	#[kio::test]
 	async fn a_proven_tail_waits_out_no_grace() {
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let tail = kio::Producer::new(Tail::proven());
 		if let Ok(mut tail) = tail.write() {
 			tail.set_grace(GRACE);
@@ -391,7 +422,7 @@ mod tests {
 	/// A stream that outlives the grace still reaches `complete` once it finishes.
 	#[kio::test]
 	async fn completion_is_judged_after_the_grace() {
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let tail = kio::Producer::new(Tail::default());
 		let reading = Reading::open(&tail, Some(0), runtime.now());
 		let mut settle = Settle::new(&runtime, tail.consume());
@@ -412,7 +443,7 @@ mod tests {
 	/// A stream parked on another one does not hold the end open.
 	#[kio::test]
 	async fn a_parked_stream_does_not_hold_the_end() {
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let tail = kio::Producer::new(Tail::default());
 		let mut reading = Reading::open(&tail, None, runtime.now());
 		reading.park();
@@ -430,7 +461,7 @@ mod tests {
 	#[kio::test]
 	async fn drops_are_billed_and_fold_under_pressure() {
 		const DROPS: u64 = 1000;
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let capacity = 64 * RUN_OVERHEAD;
 		let pool = cache::Pool::new(cache::Config::default().with_capacity(capacity));
 		let broadcast = crate::broadcast::Info {
@@ -470,7 +501,7 @@ mod tests {
 	/// Without pressure nothing folds early: the pool bills the gaps and keeps them.
 	#[kio::test]
 	async fn drops_are_kept_while_the_pool_has_room() {
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let pool = cache::Pool::unbounded();
 		let broadcast = crate::broadcast::Info {
 			pool: pool.clone(),

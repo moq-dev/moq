@@ -6,7 +6,7 @@
 //! Each reader has a session and copy of its own in front of the relay, so a group it wants
 //! that the relay lacks reaches the relay's copy rather than a Rust copy another reader warmed.
 //!
-//! Needs Bun, so it runs in the interop workflow (`just test relay-fill`).
+//! Needs Bun, so it runs in the interop workflow (`just test js-peers`).
 use moq_net::frame::Frame;
 use std::{collections::BTreeMap, process::Stdio, time::Duration};
 
@@ -130,6 +130,10 @@ const ARRIVAL: Duration = Duration::from_secs(10);
 
 /// The groups `subscriber` hands out, with their first frame: until it has every group in
 /// `want`, then until it goes quiet, so a group past them still shows.
+#[expect(
+	clippy::disallowed_methods,
+	reason = "the socket watchdog uses host time while the media clock stays frozen"
+)]
 async fn received(
 	subscriber: &mut moq_net::track::Subscriber,
 	want: &BTreeMap<u64, String>,
@@ -140,7 +144,7 @@ async fn received(
 			true => QUIET,
 			false => ARRIVAL,
 		};
-		let Ok(group) = kio::clock::timeout(wait, subscriber.recv_group()).await else {
+		let Ok(group) = tokio::time::timeout(wait, subscriber.recv_group()).await else {
 			return Ok(got);
 		};
 		let mut group = group?.ok_or_else(|| anyhow::anyhow!("the track ended"))?;
@@ -237,7 +241,7 @@ impl Running {
 
 /// The wire the relay's copy fills over. A moq-lite-05/06 copy serves live media alone and refuses
 /// every fill and FETCH, so there is nothing below its start to test.
-const VERSION: &str = "moq-lite-07-wip";
+const VERSION: &str = "moq-lite-07";
 
 async fn relay() -> anyhow::Result<()> {
 	let version: Version = VERSION.parse().map_err(anyhow::Error::msg)?;
@@ -251,7 +255,7 @@ async fn relay() -> anyhow::Result<()> {
 		)
 		.expect("a free name");
 	for sequence in 0..GROUPS {
-		let group = track.create_group(Frame::new(
+		let group = track.append_group(Frame::new(
 			Timestamp::from_millis(sequence * 1000)?,
 			format!("group {sequence}").into_bytes(),
 		))?;
@@ -306,9 +310,16 @@ async fn relay() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires Bun; run by just test relay-fill in the interop workflow"]
+#[ignore = "requires Bun; run by just test js-peers in the interop workflow"]
+#[expect(
+	clippy::disallowed_methods,
+	reason = "the socket watchdog uses host time while the media clock stays frozen"
+)]
 async fn relay_fill_javascript() {
-	kio::clock::timeout(TIMEOUT, relay()).await.unwrap().unwrap();
+	// The groups' timestamps determine the narrow join. Keep socket startup and task scheduling
+	// from spending its media budget, just as the JavaScript relay's manual clock does.
+	kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	tokio::time::timeout(TIMEOUT, relay()).await.unwrap().unwrap();
 }
 
 /// One reader of the range table, as `rs/moq-net/tests/range-table.json` states it.
@@ -326,11 +337,10 @@ fn table_subscription(ask: &serde_json::Value) -> Subscription {
 	let ranges = match ask.get("ranges").and_then(serde_json::Value::as_array) {
 		Some(ranges) => ranges
 			.iter()
-			.map(|range| Range {
-				start: start(range),
-				end: range.get("end").and_then(serde_json::Value::as_u64),
-				order: moq_net::track::Order::Ascending,
-				..Default::default()
+			.map(|range| {
+				Range::from(start(range))
+					.with_end(range.get("end").and_then(serde_json::Value::as_u64))
+					.with_order(moq_net::track::Order::Ascending)
 			})
 			.collect(),
 		None => vec![Range::ALL.with_order(moq_net::track::Order::Ascending)],
@@ -388,7 +398,7 @@ async fn table_case(case: &serde_json::Value, groups: &[u64], frames: u64, warm:
 		let time = Timestamp::from_millis(start)?;
 		let mut group = match append {
 			true => track.append_group(Frame::new(time, b"x".to_vec()))?,
-			false => track.create_group(Frame::new(time, b"x".to_vec()))?,
+			false => track.append_group(Frame::new(time, b"x".to_vec()))?,
 		};
 		for frame in 1..frames {
 			group.write_frame(Frame::new(Timestamp::from_millis(start + frame)?, b"x".to_vec()))?;
@@ -433,8 +443,9 @@ async fn table_case(case: &serde_json::Value, groups: &[u64], frames: u64, warm:
 /// The lite-07 range table through a JavaScript relay's copy under a Rust origin, cold and warm,
 /// as `moq-net`'s `range_table` and `js/net/src/range-table.test.ts` run it within each language.
 #[tokio::test]
-#[ignore = "requires Bun; run by just test relay-fill in the interop workflow"]
+#[ignore = "requires Bun; run by just test js-peers in the interop workflow"]
 async fn relay_fill_range_table() {
+	kio::clock::host_time();
 	let table: serde_json::Value =
 		serde_json::from_str(include_str!("../../../moq-net/tests/range-table.json")).expect("the range table parses");
 	let frames = table["frames"].as_u64().expect("frames per group");

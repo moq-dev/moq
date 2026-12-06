@@ -134,7 +134,8 @@ fn targets(rust_log: Option<&str>, level: LevelFilter) -> crate::Result<tracing_
 /// Levels for noisy targets that apply whatever the configured level or `RUST_LOG` says.
 const CAPS: [(&str, LevelFilter); 9] = [
 	("h2", LevelFilter::WARN),
-	("kuic", LevelFilter::INFO),
+	// `kuic::`, not `kuic`: targets match by prefix, and `kuic` would also cap `kuic_sock`.
+	("kuic::", LevelFilter::INFO),
 	("moq_tokio::quic::driver", LevelFilter::INFO),
 	("tungstenite", LevelFilter::INFO),
 	("rustls", LevelFilter::INFO),
@@ -204,6 +205,14 @@ mod tests {
 			let filter = targets(rust_log, LevelFilter::DEBUG).unwrap();
 			assert!(filter.would_enable("moq_net", &tracing::Level::DEBUG), "{rust_log:?}");
 			assert!(!filter.would_enable("h2", &tracing::Level::INFO), "{rust_log:?}");
+			assert!(
+				!filter.would_enable("kuic::connection", &tracing::Level::DEBUG),
+				"{rust_log:?}"
+			);
+			assert!(
+				filter.would_enable("kuic_sock::shard", &tracing::Level::DEBUG),
+				"{rust_log:?}"
+			);
 		}
 	}
 

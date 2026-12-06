@@ -76,6 +76,10 @@ done <"$native_libs"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 
+# The header itself stays strict C99: an embedder's standard is theirs to pick.
+printf '#include <moq.h>\n' >"$out/c99.c"
+"$cc" -std=c99 -pedantic-errors -fsyntax-only -I"$include" "$out/c99.c"
+
 # The C docs compile against this header too: each sample beside the inputs
 # doc-samples.h declares, and every name the prose cites. A `moq_decode_*`
 # wildcard ends in `_` and is skipped.

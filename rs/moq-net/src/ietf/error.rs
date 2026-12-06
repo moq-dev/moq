@@ -34,8 +34,8 @@ const TOO_FAR_BEHIND: u32 = 0x5;
 
 /// The authorization token for the request has expired.
 ///
-/// Sent only on the streams of a request whose own request token's grant lapsed (see
-/// [`token_expired`]), which no [`StreamError`] names: [`to_stream_code`] never returns it,
+/// Sent only on the request stream of a FETCH or an acknowledged PUBLISH_NAMESPACE whose own
+/// request token's grant lapsed (see [`token_expired`]), which no [`StreamError`] names: [`to_stream_code`] never returns it,
 /// and [`from_stream_code`] keeps it [`StreamError::Unknown`], so a relay passes an
 /// upstream's expiry on as INTERNAL_ERROR rather than telling its own peer that its token
 /// lapsed. The same 0x7 in drafts 18, 20, and 22.
@@ -120,10 +120,6 @@ pub(crate) mod session {
 
 	/// The peer sent an AUTHORITY it may not send, such as a server sending one at all.
 	pub(crate) const INVALID_AUTHORITY: SessionError = SessionError::Unknown(0x19);
-
-	/// The peer left more unacknowledged REQUEST_UPDATEs outstanding on one request stream
-	/// than the MAX_REQUEST_UPDATES it was advertised (draft-22 section 9.1.7).
-	pub(crate) const TOO_MANY_REQUEST_UPDATES: SessionError = SessionError::Unknown(0x1b);
 }
 
 /// The code to close the session with.
@@ -199,13 +195,13 @@ pub(crate) mod request {
 	const INVALID_RANGE: u64 = 0x11;
 
 	/// The track holds a Mandatory Track Property the endpoint does not understand.
-	const UNSUPPORTED_EXTENSION: u64 = 0x33;
+	pub(crate) const UNSUPPORTED_EXTENSION: u64 = 0x33;
 
 	/// A Range Filter exceeds MAX_FILTER_RANGES (draft-22 and later).
 	pub(crate) const INVALID_FILTER: u64 = 0x36;
 
 	/// A joining FETCH named no active subscription. Removed from the registry in draft-22.
-	const INVALID_JOINING_REQUEST_ID: u64 = 0x32;
+	pub(crate) const INVALID_JOINING_REQUEST_ID: u64 = 0x32;
 
 	/// The requested broadcast or track is not here.
 	const DOES_NOT_EXIST: u64 = 0x10;
@@ -243,30 +239,28 @@ pub(crate) mod request {
 	/// one INTERNAL_ERROR on the wire. A condition the draft does not register for this request
 	/// falls back to INTERNAL_ERROR too, rather than borrowing a number from another draft, which
 	/// would say something the peer's registry gives a different meaning.
-	pub(crate) fn to_code(err: &Error, kind: Kind, version: Version) -> u64 {
+	pub(crate) fn to_code(err: &Error, kind: Kind, _version: Version) -> u64 {
 		let registered = match err {
-			Error::Unauthorized
-			| Error::Session(SessionError::Unauthorized)
-			| Error::Stream(StreamError::Unauthorized) => return UNAUTHORIZED,
+			Error::Session(SessionError::Unauthorized) | Error::Stream(StreamError::Unauthorized) => {
+				return UNAUTHORIZED;
+			}
 			Error::Expired | Error::Session(SessionError::Expired) => return EXPIRED_AUTH_TOKEN,
 			Error::Timeout | Error::Stream(StreamError::DeliveryTimeout) | Error::Session(SessionError::Timeout) => {
 				return TIMEOUT;
 			}
-			Error::Unsupported
-			| Error::Stream(StreamError::NotSupported)
+			Error::Stream(StreamError::NotSupported)
 			| Error::Version
 			| Error::Decode(DecodeError::MultipleAuthTokens)
 			| Error::Session(SessionError::Version | SessionError::Unsupported) => {
 				return NOT_SUPPORTED;
 			}
-			Error::NotFound | Error::Stream(StreamError::NotFound) => return DOES_NOT_EXIST,
+			Error::Stream(StreamError::NotFound) => return DOES_NOT_EXIST,
 			Error::InvalidRange => invalid_range(kind),
-			Error::InvalidJoiningRequestId => invalid_joining_request_id(kind, version),
 			// A path with no route is one we will not carry. A subscriber that asked for it
 			// cannot act on "we do not want it": what it needs to know is that we do not have
 			// it, which is the same refusal from its side. Only the requests that offer content
 			// say UNINTERESTED.
-			Error::Unroutable | Error::Stream(StreamError::Unroutable) => {
+			Error::Stream(StreamError::Unroutable) => {
 				return match kind {
 					Kind::Subscribe | Kind::Fetch | Kind::TrackStatus => DOES_NOT_EXIST,
 					Kind::Publish | Kind::PublishNamespace | Kind::SubscribeNamespace => UNINTERESTED,
@@ -279,7 +273,6 @@ pub(crate) mod request {
 			| Error::MalformedTrack
 			| Error::Stream(StreamError::MalformedTrack) => return MALFORMED_TRACK,
 			Error::GoingAway | Error::Stream(StreamError::GoingAway) => return GOING_AWAY,
-			Error::UnsupportedExtension => return UNSUPPORTED_EXTENSION,
 			// Everything else, a duplicate included: no draft assigns it a value, and
 			// INTERNAL_ERROR is how a peer reads an unregistered code anyway.
 			_ => return INTERNAL_ERROR,
@@ -288,12 +281,23 @@ pub(crate) mod request {
 		registered.unwrap_or(INTERNAL_ERROR)
 	}
 
+	/// The code to refuse a track whose properties ingress refused, as [`to_code`] reads it
+	/// except that a Mandatory Track Property keeps its own UNSUPPORTED_EXTENSION.
+	pub(crate) fn to_refused_code(refused: crate::ietf::properties::Refused, kind: Kind, version: Version) -> u64 {
+		match refused {
+			crate::ietf::properties::Refused::Extension => UNSUPPORTED_EXTENSION,
+			refused => to_code(&refused.into(), kind, version),
+		}
+	}
+
 	/// The Retry Interval, in milliseconds, for a refusal with `err` that reads `code` on the wire.
 	///
 	/// A refusal asking again may pass invites the backoff a refused token starts from. 0 asks the
 	/// peer never to retry a verdict, which would repeat. The code must leave the request open
 	/// too: a failed session can carry a verdict (UNAUTHORIZED, NOT_SUPPORTED), and UNINTERESTED
-	/// tells an offer to stop. EXCESSIVE_LOAD may pass whatever the error, once the load drops.
+	/// is a verdict on an offer. Our own publisher still offers a namespace refused with 0
+	/// again on a slow backoff, since 0 is also all a relay can say while another session holds
+	/// the name. EXCESSIVE_LOAD may pass whatever the error, once the load drops.
 	pub(crate) fn retry_interval(err: &Error, code: u64) -> u64 {
 		match code == EXCESSIVE_LOAD || err.retryable() && matches!(code, INTERNAL_ERROR | DOES_NOT_EXIST | GOING_AWAY)
 		{
@@ -308,17 +312,19 @@ pub(crate) mod request {
 	/// [`Error::Remote`]: an error, but never one given a meaning it did not carry.
 	pub(crate) fn from_code(code: u64, kind: Kind, version: Version) -> Error {
 		match code {
-			UNAUTHORIZED => Error::Unauthorized,
+			UNAUTHORIZED => Error::Stream(StreamError::Unauthorized),
 			TIMEOUT => Error::Timeout,
-			NOT_SUPPORTED => Error::Unsupported,
+			NOT_SUPPORTED => Error::Stream(StreamError::NotSupported),
 			EXPIRED_AUTH_TOKEN => Error::Expired,
-			DOES_NOT_EXIST => Error::NotFound,
+			DOES_NOT_EXIST => Error::Stream(StreamError::NotFound),
 			code if Some(code) == invalid_range(kind) => Error::InvalidRange,
-			code if Some(code) == invalid_joining_request_id(kind, version) => Error::InvalidJoiningRequestId,
-			UNINTERESTED => Error::Unroutable,
+			// Draft 18's name for what later drafts call DOES_NOT_EXIST on a joining FETCH.
+			code if Some(code) == invalid_joining_request_id(kind, version) => Error::Stream(StreamError::NotFound),
+			UNINTERESTED => Error::Stream(StreamError::Unroutable),
 			MALFORMED_TRACK => Error::MalformedTrack,
 			GOING_AWAY => Error::GoingAway,
-			UNSUPPORTED_EXTENSION => Error::UnsupportedExtension,
+			// The peer cannot take the track's properties: it does not support the track.
+			UNSUPPORTED_EXTENSION => Error::Stream(StreamError::NotSupported),
 			code => Error::Remote(u32::try_from(code).unwrap_or(u32::MAX)),
 		}
 	}
@@ -343,18 +349,18 @@ pub(crate) mod request {
 		/// [`to_code`] belongs here.
 		const EVERY_ERROR: [Error; 14] = [
 			Error::Duplicate,
-			Error::Unauthorized,
+			Error::Stream(StreamError::Unauthorized),
 			Error::Expired,
 			Error::Timeout,
-			Error::Unsupported,
+			Error::Stream(StreamError::NotSupported),
 			Error::Session(SessionError::Unsupported),
-			Error::NotFound,
+			Error::Stream(StreamError::NotFound),
 			Error::InvalidRange,
-			Error::InvalidJoiningRequestId,
-			Error::Unroutable,
+			Error::Stream(StreamError::Unroutable),
 			Error::MalformedTrack,
+			Error::Stream(StreamError::MalformedTrack),
 			Error::GoingAway,
-			Error::UnsupportedExtension,
+			Error::Stream(StreamError::GoingAway),
 			Error::Remote(0x30),
 		];
 
@@ -369,8 +375,10 @@ pub(crate) mod request {
 					for err in EVERY_ERROR {
 						let code = to_code(&err, kind, version);
 						let expected = match err {
-							Error::GoingAway => retry,
-							Error::Unroutable if matches!(kind, Kind::Subscribe | Kind::Fetch | Kind::TrackStatus) => {
+							Error::GoingAway | Error::Stream(StreamError::GoingAway) => retry,
+							Error::Stream(StreamError::Unroutable)
+								if matches!(kind, Kind::Subscribe | Kind::Fetch | Kind::TrackStatus) =>
+							{
 								retry
 							}
 							_ => 0,
@@ -402,22 +410,38 @@ pub(crate) mod request {
 		fn a_missing_broadcast_is_not_here() {
 			for kind in [Kind::Subscribe, Kind::Fetch] {
 				for version in ALL {
-					assert_eq!(to_code(&Error::NotFound, kind, version), 0x10);
-					assert!(matches!(from_code(0x10, kind, version), Error::NotFound));
+					assert_eq!(to_code(&Error::Stream(StreamError::NotFound), kind, version), 0x10);
+					assert!(matches!(
+						from_code(0x10, kind, version),
+						Error::Stream(StreamError::NotFound)
+					));
 					assert!(matches!(from_code(0x4, kind, version), Error::Remote(0x4)));
 				}
 			}
 
 			// A broadcast with no route is, to the peer that asked for it, not here either.
-			assert_eq!(to_code(&Error::Unroutable, Kind::Subscribe, Version::Draft22), 0x10);
+			assert_eq!(
+				to_code(
+					&Error::Stream(StreamError::Unroutable),
+					Kind::Subscribe,
+					Version::Draft22
+				),
+				0x10
+			);
 		}
 
 		/// A refused route says UNINTERESTED to the requests that offer content.
 		#[test]
 		fn an_unroutable_offer_is_uninterested() {
 			for kind in [Kind::Publish, Kind::PublishNamespace, Kind::SubscribeNamespace] {
-				assert_eq!(to_code(&Error::Unroutable, kind, Version::Draft22), 0x20);
-				assert!(matches!(from_code(0x20, kind, Version::Draft22), Error::Unroutable));
+				assert_eq!(
+					to_code(&Error::Stream(StreamError::Unroutable), kind, Version::Draft22),
+					0x20
+				);
+				assert!(matches!(
+					from_code(0x20, kind, Version::Draft22),
+					Error::Stream(StreamError::Unroutable)
+				));
 			}
 		}
 
@@ -435,12 +459,19 @@ pub(crate) mod request {
 
 		#[test]
 		fn going_away_and_unsupported_extension_round_trip() {
+			use crate::ietf::properties::Refused;
 			for version in ALL {
 				for kind in KINDS {
 					assert_eq!(to_code(&Error::GoingAway, kind, version), GOING_AWAY);
 					assert!(matches!(from_code(GOING_AWAY, kind, version), Error::GoingAway));
-					assert_eq!(to_code(&Error::UnsupportedExtension, kind, version), 0x33);
-					assert!(matches!(from_code(0x33, kind, version), Error::UnsupportedExtension));
+					// UNSUPPORTED_EXTENSION has no public error: it is sent only for a refused
+					// Mandatory Track Property, and reads back as the track being unsupported.
+					assert_eq!(to_refused_code(Refused::Extension, kind, version), 0x33);
+					assert_eq!(to_refused_code(Refused::Unsupported, kind, version), NOT_SUPPORTED);
+					assert!(matches!(
+						from_code(0x33, kind, version),
+						Error::Stream(StreamError::NotSupported)
+					));
 				}
 			}
 		}
@@ -450,21 +481,13 @@ pub(crate) mod request {
 			for version in ALL {
 				assert_eq!(to_code(&Error::InvalidRange, Kind::Fetch, version), 0x11);
 				assert!(matches!(from_code(0x11, Kind::Fetch, version), Error::InvalidRange));
-				let joining = match version {
-					Version::Draft18 => Some(0x32),
-					_ => None,
-				};
-				assert_eq!(
-					to_code(&Error::InvalidJoiningRequestId, Kind::Fetch, version),
-					joining.unwrap_or(0)
-				);
-				if let Some(code) = joining {
-					assert!(matches!(
-						from_code(code, Kind::Fetch, version),
-						Error::InvalidJoiningRequestId
-					));
-				} else {
-					assert!(matches!(from_code(0x32, Kind::Fetch, version), Error::Remote(0x32)));
+				// Draft 18's INVALID_JOINING_REQUEST_ID is what later drafts call DOES_NOT_EXIST.
+				match version {
+					Version::Draft18 => assert!(matches!(
+						from_code(INVALID_JOINING_REQUEST_ID, Kind::Fetch, version),
+						Error::Stream(StreamError::NotFound)
+					)),
+					_ => assert!(matches!(from_code(0x32, Kind::Fetch, version), Error::Remote(0x32))),
 				}
 			}
 		}
@@ -548,7 +571,12 @@ pub(crate) mod request {
 		/// number that means something else, and comes back as the opaque remote code it was.
 		#[test]
 		fn an_unregistered_error_is_internal() {
-			for err in [Error::Duplicate, Error::Cancel, Error::ProtocolViolation, Error::Closed] {
+			for err in [
+				Error::Duplicate,
+				Error::Stream(StreamError::Cancel),
+				Error::ProtocolViolation,
+				Error::Closed,
+			] {
 				for kind in KINDS {
 					assert_eq!(
 						to_code(&err, kind, Version::Draft22),
@@ -624,7 +652,6 @@ mod tests {
 			(session::AUTH_TOKEN_CACHE_OVERFLOW, 0x13),
 			(session::UNKNOWN_AUTH_TOKEN_ALIAS, 0x17),
 			(session::INVALID_AUTHORITY, 0x19),
-			(session::TOO_MANY_REQUEST_UPDATES, 0x1b),
 		] {
 			assert_eq!(to_session_code(&err), code);
 			assert_eq!(from_session_code(code), err);

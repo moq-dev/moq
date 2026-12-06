@@ -23,6 +23,12 @@ impl Settings {
 		[self.recv.id(), self.send.id()]
 	}
 
+	/// Our control stream, for tests that check the peer never stopped it.
+	#[cfg(test)]
+	pub(crate) fn control(&self) -> &crate::quic::driver::send::Stream {
+		&self.send
+	}
+
 	// Establish the H3 connection.
 	pub async fn connect(conn: &crate::quic::driver::connection::Connection) -> Result<Self, super::Error> {
 		let recv = Self::accept(conn);
@@ -67,7 +73,9 @@ impl Settings {
 
 		// Reading the header took the stream type, which the SETTINGS reader expects to see.
 		let mut control = (&[0u8][..]).chain(&mut recv);
-		let settings = web_transport_proto::Settings::read(&mut control).await?;
+		let settings = web_transport_proto::Settings::read(&mut control)
+			.await
+			.map_err(super::Error::settings)?;
 
 		tracing::debug!(?settings, "received SETTINGS frame");
 
@@ -86,7 +94,7 @@ impl Settings {
 		tracing::debug!(?settings, "sending SETTINGS frame");
 
 		let mut send = conn.open_uni(Default::default()).await?;
-		settings.write(&mut send).await?;
+		settings.write(&mut send).await.map_err(super::Error::settings)?;
 
 		Ok(send)
 	}

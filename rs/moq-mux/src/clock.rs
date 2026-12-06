@@ -41,7 +41,7 @@ use kio::clock::Instant;
 /// Microseconds from the moq epoch (2020) to `wall`, negative before it.
 fn moq_micros(wall: Wall) -> i128 {
 	let since = |from: Wall, to: Wall| to.saturating_duration_since(from).as_micros() as i128;
-	since(moq_net::time::EPOCH, wall) - since(wall, moq_net::time::EPOCH)
+	since(moq_net::clock::EPOCH, wall) - since(wall, moq_net::clock::EPOCH)
 }
 
 /// The host's wall clock, or `None` while it reads before the moq epoch (2020): unset.
@@ -53,7 +53,12 @@ pub(crate) fn host_wall() -> Option<Wall> {
 fn set(now: Wall) -> Option<Wall> {
 	#[cfg(test)]
 	let now = HOST_WALL.get().unwrap_or(now);
-	(moq_micros(now) >= 0).then_some(now)
+	encodable(now).then_some(now)
+}
+
+/// Whether `wall` is at or after the moq epoch (2020), so the wire can carry it.
+pub(crate) fn encodable(wall: Wall) -> bool {
+	moq_micros(wall) >= 0
 }
 
 #[cfg(test)]
@@ -396,7 +401,7 @@ mod tests {
 	}
 
 	fn moq_epoch() -> Wall {
-		moq_net::time::EPOCH
+		moq_net::clock::EPOCH
 	}
 
 	fn us(v: u64) -> moq_net::Timestamp {
@@ -561,7 +566,7 @@ mod tests {
 	#[test]
 	fn unrepresentable_walls_are_refused() {
 		// One micro past the JSON-safe integer range: browsers would read a different number.
-		let far = moq_net::time::EPOCH + Duration::from_micros(MAX_SAFE_INTEGER + 1);
+		let far = moq_net::clock::EPOCH + Duration::from_micros(MAX_SAFE_INTEGER + 1);
 		assert!(Clock::at(epoch(), far).is_err());
 
 		// Before 2020 cannot be named on the wire; saturating to the epoch would lie.

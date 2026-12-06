@@ -187,6 +187,10 @@ pub struct Decoder {
 impl Decoder {
 	/// Build a decoder for the catalog's video config.
 	///
+	/// On Windows, the Media Foundation backend requires this thread to enter
+	/// the COM multithreaded apartment. From a single-threaded apartment, use
+	/// [`Sink::open`](super::Sink::open) to run the codec on its own thread.
+	///
 	/// A codec or description this build cannot decode is
 	/// [`Error::UnsupportedCodec`], and so is a stream every decoder for its codec
 	/// refused because its device cannot decode it. When any of them failed to open
@@ -215,7 +219,7 @@ impl Decoder {
 							pins_size: !params.sps.is_empty(),
 						}
 					}
-					None => annexb_conversion(cmaf, h264.inline, "H.264", "avcC")?,
+					None => annexb_conversion(cmaf, h264.in_band, "H.264", "avcC")?,
 				};
 				(Codec::H264, conversion)
 			}
@@ -508,7 +512,7 @@ fn stream(catalog: &VideoConfig, codec: Codec, conversion: &Conversion) -> backe
 }
 
 fn is_supported_av1(av1: &AV1) -> bool {
-	av1.bitdepth == 8 && !av1.mono_chrome && av1.chroma_subsampling_x && av1.chroma_subsampling_y
+	av1.bit_depth == 8 && !av1.mono_chrome && av1.chroma_subsampling_x && av1.chroma_subsampling_y
 }
 
 /// Profile 0 is 8-bit 4:2:0, with either chroma siting (`vpcC` 0 or 1).
@@ -650,7 +654,7 @@ mod tests {
 		// The catalog shape observed from @moq/publish: `"codec": "avc1.640028"`
 		// and no `description`.
 		let h264 = hang::catalog::H264 {
-			inline: false,
+			in_band: false,
 			profile: 0x64,
 			constraints: 0x00,
 			level: 0x28,
@@ -720,7 +724,7 @@ mod tests {
 	#[cfg(feature = "openh264")]
 	fn cmaf_avc3_decodes_length_prefixed_samples() {
 		let mut catalog = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
@@ -758,7 +762,7 @@ mod tests {
 	#[tokio::test]
 	async fn hev1_cmaf_round_trip_reaches_the_backend_as_annexb() {
 		let (origin, driver) = moq_net::origin::Producer::new(Default::default());
-		tokio::spawn(moq_net::time::run(driver));
+		tokio::spawn(moq_net::clock::run(driver));
 		let source = origin.route("test", Default::default()).unwrap();
 		let mut source_catalog =
 			moq_mux::catalog::Producer::new(&mut source.broadcast().clone(), moq_mux::catalog::Config::default())
@@ -771,7 +775,7 @@ mod tests {
 		config.coded_width = Some(64);
 		config.coded_height = Some(64);
 		source_catalog
-			.modify(source_catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -781,13 +785,11 @@ mod tests {
 			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		);
 		producer
-			.write(moq_mux::container::Frame {
-				timestamp: Timestamp::from_micros(0).unwrap(),
-				decode: None,
-				duration: Some(Timestamp::from_micros(33_333).unwrap()),
-				payload: hevc_keyframe(),
-				keyframe: true,
-			})
+			.write(
+				moq_mux::container::Frame::new(Timestamp::from_micros(0).unwrap(), hevc_keyframe())
+					.with_keyframe(true)
+					.with_duration(Some(Timestamp::from_micros(33_333).unwrap())),
+			)
 			.unwrap();
 		let _finished = producer.finish().unwrap();
 
@@ -895,7 +897,7 @@ mod tests {
 			profile_space: 0,
 			profile_idc: 2,
 			profile_compatibility_flags: [0x20, 0, 0, 0],
-			tier_flag: false,
+			tier: hang::catalog::Tier::Main,
 			level_idc: 0x1e,
 			constraint_flags: [0x90, 0, 0, 0, 0, 0],
 		})
@@ -1005,7 +1007,7 @@ mod tests {
 			profile_space: 0,
 			profile_idc: 2,
 			profile_compatibility_flags: [0x20, 0, 0, 0],
-			tier_flag: false,
+			tier: hang::catalog::Tier::Main,
 			level_idc: 0x1e,
 			constraint_flags: [0x90, 0, 0, 0, 0, 0],
 		});
@@ -1100,7 +1102,7 @@ mod tests {
 	/// An inline-H.264 catalog the test probes accept.
 	fn probe_catalog() -> hang::catalog::VideoConfig {
 		hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,
@@ -1249,7 +1251,7 @@ mod tests {
 	#[test]
 	fn av1_rejects_unsupported_catalog_shape() {
 		let av1 = hang::catalog::AV1 {
-			bitdepth: 10,
+			bit_depth: 10,
 			..hang::catalog::AV1::default()
 		};
 		let catalog = hang::catalog::VideoConfig::new(av1);
@@ -1682,7 +1684,7 @@ mod tests {
 			return;
 		};
 		let Some(device) = decoded.iter().find_map(|frame| match &frame.surface {
-			Surface::Texture(texture) => Some(texture.device()),
+			Surface::Texture(texture) => Some(&texture.device),
 			_ => None,
 		}) else {
 			panic!("Media Foundation decode did not return a Direct3D11 texture");

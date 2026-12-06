@@ -86,7 +86,6 @@ int main(void) {
     uint32_t broadcast = (uint32_t)created;
     moq_track_info info = {0};
     info.timescale = 90000;
-    info.timescale_present = true;
     int32_t track = moq_publish_track((uint32_t)broadcast, "ticks", 5, &info);
     CHECK(track > 0);
     moq_datagram_info datagram_info = {.timescale = 90000};
@@ -105,7 +104,7 @@ int main(void) {
               MOQ_ERROR_TIMESTAMP_OVERFLOW);
     }
     CHECK(moq_publish_track_frame((uint32_t)track, payload, sizeof(payload), NULL) == MOQ_ERROR_INVALID_POINTER);
-    CHECK(moq_publish_datagrams_append((uint32_t)datagram_track, payload, sizeof(payload), NULL, NULL) ==
+    CHECK(moq_publish_datagrams_write((uint32_t)datagram_track, payload, sizeof(payload), NULL) ==
           MOQ_ERROR_INVALID_POINTER);
     // Zeroed, a timestamp is the unscaled key 0, which only a scale-less track takes.
     const moq_timestamp unscaled = {0};
@@ -130,7 +129,7 @@ int main(void) {
     CHECK(moq_publish_track_frame((uint32_t)track, payload, sizeof(payload), &tick) == 0);
     WAIT_FOR(&c, c.frame_count == 2);
     // Creating the datagram consumer joins its live cursor before this write.
-    CHECK(moq_publish_datagrams_append((uint32_t)datagram_track, payload, sizeof(payload), &tick, NULL) == 0);
+    CHECK(moq_publish_datagrams_write((uint32_t)datagram_track, payload, sizeof(payload), &tick) == 0);
     WAIT_FOR(&c, c.datagram);
     // JSON tracks libmoq creates count milliseconds.
     const moq_timestamp stamped = {1500, 1000, true};

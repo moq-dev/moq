@@ -6,13 +6,11 @@ use std::{
 	sync::Arc,
 };
 
-use crate::{
-	ConfigError, Duration, INITIAL_MTU, Limits, MAX_UDP_PAYLOAD, VarInt, congestion, connection::qlog::QlogSink,
-};
+use crate::{ConfigError, Duration, INITIAL_MTU, Limits, VarInt, congestion, connection::qlog::QlogSink};
 
-pub mod ack_frequency;
+pub(crate) mod ack_frequency;
 pub mod datagram;
-pub mod mtu;
+pub(crate) mod mtu;
 pub mod qlog;
 
 /// The expected round trip time the default windows are tuned for, in milliseconds
@@ -38,10 +36,11 @@ const MAX_STREAMS: u64 = 100;
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct Config {
-	/// Flow-control windows and stream counts
+	/// Flow-control windows, stream counts, and the PING interval
 	///
 	/// Each `None` takes its default: 100 streams of each direction, a 1.25 MB window per
-	/// stream, an unlimited connection window, and 10 MB of unacknowledged outgoing data.
+	/// stream, an unlimited connection window, 10 MB of unacknowledged outgoing data, and a PING
+	/// interval derived from the effective idle timeout.
 	///
 	/// Worst-case memory use is directly proportional to `max_streams * stream_receive_window`,
 	/// with an upper bound proportional to `receive_window`.
@@ -68,22 +67,6 @@ pub struct Config {
 	/// handshake costs no more than an idle connection.
 	pub handshake_timeout: Duration,
 
-	/// Period of inactivity before sending a PING, or `None` (the default) to derive it from the
-	/// negotiated idle timeout. Zero is refused.
-	///
-	/// PINGs keep an inactive but otherwise healthy connection from timing out. Only one side of
-	/// any given connection needs to send them for the connection to be preserved. The derived interval is under a third of the idle timeout both peers settled
-	/// on, so a lost PING and its probe land before either times out, and it follows a peer
-	/// that advertises a shorter timeout than ours. Without an idle timeout it uses the
-	/// default idle timeout instead.
-	///
-	/// An explicit interval wins, for a NAT binding that lives shorter than the idle timeout,
-	/// except one no shorter than the negotiated idle timeout, which could never keep the
-	/// connection up and is capped at the derived interval. See [`ping_interval`].
-	///
-	/// A [`KeepAlive`](crate::KeepAlive) a connection starts replaces it.
-	pub ping_interval: Option<Duration>,
-
 	/// Whether to implement fair queuing for send streams having the same priority, on by default
 	///
 	/// When enabled, connections schedule data from outgoing streams having the same priority in a
@@ -94,8 +77,9 @@ pub struct Config {
 	/// many small streams.
 	pub(crate) send_fairness: bool,
 
-	/// Maximum reordering in packet number space before FACK style loss detection considers a
-	/// packet lost. Should not be less than 3, the default, per RFC 5681.
+	/// Reordering in packet number space before FACK style loss detection considers a packet
+	/// lost, until a late ACK shows the path reorders farther and raises it there, to at most 20.
+	/// Should not be less than 3, the default, per RFC 5681.
 	pub(crate) packet_threshold: u32,
 
 	/// Maximum reordering in time space before time based loss detection considers a packet lost,
@@ -103,7 +87,7 @@ pub struct Config {
 	pub(crate) time_threshold: f32,
 
 	/// The RTT used before an RTT sample is taken, 333ms by default as RFC 9002 recommends
-	pub initial_rtt: Duration,
+	pub(crate) initial_rtt: Duration,
 
 	/// Number of consecutive PTOs after which the network is considered to be experiencing
 	/// persistent congestion, 3 by default
@@ -116,7 +100,7 @@ pub struct Config {
 	/// exceeding the network path's IP MTU. If the provided value is higher than what the network
 	/// path actually supports, packet loss will eventually trigger black hole detection and bring
 	/// it down to 1200.
-	pub initial_mtu: u16,
+	pub(crate) initial_mtu: u16,
 
 	/// The maximum UDP payload size guaranteed to be supported by the network
 	///
@@ -129,7 +113,7 @@ pub struct Config {
 	/// Real-world MTUs can vary according to ISP, VPN, and properties of intermediate network links
 	/// outside of either endpoint's control. If this value exceeds what the network path supports,
 	/// connections may fail to be established because Initial datagrams cannot be delivered. Prefer
-	/// [`initial_mtu`](Self::initial_mtu) together with [`mtu`](Self::mtu) to set a maximum UDP
+	/// [`initial_mtu`](Self::initial_mtu) together with [`mtu_discovery`](Self::mtu_discovery) to set a maximum UDP
 	/// payload size that robustly adapts to the network.
 	pub(crate) min_mtu: u16,
 
@@ -140,17 +124,17 @@ pub struct Config {
 	/// traffic analysis by network observers, but it increases bandwidth usage.
 	pub(crate) pad_to_mtu: bool,
 
-	/// How MTU discovery runs, or `None` to stay at [`initial_mtu`](Self::initial_mtu)
+	/// Whether to probe the path for a larger UDP payload size.
 	///
-	/// Enabled by default.
-	pub mtu: Option<mtu::Config>,
+	/// Defaults to `true`. When disabled, connections start with a 1200-byte UDP payload limit.
+	pub mtu_discovery: bool,
 
 	/// The acknowledgement frequency to request of the peer, or `None` (the default) to leave the
 	/// peer's own
 	///
 	/// Ignored if the peer does not support the acknowledgement frequency QUIC extension. Even when
 	/// `None`, the local side still supports the extension.
-	pub ack_frequency: Option<ack_frequency::Config>,
+	pub(crate) ack_frequency: Option<ack_frequency::Config>,
 
 	/// The most receive timestamps to ask the peer for in each ACK, or `None` (the default) to ask
 	/// for none
@@ -211,20 +195,6 @@ impl Config {
 		{
 			return Err(ConfigError::IdleTimeout);
 		}
-		if self.ping_interval.is_some_and(|interval| interval.is_zero()) {
-			return Err(ConfigError::PingInterval);
-		}
-		let mtu = INITIAL_MTU..=MAX_UDP_PAYLOAD;
-		if !mtu.contains(&self.initial_mtu)
-			|| !mtu.contains(&self.min_mtu)
-			// A zero step never ends the discovery search.
-			|| self
-				.mtu
-				.as_ref()
-				.is_some_and(|discovery| !mtu.contains(&discovery.upper_bound) || discovery.minimum_change == 0)
-		{
-			return Err(ConfigError::Mtu);
-		}
 		Ok(())
 	}
 
@@ -265,10 +235,16 @@ impl Config {
 	}
 }
 
-/// The PING interval a connection runs with
+/// The interval a connection probes an unheard peer at
 ///
-/// `configured` is [`Config::ping_interval`] and `idle_timeout` the negotiated idle timeout
-/// (RFC 9000 section 10.1), the smaller of both peers' `max_idle_timeout`.
+/// `configured` is [`Limits::ping_interval`] and `idle_timeout` the effective idle timeout
+/// (RFC 9000 section 10.1): the smaller of both peers' `max_idle_timeout`, no less than three
+/// probe timeouts on QUIC and a second on QMux. The derived interval
+/// is 3/10 of it, so a lost PING and its probe land before either peer times out, and it follows
+/// a peer that advertises a shorter timeout than ours. Without an idle timeout it uses the
+/// default idle timeout instead. A configured interval wins, for a NAT binding that lives
+/// shorter than the idle timeout, except one no shorter than the effective idle timeout,
+/// which could never keep the connection up.
 pub fn ping_interval(configured: Option<Duration>, idle_timeout: Option<Duration>) -> Duration {
 	// 3/10 leaves a lost PING room for another and its probe retransmits.
 	let derived = (idle_timeout.unwrap_or(DEFAULT_IDLE_TIMEOUT) * 3 / 10).max(Duration::from_nanos(1));
@@ -291,7 +267,6 @@ impl Default for Config {
 			limits: Limits::default(),
 			idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
 			handshake_timeout: DEFAULT_IDLE_TIMEOUT,
-			ping_interval: None,
 			send_fairness: true,
 
 			packet_threshold: 3,
@@ -301,7 +276,7 @@ impl Default for Config {
 			initial_mtu: INITIAL_MTU,
 			min_mtu: INITIAL_MTU,
 			pad_to_mtu: false,
-			mtu: Some(mtu::Config::default()),
+			mtu_discovery: true,
 			ack_frequency: None,
 			receive_timestamps: None,
 
@@ -329,7 +304,6 @@ impl fmt::Debug for Config {
 			limits,
 			idle_timeout,
 			handshake_timeout,
-			ping_interval,
 			send_fairness,
 			packet_threshold,
 			time_threshold,
@@ -338,7 +312,7 @@ impl fmt::Debug for Config {
 			initial_mtu,
 			min_mtu,
 			pad_to_mtu,
-			mtu,
+			mtu_discovery,
 			ack_frequency,
 			receive_timestamps,
 			congestion: _,
@@ -355,7 +329,6 @@ impl fmt::Debug for Config {
 			.field("limits", limits)
 			.field("idle_timeout", idle_timeout)
 			.field("handshake_timeout", handshake_timeout)
-			.field("ping_interval", ping_interval)
 			.field("send_fairness", send_fairness)
 			.field("packet_threshold", packet_threshold)
 			.field("time_threshold", time_threshold)
@@ -364,7 +337,7 @@ impl fmt::Debug for Config {
 			.field("initial_mtu", initial_mtu)
 			.field("min_mtu", min_mtu)
 			.field("pad_to_mtu", pad_to_mtu)
-			.field("mtu", mtu)
+			.field("mtu_discovery", mtu_discovery)
 			.field("ack_frequency", ack_frequency)
 			.field("receive_timestamps", receive_timestamps)
 			// congestion not debug
@@ -381,14 +354,7 @@ impl fmt::Debug for Config {
 #[cfg(test)]
 mod tests {
 	use super::*;
-
-	#[test]
-	fn validate_refuses_a_zero_mtu_step() {
-		let mut config = Config::default();
-		assert_eq!(config.validate(), Ok(()));
-		config.mtu.as_mut().unwrap().minimum_change = 0;
-		assert_eq!(config.validate(), Err(ConfigError::Mtu));
-	}
+	use crate::LimitsError;
 
 	/// `None` is how to leave these unset; a zero would read as a setting it is not.
 	#[test]
@@ -398,10 +364,8 @@ mod tests {
 			..Config::default()
 		};
 		assert_eq!(config.validate(), Err(ConfigError::IdleTimeout));
-		let config = Config {
-			ping_interval: Some(Duration::ZERO),
-			..Config::default()
-		};
-		assert_eq!(config.validate(), Err(ConfigError::PingInterval));
+		let mut config = Config::default();
+		config.limits.ping_interval = Some(Duration::ZERO);
+		assert_eq!(config.validate(), Err(ConfigError::Limits(LimitsError::PingInterval)));
 	}
 }

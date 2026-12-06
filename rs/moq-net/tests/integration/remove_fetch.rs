@@ -17,7 +17,7 @@ use support::harness::{MockConnectOptions, connect_mock};
 use support::mock::MockSession;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
-const LITE07: &str = "moq-lite-07-wip";
+const LITE07: &str = "moq-lite-07";
 const SUBSCRIBE: u8 = 2;
 const FETCH: u8 = 3;
 
@@ -98,11 +98,7 @@ async fn position_zero_and_exact_group_match() {
 			.unwrap()
 			.subscribe(
 				Subscription::default()
-					.with_ranges([Range {
-						start: Start::Time(500),
-						end: Some(500),
-						..Default::default()
-					}])
+					.with_ranges([Range::from(Start::Time(500)).with_end(500)])
 					.with_max(None),
 			)
 			.await
@@ -142,7 +138,7 @@ async fn standalone_fetch_uses_one_shot_subscribe_with_group_end() {
 		broadcast.announce().unwrap();
 
 		let mut g0 = track
-			.create_group(Frame::new(Timestamp::ZERO, b"f0".as_slice()))
+			.append_group(Frame::new(Timestamp::ZERO, b"f0".as_slice()))
 			.unwrap();
 		for i in 1u64..5 {
 			g0.write_frame(Frame::new(
@@ -194,9 +190,9 @@ async fn standalone_fetch_uses_one_shot_subscribe_with_group_end() {
 	.expect("timed out");
 }
 
-/// An origin with no fill handler answers a fetch of a group it skipped below its newest one
-/// as not found, as a lite-06 FETCH of it is, rather than wait on a group its producer moved
-/// past. A group past the newest one waits until it is written.
+/// An origin with no fill handler answers a fetch of a group it declared skipped below its
+/// newest one at once, and waits on an undeclared gap below it, which its producer may still
+/// create out of order, as on a group past the newest one, until it is written or skipped.
 #[kio::test]
 async fn an_origin_fetch_of_a_skipped_group_is_not_found() {
 	kio::clock::timeout(TIMEOUT, async {
@@ -212,8 +208,10 @@ async fn an_origin_fetch_of_a_skipped_group_is_not_found() {
 			)
 			.unwrap();
 		broadcast.announce().unwrap();
+		// Held, so a start below the newest group stays owed until created or skipped.
+		let requests = track.requests();
 		let write = |key: u64| {
-			let group = track
+			let group = requests
 				.create_group(Frame::new(
 					Timestamp::from_millis(key).unwrap(),
 					format!("{key}").into_bytes(),
@@ -237,8 +235,12 @@ async fn an_origin_fetch_of_a_skipped_group_is_not_found() {
 			.unwrap()
 			.unwrap();
 
-		let skipped = remote.track("video").unwrap().fetch_group(3, None).await;
-		assert!(skipped.is_err(), "group 3 was skipped");
+		let gap = remote.clone();
+		let skipping = kio::clock::sim::spawn(async move { gap.track("video").unwrap().fetch_group(3, None).await });
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		assert!(!skipping.is_finished(), "group 3 may still be created");
+		requests.skip_groups(3..4);
+		assert!(skipping.await.unwrap().is_err(), "group 3 was skipped");
 
 		let ahead = remote.clone();
 		let fetching = kio::clock::sim::spawn(async move { ahead.track("video").unwrap().fetch_group(6, None).await });
@@ -288,7 +290,11 @@ async fn one_shot_subscribe_fin_cancel_stops_pending_fill() {
 
 		let fetching =
 			kio::clock::sim::spawn(async move { remote.track("video").unwrap().fetch_group(42, None).await });
-		let fill = requests.requested_fill().await.expect("fill arrives");
+		let fill = requests
+			.requested_fill()
+			.await
+			.expect("fill arrives")
+			.expect("a live track");
 		assert_eq!(fill.start().group, 42);
 		assert_eq!(fill.end(), 43);
 
@@ -333,7 +339,7 @@ async fn relay_deduplicates_fetch_onto_active_subscribe_and_recovers_after_evict
 
 		for i in 0u64..3 {
 			let g = track
-				.create_group(Frame::new(
+				.append_group(Frame::new(
 					Timestamp::from_millis(i * 1000).unwrap(),
 					format!("g{i}").into_bytes(),
 				))
@@ -385,7 +391,7 @@ async fn relay_deduplicates_fetch_onto_active_subscribe_and_recovers_after_evict
 		// A concurrent fetch_group(3000) before g3 finishes deduplicates onto that active
 		// SUBSCRIBE (no extra upstream SUBSCRIBE, no FETCH).
 		let mut g3 = track
-			.create_group(Frame::new(Timestamp::from_millis(3000).unwrap(), b"g3-f0".as_slice()))
+			.append_group(Frame::new(Timestamp::from_millis(3000).unwrap(), b"g3-f0".as_slice()))
 			.unwrap();
 
 		let mut live3 = kio::clock::timeout(TIMEOUT, live.recv_group())
@@ -480,7 +486,7 @@ async fn relay_exact_position_fetch_past_live_edge_waits_for_the_group() {
 		broadcast.announce().unwrap();
 
 		let g66 = track
-			.create_group(Frame::new(Timestamp::unscaled(66), b"66".as_slice()))
+			.append_group(Frame::new(Timestamp::unscaled(66), b"66".as_slice()))
 			.unwrap();
 		g66.finish().unwrap();
 
@@ -510,11 +516,7 @@ async fn relay_exact_position_fetch_past_live_edge_waits_for_the_group() {
 			.unwrap()
 			.subscribe(
 				Subscription::default()
-					.with_ranges([Range {
-						start: Start::Time(66),
-						end: None,
-						..Default::default()
-					}])
+					.with_ranges([Range::from(Start::Time(66))])
 					.with_max(None),
 			)
 			.await
@@ -528,7 +530,7 @@ async fn relay_exact_position_fetch_past_live_edge_waits_for_the_group() {
 		assert!(!fetching.is_finished(), "nothing answers a group not produced yet");
 
 		let g67 = track
-			.create_group(Frame::new(Timestamp::unscaled(67), b"67".as_slice()))
+			.append_group(Frame::new(Timestamp::unscaled(67), b"67".as_slice()))
 			.unwrap();
 		g67.finish().unwrap();
 

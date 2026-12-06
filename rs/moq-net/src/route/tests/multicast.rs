@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use kio::clock::Instant;
 
 use crate::route::prefix::within;
-use crate::route::relay::{self, Claim, Msg, Next, NodeId, Port, Role};
+use crate::route::relay::{self, Claim, Msg, Next, NodeName, Port, Role};
 
 use super::bakeoff::{Failure, Row, carries, fail, shapes};
 use super::compare::{Arm, Chan, Faults, Held, Lab, Mesh, Net, Sent, churn, run, tally};
@@ -65,12 +65,10 @@ pub(super) struct RelaySim {
 	pub events: Vec<Seen>,
 	/// Every claim change delivered to an endpoint or across a grant, in order.
 	pub told: Vec<Told>,
-	spent: usize,
 	now: Instant,
 	debounce: Duration,
 	/// Each forwarding node's claims at every revision, kept past its restart.
-	histories: BTreeMap<NodeId, Vec<relay::Claims<Id, ()>>>,
-	mutant: Option<relay::Mutant>,
+	histories: BTreeMap<NodeName, Vec<relay::Claims<Id, ()>>>,
 	/// Whether each router rebuilds its indexes after every input to compare.
 	checked: bool,
 	/// Every router sends what it has after each change to the network, as the bake-off
@@ -111,11 +109,9 @@ impl RelaySim {
 			sent: BTreeMap::new(),
 			events: Vec::new(),
 			told: Vec::new(),
-			spent: 0,
 			now: Instant::ZERO,
 			debounce,
 			histories: BTreeMap::new(),
-			mutant: None,
 			checked: true,
 			auto: true,
 		};
@@ -129,17 +125,14 @@ impl RelaySim {
 	}
 
 	/// How `node` names itself on a path as it runs now: a restart is a new relay.
-	pub fn id(&self, node: Node) -> NodeId {
+	pub fn id(&self, node: Node) -> NodeName {
 		let generation = u64::from(self.restarts[node]);
-		NodeId::new(node as Id | generation << 32)
+		NodeName::new(node as Id | generation << 32)
 	}
 
 	fn fresh(&self, node: Node) -> Router {
 		let mut router = Router::new(self.id(node), self.debounce);
 		router.clock(self.now);
-		if let Some(mutant) = self.mutant {
-			router.mutate(mutant);
-		}
 		if !self.checked {
 			router.unchecked();
 		}
@@ -157,18 +150,8 @@ impl RelaySim {
 		}
 	}
 
-	/// Plant `mutant` in every router, now and after a restart.
-	pub fn mutate(&mut self, mutant: relay::Mutant) {
-		self.mutant = Some(mutant);
-		for node in 0..self.spots.len() {
-			if let Some(router) = self.relay(node) {
-				router.mutate(mutant);
-			}
-		}
-	}
-
 	/// `origin`'s claims at revision `floor`, as it announced them.
-	pub fn truth(&self, origin: NodeId, floor: Rev) -> Option<&relay::Claims<Id, ()>> {
+	pub fn truth(&self, origin: NodeName, floor: Rev) -> Option<&relay::Claims<Id, ()>> {
 		let current = (0..self.spots.len())
 			.filter_map(|node| self.router(node))
 			.find_map(|router| router.history(origin));
@@ -345,7 +328,6 @@ impl RelaySim {
 		}
 		self.restarts[node] += 1;
 		if let Spot::Relay(router) = &self.spots[node] {
-			self.spent += router.work_done();
 			for id in [router.me(), router.me_marked()] {
 				let history = router.history(id).expect("an identity of its own").to_vec();
 				self.histories.insert(id, history);
@@ -359,6 +341,26 @@ impl RelaySim {
 			if let Some(router) = self.relay(peer) {
 				router.goaway(node);
 			}
+		}
+		if self.auto {
+			self.flush();
+		}
+	}
+
+	/// `at` hears its session to `peer` turn stale, or live again.
+	pub fn stale(&mut self, at: Node, peer: Node, stale: bool) {
+		if let Some(router) = self.relay(at) {
+			router.stale(peer, stale);
+		}
+		if self.auto {
+			self.flush();
+		}
+	}
+
+	/// `peer` sends GOAWAY on its session to `at` alone.
+	pub fn goaway_to(&mut self, at: Node, peer: Node) {
+		if let Some(router) = self.relay(at) {
+			router.goaway(peer);
 		}
 		if self.auto {
 			self.flush();
@@ -633,14 +635,6 @@ impl RelaySim {
 		Some((hops, false))
 	}
 
-	pub fn work(&self) -> usize {
-		self.spent
-			+ (0..self.spots.len())
-				.filter_map(|node| self.router(node))
-				.map(Router::work_done)
-				.sum::<usize>()
-	}
-
 	pub fn kept(&self) -> relay::Kept {
 		let mut out = relay::Kept::default();
 		for router in (0..self.spots.len()).filter_map(|node| self.router(node)) {
@@ -742,7 +736,6 @@ impl Net for RelaySim {
 			offers: kept.routes,
 			claims: kept.items + kept.heard + kept.told,
 			pending: kept.pending,
-			lasting: kept.closed,
 		}
 	}
 
@@ -758,10 +751,6 @@ impl Net for RelaySim {
 			false_ends: multi::false_ends(&self.events),
 			revivals: multi::revivals(&self.events),
 		}
-	}
-
-	fn work(&self) -> usize {
-		RelaySim::work(self)
 	}
 }
 
@@ -795,7 +784,7 @@ fn the_router_carries_every_failure_on_every_shape() {
 
 /// The same at the quest's largest size, where the debounce still outlasts every failure.
 #[test]
-#[ignore = "a sweep; Nightly runs it from test/route-sweep.sh"]
+#[ignore = "a sweep; run nightly by just test route-sweep"]
 fn sweep_the_router_carries_every_failure_at_32_relays() {
 	carries(Arm::RELAY, 32);
 	assert_eq!(flaps(Arm::RELAY, 32), Vec::<String>::new());
@@ -1045,6 +1034,70 @@ fn a_scoped_neighbour_draining_drains_its_claims() {
 	sim.goaway(0);
 	quiesce(&mut sim);
 	assert_eq!(source(&sim), Some(Next::Local(2)));
+}
+
+/// A routing neighbour gone stale drains every route through it, at the relays past it
+/// too, so a request two hops away moves to the path around it; heard again, it takes
+/// the route back, as nothing named it draining to the mesh.
+#[test]
+fn a_stale_neighbour_drains_its_routes_until_heard() {
+	// A publisher on 0; 3 reaches it through 1, or dearer through 2, and 4 through 3.
+	let mut sim = RelaySim::new(6, relay::debounce(HOP));
+	sim.client(5);
+	sim.publish(5, 100);
+	sim.link(5, 0, 1, Tie::Peer);
+	sim.link(0, 1, 1, Tie::Peer);
+	sim.link(0, 2, 1, Tie::Peer);
+	sim.link(1, 3, 1, Tie::Peer);
+	sim.link(2, 3, 3, Tie::Peer);
+	sim.link(3, 4, 1, Tie::Peer);
+	sim.claim(5, "live", true);
+	quiesce(&mut sim);
+	let near = Some((vec![3, 1, 0, 5], true));
+	assert_eq!(sim.chase(4, 100, &p("live")), near);
+
+	sim.stale(1, 0, true);
+	quiesce(&mut sim);
+	assert_eq!(sim.chase(4, 100, &p("live")), Some((vec![3, 2, 0, 5], true)));
+
+	sim.stale(1, 0, false);
+	quiesce(&mut sim);
+	assert_eq!(sim.chase(4, 100, &p("live")), near);
+}
+
+/// A stale publisher drains the claims it gave, at the relays they reach too, so a
+/// request moves to its other uplink; heard again, it takes the claims back, unless it
+/// sent GOAWAY meanwhile, which lasts.
+#[test]
+fn a_stale_publisher_drains_its_claims_until_heard() {
+	// A publisher with uplinks 0 and 1; 2 reaches 0 cheaper, and 3 through 2.
+	let mut sim = RelaySim::new(5, relay::debounce(HOP));
+	sim.client(4);
+	sim.publish(4, 100);
+	sim.link(4, 0, 1, Tie::Peer);
+	sim.link(4, 1, 1, Tie::Peer);
+	sim.link(0, 2, 1, Tie::Peer);
+	sim.link(1, 2, 5, Tie::Peer);
+	sim.link(2, 3, 1, Tie::Peer);
+	sim.claim(4, "live", true);
+	quiesce(&mut sim);
+	let near = Some((vec![2, 0, 4], true));
+	let far = Some((vec![2, 1, 4], true));
+	assert_eq!(sim.chase(3, 100, &p("live")), near);
+
+	sim.stale(0, 4, true);
+	quiesce(&mut sim);
+	assert_eq!(sim.chase(3, 100, &p("live")), far);
+
+	sim.stale(0, 4, false);
+	quiesce(&mut sim);
+	assert_eq!(sim.chase(3, 100, &p("live")), near);
+
+	sim.stale(0, 4, true);
+	sim.goaway_to(0, 4);
+	sim.stale(0, 4, false);
+	quiesce(&mut sim);
+	assert_eq!(sim.chase(3, 100, &p("live")), far, "a GOAWAY outlasts staleness");
 }
 
 /// A relay that takes a newer copy of a node's claims from another neighbour tells its
@@ -1463,7 +1516,7 @@ fn a_relay_that_leaves_for_good_takes_its_floors() {
 /// other half, which never restarts, holds on average after each round of restarts. A
 /// restart clears a relay's own table, so a restarted relay's says nothing about growth.
 #[test]
-#[ignore = "a benchmark; Nightly runs it from test/route-bench.sh"]
+#[ignore = "a benchmark; run nightly by just test route-bench"]
 fn benchmark_relay_floor_growth() {
 	println!("shape,relays,links,replaced,floors_per_lasting_relay");
 	for relays in [12, 32] {

@@ -15,10 +15,9 @@ use std::cell::Cell;
 
 use moq_net::{
 	Client, Path, Prefixes, Server, Version,
+	clock::{Driver, Instant},
 	fuzz::{decode_path, decode_subscribe, encode_path, encode_subscribe},
-	origin,
-	time::{Driver, Instant},
-	track,
+	origin, track,
 	transport::memory,
 };
 
@@ -246,7 +245,7 @@ async fn a_lite_request_keeps_one_copy_of_its_track_name() {
 
 	// Moq-lite 05 and later ask for the track's info on a TRACK stream of its own
 	// before the SUBSCRIBE, so the publisher serves two requests to 03's one.
-	for (version, requests) in [("moq-lite-03", 1), ("moq-lite-07-wip", 2)] {
+	for (version, requests) in [("moq-lite-03", 1), ("moq-lite-07", 2)] {
 		let version: Version = version.parse().unwrap();
 		let (publisher, driver) = origin::Producer::new(origin::Config::new(std::num::NonZeroU64::new(1).unwrap()));
 		spawn(driver);

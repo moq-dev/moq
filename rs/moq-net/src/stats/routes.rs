@@ -161,7 +161,6 @@ pub struct Routes {
 	/// Withdrawals received from the peer, by kind.
 	pub received: Withdrawals,
 	/// Routes and claims the peer forwarded that this node refused, keeping the session.
-	/// Their total is [`Presence::routes_refused`](super::Presence::routes_refused).
 	pub refused: RouteRefusals,
 	/// Sessions closed for their route layer, by kind.
 	pub closed: RouteCloses,

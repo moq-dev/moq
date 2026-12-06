@@ -1,4 +1,4 @@
-use bytes::{BufMut, Bytes};
+use bytes::{Buf, BufMut, Bytes};
 
 use super::*;
 use crate::{
@@ -63,21 +63,13 @@ fn config(version: Version) -> Config {
 /// Read every byte currently available on `id`
 fn read_all(conn: &mut Connection, id: StreamId) -> (Vec<u8>, bool) {
 	let mut recv = conn.recv_stream(id);
-	let mut chunks = recv.read().unwrap();
-	let mut data = Vec::new();
-	let mut fin = false;
-	loop {
-		match chunks.try_next(usize::MAX) {
-			Poll::Ready(Ok(Some(chunk))) => data.extend_from_slice(&chunk.bytes),
-			Poll::Ready(Ok(None)) => {
-				fin = true;
-				break;
-			}
-			Poll::Pending => break,
-			Poll::Ready(Err(err)) => panic!("read failed: {err}"),
-		}
-	}
-	chunks.finalize();
+	let mut lease = match recv.try_lease(1) {
+		Poll::Pending => return (Vec::new(), false),
+		Poll::Ready(result) => result.expect("read"),
+	};
+	let fin = lease.is_fin();
+	let data = lease.copy_to_bytes(lease.remaining()).to_vec();
+	recv.release(lease);
 	(data, fin)
 }
 
@@ -218,7 +210,7 @@ fn close_spills_past_the_transport_parameters() {
 	let budget = conn.budget();
 	assert!(conn.fill_into(&mut buf, budget, now).is_some());
 	assert!(matches!(conn.end, End::Closed(_)));
-	let frames: Vec<_> = crate::frame::Iter::new(buf.freeze()).unwrap().collect();
+	let frames: Vec<_> = crate::frame::Iter::new(buf.freeze(), false).unwrap().collect();
 	assert_matches::assert_matches!(
 		&frames[..],
 		[Ok(frame::Frame::Close(Close::Application(close)))] if close.reason == "bye"
@@ -491,19 +483,13 @@ fn reset_stream_at_delivers_the_prefix() {
 
 	let accepted = pair.server.streams().accept(Dir::Uni).unwrap();
 	let mut recv = pair.server.recv_stream(accepted);
-	let mut chunks = recv.read().unwrap();
-	let mut data = Vec::new();
-	let err = loop {
-		match chunks.next(usize::MAX) {
-			Ok(Some(chunk)) => data.extend_from_slice(&chunk.bytes),
-			Ok(None) => panic!("finished instead of reset"),
-			Err(err) => break err,
-		}
-	};
-	chunks.finalize();
-	assert!(data.starts_with(b"header"), "{data:?} {err:?}");
-	assert_eq!(err, recv::Error::Reset);
+	let mut lease = recv.lease(1).unwrap();
+	let data = lease.copy_to_bytes(lease.remaining());
+	recv.release(lease);
+	assert!(data.starts_with(b"header"));
 	assert_eq!(recv.received_reset(), Ok(Some(VarInt::from_u32(9))));
+	assert_eq!(recv.lease(1).unwrap_err(), recv::Error::Reset(VarInt::from_u32(9)));
+	assert_eq!(recv.received_reset(), Err(recv::Error::Closed));
 }
 
 /// On an ordered transport a RESET_STREAM_AT follows the data below its Reliable Size, or the
@@ -546,9 +532,9 @@ fn reset_stream_at_follows_its_prefix() {
 		}
 		if let Some(accepted) = accepted {
 			let mut recv = pair.server.recv_stream(accepted);
-			if let Ok(mut chunks) = recv.read() {
-				while let Ok(Some(_)) = chunks.next(usize::MAX) {}
-				chunks.finalize();
+			if let Poll::Ready(Ok(mut lease)) = recv.try_lease(1) {
+				lease.advance(lease.remaining());
+				recv.release(lease);
 			}
 		}
 		while let Some(record) = pair.server.transmit(pair.now) {
@@ -677,7 +663,7 @@ fn datagrams() {
 		pair.client
 			.datagrams()
 			.send(Bytes::from_static(b"late"), send::Options::default()),
-		Err(send::Error::ConnectionLost)
+		Err(datagram::Error::ConnectionLost)
 	);
 
 	// Draft-00 has none
@@ -686,7 +672,7 @@ fn datagrams() {
 		pair.client
 			.datagrams()
 			.send(Bytes::from_static(b"hello"), send::Options::default()),
-		Err(send::Error::Unsupported)
+		Err(datagram::Error::Unsupported)
 	);
 }
 
@@ -812,22 +798,29 @@ fn backpressure_defers_the_idle_timeout_once() {
 	assert!(matches!(lost(&mut pair.server), Some(ConnectionError::TimedOut)));
 }
 
-/// Under a keep-alive, a silent peer turns stale after `soft` and live again on its next record,
-/// and the session closes once `hard` passes unheard
+/// Probe every `interval` on `conn`
+fn probe_every(conn: &mut Connection, interval: Duration) {
+	conn.set_limits(Limits {
+		ping_interval: Some(interval),
+		..Limits::default()
+	})
+	.unwrap();
+}
+
+/// A silent peer turns stale after two probe intervals and live again on its next record, and
+/// only the idle timeout closes the session
 #[test]
-fn keep_alive_turns_stale_then_live_then_closes() {
+fn a_silent_peer_turns_stale_then_live_and_only_idles_out() {
 	let ms = Duration::from_millis;
 	// Without RTT probes, every QX_PING is the keep-alive's.
 	let mut pair = Pair::new(Config {
 		rtt_interval: None,
 		..config(Version::QMux02)
 	});
-	pair.server
-		.set_keep_alive(pair.now, KeepAlive::new(ms(2_000), ms(10_000)))
-		.unwrap();
-	let start = pair.now;
+	assert!(pair.server.probes());
+	probe_every(&mut pair.server, ms(1_000));
 
-	// An idle, answering peer stays live, drawing one QX_PING per half of `soft`.
+	// An idle, answering peer stays live, drawing one QX_PING per interval.
 	let before = pair.server.next_ping;
 	for _ in 0..40 {
 		pair.advance(ms(250));
@@ -854,7 +847,7 @@ fn keep_alive_turns_stale_then_live_then_closes() {
 	assert_eq!(woken.wakes(), 1);
 	assert!(pair.server.poll_stale(&kio::Waiter::noop(), true).is_pending());
 
-	// It heals before `hard`: the server's next QX_PING draws a response, turning it live again.
+	// It heals: the server's next QX_PING draws a response, turning it live again.
 	let healed = pair.now;
 	while pair.server.is_stale() {
 		pair.advance(ms(50));
@@ -866,35 +859,114 @@ fn keep_alive_turns_stale_then_live_then_closes() {
 		Poll::Ready(false)
 	));
 
-	// Then it goes silent for good: the server closes once `hard` passes unheard.
+	// Then it goes silent for good: only the 30 s idle timeout closes the session, which the first
+	// send after the last record restarted, at most one interval later.
 	let silent = pair.now;
 	while !pair.server.is_closed() {
 		pair.advance(ms(50));
 		while pair.server.transmit(pair.now).is_some() {}
-		assert!(pair.now - silent <= ms(10_050), "still open past hard");
+		assert!(pair.now - silent <= ms(31_050), "still open past the idle timeout");
 	}
-	assert!(pair.now - silent >= ms(10_000));
+	assert!(pair.now - silent >= ms(30_000));
 	assert!(matches!(lost(&mut pair.server), Some(ConnectionError::TimedOut)));
-	assert!(pair.now - start > ms(10_000));
 }
 
-/// Draft-00 has no QX_PING, and a `hard` past the idle timeout would never be reached
+/// A probe answered late, as a retransmitted TCP segment is, but within the next interval leaves
+/// the peer live
 #[test]
-fn keep_alive_refusals() {
-	let secs = Duration::from_secs;
+fn a_late_probe_answer_leaves_the_peer_live() {
+	let ms = Duration::from_millis;
+	let mut pair = Pair::new(Config {
+		rtt_interval: None,
+		..config(Version::QMux02)
+	});
+	probe_every(&mut pair.server, ms(1_000));
+	pair.drive();
+
+	// The first probe goes out after an interval unheard, and its answer is held back.
+	let before = pair.server.next_ping;
+	pair.advance(ms(1_000));
+	let held: Vec<_> = std::iter::from_fn(|| pair.server.transmit(pair.now)).collect();
+	assert_eq!(pair.server.next_ping, before + 1);
+	// It arrives most of an interval later, with the answer straight back.
+	pair.advance(ms(900));
+	assert!(!pair.server.is_stale());
+	for record in held {
+		pair.client.handle_record(record, pair.now);
+	}
+	pair.drive();
+	for _ in 0..40 {
+		pair.advance(ms(100));
+		pair.drive();
+		assert!(!pair.server.is_stale());
+	}
+}
+
+/// A peer advertising a 1 ms idle timeout can't drive our probe rate: QMux floors the idle timeout
+/// the probe interval derives from at `MUX_MIN_IDLE_TIMEOUT`
+#[test]
+fn a_tiny_peer_idle_timeout_cant_raise_the_probe_rate() {
+	let ms = Duration::from_millis;
+	let quiet = Config {
+		rtt_interval: None,
+		..config(Version::QMux02)
+	};
+	let tiny = Config {
+		idle_timeout: Some(ms(1)),
+		..quiet.clone()
+	};
+	let mut pair = Pair::with(tiny, quiet);
+	let before = pair.server.next_ping;
+	for _ in 0..1_000 {
+		pair.advance(ms(10));
+		pair.drive();
+		assert!(!pair.server.is_closed(), "{:?}", lost(&mut pair.server));
+		assert!(!pair.server.is_stale());
+	}
+	// 3/10 of the 1 s floor: a probe per 300 ms, not one per 300 µs.
+	let pings = pair.server.next_ping - before;
+	assert!(pings <= 34, "{pings} pings in 10 s");
+}
+
+/// With neither side's idle timeout, and no configured interval or RTT probe, a quiet session
+/// sends nothing, so a server that sleeps between messages stays asleep; configuring an interval
+/// starts probing again
+#[test]
+fn no_idle_timeout_sends_nothing() {
+	let quiet = Config {
+		idle_timeout: None,
+		rtt_interval: None,
+		..config(Version::QMux02)
+	};
+	let mut pair = Pair::with(quiet.clone(), quiet);
+	pair.drive();
+	let before = pair.server.next_ping;
+	for _ in 0..100 {
+		pair.advance(Duration::from_secs(10));
+		assert!(pair.server.transmit(pair.now).is_none());
+		assert!(pair.client.transmit(pair.now).is_none());
+	}
+	assert_eq!(pair.server.next_ping, before);
+	assert!(!pair.server.is_stale());
+
+	probe_every(&mut pair.server, Duration::from_secs(1));
+	pair.advance(Duration::from_secs(1));
+	pair.drive();
+	assert_eq!(pair.server.next_ping, before + 1);
+}
+
+/// Draft-00 has no QX_PING, so it never probes or reports a peer stale
+#[test]
+fn draft00_never_probes() {
 	let mut pair = Pair::new(config(Version::QMux00));
-	assert_eq!(
-		pair.client.set_keep_alive(pair.now, KeepAlive::new(secs(2), secs(10))),
-		Err(KeepAliveError::Unsupported)
-	);
-	let mut pair = Pair::new(config(Version::QMux02));
-	assert!(matches!(
-		pair.client.set_keep_alive(pair.now, KeepAlive::new(secs(2), secs(31))),
-		Err(KeepAliveError::IdleTimeout { .. })
-	));
-	pair.client
-		.set_keep_alive(pair.now, KeepAlive::new(secs(2), secs(30)))
-		.unwrap();
+	assert!(!pair.client.probes());
+	probe_every(&mut pair.client, Duration::from_millis(100));
+	for _ in 0..100 {
+		pair.advance(Duration::from_secs(1));
+		while pair.client.transmit(pair.now).is_some() {}
+	}
+	assert!(!pair.client.is_stale());
+	assert!(!pair.client.is_closed());
 }
 
 #[test]
@@ -1137,13 +1209,13 @@ fn waits_drain_then_fail() {
 		Poll::Ready(Err(reason))
 	);
 	let mut recv = pair.server.recv_stream(id);
-	let mut chunks = recv.read().unwrap();
+	let Poll::Ready(Ok(mut lease)) = recv.poll_lease(&accept, 1) else {
+		panic!("data arrived before loss")
+	};
+	lease.advance(lease.remaining());
+	recv.release(lease);
 	assert!(matches!(
-		chunks.poll_next(&accept, usize::MAX),
-		Poll::Ready(Ok(Some(_)))
-	));
-	assert_eq!(
-		chunks.poll_next(&accept, usize::MAX),
+		recv.poll_lease(&accept, 1),
 		Poll::Ready(Err(recv::Error::ConnectionLost))
-	);
+	));
 }

@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
-import type { AudioFrame } from "./capture";
-import { Framer } from "./framer";
-import { Resampler } from "./resampler";
+import type { AudioFrame } from "./capture.ts";
+import { Framer } from "./framer.ts";
+import { Resampler } from "./resampler.ts";
 
 // `origin` in microseconds.
 function quantum(sampleRate: number, index: number, origin = 0): AudioFrame {

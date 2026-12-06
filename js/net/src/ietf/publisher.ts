@@ -80,13 +80,23 @@ import {
 } from "./subscribe_namespace.ts";
 import { MalformedAuthToken } from "./token.ts";
 import { TrackStatusOk, type TrackStatusRequest } from "./track.ts";
-import { hasTimestampObjectIds, type IetfVersion, isDraft23 } from "./version.ts";
+import { type IetfVersion, isDraft23 } from "./version.ts";
 
 /** First wait before re-offering a namespace the peer refused or we couldn't open for. */
 const RETRY_BASE = 100;
 
 /** Ceiling on that wait. The loop retries for the life of the session, so it must not spin. */
 const RETRY_MAX = 5000;
+
+/**
+ * First wait before offering again a namespace the peer refused with a retry interval of 0.
+ * The peer asked not to be asked, so this is far slower than {@link RETRY_BASE}, yet short
+ * enough that a name another session was letting go of is taken up within the handover.
+ */
+const REOFFER_BASE = 5000;
+
+/** Ceiling on that wait: a peer that never wants the namespace hears of it once a minute. */
+const REOFFER_MAX = 60_000;
 
 /** Cluster parameters for one snapshot: the advertised hops, then our own id last. */
 function clusterFor(base: Cluster.Advert | undefined, route: WireRoute): Cluster.Advert | undefined {
@@ -156,16 +166,23 @@ function retryAfter(delay: number): Promise<void> {
  *
  * A peer answers a request it declines with a retry interval, and ignoring it is how a
  * permanent refusal (unauthorized, uninterested) turns into a request every few seconds
- * for the life of the session. `"never"` is an interval of 0 or a terminal local failure;
- * an instant is when we may come back.
+ * for the life of the session. `"never"` is an interval past the clock's range or a
+ * terminal local failure; an instant is when we may come back.
  */
 type Refused = "never" | Instant;
 
 /**
  * How the peer answered an advertisement or an update: it holds the namespace, it does
- * not and said nothing about coming back (`"dropped"`), or it refused.
+ * not and said nothing about coming back (`"dropped"`), it refused with a retry interval
+ * of 0 (`"declined"`), or it refused otherwise.
+ *
+ * An interval of 0 asks not to be offered the namespace again. It is also all a relay can
+ * say when another session still holds the name, as the old one does for a moment when a
+ * publisher moves between sessions, and it sends nothing when the name frees up. Read as
+ * forever, the name is then published by nobody for the rest of the session, so it is
+ * honored as a long wait instead ({@link REOFFER_BASE}, doubling to {@link REOFFER_MAX}).
  */
-type Answer = "held" | "dropped" | Refused;
+type Answer = "held" | "dropped" | "declined" | Refused;
 
 /** One open PUBLISH_NAMESPACE request. */
 type NamespaceRequest = {
@@ -190,6 +207,12 @@ interface Namespaces {
 
 	/** The advertisement each refusal was about, so a republish or new epoch at the same path clears it. */
 	offered: Map<Path.Valid, Advertised>;
+
+	/**
+	 * How long, in milliseconds, to stay away the next time the peer refuses each namespace
+	 * with a retry interval of 0. Cleared with the refusal it belongs to.
+	 */
+	reoffer: Map<Path.Valid, number>;
 }
 
 /** The bytes a request carries for a token this session issued. */
@@ -516,8 +539,11 @@ export class Publisher {
 		// Before any await, so a subscriber waiting on this priority is not stuck behind setup.
 		// A transport without datagrams never asks: the lookup would open an upstream
 		// subscription nothing here can carry.
+		// Set once the stream track answers a source that keeps the kinds apart: this draft keys
+		// a datagram and a group the same way, so the stream track alone answers its name.
+		let suppressed = false;
 		const datagramOf = () => {
-			if (DatagramStream.maxDatagramSize(this.#quic) === 0) return;
+			if (suppressed || DatagramStream.maxDatagramSize(this.#quic) === 0) return;
 			const local = wireOf(broadcast).localDatagrams;
 			const consumer = local
 				? broadcast.datagrams(msg.trackName)
@@ -534,8 +560,10 @@ export class Publisher {
 			// application handlers can answer either kind independently.
 			const streamInfo = track.info().then((info) => ({ kind: "stream" as const, info }));
 			const consumer = datagrams;
+			// A name its source already publishes as a stream track is answered by that track alone,
+			// so the datagram metadata never races it.
 			const selected = await untilAborted(
-				consumer && wireOf(broadcast).localDatagrams
+				consumer && wireOf(broadcast).localDatagrams && !wireOf(broadcast).publishesTrack(msg.trackName)
 					? Promise.any([
 							streamInfo,
 							consumer.info().then((info) => ({ kind: "datagram" as const, info })),
@@ -543,9 +571,14 @@ export class Publisher {
 					: streamInfo,
 				left.signal,
 			);
+			if (selected.kind === "stream" && wireOf(broadcast).distinguishesKinds) {
+				suppressed = true;
+				datagrams?.close();
+				datagrams = undefined;
+			}
 			if (selected.kind === "datagram") {
 				track.close();
-				datagramTrack = new TrackProducer(msg.trackName).accept(selected.info);
+				datagramTrack = new TrackProducer(msg.trackName, selected.info);
 				track = hooks.parked(datagramTrack.subscribe(latestAt(fromWire(msg.subscriberPriority))));
 				return datagramTrackInfo(selected.info);
 			}
@@ -580,7 +613,7 @@ export class Publisher {
 			// a new SUBSCRIBE would, so nothing carries across but the request.
 			while (paused) {
 				track.close();
-				datagramTrack?.abort(cancel);
+				if (datagramTrack) hooks.abortTrack(datagramTrack, cancel);
 				datagramTrack = undefined;
 				datagrams?.close();
 				datagrams = undefined;
@@ -588,6 +621,8 @@ export class Publisher {
 				const answer = await this.#pausedSubscribe(msg, request, streams);
 				if (!answer) return;
 				track = subscribe(broadcast);
+				// A fresh lookup, as a new SUBSCRIBE would make: the stream track may be gone.
+				suppressed = false;
 				datagrams = datagramOf();
 				let resumed: Info;
 				try {
@@ -618,7 +653,7 @@ export class Publisher {
 			}
 		} finally {
 			track.close();
-			datagramTrack?.abort(cancel);
+			if (datagramTrack) hooks.abortTrack(datagramTrack, cancel);
 			datagrams?.close();
 		}
 	}
@@ -690,7 +725,11 @@ export class Publisher {
 		let params: Parameters;
 		let requestId: bigint;
 		try {
-			({ params, requestId } = await this.#subscriptionUpdate(framed));
+			({ params, requestId } = await Message.decode(framed.reader, async (body) => {
+				const requestId = await body.u62();
+				const params = await Parameters.decode(body, version, "request-update");
+				return { params, requestId };
+			}));
 		} catch (err) {
 			// Section 8.9 rejects the update, which says more than that we do not support it.
 			if (err instanceof MalformedAuthToken) throw await refused("malformed_auth_token", err.message);
@@ -751,8 +790,9 @@ export class Publisher {
 			// The filter and any fill are relative to the live edge, so snapshot it once: the
 			// fill ends exactly where a Next Object subscription begins, which is what lets
 			// the draft's current-group join (Next Object plus a StartGroup=1 fill) cover the
-			// group with no gap and no overlap.
-			const timescale = idTimescale(info, version);
+			// group with no gap and no overlap. A timed track's Object IDs are timestamp offsets
+			// whether or not the request asked for track properties, so an Object ID names one frame.
+			const timescale = info.timescale ?? undefined;
 			const edge = liveEdge(track, timescale);
 			const fill =
 				msg.fill && msg.forward && Filter.isDraft20(version)
@@ -822,7 +862,7 @@ export class Publisher {
 							datagramTrack?.finish();
 						},
 						(err: unknown) => {
-							if (datagramTrack) datagramTrack.abort(error(err));
+							if (datagramTrack) hooks.abortTrack(datagramTrack, error(err));
 							else console.debug(`stopping datagrams on this subscription: ${reason(err)}`);
 						},
 					)
@@ -1207,8 +1247,9 @@ export class Publisher {
 		const left = hooks.datagramClosed(datagrams);
 		try {
 			for (;;) {
-				const datagram = await datagrams.recv();
-				if (!datagram) return;
+				const next = await hooks.recvDatagramWire(datagrams);
+				if (!next) return;
+				const { datagram, wire } = next;
 				let body: Uint8Array;
 				try {
 					body = await encodeDatagram(
@@ -1216,6 +1257,7 @@ export class Publisher {
 						{
 							trackAlias: options.alias,
 							publisherPriority: toWire(publisher),
+							wire,
 						},
 						version,
 					);
@@ -1759,7 +1801,7 @@ export class Publisher {
 			};
 
 			// Keyed by suffix, as the entries name them.
-			const ns: Namespaces = { active: new Map(), refused: new Map(), offered: new Map() };
+			const ns: Namespaces = { active: new Map(), refused: new Map(), offered: new Map(), reoffer: new Map() };
 			let retry = 0;
 
 			for (;;) {
@@ -1807,7 +1849,6 @@ export class Publisher {
 					const update = next.update;
 					updating = undefined;
 					if (!update) continue;
-					this.#session.checkRequestId(update.requestId);
 					if (update.refused || (update.prefix !== undefined && Namespace.reserved(update.prefix, version))) {
 						await refuseUpdate(request.writer, version, "subscribe_namespace", {
 							condition: update.refused ?? "does_not_exist",
@@ -1820,6 +1861,7 @@ export class Publisher {
 						ns.active.clear();
 						ns.offered.clear();
 						ns.refused.clear();
+						ns.reoffer.clear();
 						prefix = update.prefix;
 						// A new cursor starts its backoff fresh, as in Rust.
 						retry = 0;
@@ -1889,7 +1931,7 @@ export class Publisher {
 		let dispose: Dispose | undefined;
 		try {
 			// Keyed by path.
-			const ns: Namespaces = { active: new Map(), refused: new Map(), offered: new Map() };
+			const ns: Namespaces = { active: new Map(), refused: new Map(), offered: new Map(), reoffer: new Map() };
 			// How long to stay away the next time the peer ends each advertisement while idle,
 			// and the identity that wait is about.
 			const lapses = new Map<Path.Valid, { snap: Advertised; wait: number }>();
@@ -1985,6 +2027,7 @@ export class Publisher {
 			if (snap === undefined || offered === undefined || !sameIdentity(offered, snap)) {
 				ns.refused.delete(key);
 				ns.offered.delete(key);
+				ns.reoffer.delete(key);
 			}
 		}
 
@@ -2014,9 +2057,18 @@ export class Publisher {
 				held.set(key, snap);
 				ns.refused.delete(key);
 				ns.offered.delete(key);
+				// Taken: the next refusal starts its wait over.
+				ns.reoffer.delete(key);
 			} else {
 				held.delete(key);
-				if (answer !== "dropped") {
+				if (answer === "declined") {
+					// The wait doubles each time, so a peer that could not take the name yet is
+					// asked again soon, and one that never wants it once a REOFFER_MAX.
+					const wait = ns.reoffer.get(key) ?? REOFFER_BASE;
+					ns.reoffer.set(key, Math.min(wait * 2, REOFFER_MAX));
+					ns.refused.set(key, now().saturatingAdd(Duration.millis(wait)));
+					ns.offered.set(key, snap);
+				} else if (answer !== "dropped") {
 					ns.refused.set(key, answer);
 					ns.offered.set(key, snap);
 				}
@@ -2063,8 +2115,9 @@ export class Publisher {
 	/**
 	 * Whether a namespace may be offered to the peer right now.
 	 *
-	 * A peer that asked never to be offered it again means it, whatever brought us back;
-	 * one that named a minimum wait gets it, even when our own backoff comes round sooner.
+	 * A refusal there is no coming back from stays one, whatever brought us back; a peer
+	 * that named a minimum wait gets it, even when our own backoff comes round sooner, and
+	 * so does one that asked not to be offered the namespace again (see {@link Answer}).
 	 */
 	#offerable(key: Path.Valid, refused: Map<Path.Valid, Refused>): boolean {
 		const entry = refused.get(key);
@@ -2078,7 +2131,8 @@ export class Publisher {
 	 * Distinct from {@link offerable}, and the difference is what arms the retry: a
 	 * namespace waiting out a minimum is not offerable yet but is still pending, and
 	 * gating the timer on offerable instead would disarm it for exactly the wait it is
-	 * supposed to be counting. A terminal failure or a refusal that forbids retrying ends it.
+	 * supposed to be counting. A terminal local failure or a refusal past the clock's range
+	 * ends it.
 	 */
 	#pending(key: Path.Valid, refused: Map<Path.Valid, Refused>): boolean {
 		return refused.get(key) !== "never";
@@ -2086,10 +2140,11 @@ export class Publisher {
 
 	/**
 	 * What a REQUEST_ERROR's retry interval, in milliseconds, says about re-offering the
-	 * namespace: 0, or an interval past the clock's range, means the peer does not want this again.
+	 * namespace: 0 means the peer does not want this again, which the caller turns into a
+	 * long wait, and an interval past the clock's range has no coming back.
 	 */
 	#refusal(err: RequestError): Answer {
-		if (err.retryInterval === 0n) return "never";
+		if (err.retryInterval === 0n) return "declined";
 		return now().checkedAdd(Duration.millis(toNumber(err.retryInterval))) ?? "never";
 	}
 
@@ -2148,7 +2203,7 @@ export class Publisher {
 						throw new Error(`PublishNamespace rejected: typeId=0x${response.type.toString(16)}`);
 					}
 					// Draft-14 sends PublishNamespaceOk (requestId only, no parameters)
-					this.#answered(await RequestOk.decode(response.reader, this.#session.version));
+					await RequestOk.decode(response.reader, this.#session.version);
 					return "held";
 				})(),
 			);
@@ -2169,7 +2224,7 @@ export class Publisher {
 	}
 
 	/**
-	 * Keep reading while an advertisement is idle, so GOAWAY validation never waits for an
+	 * Keep reading while an advertisement is idle, so an unexpected message never waits for an
 	 * update. A stream that ends while idle drops the request, and the announce loop re-offers it
 	 * after a backoff.
 	 */
@@ -2196,16 +2251,6 @@ export class Publisher {
 		requests.delete(request.path);
 		request.stream.abort(new StreamError(StreamCode.Cancel, { message: "advertisement ended" }));
 		this.#lapsed.update((n) => n + 1);
-	}
-
-	/**
-	 * Check a REQUEST_OK answering a PUBLISH_NAMESPACE. ACTIVE_COUNT only answers
-	 * SUBSCRIBE_NAMESPACE (MoQ Active Count), and reading one too large to hold throws the
-	 * same violation.
-	 */
-	#answered(ok: RequestOk) {
-		if (ok.parameters.activeCount !== undefined)
-			throw new ProtocolViolation("ACTIVE_COUNT on a PUBLISH_NAMESPACE answer");
 	}
 
 	/**
@@ -2255,7 +2300,7 @@ export class Publisher {
 					if (response.type !== RequestOk.id) {
 						throw new Error(`unexpected answer to the update: typeId=0x${response.type.toString(16)}`);
 					}
-					this.#answered(await RequestOk.decode(response.reader, version));
+					await RequestOk.decode(response.reader, version);
 					request.updating = false;
 					request.reply = this.#readAdvertisement(request, requests);
 					return "held";
@@ -2354,7 +2399,7 @@ export class Publisher {
 			try {
 				const broadcast = await this.#resolve(name, hold.signal);
 				const info = await wireOf(broadcast).resolveTrackInfo(msg.trackName, hold.signal);
-				const timescale = idTimescale(info, version);
+				const timescale = info.timescale ?? undefined;
 				const largest = wireOf(broadcast).largest(msg.trackName, timescale);
 				answer = new TrackStatusOk({
 					largest: largest && { groupId: largest.group, objectId: BigInt(largest.frame) },
@@ -2379,19 +2424,6 @@ export class Publisher {
 			watch.dispose();
 			hold.abort();
 		}
-	}
-
-	async #subscriptionUpdate(framed: Framed): Promise<{ params: Parameters; requestId: bigint }> {
-		const version = this.#session.version;
-		const update = await Message.decode(framed.reader, async (body) => {
-			const requestId = await body.u62();
-			this.#session.checkRequestId(requestId);
-			const params = await Parameters.decode(body, version, "request-update");
-			return { params, requestId };
-		});
-		if (update.params.trackPropertyFilter)
-			throw new ProtocolViolation("TRACK_PROPERTY_FILTER is only allowed on SUBSCRIBE_TRACKS updates");
-		return update;
 	}
 
 	/** End a subscription whose update failed. */
@@ -2590,7 +2622,7 @@ function untilGivenUp(group: group.Consumer, signal: AbortSignal): { signal: Abo
 export function trackProperties(info: Info, wanted: boolean): Properties.Properties {
 	// INCLUDE_PROPERTIES=0. The block stays present but empty.
 	if (!wanted) return {};
-	// TIMESCALE declares the units of the track's Group IDs, which are its groups' starts.
+	// ID_TIMESCALE declares the units of the track's Group IDs, which are its groups' starts.
 	return {
 		// An untimed track declares none, so it stays untimed downstream.
 		timescale: info.timescale ?? undefined,
@@ -2697,16 +2729,6 @@ type FillServe =
 	/** Range Filters require object properties this publisher cannot select. */
 	| { kind: "unsupported" };
 
-/** Snapshot the live edge of a track. */
-/**
- * The timescale a subscription's moq-timestamp Object IDs count in: a timed track's, on a draft-23+
- * session, whether or not the request asked for track properties, so an Object ID names one frame.
- * Undefined means dense frame ordinals.
- */
-function idTimescale(info: Info, version: IetfVersion): Timescale | undefined {
-	return hasTimestampObjectIds(version) ? (info.timescale ?? undefined) : undefined;
-}
-
 /**
  * Assigns moq-timestamp Object IDs to a group's frames as one stream reads them in order from frame
  * 0 (draft-lcurley-moq-timestamp): each is its timestamp's offset from the group start, or one past
@@ -2716,8 +2738,6 @@ class TimedIds {
 	readonly #start: bigint;
 	readonly #timescale: Timescale;
 	#prior?: bigint;
-	// The previous frame's timestamp, in the timescale.
-	#priorDts?: bigint;
 	// The frame `next` reads, which follows the last.
 	#index = 0;
 
@@ -2733,21 +2753,17 @@ class TimedIds {
 
 	/**
 	 * The ID of `read`, the next frame, and its `TIMESTAMP_TIE` when non-zero. A copy that no longer
-	 * holds the frames before it cannot prove its ID, so the read fails. A timestamp below the previous
-	 * one, which the draft forbids and only a lite-05/06 copy holds, goes out at the previous one, as
-	 * on lite-07.
+	 * holds the frames before it cannot prove its ID, so the read fails.
 	 */
 	next(read: ReadGroupFrame): { id: bigint; tie?: bigint } {
 		if (read.index !== this.#index)
 			throw new StreamError(StreamCode.Internal, {
 				message: "the group's head is gone, so its Object IDs are unknown",
 			});
-		const raw = BigInt(floorAt(read.frame.timestamp, this.#timescale));
-		const dts = this.#priorDts !== undefined && raw < this.#priorDts ? this.#priorDts : raw;
+		const dts = BigInt(floorAt(read.frame.timestamp, this.#timescale));
 		this.#index++;
 		const { id, tie } = timestampObjectId(this.#start, this.#prior, dts);
 		this.#prior = id;
-		this.#priorDts = dts;
 		return { id, tie: tie > 0n ? tie : undefined };
 	}
 }
@@ -2773,13 +2789,7 @@ function liveEdge(track: TrackSubscriber, timescale: Timescale | undefined): Liv
  * starts at or before the true edge rather than past objects still to come.
  */
 function timedObject(track: TrackSubscriber, at: TrackPosition, timescale: Timescale): bigint {
-	const cached = hooks.cachedGroup(track, at.group);
-	if (!cached) return BigInt(at.frame);
-	try {
-		return hooks.groupTimedId(cached, at.frame, timescale) ?? BigInt(at.frame);
-	} finally {
-		cached.close();
-	}
+	return hooks.cachedTimedId(track, at.group, at.frame, timescale) ?? BigInt(at.frame);
 }
 
 /**

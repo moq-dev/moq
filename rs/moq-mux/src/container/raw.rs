@@ -54,7 +54,7 @@ impl Container for Wire {
 		}
 		// The transport timestamp is both times, so a reordered frame has no encoding.
 		match frame.decode.is_some_and(|decode| decode != frame.timestamp) {
-			true => Err(moq_net::Error::TimestampMismatch.into()),
+			true => Err(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch).into()),
 			false => Ok(()),
 		}
 	}
@@ -73,7 +73,7 @@ impl Container for Wire {
 	fn decode(&self, frame: moq_net::frame::Frame) -> Result<Vec<Frame>, Self::Error> {
 		// Raw relies on the transport timestamp, so an untimed track is malformed.
 		if frame.timestamp.scale().is_none() {
-			return Err(moq_net::Error::TimestampMismatch.into());
+			return Err(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch).into());
 		}
 
 		// On a data track a zero-byte object is only ever the discontinuity marker (decodes to no

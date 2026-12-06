@@ -1,7 +1,6 @@
 import { Duration, type Wall } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
-import * as Util from "@moq/hang/util";
 import type * as Moq from "@moq/net";
 import {
 	type Computed,
@@ -15,15 +14,15 @@ import {
 	Signal,
 } from "@moq/signals";
 import { rotateDimensions } from "@moq/video";
-import { base64ToBytes } from "../base64";
-import { arrivedAt, type Counter, type Key, type Received, Tally } from "../feedback";
-import { type Failure, failureMoved, nextMedia, subscribeMedia } from "../media";
-import type { Sync, Track } from "../sync";
-import { type DecoderConfig, hardwareAcceleration, type PlaybackIdentity, playbackIdentity } from "./config";
-import { caughtUp, renditionJitter, switchJitter } from "./playhead";
-import { Recovery } from "./recovery";
-import type { Source } from "./source";
-import { accepted } from "./supported";
+import { base64ToBytes } from "../base64.ts";
+import { arrivedAt, type Counter, type Key, type Received, Tally } from "../feedback.ts";
+import { type Failure, failureMoved, nextMedia, subscribeMedia } from "../media.ts";
+import type { Sync, Track } from "../sync.ts";
+import { type DecoderConfig, hardwareAcceleration, type PlaybackIdentity, playbackIdentity } from "./config.ts";
+import { caughtUp, renditionJitter, switchJitter } from "./playhead.ts";
+import { Recovery } from "./recovery.ts";
+import type { Source } from "./source.ts";
+import { accepted } from "./supported.ts";
 
 // The amount of time to wait before considering the video to be buffering.
 const BUFFERING = Duration.millis(500);
@@ -824,7 +823,7 @@ class Rendition {
 		// Publish the arrival estimate for the "auto" target.
 		effect.run((inner) => this.spread.set(inner.get(consumer.spread)));
 
-		this.#description = this.config.description ? Util.Hex.toBytes(this.config.description) : undefined;
+		this.#description = this.config.description ? Catalog.Hex.toBytes(this.config.description) : undefined;
 		this.#configure(decoder);
 
 		let previous: Duration | undefined;
@@ -887,7 +886,7 @@ class Rendition {
 
 		const initSegment = base64ToBytes(container.init);
 		const init = Cmaf.decodeInitSegment(initSegment);
-		const description = this.config.description ? Util.Hex.toBytes(this.config.description) : init.description;
+		const description = this.config.description ? Catalog.Hex.toBytes(this.config.description) : init.description;
 
 		const consumer = this.#consume(effect, sub, new Cmaf.Format(init));
 
@@ -979,7 +978,7 @@ class Rendition {
 		try {
 			// Wait on the first picture, which is due the moment startup releases, so decoding
 			// resumes with the whole floor still ahead instead of once it has played out.
-			await effect.race(refill, this.clock.wait(first, waiting.abort));
+			await effect.race([refill, this.clock.wait(first, waiting.abort)]);
 		} finally {
 			waiting.close();
 		}

@@ -10,12 +10,16 @@ public enum Video {
     public typealias EncoderInput = MoqFFI.MoqVideoEncoderInput
     /// The codec, bitrate, join interval, and backend preference.
     public typealias EncoderOutput = MoqFFI.MoqVideoEncoderOutput
-    /// What a `Consumer` delivers: an optional resize, a delay, and the decoder's surface (macOS only).
+    /// Selects the decoder and configures what a `Consumer` delivers.
+    /// Set `backend: .software` to use OpenH264 for H.264.
     public typealias DecoderOutput = MoqFFI.MoqVideoDecoderOutput
+    /// A specific encoder or decoder: `.hardware`, `.software`, or one `.named` backend. A `nil`
+    /// backend prefers a platform hardware codec, falling back to software.
+    public typealias Backend = MoqFFI.MoqVideoBackend
     /// One raw picture with its presentation timestamp.
     public typealias Frame = MoqFFI.MoqVideoFrame
     /// One item a `Consumer` reads, in delivery order: a decoded `.frame`, a `.gap`
-    /// where media was lost, or an `.end` where the publisher stopped its encoder.
+    /// where media was lost, an `.end` where the publisher stopped its encoder, or `.unknown`.
     public enum Read: Sendable {
         /// A decoded picture; release it promptly, since held frames stall the decoder.
         case frame(DecodedFrame)
@@ -23,17 +27,20 @@ public enum Video {
         case gap(timestamp: Timestamp, duration: TimeInterval)
         /// The publisher stopped its encoder at `end`; what follows comes from a fresh encoder.
         case end(Timestamp)
+        /// A kind this version cannot name yet, carrying no media: read past it.
+        case unknown
 
         init(_ read: MoqVideoRead) {
             switch read {
             case .frame(let frame): self = .frame(DecodedFrame(frame))
             case .gap(let timestamp, let duration): self = .gap(timestamp: timestamp, duration: duration)
             case .end(let end): self = .end(end)
+            case .unknown: self = .unknown
             }
         }
     }
 
-    /// One decoded picture, owning the decoder's surface until released;
+    /// One decoded picture, owning the decoder's surface until `close()` or release;
     /// `pixels(format:)` converts it to packed CPU pixels.
     public final class DecodedFrame: Sendable {
         let ffi: MoqVideoDecodedFrame
@@ -51,15 +58,21 @@ public enum Video {
         /// The decoded height in pixels.
         public func height() -> UInt32 { ffi.height() }
 
-        /// The picture converted to tightly packed CPU pixels in `format`.
+        /// The picture converted to tightly packed CPU pixels in `format`. Throws
+        /// `MoqError.Closed` after `close()`.
         public func pixels(format: PixelFormat) throws -> Data { try ffi.pixels(format: format) }
 
-        /// The decoder's platform surface, or `nil` when the frame is in CPU memory.
-        public func surface() -> Surface? { ffi.surface() }
+        /// The decoder's platform surface, or `nil` when the frame is in CPU memory. Throws
+        /// `MoqError.Closed` after `close()`.
+        public func surface() throws -> Surface? { try ffi.surface() }
+
+        /// Release the surface to the decoder's pool here, not when the frame is. Every `surface()`
+        /// handle is invalid afterward. Closing again is a no-op.
+        public func close() { ffi.close() }
     }
 
     /// The platform image backing a `DecodedFrame`, when `DecoderOutput` asked for one: a borrowed
-    /// `CVPixelBufferRef` address (`.pixelBuffer`), valid while its frame lives, or `.unknown` for a
+    /// `CVPixelBufferRef` address (`.pixelBuffer`), valid until its frame closes or is released, or `.unknown` for a
     /// kind this version cannot name yet.
     public typealias Surface = MoqVideoSurface
     /// One encoded access unit from an `Encoder`.
@@ -68,8 +81,8 @@ public enum Video {
     public typealias Codec = MoqFFI.MoqVideoCodec
     /// A CPU pixel layout (I420 or RGBA).
     public typealias PixelFormat = MoqFFI.MoqVideoPixelFormat
-    /// Which encoder implementation to use: automatic, hardware, software, or one named backend.
-    public typealias EncoderBackend = MoqFFI.MoqVideoEncoderBackend
+    /// A catalog video rendition, its ID, and how to decode it.
+    public typealias TrackConfig = MoqFFI.MoqVideoTrackConfig
 
     /// Write side of a raw-video track. Pixels written here are encoded (H.264 or
     /// H.265) inside the FFI boundary per the `EncoderInput`/`EncoderOutput` given
@@ -187,21 +200,10 @@ public enum Video {
             self.ffi = ffi
         }
 
-        /// Subscribe to the catalog video rendition `id` and decode it.
-        public static func subscribe(
-            broadcast: BroadcastConsumer,
-            id: String,
-            rendition: Media.Video,
-            output: DecoderOutput = DecoderOutput()
-        ) async throws -> Consumer {
-            try checkDelay(output.delay)
-            return Consumer(
-                try await MoqVideoConsumer.subscribe(
-                    broadcast: broadcast.ffi,
-                    id: id,
-                    catalogVideo: rendition,
-                    output: output
-                ))
+        /// Subscribe to a catalog video rendition and decode it, following its broadcast and track.
+        public static func subscribe(broadcast: BroadcastConsumer, config: TrackConfig) async throws -> Consumer {
+            try checkDelay(config.output.delay)
+            return Consumer(try await MoqVideoConsumer.subscribe(broadcast: broadcast.ffi, config: config))
         }
 
         /// The next frame, gap, or end, or `nil` once the track ends or is closed.

@@ -329,7 +329,7 @@ impl<'a> Message<'a> for TrackProperties {
 		if properties
 			.values
 			.iter()
-			.any(|property| crate::ietf::properties::understood(property.id, version))
+			.any(|property| crate::ietf::properties::understood(property.id))
 		{
 			return Err(DecodeError::InvalidValue);
 		}
@@ -570,15 +570,13 @@ mod tests {
 			decode(&wire(&[opaque(0x40B70)], draft18)).is_err(),
 			"an understood property"
 		);
-		// A draft-18..22 track's timescale is `0x08`, which TRACK_INFO carries; on draft-23 it is opaque.
-		assert!(
-			decode(&wire(&[opaque(0x08)], draft18)).is_err(),
-			"a draft-18..22 timescale"
-		);
-		assert!(
-			decode(&wire(&[opaque(0x08)], code(Draft::Draft23))).is_ok(),
-			"an opaque 0x08 on draft-23"
-		);
+		// LOC's TIMESCALE (0x08) is opaque from every draft.
+		for draft in [Draft::Draft18, Draft::Draft20, Draft::Draft22, Draft::Draft23] {
+			assert!(
+				decode(&wire(&[opaque(0x08)], code(draft))).is_ok(),
+				"an opaque 0x08 on {draft}"
+			);
+		}
 		assert!(
 			decode(&wire(&[opaque(0x40)], 0)).is_err(),
 			"properties on a moq-lite track"
@@ -735,12 +733,12 @@ pub(crate) async fn test_hop(
 	let (client, server) = futures::join!(
 		async {
 			let (session, driver) = dial.connect(kio::clock::now(), client).await.unwrap();
-			drop(kio::clock::sim::spawn(crate::time::run(driver)));
+			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
 			session
 		},
 		async {
 			let (session, driver) = serve.accept(kio::clock::now(), server).await.unwrap();
-			drop(kio::clock::sim::spawn(crate::time::run(driver)));
+			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
 			session
 		},
 	);
@@ -999,7 +997,7 @@ mod hop_tests {
 		] {
 			let res = subscribe_across(values.clone()).await;
 			assert!(
-				matches!(res, Err(crate::Error::UnsupportedExtension)),
+				matches!(res, Err(crate::Error::Stream(crate::StreamError::NotSupported))),
 				"{values:?}: {res:?}"
 			);
 		}
@@ -1021,7 +1019,10 @@ mod hop_tests {
 			.await;
 			match ok {
 				true => assert!(res.is_ok(), "{timescale}: {res:?}"),
-				false => assert!(matches!(res, Err(crate::Error::Unsupported)), "{timescale}: {res:?}"),
+				false => assert!(
+					matches!(res, Err(crate::Error::Stream(crate::StreamError::NotSupported))),
+					"{timescale}: {res:?}"
+				),
 			}
 		}
 	}
@@ -1050,7 +1051,7 @@ mod hop_tests {
 			match ok {
 				true => assert!(res.is_ok(), "{refresh:?} {value}: {res:?}"),
 				false => assert!(
-					matches!(res, Err(crate::Error::Unsupported)),
+					matches!(res, Err(crate::Error::Stream(crate::StreamError::NotSupported))),
 					"{refresh:?} {value}: {res:?}"
 				),
 			}
@@ -1066,7 +1067,10 @@ mod hop_tests {
 			let res = subscribe_across((0..count as u64).map(|i| property(0x40 + 2 * i, 1)).collect()).await;
 			match ok {
 				true => assert!(res.is_ok(), "{count}: {res:?}"),
-				false => assert!(matches!(res, Err(crate::Error::Unsupported)), "{count}: {res:?}"),
+				false => assert!(
+					matches!(res, Err(crate::Error::Stream(crate::StreamError::NotSupported))),
+					"{count}: {res:?}"
+				),
 			}
 		}
 	}
@@ -1117,7 +1121,7 @@ mod hop_tests {
 			.broadcast()
 			.create_track("video", track::Info::timed().with_timescale(Timescale::MILLI))
 			.unwrap();
-		let mut first = track.create_group(Frame::new(ts(5), b"key".to_vec())).unwrap();
+		let mut first = track.append_group(Frame::new(ts(5), b"key".to_vec())).unwrap();
 		first.write_frame(Frame::new(ts(6), b"delta".to_vec())).unwrap();
 		first.finish().unwrap();
 		let (downstream, sessions) = test_hop(&upstream, "room", [true, true]).await;
@@ -1154,7 +1158,7 @@ mod hop_tests {
 				..track::Info::timed()
 			};
 			let track = broadcast.broadcast().create_track("video", info).unwrap();
-			let head = track.create_group(Frame::new(ts(100), b"frame".to_vec())).unwrap();
+			let head = track.append_group(Frame::new(ts(100), b"frame".to_vec())).unwrap();
 			head.finish().unwrap();
 			let (downstream, sessions) = test_hop(&upstream, "room", offer).await;
 			let broadcast = downstream.consume().request("room", None).await.unwrap();
@@ -1196,7 +1200,7 @@ mod hop_tests {
 					.await
 					.unwrap()
 					.unwrap();
-			let group = track.create_group(Frame::new(ts(150), b"frame".to_vec())).unwrap();
+			let group = track.append_group(Frame::new(ts(150), b"frame".to_vec())).unwrap();
 			group.finish().unwrap();
 			let mut received = recv(&mut subscriber).await;
 			assert_eq!(received.start, 150);
@@ -1205,10 +1209,10 @@ mod hop_tests {
 			assert_eq!(&frame.payload.contiguous(0)[..], b"frame");
 			assert!(next(&mut received).await.is_none());
 			// Provenance exempts nothing from the rewind check.
-			let mut rewound = track.create_group(Frame::new(ts(200), b"frame".to_vec())).unwrap();
+			let mut rewound = track.append_group(Frame::new(ts(200), b"frame".to_vec())).unwrap();
 			assert!(matches!(
 				rewound.write_frame(Frame::new(ts(50), b"frame".to_vec())),
-				Err(crate::Error::TimestampMismatch)
+				Err(crate::Error::Stream(crate::StreamError::TimestampMismatch))
 			));
 			drop(sessions);
 		}

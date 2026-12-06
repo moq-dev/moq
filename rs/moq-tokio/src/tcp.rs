@@ -291,7 +291,7 @@ impl TlsAcceptor {
 	pub async fn accept<T>(
 		&self,
 		stream: tokio_rustls::server::TlsStream<T>,
-		active: moq_net::server::Admitted,
+		active: kuic_sock::admission::Admitted,
 	) -> crate::Result<crate::server::Request>
 	where
 		T: tokio::io::AsyncRead + tokio::io::AsyncWrite + AsRef<tokio::net::TcpStream> + Send + Unpin + 'static,
@@ -308,9 +308,10 @@ impl TlsAcceptor {
 				.alpn_protocol()
 				.and_then(|alpn| std::str::from_utf8(alpn).ok())
 				.map(str::to_owned);
+			let established = qmux::tls::Established::new(stream.get_ref().1);
 			let handshake = async {
 				self.qmux
-					.accept_established(stream, stats)
+					.accept_established(stream, established, stats)
 					.await
 					.map(crate::spawn_qmux)
 					.map_err(|err| Error::Accept(crate::error::message(err)))
@@ -610,6 +611,9 @@ mod tests {
 		cert: Option<&(std::path::PathBuf, std::path::PathBuf)>,
 		remove: bool,
 	) -> Option<(crate::Listener, Option<crate::tls::PeerIdentity>, Option<String>)> {
+		// Real sockets: `localhost` resolves to both families, and where the unused one is slow
+		// to refuse (Windows retries a refused SYN), the race's stagger runs out on the host clock.
+		kio::clock::host_time();
 		let port = server.tcp_local_addr().unwrap().port();
 		let url: Url = format!("tls://localhost:{port}/room?jwt=credential").parse().unwrap();
 		let mut config = crate::connect::Config::default();
@@ -647,6 +651,9 @@ mod tests {
 	}
 
 	async fn tls_round_trip(listen: crate::listen::Config) {
+		// Real sockets: `localhost` resolves to both families, and where the unused one is slow
+		// to refuse (Windows retries a refused SYN), the race's stagger runs out on the host clock.
+		kio::clock::host_time();
 		let mut server = listen.init(Default::default()).unwrap().listen().await.unwrap();
 		let port = server.tcp_local_addr().unwrap().port();
 		let url: Url = format!("tls://localhost:{port}/room?jwt=credential").parse().unwrap();

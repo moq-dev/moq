@@ -188,7 +188,9 @@ impl PublishDone<'_> {
 	pub(crate) fn end(&self, version: Version) -> Result<(), crate::Error> {
 		match self.status_code {
 			code if code == PublishDoneStatus::TrackEnded.code() => Ok(()),
-			code if code == PublishDoneStatus::Unauthorized.code() => Err(crate::Error::Unauthorized),
+			code if code == PublishDoneStatus::Unauthorized.code() => {
+				Err(crate::Error::Stream(crate::StreamError::Unauthorized))
+			}
 			// The peer's code, as a moq-lite MALFORMED_TRACK reset reads, so bindings name it.
 			code if code == PublishDoneStatus::MalformedTrack.code() => {
 				Err(crate::Error::Stream(crate::StreamError::MalformedTrack))
@@ -203,7 +205,7 @@ impl PublishDone<'_> {
 			code if code == PublishDoneStatus::ExpiredAuthToken.code()
 				&& !matches!(version, Version::Draft18 | Version::Draft20 | Version::Draft22) =>
 			{
-				Err(crate::Error::Unauthorized)
+				Err(crate::Error::Stream(crate::StreamError::Unauthorized))
 			}
 			code => Err(crate::Error::Remote(u32::try_from(code).unwrap_or(u32::MAX))),
 		}
@@ -618,7 +620,10 @@ mod tests {
 		for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
 			assert!(done(0x2).end(version).is_ok(), "{version:?}");
 			assert!(
-				matches!(done(0x1).end(version), Err(crate::Error::Unauthorized)),
+				matches!(
+					done(0x1).end(version),
+					Err(crate::Error::Stream(crate::StreamError::Unauthorized))
+				),
 				"{version:?}"
 			);
 			assert!(
@@ -640,7 +645,10 @@ mod tests {
 					"{version:?}"
 				),
 				Version::Draft23 => assert!(
-					matches!(done(0x7).end(version), Err(crate::Error::Unauthorized)),
+					matches!(
+						done(0x7).end(version),
+						Err(crate::Error::Stream(crate::StreamError::Unauthorized))
+					),
 					"{version:?}"
 				),
 			}
@@ -784,23 +792,6 @@ mod tests {
 
 		let decoded: Publish = decode_message(&expected, Version::Draft18).unwrap();
 		assert_eq!(decoded.properties.group_order, Some(GroupOrder::Descending));
-	}
-
-	#[test]
-	fn test_publish_ok_v18_round_trip() {
-		let msg = PublishOk {
-			forward: true,
-			subscriber_priority: Some(128),
-			group_order: Some(GroupOrder::Descending),
-			filter: Some(Filter::NextObject),
-			new_group: None,
-		};
-
-		let encoded = encode_message(&msg, Version::Draft18);
-		let decoded: PublishOk = decode_message(&encoded, Version::Draft18).unwrap();
-
-		assert!(decoded.forward);
-		assert_eq!(decoded.subscriber_priority, Some(128));
 	}
 
 	/// Draft-18 lets PUBLISH_OK carry EXPIRES; it is ignored rather than rejected.

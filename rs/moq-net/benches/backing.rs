@@ -338,7 +338,7 @@ impl Cache {
 			let keep = groups.len() as u64 * num / den;
 			let evict = groups.len() - keep as usize;
 			for (group, _) in groups.drain(..evict) {
-				group.abort(moq_net::Error::Evicted).unwrap();
+				moq_net::fuzz::evict(group);
 			}
 		}
 	}

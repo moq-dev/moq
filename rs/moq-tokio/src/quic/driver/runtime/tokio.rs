@@ -14,7 +14,7 @@ pub(crate) fn wrap_udp_socket(sock: std::net::UdpSocket) -> io::Result<Box<dyn A
 	kio::clock::host_time();
 	let _runtime = crate::runtime::enter();
 	Ok(Box::new(UdpSocket {
-		inner: moq_sock::udp::UdpSocketState::new((&sock).into())?,
+		inner: kuic_sock::udp::UdpSocketState::new((&sock).into())?,
 		io: tokio::net::UdpSocket::from_std(sock)?,
 	}))
 }
@@ -22,7 +22,7 @@ pub(crate) fn wrap_udp_socket(sock: std::net::UdpSocket) -> io::Result<Box<dyn A
 #[derive(Debug)]
 struct UdpSocket {
 	io: tokio::net::UdpSocket,
-	inner: moq_sock::udp::UdpSocketState,
+	inner: kuic_sock::udp::UdpSocketState,
 }
 
 impl AsyncUdpSocket for UdpSocket {
@@ -30,7 +30,7 @@ impl AsyncUdpSocket for UdpSocket {
 		&self,
 		cx: &mut Context<'_>,
 		bufs: &mut [io::IoSliceMut<'_>],
-		meta: &mut [moq_sock::udp::RecvMeta],
+		meta: &mut [kuic_sock::udp::RecvMeta],
 	) -> Poll<io::Result<usize>> {
 		loop {
 			ready!(self.io.poll_recv_ready(cx))?;
@@ -48,7 +48,7 @@ impl AsyncUdpSocket for UdpSocket {
 		}
 	}
 
-	fn try_send(&self, transmit: &moq_sock::udp::Transmit<'_>) -> io::Result<()> {
+	fn try_send(&self, transmit: &kuic_sock::udp::Transmit<'_>) -> io::Result<()> {
 		self.io
 			.try_io(Interest::WRITABLE, || self.inner.try_send((&self.io).into(), transmit))
 	}
@@ -98,7 +98,7 @@ mod tests {
 			.unwrap();
 		let slot = super::super::Slot::new(wrap_udp_socket(socket.into()).unwrap());
 
-		let transmit = moq_sock::udp::Transmit {
+		let transmit = kuic_sock::udp::Transmit {
 			destination: SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped().into(), 1),
 			ecn: None,
 			contents: b"hello",

@@ -49,7 +49,7 @@ fn drain(rx: &mut mpsc::UnboundedReceiver<Delivery>, into: &mut BTreeSet<(u64, u
 ///
 /// Returns the groups after the killed one that `E` did not read in full.
 async fn silent_kill(budget: Duration, detect: Duration) -> Vec<u64> {
-	let version: Version = "moq-lite-07-wip".parse().unwrap();
+	let version: Version = "moq-lite-07".parse().unwrap();
 	let (p, o, m1, m2, e) = (
 		produce_origin(1),
 		produce_origin(2),
@@ -106,12 +106,12 @@ async fn silent_kill(budget: Duration, detect: Duration) -> Vec<u64> {
 				}
 			}
 			if tick == o_notices {
-				o_m1.server.abort(Error::Cancel);
-				o_m1.client.abort(Error::Cancel);
+				o_m1.server.abort(Error::Stream(StreamError::Cancel));
+				o_m1.client.abort(Error::Stream(StreamError::Cancel));
 			}
 			if tick == e_notices {
-				m1_e.server.abort(Error::Cancel);
-				m1_e.client.abort(Error::Cancel);
+				m1_e.server.abort(Error::Stream(StreamError::Cancel));
+				m1_e.client.abort(Error::Stream(StreamError::Cancel));
 			}
 		}
 		group.finish().unwrap();
@@ -194,7 +194,7 @@ fn observe(rx: &mut mpsc::UnboundedReceiver<Delivery>, sub: &mut track::Subscrib
 ///
 /// Returns what `E` and `W` each observed after the stall began.
 async fn payload_stall(stall: Stall, span: Duration) -> (Observed, Observed) {
-	let version: Version = "moq-lite-07-wip".parse().unwrap();
+	let version: Version = "moq-lite-07".parse().unwrap();
 	let (p, o, m1, m2, e, w) = (
 		produce_origin(1),
 		produce_origin(2),
@@ -295,7 +295,7 @@ async fn a_payload_stall_with_live_sessions_is_never_recovered() {
 					// `E` cuts a group itself, or `M1` resets it with the same reason.
 					e.failed
 						.iter()
-						.all(|err| matches!(err, Error::Old | Error::Stream(StreamError::Old))),
+						.all(|err| matches!(err, Error::Stream(StreamError::Old))),
 					"{stall:?}: a group was cut for something other than age: {:?}",
 					e.failed
 				);

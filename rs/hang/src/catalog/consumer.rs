@@ -72,7 +72,6 @@ impl<E: DeserializeOwned + Default> Consumer<E> {
 			return Poll::Ready(Ok(None));
 		};
 		let catalog = Catalog::from_value(value)?;
-		catalog.check_renditions()?;
 		check_resolvable(&self.base, &catalog)?;
 		Poll::Ready(Ok(Some(moq_json::Timed::new(catalog, at))))
 	}
@@ -250,24 +249,26 @@ mod test {
 		let request = broadcast.reserve_track(Catalog::DEFAULT_NAME).unwrap();
 		let consumer = broadcast.consume();
 		let subscribing = Catalog::<()>::subscribe(&consumer);
-		request.reject(moq_net::Error::NotFound);
+		request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 		assert!(matches!(
 			subscribing.await,
-			Err(crate::Error::Moq(moq_net::Error::NotFound))
+			Err(crate::Error::Moq(moq_net::Error::Stream(
+				moq_net::StreamError::NotFound
+			)))
 		));
 	}
 
 	#[tokio::test]
-	async fn a_lost_track_is_a_transport_error() {
+	async fn a_dropped_track_fails_the_consumer() {
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let track = broadcast
 			.create_track(Catalog::DEFAULT_NAME, Catalog::default_track_info())
 			.unwrap();
 		let mut consumer = Catalog::<()>::subscribe(&broadcast.consume()).await.unwrap();
-		track.abort(moq_net::Error::Cancel).unwrap();
+		drop(track);
 		assert!(matches!(
 			consumer.next().await,
-			Err(crate::Error::Moq(moq_net::Error::Cancel))
+			Err(crate::Error::Moq(moq_net::Error::Dropped))
 		));
 	}
 

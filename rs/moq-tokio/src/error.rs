@@ -266,7 +266,8 @@ impl Error {
 		match self {
 			Self::Connect(err) => Some(*err),
 			Self::MoqNet(
-				moq_net::Error::Unauthorized | moq_net::Error::Session(moq_net::SessionError::Unauthorized),
+				moq_net::Error::Stream(moq_net::StreamError::Unauthorized)
+				| moq_net::Error::Session(moq_net::SessionError::Unauthorized),
 			) => Some(crate::ConnectError::Unauthorized),
 			Self::Quic(err) => err.connect_error(),
 			Self::TransportRace { quic, websocket } => quic.connect_error().or_else(|| websocket.connect_error()),

@@ -35,7 +35,7 @@ pub struct Goaway {
 	pub(crate) uri: String,
 
 	/// How long the sender waits before force-closing with
-	/// [`Error::GoawayTimeout`]. `None` means no deadline.
+	/// [`SessionError::GoawayTimeout`]. `None` means no deadline.
 	///
 	/// Only moq-transport carries this on the wire. Elsewhere it still
 	/// applies locally, so the sender enforces a deadline the peer cannot see.
@@ -68,7 +68,7 @@ impl Goaway {
 		}
 	}
 
-	/// Force-close the session with [`Error::GoawayTimeout`] if the peer is still
+	/// Force-close the session with [`SessionError::GoawayTimeout`](crate::SessionError::GoawayTimeout) if the peer is still
 	/// around after `timeout`, or never with `None` (the default).
 	///
 	/// Zero closes the session at once, without waiting for the GOAWAY to be written, so
@@ -165,6 +165,73 @@ impl GoingAway {
 	}
 }
 
+/// Whether a session's routes rank as draining: the peer sent a GOAWAY, which lasts, or it
+/// went unheard for twice its PING interval, which clears once it is heard again.
+///
+/// A stale peer is demoted the way a draining one is, never closed: it still serves when
+/// nothing else does, and recovers its rank the moment it is heard.
+#[derive(Clone)]
+pub(crate) struct Draining {
+	pub going_away: GoingAway,
+	/// The peer's liveness, on a transport that probes it.
+	liveness: Option<kio::Consumer<crate::transport::Liveness>>,
+}
+
+impl Draining {
+	pub fn new(going_away: GoingAway, liveness: Option<kio::Consumer<crate::transport::Liveness>>) -> Self {
+		Self { going_away, liveness }
+	}
+
+	/// Whether the session's routes rank as draining now.
+	pub fn is_set(&self) -> bool {
+		self.going_away.is_set() || self.stale()
+	}
+
+	fn stale(&self) -> bool {
+		(self.liveness.as_ref()).is_some_and(|liveness| *liveness.read() == crate::transport::Liveness::Stale)
+	}
+
+	/// Ready with whether the session's routes rank as draining once that differs from `last`.
+	pub fn poll_changed(&self, waiter: &kio::Waiter, last: bool) -> Poll<bool> {
+		loop {
+			let stale = self.stale();
+			let now = self.going_away.poll(waiter).is_ready() || stale;
+			if now != last {
+				return Poll::Ready(now);
+			}
+			std::task::ready!(self.poll_stale(waiter, stale));
+		}
+	}
+
+	/// Ready with whether the peer is stale once that differs from `last`. Pending forever
+	/// on a transport that doesn't probe, or once the session ends.
+	pub fn poll_stale(&self, waiter: &kio::Waiter, last: bool) -> Poll<bool> {
+		let Some(liveness) = &self.liveness else {
+			return Poll::Pending;
+		};
+		let changed = liveness.poll(waiter, |now| {
+			let stale = **now == crate::transport::Liveness::Stale;
+			match stale != last {
+				true => Poll::Ready(stale),
+				false => Poll::Pending,
+			}
+		});
+		match changed {
+			Poll::Ready(Ok(stale)) => Poll::Ready(stale),
+			// The session ended, and the caller's own loop with it.
+			Poll::Ready(Err(_)) | Poll::Pending => Poll::Pending,
+		}
+	}
+}
+
+/// A detached signal for tests that build a subscriber without a session.
+#[cfg(test)]
+impl Default for Draining {
+	fn default() -> Self {
+		Self::new(GoingAway::default(), None)
+	}
+}
+
 /// A detached signal for tests that build a subscriber without a session. Its
 /// channel is already closed, so it never reports a GOAWAY.
 #[cfg(test)]
@@ -196,10 +263,8 @@ impl Protocol {
 	///
 	/// # Errors
 	///
-	/// Returns [`Error::ProtocolViolation`] on a second GOAWAY, which both drafts
-	/// require the session be closed over (draft-22 section 9.2). Keeping the first
-	/// payload instead would leave an observer acting on a URI the peer has since
-	/// replaced, with no way to tell.
+	/// Returns [`Error::ProtocolViolation`] on a second GOAWAY, which moq-lite closes the
+	/// session over. The moq-transport reader records only the first and ignores the rest.
 	pub fn record(&self, goaway: Goaway) -> Result<()> {
 		if !self.going_away.set() {
 			return Err(Error::ProtocolViolation);
@@ -233,9 +298,9 @@ impl Protocol {
 /// as stale as the session has been idle, so arming from it would cut the peer's
 /// window short.
 pub(crate) struct Deadline {
-	runtime: crate::time::Deadlines,
+	runtime: crate::clock::Deadlines,
 	trigger: Option<kio::Consumer<Option<Goaway>>>,
-	armed: Option<(crate::time::Deadline, Duration)>,
+	armed: Option<(crate::clock::Deadline, Duration)>,
 }
 
 impl Deadline {
@@ -250,7 +315,7 @@ impl Deadline {
 				Err(_) => return Poll::Ready(None),
 			};
 			self.trigger = None;
-			self.armed = timeout.map(|timeout| (crate::time::Deadline::after(&self.runtime, timeout), timeout));
+			self.armed = timeout.map(|timeout| (crate::clock::Deadline::after(&self.runtime, timeout), timeout));
 		}
 		let Some((deadline, timeout)) = &mut self.armed else {
 			return Poll::Ready(None);
@@ -321,7 +386,7 @@ impl Handle {
 	}
 
 	/// Watch the local deadline on the driver's `runtime` without holding up the protocol's writes.
-	pub fn deadline(&self, runtime: &crate::time::Deadlines) -> Deadline {
+	pub fn deadline(&self, runtime: &crate::clock::Deadlines) -> Deadline {
 		Deadline {
 			runtime: runtime.clone(),
 			trigger: Some(self.trigger.consume()),
@@ -348,7 +413,7 @@ mod tests {
 	/// the window opens at the poll that observes the send, not the stale last one.
 	#[test]
 	fn an_idle_session_gives_the_peer_the_whole_timeout() {
-		let runtime = crate::time::Deadlines::new(crate::time::Instant::ZERO);
+		let runtime = crate::clock::Deadlines::new(crate::clock::Instant::ZERO);
 		let (handle, _protocol) = Handle::new(true);
 		let mut deadline = handle.deadline(&runtime);
 		let waiter = kio::Waiter::noop();
@@ -357,7 +422,7 @@ mod tests {
 		handle
 			.send(Goaway::new().with_timeout(Some(Duration::from_secs(1))))
 			.unwrap();
-		let sent = crate::time::Instant::ZERO.saturating_add(Duration::from_secs(5));
+		let sent = crate::clock::Instant::ZERO.saturating_add(Duration::from_secs(5));
 		runtime.advance(sent);
 		assert!(deadline.poll(&waiter).is_pending());
 		runtime.advance(
@@ -426,7 +491,7 @@ mod tests {
 	/// A zero timeout closes the session at once, not never.
 	#[test]
 	fn a_zero_timeout_closes_at_once() {
-		let runtime = crate::time::Deadlines::new(crate::time::Instant::ZERO);
+		let runtime = crate::clock::Deadlines::new(crate::clock::Instant::ZERO);
 		let (handle, _protocol) = Handle::new(true);
 		let mut deadline = handle.deadline(&runtime);
 		let waiter = kio::Waiter::noop();
@@ -448,7 +513,7 @@ mod tests {
 			.expect("exactly at the cap is fine");
 	}
 
-	/// A second GOAWAY is a protocol violation, not something to log and discard.
+	/// `record` refuses a second GOAWAY, which moq-lite closes the session over.
 	#[test]
 	fn duplicate_is_a_protocol_violation() {
 		let (_handle, protocol) = Handle::new(true);

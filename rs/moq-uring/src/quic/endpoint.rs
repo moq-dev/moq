@@ -32,7 +32,7 @@ pub use super::driver::Endpoint;
 #[non_exhaustive]
 pub struct Config {
 	/// Tracks accepted connections from admission until transport closure.
-	pub admission: moq_net::server::Admission,
+	pub admission: kuic_sock::admission::Admission,
 	/// Accept incoming connections with this configuration. Without it the
 	/// endpoint only dials, and inbound handshakes are dropped.
 	pub server: Option<server::Config>,

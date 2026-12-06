@@ -93,7 +93,7 @@ fn write_backlog(track: &moq_net::track::Producer) -> Vec<moq_net::group::Produc
 		.iter()
 		.map(|&key| {
 			track
-				.create_group(Frame::new(Timestamp::from_millis(key).unwrap(), &b"frame"[..]))
+				.append_group(Frame::new(Timestamp::from_millis(key).unwrap(), &b"frame"[..]))
 				.unwrap()
 		})
 		.collect()
@@ -156,7 +156,7 @@ async fn round(version: &str, relay: bool, order: Order) -> Vec<u64> {
 #[kio::test]
 async fn a_backlog_is_served_in_the_subscription_order() {
 	let mut failures = Vec::new();
-	for version in ["moq-lite-07-wip", "moq-transport-18", "moq-transport-22"] {
+	for version in ["moq-lite-07", "moq-transport-18", "moq-transport-22"] {
 		for relay in [false, true] {
 			for order in [Order::Ascending, Order::Descending] {
 				let got = round(version, relay, order).await;
@@ -176,7 +176,7 @@ async fn a_backlog_is_served_in_the_subscription_order() {
 /// its own subscriber's backlog in that subscriber's order.
 #[kio::test]
 async fn merged_subscribers_keep_their_own_order() {
-	for version in ["moq-lite-07-wip", "moq-transport-18"] {
+	for version in ["moq-lite-07", "moq-transport-18"] {
 		let version: Version = version.parse().unwrap();
 		let publisher = produce_origin(1);
 		let broadcast = publisher

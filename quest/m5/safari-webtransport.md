@@ -24,7 +24,7 @@ tracking since PR #3345 and closes with this.
   and Firefox as controls.
 - Cover the worker capture path in `js/publish/src/video/processor.ts` from a
   Safari publisher in the media harness (moved here from
-  [the Firefox publishing quest](/quest/m4/publish-firefox.md) on 2026-10-30):
+  [the Firefox publishing quest](/quest/m3/publish-firefox.md) on 2026-10-30):
   frame transfer, source replacement, cancellation with a read pending, and
   that every `VideoFrame` is closed. Neither Firefox 157 nor Chromium 156 in
   Playwright has a worker `MediaStreamTrackProcessor` or transfers a
@@ -47,4 +47,4 @@ tracking since PR #3345 and closes with this.
 
 ## Related
 
-- [macOS browser lane](/quest/m4/macos-browser-lane.md) - the nightly lane that drives Safari through safaridriver; the Safari publisher joins it
+- [macOS browser lane](/quest/m3/macos-browser-lane.md) - the nightly lane that drives Safari through safaridriver; the Safari publisher joins it

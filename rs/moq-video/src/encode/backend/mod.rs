@@ -567,9 +567,6 @@ fn available_names(codec: Codec) -> Vec<&'static str> {
 	allow(dead_code, reason = "only the `openh264` feature uses it")
 )]
 pub(crate) mod test_util {
-	use h264_reader::nal::sps::SeqParameterSet;
-	use h264_reader::nal::{Nal, RefNal, UnitType};
-
 	/// What a scene cost an encoder held to `config.bitrate`, its cap.
 	#[derive(Debug)]
 	pub(crate) struct Spent {
@@ -663,6 +660,44 @@ pub(crate) mod test_util {
 		})
 	}
 
+	/// The size of the second keyframe of a still, detailed picture (dark
+	/// strokes on white, like text), the first keyframe rate control holds to a
+	/// few frames of the cap, and the controls the encoder applied. Joins every
+	/// second at 30 fps. `None` when the backend `config` names cannot open on
+	/// this machine.
+	pub(crate) fn still_keyframe(config: &crate::encode::Config) -> Option<(usize, String)> {
+		let config = crate::encode::Config {
+			framerate: crate::FrameRate::new(30, 1).expect("30 fps"),
+			join: std::time::Duration::from_secs(1),
+			..config.clone()
+		};
+		let mut encoder = crate::encode::Encoder::new(&config).ok()?;
+		let controls = encoder.applied().controls;
+		let size = crate::Size::new(config.width, config.height);
+		let (w, h) = (size.width as usize, size.height as usize);
+		let mut rgba = vec![255u8; w * h * 4];
+		for y in 0..h {
+			for x in 0..w {
+				if y % 14 < 10 && x % 8 < 6 && (x / 8 * 31 + y / 14 * 17 + x % 8 * 3 + y % 14 * 5) % 7 < 3 {
+					rgba[(y * w + x) * 4..][..3].fill(30);
+				}
+			}
+		}
+		for index in 0..45u64 {
+			let surface = crate::Surface::rgba(&rgba, size).expect("wrap the frame");
+			let timestamp = moq_net::Timestamp::from_micros(index * 1_000_000 / 30).expect("frame timestamp");
+			for unit in encoder
+				.encode_all(&crate::Frame::new(timestamp, surface))
+				.expect("encode a frame")
+			{
+				if unit.keyframe && unit.timestamp > moq_net::Timestamp::ZERO {
+					return Some((unit.payload.len(), controls));
+				}
+			}
+		}
+		panic!("no second keyframe in 45 frames at a 1 s join");
+	}
+
 	/// A stream's VUI color description, as the raw code points ISO/IEC 23091-2
 	/// assigns them plus the range flag.
 	///
@@ -719,20 +754,25 @@ pub(crate) mod test_util {
 			// Bound the NAL at the next start code: a trailing slice would
 			// leave the SPS parser reading into the following NAL.
 			let end = starts.get(n + 1).map_or(annexb.len(), |&next| next - 3);
-			let nal = RefNal::new(&annexb[start..end], &[], true);
-			match nal.header().ok()?.nal_unit_type() {
-				UnitType::SeqParameterSet => SeqParameterSet::from_bits(nal.rbsp_bits()).ok(),
+			let nal = &annexb[start..end];
+			match nal.first()? & 0x1f {
+				7 => kodecs_h264::Sps::parse(nal, usize::MAX).ok(),
 				_ => None,
 			}
 		})?;
 
-		let signal = sps.vui_parameters.as_ref()?.video_signal_type.as_ref()?;
-		let description = signal.colour_description.as_ref()?;
+		let signal = sps.vui?.video_signal?;
+		let colour = signal.colour?;
+		// Code point 2 means "unspecified": a flagged description of 2s still
+		// leaves the decoder guessing, so it describes nothing.
+		if [colour.primaries, colour.transfer, colour.matrix].contains(&2) {
+			return None;
+		}
 		Some(Described {
-			primaries: description.colour_primaries,
-			transfer: description.transfer_characteristics,
-			matrix: description.matrix_coefficients,
-			full_range: signal.video_full_range_flag,
+			primaries: colour.primaries,
+			transfer: colour.transfer,
+			matrix: colour.matrix,
+			full_range: signal.full_range,
 		})
 	}
 }
