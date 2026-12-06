@@ -1111,18 +1111,17 @@ async fn serve_fetch(
 			FetchGroup::Latest => None,
 		};
 		let result = match async { crate::fetch::fetch_group(&broadcast.track(&track)?, start).await }.await {
-			Ok(group) => Ok(group),
-			Err(err) if err.retry() == moq_net::Retry::Reroute => {
-				// A cold on-demand path resolves through a peer's claim, whose broadcast the job
-				// it starts supersedes. Ask the path once more and follow onto another identity.
-				match origin.request("", None).await {
-					Ok(next) if next.info().identity != broadcast.info().identity => {
-						async { crate::fetch::fetch_group(&next.track(&track)?, start).await }.await
-					}
-					_ => Err(err),
+			// A cold on-demand path resolves through a peer's claim, whose read this relay
+			// refuses once the job it starts announces its own route here. That route is in the
+			// table by then, so asking the path once finds the job. Follow only another identity,
+			// so a path hands off at most once.
+			Err(err) if err.retry() == moq_net::Retry::Reroute => match origin.request("", None).await {
+				Ok(next) if next.info().identity != broadcast.info().identity => {
+					async { crate::fetch::fetch_group(&next.track(&track)?, start).await }.await
 				}
-			}
-			Err(err) => Err(err),
+				_ => Err(err),
+			},
+			result => result,
 		};
 		let group = match result {
 			Ok(group) => group,
@@ -1690,7 +1689,7 @@ mod tests {
 		.unwrap();
 		let cluster = cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap();
 
-		// A remote worker linked over an in-memory lite-07 session, publishing a prefix claim.
+		// A remote worker publishing a prefix claim.
 		let (worker_origin, worker_driver) = moq_net::origin::Producer::new(Default::default());
 		let worker_origin_task = tokio::spawn(moq_net::clock::run(worker_driver));
 		let claim = worker_origin.claim("job", Default::default()).unwrap();
@@ -1721,30 +1720,14 @@ mod tests {
 			held
 		});
 
-		let version: moq_net::Version = moq_net::ALPNS[0].parse().unwrap();
-		let mut config = moq_net::transport::memory::Config::default();
-		config.protocol = Some(version.alpn().to_string());
-		let (worker_link, relay_link) = moq_net::transport::memory::pair(config);
-
-		let relay_origin = cluster.origin.clone();
-		let relay_side = tokio::spawn(async move {
-			let handshake = moq_net::Server::new()
-				.with_versions(version.into())
-				.handshake(moq_net::clock::Instant::now(), relay_link)
-				.await
-				.unwrap();
-			let (_session, driver) = handshake.with_subscriber(relay_origin).ok().await.unwrap();
-			let _ = moq_net::clock::run(driver).await;
-		});
-		let (_worker_session, worker_session_driver) = moq_net::Client::new()
-			.with_versions(version.into())
-			.with_publisher(worker_origin.consume())
-			.connect(moq_net::clock::Instant::now(), worker_link)
-			.await
-			.unwrap();
-		let worker_side = tokio::spawn(async move {
-			let _ = moq_net::clock::run(worker_session_driver).await;
-		});
+		// The worker reaches the relay through another relay. A reset skips each link's
+		// latency, so a refusal of the claim's read sent before the job's route would beat it
+		// here, and the single ask on `Reroute` would find the claim again.
+		let mid = cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap();
+		let links = [
+			link(worker_origin.consume(), mid.origin.clone()).await,
+			link(mid.origin.consume(), cluster.origin.clone()).await,
+		];
 
 		let state = Builder::new(auth, cluster, certificates, Config::default())
 			.build()
@@ -1803,8 +1786,43 @@ mod tests {
 
 		worker.abort();
 		worker_origin_task.abort();
-		relay_side.abort();
-		worker_side.abort();
+		for (publisher, subscriber) in links {
+			publisher.abort();
+			subscriber.abort();
+		}
+	}
+
+	/// Link `publisher` to `subscriber` over an in-memory lite session with latency, returning
+	/// the tasks driving each side.
+	async fn link(
+		publisher: moq_net::origin::Consumer,
+		subscriber: moq_net::origin::Producer,
+	) -> (tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {
+		let version: moq_net::Version = moq_net::ALPNS[0].parse().unwrap();
+		let mut config = moq_net::transport::memory::Config::default();
+		config.protocol = Some(version.alpn().to_string());
+		config.latency = std::time::Duration::from_millis(50);
+		let (client_link, server_link) = moq_net::transport::memory::pair(config);
+		let server = tokio::spawn(async move {
+			let handshake = moq_net::Server::new()
+				.with_versions(version.into())
+				.handshake(moq_net::clock::Instant::now(), server_link)
+				.await
+				.unwrap();
+			let (_session, driver) = handshake.with_subscriber(subscriber).ok().await.unwrap();
+			let _ = moq_net::clock::run(driver).await;
+		});
+		let (session, driver) = moq_net::Client::new()
+			.with_versions(version.into())
+			.with_publisher(publisher)
+			.connect(moq_net::clock::Instant::now(), client_link)
+			.await
+			.unwrap();
+		let client = tokio::spawn(async move {
+			let _session = session;
+			let _ = moq_net::clock::run(driver).await;
+		});
+		(client, server)
 	}
 
 	#[tokio::test(start_paused = true)]
