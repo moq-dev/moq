@@ -127,13 +127,15 @@ impl Consumer {
 /// why the flags are not merely a read of the channels), and a wakeup for the
 /// per-source tasks, which have to react to a peer that drains and then goes quiet.
 ///
-/// Our own GOAWAY drains the session as the peer's does, so its routes rank as draining
-/// here too and readers move to a replacement's routes as they land. It has a flag of
-/// its own, since the peer's flag also catches a duplicate GOAWAY from the peer.
+/// Either side's GOAWAY ranks the session's routes as draining here, so readers move to a
+/// replacement's routes as they land. The two stay apart because only the peer's says
+/// anything about the peer: a route layer names the peer draining to the mesh on the peer's
+/// alone, and our own demotes the session's routes locally. The peer's flag also catches a
+/// duplicate GOAWAY from the peer.
 #[derive(Clone)]
 pub(crate) struct GoingAway {
 	/// Set once the peer's GOAWAY is recorded.
-	flag: Arc<AtomicBool>,
+	peer: Arc<AtomicBool>,
 	/// Set once this side sends its own.
 	sent: Arc<AtomicBool>,
 	received: Consumer,
@@ -144,34 +146,38 @@ impl GoingAway {
 	/// Mark the session as going away by the peer's GOAWAY, returning whether this was the
 	/// first time it sent one.
 	pub fn set(&self) -> bool {
-		!self.flag.swap(true, Ordering::AcqRel)
+		!self.peer.swap(true, Ordering::AcqRel)
 	}
 
 	/// Whether either side sent a GOAWAY.
 	pub fn is_set(&self) -> bool {
-		self.flag.load(Ordering::Acquire) || self.sent.load(Ordering::Acquire)
+		self.peer.load(Ordering::Acquire) || self.sent.load(Ordering::Acquire)
 	}
 
-	/// Poll for either side's GOAWAY, so a loop already polling other sources can
-	/// react to a draining session instead of waiting on a message it may never send.
+	/// Poll for the peer's GOAWAY, so a loop already polling other sources can react to a
+	/// draining peer instead of waiting on a message it may never send.
 	///
-	/// Stays `Ready` once set, so a caller must treat what it does in response as
-	/// idempotent rather than as an edge.
-	pub fn poll(&self, waiter: &kio::Waiter) -> Poll<()> {
-		// Presence only, rather than [`Consumer::poll`]: this stays ready for the rest
-		// of the session, and every wakeup of every per-source task would otherwise
-		// clone the URI just to throw it away.
-		let present = |state: &Option<Goaway>| match state {
+	/// Stays `Ready` once set.
+	pub fn poll_peer(&self, waiter: &kio::Waiter) -> Poll<()> {
+		Self::poll_present(&self.received.state, waiter)
+	}
+
+	/// Poll for this side's own GOAWAY. Stays `Ready` once sent.
+	pub fn poll_sent(&self, waiter: &kio::Waiter) -> Poll<()> {
+		Self::poll_present(&self.trigger, waiter)
+	}
+
+	/// Presence only, rather than [`Consumer::poll`]: this stays ready for the rest of the
+	/// session, and every wakeup of every per-source task would otherwise clone the URI just
+	/// to throw it away.
+	fn poll_present(state: &kio::Consumer<Option<Goaway>>, waiter: &kio::Waiter) -> Poll<()> {
+		match state.poll(waiter, |state| match &**state {
 			Some(_) => Poll::Ready(()),
 			None => Poll::Pending,
-		};
-		// A closed channel means the session closed without one: nothing is draining, and
-		// the caller's own loop is about to end on the same close.
-		if let Poll::Ready(Ok(())) = self.trigger.poll(waiter, |state| present(state)) {
-			return Poll::Ready(());
-		}
-		match self.received.state.poll(waiter, |state| present(state)) {
+		}) {
 			Poll::Ready(Ok(())) => Poll::Ready(()),
+			// The session closed without one: nothing is draining, and the caller's own loop
+			// is about to end on the same close.
 			Poll::Ready(Err(_)) | Poll::Pending => Poll::Pending,
 		}
 	}
@@ -207,7 +213,10 @@ impl Draining {
 	pub fn poll_changed(&self, waiter: &kio::Waiter, last: bool) -> Poll<bool> {
 		loop {
 			let stale = self.stale();
-			let now = self.going_away.poll(waiter).is_ready() || stale;
+			// Both polled, so each registers its wakeup.
+			let peer = self.going_away.poll_peer(waiter).is_ready();
+			let sent = self.going_away.poll_sent(waiter).is_ready();
+			let now = peer || sent || stale;
 			if now != last {
 				return Poll::Ready(now);
 			}
@@ -252,7 +261,7 @@ impl Default for GoingAway {
 		let received = kio::Producer::new(None);
 		let trigger = kio::Producer::new(None);
 		Self {
-			flag: Default::default(),
+			peer: Default::default(),
 			sent: Default::default(),
 			received: Consumer {
 				state: received.consume(),
@@ -366,7 +375,7 @@ impl Handle {
 		};
 		let sent = Arc::new(AtomicBool::new(false));
 		let going_away = GoingAway {
-			flag: Default::default(),
+			peer: Default::default(),
 			sent: sent.clone(),
 			received: consumer.clone(),
 			trigger: trigger.consume(),

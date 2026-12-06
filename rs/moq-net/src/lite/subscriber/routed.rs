@@ -826,6 +826,12 @@ impl Routed {
 		self.stream.goaway();
 	}
 
+	/// This side sent a GOAWAY: what the peer gave ranks below everything else here, while
+	/// the peer itself is named draining to nobody. Idempotent.
+	pub(in crate::lite) fn leave(&mut self) {
+		self.stream.leave();
+	}
+
 	/// The peer went unheard for twice its PING interval, or was heard again: what
 	/// it gave ranks below everything else while it is stale.
 	pub(in crate::lite) fn stale(&mut self, stale: bool) {

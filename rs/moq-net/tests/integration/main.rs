@@ -54,6 +54,7 @@ mod implementation;
 mod late_lower_group;
 mod late_tail_reader;
 mod lazy_discovery;
+mod leave_routes;
 mod mesh_sweep;
 mod mesh_withdraw;
 mod min_age_join;

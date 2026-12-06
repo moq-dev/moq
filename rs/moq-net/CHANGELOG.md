@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A session's own GOAWAY ranks its routes as draining locally, as the peer's does, so readers move to a replacement's routes as they land.
+- A session's own GOAWAY ranks that session's routes as draining locally, so readers move to a replacement's routes as they land. Unlike the peer's GOAWAY, it names nothing draining to a lite-07 mesh, so a successor session to the same peer ranks as usual.
 - Leaving the WebSocket fallback no longer aborts open subscriptions with `GoawayTimeout` when the preferred transport's handshake is slow: the fallback serves until its successor is established ([#10372](https://github.com/moq-dev/moq/issues/10372)).
 
 ## [0.3.10](https://github.com/moq-dev/moq/compare/moq-net-v0.3.9...moq-net-v0.3.10) - 2026-10-05
