@@ -292,24 +292,27 @@ async fn each_configured_token_reports_its_own_verdict() {
 }
 
 /// A dial the relay refuses for auth before any session, here with HTTP 401 to the WebSocket
-/// upgrade, answers the connection credential it carried, as the tokens' answer does.
+/// upgrade whose URL carried the credential (lite-06 has no SETUP token), answers that
+/// credential, as the tokens' answer does.
 #[tokio::test]
 async fn a_dial_refused_before_any_session_answers_its_credential() {
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let addr = listener.local_addr().unwrap();
+	let (sender, mut requests) = tokio::sync::mpsc::unbounded_channel();
 	tokio::spawn(async move {
 		while let Ok((mut stream, _)) = listener.accept().await {
 			let mut buf = [0; 1024];
-			let _ = stream.read(&mut buf).await;
+			let read = stream.read(&mut buf).await.unwrap_or(0);
+			sender.send(String::from_utf8_lossy(&buf[..read]).into_owned()).ok();
 			let _ = stream
 				.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 				.await;
 		}
 	});
 
-	let mut config = config("moq-lite-07", &["old"]);
+	let mut config = config("moq-lite-06", &["old"]);
 	config.config.websocket.delay = Some(Duration::ZERO.into());
 	let client = config.init(Default::default()).expect("failed to init client");
 	let connection = client.connect(format!("ws://{addr}/").parse::<url::Url>().unwrap());
@@ -328,4 +331,9 @@ async fn a_dial_refused_before_any_session_answers_its_credential() {
 		.await
 		.expect("the refusal was redialed")
 		.expect_err("the refusal ended the connection cleanly");
+	let request = requests.recv().await.expect("no upgrade arrived");
+	assert!(
+		request.contains("jwt=old"),
+		"the upgrade never carried the credential: {request}"
+	);
 }
