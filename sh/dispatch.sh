@@ -274,6 +274,10 @@ module text ''
 # The notice every kodecs-opus-linking artifact ships against the resolved kodecs-opus's.
 module opus_license '^(LICENSE-OPUS|Cargo\.(toml|lock)|sh/opus-license\.sh)$' \
     tools='cargo jq'
+# deny.toml alone can only move its bans, which `rs lint` runs on every Rust
+# diff, so it runs those rather than the Rust build.
+module deny '^deny\.toml$' \
+    tools='cargo cargo-deny'
 # No tracked `[patch]` or `paths` override: builds resolve what crates.io users get.
 module cargo_patch '(^|/)(Cargo\.toml|\.cargo/config(\.toml)?)$|^sh/cargo-patch\.py$' \
     tools='uv'
@@ -481,6 +485,7 @@ step() {
         check:migrate) [[ "$base" == --all ]] || run sh/migrate.sh "$base" ;;
         check:text) run sh/text.sh ;;
         check:opus_license) run sh/opus-license.sh ;;
+        check:deny) run just rs bans ;;
         check:cargo_patch) run uv run --no-project --python '>=3.11' python sh/cargo-patch.py ;;
         check:coverage_tables)
             run uv run --no-project python sh/js/install.py frozen
