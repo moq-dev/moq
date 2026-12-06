@@ -33,4 +33,4 @@ ran and what they cover.
 
 ## Required
 
-- [m1](/quest/m1/README.md) - finish this cycle's additive work before repeating the audit
+- [Release cut](/quest/m3/release/cut.md) - the release in flight ships before this run starts
