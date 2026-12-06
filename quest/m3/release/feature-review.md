@@ -119,6 +119,11 @@ ones that change this repository. A third interim pass on 2026-12-04 judged
 the 47 first-parent commits through
 [`b0205e40a2`](https://github.com/moq-dev/moq/commit/b0205e40a20cc13829bcb27f2934605775f4fd5c)
 and re-read the open m2 PRs against #10492's settled shape (`finish`/`finish_at`
-plus a hard-stop `abort(err)`, no cutoff). Before the cut, judge only
-first-parent commits after `b0205e40a2` through the candidate, in every
-milestone, including whatever those PRs land as.
+plus a hard-stop `abort(err)`, no cutoff). The final delta on 2026-12-05
+judged the 93 first-parent commits through
+[`c945b3832f`](https://github.com/moq-dev/moq/commit/c945b3832f486935a5f89be12ff649f6ff088423),
+including [moq-dev/moq#10616](https://github.com/moq-dev/moq/pull/10616), which
+deleted producer `abort(err)`: no landed line needs a cut decision, and its
+follow-ups are issues. Before the cut, judge only first-parent commits after
+`c945b3832f` through the candidate, including what
+[moq-dev/moq#10682](https://github.com/moq-dev/moq/pull/10682) lands as.
