@@ -116,9 +116,14 @@ changes landed: V4L2 in the Linux UniFFI and C artifacts
 interim delta through
 [b0205e40a2](https://github.com/moq-dev/moq/commit/b0205e40a20cc13829bcb27f2934605775f4fd5c)
 (2026-12-04) found no feature change: the kodecs bumps add no crate, and the
-new `wgc` recipe uses existing features. What remains is re-checking the
-landings after b0205e40a2 through the release candidate, including what the
-open m2 PRs land as.
+new `wgc` recipe uses existing features. The final delta through
+[ee835bbcde](https://github.com/moq-dev/moq/commit/ee835bbcde) (2026-12-05,
+including [moq-dev/moq#10616](https://github.com/moq-dev/moq/pull/10616))
+found none either: moq-archive's new `fuzz` is a harness hook, moq-loc folded
+into moq-mux with no feature, and moq-tokio dropped its `kongest/lab`
+dev-dependency. What remains is re-checking the landings after ee835bbcde
+through the release candidate, including what
+[moq-dev/moq#10682](https://github.com/moq-dev/moq/pull/10682) lands as.
 
 ## Related
 
