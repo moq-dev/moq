@@ -658,8 +658,6 @@ impl kio::Task for PresentToken {
 				stream.writer.abort(&Error::Stream(crate::StreamError::Cancel));
 			}
 			let err = match err {
-				// An oversized reply this side refused to read is the peer's fault, not a refusal.
-				Error::Stream(crate::StreamError::FrameTooLarge) => err,
 				// A peer that predates AUTH resets a stream type it does not know, and one
 				// that takes no tokens in band refuses the same way: either way, before any
 				// reply, this token earns nothing here.

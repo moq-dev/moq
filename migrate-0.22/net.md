@@ -97,7 +97,7 @@ Rewrites:
 
 - "A bounded subscription ends once its ranges are read": names `Range::groups(n..)`, `delay.max`, and a `max_delay: None` reader, none of which shipped, and [#9686](https://github.com/moq-dev/moq/pull/9686) removed the one-second wait on local tracks. Replace "A reader that wants to widen its ranges later keeps one open, such as `Range::groups(n..)`, and narrows its reads with `with_range`, whose cap never ends a read." with:
 
-  > A reader that wants to widen its ranges later keeps one open (`end: None`), and narrows its reads with `Subscriber::with_range`, whose cap never ends a read.
+  > A reader that wants to widen its ranges later keeps one open (`end: None`), and skips groups it already read by filtering `group.start` in its read loop.
 
   replace "A missing group the live feed may still deliver is waited for at most one second ... until the track ended." (two sentences) with:
 
@@ -243,12 +243,12 @@ Rewrites:
   > | `origin::Consumer::routed(path)`, then `request_broadcast(path)` | `follow(path, None)?.available().await` |
   > | `origin::Consumer::routed(path)` to read the `Route` | `announced()`, keeping the `announce::Event::Present` whose `prefix` is the path |
   >
-  > `request(path, identity)` resolves one publisher identity. It owns the discovery of its path and retries as the routes covering the path change, so it no longer fails at once when no route covers the path yet: it fails with `Error::Unroutable` only once discovery has synced with no covering route.
+  > `request(path, identity)` resolves one publisher identity. It owns the discovery of its path and retries as the routes covering the path change, so it no longer fails at once when no route covers the path yet: it fails with `Error::Stream(StreamError::Unroutable)` only once discovery has synced with no covering route.
   > Drop a `routed` wait or an `announced()` stream held only so a request could resolve.
   > A selected handler's explicit refusal, including a dropped `origin::Request`, is final; a request no longer waits for the routes to move after one.
   > `follow(path, identity)` returns an `origin::Following`, whose `available()` yields the broadcast each identity serving the path in turn.
   > `Requesting` is the owned task `request` returns: `Requesting::is_queued` is gone, and `poll_ok` takes `&mut self`.
-  > A route updated to another identity refuses the requests its handler still holds with `Unroutable`.
+  > A route updated to another identity refuses the requests its handler still holds with `StreamError::Unroutable`.
 
 - "Request handlers are `requests()` ([#6752](https://github.com/moq-dev/moq/pull/6752))": the origin half is overturned ([#7806](https://github.com/moq-dev/moq/pull/7806), [#8292](https://github.com/moq-dev/moq/pull/8292)). Replace its body with:
   > Rename `broadcast::Producer::dynamic()`, `track::Producer::dynamic()`, and `track::Request::dynamic()` to `requests`, and their handles `broadcast::Dynamic` and `track::Dynamic` to `broadcast::Requests` and `track::Requests`.
@@ -433,11 +433,9 @@ Rewrites:
 
 - "IETF whole-group FETCH answers name the requested group ([#6199](https://github.com/moq-dev/moq/issues/6199))": drafts 14 through 17 are gone. Replace "On moq-transport drafts 14 through 18" with "On moq-transport draft 18".
 
-- "Ranges filter each subscriber's reads (#5929)": `set_groups` is `with_range` ([#6138](https://github.com/moq-dev/moq/pull/6138)). Replace its last sentence with:
-  > Once a track finishes, a subscriber with nothing left under its `with_range` cap ends rather than waiting for the cap to rise; raise it before the track finishes to read past it.
+- "Ranges filter each subscriber's reads (#5929)": drop its last sentence. `set_groups` became `with_range` ([#6138](https://github.com/moq-dev/moq/pull/6138)), which is crate-private since [#10682](https://github.com/moq-dev/moq/pull/10682).
 
-- "`largest()` reports only upstream state, within a reader's `set_groups` bounds": `set_groups` is `with_range` ([#6138](https://github.com/moq-dev/moq/pull/6138)). Rename the heading to "`largest()` reports only upstream state, within a reader's `with_range` bounds", replace each `set_groups` in the body with `with_range`, and replace the last line with:
-  > To read the track's edge from a capped reader, lift the cap with `with_range(floor..)` first.
+- "`largest()` reports only upstream state, within a reader's `set_groups` bounds": rename the heading to "`largest()` reports only upstream state" and drop the `set_groups` bounds from the body: `set_groups` became `with_range` ([#6138](https://github.com/moq-dev/moq/pull/6138)), which is crate-private since [#10682](https://github.com/moq-dev/moq/pull/10682).
 
 - "A client session asks only about what its readers watch (#6165)": `origin::Producer::peer()` and `upstream()` are `with_link(origin::Link::Peer)` and `with_link(origin::Link::Upstream)` ([#6470](https://github.com/moq-dev/moq/pull/6470)). Replace "a client fed into a `Producer::peer` or `Producer::upstream` handle" with "a client fed into an origin handle `with_link(origin::Link::Peer)` or `with_link(origin::Link::Upstream)`", and "should feed its client session `origin.upstream()` (or `peer()`)" with "should feed its client session `origin.with_link(origin::Link::Upstream)` (or `Link::Peer`)".
 
@@ -511,19 +509,17 @@ Writing a timed frame below its group's previous frame fails with `Error::Timest
 
 `track::Position` is `#[non_exhaustive]`: replace a `Position { group, frame }` literal with `Position::new(group, frame)`, or `Position::group(group)` for a group's first frame.
 `Position::after`, `after_group`, and `group_end` are removed: `after(g, f)` is `Position::new(g, f + 1)`, and `after_group(g)` is `Position::group(g + 1)`.
-`group_end()` bounded a reader's groups; pass `..g` to `with_range` where it gave `Bound::Excluded(g)` (frame 0), else `..=g`.
+`group_end()` bounded a reader's groups; end the subscription's range at the last group to read (`Range::with_end`) instead.
 
 #### `set_groups` and `set_frames` are `with_range` ([#6138](https://github.com/moq-dev/moq/pull/6138))
 
-`track::Subscriber::set_groups` and `track::Ordered::set_groups` are replaced by the consuming `track::Subscriber::with_range(range) -> Self`, and `group::Consumer::set_frames` by `group::Consumer::with_range`. Rebind the reader, and bound an ordered read on its subscriber before calling `ordered()`.
-Both bounds now assign: an omitted start is group 0, where `set_groups` kept the floor, so pass the floor you want to keep. To lift a capped reader's cap, use `with_range(floor..)` (was `set_groups(..)`).
+`track::Subscriber::set_groups` and `track::Ordered::set_groups` are removed; nothing public narrows a reader in place ([#10682](https://github.com/moq-dev/moq/pull/10682) made their `with_range` replacement crate-private). To change what is requested, set the subscription's `ranges` (`update`); to skip groups already read, filter `group.start` in the read loop. `group::Consumer::set_frames` is `group::Consumer::with_range`.
 
 ```rust
 // Before
 subscriber.set_groups(5..);
 // After
-let subscriber = subscriber.with_range(5..);
-let ordered = subscriber.with_range(5..).ordered();
+subscriber.update(track::Subscription::from(track::Start::Time(5)))?;
 ```
 
 #### A backlog is read newest first ([#9529](https://github.com/moq-dev/moq/pull/9529))
