@@ -315,7 +315,10 @@ case "$action" in
         if [[ "$fail" -eq 0 ]] && wants moq-net; then just rs net-fuzz || fail=1; fi
         # kuic's receive loop drops no decoded `Frame` outside unwinding, a MIR
         # property that its dependencies can change too (a field gaining drop glue).
-        if [[ "$fail" -eq 0 && "$action" == lint ]] && wants kuic; then just rs frame-drop || fail=1; fi
+        # Matched as a whole name, since `wants` takes `kuic-sock` for kuic.
+        if [[ "$fail" -eq 0 && "$action" == lint ]] && [[ "$packages" == ALL || " $names" == *" kuic "* ]]; then
+            just rs frame-drop || fail=1
+        fi
         # Every C caller still matches libmoq's generated header. rs/libmoq/build.rs
         # generates moq.h from rs/libmoq/src alone, so transitive upstream edits
         # cannot alter the header (and `test rs` still compiles libmoq against them).

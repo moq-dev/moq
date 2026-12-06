@@ -199,6 +199,8 @@ class SelectTest(unittest.TestCase):
         # Only the lint phase runs it, and only with kuic selected.
         self.assertNotIn("rs frame-drop", self.selected("rs/kuic/src/frame.rs", action="test"))
         self.assertNotIn("rs frame-drop", self.selected("rs/moq-auth/src/lib.rs"))
+        # kuic-sock's name contains kuic's, but kuic does not depend on it.
+        self.assertNotIn("rs frame-drop", self.selected("rs/kuic-sock/src/lib.rs"))
 
     def test_gate_compiles_c_callers_against_libmoq(self):
         # libmoq, the C callers' own inputs, and workspace-wide changes.
