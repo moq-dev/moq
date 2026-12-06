@@ -540,10 +540,14 @@ here, rather than as a separate quest):
     that claimant, which may keep it off a warm copy.
 
 Public API: report any relay configuration added, such as a warm cost per
-link. Wire, in the first wip version after lite-07 as decided 2026-11-20:
-an advert on the announce stream carrying an Instance's offer,
-path, mark, and rank, and its withdrawal, in order with the route messages
-there; a rank on the SUBSCRIBE and a message updating it; the same offer,
+link. Wire, originally targeting the first wip version after lite-07 as decided
+2026-11-20, and retargeted 2026-12-06 (maintainer, `/quest-plan` on
+[kixel-net](/quest/m3/kixel-net/moq-service.md)) to `kixel-01-wip` since
+`moq-lite-08-wip` strips relay routing:
+an opt-in multicast-demand advert on Kixel's Route Stream carrying an Instance's
+offer, path, mark, and rank, and its withdrawal, in order with the route messages
+there (keeping Kixel's core unicast FIB media-agnostic); a rank on the MoQ
+service's `SUBSCRIBE` and a message updating it; the same offer,
 path, mark, and rank on the subscribe answer and its updates; and, with the
 later step, a query naming an Instance, answered once with an offer, path,
 mark, and rank or none. A rank is a route cost and a Node ID. Nothing
@@ -551,7 +555,7 @@ lite-07 freezes changes.
 
 ## Waiting
 
-- Maintainer: once the deployment routes by latency link costs, whether to accept the warm discount's trade and build the port for the first wip version after the lite-07 cut, or drop it. Measured on the deployment's graph under latency costs: 20% fewer backbone link-groups at +7 to 21% mean reader latency with a warm price at a third of the cold, and 2% without one. Done when the answer is recorded in this Plan.
+- Maintainer: once the deployment routes by latency link costs, whether to accept the warm discount's trade and build the port on `kixel-01-wip` after the lite-07 cut, or drop it. Measured on the deployment's graph under latency costs: 20% fewer backbone link-groups at +7 to 21% mean reader latency with a warm price at a third of the cold, and 2% without one. Done when the answer is recorded in this Plan.
 
 ## Required
 

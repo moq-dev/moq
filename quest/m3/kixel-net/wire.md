@@ -12,7 +12,7 @@ Decided 2026-12-06 (maintainer, `/quest-plan`):
 - ✅ Wire work targets `0.23` in `m3` (gated on `version.json` `phase = "wire"` after the `0.22.0` post-cut re-split).
 
 Steps:
-- Write `drafts/draft-lcurley-kixel.md` specifying `kixel-01-wip` framing, unified `SETUP` parameters (`Node ID`, `Cost`, `Priority`, `Token`, service capability negotiation), `AUTH`, `GOAWAY`, `PROBE`, Kixel Route Stream messages and strict `PROTOCOL_VIOLATION` bounds, and stream-type/datagram-context partitioning across services.
+- Write `drafts/draft-lcurley-kixel.md` specifying `kixel-01-wip` framing, unified `SETUP` parameters (`Node ID`, `Cost`, `Priority`, `Token`, service capability negotiation), `AUTH` (with separate prefix grant scopes for multicast `publish`/`subscribe` vs. unicast `dial`/`accept` so media viewer tokens never implicitly authorize unicast traffic), `GOAWAY`, `PROBE`, Kixel Route Stream messages and strict `PROTOCOL_VIOLATION` bounds, and stream-type/datagram-context partitioning across services.
 - Implement the `kixel-01-wip` link driver, codec, fuzzer targets, and pluggable service dispatch interface in `rs/kixel-net` (both routing-node mode and non-forwarding edge/claims-only mode).
 - Implement `@kixel/net` in `js/kixel-net` supporting `kixel-01-wip` edge/claims-only sessions over WebTransport and `qmux` WebSockets, with service dispatch hooks for `@moq/net` and unicast streams/datagrams.
 - Add Rust<->Rust and Rust<->JS interop and codec fuzz tests exercising 0-extra-RTT optimistic stream opening, auth re-grants, `DEAD`/`DRAIN`, and malformed input bounds. Run `just check`, `just drafts check`, and `just test interop --all`.

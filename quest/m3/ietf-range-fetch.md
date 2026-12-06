@@ -168,3 +168,4 @@ Public API: none. Wire: none (existing messages only).
 ## Related
 
 - [Restore single-group moq-transport FETCH serving in js/net](/quest/m3/ietf-js-fetch.md) - restores single-group FETCH serving in JavaScript
+- [Remove moq-cluster](/quest/m3/kixel-net/drop-moq-cluster.md) - once `moq-cluster` drops in `0.23` wire phase, `moq-transport` becomes edge-only (single-hop `moq-transport` upstream range `FETCH` proxying stays, while relay-to-relay `moq-transport` clustering is removed)

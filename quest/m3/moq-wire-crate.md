@@ -12,6 +12,8 @@ Decided 2026-11-28 (maintainer, `/quest-plan` 100x faster):
 
 - `moq-net` split: ✅ keep `moq-net` as the data model and move wire/session (`lite/`, `ietf/`, wire routing adapters, `Client`, `Server`, `Driver`, `Session`) up into `moq-wire` behind `moq-tokio` and `moq-uring` (rejected: extracting `moq-api` below `moq-net` with re-exports; 5-crate split `model`/`lite`/`ietf`/`route`/`moq-net`; keeping `moq-net` as one crate).
 
+Decided 2026-12-06 (maintainer, `/quest-plan` on [kixel-net](/quest/m3/kixel-net/README.md)): ✅ supersedes the `route::Node`, `transport`, `auth`, and `goaway` placement above. [Extract kixel-net](/quest/m3/kixel-net/extract.md) and [single-session moq-net](/quest/m3/kixel-net/single-session.md) run first, moving `Path`, `Identity`, `Prefixes`, `transport`, `auth`, `goaway`, `probe`, and `route/` down into `rs/kixel-net` below `moq-net` (with re-exports in `moq-net`). This quest then moves only the MoQ wire/session engines (`lite/`, `ietf/`, `Client`, `Server`, `Driver`, `Session`, `discovery.rs`, and wire `coding/`) up into `rs/moq-wire`, yielding a clean 3-crate stack (`kixel-net` -> `moq-net` -> `moq-wire`).
+
 Baseline (2026-11-28 workspace import audit):
 
 - ~25 workspace crates (`hang`, `moq-mux`, `moq-video`, `moq-audio`, `moq-transcode`, `moq-hls`, `moq-archive`, `moq-json`, `moq-e2ee`, `moq-rtmp`, `moq-rtsp`, `moq-srt`, `moq-webrtc`, `moq-gst`, `moq-bench`, `moq-boy`, `qmux`, etc.) depend on `moq-net` in production code for the data model (`origin`, `broadcast`, `track`, `group`, `frame`, `announce`, `time`, `bandwidth`, `Error`, `varint`).
@@ -33,6 +35,7 @@ Public API: breaking move of `Client`, `Server`, `Session`, `Driver`, `ALPNS`, `
 
 - [Release cut](/quest/m3/release/cut.md) - `0.22.0` ships before this breaking crate split starts
 - [Split moq-net unit tests out of rs/moq-net/src](/quest/m3/split-moq-net-tests.md) - extract the 240k LOC of inline unit tests first so moving wire/session code is clean
+- [Single-session moq-net](/quest/m3/kixel-net/single-session.md) - extracts `kixel-net` below `moq-net` and decouples `Session` before moving MoQ wire/session engines up into `moq-wire`
 
 ## Related
 

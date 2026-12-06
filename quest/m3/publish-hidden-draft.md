@@ -8,7 +8,7 @@
 
 Decided 2026-12-06 (maintainer, `/quest-plan` on [kixel-net](/quest/m3/kixel-net/README.md)): ✅ publish `draft-lcurley-moq-hidden-00` only and drop `draft-lcurley-moq-socket-00` from IETF submission, since native `kixel-net` `stream`/`datagram` forwarding replaces TCP/UDP-over-MoQ across Kixel relays (rejected: submitting `draft-lcurley-moq-socket-00` alongside `draft-lcurley-moq-hidden-00`).
 
-The draft already builds and checks from `drafts/` like the others. Submit it with `nix develop --command just drafts publish moq-hidden 00 <email>` and click the confirmation link the datatracker emails, then delete this quest.
+The draft already builds and checks from `drafts/` like the others. Submit it with `nix develop --command just drafts publish draft-lcurley-moq-hidden 00 <email>` and click the confirmation link the datatracker emails, then delete this quest.
 
 ## Waiting
 
