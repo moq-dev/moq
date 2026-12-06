@@ -1,0 +1,114 @@
+{
+  "clips": [
+    {
+      "name": "constant",
+      "content": "one flat color; every pop ratio grades against its floored divisor",
+      "synthetic": "color=c=0x4a6f8c:s=1280x720:r=30",
+      "width": 1280,
+      "height": 720,
+      "rate": "30:1",
+      "frames": 300,
+      "step": 4
+    },
+    {
+      "name": "screen",
+      "content": "a still screen: flat panels, hard edges, and rows of text-like dashes",
+      "synthetic": "color=c=0xf4f4f4:s=1280x720:r=30,drawgrid=x=260:y=60:w=1000:h=16:t=3:c=0x404040@0.8,drawgrid=x=0:y=0:w=37:h=1280:t=6:c=0xf4f4f4,drawbox=x=0:y=0:w=1280:h=48:c=0x202830:t=fill,drawbox=x=0:y=48:w=240:h=672:c=0xe2e6ea:t=fill,drawbox=x=20:y=80:w=200:h=24:c=0x3060c0:t=fill,drawbox=x=300:y=520:w=420:h=160:c=0x3a7d44:t=fill",
+      "width": 1280,
+      "height": 720,
+      "rate": "30:1",
+      "frames": 300,
+      "step": 4
+    },
+    {
+      "name": "zoom",
+      "content": "a continuous fractal zoom: detail moving everywhere at once",
+      "synthetic": "mandelbrot=s=1280x720:r=30",
+      "width": 1280,
+      "height": 720,
+      "rate": "30:1",
+      "frames": 300
+    },
+    {
+      "name": "fade",
+      "content": "a test pattern fading in from and out to black",
+      "synthetic": "testsrc2=s=1280x720:r=30,fade=t=in:st=0:d=4,fade=t=out:st=6:d=4",
+      "width": 1280,
+      "height": 720,
+      "rate": "30:1",
+      "frames": 300
+    },
+    {
+      "name": "sintel-face",
+      "content": "talking head: a close-up face in low light",
+      "open": {
+        "url": "https://corpus.moq.dev/sintel-face.mkv",
+        "sha256": "ed5bda4a27081a86dccf498e4f2cdddb44c2a86e012d67ddcb05cb6c2c3c24f8",
+        "license": "CC-BY-3.0",
+        "attribution": "Sintel, (c) copyright Blender Foundation | durian.blender.org",
+        "upstream": {
+          "url": "https://download.blender.org/durian/movies/Sintel.2010.1080p.mkv",
+          "start": "00:01:55"
+        }
+      },
+      "width": 1280,
+      "height": 720,
+      "rate": "24:1",
+      "frames": 240
+    },
+    {
+      "name": "sintel-fight",
+      "content": "high motion: a sword fight in falling snow",
+      "open": {
+        "url": "https://corpus.moq.dev/sintel-fight.mkv",
+        "sha256": "6188f72d22e5cc65738626045ec0f7bc27ddbde16a02596620fa40dfca44a610",
+        "license": "CC-BY-3.0",
+        "attribution": "Sintel, (c) copyright Blender Foundation | durian.blender.org",
+        "upstream": {
+          "url": "https://download.blender.org/durian/movies/Sintel.2010.1080p.mkv",
+          "start": "00:07:05"
+        }
+      },
+      "width": 1280,
+      "height": 720,
+      "rate": "24:1",
+      "frames": 240
+    },
+    {
+      "name": "sintel-dissolve",
+      "content": "dissolves between shots",
+      "open": {
+        "url": "https://corpus.moq.dev/sintel-dissolve.mkv",
+        "sha256": "e76ae4c7899fe06b70ac439db848bc03993e81e66f76cb92bca37851fab03e84",
+        "license": "CC-BY-3.0",
+        "attribution": "Sintel, (c) copyright Blender Foundation | durian.blender.org",
+        "upstream": {
+          "url": "https://download.blender.org/durian/movies/Sintel.2010.1080p.mkv",
+          "start": "00:05:55"
+        }
+      },
+      "width": 1280,
+      "height": 720,
+      "rate": "24:1",
+      "frames": 240
+    },
+    {
+      "name": "sintel-credits",
+      "content": "scrolling text over a textured background",
+      "open": {
+        "url": "https://corpus.moq.dev/sintel-credits.mkv",
+        "sha256": "2590eddf2efb9d15d7b4f25945abe47a9dc5c26f64aadc08378e18c3b13aa729",
+        "license": "CC-BY-3.0",
+        "attribution": "Sintel, (c) copyright Blender Foundation | durian.blender.org",
+        "upstream": {
+          "url": "https://download.blender.org/durian/movies/Sintel.2010.1080p.mkv",
+          "start": "00:13:15"
+        }
+      },
+      "width": 1280,
+      "height": 720,
+      "rate": "24:1",
+      "frames": 240
+    }
+  ]
+}
