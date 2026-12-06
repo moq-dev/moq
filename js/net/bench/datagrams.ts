@@ -36,13 +36,13 @@ async function burst(tracks: number, readers: number): Promise<number> {
 	const producers = Array.from({ length: tracks }, () => new Producer("bench", {}));
 	const consumers = producers.map((producer) => Array.from({ length: readers }, () => producer.consume()));
 	const start = performance.now();
-	for (const [index, producer] of producers.entries()) {
+	for (const producer of producers)
 		for (let i = 0; i < BURST; i++) producer.write({ timestamp: Timestamp.unscaled(i), payload: empty });
-		// Round-robin, so the last reader releases one datagram per read.
-		for (let i = 0; i < BURST; i++)
-			for (const consumer of consumers[index])
+	// Every track full, drained round-robin, so each track's last reader releases one datagram per read.
+	for (let i = 0; i < BURST; i++)
+		for (const row of consumers)
+			for (const consumer of row)
 				if ((await consumer.recv())?.timestamp.value !== i) throw new Error("missing datagram");
-	}
 	const elapsed = performance.now() - start;
 	for (const producer of producers) producer.finish();
 	for (const row of consumers) for (const consumer of row) consumer.close();

@@ -34,11 +34,9 @@
 //!   which need not answer a name it doesn't serve.
 
 use std::{
+	cell::RefCell,
 	collections::VecDeque,
-	sync::{
-		Arc,
-		atomic::{AtomicUsize, Ordering},
-	},
+	sync::Arc,
 	task::{Poll, ready},
 	time::Duration,
 };
@@ -106,9 +104,8 @@ struct Stored {
 	/// two payloads at one timestamp stay distinct under it. `None` from a producer.
 	wire: Option<u64>,
 	/// How many consumers have yet to read it: those live when it was written, plus clones
-	/// since of one that had not read it. Only touched under the state's lock; atomic so a
-	/// read counts down without marking the state modified, which would wake every consumer.
-	unread: AtomicUsize,
+	/// since of one that had not read it.
+	unread: usize,
 	/// When it was written, which [`MAX_AGE`] counts from.
 	written: Instant,
 }
@@ -177,11 +174,10 @@ impl Info {
 struct State {
 	// `None` while a request waits for a handler to accept it.
 	info: Option<Info>,
-	buffer: VecDeque<Stored>,
-	// What `buffer` holds, by [`Stored::cost`].
-	bytes: usize,
-	// The absolute index of `buffer[0]`, so consumers keep a cursor past what was dropped.
-	offset: u64,
+	// Behind a `RefCell` under the state's lock, so a read can count down and drop what
+	// nobody has left to read without marking the state modified, which would wake every
+	// parked consumer: dropping held datagrams never gives one something to read.
+	held: RefCell<Held>,
 	// Set once the track ends: `Ok` for a finish.
 	end: Option<Result<()>>,
 	// Live producer-side handles: producers and an unanswered request.
@@ -192,7 +188,68 @@ struct State {
 	listed: Option<broadcast::Unlist>,
 }
 
+/// The datagrams some consumer has yet to read.
+#[derive(Default)]
+struct Held {
+	buffer: VecDeque<Stored>,
+	// What `buffer` holds, by [`Stored::cost`].
+	bytes: usize,
+	// The absolute index of `buffer[0]`, so consumers keep a cursor past what was dropped.
+	offset: u64,
+}
+
+impl Held {
+	/// The absolute index one past the newest held datagram.
+	fn end(&self) -> u64 {
+		self.offset + self.buffer.len() as u64
+	}
+
+	/// Drop the oldest datagrams every consumer has read or that expired, then the oldest
+	/// over the budget, though never the newest.
+	fn trim(&mut self, now: Instant) {
+		while let Some(oldest) = self.buffer.front() {
+			let gone = oldest.unread == 0 || oldest.expired(now);
+			if !gone && (self.bytes <= MAX_BUFFERED_BYTES || self.buffer.len() == 1) {
+				break;
+			}
+			let dropped = self.buffer.pop_front().expect("not empty");
+			self.bytes -= dropped.cost();
+			self.offset += 1;
+		}
+	}
+
+	/// Count a consumer at `cursor` in (`add`) or out of the held datagrams it has yet to read.
+	fn count_unread(&mut self, cursor: u64, add: bool) {
+		let start = cursor.saturating_sub(self.offset) as usize;
+		for stored in self.buffer.iter_mut().skip(start) {
+			match add {
+				true => stored.unread += 1,
+				false => stored.unread -= 1,
+			}
+		}
+	}
+
+	/// Drop what is buffered: nobody can read it any more. A consumer joining later starts
+	/// past it, so this holds for an ended track once its last consumer leaves.
+	fn release(&mut self) {
+		self.offset = self.end();
+		self.buffer.clear();
+		self.bytes = 0;
+	}
+
+	/// Whether a consumer at `cursor` has a datagram to read at `now`: past what was dropped,
+	/// it reads the oldest one still held that has not expired. Datagrams are held in write
+	/// order, so the newest is the last to expire.
+	fn has_next(&self, cursor: u64, now: Instant) -> bool {
+		self.end() > cursor && self.buffer.back().is_some_and(|newest| !newest.expired(now))
+	}
+}
+
 impl State {
+	fn has_next(&self, cursor: u64, now: Instant) -> bool {
+		self.held.borrow().has_next(cursor, now)
+	}
+
 	fn closed(&self) -> Result<()> {
 		match &self.end {
 			None => Ok(()),
@@ -211,37 +268,13 @@ impl State {
 		let stored = Stored {
 			datagram,
 			wire,
-			unread: AtomicUsize::new(readers),
+			unread: readers,
 			written: now,
 		};
-		self.bytes += stored.cost();
-		self.buffer.push_back(stored);
-		self.trim(now);
-	}
-
-	/// Drop the oldest datagrams every consumer has read or that expired, then the oldest
-	/// over the budget, though never the newest.
-	fn trim(&mut self, now: Instant) {
-		while let Some(oldest) = self.buffer.front() {
-			let gone = oldest.unread.load(Ordering::Relaxed) == 0 || oldest.expired(now);
-			if !gone && (self.bytes <= MAX_BUFFERED_BYTES || self.buffer.len() == 1) {
-				break;
-			}
-			let dropped = self.buffer.pop_front().expect("not empty");
-			self.bytes -= dropped.cost();
-			self.offset += 1;
-		}
-	}
-
-	/// Count a consumer at `cursor` in (`add`) or out of the held datagrams it has yet to read.
-	fn count_unread(&self, cursor: u64, add: bool) {
-		let start = cursor.saturating_sub(self.offset) as usize;
-		for stored in self.buffer.iter().skip(start) {
-			match add {
-				true => stored.unread.fetch_add(1, Ordering::Relaxed),
-				false => stored.unread.fetch_sub(1, Ordering::Relaxed),
-			};
-		}
+		let held = self.held.get_mut();
+		held.bytes += stored.cost();
+		held.buffer.push_back(stored);
+		held.trim(now);
 	}
 
 	/// End the track, returning its listing to withdraw once this lock is released, since
@@ -257,25 +290,9 @@ impl State {
 		let unread = end.is_err() || self.priorities.is_empty();
 		self.end = Some(end);
 		if unread {
-			self.release();
+			self.held.get_mut().release();
 		}
 		self.listed.take().map(|listed| listed.finished(finished))
-	}
-
-	/// Drop what is buffered: nobody can read it any more. A consumer joining later starts
-	/// past it, so this holds for an ended track once its last consumer leaves.
-	fn release(&mut self) {
-		self.offset += self.buffer.len() as u64;
-		self.buffer.clear();
-		self.bytes = 0;
-	}
-
-	/// Whether a consumer at `cursor` has a datagram to read at `now`: past what was dropped,
-	/// it reads the oldest one still held that has not expired. Datagrams are held in write
-	/// order, so the newest is the last to expire.
-	fn has_next(&self, cursor: u64, now: Instant) -> bool {
-		self.offset + (self.buffer.len() as u64) > cursor
-			&& self.buffer.back().is_some_and(|newest| !newest.expired(now))
 	}
 
 	fn priority(&self) -> Option<i8> {
@@ -602,7 +619,7 @@ impl Consumer {
 			return None;
 		}
 		let slot = guard.priorities.insert(priority);
-		let cursor = guard.offset + guard.buffer.len() as u64;
+		let cursor = guard.held.get_mut().end();
 		drop(guard);
 		Some(Self {
 			name,
@@ -616,10 +633,7 @@ impl Consumer {
 
 	fn ended(name: Arc<str>, state: &kio::Shared<State>) -> Self {
 		// Past what a finish left buffered, which is for the consumers already reading.
-		let cursor = {
-			let state = state.read();
-			state.offset + state.buffer.len() as u64
-		};
+		let cursor = state.read().held.borrow().end();
 		Self {
 			name,
 			state: state.clone(),
@@ -691,20 +705,25 @@ impl Consumer {
 			return Poll::Ready(end.map(|()| None));
 		}
 		// Skip what expired; one remains, since the newest has not. Only a consumer with a slot
-		// counts in, and counts out of each datagram it passes; the next mutation drops what
-		// nobody has left to read.
-		let mut index = self.cursor.max(state.offset);
-		let stored = loop {
-			let stored = &state.buffer[(index - state.offset) as usize];
+		// counts in, and counts out of each datagram it passes, dropping what nobody has left
+		// to read through the shared borrow, which wakes nobody.
+		let mut held = state.held.borrow_mut();
+		let mut index = self.cursor.max(held.offset);
+		let (datagram, wire) = loop {
+			let offset = held.offset;
+			let stored = &mut held.buffer[(index - offset) as usize];
 			if self.slot.is_some() {
-				stored.unread.fetch_sub(1, Ordering::Relaxed);
+				stored.unread -= 1;
 			}
 			if !stored.expired(now) {
-				break stored;
+				break (stored.datagram.clone(), stored.wire);
 			}
 			index += 1;
 		};
-		let (datagram, wire) = (stored.datagram.clone(), stored.wire);
+		if self.slot.is_some() {
+			held.trim(now);
+		}
+		drop(held);
 		drop(state);
 		self.cursor = index + 1;
 		if !self.delegated {
@@ -732,7 +751,7 @@ impl Consumer {
 	pub(crate) fn observe(&self) -> Self {
 		let slot = self.slot.map(|_| {
 			let mut state = self.state.lock();
-			state.count_unread(self.cursor, true);
+			state.held.get_mut().count_unread(self.cursor, true);
 			state.priorities.insert(None)
 		});
 		Self {
@@ -756,7 +775,7 @@ impl Clone for Consumer {
 	fn clone(&self) -> Self {
 		let slot = self.slot.map(|slot| {
 			let mut state = self.state.lock();
-			state.count_unread(self.cursor, true);
+			state.held.get_mut().count_unread(self.cursor, true);
 			let priority = state.priorities[slot];
 			state.priorities.insert(priority)
 		});
@@ -776,8 +795,9 @@ impl Drop for Consumer {
 		if let Some(slot) = self.slot {
 			let mut state = self.state.lock();
 			state.priorities.remove(slot);
-			state.count_unread(self.cursor, false);
-			state.trim(super::clock::wall());
+			let held = state.held.get_mut();
+			held.count_unread(self.cursor, false);
+			held.trim(super::clock::wall());
 			// Nobody waits for a request no handler accepted yet: withdraw it, so a handler
 			// that stops polling never holds requests nobody reads.
 			if state.priorities.is_empty() && state.info.is_none() {
@@ -789,7 +809,7 @@ impl Drop for Consumer {
 			}
 			// The last reader of a finished track leaves what it never read.
 			if state.priorities.is_empty() && state.end.is_some() {
-				state.release();
+				state.held.get_mut().release();
 			}
 		}
 	}
@@ -913,7 +933,7 @@ mod tests {
 		assert!(recv(&mut stalled).is_pending());
 		assert!(recv(&mut fresh).is_pending());
 		producer.write(Datagram::new(seq(3), "new")).unwrap();
-		assert_eq!(producer.state.read().buffer.len(), 1, "the expired ones went");
+		assert_eq!(producer.state.read().held.borrow().buffer.len(), 1, "the expired ones went");
 		assert_eq!(sequence(&mut stalled), 3);
 		assert_eq!(sequence(&mut fresh), 3);
 		// Within the age, a write survives the wait.
@@ -938,7 +958,7 @@ mod tests {
 
 	#[test]
 	fn a_track_holds_only_what_a_consumer_has_yet_to_read() {
-		let held = |producer: &Producer| producer.state.read().buffer.len();
+		let held = |producer: &Producer| producer.state.read().held.borrow().buffer.len();
 
 		// Nobody to read it.
 		let mut producer = Info::default().produce("dg");
@@ -1036,15 +1056,15 @@ mod tests {
 		let mut producer = Info::default().produce("dg");
 		producer.write(Datagram::new(seq(0), "a")).unwrap();
 		producer.clone().finish();
-		assert!(producer.state.read().buffer.is_empty());
+		assert!(producer.state.read().held.borrow().buffer.is_empty());
 		let mut producer = Info::default().produce("dg");
 		let reading = producer.consume();
 		producer.write(Datagram::new(seq(0), "a")).unwrap();
 		producer.clone().finish();
-		assert_eq!(producer.state.read().buffer.len(), 1);
+		assert_eq!(producer.state.read().held.borrow().buffer.len(), 1);
 		drop(reading);
-		assert!(producer.state.read().buffer.is_empty());
-		assert_eq!(producer.state.read().bytes, 0);
+		assert!(producer.state.read().held.borrow().buffer.is_empty());
+		assert_eq!(producer.state.read().held.borrow().bytes, 0);
 
 		// An abort drops them.
 		let mut producer = Info::default().produce("dg");
