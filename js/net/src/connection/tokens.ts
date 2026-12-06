@@ -95,17 +95,16 @@ export function extra(credential: Presentation, tokens: readonly string[]): stri
  */
 export interface TokenStatus {
 	/**
-	 * The peer's latest verdict: undefined while it has none, such as before the first dial or
-	 * while a refusal that may pass is presented again, `null` once granted, in band or as the
-	 * connection credential a dial carried, and the refusal or revocation once it ends, or
-	 * `Unsupported` when the session cannot carry it in band.
+	 * The peer's latest verdict: undefined while it has none, such as before the first dial,
+	 * `null` once granted, in band or as the connection credential a dial carried, and an error
+	 * once it ends: the refusal or revocation, `Unsupported` when the session cannot carry it in
+	 * band, the close of a session that never answered the connection credential it carried, or
+	 * the handle's end.
 	 */
-	verdict: Error | null | undefined;
+	readonly verdict: Error | null | undefined;
 	/** Its own grant on the live session: undefined until the peer grants it in band, while no session is live, and once it ends. */
-	grant: Grant | undefined;
+	readonly grant: Grant | undefined;
 }
-
-const UNPRESENTED: TokenStatus = { verdict: undefined, grant: undefined };
 
 interface Entry {
 	auth?: Pending;
@@ -163,11 +162,15 @@ export class Held {
 		return this.#entries.get(token)?.answer;
 	}
 
-	/** Where the peer stands on `token` while it rides its own AUTH stream, retiring ones included. */
-	status(token: string): TokenStatus | undefined {
-		const entry = this.#entries.get(token) ?? this.#retiring.find(([retiring]) => retiring === token)?.[1];
+	/** Where the peer stands on `token` while it rides its own AUTH stream, or while it retires there with `retiring`. */
+	status(token: string, retiring = false): TokenStatus | undefined {
+		const entry = retiring
+			? this.#retiring.find(([replaced]) => replaced === token)?.[1]
+			: this.#entries.get(token);
 		if (!entry) return undefined;
-		return { verdict: entry.end ?? entry.answer, grant: entry.auth?.grant.peek() };
+		const grant = entry.auth?.grant.peek();
+		// Granted on the live session, whatever an earlier one first answered.
+		return { verdict: entry.end ?? (grant ? null : entry.answer), grant };
 	}
 
 	/** Why the peer ended the first of `tokens` that is held, for good. */
@@ -401,8 +404,12 @@ export class Verdict {
 	status(token: string): TokenStatus {
 		const held = this.#held?.status(token);
 		if (held) return held;
-		if (this.#dialed === undefined || token !== this.#dialed) return UNPRESENTED;
-		return { verdict: this.#credential(), grant: this.#connected?.grant.peek() };
+		// The bound session's SETUP verdict on the token it carried outranks a predecessor's AUTH
+		// stream still retiring it.
+		if (this.#dialed !== undefined && token === this.#dialed) {
+			return { verdict: this.#credential(), grant: this.#connected?.grant.peek() };
+		}
+		return this.#held?.status(token, true) ?? { verdict: undefined, grant: undefined };
 	}
 
 	/** The tokens the source holds may have changed, such as a set the effect has yet to see. */

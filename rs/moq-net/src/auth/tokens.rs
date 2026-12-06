@@ -5,7 +5,7 @@ use std::task::Poll;
 use bytes::Bytes;
 use url::Url;
 
-use super::{Answer, Grant, Handle, Phase, Selector, State};
+use super::{Answer, Grant, Handle, Selector, State};
 use crate::{Error, Result};
 
 /// A credential to present when dialing, such as a JWT.
@@ -291,73 +291,47 @@ impl Configured {
 				};
 			}
 		};
-		let slot = state.links.get(link)?.slots.get(id)?;
-		match &slot.phase {
+		let link = state.links.get(link)?;
+		match (&link.slots.get(id)?.verdict, &link.closed) {
 			// The moq-transport SETUP that carried it accepted it before the peer declined AUTH.
-			Phase::Ended(Error::Stream(crate::StreamError::NotSupported)) => Some(Ok(())),
-			// If the connection closed while still waiting, the close answers that wait.
-			Phase::Ended(err)
-			| Phase::Disconnected {
-				error: err,
-				answered: false,
-			} => Some(Err(err.clone())),
-			Phase::Disconnected { answered: true, .. } => None,
-			phase if phase.answered() => Some(Ok(())),
-			_ => None,
+			(Some(Err(Error::Stream(crate::StreamError::NotSupported))), _) => Some(Ok(())),
+			(Some(verdict), _) => Some(verdict.clone()),
+			// Closed before the peer answered: the close is the answer, since the connection
+			// keeps redialing with the same credential and nothing else would answer.
+			(None, Some(err)) => Some(Err(err.clone())),
+			(None, None) => None,
 		}
 	}
 
-	/// The latest verdict on the connection credential: [`credential`](Self::credential), but a
-	/// session that closed after accepting it, or dropped, keeps its verdict until the next dial.
+	/// The latest verdict on the connection credential: [`credential`](Self::credential), kept
+	/// past its session's drop until the next dial.
 	fn standing(&self, state: &State) -> Option<Result<()>> {
-		let (Connected::Slot { link, .. } | Connected::Accepted { link }) = self.session.as_ref()?;
-		let Some(attached) = state.links.get(link) else {
-			return self.kept.clone();
-		};
-		if let Some(verdict) = self.credential(state) {
-			return Some(verdict);
-		}
-		match self.session.as_ref()? {
-			Connected::Slot { id, .. } => match attached.slots.get(id).map(|slot| &slot.phase) {
-				Some(Phase::Disconnected { answered: true, .. }) => Some(Ok(())),
-				_ => None,
-			},
-			Connected::Accepted { .. } => None,
-		}
-	}
-
-	/// The id `token` rides its own AUTH stream under: held, or retiring with its grant.
-	fn held_id(&self, token: &Token) -> Option<u64> {
-		self.held
-			.iter()
-			.chain(&self.retiring)
-			.find(|(held, _)| held == token)
-			.map(|(_, id)| *id)
+		self.credential(state).or_else(|| self.kept.clone())
 	}
 
 	/// Where the peer stands on `token`, for [`Tokens::watch`].
 	fn status(&self, state: &State, token: &Token) -> TokenStatus {
-		if let Some(id) = self.held_id(token) {
-			let verdict = state
-				.tokens
-				.get(&id)
-				.and_then(|entry| match (&entry.ended, &entry.answered) {
-					(Some(err), _) => Some(Err(err.clone())),
-					(None, Some(Ok(Answer::Granted))) => Some(Ok(())),
-					// Taken only for the requests that name it, and a configured token rides none.
-					(None, Some(Ok(Answer::Requests))) => Some(Err(Error::Stream(crate::StreamError::NotSupported))),
-					(None, Some(Err(err))) => Some(Err(err.clone())),
-					(None, None) => None,
-				});
-			return TokenStatus {
-				verdict,
-				grant: Selector::Token(id).current(state).cloned(),
-			};
+		let find = |list: &[(Token, u64)]| list.iter().find(|(held, _)| held == token).map(|(_, id)| *id);
+		let dialed = self.dialed.as_ref().and_then(|dialed| dialed.as_deref()) == Some(token.as_str());
+		if let Some(id) = find(&self.held) {
+			return held_status(state, id);
 		}
-		let dialed = self.dialed.as_ref().and_then(|dialed| dialed.as_deref());
-		if dialed != Some(token.as_str()) {
-			return TokenStatus::default();
+		// A bound session's SETUP verdict on the token it carried outranks a predecessor's
+		// AUTH stream still retiring it.
+		if dialed && self.session.is_some() {
+			return self.credential_status(state);
 		}
+		if let Some(id) = find(&self.retiring) {
+			return held_status(state, id);
+		}
+		match dialed {
+			true => self.credential_status(state),
+			false => TokenStatus::default(),
+		}
+	}
+
+	/// Where the peer stands on the latest dial's connection credential.
+	fn credential_status(&self, state: &State) -> TokenStatus {
 		let grant = match self.session.as_ref() {
 			Some(&Connected::Slot { link, id }) => Selector::Setup { link, id }.current(state).cloned(),
 			_ => None,
@@ -565,11 +539,12 @@ impl State {
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct TokenStatus {
-	/// The peer's latest verdict: `None` while it has none, such as before the first dial or
-	/// while a refusal that may pass is presented again, `Ok` once granted, in band or as the
-	/// connection credential a dial carried, and the refusal or revocation as [`Error::Session`]
-	/// once it ends, or [`StreamError::NotSupported`](crate::StreamError::NotSupported) when the
-	/// session cannot carry it in band.
+	/// The peer's latest verdict: `None` while it has none, such as before the first dial,
+	/// `Ok` once granted, in band or as the connection credential a dial carried, and an error
+	/// once it ends: the refusal or revocation as [`Error::Session`],
+	/// [`StreamError::NotSupported`](crate::StreamError::NotSupported) when the session cannot
+	/// carry it in band, the close of a session that never answered the connection credential
+	/// it carried, or the handle's end.
 	pub verdict: Option<Result<()>>,
 	/// Its own grant on the live session: `None` until the peer grants it in band, while no
 	/// session is live, and once it ends.
@@ -623,6 +598,25 @@ impl TokenWatch {
 		}
 		Poll::Ready(Err(state.closed.clone().expect("checked closed")))
 	}
+}
+
+/// Where the peer stands on the token held on its own AUTH stream as `id`.
+fn held_status(state: &State, id: u64) -> TokenStatus {
+	let grant = Selector::Token(id).current(state).cloned();
+	let verdict = state
+		.tokens
+		.get(&id)
+		.and_then(|entry| match (&entry.ended, &entry.answered) {
+			(Some(err), _) => Some(Err(err.clone())),
+			// Granted on the live session, whatever an earlier one first answered.
+			(None, _) if grant.is_some() => Some(Ok(())),
+			(None, Some(Ok(Answer::Granted))) => Some(Ok(())),
+			// Taken only for the requests that name it, and a configured token rides none.
+			(None, Some(Ok(Answer::Requests))) => Some(Err(Error::Stream(crate::StreamError::NotSupported))),
+			(None, Some(Err(err))) => Some(Err(err.clone())),
+			(None, None) => None,
+		});
+	TokenStatus { verdict, grant }
 }
 
 /// `token`'s status on a handle a [`Tokens`] built.
@@ -1370,6 +1364,29 @@ mod tests {
 		assert_eq!(grant_of(&set, "primary"), None, "no session is live");
 		drop(session);
 		assert_eq!(verdict(&set, "primary"), Some(Ok(())));
+	}
+
+	/// A granted credential whose stream is lost as its session closes, or ends without the
+	/// peer's verdict while it drains, stays granted: neither is a refusal.
+	#[test]
+	fn a_granted_credential_lost_with_its_session_is_no_refusal() {
+		let lost = || Error::Transport("lost".into());
+		let set = Tokens::new(tokens(&["primary"]));
+		let session = dial(&set, true, false);
+		session.grant_credential();
+		// The stream errors before the close reaches the link, so the driver presents it again.
+		assert!(session.link.retry(session.credential(), &lost()).is_some());
+		session.link.close(lost());
+		assert_eq!(verdict(&set, "primary"), Some(Ok(())));
+		ok(&set);
+
+		let set = Tokens::new(tokens(&["primary"]));
+		let session = dial(&set, true, false);
+		session.grant_credential();
+		session.link.ended(session.credential(), lost());
+		session.link.close(lost());
+		assert_eq!(verdict(&set, "primary"), Some(Ok(())));
+		ok(&set);
 	}
 
 	/// A replaced token stays observable while its grant is held, until its replacement answers.

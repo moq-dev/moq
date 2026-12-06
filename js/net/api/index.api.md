@@ -254,8 +254,8 @@ export namespace Connection {
 	}
 	export type Status = "connecting" | "connected" | "disconnected";
 	export interface TokenStatus {
-		grant: Auth.Grant | undefined;
-		verdict: Error | null | undefined;
+		readonly grant: Auth.Grant | undefined;
+		readonly verdict: Error | null | undefined;
 	}
 	export type Transport = "webtransport" | "websocket";
 	export interface WebSocketProps {

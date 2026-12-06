@@ -244,6 +244,9 @@ struct Slot {
 	/// Presented by the session itself at setup, so enforcement waits on it.
 	setup: bool,
 	phase: Phase,
+	/// The peer's latest verdict on this session: `Ok` once granted, or the final refusal,
+	/// revocation, or clean close that ended it. A lost stream or the session's close is none.
+	verdict: Option<Result<()>>,
 }
 
 /// Where one session is with one token. Each `backoff` is the delay before the last retry,
@@ -269,8 +272,6 @@ enum Phase {
 	Finished,
 	/// Over on this session, and why.
 	Ended(Error),
-	/// The session closed before the token ended on its own stream.
-	Disconnected { error: Error, answered: bool },
 }
 
 impl Phase {
@@ -293,17 +294,14 @@ impl Phase {
 	/// Why the token ended here, once it has.
 	fn ended(&self) -> Option<&Error> {
 		match self {
-			Self::Ended(err) | Self::Disconnected { error: err, .. } => Some(err),
+			Self::Ended(err) => Some(err),
 			_ => None,
 		}
 	}
 
 	/// Still wanted and not over: neither withdrawn nor ended.
 	fn live(&self) -> bool {
-		!matches!(
-			self,
-			Self::Withdrawn { .. } | Self::Ended(_) | Self::Disconnected { .. }
-		)
+		!matches!(self, Self::Withdrawn { .. } | Self::Ended(_))
 	}
 }
 
@@ -368,6 +366,7 @@ impl Attached {
 				token: token.clone(),
 				setup: false,
 				phase,
+				verdict: None,
 			},
 		);
 		if self.supported {
@@ -382,7 +381,7 @@ impl Attached {
 			return;
 		};
 		match slot.phase {
-			Phase::Ended(_) | Phase::Disconnected { .. } => return,
+			Phase::Ended(_) => return,
 			// Nothing will read a withdrawn slot again, and its driver finds it gone.
 			Phase::Withdrawn { .. } => {
 				self.slots.remove(&id);
@@ -406,7 +405,7 @@ impl Attached {
 			},
 			Phase::Withdrawn { .. } => return,
 			// Already over, or no stream whose close would end it: nothing left to close.
-			Phase::Queued { .. } | Phase::Requests | Phase::Ended(_) | Phase::Disconnected { .. } => {
+			Phase::Queued { .. } | Phase::Requests | Phase::Ended(_) => {
 				self.opening.retain(|opening| *opening != id);
 				self.slots.remove(&id);
 				self.recompute();
@@ -1034,6 +1033,8 @@ impl Link {
 				Slot {
 					token,
 					setup: true,
+					// Only requests carry it, so the SETUP that carried it accepted it.
+					verdict: matches!(phase, Phase::Requests).then_some(Ok(())),
 					phase,
 				},
 			);
@@ -1184,6 +1185,7 @@ impl Link {
 				link.acceptance = Acceptance::Accepted;
 			}
 			slot.phase = Phase::Granted(grant);
+			slot.verdict = Some(Ok(()));
 			link.replied = true;
 			link.recompute();
 			state.answer(id, Ok(Answer::Granted));
@@ -1338,8 +1340,11 @@ impl Link {
 				&& link.closed.is_none()
 				&& slot.phase.live()
 				&& (bound || verdict(&slot.phase, &err));
+			if slot.phase.live() && verdict(&slot.phase, &err) {
+				slot.verdict = Some(Err(err.clone()));
+			}
 			match slot.phase {
-				Phase::Ended(_) | Phase::Disconnected { .. } => {}
+				Phase::Ended(_) => {}
 				// The handle is gone and the token is over: nothing will read the slot again.
 				Phase::Withdrawn { .. } => {
 					link.slots.remove(&id);
@@ -1556,10 +1561,7 @@ impl Link {
 			link.opening.clear();
 			for slot in link.slots.values_mut() {
 				if !matches!(slot.phase, Phase::Ended(_)) {
-					slot.phase = Phase::Disconnected {
-						error: err.clone(),
-						answered: slot.phase.answered(),
-					};
+					slot.phase = Phase::Ended(err.clone());
 				}
 			}
 			link.recompute();
