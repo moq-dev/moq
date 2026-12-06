@@ -275,9 +275,19 @@ decision above (rejected: carrying the whole bump in per-path packet
 protection; per-version assembly labels in rind, so two rinds link side by
 side).
 
+Decided 2026-12-06 (maintainer, from an outside analysis of the XL
+per-path state quest): ✅ it splits into four pieces: the receive fix it
+carried lands first on its own, then the path route, then number spaces and
+connection IDs with ack frequency in parallel. That order rewrites about 20
+lines twice (rejected: one XL piece; the receive fix plus one XL piece).
+
 The remaining children, in merge order (their `Required` links say what
 waits for what):
-[per-path state on the one-path route](/quest/m3/quic-multipath/per-path-state.md),
+[the receive path inlines `Frame`'s drop again](/quest/m3/quic-multipath/frame-drop-glue.md),
+[the path route](/quest/m3/quic-multipath/path-route.md),
+[number spaces](/quest/m3/quic-multipath/number-spaces.md) and
+[connection IDs and ack frequency](/quest/m3/quic-multipath/path-cids.md)
+(in parallel),
 [the protocol](/quest/m3/quic-multipath/core.md),
 [paths on Linux](/quest/m3/quic-multipath/paths-linux.md), then
 [striping](/quest/m3/quic-multipath/stripe.md).

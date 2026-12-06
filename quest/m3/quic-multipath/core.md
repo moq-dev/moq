@@ -95,7 +95,9 @@ Initial-key discard on HANDSHAKE_DONE, which keeps held Initial keys from
 becoming a remote panic once other paths exist
 ([moq-dev/moq#10452](https://github.com/moq-dev/moq/pull/10452)), the real-TLS rows (`endpoint_tls/*`), and
 the per-path state on the one-path route
-([per-path-state](/quest/m3/quic-multipath/per-path-state.md)).
+([the path route](/quest/m3/quic-multipath/path-route.md),
+[number spaces](/quest/m3/quic-multipath/number-spaces.md), and
+[connection IDs and ack frequency](/quest/m3/quic-multipath/path-cids.md)).
 Delete the PR's own per-path nonce outright: `rs/moq-crypto/src/multipath.rs`,
 the public `moq_crypto::provider::per_path`, and `tests/util.rs` wrapping
 its test providers in `per_path`.
@@ -253,7 +255,8 @@ moq-lite change.
 
 ## Required
 
-- [Per-path state on the one-path route](/quest/m3/quic-multipath/per-path-state.md) - the last piece split out of this PR; it waits on the others, including per-path packet protection ([moq-dev/moq#10551](https://github.com/moq-dev/moq/pull/10551)), which seals and opens each non-zero path through rind-rustls's per-path methods (on `main` since [moq-dev/moq#10725](https://github.com/moq-dev/moq/pull/10725)) and probes whether a provider can seal and open per path
+- [Number spaces on the path](/quest/m3/quic-multipath/number-spaces.md) - the last pieces split out of this PR, with the next; they wait on the path route and the receive fix, and per-path packet protection ([moq-dev/moq#10551](https://github.com/moq-dev/moq/pull/10551)) has landed
+- [Connection IDs and ack frequency per path](/quest/m3/quic-multipath/path-cids.md) - the other last piece
 
 ## Related
 
