@@ -392,9 +392,13 @@ async fn follow_report(
 		.await
 		.with_context(|| format!("failed to resolve broadcast `{path}`"))?
 		.context("went offline before serving")?;
-	let observer = hang::health::Observer::new(broadcast.info().path.clone(), broadcast.info().identity.clone());
-	let source = moq_mux::Source::new(origin, broadcast.clone());
+	// The first identity followed may be a cold claim's, which the catalog follows onto its job.
+	let source = moq_mux::Source::new(origin, broadcast);
 	let mut catalog = Some(source.catalog::<()>(CatalogFormat::Hang).await?);
+	// The catalog's answer settled the source, so the stats track and the observer read the
+	// identity that supplied it.
+	let broadcast = source.broadcast();
+	let observer = hang::health::Observer::new(broadcast.info().path.clone(), broadcast.info().identity.clone());
 
 	let mut named = None;
 	let mut track = None;

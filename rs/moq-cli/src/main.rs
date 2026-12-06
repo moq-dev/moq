@@ -1049,6 +1049,7 @@ async fn run_container(
 		() = finish.cancelled() => return Ok(()),
 	};
 
+	// The first identity followed may be a cold claim's, which the catalog follows onto its job.
 	let subscribe = Subscribe::new(moq_mux::Source::new(consumer, broadcast), catalog, args).with_finish(finish);
 	let Some(echo) = echo else {
 		return subscribe.run().await;

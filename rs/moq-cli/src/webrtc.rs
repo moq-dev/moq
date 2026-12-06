@@ -128,6 +128,7 @@ pub async fn connect_export(origin: moq_net::origin::Consumer, url: Url, name: S
 		.await
 		.with_context(|| format!("failed to resolve broadcast `{name}`"))?
 		.context("went offline before serving")?;
+	// The first identity followed may be a cold claim's, which the catalog follows onto its job.
 	let source = moq_mux::Source::new(origin, broadcast);
 
 	tracing::info!(url = %RedactedUrl::new(&url), %name, "WHIP client pushing");
