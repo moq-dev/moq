@@ -4246,7 +4246,7 @@ dependencies = [
 
 [[package]]
 name = "moq-archive"
-version = "0.0.11"
+version = "0.0.26"
 dependencies = [
  "async-trait",
  "axum",
@@ -4473,7 +4473,7 @@ dependencies = [
 
 [[package]]
 name = "moq-e2ee"
-version = "0.0.26"
+version = "0.0.27"
 dependencies = [
  "base64 0.23.1",
  "bench-harness",

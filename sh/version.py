@@ -210,7 +210,11 @@ def standalone_locks(root):
 def format_json(value):
     """JSON as biome formats it: tab indents, with an array of scalars on one line."""
     text = json.dumps(value, indent="\t")
-    inline = lambda m: "[" + re.sub(r",\n\s*", ", ", m.group(1)) + "]"  # noqa: E731
+
+    def inline(match):
+        line = "[" + re.sub(r",\n\s*", ", ", match.group(1)) + "]"
+        return line if len(line) <= 100 else match.group(0)
+
     return re.sub(r"\[\n\s*([^\[\]{}]*?)\n\s*\]", inline, text) + "\n"
 
 
@@ -245,6 +249,16 @@ def bump(root, config, target):
         requirement = template.format(version=target, next_minor=minor + 1)
         edits[path] = replace(edits.get(path, path.read_text()), pattern, requirement)
     rust = [p for p in selected if p.ecosystem == "rust"]
+    # Path dependents outside the workspace lock its versions too. Edit only those
+    # entries, as a resolve would need every dependency of those projects cached.
+    for lock in standalone_locks(root):
+        text = lock.read_text()
+        for p in rust:
+            pattern = rf'^\[\[package\]\]\nname = "{re.escape(p.name)}"\nversion = "([^"\n]+)"\n(?!source = )'
+            if re.search(pattern, text, re.MULTILINE):
+                text = replace(text, pattern, target)
+        if text != lock.read_text():
+            edits[lock] = text
     # set-version renames the last release heading, including published history,
     # and refuses crates without a changelog. Give it disposable changelogs;
     # release-pr will generate the real entries from the committed cut later.
@@ -280,9 +294,6 @@ def bump(root, config, target):
             path.write_text(text)
         config = {**config, "minor": f"{major}.{minor}"}
         check(root, config)
-        # Path dependents outside the workspace lock its versions too.
-        for lock in standalone_locks(root):
-            run(lock.parent, "cargo", "metadata", "--format-version", "1", "--offline")
         # Activate enforcement only after every ecosystem passed validation.
         (root / "version.json").write_text(format_json(config))
     except BaseException:

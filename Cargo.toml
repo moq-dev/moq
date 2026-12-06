@@ -153,7 +153,7 @@ linux-raw-sys = { version = "0.12.1", features = ["ioctl"] }
 # DNS-SD advertisement and browsing for LAN peer discovery, in moq-tokio's `mdns` module.
 # `async` awaits the event channel instead of blocking a thread on it.
 mdns-sd = { version = "0.22", features = ["async"] }
-moq-archive = { version = "0.0.11", path = "rs/moq-archive" }
+moq-archive = { version = "0.0.26", path = "rs/moq-archive" }
 moq-audio = { version = "0.22.0", path = "rs/moq-audio", default-features = false }
 moq-auth = { version = "0.22.0", path = "rs/moq-auth" }
 # default-features off: dependents opt into only the pieces they use, such as `cpu`.

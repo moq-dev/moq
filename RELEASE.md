@@ -46,8 +46,9 @@ Rust dependents do not promote it. Unpublished/private packages are excluded.
 Thus `moq-uring` joins through the relay library, while `moq-archive` stays
 experimental through the binary-only CLI and a dev dependency.
 
-`just version 0.22.0` sets eligible versions and workspace lock entries without
-resolving unrelated dependencies. It also advances Python, Dart, and Kotlin
+`just version 0.22.0` sets eligible versions and their lock entries, the
+workspace's and those of tracked projects outside it, without resolving
+unrelated dependencies. It also advances Python, Dart, and Kotlin
 bindings requirements to the cut's minor while allowing independent patches.
 Rust requirements are updated by
 `release-plz set-version`; disposable changelogs keep published history intact.
