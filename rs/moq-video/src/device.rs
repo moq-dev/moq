@@ -33,7 +33,7 @@ impl Device {
 			target_os = "linux",
 			any(feature = "vaapi", feature = "nvidia", feature = "vulkan-video")
 		)),
-		allow(dead_code, reason = "only the VA-API and NVIDIA backends open one")
+		allow(dead_code, reason = "only Linux GPU backends use the render node")
 	)]
 	pub(crate) fn render(&self) -> Option<&Path> {
 		match self {
