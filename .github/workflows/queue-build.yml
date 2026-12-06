@@ -21,9 +21,10 @@ permissions:
 jobs:
   build:
     name: CI
-    # A caller's own event decides this, so a caller run for any other event
-    # still gets no runner.
-    if: github.event_name == 'merge_group'
+    # GitHub's workflow restriction matches this called workflow, not its
+    # caller, so it admits only this repository's merge groups itself: a caller
+    # run for any other event or repository gets no runner.
+    if: github.repository == 'moq-dev/moq' && github.event_name == 'merge_group'
     # Labels alone: with `group: public` the job never reached the group's idle
     # runners (moq-dev/kodecs queues the same way).
     runs-on: [self-hosted, public]
