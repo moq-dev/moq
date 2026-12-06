@@ -321,6 +321,16 @@ Each rendition extends {{webcodecs}} `AudioDecoderConfig` with {{common}} and `A
 Integer pre-roll in milliseconds (rounded up; absent or `0` = none) after a group start before decoded output is presentable without the previous group (e.g., `80` for Opus).
 On non-continuous joins, consumers MUST decode from group start, MUST NOT present samples stamped before `group_start + warmup`, and SHOULD join `warmup` earlier than the target time.
 
+### Rendition withdrawal {#audio-withdrawal}
+
+A consumer drains queued audio after observing a media end or a clean track finish.
+Removing or disabling an unfinished rendition discards its queued audio immediately.
+This applies even when a consumer sees the withdrawn rendition replaced in one catalog update.
+A replacement joining an empty playout buffer starts at its own first frame's PTS.
+
+Publishers that generate audio ahead of real time can bound that lead against the media clock.
+After an interruption, withdraw the old unfinished rendition and start a new track at the current media time when audio is ready, as after an idle pause.
+
 ### PCM {#audio-pcm}
 Hang defines codec `"pcm"` for uncompressed interleaved little-endian IEEE 754 `binary32` samples (ordered by sample frame, then ascending channel).
 `description` MUST be absent; if `bitrate` is present, it MUST equal `sampleRate * numberOfChannels * 32`.
@@ -609,6 +619,7 @@ This document has no IANA actions.
 ## moq-hang-04
 {:numbered="false"}
 
+- Defined when withdrawing an audio rendition discards buffered samples and when an end drains them.
 - Added optional audio rendition `lang` and grouped MSF audio alternatives by language.
 - Added `transport.sentBytes` and `transport.uptime`.
 - `transport.rate` follows the direction of the reported media: a publisher's send estimate, a viewer's receive estimate.

@@ -1,0 +1,354 @@
+{
+	"catalogs": [
+		{
+			"agent": {
+				"version": 1,
+				"role": "agent",
+				"events": "events",
+				"timeline": "latency",
+				"tools": true
+			}
+		},
+		{
+			"agent": {
+				"version": 1,
+				"role": "participant",
+				"events": "participant-events",
+				"tools": true
+			}
+		},
+		{}
+	],
+	"events": [
+		{
+			"epoch": "reply-1",
+			"seq": 0,
+			"event": {
+				"kind": "checkpoint",
+				"pending": [],
+				"receipts": []
+			}
+		},
+		{
+			"epoch": "input-1",
+			"seq": 1,
+			"event": {
+				"kind": "request",
+				"request": {
+					"kind": "prompt",
+					"to": {
+						"path": "room/reply.agent.hang",
+						"epoch": "reply-1"
+					},
+					"text": "¿Qué hora es?"
+				}
+			}
+		},
+		{
+			"epoch": "reply-1",
+			"seq": 1,
+			"event": {
+				"kind": "ack",
+				"receipt": {
+					"peer": {
+						"path": "room/input.hang",
+						"epoch": "input-1"
+					},
+					"through": 1
+				}
+			}
+		},
+		{
+			"epoch": "reply-1",
+			"seq": 2,
+			"event": {
+				"kind": "turn",
+				"turn": {
+					"id": "turn-1",
+					"phase": "thinking"
+				}
+			}
+		},
+		{
+			"epoch": "reply-1",
+			"seq": 3,
+			"event": {
+				"kind": "request",
+				"request": {
+					"kind": "toolCall",
+					"to": {
+						"path": "room/input.hang",
+						"epoch": "input-1"
+					},
+					"turn": "turn-1",
+					"call": "call-1",
+					"name": "clock",
+					"arguments": {
+						"zone": "UTC"
+					}
+				}
+			}
+		},
+		{
+			"epoch": "reply-1",
+			"seq": 4,
+			"event": {
+				"kind": "checkpoint",
+				"turn": {
+					"id": "turn-1",
+					"phase": "thinking"
+				},
+				"pending": [
+					{
+						"seq": 3,
+						"request": {
+							"kind": "toolCall",
+							"to": {
+								"path": "room/input.hang",
+								"epoch": "input-1"
+							},
+							"turn": "turn-1",
+							"call": "call-1",
+							"name": "clock",
+							"arguments": {
+								"zone": "UTC"
+							}
+						}
+					}
+				],
+				"receipts": [
+					{
+						"peer": {
+							"path": "room/input.hang",
+							"epoch": "input-1"
+						},
+						"through": 1
+					}
+				]
+			}
+		},
+		{
+			"epoch": "input-1",
+			"seq": 2,
+			"event": {
+				"kind": "request",
+				"request": {
+					"kind": "toolResult",
+					"to": {
+						"path": "room/reply.agent.hang",
+						"epoch": "reply-1"
+					},
+					"call": "call-1",
+					"ok": true,
+					"value": "12:34"
+				}
+			}
+		},
+		{
+			"epoch": "reply-1",
+			"seq": 5,
+			"event": {
+				"kind": "turn",
+				"turn": {
+					"id": "turn-1",
+					"phase": "speaking"
+				}
+			}
+		},
+		{
+			"epoch": "reply-1",
+			"seq": 6,
+			"event": {
+				"kind": "textDelta",
+				"turn": "turn-1",
+				"text": "Son las "
+			}
+		},
+		{
+			"epoch": "reply-1",
+			"seq": 7,
+			"event": {
+				"kind": "textFinal",
+				"turn": "turn-1",
+				"text": "Son las 12:34."
+			}
+		},
+		{
+			"epoch": "reply-1",
+			"seq": 8,
+			"event": {
+				"kind": "interrupt",
+				"turn": "turn-1",
+				"agent": {
+					"path": "room/reply.agent.hang",
+					"epoch": "reply-1"
+				}
+			}
+		},
+		{
+			"epoch": "reply-1",
+			"seq": 9,
+			"event": {
+				"kind": "sessionEnd"
+			}
+		}
+	],
+	"timeline": [
+		{
+			"version": 1,
+			"turn": "turn-1",
+			"at": 0,
+			"event": {
+				"kind": "frameArrival"
+			}
+		},
+		{
+			"version": 1,
+			"turn": "turn-1",
+			"at": 30,
+			"event": {
+				"kind": "vad",
+				"active": true
+			}
+		},
+		{
+			"version": 1,
+			"turn": "turn-1",
+			"at": 500,
+			"event": {
+				"kind": "turn",
+				"phase": "thinking"
+			}
+		},
+		{
+			"version": 1,
+			"turn": "turn-1",
+			"at": 510,
+			"event": {
+				"kind": "llmRequest"
+			}
+		},
+		{
+			"version": 1,
+			"turn": "turn-1",
+			"at": 710,
+			"event": {
+				"kind": "llmFirstText"
+			}
+		},
+		{
+			"version": 1,
+			"turn": "turn-1",
+			"at": 850,
+			"event": {
+				"kind": "llmEnd"
+			}
+		},
+		{
+			"version": 1,
+			"turn": "turn-1",
+			"at": 850,
+			"event": {
+				"kind": "ttsRequest"
+			}
+		},
+		{
+			"version": 1,
+			"turn": "turn-1",
+			"at": 900,
+			"event": {
+				"kind": "ttsFirstAudio"
+			}
+		},
+		{
+			"version": 1,
+			"turn": "turn-1",
+			"at": 920,
+			"event": {
+				"kind": "audio",
+				"track": "audio-1",
+				"span": {
+					"start": 920,
+					"end": 45000
+				}
+			}
+		},
+		{
+			"version": 1,
+			"turn": "turn-1",
+			"at": 930,
+			"event": {
+				"kind": "word",
+				"text": "Son",
+				"span": {
+					"start": 1000,
+					"end": 40000
+				}
+			}
+		},
+		{
+			"version": 1,
+			"turn": "turn-1",
+			"at": 1050,
+			"event": {
+				"kind": "ttsEnd"
+			}
+		},
+		{
+			"version": 1,
+			"turn": "turn-1",
+			"at": 9007199254740991,
+			"event": {
+				"kind": "retire",
+				"track": "audio-1"
+			}
+		}
+	],
+	"invalidEvents": [
+		{
+			"epoch": "reply-1",
+			"seq": 9007199254740992,
+			"event": {
+				"kind": "sessionEnd"
+			}
+		},
+		{
+			"epoch": "reply-1",
+			"seq": -1,
+			"event": {
+				"kind": "sessionEnd"
+			}
+		},
+		{
+			"epoch": "reply-1",
+			"seq": 1,
+			"event": {
+				"kind": "unknown"
+			}
+		},
+		{
+			"epoch": "reply-1",
+			"seq": 1,
+			"event": {
+				"kind": "checkpoint",
+				"pending": []
+			}
+		},
+		{
+			"epoch": "reply-1",
+			"seq": 1,
+			"event": {
+				"kind": "request",
+				"request": {
+					"kind": "toolResult",
+					"to": {
+						"path": "room/reply.agent.hang",
+						"epoch": "reply-1"
+					},
+					"call": "call-1",
+					"ok": true
+				}
+			}
+		}
+	]
+}

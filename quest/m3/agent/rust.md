@@ -2,7 +2,7 @@
 
 ## Goal
 
-A `moq-agent` Rust crate implements the [MoQ agent wire spec](/quest/m3/agent/spec.md)
+A `moq-agent` Rust crate implements the [MoQ agent wire spec](/drafts/draft-lcurley-moq-agent.md)
 for both agent servers/workers and native clients over `moq-net`, `hang`,
 `moq-audio`, and `moq-json`. An agent publishes one fanout-capable `hang`
 broadcast (with faster-than-real-time audio pacing, barge-in track rotation,
@@ -12,6 +12,13 @@ latency timeline window) and consumes one or many participant broadcasts over
 dedicated per-request worker spawning.
 
 ## Plan
+
+Decided 2026-12-06 (maintainer):
+
+- At barge-in, drop the outgoing audio producer without finishing it and
+  withdraw its rendition from the catalog. Publish a new `<name>-<n>`
+  rendition when the next turn's audio is ready, anchored at current media
+  time. Keep the broadcast live through both steps.
 
 Decided 2026-11-27 (maintainer, `/quest-plan`):
 
@@ -34,20 +41,16 @@ Guidance:
     staying below typical 30 s player drop ceilings).
   - Re-anchor the encoder epoch after idle turn gaps (e.g. > 250 ms) so
     silence between turns never inflates the player's jitter floor.
-  - On barge-in / interruption, when unplayed in-flight audio exceeds the
-    rotation floor (e.g. > 300 ms), **drop** (do not cleanly finish) the
-    current audio track producer so it leaves the catalog immediately and
-    discards future-dated frames, rewind publish PTS using the exact rule in
-    [spec.md](/quest/m3/agent/spec.md), and open the successor rendition
-    `<track>-<n>`. Capture track generation before any pacing sleep so a
-    stale chunk never lands on the successor.
+  - On interruption retire and publish in two steps as described above.
+    Capture track generation before any pacing sleep so a stale chunk
+    never lands on the successor.
 - **Event track & timeline window:** publish and consume the bounded
   compressed `moq-json` window conversation track (text prompts/replies,
   tool calls and results, turn state, barge-in, session end) with
   checkpointing, replay of only unacknowledged prompts and pending tool
   calls/results (`seq`/`epoch` deduplication across reconnects), and sender
   backpressure at the per-peer bound, as defined in
-  [spec.md](/quest/m3/agent/spec.md). Provide an optional typed latency
+  the [agent draft](/drafts/draft-lcurley-moq-agent.md). Provide an optional typed latency
   timeline producer/consumer (`moq-json` window) bounded to the latest
   exchange.
 - **Multi-input & worker spawning over `Origin` prefixes:**
@@ -67,8 +70,4 @@ Guidance:
   fanout to multiple subscribers, and optional timeline window pruning.
 
 Public API: a new `moq-agent` workspace crate. Wire: implements
-[spec.md](/quest/m3/agent/spec.md).
-
-## Required
-
-- [MoQ agent wire specification and hang catalog extension](/quest/m3/agent/spec.md) - the wire format, catalog extension, and schemas this implements
+the [agent draft](/drafts/draft-lcurley-moq-agent.md).

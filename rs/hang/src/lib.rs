@@ -18,6 +18,9 @@
 mod error;
 mod snapshot;
 
+/// Conversational agent catalog extension and window records.
+pub mod agent;
+
 /// Publisher media and transport snapshots.
 pub mod stats;
 

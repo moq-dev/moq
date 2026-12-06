@@ -9,6 +9,8 @@
 export * as Net from "@moq/net";
 /** Re-export of {@link https://www.npmjs.com/package/@moq/signals | @moq/signals}, the reactive primitives used throughout this package. */
 export * as Signals from "@moq/signals";
+/** Conversational agent catalog extension and window records. */
+export * as Agent from "./agent.ts";
 /** The catalog schema describing a broadcast's tracks. */
 export * as Catalog from "./catalog/index.ts";
 /** Per-frame container formats, with consumers and producers to read and write them. */

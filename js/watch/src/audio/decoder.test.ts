@@ -453,6 +453,13 @@ async function play(initial: Delay, buffered = false, cmaf = false) {
 		track: () => source.out.track.peek(),
 		restore: (patch: Record<string, unknown> = {}) =>
 			catalog.set({ audio: { renditions: { audio: Catalog.AudioConfigSchema.parse({ ...audio, ...patch }) } } }),
+		successor: () => {
+			producer.removeTrack("audio");
+			track = defined(
+				producer.createTrack("audio-2", { timescale: Moq.Time.Timescale.MILLI, maxAge: Container.MAX_AGE }),
+			);
+			catalog.set({ audio: { renditions: { "audio-2": audio } } });
+		},
 		// Serve another broadcast from the next subscription, its timeline starting over.
 		replace: () => {
 			consumer.close();
@@ -924,7 +931,7 @@ async function playOut(ring: FakeWorklet): Promise<number> {
 }
 
 describe("Decoder across a rendition's absence", () => {
-	it("plays the tail, suspends once drained, and resumes on return", async () => {
+	it("discards an unfinished rendition's tail and keeps the graph for its return", async () => {
 		const playback = await play(Duration.millis(100));
 		try {
 			await playback.play(12);
@@ -935,15 +942,13 @@ describe("Decoder across a rendition's absence", () => {
 
 			playback.remove();
 			await waitFor(playback.track, (value) => value === undefined);
+			await waitFor(playback.resets, (value) => value > 0);
 
-			// The ring still holds the tail, so the graph keeps playing it.
 			expect(contexts).toHaveLength(1);
 			const [context] = contexts;
-			expect(context.calls).toEqual({ suspend: 0, resume: 0, close: 0 });
-
-			expect(drain(ring)).toBeGreaterThan(0);
+			expect(drain(ring)).toBe(0);
 			expect(playback.truncates()).toBe(0);
-			expect(playback.resets()).toBe(0);
+			expect(playback.resets()).toBe(1);
 			await waitFor(
 				() => context.state,
 				(value) => value === "suspended",
@@ -967,6 +972,29 @@ describe("Decoder across a rendition's absence", () => {
 			expect(playback.subscriptions()).toBe(2);
 			expect(playback.rings()).toEqual([ring]);
 			expect(playback.inserted().slice(before)).toEqual(timestamps);
+		} finally {
+			playback.close();
+		}
+	});
+
+	it("cuts the outgoing audio when the catalog coalesces straight to the successor", async () => {
+		const playback = await play(Duration.millis(100));
+		try {
+			await playback.play(12);
+			const [ring] = playback.rings();
+			expect(ring.read([new Float32Array(128), new Float32Array(128)])).toBe(128);
+
+			playback.remove();
+			playback.successor();
+			await waitFor(playback.track, (value) => value === "audio-2");
+			await waitFor(playback.resets, (value) => value > 0);
+			expect(drain(ring)).toBe(0);
+
+			const before = playback.inserted().length;
+			const timestamps = await playback.play(12);
+			expect(playback.inserted().slice(before)).toEqual(timestamps);
+			expect(drain(ring)).toBeGreaterThan(0);
+			expect(playback.rings()).toEqual([ring]);
 		} finally {
 			playback.close();
 		}
@@ -1009,9 +1037,12 @@ describe("Decoder across a rendition's absence", () => {
 		const playback = await play(Duration.millis(100));
 		try {
 			await playback.play(12);
+			const [ring] = playback.rings();
 			playback.disable();
 			await waitFor(playback.track, (value) => value === undefined);
+			await waitFor(playback.resets, (value) => value > 0);
 			expect(playback.track()).toBeUndefined();
+			expect(drain(ring)).toBe(0);
 
 			playback.restore();
 			await waitFor(playback.track, (value) => value === "audio");

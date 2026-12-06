@@ -626,6 +626,11 @@ export class AudioBuffer {
 		this.#worklet.port.postMessage(msg);
 	}
 
+	/** Whether an end was declared for the PCM still on this ring. */
+	get ending(): boolean {
+		return this.#declared;
+	}
+
 	/** Flush buffered samples and re-stall, ready to anchor the next utterance (buffered mode). */
 	reset(): void {
 		this.#reset(false);

@@ -37,9 +37,8 @@ Decided 2026-11-27 (maintainer, `/quest-plan`):
   directly.
 - ✅ Build directly on `hang` broadcasts and `catalog.json`, adding a new
   catalog extension section for non-media agent metadata/tracks (turn state,
-  text/tool streams, capabilities) and choosing a clear broadcast path
-  extension (such as `.agent`, brainstormed in
-  [spec.md](/quest/m3/agent/spec.md)), while putting anything media-specific
+  text/tool streams, capabilities) and using the `.agent.hang` broadcast
+  suffix from the [agent draft](/drafts/draft-lcurley-moq-agent.md), while putting anything media-specific
   into the `hang` spec itself so generic `@moq/watch` players support it
   (rejected: a standalone non-hang broadcast format or uncataloged fixed
   track names like `transcript.json.z`).
@@ -48,7 +47,7 @@ Decided 2026-11-27 (maintainer, `/quest-plan`):
   (rejected: voice + transcripts + barge-in only).
 - ✅ Rotate the agent's audio track on barge-in (dropping the retired audio
   producer from the catalog when unplayed audio is in flight, rewinding PTS
-  as specified in [spec.md](/quest/m3/agent/spec.md), and opening a successor
+  as specified in the [agent draft](/drafts/draft-lcurley-moq-agent.md), and opening a successor
   `<track>-<n>`, while re-anchoring across idle turn gaps), matching the
   proven Pipecat MoQ transport design (rejected: reusing one persistent audio
   track with one group per turn). Why: faster-than-real-time TTS writes

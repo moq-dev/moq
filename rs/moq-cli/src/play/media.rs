@@ -431,7 +431,10 @@ impl<O: Output> Media<O> {
 								let track = ready.reference.clone();
 								tasks.spawn(async move {
 									let result = until_stopped(play_audio(consumer, player, retired.notified()), stopped).await;
-									(Kind::Audio, task, result.map(|(finished, tail)| (finished, tail.map(|tail| (tail, track)))))
+									(Kind::Audio, task, result.map(|(finished, tail)| {
+										let tail = tail.flatten();
+										(finished && tail.is_some(), tail.map(|tail| (tail, track)))
+									}))
 								});
 								let listening = Listening { demand, retire, outranked };
 								playback.started(&mut audio, Running { task, track: ready.reference, data: listening });
@@ -1304,12 +1307,17 @@ impl<S: Sink> Drop for Reported<S> {
 }
 
 /// Play a track until it ends, or until `retired` resolves, which ends it where
-/// it stands. Either way it hands back the sink with the delay it still holds.
+/// it stands. Hand back the tail on a clean end, or drop the sink on a failed input.
 async fn play_audio<O: Output>(
 	consumer: moq_audio::decode::Consumer,
 	playback: AudioPlayback<O>,
 	retired: impl Future<Output = ()>,
-) -> anyhow::Result<Tail<<O::Speaker as Speaker>::Sink>> {
+) -> anyhow::Result<Option<Tail<<O::Speaker as Speaker>::Sink>>> {
+	enum InputEnd {
+		Drain(Option<Duration>),
+		Cut,
+	}
+
 	let AudioPlayback {
 		changed,
 		speaker,
@@ -1523,7 +1531,17 @@ async fn play_audio<O: Output>(
 			};
 			consumer.fold();
 			let event = match event {
-				Err(err) if !matches!(err, moq_audio::Error::Decode(_)) => return Err(err.into()),
+				Err(err) if !matches!(err, moq_audio::Error::Decode(_)) => {
+					if ends.is_empty() {
+						// The catalog can withdraw this rendition before or after its track
+						// goes away. Drop its sink and keep following the catalog.
+						tracing::warn!(%err, "audio rendition stopped");
+						return Ok(InputEnd::Cut);
+					}
+					// A declared end already committed this tail to playout.
+					tracing::debug!(%err, "audio rendition stopped after a declared end");
+					Ok(None)
+				}
 				event => event,
 			};
 			// The reach-back's ends and losses before the switch belong to media the retired
@@ -1596,7 +1614,7 @@ async fn play_audio<O: Output>(
 			arrived.notify_one();
 			if ended {
 				// A switch point no frame passed is still where the timeline was last heard.
-				return Ok::<_, anyhow::Error>(resume);
+				return Ok::<_, anyhow::Error>(InputEnd::Drain(resume));
 			}
 		}
 	};
@@ -1845,10 +1863,17 @@ async fn play_audio<O: Output>(
 			end,
 		})
 	};
-	let (unpassed, mut tail) = tokio::try_join!(receive, play)?;
-	// A replacement that wrote nothing hands on the switch point it inherited.
-	tail.end = tail.end.or(unpassed);
-	Ok(tail)
+	let mut play = std::pin::pin!(play);
+	tokio::select! {
+		end = receive => {
+			let InputEnd::Drain(unpassed) = end? else { return Ok(None) };
+			let mut tail = play.await?;
+			// A replacement that wrote nothing hands on the switch point it inherited.
+			tail.end = tail.end.or(unpassed);
+			Ok(Some(tail))
+		}
+		result = &mut play => result.map(Some),
+	}
 }
 
 /// `frame` with whatever starts before `at` cut off, or `None` if all of it does. A frame
@@ -2211,7 +2236,10 @@ mod tests {
 			stretch: Duration::ZERO,
 			resume: Some(at),
 		};
-		let tail = play_audio(consumer, playback, std::future::ready(())).await.unwrap();
+		let tail = play_audio(consumer, playback, std::future::ready(()))
+			.await
+			.unwrap()
+			.unwrap();
 		assert_eq!(tail.end, Some(at));
 	}
 
@@ -2255,6 +2283,7 @@ mod tests {
 		let task = tokio::spawn(async move {
 			play_audio(consumer, playback, std::future::pending())
 				.await
+				.unwrap()
 				.unwrap()
 				.sink
 				.finish()
@@ -2387,6 +2416,7 @@ mod tests {
 			play_audio(consumer, playback, std::future::pending())
 				.await
 				.unwrap()
+				.unwrap()
 				.sink
 				.finish()
 				.await;
@@ -2467,6 +2497,7 @@ mod tests {
 			play_audio(consumer, playback, std::future::pending())
 				.await
 				.unwrap()
+				.unwrap()
 				.sink
 				.finish()
 				.await;
@@ -2545,6 +2576,7 @@ mod tests {
 		let task = tokio::spawn(async move {
 			play_audio(consumer, playback, std::future::pending())
 				.await
+				.unwrap()
 				.unwrap()
 				.sink
 				.finish()
@@ -2860,6 +2892,7 @@ mod tests {
 			play_audio(consumer, audio_play, std::future::pending())
 				.await
 				.unwrap()
+				.unwrap()
 				.sink
 				.finish()
 				.await;
@@ -3015,6 +3048,7 @@ mod tests {
 			play_audio(consumer, playback, std::future::pending())
 				.await
 				.unwrap()
+				.unwrap()
 				.sink
 				.finish()
 				.await;
@@ -3101,6 +3135,7 @@ mod tests {
 		let task = tokio::spawn(async move {
 			play_audio(consumer, playback, std::future::pending())
 				.await
+				.unwrap()
 				.unwrap()
 				.sink
 				.finish()
@@ -3558,6 +3593,38 @@ mod tests {
 		assert!(gap <= Duration::from_millis(1), "the switch went silent for {gap:?}");
 		let old_duration: Duration = played.iter().filter(|p| p.sample == OLD).map(|p| p.to - p.from).sum();
 		assert_eq!(old_duration, Duration::from_secs(1));
+	}
+
+	/// An unfinished track can disappear during a turn. The catalog following
+	/// it stays live and can publish the next turn on a fresh track.
+	#[tokio::test(start_paused = true)]
+	async fn an_interrupted_audio_rendition_leaves_the_broadcast_playing() {
+		const OLD: f32 = 0.25;
+		const NEW: f32 = 0.5;
+		let delay = Duration::from_millis(200);
+		let origin = moq_tokio::origin::spawn();
+		let (route, catalog, mut old) = publish(&origin);
+		let recorder = Recorder::default();
+		let player = tokio::spawn(media(&origin, delay, recorder.clone()).run());
+
+		write(&mut old, 30, OLD).await;
+		assert!(played(&recorder, OLD).0 > Duration::ZERO);
+		for index in 30..60 {
+			old.write(packet(index, OLD)).unwrap();
+		}
+		drop(old);
+
+		kio::clock::sleep(delay).await;
+		let mut successor = rendition(route.broadcast(), &catalog, "audio-2");
+		for index in 40..70 {
+			successor.write(packet(index, NEW)).unwrap();
+			kio::clock::sleep(PACKET_DURATION).await;
+		}
+		drop(successor.finish().unwrap());
+		settle(player, &recorder).await;
+
+		assert!(played(&recorder, OLD).0 < 60 * PACKET_DURATION);
+		assert_eq!(played(&recorder, NEW).0, 30 * PACKET_DURATION);
 	}
 
 	/// A catalog moves the rendition to another track while the old one still

@@ -198,8 +198,8 @@ export class Decoder {
 	// Audio ring bridging the main thread and the worklet.
 	#ring = new Signal<AudioBuffer | undefined>(undefined);
 
-	// The context, worklet, and ring are keyed on this alone. It outlives a rendition's absence, so
-	// the queued tail plays out and a return with the same shape reuses the graph.
+	// The context, worklet, and ring are keyed on this alone. A return with the same shape reuses
+	// the graph.
 	#shape = new Signal<Shape | undefined>(undefined);
 
 	// The rendition is absent and the ring has drained its tail, so the graph has nothing to play.
@@ -639,17 +639,19 @@ export class Decoder {
 		if (this.#stream !== undefined && this.#stream !== active.closed) {
 			this.sync.reset();
 			this.reset();
-		} else if (this.#stream !== undefined && phase.kind === "stopped") {
-			// The picture returns at the live edge. Re-join audio to that clock immediately,
-			// rather than stretching the retained ring's lag back over several seconds. A
-			// running rendition swap keeps its seamless handover.
-			this.reset();
+		} else if (phase.kind === "running" && phase.key.id !== track) {
+			// A catalog can advance straight to the successor without showing the empty snapshot.
+			// The outgoing rendition is only eligible for a seamless handover while it is offered.
+			const renditions = this.source.out.catalog.peek()?.renditions;
+			const outgoing = renditions && Object.hasOwn(renditions, phase.key.id) && renditions[phase.key.id];
+			if (!outgoing || outgoing.enabled === false) this.#discardUnfinished();
 		}
 		this.#stream = active.closed;
 
 		// The ring outlives this effect (it's keyed on the sample rate, channel count, and mode), so a
 		// replacement subscription on the same broadcast (a rendition swap, or a fallback that stays
-		// running) inherits whatever its predecessor decoded; a return from an absence was reset above.
+		// running) inherits whatever its predecessor decoded if that rendition is still offered or
+		// already declared its end.
 		// Samples are timestamp indexed, so the replacement overwrites the slots it lands on, but a
 		// publisher writing ahead of real-time leaves seconds of tail beyond them. Drop that once the
 		// replacement's first frame says where it starts.
@@ -1051,11 +1053,19 @@ export class Decoder {
 	// replaces the outgoing one, so its estimate stops holding the buffer open.
 	#retire(failure?: Failure): void {
 		const phase = this.#phase.peek();
+		// The instant-mode effect already flushes the ring.
+		if (phase.kind === "running" && !this.sync.out.instant.peek()) this.#discardUnfinished();
 		if (failure) this.#phase.set({ kind: "failed", failure });
 		else if (phase.kind === "running") this.#phase.set({ kind: "stopped", consumer: phase.consumer });
 		this.#measured.set(undefined);
 		// Its arrivals stop holding the clock's reference.
 		this.#track.reset();
+	}
+
+	#discardUnfinished(): void {
+		if (this.#ring.peek()?.ending) return;
+		this.reset();
+		this.#handover = new Handover();
 	}
 
 	// The ring, once the worklet has loaded. Decoding waits for it, so the frames that arrive first
