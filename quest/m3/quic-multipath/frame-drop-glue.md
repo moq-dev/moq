@@ -26,7 +26,14 @@ that moves nothing out (RESET_STREAM, MAX_DATA, PING, ...) now calls it.
 Routes:
 
 - An out-of-line, cold drop for the frames that own bytes, so the arms that
-  move nothing out drop inline. This keeps `Frame`'s shape.
+  move nothing out drop inline. This keeps `Frame`'s shape. `Frame` itself
+  can't implement `Drop`, since `process_payload` moves fields out of it, so
+  the cold path wraps the byte-owning fields (with `ManuallyDrop` where a
+  wrapper's `Drop` would still inline `Bytes::drop`), without slowing the
+  hot drops of `Stream::data` after it is moved out.
+  [moq-dev/moq#10451](https://github.com/moq-dev/moq/pull/10451) traced 26 of the
+  32 instructions to the drop glue and 6 to `Iter::next` rewrapping a
+  `Result` as an `Option`, so expect to win back about 26.
 - `Ack` carries an optional path and PATH_ACK shares the ACK variant, with
   `Ack::timestamps` boxed (allocating only when receive timestamps are
   negotiated) to make room, as the frames piece's outside review proposed.

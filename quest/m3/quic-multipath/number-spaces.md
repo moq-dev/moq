@@ -16,7 +16,8 @@ One of three pieces that per-path state split into on 2026-12-06 (maintainer;
 see [the path route](/quest/m3/quic-multipath/path-route.md)). It can be built
 and reviewed in parallel with
 [connection IDs and ack frequency](/quest/m3/quic-multipath/path-cids.md);
-whichever lands second rebases about ten lines.
+whichever lands second rebases a few dozen lines (`overhead_1rtt` and its
+callers, `datagram.rs`, and the ACK_FREQUENCY arm of `process_payload`).
 
 Lift from PR 9897's head `540565525`, leaving out every `R::many` branch and
 the abandoned-path ACK loops (the one in `populate_packet` reads an abandoned

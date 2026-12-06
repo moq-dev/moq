@@ -26,16 +26,18 @@ about 20 lines twice. Putting the number spaces first would rewrite about 93
 signatures twice, so the two stay together here.
 
 Lift from PR 9897's head `540565525`, leaving out every `R::many` branch,
-`Promote`, `drop_stale_frames`, and the abandoned-path ACK loops, and keep
+`Promote`, `drop_stale_frames`, `PathMap`, and the abandoned-path ACK loops,
+keep out the hot-path splits [the protocol](/quest/m3/quic-multipath/core.md)
+dropped (such as `PathResponses::pop_off_path`/`pop_on_path`), and keep
 what `main` changed since (the `datagram.rs` rename, the simpler keep-alive
 in `arm_keep_alive`/`probe`, and `PathData::delivery`):
 
 - `route.rs`: `Route` (`Path`, `Paths<T>`, `PathState`, `State`, `ZERO`,
-  `id`, `path`, `data_path`, `choose_data_path`, `state`, `set_local_ip`,
+  `id`, `data_path`, `choose_data_path`, `state`, `set_local_ip`,
   and `local` returning `Option<IpAddr>` until the protocol widens it), the
   `Paths<P, T>` trait with `OnePath<T>`, `OneState`, and `OnlyPath`. Leave
-  `Spaces` to number spaces and `Paths::iter_mut` to connection IDs, whose
-  first callers they are.
+  `Spaces` to number spaces and `Route::path` and `Paths::iter_mut` to
+  connection IDs, whose first callers they are.
 - `timer.rs`: `PathTimer` (loss detection, path validation, keep-alive, max
   ACK delay) and its table split out of `Timer`, which keeps 7 variants.
 - `stats.rs`: `Counters` and `PathStats::add_counters`. This drops `Stats`'
@@ -59,11 +61,12 @@ in `arm_keep_alive`/`probe`, and `PathData::delivery`):
   Initial and coalesced-CID mutations still apply with `patch --fuzz=0` and
   trip.
 
-Defer the helpers the one-path route never calls (`PendingAcks::follow`,
-`PendingAcks::heard_since_sent()`, `NumberSpace::resend_in_flight`,
-`Path::is_answering`) to the protocol rather than land dead code. The
-connection's own `heard_since_sent` field on `main` drives keep-alive and
-stays.
+Defer what the one-path route never calls to the protocol rather than land
+dead code: `Path::is_answering` and the first-PTO resend branch in
+`on_loss_detection_timeout`, the only user of `NumberSpace::resend_in_flight`.
+The connection's `heard_since_sent` field moves onto `Path<R>`, where
+`Path::on_heard` sets it to drive `probe_when_heard`; it is not
+`PendingAcks::heard_since_sent()`, which stays with the protocol.
 
 It changes no behavior, so verify that three ways: the whole kuic suite
 passes unchanged and every drill mutation still trips, `one_path_layout`
@@ -81,8 +84,3 @@ fallback, and the order timers fire in.
 ## Required
 
 - [The receive path inlines `Frame`'s drop again](/quest/m3/quic-multipath/frame-drop-glue.md) - a clean merge-base, so its receive win doesn't hide this piece's cost
-
-## Related
-
-- [Demote stale sessions' routes](https://github.com/moq-dev/moq/pull/9838) - edits kuic's keep-alive in `connection/mod.rs`; whichever lands second rebases over it
-- [Fix dual-stack NAT rebinding, prev_path rollback, and probe gating](https://github.com/moq-dev/moq/pull/9712) - edits the same path code; whichever lands second rebases over it

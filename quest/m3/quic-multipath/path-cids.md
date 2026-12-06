@@ -14,7 +14,8 @@ One of three pieces that per-path state split into on 2026-12-06 (maintainer;
 see [the path route](/quest/m3/quic-multipath/path-route.md)). It can be built
 and reviewed in parallel with
 [number spaces](/quest/m3/quic-multipath/number-spaces.md); whichever lands
-second rebases about ten lines. Ack frequency rides here rather than alone,
+second rebases a few dozen lines (`overhead_1rtt` and its callers,
+`datagram.rs`, and the ACK_FREQUENCY arm of `process_payload`). Ack frequency rides here rather than alone,
 since it would save little diff for a full measurement and review round.
 
 Lift from PR 9897's head `540565525`, leaving out every `R::many` branch and
@@ -25,9 +26,16 @@ the abandoned-path loops, and keep out the hot-path splits
 - `cid_state.rs`: `Cids { local, remote }`, here rather than in
   `multipath.rs`, since both routes use it. `CidState::{lifetime, issued,
   active}` have no one-path caller and stay with the protocol.
-- `route.rs`: `Paths::iter_mut`, first called by `reset_cid_retirement`.
-- `spaces.rs`: `Retransmits::retire_cids` keyed by path.
-- `datagram.rs`: the remote connection IDs as an `Option`.
+- `route.rs`: `Route::path`, first called for `NewIdentifiers` and the
+  NEW_CONNECTION_ID frames, and `Paths::iter_mut`, first called by
+  `reset_cid_retirement`.
+- `spaces.rs`: `Retransmits::retire_cids` keyed by path;
+  `Retransmits::forget_path` stays with the protocol. If this lands ahead of
+  number spaces, `PacketSpace::overhead_1rtt` takes `cid_len: usize` here
+  (keeping `pn: Option<u64>`), since its `&CidQueue` argument becomes an
+  `Option`.
+- `datagram.rs`: the remote connection IDs as an `Option`, passing
+  `rem_cids.map_or(MAX_CID_SIZE, ...)`.
 - `ack_frequency.rs`: in-flight frames keyed by path, packet number,
   sequence, and delay, `ack_frequency_received` decoupled from
   `PendingAcks`, and a test that two paths' equal packet numbers don't
@@ -36,6 +44,14 @@ the abandoned-path loops, and keep out the hot-path splits
   `received_new_cid` and `received_retire_cid` as methods, and the path
   threaded through reset tokens, CID retirement, `PushNewCid`, and the CID
   frames.
+
+Keep two behaviors of `main` that the reference changes for multipath, and
+leave them to the protocol: `replace_path` does not call
+`register_reset_token`, which would move the stateless reset token to every
+new (even unvalidated) address on migration; and `received_new_cid` keeps
+no branch for a path without remote connection IDs, so
+`CidQueue::new_path` stays with the protocol, since path 0 always starts
+with one.
 
 It changes no behavior, so verify it as the path route does: the whole kuic
 suite and every drill mutation, `one_path_layout`, and no counted row more
