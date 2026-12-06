@@ -40,7 +40,8 @@ What exists, to build on and not beside:
   [kuic's landing count](/quest/m3/kuic-perf/landing.md) counts each
   landing that can move kuic against its parent, and
   [the batch count](/quest/m3/landing-counts/batch-count.md) counts every
-  crate's range and bisects it.
+  other crate's range, and kuic for landings the landing count missed, and
+  bisects it.
   [Repeatable counts](/quest/m3/repeatable-instruction-counts.md) owns
   their determinism. Nothing here redoes those.
 - **Wall clock, nightly.** Nightly's paired comparison times every bench

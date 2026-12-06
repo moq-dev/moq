@@ -42,7 +42,7 @@ Guidance, for the implementer to confirm against the tree:
   instruction half and its bounds, head against the landing's parent
   (`HEAD^` of the squash commit), so the rule, the author's run, and this
   count agree by construction. No row more than 1% over with every
-  opt-in, off-by-default extension off; control rows unmoved unless the
+  opt-in, off-by-default extension unnegotiated; control rows unmoved unless the
   landing touched their code.
 - **Where it runs.** Not a cold build on a hosted runner (landing counts
   rejected that). Instruction builds bypass `mbx`
@@ -62,7 +62,9 @@ Guidance, for the implementer to confirm against the tree:
   filer to the landing count (a kixel-ai/quest PR, or an issue there if
   it cannot land one). The questline's m0 list in `quest/README.md` names
   the landing count. The quest holds every release until fixed, or until
-  a maintainer accepts it by deleting it with the decision recorded.
+  a maintainer accepts it by deleting it with the decision recorded. A
+  cost the landing's PR already had accepted under the rule still files
+  one; it is expected, and deleting it cites that PR's decision.
 - **One quest per regression.** The batch count later counts the same
   range. It skips kuic's rows for landings the landing count already
   judged (passed, filed, or accepted), so an accepted regression whose

@@ -39,7 +39,7 @@ Decided 2026-12-01 (maintainer, `/quest-plan` of
 every release: the cut, a release-plz patch, and a backport (rejected: only the
 cut, through `cut.md` requiring m0; per-quest blockers in `cut.md` alone). A
 regression or flake in a suite the release checks run, whether a release check
-or a Nightly batch finds it, is filed in m0, and a maintainer accepts it by
+or a Nightly batch finds it, or a regression kuic's landing count finds, is filed in m0, and a maintainer accepts it by
 deleting its quest with the decision recorded. A signal-only suite's failure
 (Interop, quic-interop, ietf-conformance, Smoke, Cache, sizes, the OSS
 scanner, the emulated legs, and the weekly tier) goes to m3 instead: Interop's
@@ -51,8 +51,8 @@ once a package publishes, joins m3 or waits under `## Parked`, so it never holds
 the release it waits on. The `release` branch's merge queue (to be renamed
 `stable` under kixel-ai/quest's main/stable contract) is to refuse every PR
 into it while `main`'s `quest/m0/` holds any quest, and Kixel Quest's
-`quest land` is to file a red release check, or a red Nightly batch suite
-the release checks also run, in m0 (a signal-only suite files in m3, below), as
+`quest land` is to file a red release check, a red Nightly batch suite
+the release checks also run, or a red kuic landing count, in m0 (a signal-only suite files in m3, below), as
 kixel-ai/quest's
 [m0 gate](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/m0-gate.md)
 and [red suites](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/red-suites.md)

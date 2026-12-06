@@ -5,8 +5,8 @@
 Every change to kuic is measured against its merge-base before it merges,
 by one rule and one command, and a change that makes kuic slower is tied to
 the PR that made it. Work on kuic, starting with
-[the multipath epic](/quest/m3/quic-multipath/README.md)'s route seam and
-protocol port, then builds on a figure it can trust.
+[the multipath epic](/quest/m3/quic-multipath/README.md)'s protocol port and
+the children after it, then builds on a figure it can trust.
 
 Non-goals: a nightly hardware series on a dedicated host, which is
 [its own quest](/quest/m4/perf/kuic-series.md); other crates' benches; the
@@ -44,7 +44,8 @@ kuic PRs; the rule and the nightly series alone).
 [The landing quest](/quest/m3/kuic-perf/landing.md) builds it. This is
 newer than [landing counts](/quest/m3/landing-counts/README.md)' 2026-12-01
 rejection of a kuic-scoped, post-merge count, and wins for kuic; the
-Nightly batch count still covers every crate, kuic included.
+Nightly batch count still covers every other crate, and kuic for any
+landing the landing count missed or failed to count.
 
 **Where the rule lives.** Crate rules live in a nested `AGENTS.md`
 (`rs/kio`, `rs/moq-net`, `rs/moq-relay`), and kuic had none: its only rules
@@ -126,7 +127,10 @@ benchmark lock (`bench/lock.sh`) for the hardware and wall-clock parts.
    ten repetitions, rotating which binary goes first.
    `connection_blocked` is not one of them: it rebuilds a connection and up
    to 1024 blocked writers every iteration, which `perf stat` counts with
-   the row, so the 64-byte write stands in for the stream calls.
+   the row, so the 64-byte write stands in for the stream calls. The rows
+   kept still count what Criterion leaves untimed (the handshake row's
+   teardown, `receive_lease`'s client half), so counters compare only as
+   ratios between copies of the same row, never as the row's own cost.
    - Pin every run to one core of one type, the same for all, with its SMT
      sibling (`thread_siblings_list` under the CPU's `topology` in sysfs)
      left idle, since the two share the instruction cache and front end

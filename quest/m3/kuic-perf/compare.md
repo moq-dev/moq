@@ -44,7 +44,7 @@ Recommended, for the implementer to confirm:
   that was not quiet), a base that does not build: each is an error naming
   the cause, never a row in the table.
 - **Bounds from the rule, in one place.** No row more than 1% over with
-  every opt-in, off-by-default extension off; the control rows unmoved
+  every opt-in, off-by-default extension unnegotiated; the control rows unmoved
   unless the PR touched their code; cycles and refills per instruction
   inside the A/A, and time per iteration (Criterion's thread-CPU estimate
   from normal runs, never a fixed-duration run's `task-clock`, and the
