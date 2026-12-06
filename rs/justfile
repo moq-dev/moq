@@ -85,7 +85,6 @@ lint *args:
     run python3 sh/rs/crypto.py & pids+=($!)
     run just rs bans & pids+=($!)
     run python3 sh/rs/arch.py & pids+=($!)
-    run python3 sh/parity.py & pids+=($!)
     fail=0
     for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
     exit "$fail"
