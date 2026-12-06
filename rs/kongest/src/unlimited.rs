@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use super::{Ack, Ce, Controller, Factory, Init, Loss, Packet, Sent};
+use super::{Ack, Ce, Controller, Delivery, Factory, Init, Loss, Packet, Sent};
 use crate::Instant;
 
 /// No congestion control: a window that never shrinks, and no pacing.
@@ -10,13 +10,11 @@ use crate::Instant;
 pub struct Unlimited;
 
 impl Controller for Unlimited {
-    fn on_sent(&mut self, _sent: Sent) -> Packet {
-        Packet::default()
-    }
+    fn on_sent(&mut self, _sent: Sent, _packet: &mut Packet) {}
 
-    fn on_ack(&mut self, _ack: Ack<'_>) {}
+    fn on_ack(&mut self, _ack: Ack<'_>, _delivery: &mut Delivery) {}
 
-    fn on_loss(&mut self, _loss: Loss<'_>) {}
+    fn on_loss(&mut self, _loss: Loss<'_>, _delivery: &Delivery) {}
 
     fn on_ce(&mut self, _ce: Ce) {}
 

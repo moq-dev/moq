@@ -180,7 +180,7 @@ struct Inner {
 	// has stopped writing. Empty and never touched when expiry is disabled: the byte
 	// budget needs no registry, since a track that never writes never grows the pool.
 	// Weak, because a track owns its account and the account must not outlive it.
-	tracks: kio::Lock<slab::Slab<Weak<Track>>>,
+	tracks: kio::Lock<BTreeMap<Id, Weak<Track>>>,
 	// The first instant a driver supplied, and the latest as micros past it, so reading
 	// the wall clock never runs behind the time the drivers keep; see [`Pool::now_wall`].
 	// Unset until a driver collects, which is also what arms wall-clock deadlines.
@@ -201,8 +201,8 @@ struct Inner {
 /// earliest deadline forward in time, never per read.
 #[derive(Default)]
 struct WallDeadlines {
-	// Keyed by the track account's address too, so tracks sharing an instant coexist.
-	due: BTreeMap<(crate::clock::Instant, usize), Weak<Track>>,
+	// Keyed by the track account's id too, so tracks sharing an instant coexist.
+	due: BTreeMap<(crate::clock::Instant, Id), Weak<Track>>,
 	// The drivers collecting this pool, woken when a deadline earlier than any they
 	// were told about is armed.
 	drivers: kio::WaiterList,
@@ -245,7 +245,7 @@ impl Pool {
 				tick: AtomicU64::new(0),
 				access_sum: AtomicU64::new(0),
 				access_count: AtomicU64::new(0),
-				tracks: kio::Lock::new(slab::Slab::new()),
+				tracks: kio::Lock::default(),
 				wall_epoch: OnceLock::new(),
 				wall_micros: AtomicU64::new(0),
 				wall: kio::Lock::default(),
@@ -433,13 +433,7 @@ impl Pool {
 			held.shrink_to(len * 2);
 		}
 		// Upgrade outside each track's lock: dropping its last account unregisters it.
-		let tracks: Vec<_> = self
-			.inner
-			.tracks
-			.lock()
-			.iter()
-			.filter_map(|(_, track)| track.upgrade())
-			.collect();
+		let tracks: Vec<_> = self.inner.tracks.lock().values().filter_map(Weak::upgrade).collect();
 		for track in tracks {
 			track.sweep();
 		}
@@ -580,11 +574,10 @@ impl Pool {
 	/// drivers if it is now the pool's earliest.
 	fn schedule(&self, at: crate::clock::Instant, replaced: Option<crate::clock::Instant>, track: &Arc<Track>) {
 		let mut wall = self.inner.wall.lock();
-		let address = Arc::as_ptr(track) as usize;
 		if let Some(replaced) = replaced {
-			wall.due.remove(&(replaced, address));
+			wall.due.remove(&(replaced, track.id));
 		}
-		let key = (at, address);
+		let key = (at, track.id);
 		wall.due.insert(key, Arc::downgrade(track));
 		if wall.due.first_key_value().is_some_and(|(first, _)| *first == key) {
 			let mut drivers = std::mem::take(&mut wall.drivers);
@@ -612,13 +605,7 @@ impl Pool {
 	#[cfg(test)]
 	fn date(&self, now: crate::clock::Instant) {
 		self.advance(now, false, None);
-		let tracks: Vec<_> = self
-			.inner
-			.tracks
-			.lock()
-			.iter()
-			.filter_map(|(_, track)| track.upgrade())
-			.collect();
+		let tracks: Vec<_> = self.inner.tracks.lock().values().filter_map(Weak::upgrade).collect();
 		for track in tracks {
 			if let Some(state) = track.state.upgrade() {
 				state.read().date_cache_accesses(self.now());
@@ -626,16 +613,15 @@ impl Pool {
 		}
 	}
 
-	/// Enter a track account into the sweep registry, returning its key. `None` when
-	/// idle reclamation is off, which is what keeps a bare pool free of bookkeeping.
-	fn register(&self, track: &Arc<Track>) -> Option<usize> {
-		self.expiry()?;
-		Some(self.inner.tracks.lock().insert(Arc::downgrade(track)))
+	/// Enter a track account into the sweep registry, which only a pool with idle
+	/// reclamation keeps, so a bare pool stays free of bookkeeping.
+	fn register(&self, track: &Arc<Track>) {
+		self.inner.tracks.lock().insert(track.id, Arc::downgrade(track));
 	}
 
 	/// Drop a track account from the sweep registry.
-	fn unregister(&self, key: usize) {
-		self.inner.tracks.lock().remove(key);
+	fn unregister(&self, id: Id) {
+		self.inner.tracks.lock().remove(&id);
 	}
 
 	/// Returns true if both handles share the same underlying pool.
@@ -805,8 +791,8 @@ struct EdgesInner {
 }
 
 /// A track's place among its session's edges with taken frames: its [`EdgeKey`], then its
-/// account's address, which keeps two tracks at one key apart.
-type TakenKey = (EdgeKey, usize);
+/// account's id, which keeps two tracks at one key apart.
+type TakenKey = (EdgeKey, Id);
 
 impl Edges {
 	/// A budget of `limit` bytes, or unbounded for `None`.
@@ -959,7 +945,7 @@ impl Edges {
 		};
 		let mut taken = inner.taken.lock().unwrap_or_else(PoisonError::into_inner);
 		let mut listed = track.listed.lock().unwrap_or_else(PoisonError::into_inner);
-		let at = Arc::as_ptr(track) as usize;
+		let at = track.id;
 		match (*listed, again) {
 			(Some(key), true) => {
 				taken.remove(&(key, at));
@@ -1045,7 +1031,7 @@ impl Edges {
 		}
 		let mut taken = inner.taken.lock().unwrap_or_else(PoisonError::into_inner);
 		if let Some(key) = track.listed.lock().unwrap_or_else(PoisonError::into_inner).take() {
-			taken.remove(&(key, Arc::as_ptr(track) as usize));
+			taken.remove(&(key, track.id));
 		}
 		track.taken.store(false, Ordering::SeqCst);
 	}
@@ -1103,6 +1089,18 @@ const WRITE_CHARGE_THRESHOLD: u64 = 256 * 1024;
 /// stale backlogs steadily.
 const EXPIRY_SCAN_TICKS: u64 = 1000 / TICK_MS;
 
+/// A track account's identity, unique within the process: each one made, the default
+/// included, takes the next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Id(u64);
+
+impl Default for Id {
+	fn default() -> Self {
+		static NEXT: AtomicU64 = AtomicU64::new(0);
+		Self(NEXT.fetch_add(1, Ordering::Relaxed))
+	}
+}
+
 /// One track's account against the [`Pool`], shared with every group it creates.
 ///
 /// Groups charge their bytes here (through a [`Charge`]) rather than straight into the
@@ -1130,9 +1128,11 @@ pub(super) struct Track {
 	// The track that pays this account off, holding the groups being charged.
 	state: kio::Weak<TrackState>,
 
-	// This account's slot in the pool's sweep registry, absent when the pool has no
+	// What keys this account in the pool's deadlines, sweep registry, and edge lists.
+	id: Id,
+	// Whether this account is in the pool's sweep registry: not when the pool has no
 	// expiry window (nothing is registered) or for the detached default account.
-	sweep: OnceLock<usize>,
+	swept: bool,
 
 	// The track's reads parked on their drift budget. Here because this account is the
 	// link every group's frame writes already follow back to the track.
@@ -1284,10 +1284,7 @@ impl Track {
 
 	/// End the largest stream once the track ends: no newer frame can follow.
 	pub(super) fn end_largest(&self) {
-		let mut largest = self.largest.lock();
-		if !largest.ended {
-			largest.ended = true;
-		}
+		self.largest.lock().ended = true;
 	}
 
 	/// Poll for a largest location within `bounds` newer than `seen`, recording it there.
@@ -1341,6 +1338,7 @@ impl Track {
 		if let Some(inner) = &edges.0 {
 			inner.tracks.fetch_add(1, Ordering::Relaxed);
 		}
+		let pool_expires = pool.expiry().is_some();
 		let track = Arc::new(Self {
 			pool,
 			frames,
@@ -1356,7 +1354,8 @@ impl Track {
 			next_expiry: AtomicU64::new(0),
 			expiry_cursor: AtomicUsize::new(0),
 			state,
-			sweep: OnceLock::new(),
+			id: Id::default(),
+			swept: pool_expires,
 			wakes: Default::default(),
 			largest: Default::default(),
 			declared: AtomicBool::new(false),
@@ -1364,8 +1363,8 @@ impl Track {
 			readers: Readers::default(),
 			admits: track::Admits::default(),
 		});
-		if let Some(key) = track.pool.register(&track) {
-			let _ = track.sweep.set(key);
+		if track.swept {
+			track.pool.register(&track);
 		}
 		track
 	}
@@ -1728,13 +1727,12 @@ impl Drop for Track {
 			self.pool.sub(flate::ENCODER_HEAP);
 			self.pool.count(Class::Pinned, flate::ENCODER_HEAP, false);
 		}
-		if let Some(key) = self.sweep.get() {
-			self.pool.unregister(*key);
+		if self.swept {
+			self.pool.unregister(self.id);
 		}
 		// Its deadline would otherwise linger in a shared pool until it came due.
 		if let Some(at) = self.wakes.wall_armed() {
-			let address = std::ptr::from_ref::<Self>(self) as usize;
-			self.pool.inner.wall.lock().due.remove(&(at, address));
+			self.pool.inner.wall.lock().due.remove(&(at, self.id));
 		}
 	}
 }

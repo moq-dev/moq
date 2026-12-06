@@ -1848,7 +1848,7 @@ describe("Decoder across a rename or a pause", () => {
 			const before = { silent: playback.counts.silent, skips: ring?.skips ?? 0 };
 			let lowest = delay;
 			const watch = new Effect();
-			watch.subscribe(playback.sync.out.delay, (value) => {
+			watch.watch(playback.sync.out.delay, (value) => {
 				lowest = lowest.min(value);
 			});
 

@@ -30,8 +30,7 @@ learns up front that the system's picker owns windows and displays, so every
 window and display listing call is `Unsupported`, even with XWayland running.
 
 Not part of this: capturing an app off macOS, which
-[Windows](/quest/m3/capture-windows.md) and
-[Linux](/quest/m3/capture-linux.md) capture parity decide, microphones, and
+Windows and [Linux](/quest/m3/capture-linux.md) capture parity decided against, microphones, and
 the picker itself.
 
 ## Plan
@@ -82,7 +81,13 @@ What today's code gets wrong for this, found while planning:
   identifier, which is empty for an app with no bundle, so those collapse
   into one. X11 has only the `WM_CLASS` class. The identity must survive a
   restart, since the studio keeps lists of apps per user, so a process id is
-  not one.
+  not one. Decided 2026-12-01 (maintainer, on
+  [moq-dev/moq#10169](https://github.com/moq-dev/moq/pull/10169)): ✅ on
+  Windows the id is a packaged app's application user model id, otherwise
+  its executable's path, the same id moq-audio's `capture::apps()` reports
+  and `capture::Source::App` takes (`identity` in moq-audio's
+  `capture/wasapi.rs`), so a picker pairs a window with its app's audio. A
+  window hosted by `ApplicationFrameHost` takes its hosted app's id.
 - **Ids across a change.** A display's id is its enumeration index on macOS,
   X11 (`x11:<index>`), and Windows, so plugging in a monitor renumbers the
   rest. An id has to mean one item for as long as it is listed.
@@ -186,5 +191,4 @@ additive.
 ## Related
 
 - [macOS capture listing futures are Send](/quest/m3/capture-shareable-send.md) - the ScreenCaptureKit listing this rewrites; whatever replaces it stays `Send`
-- [Windows capture parity](/quest/m3/capture-windows.md) - decides whether a listed app can be captured on Windows
 - [Linux capture parity](/quest/m3/capture-linux.md) - the portal-picked source that stands in for a list on Wayland, and app capture on Linux

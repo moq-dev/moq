@@ -1,13 +1,12 @@
 import { expect, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
 import { Signal } from "@moq/signals";
 import { FrameTooLarge, StreamCode, StreamError, TimestampMismatch } from "./error.ts";
 import { encodable } from "./flate/group.ts";
 import { Producer } from "./group.ts";
 import { timestampObjectId } from "./ietf/object.ts";
 import { hooks, type Replacement } from "./internal.ts";
-import { textFrame } from "./mock.ts";
+import { frameText, manual, textFrame } from "./mock.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import { authoredInfo, Producer as TrackProducer } from "./track.ts";
 
@@ -148,7 +147,7 @@ test("the last timed Object ID matches a fresh derivation", () => {
 // A join reads the cached group's moq-timestamp Object ID from the group itself, never replaying it
 // into a mirror, and agrees with what a mirror of it derives.
 test("a join reads the cached timed Object ID without mirroring the group", () => {
-	const producer = new TrackProducer("timed").accept({ timescale: Timescale.MILLI, maxAge: Duration.millis(60_000) });
+	const producer = new TrackProducer("timed", { timescale: Timescale.MILLI, maxAge: Duration.millis(60_000) });
 	const subscriber = producer.subscribe({ ranges: [{}] });
 	const group = hooks.createEmpty(producer, 1000n);
 	const ids: (bigint | undefined)[] = [];
@@ -168,129 +167,115 @@ test("a join reads the cached timed Object ID without mirroring the group", () =
 });
 
 test("a frame read late keeps the instant it landed, plain, compressed, or resumed", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
-	try {
-		const plain = new Producer(0n);
-		const compressed = new Producer(0n);
-		// Frame 0 lands before compression binds, so the restored copy must carry its stamp too.
-		compressed.writeFrame(textFrame("a"));
-		hooks.bindGroupCompression(compressed, true);
-		const first = clock.now();
-		plain.writeFrame(textFrame("a"));
-		clock.jump(Duration.millis(10));
-		const second = clock.now();
-		plain.writeFrame(textFrame("b"));
-		compressed.writeFrame(textFrame("b"));
-		clock.jump(Duration.millis(1000));
+	using clock = manual();
+	const plain = new Producer(0n);
+	const compressed = new Producer(0n);
+	// Frame 0 lands before compression binds, so the restored copy must carry its stamp too.
+	compressed.writeFrame(textFrame("a"));
+	hooks.bindGroupCompression(compressed, true);
+	const first = clock.now();
+	plain.writeFrame(textFrame("a"));
+	clock.jump(Duration.millis(10));
+	const second = clock.now();
+	plain.writeFrame(textFrame("b"));
+	compressed.writeFrame(textFrame("b"));
+	clock.jump(Duration.millis(1000));
 
-		const reader = plain.consume();
-		expect(reader.tryReadFrame()?.created).toEqual(first);
-		expect((await reader.readFrameIndex())?.created).toEqual(second);
-		const stored = compressed.consume();
-		expect((await hooks.readGroupFrame(stored, true))?.frame.created).toEqual(first);
-		expect((await stored.readFrame())?.created).toEqual(second);
+	const reader = plain.consume();
+	expect(reader.tryReadFrame()?.created).toEqual(first);
+	expect((await reader.readFrameIndex())?.created).toEqual(second);
+	const stored = compressed.consume();
+	expect((await hooks.readGroupFrame(stored, true))?.frame.created).toEqual(first);
+	expect((await stored.readFrame())?.created).toEqual(second);
 
-		// A frame written in with a stamp of its own still gets this node's.
-		const forwarded = new Producer(0n);
-		forwarded.writeFrame({
-			payload: new Uint8Array([1]),
-			created: first,
-			timestamp: Timestamp.unscaled(forwarded.start),
-		});
-		expect(forwarded.consume().tryReadFrame()?.created).toEqual(clock.now());
+	// A frame written in with a stamp of its own still gets this node's.
+	const forwarded = new Producer(0n);
+	forwarded.writeFrame({
+		payload: new Uint8Array([1]),
+		created: first,
+		timestamp: Timestamp.unscaled(forwarded.start),
+	});
+	expect(forwarded.consume().tryReadFrame()?.created).toEqual(clock.now());
 
-		// A resumed read takes the stamp the replacement copy holds, not when it was adopted.
-		const failing = new Producer(0n);
-		const resumed = failing.mirror();
-		const replacement = new Producer(0n);
-		replacement.writeFrame(textFrame("a"));
-		const landed = clock.now();
-		replacement.writeFrame(textFrame("b"));
-		hooks.recoverGroup(resumed, {
-			changed: new Signal(0),
-			wants: (cause) => cause.kind === "failed",
-			replace: async () => ({
-				group: replacement.mirror(),
-				expiry: { expired: () => false, changed: [] },
-				adopt: () => {},
-				discard: () => {},
-			}),
-		});
-		failing.writeFrame(textFrame("a"));
-		await resumed.readFrame();
-		clock.jump(Duration.millis(1000));
-		hooks.abortGroup(failing, new Error("copy failed"));
-		expect((await resumed.readFrame())?.created).toEqual(landed);
+	// A resumed read takes the stamp the replacement copy holds, not when it was adopted.
+	const failing = new Producer(0n);
+	const resumed = failing.mirror();
+	const replacement = new Producer(0n);
+	replacement.writeFrame(textFrame("a"));
+	const landed = clock.now();
+	replacement.writeFrame(textFrame("b"));
+	hooks.recoverGroup(resumed, {
+		changed: new Signal(0),
+		wants: (cause) => cause.kind === "failed",
+		replace: async () => ({
+			group: replacement.mirror(),
+			expiry: { expired: () => false, changed: [] },
+			adopt: () => {},
+			discard: () => {},
+		}),
+	});
+	failing.writeFrame(textFrame("a"));
+	await resumed.readFrame();
+	clock.jump(Duration.millis(1000));
+	hooks.abortGroup(failing, new Error("copy failed"));
+	expect((await resumed.readFrame())?.created).toEqual(landed);
 
-		for (const producer of [plain, compressed, forwarded, replacement]) producer.finish();
-	} finally {
-		installed.close();
-	}
+	for (const producer of [plain, compressed, forwarded, replacement]) producer.finish();
 });
 
 test("a group read late keeps the instant it joined, alone, on a track, or resumed", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
-	try {
-		const created = clock.now();
-		const alone = new Producer(0n);
-		const track = new TrackProducer("test");
-		const subscriber = track.subscribe();
-		const live = hooks.createEmpty(track, 0n);
-		live.writeFrame(textFrame("a"));
-		clock.jump(Duration.millis(1000));
+	using clock = manual();
+	const created = clock.now();
+	const alone = new Producer(0n);
+	const track = new TrackProducer("test", { timescale: Timescale.MILLI });
+	const subscriber = track.subscribe();
+	const live = hooks.createEmpty(track, 0n);
+	live.writeFrame(textFrame("a"));
+	clock.jump(Duration.millis(1000));
 
-		expect(alone.consume().created).toEqual(created);
-		expect((await subscriber.recvGroup())?.created).toEqual(created);
+	expect(alone.consume().created).toEqual(created);
+	expect((await subscriber.recvGroup())?.created).toEqual(created);
 
-		// A resumed read keeps the original group's arrival, not the replacement copy's.
-		const original = clock.now();
-		const failing = new Producer(0n);
-		const resumed = failing.mirror();
-		clock.jump(Duration.millis(1000));
-		const replacement = new Producer(0n);
-		replacement.writeFrame(textFrame("a"));
-		replacement.writeFrame(textFrame("b"));
-		hooks.recoverGroup(resumed, {
-			changed: new Signal(0),
-			wants: (cause) => cause.kind === "failed",
-			replace: async () => ({
-				group: replacement.mirror(),
-				expiry: { expired: () => false, changed: [] },
-				adopt: () => {},
-				discard: () => {},
-			}),
-		});
-		failing.writeFrame(textFrame("a"));
-		await resumed.readFrame();
-		hooks.abortGroup(failing, new Error("copy failed"));
-		expect((await resumed.readFrame())?.payload).toEqual(textFrame("b").payload);
-		expect(resumed.created).toEqual(original);
+	// A resumed read keeps the original group's arrival, not the replacement copy's.
+	const original = clock.now();
+	const failing = new Producer(0n);
+	const resumed = failing.mirror();
+	clock.jump(Duration.millis(1000));
+	const replacement = new Producer(0n);
+	replacement.writeFrame(textFrame("a"));
+	replacement.writeFrame(textFrame("b"));
+	hooks.recoverGroup(resumed, {
+		changed: new Signal(0),
+		wants: (cause) => cause.kind === "failed",
+		replace: async () => ({
+			group: replacement.mirror(),
+			expiry: { expired: () => false, changed: [] },
+			adopt: () => {},
+			discard: () => {},
+		}),
+	});
+	failing.writeFrame(textFrame("a"));
+	await resumed.readFrame();
+	hooks.abortGroup(failing, new Error("copy failed"));
+	expect((await resumed.readFrame())?.payload).toEqual(textFrame("b").payload);
+	expect(resumed.created).toEqual(original);
 
-		for (const producer of [alone, live, replacement]) producer.finish();
-		subscriber.close();
-		track.close();
-	} finally {
-		installed.close();
-	}
+	for (const producer of [alone, live, replacement]) producer.finish();
+	subscriber.close();
+	track.close();
 });
 
 test("zero group PTS keeps its scale and scale-less groups stay unstamped", () => {
-	const installed = new Manual().install();
-	try {
-		for (const timestamp of [Timestamp.unscaled(0n), Timestamp.fromMicros(0)]) {
-			const producer = new Producer(0n);
-			const consumer = producer.consume();
-			expect(hooks.groupLatest(consumer)).toBeUndefined();
-			producer.writeFrame({ payload: new Uint8Array(), timestamp });
-			// A group key is no presentation time.
-			expect(hooks.groupLatest(consumer)).toBe(timestamp.scale === undefined ? undefined : timestamp);
-			consumer.close();
-			producer.finish();
-		}
-	} finally {
-		installed.close();
+	using _clock = manual();
+	for (const timestamp of [Timestamp.unscaled(0n), Timestamp.fromMicros(0)]) {
+		const producer = new Producer(0n);
+		const consumer = producer.consume();
+		expect(hooks.groupLatest(consumer)).toBeUndefined();
+		producer.writeFrame({ payload: new Uint8Array(), timestamp });
+		// A group key is no presentation time.
+		expect(hooks.groupLatest(consumer)).toBe(timestamp.scale === undefined ? undefined : timestamp);
+		consumer.close();
+		producer.finish();
 	}
 });
 
@@ -560,7 +545,7 @@ test("readable waits past replayed frames after adopting an open replacement", a
 		},
 	});
 	producer.writeFrame(textFrame("zero"));
-	expect(await consumer.readString()).toBe("zero");
+	expect(await consumer.readFrame().then(frameText)).toBe("zero");
 	replacement.writeFrame(textFrame("zero"));
 	route.set(true);
 
@@ -601,7 +586,7 @@ test("done ignores replayed frames an adopted copy buffers", async () => {
 		}),
 	});
 	producer.writeFrame(textFrame("zero"));
-	expect(await consumer.readString()).toBe("zero");
+	expect(await consumer.readFrame().then(frameText)).toBe("zero");
 	route.set(true);
 
 	const readable = consumer.readable();
@@ -623,7 +608,7 @@ test("buffered frames are still readable after the group closes", async () => {
 	producer.finish();
 
 	// Closing doesn't discard buffered frames; the blocking reader drains them before ending.
-	expect(await consumer.readString()).toBe("a");
+	expect(await consumer.readFrame().then(frameText)).toBe("a");
 	expect(await consumer.readFrame()).toBeUndefined();
 });
 
@@ -1090,7 +1075,7 @@ test("a drained unfinished group fails with Old when its budget gives up", async
 	const expired = new Signal(false);
 	hooks.expireGroup(consumer, { expired: () => expired.peek(), changed: [expired] });
 
-	expect(await consumer.readString()).toBe("a");
+	expect(await consumer.readFrame().then(frameText)).toBe("a");
 	const pending = consumer.readFrame();
 	expired.set(true);
 

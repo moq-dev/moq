@@ -3,6 +3,7 @@ import { closeReason, error, ProtocolViolation, StreamCode, StreamError } from "
 import type * as Path from "../path.ts";
 import { concat, Reader, type Stream, type Writer } from "../stream.ts";
 import type { Deadline } from "../util/deadline.ts";
+import { Budget } from "../util/yield.ts";
 import { type RequestCondition, type RequestKind, toRequestCode } from "./error.ts";
 import { GoAway } from "./goaway.ts";
 import * as Message from "./message.ts";
@@ -85,40 +86,24 @@ export async function refuseReserved(request: RequestStream): Promise<void> {
 	});
 }
 
-/**
- * The GOAWAYs the peer sent on one request stream. `client` is our own role: only a server
- * may name a new session.
- * @internal
- */
-type GoAways = { client: boolean; seen: boolean };
-
-// One reader spans the initial response and later updates on the same request.
-const goaways = new WeakMap<Reader, GoAways>();
+/** Shared by every request stream, so many skipping GOAWAYs at once still yield. */
+const goawayBudget = new Budget();
 
 /**
  * Read the type of a request stream's next message, or undefined once the peer finishes.
- * The peer may send one GOAWAY on a request stream, consumed here; a second,
- * or a client's naming a new session, is a protocol violation.
+ * A GOAWAY migrating the request asks nothing of it, so it is skipped.
  * @internal
  */
-export async function nextMessage(reader: Reader, version: IetfVersion, client: boolean): Promise<number | undefined> {
-	let goaway = goaways.get(reader);
-	if (!goaway) {
-		goaway = { client, seen: false };
-		goaways.set(reader, goaway);
-	}
+export async function nextMessage(reader: Reader, version: IetfVersion): Promise<number | undefined> {
 	try {
 		for (;;) {
 			if (await reader.done()) return undefined;
 			const type = await reader.u53();
 			if (type !== GoAway.id) return type;
-			if (goaway.seen) throw new ProtocolViolation("second GOAWAY on a request stream");
-			goaway.seen = true;
-			// Draft-18's Request ID belongs on the control stream only.
-			const msg = await GoAway.decode(reader, version);
-			if (msg.requestId !== undefined) throw new ProtocolViolation("request stream GOAWAY carries a Request ID");
-			if (!goaway.client && msg.newSessionUri !== "")
-				throw new ProtocolViolation("client GOAWAY names a new session");
+			await GoAway.decode(reader, version);
+			// A peer may send any number of GOAWAYs, so skipping them must not hold the host.
+			const pause = goawayBudget.poll();
+			if (pause !== undefined) await pause;
 		}
 	} catch (err) {
 		throw malformed(err, "request stream message");
@@ -328,7 +313,7 @@ export class RequestStream {
 	async #readFramed(): Promise<Framed | undefined> {
 		const reader = this.#stream.reader;
 		const version = this.#session.version;
-		const type = await nextMessage(reader, version, this.#session.client);
+		const type = await nextMessage(reader, version);
 		if (type === undefined) return undefined;
 		try {
 			const size = await Message.readLength(reader);

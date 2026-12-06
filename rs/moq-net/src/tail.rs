@@ -188,12 +188,6 @@ impl Tail {
 		self.ledger.accounted(groups)
 	}
 
-	/// See [`Ledger::folds_at`].
-	#[cfg(test)]
-	pub fn folds_at(&self, group: u64) -> Option<Instant> {
-		self.ledger.folds_at(group, self.ledger.grace())
-	}
-
 	/// Whether a data stream whose header arrived is still being read.
 	pub fn is_reading(&self) -> bool {
 		self.active > 0

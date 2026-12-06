@@ -997,13 +997,11 @@ impl Cluster {
 }
 
 impl Controller for Cluster {
-	fn on_sent(&mut self, _sent: congestion::Sent) -> congestion::Packet {
-		Default::default()
-	}
+	fn on_sent(&mut self, _sent: congestion::Sent, _packet: &mut congestion::Packet) {}
 
-	fn on_ack(&mut self, _ack: congestion::Ack<'_>) {}
+	fn on_ack(&mut self, _ack: congestion::Ack<'_>, _delivery: &mut congestion::Delivery) {}
 
-	fn on_loss(&mut self, _loss: congestion::Loss<'_>) {}
+	fn on_loss(&mut self, _loss: congestion::Loss<'_>, _delivery: &congestion::Delivery) {}
 
 	fn on_ce(&mut self, _ce: congestion::Ce) {}
 
@@ -1022,11 +1020,9 @@ impl Controller for Cluster {
 	}
 
 	fn metrics(&self) -> congestion::Metrics {
-		congestion::Metrics {
-			congestion_window: self.window(),
-			probe_inflight: Some(Self::INFLIGHT),
-			..Default::default()
-		}
+		let mut metrics = congestion::Metrics::new(self.window());
+		metrics.probe_inflight = Some(Self::INFLIGHT);
+		metrics
 	}
 
 	fn probes(&self) -> bool {

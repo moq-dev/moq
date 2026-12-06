@@ -112,7 +112,9 @@ broadcast when something serves it again. Drop what was read from the previous i
 on either: its tracks end when its session does.
 
 `MediaTrackConsumer` reads `MediaRead` records in decode order: `kFrame`, `kGap`, or
-`kEnd`, like the audio and video decoders. Match the variant before taking its frame.
+`kEnd`, like the audio and video decoders. Match the variant before taking its frame, and read
+past `kUnknown`, a kind this build cannot name yet that carries no media. Session phases, announce
+events, and JSON window events carry a `kUnknown` case for the same reason.
 A decoder reads everything the track still holds unless a live player sets `start` to
 `moq::DecodeStart::kLatest` in its decoder output, which joins at the group covering the live
 edge less the playout delay (plus an audio track's warmup), as far back as the max delay and the
@@ -216,7 +218,7 @@ Hold the owned `BandwidthConsumer` returned by `session->recv_bandwidth()` to re
 
 ## Viewers
 
-`session->viewers()` divides the receive estimate among the broadcasts you watch, max-min fair by each one's ceiling. `watch(max_bps)` returns a `Viewer` claiming up to a ceiling, the bitrate of the largest rendition you would switch to; its `rate()` reads that viewer's share in bits per second, `std::nullopt` while there is no estimate (keep the current rendition), and `update(max_bps)` changes the ceiling. Holding a viewer requests the estimate like `recv_bandwidth()`, and releasing it releases the claim. The session sends the summed ceilings as its PROBE target; `set_target(bps)` overrides that, `0` sends none, and `std::nullopt` follows the viewers again. `watch`, `update`, and `set_target` return `moq::Error::kOutOfRange` when the ceilings or the target would pass 2^53 - 1 bps, the most a PROBE target carries. Client viewers survive reconnects and read `std::nullopt` while disconnected.
+`session->viewers()` divides the receive estimate among the broadcasts you watch, max-min fair by each one's ceiling. `watch(max_bps)` returns a `Viewer` claiming up to a ceiling, the bitrate of the largest rendition you would switch to; its `rate()` reads that viewer's share in bits per second, `std::nullopt` while there is no estimate (keep the current rendition), and `update(max_bps)` changes the ceiling. Holding a viewer requests the estimate like `recv_bandwidth()`, and releasing it releases the claim; `cancel()` releases it at once, however many copies of the handle remain, after which `rate()` reads `std::nullopt` and `update` returns `moq::Error::kCancelled`. The session sends the summed ceilings as its PROBE target; `set_target(bps)` overrides that, `0` sends none, and `std::nullopt` follows the viewers again. `watch`, `update`, and `set_target` return `moq::Error::kOutOfRange` when the ceilings or the target would pass 2^53 - 1 bps, the most a PROBE target carries. Client viewers survive reconnects and read `std::nullopt` while disconnected.
 
 ```cpp
 auto viewers = session->viewers();
@@ -239,13 +241,13 @@ Start every subscription from `moq::subscription_defaults()` and change its fiel
 
 ## Track demand
 
-`demand()->wanted()` is whether anyone subscribes, and `wanted_changed()` waits for it to change. `demand()->refresh()` resolves once a subscriber asks for a new group: the first group of a track with none, or a join judged by `TrackInfo::refresh`. Write a group starting with a keyframe or snapshot, which answers it, then wait again. Set `refresh.ratio` to have a joining subscriber ask once the newest group has grown past that many times its first frame, and `refresh.interval` to have a request wait until the newest group is that old, which caps how often you make groups however many subscribers ask. A subscriber asks with `consumer->refresh()`, which resolves once the request is sent (forwarded upstream, or read by a local publisher); cancelling the future first withdraws it.
+`demand()->wanted()` is whether anyone subscribes, and `wanted_changed()` waits for it to change. `cancel()` ends every pending and future wait on that watcher. `demand()->refresh()` resolves once a subscriber asks for a new group: the first group of a track with none, or a join judged by `TrackInfo::refresh`. Write a group starting with a keyframe or snapshot, which answers it, then wait again. Set `refresh.ratio` to have a joining subscriber ask once the newest group has grown past that many times its first frame, and `refresh.interval` to have a request wait until the newest group is that old, which caps how often you make groups however many subscribers ask. A subscriber asks with `consumer->refresh()`, which resolves once the request is sent (forwarded upstream, or read by a local publisher); cancelling the future first withdraws it.
 
 Obtain a dynamic track request’s `demand()` before accepting it to watch subscribers through the handoff to its producer. The watch does not keep the track alive and ends when the track closes or the request is rejected.
 
 A producer publishes everything you write, subscribed or not, so a late subscriber can fetch the recent past. Capturing only while `demand()->wanted()` is set is an opt-in that saves the encode but leaves nothing from before the first subscriber.
 
-To end a track nobody wants, release its producer once `wanted_changed()` returns false; a subscriber that joined since is served by the next request for the track while a request handler is live, and reads `Dropped` without one, or once that request's producer is released too before another subscriber joins.
+To end a track nobody wants, release its producer once `wanted_changed()` returns false; a subscriber that joined since reads `Dropped`, unless the producer served a track request and a request handler is live, which the next request for the track then serves, until that request's producer is released too before another subscriber joins.
 
 ## Relaying
 
@@ -265,7 +267,7 @@ Set `ClientConfig::tokens` instead of putting the credential in the URL. The fir
 
 `session->shutdown()` requests a drain immediately; `session->closed().get()` waits up to one second and reports its result. After `session->cancel()`, it reports the cancel's error instead.
 moq-lite-05 and newer wait for the peer to receive finished tails; older Lite
-versions and IETF wait only for transport ACKs. Finish or abort live tracks first.
+versions and IETF wait only for transport ACKs. Finish or close live tracks first.
 
 To end a broadcast cleanly, finish every track, then call `catalog->finish()` on
 its `moq::MediaCatalogProducer` to finish the catalog, which ends the content.
@@ -274,21 +276,24 @@ subscriber still catching up can drain them, until `broadcast->close()` takes it
 offline. How long to keep it up is yours to decide. A track still open at the
 close ends with `Unroutable` (`Internal` over moq-transport, which has no such
 code), and one released without a finish ends cleanly while nobody reads it; a
-reader still reading is served by the next request for the track while a request
-handler is live. That handler must accept it with the info the track was
-published with: another info ends the track with `MalformedTrack`. Serve an
+reader still reading reads `Dropped` as below unless a request handler served
+the track: then the next request for the track serves the reader while a request
+handler is live. That handler must accept it with the info the track was first
+accepted with: another info ends the track with `MalformedTrack`. Serve an
 encoder's track with `moq::VideoProducer::requested()` or
 `moq::AudioProducer::requested()`, given the request and the options the track
-was published with: `MalformedTrack` catches only a changed track info, not changed
-codec settings, which its readers decode with. With no handler, or once the
-producer serving that request is released too before another reader joins, the
-reader reads `Dropped` in process, or `Internal` across the wire. A media container producer is the
-exception: finish it, since releasing it unfinished ends its tracks with
-`Dropped`. A JSON stream or window that published a record also ends cleanly
-when released while nobody reads it, but a reader still reading reads `Dropped`
-instead of being served by the next request, since a next producer would start
-its records over. Readers follow a publisher's runs by announcement, not by that error: see
-[identity and recovery](/concept/identity).
+was first served with: `MalformedTrack` catches only a changed track info, not
+changed codec settings, which its readers decode with. Published upfront, with
+no handler, or once the producer serving that request is released too before
+another reader joins, the reader reads `Dropped` in process, or `Internal`
+across the wire. A media container producer is the exception: finish it, since
+releasing it unfinished ends its tracks with `Dropped`. A JSON stream or window
+is renewed like any other track, but a next producer would start its records
+over, so don't release and recreate one a reader may still want under the same
+name: keep its producer while idle, or publish a fresh one under a new name or
+broadcast. Readers follow a
+publisher's runs by announcement, not by that error: see [identity and
+recovery](/concept/identity).
 
 `moq::shutdown()` stops the `moq-ffi` runtime workers, then the executor.
 Pending calls resolve `Cancelled`, and every object stays safe to drop. Call

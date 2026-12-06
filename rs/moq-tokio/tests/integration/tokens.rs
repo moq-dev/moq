@@ -75,12 +75,12 @@ fn client(version: &str, tokens: &[&str]) -> moq_tokio::Client {
 		.expect("failed to init client")
 }
 
-fn config(version: &str, tokens: &[&str]) -> moq_tokio::connect::Config {
-	let mut config = moq_tokio::connect::Config::default();
-	config.tls.insecure = Some(true);
-	config.version = vec![version.parse().unwrap()];
-	config.tokens = tokens.iter().map(|token| token.parse().unwrap()).collect();
-	config
+fn config(version: &str, tokens: &[&str]) -> moq_tokio::connect::Peer {
+	let mut dial = moq_tokio::connect::Peer::default();
+	dial.config.tls.insecure = Some(true);
+	dial.config.version = vec![version.parse().unwrap()];
+	dial.target.tokens = tokens.iter().map(|token| token.parse().unwrap()).collect();
+	dial
 }
 
 async fn next(server: &mut Server) -> Seen {
@@ -159,8 +159,8 @@ async fn a_refused_credential_without_auth_answers_the_tokens() {
 	refused_credential_answers(config("moq-transport-22", &["old"])).await;
 }
 
-async fn refused_credential_answers(config: moq_tokio::connect::Config) {
-	let version = config.version[0].to_string();
+async fn refused_credential_answers(config: moq_tokio::connect::Peer) {
+	let version = config.config.version[0].to_string();
 	let mut server = serve(&version, "old").await;
 	let client = config.init(Default::default()).expect("failed to init client");
 	let url: url::Url = format!("moqt://localhost:{}/", server.port).parse().unwrap();

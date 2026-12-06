@@ -125,10 +125,7 @@ async fn assert_refused_then_winner(
 		.expect("the read panicked")
 		.expect_err("the claim's refusal stands");
 	assert!(
-		matches!(
-			ended,
-			moq_net::Error::Unroutable | moq_net::Error::Stream(moq_net::StreamError::Unroutable)
-		),
+		matches!(ended, moq_net::Error::Stream(moq_net::StreamError::Unroutable)),
 		"{ended:?}"
 	);
 

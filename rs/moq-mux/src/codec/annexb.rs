@@ -62,7 +62,7 @@ fn payload(nal: &[u8], header: usize) -> &[u8] {
 }
 
 /// The four-byte Annex B start code preceding a NAL unit.
-pub const START_CODE: Bytes = Bytes::from_static(&[0, 0, 0, 1]);
+pub(crate) const START_CODE: Bytes = Bytes::from_static(&[0, 0, 0, 1]);
 
 /// Annex B parsing errors.
 #[derive(Debug, Clone, thiserror::Error)]
@@ -540,20 +540,8 @@ impl<'a, T: Buf + AsRef<[u8]> + 'a> Iterator for NalIterator<'a, T> {
 	}
 }
 
-/// Rewrite a length-prefixed NALU buffer (avc1/hvc1 sample, each NAL preceded
-/// by a `length_size`-byte big-endian length) into Annex-B by replacing every
-/// length prefix with a 4-byte start code. This is the inverse of the
-/// length-prefixing done by [`crate::codec::h264::Avc1`] / [`crate::codec::h265::Hvc1`].
-pub fn length_prefixed_to_annexb(data: &[u8], length_size: usize, out: &mut Vec<u8>) -> Result<()> {
-	for nal in length_prefixed_nals(data, length_size)? {
-		out.extend_from_slice(&START_CODE);
-		out.extend_from_slice(nal?);
-	}
-	Ok(())
-}
-
 /// Return the leading start code size, or `None` if more bytes are needed.
-pub fn after_start_code(b: &[u8]) -> Result<Option<usize>> {
+pub(crate) fn after_start_code(b: &[u8]) -> Result<Option<usize>> {
 	if b.len() < 3 {
 		return Ok(None);
 	}
@@ -715,23 +703,6 @@ mod tests {
 		let mut expected = prefix.to_vec();
 		expected.extend_from_slice(&[0, 0, 0, 1, 0x09, 1, 0x80]);
 		assert_eq!(from_length_prefixed(payload, 4, Some(&prefix)).unwrap(), expected);
-	}
-
-	#[test]
-	fn length_prefixed_to_annexb_rewrites_prefixes() {
-		// Two 4-byte-length-prefixed NALs -> two start-code-delimited NALs.
-		let input = [0, 0, 0, 2, 0x67, 0x42, 0, 0, 0, 3, 0x68, 0xce, 0x3c];
-		let mut out = Vec::new();
-		length_prefixed_to_annexb(&input, 4, &mut out).unwrap();
-		assert_eq!(out, vec![0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xce, 0x3c]);
-	}
-
-	#[test]
-	fn length_prefixed_to_annexb_rejects_truncated() {
-		// Declared length (5) overruns the buffer.
-		let input = [0, 0, 0, 5, 0x67];
-		let mut out = Vec::new();
-		assert!(length_prefixed_to_annexb(&input, 4, &mut out).is_err());
 	}
 
 	// Tests for after_start_code - validates and measures start code at buffer beginning

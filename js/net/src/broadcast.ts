@@ -19,7 +19,7 @@ import { untilAborted } from "./util/abort.ts";
 import { checkName } from "./util/utf8.ts";
 import { type Broadcast, type Produced, registerWire, trackMetaOf, trackOf, wireOf } from "./wire.ts";
 
-export { type Listed, Tracks, type TracksEvent } from "./listing.ts";
+export { type Kind, type Listed, Tracks, type TracksEvent } from "./listing.ts";
 
 let stampProducer: (producer: Producer, path: Path.Valid) => void;
 
@@ -70,7 +70,7 @@ class BroadcastState {
 
 // A new track of the broadcast, caching into its pool: its metadata copy when `meta`.
 function createProducer(state: BroadcastState, name: string, meta = false): track.Producer {
-	const producer = new track.Producer(name);
+	const producer = hooks.pendingTrack(name);
 	hooks.poolTrack(producer, state.pool);
 	if (meta) hooks.metaTrack(producer);
 	return producer;
@@ -117,7 +117,7 @@ function createDatagrams(
 		const accepted = hooks.datagramInfo(producer);
 		if (!accepted) throw new Error("datagram track has not been accepted");
 		state.listing.listDatagrams(producer, accepted);
-		hooks.onDatagramsEnd(producer, (finished) => state.listing.unlistOwn(producer, true, finished));
+		hooks.onDatagramsEnd(producer, (finished) => state.listing.unlistOwn(producer, "datagrams", finished));
 	}
 	return producer;
 }
@@ -129,7 +129,7 @@ function datagrams(state: BroadcastState, name: string): datagram.Consumer {
 	const producer = hooks.pendingDatagrams(name);
 	const consumer = producer.consume();
 	if (!state.datagramServed) {
-		producer.abort(new NotFound(`datagram track ${name}`));
+		hooks.abortDatagrams(producer, new NotFound(`datagram track ${name}`));
 		return consumer;
 	}
 	const request = hooks.datagramRequest(producer, state.datagramPending);
@@ -254,7 +254,7 @@ function logical(state: BroadcastState, name: string, meta = false): { producer:
 	if (!state.served) {
 		// Answer through the track rather than throwing, so a peer's subscribe is refused with
 		// the code instead of an unhandled error.
-		producer.abort(new NotFound(`track ${name}`));
+		hooks.abortTrack(producer, new NotFound(`track ${name}`));
 		return { producer, requested: false };
 	}
 
@@ -440,7 +440,7 @@ function adopt(state: BroadcastState, producer: track.Producer, info: track.Info
 	state.listing.listTrack(producer, info);
 	// Released, it leaves the listing at once, finished if it declared its end, as a dropped Rust
 	// producer does.
-	hooks.onTrackRelease(producer, (finished) => state.listing.unlistOwn(producer, false, finished));
+	hooks.onTrackRelease(producer, (finished) => state.listing.unlistOwn(producer, "track", finished));
 
 	// A finished track keeps serving its cache, so only an abort evicts it from the table.
 	void hooks.trackReleased(producer).then((closed) => {
@@ -478,20 +478,6 @@ export class Producer {
 	}
 
 	static {
-		hooks.reserveUnlistedTrack = (broadcast, name) => {
-			const state = broadcast.#state;
-			if (state.closed.peek() !== undefined) throw new Error("broadcast is closed");
-			if (lookup(state, name)) throw new Error("duplicate reserved track");
-			const producer = createProducer(state, name);
-			const lookups = new Lookups();
-			state.lookups.set(producer, lookups);
-			state.requests.set(name, producer);
-			void hooks.trackReleased(producer).then(() => {
-				if (state.requests.get(name) === producer) state.requests.delete(name);
-			});
-			return hooks.makeRequest({ name, producer, pending: state.pending, lookups });
-		};
-
 		hooks.onClosed = (producer, fn) => {
 			const closers = producer.#state.closers;
 			closers.add(fn);
@@ -523,9 +509,8 @@ export class Producer {
 	 * from the returned producer. A request a handler has already taken stays a duplicate.
 	 * An append on the track throws if it would reuse a key an earlier track of the name
 	 * wrote in this broadcast, so a replacement writes its first group explicitly. Throws if the
-	 * broadcast is closed, or if the name holds a lone surrogate, which UTF-8 cannot carry. `info`
-	 * resolves as {@link track.Producer.accept} does, so an omitted `maxAge` is zero, the live
-	 * edge only.
+	 * broadcast is closed, or if the name holds a lone surrogate, which UTF-8 cannot carry. An omitted
+	 * `maxAge` in `info` is zero, the live edge only.
 	 */
 	createTrack(name: string, info: track.InfoInit = {}): track.Producer | undefined {
 		if (this.#state.closed.peek() !== undefined) {

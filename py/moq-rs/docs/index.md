@@ -145,7 +145,7 @@ whose ceilings summed ask the peer to probe for more.
    FrameRate
    EncoderInput
    EncoderOutput
-   EncoderBackend
+   Backend
    Surface
 ```
 
@@ -215,6 +215,7 @@ broadcast, and producers advertise it in the catalog.
    AnnounceEvent
    AnnounceEventPresent
    AnnounceEventAbsent
+   AnnounceEventUnknown
 ```
 
 ## Data types

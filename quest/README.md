@@ -17,7 +17,7 @@ Until the `0.22.0` cut, m1 holds this cycle's in-flight additive work (improveme
 fixes that need no semver-breaking release), and m2 holds the `0.22.0` breaking release:
 every change that would need one if it landed right after the cut. The
 [release cut](/quest/m3/release/cut.md) waits on m2, all of m0, and
-the pre-cut release reviews (not m1, apart from the m1 quests its `Required`
+its migration audit (not m1, apart from the m1 quests its `Required`
 names). m3 and m4
 are later work split by priority: m3 holds what a named consumer waits on,
 release execution, bug fixes in shipped code, and active correctness, formal
@@ -94,7 +94,7 @@ Until the cut, [m4](/quest/m4/README.md) and [m5](/quest/m5/README.md)
 require the [release cut](/quest/m3/release/cut.md) (decided 2026-11-13,
 maintainer), so spare capacity goes to m0 to m3
 instead of to later features. m3 stays open, since it holds the cut and its
-reviews. The cut's PR lifts m4's gate and moves m5's to the next cycle's
+migration audit. The cut's PR lifts m4's gate and moves m5's to the next cycle's
 cycle cut (`/quest/m4/cycle-cut.md`), below.
 
 No quest requires one in a later milestone (decided 2026-11-13, maintainer):
@@ -201,7 +201,8 @@ in m0, as above, moving its quest there if the open epic already holds it.
 Every other flake, such as one `main`'s merge queue, a local run, or a
 signal-only suite finds, becomes a child of the open `test-flakes-N` epic, or
 of a fresh one carrying the last epic's rules from git history when none is
-open, except that an Interop flake goes to
+open (the last, [test-flakes-5](https://github.com/moq-dev/moq/blob/bd9dc30c4d889a4a062d51df73f9d1654d049135/quest/m3/test-flakes-5/README.md), closed 2026-12-05 with no children left),
+except that an Interop flake goes to
 [interop green](/quest/m3/interop-green/README.md), as above. That epic lives in m3 since 2026-12-01 (maintainer, `/quest-import` of
 [moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)), when
 test-flakes-5 moved there. Skills that plan follow-ups plan a reported flake
