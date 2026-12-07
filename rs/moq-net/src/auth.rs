@@ -98,7 +98,8 @@ pub struct Grant {
 	pub publish: Prefixes,
 	/// The broadcasts this side may subscribe to from the peer.
 	pub subscribe: Prefixes,
-	/// The wall-clock time the grant lapses at, or `None` for never.
+	/// The wall-clock time the grant ends at, or `None` for never. Only a moq-transport route
+	/// token's grant ends here by itself; the acceptor holding any other [`Issued`] revokes it.
 	pub expires: Option<kio::clock::Wall>,
 }
 
@@ -2450,8 +2451,9 @@ impl Request {
 	/// or dropped, or the peer withdraws the token, ends the last route request naming it,
 	/// replaces it with a newer moq-transport session token, or closes the session.
 	///
-	/// Revoking a session token's grant once `expires` passes is the acceptor's job; a route
-	/// token's grant lapses at `expires` by itself.
+	/// Revoking the grant once `expires` passes is the acceptor's job, for an AUTH token and a
+	/// moq-transport session token alike: moq-net ends only a route token's grant, on
+	/// `PUBLISH_NAMESPACE` or `PUBLISH`, at `expires` by itself.
 	pub fn accept(mut self, grant: Grant) -> Issued {
 		let issue = self.issue.take().expect("answered once");
 		let mut locked = issue.lock();
