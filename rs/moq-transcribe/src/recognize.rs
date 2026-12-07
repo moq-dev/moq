@@ -199,8 +199,9 @@ impl Recognizer {
 		let utterance = match &mut self.utterance {
 			Some(utterance) => utterance,
 			None => {
-				// A result with nothing heard opens nothing.
-				if heard.text.is_empty() && heard.words.is_empty() {
+				// A result with nothing heard opens nothing, nor does a late one for audio a closed
+				// group already ended on, such as the answer to a Finalize after its group closed.
+				if (heard.text.is_empty() && heard.words.is_empty()) || end <= self.floor {
 					return;
 				}
 				// The onset starts the group when it belongs to this result's audio.
@@ -532,6 +533,28 @@ pub(crate) mod tests {
 				..
 			}]
 		));
+	}
+
+	#[test]
+	fn a_late_final_for_a_closed_group_opens_none() {
+		let mut recognizer = Recognizer::default();
+		recognizer.event(Event::Heard(heard(false, vec![word("before", 1_000_000, 1_300_000)])));
+		// The group closes with its interim text, before the backend's final arrives.
+		let out = recognizer.close();
+		assert_eq!(
+			out[1],
+			Output::Finish {
+				group: 1_000_000,
+				end: 1_300_000
+			}
+		);
+		let mut late = heard(true, vec![word("before", 1_000_000, 1_300_000)]);
+		late.finalized = true;
+		assert!(recognizer.event(Event::Heard(late)).is_empty());
+		assert_eq!(recognizer.open(), None);
+		// Speech past the closed group still opens the next.
+		let out = recognizer.event(Event::Heard(heard(false, vec![word("after", 2_000_000, 2_200_000)])));
+		assert!(matches!(out[..], [Output::Frame { group: 2_000_000, .. }]));
 	}
 
 	#[test]

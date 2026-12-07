@@ -85,6 +85,17 @@ impl Timeline {
 		Some(span.at((sample - span.offset).min(span.len), self.rate))
 	}
 
+	/// The source time where the audio sent up to `at` ends: as [`Self::source`], but a time on the
+	/// boundary between two spans ends the earlier one, so an end never reaches across a gap.
+	pub fn source_end(&self, at: Duration) -> Option<u64> {
+		let sample = (at.as_secs_f64() * f64::from(self.rate)).round() as u64;
+		let index = self.spans.partition_point(|span| span.offset < sample);
+		match index.checked_sub(1).and_then(|index| self.spans.get(index)) {
+			Some(span) => Some(span.at((sample - span.offset).min(span.len), self.rate)),
+			None => self.source(at),
+		}
+	}
+
 	/// Where the audio sent so far ends on the source clock, in microseconds.
 	pub fn end(&self) -> Option<u64> {
 		self.spans.back().map(|span| span.end(self.rate))
@@ -116,6 +127,11 @@ mod tests {
 		assert_eq!(timeline.source(Duration::from_millis(1_500)), Some(12_500_000));
 		// Past the audio sent clamps to its end.
 		assert_eq!(timeline.source(Duration::from_secs(5)), Some(13_000_000));
+		// The boundary starts the later span, but ends the earlier one.
+		assert_eq!(timeline.source(Duration::from_secs(1)), Some(12_000_000));
+		assert_eq!(timeline.source_end(Duration::from_secs(1)), Some(2_000_000));
+		assert_eq!(timeline.source_end(Duration::from_millis(1_500)), Some(12_500_000));
+		assert_eq!(timeline.source_end(Duration::ZERO), Some(1_000_000));
 	}
 
 	#[test]

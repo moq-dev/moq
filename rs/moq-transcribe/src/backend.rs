@@ -127,7 +127,7 @@ impl Receiver {
 #[cfg(test)]
 pub(crate) mod fake {
 	use std::sync::Arc;
-	use std::sync::atomic::{AtomicUsize, Ordering};
+	use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 	use super::*;
 
@@ -144,6 +144,9 @@ pub(crate) mod fake {
 		pub opened: Arc<AtomicUsize>,
 		pub open: Arc<AtomicUsize>,
 		pub keepalives: Arc<AtomicUsize>,
+		/// Answer a Finalize only once the next command arrives, as a hosted backend's round trip
+		/// lets more audio go out before the answer comes back.
+		pub late_finalize: Arc<AtomicBool>,
 	}
 
 	impl Backend {
@@ -163,6 +166,7 @@ pub(crate) mod fake {
 				word: 0,
 				backend: self.clone(),
 				closed: false,
+				held: None,
 			};
 			(sender, Receiver { events: receiver })
 		}
@@ -184,6 +188,8 @@ pub(crate) mod fake {
 		word: u64,
 		backend: Backend,
 		closed: bool,
+		/// A Finalize answer not yet delivered.
+		held: Option<Event>,
 	}
 
 	impl Drop for Sender {
@@ -201,6 +207,10 @@ pub(crate) mod fake {
 			if self.closed {
 				return Err(Error::Backend("sent after close".into()));
 			}
+			// The answer still owed goes out ahead of anything this command produces.
+			if let Some(event) = self.held.take() {
+				let _ = self.events.send(event);
+			}
 			match command {
 				Command::Audio(bytes) => {
 					let block = (self.rate as usize * BLOCK.as_millis() as usize) / 1000;
@@ -215,9 +225,9 @@ pub(crate) mod fake {
 				Command::KeepAlive => {
 					self.backend.keepalives.fetch_add(1, Ordering::SeqCst);
 				}
-				Command::Finalize => self.finalize(),
+				Command::Finalize => self.finalize(self.backend.late_finalize.load(Ordering::SeqCst)),
 				Command::Close => {
-					self.finalize();
+					self.finalize(false);
 					self.closed = true;
 					// Ending the stream: the receiver sees `None` once it drains.
 					let (dead, _) = tokio::sync::mpsc::unbounded_channel();
@@ -265,14 +275,26 @@ pub(crate) mod fake {
 			}
 		}
 
-		fn finalize(&mut self) {
+		/// Finalize the open segment, holding the answer until the next command when `hold`.
+		fn finalize(&mut self, hold: bool) {
 			if !self.words.is_empty() {
-				self.result(true, true);
+				let event = self.event(true, true);
+				match hold {
+					true => self.held = Some(event),
+					false => {
+						let _ = self.events.send(event);
+					}
+				}
 			}
 			self.speaking = false;
 		}
 
 		fn result(&mut self, final_: bool, finalized: bool) {
+			let event = self.event(final_, finalized);
+			let _ = self.events.send(event);
+		}
+
+		fn event(&mut self, final_: bool, finalized: bool) -> Event {
 			let words = match final_ {
 				true => std::mem::take(&mut self.words),
 				false => self.words.clone(),
@@ -290,7 +312,7 @@ pub(crate) mod fake {
 				text,
 				words,
 			};
-			let _ = self.events.send(Event::Heard(heard));
+			Event::Heard(heard)
 		}
 	}
 

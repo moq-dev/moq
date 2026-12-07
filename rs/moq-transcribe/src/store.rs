@@ -81,15 +81,12 @@ impl Store {
 		inner
 	}
 
-	/// Keep the group published at `start`, and count its span as heard.
+	/// Keep the group published at `start`. Its span counts as heard only through
+	/// [`Self::hear`], which leaves out the audio a read skipped.
 	pub fn insert(&self, start: u64, kept: Kept) {
-		let end = kept.end;
-		{
-			let mut inner = self.lock();
-			let until = kio::clock::now().saturating_add(inner.retention);
-			inner.groups.insert(start, Entry { value: kept, until });
-		}
-		self.hear(start..end);
+		let mut inner = self.lock();
+		let until = kio::clock::now().saturating_add(inner.retention);
+		inner.groups.insert(start, Entry { value: kept, until });
 	}
 
 	/// Count `span` as heard: a run listened to it, so every group starting in it is kept.
@@ -240,14 +237,16 @@ mod tests {
 		assert_eq!(store.newest(0..=150).map(|(start, _)| start), Some(100));
 		assert!(store.newest(101..=200).is_none());
 		assert_eq!(store.groups(0..101).len(), 1);
-		assert!(store.heard(150));
 		assert_eq!(store.end(), 200);
+		// Only a read counts audio as heard: one that skipped part of the group never heard it.
+		assert!(!store.heard(150));
 	}
 
 	#[tokio::test(start_paused = true)]
 	async fn what_the_source_no_longer_holds_is_forgotten() {
 		let store = Store::new(Duration::from_secs(60));
 		store.insert(100, kept(200));
+		store.hear(100..200);
 		tokio::time::advance(Duration::from_secs(61)).await;
 		assert!(store.newest(0..=150).is_none());
 		assert!(!store.heard(150));

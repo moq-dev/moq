@@ -88,6 +88,8 @@ pub(crate) struct Chunk {
 	pub timestamp: u64,
 	/// Mono signed 16-bit little-endian samples at the source rate.
 	pub samples: Bytes,
+	/// Audio the read skipped lies between this chunk and the one before it.
+	pub skipped: bool,
 }
 
 impl Chunk {
@@ -112,6 +114,10 @@ pub(crate) struct Reader {
 	skipped: Vec<std::ops::Range<u64>>,
 	/// Where a gap still running starts: it ends where the next group read starts.
 	gap: Option<u64>,
+	/// Whether a chunk was returned yet, so a skip before the first one breaks nothing.
+	started: bool,
+	/// Audio was skipped since the last chunk returned.
+	broke: bool,
 }
 
 impl Reader {
@@ -130,6 +136,8 @@ impl Reader {
 			ready: Default::default(),
 			skipped: Vec::new(),
 			gap: None,
+			started: false,
+			broke: false,
 		})
 	}
 
@@ -154,7 +162,10 @@ impl Reader {
 	/// The next decoded chunk, or `None` once the subscription ends.
 	pub async fn next(&mut self) -> Result<Option<Chunk>, Error> {
 		loop {
-			if let Some(chunk) = self.ready.pop_front() {
+			if let Some(mut chunk) = self.ready.pop_front() {
+				let broke = std::mem::take(&mut self.broke);
+				chunk.skipped = self.started && broke;
+				self.started = true;
 				return Ok(Some(chunk));
 			}
 			let Some(group) = &mut self.group else {
@@ -162,6 +173,7 @@ impl Reader {
 					Some(moq_net::track::Item::Group(group)) => {
 						if let Some(start) = self.gap.take() {
 							self.skipped.push(start..self.micros(group.start)?);
+							self.broke = true;
 						}
 						self.group = Some(group);
 					}
@@ -189,7 +201,11 @@ impl Reader {
 				while let Some(decoded) = self.decoder.receive()? {
 					let samples = mono(&decoded.samples, self.channels);
 					let len = (samples.len() / 2) as u64;
-					self.ready.push_back(Chunk { timestamp, samples });
+					self.ready.push_back(Chunk {
+						timestamp,
+						samples,
+						skipped: false,
+					});
 					timestamp += len * 1_000_000 / u64::from(self.rate);
 				}
 			}

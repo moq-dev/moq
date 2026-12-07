@@ -201,9 +201,16 @@ async fn session(
 			tokio::select! {
 				chunk = reader.next(), if closing.is_none() => match chunk? {
 					Some(chunk) => {
-						// An utterance asked to finalize ends before speech resumes, answered or not:
-						// the backend hears no pause in audio it was never sent.
-						if finalized && recognizer.open().is_some() {
+						// The backend hears no break in audio it was never sent: it is asked to
+						// finalize at audio the read skipped, as at a pause in delivery.
+						if chunk.skipped && !finalized {
+							sender.send(Command::Finalize).await?;
+							finalized = true;
+						}
+						// An utterance asked to finalize ends before the audio after the break. One
+						// still revising a segment ends at the backend's final, which answers the
+						// Finalize ahead of that audio; any other ends here.
+						if finalized && recognizer.open().is_some() && !recognizer.revising() {
 							writer.apply(recognizer.close())?;
 						}
 						timeline.push(chunk.timestamp, chunk.len());
@@ -393,7 +400,10 @@ async fn time_start(ctx: &Context, source: &Source, claims: &Requests, fill: &Fi
 	}
 	match answer {
 		Some((key, kept)) => publish(claims, Some(fill), key, &kept)?,
-		None => fill.drop_groups(time..time + 1),
+		// The run heard silence there.
+		None if ctx.store.heard(time) => fill.drop_groups(time..time + 1),
+		// It skipped the audio there, which a later reader may still get.
+		None => fill.refuse_groups(time..time + 1, cancel),
 	}
 	Ok(())
 }
@@ -535,6 +545,13 @@ async fn run(ctx: &Context, source: &Source, run: Run) -> Result<Vec<(u64, Kept)
 		tokio::select! {
 			chunk = reader.next(), if closing.is_none() => match chunk? {
 				Some(chunk) if chunk.timestamp < ceiling => {
+					// As in a live session: no group spans audio the read skipped.
+					if chunk.skipped {
+						sender.send(Command::Finalize).await?;
+						if recognizer.open().is_some() && !recognizer.revising() {
+							collector.apply(recognizer.close())?;
+						}
+					}
 					timeline.push(chunk.timestamp, chunk.len());
 					sender.send(Command::Audio(chunk.samples)).await?;
 				}
@@ -581,7 +598,7 @@ async fn run(ctx: &Context, source: &Source, run: Run) -> Result<Vec<(u64, Kept)
 fn map(timeline: &Timeline, event: backend::Event) -> Option<recognize::Event> {
 	Some(match event {
 		backend::Event::Onset(at) => recognize::Event::Onset(timeline.source(at)?),
-		backend::Event::End(at) => recognize::Event::End(timeline.source(at)?),
+		backend::Event::End(at) => recognize::Event::End(timeline.source_end(at)?),
 		backend::Event::Heard(heard) => {
 			let words = heard
 				.words
@@ -590,7 +607,7 @@ fn map(timeline: &Timeline, event: backend::Event) -> Option<recognize::Event> {
 					Some(recognize::Word {
 						text: word.text,
 						start: timeline.source(word.start)?,
-						end: timeline.source(word.end)?,
+						end: timeline.source_end(word.end)?,
 						confidence: word.confidence,
 						lang: word.lang,
 					})
@@ -598,7 +615,7 @@ fn map(timeline: &Timeline, event: backend::Event) -> Option<recognize::Event> {
 				.collect::<Option<Vec<_>>>()?;
 			recognize::Event::Heard(recognize::Heard {
 				start: timeline.source(heard.start)?,
-				end: timeline.source(heard.end)?,
+				end: timeline.source_end(heard.end)?,
 				final_: heard.final_,
 				finalized: heard.finalized,
 				text: heard.text,

@@ -68,6 +68,13 @@ impl Source {
 			self.at += PACKET;
 		}
 	}
+
+	/// Drop the next `packets` packets: the source no longer has them.
+	fn drop(&mut self, packets: u64) {
+		let end = self.at + packets * PACKET;
+		self.track.requests().drop_groups(self.at..end).unwrap();
+		self.at = end;
+	}
 }
 
 /// A transcriber over `source` with the fake backend, its output, and the backend's counters.
@@ -241,6 +248,129 @@ async fn speech_after_a_pause_in_delivery_starts_a_new_group() {
 	let frames = frames(&mut group).await;
 	assert_eq!(group.start, second);
 	assert_eq!(frames[0].0, second);
+}
+
+/// Subscribe from the live edge on, receiving every group published after it in order.
+async fn subscribe_live(output: &moq_net::broadcast::Producer) -> moq_net::track::Subscriber {
+	let range = Range::from(Start::Live {
+		min: Some(Duration::ZERO),
+		max: Some(hang::container::MAX_AGE),
+	})
+	.with_order(moq_net::track::Order::Ascending);
+	output
+		.consume()
+		.track(catalog::TRACK)
+		.unwrap()
+		.subscribe(Subscription::default().with_ranges([range]))
+		.await
+		.unwrap()
+}
+
+/// The text of every segment in `frames`, joined.
+fn texts(frames: &[(u64, serde_json::Value)]) -> String {
+	frames
+		.iter()
+		.map(|(_, segment)| segment["text"].as_str().unwrap())
+		.collect::<Vec<_>>()
+		.join("|")
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_finalize_answer_closes_the_utterance_before_the_pause() {
+	let mut source = Source::new();
+	let (transcriber, output, fake) = transcriber(&source, |_| {});
+	fake.late_finalize.store(true, Ordering::SeqCst);
+	tokio::spawn(transcriber.run());
+	transcript_entry(&output).await;
+	source.publish(5, false);
+
+	let mut subscriber = subscribe_live(&output).await;
+	while fake.opened.load(Ordering::SeqCst) == 0 {
+		kio::clock::sleep(Duration::from_millis(10)).await;
+		source.publish(1, false);
+	}
+
+	// Three words, their segment still revising, then the source sends nothing: the session asks
+	// the backend to finalize, and audio resumes before the backend answers.
+	let first = source.at;
+	source.publish(3, true);
+	kio::clock::sleep(Duration::from_secs(4)).await;
+	let second = source.at;
+	source.publish(5, true);
+	source.publish(12, false);
+
+	let mut group = subscriber.recv_group().await.unwrap().expect("the first utterance");
+	let before = frames(&mut group).await;
+	assert_eq!(group.start, first);
+	assert_eq!(before.last().unwrap().1["text"], "w0 w1 w2");
+	let mut group = kio::clock::timeout(Duration::from_secs(10), subscriber.recv_group())
+		.await
+		.expect("the second utterance")
+		.unwrap()
+		.expect("the second utterance");
+	let after = frames(&mut group).await;
+	assert_eq!(group.start, second);
+	assert!(
+		!texts(&after).contains("w2"),
+		"the answer to the Finalize repeats in the next group: {}",
+		texts(&after)
+	);
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_group_spans_skipped_audio_and_a_time_start_into_it_is_refused() {
+	let mut source = Source::new();
+	let (transcriber, output, fake) = transcriber(&source, |_| {});
+	tokio::spawn(transcriber.run());
+	transcript_entry(&output).await;
+	source.publish(5, false);
+
+	let mut subscriber = subscribe_live(&output).await;
+	while fake.opened.load(Ordering::SeqCst) == 0 {
+		kio::clock::sleep(Duration::from_millis(10)).await;
+		source.publish(1, false);
+	}
+
+	// Speech runs on across audio the source lost, which the backend hears as continuous.
+	let first = source.at;
+	source.publish(3, true);
+	let skipped = source.at;
+	source.drop(5);
+	let second = source.at;
+	source.publish(3, true);
+	source.publish(12, false);
+
+	let mut group = subscriber.recv_group().await.unwrap().expect("the first utterance");
+	let before = frames(&mut group).await;
+	assert_eq!(group.start, first);
+	assert_eq!(texts(&before).split('|').next_back(), Some("w0 w1 w2"));
+	assert_eq!(before.last().unwrap().1["end"], skipped as f64 / 1e6);
+	let mut group = subscriber.recv_group().await.unwrap().expect("the second utterance");
+	frames(&mut group).await;
+	assert_eq!(group.start, second);
+
+	drop(group);
+	drop(subscriber);
+	while fake.open.load(Ordering::SeqCst) != 0 {
+		kio::clock::sleep(Duration::from_millis(10)).await;
+		source.publish(1, false);
+	}
+
+	// Nothing heard the lost audio: a time start into it is refused for a later reader, not
+	// answered as silence.
+	let time = skipped + 2 * PACKET;
+	let range = Range::from(Start::Time(time)).with_end(time);
+	let mut reader = output
+		.consume()
+		.track(catalog::TRACK)
+		.unwrap()
+		.subscribe(Subscription::default().with_ranges([range]))
+		.await
+		.unwrap();
+	let read = kio::clock::timeout(Duration::from_secs(30), reader.recv_group())
+		.await
+		.expect("an answer");
+	assert!(read.is_err(), "refused, not answered as silence");
 }
 
 /// Subscribe live until one utterance is published, so the track holds a group: a time start
