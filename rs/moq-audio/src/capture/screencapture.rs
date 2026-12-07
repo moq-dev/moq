@@ -205,10 +205,12 @@ struct StreamGuard {
 	_dispatch: DispatchRetained<DispatchQueue>,
 }
 
-// SAFETY: invariant: nothing reads or calls through these fields except `Drop`,
-// which makes one `stopCaptureWithCompletionHandler(None)` call on `stream`. Keep
-// it that way: any new use of a field must itself be safe from any thread.
-// Moving the guard to another thread then only moves that call and the releases:
+// SAFETY: invariant: only two calls go through these fields. `SystemAudio::open`
+// calls `startCapture` on `stream` synchronously, in the same poll that `build`
+// created the guard (the returned future holds no reference to it), and `Drop`
+// calls `stopCaptureWithCompletionHandler(None)`. Keep it that way: any new use
+// of a field must itself be safe from any thread. Moving the guard to another
+// thread then only moves the `stopCapture` call and the releases:
 // - `stopCapture` is an asynchronous request that ScreenCaptureKit accepts from
 //   any thread.
 // - `Delegate` is already called on `_dispatch` while the guard lives elsewhere,

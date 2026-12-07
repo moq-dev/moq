@@ -395,17 +395,14 @@ async fn shareable_content() -> Result<Retained<SCShareableContent>, Error> {
 /// Await the async `startCapture`, surfacing any error.
 async fn start_capture(stream: &SCStream) -> Result<(), Error> {
 	let (tx, rx) = tokio::sync::oneshot::channel::<Option<String>>();
-	// The completion block is not `Send`; scope it so it is released before the await.
-	{
-		let tx = std::sync::Mutex::new(Some(tx));
-		let handler = RcBlock::new(move |error: *mut NSError| {
-			let result = (!error.is_null()).then(|| error_message(error));
-			if let Some(tx) = tx.lock().unwrap().take() {
-				let _ = tx.send(result);
-			}
-		});
-		unsafe { stream.startCaptureWithCompletionHandler(Some(&handler)) };
-	}
+	let tx = std::sync::Mutex::new(Some(tx));
+	let handler = RcBlock::new(move |error: *mut NSError| {
+		let result = (!error.is_null()).then(|| error_message(error));
+		if let Some(tx) = tx.lock().unwrap().take() {
+			let _ = tx.send(result);
+		}
+	});
+	unsafe { stream.startCaptureWithCompletionHandler(Some(&handler)) };
 
 	match kio::clock::timeout(ASYNC_TIMEOUT, rx).await {
 		Ok(Ok(None)) => Ok(()),
