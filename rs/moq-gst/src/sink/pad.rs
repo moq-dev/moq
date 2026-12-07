@@ -407,6 +407,11 @@ impl Pad {
 		}
 	}
 
+	/// Whether the pad holds a catalog slot but no producer yet, waiting for caps to build one.
+	pub(super) fn awaits_caps(&self) -> bool {
+		matches!(self.producer, Producer::Reserved { .. })
+	}
+
 	/// True once this pad has been invalidated by a bad caps/bitstream; the caller drops its buffers.
 	pub fn is_failed(&self) -> bool {
 		matches!(self.producer, Producer::Failed)

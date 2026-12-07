@@ -504,12 +504,14 @@ async fn forward_registered(
 					// The reconnect loop stopped on a terminal error (a first session that never became
 					// healthy, or a bounded backoff's give-up). Recorded first, so a generation opened from
 					// here on is born failed; the element then ends the current one, stopping the pad
-					// threads feeding a dead session.
+					// threads feeding a dead session. That comes before any notification: a watcher that
+					// ends the last stream on the status change would otherwise complete it as a clean EOS
+					// and swallow the error.
 					status.set(ConnectionStatus::Failed, None);
-					notify(&element, &["status", "connected", "moq-version", "connection-stats", "sessions"]);
 					if let Some(obj) = element.upgrade() {
 						obj.imp().post_session_error(&status, format!("{err:?}"));
 					}
+					notify(&element, &["status", "connected", "moq-version", "connection-stats", "sessions"]);
 					return;
 				}
 			},

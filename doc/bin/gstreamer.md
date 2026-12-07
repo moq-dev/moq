@@ -108,7 +108,8 @@ from the idle timeout and reads back as zero.
 Each run from `READY` publishes under a fresh
 [identity](/concept/moq-lite#publisher-identities), so viewers switch to a
 restarted pipeline at once instead of stalling on the old one; reconnects
-within a run keep it. So does each publication a flush starts after EOS (below). The first catalog waits for a timed buffer
+within a run keep it. Each publication a flush or new stream starts after EOS
+(below) also gets a fresh identity. The first catalog waits for a timed buffer
 to place the shared wall clock and for every requested pad to negotiate its
 rendition, including any codec config carried in its first buffers. A linked pad
 that never negotiates holds back the whole catalog until
@@ -125,10 +126,13 @@ A flush or a new stream after that EOS, such as a seek back into a finished
 file, starts a new publication without leaving `PLAYING`: the sink closes the
 finished broadcast (cutting its linger short, so its EOS is never posted if it
 was still pending) and publishes a fresh one under a new identity, with its own
-catalog and its own EOS once every pad ends again. Each pad resumes into it from
-its sticky caps, and the first catalog waits for every pad that was flushing; a
-pad that never resumes counts as ended. Without a flush or a new stream, buffers
-after EOS are refused with `EOS`.
+catalog, its own EOS once every pad ends again, and track names that start
+afresh. A flushed pad resumes into it from its sticky caps, and a new stream
+from the caps it sends next. The first catalog waits for every pad that was
+flushing; a pad that never resumes counts as ended. A pad's `track-status` and
+`track-error` reset as it joins. A flush that resets running time, as a
+flushing seek does, restarts the new publication's clock at the flush. Without
+a flush or a new stream, buffers after EOS are refused with `EOS`.
 
 Every group the sink publishes stays in its cache until nobody has read it for
 `cache-expiry` milliseconds (default 30000, the idle window of any origin and

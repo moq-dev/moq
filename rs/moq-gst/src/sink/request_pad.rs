@@ -433,7 +433,8 @@ impl ObjectImpl for MoqSinkPadImp {
 					.blurb(
 						"What this pad's track is doing: pending until CAPS builds a producer, active \
 						 once the broadcast reserved the track, ended when it was finalized, error when \
-						 the pad was invalidated. A connection drop is the element's `status`",
+						 the pad was invalidated. Back to pending when the pad joins the publication a \
+						 flush or new stream starts after EOS. A connection drop is the element's `status`",
 					)
 					.read_only()
 					.build(),
@@ -441,7 +442,8 @@ impl ObjectImpl for MoqSinkPadImp {
 					.nick("Track error")
 					.blurb(
 						"Why this pad was invalidated, or null when it was not. Set with status=error \
-						 and cleared when the pad is released or the element goes back to READY",
+						 and cleared when the pad is released, the element goes back to READY, or the \
+						 pad joins the publication a flush or new stream starts after EOS",
 					)
 					.read_only()
 					.build(),
