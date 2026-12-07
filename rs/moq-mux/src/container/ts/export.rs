@@ -5100,7 +5100,7 @@ impl Dolby {
 	/// Parse the header of the sync frame at the start of `data`, of any substream.
 	fn parse(self, data: &[u8]) -> crate::codec::legacy::Result<crate::codec::legacy::Header> {
 		match self {
-			Self::Eac3 if !ac3_core(data) => crate::codec::eac3::sync_header(data),
+			Self::Eac3 if !crate::codec::eac3::ac3_core(data) => crate::codec::eac3::sync_header(data),
 			_ => crate::codec::ac3::parse_header(data),
 		}
 	}
@@ -5109,16 +5109,10 @@ impl Dolby {
 	/// unit rather than adding a substream to the one before it.
 	fn begins_unit(self, frame: &[u8]) -> bool {
 		match self {
-			Self::Eac3 if !ac3_core(frame) => crate::codec::eac3::begins_unit(frame),
+			Self::Eac3 if !crate::codec::eac3::ac3_core(frame) => crate::codec::eac3::begins_unit(frame),
 			_ => true,
 		}
 	}
-}
-
-/// Whether the sync frame at the start of `data` is AC-3 (bsid 10 or less), which an E-AC-3
-/// stream may carry as its independent substream 0 (ETSI TS 102 366 E.1.3.1.2).
-fn ac3_core(data: &[u8]) -> bool {
-	data.get(5).is_some_and(|byte| byte >> 3 <= 10)
 }
 
 /// Where the first Dolby sync frame in `payload` begins: a sync word whose header parses and

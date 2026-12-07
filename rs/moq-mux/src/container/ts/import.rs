@@ -3992,8 +3992,8 @@ impl Framing for Aac {
 	fn payload<'a>(&self, header: &adts::Header, frame: &'a [u8], index: u8) -> Result<&'a [u8]> {
 		let mut block = header.block(frame, index)?;
 		// The description already carries the layout, so a program config element (the TS export
-		// writes one after each PAT/PMT) leaves the frame too. One naming another layout rotated
-		// the track before this frame (`changed`), unless a later block of the frame names it.
+		// writes one after each PAT/PMT) leaves the frame too. A frame leading with another layout
+		// rotated the track (`changed`), so only a later block of the same frame can disagree.
 		if header.channel_config == 0 && aac::leads_with_program_config(block) {
 			let asc = aac::in_band_config(header.object_type, header.sample_rate, 0, &mut block)?;
 			ensure!(asc == self.asc, "AAC program config element changed within a frame");

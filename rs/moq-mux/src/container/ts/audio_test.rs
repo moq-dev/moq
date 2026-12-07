@@ -251,6 +251,36 @@ async fn eac3_carries_independent_substream_zero() {
 	assert_eq!(times, [at(0), at(32_000), at(64_000), at(96_000)]);
 }
 
+/// An E-AC-3 stream whose independent substream 0 is an AC-3 frame, extended by an E-AC-3 dependent
+/// substream (another 7.1 layout), carries the AC-3 core.
+#[tokio::test(start_paused = true)]
+async fn eac3_carries_an_ac3_core() {
+	let mut mux = program(&[(0x87, AUDIO_PID, &[])]);
+	let mut expected = Vec::new();
+	for i in 0..4u8 {
+		// 48 kHz, 32 kbps (128 bytes), bsid 8, 3/2 + LFE.
+		let mut core = vec![0x0B, 0x77, 0x00, 0x00, 0x00, 0x40, 0xE1];
+		core.resize(128, 0x10 + i);
+		pes(
+			&mut mux,
+			AUDIO_PID,
+			90_000 + u64::from(i) * 2_880,
+			&[core.clone(), eac3_frame(true, 0, 0x20)].concat(),
+		);
+		expected.push(core);
+	}
+
+	let imported = import(&mux.bytes());
+	assert_eq!(imported.stats(AUDIO_PID).resyncs, 0);
+	let payloads: Vec<_> = imported
+		.frames("ec-3")
+		.await
+		.iter()
+		.map(|frame| frame.payload.to_vec())
+		.collect();
+	assert_eq!(payloads, expected);
+}
+
 /// Opus is found by its registration descriptor wherever it sits, not only when it is the first.
 #[tokio::test(start_paused = true)]
 async fn opus_registration_behind_another() {

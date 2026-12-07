@@ -133,6 +133,9 @@ impl Header {
 
 	/// Where raw data block `index` lies in a frame whose header `data` holds whole.
 	fn block_range(&self, data: &[u8], index: u8) -> Result<std::ops::Range<usize>, Error> {
+		if index >= self.blocks {
+			return Err(Error::BlockPosition);
+		}
 		if self.blocks == 1 {
 			return Ok(self.header_len..self.frame_len);
 		}
@@ -153,7 +156,7 @@ impl Header {
 			false => self.frame_len,
 		};
 		// Each block holds at least one byte, then its 2-byte CRC.
-		if index >= self.blocks || next > self.frame_len || next < start + 3 {
+		if next > self.frame_len || next < start + 3 {
 			return Err(Error::BlockPosition);
 		}
 		Ok(start..next - 2)
@@ -317,7 +320,9 @@ mod tests {
 		for (index, block) in blocks.iter().enumerate() {
 			assert_eq!(header.block(&packet, index as u8).unwrap(), *block);
 		}
-		assert_eq!(header.block(&packet, 4), Err(Error::BlockPosition));
+		for past in [4, 9, 255] {
+			assert_eq!(header.block(&packet, past), Err(Error::BlockPosition));
+		}
 		assert_eq!(header.block(&packet[..packet.len() - 1], 0), Err(Error::PacketLength));
 	}
 
