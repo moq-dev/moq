@@ -54,10 +54,6 @@ pub struct Track {
 /// A track's catalog entry.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
-#[expect(
-	clippy::large_enum_variant,
-	reason = "one per track of an index that holds a sample list per track, which dwarfs it"
-)]
 pub enum Config {
 	/// A video track.
 	Video(VideoConfig),
@@ -73,7 +69,9 @@ pub enum Config {
 /// media whole from its first media edit's start, with a warning. The first sample is the first
 /// keyframe at or after the edit's start or, when a picture that isn't one presents first, the
 /// latest keyframe before the start, as `ffmpeg -ss` with `-c copy` cuts a file. Its pictures
-/// before the start present at the start, so a decoder has what the first pictures reference.
+/// before the start present at the start, so a decoder has what the first pictures reference,
+/// unless more than 1024 samples from that keyframe present before the start, where the first
+/// sample is the next keyframe instead.
 /// The last sample is the last one in decode order that presents before the edit's end. The
 /// pictures decoding before it that present at or after the end are kept, since it may reference
 /// them, so a B-frame before the end still decodes. A leading picture that presents before both
@@ -1062,6 +1060,12 @@ impl Declared {
 /// them presents before it: the most an H.264 or H.265 decoder holds back to reorder.
 const MAX_REORDERED: usize = 16;
 
+/// The most samples kept from the latest keyframe before an edit's start, for the presentation
+/// to open with: a keyframe interval of 17 seconds at 60 fps. A longer one opens at the next
+/// keyframe at or after the start instead, so a fragmented stream that never reaches its edit's
+/// start holds no more the longer it streams.
+const MAX_PREROLL: usize = 1024;
+
 /// Applies a track's edit list to its samples in decode order.
 pub(super) struct Presenter {
 	edit: Edit,
@@ -1070,9 +1074,9 @@ pub(super) struct Presenter {
 
 /// How far a [`Presenter`] got through its track.
 enum State {
-	/// Nothing presents yet. `preroll` holds the samples from the latest keyframe before the
-	/// edit's start, with that keyframe's media time, which open the presentation when the first
-	/// sample at or after the start isn't a keyframe.
+	/// Nothing presents yet. `preroll` holds up to [`MAX_PREROLL`] samples from the latest
+	/// keyframe before the edit's start, with that keyframe's media time, which open the
+	/// presentation when the first sample at or after the start isn't a keyframe.
 	Waiting { preroll: Option<(i64, Vec<Sample>)> },
 	/// The presentation opened at the keyframe at media time `opening`. `held` are the pictures
 	/// since the last one presenting before the edit's end, which present at or after it: a
@@ -1112,9 +1116,11 @@ impl Presenter {
 	/// presentation. A decoder starts at a keyframe, so the presentation opens at the first one at
 	/// or after the edit's start, or, when a picture that isn't one presents first, at the latest
 	/// keyframe before the start, as `ffmpeg -ss` with `-c copy` cuts a file. The pictures from
-	/// that keyframe that present before the start present at it. A leading picture presenting
-	/// before both the start and the keyframe the presentation opened at references a picture
-	/// before that keyframe, and is dropped.
+	/// that keyframe that present before the start present at it, unless there are more than
+	/// [`MAX_PREROLL`], where the presentation opens at the next keyframe instead, so a stream
+	/// that never reaches the start holds no more the longer it streams. A leading picture
+	/// presenting before both the start and the keyframe the presentation opened at references a
+	/// picture before that keyframe, and is dropped.
 	///
 	/// A picture presenting at or after the edit's end is held, and published with the next one
 	/// that presents before the end, which may reference it, so B-frames before the end are kept.
@@ -1147,6 +1153,13 @@ impl Presenter {
 			State::Waiting { preroll } if presented.is_none() => {
 				match preroll {
 					_ if raw.keyframe => *preroll = Some((raw.pts, vec![sample])),
+					Some((_, samples)) if samples.len() == MAX_PREROLL => {
+						tracing::warn!(
+							samples = MAX_PREROLL,
+							"the keyframe interval before the edit's start is too long, opening at the next keyframe"
+						);
+						*preroll = None;
+					}
 					Some((_, samples)) => samples.push(sample),
 					None => {}
 				}
@@ -1396,6 +1409,21 @@ pub(super) mod tests {
 		tables.stss = Some(mp4_atom::Stss { entries: vec![1, 6] });
 		let samples = index_plain(10, &video(moov(tables, vec![edit(200, Some(200))]))).unwrap();
 		assert_eq!(pts(&samples), [0, 0, 0, 100]);
+	}
+
+	/// An edit starting more than [`MAX_PREROLL`] pictures past the keyframe before it opens the
+	/// presentation at the next keyframe instead, as it would without that keyframe.
+	#[test]
+	fn a_long_preroll_opens_at_the_next_keyframe() {
+		let count = MAX_PREROLL as u32 + 10;
+		let mut tables = stbl(count);
+		tables.stss = Some(mp4_atom::Stss {
+			entries: vec![1, count - 5],
+		});
+		let start = u64::from(count - 8) * 100;
+		let samples = index_plain(count, &video(moov(tables, vec![edit(0, Some(start))]))).unwrap();
+		assert_eq!(pts(&samples), [200, 300, 400, 500, 600, 700]);
+		assert!(samples[0].keyframe);
 	}
 
 	/// An empty keyframe holds nothing to decode against, so the presentation opens at the next

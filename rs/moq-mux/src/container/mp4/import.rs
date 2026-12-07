@@ -1928,6 +1928,78 @@ mod tests {
 		assert_eq!(config.jitter, None, "{config:?}");
 	}
 
+	/// A `moof` at file offset `start` with `count` one-byte pictures of track 1 decoding from
+	/// `time`, the first a keyframe when `keyframe` is set and the rest not, then the `mdat`
+	/// holding them.
+	fn gop_fragment(start: u64, count: u32, time: u64, keyframe: bool) -> Vec<u8> {
+		let build = |len: i32| mp4_atom::Moof {
+			traf: vec![mp4_atom::Traf {
+				tfhd: mp4_atom::Tfhd {
+					track_id: 1,
+					base_data_offset: Some(start),
+					default_sample_size: Some(1),
+					// sample_is_non_sync_sample
+					default_sample_flags: Some(0x0001_0000),
+					..Default::default()
+				},
+				tfdt: Some(mp4_atom::Tfdt {
+					base_media_decode_time: time,
+				}),
+				trun: vec![mp4_atom::Trun {
+					data_offset: Some(len + 8),
+					samples: mp4_atom::TrunSamples::Inherited {
+						count,
+						first_flags: keyframe.then_some(0),
+					},
+				}],
+				..Default::default()
+			}],
+			..Default::default()
+		};
+		let mut data = Vec::new();
+		build(0).encode(&mut data).unwrap();
+		let len = data.len() as i32;
+		data.clear();
+		build(len).encode(&mut data).unwrap();
+		data.extend(super::super::index::tests::mp4_box(b"mdat", &vec![0; count as usize]));
+		data
+	}
+
+	/// A fragmented stream of one keyframe and then only pictures that aren't, all before an
+	/// edit's start, holds no more for the presentation to open with the longer it streams: each
+	/// `moof` pays for its own samples, not for those kept from the keyframe in earlier ones.
+	#[tokio::test(start_paused = true)]
+	async fn a_long_gop_before_an_edit_holds_a_bounded_preroll() {
+		use super::super::index::tests::{edit, video};
+
+		const COUNT: u32 = 1000;
+		// The bytes still allocated after importing `fragments` fragments.
+		let live = |fragments: u32| {
+			let mut trak = video(moov(stbl(0), Vec::new())).trak.remove(0);
+			trak.edts = Some(mp4_atom::Edts {
+				elst: Some(mp4_atom::Elst {
+					entries: vec![edit(0, Some(u64::from(u32::MAX)))],
+				}),
+			});
+			let mut data = empty_moov(vec![trak]);
+			for index in 0..fragments {
+				let time = u64::from(index * COUNT) * 100;
+				data.extend(gop_fragment(data.len() as u64, COUNT, time, index == 0));
+			}
+
+			let (mut import, _catalog, _consumer) = import();
+			let (result, usage) = crate::allocation::measure(|| import.decode(&data));
+			result.unwrap();
+			drop(import);
+			usage.allocated.saturating_sub(usage.freed)
+		};
+		let (short, long) = (live(2), live(40));
+		assert!(
+			long < short + 64 * 1024,
+			"{long} bytes held, against {short} for two fragments"
+		);
+	}
+
 	/// Audio past the end of a shorter video, or before the video's first keyframe, opens a group
 	/// each second rather than one for the rest of the file.
 	#[tokio::test(start_paused = true)]
