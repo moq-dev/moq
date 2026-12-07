@@ -549,9 +549,8 @@ itself: a custom auth server or an in-process `Admission` keys policy on it.
 A session handed to `Connection::accepted` (with the `test-support` feature)
 carries both the same way: `Accepted::new(handshake, transport, identity)`
 puts them in the request built from its SETUP.
-The reference server, `moq auth serve`, verifies tokens only and ignores
-`identity`. `Auth::admit` passes it to the server, or to the `Admission`,
-unchanged.
+The reference server, `moq auth serve`, ignores `identity`. `Auth::admit`
+passes it to the server, or to the `Admission`, unchanged.
 
 A server that predates the field ignores it, and one that predates the
 `embedded` value reads it as described under [Auth server](#auth-server), so
