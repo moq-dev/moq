@@ -56,8 +56,9 @@ bench-relay $BASE="" $TRANSPORTS="quic ws wss tcp tls":
 
 # Measure a kuic change against its merge-base, as rs/kuic/AGENTS.md asks: `just bench-kuic compare`.
 # `count` runs only the instruction count and its bounds. See bench/README.md's kuic section.
+[positional-arguments]
 bench-kuic *args:
-    python3 bench/kuic.py {{args}}
+    python3 bench/kuic.py "$@"
 
 # Compare admitted suites across checkouts and worker counts; see bench/README.md.
 [positional-arguments]
