@@ -15,7 +15,7 @@ All three internal items verified on `main`:
 2. `rs/moq-net/src/session.rs:268-272, 729-730`: `Session.auth` always equals `link.handle()`, and `poll_accepted`/`is_silent` only forward to `link`; drop the redundant field.
 3. `rs/moq-net/src/goaway.rs:112-119, 155-164, 283-290, 310-316`: generalize `#10777`'s `poll_present` into one `poll_set` helper for all four `state.poll(..)` copies.
 
-Note: `Reconnect::new(config, targets, now)` is public in `moq-net` `0.22.0` (`rs/moq-net/src/lib.rs:179`, `rs/moq-net/src/reconnect.rs:553`), so taking `auth::Tokens` in `Reconnect::new` is intentionally deferred to [reconnect-mode-enum](/quest/m3/reconnect-mode-enum.md) to keep this quest strictly patch-safe. (If useful internally here, `Reconnect::new` may keep its 3-arg signature and seed `auth::Tokens::new(Vec::new())` inside `new`, as `with_dials` already does at `reconnect.rs:592`.)
+Note: `Reconnect::new(config, targets, now)` is public in `moq-net` `0.22.0` (`rs/moq-net/src/lib.rs:179`, `rs/moq-net/src/reconnect.rs:553`), and seeding an empty `Tokens` inside `new` would overwrite credentials supplied via `Client::with_auth` (`reconnect.rs:341, 974`). Taking `auth::Tokens` in `Reconnect::new` is therefore deferred whole to [reconnect-mode-enum](/quest/m3/reconnect-mode-enum.md) so this quest stays strictly internal and patch-safe.
 
 Public API: none. Wire: none.
 
