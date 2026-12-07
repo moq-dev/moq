@@ -78,7 +78,8 @@ const TOT: u8 = 0x73;
 /// table's snapshot is one group, so no table may outgrow it, and the tables of one multiplex
 /// share it, so a source cannot multiply it by spreading across `table_id`s. The program clock
 /// that retires SI is the source's own (a PCR that claims a vast rate barely moves it), so
-/// expiry alone bounds nothing against a hostile source.
+/// expiry alone bounds nothing against a hostile source. Past it, the largest table alone is
+/// refused for the rest of the import, so the other tables and the media carry on.
 const BUDGET: usize = GROUP_BYTES_MAX as usize;
 
 /// What one generation costs beyond its sections: its map entry and its expiry key.

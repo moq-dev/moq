@@ -70,7 +70,8 @@ program clock since its last access unit. Its losses are `resyncs`, bytes
 `refused`, and its shares of `continuityCountError`, `transportError`, and
 `ptsError`. A TS-scrambled packet on a carried stream counts as `refused`. On an
 SI PID's `.si` row, a section failing its CRC-32 counts as `damaged`, and a table
-refused for outgrowing the SI capture's budget as `refused`.
+refused for outgrowing the SI capture's budget as `refused` (only the largest
+table is refused; the other tables and the media carry on).
 
 Every PID but the null PID either takes a route or is counted. A listed stream
 the import cannot carry, such as `0x86` without a SCTE-35 registration, gets a
