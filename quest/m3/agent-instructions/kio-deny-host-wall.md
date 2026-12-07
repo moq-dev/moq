@@ -1,4 +1,4 @@
-# [S] Deny unmocked kio::clock::wall() reads in unit tests
+# [L] Deny unmocked kio::clock::wall() reads in unit tests
 
 ## Goal
 
@@ -10,11 +10,14 @@ Decided 2026-12-04 (maintainer, `/quest-plan`):
 
 - ✅ Turn the recurring unmocked `kio::clock::wall()` failure mode from the ablation into an automated test guard rather than prose (rejected: relying on `REVIEW.md` or `AGENTS.md` reminders).
 
-Implementation guidance:
+Landed: `kio` exits a test process on a host wall read when `KIO_DENY_HOST_WALL=1` is set (the `runtime_wall()` unpaused fallback, `Clock::current()` captured on the host, and a bare `Deadlines` queue; paused Tokio, `Manual`, `Sim`, and `host_time()` pass; also without the `runtime` feature). `rs/justfile` does not set it yet.
 
-- `KIO_DENY_HOST_TIMERS=1` in `rs/kio/src/clock/runtime.rs` currently fails when a timer waits on the unpaused host clock without `host_time()` (while allowing paused Tokio, `Sim`, `Manual`, and `Deadlines`), but `kio::clock::wall()` still silently falls back to `SystemTime::now()` whenever it reaches the unpaused host path (for example in plain `#[test]` functions or inside a bare `Deadlines` queue with no installed wall clock).
-- Extend `KIO_DENY_HOST_TIMERS=1` (or introduce a sibling `KIO_DENY_HOST_WALL=1` set alongside it in `rs/justfile`) so the guard triggers on the resolved wall-clock source (`runtime::runtime_wall()`'s unpaused host fallback) whenever the test has not opted in via `host_time()`. Keep paused Tokio (`#[tokio::test(start_paused = true)]`, e.g. `rs/moq-stats/src/produce.rs`), `Manual` (including a `Deadlines` queue with an installed `Manual` clock), and `Sim` eligible, while denying a bare `Deadlines` queue that falls through `rs/kio/src/clock/mod.rs` to the host wall clock; ensure the guard and `host_time()` opt-in also work when `kio`'s `runtime` feature is disabled.
-- Audit any existing plain `#[test]` in the workspace that hits the new guard and migrate it to `#[kio::test]` / `Manual` / paused Tokio (or `host_time()` only where driving real sockets/processes).
-- Add unit tests in `rs/kio` covering the unpaused host failure path (both plain `#[test]` and bare `Deadlines` queue) as well as the paused Tokio, `Manual`, `Sim`, and `host_time()` paths.
+Remaining: set `KIO_DENY_HOST_WALL=1` beside `KIO_DENY_HOST_TIMERS=1` in `rs/justfile` (and clear it wherever a test clears `KIO_DENY_HOST_TIMERS` from a spawned process), after fixing at the root every test it catches. A 2026-12-07 run caught 1191 tests; grouped by the first non-`kio` frame:
 
-Public API: none (or additive env var in `kio` test harness). Wire: none.
+- `moq_mux::clock::Timeline::start` (581, via `moq_mux::Clock::new()`/`arrival()` sampling the host wall in plain `#[test]`s across `moq-mux`, `moq-hls`, `moq-transcode`, `moq-video`, `moq-audio`, `moq-webrtc`, `moq-rtsp`, `moq-srt`, `moq-cli`), plus `moq_mux::clock::host_wall` (3): run them on a mocked clock or replace `fake_host_wall`'s thread-local with one.
+- `kuic::connection::Conn::populate_packet` (388) and `kuic::endpoint::Endpoint::retry` (11): the sans-io connection and endpoint stamp NEW_TOKEN and Retry tokens with `kio::clock::wall()` while the `Pair` harness drives explicit instants and installs no wall clock; `kuic::bloom_token_log` tests (4) call `Wall::now()`.
+- `moq_uring::quic::driver::endpoint::Inner::demux` (38) and `qlog::Sink::directory` (7): real-socket integration tests (`host_time()`) or mocked unit tests.
+- `moq-auth` (~100: `Grant::deadline`, `Key::verify`, `serve::Policy::verify`, test `create_test_claims` helpers) and `moq-relay` integration auth helpers (~20).
+- Smaller: `moq_bench::stats::Latency::snapshot` (9), `moq_net::stats::Scope::announce` (6), `moq_relay::session::Registry::register` (4), `moq_audio::decode::Consumer::next` (4), `moq_hls::export` (4), `moq_net::lite::publisher::AuthServe::write` (2).
+
+Public API: none (additive env var in `kio`'s test harness). Wire: none.
