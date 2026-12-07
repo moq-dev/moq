@@ -1892,6 +1892,54 @@ async fn a_malformed_text_frame_ends_only_its_track() {
 	assert_eq!(blocks(out).len(), 4, "every video frame");
 }
 
+/// A text rendition sharing its name with a media one, as English audio and English captions both
+/// named `en` may, still gets its own subtitle track: tracks are keyed by kind and name.
+#[tokio::test(start_paused = true)]
+async fn a_text_rendition_named_like_a_media_one_keeps_its_track() {
+	use hang::catalog::TextFormat;
+
+	let mut live = Live::avc3();
+	let video = live.track.name().to_string();
+	let mut utf8 = live.add_track(".captions", |catalog, track| {
+		let mut config = hang::catalog::TextConfig::new(TextFormat::Utf8);
+		config.track = Some(track);
+		config.container = hang::catalog::Container::Legacy;
+		catalog
+			.modify(None)
+			.unwrap()
+			.text
+			.renditions
+			.insert(video.clone(), config);
+	});
+	for ms in [0, 1000, 2000] {
+		live.track.write(video_frame(ms * 1000, true)).unwrap();
+	}
+	utf8.write(raw_frame(500_000, b"hello", true)).unwrap();
+	utf8.write(raw_frame(1_500_000, b"", true)).unwrap();
+	live.track.finish_in_place().unwrap();
+	let _finished = utf8.finish().unwrap();
+	live.catalog.finish().unwrap();
+
+	let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+	let mut out = Vec::new();
+	while let Some(chunk) = export.next().await.unwrap() {
+		out.extend_from_slice(&chunk);
+	}
+
+	let (entries, text) = text_blocks(&out);
+	assert_eq!(entries.len(), 2, "video and captions: {entries:?}");
+	let srt = number_of(&entries, "S_TEXT/UTF8");
+	assert_ne!(srt, number_of(&entries, "V_MPEG4/ISO/AVC"));
+	assert_eq!(
+		text.iter()
+			.map(|block| (block.track, block.data.as_str()))
+			.collect::<Vec<_>>(),
+		[(srt, "hello")]
+	);
+	assert_eq!(blocks(out).len(), 3, "every video frame");
+}
+
 /// Sparse text never holds media back: video goes out while a `utf8` cue is still showing, and
 /// the cue joins the open cluster once the next frame ends it, reaching back from its timestamp,
 /// or is dropped when that is further than a block timestamp reaches.

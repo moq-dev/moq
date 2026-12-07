@@ -209,28 +209,40 @@ pub(crate) fn has_timestamp(body: &str) -> bool {
 
 /// Cue text keeping only the inline timestamps strictly inside `span`, for a sample showing part
 /// of a cue: an earlier transition has already happened when it starts, and a later one never
-/// happens during it.
+/// happens during it. A line left empty by clipping is dropped, since an empty line ends a cue.
 pub(crate) fn clip(body: &str, span: Range<Timestamp>) -> Result<String, &'static str> {
 	let nanos = |timestamp: Timestamp| timestamp.as_nanos().map_err(|_| "inline timestamp overflow");
 	let (from, to) = (nanos(span.start)?, nanos(span.end)?);
 	let mut output = String::with_capacity(body.len());
-	let mut remaining = body;
-	while let Some(open) = remaining.find('<') {
-		output.push_str(&remaining[..open]);
-		let tag = &remaining[open + 1..];
-		if tag.as_bytes().first().is_some_and(u8::is_ascii_digit) {
-			let close = tag.find('>').ok_or("unterminated inline timestamp")?;
-			let at = nanos(timestamp(&tag[..close])?)?;
-			if from < at && at < to {
-				output.push_str(&remaining[open..open + close + 2]);
+	let mut first = true;
+	for line in body.split('\n') {
+		let mut clipped = String::with_capacity(line.len());
+		let mut remaining = line;
+		while let Some(open) = remaining.find('<') {
+			clipped.push_str(&remaining[..open]);
+			let tag = &remaining[open + 1..];
+			if tag.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+				let close = tag.find('>').ok_or("unterminated inline timestamp")?;
+				let at = nanos(timestamp(&tag[..close])?)?;
+				if from < at && at < to {
+					clipped.push_str(&remaining[open..open + close + 2]);
+				}
+				remaining = &tag[close + 1..];
+			} else {
+				clipped.push('<');
+				remaining = tag;
 			}
-			remaining = &tag[close + 1..];
-		} else {
-			output.push('<');
-			remaining = tag;
 		}
+		clipped.push_str(remaining);
+		if clipped.is_empty() && !line.is_empty() {
+			continue;
+		}
+		if !first {
+			output.push('\n');
+		}
+		first = false;
+		output.push_str(&clipped);
 	}
-	output.push_str(remaining);
 	Ok(output)
 }
 
@@ -325,6 +337,11 @@ mod tests {
 		assert_eq!(clip(body, ms(1000)..ms(3000)).unwrap(), "ab<00:00:02.000>cd <i>e</i>");
 		assert_eq!(clip(body, ms(0)..ms(4000)).unwrap(), body);
 		assert!(clip("a<00:01", ms(0)..ms(1000)).is_err());
+		// A timestamp alone on its line takes the line with it, never leaving an empty line.
+		let karaoke = "a\n<00:00:01.000>\nb\n<00:00:03.000>c";
+		assert_eq!(clip(karaoke, ms(1000)..ms(4000)).unwrap(), "a\nb\n<00:00:03.000>c");
+		assert_eq!(clip("<00:00:01.000>\na", ms(1000)..ms(4000)).unwrap(), "a");
+		assert_eq!(clip(karaoke, ms(0)..ms(4000)).unwrap(), karaoke);
 	}
 
 	#[test]

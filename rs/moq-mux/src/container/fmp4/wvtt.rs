@@ -448,5 +448,16 @@ mod tests {
 			cues: vec![cue("hi <00:00:01.500>there")],
 		};
 		assert_eq!(payload(&later).unwrap(), boxed(b"vttc", &boxed(b"payl", b"hi there")));
+
+		// Clipping a timestamp alone on its line drops the line, so no empty line ends the cue early.
+		let karaoke = Sample {
+			start: 1500,
+			end: 2000,
+			cues: vec![cue("hi\n<00:00:01.500>\nthere")],
+		};
+		assert_eq!(
+			payload(&karaoke).unwrap(),
+			boxed(b"vttc", &boxed(b"payl", b"hi\nthere"))
+		);
 	}
 }
