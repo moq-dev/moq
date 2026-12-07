@@ -370,7 +370,11 @@ fn archive(
 						group.poll_ready(waiter, &frame_info(&payload)).map(|()| true)
 					})
 					.await;
-					if !room || group.write_frame(Frame::new(Timestamp::unscaled(key), payload)).is_err() {
+					if !room
+						|| group
+							.write_frame(Frame::new(Timestamp::unscaled(key), payload))
+							.is_err()
+					{
 						break;
 					}
 				}
@@ -429,7 +433,11 @@ async fn flight() -> anyhow::Result<()> {
 	let mut late = late_sub.recv_group().await?.context("group 0")?;
 	for index in 0..FLIGHT_FRAMES {
 		let frame = late.read_frame().await?.context("the replay ended")?;
-		anyhow::ensure!(number(&frame) == index, "replay: got frame {}, wanted {index}", number(&frame));
+		anyhow::ensure!(
+			number(&frame) == index,
+			"replay: got frame {}, wanted {index}",
+			number(&frame)
+		);
 	}
 	// Then on live.
 	live.write_frame(Frame::new(Timestamp::unscaled(0), numbered(FLIGHT_FRAMES)))?;
