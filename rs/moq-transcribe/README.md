@@ -22,6 +22,12 @@ Nothing is transcribed until someone asks:
   differently. A run into a span between kept groups stops at the next one:
   groups never overlap, and a published group never changes.
 
+**Known limitation:** a time start into past audio on a transcript that has
+never held a group (nobody watched it live yet) waits until a live subscriber
+publishes the first utterance, and only then gets its span transcribed.
+moq-net doesn't yet ask a track's fill handler about a time no held group
+places ([#10888](https://github.com/moq-dev/moq/issues/10888)).
+
 The transcript is one group per utterance, keyed by where its speech starts,
 holding one frame per recognition result: interim results revise a segment and
 its final result ends it ([format](../../drafts/draft-lcurley-moq-hang.md)).

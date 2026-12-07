@@ -10,6 +10,10 @@
 //! - Fetching a past span, or a time start into one, transcribes that span from a few seconds of
 //!   preceding audio, publishing the utterances it holds, or reporting the silence it falls in.
 //!
+//! Known limitation: a time start on a transcript that has never held a group waits until a live
+//! subscriber publishes the first utterance, because moq-net doesn't yet ask the fill handler
+//! about a time no held group places (<https://github.com/moq-dev/moq/issues/10888>).
+//!
 //! The transcript is one group per utterance, keyed by where the speech starts, holding one frame
 //! per recognition result: interim results revise a segment, and its final result ends it (see the
 //! format's [transcript section](https://github.com/moq-dev/moq/blob/main/drafts/draft-lcurley-moq-hang.md#transcript)).
