@@ -25,6 +25,8 @@ mod stats;
 mod text;
 mod timeline;
 mod video;
+#[cfg(test)]
+mod fields;
 
 pub use audio::*;
 pub use binary::*;
