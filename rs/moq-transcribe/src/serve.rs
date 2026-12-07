@@ -23,7 +23,7 @@ use crate::Error;
 use crate::audio::Source;
 use crate::backend::{self, Backend, Command, Format};
 use crate::recognize::{self, Output, Recognizer};
-use crate::store::{Kept, Store};
+use crate::store::{Kept, Live, Store};
 use crate::timeline::Timeline;
 
 /// How long the source may send no audio before the session is kept alive. Deepgram closes a
@@ -53,22 +53,49 @@ pub(crate) struct Context {
 	pub runs: Arc<tokio::sync::Mutex<()>>,
 }
 
-/// Serve the transcript track until it closes or a session fails.
+/// Serve the transcript track until it closes, a session fails, or the transcriber ends.
 pub(crate) async fn serve(ctx: Context, request: moq_net::track::Request) -> Result<(), Error> {
 	// Taken before accepting, so a fill racing the acceptance queues instead of failing.
 	let requests = request.requests();
 	let claims = requests.clone();
 	let producer = request.accept(hang::container::track_info(hang::catalog::PRIORITY.text));
 	// A failed session drops the track, which a subscriber still wanting it asks for again. Only
-	// a source track that finished finishes this one.
-	let finished = tokio::select! {
+	// the source ending finishes this one, once any live session drained.
+	tokio::select! {
 		result = live(&ctx, &producer, &claims) => result?,
-		result = fills(&ctx, requests) => result.map(|()| false)?,
+		result = fills(&ctx, requests) => result?,
 	};
-	if finished {
+	if ended(&ctx) {
 		drop(producer.finish()?);
 	}
 	Ok(())
+}
+
+/// Whether the transcriber is ending: it dropped its source sender.
+fn ended(ctx: &Context) -> bool {
+	ctx.source.has_changed().is_err()
+}
+
+/// Resolves once the transcriber is ending.
+async fn ending(ctx: &Context) {
+	let mut source = ctx.source.clone();
+	while source.changed().await.is_ok() {}
+}
+
+/// Marks the live session in the store while it lives.
+struct Listening<'a>(&'a Store);
+
+impl<'a> Listening<'a> {
+	fn new(store: &'a Store) -> Self {
+		store.set_live(Some(Live::Starting));
+		Self(store)
+	}
+}
+
+impl Drop for Listening<'_> {
+	fn drop(&mut self) {
+		self.0.set_live(None);
+	}
 }
 
 /// Whether `subscription` reaches the live edge: some range follows it or joins at it. A range
@@ -97,35 +124,45 @@ async fn wanted(producer: &moq_net::track::Producer, wanted: bool) -> moq_net::R
 	Ok(())
 }
 
-/// The live path: a session while a subscriber reaches the live edge, returning whether the
-/// source track finished.
-async fn live(ctx: &Context, producer: &moq_net::track::Producer, claims: &Requests) -> Result<bool, Error> {
+/// The live path: a session while a subscriber reaches the live edge, until the track closes or
+/// the transcriber ends.
+async fn live(ctx: &Context, producer: &moq_net::track::Producer, claims: &Requests) -> Result<(), Error> {
+	// The rendition the last session read to its end, which a new session waits to see replaced.
+	let mut finished: Option<String> = None;
 	loop {
-		if wanted(producer, true).await.is_err() {
-			// The track closed: nothing left to serve.
-			return Ok(false);
+		tokio::select! {
+			result = wanted(producer, true) => if result.is_err() {
+				// The track closed: nothing left to serve.
+				return Ok(());
+			},
+			() = ending(ctx) => return Ok(()),
 		}
+		// Marked before anything waits, so a run starting now keeps clear of the session.
+		let _listening = Listening::new(&ctx.store);
 		let mut sources = ctx.source.clone();
 		let source = tokio::select! {
-			source = sources.wait_for(Option::is_some) => match source {
+			source = sources.wait_for(|source| source.as_ref().is_some_and(|source| finished.as_ref() != Some(&source.track))) => match source {
 				Ok(source) => source.clone().expect("waited for a source"),
-				// The transcriber is ending.
-				Err(_) => return Ok(false),
+				Err(_) => return Ok(()),
 			},
 			_ = wanted(producer, false) => continue,
 		};
 		let _session = tokio::select! {
 			session = ctx.sessions.acquire() => session,
 			_ = wanted(producer, false) => continue,
+			() = ending(ctx) => return Ok(()),
 		};
+		if ended(ctx) {
+			return Ok(());
+		}
 		if session(ctx, &source, producer, claims).await? {
-			return Ok(true);
+			finished = Some(source.track.clone());
 		}
 	}
 }
 
-/// One live session, until no subscriber reaches the live edge or the source ends, returning
-/// whether the source track finished.
+/// One live session, until no subscriber reaches the live edge or the source track ends,
+/// returning whether the source track ended.
 async fn session(
 	ctx: &Context,
 	source: &Source,
@@ -153,7 +190,7 @@ async fn session(
 					Some(chunk) => {
 						if start.is_none() {
 							start = Some(chunk.timestamp);
-							ctx.store.live(start);
+							ctx.store.set_live(Some(Live::From(chunk.timestamp)));
 						}
 						timeline.push(chunk.timestamp, chunk.len());
 						sender.send(Command::Audio(chunk.samples)).await?;
@@ -183,6 +220,11 @@ async fn session(
 					if closing.is_some() {
 						return Err(Error::Backend("the session did not close".into()));
 					}
+					// Asked to finalize a whole idle period ago, and still open: no result or
+					// utterance end is coming for it, so it ends with what was heard.
+					if recognizer.open().is_some() && finalized {
+						writer.apply(recognizer.close())?;
+					}
 					let command = match recognizer.open().is_some() && !finalized {
 						true => Command::Finalize,
 						false => Command::KeepAlive,
@@ -196,18 +238,15 @@ async fn session(
 	}
 	.await;
 
+	let result = result.and_then(|()| writer.apply(recognizer.close()));
 	let heard_to = match &result {
-		Ok(()) => {
-			writer.apply(recognizer.close())?;
-			timeline.end()
-		}
+		Ok(()) => timeline.end(),
 		// What was heard up to the last whole group is kept; the group cut short is not.
 		Err(_) => {
 			writer.abort();
 			Some(writer.finished)
 		}
 	};
-	ctx.store.live(None);
 	if let (Some(start), Some(end)) = (start, heard_to) {
 		ctx.store.hear(start..end);
 	}
@@ -247,33 +286,67 @@ async fn serve_fill(ctx: &Context, claims: &Requests, fill: &FillGroups) -> Resu
 		fill.refuse_groups(fill.floor()..fill.end(), cancel);
 		return Ok(());
 	};
-	let _turn = ctx.runs.lock().await;
-	match fill.is_time_start() {
-		true => time_start(ctx, &source, claims, fill).await,
-		false => span(ctx, &source, claims, fill).await,
+	// A reader that left stops its fill waiting for a turn, a session, or a run it no longer wants.
+	tokio::select! {
+		result = async {
+			let _turn = ctx.runs.lock().await;
+			match fill.is_time_start() {
+				true => time_start(ctx, &source, claims, fill).await,
+				false => span(ctx, &source, claims, fill).await,
+			}
+		} => result,
+		() = withdrawn(fill.clone()) => Ok(()),
 	}
 }
 
-/// A reader's time start: the group containing the time, or the silence it falls in.
+/// Resolves once no reader waits on `fill`.
+async fn withdrawn(mut fill: FillGroups) {
+	while fill.wanted_changed().await.is_some() {}
+}
+
+/// Where a run into `time` stops: the next heard span, or where the live session hears from. `None`
+/// when the live session hears `time` itself, which it publishes.
+fn ceiling(ctx: &Context, time: u64, edge: u64) -> Option<Option<u64>> {
+	let live = ctx.store.live().map(|live| match live {
+		// It hears from the newest source group on.
+		Live::Starting => edge,
+		Live::From(start) => start,
+	});
+	if live.is_some_and(|live| live <= time) {
+		return None;
+	}
+	Some(ctx.store.ceiling(time).into_iter().chain(live).min())
+}
+
+/// A reader's time start: the newest group starting from the floor through the time, or the
+/// silence it falls in.
 async fn time_start(ctx: &Context, source: &Source, claims: &Requests, fill: &FillGroups) -> Result<(), Error> {
 	let time = fill.start().group;
 	let floor = fill.floor();
-	if let Some((key, kept)) = ctx.store.containing(time).filter(|(key, _)| *key >= floor) {
+	let heard = ctx.store.heard(time);
+	// A group ending at or before the time still answers it, once a run heard on to the time:
+	// the reader starts at its end.
+	if let Some((key, kept)) = ctx.store.newest(floor..=time).filter(|(_, kept)| kept.end > time || heard) {
 		publish(claims, Some(fill), key, &kept)?;
 		return Ok(());
 	}
-	if ctx.store.heard(time) {
+	if heard {
 		// A run heard silence here.
 		fill.drop_groups(time..time + 1);
 		return Ok(());
 	}
 
-	let Some(edge) = source.edge()? else {
-		fill.refuse_groups(time..time + 1, moq_net::Error::Stream(moq_net::StreamError::Cancel));
+	let cancel = moq_net::Error::Stream(moq_net::StreamError::Cancel);
+	let Some(edge) = source.edge().await? else {
+		fill.refuse_groups(time..time + 1, cancel);
+		return Ok(());
+	};
+	let Some(ceiling) = ceiling(ctx, time, edge) else {
+		// The live session hears it: a later reader finds its group.
+		fill.refuse_groups(time..time + 1, cancel);
 		return Ok(());
 	};
 	let lo = ctx.store.floor(time).max(floor);
-	let ceiling = ctx.store.ceiling(time);
 	let from = lo.max(time.saturating_sub(ctx.lead_in.as_micros() as u64));
 	let heard = run(
 		ctx,
@@ -288,13 +361,11 @@ async fn time_start(ctx: &Context, source: &Source, claims: &Requests, fill: &Fi
 	)
 	.await?;
 
-	let mut answered = false;
+	let answer = heard.iter().map(|(key, _)| *key).filter(|key| (floor..=time).contains(key)).max();
 	for (key, kept) in heard {
-		let contains = key >= floor && key <= time && (key == time || kept.end > time);
-		publish(claims, contains.then_some(fill), key, &kept)?;
-		answered |= contains;
+		publish(claims, (Some(key) == answer).then_some(fill), key, &kept)?;
 	}
-	if !answered {
+	if answer.is_none() {
 		fill.drop_groups(time..time + 1);
 	}
 	Ok(())
@@ -309,13 +380,16 @@ async fn span(ctx: &Context, source: &Source, claims: &Requests, fill: &FillGrou
 		answered.insert(key);
 	}
 
-	let edge = source.edge()?;
+	let edge = source.edge().await?;
 	for gap in ctx.store.unheard(keys.clone()) {
 		// Past the source's newest group there is nothing to hear yet.
 		let Some(edge) = edge.filter(|edge| *edge >= gap.start) else {
 			break;
 		};
-		let ceiling = ctx.store.ceiling(gap.start);
+		// Nor where the live session hears.
+		let Some(ceiling) = ceiling(ctx, gap.start, edge) else {
+			break;
+		};
 		let to = ceiling.unwrap_or(edge);
 		let from = ctx
 			.store
@@ -413,7 +487,9 @@ async fn run(ctx: &Context, source: &Source, run: Run) -> Result<Vec<(u64, Kept)
 	let mut reader = source.span(run.from, run.to).await?;
 	let (mut sender, mut receiver) = ctx.backend.open(&Format { rate: reader.rate() }).await?;
 	let mut timeline = Timeline::new(reader.rate());
-	let mut recognizer = Recognizer::new(0, run.ceiling);
+	// The first source group read may start before `from`: speech under way there is keyed at
+	// `from`, where what this run heard reliably starts.
+	let mut recognizer = Recognizer::new(run.from, run.ceiling);
 	let mut collector = Collector::default();
 	let ceiling = run.ceiling.unwrap_or(u64::MAX);
 	let until = run.until.saturating_add(MARGIN.as_micros() as u64);
@@ -457,15 +533,13 @@ async fn run(ctx: &Context, source: &Source, run: Run) -> Result<Vec<(u64, Kept)
 		ctx.lang.send_replace(Some(lang));
 	}
 
-	// What this run heard reliably starts where its audio did, past any kept group before it.
 	let start = run.from;
 	let end = timeline.end().unwrap_or(start).min(ceiling);
-	let groups: Vec<_> = collector.groups.into_iter().filter(|(key, _)| *key >= start).collect();
-	for (key, kept) in &groups {
+	for (key, kept) in &collector.groups {
 		ctx.store.insert(*key, kept.clone());
 	}
 	ctx.store.hear(start..end);
-	Ok(groups)
+	Ok(collector.groups)
 }
 
 /// A backend event on the source clock, or `None` when it falls before the audio still mapped.

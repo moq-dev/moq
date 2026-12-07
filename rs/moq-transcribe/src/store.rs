@@ -28,14 +28,23 @@ struct Entry<T> {
 	until: Instant,
 }
 
+/// The live session, which runs keep out of.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Live {
+	/// Chosen, but not yet listening: it hears from the source's newest group on.
+	Starting,
+	/// Listening from this time on.
+	From(u64),
+}
+
 #[derive(Debug)]
 struct Inner {
 	/// Published groups by start, which never overlap.
 	groups: BTreeMap<u64, Entry<Kept>>,
 	/// Spans a run heard, by start, merged so none overlap or touch.
 	heard: BTreeMap<u64, Entry<u64>>,
-	/// Where the running live session started listening, which a gap run stops short of.
-	live: Option<u64>,
+	/// The live session, which a gap run stops short of.
+	live: Option<Live>,
 	retention: Duration,
 }
 
@@ -106,11 +115,11 @@ impl Store {
 		inner.heard.insert(start, Entry { value: end, until });
 	}
 
-	/// The group containing `time`: starting at or before it and ending after it.
-	pub fn containing(&self, time: u64) -> Option<(u64, Kept)> {
+	/// The newest group starting in `span`.
+	pub fn newest(&self, span: std::ops::RangeInclusive<u64>) -> Option<(u64, Kept)> {
 		let inner = self.lock();
-		let (start, entry) = inner.groups.range(..=time).next_back()?;
-		(*start == time || entry.value.end > time).then(|| (*start, entry.value.clone()))
+		let (start, entry) = inner.groups.range(span).next_back()?;
+		Some((*start, entry.value.clone()))
 	}
 
 	/// The groups starting in `span`, oldest first.
@@ -166,20 +175,13 @@ impl Store {
 			.map_or(0, |(_, entry)| entry.value.min(time))
 	}
 
-	/// Where the next heard span after `time` starts, or the live session's start past it: a run
-	/// into `time` stops there.
+	/// Where the next heard span after `time` starts: a run into `time` stops there.
 	pub fn ceiling(&self, time: u64) -> Option<u64> {
-		let inner = self.lock();
-		let heard = inner
+		self.lock()
 			.heard
 			.range(time.saturating_add(1)..)
 			.next()
-			.map(|(from, _)| *from);
-		let live = inner.live.filter(|live| *live > time);
-		match (heard, live) {
-			(Some(heard), Some(live)) => Some(heard.min(live)),
-			(heard, live) => heard.or(live),
-		}
+			.map(|(from, _)| *from)
 	}
 
 	/// Where the latest kept group ends: a live session's groups start no earlier.
@@ -193,9 +195,14 @@ impl Store {
 			.max(inner.heard.values().next_back().map_or(0, |entry| entry.value))
 	}
 
-	/// Mark a live session listening from `start`, or none.
-	pub fn live(&self, start: Option<u64>) {
-		self.lock().live = start;
+	/// Mark the live session, or none.
+	pub fn set_live(&self, live: Option<Live>) {
+		self.lock().live = live;
+	}
+
+	/// The live session, while one is starting or listening.
+	pub fn live(&self) -> Option<Live> {
+		self.lock().live
 	}
 }
 
@@ -230,22 +237,11 @@ mod tests {
 	async fn a_group_is_found_by_any_time_in_it() {
 		let store = Store::new(Duration::from_secs(60));
 		store.insert(100, kept(200));
-		assert_eq!(store.containing(150).map(|(start, _)| start), Some(100));
-		assert!(store.containing(200).is_none());
+		assert_eq!(store.newest(0..=150).map(|(start, _)| start), Some(100));
+		assert!(store.newest(101..=200).is_none());
 		assert_eq!(store.groups(0..101).len(), 1);
 		assert!(store.heard(150));
 		assert_eq!(store.end(), 200);
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn the_live_session_bounds_a_run() {
-		let store = Store::new(Duration::from_secs(60));
-		store.live(Some(500));
-		assert_eq!(store.ceiling(100), Some(500));
-		store.hear(200..300);
-		assert_eq!(store.ceiling(100), Some(200));
-		store.live(None);
-		assert_eq!(store.ceiling(300), None);
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -253,7 +249,7 @@ mod tests {
 		let store = Store::new(Duration::from_secs(60));
 		store.insert(100, kept(200));
 		tokio::time::advance(Duration::from_secs(61)).await;
-		assert!(store.containing(150).is_none());
+		assert!(store.newest(0..=150).is_none());
 		assert!(!store.heard(150));
 	}
 }

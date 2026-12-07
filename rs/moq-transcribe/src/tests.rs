@@ -275,6 +275,25 @@ async fn a_time_start_transcribes_the_past_utterance_containing_it_once() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_run_starting_mid_speech_keys_the_speech_at_its_lead_in() {
+	let mut source = Source::new();
+	let (transcriber, output, fake) = transcriber(&source, |_| {});
+	tokio::spawn(transcriber.run());
+	transcript_entry(&output).await;
+
+	// Eight seconds of speech nobody heard live.
+	source.publish(20, false);
+	source.publish(80, true);
+	source.publish(30, false);
+	utter_live(&mut source, &output, &fake).await;
+
+	// The lead-in starts inside a source group already under way with speech.
+	let (start, frames) = read_time(&output, 8_050_000).await;
+	assert_eq!(start, 8_050_000 - 3_000_000);
+	assert_eq!(frames[0].0, start);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_session_budget_holds_a_second_session_until_the_first_ends() {
 	let mut source = Source::new();
 	let sessions = Sessions::new(std::num::NonZeroUsize::MIN);
@@ -319,7 +338,47 @@ async fn a_session_budget_holds_a_second_session_until_the_first_ends() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_finished_source_track_finishes_the_transcript() {
+async fn an_ending_source_finishes_the_transcript_with_its_last_utterance_whole() {
+	let mut source = Source::new();
+	let (transcriber, output, fake) = transcriber(&source, |_| {});
+	let run = tokio::spawn(transcriber.run());
+	transcript_entry(&output).await;
+	source.publish(5, false);
+
+	let mut subscriber = output
+		.consume()
+		.track(catalog::TRACK)
+		.unwrap()
+		.subscribe(None)
+		.await
+		.unwrap();
+	while fake.opened.load(Ordering::SeqCst) == 0 {
+		kio::clock::sleep(Duration::from_millis(10)).await;
+		source.publish(1, false);
+	}
+	// The source ends mid-sentence, finishing its catalog right after its media, as an import
+	// does, before the session read the last of the audio.
+	let speech = source.at;
+	source.publish(5, true);
+	let _finished = source.track.finish().unwrap();
+	source._catalog.finish().unwrap();
+
+	let mut group = subscriber.recv_group().await.unwrap().expect("the utterance");
+	let frames = frames(&mut group).await;
+	assert_eq!(group.start, speech);
+	let last = &frames.last().unwrap().1;
+	assert_eq!(last["final"], true);
+	assert_eq!(last["end"], (speech + 5 * PACKET) as f64 / 1e6);
+	assert!(
+		subscriber.recv_group().await.unwrap().is_none(),
+		"the transcript finished"
+	);
+	run.await.unwrap().unwrap();
+	assert_eq!(fake.open.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_finished_rendition_alone_leaves_the_transcript_open() {
 	let mut source = Source::new();
 	let (transcriber, output, fake) = transcriber(&source, |_| {});
 	tokio::spawn(transcriber.run());
@@ -339,15 +398,18 @@ async fn a_finished_source_track_finishes_the_transcript() {
 	}
 	source.publish(5, true);
 	source.publish(12, false);
+	// A rendition can be replaced while the broadcast goes on: its end ends the session only.
 	let _finished = source.track.finish().unwrap();
 
 	let mut group = subscriber.recv_group().await.unwrap().expect("the utterance");
 	frames(&mut group).await;
-	assert!(
-		subscriber.recv_group().await.unwrap().is_none(),
-		"the transcript finished"
-	);
-	assert_eq!(fake.open.load(Ordering::SeqCst), 0);
+	while fake.open.load(Ordering::SeqCst) != 0 {
+		kio::clock::sleep(Duration::from_millis(10)).await;
+	}
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	assert_eq!(fake.opened.load(Ordering::SeqCst), 1, "no session reopens on the finished rendition");
+	let next = tokio::time::timeout(Duration::from_secs(5), subscriber.recv_group()).await;
+	assert!(next.is_err(), "the transcript stays open");
 }
 
 #[test]

@@ -45,14 +45,23 @@ impl Source {
 		Reader::open(self, Subscription::default().with_ranges([range])).await
 	}
 
-	/// The newest source group's start, in microseconds, or `None` before any.
-	pub fn edge(&self) -> Result<Option<u64>, Error> {
+	/// The newest source group's start, in microseconds, or `None` once the track ended.
+	pub async fn edge(&self) -> Result<Option<u64>, Error> {
 		let mut track = self.broadcast.track(&self.track)?;
 		let largest = match track.poll_largest(&kio::Waiter::noop()) {
-			std::task::Poll::Ready(Some(largest)) => largest.group,
-			_ => return Ok(None),
+			std::task::Poll::Ready(largest) => largest,
+			// An idle feed reports no largest, as a relay's copy nobody reads: join at the newest
+			// group so the source says where its audio reaches.
+			std::task::Poll::Pending => {
+				let range = Range::from(Start::LATEST).with_priority(hang::catalog::PRIORITY.audio);
+				let mut subscriber = track.subscribe(Subscription::default().with_ranges([range])).await?;
+				subscriber.largest().await
+			}
 		};
-		let micros = moq_net::Timestamp::new(largest, self.scale)?.convert(hang::container::TIMESCALE)?;
+		let Some(largest) = largest else {
+			return Ok(None);
+		};
+		let micros = moq_net::Timestamp::new(largest.group, self.scale)?.convert(hang::container::TIMESCALE)?;
 		Ok(Some(micros.value()))
 	}
 

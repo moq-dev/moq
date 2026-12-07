@@ -120,37 +120,44 @@ impl Transcriber {
 	}
 
 	/// Serve the transcript until the source broadcast ends.
-	pub async fn run(mut self) -> Result<(), Error> {
+	///
+	/// Once the source ends, a live session drains what it heard and finishes the transcript
+	/// track before the derivative closes.
+	pub async fn run(self) -> Result<(), Error> {
 		let Self {
 			source,
 			output,
-			derived,
-			dynamic,
+			mut derived,
+			mut dynamic,
 			ctx,
 			sources,
-			lang,
-		} = &mut self;
+			mut lang,
+		} = self;
 
 		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(source.track(hang::Catalog::DEFAULT_NAME)?);
 		let mut snapshot: Option<moq_json::Timed<moq_mux::catalog::hang::Catalog>> = None;
 		let mut transcript = catalog::Transcript::default();
 		let mut tasks = tokio::task::JoinSet::new();
-		let mut ended = false;
+		// Whether the source ended, which the transcript waits out, rather than this side failing.
+		let mut drain = true;
 
 		loop {
 			tokio::select! {
 				request = dynamic.requested_track() => {
 					// Err means the broadcast closed; nothing left to serve.
-					let Ok(request) = request else { break };
+					let Ok(request) = request else {
+						drain = false;
+						break;
+					};
 					match request.name() == catalog::TRACK {
 						true => { tasks.spawn(serve::serve(ctx.clone(), request)); }
 						false => request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound)),
 					}
 				},
-				update = catalogs.next(), if !ended => match update {
+				update = catalogs.next() => match update {
 					Ok(Some(next)) => {
 						let chosen = tokio::select! {
-							chosen = choose(source, &next.value) => chosen?,
+							chosen = choose(&source, &next.value) => chosen?,
 							() = source.closed() => break,
 						};
 						sources.send_if_modified(|current| {
@@ -166,14 +173,11 @@ impl Transcriber {
 						snapshot = Some(next);
 					}
 					// The source is ending: so does the derivative.
-					Ok(None) => {
-						ended = true;
-						derived.finish()?;
-						break;
-					}
+					Ok(None) => break,
 					// The catalog track died, which says nothing of the source media: wind down.
 					Err(err) => {
 						tracing::debug!(%err, "source catalog ended");
+						drain = false;
 						break;
 					}
 				},
@@ -196,10 +200,22 @@ impl Transcriber {
 			}
 		}
 
-		tasks.shutdown().await;
-		if !ended {
-			derived.finish()?;
+		// Dropping the sender tells each transcript the source ended: a live session reads the
+		// source audio to its end and drains, then the track finishes.
+		drop(sources);
+		match drain {
+			true => {
+				while let Some(result) = tasks.join_next().await {
+					match result {
+						Ok(Ok(())) => {}
+						Ok(Err(err)) => tracing::warn!(%err, "transcript failed"),
+						Err(err) => tracing::warn!(%err, "transcript panicked"),
+					}
+				}
+			}
+			false => tasks.shutdown().await,
 		}
+		derived.finish()?;
 		output.close();
 		Ok(())
 	}

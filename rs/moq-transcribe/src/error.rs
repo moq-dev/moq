@@ -4,11 +4,6 @@
 #[derive(Clone, Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-	/// The source catalog has no audio rendition the transcriber can decode, local to the source
-	/// broadcast.
-	#[error("no decodable audio rendition in the source catalog")]
-	NoSource,
-
 	/// The Deepgram API key is empty.
 	#[error("missing Deepgram API key")]
 	MissingKey,
