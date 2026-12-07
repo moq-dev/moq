@@ -154,12 +154,7 @@ test("closing the subscriber suppresses probe stream warnings", async () => {
 // Drives a Subscriber's announce stream directly: the harness plays the peer, writing
 // forged announce messages into the stream the subscriber opens. On lite-07 they are the
 // peer's Announce Stream instead, delivered in order as the session does.
-function announceHarness(
-	version: Version,
-	origin = 1n,
-	grant?: Signal<Grant | undefined>,
-	limits: Limits = LIMITS,
-) {
+function announceHarness(version: Version, origin = 1n, grant?: Signal<Grant | undefined>, limits: Limits = LIMITS) {
 	const routed = version === Version.DRAFT_07;
 	const reading = Promise.withResolvers<void>();
 	let inbound!: ReadableStreamDefaultController<Uint8Array>;

@@ -428,7 +428,10 @@ impl Answer {
 	fn renarrow(&mut self) -> Result<(), Error> {
 		self.regions = Self::confined(&self.origin, &self.permit);
 		let pending = self.request.as_ref();
-		let removing: HashSet<u64> = pending.iter().flat_map(|request| request.remove.iter().copied()).collect();
+		let removing: HashSet<u64> = pending
+			.iter()
+			.flat_map(|request| request.remove.iter().copied())
+			.collect();
 		let removed = |id: &u64| removing.contains(id);
 		let prefixes = (self.prefixes.iter())
 			.filter(|(id, _)| !removed(id))

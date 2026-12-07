@@ -146,7 +146,9 @@ async fn claim_paths_are_charged_by_their_bytes() {
 		identity: Identity::random(),
 		claim: claim(0),
 	};
-	routed.receive(start(PathRef::literal(Path::new(&long).unwrap()))).unwrap();
+	routed
+		.receive(start(PathRef::literal(Path::new(&long).unwrap())))
+		.unwrap();
 	// Keeps the whole 60-byte segment of the claim before it and adds two bytes.
 	let copy = || PathRef {
 		base: 1,
@@ -160,7 +162,9 @@ async fn claim_paths_are_charged_by_their_bytes() {
 	let mut routed = asking(&session, &Permit::default());
 	routed.bytes = crate::session::Slots::new(100);
 	for id in 0..3 {
-		routed.receive(start(PathRef::literal(Path::new(&long).unwrap()))).unwrap();
+		routed
+			.receive(start(PathRef::literal(Path::new(&long).unwrap())))
+			.unwrap();
 		routed.receive(Wire::End { id, lost: false }).unwrap();
 	}
 }

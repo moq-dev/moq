@@ -3827,50 +3827,50 @@ impl AnnounceProducer {
 			shared.next_route += 1;
 			// Each entry keeps its advertised prefix; only the metadata moves.
 			let edited = shared.routes.edit(prefix, *id, |entry| {
-			let held = (
-				entry.live(),
-				entry.specificity(),
-				route_rank(entry),
-				entry.identity.clone(),
-				entry.epoch,
-			);
-			if let Some(identity) = &route.identity {
-				// Another stream: what its server was asked, or answered, for the old one is
-				// not its own. Under the table lock, so no front sees the new identity while
-				// an old answer can still land. A higher epoch of the same one continues it.
-				if *identity != entry.identity
-					&& let Some(server) = &entry.server
-				{
-					released.extend(server.lock().renew());
-				}
-				entry.identity = identity.clone();
-				entry.epoch = route.epoch;
-			}
-			entry.hops = route.hops.clone();
-			entry.stale = stale;
-			entry.cost = route.cost;
-			entry.auth = route.auth.clone();
-			entry.via = route.via;
-			entry.peer_node = route.peer_node;
-			entry.node = route.node;
-			entry.lane = Lane {
-				above: route.lane.above.saturating_add(entry.below),
-				..route.lane.clone()
-			};
-			entry.draining = route.draining;
-			entry.available = route.available;
-			entry.marked = route.marked;
-			entry.advertised = true;
-			if held
-				!= (
-					true,
+				let held = (
+					entry.live(),
 					entry.specificity(),
 					route_rank(entry),
 					entry.identity.clone(),
 					entry.epoch,
-				) {
-				entry.since = stamp;
-			}
+				);
+				if let Some(identity) = &route.identity {
+					// Another stream: what its server was asked, or answered, for the old one is
+					// not its own. Under the table lock, so no front sees the new identity while
+					// an old answer can still land. A higher epoch of the same one continues it.
+					if *identity != entry.identity
+						&& let Some(server) = &entry.server
+					{
+						released.extend(server.lock().renew());
+					}
+					entry.identity = identity.clone();
+					entry.epoch = route.epoch;
+				}
+				entry.hops = route.hops.clone();
+				entry.stale = stale;
+				entry.cost = route.cost;
+				entry.auth = route.auth.clone();
+				entry.via = route.via;
+				entry.peer_node = route.peer_node;
+				entry.node = route.node;
+				entry.lane = Lane {
+					above: route.lane.above.saturating_add(entry.below),
+					..route.lane.clone()
+				};
+				entry.draining = route.draining;
+				entry.available = route.available;
+				entry.marked = route.marked;
+				entry.advertised = true;
+				if held
+					!= (
+						true,
+						entry.specificity(),
+						route_rank(entry),
+						entry.identity.clone(),
+						entry.epoch,
+					) {
+					entry.since = stamp;
+				}
 			});
 			if edited.is_none() {
 				return Err(Error::Closed);
@@ -6245,9 +6245,13 @@ type Ranking = (u8, bool, RouteOrder);
 
 impl Entries {
 	fn ranking(entry: &RouteEntry) -> Option<Ranking> {
-		entry
-			.live()
-			.then(|| (entry.lane.above, !entry.serves(&entry.prefix), route_order(&entry.prefix, entry)))
+		entry.live().then(|| {
+			(
+				entry.lane.above,
+				!entry.serves(&entry.prefix),
+				route_order(&entry.prefix, entry),
+			)
+		})
 	}
 
 	fn index(&mut self, entry: &RouteEntry) {
@@ -6257,7 +6261,10 @@ impl Entries {
 				self.senders.entry(*sender).or_default().insert(entry.id);
 			}
 		}
-		self.identities.entry(entry.identity.clone()).or_default().insert(entry.id);
+		self.identities
+			.entry(entry.identity.clone())
+			.or_default()
+			.insert(entry.id);
 		for hop in entry.hops.iter() {
 			self.hops.entry(*hop).or_default().insert(entry.id);
 		}
@@ -6330,7 +6337,10 @@ impl Entries {
 
 	/// The ids of the routes whose chain passes through `hop`.
 	fn through(&self, hop: &Hop) -> Vec<u64> {
-		self.hops.get(hop).map(|ids| ids.iter().copied().collect()).unwrap_or_default()
+		self.hops
+			.get(hop)
+			.map(|ids| ids.iter().copied().collect())
+			.unwrap_or_default()
 	}
 
 	/// Whether a live route came from `peer`: the last hop of its chain.
@@ -6348,18 +6358,21 @@ impl Entries {
 			self.of(&entry.identity)
 				.any(|other| other.epoch > entry.epoch && other.claimed() == entry.claimed() && visible(other))
 		};
-		let ranked = self.ranked.iter().filter_map(|(_, _, (_, _, Reverse(id)))| self.by_id.get(id));
-		ranked.filter(|entry| visible(entry) && !superseded(entry)).find(|entry| {
-			let standby = entry.node.is_some() && !entry.lane.primary;
-			!standby
-				|| !self.of(&entry.identity).any(|other| {
-					other.node.is_some()
-						&& other.lane.primary
-						&& other.lane.lifecycle == entry.lane.lifecycle
-						&& visible(other)
-						&& !superseded(other)
-				})
-		})
+		let ranked = self
+			.ranked
+			.iter()
+			.filter_map(|(_, _, (_, _, Reverse(id)))| self.by_id.get(id));
+		ranked
+			.filter(|entry| visible(entry) && !superseded(entry))
+			.find(|entry| {
+				let standby = entry.node.is_some() && !entry.lane.primary;
+				!standby
+					|| !self.of(&entry.identity).any(|other| {
+						other.node.is_some()
+							&& other.lane.primary && other.lane.lifecycle == entry.lane.lifecycle
+							&& visible(other) && !superseded(other)
+					})
+			})
 	}
 }
 
@@ -7391,9 +7404,8 @@ impl OriginState {
 			true => cursor.best(&cursor.root, routes.covering(&cursor.root)),
 			false => {
 				let absolute = cursor.root.rejoin(presented);
-				(routes.node(&absolute)).and_then(|entries| {
-					entries.best(|entry| cursor.visible(entry) && entry.authorizes(&absolute))
-				})
+				(routes.node(&absolute))
+					.and_then(|entries| entries.best(|entry| cursor.visible(entry) && entry.authorizes(&absolute)))
 			}
 		};
 

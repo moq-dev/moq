@@ -9902,7 +9902,12 @@ fn ranked_entry(prefix: &Path, id: u64, seed: [u8; 8]) -> RouteEntry {
 /// table indexed them: every route sorted, then the epochs and closest ways of the visible ones.
 fn sorted_best(prefix: &Path, entries: &Entries, visible: impl Fn(&RouteEntry) -> bool) -> Option<u64> {
 	let mut sorted: Vec<_> = (entries.iter())
-		.map(|entry| ((entry.lane.above, !entry.serves(prefix), route_order(prefix, entry)), entry))
+		.map(|entry| {
+			(
+				(entry.lane.above, !entry.serves(prefix), route_order(prefix, entry)),
+				entry,
+			)
+		})
 		.collect();
 	sorted.sort_unstable_by_key(|(order, _)| *order);
 	let visible = (sorted.iter().map(|(_, entry)| *entry)).filter(|entry| entry.live() && visible(entry));

@@ -90,7 +90,9 @@ impl ClaimBench {
 	/// End the oldest claim and start a fresh one, serving both into the origin.
 	pub fn churn(&mut self) {
 		let id = self.live.pop_front().expect("a live claim");
-		self.routed.receive(Wire::End { id, lost: false }).expect("a live claim ends");
+		self.routed
+			.receive(Wire::End { id, lost: false })
+			.expect("a live claim ends");
 		self.start();
 		self.pump();
 	}
