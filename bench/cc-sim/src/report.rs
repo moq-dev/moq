@@ -162,7 +162,7 @@ pub fn scorecard() -> String {
 	let variants = Variant::ALL;
 	let w = &mut out;
 
-	writeln!(w, "Seeds {SEEDS:?}, each table the mean over them. Times are virtual. Delays are the bottleneck's queueing delay unless a table says frame delay.\n").unwrap();
+	writeln!(w, "Seeds {}, each table the mean over them. Times are virtual. Delays are the bottleneck's queueing delay unless a table says frame delay.\n", SEEDS.map(|s| s.to_string()).join(", ")).unwrap();
 
 	writeln!(w, "### Bulk bufferbloat matrix\n").unwrap();
 	writeln!(

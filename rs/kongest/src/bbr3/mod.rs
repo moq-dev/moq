@@ -1284,8 +1284,7 @@ impl Bbr3 {
         let queued = self.probe_rtt_congested.is_some_and(|congested| {
             congested.as_secs_f64() > self.min_rtt.as_secs_f64() * SIMILAR_MIN_RTT
         });
-        if self.min_rtt_expired && !self.idle_restart && self.skips_probe_rtt() && !queued
-        {
+        if self.min_rtt_expired && !self.idle_restart && self.skips_probe_rtt() && !queued {
             self.min_rtt_expired = false;
             self.min_rtt = Ord::min(self.later_min_rtt, rate_sample.rtt);
             self.set_min_rtt_stamp(now);

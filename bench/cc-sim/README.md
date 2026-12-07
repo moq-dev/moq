@@ -43,7 +43,8 @@ Headline metrics as of the commit that last refreshed the scorecard:
 ## Scorecard
 
 <!-- cc-sim results begin -->
-Seeds [1, 2, 3], each table the mean over them. Times are virtual. Delays are the bottleneck's queueing delay unless a table says frame delay.
+
+Seeds 1, 2, 3, each table the mean over them. Times are virtual. Delays are the bottleneck's queueing delay unless a table says frame delay.
 
 ### Bulk bufferbloat matrix
 

@@ -16376,7 +16376,10 @@ rec {
         features = {
           "lab" = [ "dep:tracing" ];
         };
-        resolvedDefaultFeatures = [ "lab" ];
+        resolvedDefaultFeatures = [
+          "_ablation"
+          "lab"
+        ];
       };
       "kqueue" = rec {
         crateName = "kqueue";

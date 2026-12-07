@@ -35,7 +35,7 @@ fn main() {
 		let text = std::fs::read_to_string(&path).expect("read README");
 		let (head, rest) = text.split_once(report::BEGIN).expect("README lacks the begin marker");
 		let (_, tail) = rest.split_once(report::END).expect("README lacks the end marker");
-		let text = format!("{head}{}\n{scorecard}{}{tail}", report::BEGIN, report::END);
+		let text = format!("{head}{}\n\n{scorecard}{}{tail}", report::BEGIN, report::END);
 		std::fs::write(&path, text).expect("write README");
 	}
 }
