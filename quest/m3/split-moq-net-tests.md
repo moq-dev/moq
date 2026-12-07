@@ -1,25 +1,23 @@
-# [L] Split moq-net unit tests out of rs/moq-net/src
+# [L] Move moq-net's black-box unit tests into external test crates
 
 ## Goal
 
-Move `moq-net`'s large inline `#[cfg(test)]` suites out of the library's source files so a test-only edit rebuilds none of `moq-net`'s 41 downstream crates and the test build gets faster, with identical test coverage and no public API or runtime behavior changes. A normal library build already strips `#[cfg(test)]` items before expansion, so the split saves the library build little beyond parsing; claim a library speedup only if `cargo build --timings` measures one (found re-reviewing [moq-dev/moq#9738](https://github.com/moq-dev/moq/pull/9738)).
+Shorten `moq-net`'s test build by moving the unit-test suites that need only public or `test-support` items out of the library's unit-test target (`moq_net "lib" (test)`, the build's critical path) into external test targets that compile in parallel, with identical test coverage and no public API or runtime behavior changes.
 
-Non-goals: changing `moq-net`'s public API, wire protocol, or runtime semantics; dropping test coverage.
+Non-goals: changing `moq-net`'s public API, wire protocol, or runtime semantics; dropping test coverage; widening the default public API to reach private internals.
 
 ## Plan
 
-Decided 2026-11-26 (maintainer, `/quest-plan` after 24h multi-host CPU audit): ✅ split `moq-net`'s inline `#[cfg(test)]` suites out of `rs/moq-net/src/` into external test crate(s) in `m1` (rejected: leaving all unit tests inline in `rs/moq-net/src/`). Moved to `m3` on 2026-11-28, since it need not block `0.22.0`.
+Decided 2026-11-26 (maintainer, `/quest-plan` after 24h multi-host CPU audit): ✅ split `moq-net`'s inline `#[cfg(test)]` suites out of `rs/moq-net/src/` (rejected: leaving all unit tests inline in `rs/moq-net/src/`). Moved to `m3` on 2026-11-28, since it need not block `0.22.0`.
 
-Baseline (2026-11-26):
-- `rs/moq-net/src/` is 301,932 LOC total, of which 240,223 LOC (79.6%) is `#[cfg(test)]` vs 61,709 LOC of library code (`model/track.rs` = 40,038 LOC, `ietf/publisher.rs` = 22,959 LOC, `ietf/subscriber.rs` = 20,443 LOC).
-- `moq_net` alone consumed 605 CPU-min (10.1 CPU-h) in 24h across `fedora`, `desktop`, and `nixos`, and its single-threaded frontend (~51s) sits on the critical path of every edit while cascading rebuilds to all 41 downstream crates in `rs/`.
-- `rs/moq-net-tests` already exists for `fuzz`/JSON tests (`rs/moq-net-tests/Cargo.toml`), and `moq-net` already carries a `test-support` feature.
+Done in [moq-dev/moq#10872](https://github.com/moq-dev/moq/pull/10872): every inline test-only module under `rs/moq-net/src/` (151 modules, ~145k lines) now lives in its own file declared `#[cfg(test)] mod test;`, so a test-only edit rebuilds neither `moq-net` nor its dependents. After a test-only edit, a `moq-relay` build went from 33.4s (7 crates) to 0.5s (none), and the `moq-net` + `moq-net-tests` test build from 89.7s (3 units) to 37.2s (1 unit). That PR also fixed `sh/rs/select.sh` matching `moq-net` inside `moq-net-tests`.
 
-Approach:
-1. Audit `rs/moq-net/src/` test modules by size (starting with `model/track.rs`, `ietf/publisher.rs`, `ietf/subscriber.rs`, `route/tests/`, and `session/`). The largest, `model/track.rs`'s ~25k-line `mod test`, is white-box (`use super::*`).
-2. First move inline `mod test { ... }` bodies into their own files declared `#[cfg(test)] mod test;`, as `route/mod.rs` already does: the library build never reads them, so editing one rebuilds neither `moq-net` nor its dependents, and private access stays. Then move behavioral tests that only need public or `test-support` items into `rs/moq-net-tests` (splitting into multiple `[[test]]` binaries or sibling test crates only where parallel compile time wins without inflating link cost). Keep truly white-box unit tests that access private internals only when moving them would widen default public API; where narrow helpers are needed, gate them behind `#[cfg(feature = "test-support")]` with doc comments (since `sh/text.sh` forbids `#[doc(hidden)]`).
+What remains:
+1. Find the suites that compile against the public API plus `test-support`. The five largest (`model/track/test.rs`, `model/resume/test.rs`, `model/origin/tests.rs`, `lite/subscriber/tests.rs`, `ietf/publisher/serve_tests.rs`, ~70k of the 145k lines) are white-box: they use `cfg(test)`-only harnesses (`crate::test_tracing`, `crate::lite::test_transport`) and crate-private modules (`coding`, `route::relay`), so they stay. Where narrow helpers are needed, gate them behind `#[cfg(feature = "test-support")]` with doc comments (since `sh/text.sh` forbids `#[doc(hidden)]`).
+2. Move those suites to `rs/moq-net/tests/` (default features) or `rs/moq-net-tests` (`fuzz` forces `async`), splitting into more `[[test]]` binaries only where parallel compile time wins without inflating link cost. A moved test's name changes, so update nextest filters that name it.
    A moved time-sensitive test loses the frozen wall clock: `model/clock.rs` freezes `wall()` only under `#[cfg(test)]`, which the library an external test crate links never gets, so a pool-stepping case such as `a_scale_less_track_ages_by_arrival_alone` would age with the host clock. Run such tests under `kio::clock::sim` or keep them in the unit-test harness.
-3. Verify `sh/rs/select.sh` stops selecting `moq-net`'s 41 downstream crates when editing moved tests under `rs/moq-net-tests/`, and check which recipes such an edit runs, not just the package flags: `wants()` and `seeded()` match with `grep -w`, and `-` is a word boundary, so `moq-net` matches `moq-net-tests` and launches send-depth (with `moq-tokio`), no-async, and net-fuzz. Match whole package names.
-4. Measure and report before/after: the normal `cargo build -p moq-net` library build alone, and the full test build for the same suites, each on (a) a test-only edit and (b) a 1-line edit to `rs/moq-net/src/lib.rs`. Check test-count parity per runner and feature set, not only in total: Miri runs only `moq-net`'s library tests under `path::tests::` and `model::frame::` in its strict pass, and `model::group::` in its Tree Borrows pass (`sh/rs/miri.sh`), the no-async run builds only `moq-net` (`sh/rs/net-features.sh`), and `moq-net-tests` enables `fuzz`, which forces `async`. Keep those tests in `moq-net` or move them to targets those runners build with the same features.
+3. Measure before/after with `cargo build --timings`: the `moq_net "lib" (test)` unit and the whole `cargo test -p moq-net -p moq-net-tests --no-run`, each on a test-only edit and a 1-line edit to `rs/moq-net/src/lib.rs`. Check test-count parity per runner and feature set, not only in total: Miri runs only `moq-net`'s library tests under `path::tests::` and `model::frame::` in its strict pass, and `model::group::` in its Tree Borrows pass (`sh/rs/miri.sh`), the no-async run builds only `moq-net` (`sh/rs/net-features.sh`), and `moq-net-tests` enables `fuzz`, which forces `async`. Keep those tests in `moq-net` or move them to targets those runners build with the same features.
 
-Steps 2 to 4 found re-reviewing [moq-dev/moq#9738](https://github.com/moq-dev/moq/pull/9738).
+## Related
+
+- [#10890](https://github.com/moq-dev/moq/issues/10890) - the gate still selects every dependent on a test-only edit under `src/`
