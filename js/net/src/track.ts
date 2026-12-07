@@ -8,7 +8,16 @@ import { Duration, Instant, now, sleepUntil } from "@moq/clock";
 import { type Dispose, type GetPromise, type Getter, Once, Signal } from "@moq/signals";
 import * as cache from "./cache.ts";
 import { Delivered } from "./delivered.ts";
-import { answered, type Change, type Edit, type JoinAsk, joinTick, Prefs, Subscriptions } from "./demand.ts";
+import {
+	answered,
+	type Change,
+	type Edit,
+	type Held as HeldRange,
+	type JoinAsk,
+	joinTick,
+	Prefs,
+	Subscriptions,
+} from "./demand.ts";
 import { DropSet, Runs } from "./drops.ts";
 import {
 	ProtocolViolation,
@@ -707,6 +716,19 @@ function unlinkMirror(sink: TrackState, mirror: GroupConsumer): void {
 	lose(sink, mirror.start);
 }
 
+// Whether `next` asks for the same groups as `was`: only its policy may differ. Mirrors the Rust
+// `same_span`.
+function sameSpan(was: HeldRange, next: HeldRange): boolean {
+	const [a, b] = [was.range.start, next.range.start];
+	const start =
+		a === undefined || b === undefined || typeof a === "bigint" || typeof b === "bigint"
+			? a === b
+			: a.live.min === null || b.live.min === null
+				? a.live.min === b.live.min
+				: a.live.min.asMillis() === b.live.min.asMillis();
+	return start && was.range.end === next.range.end && was.placed === next.placed;
+}
+
 type Keyed = bigint | { start: bigint };
 
 // The index of the first of the start-sorted `items` at or after `key`.
@@ -857,7 +879,7 @@ class TrackState {
 	// One-shot group reads need FETCH, even when metadata has not reported a live edge. A failed
 	// fill answer is a fetch's outcome, as a Rust fetch hears its fill's, so it is not withheld.
 	fetch = false;
-	// When this sink's ranges were last given: a cached group that arrived since may be the answer
+	// When this sink last asked for groups it had not: a cached group that arrived since may be the answer
 	// to its read, so {@link Producer} never expires it for this sink.
 	opened?: Instant;
 	// Bumped when a wire subscription declares or resolves where its live feed starts, so a
@@ -1023,6 +1045,9 @@ let reofferCached: (
 // Mirror the cached groups at `keys` into a sink again, for a reader whose budget widened
 // past the one it skipped them under; assigned in the producer's static block.
 let reofferKeys: (producer: Producer, sink: TrackState, keys: readonly bigint[]) => void;
+// Let a cached group go that expired unfed for a read opened at `opened`, returning whether it did;
+// assigned in the producer's static block.
+let expireUnfed: (producer: Producer, key: bigint, opened: Instant) => boolean;
 // Whether a group may still land on the producer's live feed; assigned in its static block.
 let mayLand: (producer: Producer, land: Land) => boolean;
 let provenOf: (producer: Producer) => boolean;
@@ -1706,6 +1731,8 @@ export class Producer {
 		const maxAge = info?.maxAge;
 		const key = entry.group.start;
 		if (!this.#wire || !this.#proven || !maxAge || !entry.arrived.lt(opened)) return false;
+		// A closed copy can ask for nothing again, so it serves what it holds.
+		if (this.#state.closed.peek() !== undefined) return false;
 		// A group still arriving is the publisher's to finish, which serves it meanwhile.
 		if (entry.group.closed.peek() !== null) return false;
 		if (this.#feedsFrom(key) || now().since(entry.arrived).lt(maxAge)) return false;
@@ -1730,16 +1757,13 @@ export class Producer {
 		return feed === undefined || feed.some((run) => run.start <= key && run.end === UNBOUNDED);
 	}
 
-	// Mirror cached group `entry` into `sink`, unless a bounded read finds it expired unfed (see
-	// {@link #unfedExpired}): then the cache lets it go, leaving readers already holding it to read
-	// on, and `sink` misses it, asking upstream as any miss does. Any bounded range counts, as a
-	// range's end is a time a key does not place: an open range a group lies in is fed live by
-	// then, which spares it.
-	#offer(entry: CachedGroup, sink: TrackState): void {
-		const ranges = sink.update.peek()?.ranges ?? [];
-		const bounded = sink.fetch || ranges.some((range) => range.end !== undefined);
-		if (bounded && sink.opened && this.#unfedExpired(entry, sink.opened)) this.#letGo(entry, false);
-		else this.#mirror(entry, sink);
+	// Let cached group `key` go if it expired unfed for a read opened at `opened` (see
+	// {@link #unfedExpired}), leaving readers already holding it to read on. Returns whether it did.
+	#expireUnfed(key: bigint, opened: Instant): boolean {
+		const entry = this.#cached.get(key);
+		if (!entry || !this.#unfedExpired(entry, opened)) return false;
+		this.#letGo(entry, false);
+		return true;
 	}
 
 	// Give up `[start, end)` as `hole` says, or forget it without one, dating each run against the
@@ -2165,17 +2189,18 @@ export class Producer {
 			for (const entry of producer.#cache) {
 				const key = entry.group.start;
 				if (key < start || key >= end || held.has(key) || !offer(key)) continue;
-				producer.#offer(entry, sink);
+				producer.#mirror(entry, sink);
 			}
 		};
 		reofferKeys = (producer, sink, keys) => {
 			const held = new Set(sink.groups.peek().map((group) => group.start));
 			for (const key of keys) {
 				const entry = producer.#cached.get(key);
-				if (entry && !held.has(key)) producer.#offer(entry, sink);
+				if (entry && !held.has(key)) producer.#mirror(entry, sink);
 			}
 		};
 		mayLand = (producer, land) => producer.#landable(land) !== undefined;
+		expireUnfed = (producer, key, opened) => producer.#expireUnfed(key, opened);
 		unaccounted = (producer, start, end, settled) => producer.#unaccounted(start, end, settled);
 		wireFed = (producer) => producer.#wire !== undefined;
 		feedFloor = (producer) => {
@@ -2713,7 +2738,7 @@ export class Producer {
 
 		// Full, unlike a write's bounded scan, so the subscriber gets no group already idled out.
 		this.#evictExpired(true);
-		if (sink.closed.peek() === undefined) for (const entry of [...this.#cache]) this.#offer(entry, sink);
+		if (sink.closed.peek() === undefined) for (const entry of this.#cache) this.#mirror(entry, sink);
 
 		sink.received.set(this.#received);
 		sink.end.set(this.#state.end.peek());
@@ -2734,8 +2759,9 @@ export class Producer {
 	#join(sink: TrackState): void {
 		this.#moved(sink, { after: sink.update.given(), gone: [], came: sink.update.held() }, true);
 		sink.update.onChange = (change) => {
-			// New ranges ask afresh: a group held from before they were given is judged by them.
-			if (change.came.length > 0 || change.gone.length > 0) sink.opened = now();
+			// A range asking for other groups asks afresh: a group held from before it was given is
+			// judged by it. A retune of one already held keeps when it asked.
+			if (change.came.some((held) => !change.gone.some((was) => sameSpan(was, held)))) sink.opened = now();
 			this.#moved(sink, change);
 		};
 		this.#subscribed();
@@ -5865,13 +5891,24 @@ export class Subscriber {
 		return runs;
 	}
 
+	// Whether this reader's pick of cached group `key` let it go: a bounded range reads a group held
+	// from before it asked only while the max age keeps it fresh, and one that outlived it unfed
+	// leaves the cache, so the read finds a miss and asks upstream, as it would had the cache never
+	// held it. Mirrors the Rust `Subscriber::poll_peek_group`.
+	#expires(key: bigint): boolean {
+		const producer = this.#state.producer;
+		const opened = this.#state.opened;
+		if (!producer || !opened || !this.#window.readsBounded(key)) return false;
+		return expireUnfed(producer, key, opened);
+	}
+
 	// Ask a fill for a fetch's group at once, written yet or not, as the Rust `fetch_group` queues
 	// one; a group the live feed writes meanwhile answers it. `false` with no handler to ask; `"pending"` until the track is accepted.
 	#askFetch(key: bigint): boolean | "pending" {
 		const producer = this.#state.producer;
 		if (!producer) return false;
 		if (this.#state.info.peek() === undefined && this.#state.closed.peek() === undefined) return "pending";
-		if (cachedHolds(producer, key)) return true;
+		if (cachedHolds(producer, key) && !this.#expires(key)) return true;
 		// Joins a fill already bringing it, handler or not; asks a new one only while one is open.
 		const asked = fillsOf(producer).ask(key, key + 1n, this.#askerOf());
 		if (asked.length === 0) return false;
@@ -7146,6 +7183,11 @@ export class Subscriber {
 				continue;
 			}
 			if (this.#delivered.has(group.start)) {
+				group.close();
+				continue;
+			}
+			// Let go once past the max age with nothing to judge it, it is a miss asked upstream.
+			if (this.#expires(group.start)) {
 				group.close();
 				continue;
 			}

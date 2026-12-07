@@ -1187,24 +1187,6 @@ struct Slot {
 	head: Option<Box<group::Handle>>,
 }
 
-/// Whether `window` reads group `key` through bounded ranges alone: an open range reading it
-/// waits on the live feed, which judges the group by its successor instead.
-fn reads_bounded(window: &subscription::Window, key: u64) -> bool {
-	if window.end().is_some() {
-		return true;
-	}
-	let mut covered = false;
-	for (range, groups) in window.reads() {
-		if groups.contains(&key) {
-			if range.end.is_none() {
-				return false;
-			}
-			covered = true;
-		}
-	}
-	covered
-}
-
 impl Slot {
 	/// Whether the live feed's group still holds this slot.
 	fn is_live(&self) -> bool {
@@ -15316,7 +15298,7 @@ impl Subscriber {
 					// finds a miss and asks upstream, as it would had the cache never held it. One
 					// that stays, as on a closed copy, is served as held.
 					let key = peeked.group.start;
-					if kept != Some(key) && reads_bounded(&cursor.filter.window, key) {
+					if kept != Some(key) && cursor.filter.window.reads_bounded(key) {
 						let opened = cursor.subscription.opened();
 						let due = cursor.state.read().expiring(key, opened);
 						if due.is_some() {

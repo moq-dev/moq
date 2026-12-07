@@ -1055,6 +1055,12 @@ impl Prefs {
 	}
 }
 
+/// Whether `next` asks for the same groups as `was`: only its policy may differ. A range that
+/// asks for others moves [`Prefs::opened`].
+fn same_span(was: &Held, next: &Held) -> bool {
+	was.0.start == next.0.start && was.0.end == next.0.end && was.1 == next.1
+}
+
 /// Clones share one contribution, including controls and pending subscriptions.
 #[derive(Clone)]
 pub(in crate::model) struct Preferences(Arc<Preference>);
@@ -1185,10 +1191,10 @@ impl Preferences {
 			.zip(&next.ranges)
 			.map(|(index, range)| (*range, next.placed.get(&index).copied()))
 			.collect();
-		let changed = old != new;
-		if contribution == next_contribution && !changed {
+		if contribution == next_contribution && old == new {
 			return Ok(());
 		}
+		let widened = new.iter().any(|held| !old.iter().any(|was| same_span(was, held)));
 		// Found before taking the lock every subscriber shares. A history read joins the demand
 		// with whatever it changes to.
 		let registered = (value.registration != Registration::Apart).then_some(contribution);
@@ -1202,7 +1208,7 @@ impl Preferences {
 			.as_ref()
 			.map(|subs| subs.lock().replace(registered, Some(next_contribution), (&gone, &came)));
 		value.registration = Registration::joined(&wakes);
-		if changed {
+		if widened {
 			value.opened = now;
 		}
 		value.replace(next, join_tick(), retune);
@@ -1223,6 +1229,16 @@ impl Preferences {
 			return Ok(());
 		}
 		let tick = join_tick();
+		// Judged against what was held before the edit, so a range retired and added back asks
+		// for nothing new.
+		let held = value.held();
+		let widened = edit.add.iter().any(|(key, range)| {
+			let next = (*range, edit.placed.get(key).copied());
+			!held.iter().any(|was| same_span(was, &next))
+		});
+		if widened {
+			value.opened = now;
+		}
 		let mut gone = Vec::new();
 		let mut came = Vec::new();
 		let mut touched = Vec::with_capacity(edit.retire.len() + edit.add.len());
@@ -1244,7 +1260,6 @@ impl Preferences {
 		}
 		if !touched.is_empty() {
 			value.touched(touched);
-			value.opened = now;
 		}
 		let next = value.contribution();
 		// A history read joins the demand with whatever it changes to.
