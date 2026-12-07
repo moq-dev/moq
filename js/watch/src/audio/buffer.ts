@@ -287,6 +287,12 @@ export class Backpressure {
  * The decoder's side of the audio ring. Decoded PCM is transferred to the render worklet over its
  * port, and the worklet reports its playhead back in periodic state messages.
  */
+/**
+ * What declared an end on the ring: the publisher's media end, or the end of the audio written when
+ * the publisher finished the track.
+ */
+export type EndCause = "media" | "finish";
+
 export class AudioBuffer {
 	readonly rate: number;
 	readonly channels: number;
@@ -339,8 +345,8 @@ export class AudioBuffer {
 
 	// Backpressure runs off the playhead the worklet reports in its state messages.
 	#backpressure: Backpressure;
-	// Whether an end was declared since the last reset, which the next audio follows.
-	#declared = false;
+	// The end declared since the last reset, which the next audio follows.
+	#declared?: EndCause;
 	// Where the newest PCM written since the last reset ends, in microseconds.
 	#written?: number;
 	// Where the latest declared end stands, until a reset that is not the next utterance. Audio before
@@ -623,8 +629,9 @@ export class AudioBuffer {
 	 * the decoded audio short of it, so running dry there plays comfort noise rather than counting as
 	 * an underrun, until the next audio plays.
 	 */
-	end(timestamp: number): void {
-		this.#declared = true;
+	end(timestamp: number, cause: EndCause = "media"): void {
+		// A finish adds no audio past an end the media already declared, which still covers the ring.
+		if (this.#declared !== "media") this.#declared = cause;
 		this.#tail = timestamp;
 		const msg: End = { type: "end", timestamp };
 		this.#worklet.port.postMessage(msg);
@@ -635,8 +642,8 @@ export class AudioBuffer {
 		return this.#written;
 	}
 
-	/** Whether an end was declared for the PCM still on this ring. */
-	get ending(): boolean {
+	/** What declared an end for the PCM still on this ring, if anything did. */
+	get declared(): EndCause | undefined {
 		return this.#declared;
 	}
 
@@ -666,7 +673,7 @@ export class AudioBuffer {
 	}
 
 	#reset(next: boolean): void {
-		this.#declared = false;
+		this.#declared = undefined;
 		if (!next) {
 			this.#tail = undefined;
 			this.#written = undefined;

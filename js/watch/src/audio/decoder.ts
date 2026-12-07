@@ -9,7 +9,7 @@ import { base64ToBytes } from "../base64.ts";
 import { arrivedAt, type Counter, type Key, type Received, Tally } from "../feedback.ts";
 import { type Failure, failureMoved, nextMedia, subscribeMedia } from "../media.ts";
 import { DELAY_MAX, type Sync, type Track } from "../sync.ts";
-import { AudioBuffer, holeWait } from "./buffer.ts";
+import { AudioBuffer, type EndCause, holeWait } from "./buffer.ts";
 import {
 	type DecoderConfig,
 	decoderDescription,
@@ -488,7 +488,7 @@ export class Decoder {
 			};
 			// Nothing more reaches this ring, so audio without a declared end ends where it was written,
 			// which the successor's first frame can cut shorter.
-			const open = !ring.ending;
+			const open = ring.declared === undefined;
 			if (open) ring.end(ring.written ?? ring.timestamp.peek());
 			this.#tails.set(ring, { release, open });
 			// Played out once the playhead reaches the end declared for it. A playhead that moved or a ring
@@ -580,7 +580,7 @@ export class Decoder {
 			// An end read before the ring existed, such as a cold join during a mute, still declares
 			// the silence.
 			const end = this.#terminal.end;
-			if (end !== undefined) this.#declare(end - this.#terminal.delay, ring);
+			if (end !== undefined) this.#declare(end - this.#terminal.delay, "media", ring);
 			effect.set(this.#ring, ring);
 
 			// Mirror ring state (timestamp/stalled) onto our public signals, until the ring closes.
@@ -720,9 +720,14 @@ export class Decoder {
 			}
 			// Restored on the same track, so the reader it kept carries on, or stays at the end its track
 			// reached rather than replay it. One restored on another track switches to it, as a remap does.
-			if (kept && phase.retiring && outgoing === "offered" && track === phase.key.id && phase.identity === key) {
-				this.#phase.set({ ...phase, retiring: false });
-				return;
+			// The source publishes the restored ID before its config, so the reader keeps retiring until
+			// the playback identity resolves to compare.
+			if (kept && phase.retiring && outgoing === "offered" && track === phase.key.id) {
+				if (key === undefined) return;
+				if (phase.identity === key) {
+					this.#phase.set({ ...phase, retiring: false });
+					return;
+				}
 			}
 		}
 
@@ -774,10 +779,10 @@ export class Decoder {
 		if (this.#stream !== undefined && this.#stream !== active.closed) {
 			this.sync.reset();
 			this.reset();
-		} else if (phase.kind === "stopped" && phase.paused && this.#ring.peek()?.ending) {
+		} else if (phase.kind === "stopped" && phase.paused && this.#ring.peek()?.declared !== undefined) {
 			// Resume a local pause at the live edge, even if the paused audio had a declared end.
 			this.reset();
-		} else if (disabled && this.#discardUnfinished()) {
+		} else if (disabled && this.#discardUnfinished(true)) {
 			// The catalog can advance straight to the successor without showing the disabled snapshot.
 			this.#track.reset();
 		}
@@ -1271,8 +1276,12 @@ export class Decoder {
 		// The instant-mode effect already flushes the ring.
 		if (phase.kind === "running") {
 			phase.close();
-			// A reader that reached its track's end already settled what it queued.
-			if (!this.sync.out.instant.peek() && !phase.delivery.drained.peek()) this.#discardUnfinished();
+			// A reader that reached its track's end already settled what it queued, unless the rendition
+			// is disabled, which keeps only audio the publisher ended explicitly.
+			const disabled = offering(this.source.in.broadcast.peek()?.out.catalog.peek(), phase.key.id) === "disabled";
+			if (!this.sync.out.instant.peek() && (disabled || !phase.delivery.drained.peek())) {
+				this.#discardUnfinished(disabled);
+			}
 		}
 		if (failure) this.#phase.set({ kind: "failed", failure });
 		else if (phase.kind === "running") {
@@ -1284,9 +1293,11 @@ export class Decoder {
 	}
 
 	// Cut the audio queued for a rendition that stopped short of a declared end, reporting whether it
-	// did. Audio the publisher ended plays out.
-	#discardUnfinished(): boolean {
-		if (this.#ring.peek()?.ending) return false;
+	// did. Audio the publisher ended plays out, but a disabled rendition stops at once, so only an
+	// explicit media end, not a clean finish, keeps its audio.
+	#discardUnfinished(disabled = false): boolean {
+		const declared = this.#ring.peek()?.declared;
+		if (declared === "media" || (declared === "finish" && !disabled)) return false;
 		this.reset();
 		this.#handover = new Handover();
 		return true;
@@ -1318,15 +1329,15 @@ export class Decoder {
 		if (decoder.state === "configured") await decoder.flush();
 		if (effect.abort.aborted) return;
 		const end = written();
-		this.#declare(end ?? 0);
+		this.#declare(end ?? 0, "finish");
 		drained.set(true);
 		if (end !== undefined) await this.#track.wait(Duration.micros(end), effect.abort);
 		if (!effect.abort.aborted) this.#finish.set("played");
 	}
 
 	// Declare where the publisher's audio ends on the ring, at `end` in microseconds.
-	#declare(end: number, ring = this.#ring.peek()): void {
-		ring?.end(end);
+	#declare(end: number, cause: EndCause, ring = this.#ring.peek()): void {
+		ring?.end(end, cause);
 		this.#handover.declared(end);
 	}
 
@@ -1490,7 +1501,7 @@ export class Decoder {
 	#onRead(read: Container.Read, ordered: Moq.Track.Ordered): boolean {
 		// Decoded audio stops a pre-skip short of a declared end when the publisher left its codec's
 		// lookahead unflushed, so the ring takes the end that early.
-		if (read.kind === "end") this.#declare(read.end.asMicros() - this.#terminal.delay);
+		if (read.kind === "end") this.#declare(read.end.asMicros() - this.#terminal.delay, "media");
 		if (!this.#terminal.update(read, ordered)) return false;
 		if (read.kind === "frame") {
 			this.#ring.peek()?.next();

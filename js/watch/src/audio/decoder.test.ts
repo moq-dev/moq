@@ -1287,6 +1287,32 @@ describe("Decoder across a rendition's absence", () => {
 		}
 	});
 
+	// The source publishes a restored rendition's ID before its config, so the reader it kept waits
+	// for the playback identity rather than cutting what it queued in between.
+	it("keeps the reader of the only rendition removed and restored under the same ID", async () => {
+		const playback = await play(Duration.millis(100));
+		try {
+			await playback.play(12);
+			const [ring] = playback.rings();
+			expect(ring.read([new Float32Array(128), new Float32Array(128)])).toBe(128);
+			playback.remove();
+			await waitFor(playback.track, (value) => value === undefined);
+			playback.restore();
+			await waitFor(playback.track, (value) => value === "audio");
+			await yieldNow();
+
+			expect(playback.resets()).toBe(0);
+			expect(playback.codecs()).toBe(1);
+			expect(drain(ring)).toBeGreaterThan(0);
+			const before = playback.inserted().length;
+			const timestamps = await playback.play(6);
+			expect(playback.inserted().slice(before)).toEqual(timestamps);
+			expect(playback.codecs()).toBe(1);
+		} finally {
+			playback.close();
+		}
+	});
+
 	// A predecessor's declared end still on the ring keeps no part of an abandoned successor playing:
 	// the successor's head admission held is dropped and its reader ends, so the next turn opens.
 	it("ends a successor abandoned while admission holds its head after a predecessor's declared end", async () => {
@@ -1476,6 +1502,48 @@ describe("Decoder across a rendition's absence", () => {
 			expect(playback.track()).toBe("audio");
 			await playback.play(6);
 			expect(playback.subscriptions()).toBe(2);
+		} finally {
+			playback.close();
+		}
+	});
+
+	// Disabling stops a rendition at once: only removal lets a clean finish drain, as in moq-cli.
+	it("cuts a cleanly finished track's tail when its rendition is disabled", async () => {
+		const playback = await play(Duration.millis(100));
+		try {
+			await playback.play(12);
+			const [ring] = playback.rings();
+			expect(ring.read([new Float32Array(128), new Float32Array(128)])).toBe(128);
+			playback.finishTrack();
+			await waitFor(
+				() => ring.end,
+				(value) => value !== undefined,
+			);
+			playback.disable();
+			await waitFor(playback.track, (value) => value === undefined);
+			await waitFor(playback.resets, (value) => value > 0);
+			expect(drain(ring)).toBe(0);
+		} finally {
+			playback.close();
+		}
+	});
+
+	// The publisher declared where the audio ends, so a disable plays it out to there.
+	it("plays a disabled rendition's audio out to an explicit media end", async () => {
+		const playback = await play(Duration.millis(100));
+		try {
+			await playback.play(12);
+			const [ring] = playback.rings();
+			expect(ring.read([new Float32Array(128), new Float32Array(128)])).toBe(128);
+			playback.push({ kind: "end", group: 0n, end: Duration.micros(frameTimestamp + 20_000) });
+			await playback.caughtUp();
+			playback.finishTrack();
+			await yieldNow();
+			playback.disable();
+			await waitFor(playback.track, (value) => value === undefined);
+			await yieldNow();
+			expect(playback.resets()).toBe(0);
+			expect(drain(ring)).toBeGreaterThan(0);
 		} finally {
 			playback.close();
 		}
