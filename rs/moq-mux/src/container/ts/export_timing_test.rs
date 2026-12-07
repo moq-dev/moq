@@ -1719,6 +1719,121 @@ async fn declared_legs_author_the_same_dts() {
 	}
 }
 
+#[tokio::test(start_paused = true)]
+async fn audio_outlives_video_that_fails_before_its_first_output() {
+	for replacing in [false, true] {
+		let mut old = Live::new(1.0, 0).await;
+		let mut next = old.beside(1.0, 0).await;
+		let mut leg = old.join(Duration::ZERO).await;
+		let failed = if replacing {
+			old.run(3 * GOP, &mut [&mut leg], |_| false);
+			let catalog = next.source.catalog::<()>(Default::default()).await.unwrap();
+			leg.export
+				.followed(&next.source.broadcast(), catalog, Duration::from_secs(10))
+				.unwrap();
+			&mut next
+		} else {
+			&mut old
+		};
+		let at = kio::clock::now();
+		// A backlog for a late join: the keyframe is stale under the clock acquired
+		// from the tail of its own group. No following keyframe arrives.
+		failed.offset = if replacing { 10_000_000 } else { 0 };
+		let mut group = Lazy::new(&failed.video);
+		write_video(&mut group, failed.video_frame(0));
+		write_video(&mut group, failed.video_frame(2 * GOP - 1));
+		group.finish().unwrap();
+		failed.audio_index = (2 * GOP * VIDEO_US).div_ceil(AUDIO_US * AUDIO_GROUP) * AUDIO_GROUP;
+		// Keep the audio on a live cadence while the video backlog lands at once.
+		let audio_start = failed.audio_index * AUDIO_US;
+		failed.start = at.saturating_sub(Duration::from_micros(audio_start));
+		failed.send_audio();
+		assert!(!leg.poll());
+		failed.run_audio(audio_start + (2 * DELAY).as_micros() as u64, &mut [&mut leg]);
+		let count = leg.units().len();
+		assert_eq!(leg.export.discontinuity(), 0);
+		assert!(replacing || count == 0, "video went out before it failed");
+
+		let spare = failed
+			._broadcast
+			.unique_track(".unused", hang::container::track_info(hang::catalog::PRIORITY.video));
+		let original_name = failed.video.name().to_string();
+		drop(std::mem::replace(&mut failed.video, spare));
+		failed.run_audio(audio_start + 3_000_000, &mut [&mut leg]);
+
+		assert_eq!(leg.export.discontinuity(), u64::from(replacing));
+		let units = leg.units();
+		assert!(units.len() > count, "no media survived, replacement={replacing}");
+		assert!(units[count..].iter().all(|unit| unit.pid == AUDIO_PID));
+
+		// A newly advertised video track need not have produced its first keyframe
+		// yet. Audio already playing must continue while that track joins.
+		let audio_return = failed.audio_index * AUDIO_US;
+		let first_new = audio_return.strict_add_signed(failed.offset) * 9 / 100;
+		let mut catalog = failed.catalog.modify(None).unwrap();
+		let config = catalog.video.renditions.remove(&original_name).unwrap();
+		catalog.video.renditions.insert(failed.video.name().to_string(), config);
+		drop(catalog);
+		// The late join carries the initial video backlog and the export delay.
+		// Allow that much media to go by and check audio written after the update.
+		failed.run_audio(
+			audio_return + audio_start + (2 * DELAY).as_micros() as u64,
+			&mut [&mut leg],
+		);
+		assert!(
+			leg.units()
+				.iter()
+				.any(|unit| unit.pid == AUDIO_PID && unit.decode >= first_new),
+			"audio stalled when video returned, replacement={replacing}, stats={:?}",
+			leg.export.stats(),
+		);
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_replacement_with_a_bad_clock_leaves_the_old_program_playing() {
+	let mut old = Live::new(1.0, 0).await;
+	let mut new = old.beside(0.9, 0).await;
+	let mut leg = old.join(Duration::ZERO).await;
+	old.run(3 * GOP, &mut [&mut leg], |_| false);
+	let start = kio::clock::now();
+	new.offset = 60_000_000;
+	let catalog = new.source.catalog::<()>(Default::default()).await.unwrap();
+	let replacement = new.source.broadcast();
+	leg.export
+		.followed(&replacement, catalog, Duration::from_secs(30))
+		.unwrap();
+
+	// The replacement can acquire a clock from this group, but cannot begin output:
+	// the backlog's keyframe is stale, and the video stays open without sending another.
+	let mut group = Lazy::new(&new.video);
+	write_video(&mut group, new.video_frame(0));
+	write_video(&mut group, new.video_frame(2 * GOP - 1));
+	group.finish().unwrap();
+	new.audio_index = (2 * GOP * VIDEO_US).div_ceil(AUDIO_US * AUDIO_GROUP) * AUDIO_GROUP;
+	// Start the audio on time so the pending clock previews frames and begins
+	// measuring its rate. Only its later frames run behind the export.
+	new.start = start.saturating_sub(Duration::from_secs_f64(
+		(new.audio_index * AUDIO_US) as f64 / 1e6 / new.scale,
+	));
+	new.send_audio();
+	assert!(!leg.poll());
+	for tick in 3 * GOP..26 * GOP {
+		old.run(tick + 1, &mut [&mut leg], |_| false);
+		let elapsed = kio::clock::now().duration_since(new.start).as_secs_f64();
+		new.run_audio((elapsed * new.scale * 1e6) as u64, &mut [&mut leg]);
+	}
+	assert_eq!(leg.export.discontinuity(), 0);
+	assert!(leg.export.source().broadcast().is_clone(&old.source.broadcast()));
+	let recent = kio::clock::now().saturating_sub(Duration::from_secs(1));
+	assert!(
+		leg.units()
+			.iter()
+			.any(|unit| unit.pid == VIDEO_PID && unit.sent >= recent),
+		"the old program stopped producing video"
+	);
+}
+
 /// A warm replacement joins mid-GOP with tracks arriving at different leads.
 #[tokio::test(start_paused = true)]
 async fn a_stitch_keeps_slots_continuous_across_different_track_leads() {
