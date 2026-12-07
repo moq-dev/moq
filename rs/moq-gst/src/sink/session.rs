@@ -344,12 +344,7 @@ impl Session {
 		let route = self
 			.origin
 			.route(&self.broadcast, moq_net::origin::RouteOptions::default())?;
-		gst::info!(
-			CAT,
-			"publishing {} under identity {}",
-			self.broadcast,
-			route.identity()
-		);
+		gst::info!(CAT, "publishing {} under identity {}", self.broadcast, route.identity());
 		let catalog =
 			moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), moq_mux::catalog::Config::default())?;
 		Ok((route, catalog))
@@ -660,7 +655,10 @@ mod tests {
 		assert_ne!(announced_identity(&second), first_identity.clone());
 		first.broadcast().close();
 		drop(first);
-		assert!(second.is_announced(), "closing the finished generation keeps the new one");
+		assert!(
+			second.is_announced(),
+			"closing the finished generation keeps the new one"
+		);
 		crate::block_on(consumer.request("test", second.identity())).expect("the path serves the new generation");
 		assert!(
 			crate::block_on(consumer.request("test", first_identity)).is_err(),

@@ -106,7 +106,7 @@ struct Generation {
 enum Stage {
 	/// Publishing into its catalog. A session failure ends the generation through `completion` alone
 	/// and leaves the catalog for the stop to finalize.
-	Open(moq_mux::catalog::Producer),
+	Open(Box<moq_mux::catalog::Producer>),
 	/// Finished cleanly; serving the broadcast for its linger, until the task ends, a restart, or a
 	/// stop aborts it.
 	Lingering(tokio::task::AbortHandle),
@@ -136,7 +136,7 @@ impl Generation {
 			wall,
 			watch,
 			names: Names::default(),
-			stage: Stage::Open(catalog),
+			stage: Stage::Open(Box::new(catalog)),
 		})
 	}
 
@@ -148,7 +148,7 @@ impl Generation {
 	/// The catalog pads publish into, while the generation is open.
 	fn catalog(&self) -> Option<&moq_mux::catalog::Producer> {
 		match &self.stage {
-			Stage::Open(catalog) if self.is_open() => Some(catalog),
+			Stage::Open(catalog) if self.is_open() => Some(&**catalog),
 			_ => None,
 		}
 	}
@@ -596,6 +596,21 @@ impl ElementImpl for MoqSink {
 			self.maybe_finish_locked(&mut control)
 		};
 		self.publish_finished(finished);
+	}
+
+	/// A pipeline seek reaches every sink element, so an upstream event goes out on every sink pad, as a
+	/// muxer forwards one. The default would hand it to a sink pad's own event function instead, which
+	/// sends nothing upstream, so a seek never reached the sources and the stream never resumed.
+	fn send_event(&self, event: gst::Event) -> bool {
+		if !event.is_upstream() {
+			return self.parent_send_event(event);
+		}
+		// Every pad, not the first that succeeds: each may lead to a different source.
+		let mut sent = false;
+		for pad in self.obj().sink_pads() {
+			sent |= pad.push_event(event.clone());
+		}
+		sent
 	}
 
 	fn change_state(&self, transition: gst::StateChange) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
@@ -1252,7 +1267,8 @@ impl MoqSink {
 			.into_iter()
 			.filter_map(|pad| {
 				let mut lifecycle = pad.lifecycle();
-				let changes = (lifecycle.phase == Phase::Streaming).then(|| join_locked(state, &pad, &mut lifecycle))?;
+				let changes =
+					(lifecycle.phase == Phase::Streaming).then(|| join_locked(state, &pad, &mut lifecycle))?;
 				drop(lifecycle);
 				Some(PadUpdate { pad, changes })
 			})
@@ -1288,13 +1304,9 @@ impl MoqSink {
 	fn expose_listed(&self, listed: &std::sync::Arc<Listed>) {
 		let updates = {
 			let control = self.control.lock().unwrap();
-			let Some(state) = control
-				.live
-				.as_ref()
-				.filter(|state| {
-					state.generation.is_open() && std::sync::Arc::ptr_eq(state.generation.watch.listed(), listed)
-				})
-			else {
+			let Some(state) = control.live.as_ref().filter(|state| {
+				state.generation.is_open() && std::sync::Arc::ptr_eq(state.generation.watch.listed(), listed)
+			}) else {
 				return;
 			};
 			self.pads_locked(&control)
@@ -1463,7 +1475,9 @@ fn observe_caps(
 	caps: &gst::Caps,
 ) -> (Option<Notifications>, bool) {
 	let generation = &state.generation;
-	lifecycle.media.reserve(catalog, generation.wall.clone(), &generation.names);
+	lifecycle
+		.media
+		.reserve(catalog, generation.wall.clone(), &generation.names);
 	let requested = lifecycle.requested().map(str::to_owned);
 	let mut options = ProducerOptions::new(caps).with_container(lifecycle.container().into());
 	if let Some(track) = requested.as_deref() {
@@ -1582,7 +1596,8 @@ mod tests {
 				.live
 				.as_ref()
 				.unwrap()
-				.generation.wall
+				.generation
+				.wall
 				.place(
 					&gst::Buffer::new(),
 					gst::Signed::Positive(gst::ClockTime::ZERO),
@@ -2696,7 +2711,10 @@ mod tests {
 		let (broadcast, session) = {
 			let control = sink.imp().control.lock().unwrap();
 			let state = control.live.as_ref().expect("live session");
-			(state.generation.route.broadcast().clone(), state.generation.completion.clone())
+			(
+				state.generation.route.broadcast().clone(),
+				state.generation.completion.clone(),
+			)
 		};
 		let consumer = broadcast.consume();
 		let track = broadcast.create_track("video", None).unwrap();
@@ -2720,7 +2738,8 @@ mod tests {
 			.live
 			.as_mut()
 			.expect("live session")
-			.generation.stage = Stage::Lingering(lingering.abort_handle());
+			.generation
+			.stage = Stage::Lingering(lingering.abort_handle());
 
 		kio::clock::sleep(linger - Duration::from_secs(1)).await;
 		let mut late = consumer.track("video").unwrap().subscribe(None).await.unwrap();
@@ -2763,12 +2782,32 @@ mod tests {
 			.completion
 			.clone();
 
-		let first_session = sink.imp().control.lock().unwrap().live.as_ref().unwrap().session.status().clone();
+		let first_session = sink
+			.imp()
+			.control
+			.lock()
+			.unwrap()
+			.live
+			.as_ref()
+			.unwrap()
+			.session
+			.status()
+			.clone();
 		element.set_state(gst::State::Ready).expect("stop first session");
 		element
 			.set_state(gst::State::Paused)
 			.expect("start replacement session");
-		let replacement_session = sink.imp().control.lock().unwrap().live.as_ref().unwrap().session.status().clone();
+		let replacement_session = sink
+			.imp()
+			.control
+			.lock()
+			.unwrap()
+			.live
+			.as_ref()
+			.unwrap()
+			.session
+			.status()
+			.clone();
 		assert!(negotiate(&pad, &h264_caps()));
 		while bus.pop().is_some() {}
 		sink.imp().post_current(Posted::Message {
@@ -3213,7 +3252,18 @@ mod tests {
 		let _catalog = run.start();
 		assert!(negotiate(&video, &h264_caps()));
 		assert!(video.send_event(gst::event::Eos::new()));
-		let session = run.0.imp().control.lock().unwrap().live.as_ref().unwrap().session.status().clone();
+		let session = run
+			.0
+			.imp()
+			.control
+			.lock()
+			.unwrap()
+			.live
+			.as_ref()
+			.unwrap()
+			.session
+			.status()
+			.clone();
 		session.fail();
 		run.0.imp().post_session_error(&session, "gave up".to_string());
 		assert!(
@@ -3224,7 +3274,10 @@ mod tests {
 		assert!(video.send_event(gst::event::FlushStart::new()));
 		assert!(video.send_event(gst::event::FlushStop::new(true)));
 		assert_eq!(completion_of(&run.0).get(), Completion::Failed);
-		assert!(bus.pop_filtered(&[gst::MessageType::Error]).is_some(), "the restart reported it");
+		assert!(
+			bus.pop_filtered(&[gst::MessageType::Error]).is_some(),
+			"the restart reported it"
+		);
 		assert!(bus.pop_filtered(&[gst::MessageType::Error]).is_none(), "once");
 		assert!(video.send_event(gst::event::Segment::new(&gst::FormattedSegment::<gst::ClockTime>::new())));
 		let mut buffer = gst::Buffer::from_slice(super::super::pad::h264_keyframe_au());

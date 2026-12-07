@@ -359,6 +359,47 @@ fn leaving_playing_holds_a_later_eos_until_the_next_entry() {
 	let _ = sink.set_state(gst::State::Null);
 }
 
+// A pipeline seek reaches every sink element, which has to send it upstream on each of its pads for
+// the sources to act on it; a seek back after EOS is what resumes a finished publication.
+#[test]
+fn a_seek_goes_upstream_on_every_sink_pad() {
+	init();
+	let sink = publisher();
+	let seen = Arc::new(Mutex::new(Vec::new()));
+	let mut upstream = Vec::new();
+	for name in ["sink_0", "sink_1"] {
+		let pad = sink.request_pad_simple(name).expect("request a sink pad");
+		let record = seen.clone();
+		let source = gst::Pad::builder(gst::PadDirection::Src)
+			.event_function(move |pad, _, event| {
+				if event.type_() == gst::EventType::Seek {
+					record.lock().unwrap().push(pad.name().to_string());
+				}
+				true
+			})
+			.build();
+		source.set_active(true).expect("activate the upstream pad");
+		source.link(&pad).expect("link upstream");
+		upstream.push(source);
+	}
+	sink.set_state(gst::State::Paused).expect("start the publication");
+
+	let seek = gst::event::Seek::new(
+		1.0,
+		gst::SeekFlags::FLUSH,
+		gst::SeekType::Set,
+		gst::ClockTime::ZERO,
+		gst::SeekType::None,
+		gst::ClockTime::NONE,
+	);
+	assert!(sink.send_event(seek), "the seek was handled upstream");
+	let mut seen = seen.lock().unwrap().clone();
+	seen.sort();
+	assert_eq!(seen.len(), 2, "one seek per pad: {seen:?}");
+	assert_ne!(seen[0], seen[1], "one seek per pad: {seen:?}");
+	let _ = sink.set_state(gst::State::Null);
+}
+
 // A late pad does not reopen a finished publication: a resumed stream or a cycle through READY does.
 #[test]
 fn a_pad_requested_after_the_end_is_refused() {
