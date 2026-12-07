@@ -19,6 +19,7 @@ await Connection.connect({ url, transport });
 ```
 
 A helper typed `Omit<ConnectProps, "url">` merges the two branches; omit per branch instead (`ConnectProps extends infer P ? (P extends unknown ? Omit<P, "url"> : never) : never`).
+An `interface ... extends Connection.ConnectProps` no longer compiles; write an intersection (`type MyProps = Connection.ConnectProps & { ... }`).
 
 ### `CertificateHash.algorithm` is gone
 

@@ -102,10 +102,10 @@ export type Backoff = {
 /**
  * Connection and retry options for {@link Reload}.
  *
- * {@link ConnectProps.transport} is excluded: a supplied session is good for exactly one
+ * the connect `transport` is excluded: a supplied session is good for exactly one
  * connection, so the reconnect loop has nothing to reuse once that session drops. Call
  * {@link connect} directly when you have a session to hand over. Every attempt advertises
- * the default {@link ConnectProps.implementation}.
+ * the default connect `implementation`.
  *
  * @internal
  */
@@ -114,7 +114,7 @@ export type ReloadProps = Omit<
 	"url" | "signal" | "implementation" | "tokens" | "viewers"
 > & {
 	/**
-	 * See {@link ConnectProps.tokens}; pass a `Signal` to replace them before they expire, or
+	 * See the connect `tokens` option; pass a `Signal` to replace them before they expire, or
 	 * {@link Dials} to sign a set for each dial when it starts.
 	 */
 	tokens?: readonly string[] | Signal<readonly string[]> | Dials;
@@ -217,7 +217,7 @@ export class Reload {
 	enabled: Signal<boolean>;
 
 	/**
-	 * Credentials every dial presents; see {@link ConnectProps.tokens}. Replacing them reaches
+	 * Credentials every dial presents; see the connect `tokens` option. Replacing them reaches
 	 * the next dial and, on a live session with AUTH, presents the new tokens at once,
 	 * withdrawing the replaced ones once every new one has its answer. With {@link Dials}, the set
 	 * the latest dial signed, which only that dial presents.
@@ -311,8 +311,14 @@ export class Reload {
 	readonly #timeout: Duration | null;
 	readonly #pacing: ReturnType<typeof pacing>;
 	readonly #goaway: Required<Handover>;
-	// Whether a certificate pin is configured for WebTransport.
-	readonly #pinned: boolean;
+	// Whether the WebTransport options each dial uses pin a certificate. Read from those same
+	// options, so the redirect guard never disagrees with what a session was opened with.
+	#pinned(): boolean {
+		const webtransport = this.#dial.webtransport;
+		return (
+			(webtransport?.serverCertificateHashes?.length ?? 0) > 0 || webtransport?.serverCertificate !== undefined
+		);
+	}
 
 	/**
 	 * The URL an accepted GOAWAY redirect assigned, or undefined while the loop dials
@@ -403,18 +409,15 @@ export class Reload {
 		};
 		this.#timeout = connectTimeout(props?.timeout);
 		checkCost(props?.cost);
-		const webtransport = props?.webtransport;
 		this.#dial = {
 			urlAuth: props?.urlAuth,
 			versions: normalizeVersions(props),
-			webtransport,
+			webtransport: props?.webtransport,
 			websocket: props?.websocket,
 			publish: props?.publish,
 			consume: props?.consume,
 			cost: props?.cost,
 		};
-		this.#pinned =
-			(webtransport?.serverCertificateHashes?.length ?? 0) > 0 || webtransport?.serverCertificate !== undefined;
 
 		// The consume origin's announcement streams are not synced while no session is there to
 		// deliver an initial set, so an empty table before the first connect, or during a
@@ -733,7 +736,7 @@ export class Reload {
 					// backoff already paces it, so its replacement dials at once. A fallback that
 					// served past the healthy bar still earns the healthy reset.
 					if (reached) {
-						this.#follow(connection, at, pinnedTransport(connection.transport, this.#pinned), href);
+						this.#follow(connection, at, pinnedTransport(connection.transport, this.#pinned()), href);
 						this.#recover(connected);
 						continue;
 					}
@@ -869,7 +872,7 @@ export class Reload {
 	 */
 	#migrate(connection: Session, dialing: URL, drain: Goaway): boolean {
 		// The pin is a WebTransport option. A WebSocket that won the race never used it.
-		const pinned = pinnedTransport(connection.transport, this.#pinned);
+		const pinned = pinnedTransport(connection.transport, this.#pinned());
 
 		let next: URL | undefined;
 		try {
