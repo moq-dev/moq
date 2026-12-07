@@ -1527,8 +1527,13 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 							let offset = pending.placement.offset;
 							// The video already placed this sample on the catalog clock.
 							if let Ok(pts) = offset.apply(sample.timestamp) {
-								// A decode time before the clock's zero leaves only the presentation time to wait on.
-								let decode = sample.decode().and_then(|decode| offset.apply(decode).ok());
+								// A sample decoding when it presents still has a decode time to wait on; one
+								// before the clock's zero leaves only the presentation time.
+								let decode = match sample.decode() {
+									Some(decode) => offset.apply(decode).ok(),
+									None if sample.pts == sample.dts => Some(pts),
+									None => None,
+								};
 								captioned.captions.push(pts, decode, sample.sync, access);
 							}
 						}

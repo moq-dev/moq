@@ -8,7 +8,7 @@
 //! are held, as a decoder outputs pictures. Otherwise it is until its presentation time, plus the
 //! most any decode time has led its presentation time, passes the latest decode time, or, for a
 //! source that gives none, until as many access units have followed it as the source has ever
-//! reordered across. Groups cut at the video's keyframes in presentation order.
+//! reordered across. Groups cut at the video's keyframes in presentation order, each starting at its first pair.
 //!
 //! A broadcast carries one track per channel, whichever of its video renditions carry it: the
 //! first to carry a channel publishes it, and when that rendition's captions end or are dropped

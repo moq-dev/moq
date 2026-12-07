@@ -4783,6 +4783,54 @@ async fn captions_survive_negative_composition_offsets() {
 	}
 }
 
+/// A field-coded SPS declares no reorder depth, so captions wait on decode times. A sample whose
+/// decode time equals its presentation time still has one: it must not fall back to counting
+/// access units, which would release PTS 5 before PTS 4 arrives and drop PTS 4's caption.
+#[tokio::test(start_paused = true)]
+async fn a_zero_composition_offset_keeps_its_decode_time() {
+	const NON_SYNC: u32 = 0x0001_0000;
+	const TICK: u64 = 3000;
+	let presented = [0u64, 3, 5, 1, 7, 2, 6, 4];
+	let samples: Vec<_> = (presented.iter().enumerate())
+		.map(|(dts, &pts)| {
+			let keyframe = dts == 0;
+			let pair = match pts {
+				0 => [0x94, 0x20],
+				_ => [0xc1, pts as u8 | 0x80],
+			};
+			let flags = if keyframe { 0 } else { NON_SYNC };
+			(
+				(pts as i64 - dts as i64) * TICK as i64,
+				flags,
+				captioned_sample(&[(0, pair)], keyframe),
+			)
+		})
+		.collect();
+	let samples: Vec<_> = (samples.iter())
+		.map(|(cts, flags, sample)| (*cts, *flags, &sample[..]))
+		.collect();
+	for passthrough in [false, true] {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let consumer = broadcast.consume();
+		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let mut importer = super::Import::new(broadcast, catalog.reserve()).with_cmaf(passthrough);
+		importer
+			.decode(&avc1_init(crate::codec::h264::fixtures::SPS_FIELD, None))
+			.unwrap();
+		importer.decode(&signed_fragment(1, 0, TICK, &samples)).unwrap();
+		let _finished = importer.finish().unwrap();
+		let snapshot = catalog.snapshot();
+		let tracks = crate::container::captions::read_cea608(&consumer, &snapshot.text).await;
+		let origin = tracks["CC1"][0].0;
+		let got: Vec<u64> = (tracks["CC1"].iter())
+			.map(|(at, _)| ((at - origin) * 90 + 500 * TICK) / (1000 * TICK))
+			.collect();
+		let mut want = presented.to_vec();
+		want.sort();
+		assert_eq!(got, want, "passthrough {passthrough}");
+	}
+}
+
 /// Every H.264 video track's captions publish, not only the first track's: a second track carrying
 /// CC1 beside one carrying none still publishes it.
 #[tokio::test(start_paused = true)]

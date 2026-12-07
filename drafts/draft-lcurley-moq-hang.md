@@ -353,7 +353,7 @@ type TextConfig = {
   - `ttml`: complete W3C IMSC1 TTML document in the `media` time base clipped to the frame; `body` begin MUST match the frame timestamp and `body` end bounds presentation.
   - `utf8`: raw UTF-8 cue displayed from its frame timestamp until the next cue (empty payload clears).
   - `transcript`: one UTF-8 JSON segment revision per frame ({{transcript}}).
-  - `cea608`: one or more raw CEA-608 {{cea608}} byte pairs of the channel `channel` names, odd parity preserved and padding pairs omitted, stamped at the carrying access unit's presentation time. Groups align with the source video's keyframes; decoding is stateful, so a consumer resets its decoder on a track switch, group gap, or discontinuity.
+  - `cea608`: one or more raw CEA-608 {{cea608}} byte pairs of the channel `channel` names, odd parity preserved and padding pairs omitted, stamped at the carrying access unit's presentation time. A group ends at the source video's next keyframe and starts at its first pair, so it need not start on a keyframe; decoding is stateful across groups (a pop-on caption loaded in one group may display in the next), so a consumer joining at a later group may miss a caption loaded earlier, and resets its decoder on a track switch, group gap, or discontinuity.
 - `role`: `"subtitle"` (default) or `"caption"`. Unrecognized values MUST NOT be rejected: treat as `"subtitle"` while preserving verbatim on republish.
 - `lang`: BCP-47 {{!RFC5646}} language tag (disambiguate duplicates with `label`).
 - `channel`: the in-band caption channel carried (`CC1` to `CC4` for `cea608`); `label` stays display-only. Unrecognized values MUST be preserved verbatim on republish.
@@ -508,7 +508,7 @@ type Container =
 Consumers MUST ignore renditions with unrecognized `kind`; a missing string `kind` or missing required fields for a recognized `kind` is malformed ({{malformed}}).
 
 ## Group Rules
-- Every media group starts with a keyframe followed by zero or more frames decoding from earlier frames in the same group (codecs without delta frames, e.g., audio/text, MAY place multiple keyframes in a group).
+- Every media group starts with a keyframe followed by zero or more frames decoding from earlier frames in the same group (codecs without delta frames, e.g., audio/text, MAY place multiple keyframes in a group). `cea608` text is the exception: its decoder state carries across groups (see Text).
 - Empty groups (zero objects) are permitted and mean nothing.
 
 ## Discontinuities
