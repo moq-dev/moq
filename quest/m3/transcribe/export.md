@@ -4,8 +4,9 @@
 
 The fMP4 and MP4 exporters write a `ttml` text rendition as an IMSC1 (`stpp`)
 track carrying each TTML document, so its styling survives the export.
-Today they leave `ttml` out; Matroska, HLS/DASH, and the `moq export vtt` and
-`moq export subrip` sidecars already convert it to WebVTT or SubRip cues.
+Once [text export](/quest/0.23.0/text-export.md) re-lands, they leave `ttml`
+out while Matroska, HLS/DASH, and the `moq export vtt` and `moq export subrip`
+sidecars convert it to WebVTT or SubRip cues.
 
 ## Plan
 
@@ -39,3 +40,7 @@ Public API: `ttml` renditions in the fMP4/MP4 output. Wire: none.
 - kixelated/mp4-atom: an `Stpp` sample entry codec in a released version
   ([kixelated/mp4-atom#282](https://github.com/kixelated/mp4-atom/issues/282));
   check the issue and the crate's releases on crates.io.
+
+## Required
+
+- [Re-land WebVTT and SubRip text export](/quest/0.23.0/text-export.md) - the `wvtt` writer and text path in the fMP4 exporter this extends
