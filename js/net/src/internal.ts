@@ -13,6 +13,7 @@ import type * as datagram from "./datagram.ts";
 import type { Delivered, Judged } from "./delivered.ts";
 import type { Edit, Prefs, Subscriptions } from "./demand.ts";
 import { NotFound, StreamCode, StreamError, toStreamCode } from "./error.ts";
+import type { Flying } from "./fill.ts";
 import type { Consumer as FrameConsumer } from "./frame.ts";
 import type { Frame, Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import { isAnonymous, type WireRoute } from "./hop.ts";
@@ -713,6 +714,24 @@ export interface Arriving {
 	readonly settled: GetPromise<Error | null>;
 	/** Stop holding it, once the duplicate took the group or gave up. Idempotent. */
 	release(): void;
+}
+
+/**
+ * What a handed-out group's reader boards once the copy it reads shed the frame it reads next,
+ * given by the track that handed it out. The counterpart of the Rust `track::board`.
+ */
+export interface Flights {
+	/** The copies of the group a reader may ride: the track's cached copy, then each flight still read. */
+	copies(): Iterable<{ group: GroupProducer; flight: boolean }>;
+	/**
+	 * Ask the track's handlers for a flight of the group from frame `frame`, boarding it with `board`
+	 * once a handler accepts it. Undefined while no handler can serve one.
+	 */
+	fly(frame: number, board: (flight: GroupProducer) => void): Flying | undefined;
+	/** Whether a handler is open to serve a flight now. */
+	flies(): boolean;
+	/** The shed stands: ask the track's publisher for a new group, where the track opts into it. */
+	shed(): void;
 }
 
 /** A candidate copy of a group, committed only once the read can use it. */
@@ -1807,8 +1826,11 @@ interface Hooks {
 		from?: number,
 		header?: boolean,
 	) => Promise<ReadGroupFrame | undefined>;
-	/** Notify the owning track when a reader reaches its shed front. */
-	onShedRead: (group: GroupConsumer, notify: () => void) => void;
+	/**
+	 * What a handed-out group's reader boards past a shed front, and asks for when nothing serves it.
+	 * Assigned by `group.ts`.
+	 */
+	flyGroup: (group: GroupConsumer, flights: Flights) => void;
 	/**
 	 * Make an evicted mirror terminal while its track timeline still contains it, failing its
 	 * unread content with `lost`. Whether the mirror is released too: not when its group reads

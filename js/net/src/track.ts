@@ -32,6 +32,7 @@ import {
 	dropAt,
 	dropHole,
 	type FillStarts,
+	type Flights,
 	type FoldTerms,
 	finalKey,
 	groupBounds,
@@ -1276,6 +1277,8 @@ let objectLargest: (producer: Producer) => Position | undefined;
 let judgingOf: (producer: Producer) => number | undefined;
 // The fills serving the producer's misses; assigned in its static block.
 let fillsOf: (producer: Producer) => FillState;
+// What a reader of group `key` boards past a shed front, asking flights at `priority`.
+let flightsOf: (producer: Producer, key: bigint, priority: () => number, shed: () => void) => Flights;
 
 // The key-order cursor lives inside `Subscriber` (it shares the group buffer and the
 // drift anchor with the arrival cursor), so `Ordered` reaches it through this bridge,
@@ -1476,6 +1479,10 @@ export class Producer {
 	// `detach`.
 	#detached = new Set<GroupProducer>();
 	#detachedKept = 0;
+	// The flights of each group: copies of their own, from a frame the cached copy shed, for the
+	// readers riding them. Kept while a rider reads one, so the last rider leaving lets it go.
+	// Mirrors the Rust `TrackState::flights`.
+	#flights = new Map<bigint, GroupProducer[]>();
 	// The keys from the lowest through the highest whose live copy failed unfinished for now and left
 	// the cache: an end above an unresolved one never settles clean, leaving the outcome to the
 	// track's own abort or close, as the entry would have had it stayed. A key resolves once a copy of
@@ -1631,6 +1638,20 @@ export class Producer {
 				return hooks.groupHeadless(entry.group) ? "headless" : true;
 			},
 			cached: (key) => this.#cached.get(key)?.group,
+			flight: (key, frame, info) => {
+				if (info !== undefined && this.#state.info.peek() === undefined) this.accept(info);
+				if (this.#state.closed.peek() !== undefined) throw new Error("track is closed");
+				const group = this.#newGroup(key);
+				hooks.startGroup(group, frame);
+				this.#bind(group);
+				this.#cap(group);
+				// Forget every flight nobody rides any more, so only flights still read are kept.
+				for (const k of [...this.#flights.keys()]) this.#ridden(k);
+				const flights = this.#flights.get(key) ?? [];
+				flights.push(group);
+				this.#flights.set(key, flights);
+				return group;
+			},
 			closed: () => this.#state.closed.peek() !== undefined,
 			released: this.#state.closed,
 			createGroup: (frame) => this.#create(frame),
@@ -2062,6 +2083,20 @@ export class Producer {
 		hooks.reportedGroup = (producer, group) => producer.#advanceLargest({ group, frame: 0 });
 		objectLargest = (producer) => producer.#objectLargest;
 		fillsOf = (producer) => producer.#fills;
+		flightsOf = (producer, key, priority, shed) => ({
+			copies: () => producer.#copies(key),
+			fly: (frame, board) =>
+				producer.#fills.fly(key, frame, {
+					wants: (start, end) => [{ start, end }],
+					priority,
+					order: () => "ascending",
+					// A flight's refusal reaches its rider through its answer.
+					refuse: () => {},
+					board,
+				}),
+			flies: () => producer.#fills.serving,
+			shed,
+		});
 		cachedHolds = (producer, key, whole = false) => {
 			const entry = producer.#cached.get(key);
 			if (entry === undefined || entry.group.closed.peek() instanceof Error) return false;
@@ -3433,6 +3468,25 @@ export class Producer {
 		return group;
 	}
 
+	// The flights of group `key` still arriving that a rider reads, pruning the rest: one nobody
+	// reads is abandoned, which its handler stops serving, and a finished one boards nobody new.
+	#ridden(key: bigint): GroupProducer[] {
+		const flights = this.#flights
+			.get(key)
+			?.filter((group) => group.closed.peek() === undefined && group.demand().wanted.peek());
+		if (flights?.length) this.#flights.set(key, flights);
+		else this.#flights.delete(key);
+		return flights ?? [];
+	}
+
+	// The copies of group `key` a reader past what its copy held may ride: the cached copy, then
+	// each flight still read. Mirrors the Rust `TrackState::ride`'s candidates.
+	*#copies(key: bigint): Generator<{ group: GroupProducer; flight: boolean }> {
+		const cached = this.#cached.get(key)?.group;
+		if (cached && !(cached.closed.peek() instanceof Error)) yield { group: cached, flight: false };
+		for (const group of this.#ridden(key)) yield { group, flight: true };
+	}
+
 	// Keep a replaced `group` for the teardown to end, though the cache no longer holds it.
 	#detach(group: GroupProducer): void {
 		this.#detached.add(group);
@@ -3790,6 +3844,8 @@ export class Producer {
 		for (const { group } of this.#cache) hooks.abortGroup(group, groupError);
 		for (const group of this.#detached) hooks.abortGroup(group, groupError);
 		this.#detached.clear();
+		for (const flights of this.#flights.values()) for (const group of flights) hooks.abortGroup(group, groupError);
+		this.#flights.clear();
 		for (const entry of open) {
 			this.#unlink(entry);
 			this.#uncache(entry);
@@ -4581,16 +4637,27 @@ export class Subscriber {
 		wall.at = at;
 	}
 
+	// Give `group` what it boards once its copy sheds the frame it reads next: the producer's
+	// flights, asked at this reader's priority, or else a new group where the track opts into it.
+	#fly(group: GroupConsumer): void {
+		const producer = this.#state.producer;
+		if (!producer) return;
+		const priority = () => this.#state.update.policy().priority;
+		hooks.flyGroup(
+			group,
+			flightsOf(producer, group.start, priority, () => {
+				if (this.#state.latest === group.start) hooks.askProducer(producer, "shed");
+			}),
+		);
+	}
+
 	#guard(group: GroupConsumer): GroupConsumer {
 		// Handed out, it is read, whatever this reader judged it while buffered. Taking it is the
 		// cache access buffering it is not, as in Rust: it restarts the group's idle window.
 		hooks.groupReads(group, true);
 		hooks.refreshGroup(group);
 		const held: Superseded = {};
-		hooks.onShedRead(group, () => {
-			if (this.#state.latest === group.start && this.#state.producer)
-				hooks.askProducer(this.#state.producer, "shed");
-		});
+		this.#fly(group);
 		hooks.expireGroup(group, {
 			expired: () => this.#staleAt(group.start, this.#drift(), true, held),
 			// Only the subscription's budget is named, even when the publisher's limit
@@ -7072,6 +7139,8 @@ export class Subscriber {
 			groups.splice(index, 1);
 			// What lies below moved down into this slot, so a descending walk steps past it.
 			if (!ascending) index--;
+			// A group whose copy shed the front is no failure while a flight may still bring it.
+			this.#fly(group);
 			const failed = hooks.groupFailed(group);
 			if (dispositions === true && failed) {
 				// A reset supplies no verdict unless this reader judged the group itself.

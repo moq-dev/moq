@@ -1,7 +1,8 @@
 //! Rust peers on either side of a JavaScript relay (`test/relay-fill/relay.ts`), over real
 //! WebSocket sessions. The relay's copy FETCHes upstream what a downstream reader misses: the
-//! history below where its feed started, and the groups it received and then evicted. The
-//! relay's copy also passes the shared lite-07 range table (`moq-net/tests/range-table.json`).
+//! history below where its feed started, and the groups it received and then evicted. A reader
+//! past what the relay's copy of a live group still holds rides a flight of it from the origin.
+//! The relay's copy also passes the shared lite-07 range table (`moq-net/tests/range-table.json`).
 //!
 //! Each reader has a session and copy of its own in front of the relay, so a group it wants
 //! that the relay lacks reaches the relay's copy rather than a Rust copy another reader warmed.
@@ -320,6 +321,148 @@ async fn relay_fill_javascript() {
 	// from spending its media budget, just as the JavaScript relay's manual clock does.
 	kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
 	tokio::time::timeout(TIMEOUT, relay()).await.unwrap().unwrap();
+}
+
+/// 48 MiB of 16 KiB frames: half again the live tail, so every copy sheds frame 0.
+const FLIGHT_FRAMES: u32 = 3_000;
+
+/// Frame `index` of the flown group: 16 KiB naming its index.
+fn numbered(index: u32) -> bytes::Bytes {
+	bytes::Bytes::from(index.to_le_bytes().repeat(4096))
+}
+
+fn number(frame: &Frame) -> u32 {
+	u32::from_le_bytes(frame.payload[..4].try_into().expect("a numbered frame"))
+}
+
+/// The header admission weighs: only its size.
+fn frame_info(payload: &bytes::Bytes) -> moq_net::frame::Info {
+	moq_net::frame::Info {
+		size: payload.len() as u64,
+		timestamp: Timestamp::unscaled(0),
+	}
+}
+
+/// The origin's archive: serves each fill from the frame it starts at, paced by its riders,
+/// until nobody reads it, counting the fills it took and the ones it ended.
+fn archive(
+	requests: moq_net::track::Requests,
+	asked: std::sync::Arc<std::sync::atomic::AtomicU64>,
+	ended: std::sync::Arc<std::sync::atomic::AtomicU64>,
+) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+	use std::sync::atomic::Ordering;
+	tokio::spawn(async move {
+		while let Ok(Some(fill)) = requests.requested_fill().await {
+			asked.fetch_add(1, Ordering::Relaxed);
+			let start = fill.start();
+			let mut group = fill.accept(start.group, None).expect("accept").expect("a fresh group");
+			let mut demand = group.demand();
+			let ended = ended.clone();
+			tokio::spawn(async move {
+				for index in start.frame as u32..FLIGHT_FRAMES {
+					let payload = numbered(index);
+					let key = group.start;
+					let room = kio::wait(|waiter| {
+						while let std::task::Poll::Ready(Ok(_)) = demand.poll_wanted_changed(waiter) {}
+						if fill.poll_unwanted(key, waiter).is_ready() && !demand.wanted() {
+							return std::task::Poll::Ready(false);
+						}
+						group.poll_ready(waiter, &frame_info(&payload)).map(|()| true)
+					})
+					.await;
+					if !room || group.write_frame(Frame::new(Timestamp::unscaled(key), payload)).is_err() {
+						break;
+					}
+				}
+				// The live group outlasts the archive's copy: once nobody rides it, the flight ends.
+				kio::wait(|waiter| {
+					while let std::task::Poll::Ready(Ok(_)) = demand.poll_wanted_changed(waiter) {}
+					match demand.wanted() {
+						true => std::task::Poll::Pending,
+						false => std::task::Poll::Ready(()),
+					}
+				})
+				.await;
+				ended.fetch_add(1, Ordering::Relaxed);
+			});
+		}
+		Ok(())
+	})
+}
+
+/// A late joiner behind the JavaScript relay replays a live group past every copy's tail through
+/// flights: the relay's copy shed frame 0, so its reader asks a flight of the origin over a
+/// lite-07 one-shot SUBSCRIBE from `Position { group, frame }`, which the origin's archive serves.
+/// The joiner reads every frame in order, handing over to the relay's live copy once within reach,
+/// and the flight then stops.
+async fn flight() -> anyhow::Result<()> {
+	use std::sync::{Arc, atomic::AtomicU64, atomic::Ordering};
+	let version: Version = VERSION.parse().map_err(anyhow::Error::msg)?;
+	let publisher = moq_tokio::origin::spawn();
+	let broadcast = publisher.route("history", moq_net::origin::RouteOptions::hidden())?;
+	let track = broadcast
+		.broadcast()
+		.create_track("video", Info::default().with_max_age(None))
+		.expect("a free name");
+	let (asked, ended) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+	let _archive = Serving(archive(track.requests(), asked.clone(), ended.clone()));
+	broadcast.announce()?;
+	let mut running = Running::start(version, publisher).await?;
+	let relay = &mut running.relay;
+
+	// A live reader behind the relay keeps up with the origin.
+	let all = Subscription::default().with_ranges([Range::ALL]);
+	let mut live_sub = relay.subscribe(all.clone()).await?;
+	let mut live = track.append_group(Frame::new(Timestamp::unscaled(0), numbered(0)))?;
+	let mut reader = live_sub.recv_group().await?.context("group 0")?;
+	anyhow::ensure!(number(&reader.read_frame().await?.context("frame 0")?) == 0);
+	for index in 1..FLIGHT_FRAMES {
+		let payload = numbered(index);
+		kio::wait(|waiter| live.poll_ready(waiter, &frame_info(&payload))).await;
+		live.write_frame(Frame::new(Timestamp::unscaled(0), payload))?;
+		let frame = reader.read_frame().await?.context("the live group ended")?;
+		anyhow::ensure!(number(&frame) == index, "live: frame {index}");
+	}
+
+	// A late joiner behind a session of its own: every copy shed frame 0.
+	let mut late_sub = relay.subscribe(all).await?;
+	let mut late = late_sub.recv_group().await?.context("group 0")?;
+	for index in 0..FLIGHT_FRAMES {
+		let frame = late.read_frame().await?.context("the replay ended")?;
+		anyhow::ensure!(number(&frame) == index, "replay: got frame {}, wanted {index}", number(&frame));
+	}
+	// Then on live.
+	live.write_frame(Frame::new(Timestamp::unscaled(0), numbered(FLIGHT_FRAMES)))?;
+	let frame = late.read_frame().await?.context("the live group ended")?;
+	anyhow::ensure!(number(&frame) == FLIGHT_FRAMES, "live after the replay");
+
+	// Every flight the archive served stopped once its riders left, without replaying it all.
+	let asked = asked.load(Ordering::Relaxed);
+	anyhow::ensure!(asked >= 1, "no flight reached the origin");
+	for _ in 0..100 {
+		if ended.load(Ordering::Relaxed) == asked {
+			break;
+		}
+		kio::clock::sleep(Duration::from_millis(50)).await;
+	}
+	anyhow::ensure!(
+		ended.load(Ordering::Relaxed) == asked,
+		"{} of {asked} flights stopped",
+		ended.load(Ordering::Relaxed)
+	);
+
+	drop((reader, late, live_sub, late_sub));
+	live.finish()?;
+	running.stop().await?;
+	drop((track, broadcast));
+	Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Bun; run by just test js-peers in the interop workflow"]
+async fn relay_fill_flight() {
+	kio::clock::host_time();
+	kio::clock::timeout(TIMEOUT, flight()).await.unwrap().unwrap();
 }
 
 /// One reader of the range table, as `rs/moq-net/tests/range-table.json` states it.

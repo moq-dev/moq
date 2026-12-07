@@ -1,0 +1,304 @@
+// Flights: a reader past what the copy it reads still holds rides a copy of its own from a fill,
+// and hands over to the live copy once within reach. Mirrors the Rust `group::Consumer::board`,
+// `track::hand_over`, and `rs/moq-net/tests/integration/flights.rs`.
+import { expect, test } from "bun:test";
+import { yieldNow } from "@moq/clock";
+import { defined } from "./defined.test-util.ts";
+import { StreamCode, StreamError } from "./error.ts";
+import { acceptFlight, flightFrame } from "./fill.ts";
+import type { Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
+import { hooks } from "./internal.ts";
+import { withMax } from "./subscription.test-util.ts";
+import { Timestamp } from "./time.ts";
+import { type FillGroups, type InfoInit, type Requests, Producer as TrackProducer } from "./track.ts";
+
+const MIB = 1024 * 1024;
+// Past the 32 MiB live tail, so the cached copy sheds its first frames.
+const FRAMES = 40;
+
+// Frame `index`: 1 MiB naming its index in its first bytes.
+function numbered(index: number): Uint8Array {
+	const payload = new Uint8Array(MIB);
+	new DataView(payload.buffer).setUint32(0, index);
+	return payload;
+}
+
+function number(payload: Uint8Array): number {
+	return new DataView(payload.buffer, payload.byteOffset, payload.byteLength).getUint32(0);
+}
+
+function write(group: GroupProducer, index: number): void {
+	group.writeFrame({ payload: numbered(index), timestamp: Timestamp.unscaled(group.start) });
+}
+
+// A track whose live group 0 holds frames 0 through `frames - 1`, past its tail.
+function live(info: InfoInit = {}, frames = FRAMES): { track: TrackProducer; group: GroupProducer } {
+	const track = new TrackProducer("data", { maxAge: null, ...info });
+	const group = track.appendGroup({ payload: numbered(0), timestamp: Timestamp.unscaled(0n) });
+	for (let index = 1; index < frames; index++) write(group, index);
+	return { track, group };
+}
+
+// A reader of every group from 0, with no budget.
+function history(track: TrackProducer) {
+	return track.subscribe(withMax({ ranges: [{ start: 0n }], delay: { max: null } }));
+}
+
+// The next fill `requests` asks for.
+async function nextFill(requests: Requests): Promise<FillGroups> {
+	return defined(await requests.requestedFill());
+}
+
+async function readIndex(group: GroupConsumer): Promise<number> {
+	const frame = defined(await group.readFrameIndex());
+	expect(number(frame.payload)).toBe(frame.index);
+	return frame.index;
+}
+
+// A late joiner replays the live group from frame 0 on a flight, hands over to the live copy once
+// within reach of it, and the flight then has no rider left, so its handler stops serving it.
+test("flights: a late joiner replays a shed group and hands over to the live copy", async () => {
+	const { track, group } = live();
+	const requests = track.requests();
+	const reader = history(track);
+	const late = defined(await reader.recvGroup());
+	expect(late.start).toBe(0n);
+
+	const reading = late.readFrameIndex();
+	const fill = await nextFill(requests);
+	expect([fill.start, fill.end, flightFrame(fill)]).toEqual([0n, 1n, 0]);
+	const flight = defined(fill.accept(0n));
+	fill.close();
+	// The rider boarded as the handler accepted, so the flight is wanted before its first frame.
+	expect(flight.demand().wanted.peek()).toBe(true);
+	write(flight, 0);
+	expect(number(defined(await reading).payload)).toBe(0);
+
+	let handedOver: number | undefined;
+	for (let index = 1; index < FRAMES; index++) {
+		if (handedOver === undefined) write(flight, index);
+		expect(await readIndex(late)).toBe(index);
+		if (handedOver === undefined && !flight.demand().wanted.peek()) handedOver = index;
+	}
+	// It left the flight once the live copy held its frame within half the tail.
+	expect(defined(handedOver)).toBeGreaterThan(FRAMES - 17);
+	expect(handedOver).toBeLessThan(FRAMES);
+	// The rest comes live.
+	write(group, FRAMES);
+	expect(await readIndex(late)).toBe(FRAMES);
+	group.finish();
+	expect(await late.readFrame()).toBeUndefined();
+	expect(await late.closed).toBeNull();
+
+	reader.close();
+	requests.close();
+	track.close();
+});
+
+// Readers that board before a handler answers share its one flight, and one boarding once it is
+// answered rides it too, while it is within reach of the flight's newest frame.
+test("flights: joiners within reach share one flight", async () => {
+	const { track } = live();
+	const requests = track.requests();
+	const readers = [history(track), history(track)];
+	const groups = await Promise.all(readers.map(async (reader) => defined(await reader.recvGroup())));
+	const reads = groups.map((group) => group.readFrameIndex());
+	const fill = await nextFill(requests);
+	const flight = defined(fill.accept(0n));
+	fill.close();
+	for (let index = 0; index < 4; index++) write(flight, index);
+	expect((await Promise.all(reads)).map((frame) => frame?.index)).toEqual([0, 0]);
+
+	const third = history(track);
+	const late = defined(await third.recvGroup());
+	expect(await readIndex(late)).toBe(0);
+	expect(await readIndex(late)).toBe(1);
+	// No second fill was asked.
+	const another = requests.requestedFill();
+	expect(await Promise.race([another.then(() => "asked"), yieldNow().then(() => "none")])).toBe("none");
+
+	for (const reader of [...readers, third]) reader.close();
+	requests.close();
+	track.close();
+	await another;
+});
+
+// A rider that falls the flight's tail behind its newest frame is shed from it as from any copy,
+// and boards a new flight from its own frame rather than failing.
+test("flights: a rider shed by its flight boards a new one", async () => {
+	const { track } = live();
+	const requests = track.requests();
+	const reader = history(track);
+	const slow = defined(await reader.recvGroup());
+	const first = slow.readFrameIndex();
+	const fill = await nextFill(requests);
+	const flight = defined(fill.accept(0n));
+	fill.close();
+	write(flight, 0);
+	write(flight, 1);
+	expect((await first)?.index).toBe(0);
+	expect(await readIndex(slow)).toBe(1);
+	// The flight runs past its tail while the rider stalls at frame 2.
+	for (let index = 2; index < FRAMES; index++) write(flight, index);
+
+	const next = slow.readFrameIndex();
+	const again = await nextFill(requests);
+	expect([again.start, flightFrame(again)]).toEqual([0n, 2]);
+	const second = defined(acceptFlight(again));
+	again.close();
+	expect(hooks.groupOffset(second)).toBe(2);
+	write(second, 2);
+	expect((await next)?.index).toBe(2);
+
+	reader.close();
+	requests.close();
+	track.close();
+});
+
+// A compressed group's later frames build on the ones before, so its flight starts at frame 0 and
+// its rider skips ahead to its own frame. A plain group's flight starts at the rider's frame.
+test.each([
+	["plain", undefined, 5],
+	["compressed", "deflate", 0],
+] as const)("flights: a %s flight starts where its rider can read from", async (_, compression, start) => {
+	const track = new TrackProducer("data", { maxAge: null, compression });
+	const group = track.appendGroup({ payload: numbered(0), timestamp: Timestamp.unscaled(0n) });
+	const requests = track.requests();
+	const reader = history(track);
+	const behind = defined(await reader.recvGroup());
+	for (let index = 1; index < 5; index++) write(group, index);
+	for (let index = 0; index < 5; index++) expect(await readIndex(behind)).toBe(index);
+	for (let index = 5; index < FRAMES; index++) write(group, index);
+
+	const next = behind.readFrameIndex();
+	const fill = await nextFill(requests);
+	expect(flightFrame(fill)).toBe(start);
+	const flight = defined(acceptFlight(fill));
+	fill.close();
+	for (let index = start; index < 7; index++) write(flight, index);
+	expect((await next)?.index).toBe(5);
+	expect(await readIndex(behind)).toBe(6);
+
+	reader.close();
+	requests.close();
+	track.close();
+});
+
+// A flight its handler refuses as too old fails its rider Old; any other refusal, a drop, or a
+// handler closing unanswered leaves the shed, Evicted, as does a track with no handler.
+test.each(["old", "refused", "dropped", "unanswered", "none"] as const)(
+	"flights: a flight that never comes fails its rider (%p)",
+	async (kind) => {
+		const { track } = live();
+		const requests = kind === "none" ? undefined : track.requests();
+		const reader = history(track);
+		const late = defined(await reader.recvGroup());
+		const reading = late.readFrame();
+		if (requests) {
+			const fill = await nextFill(requests);
+			if (kind === "old") fill.refuseGroups(0n, 1n, new StreamError(StreamCode.Old));
+			if (kind === "refused") fill.refuseGroups(0n, 1n, new Error("archive offline"));
+			if (kind === "dropped") fill.dropGroups(0n, 1n);
+			fill.close();
+		}
+		await expect(reading).rejects.toMatchObject({ code: kind === "old" ? StreamCode.Old : StreamCode.Evicted });
+		reader.close();
+		requests?.close();
+		track.close();
+	},
+);
+
+// A reader that gives up while it waits on a flight withdraws it, so its handler stops.
+test("flights: a rider leaving before the answer withdraws the flight", async () => {
+	const { track } = live();
+	const requests = track.requests();
+	const reader = history(track);
+	const late = defined(await reader.recvGroup());
+	const reading = late.readFrame();
+	const fill = await nextFill(requests);
+	expect(fill.isWanted(0n)).toBe(true);
+	late.close();
+	expect(await reading).toBeUndefined();
+	expect(fill.isWanted(0n)).toBe(false);
+	fill.close();
+	reader.close();
+	requests.close();
+	track.close();
+});
+
+// A seeded generator, so a failing interleaving replays.
+function prng(seed: number): () => number {
+	let state = seed >>> 0;
+	return () => {
+		state = (state + 0x6d2b79f5) >>> 0;
+		let t = state;
+		t = Math.imul(t ^ (t >>> 15), t | 1);
+		t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+		return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+	};
+}
+
+async function idle(turns: number): Promise<void> {
+	for (let turn = 0; turn < turns; turn++) await yieldNow();
+}
+
+// Readers at random paces against a live group far past its tail, with an archive serving every
+// flight from its rider's frame as fast as it can, unpaced: however often a rider falls off a
+// flight, boards another, or hands over to the live copy, each reads every frame once, in order,
+// and ends cleanly with the group. A differential check of the cases above against the archive.
+test.each([1, 2, 3, 4, 5, 6])("flights: every rider reads the whole group in order (seed %p)", async (seed) => {
+	const random = prng(seed);
+	const total = 80;
+	const track = new TrackProducer("data", { maxAge: null });
+	const group = track.appendGroup({ payload: numbered(0), timestamp: Timestamp.unscaled(0n) });
+	let written = 1;
+	const requests = track.requests();
+	let fills = 0;
+	const serving = (async () => {
+		for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) {
+			fills++;
+			const flight = acceptFlight(fill);
+			fill.close();
+			if (!flight) continue;
+			void (async () => {
+				for (let index = hooks.groupOffset(flight); flight.demand().wanted.peek(); ) {
+					if (index === total) {
+						flight.finish();
+						return;
+					}
+					if (index < written) write(flight, index++);
+					await idle(1 + Math.floor(random() * 3));
+				}
+				flight.abort();
+			})();
+		}
+	})();
+
+	const readers = Array.from({ length: 4 }, () => history(track));
+	const reads = readers.map(async (reader, rider) => {
+		// Two readers join late, past what the live copy still holds.
+		if (rider >= 2) await idle(400 * rider);
+		const late = defined(await reader.recvGroup());
+		const got: number[] = [];
+		for (let frame = await late.readFrameIndex(); frame; frame = await late.readFrameIndex()) {
+			expect(number(frame.payload)).toBe(frame.index);
+			got.push(frame.index);
+			await idle(Math.floor(random() * 6 * (rider + 1)));
+		}
+		expect(await late.closed).toBeNull();
+		return got;
+	});
+	for (; written < total; written++) {
+		write(group, written);
+		await idle(1 + Math.floor(random() * 4));
+	}
+	group.finish();
+
+	const want = Array.from({ length: total }, (_, index) => index);
+	for (const got of await Promise.all(reads)) expect(got).toEqual(want);
+	expect(fills).toBeGreaterThan(0);
+	for (const reader of readers) reader.close();
+	requests.close();
+	track.close();
+	await serving;
+});
