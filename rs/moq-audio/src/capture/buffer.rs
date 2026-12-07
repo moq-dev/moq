@@ -190,7 +190,11 @@ impl Writer {
 		let complete = input.len() - input.len() % self.channels;
 
 		for input in input[..complete].chunks(chunk_samples) {
-			let captured = self.capture;
+			#[cfg_attr(
+				not(all(feature = "capture", feature = "playback")),
+				expect(unused_mut, reason = "only echo cancellation back-dates a chunk")
+			)]
+			let mut captured = self.capture;
 			self.advance_capture(input.len());
 			let Some(mut output) = self.take() else {
 				self.drop_one(input.len());
@@ -202,7 +206,11 @@ impl Writer {
 
 			#[cfg(all(feature = "capture", feature = "playback"))]
 			if let Some(aec) = &self.aec {
-				aec.process(&mut output.data);
+				// The canceller hands back audio it held from earlier chunks, so the buffer opens
+				// that much before this chunk did. Stamping it at the chunk would let audio
+				// captured while muted pass the mute check right after an unmute.
+				let delay = aec.process(&mut output.data);
+				captured = captured.checked_sub(self.span(delay)).unwrap_or(captured);
 			}
 
 			let recycle = CachingProd::new(self.recycle[output.slot].ring.clone());
@@ -271,15 +279,19 @@ impl Writer {
 
 	/// Move the next chunk's capture instant forward by `samples` interleaved samples.
 	fn advance_capture(&mut self, samples: usize) {
+		if let Some(next) = self.capture.checked_add(self.span(samples)) {
+			self.capture = next;
+		}
+	}
+
+	/// How long `samples` interleaved samples last.
+	fn span(&self, samples: usize) -> Duration {
 		if self.channels == 0 || self.sample_rate == 0 {
-			return;
+			return Duration::ZERO;
 		}
 		let frames = (samples / self.channels) as u128;
 		let micros = frames.saturating_mul(1_000_000) / u128::from(self.sample_rate);
-		let micros = u64::try_from(micros).unwrap_or(u64::MAX);
-		if let Some(next) = self.capture.checked_add(Duration::from_micros(micros)) {
-			self.capture = next;
-		}
+		Duration::from_micros(u64::try_from(micros).unwrap_or(u64::MAX))
 	}
 
 	fn drop_one(&mut self, samples: usize) {
@@ -469,6 +481,32 @@ mod tests {
 			aec.pending_samples(),
 			448,
 			"samples buffered before overflow leaked into the recovery callback"
+		);
+	}
+
+	/// The canceller holds back a partial 10 ms frame and hands it out with the next callback, so
+	/// that buffer opens with audio captured before the callback's own first sample.
+	#[cfg(all(feature = "capture", feature = "playback"))]
+	#[tokio::test]
+	async fn aec_stamps_each_buffer_at_the_audio_it_hands_back() {
+		let (mut writer, mut reader, aec) = create_with_aec(1);
+		let start = Instant::now();
+
+		// 512 frames: one 480-frame processing frame comes back, 32 are held.
+		writer.write_f32(&[0.5; 512], start);
+		assert_eq!(aec.pending_samples(), 32);
+		let first = reader.recv().await.unwrap();
+
+		// The next callback starts at frame 512, but its buffer opens with frame 480.
+		let next = start.saturating_add(Duration::from_micros(10_666));
+		writer.write_f32(&[0.5; 480], next);
+		let second = reader.recv().await.unwrap();
+
+		assert_eq!(second.captured, start.saturating_add(Duration::from_millis(10)));
+		assert_eq!(
+			first.captured.saturating_add(Duration::from_micros(10_666)),
+			second.captured,
+			"the stamps leave a hole or overlap between buffers"
 		);
 	}
 

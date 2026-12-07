@@ -18,7 +18,8 @@ use crate::{Error, Frame, Level};
 /// its consumers are told about, so a concurrent video capture on the same catalog stays aligned.
 /// A microphone or Windows loopback buffer is placed at the capture instant of its first sample,
 /// mapped through the catalog clock's own correlation. A source with no usable capture time, such
-/// as macOS system audio, is stamped once by the capture producer before fanout.
+/// as macOS system audio, places the buffer to end when the source received it, which runs late
+/// by its delivery delay.
 ///
 /// The device counts samples on its own clock, so the encode resamples by up to 2000 ppm to keep
 /// each buffer at its capture instant rather than drift from it by the sample count. Stamps that
@@ -230,11 +231,14 @@ impl Publication {
 	/// buffer captured after it, stamped at its capture instant like every other,
 	/// so the audio stays on the clock its video uses across the pause.
 	///
-	/// A buffer is judged by its first sample's capture instant. Where the host gives none
-	/// (macOS system audio, a cpal callback whose timestamp can't be placed, a WASAPI
-	/// timestamp error), the source places the buffer to end when it received it, which runs
-	/// late by the delay between capturing its last sample and receiving it. A buffer received
-	/// after the unmute can then open with up to that much audio captured just before it.
+	/// A buffer is judged by its first sample's capture instant, so one that straddles the
+	/// unmute is skipped whole. That instant is an estimate that can run late, and a buffer
+	/// that passes can open with up to that much audio captured just before the unmute: cpal's
+	/// timestamps are placed on the monotonic clock by the earliest arrival the stream predicts,
+	/// which still trails capture by the shortest delay a callback was delivered with, and where
+	/// the host gives no usable capture time (macOS system audio, a cpal callback whose
+	/// timestamp can't be placed, a WASAPI timestamp error), the source places the buffer to
+	/// end when it received it, late by its whole delivery delay.
 	///
 	/// The capture keeps reading and [`level`](Self::level) keeps measuring. A mute set before
 	/// the [`Driver`] runs publishes nothing until unmuted.
@@ -504,9 +508,9 @@ impl Muting {
 	}
 
 	/// Whether a buffer captured at `captured` stays unpublished under the applied mute: one
-	/// captured while muted, or before the last unmute. A source that places a buffer by when
-	/// it received it gives a `captured` that can run late by the delivery delay, so a buffer
-	/// that passes can open with up to that much audio from before the unmute.
+	/// captured while muted, or before the last unmute, even if only its first sample was. The
+	/// source's estimate of `captured` can run late, so a buffer that passes can open with up
+	/// to that much audio from before the unmute (see [`Publication::set_muted`]).
 	fn skips(&self, captured: Instant) -> bool {
 		self.applied.muted || self.applied.unmuted.is_some_and(|unmuted| captured < unmuted)
 	}
