@@ -157,7 +157,12 @@ impl Transcriber {
 				update = catalogs.next() => match update {
 					Ok(Some(next)) => {
 						let chosen = tokio::select! {
-							chosen = choose(&source, &next.value) => chosen?,
+							// A rendition its publisher won't serve leaves nothing to transcribe, until
+							// the next catalog.
+							chosen = choose(&source, &next.value) => chosen.unwrap_or_else(|err| {
+								tracing::warn!(%err, "source audio unavailable");
+								None
+							}),
 							() = source.closed() => break,
 						};
 						sources.send_if_modified(|current| {

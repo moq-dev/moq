@@ -114,6 +114,8 @@ pub(crate) struct Reader {
 	skipped: Vec<std::ops::Range<u64>>,
 	/// Where a gap still running starts: it ends where the next group read starts.
 	gap: Option<u64>,
+	/// Where the audio decoded so far ends, in microseconds.
+	end: u64,
 	/// Whether a chunk was returned yet, so a skip before the first one breaks nothing.
 	started: bool,
 	/// Audio was skipped since the last chunk returned.
@@ -136,6 +138,7 @@ impl Reader {
 			ready: Default::default(),
 			skipped: Vec::new(),
 			gap: None,
+			end: 0,
 			started: false,
 			broke: false,
 		})
@@ -171,8 +174,12 @@ impl Reader {
 			let Some(group) = &mut self.group else {
 				match self.groups.next_item().await? {
 					Some(moq_net::track::Item::Group(group)) => {
-						if let Some(start) = self.gap.take() {
-							self.skipped.push(start..self.micros(group.start)?);
+						// A group cut short after its last frame lost nothing.
+						if let Some(start) = self.gap.take()
+							&& let end = self.micros(group.start)?
+							&& end > start
+						{
+							self.skipped.push(start..end);
 							self.broke = true;
 						}
 						self.group = Some(group);
@@ -187,9 +194,22 @@ impl Reader {
 				}
 				continue;
 			};
-			let Some(frame) = group.read_frame().await? else {
-				self.group = None;
-				continue;
+			let key = group.start;
+			let frame = match group.read_frame().await {
+				Ok(Some(frame)) => frame,
+				Ok(None) => {
+					self.group = None;
+					continue;
+				}
+				// A group cut short, as by a reset or expiring mid-read, is a gap from where its
+				// audio stopped: the read goes on with the next group.
+				Err(err) => {
+					tracing::debug!(%err, "source group cut short");
+					let start = self.micros(key)?.max(self.end);
+					self.gap.get_or_insert(start);
+					self.group = None;
+					continue;
+				}
 			};
 			for frame in self.container.decode(frame)? {
 				// An endpoint marker bounds the media before it and carries none.
@@ -207,6 +227,7 @@ impl Reader {
 						skipped: false,
 					});
 					timestamp += len * 1_000_000 / u64::from(self.rate);
+					self.end = self.end.max(timestamp);
 				}
 			}
 		}

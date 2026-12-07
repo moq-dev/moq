@@ -222,7 +222,13 @@ async fn session(
 				event = receiver.recv() => match event? {
 					Some(event) => {
 						if let Some(event) = map(&timeline, event) {
+							let heard = writer.finished;
 							writer.apply(recognizer.event(event))?;
+							// No group starts before the latest one finished ends: what lies before it
+							// is heard, so a time start into a pause before it is answered.
+							if writer.finished > heard {
+								hear(&ctx.store, start..writer.finished, &reader);
+							}
 						}
 					}
 					None => return Ok(()),

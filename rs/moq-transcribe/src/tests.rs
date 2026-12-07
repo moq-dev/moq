@@ -45,28 +45,41 @@ impl Source {
 
 	/// Publish `packets` packets of speech when `loud`, or of silence, one group each.
 	fn publish(&mut self, packets: u64, loud: bool) {
-		let samples = (RATE as u64 * PACKET / 1_000_000) as usize;
-		let level = if loud { 0.5f32 } else { 0.0 };
 		for _ in 0..packets {
-			let mut pcm = BytesMut::with_capacity(samples * 4);
-			for _ in 0..samples {
-				pcm.put_f32_le(level);
-			}
-			let timestamp = moq_net::Timestamp::from_micros(self.at).unwrap();
-			let mut buf = BytesMut::new();
-			hang::container::Frame {
-				timestamp,
-				payload: pcm.freeze(),
-			}
-			.encode(&mut buf)
-			.unwrap();
-			let group = self
-				.track
-				.append_group(moq_net::frame::Frame::new(timestamp, buf.freeze()))
-				.unwrap();
+			let group = self.append(loud);
 			group.finish_at(self.at + PACKET).unwrap();
 			self.at += PACKET;
 		}
+	}
+
+	/// Publish a group of two packets of speech, aborted once its first is read: the second is
+	/// lost, as in a reset mid-read.
+	async fn abort(&mut self) {
+		let group = self.append(true);
+		kio::clock::sleep(Duration::from_millis(10)).await;
+		group.abort();
+		self.at += 2 * PACKET;
+	}
+
+	/// Append a group holding one packet, at `at`.
+	fn append(&mut self, loud: bool) -> moq_net::group::Producer {
+		let samples = (RATE as u64 * PACKET / 1_000_000) as usize;
+		let level = if loud { 0.5f32 } else { 0.0 };
+		let mut pcm = BytesMut::with_capacity(samples * 4);
+		for _ in 0..samples {
+			pcm.put_f32_le(level);
+		}
+		let timestamp = moq_net::Timestamp::from_micros(self.at).unwrap();
+		let mut buf = BytesMut::new();
+		hang::container::Frame {
+			timestamp,
+			payload: pcm.freeze(),
+		}
+		.encode(&mut buf)
+		.unwrap();
+		self.track
+			.append_group(moq_net::frame::Frame::new(timestamp, buf.freeze()))
+			.unwrap()
 	}
 
 	/// Drop the next `packets` packets: the source no longer has them.
@@ -513,6 +526,83 @@ async fn a_fill_across_two_breaks_before_any_answer_ends_a_group_at_each() {
 		fake.opened.load(Ordering::SeqCst),
 		opened,
 		"the run kept every group it heard"
+	);
+}
+
+#[tokio::test(start_paused = true)]
+async fn aborted_source_groups_are_a_gap_the_session_reads_past() {
+	let mut source = Source::new();
+	let (transcriber, output, fake) = transcriber(&source, |_| {});
+	tokio::spawn(transcriber.run());
+	transcript_entry(&output).await;
+	source.publish(5, false);
+
+	let mut subscriber = subscribe_live(&output).await;
+	while fake.opened.load(Ordering::SeqCst) == 0 {
+		kio::clock::sleep(Duration::from_millis(10)).await;
+		source.publish(1, false);
+	}
+
+	let first = source.at;
+	source.publish(3, true);
+	let lost = source.at + PACKET;
+	source.abort().await;
+	let second = source.at;
+	source.publish(3, true);
+	source.publish(12, false);
+
+	let mut group = subscriber.recv_group().await.unwrap().expect("the first utterance");
+	let before = frames(&mut group).await;
+	assert_eq!(group.start, first);
+	assert_eq!(before.last().unwrap().1["end"], lost as f64 / 1e6);
+	let mut group = subscriber.recv_group().await.unwrap().expect("the session went on");
+	frames(&mut group).await;
+	assert_eq!(group.start, second);
+	assert_eq!(fake.opened.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_time_start_into_a_pause_between_live_groups_is_answered() {
+	let mut source = Source::new();
+	let (transcriber, output, fake) = transcriber(&source, |_| {});
+	tokio::spawn(transcriber.run());
+	transcript_entry(&output).await;
+	source.publish(5, false);
+
+	let mut subscriber = subscribe_live(&output).await;
+	while fake.opened.load(Ordering::SeqCst) == 0 {
+		kio::clock::sleep(Duration::from_millis(10)).await;
+		source.publish(1, false);
+	}
+	source.publish(5, true);
+	let pause = source.at;
+	source.publish(30, false);
+	source.publish(5, true);
+	source.publish(12, false);
+	for _ in 0..2 {
+		let mut group = subscriber.recv_group().await.unwrap().expect("an utterance");
+		frames(&mut group).await;
+	}
+
+	// The live session still runs: what it heard answers the pause after the first group as
+	// silence, not refused for a later reader.
+	let time = pause + 10 * PACKET;
+	let range = Range::from(Start::Time(time)).with_end(time);
+	let mut reader = output
+		.consume()
+		.track(catalog::TRACK)
+		.unwrap()
+		.subscribe(Subscription::default().with_ranges([range]))
+		.await
+		.unwrap();
+	let read = kio::clock::timeout(Duration::from_secs(30), reader.recv_group())
+		.await
+		.expect("an answer");
+	assert!(matches!(read, Ok(None)), "answered as silence");
+	assert_eq!(
+		fake.opened.load(Ordering::SeqCst),
+		1,
+		"answered from what the live session heard"
 	);
 }
 
