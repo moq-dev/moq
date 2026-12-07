@@ -15,11 +15,8 @@ Decided 2026-11-15 (maintainer): a new flake joins this epic while it is open;
 once it completes, the next flake opens a fresh one. One child per flake,
 grouping only those that share a fixture.
 
-Decided 2026-12-06 (maintainer, `quest/README.md`): ✅ a flake that is not in a
-suite the release checks run joins this epic in the active patch milestone's
-`-later` wave; a flake in one is filed in `0-urgent` instead
-([questline](/quest/README.md)), and an Interop flake goes to
-[interop green](/quest/m3/interop-green/README.md).
+Where a new flake goes (this epic or `0-urgent`) follows the routing rule in
+the [questline](/quest/README.md); this epic does not restate it.
 
 Rules every child keeps:
 
