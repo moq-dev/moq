@@ -562,8 +562,8 @@ pub(crate) struct Port {
 	/// a cluster peer or upstream: what it gives this node is what a `view_local`
 	/// neighbour is told.
 	pub local: bool,
-	/// It reads the origin's local view: told only the claims this node's own came from a
-	/// `local` neighbour for, never another node's.
+	/// It reads the origin's local view: told only this node's own claims that a `local`
+	/// neighbour gave it, never another node's.
 	pub view_local: bool,
 	pub role: Role,
 }
