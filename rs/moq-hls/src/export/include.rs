@@ -18,9 +18,20 @@ pub(super) struct Producer {
 	context: Context,
 }
 
+/// Where includes resolve, and which identities they accept.
+pub(crate) struct Sources {
+	/// The origin every include resolves through.
+	pub origin: moq_net::origin::Consumer,
+	/// Refuse an include whose identity its session minted, as a fleet behind one name does.
+	pub named: bool,
+}
+
 #[derive(Clone)]
 struct Context {
 	origin: moq_net::origin::Consumer,
+	/// Refuse a minted include identity before watching its catalog (see
+	/// [`Sources::named`]).
+	named: bool,
 	window: Duration,
 	spawner: driver::Spawner,
 	/// The root catalog's `sync`. An include is part of the root broadcast, so its
@@ -67,11 +78,12 @@ impl Drop for Identity {
 }
 
 impl Producer {
-	pub fn new(origin: moq_net::origin::Consumer, window: Duration, spawner: driver::Spawner) -> Self {
+	pub fn new(sources: Sources, window: Duration, spawner: driver::Spawner) -> Self {
 		Self {
 			state: kio::Producer::default(),
 			context: Context {
-				origin,
+				origin: sources.origin,
+				named: sources.named,
 				window,
 				spawner,
 				root: kio::Producer::default(),
@@ -196,6 +208,9 @@ impl Producer {
 						bandwidth: rendition.bandwidth(),
 						codec: rendition.codec.clone(),
 					}),
+					// An include's subtitles are not offered: its catalog may differ in language
+					// and role conventions, and nothing asks for them yet.
+					Kind::Text => {}
 				}
 			}
 		}
@@ -245,18 +260,28 @@ impl kio::Task for FollowIdentities {
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<()> {
 		loop {
 			let next = match ready!(self.identities.poll_next(waiter)) {
+				// Another edge would list a session-minted identity under other URLs.
+				Ok(Some(broadcast))
+					if self.context.named && broadcast.info().identity.as_ref().is_none_or(|id| id.is_minted()) =>
+				{
+					tracing::debug!("include refused: its identity is minted, not named");
+					Current::Offline
+				}
 				Ok(Some(broadcast)) => {
 					let id = broadcast
 						.info()
 						.identity
 						.as_ref()
 						.map_or_else(|| super::token(&moq_net::Identity::random()), super::token);
-					let source = moq_mux::Source::new(self.context.origin.clone(), broadcast);
+					// The follower hands out each identity, so the source never moves off this one.
+					let source = moq_mux::Source::pinned(self.context.origin.clone(), broadcast.clone());
 					let renditions = renditions::Producer::lazy(self.context.window, self.context.spawner.clone());
 					let owner = self.context.spawner.lead(super::WatchCatalog::new(
 						source,
+						broadcast,
 						renditions.clone(),
 						super::Role::Include(self.context.root.consume()),
+						None,
 					));
 					Current::Online(Arc::new(Identity {
 						id,
@@ -266,7 +291,7 @@ impl kio::Task for FollowIdentities {
 				}
 				Ok(None) => Current::Offline,
 				// An authorization refusal is final: the include stays out and its URLs answer 403.
-				Err(err @ moq_mux::Error::Moq(moq_net::Error::Unauthorized)) => {
+				Err(err @ moq_mux::Error::Moq(moq_net::Error::Stream(moq_net::StreamError::Unauthorized))) => {
 					tracing::debug!(%err, "include refused");
 					if let Ok(mut state) = self.current.write() {
 						*state = Current::Failed(err.into());
@@ -312,7 +337,14 @@ mod tests {
 			Include::new(moq_net::path::Relative::new("./child").unwrap()),
 		);
 		let (spawner, _driver) = driver::Spawner::new();
-		let include = Producer::new(origin.consume(), Duration::from_secs(16), spawner);
+		let include = Producer::new(
+			Sources {
+				origin: origin.consume(),
+				named: false,
+			},
+			Duration::from_secs(16),
+			spawner,
+		);
 		include.clear();
 		// A watcher already past its catalog await syncs after the clear.
 		include.sync(&source, &catalog);
@@ -349,7 +381,14 @@ mod tests {
 			Include::new(moq_net::path::Relative::new("./child").unwrap()),
 		);
 		let (spawner, driver) = driver::Spawner::new();
-		let include = Producer::new(origin.consume(), Duration::from_secs(16), spawner);
+		let include = Producer::new(
+			Sources {
+				origin: origin.consume(),
+				named: false,
+			},
+			Duration::from_secs(16),
+			spawner,
+		);
 		include.sync(&source, &catalog);
 		let at = super::super::Include {
 			id: "child".into(),

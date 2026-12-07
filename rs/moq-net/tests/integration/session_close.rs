@@ -7,7 +7,6 @@
 
 use crate::support;
 use support::AppendNext;
-use support::AtStart;
 
 use std::time::Duration;
 
@@ -110,7 +109,7 @@ async fn setup_with_gate(version: &str, gate: Option<kio::Consumer<bool>>) -> Se
 /// TRACK_INFO creates demand before any SUBSCRIBE, so demand alone cannot gate a drain test.
 #[kio::test]
 async fn track_info_interest_precedes_a_subscription() {
-	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07-wip"] {
+	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07"] {
 		let publisher = produce_origin(1);
 		let broadcast = publisher
 			.route("bcast", moq_net::origin::RouteOptions::hidden())
@@ -156,8 +155,7 @@ async fn close_delivers_a_finished_track_for(version: &str) {
 		pair, track, reader, ..
 	} = setup(version).await;
 
-	let mut group = track.append_next().unwrap();
-	group.write_frame(group.at_start(), b"last".as_slice()).unwrap();
+	let group = track.append_next(b"last".as_slice()).unwrap();
 	group.finish().unwrap();
 	let _track = track.finish().unwrap();
 
@@ -223,7 +221,7 @@ async fn an_unconfirmed_close_still_ends_the_session() {
 				Some(send)
 			}
 			false => {
-				pair.client.abort(Error::GoawayTimeout);
+				pair.client.abort(Error::Session(moq_net::SessionError::GoawayTimeout));
 				None
 			}
 		};
@@ -237,8 +235,18 @@ async fn an_unconfirmed_close_still_ends_the_session() {
 			kio::clock::now() - started
 		);
 		match by_protocol {
-			true => assert!(!matches!(err, Error::GoawayTimeout | Error::Cancel), "{err:?}"),
-			false => assert!(matches!(err, Error::GoawayTimeout), "{err:?}"),
+			true => assert!(
+				!matches!(
+					err,
+					Error::Session(moq_net::SessionError::GoawayTimeout)
+						| Error::Session(moq_net::SessionError::Cancel)
+				),
+				"{err:?}"
+			),
+			false => assert!(
+				matches!(err, Error::Session(moq_net::SessionError::GoawayTimeout)),
+				"{err:?}"
+			),
 		}
 	}
 }
@@ -263,7 +271,7 @@ async fn abort_cuts_a_drain_short_for(version: &str) {
 	let started = kio::clock::now();
 	let close = kio::clock::sim::spawn(pair.client.close());
 	kio::clock::sleep(Duration::from_millis(100)).await;
-	other.abort(Error::Cancel);
+	other.abort(Error::Stream(moq_net::StreamError::Cancel));
 
 	let res = kio::clock::timeout(TIMEOUT, close)
 		.await
@@ -281,7 +289,7 @@ async fn abort_cuts_a_drain_short_for(version: &str) {
 async fn close_withdraws_announcements_before_closing_the_transport() {
 	for version in [
 		"moq-lite-01",
-		"moq-lite-07-wip",
+		"moq-lite-07",
 		"moq-transport-18",
 		"moq-transport-22",
 		"moq-transport-23",
@@ -310,7 +318,7 @@ async fn close_withdraws_announcements_before_closing_the_transport() {
 async fn close_times_out_waiting_for_announcement_acknowledgements() {
 	for version in [
 		"moq-lite-01",
-		"moq-lite-07-wip",
+		"moq-lite-07",
 		"moq-transport-18",
 		"moq-transport-22",
 		"moq-transport-23",
@@ -340,7 +348,7 @@ async fn close_without_announcements_waits_on_no_acknowledgement() {
 	for version in [
 		"moq-lite-01",
 		"moq-lite-06",
-		"moq-lite-07-wip",
+		"moq-lite-07",
 		"moq-transport-18",
 		"moq-transport-22",
 	] {
@@ -366,7 +374,7 @@ async fn close_without_announcements_waits_on_no_acknowledgement() {
 }
 
 /// The versions whose SUBSCRIBE_END lets a subscriber settle its tail, and FIN, at once.
-const SETTLED_TAIL: [&str; 3] = ["moq-lite-05", "moq-lite-06", "moq-lite-07-wip"];
+const SETTLED_TAIL: [&str; 3] = ["moq-lite-05", "moq-lite-06", "moq-lite-07"];
 
 /// A transport ACK is not proof the subscriber read the final group: a receiver may drop
 /// unread bytes on close.
@@ -383,8 +391,7 @@ async fn close_tail_for(version: &str) {
 	} = setup(version).await;
 	pair.client_transport.ack_fins();
 	pair.client_transport.hold_unis();
-	let mut group = track.append_next().unwrap();
-	group.write_frame(group.at_start(), b"last".as_slice()).unwrap();
+	let group = track.append_next(b"last".as_slice()).unwrap();
 	group.finish().unwrap();
 	let _track = track.finish().unwrap();
 	let close = kio::clock::sim::spawn(pair.client.close());
@@ -421,8 +428,7 @@ async fn close_requires_subscriber_fin_for(version: &str) {
 	} = setup(version).await;
 	pair.client_transport.ack_fins();
 	pair.server_transport.withhold_bidi_fins();
-	let mut group = track.append_next().unwrap();
-	group.write_frame(group.at_start(), b"last".as_slice()).unwrap();
+	let group = track.append_next(b"last".as_slice()).unwrap();
 	group.finish().unwrap();
 	let _track = track.finish().unwrap();
 	let started = kio::clock::now();
@@ -454,8 +460,7 @@ async fn peer_close_reads_buffered_tail(version: &str) {
 	// Delivery to the transport acknowledges the FIN before the receiving
 	// protocol driver has consumed the buffered stream.
 	pair.client_transport.ack_fins();
-	let mut group = track.append_next().unwrap();
-	group.write_frame(group.at_start(), b"last".as_slice()).unwrap();
+	let group = track.append_next(b"last".as_slice()).unwrap();
 	group.finish().unwrap();
 	let _track = track.finish().unwrap();
 	pair.client.close().await.expect("released draft still drains on ACKs");
@@ -480,8 +485,7 @@ async fn peer_close_before_receiver_poll_keeps_buffered_tail() {
 		} = setup_with_gate(version, Some(gate.consume())).await;
 		*gate.write().ok().expect("receiver gate remains open") = false;
 		pair.client_transport.ack_fins();
-		let mut group = track.append_next().unwrap();
-		group.write_frame(group.at_start(), b"last".as_slice()).unwrap();
+		let group = track.append_next(b"last".as_slice()).unwrap();
 		group.finish().unwrap();
 		let _track = track.finish().unwrap();
 		let res = pair.client.close().await;
@@ -501,14 +505,14 @@ async fn peer_close_before_receiver_poll_keeps_buffered_tail() {
 async fn unsupported_abort_uses_the_negotiated_session_registry() {
 	for protocol in [
 		"moq-lite-06",
-		"moq-lite-07-wip",
+		"moq-lite-07",
 		"moq-transport-18",
 		"moq-transport-22",
 		"moq-transport-23",
 	] {
 		let version: Version = protocol.parse().unwrap();
 		let pair = connect_mock(MockConnectOptions::new(version)).await;
-		pair.client.abort(Error::Unsupported);
+		pair.client.abort(Error::Stream(moq_net::StreamError::NotSupported));
 		let _ = pair.server.closed().await;
 		let (code, _) = pair.server_transport.close_reason().expect("transport closed");
 		assert_eq!(code, if version.is_lite() { 0x30 } else { 0x1 }, "{protocol}");
@@ -520,7 +524,7 @@ async fn unsupported_abort_uses_the_negotiated_session_registry() {
 async fn unsupported_close_is_decoded_by_the_negotiated_session_registry() {
 	for protocol in [
 		"moq-lite-06",
-		"moq-lite-07-wip",
+		"moq-lite-07",
 		"moq-transport-18",
 		"moq-transport-22",
 		"moq-transport-23",
@@ -544,7 +548,7 @@ async fn unsupported_close_is_decoded_by_the_negotiated_session_registry() {
 async fn an_unknown_lite_range_abort_is_unspecified_on_every_wire() {
 	for protocol in [
 		"moq-lite-06",
-		"moq-lite-07-wip",
+		"moq-lite-07",
 		"moq-transport-18",
 		"moq-transport-22",
 		"moq-transport-23",
@@ -581,22 +585,34 @@ async fn ended(version: &str, close: impl FnOnce(&MockPair)) -> (Error, moq_net:
 	(err, presence.sessions_failed)
 }
 
-/// A clean close is `Error::Cancel` and no failure, whichever side closed. Anything else
+/// A clean close is `Error::Session(SessionError::Cancel)` and no failure, whichever side closed. Anything else
 /// counts by its kind, without the caller recording it.
 #[kio::test]
 async fn a_session_records_how_it_ended() {
 	use moq_net::stats::Failures;
-	for version in ["moq-lite-06", "moq-lite-07-wip", "moq-transport-22", "moq-transport-23"] {
-		let (err, failed) = ended(version, |pair| pair.client.abort(Error::Cancel)).await;
-		assert!(matches!(err, Error::Cancel), "{version}: {err:?}");
+	for version in ["moq-lite-06", "moq-lite-07", "moq-transport-22", "moq-transport-23"] {
+		let (err, failed) = ended(version, |pair| {
+			pair.client.abort(Error::Stream(moq_net::StreamError::Cancel))
+		})
+		.await;
+		assert!(
+			matches!(err, Error::Session(moq_net::SessionError::Cancel)),
+			"{version}: {err:?}"
+		);
 		assert_eq!(failed, Failures::default(), "{version}");
 
 		// A drain that gave up is still this side ending the session on purpose.
 		let (err, failed) = ended(version, |pair| pair.server.abort(Error::GoingAway)).await;
-		assert!(matches!(err, Error::Cancel), "{version}: {err:?}");
+		assert!(
+			matches!(err, Error::Session(moq_net::SessionError::Cancel)),
+			"{version}: {err:?}"
+		);
 		assert_eq!(failed, Failures::default(), "{version}");
 
-		let (_, failed) = ended(version, |pair| pair.client.abort(Error::App(7))).await;
+		let (_, failed) = ended(version, |pair| {
+			pair.client.abort(Error::Stream(moq_net::StreamError::App(7)))
+		})
+		.await;
 		assert_eq!(failed.application, 1, "{version}: {failed:?}");
 
 		let (_, failed) = ended(version, |pair| pair.server.abort(Error::Expired)).await;

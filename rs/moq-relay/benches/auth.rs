@@ -51,7 +51,7 @@ impl Fixture {
 		let mut config = moq_tokio::listen::Config::default();
 		config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 		// Only moq-lite-07 speaks AUTH, and no version offers it by default.
-		config.version = vec!["moq-lite-07-wip".parse().unwrap()];
+		config.version = vec!["moq-lite-07".parse().unwrap()];
 		let mut server = config.init(Default::default()).unwrap().listen().await.unwrap();
 		let port = server.tcp_local_addr().unwrap().port();
 		let (cluster, driver) = cluster::Cluster::new(Default::default()).unwrap();
@@ -66,7 +66,7 @@ impl Fixture {
 			}
 		});
 		let mut config = moq_tokio::connect::Config::default();
-		config.version = vec!["moq-lite-07-wip".parse().unwrap()];
+		config.version = vec!["moq-lite-07".parse().unwrap()];
 		let client = config.init(Default::default()).unwrap().with_reconnect(false);
 		let url: url::Url = format!("tcp://127.0.0.1:{port}/").parse().unwrap();
 		let mut connections = Vec::new();
@@ -75,7 +75,7 @@ impl Fixture {
 		let mut selected = 0;
 		let mut watch = None;
 		for session in 0..sessions {
-			let connection = client.clone().connect(url.clone()).established().await.unwrap();
+			let connection = client.clone().connect(url.clone()).await.unwrap();
 			producers.push(receive.recv().await.unwrap().1);
 			let auth = connection.auth();
 			let added = futures::future::join_all((0..tokens).map(|index| added(&auth, format!("token{index}")))).await;
@@ -166,7 +166,7 @@ impl Queue {
 		let mut config = moq_tokio::listen::Config::default();
 		config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 		// Only moq-lite-07 speaks AUTH, and no version offers it by default.
-		config.version = vec!["moq-lite-07-wip".parse().unwrap()];
+		config.version = vec!["moq-lite-07".parse().unwrap()];
 		let mut server = config.init(Default::default()).unwrap().listen().await.unwrap();
 		let port = server.tcp_local_addr().unwrap().port();
 		let (cluster, driver) = cluster::Cluster::new(Default::default()).unwrap();
@@ -181,10 +181,10 @@ impl Queue {
 			}
 		});
 		let mut config = moq_tokio::connect::Config::default();
-		config.version = vec!["moq-lite-07-wip".parse().unwrap()];
+		config.version = vec!["moq-lite-07".parse().unwrap()];
 		let client = config.init(Default::default()).unwrap().with_reconnect(false);
 		let url: url::Url = format!("tcp://127.0.0.1:{port}/").parse().unwrap();
-		let (connection, ()) = tokio::join!(async { client.connect(url).established().await.unwrap() }, async {
+		let (connection, ()) = tokio::join!(async { client.connect(url).await.unwrap() }, async {
 			let admission = admissions.next().await.unwrap();
 			admission.grant(lease::Consumer::fixed(grant("initial")));
 		});

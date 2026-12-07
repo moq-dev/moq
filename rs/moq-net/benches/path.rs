@@ -145,7 +145,7 @@ fn requests() {
 
 		let mut local = |request: &dyn Fn() -> kio::Pending<origin::Requesting>| {
 			let pending = request();
-			driver.poll(moq_net::time::Instant::now(), &waiter).unwrap();
+			driver.poll(moq_net::clock::Instant::now(), &waiter).unwrap();
 			pending.now_or_never().expect("resolves").expect("local broadcast")
 		};
 
@@ -169,7 +169,10 @@ fn requests() {
 		let missing = format!("{s}/missing");
 		allocs(&format!("origin/unroutable_str/{name}"), 2_000, 1, || {
 			let result = consumer.request(missing.as_str(), None).now_or_never();
-			assert!(matches!(result, Some(Err(moq_net::Error::Unroutable))));
+			assert!(matches!(
+				result,
+				Some(Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable)))
+			));
 		});
 	}
 }

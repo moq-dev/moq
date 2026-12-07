@@ -122,8 +122,8 @@ impl<S: poll::Session> poll::Session for Local<S> {
 		self.0.set_limits(limits)
 	}
 
-	fn set_keep_alive(&self, keep_alive: moq_net::transport::KeepAlive) -> Result<(), moq::KeepAliveError> {
-		self.0.set_keep_alive(keep_alive)
+	fn probes(&self) -> bool {
+		self.0.probes()
 	}
 
 	fn poll_liveness(
@@ -146,6 +146,10 @@ impl<T: poll::SendStream> poll::SendStream for Local<T> {
 
 	fn poll_acked(&self, waiter: &kio::Waiter, offset: &Self::Offset) -> Poll<Result<(), Self::Error>> {
 		self.0.poll_acked(waiter, offset)
+	}
+
+	fn unsent(&self, offset: &Self::Offset) -> u64 {
+		self.0.unsent(offset)
 	}
 
 	fn poll_write(&mut self, waiter: &kio::Waiter, buf: &[u8]) -> Poll<Result<usize, Self::Error>> {

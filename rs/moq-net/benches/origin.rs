@@ -32,8 +32,8 @@
 //! A claim broader than its grant is filed at each of the grant's prefixes beneath it: one
 //! is filed and dropped, swept over those prefixes and the claims already filed at each.
 //!
-//! A claim's answer, and its retraction moving the claim to a fresh identity, is swept
-//! over the paths the claim already answered and the cursors watching it.
+//! A claim's answer, and its retraction leaving the claim as it is, is swept over the
+//! paths the claim already answered and the cursors watching it.
 //!
 //! Peer claims land through the `fuzz` module, as a session lands them.
 //!
@@ -48,6 +48,7 @@
 #[path = "../tests/integration/support/mod.rs"]
 mod support;
 
+use moq_net::frame::Frame;
 use std::task::Poll;
 use std::time::Duration;
 
@@ -258,7 +259,7 @@ fn bench_withdraw(c: &mut Criterion) {
 					let (producer, mut driver) = origin::Producer::new(origin::Config::default());
 					// Retractions read the driver's last clock reading, which stays put below.
 					driver
-						.poll(moq_net::time::Instant::now(), &kio::Waiter::noop())
+						.poll(moq_net::clock::Instant::now(), &kio::Waiter::noop())
 						.unwrap();
 					let routes: Vec<_> = (0..publishers)
 						.map(|i| {
@@ -313,7 +314,7 @@ fn bench_withdraw_wave(c: &mut Criterion) {
 						let (producer, mut driver) = origin::Producer::new(origin::Config::default());
 						// The holds read the driver's last clock reading, which stays put below.
 						driver
-							.poll(moq_net::time::Instant::now(), &kio::Waiter::noop())
+							.poll(moq_net::clock::Instant::now(), &kio::Waiter::noop())
 							.unwrap();
 						let near: Vec<_> = (0..broadcasts)
 							.map(|i| {
@@ -691,14 +692,14 @@ fn bench_announce_fronts(c: &mut Criterion) {
 				.collect();
 			let waiter = kio::Waiter::noop();
 			// Run each front once so it parks on its upstream request.
-			driver.poll(moq_net::time::Instant::now(), &waiter).unwrap();
+			driver.poll(moq_net::clock::Instant::now(), &waiter).unwrap();
 			b.iter(|| {
 				let handle = producer
 					.route("other/incoming", moq_net::origin::RouteOptions::default())
 					.unwrap();
-				driver.poll(moq_net::time::Instant::now(), &waiter).unwrap();
+				driver.poll(moq_net::clock::Instant::now(), &waiter).unwrap();
 				drop(handle);
-				driver.poll(moq_net::time::Instant::now(), &waiter).unwrap();
+				driver.poll(moq_net::clock::Instant::now(), &waiter).unwrap();
 			});
 		});
 	}
@@ -719,12 +720,11 @@ fn answer(claim: &origin::Claim, path: &str) -> origin::Route {
 	}
 }
 
-/// A claim's answer delivered to every cursor as a start, then retracted, which moves the
-/// claim to a fresh identity. Swept over the paths the claim already answered and the
-/// cursors watching it, so finding the lending claim by walking the table rather than the
-/// path's covering routes shows up as a slope.
-fn bench_lend(c: &mut Criterion) {
-	let mut group = c.benchmark_group("origin/lend");
+/// A claim's answer delivered to every cursor as a start, then retracted, which leaves the
+/// claim as it is. Swept over the paths the claim already answered and the cursors watching
+/// it, so a job's start or end costing more than its own path shows up as a slope.
+fn bench_job(c: &mut Criterion) {
+	let mut group = c.benchmark_group("origin/job");
 	for (publishers, subscribers) in SHAPES {
 		group.bench_function(
 			BenchmarkId::from_parameter(format!("{publishers}p_{subscribers}s")),
@@ -737,7 +737,7 @@ fn bench_lend(c: &mut Criterion) {
 				let waiter = kio::Waiter::noop();
 				let mut ask = |path: &str| {
 					let request = consumer.request(path, None);
-					driver.poll(moq_net::time::Instant::now(), &waiter).unwrap();
+					driver.poll(moq_net::clock::Instant::now(), &waiter).unwrap();
 					(request, answer(&claim, path))
 				};
 				let _answered: Vec<_> = (0..publishers).map(|i| ask(&format!("room/{i}"))).collect();
@@ -766,11 +766,7 @@ fn bench_lend(c: &mut Criterion) {
 					drop(output);
 					for cursor in &mut cursors {
 						cursor.next().now_or_never().flatten().expect("retract delivered");
-						cursor
-							.next()
-							.now_or_never()
-							.flatten()
-							.expect("the claim's advance delivered");
+						assert!(cursor.next().now_or_never().is_none(), "the claim moved");
 					}
 				});
 			},
@@ -870,7 +866,7 @@ fn bench_request(c: &mut Criterion) {
 					let pending: Vec<_> = (0..requesters)
 						.map(|_| fleet.consumer.request("room/0", None))
 						.collect();
-					fleet.driver.poll(moq_net::time::Instant::now(), &waiter).unwrap();
+					fleet.driver.poll(moq_net::clock::Instant::now(), &waiter).unwrap();
 					for pending in pending {
 						pending
 							.now_or_never()
@@ -887,7 +883,10 @@ fn bench_request(c: &mut Criterion) {
 							.request("room/missing", None)
 							.now_or_never()
 							.expect("fails synchronously");
-						assert!(matches!(result, Err(moq_net::Error::Unroutable)));
+						assert!(matches!(
+							result,
+							Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable))
+						));
 					}
 				});
 			});
@@ -911,7 +910,7 @@ fn bench_retire(c: &mut Criterion) {
 				let held: Vec<_> = (0..fronts)
 					.map(|i| fleet.consumer.request(format!("room/{i}"), None))
 					.collect();
-				fleet.driver.poll(moq_net::time::Instant::now(), &waiter).unwrap();
+				fleet.driver.poll(moq_net::clock::Instant::now(), &waiter).unwrap();
 				let held: Vec<_> = held
 					.into_iter()
 					.map(|pending| pending.now_or_never().expect("resolved once driven").expect("local"))
@@ -922,10 +921,10 @@ fn bench_retire(c: &mut Criterion) {
 			let path = format!("room/{fronts}");
 			b.iter(|| {
 				let pending = fleet.consumer.request(&path, None);
-				fleet.driver.poll(moq_net::time::Instant::now(), waiter).unwrap();
+				fleet.driver.poll(moq_net::clock::Instant::now(), waiter).unwrap();
 				drop(pending.now_or_never().expect("resolved once driven").expect("local"));
 				// Nothing holds it and a local source keeps no track, so it retires here.
-				fleet.driver.poll(moq_net::time::Instant::now(), waiter).unwrap();
+				fleet.driver.poll(moq_net::clock::Instant::now(), waiter).unwrap();
 			});
 		});
 	}
@@ -984,7 +983,7 @@ fn pool(members: usize, paths: usize, cursors: usize) -> Pool {
 	let requests: Vec<_> = (0..paths)
 		.map(|i| consumer.request(format!("pool/job-{i}"), None))
 		.collect();
-	driver.poll(moq_net::time::Instant::now(), &waiter).unwrap();
+	driver.poll(moq_net::clock::Instant::now(), &waiter).unwrap();
 	let mut producers = Vec::with_capacity(paths);
 	for member in &members {
 		while let Poll::Ready(Some(request)) = member.poll_requested(&waiter) {
@@ -994,7 +993,7 @@ fn pool(members: usize, paths: usize, cursors: usize) -> Pool {
 		}
 	}
 	assert_eq!(producers.len(), paths, "every path reached a member");
-	driver.poll(moq_net::time::Instant::now(), &waiter).unwrap();
+	driver.poll(moq_net::clock::Instant::now(), &waiter).unwrap();
 	let consumers = requests
 		.into_iter()
 		.map(|request| request.now_or_never().expect("resolved once driven").expect("served"))
@@ -1076,9 +1075,9 @@ fn bench_pool_churn(c: &mut Criterion) {
 						pool_route(hop),
 					)
 					.unwrap();
-					pool.driver.poll(moq_net::time::Instant::now(), &waiter).unwrap();
+					pool.driver.poll(moq_net::clock::Instant::now(), &waiter).unwrap();
 					drop(joined);
-					pool.driver.poll(moq_net::time::Instant::now(), &waiter).unwrap();
+					pool.driver.poll(moq_net::clock::Instant::now(), &waiter).unwrap();
 				});
 			});
 		}
@@ -1109,9 +1108,9 @@ fn bench_pool_cursors(c: &mut Criterion) {
 						pool_route(hop),
 					)
 					.unwrap();
-					pool.driver.poll(moq_net::time::Instant::now(), &waiter).unwrap();
+					pool.driver.poll(moq_net::clock::Instant::now(), &waiter).unwrap();
 					drop(joined);
-					pool.driver.poll(moq_net::time::Instant::now(), &waiter).unwrap();
+					pool.driver.poll(moq_net::clock::Instant::now(), &waiter).unwrap();
 					pool.drain();
 				});
 			});
@@ -1137,7 +1136,7 @@ fn bench_handoff(c: &mut Criterion) {
 				.unwrap();
 			let (producer, driver) = origin::Producer::new(origin::Config::default());
 			// The driver runs whenever the runtime is entered below.
-			runtime.spawn(moq_net::time::run(driver));
+			runtime.spawn(moq_net::clock::run(driver));
 			let consumer = producer.consume();
 			let _others: Vec<_> = (0..publishers)
 				.map(|i| {
@@ -1155,8 +1154,9 @@ fn bench_handoff(c: &mut Criterion) {
 							.route("room/live", moq_net::origin::RouteOptions::default())
 							.unwrap();
 						let track = incumbent.broadcast().create_track("video", timed()).unwrap();
-						let mut first = track.append_group(Timestamp::from_millis(0).unwrap()).unwrap();
-						first.write_frame(Timestamp::ZERO, b"one".as_ref()).unwrap();
+						let first = track
+							.append_group(Frame::new(Timestamp::ZERO, b"one".as_ref()))
+							.unwrap();
 						first.finish().unwrap();
 
 						let resolved = consumer.request("room/live", None).await.unwrap();
@@ -1168,8 +1168,7 @@ fn bench_handoff(c: &mut Criterion) {
 							.route("room/live", moq_net::origin::RouteOptions::hidden())
 							.unwrap();
 						let track = standby.broadcast().create_track("video", timed()).unwrap();
-						let mut second = track.create_group(moq_net::group::Info { start: 1 }).unwrap();
-						second.write_frame(at(1), b"two".as_ref()).unwrap();
+						let second = track.append_group(Frame::new(at(1), b"two".as_ref())).unwrap();
 						second.finish().unwrap();
 						// Announcing is what makes the standby a route the front can take.
 						standby.announce().unwrap();
@@ -1276,8 +1275,7 @@ impl Watching {
 		let key = self.next;
 		self.next += 1;
 		for track in &self.tracks[..self.subscriptions.len()] {
-			let mut group = track.append_group(Timestamp::from_millis(key).unwrap()).unwrap();
-			group.write_frame(at(key), b"frame".as_ref()).unwrap();
+			let group = track.append_group(Frame::new(at(key), b"frame".as_ref())).unwrap();
 			group.finish().unwrap();
 		}
 		for subscription in &mut self.subscriptions {
@@ -1375,7 +1373,7 @@ fn bench_relay(c: &mut Criterion) {
 				.build()
 				.unwrap();
 			let (producer, driver) = origin::Producer::new(origin::Config::default());
-			runtime.spawn(moq_net::time::run(driver));
+			runtime.spawn(moq_net::clock::run(driver));
 			let broadcast = producer
 				.route("room/live", moq_net::origin::RouteOptions::default())
 				.unwrap();
@@ -1402,9 +1400,9 @@ fn bench_relay(c: &mut Criterion) {
 						let key = next;
 						next += 1;
 						for source in &sources {
-							let mut group = source.append_group(Timestamp::from_millis(key).unwrap()).unwrap();
-							for _ in 0..RELAY_FRAMES {
-								group.write_frame(at(key), b"frame".as_ref()).unwrap();
+							let mut group = source.append_group(Frame::new(at(key), b"frame".as_ref())).unwrap();
+							for _ in 1..RELAY_FRAMES {
+								group.write_frame(Frame::new(at(key), b"frame".as_ref())).unwrap();
 							}
 							group.finish().unwrap();
 						}
@@ -1440,7 +1438,7 @@ fn bench_passthrough(c: &mut Criterion) {
 				.build()
 				.unwrap();
 			let (producer, driver) = origin::Producer::new(origin::Config::default());
-			runtime.spawn(moq_net::time::run(driver));
+			runtime.spawn(moq_net::clock::run(driver));
 			let broadcast = producer
 				.route("room/live", moq_net::origin::RouteOptions::default())
 				.unwrap();
@@ -1465,8 +1463,7 @@ fn bench_passthrough(c: &mut Criterion) {
 						for _ in 0..open {
 							let key = next;
 							next += 1;
-							let mut group = source.append_group(Timestamp::from_millis(key).unwrap()).unwrap();
-							group.write_frame(at(key), b"frame".as_ref()).unwrap();
+							let group = source.append_group(Frame::new(at(key), b"frame".as_ref())).unwrap();
 							group.finish().unwrap();
 							for (subscription, held) in subscriptions.iter_mut().zip(&mut held) {
 								held.push(subscription.recv_group().await.unwrap().expect("group"));
@@ -1500,7 +1497,7 @@ fn bench_parked(c: &mut Criterion) {
 					.build()
 					.unwrap();
 				let (producer, driver) = origin::Producer::new(origin::Config::default());
-				runtime.spawn(moq_net::time::run(driver));
+				runtime.spawn(moq_net::clock::run(driver));
 				let broadcast = producer
 					.route("room/live", moq_net::origin::RouteOptions::default())
 					.unwrap();
@@ -1514,7 +1511,11 @@ fn bench_parked(c: &mut Criterion) {
 					.collect();
 				let _writers: Vec<_> = sources
 					.iter()
-					.map(|source| source.append_group(Timestamp::unscaled(0)).unwrap())
+					.map(|source| {
+						source
+							.append_group(Frame::new(Timestamp::unscaled(0), b"frame".as_ref()))
+							.unwrap()
+					})
 					.collect();
 				let (subscriptions, mut groups) = runtime.block_on(async {
 					let resolved = producer.consume().request("room/live", None).await.unwrap();
@@ -1524,7 +1525,10 @@ fn bench_parked(c: &mut Criterion) {
 						let track = resolved.track(&format!("{i}")).unwrap();
 						for _ in 0..readers {
 							let mut sub = track.subscribe(None).await.unwrap();
-							groups.push(sub.recv_group().await.unwrap().unwrap());
+							let mut group = sub.recv_group().await.unwrap().unwrap();
+							// Past the frame that opened the group, so the read parks.
+							group.read_frame().await.unwrap().expect("the opening frame");
+							groups.push(group);
 							subscriptions.push(sub);
 						}
 					}
@@ -1573,8 +1577,7 @@ impl Generation {
 		let mut held = Vec::with_capacity(tracks);
 		for i in 0..tracks {
 			let track = broadcast.broadcast().create_track(format!("{i}"), timed()).unwrap();
-			let mut written = track.append_group(Timestamp::from_millis(0).unwrap()).unwrap();
-			written.write_frame(Timestamp::ZERO, b"f".as_ref()).unwrap();
+			let written = track.append_group(Frame::new(Timestamp::ZERO, b"f".as_ref())).unwrap();
 			written.finish().unwrap();
 			held.push(track);
 		}
@@ -1623,7 +1626,7 @@ struct CopyWalk {
 async fn copy_walk(tracks: usize, copies: usize) -> CopyWalk {
 	assert!(copies >= 1, "a front holds at least the serving copy");
 	let (producer, driver) = origin::Producer::new(origin::Config::default());
-	tokio::spawn(moq_net::time::run(driver));
+	tokio::spawn(moq_net::clock::run(driver));
 	let identity = Identity::random();
 	let first = Generation::build(&producer, tracks, &identity);
 	first.route();
@@ -1767,7 +1770,7 @@ async fn resume_overlap(shape: ResumeShape, ordered: bool) -> ResumeOverlap {
 		waiting,
 	} = shape;
 	let (producer, driver) = origin::Producer::new(origin::Config::default());
-	tokio::spawn(moq_net::time::run(driver));
+	tokio::spawn(moq_net::clock::run(driver));
 	let identity = Identity::random();
 	let generation = |order: &mut dyn Iterator<Item = usize>| {
 		let broadcast = producer
@@ -1777,9 +1780,10 @@ async fn resume_overlap(shape: ResumeShape, ordered: bool) -> ResumeOverlap {
 			)
 			.unwrap();
 		let track = broadcast.broadcast().create_track("0", timed()).unwrap();
+		// Some generations write newest first, so they create out of order.
+		let writer = track.requests();
 		for key in order {
-			let mut group = track.create_group(moq_net::group::Info { start: key as u64 }).unwrap();
-			group.write_frame(at(key as u64), b"f".as_ref()).unwrap();
+			let group = writer.create_group(Frame::new(at(key as u64), b"f".as_ref())).unwrap();
 			group.finish().unwrap();
 		}
 		broadcast.announce().unwrap();
@@ -1903,7 +1907,7 @@ criterion_group!(
 	bench_announce_duplicate,
 	bench_reprice_duplicate,
 	bench_announce_fronts,
-	bench_lend,
+	bench_job,
 	bench_serve_idle,
 	bench_subscribe,
 	bench_request,

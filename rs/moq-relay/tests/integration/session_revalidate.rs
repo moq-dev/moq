@@ -23,7 +23,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 enum Answer {
-	Grant(Grant),
+	Grant(Box<Grant>),
 	Status(u16),
 }
 
@@ -39,8 +39,8 @@ struct Script {
 impl Script {
 	fn new(grant: Grant) -> Self {
 		Self {
-			connect: Arc::new(Mutex::new(Answer::Grant(grant.clone()))),
-			revalidate: Arc::new(Mutex::new(Answer::Grant(grant))),
+			connect: Arc::new(Mutex::new(Answer::Grant(Box::new(grant.clone())))),
+			revalidate: Arc::new(Mutex::new(Answer::Grant(Box::new(grant)))),
 			seen: Arc::new(Mutex::new(Vec::new())),
 			arrived: Arc::new(tokio::sync::watch::Sender::new(())),
 		}
@@ -59,7 +59,7 @@ impl Script {
 			.lock()
 			.unwrap()
 			.iter()
-			.filter(|r| r.event == Event::Revalidate)
+			.filter(|r| matches!(r.event, Event::Revalidate { .. }))
 			.map(|r| r.id.clone())
 			.collect()
 	}
@@ -103,13 +103,13 @@ impl Script {
 		script.seen.lock().unwrap().push(request.clone());
 		script.arrived.send_replace(());
 		let answer = match request.event {
-			Event::Connect | Event::Attach => script.connect.lock().unwrap().clone(),
-			Event::Revalidate => script.revalidate.lock().unwrap().clone(),
+			Event::Connect | Event::Attach { .. } => script.connect.lock().unwrap().clone(),
+			Event::Revalidate { .. } => script.revalidate.lock().unwrap().clone(),
 			Event::End { .. } => return StatusCode::NO_CONTENT.into_response(),
 			_ => return StatusCode::BAD_REQUEST.into_response(),
 		};
 		match answer {
-			Answer::Grant(grant) => Json(grant).into_response(),
+			Answer::Grant(grant) => Json(*grant).into_response(),
 			Answer::Status(code) => StatusCode::from_u16(code).unwrap().into_response(),
 		}
 	}
@@ -181,8 +181,9 @@ impl Fixture {
 			let mut web_config = web::Config::default();
 			web_config.ws = true;
 			web_config.http.listen = Some("127.0.0.1:0".parse().expect("parse listen"));
-			let web = web::Web::new(auth, cluster, crate::certificates(), web_config)
+			let web = web::Builder::new(auth, cluster, crate::certificates(), web_config)
 				.with_sessions(sessions.clone())
+				.build()
 				.bind()
 				.expect("bind web listener");
 			let port = web.addrs().http.expect("HTTP listener is configured").port();
@@ -235,7 +236,7 @@ impl Fixture {
 			response.json().await.expect("list body")
 		} else {
 			let _ = response.text().await;
-			List { sessions: Vec::new() }
+			List::default()
 		};
 		(status, list)
 	}
@@ -280,8 +281,7 @@ async fn connect(url: url::Url, bind: &str) -> moq_tokio::Connection {
 		client_at(bind)
 			.with_subscriber(moq_tokio::origin::spawn())
 			.with_reconnect(false)
-			.connect(url)
-			.established(),
+			.connect(url),
 	)
 	.await
 	.expect("connect timeout")
@@ -317,7 +317,7 @@ async fn push_by_id_refuses_inside_the_cadence() {
 	);
 	let id = list.sessions[0].id.clone();
 
-	script.on_revalidate(Answer::Status(403));
+	script.on_revalidate(Answer::Status(401));
 	let (status, nudged) = fixture.revalidate(&format!("?id={id}")).await;
 	assert_eq!(status, reqwest::StatusCode::ACCEPTED);
 	assert_eq!(nudged.ids.as_slice(), std::slice::from_ref(&id));
@@ -382,7 +382,7 @@ async fn path_and_cidr_select_a_subset() {
 		.expect_err("refused");
 	// The unmatched session's end reports its client's own close, so the push had not
 	// ended it.
-	c.abort(moq_net::Error::Cancel);
+	c.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	assert_eq!(
 		script.end_of(&id_of("/other")).await,
 		"closed".into(),
@@ -439,7 +439,7 @@ async fn a_pushed_retier_arrives_on_the_next_reply() {
 
 	let mut moved = grant();
 	moved.tier = Some("gold".into());
-	script.on_revalidate(Answer::Grant(moved));
+	script.on_revalidate(Answer::Grant(Box::new(moved)));
 	let (status, _) = fixture.revalidate("").await;
 	assert_eq!(status, reqwest::StatusCode::ACCEPTED);
 
@@ -455,7 +455,7 @@ async fn a_pushed_retier_arrives_on_the_next_reply() {
 	{
 		tokio::task::yield_now().await;
 	}
-	session.abort(moq_net::Error::Cancel);
+	session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	assert_eq!(
 		script.end_of(&id).await,
 		"closed".into(),

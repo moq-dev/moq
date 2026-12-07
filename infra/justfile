@@ -7,6 +7,7 @@ mod mbx
 mod nix
 mod corpus
 mod go
+mod maven
 
 # Deploy all infra workers.
 deploy:

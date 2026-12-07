@@ -27,6 +27,7 @@
 //! one. Network-wide tables (NIT, BAT, SDT other, EIT other, TDT/TOT) pass through
 //! verbatim, as does everything when no program is selected.
 
+use moq_net::frame::Frame;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
@@ -450,9 +451,11 @@ impl Entry {
 		// A cut can land on the same millisecond as the last one (a retraction cuts at once, and SI
 		// without media PTS cuts at zero), so it is stamped a unit later instead of refused.
 		let (_, pts) = crate::start::next(track, pts)?;
-		let mut group = track.append_group(pts)?;
+		// A snapshot with nothing left is one zero-byte frame, which holds no sections.
+		let mut frames = frames.into_iter();
+		let mut group = track.append_group(Frame::new(pts, frames.next().unwrap_or_default()))?;
 		for payload in frames {
-			group.write_frame(pts, payload)?;
+			group.write_frame(Frame::new(pts, payload))?;
 		}
 		group.finish()?;
 		self.last_cut = Some(now);
@@ -538,9 +541,10 @@ impl Clock {
 /// SI PID and every PCR, and calls [`flush`](Self::flush) once per decode batch.
 /// Dropping it removes the advertised entries from the catalog, mirroring the verbatim
 /// tracks.
-pub(super) struct Capture<E: catalog::Catalog> {
+pub(super) struct Capture<E: crate::catalog::hang::CatalogExt> {
 	broadcast: moq_net::broadcast::Producer,
 	catalog: crate::catalog::Producer<E>,
+	mpegts: catalog::Access<E>,
 	entries: BTreeMap<(u16, u8), Entry>,
 	clock: Clock,
 	/// The latest [`Clock`] reading, independent of host time and media PTS. Monotonic:
@@ -551,11 +555,16 @@ pub(super) struct Capture<E: catalog::Catalog> {
 	program: Option<u16>,
 }
 
-impl<E: catalog::Catalog> Capture<E> {
-	pub fn new(broadcast: moq_net::broadcast::Producer, catalog: crate::catalog::Producer<E>) -> Self {
+impl<E: crate::catalog::hang::CatalogExt> Capture<E> {
+	pub fn new(
+		broadcast: moq_net::broadcast::Producer,
+		catalog: crate::catalog::Producer<E>,
+		mpegts: catalog::Access<E>,
+	) -> Self {
 		Self {
 			broadcast,
 			catalog,
+			mpegts,
 			entries: BTreeMap::new(),
 			clock: Clock::default(),
 			now: Duration::ZERO,
@@ -667,7 +676,7 @@ impl<E: catalog::Catalog> Capture<E> {
 
 		if self.entries.values().any(|e| e.advertised != e.populated) {
 			let mut guard = self.catalog.edit()?;
-			let Some(mpegts) = guard.ext.mpegts_mut() else {
+			let Some(mpegts) = (self.mpegts)(&mut guard.ext) else {
 				bail!("catalog extension no longer carries an mpegts section");
 			};
 			for ((pid, table_id), entry) in self.entries.iter_mut() {
@@ -704,20 +713,7 @@ impl<E: catalog::Catalog> Capture<E> {
 		Ok(())
 	}
 
-	/// Abort every track with `err` instead of finishing, removing their catalog
-	/// entries so the map never names an aborted track.
-	pub fn abort(mut self, err: moq_net::Error) {
-		self.unadvertise();
-		for (_, entry) in std::mem::take(&mut self.entries) {
-			if let Some(track) = entry.track {
-				let _ = track.abort(err.clone());
-			}
-		}
-	}
-
-	/// Remove every advertised entry from the catalog's `si` map, once (idempotent:
-	/// entries are marked unadvertised as they go, so the `Drop` after an `abort`
-	/// finds nothing left to do).
+	/// Remove every advertised entry from the catalog's `si` map.
 	fn unadvertise(&mut self) {
 		if !self.entries.values().any(|e| e.advertised) {
 			return;
@@ -726,7 +722,7 @@ impl<E: catalog::Catalog> Capture<E> {
 		let Ok(mut guard) = self.catalog.edit() else {
 			return;
 		};
-		let Some(mpegts) = guard.ext.mpegts_mut() else {
+		let Some(mpegts) = (self.mpegts)(&mut guard.ext) else {
 			return;
 		};
 		for ((pid, table_id), entry) in self.entries.iter_mut() {
@@ -758,7 +754,7 @@ fn retract(si: &mut BTreeMap<u16, BTreeMap<u8, catalog::SiEntry>>, pid: u16, tab
 	}
 }
 
-impl<E: catalog::Catalog> Drop for Capture<E> {
+impl<E: crate::catalog::hang::CatalogExt> Drop for Capture<E> {
 	fn drop(&mut self) {
 		self.unadvertise();
 	}
@@ -812,7 +808,10 @@ mod tests {
 			let mut track = broadcast.create_track("0x0014-0x70.si", info).unwrap();
 			for revision in 0..2u64 {
 				track
-					.write_frame(Timestamp::from_millis(revision * 100).unwrap(), vec![revision as u8])
+					.write_frame(Frame::new(
+						Timestamp::from_millis(revision * 100).unwrap(),
+						vec![revision as u8],
+					))
 					.unwrap();
 			}
 			// As the export subscribes: in order, joining live the CLI's default 500 ms back and
@@ -875,7 +874,10 @@ mod tests {
 			crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<catalog::Ext>::default()),
 		)
 		.unwrap();
-		(Capture::new(broadcast, catalog.clone()), catalog)
+		(
+			Capture::new(broadcast, catalog.clone(), catalog::Catalog::mpegts_mut),
+			catalog,
+		)
 	}
 
 	fn section(table: u8, id: u16, version: u8, last: u8) -> Bytes {
@@ -1014,7 +1016,9 @@ mod tests {
 		assert_eq!(catalog.snapshot().ext.mpegts.si[&0x10][&0x40].track, name);
 		input.to(&mut capture, Duration::from_millis(19_001));
 		capture.flush(Timestamp::ZERO, false).unwrap();
+		// An empty snapshot is one frame with no sections.
 		let mut empty = reader.recv_group().await.unwrap().unwrap();
+		assert!(empty.read_frame().await.unwrap().unwrap().payload.is_empty());
 		assert!(empty.read_frame().await.unwrap().is_none());
 		assert!(catalog.snapshot().ext.mpegts.si.is_empty());
 		assert!(capture.entries[&(0x10, 0x40)].active.is_empty());
@@ -1138,7 +1142,7 @@ mod tests {
 				config.with_catalog(crate::catalog::hang::Catalog::<catalog::Ext>::default()),
 			)
 			.unwrap();
-			let mut capture = Capture::new(broadcast, catalog);
+			let mut capture = Capture::new(broadcast, catalog, catalog::Catalog::mpegts_mut);
 			let input = Input::new(&mut capture);
 			input.section(&mut capture, 0x14, Bytes::from(vec![0x70, 0x70, 5, 0, 0, 0, 0, 0]));
 			capture.flush(Timestamp::ZERO, true).unwrap();

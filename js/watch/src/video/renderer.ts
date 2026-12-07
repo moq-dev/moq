@@ -1,7 +1,7 @@
 import { Duration } from "@moq/clock";
 import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys, readonlys, Signal } from "@moq/signals";
 import * as Video from "@moq/video";
-import type { Decoder } from "./decoder";
+import type { Decoder } from "./decoder.ts";
 
 // Fraction of the canvas that must intersect the viewport before it counts as visible.
 const INTERSECTION_THRESHOLD = 0.01;
@@ -14,13 +14,14 @@ const INTERSECTION_THRESHOLD = 0.01;
  * - a CSS length (`"0px"`, `"200px"`, `"100%"`, ...): download while the canvas is within
  *   that distance of the viewport (used as the {@link IntersectionObserver} `rootMargin`) and
  *   the tab is visible. `"0px"` means strictly on screen; larger values pre-warm the video
- *   before it scrolls in.
+ *   before it scrolls in. An `OffscreenCanvas` has no place in the viewport, so it downloads
+ *   while the tab is visible.
  */
 export type Visible = "never" | "always" | (string & {});
 
 /** Signals the renderer reads. */
 export type RendererInput = {
-	canvas: Getter<HTMLCanvasElement | undefined>;
+	canvas: Getter<Video.Canvas | undefined>;
 
 	// When video is downloaded relative to the canvas position. See {@link Visible}. Defaults to "20%".
 	visible: Getter<Visible>;
@@ -35,7 +36,13 @@ export type RendererOutput = {
 	timestamp: Getter<Duration | undefined>;
 	/** Whether the canvas should currently download per the configured distance and tab focus. */
 	visible: Getter<boolean>;
-	/** Why drawing stopped, or undefined while healthy. See {@link Video.RendererOutput.error}. */
+	/**
+	 * Why drawing stopped, or undefined while healthy. Branch on its `name`:
+	 *
+	 * - `"NotSupportedError"`: `"webgpu"` was requested where WebGPU cannot render a `VideoFrame`.
+	 * - `"InvalidStateError"`: the canvas cannot be drawn to anymore, because the GPU went away with
+	 *   no replacement or the canvas already holds another kind of context. Pass a fresh canvas to recover.
+	 */
 	error: Getter<Error | undefined>;
 };
 
@@ -126,10 +133,17 @@ export class Renderer {
 			return;
 		}
 
-		let intersecting = false;
+		// Without a place in the viewport, only the tab's visibility applies, and a worker has no tab.
+		const offscreen = typeof OffscreenCanvas !== "undefined" && canvas instanceof OffscreenCanvas;
+		const page = typeof document === "undefined" ? undefined : document;
+		let intersecting = offscreen;
 		const update = () => {
-			this.#visible.set(intersecting && !document.hidden);
+			this.#visible.set(intersecting && !page?.hidden);
 		};
+		update();
+		if (page) effect.event(page, "visibilitychange", update);
+		effect.cleanup(() => this.#visible.set(false));
+		if (offscreen) return;
 
 		const callback = (entries: IntersectionObserverEntry[]) => {
 			for (const entry of entries) {
@@ -148,11 +162,8 @@ export class Renderer {
 			observer = new IntersectionObserver(callback, { threshold: INTERSECTION_THRESHOLD });
 		}
 
-		update();
-		effect.event(document, "visibilitychange", update);
-		observer.observe(canvas);
+		observer.observe(canvas as HTMLCanvasElement);
 		effect.cleanup(() => observer.disconnect());
-		effect.cleanup(() => this.#visible.set(false));
 	}
 
 	/** Close the track and all associated resources. */

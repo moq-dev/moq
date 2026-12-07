@@ -3,6 +3,7 @@
 import { Duration } from "@moq/clock";
 import { DEFAULT_EXPIRY } from "../src/cache.ts";
 import type { Consumer as GroupConsumer, Producer as GroupProducer } from "../src/group.ts";
+import { hooks } from "../src/internal.ts";
 import { Timescale, Timestamp } from "../src/time.ts";
 import { Producer, type Subscriber } from "../src/track.ts";
 import { GivenUp } from "../src/util/given_up.ts";
@@ -55,13 +56,13 @@ async function measure(
 	// Held rows stay within the idle window while the media budget keeps their frames usable.
 	const held = hold.count;
 	const window = Duration.millis(held > 0 ? 3_600_000 : retained);
-	const producer = new Producer("bench").accept({ timescale: Timescale.MILLI, maxAge: window });
+	const producer = new Producer("bench", { timescale: Timescale.MILLI, maxAge: window });
 	const subscribers = Array.from({ length: subscriberCount }, () => producer.subscribe({ ranges: [{}] }));
 	let sequence = 0;
 	// Inserted by sequence, the way the wire hands a subscribed track its groups.
 	const publish = (close: boolean) => {
 		clock += held > 0 ? 1 : DEFAULT_EXPIRY.asMillis() / retained;
-		const group = producer.createGroup(BigInt(sequence));
+		const group = hooks.createEmpty(producer, BigInt(sequence));
 		group.writeFrame({ payload, timestamp: Timestamp.fromMillis(sequence++) });
 		if (close) group.finish();
 		return group;

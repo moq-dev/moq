@@ -27,10 +27,10 @@
 (* established, which takes the peer accepting its credential or a GOAWAY, *)
 (* or on a silent version (moq-lite 03/04, no answer) one past that bar, a *)
 (* failed dial or a closed session ends the policy                         *)
-(* (`Reconnect::established`), unless `Dials` asks the caller for each     *)
-(* dial's tokens (`Reconnect::with_dials`): then every dial and probe      *)
-(* waits for its answer, which presents it or ends the policy, and a       *)
-(* failure retries, so the next answer decides.                            *)
+(* (`Reconnect::established`), with fixed tokens or with `Dials` asking   *)
+(* the caller for each dial's tokens (`Reconnect::with_dials`): then every *)
+(* dial and probe waits for its answer, which presents it or ends the      *)
+(* policy.                                                                 *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -292,9 +292,9 @@ FollowPred ==
     \* Only an established session is probed, so the policy already is.
     /\ UNCHANGED established
 
-\* A failure retries once a session was established, or with `Dials` always:
-\* the next dial's answer decides (`walk_failed`, `closed`).
-Retries == established \/ Dials
+\* A failure retries once a session was established, with `Dials` too
+\* (`walk_failed`, `closed`).
+Retries == established
 
 \* `Phase::Next`: ask for a dial, or with `Dials` for its tokens first
 \* (`Phase::Signing`). The deadline starts here, so signing spends it too.
@@ -344,20 +344,25 @@ SignRefused ==
     /\ UNCHANGED lifeVars
 
 \* The dial went unanswered past its deadline: `fail` with Retry. Nothing is in
-\* flight, so there is no `Action::Abandon`. With `Dials` a failed walk backs
-\* off, whether or not a session was established; the `Retrying` it queues
-\* changes no status, so it is left out.
+\* flight, so there is no `Action::Abandon`. Once a session was established the
+\* failed walk backs off, and the `Retrying` it queues changes no status, so it
+\* is left out; until then it ends the policy.
 SignExpires ==
     /\ queue = <<>>
     /\ ~PredDue
     /\ ~PredGoaway
     /\ phase = "signing"
     /\ timer["dial"]
-    /\ phase' = "backoff"
-    /\ timer' = [timer EXCEPT !["backoff"] = FALSE]
-    /\ target' = Start
-    /\ UNCHANGED <<live, watch, probe, pred, queue, sess, used, dial, dialTo, misdials>>
-    /\ CallerSame
+    /\ IF Retries
+       THEN /\ phase' = "backoff"
+            /\ timer' = [timer EXCEPT !["backoff"] = FALSE]
+            /\ target' = Start
+            /\ UNCHANGED <<live, pred, queue>>
+            /\ CallerSame
+       ELSE /\ Done
+            /\ Emit(<<"Done">>, None)
+            /\ UNCHANGED <<timer, target>>
+    /\ UNCHANGED <<watch, probe, sess, used, dial, dialTo, misdials>>
     /\ UNCHANGED lifeVars
 
 \* The dial outran its deadline: `fail` with Retry, then `Action::Abandon`,
@@ -424,7 +429,7 @@ EndGoaway(s, uri) ==
          /\ UNCHANGED watch
 
 \* `Reconnect::closed`. Until a session has been established, a close ends the
-\* policy as a failed dial does, unless `Dials` retries it: it is how a peer refuses a live session before
+\* policy as a failed dial does, with `Dials` too: it is how a peer refuses a live session before
 \* accepting its credential. `poll` reads the acceptance and the healthy bar
 \* before the close, so a session either establishes would already have. After
 \* that, every close retries, whatever its error. A predecessor
@@ -491,6 +496,34 @@ LiveEnds ==
           /\ EndClosed
     /\ UNCHANGED <<used, dial, dialTo, misdials>>
 
+\* A live session whose peer answers the credential and has not by the dial's
+\* deadline: `poll` checks it after the acceptance, the GOAWAY, and the close,
+\* aborts the session, and fails the attempt as `Abandon` does. A silent one is
+\* established by uptime instead.
+Unanswered == phase = "live" /\ ~sess[live].served /\ ~sess[live].silent
+LiveTimesOut ==
+    /\ queue = <<>>
+    /\ ~PredDue
+    /\ Unanswered
+    /\ ~EstablishDue
+    /\ ~Goaway(live)
+    /\ sess[live].open
+    /\ timer["dial"]
+    /\ sess' = Abort(sess, live)
+    /\ live' = None
+    /\ probe' = "none"
+    /\ IF Retries
+       THEN /\ phase' = "backoff"
+            /\ timer' = [timer EXCEPT !["backoff"] = FALSE]
+            /\ target' = Start
+            /\ queue' = <<>>
+            /\ UNCHANGED pred
+       ELSE /\ Done
+            /\ queue' = <<"Done">>
+            /\ UNCHANGED <<timer, target>>
+    /\ UNCHANGED <<watch, used, dial, dialTo, misdials, lc, lcSess, migrating, spred,
+                   started, ended, probing, established>>
+
 \* `Reconnect::probe`: ask for a probe of the preferred transport, only off an
 \* established session.
 ProbeAsk ==
@@ -547,7 +580,7 @@ ProbeAbandon ==
     /\ UNCHANGED lifeVars
 
 Policy == Pop \/ Retire \/ IdleClose \/ FollowPred \/ Dial \/ Signed \/ SignRefused
-          \/ SignExpires \/ Abandon \/ BackoffEnds \/ Establish \/ LiveEnds \/ ProbeAsk
+          \/ SignExpires \/ Abandon \/ BackoffEnds \/ Establish \/ LiveEnds \/ LiveTimesOut \/ ProbeAsk
           \/ ProbeSigned \/ ProbeAbandon
 
 (***************************************************************************)
@@ -580,7 +613,7 @@ Connected ==
     /\ UNCHANGED <<pred, target, timer, dialTo, probing, misdials>>
     /\ UNCHANGED lifeVars
 
-\* A dial failed. Once a session has been established, or with `Dials`, every
+\* A dial failed. Once a session has been established, every
 \* failure retries whatever its error (an unusable address is out of scope);
 \* until then, any failure ends the policy.
 Failed ==
@@ -668,7 +701,7 @@ Ages ==
        /\ sess' = [sess EXCEPT ![pred].idle = TRUE]
 
 Tick ==
-    \/ /\ phase \in {"signing", "dialing"} /\ ~timer["dial"]
+    \/ /\ (phase \in {"signing", "dialing"} \/ Unanswered) /\ ~timer["dial"]
        /\ timer' = [timer EXCEPT !["dial"] = TRUE]
        /\ UNCHANGED probe
     \/ /\ phase = "backoff" /\ ~timer["backoff"]
@@ -719,7 +752,7 @@ Seen(s) ==
     ELSE [Unused EXCEPT !.by = sess[s].by, !.closing = sess[s].closing,
                         !.served = sess[s].served]
 Due(t) ==
-    CASE t = "dial" -> timer[t] /\ phase \in {"signing", "dialing"}
+    CASE t = "dial" -> timer[t] /\ (phase \in {"signing", "dialing"} \/ Unanswered)
       [] t = "backoff" -> timer[t] /\ phase = "backoff"
       [] t = "probe" -> timer[t] /\ probe \in {"signing", "dialing"}
       [] t = "handover" -> timer[t] /\ pred # None
@@ -781,10 +814,10 @@ PresenceBalanced ==
 \* The policy fails fast: no failed dial or closed session backs off before a
 \* session has been established, so a setup mistake or a refusal ends the
 \* policy instead of looping. A GOAWAY establishes it: no refusal sends one.
-\* Only a session reported established establishes the policy. With `Dials`,
-\* the caller's answer to the next dial decides instead (`SignRefused`).
+\* Only a session reported established establishes the policy. `Dials` fails
+\* fast too.
 FirstWalkFailsFast ==
-    /\ phase = "backoff" /\ ~Dials => established
+    /\ phase = "backoff" => established
     /\ established => \E s \in 1..used : sess[s].served
 
 \* A dial never goes elsewhere than where a session the policy still holds

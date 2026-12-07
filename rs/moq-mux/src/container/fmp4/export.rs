@@ -4,7 +4,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use bytes::Bytes;
-use hang::catalog::{AudioCodec, AudioConfig, Catalog, Container, VideoConfig};
+use hang::catalog::{AudioCodec, AudioConfig, Catalog, Container, TextConfig, VideoConfig};
 use mp4_atom::DecodeMaybe;
 
 use crate::Result;
@@ -64,6 +64,14 @@ const INIT_SHARE: usize = crate::container::consumer::DEFAULT_MAX_BUFFER;
 /// the new track's first sync sample past what was read. A new rendition, a changed sample
 /// entry, or a return that replays media already written fails the export.
 ///
+/// Text renditions in `vtt`, `utf8`, and `transcript` are written as WebVTT tracks (`wvtt`, ISO/IEC
+/// 14496-30), whose samples tile the timeline: one per run of time over which the same cues show,
+/// and an empty one for a run with none. A text track is described from the catalog alone, so it
+/// never holds back the init, and each sample leaves as a fragment of its own once no cue can still
+/// change it, so sparse text never holds back the other tracks' fragments. A text rendition that
+/// joins after the init is ignored rather than failing the export, and other text formats,
+/// TTML included, are not written.
+///
 /// A rendition whose track fails ends alone while another track still reads, and a new
 /// rendition of its medium continues it the same way, under its declared track: a publisher
 /// that loses a source, such as a microphone, lists a replacement under a new name. A new
@@ -82,23 +90,23 @@ pub struct Export<S: Stream> {
 	delay: Delay,
 	fragment_duration: Option<Duration>,
 
-	/// The tracks being read, by rendition name. Before the init a rendition that leaves the
+	/// The tracks being read, by rendition. Before the init a rendition that leaves the
 	/// catalog is dropped; after it, the track moves to `departed` once written out.
-	tracks: HashMap<String, Fmp4Track>,
+	tracks: HashMap<Key, Fmp4Track>,
 
 	/// Renditions that left the catalog after the init, kept out of the polled set so one
 	/// returning reuses its track. A late rendition that wrote nothing is dropped instead,
 	/// so a publisher cycling names holds only what it recorded.
-	departed: HashMap<String, Fmp4Track>,
+	departed: HashMap<Key, Fmp4Track>,
 
 	/// Renditions that joined after the init while a declared track of their medium still
 	/// reads: each waits to continue a declared track of its medium that fails
 	/// ([`Phase::Lost`]), and fails the export once none is left that could.
-	spares: HashMap<String, Rendition>,
+	spares: HashMap<Key, Rendition>,
 
-	/// Failed renditions ignored while still listed: one a spare replaced, or one whose track
-	/// failed before the init described it.
-	retired: HashSet<String>,
+	/// Renditions ignored while still listed: a failed one a spare replaced, one whose track
+	/// failed before the init described it, or a text rendition that joined after the init.
+	retired: HashSet<Key>,
 
 	init: Init,
 
@@ -117,6 +125,9 @@ pub struct Export<S: Stream> {
 	/// fragment. Each track's own numbers still ascend within the shared sequence, which
 	/// is what CMAF asks for.
 	sequence_number: u32,
+
+	/// The samples each track has handed to the caller.
+	stats: super::stats::Export,
 }
 
 /// Where the catalog subscription stands.
@@ -139,15 +150,12 @@ enum Init {
 	/// Fragments cut before the init segment, written right after it in the order they were cut,
 	/// and the [`INIT_WAIT`] deadline, armed at the first frame any source reads.
 	Waiting {
-		queued: VecDeque<(String, Fragment)>,
+		queued: VecDeque<Cut>,
 		deadline: Option<Box<kio::clock::Sleep>>,
 	},
 	/// `first_late` is the first track id the init does not declare, and `queued` the
 	/// fragments cut while it waited, still to go out.
-	Written {
-		first_late: u32,
-		queued: VecDeque<Fragment>,
-	},
+	Written { first_late: u32, queued: VecDeque<Cut> },
 }
 
 impl Init {
@@ -171,13 +179,20 @@ impl Init {
 	/// The init segment went out, declaring every track id below `first_late`.
 	fn write(&mut self, first_late: u32) {
 		if let Init::Waiting { queued, .. } = self {
-			let queued = std::mem::take(queued)
-				.into_iter()
-				.map(|(_, fragment)| fragment)
-				.collect();
+			let queued = std::mem::take(queued);
 			*self = Init::Written { first_late, queued };
 		}
 	}
+}
+
+/// A fragment cut from one track's run of samples, on its way to the caller.
+struct Cut {
+	/// The rendition the samples were read from.
+	key: Key,
+	track_id: u32,
+	/// The samples the fragment carries.
+	samples: u64,
+	fragment: Fragment,
 }
 
 /// One emitted CMAF chunk: the init segment, then media fragments.
@@ -251,6 +266,30 @@ pub struct Fragment {
 enum Rendition {
 	Video(VideoConfig),
 	Audio(AudioConfig),
+	/// In a format [`wvtt::supports`](super::wvtt::supports).
+	Text(TextConfig),
+}
+
+/// The kind of media a track carries, ordered as the init declares them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Medium {
+	Video,
+	Audio,
+	Text,
+}
+
+/// A rendition by medium and name. The medium tells apart renditions of different media sharing
+/// a name, such as English audio and English captions.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Key {
+	medium: Medium,
+	name: String,
+}
+
+impl std::fmt::Display for Key {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(&self.name)
+	}
 }
 
 impl Rendition {
@@ -258,6 +297,7 @@ impl Rendition {
 		match self {
 			Rendition::Video(config) => ExportSource::for_fmp4_video(source, name, config, delay),
 			Rendition::Audio(config) => ExportSource::for_audio(source, name, config, delay),
+			Rendition::Text(config) => ExportSource::for_text(source, name, config, delay),
 		}
 	}
 
@@ -266,11 +306,16 @@ impl Rendition {
 		match self {
 			Rendition::Video(config) => export.reads(source, name, config),
 			Rendition::Audio(config) => export.reads(source, name, config),
+			Rendition::Text(config) => export.reads(source, name, config),
 		}
 	}
 
-	fn is_video(&self) -> bool {
-		matches!(self, Rendition::Video(_))
+	fn medium(&self) -> Medium {
+		match self {
+			Rendition::Video(_) => Medium::Video,
+			Rendition::Audio(_) => Medium::Audio,
+			Rendition::Text(_) => Medium::Text,
+		}
 	}
 
 	/// Whether frames may present out of decode order: what the catalog's `reorder` declares,
@@ -281,7 +326,7 @@ impl Rendition {
 				Some(depth) => depth > 0,
 				None => crate::codec::video::max_reorder(config) > 0,
 			},
-			Rendition::Audio(_) => false,
+			Rendition::Audio(_) | Rendition::Text(_) => false,
 		}
 	}
 
@@ -292,6 +337,8 @@ impl Rendition {
 				Duration::from_secs_f64(1.0 / super::usable_video_framerate(config).unwrap_or(30.0))
 			}
 			Rendition::Audio(config) => super::audio_default_frame(config),
+			// Every text sample states its duration.
+			Rendition::Text(_) => Duration::ZERO,
 		}
 	}
 }
@@ -320,6 +367,24 @@ enum Phase {
 	Departed(Resume),
 	/// [`Export::stop`] ended the read.
 	Stopped,
+}
+
+impl Phase {
+	/// The source signalled end-of-track.
+	fn end(&mut self) {
+		*self = match std::mem::replace(self, Phase::Stopped) {
+			Phase::Reading(subscription) => Phase::Ended(subscription),
+			phase => phase,
+		};
+	}
+
+	/// The track failed: its rendition reads no more, unless a later one of its medium continues it.
+	fn lose(&mut self) {
+		*self = match std::mem::replace(self, Phase::Stopped) {
+			Phase::Reading(subscription) => Phase::Lost(subscription),
+			phase => phase,
+		};
+	}
 }
 
 /// A track's subscription to its rendition.
@@ -423,9 +488,12 @@ struct Fmp4Track {
 
 	buffer: Buffer,
 
-	/// True if this track is video. Its samples are independently decodable only
-	/// at a keyframe; audio samples always are.
-	is_video: bool,
+	/// What the track carries. Video samples are independently decodable only at a keyframe;
+	/// audio and text samples always are.
+	medium: Medium,
+
+	/// Turns a text track's frames into its samples, which never wait in `pending`.
+	text: Option<super::wvtt::Writer>,
 
 	/// True for Opus audio, whose packets carry their duration in the TOC byte.
 	opus: bool,
@@ -460,13 +528,19 @@ impl Fmp4Track {
 		let timescale = match &config {
 			Rendition::Video(config) => catalog_timescale_video(config)?,
 			Rendition::Audio(config) => catalog_timescale_audio(config)?,
+			Rendition::Text(_) => super::wvtt::TIMESCALE.as_u64(),
+		};
+		let text = match &config {
+			Rendition::Text(config) => Some(super::wvtt::Writer::new(&config.format)?),
+			_ => None,
 		};
 		Ok(Self {
 			phase: Phase::Reading(Subscription {
 				source,
 				described: false,
 			}),
-			is_video: config.is_video(),
+			medium: config.medium(),
+			text,
 			opus: matches!(&config, Rendition::Audio(config) if matches!(config.codec, AudioCodec::Opus)),
 			default_frame: config.default_frame(),
 			config,
@@ -520,18 +594,12 @@ impl Fmp4Track {
 
 	/// The source signalled end-of-track.
 	fn end(&mut self) {
-		self.phase = match std::mem::replace(&mut self.phase, Phase::Stopped) {
-			Phase::Reading(subscription) => Phase::Ended(subscription),
-			phase => phase,
-		};
+		self.phase.end();
 	}
 
 	/// The track failed: its rendition reads no more, unless a later one of its medium continues it.
 	fn lose(&mut self) {
-		self.phase = match std::mem::replace(&mut self.phase, Phase::Stopped) {
-			Phase::Reading(subscription) => Phase::Lost(subscription),
-			phase => phase,
-		};
+		self.phase.lose();
 	}
 
 	fn lost(&self) -> bool {
@@ -549,8 +617,11 @@ impl Fmp4Track {
 
 	/// Apply a newer catalog entry for the same rendition.
 	fn reconfigure(&mut self, name: &str, config: Rendition) -> Result<()> {
-		if config.is_video() != self.is_video {
+		if config.medium() != self.medium {
 			return Err(Error::TrackChanged(name.to_string()).into());
+		}
+		if let (Rendition::Text(config), Some(text)) = (&config, &mut self.text) {
+			text.reformat(&config.format)?;
 		}
 		if let (Rendition::Video(video), Some(subscription)) = (&config, self.subscription_mut())
 			&& !subscription.source.note_catalog(video)
@@ -560,6 +631,79 @@ impl Fmp4Track {
 		self.default_frame = config.default_frame();
 		self.config = config;
 		self.describe(name)
+	}
+
+	/// Read a text track until it makes a sample, which goes out as a fragment of its own: it
+	/// states its duration, so nothing read later changes it. Once the track reads no more, ended
+	/// or failed, the samples its cues reach are written out.
+	///
+	/// Returns the error a failed track ended with, which fails the rendition alone: its source
+	/// was lost or unreadable, or a frame its format refuses.
+	fn read_text(&mut self, waiter: &kio::Waiter, waiting: bool) -> Result<Option<crate::Error>> {
+		let Self {
+			text: Some(text),
+			phase,
+			buffer,
+			held,
+			..
+		} = self
+		else {
+			return Ok(None);
+		};
+		// A failure goes back around to write the first held sample now: the export may have
+		// nothing else left to wake it.
+		let mut failed = None;
+		loop {
+			if let Some(sample) = text.next(!matches!(phase, Phase::Reading(_)))? {
+				if waiting {
+					*held += crate::container::consumer::frame_cost(&sample);
+				}
+				buffer.push(sample);
+				buffer.close();
+				return Ok(failed);
+			}
+			let Phase::Reading(subscription) = phase else {
+				return Ok(failed);
+			};
+			// Any failure reading captions ends only their track, like a frame its format refuses.
+			let event = match subscription.source.poll_event(waiter) {
+				Poll::Ready(Err(err)) => {
+					if !subscription.source.lost() {
+						subscription.source.stop();
+					}
+					phase.lose();
+					failed = Some(err);
+					continue;
+				}
+				Poll::Ready(Ok(event)) => Poll::Ready(event),
+				Poll::Pending => Poll::Pending,
+			};
+			let decoded = match event {
+				Poll::Ready(Some(Event::Frame { frame, .. })) => text.decode(&frame),
+				Poll::Ready(Some(Event::FrameEnd { end, .. })) => text.end(end),
+				Poll::Ready(Some(Event::GroupEnd | Event::Cut { .. })) => {
+					text.group_end();
+					Ok(())
+				}
+				Poll::Ready(None) => {
+					phase.end();
+					Ok(())
+				}
+				Poll::Pending => return Ok(None),
+			};
+			if let Err(err) = decoded {
+				if let Phase::Reading(subscription) = phase {
+					subscription.source.stop();
+				}
+				phase.lose();
+				failed = Some(err);
+			}
+		}
+	}
+
+	/// Whether the track holds media still to write.
+	fn holds(&self) -> bool {
+		self.pending.is_some() || !self.buffer.is_empty() || self.text.as_ref().is_some_and(super::wvtt::Writer::holds)
 	}
 
 	/// End what the rendition read from the track it moved off: the frame read ahead is
@@ -634,7 +778,7 @@ impl Fmp4Track {
 					let trak = super::synthesize_video_trak(self.track_id, self.timescale, &config, description)?;
 					return Ok(Some(Declaration::synthesized(trak)));
 				}
-				Container::Unknown(unknown) => return Err(crate::Error::unsupported_container(unknown)),
+				other => return Err(crate::Error::unsupported_container(other)),
 			},
 			Rendition::Audio(config) => match &config.container {
 				Container::Cmaf { init, .. } => init,
@@ -644,8 +788,13 @@ impl Fmp4Track {
 					declaration.provisional = matches!(config.codec, AudioCodec::Opus) && config.description.is_none();
 					return Ok(Some(declaration));
 				}
-				Container::Unknown(unknown) => return Err(crate::Error::unsupported_container(unknown)),
+				other => return Err(crate::Error::unsupported_container(other)),
 			},
+			// Text needs no codec configuration, so it is described at once.
+			Rendition::Text(config) => {
+				let trak = super::wvtt::trak(self.track_id, config);
+				return Ok(Some(Declaration::synthesized(trak)));
+			}
 		};
 
 		let mut ftyp = None;
@@ -737,6 +886,7 @@ impl<S: Stream> Export<S> {
 			late: false,
 			next_track_id: 1,
 			sequence_number: 1,
+			stats: Default::default(),
 		}
 	}
 
@@ -744,7 +894,9 @@ impl<S: Stream> Export<S> {
 	/// starts, and [`Delay::max`] how late a group may fall before it is skipped.
 	///
 	/// See [`Consumer`](crate::container::Consumer) for the per-track start and skip behavior.
-	/// Defaults to zero for both (start at the live edge, skip aggressively).
+	/// Defaults to a zero max with min unset, which starts at the live edge and skips
+	/// aggressively. An unset min starts as far back as the max reaches, so a nonzero max
+	/// alone starts up to that far behind the live edge; set the min too to start nearer.
 	pub fn with_delay(mut self, delay: Delay) -> Self {
 		self.delay = delay;
 		self
@@ -790,6 +942,12 @@ impl<S: Stream> Export<S> {
 		for track in self.tracks.values_mut() {
 			track.phase = Phase::Stopped;
 		}
+	}
+
+	/// The samples each track has written so far, counting only fragments already returned.
+	/// Cheap enough to poll per chunk.
+	pub fn stats(&self) -> super::stats::Export {
+		self.stats.clone()
 	}
 
 	/// The `trak` and `trex` declaring `track_id`, once the track could be described.
@@ -859,15 +1017,21 @@ impl<S: Stream> Export<S> {
 			// track that holds its share parks instead.
 			let waiting = !self.init.written();
 			let mut lost = Vec::new();
-			for (name, track) in &mut self.tracks {
+			for (key, track) in &mut self.tracks {
 				if track.pending.is_some() || track.buffer.is_closed() || (waiting && track.held >= INIT_SHARE) {
+					continue;
+				}
+				if track.text.is_some() {
+					if let Some(err) = track.read_text(waiter, waiting)? {
+						lost.push((key.clone(), err));
+					}
 					continue;
 				}
 				while let Phase::Reading(subscription) = &mut track.phase {
 					let event = match subscription.source.poll_event(waiter) {
 						Poll::Ready(Err(err)) if subscription.source.lost() => {
 							track.lose();
-							lost.push((name.clone(), err));
+							lost.push((key.clone(), err));
 							break;
 						}
 						event => event?,
@@ -876,7 +1040,7 @@ impl<S: Stream> Export<S> {
 						Poll::Ready(Some(Event::Frame { frame, .. })) => {
 							// A keyframe may carry new parameter sets, so check it still matches.
 							if !track.described() || frame.keyframe {
-								track.describe(name)?;
+								track.describe(&key.name)?;
 								if !track.described() {
 									continue;
 								}
@@ -888,7 +1052,7 @@ impl<S: Stream> Export<S> {
 							break;
 						}
 						Poll::Ready(Some(Event::FrameEnd { end, .. })) => {
-							if track.is_video
+							if track.medium == Medium::Video
 								&& let Some(last) = track.buffer.last_mut()
 								&& last.duration.is_none()
 							{
@@ -917,8 +1081,8 @@ impl<S: Stream> Export<S> {
 				}
 			}
 			let mut continued = false;
-			for (name, err) in lost {
-				continued |= self.survive(&name, err)?;
+			for (key, err) in lost {
+				continued |= self.survive(&key, err)?;
 			}
 			// A track that ended may have been the last a spare could continue. A continued track's
 			// new source is read before parking, since nothing else would wake the export for it.
@@ -951,18 +1115,18 @@ impl<S: Stream> Export<S> {
 					return Poll::Ready(Err(Error::TrackUndescribed(self.undescribed()).into()));
 				}
 			} else if let Init::Written { queued, .. } = &mut self.init
-				&& let Some(fragment) = queued.pop_front()
+				&& let Some(cut) = queued.pop_front()
 			{
-				return Poll::Ready(Ok(Some(Chunk::Fragment(fragment))));
+				return Poll::Ready(Ok(Some(self.write(cut))));
 			}
 
 			// 4. A closed group is complete even when the track remains live. Emit it
 			// (or an ended track's tail) once no other track holds earlier content.
-			if let Some(name) = self.completed_fragment() {
-				let track = self.tracks.get_mut(&name).unwrap();
+			if let Some(key) = self.completed_fragment() {
+				let track = self.tracks.get_mut(&key).unwrap();
 				let batch = track.buffer.take().unwrap();
-				let fragment = emit_fragment(&name, track, &mut self.sequence_number, batch, None)?;
-				if let Some(chunk) = self.deliver(name, fragment) {
+				let cut = emit_fragment(&key, track, &mut self.sequence_number, batch, None)?;
+				if let Some(chunk) = self.deliver(cut) {
 					return Poll::Ready(Ok(Some(chunk)));
 				}
 				continue;
@@ -974,27 +1138,27 @@ impl<S: Stream> Export<S> {
 			let chosen = self
 				.tracks
 				.iter()
-				.filter_map(|(name, t)| {
+				.filter_map(|(key, t)| {
 					let f = t.pending.as_ref()?;
-					Some((crate::container::time(f.timestamp)?, !t.is_video, name.clone()))
+					Some((crate::container::time(f.timestamp)?, key.clone()))
 				})
 				.min()
-				.map(|(_, _, name)| name);
+				.map(|(_, key)| key);
 
-			if let Some(name) = chosen {
+			if let Some(key) = chosen {
 				let frag = self.fragment_duration;
-				let track = self.tracks.get_mut(&name).unwrap();
+				let track = self.tracks.get_mut(&key).unwrap();
 				let frame = track.pending.take().unwrap();
 				// A zero cap emits one sample at a time. Unknown video duration still
 				// needs a successor timestamp or endpoint before it can be encoded.
-				let fragment = if frag == Some(Duration::ZERO) {
+				let cut = if frag == Some(Duration::ZERO) {
 					if let Some(batch) = track.buffer.take() {
 						// A catalog change can leave buffered frames behind. Drain them
 						// first and retry this frame on the next poll.
-						let fragment = emit_fragment(&name, track, &mut self.sequence_number, batch, Some(&frame))?;
+						let cut = emit_fragment(&key, track, &mut self.sequence_number, batch, Some(&frame))?;
 						track.pending = Some(frame);
-						fragment
-					} else if track.is_video && frame.duration.is_none() {
+						cut
+					} else if track.medium == Medium::Video && frame.duration.is_none() {
 						track.buffer.push(frame);
 						continue;
 					} else {
@@ -1002,20 +1166,20 @@ impl<S: Stream> Export<S> {
 							independent: frame.keyframe,
 							frames: vec![frame],
 						};
-						emit_fragment(&name, track, &mut self.sequence_number, batch, None)?
+						emit_fragment(&key, track, &mut self.sequence_number, batch, None)?
 					}
 				} else if should_flush(&track.buffer, &frame, frag) {
 					let batch = track.buffer.take().unwrap();
-					let fragment = emit_fragment(&name, track, &mut self.sequence_number, batch, Some(&frame))?;
+					let cut = emit_fragment(&key, track, &mut self.sequence_number, batch, Some(&frame))?;
 					// The flushed run is done; the incoming frame opens the next buffer.
 					track.buffer.push(frame);
-					fragment
+					cut
 				} else {
 					track.buffer.push(frame);
 					// Frame appended to buffer; go round again to look for more work or a flush.
 					continue;
 				};
-				if let Some(chunk) = self.deliver(name, fragment) {
+				if let Some(chunk) = self.deliver(cut) {
 					return Poll::Ready(Ok(Some(chunk)));
 				}
 				continue;
@@ -1028,18 +1192,18 @@ impl<S: Stream> Export<S> {
 			let flushable = self
 				.tracks
 				.iter()
-				.filter_map(|(name, t)| {
+				.filter_map(|(key, t)| {
 					let first = crate::container::time(t.buffer.first()?.timestamp)?;
-					(t.finished() || t.buffer.is_closed()).then(|| (first, !t.is_video, name.clone()))
+					(t.finished() || t.buffer.is_closed()).then(|| (first, key.clone()))
 				})
 				.min()
-				.map(|(_, _, name)| name);
+				.map(|(_, key)| key);
 
-			if let Some(name) = flushable {
-				let track = self.tracks.get_mut(&name).unwrap();
+			if let Some(key) = flushable {
+				let track = self.tracks.get_mut(&key).unwrap();
 				let batch = track.buffer.take().unwrap();
-				let fragment = emit_fragment(&name, track, &mut self.sequence_number, batch, None)?;
-				if let Some(chunk) = self.deliver(name, fragment) {
+				let cut = emit_fragment(&key, track, &mut self.sequence_number, batch, None)?;
+				if let Some(chunk) = self.deliver(cut) {
 					return Poll::Ready(Ok(Some(chunk)));
 				}
 				continue;
@@ -1059,14 +1223,22 @@ impl<S: Stream> Export<S> {
 
 	/// Hand a fragment to the caller, or queue it behind the init segment that has yet
 	/// to go out.
-	fn deliver(&mut self, name: String, fragment: Fragment) -> Option<Chunk> {
+	fn deliver(&mut self, cut: Cut) -> Option<Chunk> {
 		match &mut self.init {
-			Init::Written { .. } => Some(Chunk::Fragment(fragment)),
+			Init::Written { .. } => Some(self.write(cut)),
 			Init::Waiting { queued, .. } => {
-				queued.push_back((name, fragment));
+				queued.push_back(cut);
 				None
 			}
 		}
+	}
+
+	/// Hand a fragment to the caller, counting its samples as written.
+	fn write(&mut self, cut: Cut) -> Chunk {
+		let row = self.stats.tracks.entry(cut.track_id).or_default();
+		row.rendition = cut.key.name;
+		row.samples += cut.samples;
+		Chunk::Fragment(cut.fragment)
 	}
 
 	/// The renditions holding up the init segment, by name.
@@ -1075,29 +1247,29 @@ impl<S: Stream> Export<S> {
 			.tracks
 			.iter()
 			.filter(|(_, track)| !track.described())
-			.map(|(name, _)| name.clone())
+			.map(|(key, _)| key.name.clone())
 			.collect();
 		names.sort();
 		names
 	}
 
 	/// The earliest completed group or ended track tail, if no track holds earlier content.
-	fn completed_fragment(&self) -> Option<String> {
+	fn completed_fragment(&self) -> Option<Key> {
 		let earliest = self.tracks.values().filter_map(Fmp4Track::next_start).min()?;
 		self.tracks
 			.iter()
-			.filter_map(|(name, track)| {
+			.filter_map(|(key, track)| {
 				let first = crate::container::time(track.buffer.first()?.timestamp)?;
 				// A stopped track's pending frame joins its buffer first.
 				let complete = (track.finished() && track.pending.is_none())
 					|| track.buffer.is_closed()
 					|| (self.fragment_duration == Some(Duration::ZERO)
 						&& track.buffer.last().is_some_and(|frame| frame.duration.is_some()));
-				complete.then_some((first, !track.is_video, name))
+				complete.then_some((first, key))
 			})
-			.filter(|(start, _, _)| *start <= earliest)
+			.filter(|(start, _)| *start <= earliest)
 			.min()
-			.map(|(_, _, name)| name.clone())
+			.map(|(_, key)| key.clone())
 	}
 
 	fn update_catalog(&mut self, catalog: &Catalog) -> Result<()> {
@@ -1112,6 +1284,9 @@ impl<S: Stream> Export<S> {
 			.audio
 			.renditions
 			.retain(|name, config| crate::catalog::hang::supported(name, &config.container));
+		catalog.text.renditions.retain(|name, config| {
+			super::wvtt::supports(&config.format) && crate::catalog::hang::supported_text(name, &config.container)
+		});
 		self.source.retain_selectable(&mut catalog);
 
 		let video = catalog
@@ -1124,45 +1299,58 @@ impl<S: Stream> Export<S> {
 			.renditions
 			.into_iter()
 			.map(|(name, config)| (name, Rendition::Audio(config)));
+		let text = catalog
+			.text
+			.renditions
+			.into_iter()
+			.map(|(name, config)| (name, Rendition::Text(config)));
 
 		let mut active = HashSet::new();
 		let mut listed = HashSet::new();
 		let mut spares = HashMap::new();
-		for (name, config) in video.chain(audio) {
-			// A name used by both a video and an audio rendition is the video one.
-			if active.contains(&name) || !listed.insert(name.clone()) || self.retired.contains(&name) {
+		for (name, config) in video.chain(audio).chain(text) {
+			let key = Key {
+				medium: config.medium(),
+				name,
+			};
+			let name = &key.name;
+			listed.insert(key.clone());
+			if self.retired.contains(&key) {
 				continue;
 			}
-			if !self.tracks.contains_key(&name)
-				&& !self.departed.contains_key(&name)
-				&& self.init.written()
-				&& !self.late
+			if !self.tracks.contains_key(&key) && !self.departed.contains_key(&key) && self.init.written() && !self.late
 			{
-				if !self.spares.contains_key(&name) {
+				// Text is no medium a spare continues, and a late one is not worth failing for.
+				if config.medium() == Medium::Text {
+					tracing::warn!(track = %name, "text rendition joined after the init; ignoring it");
+					self.retired.insert(key);
+					continue;
+				}
+				if !self.spares.contains_key(&key) {
 					tracing::warn!(track = %name, "rendition joined after the init; it waits to continue a failed one");
 				}
-				spares.insert(name, config);
+				spares.insert(key, config);
 				continue;
 			}
-			if !self.tracks.contains_key(&name)
-				&& let Some(track) = self.departed.remove(&name)
+			if !self.tracks.contains_key(&key)
+				&& let Some(track) = self.departed.remove(&key)
 			{
-				self.tracks.insert(name.clone(), track);
+				self.tracks.insert(key.clone(), track);
 			}
 			let moved = self
 				.tracks
-				.get(&name)
+				.get(&key)
 				.and_then(Fmp4Track::subscription)
-				.is_some_and(|subscription| !config.read_by(&subscription.source, &self.source, &name));
+				.is_some_and(|subscription| !config.read_by(&subscription.source, &self.source, name));
 			// Before the init nothing of a moved rendition went out, so it starts over as a new one.
 			if moved && let Init::Waiting { queued, .. } = &mut self.init {
-				self.tracks.remove(&name);
-				queued.retain(|(queued, _)| *queued != name);
+				self.tracks.remove(&key);
+				queued.retain(|cut| cut.key != key);
 			}
-			match self.tracks.get_mut(&name) {
-				Some(track) if track.subscription().is_some() && !moved => track.reconfigure(&name, config)?,
+			match self.tracks.get_mut(&key) {
+				Some(track) if track.subscription().is_some() && !moved => track.reconfigure(name, config)?,
 				Some(track) => {
-					let Some(source) = config.subscribe(&self.source, &name, self.delay)? else {
+					let Some(source) = config.subscribe(&self.source, name, self.delay)? else {
 						continue;
 					};
 					// The publisher still caches the group the rendition left on, which a fresh
@@ -1176,21 +1364,21 @@ impl<S: Stream> Export<S> {
 						Phase::Departed(resume) => source.resuming(&resume),
 						Phase::Stopped => source,
 					};
-					track.rejoin(&name, config, source)?;
+					track.rejoin(name, config, source)?;
 				}
 				None => {
 					// Subscribe via ExportSource, which applies any per-codec transform
 					// (Annex-B → length-prefixed) at pull time.
-					let Some(source) = config.subscribe(&self.source, &name, self.delay)? else {
+					let Some(source) = config.subscribe(&self.source, name, self.delay)? else {
 						continue;
 					};
 					let mut track = Fmp4Track::new(source, config, self.next_track_id)?;
 					self.next_track_id += 1;
-					track.describe(&name)?;
-					self.tracks.insert(name.clone(), track);
+					track.describe(name)?;
+					self.tracks.insert(key.clone(), track);
 				}
 			}
-			active.insert(name);
+			active.insert(key);
 		}
 
 		match &mut self.init {
@@ -1198,32 +1386,32 @@ impl<S: Stream> Export<S> {
 				// The init declared these tracks, so keep them for a rendition that returns.
 				// Ending the subscription writes out what was already read. A failed track stays
 				// for a spare to continue, which may join as its rendition leaves.
-				for (name, track) in &mut self.tracks {
-					if !active.contains(name) && !track.lost() {
+				for (key, track) in &mut self.tracks {
+					if !active.contains(key) && !track.lost() {
 						track.depart();
 					}
 				}
 				// A departed track still holding media waits for the next catalog to move.
-				let drained = self.tracks.extract_if(|_, track| {
-					track.subscription().is_none() && track.pending.is_none() && track.buffer.is_empty()
-				});
-				for (name, track) in drained {
+				let drained = self
+					.tracks
+					.extract_if(|_, track| track.subscription().is_none() && !track.holds());
+				for (key, track) in drained {
 					if track.written.is_some() || track.track_id < *first_late {
-						self.departed.insert(name, track);
+						self.departed.insert(key, track);
 					}
 				}
 			}
 			Init::Waiting { queued, .. } => {
-				self.tracks.retain(|name, _| active.contains(name));
-				queued.retain(|(name, _)| active.contains(name));
+				self.tracks.retain(|key, _| active.contains(key));
+				queued.retain(|cut| active.contains(&cut.key));
 			}
 		}
-		self.retired.retain(|name| listed.contains(name));
+		self.retired.retain(|key| listed.contains(key));
 		self.spares = spares;
 		self.settle_spares().map(|_| ())
 	}
 
-	/// Whether the export outlives the failure of track `name`, which ended it.
+	/// Whether the export outlives the failure of the track under `key`, which ended it.
 	///
 	/// A spare of its medium continues it at once. Otherwise, while another track still reads,
 	/// only that rendition ends: a publisher that loses a source, such as a microphone, may list
@@ -1231,26 +1419,37 @@ impl<S: Stream> Export<S> {
 	/// export's, as before.
 	///
 	/// Returns whether a spare continued a track, whose new source has yet to be polled.
-	fn survive(&mut self, name: &str, err: crate::Error) -> Result<bool> {
+	fn survive(&mut self, key: &Key, err: crate::Error) -> Result<bool> {
 		// Before the init a track that could not be described declares nothing, and its rendition
 		// is not read again while the publisher keeps it listed.
 		if !self.init.written()
-			&& let Some(track) = self.tracks.get(name)
+			&& let Some(track) = self.tracks.get(key)
 			&& !track.described()
 		{
-			self.tracks.remove(name);
-			self.retired.insert(name.to_string());
+			self.tracks.remove(key);
+			self.retired.insert(key.clone());
 		}
 		let continued = self.settle_spares()?;
-		if !self
+		// Captions never cost the media, even the last fragment as it ends, nor carry the export
+		// alone once the media fails: a text track's failure fails only an export without media,
+		// and a media track's once no media still reads.
+		let media = |track: &&Fmp4Track| track.medium != Medium::Text;
+		let reading = |track: &Fmp4Track| matches!(track.phase, Phase::Reading(_));
+		// Media written out and departed from the catalog is media all the same.
+		let recorded = self
 			.tracks
 			.values()
-			.any(|track| matches!(track.phase, Phase::Reading(_)))
-		{
+			.chain(self.departed.values())
+			.any(|track| media(&track));
+		let fatal = match key.medium {
+			Medium::Text => !recorded && !self.tracks.values().any(reading),
+			Medium::Video | Medium::Audio => !self.tracks.values().filter(media).any(reading),
+		};
+		if fatal {
 			return Err(err);
 		}
-		if self.tracks.get(name).is_some_and(Fmp4Track::lost) {
-			tracing::warn!(track = name, %err, "rendition failed; the export keeps its other media");
+		if self.tracks.get(key).is_some_and(Fmp4Track::lost) {
+			tracing::warn!(track = %key, %err, "rendition failed; the export keeps its other media");
 		}
 		Ok(continued)
 	}
@@ -1262,13 +1461,13 @@ impl<S: Stream> Export<S> {
 	/// spare with none of these is a new rendition the init never declared, which fails the
 	/// export. Returns whether a spare continued a track, whose new source has yet to be polled.
 	fn settle_spares(&mut self) -> Result<bool> {
-		let mut names: Vec<String> = self.spares.keys().cloned().collect();
-		names.sort();
+		let mut keys: Vec<Key> = self.spares.keys().cloned().collect();
+		keys.sort();
 		let mut continued = false;
-		for name in names {
-			let is_video = self.spares[&name].is_video();
-			let medium = |track: &Fmp4Track| track.is_video == is_video;
-			let pick = |tracks: &HashMap<String, Fmp4Track>, phase: fn(&Phase) -> bool| {
+		for key in keys {
+			let of = key.medium;
+			let medium = |track: &Fmp4Track| track.medium == of;
+			let pick = |tracks: &HashMap<Key, Fmp4Track>, phase: fn(&Phase) -> bool| {
 				tracks
 					.iter()
 					.filter(|(_, track)| medium(track) && phase(&track.phase))
@@ -1282,18 +1481,18 @@ impl<S: Stream> Export<S> {
 				.any(|track| medium(track) && matches!(track.phase, Phase::Reading(_)));
 			let lost = pick(&self.tracks, |phase| matches!(phase, Phase::Lost(_)));
 			let track = match lost {
-				Some(key) => self.tracks.remove(&key).map(|track| (key, track)),
+				Some(previous) => self.tracks.remove(&previous).map(|track| (previous, track)),
 				None if reading => continue,
 				None => match pick(&self.tracks, |phase| matches!(phase, Phase::Departed(_))) {
-					Some(key) => self.tracks.remove(&key).map(|track| (key, track)),
-					None => pick(&self.departed, |_| true).and_then(|key| self.departed.remove_entry(&key)),
+					Some(previous) => self.tracks.remove(&previous).map(|track| (previous, track)),
+					None => pick(&self.departed, |_| true).and_then(|previous| self.departed.remove_entry(&previous)),
 				},
 			};
 			let Some((previous, mut track)) = track else {
-				return Err(Error::TrackAdded(name).into());
+				return Err(Error::TrackAdded(key.name).into());
 			};
-			let config = self.spares.remove(&name).expect("a listed spare");
-			let Some(source) = config.subscribe(&self.source, &name, self.delay)? else {
+			let config = self.spares.remove(&key).expect("a listed spare");
+			let Some(source) = config.subscribe(&self.source, &key.name, self.delay)? else {
 				// The catalog entry names no track to read, so the declared track stays as it was.
 				match track.phase {
 					Phase::Departed(_) if track.subscription().is_none() && track.buffer.is_empty() => {
@@ -1311,10 +1510,10 @@ impl<S: Stream> Export<S> {
 				Phase::Departed(resume) => source.resuming(&resume),
 				_ => unreachable!("picked a lost or departed track"),
 			};
-			tracing::info!(track = %name, replaces = %previous, "continuing a declared rendition");
+			tracing::info!(track = %key, replaces = %previous, "continuing a declared rendition");
 			track.moved();
-			track.rejoin(&name, config, source)?;
-			self.tracks.insert(name, track);
+			track.rejoin(&key.name, config, source)?;
+			self.tracks.insert(key, track);
 			continued = true;
 		}
 		Ok(continued)
@@ -1327,12 +1526,9 @@ impl<S: Stream> Export<S> {
 			let buffered = track.buffer.batch().into_iter().flat_map(|batch| &batch.frames);
 			buffered.chain(&track.pending)
 		});
-		let queued = match &self.init {
-			Init::Waiting { queued, .. } => queued.iter().map(|(_, fragment)| fragment).collect::<Vec<_>>(),
-			Init::Written { queued, .. } => queued.iter().collect(),
-		};
+		let (Init::Waiting { queued, .. } | Init::Written { queued, .. }) = &self.init;
 		frames.map(|frame| frame.payload.len()).sum::<usize>()
-			+ queued.iter().map(|fragment| fragment.data.len()).sum::<usize>()
+			+ queued.iter().map(|cut| cut.fragment.data.len()).sum::<usize>()
 	}
 
 	/// True once every track can be described, so the merged init segment can be built.
@@ -1344,7 +1540,7 @@ impl<S: Stream> Export<S> {
 	/// the order its renditions joined.
 	fn build_init(&self) -> Result<Bytes> {
 		let mut tracks: Vec<&Fmp4Track> = self.tracks.values().collect();
-		tracks.sort_by_key(|track| (!track.is_video, track.track_id));
+		tracks.sort_by_key(|track| (track.medium, track.track_id));
 
 		let mut traks = Vec::new();
 		let mut trexs = Vec::new();
@@ -1467,10 +1663,10 @@ fn encode_fragment(
 		track_id: track.track_id,
 		timescale,
 		sequence_number: *sequence_number,
-		kind: if track.is_video {
-			super::Kind::Video
-		} else {
-			super::Kind::Audio
+		// Text, like audio, carries only sync samples.
+		kind: match track.medium {
+			Medium::Video => super::Kind::Video,
+			Medium::Audio | Medium::Text => super::Kind::Audio,
 		},
 	};
 	let (data, decode_end) = super::encode_at(info, base_dts, &frames)?;
@@ -1485,12 +1681,12 @@ fn encode_fragment(
 /// wrote. A keyframe presents after every frame decoded before it, so only a source that
 /// went back in time breaks this, such as a resubscription replaying cached groups.
 fn emit_fragment(
-	name: &str,
+	key: &Key,
 	track: &mut Fmp4Track,
 	sequence_number: &mut u32,
 	batch: Batch,
 	successor: Option<&Frame>,
-) -> Result<Fragment> {
+) -> Result<Cut> {
 	let Batch {
 		mut frames,
 		independent,
@@ -1498,14 +1694,14 @@ fn emit_fragment(
 	apply_codec_durations(&mut frames, track.opus);
 	// A run that starts or ends inside a GOP sees only part of its reordering.
 	let partial = !independent || successor.is_some_and(|next| !next.keyframe);
-	// Every audio sample is independently decodable, so every audio fragment is
+	// Every audio and text sample is independently decodable, so every such fragment is
 	// independent; video is only when its buffer opened on a keyframe (a GOP boundary).
-	let independent = !track.is_video || independent;
+	let independent = track.medium != Medium::Video || independent;
 	if let (Some(first), Some(written)) = (frames.first(), track.written) {
 		let start = Duration::try_from(first.timestamp)?;
 		if independent && start <= written {
 			return Err(Error::TrackRewound {
-				track: name.to_string(),
+				track: key.name.clone(),
 				start,
 				written,
 			}
@@ -1523,11 +1719,17 @@ fn emit_fragment(
 	};
 	infer_missing_durations(&mut frames, successor, track.default_frame, timescale, run)?;
 	let duration = fragment_duration(&frames, track.default_frame, timescale)?;
+	let samples = frames.len() as u64;
 	let data = encode_fragment(track, sequence_number, frames, independent)?;
-	Ok(Fragment {
-		data,
-		independent,
-		duration,
+	Ok(Cut {
+		key: key.clone(),
+		track_id: track.track_id,
+		samples,
+		fragment: Fragment {
+			data,
+			independent,
+			duration,
+		},
 	})
 }
 
@@ -1732,7 +1934,7 @@ pub(crate) fn catalog_timescale_video(config: &VideoConfig) -> Result<u64> {
 		Container::Loc | Container::Legacy | Container::Raw | Container::Cts => {
 			crate::container::fmp4::default_video_timescale(config)
 		}
-		Container::Unknown(unknown) => return Err(crate::Error::unsupported_container(unknown)),
+		other => return Err(crate::Error::unsupported_container(other)),
 	})
 }
 
@@ -1740,7 +1942,7 @@ pub(crate) fn catalog_timescale_audio(config: &hang::catalog::AudioConfig) -> Re
 	Ok(match &config.container {
 		Container::Cmaf { init, .. } => parse_timescale_from_init(init).unwrap_or(config.sample_rate as u64),
 		Container::Loc | Container::Legacy | Container::Raw | Container::Cts => config.sample_rate as u64,
-		Container::Unknown(unknown) => return Err(crate::Error::unsupported_container(unknown)),
+		other => return Err(crate::Error::unsupported_container(other)),
 	})
 }
 

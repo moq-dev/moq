@@ -5,18 +5,19 @@
 //! settled only what its subscription owed, not what a later reader asks for.
 
 use crate::support;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
 use moq_net::track::Subscription;
-use moq_net::{Timestamp, Version, group, origin, track};
+use moq_net::{Timestamp, Version, origin, track};
 use support::harness::{MockConnectOptions, connect_mock};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 #[kio::test]
 async fn a_finished_copy_reads_back_what_it_evicted() {
-	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07-wip"] {
+	for version in ["moq-lite-07"] {
 		for during_tail in [true, false] {
 			read_back(version.parse().unwrap(), during_tail).await;
 		}
@@ -41,15 +42,17 @@ async fn read_back(version: Version, during_tail: bool) {
 		.create_track(
 			"video",
 			track::Info::default()
-				.with_timescale(moq_net::Timescale::MILLI)
+				.with_timescale(moq_net::Timescale::SECOND)
 				.with_max_age(None),
 		)
 		.unwrap();
 	broadcast.announce().unwrap();
 	let write = |start: u64| {
-		let mut group = track.create_group(group::Info { start }).unwrap();
-		group
-			.write_frame(Timestamp::from_millis(start * 1000).unwrap(), &b"x"[..])
+		let group = track
+			.append_group(Frame::new(
+				Timestamp::new(start, moq_net::Timescale::SECOND).unwrap(),
+				&b"x"[..],
+			))
 			.unwrap();
 		group.finish().unwrap()
 	};
@@ -95,7 +98,7 @@ async fn read_back(version: Version, during_tail: bool) {
 	kio::clock::sleep(moq_net::cache::DEFAULT_EXPIRY * 2 + Duration::from_secs(2)).await;
 	// Lite-05/06 carry the name's datagrams on the copy's subscription, so they end as the
 	// copy finishes.
-	let mut datagrams = match version.as_str() != "moq-lite-07-wip" {
+	let mut datagrams = match version.as_str() != "moq-lite-07" {
 		true => {
 			let datagrams = remote.datagrams("video").unwrap();
 			kio::clock::timeout(TIMEOUT, datagrams.info())
@@ -248,7 +251,7 @@ enum Ask {
 /// The copy receives groups 0 to 20 s, five seconds apart, and expires all but the newest.
 /// The publisher then finishes the track after one more, and a reader asks for time 18 s.
 async fn place_time(ask: Ask) {
-	let version: Version = "moq-lite-07-wip".parse().unwrap();
+	let version: Version = "moq-lite-07".parse().unwrap();
 	let mut config = origin::Config::new(std::num::NonZeroU64::new(1).unwrap());
 	config.proxy = true;
 	config.pool = moq_net::cache::Pool::unbounded();
@@ -268,8 +271,7 @@ async fn place_time(ask: Ask) {
 	// Each group starts at its own media time, and appending skips the keys between.
 	let write = |seconds: u64| {
 		let start = Timestamp::from_millis(seconds * 1000).unwrap();
-		let mut group = track.append_group(start).unwrap();
-		group.write_frame(start, &b"x"[..]).unwrap();
+		let group = track.append_group(Frame::new(start, &b"x"[..])).unwrap();
 		group.finish().unwrap()
 	};
 

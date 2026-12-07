@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail};
 use gst::glib;
 use gst::prelude::*;
 use gst::subclass::prelude::*;
+use moq_mux::catalog::Stream as _;
 use tokio::sync::{oneshot, watch};
 
 static CAT: LazyLock<gst::DebugCategory> =
@@ -122,7 +123,7 @@ struct SessionController {
 	shutdown: watch::Sender<bool>,
 	join: tokio::task::JoinHandle<()>,
 	/// The reconnecting connection, held so [`stop`](Self::stop) can end it and wait for it to close.
-	connection: moq_tokio::Connection,
+	connection: moq_tokio::Connecting,
 	/// The client behind `connection`, closed by [`stop`](Self::stop) so the close reaches the
 	/// relay before `gst-launch` exits rather than leaving it to time the connection out.
 	client: moq_tokio::Client,
@@ -143,7 +144,7 @@ impl SessionController {
 	/// Run `session` as this element's session task, reporting its error on the bus.
 	fn spawn<F, Fut>(
 		client: moq_tokio::Client,
-		connection: moq_tokio::Connection,
+		connection: moq_tokio::Connecting,
 		element: glib::WeakRef<super::MoqSrc>,
 		session: F,
 	) -> Self
@@ -157,7 +158,7 @@ impl SessionController {
 		let join = RUNTIME.spawn(STREAMING.scope(element.clone(), async move {
 			let result = task.await;
 			// A session that ends on its own releases the transport now rather than at stop.
-			task_connection.abort(moq_net::Error::Cancel);
+			task_connection.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 			// Stopping cuts the session short, which is not a failure.
 			if let Err(err) = result
 				&& !*shutdown_rx.borrow()
@@ -214,8 +215,9 @@ impl SessionController {
 			if !own && let Err(err) = join.await {
 				gst::warning!(CAT, "session task ended with error: {err:?}");
 			}
-			connection.abort(moq_net::Error::Cancel);
-			let _ = connection.closed().await;
+			let monitor = connection.monitor();
+			connection.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+			crate::connection::closed(&monitor).await;
 			client.close().await;
 		});
 	}
@@ -229,7 +231,7 @@ fn connect_config(settings: &ResolvedSettings) -> moq_tokio::connect::Config {
 /// Start the reconnecting dial and the origin its announcements land in.
 fn connect(
 	settings: &ResolvedSettings,
-) -> Result<(moq_tokio::Client, moq_tokio::Connection, moq_net::origin::Consumer)> {
+) -> Result<(moq_tokio::Client, moq_tokio::Connecting, moq_net::origin::Consumer)> {
 	let config = connect_config(settings);
 
 	// The origin and the connection loop are both spawned tasks.
@@ -840,16 +842,16 @@ impl Session {
 	/// fires.
 	async fn run(
 		&self,
-		connection: &moq_tokio::Connection,
+		connecting: &moq_tokio::Connecting,
 		origin: &moq_net::origin::Consumer,
 		path: &str,
 	) -> Result<()> {
 		// Stop closes the connection only after the session ends, so the dial races shutdown here.
 		let mut shutdown = self.shutdown.clone();
-		tokio::select! {
-			established = kio::wait(|waiter| connection.poll_established(waiter)) => established?,
+		let connection = tokio::select! {
+			established = kio::wait(|waiter| connecting.poll_established(waiter)) => established?,
 			_ = shutdown.changed() => return Ok(()),
-		}
+		};
 
 		// A temporary disconnect keeps the origin alive; only a terminal failure closes the loop.
 		let lost = async {
@@ -907,7 +909,8 @@ impl Session {
 				if let Some(cancel) = latest.take() {
 					let _ = cancel.send(true);
 				}
-				latest = Some(self.play(&mut runs, moq_mux::Source::new(origin.clone(), broadcast)));
+				// The follower hands out each identity, so a run never moves off its own.
+				latest = Some(self.play(&mut runs, moq_mux::Source::pinned(origin.clone(), broadcast)));
 			}
 		};
 
@@ -943,14 +946,19 @@ impl Session {
 		// A restart can drop the resolved publisher before this run first gets polled. Treat
 		// loss at subscription the same as loss during reading, so an obsolete run cannot fail
 		// the session that is already following its replacement.
-		let track = broadcast.track(hang::catalog::Catalog::DEFAULT_NAME);
-		if let Err(err) = &track
-			&& source_lost(err)
-		{
-			tracing::warn!(%err, "catalog lost before subscribing, holding pads");
-			return Ok(());
-		}
-		let mut catalog_consumer = moq_mux::catalog::hang::Consumer::new(track.context("subscribe to catalog")?);
+		let subscribing = moq_mux::catalog::Consumer::<()>::new(&broadcast, moq_mux::catalog::CatalogFormat::Hang);
+		let mut catalog_consumer = tokio::select! {
+			biased;
+			_ = cancel.changed() => return Ok(()),
+			subscribed = subscribing => match subscribed {
+				Ok(consumer) => consumer,
+				Err(err) if catalog_lost(&err) => {
+					tracing::warn!(%err, "catalog lost before subscribing, holding pads");
+					return Ok(());
+				}
+				Err(err) => return Err(anyhow::Error::from(err).context("subscribe to catalog")),
+			},
+		};
 
 		// Follow the catalog for the whole run and reconcile against every update, rather than
 		// building the renditions once from the first frame. This covers reactive publishers (the
@@ -1704,7 +1712,7 @@ impl Reader {
 				}
 			}
 		};
-		let container = match moq_mux::catalog::hang::Container::new(
+		let container = match moq_mux::catalog::hang::Wire::new(
 			&shape.container,
 			match kind {
 				TrackKind::Video => moq_mux::container::Kind::Video,
@@ -1740,7 +1748,7 @@ impl Reader {
 struct Play {
 	element: glib::WeakRef<super::MoqSrc>,
 	shape: Shape,
-	track: moq_mux::container::Consumer<moq_mux::catalog::hang::Container>,
+	track: moq_mux::container::Consumer<moq_mux::catalog::hang::Wire>,
 	identity: moq_net::broadcast::Consumer,
 	attached: Attached,
 	timeline: Arc<Timeline>,
@@ -1788,14 +1796,13 @@ impl Play {
 				// carries it from its last group to its end, so its end is looked for before this
 				// play lets go: the same identity announced again would hand a new subscription
 				// the track's last group.
-				if drained(&mut track) {
+				if track.drained() {
 					finished.insert(rendition, &shape.track, attached, false);
 				}
 				return;
 			};
 			match read {
-				Ok(Some(moq_mux::container::Read::Gap { .. } | moq_mux::container::Read::End { .. })) => {}
-				Ok(Some(moq_mux::container::Read::Frame { frame, group })) => {
+				Ok(Some(moq_mux::container::Read::Frame { frame, group, .. })) => {
 					// A frame yields to a cancel, so a backlog never keeps a stopped reader playing.
 					if cancel.has_changed().unwrap_or(true) {
 						return;
@@ -1869,6 +1876,8 @@ impl Play {
 						Err(_) => return,
 					}
 				}
+				// Gaps, ends, and read kinds added later carry no buffer.
+				Ok(Some(_)) => {}
 				// Recorded before the actor takes the next play, so a reshape on this identity
 				// does not replay it, even when the identity closed before the end was read: the
 				// same identity announced again would hand a new subscription its last group.
@@ -1887,35 +1896,6 @@ impl Play {
 					return;
 				}
 			}
-		}
-	}
-}
-
-/// Whether `track` holds nothing but its end, polled until one parks without waking itself. Past
-/// one stop marker, any item still unread, or a failure, is not the end, so a publisher's input
-/// never keeps this going.
-fn drained(track: &mut moq_mux::container::Consumer<moq_mux::catalog::hang::Container>) -> bool {
-	/// Records a wake of the poll that called it.
-	struct Woken(AtomicBool);
-
-	impl std::task::Wake for Woken {
-		fn wake(self: Arc<Self>) {
-			self.0.store(true, Ordering::Release);
-		}
-	}
-
-	let woken = Arc::new(Woken(AtomicBool::new(false)));
-	let waiter = kio::Waiter::new(woken.clone().into());
-	let mut marked = false;
-	loop {
-		match track.poll_read(&waiter) {
-			std::task::Poll::Ready(Ok(None)) => return true,
-			// The final stop marker, which a track's end follows.
-			std::task::Poll::Ready(Ok(Some(moq_mux::container::Read::End { .. })))
-				if !std::mem::replace(&mut marked, true) => {}
-			std::task::Poll::Ready(_) => return false,
-			std::task::Poll::Pending if woken.0.swap(false, Ordering::AcqRel) => {}
-			std::task::Poll::Pending => return false,
 		}
 	}
 }
@@ -2112,7 +2092,7 @@ fn video_caps(config: &hang::catalog::VideoConfig) -> Result<gst::Caps> {
 			let mut builder = gst::Caps::builder("video/x-h264").field("alignment", "au");
 			if let Some(description) = &config.description {
 				builder = builder
-					.field("stream-format", if h264.inline { "avc3" } else { "avc" })
+					.field("stream-format", if h264.in_band { "avc3" } else { "avc" })
 					.field("codec_data", gst::Buffer::from_slice(description.clone()));
 			} else {
 				builder = builder.field("stream-format", "byte-stream");
@@ -2520,13 +2500,8 @@ mod tests {
 	#[test]
 	fn an_unrepresentable_timestamp_is_refused() {
 		gst::init().unwrap();
-		let frame = moq_mux::container::Frame {
-			timestamp: Timestamp::from_scale(1 << 60, 1).unwrap(),
-			decode: None,
-			payload: bytes::Bytes::new(),
-			keyframe: true,
-			duration: None,
-		};
+		let frame = moq_mux::container::Frame::new(Timestamp::from_scale(1 << 60, 1).unwrap(), bytes::Bytes::new())
+			.with_keyframe(true);
 		assert!(super::build_buffer(frame, super::TrackKind::Video).is_err());
 	}
 }
@@ -2597,8 +2572,6 @@ mod session_tests {
 		for err in [
 			moq_net::Error::ProtocolViolation,
 			moq_net::Error::WrongSize,
-			moq_net::Error::NotFound,
-			moq_net::Error::Unauthorized,
 			moq_net::Error::Stream(moq_net::StreamError::NotFound),
 			moq_net::Error::Stream(moq_net::StreamError::Unauthorized),
 			moq_net::Error::Stream(moq_net::StreamError::MalformedTrack),
@@ -2608,8 +2581,8 @@ mod session_tests {
 		}
 		for err in [
 			moq_net::Error::Closed,
-			moq_net::Error::Cancel,
-			moq_net::Error::Unroutable,
+			moq_net::Error::Stream(moq_net::StreamError::Cancel),
+			moq_net::Error::Stream(moq_net::StreamError::Unroutable),
 			moq_net::Error::Stream(moq_net::StreamError::Session(moq_net::SessionError::Cancel)),
 			moq_net::Error::Session(moq_net::SessionError::ProtocolViolation),
 			moq_net::Error::Session(moq_net::SessionError::from_code(0x6)),
@@ -2682,7 +2655,7 @@ mod session_tests {
 			profile: 0x42,
 			constraints: 0x00,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		config.container = Container::Legacy;
 		config
@@ -2769,12 +2742,12 @@ mod session_tests {
 									.unwrap();
 								moq_mux::container::Producer::new(
 									track,
-									moq_mux::catalog::hang::Container::new(container, kind).unwrap(),
+									moq_mux::catalog::hang::Wire::new(container, kind).unwrap(),
 								)
 							})
 							.collect();
 						{
-							let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+							let mut guard = catalog.modify(None).unwrap();
 							guard.video.renditions.insert("video".into(), video);
 							guard.audio.renditions.insert("audio".into(), audio);
 						}
@@ -2795,16 +2768,16 @@ mod session_tests {
 						let other = 1 - first;
 						let mut write = |index: usize, seconds: u64| {
 							tracks[index]
-								.write(moq_mux::container::Frame {
-									decode: None,
-									timestamp: moq_net::Timestamp::from_scale(seconds * scales[index], scales[index])
-										.unwrap(),
-									payload: bytes::Bytes::from_static(&[0xf8]),
-									keyframe: true,
-									duration: Some(
+								.write(
+									moq_mux::container::Frame::new(
+										moq_net::Timestamp::from_scale(seconds * scales[index], scales[index]).unwrap(),
+										bytes::Bytes::from_static(&[0xf8]),
+									)
+									.with_keyframe(true)
+									.with_duration(Some(
 										moq_net::Timestamp::from_scale(scales[index] / 50, scales[index]).unwrap(),
-									),
-								})
+									)),
+								)
 								.unwrap();
 							rx.recv_timeout(Duration::from_secs(10))
 								.expect("reader did not deliver frame")
@@ -2886,7 +2859,7 @@ mod session_tests {
 		config.broadcast = Some(moq_net::path::Relative::new("./left").unwrap());
 		config.track = Some("encoded".into());
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -2916,7 +2889,7 @@ mod session_tests {
 		assert_eq!(request.name(), "encoded");
 		// The ID and wire track stay the same; only its broadcast changes.
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -2952,7 +2925,7 @@ mod session_tests {
 
 		// First update announces audio only, and no producer ever answers for it.
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.audio.renditions = BTreeMap::from([("audio".to_string(), audio_rendition())]);
 		}
 
@@ -2971,7 +2944,7 @@ mod session_tests {
 		// Second update adds video, backed by a real track so its subscription resolves.
 		let _video = broadcast.create_track("video", None).unwrap();
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.video.renditions = BTreeMap::from([("video".to_string(), video_rendition())]);
 		}
 
@@ -2998,7 +2971,7 @@ mod session_tests {
 		// the session still has to end cleanly.
 		let _video = broadcast.create_track("video", None).unwrap();
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.audio.renditions = BTreeMap::from([("audio".to_string(), audio_rendition())]);
 			guard.video.renditions = BTreeMap::from([("video".to_string(), video_rendition())]);
 		}
@@ -3020,8 +2993,7 @@ mod session_tests {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut dynamic = broadcast.requests();
 		let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-		catalog.modify(catalog.next_timestamp()).unwrap().video.renditions =
-			BTreeMap::from([("video".to_string(), video_rendition())]);
+		catalog.modify(None).unwrap().video.renditions = BTreeMap::from([("video".to_string(), video_rendition())]);
 
 		let max_delay = Duration::from_secs(5);
 		let (shutdown, mut cancelled) = watch::channel(false);
@@ -3058,7 +3030,7 @@ mod session_tests {
 		let mut dynamic = broadcast.requests();
 		let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			let mut audio = audio_rendition();
 			audio.warmup = Some(warmup);
 			guard.audio.renditions = BTreeMap::from([("media".to_string(), audio)]);
@@ -3116,7 +3088,7 @@ mod session_tests {
 		let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.video.renditions = BTreeMap::from([("stalled".to_string(), video_rendition())]);
 		}
 
@@ -3129,7 +3101,7 @@ mod session_tests {
 		// is cancelled while it is still waiting.
 		let request = await_request(&mut dynamic);
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.video.renditions.clear();
 		}
 
@@ -3154,8 +3126,7 @@ mod session_tests {
 			"a cancelled reader still took a pad"
 		);
 
-		catalog.modify(catalog.next_timestamp()).unwrap().video.renditions =
-			BTreeMap::from([("stalled".to_string(), video_rendition())]);
+		catalog.modify(None).unwrap().video.renditions = BTreeMap::from([("stalled".to_string(), video_rendition())]);
 		await_pad(&element, "video_");
 
 		let _ = shutdown.send(true);
@@ -3176,7 +3147,7 @@ mod session_tests {
 
 		let _video = broadcast.create_track("video", None).unwrap();
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.video.renditions = BTreeMap::from([("video".to_string(), video_rendition())]);
 		}
 		catalog.finish().unwrap();
@@ -3204,7 +3175,7 @@ mod session_tests {
 		let _video = broadcast.create_track("video", None).unwrap();
 		let _audio = broadcast.create_track("audio", None).unwrap();
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.video.renditions = BTreeMap::from([("video".to_string(), video_rendition())]);
 		}
 
@@ -3213,7 +3184,7 @@ mod session_tests {
 		await_pad(&element, "video_");
 
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.audio.renditions = BTreeMap::from([("audio".to_string(), audio_rendition())]);
 		}
 		catalog.finish().unwrap();
@@ -3242,7 +3213,7 @@ mod session_tests {
 			.unwrap();
 		let _reserved = broadcast.reserve_track("audio").unwrap();
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.video.renditions = BTreeMap::from([("video".to_string(), video_rendition())]);
 			guard.audio.renditions = BTreeMap::from([("audio".to_string(), audio_rendition())]);
 		}
@@ -3309,7 +3280,7 @@ mod session_tests {
 			.create_track("audio2", hang::container::track_info(hang::catalog::PRIORITY.audio))
 			.unwrap();
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.video.renditions = BTreeMap::from([("video".to_string(), video_rendition())]);
 		}
 
@@ -3341,17 +3312,17 @@ mod session_tests {
 
 		let mut producer = moq_mux::container::Producer::new(
 			video,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		);
 		let mut write = |i: u64| {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: moq_net::Timestamp::from_micros(i * 33_000).unwrap(),
-					decode: None,
-					payload: bytes::Bytes::from(vec![i as u8; 64]),
-					keyframe: i == 0,
-					duration: None,
-				})
+				.write(
+					moq_mux::container::Frame::new(
+						moq_net::Timestamp::from_micros(i * 33_000).unwrap(),
+						bytes::Bytes::from(vec![i as u8; 64]),
+					)
+					.with_keyframe(i == 0),
+				)
 				.unwrap();
 		};
 
@@ -3375,7 +3346,7 @@ mod session_tests {
 		// stay open, so nothing else can end the reader. The same update lists an audio rendition:
 		// its pad appearing proves the session acted on the update before the tail is written.
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.video.renditions.clear();
 			guard.audio.renditions = BTreeMap::from([("audio".to_string(), audio_rendition())]);
 		}
@@ -3387,7 +3358,7 @@ mod session_tests {
 			let _ = added.send(pad.name().to_string());
 		});
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.audio.renditions.insert("audio2".to_string(), audio_rendition());
 		}
 		while !added_rx.recv().expect("the element is alive").starts_with("audio_") {}
@@ -3449,7 +3420,7 @@ mod session_tests {
 			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
 			.unwrap();
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.video.renditions = BTreeMap::from([("video".to_string(), video_rendition())]);
 		}
 
@@ -3487,17 +3458,17 @@ mod session_tests {
 
 		let mut producer = moq_mux::container::Producer::new(
 			video,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		);
 		let mut write = |i: u64| {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: moq_net::Timestamp::from_micros(i * 33_000).unwrap(),
-					decode: None,
-					payload: bytes::Bytes::from(vec![i as u8; 64]),
-					keyframe: i == 0 || i == HEAD,
-					duration: None,
-				})
+				.write(
+					moq_mux::container::Frame::new(
+						moq_net::Timestamp::from_micros(i * 33_000).unwrap(),
+						bytes::Bytes::from(vec![i as u8; 64]),
+					)
+					.with_keyframe(i == 0 || i == HEAD),
+				)
 				.unwrap();
 		};
 		let wait_for = |n: u64| {
@@ -3518,7 +3489,7 @@ mod session_tests {
 		// lists an audio rendition: its pad appearing proves the session acted on the delist
 		// rather than skipping straight to the relist below.
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.video.renditions.clear();
 			guard.audio.renditions = BTreeMap::from([("audio".to_string(), audio_rendition())]);
 		}
@@ -3526,7 +3497,7 @@ mod session_tests {
 
 		// List it again, unchanged.
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.video.renditions = BTreeMap::from([("video".to_string(), video_rendition())]);
 		}
 
@@ -3580,8 +3551,7 @@ mod session_tests {
 		let audio = broadcast
 			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
 			.unwrap();
-		catalog.modify(catalog.next_timestamp()).unwrap().video.renditions =
-			BTreeMap::from([("video".to_string(), video_rendition())]);
+		catalog.modify(None).unwrap().video.renditions = BTreeMap::from([("video".to_string(), video_rendition())]);
 
 		// Count what reaches the first video pad once it is added. A reader adds a new pad from the
 		// signal, before it pushes anything, so every buffer and every later stream is seen.
@@ -3631,17 +3601,17 @@ mod session_tests {
 
 		let mut producer = moq_mux::container::Producer::new(
 			video,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		);
 		for i in 0..FRAMES {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: moq_net::Timestamp::from_micros(i * 33_000).unwrap(),
-					decode: None,
-					payload: bytes::Bytes::from(vec![i as u8; 64]),
-					keyframe: i == 0,
-					duration: None,
-				})
+				.write(
+					moq_mux::container::Frame::new(
+						moq_net::Timestamp::from_micros(i * 33_000).unwrap(),
+						bytes::Bytes::from(vec![i as u8; 64]),
+					)
+					.with_keyframe(i == 0),
+				)
 				.unwrap();
 		}
 		let _finished = producer.finish().unwrap();
@@ -3654,7 +3624,7 @@ mod session_tests {
 		// new reader, and lists a second rendition of that track. Its audio pad proves the session
 		// acted on it.
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.video.renditions.get_mut("video").unwrap().description = Some(bytes::Bytes::from_static(&[1]));
 			let mut again = video_rendition();
 			again.track = Some("video".into());
@@ -3690,19 +3660,16 @@ mod session_tests {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 		let info = hang::container::track_info(hang::catalog::PRIORITY.video);
-		let container = || moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video);
-		let keyframe = moq_mux::container::Frame {
-			timestamp: moq_net::Timestamp::from_micros(0).unwrap(),
-			decode: None,
-			payload: bytes::Bytes::from(vec![0; 64]),
-			keyframe: true,
-			duration: None,
-		};
+		let container = || moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
+		let keyframe = moq_mux::container::Frame::new(
+			moq_net::Timestamp::from_micros(0).unwrap(),
+			bytes::Bytes::from(vec![0; 64]),
+		)
+		.with_keyframe(true);
 		let mut producer =
 			moq_mux::container::Producer::new(broadcast.create_track("video", info.clone()).unwrap(), container());
 		producer.write(keyframe.clone()).unwrap();
-		catalog.modify(catalog.next_timestamp()).unwrap().video.renditions =
-			BTreeMap::from([("video".to_string(), video_rendition())]);
+		catalog.modify(None).unwrap().video.renditions = BTreeMap::from([("video".to_string(), video_rendition())]);
 
 		// The probe goes on before the pad's first push, so it sees every buffer and every later
 		// stream start.
@@ -3746,8 +3713,8 @@ mod session_tests {
 		};
 		super::RUNTIME.block_on(buffers.recv()).unwrap();
 
-		// An abort drops what its readers have yet to take, so it waits for the frame above.
-		producer.abort(moq_net::Error::Cancel);
+		// A drop discards what its readers have yet to take, so it waits for the frame above.
+		drop(producer);
 		super::RUNTIME.block_on(pads.settled(&(TrackKind::Video, "video".to_string())));
 
 		// The identity serves the track again, with the frame the pad already played.
@@ -3760,7 +3727,7 @@ mod session_tests {
 			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
 			.unwrap();
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.video.renditions.get_mut("video").unwrap().description = Some(bytes::Bytes::from_static(&[1]));
 			guard.audio.renditions = BTreeMap::from([("audio".to_string(), audio_rendition())]);
 		}
@@ -3793,7 +3760,7 @@ mod session_tests {
 		// separate one and the stalled rendition had its chance to claim an id first.
 		let _audio = broadcast.create_track("audio", None).unwrap();
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.video.renditions = BTreeMap::from([("stalled".to_string(), video_rendition())]);
 			guard.audio.renditions = BTreeMap::from([("audio".to_string(), audio_rendition())]);
 		}
@@ -3808,7 +3775,7 @@ mod session_tests {
 
 		let _video = broadcast.create_track("video", None).unwrap();
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.video.renditions.insert("video".to_string(), video_rendition());
 		}
 
@@ -3857,35 +3824,31 @@ mod session_tests {
 		assert!(super::connect(&unreachable()).is_ok());
 	}
 
-	fn is_closed(connection: &moq_tokio::Connection) -> bool {
-		connection.poll_closed(&kio::Waiter::noop()).is_ready()
+	fn is_closed(monitor: &moq_tokio::connection::Monitor) -> bool {
+		matches!(monitor.state().phase, moq_tokio::connection::Phase::Closed { .. })
 	}
 
-	fn started(element: &super::super::MoqSrc) -> (SessionController, moq_tokio::Connection) {
+	fn started(element: &super::super::MoqSrc) -> (SessionController, moq_tokio::connection::Monitor) {
 		let session = SessionController::start(unreachable(), element.downgrade()).unwrap();
-		let connection = session.connection.clone();
-		(session, connection)
+		let monitor = session.connection.monitor();
+		(session, monitor)
 	}
 
 	/// A session following `room` on `origin` in place of a relay's, beside a dial for stop to end.
 	fn serve(
 		element: &super::super::MoqSrc,
 		origin: &moq_net::origin::Producer,
-	) -> (SessionController, moq_tokio::Connection) {
+	) -> (SessionController, moq_tokio::connection::Monitor) {
 		let (client, connection, _) = super::connect(&unreachable()).unwrap();
+		let monitor = connection.monitor();
 		let weak = element.downgrade();
 		let origin = origin.consume();
-		let session = SessionController::spawn(
-			client,
-			connection.clone(),
-			element.downgrade(),
-			move |shutdown| async move {
-				Session::new(weak, shutdown, DEFAULT_MAX_DELAY)
-					.follow_path(&origin, "room", std::future::pending())
-					.await
-			},
-		);
-		(session, connection)
+		let session = SessionController::spawn(client, connection, element.downgrade(), move |shutdown| async move {
+			Session::new(weak, shutdown, DEFAULT_MAX_DELAY)
+				.follow_path(&origin, "room", std::future::pending())
+				.await
+		});
+		(session, monitor)
 	}
 
 	/// An origin on the element's runtime, standing in for a relay's.
@@ -3900,9 +3863,9 @@ mod session_tests {
 		broadcast: moq_net::broadcast::Producer,
 		catalog: moq_mux::catalog::Producer,
 		/// Taken by [`Self::finish_video`] or an abort.
-		video: Option<moq_mux::container::Producer<moq_mux::catalog::hang::Container>>,
+		video: Option<moq_mux::container::Producer<moq_mux::catalog::hang::Wire>>,
 		/// The video track once [`Self::finish_video`] finished it.
-		finished: Option<moq_mux::container::Finished<moq_mux::catalog::hang::Container>>,
+		finished: Option<moq_mux::container::Finished<moq_mux::catalog::hang::Wire>>,
 		/// What frames are stamped from: the system clock, or the test clock [`rendered`] moves it to.
 		clock: gst::Clock,
 		/// The `clock` time of timestamp zero.
@@ -3948,12 +3911,12 @@ mod session_tests {
 				.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
 				.unwrap();
 			{
-				let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+				let mut guard = catalog.modify(None).unwrap();
 				guard.video.renditions = BTreeMap::from([("video".to_string(), config)]);
 			}
 			let video = moq_mux::container::Producer::new(
 				video,
-				moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
+				moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 			);
 			Self {
 				route: None,
@@ -3991,13 +3954,11 @@ mod session_tests {
 		/// The keyframe [`Self::write`] writes for `tag`.
 		fn frame(&self, tag: u8) -> moq_mux::container::Frame {
 			let elapsed = (self.clock.time() - self.start).useconds();
-			moq_mux::container::Frame {
-				timestamp: moq_net::Timestamp::from_micros(elapsed).unwrap(),
-				decode: None,
-				payload: bytes::Bytes::from(vec![tag; 64]),
-				keyframe: true,
-				duration: None,
-			}
+			moq_mux::container::Frame::new(
+				moq_net::Timestamp::from_micros(elapsed).unwrap(),
+				bytes::Bytes::from(vec![tag; 64]),
+			)
+			.with_keyframe(true)
 		}
 
 		/// Move the timestamps of later frames `by` ahead.
@@ -4031,7 +3992,7 @@ mod session_tests {
 			.as_ref()
 			.unwrap()
 			.connection
-			.clone();
+			.monitor();
 		element.set_state(gst::State::Ready).expect("stop the source");
 		assert!(is_closed(&connection));
 	}
@@ -4511,7 +4472,7 @@ mod session_tests {
 		});
 		let mut new = Publisher::new(&origin, Default::default(), video_rendition());
 		recorder.written(&mut new, 2);
-		pending.reject(moq_net::Error::Unauthorized);
+		pending.reject(moq_net::Error::Stream(moq_net::StreamError::Unauthorized));
 		recorder.written(&mut new, 3);
 		stop(session);
 		recorder.assert_one_pad_held();
@@ -4591,16 +4552,10 @@ mod session_tests {
 		new.skip(Duration::from_secs(2));
 		recorder.written(&mut new, 4);
 
-		let mut again = room
-			.catalog
-			.modify(room.catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions["video"]
-			.clone();
+		let mut again = room.catalog.modify(None).unwrap().video.renditions["video"].clone();
 		again.track = Some("video".into());
 		room.catalog
-			.modify(room.catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -4704,7 +4659,7 @@ mod session_tests {
 		let element = element();
 		for cancelled in [false, true] {
 			let broadcast = moq_net::broadcast::Info::new().produce();
-			let legacy = || moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video);
+			let legacy = || moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
 			let producer = moq_mux::container::Producer::new(
 				broadcast.create_track("video", hang::container::track_info(0)).unwrap(),
 				legacy(),
@@ -4788,7 +4743,7 @@ mod session_tests {
 			)
 		});
 		// The pad plays out the failure while the identity is still announced.
-		first.video.take().unwrap().abort(moq_net::Error::Cancel);
+		drop(first.video.take().unwrap());
 		super::RUNTIME.block_on(pads.settled(&(TrackKind::Video, "video".to_string())));
 		first.route.as_ref().unwrap().withdraw();
 		await_event(&mut follow, |event| {
@@ -4807,7 +4762,7 @@ mod session_tests {
 				.broadcast
 				.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
 				.unwrap(),
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		));
 		first.route.as_ref().unwrap().announce().unwrap();
 		assert_eq!(
@@ -4843,12 +4798,7 @@ mod session_tests {
 		let mut cam = Publisher::sibling(&origin, Default::default());
 		recorder.written(&mut cam, 1);
 		// The delisted rendition plays out its track before its pad retires.
-		room.catalog
-			.modify(room.catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.clear();
+		room.catalog.modify(None).unwrap().video.renditions.clear();
 		cam.finish_video();
 		for _ in 0..200 {
 			if pads(&element, "video_").is_empty() {
@@ -4960,7 +4910,7 @@ mod session_tests {
 					.unwrap();
 				let mut track = moq_mux::container::Consumer::new(
 					subscriber,
-					moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
+					moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 				);
 				while track.read().await.unwrap().is_some() {}
 			};
@@ -4992,21 +4942,15 @@ mod session_tests {
 
 		// The catalog consumer only yields the newest snapshot, so each update lists another audio
 		// rendition: its pad appearing proves the run acted on it.
-		let listed = room
-			.catalog
-			.modify(room.catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.clone();
+		let listed = room.catalog.modify(None).unwrap().video.renditions.clone();
 		{
-			let mut guard = room.catalog.modify(room.catalog.next_timestamp()).unwrap();
+			let mut guard = room.catalog.modify(None).unwrap();
 			guard.video.renditions.clear();
 			guard.audio.renditions = BTreeMap::from([("audio".to_string(), audio_rendition())]);
 		}
 		await_pad(&element, "audio_");
 		{
-			let mut guard = room.catalog.modify(room.catalog.next_timestamp()).unwrap();
+			let mut guard = room.catalog.modify(None).unwrap();
 			guard.video.renditions = listed;
 			let mut again = audio_rendition();
 			again.track = Some("again".into());
@@ -5097,12 +5041,7 @@ mod session_tests {
 			)
 		});
 
-		room.catalog
-			.modify(room.catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.clear();
+		room.catalog.modify(None).unwrap().video.renditions.clear();
 		for _ in 0..200 {
 			if recorder.seen().contains(&Seen::Eos(pad.clone())) {
 				break;
@@ -5168,19 +5107,8 @@ mod session_tests {
 			)
 		});
 
-		let listed = room
-			.catalog
-			.modify(room.catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.clone();
-		room.catalog
-			.modify(room.catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.clear();
+		let listed = room.catalog.modify(None).unwrap().video.renditions.clone();
+		room.catalog.modify(None).unwrap().video.renditions.clear();
 		for _ in 0..200 {
 			if recorder.seen().contains(&Seen::Eos(pad.clone())) {
 				break;
@@ -5191,11 +5119,7 @@ mod session_tests {
 			recorder.seen().contains(&Seen::Eos(pad.clone())),
 			"the idle pad never ended"
 		);
-		room.catalog
-			.modify(room.catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions = listed;
+		room.catalog.modify(None).unwrap().video.renditions = listed;
 
 		let mut second = Publisher::sibling(&origin, Default::default());
 		assert_ne!(recorder.written(&mut second, 2), pad, "the ended pad came back");
@@ -5257,11 +5181,11 @@ mod session_tests {
 			.unwrap();
 		let moved = moq_mux::container::Producer::new(
 			moved,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		);
 		let mut left = room.video.replace(moved).unwrap();
 		room.catalog
-			.modify(room.catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -5276,7 +5200,7 @@ mod session_tests {
 		let mut cam = Publisher::sibling(&origin, Default::default());
 		cam.start = room.start;
 		{
-			let mut guard = room.catalog.modify(room.catalog.next_timestamp()).unwrap();
+			let mut guard = room.catalog.modify(None).unwrap();
 			let config = guard.video.renditions.get_mut("video").unwrap();
 			config.track = None;
 			config.broadcast = Some(moq_net::path::Relative::new("./cam").unwrap());
@@ -5378,7 +5302,7 @@ mod session_tests {
 
 		publisher
 			.catalog
-			.modify(publisher.catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -5398,7 +5322,7 @@ mod session_tests {
 
 		publisher
 			.catalog
-			.modify(publisher.catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -5455,7 +5379,7 @@ mod session_tests {
 		for enabled in [false, true] {
 			publisher
 				.catalog
-				.modify(publisher.catalog.next_timestamp())
+				.modify(None)
 				.unwrap()
 				.video
 				.renditions
@@ -5607,21 +5531,10 @@ mod session_tests {
 					hang::container::track_info(hang::catalog::PRIORITY.audio),
 				)
 				.unwrap();
-			let listed = next
-				.catalog
-				.modify(next.catalog.next_timestamp())
-				.unwrap()
-				.video
-				.renditions
-				.clone();
-			next.catalog
-				.modify(next.catalog.next_timestamp())
-				.unwrap()
-				.video
-				.renditions
-				.clear();
+			let listed = next.catalog.modify(None).unwrap().video.renditions.clone();
+			next.catalog.modify(None).unwrap().video.renditions.clear();
 			{
-				let mut catalog = next.catalog.modify(next.catalog.next_timestamp()).unwrap();
+				let mut catalog = next.catalog.modify(None).unwrap();
 				catalog.video.renditions = listed;
 				catalog.audio.renditions.insert(name, audio_rendition());
 			}
@@ -5693,7 +5606,9 @@ mod session_tests {
 		assert!(
 			matches!(
 				err.downcast_ref::<moq_mux::Error>(),
-				Some(moq_mux::Error::Moq(moq_net::Error::NotFound))
+				Some(moq_mux::Error::Moq(moq_net::Error::Stream(
+					moq_net::StreamError::NotFound
+				)))
 			),
 			"{err:?}"
 		);
@@ -5726,7 +5641,11 @@ mod session_tests {
 	impl Relay {
 		fn new() -> Self {
 			super::RUNTIME.block_on(async {
-				let origin = moq_tokio::origin::spawn();
+				// A relay carries what one session publishes to another, which lite-07 does only
+				// from a proxying origin.
+				let mut origin_config = moq_net::origin::Config::default();
+				origin_config.proxy = true;
+				let origin = moq_tokio::origin::spawn_config(origin_config);
 				let mut config = moq_tokio::listen::Config::default();
 				config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 				let mut server = config.init(Default::default()).unwrap().listen().await.unwrap();
@@ -5758,7 +5677,7 @@ mod session_tests {
 										dropping.send_modify(|dropped| *dropped += 1);
 									}
 									Admit::Refuse => {
-										request.reject(moq_net::SessionError::Unauthorized).await.unwrap();
+										request.reject(moq_net::SessionError::Unauthorized);
 										dropping.send_modify(|dropped| *dropped += 1);
 									}
 								}
@@ -5800,14 +5719,14 @@ mod session_tests {
 	}
 
 	/// `moqsrc` playing `room` from `url`, its first video pad linked by name to a synced sink
-	/// that drops anything more than 100ms late, on a test clock that moves only when the test
-	/// moves it.
+	/// that drops anything more than 100ms late, posting a QoS message for each drop, on a test
+	/// clock that moves only when the test moves it.
 	fn pipeline(url: &url::Url) -> (gst::Pipeline, gst::Element) {
 		register();
 		let first = NEXT_VIDEO_PAD_ID.load(Ordering::Relaxed);
 		let pipeline = gst::parse::launch(&format!(
 			"moqsrc name=src url={url} broadcast=room \
-			 src.video_{first} ! appsink name=sink sync=true max-lateness=100000000"
+			 src.video_{first} ! appsink name=sink sync=true max-lateness=100000000 qos=true"
 		))
 		.unwrap()
 		.downcast::<gst::Pipeline>()
@@ -5828,6 +5747,12 @@ mod session_tests {
 			.unwrap()
 	}
 
+	/// What the sink did with a buffer the test clock released.
+	enum Outcome {
+		Rendered { tagged: bool, pts: Option<gst::ClockTime> },
+		Dropped { pts: Option<gst::ClockTime> },
+	}
+
 	/// Keep writing `tag` until the sink renders it, then check it renders every frame after.
 	/// A sink renders a late frame when nothing rendered for a second, so one frame proves
 	/// nothing about lateness.
@@ -5840,9 +5765,39 @@ mod session_tests {
 		const FRAMES: usize = 10;
 		let clock = test_clock(sink);
 		publisher.follow(clock.upcast_ref());
-		// Release the clock wait the next buffer starts, then report whether the sample it
-		// rendered carries `tag`, and its pts. A test clock releases no wait on its own.
-		let pull = |timeout: Duration| {
+
+		// A test clock holds every wait, even a late one, until the test releases it, and the
+		// sink then renders the buffer or drops it as late. Each release waits for that outcome:
+		// a sample awaited for a fixed time is missed whenever the host is slow, which pairs every
+		// later release with the sample before its own.
+		let (outcome, outcomes) = std::sync::mpsc::channel();
+		let rendering = outcome.clone();
+		sink.set_property("emit-signals", true);
+		let samples = sink.connect("new-sample", false, move |args| {
+			let sink = args[0].get::<gst::Element>().unwrap();
+			let sample = sink.emit_by_name::<Option<gst::Sample>>("pull-sample", &[]).unwrap();
+			let buffer = sample.buffer().unwrap();
+			let tagged = buffer.map_readable().unwrap()[0] == tag;
+			let _ = rendering.send(Outcome::Rendered {
+				tagged,
+				pts: buffer.pts(),
+			});
+			Some(gst::FlowReturn::Ok.to_value())
+		});
+		let bus = sink.parent().and_downcast::<gst::Pipeline>().unwrap().bus().unwrap();
+		let dropping = sink.clone();
+		bus.set_sync_handler(move |_, message| {
+			if let gst::MessageView::Qos(qos) = message.view()
+				&& qos.src() == Some(dropping.upcast_ref())
+			{
+				let (_, _, _, pts, _) = qos.get();
+				let _ = outcome.send(Outcome::Dropped { pts });
+			}
+			gst::BusSyncReply::Pass
+		});
+
+		// Release the clock wait the next buffer starts, then report what the sink did with it.
+		let release = |timeout: Duration| {
 			let (waiting, _) = clock.timed_wait_for_multiple_pending_ids(1, timeout.as_millis() as u32);
 			if !waiting {
 				return None;
@@ -5851,17 +5806,17 @@ mod session_tests {
 				clock.set_time(due);
 			}
 			clock.process_next_clock_id().unwrap();
-			let sample =
-				sink.emit_by_name::<Option<gst::Sample>>("try-pull-sample", &[&(timeout.as_nanos() as u64)])?;
-			let buffer = sample.buffer()?;
-			Some((buffer.map_readable().unwrap()[0] == tag, buffer.pts()))
+			let outcome = outcomes
+				.recv_timeout(Duration::from_secs(10))
+				.expect("the sink neither rendered nor dropped a released buffer");
+			Some(outcome)
 		};
 
 		let mut reached = false;
 		for _ in 0..200 {
 			publisher.write(tag);
-			while let Some((tagged, _)) = pull(Duration::from_millis(50)) {
-				reached |= tagged;
+			while let Some(outcome) = release(Duration::from_millis(50)) {
+				reached |= matches!(outcome, Outcome::Rendered { tagged: true, .. });
 			}
 			if reached {
 				break;
@@ -5871,13 +5826,23 @@ mod session_tests {
 
 		for frame in 0..FRAMES {
 			clock.set_time(clock.time() + gst::ClockTime::from_mseconds(50));
-			let pts = publisher.write(tag);
-			// Earlier frames still arriving render before it. The bound is reached only when the sink
-			// dropped the frame as late.
-			let on_time =
-				std::iter::from_fn(|| pull(Duration::from_secs(10))).any(|(tagged, at)| tagged && at == Some(pts));
-			assert!(on_time, "the sink dropped {tag} as late: {frame} of {FRAMES} rendered");
+			let pts = Some(publisher.write(tag));
+			// Earlier frames still arriving reach the sink before it, rendered or dropped.
+			loop {
+				match release(Duration::from_secs(10)) {
+					None => panic!("{tag} never reached the sink: {frame} of {FRAMES} rendered"),
+					Some(Outcome::Rendered { tagged: true, pts: at }) if at == pts => break,
+					Some(Outcome::Dropped { pts: at }) if at == pts => {
+						panic!("the sink dropped {tag} as late: {frame} of {FRAMES} rendered")
+					}
+					Some(_) => {}
+				}
+			}
 		}
+
+		bus.unset_sync_handler();
+		sink.disconnect(samples);
+		sink.set_property("emit-signals", false);
 	}
 
 	/// The pipeline played on one video pad with nothing on the bus.
@@ -6175,6 +6140,7 @@ mod session_tests {
 				.with_reconnect(false)
 				.connect(relay.url.clone())
 		};
+		let session = super::RUNTIME.block_on(session.into_future()).unwrap();
 		let (pipeline, sink) = pipeline(&relay.url);
 		rendered(&sink, &mut old, 1);
 

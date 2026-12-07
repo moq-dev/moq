@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Effect } from "@moq/signals";
-import { type Codec, probeScale, Quantizer, type Scale } from "./quantizer";
+import { type Codec, probeScale, Quantizer, type Scale } from "./quantizer.ts";
 
 const AVC: Scale = { codec: "avc", max: 51 };
 const FPS = 30;

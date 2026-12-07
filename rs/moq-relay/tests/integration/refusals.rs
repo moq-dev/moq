@@ -6,27 +6,9 @@ use std::time::Duration;
 
 use moq_relay::{Config, Relay};
 
-const TIMEOUT: Duration = Duration::from_secs(10);
+use crate::{certificate, client};
 
-fn certificate(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
-	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("keypair");
-	let params = rcgen::CertificateParams::new(vec!["localhost".to_string()])
-		.map(|mut params| {
-			params.serial_number = Some(1u64.into());
-			params
-		})
-		.expect("cert params");
-	let cert = params.self_signed(&key).expect("self-signed cert");
-	let cert_path = dir.join("cert.pem");
-	let key_path = dir.join("key.pem");
-	std::fs::write(&cert_path, cert.pem()).expect("write cert");
-	std::fs::write(
-		&key_path,
-		pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
-	)
-	.expect("write key");
-	(cert_path, key_path)
-}
+const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// QUIC and HTTP on ephemeral ports, `/metrics` on the internal listener, and no
 /// admission configured: each test sets its own. WebSocket is served only when `ws`,
@@ -105,16 +87,6 @@ impl Running {
 	}
 }
 
-pub(crate) fn client() -> moq_tokio::Client {
-	let mut config = moq_tokio::connect::Config::default();
-	config.tls.insecure = Some(true);
-	config.bind = Some("127.0.0.1:0".parse().expect("parse bind"));
-	config
-		.init(Default::default())
-		.expect("client init")
-		.with_reconnect(false)
-}
-
 /// Dial `url` as a publisher or a subscriber and require the relay to refuse.
 /// A client may finish connecting before the relay's verdict lands, so a session
 /// that closes promptly counts as refused too.
@@ -124,7 +96,7 @@ async fn assert_refused(url: url::Url, publisher: bool) {
 		true => client().with_publisher(origin.consume()),
 		false => client().with_subscriber(origin),
 	};
-	let connected = kio::clock::timeout(TIMEOUT, client.with_reconnect(false).connect(url).established())
+	let connected = kio::clock::timeout(TIMEOUT, client.with_reconnect(false).connect(url))
 		.await
 		.expect("connect timeout");
 	if let Ok(session) = connected {
@@ -255,7 +227,7 @@ async fn refused_only_stats_depth_one_has_root_totals_and_shared_embedder_metric
 	.unwrap()
 	.unwrap()
 	.unwrap();
-	let consumer = moq_stats::Consumer::new(broadcast, Default::default());
+	let consumer = moq_stats::Consumer::new(broadcast);
 	let mut totals = consumer.totals().unwrap();
 	kio::clock::timeout(TIMEOUT, async {
 		loop {
@@ -315,16 +287,19 @@ async fn peer_zero_close_is_clean_and_application_close_counts_once() {
 		.await
 		.unwrap()
 		.unwrap();
-	let consumer = moq_stats::Consumer::new(broadcast, Default::default());
+	let consumer = moq_stats::Consumer::new(broadcast);
 	let mut totals = consumer.totals().unwrap();
-	for (index, error) in [moq_net::Error::Cancel, moq_net::Error::App(42)]
-		.into_iter()
-		.enumerate()
+	for (index, error) in [
+		moq_net::Error::Stream(moq_net::StreamError::Cancel),
+		moq_net::Error::Stream(moq_net::StreamError::App(42)),
+	]
+	.into_iter()
+	.enumerate()
 	{
 		let connection = client()
 			.with_reconnect(false)
 			.connect(format!("https://{}/", relay.quic).parse::<url::Url>().unwrap());
-		let session = connection.established().await.unwrap();
+		let session = connection.await.unwrap();
 		session.abort(error);
 		kio::clock::timeout(TIMEOUT, async {
 			loop {
@@ -411,7 +386,7 @@ async fn expired_verified_tokens_count_under_the_token_root_and_auth_tier() {
 		assert_eq!(relay.refused("expired").await, 1);
 		assert_eq!(relay.refused("refused").await, 0);
 		let mut report = moq_net::stats::Report::default();
-		relay.stats.report(&mut report, moq_net::time::Instant::now());
+		relay.stats.report(&mut report, moq_net::clock::Instant::now());
 		assert_eq!(report.sessions.len(), 1);
 		let entry = &report.sessions[0];
 		assert_eq!(entry.tier.as_str(), tier.unwrap_or(""));
@@ -444,7 +419,7 @@ async fn web_peer(addr: SocketAddr, alpn: &str) -> moq_tokio::quic::web::Session
 		.unwrap()
 		.await
 		.unwrap();
-	let request = web_transport_proto::ConnectRequest::new(
+	let request = moq_tokio::quic::web::ConnectRequest::new(
 		format!("https://{addr}/room?jwt=url-token")
 			.parse::<url::Url>()
 			.unwrap(),
@@ -461,7 +436,7 @@ async fn uri_setup_paths(io_uring: bool) {
 	let versions: Vec<moq_net::Version> = [
 		"moq-lite-05",
 		"moq-lite-06",
-		"moq-lite-07-wip",
+		"moq-lite-07",
 		"moq-transport-18",
 		"moq-transport-22",
 	]

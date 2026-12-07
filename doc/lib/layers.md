@@ -22,7 +22,6 @@ Exceptions:
 
 - **C++** is one flat `moq::` namespace with the layer folded into the name (`moq::MediaTrackProducer`, `moq::JsonSnapshotProducer`).
 - **C** is the hand-written libmoq ABI, grouped by direction (`moq_publish_*`, `moq_consume_*`) rather than by layer, so its rows name function prefixes. Its `moq_publish_video` and `moq_consume_video` move encoded frames (media); the codecs are `moq_encode_*` and `moq_decode_*`, which always publish to or subscribe from a broadcast, so C has no codec-only `Encoder`.
-- **Dart** has no `audio` or `video` library, because its published binaries carry no codecs.
 - **TypeScript** is a separate implementation with its own [packages](/lib/js/), so it is not mapped here.
 
 ## net
@@ -102,7 +101,7 @@ PCM encoded and decoded inside the binding: `Producer` for a published track,
 | Go | `moq.dev/moq/audio` | `audio.Producer` |
 | Kotlin | `dev.moq.audio` | `dev.moq.audio.Producer` |
 | Swift | `Audio` | `Audio.Producer` |
-| Dart | none | |
+| Dart | `package:moq/audio.dart` | `audio.Producer` |
 | C++ | `moq::Audio*` | `moq::AudioProducer` |
 | C | `moq_encode_audio_*`, `moq_decode_audio_*` | `moq_encode_audio` |
 
@@ -118,6 +117,6 @@ track, `Consumer` for a decoded one, and the codec-only `Encoder`.
 | Go | `moq.dev/moq/video` | `video.Producer` |
 | Kotlin | `dev.moq.video` | `dev.moq.video.Producer` |
 | Swift | `Video` | `Video.Producer` |
-| Dart | none | |
+| Dart | `package:moq/video.dart` | `video.Producer` |
 | C++ | `moq::Video*` | `moq::VideoProducer` |
 | C | `moq_encode_video_*`, `moq_decode_video_*` | `moq_encode_video` |

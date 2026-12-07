@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::marker::PhantomData;
+use std::num::NonZeroUsize;
 
 use bytes::Bytes;
 use serde::Serialize;
@@ -11,9 +12,8 @@ use super::op::{Header, Op};
 use crate::{Error, Result};
 
 /// Frames (header included) in one group before a new group is forced, matching
-/// [`snapshot`](crate::snapshot)'s cap. Kept well below moq-net's per-group frame cap so a late
-/// joiner can always read the header at frame 0, and so a roll always precedes
-/// [`moq_net::Error::GroupTooLarge`].
+/// [`snapshot`](crate::snapshot)'s cap. Kept small so a late joiner can always read the header
+/// at frame 0 before the group's live tail sheds it.
 pub(super) const MAX_GROUP_FRAMES: usize = 1024;
 
 /// Largest index represented exactly by both Rust and JavaScript implementations.
@@ -42,7 +42,7 @@ pub struct Config {
 	/// `None` (the default) repeats the complete window. A bound keeps checkpoints finite for an
 	/// unbounded window: readers following every group retain earlier records, while one joining a
 	/// later group receives [`Event::Skip`](super::Event::Skip) for the omitted prefix.
-	pub checkpoint_records: Option<usize>,
+	pub checkpoint_records: Option<NonZeroUsize>,
 }
 
 impl Default for Config {
@@ -61,9 +61,8 @@ impl Config {
 		self
 	}
 
-	/// Set [`checkpoint_records`](Self::checkpoint_records). Must be at least one.
-	pub fn with_checkpoint_records(mut self, checkpoint_records: usize) -> Self {
-		assert!(checkpoint_records > 0, "checkpoint_records must be positive");
+	/// Bound [`checkpoint_records`](Self::checkpoint_records).
+	pub fn with_checkpoint_records(mut self, checkpoint_records: NonZeroUsize) -> Self {
 		self.checkpoint_records = Some(checkpoint_records);
 		self
 	}
@@ -172,10 +171,6 @@ pub struct Encoder<T> {
 impl<T> Encoder<T> {
 	/// Create an encoder with an empty window, so the first edit opens a group.
 	pub fn new(config: Config) -> Self {
-		assert!(
-			config.checkpoint_records != Some(0),
-			"checkpoint_records must be positive"
-		);
 		Self {
 			config,
 			window: VecDeque::new(),
@@ -234,7 +229,7 @@ impl<T> Encoder<T> {
 			Edit::Push(record) => {
 				self.window.push_back(record);
 				if let Some(limit) = self.config.checkpoint_records {
-					while self.window.len() > limit {
+					while self.window.len() > limit.get() {
 						self.window.pop_front();
 						self.start += 1;
 					}
@@ -282,7 +277,7 @@ impl<T> Encoder<T> {
 	) -> Result<Vec<u8>> {
 		let skip = config
 			.checkpoint_records
-			.map(|limit| len.saturating_sub(limit))
+			.map(|limit| len.saturating_sub(limit.get()))
 			.unwrap_or_default();
 		let start = start
 			.checked_add(skip as u64)
@@ -299,7 +294,7 @@ impl<T> Encoder<T> {
 	fn emit_header(&mut self, bytes: Vec<u8>) -> Result<Encoded> {
 		let payload = Bytes::from(bytes);
 		if payload.len() as u64 > self.max_group_bytes {
-			return Err(Error::Json("window header exceeds the group cache limit".into()));
+			return Err(moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge).into());
 		}
 
 		self.group_bytes = payload.len() as u64;
@@ -471,7 +466,13 @@ mod test {
 		let record = "x".repeat(BUDGET as usize);
 
 		let err = encoder.push(&record).err().expect("oversized header should fail");
-		assert!(err.to_string().contains("group cache limit"));
+		assert!(
+			matches!(
+				err,
+				Error::Net(moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge))
+			),
+			"{err}"
+		);
 		assert!(encoder.window().is_empty());
 
 		let frame = encoder.push(&"ok".to_string()).unwrap();

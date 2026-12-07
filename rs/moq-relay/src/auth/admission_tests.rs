@@ -25,7 +25,7 @@ async fn gateway_admission_scopes_origins_and_revoke_stops_work() {
 	let mut request = auth.request(Transport::Rtmp, "/legacy");
 	request.role = Some(Role::Publisher);
 	let admitted = cluster.admit(&auth, request).await.unwrap();
-	assert_eq!(admitted.lease.token().root.as_str(), "canonical");
+	assert_eq!(admitted.lease.granted().root.as_str(), "canonical");
 	assert_eq!(admitted.publisher.as_ref().unwrap().allowed(), prefixes(&["media"]));
 	assert!(
 		admitted.subscriber.is_none(),
@@ -174,7 +174,7 @@ async fn gateway_admission_refuses_once_in_the_shared_stats_registry() {
 	assert_eq!(values[0].1.sessions_refused.refused, 1);
 	assert_eq!(values[0].1.sessions_started, 0);
 	let mut report = moq_net::stats::Report::default();
-	registry.report(&mut report, moq_net::time::Instant::now());
+	registry.report(&mut report, moq_net::clock::Instant::now());
 	assert_eq!(
 		report.sessions[0].label.as_str(),
 		"",
@@ -210,7 +210,7 @@ async fn embedded_expired_refusals_keep_verified_root_and_tier() {
 		assert_eq!(actual, expected);
 	}
 	let mut report = moq_net::stats::Report::default();
-	registry.report(&mut report, moq_net::time::Instant::now());
+	registry.report(&mut report, moq_net::clock::Instant::now());
 	assert_eq!(report.sessions.len(), 2);
 	for entry in report.sessions {
 		assert!(["", "edge"].contains(&entry.tier.as_str()));

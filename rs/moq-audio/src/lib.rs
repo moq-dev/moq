@@ -4,14 +4,18 @@
 //! tracks, and shaped the same way. Sits on top of [`moq_mux`] and [`hang`] and
 //! adds the missing piece for native callers: Rust-native Opus and uncompressed
 //! PCM codecs that turn raw samples into HANG audio tracks and back, plus AAC-LC,
-//! which is what the gateways (RTMP, SRT, HLS, gstreamer) publish. AAC decodes in
-//! software and encodes only through a platform encoder.
+//! which is what the gateways (RTMP, SRT, HLS, gstreamer) publish. Mono and
+//! stereo AAC-LC decodes in software. On Apple platforms AudioToolbox decodes
+//! every AAC profile plus AC-3, E-AC-3, MP3, and FLAC; on Windows, Media
+//! Foundation decodes HE-AAC signaled in the config and multichannel AAC-LC.
+//! AAC encodes only through a platform encoder.
 //!
 //! - `capture` describes an audio source (`capture::Config`) and grabs buffers
 //!   per platform: a microphone via cpal (CoreAudio / WASAPI / ALSA) everywhere,
-//!   or macOS system audio via ScreenCaptureKit. `capture::Source` picks between
-//!   them and `capture::devices` lists the inputs and hands back the ids it
-//!   takes. Open `capture::Producer` once, give each bus or encoder a consumer,
+//!   system audio via ScreenCaptureKit on macOS or WASAPI process loopback on
+//!   Windows, or one application's audio on Windows. `capture::Source` picks
+//!   between them, and `capture::devices` and `capture::apps` list the inputs
+//!   and applications and hand back the ids it takes. Open `capture::Producer` once, give each bus or encoder a consumer,
 //!   and drive its `run` alongside them. Requires the `capture` feature:
 //!   they don't exist in a default build.
 //! - [`encode`] encodes PCM and publishes it through `moq_mux::container`,
@@ -19,12 +23,12 @@
 //!   - `encode::publish_capture` publishes an already-open capture consumer,
 //!     returning a `Publication` that reports its state and level, and the
 //!     `Driver` that encodes. Its rendition is registered before processing
-//!     samples. Capture keeps running while raw audio waits for a subscriber,
-//!     then encodes that history and continues live. Set
-//!     `encode::Capture::retain` to false to encode continuously instead.
+//!     samples. It encodes continuously; with `encode::Capture::on_demand`,
+//!     capture keeps running while raw audio waits for a subscriber, which
+//!     then encodes that history and continues live.
 //!   - [`encode::Producer`] publishes PCM you hand it.
 //! - [`decode`] subscribes to an encoded track and decodes it back to PCM.
-//!   [`decode::Consumer`] is the mirror of [`encode::Producer`]. It reads AAC-LC
+//!   [`decode::Consumer`] is the mirror of [`encode::Producer`]. It reads AAC
 //!   too, since a broadcast that came in through a gateway is AAC rather than one
 //!   of the codecs we encode in software.
 //! - `playback` plays decoded PCM out a speaker. `playback::Engine` owns the
@@ -67,6 +71,8 @@ mod frame;
 mod jitter;
 mod layout;
 mod level;
+#[cfg(target_os = "windows")]
+mod mediafoundation;
 mod opus;
 mod pcm;
 mod resample;

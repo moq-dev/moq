@@ -11,7 +11,7 @@ use super::segments;
 pub struct Route {
 	/// The broadcast path, each URL segment percent-decoded and escaped into one path segment.
 	/// An embedder that scopes its origin rewrites this relative to that scope before looking it up.
-	pub broadcast: String,
+	pub broadcast: moq_net::Path,
 	/// The include ID and publisher identity, when the resource belongs to one.
 	pub include: Option<Include>,
 	/// The resource requested under the broadcast.
@@ -53,8 +53,8 @@ pub enum Resource {
 		/// The rendition's name, percent-decoded.
 		rendition: String,
 	},
-	/// `@{token}/{kind}/{rendition}/init.{hash}.mp4`: a rendition's CMAF init segment,
-	/// answered by [`Rendition::init`](super::Rendition::init).
+	/// `@{token}/{kind}/{rendition}/init.{hash}.mp4`: a video or audio rendition's CMAF init
+	/// segment, answered by [`Rendition::init`](super::Rendition::init). A text rendition has none.
 	#[non_exhaustive]
 	Init {
 		/// The publisher identity's URL token, percent-decoded and without its `@`.
@@ -66,8 +66,8 @@ pub enum Resource {
 		/// The hash of the init bytes the URL names.
 		hash: String,
 	},
-	/// `@{token}/{kind}/{rendition}/seg/{segment}.m4s`: a media segment, answered by
-	/// [`Rendition::segment`](super::Rendition::segment).
+	/// `@{token}/{kind}/{rendition}/seg/{segment}.m4s`: a media segment, or `.vtt` for a text
+	/// rendition's WebVTT segment, answered by [`Rendition::segment`](super::Rendition::segment).
 	#[non_exhaustive]
 	Segment {
 		/// The publisher identity's URL token, percent-decoded and without its `@`.
@@ -83,7 +83,7 @@ pub enum Resource {
 
 impl Route {
 	/// Parse a request path such as `/project/live/@{token}/video/hd/media.m3u8`, or `None`
-	/// when it addresses nothing.
+	/// when it addresses nothing, including a broadcast that is no valid [`moq_net::Path`].
 	///
 	/// The broadcast occupies every segment before the resource suffix, which for every
 	/// resource but the master and manifest starts with the `@{token}` segment. Each segment is
@@ -153,20 +153,27 @@ impl Route {
 				broadcast,
 				Resource::Init {
 					token: parse_token(identity)?,
-					kind: Kind::parse(kind)?,
+					kind: Kind::parse(kind).filter(|kind| *kind != Kind::Text)?,
 					rendition: rendition.clone(),
 					hash: init_hash(file)?.to_string(),
 				},
 			),
-			[broadcast @ .., identity, kind, rendition, directory, file] if directory == "seg" => (
-				broadcast,
-				Resource::Segment {
-					token: parse_token(identity)?,
-					kind: Kind::parse(kind)?,
-					rendition: rendition.clone(),
-					segment: segments::Id::parse(file.strip_suffix(".m4s")?)?,
-				},
-			),
+			[broadcast @ .., identity, kind, rendition, directory, file] if directory == "seg" => {
+				let kind = Kind::parse(kind)?;
+				let extension = match kind {
+					Kind::Text => ".vtt",
+					Kind::Video | Kind::Audio => ".m4s",
+				};
+				(
+					broadcast,
+					Resource::Segment {
+						token: parse_token(identity)?,
+						kind,
+						rendition: rendition.clone(),
+						segment: segments::Id::parse(file.strip_suffix(extension)?)?,
+					},
+				)
+			}
 			_ => return None,
 		};
 
@@ -175,7 +182,7 @@ impl Route {
 		}
 		let broadcast: Vec<_> = broadcast.iter().map(|part| moq_net::path::escape(part)).collect();
 		Some(Self {
-			broadcast: broadcast.join("/"),
+			broadcast: moq_net::Path::new(&broadcast.join("/")).ok()?,
 			include,
 			resource,
 		})
@@ -206,7 +213,7 @@ mod tests {
 		assert_eq!(
 			Route::parse("/project/live/@run/video/cam%231%2Fmain%3Falt/media.m3u8"),
 			Some(Route {
-				broadcast: "project/live".to_string(),
+				broadcast: moq_net::Path::from_static("project/live"),
 				include: None,
 				resource: Resource::Media {
 					token: "run".to_string(),
@@ -227,7 +234,7 @@ mod tests {
 				| Resource::Segment { rendition, .. } => rendition.clone(),
 				Resource::Master | Resource::Manifest => return None,
 			};
-			Some((route.broadcast, rendition))
+			Some((route.broadcast.to_string(), rendition))
 		};
 
 		// The manifest for broadcast `live` and rendition `video/1080p` emits these paths.
@@ -305,6 +312,35 @@ mod tests {
 	}
 
 	#[test]
+	fn text_renditions_serve_vtt_segments_and_no_init() {
+		let resource = |path| Route::parse(path).map(|route| route.resource);
+		assert_eq!(
+			resource("/project/live/@run/text/subs/seg/ab12cd34.t2000.vtt"),
+			Some(Resource::Segment {
+				token: "run".to_string(),
+				kind: Kind::Text,
+				rendition: "subs".to_string(),
+				segment: Id {
+					generation: None,
+					tag: "ab12cd34".to_string(),
+					at: At::Pts(2000),
+				},
+			})
+		);
+		assert_eq!(
+			resource("/project/live/@run/text/subs/media.m3u8"),
+			Some(Resource::Media {
+				token: "run".to_string(),
+				kind: Kind::Text,
+				rendition: "subs".to_string(),
+			})
+		);
+		assert!(Route::parse("/project/live/@run/text/subs/seg/ab12cd34.42.m4s").is_none());
+		assert!(Route::parse("/project/live/@run/video/main/seg/ab12cd34.42.vtt").is_none());
+		assert!(Route::parse("/project/live/@run/text/subs/init.0123abcd.mp4").is_none());
+	}
+
+	#[test]
 	fn rejects_empty_path_segments() {
 		assert!(Route::parse("/project//live/master.m3u8").is_none());
 	}
@@ -316,13 +352,17 @@ mod tests {
 			("/project%2Fprivate/master.m3u8", r"project\/private"),
 			("/a%5Cb/master.m3u8", r"a\\b"),
 		] {
-			let route = Route::parse(url).unwrap();
-			assert_eq!(route.broadcast, broadcast, "{url}");
 			// Until the previous release is gone, a trailing escaped `/` is refused as a path,
 			// which reaches `project/private` no more than a whole segment does.
-			let path = moq_net::Path::new(&route.broadcast).ok();
+			let Some(route) = Route::parse(url) else {
+				assert!(moq_net::Path::new(broadcast).is_err(), "{url}");
+				continue;
+			};
+			assert_eq!(route.broadcast.as_str(), broadcast, "{url}");
 			assert!(
-				path.is_none_or(|path| !path.has_prefix(&moq_net::Path::from_static("project/private"))),
+				!route
+					.broadcast
+					.has_prefix(&moq_net::Path::from_static("project/private")),
 				"{url}"
 			);
 		}
@@ -335,7 +375,7 @@ mod tests {
 				"/room/live/@parent/include/a%2Fb/video/same%2Fname/@child/{suffix}"
 			))
 			.unwrap();
-			assert_eq!(route.broadcast, "room/live");
+			assert_eq!(route.broadcast.as_str(), "room/live");
 			assert_eq!(
 				route.include,
 				Some(Include {
@@ -350,13 +390,13 @@ mod tests {
 			assert_eq!(token, "parent");
 		}
 		let own = Route::parse("/room/@parent/include/id/@child/video/main/media.m3u8").unwrap();
-		assert_eq!(own.broadcast, "room/@parent/include/id");
+		assert_eq!(own.broadcast.as_str(), "room/@parent/include/id");
 		assert!(own.include.is_none());
 		let escaped = Route::parse("/room%2Flive/@parent/include/id/video/main/@child/media.m3u8").unwrap();
-		assert_eq!(escaped.broadcast, r"room\/live");
+		assert_eq!(escaped.broadcast.as_str(), r"room\/live");
 		// Include-shaped but for the child slot: an ordinary URL on a longer broadcast path.
 		let own = Route::parse("/room/@parent/include/id/video/@run/audio/seg/media.m3u8").unwrap();
-		assert_eq!(own.broadcast, "room/@parent/include/id/video");
+		assert_eq!(own.broadcast.as_str(), "room/@parent/include/id/video");
 		assert!(own.include.is_none());
 		match own.resource {
 			Resource::Media { token, kind, rendition } => {

@@ -206,6 +206,7 @@ impl Invocation {
 	pub fn dial_only(&self, command: &str, allow: &[&str]) -> anyhow::Result<()> {
 		let dials = |flag: &&&usage_rs::Flag<'_>| {
 			owns::<moq_tokio::connect::Config>(flag)
+				|| owns::<moq_tokio::connect::Target>(flag)
 				|| owns::<moq_tokio::quic::Config>(flag)
 				|| allow
 					.iter()
@@ -406,20 +407,32 @@ impl Invocation {
 					output.display()
 				);
 			}
-			if let Some(stdout) = export.sink.container() {
+			if let Some(stdout) = export.sink.container()
+				&& matches!(stdout.format, SubscribeFormat::H264 | SubscribeFormat::H265)
+			{
 				anyhow::ensure!(
-					stdout.follow.is_zero() || matches!(stdout.format, SubscribeFormat::Ts),
-					"--linger is gone, and following a broadcast's return needs an output that can mark the restart: only `export ts --follow` can"
+					export.select.video != Some(crate::subscribe::Mode::Off),
+					"--video off leaves nothing for a video elementary stream; pick a container format"
 				);
-				if matches!(stdout.format, SubscribeFormat::H264 | SubscribeFormat::H265) {
-					anyhow::ensure!(
-						export.select.video != Some(crate::subscribe::Mode::Off),
-						"--video off leaves nothing for a video elementary stream; pick a container format"
-					);
-					if let Some(flag) = export.select.audio_flag() {
-						anyhow::bail!("a video elementary stream has no audio; remove {flag}");
-					}
+				if let Some(flag) = export.select.audio_flag() {
+					anyhow::bail!("a video elementary stream has no audio; remove {flag}");
 				}
+			}
+			if let Some(stdout) = export.sink.container()
+				&& matches!(
+					stdout.format,
+					SubscribeFormat::H264 | SubscribeFormat::H265 | SubscribeFormat::Flv
+				) {
+				anyhow::ensure!(
+					export.select.text_name.is_none(),
+					"video elementary streams and FLV carry no text; remove --text-name"
+				);
+			}
+			if let Some(stdout) = export.sink.container()
+				&& matches!(stdout.format, SubscribeFormat::Vtt | SubscribeFormat::Subrip)
+				&& let Some(flag) = export.select.media_flag()
+			{
+				anyhow::bail!("a text sidecar has no video or audio; remove {flag}");
 			}
 			if let Some(sink) = export.sink.ignores_selection()
 				&& let Some(flag) = export.select.flag()
@@ -497,7 +510,11 @@ pub struct MoqSide {
 	#[usage(long = "name", hide = true)]
 	name: Option<String>,
 
-	/// MoQ client config (`--connect`, `--connect-bind`, `--connect-tls-*`, ...).
+	/// The peer to dial (`--connect`, `--connect-token`).
+	#[usage(flatten)]
+	pub target: moq_tokio::connect::Target,
+
+	/// How to dial it, and the template cluster dials share (`--connect-bind`, `--connect-tls-*`, ...).
 	#[usage(flatten)]
 	pub client: moq_tokio::connect::Config,
 
@@ -530,7 +547,8 @@ pub struct MoqSide {
 impl MoqSide {
 	/// Every released spelling this invocation used, across all three sections.
 	fn deprecated(&self) -> moq_tokio::cli::Deprecated {
-		let mut found = self.client.deprecated();
+		let mut found = self.target.deprecated();
+		found.extend(self.client.deprecated());
 		found.extend(self.quic.deprecated());
 		found.extend(self.server.deprecated());
 		found.extend(self.cluster.deprecated());
@@ -587,13 +605,13 @@ impl MoqSide {
 	/// `devices` is exempt.
 	pub fn validate(&self) -> anyhow::Result<()> {
 		anyhow::ensure!(
-			self.client.url.is_some() || self.serves() || self.cluster_dials(),
+			self.target.url.is_some() || self.serves() || self.cluster_dials(),
 			"a MoQ side is required: pass --connect <url> to dial a relay, a --listen option to self-host, --cluster-lan to mesh over the LAN, or --cluster-connect to join a cluster"
 		);
 		// The `--connect` client and the cluster's WAN dials each bind
 		// `--connect-bind` for QUIC, so a fixed port would collide halfway through startup.
 		anyhow::ensure!(
-			!(self.client.url.is_some()
+			!(self.target.url.is_some()
 				&& self.cluster_dials()
 				&& self.client.bind.is_some_and(|bind| bind.port() != 0)),
 			"--connect-bind with a fixed port cannot serve both --connect and --cluster-connect / --cluster-api-url, which each bind it: use port 0, or drop --connect (unset MOQ_CONNECT if it supplies the URL)"
@@ -803,14 +821,13 @@ pub struct Import {
 	latency_max: Option<moq_tokio::cli::Duration>,
 
 	/// Name a media report track in the catalog's `stats` section and fill it with what each
-	/// track has written, about once a second while subscribed. The stdin imports and capture
-	/// only.
+	/// track has written, about once a second while subscribed. Available on media imports that build a catalog.
 	#[usage(long)]
 	pub report: bool,
 
 	/// Solicit viewer feedback in the catalog: `export --echo <NAME>` publishes `<NAME>.echo`
 	/// under this prefix, resolved against the broadcast like a relative URL (`viewers` from
-	/// `room/event` is `room/viewers`). The stdin imports and capture only.
+	/// `room/event` is `room/viewers`). Available on media imports that build a catalog.
 	#[usage(long, value_name = "PATH")]
 	pub echo_path: Option<String>,
 
@@ -889,24 +906,22 @@ impl ImportSource {
 		})
 	}
 
-	/// Why the CLI can't add a section to this source's first catalog, or `None` when it can:
-	/// a stdin import's one catalog waits for its importer's tracks, and a capture's for its
-	/// encoders.
+	pub(crate) fn is_capture(&self) -> bool {
+		#[cfg(feature = "capture")]
+		if matches!(self, Self::Capture(_)) {
+			return true;
+		}
+		false
+	}
+
+	/// Why this source cannot add a section to its published catalog.
 	fn catalog_refusal(&self) -> Option<&'static str> {
 		match self {
 			Self::Ts(args) if args.program == Some(TsProgram::All) => {
 				Some("`import ts --program all` builds a catalog per program")
 			}
-			Self::Hls(_)
-			| Self::Rtmp(_)
-			| Self::Srt(_)
-			| Self::Rtsp(_)
-			| Self::Webrtc(_)
-			| Self::Rtc(_)
-			| Self::Archive(_) => Some("the gateway and archive imports build their own catalogs"),
-			#[cfg(feature = "capture")]
-			Self::Capture(_) => None,
-			Self::H264 | Self::Fmp4(_) | Self::Ts(_) | Self::Flv => None,
+			Self::Archive(_) => Some("the archive replays the recorded catalog verbatim"),
+			_ => None,
 		}
 	}
 
@@ -1070,7 +1085,9 @@ impl Export {
 			ExportSink::Mkv(args) => found.extend(args.container.deprecated()),
 			ExportSink::Ts(args) => found.extend(args.deprecated()),
 			ExportSink::Flv(args) => found.extend(args.deprecated()),
-			ExportSink::H264(args) | ExportSink::H265(args) => found.extend(args.deprecated()),
+			ExportSink::H264(args) | ExportSink::H265(args) | ExportSink::Vtt(args) | ExportSink::Subrip(args) => {
+				found.extend(args.deprecated())
+			}
 			ExportSink::Rtmp(rtmp) => found.extend(rtmp.deprecated()),
 			ExportSink::Hls(hls) => found.extend(hls.deprecated()),
 			ExportSink::Rtc(_) => found.flag("export rtc", None, "export webrtc"),
@@ -1098,6 +1115,10 @@ pub enum ExportSink {
 	H264(Container),
 	/// H.265 Annex-B elementary stream to stdout.
 	H265(Container),
+	/// One text rendition as a WebVTT file to stdout.
+	Vtt(Container),
+	/// One text rendition as a SubRip (`.srt`) file to stdout.
+	Subrip(Container),
 	/// Serve HLS / LL-HLS and DASH over HTTP.
 	Hls(crate::hls::ExportArgs),
 	/// RTMP: push to a remote (`--connect`) or serve plays (`--listen`).
@@ -1113,6 +1134,8 @@ pub enum ExportSink {
 	Archive(crate::archive::ExportArgs),
 	/// Write the broadcast's media reports (`import --report`) to stdout as JSON lines.
 	Report,
+	/// Write the grade of the broadcast's media reports (`import --report`) to stdout as JSON lines.
+	Health,
 	/// Write the feedback of every `.echo` broadcast under `--broadcast` to stdout as JSON lines.
 	Echo,
 }
@@ -1121,7 +1144,14 @@ impl ExportSink {
 	/// The sink's name when it doesn't apply selection, so the selection flags would be ignored.
 	fn ignores_selection(&self) -> Option<&'static str> {
 		Some(match self {
-			Self::Fmp4(_) | Self::Mp4(_) | Self::Mkv(_) | Self::Flv(_) | Self::H264(_) | Self::H265(_) => return None,
+			Self::Fmp4(_)
+			| Self::Mp4(_)
+			| Self::Mkv(_)
+			| Self::Flv(_)
+			| Self::H264(_)
+			| Self::H265(_)
+			| Self::Vtt(_)
+			| Self::Subrip(_) => return None,
 			Self::Ts(_) => "ts",
 			Self::Hls(_) => "hls",
 			Self::Rtmp(_) => "rtmp",
@@ -1129,6 +1159,7 @@ impl ExportSink {
 			Self::Webrtc(_) | Self::Rtc(_) => "webrtc",
 			Self::Archive(_) => "archive",
 			Self::Report => "report",
+			Self::Health => "health",
 			Self::Echo => "echo",
 		})
 	}
@@ -1137,6 +1168,7 @@ impl ExportSink {
 	fn report(&self) -> Option<&'static str> {
 		match self {
 			Self::Report => Some("report"),
+			Self::Health => Some("health"),
 			Self::Echo => Some("echo"),
 			_ => None,
 		}
@@ -1153,7 +1185,7 @@ impl ExportSink {
 		let container = |format, container: &Container| ContainerSink {
 			format,
 			max_delay: container.max_delay.into(),
-			follow: container.linger.into(),
+			follow: Duration::ZERO,
 			stitch: false,
 			fragment_duration: None,
 			mux_rate: None,
@@ -1163,7 +1195,7 @@ impl ExportSink {
 		let buffered = |format, args: &Buffered| ContainerSink {
 			format,
 			max_delay: args.delay.into(),
-			follow: args.linger.into(),
+			follow: Duration::ZERO,
 			stitch: false,
 			fragment_duration: None,
 			mux_rate: None,
@@ -1197,6 +1229,8 @@ impl ExportSink {
 			Self::Flv(args) => buffered(SubscribeFormat::Flv, args),
 			Self::H264(args) => container(SubscribeFormat::H264, args),
 			Self::H265(args) => container(SubscribeFormat::H265, args),
+			Self::Vtt(args) => container(SubscribeFormat::Vtt, args),
+			Self::Subrip(args) => container(SubscribeFormat::Subrip, args),
 			_ => return None,
 		})
 	}
@@ -1208,8 +1242,7 @@ pub struct ContainerSink {
 	/// The staleness budget, also the FLV/MKV release delay and how far behind the source `ts`
 	/// runs (`--delay`).
 	pub max_delay: Duration,
-	/// How long to wait for the broadcast to come back (`ts` only; the others refuse their
-	/// hidden `--linger`).
+	/// How long to wait for the broadcast to come back (`ts` only).
 	pub follow: Duration,
 	/// Follow a replacement as a program switch (`ts` only).
 	pub stitch: bool,
@@ -1228,11 +1261,6 @@ pub struct Container {
 	/// How far a group may fall behind the live edge before it is skipped (e.g. `500ms`, `1s`).
 	#[usage(long, default = "500ms")]
 	pub max_delay: moq_tokio::cli::Duration,
-
-	/// The released spelling of `export ts --follow`, accepted only to refuse a nonzero value:
-	/// only TS can mark where a returned broadcast restarts.
-	#[usage(long, default = "0s", hide = true)]
-	pub linger: moq_tokio::cli::Duration,
 
 	/// The released spelling of [`Self::max_delay`].
 	#[usage(long = "max-age", hide = true)]
@@ -1265,10 +1293,6 @@ pub struct Buffered {
 	/// drops none as late, but still skips a stalled group once a newer one is ready.
 	#[usage(long, default = "500ms")]
 	pub delay: moq_tokio::cli::Duration,
-	/// The released spelling of `export ts --follow`, accepted only to refuse a nonzero value:
-	/// only TS can mark a broadcast restart.
-	#[usage(long, default = "0s", hide = true)]
-	pub linger: moq_tokio::cli::Duration,
 	/// An older spelling of the staleness setting.
 	#[usage(long = "max-age", hide = true)]
 	max_age: Option<moq_tokio::cli::Duration>,
@@ -1330,8 +1354,8 @@ pub struct Transport {
 	/// Defaults to the multiplex rate the catalog recorded from a constant-rate
 	/// source (`mpegts.muxRate`), plus 60,160 b/s (a packet every 25 ms slot) for
 	/// the export's own clock and framing, and below 50 ms of `--delay` at least two
-	/// AAC frames a slot; without either the output is unpadded. A rate given here is
-	/// used as is.
+	/// AAC frames a slot. Use 0 to leave the output unpadded, even with a catalog rate.
+	/// Padded rates must be greater than 60,160 b/s and at most 1,000,000,000 b/s.
 	#[usage(long)]
 	pub mux_rate: Option<u64>,
 
@@ -1420,7 +1444,7 @@ mod tests {
 	}
 
 	/// Only TS can mark where a returned broadcast restarts, so only `export ts` follows one.
-	/// The released `--linger` points there, as a rename on `ts` and a refusal elsewhere.
+	/// The released `--linger` is a rename on `ts` and unknown elsewhere.
 	#[test]
 	fn follow_is_ts_only() {
 		let parse = |format: &str, flag: &str, value: &str| {
@@ -1433,16 +1457,7 @@ mod tests {
 		assert!(err.to_string().contains("--linger -> --follow"), "{err}");
 		for format in ["fmp4", "mkv", "flv", "h264", "h265"] {
 			assert!(parse(format, "--follow", "10s").is_err(), "{format} takes no --follow");
-			let err = parse(format, "--linger", "10s")
-				.unwrap()
-				.validate()
-				.unwrap_err()
-				.to_string();
-			assert!(err.contains("export ts --follow"), "{format}: {err}");
-			assert!(
-				parse(format, "--linger", "0s").unwrap().validate().is_ok(),
-				"{format}: a zero --linger is always fine"
-			);
+			assert!(parse(format, "--linger", "0s").is_err(), "{format} takes no --linger");
 		}
 	}
 
@@ -1745,6 +1760,18 @@ mod tests {
 		}
 	}
 
+	/// `--text-name` is refused by the sinks that carry no text, rather than ignored.
+	#[test]
+	fn text_name_needs_a_sink_with_text() {
+		for sink in ["h264", "h265", "flv"] {
+			let flags = ["--text-name", "captions", sink];
+			assert!(export(&flags).unwrap().validate().is_err(), "{flags:?} must be refused");
+		}
+		for sink in ["fmp4", "mkv", "vtt", "subrip"] {
+			export(&["--text-name", "captions", sink]).unwrap().validate().unwrap();
+		}
+	}
+
 	/// Leaving a role out can't be combined with narrowing it, or with leaving the
 	/// other role out too.
 	#[test]
@@ -1836,9 +1863,9 @@ mod tests {
 		}
 	}
 
-	/// `--report` and `--echo-path` go where the CLI builds the one catalog they add a section to.
+	/// Locally built catalogs carry both sections, including catalogs built by gateway sessions.
 	#[test]
-	fn catalog_sections_need_a_catalog_the_cli_builds() {
+	fn media_imports_accept_catalog_sections() {
 		let import = |flags: &[&str], source: &[&str]| {
 			let argv = ["moq", "--connect", "http://relay", "--broadcast", "room", "import"];
 			Invocation::try_parse_from(argv.iter().chain(flags).chain(source).copied()).unwrap()
@@ -1850,19 +1877,17 @@ mod tests {
 				&["flv"],
 				&["h264"],
 				&["ts", "--program", "1"],
+				&["hls", "http://origin/master.m3u8"],
+				&["rtmp", "--listen", "127.0.0.1:1935"],
+				&["rtsp", "--connect", "rtsp://camera/stream"],
 			] {
 				import(flags, source).validate().unwrap();
 			}
 			#[cfg(feature = "capture")]
 			import(flags, &["capture"]).validate().unwrap();
-			for source in [
-				["ts", "--program", "all"].as_slice(),
-				&["hls", "http://origin/master.m3u8"],
-				&["rtmp", "--listen", "127.0.0.1:1935"],
-				&["rtsp", "--connect", "rtsp://camera/stream"],
-			] {
+			for source in [["ts", "--program", "all"].as_slice(), &["archive", "file:///recording"]] {
 				let err = import(flags, source).validate().unwrap_err().to_string();
-				assert!(err.contains(flags[0]), "{flags:?} {source:?}: {err}");
+				assert!(err.contains(flags[0]), "{source:?} {flags:?}: {err}");
 			}
 		}
 	}
@@ -2397,7 +2422,7 @@ mod tests {
 
 		// The globals are read once, from the first chunk, and shared by every stage.
 		assert_eq!(
-			cli.moq.client.url.as_ref().map(ToString::to_string).as_deref(),
+			cli.moq.target.url.as_ref().map(ToString::to_string).as_deref(),
 			Some("http://localhost:4444/event")
 		);
 
@@ -2750,7 +2775,7 @@ mod tests {
 
 		let ambient = Invocation::try_parse_from(["moq", "auth", "generate"]).expect("parse");
 		assert!(
-			ambient.moq.client.url.is_some(),
+			ambient.moq.target.url.is_some(),
 			"the resolved side should still pick the variable up"
 		);
 		assert!(

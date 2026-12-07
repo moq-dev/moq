@@ -20,7 +20,7 @@ class FakePipeline {
 }
 const broadcasts: { enabled: Signal<boolean> }[] = [];
 class FakeBroadcast {
-	net = new Signal(undefined);
+	out = { active: new Signal(undefined) };
 	catalog = { mutate: (fn: (value: object) => void) => fn({}) };
 	constructor(props: { enabled: Signal<boolean> }) {
 		broadcasts.push(props);
@@ -46,7 +46,8 @@ function setup() {
 	broadcasts.length = 0;
 	const bandwidth = new Signal(undefined);
 	const local = new Local({
-		connection: { origin: new Signal(undefined), allocator: bandwidth } as never,
+		origin: new Signal(undefined),
+		bandwidth: bandwidth as never,
 		identity: Path.from("alice"),
 	});
 	const [camera, screenBroadcast] = broadcasts;
@@ -64,6 +65,7 @@ test("a screen share publishes only while joined", async () => {
 		local.screen.enabled.set(true);
 		screen.out.state.set({ kind: "live", media: { video: {} } });
 		await flush();
+		expect(broadcasts.camera).not.toHaveProperty("flip", true);
 		expect(broadcasts.camera.enabled.peek()).toBe(false);
 		expect(broadcasts.screen.enabled.peek()).toBe(false);
 		expect(screenEncoders()).toEqual([false, false, false]);
@@ -93,16 +95,16 @@ test("screen capture stays enabled while prompting and resets after a live share
 		screen.out.state.set({ kind: "prompting" });
 		await flush();
 		expect(local.screen.enabled.peek()).toBe(true);
-		expect(local.preview.peek().screen).toBe(false);
+		expect(local.out.preview.peek().screen).toBe(false);
 
 		screen.out.state.set({ kind: "live", media: { video: {} } });
 		await flush();
-		expect(local.preview.peek().screen).toBe(true);
+		expect(local.out.preview.peek().screen).toBe(true);
 
 		screen.out.state.set({ kind: "ended", reason: "stopped" });
 		await flush();
 		expect(local.screen.enabled.peek()).toBe(false);
-		expect(local.preview.peek().screen).toBe(false);
+		expect(local.out.preview.peek().screen).toBe(false);
 	} finally {
 		local.close();
 	}
@@ -118,8 +120,23 @@ test("a dismissed screen picker turns sharing off", async () => {
 		screen.out.state.set({ kind: "ended", reason: "dismissed" });
 		await flush();
 		expect(local.screen.enabled.peek()).toBe(false);
-		expect(local.preview.peek().screen).toBe(false);
+		expect(local.out.preview.peek().screen).toBe(false);
 	} finally {
 		local.close();
 	}
+});
+
+test("a read-only switch is refused before anything captures", () => {
+	sources.length = 0;
+	// It would otherwise be stored as the switch's value and read as on.
+	const enabled = { peek: () => false, subscribe: () => () => {}, changed: () => () => {}, watch: () => () => {} };
+	expect(
+		() =>
+			new Local({
+				origin: new Signal(undefined),
+				identity: Path.from("alice"),
+				enabled: enabled as never,
+			}),
+	).toThrow(TypeError);
+	expect(sources).toHaveLength(0);
 });

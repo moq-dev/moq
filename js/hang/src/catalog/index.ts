@@ -1,8 +1,7 @@
 /**
  * JSON catalog schema and types describing a broadcast's tracks: audio/video decoder configs for
- * WebCodecs, container format, rendition layout, the `sync` section (the broadcast's `clock` and
- * join `interval`),
- * plus the `json` and `binary` data sections, optional `stats` and `echo` discovery, and
+ * WebCodecs (with AAC, Opus, and hex helpers for their fields), container format, rendition
+ * layout, the `sync` section (the broadcast's `clock` and join `interval`), plus the `json` and `binary` data sections, optional `stats` and `echo` discovery, and
  * broadcasts listed in `include` without opening them.
  *
  * @module
@@ -11,6 +10,11 @@
 import type * as z from "zod/mini";
 import * as audio from "./audio.ts";
 import * as video from "./video.ts";
+
+/** AAC codec constraints and AudioSpecificConfig parsing. */
+export * as Aac from "./aac.ts";
+/** Opus codec constraints and `OpusHead` parsing. */
+export * as Opus from "./opus.ts";
 
 /** Audio quality ordering. */
 export const Audio = { ranked: audio.ranked };
@@ -32,12 +36,12 @@ export * from "./clock.ts";
 export * from "./container.ts";
 export * from "./echo.ts";
 export * from "./format.ts";
-export * from "./hex.ts";
+export { Hex } from "./hex.ts";
 export * from "./include.ts";
-export * from "./integers.ts";
+export { type U8, type U53, u8, u53 } from "./integers.ts";
 export * from "./json.ts";
 export * from "./mode.ts";
-export * from "./path.ts";
+export type { RelativeBroadcast } from "./path.ts";
 export * from "./priority.ts";
 export * from "./root.ts";
 export * from "./stats.ts";

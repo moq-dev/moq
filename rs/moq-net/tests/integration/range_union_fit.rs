@@ -5,6 +5,7 @@
 
 use crate::WithMax as _;
 use crate::support;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -13,7 +14,7 @@ use moq_net::{Timestamp, Version};
 use support::harness::{MockConnectOptions, connect_mock};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
-const VERSION: &str = "moq-lite-07-wip";
+const VERSION: &str = "moq-lite-07";
 
 /// Group keys past 2^32, so each range's times take five bytes on the wire.
 const BASE: u64 = 1 << 32;
@@ -32,9 +33,8 @@ fn produce_origin(hop: u64) -> moq_net::origin::Producer {
 }
 
 fn write_group(track: &moq_net::track::Producer, key: u64) {
-	let mut group = track.create_group(moq_net::group::Info { start: key }).unwrap();
-	group
-		.write_frame(Timestamp::from_millis(key).unwrap(), &b"x"[..])
+	let group = track
+		.append_group(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
 		.unwrap();
 	group.finish().unwrap();
 }

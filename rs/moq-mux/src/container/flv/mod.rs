@@ -16,7 +16,7 @@
 //! Each codec's config record passes straight through as the catalog
 //! `description` (or, for the in-band codecs VP9 / MP3 / AC-3 / E-AC-3, is read
 //! from the frame), and the sample bytes already match the
-//! [`Legacy`](crate::catalog::hang::Container) container, so no codec transform is
+//! [`Legacy`](crate::catalog::hang::Wire) container, so no codec transform is
 //! needed. Other legacy codecs (VP6, Speex, …) and the E-RTMP FLAC audio are
 //! rejected on import and export.
 
@@ -78,6 +78,15 @@ pub enum Error {
 	/// carry.
 	#[error("{0}")]
 	Malformed(String),
+
+	/// A video frame resolved to a negative presentation timestamp.
+	#[error("negative FLV video presentation timestamp: dts={dts_ms}ms composition_time={composition_time_ms}ms")]
+	NegativePts {
+		/// The FLV tag decode timestamp in milliseconds.
+		dts_ms: u64,
+		/// The signed FLV composition-time offset in milliseconds.
+		composition_time_ms: i32,
+	},
 }
 
 #[cfg(test)]

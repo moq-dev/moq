@@ -22,7 +22,7 @@ import { Timescale, Timestamp } from "../time.ts";
 import type { InfoInit } from "../track.ts";
 import { trackMetaOf, wireOf } from "../wire.ts";
 import { Subscribe } from "./subscribe.ts";
-import { ALPN_06, ALPN_07_WIP, Version } from "./version.ts";
+import { ALPN_06, ALPN_07, Version } from "./version.ts";
 
 const url = new URL("https://localhost:4443/test");
 const path = Path.from("room");
@@ -62,7 +62,7 @@ function tap(): { heard: { version: Version; meta: boolean }[]; payloads: () => 
 // the relay serves the viewer its session's broadcast itself, or the logical front a route of that
 // broadcast lands in.
 async function chain(up: Version, down: Version, via: (typeof VIA)[number], info: InfoInit = {}) {
-	const alpn = (version: Version) => (version === Version.DRAFT_07 ? ALPN_07_WIP : ALPN_06);
+	const alpn = (version: Version) => (version === Version.DRAFT_07 ? ALPN_07 : ALPN_06);
 	const upstream = createMockTransportPair(alpn(up));
 	const downstream = createMockTransportPair(alpn(down));
 	const source = new OriginProducer();
@@ -70,8 +70,8 @@ async function chain(up: Version, down: Version, via: (typeof VIA)[number], info
 	const table = new OriginProducer();
 	const sessions = await Promise.all([
 		connect({ url, transport: upstream.client, publish: source.consume() }),
-		accept({ transport: upstream.server, url, version: up }),
-		accept({ transport: downstream.server, url, version: down, publish: relay.consume() }),
+		accept({ transport: upstream.server, url }),
+		accept({ transport: downstream.server, url, publish: relay.consume() }),
 		connect({ url, transport: downstream.client }),
 	]);
 	const [, ingest, , viewer] = sessions;
@@ -100,10 +100,9 @@ async function chain(up: Version, down: Version, via: (typeof VIA)[number], info
 	return {
 		remote,
 		track,
-		// A group at `at` ms of one big frame and an empty one after it.
-		write(key: bigint, at: number) {
-			const group = track.createGroup(key);
-			group.writeFrame({ payload: new Uint8Array(BIG), timestamp: Timestamp.fromMillis(at) });
+		// A group at `at` ms, its key, of one big frame and an empty one after it.
+		write(at: number) {
+			const group = track.appendGroup({ payload: new Uint8Array(BIG), timestamp: Timestamp.fromMillis(at) });
 			group.writeFrame({ payload: new Uint8Array(0), timestamp: Timestamp.fromMillis(at + 1) });
 			group.finish();
 		},
@@ -128,7 +127,7 @@ async function headers(clock: Manual, reader: Meta.Subscriber): Promise<[bigint,
 	for (;;) {
 		const header = await clock.drive(timeout(TIMEOUT, group.nextHeader()));
 		if (!header) break;
-		frames.push([header.size, header.timestamp.asMillis()]);
+		frames.push([header.size, header.timestamp.value]);
 	}
 	return [group.start, frames];
 }
@@ -140,7 +139,7 @@ test.each(VIA)("metadata crosses lite-07 hops without payload via the relay's %s
 	const { heard, payloads } = tap();
 	const chained = await chain(Version.DRAFT_07, Version.DRAFT_07, via);
 	try {
-		chained.write(0n, 0);
+		chained.write(0);
 		const reader = chained.remote.meta("video").subscribe();
 		expect(await headers(clock, reader)).toEqual([
 			0n,
@@ -149,9 +148,9 @@ test.each(VIA)("metadata crosses lite-07 hops without payload via the relay's %s
 				[0, 1],
 			],
 		]);
-		chained.write(1n, 10);
+		chained.write(10);
 		expect(await headers(clock, reader)).toEqual([
-			1n,
+			10n,
 			[
 				[BIG, 10],
 				[0, 11],
@@ -172,13 +171,14 @@ test.each(VIA)("metadata pulls payload only across an older hop via the relay's 
 	const { heard, payloads } = tap();
 	const chained = await chain(Version.DRAFT_06, Version.DRAFT_07, via);
 	try {
-		chained.write(0n, 0);
+		chained.write(0);
 		const reader = chained.remote.meta("video").subscribe();
 		expect(await headers(clock, reader)).toEqual([
 			0n,
 			[
 				[BIG, 0],
-				[0, 1],
+				// A lite-06 hop drops the second frame's timestamp, leaving the group's key.
+				[0, 0],
 			],
 		]);
 		// The lite-06 hop cannot carry the mode, so the relay pulls the payload across it alone.
@@ -202,7 +202,7 @@ test.each(VIA)("readers share the payload subscription across an older hop via t
 	try {
 		const payload = chained.remote.track("video").subscribe();
 		const meta = chained.remote.meta("video").subscribe();
-		chained.write(0n, 0);
+		chained.write(0);
 		const group = defined(await clock.drive(timeout(TIMEOUT, payload.recvGroup())));
 		const frame = defined(await clock.drive(timeout(TIMEOUT, group.readFrame())));
 		expect(frame.payload.byteLength).toBe(BIG);
@@ -210,7 +210,8 @@ test.each(VIA)("readers share the payload subscription across an older hop via t
 			0n,
 			[
 				[BIG, 0],
-				[0, 1],
+				// A lite-06 hop drops the second frame's timestamp, leaving the group's key.
+				[0, 0],
 			],
 		]);
 		await clock.advance(Duration.millis(1000));
@@ -231,7 +232,7 @@ test.each(VIA)("a payload reader and a metadata reader each get their own via th
 	const { payloads } = tap();
 	const chained = await chain(Version.DRAFT_07, Version.DRAFT_07, via);
 	try {
-		chained.write(0n, 0);
+		chained.write(0);
 		const payload = chained.remote.track("video").subscribe();
 		const meta = chained.remote.meta("video").subscribe();
 		const group = defined(await clock.drive(timeout(TIMEOUT, payload.recvGroup())));
@@ -251,9 +252,9 @@ test.each(VIA)("a payload reader and a metadata reader each get their own via th
 		payload.close();
 		await clock.advance(Duration.millis(1000));
 		const before = payloads();
-		chained.write(1n, 10);
+		chained.write(10);
 		expect(await headers(clock, meta)).toEqual([
-			1n,
+			10n,
 			[
 				[BIG, 10],
 				[0, 11],
@@ -284,10 +285,10 @@ test("a payload lookup never gets the metadata copy", async () => {
 	const payloadTrack = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
 
 	// Each copy's groups are its own: payload frames for the payload reader, headers for the other.
-	const written = payloadTrack.createGroup(0n);
+	const written = hooks.createEmpty(payloadTrack, 0n);
 	written.writeFrame({ payload: new Uint8Array(5), timestamp: Timestamp.fromMillis(0) });
 	written.finish();
-	const header = metaTrack.createGroup(0n);
+	const header = hooks.createEmpty(metaTrack, 0n);
 	expect(() => header.writeFrame({ payload: new Uint8Array(5), timestamp: Timestamp.fromMillis(0) })).toThrow();
 	hooks.writeGroupHeader(header, Timestamp.fromMillis(0), 7);
 	header.finish();
@@ -306,7 +307,7 @@ test("a payload lookup never gets the metadata copy", async () => {
 test("a metadata lookup reads the payload copy where none is kept apart", async () => {
 	const broadcast = new BroadcastProducer();
 	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
-	const group = track.createGroup(0n);
+	const group = hooks.createEmpty(track, 0n);
 	group.writeFrame({ payload: new Uint8Array(9), timestamp: Timestamp.fromMillis(0) });
 	group.finish();
 	const reader = trackMetaOf("video", broadcast.consume()).subscribe();
@@ -343,13 +344,14 @@ test.each(VIA)("metadata reads headers over an older session via the relay's %s"
 	const { heard } = tap();
 	const chained = await chain(Version.DRAFT_07, Version.DRAFT_06, via);
 	try {
-		chained.write(0n, 0);
+		chained.write(0);
 		const reader = chained.remote.meta("video").subscribe();
 		expect(await headers(clock, reader)).toEqual([
 			0n,
 			[
 				[BIG, 0],
-				[0, 1],
+				// A lite-06 hop drops the second frame's timestamp, leaving the group's key.
+				[0, 0],
 			],
 		]);
 		const down = heard.filter((subscribe) => subscribe.version === Version.DRAFT_06);
@@ -369,7 +371,7 @@ test("a payload subscription continues from a metadata position", async () => {
 	const chained = await chain(Version.DRAFT_07, Version.DRAFT_07, "session");
 	try {
 		const reader = chained.remote.meta("video").subscribe();
-		const written = chained.track.createGroup(0n);
+		const written = hooks.createEmpty(chained.track, 0n);
 		for (const at of [0, 1])
 			written.writeFrame({ payload: new Uint8Array(BIG), timestamp: Timestamp.fromMillis(at) });
 		const group = defined(await clock.drive(timeout(TIMEOUT, reader.recvGroup())));
@@ -403,17 +405,13 @@ test.each(VIA)("a metadata history fill carries no payload via the relay's %s", 
 	const { payloads } = tap();
 	const chained = await chain(Version.DRAFT_07, Version.DRAFT_07, via);
 	try {
-		chained.write(0n, 0);
-		chained.write(1n, 10);
-		chained.write(2n, 20);
+		chained.write(0);
+		chained.write(10);
+		chained.write(20);
 		const reader = chained.remote.meta("video").subscribe({ ranges: [{ order: "ascending" }] });
-		for (const [key, at] of [
-			[0n, 0],
-			[1n, 10],
-			[2n, 20],
-		] as const) {
+		for (const at of [0, 10, 20]) {
 			expect(await headers(clock, reader)).toEqual([
-				key,
+				BigInt(at),
 				[
 					[BIG, at],
 					[0, at + 1],
@@ -427,8 +425,7 @@ test.each(VIA)("a metadata history fill carries no payload via the relay's %s", 
 	}
 });
 
-// A compressed track's headers name each frame's plain size, read from a local payload copy and from
-// a lite-07 metadata copy alike.
+// A compressed track exposes each frame's declared plain size before its payload finishes.
 test("metadata names a compressed frame by its plain size", async () => {
 	using clock = manual();
 	const chained = await chain(Version.DRAFT_07, Version.DRAFT_07, "session", { compression: "deflate" });
@@ -437,13 +434,30 @@ test("metadata names a compressed frame by its plain size", async () => {
 		const track = defined(local.createTrack("video", { timescale: Timescale.MILLI, compression: "deflate" }));
 		const remote = chained.remote.meta("video").subscribe();
 		const near = local.consume().meta("video").subscribe();
-		for (const producer of [chained.track, track]) {
-			const group = producer.createGroup(0n);
-			group.writeFrame({ payload: new Uint8Array(BIG), timestamp: Timestamp.fromMillis(0) });
-			group.finish();
+		for (const [producer, subscriber] of [
+			[chained.track, remote],
+			[track, near],
+		] as const) {
+			const timestamp = Timestamp.fromMillis(0);
+			const frame = producer.appendFrame({ size: BIG, timestamp });
+			const read = defined(await clock.drive(timeout(TIMEOUT, subscriber.recvGroup())));
+			expect(read.end).toBeUndefined();
+			const header = await clock.drive(timeout(TIMEOUT, read.nextHeader()));
+			expect(header).toEqual({ size: BIG, timestamp });
+
+			frame.write(new Uint8Array(BIG));
+			const group = frame.finish();
+			const next = read.nextHeader();
+			const second = group.createFrame({ size: 0, timestamp: Timestamp.fromMillis(1) });
+			expect(await clock.drive(timeout(TIMEOUT, next))).toEqual({
+				size: 0,
+				timestamp: Timestamp.fromMillis(1),
+			});
+			second.finish();
+			group.finishAt(2n);
+			expect(await clock.drive(timeout(TIMEOUT, read.nextHeader()))).toBeUndefined();
+			expect(read.end).toBe(2n);
 		}
-		expect(await headers(clock, remote)).toEqual([0n, [[BIG, 0]]]);
-		expect(await headers(clock, near)).toEqual([0n, [[BIG, 0]]]);
 		remote.close();
 		near.close();
 	} finally {
@@ -460,7 +474,7 @@ test("a metadata subscription updates and finishes like a payload one", async ()
 	const reader = broadcast.consume().meta("video").subscribe({ ranges: [] });
 	expect((await reader.info()).timescale).toEqual(Timescale.MILLI);
 	for (const key of [0n, 1n]) {
-		const group = track.createGroup(key);
+		const group = hooks.createEmpty(track, key);
 		group.writeFrame({ payload: new Uint8Array(3), timestamp: Timestamp.fromMillis(Number(key)) });
 		group.finish();
 	}
@@ -473,6 +487,23 @@ test("a metadata subscription updates and finishes like a payload one", async ()
 	}
 	expect(await reader.finished()).toEqual({ group: 2n, frame: 0 });
 	expect(await reader.recvGroup()).toBeUndefined();
+	reader.close();
+	broadcast.close();
+});
+
+// A group a copy holds from a later frame names that frame as its first index, as the Rust
+// `meta::Group::index` does, so a payload read resumes there.
+test("a metadata group delivered from a later frame starts its index there", async () => {
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video", { maxAge: null }));
+	const tail = hooks.receiveGroup(track, { start: 2n, offset: 3 });
+	tail.writeFrame({ payload: new Uint8Array(4), timestamp: Timestamp.unscaled(2n) });
+	tail.finish();
+	const reader = broadcast.consume().meta("video").subscribe();
+	const group = defined(await reader.recvGroup());
+	expect([group.start, group.index]).toEqual([2n, 3]);
+	expect(defined(await group.nextHeader()).size).toBe(4);
+	expect(group.index).toBe(4);
 	reader.close();
 	broadcast.close();
 });

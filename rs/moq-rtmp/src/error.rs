@@ -21,6 +21,10 @@ pub enum Error {
 	/// The RTMP handshake or session state machine failed.
 	#[error("rtmp session: {0}")]
 	Session(String),
+
+	/// The client cannot play the broadcast, as the rejection sent to it said.
+	#[error("unsupported: {0}")]
+	Unsupported(String),
 }
 
 impl From<std::io::Error> for Error {
@@ -29,8 +33,9 @@ impl From<std::io::Error> for Error {
 	}
 }
 
-impl From<anyhow::Error> for Error {
-	fn from(err: anyhow::Error) -> Self {
+impl Error {
+	/// A session failure, from the internal error that describes it.
+	pub(crate) fn session(err: anyhow::Error) -> Self {
 		Error::Session(err.to_string())
 	}
 }

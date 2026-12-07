@@ -1,4 +1,5 @@
 //! A real Rust server redirects one JS subscriber between two WebSocket endpoints.
+use moq_net::frame::Frame;
 use std::process::Stdio;
 
 use anyhow::{Context, ensure};
@@ -20,8 +21,7 @@ async fn endpoint(
 fn write(track: &mut moq_net::track::Producer, sequence: u64) -> anyhow::Result<()> {
 	// The track carries no timescale, so its groups count up from 0.
 	let start = moq_net::Timestamp::unscaled(sequence);
-	let mut group = track.append_group(start)?;
-	group.write_frame(start, vec![sequence as u8; 32])?;
+	let group = track.append_group(Frame::new(start, vec![sequence as u8; 32]))?;
 	group.finish()?;
 	Ok(())
 }
@@ -74,7 +74,7 @@ async fn main() -> anyhow::Result<()> {
 		"replacement route did not arrive"
 	);
 	// Only the replacement can deliver the next group after this transport is cut.
-	session.abort(moq_net::Error::Cancel);
+	session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	let _ = session.closed().await;
 	write(&mut track, 2)?;
 	ensure!(
@@ -82,7 +82,7 @@ async fn main() -> anyhow::Result<()> {
 		"JS subscription did not restart"
 	);
 	ensure!(child.wait().await?.success(), "JS client failed");
-	replacement.abort(moq_net::Error::Cancel);
+	replacement.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	let _ = replacement.closed().await;
 	eprintln!("goaway redirect restarted {version}");
 	Ok(())

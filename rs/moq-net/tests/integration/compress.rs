@@ -6,7 +6,7 @@
 //! signal compression receive the plain frames the relay inflates once for all of them.
 
 use crate::support;
-use support::AppendNext;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -17,7 +17,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Negotiated IETF and lite-07 wires, plus versions that require plain fallback.
 const VERSIONS: &[&str] = &[
-	"moq-lite-07-wip",
+	"moq-lite-07",
 	"moq-lite-06",
 	"moq-lite-03",
 	"moq-transport-18",
@@ -127,7 +127,7 @@ async fn relay(published: Published, hops: [&str; 2], subscription: moq_net::tra
 
 /// Hops that carry a start group and negotiate compression: lite-07 and moq-transport.
 const RANGED: &[&str] = &[
-	"moq-lite-07-wip",
+	"moq-lite-07",
 	"moq-transport-18",
 	"moq-transport-22",
 	"moq-transport-23",
@@ -141,18 +141,18 @@ async fn a_start_group_arrives_whole() {
 	let write = |group: &mut moq_net::group::Producer, frames: std::ops::Range<u64>| {
 		for index in frames {
 			group
-				.write_frame(Timestamp::from_millis(5 + index).unwrap(), payload(index))
+				.write_frame(Frame::new(Timestamp::from_millis(5 + index).unwrap(), payload(index)))
 				.unwrap();
 		}
 	};
 	for &upstream in RANGED {
 		for &downstream in RANGED {
 			let hops = [upstream, downstream];
-			let lite = hops.iter().all(|hop| *hop == "moq-lite-07-wip");
+			let lite = hops.iter().all(|hop| *hop == "moq-lite-07");
 			for compress in [true, false] {
 				// Frames of the group written before the subscription, which a joining FETCH
-				// or fill delivers.
-				for head in [0, 3] {
+				// or fill delivers: frame 0 at least, which opens the group.
+				for head in [1, 3] {
 					let case = format!("{upstream} -> {downstream}, compress {compress}, head {head}");
 					kio::clock::timeout(TIMEOUT, async {
 						let info = match compress {
@@ -160,8 +160,11 @@ async fn a_start_group_arrives_whole() {
 							false => moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI),
 						};
 						let published = publish(info);
-						let mut group = published.track.create_group(moq_net::group::Info { start: 5 }).unwrap();
-						write(&mut group, 0..head);
+						let mut group = published
+							.track
+							.append_group(Frame::new(Timestamp::from_millis(5).unwrap(), payload(0)))
+							.unwrap();
+						write(&mut group, 1..head);
 						let mut fixture = relay(
 							published,
 							hops,
@@ -202,19 +205,19 @@ async fn a_start_group_arrives_whole() {
 async fn relay_serves_every_version() {
 	for &version in VERSIONS {
 		kio::clock::timeout(TIMEOUT, async {
-			let mut fixture = connect("moq-lite-07-wip", version).await;
+			let mut fixture = connect("moq-lite-07", version).await;
 			assert_eq!(
 				fixture.subscriber.info().compression == moq_net::track::Compression::Deflate,
 				!matches!(version, "moq-lite-06" | "moq-lite-03"),
 				"{version}: compression declared"
 			);
 
-			let mut group = fixture.track.append_next().unwrap();
-			group
-				.write_frame(Timestamp::from_millis(0).unwrap(), payload(0))
+			let mut group = fixture
+				.track
+				.append_group(Frame::new(Timestamp::from_millis(0).unwrap(), payload(0)))
 				.unwrap();
 			group
-				.write_frame(Timestamp::from_millis(1).unwrap(), payload(1))
+				.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), payload(1)))
 				.unwrap();
 			// A chunked frame is compressed whole once its last chunk lands.
 			let chunked = payload(2);
@@ -229,7 +232,7 @@ async fn relay_serves_every_version() {
 			}
 			let mut group = frame.finish().unwrap();
 			group
-				.write_frame(Timestamp::from_millis(3).unwrap(), bytes::Bytes::new())
+				.write_frame(Frame::new(Timestamp::from_millis(3).unwrap(), bytes::Bytes::new()))
 				.unwrap();
 			group.finish().unwrap();
 
@@ -250,17 +253,20 @@ async fn relay_serves_every_version() {
 #[kio::test]
 async fn ietf_ingress_stays_compressed_across_protocols() {
 	for upstream in ["moq-transport-18", "moq-transport-22", "moq-transport-23"] {
-		for downstream in ["moq-lite-07-wip", "moq-transport-22", "moq-transport-23"] {
+		for downstream in ["moq-lite-07", "moq-transport-22", "moq-transport-23"] {
 			kio::clock::timeout(TIMEOUT, async {
 				let mut fixture = connect(upstream, downstream).await;
 				assert!(
 					fixture.subscriber.info().compression == moq_net::track::Compression::Deflate,
 					"{upstream} -> {downstream}"
 				);
-				let mut group = fixture.track.append_next().unwrap();
-				for index in 0..3 {
+				let mut group = fixture
+					.track
+					.append_group(Frame::new(Timestamp::from_millis(5).unwrap(), payload(0)))
+					.unwrap();
+				for index in 1..3 {
 					group
-						.write_frame(Timestamp::from_millis(5 + index).unwrap(), payload(index))
+						.write_frame(Frame::new(Timestamp::from_millis(5 + index).unwrap(), payload(index)))
 						.unwrap();
 				}
 				group.finish().unwrap();
@@ -289,10 +295,12 @@ async fn ietf_fetch_keeps_the_stored_form() {
 				.route("bcast", moq_net::origin::RouteOptions::hidden())
 				.unwrap();
 			let track = broadcast.broadcast().create_track("data", compressed()).unwrap();
-			let mut group = track.append_next().unwrap();
-			for index in 0..3 {
+			let mut group = track
+				.append_group(Frame::new(Timestamp::from_millis(5).unwrap(), payload(0)))
+				.unwrap();
+			for index in 1..3 {
 				group
-					.write_frame(Timestamp::from_millis(5 + index).unwrap(), payload(index))
+					.write_frame(Frame::new(Timestamp::from_millis(5 + index).unwrap(), payload(index)))
 					.unwrap();
 			}
 			group.finish().unwrap();
@@ -317,7 +325,7 @@ async fn ietf_fetch_keeps_the_stored_form() {
 				moq_net::track::Compression::Deflate,
 				"{version}"
 			);
-			let mut fetched = consumer.fetch_group(0, moq_net::group::Fetch::default()).await.unwrap();
+			let mut fetched = consumer.fetch_group(5, moq_net::group::Fetch::default()).await.unwrap();
 			for index in 0..3 {
 				assert_eq!(
 					fetched.read_frame().await.unwrap().unwrap().payload.as_ref(),
@@ -328,5 +336,53 @@ async fn ietf_fetch_keeps_the_stored_form() {
 		})
 		.await
 		.unwrap_or_else(|_| panic!("{version}: timed out"));
+	}
+}
+
+/// The largest frame a group copy holds, 32 MiB.
+const FRAME_CAP: usize = 32 * 1024 * 1024;
+
+/// `len` bytes of xorshift noise, which DEFLATE cannot shrink.
+fn noise(len: usize) -> Vec<u8> {
+	let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+	let mut out = Vec::with_capacity(len + 8);
+	while out.len() < len {
+		state ^= state << 13;
+		state ^= state >> 7;
+		state ^= state << 17;
+		out.extend_from_slice(&state.to_le_bytes());
+	}
+	out.truncate(len);
+	out
+}
+
+/// A frame at the plain cap that DEFLATE cannot shrink encodes to a slice past the cap, which
+/// every hop still takes: a relay forwards it as stored, or inflates it for a peer that cannot
+/// signal compression.
+#[kio::test]
+#[cfg_attr(miri, ignore = "moves 32 MiB frames through a relay")]
+async fn an_incompressible_frame_at_the_cap_crosses_a_relay() {
+	let frame = bytes::Bytes::from(noise(FRAME_CAP));
+	for downstream in ["moq-lite-07", "moq-lite-06", "moq-transport-22"] {
+		kio::clock::timeout(TIMEOUT, async {
+			let mut fixture = connect("moq-lite-07", downstream).await;
+			// Alone in its group: a frame written after it would shed it from the full tail
+			// before any hop sent it.
+			let group = fixture
+				.track
+				.append_group(Frame::new(Timestamp::from_millis(0).unwrap(), frame.clone()))
+				.unwrap();
+			group.finish().unwrap();
+
+			let mut received = fixture.subscriber.recv_group().await.unwrap().expect("group");
+			let read = received.read_frame().await.unwrap().expect("frame");
+			assert!(read.payload == frame, "{downstream}: the capped frame differs");
+			assert!(
+				received.read_frame().await.unwrap().is_none(),
+				"{downstream}: extra frame"
+			);
+		})
+		.await
+		.unwrap_or_else(|_| panic!("{downstream}: timed out"));
 	}
 }

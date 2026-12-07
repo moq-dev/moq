@@ -40,6 +40,9 @@ typealias ServerTls = uniffi.moq.MoqServerTls
 /** QUIC transport tuning, such as the peer's inbound stream cap. */
 typealias QuicConfig = uniffi.moq.MoqQuicConfig
 
+/** The idle timeout each transport uses while [QuicConfig.idleTimeout] is null. */
+typealias IdleTimeouts = uniffi.moq.MoqIdleTimeouts
+
 /**
  * The congestion control algorithm for a QUIC connection. Build one with `CongestionControl.bbr()`,
  * `cubic()`, or `unlimited()`; a new algorithm joins as a new constructor named after it.
@@ -102,7 +105,8 @@ typealias Following = uniffi.moq.MoqFollowing
 typealias Announce = uniffi.moq.MoqAnnounce
 
 /**
- * What an [AnnounceConsumer] yields: [AnnounceEventPresent] or [AnnounceEventAbsent].
+ * What an [AnnounceConsumer] yields: [AnnounceEventPresent], [AnnounceEventAbsent], or
+ * [AnnounceEventUnknown].
  *
  * Another publisher identity taking a path over keeps it present: hold a [Following] to see the
  * broadcast change.
@@ -119,6 +123,9 @@ typealias AnnounceEventPresent = uniffi.moq.MoqAnnounceEvent.Present
  * carries its last route.
  */
 typealias AnnounceEventAbsent = uniffi.moq.MoqAnnounceEvent.Absent
+
+/** A kind of event this version cannot name yet; skip it. */
+typealias AnnounceEventUnknown = uniffi.moq.MoqAnnounceEvent.Unknown
 
 // Broadcast / track / group producers and consumers.
 /** The write side of a broadcast: publish tracks into it. */
@@ -168,10 +175,7 @@ typealias MetaConsumer = uniffi.moq.MoqMetaConsumer
 typealias MetaGroup = uniffi.moq.MoqMetaGroup
 
 // Data types.
-/**
- * A datagram payload with its own sequence and timestamp, the [unscaled] sequence on a scale-less
- * track.
- */
+/** A datagram payload keyed by its timestamp, a bare [unscaled] key on a scale-less track. */
 typealias Datagram = uniffi.moq.MoqDatagram
 
 /**
@@ -188,7 +192,7 @@ typealias FrameHeader = uniffi.moq.MoqFrameHeader
 
 /**
  * An exact timestamp: `value` units at `scale` units per second, or on a scale-less track a null
- * `scale` and the group key (a datagram's sequence) as `value`; see [unscaled].
+ * `scale` and the group key (a datagram's key) as `value`; see [unscaled].
  */
 typealias Timestamp = uniffi.moq.MoqTimestamp
 
@@ -198,10 +202,12 @@ typealias Timestamp = uniffi.moq.MoqTimestamp
  */
 typealias Identity = uniffi.moq.MoqIdentity
 
+/** A continuous stream and its publisher epoch. */
+typealias StableIdentity = uniffi.moq.MoqStableIdentity
+
 /**
  * How a [Route] advertises itself: `hidden` until `announce`, its static production cost (lower
- * wins), an optional stable [Identity] (null mints a fresh one the route keeps for its lifetime),
- * and the epoch, which only matters with a stable identity.
+ * wins), and an optional [StableIdentity] (null mints a fresh identity for the route).
  */
 typealias RouteOptions = uniffi.moq.MoqRouteOptions
 
@@ -278,73 +284,23 @@ typealias TrackRefresh = uniffi.moq.MoqTrackRefresh
  */
 typealias Compression = uniffi.moq.MoqCompression
 
-/** One audio frame: PCM payload bytes plus a presentation timestamp. */
-typealias AudioFrame = uniffi.moq.MoqAudioFrame
-
-/** Selects the audio encoder codec. Build one with `AudioCodec.opus()` or `AudioCodec.aac()`. */
-typealias AudioCodec = uniffi.moq.MoqAudioCodec
-
-/** A raw PCM sample format, mirroring WebCodecs `AudioData.format`. */
-typealias AudioSampleFormat = uniffi.moq.MoqAudioSampleFormat
-
-/** The PCM layout an audio decoder should decode to. */
-typealias AudioDecoderOutput = uniffi.moq.MoqAudioDecoderOutput
-
-/**
- * What a video decoder decodes to: an optional resize, a latency budget, and whether frames keep
- * the decoder's surface (macOS only; refused elsewhere).
- */
-typealias VideoDecoderOutput = uniffi.moq.MoqVideoDecoderOutput
-
-/**
- * One decoded video frame, owning the decoder's surface until closed; `pixels(format)` converts it
- * to packed CPU pixels.
- */
-typealias VideoDecodedFrame = dev.moq.video.DecodedFrame
-
-/** The PCM layout the caller feeds an audio producer. */
-typealias AudioEncoderInput = uniffi.moq.MoqAudioEncoderInput
-
-/**
- * The codec-side encoder configuration: codec, output rate/channels, bitrate, and frame duration.
- */
-typealias AudioEncoderOutput = uniffi.moq.MoqAudioEncoderOutput
-
-/** One video frame: pixels in the configured layout plus a presentation timestamp. */
-typealias VideoFrame = uniffi.moq.MoqVideoFrame
-
-/** Selects the video encoder codec. Build one with `VideoCodec.h264()` or `VideoCodec.h265()`. */
-typealias VideoCodec = uniffi.moq.MoqVideoCodec
-
-/**
- * A CPU pixel layout (I420 or RGBA): fed to a video producer, or read from a [VideoDecodedFrame].
- */
-typealias VideoPixelFormat = uniffi.moq.MoqVideoPixelFormat
-
-/** The pixel layout, resolution, and framerate the caller feeds a video producer. */
-typealias VideoEncoderInput = uniffi.moq.MoqVideoEncoderInput
-
-/** The video codec, bitrate, keyframe interval, and backend preference. */
-typealias VideoEncoderOutput = uniffi.moq.MoqVideoEncoderOutput
-
-/** Which encoder implementation to use: automatic, hardware, software, or one named backend. */
-typealias VideoEncoderKind = uniffi.moq.MoqVideoEncoderKind
-
 /** Divides one connection's send estimate among the tracks sharing it. */
 typealias Allocator = uniffi.moq.MoqAllocator
 
 /** An owned bandwidth estimate; release it to stop receive PROBE demand. */
 typealias BandwidthConsumer = uniffi.moq.MoqBandwidthConsumer
 
-/** One track's standing claim on an [Allocator]. */
+/**
+ * One track's standing claim on an [Allocator]; `cancel()` lets go of it while the handle lives.
+ */
 typealias Reservation = uniffi.moq.MoqReservation
 
 /** Divides one connection's receive estimate among the broadcasts watched over it. */
 typealias Viewers = uniffi.moq.MoqViewers
 
 /**
- * One watched broadcast's standing claim on [Viewers]; holding it requests PROBE, closing it
- * releases the claim.
+ * One watched broadcast's standing claim on [Viewers]; holding it requests PROBE, and `close()` or
+ * `cancel()` releases the claim.
  */
 typealias Viewer = uniffi.moq.MoqViewer
 
@@ -389,16 +345,17 @@ typealias ConnectionPhaseMigrating = uniffi.moq.MoqConnectionPhase.Migrating
 /** The connection has stopped for good; carries the terminal error, if any. */
 typealias ConnectionPhaseClosed = uniffi.moq.MoqConnectionPhase.Closed
 
+/** A phase this version cannot name yet. */
+typealias ConnectionPhaseUnknown = uniffi.moq.MoqConnectionPhase.Unknown
+
 /** One coherent connection lifecycle snapshot. */
 typealias ConnectionState = uniffi.moq.MoqConnectionState
 
 /**
  * Retry pacing for the automatic reconnect: initial delay, multiplier, ceiling, and give-up window.
  * A null field keeps its default, zero means zero (retry at once, or give up at the first failure),
- * and `maxUnlimited` lifts the ceiling. Until the peer has accepted a session's credential or
- * drained a session with a GOAWAY (or, on moq-lite 03/04, which never answer it, a session stayed
- * up 1s), a failed dial or a closed session, such as a refused credential, ends the connection with
- * its error rather than retrying.
+ * and `maxUnlimited` lifts the ceiling. It paces only redials of an established session: the first
+ * connect throws its error rather than retrying.
  */
 typealias Backoff = uniffi.moq.MoqBackoff
 
@@ -411,15 +368,18 @@ typealias ProtocolKind = uniffi.moq.MoqProtocolKind
 /** A protocol failure: scope, verbatim wire code, kind, and a diagnostic message. */
 typealias ProtocolError = uniffi.moq.MoqProtocolError
 
+/** Whether asking again can succeed after an error: `SAME`, `REROUTE`, or `NEVER`; see [retry]. */
+typealias Retry = uniffi.moq.MoqRetry
+
 // NOTE: Kotlin 2.0.21 can't resolve a sealed type's subtypes through a typealias.
 // `MoqException` is intentionally NOT aliased, so reference `uniffi.moq.MoqException.Closed`
 // directly. `dev.moq.media.Container` aliases `MoqContainer` for signatures, but its
 // variants still need the full name (`uniffi.moq.MoqContainer.Loc`). Enums
 // (DecodeStart) are fine: entry access through the alias works. Objects
-// (AudioCodec, AudioFormat, VideoPixelFormat, Compression) expose constructors
-// through the alias (`AudioFormat.opus()`).
+// (`dev.moq.audio.Codec`, `dev.moq.media.AudioFormat`, Compression) expose
+// constructors through the alias (`AudioFormat.opus()`).
 
-/** Writes live datagrams with an independent sequence counter and no cache. */
+/** Writes live datagrams keyed by their timestamp, with no cache. */
 typealias DatagramProducer = uniffi.moq.MoqDatagramProducer
 
 /** Reads a live datagram track in arrival order from its own cursor. */

@@ -93,7 +93,7 @@ class Ffi(unittest.TestCase):
     def jobs(self, language, conclusion="success"):
         group, publisher = {
             "go": ("Release Go FFI", "Publish to Go module mirror"),
-            "kotlin": ("Release Kotlin FFI", "Package and publish"),
+            "kotlin": ("Release Kotlin FFI", "Publish to maven.moq.dev"),
             "swift": ("Release Swift FFI", "Publish to Swift Package mirror"),
         }[language]
         return [{"name": f"{group} / {publisher}", "status": "completed", "conclusion": conclusion}]
@@ -182,6 +182,13 @@ print((root / "jobs").read_text())
         # A native request must share host units, even when --target was
         # explicitly passed to the packager. A cross request must keep its
         # triple and linker.
+        # An NDK, found through `cargo ndk-env`, whose tools report an Android
+        # library carrying its C++ runtime.
+        ndk = self.root / "ndk/bin"
+        ndk.mkdir(parents=True)
+        for name in ["llvm-nm", "llvm-readelf"]:
+            (ndk / name).write_text("#!/bin/sh\n")
+            (ndk / name).chmod(0o755)
         for host, target, configured in [
             ("x86_64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", False),
             ("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", False),
@@ -213,7 +220,9 @@ ndk = args[0] == "ndk"
 if ndk:
     target = args[args.index("--target") + 1]
     args = args[args.index("--") + 1:] + ["--target", target]
-if args[0] == "metadata":
+if args[0] == "ndk-env":
+    print(json.dumps({"CLANG_PATH": str(root / "ndk/bin/clang")}))
+elif args[0] == "metadata":
     print(json.dumps({"target_directory": str(root / "target")}, separators=(",", ":")))
 elif args[0] == "build-ffi":
     target = args[args.index("--target") + 1] if "--target" in args else None

@@ -26,6 +26,7 @@
   jq,
 }:
 let
+  # package.json pins @libav.js/types to the same release; bump both together.
   version = "6.10.9.0";
   variant = "opus-aac-af";
 

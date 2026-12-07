@@ -3,14 +3,8 @@
 //! `--drain-timeout` promises that the first shutdown signal sends every session
 //! a GOAWAY and keeps serving for that long, so clients reconnect elsewhere
 //! instead of being cut off. This raises a real SIGINT at a relay with a live
-//! session and checks the promise end to end.
-//!
-//! The regression it guards: the accept loop installed its own ctrl-C handler
-//! and reported the interrupt as end-of-stream, so `serve` returned "stopped
-//! accepting connections" in milliseconds and won `Relay::run`'s `select!`
-//! against the drain future that deliberately waits out the window. SIGTERM was
-//! unaffected (only the drain future watches it), which is how the gap stayed
-//! hidden behind systemd while an operator's ctrl-C dropped every session.
+//! session and checks the promise end to end: no accept loop may treat the
+//! interrupt as end-of-stream and return before the drain waits out the window.
 //!
 //! An embedder draining on its own schedule (withdraw from DNS, wait out the
 //! TTL, then drain) turns the relay's signal handling off and fires the trigger
@@ -467,7 +461,6 @@ async fn a_reconnecting_client_rides_out_a_restart_inner() {
 		.expect("client init")
 		.with_publisher(&origin)
 		.connect(url.clone())
-		.established()
 		.await
 		.expect("connect");
 
@@ -496,7 +489,6 @@ async fn a_reconnecting_client_rides_out_a_restart_inner() {
 	let observer = client(Vec::new())
 		.with_subscriber(subscriber)
 		.connect(url)
-		.established()
 		.await
 		.expect("connect");
 	let mut following = consumer.follow("cam", None).unwrap();
@@ -539,7 +531,7 @@ async fn straggler(port: u16) -> moq_tokio::Connection {
 /// A session to the relay on `port`.
 async fn connect(client: &moq_tokio::Client, port: u16) -> moq_tokio::Connection {
 	let url: url::Url = format!("tcp://127.0.0.1:{port}/").parse().expect("parse url");
-	client.connect(url).established().await.expect("connect")
+	client.connect(url).await.expect("connect")
 }
 
 /// A stream-only relay on an ephemeral loopback TCP port, fully public, with a

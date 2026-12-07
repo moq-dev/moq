@@ -10,6 +10,7 @@
 //! settled: nothing is left in flight that could still retract a route or send a
 //! GOAWAY.
 
+use moq_net::frame::Frame;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -40,11 +41,11 @@ const BACKOFF: Duration = Duration::from_millis(300);
 const HANDOVER: Duration = Duration::from_secs(1);
 
 /// Only lite-07 carries the identity that lets a failover resume the subscription.
-const LITE_07: &str = "moq-lite-07-wip";
+const LITE_07: &str = "moq-lite-07";
 
 /// Bound `fut` by [`TEST_TIMEOUT`], panicking with `step` so a hang names the
 /// exact stage that failed instead of a bare "test timed out".
-async fn within<T>(step: &str, fut: impl std::future::Future<Output = T>) -> T {
+async fn within<T>(step: &str, fut: impl IntoFuture<Output = T>) -> T {
 	kio::clock::timeout(TEST_TIMEOUT, fut)
 		.await
 		.unwrap_or_else(|_| panic!("timed out: {step}"))
@@ -142,7 +143,11 @@ async fn cluster_continues_a_group_split_by_goaway_inner() {
 
 	let mut accepted_a = net.upstream("a", &upstream_origin);
 	let mut accepted_b = net.upstream("b", &upstream_origin);
-	let cluster = clustered(&net, "relay", &["a"], dialing()).await;
+	// Below lite-07 each upstream mints its own identity, so B's route is a restart; the
+	// lite-07 resume across the same identity is `cluster_diamond_goaway_seamless_failover`.
+	let mut lite06 = dialing();
+	lite06.version = vec!["moq-lite-06".parse().unwrap()];
+	let cluster = clustered(&net, "relay", &["a"], lite06).await;
 
 	let session_a = accept("A accepts", &mut accepted_a).await;
 	let consumer = cluster.origin.consume();
@@ -156,10 +161,10 @@ async fn cluster_continues_a_group_split_by_goaway_inner() {
 
 	let write = |group: &mut moq_net::group::Producer, payload: &'static str| {
 		group
-			.write_frame(
+			.write_frame(Frame::new(
 				moq_net::Timestamp::from_millis(group.start).unwrap(),
 				payload.as_bytes(),
-			)
+			))
 			.expect("write frame");
 	};
 	// A group's sequence and its next frame, or `None` at its end.
@@ -170,9 +175,11 @@ async fn cluster_continues_a_group_split_by_goaway_inner() {
 
 	// The first group is open, its first frame read, when A redirects to B.
 	let mut split = track
-		.append_group(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap())
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			"a",
+		))
 		.expect("append group");
-	write(&mut split, "a");
 	let mut reading = within("recv the split group", sub.recv_group())
 		.await
 		.expect("recv")
@@ -218,10 +225,12 @@ async fn cluster_continues_a_group_split_by_goaway_inner() {
 	assert_eq!(read(&mut reading).await, (0, Some("b".into())));
 	assert_eq!(read(&mut reading).await, (0, None));
 
-	let mut after = track
-		.append_group(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap())
+	let after = track
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			"c",
+		))
 		.expect("append group");
-	write(&mut after, "c");
 	after.finish().expect("finish");
 	let mut next = within("recv the next group", sub.recv_group())
 		.await
@@ -269,12 +278,12 @@ async fn cluster_migrates_on_upstream_goaway_inner() {
 		.await
 		.expect("subscribe");
 
-	let mut group = track
-		.append_group(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap())
+	let group = track
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			b"g0".as_ref(),
+		))
 		.expect("append group");
-	group
-		.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), b"g0".as_ref())
-		.expect("write frame");
 	group.finish().expect("finish");
 
 	let mut g0 = within("recv g0", sub.recv_group())
@@ -305,12 +314,12 @@ async fn cluster_migrates_on_upstream_goaway_inner() {
 
 	// New content lands after the swap (both siblings serve the same
 	// origin, so B has it).
-	let mut group = track
-		.append_group(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap())
+	let group = track
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			b"g1".as_ref(),
+		))
 		.expect("append group");
-	group
-		.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), b"g1".as_ref())
-		.expect("write frame");
 	group.finish().expect("finish");
 
 	let mut g1 = within("recv g1", sub.recv_group())
@@ -464,12 +473,18 @@ async fn cluster_diamond_goaway_seamless_failover_inner() {
 	// ── group 0 flows through the MID-A leg (all frames verified) ──
 	const FRAMES_PER_GROUP: u64 = 3;
 	let mut g = track
-		.append_group(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap())
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			"diamond_g0_f0",
+		))
 		.expect("append group");
-	for f in 0..FRAMES_PER_GROUP {
+	for f in 1..FRAMES_PER_GROUP {
 		let payload = format!("diamond_g0_f{f}");
-		g.write_frame(moq_net::Timestamp::from_millis(g.start).unwrap(), payload.as_bytes())
-			.expect("write frame");
+		g.write_frame(Frame::new(
+			moq_net::Timestamp::from_millis(g.start).unwrap(),
+			payload.as_bytes(),
+		))
+		.expect("write frame");
 	}
 	g.finish().expect("finish");
 
@@ -484,14 +499,18 @@ async fn cluster_diamond_goaway_seamless_failover_inner() {
 	let publisher = kio::clock::sim::spawn(async move {
 		for seq in 1..=LAST_GROUP {
 			let mut g = track
-				.append_group(
+				.append_group(Frame::new(
 					moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-				)
+					format!("diamond_g{seq}_f0"),
+				))
 				.expect("append group");
-			for f in 0..FRAMES_PER_GROUP {
+			for f in 1..FRAMES_PER_GROUP {
 				let payload = format!("diamond_g{seq}_f{f}");
-				g.write_frame(moq_net::Timestamp::from_millis(g.start).unwrap(), payload.as_bytes())
-					.expect("write frame");
+				g.write_frame(Frame::new(
+					moq_net::Timestamp::from_millis(g.start).unwrap(),
+					payload.as_bytes(),
+				))
+				.expect("write frame");
 			}
 			g.finish().expect("finish");
 			kio::clock::sleep(Duration::from_millis(50)).await;
@@ -542,14 +561,18 @@ async fn cluster_diamond_goaway_seamless_failover_inner() {
 	let post_publisher = kio::clock::sim::spawn(async move {
 		for seq in (LAST_GROUP + 1)..=POST_DRAIN_LAST {
 			let mut g = track
-				.append_group(
+				.append_group(Frame::new(
 					moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-				)
+					format!("diamond_g{seq}_f0"),
+				))
 				.expect("append group");
-			for f in 0..FRAMES_PER_GROUP {
+			for f in 1..FRAMES_PER_GROUP {
 				let payload = format!("diamond_g{seq}_f{f}");
-				g.write_frame(moq_net::Timestamp::from_millis(g.start).unwrap(), payload.as_bytes())
-					.expect("write frame");
+				g.write_frame(Frame::new(
+					moq_net::Timestamp::from_millis(g.start).unwrap(),
+					payload.as_bytes(),
+				))
+				.expect("write frame");
 			}
 			g.finish().expect("finish");
 			kio::clock::sleep(Duration::from_millis(50)).await;
@@ -637,7 +660,6 @@ async fn connect_once(client: moq_tokio::Client, url: String) -> moq_tokio::Resu
 	client
 		.with_reconnect(false)
 		.connect(url::Url::parse(&url).unwrap())
-		.established()
 		.await
 }
 
@@ -673,8 +695,7 @@ async fn goaway_handover_is_enforced_while_the_replacement_dial_hangs_inner() {
 	let connection = within(
 		"client connects",
 		net.client("client", config)
-			.connect(url::Url::parse(&net.url("upstream")).unwrap())
-			.established(),
+			.connect(url::Url::parse(&net.url("upstream")).unwrap()),
 	)
 	.await
 	.expect("connect");

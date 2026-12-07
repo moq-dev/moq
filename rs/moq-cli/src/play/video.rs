@@ -44,10 +44,11 @@ fn vacancy(queue: &VecDeque<moq_video::Frame>, presentation: &Presentation) -> O
 	queue.get(1).and_then(|frame| presentation.due(frame.timestamp))
 }
 
-type Track = moq_mux::container::Consumer<moq_mux::catalog::hang::Container>;
+type Track = moq_mux::container::Consumer<moq_mux::catalog::hang::Wire>;
 
 /// The window's shared state and the subscription's encoded retention budget.
 pub(super) struct Video<O> {
+	pub report: Option<Arc<moq_mux::report::Received>>,
 	pub presentation: Presentation,
 	pub frames: Arc<Mutex<VecDeque<moq_video::Frame>>>,
 	pub changed: Arc<tokio::sync::Notify>,
@@ -158,6 +159,16 @@ impl<O: Output> Video<O> {
 		mut track: Track,
 		mut decoder: D,
 	) -> anyhow::Result<()> {
+		struct Screen<'a, O: Output>(&'a O);
+		impl<O: Output> Drop for Screen<'_, O> {
+			fn drop(&mut self) {
+				self.0.send(Event::VideoReport(None));
+			}
+		}
+		let _screen = self.report.as_ref().map(|report| {
+			self.output.send(Event::VideoReport(Some(report.clone())));
+			Screen(&self.output)
+		});
 		let closed = std::sync::atomic::AtomicBool::new(false);
 		// One segment per encoder between declared ends, oldest first.
 		let buffers = Mutex::new(VecDeque::from([Segment::default()]));
@@ -237,7 +248,7 @@ impl<O: Output> Video<O> {
 				let mut buffers = buffers.lock().unwrap();
 				let before = buffers.front().unwrap().generation;
 				let ended = match read {
-					Some(Read::Frame { group, frame }) => {
+					Some(Read::Frame { group, frame, .. }) => {
 						// Only a group later than a declared end's starts the next encoder, as
 						// in `@moq/watch`: the stopped encoder's own group may still follow it.
 						if end.take_if(|end| group > *end).is_some() {
@@ -255,11 +266,17 @@ impl<O: Output> Video<O> {
 							// Another timeline: its arrivals stop holding the clock until this one.
 							role.reset();
 						}
+						if let Some(report) = &self.report {
+							report.frame(frame.timestamp, frame.payload.len());
+						}
 						if role.received(frame.timestamp, Instant::now()) {
 							self.output.send(Event::Wake);
 						}
 						let back = buffers.back_mut().unwrap();
-						back.push(frame, self.max_delay + held);
+						let late = back.push(frame, self.max_delay + held);
+						if let Some(report) = &self.report {
+							report.late(late as u64);
+						}
 						back.arrived.get_or_insert_with(Instant::now);
 						false
 					}
@@ -280,6 +297,8 @@ impl<O: Output> Video<O> {
 						buffers.back_mut().unwrap().ended = true;
 						false
 					}
+					// A read kind added later carries no picture.
+					Some(_) => false,
 					None => {
 						closed.store(true, std::sync::atomic::Ordering::Relaxed);
 						buffers.back_mut().unwrap().ended = true;
@@ -304,6 +323,21 @@ impl<O: Output> Video<O> {
 			Ok::<_, anyhow::Error>(())
 		};
 		let decode = async {
+			let mut between_segments = false;
+			let on_error = |_: &anyhow::Error| {
+				if let Some(report) = &self.report {
+					report.error();
+				}
+			};
+			let receive_picture = |decoder: &mut D| {
+				let picture = decoder.receive().inspect_err(on_error)?;
+				if picture.is_some()
+					&& let Some(report) = &self.report
+				{
+					report.decoded();
+				}
+				Ok::<_, anyhow::Error>(picture)
+			};
 			// The generation the decoder's output belongs to, while it holds any.
 			let mut generation = None;
 			// Presentation times fed to the decoder that it has not returned yet.
@@ -331,6 +365,9 @@ impl<O: Output> Video<O> {
 					while !pending.is_empty() && vacancy(&queue, presentation).is_none_or(|at| at <= now) {
 						if queue.len() >= MAX_FRAMES {
 							queue.pop_front();
+							if let Some(report) = &self.report {
+								report.late(1);
+							}
 						}
 						let frame: moq_video::Frame = pending.pop_front().expect("checked by the loop");
 						let index = queue.partition_point(|queued| queued.timestamp <= frame.timestamp);
@@ -389,7 +426,7 @@ impl<O: Output> Video<O> {
 						held.insert(Ordered(frame.timestamp));
 						// Never race a codec call: cancelling Sink::decode poisons it. The
 						// joined receiver continues observing arrivals during this await.
-						decoder.decode(frame).await?;
+						decoder.decode(frame).await.inspect_err(on_error)?;
 					}
 					Step::Next => {
 						let next = {
@@ -406,9 +443,18 @@ impl<O: Output> Video<O> {
 							}
 							next
 						};
-						if !next {
+						if next && between_segments {
+							if let Some(report) = &self.report {
+								self.output.send(Event::VideoReport(Some(report.clone())));
+							}
+							between_segments = false;
+						} else if !next {
 							if closed.load(std::sync::atomic::Ordering::Relaxed) {
 								break;
+							}
+							if !between_segments && self.report.is_some() {
+								self.output.send(Event::VideoReport(None));
+								between_segments = true;
 							}
 							self.changed.notified().await;
 						}
@@ -417,10 +463,10 @@ impl<O: Output> Video<O> {
 					Step::Flush => {
 						let flushed = generation.take();
 						held.clear();
-						decoder.flush().await?;
+						decoder.flush().await.inspect_err(on_error)?;
 						// A gap during the await already discarded these pictures' generation.
 						if flushed != Some(buffers.lock().unwrap().front().unwrap().generation) {
-							while decoder.receive()?.is_some() {}
+							while receive_picture(&mut decoder)?.is_some() {}
 							continue;
 						}
 					}
@@ -434,7 +480,7 @@ impl<O: Output> Video<O> {
 						|floor| matches!((at.as_micros(), floor.as_micros()), (Ok(at), Ok(floor)) if at < floor),
 					)
 				};
-				while let Some(frame) = decoder.receive()? {
+				while let Some(frame) = receive_picture(&mut decoder)? {
 					// A codec returns display order, so a picture held before one it
 					// returned was dropped rather than delayed.
 					held.retain(|held| held.0 > frame.timestamp);
@@ -498,7 +544,7 @@ mod tests {
 			}
 			self.decoded.lock().unwrap().push((frame.timestamp, Instant::now()));
 			let surface = moq_video::Surface::rgba(&[128; 16 * 16 * 4], moq_video::Size::new(16, 16))?;
-			self.held.push(moq_video::Frame::new(surface, frame.timestamp));
+			self.held.push(moq_video::Frame::new(frame.timestamp, surface));
 			self.held.sort_by(|a, b| a.timestamp.partial_cmp(&b.timestamp).unwrap());
 			let bumped = self.held.len().saturating_sub(self.depth);
 			self.ready.extend(self.held.drain(..bumped));
@@ -518,9 +564,11 @@ mod tests {
 
 	fn media(delay: Duration) -> Media<Recorder> {
 		Media {
+			echo: None,
 			origin: moq_tokio::origin::spawn().consume(),
 			broadcast: "room".into(),
 			args: Args {
+				echo: None,
 				delay: Delay::Fixed(delay),
 				stretch: Duration::ZERO.into(),
 				catalog_format: None,
@@ -540,6 +588,7 @@ mod tests {
 
 	fn playback(media: &Media<Recorder>, max_delay: Duration) -> Video<Recorder> {
 		Video {
+			report: None,
 			presentation: media.presentation.clone(),
 			frames: media.video.clone(),
 			changed: media.drained.clone(),
@@ -551,13 +600,11 @@ mod tests {
 	}
 
 	fn frame(ms: u64, keyframe: bool) -> Frame {
-		Frame {
-			timestamp: moq_net::Timestamp::from_millis(ms).unwrap(),
-			decode: None,
-			duration: None,
-			keyframe,
-			payload: bytes::Bytes::from_static(b"encoded"),
-		}
+		Frame::new(
+			moq_net::Timestamp::from_millis(ms).unwrap(),
+			bytes::Bytes::from_static(b"encoded"),
+		)
+		.with_keyframe(keyframe)
 	}
 
 	async fn track(frames: impl IntoIterator<Item = Frame>, delay: Duration) -> Track {
@@ -577,10 +624,10 @@ mod tests {
 			)
 			.await
 			.unwrap();
-		let format = moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data);
+		let format = moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data);
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
 		);
 		for frame in frames {
 			producer.write(frame).unwrap();
@@ -622,7 +669,7 @@ mod tests {
 			)
 			.await
 			.unwrap();
-		let format = || moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data);
+		let format = || moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data);
 		let track_consumer = moq_mux::container::Consumer::new(subscriber, format());
 		let mut producer = moq_mux::container::Producer::new(track, format());
 		let settle = async || {
@@ -685,7 +732,7 @@ mod tests {
 			)
 			.await
 			.unwrap();
-		let format = || moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video);
+		let format = || moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
 		let mut producer = moq_mux::container::Producer::new(source.clone(), format());
 		let track = moq_mux::container::Consumer::new(subscriber, format());
 		let video = Video {
@@ -837,12 +884,13 @@ mod tests {
 			.await
 			.unwrap();
 		let mut producer = moq_mux::container::Producer::new(
-			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
+			track.clone(),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		);
+		let raw = track;
 		let track = moq_mux::container::Consumer::new(
 			subscriber,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		);
 		producer.write(frame(0, true)).unwrap();
 		let decoder = Buffered::default();
@@ -852,8 +900,18 @@ mod tests {
 		tokio::time::advance(delay).await;
 		tokio::task::yield_now().await;
 		assert_eq!(decoded.lock().unwrap().len(), 1, "old picture held inside decoder");
-		producer.seek(2).unwrap();
-		producer.write(frame(500, true)).unwrap();
+		// A hole: the groups before it were lost.
+		let next = frame(500, true);
+		let mut buf = bytes::BytesMut::new();
+		hang::container::Frame {
+			timestamp: next.timestamp,
+			payload: next.payload,
+		}
+		.encode(&mut buf)
+		.unwrap();
+		super::super::fake::create_after_loss(&raw, moq_net::frame::Frame::new(next.timestamp, buf.freeze()))
+			.finish()
+			.unwrap();
 		let _finished = producer.finish().unwrap();
 		let restarted = Instant::now();
 		tokio::task::yield_now().await;
@@ -896,24 +954,38 @@ mod tests {
 			)
 			.await
 			.unwrap();
-		let format = moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video);
-		let write = |sequence, stamps: Vec<u64>| {
-			let mut group = published
-				.create_group(moq_net::group::Info { start: sequence })
-				.unwrap();
-			let frames: Vec<_> = stamps
-				.into_iter()
-				.enumerate()
-				.map(|(index, ms)| frame(ms, index == 0))
-				.collect();
-			format.write(&mut group, &frames).unwrap();
+		// Appending says nothing starts since the previous group; after a `hole`, the groups
+		// before it were lost.
+		let write = |stamps: Vec<u64>, hole: bool| {
+			let mut frames = stamps.into_iter().map(|ms| {
+				let frame = frame(ms, false);
+				hang::container::Frame {
+					timestamp: frame.timestamp,
+					payload: frame.payload,
+				}
+			});
+			let first = frames.next().unwrap();
+			let mut buf = bytes::BytesMut::new();
+			first.encode(&mut buf).unwrap();
+			let mut group = match hole {
+				true => super::super::fake::create_after_loss(
+					&published,
+					moq_net::frame::Frame::new(first.timestamp, buf.freeze()),
+				),
+				false => published
+					.append_group(moq_net::frame::Frame::new(first.timestamp, buf.freeze()))
+					.unwrap(),
+			};
+			for frame in frames {
+				frame.write_to(&mut group).unwrap();
+			}
 			group.finish().unwrap();
 		};
-		write(10, vec![100, 80, 90, 110]);
-		write(11, vec![200, 180, 190, 210]);
+		write(vec![100, 80, 90, 110], false);
+		write(vec![200, 180, 190, 210], false);
 		let track = moq_mux::container::Consumer::new(
 			subscriber,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		);
 		let decoder = Buffered::new(0);
 		let decoded = decoder.decoded.clone();
@@ -928,7 +1000,7 @@ mod tests {
 			6,
 			"continuous media reached the codec before the later delivery hole"
 		);
-		write(13, vec![400, 380, 390, 410]);
+		write(vec![400, 380, 390, 410], true);
 		let _published = published.finish().unwrap();
 		for _ in 0..1300 {
 			tokio::task::yield_now().await;
@@ -968,11 +1040,11 @@ mod tests {
 			.unwrap();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		);
 		let track = moq_mux::container::Consumer::new(
 			subscriber,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		);
 		for ms in [0, 33, 66] {
 			producer.write(frame(ms, ms == 0)).unwrap();
@@ -1015,7 +1087,7 @@ mod tests {
 			)
 			.await
 			.unwrap();
-		let format = || moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video);
+		let format = || moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
 		let mut producer = moq_mux::container::Producer::new(source, format());
 		for ms in [0, 33, 66] {
 			producer.write(frame(ms, ms == 0)).unwrap();
@@ -1061,7 +1133,7 @@ mod tests {
 			)
 			.await
 			.unwrap();
-		let format = || moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video);
+		let format = || moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
 		let mut producer = moq_mux::container::Producer::new(source, format());
 		let track = moq_mux::container::Consumer::new(subscriber, format());
 		let task = tokio::spawn(playback(&media, delay).run(track, Buffered::new(0)));
@@ -1113,7 +1185,7 @@ mod tests {
 			)
 			.await
 			.unwrap();
-		let format = || moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video);
+		let format = || moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
 		let mut producer = moq_mux::container::Producer::new(source, format());
 		let track = moq_mux::container::Consumer::new(subscriber, format());
 		let decoder = Buffered::new(0);
@@ -1179,10 +1251,10 @@ mod tests {
 			)
 			.await
 			.unwrap();
-		let format = moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video);
+		let format = moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		);
 		// No durations: the declared end is the last picture's own timestamp.
 		for ms in [0, 33, 66] {
@@ -1242,7 +1314,7 @@ mod tests {
 			)
 			.await
 			.unwrap();
-		let format = || moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video);
+		let format = || moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
 		let mut producer = Some(moq_mux::container::Producer::new(source, format()));
 		let mut _finished = None;
 		let track = moq_mux::container::Consumer::new(subscriber, format());
@@ -1363,16 +1435,19 @@ mod tests {
 			)
 			.await
 			.unwrap();
-		let format = || moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video);
+		let format = || moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
 		let track = moq_mux::container::Consumer::new(subscriber, format());
 		let task = tokio::spawn(playback(&media, delay).run(track, Buffered::new(0)));
 		// One keyframe group per 100 ms of media.
 		let write = |sequence: u64| {
-			let mut group = published
-				.create_group(moq_net::group::Info { start: sequence })
+			let mut group = None;
+			format()
+				.write(
+					&mut moq_mux::container::Writer::new(&published, &mut group),
+					&[frame(sequence * 100, true)],
+				)
 				.unwrap();
-			format().write(&mut group, &[frame(sequence * 100, true)]).unwrap();
-			group.finish().unwrap();
+			group.unwrap().finish().unwrap();
 		};
 		let mut shown = Vec::new();
 		// Groups 0 to 4 arrive live. Group 5 is lost, and from 6 on the path holds video 300 ms.

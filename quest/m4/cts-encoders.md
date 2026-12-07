@@ -58,10 +58,6 @@ Open questions:
   decide how the timebase keeps decode times non-negative.
 - libmoq and moq-ffi frame APIs carry no decode time, so a binding cannot
   publish reordered `cts`: keep `cts` refused there until they do.
-- A moq-transport draft-18..22 hop carries dense Object IDs and stamps every
-  object at its Group ID, losing the decode time a `cts` offset counts from
-  (`legacy` survives, since its payload holds the presentation time). Decide
-  whether a `cts` track refuses such a hop or the hop stays unsupported.
 - The HLS export refuses `cts` renditions (`gridded` in
   `rs/moq-hls/src/export/rendition.rs`), since a group's reach in presentation
   time can pass the next group's decode-time start; place and end groups in

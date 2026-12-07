@@ -9,6 +9,7 @@
 //! `codec` module directly.
 
 use bytes::{Bytes, BytesMut};
+use moq_mux::catalog::Stream as _;
 
 use crate::codec::{self, Bridge, Frame, Track};
 
@@ -65,7 +66,7 @@ async fn h264_annexb_frame_publishes_catalog_entry() {
 	let hang::catalog::VideoCodec::H264(h264) = &cfg.codec else {
 		panic!("expected H.264 video config, got {:?}", cfg.codec);
 	};
-	assert!(h264.inline, "WHIP path uses Avc3 (inline SPS/PPS)");
+	assert!(h264.in_band, "WHIP path uses Avc3 (inline SPS/PPS)");
 	assert_eq!(h264.profile, sps[1], "profile_idc from SPS");
 	assert_eq!(h264.level, sps[3], "level_idc from SPS");
 }
@@ -215,17 +216,14 @@ async fn egress_opus_reads_the_rendition_container() {
 	let producer = moq_net::broadcast::Info::new().produce();
 	let mut writer = moq_mux::container::Producer::new(
 		producer.create_track("audio", timed()).expect("track"),
-		moq_mux::catalog::hang::Container::loc(moq_mux::container::Kind::Audio),
+		moq_mux::catalog::hang::Wire::loc(moq_mux::container::Kind::Audio),
 	);
 	let payload = Bytes::from_static(&[0xfc, 0xff, 0xfe]);
 	writer
-		.write(moq_mux::container::Frame {
-			timestamp: moq_net::Timestamp::from_micros(20_000).unwrap(),
-			decode: None,
-			duration: None,
-			payload: payload.clone(),
-			keyframe: true,
-		})
+		.write(
+			moq_mux::container::Frame::new(moq_net::Timestamp::from_micros(20_000).unwrap(), payload.clone())
+				.with_keyframe(true),
+		)
 		.expect("write");
 
 	let mut config = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
@@ -315,20 +313,16 @@ async fn egress_h264_avc1_counts_the_payload_as_read() {
 	let producer = moq_net::broadcast::Info::new().produce();
 	let mut writer = moq_mux::container::Producer::new(
 		producer.create_track("video", timed()).expect("track"),
-		moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
+		moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 	);
 	writer
-		.write(moq_mux::container::Frame {
-			timestamp: moq_net::Timestamp::ZERO,
-			decode: None,
-			duration: None,
-			payload: Bytes::from(stored.clone()),
-			keyframe: true,
-		})
+		.write(
+			moq_mux::container::Frame::new(moq_net::Timestamp::ZERO, Bytes::from(stored.clone())).with_keyframe(true),
+		)
 		.expect("write");
 
 	let mut config = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-		inline: false,
+		in_band: false,
 		profile: sps[1],
 		constraints: sps[2],
 		level: sps[3],

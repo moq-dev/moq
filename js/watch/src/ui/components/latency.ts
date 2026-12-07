@@ -1,9 +1,9 @@
 import { Duration } from "@moq/clock";
 import type { Effect } from "@moq/signals";
-import * as DOM from "@moq/signals/dom";
 import { formatMillis } from "@moq/ui";
-import type MoqWatch from "../../element";
-import { bufferControl } from "./buffer-control";
+import * as DOM from "@moq/ui/dom";
+import type MoqWatch from "../../element.ts";
+import { bufferControl } from "./buffer-control.ts";
 
 type Preset = { label: string; value: "auto" | number };
 
@@ -35,9 +35,7 @@ export function latencyTab(parent: Effect, watch: MoqWatch): HTMLElement {
 		const mode = effect.get(watch.controls.delay);
 		for (const { preset, chip } of buttons) {
 			const active =
-				preset.value === "auto"
-					? mode === "auto"
-					: mode instanceof Duration && mode.asMillis() === preset.value;
+				preset.value === "auto" ? mode === "auto" : Duration.is(mode) && mode.asMillis() === preset.value;
 			chip.classList.toggle("chip--active", active);
 		}
 	});

@@ -117,6 +117,14 @@ impl Write {
 	}
 }
 
+/// What a [`Sink`] has played, cumulative for its life.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Stats {
+	/// Contiguous stretches where the device ran dry while the sink was still being written.
+	pub underruns: u64,
+}
+
 /// One stream of PCM being played, mixed with every other sink on the device.
 ///
 /// Write decoded samples with [`write`](Self::write), then [`finish`](Self::finish)
@@ -141,6 +149,13 @@ pub struct Sink {
 }
 
 impl Sink {
+	/// What this sink has played so far.
+	pub fn stats(&self) -> Stats {
+		Stats {
+			underruns: self.control.gain.underruns(),
+		}
+	}
+
 	/// Play every queued sample before leaving the mix.
 	///
 	/// Await the returned handle to wait for the device; dropping it stops
@@ -646,6 +661,8 @@ mod tests {
 			..Default::default()
 		};
 		let (mut sink, mut registration) = new(0, 48_000, Layout::Stereo, input, shared.clone(), engine).unwrap();
+		// The finished sink is gone by the last read, so read its counter where the mixer bumps it.
+		let gain = sink.control.gain.clone();
 		let (commands, rx) = std::sync::mpsc::sync_channel(8);
 		let (retired, _rx) = std::sync::mpsc::sync_channel(8);
 		let mut mixer = mixer::Mixer::new(rx, retired, 48_000, Layout::Stereo, shared.observe.clone()).unwrap();
@@ -659,6 +676,7 @@ mod tests {
 		for _ in 0..4 {
 			mixer.fill(&mut out, Duration::ZERO, crate::ring::host());
 		}
+		assert_eq!(sink.stats().underruns, 1);
 		// Running dry waits for a 30 ms window and the device period to resume.
 		let refill: Vec<_> = [0.25f32; 2 * (1440 + 512)]
 			.iter()
@@ -694,6 +712,7 @@ mod tests {
 		let ([gap], [stall]) = (&observation.gaps[..], &observation.stalls[..]) else {
 			panic!("one gap and one stall: {observation:?}");
 		};
+		assert_eq!(gain.underruns(), 1, "a finished tail running out is no underrun");
 		let buffer = Duration::from_secs_f64(512.0 / 48_000.0);
 		assert!(stall.at >= tail, "{observation:?}");
 		assert!(gap.at <= stall.at && stall.at - gap.at < buffer, "{observation:?}");
@@ -948,7 +967,10 @@ mod tests {
 
 	#[test]
 	fn rejects_layouts_it_cannot_mix() {
-		for layout in [Layout::Discrete(0), Layout::Discrete(2), Layout::Discrete(6)] {
+		for layout in [
+			Layout::Discrete(2.try_into().unwrap()),
+			Layout::Discrete(6.try_into().unwrap()),
+		] {
 			let input = Input {
 				layout,
 				..Default::default()

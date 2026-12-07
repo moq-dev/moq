@@ -94,7 +94,6 @@ export const Cost = {
 	/** A route's cost plus the price of the link it arrived on, saturating at {@link Cost.max}. */
 	charged(route: Cost, link: Cost): Cost {
 		const sum = route + link;
-		// biome-ignore lint/complexity/useMathMinMax: bigint operands; Math.min throws on bigint.
 		return sum > Cost.max ? Cost.max : sum;
 	},
 };
@@ -112,7 +111,7 @@ export interface RouteInfo {
 	 * space, so a subscription resumes from one to another. Pass it to an origin `request` to
 	 * pin this stream.
 	 */
-	readonly identity?: Identity.Valid;
+	readonly identity: Identity.Valid;
 	/** What pulling content via this route costs; lower wins. */
 	readonly cost: Cost;
 	/**
@@ -123,19 +122,28 @@ export interface RouteInfo {
 	 * request again once it turns available.
 	 */
 	readonly available: boolean;
+	/**
+	 * Whether the route ranks below every other available one, whatever its cost, yet above one
+	 * held unavailable, and still serves when nothing else does: the session it arrived on is
+	 * going away (the peer sent a GOAWAY), or a lite-07 path to its origin crosses such a session.
+	 * A ranking state, never a saturated cost.
+	 */
+	readonly draining: boolean;
 }
 
 /**
- * The read-only facts an announcement shows of `route`, leaving its epoch, hop chain,
- * credential, and drain state internal.
+ * The read-only facts an announcement shows of `route`, leaving its epoch, hop chain, and
+ * credential internal.
  *
  * @internal
  */
 export function routeInfo(route: WireRoute): RouteInfo {
+	if (route.identity === undefined) throw new Error("a delivered route has an identity");
 	return {
 		identity: route.identity,
 		cost: route.cost,
 		available: route.available ?? true,
+		draining: route.draining ?? false,
 	};
 }
 
@@ -170,10 +178,8 @@ export interface WireRoute {
 	 */
 	readonly auth?: Credential;
 	/**
-	 * The session it arrived on is going away (the peer sent a GOAWAY): it ranks below every
-	 * other available route, whatever its cost, yet above one held unavailable, and still serves
-	 * when nothing else does. A preference state, never a saturated cost. Local: never forwarded,
-	 * and readers never see it.
+	 * See {@link RouteInfo.draining}; unset means not draining. Never forwarded at its own cost:
+	 * a relay advertises a draining route at its real cost.
 	 */
 	readonly draining?: boolean;
 	/** See {@link RouteInfo.available}; unset means available. */
@@ -217,7 +223,6 @@ export const WireRoute = {
 			identity,
 			epoch: identity === undefined ? undefined : (route.epoch ?? 0n),
 			hops: route.hops ? [...route.hops] : [],
-			// biome-ignore lint/complexity/useMathMinMax: bigint operands; Math.min/max throw on bigint.
 			cost: cost > max ? max : cost,
 			auth: route.auth,
 			draining: route.draining,

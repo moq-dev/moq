@@ -14,7 +14,8 @@ from collections import Counter
 from pathlib import Path
 
 EVENT = "context-switches"
-WORKER = re.compile(r"moq-(?:uring|quic)-[0-9]+")
+# TEMPORARY: `moq-quic` is the Tokio workers' name before the kuic rename, for a paired base that predates it.
+WORKER = re.compile(r"(?:moq-uring|moq-quic|kuic)-[0-9]+")
 # The blocking call itself: std's futex wrapper or glibc's (allocator, pthread).
 BLOCKED = re.compile(r"futex_wait|futex_abstimed_wait|lll_lock_wait")
 # kio::Lock is a std Mutex; condvar, allocator and parking waits are separate.
@@ -201,7 +202,7 @@ def lock(pid, delay, duration, directory):
         task.name: name for task in tasks.iterdir() if WORKER.fullmatch(name := (task / "comm").read_text().strip())
     }
     if not names:
-        raise ValueError(f"PID {pid} has no moq-uring-N or moq-quic-N workers")
+        raise ValueError(f"PID {pid} has no moq-uring-N or kuic-N workers")
     time.sleep(delay)
     data = directory / "perf.data"
     before = schedstat(pid, names)
@@ -264,7 +265,7 @@ def fold(names, records, seconds):
     for tid, frames in samples:
         name = names.get(tid, f"tid-{tid}")
         threads[name] += 1
-        # Workers share a role, so moq-quic-0..N fold into one moq-quic tower.
+        # Workers share a role, so kuic-0..N fold into one kuic tower.
         folded[";".join([re.sub(r"-[0-9]+$", "", name), *reversed(frames)])] += 1
     return {
         "version": 1,

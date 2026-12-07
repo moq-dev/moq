@@ -4,6 +4,7 @@ import * as Json from "@moq/json";
 import { type Broadcast, Origin, Path, Time } from "@moq/net";
 import { defined } from "./defined.test-util.ts";
 import {
+	bucketTrack,
 	Consumer,
 	Nodes,
 	PresenceSchema,
@@ -12,7 +13,14 @@ import {
 	prefixTrack,
 	presenceTrack,
 	TrafficSchema,
+	UsageSchema,
 } from "./index.ts";
+
+test("rejects ambiguous epochs and invalid counters", () => {
+	for (const epoch of ["", "a/b"]) expect(() => bucketTrack("my-bucket", epoch)).toThrow();
+	expect(TrafficSchema.parse({ bytes: 2 ** 60 }).bytes).toBe(2 ** 60);
+	for (const bytes of [-1, 0.5, Infinity]) expect(TrafficSchema.safeParse({ bytes }).success).toBe(false);
+});
 
 // A scale-less snapshot write names the group it opens; keys only have to increase.
 let keys = 0n;
@@ -125,11 +133,24 @@ test("a frame names each counter once and a missing counter reads zero", () => {
 		// A label that never routed sends no `routes`.
 		routes: { changed: 0, closed: { other: 0 } },
 	});
+	// A node that predates the transmitted counter leaves it absent, apart from a counted zero.
+	expect(PresenceSchema.parse({}).transmitted_bytes).toBeUndefined();
+	expect(PresenceSchema.parse({ transmitted_bytes: 0 }).transmitted_bytes).toBe(0);
 	// The pre-rename spellings are neither read nor kept.
 	expect(PresenceSchema.parse({ sessions: 4, sessions_closed: 2 })).toMatchObject({
 		sessions_started: 0,
 		sessions_ended: 0,
 	});
+});
+
+test("a path reads since when each side holds it announced", () => {
+	const usage = UsageSchema.parse({
+		subscriber: { announces_started: 1 },
+		announced: { subscriber: 1_735_689_600_000 },
+	});
+	expect(usage.announced).toEqual({ subscriber: 1_735_689_600_000 });
+	// A relay that predates the field sends none.
+	expect(UsageSchema.parse({}).announced).toEqual({});
 });
 
 test("track and node names", () => {
@@ -164,5 +185,13 @@ test("a finished run yields its final frame before it ends", async () => {
 	expect(await bucket.next()).toMatchObject({ kind: "frame", frame: { tiers: { "": {} } } });
 	expect(await bucket.next()).toEqual({ kind: "ended" });
 	bucket.close();
+	origin.close();
+});
+
+test("a bucket reader refuses a bucket no track name could carry", () => {
+	const origin = new Origin.Producer();
+	const consumer = new Consumer(origin.route(Path.from(".stats/node/a")).broadcast.consume());
+	for (const bucket of ["/acme", "acme/", "acme//live"]) expect(() => consumer.bucket(bucket)).toThrow();
+	consumer.bucket("acme/live").close();
 	origin.close();
 });

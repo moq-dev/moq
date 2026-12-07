@@ -1,44 +1,41 @@
-# [L] Export text renditions as WebVTT and SRT
+# [S] Write TTML renditions as IMSC1 stpp in fMP4
 
 ## Goal
 
-The exporters write every text rendition, whatever its format, as the text
-the container carries: an HLS subtitles rendition and a DASH text adaptation
-set of WebVTT segments beside the media, a `wvtt` track in fMP4, and
-`S_TEXT/WEBVTT` or `S_TEXT/UTF8` (SRT) in Matroska. `moq export vtt` and
-`moq export subrip` write one text rendition as a sidecar file, as `moq export
-h264` does for a video one; SubRip takes its full name because `moq export
-srt` is already the SRT transport. A transcript exports only its final segments;
-interim revisions never reach an export.
+The fMP4 and MP4 exporters write a `ttml` text rendition as an IMSC1 (`stpp`)
+track carrying each TTML document, so its styling survives the export.
+Today they leave `ttml` out; Matroska, HLS/DASH, and the `moq export vtt` and
+`moq export subrip` sidecars already convert it to WebVTT or SubRip cues.
 
 ## Plan
 
-Decided 2026-11-23 (maintainer, `/quest-run`): ✅ every text format: WebVTT,
-SRT, and CEA-608/708 where the container carries it (rejected: WebVTT for
-transcripts only). This quest covers the text tracks; CEA-608/708 goes back
-into the video, which is [its own quest](/quest/m3/transcribe/caption-export.md).
+Decided 2026-12-06 (maintainer, PR
+[moq-dev/moq#10828](https://github.com/moq-dev/moq/pull/10828#issuecomment-7468790647)):
+✅ land WebVTT/SRT text export without TTML in fMP4 and leave this quest to
+the `stpp` step (rejected: writing `ttml` as `wvtt` in fMP4 meanwhile, which
+loses its styling; holding that PR until mp4-atom ships `stpp`).
 
-No exporter writes any text rendition on main.
-`rs/moq-mux/src/container/fmp4/text.rs` only imports `wvtt` and `stpp`, and
-`rs/moq-hls` has no subtitles rendition, so this builds the text path in the
-exporters, not just a format conversion. Convert each format to cues once,
-in `rs/moq-mux/src/container/text.rs`: `vtt` passes through, `utf8` becomes
-cues that each end at the next, `ttml` becomes cues of its text, and
-`transcript` becomes one cue per final segment (emitting a WebVTT
-`<v Speaker {speaker + 1}>` voice span when `speaker` is set). fMP4 also carries `ttml` as
-IMSC1 (`stpp`) unchanged, since converting it to WebVTT loses its styling.
+mp4-atom 0.17.1 has no `stpp` sample entry, and the MP4 recorder
+(`rs/moq-mux/src/container/mp4.rs`) re-encodes the `moov` through mp4-atom, so
+patching the bytes after encoding (as the `rs/moq-hls/src/import.rs` tests do)
+does not reach the recorded file. Once mp4-atom releases an `Stpp` codec:
 
-A segmented exporter writes a subtitle segment once every cue starting in its
-span is final. For a transcript that waits on the segment open at the span's
-end, not on its whole utterance, since the transcriber commits at pauses
-inside an utterance ([crate](/quest/m3/transcribe/crate.md)); only speech
-with no pause at all holds the subtitles back longer. A cue that
-crosses a segment boundary repeats in each segment it overlaps, as HLS
-requires.
+- Bump `mp4-atom` in the workspace `Cargo.toml`.
+- Write an `stpp` `trak` for `ttml` beside `wvtt::trak` in
+  `rs/moq-mux/src/container/fmp4/`, with the TTML namespace, and accept `ttml`
+  where `wvtt::supports` gates text tracks today. Each catalog frame is one
+  sample carrying the TTML document, retimed only as ISO/IEC 14496-30
+  requires (the inverse of the `ttml::rewrite` that `fmp4::Import` applies
+  when it reads `stpp`).
+- Read `stpp` through mp4-atom's codec in `rs/moq-mux/src/container/fmp4/import.rs`
+  instead of `Codec::Unknown`, and drop the byte patch in the `moq-hls` tests.
+- Verify a second way: MP4Box reads the recorded MP4's `stpp` track and
+  exports the TTML documents.
 
-Public API: new `moq export` sinks, and text renditions in each exporter's
-output. Wire: none.
+Public API: `ttml` renditions in the fMP4/MP4 output. Wire: none.
 
-## Required
+## Waiting
 
-- [A structured transcript text format](/quest/m3/transcribe/format.md) - the rendition this converts
+- kixelated/mp4-atom: an `Stpp` sample entry codec in a released version
+  ([kixelated/mp4-atom#282](https://github.com/kixelated/mp4-atom/issues/282));
+  check the issue and the crate's releases on crates.io.

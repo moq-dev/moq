@@ -32,9 +32,15 @@ The library exposes the following C functions, see [api.rs](src/api.rs) for full
 // Logging
 int32_t moq_log_level(const char *level, uintptr_t level_len);
 
+// Errors (the most recent failure on the calling thread)
+const char *moq_error(void);
+int32_t moq_error_protocol(moq_protocol_error *out);
+int32_t moq_error_retry(void);
+
 // Session
 int32_t moq_session_connect(const char *url, uintptr_t url_len, const moq_client_config *config, uint32_t origin_publish, uint32_t origin_consume, moq_state_callback on_state, void *user_data);
 moq_client_config moq_client_defaults(void);
+moq_idle_timeouts moq_idle_timeout_defaults(void);
 int32_t moq_session_close(uint32_t session);
 int32_t moq_session_allocator(uint32_t session);
 int32_t moq_allocator_reserve(uint32_t allocator, uint32_t track, uint64_t max_bps);
@@ -74,6 +80,8 @@ int32_t moq_session_request_free(uint32_t request);
 
 // Origin
 int32_t moq_origin_create(void);
+int32_t moq_origin_create_with(const moq_origin_config *config);
+// config (NULL for the default): proxy forwards broadcasts learned from other sessions to moq-lite-07 peers, as a relay does.
 int32_t moq_origin_close(uint32_t origin);
 int32_t moq_origin_request(uint32_t origin, const char *path, uintptr_t path_len, uint32_t identity, moq_status_callback on_broadcast, void *user_data);
 int32_t moq_origin_request_cancel(uint32_t task);
@@ -127,13 +135,15 @@ int32_t moq_publish_container_finish(uint32_t container);
 int32_t moq_publish_media_finish(uint32_t media);
 int32_t moq_publish_media_frame(uint32_t media, const uint8_t *payload, uintptr_t payload_size, moq_timestamp timestamp);
 int32_t moq_publish_track(uint32_t broadcast, const char *name, uintptr_t name_len, const moq_track_info *info);
-int32_t moq_publish_track_group(uint32_t track, const moq_timestamp *start);
+int32_t moq_publish_track_group(uint32_t track, const uint8_t *payload, uintptr_t payload_size, const moq_timestamp *timestamp);
 int32_t moq_publish_track_frame(uint32_t track, const uint8_t *payload, uintptr_t payload_size, const moq_timestamp *timestamp);
 int32_t moq_publish_group_frame(uint32_t group, const uint8_t *payload, uintptr_t payload_size, const moq_timestamp *timestamp);
 int32_t moq_publish_group_start(uint32_t group, uint64_t *dst);
 int32_t moq_publish_group_finish(uint32_t group);
 int32_t moq_publish_group_finish_at(uint32_t group, uint64_t end);
 int32_t moq_publish_group_ready(uint32_t group, uint64_t size, moq_status_callback on_ready, void *user_data);
+int32_t moq_publish_group_abort(uint32_t group);
+int32_t moq_publish_group_skip(uint32_t group);
 int32_t moq_publish_track_finish(uint32_t track);
 int32_t moq_publish_track_largest(uint32_t track, uint64_t *group, uint64_t *frame, bool *present);
 int32_t moq_publish_timebase(uint32_t broadcast);
@@ -154,12 +164,15 @@ int32_t moq_publish_requests(uint32_t broadcast, moq_status_callback on_request,
 int32_t moq_publish_track_requests(uint32_t track, moq_status_callback on_group, void *user_data);
 int32_t moq_track_request_requests(uint32_t request, moq_status_callback on_group, void *user_data);
 int32_t moq_publish_requests_cancel(uint32_t dynamic);
+int32_t moq_publish_requests_create_group(uint32_t dynamic, const uint8_t *payload, uintptr_t payload_size, const moq_timestamp *timestamp);
+int32_t moq_publish_requests_skip(uint32_t dynamic, uint64_t start, uint64_t end);
+int32_t moq_publish_requests_drop(uint32_t dynamic, uint64_t start, uint64_t end);
 int32_t moq_track_request_name(uint32_t request, moq_string *dst);
 int32_t moq_track_request_accept(uint32_t request, const moq_track_info *info);
 int32_t moq_track_request_video(uint32_t request, const moq_video_init *config);
 int32_t moq_track_request_audio(uint32_t request, const moq_audio_init *config);
 int32_t moq_track_request_encode_video(uint32_t request, const moq_video_encoder_input *input, const moq_video_encoder_output *output, const moq_video_encode_options *options);
-int32_t moq_track_request_encode_audio(uint32_t request, const moq_audio_encoder_input *input, const moq_audio_encoder_output *output, uint32_t allocator);
+int32_t moq_track_request_encode_audio(uint32_t request, const moq_audio_encoder_input *input, const moq_audio_encoder_output *output, const moq_audio_encode_options *options);
 int32_t moq_track_request_abort(uint32_t request, uint16_t error_code);
 int32_t moq_track_request_free(uint32_t request);
 int32_t moq_group_request_start(uint32_t request, uint64_t *dst);
@@ -229,9 +242,11 @@ are exact `moq_timestamp` records, `value` units at `scale` units per second.
 A scale-less track has no time, so there `has_scale` is false and `value` is
 the frame's group key (a datagram's sequence). Every write takes a non-NULL
 timestamp: `moq_publish_track_frame` and `moq_publish_group_frame` convert
-theirs to the track's timescale, a microsecond one unless
-`moq_track_info.timescale` sets another with `timescale_present` true, and `moq_publish_group_start` reads
-the key a scale-less group's frames carry. `moq_consume_track_read` points
+theirs to the track's timescale, and `moq_publish_group_start` reads the key a
+scale-less group's frames carry. A raw track is scale-less unless
+`moq_track_info.timescale` sets one, such as 1000000 for microseconds, so a NULL
+or zeroed info takes unscaled keys, like a datagram track.
+`moq_consume_track_read` points
 `moq_raw_read.frame.timestamp` at the timestamp read, never NULL, valid until
 the read is freed.
 
@@ -280,6 +295,6 @@ is true for a new target and false to hold the last one. Apply the target's `bit
 to your encoder and `enabled` through `moq_publish_media_set_enabled`.
 The shared controller drops immediately, ramps raises, ignores small changes,
 and holds without an estimate. A rung disables only with a probing session,
-which on native transports requires moq-quic with BBR3, so bandwidth can recover.
+which on native transports requires kuic with BBR3, so bandwidth can recover.
 Close controls with `moq_rate_control_close` and reservations with
 `moq_reservation_close`; neither owns or closes the media track.

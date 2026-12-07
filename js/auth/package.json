@@ -1,7 +1,7 @@
 {
 	"name": "@moq/auth",
 	"type": "module",
-	"version": "0.2.2",
+	"version": "0.22.0",
 	"description": "Media over QUIC - the authorization contract: requests, grants, and the JWT that rides them",
 	"license": "(MIT OR Apache-2.0)",
 	"repository": {
@@ -13,9 +13,6 @@
 	"exports": {
 		".": "./src/index.ts"
 	},
-	"bin": {
-		"moq-auth": "./src/cli.ts"
-	},
 	"scripts": {
 		"build": "rm -rf dist && tsc -b tsconfig.build.json && bun ../common/package.ts",
 		"check": "bun check --no-script && bun check --no-script -p examples/tsconfig.json",
@@ -25,13 +22,12 @@
 	"dependencies": {
 		"@moq/clock": "workspace:^",
 		"@moq/net": "workspace:^",
-		"commander": "^15.1.0",
-		"jose": "^6.2.17",
+		"jose": "^6.2.18",
 		"zod": "^4.6.7"
 	},
 	"devDependencies": {
-		"@types/bun": "^1.4.4",
-		"@types/node": "^26.6.6",
+		"@types/bun": "^1.4.5",
+		"@types/node": "^26.6.11",
 		"typescript": "7.0.2"
 	}
 }

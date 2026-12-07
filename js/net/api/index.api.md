@@ -16,7 +16,7 @@ export namespace Announce {
 		get synced(): Signals.Getter<boolean>;
 	}
 	export type Event = {
-		kind: "present" | "absent";
+		kind: "absent" | "present";
 	} & Announce.Announce;
 	export interface Options {
 		covering?: boolean;
@@ -42,7 +42,7 @@ export namespace Auth {
 	export class Handle {
 		constructor();
 		abort(err?: Error): void;
-		add(token: string | Uint8Array): Auth.Credential;
+		add(token: Uint8Array | string): Auth.Credential;
 		get grant(): Signals.Getter<Auth.Grant | undefined>;
 	}
 	export class Unsupported extends Error {
@@ -98,12 +98,13 @@ export namespace Broadcast {
 		track(name: string): Track.Consumer;
 		tracks(): Broadcast.Tracks;
 	}
+	export type Kind = "datagrams" | "track";
 	export type Listed = {
-		datagrams?: false;
-		info: Track.Info;
-	} | {
-		datagrams: true;
 		info: Datagram.Info;
+		type: "datagrams";
+	} | {
+		info: Track.Info;
+		type: "track";
 	};
 	export class Producer {
 		constructor();
@@ -124,15 +125,15 @@ export namespace Broadcast {
 		kind: "added";
 		name: string;
 	} & Broadcast.Listed | {
-		kind: "synced";
-	} | {
-		datagrams?: boolean;
-		kind: "removed";
-		name: string;
-	} | {
-		datagrams?: boolean;
 		kind: "finished";
 		name: string;
+		type: Broadcast.Kind;
+	} | {
+		kind: "removed";
+		name: string;
+		type: Broadcast.Kind;
+	} | {
+		kind: "synced";
 	};
 }
 
@@ -143,13 +144,12 @@ export namespace Connection {
 		consume?: Origin.Producer;
 		cost?: Origin.Cost;
 		implementation?: string;
-		keepAlive?: Connection.KeepAlive;
 		publish?: Origin.Consumer;
 		signal?: AbortSignal;
-		timeout?: Clock.Duration;
+		timeout?: Clock.Duration | null;
 		transport: WebTransport;
 		url: URL;
-		version?: number;
+		versions?: readonly string[];
 	}
 	export type Backoff = {
 		healthy?: Clock.Duration;
@@ -167,10 +167,9 @@ export namespace Connection {
 		consume?: Origin.Producer;
 		cost?: Origin.Cost;
 		implementation?: string;
-		keepAlive?: Connection.KeepAlive;
 		publish?: Origin.Consumer;
 		signal?: AbortSignal;
-		timeout?: Clock.Duration;
+		timeout?: Clock.Duration | null;
 		tokens?: readonly string[];
 		transport?: WebTransport;
 		url: URL;
@@ -200,10 +199,6 @@ export namespace Connection {
 		handover?: Clock.Duration;
 		redirect?: Connection.Redirect;
 	}
-	export interface KeepAlive {
-		hard: Clock.Duration;
-		soft: Clock.Duration;
-	}
 	export type Liveness = "live" | "stale";
 	export interface Probe {
 		estimatedRecvRate?: number;
@@ -213,22 +208,24 @@ export namespace Connection {
 		backoff?: Connection.Backoff;
 		consume?: Origin.Producer;
 		cost?: Origin.Cost;
-		enabled?: boolean | Signals.Signal<boolean>;
+		enabled?: Signals.Signal<boolean> | boolean;
 		goaway?: Connection.Handover;
-		keepAlive?: Connection.KeepAlive;
 		publish?: Origin.Consumer;
 		share?: boolean;
 		signal?: never;
-		timeout?: Clock.Duration;
-		tokens?: readonly string[] | Signals.Signal<readonly string[]> | Connection.Dials;
+		timeout?: Clock.Duration | null;
+		tokens?: Connection.Dials | Signals.Signal<readonly string[]> | readonly string[];
 		transport?: never;
 		url?: URL | Signals.Signal<URL | undefined>;
 		urlAuth?: boolean;
-		versions?: readonly string[] | Signals.Signal<readonly string[] | undefined>;
+		versions?: Signals.Signal<readonly string[] | undefined> | readonly string[];
 		websocket?: Connection.WebSocketProps;
 		webtransport?: Connection.WebTransportProps;
 	}
-	export type Redirect = "follow" | "same-host" | "ignore";
+	export type Redirect = "follow" | "ignore" | "same-host";
+	export interface Sample extends Connection.Stats {
+		at: Clock.Instant;
+	}
 	export interface Session {
 		abort(): void;
 		announced(prefix?: Path.Valid, options?: Announce.Options): Announce.Consumer;
@@ -255,8 +252,12 @@ export namespace Connection {
 		packetsSent?: number;
 		rtt?: Clock.Duration;
 	}
-	export type Status = "connecting" | "connected" | "disconnected";
-	export type Transport = "webtransport" | "websocket";
+	export type Status = "connected" | "connecting" | "disconnected";
+	export interface TokenStatus {
+		readonly grant: Auth.Grant | undefined;
+		readonly verdict: Error | null | undefined;
+	}
+	export type Transport = "websocket" | "webtransport";
 	export interface WebSocketProps {
 		delay?: Clock.Duration;
 		enabled?: boolean;
@@ -266,8 +267,9 @@ export namespace Connection {
 		streamReceiveWindow?: number;
 		url?: URL;
 	}
-	export interface WebTransportProps extends Omit<WebTransportOptions, "serverCertificateHashes" | "protocols"> {
-		serverCertificate?: string | BufferSource;
+	export interface WebTransportProps extends Omit<WebTransportOptions, "protocols" | "serverCertificateHashes"> {
+		enabled?: boolean;
+		serverCertificate?: BufferSource | string;
 		serverCertificateHashes?: Connection.CertificateHash[];
 	}
 }
@@ -279,7 +281,7 @@ export class Connection {
 	announced(prefix?: Path.Valid, options?: Announce.Options): Announce.Consumer;
 	answered(): Promise<void>;
 	readonly auth: Signals.Getter<Auth.Handle | undefined>;
-	static readonly certificateHash: (cert: string | BufferSource) => Promise<Uint8Array<ArrayBuffer>>;
+	static readonly certificateHash: (cert: BufferSource | string) => Promise<Uint8Array<ArrayBuffer>>;
 	static readonly checkVersions: (versions: readonly string[]) => string[];
 	close(abort?: Error): void;
 	get closed(): Signals.GetPromise<Error | null>;
@@ -291,12 +293,14 @@ export class Connection {
 	readonly liveness: Signals.Getter<Connection.Liveness | undefined>;
 	readonly origin: Signals.Getter<Origin.Table | undefined>;
 	readonly probe: Signals.Getter<Connection.Probe | undefined>;
+	readonly sample: Signals.Getter<Connection.Sample | undefined>;
 	stats(): Promise<Connection.Stats | undefined>;
 	readonly status: Signals.Getter<Connection.Status>;
 	readonly transport: Signals.Getter<Connection.Transport | undefined>;
 	url: Signals.Signal<URL | undefined>;
 	versions: Signals.Signal<readonly string[] | undefined>;
-	readonly viewers: Signals.Getter<Pick<Bandwidth.Viewers, "watch" | "setTarget" | "target"> | undefined>;
+	readonly viewers: Signals.Getter<Pick<Bandwidth.Viewers, "setTarget" | "target" | "watch"> | undefined>;
+	watch(token: string): Signals.Getter<Connection.TokenStatus>;
 }
 
 export namespace Datagram {
@@ -311,7 +315,6 @@ export namespace Datagram {
 	}
 	export interface Datagram {
 		payload: Uint8Array;
-		sequence: bigint;
 		timestamp: Time.Timestamp;
 	}
 	export interface Info {
@@ -319,36 +322,34 @@ export namespace Datagram {
 		timescale: Time.Timescale | null;
 	}
 	export class Producer {
-		constructor(name: string);
-		abort(error: Error): void;
-		accept(properties?: Partial<Datagram.Info>): this;
-		append(timestamp: Time.Timestamp, payload: Uint8Array): bigint;
+		constructor(name: string, properties: Partial<Datagram.Info>);
+		close(): void;
 		get closed(): Signals.GetPromise<Error | null>;
 		consume(): Datagram.Consumer;
 		finish(): void;
 		info(): Promise<Datagram.Info>;
-		insert(datagram: Datagram.Datagram): void;
 		readonly name: string;
 		get priority(): Signals.Getter<number | undefined>;
+		write(datagram: Datagram.Datagram): void;
 	}
 }
 
-export namespace Error {
+export namespace Errors {
 	export class ConnectTimeout extends Error {
 		constructor(timeout: Clock.Duration);
 		readonly timeout: Clock.Duration;
 	}
-	export class FrameTooLarge extends Error.Stream {
+	export class FrameTooLarge extends Errors.Stream {
 		constructor(options?: {
 			cause?: unknown;
 		});
 	}
-	export class GroupTooLarge extends Error.Stream {
+	export class GroupTooLarge extends Errors.Stream {
 		constructor(options?: {
 			cause?: unknown;
 		});
 	}
-	export class NotFound extends Error.Stream {
+	export class NotFound extends Errors.Stream {
 		constructor(what: string, options?: {
 			cause?: unknown;
 		});
@@ -368,7 +369,7 @@ export namespace Error {
 		readonly Reroute: "reroute";
 		readonly Same: "same";
 	}>;
-	export type Retry = typeof Error.Retry[keyof typeof Error.Retry];
+	export type Retry = typeof Errors.Retry[keyof typeof Errors.Retry];
 	export class Session extends Error {
 		constructor(code: SessionCode, options?: {
 			cause?: unknown;
@@ -381,7 +382,7 @@ export namespace Error {
 		readonly start: bigint;
 	}
 	export class Stream extends Error {
-		constructor(code: StreamCode, options?: Error.StreamOptions);
+		constructor(code: StreamCode, options?: Errors.StreamOptions);
 		readonly code: StreamCode;
 	}
 	export interface StreamOptions {
@@ -389,22 +390,22 @@ export namespace Error {
 		message?: string;
 		reason?: string;
 	}
-	export class TimestampMismatch extends Error.Stream {
+	export class TimestampMismatch extends Errors.Stream {
 		constructor(options?: {
 			cause?: unknown;
 		});
 	}
-	export class TooFarBehind extends Error.Stream {
+	export class TooFarBehind extends Errors.Stream {
 		constructor(options?: {
 			cause?: unknown;
 		});
 	}
-	export function retry(err: unknown): Error.Retry;
+	export function retry(err: unknown): Errors.Retry;
 }
 
 export namespace Frame {
 	export class Consumer {
-		get arrived(): Clock.Instant | undefined;
+		get created(): Clock.Instant | undefined;
 		readonly index: number;
 		readAll(): Promise<Uint8Array>;
 		readChunk(): Promise<Uint8Array | undefined>;
@@ -416,8 +417,8 @@ export namespace Frame {
 		timestamp: Time.Timestamp;
 	}
 	export class Producer {
-		abort(error: Error): void;
-		finish(): void;
+		abort(): void;
+		finish(): Group.Producer;
 		get remaining(): number;
 		readonly size: number;
 		readonly timestamp: Time.Timestamp;
@@ -427,25 +428,23 @@ export namespace Frame {
 
 export namespace Group {
 	export class Consumer {
-		get arrived(): Clock.Instant;
 		close(): void;
 		get closed(): Signals.GetPromise<Error | null>;
+		get created(): Clock.Instant;
 		get done(): boolean;
 		get end(): bigint | undefined;
 		get frameCount(): number;
 		nextFrame(): Promise<Frame.Consumer | undefined>;
 		readFrame(): Promise<Group.Frame | undefined>;
-		readFrameIndex(options?: Group.ReadOptions): Promise<{
+		readFrameIndex(options?: Group.ReadOptions): Promise<undefined | {
 			index: number;
-		} & Group.Frame | undefined>;
-		readJson(): Promise<unknown | undefined>;
-		readString(): Promise<string | undefined>;
+		} & Group.Frame>;
 		readable(): Promise<void>;
 		readonly start: bigint;
 		tryReadFrame(): Group.Frame | undefined;
-		tryReadFrameIndex(): {
+		tryReadFrameIndex(): undefined | {
 			index: number;
-		} & Group.Frame | undefined;
+		} & Group.Frame;
 	}
 	export interface Finished {
 		readonly closed: Signals.GetPromise<Error | null>;
@@ -453,7 +452,7 @@ export namespace Group {
 		readonly start: bigint;
 	}
 	export interface Frame {
-		arrived?: Clock.Instant;
+		created?: Clock.Instant;
 		payload: Uint8Array;
 		timestamp: Time.Timestamp;
 	}
@@ -462,12 +461,13 @@ export namespace Group {
 	}
 	export class Producer {
 		constructor(start: bigint);
-		abort(error: Error): void;
+		abort(): void;
 		get closed(): Signals.GetPromise<Error | null>;
 		consume(): Group.Consumer;
 		createFrame(info: Frame.Info): Frame.Producer;
 		finish(): Group.Finished;
 		finishAt(end: bigint): Group.Finished;
+		skip(): void;
 		readonly start: bigint;
 		writeFrame(frame: Group.Frame): void;
 	}
@@ -484,7 +484,7 @@ export namespace Identity {
 	export type Named = string & {
 		readonly _brand: "identity";
 	};
-	export type Valid = Identity.Named | Identity.Minted;
+	export type Valid = Identity.Minted | Identity.Named;
 	export function isMinted(identity: Identity.Valid): identity is Identity.Minted;
 	export function parse(text: string): Identity.Named;
 	export function random(): Identity.Named;
@@ -498,6 +498,7 @@ export namespace Meta {
 	}
 	export class Group {
 		close(): void;
+		get end(): bigint | undefined;
 		get index(): number;
 		nextHeader(): Promise<Frame.Info | undefined>;
 		readonly start: bigint;
@@ -565,7 +566,7 @@ export namespace Origin {
 		readonly path: Path.Valid;
 		reject(err: Error): void;
 		route(options?: Origin.RouteOptions): Origin.Route;
-		serve(source: Broadcast.Producer | Broadcast.Consumer): void;
+		serve(source: Broadcast.Consumer | Broadcast.Producer): void;
 		unwanted(): Promise<void>;
 	}
 	export interface RequestOptions {
@@ -592,7 +593,8 @@ export namespace Origin {
 	export interface RouteInfo {
 		readonly available: boolean;
 		readonly cost: Origin.Cost;
-		readonly identity?: Identity.Valid;
+		readonly draining: boolean;
+		readonly identity: Identity.Valid;
 	}
 	export interface RouteOptions {
 		auth?: Auth.Credential;
@@ -630,11 +632,12 @@ export namespace Path {
 	export function relative(target: Path.Valid, base: Path.Valid): Path.Relative | undefined;
 	export function resolve(base: Path.Valid, rel: Path.Relative): Path.Valid;
 	export function stripPrefix(prefix: Path.Valid, path: Path.Valid): Path.Valid | null;
+	export function tryJoin(path: Path.Valid, other: Path.Valid): Path.Valid | undefined;
 	export function tryResolve(base: Path.Valid, rel: Path.Relative): Path.Valid | undefined;
 	export { unescape } from "@moq/net/prefix";
 }
 
-export const SessionCode: ((code: number) => SessionCode) & {
+export const SessionCode: Readonly<{
 	readonly Cancel: SessionCode;
 	readonly Expired: SessionCode;
 	readonly GoawayTimeout: SessionCode;
@@ -646,7 +649,8 @@ export const SessionCode: ((code: number) => SessionCode) & {
 	readonly Unauthorized: SessionCode;
 	readonly Unsupported: SessionCode;
 	readonly Version: SessionCode;
-};
+	readonly app: (code: number) => SessionCode;
+}>;
 
 export type SessionCode = number & {
 	readonly [SESSION_CODE]: true;
@@ -654,7 +658,7 @@ export type SessionCode = number & {
 
 export * as Signals from "@moq/signals";
 
-export const StreamCode: ((code: number) => StreamCode) & {
+export const StreamCode: Readonly<{
 	readonly Cancel: StreamCode;
 	readonly ControlTimeout: StreamCode;
 	readonly DeliveryTimeout: StreamCode;
@@ -665,6 +669,7 @@ export const StreamCode: ((code: number) => StreamCode) & {
 	readonly Internal: StreamCode;
 	readonly MalformedTrack: StreamCode;
 	readonly NotFound: StreamCode;
+	readonly NotSupported: StreamCode;
 	readonly Old: StreamCode;
 	readonly SessionClosed: StreamCode;
 	readonly Skip: StreamCode;
@@ -672,7 +677,9 @@ export const StreamCode: ((code: number) => StreamCode) & {
 	readonly TooFarBehind: StreamCode;
 	readonly Unauthorized: StreamCode;
 	readonly Unroutable: StreamCode;
-};
+	readonly WrongSize: StreamCode;
+	readonly app: (code: number) => StreamCode;
+}>;
 
 export type StreamCode = number & {
 	readonly [STREAM_CODE]: true;
@@ -693,10 +700,13 @@ export namespace Time {
 		as(scale: Time.Timescale): number;
 		asMicros(): number;
 		asMillis(): number;
+		asNanos(): number;
+		asSecs(): number;
 		static fromMicros(us: number): Time.Timestamp;
 		static fromMillis(ms: number): Time.Timestamp;
+		static fromNanos(ns: number): Time.Timestamp;
+		static fromSecs(secs: number): Time.Timestamp;
 		isBefore(other: Time.Timestamp): boolean;
-		get key(): bigint | undefined;
 		static now(): Time.Timestamp;
 		readonly scale: Time.Timescale | undefined;
 		static unscaled(key: bigint | number): Time.Timestamp;
@@ -710,14 +720,7 @@ export interface Timed<T> {
 }
 
 export namespace Track {
-	export type Bound = {
-		excluded?: never;
-		included: bigint;
-	} | {
-		excluded: bigint;
-		included?: never;
-	};
-	export type Compression = "none" | "deflate";
+	export type Compression = "deflate" | "none";
 	export class Consumer {
 		fetchGroup(key: bigint, options?: Track.FetchGroupOptions): Promise<Group.Consumer>;
 		info(options?: Track.InfoOptions): Promise<Track.Info>;
@@ -751,18 +754,12 @@ export namespace Track {
 		wantedChanged(): Promise<bigint | undefined>;
 	}
 	export interface Finished {
-		abort(error: Error): void;
 		close(): void;
 		readonly closed: Signals.GetPromise<Error | null>;
-		createGroup(key: bigint): Group.Producer;
 		info(): Promise<Track.Info>;
 		readonly name: string;
 		requests(): Track.Requests;
 		subscribe(options?: Track.Subscription): Track.Subscriber;
-	}
-	export interface Groups {
-		end?: Track.Bound;
-		start?: Track.Bound;
 	}
 	export interface Info {
 		compression: Track.Compression;
@@ -779,15 +776,15 @@ export namespace Track {
 		signal?: AbortSignal;
 	}
 	export type Item = {
-		group: Group.Consumer;
-		kind: "group";
-	} | {
 		end: bigint;
 		error: Error;
 		group?: never;
 		kind: "gap";
 		landed?: Clock.Instant;
 		start: bigint;
+	} | {
+		group: Group.Consumer;
+		kind: "group";
 	};
 	export interface Live {
 		max?: Clock.Duration | null;
@@ -804,33 +801,27 @@ export namespace Track {
 		readonly name: string;
 		nextGroup(): Promise<Group.Consumer | undefined>;
 		nextItem(): Promise<Track.Item | undefined>;
-		readFrame(): Promise<{
+		readFrame(): Promise<undefined | {
 			frame: number;
 			group: bigint;
-		} & Group.Frame | undefined>;
-		readJson(): Promise<unknown | undefined>;
-		readString(): Promise<string | undefined>;
+		} & Group.Frame>;
 		refresh(options?: Track.RefreshOptions): Promise<void>;
 		get subscription(): Signals.Getter<Track.Subscription | undefined>;
 		tryNextGroup(): Group.Consumer | undefined;
 		tryNextItem(): Track.Item | undefined;
 		update(options: Track.Subscription): void;
-		withRange(groups: Track.Groups): this;
 	}
 	export interface Position {
 		frame: number;
 		group: bigint;
 	}
 	export class Producer {
-		constructor(name: string);
-		abort(error: Error): void;
-		accept(info?: Track.InfoInit): this;
-		appendGroup(start: Time.Timestamp): Group.Producer;
+		constructor(name: string, info: Track.InfoInit);
+		appendFrame(info: Frame.Info): Frame.Producer;
+		appendGroup(frame: Group.Frame): Group.Producer;
 		close(): void;
 		get closed(): Signals.GetPromise<Error | null>;
-		createGroup(key: bigint): Group.Producer;
 		demand(): Track.Demand;
-		fail(error: Error): Track.Finished;
 		finish(): Track.Finished;
 		finishAt(end: Track.Position): void;
 		info(): Promise<Track.Info>;
@@ -838,7 +829,6 @@ export namespace Track {
 		readonly name: string;
 		get priority(): number;
 		requests(): Track.Requests;
-		skipGroups(start: bigint, end: bigint): void;
 		subscribe(options?: Track.Subscription): Track.Subscriber;
 		get subscription(): Signals.Getter<Track.Subscription | undefined>;
 		get timescale(): Time.Timescale | null | undefined;
@@ -852,7 +842,7 @@ export namespace Track {
 	}
 	export interface Refresh {
 		interval: Clock.Duration | null;
-		ratio: number | null;
+		ratio: null | number;
 	}
 	export interface RefreshOptions {
 		signal?: AbortSignal;
@@ -860,8 +850,12 @@ export namespace Track {
 	export class Requests {
 		[Symbol.dispose](): void;
 		close(): void;
+		createFrame(info: Frame.Info): Frame.Producer;
+		createGroup(frame: Group.Frame): Group.Producer;
+		dropGroups(start: bigint, end: bigint): void;
 		get name(): string;
 		requestedFill(): Promise<Track.FillGroups | undefined>;
+		skipGroups(start: bigint, end: bigint): void;
 	}
 	export type Start = bigint | {
 		live: Track.Live;
@@ -880,7 +874,6 @@ export namespace Track {
 		refresh(options?: Track.RefreshOptions): Promise<void>;
 		get subscription(): Signals.Getter<Track.Subscription | undefined>;
 		update(options: Track.Subscription): void;
-		withRange(groups: Track.Groups): this;
 	}
 	export const Subscription: {
 		default(): Track.Subscription;
@@ -899,6 +892,6 @@ export namespace Track {
 export namespace Varint {
 	export function decode(buf: Uint8Array): [number, Uint8Array];
 	export function decodeBigInt(buf: Uint8Array): [bigint, Uint8Array];
-	export function encode(v: number | bigint): Uint8Array;
+	export function encode(v: bigint | number): Uint8Array;
 }
 ```

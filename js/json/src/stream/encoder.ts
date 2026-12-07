@@ -1,32 +1,12 @@
-import { Error as NetError } from "@moq/net";
-import type * as z from "zod/mini";
+import { Errors as NetError } from "@moq/net";
 import { MAX_FRAME_BYTES } from "../limits.ts";
 import { stringify } from "../parse.ts";
+import type { Schema } from "../schema.ts";
 
 /** Options for an {@link Encoder}. */
 export interface Config<T = unknown> {
 	/** Validate each record before publishing and after decoding. */
-	schema?: z.ZodMiniType<T>;
-}
-
-/**
- * An encoded record the caller has not yet acknowledged writing, returned by {@link Encoder.encode}.
- *
- * Write the {@link payload}, then {@link commit}.
- *
- * A record that is never committed never reached the wire. Each record stands alone, so a dropped
- * one leaves a gap in the log but nothing undecodable, and encoding continues.
- */
-export interface Pending {
-	/** The frame payload to write. */
-	payload: Uint8Array;
-
-	/**
-	 * Acknowledge that the record reached the wire.
-	 *
-	 * Only call this once the write has actually succeeded.
-	 */
-	commit(): void;
+	schema?: Schema<T>;
 }
 
 /**
@@ -48,13 +28,13 @@ export class Encoder<T> {
 	/**
 	 * Encode one record into the next frame payload.
 	 *
-	 * The record comes back as a {@link Pending} the caller writes and then commits.
-	 * A record larger than the whole-frame limit throws `FrameTooLarge`.
+	 * Each record stands alone, so a payload that never reaches the wire leaves a gap in the log but
+	 * nothing undecodable. A record larger than the whole-frame limit throws `FrameTooLarge`.
 	 */
-	encode(value: T): Pending {
+	encode(value: T): Uint8Array {
 		const valid = this.#schema ? this.#schema.parse(value) : value;
 		const payload = new TextEncoder().encode(stringify(valid));
 		if (payload.length > MAX_FRAME_BYTES) throw new NetError.FrameTooLarge();
-		return { payload, commit: () => {} };
+		return payload;
 	}
 }

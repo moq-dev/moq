@@ -25,12 +25,12 @@ platforms = ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-pc-win
 workspace-members = [
     "moq-mux-fuzz",
     "moq-net-fuzz",
-    "moq-quic-fuzz",
-    "moq-rtmp-fuzz",
-    "moq-sock-fuzz",
+    "kuic-fuzz",
+    "kuic-sock-fuzz",
     "moq-uring-fuzz",
     "qmux-fuzz",
     "moq-auth-fuzz",
+    "moq-archive-fuzz",
 ]
 
 [final-excludes]

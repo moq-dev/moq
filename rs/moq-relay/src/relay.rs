@@ -174,7 +174,7 @@ impl Relay {
 
 		// Every listener shares admission ownership before its workers can accept.
 		let (shutdown_trigger, shutdown) = shutdown::Observer::new(drain_timeout);
-		let handshake_timeout = config.listen.resolved_timeout();
+		let handshake_timeout = config.listen.resolved_timeout()?;
 
 		// Before anything binds: a relay already serving hands over its sockets, which
 		// every listener below takes in place of binding its own.
@@ -331,12 +331,13 @@ impl Relay {
 			Some(addr) => sockets.tcp(crate::handoff::Role::WebHttps, addr)?,
 			None => None,
 		};
-		let web = web::Web::new(auth.clone(), cluster.clone(), certificates, config.web)
+		let web = web::Builder::new(auth.clone(), cluster.clone(), certificates, config.web)
 			.with_shutdown(shutdown.clone())
-			.with_listen(&config.listen)
+			.with_listen(&config.listen)?
 			.with_quic(&config.quic)
 			.with_sessions(sessions.clone())
-			.with_tls_acceptor(server.tls_acceptor());
+			.with_tls_acceptor(server.tls_acceptor())
+			.build();
 		let web = web.with_bound(http, https)?.bind()?;
 		// `bind`, not `listen`: the TCP/Unix accept loops handshake as soon as
 		// they run, and `load` is not yet willing to take a session. `run`
@@ -427,19 +428,14 @@ impl Relay {
 		&self.config
 	}
 
-	/// The QUIC bind address, or `None` for a stream-only server (no QUIC).
-	pub fn addr(&self) -> Option<std::net::SocketAddr> {
-		self.addr
-	}
-
 	/// The cluster listener's bound address, or `None` unless `cluster.listen.bind` is set.
 	pub fn cluster_addr(&self) -> Option<std::net::SocketAddr> {
 		self.peers.as_ref().and_then(moq_tokio::Listener::local_addr)
 	}
 
-	/// The QUIC bind address, or an error for a stream-only relay.
-	pub fn quic_addr(&self) -> anyhow::Result<std::net::SocketAddr> {
-		self.addr.context("relay has no QUIC listener")
+	/// The QUIC bind address, or `None` for a stream-only relay (no QUIC).
+	pub fn quic_addr(&self) -> Option<std::net::SocketAddr> {
+		self.addr
 	}
 
 	/// The actual bound HTTP and HTTPS addresses, including ephemeral ports.
@@ -866,27 +862,42 @@ impl Relay {
 		};
 
 		// Before the runtime goes, so each dialed peer drops our routes at once.
-		cluster.close().await;
+		step("cluster.close", cluster.close()).await;
 
 		// Dropping the listener would leave its QUIC socket open until the
 		// endpoint's closing connections finish in the background, past `run`.
-		server.close().await;
+		step("server.close", server.close()).await;
 		if let Some(peers) = peers {
-			peers.close().await;
+			step("peers.close", peers.close()).await;
 		}
 
 		// Explicitly, so the joins land on the blocking pool rather than on the
 		// executor thread this future happens to be running on.
 		if let Some(workers) = workers {
-			workers.shutdown().await;
+			step("workers.shutdown", workers.shutdown()).await;
 		}
 		#[cfg(uring)]
 		if let Some(uring) = uring {
-			uring.shutdown().await;
+			step("uring.shutdown", uring.shutdown()).await;
 		}
 
 		result
 	}
+}
+
+/// How long a step of the teardown runs before it is logged as still going.
+const STEP_STALL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Run one step of the teardown, logging once if it outlasts [`STEP_STALL`] so a relay that does
+/// not exit says which step it is in. Only a log: the step is never cut short.
+async fn step<T>(name: &'static str, step: impl Future<Output = T>) -> T {
+	tokio::pin!(step);
+	tokio::select! {
+		out = &mut step => return out,
+		() = kio::clock::sleep(STEP_STALL) => {}
+	}
+	tracing::warn!(step = name, "shutdown step is still running");
+	step.await
 }
 
 /// Serve until this relay hands its listeners to the relay replacing it, then stop
@@ -1001,6 +1012,26 @@ fn spawn_connection(
 
 #[cfg(test)]
 mod tests {
+	/// A step that outlasts the stall logs its name once and still runs to its end.
+	#[tokio::test(start_paused = true)]
+	async fn a_slow_shutdown_step_logs_its_name_and_is_not_cut_short() {
+		let logs = crate::connection::logs::Logs::default();
+		let _capture = logs.capture();
+		let step = super::step("server.close", async { kio::clock::sleep(super::STEP_STALL * 2).await });
+		tokio::pin!(step);
+		tokio::time::advance(super::STEP_STALL / 2).await;
+		assert!(futures::FutureExt::now_or_never(&mut step).is_none());
+		assert!(!logs.text().contains("shutdown step"), "{}", logs.text());
+		tokio::time::advance(super::STEP_STALL).await;
+		assert!(futures::FutureExt::now_or_never(&mut step).is_none());
+		let text = logs.text();
+		assert!(text.contains("shutdown step is still running"), "{text}");
+		assert!(text.contains("server.close"), "{text}");
+		tokio::time::advance(super::STEP_STALL).await;
+		step.await;
+		assert_eq!(logs.text().matches("still running").count(), 1);
+	}
+
 	#[tokio::test(start_paused = true)]
 	async fn pending_handshake_cannot_extend_the_drain_deadline() {
 		use futures::FutureExt;

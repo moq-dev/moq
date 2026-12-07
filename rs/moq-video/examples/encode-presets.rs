@@ -28,7 +28,7 @@
 
 use std::time::{Duration, Instant};
 
-use moq_video::encode::{Codec, Config, Encoder, Kind, Preset};
+use moq_video::encode::{Backend, Codec, Config, Encoder, Preset};
 use moq_video::{Frame, FrameRate, I420, Size, Surface};
 
 const PRESETS: [(Preset, &str); 3] = [
@@ -76,7 +76,7 @@ fn main() -> anyhow::Result<()> {
 	{
 		let mut config = Config::new(size.width, size.height, FrameRate::new(fps, 1)?);
 		config.codec = codec;
-		config.kind = Kind::Named(backend.clone());
+		config.backend = Backend::Named(backend.clone());
 		config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(bitrate));
 		config.preset = preset;
 
@@ -173,7 +173,7 @@ fn run(config: &Config, pictures: &[&[u8]], paced: bool) -> anyhow::Result<Run> 
 		let i420 = I420::new(config.size(), picture.to_vec())?;
 		let timestamp = moq_net::Timestamp::from_micros((frame_time * index as u32).as_micros() as u64)?;
 		submitted.push(Instant::now());
-		encoder.encode(&Frame::new(Surface::I420(i420), timestamp))?;
+		encoder.encode(&Frame::new(timestamp, Surface::I420(i420)))?;
 		collect(&mut encoder, &submitted, &mut emitted)?;
 		returned.push(emitted.iter().filter(|e| e.is_some()).count());
 	}

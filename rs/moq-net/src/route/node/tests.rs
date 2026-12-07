@@ -3,9 +3,15 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use super::*;
 use crate::route::relay::{Edit, Hop, Offer, Role};
 
-fn id(relay: u64) -> NodeId {
-	NodeId { relay, marked: false }
+fn id(relay: u64) -> NodeName {
+	NodeName { relay, marked: false }
 }
+
+/// An own claim filed as having crossed a marked link.
+const MARKED: Filing = Filing {
+	marked: true,
+	remote: false,
+};
 
 fn node() -> (Node, Deadlines) {
 	let clock = Deadlines::new(Instant::now());
@@ -18,6 +24,8 @@ fn port(role: Role) -> Port {
 		cost: 1,
 		priority: 0,
 		upstream: false,
+		local: false,
+		view_local: false,
 		role,
 	}
 }
@@ -135,12 +143,12 @@ impl Orphan for Left {
 fn own_claims_are_told_and_never_served() {
 	let (node, _clock) = node();
 	let room = cast("room");
-	node.own(false, room.clone(), live(0));
+	node.own(Filing::default(), room.clone(), live(0));
 	let viewer = viewer(&node, 1);
 	assert_eq!(told(&viewer), [("room".to_string(), true)]);
 	assert!(serves(&viewer).is_empty());
 
-	node.own(false, room, Change::Ended);
+	node.own(Filing::default(), room, Change::Ended);
 	assert_eq!(told(&viewer), [("room".to_string(), false)]);
 }
 
@@ -161,12 +169,59 @@ fn an_own_claim_refiled_as_marked_is_withdrawn_from_a_marked_neighbour() {
 	};
 	viewer.recv(Msg::Ask(ask)).unwrap();
 	viewer.flush();
-	node.own(false, room.clone(), live(0));
+	node.own(Filing::default(), room.clone(), live(0));
 	assert_eq!(told(&viewer), [("room".to_string(), true)]);
-	node.own(true, room.clone(), live(0));
+	node.own(MARKED, room.clone(), live(0));
 	assert_eq!(told(&viewer), [("room".to_string(), false)]);
-	node.own(false, room, live(0));
+	node.own(Filing::default(), room, live(0));
 	assert_eq!(told(&viewer), [("room".to_string(), true)]);
+}
+
+/// A neighbour reading the local view is told the own claims that entered the origin
+/// here and the claims a local neighbour gives, never one that entered elsewhere, and
+/// loses an own claim refiled as remote.
+#[test]
+fn a_local_view_is_told_only_what_entered_here() {
+	let (node, _clock) = node();
+	let reader = Port {
+		view_local: true,
+		..port(Role::Scoped(Vec::new()))
+	};
+	let viewer = node.connect(1, reader).unwrap();
+	let ask = Edit {
+		remove: Vec::new(),
+		add: vec![Path::empty()],
+	};
+	viewer.recv(Msg::Ask(ask)).unwrap();
+	viewer.flush();
+	let remote = Filing {
+		marked: false,
+		remote: true,
+	};
+	node.own(Filing::default(), cast("own"), live(0));
+	node.own(remote, cast("forwarded"), live(0));
+	// A peer's claims across a grant, and a client's.
+	let peer = publisher(&node, 2);
+	announce(&peer, &cast("peer"), live(0));
+	let client = node
+		.connect(
+			3,
+			Port {
+				local: true,
+				..port(Role::Scoped(vec![Path::empty()]))
+			},
+		)
+		.unwrap();
+	client.recv(Msg::Edited).unwrap();
+	announce(&client, &cast("client"), live(0));
+	let mut seen = told(&viewer);
+	seen.sort();
+	assert_eq!(seen, [("client".to_string(), true), ("own".to_string(), true)]);
+
+	node.own(remote, cast("own"), live(0));
+	assert_eq!(told(&viewer), [("own".to_string(), false)]);
+	node.own(Filing::default(), cast("own"), live(0));
+	assert_eq!(told(&viewer), [("own".to_string(), true)]);
 }
 
 /// A claim a neighbour announces is handed back to that session to serve, naming no
@@ -316,7 +371,8 @@ fn a_routed_claim_names_its_node() {
 }
 
 /// A routed claim told unavailable while its route stays is served unavailable, once
-/// however often it changes, and a request naming its node goes nowhere.
+/// however often it changes, and a request naming its node goes nowhere until a flush
+/// serves it available again.
 #[test]
 fn an_unavailable_routed_claim_takes_no_request() {
 	let (node, _clock) = node();
@@ -374,9 +430,17 @@ fn an_unavailable_routed_claim_takes_no_request() {
 	relay.recv(claims(5, true, 3)).unwrap();
 	relay.flush();
 	assert!(self::serves(&relay).is_empty(), "already served unavailable");
+	let waiter = kio::Waiter::noop();
+	assert_eq!(node.poll_forward(2, Some(far), &room, &waiter), Poll::Ready(None));
+
+	// The router takes the claim back available at once, but a request goes by what the
+	// session serves, which only the flush brings in line.
+	relay.recv(claims(5, false, 4)).unwrap();
+	assert_eq!(node.poll_forward(2, Some(far), &room, &waiter), Poll::Ready(None));
+	relay.flush();
 	assert_eq!(
-		node.poll_forward(2, Some(far), &room, &kio::Waiter::noop()),
-		Poll::Ready(None)
+		node.poll_forward(2, Some(far), &room, &waiter),
+		Poll::Ready(Some(Via::Route { node: far }))
 	);
 }
 
@@ -499,7 +563,7 @@ fn a_claim_shown_again_is_a_new_showing() {
 fn an_orphan_is_released_once_every_session_refuses_the_claim() {
 	let (node, _clock) = node();
 	let room = cast("room");
-	node.own(false, room.clone(), live(0));
+	node.own(Filing::default(), room.clone(), live(0));
 	let first = publisher(&node, 1);
 	announce(&first, &room, live(0));
 	assert_eq!(confirm(&first), 1);
@@ -536,8 +600,8 @@ fn a_withdrawn_claim_is_unserved_as_ended() {
 #[test]
 fn a_mount_asks_on_its_own_key() {
 	let (node, _clock) = node();
-	node.own(false, cast("a/x"), live(0));
-	node.own(false, cast("b/y"), live(0));
+	node.own(Filing::default(), cast("a/x"), live(0));
+	node.own(Filing::default(), cast("b/y"), live(0));
 	let session = publisher(&node, 1);
 	let mount = session.mount().unwrap();
 	let ask = Edit {
@@ -560,7 +624,7 @@ fn a_mount_asks_on_its_own_key() {
 	assert!(told(&session).is_empty());
 
 	drop(session);
-	node.own(false, cast("b/z"), live(0));
+	node.own(Filing::default(), cast("b/z"), live(0));
 	assert!(told(&mount).is_empty(), "the mount closed with its session");
 }
 
@@ -569,10 +633,10 @@ fn a_mount_asks_on_its_own_key() {
 fn a_muted_session_is_sent_nothing() {
 	let (node, _clock) = node();
 	let viewer = viewer(&node, 1);
-	node.own(false, cast("a"), live(0));
+	node.own(Filing::default(), cast("a"), live(0));
 	viewer.mute();
 	assert!(viewer.try_wire().is_none(), "what was queued is dropped");
-	node.own(false, cast("b"), live(0));
+	node.own(Filing::default(), cast("b"), live(0));
 	assert!(viewer.try_wire().is_none(), "nothing more is queued");
 }
 

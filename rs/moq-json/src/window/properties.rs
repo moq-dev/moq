@@ -159,9 +159,13 @@ fn check(config: Config, steps: Vec<Step>, join: usize) -> TestCaseResult {
 					.collect();
 				let end = frame.offset + frame.records.len() as u64;
 				let start = if f == 0 {
-					frame
-						.offset
-						.max(end.saturating_sub(config.checkpoint_records.unwrap_or(frame.records.len()) as u64))
+					frame.offset.max(
+						end.saturating_sub(
+							config
+								.checkpoint_records
+								.map_or(frame.records.len(), std::num::NonZeroUsize::get) as u64,
+						),
+					)
 				} else {
 					frame.offset
 				};
@@ -262,7 +266,7 @@ fn window_codec_property_matches_every_readers_logical_window() {
 	let sequence = (
 		(any::<bool>(), proptest::option::of(1usize..=8)).prop_map(|(ops, checkpoint_records)| Config {
 			ops,
-			checkpoint_records,
+			checkpoint_records: checkpoint_records.and_then(std::num::NonZeroUsize::new),
 		}),
 		steps,
 		0usize..64,

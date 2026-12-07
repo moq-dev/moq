@@ -8,6 +8,7 @@
 //! there the caps are measured on the wall clock as lower bounds on how long a transfer
 //! takes: uncapped, the same transfer takes milliseconds.
 
+use moq_net::frame::Frame;
 use std::{net::SocketAddr, time::Duration};
 
 use moq_relay::auth::Admissions;
@@ -70,7 +71,7 @@ impl Dial {
 				connect.tls.fingerprint = fingerprints.clone();
 				let mut config = moq_tokio::client::Config::default();
 				config.connect = connect;
-				config.sim = Some(network.host(host));
+				config.sim = Some(moq_tokio::client::Sim::Host(network.host(host)));
 				config.init().expect("init client").with_reconnect(false)
 			}
 		}
@@ -116,7 +117,7 @@ async fn connect(
 	admissions: &mut Admissions,
 	grant: moq_auth::Grant,
 ) -> moq_tokio::Connection {
-	let connecting = client.connect(dial.url()).established();
+	let connecting = client.connect(dial.url());
 	let admitting = async {
 		let admission = admissions.next().await.expect("admission");
 		admission.grant(moq_auth::lease::Consumer::fixed(grant));
@@ -127,9 +128,11 @@ async fn connect(
 	connection.expect("connect failed")
 }
 
-/// Publish one [`FRAME`] on `test/video` from the host at `publisher`, and how long a
-/// subscriber on the host at `subscriber` takes to read it.
+/// Publish one [`FRAME`] on `<path>/video` from the host at `publisher`, and how long a
+/// subscriber on the host at `subscriber` takes to read it. Each transfer takes its own
+/// path, so a later one never resolves an earlier publisher's route while it closes.
 async fn transfer(
+	path: &str,
 	dial: &Dial,
 	admissions: &mut Admissions,
 	hosts: [std::net::IpAddr; 2],
@@ -138,7 +141,7 @@ async fn transfer(
 ) -> Duration {
 	let origin = moq_tokio::origin::spawn();
 	let broadcast = origin
-		.route("test", moq_net::origin::RouteOptions::default())
+		.route(path, moq_net::origin::RouteOptions::default())
 		.expect("create broadcast");
 	let track = broadcast
 		.broadcast()
@@ -154,7 +157,7 @@ async fn transfer(
 	let consumer = subscribing.consume();
 	let client = dial.client(hosts[1]).with_subscriber(subscribing);
 	let _subscribed = connect(dial, client, admissions, subscriber).await;
-	let broadcast_consumer = kio::clock::timeout(TIMEOUT, consumer.request("test", None))
+	let broadcast_consumer = kio::clock::timeout(TIMEOUT, consumer.request(path, None))
 		.await
 		.expect("request timeout")
 		.expect("announced broadcast resolves");
@@ -166,12 +169,12 @@ async fn transfer(
 		.expect("subscribe");
 
 	let start = kio::clock::now();
-	let mut group = track
-		.append_group(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap())
+	let group = track
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			vec![7u8; FRAME],
+		))
 		.expect("append group");
-	group
-		.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), vec![7u8; FRAME])
-		.expect("write frame");
 	group.finish().expect("finish group");
 	let mut group = kio::clock::timeout(TIMEOUT, subscription.recv_group())
 		.await
@@ -190,8 +193,24 @@ async fn transfer(
 /// How long a capped publisher and then a capped subscriber each take to move [`FRAME`],
 /// between the simulated hosts `hosts`.
 async fn held_to_its_caps(dial: &Dial, admissions: &mut Admissions, hosts: [std::net::IpAddr; 2]) -> [Duration; 2] {
-	let published = transfer(dial, admissions, hosts, grant(Some(RATE), None), grant(None, None)).await;
-	let subscribed = transfer(dial, admissions, hosts, grant(None, None), grant(None, Some(RATE))).await;
+	let published = transfer(
+		"published",
+		dial,
+		admissions,
+		hosts,
+		grant(Some(RATE), None),
+		grant(None, None),
+	)
+	.await;
+	let subscribed = transfer(
+		"subscribed",
+		dial,
+		admissions,
+		hosts,
+		grant(None, None),
+		grant(None, Some(RATE)),
+	)
+	.await;
 	[published, subscribed]
 }
 
@@ -359,7 +378,7 @@ mod uring {
 		config.runtime.pin = false;
 		config.runtime.io_uring = true;
 		let relay = Relay::load(config).await.expect("load relay").with_signals(false);
-		let port = relay.addr().expect("workers bound an address").port();
+		let port = relay.quic_addr().expect("workers bound an address").port();
 		Some((relay, port, dir))
 	}
 

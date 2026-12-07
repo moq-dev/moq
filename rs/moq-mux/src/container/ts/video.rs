@@ -376,13 +376,15 @@ pub(super) fn temporal_poc(descriptors: &[super::catalog::Descriptor]) -> Result
 	Ok(proportional)
 }
 
-// Both codecs publish one AU before inspecting the next, committing parameter
-// sets only after that AU is accepted. EOF and PMT retirement use the same path.
+// Both codecs publish one AU before inspecting the next. HEVC commits parameter
+// sets only after that AU is accepted, and AVC updates its parser in place.
+// EOF and PMT retirement use the same path.
 macro_rules! publish {
 	($name:ident, $codec:ident) => {
 		pub(super) fn $name(
 			split: &mut crate::codec::$codec::Split,
 			import: &mut crate::codec::$codec::Import,
+			captions: &mut crate::container::captions::Captions,
 			assembly: &mut Assembly,
 			eof: bool,
 		) -> Result<u64> {
@@ -411,11 +413,16 @@ macro_rules! publish {
 				for mut frame in frames {
 					frame.timestamp = pts;
 					frame.decode = decode;
-					published += u64::from(super::skip_missing_keyframe(import.decode([frame]))?);
+					let (payload, keyframe) = (frame.payload.clone(), frame.keyframe);
+					// Captions follow the pictures the video publishes.
+					if super::skip_missing_keyframe(import.decode([frame]))? {
+						published += 1;
+						captions.access_unit(&payload, None, pts, decode, keyframe);
+					}
 				}
 				assembly.clock.commit();
 				if let Some(reorder) = unit.reorder {
-					import.observe_reorder(reorder)?;
+					import.observe_reorder(reorder.try_into()?)?;
 				}
 				if unit.end_sequence {
 					assembly.clock.reset();

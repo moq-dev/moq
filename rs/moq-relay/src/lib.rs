@@ -34,6 +34,7 @@ pub mod session;
 pub mod shutdown;
 #[cfg(feature = "test-support")]
 pub mod sim;
+mod size;
 pub mod stats;
 #[cfg(feature = "test-support")]
 mod test_support;
@@ -48,7 +49,7 @@ pub use moq_tokio::quic::DEFAULT_MAX_STREAMS;
 
 /// Default drain window for a shutdown GOAWAY: how long an accepted session may
 /// keep running after being told to leave, before being force-closed with
-/// [`moq_net::Error::GoawayTimeout`].
+/// [`moq_net::SessionError::GoawayTimeout`].
 pub const DEFAULT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Resolve an optional stats tier label. An absent or empty label selects the
@@ -62,10 +63,10 @@ fn configured_tier(label: Option<String>) -> Result<moq_net::stats::Tier, moq_ne
 
 pub use config::*;
 pub use connection::*;
-pub use fetch::*;
 #[cfg(feature = "test-support")]
-pub use incoming::{Accepted, Incoming};
+pub use incoming::Accepted;
 pub use relay::*;
+pub use size::Size;
 #[cfg(feature = "test-support")]
 pub use test_support::*;
 

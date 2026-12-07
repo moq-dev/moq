@@ -14,6 +14,7 @@ import tempfile
 import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+RELEASE_SH = pathlib.Path(__file__).resolve().parents[1] / "gh" / "release.sh"
 TARGETS = {
     "x86_64-unknown-linux-gnu": ("libmoq_ffi.a", "libmoq_ffi.so", "linux"),
     "aarch64-unknown-linux-gnu": ("libmoq_ffi.a", "libmoq_ffi.so", "linux"),
@@ -45,6 +46,8 @@ def stage(release, target, library, output):
     for filename in (static, metadata):
         shutil.copyfile(library / filename, output / "lib" / filename)
     shutil.copyfile(ROOT / f"rs/libmoq/native-libs/{platform}.txt", output / "native-libs.txt")
+    # The library links Opus (kodecs-opus), whose BSD notice binary redistributions must carry.
+    shutil.copyfile(ROOT / "LICENSE-OPUS", output / "LICENSE-OPUS")
     (output / "manifest.json").write_text(
         json.dumps(
             {
@@ -164,10 +167,12 @@ def publish(release, directory, prev_tag):
     if result.returncode:
         if b"release not found" not in result.stderr.lower():
             raise RuntimeError(result.stderr.decode())
-        # Match the other moq-ffi publishers (sh/gh/release.sh) so the notes never depend on who wins the race.
-        notes = ["--generate-notes"] + (["--notes-start-tag", prev_tag] if prev_tag else [])
+        # The other moq-ffi publishers' notes (sh/gh/release.sh), so they never depend on who wins the race.
+        notes = subprocess.check_output([str(RELEASE_SH), "notes", tag, prev_tag], text=True)
         created = subprocess.run(
-            ["gh", "release", "create", tag, "--verify-tag", "--title", f"moq-ffi v{release}", *notes]
+            ["gh", "release", "create", tag, "--verify-tag", "--title", f"moq-ffi v{release}", "--notes-file", "-"],
+            input=notes,
+            text=True,
         )
         if created.returncode:
             # Another language publisher can create the same release concurrently.

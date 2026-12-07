@@ -205,6 +205,9 @@ Sync(r, f) ==
             reps == IF bnd # None THEN capped
                     ELSE IF back # 0 THEN <<r.copies[back]>> ELSE <<>>
             at == IF bnd # None THEN back ELSE IF back # 0 THEN 1 ELSE 0
+            \* Each copy it replaces now, or drops with no boundary, keeps its skips.
+            kept == r.kept \cup UNION {trk[r.copies[i].t].skp :
+                        i \in {j \in 1 .. Len(r.copies) : j # back /\ (bnd = None \/ ~r.copies[j].rep)}}
         IN
         IF at # 0 THEN
             \* Returning to a route reuses its copy, from the boundary.
@@ -212,9 +215,9 @@ Sync(r, f) ==
                 c2 == Window([c EXCEPT !.gen = f.gen, !.rep = FALSE, !.done = "no", !.drains = {}],
                              Max2(c.floor, bnd), NoBound)
                 rest == [j \in 1 .. Len(reps) - 1 |-> IF j < at THEN reps[j] ELSE reps[j + 1]]
-            IN [r EXCEPT !.gen = f.gen, !.resumed = TRUE, !.copies = rest \o <<c2>>]
+            IN [r EXCEPT !.gen = f.gen, !.resumed = TRUE, !.kept = kept, !.copies = rest \o <<c2>>]
         ELSE
-            [r EXCEPT !.gen = f.gen, !.resumed = TRUE, !.next = @ + 1,
+            [r EXCEPT !.gen = f.gen, !.resumed = TRUE, !.next = @ + 1, !.kept = kept,
                       !.copies = reps \o <<NewCopy(r.next, f.cur, f.gen, bnd, FALSE, NoBound)>>]
 
 \* `Reader::backfill`: ask the newest copy's route for [lo, hi), widening an
@@ -325,8 +328,9 @@ Take(r, b) ==
 
 \* What the reader's copies declared skipped under their own bounds
 \* (`Copy::skipped_in` clips to `Copy::end`), which `Reader::let_go` takes once,
-\* from every copy it holds, as `Retain::skipped`.
-Known(r) == UNION {{g \in trk[r.copies[i].t].skp : g < End(r.copies[i])} : i \in 1 .. Len(r.copies)}
+\* from every copy it holds, as `Retain::skipped`, and every skip a copy it
+\* replaced or let go of declared, whole (`kept`, the logical track's `Skips`).
+Known(r) == r.kept \cup UNION {{g \in trk[r.copies[i].t].skp : g < End(r.copies[i])} : i \in 1 .. Len(r.copies)}
 
 \* `Copy::retains` for a replaced copy: "wait" while it may still deliver a
 \* group the reader lacks under its cap, "keep" while it backs a group being
@@ -356,6 +360,8 @@ LetGo(r) ==
         order == CHOOSE s \in [1 .. Cardinality(kept) -> kept] :
                     \A a, b \in 1 .. Cardinality(kept) : a < b => s[a] < s[b]
     IN [copies |-> [k \in 1 .. Cardinality(kept) |-> r.copies[order[k]]],
+        \* A copy let go keeps its skips, learned since it was replaced too.
+        skips |-> r.kept \cup UNION {trk[r.copies[i].t].skp : i \in {j \in 1 .. n : ret[j] = "no"}},
         waits |-> \E i \in 1 .. n : ret[i] = "wait",
         gaveUp |-> ReArm /\ \E i \in 1 .. n : ret[i] = "no" /\ r.copies[i].drains \ r.dlv # {}]
 
@@ -388,7 +394,7 @@ Pass(r1) ==
         ELSE
         LET drained == \E c \in Serving(r3) : c.done = "ok"
             lg == LetGo(r3)
-            r4 == [r3 EXCEPT !.copies = lg.copies]
+            r4 == [r3 EXCEPT !.copies = lg.copies, !.kept = lg.skips]
         IN
         IF lg.gaveUp THEN Pass(BackfillGaps([r4 EXCEPT !.resumed = TRUE]))
         ELSE [r |-> [r4 EXCEPT !.ended = PollEnd(r4, drained, lg.waits)], cid |-> 0, g |-> None]
@@ -431,7 +437,7 @@ Init ==
     /\ front = [cur |-> 1, gen |-> 1, end |-> "open", switches |-> 0]
     \* Subscribed to the serving copy at once (`Consumer::subscribe`).
     /\ rd = [gen |-> 1, next |-> 2, newest |-> None, dlv |-> {}, resumed |-> TRUE,
-             ended |-> "no", dup |-> FALSE, late |-> {}, carried |-> {},
+             ended |-> "no", dup |-> FALSE, late |-> {}, carried |-> {}, kept |-> {},
              copies |-> <<NewCopy(1, 1, 1, None, FALSE, NoBound)>>]
     /\ reading = {}
 

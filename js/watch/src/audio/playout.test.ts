@@ -4,9 +4,10 @@ import { Manual } from "@moq/clock/test";
 import * as Container from "@moq/hang/container";
 import { Time, Track, Varint } from "@moq/net";
 import { Signal } from "@moq/signals";
-import { STRETCH } from "../sync";
-import { maxDelay, target } from "./latency";
-import { AudioRingBuffer } from "./ring-buffer";
+import { hooks } from "../../../net/src/internal.ts";
+import { STRETCH } from "../sync.ts";
+import { maxDelay, target } from "./latency.ts";
+import { AudioRingBuffer } from "./ring-buffer.ts";
 
 // Replay recorded-shape arrival traces through the ring and count what a listener would hear:
 // quanta rendered short (an underrun) and samples the ring threw away (a skip). The ring is sized
@@ -79,7 +80,7 @@ interface Measured {
 async function measure(t: Arrival[], budget: (target: Duration) => Duration): Promise<Measured> {
 	const clock = new Manual();
 	const installed = clock.install();
-	const track = new Track.Producer("audio");
+	const track = new Track.Producer("audio", { timescale: Time.Timescale.MICRO, maxAge: null });
 	// One budget for both, as the decoder keeps: the container skips at the max delay its live join
 	// asks. The join is at the live edge, so it places on the first group written.
 	const delay = new Signal<Container.Delay>({ max: budget(Duration.ZERO) });
@@ -108,13 +109,13 @@ async function measure(t: Arrival[], budget: (target: Duration) => Duration): Pr
 			clock.jump(Duration.millis(arrival).saturatingSub(clock.now().since(Instant.ZERO)));
 			for (; next < t.length && t[next].arrival === arrival; next++) {
 				const media = t[next].media * 1000;
-				const group = track.createGroup(BigInt(next));
+				const group = hooks.createEmpty(track, BigInt(next));
 				group.writeFrame({ payload: encode(media), timestamp: Time.Timestamp.fromMicros(media) });
 				group.finish();
 			}
 
-			// A macrotask boundary, so the group readers have observed everything written above.
-			await new Promise((resolve) => setImmediate(resolve));
+			// Drain readers at the group's recorded arrival time before measuring its effect.
+			await clock.advance(Duration.ZERO);
 
 			const current = target({ measured: consumer.spread.peek(), frame: Duration.millis(CHUNK_MS) });
 			result.targets.push(current.asMillis());

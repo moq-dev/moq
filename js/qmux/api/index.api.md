@@ -7,23 +7,38 @@ export interface AcceptOptions extends Pick<SessionOptions, "config" | "sendBuff
 	protocol?: string;
 }
 
-export interface BidirectionalStream extends WebTransportBidirectionalStream {
+export interface BidirectionalStream {
+	readonly readable: ReceiveStream;
 	readonly writable: SendStream;
+}
+
+export interface CloseInfo {
+	closeCode?: number;
+	reason?: string;
 }
 
 export interface Config {
 	handshakeTimeout?: Duration | null;
 	idleTimeout?: Duration | null;
-	maxDatagramFrameSize?: bigint | null;
-	maxRecordSize?: bigint;
-	maxStreams?: bigint;
-	receiveWindow?: bigint;
-	streamReceiveWindow?: bigint;
+	maxDatagramFrameSize?: null | number;
+	maxRecordSize?: number;
+	maxStreams?: number;
+	receiveWindow?: number;
+	streamReceiveWindow?: number;
 }
 
-export interface KeepAlive {
-	hard: Duration;
-	soft: Duration;
+export interface Datagrams {
+	incomingHighWaterMark: number;
+	incomingMaxAge: null | number;
+	readonly maxDatagramSize: number;
+	outgoingHighWaterMark: number;
+	outgoingMaxAge: null | number;
+	readonly readable: ReadableStream<Uint8Array>;
+	readonly writable: WritableStream<Uint8Array>;
+}
+
+export interface ReceiveStream extends ReadableStream<Uint8Array> {
+	readonly resetSignal: AbortSignal;
 }
 
 export interface SendStream extends WritableStream<Uint8Array> {
@@ -33,9 +48,10 @@ export interface SendStream extends WritableStream<Uint8Array> {
 	sendOrder: number;
 }
 
-export type SendStreamOptions = WebTransportSendStreamOptions & {
+export interface SendStreamOptions {
+	sendOrder?: number;
 	waitUntilAvailable?: boolean;
-};
+}
 
 export interface SendStreamStats {
 	bytesAcknowledged: number;
@@ -43,24 +59,21 @@ export interface SendStreamStats {
 	bytesWritten: number;
 }
 
-export class Session implements WebTransport {
-	constructor(source: string | URL | WebSocketLike | WebSocketStreamLike, options?: SessionOptions);
+export class Session {
+	constructor(source: URL | WebSocketLike | WebSocketStreamLike | string, options?: SessionOptions);
 	static accept(socket: WebSocketLike | WebSocketStreamLike, options?: AcceptOptions): Session;
-	close(info?: {
-		closeCode?: number;
-		reason?: string;
-	}): void;
-	readonly closed: Promise<WebTransportCloseInfo>;
-	get congestionControl(): WebTransportCongestionControl;
+	close(info?: CloseInfo): void;
+	readonly closed: Promise<CloseInfo>;
+	get congestionControl(): "default";
 	createBidirectionalStream(options?: SendStreamOptions): Promise<BidirectionalStream>;
 	createUnidirectionalStream(options?: SendStreamOptions): Promise<SendStream>;
-	get datagrams(): WebTransportDatagramDuplexStream;
+	get datagrams(): Datagrams;
 	getStats(): Promise<{
 		datagrams: {};
 	}>;
 	readonly incomingBidirectionalStreams: ReadableStream<BidirectionalStream>;
-	readonly incomingUnidirectionalStreams: ReadableStream<ReadableStream<Uint8Array>>;
-	keepAlive(config: KeepAlive): void;
+	readonly incomingUnidirectionalStreams: ReadableStream<ReceiveStream>;
+	get probes(): boolean;
 	get protocol(): string;
 	readonly ready: Promise<void>;
 	get reliability(): "reliable-only";
@@ -70,7 +83,7 @@ export class Session implements WebTransport {
 	readonly transport: "websocket";
 }
 
-export class SessionError extends Error implements Pick<WebTransportError, "source" | "streamErrorCode"> {
+export class SessionError extends Error {
 	constructor(message: string, options?: {
 		cause?: unknown;
 	});
@@ -78,15 +91,17 @@ export class SessionError extends Error implements Pick<WebTransportError, "sour
 	readonly streamErrorCode: null;
 }
 
-export interface SessionOptions extends WebTransportOptions {
+export interface SessionOptions {
 	config?: Config;
 	protocols?: string[];
 	requireProtocol?: boolean;
+	requireUnreliable?: boolean;
 	sendBufferSize?: number;
+	serverCertificateHashes?: readonly unknown[];
 	versions?: Record<string, Version | Version[] | null>;
 }
 
-export class StreamError extends Error implements Pick<WebTransportError, "source" | "streamErrorCode"> {
+export class StreamError extends Error {
 	constructor(code: number, message?: string);
 	readonly source: "stream";
 	readonly streamErrorCode: number;
@@ -110,7 +125,7 @@ export interface WebSocketLike {
 	onopen: ((ev: unknown) => void) | null;
 	readonly protocol: string;
 	readonly readyState: number;
-	send(data: string | ArrayBufferLike | ArrayBufferView): void;
+	send(data: ArrayBufferLike | ArrayBufferView | string): void;
 	readonly url?: string;
 }
 
@@ -141,5 +156,5 @@ export interface WebSocketStreamOpenEvent {
 	writable: WritableStream<WebSocketStreamData>;
 }
 
-export function selectSubprotocol(offered: string | readonly string[] | null | undefined, options?: Pick<SessionOptions, "protocols" | "versions" | "requireProtocol">): string | undefined;
+export function selectSubprotocol(offered: null | readonly string[] | string | undefined, options?: Pick<SessionOptions, "protocols" | "requireProtocol" | "versions">): string | undefined;
 ```

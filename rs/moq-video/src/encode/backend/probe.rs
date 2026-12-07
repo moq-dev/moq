@@ -1,7 +1,7 @@
 //! A backend that records the thread each codec call ran on, so a test can pin
 //! where the codec lives rather than take the platform's word for it.
 //!
-//! Reachable only through [`Kind::Named`](super::Kind), never through `Auto` /
+//! Reachable only through [`Backend::Named`](crate::encode::Backend::Named), never through `Auto` /
 //! `Hardware` / `Software`, so it can't be picked by accident.
 //!
 //! It also holds each frame back by one, like the Media Foundation MFT, so a
@@ -47,6 +47,10 @@ static FAIL_OPENS: Mutex<u32> = Mutex::new(0);
 /// Whether the next flush fails, standing in for a codec that loses its tail.
 static LOSE_TAIL: Mutex<bool> = Mutex::new(false);
 
+/// How many [`Pipelined`] encoders opened.
+#[cfg(feature = "openh264")]
+static PIPELINED_OPENS: Mutex<u32> = Mutex::new(0);
+
 /// Serializes the tests that read [`LOG`], which is process-wide. nextest gives
 /// each test its own process, but `cargo test` does not, and a shared log that
 /// only holds up under one runner is a trap for whoever adds the next test.
@@ -60,6 +64,10 @@ pub(crate) fn exclusive() -> std::sync::MutexGuard<'static, ()> {
 	REFUSE.lock().unwrap().take();
 	*FAIL_OPENS.lock().unwrap() = 0;
 	*LOSE_TAIL.lock().unwrap() = false;
+	#[cfg(feature = "openh264")]
+	{
+		*PIPELINED_OPENS.lock().unwrap() = 0;
+	}
 	guard
 }
 
@@ -131,6 +139,13 @@ pub(crate) fn lose_tail() {
 	*LOSE_TAIL.lock().unwrap() = true;
 }
 
+/// How many [`Pipelined`] encoders opened, so a test can tell a rendition took a frame that
+/// opens one: the codec thread opens it, which no await on the test's side waits for.
+#[cfg(all(feature = "openh264", feature = "capture"))]
+pub(crate) fn pipelined_opens() -> u32 {
+	*PIPELINED_OPENS.lock().unwrap()
+}
+
 pub(crate) struct Probe {
 	/// The frame held back by one.
 	held: Option<Encoded>,
@@ -175,7 +190,7 @@ impl Backend for Probe {
 		let mut payload = vec![0, 0, 0, 1, 0x0c];
 		payload.extend_from_slice(frame.timestamp.as_micros()?.to_string().as_bytes());
 		let payload = bytes::Bytes::from(payload);
-		let previous = self.held.replace(Encoded::new(payload, frame.timestamp, cut));
+		let previous = self.held.replace(Encoded::new(frame.timestamp, payload, cut));
 		self.ready.extend(previous);
 		Ok(())
 	}
@@ -228,8 +243,10 @@ pub(crate) struct Pipelined {
 impl Pipelined {
 	pub(crate) fn open(config: &Config) -> Result<Box<dyn Backend>, Error> {
 		gate_open();
+		let inner = super::openh264::Openh264::open(config)?;
+		*PIPELINED_OPENS.lock().unwrap() += 1;
 		Ok(Box::new(Self {
-			inner: super::openh264::Openh264::open(config)?,
+			inner,
 			held: None,
 			ready: VecDeque::new(),
 		}))

@@ -73,13 +73,13 @@ such as `relay_auth_refresh`, is not attributable this way.
 - Verified already fixed (2026-11-23 at `890ea4e531`): `moq-e2ee/src/protect.rs`
   now takes `&aead::Key` (no per-frame key expansion), and `Rendition::stage` is
   gone. Still open at `890ea4e531`: `Lines::make_room`, `Catalog::from_slice`,
-  `moq-archive` `Object::encode`, `moq-loc::encode`, `h264/h265/av1` keyframe
+  `moq-archive` `Object::encode`, `moq_mux::container::loc::encode`, `h264/h265/av1` keyframe
   copies, `js/hang/src/cmaf/decode.ts`, `js/qmux` `TransformStream` and
-  `Array.shift()`, and `js/signals` `useValue` mount re-render. Pre-0.22 release
-  re-measurement is tracked in [perf-recheck](/quest/m3/release/perf-recheck.md).
+  `Array.shift()`, and `js/signals` `useValue` mount re-render. The release
+  re-measurement, dropped from the 0.22 cut (maintainer, 2026-12-05), is tracked in [moq-dev/moq#10768](https://github.com/moq-dev/moq/issues/10768).
 - Unbenchmarked paths, by impact: HLS request fan-out; LOC and CMAF in
   moq-mux's benches, which only use `Container::Legacy`; browser media
-  copies; moq-quic loss recovery and real congestion controllers; HTTP
+  copies; kuic loss recovery and real congestion controllers; HTTP
   announcement snapshots; MPEG-TS, MKV, FLV, H.265, and AV1 import with real
   media; JS watch audio ring and publish `Fanout`.
 - From the 2026-11-17 pre-cut correctness audit, from source, each needing a
@@ -116,15 +116,13 @@ such as `relay_auth_refresh`, is not attributable this way.
     traverses catalog JSON four times.
   - `rs/moq-archive/src/layout.rs:194-219`: `Object::encode` copies every media
     payload twice.
-  - `rs/moq-loc/src/lib.rs:170-181`: `encode` performs two heap allocations per
+  - `rs/moq-mux/src/container/loc/frame.rs` (`encode`): `encode` performs two heap allocations per
     frame.
   - `js/qmux/src/web-socket-stream.ts:357-366` and
     `js/qmux/src/scheduler.ts:201,411`: redundant `TransformStream` pipe on
     Chromium's native `WebSocketStream` (`session.ts:936` already normalizes
     `ArrayBuffer`) and `Array.shift()` in `Scheduler.#datagrams` instead of
     `Queue`.
-  - `js/signals/src/react.ts:15-34`: `useValue` triggers a redundant synchronous
-    re-render on mount for `Derived` signals returning fresh objects.
 
 ## Required
 

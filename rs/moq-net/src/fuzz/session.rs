@@ -3,19 +3,21 @@
 //!
 //! The input's first byte picks the version, from those of the target's protocol a relay
 //! accepts. The rest is a script of [`Action`]s the peer plays over the in-memory transport,
-//! on the simulated clock with a fixed seed, so a failing input replays exactly.
+//! on the simulated clock with a fixed seed, so a failing input replays the same
+//! simulated choices (std hash order may still differ between processes).
 //!
 //! The relay is one origin serving three sessions: the peer, a bystander publishing a
 //! broadcast, and a bystander subscribing to it. Beyond "does not panic", each run asserts:
 //!
-//! - The bystander's subscriber reads every group its publisher wrote, one a second, in
-//!   order and byte for byte.
+//! - The bystander's subscriber reads every group its publisher wrote, one a second, once
+//!   each and byte for byte, in whatever order `recv_group` hands them out.
 //! - Once the peer is gone and the clock runs past every timeout, the origin holds what it
 //!   held for the bystander alone: the same pool charge, tasks, routes, cursors, and
 //!   listeners. The peer's session has finished, and nothing of its transport is held.
 //!
 //! Unbounded work shows as libFuzzer's per-input timeout instead.
 
+use crate::frame::Frame;
 use std::{
 	cell::RefCell,
 	rc::Rc,
@@ -377,7 +379,7 @@ impl Peer {
 }
 
 /// Run a protocol driver until it ends.
-fn spawn<D: crate::time::Driver + Unpin + 'static>(mut driver: D) -> JoinHandle<()> {
+fn spawn<D: crate::clock::Driver + Unpin + 'static>(mut driver: D) -> JoinHandle<()> {
 	sim::spawn(async move {
 		kio::clock::drive(move |now, waiter| driver.poll(now, waiter)).await;
 	})
@@ -486,7 +488,9 @@ impl Bystander {
 			payload.push(frame);
 			let payload = Bytes::from(payload);
 			let key = crate::Timestamp::unscaled(group.start);
-			group.write_frame(key, payload.clone()).expect("the bystander's frame");
+			group
+				.write_frame(Frame::new(key, payload.clone()))
+				.expect("the bystander's frame");
 			frames.push(payload);
 		}
 		group.finish().expect("the bystander's group finish");
@@ -628,7 +632,7 @@ impl Relay {
 					async move {
 						session.closed().await;
 					},
-					kio::clock::drive(move |now, waiter| crate::time::Driver::poll(&mut driver, now, waiter)),
+					kio::clock::drive(move |now, waiter| crate::clock::Driver::poll(&mut driver, now, waiter)),
 				);
 			})
 		};
@@ -698,9 +702,12 @@ impl Relay {
 		}
 
 		let sent = self.bystander.sent.borrow();
-		let read = self.bystander.read.borrow();
+		// `recv_group` hands out a backlog newest first, so compare in the publisher's order:
+		// each payload leads with its group's big-endian index.
+		let mut read = self.bystander.read.borrow().clone();
+		read.sort();
 		assert!(
-			*read == *sent,
+			read == *sent,
 			"{:?}: the bystander read {} groups, not the {} it published, or not as published",
 			self.version,
 			read.len(),
@@ -783,7 +790,9 @@ fn record(version: Version, scenario: Scenario) -> Vec<Action> {
 					let _ = kio::clock::timeout(timeout, subscribed).await;
 					let mut group = track.append_next().expect("the client's group");
 					let key = crate::Timestamp::unscaled(group.start);
-					group.write_frame(key, Bytes::from_static(b"frame")).expect("a frame");
+					group
+						.write_frame(Frame::new(key, Bytes::from_static(b"frame")))
+						.expect("a frame");
 					group.finish().expect("the client's group finish");
 					kio::clock::sleep(timeout).await;
 				}
@@ -1064,14 +1073,4 @@ impl poll::RecvStream for Recorded<memory::RecvStream> {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	/// A run is decided by its input alone, so a transcript recorded twice is the same bytes,
-	/// and a failing input replays exactly.
-	#[test]
-	fn recording_replays() {
-		let record = || seeds().into_iter().map(|seed| seed.data).collect::<Vec<_>>();
-		assert_eq!(record(), record());
-	}
-}
+mod tests;

@@ -36,7 +36,7 @@ that never waits on the host clock compiles no runtime backend:
 
 ```toml
 [dependencies]
-kio = { version = "0.6", features = ["runtime"] }
+kio = { version = "0.7", features = ["runtime"] }
 ```
 
 Instants from different clocks don't compare. On native, `Instant::into_std()`
@@ -70,7 +70,7 @@ for dev-dependencies only:
 
 ```toml
 [dev-dependencies]
-kio = { version = "0.6", features = ["sim"] }
+kio = { version = "0.7", features = ["sim"] }
 ```
 
 ```rust
@@ -98,10 +98,40 @@ sleeps the host, moving wall time but not the instant, and `sim::attach(&deadlin
 
 Draw jitter and other randomness from `kio::clock::rng()`. Inside the simulator
 it comes from one seed per run, picked at random or set with `KIO_SIM_SEED`. A
-run that panics prints its seed, so rerunning the test with `KIO_SIM_SEED` set to
-that seed replays it bit-exact. A sweep that derives each case's seed itself
-passes it to `sim::run_seeded(seed, future)` instead, so one setting replays a
-case. Outside the simulator `rng()` is rand's thread generator.
+run that panics prints its seed, and rerunning the test with `KIO_SIM_SEED` set to
+that seed replays the simulator's own choices: its schedule, its clock, and
+`rng()`. A sweep that derives each case's seed itself passes it to
+`sim::run_seeded(seed, future)` instead, so one setting replays a case. Outside
+the simulator `rng()` is rand's thread generator.
+
+The seed alone does not cover the code under test's other randomness: std's
+`HashMap` and `HashSet` iteration order, tokio's `select!` branch order, and
+counters that earlier runs in the same process advanced. For a failing seed
+that replays exactly, poll for poll, run each case through `sim::Replay`
+(Linux with glibc):
+
+```rust
+kio::clock::sim::replayable!();
+
+#[test]
+fn sweep() {
+    // Each case runs here, in a fresh process of this test binary.
+    let replay = kio::clock::sim::Replay::new(|faults: Vec<Fault>| run_case(faults));
+    for seed in 0..16 {
+        replay.run(seed, &faults_for(seed));
+    }
+}
+```
+
+`replayable!()` defines the test binary's `getrandom`, so the thread running a
+case draws std's hash keys and tokio's generator from the case's seed. Never
+invoke it in a library or production binary. `Replay::run` serializes the input
+and runs the case twice at once, each in a fresh process of the test binary, and
+fails naming the first poll, wake, or output where the two differ. A case that
+fails prints a command that replays it in another fresh process. A property test
+that shrinks calls `run` once per candidate, so every shrink step runs fresh too.
+`sim::trace(note)` adds the case's own lines to the schedule the two runs must
+agree on.
 
 ## Driving a tokio runtime by hand
 

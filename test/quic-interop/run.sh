@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# moq-quic, built from this checkout, through the pinned QUIC Interop Runner
+# kuic, built from this checkout, through the pinned QUIC Interop Runner
 # against the peers in cases.toml, as server and as client. Fails on any cell
 # whose result differs from what cases.toml expects.
 #
@@ -15,8 +15,8 @@ WORKSPACE=$(cd "$DIR/../.." && pwd)
 # shellcheck source-path=SCRIPTDIR source=../lib/harness.sh
 source "$DIR/../lib/harness.sh"
 
-# `moq-quic` among the peers is the self pair.
-peers="moq-quic,$(python3 -I "$DIR/matrix.py" peers)"
+# `kuic` among the peers is the self pair.
+peers="kuic,$(python3 -I "$DIR/matrix.py" peers)"
 cases=""
 roles="server,client"
 argv=("$@")
@@ -48,7 +48,7 @@ for role in ${roles//,/ }; do
 done
 
 # The self pair runs in the server pass only.
-others=$(tr , '\n' <<<"$peers" | grep -vx moq-quic | paste -sd , || true)
+others=$(tr , '\n' <<<"$peers" | grep -vx kuic | paste -sd , || true)
 passes=()
 for role in ${roles//,/ }; do
     if [[ "$role" == server || -n "$others" ]]; then
@@ -62,7 +62,7 @@ fi
 
 # The runner names its containers and networks, so one Docker daemon runs one matrix at a
 # time. The lock sits in /tmp whatever TMPDIR says, since every run shares the daemon.
-exec {lock}>"/tmp/moq-quic-interop-$(id -u).lock"
+exec {lock}>"/tmp/kuic-interop-$(id -u).lock"
 if ! flock -n "$lock"; then
     echo "waiting for another quic-interop run on this host" >&2
     flock "$lock"
@@ -99,7 +99,7 @@ while read -r lib; do
     mkdir -p "$context$(dirname "$lib")"
     cp -L "$lib" "$context$lib"
 done < <(ldd "$binary" | grep -o '/nix/store/[^ ]*')
-image=localhost/moq-quic-interop:latest
+image=localhost/kuic-interop:latest
 docker build --quiet --tag "$image" "$context" >"$HARNESS_RUN/image.log"
 
 runner="$HARNESS_RUN/runner"
@@ -125,17 +125,20 @@ trap 'stop_runner; harness_finish 143; exit 143' TERM
 
 uv venv --quiet --python 3.12 "$HARNESS_RUN/venv"
 uv pip install --quiet --python "$HARNESS_RUN/venv" -r "$DIR/requirements.txt"
-cp "$DIR/sitecustomize.py" "$("$HARNESS_RUN/venv/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/"
+# A .pth line loads the fix: a sitecustomize would lose to the one Ubuntu's Python ships.
+purelib=$("$HARNESS_RUN/venv/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+cp "$DIR/reap_status.py" "$purelib/"
+echo "import reap_status" >"$purelib/reap_status.pth"
 
 # run_runner ROLE ARGS...: the runner's run.py in its own directory. The runner calls a
 # client that fails every server unsupported unless told not to (-m), which would hide a
-# moq-quic regression that breaks against every peer.
+# kuic regression that breaks against every peer.
 # shellcheck disable=SC2329 # called by harness_spawn
 run_runner() {
     local role="$1"
     shift
     cd "$runner" && exec env -u PYTHONPATH PATH="$tools/bin:$PATH" "$HARNESS_RUN/venv/bin/python" run.py \
-        "$@" -n "moq-quic${others:+,$others}" -l "$HARNESS_RUN/logs/$role" -j "$HARNESS_RUN/$role.json" -m
+        "$@" -n "kuic${others:+,$others}" -l "$HARNESS_RUN/logs/$role" -j "$HARNESS_RUN/$role.json" -m
 }
 
 tests=()
@@ -144,17 +147,17 @@ results=()
 status=0
 for role in "${passes[@]}"; do
     if [[ "$role" == server ]]; then
-        pair=(-s moq-quic -c "$peers")
+        pair=(-s kuic -c "$peers")
     else
-        pair=(-s "$others" -c moq-quic)
+        pair=(-s "$others" -c kuic)
     fi
-    echo "moq-quic as $role: run.py ${pair[*]}"
+    echo "kuic as $role: run.py ${pair[*]}"
     # Spawned, not run in the foreground, so a signal interrupts the wait instead of
     # waiting out the matrix.
     harness_spawn "run.py as $role" - run_runner "$role" "${pair[@]}" ${tests[@]+"${tests[@]}"}
     harness_wait "$HARNESS_PID" || true
     if [[ ! -s "$HARNESS_RUN/$role.json" ]]; then
-        echo "the runner wrote no results for moq-quic as $role" >&2
+        echo "the runner wrote no results for kuic as $role" >&2
         status=1
         continue
     fi

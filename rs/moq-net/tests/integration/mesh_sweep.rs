@@ -11,7 +11,8 @@
 //! messages each change cost are counted against [`budget`].
 //!
 //! `MOQ_ROUTE_SEED` and `MOQ_ROUTE_CASES` pick the cases; a failure prints the seed
-//! and case that replay it bit-exact. Nightly sweeps a fresh seed (`just test
+//! and case that regenerate it, though std hash order may still run it in another order
+//! (`kio::clock::sim::Replay` would fix that too). Nightly sweeps a fresh seed (`just test
 //! route-sweep`), and `benchmark_route_mesh` reports the counts per mesh size and
 //! change.
 
@@ -25,7 +26,6 @@ use moq_net::{Identity, Timescale, Version, cache, origin, stats, track};
 use support::harness::{MockConnectOptions, MockPair, connect_mock};
 
 use crate::support::AppendNext;
-use crate::support::AtStart;
 use crate::support::{self, Rng};
 
 /// The only track each broadcast carries, holding one frame.
@@ -364,10 +364,7 @@ impl Mesh {
 				.broadcast()
 				.create_track(TRACK, track::Info::default().with_timescale(Timescale::MILLI))
 				.unwrap();
-			let mut group = track.append_next().unwrap();
-			group
-				.write_frame(group.at_start(), bytes::Bytes::from(path.clone()))
-				.unwrap();
+			let group = track.append_next(bytes::Bytes::from(path.clone())).unwrap();
 			group.finish().unwrap();
 			route.announce().unwrap();
 			Held { route, _track: track }
@@ -634,8 +631,8 @@ impl Mesh {
 
 /// Close both ends of a session, as a lost connection does.
 fn close(pair: MockPair) {
-	pair.client.abort(moq_net::Error::Cancel);
-	pair.server.abort(moq_net::Error::Cancel);
+	pair.client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+	pair.server.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 }
 
 /// Apply one event to what `reader` shows, checking the per-event rules.
@@ -779,7 +776,7 @@ async fn run_case(rng: Rng, shape: Shape) -> Result<Counts, String> {
 
 /// The versions every case runs under: lite-07's route layer, and moq-lite-06's hop chains,
 /// which relays speak to a peer that offers nothing newer.
-const VERSIONS: [&str; 2] = ["moq-lite-07-wip", "moq-lite-06"];
+const VERSIONS: [&str; 2] = ["moq-lite-07", "moq-lite-06"];
 
 /// The case `index` of a sweep from `seed` under `version`: its own rng and simulator seed,
 /// and a shape.

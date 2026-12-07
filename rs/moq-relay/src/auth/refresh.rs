@@ -7,7 +7,7 @@ use futures::{
 };
 use moq_net::{SessionError, auth, setup::Role};
 
-use super::{Caps, Grant, Pacer, Source, Token, caps, lease};
+use super::{Caps, Grant, Granted, Pacer, Source, caps, lease};
 
 /// A connection owns its lifecycle while each credential owns only its grant.
 pub(super) struct Refresh {
@@ -16,7 +16,7 @@ pub(super) struct Refresh {
 	requests_open: bool,
 	owner: lease::Consumer,
 	source: Option<Source>,
-	admitted: Token,
+	admitted: Granted,
 	stats: moq_net::stats::Session,
 	role: Option<Role>,
 	/// Boxed because a connection holds one almost always, and a B-tree leaf reserves
@@ -118,7 +118,7 @@ impl Credential {
 		if role != Some(Role::Publisher) {
 			grant.subscribe = self.grant.subscribe.path.clone();
 		}
-		grant.expires = self.expires;
+		grant.expires = self.grant.expires;
 		grant
 	}
 }
@@ -136,7 +136,7 @@ impl Refresh {
 		match super::still_valid(&initial.grant) {
 			Ok(()) => {}
 			Err(lease::Reason::Expired) => return Err(moq_net::Error::Expired),
-			Err(_) => return Err(moq_net::Error::Unauthorized),
+			Err(_) => return Err(moq_net::Error::Stream(moq_net::StreamError::Unauthorized)),
 		}
 		initial.initial = true;
 		// The connection applies the first caps itself, with the window it opens.
@@ -163,7 +163,7 @@ impl Refresh {
 		};
 		// The same root, mounts, link, role, and cap checks a refreshed grant passes.
 		if !this.valid(&initial.grant) {
-			return Err(moq_net::Error::Unauthorized);
+			return Err(moq_net::Error::Stream(moq_net::StreamError::Unauthorized));
 		}
 		this.insert(initial);
 		this.authorize();
@@ -224,7 +224,7 @@ impl Refresh {
 		}
 		(!self.valid(grant)).then(|| {
 			format!(
-				"token must retain root {}, connection routing, and usable SETUP role permissions",
+				"token must retain root {}, mounts, hidden exclusions, connection routing, and usable SETUP role permissions",
 				self.admitted.root
 			)
 		})
@@ -232,7 +232,7 @@ impl Refresh {
 
 	/// Whether `grant` caps a bitrate this connection cannot be held to.
 	fn unenforced(&self, grant: &Grant) -> bool {
-		self.pacer.is_none() && Caps::of(grant).is_capped()
+		!Pacer::supports(self.pacer.as_ref(), Caps::of(grant))
 	}
 
 	fn valid(&self, grant: &Grant) -> bool {
@@ -243,6 +243,7 @@ impl Refresh {
 			&& super::still_valid(grant).is_ok()
 			&& fresh.root == self.admitted.root
 			&& fresh.mounts == self.admitted.mounts
+			&& fresh.exclude_hidden == self.admitted.exclude_hidden
 			&& fresh.link == self.admitted.link
 			&& match self.role {
 				Some(Role::Publisher) => !grant.publish.path.is_empty(),
@@ -252,8 +253,10 @@ impl Refresh {
 			}
 	}
 
-	/// The connection credential's grant. moq-net adds every grant issued to an AUTH token
-	/// itself, and keeps a request token's grant to that request alone.
+	/// The connection credential's grant. moq-net adds every grant issued to a session token
+	/// itself, an AUTH token or one a moq-transport read or discovery carried, so each renews
+	/// the session; a route token's grant on a PUBLISH_NAMESPACE or PUBLISH stays with the
+	/// requests naming it.
 	///
 	/// The caps cover every live credential, request tokens included: each is a grant the
 	/// decider issued to this connection.
@@ -334,10 +337,10 @@ impl Refresh {
 		// The dialed query stays as dialed: the attached credential rides `token`,
 		// whatever bytes it holds.
 		let mut facts = source.request.clone();
-		facts.token = Some(moq_auth::Token {
-			kind: moq_auth::Token::OUT_OF_BAND,
-			value: request.token().to_vec(),
-		});
+		facts.token = Some(moq_auth::Token::new(
+			moq_auth::Token::OUT_OF_BAND,
+			request.token().to_vec(),
+		));
 		if self.waiting.len() >= 2 * self.survivors.max(1) {
 			self.waiting.retain(|waiting| !waiting.withdrawn());
 			self.survivors = self.waiting.len();
@@ -607,7 +610,7 @@ mod tests {
 		let config = || {
 			let mut config = qmux::Config::new(qmux::Version::QMux01);
 			config.protocol = qmux::Protocol::Negotiate(
-				moq_net::Versions::from("moq-lite-07-wip".parse::<moq_net::Version>().unwrap())
+				moq_net::Versions::from("moq-lite-07".parse::<moq_net::Version>().unwrap())
 					.alpns()
 					.iter()
 					.map(|alpn| alpn.to_string())
@@ -630,22 +633,22 @@ mod tests {
 	/// A client session and the server session `lease` was prepared for, before supervision.
 	async fn connect(lease: super::super::Lease) -> (moq_net::Session, moq_net::Session, super::super::Lease) {
 		let (client, server) = transports().await;
-		let now = moq_net::time::Instant::now();
+		let now = moq_net::clock::Instant::now();
 		let client = async {
 			let origin = moq_tokio::origin::spawn();
 			let (session, driver) = moq_net::Client::new()
-				.with_versions("moq-lite-07-wip".parse::<moq_net::Version>().unwrap().into())
+				.with_versions("moq-lite-07".parse::<moq_net::Version>().unwrap().into())
 				.with_publisher(origin.consume())
 				.connect(now, client)
 				.await
 				.unwrap();
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 			session
 		};
 		let server = async {
 			let origin = moq_tokio::origin::spawn();
 			let mut request = moq_net::Server::new()
-				.with_versions("moq-lite-07-wip".parse::<moq_net::Version>().unwrap().into())
+				.with_versions("moq-lite-07".parse::<moq_net::Version>().unwrap().into())
 				.with_subscriber(origin)
 				.with_stats(lease.stats.clone())
 				.handshake(now, server)
@@ -655,7 +658,7 @@ mod tests {
 				.preparing(request.auth(), request.requests(), request.role())
 				.unwrap();
 			let (session, driver) = request.ok().await.unwrap();
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 			(session, lease)
 		};
 		let (client, (session, lease)) = tokio::join!(client, server);
@@ -715,7 +718,7 @@ mod tests {
 		invalid.label = Some("project/*".into());
 		producer.update(invalid);
 		assert!(supervising.await.unwrap().to_string().contains("invalid stats label"));
-		client.abort(moq_net::Error::Cancel);
+		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -771,18 +774,18 @@ mod tests {
 			.unwrap()
 			.with_stats(stats.clone());
 		let (client_transport, server) = transports().await;
-		let now = moq_net::time::Instant::now();
+		let now = moq_net::clock::Instant::now();
 		let origin = moq_tokio::origin::spawn();
 		let client = moq_net::Client::new()
-			.with_versions("moq-lite-07-wip".parse::<moq_net::Version>().unwrap().into())
+			.with_versions("moq-lite-07".parse::<moq_net::Version>().unwrap().into())
 			.with_publisher(origin.consume());
 		let connecting = async {
 			let (session, driver) = client.connect(now, client_transport).await.unwrap();
-			(session, tokio::spawn(moq_net::time::run(driver)))
+			(session, tokio::spawn(moq_net::clock::run(driver)))
 		};
 		let refusing = async {
 			let mut request = moq_net::Server::new()
-				.with_versions("moq-lite-07-wip".parse::<moq_net::Version>().unwrap().into())
+				.with_versions("moq-lite-07".parse::<moq_net::Version>().unwrap().into())
 				.with_subscriber(origin)
 				.with_stats(stats.clone())
 				.handshake(now, server)
@@ -843,7 +846,7 @@ mod tests {
 			admission.grant(lease::Consumer::fixed(grant("a", 3000)));
 		});
 		result.unwrap();
-		client.abort(moq_net::Error::Cancel);
+		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		supervising.abort();
 		let _ = supervising.await;
 	}
@@ -859,7 +862,7 @@ mod tests {
 			admission.grant(lease::Consumer::fixed(grant("a", 3000)));
 		});
 		token.unwrap();
-		client.abort(moq_net::Error::Cancel);
+		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		supervising.abort();
 		let _ = supervising.await;
 	}
@@ -931,7 +934,7 @@ mod tests {
 			subscribe: None,
 		};
 		assert_eq!(*applied.lock().unwrap(), [highest, Caps::default(), highest]);
-		client.abort(moq_net::Error::Cancel);
+		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		supervising.abort();
 		let _ = supervising.await;
 	}
@@ -948,7 +951,7 @@ mod tests {
 		});
 		assert!(result.is_err(), "the cap was discarded");
 		assert!(!supervising.is_finished(), "a refused token ended the session");
-		client.abort(moq_net::Error::Cancel);
+		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		supervising.abort();
 		let _ = supervising.await;
 	}
@@ -962,7 +965,7 @@ mod tests {
 		producer.update(capped("a", Some(8_000), None));
 		let reason = supervising.await.unwrap();
 		assert_eq!(reason.to_string(), caps::UNENFORCED);
-		client.abort(moq_net::Error::Cancel);
+		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	}
 
 	/// How a lease ends decides how its session's stats count the end: an expired grant as
@@ -1011,7 +1014,7 @@ mod tests {
 		let server = tokio::spawn(async move {
 			tokio::select! {
 				reason = lease.ended() => panic!("the replacement did not keep the session: {reason}"),
-				_ = closing => lease.close_session(&moq_net::Error::Cancel, Default::default()),
+				_ = closing => lease.close_session(&moq_net::Error::Session(moq_net::SessionError::Cancel), Default::default()),
 			}
 		});
 
@@ -1032,7 +1035,7 @@ mod tests {
 		close.send(()).unwrap();
 		server.await.unwrap();
 		drop(session);
-		client.abort(moq_net::Error::Cancel);
+		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -1063,7 +1066,7 @@ mod tests {
 		// Not asserted as `Expired`: moq-net's own AUTH deadline lapses at this same
 		// instant, and the client's transport can break before the close code lands.
 		client.closed().await;
-		client.abort(moq_net::Error::Cancel);
+		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		adding.abort();
 	}
 
@@ -1102,7 +1105,7 @@ mod tests {
 		assert_eq!(presented(&admission), b"third");
 		admission.grant(lease::Consumer::fixed(grant("a", 3000)));
 		third.await.unwrap().unwrap();
-		client.abort(moq_net::Error::Cancel);
+		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		supervising.abort();
 		let _ = supervising.await;
 	}
@@ -1138,7 +1141,7 @@ mod tests {
 		let _next = present(&client, "next");
 		let admission = admissions.next().await.unwrap();
 		assert_eq!(presented(&admission), b"next");
-		client.abort(moq_net::Error::Cancel);
+		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		supervising.abort();
 		let _ = supervising.await;
 	}
@@ -1225,7 +1228,7 @@ mod tests {
 				None,
 			));
 			tokio::task::yield_now().await;
-			client.abort(moq_net::Error::Cancel);
+			client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 			assert!(
 				supervising.await.unwrap().is_err(),
 				"the supervisor ended the session as a revocation"
@@ -1252,7 +1255,7 @@ mod tests {
 		let (replacement, consumer) = lease::Producer::new(grant("a", 3000));
 		let (owner, _registry, client, session, lease, _token) = renewed(&clock, consumer).await;
 		replacement.revoke(lease::Reason::Refused);
-		client.abort(moq_net::Error::Cancel);
+		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		session.closed().await;
 		let supervised =
 			crate::connection::supervise(session, lease, crate::shutdown::Observer::disabled().serve(), None).await;
@@ -1274,7 +1277,7 @@ mod tests {
 					admission.grant(lease::Consumer::fixed(other));
 				} else if refusal == 2 {
 					let mut other = grant("b", 30);
-					other.subscribe = other.publish.clone();
+					other.subscribe = other.publish.access();
 					other.publish = Default::default();
 					admission.grant(lease::Consumer::fixed(other));
 				} else {
@@ -1284,7 +1287,7 @@ mod tests {
 			assert!(result.is_err());
 		}
 		assert!(!supervising.is_finished());
-		client.abort(moq_net::Error::Cancel);
+		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		supervising.abort();
 		let _ = supervising.await;
 	}
@@ -1317,7 +1320,7 @@ mod tests {
 		assert!(narrowed.publish.matches("a/cam"));
 		assert!(!narrowed.publish.matches("c/cam"));
 		assert!(!supervising.is_finished());
-		client.abort(moq_net::Error::Cancel);
+		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		supervising.abort();
 		let _ = supervising.await;
 	}
@@ -1351,7 +1354,7 @@ mod tests {
 			result.map(|token| token.grant().peek())
 		);
 		assert!(!supervising.is_finished());
-		client.abort(moq_net::Error::Cancel);
+		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		supervising.abort();
 		let _ = supervising.await;
 	}
@@ -1384,7 +1387,7 @@ mod tests {
 		assert_eq!(presented(&admission), b"next");
 		admission.grant(lease::Consumer::fixed(grant("a", 3000)));
 		next.await.unwrap().unwrap();
-		client.abort(moq_net::Error::Cancel);
+		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		supervising.abort();
 		let _ = supervising.await;
 	}
@@ -1403,7 +1406,7 @@ mod tests {
 			admission.grant(lease::Consumer::fixed(grant("a", 3000)));
 		});
 		token.unwrap();
-		client.abort(moq_net::Error::Cancel);
+		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		supervising.abort();
 		let _ = supervising.await;
 	}
@@ -1423,9 +1426,9 @@ mod tests {
 		let (client, supervising) = sessions(lease).await;
 		assert!(matches!(
 			added(&client.auth(), "token").await,
-			Err(moq_net::Error::Unsupported)
+			Err(moq_net::Error::Stream(moq_net::StreamError::NotSupported))
 		));
-		client.abort(moq_net::Error::Cancel);
+		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		supervising.abort();
 		let _ = supervising.await;
 	}
@@ -1434,12 +1437,11 @@ mod tests {
 	async fn certificate_sessions_refuse_tokens_as_unsupported_before_admission() {
 		let (auth, mut admissions) = super::super::Auth::embedded("test");
 		let mut request = auth.request(moq_auth::Transport::Quic, "/room");
-		request.tls = Some(moq_auth::Peer {
-			name: "edge".into(),
-			fingerprint: "ab".repeat(32),
-			chain: vec!["ab".repeat(32)],
-			expires: None,
-			issuer: "test".into(),
+		request.tls = Some({
+			let mut peer = moq_auth::Peer::new("edge", "ab".repeat(32));
+			peer.chain = vec!["ab".repeat(32)];
+			peer.issuer = "test".into();
+			peer
 		});
 		let (lease, ()) = tokio::join!(auth.admit(request), async {
 			admissions
@@ -1451,10 +1453,10 @@ mod tests {
 		let (client, supervising) = sessions(lease.unwrap()).await;
 		assert!(matches!(
 			added(&client.auth(), "replacement").await,
-			Err(moq_net::Error::Unsupported)
+			Err(moq_net::Error::Stream(moq_net::StreamError::NotSupported))
 		));
 		assert!(admissions.next().now_or_never().is_none());
-		client.abort(moq_net::Error::Cancel);
+		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		supervising.abort();
 		let _ = supervising.await;
 	}

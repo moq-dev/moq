@@ -10,11 +10,11 @@ use crate::catalog::VideoHint;
 use crate::catalog::hang::CatalogExt;
 use crate::container::Frame;
 
-use super::{AudioFormat, AudioInit, VideoFormat, VideoInit};
+use super::{AudioFormat, AudioInit, StreamFormat, VideoFormat, VideoInit};
 
 /// The caller's video fields, defaulting the codec from the format when the codec carries no extra
 /// parameters (VP8), so a hint with a codec can publish before the first frame.
-fn video_hint(init: &VideoInit, default_codec: Option<hang::catalog::VideoCodec>) -> VideoHint {
+fn video_hint<F>(init: &VideoInit<F>, default_codec: Option<hang::catalog::VideoCodec>) -> VideoHint {
 	let mut hint = init.hint.clone();
 	hint.label = init.label.clone();
 	if hint.codec.is_none() {
@@ -211,7 +211,7 @@ macro_rules! import {
 /// boundary of its own: this closes a group on the frame that brings it to
 /// [`Join::DEFAULT`](crate::container::Join::DEFAULT) of audio, so the relay sees it finish at once
 /// and keeps one group (one QUIC stream) per span rather than one per packet. Frames forward as they
-/// are written either way. [`cut`](Self::cut) or [`seek`](Self::seek) still close a group early,
+/// are written either way. [`cut`](Self::cut) still closes a group early,
 /// and the next span starts from the frame after.
 pub struct Track {
 	kind: TrackKind,
@@ -463,7 +463,7 @@ impl Track {
 	/// Finish the importer, flushing any buffered data, and return the [`Finished`] track, which
 	/// keeps it and its catalog rendition published.
 	///
-	/// A finish that fails ends the track with the cause instead, so it can't be retried.
+	/// A finish that fails drops the track instead, so it can't be retried.
 	pub fn finish(mut self) -> Result<Finished> {
 		// Each decode flushed its whole frame, so a splitter holds at most a picture its init
 		// carried.
@@ -473,10 +473,7 @@ impl Track {
 			TrackKind::Av01 { split, import } => import.decode(split.flush(None)?),
 			_ => Ok(()),
 		})();
-		if let Err(err) = flushed {
-			self.abort(err.reason());
-			return Err(err);
-		}
+		flushed?;
 		let inner = match self.kind {
 			TrackKind::H264 { import, .. } | TrackKind::Avc1 { import, .. } => FinishedKind::Video(import.finish()?),
 			TrackKind::H265 { import, .. } | TrackKind::Hvc1 { import, .. } => FinishedKind::Video(import.finish()?),
@@ -489,12 +486,6 @@ impl Track {
 			TrackKind::Flac(import) => FinishedKind::Audio(import.finish()?),
 		};
 		Ok(Finished { inner })
-	}
-
-	/// Abort the track with `err` instead of finishing it cleanly, so subscribers
-	/// see the real cause rather than [`moq_net::Error::Dropped`]. Consumes the importer.
-	pub fn abort(self, err: moq_net::Error) {
-		import!(self.kind, import => import.abort(err))
 	}
 
 	/// Cut the current group at `end` without finishing the track.
@@ -539,13 +530,6 @@ impl Track {
 			TrackKind::Flac(_) => return Err(not_video(AudioFormat::Flac)),
 		}
 		Ok(())
-	}
-
-	/// Close the current group and open the next one at `start`.
-	pub fn seek(&mut self, start: u64) -> Result<()> {
-		self.audio.reset();
-		self.reset_split();
-		import!(&mut self.kind, import => import.seek(start))
 	}
 
 	/// Drop the partial access unit of a format split from a byte stream.
@@ -714,27 +698,23 @@ impl TrackStream {
 	pub fn video<E: CatalogExt>(
 		request: moq_net::track::Request,
 		reserved: crate::catalog::Reserved<E>,
-		init: VideoInit,
+		init: VideoInit<StreamFormat>,
 	) -> Result<Self> {
 		let track = request.accept(track_info(&reserved, init.priority, &init.hint.container)?);
 		let hint = video_hint(&init, None);
-		// Only the self-delimiting codecs can be recovered from a raw byte stream.
 		let kind = match init.format {
-			VideoFormat::H264 => TrackStreamKind::H264 {
+			StreamFormat::H264 => TrackStreamKind::H264 {
 				split: crate::codec::h264::Split::new(),
 				import: crate::codec::h264::Import::new(track, reserved, hint)?,
 			},
-			VideoFormat::H265 => TrackStreamKind::H265 {
+			StreamFormat::H265 => TrackStreamKind::H265 {
 				split: crate::codec::h265::Split::new(),
 				import: crate::codec::h265::Import::new(track, reserved, hint)?,
 			},
-			VideoFormat::Av01 => TrackStreamKind::Av01 {
+			StreamFormat::Av01 => TrackStreamKind::Av01 {
 				split: crate::codec::av1::Split::new(),
 				import: crate::codec::av1::Import::new(track, reserved, hint)?,
 			},
-			// The rest need length prefixes or an out-of-band config record, so a raw byte stream
-			// carries no boundaries to split on.
-			format => return Err(crate::Error::NotSelfDescribing(format.to_string())),
 		};
 
 		let mut stream = Self {
@@ -795,13 +775,10 @@ impl TrackStream {
 	/// Finish the importer, publishing the access unit still waiting for a following start code,
 	/// and return the [`Finished`] track, which keeps it and its catalog rendition published.
 	///
-	/// A finish that fails ends the track with the cause instead, so it can't be retried.
+	/// A finish that fails drops the track instead, so it can't be retried.
 	pub fn finish(mut self) -> Result<Finished> {
 		let flushed = (|| stream!(&mut self.kind, split, import => publish!(self.gate, import, split.flush(None)?)))();
-		if let Err(err) = flushed {
-			self.abort(err.reason());
-			return Err(err);
-		}
+		flushed?;
 		let inner = stream!(self.kind, _, import => FinishedKind::Video(import.finish()?));
 		Ok(Finished { inner })
 	}
@@ -838,23 +815,9 @@ impl TrackStream {
 		Ok(())
 	}
 
-	/// Abort the track with `err` instead of finishing it cleanly, so subscribers
-	/// see the real cause rather than [`moq_net::Error::Dropped`]. Consumes the importer.
-	pub fn abort(self, err: moq_net::Error) {
-		stream!(self.kind, _, import => import.abort(err))
-	}
-
 	/// Cut the current group at `end` without finishing the track.
 	pub fn cut(&mut self, end: Option<moq_net::Timestamp>) -> Result<()> {
 		stream!(&mut self.kind, _, import => import.cut(end))
-	}
-
-	/// Close the current group and open the next one at `start`.
-	pub fn seek(&mut self, start: u64) -> Result<()> {
-		stream!(&mut self.kind, split, import => {
-			split.reset();
-			import.seek(start)
-		})
 	}
 
 	/// A watch-only handle to the track's subscriber demand.
@@ -868,7 +831,7 @@ impl TrackStream {
 }
 
 /// A [`Track`] or [`TrackStream`] that finished: every frame is published, and the track can
-/// still be aborted, but not written to.
+/// still be read, but not written to.
 ///
 /// Dropping it releases the track and its catalog rendition, as dropping the importer does.
 ///
@@ -884,8 +847,8 @@ pub struct Finished {
 
 /// The finished track a [`Finished`] holds, by the catalog section its rendition is in.
 enum FinishedKind {
-	Video(crate::container::Finished<crate::catalog::hang::Container, hang::catalog::VideoConfig>),
-	Audio(crate::container::Finished<crate::catalog::hang::Container, hang::catalog::AudioConfig>),
+	Video(crate::container::Finished<crate::catalog::hang::Wire, hang::catalog::VideoConfig>),
+	Audio(crate::container::Finished<crate::catalog::hang::Wire, hang::catalog::AudioConfig>),
 }
 
 impl Finished {
@@ -894,15 +857,6 @@ impl Finished {
 		match &self.inner {
 			FinishedKind::Video(track) => track.name(),
 			FinishedKind::Audio(track) => track.name(),
-		}
-	}
-
-	/// Abort the track with `err`; see [`moq_net::track::Finished::abort`]. Readers still draining get the clean end
-	/// instead once every group below the end finished.
-	pub fn abort(self, err: moq_net::Error) {
-		match self.inner {
-			FinishedKind::Video(track) => track.abort(err),
-			FinishedKind::Audio(track) => track.abort(err),
 		}
 	}
 }
@@ -968,16 +922,19 @@ mod tests {
 		let _finished = import.finish().unwrap();
 	}
 
-	/// Dropping an importer retires its rendition. A reader that still holds its track is
-	/// handed to the broadcast's handler as a fresh request; once nobody does, the track ends
+	/// Dropping an importer retires its rendition. A reader that still holds a track it was served
+	/// from a request is handed to the broadcast's handler as a fresh request; once nobody does, the track ends
 	/// cleanly and a later lookup asks for it afresh.
 	#[tokio::test(start_paused = true)]
 	async fn a_dropped_importer_hands_its_reader_to_the_next_request() {
 		let (broadcast, catalog) = new_broadcast();
 		let mut requests = broadcast.requests();
 		let consumer = broadcast.consume();
+		// Served from a request, as only such a track is asked for again once dropped while read.
+		let reading = consumer.track("audio").unwrap().subscribe(None);
+		let request = requests.requested_track().await.unwrap();
 		let mut import = Track::audio(
-			broadcast.reserve_track("audio").unwrap(),
+			request,
 			catalog.reserve(),
 			AudioInit::new(AudioFormat::Opus, opus_head()),
 		)
@@ -986,7 +943,7 @@ mod tests {
 			.decode(b"opus payload", Some(Timestamp::from_micros(1_000).unwrap()))
 			.unwrap();
 
-		let track = consumer.track("audio").unwrap().subscribe(None).await.unwrap();
+		let track = reading.await.unwrap();
 		drop(import);
 		assert!(!catalog.snapshot().audio.renditions.contains_key("audio"));
 		let again = requests.requested_track().await.unwrap();
@@ -1156,7 +1113,7 @@ mod tests {
 
 		let mut media = crate::container::Consumer::new(
 			subscriber,
-			crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
+			crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
 		);
 
 		let payload = b"opus payload".to_vec();
@@ -1345,7 +1302,7 @@ mod tests {
 		let mut import: Track = import.into();
 		let mut media = crate::container::Consumer::new(
 			subscriber,
-			crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
+			crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
 		);
 
 		// A code-3 packet whose count byte is missing says nothing of its length.
@@ -1478,7 +1435,7 @@ mod tests {
 	}
 
 	/// Driven directly (not through the facade), the codec importer accumulates audio frames into the
-	/// current group until an explicit `seek`/`cut`, marking only the first frame of each group a
+	/// current group until an explicit `cut`, marking only the first frame of each group a
 	/// keyframe. This is how a caller drives its own audio grouping.
 	#[tokio::test(start_paused = true)]
 	async fn codec_import_accumulates_until_boundary() {
@@ -1489,7 +1446,7 @@ mod tests {
 		import
 			.decode(b"b", Some(Timestamp::from_micros(10_000).unwrap()))
 			.unwrap();
-		import.seek(1).unwrap();
+		import.cut(None).unwrap();
 		import
 			.decode(b"c", Some(Timestamp::from_micros(20_000).unwrap()))
 			.unwrap();
@@ -1733,10 +1690,8 @@ mod tests {
 		let mut import = Track::video(request, catalog.reserve(), VideoInit::new(VideoFormat::Hvc1, hvcc)).unwrap();
 
 		let track = consumer.track("video").unwrap().subscribe(None).await.unwrap();
-		let mut media = crate::container::Consumer::new(
-			track,
-			crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
-		);
+		let mut media =
+			crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 
 		let idr: &[u8] = &[0x26, 0x01, 0x80, 0xaa]; // IdrWRadl (19)
 		let mut au = Vec::new();
@@ -1796,10 +1751,8 @@ mod tests {
 	/// Subscribe to `name` and read its first frame.
 	async fn first_frame(consumer: &moq_net::broadcast::Consumer, name: &str) -> crate::container::Frame {
 		let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
-		let mut media = crate::container::Consumer::new(
-			track,
-			crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
-		);
+		let mut media =
+			crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 		kio::clock::timeout(Duration::from_secs(1), media.read_frame())
 			.await
 			.expect("a frame")
@@ -1808,61 +1761,29 @@ mod tests {
 	}
 
 	async fn headers_survive_reset(format: VideoFormat, init: Vec<u8>, keyframe: Vec<u8>) {
-		for seek in [false, true] {
-			let (broadcast, catalog) = new_broadcast();
-			let consumer = broadcast.consume();
-			let mut import = Track::video(
-				broadcast.reserve_track("video").unwrap(),
-				catalog.reserve(),
-				VideoInit::new(format, init.clone()),
-			)
-			.unwrap();
-			// Repeated timeline breaks must retain the init until a picture uses it.
-			for _ in 0..2 {
-				if seek {
-					import.seek(7).unwrap();
-				} else {
-					import.discontinuity().unwrap();
-				}
-			}
-			let timestamp = Timestamp::from_micros(1_000).unwrap();
-			import.decode(&keyframe, Some(timestamp)).unwrap();
-			let _finished = import.finish().unwrap();
-			let frame = first_frame(&consumer, "video").await;
-			assert!(frame.keyframe, "{format}, seek={seek}");
-			assert_eq!(frame.timestamp, timestamp, "{format}, seek={seek}");
-			assert_eq!(
-				frame.payload.as_ref(),
-				[init.as_slice(), &keyframe].concat(),
-				"{format}, seek={seek}"
-			);
+		let (broadcast, catalog) = new_broadcast();
+		let consumer = broadcast.consume();
+		let mut import = Track::video(
+			broadcast.reserve_track("video").unwrap(),
+			catalog.reserve(),
+			VideoInit::new(format, init.clone()),
+		)
+		.unwrap();
+		// Repeated timeline breaks must retain the init until a picture uses it.
+		for _ in 0..2 {
+			import.discontinuity().unwrap();
 		}
-
-		for buffered in [false, true] {
-			let (broadcast, catalog) = new_broadcast();
-			let consumer = broadcast.consume();
-			let mut stream = TrackStream::video(
-				broadcast.reserve_track("video").unwrap(),
-				catalog.reserve(),
-				VideoInit::new(format, init.clone()),
-			)
-			.unwrap();
-			if buffered {
-				stream.decode(&keyframe).unwrap();
-			}
-			for _ in 0..2 {
-				stream.seek(7).unwrap();
-			}
-			stream.decode(&keyframe).unwrap();
-			let _finished = stream.finish().unwrap();
-			let frame = first_frame(&consumer, "video").await;
-			assert!(frame.keyframe, "{format}: streaming seek");
-			assert_eq!(
-				frame.payload.as_ref(),
-				[init.as_slice(), &keyframe].concat(),
-				"{format}: streaming seek"
-			);
-		}
+		let timestamp = Timestamp::from_micros(1_000).unwrap();
+		import.decode(&keyframe, Some(timestamp)).unwrap();
+		let _finished = import.finish().unwrap();
+		let frame = first_frame(&consumer, "video").await;
+		assert!(frame.keyframe, "{format}");
+		assert_eq!(frame.timestamp, timestamp, "{format}");
+		assert_eq!(
+			frame.payload.as_ref(),
+			[init.as_slice(), &keyframe].concat(),
+			"{format}"
+		);
 	}
 
 	/// A picture an init carries is published at finish when no decode follows it.
@@ -1881,16 +1802,16 @@ mod tests {
 		assert_eq!(frame.payload.as_ref(), init.as_slice(), "{format}");
 	}
 
-	/// A finish whose flushed access unit fails ends the track with that failure, so a reader
-	/// sees the publisher fail rather than the track dropped unfinished.
+	/// A finish whose flushed access unit fails leaves the track unfinished, so a reader sees it
+	/// dropped rather than a clean end.
 	#[tokio::test(start_paused = true)]
-	async fn a_failed_finish_aborts_the_track() {
+	async fn a_failed_finish_drops_the_track() {
 		let (broadcast, catalog) = new_broadcast();
 		let consumer = broadcast.consume();
 		let mut stream = TrackStream::video(
 			broadcast.reserve_track("video").unwrap(),
 			catalog.reserve(),
-			VideoInit::new(VideoFormat::H264, h264_init()),
+			VideoInit::new(StreamFormat::H264, h264_init()),
 		)
 		.unwrap();
 		let mut track = consumer.track("video").unwrap().subscribe(None).await.unwrap();
@@ -1903,10 +1824,7 @@ mod tests {
 		let Err(err) = read.expect("the track carried on") else {
 			panic!("the track ended without a cause");
 		};
-		assert!(
-			matches!(err, moq_net::Error::Stream(moq_net::StreamError::Internal)),
-			"{err:?}"
-		);
+		assert!(matches!(err, moq_net::Error::Dropped), "{err:?}");
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -1961,7 +1879,7 @@ mod tests {
 		);
 	}
 
-	/// A keyframe after a pre-picture seek carries the retained init header ahead of its own. The
+	/// A keyframe after a pre-picture discontinuity carries the retained init header ahead of its own. The
 	/// keyframe's own, which the decoder applies, configures the catalog.
 	#[tokio::test(start_paused = true)]
 	async fn av01_keyframe_header_supersedes_retained_init() {
@@ -1987,7 +1905,7 @@ mod tests {
 				.collect::<Vec<_>>()
 		};
 		assert_eq!(codecs(&catalog), ["av01.0.08M"]);
-		import.seek(7).unwrap();
+		import.discontinuity().unwrap();
 		import
 			.decode(&keyframe, Some(Timestamp::from_micros(1_000).unwrap()))
 			.unwrap();
@@ -2107,14 +2025,18 @@ mod tests {
 
 		let (_, av1_keyframe) = av1_init_and_keyframe();
 		let cases = [
-			(VideoFormat::H264, [h264_init(), annexb(&[H264_IDR])].concat(), H264_IDR),
 			(
-				VideoFormat::H265,
+				StreamFormat::H264,
+				[h264_init(), annexb(&[H264_IDR])].concat(),
+				H264_IDR,
+			),
+			(
+				StreamFormat::H265,
 				annexb(&[h265::fixtures::VPS, h265::fixtures::SPS, h265::fixtures::PPS, H265_IDR]),
 				H265_IDR,
 			),
 			(
-				VideoFormat::Av01,
+				StreamFormat::Av01,
 				av1_keyframe.clone(),
 				&av1_keyframe[av1_keyframe.len() - 3..],
 			),
@@ -2153,7 +2075,7 @@ mod tests {
 		let mut import = TrackStream::video(
 			request,
 			catalog.reserve(),
-			VideoInit::new(VideoFormat::H264, Vec::new()),
+			VideoInit::new(StreamFormat::H264, Vec::new()),
 		)
 		.unwrap();
 		// Every group is written before anything reads, which the default
@@ -2223,7 +2145,7 @@ mod tests {
 		let mut import = TrackStream::video(
 			request,
 			catalog.reserve(),
-			VideoInit::new(VideoFormat::Av01, Vec::new()),
+			VideoInit::new(StreamFormat::Av01, Vec::new()),
 		)
 		.unwrap();
 

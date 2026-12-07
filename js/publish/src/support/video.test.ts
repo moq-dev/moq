@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { probe } from "./video";
+import { probe } from "./video.ts";
 
 for (const version of [140, 142, 143, 152]) {
 	test(`Firefox ${version} reports hardware support only when its probe is trustworthy`, async () => {

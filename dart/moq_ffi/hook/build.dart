@@ -15,11 +15,24 @@ import 'package:http/http.dart' as http;
 const ffiVersion = '0.0.0-dev';
 const assetId = 'uniffi:moq_ffi';
 
+/// The lowest Android API level the library loads on: MediaCodec's floor.
+const androidMinApi = 26;
+
 Future<void> main(List<String> args) async {
   await build(args, (input, output) async {
     if (!input.config.buildCodeAssets) return;
 
     final code = input.config.code;
+    // The Android library calls MediaCodec, which needs API 26, so an app with a
+    // lower floor fails its build here instead of its users' `dlopen`.
+    if (code.targetOS == OS.android &&
+        code.android.targetNdkApi < androidMinApi) {
+      throw StateError(
+        'moq_ffi needs Android API $androidMinApi or later, but this app '
+        'targets API ${code.android.targetNdkApi}: raise minSdk to '
+        '$androidMinApi.',
+      );
+    }
     final target = _target(code);
     final library = _libraryName(code.targetOS);
     final resolved = await _resolveLibrary(input, target, library);
@@ -117,9 +130,17 @@ Future<_Resolved> _build(Uri workspace, String target, String library) async {
   final android = target.contains('-android');
 
   // Android needs the NDK's linker and sysroot, which only cargo-ndk sets up.
-  // This mirrors rs/moq-ffi/build.sh.
+  // This mirrors rs/moq-ffi/build.sh, including API 26, MediaCodec's floor.
   final args = android
-      ? ['ndk', '--target', target, '--platform', '24', '--', ...cargoArgs]
+      ? [
+          'ndk',
+          '--target',
+          target,
+          '--platform',
+          '$androidMinApi',
+          '--',
+          ...cargoArgs,
+        ]
       : [
           ...cargoArgs,
           if (!native) ...['--target', target],
@@ -261,7 +282,11 @@ String _target(CodeConfig code) {
     OS.iOS => switch ((arch, code.iOS.targetSdk)) {
       (Architecture.arm64, IOSSdk.iPhoneOS) => 'aarch64-apple-ios',
       (Architecture.arm64, IOSSdk.iPhoneSimulator) => 'aarch64-apple-ios-sim',
-      (Architecture.x64, IOSSdk.iPhoneSimulator) => 'x86_64-apple-ios',
+      (Architecture.x64, IOSSdk.iPhoneSimulator) => throw UnsupportedError(
+        'moq_ffi ships no x86_64 iOS simulator library: set '
+        'EXCLUDED_ARCHS[sdk=iphonesimulator*] = x86_64 in the Xcode project, '
+        'or build only the active arch on an Apple silicon Mac',
+      ),
       _ => throw UnsupportedError('unsupported iOS target: $arch'),
     },
     OS.linux => switch (arch) {
@@ -271,7 +296,10 @@ String _target(CodeConfig code) {
     },
     OS.macOS => switch (arch) {
       Architecture.arm64 => 'aarch64-apple-darwin',
-      Architecture.x64 => 'x86_64-apple-darwin',
+      Architecture.x64 => throw UnsupportedError(
+        'moq_ffi ships no Intel macOS library: set EXCLUDED_ARCHS = x86_64 '
+        'in the macOS Runner target to build an arm64-only app',
+      ),
       _ => throw UnsupportedError('unsupported macOS architecture: $arch'),
     },
     OS.windows => switch (arch) {

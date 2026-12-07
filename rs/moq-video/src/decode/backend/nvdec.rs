@@ -1,4 +1,4 @@
-//! Hardware H.264 / H.265 / AV1 decode via NVIDIA NVDEC (`moq-nvenc`'s cuvid table).
+//! Hardware H.264 / H.265 / AV1 decode via NVIDIA NVDEC (`kodecs-nvenc`'s cuvid table).
 //!
 //! Linux only, behind the default-on `nvidia` feature. Everything is dlopen'd at
 //! runtime (cudarc loads libcuda, the cuvid table loads libnvcuvid), so the
@@ -29,16 +29,17 @@ use std::ptr;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use cudarc::driver::sys::CUresult;
 use cudarc::driver::{CudaContext, CudaStream};
-use moq_net::Timestamp;
-use moq_nvenc::cuvid;
-use moq_nvenc::sys::cuviddec::{
+use kodecs_nvenc::cuvid;
+use kodecs_nvenc::sys::cuviddec::{
 	CUVIDDECODECAPS, CUVIDDECODECREATEINFO, CUVIDPICPARAMS, CUVIDPROCPARAMS, CUvideodecoder, cudaVideoChromaFormat,
 	cudaVideoCodec, cudaVideoCreateFlags, cudaVideoDeinterlaceMode, cudaVideoSurfaceFormat,
 };
-use moq_nvenc::sys::nvcuvid::{
+use kodecs_nvenc::sys::nvcuvid::{
 	CUVIDEOFORMAT, CUVIDPARSERDISPINFO, CUVIDPARSERPARAMS, CUVIDSOURCEDATAPACKET, CUvideopacketflags, CUvideoparser,
 };
+use moq_net::Timestamp;
 
 use super::submitted::Submitted;
 use super::{Backend, Codec, Stream};
@@ -49,6 +50,15 @@ pub(crate) const NAME: &str = "nvdec";
 
 fn codec_err(msg: String) -> Error {
 	Error::codec(anyhow::anyhow!(msg))
+}
+
+/// Succeed on `CUDA_SUCCESS`, else name the failed NVDEC `call` and its status.
+fn check(call: &str, status: cuvid::Status) -> Result<(), Error> {
+	match CUresult::try_from(status) {
+		Ok(CUresult::CUDA_SUCCESS) => Ok(()),
+		Ok(result) => Err(codec_err(format!("{call}: {result:?}"))),
+		Err(unknown) => Err(codec_err(format!("{call}: {unknown}"))),
+	}
 }
 
 pub(crate) struct Nvdec {
@@ -198,9 +208,9 @@ impl Nvdec {
 			self.state.ready.clear();
 			return Err(error);
 		}
-		if result != cudarc::driver::sys::CUresult::CUDA_SUCCESS {
+		if let Err(error) = check("cuvidParseVideoData", result) {
 			self.state.ready.clear();
-			return Err(codec_err(format!("cuvidParseVideoData: {result:?}")));
+			return Err(error);
 		}
 
 		// Taken out and put back so the callback's buffer keeps its capacity.
@@ -211,7 +221,7 @@ impl Nvdec {
 			let surface = self.state.map_frame(disp)?;
 			// Timestamps rode the parser from `decode` (microseconds, unsigned).
 			let timestamp = self.submitted.restore(disp.timestamp.max(0) as u64)?;
-			self.ready.push_back(Frame::new(surface, timestamp));
+			self.ready.push_back(Frame::new(timestamp, surface));
 			Ok(())
 		});
 		displayed.clear();
@@ -317,9 +327,7 @@ fn create_parser(codec: cudaVideoCodec, state: &mut State) -> Result<CUvideopars
 	// the user-data pointer stays valid because `state` is boxed and owned by the
 	// backend alongside the parser.
 	let result = unsafe { (api.create_video_parser)(&mut parser, &mut params) };
-	if result != cudarc::driver::sys::CUresult::CUDA_SUCCESS {
-		return Err(codec_err(format!("cuvidCreateVideoParser: {result:?}")));
-	}
+	check("cuvidCreateVideoParser", result)?;
 	Ok(parser)
 }
 
@@ -413,9 +421,7 @@ impl State {
 		let mut handle: CUvideodecoder = ptr::null_mut();
 		// SAFETY: info is fully initialized and the CUDA context is current.
 		let result = unsafe { (self.api.create_decoder)(&mut handle, &mut info) };
-		if result != cudarc::driver::sys::CUresult::CUDA_SUCCESS {
-			return Err(codec_err(format!("cuvidCreateDecoder: {result:?}")));
-		}
+		check("cuvidCreateDecoder", result)?;
 
 		tracing::debug!(
 			decoder = NAME,
@@ -467,9 +473,7 @@ impl State {
 				&mut proc_params,
 			)
 		};
-		if result != cudarc::driver::sys::CUresult::CUDA_SUCCESS {
-			return Err(codec_err(format!("cuvidMapVideoFrame: {result:?}")));
-		}
+		check("cuvidMapVideoFrame", result)?;
 
 		// The mapped surface is NV12 at the decoder's target size: `height` luma
 		// rows of `pitch` bytes, then `height / 2` interleaved-UV rows. Copy it
@@ -526,9 +530,7 @@ fn check_caps(api: &cuvid::Api, codec: cudaVideoCodec, coded: Coded) -> Result<(
 	};
 	// SAFETY: caps is fully initialized and the caller made the context current.
 	let result = unsafe { (api.get_decoder_caps)(&mut caps) };
-	if result != cudarc::driver::sys::CUresult::CUDA_SUCCESS {
-		return Err(codec_err(format!("cuvidGetDecoderCaps: {result:?}")));
-	}
+	check("cuvidGetDecoderCaps", result)?;
 	if caps.bIsSupported == 0 {
 		return Err(Error::UnsupportedCodec(format!("this GPU cannot decode {codec:?}")));
 	}
@@ -587,10 +589,8 @@ unsafe extern "C" fn decode_callback(user: *mut c_void, pic: *mut CUVIDPICPARAMS
 	};
 	// SAFETY: the decoder handle is valid and `pic` comes straight from cuvid.
 	let result = unsafe { (state.api.decode_picture)(decoder.handle, pic) };
-	if result != cudarc::driver::sys::CUresult::CUDA_SUCCESS {
-		state
-			.error
-			.get_or_insert_with(|| codec_err(format!("cuvidDecodePicture: {result:?}")));
+	if let Err(error) = check("cuvidDecodePicture", result) {
+		state.error.get_or_insert(error);
 		return 0;
 	}
 	1
@@ -624,8 +624,8 @@ fn driver_libs_present() -> bool {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::decode::{Config as DecodeConfig, Kind as DecodeKind};
-	use crate::encode::{Codec as EncodeCodec, Config as EncodeConfig, Encoder, Kind as EncodeKind};
+	use crate::decode::{Backend as DecodeBackend, Config as DecodeConfig};
+	use crate::encode::{Backend as EncodeBackend, Codec as EncodeCodec, Config as EncodeConfig, Encoder};
 	use crate::frame::I420;
 
 	/// Real hardware only: skip (return) on a box without the NVIDIA driver, so
@@ -635,7 +635,7 @@ mod tests {
 	}
 
 	/// On a host without the NVIDIA driver, opening NVDEC must return an `Err`
-	/// (so `Kind::Auto` falls back to openh264) rather than panicking in cudarc
+	/// (so `Backend::Auto` falls back to openh264) rather than panicking in cudarc
 	/// or the cuvid loader. On a box that does have the driver this is a no-op.
 	#[test]
 	fn missing_driver_errors_instead_of_panicking() {
@@ -675,7 +675,7 @@ mod tests {
 
 	fn decode_config(scale_hint: Option<crate::Size>) -> DecodeConfig {
 		DecodeConfig {
-			kind: DecodeKind::Named(NAME.into()),
+			backend: DecodeBackend::Named(NAME.into()),
 			scale_hint,
 			..DecodeConfig::new()
 		}
@@ -701,7 +701,7 @@ mod tests {
 	/// Wrap a gradient RGBA buffer as the `index`th frame of a 30fps stream.
 	fn gradient_frame(rgba: &[u8], w: u32, h: u32, index: u64) -> crate::Frame {
 		let surface = crate::Surface::rgba(rgba, crate::Size::new(w, h)).unwrap();
-		crate::Frame::new(surface, Timestamp::from_micros(index * 33_333).unwrap())
+		crate::Frame::new(Timestamp::from_micros(index * 33_333).unwrap(), surface)
 	}
 
 	/// Mean absolute error between two equal-length planes.
@@ -737,7 +737,7 @@ mod tests {
 	/// Counts `cuvidGetDecoderCaps` calls, forwarding each to the driver.
 	static CAPS_QUERIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-	unsafe extern "C" fn counting_caps(caps: *mut CUVIDDECODECAPS) -> cudarc::driver::sys::CUresult {
+	unsafe extern "C" fn counting_caps(caps: *mut CUVIDDECODECAPS) -> cuvid::Status {
 		CAPS_QUERIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 		// SAFETY: forwards the caller's pointer unchanged to the real entry point.
 		unsafe { (cuvid::Api::get().unwrap().get_decoder_caps)(caps) }
@@ -754,7 +754,7 @@ mod tests {
 		}
 		let (w, h) = (320u32, 240u32);
 		let mut encoder = Encoder::new(&EncodeConfig {
-			kind: EncodeKind::Software,
+			backend: EncodeBackend::Software,
 			..EncodeConfig::new(w, h, crate::FrameRate::new(30, 1).unwrap())
 		})
 		.unwrap();
@@ -810,7 +810,7 @@ mod tests {
 		}
 		let (w, h) = (320u32, 240u32);
 		let encoder = Encoder::new(&EncodeConfig {
-			kind: EncodeKind::Software,
+			backend: EncodeBackend::Software,
 			..EncodeConfig::new(w, h, crate::FrameRate::new(30, 1).unwrap())
 		})
 		.unwrap();
@@ -839,7 +839,7 @@ mod tests {
 		}
 		let (w, h) = (320u32, 240u32);
 		let encoder = Encoder::new(&EncodeConfig {
-			kind: EncodeKind::Software,
+			backend: EncodeBackend::Software,
 			..EncodeConfig::new(w, h, crate::FrameRate::new(30, 1).unwrap())
 		})
 		.unwrap();
@@ -873,7 +873,7 @@ mod tests {
 		let (w, h) = (320u32, 240u32);
 		let Ok(encoder) = Encoder::new(&EncodeConfig {
 			codec: EncodeCodec::H265,
-			kind: EncodeKind::Named("nvenc".into()),
+			backend: EncodeBackend::Named("nvenc".into()),
 			..EncodeConfig::new(w, h, crate::FrameRate::new(30, 1).unwrap())
 		}) else {
 			// Driver present but NVENC unusable (e.g. GPU busy); don't fail.
@@ -903,7 +903,7 @@ mod tests {
 		let (w, h) = (320u32, 240u32);
 		// Source stream: software-encoded gradient.
 		let source = Encoder::new(&EncodeConfig {
-			kind: EncodeKind::Software,
+			backend: EncodeBackend::Software,
 			..EncodeConfig::new(w, h, crate::FrameRate::new(30, 1).unwrap())
 		})
 		.unwrap();
@@ -912,7 +912,7 @@ mod tests {
 			Nvdec::open(&Codec::H264.into(), &decode_config(Some(crate::Size::new(160, 120)))).expect("NVDEC decoder");
 
 		let mut nvenc = Encoder::new(&EncodeConfig {
-			kind: EncodeKind::Named("nvenc".into()),
+			backend: EncodeBackend::Named("nvenc".into()),
 			..EncodeConfig::new(160, 120, crate::FrameRate::new(30, 1).unwrap())
 		})
 		.expect("NVENC encoder");
@@ -963,7 +963,7 @@ mod tests {
 		let mut check = crate::decode::backend::open(
 			&crate::decode::backend::Codec::H264.into(),
 			&DecodeConfig {
-				kind: DecodeKind::Software,
+				backend: DecodeBackend::Software,
 				..DecodeConfig::new()
 			},
 		)

@@ -1,6 +1,6 @@
 import { Duration, Instant, now, sleep } from "@moq/clock";
 import { Container } from "@moq/hang";
-import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys, readonlys, Signal } from "@moq/signals";
+import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 
 /**
  * How far playback trails the live edge.
@@ -62,11 +62,14 @@ export type SyncInput = {
 	stretch: Getter<Duration>;
 };
 
+/** Constructor options for {@link Sync}. */
+export type SyncProps = Inputs<SyncInput>;
+
 /** Signals the sync derives. */
 export type SyncOutput = {
 	// Derived: whether the delay is "instant". Numeric and "auto" delays share `false`, so readers
 	// that only care about the mode don't rerun when the number changes.
-	instant: Signal<boolean>;
+	instant: Getter<boolean>;
 
 	/**
 	 * The earliest time we've received a frame, relative to its timestamp: arrival minus timestamp
@@ -77,23 +80,23 @@ export type SyncOutput = {
 	 *
 	 * @internal Read by the audio buffer.
 	 */
-	reference: Signal<number | undefined>;
+	reference: Getter<number | undefined>;
 
 	// The resolved delay from the live edge to the playhead: the configured number, or in "auto" the
 	// largest registered playout target, at most DELAY_MAX. Zero for "instant".
-	delay: Signal<Duration>;
+	delay: Getter<Duration>;
 
 	// The media timestamp of the most recently received frame.
-	timestamp: Signal<Duration | undefined>;
+	timestamp: Getter<Duration | undefined>;
 
 	// Derived: true when a lookahead is configured. Buffered playback lets the reference stay
 	// anchored so future-dated frames build up, re-anchoring (skipping ahead) only once they
 	// would sit further than `maxDelay` ahead of the playhead. See `reset()`.
-	buffered: Signal<boolean>;
+	buffered: Getter<boolean>;
 
 	// Derived: `delay + lookahead`, the furthest a held frame may sit ahead of the playhead. Feeds the
 	// transport subscription and the container consumer, which bound the same span. Always finite.
-	maxDelay: Signal<Duration>;
+	maxDelay: Getter<Duration>;
 };
 
 /**
@@ -143,7 +146,7 @@ const millis = (at: Instant): number => at.since(Instant.ZERO).asMillis();
 /** The state a {@link Sync} and its track handles share. @internal */
 export class Clock {
 	readonly in: Readonlys<SyncInput>;
-	readonly out: SyncOutput = {
+	readonly out = {
 		instant: new Signal<boolean>(false),
 		reference: new Signal<number | undefined>(undefined),
 		delay: new Signal<Duration>(Duration.ZERO),
@@ -170,8 +173,7 @@ export class Clock {
 	// The track whose arrivals set the reference, which releases it when its timeline ends.
 	owner?: Part;
 
-	constructor(props?: Inputs<SyncInput>) {
-		if (props && "buffer" in props) throw new Error("Watch.Sync: `buffer` was renamed to `lookahead`");
+	constructor(props?: SyncProps) {
 		this.in = {
 			delay: getter(props?.delay ?? ("auto" as Delay)),
 			lookahead: getter(props?.lookahead ?? Duration.ZERO),
@@ -179,15 +181,16 @@ export class Clock {
 		};
 	}
 
-	// Fold an arrival into a reference: keep it while the frame adds lookahead within `maxDelay`, and
-	// lower it (skip ahead) only as far as that budget requires.
+	// Fold an arrival into a reference: keep it while the frame sits at most the lookahead ahead, and
+	// lower it (skip ahead) only as far as that requires. The delay cancels out of that budget, so
+	// the fold reads none: a delay written mid-turn can't skew it.
 	fold(current: number | undefined, ref: number): number {
 		if (current === undefined || ref >= current) return current ?? ref;
-		const delay = this.out.delay.peek().asMillis();
-		const sleep = current - ref + delay;
-		const cap = this.out.maxDelay.peek().asMillis();
-		if (sleep <= cap) return current;
-		return ref + cap - delay;
+		// "instant" holds nothing, so a configured lookahead doesn't apply. Peeked from the inputs, as
+		// `wait()` does, since the derived outputs lag a same-turn change until effects flush.
+		const lookahead = this.in.delay.peek() === "instant" ? 0 : this.in.lookahead.peek().asMillis();
+		if (current - ref <= lookahead) return current;
+		return ref + lookahead;
 	}
 
 	// Move a track's anchor later once a whole window of its arrivals trailed it by more than half the
@@ -474,10 +477,10 @@ export class Sync {
 
 	#signals = new Effect();
 
-	constructor(props?: Inputs<SyncInput>) {
+	constructor(props?: SyncProps) {
 		this.#clock = new Clock(props);
 		this.in = this.#clock.in;
-		this.out = readonlys(this.#clock.out);
+		this.out = this.#clock.out;
 		this.playing = this.#clock.playing;
 
 		this.#signals.run(this.#runInstant.bind(this));
@@ -559,7 +562,7 @@ export class Sync {
 		const mode = effect.get(this.in.delay);
 
 		let delay = Duration.ZERO;
-		if (mode instanceof Duration) {
+		if (Duration.is(mode)) {
 			delay = mode;
 		} else if (mode === "auto") {
 			for (const { props } of effect.get(this.#clock.parts)) {

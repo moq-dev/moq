@@ -54,8 +54,8 @@ const GROUP_INTERVAL_MS = 100;
 const HANDOVER = Duration.millis(2000);
 
 const path = Moq.Path.from("drain");
-// Publisher identities travel on the work-in-progress moq-lite-07 only, which nothing offers by default.
-const versions = ["moq-lite-07-wip"];
+// Publisher identities travel on moq-lite-07 only, so pin it rather than allow a fallback.
+const versions = ["moq-lite-07"];
 const trackName = "seq";
 
 function log(message: string) {
@@ -125,11 +125,10 @@ let lastPublished = -1;
 // Each group starts a millisecond after the last, so its start counts the groups.
 let next = 0;
 const ticker = setInterval(() => {
-	const at = Moq.Time.Timestamp.fromMillis(next++);
-	const group = track.appendGroup(at);
-	group.writeFrame({
-		payload: new TextEncoder().encode(String(group.start)),
-		timestamp: at,
+	const start = next++;
+	const group = track.appendGroup({
+		payload: new TextEncoder().encode(String(start)),
+		timestamp: Moq.Time.Timestamp.fromMillis(start),
 	});
 	group.finish();
 	lastPublished = Number(group.start);
@@ -166,7 +165,7 @@ void (async () => {
 				ended = "the subscription finished";
 				return;
 			}
-			const text = await group.readString();
+			const text = await group.readFrame().then((frame) => frame && new TextDecoder().decode(frame.payload));
 			if (text !== String(group.start)) {
 				corrupt ??= `group ${group.start} carried ${text}`;
 				return;

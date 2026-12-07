@@ -21,7 +21,7 @@ const BROADCASTS: u64 = 3;
 async fn peer(client: &origin::Producer, server: &origin::Producer, stats: stats::Session) -> MockPair {
 	let client = client.clone().with_link(origin::Link::Peer);
 	let server = server.clone().with_link(origin::Link::Peer);
-	let mut options = MockConnectOptions::new("moq-lite-07-wip".parse::<Version>().unwrap());
+	let mut options = MockConnectOptions::new("moq-lite-07".parse::<Version>().unwrap());
 	options.client_publish = Some(client.consume().with_hidden(true));
 	options.client_subscribe = Some(client);
 	options.server_publish = Some(server.consume().with_hidden(true));
@@ -33,7 +33,7 @@ async fn peer(client: &origin::Producer, server: &origin::Producer, stats: stats
 /// What `R` counted under `label`.
 fn routes(registry: &stats::Registry, label: &str) -> stats::Routes {
 	let mut report = stats::Report::default();
-	registry.report(&mut report, moq_net::time::Instant::now());
+	registry.report(&mut report, moq_net::clock::Instant::now());
 	let entry = (report.sessions.iter())
 		.find(|entry| entry.label.as_str() == label)
 		.unwrap_or_else(|| panic!("no row for {label}"));

@@ -6,6 +6,7 @@
 
 use crate::WithMax as _;
 use crate::support;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ use support::harness::{MockConnectOptions, connect_mock};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-const VERSIONS: &[&str] = &["moq-lite-06", "moq-lite-07-wip"];
+const VERSIONS: &[&str] = &["moq-lite-07"];
 
 fn produce_origin(hop: u64) -> moq_net::origin::Producer {
 	let mut config = moq_net::origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
@@ -37,9 +38,8 @@ fn publish(origin: &moq_net::origin::Producer) -> (moq_net::origin::Route, moq_n
 		.unwrap();
 	broadcast.announce().unwrap();
 	for (start, end) in [(0, Some(500)), (1000, None)] {
-		let mut group = track.append_group(Timestamp::from_millis(start).unwrap()).unwrap();
-		group
-			.write_frame(Timestamp::from_millis(start).unwrap(), b"x".as_slice())
+		let group = track
+			.append_group(Frame::new(Timestamp::from_millis(start).unwrap(), b"x".as_slice()))
 			.unwrap();
 		match end {
 			Some(end) => group.finish_at(end).unwrap(),
@@ -116,7 +116,7 @@ async fn round(version: &str) -> (Vec<(u64, Option<u64>)>, Option<u64>) {
 	// The bidi stream types: SUBSCRIBE is 2, FETCH is 3 (removed on lite-07).
 	const SUBSCRIBE: u8 = 2;
 	const FETCH: u8 = 3;
-	if version == "moq-lite-07-wip" {
+	if version == "moq-lite-07" {
 		assert!(
 			!fetch_pair.client_transport.bidi_types().contains(&FETCH),
 			"{version}: unexpected FETCH"
@@ -139,7 +139,7 @@ async fn a_finished_group_arrives_with_its_end() {
 	for version in VERSIONS {
 		let (subscribed, fetched) = round(version).await;
 		let whole = match *version {
-			"moq-lite-07-wip" => Some(500),
+			"moq-lite-07" => Some(500),
 			_ => None,
 		};
 		assert_eq!(subscribed, [(0, whole), (1000, None)], "{version}: subscribed");

@@ -144,11 +144,12 @@ if grep -q '\.exact(' clients/swift/Package.swift; then
 else
     note ok "moq-swift -> from: (floats to latest)"
 fi
-# Kotlin: a dynamic version (latest.release / +) re-resolves to the newest each run.
-if grep -qE '"dev\.moq:moq:(latest\.release|\+)"' clients/kotlin/build.gradle.kts; then
-    note ok "dev.moq:moq -> dynamic (latest)"
+# Kotlin: smoke.sh resolves the release the newest moq-ffi-v* tag published.
+# shellcheck disable=SC2016  # match the literal helper invocation
+if grep -qF '"$SMOKE_DIR/release.sh" moq-ffi-v' smoke.sh; then
+    note ok "dev.moq:moq -> latest moq-ffi release"
 else
-    note FAIL "dev.moq:moq is not a dynamic latest version in build.gradle.kts"
+    note FAIL "smoke.sh no longer resolves the latest moq-ffi-v* release"
     fail=1
 fi
 # C: smoke.sh resolves the newest libmoq-v* release, never a fixed version.

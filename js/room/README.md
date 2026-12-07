@@ -49,7 +49,8 @@ const connection = new Connection({
 
 const identity = Path.from("alice");
 const local = new Local({
-	connection,
+	origin: connection.origin,
+	bandwidth: connection.allocator,
 	identity,
 	user: { name: "Alice" },
 });
@@ -57,27 +58,44 @@ local.enabled.set(true);
 local.camera.enabled.set(true);
 local.microphone.enabled.set(true);
 
-const room = new Room({ connection, identity });
+const room = new Room({ origin: connection.origin, viewers: connection.viewers, identity });
 
-// room.remotes is a ReadonlyMap<identity, Remote>. Each Remote has camera/screen
-// Members; call member.canvas.set(canvas) to display video and
-// member.muted.set(false) to play audio. member.video and member.audio
-// report the playing timestamp and receive stats.
+// room.out.remotes is a ReadonlyMap<identity, Remote>. Each Remote has out.camera and
+// out.screen Members; call member.canvas.set(canvas) to display video and
+// member.muted.set(false) to play audio. member.player is the Watch.Player, reporting
+// the playing timestamps and receive stats.
 ```
 
 `Local` publishes through `Publish.Broadcast`, which encodes while enabled: while `camera.enabled` is on, the camera's hd and sd renditions encode even when nobody in the room watches, so a member who arrives late can fetch the last few seconds. While `microphone.enabled` is on, the microphone keeps raw audio and encodes it once someone listens. Turn either off to stop that capture.
 
-hang.live should depend on this package for `Room`, `Local`, `Remote`, and the `hang/*.json` metadata tracks. Location stays an app-defined catalog extension (`TRACK.location`). hang.live's JSON chat (`TRACK.chat` = `hang/chat.json`) is also an extension; the JSON window track is `Chat.TRACK` (`"chat"`).
+hang.live should depend on this package for `Room`, `Local`, `Remote`, and the `hang/*.json` metadata tracks (`Metadata`). `Local` serves metadata on its camera broadcast. To serve metadata on a `Publish.Broadcast` you manage yourself, keep the handle returned by `Metadata.serve`:
+
+```ts
+import { Metadata } from "@moq/room";
+import { Signal } from "@moq/signals";
+
+const user = Metadata.userFields({ name: "Alice" });
+const preview = new Signal<Metadata.Preview>({ video: true });
+const metadata = Metadata.serve(broadcast, { user, preview });
+user.name.set("Alice Chen");
+// When done serving metadata:
+metadata.close();
+```
+
+Closing the handle finishes the two metadata tracks and removes their catalog entries. The broadcast stays live, and app-owned `hang` entries such as a location track remain in the catalog.
+Each broadcast can serve metadata once. A second call to `Metadata.serve` on the same broadcast throws, even after closing the handle. Use a new broadcast to serve again.
+
+Room chat is the JSON window track `Chat.TRACK` (`"chat"`). `Paths` parses and builds the `{identity}/{camera|screen}.hang` paths for an app that reads announcements itself.
 
 ```ts
 import { Chat } from "@moq/room";
 
-const publisher = Chat.Publisher.create(broadcast);
-publisher.send("hello");
+const producer = Chat.Producer.create(broadcast);
+producer.send("hello");
 
-const subscriber = Chat.Subscriber.subscribe(broadcast.consume());
-const event = await subscriber.recv(); // { value: push, pop, or skip, at: when it was sent }
-// Call publisher.finish() and subscriber.close() when done.
+const consumer = Chat.Consumer.subscribe(broadcast.consume());
+const event = await consumer.next(); // { value: push, pop, or skip, at: when it was sent }
+// Call producer.close() and consumer.close() when done.
 ```
 
 A conferencing demo (no memes, no 3D, no chat UI) lives at [`demo/web/src/meet.html`](../../demo/web/src/meet.html).

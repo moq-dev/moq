@@ -1,8 +1,7 @@
 """Sphinx configuration for the moq (moq-rs) API reference.
 
-Read the Docs builds this (see .readthedocs.yaml) and hosts the result. The
-native moq_ffi extension is mocked, so the pure-python wrapper documents
-without a Rust build. `just py docs` renders the same config locally.
+The docs site publishes this reference. The native moq_ffi extension is mocked,
+so `just py docs` can render it locally without a Rust build.
 """
 
 import sys
@@ -44,9 +43,14 @@ autodoc_mock_imports = ["moq_ffi"]
 suppress_warnings = ["autodoc.mocked_object"]
 
 autosummary_generate = True
-# The `moq.media.catalog` and `moq.media.Catalog` stubs collide on
-# case-insensitive filesystems (macOS), so the function's stub gets its own name.
-autosummary_filename_map = {"moq.media.catalog": "moq.media.catalog-function"}
+# Each function whose name matches a class apart from case (`catalog`/`Catalog`,
+# `retry`/`Retry`) would write a stub that collides on case-insensitive
+# filesystems (macOS), so the function's stub gets its own name. `setup` fails
+# the build on any pair still left.
+autosummary_filename_map = {
+    "moq.media.catalog": "moq.media.catalog-function",
+    "moq.retry": "moq.retry-function",
+}
 autodoc_typehints = "description"
 autodoc_member_order = "bysource"
 napoleon_google_docstring = True
@@ -62,3 +66,21 @@ html_title = "moq"
 
 # A .md landing page next to reStructuredText API stubs.
 source_suffix = {".rst": "restructuredtext", ".md": "markdown"}
+
+
+def _check_stub_names(app):
+    """Fail on stubs that differ only by case: they coexist on Linux but overwrite each other on macOS."""
+    stubs = {}
+    for path in sorted(Path(app.srcdir).rglob("*.rst")):
+        stubs.setdefault(path.relative_to(app.srcdir).as_posix().casefold(), []).append(path.name)
+    clashes = [names for names in stubs.values() if len(names) > 1]
+    if clashes:
+        pairs = "; ".join(" and ".join(names) for names in clashes)
+        raise RuntimeError(
+            f"autosummary stubs collide on a case-insensitive filesystem: {pairs}; add one to autosummary_filename_map"
+        )
+
+
+def setup(app):
+    # After autosummary writes its stubs (builder-inited, default priority 500).
+    app.connect("builder-inited", _check_stub_names, priority=900)

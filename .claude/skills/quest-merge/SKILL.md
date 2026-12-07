@@ -1,6 +1,6 @@
 ---
 name: quest-merge
-description: Queue a PR to land, running /quest-iterate first when it needs work.
+description: Use when a reviewed PR is picked to land, to check readiness and queue it. Not for fixing PRs or waiting on checks.
 ---
 
 Run `quest skill merge` and follow its output.

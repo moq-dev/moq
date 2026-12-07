@@ -200,14 +200,17 @@ export class Delivered {
 		this.#runs.splice(0, index + 1, [0n, last]);
 	}
 
-	/**
-	 * The lowest key handed out above a gap: once it is past the reader's budget, so is
-	 * the gap, since group timestamps on a track never rewind.
-	 */
+	/** The lowest key handed out above a gap. */
 	aboveGap(): bigint | undefined {
 		const first = this.#runs[0];
 		if (!first) return undefined;
 		return first[0] === 0n ? this.#runs[1]?.[0] : first[0];
+	}
+
+	/** One past the highest key handed out. */
+	end(): bigint | undefined {
+		const last = this.#runs.at(-1);
+		return last && last[1] + 1n;
 	}
 
 	/** One past the last key of the run holding `key`, if it was handed out. */

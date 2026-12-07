@@ -34,9 +34,13 @@ pub enum Error {
 	#[error("read error: {0}")]
 	Read(#[from] crate::quic::driver::recv::Error),
 
-	/// A QUIC stream or datagram the session writes failed.
+	/// A QUIC stream the session writes failed.
 	#[error("write error: {0}")]
 	Write(#[from] crate::quic::driver::send::Error),
+
+	/// A datagram the session sends failed.
+	#[error("datagram error: {0}")]
+	Datagram(#[from] crate::quic::driver::datagram::Error),
 }
 
 /// Why the HTTP/3 SETTINGS or CONNECT exchange failed.
@@ -53,11 +57,11 @@ pub enum HandshakeError {
 
 	/// The SETTINGS were malformed.
 	#[error("settings: {0}")]
-	Settings(#[from] web_transport_proto::SettingsError),
+	Settings(#[source] SettingsError),
 
 	/// The CONNECT request or response was malformed.
 	#[error("connect: {0}")]
-	Connect(#[from] web_transport_proto::ConnectError),
+	Connect(#[source] ConnectError),
 
 	/// An HTTP status that does not fit the exchange: a client answered with anything but 200,
 	/// or a server asked to accept with a status other than 200, or to reject with one outside
@@ -70,15 +74,25 @@ pub enum HandshakeError {
 	Protocol(String),
 }
 
-impl From<web_transport_proto::SettingsError> for Error {
-	fn from(err: web_transport_proto::SettingsError) -> Self {
-		HandshakeError::from(err).into()
-	}
-}
+/// Malformed or unencodable HTTP/3 SETTINGS.
+#[derive(thiserror::Error, Debug, Clone)]
+#[error(transparent)]
+pub struct SettingsError(web_transport_proto::SettingsError);
 
-impl From<web_transport_proto::ConnectError> for Error {
-	fn from(err: web_transport_proto::ConnectError) -> Self {
-		HandshakeError::from(err).into()
+/// A malformed CONNECT request or response, or one that could not be encoded.
+#[derive(thiserror::Error, Debug, Clone)]
+#[error(transparent)]
+pub struct ConnectError(web_transport_proto::ConnectError);
+
+impl Error {
+	/// Wrap the SETTINGS codec's error without exposing its type.
+	pub(crate) fn settings(err: web_transport_proto::SettingsError) -> Self {
+		HandshakeError::Settings(SettingsError(err)).into()
+	}
+
+	/// Wrap the CONNECT codec's error without exposing its type.
+	pub(crate) fn connect(err: web_transport_proto::ConnectError) -> Self {
+		HandshakeError::Connect(ConnectError(err)).into()
 	}
 }
 
@@ -180,12 +194,13 @@ impl CloseReason {
 	/// Replace an error caused by the connection closing with the recorded reason, or
 	/// decode the peer's close code when none was recorded.
 	pub(crate) fn map(&self, err: Error) -> Error {
-		use crate::quic::driver::{connection, recv, send};
+		use crate::quic::driver::{connection, datagram, recv, send};
 
 		let conn = match &err {
 			Error::Connection(conn)
 			| Error::Read(recv::Error::Connection(conn))
-			| Error::Write(send::Error::Connection(conn)) => Some(conn),
+			| Error::Write(send::Error::Connection(conn))
+			| Error::Datagram(datagram::Error::Connection(conn)) => Some(conn),
 			Error::Closed(..) | Error::Http3 { .. } => None,
 			_ => return err,
 		};
@@ -214,11 +229,12 @@ impl CloseReason {
 
 impl moq_net::transport::Error for Error {
 	fn close_kind(&self) -> moq_net::transport::CloseKind {
-		use crate::quic::driver::{connection, recv, send};
+		use crate::quic::driver::{connection, datagram, recv, send};
 		let conn = match self {
 			Self::Connection(conn)
 			| Self::Read(recv::Error::Connection(conn))
-			| Self::Write(send::Error::Connection(conn)) => conn,
+			| Self::Write(send::Error::Connection(conn))
+			| Self::Datagram(datagram::Error::Connection(conn)) => conn,
 			_ => return moq_net::transport::CloseKind::Transport,
 		};
 		match conn {
@@ -342,7 +358,7 @@ mod tests {
 		use moq_net::transport::Error as _;
 		let closed = |code: u64| {
 			Error::Connection(crate::quic::driver::connection::Error::ApplicationClosed(
-				moq_quic::ApplicationClose {
+				kuic::ApplicationClose {
 					error_code: crate::quic::driver::VarInt::from_u64(code).unwrap(),
 					reason: "bye".into(),
 				},

@@ -2,8 +2,8 @@
 
 ## Goal
 
-A moq-quic client learns the address its peer sees it from, and every later
-change to it, such as a NAT rebinding, from the connection itself: moq-quic
+A kuic client learns the address its peer sees it from, and every later
+change to it, such as a NAT rebinding, from the connection itself: kuic
 implements draft-ietf-quic-address-discovery (its transport parameter and
 `OBSERVED_ADDRESS` frames), and a relay sends each client its observed
 address. A downstream node reads its NAT-mapped address from its relay
@@ -31,7 +31,7 @@ new path and when a path's remote address changes, under the draft's
 sequence-number rules so a reordered frame never rolls an address back.
 iroh's quinn fork carries an implementation to compare against.
 
-Public API, recommended: moq-quic's `Connection` reports the latest observed
+Public API, recommended: kuic's `Connection` reports the latest observed
 address and a `poll_observed_address` wait, in the crate's `poll_*` style;
 moq-tokio's QUIC session exposes it, and moq-relay exposes it per upstream
 link to an embedder, which is where kixel.ai's daemon reads it. Recommended:

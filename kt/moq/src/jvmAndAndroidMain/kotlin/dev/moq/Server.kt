@@ -1,5 +1,7 @@
 package dev.moq
 
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
@@ -9,11 +11,12 @@ import uniffi.moq.MoqServer
 /**
  * A listening MoQ server with publish/subscribe conveniences.
  *
- * Build one with [Server.listen]. Broadcasts created via [route] are served to incoming sessions,
- * and [requests] streams each incoming [Request] for the caller to accept or reject.
+ * Build one with [Server.listen]. [requests] streams each incoming [Request] for the caller to
+ * accept or reject. To serve broadcasts to every session, pass a shared [ServerConfig.publish]
+ * origin and create routes on it.
  *
- * [Server] is [AutoCloseable]; `use { ... }` (or [close]) stops accepting new sessions. In-flight
- * sessions stay alive until their handles are dropped or cancelled.
+ * [Server] is [AutoCloseable]; `use { ... }` (or [close]) stops accepting new sessions and closes
+ * every connection.
  */
 class Server
 internal constructor(
@@ -21,19 +24,12 @@ internal constructor(
     val server: MoqServer,
     /** The bound local address, e.g. `127.0.0.1:4443`. Resolved by [listen]. */
     val localAddr: String,
-    private val publishOrigin: OriginProducer?,
 ) : AutoCloseable {
-    /**
-     * Create a route at exactly [path], served to incoming sessions while announced.
-     *
-     * Visible at once unless [options] is `hidden`: then fill `broadcast()` and advertise it with
-     * `announce()`. Hold the route while it should stay announced: closing it retracts it, and the
-     * broadcast's `end()` ends both.
-     */
-    fun route(path: String, options: RouteOptions = RouteOptions()): Route {
-        val origin = publishOrigin ?: throw IllegalStateException("no publish origin configured")
-        return origin.route(path, options)
-    }
+    private val closed = AtomicBoolean(false)
+    private val closeLock = Any()
+
+    /** [requests] calls in flight, plus one until [close]; the handle is released at zero. */
+    private val holds = AtomicInteger(1)
 
     /**
      * SHA-256 fingerprints of the configured TLS certificates, hex-encoded.
@@ -45,20 +41,41 @@ internal constructor(
 
     /**
      * Stream of incoming sessions. Each [Request] must be answered with `accept()` to complete the
-     * handshake or `reject(code)` to reject it; the returned session must be held to keep the
-     * connection alive.
+     * handshake, `reject(code)` to refuse it with an application code, or `rejectUnauthorized()` to
+     * refuse its credentials; the returned session must be held to keep the connection alive.
      *
      * The Flow completes when the server stops accepting. Ending the collection leaves the server
      * listening; [close] it to stop accepting.
      */
-    fun requests(): Flow<Request> = pull { server.accept() }
+    fun requests(): Flow<Request> = pull {
+        // Hold the handle across the call, so a close ends the flow rather than releasing the
+        // handle under its next accept.
+        if (!hold()) return@pull null
+        try {
+            server.accept()
+        } finally {
+            release()
+        }
+    }
+
+    private fun hold(): Boolean {
+        while (true) {
+            val n = holds.get()
+            if (n == 0 || closed.get()) return false
+            if (holds.compareAndSet(n, n + 1)) return true
+        }
+    }
+
+    private fun release() {
+        if (holds.decrementAndGet() == 0) server.close()
+    }
 
     /**
      * Accept every session in a loop, holding each one alive in its own coroutine until it closes,
      * so memory does not grow with past connections.
      *
-     * Returns when the server stops accepting. To inspect or reject requests, collect [requests]
-     * instead.
+     * Finishes after the server stops accepting and all of its sessions have closed. To inspect or
+     * reject requests, collect [requests] instead.
      */
     suspend fun serve(): Unit = coroutineScope {
         requests().collect { request ->
@@ -76,12 +93,16 @@ internal constructor(
     }
 
     /**
-     * Stop accepting new sessions and release the native server handle, closing the listening
-     * socket before it returns so the address can be bound again immediately. In-flight sessions
-     * stay alive until their handles are dropped.
+     * Stop accepting new sessions, close every connection, and release the listening socket before
+     * returning so the address can be bound again immediately.
      */
     override fun close() {
-        server.cancel()
+        // Serialized, so a concurrent second close returns only once the first has shut down.
+        synchronized(closeLock) {
+            if (!closed.compareAndSet(false, true)) return
+            server.cancel()
+            release()
+        }
     }
 
     companion object {
@@ -92,27 +113,20 @@ internal constructor(
          * versions, QUIC tuning, and origins. A value the native side cannot use throws
          * `MoqException.Config`.
          *
-         * With neither [ServerConfig.publish] nor [ServerConfig.consume] set, one shared origin is
-         * wired to both, so a broadcast announced on this server is also visible to sessions
-         * publishing into it. Mirrors [Moq.connect].
+         * An origin left null gives each accepted session its own, so sessions are isolated by
+         * default. Pass one [OriginProducer] as [ServerConfig.publish] to serve the routes created
+         * on it to every session, and the same one, created with [OriginConfig.proxy], as
+         * [ServerConfig.consume] to also let sessions see each other's broadcasts.
          */
         suspend fun listen(config: ServerConfig): Server {
-            val named = config.copy(implementation = implementation(config.implementation))
-            val wired =
-                if (named.publish == null && named.consume == null) {
-                    val shared = OriginProducer(OriginConfig())
-                    named.copy(publish = shared, consume = shared)
-                } else {
-                    named
-                }
-
-            val server = MoqServer(wired)
+            val server =
+                MoqServer(config.copy(implementation = implementation(config.implementation)))
             try {
-                val localAddr = server.listen()
-                return Server(server, localAddr, wired.publish)
+                return Server(server, server.listen())
             } catch (e: Throwable) {
                 // listen() failed: don't leak the server handle.
                 server.cancel()
+                server.close()
                 throw e
             }
         }

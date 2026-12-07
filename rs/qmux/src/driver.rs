@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use kio::clock::Instant;
-use moq_quic::TransportError;
+use kuic::TransportError;
 
 use crate::Error;
 use crate::session::{Inner, Socket, State};
@@ -347,6 +347,7 @@ impl<T: Transport> Run<T> {
 			self.phase = Phase::Flushing(now.saturating_add(CLOSE_TIMEOUT));
 		}
 		let drained = state.conn.is_drained();
+		waiter.register(&mut state.deadline_changed);
 		let deadline = state.conn.poll_timeout();
 		let credit = state.conn.send_credit_stats();
 		let held = state.conn.credit_stats().held;

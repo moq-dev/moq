@@ -14,11 +14,18 @@ pub enum Bind {
 }
 
 impl Bind {
-	/// The socket address this names, resolving a host now.
+	/// The socket address this names, resolving a host now to its first address,
+	/// since the listener binds one UDP socket.
 	pub fn resolve(&self) -> std::io::Result<std::net::SocketAddr> {
+		use std::net::ToSocketAddrs;
 		match self {
 			Self::Addr(addr) => Ok(*addr),
-			Self::Host(host, port) => crate::util::resolve(Some(&format!("{host}:{port}")), ""),
+			// The formatted form, so a bracketed IPv6 host an embedder builds by hand
+			// (`[::1]`) parses as an address.
+			Self::Host(host, port) => format!("{host}:{port}")
+				.to_socket_addrs()?
+				.next()
+				.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no addresses resolved")),
 		}
 	}
 }
@@ -114,7 +121,8 @@ pub struct Config {
 
 	/// Restrict the server to specific MoQ protocol version(s).
 	///
-	/// By default, the server accepts every supported version except the opt-in `moq-lite-07-wip`.
+	/// By default, the server accepts every supported version except the work-in-progress
+	/// `moq-lite-08-wip` and the partial `moq-transport-23`.
 	/// Use this to restrict to specific versions, e.g. `--listen-version moq-lite-02`.
 	/// Can be specified multiple times to accept a subset of versions.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -131,7 +139,8 @@ pub struct Config {
 			"moq-lite-04",
 			"moq-lite-05",
 			"moq-lite-06",
-			"moq-lite-07-wip",
+			"moq-lite-07",
+			"moq-lite-08-wip",
 			"moq-transport-18",
 			"moq-transport-20",
 			"moq-transport-22",
@@ -140,9 +149,8 @@ pub struct Config {
 	)]
 	pub version: Vec<moq_net::Version>,
 
-	/// Offer the `ietf` extension on moq-lite-07. Behind the `relay` feature: moq-relay's
-	/// door for its own links, not a setting.
-	#[cfg(feature = "relay")]
+	/// Offer the `ietf` extension on moq-lite-07 for moq-relay's own links via the private `_relay` feature.
+	#[cfg(feature = "_relay")]
 	#[usage(skip)]
 	#[serde(skip)]
 	pub ietf: bool,
@@ -164,12 +172,11 @@ pub struct Config {
 	/// Maximum time for one accepted connection to finish its handshake: the
 	/// QUIC, WebTransport, WebSocket, or qmux one, then the MoQ SETUP, whatever the
 	/// server runs under (admission, say), until the session is accepted. Defaults to
-	/// 30 seconds; set to 0 to wait forever.
+	/// 30 seconds; `none` waits forever, and zero is refused.
 	///
 	/// A peer that connects and then never speaks would otherwise hold its
 	/// connection open indefinitely, since keep-alives count as activity. The
 	/// connection is closed with a timeout code once this passes.
-	/// `None` uses the default; zero disables this duration.
 	#[usage(
 		name = "listen-timeout",
 		long = "listen-timeout",
@@ -177,7 +184,7 @@ pub struct Config {
 		setting = "listen.timeout"
 	)]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub timeout: Option<crate::cli::Duration>,
+	pub timeout: Option<crate::cli::Bound>,
 
 	/// The certificates to serve and the roots that authenticate mTLS clients
 	/// (`--listen-tls-*`).
@@ -188,7 +195,7 @@ pub struct Config {
 	/// IPv4 address advertised as the QUIC preferred_address.
 	///
 	/// Supporting clients (Chrome M131+) migrate to this address shortly after
-	/// the handshake completes; moq-quic's own client stays on the first. Typical use: handshake on an
+	/// the handshake completes; kuic's own client stays on the first. Typical use: handshake on an
 	/// anycast IP, steady-state on this host's unicast IP.
 	///
 	/// Honored by the QUIC backend. Accept-only, which is why it lives
@@ -277,10 +284,10 @@ impl std::fmt::Debug for Reset {
 
 /// The QUIC listener settings with defaults applied, produced by [`Config::resolve`].
 ///
-/// Exhaustive on purpose, unlike [`crate::connect::Resolved`]: a QUIC runtime outside
-/// this crate destructures it without `..`, so a setting added here fails to compile
-/// until every runtime honors or refuses it.
+/// Non-exhaustive because it gains a field for every knob [`Config`] gains: a QUIC
+/// runtime outside this crate must honor or refuse each one it reads.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Resolved {
 	/// The QUIC listen address; unset leaves the choice of default to the runtime.
 	pub bind: Option<Bind>,
@@ -306,7 +313,7 @@ pub struct Resolved {
 ///
 /// Crate-private on purpose: [`crate::worker::Workers`] is the only thing that
 /// forms a group here, and callers do not need its raw serving handles.
-pub(crate) use moq_sock::shard::Socket;
+pub(crate) use kuic_sock::shard::Socket;
 
 /// The released `--server-*` flags from before the accept side was named `listen`, and
 /// the `--listen-quic-lb-*` ones from before they joined their `[listen.lb]` table.
@@ -324,19 +331,6 @@ pub(crate) struct Legacy {
 		name = "server-version",
 		long = "server-version",
 		env = "MOQ_SERVER_VERSION",
-		choices(
-			"moq-lite-01",
-			"moq-lite-02",
-			"moq-lite-03",
-			"moq-lite-04",
-			"moq-lite-05",
-			"moq-lite-06",
-			"moq-lite-07-wip",
-			"moq-transport-18",
-			"moq-transport-20",
-			"moq-transport-22",
-			"moq-transport-23"
-		),
 		hide = true
 	)]
 	version: Vec<moq_net::Version>,
@@ -456,7 +450,7 @@ impl Config {
 	///
 	/// A binary checks this before anything else and exits when it isn't empty. The
 	/// old spellings are parsed so the process can name their replacement, not so it
-	/// can honor them: [`crate::Server::new`] rejects them too, so a config that
+	/// can honor them: [`crate::server::Config::init`] rejects them too, so a config that
 	/// skipped the check can't reach a listener that quietly ignored half of it.
 	pub fn deprecated(&self) -> crate::cli::Deprecated {
 		let mut found = self.legacy.deprecated();
@@ -474,6 +468,7 @@ impl Config {
 	}
 
 	pub(crate) fn validate(&self) -> crate::Result<()> {
+		self.resolved_timeout()?;
 		if self.tcp.tls == Some(true) && self.tcp.bind.is_none() {
 			return Err(crate::Error::NoBackend("--listen-tcp-tls requires --listen-tcp-bind"));
 		}
@@ -557,15 +552,20 @@ impl Config {
 	}
 
 	/// How long an accepted connection has to finish its handshake, or `None` to wait
-	/// forever: for zero, and for a timeout too long for the clock to reach.
-	pub fn resolved_timeout(&self) -> Option<std::time::Duration> {
-		let timeout = self.timeout.map(Into::into).unwrap_or(DEFAULT_TIMEOUT);
-		(!timeout.is_zero() && kio::clock::now().checked_add(timeout).is_some()).then_some(timeout)
+	/// forever: for `none`, and for a timeout too long for the clock to reach.
+	///
+	/// Refuses a zero timeout, which once meant `none`.
+	pub fn resolved_timeout(&self) -> crate::Result<Option<std::time::Duration>> {
+		let timeout: Option<std::time::Duration> = self.timeout.map_or(Some(DEFAULT_TIMEOUT), Into::into);
+		if timeout.is_some_and(|timeout| timeout.is_zero()) {
+			return Err(crate::Error::ZeroBound("listen.timeout"));
+		}
+		Ok(timeout.filter(|&timeout| kio::clock::now().checked_add(timeout).is_some()))
 	}
 
 	/// The QUIC listener settings, for a runtime outside this crate to map.
 	///
-	/// Refuses released spellings and invalid combinations, as [`crate::Server::new`]
+	/// Refuses released spellings and invalid combinations, as [`crate::server::Config::init`]
 	/// does. Destructures every field, so a new one fails to compile here until it is
 	/// either carried into [`Resolved`] or named as something a QUIC listener never
 	/// reads.
@@ -581,7 +581,7 @@ impl Config {
 			version: _,
 			// Offered by the moq-net server every listener accepts with, which no QUIC
 			// listener reads.
-			#[cfg(feature = "relay")]
+			#[cfg(feature = "_relay")]
 				ietf: _,
 			#[cfg(feature = "test-support")]
 				decline_solicit: _,
@@ -606,7 +606,7 @@ impl Config {
 			bind: bind.clone(),
 			versions: self.versions(),
 			implementation: implementation.clone(),
-			timeout: self.resolved_timeout(),
+			timeout: self.resolved_timeout()?,
 			tls: tls.clone(),
 			preferred_v4: *preferred_v4,
 			preferred_v6: *preferred_v6,
@@ -650,6 +650,27 @@ mod tests {
 	}
 
 	use super::*;
+
+	/// `none` turns the handshake deadline off; a zero one, which used to, is refused.
+	#[test]
+	fn a_zero_timeout_is_refused() {
+		let mut config = Config {
+			timeout: Some(std::time::Duration::ZERO.into()),
+			..Default::default()
+		};
+		assert!(matches!(
+			config.validate(),
+			Err(crate::Error::ZeroBound("listen.timeout"))
+		));
+		// Embedders that map the config themselves, skipping validation, are refused too.
+		assert!(matches!(
+			config.server(),
+			Err(crate::Error::ZeroBound("listen.timeout"))
+		));
+		config.timeout = Some(crate::cli::Bound::NONE);
+		assert_eq!(config.resolved_timeout().unwrap(), None);
+		assert!(config.validate().is_ok());
+	}
 
 	/// The SETUP extensions are no setting: a file naming them is refused.
 	#[test]
@@ -772,6 +793,13 @@ mod tests {
 		assert_eq!(decoded.bind, expected);
 
 		assert!("relay.example.com:443:8443".parse::<Bind>().is_err());
+	}
+
+	#[test]
+	fn bind_host_resolves_dns() {
+		let addr = Bind::Host("localhost".to_string(), 0).resolve().unwrap();
+		assert!(addr.ip().is_loopback());
+		assert_eq!(addr.port(), 0);
 	}
 
 	#[test]
@@ -957,27 +985,34 @@ peers = "peers.toml"
 	}
 
 	/// The handshake deadline defaults on, from the parser and in code alike, and
-	/// `0s` turns it off.
+	/// `none` turns it off.
 	#[test]
 	fn timeout_defaults_and_disables() {
 		let secs = std::time::Duration::from_secs;
-		assert_eq!(Config::default().resolved_timeout(), Some(DEFAULT_TIMEOUT));
-		assert_eq!(config_from(["test"]).resolved_timeout(), Some(DEFAULT_TIMEOUT));
+		assert_eq!(Config::default().resolved_timeout().unwrap(), Some(DEFAULT_TIMEOUT));
+		assert_eq!(config_from(["test"]).resolved_timeout().unwrap(), Some(DEFAULT_TIMEOUT));
 		assert_eq!(
-			config_from(["test", "--listen-timeout", "3s"]).resolved_timeout(),
+			config_from(["test", "--listen-timeout", "3s"])
+				.resolved_timeout()
+				.unwrap(),
 			Some(secs(3))
 		);
-		assert_eq!(config_from(["test", "--listen-timeout", "0s"]).resolved_timeout(), None);
+		assert_eq!(
+			config_from(["test", "--listen-timeout", "none"])
+				.resolved_timeout()
+				.unwrap(),
+			None
+		);
 
 		let config: Config = toml::from_str(r#"timeout = "4s""#).expect("parse");
-		assert_eq!(config.resolved_timeout(), Some(secs(4)));
+		assert_eq!(config.resolved_timeout().unwrap(), Some(secs(4)));
 
 		// Past the clock's range is forever, not a panic on the first accept.
 		let config = Config {
 			timeout: Some((std::time::Duration::MAX).into()),
 			..Default::default()
 		};
-		assert_eq!(config.resolved_timeout(), None);
+		assert_eq!(config.resolved_timeout().unwrap(), None);
 	}
 }
 
@@ -989,14 +1024,16 @@ mod duration_tests {
 		Config,
 		timeout,
 		"--listen-timeout",
-		|c: &Config| c.resolved_timeout(),
-		|d: std::time::Duration| (!d.is_zero()).then_some(d)
+		// A zero, which once meant no deadline, is refused.
+		|c: &Config| c.resolved_timeout().map_err(|_| ()),
+		|value: std::time::Duration| if value.is_zero() { Err(()) } else { Ok(Some(value)) }
 	);
 }
 
 /// QUIC-LB settings for a listener, unset until a server ID is supplied.
 #[derive(Clone, Debug, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct LoadBalancer {
 	/// Server ID to embed in connection IDs for QUIC-LB compatibility.
 	/// If set, connection IDs will be derived semi-deterministically.

@@ -1,5 +1,6 @@
 //! Integration tests for the QUIC transport.
 
+use moq_net::frame::Frame;
 use std::time::Duration;
 
 /// A millisecond track: the frames written here carry timestamps.
@@ -117,12 +118,12 @@ async fn connect_test(config: ConnectTest<'_>) {
 		.create_track("video", timed())
 		.expect("failed to create track");
 
-	let mut group = track
-		.append_group(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap())
+	let group = track
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			payload,
+		))
 		.expect("failed to append group");
-	group
-		.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), payload)
-		.expect("failed to write frame");
 	group.finish().expect("failed to finish group");
 
 	let mut server_config = moq_tokio::listen::Config::default();
@@ -642,7 +643,7 @@ async fn quic_client_close_drains_finished_track() {
 	let mut server_config = moq_tokio::listen::Config::default();
 	server_config.bind = Some("127.0.0.1:0".parse().unwrap());
 	server_config.tls.generate = vec!["localhost".into()];
-	server_config.version = vec!["moq-lite-07-wip".parse().unwrap()];
+	server_config.version = vec!["moq-lite-07".parse().unwrap()];
 	let server = server_config.init(quic.clone()).expect("failed to init server");
 	let mut server = server.listen().await.expect("failed to listen");
 	let url: url::Url = format!("moqt://localhost:{}", server.local_addr().unwrap().port())
@@ -670,12 +671,12 @@ async fn quic_client_close_drains_finished_track() {
 
 			let mut config = moq_tokio::connect::Config::default();
 			config.tls.insecure = Some(true);
-			config.version = vec!["moq-lite-07-wip".parse().unwrap()];
-			config.tokens = vec!["connection".parse().unwrap(), "publish".parse().unwrap()];
+			config.version = vec!["moq-lite-07".parse().unwrap()];
 			config.bind = Some("127.0.0.1:0".parse().unwrap());
 			let client = config
 				.init(quic)
 				.expect("failed to init client")
+				.with_credentials(vec!["connection".parse().unwrap(), "publish".parse().unwrap()])
 				.with_publisher(origin.consume());
 			let (client, connection) = connect_once(client, url).await.expect("client connect failed");
 
@@ -683,14 +684,12 @@ async fn quic_client_close_drains_finished_track() {
 			while track.subscription().is_none() {
 				track.subscription_changed().await.expect("track closed");
 			}
-			let mut group = track
-				.append_group(
+			let group = track
+				.append_group(Frame::new(
 					moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-				)
+					payload,
+				))
 				.expect("failed to append group");
-			group
-				.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), payload)
-				.expect("failed to write frame");
 			group.finish().expect("failed to finish group");
 			let _track = track.finish().expect("failed to finish track");
 
@@ -815,7 +814,7 @@ async fn quic_client_close_drains_migrated_predecessor() {
 				.init(quic)
 				.expect("failed to init client")
 				.with_publisher(origin.consume());
-			let connection = client.connect(url).established().await.expect("client connect failed");
+			let connection = client.connect(url).await.expect("client connect failed");
 
 			while track.subscription().is_none() {
 				track.subscription_changed().await.expect("track closed");
@@ -830,14 +829,12 @@ async fn quic_client_close_drains_migrated_predecessor() {
 			}
 			migrated_tx.send(()).unwrap();
 
-			let mut group = track
-				.append_group(
+			let group = track
+				.append_group(Frame::new(
 					moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-				)
+					payload,
+				))
 				.expect("failed to append group");
-			group
-				.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), payload)
-				.expect("failed to write frame");
 			group.finish().expect("failed to finish group");
 			let _track = track.finish().expect("failed to finish track");
 
@@ -963,7 +960,7 @@ async fn quic_client_close_keeps_predecessor_handover() {
 				.init(quic)
 				.expect("failed to init client")
 				.with_publisher(origin.consume());
-			let connection = client.connect(url).established().await.expect("client connect failed");
+			let connection = client.connect(url).await.expect("client connect failed");
 
 			while track.subscription().is_none() {
 				track.subscription_changed().await.expect("track closed");
@@ -1168,7 +1165,7 @@ async fn connect_once(
 	client: moq_tokio::Client,
 	url: url::Url,
 ) -> moq_tokio::Result<(moq_tokio::Client, moq_tokio::Connection)> {
-	let connection = client.clone().with_reconnect(false).connect(url).established().await?;
+	let connection = client.clone().with_reconnect(false).connect(url).await?;
 	Ok((client, connection))
 }
 

@@ -1,11 +1,10 @@
-use std::time::Duration;
-
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
 
 use crate::protocol::validate_protocol;
 use crate::transport::WsTransport;
+use kuic::Side;
 use moq_net::transport::Address;
-use moq_quic::Side;
 use tokio_tungstenite::tungstenite;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
@@ -35,45 +34,6 @@ pub(crate) fn capped(session: &Config) -> tungstenite::protocol::WebSocketConfig
 		.read_buffer_size(crate::transport::READ_BUFFER)
 }
 
-/// WebSocket Pings, and how long the peer may go without sending a frame.
-///
-/// WebSocket has no built-in idle timeout: when the peer's host crashes
-/// or its network drops without sending a TCP FIN, the local socket
-/// stays "open" until OS-level TCP keepalive eventually probes - typically
-/// hours. Set this to send periodic Pings and close the session if no
-/// frame arrives within `timeout`.
-///
-/// Unlike a [`KeepAlive`](moq_net::transport::KeepAlive), which probes only a quiet
-/// peer and reports it stale first, this pings on a fixed cadence and only closes.
-#[derive(Debug, Clone, Copy)]
-#[non_exhaustive]
-pub struct Ping {
-	/// How often to send a Ping frame to the peer.
-	pub interval: Duration,
-
-	/// Close the session if no frame is received from the peer within this window.
-	/// Should be a small multiple of `interval` to tolerate transient drops; a session
-	/// refuses one no longer than `interval` with [`Error::InvalidConfig`].
-	pub timeout: Duration,
-}
-
-impl Ping {
-	/// Ping every `interval`, closing once `timeout` passes without a frame.
-	pub fn new(interval: Duration, timeout: Duration) -> Self {
-		Self { interval, timeout }
-	}
-}
-
-impl Default for Ping {
-	fn default() -> Self {
-		// Match the QUIC defaults used by moq-tokio: 5s ping, 30s deadline.
-		Self {
-			interval: Duration::from_secs(5),
-			timeout: Duration::from_secs(30),
-		}
-	}
-}
-
 /// Run a QMux session over a connection whose HTTP upgrade to WebSocket already
 /// finished.
 ///
@@ -87,7 +47,6 @@ impl Default for Ping {
 pub struct Upgraded<T> {
 	io: T,
 	alpn: String,
-	ping: Option<Ping>,
 	socket_stats: Option<crate::SharedSocketStats>,
 	session: Config,
 }
@@ -98,16 +57,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Upgraded<T> {
 		Self {
 			io,
 			alpn: alpn.to_string(),
-			ping: None,
 			socket_stats: None,
 			session: Config::default(),
 		}
-	}
-
-	/// Ping the peer and close on its silence, as [`Ping`] describes.
-	pub fn with_ping(mut self, ping: Ping) -> Self {
-		self.ping = Some(ping);
-		self
 	}
 
 	/// Use `config` for every session setting except the wire-format version
@@ -123,7 +75,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Upgraded<T> {
 	/// the socket itself. A server that kept a handle on the accepted connection
 	/// can attach it here and get the kernel's RTT (and, on Linux, delivery rate and byte counts)
 	/// instead of only QMux's own `QX_PING` measurement, and keep the kernel's unsent
-	/// queue to about one congestion window. See `TcpStats` (Linux and macOS).
+	/// queue to about one congestion window. See [`tcp::stats`](crate::tcp::stats).
 	pub fn with_socket_stats(mut self, stats: crate::SharedSocketStats) -> Self {
 		self.socket_stats = Some(stats);
 		self
@@ -136,17 +88,17 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Upgraded<T> {
 	/// arrived, so its stream and datagram limits are known. Fails when the subprotocol
 	/// names no QMux version, or with [`Error::HandshakeTimeout`] if the parameters never
 	/// arrive.
-	pub async fn connect(self) -> Result<(Session, Driver<WsTransport<WebSocketStream<T>>>), Error> {
+	pub async fn connect(self) -> Result<(Session, Driver<Transport<T>>), Error> {
 		self.start(Side::Client).await
 	}
 
 	/// Wrap as a server-side session once it is established, as with
 	/// [`connect`](Self::connect).
-	pub async fn accept(self) -> Result<(Session, Driver<WsTransport<WebSocketStream<T>>>), Error> {
+	pub async fn accept(self) -> Result<(Session, Driver<Transport<T>>), Error> {
 		self.start(Side::Server).await
 	}
 
-	async fn start(self, side: Side) -> Result<(Session, Driver<WsTransport<WebSocketStream<T>>>), Error> {
+	async fn start(self, side: Side) -> Result<(Session, Driver<Transport<T>>), Error> {
 		let (version, protocol) = alpn::parse(Some(&self.alpn))?;
 		let config = self.session.clone().with_negotiated(version, protocol);
 		// Before any bytes go out, so a bad config never reaches the peer.
@@ -160,13 +112,20 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Upgraded<T> {
 		if let Some(stats) = self.socket_stats {
 			transport = transport.with_socket_stats(stats);
 		}
-		let transport = match self.ping {
-			Some(ping) => transport.with_ping(ping)?,
-			None => transport,
-		};
-		Session::start(transport, side, config).await
+		transport.start(side, config, Transport).await
 	}
 }
+
+/// A WebSocket carrying a session over `T`, the transport an accepted or upgraded WebSocket
+/// session's [`Driver`] runs.
+pub struct Transport<T>(WsTransport<WebSocketStream<T>>);
+
+crate::transport::forward!(Transport<T>, AsyncRead + AsyncWrite + Unpin);
+
+/// The WebSocket a [`Client`] dialed, the transport its session's [`Driver`] runs.
+pub struct Dialed(WsTransport<WebSocketStream<MaybeTlsStream<TcpStream>>>);
+
+crate::transport::forward!(Dialed);
 
 /// A QMux client that opens a WebSocket and negotiates an application protocol.
 ///
@@ -182,7 +141,6 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Upgraded<T> {
 pub struct Client {
 	protocols: Vec<(String, Vec<Version>)>,
 	require_protocol: bool,
-	ping: Option<Ping>,
 	session: Config,
 	tls: Option<std::sync::Arc<rustls::ClientConfig>>,
 }
@@ -217,15 +175,6 @@ impl Client {
 		self
 	}
 
-	/// Send periodic Pings and close the session if the peer goes silent.
-	///
-	/// WebSocket has no built-in idle timeout, so without this a crashed peer
-	/// stays "connected" until OS-level TCP keepalive eventually probes.
-	pub fn with_ping(mut self, ping: Ping) -> Self {
-		self.ping = Some(ping);
-		self
-	}
-
 	/// Use `config` for every session setting except the wire-format version
 	/// and application protocol, which the handshake negotiates.
 	///
@@ -249,22 +198,13 @@ impl Client {
 
 	/// Connect to a WebSocket server, negotiating an advertised `(alpn, version)`, and
 	/// return the session once it is established.
-	pub async fn connect(
-		&self,
-		url: &str,
-	) -> Result<
-		(
-			Session,
-			Driver<WsTransport<WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>>>,
-		),
-		Error,
-	> {
+	pub async fn connect(&self, url: &str) -> Result<(Session, Driver<Dialed>), Error> {
 		use tungstenite::{client::IntoClientRequest, http};
 
 		for (a, _) in &self.protocols {
 			validate_protocol(a)?;
 		}
-		let deadline = self.session.handshake_deadline();
+		let deadline = self.session.handshake_deadline()?;
 
 		let mut request = url.into_client_request().map_err(Error::websocket)?;
 
@@ -314,7 +254,11 @@ impl Client {
 			return Err(Error::InvalidProtocol(negotiated.unwrap_or("<none>").to_string()));
 		}
 
-		let config = self.session.clone().with_negotiated(version, protocol).until(deadline);
+		let config = self
+			.session
+			.clone()
+			.with_negotiated(version, protocol)
+			.until(deadline)?;
 		let tcp = match ws_stream.get_ref() {
 			MaybeTlsStream::Plain(tcp) => Some(tcp),
 			MaybeTlsStream::Rustls(tls) => Some(tls.get_ref().0),
@@ -325,11 +269,7 @@ impl Client {
 		if let Some(stats) = socket_stats {
 			transport = transport.with_socket_stats(stats);
 		}
-		let transport = match self.ping {
-			Some(ping) => transport.with_ping(ping)?,
-			None => transport,
-		};
-		Session::start(transport, Side::Client, config).await
+		transport.start(Side::Client, config, Dialed).await
 	}
 }
 
@@ -365,7 +305,6 @@ fn platform_tls() -> Result<std::sync::Arc<rustls::ClientConfig>, Error> {
 pub struct Server {
 	protocols: Vec<(String, Vec<Version>)>,
 	require_protocol: bool,
-	ping: Option<Ping>,
 	session: Config,
 }
 
@@ -400,15 +339,6 @@ impl Server {
 		self
 	}
 
-	/// Send periodic Pings and close the session if the peer goes silent.
-	///
-	/// WebSocket has no built-in idle timeout, so without this a crashed peer
-	/// stays "connected" until OS-level TCP keepalive eventually probes.
-	pub fn with_ping(mut self, ping: Ping) -> Self {
-		self.ping = Some(ping);
-		self
-	}
-
 	/// Use `config` for every session setting except the wire-format version
 	/// and application protocol, which the handshake negotiates.
 	///
@@ -429,14 +359,14 @@ impl Server {
 	pub async fn accept<T: AsyncRead + AsyncWrite + Unpin>(
 		&self,
 		socket: T,
-	) -> Result<(Session, Driver<WsTransport<WebSocketStream<T>>>), Error> {
+	) -> Result<(Session, Driver<Transport<T>>), Error> {
 		use std::sync::{Arc, Mutex};
 		use tungstenite::{handshake::server, http};
 
 		for (a, _) in &self.protocols {
 			validate_protocol(a)?;
 		}
-		let deadline = self.session.handshake_deadline();
+		let deadline = self.session.handshake_deadline()?;
 
 		// The version and protocol picked, or why the session config refuses them
 		type Negotiated = Result<(Version, Option<String>), Error>;
@@ -446,12 +376,8 @@ impl Server {
 		let require_protocol = self.require_protocol;
 		let session = self.session.clone();
 
-		#[expect(
-			clippy::result_large_err,
-			reason = "tungstenite's handshake callback fixes the error type"
-		)]
 		let callback = move |req: &server::Request,
-		               mut response: server::Response|
+		                     mut response: server::Response|
 		      -> Result<server::Response, server::ErrorResponse> {
 			let header_protocols: Vec<&str> = req
 				.headers()
@@ -519,20 +445,59 @@ impl Server {
 			(Ok(_), None) => unreachable!("an upgrade completes only once the callback negotiated"),
 		};
 
-		let config = self.session.clone().with_negotiated(version, protocol).until(deadline);
-		let transport = WsTransport::new(ws, Address::Uri);
-		let transport = match self.ping {
-			Some(ping) => transport.with_ping(ping)?,
-			None => transport,
-		};
-		Session::start(transport, Side::Server, config).await
+		let config = self
+			.session
+			.clone()
+			.with_negotiated(version, protocol)
+			.until(deadline)?;
+		WsTransport::new(ws, Address::Uri)
+			.start(Side::Server, config, Transport)
+			.await
 	}
 }
 
 #[cfg(test)]
 mod tests {
+	use std::time::Duration;
+
 	use super::*;
 	use tokio::io::AsyncWriteExt;
+
+	#[tokio::test(start_paused = true)]
+	async fn upgraded_draft00_websocket_uses_the_updated_ping_interval() {
+		use futures::{SinkExt, StreamExt};
+		use tungstenite::{Message, protocol::Role};
+
+		for initial in [None, Some(Duration::from_secs(30))] {
+			let (client, raw) = tokio::io::duplex(64 * 1024);
+			let mut config = Config::new(Version::QMux00);
+			config.idle_timeout = None;
+			config.limits.ping_interval = initial;
+			let client = Upgraded::new(client, "qmux-00").with_session_config(config);
+			let (client, mut raw) = tokio::join!(client.connect(), async {
+				let mut raw = WebSocketStream::from_raw_socket(raw, Role::Server, None).await;
+				// Both sides use the same transport parameters on draft-00.
+				let params = raw.next().await.unwrap().unwrap();
+				assert!(matches!(params, Message::Binary(_)));
+				raw.send(params).await.unwrap();
+				raw
+			});
+			let (client, driver) = client.unwrap();
+			let driver = tokio::spawn(driver);
+			tokio::task::yield_now().await;
+
+			let mut limits = kuic::Limits::default();
+			limits.ping_interval = Some(Duration::from_secs(1));
+			client.set_limits(limits).unwrap();
+			let message = kio::clock::timeout(Duration::from_secs(2), raw.next())
+				.await
+				.expect("updated WebSocket Ping deadline")
+				.unwrap()
+				.unwrap();
+			assert!(matches!(message, Message::Ping(_)));
+			driver.abort();
+		}
+	}
 
 	/// A WebSocket over loopback TCP counts the kernel's bytes: at least the payload each way,
 	/// read once the session ends and its driver publishes the last count. It waits on the

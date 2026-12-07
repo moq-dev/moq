@@ -2,7 +2,7 @@
  * Replays the recorded traces through the player's consumer and ring, and writes each row the way
  * `driver.ts` writes a browser row, so `analyze.ts` reduces both alike.
  *
- * The player half is `js/watch/src/audio/replay.ts`: the real container consumer and ring on a
+ * The player half is `js/watch/src/audio/replay.test-util.ts`: the real container consumer and ring on a
  * simulated clock, at the delay a real `Sync` resolves from the playout target it measures. This half
  * reads its quanta through the same classifier the page's output tap runs, and samples the ring
  * every 250 ms of simulated time, as the probe samples a page. Every profile is the trace's name at
@@ -82,7 +82,7 @@ if (values.list) {
 const out = values.out as string;
 
 // Loaded only to play: listing runs before `run.sh` has installed the workspace the player needs.
-const { replay } = await import("../../../../js/watch/src/audio/replay.ts");
+const { replay } = await import("../../../../js/watch/src/audio/replay.test-util.ts");
 
 /** What a sample reads from the latest quantum. */
 interface Reading {

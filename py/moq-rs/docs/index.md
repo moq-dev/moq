@@ -124,6 +124,9 @@ whose ceilings summed ask the peer to probe for more.
    Producer
    Encoder
    Consumer
+   Codec
+   EncoderInput
+   SampleFormat
 ```
 
 ```{eval-rst}
@@ -136,6 +139,14 @@ whose ceilings summed ask the peer to probe for more.
    Producer
    Encoder
    Consumer
+   DecodedFrame
+   Codec
+   PixelFormat
+   FrameRate
+   EncoderInput
+   EncoderOutput
+   Backend
+   Surface
 ```
 
 ## Media
@@ -204,6 +215,7 @@ broadcast, and producers advertise it in the catalog.
    AnnounceEvent
    AnnounceEventPresent
    AnnounceEventAbsent
+   AnnounceEventUnknown
 ```
 
 ## Data types
@@ -228,23 +240,16 @@ Rust side ([`moq-ffi`](https://crates.io/crates/moq-ffi)).
    media.Video
    media.VideoHint
    media.VideoProperties
-   VideoCodec
-   VideoPixelFormat
-   video.FrameRate
-   VideoEncoderInput
-   VideoEncoderOutput
-   VideoEncoderKind
    media.Dimensions
    media.Audio
-   AudioCodec
    media.AudioFormat
-   AudioEncoderInput
    Subscription
    TrackInfo
    TrackRefresh
    FetchGroupOptions
    RouteInfo
    Identity
+   StableIdentity
    ConnectionStats
 ```
 
@@ -261,6 +266,8 @@ Rust side ([`moq-ffi`](https://crates.io/crates/moq-ffi)).
    is_auth
    is_shutdown
    protocol_error
+   retry
+   Retry
    log_level
 ```
 

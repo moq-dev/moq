@@ -18,6 +18,7 @@ use crate::path_routes::{DEBOUNCE, HOLD, lite07};
 use crate::route_change::{payload, produce_origin, timed};
 use crate::support;
 use crate::support::EveryRange;
+use moq_net::frame::Frame;
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -153,21 +154,20 @@ impl Feed {
 	async fn run(&mut self, count: u64) {
 		for _ in 0..count {
 			let index = self.written.len() as u64;
-			if index.is_multiple_of(FRAMES) {
-				if let Some(group) = self.group.take() {
-					group.finish().unwrap();
-				}
-				self.group = Some(
-					self.track
-						.append_group(Timestamp::from_millis(index / FRAMES).unwrap())
-						.unwrap(),
-				);
-			}
-			let group = self.group.as_mut().unwrap();
 			let timestamp = Timestamp::from_millis(index * self.step.as_millis() as u64).unwrap();
-			group
-				.write_frame(timestamp, payload(index / FRAMES, index % FRAMES))
-				.unwrap();
+			let frame = payload(index / FRAMES, index % FRAMES);
+			match self.group.as_mut() {
+				Some(group) if !index.is_multiple_of(FRAMES) => {
+					group.write_frame(Frame::new(timestamp, frame)).unwrap()
+				}
+				_ => {
+					if let Some(group) = self.group.take() {
+						group.finish().unwrap();
+					}
+					// Each group starts at its first frame.
+					self.group = Some(self.track.append_group(Frame::new(timestamp, frame)).unwrap());
+				}
+			}
 			self.written
 				.push(kio::clock::now().saturating_duration_since(self.start));
 			kio::clock::sleep(self.step).await;
@@ -365,8 +365,8 @@ fn delta(before: &BTreeMap<String, u64>, after: &BTreeMap<String, u64>) -> BTree
 
 /// Close a session at both ends, as a dropped connection does.
 fn cut(pair: &MockPair) {
-	pair.server.abort(Error::Cancel);
-	pair.client.abort(Error::Cancel);
+	pair.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+	pair.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 }
 
 /// How long the moves in [`next_hop_moves_keep_a_live_reader`] take to land: past the new
@@ -925,46 +925,6 @@ async fn a_move_overlaps_the_routes_until_the_new_one_delivers() {
 	}
 }
 
-/// Pins a duplicate subscription, a decision on moq-dev/moq#8881. A worker `W` claims
-/// `pool` and answers a request for `pool/p` with the exact route, under the claim's
-/// identity; `R` pulls `W`, and `E1`, `E2`, and `E3` pull `R`. `E1` asks for `pool/p`
-/// through the claim, a request naming `W`'s route at depth 1; once the answer's route
-/// arrives, `E1` moves onto it, now naming depth 2, and `R` serves that from another front,
-/// which asks `W` again: one Identity and track, two subscriptions on the one link,
-/// differing only in depth, and `E2` and `E3`, asking after the answer, join the second.
-///
-/// `W` sends the route and its answer to the first subscription at once, on two streams,
-/// and `R` may read either first. When the route wins, the move lands before the first
-/// copy delivers anything, and the first closes at once. When the answer wins, the first
-/// copy is spliced, and like any move's overlap it closes once the new copy delivers a
-/// group the reader lacks, here `W`'s next. Either way one stays open. A fix serves both
-/// depths from one subscription, so the move costs none.
-#[kio::test]
-async fn residual_two_depths_of_one_claim_subscribe_twice() {
-	use crate::claim_continues::{Worker, settle};
-	let links = Links::new();
-	let worker = Worker::new(1, "pool", "w");
-	let [r, e1, e2, e3] = [2, 3, 4, 5].map(produce_origin);
-	let _w_r = links.link("w-r", &worker.origin, &r, 1).await;
-	let _r_e1 = links.link("r-e1", &r, &e1, 1).await;
-	let _r_e2 = links.link("r-e2", &r, &e2, 1).await;
-	let _r_e3 = links.link("r-e3", &r, &e3, 1).await;
-	settle().await;
-	let mut subscribed = Vec::new();
-	for node in [&e1, &e2, &e3] {
-		let broadcast = node.consume().request("pool/p", None).await.unwrap();
-		subscribed.push(broadcast.track("video").unwrap().subscribe(None).await.unwrap());
-		settle().await;
-		assert_eq!(links.subscriptions()["w-r"], 2, "{:?}", links.subscriptions());
-		assert!(links.open()["w-r"] <= 2, "{:?}", links.open());
-	}
-	worker.write();
-	settle().await;
-	assert_eq!(links.subscriptions()["w-r"], 2, "{:?}", links.subscriptions());
-	assert_eq!(links.open()["w-r"], 1, "the first closed: {:?}", links.open());
-	assert_eq!(worker.served(), 1);
-}
-
 /// `P` publishes `live` through `X` to `A` and through `Y` to `B`, and through `C` to
 /// both at a higher cost. `A` and `B` link to each other cheaply, at 50 ms each way, so
 /// each prefers the other's route over `C`'s. Two unrelated links close at once, `X`'s to
@@ -1142,7 +1102,8 @@ async fn a_track_released_while_announced_ends_every_reader() {
 	let mut at_p = reader(&p, "live", start).await;
 	let mut at_r = reader(&r, "live", start).await;
 	feed.run(2 * FRAMES).await;
-	track.abort(Error::Dropped).unwrap();
+	// The feed holds a clone, so the track drops only once both are gone.
+	drop((feed, track));
 	kio::clock::sleep(Duration::from_secs(1)).await;
 	let ended =
 		|rx: &mut mpsc::UnboundedReceiver<Got>| std::iter::from_fn(|| rx.try_recv().ok()).find_map(|got| got.err());

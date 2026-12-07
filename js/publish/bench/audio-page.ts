@@ -123,7 +123,7 @@ async function measure(tracks: number, seconds: number, onDemand: boolean) {
 				);
 		}
 		const joining = performance.now();
-		const net = broadcast.net.peek();
+		const net = broadcast.out.active.peek();
 		if (!net) throw new Error("missing broadcast");
 		for (const encoder of encoders)
 			subscribers.push(

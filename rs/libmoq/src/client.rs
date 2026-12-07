@@ -10,6 +10,8 @@ use crate::{Error, ffi, moq_client_config};
 #[derive(Clone, Default)]
 pub struct Config {
 	pub connect: moq_tokio::connect::Config,
+	/// The tokens every dial presents.
+	pub tokens: Vec<moq_net::auth::Token>,
 	pub quic: moq_tokio::quic::Config,
 	/// Dial once rather than redialing after the transport drops.
 	pub once: bool,
@@ -37,11 +39,12 @@ pub struct Quic<'a> {
 
 impl Quic<'_> {
 	pub fn parse(self) -> Result<moq_tokio::quic::Config, Error> {
-		let micros = |us: u64| std::time::Duration::from_micros(us).into();
+		let micros = std::time::Duration::from_micros;
 		let mut quic = moq_tokio::quic::Config::default();
 		quic.max_streams = self.max_streams;
-		quic.idle_timeout = self.idle_timeout_us.map(micros);
-		quic.ping_interval = self.ping_interval_us.map(micros);
+		// The C ABI spells "none" and "derive" as zero, which moq-tokio refuses.
+		quic.idle_timeout = self.idle_timeout_us.map(|us| (us > 0).then(|| micros(us)).into());
+		quic.ping_interval = self.ping_interval_us.filter(|&us| us > 0).map(|us| micros(us).into());
 		quic.gso = self.gso;
 		quic.mtu_discovery = self.mtu_discovery;
 		if let Some(algorithm) = self.congestion_control {
@@ -105,7 +108,7 @@ pub unsafe fn parse_client(config: Option<&moq_client_config>) -> Result<Config,
 		out.connect.version = parse_versions(&versions)?;
 	}
 	out.once = config.once;
-	out.connect.tokens = unsafe { ffi::parse_strings(config.tokens, config.tokens_len)? }
+	out.tokens = unsafe { ffi::parse_strings(config.tokens, config.tokens_len)? }
 		.into_iter()
 		.map(|token| {
 			token
@@ -122,7 +125,10 @@ pub unsafe fn parse_client(config: Option<&moq_client_config>) -> Result<Config,
 		out.connect.bind = Some(addr);
 	}
 	if config.has_connect_timeout {
-		out.connect.timeout = Some((std::time::Duration::from_micros(config.connect_timeout_us)).into());
+		// The C ABI spells "wait forever" as zero, which moq-tokio refuses.
+		let timeout =
+			(config.connect_timeout_us > 0).then(|| std::time::Duration::from_micros(config.connect_timeout_us));
+		out.connect.timeout = Some(timeout.into());
 	}
 	if config.has_failover_delay {
 		out.connect.race = Some((std::time::Duration::from_micros(config.failover_delay_us)).into());

@@ -12,10 +12,8 @@ use moq_net::Timestamp;
 /// timestamp on the contract that the caller delivers the bytes at the time the
 /// stamp asserts. That matters most for MPEG-TS, where the byte stream itself
 /// carries no per-frame timing: [`ts::Export`](crate::container::ts::Export)
-/// slices its output on the PCR grid and stamps each slice at its slot boundary,
-/// and a caller that drains them on arrival collapses the clock into position
-/// clusters no downstream stage can repair. (With a delay, the TS export already
-/// hands each slice over at its time, on a clock that follows the source's.)
+/// stamps each run at its position on the PCR grid. With a delay, the TS export
+/// already hands each run over at its time on a clock that follows the source's.
 /// "Deliver" is up to the transport: a paced sink sleeps until the returned
 /// instant before writing, while a transport with receiver-side buffering (e.g.
 /// SRT's TSBPD) stamps the payload with it and sends immediately.
@@ -24,7 +22,7 @@ use moq_net::Timestamp;
 /// clock, where `base`'s media time and `anchor`'s wall instant were pinned to
 /// each other at the last re-anchor. Offsets are computed in nanoseconds, so the
 /// frames may change [`Timescale`](moq_net::Timescale) mid-stream: each exporter
-/// picks its own, and the TS one stamps grid boundaries in microseconds whatever
+/// picks its own, and the TS one stamps runs in microseconds whatever
 /// scale the source's frames carry.
 ///
 /// When `send_at` would lead `now` by more than the configured

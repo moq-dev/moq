@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 // biome-ignore lint/style/noRestrictedImports: a host task that bypasses the installed Manual clock.
 import { setTimeout as hostTimeout } from "node:timers/promises";
 import {
+	Clock,
 	Duration,
 	Elapsed,
 	type Installed,
@@ -119,6 +120,18 @@ test("wall time round-trips Unix milliseconds exactly", () => {
 	expect(() => Wall.unixMillis(Number.NaN)).toThrow(RangeError);
 });
 
+test("a captured clock keeps reading the clock installed when it was captured", async () => {
+	const first = manual();
+	const captured = Clock.current();
+	const second = manual();
+	await second.advance(Duration.millis(5));
+	expect(ns(captured.now())).toBe(0);
+	await first.advance(Duration.millis(2));
+	expect(ns(captured.now())).toBe(2_000_000);
+	for (const installed of installs.splice(0).reverse()) installed.close();
+	expect(ns(captured.now())).toBe(2_000_000);
+});
+
 test("manual reads and wall corrections share a clock without inventing elapsed time", () => {
 	const clock = manual();
 	expect(ns(now())).toBe(0);
@@ -133,6 +146,17 @@ test("manual reads and wall corrections share a clock without inventing elapsed 
 	expect(ns(clock.now())).toBe(6_000_000);
 	expect(ms(clock.wall())).toBe(START + 1001);
 	expect(ms(origin())).toBe(START + 1000 - 5);
+});
+
+test("a manual suspend moves only wall time, leaving the origin", () => {
+	const clock = manual();
+	clock.jump(Duration.millis(5));
+	clock.suspend(Duration.secs(3600));
+	expect(ns(now())).toBe(5_000_000);
+	expect(ms(wall())).toBe(START + 5 + 3_600_000);
+	expect(ms(origin())).toBe(START);
+	clock.jump(Duration.millis(1));
+	expect(ms(wall())).toBe(START + 6 + 3_600_000);
 });
 
 test("many small advances move wall time by their combined duration", () => {

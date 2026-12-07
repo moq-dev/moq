@@ -10,7 +10,7 @@
  * @module
  */
 import { Duration } from "@moq/clock";
-import { Connection, Error as MoqError } from "@moq/net";
+import { Connection, Errors as MoqError } from "@moq/net";
 import type { CloseState } from "./contract";
 
 /** Dial `relay` with a refused token and resolve with how the session closed. */

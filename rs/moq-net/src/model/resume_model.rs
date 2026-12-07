@@ -9,6 +9,7 @@
 //!
 //! `MOQ_RESUME_SEED` and `MOQ_RESUME_CASES` pick the cases; nightly sweeps a fresh seed.
 
+use crate::frame::Frame;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -31,7 +32,7 @@ const IDENTITIES: usize = 2;
 const READERS: usize = 4;
 const PATH: &str = "room/alice";
 /// A budget spanning about three groups.
-const SHORT: Duration = Duration::from_millis(30);
+const SHORT: Duration = Duration::from_millis(3);
 
 fn frames(group: u64) -> usize {
 	1 + (group % 3) as usize
@@ -450,7 +451,7 @@ impl Model {
 			..Default::default()
 		};
 		let (origin, driver) = Producer::new(origin);
-		kio::clock::sim::spawn(crate::time::run(driver));
+		kio::clock::sim::spawn(crate::clock::run(driver));
 		Self {
 			consumer: origin.consume(),
 			origin,
@@ -490,11 +491,11 @@ impl Model {
 				}
 				let parts = copy.groups.get_mut(&group).map(Vec::as_mut_slice).unwrap_or_default();
 				for writer in parts.iter_mut().filter_map(|part| part.writer.take()) {
-					let _ = writer.abort(Error::Stream(GIVE_UP));
+					let _ = writer.handle().abort(Error::Stream(GIVE_UP));
 				}
 				// A fetched tail is not the live feed's: the feed reports the group dropped.
 				if !parts.iter().any(|part| part.from == 0) {
-					copy.track.drop_groups(group..group + 1, GIVE_UP);
+					copy.track.drop_groups(group..group + 1);
 				}
 				publisher.given_up.insert(group);
 			}
@@ -596,7 +597,7 @@ impl Model {
 		copy.serving.abort();
 		for part in copy.groups.into_values().flatten() {
 			if let Some(writer) = part.writer {
-				let _ = writer.abort(route_failure());
+				let _ = writer.handle().abort(route_failure());
 			}
 		}
 		let _ = copy.track.abort(route_failure());
@@ -652,7 +653,7 @@ impl Model {
 		}
 		let parts = copy.groups.entry(group).or_default();
 		if !parts.iter().any(|part| part.from == 0)
-			&& let Ok(writer) = copy.track.create_group(group::Info { start: group })
+			&& let Ok(writer) = copy.track.create_empty(group::Info { start: group })
 		{
 			parts.push(Part {
 				from: 0,
@@ -677,8 +678,10 @@ impl Model {
 		for part in parts.iter_mut() {
 			let Some(writer) = &mut part.writer else { continue };
 			while part.written < until {
-				let at = Timestamp::from_millis(group * 10 + part.written as u64).unwrap();
-				writer.write_frame(at, payload(identity, group, part.written)).unwrap();
+				let at = Timestamp::from_millis(group).unwrap();
+				writer
+					.write_frame(Frame::new(at, payload(identity, group, part.written)))
+					.unwrap();
 				part.written += 1;
 			}
 			if part.written == frames(group) {
@@ -696,7 +699,7 @@ impl Model {
 		let mut filled = false;
 		for identity in 0..IDENTITIES {
 			for slot in 0..SLOTS {
-				while let Some(Poll::Ready(Ok(fill))) = self.identities[identity].routes[slot]
+				while let Some(Poll::Ready(Ok(Some(fill)))) = self.identities[identity].routes[slot]
 					.as_ref()
 					.map(|copy| copy.fills.poll_requested_fill(&kio::Waiter::noop()))
 				{
@@ -711,7 +714,7 @@ impl Model {
 						if copy.given_up.contains(&group) {
 							fill.refuse_groups(group..group + 1, Error::Stream(GIVE_UP));
 						} else if written == 0 || written < from || held.into_iter().any(|part| part.from <= from) {
-							fill.refuse_groups(group..group + 1, Error::NotFound);
+							fill.refuse_groups(group..group + 1, Error::Stream(StreamError::NotFound));
 						} else if let Ok(Some(writer)) = fill.accept(group, None) {
 							// The fill starts at the frame its readers want, which may not exist yet.
 							copy.groups.entry(group).or_default().push(Part {
@@ -723,7 +726,7 @@ impl Model {
 						}
 					}
 					if end > GROUPS {
-						fill.refuse_groups(GROUPS.max(start)..end, Error::NotFound);
+						fill.refuse_groups(GROUPS.max(start)..end, Error::Stream(StreamError::NotFound));
 					}
 				}
 			}
@@ -842,6 +845,10 @@ impl Model {
 							index,
 							format!("group {key} out of order after {:?}", reader.handed),
 						));
+					}
+					// A gap is a group the reader will not return.
+					if matches!(reader.cursor, Some(Cursor::Ordered(_))) && reader.dropped.contains(&key) {
+						return Err(fail(index, format!("group {key} handed out after its gap")));
 					}
 					// Only an arrival cursor says where its range resolved.
 					let resolved = match reader.cursor.as_mut().unwrap() {
@@ -1104,6 +1111,8 @@ impl Model {
 			.collect();
 		if reader.spec.ordered {
 			owed.retain(|group| before.is_none_or(|before| *group > before));
+			// What it returned as a gap it never returns, even once a later route carries it.
+			owed.retain(|group| !reader.dropped.contains(group));
 		}
 		match reader.end {
 			Some(Ok(())) => owed.retain(|group| reader.carried.contains(group)),
@@ -1230,6 +1239,30 @@ fn regressions() {
 		drops,
 	};
 	let cases = [
+		// An ordered read that returned group 0 as a gap, once its only route gave it up,
+		// never returns it, though a route that comes up later carries it.
+		Case {
+			ops: vec![
+				Op::Join {
+					reader: 0,
+					spec: spec(true, Budget::Hour, None, false),
+				},
+				Op::GiveUp {
+					identity: 0,
+					slot: 0,
+					group: 0,
+				},
+				Op::Up { identity: 0, slot: 1 },
+				Op::Write {
+					identity: 0,
+					slot: 1,
+					group: None,
+					frames: 1,
+				},
+				Op::Down { identity: 0, slot: 0 },
+			],
+			finish: false,
+		},
 		// Draining the replaced copies once the track finishes leaves the serving copy's
 		// budget alone, so a short-budget read ends after its route flaps back.
 		Case {

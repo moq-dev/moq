@@ -26,7 +26,10 @@ dropping it).
   roughly the patch's length, so keep an upper bound (the last exact size
   plus each patch's length, with the separator slack the implementer
   derives) and serialize exactly only when the bound crosses the limit,
-  resetting the bound to the exact size. Test a patch sequence that crosses
-  the limit only through accumulation.
+  resetting the bound to the exact size. Bound each patch by its compact
+  re-serialized length, not its raw bytes: without `arbitrary_precision`,
+  `1e9` re-serializes as `1000000000.0`, so raw lengths undercount. Test a
+  patch sequence that crosses the limit only through accumulation, and one
+  with exponent-form numbers such as `[1e9,1e15]` (found re-reviewing [moq-dev/moq#9723](https://github.com/moq-dev/moq/pull/9723)).
 
 Public API: none. Wire: none.

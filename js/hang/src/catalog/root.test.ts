@@ -229,8 +229,8 @@ test("a rendition without a track name subscribes to its ID", () => {
 	const video = parsed.video?.renditions.hd;
 	const audio = parsed.audio?.renditions.en;
 	if (!video || !audio) throw new Error("missing rendition");
-	expect(track("hd", video)).toBe("hd");
-	expect(track("en", audio)).toBe("en");
+	expect(track(video, "hd")).toBe("hd");
+	expect(track(audio, "en")).toBe("en");
 	expect(JSON.stringify(parsed)).not.toContain('"track"');
 });
 
@@ -247,7 +247,7 @@ test("one track name in two broadcasts keeps both renditions", () => {
 	for (const id of ["left", "right"]) {
 		const config = parsed.video?.renditions[id];
 		if (!config) throw new Error(`missing ${id}`);
-		expect(track(id, config)).toBe("video");
+		expect(track(config, id)).toBe("video");
 		expect(config.broadcast as string).toBe(id);
 	}
 	expect(RootSchema.parse(JSON.parse(JSON.stringify(parsed)))).toEqual(parsed);

@@ -12,7 +12,7 @@ import type { Charge, Pool } from "./cache.ts";
 import type * as datagram from "./datagram.ts";
 import type { Delivered, Judged } from "./delivered.ts";
 import type { Edit, Prefs, Subscriptions } from "./demand.ts";
-import { StreamCode, StreamError, toStreamCode } from "./error.ts";
+import { NotFound, StreamCode, StreamError, toStreamCode } from "./error.ts";
 import type { Consumer as FrameConsumer } from "./frame.ts";
 import type { Frame, Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import { isAnonymous, type WireRoute } from "./hop.ts";
@@ -116,6 +116,11 @@ export function presented(
 ): Map<Path.Valid, Advertised> {
 	const { root = Path.empty(), keepAbove = false, shows = () => true } = options;
 	const out = new Map<Path.Valid, Advertised>();
+	// Hashed on the absolute path requested, as a request for it resolves. A prefix that is
+	// valid alone but too deep under the root can name no broadcast, so nothing lands on it.
+	// The wire also counts escaped `/`s while the previous release lives, which a request checks.
+	const at = Path.tryJoin(root, prefix);
+	if (at === undefined || Path.check(at) !== undefined) return out;
 	// Every claim covering the prefix, as a request through the prefix resolves: the most specific
 	// tier, ranked across the prefixes its claims are filed at, each by its absolute filing.
 	const covering: Filed<Advertised>[] = [];
@@ -142,9 +147,8 @@ export function presented(
 		const best = suffix !== null ? firstEligible(candidates, (candidate) => shows(candidate, covered)) : undefined;
 		if (suffix !== null && best) out.set(suffix, best);
 	}
-	// Hashed on the absolute path requested, as a request for it resolves. A broadcast published
-	// above that path serves only its own, so a tier-mate that serves the path ranks ahead of it.
-	const at = Path.join(root, prefix);
+	// A broadcast published above the requested path serves only its own, so a tier-mate that
+	// serves the path ranks ahead of it.
 	const best = bestOfTier(at, covering, { serves: (entry) => !entry.candidate.exact || entry.prefix === at });
 	if (best) {
 		const snap = best.candidate;
@@ -338,35 +342,70 @@ export function cutRun<R extends Run>(runs: R[], start: bigint, end: bigint): vo
 /**
  * Why a group key will not be delivered. Mirrors the Rust `track::Hole`.
  *
- * lite-07 distinguishes skips by `SUBSCRIBE_DROP` with `Error Code = SKIP` (`0x3a`);
- * earlier versions carry other drop codes on `SUBSCRIBE_DROP`.
+ * - `skip`: never produced, as the publisher declared: permanent, and it ends no reader.
+ * - `drop`: absent, not found: not permanent, so a later fill or failover may still find it.
+ * - `old`: judged stale under `maxAge`, so only a reader no wider settles on it.
+ *
+ * A track stores no other reason: a group's own failure is the copy's, never the track's.
  */
 export interface Hole {
-	/** The error a reader waiting on the key ends with: NOT_FOUND for a skip. */
-	error: Error;
-	/** Never produced, such as a skipped sequence number: final, and it ends no reader. */
-	skip?: boolean;
+	/** Which verdict it is. */
+	reason: "skip" | "drop" | "old";
 	/**
-	 * The budget in milliseconds a staleness verdict was judged under, undefined for a drop that
-	 * does not depend on it. Only a widening past it reverses the verdict.
+	 * For `old`: the budget in milliseconds the staleness verdict was judged under. Only a widening
+	 * past it reverses the verdict. Undefined for an `old` a publisher reached without a budget of
+	 * its own, such as a group that landed below where its reader had read, which the publisher
+	 * names under the narrowest budget its live ranges ask.
 	 */
-	stale?: number;
+	maxAge?: number;
 	/**
-	 * The exclusive group end the upstream subscription judged a stale verdict within, undefined
-	 * when it followed the live edge or its end is not known to be the one it judged under. A
-	 * reader capped at the same end reads the groups the verdict rests on, so it settles on it.
+	 * For `old`: the exclusive group end the upstream subscription judged the verdict within,
+	 * undefined when it followed the live edge or its end is not known to be the one it judged under.
+	 * A reader capped at the same end reads the groups the verdict rests on, so it settles on it.
 	 */
 	cap?: bigint;
 }
 
-/** A key never produced; see {@link Hole.skip}. */
+/** A key never produced; see {@link Hole}. */
 export function skipHole(): Hole {
-	return { error: new StreamError(StreamCode.NotFound, { message: "group never produced" }), skip: true };
+	return { reason: "skip" };
+}
+
+/** A key not found, which a later fill or failover may still find; see {@link Hole}. */
+export function dropHole(): Hole {
+	return { reason: "drop" };
 }
 
 /** A group judged stale under `budget` milliseconds, within the exclusive group end `cap` when it has one. */
 export function staleHole(budget: number, cap?: bigint): Hole {
-	return { error: new StreamError(StreamCode.Old, { message: "group is past the budget" }), stale: budget, cap };
+	return { reason: "old", maxAge: budget, cap };
+}
+
+/**
+ * The verdict a reader's own refusal or failure with `error` reaches: `old` for a superseded
+ * group, `skip` for one never produced, else not found. Mirrors the Rust `Hole::missed`.
+ */
+export function holeOf(error: Error): Hole {
+	switch (toStreamCode(error)) {
+		case StreamCode.Old:
+			return { reason: "old" };
+		case StreamCode.Skip:
+			return skipHole();
+		default:
+			return dropHole();
+	}
+}
+
+/** The error a reader waiting on a key given up as `hole` ends with: a key never produced is simply not found. */
+export function holeError(hole: Hole): Error {
+	switch (hole.reason) {
+		case "skip":
+			return new StreamError(StreamCode.NotFound, { message: "group never produced" });
+		case "drop":
+			return new NotFound("group");
+		case "old":
+			return new StreamError(StreamCode.Old, { message: "group is past the budget" });
+	}
 }
 
 /** The groups a reader reads, and the exclusive end it stops at; undefined before its ranges resolve. */
@@ -382,8 +421,8 @@ export type Coverage = { runs: readonly Run[]; cap?: bigint } | undefined;
  * whose budget varies by group is held to its widest. Mirrors the Rust `settles`.
  */
 export function settles(run: Run & Hole, budget: Budget, coverage: Coverage): boolean {
-	if (run.stale === undefined) return true;
-	if ((budget.isUniform() ? budget.at(run.start) : budget.widest()) > run.stale) return false;
+	if (run.maxAge === undefined) return true;
+	if ((budget.isUniform() ? budget.at(run.start) : budget.widest()) > run.maxAge) return false;
 	if (coverage === undefined) return false;
 	const { cap } = coverage;
 	if (cap !== undefined && run.cap !== cap) return false;
@@ -400,6 +439,8 @@ export interface DropRun extends Run, Hole {
 	received?: boolean;
 	/** The reader's own fill refused it: a verdict for it whatever it reads, until it widens. */
 	own?: boolean;
+	/** The fill's original error, which its fetch caller reads. */
+	refusal?: Error;
 }
 
 /** A group a subscriber holds unread, and whether it is whole from the frame asked. */
@@ -421,10 +462,10 @@ export interface Opening {
 /** Whether two runs say the same thing, so they may merge. */
 export function sameHole(a: DropRun, b: DropRun): boolean {
 	return (
-		toStreamCode(a.error) === toStreamCode(b.error) &&
-		!a.skip === !b.skip &&
-		a.stale === b.stale &&
+		a.reason === b.reason &&
+		a.maxAge === b.maxAge &&
 		a.cap === b.cap &&
+		a.refusal === b.refusal &&
 		!a.received === !b.received &&
 		!a.own === !b.own
 	);
@@ -439,7 +480,7 @@ export function insertDrop(
 	drops: readonly DropRun[],
 	start: bigint,
 	end: bigint,
-	hole: Hole & { received?: boolean; own?: boolean },
+	hole: Omit<DropRun, keyof Run>,
 ): DropRun[] {
 	if (start >= end) return [...drops];
 	const next = removeRun(drops, start, end);
@@ -448,12 +489,12 @@ export function insertDrop(
 	next.splice(at, 0, {
 		start,
 		end,
-		error: hole.error,
-		skip: hole.skip,
-		stale: hole.stale,
+		reason: hole.reason,
+		maxAge: hole.maxAge,
 		cap: hole.cap,
 		received: hole.received,
 		own: hole.own,
+		refusal: hole.refusal,
 	});
 	const merged: DropRun[] = [];
 	for (const run of next) {
@@ -502,9 +543,9 @@ export function insertDrops(drops: readonly DropRun[], runs: readonly DropRun[])
 	return merged;
 }
 
-/** The error `drops` gave `key` up with, if any. */
-export function dropAt(drops: readonly DropRun[], key: bigint): Error | undefined {
-	return drops.find((run) => run.start <= key && key < run.end)?.error;
+/** The run of `drops` giving `key` up, if any. */
+export function dropAt(drops: readonly DropRun[], key: bigint): DropRun | undefined {
+	return drops.find((run) => run.start <= key && key < run.end);
 }
 
 /** The index of the first of sorted, disjoint `runs` ending past `key`. */
@@ -547,8 +588,12 @@ export type Dispositions = boolean | "budget";
 export type Recv =
 	/** A group to serve. It has already left the buffer, so dropping this is dropping the group. */
 	| { kind: "group"; group: GroupConsumer }
-	/** Keys `[start, end)` this cursor gave up without serving, and why. */
-	| ({ kind: "drop"; start: bigint; end: bigint } & Hole)
+	/**
+	 * Keys `[start, end)` this cursor gave up without serving, and why. `failed` when the copy of
+	 * the group this cursor held failed: the copy's word, which another route or fill may still
+	 * answer, not a verdict the track recorded.
+	 */
+	| ({ kind: "drop"; start: bigint; end: bigint; failed?: boolean; refusal?: Error } & Hole)
 	/** Nothing readable, but the track is live and may produce more. */
 	| { kind: "idle" }
 	/** The producer finished, yet groups above the cap are still held: raising it releases them. */
@@ -581,6 +626,8 @@ export interface ReadGroupFrame {
 export interface Within {
 	contains: (key: bigint) => boolean;
 	end: () => bigint | undefined;
+	/** Where the reader's window runs past every group from (see `Window.openFrom`). */
+	openFrom: () => bigint | undefined;
 	/** How long each group stays worth delivering, as the logical reader's own ranges set it. */
 	budget: () => Budget;
 	/** What can change either. */
@@ -719,11 +766,20 @@ export interface ResumeSource {
 	 */
 	tryDrop(delivered: Delivered, passing?: bigint): (Recv & { kind: "drop" }) | undefined;
 	/**
+	 * The next skip any copy of the track declared, one the front served before too, that `report`
+	 * has yet to report, as it reports it.
+	 */
+	trySkip(
+		report: (start: bigint, end: bigint) => (Recv & { kind: "drop" }) | undefined,
+	): (Recv & { kind: "drop" }) | undefined;
+	/**
 	 * Whether the reader's bounded window has nothing left to deliver: every key of the whole window
 	 * the logical reader (`delivered`) lacks is accounted for, as {@link accounts} judges. A copy
 	 * that may still deliver keeps it open. Mirrors the Rust `Reader::exhausted`.
 	 */
 	exhausted(delivered: Delivered, ordered: boolean): boolean;
+	/** Whether any copy holds a group in `[start, end)` that `delivered` lacks. Mirrors the Rust `Subscriber::has_unread_group`. */
+	hasUnreadGroup(start: bigint, end: bigint | undefined, delivered: Delivered): boolean;
 	/**
 	 * Whether every key of `gaps`, which the logical reader (`delivered`) lacks, is accounted for:
 	 * under the serving copy's resume point by the copies it replaced, and above it by the serving
@@ -770,8 +826,18 @@ export interface ResumeSource {
 	starts(from: bigint): (bigint | undefined)[] | undefined;
 	/** Each range as the reader's window resolved it, whichever copy serves. */
 	resolved(): (Resolved | undefined)[];
-	/** Where a live join this reader placed at `placed` starts under `budget` milliseconds, on the serving copy. */
-	joinStart(placed: bigint, budget: number): bigint;
+	/**
+	 * Where a live join this reader placed at `placed` starts under `budget` milliseconds, on the serving copy, from only
+	 * what the copy's feed vouches for when `vouch`.
+	 */
+	joinStart(placed: bigint, budget: number, vouch?: boolean): bigint;
+	/** The first group the serving copy holds from `placed` up that `budget` milliseconds leave fresh. */
+	freshStart(placed: bigint, budget: number, cap: bigint | undefined): bigint;
+	/**
+	 * The first run of `[start, end)` that settles the reader and no copy may still deliver, or
+	 * `"pending"` while the serving route has yet to answer.
+	 */
+	nextSettledDrop(start: bigint, end: bigint): DropRun | undefined | "pending";
 	/** The runs of `[start, end)` the reader's ranges name, across every copy. */
 	runs(start: bigint, end: bigint): Run[];
 	/** The reader's own window, which spans every copy, synced. */
@@ -803,8 +869,8 @@ export interface ResumeSource {
 	 * ranges stays open or without a serving copy.
 	 */
 	servingEnd(): bigint | undefined;
-	/** The error the logical track's end carries, if it does not end cleanly. */
-	endError(): Error | undefined;
+	/** The first group the logical track's declared end excludes whole, undefined while it is open ended. */
+	finalKey(): bigint | undefined;
 	/** Resolve with the logical track's exclusive end once known. */
 	finished(): Promise<Position>;
 	/** The serving copy's newest buffered frame, which a wire answer names as its edge. */
@@ -828,6 +894,8 @@ export interface ResumeSource {
 	fork(options?: Subscription): Subscriber;
 	/** A fresh reader for a group still cached by one of this reader's copies. */
 	cachedGroup(key: bigint, from?: number): GroupConsumer | undefined;
+	/** As `hooks.cachedTimedId`, from the copies {@link cachedGroup} reads, without mirroring the group. */
+	cachedTimedId(key: bigint, index: number, timescale: Timescale): bigint | undefined;
 	/** As {@link cachedGroup} from its first frame, judged by the budget of the copy it comes from. */
 	judgedGroup(key: bigint): GroupConsumer | undefined;
 	/** When the latest group any copy caches in `[start, end)` landed; see `hooks.landed`. */
@@ -884,18 +952,38 @@ export function finalKey(end: Position): bigint {
 	return end.group + (end.frame === 0 ? 0n : 1n);
 }
 
-/** Hooks assigned in static blocks by the owning class. */
-export const hooks: {
+/** The package-internal hooks, each assigned in its owning class's `static {}` block. */
+interface Hooks {
 	/** Make a request for an unanswered datagram track. */
 	datagramRequest: (producer: datagram.Producer, pending: Set<datagram.Request>) => datagram.Request;
 	/** End a received datagram track if its last consumer left. */
 	closeUnusedDatagrams: (producer: datagram.Producer) => boolean;
+	/**
+	 * End a datagram track with `error` for its consumers: a refused request or a session's wire
+	 * reset. Not public, since an accepted track stops only by `close()`. Assigned by `datagram.ts`.
+	 */
+	abortDatagrams: (producer: datagram.Producer, error: Error) => void;
 	/** A datagram track's properties, once accepted. */
 	datagramInfo: (producer: datagram.Producer) => datagram.Info | undefined;
+	/**
+	 * Call `listener` as the datagram track ends, before it closes, with whether it finished
+	 * rather than aborted. Assigned by `datagram.ts`.
+	 */
+	onDatagramsEnd: (producer: datagram.Producer, listener: (finished: boolean) => void) => void;
+	/** Write a datagram a legacy hop delivered under `wire`, so a hop to the same kind of peer sends that key again. */
+	writeDatagramWire: (producer: datagram.Producer, datagram: datagram.Datagram, wire: bigint) => void;
+	/** The next datagram with the key a legacy hop delivered it under, if one did. */
+	recvDatagramWire: (
+		consumer: datagram.Consumer,
+	) => Promise<{ datagram: datagram.Datagram; wire?: bigint } | undefined>;
 	/** Follow this consumer's subscriber priority for transport scheduling. */
 	datagramPriority: (consumer: datagram.Consumer) => Getter<number>;
 	/** Forward data carried by an existing stream without contributing another subscription's demand. */
 	observeDatagrams: (producer: datagram.Producer) => datagram.Consumer;
+	/** A track producer whose info waits on a request's acceptance or the wire, which only {@link Producer.accept} commits. */
+	pendingTrack: (name: string) => Producer;
+	/** A datagram producer awaiting a request's acceptance, which only {@link datagram.Request.accept} completes. */
+	pendingDatagrams: (name: string) => datagram.Producer;
 	/** Settles once this consumer is closed, the end of whatever request it serves. */
 	datagramClosed: (consumer: datagram.Consumer) => GetPromise<Error | null>;
 	/** Whether two consumers read the same datagram track. */
@@ -909,10 +997,10 @@ export const hooks: {
 	 * past the grace, or the track closes, since QUIC may deliver a lower group's stream after
 	 * a higher one. Mirrors the Rust `finish_at` on a `received()` copy; assigned by `track.ts`.
 	 */
-	endTrack: (producer: Producer, end: Position, error?: Error) => void;
+	endTrack: (producer: Producer, end: Position) => void;
 	/**
 	 * Settle a received copy's pending tail once its subscription finishes cleanly, preserving the
-	 * declared end and error. Mirrors the Rust `Producer::finish_shared` on a declared end;
+	 * declared end. Mirrors the Rust `Producer::finish_shared` on a declared end;
 	 * assigned by `track.ts`.
 	 */
 	settleTail: (producer: Producer) => void;
@@ -923,6 +1011,11 @@ export const hooks: {
 	 * as a dead route. Assigned by `track.ts`.
 	 */
 	releaseTrack: (producer: Producer) => void;
+	/**
+	 * Close a track with `error` for its subscribers: a refused request or a session's wire reset.
+	 * Not public, since an accepted track stops only by {@link Producer.close}. Assigned by `track.ts`.
+	 */
+	abortTrack: (producer: Producer, error: Error) => void;
 	/** Cache a new track's groups into its broadcast's `pool`, before it caches any. Assigned by `track.ts`. */
 	poolTrack: (producer: Producer, pool: Pool) => void;
 	/**
@@ -948,23 +1041,60 @@ export const hooks: {
 	/** Whether the producer declared the track's end, released or not. Assigned by `track.ts`. */
 	trackFinished: (producer: Producer) => boolean;
 	/**
-	 * Record that the publisher gave up the groups `[start, end)` with `error`: none will
-	 * arrive, so a reader waiting on one moves past it, a group still arriving in them ends with
-	 * `error`, the declared end does not wait for them, and a relay serving this track forwards
-	 * the drop. A skip ends no reader, and replaces any drop; a drop leaves a skip in place.
+	 * Call `listener` as the producer is released, before its track closes, with whether it
+	 * finished: released cleanly at a declared end. Assigned by `track.ts`.
+	 */
+	onTrackRelease: (producer: Producer, listener: (finished: boolean) => void) => void;
+	/**
+	 * Record that the publisher gave up the groups `[start, end)` as `hole` says: none will
+	 * arrive, so a reader waiting on one moves past it, a group still arriving in them ends, the
+	 * declared end does not wait for them, and a relay serving this track forwards the drop. A skip
+	 * ends no reader, and replaces any drop; a drop leaves a skip in place.
 	 * Returns the runs recorded. Mirrors the Rust `give_up`; assigned by `track.ts`.
 	 */
 	dropTrackGroups: (producer: Producer, start: bigint, end: bigint, hole: Hole) => Run[];
 	/**
-	 * `Producer.skipGroups`, returning the cached keys it left alone, which a skip naming a
-	 * group that arrived contradicts. Mirrors the Rust `skip_received`; assigned by `track.ts`.
+	 * A skip received from upstream, as `Requests.skipGroups` but superseding each cached copy
+	 * that has not finished the original group, returning the keys of those that did, which the
+	 * skip contradicts. Mirrors the Rust `skip_received`; assigned by `track.ts`.
 	 */
 	skipTrackGroups: (producer: Producer, start: bigint, end: bigint) => Run[];
+	/**
+	 * The upstream subscription dropped `[start, end)` for itself, as a lite-07 SUBSCRIBE_DROP
+	 * says: copies still arriving on it are given up for now, as
+	 * `GroupProducer.abort` gives one up, and the keys count as arrived but not cached, so readers
+	 * ask fills, while the track records no drop. Mirrors the Rust `drop_received`; assigned by
+	 * `track.ts`.
+	 */
+	loseTrackGroups: (producer: Producer, start: bigint, end: bigint) => void;
+	/**
+	 * The parts of `[start, end)` a fill out, queued or taken, still owes, in order. Mirrors the Rust
+	 * `Producer::fills_owe`; assigned by `track.ts`.
+	 */
+	fillsOwe: (producer: Producer, start: bigint, end: bigint) => Run[];
+	/** Whether the received feed left a scoped drop that its copy can still recover. */
+	hasScopedDrops: (producer: Producer) => boolean;
 	/**
 	 * Append a group one past every group the track holds, or at 0 on an empty track: for tests
 	 * and benches that count groups rather than time them. Mirrors the Rust `append_next`.
 	 */
 	appendNext: (producer: Producer) => GroupProducer;
+	/**
+	 * Create group `key` with no frame yet, as a received GROUP header opens it: for tests that
+	 * write its frames themselves. Mirrors the Rust `create_empty`.
+	 */
+	createEmpty: (producer: Producer, key: bigint) => GroupProducer;
+	/**
+	 * Create a group whose first frame is `frame`, at its key, without a `Requests` handle:
+	 * for tests of a cache that takes groups in any order, which leaves the keys below it neither
+	 * owed nor skipped. Mirrors the Rust test-only `Producer::create_group`.
+	 */
+	createGroup: (producer: Producer, frame: Frame) => GroupProducer;
+	/**
+	 * Append a group at `start` with no frame yet, as a received GROUP header opens it: for tests
+	 * that write its frames themselves. Mirrors the Rust `append_empty`.
+	 */
+	appendEmpty: (producer: Producer, start: Timestamp) => GroupProducer;
 	/**
 	 * Forget every run a received copy holds as stale: a new upstream subscription opened, whose
 	 * terms are new, so those groups are unknown again. Mirrors the Rust `supersede_stale`.
@@ -998,8 +1128,6 @@ export const hooks: {
 	 * forwarding it. Readers await `finished()` instead. Assigned by `track.ts`.
 	 */
 	subscriberEnd: (subscriber: Subscriber) => Position | undefined;
-	/** The error that end carries, if the track does not end cleanly. Assigned by `track.ts`. */
-	subscriberEndError: (subscriber: Subscriber) => Error | undefined;
 	/** What this subscriber resolves its ranges against, for a test. Assigned by `track.ts`. */
 	subscriberHoldings: (subscriber: Subscriber) => Holdings;
 	/**
@@ -1027,10 +1155,17 @@ export const hooks: {
 	 * is that subscription's, and ends with it. `resolved` marks a start the publisher placed
 	 * itself, as the Rust `start_resolved`: every older group stays fillable. `restated` marks a
 	 * start its publisher has since placed afresh, as {@link restateTrack} does.
+	 * A wire with per-range STARTs also supplies the spans its demand ranges can deliver.
 	 */
 	startTrack: (
 		producer: Producer,
-		served: { start?: bigint | null; requested?: bigint; resolved?: boolean; restated?: boolean },
+		served: {
+			start?: bigint | null;
+			requested?: bigint;
+			resolved?: boolean;
+			restated?: boolean;
+			feed?: readonly Run[];
+		},
 	) => void;
 	/**
 	 * Mark the start a pre-07 copy's wire subscription declared as placed afresh by an update since:
@@ -1240,11 +1375,25 @@ export const hooks: {
 	 */
 	servingCovering: (subscriber: Subscriber, key: bigint) => [bigint, number][];
 	/**
-	 * Where a live join a subscriber placed at `placed` starts under `budget` milliseconds, as a
-	 * publisher reports it: past the groups the budget expired, unless an upstream's answer placed
-	 * it. Mirrors the Rust `Subscriber::join_start`; assigned by `track.ts`.
+	 * Where a live join placed at `placed` starts under `budget` milliseconds. A publisher
+	 * passes an unlimited budget so only the serving copy's own bound limits the history it
+	 * reports. Mirrors the Rust `Subscriber::join_start`; assigned by `track.ts`.
 	 */
-	joinStart: (subscriber: Subscriber, placed: bigint, budget: number) => bigint;
+	joinStart: (subscriber: Subscriber, placed: bigint, budget: number, vouch?: boolean) => bigint;
+	/**
+	 * The first group a subscriber's copy holds from `placed` up that `budget` milliseconds leave
+	 * fresh, whatever keys it has not accounted for. Mirrors the Rust `Subscriber::fresh_start`;
+	 * assigned by `track.ts`.
+	 */
+	freshStart: (subscriber: Subscriber, placed: bigint, budget: number, cap: bigint | undefined) => bigint;
+	/**
+	 * The first drop of `[start, end)` a subscriber's track holds that settles it, with why; on a
+	 * front's reader, a skip it kept or its serving copy's drop, less what the reader was handed or
+	 * another copy may still deliver. `"pending"` while a front's serving route has yet to answer:
+	 * no verdict is known there yet, which is not the same as none. Mirrors the Rust
+	 * `Subscriber::next_settled_drop`; assigned by `track.ts`.
+	 */
+	nextSettledDrop: (subscriber: Subscriber, start: bigint, end: bigint) => DropRun | undefined | "pending";
 	/**
 	 * Edit a subscriber's preferences by key, costing the ranges the edit names rather than every
 	 * range: lite-07's SUBSCRIBE_UPDATE, by Range ID. Mirrors the Rust `Subscriber::edit`. Assigned
@@ -1299,6 +1448,12 @@ export const hooks: {
 	 */
 	parked: (subscriber: Subscriber) => Subscriber;
 	/**
+	 * Mark whether a lite-07 publisher's reader is a fetch, reading only named groups, which a
+	 * track's own fill handler answers past the live edge too. Mirrors the Rust
+	 * `Prefs::fetches`.
+	 */
+	fetches: (subscriber: Subscriber, fetches: boolean) => void;
+	/**
 	 * Have a wire publisher's reader hand out each group from frame `frameOf(key)` on, asking a
 	 * fill for the frames its copy lacks below that, as a bounded window does, and giving the group
 	 * up once none can supply them. Through a front, each route copy asks its own fill. A cache only
@@ -1322,6 +1477,12 @@ export const hooks: {
 	deliveredRuns: (subscriber: Subscriber) => number;
 	/** How many runs a subscriber's record of what it reported holds. Tests only. */
 	reportedRuns: (subscriber: Subscriber) => number;
+	/**
+	 * Record `key` as final in `reported` when `subscriber` is already tracking drops, so a front's
+	 * copy coalesces each handed-out group with the skipped runs between them. Mirrors the Rust
+	 * `Subscriber::settle_if_dropping`.
+	 */
+	settleIfDropping: (subscriber: Subscriber, key: bigint) => void;
 	/** Whether the subscriber already handed out group `key`, or no longer expects it. */
 	handedOut: (subscriber: Subscriber, key: bigint) => boolean;
 	/**
@@ -1365,6 +1526,13 @@ export const hooks: {
 	staleAt: (subscriber: Subscriber, key: bigint, fetched?: boolean, within?: Within) => Expiry;
 	/** A group the subscriber's track still caches, as a fresh read handle. */
 	cachedGroup: (subscriber: Subscriber, key: bigint, from?: number) => GroupConsumer | undefined;
+	/**
+	 * The moq-timestamp Object ID of frame `index` of the group cached at `key`, as
+	 * {@link groupTimedId} reads it from {@link cachedGroup}'s copy, without mirroring the group:
+	 * a join reads it, so its cost must not grow with the group. Undefined when that copy cannot
+	 * prove it.
+	 */
+	cachedTimedId: (subscriber: Subscriber, key: bigint, index: number, timescale: Timescale) => bigint | undefined;
 	/**
 	 * As {@link cachedGroup} from its first frame, the reader given up once the subscription's
 	 * budget gives up on it, judged by the route copy it is read from when routed.
@@ -1448,8 +1616,8 @@ export const hooks: {
 	) => Subscriber;
 	/** Wake once a subscriber's group cursor may read differently, including when the track declares its end; assigned by `track.ts`. */
 	groupChanged: (subscriber: Subscriber, fn: () => void) => Dispose;
-	/** Read one group for a FETCH, bounded by the publisher's max age alone, from the frame it asks from. */
-	fetchFrom: (subscriber: Subscriber, frameStart?: number) => void;
+	/** Read one group for a fetch, bounded by the publisher's max age alone. */
+	asFetch: (subscriber: Subscriber) => void;
 	/** Whether a reader beyond one-shot fetches subscribes to this copy. */
 	subscribing: (producer: Producer) => Getter<boolean>;
 	/** The aggregate across every reader, one-shot fetches included: what the wire asks for. */
@@ -1469,6 +1637,11 @@ export const hooks: {
 	 * is refused. Throws `TimestampMismatch` if a buffered frame already disagrees.
 	 */
 	bindGroupTimed: (group: GroupProducer, track: Info) => void;
+	/**
+	 * Refuse a timed frame 0 off the group's key, for a group handed out empty to a writer that
+	 * stamps frame 0 itself (a fill's): every other path creates the group from frame 0.
+	 */
+	keyGroup: (group: GroupProducer) => void;
 	/** Bind the group to its immutable track codec. */
 	bindGroupCompression: (group: GroupProducer, compressed: boolean) => void;
 	/** Admit a received stored slice without recompressing it. */
@@ -1532,6 +1705,8 @@ export const hooks: {
 	 * Assigned by `group.ts`.
 	 */
 	groupTimedFrame: (group: GroupProducer, id: bigint, timescale: Timescale) => number | undefined;
+	/** As {@link groupTimedId}, read from the group itself rather than a mirror. Assigned by `group.ts`. */
+	groupSourceTimedId: (group: GroupProducer, index: number, timescale: Timescale) => bigint | undefined;
 	/**
 	 * Cap a group at `frames` for a track end inside it, so later writes past it throw.
 	 * Throws `ProtocolViolation` if a frame at or past the cap already exists.
@@ -1545,6 +1720,12 @@ export const hooks: {
 	admitGroupStart: (group: GroupProducer, admit: (start: Timestamp) => () => void) => void;
 	/** Call `fn` as a group aborts, before its readers can look; assigned by `group.ts`. */
 	onGroupAbort: (group: GroupProducer, fn: (error: Error) => void) => void;
+	/**
+	 * End a group with `error` for the package's own teardown (eviction, expiry, a stream reset, a
+	 * session close), where the public `abort()` takes none. A no-op once it closed. Mirrors the
+	 * Rust `group::Handle::abort`; assigned by `group.ts`.
+	 */
+	abortGroup: (group: GroupProducer, error: Error) => void;
 	/** Whether a group's bytes after its first frame exceed `ratio` times the first frame. */
 	overRefresh: (group: GroupProducer, ratio: number) => boolean;
 	/** Keep a mirror of a group accepted unverified below its track's eviction watermark out of media-time expiry. */
@@ -1638,8 +1819,6 @@ export const hooks: {
 	refreshGroup: (group: GroupConsumer) => void;
 	/** Call `fn` synchronously when an open broadcast closes, from any handle. */
 	onClosed: (producer: BroadcastProducer, fn: () => void) => Dispose;
-	/** Reserve an on-demand track without listing it or enabling a request handler. */
-	reserveUnlistedTrack: (producer: BroadcastProducer, name: string) => Request;
 	/**
 	 * Answer an info lookup from the accepted copy of `name` a broadcast holds open, holding the copy
 	 * until `hold` aborts; undefined with no such copy. Assigned by `broadcast.ts`.
@@ -1664,587 +1843,10 @@ export const hooks: {
 	stampUnlisted: (target: BroadcastConsumer) => void;
 	/** Whether a broadcast handle was {@link stampUnlisted marked unlisted}. */
 	unlisted: (target: BroadcastConsumer) => boolean;
-} = {
-	datagramRequest: () => {
-		throw new Error("datagram module not loaded");
-	},
-	closeUnusedDatagrams: () => {
-		throw new Error("datagram module not loaded");
-	},
-	datagramInfo: () => {
-		throw new Error("datagram module not loaded");
-	},
-	observeDatagrams: () => {
-		throw new Error("datagram module not loaded");
-	},
-	datagramPriority: () => {
-		throw new Error("datagram module not loaded");
-	},
-	datagramClosed: () => {
-		throw new Error("datagram module not loaded");
-	},
-	datagramSameTrack: () => {
-		throw new Error("datagram module not loaded");
-	},
-	observeDatagramConsumer: () => {
-		throw new Error("datagram module not loaded");
-	},
-	endTrack: () => {
-		throw new Error("track.ts not loaded");
-	},
-	settleTail: () => {
-		throw new Error("track.ts not loaded");
-	},
-	releaseTrack: () => {
-		throw new Error("track.ts not loaded");
-	},
-	poolTrack: () => {
-		throw new Error("track.ts not loaded");
-	},
-	metaTrack: () => {
-		throw new Error("track.ts not loaded");
-	},
-	trackReleased: () => {
-		throw new Error("track.ts not loaded");
-	},
-	demandReleased: () => {
-		throw new Error("track.ts not loaded");
-	},
-	demandAsked: () => {
-		throw new Error("track.ts not loaded");
-	},
-	demandSubscribed: () => {
-		throw new Error("track.ts not loaded");
-	},
-	trackFinished: () => {
-		throw new Error("track.ts not loaded");
-	},
-	dropTrackGroups: () => {
-		throw new Error("track.ts not loaded");
-	},
-	skipTrackGroups: () => {
-		throw new Error("track.ts not loaded");
-	},
-	appendNext: () => {
-		throw new Error("track.ts not loaded");
-	},
-	producerLargest: () => {
-		throw new Error("track.ts not loaded");
-	},
-	askProducer: () => {
-		throw new Error("track.ts not loaded");
-	},
-	requestProducer: () => {
-		throw new Error("track.ts not loaded");
-	},
-	askSubscriber: () => {
-		throw new Error("track.ts not loaded");
-	},
-	subscriberEnd: () => {
-		throw new Error("track.ts not loaded");
-	},
-	subscriberEndError: () => {
-		throw new Error("track.ts not loaded");
-	},
-	subscriberHoldings: () => {
-		throw new Error("track.ts not loaded");
-	},
-	skippedBelow: () => {
-		throw new Error("track.ts not loaded");
-	},
-	startTrack: () => {
-		throw new Error("track.ts not loaded");
-	},
-	restateTrack: () => {
-		throw new Error("track.ts not loaded");
-	},
-	dropAnchors: () => {
-		throw new Error("track.ts not loaded");
-	},
-	startsAtKeys: () => {
-		throw new Error("track.ts not loaded");
-	},
-	answersJoins: () => {
-		throw new Error("track.ts not loaded");
-	},
-	timeStarts: () => {
-		throw new Error("track.ts not loaded");
-	},
-	answerJoin: () => {
-		throw new Error("track.ts not loaded");
-	},
-	retainJoins: () => {
-		throw new Error("track.ts not loaded");
-	},
-	servingRuns: () => {
-		throw new Error("track.ts not loaded");
-	},
-	gapHeld: () => {
-		throw new Error("track.ts not loaded");
-	},
-	servingEnd: () => {
-		throw new Error("track.ts not loaded");
-	},
-	servingStarts: () => {
-		throw new Error("track.ts not loaded");
-	},
-	servingResolved: () => {
-		throw new Error("track.ts not loaded");
-	},
-	servingResolvedKeys: () => {
-		throw new Error("track.ts not loaded");
-	},
-	servingCovering: () => {
-		throw new Error("track.ts not loaded");
-	},
-	joinStart: () => {
-		throw new Error("track.ts not loaded");
-	},
-	editSubscriber: () => {
-		throw new Error("track.ts not loaded");
-	},
-	restateSubscriber: () => {
-		throw new Error("track.ts not loaded");
-	},
-	stampSubscriber: () => {
-		throw new Error("track.ts not loaded");
-	},
-	preferences: () => {
-		throw new Error("track.ts not loaded");
-	},
-	resolveRanges: () => {
-		throw new Error("track.ts not loaded");
-	},
-	makeRequest: () => {
-		throw new Error("track.ts not loaded");
-	},
-	stageRequest: () => {
-		throw new Error("track.ts not loaded");
-	},
-	cachedLargest: () => {
-		throw new Error("track.ts not loaded");
-	},
-	finishedTimedFrame: () => {
-		throw new Error("track.ts not loaded");
-	},
-	acceptedInfo: () => {
-		throw new Error("track.ts not loaded");
-	},
-	holdTrack: () => {
-		throw new Error("track.ts not loaded");
-	},
-	demandPriority: () => {
-		throw new Error("track.ts not loaded");
-	},
-	reportedLargest: () => {
-		throw new Error("track.ts not loaded");
-	},
-	answerEdge: () => {
-		throw new Error("track.ts not loaded");
-	},
-	reportedGroup: () => {
-		throw new Error("track.ts not loaded");
-	},
-	tailGrace: () => {
-		throw new Error("track.ts not loaded");
-	},
-	proveTrack: () => {
-		throw new Error("track.ts not loaded");
-	},
-	provenTrack: () => {
-		throw new Error("track.ts not loaded");
-	},
-	latestKey: () => {
-		throw new Error("track.ts not loaded");
-	},
-	arrived: () => {
-		throw new Error("track.ts not loaded");
-	},
-	sourceStart: () => {
-		throw new Error("track.ts not loaded");
-	},
-	placesAsUpstream: () => {
-		throw new Error("track.ts not loaded");
-	},
-	knowsEdge: () => {
-		throw new Error("track.ts not loaded");
-	},
-	bufferedLargest: () => {
-		throw new Error("track.ts not loaded");
-	},
-	deliveryStart: () => {
-		throw new Error("track.ts not loaded");
-	},
-	lowestHeld: () => {
-		throw new Error("track.ts not loaded");
-	},
-	objectLargest: () => {
-		throw new Error("track.ts not loaded");
-	},
-	groupProgress: () => {
-		throw new Error("group.ts not loaded");
-	},
-	tryRecvGroup: () => {
-		throw new Error("track.ts not loaded");
-	},
-	tryDrop: () => {
-		throw new Error("track.ts not loaded");
-	},
-	fillRuns: () => {
-		throw new Error("track.ts not loaded");
-	},
-	fillFloorSteps: () => {
-		throw new Error("track.ts not loaded");
-	},
-	fillFloor: () => {
-		throw new Error("track.ts not loaded");
-	},
-	askUnproven: () => {
-		throw new Error("track.ts not loaded");
-	},
-	tryNextGroup: () => {
-		throw new Error("track.ts not loaded");
-	},
-	peekGroup: () => {
-		throw new Error("track.ts not loaded");
-	},
-	forgetPastBudget: () => {
-		throw new Error("track.ts not loaded");
-	},
-	lowestBuffered: () => {
-		throw new Error("track.ts not loaded");
-	},
-	keyAfter: () => {
-		throw new Error("track.ts not loaded");
-	},
-	refused: () => {
-		throw new Error("track.ts not loaded");
-	},
-	fold: () => {
-		throw new Error("track.ts not loaded");
-	},
-	untell: () => {
-		throw new Error("track.ts not loaded");
-	},
-	wire: () => {
-		throw new Error("track.ts not loaded");
-	},
-	supersedeStale: () => {
-		throw new Error("track.ts not loaded");
-	},
-	deliveredRuns: () => {
-		throw new Error("track.ts not loaded");
-	},
-	reportedRuns: () => {
-		throw new Error("track.ts not loaded");
-	},
-	handedOut: () => {
-		throw new Error("track.ts not loaded");
-	},
-	taking: () => {
-		throw new Error("track.ts not loaded");
-	},
-	hasUnreadGroup: () => {
-		throw new Error("track.ts not loaded");
-	},
-	spent: () => {
-		throw new Error("track.ts not loaded");
-	},
-	awaitsFill: () => {
-		throw new Error("track.ts not loaded");
-	},
-	parked: () => {
-		throw new Error("track.ts not loaded");
-	},
-	wholeGroups: () => {
-		throw new Error("track.ts not loaded");
-	},
-	accountsFor: () => {
-		throw new Error("track.ts not loaded");
-	},
-	skippedIn: () => {
-		throw new Error("track.ts not loaded");
-	},
-	staleAt: () => {
-		throw new Error("track.ts not loaded");
-	},
-	cachedGroup: () => {
-		throw new Error("track.ts not loaded");
-	},
-	judgedGroup: () => {
-		throw new Error("track.ts not loaded");
-	},
-	holdsGroup: () => {
-		throw new Error("track.ts not loaded");
-	},
-	landed: () => {
-		throw new Error("track.ts not loaded");
-	},
-	wholeEnd: () => {
-		throw new Error("track.ts not loaded");
-	},
-	wholeAround: () => {
-		throw new Error("track.ts not loaded");
-	},
-	holeEnd: () => {
-		throw new Error("track.ts not loaded");
-	},
-	staleHeld: () => {
-		throw new Error("track.ts not loaded");
-	},
-	trackAborted: () => {
-		throw new Error("track.ts not loaded");
-	},
-	givenUp: () => {
-		throw new Error("track.ts not loaded");
-	},
-	judgeUnder: () => {
-		throw new Error("track.ts not loaded");
-	},
-	judgedUnder: () => {
-		throw new Error("track.ts not loaded");
-	},
-	mayLand: () => {
-		throw new Error("track.ts not loaded");
-	},
-	owes: () => {
-		throw new Error("track.ts not loaded");
-	},
-	peekLargest: () => {
-		throw new Error("track.ts not loaded");
-	},
-	largestFinished: () => {
-		throw new Error("track.ts not loaded");
-	},
-	largestChanged: () => {
-		throw new Error("track.ts not loaded");
-	},
-	resumeSubscriber: () => {
-		throw new Error("track.ts not loaded");
-	},
-	groupChanged: () => {
-		throw new Error("track.ts not loaded");
-	},
-	cacheTrack: () => {
-		throw new Error("track.ts not loaded");
-	},
-	refuseLive: () => {
-		throw new Error("track.ts not loaded");
-	},
-	subscribing: () => {
-		throw new Error("track module not loaded");
-	},
-	requested: () => {
-		throw new Error("track.ts not loaded");
-	},
-	fetchFrom: () => {
-		throw new Error("track.ts not loaded");
-	},
-	askFetch: () => {
-		throw new Error("track.ts not loaded");
-	},
-	bindGroupCompression: () => {
-		throw new Error("group.ts not loaded");
-	},
-	receiveTrack: () => {
-		throw new Error("track.ts not loaded");
-	},
-	receiveGroup: () => {
-		throw new Error("track.ts not loaded");
-	},
-	arrivingGroup: () => {
-		throw new Error("track.ts not loaded");
-	},
-	arrivingIn: () => {
-		throw new Error("track.ts not loaded");
-	},
-	succeedGroup: () => {
-		throw new Error("group.ts not loaded");
-	},
-	holdGroup: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupOffset: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupHeadless: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupWholeEnd: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupSpan: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupUnplacedFrom: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupWrites: () => {
-		throw new Error("group.ts not loaded");
-	},
-	skipGroupFrames: () => {
-		throw new Error("group.ts not loaded");
-	},
-	startGroup: () => {
-		throw new Error("group.ts not loaded");
-	},
-	writeGroupFrame: () => {
-		throw new Error("group.ts not loaded");
-	},
-	metaGroup: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupMeta: () => {
-		throw new Error("group.ts not loaded");
-	},
-	writeGroupHeader: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupCacheBytes: () => {
-		throw new Error("group.ts not loaded");
-	},
-	chargeGroup: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupFrameCount: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupLastTimedId: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupTimedFrame: () => {
-		throw new Error("group.ts not loaded");
-	},
-	bindGroupTimed: () => {
-		throw new Error("group.ts not loaded");
-	},
-	limitGroup: () => {
-		throw new Error("group.ts not loaded");
-	},
-	admitGroupStart: () => {
-		throw new Error("group.ts not loaded");
-	},
-	onGroupAbort: () => {
-		throw new Error("group.ts not loaded");
-	},
-	overRefresh: () => {
-		throw new Error("group.ts not loaded");
-	},
-	unverifyGroup: () => {
-		throw new Error("group.ts not loaded");
-	},
-	arriveGroup: () => {
-		throw new Error("group.ts not loaded");
-	},
-	releaseGroupReader: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupReleased: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupDone: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupClosed: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupFinished: () => {
-		throw new Error("group.ts not loaded");
-	},
-	readsMirrored: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupReads: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupTimestamp: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupLatest: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupArrived: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupIndex: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupTimedId: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupSettledFrames: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupStarted: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupFirstFrame: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupFate: () => {
-		throw new Error("group.ts not loaded");
-	},
-	expireGroup: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupExpiry: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupFailed: () => {
-		throw new Error("group.ts not loaded");
-	},
-	recoverGroup: () => {
-		throw new Error("group.ts not loaded");
-	},
-	readFrameChunk: () => {
-		throw new Error("group.ts not loaded");
-	},
-	readGroupFrame: () => {
-		throw new Error("group.ts not loaded");
-	},
-	onShedRead: () => {
-		throw new Error("group.ts not loaded");
-	},
-	evictGroup: () => {
-		throw new Error("group.ts not loaded");
-	},
-	refreshGroup: () => {
-		throw new Error("group.ts not loaded");
-	},
-	onClosed: () => {
-		throw new Error("broadcast.ts not loaded");
-	},
-	reserveUnlistedTrack: () => {
-		throw new Error("broadcast.ts not loaded");
-	},
-	resolveHeld: () => {
-		throw new Error("broadcast.ts not loaded");
-	},
-	serveMeta: () => {
-		throw new Error("broadcast.ts not loaded");
-	},
-	keepRequest: () => {
-		throw new Error("track.ts not loaded");
-	},
-	watchSubscriberError: () => {
-		throw new Error("track.ts not loaded");
-	},
-	stampPath: () => {
-		throw new Error("broadcast.ts not loaded");
-	},
-	stampIdentity: () => {
-		throw new Error("broadcast.ts not loaded");
-	},
-	stampUnlisted: () => {
-		throw new Error("broadcast.ts not loaded");
-	},
-	unlisted: () => {
-		throw new Error("broadcast.ts not loaded");
-	},
-	producerHoldsGroup: () => {
-		throw new Error("track.ts not loaded");
-	},
-};
+}
+
+/** Filled in by each owning module as it loads. */
+export const hooks = {} as Hooks;
 
 /** The Spread Hash's offset basis, which lite-06 and earlier rank by. */
 const SPREAD_BASIS = 0x420c0decb00bn;

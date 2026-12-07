@@ -35,8 +35,11 @@ when seven show no `disabling binary cache 'https://nix.moq.dev'` line. Count
 only runs whose Nix jobs got past their Nix setup step, so a run cancelled
 before it substitutes anything never counts as clean. `gh run view <run>
 --log` refuses a run of Nightly's size, so list the run's jobs whose Nix step
-succeeded (`gh api repos/moq-dev/moq/actions/runs/<run>/jobs`) and fetch each
-with `gh run view --job <id> --log`. `wrangler tail` shows only Worker logs
+succeeded (`gh api --paginate 'repos/moq-dev/moq/actions/runs/<run>/jobs?per_page=100'
+--jq '.jobs[]'`, since one page holds only 30 of a run's 100+ jobs) and fetch
+each with `gh run view --job <id> --log`. A run counts as clean only when every
+such job's log was fetched (found re-reviewing
+[moq-dev/moq#8048](https://github.com/moq-dev/moq/pull/8048)). `wrangler tail` shows only Worker logs
 and cannot confirm this.
 
 Clean so far (1 of 7): [run 45867457463](https://github.com/moq-dev/moq/actions/runs/45867457463) (2026-11-26), 111 jobs past Nix setup,

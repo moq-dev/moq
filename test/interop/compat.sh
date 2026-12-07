@@ -57,7 +57,7 @@ cp "$DIR/compat/client.ts" "$DIR/compat/transport.ts" "$HARNESS_RUN/js/"
 python3 - "$HARNESS_RUN/versions.json" "$HARNESS_RUN/js/package.json" <<'PY'
 import json, sys
 versions = json.load(open(sys.argv[1]))
-deps = {name: version for name, version in versions.items() if name.startswith("@moq/")}
+deps = {name: version for name, version in versions.items() if name.startswith(("@moq/", "@kixelated/"))}
 # tsx only loads the TypeScript clients and never touches the wire.
 deps["tsx"] = "^4.23.15"
 json.dump({"private": True, "type": "module", "dependencies": deps}, open(sys.argv[2], "w"))
@@ -90,7 +90,7 @@ for source in current released js-current js-released; do
         for verifier in current released; do
             if [[ "$verifier" == current ]]; then bin="$CURRENT"; else bin="$RELEASED"; fi
             "$bin" auth verify --key "$public" --in "$token" >"$token.$verifier.claims"
-            # `auth verify` prints the claims' Rust Debug form, the CLI's only output.
+            # `auth verify` prints the token's JSON payload, or a released CLI the claims' Rust Debug form.
             bun "$DIR/compat/claims.ts" "$token.$verifier.claims"
         done
         bun "$DIR/compat/client.ts" verify "$public" "$token" video ''

@@ -1,7 +1,7 @@
 {
 	"name": "@moq/clock",
 	"type": "module",
-	"version": "0.1.0",
+	"version": "0.22.0",
 	"description": "Logical time and deterministic timers for JavaScript",
 	"license": "(MIT OR Apache-2.0)",
 	"repository": {
@@ -21,7 +21,7 @@
 		"release": "bun ../common/release.ts"
 	},
 	"devDependencies": {
-		"@types/bun": "^1.4.4",
+		"@types/bun": "^1.4.5",
 		"typescript": "7.0.2"
 	}
 }

@@ -127,7 +127,7 @@ async def publish(
         )
         audio = moq.audio.Producer(
             catalog,
-            moq.audio.EncoderInput(format=moq.audio.SampleFormat.F32, sample_rate=AUDIO_RATE, channels=len(tones)),
+            moq.audio.EncoderInput(format=moq.audio.SampleFormat.f32(), sample_rate=AUDIO_RATE, channels=len(tones)),
             moq.audio.EncoderOutput(
                 codec=moq.audio.Codec.opus(),
                 frame_duration=timedelta(microseconds=AUDIO_FRAME_DURATION_US),
@@ -245,7 +245,7 @@ async def _finish_subscribe(client: moq.Client, broadcast: str, frames: int) -> 
             async for group in live:
                 async with group:
                     async for frame in group:
-                        # Its timestamp goes unchecked: lite-05/06 declare an untimed track in milliseconds.
+                        # Its timestamp is not checked: lite-05/06 carry no media time.
                         if seen or frame.payload != b"session-alive":
                             raise RuntimeError("unexpected session health payload")
                         seen = True
@@ -273,7 +273,7 @@ async def _decode_audio(
         consumer,
         id,
         audio,
-        moq.audio.DecoderOutput(format=moq.audio.SampleFormat.F32, delay=moq.Delay(min=MAX_DELAY, max=MAX_DELAY)),
+        moq.audio.DecoderOutput(format=moq.audio.SampleFormat.f32(), delay=moq.Delay(min=MAX_DELAY, max=MAX_DELAY)),
     )
     frame_bytes = 4 * audio.channel_count
     decoded = 0

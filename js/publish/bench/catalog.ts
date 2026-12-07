@@ -6,12 +6,12 @@ import * as Catalog from "@moq/hang/catalog";
 import * as Json from "@moq/json";
 import { Time, Track } from "@moq/net";
 import { Effect } from "@moq/signals";
-import { CatalogProducer } from "../src/catalog";
+import { CatalogProducer, serveCatalog } from "../src/catalog";
 
 async function measure(tracks: number, viewers: number, clock: Manual) {
 	const scope = new Effect();
 	const catalog = new CatalogProducer();
-	const media = Array.from({ length: tracks }, (_, index) => new Track.Producer(`v${index}`));
+	const media = Array.from({ length: tracks }, (_, index) => new Track.Producer(`v${index}`, {}));
 	catalog.mutate((root) => {
 		root.video = {
 			renditions: Object.fromEntries(
@@ -25,8 +25,8 @@ async function measure(tracks: number, viewers: number, clock: Manual) {
 			),
 		};
 	});
-	const output = new Track.Producer("catalog.json").accept({ timescale: Time.Timescale.MILLI });
-	catalog.serve(output, scope);
+	const output = new Track.Producer("catalog.json", { timescale: Time.Timescale.MILLI });
+	serveCatalog(catalog, output, scope);
 	const subscribers = Array.from({ length: viewers }, () => {
 		return {
 			catalog: new Json.Snapshot.Consumer<Catalog.Root>({ track: output }),

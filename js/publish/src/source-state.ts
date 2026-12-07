@@ -1,7 +1,7 @@
 import type { Effect, Signal } from "@moq/signals";
-import type * as Audio from "./audio";
-import type * as Source from "./source";
-import type * as Video from "./video";
+import type * as Audio from "./audio/index.ts";
+import type * as Source from "./source/index.ts";
+import type * as Video from "./video/index.ts";
 
 /** The mutable source state owned by the publish element. */
 export interface SourceState {

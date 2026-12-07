@@ -9,7 +9,7 @@ The plugin adds a **MoQ** streaming service and a **MoQ Source** to a stock
 OBS Studio install.
 
 - **Publish**: in the **MoQ** dock, enter the relay URL (with `?jwt=` if needed) and broadcast name, Go Live. OBS's own Start Streaming publishes over MoQ once obs-websocket sets the stream service, as [simulcast renditions](#simulcast-renditions) shows.
-- **Subscribe**: add a "MoQ Source", enter the relay URL and broadcast path, and the stream appears in the scene.
+- **Subscribe**: add a "MoQ Source", enter the relay URL and broadcast path, and the stream appears in the scene. An authenticated relay takes its token in the source's password-masked **Bearer token** field, which needs a secure URL without a `jwt` parameter.
 - **Dock**: a **MoQ** dock with Go Live, encoding that uses the OBS Output settings or custom settings for this stream only, and live stats (protocol, RTT, bandwidth, loss), and the reason while a stream connects or reconnects.
 
 Each Start Streaming publishes under a fresh identity, which the dock shows. The client's automatic
@@ -19,13 +19,13 @@ the broadcast under a new identity, which viewers see as a new stream.
 
 MoQ Source plays the best enabled audio and video rendition it can decode and place. It follows catalog changes while keeping the current audio and video playing until a replacement produces decoded output. A decoder setup refusal tries the next ranked rendition, including when a supported codec name carries a description the decoder cannot use. A later peer or decode failure leaves the current rendition playing. Disabling or removing every rendition of a media kind clears it. It also follows a restarted or replaced publisher, including a sibling broadcast the catalog points at, playing the new one from its first keyframe.
 
-The source plays Opus, AAC-LC (mono or stereo), and PCM audio. A channel count names its speakers by the WAVE convention: 1, 2, 3 (2.1), 6 (5.1), and 8 (7.1) play on the matching OBS layout, while quad and 5.0 are upmixed to 5.1 and 6.1 to 7.1, which OBS lacks. Other counts are refused.
+The source plays Opus, AAC-LC (mono or stereo), and PCM audio. On macOS it also plays HE-AAC (v1 and v2), multichannel AAC, AC-3, E-AC-3, MP3, and FLAC, and on Windows HE-AAC signaled in the AudioSpecificConfig and multichannel AAC-LC. A channel count names its speakers by the WAVE convention: 1, 2, 3 (2.1), 6 (5.1), and 8 (7.1) play on the matching OBS layout, while quad and 5.0 are upmixed to 5.1 and 6.1 to 7.1, which OBS lacks. Other counts are refused.
 
 Enter a relay URL explicitly. On the shared anonymous relay, use a unique path
 such as `https://cdn.moq.dev/anon/your-stream`. A URL with `?jwt=` fills the
 token field. Editing the token while live presents the new one without
 reconnecting, on a session that carries in-band authorization, which only
-`moq-lite-07-wip` does. The default protocol does not yet, so there the dock reports the new token as refused and it applies on the
+`moq-lite-07`, the default, does. On an older protocol the dock reports the new token as refused and it applies on the
 next reconnect or Go Live.
 
 By default the dock tunes the encoder for low latency on this stream only:
@@ -124,7 +124,7 @@ that follows the estimate, as above, stops; one that cannot retune while live,
 or uses CQP or CRF, keeps sending. A stopped encoder keeps encoding, since OBS
 cannot pause one encoder of a live output, and resumes at that encoder's next
 keyframe once the estimate recovers. This needs the session to probe for
-bandwidth, which takes moq-quic with BBR3.
+bandwidth, which takes kuic with BBR3.
 
 ## Set up from a web page
 
@@ -187,7 +187,7 @@ local bind address and connect timing, trusting a self-signed relay or private
 CA, reconnect pacing, QUIC tuning (congestion control, idle timeout,
 PING interval, segmentation offload, MTU discovery, and qlog traces), and the
 WebSocket fallback race. A PING interval of 0
-uses the negotiated idle timeout to choose how often to ping. A rejected value stops the
+uses the effective idle timeout to choose how often to ping. A rejected value stops the
 stream with the reason in the log rather than silently using a default.
 To decrypt a packet capture, turn on **TLS key log** here or in a MoQ Source's
 properties and start OBS with `SSLKEYLOGFILE` naming the file; the variable
@@ -195,7 +195,7 @@ alone writes nothing, and the toggle without it fails the connection. Existing U
 
 The plugin is C++ over the [generated C++ bindings](/lib/cpp/) and ships with
 every moq-cpp release. Stopping finishes the tracks and drains for up to one
-second. The default lite-06 waits for the peer to receive the tails.
+second. Lite-05 and newer, including the default lite-07, wait for the peer to receive the tails.
 
 If the relay closes the session for too many requests, reduce the broadcasts
 or subscribed tracks, or have the operator adjust its

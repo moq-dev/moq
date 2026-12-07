@@ -38,7 +38,7 @@ import map required:
 ```
 
 Pin a version range in the URL for production, e.g.
-`https://esm.sh/@moq/publish@0.5/element`. jsDelivr's `+esm` endpoint
+`https://esm.sh/@moq/publish@0.22/element`. jsDelivr's `+esm` endpoint
 (`https://cdn.jsdelivr.net/npm/@moq/publish/element.js/+esm`) works the same way
 if you prefer it.
 
@@ -68,8 +68,8 @@ The simplest way to publish a stream:
 | `versions`  | string  | stable versions | Comma-separated protocol versions to offer, most preferred first, like `moq-transport-18,moq-lite-06` |
 | `source`    | string  | -        | `"camera"`, `"screen"`, `"file"` |
 | `muted`     | boolean | false    | Stop publishing audio |
-| `invisible` | boolean | false    | Stop publishing video |
-| `idle`      | string  | `"hold"` | What a muted or invisible track does with its device: `"hold"` keeps it open so resuming is instant, `"release"` closes it so the browser's capture indicator goes dark. A screen share or file stops once both are off. |
+| `visible`   | string  | `"always"` | `"never"` stops publishing video; the same keywords as `<moq-watch visible>` |
+| `idle`      | string  | `"hold"` | What a muted or hidden track does with its device: `"hold"` keeps it open so resuming is instant, `"release"` closes it so the browser's capture indicator goes dark. A screen share or file stops once both are off. |
 | `preview`   | string  | `"source"` | What the preview renders: `"source"`, `"encoded"`, `"none"` |
 | `backend`   | string  | `"auto"` | Graphics API for a `<canvas>` preview: `"auto"`, `"webgpu"`, `"2d"` |
 | `announce`  | string  | `"source"` | When to advertise: `"always"` or `"source"` (once media is captured). A camera source waits for every enabled track, and `"source"` waits until each captured track's config resolves or fails, so the first catalog lists every rendition. After its first announcement, a camera stays announced until deselected or disconnected, including mute, hide, device swaps, and capture retries. The broadcast is created while connected either way. To keep it out of discovery, use a hidden name with a `.`-prefixed segment; it is still subscribable by name. |
@@ -82,12 +82,12 @@ reports a browser `error` event and suspends media until corrected or removed. D
 when attributes are absent.
 
 A nested `<video>` shows the raw capture; a `<canvas>` is drawn by the element.
-Camera and microphone failures are observable through `el.sources.video`
-and `el.sources.audio`. When those signals hold a `Source.Camera` or
-`Source.Microphone`, read its `out.error` signal. It contains an `Error` (for
-example, a `NotAllowedError` when permission is refused). A refused capture is not retried until permission, device selection,
+Capture failures are observable through `el.sources.video`, `el.sources.audio`,
+and `el.sources.file`. Every source reports its phase in `out.state`: `off`,
+`prompting`, `live` with its media, or `ended` with a reason (`dismissed` when
+permission is refused or a picker dismissed, `stopped` when a screen share ends, or `error` with the `Error`). A refused capture is not retried until permission, device selection,
 constraints, or the source's enabled state changes. `<moq-publish-ui>` shows
-capture failures in its status badge.
+camera and microphone failures in its status badge.
 
 ## JavaScript API
 
@@ -138,6 +138,7 @@ const audioSource = new Publish.Signals.Computed((effect) => effect.get(micropho
 const audioCapture = new Publish.Audio.Capture({ source: audioSource });
 const audio = new Publish.Audio.Encoder("audio", { broadcast, capture: audioCapture, enabled: true });
 audio.volume.set(0.8);
+audio.config.set({ codec: { mime: "opus", bitrate: 64_000 } });
 ```
 
 Video encoders prefer hardware encoding, including on Firefox 143 and newer. AV1 is only
@@ -151,7 +152,7 @@ Encoders default to logical resolution when the browser supplies
 Explicit `maxPixels`, `maxScale`, or source width/height limits override this
 default; `maxScale: 1` preserves the captured resolution.
 
-Serve application tracks alongside the media with `broadcast.net`, the
+Serve application tracks alongside the media with `broadcast.out.active`, the
 underlying producer, and advertise them with `broadcast.catalog.mutate(...)`.
 
 ## UI Web Component

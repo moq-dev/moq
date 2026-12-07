@@ -57,7 +57,7 @@ func TestRefusesNegativeDurations(t *testing.T) {
 	if _, err := media.NewTrackConsumer(ctx, nil, media.TrackConfig{Rendition: rendition}); err == nil {
 		t.Fatal("a negative jitter was subscribed, want an error")
 	}
-	if _, err := (&moq.BroadcastConsumer{}).Resolve(ctx, rendition); err == nil {
+	if _, err := media.Resolve(ctx, &moq.BroadcastConsumer{}, rendition); err == nil {
 		t.Fatal("a negative jitter was resolved, want an error")
 	}
 	warmup := media.AudioRendition("audio", media.Audio{Warmup: &negative})

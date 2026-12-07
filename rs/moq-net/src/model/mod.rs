@@ -19,8 +19,9 @@ mod follow;
 // The failover state machine origin fronts run; pure, so its transitions are
 // tested without a runtime.
 mod front;
+#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
+pub(crate) use front::StandbyBench;
 
-mod aborts;
 mod bytes;
 mod clock;
 mod delivered;
@@ -29,16 +30,30 @@ mod expiry;
 mod idle;
 pub(crate) mod record;
 mod skipped;
+// The skips a front's route copies declared, kept for its logical track.
+mod skips;
 // How far a group's writer reads ahead of its fastest reader.
 pub(crate) mod pace;
 // The DEFLATE codec behind compressed tracks.
 mod flate;
+// A received lite-07 copy's proven gaps checked exhaustively.
+#[cfg(all(test, feature = "async"))]
+mod gaps_model;
 pub(crate) mod object;
 mod request_queue;
 mod resume;
+// What a front's standby compares: the frames another route reported that a track's copy lacks.
+mod standby;
 // Resume checked against a model of one logical track.
 #[cfg(all(test, feature = "async"))]
 mod resume_model;
+// A hash map in insertion order, in place of `hashlink`.
+mod ordered;
+// Values under never-reused keys, in place of `slab`.
+mod slots;
+// Group spans and frame timestamps checked exhaustively.
+#[cfg(all(test, feature = "async"))]
+mod spans_model;
 mod subscription;
 mod time;
 mod weak_cache;

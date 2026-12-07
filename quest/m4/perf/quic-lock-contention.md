@@ -9,11 +9,11 @@ share, and the per-packet hop from the endpoint task to the connection task.
 
 ## Plan
 
-Planned 2026-10-23 (maintainer) from the moq-quic API audit. Measure the
+Planned 2026-10-23 (maintainer) from the kuic API audit. Measure the
 mirrored, caller-owned poll API after removing the async-to-poll adapter
 and leases that hold the lock.
 
-- **Lock contention.** One `Mutex<State>` per connection guards moq-quic's
+- **Lock contention.** One `Mutex<State>` per connection guards kuic's
   state; the driver takes it at about 58 sites, from every stream handle on
   any worker thread, and from the connection task for receive, transmit,
   and timers. In fanout, each group's task writes its own stream from a
@@ -38,13 +38,13 @@ Levers, only where the profile shows a cost:
 - A per-stream staging queue: a write hands its owned `Bytes` (the `Buf`
   API from [moq-dev/moq#6950](https://github.com/moq-dev/moq/pull/6950)) to the stream, bounded
   by the stream's flow-control window so backpressure is unchanged, and the
-  connection task moves it into moq-quic under its own lock.
+  connection task moves it into kuic under its own lock.
 - Dispatch a whole GRO batch per connection in one message, coordinated
   with [the I/O boundary redesign](/quest/m5/quic-io-boundary.md), whose
   "one `handle` call takes a whole GRO batch" is the state-machine half.
 - Stream handles that carry a slab key instead of a `StreamId`, removing
-  moq-quic's per-stream lookups (the driver's own maps are already gone,
-  now that moq-quic owns its waits). FxHash is cheap, so this is last
+  kuic's per-stream lookups (the driver's own maps are already gone,
+  now that kuic owns its waits). FxHash is cheap, so this is last
   and only on evidence.
 
 The maintainer wants the connection state free of runtime borrow checks

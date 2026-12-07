@@ -91,6 +91,7 @@ pub(crate) mod mock;
 #[path = "../../tests/integration/support/schedule.rs"]
 mod schedule;
 
+use moq_net::frame::Frame;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -111,7 +112,7 @@ fn timed() -> track::Info {
 
 /// The lite draft production negotiates, the next one (opt-in), and the newest
 /// IETF draft.
-const VERSIONS: [&str; 3] = ["moq-lite-06", "moq-lite-07-wip", "moq-transport-22"];
+const VERSIONS: [&str; 3] = ["moq-lite-06", "moq-lite-07", "moq-transport-22"];
 
 /// Frames per group, so per-frame and per-group costs both appear.
 const FRAMES: usize = 4;
@@ -227,7 +228,9 @@ impl Shape {
 	fn runs_on(&self, version: &str) -> bool {
 		let datagrams =
 			!self.datagrams || version.parse::<Version>().unwrap().is_lite() || version == "moq-transport-22";
-		datagrams && (self.meta.is_none() || version == "moq-lite-07-wip")
+		// A lite-05/06 copy is live-only: it refuses a fetch by key.
+		let fetch = !self.fetch || version != "moq-lite-06";
+		datagrams && fetch && (self.meta.is_none() || version == "moq-lite-07")
 	}
 
 	/// The broadcasts viewer `viewer` watches: a contiguous window starting at
@@ -458,7 +461,7 @@ const ROUTE_LINGER: Duration = Duration::from_millis(32 * 25);
 /// Drop what a cell built on `rt`, if Criterion's filter ran it, and assert every task its
 /// sessions and origins spawned ends with it: a task that outlives its handles leaks for
 /// as long as a relay runs. The origins may first wait out [`ROUTE_LINGER`], on a paused
-/// clock so the wait costs nothing.
+/// clock so the wait costs nothing, or by moving a manual clock the runtime has installed.
 fn retire<T>(rt: &tokio::runtime::Runtime, built: Option<T>) {
 	let Some(built) = built else {
 		return;
@@ -477,7 +480,12 @@ fn retire<T>(rt: &tokio::runtime::Runtime, built: Option<T>) {
 			}
 		};
 		settle().await;
-		tokio::time::sleep(ROUTE_LINGER).await;
+		match kio::clock::Installed::current() {
+			Some(clock) => {
+				clock.advance(ROUTE_LINGER).expect("the linger fits the clock");
+			}
+			None => tokio::time::sleep(ROUTE_LINGER).await,
+		}
 		settle().await;
 	});
 	assert_eq!(rt.metrics().num_alive_tasks(), 0, "tasks outlived the cell's handles");
@@ -548,11 +556,14 @@ impl MeasurementClock {
 	}
 }
 
-/// Append the next group on a [`timed`] track, one millisecond past its largest start or at
-/// 0 on an empty track, so groups keep the key order a counter would give them.
-fn append_next(track: &track::Producer) -> group::Producer {
+/// Append the next group on a [`timed`] track, opened by `first`, one millisecond past its
+/// largest start or at 0 on an empty track, so groups keep the key order a counter would give
+/// them.
+fn append_next(track: &track::Producer, first: &Bytes) -> group::Producer {
 	let key = track.largest().map_or(0, |largest| largest.group + 1);
-	track.append_group(Timestamp::from_millis(key).unwrap()).unwrap()
+	track
+		.append_group(Frame::new(Timestamp::from_millis(key).unwrap(), first.clone()))
+		.unwrap()
 }
 
 /// Where a group on a [`timed`] track starts, as its frames' timestamp.
@@ -562,18 +573,14 @@ fn at(group: &group::Producer) -> Timestamp {
 
 /// The groups from the one starting at `key` onward.
 fn from(key: u64) -> track::Range {
-	track::Range {
-		start: track::Start::Time(key),
-		end: None,
-		..Default::default()
-	}
+	track::Range::from(track::Start::Time(key))
 }
 
 fn write_group(track: &track::Producer, payload: &Bytes, frames: usize) -> u64 {
-	let mut group = append_next(track);
+	let mut group = append_next(track, payload);
 	let timestamp = at(&group);
-	for _ in 0..frames {
-		group.write_frame(timestamp, payload.clone()).unwrap();
+	for _ in 1..frames {
+		group.write_frame(Frame::new(timestamp, payload.clone())).unwrap();
 	}
 	let group = group.finish().unwrap();
 	group.start
@@ -798,7 +805,7 @@ impl<B: Backend> Cluster<B> {
 		options.transport.stream_buffer = self.window;
 		// Draft 22 keeps its SETUP stream open beside the groups, and moq-lite-07 the
 		// relay's Announce Stream: neither may take the one grant the groups share.
-		let persistent = !self.version.is_lite() || self.version.as_str() == "moq-lite-07-wip";
+		let persistent = !self.version.is_lite() || self.version.as_str() == "moq-lite-07";
 		options.transport.max_concurrent_uni_streams = self.credit.map(|credit| credit + usize::from(persistent));
 		options.client_discovers_all = self.discovers_all;
 		// Hidden included, as the dash's `.stats/` scope sees its subtree.
@@ -933,7 +940,7 @@ struct Room<B: Backend> {
 	payloads: Vec<Bytes>,
 	/// The sequence each broadcast's next datagram takes.
 	next: Vec<u64>,
-	cache_now: moq_net::time::Instant,
+	cache_now: moq_net::clock::Instant,
 	clock: Clock,
 	/// Counts the timed rounds' instructions into `retired` for the allocation report.
 	instructions: Option<Instructions>,
@@ -1008,7 +1015,7 @@ impl<B: Backend> Room<B> {
 				.map(|index| Bytes::from(vec![index as u8; shape.frame]))
 				.collect(),
 			next: vec![0; shape.total()],
-			cache_now: moq_net::time::Instant::now(),
+			cache_now: moq_net::clock::Instant::now(),
 			clock: match std::env::var_os("SESSION_CPU") {
 				Some(_) => Clock::Thread,
 				None => Clock::Wall,
@@ -1053,8 +1060,7 @@ impl<B: Backend> Room<B> {
 			// Every request names one group and its type encodes in one byte. moq-lite-07 has no
 			// FETCH: it asks for a held group with a SUBSCRIBE bounded to it.
 			let kind = match room.cluster.version.as_str() {
-				"moq-lite-07-wip" => 2,
-				_ if room.cluster.version.is_lite() => 3,
+				"moq-lite-07" => 2,
 				_ => 0x16,
 			};
 			let upstream_fetches = room
@@ -1174,7 +1180,8 @@ impl<B: Backend> Room<B> {
 			let sequence = self.next[broadcast];
 			let payload = self.payloads[sequence as usize % DATAGRAM_PAYLOADS].clone();
 			let track = &mut self.cluster.datagrams[broadcast];
-			assert_eq!(track.append(Timestamp::ZERO, payload).unwrap(), sequence);
+			let key = Timestamp::from_millis(sequence).expect("a bench key fits");
+			track.write(moq_net::datagram::Datagram::new(key, payload)).unwrap();
 			self.next[broadcast] = sequence + 1;
 		}
 	}
@@ -1212,7 +1219,7 @@ impl<B: Backend> Room<B> {
 				let mut attempts = 0;
 				loop {
 					match consumer.poll_recv(&waiter) {
-						std::task::Poll::Ready(Ok(Some(datagram))) if datagram.sequence == last => break,
+						std::task::Poll::Ready(Ok(Some(datagram))) if datagram.timestamp.value() == last => break,
 						std::task::Poll::Ready(Ok(Some(_))) => continue,
 						std::task::Poll::Ready(end) => panic!("the datagram track ended: {end:?}"),
 						std::task::Poll::Pending => {
@@ -1241,7 +1248,7 @@ impl<B: Backend> Room<B> {
 				let first = self.next[broadcast] - burst;
 				for sequence in first..first + burst {
 					let datagram = consumer.recv().await.unwrap().expect("track ended");
-					assert_eq!(datagram.sequence, sequence, "datagram lost or reordered");
+					assert_eq!(datagram.timestamp.value(), sequence, "datagram lost or reordered");
 					assert_eq!(
 						datagram.payload,
 						self.payloads[sequence as usize % DATAGRAM_PAYLOADS],
@@ -1261,8 +1268,10 @@ impl<B: Backend> Room<B> {
 		self.written += 1;
 
 		for (writing, &broadcast) in self.writing.iter_mut().zip(&self.watched) {
-			let group = writing.get_or_insert_with(|| append_next(&self.cluster.tracks[broadcast]));
-			group.write_frame(at(group), self.payload.clone()).unwrap();
+			match writing {
+				Some(group) => group.write_frame(Frame::new(at(group), self.payload.clone())).unwrap(),
+				None => *writing = Some(append_next(&self.cluster.tracks[broadcast], &self.payload)),
+			}
 			if last {
 				writing.take().expect("written above").finish().unwrap();
 			}
@@ -1335,6 +1344,12 @@ fn delivery<B: Backend>(c: &mut Criterion, name: &str, shapes: impl IntoIterator
 	for version in VERSIONS {
 		for shape in shapes.iter().filter(|shape| shape.runs_on(version)) {
 			let rt = runtime();
+			// A datagram track ages what it holds on the clock it captured, here every track
+			// in the room: frozen, so a slow round measures its cost rather than losing the
+			// datagrams it held past their age. `retire` moves it past the route linger.
+			if shape.datagrams {
+				kio::clock::Manual::new().install(rt.handle());
+			}
 			// Built on first call: Criterion only calls a routine its filter
 			// selects, and calls it again for every sample.
 			let mut room = None;
@@ -1573,9 +1588,9 @@ fn join<B: Backend>(c: &mut Criterion, name: &str, shapes: impl IntoIterator<Ite
 						for track in &cluster.tracks {
 							for key in 0..shape.history as u64 {
 								let start = Timestamp::from_millis(key).unwrap();
-								let mut group = track.append_group(start).unwrap();
-								for _ in 0..shape.group_frames {
-									group.write_frame(start, payload.clone()).unwrap();
+								let mut group = track.append_group(Frame::new(start, payload.clone())).unwrap();
+								for _ in 1..shape.group_frames {
+									group.write_frame(Frame::new(start, payload.clone())).unwrap();
 								}
 								group.finish().unwrap();
 							}
@@ -2050,7 +2065,7 @@ pub(crate) fn fanout_threads<B: Backend>(c: &mut Criterion) {
 	// Groups delivered per round: one to each viewer.
 	group.throughput(Throughput::Elements(shape.viewers as u64));
 	for workers in [1, 16] {
-		for version in ["moq-lite-06", "moq-lite-07-wip"] {
+		for version in ["moq-lite-06", "moq-lite-07"] {
 			let rt = threaded(workers);
 			let mut room = None;
 			group.bench_function(format!("{version}/workers={workers}"), |b| {

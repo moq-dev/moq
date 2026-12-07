@@ -1,8 +1,8 @@
-# [XS] moq-quic is listed on the public QUIC interop matrix
+# [XS] kuic is listed on the public QUIC interop matrix
 
 ## Goal
 
-moq-quic appears on <https://interop.seemann.io>: its image is published and
+kuic appears on <https://interop.seemann.io>: its image is published and
 registered in quic-interop/quic-interop-runner, so other implementers test
 against it on their own schedule.
 

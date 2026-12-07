@@ -1,7 +1,7 @@
 {
 	"name": "@moq/net",
 	"type": "module",
-	"version": "0.4.2",
+	"version": "0.22.0",
 	"description": "The networking layer for Media over QUIC: real-time pub/sub with built-in caching, fan-out, and prioritization.",
 	"license": "(MIT OR Apache-2.0)",
 	"repository": {
@@ -12,8 +12,7 @@
 	"sideEffects": false,
 	"exports": {
 		".": "./src/index.ts",
-		"./prefix": "./src/prefix.ts",
-		"./zod": "./src/zod.ts"
+		"./prefix": "./src/prefix.ts"
 	},
 	"scripts": {
 		"build": "rm -rf dist && tsc -b tsconfig.build.json && bun ../common/package.ts && tsc --project test-dts/tsconfig.json",
@@ -27,14 +26,10 @@
 		"@moq/signals": "workspace:*",
 		"pako": "^3.0.3"
 	},
-	"peerDependencies": {
-		"zod": "^4.5.0"
-	},
 	"devDependencies": {
-		"@types/bun": "^1.4.4",
-		"@types/node": "^26.6.6",
-		"@typescript/lib-dom": "npm:@types/web@^0.0.358",
-		"fast-check": "^4.10.2",
+		"@types/bun": "^1.4.5",
+		"@types/node": "^26.6.11",
+		"fast-check": "^4.11.0",
 		"playwright": "1.64.1",
 		"typescript": "7.0.2"
 	}

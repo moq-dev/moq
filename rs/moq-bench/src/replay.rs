@@ -16,6 +16,7 @@
 //!   one identity, counted across resubscribes to that identity.
 //! - `status`: every `--report`, each path's state, groups read, and last arrival.
 
+use moq_net::frame::Frame;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -60,7 +61,7 @@ pub struct Args {
 
 	/// The relay to dial and how.
 	#[usage(flatten)]
-	client: moq_tokio::connect::Config,
+	client: moq_tokio::connect::Peer,
 
 	/// QUIC transport tuning (`--quic-*`).
 	#[usage(flatten)]
@@ -108,6 +109,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
 	moq_tokio::crypto::install_default();
 	let url = args
 		.client
+		.target
 		.url
 		.clone()
 		.ok_or_else(|| anyhow::anyhow!("--connect is required"))?;
@@ -185,32 +187,39 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
 		.init(args.quic.clone())?
 		.with_publisher(&publish)
 		.with_subscriber(consume.clone());
-	let reconnect = client.connect(url);
+	// A stop during the first dial still takes the cleanup below.
+	let reconnect = tokio::select! {
+		res = client.connect(url) => Some(res),
+		_ = tokio::signal::ctrl_c() => None,
+	};
 
-	let result = loop {
-		tokio::select! {
-			// We hold the handle, so the loop only stops by giving up.
-			closed = reconnect.closed() => break Err(match closed {
-				Err(err) => anyhow::Error::from(err).context("the connection gave up"),
-				Ok(()) => anyhow::anyhow!("the connection stopped"),
-			}),
-			Some(res) = tasks.join_next() => match res {
-				Ok(Ok(())) => {}
-				Ok(Err(err)) => break Err(err),
-				Err(err) => break Err(err.into()),
-			},
-			_ = tokio::signal::ctrl_c() => break Ok(()),
-		}
+	let result = match &reconnect {
+		None => Ok(()),
+		Some(Err(err)) => Err(anyhow::Error::from(err.clone()).context("failed to connect")),
+		Some(Ok(reconnect)) => loop {
+			tokio::select! {
+				// We hold the handle, so the loop only stops by giving up.
+				closed = reconnect.closed() => break Err(match closed {
+					Err(err) => anyhow::Error::from(err).context("the connection gave up"),
+					Ok(()) => anyhow::anyhow!("the connection stopped"),
+				}),
+				Some(res) = tasks.join_next() => match res {
+					Ok(Ok(())) => {}
+					Ok(Err(err)) => break Err(err),
+					Err(err) => break Err(err.into()),
+				},
+				_ = tokio::signal::ctrl_c() => break Ok(()),
+			}
+		},
 	};
 
 	// A stop is a publisher leaving on purpose: finish every track before the producers go.
-	// After a failure, abort each with its cause rather than drop it unfinished.
+	// After a failure, drop each unfinished.
 	for track in tracks.drain(..) {
-		// Fails only once the track already ended, which is all either wants.
-		let _ = match &result {
-			Ok(()) => track.finish().map(drop),
-			Err(err) => track.abort(moq_net::Error::Transport(format!("{err:#}"))),
-		};
+		if result.is_ok() {
+			// Fails only once the track already ended, which is all a stop wants.
+			let _ = track.finish();
+		}
 	}
 	// End the session with a close rather than leaving the relay to wait out its idle
 	// timeout, so a stopped publisher is a source ending now.
@@ -232,8 +241,7 @@ async fn produce(track: track::Producer, interval: Duration) -> anyhow::Result<(
 		let start = previous.map_or(millis(), |previous| millis().max(previous + 1));
 		previous = Some(start);
 		let start = moq_net::Timestamp::from_millis(start)?;
-		let mut group = track.append_group(start)?;
-		group.write_frame(start, Bytes::copy_from_slice(&sequence.to_be_bytes()))?;
+		let group = track.append_group(Frame::new(start, Bytes::copy_from_slice(&sequence.to_be_bytes())))?;
 		group.finish()?;
 	}
 	Ok(())

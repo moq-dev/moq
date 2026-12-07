@@ -81,6 +81,7 @@ impl annexb::Codec for Codec {
 
 #[cfg(test)]
 mod tests {
+	use crate::container::test_util::Lazy;
 	use std::task::Poll;
 
 	use bytes::{Bytes, BytesMut};
@@ -109,7 +110,7 @@ mod tests {
 			profile_space: 0,
 			profile_idc: 1,
 			profile_compatibility_flags: [0, 0, 0, 0],
-			tier_flag: false,
+			tier: hang::catalog::Tier::Main,
 			level_idc: 93,
 			constraint_flags: [0, 0, 0, 0, 0, 0],
 		});
@@ -135,7 +136,7 @@ mod tests {
 		out.freeze()
 	}
 
-	fn write_length_prefixed(group: &mut moq_net::group::Producer, timestamp_us: u64, nals: &[&[u8]]) {
+	fn write_length_prefixed(group: &mut Lazy, timestamp_us: u64, nals: &[&[u8]]) {
 		let mut payload = BytesMut::new();
 		for nal in nals {
 			payload.extend_from_slice(&(nal.len() as u32).to_be_bytes());
@@ -148,9 +149,9 @@ mod tests {
 			payload: payload.freeze(),
 			keyframe: false,
 		};
-		<crate::catalog::hang::Container as crate::container::Container>::write(
-			&crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
-			group,
+		<crate::catalog::hang::Wire as crate::container::Container>::write(
+			&crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
+			&mut group.writer(),
 			&[frame],
 		)
 		.unwrap();
@@ -166,7 +167,7 @@ mod tests {
 		first.track = Some("a".into());
 		moving
 			.catalog
-			.modify(moving.catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -187,7 +188,7 @@ mod tests {
 		assert_ne!(first_prefix, second_prefix);
 		moving
 			.catalog
-			.modify(moving.catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -212,11 +213,11 @@ mod tests {
 			.create_track("video.hvc1", hang::container::track_info(hang::catalog::PRIORITY.video))
 			.unwrap();
 
-		let mut g0 = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
+		let mut g0 = Lazy::new(&track);
 		write_length_prefixed(&mut g0, 0, &[idr]);
 		g0.finish().unwrap();
 
-		let mut g1 = track.create_group(moq_net::group::Info { start: 1 }).unwrap();
+		let mut g1 = Lazy::new(&track);
 		write_length_prefixed(&mut g1, 33_000, &[trail]);
 		g1.finish().unwrap();
 		let _track = track.finish().unwrap();
@@ -269,7 +270,7 @@ mod tests {
 			profile_space: 0,
 			profile_idc: 1,
 			profile_compatibility_flags: [0x60, 0, 0, 0],
-			tier_flag: false,
+			tier: hang::catalog::Tier::Main,
 			level_idc: 93,
 			constraint_flags: [0x90, 0, 0, 0, 0, 0],
 		});
@@ -278,17 +279,12 @@ mod tests {
 		config.container = hang::catalog::Container::Legacy;
 		let sibling_config = config.clone();
 		let mut live = Live::new(".hev1", |catalog, name| {
-			catalog
-				.modify(catalog.next_timestamp())
-				.unwrap()
-				.video
-				.renditions
-				.insert(name, config);
+			catalog.modify(None).unwrap().video.renditions.insert(name, config);
 		});
 		let primary = live.track.name().to_string();
 		let mut sibling = live.add_track(".sibling", |catalog, name| {
 			catalog
-				.modify(catalog.next_timestamp())
+				.modify(None)
 				.unwrap()
 				.video
 				.renditions
@@ -297,7 +293,7 @@ mod tests {
 		assert!(primary.as_str() < sibling.name(), "the primary is first by name");
 		let set_enabled = |live: &mut Live, enabled: bool| {
 			live.catalog
-				.modify(live.catalog.next_timestamp())
+				.modify(None)
 				.unwrap()
 				.video
 				.renditions
@@ -342,7 +338,7 @@ mod tests {
 			let track = broadcast
 				.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
 				.unwrap();
-			let mut group = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
+			let mut group = Lazy::new(&track);
 			let nals: &[&[u8]] = &[&[0x40, 1, 0x0c], &[0x42, 1, 1], &[0x44, 1, 0xc0], &[0x26, 1, 0x88]];
 			write_length_prefixed(&mut group, 0, nals);
 			group.finish().unwrap();

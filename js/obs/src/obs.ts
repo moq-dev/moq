@@ -31,9 +31,14 @@ const START_TIMEOUT = Duration.secs(30);
 
 // libobs holds at most this many video encoders per output (MAX_OUTPUT_VIDEO_ENCODERS), one per rendition.
 const MAX_RENDITIONS = 10;
+// Lowest bitrates in bits per second, above what a caller passing kbps would write.
+const MIN_VIDEO_BPS = 10_000;
+const MIN_AUDIO_BPS = 6_000;
 
 /** How to reach OBS. */
 export interface ConnectProps {
+	/** Cancel the connection attempt, including its startup requests. Use AbortSignal.timeout for a deadline. */
+	signal?: AbortSignal;
 	/** The password set in OBS under Tools > WebSocket Server Settings. */
 	password?: string;
 	/** The obs-websocket port on this machine. Defaults to {@link PORT}. */
@@ -79,11 +84,11 @@ export interface Config {
 		size?: { width: number; height: number };
 		/** Whole frames per second. */
 		fps?: number;
-		/** The top rendition's bitrate in kbps. */
+		/** The top rendition's bitrate in bits per second (at least 10,000), rounded to the whole kbps OBS stores. */
 		bitrate?: number;
 	};
 	audio?: {
-		/** The audio bitrate in kbps. */
+		/** The audio bitrate in bits per second (at least 6,000), rounded to the whole kbps OBS stores. */
 		bitrate?: number;
 	};
 }
@@ -108,8 +113,8 @@ export type StreamState = "stopped" | "starting" | "live" | "reconnecting" | "st
 export interface Stats {
 	/** Bytes the output has sent since it last (re)started. */
 	bytes: number;
-	/** Bits per second over the last second; `undefined` until two samples exist. */
-	bitrate: number | undefined;
+	/** Bits per second over the last second; absent until two samples exist. */
+	bitrate?: number;
 	/** How congested the output is, from 0 to 1, as OBS's status bar shows it. */
 	congestion: number;
 	frames: {
@@ -128,6 +133,8 @@ export interface Source {
 	url: string | URL;
 	/** The broadcast path to play. */
 	broadcast: string;
+	/** Optional bearer token for the relay, stored separately from the source URL. */
+	token?: string;
 	/** The source's name in OBS. Defaults to `MoQ <broadcast>`. */
 	name?: string;
 	/** The scene to add it to. Defaults to the scene on program. */
@@ -135,6 +142,7 @@ export interface Source {
 }
 
 const VersionResponse = z.object({ obsVersion: z.string(), obsWebSocketVersion: z.string() });
+const SourceDefaults = z.object({ defaultInputSettings: z.object({ bearer_token: z.optional(z.string()) }) });
 const InputKinds = z.object({ inputKinds: z.array(z.string()) });
 const Profiles = z.object({ currentProfileName: z.string(), profiles: z.array(z.string()) });
 const Parameter = z.object({ parameterValue: z.nullable(z.string()) });
@@ -180,12 +188,15 @@ export async function connect(props: ConnectProps = {}): Promise<Obs> {
 	const port = props.port ?? PORT;
 	if (!Number.isInteger(port) || port < 1 || port > 65535) throw new RangeError(`invalid port: ${port}`);
 
-	const session = await Session.connect(new URL(`ws://127.0.0.1:${port}`), props.password);
+	const session = await Session.connect(new URL(`ws://127.0.0.1:${port}`), props.password, props.signal);
+	const cancel = () => session.close();
+	props.signal?.addEventListener("abort", cancel, { once: true });
 	try {
+		props.signal?.throwIfAborted();
 		const version = VersionResponse.parse(await session.request("GetVersion"));
 		const kinds = InputKinds.parse(await session.request("GetInputKindList", { unversioned: true }));
 		const status = StreamStatus.parse(await session.request("GetStreamStatus"));
-		return Obs.make(
+		return makeObs(
 			session,
 			{ obs: version.obsVersion, websocket: version.obsWebSocketVersion },
 			kinds.inputKinds.includes("moq_source"),
@@ -193,9 +204,15 @@ export async function connect(props: ConnectProps = {}): Promise<Obs> {
 		);
 	} catch (error) {
 		session.close();
+		props.signal?.throwIfAborted();
 		throw error;
+	} finally {
+		props.signal?.removeEventListener("abort", cancel);
 	}
 }
+
+// Builds an `Obs` for `connect`, which the private constructor otherwise keeps out of reach.
+let makeObs: (session: Session, version: Version, plugin: boolean, stream: StreamState) => Obs;
 
 /** A connection to the OBS on this machine. */
 export class Obs {
@@ -219,9 +236,8 @@ export class Obs {
 	/** Settles with `null` after {@link close}, or the error that ended the connection, such as OBS quitting. */
 	readonly closed: GetPromise<Error | null>;
 
-	/** Wrap a connected session. @internal Use {@link connect}. */
-	static make(session: Session, version: Version, plugin: boolean, stream: StreamState): Obs {
-		return new Obs(session, version, plugin, stream);
+	static {
+		makeObs = (session, version, plugin, stream) => new Obs(session, version, plugin, stream);
 	}
 
 	private constructor(session: Session, version: Version, plugin: boolean, stream: StreamState) {
@@ -267,10 +283,8 @@ export class Obs {
 		if (destination.kind === "moq") this.#requirePlugin();
 		const fps = config.video?.fps;
 		if (fps !== undefined && (!Number.isInteger(fps) || fps < 1)) throw new RangeError(`invalid fps: ${fps}`);
-		for (const kbps of [config.video?.bitrate, config.audio?.bitrate]) {
-			if (kbps !== undefined && (!Number.isInteger(kbps) || kbps < 1))
-				throw new RangeError(`invalid bitrate: ${kbps}`);
-		}
+		const videoKbps = kbps(config.video?.bitrate, MIN_VIDEO_BPS);
+		const audioKbps = kbps(config.audio?.bitrate, MIN_AUDIO_BPS);
 		const size = config.video?.size;
 		if (size && !(fits(size.width) && fits(size.height))) {
 			throw new RangeError(
@@ -371,8 +385,8 @@ export class Obs {
 			["SimpleOutput", "UseAdvanced", "true"],
 			["SimpleOutput", "x264Settings", options],
 		];
-		if (config.video?.bitrate !== undefined) live.push(["SimpleOutput", "VBitrate", String(config.video.bitrate)]);
-		if (config.audio?.bitrate !== undefined) live.push(["SimpleOutput", "ABitrate", String(config.audio.bitrate)]);
+		if (videoKbps !== undefined) live.push(["SimpleOutput", "VBitrate", String(videoKbps)]);
+		if (audioKbps !== undefined) live.push(["SimpleOutput", "ABitrate", String(audioKbps)]);
 
 		if (stale.length > 0) await this.#setParameter(...PENDING, "true");
 
@@ -422,6 +436,21 @@ export class Obs {
 	/** Adds a MoQ Source playing `source.broadcast` to a scene. */
 	async addSource(source: Source): Promise<void> {
 		this.#requirePlugin();
+		if (source.token) {
+			const url = new URL(source.url);
+			if (["http:", "ws:", "tcp:"].includes(url.protocol))
+				throw new Error("Bearer token requires a secure relay URL");
+			const params =
+				url.protocol === "unix:"
+					? new URLSearchParams(url.searchParams.get("path")?.split(/\?(.*)/s)[1])
+					: url.searchParams;
+			if (params.has("jwt")) throw new Error("Remove the jwt parameter before setting a bearer token");
+			const defaults = SourceDefaults.parse(
+				await this.#session.request("GetInputDefaultSettings", { inputKind: "moq_source" }),
+			);
+			if (defaults.defaultInputSettings.bearer_token === undefined)
+				throw new Error("Update the MoQ Source plugin to use a bearer token");
+		}
 		const scene =
 			source.scene ??
 			ProgramScene.parse(await this.#session.request("GetCurrentProgramScene")).currentProgramSceneName;
@@ -429,7 +458,7 @@ export class Obs {
 			sceneName: scene,
 			inputName: source.name ?? `MoQ ${source.broadcast}`,
 			inputKind: "moq_source",
-			inputSettings: { url: String(source.url), broadcast: source.broadcast },
+			inputSettings: { url: String(source.url), broadcast: source.broadcast, bearer_token: source.token },
 			sceneItemEnabled: true,
 		});
 	}
@@ -482,6 +511,9 @@ export class Obs {
 	// coalesces a quick STARTING then STOPPED back into the value it started at.
 	async #transition(request: string, target: "STARTED" | "STOPPED") {
 		const { promise, resolve, reject } = Promise.withResolvers<void>();
+		// A STOPPED event can reject this while the request is in flight, or after the connection
+		// closing has already settled the race; either way the error reaches the caller elsewhere.
+		promise.catch(() => {});
 		const dispose = this.#session.on("StreamStateChanged", (data) => {
 			const state = StreamStateChanged.safeParse(data).data?.outputState;
 			if (state === `OBS_WEBSOCKET_OUTPUT_${target}`) resolve();
@@ -534,29 +566,41 @@ export class Obs {
 		effect.spawn(async () => {
 			let previous: { bytes: number; at: ReturnType<typeof now> } | undefined;
 			while (!abort.aborted) {
-				const [status, obs] = await Promise.all([
+				// Finish both requests before polling again so a failing RPC cannot
+				// pile up requests behind a slow one.
+				const [stream, stats] = await Promise.allSettled([
 					this.#session.request("GetStreamStatus").then((data) => StreamStatus.parse(data)),
 					this.#session.request("GetStats").then((data) => ObsStats.parse(data)),
-				]).catch(() => [undefined, undefined] as const);
-				if (!status || !obs || abort.aborted) return;
+				]);
+				if (abort.aborted) return;
 
-				const at = now();
-				this.#skippedBase ??= obs.outputSkippedFrames;
-				// The byte count restarts when OBS reconnects the output.
-				const sent =
-					previous && status.outputBytes >= previous.bytes ? status.outputBytes - previous.bytes : undefined;
-				const seconds = previous ? at.since(previous.at).asSecs() : 0;
-				this.#stats.set({
-					bytes: status.outputBytes,
-					bitrate: sent !== undefined && seconds > 0 ? (sent * 8) / seconds : undefined,
-					congestion: status.outputCongestion,
-					frames: {
-						total: status.outputTotalFrames,
-						dropped: status.outputSkippedFrames,
-						skipped: obs.outputSkippedFrames - this.#skippedBase,
-					},
-				});
-				previous = { bytes: status.outputBytes, at };
+				if (stream.status === "fulfilled" && stats.status === "fulfilled") {
+					const status = stream.value;
+					const obs = stats.value;
+					const at = now();
+					this.#skippedBase ??= obs.outputSkippedFrames;
+					// The byte count restarts when OBS reconnects the output.
+					const sent =
+						previous && status.outputBytes >= previous.bytes
+							? status.outputBytes - previous.bytes
+							: undefined;
+					const seconds = previous ? at.since(previous.at).asSecs() : 0;
+					this.#stats.set({
+						bytes: status.outputBytes,
+						// Absent rather than `undefined` until a sample pair exists, so `"bitrate" in stats` narrows.
+						...(sent !== undefined && seconds > 0 ? { bitrate: (sent * 8) / seconds } : {}),
+						congestion: status.outputCongestion,
+						frames: {
+							total: status.outputTotalFrames,
+							dropped: status.outputSkippedFrames,
+							skipped: obs.outputSkippedFrames - this.#skippedBase,
+						},
+					});
+					previous = { bytes: status.outputBytes, at };
+				} else {
+					this.#stats.set(undefined);
+					previous = undefined;
+				}
 				await sleep(POLL, { signal: abort }).catch(() => {});
 			}
 		});
@@ -569,6 +613,16 @@ const MAX_SIDE = 4096;
 
 function fits(side: number): boolean {
 	return Number.isInteger(side) && side >= MIN_SIDE && side <= MAX_SIDE;
+}
+
+// The whole kbps OBS stores for a bitrate in bits per second. The floor is what catches a caller
+// passing kbps (`6000`, `128`), which would otherwise stream at a thousandth of the rate.
+function kbps(bps: number | undefined, min: number): number | undefined {
+	if (bps === undefined) return undefined;
+	if (!Number.isFinite(bps) || bps < min) {
+		throw new RangeError(`invalid bitrate: ${bps}, must be bits per second, at least ${min}`);
+	}
+	return Math.round(bps / 1000);
 }
 
 // Compares dotted versions numerically; a missing part counts as 0.

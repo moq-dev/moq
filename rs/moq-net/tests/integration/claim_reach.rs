@@ -6,7 +6,6 @@
 
 use crate::support;
 use support::AppendNext;
-use support::AtStart;
 
 use std::{rc::Rc, time::Duration};
 
@@ -22,7 +21,7 @@ fn produce_origin(hop: u64) -> origin::Producer {
 }
 
 fn lite07() -> Version {
-	"moq-lite-07-wip".parse().unwrap()
+	"moq-lite-07".parse().unwrap()
 }
 
 fn prefixes(members: &[&str]) -> Prefixes {
@@ -63,8 +62,7 @@ fn claim(origin: &origin::Producer, granted: &[&str], prefix: &str) -> Rc<origin
 					track::Info::default().with_timescale(moq_net::Timescale::MILLI),
 				)
 				.unwrap();
-			let mut group = track.append_next().unwrap();
-			group.write_frame(group.at_start(), path.into_bytes()).unwrap();
+			let group = track.append_next(path.into_bytes()).unwrap();
 			group.finish().unwrap();
 			route.announce().unwrap();
 			routes.push((route, track));
@@ -122,7 +120,13 @@ async fn a_claim_is_shown_no_broader_than_its_grant_through_relays() {
 		let refused = kio::clock::timeout(Duration::from_secs(5), first(node, "a/q"))
 			.await
 			.expect("a request beside the grant waits");
-		assert!(matches!(refused, Err(Error::Unroutable)), "at {hop}: {refused:?}");
+		assert!(
+			matches!(refused, Err(Error::Stream(moq_net::StreamError::Unroutable))),
+			"at {hop}: {refused:?}"
+		);
 	}
+	// The claim answers with a job of its own identity, which resets the first subscription.
+	assert!(first(&two, "a/b/c").await.is_err());
+	settle().await;
 	assert_eq!(first(&two, "a/b/c").await.unwrap(), "a/b/c");
 }

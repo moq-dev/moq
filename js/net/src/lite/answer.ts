@@ -289,7 +289,6 @@ export class Answer {
 			// above the path than the path is deep.
 			const depth = BigInt(Path.parts(path).length);
 			const above = snap.route.above ?? 0n;
-			// biome-ignore lint/complexity/useMathMinMax: bigint operands; Math.min throws on bigint.
 			const claim = { ...ownClaim(epoch ?? 0n, above < depth ? above : depth), cost };
 			const sent = this.#live.get(path);
 			if (!sent || !sameIdentity(sent.snap, snap)) {

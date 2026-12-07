@@ -1,18 +1,19 @@
 import type { Duration } from "@moq/clock";
-import { type Getter, race } from "@moq/signals";
+import { race } from "@moq/signals";
 import { ConnectTimeout, closeReason, error, fromClose, ProtocolViolation } from "../error.ts";
 import type { Cost } from "../hop.ts";
-import * as Ietf from "../ietf/index.ts";
 import { IMPLEMENTATION } from "../implementation.ts";
 import * as Lite from "../lite/index.ts";
 import type { Consumer as OriginConsumer, Producer as OriginProducer } from "../origin.ts";
 import { Stream } from "../stream.ts";
 import { untilAborted } from "../util/abort.ts";
 import { after } from "../util/timer.ts";
+import { acceptable } from "./connect.ts";
 import { DISCOVERY_REMOVED, forwardAnnounced } from "./forward.ts";
-import { checkCost, DEFAULT_TIMEOUT, exchangeSetup, handsOff, type Link, link } from "./handshake.ts";
-import * as KeepAlive from "./keep_alive.ts";
+import { checkCost, connectTimeout, handsOff, link, pinned, type SessionProps } from "./handshake.ts";
+import * as Liveness from "./liveness.ts";
 import type { Session } from "./session.ts";
+import { protocolOf } from "./transport.ts";
 
 /** Options for {@link Connection.accept}. */
 export interface AcceptProps {
@@ -21,13 +22,17 @@ export interface AcceptProps {
 	/** The request URL associated with the transport. */
 	url: URL;
 
-	/** Bound SETUP in milliseconds (default: 30000; zero waits until aborted). Throws ConnectTimeout. */
-	timeout?: Duration;
+	/** Bound SETUP (default: 30 s; `null` waits until aborted). Throws ConnectTimeout. */
+	timeout?: Duration | null;
 	/** Abort the handshake and release the transport; ignored after acceptance completes. */
 	signal?: AbortSignal;
 
-	/** The only moq-lite version to accept in a `moql` SETUP, instead of the client's first; refused unless the client offers it. */
-	version?: number;
+	/**
+	 * The versions to accept, spelled like `ConnectProps.versions`; default: every supported
+	 * version, except that a `moql` SETUP selects the work-in-progress `moq-lite-08-wip` only when
+	 * listed. A session negotiating any other is refused.
+	 */
+	versions?: readonly string[];
 
 	/**
 	 * The origin whose broadcasts the session announces and serves to the peer. Omit to
@@ -49,21 +54,7 @@ export interface AcceptProps {
 
 	/** The implementation this side advertises in SETUP; see the `implementation` connect option. */
 	implementation?: string;
-
-	/** Probe a quiet client and report it through the session's `liveness`; see the `keepAlive` connect option. */
-	keepAlive?: KeepAlive.KeepAlive;
 }
-
-/** The per-session wiring shared by every negotiated protocol path. */
-type SessionProps = {
-	publish?: OriginConsumer;
-	/** Whether this side dialed; only the dialing side aborts on a publication its grant does not cover. */
-	client: boolean;
-	/** The implementation this side advertises in SETUP; empty sends nothing. */
-	implementation: string;
-	/** The peer's liveness, under a keep-alive. */
-	liveness?: Getter<KeepAlive.Liveness>;
-} & Link;
 
 /**
  * Server-side handshake: accepts a transport and performs the server half of the SETUP exchange.
@@ -74,10 +65,10 @@ export async function accept({ transport, url, ...props }: AcceptProps): Promise
 	if ("discovery" in props) throw new TypeError(DISCOVERY_REMOVED);
 	props.signal?.throwIfAborted();
 	checkCost(props.cost);
-	const limit = props.timeout ?? DEFAULT_TIMEOUT;
+	const limit = connectTimeout(props.timeout);
 	const deadline = new AbortController();
 	const signal = props.signal ? AbortSignal.any([props.signal, deadline.signal]) : deadline.signal;
-	const disarm = limit.isZero() ? () => {} : after(limit, () => deadline.abort(new ConnectTimeout(limit)));
+	const disarm = limit === null ? () => {} : after(limit, () => deadline.abort(new ConnectTimeout(limit)));
 	const pending = acceptInner(transport, url, props);
 	// As on connect, a dead transport must end a SETUP whose peer sends nothing more.
 	const terminal = transport.closed.then(fromClose, error).then((cause) => {
@@ -115,73 +106,24 @@ async function acceptInner(
 	props: Omit<AcceptProps, "transport" | "url">,
 ): Promise<Session> {
 	// Before reading the protocol, which a qmux session settles by the time its parameters arrive.
-	const liveness = props.keepAlive && (await KeepAlive.start(transport, props.keepAlive));
-	// The DOM lib has no `protocol` property yet. It is "" when none was negotiated, and
-	// undefined in a browser that predates subprotocols (Firefox before 155).
-	const protocol = (transport as { protocol?: string }).protocol;
+	const liveness = await Liveness.watch(transport);
+	const protocol = protocolOf(transport);
 
-	const wiring: SessionProps = {
+	const accepted = acceptable(props.versions);
+	if (accepted && protocol !== undefined && protocol !== Lite.ALPN && !accepted.alpns.includes(protocol)) {
+		throw new Error(`unaccepted WebTransport protocol: ${protocol}`);
+	}
+
+	const wiring = {
 		publish: props.publish,
 		client: false,
 		implementation: props.implementation ?? IMPLEMENTATION,
 		liveness,
 		...link(props),
 	};
-
-	if (protocol === Ietf.ALPN.DRAFT_23) {
-		return acceptAlpn(transport, url, Ietf.Version.DRAFT_23, wiring);
-	}
-	if (protocol === Ietf.ALPN.DRAFT_22) {
-		return acceptAlpn(transport, url, Ietf.Version.DRAFT_22, wiring);
-	}
-	if (protocol === Ietf.ALPN.DRAFT_20) {
-		return acceptAlpn(transport, url, Ietf.Version.DRAFT_20, wiring);
-	}
-	if (protocol === Ietf.ALPN.DRAFT_18) {
-		return acceptAlpn(transport, url, Ietf.Version.DRAFT_18, wiring);
-	} else if (protocol === Lite.ALPN_07_WIP) {
-		return new Lite.Connection({ url, quic: transport, version: Lite.Version.DRAFT_07, ...wiring });
-	} else if (protocol === Lite.ALPN_06) {
-		return new Lite.Connection({ url, quic: transport, version: Lite.Version.DRAFT_06, ...wiring });
-	} else if (protocol === Lite.ALPN_05) {
-		return new Lite.Connection({ url, quic: transport, version: Lite.Version.DRAFT_05, ...wiring });
-	} else if (protocol === Lite.ALPN_04) {
-		return new Lite.Connection({ url, quic: transport, version: Lite.Version.DRAFT_04, ...wiring });
-	} else if (protocol === Lite.ALPN_03) {
-		return new Lite.Connection({ url, quic: transport, version: Lite.Version.DRAFT_03, ...wiring });
-	} else if (protocol === Lite.ALPN || protocol === "" || protocol === undefined) {
-		return acceptNegotiated(transport, url, wiring, props.version);
-	} else {
-		throw new Error(`unsupported WebTransport protocol: ${protocol}`);
-	}
-}
-
-/**
- * Moq-transport accept: ALPN already pinned the version. SETUP is exchanged over
- * a pair of uni streams using stream type 0x2F00.
- */
-async function acceptAlpn(
-	transport: WebTransport,
-	url: URL,
-	version: Ietf.IetfVersion,
-	wiring: SessionProps,
-): Promise<Session> {
-	// Spread whole, so every negotiated flag reaches the connection.
-	// The IETF session code loads on demand, since most sessions negotiate lite; the ALPN already
-	// committed to IETF, so fetch it alongside SETUP.
-	const [setup, { Connection }] = await Promise.all([
-		exchangeSetup(transport, version, wiring.implementation, wiring),
-		import("../ietf/connection.ts"),
-	]);
-
-	return new Connection({
-		...wiring,
-		client: false,
-		url,
-		quic: transport,
-		...setup,
-		version,
-	});
+	return (
+		(await pinned(url, transport, protocol, wiring)) ?? acceptNegotiated(transport, url, wiring, accepted?.setup)
+	);
 }
 
 /** `moql`, or no subprotocol: negotiate moq-lite in SETUP. */
@@ -189,14 +131,14 @@ async function acceptNegotiated(
 	transport: WebTransport,
 	url: URL,
 	wiring: SessionProps,
-	version?: number,
+	accepted?: readonly number[],
 ): Promise<Session> {
 	// The SETUP keeps lite-02's framing whichever version it offers.
 	const stream = await Stream.accept(transport, Lite.Version.DRAFT_02);
 	if (!stream) throw new Error("no incoming bidi stream for SETUP");
 
 	const client = await Lite.ClientSetup.decode(stream.reader);
-	const selected = select(client, version);
+	const selected = select(client, accepted);
 
 	await new Lite.ServerSetup(selected).encode(stream.writer);
 	if (handsOff(selected)) {
@@ -206,14 +148,19 @@ async function acceptNegotiated(
 	return new Lite.Connection({ url, quic: transport, version: selected, session: stream, ...wiring });
 }
 
+// Work-in-progress lite-08 is answered only when listed, as moq-net's default versions leave it out.
+const OPT_IN: ReadonlySet<number> = new Set([Lite.Version.DRAFT_08]);
+
 /**
- * The moq-lite version a server answers a `moql` SETUP with: the client's first, or `pinned`
- * only when the client offered it. Mirrors `setup::Client::select` in moq-net.
+ * The moq-lite version a server answers a `moql` SETUP with: the client's first that `accepted`
+ * holds (default: any negotiable but opt-in). Mirrors `setup::Client::select` in moq-net.
  *
  * @internal
  */
-export function select(client: Lite.ClientSetup, pinned?: number): Lite.Version {
-	const selected = client.versions.find((v) => (pinned === undefined ? Lite.isNegotiated(v) : v === pinned));
+export function select(client: Lite.ClientSetup, accepted?: readonly number[]): Lite.Version {
+	const selected = client.versions.find((v) =>
+		accepted === undefined ? Lite.isNegotiated(v) && !OPT_IN.has(v) : accepted.includes(v),
+	);
 	if (selected === undefined || !Lite.isNegotiated(selected)) {
 		throw new Error(
 			`no common version found; client offered: ${client.versions.map((v) => v.toString(16)).join(", ")}`,

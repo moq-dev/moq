@@ -7,7 +7,7 @@ use bytes::Bytes;
 use hang::catalog::{AudioConfig, Container as CatalogContainer, VideoCodec, VideoConfig};
 use moq_net::Timestamp;
 
-use crate::catalog::hang::Container as HangContainer;
+use crate::catalog::hang::Wire as HangWire;
 use crate::codec::av1;
 use crate::container::Frame;
 use crate::container::source::{
@@ -54,7 +54,7 @@ enum Kind {
 /// group has been [`read`](Self::read) to resolve the missing fields from a keyframe.
 pub struct Muxer {
 	kind: Kind,
-	container: HangContainer,
+	container: HangWire,
 	transform: Option<VideoTransform>,
 	/// Resolved codec config record: the catalog `description`, or synthesized by the
 	/// transform from in-band parameter sets.
@@ -290,7 +290,7 @@ impl Muxer {
 				});
 				traks.push(trak);
 			}
-			CatalogContainer::Unknown(unknown) => return Err(crate::Error::unsupported_container(unknown)),
+			other => return Err(crate::Error::unsupported_container(other)),
 		}
 
 		Ok(Some(super::encode_init(ftyp, traks, trexs)?))
@@ -309,7 +309,8 @@ impl Muxer {
 	/// across the boundary.
 	///
 	/// `end`, when the caller knows where the content ends (such as the next segment's start),
-	/// times the last presented sample if neither its codec nor a duration marker does.
+	/// times the last presented sample if neither its codec nor a duration marker does, and caps a
+	/// duration a sample carries itself, such as a CMAF `trun` entry's, so none runs past it.
 	pub fn fragment(&self, sequence: u32, frames: &[Frame], end: Option<Timestamp>) -> crate::Result<Bytes> {
 		let frames = self.resolve_durations(frames, end)?;
 		Ok(super::encode_fragment(self.fragment_info(sequence), &frames)?)
@@ -317,9 +318,21 @@ impl Muxer {
 
 	/// Give every frame a duration: the one its codec states, else `end` for the last presented
 	/// one, else the gap to its successor in this slice, else the catalog frame rate / sample
-	/// rate.
+	/// rate. A duration a frame carries itself stops at `end`.
 	fn resolve_durations(&self, frames: &[Frame], end: Option<Timestamp>) -> crate::Result<Vec<Frame>> {
 		let mut frames = frames.to_vec();
+		// A frame's own duration, such as a passthrough sample's, never runs past where its
+		// content ends, as one overshooting the next group's start would: the next segment starts
+		// there. Capped before codec durations, which a millisecond-rounded end would cut short.
+		if let Some(end) = end {
+			for frame in &mut frames {
+				if let Some(duration) = frame.duration
+					&& let Some(gap) = timestamp_gap(frame.timestamp, end, self.timescale)?
+				{
+					frame.duration = Some(crate::container::earlier(duration, gap));
+				}
+			}
+		}
 		apply_codec_durations(&mut frames, self.opus);
 		if let Some(end) = end
 			&& let Some(last) = frames.iter_mut().max_by_key(|frame| frame.timestamp.as_micros().ok())
@@ -380,7 +393,7 @@ mod tests {
 			.create_track("v", timed())
 			.unwrap();
 		let mut subscriber = track.subscribe(None).ordered();
-		let mut producer = crate::container::Producer::new(track, HangContainer::legacy(crate::container::Kind::Data));
+		let mut producer = crate::container::Producer::new(track, HangWire::legacy(crate::container::Kind::Data));
 		producer.write(frame(10_000_000, true)).unwrap();
 		producer.write(frame(10_033_000, false)).unwrap();
 		let _finished = producer.finish().unwrap();
@@ -422,7 +435,7 @@ mod tests {
 			.create_track("v", timed())
 			.unwrap();
 		let mut subscriber = track.subscribe(None).ordered();
-		let mut producer = crate::container::Producer::new(track, HangContainer::legacy(crate::container::Kind::Video));
+		let mut producer = crate::container::Producer::new(track, HangWire::legacy(crate::container::Kind::Video));
 		producer.write(frame(10_000_000, true)).unwrap();
 		producer.write(frame(10_033_000, false)).unwrap();
 		producer.cut(Some(Timestamp::from_micros(10_066_000).unwrap())).unwrap();
@@ -445,7 +458,7 @@ mod tests {
 			.create_track("v", timed())
 			.unwrap();
 		let mut subscriber = track.subscribe(None).ordered();
-		let mut producer = crate::container::Producer::new(track, HangContainer::legacy(crate::container::Kind::Data));
+		let mut producer = crate::container::Producer::new(track, HangWire::legacy(crate::container::Kind::Data));
 		producer
 			.write(Frame {
 				timestamp: Timestamp::ZERO,
@@ -479,7 +492,7 @@ mod tests {
 			profile: 0x42,
 			constraints: 0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		config.description = Some(Bytes::from_static(&[1]));
 
@@ -515,7 +528,7 @@ mod tests {
 			profile: 0x64,
 			constraints: 0,
 			level: 0x28,
-			inline: true,
+			in_band: true,
 		}));
 		config.framerate = Some(25.0);
 		let mut muxer = Muxer::video(&config).unwrap();
@@ -615,6 +628,34 @@ mod tests {
 		};
 		let fragment = opus.fragment(0, &[packet], Some(at(4_000_000))).unwrap();
 		assert_eq!(super::super::sample_durations(&fragment), vec![Some(960)]);
+	}
+
+	/// A sample's own duration stops at a known end, so a fragment never runs past where its
+	/// content ends, while one ending before it keeps its own.
+	#[test]
+	fn an_end_caps_a_sample_s_own_duration() {
+		let at = |micros| Timestamp::from_micros(micros).unwrap();
+		let lasting = |millis| Frame {
+			duration: Some(Timestamp::from_millis(millis).unwrap()),
+			..frame(0, true)
+		};
+		let fragment = video_muxer().fragment(0, &[lasting(40)], Some(at(20_000))).unwrap();
+		assert_eq!(super::super::sample_durations(&fragment), vec![Some(600)]);
+		let fragment = video_muxer().fragment(0, &[lasting(10)], Some(at(20_000))).unwrap();
+		assert_eq!(super::super::sample_durations(&fragment), vec![Some(300)]);
+		// Every sample crossing the end stops there, not only the last presented.
+		let early = Frame {
+			timestamp: at(0),
+			duration: Some(Timestamp::from_millis(60).unwrap()),
+			..frame(0, true)
+		};
+		let late = Frame {
+			timestamp: at(10_000),
+			duration: Some(Timestamp::from_millis(40).unwrap()),
+			..frame(10_000, false)
+		};
+		let fragment = video_muxer().fragment(0, &[early, late], Some(at(20_000))).unwrap();
+		assert_eq!(super::super::sample_durations(&fragment), vec![Some(600), Some(300)]);
 	}
 
 	/// The end gap is measured at the output timescale, like the gaps between samples: one that

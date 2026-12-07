@@ -2,7 +2,7 @@ import { wall } from "@moq/clock";
 import * as jose from "jose";
 import * as z from "zod/mini";
 import { type Algorithm, AlgorithmSchema } from "./algorithm.ts";
-import { type Claims, ClaimsFieldsSchema, ClaimsSchema, Scope, ScopeSchema } from "./claims.ts";
+import { type Claims, ClaimsFieldsSchema, type ClaimsInput, ClaimsSchema, Scope, ScopeSchema } from "./claims.ts";
 import * as Json from "./json.ts";
 import * as Path from "./path.ts";
 import { encodeClaims, writtenScope } from "./wire.ts";
@@ -175,13 +175,13 @@ function parse(jwk: string): Key {
  * wire rather than being stamped with the current time; nor is an `id` invented.
  *
  * Takes each role as {@link Claims} spell it: its prefixes, or `{path, rate}` when capped.
- * A field {@link Claims} lacks is refused, the wire's `exp` and the legacy `put`/`get`
- * included.
+ * An omitted `root` is the empty root. A field {@link Claims} lacks is refused, the wire's
+ * `exp` and the legacy `put`/`get` included.
  *
  * Throws on a root `@moq/net`'s `Path.from` refuses, so a token is never minted for a root
  * no session can dial. Verifying never checks the root, so tokens minted before stay valid.
  */
-async function sign(key: Key, claims: Claims): Promise<string> {
+async function sign(key: Key, claims: ClaimsInput): Promise<string> {
 	ensureOperationSupported(key, "sign");
 
 	// Scope-check and sign what the schema parsed, never the raw input.
@@ -229,18 +229,9 @@ async function verify(key: PublicKey | SymmetricKey, token: string): Promise<Cla
 	return claims;
 }
 
-/** Generate a random key ID (16 hex characters). */
-function randomKid(): KeyId {
-	const bytes = new Uint8Array(8);
-	crypto.getRandomValues(bytes);
-	return Array.from(bytes)
-		.map((b) => b.toString(16).padStart(2, "0"))
-		.join("") as KeyId;
-}
-
-/** Generate a new key for the given algorithm. A random key ID is assigned if none is provided. */
+/** Generate a new key for the given algorithm, identified by `kid` when given and by none otherwise. */
 async function generate(algorithm: Algorithm, kid?: string): Promise<Key> {
-	const validKid: KeyId = kid?.trim() ? KeyIdSchema.parse(kid.trim()) : randomKid();
+	const validKid = kid === undefined ? undefined : KeyIdSchema.parse(kid);
 	switch (algorithm) {
 		case "HS256":
 			return generateHmacKey(algorithm, 32, validKid);
@@ -267,7 +258,7 @@ async function generate(algorithm: Algorithm, kid?: string): Promise<Key> {
 	}
 }
 
-async function generateHmacKey(alg: Algorithm, byteLength: number, kid: KeyId): Promise<Key> {
+async function generateHmacKey(alg: Algorithm, byteLength: number, kid: KeyId | undefined): Promise<Key> {
 	const bytes = new Uint8Array(byteLength);
 	crypto.getRandomValues(bytes);
 
@@ -275,12 +266,16 @@ async function generateHmacKey(alg: Algorithm, byteLength: number, kid: KeyId): 
 		kty: "oct",
 		alg,
 		k: jose.base64url.encode(bytes),
-		kid,
+		...(kid !== undefined && { kid }),
 		key_ops: ["sign", "verify"],
 	};
 }
 
-async function generateRsaKey(alg: Algorithm, name: "RSASSA-PKCS1-v1_5" | "RSA-PSS", kid: KeyId): Promise<Key> {
+async function generateRsaKey(
+	alg: Algorithm,
+	name: "RSASSA-PKCS1-v1_5" | "RSA-PSS",
+	kid: KeyId | undefined,
+): Promise<Key> {
 	const keyPair = await crypto.subtle.generateKey(
 		{
 			name,
@@ -316,12 +311,16 @@ async function generateRsaKey(alg: Algorithm, name: "RSASSA-PKCS1-v1_5" | "RSA-P
 		dp: jwk.dp,
 		dq: jwk.dq,
 		qi: jwk.qi,
-		kid,
+		...(kid !== undefined && { kid }),
 		key_ops: ["sign", "verify"],
 	};
 }
 
-async function generateEcKey(alg: "ES256" | "ES384", namedCurve: "P-256" | "P-384", kid: KeyId): Promise<Key> {
+async function generateEcKey(
+	alg: "ES256" | "ES384",
+	namedCurve: "P-256" | "P-384",
+	kid: KeyId | undefined,
+): Promise<Key> {
 	const keyPair = await crypto.subtle.generateKey(
 		{
 			name: "ECDSA",
@@ -347,12 +346,12 @@ async function generateEcKey(alg: "ES256" | "ES384", namedCurve: "P-256" | "P-38
 		x: jwk.x,
 		y: jwk.y,
 		d: jwk.d,
-		kid,
+		...(kid !== undefined && { kid }),
 		key_ops: ["sign", "verify"],
 	};
 }
 
-async function generateEdDsaKey(alg: "EdDSA", kid: KeyId): Promise<Key> {
+async function generateEdDsaKey(alg: "EdDSA", kid: KeyId | undefined): Promise<Key> {
 	const keyPair = await crypto.subtle.generateKey(
 		{
 			name: "Ed25519",
@@ -375,7 +374,7 @@ async function generateEdDsaKey(alg: "EdDSA", kid: KeyId): Promise<Key> {
 		crv: "Ed25519",
 		x: jwk.x,
 		d: jwk.d,
-		kid,
+		...(kid !== undefined && { kid }),
 		key_ops: ["sign", "verify"],
 	};
 }
@@ -401,7 +400,7 @@ export const Key = {
 	sign,
 	/** Verify a token's signature and this crate's claims policy. */
 	verify,
-	/** Generate a key for the given algorithm. A random key ID is assigned if none is provided. */
+	/** Generate a key for the given algorithm, with `kid` as its key ID when given. */
 	generate,
 };
 

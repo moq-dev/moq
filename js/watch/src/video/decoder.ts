@@ -1,7 +1,6 @@
 import { Duration, type Wall } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
-import * as Util from "@moq/hang/util";
 import type * as Moq from "@moq/net";
 import {
 	type Computed,
@@ -12,19 +11,18 @@ import {
 	type Inputs,
 	Once,
 	type Readonlys,
-	readonlys,
 	Signal,
 } from "@moq/signals";
 import { rotateDimensions } from "@moq/video";
-import { base64ToBytes } from "../base64";
-import { arrivedAt, type Counter, type Key, type Received, Tally } from "../feedback";
-import { type Failure, failureMoved, nextMedia, subscribeMedia } from "../media";
-import type { Sync, Track } from "../sync";
-import { type DecoderConfig, hardwareAcceleration, type PlaybackIdentity, playbackIdentity } from "./config";
-import { caughtUp, renditionJitter, switchJitter } from "./playhead";
-import { Recovery } from "./recovery";
-import type { Source } from "./source";
-import { accepted } from "./supported";
+import { base64ToBytes } from "../base64.ts";
+import { arrivedAt, type Counter, type Key, type Received, Tally } from "../feedback.ts";
+import { type Failure, failureMoved, nextMedia, subscribeMedia } from "../media.ts";
+import type { Sync, Track } from "../sync.ts";
+import { type DecoderConfig, hardwareAcceleration, type PlaybackIdentity, playbackIdentity } from "./config.ts";
+import { caughtUp, renditionJitter, switchJitter } from "./playhead.ts";
+import { Recovery } from "./recovery.ts";
+import type { Source } from "./source.ts";
+import { accepted } from "./supported.ts";
 
 // The amount of time to wait before considering the video to be buffering.
 const BUFFERING = Duration.millis(500);
@@ -70,10 +68,10 @@ export type DecoderProps = Inputs<DecoderInput> & {
 /** Cumulative video statistics since the decoder started. */
 export interface Stats {
 	/** Number of decoded frames. */
-	frameCount: number;
+	frames: number;
 
 	/** Number of encoded bytes received. */
-	bytesReceived: number;
+	bytes: number;
 
 	/** Frames that arrived after their playout time. */
 	late: number;
@@ -92,48 +90,48 @@ export interface Stats {
 }
 
 // The running totals before anything is counted.
-const EMPTY: Stats = { frameCount: 0, bytesReceived: 0, late: 0, errors: 0, stalls: 0, stalled: Duration.ZERO };
+const EMPTY: Stats = { frames: 0, bytes: 0, late: 0, errors: 0, stalls: 0, stalled: Duration.ZERO };
 
 /** Signals the decoder derives. */
 export type DecoderOutput = {
 	/** Fatal decode failure, cleared when another source is selected. */
-	error: Signal<Error | undefined>;
+	error: Getter<Error | undefined>;
 	/**
 	 * The current frame to render.
 	 *
 	 * @internal Feeds the renderer; a `VideoFrame` cannot leave the decoding thread.
 	 */
-	frame: Signal<VideoFrame | undefined>;
+	frame: Getter<VideoFrame | undefined>;
 
 	/**
 	 * Whether the current frame weaves two fields, per the rendition that decoded it.
 	 *
 	 * @internal Feeds the renderer.
 	 */
-	interlaced: Signal<boolean>;
+	interlaced: Getter<boolean>;
 
 	// The timestamp of the current frame.
-	timestamp: Signal<Duration | undefined>;
+	timestamp: Getter<Duration | undefined>;
 
 	// The display size of the video in pixels, ideally sourced from the catalog.
-	display: Signal<{ width: number; height: number } | undefined>;
+	display: Getter<{ width: number; height: number } | undefined>;
 
-	stalled: Signal<boolean>;
+	stalled: Getter<boolean>;
 
 	// Whether the publisher finished the selected rendition and the clock reached its last picture.
-	ended: Signal<boolean>;
+	ended: Getter<boolean>;
 
-	stats: Signal<Stats | undefined>;
+	stats: Getter<Stats | undefined>;
 
 	/**
 	 * The rendition delay Sync must cover while switching tracks.
 	 *
 	 * @internal Feeds the decoder's playout target.
 	 */
-	jitter: Signal<Duration | undefined>;
+	jitter: Getter<Duration | undefined>;
 
 	// Combined buffered ranges (network jitter + decode buffer)
-	buffered: Signal<Container.BufferedRanges>;
+	buffered: Getter<Container.BufferedRanges>;
 };
 
 /** Downloads video from a track and decodes it into {@link VideoFrame}s with WebCodecs. */
@@ -147,7 +145,7 @@ export class Decoder {
 	// Video's hold on the clock: its target, startup span, arrivals, and paced frames.
 	readonly #clock: Track;
 
-	readonly #out: DecoderOutput = {
+	readonly #out = {
 		error: new Signal<Error | undefined>(undefined),
 		frame: new Signal<VideoFrame | undefined>(undefined),
 		interlaced: new Signal<boolean>(false),
@@ -160,7 +158,7 @@ export class Decoder {
 		buffered: new Signal<Container.BufferedRanges>([]),
 	};
 	/** The derived outputs, read-only. */
-	readonly out = readonlys(this.#out);
+	readonly out: Readonlys<DecoderOutput> = this.#out;
 
 	// The rendition on screen, held so we can cancel it when the selected one is ready.
 	#active = new Signal<Rendition | undefined>(undefined);
@@ -352,7 +350,7 @@ export class Decoder {
 			clock: this.#clock,
 			broadcast: active,
 			track,
-			name: Catalog.track(track, playback),
+			name: Catalog.track(playback, track),
 			config: playback.decoder,
 			identity: key,
 			stats: this.#out.stats,
@@ -689,8 +687,8 @@ class Rendition {
 		const arrived = arrivedAt(frame.arrival);
 		this.tally.arrive(this.key, timestamp, arrived);
 		this.#count({ frames: 1, bytes, late: late ? 1 : 0 }, (stats) => ({
-			frameCount: stats.frameCount + (accepted ? 1 : 0),
-			bytesReceived: stats.bytesReceived + bytes,
+			frames: stats.frames + (accepted ? 1 : 0),
+			bytes: stats.bytes + bytes,
 			late: stats.late + (late ? 1 : 0),
 			arrival: { timestamp, wall: arrived },
 		}));
@@ -825,7 +823,7 @@ class Rendition {
 		// Publish the arrival estimate for the "auto" target.
 		effect.run((inner) => this.spread.set(inner.get(consumer.spread)));
 
-		this.#description = this.config.description ? Util.Hex.toBytes(this.config.description) : undefined;
+		this.#description = this.config.description ? Catalog.Hex.toBytes(this.config.description) : undefined;
 		this.#configure(decoder);
 
 		let previous: Duration | undefined;
@@ -888,7 +886,7 @@ class Rendition {
 
 		const initSegment = base64ToBytes(container.init);
 		const init = Cmaf.decodeInitSegment(initSegment);
-		const description = this.config.description ? Util.Hex.toBytes(this.config.description) : init.description;
+		const description = this.config.description ? Catalog.Hex.toBytes(this.config.description) : init.description;
 
 		const consumer = this.#consume(effect, sub, new Cmaf.Format(init));
 
@@ -980,7 +978,7 @@ class Rendition {
 		try {
 			// Wait on the first picture, which is due the moment startup releases, so decoding
 			// resumes with the whole floor still ahead instead of once it has played out.
-			await effect.race(refill, this.clock.wait(first, waiting.abort));
+			await effect.race([refill, this.clock.wait(first, waiting.abort)]);
 		} finally {
 			waiting.close();
 		}

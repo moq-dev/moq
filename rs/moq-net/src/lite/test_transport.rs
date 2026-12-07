@@ -11,7 +11,7 @@
 use std::{
 	sync::{
 		Arc, Mutex,
-		atomic::{AtomicBool, AtomicUsize, Ordering},
+		atomic::{AtomicUsize, Ordering},
 	},
 	task::Poll,
 };
@@ -25,6 +25,8 @@ pub struct SinkError {
 	code: u32,
 	/// The peer reset this one stream with this code, rather than failing the session.
 	stream: Option<u32>,
+	/// The transport evicted this one stream here, carrying no code.
+	evicted: bool,
 }
 
 impl std::fmt::Display for SinkError {
@@ -36,10 +38,17 @@ impl std::fmt::Display for SinkError {
 impl std::error::Error for SinkError {}
 
 impl crate::transport::Error for SinkError {
+	fn close_kind(&self) -> crate::transport::CloseKind {
+		match self.evicted {
+			true => crate::transport::CloseKind::Evicted,
+			false => crate::transport::CloseKind::Transport,
+		}
+	}
+
 	fn session_error(&self) -> Option<(u32, String)> {
-		match self.stream {
-			Some(_) => None,
-			None => Some((self.code, "closed".to_string())),
+		match (self.stream, self.evicted) {
+			(None, false) => Some((self.code, "closed".to_string())),
+			_ => None,
 		}
 	}
 
@@ -77,8 +86,6 @@ pub struct Log {
 	groups: Arc<Mutex<Vec<(usize, i64)>>>,
 	joins: Arc<Mutex<Vec<(usize, usize)>>>,
 	orders: Arc<Mutex<Vec<(usize, i64)>>>,
-	/// Set by [`Self::fail_writes`].
-	writes_fail: Arc<AtomicBool>,
 	/// Set by [`Self::stop_sends`].
 	stop_sends: Arc<Mutex<Option<u32>>>,
 	/// How many leading bytes of each send stream the peer acknowledged, or `None` when the
@@ -117,18 +124,13 @@ impl Log {
 			.map(|closed| SinkError {
 				code: closed.expect("closed"),
 				stream: None,
+				evicted: false,
 			})
 	}
 
 	/// Acknowledge the first `bytes` of every send stream.
 	pub fn ack(&self, bytes: u64) {
 		*self.acked.lock() = Some(bytes);
-	}
-
-	/// Fail every later write on every send stream, as a peer that stopped reading
-	/// them (STOP_SENDING) would.
-	pub fn fail_writes(&self) {
-		self.writes_fail.store(true, Ordering::Relaxed);
 	}
 
 	/// Stop every send stream from now on (STOP_SENDING) with `code`, as a peer that read
@@ -357,12 +359,6 @@ impl poll::SendStream for SinkSend {
 	}
 
 	fn poll_write(&mut self, waiter: &kio::Waiter, buf: &[u8]) -> Poll<Result<usize, Self::Error>> {
-		if self.log.writes_fail.load(Ordering::Relaxed) {
-			return Poll::Ready(Err(SinkError {
-				stream: Some(0),
-				..Default::default()
-			}));
-		}
 		if self.prefix == 0
 			&& let Some(gate) = &self.gate
 		{
@@ -440,6 +436,7 @@ impl poll::SendStream for SinkSend {
 			return Poll::Ready(Err(SinkError {
 				code,
 				stream: Some(code),
+				evicted: false,
 			}));
 		}
 		match self.finished && !self.unacked_fin {
@@ -963,8 +960,8 @@ impl SinkStats {
 }
 
 impl crate::transport::Metrics for SinkStats {
-	fn estimated_send_rate(&self) -> Option<u64> {
-		self.estimated_send_rate
+	fn estimated_send_rate(&self) -> Option<crate::bandwidth::Rate> {
+		self.estimated_send_rate.map(crate::bandwidth::Rate::from_bps)
 	}
 
 	fn rtt(&self) -> Option<std::time::Duration> {
@@ -996,6 +993,8 @@ pub enum Close {
 	Reset,
 	/// Reset just this stream with a code, as a peer that gave up on one stream would.
 	ResetStream(u32),
+	/// Fail the read as the transport evicting this stream under receive pressure does.
+	Evicted,
 }
 
 impl poll::Chunks for Script {
@@ -1019,6 +1018,10 @@ impl poll::Chunks for Script {
 				Some(Close::Reset) => Poll::Ready(Err(SinkError::default())),
 				Some(Close::ResetStream(code)) => Poll::Ready(Err(SinkError {
 					stream: Some(code),
+					..Default::default()
+				})),
+				Some(Close::Evicted) => Poll::Ready(Err(SinkError {
+					evicted: true,
 					..Default::default()
 				})),
 				None => self.log.poll_closed(waiter).map(Err),

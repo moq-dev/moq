@@ -1,4 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
 import * as Json from "@moq/json";
 import * as Net from "@moq/net";
 import type * as Publish from "@moq/publish";
@@ -17,29 +18,65 @@ test("track names match the hang catalog section", () => {
 	expect({ ...TRACK }).toEqual({
 		user: "hang/user.json",
 		preview: "hang/preview.json",
-		chat: "hang/chat.json",
-		location: "hang/location.json",
 	});
 });
 
-test("metadata updates keep the same track and reach an existing subscriber", async () => {
+test("metadata updates reach existing subscribers until the serving handle closes", async () => {
 	const net = new Net.Broadcast.Producer();
+	const extra = { location: { track: "hang/location.json" } };
 	const catalog = new Signal<ExtendedCatalog>({});
-	const broadcast = { net: new Signal(net), catalog } as unknown as Publish.Broadcast;
+	const broadcast = { out: { active: new Signal(net) }, catalog } as unknown as Publish.Broadcast;
 	const user = userFields({ name: "Alice" });
-	const effect = new Effect();
+	const served = serve(broadcast, { user, preview: new Signal<Preview>({ video: true }) });
+	const clock = new Manual().install();
+	await flush();
+	const reader = net.consume();
+	const profile = new Json.Snapshot.Consumer<{ name: string }>({ track: reader.track(TRACK.user) });
+	const presence = new Json.Snapshot.Consumer<{ info: Preview }>({ track: reader.track(TRACK.preview) });
 	try {
-		serve(broadcast, user, new Signal<Preview>({}), effect);
-		await flush();
-		const consumer = new Json.Snapshot.Consumer<{ name: string }>({ track: net.consume().track(TRACK.user) });
-		expect((await consumer.latest())?.value.name).toBe("Alice");
+		expect(catalog.peek().hang).toEqual({ user: { track: TRACK.user }, preview: { track: TRACK.preview } });
+		expect((await profile.latest())?.value.name).toBe("Alice");
+		expect((await presence.latest())?.value.info).toEqual({ video: true });
 		user.name.set("Bob");
 		await flush();
-		expect((await consumer.latest())?.value.name).toBe("Bob");
-		consumer.close();
+		expect((await profile.latest())?.value.name).toBe("Bob");
+
+		catalog.mutate((value) => {
+			value.hang = { ...value.hang, ...extra };
+		});
+		served.close();
+		expect(Object.entries(defined(catalog.peek().hang))).toEqual(Object.entries(extra));
+		expect(await Promise.all([profile.latest(), presence.latest()])).toEqual([undefined, undefined]);
+		expect(net.closed.peek()).toBeUndefined();
 	} finally {
-		effect.close();
+		served.close();
+		profile.close();
+		presence.close();
+		reader.close();
 		net.close();
+		clock.close();
+	}
+});
+
+test("metadata cannot restart on the same live broadcast after close", async () => {
+	const clock = new Manual().install();
+	const net = new Net.Broadcast.Producer();
+	const catalog = new Signal<ExtendedCatalog>({});
+	const broadcast = { out: { active: new Signal(net) }, catalog } as unknown as Publish.Broadcast;
+	const input = { user: userFields(), preview: new Signal<Preview>({}) };
+	const served = serve(broadcast, input);
+	try {
+		await flush();
+		expect(() => serve(broadcast, input)).toThrow("Metadata was already served on this broadcast");
+		served.close();
+
+		expect(() => serve(broadcast, input)).toThrow("Metadata was already served on this broadcast");
+		expect(catalog.peek().hang).toBeUndefined();
+		expect(net.closed.peek()).toBeUndefined();
+	} finally {
+		served.close();
+		net.close();
+		clock.close();
 	}
 });
 
@@ -149,8 +186,9 @@ test("an unrelated catalog update keeps the metadata subscriptions", async () =>
 		expect(names.at(-1)).toBe("Alice");
 		const seen = [names.length, previews.length];
 
-		// A new rendition and an app's chat entry leave both track names alone.
-		catalog.set({ video: { renditions: {} }, hang: { ...hang, chat: { track: TRACK.chat } } });
+		// A new rendition and an app's own entry leave both track names alone.
+		const extra = { ...hang, chat: { track: "hang/chat.json" } };
+		catalog.set({ video: { renditions: {} }, hang: extra });
 		await flush();
 		expect([names.length, previews.length]).toEqual(seen);
 

@@ -66,6 +66,10 @@ pub enum KeyError {
 	/// The JWT header has no `kid` to select a key with.
 	#[error("missing kid in JWT header")]
 	MissingKid,
+
+	/// Two keys in one set share a `kid`, so which one verifies would depend on their order.
+	#[error("duplicate kid {0}")]
+	DuplicateKid(String),
 }
 
 /// Top-level error type for moq-auth.
@@ -169,6 +173,10 @@ pub enum Error {
 	#[error("invalid auth URL: {0}")]
 	InvalidUrl(String),
 
+	/// An auth server's listen secret is empty, which any relay would present.
+	#[error("the listen secret is empty")]
+	EmptySecret,
+
 	/// A JWK or claims document couldn't be parsed or serialized.
 	#[error("{0}")]
 	Json(String),
@@ -192,10 +200,6 @@ pub enum Error {
 	/// A key couldn't be parsed, imported, or used by the crypto backend.
 	#[error("{0}")]
 	Crypto(String),
-
-	/// Fetching a remote JWKS failed.
-	#[error("{0}")]
-	Other(String),
 }
 
 // Dependency errors are flattened to their message so their crates stay out of this crate's

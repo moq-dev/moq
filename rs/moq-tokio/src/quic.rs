@@ -91,11 +91,9 @@ pub(crate) struct Forward {
 
 /// The congestion control algorithm for a QUIC connection.
 ///
-/// A new algorithm joins as a variant named after it.
-#[derive(
-	Clone, Copy, Debug, Default, PartialEq, Eq, Hash, usage_rs::ValueEnum, serde::Serialize, serde::Deserialize,
-)]
-#[usage(ignore_case)]
+/// A new algorithm moq-tokio ships joins as a variant named after it. An application's own
+/// controller runs through [`CongestionControl::Custom`].
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
 pub enum CongestionControl {
@@ -109,6 +107,73 @@ pub enum CongestionControl {
 	Cubic,
 	/// No congestion control and no pacing, for tests and controlled links.
 	Unlimited,
+	/// An application's own controller, which the transport builds through its
+	/// [`kongest::Factory`] whenever it needs a fresh one.
+	///
+	/// Rust only: it has no CLI, TOML, or environment spelling, and serializing a config
+	/// holding it fails. Two values are equal, and hash alike, only when they hold the same
+	/// `Arc`.
+	///
+	/// The controller gets the built-in ones' per-packet inputs, with two limits: moq-tokio
+	/// never enables peer receive timestamps, so [`kongest::Acked::received`] is always `None`,
+	/// and kongest's probe hooks (`Controller::paces_probe`, `on_probe_target`) stay behind its
+	/// `lab` feature, so the controller can't size native bandwidth probes.
+	#[serde(skip)]
+	Custom(std::sync::Arc<dyn kongest::Factory + Send + Sync>),
+}
+
+impl CongestionControl {
+	/// The algorithm names a text form accepts, with each one's CLI help.
+	const NAMED: [(&'static str, Self, &'static str); 3] = [
+		(
+			"bbr",
+			Self::Bbr,
+			"BBR v3, the default: tracks the measured delivery rate and RTT instead of waiting for loss, which keeps queues short and the send rate steady enough for an encoder to track.",
+		),
+		(
+			"cubic",
+			Self::Cubic,
+			"CUBIC: grows until it drops packets, so the send rate sawtooths. Throughput-oriented, and the default on most stacks.",
+		),
+		(
+			"unlimited",
+			Self::Unlimited,
+			"No congestion control and no pacing, for tests and controlled links.",
+		),
+	];
+}
+
+/// Written by hand because [`CongestionControl::Custom`] has no text form, which the derive
+/// can't express: only the named algorithms are words.
+impl usage_rs::argv::spec::ValueEnum for CongestionControl {
+	const CHOICES: &'static [&'static str] = &[Self::NAMED[0].0, Self::NAMED[1].0, Self::NAMED[2].0];
+	const DETAILS: &'static [usage_rs::argv::spec::ChoiceMeta<'static>] = &[
+		usage_rs::argv::spec::ChoiceMeta {
+			value: Self::NAMED[0].0,
+			help: Some(Self::NAMED[0].2),
+			hide: false,
+			aliases: &[],
+		},
+		usage_rs::argv::spec::ChoiceMeta {
+			value: Self::NAMED[1].0,
+			help: Some(Self::NAMED[1].2),
+			hide: false,
+			aliases: &[],
+		},
+		usage_rs::argv::spec::ChoiceMeta {
+			value: Self::NAMED[2].0,
+			help: Some(Self::NAMED[2].2),
+			hide: false,
+			aliases: &[],
+		},
+	];
+	const IGNORE_CASE: bool = true;
+
+	fn from_choice(value: &str) -> Option<Self> {
+		Self::NAMED
+			.into_iter()
+			.find_map(|(name, algorithm, _)| name.eq_ignore_ascii_case(value).then_some(algorithm))
+	}
 }
 
 /// Parses the same spellings the CLI and TOML accept (`bbr`, `cubic`, `unlimited`), case-insensitively.
@@ -121,13 +186,50 @@ impl std::str::FromStr for CongestionControl {
 	}
 }
 
+impl std::fmt::Debug for CongestionControl {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::Bbr => f.write_str("Bbr"),
+			Self::Cubic => f.write_str("Cubic"),
+			Self::Unlimited => f.write_str("Unlimited"),
+			// The pointer is what equality compares.
+			Self::Custom(factory) => f.debug_tuple("Custom").field(&std::sync::Arc::as_ptr(factory)).finish(),
+		}
+	}
+}
+
+/// Compares [`CongestionControl::Custom`] by its `Arc`'s pointer, since a factory has no value
+/// to compare.
+impl PartialEq for CongestionControl {
+	fn eq(&self, other: &Self) -> bool {
+		match (self, other) {
+			(Self::Custom(a), Self::Custom(b)) => std::sync::Arc::ptr_eq(a, b),
+			_ => std::mem::discriminant(self) == std::mem::discriminant(other),
+		}
+	}
+}
+
+impl Eq for CongestionControl {}
+
+/// Hashes [`CongestionControl::Custom`] by its `Arc`'s pointer, agreeing with [`PartialEq`].
+impl std::hash::Hash for CongestionControl {
+	fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+		std::mem::discriminant(self).hash(state);
+		if let Self::Custom(factory) = self {
+			// The data address only, as `Arc::ptr_eq` compares.
+			std::sync::Arc::as_ptr(factory).cast::<()>().hash(state);
+		}
+	}
+}
+
 /// The controller factory a QUIC transport config holds, so every runtime builds the same one.
-impl From<CongestionControl> for std::sync::Arc<dyn moq_congestion::Factory + Send + Sync> {
+impl From<CongestionControl> for std::sync::Arc<dyn kongest::Factory + Send + Sync> {
 	fn from(algorithm: CongestionControl) -> Self {
 		match algorithm {
-			CongestionControl::Bbr => std::sync::Arc::new(moq_congestion::bbr3::Config::default()),
-			CongestionControl::Cubic => std::sync::Arc::new(moq_congestion::cubic::Config::default()),
-			CongestionControl::Unlimited => std::sync::Arc::new(moq_congestion::Unlimited),
+			CongestionControl::Bbr => std::sync::Arc::new(kongest::bbr3::Config::default()),
+			CongestionControl::Cubic => std::sync::Arc::new(kongest::cubic::Config::default()),
+			CongestionControl::Unlimited => std::sync::Arc::new(kongest::Unlimited),
+			CongestionControl::Custom(factory) => factory,
 		}
 	}
 }
@@ -166,7 +268,16 @@ pub const DEFAULT_SEND_WINDOW: u64 = 4 << 20;
 /// A peer that dies or drops off the network sends no close, so this is how long
 /// its routes and subscriptions stay stuck. Short enough to fail over in seconds;
 /// the PING interval, derived from it, keeps a live but quiet peer from reaching it.
-pub(crate) const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default idle timeout of a QMux session (WebSocket, TCP, TLS, Unix) when `quic.idle_timeout`
+/// is unset.
+///
+/// Longer than QUIC's: QUIC probes an unheard peer every PING interval past its congestion
+/// window, but a QMux probe waits behind TCP, whose retransmits back off exponentially, so after
+/// an outage the peer may not hear the next one until about twice the outage has passed. 30s
+/// keeps a session through the outages QUIC's 10s survives.
+pub const DEFAULT_QMUX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The `--quic-*` transport section, applied to dialed and accepted connections alike.
 #[derive(Clone, Debug, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
@@ -202,10 +313,13 @@ pub struct Config {
 	)]
 	pub gso: Option<bool>,
 
-	/// Idle timeout before an inactive connection is dropped. Defaults to 10s.
+	/// Idle timeout before an inactive connection is dropped. Defaults to 10s for QUIC and
+	/// 30s for QMux (WebSocket, TCP, TLS, Unix), whose probes wait behind TCP's retransmit
+	/// backoff; set, it applies to both. `none` turns it off, and zero is refused. With it off on
+	/// both ends and no `ping_interval`, a quiet QMux session sends nothing, so a proxy with its own idle limit
+	/// (Cloudflare's is about 100s) may close it; QUIC keeps probing.
 	///
-	/// QUIC uses the smaller of both ends' timeouts, so either side can shorten it.
-	/// `None` uses the default; zero disables this duration.
+	/// Both ends use the smaller of their timeouts, so either side can shorten it.
 	#[usage(
 		name = "quic-idle-timeout",
 		long = "quic-idle-timeout",
@@ -213,17 +327,20 @@ pub struct Config {
 		setting = "quic.idle_timeout"
 	)]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub idle_timeout: Option<crate::cli::Duration>,
+	pub idle_timeout: Option<crate::cli::Bound>,
 
-	/// PING interval; `0s` uses the default. Defaults to under a third of
-	/// the idle timeout both ends settle on (3s against the 10s default), so changing
-	/// the idle timeout needs no matching change here.
+	/// How long the peer may go unheard before a PING probes it. Defaults to 3/10 of the
+	/// effective idle timeout: the one both ends settle on, but never less than three probe
+	/// timeouts on QUIC or a second on QMux (3s against the 10s default), so changing the idle
+	/// timeout needs no matching change here. The peer counts as stale once unheard for
+	/// twice the interval.
 	///
-	/// Set it for a NAT binding that lives shorter than the idle timeout. A value no
-	/// shorter than the negotiated idle timeout could never keep the connection up,
-	/// so it is capped at the derived interval.
-	///
-	/// `None` and zero both use the default.
+	/// Set it for a NAT binding that lives shorter than the idle timeout, or to learn sooner
+	/// that a peer went quiet. A value at or above half the idle timeout leaves no stale window
+	/// before the idle timeout closes the session, and one under the path's round trip reports
+	/// the peer stale before each probe's answer can arrive. A value no shorter than the
+	/// effective idle timeout could never keep the connection up, so the derived interval runs
+	/// instead. Zero is refused.
 	#[usage(
 		name = "quic-ping-interval",
 		long = "quic-ping-interval",
@@ -591,9 +708,9 @@ impl Config {
 		self.validate_limits()
 	}
 
-	/// Reject limits QUIC cannot advertise, through moq-quic's own checks.
+	/// Reject limits QUIC cannot advertise, through kuic's own checks.
 	fn validate_limits(&self) -> crate::Result<()> {
-		use moq_quic::{ConfigError, LimitsError};
+		use kuic::{ConfigError, LimitsError};
 
 		// Zero credits nothing, so it would wedge the connection rather than tighten it, and
 		// `Limits` would read it as unset. Refuse it here, where the message can name the knob.
@@ -611,7 +728,7 @@ impl Config {
 		}
 
 		let resolved = self.resolve();
-		let mut transport = moq_quic::transport::Config::default();
+		let mut transport = kuic::transport::Config::default();
 		transport.limits = resolved.limits();
 		transport.idle_timeout = resolved.idle_timeout;
 		match transport.validate() {
@@ -623,8 +740,9 @@ impl Config {
 			Err(ConfigError::Limits(LimitsError::StreamReceiveWindow)) => {
 				return Err(crate::Error::WindowRange("stream_receive_window"));
 			}
+			Err(ConfigError::Limits(LimitsError::PingInterval)) => return Err(crate::Error::PingIntervalZero),
 			Err(ConfigError::IdleTimeout) => return Err(crate::Error::IdleTimeoutRange),
-			Err(err) => unreachable!("only the limits and idle timeout are set: {err}"),
+			Err(err) => unreachable!("only the limits, idle timeout, and PING interval are set: {err}"),
 		}
 
 		// Incomplete messages hold connection credit until they are complete.
@@ -642,22 +760,18 @@ impl Config {
 	/// first when the config came from a parser: a released spelling would show up
 	/// here as the default rather than the value that was written.
 	pub fn resolve(&self) -> Resolved {
-		// A configured zero turns the idle timeout off.
-		let idle_timeout = Some(self.idle_timeout.map(Into::into).unwrap_or(DEFAULT_IDLE_TIMEOUT))
-			.filter(|timeout: &Duration| !timeout.is_zero());
-		// Unset or zero stays unset: the backend derives it from the negotiated idle timeout.
-		let ping_interval = self
-			.ping_interval
-			.map(Into::into)
-			.filter(|interval: &Duration| !interval.is_zero());
+		let idle_timeout = self.idle_timeout.map_or(Some(DEFAULT_IDLE_TIMEOUT), Into::into);
+		// Unset stays unset: the backend derives it from the effective idle timeout.
+		let ping_interval = self.ping_interval.map(Into::into);
 
 		Resolved {
 			max_streams: self.max_streams.unwrap_or(DEFAULT_MAX_STREAMS),
 			gso: self.gso,
 			idle_timeout,
+			qmux_idle_timeout: self.idle_timeout.map_or(Some(DEFAULT_QMUX_IDLE_TIMEOUT), Into::into),
 			ping_interval,
 			mtu_discovery: self.mtu_discovery.unwrap_or(false),
-			congestion_control: self.congestion_control.unwrap_or_default(),
+			congestion_control: self.congestion_control.clone().unwrap_or_default(),
 			receive_window: self.receive_window.unwrap_or(DEFAULT_RECEIVE_WINDOW),
 			stream_receive_window: self.stream_receive_window.unwrap_or(DEFAULT_STREAM_RECEIVE_WINDOW),
 			send_window: self.send_window.unwrap_or(DEFAULT_SEND_WINDOW),
@@ -692,8 +806,11 @@ pub struct Resolved {
 	pub gso: Option<bool>,
 	/// Idle timeout, or `None` to keep a silent peer forever.
 	pub idle_timeout: Option<Duration>,
-	/// PING interval, or `None` to derive it from the negotiated idle timeout with
-	/// [`moq_quic::transport::ping_interval`].
+	/// A QMux session's idle timeout: [`Self::idle_timeout`] when it was set, else
+	/// [`DEFAULT_QMUX_IDLE_TIMEOUT`].
+	pub(crate) qmux_idle_timeout: Option<Duration>,
+	/// PING interval, or `None` to derive it from the effective idle timeout with
+	/// [`kuic::transport::ping_interval`]. [`Self::limits`] carries it.
 	///
 	/// Unset by default, since the interval depends on the peer's idle timeout.
 	pub ping_interval: Option<Duration>,
@@ -704,7 +821,7 @@ pub struct Resolved {
 	/// Connection-wide receive window in bytes, defaulting to [`DEFAULT_RECEIVE_WINDOW`].
 	///
 	/// The windows are resolved here rather than by each backend, whose own defaults
-	/// differ (moq-quic's connection window is unlimited), so every runtime
+	/// differ (kuic's connection window is unlimited), so every runtime
 	/// honors the same `[quic]` section.
 	pub receive_window: u64,
 	/// Per-stream receive window in bytes, defaulting to [`DEFAULT_STREAM_RECEIVE_WINDOW`].
@@ -723,15 +840,16 @@ impl Resolved {
 		self.qlog.as_deref()
 	}
 
-	/// The flow-control limits as moq-quic and qmux spell them.
-	pub fn limits(&self) -> moq_quic::Limits {
+	/// The flow-control limits and PING interval as kuic and qmux spell them.
+	pub fn limits(&self) -> kuic::Limits {
 		use std::num::NonZeroU64;
 
-		let mut limits = moq_quic::Limits::default();
+		let mut limits = kuic::Limits::default();
 		limits.max_streams = NonZeroU64::new(self.max_streams);
 		limits.receive_window = NonZeroU64::new(self.receive_window);
 		limits.stream_receive_window = NonZeroU64::new(self.stream_receive_window);
 		limits.send_window = NonZeroU64::new(self.send_window);
+		limits.ping_interval = self.ping_interval;
 		limits
 	}
 }
@@ -792,11 +910,12 @@ mod tests {
 	/// Against a peer whose idle timeout is no shorter than ours.
 	#[test]
 	fn ping_interval_derives_from_the_idle_timeout() {
-		let derived = |quic: Resolved| moq_quic::transport::ping_interval(quic.ping_interval, quic.idle_timeout);
+		let derived = |quic: Resolved| kuic::transport::ping_interval(quic.ping_interval, quic.idle_timeout);
+		// Zero idle seconds stands for `none`.
 		let interval = |idle: u64, ping_interval: Option<Duration>| {
 			derived(
 				Config {
-					idle_timeout: Some((Duration::from_secs(idle)).into()),
+					idle_timeout: Some((idle > 0).then(|| Duration::from_secs(idle)).into()),
 					ping_interval: ping_interval.map(Into::into),
 					..Default::default()
 				}
@@ -806,7 +925,6 @@ mod tests {
 		assert_eq!(derived(Resolved::default()), Duration::from_secs(3));
 		assert_eq!(interval(30, None), Duration::from_secs(9));
 		assert_eq!(interval(0, None), Duration::from_secs(9));
-		assert_eq!(interval(10, Some(Duration::ZERO)), Duration::from_secs(3));
 		assert_eq!(interval(10, Some(Duration::from_secs(5))), Duration::from_secs(5));
 		assert_eq!(interval(10, Some(Duration::from_secs(20))), Duration::from_secs(3));
 		assert_eq!(interval(0, Some(Duration::from_secs(20))), Duration::from_secs(20));
@@ -842,9 +960,9 @@ mod tests {
 			("unlimited", CongestionControl::Unlimited),
 		] {
 			let quic = parse(&["--quic-congestion-control", word]);
-			assert_eq!(quic.congestion_control, Some(algorithm));
+			assert_eq!(quic.congestion_control, Some(algorithm.clone()));
 			let quic: Config = toml::from_str(&format!("congestion_control = \"{word}\"")).expect("parse");
-			assert_eq!(quic.congestion_control, Some(algorithm));
+			assert_eq!(quic.congestion_control, Some(algorithm.clone()));
 			assert_eq!(word.to_uppercase().parse(), Ok(algorithm));
 		}
 		assert_eq!(Resolved::default().congestion_control, CongestionControl::Bbr);
@@ -870,6 +988,56 @@ mod tests {
 				assert!(err.contains(name), "{family}: {err}");
 			}
 		}
+	}
+
+	/// An application's own controller has no text form: no CLI, TOML, or `FromStr` word
+	/// names it, the CLI lists only the named algorithms, and serializing it fails rather than
+	/// writing a named one.
+	#[test]
+	fn custom_congestion_control_has_no_text_form() {
+		use usage_rs::argv::spec::ValueEnum;
+
+		assert_eq!(CongestionControl::CHOICES, ["bbr", "cubic", "unlimited"]);
+		let named: Vec<_> = CongestionControl::NAMED.iter().map(|(name, ..)| *name).collect();
+		assert_eq!(named, CongestionControl::CHOICES);
+		let details: Vec<_> = CongestionControl::DETAILS.iter().map(|detail| detail.value).collect();
+		assert_eq!(details, CongestionControl::CHOICES);
+
+		for word in ["custom", "Custom"] {
+			assert!(try_parse(&["--quic-congestion-control", word]).is_err(), "{word}");
+			assert!(
+				toml::from_str::<Config>(&format!("congestion_control = \"{word}\"")).is_err(),
+				"{word}"
+			);
+			assert!(word.parse::<CongestionControl>().is_err(), "{word}");
+		}
+
+		let mut quic = Config {
+			congestion_control: Some(CongestionControl::Unlimited),
+			..Default::default()
+		};
+		assert!(toml::to_string(&quic).is_ok());
+		quic.congestion_control = Some(CongestionControl::Custom(std::sync::Arc::new(kongest::Unlimited)));
+		assert!(toml::to_string(&quic).is_err());
+	}
+
+	/// `Custom` compares and hashes by its `Arc`, so a clone matches and another factory doesn't.
+	#[test]
+	fn custom_congestion_control_compares_by_pointer() {
+		use std::hash::BuildHasher;
+
+		let state = std::hash::RandomState::new();
+		let hash = |value: &CongestionControl| state.hash_one(value);
+
+		let one = CongestionControl::Custom(std::sync::Arc::new(kongest::Unlimited));
+		let other = CongestionControl::Custom(std::sync::Arc::new(kongest::cubic::Config::default()));
+		assert_eq!(one, one.clone());
+		assert_eq!(hash(&one), hash(&one.clone()));
+		assert_ne!(one, other);
+		assert_ne!(one, CongestionControl::Unlimited);
+		assert_eq!(CongestionControl::Cubic, CongestionControl::Cubic);
+		assert_eq!(hash(&CongestionControl::Cubic), hash(&CongestionControl::Cubic));
+		assert_ne!(CongestionControl::Cubic, CongestionControl::Bbr);
 	}
 
 	/// Every old role-prefixed spelling parses into a hidden field and is reported,
@@ -972,6 +1140,28 @@ mod tests {
 
 	/// The backends convert this duration with an infallible-by-panic `expect`, and the
 	/// value arrives from a TOML file or a C caller, so validation has to catch it here.
+	/// `none` turns the idle timeout off and unset derives the PING interval; a zero
+	/// either, which used to mean one of those, is refused.
+	#[test]
+	fn zero_timers_are_refused() {
+		let idle = Config {
+			idle_timeout: Some(Duration::ZERO.into()),
+			..Default::default()
+		};
+		assert!(matches!(idle.validate(), Err(crate::Error::IdleTimeoutRange)));
+		let ping = Config {
+			ping_interval: Some(Duration::ZERO.into()),
+			..Default::default()
+		};
+		assert!(matches!(ping.validate(), Err(crate::Error::PingIntervalZero)));
+		let off = Config {
+			idle_timeout: Some(crate::cli::Bound::NONE),
+			..Default::default()
+		};
+		assert!(off.validate().is_ok());
+		assert_eq!(off.resolve().idle_timeout, None);
+	}
+
 	#[test]
 	fn idle_timeout_beyond_the_varint_is_rejected() {
 		let over = Config {
@@ -1125,7 +1315,7 @@ mod duration_tests {
 		idle_timeout,
 		"--quic-idle-timeout",
 		|c: &Config| c.resolve().idle_timeout,
-		|d: Duration| Some(d).filter(|d| !d.is_zero())
+		Some
 	);
 	crate::cli::duration::test_config_duration!(
 		ping_interval_set_in_code_beats_parser_default,
@@ -1133,6 +1323,6 @@ mod duration_tests {
 		ping_interval,
 		"--quic-ping-interval",
 		|c: &Config| c.resolve().ping_interval,
-		|d: Duration| Some(d).filter(|d| !d.is_zero())
+		Some
 	);
 }

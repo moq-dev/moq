@@ -4,46 +4,62 @@
  * @module
  */
 
-import type { Duration } from "@moq/clock";
 import type * as Moq from "@moq/net";
 import * as Publish from "@moq/publish";
-import { Effect, type Getter, type GetterInit, getter, Signal } from "@moq/signals";
+import { Effect, type Getter, type GetterInit, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { type Preview, serve, type UserProps, userFields } from "./metadata.ts";
 import { broadcastPath, KIND } from "./path.ts";
 
-/** Constructor options for {@link Local}. */
-export interface LocalProps {
-	/** Reconnecting connection to publish through. */
-	connection: Moq.Connection;
+/** Signals the local participant reads. */
+export type LocalInput = {
+	/** The origin to publish into, normally a connection's `origin`. Nothing publishes while undefined. */
+	origin: Getter<Moq.Origin.Table | undefined>;
+	/** The bandwidth allocator the encoders draw from, normally the connection's `allocator`. */
+	bandwidth: Getter<Moq.Bandwidth.Handle | undefined>;
+	/** Participant identity; broadcast names are `{identity}/camera.hang` and `{identity}/screen.hang`. */
+	identity: Getter<Moq.Path.Valid>;
+};
+
+/** Constructor options: the wired inputs, the switches, and the audio and user seeds. */
+export type LocalProps = Inputs<LocalInput> & {
 	/** Participant identity; broadcast names are `{identity}/camera.hang` and `{identity}/screen.hang`. */
 	identity: GetterInit<Moq.Path.Valid>;
-	/** When true, announce the camera broadcast (joining the room). Defaults to false. */
-	enabled?: GetterInit<boolean>;
+	/**
+	 * When true, announce the camera broadcast (joining the room). Pass a Signal to share it with the app. Defaults to false.
+	 * Each switch is a writable Signal since the app and Local both write it, so a read-only input could not stay in step.
+	 */
+	enabled?: boolean | Signal<boolean>;
 	/** The camera's switch. */
 	camera?: {
-		/** Capture the camera. Pass a Signal to share it with the app (hang.live Settings). Defaults to false. */
-		enabled?: GetterInit<boolean>;
+		/** Capture the camera. Pass a Signal to share it with the app. Defaults to false. */
+		enabled?: boolean | Signal<boolean>;
 	};
 	/** The microphone's switch. */
 	microphone?: {
 		/** Capture the microphone. Pass a Signal to share it with the app. Defaults to false. */
-		enabled?: GetterInit<boolean>;
-		/** The time between the microphone's audio join points; see {@link Publish.Audio.Encoder.join}. Defaults to 100 ms. */
-		join?: Duration | Signal<Duration>;
+		enabled?: boolean | Signal<boolean>;
+		/** The microphone encoder's codec and join; see {@link Publish.Audio.Encoder.config}. */
+		config?: Publish.Audio.Config | Signal<Publish.Audio.Config | undefined>;
 	};
 	/** The screen share's switch. */
 	screen?: {
 		/** Prompt for and capture a screen; turns off when the share ends. Pass a Signal to share it with the app. Defaults to false. */
-		enabled?: GetterInit<boolean>;
+		enabled?: boolean | Signal<boolean>;
 		/** The share's audio. */
 		audio?: {
-			/** The time between the share audio's join points; see {@link Publish.Audio.Encoder.join}. Defaults to 100 ms. */
-			join?: Duration | Signal<Duration>;
+			/** The share audio encoder's codec and join; see {@link Publish.Audio.Encoder.config}. */
+			config?: Publish.Audio.Config | Signal<Publish.Audio.Config | undefined>;
 		};
 	};
 	/** Seed the published user.json fields. */
 	user?: UserProps;
-}
+};
+
+/** Signals the local participant derives. */
+export type LocalOutput = {
+	/** Latest preview.json value this participant is publishing. */
+	preview: Getter<Preview>;
+};
 
 /**
  * Local camera and screen broadcasts for one participant.
@@ -54,8 +70,8 @@ export interface LocalProps {
  * before joining or after leaving.
  */
 export class Local {
-	/** Participant identity. */
-	readonly identity: Getter<Moq.Path.Valid>;
+	/** The wired inputs, read-only. */
+	readonly in: Readonlys<LocalInput>;
 
 	/** Announce the camera broadcast (join the room). */
 	readonly enabled: Signal<boolean>;
@@ -75,7 +91,12 @@ export class Local {
 	/** Published user.json fields. */
 	readonly user: ReturnType<typeof userFields>;
 
-	#preview = new Signal<Preview>({});
+	readonly #out = {
+		preview: new Signal<Preview>({}),
+	};
+	/** The derived outputs, read-only. */
+	readonly out: Readonlys<LocalOutput> = this.#out;
+
 	#cameraVideo = new Signal<Publish.Video.Source | undefined>(undefined);
 	#cameraAudio = new Signal<Publish.Audio.Source | undefined>(undefined);
 	#screenVideo = new Signal<Publish.Video.Source | undefined>(undefined);
@@ -85,29 +106,26 @@ export class Local {
 	// The screen broadcast and its encoders run only while joined and sharing.
 	#screenPublished = new Signal(false);
 
-	#signals = new Effect();
-
-	#control(value: GetterInit<boolean> | undefined): Signal<boolean> {
-		const input = getter(value ?? false);
-		if (input instanceof Signal) return input;
-
-		const output = new Signal(input.peek());
-		this.#signals.proxy(output, input);
-		return output;
-	}
+	// Created only once every switch is accepted, so a refused one leaves nothing to close.
+	#signals: Effect;
 
 	constructor(props: LocalProps) {
-		this.identity = getter(props.identity);
-		this.enabled = this.#control(props.enabled);
-		const cameraEnabled = this.#control(props.camera?.enabled);
-		const microphoneEnabled = this.#control(props.microphone?.enabled);
-		const screenEnabled = this.#control(props.screen?.enabled);
+		this.in = {
+			origin: getter(props.origin),
+			bandwidth: getter(props.bandwidth),
+			identity: getter(props.identity),
+		};
+		this.enabled = knob("enabled", props.enabled);
+		const cameraEnabled = knob("camera.enabled", props.camera?.enabled);
+		const microphoneEnabled = knob("microphone.enabled", props.microphone?.enabled);
+		const screenEnabled = knob("screen.enabled", props.screen?.enabled);
+		this.#signals = new Effect();
 		this.typing = new Signal(false);
 		this.chatting = new Signal(false);
 		this.user = userFields(props.user);
 
-		const origin = props.connection.origin;
-		const bandwidth = props.connection.allocator;
+		const origin = this.in.origin;
+		const bandwidth = this.in.bandwidth;
 
 		const webcam = new Publish.Source.Camera({
 			enabled: cameraEnabled,
@@ -160,10 +178,10 @@ export class Local {
 		const screenCapture = new Publish.Video.Capture({ source: this.#screenVideo });
 		this.#signals.cleanup(() => screenCapture.close());
 
-		const cameraName = new Signal(broadcastPath(this.identity.peek(), KIND.camera));
-		const screenName = new Signal(broadcastPath(this.identity.peek(), KIND.screen));
+		const cameraName = new Signal(broadcastPath(this.in.identity.peek(), KIND.camera));
+		const screenName = new Signal(broadcastPath(this.in.identity.peek(), KIND.screen));
 		this.#signals.run((effect) => {
-			const identity = effect.get(this.identity);
+			const identity = effect.get(this.in.identity);
 			cameraName.set(broadcastPath(identity, KIND.camera));
 			screenName.set(broadcastPath(identity, KIND.screen));
 		});
@@ -173,7 +191,6 @@ export class Local {
 			enabled: this.enabled,
 			name: cameraName,
 			display: cameraCapture.out.display,
-			flip: true,
 			rotation: cameraCapture.out.rotation,
 		});
 		this.#signals.cleanup(() => cameraBroadcast.close());
@@ -223,7 +240,7 @@ export class Local {
 			capture: microphoneCapture,
 			muted: microphoneMuted,
 			bandwidth,
-			join: props.microphone?.join,
+			config: props.microphone?.config,
 		});
 		this.#signals.cleanup(() => microphoneAudio.close());
 
@@ -256,7 +273,7 @@ export class Local {
 			capture: screenAudioCapture,
 			enabled: this.#screenPublished,
 			bandwidth,
-			join: props.screen?.audio?.join,
+			config: props.screen?.audio?.config,
 		});
 		this.#signals.cleanup(() => screenAudio.close());
 
@@ -265,7 +282,7 @@ export class Local {
 			enabled: microphoneEnabled,
 			source: mic,
 			volume: microphoneAudio.volume,
-			join: microphoneAudio.join,
+			config: microphoneAudio.config,
 			root: microphoneCapture.out.root,
 		};
 		this.screen = {
@@ -273,7 +290,7 @@ export class Local {
 			source: share,
 			capture: screenCapture,
 			broadcast: screenBroadcast,
-			audio: { root: screenAudioCapture.out.root, join: screenAudio.join },
+			audio: { root: screenAudioCapture.out.root, config: screenAudio.config },
 		};
 
 		this.#signals.run((effect) => {
@@ -288,7 +305,7 @@ export class Local {
 		});
 
 		this.#signals.run((effect) => {
-			this.#preview.set({
+			this.#out.preview.set({
 				video: !!effect.get(webcam.out.source)?.video,
 				audio: !!effect.get(mic.out.source)?.audio,
 				screen: effect.get(this.#screenLive),
@@ -299,18 +316,22 @@ export class Local {
 			});
 		});
 
-		serve(cameraBroadcast, this.user, this.#preview, this.#signals);
-	}
-
-	/** Latest preview.json value this participant is publishing. */
-	get preview(): Getter<Preview> {
-		return this.#preview;
+		const metadata = serve(cameraBroadcast, { user: this.user, preview: this.#out.preview });
+		this.#signals.cleanup(() => metadata.close());
 	}
 
 	/** Release this participant's subscriptions and media resources. */
 	close() {
 		this.#signals.close();
 	}
+}
+
+// A switch as a writable Signal. A read-only readable, as this once accepted, would be stored as the
+// value and read as truthy, so it is refused before anything captures or announces.
+function knob(name: string, value: boolean | Signal<boolean> | undefined): Signal<boolean> {
+	const signal = Signal.from(value ?? false);
+	if (typeof signal.peek() !== "boolean") throw new TypeError(`Local ${name} takes a boolean or a Signal<boolean>`);
+	return signal;
 }
 
 /** Types on {@link Local}: one per device, each holding that device's switch and what it feeds. */
@@ -335,8 +356,8 @@ export namespace Local {
 		readonly source: Publish.Source.Microphone;
 		/** Linear gain applied before encoding, where 1 is unity. */
 		readonly volume: Signal<number>;
-		/** The time between join points of the microphone's audio; see {@link Publish.Audio.Encoder.join}. */
-		readonly join: Signal<Duration>;
+		/** The microphone encoder's codec and join; see {@link Publish.Audio.Encoder.config}. */
+		readonly config: Signal<Publish.Audio.Config | undefined>;
 		/** Raw microphone graph while capture is running; its context may render silently. */
 		readonly root: Getter<AudioNode | undefined>;
 	}
@@ -355,8 +376,8 @@ export namespace Local {
 		readonly audio: {
 			/** Raw screen audio graph while capture is running; its context may render silently. */
 			readonly root: Getter<AudioNode | undefined>;
-			/** The time between join points of the share's audio; see {@link Publish.Audio.Encoder.join}. */
-			readonly join: Signal<Duration>;
+			/** The share audio encoder's codec and join; see {@link Publish.Audio.Encoder.config}. */
+			readonly config: Signal<Publish.Audio.Config | undefined>;
 		};
 	}
 }

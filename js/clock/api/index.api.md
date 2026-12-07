@@ -1,9 +1,15 @@
 # `@moq/clock`
 
 ```ts
+export class Clock {
+	static current(): Clock;
+	now(): Instant;
+}
+
 export class Duration {
 	static readonly ZERO: Duration;
 	[Symbol.toPrimitive](hint: string): string;
+	get [Symbol.toStringTag](): "Duration";
 	absDiff(other: Duration): Duration;
 	add(other: Duration): Duration;
 	asMicros(): number;
@@ -18,6 +24,7 @@ export class Duration {
 	eq(other: Duration): boolean;
 	ge(other: Duration): boolean;
 	gt(other: Duration): boolean;
+	static is(value: unknown): value is Duration;
 	isZero(): boolean;
 	le(other: Duration): boolean;
 	lt(other: Duration): boolean;
@@ -47,12 +54,14 @@ export interface Installed {
 export class Instant {
 	static readonly ZERO: Instant;
 	[Symbol.toPrimitive](hint: string): string;
+	get [Symbol.toStringTag](): "Instant";
 	checkedAdd(duration: Duration): Instant | undefined;
 	checkedSub(duration: Duration): Instant | undefined;
 	cmp(other: Instant): -1 | 0 | 1;
 	eq(other: Instant): boolean;
 	ge(other: Instant): boolean;
 	gt(other: Instant): boolean;
+	static is(value: unknown): value is Instant;
 	le(other: Instant): boolean;
 	lt(other: Instant): boolean;
 	max(other: Instant): Instant;
@@ -96,12 +105,14 @@ export interface Wait<T> {
 export class Wall {
 	static readonly UNIX_EPOCH: Wall;
 	[Symbol.toPrimitive](hint: string): string;
+	get [Symbol.toStringTag](): "Wall";
 	add(duration: Duration): Wall;
 	asUnixMillis(): number;
 	cmp(other: Wall): -1 | 0 | 1;
 	eq(other: Wall): boolean;
 	ge(other: Wall): boolean;
 	gt(other: Wall): boolean;
+	static is(value: unknown): value is Wall;
 	le(other: Wall): boolean;
 	lt(other: Wall): boolean;
 	since(earlier: Wall): Duration;
@@ -135,7 +146,7 @@ export function timeoutSignal(duration: Duration, options?: {
 	signal?: AbortSignal;
 }): AbortSignal;
 
-export function until<T>(wait: Wait<T>): Promise<T | Unsettled<T>>;
+export function until<T>(wait: Wait<T>): Promise<T>;
 
 export function wall(): Wall;
 

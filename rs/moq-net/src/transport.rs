@@ -257,8 +257,8 @@ pub trait Metrics {
 		None
 	}
 
-	/// Estimated available send bandwidth, in bits per second.
-	fn estimated_send_rate(&self) -> Option<u64> {
+	/// Estimated available send bandwidth.
+	fn estimated_send_rate(&self) -> Option<crate::bandwidth::Rate> {
 		None
 	}
 
@@ -321,57 +321,28 @@ pub enum LimitsError {
 	Refused(String),
 }
 
-/// How long a session may go without hearing from its peer: [`Stale`](Liveness::Stale) after
-/// `soft`, closed as [`Error::IdleTimeout`](crate::Error::IdleTimeout) after `hard`.
+/// Whether a session heard from its peer lately, on a transport that probes a quiet peer.
 ///
-/// The transport probes a peer that stays quiet for half of `soft`, and any packet the peer
-/// sends counts as hearing it, so a busy session pays nothing. Set it with
-/// `Client::with_keep_alive` or `Server::with_keep_alive`, and watch `Session::liveness`.
-/// Native QUIC and qmux (draft-01 and newer) can probe; any other transport refuses it when the
-/// session opens, as does a `hard` longer than the transport's idle timeout, which stays in
-/// force as a backstop.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct KeepAlive {
-	/// How long the peer may go unheard before it counts as stale.
-	pub soft: std::time::Duration,
-	/// How long the peer may go unheard before the session closes.
-	pub hard: std::time::Duration,
-}
-
-impl KeepAlive {
-	/// Stale after `soft` unheard, closed after `hard`.
-	pub fn new(soft: std::time::Duration, hard: std::time::Duration) -> Self {
-		Self { soft, hard }
-	}
-}
-
-/// Whether a session heard from its peer within its [`KeepAlive`]'s `soft` limit.
+/// The transport probes once the peer has been unheard for its PING interval, the configured
+/// one if it is shorter than the idle timeout, else 3/10 of that timeout, and reports the peer
+/// [`Stale`](Self::Stale) once unheard for twice the interval. Any packet the peer sends counts as
+/// hearing it, so a busy session pays nothing. Only the idle timeout closes a quiet peer.
 ///
 /// Evidence about the whole session, never one track: a quiet track on a live session stays
 /// live.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Liveness {
-	/// The peer was heard within `soft`.
+	/// The peer was heard within twice the probe interval.
 	#[default]
 	Live,
-	/// `soft` passed without hearing from the peer; the session closes if `hard` does too.
+	/// Twice the probe interval passed without hearing from the peer; the session closes if its
+	/// idle timeout does too.
 	Stale,
 }
 
-/// Why a transport refused a [`KeepAlive`].
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
-pub enum KeepAliveError {
-	/// The transport cannot probe its peer, such as browser WebTransport or qmux draft-00.
-	#[error("the transport cannot probe its peer")]
-	Unsupported,
-	/// The transport refused the values, with its reason, such as a hard limit past its idle
-	/// timeout.
-	#[error("keep-alive refused: {0}")]
-	Refused(String),
-}
+/// The framing before a message: a type and a size prefix, each a varint of at most 8 bytes.
+const PREFIXES: u64 = 16;
 
 /// The smallest connection receive window a transport that leases may offer: one 1 MiB
 /// storage segment.
@@ -381,8 +352,6 @@ pub enum KeepAliveError {
 /// A frame returns its credit a segment at a time, so its size never matters here, and a
 /// legacy announcement set is capped to fit the same segment.
 pub const MIN_RECEIVE_WINDOW: u64 = {
-	// A type and a size prefix, each a varint of at most 8 bytes.
-	const PREFIXES: u64 = 16;
 	let message = <crate::lite::AnnounceInit as crate::lite::Message>::MAX_SIZE as u64 + PREFIXES;
 	let segment = crate::frame::SEGMENT as u64;
 	if message > segment { message } else { segment }
@@ -395,8 +364,6 @@ pub const MIN_RECEIVE_WINDOW: u64 = {
 /// its full window could bank it and spend it after a lower window or a bitrate cap
 /// arrives; the server opens the full window only once it admits the session.
 pub const SETUP_RECEIVE_WINDOW: u64 = {
-	// A type and a size prefix, each a varint of at most 8 bytes.
-	const PREFIXES: u64 = 16;
 	let setup = crate::setup::MAX_SETUP_SIZE as u64 + PREFIXES;
 	let auth = <crate::lite::Auth as crate::lite::Message>::MAX_SIZE as u64 + PREFIXES;
 	setup + auth
@@ -594,22 +561,16 @@ pub mod poll {
 			Err(super::LimitsError::Unsupported)
 		}
 
-		/// Start `keep_alive`: probe the peer once half of its `soft` passes unheard, report it
-		/// [`Stale`](super::Liveness::Stale) through [`poll_liveness`](Self::poll_liveness)
-		/// once all of `soft` does, and close as an idle timeout once `hard` does. Any packet the
-		/// peer sends counts as hearing it, so a busy session sends no probe. A peer already
-		/// unheard for `soft` when this is called is reported stale at once.
-		///
-		/// Errors with [`KeepAliveError::Unsupported`](super::KeepAliveError::Unsupported) when
-		/// the transport cannot probe its peer, which is the default, so the option never passes
-		/// silently.
-		fn set_keep_alive(&self, keep_alive: super::KeepAlive) -> Result<(), super::KeepAliveError> {
-			let _ = keep_alive;
-			Err(super::KeepAliveError::Unsupported)
+		/// Whether the transport probes a quiet peer and reports its [`Liveness`](super::Liveness)
+		/// through [`poll_liveness`](Self::poll_liveness), such as native QUIC and qmux draft-01
+		/// and newer. The default is `false`: browser WebTransport and qmux draft-00 have no ping.
+		fn probes(&self) -> bool {
+			false
 		}
 
-		/// Poll until the peer's liveness differs from `last`, returning it. Pending forever
-		/// without a keep-alive.
+		/// Poll until the peer's liveness differs from `last`, returning it. Pending forever on a
+		/// transport that doesn't [`probe`](Self::probes). A session polls it only when
+		/// [`probes`](Self::probes) is true, so a wrapper forwards both.
 		fn poll_liveness(&self, waiter: &kio::Waiter, last: super::Liveness) -> Poll<super::Liveness> {
 			let _ = (waiter, last);
 			Poll::Pending
@@ -828,8 +789,8 @@ pub mod poll {
 			(**self).set_limits(limits)
 		}
 
-		fn set_keep_alive(&self, keep_alive: super::KeepAlive) -> Result<(), super::KeepAliveError> {
-			(**self).set_keep_alive(keep_alive)
+		fn probes(&self) -> bool {
+			(**self).probes()
 		}
 
 		fn poll_liveness(&self, waiter: &kio::Waiter, last: super::Liveness) -> Poll<super::Liveness> {
@@ -936,6 +897,18 @@ pub mod poll {
 		fn poll_acked(&self, waiter: &kio::Waiter, offset: &Self::Offset) -> Poll<Result<(), Self::Error>> {
 			let _ = (waiter, offset);
 			Poll::Ready(Ok(()))
+		}
+
+		/// How many of the bytes below `offset` have yet to go out on the wire once.
+		///
+		/// Bytes still queued in the transport have not; a byte that went out stays so after a
+		/// reset or a stop, whether or not it ever arrives, and a retransmit sends nothing new.
+		/// It never waits: [`poll_acked`](Self::poll_acked) waits on what follows. The default,
+		/// for a transport that cannot see transmissions, is zero: the bytes it took are all it
+		/// knows. An offset minted by another stream may panic.
+		fn unsent(&self, offset: &Self::Offset) -> u64 {
+			let _ = offset;
+			0
 		}
 
 		/// Poll to write some of the buffer to the stream, returning how many bytes were
@@ -1154,7 +1127,9 @@ pub mod poll {
 		///
 		/// A session that stops reading a stream, to pace it (see [`Session::receive_window`])
 		/// or until a control message says how to read it, watches this instead, so a reset
-		/// still ends the group it carries and an eviction stops the stream. It takes no bytes and grants no credit. The default never completes,
+		/// still ends the group it carries and an eviction stops the stream. A reliable reset
+		/// is observable immediately and leaves its prefix readable. It takes no bytes and
+		/// grants no credit. The default never completes,
 		/// which suits a transport reporting no receive window, since none of its streams pause.
 		fn poll_reset(&mut self, waiter: &kio::Waiter) -> Poll<Self::Error> {
 			let _ = waiter;
@@ -1187,6 +1162,7 @@ pub mod poll {
 			}
 			let mut lease = ready!(self.poll_lease(waiter, 1))?;
 			if !lease.has_remaining() {
+				lease.release();
 				return Poll::Ready(Ok(None));
 			}
 			let chunk = lease.copy_to_bytes(lease.chunk().len().min(max));
@@ -1415,145 +1391,4 @@ pub mod poll {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::poll::{Buffered, Chunks, Lease as _, RecvStream as _};
-	use bytes::{Buf, Bytes};
-	use std::collections::VecDeque;
-	use std::task::{Context, Poll};
-
-	/// Hands back one queued chunk per poll, then blocks, or finishes once told to.
-	#[derive(Default)]
-	struct Queue {
-		chunks: VecDeque<&'static [u8]>,
-		fin: bool,
-		stopped: Option<u32>,
-	}
-
-	impl Chunks for Queue {
-		type Error = crate::Error;
-		fn poll_read_chunk(&mut self, _: &kio::Waiter, max: usize) -> Poll<Result<Option<Bytes>, Self::Error>> {
-			match self.chunks.pop_front() {
-				Some(chunk) => {
-					let n = chunk.len().min(max);
-					if n < chunk.len() {
-						self.chunks.push_front(&chunk[n..]);
-					}
-					Poll::Ready(Ok(Some(Bytes::from_static(&chunk[..n]))))
-				}
-				None if self.fin => Poll::Ready(Ok(None)),
-				None => Poll::Pending,
-			}
-		}
-		fn stop(&mut self, code: u32) {
-			self.stopped = Some(code);
-		}
-	}
-
-	fn buffered(chunks: &[&'static [u8]], fin: bool) -> Buffered<Queue> {
-		Buffered::new(Queue {
-			chunks: chunks.iter().copied().collect(),
-			fin,
-			stopped: None,
-		})
-	}
-
-	/// A lease waits for `want` across chunks, and dropping it keeps every unread byte for the next.
-	#[test]
-	fn lease_waits_for_want_and_drop_keeps_unread() {
-		let waiter = kio::Waiter::noop();
-		let mut stream = buffered(&[b"ab", b"cd"], false);
-
-		{
-			let Poll::Ready(Ok(lease)) = stream.poll_lease(&waiter, 3) else {
-				panic!("both chunks were ready")
-			};
-			assert_eq!(lease.remaining(), 4);
-			assert_eq!(lease.chunk(), b"ab");
-			assert_eq!(lease.chunks().collect::<Vec<_>>(), [b"ab", b"cd"]);
-		}
-
-		assert!(stream.poll_lease(&waiter, 5).is_pending(), "nothing more arrived");
-		let Poll::Ready(Ok(lease)) = stream.poll_lease(&waiter, 1) else {
-			panic!("the dropped lease's bytes are still there")
-		};
-		let mut lease = lease;
-		assert_eq!(lease.remaining(), 4);
-		lease.advance(3);
-		lease.release();
-
-		let Poll::Ready(Ok(lease)) = stream.poll_lease(&waiter, 0) else {
-			panic!("want 0 never waits")
-		};
-		assert_eq!(lease.chunk(), b"d");
-		assert!(!lease.is_fin());
-	}
-
-	/// Bytes within a chunk are handed out without a copy, bytes across chunks are joined, and a
-	/// finished stream leases what is left with its FIN.
-	#[test]
-	fn copy_to_bytes_and_fin_ends_short() {
-		let waiter = kio::Waiter::noop();
-		let mut stream = buffered(&[b"abc", b"de"], true);
-
-		let Poll::Ready(Ok(mut lease)) = stream.poll_lease(&waiter, 10) else {
-			panic!("a finished stream leases short")
-		};
-		assert!(lease.is_fin());
-		assert_eq!(lease.copy_to_bytes(2), Bytes::from_static(b"ab"));
-		assert_eq!(
-			lease.copy_to_bytes(2),
-			Bytes::from_static(b"cd"),
-			"joined across chunks"
-		);
-		assert_eq!(lease.remaining(), 1);
-		lease.release();
-
-		assert_eq!(
-			stream.read_chunk(10).now_or_never_ready(),
-			Some(Bytes::from_static(b"e"))
-		);
-		assert_eq!(stream.read_chunk(10).now_or_never_ready(), None);
-		assert_eq!(stream.read_chunk(0).now_or_never_ready(), Some(Bytes::new()));
-	}
-
-	/// A large chunk the transport hands over whole reaches the reader as that same
-	/// allocation, so a frame from the memory transport is never copied.
-	#[test]
-	fn a_large_chunk_is_leased_whole() {
-		static FRAME: [u8; 1 << 20] = [7; 1 << 20];
-		let waiter = kio::Waiter::noop();
-		let mut stream = buffered(&[&FRAME], true);
-
-		let Poll::Ready(Ok(mut lease)) = stream.poll_lease(&waiter, 1) else {
-			panic!("the chunk was ready")
-		};
-		let chunk = lease.copy_to_bytes(FRAME.len());
-		assert_eq!(chunk.len(), FRAME.len());
-		assert_eq!(chunk.as_ptr(), FRAME.as_ptr(), "the chunk was not copied");
-	}
-
-	/// Stopping discards what was buffered and stops the transport.
-	#[test]
-	fn stop_discards_the_buffer() {
-		let waiter = kio::Waiter::noop();
-		let mut stream = buffered(&[b"abc"], false);
-		assert!(stream.poll_lease(&waiter, 1).is_ready());
-		stream.stop(7);
-		assert_eq!(stream.get_ref().stopped, Some(7));
-		assert!(stream.poll_lease(&waiter, 1).is_pending());
-	}
-
-	trait NowOrNever {
-		fn now_or_never_ready(self) -> Option<Bytes>;
-	}
-
-	impl<F: Future<Output = Result<Option<Bytes>, crate::Error>>> NowOrNever for F {
-		fn now_or_never_ready(self) -> Option<Bytes> {
-			let mut cx = Context::from_waker(std::task::Waker::noop());
-			match std::pin::pin!(self).poll(&mut cx) {
-				Poll::Ready(res) => res.unwrap(),
-				Poll::Pending => panic!("pending"),
-			}
-		}
-	}
-}
+mod tests;

@@ -34,35 +34,47 @@ pub struct Config {
 	/// them from the derivative catalog.
 	pub source: Option<Relative>,
 
-	/// Which video encoder implementation encodes the rungs. The default
-	/// prefers hardware (NVENC on Linux, VideoToolbox on macOS, Media
-	/// Foundation on Windows) and falls back to OpenH264 when enabled.
-	pub encoder: moq_video::encode::Kind,
+	/// The source decoder.
+	pub decoder: Decoder,
 
-	/// Which video decoder implementation decodes the source. The default
-	/// prefers hardware and falls back to OpenH264 when enabled (H.264 only;
-	/// H.265 sources need a hardware decoder).
-	pub decoder: moq_video::decode::Kind,
+	/// The rung encoders.
+	pub encoder: Encoder,
 
 	/// Where decoded and resized frames live. Native output keeps GPU-backed
-	/// frames on the GPU from decode through encode; CPU output downloads at
-	/// the decoder and scales on the CPU.
-	pub resize: moq_video::resize::Config,
+	/// frames on the GPU from decode through encode, scaling on the encoders'
+	/// device; CPU output downloads at the decoder and scales on the CPU.
+	pub output: moq_video::Output,
 
 	/// How many encoder sessions may be open at once, shared by every transcoder whose
 	/// config holds a clone. A hardware encoder refuses sessions past a device limit, which a
 	/// device shared with other work reaches sooner, so past the budget an encoder waits for
 	/// one to close instead. The default sets no budget.
 	pub sessions: Sessions,
+}
 
-	/// The hardware the decoder opens; see
-	/// [`decode::Config::device`](moq_video::decode::Config::device). Name the
-	/// encoders' device too, so a decoded frame reaches them without a copy.
-	pub decoder_device: moq_video::Device,
+/// Which implementation decodes the source, and on what hardware.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct Decoder {
+	/// The decoder implementation. The default prefers hardware and falls back to OpenH264 when
+	/// enabled (H.264 only; H.265 sources need a hardware decoder).
+	pub backend: moq_video::decode::Backend,
 
-	/// The hardware the encoders open; see
-	/// [`encode::Config::device`](moq_video::encode::Config::device).
-	pub encoder_device: moq_video::Device,
+	/// The hardware it opens; see [`decode::Config::device`](moq_video::decode::Config::device).
+	/// Name the encoders' device too, so a decoded frame reaches them without a copy.
+	pub device: moq_video::Device,
+}
+
+/// Which implementation encodes the rungs, and on what hardware.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct Encoder {
+	/// The encoder implementation. The default prefers hardware (NVENC on Linux, VideoToolbox on
+	/// macOS, Media Foundation on Windows) and falls back to OpenH264 when enabled.
+	pub backend: moq_video::encode::Backend,
+
+	/// The hardware it opens; see [`encode::Config::device`](moq_video::encode::Config::device).
+	pub device: moq_video::Device,
 }
 
 impl Config {
@@ -70,17 +82,22 @@ impl Config {
 	/// delivering frames where the resize expects them, at native size.
 	pub(crate) fn decoder(&self) -> moq_video::decode::Config {
 		let mut decoder = moq_video::decode::Config::new();
-		decoder.kind = self.decoder.clone();
-		decoder.output = self.resize.output;
-		decoder.device = self.decoder_device.clone();
+		decoder.backend = self.decoder.backend.clone();
+		decoder.output = self.output;
+		decoder.device = self.decoder.device.clone();
 		decoder
 	}
 
-	/// A rung encoder at `size` and `framerate`: the configured implementation and device.
+	/// A rung encoder at `size` and `framerate`: the configured implementation and device,
+	/// scaling frames into the configured output on that same device.
 	pub(crate) fn encoder(&self, size: moq_video::Size, framerate: moq_video::FrameRate) -> moq_video::encode::Config {
 		let mut encoder = moq_video::encode::Config::new(size.width, size.height, framerate);
-		encoder.kind = self.encoder.clone();
-		encoder.device = self.encoder_device.clone();
+		encoder.backend = self.encoder.backend.clone();
+		encoder.device = self.encoder.device.clone();
+		// `Device::Auto` scales on the encoder's device, so the scaled frame imports without a copy.
+		let mut resize = moq_video::resize::Config::default();
+		resize.output = self.output;
+		encoder.resize = Some(resize);
 		encoder
 	}
 }

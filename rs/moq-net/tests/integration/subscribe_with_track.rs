@@ -10,8 +10,8 @@
 //! stream and are unchanged.
 
 use crate::support;
+use moq_net::frame::Frame;
 use support::AppendNext;
-use support::AtStart;
 
 use std::time::Duration;
 
@@ -26,7 +26,7 @@ const VERSIONS: [&str; 5] = [
 	"moq-lite-04",
 	"moq-lite-05",
 	"moq-lite-06",
-	"moq-lite-07-wip",
+	"moq-lite-07",
 ];
 
 /// How the reader's TRACK and SUBSCRIBE reach the first hop.
@@ -78,8 +78,7 @@ async fn first_frame(version: &str, relays: usize, arrival: Arrival) -> Duration
 			moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI),
 		)
 		.unwrap();
-	let mut cached = track.append_next().unwrap();
-	cached.write_frame(cached.at_start(), b"cached".as_ref()).unwrap();
+	let cached = track.append_next(b"cached".as_ref()).unwrap();
 	cached.finish().unwrap();
 	broadcast.announce().unwrap();
 
@@ -125,8 +124,8 @@ async fn first_frame(version: &str, relays: usize, arrival: Arrival) -> Duration
 	let elapsed = kio::clock::now() - start;
 	assert_eq!(frame.payload.as_ref(), b"cached", "{label}");
 
-	let mut live = track.append_next().unwrap();
-	live.write_frame(Timestamp::from_millis(1).unwrap(), b"live".as_ref())
+	let live = track
+		.append_group(Frame::new(Timestamp::from_millis(1).unwrap(), b"live".as_ref()))
 		.unwrap();
 	live.finish().unwrap();
 	let mut group = kio::clock::timeout(TIMEOUT, subscriber.recv_group())
@@ -157,7 +156,7 @@ async fn every_arrival_order_delivers() {
 /// The first frame arrives one round trip after asking, per hop.
 #[kio::test]
 async fn first_frame_takes_one_round_trip_per_hop() {
-	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07-wip"] {
+	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07"] {
 		for relays in 0..=2 {
 			let elapsed = first_frame(version, relays, Arrival::Together).await;
 			let hops = relays as u32 + 1;

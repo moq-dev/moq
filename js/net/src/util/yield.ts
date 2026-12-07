@@ -16,7 +16,11 @@ export class Budget {
 	/** Yield after a work slice, checking the clock in batches to keep the hot path cheap. */
 	poll(): Promise<void> | undefined {
 		if (this.#pending !== undefined) return this.#pending;
-		if (++this.#checks % 32 !== 0 || host.now() - this.#start < 4) return;
+		if (++this.#checks % 32 !== 0) return;
+		// A slice start ahead of the clock, left by a stubbed clock since restored, counts as spent
+		// rather than holding every later yield back until the clock catches up.
+		const elapsed = host.now() - this.#start;
+		if (elapsed >= 0 && elapsed < 4) return;
 		this.#pending = yieldNow().then(() => {
 			this.#start = host.now();
 			this.#pending = undefined;

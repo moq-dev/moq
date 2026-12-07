@@ -17,7 +17,19 @@
 
 export { InvalidPrefix, Prefix, Prefixes } from "@moq/net/prefix";
 export * from "./algorithm.ts";
-export * from "./claims.ts";
+export {
+	type Access,
+	AccessSchema,
+	Claims,
+	type ClaimsInput,
+	ClaimsSchema,
+	type Permissions,
+	PrefixListSchema,
+	Scope,
+	ScopeSchema,
+	type TokenId,
+	TokenIdSchema,
+} from "./claims.ts";
 export * from "./contract.ts";
 export * from "./key.ts";
 export * from "./set.ts";

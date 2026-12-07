@@ -24,7 +24,7 @@
 use bytes::Bytes;
 use moq_net::Timestamp;
 
-use super::decoder::{Config, Kind};
+use super::decoder::{Backend as Choice, Config};
 use crate::device::Drives;
 use crate::{Error, Frame, Size};
 
@@ -380,15 +380,15 @@ impl<'a> Attempt<'a> {
 /// order and falling back until one succeeds. Candidates that don't support the
 /// codec are skipped before they're even tried.
 pub(crate) fn open(stream: &Stream, config: &Config) -> Result<Box<dyn Backend>, Error> {
-	let attempts: Vec<Attempt> = match &config.kind {
-		Kind::Auto => HARDWARE
+	let attempts: Vec<Attempt> = match &config.backend {
+		Choice::Auto => HARDWARE
 			.iter()
 			.map(Attempt::hardware)
 			.chain(SOFTWARE.iter().map(Attempt::software))
 			.collect(),
-		Kind::Hardware => HARDWARE.iter().map(Attempt::hardware).collect(),
-		Kind::Software => SOFTWARE.iter().map(Attempt::software).collect(),
-		Kind::Named(name) => HARDWARE
+		Choice::Hardware => HARDWARE.iter().map(Attempt::hardware).collect(),
+		Choice::Software => SOFTWARE.iter().map(Attempt::software).collect(),
+		Choice::Named(name) => HARDWARE
 			.iter()
 			.map(Attempt::hardware)
 			.chain(SOFTWARE.iter().chain(NAMED_ONLY.iter()).map(Attempt::software))
@@ -449,9 +449,11 @@ fn select(stream: &Stream, attempts: Vec<Attempt>, config: &Config) -> Result<Bo
 		match (attempt.candidate.open)(stream, config) {
 			Ok(backend) => {
 				// Same reasoning as the encode side: a compiled-in hardware decoder that
-				// fails to open is otherwise invisible, since `Auto` hands back a
-				// working software decoder and says nothing above DEBUG.
-				if !attempt.hardware && !skipped.is_empty() {
+				// fails to open, or is passed over for another device, is otherwise
+				// invisible, since `Auto` hands back a working software decoder and says
+				// nothing above DEBUG.
+				if !attempt.hardware && !(skipped.is_empty() && passed.is_empty()) {
+					let skipped: Vec<&str> = skipped.iter().chain(&passed).map(String::as_str).collect();
 					tracing::warn!(
 						decoder = name,
 						skipped = %skipped.join(", "),
@@ -487,8 +489,8 @@ fn select(stream: &Stream, attempts: Vec<Attempt>, config: &Config) -> Result<Bo
 	tried.append(&mut passed);
 	if tried.is_empty() {
 		let available = available_names(codec);
-		return match &config.kind {
-			Kind::Named(name) => Err(Error::UnknownDecoder {
+		return match &config.backend {
+			Choice::Named(name) => Err(Error::UnknownDecoder {
 				name: name.clone(),
 				codec,
 				available: available.join(", "),
@@ -586,6 +588,31 @@ mod tests {
 					Ok(())
 				}
 				Some(warning) => Err(format!("warning does not name the refusal: {warning}")),
+				None => Err("no fallback warning".to_owned()),
+			},
+		);
+	}
+
+	/// Hardware passed over for driving another device than the named one is
+	/// hardware the software pick fell past, so the warning names it too.
+	#[tracing_test::traced_test]
+	#[test]
+	fn falling_past_hardware_for_another_device_warns() {
+		const RENDER: Candidate = Candidate {
+			name: "render",
+			open: |_, _| panic!("opened a render backend for a codec node"),
+			drives: Drives::Render,
+			..WORKING
+		};
+
+		let mut config = Config::new();
+		config.device = crate::Device::Video("/dev/video11".into());
+		let attempts = vec![Attempt::hardware(&RENDER), Attempt::software(&WORKING)];
+		select(&Codec::H264.into(), attempts, &config).unwrap();
+		logs_assert(
+			|lines: &[&str]| match lines.iter().find(|line| line.contains("falling back to software")) {
+				Some(warning) if warning.contains("render: does not open codec node /dev/video11") => Ok(()),
+				Some(warning) => Err(format!("warning does not name the passed-over hardware: {warning}")),
 				None => Err("no fallback warning".to_owned()),
 			},
 		);
@@ -700,7 +727,7 @@ mod tests {
 	#[test]
 	fn an_unknown_name_names_itself_and_the_alternatives() {
 		let mut config = Config::new();
-		config.kind = Kind::Named("vappi".to_owned());
+		config.backend = Choice::Named("vappi".to_owned());
 
 		match open(&Codec::H264.into(), &config) {
 			Err(Error::UnknownDecoder { name, codec, available }) => {
@@ -720,13 +747,13 @@ mod tests {
 	#[test]
 	fn disabled_software_backend_is_not_selected() {
 		let mut config = Config::new();
-		config.kind = Kind::Software;
+		config.backend = Choice::Software;
 		assert!(matches!(
 			open(&Codec::H264.into(), &config),
 			Err(Error::UnsupportedCodec(_))
 		));
 
-		config.kind = Kind::Named("openh264".to_owned());
+		config.backend = Choice::Named("openh264".to_owned());
 		assert!(matches!(
 			open(&Codec::H264.into(), &config),
 			Err(Error::UnknownDecoder { .. })
@@ -738,7 +765,7 @@ mod tests {
 	#[test]
 	fn every_candidate_faulting_reports_why() {
 		let mut config = Config::new();
-		config.kind = Kind::Named("driverless".to_owned());
+		config.backend = Choice::Named("driverless".to_owned());
 
 		match select(&Codec::H264.into(), vec![Attempt::hardware(&DRIVERLESS)], &config) {
 			Err(Error::NoDecoder(tried)) => {

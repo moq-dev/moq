@@ -2,7 +2,7 @@
 
 ## Goal
 
-`moq-quic`'s sans-IO boundary lets moq-uring receive from the kernel's
+`kuic`'s sans-IO boundary lets moq-uring receive from the kernel's
 buffer ring and transmit into caller-owned buffers, with no copy between the
 kernel and the crypto. This quest owns the transmit contract; registering
 those buffers with the ring is
@@ -11,11 +11,11 @@ those buffers with the ring is
 ## Plan
 
 Decided in the 2026-09-30 plan: commit to the redesign, but start only after
-a `moq-quic` profile shows where ingress and egress spend their time
+a `kuic` profile shows where ingress and egress spend their time
 (`just bench-profile cpu` on `io-uring-workers`).
-`moq-quic` is moq-uring's only backend, so the io_uring relay profiles the
+`kuic` is moq-uring's only backend, so the io_uring relay profiles the
 [perf epic](/quest/m4/perf/README.md) cites (such as
-[moq-dev/moq#7505](https://github.com/moq-dev/moq/pull/7505)'s) are `moq-quic`
+[moq-dev/moq#7505](https://github.com/moq-dev/moq/pull/7505)'s) are `kuic`
 profiles, but none recorded so far splits ingress and egress across this
 boundary; take that profile first. moq-uring already avoids every other copy
 the current API allows.
@@ -45,7 +45,7 @@ including a stalled reader:
 - moq-uring's `Endpoint::demux` copies each completion out of the receive
   pool into a `BytesMut`.
 - moq-tokio's endpoint receive copies each batch out of its reusable iovecs.
-- moq-quic's lease `extend` copies out of datagram backing to bound what a
+- kuic's lease `extend` copies out of datagram backing to bound what a
   slice retains (deliberate), and `fill` builds a temporary `Vec` of chunks
   per call.
 - A partial MoQ frame copies into canonical frame storage, left
@@ -63,5 +63,5 @@ the same workloads.
 
 ## Related
 
-- [Slab-pooled zero-copy moq-quic, concrete AEAD, and worker-fused TX](/quest/m4/relay-fast-path/quic-engine.md) - coordinates the `moq-quic`/`moq-uring` RX zero-copy and transmit boundary in `m4`
+- [Slab-pooled zero-copy kuic, concrete AEAD, and worker-fused TX](/quest/m4/relay-fast-path/quic-engine.md) - coordinates the `kuic`/`moq-uring` RX zero-copy and transmit boundary in `m4`
 - [Opt-in Linux AF_XDP QUIC UMEM backend and multi-buffer VAES](/quest/m5/quic-af-xdp.md) - kernel-bypass follow-on once userspace reaches its ceiling

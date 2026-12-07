@@ -41,11 +41,3 @@ wait on it through the
 [AAC pin quest](https://github.com/moq-dev/studio/blob/main/quest/m0/pin-aac-encode.md)
 for RTMP ingests that require AAC, and m3 is where work a named consumer
 waits on belongs.
-
-## Required
-
-- [AudioToolbox decode](/quest/m3/audio-decode-audiotoolbox.md) - the round-trip regression decodes through it
-
-## Related
-
-- [Media Foundation AAC encode](/quest/m3/audio-encode-mediafoundation.md) - the same encode seam on Windows

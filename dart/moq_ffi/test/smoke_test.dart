@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:moq_ffi/moq_ffi.dart';
 import 'package:test/test.dart';
@@ -14,17 +15,20 @@ void main() {
     );
   });
 
-  test('stream abort preserves the structured protocol record', () async {
+  test('a group abort reaches a reader as a stream cancel', () async {
     final track = MoqBroadcastProducer().publishTrack(
       name: 'errors',
       info: null,
     );
     final consumer = track.consume(subscription: null);
     final producer = track.appendGroup(
-      start: MoqTimestamp(value: 0, scale: null),
+      frame: MoqFrame(
+        payload: Uint8List(0),
+        timestamp: MoqTimestamp(value: 0, scale: null),
+      ),
     );
     final group = await consumer.nextGroup();
-    producer.abort(errorCode: 404);
+    producer.abort();
     await expectLater(
       group!.readFrame(),
       throwsA(
@@ -33,8 +37,12 @@ void main() {
           'protocol details',
           isA<MoqProtocolException>()
               .having((details) => details.scope, 'scope', MoqErrorScope.stream)
-              .having((details) => details.code, 'code', 64 + 404)
-              .having((details) => details.kind, 'kind', MoqProtocolKind.app),
+              .having((details) => details.code, 'code', 1)
+              .having(
+                (details) => details.kind,
+                'kind',
+                MoqProtocolKind.cancel,
+              ),
         ),
       ),
     );
@@ -55,9 +63,6 @@ void main() {
     final nextGroup = consumer.nextGroup();
 
     final producer = track.appendGroup(
-      start: MoqTimestamp(value: 0, scale: 1000000),
-    );
-    producer.writeFrame(
       frame: MoqFrame(
         payload: utf8.encode('dart'),
         timestamp: MoqTimestamp(value: 0, scale: 1000000),

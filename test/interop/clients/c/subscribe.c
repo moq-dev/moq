@@ -408,7 +408,7 @@ static void on_finish_health_frame(void *ud, int32_t frame) {
     int32_t read = moq_consume_track_read((uint32_t)frame, &info);
     const char payload[] = "session-alive";
     pthread_mutex_lock(&c->mu);
-    // Its timestamp goes unchecked: lite-05/06 declare an untimed track in milliseconds. A gap is
+    // Its timestamp is not checked: lite-05/06 carry no media time. A gap is
     // a failure too: the health group is never cut.
     if (read < 0 || info.kind != MOQ_RAW_READ_FRAME || info.frame.payload_size != sizeof(payload) - 1 ||
         memcmp(info.frame.payload, payload, sizeof(payload) - 1) != 0 ||

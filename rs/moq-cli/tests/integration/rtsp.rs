@@ -156,7 +156,6 @@ async fn every_rtsp_session_is_a_fresh_broadcast() {
 		.with_subscriber(origin)
 		.with_reconnect(false)
 		.connect(fixture.url.clone())
-		.established()
 		.await
 		.expect("subscriber connects");
 

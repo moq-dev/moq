@@ -72,7 +72,7 @@ pub struct Config {
 
 	/// The MoQ client configuration.
 	#[usage(flatten)]
-	pub client: moq_tokio::connect::Config,
+	pub client: moq_tokio::connect::Peer,
 
 	/// QUIC transport tuning (`--quic-*`).
 	#[usage(flatten)]
@@ -260,7 +260,7 @@ async fn run(config: &Config) -> Result<()> {
 	check_name(&name)?;
 
 	let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<input::Command>(64);
-	let url = config.client.url.clone().context("--connect is required")?;
+	let url = config.client.target.url.clone().context("--connect is required")?;
 	let client = config.client.clone().init(config.quic.clone())?;
 
 	// Publish origin: the game session broadcast.
@@ -281,14 +281,8 @@ async fn run(config: &Config) -> Result<()> {
 		.scope(&viewer_path, &moq_net::Prefixes::all())
 		.context("invalid viewer prefix")?;
 
-	tracing::info!(url = %moq_tokio::RedactedUrl::new(&url), %name, broadcast = %broadcast_path, viewers = %viewer_path, "connecting to relay");
-
-	let reconnect = client
-		.with_publisher(&publish_origin)
-		.with_subscriber(consume_origin)
-		.connect(url);
-
-	// Set up catalog and encoders.
+	// Set up catalog and encoders before connecting, so a viewer that discovers the route
+	// finds its tracks.
 	let catalog = moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), moq_mux::catalog::Config::default())?;
 	let video_encoder = video::VideoEncoder::spawn(route.broadcast().clone(), catalog.clone()).await;
 
@@ -298,6 +292,15 @@ async fn run(config: &Config) -> Result<()> {
 	let audio_track = audio_encoder.demand();
 
 	let status_publisher = status::StatusPublisher::new(&mut route.broadcast().clone())?;
+
+	tracing::info!(url = %moq_tokio::RedactedUrl::new(&url), %name, broadcast = %broadcast_path, viewers = %viewer_path, "connecting to relay");
+
+	let reconnect = client
+		.with_publisher(&publish_origin)
+		.with_subscriber(consume_origin)
+		.connect(url)
+		.await
+		.context("failed to connect")?;
 
 	let session = Arc::new(Session {
 		video_encoder,
@@ -591,7 +594,11 @@ mod tests {
 		.expect("demo/boy/justfile invocation should parse");
 		config.check_deprecated().expect("the demo uses current spellings");
 
-		let connect = config.client.url.expect("the connect URL should reach the dial config");
+		let connect = config
+			.client
+			.target
+			.url
+			.expect("the connect URL should reach the dial config");
 		assert_eq!(connect.scheme(), "http");
 		assert_eq!(connect.host_str(), Some("localhost"));
 		assert_eq!(connect.port(), Some(4443));
@@ -646,7 +653,7 @@ mod tests {
 			std::ffi::OsStr::new("rom/big2small.gb"),
 		])
 		.expect("the released spelling still parses");
-		assert_eq!(config.client.url, None);
+		assert_eq!(config.client.target.url, None);
 
 		let err = config.check_deprecated().expect_err("must refuse").to_string();
 		assert!(

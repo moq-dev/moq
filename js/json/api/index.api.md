@@ -5,12 +5,6 @@ import { Duration } from "@moq/clock";
 import { Time } from "@moq/net";
 import { Timed } from "@moq/net";
 import { Track } from "@moq/net";
-import { ZodMiniType } from "zod/mini";
-
-export interface Diff {
-	forcedSnapshot: boolean;
-	patch: unknown;
-}
 
 export class DuplicateKey extends Error {
 	constructor();
@@ -20,12 +14,16 @@ export class MissingSnapshot extends Error {
 	constructor();
 }
 
+export interface Schema<T> {
+	parse(value: unknown): T;
+}
+
 export namespace Snapshot {
 	export interface Config<T> {
 		deltas?: boolean;
 		initial?: T;
 		maxGroupBytes?: number;
-		schema?: ZodMiniType<T>;
+		schema?: Schema<T>;
 	}
 	export namespace Consumer {
 		export type Config<T> = Pick<Snapshot.Config<T>, "schema"> & {
@@ -59,7 +57,6 @@ export namespace Snapshot {
 		update(value: T): Snapshot.Pending | undefined;
 		get value(): T | undefined;
 	}
-	export interface Finished {}
 	export { MissingSnapshot };
 	export interface Pending extends Snapshot.Encoded {
 		commit(): void;
@@ -71,8 +68,9 @@ export namespace Snapshot {
 	}
 	export class Producer<T> {
 		constructor(config: Snapshot.Producer.Config<T>);
+		close(): void;
 		cut(): void;
-		finish(): Snapshot.Finished;
+		finish(): void;
 		mutate(fn: (value: T) => void, at: Time.Timestamp): void;
 		update(value: T, at: Time.Timestamp): void;
 	}
@@ -80,7 +78,7 @@ export namespace Snapshot {
 
 export namespace Stream {
 	export interface Config<T = unknown> {
-		schema?: ZodMiniType<T>;
+		schema?: Schema<T>;
 	}
 	export namespace Consumer {
 		export type Config<T> = Stream.Config<T> & {
@@ -90,6 +88,7 @@ export namespace Stream {
 	export class Consumer<T> {
 		constructor(config: Stream.Consumer.Config<T>);
 		[Symbol.asyncIterator](): AsyncIterator<Timed<T>>;
+		close(): void;
 		next(): Promise<Timed<T> | undefined>;
 	}
 	export class Decoder<T> {
@@ -98,12 +97,7 @@ export namespace Stream {
 	}
 	export class Encoder<T> {
 		constructor(config?: Stream.Config<T>);
-		encode(value: T): Stream.Pending;
-	}
-	export interface Finished {}
-	export interface Pending {
-		commit(): void;
-		payload: Uint8Array;
+		encode(value: T): Uint8Array;
 	}
 	export namespace Producer {
 		export type Config<T> = Stream.Config<T> & {
@@ -113,7 +107,8 @@ export namespace Stream {
 	export class Producer<T> {
 		constructor(config: Stream.Producer.Config<T>);
 		append(value: T, at: Time.Timestamp): void;
-		finish(): Stream.Finished;
+		close(): void;
+		finish(): void;
 	}
 	export class Rolled extends Error {
 		constructor();
@@ -126,21 +121,31 @@ export namespace Window {
 		ops?: boolean;
 	}
 	export namespace Consumer {
-		export type Config = {
+		export type Config<T = unknown> = Window.Decoder.Config<T> & {
 			track: Track.Subscriber;
 		};
 	}
 	export class Consumer<T> {
-		constructor(config: Window.Consumer.Config);
+		constructor(config: Window.Consumer.Config<T>);
 		[Symbol.asyncIterator](): AsyncIterator<Timed<Window.Event<T>>>;
+		close(): void;
+		get end(): number;
 		next(): Promise<Timed<Window.Event<T>> | undefined>;
 		get offset(): number;
+		get range(): Window.Span;
+	}
+	export namespace Decoder {
+		export interface Config<T> {
+			schema?: Schema<T>;
+		}
 	}
 	export class Decoder<T> {
-		constructor();
+		constructor(config?: Window.Decoder.Config<T>);
+		get end(): number;
 		group(): Window.Group;
 		next(): Window.Event<T> | undefined;
 		get offset(): number;
+		get range(): Window.Span;
 	}
 	export interface Encoded {
 		keyframe: boolean;
@@ -152,25 +157,21 @@ export namespace Window {
 		get offset(): number;
 		pop(count: number): Window.Pending | undefined;
 		push(value: T): Window.Pending;
+		get range(): Window.Span;
 		reset(): void;
 		snapshot(): Window.Pending;
 		get window(): T[];
 	}
 	export type Event<T> = {
+		pop: Window.Span;
+	} | {
 		push: {
 			index: number;
 			value: T;
 		};
 	} | {
-		pop: Window.Span;
-	} | {
 		skip: Window.Span;
 	};
-	export interface Finished<T> {
-		abort(err: Error): void;
-		readonly offset: number;
-		readonly window: T[];
-	}
 	export interface Group {
 		decode(payload: Uint8Array): void;
 	}
@@ -184,12 +185,14 @@ export namespace Window {
 	}
 	export class Producer<T> {
 		constructor(config: Window.Producer.Config);
-		abort(err: Error): void;
+		close(): void;
 		cut(): void;
-		finish(): Window.Finished<T>;
+		get end(): number;
+		finish(): void;
 		get offset(): number;
 		pop(count: number, at: Time.Timestamp): void;
 		push(value: T, at: Time.Timestamp): void;
+		get range(): Window.Span;
 		get window(): T[];
 	}
 	export interface Span {
@@ -199,10 +202,6 @@ export namespace Window {
 }
 
 export function deepEqual(a: unknown, b: unknown): boolean;
-
-export function diff(oldVal: unknown, newVal: unknown): Diff;
-
-export function merge(target: unknown, patch: unknown): unknown;
 
 export function next(track: Track.Producer, at: Time.Timestamp): Time.Timestamp;
 ```

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
+use kuic::{LimitsError, TransportErrorCode, connection::Error as ConnectionError};
 use moq_net::transport::CloseKind;
-use moq_quic::{LimitsError, TransportErrorCode, connection::Error as ConnectionError};
 
 /// Errors that can occur during QMux session and stream operations.
 #[derive(Debug, thiserror::Error, Clone)]
@@ -13,11 +13,11 @@ pub enum Error {
 
 	/// The session ended with an application close: the peer's APPLICATION_CLOSE, or our
 	/// own [`close`](moq_net::transport::poll::Session::close).
-	#[error("connection closed: {code}: {reason}")]
-	ConnectionClosed { code: u64, reason: String },
+	#[error("application closed: {code}: {reason}")]
+	ApplicationClosed { code: u64, reason: String },
 
 	/// The peer sent a CONNECTION_CLOSE: it detected a protocol violation or transport
-	/// error. Unlike [`ConnectionClosed`](Self::ConnectionClosed), it does *not* surface as
+	/// error. Unlike [`ApplicationClosed`](Self::ApplicationClosed), it does *not* surface as
 	/// an application close.
 	#[error("connection reset: {code}: {reason}")]
 	ConnectionReset { code: u64, reason: String },
@@ -62,8 +62,10 @@ pub enum Error {
 	#[error("stream limit exceeded")]
 	StreamLimitExceeded,
 
-	/// The transport ended without a close frame, or the session was dropped.
-	#[error("connection closed")]
+	/// The transport ended without a close frame, or the session was dropped. A close
+	/// frame ends it as [`ApplicationClosed`](Self::ApplicationClosed) or
+	/// [`ConnectionReset`](Self::ConnectionReset) instead.
+	#[error("connection lost")]
 	Closed,
 
 	/// The peer went silent for the idle timeout.
@@ -130,11 +132,11 @@ impl Error {
 	/// The terminal error for a connection that ended for `reason`
 	pub(crate) fn lost(reason: ConnectionError) -> Self {
 		match reason {
-			ConnectionError::ApplicationClosed(close) => Self::ConnectionClosed {
+			ConnectionError::ApplicationClosed(close) => Self::ApplicationClosed {
 				code: close.error_code.into_inner(),
 				reason: close.reason,
 			},
-			ConnectionError::LocallyClosed { code, reason } => Self::ConnectionClosed {
+			ConnectionError::LocallyClosed { code, reason } => Self::ApplicationClosed {
 				code: code.into_inner(),
 				reason,
 			},
@@ -218,7 +220,7 @@ impl moq_net::transport::Error for Error {
 
 	fn session_error(&self) -> Option<(u32, String)> {
 		match self {
-			Self::ConnectionClosed { code, reason } => Some(((*code).try_into().ok()?, reason.clone())),
+			Self::ApplicationClosed { code, reason } => Some(((*code).try_into().ok()?, reason.clone())),
 			_ => None,
 		}
 	}

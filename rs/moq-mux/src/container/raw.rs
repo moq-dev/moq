@@ -35,7 +35,7 @@ impl Container for Wire {
 
 	fn finish_group(
 		&self,
-		group: &mut moq_net::group::Producer,
+		group: &mut crate::container::Writer<'_>,
 		end: Option<moq_net::Timestamp>,
 	) -> Result<(), Self::Error> {
 		if self.0 == Kind::Video
@@ -54,12 +54,12 @@ impl Container for Wire {
 		}
 		// The transport timestamp is both times, so a reordered frame has no encoding.
 		match frame.decode.is_some_and(|decode| decode != frame.timestamp) {
-			true => Err(moq_net::Error::TimestampMismatch.into()),
+			true => Err(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch).into()),
 			false => Ok(()),
 		}
 	}
 
-	fn write(&self, group: &mut moq_net::group::Producer, frames: &[Frame]) -> Result<(), Self::Error> {
+	fn write(&self, group: &mut crate::container::Writer<'_>, frames: &[Frame]) -> Result<(), Self::Error> {
 		// Checked up front so a refused batch writes nothing.
 		for frame in frames {
 			self.check(frame)?;
@@ -73,7 +73,7 @@ impl Container for Wire {
 	fn decode(&self, frame: moq_net::frame::Frame) -> Result<Vec<Frame>, Self::Error> {
 		// Raw relies on the transport timestamp, so an untimed track is malformed.
 		if frame.timestamp.scale().is_none() {
-			return Err(moq_net::Error::TimestampMismatch.into());
+			return Err(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch).into());
 		}
 
 		// On a data track a zero-byte object is only ever the discontinuity marker (decodes to no
@@ -140,7 +140,7 @@ mod tests {
 	/// and the cues buffered in that group still flush with the ones that follow.
 	#[tokio::test]
 	async fn a_refused_empty_payload_leaves_the_group_and_buffer() {
-		type Hang = crate::catalog::hang::Container;
+		type Hang = crate::catalog::hang::Wire;
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let track = broadcast.create_track("data", hang::container::track_info(0)).unwrap();
 		let consumer = broadcast.consume();

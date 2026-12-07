@@ -2,6 +2,7 @@
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Time, Track } from "@moq/net";
+import { hooks } from "../src/internal.ts";
 
 type Order = "monotonic" | "reverse" | "mixed";
 const ORDERS: Order[] = ["monotonic", "reverse", "mixed"];
@@ -31,7 +32,7 @@ function arrivals(count: number, order: Order): number[] {
 
 // Write one finished group whose payload names its sequence, so delivery can be checked.
 function publish(track: Track.Producer, sequence: number): void {
-	const group = track.createGroup(BigInt(sequence));
+	const group = hooks.createEmpty(track, BigInt(sequence));
 	const payload = new Uint8Array(PAYLOAD);
 	new DataView(payload.buffer).setUint32(0, sequence);
 	group.writeFrame({ payload, timestamp: Time.Timestamp.unscaled(group.start) });
@@ -93,7 +94,7 @@ async function shape(
 	const total = kind === "join" ? groups : groups + APPENDS;
 	const sequences = arrivals(total, order);
 	// No publisher limit: joins and appends replay superseded groups.
-	const track = new Track.Producer(kind).accept({ maxAge: null });
+	const track = new Track.Producer(kind, { maxAge: null });
 	const readers: Track.Subscriber[] = [];
 	try {
 		if (kind === "append") for (let i = 0; i < subscribers; i++) readers.push(track.subscribe(SUBSCRIPTION));

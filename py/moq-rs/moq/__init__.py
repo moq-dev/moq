@@ -10,9 +10,9 @@ from . import audio as audio
 # Layer namespaces stay out of __all__; json would shadow the stdlib module.
 from . import json as json
 from . import video as video
-from .client import Client, CongestionControl, connect, versions
+from .client import Client, CongestionControl, IdleTimeouts, connect, idle_timeout_defaults, versions
 from .datagram import DatagramConsumer, DatagramProducer, DatagramRequest, DatagramRequests
-from .errors import is_auth, is_shutdown, protocol_error
+from .errors import is_auth, is_shutdown, protocol_error, retry
 from .log import log_level
 from .origin import (
     Announce,
@@ -20,6 +20,7 @@ from .origin import (
     AnnounceEvent,
     AnnounceEventAbsent,
     AnnounceEventPresent,
+    AnnounceEventUnknown,
     BroadcastRequest,
     Claim,
     Following,
@@ -58,9 +59,6 @@ from .subscribe import (
     TrackConsumer,
 )
 from .types import (
-    AudioCodec,
-    AudioEncoderInput,
-    AudioSampleFormat,
     Backoff,
     ClientTls,
     Compression,
@@ -83,18 +81,13 @@ from .types import (
     QuicConfig,
     Range,
     RateTarget,
+    Retry,
     RouteInfo,
+    StableIdentity,
     Subscription,
     Timestamp,
     TrackInfo,
     TrackRefresh,
-    VideoCodec,
-    VideoDecodedFrame,
-    VideoEncoderInput,
-    VideoEncoderKind,
-    VideoEncoderOutput,
-    VideoPixelFormat,
-    VideoSurface,
     WebSocketConfig,
 )
 
@@ -105,9 +98,7 @@ __all__ = [
     "AnnounceEvent",
     "AnnounceEventAbsent",
     "AnnounceEventPresent",
-    "AudioCodec",
-    "AudioEncoderInput",
-    "AudioSampleFormat",
+    "AnnounceEventUnknown",
     "Backoff",
     "BandwidthConsumer",
     "BroadcastConsumer",
@@ -142,6 +133,7 @@ __all__ = [
     "Following",
     "Grant",
     "Identity",
+    "IdleTimeouts",
     "GrantConsumer",
     "GroupConsumer",
     "GroupProducer",
@@ -154,10 +146,12 @@ __all__ = [
     "Range",
     "RateControl",
     "RateTarget",
+    "Retry",
     "Request",
     "Reservation",
     "Route",
     "RouteInfo",
+    "StableIdentity",
     "Server",
     "Session",
     "Subscription",
@@ -171,21 +165,16 @@ __all__ = [
     "TrackProducer",
     "TrackRequest",
     "Transport",
-    "VideoCodec",
-    "VideoEncoderInput",
-    "VideoEncoderKind",
-    "VideoEncoderOutput",
-    "VideoDecodedFrame",
-    "VideoSurface",
-    "VideoPixelFormat",
     "Viewer",
     "Viewers",
     "WebSocketConfig",
     "connect",
+    "idle_timeout_defaults",
     "is_auth",
     "is_shutdown",
     "log_level",
     "protocol_error",
+    "retry",
     "versions",
 ]
 

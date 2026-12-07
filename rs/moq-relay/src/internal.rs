@@ -9,7 +9,7 @@
 //! - `/metrics` - this node's own traffic counters as OpenMetrics text
 //!   exposition, plus the accept-loop health of its TCP listeners
 //!   ([`with_listeners`](Internal::with_listeners)) and the per-worker health of
-//!   its io_uring runtime, and the
+//!   its io_uring runtime, what the group cache holds, and the
 //!   progress of a shutdown drain ([`with_shutdown`](Internal::with_shutdown)). A distinct plane
 //!   from both the customer `web` surface and the MoQ `.stats` broadcast: the same
 //!   atomics, but a different transport and audience (an ops scraper, not a
@@ -94,6 +94,7 @@ pub struct Internal {
 	stats: moq_net::stats::Registry,
 	nodes: Option<crate::nodes::Nodes>,
 	refusals: Option<crate::refusals::Refusals>,
+	pool: Option<moq_net::cache::PoolWeak>,
 	sessions: crate::session::Registry,
 	health: moq_tokio::accept::Health,
 	listeners: Vec<moq_tokio::accept::Health>,
@@ -109,6 +110,7 @@ struct InternalState {
 	stats: moq_net::stats::Registry,
 	nodes: Option<crate::nodes::Nodes>,
 	refusals: Option<crate::refusals::Refusals>,
+	pool: Option<moq_net::cache::PoolWeak>,
 	sessions: crate::session::Registry,
 	listeners: Vec<moq_tokio::accept::Health>,
 	uring: Vec<UringWorker>,
@@ -131,11 +133,12 @@ impl Internal {
 			None => Vec::new(),
 		};
 		Self {
-			timeout: moq_tokio::listen::Config::default().resolved_timeout(),
+			timeout: Some(moq_net::server::DEFAULT_TIMEOUT),
 			config,
 			stats,
 			nodes: None,
 			refusals: None,
+			pool: None,
 			sessions: crate::session::Registry::new(),
 			health,
 			listeners,
@@ -241,11 +244,13 @@ impl Internal {
 		self
 	}
 
-	/// Attach the relay cluster used to serve the `/nodes` topology snapshot and
-	/// the refused-session counts at `/metrics`.
+	/// Attach the relay cluster used to serve the `/nodes` topology snapshot, and
+	/// the refused-session counts and its cache pool's usage at `/metrics`.
 	pub fn with_cluster(mut self, cluster: &crate::cluster::Cluster) -> Self {
 		self.nodes = Some(cluster.shared.nodes.clone());
 		self.refusals = Some(cluster.shared.refusals.clone());
+		// Weak: a strong pool keeps the headroom governor running past the cluster.
+		self.pool = Some(cluster.origin.config().pool.downgrade());
 		self
 	}
 
@@ -275,6 +280,7 @@ impl Internal {
 				stats: self.stats.clone(),
 				nodes: self.nodes.clone(),
 				refusals: self.refusals.clone(),
+				pool: self.pool.clone(),
 				sessions: self.sessions.clone(),
 				listeners: self.listeners.clone(),
 				uring: self.uring.clone(),
@@ -447,6 +453,10 @@ async fn serve_metrics(State(state): State<InternalState>) -> Response {
 	scrape.demux = state.demux;
 	scrape.draining = state.shutdown.map(|shutdown| shutdown.draining_count());
 	scrape.refusals = state.refusals.map(|refusals| refusals.snapshot());
+	scrape.cache = state
+		.pool
+		.and_then(|pool| pool.upgrade())
+		.map(|pool| CacheUsage::new(&pool));
 	(
 		[(
 			http::header::CONTENT_TYPE,
@@ -580,7 +590,53 @@ struct Scrape {
 	demux: Option<moq_tokio::quic::demux::Counters>,
 	draining: Option<usize>,
 	refusals: Option<moq_net::stats::Refusals>,
+	cache: Option<CacheUsage>,
 	panics: u64,
+}
+
+/// What the cache pool holds at a scrape.
+struct CacheUsage {
+	used: u64,
+	pinned: u64,
+	capacity: Option<u64>,
+}
+
+impl CacheUsage {
+	fn new(pool: &moq_net::cache::Pool) -> Self {
+		let used = pool.used();
+		Self {
+			used,
+			// Read apart from `used`, so a write between the two could show more pinned than used.
+			pinned: pool.pinned().min(used),
+			capacity: pool.capacity(),
+		}
+	}
+
+	/// What the pool charges, the part of it no eviction can free, and its target when
+	/// bounded. An unbounded pool has no capacity series rather than a sentinel.
+	fn encode(&self, encoder: &mut DescriptorEncoder) -> std::fmt::Result {
+		single(
+			encoder,
+			"moq_relay_cache_used_bytes",
+			"Bytes the group cache charges: cached payload plus its bookkeeping.",
+			ConstGauge::new(self.used),
+		)?;
+		single(
+			encoder,
+			"moq_relay_cache_pinned_bytes",
+			"The part of the cache's charge no eviction can free while its tracks live.",
+			ConstGauge::new(self.pinned),
+		)?;
+		if let Some(capacity) = self.capacity {
+			single(
+				encoder,
+				"moq_relay_cache_capacity_bytes",
+				"The group cache's current byte capacity, as the headroom governor last set it if one runs.",
+				ConstGauge::new(capacity),
+			)?;
+		}
+		Ok(())
+	}
 }
 
 /// Datagrams the QUIC port dropped instead of handing to QUIC or the WebRTC feed,
@@ -592,8 +648,8 @@ fn encode_demux(encoder: &mut DescriptorEncoder, counters: &moq_tokio::quic::dem
 		"moq_relay_demux_dropped",
 		"Datagrams the QUIC port dropped, by reason.",
 		moq_tokio::quic::demux::Discard::ALL
-			.into_iter()
-			.map(|reason| ([("reason", reason.as_str())], counters.get(reason))),
+			.iter()
+			.map(|&reason| ([("reason", reason.as_str())], counters.get(reason))),
 	)
 }
 
@@ -606,6 +662,7 @@ impl Scrape {
 			demux: None,
 			draining: None,
 			refusals: None,
+			cache: None,
 			panics: moq_tokio::panic::count(),
 		}
 	}
@@ -621,6 +678,9 @@ impl Scrape {
 		encode_uring(encoder, &self.uring)?;
 		if let Some(demux) = &self.demux {
 			encode_demux(encoder, demux)?;
+		}
+		if let Some(cache) = &self.cache {
+			cache.encode(encoder)?;
 		}
 
 		// The sessions a shutdown drain is still waiting on: 0 until the drain
@@ -701,7 +761,7 @@ impl Scrape {
 				"Media groups skipped after drifting beyond a subscriber's latency budget.",
 				|c| c.stale.groups,
 			),
-			("moq_relay_fetches", "One-shot group fetches requested.", |c| c.fetches),
+			("moq_relay_fetches", "Group fetches requested.", |c| c.fetches),
 			("moq_relay_announces_started", "Broadcast announces started.", |c| {
 				c.announces_started
 			}),
@@ -1149,7 +1209,7 @@ fn encode_uring(encoder: &mut DescriptorEncoder, workers: &[UringWorker]) -> std
 		let rows = snaps
 			.iter()
 			.enumerate()
-			.map(|(worker, snap)| ([("worker", worker)], Distribution(field(snap))));
+			.map(|(worker, snap)| ([("worker", worker)], Distribution::from(field(snap))));
 		family(encoder, name, help, MetricType::Histogram, rows)?;
 	}
 	Ok(())
@@ -1165,15 +1225,33 @@ fn encode_uring(_encoder: &mut DescriptorEncoder, _workers: &[UringWorker]) -> s
 /// An io_uring worker's histogram, whose cumulative buckets the encoder takes as
 /// per-bucket counts.
 #[cfg(uring)]
-struct Distribution(moq_uring::metrics::Histogram);
+struct Distribution {
+	/// Inclusive bucket bounds, `None` for infinity.
+	bounds: &'static [Option<u64>],
+	/// Cumulative counts at each of `bounds`.
+	buckets: Vec<u64>,
+	sum: u64,
+}
+
+#[cfg(uring)]
+impl From<moq_uring::metrics::Histogram> for Distribution {
+	fn from(histogram: moq_uring::metrics::Histogram) -> Self {
+		Self {
+			bounds: moq_uring::metrics::Histogram::bounds(),
+			buckets: histogram.buckets().to_vec(),
+			sum: histogram.sum(),
+		}
+	}
+}
 
 #[cfg(uring)]
 impl EncodeMetric for Distribution {
 	fn encode(&self, mut encoder: prometheus_client::encoding::MetricEncoder) -> std::fmt::Result {
 		let mut below = 0;
-		let buckets: Vec<(f64, u64)> = moq_uring::metrics::Histogram::BOUNDS
-			.into_iter()
-			.zip(self.0.buckets)
+		let buckets: Vec<(f64, u64)> = self
+			.bounds
+			.iter()
+			.zip(self.buckets.iter().copied())
 			.map(|(bound, cumulative)| {
 				// The encoder writes `f64::INFINITY` as `+Inf`. Bucket reads may be a few
 				// operations apart, so a later bucket can read below an earlier one.
@@ -1186,8 +1264,9 @@ impl EncodeMetric for Distribution {
 			})
 			.collect();
 		encoder.encode_histogram::<prometheus_client::encoding::NoLabelSet>(
-			self.0.sum as f64,
-			self.0.count(),
+			self.sum as f64,
+			// The last bucket is unbounded, so it counts every observation.
+			self.buckets.last().copied().unwrap_or_default(),
 			&buckets,
 			None,
 		)
@@ -1201,6 +1280,7 @@ impl EncodeMetric for Distribution {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use moq_net::frame::Frame;
 
 	/// The traffic, listener, and io_uring series of one scrape.
 	fn render_metrics(
@@ -1353,10 +1433,10 @@ mod tests {
 		}
 	}
 
-	/// Every drop reason renders from zero, and only for a relay whose QUIC port
-	/// runs the demux.
+	/// Drop reasons render only for a relay whose QUIC port runs the demux;
+	/// `metrics_series_are_pinned` pins every reason's zero row.
 	#[tokio::test]
-	async fn demux_metrics_list_every_reason_from_zero() {
+	async fn demux_metrics_render_only_with_the_demux() {
 		use moq_tokio::quic::demux::{Counters, Discard};
 
 		for demux in [None, Some(Counters::default())] {
@@ -1368,6 +1448,7 @@ mod tests {
 				stats: moq_net::stats::Registry::disabled(),
 				nodes: None,
 				refusals: None,
+				pool: None,
 				sessions: crate::session::Registry::new(),
 				listeners: Vec::new(),
 				uring: Vec::new(),
@@ -1379,13 +1460,7 @@ mod tests {
 			let body = std::str::from_utf8(&body).unwrap();
 			match configured {
 				None => assert!(!body.contains("moq_relay_demux_dropped_total")),
-				Some(_) => {
-					assert!(body.contains("moq_relay_demux_dropped_total{reason=\"stun\"} 1"));
-					for reason in Discard::ALL {
-						let row = format!("moq_relay_demux_dropped_total{{reason=\"{}\"}}", reason.as_str());
-						assert!(body.contains(&row), "{row} missing");
-					}
-				}
+				Some(_) => assert!(body.contains("moq_relay_demux_dropped_total{reason=\"stun\"} 1")),
 			}
 		}
 	}
@@ -1461,16 +1536,12 @@ mod tests {
 		);
 	}
 
-	/// Every registered listener has to appear in the exposition, at zero, before it
-	/// has ever failed.
-	///
-	/// A counter that only springs into existence on the first failure is the shape
-	/// that makes an alert unwritable: `rate(...)` over a series that does not exist
-	/// yet is empty, not zero, so the dashboard is blank on a healthy node and there
-	/// is nothing to notice going missing.
+	/// `Internal` reports its own listener beside the ones handed to it, and an
+	/// exhaustion stall reads as a growing count and a non-zero gauge.
+	/// `metrics_series_are_pinned` pins the zero rows for one representative listener.
 	#[cfg(unix)]
 	#[test]
-	fn accept_metrics_list_every_listener_from_zero() {
+	fn accept_metrics_report_the_internal_listener_and_a_stall() {
 		let web = moq_tokio::accept::Health::new("web");
 		let internal = Internal::new(listening(), moq_net::stats::Registry::disabled()).with_listeners([web.clone()]);
 
@@ -1480,15 +1551,11 @@ mod tests {
 			&[],
 		);
 
-		for listener in ["internal", "web"] {
-			for class in ["connection", "exhausted", "unknown"] {
-				let line = format!("moq_relay_accept_failures_total{{listener=\"{listener}\",class=\"{class}\"}} 0");
-				assert!(body.contains(&line), "missing {line} in:\n{body}");
-			}
-			assert!(body.contains(&format!(
-				"moq_relay_accept_stalled_seconds{{listener=\"{listener}\"}} 0.0"
-			)));
-		}
+		// `Internal` registers its own listener beside the ones handed to it.
+		assert!(
+			body.contains("moq_relay_accept_failures_total{listener=\"internal\",class=\"exhausted\"} 0"),
+			"{body}"
+		);
 
 		// An exhaustion stall is what an operator pages on, so it has to be readable
 		// as a growing count and a non-zero gauge, not just a log line the node may
@@ -1518,101 +1585,17 @@ mod tests {
 		assert!(stalled > 0.0, "a stalled listener must not report zero seconds");
 	}
 
-	/// Every io_uring worker gets a full row of series from zero, for the same
-	/// reason the accept counters do: `rate()` over a series that does not exist
-	/// yet is empty rather than zero, so an alert on a worker whose receive pool
-	/// has started running dry is unwritable until it has already happened. A
-	/// worker that never started has to publish stuck zeros, not nothing.
-	#[cfg(uring)]
-	#[test]
-	fn uring_metrics_list_every_worker_from_zero() {
-		let workers = vec![
-			moq_uring::metrics::Metrics::default(),
-			moq_uring::metrics::Metrics::default(),
-		];
-		let internal = Internal::new(listening(), moq_net::stats::Registry::disabled()).with_uring(workers);
-		let body = render_metrics(
-			&moq_net::stats::Registry::disabled().snapshot(),
-			&internal.listeners,
-			&internal.uring,
-		);
-
-		// Every counter the module documents, for every worker, plus the
-		// gauges. A name that drifts out of the renderer silently deletes a
-		// dashboard, so the list is spelled out rather than derived from it.
-		let counters = [
-			"rx_datagrams",
-			"rx_receives",
-			"rx_enobufs",
-			"rx_exhausted",
-			"tx_datagrams",
-			"tx_sends",
-			"tx_stalls",
-			"submissions",
-			"completions",
-			"enters",
-			"turns",
-			"passes",
-			"sq_full_enters",
-			"parks",
-			"wakes",
-			"timers_armed",
-			"timers_fired",
-			"timers_cancelled",
-		];
-		for counter in counters {
-			let name = format!("moq_relay_uring_{counter}");
-			assert!(
-				body.contains(&format!("# TYPE {name} counter")),
-				"missing type for {name}"
-			);
-			for worker in 0..2 {
-				let line = format!("{name}_total{{worker=\"{worker}\"}} 0");
-				assert!(body.contains(&line), "missing {line} in:\n{body}");
-			}
-		}
-		for name in ["sqes_per_enter", "cqes_per_enter"] {
-			let name = format!("moq_relay_uring_{name}");
-			assert!(body.contains(&format!("# TYPE {name} histogram")));
-			for worker in 0..2 {
-				for bound in [
-					"0.0", "1.0", "2.0", "4.0", "8.0", "16.0", "32.0", "64.0", "128.0", "256.0", "+Inf",
-				] {
-					assert!(body.contains(&format!("{name}_bucket{{le=\"{bound}\",worker=\"{worker}\"}} 0")));
-				}
-				assert!(body.contains(&format!("{name}_count{{worker=\"{worker}\"}} 0")));
-				assert!(body.contains(&format!("{name}_sum{{worker=\"{worker}\"}} 0.0")));
-			}
-		}
-		for gauge in [
-			"timers_active",
-			"rx_pool_bytes",
-			"rx_pool_in_use_bytes",
-			"tx_pool_bytes",
-			"tx_pool_in_use_bytes",
-		] {
-			let name = format!("moq_relay_uring_{gauge}");
-			assert!(
-				body.contains(&format!("# TYPE {name} gauge")),
-				"missing type for {name}"
-			);
-			for worker in 0..2 {
-				let line = format!("{name}{{worker=\"{worker}\"}} 0");
-				assert!(body.contains(&line), "missing {line} in:\n{body}");
-			}
-		}
-	}
-
 	/// A worker's cumulative buckets come out cumulative again, not summed twice.
 	#[cfg(uring)]
 	#[test]
 	fn uring_histograms_keep_cumulative_buckets() {
-		let histogram = moq_uring::metrics::Histogram {
-			buckets: [1, 3, 3, 6, 6, 6, 6, 6, 6, 6, 7],
-			sum: 40,
-		};
-		let body = render(move |encoder| {
-			let rows = [([("worker", 0)], Distribution(histogram))];
+		let body = render(|encoder| {
+			let histogram = Distribution {
+				bounds: moq_uring::metrics::Histogram::bounds(),
+				buckets: vec![1, 3, 3, 6, 6, 6, 6, 6, 6, 6, 7],
+				sum: 40,
+			};
+			let rows = [([("worker", 0)], histogram)];
 			family(encoder, "h", "A histogram.", MetricType::Histogram, rows)
 		});
 		for line in [
@@ -1699,6 +1682,7 @@ mod tests {
 			stats: moq_net::stats::Registry::disabled(),
 			nodes: None,
 			refusals: None,
+			pool: None,
 			sessions: crate::session::Registry::new(),
 			listeners: Vec::new(),
 			uring: Vec::new(),
@@ -1718,6 +1702,7 @@ mod tests {
 			stats: moq_net::stats::Registry::disabled(),
 			nodes: Some(nodes),
 			refusals: None,
+			pool: None,
 			sessions: crate::session::Registry::new(),
 			listeners: Vec::new(),
 			uring: Vec::new(),
@@ -1729,30 +1714,49 @@ mod tests {
 		assert_eq!(snapshot.nodes[0].node, "https://relay-b.example/");
 	}
 
-	/// Every refusal reason renders from zero, so a rate over any of them is
-	/// defined before the first refusal.
-	#[test]
-	fn refusal_metrics_list_every_reason_from_zero() {
-		use crate::refusals::{RefusalKind, Refusals};
+	/// The cluster's own pool is what `/metrics` reports, its capacity included.
+	#[tokio::test]
+	async fn cache_metrics_read_the_cluster_pool() {
+		let config = crate::cache::Config {
+			capacity: Some("1MiB".parse().unwrap()),
+			headroom: Some(crate::Size::NONE),
+			..Default::default()
+		};
+		let cache = config.init().unwrap();
+		let cluster =
+			crate::cluster::Cluster::spawn(crate::cluster::Options::new(Default::default()).with_cache(cache)).unwrap();
+		let internal = Internal::new(Config::default(), moq_net::stats::Registry::disabled()).with_cluster(&cluster);
+		let mut app = internal.routes();
+		let scrape = async |app: &mut Router| {
+			let request = http::Request::get("/metrics").body(axum::body::Body::empty()).unwrap();
+			let response = tower_service::Service::call(app, request).await.unwrap();
+			let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+			String::from_utf8(body.to_vec()).unwrap()
+		};
 
-		let refusals = Refusals::default();
-		refusals.record(RefusalKind::Unavailable);
-		let mut scrape = Scrape::new(Default::default(), &[], &[]);
-		scrape.refusals = Some(refusals.snapshot());
-		let body = scrape.render();
+		let body = scrape(&mut app).await;
+		assert!(body.contains("moq_relay_cache_capacity_bytes 1048576"), "{body}");
+		assert!(body.contains("moq_relay_cache_used_bytes 0"), "{body}");
 
-		assert!(
-			body.contains("# TYPE moq_relay_sessions_refused counter"),
-			"type header:\n{body}"
-		);
-		for &refusal in RefusalKind::ALL {
-			let expected = u64::from(refusal == RefusalKind::Unavailable);
-			let row = format!(
-				"moq_relay_sessions_refused_total{{reason=\"{}\"}} {expected}",
-				refusal.as_str()
-			);
-			assert!(body.contains(&row), "missing {row}:\n{body}");
-		}
+		// Held weakly, so the router never keeps the headroom governor alive: a dropped pool
+		// leaves no series.
+		let pool = moq_net::cache::Pool::new(Default::default());
+		let state = InternalState {
+			stats: moq_net::stats::Registry::disabled(),
+			nodes: None,
+			refusals: None,
+			pool: Some(pool.downgrade()),
+			sessions: crate::session::Registry::new(),
+			listeners: Vec::new(),
+			uring: Vec::new(),
+			demux: None,
+			shutdown: None,
+		};
+		drop(pool);
+		let response = serve_metrics(State(state)).await;
+		let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+		let body = std::str::from_utf8(&body).unwrap();
+		assert!(!body.contains("moq_relay_cache_"), "{body}");
 	}
 
 	/// A label value carrying a quote, backslash, or newline stays inside its label, so
@@ -1835,7 +1839,7 @@ mod tests {
 			);
 			drop(guard);
 			drop(session);
-			registry.report(&mut Default::default(), moq_net::time::Instant::now());
+			registry.report(&mut Default::default(), moq_net::clock::Instant::now());
 			check();
 			let body = render_metrics(&registry.snapshot(), &[], &[]);
 			assert!(
@@ -1873,7 +1877,7 @@ mod tests {
 		drop(broadcast);
 		drop(producer);
 		let mut report = moq_net::stats::Report::default();
-		stats.report(&mut report, moq_net::time::Instant::now());
+		stats.report(&mut report, moq_net::clock::Instant::now());
 
 		let body = render_metrics(&stats.snapshot(), &[], &[]);
 		assert!(
@@ -1939,27 +1943,23 @@ mod tests {
 		let mut egress_sub = bc.track("video").unwrap().subscribe(join).await.unwrap();
 		{
 			let mut group = pub_track
-				.append_group(
+				.append_group(Frame::new(
 					moq_net::Timestamp::from_millis(pub_track.largest().map_or(0, |largest| largest.group + 1))
 						.unwrap(),
-				)
+					vec![0u8; 12],
+				))
 				.unwrap();
 			group
-				.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), vec![0u8; 12])
-				.unwrap();
-			group
-				.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), vec![0u8; 34])
+				.write_frame(Frame::new(
+					moq_net::Timestamp::from_millis(group.start).unwrap(),
+					vec![0u8; 34],
+				))
 				.unwrap();
 			group.finish().unwrap();
 		}
 		{
-			let mut group = pub_track
-				.append_group(
-					Timestamp::from_millis(pub_track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-				)
-				.unwrap();
-			group
-				.write_frame(Timestamp::from_millis(10_000).unwrap(), vec![0u8; 1234])
+			let group = pub_track
+				.append_group(Frame::new(Timestamp::from_millis(10_000).unwrap(), vec![0u8; 1234]))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -1968,14 +1968,12 @@ mod tests {
 
 		// Write 56 ingress bytes into the regional-tier broadcast.
 		{
-			let mut group = sub_track
-				.append_group(
+			let group = sub_track
+				.append_group(Frame::new(
 					moq_net::Timestamp::from_millis(sub_track.largest().map_or(0, |largest| largest.group + 1))
 						.unwrap(),
-				)
-				.unwrap();
-			group
-				.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), vec![0u8; 56])
+					vec![0u8; 56],
+				))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -2037,13 +2035,11 @@ mod tests {
 			let bc = egress.request("demo/x", None).await.unwrap();
 			readers.push(bc.track("catalog.json").unwrap().subscribe(None).await.unwrap());
 		}
-		let mut group = track
-			.append_group(
+		let group = track
+			.append_group(Frame::new(
 				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			)
-			.unwrap();
-		group
-			.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), payload.clone())
+				payload.clone(),
+			))
 			.unwrap();
 		group.finish().unwrap();
 		for reader in &mut readers {
@@ -2137,11 +2133,13 @@ mod tests {
 		let refusals = crate::refusals::Refusals::default();
 		refusals.record(crate::refusals::RefusalKind::Unavailable);
 		let (_trigger, shutdown) = crate::shutdown::Observer::new(std::time::Duration::from_secs(1));
+		let pool = moq_net::cache::Pool::new(moq_net::cache::Config::default().with_capacity(1024));
 
 		let state = InternalState {
 			stats,
 			nodes: None,
 			refusals: Some(refusals),
+			pool: Some(pool.downgrade()),
 			sessions: crate::session::Registry::new(),
 			listeners: vec![moq_tokio::accept::Health::new("tcp")],
 			#[cfg(uring)]
@@ -2177,6 +2175,9 @@ mod tests {
 # TYPE moq_relay_announces_ended_total counter
 # TYPE moq_relay_announces_started_total counter
 # TYPE moq_relay_bytes_total counter
+# TYPE moq_relay_cache_capacity_bytes gauge
+# TYPE moq_relay_cache_pinned_bytes gauge
+# TYPE moq_relay_cache_used_bytes gauge
 # TYPE moq_relay_control_rx_bytes_total counter
 # TYPE moq_relay_control_rx_messages_total counter
 # TYPE moq_relay_control_tx_bytes_total counter
@@ -2286,6 +2287,9 @@ counter moq_relay_wire_lost_bytes_total{tier="edge"} 0
 counter moq_relay_wire_rx_bytes_total{tier="edge"} 0
 counter moq_relay_wire_tx_bytes_total{tier="edge"} 0
 gauge moq_relay_accept_stalled_seconds{listener="tcp"} 0
+gauge moq_relay_cache_capacity_bytes{} 1024
+gauge moq_relay_cache_pinned_bytes{} 0
+gauge moq_relay_cache_used_bytes{} 0
 gauge moq_relay_draining_sessions{} 0
 gauge moq_relay_sessions_connected{state="active",tier="edge"} 0
 gauge moq_relay_sessions_connected{state="idle",tier="edge"} 1

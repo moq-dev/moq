@@ -29,7 +29,11 @@ moq-dash reads every bucket; only fixing the `announces` doc; dropping it).
 
 - Add `Limits::tracks` in `moq-net` and the matching field in
   `js/net/src/util/limits.ts` (internal there), and draw listing slots from
-  it. Default it to the `announces` default (100,000).
+  it. Default it to the `announces` default (100,000). Move moq-transport's
+  two listing acquisitions in `rs/moq-net/src/ietf/subscriber/tracks.rs` too
+  (a skipped track recovered through a paused SUBSCRIBE, and a peer's
+  PUBLISH offer), keeping their refusals (`listings.fail`,
+  `EXCESSIVE_LOAD`) (found re-reviewing [moq-dev/moq#9723](https://github.com/moq-dev/moq/pull/9723)).
 - moq-relay gains `limits.client.tracks` and `limits.peer.tracks` beside the
   `announces` flags in `rs/moq-relay/src/limits.rs`, defaulting to the
   matching `announces` value.

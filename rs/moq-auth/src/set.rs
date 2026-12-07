@@ -6,10 +6,12 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 /// JWK Set to spec <https://datatracker.ietf.org/doc/html/rfc7517#section-5>
+///
+/// No two keys share a `kid`: a token selects its key by `kid`, so a duplicate would make the
+/// verifying key depend on the order the set happens to list them in.
 #[derive(Default, Clone)]
 pub struct KeySet {
-	/// Vec of an arbitrary number of Json Web Keys
-	pub keys: Vec<Arc<Key>>,
+	keys: Vec<Arc<Key>>,
 }
 
 impl Serialize for KeySet {
@@ -43,17 +45,7 @@ impl<'de> Deserialize<'de> for KeySet {
 		}
 
 		let raw = RawKeySet::deserialize(deserializer)?;
-		// A token selects its key by `kid`, so two keys sharing one would make the
-		// verifying key depend on the order the set happens to list them in.
-		let mut kids = std::collections::HashSet::new();
-		for kid in raw.keys.iter().filter_map(|key| key.kid.as_ref()) {
-			if !kids.insert(kid.encode()) {
-				return Err(serde::de::Error::custom(format!("duplicate kid {kid}")));
-			}
-		}
-		Ok(KeySet {
-			keys: raw.keys.into_iter().map(Arc::new).collect(),
-		})
+		KeySet::new(raw.keys).map_err(serde::de::Error::custom)
 	}
 }
 
@@ -67,14 +59,31 @@ impl FromStr for KeySet {
 }
 
 impl KeySet {
+	/// A set of `keys`, refusing two that share a `kid`.
+	pub fn new<K: Into<Arc<Key>>>(keys: impl IntoIterator<Item = K>) -> Result<Self, KeyError> {
+		let keys: Vec<Arc<Key>> = keys.into_iter().map(Into::into).collect();
+		let mut kids = std::collections::HashSet::new();
+		for kid in keys.iter().filter_map(|key| key.kid.as_ref()) {
+			if !kids.insert(kid.encode()) {
+				return Err(KeyError::DuplicateKid(kid.to_string()));
+			}
+		}
+		Ok(Self { keys })
+	}
+
+	/// The keys, in the order the set lists them.
+	pub fn keys(&self) -> &[Arc<Key>] {
+		&self.keys
+	}
+
 	/// Load a set from a JSON file.
 	pub fn from_file<P: AsRef<Path>>(path: P) -> crate::Result<Self> {
 		let json = std::fs::read_to_string(&path)?;
 		Ok(serde_json::from_str(&json)?)
 	}
 
-	/// Encode the set as JSON.
-	pub fn to_str(&self) -> crate::Result<String> {
+	/// Encode the set as JSON, the form [`to_file`](Self::to_file) writes.
+	pub fn to_json(&self) -> crate::Result<String> {
 		Ok(serde_json::to_string(&self)?)
 	}
 
@@ -83,7 +92,7 @@ impl KeySet {
 	/// A set holding any private key is written owner-only (mode `0600` on Unix), including when
 	/// it overwrites a file that was more permissive.
 	pub fn to_file<P: AsRef<Path>>(&self, path: P) -> crate::Result<()> {
-		let json = serde_json::to_string(&self)?;
+		let json = self.to_json()?;
 		let private = self.keys.iter().any(|key| key.is_private());
 		crate::fs::write(path.as_ref(), &json, private)?;
 		Ok(())
@@ -108,18 +117,16 @@ impl KeySet {
 			.cloned()
 	}
 
-	/// Find the first key that permits the operation and carries any key material it needs.
-	pub fn find_supported_key(&self, operation: &KeyOperation) -> Option<Arc<Key>> {
-		self.keys
-			.iter()
-			.find(|key| key.operations.contains(operation) && (*operation != KeyOperation::Sign || key.is_private()))
-			.cloned()
-	}
-
-	/// Sign the claims with the first key in the set that supports signing.
+	/// Sign the claims with the first key in the set that supports signing. A set of several
+	/// keys signs only with one that has a `kid`, since it verifies only a token naming one.
 	pub fn sign(&self, payload: &Claims) -> crate::Result<String> {
+		let multiple = self.keys.len() > 1;
 		let key = self
-			.find_supported_key(&KeyOperation::Sign)
+			.keys
+			.iter()
+			.find(|key| {
+				key.operations.contains(&KeyOperation::Sign) && key.is_private() && (!multiple || key.kid.is_some())
+			})
 			.ok_or(KeyError::NoSigningKey)?;
 		key.sign(payload)
 	}
@@ -178,6 +185,14 @@ mod tests {
 	}
 
 	#[test]
+	fn new_refuses_a_duplicate_kid() {
+		let set = KeySet::new([create_test_key(Some("1")), create_test_key(Some("1"))]);
+		assert!(matches!(set, Err(KeyError::DuplicateKid(kid)) if kid == "1"));
+		let set = KeySet::new([create_test_key(Some("1")), create_test_key(None), create_test_key(None)]).unwrap();
+		assert_eq!(set.keys().len(), 3);
+	}
+
+	#[test]
 	fn test_keyset_from_str_valid() {
 		let json = r#"{"keys":[{"kty":"oct","k":"2AJvfDJMVfWe9WMRPJP-4zCGN8F62LOy3dUr--rogR8","alg":"HS256","key_ops":["verify","sign"],"kid":"1"}]}"#;
 		let set = KeySet::from_str(json);
@@ -196,7 +211,7 @@ mod tests {
 			keys: vec![Arc::new(key1), Arc::new(key2)],
 		};
 
-		let json = set.to_str().unwrap();
+		let json = set.to_json().unwrap();
 		let deserialized = KeySet::from_str(&json).unwrap();
 
 		assert_eq!(deserialized.keys.len(), 2);
@@ -224,24 +239,6 @@ mod tests {
 
 		let found = set.find("any-key");
 		assert!(found.is_none());
-	}
-
-	#[test]
-	fn test_find_supported_key() {
-		let sign_key = create_test_key(Some("sign")).with_operations([KeyOperation::Sign]);
-		let verify_key = create_test_key(Some("verify")).with_operations([KeyOperation::Verify]);
-
-		let set = KeySet {
-			keys: vec![Arc::new(sign_key), Arc::new(verify_key)],
-		};
-
-		let found_sign = set.find_supported_key(&KeyOperation::Sign);
-		assert!(found_sign.is_some());
-		assert_eq!(found_sign.unwrap().kid.as_ref().map(|k| k.encode()), Some("sign"));
-
-		let found_verify = set.find_supported_key(&KeyOperation::Verify);
-		assert!(found_verify.is_some());
-		assert_eq!(found_verify.unwrap().kid.as_ref().map(|k| k.encode()), Some("verify"));
 	}
 
 	#[test]
@@ -301,6 +298,26 @@ mod tests {
 		let result = set.sign(&claims);
 		assert!(result.is_err());
 		assert!(result.unwrap_err().to_string().contains("cannot find signing key"));
+	}
+
+	/// A set of several keys verifies only a token naming its key, so it never signs one
+	/// that cannot, and a lone key without a `kid` still signs.
+	#[test]
+	fn a_set_of_several_keys_signs_with_a_kid() {
+		let claims = create_test_claims();
+		let anonymous = Arc::new(create_test_key(None));
+		let set = KeySet {
+			keys: vec![anonymous.clone(), Arc::new(create_test_key(Some("1")))],
+		};
+		set.verify(&set.sign(&claims).unwrap()).unwrap();
+
+		let set = KeySet {
+			keys: vec![anonymous.clone(), Arc::new(create_test_key(None))],
+		};
+		assert!(set.sign(&claims).is_err());
+
+		let set = KeySet { keys: vec![anonymous] };
+		set.verify(&set.sign(&claims).unwrap()).unwrap();
 	}
 
 	#[test]

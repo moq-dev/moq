@@ -31,27 +31,27 @@ impl Container for Wire {
 	// and a draft-18..22 hop stamps every object at its Group ID, losing the decode time the
 	// offset counts from.
 	fn writable(&self) -> Result<(), Self::Error> {
-		Err(moq_net::Error::Unsupported.into())
+		Err(moq_net::Error::Stream(moq_net::StreamError::NotSupported).into())
 	}
 
 	fn finish_group(
 		&self,
-		_group: &mut moq_net::group::Producer,
+		_group: &mut crate::container::Writer<'_>,
 		_end: Option<moq_net::Timestamp>,
 	) -> Result<(), Self::Error> {
 		// Refused for the reasons on `writable`.
-		Err(moq_net::Error::Unsupported.into())
+		Err(moq_net::Error::Stream(moq_net::StreamError::NotSupported).into())
 	}
 
-	fn write(&self, _group: &mut moq_net::group::Producer, _frames: &[Frame]) -> Result<(), Self::Error> {
+	fn write(&self, _group: &mut crate::container::Writer<'_>, _frames: &[Frame]) -> Result<(), Self::Error> {
 		// Refused for the reasons on `writable`.
-		Err(moq_net::Error::Unsupported.into())
+		Err(moq_net::Error::Stream(moq_net::StreamError::NotSupported).into())
 	}
 
 	fn decode(&self, mut frame: moq_net::frame::Frame) -> Result<Vec<Frame>, Self::Error> {
 		// CTS is relative to the transport timestamp in the track's timescale, so an untimed track is malformed.
 		let Some(scale) = frame.timestamp.scale() else {
-			return Err(moq_net::Error::TimestampMismatch.into());
+			return Err(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch).into());
 		};
 
 		// On a data track an object with no bytes is its discontinuity marker, not a frame.
@@ -81,6 +81,7 @@ impl Container for Wire {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::container::test_util::Lazy;
 	use bytes::{Bytes, BytesMut};
 	use moq_net::{Timescale, Timestamp};
 
@@ -137,7 +138,7 @@ mod tests {
 		let track = broadcast
 			.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
 			.unwrap();
-		let mut producer = crate::container::Producer::new(track, crate::catalog::hang::Container::cts(Kind::Video))
+		let mut producer = crate::container::Producer::new(track, crate::catalog::hang::Wire::cts(Kind::Video))
 			.with_buffer(std::time::Duration::from_secs(1));
 		let err = producer.write(Frame {
 			timestamp: Timestamp::from_millis(0).unwrap(),
@@ -147,7 +148,12 @@ mod tests {
 			duration: None,
 		});
 		assert!(
-			matches!(err, Err(crate::Error::Moq(moq_net::Error::Unsupported))),
+			matches!(
+				err,
+				Err(crate::Error::Moq(moq_net::Error::Stream(
+					moq_net::StreamError::NotSupported
+				)))
+			),
 			"{err:?}"
 		);
 		assert!(producer.track().largest().is_none(), "opened a group");
@@ -162,7 +168,7 @@ mod tests {
 				moq_net::track::Info::default().with_timescale(Timescale::MILLI),
 			)
 			.unwrap();
-		let mut group = track.append_group(Timestamp::from_millis(0).unwrap()).unwrap();
+		let mut group = Lazy::new(&track);
 		let frame = Frame {
 			timestamp: Timestamp::from_millis(33).unwrap(),
 			decode: None,
@@ -172,12 +178,12 @@ mod tests {
 		};
 		assert!(
 			Wire(Kind::Video)
-				.write(&mut group, std::slice::from_ref(&frame))
+				.write(&mut group.writer(), std::slice::from_ref(&frame))
 				.is_err()
 		);
 		assert!(
 			Wire(Kind::Video)
-				.finish_group(&mut group, Some(frame.timestamp))
+				.finish_group(&mut group.writer(), Some(frame.timestamp))
 				.is_err()
 		);
 	}

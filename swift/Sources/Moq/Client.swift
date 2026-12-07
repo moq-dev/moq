@@ -16,7 +16,8 @@ public final class Client: Sendable {
     ///     each other one widens the session's grant over in-band AUTH. A URL that already
     ///     carries `?jwt=` keeps it, and then every token rides AUTH. Replace a session's
     ///     through `Session.tokens()`.
-    ///   - timeout: How long one connect may take, dial and handshake together; 0 waits forever.
+    ///   - timeout: How long one connect may take, dial and handshake together; 0 is refused.
+    ///   - timeoutUnlimited: Wait forever for a connect instead. Refused with `timeout` set.
     ///   - race: Happy Eyeballs: how long before the next resolved address is also dialed.
     ///   - resolutionDelay: Happy Eyeballs: how long IPv4 waits for the full DNS answer.
     ///   - tls: Certificate trust (`insecure`, `roots`, `fingerprints`, ...), the SNI override,
@@ -25,6 +26,8 @@ public final class Client: Sendable {
     ///   - websocket: The WebSocket fallback raced against QUIC for `http(s)` URLs.
     ///   - once: Dial once instead of redialing with backoff whenever the transport drops.
     ///   - backoff: Retry pacing for the automatic reconnect.
+    ///   - implementation: The caller's own space-separated product tokens (`myapp/1.2`),
+    ///     advertised in SETUP ahead of this package's.
     ///   - publish: The origin whose broadcasts are published to the remote.
     ///   - consume: The origin that receives the remote's broadcasts. With neither origin
     ///     given, both sides of each session share one, so a broadcast announced via
@@ -35,6 +38,7 @@ public final class Client: Sendable {
         versions: [String] = [],
         tokens: [String] = [],
         timeout: TimeInterval? = nil,
+        timeoutUnlimited: Bool = false,
         race: TimeInterval? = nil,
         resolutionDelay: TimeInterval? = nil,
         tls: ClientTls = ClientTls(),
@@ -42,6 +46,7 @@ public final class Client: Sendable {
         websocket: WebSocketConfig = WebSocketConfig(),
         once: Bool = false,
         backoff: Backoff = Backoff(),
+        implementation: String? = nil,
         publish: OriginProducer? = nil,
         consume: OriginProducer? = nil
     ) throws {
@@ -57,6 +62,7 @@ public final class Client: Sendable {
                 versions: versions,
                 tokens: tokens,
                 timeout: timeout,
+                timeoutUnlimited: timeoutUnlimited,
                 race: race,
                 resolutionDelay: resolutionDelay,
                 tls: tls,
@@ -64,16 +70,20 @@ public final class Client: Sendable {
                 websocket: websocket,
                 once: once,
                 backoff: backoff,
-                implementation: implementation,
+                implementation: implementationTokens(implementation),
                 publish: publish?.ffi,
                 consume: consume?.ffi
             ))
     }
 
-    /// Start a connection and return its session without waiting for the native first dial to succeed.
-    /// Until the peer has accepted a session's credential or drained a session with a GOAWAY
-    /// (or, on moq-lite 03/04, which never answer it, a session stayed up 1s), a failed dial or a closed
-    /// session, such as a refused credential, closes the session with its error rather than retrying.
+    /// Connect, returning once the first session is established: the peer accepted its
+    /// credential or drained it with a GOAWAY, or, on moq-lite 03/04, which never answer it,
+    /// it stayed up 1s.
+    ///
+    /// Throws the first dial's error instead, such as `MoqError.Connect` or a refused credential
+    /// (see `isAuth`), and never retries it: call again to retry. Once established, the session
+    /// reconnects with backoff unless `once` is set. Cancelling the surrounding `Task`, or
+    /// `cancel()`, stops the dial.
     public func connect(to url: String) async throws -> Session {
         Session(try await ffi.connect(url: url))
     }
@@ -91,7 +101,13 @@ public func versions() -> [String] {
     moqVersions()
 }
 
-/// A MoQ session, including its initial native dial.
+/// The default idle timeouts for QUIC and QMux (including WebSocket), for display while
+/// `QuicConfig.idleTimeout` is unset.
+public func idleTimeoutDefaults() -> IdleTimeouts {
+    moqIdleTimeoutDefaults()
+}
+
+/// A MoQ session, established by `Client.connect(to:)` or `Request.accept`.
 public final class Session: Sendable {
     let ffi: MoqSession
 
@@ -113,7 +129,8 @@ public final class Session: Sendable {
 
     /// Suspend until the session is over: an error when the connection gave up for
     /// good, a normal return after a local `cancel()`. After `shutdown()`, wait for
-    /// the drain and throw on delivery failure. Transient drops
+    /// the drain and throw on delivery failure, or throw the cancel's error if
+    /// `cancel()` came first. Transient drops
     /// the reconnect loop rides out don't resolve this; watch `stateChanged(after:)` for those.
     public func closed() async throws {
         try await ffi.closed()
@@ -135,7 +152,8 @@ public final class Session: Sendable {
         ffi.cancel(code: code)
     }
 
-    /// Request a draining close now; await `closed()` for its result.
+    /// Request a draining close now; await `closed()` for its result. After `cancel()`
+    /// there is nothing to drain, and `closed()` throws the cancel's error.
     /// `moq-lite-05` and newer wait for the peer to receive finished tails; older
     /// Lite versions and IETF wait only for transport ACKs.
     public func shutdown() {

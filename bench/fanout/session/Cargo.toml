@@ -15,6 +15,12 @@ tokio = { version = "1", features = ["rt", "time"] }
 kio = { path = "../../../rs/kio" }
 moq-net = { path = "../../../rs/moq-net", features = ["async"] }
 
+# `bench/fanout.py rewrite` turns one on for a revision whose moq-net predates one-`Frame`
+# writes, so the harness still measures it.
+[features]
+write-pair = []
+write-split = []
+
 [profile.release]
 codegen-units = 1
 debug = "line-tables-only"

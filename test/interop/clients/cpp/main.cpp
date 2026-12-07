@@ -225,7 +225,7 @@ int publish(
         moq::AudioProducer::init(
             catalog,
             moq::AudioProducerOptions{
-                {moq::AudioSampleFormat::kF32, AUDIO_RATE, static_cast<uint32_t>(tones.size())},
+                {moq::AudioSampleFormat::f32(), AUDIO_RATE, static_cast<uint32_t>(tones.size())},
                 output, AUDIO_TRACK, nullptr
             }
         ),
@@ -318,13 +318,13 @@ void decode_audio(
         fail(("a second " + audio.codec + " rendition").c_str());
     }
     moq::AudioDecoderOutput output{};
-    output.format = moq::AudioSampleFormat::kF32;
+    output.format = moq::AudioSampleFormat::f32();
     // moq-audio waits on a missing group for its playout delay, measured from arrival timing at
     // tens of ms, so a runtime starved longer than that skips a group that is only late. This
     // reader checks delivery between implementations, not a real-time deadline: it holds a playout
     // delay of the max delay, waiting on a hole for the same budget it grants a late group.
     output.delay = moq::Delay{MAX_DELAY, MAX_DELAY};
-    auto decoder = until(moq::AudioConsumer::subscribe(consumer, id, audio, output), deadline, "audio consumer");
+    auto decoder = until(moq::AudioConsumer::subscribe(consumer, {id, audio, output}), deadline, "audio consumer");
 
     std::ofstream log(out + ".txt");
     std::ofstream pcm(out + ".pcm", std::ios::binary);
@@ -451,7 +451,7 @@ int subscribe(
         auto group = until(track->next_group(), read_deadline, "health group");
         if (!group) fail("missing health group");
         auto frame = until(group->read_frame(), read_deadline, "health frame");
-        // Its timestamp goes unchecked: lite-05/06 declare an untimed track in milliseconds.
+        // Its timestamp is not checked: lite-05/06 carry no media time.
         if (!frame || std::string(frame->payload.begin(), frame->payload.end()) != "session-alive") {
             fail("health payload");
         }

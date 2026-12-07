@@ -5,7 +5,7 @@
 An embedder can give a `moq-webrtc` WHEP session a bitrate cap, and moq-webrtc
 never sends that viewer more media payload than the cap plus a burst,
 retransmits included. The cap counts payload, unlike the
-QUIC send cap (`moq_quic::Limits::send_rate`), which counts whole ack-eliciting
+QUIC send cap (`kuic::Limits::send_rate`), which counts whole ack-eliciting
 packets, QUIC overhead included. RTP, SRTP, and UDP overhead sits outside
 it: moq-webrtc picks the packet sizes, so the overhead per payload byte is
 fixed, and the viewer can't inflate it. This backs moq.pro's
@@ -42,8 +42,8 @@ WHEP enforcement needs it and nobody owned it.
   write the report for [upstream reports](/quest/m4/upstream-reports.md).
   If the cap cannot wait for upstream, bring the evidence to the maintainer,
   who decides whether this fix is the one worth a fork.
-- Decided 2026-10-30 (maintainer): the pacer is moq-congestion's, made public and
-  extended with payload credit here, so moq-quic and moq-webrtc share one
+- Decided 2026-10-30 (maintainer): the pacer is kongest's, made public and
+  extended with payload credit here, so kuic and moq-webrtc share one
   pacer. str0m's own leaky pacer stays unused, as it is today.
 - A per-session rate handle sets the cap and accepts live updates. The pacer
   counts media; the docs advise headroom for RTP overhead.

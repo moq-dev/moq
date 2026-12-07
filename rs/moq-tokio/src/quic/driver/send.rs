@@ -1,4 +1,4 @@
-//! Outgoing streams and datagrams: their handles, scheduling, and errors.
+//! Outgoing streams: their handles, scheduling, and errors.
 
 use std::{
 	future::Future,
@@ -9,7 +9,7 @@ use std::{
 };
 
 use bytes::Buf;
-use moq_quic::connection::Error as ConnectionError;
+use kuic::connection::Error as ConnectionError;
 use thiserror::Error;
 
 use crate::quic::driver::{
@@ -67,14 +67,14 @@ enum HalfState {
 
 /// The stream's ID, shared by its [`Half`] and the `closed` futures, which may outlive it
 ///
-/// moq-quic forgets how a stream ended once its ID is released, so the last of them to drop
+/// kuic forgets how a stream ended once its ID is released, so the last of them to drop
 /// releases it.
 #[derive(Debug)]
 struct StreamRef {
 	conn: ConnectionRef,
 	id: stream::Id,
 	/// What a local reset settled for `closed`: the peer's code if its stop arrived first, or
-	/// `None`. moq-quic still records a stop that arrives after the reset, which no longer counts.
+	/// `None`. kuic still records a stop that arrives after the reset, which no longer counts.
 	reset: OnceLock<Option<VarInt>>,
 }
 
@@ -150,7 +150,7 @@ impl Stream {
 	/// Like [`Self::reset()`], except the data before `offset` still reaches the peer. A peer
 	/// that accepts RESET_STREAM_AT reads it before the error. Otherwise the reset waits a round
 	/// trip until the peer acknowledges the data, and the peer's application may never read it:
-	/// see [`moq_quic::send::Stream::reset_at`].
+	/// see [`kuic::send::Stream::reset_at`].
 	///
 	/// # Panics
 	/// - when `offset` came from another stream
@@ -190,6 +190,11 @@ impl Stream {
 	/// How many leading bytes the peer acknowledged
 	pub(crate) fn acked_len(&self) -> u64 {
 		self.half.acked_len()
+	}
+
+	/// How many leading bytes went out at least once. See [`kuic::send::Stream::sent_len`].
+	pub(crate) fn sent_len(&self) -> u64 {
+		self.half.sent_len()
 	}
 
 	/// Wait for the peer to acknowledge every byte before `offset`
@@ -265,6 +270,11 @@ impl Finished {
 		self.half.acked_len()
 	}
 
+	/// How many leading bytes went out at least once. See [`Stream::sent_len()`].
+	pub(crate) fn sent_len(&self) -> u64 {
+		self.half.sent_len()
+	}
+
 	/// Wait for the peer to acknowledge every byte before `offset`. See [`Stream::poll_acked()`].
 	///
 	/// # Panics
@@ -317,7 +327,7 @@ impl Future for Finished {
 }
 
 impl Half {
-	/// Check `offset` before taking the lock: moq-quic makes the same check, but panicking
+	/// Check `offset` before taking the lock: kuic makes the same check, but panicking
 	/// there poisons the lock, so every handle's drop panics again and aborts the process.
 	fn own(&self, offset: &Offset) {
 		assert!(
@@ -338,12 +348,10 @@ impl Half {
 		let mut stream = conn.inner.send_stream(self.stream.id);
 		let err = match ready!(stream.poll_write(waiter, buf)) {
 			Ok(written) => return Poll::Ready(Ok(written)),
+			// An open stream fails only once the peer stopped it or the connection was lost.
+			Err(kuic::send::Error::Stopped(code)) => return Poll::Ready(Err(Error::Stopped(code))),
 			Err(err) => err,
 		};
-		// An open stream fails only once the peer stopped it or the connection was lost.
-		if let Ok(Some(code)) = stream.stopped() {
-			return Poll::Ready(Err(Error::Stopped(code)));
-		}
 		let lost = conn.error();
 		// Panicking under the lock would poison it for every handle.
 		drop(conn);
@@ -401,6 +409,12 @@ impl Half {
 	fn acked_len(&self) -> u64 {
 		let mut conn = self.stream.conn.state.lock();
 		conn.inner.send_stream(self.stream.id).acked_len()
+	}
+
+	/// How many leading bytes went out at least once.
+	fn sent_len(&self) -> u64 {
+		let mut conn = self.stream.conn.state.lock();
+		conn.inner.send_stream(self.stream.id).sent_len()
 	}
 
 	/// Wait for the peer to acknowledge every byte before `offset`.
@@ -523,7 +537,7 @@ impl tokio::io::AsyncWrite for Stream {
 /// stream, so it is never past the data written
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Offset {
-	inner: moq_quic::send::Offset,
+	inner: kuic::send::Offset,
 	/// The connection's [`ConnectionRef::stable_id`], checked before taking its lock.
 	conn: usize,
 	id: stream::Id,
@@ -549,8 +563,8 @@ impl<'a> Options<'a> {
 	///
 	/// # Panics
 	/// - when the group belongs to another connection
-	pub(crate) fn to_quic(self, conn: &ConnectionInner) -> moq_quic::send::Options<'a> {
-		moq_quic::send::Options {
+	pub(crate) fn to_quic(self, conn: &ConnectionInner) -> kuic::send::Options<'a> {
+		kuic::send::Options {
 			group: self.group.map(|group| group.id_on(conn)),
 			priority: self.priority,
 		}
@@ -564,7 +578,7 @@ impl<'a> Options<'a> {
 /// equal share of bytes however many streams each has queued. A stream's own priority orders it
 /// only against the group's other streams, and a datagram sent in the group is ordered among
 /// them by its priority. Streams and datagrams outside any group go before every group. See
-/// [`moq_quic::send::Groups`].
+/// [`kuic::send::Groups`].
 ///
 /// Clones share one group, released once the last clone is dropped and its streams finish
 /// and its datagrams are sent. A group does not keep its connection open.
@@ -574,7 +588,7 @@ pub struct Group(Arc<GroupInner>);
 #[derive(Debug)]
 struct GroupInner {
 	conn: Arc<ConnectionInner>,
-	group: Option<moq_quic::send::Group>,
+	group: Option<kuic::send::Group>,
 }
 
 impl Group {
@@ -599,18 +613,18 @@ impl Group {
 	}
 
 	/// The group as the connection knows it, which refuses it on any other connection.
-	fn id(&self) -> &moq_quic::send::Group {
+	fn id(&self) -> &kuic::send::Group {
 		self.0.group.as_ref().expect("only taken on drop")
 	}
 
 	/// The group as `conn` knows it.
 	///
-	/// Call it before taking `conn`'s lock: moq-quic makes the same check, but panicking
+	/// Call it before taking `conn`'s lock: kuic makes the same check, but panicking
 	/// there poisons the lock, so every handle's drop panics again and aborts the process.
 	///
 	/// # Panics
 	/// - when the group belongs to another connection
-	pub(crate) fn id_on(&self, conn: &ConnectionInner) -> &moq_quic::send::Group {
+	pub(crate) fn id_on(&self, conn: &ConnectionInner) -> &kuic::send::Group {
 		assert!(
 			std::ptr::eq(&*self.0.conn, conn),
 			"send group used on another connection"
@@ -629,7 +643,7 @@ impl Drop for GroupInner {
 	}
 }
 
-/// Errors from sending on a stream or as a datagram
+/// Errors from sending on a stream
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
@@ -638,12 +652,6 @@ pub enum Error {
 	/// Carries an application-defined error code.
 	#[error("sending stopped by peer: error {0}")]
 	Stopped(VarInt),
-	/// The datagram is larger than the connection can send
-	#[error("datagram too large")]
-	TooLarge,
-	/// Datagrams are disabled locally or unsupported by the peer
-	#[error("datagrams unsupported")]
-	Unsupported,
 	/// The connection was lost
 	#[error("connection lost: {0}")]
 	Connection(#[from] ConnectionError),
@@ -653,8 +661,6 @@ impl From<Error> for io::Error {
 	fn from(x: Error) -> Self {
 		let kind = match x {
 			Error::Stopped(_) => io::ErrorKind::ConnectionReset,
-			Error::TooLarge => io::ErrorKind::InvalidInput,
-			Error::Unsupported => io::ErrorKind::Unsupported,
 			Error::Connection(_) => io::ErrorKind::NotConnected,
 		};
 		Self::new(kind, x)

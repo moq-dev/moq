@@ -12,12 +12,13 @@ use bytes::{Buf, Bytes};
 use futures::stream::{FuturesUnordered, StreamExt};
 use kio::Waiter;
 
-use web_transport_proto::{ConnectRequest, ConnectResponse, Frame, StreamUni, VarInt};
+use web_transport_proto::{Frame, StreamUni, VarInt};
 
 use crate::quic::driver::send;
 use crate::quic::web::fan::Fan;
 use crate::quic::web::{
-	CloseReason, Connected, Error, Settings, recv::Stream as RecvStream, send::Stream as SendStream,
+	CloseReason, ConnectRequest, ConnectResponse, Connected, Error, Settings, recv::Stream as RecvStream,
+	send::Stream as SendStream,
 };
 
 /// An established WebTransport session, acting like a full QUIC connection. See
@@ -33,8 +34,7 @@ pub struct Session {
 	conn: crate::quic::driver::connection::Connection,
 	mode: Mode,
 
-	// Why the session closed: set once by a local close() or the background task
-	// when a remote CloseWebTransportSession capsule is received.
+	// Why the session closed: set once by a local close() or the CONNECT reader.
 	close: Arc<CloseReason>,
 }
 
@@ -146,61 +146,56 @@ impl Session {
 		recv: crate::quic::driver::recv::Stream,
 		close: Arc<CloseReason>,
 	) {
-		let close_info = Self::read_capsules(&conn, recv).await;
-		let code = close_info.as_ref().map_or(0, |(c, _)| *c);
-
-		let http3_code: crate::quic::driver::VarInt = web_transport_proto::error_to_http3(code).try_into().unwrap();
-
-		// Try to record the remote close error. If close() already set
-		// the error, it owns the connection teardown, so we bail out.
-		match close_info {
-			Some((code, reason)) => {
-				let err = Error::Closed(code, reason.clone());
-				if !close.set(err) {
+		let (code, reason, err) = match Self::read_capsules(recv).await {
+			Ok(Some((code, reason))) => (code, reason.clone(), Some(Error::Closed(code, reason))),
+			end => {
+				let connection_error = conn.close_reason();
+				if let Err(err) = end {
+					match &connection_error {
+						Some(reason) => tracing::debug!(?err, %reason, "CONNECT stream ended with the connection"),
+						None => tracing::warn!(?err, "failed to read capsule"),
+					}
+				}
+				// The capsule reader can lose the QUIC error when it reports a failed read.
+				// Record the connection's reason to wake streams waiting after WT_SESSION_GONE.
+				if let Some(err) = connection_error {
+					close.set(close.map(err.into()));
 					return;
 				}
-				conn.close(http3_code, &reason);
-			}
-			None => {
-				let err = crate::quic::driver::connection::Error::LocallyClosed {
-					code: http3_code,
-					reason: String::new(),
-				};
-				if !close.set(err.into()) {
-					return;
-				}
-				conn.close(http3_code, "");
+				(0, String::new(), None)
 			}
 		};
+		let http3_code: crate::quic::driver::VarInt = web_transport_proto::error_to_http3(code).try_into().unwrap();
+		let err = err.unwrap_or_else(|| {
+			crate::quic::driver::connection::Error::LocallyClosed {
+				code: http3_code,
+				reason: String::new(),
+			}
+			.into()
+		});
+		// A local session close that already recorded its reason owns the teardown.
+		if close.set(err) {
+			conn.close(http3_code, &reason);
+		}
 	}
 
 	// Keep reading capsules from the CONNECT recv stream until it's closed.
 	// Returns Some((code, reason)) if a CloseWebTransportSession capsule was received,
 	// or None if the stream closed without a capsule.
 	async fn read_capsules(
-		conn: &crate::quic::driver::connection::Connection,
 		recv: crate::quic::driver::recv::Stream,
-	) -> Option<(u32, String)> {
+	) -> Result<Option<(u32, String)>, web_transport_proto::CapsuleError> {
 		let mut reader = web_transport_proto::Http3CapsuleReader::new(recv);
 		loop {
-			match reader.read().await {
-				Ok(Some(web_transport_proto::Capsule::CloseWebTransportSession { code, reason })) => {
-					return Some((code, reason));
+			match reader.read().await? {
+				Some(web_transport_proto::Capsule::CloseWebTransportSession { code, reason }) => {
+					return Ok(Some((code, reason)));
 				}
-				Ok(Some(web_transport_proto::Capsule::Grease { .. })) => {}
-				Ok(Some(web_transport_proto::Capsule::Unknown { typ, payload })) => {
+				Some(web_transport_proto::Capsule::Grease { .. }) => {}
+				Some(web_transport_proto::Capsule::Unknown { typ, payload }) => {
 					tracing::debug!(%typ, size = payload.len(), "unknown capsule");
 				}
-				Ok(None) => return None,
-				// The capsule reader reports a lost stream as `UnexpectedEnd`, so ask the
-				// connection: a read cut short by its close is the ordinary teardown.
-				Err(e) => {
-					match conn.close_reason() {
-						Some(reason) => tracing::debug!(?e, %reason, "CONNECT stream ended with the connection"),
-						None => tracing::warn!(?e, "failed to read capsule"),
-					}
-					return None;
-				}
+				None => return Ok(None),
 			}
 		}
 	}
@@ -343,15 +338,6 @@ impl Session {
 			.saturating_sub(self.datagram_header_len())
 	}
 
-	/// Returns the available buffer space for sending datagrams.
-	///
-	/// This value is adjusted to account for the WebTransport session header.
-	pub fn datagram_send_buffer_space(&self) -> usize {
-		self.conn
-			.datagram_send_buffer_space()
-			.saturating_sub(self.datagram_header_len())
-	}
-
 	/// Close the session with an error code and reason.
 	///
 	/// When there is a session ID (WebTransport over HTTP/3), every stream either side sends on,
@@ -372,6 +358,15 @@ impl Session {
 		// task recorded a remote close, or close() was already called.
 		if let Some(err) = self.conn.close_reason() {
 			self.close.set(self.map_error(err));
+			return;
+		}
+		if self.web().is_none() {
+			// Raw QUIC mode: no capsule needed. The connection decides which close stands,
+			// including an endpoint close it has yet to take, so record the one it took.
+			self.conn.close(code.into(), reason);
+			if let Some(err) = self.conn.close_reason() {
+				self.close.set(self.map_error(err));
+			}
 			return;
 		}
 		let err = Error::Connection(crate::quic::driver::connection::Error::LocallyClosed {
@@ -403,9 +398,6 @@ impl Session {
 					session.close_with_capsule(send, capsule, code, timeout, critical).await;
 				}));
 			}
-		} else {
-			// Raw QUIC mode: no capsule needed.
-			self.conn.close(code.into(), reason);
 		}
 	}
 
@@ -1026,8 +1018,11 @@ impl moq_net::transport::Metrics for Metrics {
 	}
 
 	/// The congestion controller's bandwidth estimate, in bits per second.
-	fn estimated_send_rate(&self) -> Option<u64> {
-		self.0.path.bandwidth_estimate.map(|bytes| bytes.saturating_mul(8))
+	fn estimated_send_rate(&self) -> Option<moq_net::bandwidth::Rate> {
+		self.0
+			.path
+			.bandwidth_estimate
+			.map(|bytes| moq_net::bandwidth::Rate::from_bps(bytes.saturating_mul(8)))
 	}
 }
 
@@ -1126,20 +1121,15 @@ impl moq_net::transport::poll::Session for Session {
 	}
 	/// The connection's limits, which every WebTransport session on it shares.
 	fn set_limits(&self, limits: moq_net::transport::Limits) -> Result<(), moq_net::transport::LimitsError> {
-		let mut quic = moq_quic::Limits::default();
+		let mut quic = kuic::Limits::default();
 		quic.receive_window = limits.receive_window;
 		self.conn
 			.set_limits(quic)
 			.map_err(|err| moq_net::transport::LimitsError::Refused(err.to_string()))
 	}
-	/// The connection's keep-alive, which every WebTransport session on it shares.
-	fn set_keep_alive(
-		&self,
-		keep_alive: moq_net::transport::KeepAlive,
-	) -> Result<(), moq_net::transport::KeepAliveError> {
-		self.conn
-			.set_keep_alive(moq_quic::KeepAlive::new(keep_alive.soft, keep_alive.hard))
-			.map_err(|err| moq_net::transport::KeepAliveError::Refused(err.to_string()))
+	/// QUIC probes the peer, so every WebTransport session on the connection shares its liveness.
+	fn probes(&self) -> bool {
+		true
 	}
 	fn poll_liveness(&self, waiter: &Waiter, last: moq_net::transport::Liveness) -> Poll<moq_net::transport::Liveness> {
 		let stale = last == moq_net::transport::Liveness::Stale;
@@ -1186,12 +1176,12 @@ mod tests {
 			&self,
 			cx: &mut Context<'_>,
 			bufs: &mut [IoSliceMut<'_>],
-			meta: &mut [moq_sock::udp::RecvMeta],
+			meta: &mut [kuic_sock::udp::RecvMeta],
 		) -> Poll<io::Result<usize>> {
 			self.inner.poll_recv(cx, bufs, meta)
 		}
 
-		fn try_send(&self, transmit: &moq_sock::udp::Transmit<'_>) -> io::Result<()> {
+		fn try_send(&self, transmit: &kuic_sock::udp::Transmit<'_>) -> io::Result<()> {
 			if self.gate.blocked.load(Ordering::SeqCst) {
 				self.gate.attempted.notify_one();
 				return Err(io::ErrorKind::WouldBlock.into());
@@ -1231,9 +1221,13 @@ mod tests {
 	async fn connect_credentials_stay_out_of_traces() {
 		let (client, server, _endpoints) = pair().await;
 		let url: url::Url = "https://localhost/room?jwt=url-credential".parse().unwrap();
-		let request = ConnectRequest::new(url)
-			.with_header(http::header::AUTHORIZATION, "Bearer header-credential".parse().unwrap())
-			.with_header(http::header::COOKIE, "session=cookie-credential".parse().unwrap());
+		let mut request = ConnectRequest::new(url);
+		request
+			.headers
+			.append(http::header::AUTHORIZATION, "Bearer header-credential".parse().unwrap());
+		request
+			.headers
+			.append(http::header::COOKIE, "session=cookie-credential".parse().unwrap());
 		let accept = async {
 			let request = crate::quic::web::Connecting::accept(&server).await.unwrap();
 			assert_eq!(request.headers[http::header::COOKIE], "session=cookie-credential");
@@ -1314,19 +1308,77 @@ mod tests {
 	#[tokio::test]
 	async fn a_rejection_refuses_non_error_statuses() {
 		use futures::FutureExt;
-		// 600 parses as an HTTP status but is no error; 99 is no HTTP status at all.
-		for status in [100, 200, 204, 302, 600, 99] {
+		// 600 is a valid HTTP status, but no error.
+		for status in [100, 200, 204, 302, 600] {
 			let (client, server, _endpoints) = pair().await;
 			let (client, ()) = tokio::join!(
 				Session::connect(client, url::Url::parse("https://localhost/").unwrap()),
 				async {
 					let request = crate::quic::web::Request::accept(server).await.unwrap();
-					assert!(matches!(request.reject(status).now_or_never(),
+					let code = http::StatusCode::from_u16(status).unwrap();
+					assert!(matches!(request.reject(code).now_or_never(),
 						Some(Err(crate::quic::web::Error::Handshake(crate::quic::web::HandshakeError::Status(actual)))) if actual == status));
 				},
 			);
 			assert!(client.is_err());
 		}
+	}
+
+	/// A rejection carries its headers, so a server can tell the client when to retry.
+	#[tokio::test]
+	async fn a_rejection_carries_its_headers() {
+		let (client, server, _endpoints) = pair().await;
+		let reject = async {
+			let request = crate::quic::web::Request::accept(server).await.unwrap();
+			let mut response = ConnectResponse::new(http::StatusCode::SERVICE_UNAVAILABLE);
+			response.headers.insert(http::header::RETRY_AFTER, "5".parse().unwrap());
+			request.reject(response).await.unwrap();
+		};
+		// The client's own handshake stops at the status, so read the raw response.
+		let connect = async {
+			let _settings = Settings::connect(&client).await.unwrap();
+			let (mut send, mut recv) = client.open_bi(Default::default()).await.unwrap();
+			let url = url::Url::parse("https://localhost/").unwrap();
+			ConnectRequest::new(url).to_proto().write(&mut send).await.unwrap();
+			web_transport_proto::ConnectResponse::read(&mut recv).await.unwrap()
+		};
+		let ((), response) = tokio::join!(reject, connect);
+		assert_eq!(response.status, http::StatusCode::SERVICE_UNAVAILABLE);
+		assert_eq!(response.headers[http::header::RETRY_AFTER], "5");
+	}
+
+	/// A rejection cancelled while it waits for the client's acknowledgement still closes.
+	#[tokio::test]
+	async fn a_cancelled_rejection_still_closes() {
+		let (client, server, _endpoints, gate) = gated_pair().await;
+		// The caller may hold the connection past the rejection, so no last-handle close can help.
+		let conn = server.clone();
+		let reject = async {
+			let request = crate::quic::web::Request::accept(server).await.unwrap();
+			// The response cannot leave, so the rejection waits out its grace period.
+			gate.blocked.store(true, Ordering::SeqCst);
+			let mut reject = Box::pin(request.reject(http::StatusCode::SERVICE_UNAVAILABLE));
+			assert!(futures::poll!(&mut reject).is_pending());
+			drop(reject);
+			let reason = conn.close_reason();
+			assert!(
+				matches!(
+					reason,
+					Some(crate::quic::driver::connection::Error::LocallyClosed { .. })
+				),
+				"cancelling the rejection left it open: {reason:?}"
+			);
+			gate.blocked.store(false, Ordering::SeqCst);
+			for waker in std::mem::take(&mut *gate.wakers.lock().unwrap()) {
+				waker.wake();
+			}
+		};
+		// The close discards the unsent response, so the client's handshake just ends.
+		let (client, ()) = tokio::join!(
+			Session::connect(client, url::Url::parse("https://localhost/").unwrap()),
+			reject,
+		);
+		assert!(client.is_err());
 	}
 
 	/// An empty FIN needs no read; payload remains readable before the close watch ends.
@@ -1709,6 +1761,25 @@ mod tests {
 		// Its writer learns the session closed instead of writing on.
 		assert!(held_writer.write(&mut &b"late"[..]).await.is_err());
 		assert!(client.close.get().is_none(), "the capsule arrived before the resets");
+		// Any stop of these would have arrived with the three above. Checked on the peer rather
+		// than by counting the server's STOP_SENDING frames, which includes loss probes' resends
+		// whenever an ACK runs late.
+		{
+			use futures::FutureExt;
+			let connect = web.connect_send.lock().unwrap();
+			let connect = connect.as_ref().expect("CONNECT stream");
+			for (what, stream) in [
+				("control", web.settings.control()),
+				("CONNECT", connect),
+				("QPACK", &qpack),
+				("mid-header", &stalled),
+			] {
+				assert!(
+					stream.closed().now_or_never().is_none(),
+					"the {what} stream was stopped"
+				);
+			}
+		}
 
 		uni.reset(gone);
 		bi.reset(gone);
@@ -1717,11 +1788,6 @@ mod tests {
 		assert!(
 			matches!(err, Error::Closed(2, ref reason) if reason == "unauthorized"),
 			"{err:?}"
-		);
-		assert_eq!(
-			server.conn.stats().frame_tx.stop_sending,
-			3,
-			"a QPACK or unclassified stream was stopped"
 		);
 	}
 
@@ -1801,6 +1867,8 @@ mod tests {
 	#[tokio::test]
 	#[tracing_test::traced_test]
 	async fn capsule_read_ends_quietly_with_connection() {
+		use moq_net::transport::Error as _;
+
 		let (client, server, _endpoints) = pair().await;
 
 		// A zero-length reserved frame, so the server sees the stream without a capsule.
@@ -1808,8 +1876,11 @@ mod tests {
 		send.write_all(&[0x21, 0x00][..]).await.unwrap();
 		let (_send, recv) = server.accept_bi().await.unwrap();
 
-		client.close(0u32.into(), "done");
-		assert!(Session::read_capsules(&server, recv).await.is_none());
+		let code = web_transport_proto::error_to_http3(42).try_into().unwrap();
+		client.close(code, "done");
+		let close = Arc::new(CloseReason::new(false));
+		Session::run_recv(server, recv, close.clone()).await;
+		assert_eq!(close.get().unwrap().session_error(), Some((42, "done".into())));
 		assert!(!logs_contain("failed to read capsule"), "an ordinary close warned");
 	}
 
@@ -1825,7 +1896,7 @@ mod tests {
 		send.finish();
 		let (_send, recv) = server.accept_bi().await.unwrap();
 
-		assert!(Session::read_capsules(&server, recv).await.is_none());
+		Session::run_recv(server, recv, Arc::new(CloseReason::new(false))).await;
 		assert!(
 			logs_contain("failed to read capsule"),
 			"a truncated capsule stream was not reported"

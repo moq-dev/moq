@@ -1,77 +1,68 @@
-# [M] Shrink live tail behind the slowest reader after frame 0 is shed
+# [L] Tiered RAM-governed live-group cache and warm-start head
 
 ## Goal
 
-Once a live group copy in `moq-net` (Rust and `@moq/net`) sheds frame 0, it
-stops retaining up to 32 MiB of already-read frames for mid-group joins and
-instead retains only what active readers still need, clamped between a 1 MiB
-flow-control floor and 32 MiB (`MAX_CACHE_BYTES`), keeping the 1 MiB floor
-when unwatched. Local-writer lookahead (used by `group::Producer::poll_ready`)
-drops from 16 MiB to a dedicated 2 MiB limit so originating writers do not
-buffer 16 MiB unread, while relay ingest keeps its existing ceiling
-(`pace::AHEAD`) so paths using the full default 4 MiB QUIC stream receive
-window are not throttled, and flight handover admission (`ADMIT`) stays
-bounded by what the copy actually holds.
+Live group copies in `moq-net` (Rust and `@moq/net`) treat cached bytes beyond the active pacing window as a RAM-governed performance optimization rather than a mandatory 32 MiB pin, while preserving full cache retention on non-reflyable copies (standalone original publishers without refill handlers, and relay copies whose upstream wire cannot serve partial-group fills) so downstream relays and late joiners can still serve or refly whole groups from them. A copy is **reflyable** only when its track has `Requests` handlers AND can refill partial live groups (an origin/archive `Requests` handler, or a relay ingesting over `moq-lite-07+`, never `moq-lite-05`/`06` or `moq-transport`).
 
-Groups that still hold frame 0 keep full 32 MiB mid-group join unchanged
-(covering 4K60 4 s and 100 Mbit/s contribution GOPs). Slow readers still
-never pin memory past 32 MiB or stall the writer. No wire or public API
-changes.
+When the shared cache pool has spare RAM (or is unbounded, as on standalone publishers), each live group caches up to 32 MiB (`MAX_CACHE_BYTES`, keeping 4K60 4 s and 100 Mbit/s contribution GOPs whole for zero-upstream mid-group joins) while finished groups soak up the remaining budget. Under memory pressure, `Pool` evicts already-read bytes even during a group's first 32 MiB in strict tier order:
 
-Verified by Rust and JS unit tests covering `held == 0` preservation,
-`held > 0` shrinking for 1 reader, diverging readers up to 32 MiB, unwatched
-1 MiB floor, and flight handover, plus a two-relay bulk transfer measurement
-showing steady-state memory drops from ~32 MiB per copy to ~1 to 2 MiB past
-the initial 32 MiB.
+1. **Tier 3 (already-read live dead bytes):** frames behind the slowest active reader (already consumed by every active reader, whether 1 reader, N readers, or unwatched) on reflyable copies, so 1:1 byte streams (such as TCP over `moq-socket`) and live media dead prefixes shed immediately on relay hops without crowding out media caches and without any wire flag. Non-reflyable copies keep their full live group (0 to 32 MiB) intact while it fits their own configured pool budget (even with only 1 relay ingesting from them), shedding already-read frames only after Tier 4 cold groups when the copy's own pool budget is exceeded.
+2. **Tier 4 (cold and superseded behind-the-live-edge groups):** finished groups and superseded still-open groups behind `latest_group` (matching `cache_demote()` in `rs/moq-net/src/model/track.rs:4360`), evicted LRU across tracks. A superseded still-open group's `Head` moves from Tier 1 into Tier 4 rather than Tier 3, so a preceding GOP waiting on FIN neither pins Tier 1 indefinitely nor sheds frame 0 ahead of older cold groups before a lagged live join (`Start::Live { min > 0 }`).
+3. **Tier 2 (follower lag):** frames read by the fastest reader that slower readers have not yet taken, seamlessly moving slow riders onto upstream flights.
+4. **Tier 1 (warm-start `Head`):** an evictable ~1 MiB leading prefix (`[0 .. ~1 MiB]`) retained on reflyable uncompressed `offset == 0` live-edge (`latest_group`) groups so mid-group joiners receive keyframes and initial frames at 0 RTT while a flight fetches `[head_end .. tail]` from upstream; evicted under heavier pressure (after Tier 4 and Tier 2), falling back to a 1-RTT frame-0 flight. Because `Ask::Join` still delivers the current group from frame 0 while a refresh is in flight, `latest_group`'s `Head` stays above Tier 4 cold groups and is ordered into two sub-tiers under Tier 1 pressure:
+   - **Tier 1b (refresh-eligible `Head`):** evicted first once `latest_group` satisfies the track's full `Ask::Join` refresh predicate (`Refresh` enabled, `refresh.interval` elapsed against arrival via `checked_add` if set, and `over_refresh(ratio)` true if `refresh.ratio` is set), since live joiners also trigger a fresh group ~1 RTT away.
+   - **Tier 1a (non-refresh-eligible `Head`):** evicted last before Tier 0 (tracks without `Refresh`, such as fixed-GOP imports, or `latest_group` copies still below `refresh.interval` or `refresh.ratio`), where joiners have no refresh fallback.
+5. **Tier 0 (pinned):** unread bytes within the fastest reader's pacing window (`[fastest_read .. written]`) plus any in-flight partial frame (alongside origin history floors and consumer pins from [relay-psi-cache-eviction](/quest/m3/relay-psi-cache-eviction.md)).
+
+Local-writer lookahead (`group::Producer::poll_ready`) drops from 16 MiB to a dedicated 2 MiB limit so originating writers do not buffer 16 MiB unread, while relay ingest keeps `pace::AHEAD` so transports using the default 4 MiB QUIC stream receive window are not throttled. Flight handover admission (`ADMIT`) stays bounded by what the target copy actually holds, pending flights in `FillState::fly` coalesce within a nearby frame window instead of exact `(group, frame)` equality, and `over_refresh` tracks cumulative written payload bytes while frame 0 is present (preserving the shed-front `true` branch once frame 0 is gone) so middle shedding behind a retained `Head` never undercounts deltas.
+
+Non-goals: adding `FEEDBACK`, `TWO_WAY`, or `PROXY` wire extensions; lifting the 32 MiB per-group ceiling (`MAX_CACHE_BYTES`) under spare RAM; changing `Refresh` wire/protocol semantics or `Ask::Join` delivery behavior; demoting `latest_group`'s `Head` ahead of Tier 4 cold groups; or JS flight recovery itself (owned by [js-flights](/quest/m3/unbounded-groups/js-flights.md)).
+
+Verified by Rust and JS unit tests covering spare-RAM 32 MiB retention, non-reflyable copies (standalone origins and `moq-lite-05`/`06` or `moq-transport` relays) retaining full 0 to 32 MiB live groups while within their pool budget, pressure-driven Tier 3 -> Tier 4 -> Tier 2 -> Tier 1b -> Tier 1a eviction on reflyable copies (for both 1-reader and multi-reader live groups, including during the first 32 MiB), 0-RTT warm-start `Head` handoff to an upstream middle flight, Tier 1 `Head` eviction falling back to a frame-0 flight, refresh-prioritized Tier 1b eviction ahead of Tier 1a once `latest_group` satisfies the full `Ask::Join` predicate (for interval-only, ratio-only, and interval+ratio tracks, plus keeping a static group in Tier 1a when `interval` elapsed while `ratio` is still unmet, and keeping `latest_group`'s `Head` above Tier 4 cold groups), superseded still-open groups moving their `Head` from Tier 1 into Tier 4 LRU (evicting after older cold groups rather than in Tier 3, so lagged live joins keep warm starts), `over_refresh` staying accurate after middle shedding behind `Head` while still returning `true` once frame 0 is shed, compressed groups skipping `Head`, dynamic `ADMIT` handover, pending-flight coalescing, and a two-relay mixed-workload measurement (bulk TCP transfers alongside 4K live fanout under spare and tight RAM) plus `group_storage` / fanout hot-path benchmarks showing no regression.
 
 ## Plan
 
-Decided 2026-11-27 (maintainer, `/quest-plan`):
+Decided 2026-12-06 (maintainer, `/quest-plan`, refresh-prioritized Tier 1 `Head`):
 
-- ✅ Shrink the live tail automatically only after frame 0 is shed
-  (`held > 0`), behind the slowest active reader clamped to `[1 MiB, 32 MiB]`
-  (rejected: a per-track `Tail` wire field in `TRACK_INFO` as in closed
-  [moq-dev/moq#9289](https://github.com/moq-dev/moq/pull/9289), which adds
-  wire and API surface; unconditional 1 MiB retention while frame 0 is held,
-  which drops keyframes on media GOPs larger than 1 MiB such as 1080p60 2 s
-  or 4K60 2 s). Once frame 0 is gone, mid-group join is already impossible,
-  so retaining frames behind the slowest active reader serves nobody.
-- ✅ Give local writers (`group::Producer::poll_ready`) a dedicated 2 MiB
-  lookahead limit instead of sharing `pace::AHEAD` (16 MiB), while keeping
-  `pace::AHEAD` as the relay ingest ceiling so transports with a 4 MiB
-  default QUIC stream receive window are not throttled (rejected: keeping
-  local writers at 16 MiB, which leaves byte-stream producers buffering
-  16 MiB unread; shrinking the shared `pace::AHEAD` to 2 MiB, which caps
-  relay ingest below the 4 MiB stream receive window). Single frames larger
-  than 2 MiB never stall a local writer, and 2 MiB covers 1 Gbit/s at 16 ms
-  RTT while leaving up to 30 MiB behind the fastest reader for slower
-  subscribers.
-- ✅ Implement in both Rust `moq-net` and JS `@moq/net` in the same quest
-  (rejected: Rust only).
-- ✅ Keep the 1 MiB floor when unwatched (`readers == 0`) once `held > 0`
-  (rejected: reverting to 32 MiB while unwatched, which lets a briefly
-  unwatched long group balloon back to 32 MiB).
-- Milestone: `m3`, under `quest/m3/unbounded-groups/`, matching its parent
-  epic and additive zero-wire-change scope.
+- ✅ **Keep `latest_group` `Head` above Tier 4 cold groups, ordered as Tier 1b (refresh-eligible) before Tier 1a (non-refreshing), and move superseded still-open groups' `Head` into Tier 4:** because `Ask::Join` still delivers the current group from frame 0 while a refresh is in flight (`rs/moq-net/src/model/track.rs:12320-12322`), evicting `latest_group`'s `Head` ahead of Tier 4 cold groups would force 1-RTT frame-0 upstream flights on tracks like `VIDEO_REFRESH = { ratio: 2 }` under moderate pressure while cold finished groups remain cached. Instead, keep `latest_group`'s `Head` in Tier 1 (evicted after Tier 4 and Tier 2) and evict refresh-eligible `latest_group` `Head`s (Tier 1b: `refresh.enabled()`, `refresh.interval.is_none_or(|d| arrived.checked_add(d).is_some_and(|due| now >= due))`, and `refresh.ratio.is_none_or(|r| over_refresh(r))`, matching `TrackState::admit(..., Ask::Join)` in Rust and `#asks("join")` in JS) before non-refresh-eligible `latest_group` `Head`s (Tier 1a: tracks without `Refresh`, or `latest_group` copies below `interval`/`ratio`). When a newer group supersedes a still-open group, it already demotes via `cache_demote()` (`rs/moq-net/src/model/track.rs:4360`) into Tier 4 behind-the-live-edge LRU, so its `Head` leaves Tier 1 and stays in Tier 4 (evicted after older cold groups, preserving warm starts for lagged live joins `Start::Live { min > 0 }` when the next GOP arrives before FIN) in both Rust and JS (rejected: demoting refresh-eligible `Head` or superseded still-open `Head` to Tier 3 ahead of Tier 4 cold groups; gating Tier 1b on `refresh.interval` alone, which misses ratio-only tracks and risks misclassifying static tracks where `interval` elapsed while `ratio` is unmet; changing `Ask::Join` delivery to skip the current group; dropping refresh-based Tier 1 ordering completely).
+
+Decided 2026-12-06 (maintainer, `/quest-plan`), superseding the 2026-11-27 32 MiB-cliff rule below and the conflicting [unbounded-groups README](/quest/m3/unbounded-groups/README.md) rules (2026-10-16 "Whole cold groups are still evicted first", 2026-10-28 "nothing is kept below it: no head" / dropping middle eviction, and fixed 16 MiB `ADMIT`):
+
+- ✅ **Warm-start ~1 MiB `Head` prefix with flexible storage** (refined 2026-12-06 above to apply to reflyable `latest_group` copies with Tier 1b/1a refresh ordering and Tier 4 demotion for superseded still-open groups): retain an evictable ~1 MiB prefix on uncompressed `offset == 0` groups so mid-group video joiners keep 0-RTT TTFB (~400 ms of 20 Mbit/s 4K, ~1.6 s of 5 Mbit/s 1080p) while an upstream flight bridges `[head_end .. tail]` into the live tail. The implementation is free to replace `kio::log` with a simpler unified middle-evicting or run-based frame store (validated against `group_storage` and fanout benchmarks so hot-path throughput does not regress), or keep `kio::log` alongside a separate frozen `Option<Arc<[Entry]>>` `Head` (rejected: forcing `kio::log` + split `Head` when a unified store fits better; dropping warm-start `Head` and paying 1 RTT on every mid-group miss under pressure). Compressed groups skip `Head` because DEFLATE replay starts at frame 0.
+- ✅ **Strict Tier 0-4 eviction order, gated on reflyability** (refined 2026-12-06 above to split Tier 1 into Tier 1b refresh-eligible `latest_group` `Head` before Tier 1a non-refreshing `Head` and move superseded still-open groups' `Head` into Tier 4): unpin already-read live-group bytes past Tier 0 (unread pacing window) on reflyable copies (`Requests` handlers present AND capable of partial live-group fills, i.e., origin/archive handlers or `moq-lite-07+` relays, excluding `moq-lite-05`/`06` and `moq-transport` relays whose upstreams refuse partial live-group fills) so `Pool::target` no longer hides reflyable live edges behind `capacity.max(pinned)` (`rs/moq-net/src/model/cache.rs:342`). Evict in order: Tier 3 (already-read bytes behind the slowest active reader, or behind the 1 MiB floor when unwatched, on reflyable live groups) -> Tier 4 (cold finished groups, LRU) -> Tier 2 (multi-reader follower lag) -> Tier 1 (warm-start `Head`), leaving Tier 0 plus origin floors/consumer pins (`relay-psi-cache-eviction`) protected (rejected: pure recency LRU across live dead bytes and cold finished groups, which lets bulk TCP tunnels evict hot media caches first; always trimming live bytes to 1 MiB even when RAM is spare, which wastes spare RAM and forces upstream flights on lightly loaded relays). Non-reflyable copies (standalone origins without a fill handler, and `moq-lite-05`/`06` or `moq-transport` relays) keep their full 0 to 32 MiB live group intact while within their own pool budget so downstream relays can refly from the origin and legacy-wire relays do not lose mid-group joiners; they shed already-read frames only after Tier 4 cold groups when their own configured pool budget is exceeded (or past the 32 MiB ceiling). Per-session `limits.*.live_edges` continues to bound Tier 0 unread live edges so one client cannot exhaust pinned memory.
+- ✅ **Keep `MAX_CACHE_BYTES` (32 MiB) as the per-group ceiling even with spare RAM:** removing the 32 MiB cap would require splitting single groups into multiple flights under memory pressure for little gain, and keeping 32 MiB lets spare RAM hold 0 to 32 MiB per live group plus all Tier 4 finished groups without one multi-gigabyte TCP tunnel churning through all free host RAM (rejected: lifting `MAX_CACHE_BYTES` under a bounded pool).
+- ✅ **No `FEEDBACK`, `TWO_WAY`, or `PROXY` wire extensions, and no 10k `.client/<id>` announce benchmark quest yet:** 1:1 flows stay on `moq-socket` over `SUBSCRIBE`, and `TWO_WAY` stays deferred behind the same `(track::Producer, track::Subscriber)` API until a real CDN workload hits `.client/<id>` announce scale.
+
+Retained from 2026-11-27 (maintainer, `/quest-plan`):
+
+- ✅ Give local writers (`group::Producer::poll_ready`) a dedicated 2 MiB lookahead limit instead of sharing `pace::AHEAD` (16 MiB), while keeping `pace::AHEAD` as the relay ingest ceiling so transports with a 4 MiB default QUIC stream receive window are not throttled (rejected: keeping local writers at 16 MiB; shrinking shared `pace::AHEAD` to 2 MiB). Single frames larger than 2 MiB never stall a local writer.
+- ✅ Keep the 1 MiB floor when unwatched (`readers == 0`) once past the 32 MiB ceiling on reflyable copies under an unbounded pool (rejected: reverting to 32 MiB while unwatched on reflyable copies). Non-reflyable copies keep a 32 MiB sliding tail while within budget so late indexed fetches behind the live edge never regress to `Evicted`.
+- ✅ Implement in both Rust `moq-net` and JS `@moq/net` (rejected: Rust only).
+- Milestone: `m3`, under `quest/m3/unbounded-groups/`.
 
 Guidance:
 
-- In `rs/moq-net/src/model/group.rs` and `rs/moq-net/src/model/pace.rs`,
-  track the slowest active cursor's position without regressing the hot
-  read/write path, and have `GroupState::trim` shed behind it once
-  `held > 0`, bounded to `[1 MiB, 32 MiB]` (always keeping the newest frame
-  if a single frame exceeds 1 MiB, and keeping `MAX_CACHE_BYTES` as the 32 MiB
-  frame and ceiling cap).
-- Separate the 2 MiB local-writer lookahead constant (`group::Producer::poll_ready`)
-  from `pace::AHEAD` so relay ingest (`pace::window`) keeps its existing
-  ceiling (preserving the 4 MiB default QUIC stream receive window) and
-  `ADMIT` stays bounded by what the target copy actually holds when handing
-  over a flight.
-- Mirror the dynamic tail and reader-tracking behavior in
-  `js/net/src/group.ts` (`TAIL_BYTES`).
+- In `rs/moq-net/src/model/cache.rs`, `rs/moq-net/src/model/group.rs`, `rs/moq-net/src/model/pace.rs`, and `rs/moq-net/src/model/track.rs`:
+  - Expose whether a track's fill handler supports partial live-group flights (true for local/archive `Requests` handlers and `moq-lite-07+` relay subscribers; false for `moq-lite-05`/`06` and `moq-transport` relay subscribers, per `rs/moq-net/src/lite/subscriber.rs:5603-5605`), and gate early Tier 3 shedding and the 1 MiB unwatched floor on that reflyable predicate.
+  - Separate Tier 0 (unread bytes ahead of the fastest reader, pinned) from Tier 1-3 bytes (evictable under `Pool` byte pressure) in `Charge` / `Footprint` on reflyable copies, so `Pool::pinned()` counts only Tier 0 (plus origin floors and consumer pins from [relay-psi-cache-eviction](/quest/m3/relay-psi-cache-eviction.md)) and `Pool::excess()` triggers Tier 3 -> Tier 4 -> Tier 2 -> Tier 1b -> Tier 1a reclamation.
+  - Track the slowest active cursor's position without regressing the hot read/write path; on reflyable copies, all already-read frames behind the slowest active reader (whether 1 reader, N readers, or behind the 1 MiB floor when unwatched) are immediately eligible for Tier 3 shedding under pool pressure, even before 32 MiB. On non-reflyable copies, keep full 0 to 32 MiB live groups intact while within their own pool budget, shedding already-read frames only after Tier 4 cold groups once the pool budget is exceeded.
+  - On reflyable uncompressed `offset == 0` live-edge (`latest_group`) groups, retain the first ~1 MiB as Tier 1 `Head` when Tier 3 sheds past frame 0; a reader joining at frame 0 consumes `Head` at 0 RTT and seamlessly boards a flight at `head_end` (matching `Position { group, frame: head_end }`) before `Head` drains, then hands over to the live tail. Order Tier 1 eviction after Tier 4 and Tier 2 so refresh-eligible `latest_group` `Head`s (Tier 1b, matching `TrackState::admit(..., Ask::Join)` in `rs/moq-net/src/model/track.rs:1940-1962`: `refresh.enabled()`, `refresh.interval` elapsed against `slot.arrived` via `checked_add` if set, and `over_refresh(ratio)` if `ratio` is set) shed before non-refresh-eligible `latest_group` `Head`s (Tier 1a). When a newer group supersedes a still-open group, it follows `cache_demote()` (`rs/moq-net/src/model/track.rs:4360`) into Tier 4 behind-the-live-edge LRU so its `Head` leaves Tier 1 without evicting in Tier 3 ahead of older cold groups (preserving warm starts for lagged live joins `Start::Live { min > 0 }` when the next GOP arrives before FIN). Dropping `Head` cleanly falls back to boarding a flight at frame 0.
+  - Track frame 0's payload size and cumulative written payload bytes on `GroupState` so `over_refresh` (`rs/moq-net/src/model/group.rs:3791`) compares cumulative deltas rather than `state.cache` while frame 0 is present, preventing middle shedding behind a retained `Head` from undercounting deltas; preserve the existing shed-front branch (`entry(0)` gone) returning `true` so shedding frame 0 under pressure still triggers refresh.
+  - Benchmark replacing `kio::log` with a unified middle-evicting / run-based store against keeping `kio::log` + a separate frozen `Arc<[Entry]>` `Head` on `group_storage` and fanout benches before committing to the storage layout (note that `rs/kio/src/log.rs` carries a Verus proof if kept).
+  - Separate the 2 MiB local-writer lookahead constant (`group::Producer::poll_ready`) from `pace::AHEAD`, couple `ADMIT` (`group.rs:58`) to the copy's actual retained behind-window rather than a fixed 16 MiB constant, and coalesce pending flights in `FillState::fly` (`rs/moq-net/src/model/track/fill.rs:808`) within a nearby frame window so joiners arriving a few frames apart share one upstream `SUBSCRIBE`.
+- Mirror the tiered retention, reader tracking, warm-start `Head` behavior, Tier 1b/1a refresh ordering on `latest` (matching `#asks("join")` in `js/net/src/track.ts:2539-2552`), Tier 4 demotion for superseded still-open groups, and cumulative payload byte tracking for `hooks.overRefresh` (`js/net/src/group.ts:566-576`, preserving the shed-front `true` branch when `state.index > 0 || headShed(first)`) in `js/net/src/group.ts` (`TAIL_BYTES`).
+- Corrections from reviewing [moq-dev/moq#9820](https://github.com/moq-dev/moq/pull/9820) that still apply:
+  - For copies created at a non-zero offset (such as a flight waiting for its first rider to attach), do not treat `readers == 0` as unwatched before the pending rider attaches; protect frames from `offset` until the rider attaches or the flight is cancelled.
+  - Apply the reflyable-and-uncompressed restriction to proactive trimming (the 1 MiB unwatched floor and early Tier 3 shedding ahead of Tier 4, and in JS once [js-flights](/quest/m3/unbounded-groups/js-flights.md) provides flight recovery), while preserving the pool-pressure fallback (`rs/moq-net/src/model/track.rs:4675`) that sheds already-read frames on non-reflyable or compressed copies once Tier 4 cold groups are exhausted and the pool stays over budget: a late indexed fetch on a non-reflyable copy still succeeds up to 32 MiB whenever RAM is spare.
+  - Apply the same retention and pressure shedding to a compressed group's separate inflated copy (`Plain::trim`), never shedding frames pinned by an active inflate job, and test a group whose stored and inflated fronts differ.
+  - In JS, the consumer advances its frame index when handing out a chunk reader and tracks the active frame in `#streamed` (`js/net/src/group.ts`), so the soft trim boundary in both languages is the minimum of each reader's frame cursor and any frame it is still streaming.
 
 Public API: none. Wire: none.
 
 ## Related
 
 - [Unbounded groups](/quest/m3/unbounded-groups/README.md) - parent epic owning live tails, fastest-reader pacing, and flights
+- [Group flights in @moq/net](/quest/m3/unbounded-groups/js-flights.md) - brings flight boarding, handover, and warm-start middle fills to JS
+- [Idle expiry evicts instead of failing Old](/quest/m3/idle-expiry-evicted.md) - makes idle cache reclamation reflyable rather than terminal `Old`
+- [Relay PSI cache eviction](/quest/m3/relay-psi-cache-eviction.md) - consumer pins and origin history floors that sit beside Tier 0
+- [Cache fair share across tenants](/quest/m4/cache-fairness.md) - cross-tenant eviction policy building on these tiers

@@ -1,5 +1,6 @@
 //! Connection properties shared by publishers and subscribers.
 
+use anyhow::Context;
 use gst::glib;
 use gst::prelude::*;
 use std::time::Duration;
@@ -9,7 +10,7 @@ pub(crate) struct Settings {
 	version: Option<String>,
 	websocket_enabled: bool,
 	connect_tls_insecure: bool,
-	quic_idle_timeout: Option<Duration>,
+	connect_idle_timeout: Option<String>,
 	quic_ping_interval: Option<Duration>,
 	quic_keylog: bool,
 }
@@ -20,7 +21,7 @@ impl Default for Settings {
 			version: None,
 			websocket_enabled: moq_tokio::websocket::Config::default().resolve().enabled,
 			connect_tls_insecure: false,
-			quic_idle_timeout: None,
+			connect_idle_timeout: None,
 			quic_ping_interval: None,
 			quic_keylog: false,
 		}
@@ -32,7 +33,6 @@ pub(crate) fn duration_millis(duration: Duration) -> u64 {
 }
 
 pub(crate) fn properties() -> Vec<glib::ParamSpec> {
-	let quic = moq_tokio::quic::Resolved::default();
 	vec![
 		glib::ParamSpecString::builder("connect-version")
 			.nick("Connect version")
@@ -52,10 +52,9 @@ pub(crate) fn properties() -> Vec<glib::ParamSpec> {
 			.blurb("Disable TLS certificate verification")
 			.mutable_ready()
 			.build(),
-		glib::ParamSpecUInt64::builder("quic-idle-timeout")
-			.nick("QUIC idle timeout")
-			.blurb("QUIC idle timeout in milliseconds, 0 to disable locally")
-			.default_value(duration_millis(quic.idle_timeout.unwrap_or_default()))
+		glib::ParamSpecString::builder("connect-idle-timeout")
+			.nick("Idle timeout")
+			.blurb("QUIC and WebSocket idle timeout (e.g. 10s), none to disable locally, null for transport defaults")
 			.mutable_ready()
 			.build(),
 		glib::ParamSpecUInt64::builder("quic-ping-interval")
@@ -78,7 +77,7 @@ impl Settings {
 			"connect-version" => self.version = value.get().unwrap(),
 			"connect-websocket-enabled" => self.websocket_enabled = value.get().unwrap(),
 			"connect-tls-insecure" => self.connect_tls_insecure = value.get().unwrap(),
-			"quic-idle-timeout" => self.quic_idle_timeout = Some(Duration::from_millis(value.get().unwrap())),
+			"connect-idle-timeout" => self.connect_idle_timeout = value.get().unwrap(),
 			"quic-ping-interval" => self.quic_ping_interval = Some(Duration::from_millis(value.get().unwrap())),
 			"quic-keylog" => self.quic_keylog = value.get().unwrap(),
 			_ => unreachable!(),
@@ -90,11 +89,7 @@ impl Settings {
 			"connect-version" => self.version.to_value(),
 			"connect-websocket-enabled" => self.websocket_enabled.to_value(),
 			"connect-tls-insecure" => self.connect_tls_insecure.to_value(),
-			"quic-idle-timeout" => duration_millis(
-				self.quic_idle_timeout
-					.unwrap_or_else(|| moq_tokio::quic::Resolved::default().idle_timeout.unwrap_or_default()),
-			)
-			.to_value(),
+			"connect-idle-timeout" => self.connect_idle_timeout.to_value(),
 			"quic-ping-interval" => duration_millis(self.quic_ping_interval.unwrap_or_default()).to_value(),
 			"quic-keylog" => self.quic_keylog.to_value(),
 			_ => unreachable!(),
@@ -115,12 +110,33 @@ impl Settings {
 		connect.tls.insecure = Some(self.connect_tls_insecure);
 		connect.backoff.timeout = Some(moq_tokio::cli::Bound::NONE);
 		let mut quic = moq_tokio::quic::Config::default();
-		quic.idle_timeout = self.quic_idle_timeout.map(Into::into);
-		quic.ping_interval = self.quic_ping_interval.map(Into::into);
+		quic.idle_timeout = self
+			.connect_idle_timeout
+			.as_deref()
+			.map(str::parse)
+			.transpose()
+			.context("connect-idle-timeout must be a duration (e.g. 10s) or none")?;
+		// The millisecond PING property uses zero to derive its interval.
+		quic.ping_interval = self
+			.quic_ping_interval
+			.filter(|interval| !interval.is_zero())
+			.map(Into::into);
 		quic.keylog = self
 			.quic_keylog
 			.then(|| std::env::var_os("SSLKEYLOGFILE").unwrap_or_default().into());
 		Ok((connect, quic))
+	}
+}
+
+/// Wait until the reconnect loop `monitor` follows has closed.
+pub(crate) async fn closed(monitor: &moq_tokio::connection::Monitor) {
+	use moq_tokio::connection::Phase;
+	let mut state = monitor.state();
+	while !matches!(state.phase, Phase::Closed { .. }) {
+		match monitor.state_changed(state.revision).await {
+			Ok(next) => state = next,
+			Err(_) => break,
+		}
 	}
 }
 
@@ -137,20 +153,40 @@ mod tests {
 		];
 		for element in elements {
 			assert!(element.find_property("versions").is_none());
+			assert!(element.find_property("quic-idle-timeout").is_none());
 			for prop in properties() {
 				let actual = element.find_property(prop.name()).unwrap();
 				assert_eq!(actual.value_type(), prop.value_type());
 				assert!(actual.flags().contains(gst::PARAM_FLAG_MUTABLE_READY));
 			}
-			for (name, value) in [("quic-idle-timeout", 15_000u64), ("quic-ping-interval", 0u64)] {
-				element.set_property(name, value);
-				assert_eq!(element.property::<u64>(name), value);
-			}
+			element.set_property("quic-ping-interval", 2_000u64);
+			assert_eq!(element.property::<u64>("quic-ping-interval"), 2_000);
 			element.set_property("connect-version", " moq-transport-18 , moq-lite-06 ");
 			assert_eq!(
 				element.property::<String>("connect-version"),
 				" moq-transport-18 , moq-lite-06 "
 			);
+		}
+	}
+
+	#[test]
+	fn idle_timeout_preserves_the_transport_default() {
+		use moq_tokio::cli::Bound;
+
+		let explicit = Duration::from_secs(10);
+		for (setting, bound) in [
+			(None, None),
+			(Some("none"), Some(Bound::NONE)),
+			(Some("10s"), Some(explicit.into())),
+		] {
+			let mut settings = Settings::default();
+			settings.set("connect-idle-timeout", &setting.to_value());
+			let saved = settings.get("connect-idle-timeout");
+			let mut restored = Settings::default();
+			restored.set("connect-idle-timeout", &saved);
+			// This option is what the QUIC and QMux paths resolve against their own defaults.
+			let (_, quic) = restored.resolve().unwrap();
+			assert_eq!(quic.idle_timeout, bound);
 		}
 	}
 
@@ -167,7 +203,7 @@ mod tests {
 	fn unset_ping_interval_reads_as_automatic() {
 		let mut settings = Settings::default();
 		assert_eq!(settings.get("quic-ping-interval").get::<u64>().unwrap(), 0);
-		settings.set("quic-idle-timeout", &30_000u64.to_value());
+		settings.set("connect-idle-timeout", &"30s".to_value());
 		assert_eq!(settings.get("quic-ping-interval").get::<u64>().unwrap(), 0);
 		assert_eq!(settings.resolve().unwrap().1.resolve().ping_interval, None);
 	}
@@ -178,7 +214,7 @@ mod tests {
 		for (name, value) in [
 			("connect-version", " moq-transport-18 , moq-lite-06 ".to_value()),
 			("connect-tls-insecure", true.to_value()),
-			("quic-idle-timeout", 15_000u64.to_value()),
+			("connect-idle-timeout", "15s".to_value()),
 			("quic-ping-interval", 0u64.to_value()),
 			("quic-keylog", true.to_value()),
 		] {

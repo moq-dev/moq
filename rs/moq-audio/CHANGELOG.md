@@ -7,11 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `encode::Codec::Aac` encodes on Windows through Media Foundation's AAC encoder, in mono, stereo, or 5.1. A sample rate, layout, or bitrate outside the encoder's table is refused at construction, naming what it offers; an unset bitrate takes the lowest offered at or above 64 kbps per channel.
+- `decode::Consumer::from_binding` subscribes to a rendition through a `moq_mux::Binding`, which follows a cold on-demand claim onto the job it started.
+- `aec::Processor::reset` restores the state `new` built: it no longer hands the echo canceller a zero delay hint when no delay was ever set.
+- [**breaking**] `Layout::Discrete` holds a `NonZeroU32`, so a zero-channel layout can't be built.
+- [**breaking**] `Frame::new` takes `(timestamp, data)`, in field order.
+- [**breaking**] `decode::Read::Gap::duration` is a `std::time::Duration`.
+- `decode::Consumer::set_max_delay` leaves a history subscription (`Start::Oldest` with no `Delay::max`) unchanged, as `moq_video` does: it reads every group in order, so there is no budget to skip at.
 - `decode::Consumer` conceals lost SILK and hybrid Opus packets (speech, the
   `Voice` encoder kind, low bitrates) as it already did CELT ones, instead of
   reading the loss as a `Read::Gap`. Opus now encodes and decodes through
-  `moq-opus`, our fork of `unsafe-libopus` 0.2.0, whose SILK concealment
-  saturated to full scale. The same fix stops every SILK or hybrid DTX packet,
+  `kodecs-opus`, a safe-Rust port of libopus 1.6.1, replacing `unsafe-libopus`
+  0.2.0, whose SILK concealment saturated to full scale. The same fix stops every SILK or hybrid DTX packet,
   such as one forwarded from WebRTC with DTX on, from decoding to full-scale
   noise.
 - `encode::publish_capture` keeps captured audio on the host clock its video is
@@ -25,7 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A microphone stream error capture survives, such as an overrun, marks a gap
   on the next buffer, so an encode re-anchors rather than closing over the audio
   it lost and shifting everything after it earlier.
-- **Breaking:** `Bus::channel` and `bus::Channel` are renamed `Bus::live` and
+- [**breaking**] `Bus::channel` and `bus::Channel` are renamed `Bus::live` and
   `bus::Live`, pairing with `Bus::positioned` and `bus::Positioned`. See
   `MIGRATE.md`.
 - `Bus::positioned` adds a bus source whose every write names the bus position
@@ -42,22 +49,105 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   side when centered (so a mono source now plays 3 dB quieter by default), and
   balance for any other. Only a stereo bus pans: another refuses a strip panned
   off center, and the strip refuses a pan while a channel is open on one.
-- **Breaking:** the bus routes sources into several mixes. `Bus::new` returns
+- [**breaking**] the bus routes sources into several mixes. `Bus::new` returns
   the bus and the one `Driver` that advances it on the caller's clock; each mix
   has its own meter and independent readers whose blocks carry their clock
   position, and a mix-minus drops any set of its sources. A strip carries a
   per-source sync delay. See `MIGRATE.md`.
-- **Breaking:** open one `capture::Producer` and pass its independent consumers
+- [**breaking**] open one `capture::Producer` and pass its independent consumers
   to the bus and encoder. Samples, timestamps, source gaps, and terminal failures
   are shared; slow readers lose only their own expired buffers. See `MIGRATE.md`.
-- Retained (on-demand) audio stays on the track after `encode::Control::stop` and
-  after a source failure: a subscriber still encodes it on demand, and it
-  expires on the track's `max_age`. After a failure, the driver returns the
-  error once that history is served or expired, and the track ends with the
-  error while keeping what it published.
+- Retained (on-demand) audio stays on the track after `encode::Control::stop`: a
+  subscriber still encodes it on demand, and it expires on the track's `max_age`.
+  A source failure aborts the track at once, discarding retained audio, and the
+  driver returns the error.
 - The `pulseaudio` feature compiles on every platform and does nothing off
   Linux and the BSDs, so a dependent can enable the sound-server features
   unconditionally.
+
+## [0.1.24](https://github.com/moq-dev/moq/compare/moq-audio-v0.1.23...moq-audio-v0.1.24) - 2026-11-23
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.23](https://github.com/moq-dev/moq/compare/moq-audio-v0.1.22...moq-audio-v0.1.23) - 2026-11-11
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.22](https://github.com/moq-dev/moq/compare/moq-audio-v0.1.21...moq-audio-v0.1.22) - 2026-11-08
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.21](https://github.com/moq-dev/moq/compare/moq-audio-v0.1.20...moq-audio-v0.1.21) - 2026-11-05
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.20](https://github.com/moq-dev/moq/compare/moq-audio-v0.1.19...moq-audio-v0.1.20) - 2026-11-03
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.19](https://github.com/moq-dev/moq/compare/moq-audio-v0.1.18...moq-audio-v0.1.19) - 2026-11-03
+
+### Other
+
+- updated the following local packages: kio, moq-net, moq-mux, hang
+
+## [0.1.18](https://github.com/moq-dev/moq/compare/moq-audio-v0.1.17...moq-audio-v0.1.18) - 2026-10-30
+
+### Other
+
+- updated the following local packages: moq-net, moq-mux, hang
+
+## [0.1.17](https://github.com/moq-dev/moq/compare/moq-audio-v0.1.16...moq-audio-v0.1.17) - 2026-10-28
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.16](https://github.com/moq-dev/moq/compare/moq-audio-v0.1.15...moq-audio-v0.1.16) - 2026-10-22
+
+### Other
+
+- updated the following local packages: kio, moq-net, moq-mux, hang
+
+## [0.1.15](https://github.com/moq-dev/moq/compare/moq-audio-v0.1.14...moq-audio-v0.1.15) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.14](https://github.com/moq-dev/moq/compare/moq-audio-v0.1.13...moq-audio-v0.1.14) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.13](https://github.com/moq-dev/moq/compare/moq-audio-v0.1.12...moq-audio-v0.1.13) - 2026-10-14
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.12](https://github.com/moq-dev/moq/compare/moq-audio-v0.1.11...moq-audio-v0.1.12) - 2026-10-13
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.11](https://github.com/moq-dev/moq/compare/moq-audio-v0.1.10...moq-audio-v0.1.11) - 2026-10-11
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
 
 ## [0.1.10](https://github.com/moq-dev/moq/compare/moq-audio-v0.1.9...moq-audio-v0.1.10) - 2026-10-05
 

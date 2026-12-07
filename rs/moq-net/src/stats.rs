@@ -47,21 +47,25 @@
 //! * `subscriptions_started` / `subscriptions_ended`: cumulative track-level
 //!   subscriptions opened/dropped (egress `track::Subscriber`, ingress
 //!   `track::Producer`).
-//! * `fetches`: cumulative one-shot group fetches *requested* by a calling
-//!   context, counted once per coalesced fetch at request time. A fetch that
-//!   resolves to `NotFound` still counts. Separate from `subscriptions_started`
-//!   and the viewer refcount; fetched payload still flows into `bytes` /
-//!   `frames` / `groups`.
+//! * `fetches`: cumulative group fetches *requested* by a calling context,
+//!   counted once per coalesced fetch at request time, a lite-07 subscription
+//!   naming every group it reads included. A fetch that resolves to `NotFound`
+//!   still counts. Separate from `subscriptions_started` and the viewer
+//!   refcount; fetched payload still flows into `bytes` / `frames` / `groups`.
 //! * `bytes` / `frames` / `groups`: cumulative payload counters bumped as
-//!   groups/frames are read (egress) or written (ingress) in the model. A
-//!   session's egress `bytes` / `frames` count only payload the peer
+//!   groups/frames are read (egress) or written (ingress) in the model. A group
+//!   counts with its first counted frame, once per handoff to a reader or wire
+//!   stream, so a group handed over and dropped before any frame counts nothing,
+//!   nor does an empty group or one a metadata read carries only headers of.
+//!   A session's egress `bytes` / `frames` / `groups` count only payload the peer
 //!   acknowledged, or that a reliable link such as qmux's took (see
 //!   [`SendStream::poll_acked`](crate::transport::poll::SendStream::poll_acked)),
 //!   never what a reset or a lost session discarded: a frame's bytes once an
 //!   offset past them is acknowledged, and the frame with its last byte. A
 //!   transport that cannot see acknowledgments counts the bytes the stream
 //!   took instead. An in-process reader counts on read,
-//!   unless it takes a [`Bill`] to count only what it delivers onward.
+//!   unless it takes a [`Bill`] to count only the frames and bytes it delivers
+//!   onward; its groups still count on read.
 //! * `datagrams`: cumulative datagrams of datagram tracks. A datagram belongs to
 //!   no group, so it bumps `bytes` but not `groups` or `frames`. A session counts
 //!   an egress datagram once the transport accepts it.
@@ -76,7 +80,18 @@
 //! * `sent_bytes` / `received_bytes` ([`Presence`]): cumulative payload bytes
 //!   this node sent to, or received from, the sessions and requests under a
 //!   label. Each session counts its own bytes, so a write touches no shared
-//!   row; a readout sums them.
+//!   row; a readout sums them. Sent bytes count as egress `bytes` do: once acknowledged.
+//! * `transmitted_bytes` ([`Presence`]): cumulative payload bytes sent, each counted once it
+//!   first went out on the wire rather than once acknowledged
+//!   ([`SendStream::unsent`](crate::transport::poll::SendStream::unsent)). Payload on a stream reset
+//!   before its acknowledgment still counts, payload still queued in the transport does not, and
+//!   a retransmit counts nothing, so over a window the `wire_tx` delta minus its delta is
+//!   transport overhead alone: framing, acknowledgments, control, and retransmits. Take deltas,
+//!   since a presence track rebases `wire_*` to its hold but not this. It is `None` on a readout
+//!   that sums a node too old to report it, since overhead from part of the sessions behind
+//!   `wire_tx` would read as overhead; take overhead only from a readout where it is `Some`.
+//!   Datagrams count in both as the transport takes them, and payload of a context no wire
+//!   counter reports, such as an HTTP request, counts only in `sent_bytes`.
 //! * `sessions_started` / `sessions_ended` ([`Presence`]): cumulative count of
 //!   sessions connected/disconnected under a label on this tier.
 //!   Driven by [`Handle::session`] (the [`Session`] context); a
@@ -102,9 +117,6 @@
 //!   from the same counters. Loss lands on the label and tier current when QUIC declares it,
 //!   so after a retag it need not be part of that row's `wire_tx`; summed over a node and a
 //!   window longer than a retag, lost bytes over `wire_tx` is the loss rate.
-//! * `routes_refused` ([`Presence`]): cumulative routes and claims that lite-07
-//!   sessions under the label forwarded and this node refused, each withdrawn while
-//!   the session stays open; [`Routes::refused`] splits it by reason.
 //! * `routes` ([`Presence`], [`Routes`]): what the label's lite-07 sessions did on
 //!   the route layer: route changes their peers caused and the broadcasts each
 //!   rewrote into the origin, DEAD and DRAIN withdrawals sent and received, refusals
@@ -113,6 +125,10 @@
 //!   announcements, or subscriptions, any one session under the label held
 //!   at once, to compare against what bounds them. A peak never
 //!   goes down; a rollup takes the largest rather than the sum.
+//!
+//! Beside the counters, [`Registry::report`] gives each side the moment it began
+//! holding the broadcast announced ([`Announced`]): its held announce guards last
+//! rose from none, so overlapping announcements keep one start.
 //!
 //! Counters are strictly monotonic (only `fetch_add`); a counter going
 //! backwards across reads means the underlying entry was garbage collected
@@ -174,7 +190,7 @@ use std::{
 use kio::Lock;
 use serde::{Deserialize, Serialize};
 
-use crate::{Path, Prefix, Prefixes, time::Instant, util::SendCell};
+use crate::{Path, Prefix, Prefixes, clock::Instant, util::SendCell};
 
 mod outcomes;
 mod routes;
@@ -207,7 +223,7 @@ pub(crate) struct Counters {
 	announced_bytes: AtomicU64,
 	subscriptions_started: AtomicU64,
 	subscriptions_ended: AtomicU64,
-	// Cumulative one-shot group fetches requested by a calling context. Counted
+	// Cumulative group fetches requested by a calling context. Counted
 	// once per coalesced fetch, at request time rather than on resolution; does
 	// not touch `subscriptions_started` or the viewer refcount.
 	fetches: AtomicU64,
@@ -223,6 +239,19 @@ pub(crate) struct Counters {
 	// Content the drift budget gave up on before delivery. Disjoint from the
 	// top-level payload counters, which count only what was handed over.
 	stale: ContentCounters,
+	// The announce guards held now and when the count last rose from zero, under one
+	// lock so a guard opening as the last one closes never splits them. Guards bump
+	// `announces_started`/`announces_ended` while holding it, so a readout under it
+	// sees counts and start agree. Only announce events and readouts take it, never
+	// the payload path.
+	held: Mutex<Held>,
+}
+
+/// The announce guards one side holds, and since when it has held any.
+#[derive(Default, Debug)]
+struct Held {
+	count: u64,
+	since: Option<kio::clock::Wall>,
 }
 
 /// Atomic backing for one [`Content`] readout.
@@ -289,6 +318,14 @@ impl Counters {
 			stale,
 		}
 	}
+
+	/// The counters and, while this side holds an announcement, when it began to, read
+	/// under the lock announce guards bump their counts in, so a start is reported
+	/// exactly when `announces_started > announces_ended`.
+	fn readout(&self) -> (Traffic, Option<kio::clock::Wall>) {
+		let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+		(self.snapshot(), held.since)
+	}
 }
 
 /// Payload-volume counters for content with the same delivery outcome.
@@ -354,10 +391,10 @@ impl SessionCounters {
 		let sessions_failed = self.sessions_failed.snapshot();
 		let sessions_ended = self.sessions_ended.load(Ordering::Acquire);
 		let sessions_started = self.sessions_started.load(Ordering::Relaxed);
-		let (sent_bytes, received_bytes, activity, empty) = {
+		let (payload, activity, empty) = {
 			let mut bytes = self.bytes();
-			let (sent, received, activity) = bytes.read(now);
-			(sent, received, activity, bytes.live.is_empty())
+			let (payload, activity) = bytes.read(now);
+			(payload, activity, bytes.live.is_empty())
 		};
 		let routes = self.routes.snapshot();
 		let mut presence = Presence {
@@ -366,11 +403,11 @@ impl SessionCounters {
 			requests: self.requests.load(Ordering::Relaxed),
 			sessions_started,
 			sessions_ended,
-			sent_bytes,
-			received_bytes,
+			sent_bytes: payload.sent,
+			received_bytes: payload.received,
+			transmitted_bytes: Some(payload.transmitted),
 			announces_peak: self.announces_peak.load(Ordering::Relaxed),
 			subscriptions_peak: self.subscriptions_peak.load(Ordering::Relaxed),
-			routes_refused: routes.refused.total(),
 			routes,
 			..Presence::default()
 		};
@@ -398,19 +435,47 @@ impl SessionCounters {
 #[derive(Default, Debug)]
 struct SessionBytes {
 	/// Bytes recorded here by sessions that have since ended or retagged away.
-	sent: u64,
-	received: u64,
+	folded: Payload,
 	/// The sessions recording here, keyed by identity so a retag leaves in constant time,
 	/// each with its counters as of when it arrived.
 	live: HashMap<usize, Arrival>,
+}
+
+/// A session's payload counters, or a sum of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Payload {
+	/// Acknowledged payload sent, [`Presence::sent_bytes`].
+	sent: u64,
+	/// Payload received, [`Presence::received_bytes`].
+	received: u64,
+	/// Payload sent at least once, [`Presence::transmitted_bytes`].
+	transmitted: u64,
+}
+
+impl Payload {
+	fn add(self, other: Self) -> Self {
+		Self {
+			sent: self.sent + other.sent,
+			received: self.received + other.received,
+			transmitted: self.transmitted + other.transmitted,
+		}
+	}
+
+	/// What was counted since `before`, which the counters never go below.
+	fn since(self, before: Self) -> Self {
+		Self {
+			sent: self.sent - before.sent,
+			received: self.received - before.received,
+			transmitted: self.transmitted - before.transmitted,
+		}
+	}
 }
 
 /// A session recording on a row, and its byte counters when it arrived there.
 #[derive(Debug)]
 struct Arrival {
 	traffic: Arc<SessionTraffic>,
-	sent: u64,
-	received: u64,
+	start: Payload,
 	sample: Sample,
 }
 
@@ -419,7 +484,7 @@ struct Arrival {
 #[derive(Clone, Copy, Debug)]
 struct Sample {
 	/// The counters as of the last readout, to notice payload moving between readouts.
-	seen: (u64, u64),
+	seen: Payload,
 	/// The first readout that saw the counters move since the one before it.
 	moved: Option<Instant>,
 }
@@ -431,41 +496,33 @@ impl SessionBytes {
 		Arc::as_ptr(traffic) as usize
 	}
 
-	/// Count `traffic` here from `(sent, received)` on, continuing `sample`.
-	fn join(&mut self, traffic: Arc<SessionTraffic>, (sent, received): (u64, u64), sample: Sample) {
-		self.live.insert(
-			Self::key(&traffic),
-			Arrival {
-				traffic,
-				sent,
-				received,
-				sample,
-			},
-		);
+	/// Count `traffic` here from `start` on, continuing `sample`.
+	fn join(&mut self, traffic: Arc<SessionTraffic>, start: Payload, sample: Sample) {
+		self.live
+			.insert(Self::key(&traffic), Arrival { traffic, start, sample });
 	}
 
 	/// Stop counting `traffic` here, keeping what it recorded so far, and return the
 	/// counters at that cut, where a concurrent write lands on one side of the single
 	/// load, with the session's sample for its next row.
-	fn leave(&mut self, traffic: &Arc<SessionTraffic>) -> ((u64, u64), Sample) {
-		let (sent, received) = traffic.load();
+	fn leave(&mut self, traffic: &Arc<SessionTraffic>) -> (Payload, Sample) {
+		let cut = traffic.load();
 		let arrival = self
 			.live
 			.remove(&Self::key(traffic))
 			.expect("a session is live on its current row");
-		self.sent += sent - arrival.sent;
-		self.received += received - arrival.received;
-		((sent, received), arrival.sample)
+		self.folded = self.folded.add(cut.since(arrival.start));
+		(cut, arrival.sample)
 	}
 
-	/// The row's `(sent, received)` totals and its connected sessions' [`Activity`] at `now`.
+	/// The row's payload totals and its connected sessions' [`Activity`] at `now`.
 	/// Folds in each session that no handle can write through anymore, since its count is final.
 	///
 	/// Every readout samples each session, so how precisely a move is dated depends on
 	/// how often the registry is read, by anyone.
-	fn read(&mut self, now: Instant) -> (u64, u64, Activity) {
-		let Self { sent, received, live } = self;
-		let (mut live_sent, mut live_received) = (0, 0);
+	fn read(&mut self, now: Instant) -> (Payload, Activity) {
+		let Self { folded, live } = self;
+		let mut live_total = Payload::default();
 		let mut activity = Activity::default();
 		live.retain(|_, arrival| {
 			// No Weak<SessionTraffic> exists, so a unique arrival cannot gain another writer.
@@ -474,29 +531,27 @@ impl SessionBytes {
 				// Pair with the last writer's Arc drop before loading its final relaxed counters.
 				fence(Ordering::Acquire);
 			}
-			let (now_sent, now_received) = arrival.traffic.load();
+			let current = arrival.traffic.load();
 			let sample = &mut arrival.sample;
-			if (now_sent, now_received) != sample.seen {
-				sample.seen = (now_sent, now_received);
+			// Activity follows delivered payload, not first transmissions.
+			if (current.sent, current.received) != (sample.seen.sent, sample.seen.received) {
 				sample.moved = Some(now);
 			}
+			sample.seen = current;
 			if arrival.traffic.connected.load(Ordering::Relaxed) {
 				match sample.moved {
 					Some(moved) if now.saturating_duration_since(moved) < Activity::WINDOW => activity.active += 1,
 					_ => activity.idle += 1,
 				}
 			}
-			let (delta_sent, delta_received) = (now_sent - arrival.sent, now_received - arrival.received);
-			if ended {
-				*sent += delta_sent;
-				*received += delta_received;
-			} else {
-				live_sent += delta_sent;
-				live_received += delta_received;
+			let delta = current.since(arrival.start);
+			match ended {
+				true => *folded = folded.add(delta),
+				false => live_total = live_total.add(delta),
 			}
 			!ended
 		});
-		(*sent + live_sent, *received + live_received, activity)
+		(folded.add(live_total), activity)
 	}
 }
 
@@ -528,7 +583,7 @@ pub struct Traffic {
 	pub subscriptions_started: u64,
 	/// Cumulative track-level subscriptions closed.
 	pub subscriptions_ended: u64,
-	/// Cumulative one-shot group fetches requested. Counted once per coalesced fetch
+	/// Cumulative group fetches requested. Counted once per coalesced fetch
 	/// when the fetch is issued, so one that resolves to `NotFound` still counts.
 	/// Separate from `subscriptions_started` and the viewer refcount. Fetched payload still
 	/// flows into `bytes`/`frames`/`groups`.
@@ -603,7 +658,7 @@ fn is_zero(value: &u64) -> bool {
 ///
 /// Like [`Traffic`], this is also the wire shape of one entry on a published
 /// sessions, presence, or totals track.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct Presence {
@@ -617,10 +672,18 @@ pub struct Presence {
 	pub sessions_started: u64,
 	/// Cumulative sessions disconnected.
 	pub sessions_ended: u64,
-	/// Cumulative payload bytes sent by sessions under this label.
+	/// Cumulative payload bytes sent by sessions under this label, each once the peer
+	/// acknowledged it.
 	pub sent_bytes: u64,
 	/// Cumulative payload bytes received by sessions under this label.
 	pub received_bytes: u64,
+	/// Cumulative payload bytes sent by sessions under this label, each once it first went out,
+	/// whether or not it then arrived, on sessions a wire counter reports. `None` when a readout
+	/// it sums lacks it, as from an older node; while `Some`, the `wire_tx` delta minus its delta
+	/// over a window is transport overhead.
+	// Absent from an older publisher's frame, which a field default keeps apart from zero.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub transmitted_bytes: Option<u64>,
 	/// The most broadcasts (moq-transport: namespaces) any one session has held announced
 	/// to us at once.
 	pub announces_peak: u64,
@@ -658,22 +721,54 @@ pub struct Presence {
 	/// Cumulative microseconds connections had data ready to send held back by the pacer.
 	#[serde(skip_serializing_if = "is_zero")]
 	pub pacing_blocked_us: u64,
-	/// Cumulative routes and claims a lite-07 session forwarded that this
-	/// node refused, withdrawing each and keeping the session: the total of
-	/// [`Routes::refused`].
-	pub routes_refused: u64,
 	/// What the label's lite-07 sessions did on the route layer.
 	// Most labels never route, so an all-zero readout stays off the wire; readers default it.
 	#[serde(skip_serializing_if = "Routes::is_zero")]
 	pub routes: Routes,
 }
 
+impl Default for Presence {
+	/// A readout of nothing, which counts every field, `transmitted_bytes` included, at zero.
+	fn default() -> Self {
+		Self {
+			sessions_refused: Default::default(),
+			sessions_failed: Default::default(),
+			requests: 0,
+			sessions_started: 0,
+			sessions_ended: 0,
+			sent_bytes: 0,
+			received_bytes: 0,
+			transmitted_bytes: Some(0),
+			announces_peak: 0,
+			subscriptions_peak: 0,
+			wire_tx: 0,
+			wire_rx: 0,
+			wire_lost: 0,
+			credit_stalls: 0,
+			credit_stalled_us: 0,
+			credit_held_readers_us: 0,
+			credit_held_evicted_us: 0,
+			cwnd_blocked_us: 0,
+			pacing_blocked_us: 0,
+			routes: Default::default(),
+		}
+	}
+}
+
 impl Presence {
 	/// How many fields [`Self::wire_mut`] returns.
-	pub const WIRE_FIELDS: usize = 9;
+	pub(crate) const WIRE_FIELDS: usize = 9;
+
+	/// Count the transport counters (`wire_*`, `credit_*`, `*_blocked_us`) from `start`'s
+	/// readings instead of from zero, leaving every other field as it is.
+	pub fn rebase_wire(&mut self, mut start: Presence) {
+		for (value, start) in self.wire_mut().into_iter().zip(start.wire_mut()) {
+			*value = value.saturating_sub(*start);
+		}
+	}
 
 	/// The fields summed from transports' [`crate::transport::Wire`] counters, in a fixed order.
-	pub fn wire_mut(&mut self) -> [&mut u64; Self::WIRE_FIELDS] {
+	pub(crate) fn wire_mut(&mut self) -> [&mut u64; Self::WIRE_FIELDS] {
 		[
 			&mut self.wire_tx,
 			&mut self.wire_rx,
@@ -687,7 +782,8 @@ impl Presence {
 		]
 	}
 
-	/// Fold another readout into this one. The peaks are per session, so they take the larger.
+	/// Fold another readout into this one. The peaks are per session, so they take the larger,
+	/// and `transmitted_bytes` is unknown once either side lacks it.
 	pub fn add(&mut self, other: Presence) {
 		self.sessions_refused.add(other.sessions_refused);
 		self.sessions_failed.add(other.sessions_failed);
@@ -705,9 +801,12 @@ impl Presence {
 		self.sessions_ended = self.sessions_ended.saturating_add(other.sessions_ended);
 		self.sent_bytes = self.sent_bytes.saturating_add(other.sent_bytes);
 		self.received_bytes = self.received_bytes.saturating_add(other.received_bytes);
+		self.transmitted_bytes = match (self.transmitted_bytes, other.transmitted_bytes) {
+			(Some(a), Some(b)) => Some(a.saturating_add(b)),
+			_ => None,
+		};
 		self.announces_peak = self.announces_peak.max(other.announces_peak);
 		self.subscriptions_peak = self.subscriptions_peak.max(other.subscriptions_peak);
-		self.routes_refused = self.routes_refused.saturating_add(other.routes_refused);
 		self.routes.add(other.routes);
 	}
 
@@ -976,9 +1075,25 @@ pub struct TrafficEntry {
 	pub publisher: Traffic,
 	/// Ingress counters (this node consuming from peers).
 	pub subscriber: Traffic,
+	/// When each side began holding the broadcast announced, while it does.
+	pub announced: Announced,
 	/// This is the entry's final readout: no guard holds it, so the registry
 	/// pruned it, and a later entry at the same key starts from zero.
 	pub closed: bool,
+}
+
+/// When each side of a [`TrafficEntry`] began holding its broadcast announced: the
+/// moment the side's held announcements last rose from none. `None` while the side
+/// holds none, so a broadcast unannounced and announced again starts over, while
+/// one whose announcements overlap (a publisher reconnecting before its old session
+/// closes) keeps its start.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Announced {
+	/// Egress: since when this node has announced the broadcast to a peer.
+	pub publisher: Option<kio::clock::Wall>,
+	/// Ingress: since when a peer has announced the broadcast to this node.
+	pub subscriber: Option<kio::clock::Wall>,
 }
 
 /// One `(tier, root, label)` row of a [`Report`].
@@ -1177,6 +1292,7 @@ impl Registry {
 			traffic: None,
 			side: Side::Publisher,
 			delegated: false,
+			group: false,
 		}
 	}
 
@@ -1302,13 +1418,17 @@ impl Registry {
 			let mut tiers = entry.tiers.lock().unwrap_or_else(PoisonError::into_inner);
 			tiers.retain(|tier, counters| {
 				let closed = free && Arc::strong_count(counters) == 1;
-				let publisher = counters.publisher.snapshot();
-				let subscriber = counters.subscriber.snapshot();
+				let (publisher, publisher_since) = counters.publisher.readout();
+				let (subscriber, subscriber_since) = counters.subscriber.readout();
 				report.traffic.push(TrafficEntry {
 					path: path.clone(),
 					tier: tier.clone(),
 					publisher,
 					subscriber,
+					announced: Announced {
+						publisher: publisher_since,
+						subscriber: subscriber_since,
+					},
 					closed,
 				});
 				if closed {
@@ -1471,10 +1591,10 @@ impl Handle {
 		});
 		if let Some(presence) = &presence {
 			let sample = Sample {
-				seen: (0, 0),
+				seen: Payload::default(),
 				moved: None,
 			};
-			presence.bytes().join(traffic.clone(), (0, 0), sample);
+			presence.bytes().join(traffic.clone(), Payload::default(), sample);
 		}
 		Session {
 			inner: Some(SendCell::new(Arc::new(SessionInner {
@@ -1678,13 +1798,21 @@ struct Current {
 struct SessionTraffic {
 	sent: AtomicU64,
 	received: AtomicU64,
+	transmitted: AtomicU64,
 	/// A connected session that has not ended: its [`Activity`] counts. Requests never set it.
 	connected: AtomicBool,
+	/// A wire counter reports this context's `wire_tx`, so `transmitted` pairs with it. Payload
+	/// with no wire behind it, such as an HTTP request's, never counts as transmitted.
+	wired: AtomicBool,
 }
 
 impl SessionTraffic {
-	fn load(&self) -> (u64, u64) {
-		(self.sent.load(Ordering::Relaxed), self.received.load(Ordering::Relaxed))
+	fn load(&self) -> Payload {
+		Payload {
+			sent: self.sent.load(Ordering::Relaxed),
+			received: self.received.load(Ordering::Relaxed),
+			transmitted: self.transmitted.load(Ordering::Relaxed),
+		}
 	}
 }
 
@@ -1715,6 +1843,7 @@ impl Session {
 		let Some(shared) = &inner.registry.shared else {
 			return Wire::default();
 		};
+		inner.traffic.wired.store(true, Ordering::Relaxed);
 		let source = Arc::new(WireInner {
 			session: inner.clone(),
 			counters,
@@ -1968,13 +2097,29 @@ impl Drop for SessionInner {
 
 /// Payload bump handle carried by the group and frame model handles. Cheap to
 /// clone (an `Option<Arc>` plus a `Side`); empty when the broadcast is untracked.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(crate) struct Meter {
 	counters: Option<Arc<TierCounters>>,
 	traffic: Option<Arc<SessionTraffic>>,
 	side: Side,
 	/// Set once a wire writer took over the payload counts, see [`Self::delegate`].
 	delegated: bool,
+	/// Set while the group this meter was handed over with has not counted yet; its first
+	/// counted frame clears it. Only the handle given the group holds it: a clone never counts
+	/// the group, so it counts once per handoff.
+	group: bool,
+}
+
+impl Clone for Meter {
+	fn clone(&self) -> Self {
+		Self {
+			counters: self.counters.clone(),
+			traffic: self.traffic.clone(),
+			side: self.side,
+			delegated: self.delegated,
+			group: false,
+		}
+	}
 }
 
 impl Meter {
@@ -1982,40 +2127,51 @@ impl Meter {
 		self.counters.as_ref().map(|c| self.side.counters(c))
 	}
 
-	/// The counters `frames` and `bytes` bump, none once the payload is [delegated](Self::delegate).
-	fn payload(&self) -> Option<&Counters> {
-		match self.delegated {
-			true => None,
-			false => self.counters(),
-		}
-	}
-
-	/// Hand the payload counts to the caller: this meter stops counting `frames` and `bytes`,
-	/// and the returned one counts them for a wire writer as the transport delivers them.
-	/// The rest (`groups`, `inflated`, `stale`) stays here.
+	/// Hand the payload counts to the caller: this meter stops counting `frames`, `bytes` and
+	/// its group, and the returned one counts them for a wire writer as the transport delivers
+	/// them, the group with its first delivered frame ([`Delivery`]). The rest (`inflated`,
+	/// `stale`) stays here.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn delegate(&mut self) -> Meter {
 		self.delegated = true;
+		self.group = false;
 		Meter {
 			delegated: false,
 			..self.clone()
 		}
 	}
 
-	/// Bump `groups` once (a group delivered/consumed on this side).
-	pub(crate) fn group(&self) {
+	/// This meter for a group handed over to a reader or written by a producer: the group
+	/// counts with the first frame it counts.
+	pub(crate) fn with_group(mut self) -> Self {
+		self.group = true;
+		self
+	}
+
+	/// Bump `groups` once, for a group whose first frame a wire stream delivered.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	fn group(&self) {
 		if let Some(counters) = self.counters() {
 			counters.groups.fetch_add(1, Ordering::Relaxed);
 		}
 	}
 
-	/// Bump `frames` by `n`.
-	pub(crate) fn frames(&self, n: u64) {
+	/// Bump `frames` by `n`, and `groups` by one if these are the first of its group. A reader
+	/// that counts its frames through a [`Bill`] still counts the group here, on its first read
+	/// frame, since a [`Bill`] sees no group boundary.
+	pub(crate) fn frames(&mut self, n: u64) {
 		if n == 0 {
 			return;
 		}
-		if let Some(counters) = self.payload() {
+		let group = std::mem::take(&mut self.group);
+		let Some(counters) = self.counters() else {
+			return;
+		};
+		if !self.delegated {
 			counters.frames.fetch_add(n, Ordering::Relaxed);
+		}
+		if group {
+			counters.groups.fetch_add(1, Ordering::Relaxed);
 		}
 	}
 
@@ -2029,6 +2185,7 @@ impl Meter {
 			counters.bytes.fetch_add(n, Ordering::Relaxed);
 		}
 		self.session_bytes(n);
+		self.transmitted(n);
 	}
 
 	/// Whether this meter attributes anything, i.e. the broadcast is tracked and the
@@ -2052,8 +2209,15 @@ impl Meter {
 		}
 	}
 
-	/// Bump `bytes` by `n`.
+	/// Bump `bytes` by `n`, transmitted at once when this side publishes.
 	pub(crate) fn bytes(&self, n: u64) {
+		self.delivered(n);
+		self.transmitted(n);
+	}
+
+	/// Bump `bytes` by `n` without counting them transmitted, for a [`Delivery`] that does so
+	/// apart.
+	fn delivered(&self, n: u64) {
 		if n == 0 || self.delegated {
 			return;
 		}
@@ -2063,6 +2227,7 @@ impl Meter {
 		self.session_bytes(n);
 	}
 
+	/// Count `n` payload bytes the session sent or received.
 	fn session_bytes(&self, n: u64) {
 		if let Some(traffic) = &self.traffic {
 			match self.side {
@@ -2072,20 +2237,39 @@ impl Meter {
 			.fetch_add(n, Ordering::Relaxed);
 		}
 	}
+
+	/// Count `n` payload bytes this publishing session put on the wire for the first time.
+	fn transmitted(&self, n: u64) {
+		if n == 0 || self.delegated || !matches!(self.side, Side::Publisher) {
+			return;
+		}
+		if let Some(traffic) = &self.traffic
+			&& traffic.wired.load(Ordering::Relaxed)
+		{
+			traffic.transmitted.fetch_add(n, Ordering::Relaxed);
+		}
+	}
 }
 
 /// The payload a wire stream carries, billed to a delegated [`Meter`] as the transport delivers
 /// it, so egress never counts bytes a reset or a lost session discarded.
 ///
-/// Offsets are the stream's. A frame's bytes count as they are delivered, and the frame once
-/// its last byte is.
+/// Offsets are the stream's. A frame's bytes count as they are delivered, the frame once its
+/// last byte is, and a group with its first frame on the stream, so a group reset before its
+/// first frame arrived counts nothing. Separately, the session's `transmitted_bytes` counts each
+/// byte once it first went out, delivered or not.
 #[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 pub(crate) struct Delivery {
 	meter: Meter,
-	/// Each frame not yet wholly delivered, oldest first: where its payload starts and ends.
-	frames: std::collections::VecDeque<(u64, u64)>,
+	/// Each frame not yet wholly delivered, oldest first: where its payload starts and ends,
+	/// and whether it is the first of its group on this stream.
+	frames: std::collections::VecDeque<(u64, u64, bool)>,
+	/// Whether the next frame is the first of a group.
+	opens: bool,
 	/// The stream offset billed through.
 	through: u64,
+	/// The stream offset counted as transmitted through, never behind `through`.
+	sent: u64,
 }
 
 #[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
@@ -2094,13 +2278,21 @@ impl Delivery {
 		Self {
 			meter,
 			frames: Default::default(),
+			opens: true,
 			through: 0,
+			sent: 0,
 		}
+	}
+
+	/// The next frame starts another group on the stream.
+	pub(crate) fn group(&mut self) {
+		self.opens = true;
 	}
 
 	/// A frame whose payload is the stream's `start..start + size`, after every earlier one.
 	pub(crate) fn frame(&mut self, start: u64, size: u64) {
-		self.frames.push_back((start, start + size));
+		self.frames
+			.push_back((start, start + size, std::mem::take(&mut self.opens)));
 	}
 
 	/// Whether a frame's payload the stream took before offset `written` waits on delivery.
@@ -2118,27 +2310,65 @@ impl Delivery {
 		self.frames
 			.iter()
 			.rev()
-			.find(|&&(_, end)| end <= through)
-			.is_some_and(|&(_, end)| end > after)
+			.find(|&&(_, end, _)| end <= through)
+			.is_some_and(|&(_, end, _)| end > after)
 	}
 
-	/// Bill the payload before stream offset `through`, which never goes back.
+	/// Bill the payload before stream offset `through`, which never goes back. Delivered bytes
+	/// went out, so they count as transmitted too.
 	pub(crate) fn deliver(&mut self, through: u64) {
 		if through <= self.through {
 			return;
 		}
+		self.transmit(through);
 		let (mut bytes, mut frames) = (0, 0);
-		while let Some(&(start, end)) = self.frames.front() {
+		while let Some(&(start, end, opens)) = self.frames.front() {
 			bytes += end.min(through).saturating_sub(start.max(self.through));
 			if end > through {
 				break;
 			}
 			frames += 1;
+			if opens {
+				self.meter.group();
+			}
 			self.frames.pop_front();
 		}
 		self.through = through;
 		self.meter.frames(frames);
-		self.meter.bytes(bytes);
+		self.meter.delivered(bytes);
+	}
+
+	/// Whether stream offset `written` falls strictly within a waiting frame's payload.
+	pub(crate) fn within(&self, written: u64) -> bool {
+		self.frames
+			.iter()
+			.rev()
+			.find(|&&(start, ..)| start < written)
+			.is_some_and(|&(_, end, _)| end > written)
+	}
+
+	/// Whether a frame's payload the stream took before offset `written` has yet to count as
+	/// transmitted.
+	pub(crate) fn untransmitted(&self, written: u64) -> bool {
+		self.sent < written && self.frames.back().is_some_and(|&(_, end, _)| end > self.sent)
+	}
+
+	/// Count the session's payload before stream offset `through` as transmitted, which never
+	/// goes back.
+	pub(crate) fn transmit(&mut self, through: u64) {
+		if through <= self.sent {
+			return;
+		}
+		// Frames wholly transmitted stay queued for their acknowledgment; skip them.
+		let first = self.frames.partition_point(|&(_, end, _)| end <= self.sent);
+		let bytes: u64 = self
+			.frames
+			.range(first..)
+			.take_while(|&&(start, ..)| start < through)
+			.map(|&(start, end, _)| end.min(through).saturating_sub(start.max(self.sent)))
+			.sum();
+		self.sent = through;
+		self.meter.transmitted(bytes);
 	}
 }
 
@@ -2163,7 +2393,7 @@ impl Bill {
 	/// Count one frame of `bytes` payload as delivered.
 	pub fn deliver(&self, bytes: u64) {
 		if let Some(scope) = &self.0 {
-			let meter = scope.meter();
+			let mut meter = scope.meter();
 			meter.frames(1);
 			meter.bytes(bytes);
 		}
@@ -2247,6 +2477,7 @@ impl Scope {
 			traffic,
 			side: self.side,
 			delegated: self.billed,
+			group: false,
 		}
 	}
 
@@ -2304,8 +2535,15 @@ impl Scope {
 		let counters = self.counters();
 		if let Some(counters) = &counters {
 			let counters = self.side.counters(counters);
+			let mut held = counters.held.lock().unwrap_or_else(PoisonError::into_inner);
 			counters.announces_started.fetch_add(1, Ordering::Relaxed);
 			counters.announced_bytes.fetch_add(len, Ordering::Relaxed);
+			if held.count == 0 {
+				// Wall time, not an instant mapped onto it: readers compare starts across
+				// nodes, and a mapping drifts by any suspend or clock step since it was fixed.
+				held.since = Some(kio::clock::wall());
+			}
+			held.count += 1;
 		}
 		Announce {
 			counters,
@@ -2354,6 +2592,11 @@ impl Drop for Announce {
 		if let Some(counters) = &self.counters {
 			let counters = self.side.counters(counters);
 			counters.announced_bytes.fetch_add(self.len, Ordering::Relaxed);
+			let mut held = counters.held.lock().unwrap_or_else(PoisonError::into_inner);
+			held.count -= 1;
+			if held.count == 0 {
+				held.since = None;
+			}
 			// Release pairs with the readout's Acquire load of `announces_ended`.
 			counters.announces_ended.fetch_add(1, Ordering::Release);
 		}
@@ -2361,1432 +2604,4 @@ impl Drop for Announce {
 }
 
 #[cfg(test)]
-mod tests {
-	use std::sync::{Arc, atomic::Ordering::Relaxed};
-
-	use super::*;
-
-	fn counters(sent: u64, received: u64) -> crate::transport::Wire {
-		let wire = crate::transport::Wire::new();
-		wire.set_sent_bytes(sent);
-		wire.set_received_bytes(received);
-		wire
-	}
-
-	#[test]
-	fn wire_deltas_follow_label_and_tier_changes() {
-		let registry = test_stats();
-		let old = Tier::new(crate::Path::from_static("old"));
-		let new = Tier::new(crate::Path::from_static("new"));
-		let session = registry
-			.tier(old.clone())
-			.session(SessionInfo::new(crate::Path::from_static("room")));
-		let bytes = counters(10, 20);
-		let _wire = session.wire(bytes.clone());
-		let report = drain(&registry);
-		assert_eq!(report.sessions.len(), 1);
-		assert_eq!(report.sessions[0].label.as_str(), "room");
-		assert_eq!(report.sessions[0].tier, old);
-		assert_eq!(
-			(report.sessions[0].presence.wire_tx, report.sessions[0].presence.wire_rx),
-			(10, 20)
-		);
-		bytes.set_sent_bytes(15);
-		bytes.set_received_bytes(27);
-		let ms = std::time::Duration::from_millis;
-		bytes.set_credit_stalls(2, ms(3));
-		bytes.set_credit_held(ms(4), ms(1));
-		bytes.set_lost_bytes(3);
-		bytes.set_congestion_blocked(ms(6), ms(2));
-		session.retag(new.clone(), crate::Path::from_static("hall"));
-		bytes.set_sent_bytes(25);
-		bytes.set_received_bytes(50);
-		bytes.set_credit_stalls(5, ms(10));
-		bytes.set_credit_held(ms(9), ms(3));
-		bytes.set_lost_bytes(4);
-		bytes.set_congestion_blocked(ms(11), ms(7));
-		let report = drain(&registry);
-		for (tier, label, expected, stalls, held, congestion) in [
-			(old, "room", (15, 27), (2, 3_000), (4_000, 1_000), (3, 6_000, 2_000)),
-			(new, "hall", (10, 23), (3, 7_000), (5_000, 2_000), (1, 5_000, 5_000)),
-		] {
-			let row = report
-				.sessions
-				.iter()
-				.find(|row| row.tier == tier && row.label.as_str() == label)
-				.unwrap();
-			assert_eq!((row.presence.wire_tx, row.presence.wire_rx), expected);
-			assert_eq!((row.presence.credit_stalls, row.presence.credit_stalled_us), stalls);
-			let presence = &row.presence;
-			assert_eq!((presence.credit_held_readers_us, presence.credit_held_evicted_us), held);
-			let blocked = (presence.wire_lost, presence.cwnd_blocked_us, presence.pacing_blocked_us);
-			assert_eq!(blocked, congestion);
-		}
-	}
-
-	#[test]
-	fn a_wire_counter_reset_never_lowers_presence() {
-		let registry = test_stats();
-		let session = registry
-			.tier(Tier::default())
-			.session(SessionInfo::new(crate::Path::from_static("room")));
-		let bytes = crate::transport::Wire::new();
-		let _wire = session.wire(bytes.clone());
-		for (reading, expected) in [((20, 30), (20, 30)), ((3, 4), (20, 30)), ((8, 10), (25, 36))] {
-			bytes.set_sent_bytes(reading.0);
-			bytes.set_received_bytes(reading.1);
-			let report = drain(&registry);
-			assert_eq!(
-				(report.sessions[0].presence.wire_tx, report.sessions[0].presence.wire_rx),
-				expected
-			);
-		}
-	}
-
-	#[test]
-	fn disabled_wire_collection_reports_nothing() {
-		let registry = Registry::disabled();
-		let session = registry
-			.tier(Tier::default())
-			.session(SessionInfo::new(crate::Path::from_static("root")));
-		let wire = session.wire(counters(5, 7));
-		assert!(drain(&registry).sessions.is_empty());
-		drop(wire);
-		assert!(drain(&registry).sessions.is_empty());
-	}
-
-	#[test]
-	fn wire_guards_hold_the_session_until_the_final_reading() {
-		let registry = test_stats();
-		let session = registry
-			.tier(Tier::default())
-			.session(SessionInfo::new(crate::Path::from_static("room")));
-		let wire = session.wire(counters(19, 23));
-		drop(session);
-		assert_eq!(drain(&registry).sessions[0].presence.active(), 1);
-		drop(wire);
-		let report = drain(&registry);
-		assert!(report.sessions[0].closed);
-		assert_eq!(report.sessions[0].presence.active(), 0);
-		assert_eq!(
-			(report.sessions[0].presence.wire_tx, report.sessions[0].presence.wire_rx),
-			(19, 23)
-		);
-	}
-
-	/// A source's counts, which nothing pushes, are pulled by each report, by a retag so the
-	/// old row keeps what came before it, and by the guard's drop for the final reading.
-	#[test]
-	fn a_wire_source_is_read_on_each_report_retag_and_close() {
-		struct Kernel(Arc<std::sync::atomic::AtomicU64>);
-		impl crate::transport::WireSource for Kernel {
-			fn refresh(&self, wire: &crate::transport::Wire) {
-				let sent = self.0.load(Relaxed);
-				wire.set_sent_bytes(sent);
-				wire.set_received_bytes(2 * sent);
-			}
-		}
-
-		let registry = test_stats();
-		let session = registry
-			.tier(Tier::default())
-			.session(SessionInfo::new(crate::Path::from_static("old")));
-		let kernel = Arc::new(std::sync::atomic::AtomicU64::new(5));
-		let wire = session.wire(crate::transport::Wire::from_source(Kernel(kernel.clone())));
-		let row = |report: &Report, label: &str| {
-			let row = report.sessions.iter().find(|row| row.label.as_str() == label).unwrap();
-			(row.presence.wire_tx, row.presence.wire_rx)
-		};
-		assert_eq!(row(&drain(&registry), "old"), (5, 10));
-		kernel.store(9, Relaxed);
-		assert_eq!(row(&drain(&registry), "old"), (9, 18));
-
-		kernel.store(12, Relaxed);
-		session.retag(Tier::default(), crate::Path::from_static("new"));
-		kernel.store(20, Relaxed);
-		let report = drain(&registry);
-		assert_eq!(row(&report, "old"), (12, 24));
-		assert_eq!(row(&report, "new"), (8, 16));
-
-		kernel.store(21, Relaxed);
-		drop(wire);
-		assert_eq!(row(&drain(&registry), "new"), (9, 18));
-	}
-
-	#[test]
-	fn presence_wire_fields_survive_serialization() {
-		let value: Presence = serde_json::from_str(r#"{"wire_tx":71,"wire_rx":29}"#).unwrap();
-		let output = serde_json::to_value(value).unwrap();
-		assert_eq!(output["wire_tx"], 71);
-		assert_eq!(output["wire_rx"], 29);
-	}
-
-	/// A label that never routed writes no `routes` and reads back as zeros, and one count
-	/// writes the whole readout.
-	#[test]
-	fn presence_routes_stay_off_the_wire_until_counted() {
-		let mut presence = Presence::default();
-		let output = serde_json::to_value(presence).unwrap();
-		assert!(output.get("routes").is_none(), "{output}");
-		assert_eq!(serde_json::from_value::<Presence>(output).unwrap(), presence);
-
-		presence.routes.closed.other = 1;
-		let output = serde_json::to_value(presence).unwrap();
-		assert_eq!(output["routes"]["closed"]["other"], 1);
-		assert_eq!(output["routes"]["changed"], 0);
-		assert_eq!(serde_json::from_value::<Presence>(output).unwrap(), presence);
-	}
-
-	/// A zero credit counter stays off the wire and reads back as zero; a nonzero one is written.
-	#[test]
-	fn presence_credit_counters_stay_off_the_wire_while_zero() {
-		let mut presence = Presence::default();
-		let output = serde_json::to_value(presence).unwrap();
-		for key in [
-			"credit_stalls",
-			"credit_stalled_us",
-			"credit_held_readers_us",
-			"credit_held_evicted_us",
-			"wire_lost",
-			"cwnd_blocked_us",
-			"pacing_blocked_us",
-		] {
-			assert!(output.get(key).is_none(), "{output}");
-		}
-		assert_eq!(serde_json::from_value::<Presence>(output).unwrap(), presence);
-
-		presence.credit_held_evicted_us = 5;
-		let output = serde_json::to_value(presence).unwrap();
-		assert_eq!(output["credit_held_evicted_us"], 5);
-		assert!(output.get("credit_stalls").is_none(), "{output}");
-		assert_eq!(serde_json::from_value::<Presence>(output).unwrap(), presence);
-	}
-
-	#[test]
-	fn outcomes_survive_clones_tier_changes_and_pruning() {
-		let stats = test_stats();
-		let handle = stats.tier(Tier::new(crate::Path::from_static("gateway")));
-		handle.refuse(Refusal::new(crate::Path::from_static("root"), RefusalKind::Forbidden));
-		let session = handle.session(SessionInfo::new(crate::Path::from_static("root")));
-		let clone = session.clone();
-		session.retag(
-			Tier::new(crate::Path::from_static("next")),
-			crate::Path::from_static("root"),
-		);
-		// A reconnect's later end replaces an earlier one.
-		clone.end(&crate::Error::Transport("lost".into()));
-		session.end(&crate::Error::IdleTimeout);
-		drop(clone);
-		drop(session);
-		let before = stats.snapshot();
-		let gateway = before
-			.sessions()
-			.into_iter()
-			.find(|(tier, _)| tier.as_str() == "gateway")
-			.unwrap()
-			.1;
-		assert_eq!(gateway.sessions_refused.forbidden, 1);
-		assert_eq!(gateway.sessions_failed, Failures::default());
-		let next = before
-			.sessions()
-			.into_iter()
-			.find(|(tier, _)| tier.as_str() == "next")
-			.unwrap()
-			.1;
-		assert_eq!(next.sessions_failed.idle_timeout, 1);
-		assert_eq!(next.sessions_failed.transport, 0);
-		assert_eq!(next.active(), 0);
-		drain(&stats);
-		let after = stats.snapshot();
-		assert_eq!(before.sessions(), after.sessions(), "retirement keeps outcomes once");
-		let disabled = Registry::disabled();
-		disabled
-			.tier(Tier::default())
-			.refuse(Refusal::new(crate::Path::from_static("root"), RefusalKind::Refused));
-		disabled
-			.tier(Tier::default())
-			.session(SessionInfo::new(crate::Path::from_static("root")))
-			.end(&crate::Error::Expired);
-		assert!(disabled.snapshot().sessions().is_empty());
-	}
-
-	#[test]
-	fn outcome_wire_fields_default_and_roundtrip_without_changing_live_count() {
-		let old: Presence = serde_json::from_str(r#"{"sessions_started":4,"sessions_ended":2}"#).unwrap();
-		assert_eq!(old.sessions_refused, Refusals::default());
-		assert_eq!(old.sessions_failed, Failures::default());
-		let mut current = old;
-		current.sessions_refused.request = 3;
-		current.sessions_failed.expired = 1;
-		assert_eq!(current.active(), 2);
-		assert_eq!(
-			serde_json::from_str::<Presence>(&serde_json::to_string(&current).unwrap()).unwrap(),
-			current
-		);
-		let mut sum = current;
-		sum.add(current);
-		assert_eq!(sum.sessions_refused.request, 6);
-		assert_eq!(sum.sessions_failed.expired, 2);
-	}
-
-	#[test]
-	fn default_tier_has_empty_label() {
-		let tier = Tier::default();
-		assert_eq!(tier.as_str(), "");
-		assert_eq!(tier.to_string(), "");
-	}
-
-	/// Counters for `(path, tier)`, creating the tier slot if absent.
-	fn tier_counters(stats: &Registry, path: &str, tier: &Tier) -> Arc<TierCounters> {
-		stats
-			.shared()
-			.entries
-			.lock()
-			.get(&crate::Path::try_from(path.to_string()).unwrap())
-			.expect("entry")
-			.tier(tier)
-	}
-
-	/// The [`Presence`] for `(tier, label)`, or `None` if absent.
-	fn session_snapshot(stats: &Registry, tier: &Tier, label: &str) -> Option<Presence> {
-		stats.shared().sessions.lock().get(tier).and_then(|labels| {
-			labels
-				.get(&(crate::Path::empty(), crate::Path::try_from(label.to_string()).unwrap()))
-				.map(|c| c.snapshot(Instant::ZERO).0)
-		})
-	}
-
-	fn test_stats() -> Registry {
-		Registry::new(Config::new().with_exclude(".stats".parse().unwrap()))
-	}
-
-	#[test]
-	fn default_and_named_tiers_are_independent() {
-		let stats = test_stats();
-		let default = stats
-			.tier(Tier::default())
-			.session(SessionInfo::new(crate::Path::from_static("root")));
-		let regional = stats
-			.tier(Tier::new(crate::Path::from_static("region/sjc")))
-			.session(SessionInfo::new(crate::Path::from_static("root")));
-
-		default.egress(crate::Path::from_static("demo/bbb")).meter().bytes(100);
-		regional.ingress(crate::Path::from_static("demo/bbb")).meter().bytes(7);
-
-		let default_counters = tier_counters(&stats, "demo/bbb", &Tier::default());
-		let regional_counters = tier_counters(&stats, "demo/bbb", &Tier::new(crate::Path::from_static("region/sjc")));
-		assert_eq!(default_counters.publisher.bytes.load(Relaxed), 100);
-		assert_eq!(default_counters.subscriber.bytes.load(Relaxed), 0);
-		assert_eq!(regional_counters.publisher.bytes.load(Relaxed), 0);
-		assert_eq!(regional_counters.subscriber.bytes.load(Relaxed), 7);
-	}
-
-	/// Each label's sessions row carries the most any one of its sessions held against each
-	/// cap, which a slot released does not lower and a rollup does not sum.
-	#[test]
-	#[cfg(feature = "async")]
-	fn sessions_report_their_peaks_against_the_caps() {
-		use crate::session::Slots;
-
-		let stats = test_stats();
-		let tier = stats.tier(Tier::default());
-		let (s1, s2) = (
-			tier.session(SessionInfo::new(crate::Path::from_static("acme"))),
-			tier.session(SessionInfo::new(crate::Path::from_static("acme"))),
-		);
-		let announces = Slots::new(10).with_stats(&s1, Cap::Announces);
-		let subscriptions = Slots::new(10).with_stats(&s2, Cap::Subscriptions);
-		let other = Slots::new(10).with_stats(&s2, Cap::Announces);
-
-		let held: Vec<_> = (0..3).map(|_| announces.acquire().unwrap()).collect();
-		drop(held);
-		let _one = announces.acquire().unwrap();
-		let _subs: Vec<_> = (0..5).map(|_| subscriptions.acquire().unwrap()).collect();
-		let _two: Vec<_> = (0..2).map(|_| other.acquire().unwrap()).collect();
-
-		let (_, presence) = stats
-			.snapshot()
-			.sessions()
-			.into_iter()
-			.find(|(t, _)| *t == Tier::default())
-			.expect("sessions row");
-		assert_eq!(presence.announces_peak, 3, "the peak of one session, not the sum");
-		assert_eq!(presence.subscriptions_peak, 5);
-
-		let json = serde_json::to_string(&presence).unwrap();
-		assert_eq!(serde_json::from_str::<Presence>(&json).unwrap(), presence);
-	}
-
-	/// A session moving tiers brings the slots it still holds to the new tier's peak, but
-	/// not the old tier's history.
-	#[test]
-	#[cfg(feature = "async")]
-	fn a_tier_change_carries_the_slots_still_held() {
-		use crate::session::Slots;
-
-		let stats = test_stats();
-		let session = stats
-			.tier(Tier::default())
-			.session(SessionInfo::new(crate::Path::from_static("acme")));
-		let subscriptions = Slots::new(10).with_stats(&session, Cap::Subscriptions);
-		let mut held: Vec<_> = (0..5).map(|_| subscriptions.acquire().unwrap()).collect();
-		held.truncate(3);
-
-		let gold = Tier::new(crate::Path::from_static("gold"));
-		session.retag(gold.clone(), crate::Path::from_static("acme"));
-
-		let peak = |tier: &Tier| {
-			let (_, presence) = stats
-				.snapshot()
-				.sessions()
-				.into_iter()
-				.find(|(t, _)| t == tier)
-				.expect("sessions row");
-			presence.subscriptions_peak
-		};
-		assert_eq!(peak(&Tier::default()), 5);
-		assert_eq!(peak(&gold), 3, "the new tier sees what is still held");
-	}
-
-	#[test]
-	fn snapshot_rolls_up_by_tier_role_and_sessions() {
-		let stats = test_stats();
-		let default = stats.tier(Tier::default());
-		let regional = stats.tier(Tier::new(crate::Path::from_static("region/sjc")));
-
-		// Two default-tier sessions under one label, one regional; presence sums them.
-		let s1 = default.session(SessionInfo::new(crate::Path::from_static("acme")));
-		let _s2 = default.session(SessionInfo::new(crate::Path::from_static("acme")));
-		let s3 = regional.session(SessionInfo::new(crate::Path::from_static("peer")));
-
-		// Default-tier egress across two broadcasts; the snapshot sums them.
-		{
-			let m = s1.egress(crate::Path::from_static("demo/aaa")).meter();
-			m.bytes(100);
-			m.frames(1);
-			m.group();
-		}
-		s1.egress(crate::Path::from_static("demo/bbb")).meter().bytes(50);
-		// Regional ingress on a different tier/role stays isolated.
-		s3.ingress(crate::Path::from_static("demo/aaa")).meter().bytes(7);
-
-		let snap = stats.snapshot();
-
-		let slot = |tier, role| {
-			snap.traffic()
-				.into_iter()
-				.find(|(t, r, _)| *t == tier && *r == role)
-				.map(|(_, _, c)| c)
-				.expect("row present")
-		};
-
-		let default_publisher = slot(Tier::default(), Role::Publisher);
-		assert_eq!(
-			default_publisher.bytes, 150,
-			"default egress bytes sum across broadcasts"
-		);
-		assert_eq!(default_publisher.frames, 1);
-		assert_eq!(default_publisher.groups, 1);
-
-		let regional_subscriber = slot(Tier::new(crate::Path::from_static("region/sjc")), Role::Subscriber);
-		assert_eq!(regional_subscriber.bytes, 7, "regional ingress isolated by tier/role");
-		assert_eq!(slot(Tier::default(), Role::Subscriber).bytes, 0);
-		assert_eq!(
-			slot(Tier::new(crate::Path::from_static("region/sjc")), Role::Publisher).bytes,
-			0
-		);
-
-		let sessions = |tier| {
-			snap.sessions()
-				.into_iter()
-				.find(|(t, _)| *t == tier)
-				.map(|(_, s)| s)
-				.expect("tier present")
-		};
-		let default_sessions = sessions(Tier::default());
-		assert_eq!(
-			default_sessions.sessions_started, 2,
-			"two default-tier sessions under one label"
-		);
-		assert_eq!(default_sessions.sessions_ended, 0, "guards still held");
-		assert_eq!(
-			sessions(Tier::new(crate::Path::from_static("region/sjc"))).sessions_started,
-			1
-		);
-	}
-
-	fn drain(stats: &Registry) -> Report {
-		let mut report = Report::default();
-		stats.report(&mut report, crate::time::Instant::now());
-		report
-	}
-
-	#[test]
-	fn report_reuses_capacity() {
-		// A reused report is cleared, not appended to, and keeps its buffers.
-		let stats = test_stats();
-		let ctx = stats
-			.tier(Tier::default())
-			.session(SessionInfo::new(crate::Path::from_static("root")));
-		let _scopes: Vec<_> = (0..8)
-			.map(|i| ctx.egress(crate::Path::new(format!("b/{i}").as_str()).unwrap()))
-			.collect();
-
-		let mut report = Report::default();
-		stats.report(&mut report, crate::time::Instant::now());
-		assert_eq!(report.traffic.len(), 8);
-		assert_eq!(report.sessions.len(), 1);
-		let (traffic, sessions) = (report.traffic.as_ptr(), report.sessions.as_ptr());
-
-		stats.report(&mut report, crate::time::Instant::now());
-		assert_eq!(report.traffic.len(), 8, "refilled, not appended");
-		assert_eq!(report.sessions.len(), 1);
-		assert_eq!(report.traffic.as_ptr(), traffic, "traffic buffer reused");
-		assert_eq!(report.sessions.as_ptr(), sessions, "sessions buffer reused");
-	}
-
-	#[test]
-	fn report_returns_detail_and_prunes() {
-		// report() surfaces per-broadcast rows while a guard is held, keeps the
-		// entry across drains while live, and prunes it on the first drain
-		// after the last guard drops (returning the final values that once).
-		let stats = test_stats();
-		let key = crate::Path::from_static("foo/bar");
-		let ctx = stats
-			.tier(Tier::default())
-			.session(SessionInfo::new(crate::Path::from_static("root")));
-		let scope = ctx.egress(crate::Path::from_static("foo/bar"));
-		let sub = scope.subscribe();
-		scope.meter().bytes(42);
-
-		let report = drain(&stats);
-		let row = report
-			.traffic
-			.iter()
-			.find(|row| row.path == key)
-			.expect("live entry present");
-		assert_eq!(row.publisher.bytes, 42);
-		assert_eq!(row.publisher.subscriptions_started, 1);
-		assert!(!row.publisher.is_idle(), "subscription guard still open");
-		assert!(!row.closed, "a held entry is not final");
-		assert!(
-			stats.shared().entries.lock().contains_key(&key),
-			"live entry kept across drains"
-		);
-
-		drop(sub);
-		drop(scope);
-
-		// The drain after the last guard drops still returns the final values,
-		// then prunes the entry.
-		let report = drain(&stats);
-		let row = report
-			.traffic
-			.iter()
-			.find(|row| row.path == key)
-			.expect("closing values still reported once");
-		assert_eq!(row.publisher.subscriptions_ended, 1);
-		assert!(row.publisher.is_idle());
-		assert!(row.closed, "the closing readout is marked final");
-		assert!(
-			!stats.shared().entries.lock().contains_key(&key),
-			"fully-closed entry pruned"
-		);
-		assert!(drain(&stats).traffic.is_empty(), "nothing left after the prune");
-	}
-
-	#[test]
-	fn report_keeps_idle_but_announced_entry() {
-		// A broadcast with a live announce guard but no traffic must stay in
-		// the registry indefinitely: announces_started != announces_ended means a
-		// subscription could still begin at any moment.
-		let stats = test_stats();
-		let key = crate::Path::from_static("foo/bar");
-		let ctx = stats
-			.tier(Tier::default())
-			.session(SessionInfo::new(crate::Path::from_static("root")));
-		let scope = ctx.egress(crate::Path::from_static("foo/bar"));
-		let guard = scope.announce();
-
-		for _ in 0..3 {
-			let report = drain(&stats);
-			assert!(
-				report.traffic.iter().any(|row| row.path == key),
-				"announced-but-idle broadcast stays while the guard is held"
-			);
-		}
-
-		drop(guard);
-		drop(scope);
-		let report = drain(&stats);
-		let row = report.traffic.iter().find(|row| row.path == key).expect("final report");
-		assert!(row.publisher.is_idle());
-		assert!(!stats.shared().entries.lock().contains_key(&key));
-	}
-
-	#[test]
-	fn report_prunes_empty_session_labels() {
-		// Once the last session under a label disconnects, the label leaves the
-		// registry on the drain that reports its final gauge.
-		let stats = test_stats();
-		let session = stats
-			.tier(Tier::default())
-			.session(SessionInfo::new(crate::Path::from_static("acme")));
-
-		let report = drain(&stats);
-		let row = report
-			.sessions
-			.iter()
-			.find(|row| row.label.as_str() == "acme")
-			.expect("root present");
-		assert_eq!(row.presence.active(), 1);
-		assert!(!row.closed);
-
-		drop(session);
-		let report = drain(&stats);
-		let row = report
-			.sessions
-			.iter()
-			.find(|row| row.label.as_str() == "acme")
-			.expect("final gauge reported once");
-		assert_eq!(row.presence.active(), 0);
-		assert!(row.closed, "the final gauge is marked closed");
-		assert!(drain(&stats).sessions.is_empty(), "root pruned after the last drain");
-		assert!(session_snapshot(&stats, &Tier::default(), "acme").is_none());
-	}
-
-	#[test]
-	fn control_body_totals_follow_retags_and_survive_retirement() {
-		let registry = Registry::new(Default::default());
-		let first = Tier::new(crate::Path::from_static("internal"));
-		let second = Tier::new(crate::Path::from_static("edge"));
-		let context = registry
-			.tier(first.clone())
-			.session(SessionInfo::new(crate::Path::from_static("")));
-		context.control(Message::Announce, 17, false);
-		context.retag(second.clone(), crate::Path::from_static(""));
-		context.control(Message::TrackInfo, 23, true);
-		let expected = vec![
-			(
-				second,
-				Message::TrackInfo,
-				Totals {
-					rx: 23,
-					rx_messages: 1,
-					..Default::default()
-				},
-			),
-			(
-				first,
-				Message::Announce,
-				Totals {
-					tx: 17,
-					tx_messages: 1,
-					..Default::default()
-				},
-			),
-		];
-		assert_eq!(registry.snapshot().control(), expected);
-		drop(context);
-		registry.report(&mut Report::default(), crate::time::Instant::now());
-		assert_eq!(registry.snapshot().control(), expected);
-		assert_eq!(registry.snapshot().control(), expected, "scrapes do not drain totals");
-	}
-
-	#[test]
-	fn snapshot_preserves_retired_counters() {
-		let stats = test_stats();
-		let tier = Tier::default();
-		let live = stats
-			.tier(tier.clone())
-			.session(SessionInfo::new(crate::Path::from_static("live")));
-		let scope = live.egress(crate::Path::from_static("live/video"));
-		let _live_sub = scope.subscribe();
-		for _ in 0..2 {
-			let session = stats
-				.tier(tier.clone())
-				.session(SessionInfo::new(crate::Path::from_static("retired")));
-			let scope = session.egress(crate::Path::from_static("retired/video"));
-			let sub = scope.subscribe();
-			scope.meter().bytes(100);
-			drop(sub);
-			drop(scope);
-			drop(session);
-			let before = stats.snapshot();
-			drain(&stats);
-			assert_eq!(stats.snapshot(), before, "pruning must not reset host counters");
-		}
-		let snap = stats.snapshot();
-		let traffic = snap
-			.traffic()
-			.into_iter()
-			.find(|(_, role, _)| *role == Role::Publisher)
-			.unwrap()
-			.2;
-		assert_eq!(traffic.bytes, 200);
-		assert_eq!(traffic.subscriptions_started, 3);
-		assert_eq!(traffic.subscriptions_ended, 2);
-		let sessions = snap.sessions().into_iter().find(|(label, _)| label == &tier).unwrap().1;
-		assert_eq!(sessions.sessions_started, 3);
-		assert_eq!(sessions.sessions_ended, 2);
-		assert_eq!(stats.shared().entries.lock().len(), 1, "retired paths are still pruned");
-		assert_eq!(
-			stats.shared().sessions.lock()[&tier].len(),
-			1,
-			"retired labels are still pruned"
-		);
-		let retired = stats.shared().retired.lock();
-		assert_eq!(retired.traffic.len(), 1, "retain only a total per tier");
-		assert_eq!(retired.sessions.len(), 1);
-	}
-
-	#[test]
-	fn snapshot_and_report_transfer_counters_once() {
-		let stats = test_stats();
-		let worker_stats = stats.clone();
-		let worker = std::thread::spawn(move || {
-			for i in 0..256 {
-				let path = format!("root/{i}");
-				let session = worker_stats
-					.tier(Tier::default())
-					.session(SessionInfo::new(crate::Path::new(path.as_str()).unwrap()));
-				session
-					.ingress(crate::Path::new(path.as_str()).unwrap())
-					.meter()
-					.bytes(1);
-				drop(session);
-				drain(&worker_stats);
-			}
-		});
-		let mut previous = 0;
-		let mut previous_received = 0;
-		while !worker.is_finished() {
-			let snap = stats.snapshot();
-			let received = snap.sessions().iter().map(|(_, row)| row.received_bytes).sum::<u64>();
-			assert!(
-				received >= previous_received,
-				"retiring a session must retain its final payload bytes"
-			);
-			assert!(received <= 256);
-			previous_received = received;
-			let bytes: u64 = snap.traffic().iter().map(|(_, _, traffic)| traffic.bytes).sum();
-			assert!(
-				bytes >= previous,
-				"retiring an entry must not double-count or lose its bytes"
-			);
-			assert!(bytes <= 256);
-			previous = bytes;
-		}
-		worker.join().unwrap();
-		let snap = stats.snapshot();
-		assert_eq!(
-			snap.traffic().iter().map(|(_, _, traffic)| traffic.bytes).sum::<u64>(),
-			256
-		);
-		assert_eq!(snap.sessions()[0].1.sessions_started, 256);
-		assert_eq!(snap.sessions()[0].1.sessions_ended, 256);
-		assert_eq!(snap.sessions()[0].1.received_bytes, 256);
-		assert!(stats.shared().entries.lock().is_empty());
-		assert!(stats.shared().sessions.lock().is_empty());
-		let retired = stats.shared().retired.lock();
-		assert_eq!(retired.traffic.len(), 1);
-		assert_eq!(retired.sessions.len(), 1);
-	}
-
-	#[test]
-	fn paths_under_exclude_are_no_op() {
-		// Our own stats broadcasts (and any sibling category under the same
-		// prefix) must not feed back into the registry.
-		let stats = test_stats();
-		let ctx = stats
-			.tier(Tier::default())
-			.session(SessionInfo::new(crate::Path::from_static("root")));
-		let scope = ctx.egress(crate::Path::from_static(".stats/node/sjc"));
-		scope.meter().bytes(100);
-		let _guard = scope.announce();
-		let _sub = scope.subscribe();
-		assert!(stats.shared().entries.lock().is_empty());
-	}
-
-	#[test]
-	fn disabled_stats_are_noop() {
-		// A disabled registry allocates no shared state; every handle is empty
-		// and bumps are dropped.
-		let stats = Registry::default();
-		assert!(stats.shared.is_none());
-		let ctx = stats
-			.tier(Tier::default())
-			.session(SessionInfo::new(crate::Path::from_static("root")));
-		let scope = ctx.egress(crate::Path::from_static("demo/bbb"));
-		scope.meter().bytes(100);
-		let _guard = scope.announce();
-		let _sub = scope.subscribe();
-		assert!(drain(&stats).traffic.is_empty());
-		assert!(stats.snapshot().traffic().is_empty());
-	}
-
-	#[test]
-	fn session_counts_by_label() {
-		// session() counts connected sessions per label, independent of any
-		// broadcast: open bumps `sessions_started`, drop bumps `sessions_ended`.
-		let stats = test_stats();
-		let ext = stats.tier(Tier::default());
-
-		let snap = |label: &str| {
-			session_snapshot(&stats, &Tier::default(), label).map(|p| (p.sessions_started, p.sessions_ended))
-		};
-
-		let a1 = ext.session(SessionInfo::new(crate::Path::from_static("acme")));
-		let a2 = ext.session(SessionInfo::new(crate::Path::from_static("acme")));
-		let b1 = ext.session(SessionInfo::new(crate::Path::from_static("globex")));
-		assert_eq!(snap("acme"), Some((2, 0)), "two sessions under one label");
-		assert_eq!(snap("globex"), Some((1, 0)), "a distinct label is counted separately");
-
-		drop(a1);
-		assert_eq!(snap("acme"), Some((2, 1)));
-		drop(a2);
-		drop(b1);
-		assert_eq!(snap("acme"), Some((2, 2)));
-		assert_eq!(snap("globex"), Some((1, 1)));
-	}
-
-	#[test]
-	fn traffic_parses_with_missing_and_unknown_fields() {
-		// Wire forward/backward compat: a frame entry from an older publisher
-		// (missing fields) or a newer one (extra fields) must still parse.
-		let old: Traffic = serde_json::from_str(r#"{"announces_started":1,"bytes":5}"#).expect("older shape parses");
-		assert_eq!(old.announces_started, 1);
-		assert_eq!(old.bytes, 5);
-		assert_eq!(old.announced_bytes, 0, "missing fields default to zero");
-
-		let new: Traffic = serde_json::from_str(r#"{"announces_started":1,"announces_ended":1,"future_counter":9}"#)
-			.expect("newer shape parses");
-		assert!(new.is_idle());
-	}
-
-	#[test]
-	fn snapshot_reads_ended_before_started() {
-		// Reading ended counters before their started counterparts is the
-		// guarantee that a readout never shows ended > started under concurrent
-		// bumps. This unit-test pins the ordering at the source level so a
-		// future refactor that re-orders the loads trips the test.
-		let src = include_str!("stats.rs");
-		// Find the body of `impl Counters { fn snapshot(...) ... }` and
-		// check the line order.
-		let body_start = src.find("fn snapshot(&self) -> Traffic").expect("snapshot fn present");
-		let body = &src[body_start..];
-		let body = &body[..body.find("\n\t}\n").expect("snapshot fn end")];
-		let ended_pos = body.find("self.announces_ended.load").expect("announces_ended load");
-		let started_pos = body
-			.find("self.announces_started.load")
-			.expect("announces_started load");
-		assert!(
-			ended_pos < started_pos,
-			"announces_ended must be loaded before announces_started; reversing breaks the started>=ended invariant",
-		);
-		let subs_ended_pos = body
-			.find("self.subscriptions_ended.load")
-			.expect("subscriptions_ended load");
-		let subs_pos = body
-			.find("self.subscriptions_started.load")
-			.expect("subscriptions_started load");
-		assert!(
-			subs_ended_pos < subs_pos,
-			"subscriptions_ended must be loaded before subscriptions_started",
-		);
-		let bcast_ended_pos = body.find("self.broadcasts_ended.load").expect("broadcasts_ended load");
-		let bcast_pos = body
-			.find("self.broadcasts_started.load")
-			.expect("broadcasts_started load");
-		assert!(
-			bcast_ended_pos < bcast_pos,
-			"broadcasts_ended must be loaded before broadcasts_started",
-		);
-	}
-
-	#[test]
-	fn context_presence_closes_on_last_clone() {
-		// The reshaped Session context bumps `sessions_started` once at creation and
-		// `sessions_ended` only when the last clone drops.
-		let stats = test_stats();
-		let snap = |label: &str| {
-			session_snapshot(&stats, &Tier::default(), label).map(|p| (p.sessions_started, p.sessions_ended))
-		};
-
-		let ctx = stats
-			.tier(Tier::default())
-			.session(SessionInfo::new(crate::Path::from_static("acme")));
-		assert_eq!(snap("acme"), Some((1, 0)));
-
-		let clone = ctx.clone();
-		// A clone shares the Arc: no extra `sessions_started`, and dropping one does nothing.
-		assert_eq!(snap("acme"), Some((1, 0)));
-		drop(ctx);
-		assert_eq!(snap("acme"), Some((1, 0)));
-		drop(clone);
-		assert_eq!(snap("acme"), Some((1, 1)));
-	}
-
-	#[test]
-	fn retag_moves_presence() {
-		let stats = test_stats();
-		let gold = Tier::new(crate::Path::from_static("gold"));
-		let snap = |tier: &Tier| session_snapshot(&stats, tier, "acme").map(|p| (p.sessions_started, p.sessions_ended));
-
-		let ctx = stats
-			.tier(Tier::default())
-			.session(SessionInfo::new(crate::Path::from_static("acme")));
-		ctx.retag(Tier::default(), crate::Path::from_static("acme"));
-		assert_eq!(snap(&Tier::default()), Some((1, 0)), "the same tier is a no-op");
-
-		ctx.retag(gold.clone(), crate::Path::from_static("acme"));
-		assert_eq!(snap(&Tier::default()), Some((1, 1)));
-		assert_eq!(snap(&gold), Some((1, 0)));
-
-		drop(ctx);
-		assert_eq!(snap(&gold), Some((1, 1)), "the session closes on its current tier");
-	}
-
-	#[test]
-	fn retag_moves_subsequent_traffic() {
-		let stats = test_stats();
-		let gold = Tier::new(crate::Path::from_static("gold"));
-		let ctx = stats
-			.tier(Tier::default())
-			.session(SessionInfo::new(crate::Path::from_static("acme")));
-		let scope = ctx.egress(crate::Path::from_static("demo/bbb"));
-		let clone = scope.clone();
-
-		let before = scope.meter();
-		let sub = scope.subscribe();
-		let announce = scope.announce();
-		before.bytes(10);
-
-		ctx.retag(gold.clone(), crate::Path::from_static("acme"));
-		// A meter handed out earlier keeps its tier; everything after moves.
-		before.bytes(1);
-		scope.meter().bytes(5);
-		clone.meter().bytes(7);
-		let sub2 = scope.subscribe();
-		scope.fetch();
-
-		drop(sub);
-		drop(sub2);
-		drop(announce);
-
-		let old = tier_counters(&stats, "demo/bbb", &Tier::default()).publisher.snapshot();
-		let new = tier_counters(&stats, "demo/bbb", &gold).publisher.snapshot();
-		let old_presence = session_snapshot(&stats, &Tier::default(), "acme").unwrap();
-		let new_presence = session_snapshot(&stats, &gold, "acme").unwrap();
-		assert_eq!(old_presence.sent_bytes, 10);
-		assert_eq!(new_presence.sent_bytes, 13, "a retained meter follows the retag");
-		assert_eq!(old.bytes, 11);
-		assert_eq!(new.bytes, 12);
-		assert_eq!((old.fetches, new.fetches), (0, 1));
-
-		// Each guard closes on the tier it opened on, so neither tier leaks a gauge.
-		assert_eq!((old.subscriptions_started, old.subscriptions_ended), (1, 1));
-		assert_eq!((new.subscriptions_started, new.subscriptions_ended), (1, 1));
-		assert_eq!((old.announces_started, old.announces_ended), (1, 1));
-		// The viewer opened on the old tier and closes there, even though the
-		// session's last subscription was opened under the new one.
-		assert_eq!((old.broadcasts_started, old.broadcasts_ended), (1, 1));
-		assert_eq!((new.broadcasts_started, new.broadcasts_ended), (0, 0));
-		assert!(old.is_idle() && new.is_idle());
-	}
-
-	#[test]
-	fn retag_moves_presence_between_labels_on_one_tier() {
-		let stats = test_stats();
-		let tier = Tier::default();
-		let session = stats
-			.tier(tier.clone())
-			.session(SessionInfo::new(crate::Path::from_static("project/root")));
-		session
-			.egress(crate::Path::from_static("project/live"))
-			.meter()
-			.bytes(5);
-
-		session.retag(tier.clone(), crate::Path::from_static("project/key/123"));
-		session
-			.egress(crate::Path::from_static("project/live"))
-			.meter()
-			.bytes(7);
-
-		let root = session_snapshot(&stats, &tier, "project/root").unwrap();
-		let key = session_snapshot(&stats, &tier, "project/key/123").unwrap();
-		assert_eq!((root.sessions_started, root.sessions_ended, root.sent_bytes), (1, 1, 5));
-		assert_eq!((key.sessions_started, key.sessions_ended, key.sent_bytes), (1, 0, 7));
-	}
-
-	/// A rooted exclusion skips the subtree under the counting session's own root
-	/// and no other, and a session's rows stay under its root across a retag.
-	#[test]
-	fn rooted_exclusion_follows_the_session_root() {
-		let stats = Registry::new(Config::new().with_exclude_rooted(".stats".parse().unwrap()));
-		let tier = Tier::default();
-		let path = crate::Path::from_static;
-		let rooted = stats
-			.tier(tier.clone())
-			.session(SessionInfo::new(path("x")).with_root(path("a")));
-		let unrooted = stats.tier(tier.clone()).session(SessionInfo::new(path("x")));
-		rooted.egress(path("a/.stats/node")).meter().bytes(1);
-		rooted.egress(path("a/b/.stats/node")).meter().bytes(2);
-		unrooted.egress(path(".stats/node")).meter().bytes(4);
-		unrooted.egress(path("a/.stats/node")).meter().bytes(8);
-		rooted.retag(tier.clone(), path("y"));
-		rooted.egress(path("a/live")).meter().bytes(16);
-
-		let mut report = Report::default();
-		stats.report(&mut report, Instant::now());
-		let mut traffic: Vec<_> = report
-			.traffic
-			.iter()
-			.map(|row| (row.path.as_str(), row.publisher.bytes))
-			.collect();
-		traffic.sort();
-		assert_eq!(traffic, [("a/.stats/node", 8), ("a/b/.stats/node", 2), ("a/live", 16)]);
-		let mut sessions: Vec<_> = report
-			.sessions
-			.iter()
-			.map(|row| (row.root.as_str(), row.label.as_str(), row.presence.sent_bytes))
-			.collect();
-		sessions.sort();
-		assert_eq!(sessions, [("", "x", 8), ("a", "x", 2), ("a", "y", 16)]);
-	}
-
-	#[test]
-	fn retag_back_counts_bytes_once() {
-		let stats = test_stats();
-		let tier = Tier::default();
-		let session = stats
-			.tier(tier.clone())
-			.session(SessionInfo::new(crate::Path::from_static("a")));
-		let meter = session.ingress(crate::Path::from_static("a/live")).meter();
-		meter.bytes(1);
-		session.retag(tier.clone(), crate::Path::from_static("b"));
-		meter.bytes(2);
-		session.retag(tier.clone(), crate::Path::from_static("a"));
-		meter.bytes(4);
-
-		let received = |label| session_snapshot(&stats, &tier, label).unwrap().received_bytes;
-		assert_eq!((received("a"), received("b")), (5, 2));
-	}
-
-	#[test]
-	fn session_bytes_outlive_the_session() {
-		let stats = test_stats();
-		let tier = Tier::default();
-		let session = stats
-			.tier(tier.clone())
-			.session(SessionInfo::new(crate::Path::from_static("acme")));
-		let meter = session.egress(crate::Path::from_static("acme/live")).meter();
-		meter.bytes(3);
-		drop(session);
-
-		let mut report = Report::default();
-		stats.report(&mut report, crate::time::Instant::now());
-		assert!(!report.sessions[0].closed, "a live meter keeps its label's row open");
-		meter.datagram(4);
-		drop(meter);
-
-		stats.report(&mut report, crate::time::Instant::now());
-		assert_eq!(report.sessions[0].presence.sent_bytes, 7);
-		assert!(report.sessions[0].closed);
-		assert_eq!(
-			stats.snapshot().sessions[&tier].sent_bytes,
-			7,
-			"retired totals keep the bytes"
-		);
-	}
-
-	#[test]
-	fn activity_follows_recent_payload() {
-		let stats = test_stats();
-		let tier = Tier::default();
-		let at = |secs| Instant::ZERO.saturating_add(std::time::Duration::from_secs(secs));
-		let activity = |secs| stats.snapshot_at(at(secs)).activity[&tier];
-		let both = |idle, active| Activity { idle, active };
-
-		let quiet = stats
-			.tier(tier.clone())
-			.session(SessionInfo::new(crate::Path::from_static("acme")));
-		let busy = stats
-			.tier(tier.clone())
-			.session(SessionInfo::new(crate::Path::from_static("acme")));
-		let _request = stats
-			.tier(tier.clone())
-			.request(SessionInfo::new(crate::Path::from_static("acme")));
-		let meter = busy.egress(crate::Path::from_static("acme/live")).meter();
-		let _held = quiet.ingress(crate::Path::from_static("acme/other")).meter();
-		assert_eq!(
-			activity(0),
-			both(2, 0),
-			"connecting moves no payload; requests never count"
-		);
-
-		meter.bytes(1);
-		assert_eq!(activity(1), both(1, 1));
-		assert_eq!(
-			activity(10),
-			both(1, 1),
-			"still within the window of the readout that saw it"
-		);
-		assert_eq!(activity(11), both(2, 0), "the window ends");
-
-		meter.bytes(1);
-		busy.retag(tier.clone(), crate::Path::from_static("other"));
-		assert_eq!(activity(12), both(1, 1), "a move before a retag is still seen after it");
-		busy.retag(tier.clone(), crate::Path::from_static("acme"));
-		assert_eq!(activity(13), both(1, 1), "a retag keeps recent activity");
-
-		meter.datagram(1);
-		drop(busy);
-		assert_eq!(
-			activity(14),
-			both(1, 0),
-			"an ended session is neither, even with a live meter"
-		);
-
-		drop((quiet, _held, _request, meter));
-		stats.report(&mut Report::default(), at(15));
-		assert_eq!(activity(15), both(0, 0), "a pruned tier still reports zero");
-	}
-
-	#[test]
-	fn excluded_paths_skip_session_bytes() {
-		let stats = test_stats();
-		let tier = Tier::default();
-		let session = stats
-			.tier(tier.clone())
-			.session(SessionInfo::new(crate::Path::from_static("acme")));
-		session.egress(crate::Path::from_static(".stats/node")).meter().bytes(9);
-		assert_eq!(session_snapshot(&stats, &tier, "acme").unwrap().sent_bytes, 0);
-	}
-
-	#[test]
-	fn meter_bumps_the_right_side() {
-		// A payload meter records on its own side only.
-		let stats = test_stats();
-		let ctx = stats
-			.tier(Tier::default())
-			.session(SessionInfo::new(crate::Path::from_static("root")));
-
-		let egress = ctx.egress(crate::Path::from_static("demo/bbb")).meter();
-		egress.group();
-		egress.frames(3);
-		egress.bytes(100);
-
-		let ingress = ctx.ingress(crate::Path::from_static("demo/bbb")).meter();
-		ingress.group();
-		ingress.frames(1);
-		ingress.bytes(7);
-
-		let counters = tier_counters(&stats, "demo/bbb", &Tier::default());
-		let pub_ = counters.publisher.snapshot();
-		let sub = counters.subscriber.snapshot();
-		assert_eq!((pub_.groups, pub_.frames, pub_.bytes), (1, 3, 100));
-		assert_eq!((sub.groups, sub.frames, sub.bytes), (1, 1, 7));
-	}
-
-	#[test]
-	fn egress_subscribe_drives_subscriptions_and_viewers() {
-		// An egress subscription bumps `subscriptions_started` and, being the context's first
-		// for the broadcast, `broadcasts_started`. Dropping closes both.
-		let stats = test_stats();
-		let ctx = stats
-			.tier(Tier::default())
-			.session(SessionInfo::new(crate::Path::from_static("root")));
-		let raw = || tier_counters(&stats, "demo/bbb", &Tier::default()).publisher.snapshot();
-
-		let scope = ctx.egress(crate::Path::from_static("demo/bbb"));
-		let s1 = scope.subscribe();
-		let s2 = scope.subscribe();
-		let r = raw();
-		assert_eq!(r.subscriptions_started, 2, "two track subs");
-		assert_eq!(r.broadcasts_started, 1, "one context => one viewer");
-		assert_eq!(r.broadcasts_ended, 0);
-
-		drop(s1);
-		assert_eq!(raw().broadcasts_ended, 0, "context still has a sub open");
-		drop(s2);
-		let r = raw();
-		assert_eq!(r.subscriptions_ended, 2);
-		assert_eq!(r.broadcasts_ended, 1, "last sub closed => one broadcasts_ended");
-	}
-
-	#[test]
-	fn distinct_contexts_are_distinct_viewers() {
-		// Two contexts (sessions) subscribing to the same broadcast are two viewers.
-		let stats = test_stats();
-		let raw = || tier_counters(&stats, "demo/bbb", &Tier::default()).publisher.snapshot();
-
-		let v1 = stats
-			.tier(Tier::default())
-			.session(SessionInfo::new(crate::Path::from_static("a")))
-			.egress(crate::Path::from_static("demo/bbb"))
-			.subscribe();
-		assert_eq!(raw().broadcasts_started, 1);
-		let v2 = stats
-			.tier(Tier::default())
-			.session(SessionInfo::new(crate::Path::from_static("b")))
-			.egress(crate::Path::from_static("demo/bbb"))
-			.subscribe();
-		assert_eq!(raw().broadcasts_started, 2, "two distinct contexts => two viewers");
-
-		drop(v1);
-		assert_eq!(raw().active_broadcasts(), 1);
-		drop(v2);
-		assert_eq!(raw().broadcasts_ended, 2);
-	}
-
-	#[test]
-	fn ingress_subscription_has_no_viewer() {
-		// An ingress (producer-lifetime) subscription bumps subscriptions but never
-		// the viewer refcount, which is egress-only.
-		let stats = test_stats();
-		let ctx = stats
-			.tier(Tier::default())
-			.session(SessionInfo::new(crate::Path::from_static("root")));
-		let guard = ctx.ingress(crate::Path::from_static("demo/bbb")).subscribe();
-		let sub = tier_counters(&stats, "demo/bbb", &Tier::default())
-			.subscriber
-			.snapshot();
-		assert_eq!(sub.subscriptions_started, 1);
-		assert_eq!(sub.broadcasts_started, 0, "ingress has no viewer refcount");
-		drop(guard);
-		assert_eq!(
-			tier_counters(&stats, "demo/bbb", &Tier::default())
-				.subscriber
-				.snapshot()
-				.subscriptions_ended,
-			1
-		);
-	}
-
-	#[test]
-	fn request_admission_survives_clones_retiering_and_retirement_without_presence() {
-		let stats = test_stats();
-		let request = stats
-			.tier(Tier::new(crate::Path::from_static("old")))
-			.request(SessionInfo::new(crate::Path::from_static("root")));
-		let clone = request.clone();
-		request.egress(crate::Path::from_static("root/video")).meter().bytes(7);
-		request.retag(
-			Tier::new(crate::Path::from_static("new")),
-			crate::Path::from_static("root"),
-		);
-		clone.egress(crate::Path::from_static("root/video")).meter().bytes(11);
-		drop(request);
-		drop(clone);
-		let mut report = Report::default();
-		stats.report(&mut report, crate::time::Instant::now());
-		for (label, requests, bytes) in [("old", 1, 7), ("new", 0, 11)] {
-			let tier = Tier::new(crate::Path::new(label).unwrap());
-			let presence = report.sessions.iter().find(|entry| entry.tier == tier).unwrap();
-			assert_eq!(presence.presence.requests, requests);
-			assert_eq!(presence.presence.active(), 0);
-			assert_eq!(
-				(presence.presence.sessions_started, presence.presence.sessions_ended),
-				(0, 0)
-			);
-			assert!(presence.closed);
-			assert_eq!(
-				report
-					.traffic
-					.iter()
-					.find(|entry| entry.tier == tier)
-					.unwrap()
-					.publisher
-					.bytes,
-				bytes
-			);
-		}
-		stats.report(&mut report, crate::time::Instant::now());
-		assert!(report.sessions.is_empty());
-		let totals = stats.snapshot().sessions();
-		assert_eq!(totals.iter().map(|(_, p)| p.requests).sum::<u64>(), 1);
-	}
-
-	#[test]
-	fn request_counter_is_additive_and_compatible_with_old_frames() {
-		let old: Presence = serde_json::from_str(r#"{"sessions_started":2,"sessions_ended":1}"#).unwrap();
-		assert_eq!(old.requests, 0);
-		let mut requests = Presence {
-			requests: 3,
-			..Default::default()
-		};
-		requests.add(old);
-		assert_eq!(
-			serde_json::from_str::<Presence>(&serde_json::to_string(&requests).unwrap()).unwrap(),
-			requests
-		);
-		assert_eq!(
-			(requests.requests, requests.sessions_started, requests.sessions_ended),
-			(3, 2, 1)
-		);
-		assert!(serde_json::from_str::<Presence>(r#"{"requests":null}"#).is_err());
-	}
-
-	#[test]
-	fn fetch_counts_separately_from_subscriptions() {
-		// A fetch bumps `fetches`, not `subscriptions_started` or the viewer refcount.
-		let stats = test_stats();
-		let ctx = stats
-			.tier(Tier::default())
-			.session(SessionInfo::new(crate::Path::from_static("root")));
-		let scope = ctx.egress(crate::Path::from_static("demo/bbb"));
-		scope.fetch();
-		scope.fetch();
-		let r = tier_counters(&stats, "demo/bbb", &Tier::default()).publisher.snapshot();
-		assert_eq!(r.fetches, 2);
-		assert_eq!(r.subscriptions_started, 0);
-		assert_eq!(r.broadcasts_started, 0);
-	}
-
-	#[test]
-	fn announce_guard_records_bytes_on_open_and_close() {
-		// The announce guard bumps `announces_started` + the path length on open, and
-		// `announces_ended` + the path length again on drop.
-		let stats = test_stats();
-		let ctx = stats
-			.tier(Tier::default())
-			.session(SessionInfo::new(crate::Path::from_static("root")));
-		let path_len = "demo/bbb".len() as u64;
-
-		let guard = ctx.egress(crate::Path::from_static("demo/bbb")).announce();
-		let r = tier_counters(&stats, "demo/bbb", &Tier::default()).publisher.snapshot();
-		assert_eq!(r.announces_started, 1);
-		assert_eq!(r.announces_ended, 0);
-		assert_eq!(r.announced_bytes, path_len);
-
-		drop(guard);
-		let r = tier_counters(&stats, "demo/bbb", &Tier::default()).publisher.snapshot();
-		assert_eq!(r.announces_ended, 1);
-		assert_eq!(
-			r.announced_bytes,
-			path_len * 2,
-			"path length recorded on open and close"
-		);
-	}
-
-	#[test]
-	fn disabled_context_is_noop() {
-		// A default (disabled) context resolves empty scopes: every bump is dropped.
-		let ctx = Session::default();
-		let scope = ctx.egress(crate::Path::from_static("demo/bbb"));
-		scope.meter().bytes(100);
-		let _guard = scope.announce();
-		let _sub = scope.subscribe();
-		scope.fetch();
-		// No registry to inspect; the point is that none of this panics or allocates.
-		assert!(ctx.inner.is_none());
-	}
-
-	#[test]
-	fn fetches_serde_roundtrips() {
-		// The new `fetches` field is additive: an older frame omits it (defaults to
-		// zero), and it survives a roundtrip.
-		let old: Traffic = serde_json::from_str(r#"{"bytes":5}"#).expect("older shape parses");
-		assert_eq!(old.fetches, 0);
-
-		let t = Traffic {
-			fetches: 9,
-			..Default::default()
-		};
-		let json = serde_json::to_string(&t).unwrap();
-		let back: Traffic = serde_json::from_str(&json).unwrap();
-		assert_eq!(back.fetches, 9);
-	}
-
-	#[test]
-	fn session_snapshot_reads_ended_before_started() {
-		// Same `ended`-before-`started` invariant as `Counters::snapshot`, pinned
-		// at the source level so a reordering refactor can't let
-		// `sessions_ended > sessions_started` leak into a readout.
-		// Anchor on the impl's column-0 header, which this test's escaped literal can't match,
-		// so a signature change fails the search instead of finding the test's own strings.
-		let src = include_str!("stats.rs");
-		let impl_start = src
-			.find("\nimpl SessionCounters {")
-			.expect("impl SessionCounters present");
-		let body = &src[impl_start..];
-		let body = &body[..body.find("\n}\n").expect("impl SessionCounters end")];
-		let body = &body[body
-			.find("\tfn snapshot(")
-			.expect("SessionCounters::snapshot fn present")..];
-		let body = &body[..body.find("\n\t}\n").expect("SessionCounters::snapshot fn end")];
-		let ended_pos = body.find("self.sessions_ended.load").expect("sessions_ended load");
-		let started_pos = body.find("self.sessions_started.load").expect("sessions_started load");
-		assert!(
-			ended_pos < started_pos,
-			"sessions_ended must be loaded before sessions_started",
-		);
-	}
-
-	fn expected_traffic() -> Traffic {
-		Traffic {
-			announces_started: 2,
-			announces_ended: 1,
-			broadcasts_started: 4,
-			broadcasts_ended: 3,
-			subscriptions_started: 6,
-			subscriptions_ended: 5,
-			bytes: 9,
-			..Default::default()
-		}
-	}
-
-	fn expected_presence() -> Presence {
-		Presence {
-			sessions_started: 3,
-			sessions_ended: 1,
-			..Default::default()
-		}
-	}
-
-	#[test]
-	fn traffic_round_trips_each_counter_once() {
-		let expected = expected_traffic();
-		let json = serde_json::to_string(&expected).unwrap();
-		for name in [
-			"announces_started",
-			"announces_ended",
-			"broadcasts_started",
-			"broadcasts_ended",
-			"subscriptions_started",
-			"subscriptions_ended",
-		] {
-			assert_eq!(json.matches(&format!("\"{name}\":")).count(), 1, "{json}");
-		}
-		for old in [
-			"announced",
-			"announced_closed",
-			"broadcasts",
-			"broadcasts_closed",
-			"subscriptions",
-			"subscriptions_closed",
-		] {
-			assert!(!json.contains(&format!("\"{old}\":")), "{json}");
-		}
-		assert_eq!(serde_json::from_str::<Traffic>(&json).unwrap(), expected);
-		// A counter the frame omits reads as zero.
-		let missing: Traffic = serde_json::from_str(r#"{"announces_started":2}"#).unwrap();
-		assert_eq!(missing.announces_started, 2);
-		assert_eq!(missing.announces_ended, 0);
-	}
-
-	#[test]
-	fn presence_round_trips_each_counter_once() {
-		let expected = expected_presence();
-		let json = serde_json::to_string(&expected).unwrap();
-		assert_eq!(json.matches("\"sessions_started\":3").count(), 1, "{json}");
-		assert_eq!(json.matches("\"sessions_ended\":1").count(), 1, "{json}");
-		assert!(!json.contains("\"sessions\":"), "{json}");
-		assert!(!json.contains("\"sessions_closed\":"), "{json}");
-		assert_eq!(serde_json::from_str::<Presence>(&json).unwrap(), expected);
-		let missing: Presence = serde_json::from_str(r#"{"sessions_started":3}"#).unwrap();
-		assert_eq!(missing.sessions_started, 3);
-		assert_eq!(missing.sessions_ended, 0);
-	}
-}
+mod tests;

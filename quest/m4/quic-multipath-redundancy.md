@@ -19,7 +19,7 @@ video).
 
 Recommended, open to review:
 
-- In moq-quic, a flag on the send stream and a default in the transport
+- In kuic, a flag on the send stream and a default in the transport
   config, read by the scheduler seam
   [striping](/quest/m3/quic-multipath/stripe.md) leaves. QUIC stream offsets
   already drop a duplicate at the receiver, so nothing changes on the wire.
@@ -37,7 +37,7 @@ Measure on the seeded sim and the namespace harness: a marked stream's gap
 across a silent cut is zero where a striped one waits out loss detection,
 unmarked streams keep their striped throughput, and the duplicated bytes.
 
-Public API: additive in moq-quic, moq-tokio, and moq-net. Wire: none.
+Public API: additive in kuic, moq-tokio, and moq-net. Wire: none.
 
 ## Required
 

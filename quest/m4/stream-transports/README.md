@@ -54,7 +54,7 @@ to themselves.
 
 qmux micro-bench, 1024 B echo, 16 and 256 sessions:
 
-| Transport | CPU per record | Syscalls | tungstenite | TLS | qmux session | moq-quic mux | tokio | split | mpsc | allocator |
+| Transport | CPU per record | Syscalls | tungstenite | TLS | qmux session | kuic mux | tokio | split | mpsc | allocator |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | tcp | 2.4 / 3.2 us | 52 / 52% | | | 16 / 18% | 10 / 10% | 12 / 10% | 1 / 1% | 3 / 3% | 2 / 2% |
 | tls | 3.1 / 5.1 us | 44 / 44% | | 16 / 13% | 14 / 14% | 9 / 9% | 9 / 9% | 1 / 2% | 2 / 3% | 2 / 2% |
@@ -64,7 +64,7 @@ qmux micro-bench, 1024 B echo, 16 and 256 sessions:
 Relay `chat` (one publisher, 2,000 viewers, 20,000 frames/s delivered) on 4
 Tokio workers: QUIC costs 94 us of relay CPU per delivered frame, `ws` 33,
 `wss` 35, `tcp` 30, and `tls` 31. Over the stream transports, moq-net takes
-36-41% of relay CPU, kio 19-22%, syscalls 14-16%, moq-quic 7%, the qmux
+36-41% of relay CPU, kio 19-22%, syscalls 14-16%, kuic 7%, the qmux
 session 6-7%, tungstenite 5% (ws and wss), TLS 2-3%, the allocator 3%, the
 split at most 2%, and `mpsc` under 0.5%.
 

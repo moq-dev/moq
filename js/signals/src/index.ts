@@ -37,6 +37,33 @@ export interface Getter<T> {
 
 	/** Calls `fn` every time the value changes. */
 	subscribe(fn: Subscriber<T>): Dispose;
+
+	/**
+	 * Calls `fn` with the current value on a microtask, and again every time it changes.
+	 * A {@link Signal} delivers a change before that first call once, as the first call.
+	 */
+	watch(fn: Subscriber<T>): Dispose;
+}
+
+// Implements {@link Getter.watch} over `peek` and `subscribe`. Over a batched source, a change made
+// before the first call is in it and is relayed again by the queued flush: a redundant call is the
+// cheaper failure, as {@link Derived} explains, since telling it apart from a later in-place write
+// takes the source's own batching.
+function watchVia<T>(source: Pick<Getter<T>, "peek" | "subscribe">, fn: Subscriber<T>): Dispose {
+	let initial = true;
+	const dispose = source.subscribe((value) => {
+		initial = false;
+		fn(value);
+	});
+	queueMicrotask(() => {
+		if (!initial) return;
+		initial = false;
+		fn(source.peek());
+	});
+	return () => {
+		initial = false;
+		dispose();
+	};
 }
 
 /** Write side of a signal: replace or transform the current value. */
@@ -318,6 +345,10 @@ class Changed<T> implements GetPromise<Awaited<T>> {
 		});
 	}
 
+	watch(fn: Subscriber<Awaited<T> | undefined>): Dispose {
+		return watchVia(this, fn);
+	}
+
 	#watch(fn: Listener): Dispose {
 		if (this.#result) return noop;
 		this.#listeners.add(fn);
@@ -359,15 +390,16 @@ class Changed<T> implements GetPromise<Awaited<T>> {
 
 	#resolve(result: Settled): void {
 		this.#result = result;
-		const listeners = [...this.#listeners];
-		this.#listeners.clear();
-		for (const listener of listeners) {
+		// Settlement prevents new listeners from joining, and the live set skips disposals
+		// made by earlier callbacks.
+		for (const listener of this.#listeners) {
 			try {
 				listener(result);
 			} catch (error) {
 				console.error("signal changed error", error);
 			}
 		}
+		this.#listeners.clear();
 	}
 
 	#stop(): void {
@@ -402,7 +434,7 @@ class Changed<T> implements GetPromise<Awaited<T>> {
  * {@link GetPromise} so they can observe/await but not settle it. `T` must not include `undefined`
  * (that is the pending sentinel).
  */
-export class Once<T> implements GetPromise<T> {
+export class Once<T extends NonNullable<unknown> | null> implements GetPromise<T> {
 	#signal = new Signal<T | undefined>(undefined);
 
 	/** Marks this as a readable across package instances. */
@@ -432,6 +464,11 @@ export class Once<T> implements GetPromise<T> {
 	/** Calls `fn` when it settles (fires at most once). Returns a function to unsubscribe. */
 	subscribe(fn: (value: T | undefined) => void): Dispose {
 		return this.#signal.subscribe(fn);
+	}
+
+	/** Calls `fn` with the current value (`undefined` while pending) on a microtask, and again when it settles. */
+	watch(fn: (value: T | undefined) => void): Dispose {
+		return this.#signal.watch(fn);
 	}
 
 	/** Resolves with the settled value, immediately if it already settled. Never rejects on its own. */
@@ -605,8 +642,9 @@ export function readonlys<T extends SignalMap>(signals: T): Readonlys<T> {
  *
  * A readable is any {@link Getter}: a `Signal`, `Computed`, `Once`, or {@link Derived}
  * from this package (including another copy's branded `Signal`), a {@link readonlys}
- * output, or a foreign adapter with the same three methods. {@link getter} reuses those
- * as-is and wraps any other value in a fresh `Signal`. Shape is the discriminator, not a
+ * output, or a foreign adapter with the same methods. {@link getter} reuses those as-is,
+ * forwards one that lacks `watch` (an older copy's, or an adapter written before it) with
+ * `watch` added, and wraps any other value in a fresh `Signal`. Shape is the discriminator, not a
  * brand: an object whose `peek`, `subscribe`, and `changed` are functions is a readable,
  * including data that happens to carry those three functions. A plain object with a
  * `peek` data field is not.
@@ -615,9 +653,10 @@ export type GetterInit<T> = T | Getter<T>;
 
 /**
  * Builds a read-only {@link Getter} from a {@link GetterInit}: any existing {@link Getter}
- * is reused as-is, and any other value is wrapped in a fresh `Signal`.
+ * is reused as-is, a readable lacking `watch` is forwarded with it added, and any other value
+ * is wrapped in a fresh `Signal`.
  *
- * Does not wrap a readable or subscribe to it. Wrapping would freeze it into a constant;
+ * Never copies a readable or subscribes to it. Copying would freeze it into a constant;
  * a subscription here would leak because nothing owns it. Older copies of this package
  * brand `Signal` but not the readable; those still pass through. Runtime reuse is by
  * duck type: an object whose `peek`, `subscribe`, and `changed` are functions is treated
@@ -636,10 +675,22 @@ export type GetterInit<T> = T | Getter<T>;
  */
 export function getter<T>(value: GetterInit<T>): Getter<T> {
 	if (branded(value, GETTER_BRAND) || branded(value, SIGNAL_BRAND) || getterShaped(value)) {
-		return value as Getter<T>;
+		const readable = value as Getter<T>;
+		return typeof readable.watch === "function" ? readable : withWatch(readable);
 	}
 
 	return new Signal(value as T);
+}
+
+// Forwards a readable that predates `Getter.watch`, such as an older copy's Computed, adding it.
+function withWatch<T>(readable: Omit<Getter<T>, "watch">): Getter<T> {
+	return {
+		[GETTER_BRAND]: true,
+		peek: () => readable.peek(),
+		changed: ((fn?: Subscriber<T>) => (fn ? readable.changed(fn) : readable.changed())) as Getter<T>["changed"],
+		subscribe: (fn: Subscriber<T>) => readable.subscribe(fn),
+		watch: (fn: Subscriber<T>) => watchVia(readable, fn),
+	} as Getter<T>;
 }
 
 // Shape, not brand: a foreign adapter and an older unbranded readable both match.
@@ -671,6 +722,39 @@ function getterShaped(value: unknown): boolean {
  */
 export type Inputs<I extends SignalMap> = { [K in keyof I]?: GetterInit<GetterType<I[K]>> };
 
+/** Listener options for {@link Effect.event}; a `signal` is merged with the effect's own. */
+export interface EventOptions {
+	capture?: boolean;
+	once?: boolean;
+	passive?: boolean;
+	signal?: AbortSignal;
+}
+
+/** Any object with a DOM-style `addEventListener`: an element, `window`, a `WebSocket`, or an `EventTarget`. */
+export interface EventTargetLike {
+	// `never` accepts every target's listener type: their overloads differ, and only the call is typed.
+	addEventListener(type: string, listener: never, options?: boolean | EventOptions): void;
+}
+
+/**
+ * The event `T` dispatches for `type` `K`: its `on<K>` handler's argument, else the argument of its generic
+ * `addEventListener(type: string, listener)` overload, which inference picks as the last one. A string is
+ * dropped, since only `onerror`'s legacy script-error form passes one.
+ */
+export type EventOf<T, K extends string> = T extends { [P in `on${K}`]: ((event: infer E) => unknown) | null }
+	? Exclude<E, string>
+	: T extends { addEventListener(type: string, listener: infer L, ...rest: never[]): unknown }
+		? L extends (event: infer E) => unknown
+			? E
+			: never
+		: never;
+
+// The animation frame API, present on browser and worker globals but not in Node or Bun's types.
+interface AnimationFrames {
+	requestAnimationFrame(fn: (now: number) => void): number;
+	cancelAnimationFrame(id: number): void;
+}
+
 /**
  * Runs a function that reads signals via `effect.get(...)` and reruns whenever
  * any of them change. Registers cleanup, timers, and event listeners that are
@@ -680,7 +764,7 @@ export type Inputs<I extends SignalMap> = { [K in keyof I]?: GetterInit<GetterTy
 export class Effect {
 	// Catches effects that are garbage collected without being closed.
 	static #finalizer = new FinalizationRegistry<Error>((origin) => {
-		console.warn(`Signals was garbage collected without being closed:\n${origin.stack}`);
+		console.warn(`Effect was garbage collected without being closed:\n${origin.stack}`);
 	});
 
 	#fn?: (effect: Effect) => void;
@@ -899,18 +983,19 @@ export class Effect {
 	}
 
 	/** Runs `fn` on the next animation frame, unless the effect reruns or closes first. */
-	animate(fn: (now: DOMHighResTimeStamp) => void) {
+	animate(fn: (now: number) => void) {
 		if (this.#dispose === undefined) {
 			console.warn("Effect.animate called when closed, ignoring");
 			return;
 		}
 
-		let animate: number | undefined = requestAnimationFrame((now) => {
+		const frames = globalThis as unknown as AnimationFrames;
+		let animate: number | undefined = frames.requestAnimationFrame((now) => {
 			fn(now);
 			animate = undefined;
 		});
 		this.cleanup(() => {
-			if (animate !== undefined) cancelAnimationFrame(animate);
+			if (animate !== undefined) frames.cancelAnimationFrame(animate);
 		});
 	}
 
@@ -997,10 +1082,9 @@ export class Effect {
 	}
 
 	/** Runs `fn` with the signal's value now and again whenever it changes, scoped to this effect. */
-	subscribe<T>(signal: Getter<T>, fn: (value: T) => void) {
+	watch<T>(signal: Getter<T>, fn: (value: T) => void) {
 		if (this.#dispose === undefined) {
-			console.warn("Effect.subscribe called when closed, running once");
-			fn(signal.peek());
+			console.warn("Effect.watch called when closed, ignoring");
 			return;
 		}
 
@@ -1010,84 +1094,19 @@ export class Effect {
 		});
 	}
 
-	/** Adds an {@link HTMLElement} listener, removed automatically when the effect reruns or closes. */
-	event<K extends keyof HTMLElementEventMap>(
-		target: HTMLElement,
+	/**
+	 * Adds a listener to any DOM-style event target, removed automatically when the effect reruns or
+	 * closes. The event is typed from the target's `on<type>` handler (`MouseEvent` for an element's
+	 * `"click"`), falling back to the target's generic listener event for types it has no handler for.
+	 */
+	event<T extends EventTargetLike, K extends string>(
+		target: T,
 		type: K,
-		listener: (this: HTMLElement, ev: HTMLElementEventMap[K]) => void,
-		options?: boolean | AddEventListenerOptions,
-	): void;
-	/** Adds a typed SVGElement listener, removed when the effect reruns or closes. */
-	event<K extends keyof SVGElementEventMap>(
-		target: SVGElement,
-		type: K,
-		listener: (this: SVGElement, ev: SVGElementEventMap[K]) => void,
-		options?: boolean | AddEventListenerOptions,
-	): void;
-	/** Adds a typed Document listener, removed when the effect reruns or closes. */
-	event<K extends keyof DocumentEventMap>(
-		target: Document,
-		type: K,
-		listener: (this: Document, ev: DocumentEventMap[K]) => void,
-		options?: boolean | AddEventListenerOptions,
-	): void;
-	/** Adds a typed Window listener, removed when the effect reruns or closes. */
-	event<K extends keyof WindowEventMap>(
-		target: Window,
-		type: K,
-		listener: (this: Window, ev: WindowEventMap[K]) => void,
-		options?: boolean | AddEventListenerOptions,
-	): void;
-	/** Adds a typed WebSocket listener, removed when the effect reruns or closes. */
-	event<K extends keyof WebSocketEventMap>(
-		target: WebSocket,
-		type: K,
-		listener: (this: WebSocket, ev: WebSocketEventMap[K]) => void,
-		options?: boolean | AddEventListenerOptions,
-	): void;
-	/** Adds a typed XMLHttpRequest listener, removed when the effect reruns or closes. */
-	event<K extends keyof XMLHttpRequestEventMap>(
-		target: XMLHttpRequest,
-		type: K,
-		listener: (this: XMLHttpRequest, ev: XMLHttpRequestEventMap[K]) => void,
-		options?: boolean | AddEventListenerOptions,
-	): void;
-	/** Adds a typed MediaQueryList listener, removed when the effect reruns or closes. */
-	event<K extends keyof MediaQueryListEventMap>(
-		target: MediaQueryList,
-		type: K,
-		listener: (this: MediaQueryList, ev: MediaQueryListEventMap[K]) => void,
-		options?: boolean | AddEventListenerOptions,
-	): void;
-	/** Adds a typed Animation listener, removed when the effect reruns or closes. */
-	event<K extends keyof AnimationEventMap>(
-		target: Animation,
-		type: K,
-		listener: (this: Animation, ev: AnimationEventMap[K]) => void,
-		options?: boolean | AddEventListenerOptions,
-	): void;
-	/** Adds a typed EventSource listener, removed when the effect reruns or closes. */
-	event<K extends keyof EventSourceEventMap>(
-		target: EventSource,
-		type: K,
-		listener: (this: EventSource, ev: EventSourceEventMap[K]) => void,
-		options?: boolean | AddEventListenerOptions,
-	): void;
-	/** Adds a listener for any event on any target, removed when the effect reruns or closes. */
-	event(
-		target: EventTarget,
-		type: string,
-		listener: EventListenerOrEventListenerObject,
-		options?: boolean | AddEventListenerOptions,
-	): void;
-	event(
-		target: EventTarget,
-		type: string,
-		listener: EventListenerOrEventListenerObject,
-		options?: boolean | AddEventListenerOptions,
+		listener: (event: EventOf<T, K>) => void,
+		options?: boolean | EventOptions,
 	): void {
 		if (this.#dispose === undefined) {
-			console.warn("Effect.eventListener called when closed, ignoring");
+			console.warn("Effect.event called when closed, ignoring");
 			return;
 		}
 
@@ -1097,10 +1116,10 @@ export class Effect {
 			typeof options !== "boolean" && options?.signal
 				? AbortSignal.any([effectSignal, options.signal])
 				: effectSignal;
-		const merged: AddEventListenerOptions =
+		const merged: EventOptions =
 			typeof options === "boolean" ? { capture: options, signal } : { ...options, signal };
 
-		target.addEventListener(type, listener, merged);
+		target.addEventListener(type, listener as never, merged);
 	}
 
 	/**
@@ -1191,7 +1210,7 @@ export class Effect {
 	 * Settles with the first of `values`, like the free {@link race}, or resolves `undefined` once the
 	 * current run is torn down. Either way it drops every listener it registered.
 	 */
-	race<const T extends readonly unknown[]>(...values: T): Promise<Awaited<T[number]> | undefined> {
+	race<const T extends readonly unknown[]>(values: T): Promise<Awaited<T[number]> | undefined> {
 		return raceUntil(values, this.#abort.signal);
 	}
 
@@ -1206,7 +1225,7 @@ export class Effect {
 	 * with {@link Signal.mutate} still reaches `dst`, which holds the same object.
 	 */
 	proxy<T>(dst: Setter<T>, src: Getter<T>): void {
-		this.subscribe(src, (value) => dst.set(value, true));
+		this.watch(src, (value) => dst.set(value, true));
 	}
 }
 
@@ -1254,6 +1273,11 @@ export class Computed<T> implements Getter<T | undefined> {
 		return this.#signal.subscribe(fn);
 	}
 
+	/** Calls `fn` with the derived value on a microtask, and again every time it changes. */
+	watch(fn: Subscriber<T | undefined>): Dispose {
+		return this.#signal.watch(fn);
+	}
+
 	/**
 	 * Stops recomputing and tracking dependencies. Required for standalone computeds;
 	 * an `effect.computed()` is closed automatically with its parent effect.
@@ -1276,7 +1300,7 @@ export type GetterValues<S extends readonly Getter<unknown>[]> = { [K in keyof S
  * tracked automatically, and `fn` must be cheap and pure since it runs per read.
  *
  * Reach for it when a class wants to publish a small mapped view of its own state as part of
- * its public surface. A hand-written object with the same three methods also satisfies
+ * its public surface. A hand-written object with the same four methods also satisfies
  * {@link Getter} and is accepted by {@link getter}; this class is the packaged form of that
  * view, with sources named up front.
  *
@@ -1311,6 +1335,11 @@ export class Derived<const S extends readonly Getter<unknown>[], T> implements G
 	/** Calls `fn` with the derived value every time any source notifies. */
 	subscribe(fn: Subscriber<T>): Dispose {
 		return this.#watch(fn);
+	}
+
+	/** Calls `fn` with the derived value on a microtask, and again every time any source notifies. */
+	watch(fn: Subscriber<T>): Dispose {
+		return watchVia(this, fn);
 	}
 
 	/** Resolves the next time the derived value changes. */
@@ -1367,12 +1396,16 @@ function isEqual(a: unknown, b: unknown, depth = 0): boolean {
 	if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
 	if (depth >= EQUAL_DEPTH) return false;
 
+	// Clock values compare by value, even between two loaded copies of `@moq/clock`.
+	if (Duration.is(a) || Duration.is(b)) return Duration.is(a) && Duration.is(b) && a.eq(b);
+	if (Instant.is(a) || Instant.is(b)) return Instant.is(a) && Instant.is(b) && a.eq(b);
+	if (Wall.is(a) || Wall.is(b)) return Wall.is(a) && Wall.is(b) && a.eq(b);
+
 	const protoA = Object.getPrototypeOf(a);
 	const protoB = Object.getPrototypeOf(b);
 
 	// Both must be plain objects or both arrays to deep-compare.
 	if (protoA !== protoB) return false;
-	if (a instanceof Duration || a instanceof Instant || a instanceof Wall) return a.eq(b as never);
 	if (protoA !== Object.prototype && protoA !== Array.prototype) return false;
 
 	// Holes are not keys, so a sparse array's length is only visible here.

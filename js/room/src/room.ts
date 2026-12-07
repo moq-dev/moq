@@ -6,81 +6,104 @@
  */
 
 import * as Moq from "@moq/net";
-import { Effect, type Getter, type GetterInit, getter, Signal } from "@moq/signals";
+import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { type Kind, parse } from "./path.ts";
 import { Remote } from "./remote.ts";
 
-/** Constructor options for {@link Room}. */
-export interface RoomProps {
+// The announced broadcasts Room feeds one Remote.
+type Slots = Record<Kind, Signal<Moq.Path.Valid | undefined>>;
+
+/** Signals the room reads. */
+export type RoomInput = {
 	/**
-	 * Reconnecting connection whose URL (and token root) already carry the room
-	 * prefix. Announcements are relative to that prefix.
+	 * Read-side origin, normally a connection's `origin`, whose root (and token root) already carry
+	 * the room prefix. Announcements are relative to that root. Idle while undefined.
 	 */
-	connection: Moq.Connection;
+	origin: Getter<Moq.Origin.Reader | undefined>;
+	/** Where each member's player claims a viewer target, normally the connection's `viewers`; absent claims nothing. */
+	viewers: Getter<Pick<Moq.Bandwidth.Viewers, "watch"> | undefined>;
 	/**
 	 * Local participant identity. Announcements under this identity are skipped
 	 * so the local camera/screen do not appear as remotes.
 	 */
-	identity?: GetterInit<Moq.Path.Valid | undefined>;
+	identity: Getter<Moq.Path.Valid | undefined>;
 	/** When false, the announce loop is idle. Defaults to true. */
-	enabled?: GetterInit<boolean>;
+	enabled: Getter<boolean>;
 	/**
-	 * Announce prefix relative to the connection URL. Defaults to empty (the
-	 * whole root). A connection whose URL is broader than one room (a preview
-	 * of several rooms) passes the room name here.
+	 * Announce prefix relative to the origin. Defaults to empty (the whole root). An origin broader
+	 * than one room (a preview of several rooms) passes the room name here.
 	 */
-	prefix?: GetterInit<Moq.Path.Valid | undefined>;
-}
+	prefix: Getter<Moq.Path.Valid | undefined>;
+};
+
+/** Constructor options for {@link Room}: its wired inputs. */
+export type RoomProps = Inputs<RoomInput>;
+
+/** Signals the room derives. */
+export type RoomOutput = {
+	/** Remote participants, keyed by identity. */
+	remotes: Getter<ReadonlyMap<Moq.Path.Valid, Remote>>;
+};
 
 /**
  * Runs the announce loop and exposes remote participants as a signal map keyed
  * by identity.
  */
 export class Room {
-	/** Connection supplying room announcements. */
-	readonly connection: Moq.Connection;
-	/** Local identity excluded from the roster. */
-	readonly identity: Getter<Moq.Path.Valid | undefined>;
-	/** Whether room discovery is active. */
-	readonly enabled: Getter<boolean>;
-	/** Room prefix relative to the connection root. */
-	readonly prefix: Getter<Moq.Path.Valid | undefined>;
+	/** The wired inputs, read-only. */
+	readonly in: Readonlys<RoomInput>;
 
-	#remotes = new Signal(new Map<Moq.Path.Valid, Remote>());
+	readonly #out = {
+		remotes: new Signal(new Map<Moq.Path.Valid, Remote>()),
+	};
+	/** The derived outputs, read-only. */
+	readonly out: Readonlys<RoomOutput> = this.#out;
+
+	#slots = new Map<Moq.Path.Valid, Slots>();
 	#signals = new Effect();
 
-	constructor(props: RoomProps) {
-		this.connection = props.connection;
-		this.identity = getter(props.identity);
-		this.enabled = getter(props.enabled ?? true);
-		this.prefix = getter(props.prefix);
+	constructor(props?: RoomProps) {
+		this.in = {
+			origin: getter(props?.origin),
+			viewers: getter(props?.viewers),
+			identity: getter(props?.identity),
+			enabled: getter(props?.enabled ?? true),
+			prefix: getter(props?.prefix),
+		};
 
 		this.#signals.run((effect) => {
-			if (!effect.get(this.enabled)) return;
+			if (!effect.get(this.in.enabled)) return;
 
-			effect.get(this.identity);
-			const origin = effect.get(this.connection.origin);
+			const origin = effect.get(this.in.origin);
 			if (!origin) return;
-			const prefix = effect.get(this.prefix) ?? Moq.Path.empty();
+			const prefix = effect.get(this.in.prefix) ?? Moq.Path.empty();
 			const announced = origin.announced(prefix);
 			effect.cleanup(() => announced.close());
 
-			effect.spawn(this.#run.bind(this, announced, prefix, effect));
+			let local = this.in.identity.peek();
+			effect.watch(this.in.identity, (next) => {
+				const previous = local;
+				local = next;
+				if (previous) this.#reconcile(previous, next);
+				if (next) this.#reconcile(next, next);
+			});
+			effect.spawn(this.#run.bind(this, announced, prefix, () => local, effect));
 			effect.cleanup(() => {
-				for (const remote of this.#remotes.peek().values()) remote.close();
-				this.#remotes.set(new Map());
+				for (const remote of this.#out.remotes.peek().values()) remote.close();
+				this.#out.remotes.set(new Map());
+				this.#slots.clear();
 			});
 		});
 	}
 
-	/** Remote participants, keyed by identity. */
-	get remotes(): Getter<ReadonlyMap<Moq.Path.Valid, Remote>> {
-		return this.#remotes;
-	}
-
-	async #run(announced: Moq.Announce.Consumer, prefix: Moq.Path.Valid, effect: Effect): Promise<void> {
+	async #run(
+		announced: Moq.Announce.Consumer,
+		prefix: Moq.Path.Valid,
+		local: () => Moq.Path.Valid | undefined,
+		effect: Effect,
+	): Promise<void> {
 		for (;;) {
-			const update = await effect.race(announced.next());
+			const update = await effect.race([announced.next()]);
 			if (!update) break;
 
 			// What lies beneath the prefix names the participant.
@@ -89,34 +112,31 @@ export class Room {
 			const parsed = parse(suffix);
 			if (!parsed) continue;
 
-			const local = this.identity.peek();
-			if (local && parsed.identity === local) continue;
-
-			if (update.kind === "present") {
-				this.#add(parsed.identity, parsed.kind, update.prefix);
-			} else {
-				this.#remove(parsed.identity, parsed.kind);
+			let slots = this.#slots.get(parsed.identity);
+			if (!slots) {
+				if (update.kind !== "present") continue;
+				slots = {
+					camera: new Signal<Moq.Path.Valid | undefined>(undefined),
+					screen: new Signal<Moq.Path.Valid | undefined>(undefined),
+				};
+				this.#slots.set(parsed.identity, slots);
 			}
+			slots[parsed.kind].set(update.kind === "present" ? update.prefix : undefined);
+			if (!slots.camera.peek() && !slots.screen.peek()) this.#slots.delete(parsed.identity);
+			this.#reconcile(parsed.identity, local());
 		}
 	}
 
-	#add(identity: Moq.Path.Valid, kind: Kind, path: Moq.Path.Valid): void {
-		let remote = this.#remotes.peek().get(identity);
-		if (!remote) {
-			const created = new Remote({ identity, connection: this.connection });
-			this.#remotes.mutate((remotes) => remotes.set(identity, created));
-			remote = created;
-		}
-		remote.attach(kind, path);
-	}
-
-	#remove(identity: Moq.Path.Valid, kind: Kind): void {
-		const remote = this.#remotes.peek().get(identity);
-		if (!remote) return;
-		remote.detach(kind);
-		if (remote.empty()) {
+	#reconcile(identity: Moq.Path.Valid, local: Moq.Path.Valid | undefined) {
+		const slots = this.#slots.get(identity);
+		const remote = this.#out.remotes.peek().get(identity);
+		if (slots && identity !== local) {
+			if (remote) return;
+			const created = new Remote({ identity, origin: this.in.origin, viewers: this.in.viewers, ...slots });
+			this.#out.remotes.mutate((remotes) => remotes.set(identity, created));
+		} else if (remote) {
 			remote.close();
-			this.#remotes.mutate((remotes) => remotes.delete(identity));
+			this.#out.remotes.mutate((remotes) => remotes.delete(identity));
 		}
 	}
 

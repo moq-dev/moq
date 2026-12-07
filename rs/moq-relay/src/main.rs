@@ -1,5 +1,7 @@
 use moq_relay::{Config, Relay};
 
+mod supervise;
+
 #[cfg(feature = "jemalloc")]
 #[global_allocator]
 static ALLOC: moq_tokio::jemalloc::Allocator = moq_tokio::jemalloc::Allocator;
@@ -14,7 +16,7 @@ async fn main() -> anyhow::Result<()> {
 	// the listeners and workers.
 	let config = Config::load()?;
 	if config.handoff.supervise {
-		let code = moq_relay::handoff::supervise(&config.handoff).await?;
+		let code = supervise::supervise(&config.handoff).await?;
 		std::process::exit(code);
 	}
 	Relay::load(config).await?.run().await

@@ -22,8 +22,12 @@ Recommended:
   counting there.
 - Viewers join in a burst and in a trickle, both: a join storm is when
   a live event costs most.
-- Report the cipher's per-byte cost from the instruction benches beside the
-  results, since the sim runs a null cipher.
+- Report what the null cipher hides beside the results: per-packet AEAD and
+  header-protection cost, and per-handshake TLS cost times the join burst's
+  rate, measured separately. `endpoint_tls/handshake` counts a real TLS
+  handshake and `endpoint_tls/one_rtt` real packet protection inside a
+  connection; `kuic`'s `crypto` bench times AEAD and header protection alone
+  per suite (found re-reviewing [moq-dev/moq#9591](https://github.com/moq-dev/moq/pull/9591)).
 - It never gates a merge; a regression past the series' noise files work the
   way the other nightly benchmarks do.
 

@@ -7,6 +7,7 @@
 use crate::WithMax as _;
 use crate::support;
 use crate::support::EveryRange;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -30,7 +31,7 @@ fn origin(hop: u64) -> moq_net::origin::Producer {
 }
 
 async fn link(from: &moq_net::origin::Producer, to: &moq_net::origin::Producer) -> MockPair {
-	let mut options = MockConnectOptions::new("moq-lite-07-wip".parse::<Version>().unwrap());
+	let mut options = MockConnectOptions::new("moq-lite-07".parse::<Version>().unwrap());
 	options.server_publish = Some(from.consume());
 	options.client_subscribe = Some(to.clone());
 	connect_mock(options).await
@@ -39,7 +40,7 @@ async fn link(from: &moq_net::origin::Producer, to: &moq_net::origin::Producer) 
 fn write(mut group: moq_net::group::Producer) {
 	let key = group.start;
 	group
-		.write_frame(Timestamp::unscaled(key), key.to_string().into_bytes())
+		.write_frame(Frame::new(Timestamp::unscaled(key), key.to_string().into_bytes()))
 		.unwrap();
 	group.finish().unwrap();
 }
@@ -68,7 +69,7 @@ impl Fixture {
 		broadcast.announce().unwrap();
 		let requests = track.requests();
 		let serving = kio::clock::sim::spawn(async move {
-			while let Ok(fill) = requests.requested_fill().await {
+			while let Ok(Some(fill)) = requests.requested_fill().await {
 				if (fill.start().group..fill.end()).contains(&FILLED)
 					&& let Ok(Some(group)) = fill.accept(FILLED, None)
 				{
@@ -123,11 +124,7 @@ impl Fixture {
 	async fn subscribe(&self, index: usize) -> moq_net::track::Ordered {
 		let subscription = Subscription::default()
 			.with_max(None)
-			.with_ranges([Range {
-				start: moq_net::track::Start::Time(LIVE),
-				end: None,
-				..Default::default()
-			}])
+			.with_ranges([Range::from(moq_net::track::Start::Time(LIVE))])
 			.ordered(Order::Ascending);
 		kio::clock::timeout(
 			TIMEOUT,
@@ -141,7 +138,12 @@ impl Fixture {
 
 	/// Write [`LIVE`] at the publisher.
 	fn write_live(&self) {
-		write(self.track.create_group(moq_net::group::Info { start: LIVE }).unwrap());
+		let live = Timestamp::unscaled(LIVE);
+		let group = self
+			.track
+			.append_group(Frame::new(live, LIVE.to_string().into_bytes()))
+			.unwrap();
+		group.finish().unwrap();
 	}
 }
 
@@ -207,16 +209,8 @@ async fn a_range_before_every_group_reads_past_it() {
 	let subscription = Subscription::default()
 		.with_max(None)
 		.with_ranges([
-			Range {
-				start: moq_net::track::Start::Time(10),
-				end: Some(20),
-				..Default::default()
-			},
-			Range {
-				start: moq_net::track::Start::Time(LIVE),
-				end: None,
-				..Default::default()
-			},
+			Range::from(moq_net::track::Start::Time(10)).with_end(20),
+			Range::from(moq_net::track::Start::Time(LIVE)),
 		])
 		.ordered(Order::Ascending);
 	let mut direct = fixture.track.subscribe(subscription.clone()).ordered();
@@ -246,8 +240,10 @@ async fn a_looked_up_time_start_reads_before_a_held_later_group() {
 		.create_track("value", moq_net::track::Info::default().with_max_age(None))
 		.unwrap();
 	let requests = track.requests();
+	// The handler creates the live group too, above the history it still serves.
+	let writer = requests.clone();
 	let serving = kio::clock::sim::spawn(async move {
-		while let Ok(fill) = requests.requested_fill().await {
+		while let Ok(Some(fill)) = requests.requested_fill().await {
 			if (fill.start().group..fill.end()).contains(&10)
 				&& let Ok(Some(group)) = fill.accept(10, None)
 			{
@@ -255,20 +251,15 @@ async fn a_looked_up_time_start_reads_before_a_held_later_group() {
 			}
 		}
 	});
-	write(track.create_group(moq_net::group::Info { start: LIVE }).unwrap());
+	let group = writer
+		.create_group(Frame::new(Timestamp::unscaled(LIVE), LIVE.to_string().into_bytes()))
+		.unwrap();
+	group.finish().unwrap();
 	let subscription = Subscription::default()
 		.with_max(None)
 		.with_ranges([
-			Range {
-				start: moq_net::track::Start::Time(10),
-				end: Some(20),
-				..Default::default()
-			},
-			Range {
-				start: moq_net::track::Start::Time(LIVE),
-				end: None,
-				..Default::default()
-			},
+			Range::from(moq_net::track::Start::Time(10)).with_end(20),
+			Range::from(moq_net::track::Start::Time(LIVE)),
 		])
 		.ordered(Order::Ascending);
 	let mut reader = track.subscribe(subscription).ordered();
@@ -290,8 +281,7 @@ async fn a_time_between_held_groups_starts_where_the_publisher_would() {
 	let track = route.broadcast().create_track("value", info).unwrap();
 	for start in [10, 15, 20] {
 		let start = Timestamp::from_millis(start).unwrap();
-		let mut group = track.append_group(start).unwrap();
-		group.write_frame(start, &b"x"[..]).unwrap();
+		let group = track.append_group(Frame::new(start, &b"x"[..])).unwrap();
 		group.finish().unwrap();
 	}
 	route.announce().unwrap();
@@ -318,11 +308,7 @@ async fn a_time_between_held_groups_starts_where_the_publisher_would() {
 
 	let from = Subscription::default()
 		.with_max(None)
-		.with_ranges([Range {
-			start: moq_net::track::Start::Time(18),
-			end: None,
-			..Default::default()
-		}])
+		.with_ranges([Range::from(moq_net::track::Start::Time(18))])
 		.ordered(Order::Ascending);
 	let mut direct = track.subscribe(from.clone()).ordered();
 	assert_eq!(read_groups(&mut direct, 2).await, [15, 20]);

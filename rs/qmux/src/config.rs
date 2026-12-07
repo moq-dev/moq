@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use kio::clock::Instant;
-use moq_quic::{Limits, VarInt, connection::mux};
+use kuic::{Limits, VarInt, connection::mux};
 
 use crate::Version;
 
@@ -47,12 +47,22 @@ pub struct Config {
 
 	/// Flow-control windows and stream counts. Each `None` takes its default: 100 streams of
 	/// each direction, a 1 MiB connection window, a 256 KiB stream window, and 8 MiB of
-	/// unacknowledged outgoing data.
+	/// unacknowledged outgoing data. A rate cap is refused: QMux never paces.
 	pub limits: Limits,
 
-	/// Close the session after this long without hearing from the peer, keeping it alive with
-	/// `QX_PING` meanwhile, or `None` to never time out. Zero is refused. The smaller of the two peers' values
-	/// applies. Only the record-framed drafts (QMux01+) negotiate it.
+	/// Close the session after this long without hearing from the peer, or `None` to never time
+	/// out. Zero is refused. On the record-framed drafts (QMux01+) the smaller of the two peers'
+	/// values applies, floored at one second so a peer can't drive the probe rate. QMux00
+	/// negotiates none: its WebSocket Ping uses this value as set, and other transports run no
+	/// idle timer on it.
+	///
+	/// A peer unheard for 3/10 of it, or for [`Limits::ping_interval`], gets a probe and counts as
+	/// stale after twice that. The record-framed drafts (QMux01+) negotiate it and probe with
+	/// `QX_PING`; QMux00 can't, so a WebSocket session there sends WebSocket Pings at that
+	/// interval and closes after this long without a frame. With neither side's timeout, no
+	/// configured interval, and [`rtt_interval`](Config::rtt_interval) off, nothing probes, so a server that sleeps between messages stays asleep;
+	/// behind a proxy with its own idle limit (Cloudflare's is about 100s), expect it to close a
+	/// quiet session instead.
 	pub idle_timeout: Option<Duration>,
 	/// Maximum QMux Record size in bytes (draft-01+), at least the default. Default: 16382.
 	pub max_record_size: u64,
@@ -70,7 +80,7 @@ pub struct Config {
 	/// peer's transport parameters, and before it the TLS handshake or WebSocket upgrade
 	/// that the `tls` and `ws` builders run, which share the one deadline. Bounds it so a
 	/// peer that stalls mid-handshake or never sends its parameters can't hang establishment
-	/// forever. Default: 10s.
+	/// forever. Zero is refused. Default: 10s.
 	pub handshake_timeout: Option<Duration>,
 
 	/// How often to send a `QX_PING` request purely to measure round-trip time, or `None`
@@ -130,17 +140,27 @@ impl Config {
 
 	/// When the handshake must finish, if it is bounded: the transport's own handshake, such as
 	/// TLS or a WebSocket upgrade, and the wait for the peer's parameters share it
-	pub(crate) fn handshake_deadline(&self) -> Option<Instant> {
-		self.handshake_timeout
-			.map(|timeout| kio::clock::now().saturating_add(timeout))
+	///
+	/// Refuses a zero timeout here, before the transport's own handshake starts, as
+	/// [`to_mux`](Self::to_mux) does for the wait on the peer's parameters.
+	pub(crate) fn handshake_deadline(&self) -> Result<Option<Instant>, crate::Error> {
+		match self.handshake_timeout {
+			Some(timeout) if timeout.is_zero() => Err(crate::Error::InvalidConfig("zero handshake_timeout")),
+			timeout => Ok(timeout.map(|timeout| kio::clock::now().saturating_add(timeout))),
+		}
 	}
 
-	/// This config with only what is left of `deadline` to wait for the peer's parameters
-	pub(crate) fn until(mut self, deadline: Option<Instant>) -> Self {
+	/// This config with only what is left of `deadline` to wait for the peer's parameters,
+	/// failing as [`Error::HandshakeTimeout`](crate::Error::HandshakeTimeout) once none is left
+	pub(crate) fn until(mut self, deadline: Option<Instant>) -> Result<Self, crate::Error> {
 		if let Some(deadline) = deadline {
-			self.handshake_timeout = Some(deadline.saturating_duration_since(kio::clock::now()));
+			let left = deadline.saturating_duration_since(kio::clock::now());
+			if left.is_zero() {
+				return Err(crate::Error::HandshakeTimeout);
+			}
+			self.handshake_timeout = Some(left);
 		}
-		self
+		Ok(self)
 	}
 
 	/// Refuse this config if any of the `offered` wire-format ALPNs would, before the peer
@@ -162,12 +182,15 @@ impl Config {
 		if self.max_datagram_frame_size == Some(0) {
 			return Err(crate::Error::InvalidConfig("zero max_datagram_frame_size; use None"));
 		}
-		// `None` is how to disable these; zero would fire on every poll
+		// `None` is how to disable these; zero would fire on every poll, or fail every handshake
 		if self.idle_timeout == Some(Duration::ZERO) {
 			return Err(crate::Error::InvalidConfig("zero idle_timeout"));
 		}
 		if self.rtt_interval == Some(Duration::ZERO) {
 			return Err(crate::Error::InvalidConfig("zero rtt_interval"));
+		}
+		if self.handshake_timeout == Some(Duration::ZERO) {
+			return Err(crate::Error::InvalidConfig("zero handshake_timeout"));
 		}
 
 		check_limits(&self.limits)?;
@@ -193,11 +216,18 @@ impl Config {
 	}
 }
 
-/// Refuse limits a peer would refuse, and a receive window that cannot fit the largest unit a
-/// moq-net session assembles: incomplete messages hold leased credit, so a smaller one could
-/// stall the session.
+/// Refuse limits a peer would refuse, a rate cap (QMux never paces, so only
+/// [`Rate::Unlimited`](kuic::Rate::Unlimited) is accepted), and a receive window that cannot fit
+/// the largest unit a moq-net session assembles: incomplete messages hold leased credit, so a
+/// smaller one could stall the session.
 pub(crate) fn check_limits(limits: &Limits) -> Result<(), crate::Error> {
 	limits.validate()?;
+	let capped = |rate: Option<kuic::Rate>| matches!(rate, Some(kuic::Rate::BytesPerSecond(_)));
+	if capped(limits.receive_rate) || capped(limits.send_rate) {
+		return Err(crate::Error::InvalidConfig(
+			"qmux does not pace, so it takes no rate cap",
+		));
+	}
 	if let Some(window) = limits.receive_window
 		&& window.get() < moq_net::transport::MIN_RECEIVE_WINDOW
 	{
@@ -260,6 +290,11 @@ mod tests {
 			..Config::default()
 		};
 		assert!(matches!(rtt.to_mux(), Err(crate::Error::InvalidConfig(_))));
+		let handshake = Config {
+			handshake_timeout: Some(Duration::ZERO),
+			..Config::default()
+		};
+		assert!(matches!(handshake.to_mux(), Err(crate::Error::InvalidConfig(_))));
 	}
 
 	/// Incomplete messages hold leased credit, so a window that cannot fit the largest unit is
@@ -274,6 +309,22 @@ mod tests {
 			Err(crate::Error::ReceiveWindowTooSmall(got)) if got == min
 		));
 		config.limits.receive_window = std::num::NonZeroU64::new(min);
+		assert!(config.to_mux().is_ok());
+	}
+
+	/// QMux never paces, so a rate cap is refused at construction as `Session::set_limits` refuses
+	/// it later, while an explicit "no cap" is fine.
+	#[test]
+	fn a_rate_cap_is_refused() {
+		let cap = Some(kuic::Rate::BytesPerSecond(std::num::NonZeroU64::new(1000).unwrap()));
+		let mut config = Config::default();
+		config.limits.send_rate = cap;
+		assert!(matches!(config.to_mux(), Err(crate::Error::InvalidConfig(_))));
+		config.limits.send_rate = None;
+		config.limits.receive_rate = cap;
+		assert!(matches!(config.to_mux(), Err(crate::Error::InvalidConfig(_))));
+		config.limits.receive_rate = Some(kuic::Rate::Unlimited);
+		config.limits.send_rate = Some(kuic::Rate::Unlimited);
 		assert!(config.to_mux().is_ok());
 	}
 

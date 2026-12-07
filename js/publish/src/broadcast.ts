@@ -1,22 +1,19 @@
-import { Duration } from "@moq/clock";
+import { Duration, now } from "@moq/clock";
 import { Report, Stats } from "@moq/hang";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import * as Moq from "@moq/net";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { rotateDimensions } from "@moq/video";
-import { CatalogProducer } from "./catalog";
-import { Order } from "./order";
-import { type Identity, identity, type Listing, Publication, type Slot } from "./publication";
-import type { Kind, Rendition } from "./rendition";
-import { makeRendition } from "./rendition-internal";
+import { CatalogProducer, serveCatalog } from "./catalog.ts";
+import { Order } from "./order.ts";
+import { type Identity, identity, type Listing, Publication, type Slot } from "./publication.ts";
+import type { Kind, Rendition } from "./rendition.ts";
+import { makeRendition } from "./rendition-internal.ts";
 
 // The refresh video tracks advertise: a joiner forces a keyframe once a group's deltas outweigh
 // twice its keyframe. Matches moq-video's capture `REFRESH`; see it for the measurements.
 const VIDEO_REFRESH = { ratio: 2 };
-
-// The stats track, named in the catalog's `stats` section while stats are on. Matches moq-cli's.
-const STATS_TRACK = "stats.json";
 
 /**
  * Signals the broadcast reads. Whoever owns the backing Signal (the element, or another component
@@ -67,7 +64,7 @@ export type BroadcastInput = {
 	/**
 	 * Whether to publish a stats track and name it in the catalog's `stats` section. Defaults to
 	 * false. The track reports each rendition's {@link Rendition.stats} under its ID, plus the
-	 * connection's PROBE round-trip time, about once a second while someone subscribes.
+	 * connection's transport counters and PROBE round-trip time, about once a second while someone subscribes.
 	 */
 	stats: Getter<boolean>;
 
@@ -76,6 +73,8 @@ export type BroadcastInput = {
 	 * while the stats track has a subscriber, since observing it asks the peer for PROBE updates.
 	 */
 	probe: Getter<Moq.Connection.Probe | undefined>;
+	/** Transport counters observed while the report has a subscriber. */
+	sample: Getter<Moq.Connection.Sample | undefined>;
 
 	/**
 	 * Where viewers may publish feedback, relative to the broadcast as a rendition's `broadcast`
@@ -87,6 +86,29 @@ export type BroadcastInput = {
 
 	/** Which renditions wait for a subscriber before encoding. Defaults to `"retain"`. */
 	onDemand: Getter<OnDemand>;
+};
+
+/** Constructor options for {@link Broadcast}. */
+export type BroadcastProps = Inputs<BroadcastInput>;
+
+/** Signals the broadcast derives. */
+export type BroadcastOutput = {
+	/**
+	 * The underlying network broadcast, recreated when the name, enabled state, or maxAge changes,
+	 * and is `undefined` in between. It lives in the origin rather than any session, so it spans
+	 * reconnects. Exposed so an application can serve its own tracks alongside the built-in
+	 * catalog/audio/video, e.g. `active.createTrack("meta.json")` plus a matching `catalog` section.
+	 * Names under a rendition's ID (`video/1`) are reserved for that rendition's replacement tracks.
+	 * Reacquire it via an effect, since a rename swaps in a fresh producer.
+	 */
+	active: Getter<Moq.Broadcast.Producer | undefined>;
+
+	/**
+	 * The catalog's `sync.interval` the current network broadcast declared: the longest group any
+	 * video or audio rendition promised when media was first listed. Fixed for the network
+	 * broadcast, so an encoder holds its groups within it. Undefined until declared.
+	 */
+	join: Getter<Duration | undefined>;
 };
 
 /**
@@ -139,17 +161,13 @@ export class Broadcast {
 	 */
 	readonly catalog = new CatalogProducer();
 
-	readonly #net = new Signal<Moq.Broadcast.Producer | undefined>(undefined);
+	readonly #out = {
+		active: new Signal<Moq.Broadcast.Producer | undefined>(undefined),
+		join: new Signal<Duration | undefined>(undefined),
+	};
 
-	/**
-	 * The underlying network broadcast, recreated when the name, enabled state, or maxAge changes,
-	 * and is `undefined` in between. It lives in the origin rather than any session, so it spans
-	 * reconnects. Exposed so an application can serve its own tracks alongside the built-in
-	 * catalog/audio/video, e.g. `net.createTrack("meta.json")` plus a matching `catalog` section.
-	 * Names under a rendition's ID (`video/1`) are reserved for that rendition's replacement tracks.
-	 * Reacquire it via an effect, since a rename swaps in a fresh producer.
-	 */
-	readonly net: Getter<Moq.Broadcast.Producer | undefined> = this.#net;
+	/** The network broadcast and the group length it declared, read-only. */
+	readonly out: Readonlys<BroadcastOutput> = this.#out;
 
 	/**
 	 * @internal The highest timestamp each rendition has written, which each encoder measures its
@@ -172,21 +190,13 @@ export class Broadcast {
 	// The renditions of the current network broadcast, undefined while there is none.
 	readonly #publication = new Signal<Publication | undefined>(undefined);
 
-	readonly #join = new Signal<Duration | undefined>(undefined);
-
-	/**
-	 * The catalog's `sync.interval` the current network broadcast declared, in milliseconds:
-	 * the longest group any video or audio rendition promised when media was first listed. Fixed
-	 * for the network broadcast, so an encoder holds its groups within it. Undefined until declared.
-	 */
-	readonly join: Getter<Duration | undefined> = this.#join;
-
 	// Each catalog ID in the latest catalog fold, which seeds a new network broadcast's publication.
 	#listed = new Map<string, Listing>();
 
+	readonly #started = now();
 	#signals = new Effect();
 
-	constructor(props?: Inputs<BroadcastInput>) {
+	constructor(props?: BroadcastProps) {
 		this.in = {
 			origin: getter(props?.origin),
 			enabled: getter(props?.enabled ?? true),
@@ -198,6 +208,7 @@ export class Broadcast {
 			maxAge: getter(props?.maxAge),
 			stats: getter(props?.stats ?? false),
 			probe: getter(props?.probe),
+			sample: getter(props?.sample),
 			echoPath: getter(props?.echoPath),
 			onDemand: getter(props?.onDemand ?? "retain"),
 		};
@@ -322,7 +333,7 @@ export class Broadcast {
 			publication.join = longestGroup(effect, renditions);
 		}
 		const join = publication?.join;
-		this.#join.set(join === undefined ? undefined : Duration.millis(join));
+		this.#out.join.set(join === undefined ? undefined : Duration.millis(join));
 
 		this.catalog.mutate((catalog) => {
 			if (join !== undefined) {
@@ -371,7 +382,7 @@ export class Broadcast {
 		const name = effect.get(this.in.name);
 		if (Moq.Path.tryResolve(name, path) === undefined) {
 			console.warn(
-				`not soliciting feedback: echo path ${JSON.stringify(path)} walks above the root from ${name}`,
+				`not soliciting feedback: echo path ${JSON.stringify(path)} walks above the root from ${name} or exceeds the path limits`,
 			);
 			return;
 		}
@@ -392,7 +403,7 @@ export class Broadcast {
 		const writer = report();
 
 		this.catalog.mutate((catalog) => {
-			catalog.stats = { track: STATS_TRACK };
+			catalog.stats = { track: Stats.TRACK };
 		});
 		effect.cleanup(() =>
 			this.catalog.mutate((catalog) => {
@@ -403,21 +414,26 @@ export class Broadcast {
 		// Observing the probe asks the peer for PROBE updates, so only do it while someone reads them.
 		const watched = writer.track.demand().wanted;
 		effect.run((demand) => {
-			if (demand.get(watched)) demand.get(this.in.probe);
+			if (demand.get(watched)) {
+				demand.cleanup(this.in.probe.subscribe(() => {}));
+				demand.cleanup(this.in.sample.subscribe(() => {}));
+			}
 		});
 
 		effect.interval(() => writer.update(this.#stats()), Report.INTERVAL);
 	}
 
-	// What each listed rendition has sent, keyed by its catalog ID, and the connection's round-trip time.
+	// What each listed rendition has sent, keyed by its catalog ID, alongside the current transport measurements.
 	#stats(): Stats.SnapshotInput {
 		const renditions: Record<string, Stats.RenditionInput> = Object.create(null);
 		for (const rendition of this.#renditions.peek().values()) {
 			const stats = rendition.stats.peek();
 			if (stats && rendition.config.peek() !== undefined) renditions[rendition.name] = stats;
 		}
-		const rtt = this.in.probe.peek()?.rtt;
-		return rtt === undefined ? { renditions } : { transport: { rtt: Math.floor(rtt.asMillis()) }, renditions };
+		return {
+			transport: Report.transport("send", this.#started, this.in.probe.peek(), this.in.sample.peek()),
+			renditions,
+		};
 	}
 
 	// The names outside a publication's own that a replacement must avoid: every registered ID, and
@@ -435,7 +451,7 @@ export class Broadcast {
 			]) {
 				for (const [key, config] of Object.entries(entries ?? {})) {
 					taken.add(key);
-					taken.add(Catalog.track(key, config));
+					taken.add(Catalog.track(config, key));
 				}
 			}
 		});
@@ -463,10 +479,10 @@ export class Broadcast {
 		const broadcast = route.broadcast;
 		effect.cleanup(() => route.close());
 
-		// Expose it before serving so an application reacting to `net` can insert its own tracks.
-		this.#net.set(broadcast);
+		// Expose it before serving so an application reacting to `out.active` can insert its own tracks.
+		this.#out.active.set(broadcast);
 		effect.cleanup(() => {
-			if (this.#net.peek() === broadcast) this.#net.set(undefined);
+			if (this.#out.active.peek() === broadcast) this.#out.active.set(undefined);
 		});
 
 		// Each track lives as long as the broadcast: a track name always means the same content,
@@ -484,7 +500,7 @@ export class Broadcast {
 		// Created on first use and kept with the broadcast, like a rendition's track.
 		let stats: Report.Writer<Stats.Snapshot, Stats.SnapshotInput> | undefined;
 		const report = () => {
-			stats ??= new Report.Writer(broadcast, STATS_TRACK, Stats.SnapshotSchema);
+			stats ??= new Report.Writer(broadcast, Stats.TRACK, Stats.SnapshotSchema);
 			return stats;
 		};
 		effect.cleanup(() => stats?.finish());
@@ -520,7 +536,7 @@ export class Broadcast {
 					track.finish();
 					track.close();
 				});
-				this.catalog.serve(track, effect);
+				serveCatalog(this.catalog, track, effect);
 			}
 
 			route.announce();
@@ -544,8 +560,8 @@ export class Broadcast {
 				// A replacement registration is a new producer, so the last one's failure no longer holds.
 				if (entry.owner && entry.owner !== rendition) entry.slot.error.set(undefined);
 				const cause = inner.get(entry.slot.error);
-				// Including an idle track, which no producer holds to abort.
-				if (entry.track && cause) entry.track.abort(cause);
+				// Including an idle track, which no producer holds to close.
+				if (entry.track && cause) entry.track.close();
 				if (entry.track && entry.track.name !== entry.name) {
 					// The catalog moved this rendition to a new name for new media. End the old track
 					// cleanly on its last identity, so its subscribers follow the catalog.
@@ -576,7 +592,7 @@ export class Broadcast {
 				inner.run((gate) => {
 					const closed = gate.get(served.closed);
 					if (closed !== undefined) {
-						// A producer aborting its track directly fails the rendition the same way.
+						// A producer closing its track unfinished fails the rendition the same way.
 						if (closed && !entry.slot.error.peek()) entry.slot.error.set(closed);
 						handle.track.set(undefined);
 						return;

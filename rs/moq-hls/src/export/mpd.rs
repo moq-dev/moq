@@ -8,7 +8,8 @@
 //! the way positional numbering would.
 //!
 //! URIs are relative to the manifest (`/<broadcast>/manifest.mpd`), under the publisher identity
-//! it lists, by its token (`@<token>/<kind>/<rendition>/...`). The rendition name is
+//! it lists, by its token (`@<token>/<kind>/<rendition>/...`). A text rendition is an adaptation set
+//! of its own, of standalone WebVTT segments (`text/vtt`) on the same timeline. The rendition name is
 //! percent-encoded as one path segment, using the HLS master's set, and the finished URL
 //! is then XML-escaped, so a name containing `/` still resolves under the broadcast. The
 //! `Representation` id keeps the raw name. The resources are shared byte-for-byte with the
@@ -29,7 +30,7 @@ use super::master::PATH_SEGMENT;
 pub(crate) struct Representation {
 	/// Rendition name. URLs carry it as one percent-encoded path segment; the id keeps it raw.
 	pub name: String,
-	/// Whether this is a video or audio rendition (also the URL path component).
+	/// Whether this is a video, audio, or text rendition (also the URL path component).
 	pub kind: Kind,
 	/// `@bandwidth`, in bits per second.
 	pub bandwidth: u64,
@@ -55,8 +56,13 @@ pub(crate) struct Representation {
 	/// Whether this rendition's window has ended (the broadcast finished). Not rendered;
 	/// [`Manifest`] callers use it to pick static vs dynamic.
 	pub ended: bool,
-	/// The init segment's content hash (`init.{init}.mp4`).
-	pub init: String,
+	/// The init segment's content hash (`init.{init}.mp4`), or `None` for standalone WebVTT.
+	pub init: Option<String>,
+	/// The text rendition's language, for its adaptation set's `@lang`.
+	pub lang: Option<String>,
+	/// The text rendition describes every sound (`Role` `caption`) rather than the dialogue
+	/// (`subtitle`).
+	pub caption: bool,
 	/// The [`tag`](super::segments::tag) of the record track numbering the segments.
 	pub tag: String,
 	/// The publisher run every segment URL carries (`seg/{generation}.{tag}.t$Time$.m4s`).
@@ -80,6 +86,8 @@ pub(crate) struct Manifest {
 	pub video: Vec<Representation>,
 	/// Audio representations, in catalog order.
 	pub audio: Vec<Representation>,
+	/// Text representations, by name.
+	pub text: Vec<Representation>,
 }
 
 /// Escape a string for use inside an XML attribute value.
@@ -151,17 +159,20 @@ fn render_representation(out: &mut String, identity: &str, rep: &Representation,
 		.map(|generation| format!("{generation}."))
 		.unwrap_or_default();
 	let suffix = query.map(|query| format!("?{query}")).unwrap_or_default();
-	let initialization = escape(&format!("@{identity}/{kind}/{segment}/init.{}.mp4{suffix}", rep.init));
+	let extension = match rep.kind {
+		Kind::Text => "vtt",
+		Kind::Video | Kind::Audio => "m4s",
+	};
 	let media = escape(&format!(
-		"@{identity}/{kind}/{segment}/seg/{generation}{}.t$Time$.m4s{suffix}",
+		"@{identity}/{kind}/{segment}/seg/{generation}{}.t$Time$.{extension}{suffix}",
 		rep.tag
 	));
 
-	let mut attrs = format!(
-		"id=\"{kind}/{id}\" bandwidth=\"{}\" codecs=\"{}\"",
-		rep.bandwidth,
-		escape(&rep.codec)
-	);
+	let mut attrs = format!("id=\"{kind}/{id}\" bandwidth=\"{}\"", rep.bandwidth);
+	// A `text/vtt` adaptation set needs no codec: the MIME type names the format.
+	if rep.kind != Kind::Text {
+		let _ = write!(attrs, " codecs=\"{}\"", escape(&rep.codec));
+	}
 	if let (Some(width), Some(height)) = (rep.width, rep.height) {
 		let _ = write!(attrs, " width=\"{width}\" height=\"{height}\"");
 	}
@@ -180,9 +191,17 @@ fn render_representation(out: &mut String, identity: &str, rep: &Representation,
 		);
 	}
 
+	let initialization = rep
+		.init
+		.as_ref()
+		.map(|init| {
+			let url = escape(&format!("@{identity}/{kind}/{segment}/init.{init}.mp4{suffix}"));
+			format!(" initialization=\"{url}\"")
+		})
+		.unwrap_or_default();
 	let _ = writeln!(
 		out,
-		"        <SegmentTemplate timescale=\"{}\" initialization=\"{initialization}\" media=\"{media}\">",
+		"        <SegmentTemplate timescale=\"{}\"{initialization} media=\"{media}\">",
 		rep.timescale.max(1)
 	);
 	let _ = writeln!(out, "          <SegmentTimeline>");
@@ -218,6 +237,7 @@ fn render_adaptation_sets<'a>(
 	let (content, mime) = match kind {
 		Kind::Video => ("video", "video/mp4"),
 		Kind::Audio => ("audio", "audio/mp4"),
+		Kind::Text => ("text", "text/vtt"),
 	};
 	for representations in codecs.values() {
 		// Groups open on keyframes. `segmentAlignment` is left out (false): each rendition lists
@@ -229,6 +249,25 @@ fn render_adaptation_sets<'a>(
 		for rep in representations {
 			render_representation(out, identity, rep, query);
 		}
+		let _ = writeln!(out, "    </AdaptationSet>");
+	}
+}
+
+/// Render one adaptation set per text representation: renditions of different languages or roles
+/// are never switched between.
+fn render_text_sets(out: &mut String, identity: &str, representations: &[Representation], query: Option<&str>) {
+	for rep in representations.iter().filter(|rep| !rep.segments.is_empty()) {
+		let mut attrs = String::from("contentType=\"text\" mimeType=\"text/vtt\"");
+		if let Some(lang) = &rep.lang {
+			let _ = write!(attrs, " lang=\"{}\"", escape(lang));
+		}
+		let _ = writeln!(out, "    <AdaptationSet {attrs}>");
+		let role = if rep.caption { "caption" } else { "subtitle" };
+		let _ = writeln!(
+			out,
+			"      <Role schemeIdUri=\"urn:mpeg:dash:role:2011\" value=\"{role}\"/>"
+		);
+		render_representation(out, identity, rep, query);
 		let _ = writeln!(out, "    </AdaptationSet>");
 	}
 }
@@ -294,6 +333,7 @@ pub(crate) fn render_manifest(manifest: &Manifest, query: Option<&str>) -> Strin
 	let _ = writeln!(out, "  <Period id=\"0\" start=\"{}\">", xs_duration(Duration::ZERO));
 	render_adaptation_sets(&mut out, &manifest.identity, Kind::Video, manifest.video.iter(), query);
 	render_adaptation_sets(&mut out, &manifest.identity, Kind::Audio, manifest.audio.iter(), query);
+	render_text_sets(&mut out, &manifest.identity, &manifest.text, query);
 	let _ = writeln!(out, "  </Period>");
 	let _ = writeln!(out, "</MPD>");
 	out
@@ -317,7 +357,9 @@ mod tests {
 			timescale: 1000,
 			segments,
 			ended,
-			init: "0123abcd".into(),
+			init: Some("0123abcd".into()),
+			lang: None,
+			caption: false,
 			tag: "ab12cd34".into(),
 			generation: None,
 		}
@@ -343,7 +385,9 @@ mod tests {
 			timescale: 1000,
 			segments,
 			ended,
-			init: "4567cdef".into(),
+			init: Some("4567cdef".into()),
+			lang: None,
+			caption: false,
 			tag: "ab12cd34".into(),
 			generation: None,
 		}
@@ -359,6 +403,7 @@ mod tests {
 			finished: false,
 			video: vec![video(vec![(0, 2_000), (2_000, 2_000)], false)],
 			audio: vec![audio(vec![(0, 2_000), (2_000, 2_000)], false)],
+			text: Vec::new(),
 		};
 
 		let out = render_manifest(&manifest, None);
@@ -401,6 +446,7 @@ mod tests {
 			// keeps its segment-to-time mapping across the live-to-static reload.
 			video: vec![video(vec![(10_000, 2_000), (12_000, 2_500)], true)],
 			audio: Vec::new(),
+			text: Vec::new(),
 		};
 
 		let out = render_manifest(&manifest, None);
@@ -423,6 +469,7 @@ mod tests {
 			finished: false,
 			video: vec![video(vec![(0, 2_000)], false)],
 			audio: Vec::new(),
+			text: Vec::new(),
 		};
 
 		let out = render_manifest(&manifest, Some("jwt=abc.def&x=1"));
@@ -442,6 +489,7 @@ mod tests {
 			finished: false,
 			video: vec![rep],
 			audio: Vec::new(),
+			text: Vec::new(),
 		};
 
 		let out = render_manifest(&manifest, None);
@@ -466,6 +514,7 @@ mod tests {
 			finished: false,
 			video: vec![video(vec![(0, 2_000)], false)],
 			audio: vec![audio(Vec::new(), false)],
+			text: Vec::new(),
 		};
 
 		let out = render_manifest(&manifest, None);
@@ -485,6 +534,7 @@ mod tests {
 				finished: false,
 				video: vec![rep],
 				audio: Vec::new(),
+				text: Vec::new(),
 			},
 			query,
 		)
@@ -542,6 +592,7 @@ mod tests {
 			finished: false,
 			video: vec![video(vec![(0, 2_000)], false)],
 			audio: Vec::new(),
+			text: Vec::new(),
 		};
 		let out = render_manifest(&manifest, Some("jwt=abc"));
 		let base = url::Url::parse("https://example.com/live/manifest.mpd").unwrap();
@@ -556,7 +607,7 @@ mod tests {
 			assert_eq!(url.query(), Some("jwt=abc"));
 			assert_eq!(url.fragment(), None);
 			let route = Route::parse(url.path()).unwrap();
-			assert_eq!(route.broadcast, "live");
+			assert_eq!(route.broadcast.as_str(), "live");
 			match route.resource {
 				Resource::Init {
 					token: actual,

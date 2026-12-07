@@ -104,6 +104,15 @@ mod probe {
 	use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize};
 	use windows::core::Interface;
 
+	/// An owned reference to the COM interface a frame lends as `raw`.
+	fn borrowed<T: Interface + Clone>(raw: std::ptr::NonNull<std::ffi::c_void>) -> T {
+		let raw = raw.as_ptr();
+		// SAFETY: `raw` is a live `T` the frame holds for the length of this borrow.
+		unsafe { T::from_raw_borrowed(&raw) }
+			.expect("a COM interface is never null")
+			.clone()
+	}
+
 	/// The source stream the probe decodes, and the size it scales down to.
 	const SOURCE: Size = Size {
 		width: 320,
@@ -840,7 +849,7 @@ mod probe {
 	fn stream() -> Result<Vec<Vec<u8>>> {
 		let mut config =
 			moq_video::encode::Config::new(SOURCE.width, SOURCE.height, moq_video::FrameRate::new(30, 1).unwrap());
-		config.kind = moq_video::encode::Kind::Software;
+		config.backend = moq_video::encode::Backend::Software;
 		let mut encoder = moq_video::encode::Encoder::new(&config).context("openh264 encoder")?;
 
 		let mut out = Vec::new();
@@ -849,8 +858,8 @@ mod probe {
 				encoder.cut().unwrap();
 			}
 			let frame = Frame::new(
-				Surface::I420(gradient(index)),
 				moq_net::Timestamp::from_micros(index * 33_333).unwrap(),
+				Surface::I420(gradient(index)),
 			);
 			encoder.encode(&frame).context("encode")?;
 			while let Some(encoded) = encoder.receive().context("encode")? {
@@ -887,7 +896,7 @@ mod probe {
 	/// mode that does not wedge still says whether it produced a picture.
 	fn report(device: &ID3D11Device, scaled: &ID3D11Texture2D, source: &I420) -> Result<()> {
 		let got = download_i420(device, scaled, TARGET)?;
-		let expected = Frame::new(Surface::I420(source.clone()), moq_net::Timestamp::ZERO)
+		let expected = Frame::new(moq_net::Timestamp::ZERO, Surface::I420(source.clone()))
 			.resize(TARGET, &moq_video::resize::Config::default())
 			.context("cpu resize")?
 			.surface
@@ -1043,7 +1052,7 @@ mod probe {
 		eprintln!("[crate] decode via moq_video::decode::Decoder, then scale its device");
 
 		let mut catalog = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 0x1f,
@@ -1052,7 +1061,7 @@ mod probe {
 		catalog.coded_height = Some(SOURCE.height);
 
 		let mut config = moq_video::decode::Config::new();
-		config.kind = moq_video::decode::Kind::Named("mediafoundation".into());
+		config.backend = moq_video::decode::Backend::Named("mediafoundation".into());
 		let mut decoder = moq_video::decode::Decoder::new(&catalog, &config).context("Media Foundation decoder")?;
 
 		let mut frames = Vec::new();
@@ -1068,9 +1077,10 @@ mod probe {
 		};
 		eprintln!("[crate] decoded {} frames; building the scaler now", frames.len());
 
-		let device = texture.device().clone();
+		let device: ID3D11Device = borrowed(texture.device());
+		let source: ID3D11Texture2D = borrowed(texture.texture());
 		let scaler = Scaler::new(&device, SOURCE, TARGET)?;
-		let scaled = scaler.scale(&device, texture.texture(), SOURCE, TARGET)?;
+		let scaled = scaler.scale(&device, &source, SOURCE, TARGET)?;
 		report(&device, &scaled, &gradient(0))
 	}
 
@@ -1107,7 +1117,7 @@ mod probe {
 		eprintln!("[ladder] one decoder + {RUNGS} GPU-resize and hardware-encode rungs on one device");
 
 		let mut catalog = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 0x1f,
@@ -1116,7 +1126,7 @@ mod probe {
 		catalog.coded_height = Some(SOURCE.height);
 
 		let mut config = moq_video::decode::Config::new();
-		config.kind = moq_video::decode::Kind::Named("mediafoundation".into());
+		config.backend = moq_video::decode::Backend::Named("mediafoundation".into());
 		let mut decoder = moq_video::decode::Decoder::new(&catalog, &config).context("Media Foundation decoder")?;
 
 		let units = stream()?;
@@ -1136,8 +1146,8 @@ mod probe {
 		let Surface::Texture(texture) = &first.surface else {
 			bail!("the decoder did not produce a GPU texture on this machine");
 		};
-		let device = texture.device().clone();
-		let source = texture.texture().clone();
+		let device: ID3D11Device = borrowed(texture.device());
+		let source: ID3D11Texture2D = borrowed(texture.texture());
 		let frames = [first];
 		eprintln!("[ladder] primed the decoder; starting live decode and the rungs");
 
@@ -1156,7 +1166,7 @@ mod probe {
 						target.height,
 						moq_video::FrameRate::new(30, 1).unwrap(),
 					);
-					config.kind = moq_video::encode::Kind::Named("mediafoundation".into());
+					config.backend = moq_video::encode::Backend::Named("mediafoundation".into());
 					let mut encoder = moq_video::encode::Encoder::new(&config)
 						.with_context(|| format!("ladder rung {rung} hardware encoder"))?;
 					while !stop.load(Ordering::Relaxed) {

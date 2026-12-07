@@ -17,10 +17,15 @@ import 'src/surface.dart';
 
 export 'src/surface.dart' show PixelBuffer, Surface, UnknownSurface;
 
-/// Encodes raw pictures and publishes them as a track; construct it from the broadcast's `CatalogProducer`.
+/// Encodes raw pictures and publishes them as a track; create one from the broadcast's
+/// `CatalogProducer` with `await Producer.open(...)`.
+///
+/// Await each call before the next: a call made while another is in flight fails with
+/// `BusyMoqException`, so a camera that outruns the encoder drops frames instead of queueing them.
 typedef Producer = MoqVideoProducer;
 
-/// Encodes raw pictures without publishing them.
+/// Encodes raw pictures without publishing them; create one with `await Encoder.open(...)` and
+/// await each call before the next, as with [Producer].
 typedef Encoder = MoqVideoEncoder;
 
 /// The pixel layout, resolution, and framerate written to a [Producer].
@@ -29,8 +34,30 @@ typedef EncoderInput = MoqVideoEncoderInput;
 /// The codec, bitrate, group mode, and backend preference.
 typedef EncoderOutput = MoqVideoEncoderOutput;
 
-/// What a [Consumer] delivers: an optional resize, a delay, and whether to keep the decoder's surface (macOS and iOS).
+/// Selects the decoder and configures what a [Consumer] delivers.
+/// On Raspberry Pi 4, automatic selection may pick the higher-latency V4L2 decoder.
+/// Set `backend: Software()` to use OpenH264 for H.264.
 typedef DecoderOutput = MoqVideoDecoderOutput;
+
+/// A catalog video rendition and how to decode it, for [Consumer.subscribe].
+typedef TrackConfig = MoqVideoTrackConfig;
+
+/// A specific encoder or decoder backend. A null `backend` prefers a platform
+/// hardware codec, falling back to software.
+typedef Backend = MoqVideoBackend;
+
+/// Hardware only; fails if none is available. On Android this means MediaCodec,
+/// whichever codec the device prefers, which is a software one on a device
+/// without hardware for it, such as an emulator. A device with no codec for the
+/// stream at all fails.
+typedef Hardware = HardwareMoqVideoBackend;
+
+/// Software only (OpenH264, H.264 only).
+typedef Software = SoftwareMoqVideoBackend;
+
+/// A specific backend by name: `videotoolbox`, `mediafoundation`, `mediacodec`,
+/// `vaapi`, `v4l2`, `nvenc` for encoding, `nvdec` for decoding, or `openh264`.
+typedef Named = NamedMoqVideoBackend;
 
 /// One raw picture with its presentation timestamp.
 typedef Frame = MoqVideoFrame;
@@ -44,21 +71,6 @@ typedef Codec = MoqVideoCodec;
 /// A CPU pixel layout (I420 or RGBA).
 typedef PixelFormat = MoqVideoPixelFormat;
 
-/// The encoder backend preference.
-typedef EncoderKind = MoqVideoEncoderKind;
-
-/// Prefer a platform hardware encoder, falling back to software.
-typedef AutoEncoder = AutoMoqVideoEncoderKind;
-
-/// Hardware only; fails if none is available.
-typedef HardwareEncoder = HardwareMoqVideoEncoderKind;
-
-/// Software only (openh264, H.264 only).
-typedef SoftwareEncoder = SoftwareMoqVideoEncoderKind;
-
-/// A specific backend by name, such as `videotoolbox`, `mediafoundation`, or `openh264`.
-typedef NamedEncoder = NamedMoqVideoEncoderKind;
-
 /// Input, codec settings, and publication ownership for a producer.
 typedef ProducerOptions = MoqVideoProducerOptions;
 
@@ -71,19 +83,12 @@ final class Consumer {
 
   Consumer._(this._inner);
 
-  /// Subscribe to the catalog video rendition [id] and decode it.
+  /// Subscribe to the catalog video rendition [config] names and decode it.
   static UniffiRustFuture<Consumer> subscribe({
     required MoqBroadcastConsumer broadcast,
-    required String id,
-    required MoqVideo catalogVideo,
-    required DecoderOutput output,
+    required TrackConfig config,
   }) => _MappedFuture(
-    MoqVideoConsumer.subscribe(
-      broadcast: broadcast,
-      id: id,
-      catalogVideo: catalogVideo,
-      output: output,
-    ),
+    MoqVideoConsumer.subscribe(broadcast: broadcast, config: config),
     Consumer._,
   );
 
@@ -100,7 +105,8 @@ final class Consumer {
   void dispose() => _inner.dispose();
 }
 
-/// One item a [Consumer] reads, in delivery order: [ReadFrame], [ReadGap], or [ReadEnd].
+/// One item a [Consumer] reads, in delivery order: [ReadFrame], [ReadGap], [ReadEnd], or
+/// [ReadUnknown].
 sealed class Read {
   const Read._();
 
@@ -111,7 +117,9 @@ sealed class Read {
       duration,
     ),
     EndMoqVideoRead(:final end) => ReadEnd._(end),
-    _ => throw StateError('unknown video read: $read'),
+    // The generated union is not sealed, so a variant newer than this wrapper
+    // reads as unknown too.
+    _ => const ReadUnknown._(),
   };
 }
 
@@ -142,6 +150,11 @@ final class ReadEnd extends Read {
   const ReadEnd._(this.end) : super._();
 }
 
+/// A read kind this version cannot name yet, carrying no media: read past it.
+final class ReadUnknown extends Read {
+  const ReadUnknown._() : super._();
+}
+
 /// A decoded picture from a [Consumer]; `dispose()` it promptly, since held frames stall the decoder.
 final class DecodedFrame {
   final MoqVideoDecodedFrame _inner;
@@ -157,14 +170,20 @@ final class DecodedFrame {
   /// The decoded height in pixels.
   int height() => _inner.height();
 
-  /// The picture converted to tightly packed CPU pixels in [format].
+  /// The picture converted to tightly packed CPU pixels in [format]; throws
+  /// `ClosedMoqException` after [close].
   Uint8List pixels({required PixelFormat format}) =>
       _inner.pixels(format: format);
 
-  /// The decoder's platform surface, or null when the frame is in CPU memory.
+  /// The decoder's platform surface, or null when the frame is in CPU memory;
+  /// throws `ClosedMoqException` after [close].
   Surface? surface() => _inner.surface();
 
-  /// Release the frame's surface back to the decoder.
+  /// Release the surface to the decoder's pool now, invalidating every [surface]
+  /// handle, rather than when the frame is disposed. Closing again does nothing.
+  void close() => _inner.close();
+
+  /// Release the native frame, and its surface if [close] has not.
   void dispose() => _inner.dispose();
 }
 

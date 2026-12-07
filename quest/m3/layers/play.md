@@ -12,7 +12,7 @@ without a composition plays as today.
 ## Plan
 
 Fetch only children a visible picture or an unmuted sound uses, at the composition's priorities through moq-lite's
-subscription priorities, and unsubscribe a toggled-off child. Prove placement
+subscription priorities, and unsubscribe a toggled-off child. Match per-orientation picture placements (landscape/portrait) to the picked video rendition: when no placement exists for that orientation, fall back to drawing the main picture alone while keeping unmuted child audio subscribed and mixed (per [moq-dev/moq#10930](https://github.com/moq-dev/moq/issues/10930)). Prove placement
 and timing against the epic's fixture.
 
 Decided 2026-11-09 (maintainer, moq-dev/studio /quest-audit): the viewer

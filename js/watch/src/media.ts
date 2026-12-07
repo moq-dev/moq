@@ -1,6 +1,6 @@
 import { Container } from "@moq/hang";
 import type * as Moq from "@moq/net";
-import { Error as NetError } from "@moq/net";
+import { Errors as NetError } from "@moq/net";
 import { type Effect, type Getter, type GetterInit, getter } from "@moq/signals";
 
 /**

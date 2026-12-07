@@ -154,7 +154,7 @@ impl fmt::Debug for Selection {
 
 impl PartialEq for Selection {
 	fn eq(&self, other: &Self) -> bool {
-		self.kind == other.kind && self.restore.same_channel(&other.restore)
+		self.kind == other.kind && self.restore.is_clone(&other.restore)
 	}
 }
 impl Eq for Selection {}

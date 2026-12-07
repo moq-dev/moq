@@ -2,20 +2,10 @@ import * as Catalog from "@moq/hang/catalog";
 import * as Json from "@moq/json";
 import * as Msf from "@moq/msf";
 import type * as Moq from "@moq/net";
-import { Error as NetError, Path, Track } from "@moq/net";
-import {
-	Derived,
-	Effect,
-	type Getter,
-	type GetterType,
-	getter,
-	type Inputs,
-	type Readonlys,
-	readonlys,
-	Signal,
-} from "@moq/signals";
+import { Errors as NetError, Path, Track } from "@moq/net";
+import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 
-import { toHang } from "./msf";
+import { toHang } from "./msf.ts";
 
 type ReferencedRendition = {
 	broadcast?: Path.Relative;
@@ -125,7 +115,7 @@ function mergeRenditions<T extends Rendition>(
 				config.broadcast === undefined ? include.path : Path.tryResolve(include.path, config.broadcast);
 			const name = `${include.id}/${id}`;
 			if (target === undefined || taken.has(name)) continue;
-			const track = Catalog.track(id, config);
+			const track = Catalog.track(config, id);
 			const key = mediaKey(target, track);
 			if (seen.has(key)) continue;
 			const broadcast = target === base ? undefined : Path.relative(target, base);
@@ -163,7 +153,7 @@ function withIncludes(
 	for (const renditions of [root.video?.renditions, root.audio?.renditions]) {
 		for (const [id, config] of Object.entries(renditions ?? {})) {
 			const path = config.broadcast === undefined ? base : Path.tryResolve(base, config.broadcast);
-			if (path !== undefined) seen.add(mediaKey(path, Catalog.track(id, config)));
+			if (path !== undefined) seen.add(mediaKey(path, Catalog.track(config, id)));
 		}
 	}
 
@@ -244,20 +234,32 @@ export type BroadcastInput = {
 	tail: Getter<boolean>;
 };
 
+/** Constructor options for {@link Broadcast}. */
+export type BroadcastProps = Inputs<BroadcastInput>;
+
+/**
+ * Where a broadcast stands.
+ *
+ * - `"connecting"`: no session can answer yet: none is attached, as while the connection dials,
+ *   redials, or was refused, or one is still delivering its initial announcements.
+ * - `"offline"`: one could answer and the broadcast is not there, or its publisher finished it and
+ *   playback has nothing of it left to play.
+ * - `"loading"`: the broadcast is there and no catalog was accepted yet.
+ * - `"live"`: a catalog was accepted.
+ * - `"error"`: the origin refused the broadcast; `error` says why.
+ * - `"unsupported"`: its catalog requires a newer player.
+ */
+export type Status = "connecting" | "offline" | "loading" | "live" | "error" | "unsupported";
+
 /** Signals the component derives. */
 export type BroadcastOutput = {
-	// "connecting" means no session can answer yet: none is attached, as while the connection
-	// dials, redials, or was refused, or one is still delivering its initial announcements.
-	// "offline" means one could answer and the broadcast is not there, or its publisher finished it
-	// and playback has nothing of it left to play.
-	// "error" means the origin refused the broadcast; `error` says why.
-	// "unsupported" means its catalog requires a newer player.
-	status: Signal<"connecting" | "offline" | "loading" | "live" | "error" | "unsupported">;
-	active: Signal<Moq.Broadcast.Consumer | undefined>;
+	/** Where the broadcast stands. */
+	status: Getter<Status>;
+	active: Getter<Moq.Broadcast.Consumer | undefined>;
 
 	// Why the origin refused the broadcast, while `status` is "error". A refusal is final:
 	// only a fresh request (a new `name`, `origin`, or `follow`, or re-enabling) clears it and asks again.
-	error: Signal<Error | undefined>;
+	error: Getter<Error | undefined>;
 
 	// The effective catalog: the fetched one, or a copy of input.catalog in manual mode, minus
 	// any rendition this consumer can't use (see `#runFiltered`). A rendition referencing another
@@ -268,10 +270,8 @@ export type BroadcastOutput = {
 	// `broadcast` reference to where the media lives, so one selection spans them all. Only the
 	// selected rendition subscribes to media. One reading media already listed, such as the source
 	// an include relists, is left out, and an include's own `include` is never expanded.
-	catalog: Signal<Catalog.Root | undefined>;
+	catalog: Getter<Catalog.Root | undefined>;
 };
-
-type Status = GetterType<BroadcastOutput["status"]>;
 
 // What the catalog run reports, where "absent" means no handle to read; `#runStatus` turns that
 // into "connecting" or "offline".
@@ -282,14 +282,14 @@ export class Broadcast {
 	/** The wired inputs, read-only. */
 	readonly in: Readonlys<BroadcastInput>;
 
-	readonly #out: BroadcastOutput = {
+	readonly #out = {
 		status: new Signal<Status>("connecting"),
 		active: new Signal<Moq.Broadcast.Consumer | undefined>(undefined),
 		error: new Signal<Error | undefined>(undefined),
 		catalog: new Signal<Catalog.Root | undefined>(undefined),
 	};
 	/** The derived outputs, read-only. */
-	readonly out = readonlys(this.#out);
+	readonly out: Readonlys<BroadcastOutput> = this.#out;
 
 	// One announcement watch per referenced broadcast, shared by callers, so the origin only asks
 	// its relay about the broadcasts a catalog actually references.
@@ -319,6 +319,9 @@ export class Broadcast {
 			users: number;
 		}
 	>();
+	readonly #refusals = new Signal<
+		{ origin: Moq.Origin.Reader; follow: boolean; paths: ReadonlySet<Moq.Path.Valid> } | undefined
+	>(undefined);
 
 	// The catalog as published, before renditions this consumer cannot use are dropped. Kept
 	// separate so the effective catalog can be re-derived when a reference becomes reachable.
@@ -342,10 +345,7 @@ export class Broadcast {
 
 	#signals: Effect;
 
-	constructor(props?: Inputs<BroadcastInput>) {
-		for (const renamed of ["reload", "announced"]) {
-			if (props && renamed in props) throw new Error(`Watch.Broadcast: \`${renamed}\` was renamed to \`follow\``);
-		}
+	constructor(props?: BroadcastProps) {
 		this.#signals = new Effect();
 		this.in = {
 			origin: getter(props?.origin),
@@ -396,12 +396,15 @@ export class Broadcast {
 		this.#out.status.set(connecting ? "connecting" : "offline");
 	}
 
-	// Publish the catalog minus every rendition naming a broadcast that isn't announced to us.
-	// Selecting one would render nothing, since `relativeBroadcast` resolves it to no broadcast at
-	// all. Reruns as announcements arrive, so a rendition appears once its broadcast does.
+	// Omit unreachable renditions. Announcements can restore a rendition, and a new origin or
+	// request mode can make a previously refused reference usable again.
 	#runFiltered(effect: Effect): void {
 		const raw = effect.get(this.#raw);
-		if (!raw) return;
+		const refusals = effect.get(this.#refusals);
+		if (!raw) {
+			this.#refusals.set(undefined);
+			return;
+		}
 
 		const included: Included[] = [];
 		for (const [id, child] of effect.get(this.#included)) {
@@ -410,11 +413,26 @@ export class Broadcast {
 			if (listed && catalog) included.push({ id, path: effect.get(child.in.name), catalog });
 		}
 
-		const usable: Usable = (rel) => this.#relativeTarget(effect, rel) !== undefined;
+		const applicable =
+			refusals && refusals.origin === effect.get(this.in.origin) && refusals.follow === effect.get(this.in.follow)
+				? refusals
+				: undefined;
+		const retained = new Set<Moq.Path.Valid>();
+		const usable: Usable = (rel) => {
+			const target = this.#relativeTarget(effect, rel);
+			if (!target) return false;
+			if (target.local || !applicable?.paths.has(target.path)) return true;
+			retained.add(target.path);
+			return false;
+		};
 		effect.set(
 			this.#out.catalog,
 			withIncludes(raw, filterCatalog(raw, usable), effect.get(this.in.name), included, usable),
 		);
+		// Only remember refusals for references the current catalog still lists.
+		if (applicable !== refusals || (applicable && retained.size !== applicable.paths.size)) {
+			this.#refusals.set(applicable && retained.size ? { ...applicable, paths: retained } : undefined);
+		}
 	}
 
 	// Select every include the catalog lists, opening each one's catalog but none of its media. An
@@ -466,17 +484,35 @@ export class Broadcast {
 		return held;
 	}
 
-	// Share one origin request across callers reading the same referenced broadcast.
 	#requestBroadcast(
+		origin: Moq.Origin.Reader,
+		path: Moq.Path.Valid,
+		follow: boolean,
+		refused: (error: Error) => void,
+	): Moq.Origin.Requesting | Moq.Origin.Following | undefined {
+		try {
+			return follow ? origin.follow(path) : origin.request(path);
+		} catch (error) {
+			refused(error instanceof Error ? error : new Error(String(error)));
+			return undefined;
+		}
+	}
+
+	// Share one origin request across callers reading the same referenced broadcast.
+	#requestReference(
 		effect: Effect,
 		origin: Moq.Origin.Reader,
 		path: Moq.Path.Valid,
+		refused: (error: Error) => void,
 	): Moq.Broadcast.Consumer | undefined {
 		const follow = effect.get(this.in.follow);
 		let entry = this.#references.get(path);
 		if (!entry || entry.origin !== origin || entry.follow !== follow) {
 			entry?.request.close();
-			entry = { origin, follow, request: follow ? origin.follow(path) : origin.request(path), users: 0 };
+			this.#references.delete(path);
+			const request = this.#requestBroadcast(origin, path, follow, refused);
+			if (!request) return undefined;
+			entry = { origin, follow, request, users: 0 };
 			this.#references.set(path, entry);
 		}
 
@@ -501,15 +537,7 @@ export class Broadcast {
 
 		const resolve = effect.get(this.#resolve);
 		if (resolve) {
-			// Like the origin request below, a path outside the origin's scope throws.
-			let active: Moq.Broadcast.Consumer | undefined;
-			try {
-				active = resolve(effect);
-			} catch (err) {
-				effect.set(this.#out.error, err instanceof Error ? err : new Error(String(err)), undefined);
-				return;
-			}
-			effect.set(this.#out.active, active, undefined);
+			effect.set(this.#out.active, resolve(effect), undefined);
 			return;
 		}
 
@@ -519,13 +547,10 @@ export class Broadcast {
 		const name = effect.get(this.in.name);
 		const follow = effect.get(this.in.follow);
 
-		let request: Moq.Origin.Requesting | Moq.Origin.Following;
-		try {
-			request = follow ? origin.follow(name) : origin.request(name);
-		} catch (err) {
-			effect.set(this.#out.error, err instanceof Error ? err : new Error(String(err)), undefined);
-			return;
-		}
+		const request = this.#requestBroadcast(origin, name, follow, (error) =>
+			effect.set(this.#out.error, error, undefined),
+		);
+		if (!request) return;
 		effect.cleanup(() => request.close());
 		let resolved = false;
 		effect.run((nested) => {
@@ -632,7 +657,7 @@ export class Broadcast {
 			let finished = false;
 			try {
 				for (;;) {
-					const update = await effect.race(fetchNext());
+					const update = await effect.race([fetchNext()]);
 					// A finished catalog means the publisher ended the broadcast. It keeps serving its tail
 					// until it closes or is withdrawn, which reruns this, so keep playing it, and read
 					// offline once `tail` has nothing left. One that ended empty has nothing to play.
@@ -673,7 +698,11 @@ export class Broadcast {
 		const base = effect.get(this.in.name);
 		const resolved = Path.tryResolve(base, rel);
 		if (resolved === undefined) {
-			console.warn("ignoring rendition: broadcast reference escapes the root", base, rel);
+			console.warn(
+				"ignoring rendition: broadcast reference escapes the root or exceeds the path limits",
+				base,
+				rel,
+			);
 			return undefined;
 		}
 
@@ -715,6 +744,14 @@ export class Broadcast {
 	 * @internal
 	 */
 	relativeBroadcast(effect: Effect, rel: Path.Relative | undefined): Moq.Broadcast.Consumer | undefined {
+		return this.#relativeBroadcast(effect, rel);
+	}
+
+	#relativeBroadcast(
+		effect: Effect,
+		rel: Path.Relative | undefined,
+		refused?: (error: Error) => void,
+	): Moq.Broadcast.Consumer | undefined {
 		const target = this.#relativeTarget(effect, rel);
 		if (!target) return undefined;
 		if (target.local) return effect.get(this.out.active);
@@ -724,7 +761,21 @@ export class Broadcast {
 		const origin = effect.get(this.in.origin);
 		if (!origin) return undefined;
 
-		return this.#requestBroadcast(effect, origin, target.path);
+		return this.#requestReference(
+			effect,
+			origin,
+			target.path,
+			refused ??
+				((error) => {
+					const follow = this.in.follow.peek();
+					const previous = this.#refusals.peek();
+					const paths =
+						previous?.origin === origin && previous.follow === follow ? previous.paths : undefined;
+					if (paths?.has(target.path)) return;
+					this.#refusals.set({ origin, follow, paths: new Set([...(paths ?? []), target.path]) });
+					console.warn("broadcast reference refused", target.path, error);
+				}),
+		);
 	}
 
 	/**
@@ -769,7 +820,10 @@ export class Broadcast {
 		});
 		child.#resolve.set((run) => {
 			const selected = run.get(entry);
-			return selected && this.relativeBroadcast(run, selected.broadcast);
+			return (
+				selected &&
+				this.#relativeBroadcast(run, selected.broadcast, (error) => run.set(child.#out.error, error, undefined))
+			);
 		});
 		effect.cleanup(() => child.close());
 		return child;

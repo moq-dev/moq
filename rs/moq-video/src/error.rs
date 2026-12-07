@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 /// Errors returned by `moq-video`.
 #[derive(Clone, Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -22,7 +20,7 @@ pub enum Error {
 	#[error("no usable video decoder found (tried: {0})")]
 	NoDecoder(String),
 
-	/// `Kind::Named` asked for an encoder this build does not have for that
+	/// `Backend::Named` asked for an encoder this build does not have for that
 	/// codec: a name that is not a backend, one whose feature is off, or one
 	/// that does not encode the codec requested.
 	#[error("no encoder named {name} for {codec:?} (this build has: {available})")]
@@ -35,7 +33,7 @@ pub enum Error {
 		available: String,
 	},
 
-	/// `Kind::Named` asked for a decoder this build does not have for that
+	/// `Backend::Named` asked for a decoder this build does not have for that
 	/// codec: a name that is not a backend, one whose feature is off, or one
 	/// that does not decode the codec requested.
 	#[error("no decoder named {name} for {codec:?} (this build has: {available})")]
@@ -76,10 +74,6 @@ pub enum Error {
 	#[error("capture source unavailable: {0}")]
 	SourceUnavailable(String),
 
-	/// The configured framerate is outside the supported range.
-	#[error("invalid framerate: {0} (must be between 1 and 1,000,000)")]
-	InvalidFramerate(u32),
-
 	/// This encoder can't change its bitrate once open, so it can't follow a
 	/// congestion-control estimate. Encoding continues at the configured rate.
 	#[error("encoder {0} cannot change bitrate while running")]
@@ -110,11 +104,11 @@ pub enum Error {
 	/// GPU rendering failure: building the pipeline, importing a frame's surface
 	/// as a texture, or the device itself.
 	#[error("render: {0}")]
-	Render(#[source] Arc<anyhow::Error>),
+	Render(String),
 
 	/// Capture / encode / codec failure (the message carries the detail).
-	#[error(transparent)]
-	Codec(Arc<anyhow::Error>),
+	#[error("{0}")]
+	Codec(String),
 
 	/// moq-mux muxer/catalog error.
 	#[error(transparent)]
@@ -131,20 +125,23 @@ pub enum Error {
 }
 
 impl Error {
-	/// A [`Codec`](Self::Codec) failure.
-	pub(crate) fn codec(err: anyhow::Error) -> Self {
-		Self::Codec(Arc::new(err))
+	/// A subscription's failure, keeping a transport error as [`Error::Net`] as a direct
+	/// subscription reports it.
+	pub(crate) fn from_mux(err: moq_mux::Error) -> Self {
+		match err {
+			moq_mux::Error::Moq(err) => Self::Net(err),
+			err => Self::Mux(err),
+		}
 	}
 
-	/// A [`Render`](Self::Render) failure.
+	/// A [`Codec`](Self::Codec) failure, with its whole context chain.
+	pub(crate) fn codec(err: anyhow::Error) -> Self {
+		Self::Codec(format!("{err:#}"))
+	}
+
+	/// A [`Render`](Self::Render) failure, with its whole context chain.
 	#[cfg(feature = "render")]
 	pub(crate) fn render(err: anyhow::Error) -> Self {
-		Self::Render(Arc::new(err))
-	}
-}
-
-impl From<anyhow::Error> for Error {
-	fn from(err: anyhow::Error) -> Self {
-		Self::codec(err)
+		Self::Render(format!("{err:#}"))
 	}
 }

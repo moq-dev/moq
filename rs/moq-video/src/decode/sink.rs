@@ -268,13 +268,13 @@ mod tests {
 	use std::sync::{Arc, Mutex};
 	use std::thread::ThreadId;
 
-	use super::super::Kind;
+	use super::super::Backend;
 	use super::super::backend::probe;
 	use super::*;
 
 	fn probe_catalog() -> VideoConfig {
 		let mut catalog = VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,
@@ -286,7 +286,7 @@ mod tests {
 
 	fn probe_config() -> Config {
 		let mut config = Config::new();
-		config.kind = Kind::Named(probe::NAME.into());
+		config.backend = Backend::Named(probe::NAME.into());
 		config
 	}
 

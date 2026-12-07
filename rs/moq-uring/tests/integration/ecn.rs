@@ -2,30 +2,22 @@
 //! the peer's `Packet::ecn` reads back, over IPv4 and IPv6, as a lone
 //! datagram and as a GSO train, with CE surviving too. Without the TOS and
 //! traffic-class control messages the peer sees no mark, its ACKs carry no
-//! ECN counts, and moq-quic disables ECN on the first one.
+//! ECN counts, and kuic disables ECN on the first one.
 //!
 //! Unsupported local kernels skip loudly; CI_STRICT makes CI refuse them.
 
 use std::net::UdpSocket;
 
-use moq_uring::{Config, Error, Worker, udp};
-
-fn worker() -> Option<Worker> {
-	match Worker::new(Config::default()) {
-		Ok(worker) => Some(worker),
-		Err(Error::Unsupported(reason)) if std::env::var_os("CI_STRICT").is_none() => {
-			eprintln!("skipping io_uring ecn test: {reason}");
-			None
-		}
-		Err(err) => panic!("worker setup failed: {err}"),
-	}
-}
+use crate::support::worker;
+use moq_uring::udp;
 
 /// Send `datagrams` datagrams of `segment` bytes marked `ecn` from one
 /// worker socket to another and return what the receiver read back.
 fn round_trip(bind: &str, config: udp::Config, ecn: Option<udp::Ecn>, datagrams: usize) -> Vec<udp::Packet> {
 	const SEGMENT: usize = 1200;
-	let Some(mut worker) = worker() else { return Vec::new() };
+	let Some(mut worker) = worker("ecn") else {
+		return Vec::new();
+	};
 	let handle = worker.handle();
 
 	let rx = UdpSocket::bind(bind).expect("bind receiver");

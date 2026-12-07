@@ -32,6 +32,16 @@ test("sign / verify - round trip selects the key by kid", async () => {
 	expect(claims.publish).toEqual(["alice"]);
 });
 
+test("sign - a set of several keys signs only with a key it can find by kid", async () => {
+	const anonymous = await Key.generate("HS256");
+	const named = await KeySet.sign({ keys: [anonymous, await Key.generate("HS256", "key-1")] }, CLAIMS);
+	expect(decodeProtectedHeader(named).kid).toBe("key-1");
+	await expect(KeySet.sign({ keys: [anonymous, await Key.generate("HS256")] }, CLAIMS)).rejects.toThrow(
+		/Cannot find signing key/,
+	);
+	expect(decodeProtectedHeader(await KeySet.sign({ keys: [anonymous] }, CLAIMS)).kid).toBeUndefined();
+});
+
 test("verify - a token signed by a key outside the set is rejected", async () => {
 	const set = await keySet("key-1");
 	const stranger = await Key.generate("HS256", "key-2");
@@ -78,6 +88,12 @@ test("sign - skips a public-only key that claims sign", async () => {
 	const set: KeySet = { keys: [publicOnly, privateKey] };
 	const token = await KeySet.sign(set, CLAIMS);
 	expect(decodeProtectedHeader(token).kid).toBe("active");
+});
+
+test("new - refuses a duplicate kid", async () => {
+	const [a, b] = await Promise.all([Key.generate("ES256", "1"), Key.generate("ES256", "1")]);
+	expect(() => KeySet.new([a, b])).toThrow(/duplicate kid/);
+	expect(KeySet.new([a, await Key.generate("ES256", "2")]).keys.length).toBe(2);
 });
 
 test("public - strips private material", async () => {

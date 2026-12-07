@@ -4,7 +4,8 @@ import * as announce from "../announced.ts";
 import type * as Auth from "../auth.ts";
 import { AuthSession } from "../auth_session.ts";
 import type { Goaway } from "../connection/goaway.ts";
-import type { Liveness } from "../connection/keep_alive.ts";
+import type { Carried } from "../connection/handshake.ts";
+import type { Liveness } from "../connection/liveness.ts";
 import type { Session } from "../connection/session.ts";
 import { detect, type Probe, type Stats, transportStats } from "../connection/stats.ts";
 import { type Transport, transportOf } from "../connection/transport.ts";
@@ -14,9 +15,10 @@ import type { Consumer as OriginConsumer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { type Reader, Readers, type Stream } from "../stream.ts";
 import { withTimeout } from "../util/timeout.ts";
+import { Budget } from "../util/yield.ts";
 import { registerWire } from "../wire.ts";
 import * as Cluster from "./cluster.ts";
-import { IetfSessionCode, type RequestKind } from "./error.ts";
+import type { RequestKind } from "./error.ts";
 import { Fetch, FetchHeader } from "./fetch.ts";
 import { GoAway } from "./goaway.ts";
 import * as Message from "./message.ts";
@@ -31,7 +33,10 @@ import { SUBSCRIBE_TRACKS_ID, SubscribeNamespace } from "./subscribe_namespace.t
 import { Subscriber } from "./subscriber.ts";
 import { MalformedAuthToken } from "./token.ts";
 import { TrackStatusRequest } from "./track.ts";
-import { type IetfVersion, Version, versionName } from "./version.ts";
+import { type IetfVersion, versionName } from "./version.ts";
+
+/** Shared by every session, so many reading GOAWAYs at once still yield. */
+const goawayBudget = new Budget();
 
 // The PADDING stream type (draft-18+): bytes a peer sends to probe for bandwidth.
 const PADDING = 0x132b3e28n;
@@ -65,7 +70,7 @@ export class Connection implements Session {
 	/** moq-transport has no PROBE, so this stays empty; see {@link Session.probe}. */
 	readonly probe: Getter<Probe> = new Signal<Probe>({});
 
-	/** The peer's liveness under a keep-alive; see {@link Session.liveness}. */
+	/** The peer's liveness, on a transport that probes it; see {@link Session.liveness}. */
 	readonly liveness: Getter<Liveness> | undefined;
 
 	/** Our tokens, which requests carry; see {@link Session.auth}. */
@@ -91,11 +96,6 @@ export class Connection implements Session {
 
 	// Module for distributing tracks.
 	#subscriber: Subscriber;
-
-	// What the peer declared about being solicited; see {@link Ietf.solicitFromSetup}.
-	#solicit: boolean | undefined;
-	// Whether our SETUP declared MoQ Solicit, which is what makes an unasked announce a fault.
-	#declaredSolicit: boolean;
 
 	// The Hop IDs this session declared; see {@link Cluster}.
 	#cluster?: Cluster.Hops;
@@ -129,7 +129,6 @@ export class Connection implements Session {
 		client,
 		publish,
 		solicit,
-		declaredSolicit = true,
 		hidden = false,
 		activeCount = false,
 		cluster,
@@ -139,6 +138,7 @@ export class Connection implements Session {
 		liveness,
 		linkCost,
 		priority = 0,
+		carry,
 	}: {
 		url: URL;
 		quic: WebTransport;
@@ -148,13 +148,8 @@ export class Connection implements Session {
 		client: boolean;
 		/** The origin whose broadcasts are served to the peer. Omit to publish nothing. */
 		publish?: OriginConsumer;
-		/**
-		 * What the peer declared about being solicited. `undefined` means it declared
-		 * nothing, which is the one case where announcing at us unasked is not a bug.
-		 */
+		/** What the peer declared about being solicited. `undefined` means it declared nothing. */
 		solicit?: boolean;
-		/** Whether our own SETUP declared MoQ Solicit; `false` only in a test acting as a peer without it. */
-		declaredSolicit?: boolean;
 		/** Whether the peer understands the HIDDEN parameter (MoQ Hidden). */
 		hidden?: boolean;
 		/** Whether both SETUPs declared MoQ Active Count. */
@@ -170,12 +165,14 @@ export class Connection implements Session {
 		early?: Reader[];
 		/** The implementation the peer's SETUP advertised, read before the session starts. */
 		peerImplementation?: string;
-		/** The peer's liveness under a keep-alive; see {@link Session.liveness}. */
+		/** The peer's liveness, on a transport that probes it; see {@link Session.liveness}. */
 		liveness?: Getter<Liveness>;
 		/** What crossing this link costs, which the SETUP exchange settled. Defaults to free. */
 		linkCost?: Cost;
 		/** This link's rank, which every route the peer sends carries. Defaults to 0. */
 		priority?: number;
+		/** What this dialer's requests carry as the session credential. */
+		carry?: Carried;
 	}) {
 		this.liveness = liveness;
 		this.url = url;
@@ -201,6 +198,8 @@ export class Connection implements Session {
 			handle,
 			draining: () => this.#goaway.peek() !== undefined || this.#phase.kind !== "open",
 		});
+		// Each request also carries the session credential, for a peer that reads tokens only there.
+		if (client && carry) this.#auth.carry(carry.token, carry.pinned);
 		// Left before anything observes the close, so a successor on the same handle never
 		// finds this session still active.
 		const leave = () => this.#auth.close();
@@ -226,15 +225,12 @@ export class Connection implements Session {
 			grant: this.#auth.scope,
 			auth: this.#auth,
 		});
-		this.#solicit = solicit;
-		this.#declaredSolicit = declaredSolicit;
 		this.#cluster = cluster;
 		this.#subscriber = new Subscriber({
 			session: this.#session,
 			quic,
 			cluster,
 			hidden,
-			activeCount,
 			goaway: this.#goaway,
 			grant: this.#auth.scope,
 			auth: this.#auth,
@@ -391,14 +387,12 @@ export class Connection implements Session {
 			case BigInt(SUBSCRIBE_TRACKS_ID): {
 				// We list no tracks by PUBLISH, so each listing is refused on its own. Only its
 				// Request ID is read; the rest of the body goes unread.
-				const requestId = await Message.decode(stream.reader, async (body) => {
-					const id = await body.u62();
+				await Message.decode(stream.reader, async (body) => {
+					await body.u62();
 					await body.discard();
-					return id;
 				}).catch((err: unknown) => {
 					throw malformed(err, "subscribe_tracks");
 				});
-				this.#spend(requestId);
 				await handed(
 					this.#refuseUnsupported(stream, "subscribe_namespace", "SUBSCRIBE_TRACKS is not supported"),
 				);
@@ -425,20 +419,6 @@ export class Connection implements Session {
 				});
 				const msg = await this.#request(stream, "publish_namespace", decoded);
 				if (!msg) break;
-
-				// Unless a test declined it, we declare that advertisements to us must be
-				// solicited (MoQ Solicit), and writing the option at all proves the peer
-				// implements the extension, whichever value it chose. It also cannot have
-				// advertised before reading our SETUP, since our SETUP is what says whether
-				// advertising unasked is allowed. So this is a bug in the peer, and a
-				// silent one on both sides if we tolerate it. Without our declaration an
-				// unasked announce is what we invited.
-				if (this.#declaredSolicit && this.#solicit !== undefined) {
-					throw new ProtocolViolation(
-						`unsolicited publish_namespace from a peer that implements MoQ Solicit: broadcast=${msg.trackNamespace}`,
-					);
-				}
-
 				await handed(this.#subscriber.runPublishNamespace(msg, stream));
 				break;
 			}
@@ -470,17 +450,10 @@ export class Connection implements Session {
 			msg = await decoded;
 		} catch (err) {
 			if (!(err instanceof MalformedAuthToken) || err.requestId === undefined) throw malformed(err, kind);
-			this.#spend(err.requestId);
 			await this.#refuseToken(stream, kind);
 			return undefined;
 		}
-		this.#spend(msg.requestId);
 		return msg;
-	}
-
-	/** Spend a request's ID, closing the session if it was already used. */
-	#spend(requestId: bigint) {
-		this.#session.checkRequestId(requestId);
 	}
 
 	/** Refuse a request we never serve NOT_SUPPORTED, ending its stream. */
@@ -570,7 +543,7 @@ export class Connection implements Session {
 	 * Reads GOAWAY from the SETUP stream.
 	 *
 	 * The session keeps serving after a GOAWAY so its groups in flight can finish while the
-	 * caller migrates; only the stream ending, or a second GOAWAY, closes it here.
+	 * caller migrates; only the stream ending closes it here, and any GOAWAY after the first is ignored.
 	 */
 	async #runGoAway(controlStream: Stream, version: IetfVersion) {
 		try {
@@ -582,25 +555,10 @@ export class Connection implements Session {
 					const msg = await this.#readGoAway(controlStream, version).catch((err: unknown) => {
 						throw malformed(err, "setup stream message");
 					});
-					if (this.#goaway.peek() !== undefined) throw new ProtocolViolation("duplicate GOAWAY");
-					// A client may leave, but only the server may name where to go.
-					if (!this.#client && msg.newSessionUri !== "") {
-						throw new ProtocolViolation("client GOAWAY must not name a redirect");
-					}
-					// Draft-18's Request ID names our IDs: even when we are the client, odd for a server.
-					// It is required here, on the control stream.
-					if (version === Version.DRAFT_18 && msg.requestId === undefined) {
-						throw new ProtocolViolation("draft-18 GOAWAY on the control stream lacks a Request ID");
-					}
-					if (msg.requestId !== undefined && msg.requestId % 2n !== (this.#client ? 0n : 1n)) {
-						throw new ProtocolViolation("GOAWAY Request ID has the wrong parity", {
-							code: IetfSessionCode.InvalidRequestId,
-						});
-					}
-					// Reject bytes already behind GOAWAY before a caller can close on the drain.
-					if (controlStream.reader.tryDecode((c) => c.u8()) !== undefined)
-						throw new ProtocolViolation("message after control stream GOAWAY");
-					this.#goaway.set(msg.drain());
+					if (this.#goaway.peek() === undefined) this.#goaway.set(msg.drain());
+					// A peer may send any number of GOAWAYs, so reading them must not hold the host.
+					const pause = goawayBudget.poll();
+					if (pause !== undefined) await pause;
 				}
 			};
 			const stopped = controlStream.writer.closed.then(() => {

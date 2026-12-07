@@ -7,13 +7,13 @@
 use std::time::Duration;
 
 fn main() -> anyhow::Result<()> {
-	// Generate an ECDSA P-256 key pair.
-	let private_key = moq_auth::Key::generate(moq_auth::Algorithm::ES256, Some(moq_auth::KeyId::random()))?;
-	println!("Private key:\n{}\n", private_key.to_str()?);
+	// Generate an ECDSA P-384 key pair.
+	let private_key = moq_auth::Key::generate(moq_auth::Algorithm::ES384, Some(moq_auth::KeyId::random()))?;
+	println!("Private key:\n{}\n", private_key.to_base64()?);
 
 	// Extract the public key for the relay.
 	let public_key = private_key.public()?;
-	println!("Public key (give this to the relay):\n{}\n", public_key.to_str()?);
+	println!("Public key (give this to the relay):\n{}\n", public_key.to_base64()?);
 
 	// Sign a token with the private key.
 	let claims = moq_auth::Claims::default()

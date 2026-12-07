@@ -3,8 +3,8 @@ import { Duration, wall } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as Moq from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
-import * as MediaClock from "../media-clock";
-import { Order } from "../order";
+import * as MediaClock from "../media-clock.ts";
+import { Order } from "../order.ts";
 
 // The capture pulls its processor in as a `?worklet` blob URL, which the bun test loader can't
 // resolve. Stub it so the module imports; the value is only ever passed to our fake addModule.
@@ -21,7 +21,7 @@ async function settle(times = 5): Promise<void> {
 // Models the WebAudio surface the audio Capture touches. The key detail is `AudioContext.close()`: on
 // Firefox and Safari it does NOT synchronously flip `.state` to "closed" (it stays "suspended"), which
 // is exactly the browser behavior the old `context.state === "closed"` guard failed to account for.
-function installFakeWebAudio() {
+function installFakeWebAudio(userAgent = "Mozilla/5.0 (X11; Linux x86_64)") {
 	// Never resolves during the test, so the spawned worklet load stays pending until teardown.
 	const addModule = () => new Promise<void>(() => {});
 	let audioWorkletNodes = 0;
@@ -61,6 +61,7 @@ function installFakeWebAudio() {
 	}
 
 	const globals: Record<string, unknown> = {
+		navigator: { userAgent },
 		document: new EventTarget(),
 		AudioContext: FakeAudioContext,
 		MediaStream: FakeMediaStream,
@@ -164,20 +165,28 @@ test("honors an explicit rate override", async () => {
 });
 
 // A device's render callback can be 43 ms long, which bursts the frames handed to the encoder. The
-// capture graph is never audible, so it renders to no device, which Chromium paces every 10 ms.
-test("renders the capture graph to no output device", async () => {
-	using webaudio = installFakeWebAudio();
+// capture graph is never audible, so it renders to no device, which Chromium paces every 10 ms, but
+// only where that keeps real time: on macOS it runs at a quarter speed.
+for (const [platform, userAgent, sinkId] of [
+	["Windows", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", { type: "none" }],
+	["Linux", "Mozilla/5.0 (X11; Linux x86_64)", { type: "none" }],
+	["macOS", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", undefined],
+	["Android", "Mozilla/5.0 (Linux; Android 10; K)", undefined],
+] as const) {
+	test(`picks the capture graph's output device on ${platform}`, async () => {
+		using webaudio = installFakeWebAudio(userAgent);
 
-	const capture = new Capture({
-		enabled: true,
-		source: new Signal(fakeSource()) as never,
+		const capture = new Capture({
+			enabled: true,
+			source: new Signal(fakeSource()) as never,
+		});
+		await settle();
+		capture.close();
+		await settle();
+
+		expect(webaudio.requested.at(-1)?.sinkId).toEqual(sinkId);
 	});
-	await settle();
-	capture.close();
-	await settle();
-
-	expect(webaudio.requested.at(-1)?.sinkId).toEqual({ type: "none" });
-});
+}
 
 // Regression: tweaking an encoder knob must not tear down the microphone. The capture used to take
 // the codec as an input, so it rebuilt the AudioContext on a codec change, dropping the worklet and
@@ -248,16 +257,6 @@ test("feeds every rendition off one decoded source", async () => {
 	second.close();
 	capture.close();
 	await settle();
-});
-
-// The removed `source` prop would otherwise be ignored in plain JS: the encoder would build, the
-// catalog would never appear, and the audio would just be missing.
-test("rejects the removed source prop instead of publishing nothing", async () => {
-	const { Encoder } = await import("./encoder.ts");
-
-	expect(() => new Encoder("audio", { enabled: true, source: new Signal(fakeSource()) } as never)).toThrow(
-		"moved to Audio.Capture",
-	);
 });
 
 // Models a browser that gates audio on a gesture: a context built without user activation starts
@@ -331,6 +330,7 @@ function installGatedWebAudio(addModule: () => Promise<void> = () => Promise.res
 		MediaStreamAudioSourceNode: FakeGraphNode,
 		AudioWorkletNode: GatedWorklet,
 		navigator: {
+			userAgent: "",
 			userActivation: {
 				get hasBeenActive() {
 					return activated;
@@ -525,17 +525,22 @@ function installFailableAudioEncoder() {
 
 	class FailableAudioEncoder {
 		state: CodecState = "unconfigured";
+		#output: AudioEncoderInit["output"];
 		#error: AudioEncoderInit["error"];
 		constructor(init: AudioEncoderInit) {
+			this.#output = init.output;
 			this.#error = init.error;
 			instances.push(this);
 		}
 		configure(): void {
 			this.state = "configured";
 		}
-		encode(): void {}
+		// The input passes through unencoded with no priming, so the priming probe measures none.
+		encode(data: FakeAudioData): void {
+			this.#output({ timestamp: data.timestamp, samples: data.samples } as unknown as EncodedAudioChunk);
+		}
 		async flush(): Promise<void> {
-			// The throwaway description probe is not a live capture encoder.
+			// The throwaway priming probe is not a live capture encoder.
 			instances.splice(instances.indexOf(this), 1);
 		}
 		close(): void {
@@ -548,13 +553,55 @@ function installFailableAudioEncoder() {
 	}
 
 	class FakeAudioData {
+		readonly timestamp: number;
+		readonly sampleRate: number;
+		readonly numberOfFrames: number;
+		// The first channel.
+		readonly samples: Float32Array;
+		constructor(init: AudioDataInit) {
+			this.timestamp = init.timestamp;
+			this.sampleRate = init.sampleRate;
+			this.numberOfFrames = init.numberOfFrames;
+			this.samples = (init.data as Float32Array).slice(0, init.numberOfFrames);
+		}
+		copyTo(dest: Float32Array): void {
+			dest.set(this.samples);
+		}
 		close(): void {}
 	}
 
-	// The decoder only has to exist, or the encoder loads the Opus polyfill instead.
+	class FakeAudioDecoder {
+		state: CodecState = "unconfigured";
+		#output: AudioDecoderInit["output"];
+		#rate = 0;
+		constructor(init: AudioDecoderInit) {
+			this.#output = init.output;
+		}
+		configure(config: AudioDecoderConfig): void {
+			this.state = "configured";
+			this.#rate = config.sampleRate;
+		}
+		decode(chunk: { timestamp: number; samples: Float32Array }): void {
+			const data = new FakeAudioData({
+				format: "f32-planar",
+				sampleRate: this.#rate,
+				numberOfChannels: 1,
+				numberOfFrames: chunk.samples.length,
+				timestamp: chunk.timestamp,
+				data: Float32Array.from(chunk.samples),
+			});
+			this.#output(data as unknown as AudioData);
+		}
+		async flush(): Promise<void> {}
+		close(): void {
+			this.state = "closed";
+		}
+	}
+
+	// The decoder has to exist, or the encoder loads the Opus polyfill instead.
 	const globals: Record<string, unknown> = {
 		AudioEncoder: FailableAudioEncoder,
-		AudioDecoder: class {},
+		AudioDecoder: FakeAudioDecoder,
 		AudioData: FakeAudioData,
 	};
 	const originals = new Map<string, PropertyDescriptor | undefined>();
@@ -586,7 +633,7 @@ test("a failed encoder stays failed until the capture source changes", async () 
 	const enabled = new Signal(true);
 	const source = new Signal(fakeSource());
 	const capture = new Capture({ enabled, source: source as never });
-	const track = new Moq.Track.Producer("audio").accept({ timescale: Moq.Time.Timescale.MILLI });
+	const track = new Moq.Track.Producer("audio", { timescale: Moq.Time.Timescale.MILLI });
 	const rendition = {
 		slot: new Signal(undefined),
 		config: new Signal(undefined),
@@ -659,13 +706,13 @@ test("a failed encoder stays failed until the capture source changes", async () 
 // takes the jump too, or audio would land behind video by the sleep and expire from the encoder's
 // backlog as it arrives.
 test("microphone audio takes the media clock's suspend jumps", async () => {
+	// On a manual clock, so the sleep is the only time that passes between the reads.
+	const clock = new Manual();
+	const installed = clock.install();
 	using webaudio = installGatedWebAudio();
 	webaudio.gesture();
 	const capture = new Capture({ enabled: true, source: new Signal(fakeSource()) as never });
 	const effect = new Effect();
-	// biome-ignore lint/style/noRestrictedGlobals: a suspend is the wall clock jumping past performance.now().
-	const host = Date;
-	const wall = host.now;
 	try {
 		await settle();
 		const frames = capture.out.frames.peek()?.subscribe(effect);
@@ -680,9 +727,9 @@ test("microphone audio takes the media clock's suspend jumps", async () => {
 		const stamped = ((first.value?.channels[0].length ?? 0) / 48_000) * 1_000_000;
 
 		// An hour asleep: the wall clock moved on while the monotonic clock and the sample count stood.
-		const asleep = 3_600_000;
-		const slept = wall();
-		spyOn(host, "now").mockImplementation(() => wall() + asleep);
+		const asleep = Duration.secs(3600);
+		const slept = wall().asUnixMillis();
+		clock.suspend(asleep);
 		// Rendered before the sleep but delivered after it: captured before the jump, so it continues
 		// the timeline rather than taking the jump.
 		worklet.render(slept);
@@ -691,19 +738,16 @@ test("microphone audio takes the media clock's suspend jumps", async () => {
 		const flown = ((flight?.channels[0].length ?? 0) / 48_000) * 1_000_000;
 		worklet.render();
 		const after = (await reader.read()).value?.timestamp.asMicros() ?? 0;
-		// Date.now() reads whole milliseconds, so the jump is the sleep within a couple of them.
-		expect(Math.abs(after - (before + stamped + flown) - asleep * 1_000)).toBeLessThan(3_000);
+		expect(after).toBeCloseTo(before + stamped + flown + asleep.asMicros(), 0);
 		expect(Math.abs(after - MediaClock.now().asMicros())).toBeLessThan(1_000_000);
 	} finally {
-		mock.restore();
 		effect.close();
 		capture.close();
 		await settle();
-		// The sleep left the page's timeline an hour past the restored wall clock; another clock's
-		// origin starts a new one, so later tests start on the wall clock again.
-		const installed = new Manual().install();
-		MediaClock.now();
 		installed.close();
+		// The suspend left the media timeline an hour ahead, and the next Manual clock has the same
+		// origin, so it would continue it: a read on the host clock's own origin starts a new one.
+		MediaClock.now();
 	}
 });
 
@@ -760,21 +804,15 @@ test("a stalled page keeps the microphone's timeline", async () => {
 // rendered from the moment the host woke, so the timeline takes the jump on the first quantum
 // rendered after the sleep, not on whichever reaches the page first.
 test("a page stalled past a suspend takes the jump where the audio thread woke", async () => {
-	// The host clock, driven by hand: a suspend moves the wall clock while the monotonic one stands,
-	// which a Manual clock can't express, since its wall time anchors its origin.
-	// biome-ignore lint/style/noRestrictedGlobals: a suspend is the wall clock jumping past performance.now().
-	const [host, monotonic] = [Date, performance];
-	const [wall0, mono0] = [host.now(), monotonic.now()];
-	let elapsed = 0;
-	let slept = 0;
+	const clock = new Manual();
+	const installed = clock.install();
 	using webaudio = installGatedWebAudio();
 	webaudio.gesture();
 	const capture = new Capture({ enabled: true, source: new Signal(fakeSource()) as never });
 	const effect = new Effect();
 	try {
 		await settle();
-		spyOn(monotonic, "now").mockImplementation(() => mono0 + elapsed);
-		spyOn(host, "now").mockImplementation(() => wall0 + elapsed + slept);
+		const quantum = Duration.millis(10);
 		const reader = capture.out.frames.peek()?.subscribe(effect).getReader();
 		if (!reader) throw new Error("no capture frames");
 		const worklet = webaudio.worklets[0];
@@ -789,19 +827,19 @@ test("a page stalled past a suspend takes the jump where the audio thread woke",
 
 		for (let i = 0; i < 1_000; i++) {
 			await render();
-			elapsed += 10;
+			clock.jump(quantum);
 		}
 		// One quantum rendered just before the sleep, then five seconds of rendering after it before the
 		// page catches up.
-		const asleep = host.now();
-		slept = 4_000;
-		const awake = host.now();
-		elapsed += 5_000;
+		const asleep = wall().asUnixMillis();
+		clock.suspend(Duration.secs(4));
+		const awake = wall().asUnixMillis();
+		clock.jump(Duration.secs(5));
 		await render(asleep);
 		for (let i = 0; i < 500; i++) await render(awake + i * 10);
 		for (let i = 0; i < 1_000; i++) {
 			await render();
-			elapsed += 10;
+			clock.jump(quantum);
 		}
 
 		expect(frames.length).toBe(2_501);
@@ -813,14 +851,12 @@ test("a page stalled past a suspend takes the jump where the audio thread woke",
 		expect(gaps.map(({ at }) => at)).toEqual([1_001]);
 		expect(Math.abs(gaps[0].gap - 4_000_000)).toBeLessThan(20_000);
 	} finally {
-		mock.restore();
 		effect.close();
 		capture.close();
 		await settle();
-		// The sleep left the page's timeline ahead of the restored wall clock; another clock's origin
-		// starts a new one, so later tests start on the wall clock again.
-		const installed = new Manual().install();
-		MediaClock.now();
 		installed.close();
+		// The suspend left the media timeline an hour ahead, and the next Manual clock has the same
+		// origin, so it would continue it: a read on the host clock's own origin starts a new one.
+		MediaClock.now();
 	}
 });

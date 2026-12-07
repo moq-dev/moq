@@ -35,7 +35,7 @@ export interface Grant {
 	publish: Path.Prefixes;
 	/** The broadcasts this side may subscribe to from the peer. */
 	subscribe: Path.Prefixes;
-	/** When the grant lapses on the `@moq/clock` wall clock, or undefined for never. */
+	/** When the grant ends on the `@moq/clock` wall clock, or undefined for never; the acceptor revokes it then. */
 	expires?: Wall;
 }
 
@@ -58,7 +58,7 @@ export interface Credential {
 	/**
 	 * Resolves once a peer first accepts the token. Rejects with {@link Unsupported} when a
 	 * session neither carries AUTH nor lets a request carry a token (moq-lite without AUTH),
-	 * with the peer's refusal as an `Error.Session`, with the handle's end, or once the token is
+	 * with the peer's refusal as an `Errors.Session`, with the handle's end, or once the token is
 	 * withdrawn before an answer. On moq-transport without AUTH it resolves at once with no grant:
 	 * only a request whose route names it carries it.
 	 */

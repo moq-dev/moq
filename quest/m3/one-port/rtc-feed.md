@@ -39,7 +39,7 @@ pub enum Socket {
 
 Build on moq-webrtc's ICE module (split out in #5702) rather than beside it.
 
-Found 2026-11-14 by the [feature review](/quest/m3/release/feature-review.md):
+Found 2026-11-14 by the [feature review](https://github.com/moq-dev/moq/pull/8764):
 the one-port demux already hands WebRTC its share of the port as
 `moq_tokio::quic::demux::WebRtc` (`rs/moq-tokio/src/quic/demux.rs`), with
 `poll_recv`, `poll_send`, and a `pin` that releases on drop, reached through
@@ -98,3 +98,20 @@ Tests: a fed mux completes ICE and DTLS with a client through an in-memory
 `Transmit`, reports the selected tuple on `pinned`, and releases it when the
 session closes. A fed dual-stack socket serves an IPv4 peer. The existing
 bound tests keep passing.
+
+Landed 2026-12-06 as [moq-dev/moq#10317](https://github.com/moq-dev/moq/pull/10317)
+and reverted to keep the 0.22 additive phase. It broke two published APIs:
+`moq_webrtc::Server` lost `UnwindSafe` and `RefUnwindSafe` through the fed
+`Mux`'s internals (found by the API diff against 0.22.0), and
+`moq_tokio::quic::demux::Demux::webrtc` changed from `-> WebRtc` to
+`-> Option<WebRtc>` (found in review; cargo-semver-checks has no lint for it),
+against the [questline's](/quest/m3/one-port/README.md) decision that it keeps
+returning the feed. Re-land from that PR's diff. A re-land that keeps both auto
+traits on `Server` and the `Demux::webrtc() -> WebRtc` signature (a fallible
+taker would be a new method) is additive, and the maintainer can then drop the
+wait below.
+
+## Waiting
+
+- Maintainer (action): open the API or wire phase before this re-lands. Check: `version.json`'s
+  `"phase"` is `"api"` or `"wire"`.

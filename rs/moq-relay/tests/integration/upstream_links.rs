@@ -7,6 +7,7 @@
 //! dialed path: `/upstream` admits the dialer as an upstream peer, `/peer` as a
 //! plain one.
 
+use moq_net::frame::Frame;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -17,10 +18,7 @@ use moq_relay::{
 	cluster::{self, Peer},
 };
 
-/// A millisecond track: the frames written here carry timestamps.
-fn timed() -> moq_net::track::Info {
-	moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)
-}
+use crate::timed;
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -97,7 +95,7 @@ fn grant(path: &str) -> Grant {
 	grant
 }
 
-const LITE_07: &str = "moq-lite-07-wip";
+const LITE_07: &str = "moq-lite-07";
 const LITE_06: &str = "moq-lite-06";
 
 async fn node(connect: Vec<Peer>) -> Node {
@@ -189,15 +187,13 @@ fn publish(origin: &origin::Producer, path: &str) -> Publisher {
 	let track = route.broadcast().create_track("video", timed()).expect("create track");
 	let writer = tokio::spawn(async move {
 		loop {
-			let Ok(mut group) = track.append_group(
+			let Ok(group) = track.append_group(Frame::new(
 				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			) else {
+				b"hello".as_ref(),
+			)) else {
 				break;
 			};
-			if group
-				.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), b"hello".as_ref())
-				.is_err() || group.finish().is_err()
-			{
+			if group.finish().is_err() {
 				break;
 			}
 			kio::clock::sleep(Duration::from_millis(50)).await;

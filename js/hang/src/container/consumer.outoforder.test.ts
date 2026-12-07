@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Duration, type Installed } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { type Group, Time, Track, Varint } from "@moq/net";
+import { hooks } from "../../../net/src/internal.ts";
 import { within } from "../subscription.test-util.ts";
 import { Consumer } from "./consumer.ts";
 import { Format as LegacyFormat } from "./legacy.ts";
@@ -55,7 +56,7 @@ function publishFrame(group: Group.Producer, millis: number, tag: number) {
 
 /** Publish one closed group carrying a single frame at `millis`. */
 function publish(track: Track.Producer, sequence: bigint, millis: number) {
-	const group = track.createGroup(sequence);
+	const group = hooks.createEmpty(track, sequence);
 	publishFrame(group, millis, Number(sequence));
 	group.finish();
 }
@@ -75,7 +76,7 @@ async function drain(consumer: Consumer): Promise<[bigint, number | undefined][]
 // it was served alongside. The ordered read starts at the floor the subscription names and waits for
 // it under the budget. A group below that floor is never delivered and adds no gap.
 test("the head of the window arriving after the live edge is delivered first", async () => {
-	const track = new Track.Producer("test").accept({
+	const track = new Track.Producer("test", {
 		timescale: Time.Timescale.MILLI,
 		maxAge: Duration.millis(30_000),
 	});
@@ -112,7 +113,7 @@ test("the head of the window arriving after the live edge is delivered first", a
 // loop consumes faster than the network delivers). Removing it at that instant silently truncates
 // its tail, so removal must wait for the group to finish.
 test("a head group still downloading is not truncated", async () => {
-	const track = new Track.Producer("test").accept({
+	const track = new Track.Producer("test", {
 		timescale: Time.Timescale.MILLI,
 		maxAge: Duration.millis(30_000),
 	});
@@ -122,9 +123,9 @@ test("a head group still downloading is not truncated", async () => {
 	});
 
 	// The live edge group arrives first (still open), and the head after it, one frame at a time.
-	const live = track.createGroup(3n);
+	const live = hooks.createEmpty(track, 3n);
 	publishFrame(live, 3000, 30);
-	const head = track.createGroup(1n);
+	const head = hooks.createEmpty(track, 1n);
 	publishFrame(head, 1000, 10);
 	const first = await nextFrame(consumer);
 	expect(first?.group).toBe(1n);
@@ -150,7 +151,7 @@ test("a head group still downloading is not truncated", async () => {
 // budget, or forever on an open track, for groups it never gets. Mirrors Rust's
 // `an_excluded_gap_between_ranges_does_not_stall`.
 test("an excluded gap between ranges does not stall", async () => {
-	const track = new Track.Producer("test").accept({
+	const track = new Track.Producer("test", {
 		timescale: Time.Timescale.MILLI,
 		maxAge: Duration.millis(30_000),
 	});

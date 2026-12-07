@@ -3,7 +3,7 @@ use crate::{
 	Error, Identity, Path,
 	auth::Permit,
 	route::{
-		NodeId,
+		NodeName,
 		node::{Attr, Msg},
 		relay::{Claim, Hop, Offer},
 	},
@@ -12,7 +12,7 @@ use crate::{
 use super::{Routed, Subscriber};
 
 /// The forwarding node the peer declares.
-const PEER: NodeId = NodeId {
+const PEER: NodeName = NodeName {
 	relay: 7,
 	marked: false,
 };
@@ -27,7 +27,7 @@ fn forwarding() -> (Subscriber, crate::origin::Consumer) {
 }
 
 /// The peer's route to `node`, which it reaches itself or through the hops after it.
-fn route(node: NodeId) -> Wire {
+fn route(node: NodeName) -> Wire {
 	let path: Vec<Hop> = [node, PEER]
 		.into_iter()
 		.take(if node == PEER { 1 } else { 2 })
@@ -521,7 +521,7 @@ async fn a_batch_ends_only_at_its_floor() {
 #[kio::test]
 async fn a_route_to_the_same_node_keeps_its_route_id() {
 	let (subscriber, _consumer) = forwarding();
-	let other = NodeId {
+	let other = NodeName {
 		relay: 9,
 		marked: false,
 	};
@@ -539,7 +539,7 @@ async fn a_route_to_the_same_node_keeps_its_route_id() {
 	routed.receive(Wire::Floor { id: 1, revision: 1 }).unwrap();
 	pump(&mut routed, &subscriber);
 	assert_eq!(served(&routed), ["live/a", "live/b"]);
-	let nodes: std::collections::BTreeSet<NodeId> = routed.served.keys().map(|(node, _, _)| *node).collect();
+	let nodes: std::collections::BTreeSet<NodeName> = routed.served.keys().map(|(node, _, _)| *node).collect();
 	assert_eq!(nodes, [PEER, other].into_iter().collect());
 }
 
@@ -577,7 +577,10 @@ async fn a_routing_neighbour_keeps_a_whole_permit() {
 	// A grant that names everything confines nothing, as a relay's token for a peer does.
 	routed.limit(&limited("")).unwrap();
 	let narrowed = routed.limit(&limited("live"));
-	assert!(matches!(narrowed, Err(Error::Unauthorized)), "{narrowed:?}");
+	assert!(
+		matches!(narrowed, Err(Error::Stream(crate::StreamError::Unauthorized))),
+		"{narrowed:?}"
+	);
 }
 
 /// A session that closes leaves what it served in the origin, shown but unavailable,
@@ -775,12 +778,12 @@ async fn a_request_for_a_claim_shown_waits_for_its_route() {
 	let (_client, _server) = futures::join!(
 		async {
 			let (session, driver) = dial.connect(kio::clock::now(), client).await.unwrap();
-			drop(kio::clock::sim::spawn(crate::time::run(driver)));
+			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
 			session
 		},
 		async {
 			let (session, driver) = serve.accept(kio::clock::now(), server).await.unwrap();
-			drop(kio::clock::sim::spawn(crate::time::run(driver)));
+			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
 			session
 		},
 	);
@@ -832,7 +835,6 @@ fn routes(registry: &crate::stats::Registry) -> crate::stats::Routes {
 	let [(_, presence)] = sessions.as_slice() else {
 		panic!("one label: {sessions:?}");
 	};
-	assert_eq!(presence.routes_refused, presence.routes.refused.total());
 	presence.routes
 }
 
@@ -862,7 +864,7 @@ async fn a_routing_neighbours_withdrawals_and_errors_count() {
 	let (mut subscriber, _consumer) = forwarding();
 	let registry = counted(&mut subscriber);
 	let mut routed = routing(&subscriber);
-	let far = NodeId { relay: 8, ..PEER };
+	let far = NodeName { relay: 8, ..PEER };
 	routed.receive(route(far)).unwrap();
 	routed.receive(Wire::Drain { node: far }).unwrap();
 	let hop = Hop { node: PEER, session: 1 };
@@ -924,7 +926,7 @@ async fn a_claim_refused_in_serve_counts_once_across_route_changes() {
 	let registry = counted(&mut subscriber);
 	subscriber.origin = subscriber.origin.exclude("live").unwrap();
 	let mut routed = routing(&subscriber);
-	let far = NodeId { relay: 8, ..PEER };
+	let far = NodeName { relay: 8, ..PEER };
 	routed.receive(route(far)).unwrap();
 	routed.receive(start("live/a")).unwrap();
 	routed.receive(Wire::Floor { id: 0, revision: 1 }).unwrap();

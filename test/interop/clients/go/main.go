@@ -181,12 +181,12 @@ func publish(ctx context.Context, url, broadcast string, opts dialOptions, timeo
 	audioTrackName := audioTrack
 	audio, err := moqaudio.NewProducer(catalog, moqaudio.ProducerOptions{
 		Input: moqaudio.EncoderInput{
-			Format:     moq.AudioSampleFormatF32,
+			Format:     moqaudio.F32SampleFormat(),
 			SampleRate: audioRate,
 			Channels:   uint32(len(tones)),
 		},
 		Output: moqaudio.EncoderOutput{
-			Codec:         moq.OpusAudioCodec(),
+			Codec:         moqaudio.OpusCodec(),
 			FrameDuration: audioFrameDurationUs * time.Microsecond,
 		},
 		Track: &audioTrackName,
@@ -445,7 +445,7 @@ func finishSubscribe(ctx context.Context, client *moq.Client, broadcast string, 
 	if err != nil {
 		return err
 	}
-	// Its timestamp goes unchecked: lite-05/06 declare an untimed track in milliseconds.
+	// Its timestamp is not checked: lite-05/06 carry no media time.
 	if frame == nil || string(frame.Payload) != "session-alive" {
 		return errors.New("unexpected session health payload")
 	}
@@ -478,14 +478,14 @@ func decodeAudio(ctx context.Context, consumer *moq.BroadcastConsumer, id string
 	codec, _, _ := strings.Cut(rendition.Codec, ".")
 	out += "." + codec
 	playout := maxDelay
-	decoder, err := moqaudio.Subscribe(ctx, consumer, id, rendition, moqaudio.DecoderOutput{
-		Format: moq.AudioSampleFormatF32,
+	decoder, err := moqaudio.Subscribe(ctx, consumer, moqaudio.TrackConfig{ID: id, Rendition: rendition, Output: moqaudio.DecoderOutput{
+		Format: moqaudio.F32SampleFormat(),
 		// moq-audio waits on a missing group for its playout delay, measured from arrival timing at tens
 		// of ms, so a runtime starved longer than that skips a group that is only late. This reader
 		// checks delivery between implementations, not a real-time deadline: it holds a playout delay of
 		// the max delay, waiting on a hole for the same budget it grants a late group.
 		Delay: moq.Delay{Min: &playout, Max: maxDelay},
-	})
+	}})
 	if err != nil {
 		return err
 	}

@@ -3,10 +3,8 @@
  * snapshot tracks on the same broadcast.
  *
  * Core carries `user.json` (id, name, avatar) and `preview.json` (presence
- * booleans). Location (and hang.live's JSON chat) ride the same catalog
- * section as app-defined extensions; this module does not serve or consume
- * them. The JSON window `chat` track is `Chat.TRACK` (`"chat"`), not
- * `hang/chat.json`.
+ * booleans). An app may add its own entries to the same catalog section; this
+ * module passes them through untouched. Room chat is `Chat.TRACK`.
  *
  * @module
  */
@@ -23,17 +21,10 @@ import * as z from "zod/mini";
 /** Delivery priority for hang metadata tracks: below the catalog, above audio. */
 export const PRIORITY = 90;
 
-/**
- * Well-known hang catalog tracks.
- *
- * `user` and `preview` are served by this package. `chat` and `location` are
- * app-defined extensions of the same catalog section (hang.live uses both).
- */
+/** The hang catalog tracks this package serves and reads. */
 export const TRACK = {
 	user: "hang/user.json",
 	preview: "hang/preview.json",
-	chat: "hang/chat.json",
-	location: "hang/location.json",
 } as const;
 
 /** Display name, id, and avatar published on `hang/user.json`. */
@@ -79,7 +70,7 @@ const PreviewTrackSchema = z.object({ info: z.optional(PreviewSchema) });
 
 const TrackRefSchema = z.object({ track: z.string() });
 
-// Validates only the entries this module reads, so an app's extension (chat, location) passes through.
+// Validates only the entries this module reads, so an app's own entries pass through.
 const HangSchema = z.looseObject({ user: z.optional(TrackRefSchema), preview: z.optional(TrackRefSchema) });
 
 /** Points a `hang` catalog section at a track. */
@@ -88,12 +79,10 @@ export type TrackRef = {
 	track: string;
 };
 
-/** The `hang` catalog section. Extra keys (chat, location) pass through. */
+/** The `hang` catalog section. An app's own keys pass through. */
 export type HangCatalog = {
 	user?: TrackRef;
 	preview?: TrackRef;
-	chat?: TrackRef;
-	location?: TrackRef;
 };
 
 /** A hang catalog with the optional `hang` section. */
@@ -135,12 +124,30 @@ export function userFields(props?: UserProps): UserFields {
 	};
 }
 
+/** The publication returned by {@link serve}. */
+export type Served = {
+	/** Finish the metadata tracks and remove their catalog entries. */
+	close: () => void;
+};
+
+// Subscribers may skip the catalog update that removes the tracks when a publication closes.
+const servedBroadcasts = new WeakSet<Publish.Broadcast>();
+
 /**
- * Publish `user.json` and `preview.json` on `broadcast`, and advertise them in
- * the catalog's `hang` section. Extra hang keys already on the catalog are left
- * alone so an app can add chat/location without fighting this.
+ * Publish the fixed {@link TRACK} names and advertise them in the catalog's
+ * `hang` section, preserving app-owned entries.
+ *
+ * @throws If metadata was already served on this broadcast, even if its
+ * publication has been closed. Use a new broadcast to serve again.
  */
-export function serve(broadcast: Publish.Broadcast, user: UserInput, preview: Getter<Preview>, effect: Effect): void {
+export function serve(
+	broadcast: Publish.Broadcast,
+	{ user, preview }: { user: UserInput; preview: Getter<Preview> },
+): Served {
+	if (servedBroadcasts.has(broadcast)) {
+		throw new Error("Metadata was already served on this broadcast. Use a new broadcast to serve again.");
+	}
+
 	broadcast.catalog.mutate((catalog) => {
 		const extended = catalog as ExtendedCatalog;
 		if (!extended.hang) extended.hang = {};
@@ -148,28 +155,32 @@ export function serve(broadcast: Publish.Broadcast, user: UserInput, preview: Ge
 		extended.hang.preview = { track: TRACK.preview };
 	});
 
-	effect.cleanup(() => {
+	const signals = new Effect();
+	signals.cleanup(() => {
 		broadcast.catalog.mutate((catalog) => {
 			const hang = (catalog as ExtendedCatalog).hang;
 			if (!hang) return;
 			delete hang.user;
 			delete hang.preview;
-			if (!hang.chat && !hang.location) {
+			if (Object.keys(hang).length === 0) {
 				delete (catalog as ExtendedCatalog).hang;
 			}
 		});
 	});
 
-	serveSnapshot(broadcast, TRACK.user, effect, (effect) => ({
+	serveSnapshot(broadcast, TRACK.user, signals, (effect) => ({
 		id: effect.get(user.id),
 		name: effect.get(user.name),
 		avatar: effect.get(user.avatar),
 		color: effect.get(user.color),
 	}));
 
-	serveSnapshot(broadcast, TRACK.preview, effect, (effect) => ({
+	serveSnapshot(broadcast, TRACK.preview, signals, (effect) => ({
 		info: effect.get(preview),
 	}));
+
+	servedBroadcasts.add(broadcast);
+	return { close: () => signals.close() };
 }
 
 function serveSnapshot<T>(
@@ -179,7 +190,7 @@ function serveSnapshot<T>(
 	value: (effect: Effect) => T,
 ): void {
 	effect.run((effect) => {
-		const net = effect.get(broadcast.net);
+		const net = effect.get(broadcast.out.active);
 		if (!net) return;
 
 		// A day-long cache so a late joiner still replays the latest value. Each value is stamped
@@ -228,7 +239,7 @@ export function consume(broadcast: Watch.Broadcast): Consumed {
 	const signals = new Effect();
 
 	// Each track name is its own computed, so a catalog update that leaves it alone, such as an
-	// unrelated rendition or `hang.chat`, keeps its subscription instead of clearing and reopening it.
+	// unrelated rendition or an app's own `hang` entry, keeps its subscription instead of clearing and reopening it.
 	const hang = signals.computed((effect) => {
 		const section = (effect.get(broadcast.out.catalog) as ExtendedCatalog | undefined)?.hang;
 		if (section === undefined) return undefined;
@@ -294,7 +305,7 @@ function subscribeJson<T>(
 		// A failed read ends the loop, so release the subscription instead of downloading what nothing reads.
 		try {
 			for (;;) {
-				const state = await effect.race(consumer.latest());
+				const state = await effect.race([consumer.latest()]);
 				if (state === undefined) break;
 				update(state.value);
 			}

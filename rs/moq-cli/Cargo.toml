@@ -5,7 +5,7 @@ authors = ["Luke Curley <kixelated@gmail.com>"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.14.2"
+version = "0.22.0"
 edition = "2024"
 # Depends on moq-relay, whose sysinfo 0.39 needs 1.95, above the 1.91 workspace
 # floor. This binary is an application, so the bump stays here rather than
@@ -48,7 +48,7 @@ gcs = ["object_store/gcp-base", "object_store/reqwest", "dep:rind-object-store"]
 azure = ["object_store/azure-base", "object_store/reqwest", "dep:rind-object-store"]
 # Device capture (camera + microphone) + encode/publish. Off by default because
 # it pulls in moq-video + moq-audio capture: on Linux the microphone needs
-# ALSA/libasound at build time through cpal (the camera needs nothing, moq-v4l
+# ALSA/libasound at build time through cpal (the camera needs nothing, kodecs-v4l
 # checks its bindings in), plus binary size. macOS/Windows use OS frameworks, no
 # extra install. Encoding prefers the hardware codecs; add `openh264` for the
 # vendored software fallback (no system ffmpeg/libav either way). Enable with
@@ -75,12 +75,12 @@ nvidia = ["moq-video?/nvidia", "moq-transcode?/nvidia"]
 # moq-video.
 openh264 = ["moq-video?/openh264", "moq-transcode?/openh264"]
 # Intel/AMD VAAPI hardware codecs (Linux), on by default like the moq-video
-# feature it turns on: libva is dlopen'd at runtime and moq-vaapi checks its
+# feature it turns on: libva is dlopen'd at runtime and kodecs-vaapi checks its
 # bindings in, so nothing is needed on the build host. Only bites when
 # `capture`, `transcode`, or `play` pulls in moq-video.
 vaapi = ["moq-video?/vaapi", "moq-transcode?/vaapi"]
 # The V4L2 M2M codecs of an ARM SoC (a Raspberry Pi's VideoCore and the like),
-# on by default like the moq-video feature it turns on: moq-v4l checks its
+# on by default like the moq-video feature it turns on: kodecs-v4l checks its
 # bindings in, so nothing is needed on the build host. Only applies when
 # `capture`, `transcode`, or `play` pulls in moq-video.
 v4l2 = ["moq-video?/v4l2", "moq-transcode?/v4l2"]
@@ -133,6 +133,8 @@ pollster = { workspace = true, optional = true }
 reqwest = { workspace = true, features = ["rustls-no-provider", "json"] }
 rind-object-store = { workspace = true, optional = true }
 rustls = { version = "0.23", default-features = false, features = ["std"] }
+# Tells whether `auth generate` was pointed at one file under two names.
+same-file = "1.0.6"
 serde = { workspace = true }
 serde_json = { workspace = true }
 terminal_size = "0.4.4"

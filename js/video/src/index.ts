@@ -23,5 +23,5 @@
  *
  * @module
  */
-export { rotateDimensions } from "./presentation.ts";
+export { type Dimensions, type Presentation, rotateDimensions } from "./presentation.ts";
 export * from "./renderer.ts";

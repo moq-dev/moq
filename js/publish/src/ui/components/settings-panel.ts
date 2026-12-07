@@ -1,10 +1,10 @@
 import type { Effect } from "@moq/signals";
-import * as DOM from "@moq/signals/dom";
-import type MoqPublish from "../../element";
-import { camera, close, icon, settings as settingsIcon, video as videoIcon } from "../icons";
-import type { Tab, UiState } from "../state";
-import { sourceTab } from "./source-tab";
-import { statsTab } from "./stats-tab";
+import * as DOM from "@moq/ui/dom";
+import type MoqPublish from "../../element.ts";
+import { camera, close, icon, settings as settingsIcon, video as videoIcon } from "../icons.ts";
+import type { Tab, UiState } from "../state.ts";
+import { sourceTab } from "./source-tab.ts";
+import { statsTab } from "./stats-tab.ts";
 
 const TABS: { id: Tab; label: string; svg: string }[] = [
 	{ id: "source", label: "Source", svg: camera },

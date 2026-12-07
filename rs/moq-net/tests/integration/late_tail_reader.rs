@@ -7,6 +7,7 @@
 use crate::WithMax as _;
 use crate::support;
 use crate::support::EveryRange;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -73,9 +74,9 @@ async fn read(
 #[kio::test]
 async fn each_late_reader_reads_the_finished_group() {
 	for (first, second) in [
-		("moq-lite-07-wip", "moq-lite-07-wip"),
-		("moq-lite-07-wip", "moq-lite-06"),
-		("moq-lite-06", "moq-lite-07-wip"),
+		("moq-lite-07", "moq-lite-07"),
+		("moq-lite-07", "moq-lite-06"),
+		("moq-lite-06", "moq-lite-07"),
 		("moq-lite-06", "moq-lite-06"),
 	] {
 		for gap in [0, 1, 5, 50] {
@@ -93,11 +94,17 @@ async fn each_late_reader_reads_the_finished_group() {
 				)
 				.unwrap();
 			let mut group = track
-				.append_group(moq_net::Timestamp::from_micros(START).unwrap())
+				.append_group(Frame::new(
+					moq_net::Timestamp::from_micros(START).unwrap(),
+					&b"frame"[..],
+				))
 				.unwrap();
-			for frame in 0..FRAMES {
+			for frame in 1..FRAMES {
 				group
-					.write_frame(moq_net::Timestamp::from_micros(START + frame).unwrap(), &b"frame"[..])
+					.write_frame(Frame::new(
+						moq_net::Timestamp::from_micros(START + frame).unwrap(),
+						&b"frame"[..],
+					))
 					.unwrap();
 			}
 			group.finish().unwrap();
@@ -105,7 +112,7 @@ async fn each_late_reader_reads_the_finished_group() {
 			broadcast.announce().unwrap();
 
 			let relay = produce_origin(2);
-			let mut options = MockConnectOptions::new("moq-lite-07-wip".parse().unwrap());
+			let mut options = MockConnectOptions::new("moq-lite-07".parse().unwrap());
 			options.server_publish = Some(publisher.consume());
 			options.client_subscribe = Some(relay.clone());
 			let upstream = connect_mock(options).await;
@@ -155,11 +162,17 @@ async fn concurrent_late_readers_read_the_finished_group() {
 			)
 			.unwrap();
 		let mut group = track
-			.append_group(moq_net::Timestamp::from_micros(START).unwrap())
+			.append_group(Frame::new(
+				moq_net::Timestamp::from_micros(START).unwrap(),
+				&b"frame"[..],
+			))
 			.unwrap();
-		for frame in 0..FRAMES {
+		for frame in 1..FRAMES {
 			group
-				.write_frame(moq_net::Timestamp::from_micros(START + frame).unwrap(), &b"frame"[..])
+				.write_frame(Frame::new(
+					moq_net::Timestamp::from_micros(START + frame).unwrap(),
+					&b"frame"[..],
+				))
 				.unwrap();
 		}
 		group.finish().unwrap();
@@ -167,7 +180,7 @@ async fn concurrent_late_readers_read_the_finished_group() {
 		broadcast.announce().unwrap();
 
 		let relay = produce_origin(2);
-		let mut options = MockConnectOptions::new("moq-lite-07-wip".parse().unwrap());
+		let mut options = MockConnectOptions::new("moq-lite-07".parse().unwrap());
 		options.server_publish = Some(publisher.consume());
 		options.client_subscribe = Some(relay.clone());
 		let upstream = connect_mock(options).await;
@@ -175,7 +188,7 @@ async fn concurrent_late_readers_read_the_finished_group() {
 		let mut readers = Vec::new();
 		for index in 0..9u64 {
 			let relay = relay.clone();
-			let version = ["moq-lite-07-wip", "moq-lite-06"][(index % 2) as usize];
+			let version = ["moq-lite-07", "moq-lite-06"][(index % 2) as usize];
 			let budget = Duration::from_secs([5, 60, 1][(index % 3) as usize]);
 			let subscription = match index % 3 {
 				0 => Subscription::default()
@@ -208,10 +221,7 @@ async fn concurrent_late_readers_read_the_finished_group() {
 /// group itself to the readers that join meanwhile.
 #[kio::test]
 async fn an_empty_history_read_leaves_the_group_to_readers_joining_meanwhile() {
-	for (history_version, version) in [
-		("moq-lite-07-wip", "moq-lite-07-wip"),
-		("moq-lite-07-wip", "moq-lite-06"),
-	] {
+	for (history_version, version) in [("moq-lite-07", "moq-lite-07"), ("moq-lite-07", "moq-lite-06")] {
 		for stagger in [0u64, 1, 2, 5] {
 			let publisher = produce_origin(1);
 			let broadcast = publisher
@@ -227,11 +237,17 @@ async fn an_empty_history_read_leaves_the_group_to_readers_joining_meanwhile() {
 				)
 				.unwrap();
 			let mut group = track
-				.append_group(moq_net::Timestamp::from_micros(START).unwrap())
+				.append_group(Frame::new(
+					moq_net::Timestamp::from_micros(START).unwrap(),
+					&b"frame"[..],
+				))
 				.unwrap();
-			for frame in 0..FRAMES {
+			for frame in 1..FRAMES {
 				group
-					.write_frame(moq_net::Timestamp::from_micros(START + frame).unwrap(), &b"frame"[..])
+					.write_frame(Frame::new(
+						moq_net::Timestamp::from_micros(START + frame).unwrap(),
+						&b"frame"[..],
+					))
 					.unwrap();
 			}
 			group.finish().unwrap();
@@ -239,7 +255,7 @@ async fn an_empty_history_read_leaves_the_group_to_readers_joining_meanwhile() {
 			broadcast.announce().unwrap();
 
 			let relay = produce_origin(2);
-			let mut options = MockConnectOptions::new("moq-lite-07-wip".parse().unwrap());
+			let mut options = MockConnectOptions::new("moq-lite-07".parse().unwrap());
 			options.server_publish = Some(publisher.consume());
 			options.client_subscribe = Some(relay.clone());
 			let upstream = connect_mock(options).await;
@@ -265,12 +281,8 @@ async fn an_empty_history_read_leaves_the_group_to_readers_joining_meanwhile() {
 				})
 			};
 			kio::clock::sleep(Duration::from_millis(stagger)).await;
-			for subscription in [
-				Subscription::default().with_max(budget),
-				Subscription::default()
-					.with_ranges([support::keys(0..)])
-					.with_max(budget),
-			] {
+			let from_zero = Subscription::default().with_ranges([support::keys(0..)]);
+			for subscription in [Subscription::default().with_max(budget), from_zero.with_max(budget)] {
 				let (frames, end) = read(&relay, version.parse().unwrap(), subscription).await;
 				assert_eq!(
 					(frames, end.is_ok()),
@@ -290,7 +302,7 @@ async fn an_empty_history_read_leaves_the_group_to_readers_joining_meanwhile() {
 /// never stale, even once its track ends.
 #[kio::test]
 async fn a_latest_reader_reads_a_finished_untimed_group() {
-	for version in ["moq-lite-07-wip", "moq-lite-06", "moq-lite-05"] {
+	for version in ["moq-lite-07", "moq-lite-06", "moq-lite-05"] {
 		let publisher = produce_origin(1);
 		let broadcast = publisher
 			.route("bcast", moq_net::origin::RouteOptions::hidden())
@@ -300,14 +312,13 @@ async fn a_latest_reader_reads_a_finished_untimed_group() {
 			.create_track("video", moq_net::track::Info::default())
 			.unwrap();
 		let start = moq_net::Timestamp::unscaled(0);
-		let mut group = track.append_group(start).unwrap();
-		group.write_frame(start, &b"frame"[..]).unwrap();
+		let group = track.append_group(Frame::new(start, &b"frame"[..])).unwrap();
 		group.finish().unwrap();
 		let finished = track.finish().unwrap();
 		broadcast.announce().unwrap();
 
 		let relay = produce_origin(2);
-		let mut options = MockConnectOptions::new("moq-lite-07-wip".parse().unwrap());
+		let mut options = MockConnectOptions::new("moq-lite-07".parse().unwrap());
 		options.server_publish = Some(publisher.consume());
 		options.client_subscribe = Some(relay.clone());
 		let upstream = connect_mock(options).await;
@@ -326,7 +337,7 @@ async fn late_readers_read_a_finished_track_in_any_order() {
 	use crate::WithMax as _;
 	for round in 0..32u64 {
 		for (timed, warm) in [(false, false), (true, false), (false, true), (true, true)] {
-			for version in ["moq-lite-07-wip", "moq-lite-06"] {
+			for version in ["moq-lite-07", "moq-lite-06"] {
 				let publisher = produce_origin(1);
 				let broadcast = publisher
 					.route("bcast", moq_net::origin::RouteOptions::hidden())
@@ -343,10 +354,10 @@ async fn late_readers_read_a_finished_track_in_any_order() {
 					true => moq_net::Timestamp::from_micros(START + frame * 33_000).unwrap(),
 					false => moq_net::Timestamp::unscaled(0),
 				};
-				let mut group = track.append_group(at(0)).unwrap();
-				for frame in 0..frames {
+				let mut group = track.append_group(Frame::new(at(0), &b"frame"[..])).unwrap();
+				for frame in 1..frames {
 					group
-						.write_frame(at(if timed { frame } else { 0 }), &b"frame"[..])
+						.write_frame(Frame::new(at(if timed { frame } else { 0 }), &b"frame"[..]))
 						.unwrap();
 				}
 				group.finish().unwrap();
@@ -354,14 +365,14 @@ async fn late_readers_read_a_finished_track_in_any_order() {
 				broadcast.announce().unwrap();
 
 				let relay = produce_origin(2);
-				let mut options = MockConnectOptions::new("moq-lite-07-wip".parse().unwrap());
+				let mut options = MockConnectOptions::new("moq-lite-07".parse().unwrap());
 				options.server_publish = Some(publisher.consume());
 				options.client_subscribe = Some(relay.clone());
 				let upstream = connect_mock(options).await;
 				kio::clock::sleep(Duration::from_millis(round % 4)).await;
 				// A reader before it, whose copy the relay keeps once its upstream subscription ends.
 				if warm {
-					let (got, end) = read(&relay, "moq-lite-07-wip".parse().unwrap(), Subscription::default()).await;
+					let (got, end) = read(&relay, "moq-lite-07".parse().unwrap(), Subscription::default()).await;
 					assert!(!got.is_empty() && end.is_ok(), "the first reader reads the track");
 					kio::clock::sleep(Duration::from_millis(1 + round % 8)).await;
 				}

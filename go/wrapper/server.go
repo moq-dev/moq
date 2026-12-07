@@ -62,9 +62,9 @@ func (r *Request) Transport() Transport {
 	return r.inner.Transport()
 }
 
-// Accept completes the handshake, inheriting server origins wherever an argument is nil.
-// Hold the session to keep the connection alive. Pass fresh origins for isolation,
-// or the same fresh origin on both sides to share it.
+// Accept completes the handshake, inheriting the server's origins wherever an argument is nil
+// (a fresh one per session when the server has none). Hold the session to keep the connection
+// alive.
 func (r *Request) Accept(ctx context.Context, publish, consume *OriginProducer) (*Session, error) {
 	var ffiPublish, ffiConsume **ffi.MoqOriginProducer
 	if publish != nil {
@@ -82,121 +82,112 @@ func (r *Request) Accept(ctx context.Context, publish, consume *OriginProducer) 
 	return &Session{inner: inner}, nil
 }
 
-// Reject refuses the session with an application error code; 401 and 403 map to unauthorized.
+// Reject refuses the session with code, sent verbatim as an application error code. To refuse
+// the client's credentials, use RejectUnauthorized.
 func (r *Request) Reject(ctx context.Context, code uint16) error {
 	return bridge.CallErr(ctx, r.inner.Cancel, func(ctx context.Context) error {
 		return r.inner.Reject(ctx, code)
 	})
 }
 
-// Cancel aborts an in-flight Accept or Reject.
+// RejectUnauthorized refuses the session as unauthorized, which the client reports as an
+// auth failure (see IsAuth) rather than retrying.
+func (r *Request) RejectUnauthorized(ctx context.Context) error {
+	return bridge.CallErr(ctx, r.inner.Cancel, r.inner.RejectUnauthorized)
+}
+
+// Cancel aborts an in-flight Accept, Reject, or RejectUnauthorized.
 func (r *Request) Cancel() {
 	r.inner.Cancel()
 }
 
-// ServerOption configures a server created with Listen.
-type ServerOption func(*serverConfig)
-
-type serverConfig struct {
-	tlsCert        []string
-	tlsKey         []string
-	tlsGenerate    []string
-	versions       []string
-	quicMaxStreams *uint64
-	quicKeylog     *bool
-	publish        *OriginProducer
-	consume        *OriginProducer
+// ServerConfig configures a server created with Listen, mirroring moq-ffi's
+// MoqServerConfig as ClientConfig does MoqClientConfig. Empty and nil fields keep
+// the native defaults.
+type ServerConfig struct {
+	// Bind is the address to bind, e.g. "127.0.0.1:4443", "[::]:443", or
+	// "localhost:0". Empty binds "[::]:443".
+	Bind string
+	// Versions restricts the protocol versions accepted, spelled like
+	// "moq-lite-03". Empty accepts every supported version.
+	Versions []string
+	// TLS is the served TLS identity.
+	TLS ServerTLS
+	// QUIC tunes the QUIC transport of every incoming connection, as
+	// ClientConfig.QUIC does for a client; Keylog without SSLKEYLOGFILE fails Listen.
+	QUIC QUICConfig
+	// Implementation is your own space-separated "name/version" product tokens,
+	// advertised ahead of this module's, as ClientConfig.Implementation is.
+	Implementation string
+	// Publish is the origin whose broadcasts are served to every incoming
+	// session: create routes on it to publish. With neither Publish nor Consume
+	// set, each session gets its own fresh origin.
+	Publish *OriginProducer
+	// Consume is the origin that receives broadcasts published by incoming
+	// sessions. Pass the publish origin here too, created with OriginConfig.Proxy,
+	// to let sessions see each other's broadcasts.
+	Consume *OriginProducer
 }
 
-// WithTLSCert sets paths to TLS certificate chains.
-func WithTLSCert(paths ...string) ServerOption {
-	return func(c *serverConfig) { c.tlsCert = paths }
+// ServerTLS is the served TLS identity for a ServerConfig.
+type ServerTLS struct {
+	// Cert is PEM certificate chain files, one per identity, paired with Key in order.
+	Cert []string
+	// Key is PEM private key files, paired with Cert in order.
+	Key []string
+	// Generate is hostnames to generate a self-signed certificate for. Clients
+	// must pin its fingerprint (Server.CertFingerprints) or skip verification.
+	Generate []string
 }
 
-// WithTLSKey sets paths to TLS private keys.
-func WithTLSKey(paths ...string) ServerOption {
-	return func(c *serverConfig) { c.tlsKey = paths }
+func (c ServerConfig) ffi() (ffi.MoqServerConfig, error) {
+	quic, err := c.QUIC.ffi()
+	if err != nil {
+		return ffi.MoqServerConfig{}, err
+	}
+	cfg := ffi.MoqServerConfig{
+		Versions: c.Versions,
+		Tls: ffi.MoqServerTls{
+			Cert:     c.TLS.Cert,
+			Key:      c.TLS.Key,
+			Generate: c.TLS.Generate,
+		},
+		Quic:           quic,
+		Implementation: productTokens(c.Implementation),
+	}
+	// Go's empty string is the native null, which binds the default address.
+	if c.Bind != "" {
+		cfg.Bind = &c.Bind
+	}
+	if c.Publish != nil {
+		cfg.Publish = &c.Publish.inner
+	}
+	if c.Consume != nil {
+		cfg.Consume = &c.Consume.inner
+	}
+	return cfg, nil
 }
 
-// WithTLSGenerate generates a self-signed certificate for the given hostnames.
-func WithTLSGenerate(hostnames ...string) ServerOption {
-	return func(c *serverConfig) { c.tlsGenerate = hostnames }
-}
-
-// WithServerVersions restricts the protocol versions accepted, spelled like
-// "moq-lite-03". By default every supported version is accepted.
-func WithServerVersions(versions ...string) ServerOption {
-	accepted := append([]string(nil), versions...)
-	return func(c *serverConfig) { c.versions = accepted }
-}
-
-// WithServerQUICMaxStreams caps the concurrent QUIC streams each peer may open
-// toward this server (default 10,000; 0 is refused).
-func WithServerQUICMaxStreams(maxStreams uint64) ServerOption {
-	return func(c *serverConfig) { c.quicMaxStreams = &maxStreams }
-}
-
-// WithServerQUICKeylog writes TLS session secrets to the file SSLKEYLOGFILE names, for
-// decrypting a capture. Off by default; on without SSLKEYLOGFILE fails Listen.
-func WithServerQUICKeylog(enabled bool) ServerOption {
-	return func(c *serverConfig) { c.quicKeylog = &enabled }
-}
-
-// WithServerPublishOrigin sets the origin whose broadcasts are served to
-// incoming sessions. Omit both origin options to get a shared internal origin.
-func WithServerPublishOrigin(o *OriginProducer) ServerOption {
-	return func(c *serverConfig) { c.publish = o }
-}
-
-// WithServerConsumeOrigin sets the origin that receives broadcasts published
-// by incoming sessions.
-func WithServerConsumeOrigin(o *OriginProducer) ServerOption {
-	return func(c *serverConfig) { c.consume = o }
-}
-
-// Server accepts incoming sessions with automatic origin wiring.
+// Server accepts incoming sessions. Sessions are isolated from each other unless the
+// server is given shared origins (ServerConfig.Publish, ServerConfig.Consume).
 type Server struct {
-	inner         *ffi.MoqServer
-	publishOrigin *OriginProducer
-	localAddr     string
-	closeOnce     sync.Once
+	inner     *ffi.MoqServer
+	localAddr string
+	closeOnce sync.Once
 }
 
 // Listen binds the server and starts accepting. Cancel ctx to abort the bind.
-func Listen(ctx context.Context, bind string, opts ...ServerOption) (*Server, error) {
-	var cfg serverConfig
-	for _, opt := range opts {
-		opt(&cfg)
-	}
-	if cfg.publish == nil && cfg.consume == nil {
-		shared := NewOriginProducer()
-		cfg.publish = shared
-		cfg.consume = shared
-	}
-
-	config := ffi.MoqServerConfig{
-		Bind:     &bind,
-		Versions: cfg.versions,
-		Tls: ffi.MoqServerTls{
-			Cert:     cfg.tlsCert,
-			Key:      cfg.tlsKey,
-			Generate: cfg.tlsGenerate,
-		},
-		Quic:           ffi.MoqQuicConfig{MaxStreams: cfg.quicMaxStreams, Keylog: cfg.quicKeylog},
-		Implementation: &implementation,
-	}
-	if cfg.publish != nil {
-		config.Publish = &cfg.publish.inner
-	}
-	if cfg.consume != nil {
-		config.Consume = &cfg.consume.inner
-	}
-
-	inner, err := ffi.NewMoqServer(config)
+func Listen(ctx context.Context, config ServerConfig) (*Server, error) {
+	native, err := config.ffi()
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{inner: inner, publishOrigin: cfg.publish}
+
+	inner, err := ffi.NewMoqServer(native)
+	if err != nil {
+		return nil, err
+	}
+	s := &Server{inner: inner}
 
 	addr, err := bridge.Call(ctx, inner.Cancel, inner.Listen)
 	if err != nil {
@@ -217,16 +208,6 @@ func (s *Server) LocalAddr() string {
 // certificate in a browser via WebTransport's serverCertificateHashes.
 func (s *Server) CertFingerprints() ([]string, error) {
 	return s.inner.CertFingerprints()
-}
-
-// Route creates a route at exactly path on the publish origin, owning a new broadcast to fill.
-//
-// See [OriginProducer.Route].
-func (s *Server) Route(path string, options RouteOptions) (*Route, error) {
-	if s.publishOrigin == nil {
-		return nil, ErrNoPublishOrigin
-	}
-	return s.publishOrigin.Route(path, options)
 }
 
 // Accept returns the next incoming request, or (nil, nil) when the server stops.
@@ -250,8 +231,7 @@ func (s *Server) All(ctx context.Context) iter.Seq2[*Request, error] {
 
 // Serve accepts every session in a loop, holding each one alive in its own
 // goroutine until it closes, so memory does not grow with past connections. It
-// returns when Accept stops (nil) or fails, after the in-flight sessions wind
-// down.
+// returns after accepting stops or fails and all of its sessions have closed.
 //
 // To inspect or reject requests, range over All instead:
 //
@@ -260,7 +240,7 @@ func (s *Server) All(ctx context.Context) iter.Seq2[*Request, error] {
 //	        return err
 //	    }
 //	    if req.Path() == "/admin" {
-//	        _ = req.Reject(ctx, 403)
+//	        _ = req.RejectUnauthorized(ctx)
 //	        continue
 //	    }
 //	    session, err := req.Accept(ctx, nil, nil)
@@ -298,11 +278,10 @@ func (s *Server) Serve(ctx context.Context) error {
 	}
 }
 
-// Close stops accepting new sessions and releases the listening socket before
-// it returns, so the same address can be bound again immediately. In-flight
-// sessions stay alive until their handles are dropped or cancelled. Safe to call
-// more than once and from multiple goroutines (Serve calls it on ctx-driven
-// shutdown).
+// Close stops accepting new sessions, closes every connection, and releases the
+// listening socket before it returns, so the same address can be bound again
+// immediately. Safe to call more than once and from multiple goroutines (Serve
+// calls it on ctx-driven shutdown).
 func (s *Server) Close() error {
 	s.closeOnce.Do(func() {
 		if s.inner != nil {

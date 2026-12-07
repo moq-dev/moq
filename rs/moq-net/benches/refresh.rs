@@ -12,6 +12,7 @@
 	reason = "custom timings measure the real time the work took, not the ambient clock"
 )]
 
+use moq_net::frame::Frame;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -24,9 +25,12 @@ const SUBSCRIBERS: [usize; 3] = [1, 10, 100];
 /// Append group `key`, whose delta outweighs its first frame.
 fn refreshable(track: &track::Producer, key: u64) {
 	let start = moq_net::Timestamp::unscaled(key);
-	let mut group = track.append_group(start).unwrap();
-	group.write_frame(start, Bytes::from_static(b"key")).unwrap();
-	group.write_frame(start, Bytes::from_static(b"delta")).unwrap();
+	let mut group = track
+		.append_group(Frame::new(start, Bytes::from_static(b"key")))
+		.unwrap();
+	group
+		.write_frame(Frame::new(start, Bytes::from_static(b"delta")))
+		.unwrap();
 	group.finish().unwrap();
 }
 

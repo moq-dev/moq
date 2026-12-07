@@ -15,6 +15,13 @@ extension MoqError {
         moqErrorIsAuth(err: self)
     }
 
+    /// What to do after a request failed with this error: ask the same source again, find
+    /// another route, or give up. A session close answers `.same` whatever its code, so
+    /// check `isAuth` before reconnecting.
+    public var retry: Retry {
+        moqErrorRetry(err: self)
+    }
+
     /// The structured protocol failure, or nil if this is not one.
     ///
     /// Carries the peer's session or stream scope, the verbatim wire code, a known

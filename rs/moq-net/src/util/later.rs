@@ -3,7 +3,9 @@ use std::task::Poll;
 use crate::Error;
 
 /// What one request learns for the requests sent alongside it, which wait on it only once
-/// they need it: a track's info, say, that a fetch's answer is read in.
+/// they need it: a track's info, say, that a fetch's answer is read in. Clones answer the
+/// same waiters.
+#[derive(Clone)]
 pub(crate) struct Learning<T>(kio::Producer<Option<Result<T, Error>>>);
 
 impl<T: Clone> Learning<T> {
@@ -53,7 +55,7 @@ impl<T: Clone> Later<T> {
 		}) {
 			Poll::Ready(Ok(result)) => Poll::Ready(result),
 			// Gone unanswered: the request it waited on was abandoned.
-			Poll::Ready(Err(_)) => Poll::Ready(Err(Error::Cancel)),
+			Poll::Ready(Err(_)) => Poll::Ready(Err(Error::Stream(crate::StreamError::Cancel))),
 			Poll::Pending => Poll::Pending,
 		}
 	}

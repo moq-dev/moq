@@ -37,6 +37,7 @@ const MOVED: Record<string, string> = {
 	"/lib/js/api/boy": "/bin/demo",
 	"/lib/js/api/boy/element": "/bin/demo",
 	"/lib/js/api/signals/solid": "/lib/js/api/signals",
+	"/lib/js/api/signals/react": "/lib/js/api/signals",
 	"/lib/js/@moq/demo": "/bin/demo",
 	"/lib/py/moq-rs": "/lib/py/",
 	"/lib/kt/moq": "/lib/kt/",

@@ -57,6 +57,7 @@ pub use producer::{Finished, Guard, Producer};
 
 #[cfg(test)]
 mod test {
+	use moq_net::frame::Frame;
 	use std::task::Poll;
 
 	use bytes::Bytes;
@@ -101,7 +102,9 @@ mod test {
 		edit["n"] = json!(1);
 		assert!(matches!(
 			edit.commit(),
-			Err(crate::Error::Net(moq_net::Error::TimestampMismatch))
+			Err(crate::Error::Net(moq_net::Error::Stream(
+				moq_net::StreamError::TimestampMismatch
+			)))
 		));
 		let at = moq_net::Timestamp::from_millis(100).unwrap();
 		producer.mutate(|value| value["n"] = json!(2), at).unwrap();
@@ -125,7 +128,9 @@ mod test {
 			producer.update(&json!({ "n": 1 }), at).unwrap();
 			assert!(matches!(
 				producer.update(&json!({ "n": 2 }), key()),
-				Err(crate::Error::Net(moq_net::Error::TimestampMismatch))
+				Err(crate::Error::Net(moq_net::Error::Stream(
+					moq_net::StreamError::TimestampMismatch
+				)))
 			));
 			let _finished = producer.finish().unwrap();
 			assert_eq!(drain(track), vec![json!({ "n": 1 })], "deltas={deltas}");
@@ -143,7 +148,9 @@ mod test {
 			producer.update(&json!({ "n": 1 }), at).unwrap();
 			assert!(matches!(
 				producer.update(&json!({ "n": 2 }), huge),
-				Err(crate::Error::Net(moq_net::Error::TimestampMismatch))
+				Err(crate::Error::Net(moq_net::Error::Stream(
+					moq_net::StreamError::TimestampMismatch
+				)))
 			));
 			let _finished = producer.finish().unwrap();
 			assert_eq!(drain(track), vec![json!({ "n": 1 })], "deltas={deltas}");
@@ -244,17 +251,12 @@ mod test {
 		assert_eq!(values, vec![1, 2, 3]);
 	}
 
-	/// A failed snapshot group is that group's gap, whatever it failed with: a superseded group
-	/// the relay reclaimed, or a publisher's own abort. A snapshot reader only wants the newest
-	/// value, so it drops the group and takes the replacement.
+	/// A failed snapshot group is that group's gap, whether its publisher gave it up for now or
+	/// skipped it for good. A snapshot reader only wants the newest value, so it drops the group
+	/// and takes the replacement.
 	#[test]
 	fn a_lost_group_waits_for_its_replacement() {
-		// Lost on this side, reset by the publisher, or aborted by it: the same gap either way.
-		for lost in [
-			moq_net::Error::Old,
-			moq_net::Error::Stream(moq_net::StreamError::Old),
-			moq_net::Error::App(7),
-		] {
+		for skip in [false, true] {
 			let track = moq_net::broadcast::Info::new()
 				.produce()
 				.create_track("test", timed())
@@ -263,27 +265,28 @@ mod test {
 			let waiter = kio::Waiter::noop();
 
 			// Group 0 delivers a value, then stays open with the reader parked on its next frame.
-			let mut group = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
-			group
-				.write_frame(moq_net::Timestamp::ZERO, Bytes::from_static(br#"{"a":1}"#))
+			let group = track
+				.append_group(Frame::new(moq_net::Timestamp::ZERO, Bytes::from_static(br#"{"a":1}"#)))
 				.unwrap();
 			assert!(matches!(consumer.poll_latest(&waiter), Poll::Ready(Ok(Some(v))) if v.value == json!({ "a": 1 })));
 			assert!(consumer.poll_latest(&waiter).is_pending());
 
 			// The group is lost out from under the reader.
-			group.abort(lost).unwrap();
+			match skip {
+				true => group.skip(),
+				false => group.abort(),
+			}
 			assert!(
 				consumer.poll_latest(&waiter).is_pending(),
 				"a lost group must not end the reader"
 			);
 
 			// The replacement arrives and the reader picks up where the value now lives.
-			let mut group = track.create_group(moq_net::group::Info { start: 1 }).unwrap();
-			group
-				.write_frame(
+			let _group = track
+				.append_group(Frame::new(
 					moq_net::Timestamp::from_millis(1).unwrap(),
 					Bytes::from_static(br#"{"a":2}"#),
-				)
+				))
 				.unwrap();
 			assert!(matches!(consumer.poll_latest(&waiter), Poll::Ready(Ok(Some(v))) if v.value == json!({ "a": 2 })));
 		}
@@ -300,15 +303,67 @@ mod test {
 		let mut consumer = Consumer::<Value>::new(track.consume(), consumer::Config::default());
 		let waiter = kio::Waiter::noop();
 
-		let mut group = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
-		group
-			.write_frame(moq_net::Timestamp::ZERO, Bytes::from_static(br#"{"a":1}"#))
+		let group = track
+			.append_group(Frame::new(moq_net::Timestamp::ZERO, Bytes::from_static(br#"{"a":1}"#)))
 			.unwrap();
 		assert!(matches!(consumer.poll_latest(&waiter), Poll::Ready(Ok(Some(v))) if v.value == json!({ "a": 1 })));
 
-		group.abort(moq_net::Error::Old).unwrap();
+		group.abort();
 		let _track = track.finish().unwrap();
 		assert!(matches!(consumer.poll_latest(&waiter), Poll::Ready(Ok(None))));
+	}
+
+	/// A frame that fails to decode leaves no base for the rest of its group, so the reader drops
+	/// that group and resyncs from the next snapshot instead of ending or applying deltas to stale
+	/// state.
+	#[test]
+	fn a_frame_that_fails_to_decode_resyncs_from_the_next_group() {
+		let bad: [&'static [u8]; 3] = [br#"{"a":1,"a":2}"#, br#"{"a":"#, b"\"\xff\""];
+		let frame = |ms: u64, payload: &'static [u8]| {
+			Frame::new(
+				moq_net::Timestamp::from_millis(ms).unwrap(),
+				Bytes::from_static(payload),
+			)
+		};
+		let waiter = kio::Waiter::noop();
+		let read = |consumer: &mut Consumer<Value>, skip: bool| match skip {
+			true => consumer.poll_latest(&waiter),
+			false => consumer.poll_next(&waiter),
+		};
+		for payload in bad {
+			for skip in [false, true] {
+				let track = moq_net::broadcast::Info::new()
+					.produce()
+					.create_track("test", timed())
+					.unwrap();
+				let mut consumer = Consumer::<Value>::new(track.consume(), consumer::Config::default());
+
+				// A malformed delta, read frame by frame or caught up through as a backlog.
+				let mut group = track.append_group(frame(0, br#"{"keep":true,"n":0}"#)).unwrap();
+				if !skip {
+					assert!(
+						matches!(read(&mut consumer, skip), Poll::Ready(Ok(Some(v))) if v.value == json!({ "keep": true, "n": 0 }))
+					);
+				}
+				group.write_frame(frame(1, payload)).unwrap();
+				group.write_frame(frame(2, br#"{"n":1}"#)).unwrap();
+				assert!(
+					read(&mut consumer, skip).is_pending(),
+					"nothing to yield from the group"
+				);
+
+				// A malformed snapshot: the delta after it is not applied as a snapshot.
+				let mut group = track.append_group(frame(3, payload)).unwrap();
+				group.write_frame(frame(4, br#"{"n":2}"#)).unwrap();
+				assert!(
+					read(&mut consumer, skip).is_pending(),
+					"nothing to yield from the group"
+				);
+
+				let _group = track.append_group(frame(5, br#"{"n":3}"#)).unwrap();
+				assert!(matches!(read(&mut consumer, skip), Poll::Ready(Ok(Some(v))) if v.value == json!({ "n": 3 })));
+			}
+		}
 	}
 
 	#[test]
@@ -636,7 +691,9 @@ mod test {
 		// Unscaled on a timed track, so the frame is rejected before it reaches a group.
 		assert!(matches!(
 			producer.update(&json!({ "n": 99 }), key()),
-			Err(crate::Error::Net(moq_net::Error::TimestampMismatch))
+			Err(crate::Error::Net(moq_net::Error::Stream(
+				moq_net::StreamError::TimestampMismatch
+			)))
 		));
 
 		let mut late = producer.consume();
@@ -912,7 +969,9 @@ mod test {
 				},
 				key()
 			),
-			Err(crate::Error::Net(moq_net::Error::FrameTooLarge))
+			Err(crate::Error::Net(moq_net::Error::Stream(
+				moq_net::StreamError::FrameTooLarge
+			)))
 		));
 	}
 
@@ -946,26 +1005,48 @@ mod test {
 	}
 
 	#[test]
-	fn a_dropped_failed_edit_aborts_the_track() {
+	fn a_dropped_failed_edit_stops_the_producer() {
 		let (mut producer, track) = producer(cfg(false));
 		producer.update(&json!({ "keep": true }), key()).unwrap();
 		let mut subscriber = track.subscribe(None).now_or_never().unwrap().unwrap().ordered();
 
 		*producer.modify(key()).unwrap() = json!({ "big": "x".repeat(crate::MAX_GROUP_BYTES as usize + 1) });
 
-		// The publisher learns the cause at its next edit. The consumer drains the snapshot
-		// that finished, then learns it from the aborted track.
+		// The publisher learns the cause at its next edit. The failure released the track, so the
+		// consumer drains the snapshot that finished and then ends, rather than waiting on a
+		// producer that will never publish again. The helper's broadcast is already gone, so the
+		// reader looks for another route.
 		assert!(matches!(
 			producer.modify(key()),
-			Err(crate::Error::Net(moq_net::Error::FrameTooLarge))
+			Err(crate::Error::Net(moq_net::Error::Stream(
+				moq_net::StreamError::FrameTooLarge
+			)))
 		));
 		assert!(matches!(
 			subscriber.poll_next_group(&kio::Waiter::noop()),
 			Poll::Ready(Ok(Some(_)))
 		));
+		let end = subscriber.poll_next_group(&kio::Waiter::noop());
+		assert!(
+			matches!(
+				end,
+				Poll::Ready(Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable)))
+			),
+			"{:?}",
+			end.map(|end| end.map(|group| group.map(|_| ())))
+		);
+
+		// What the producer still answers reports the released track: a late subscriber reads it as
+		// the first reader did.
+		assert!(producer.demand().closed().now_or_never().is_some());
+		let mut late = producer.consume();
 		assert!(matches!(
-			subscriber.poll_next_group(&kio::Waiter::noop()),
-			Poll::Ready(Err(moq_net::Error::FrameTooLarge))
+			late.poll_recv_group(&kio::Waiter::noop()),
+			Poll::Ready(Ok(Some(_)))
+		));
+		assert!(matches!(
+			late.poll_recv_group(&kio::Waiter::noop()),
+			Poll::Ready(Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable)))
 		));
 	}
 
@@ -978,7 +1059,9 @@ mod test {
 		*guard = json!({ "big": "x".repeat(crate::MAX_GROUP_BYTES as usize + 1) });
 		assert!(matches!(
 			guard.commit(),
-			Err(crate::Error::Net(moq_net::Error::FrameTooLarge))
+			Err(crate::Error::Net(moq_net::Error::Stream(
+				moq_net::StreamError::FrameTooLarge
+			)))
 		));
 
 		// The caller got the error, so the track stays usable for a smaller value.
@@ -1027,7 +1110,9 @@ mod test {
 		// Unscaled on a timed track, so the frame is rejected before it reaches a group.
 		assert!(matches!(
 			producer.mutate(|value| value["scte35"] = json!(42), key()),
-			Err(crate::Error::Net(moq_net::Error::TimestampMismatch))
+			Err(crate::Error::Net(moq_net::Error::Stream(
+				moq_net::StreamError::TimestampMismatch
+			)))
 		));
 
 		let guard = producer.modify(ms(101)).unwrap();
@@ -1050,38 +1135,32 @@ mod test {
 		));
 	}
 
-	/// A timed track whose first group starts at 0 but whose first frame is at ten seconds, so a
-	/// group a frame at [`rewound`] opens is published by `append_group` and then refused by
-	/// `write_frame` for starting before that frame. That stands in for any post-`append_group`
-	/// write failure (the reported one is a frame over moq-net's 32 MB per-group cache) without
-	/// allocating 32 MB to provoke it.
+	/// A timed track whose newest group starts at ten seconds, so a group a frame at [`rewound`]
+	/// would open is refused for starting before it.
 	fn rejecting_track() -> moq_net::track::Producer {
 		let track = moq_net::broadcast::Info::new()
 			.produce()
 			.create_track("test", timed())
 			.unwrap();
-		let mut group = track.append_group(moq_net::Timestamp::from_millis(0).unwrap()).unwrap();
-		group
-			.write_frame(
+		track
+			.append_group(Frame::new(
 				moq_net::Timestamp::from_millis(10_000).unwrap(),
 				bytes::Bytes::from_static(b"{}"),
-			)
+			))
+			.unwrap()
+			.finish()
 			.unwrap();
-		group.finish().unwrap();
 		track
 	}
 
-	/// Past [`rejecting_track`]'s first group start but before its first frame, so a group opened
-	/// at it is refused.
+	/// Before [`rejecting_track`]'s newest group, so a group opened at it is refused.
 	fn rewound() -> moq_net::Timestamp {
 		moq_net::Timestamp::from_millis(1_000).unwrap()
 	}
 
-	/// `append_group` publishes the group before the frame is written, and a rejected frame does not
-	/// close the track. Dropping the handle does not close the group either, so without an explicit
-	/// close a subscriber that advanced into it waits there forever.
+	/// A refused snapshot leaves no group behind for a subscriber to advance into and wait on.
 	#[test]
-	fn a_rejected_snapshot_does_not_strand_an_empty_group() {
+	fn a_rejected_snapshot_publishes_no_group() {
 		let track = rejecting_track();
 		let mut subscriber = track.subscribe(None).ordered();
 		let mut producer = Producer::<Value>::new(track, cfg(false));
@@ -1092,12 +1171,13 @@ mod test {
 		));
 
 		let waiter = kio::Waiter::noop();
-		let Poll::Ready(Ok(Some(mut group))) = subscriber.poll_next_group(&waiter) else {
-			panic!("the group was published, so a subscriber sees it");
+		let Poll::Ready(Ok(Some(group))) = subscriber.poll_next_group(&waiter) else {
+			panic!("the track's own group is there");
 		};
+		assert_eq!(group.start, 10_000);
 		assert!(
-			matches!(group.poll_read_frame(&waiter), Poll::Ready(Ok(None))),
-			"the empty group must be closed, not left open for a subscriber to wait in"
+			subscriber.poll_next_group(&waiter).is_pending(),
+			"the refused snapshot published nothing"
 		);
 	}
 
@@ -1183,26 +1263,25 @@ mod test {
 			.produce()
 			.create_track("test", timed())
 			.unwrap();
-		let mut group = track.append_group(moq_net::Timestamp::from_millis(0).unwrap()).unwrap();
+		let group = track
+			.append_group(Frame::new(
+				moq_net::Timestamp::ZERO,
+				Bytes::from(serde_json::to_vec(&json!({ "a": 1 })).unwrap()),
+			))
+			.unwrap();
 		let mut consumer = Consumer::<Value>::new(track.consume(), consumer::Config::default());
 		let _track = track.finish().unwrap();
 		let waiter = kio::Waiter::noop();
-
-		// Track is finished but the open group is empty: pending, not end-of-stream.
-		assert!(matches!(consumer.poll_latest(&waiter), Poll::Pending));
-
-		group
-			.write_frame(
-				moq_net::Timestamp::ZERO,
-				Bytes::from(serde_json::to_vec(&json!({ "a": 1 })).unwrap()),
-			)
-			.unwrap();
-		group.finish().unwrap();
 
 		match consumer.poll_latest(&waiter) {
 			Poll::Ready(Ok(Some(value))) => assert_eq!(value.value, json!({ "a": 1 })),
 			other => panic!("expected the catalog value, got {other:?}"),
 		}
+		// Track is finished but its group is still open: pending, not end-of-stream.
+		assert!(matches!(consumer.poll_latest(&waiter), Poll::Pending));
+
+		group.finish().unwrap();
+		assert!(matches!(consumer.poll_latest(&waiter), Poll::Ready(Ok(None))));
 	}
 
 	#[test]

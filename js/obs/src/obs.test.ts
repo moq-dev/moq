@@ -98,6 +98,16 @@ test("reports a loopback prompt the user refused or left unanswered as denied", 
 	}
 });
 
+test("aborting a silent connection releases the handshake", async () => {
+	obs({ silent: true });
+	const abort = new AbortController();
+	const pending = connect({ signal: abort.signal });
+	await Promise.resolve();
+	abort.abort(new Error("cancel connection"));
+	await expect(pending).rejects.toThrow("cancel connection");
+	await expect(connect({ signal: abort.signal })).rejects.toThrow("cancel connection");
+});
+
 test("gives up on a server that never says Hello", async () => {
 	obs({ silent: true });
 	const pending = reason(connect());
@@ -117,8 +127,8 @@ test("puts a MoQ destination in a new profile and reloads it for the layers", as
 	const configured = await client.configure({
 		...MOQ,
 		destination: { ...MOQ.destination, kind: "moq", token: "jwt" } as Config["destination"],
-		video: { size: { width: 1280, height: 720 }, fps: 60, bitrate: 3000 },
-		audio: { bitrate: 128 },
+		video: { size: { width: 1280, height: 720 }, fps: 60, bitrate: 3_000_000 },
+		audio: { bitrate: 128_000 },
 	});
 
 	expect(configured).toEqual({ profile: "MoQ", encoder: "x264", ignored: [] });
@@ -188,8 +198,8 @@ test("runs concurrent configures one after another", async () => {
 	fake.profiles.set("A", new Map());
 	fake.profiles.set("B", new Map());
 	const client = await connect();
-	const a = client.configure({ ...MOQ, profile: "A", video: { bitrate: 1000 } });
-	const b = client.configure({ ...MOQ, profile: "B", video: { bitrate: 2000 } });
+	const a = client.configure({ ...MOQ, profile: "A", video: { bitrate: 1_000_000 } });
+	const b = client.configure({ ...MOQ, profile: "B", video: { bitrate: 2_000_000 } });
 	expect((await a).profile).toBe("A");
 	expect((await b).profile).toBe("B");
 	expect(fake.profiles.get("A")?.get("SimpleOutput.VBitrate")).toBe("1000");
@@ -377,6 +387,10 @@ test("rejects invalid settings before touching OBS", async () => {
 	await expect(client.configure(renditions(11))).rejects.toThrow(RangeError);
 	await expect(client.configure({ ...MOQ, video: { fps: 29.97 } })).rejects.toThrow(RangeError);
 	await expect(client.configure({ ...MOQ, audio: { bitrate: -1 } })).rejects.toThrow(RangeError);
+	// Values below the floors are kbps, which would stream at a thousandth of the rate.
+	await expect(client.configure({ ...MOQ, audio: { bitrate: 128 } })).rejects.toThrow(RangeError);
+	await expect(client.configure({ ...MOQ, audio: { bitrate: 5_999 } })).rejects.toThrow(RangeError);
+	await expect(client.configure({ ...MOQ, video: { bitrate: 6000 } })).rejects.toThrow(RangeError);
 	await expect(client.configure({ ...MOQ, video: { size: { width: 8192, height: 4320 } } })).rejects.toThrow(
 		RangeError,
 	);
@@ -400,6 +414,22 @@ test("a start the output abandons rejects", async () => {
 	const client = await connect();
 	await expect(client.start()).rejects.toThrow("OBS stopped the stream before it went live");
 	client.close();
+});
+
+test("a start that stops before OBS replies rejects without an unhandled rejection", async () => {
+	obs({ failStart: "stopped", replyLate: (type) => type === "StartStream" });
+	const unhandled: unknown[] = [];
+	const record = (error: unknown) => unhandled.push(error);
+	process.on("unhandledRejection", record);
+	try {
+		const client = await connect();
+		await expect(client.start()).rejects.toThrow("OBS stopped the stream before it went live");
+		client.close();
+		await clock.advance(Duration.ZERO);
+		expect(unhandled).toEqual([]);
+	} finally {
+		process.off("unhandledRejection", record);
+	}
 });
 
 test("a start OBS fails without an event rejects at the deadline", async () => {
@@ -438,10 +468,11 @@ test("polls stats only while live", async () => {
 	await clock.advance(Duration.ZERO);
 	expect(client.stats.peek()).toEqual({
 		bytes: 1000,
-		bitrate: undefined,
 		congestion: 0.25,
 		frames: { total: 30, dropped: 2, skipped: 0 },
 	});
+	// Absent, not `undefined`, so `"bitrate" in stats` narrows it to a number.
+	expect(Object.hasOwn(client.stats.peek() ?? {}, "bitrate")).toBe(false);
 
 	fake.bytes = 2000;
 	fake.skipped = 7;
@@ -470,11 +501,70 @@ test("polls stats only while live", async () => {
 	client.close();
 });
 
+test.each(["GetStreamStatus", "GetStats"])("stats recover after a failed %s request", async (failed) => {
+	const server = obs();
+	const client = await connect();
+	try {
+		server.bytes = 1000;
+		await client.start();
+		await clock.advance(Duration.ZERO);
+		expect(client.stats.peek()?.bytes).toBe(1000);
+
+		const handle = server.handle.bind(server);
+		server.handle = (type, data) => {
+			if (type === failed) throw [500, "sample unavailable"];
+			return handle(type, data);
+		};
+		await clock.advance(Duration.secs(1));
+		expect(client.stats.peek()).toBeUndefined();
+
+		server.handle = handle;
+		server.bytes = 3000;
+		await clock.advance(Duration.secs(1));
+		expect(client.stats.peek()?.bytes).toBe(3000);
+		expect(Object.hasOwn(client.stats.peek() ?? {}, "bitrate")).toBe(false);
+
+		server.bytes = 4000;
+		await clock.advance(Duration.secs(1));
+		expect(client.stats.peek()?.bitrate).toBe(8000);
+	} finally {
+		client.close();
+	}
+});
+
+test("an empty URL credential conflicts with a separate token", async () => {
+	obs();
+	const client = await connect();
+	for (const url of ["https://relay.example/?jwt=", "unix:///relay?path=%2F%3Fa%3Db%23c%26jwt%3D"]) {
+		await expect(client.addSource({ url, broadcast: "guest", token: "token" })).rejects.toThrow(
+			"Remove the jwt parameter",
+		);
+	}
+	expect(fake.log.some((entry) => entry.type === "CreateInput")).toBe(false);
+	client.close();
+});
+
+test("an older plugin cannot create an authenticated source", async () => {
+	obs({ sourceToken: false });
+	const client = await connect();
+	await expect(
+		client.addSource({ url: "https://relay.example", broadcast: "guest", token: "token" }),
+	).rejects.toThrow("Update the MoQ Source plugin");
+	expect(fake.log.some((entry) => entry.type === "CreateInput")).toBe(false);
+	client.close();
+});
+
 test("adds a MoQ Source to the program scene", async () => {
 	obs();
 	const client = await connect();
 	await client.addSource({ url: "https://relay.example", broadcast: "bbb.hang" });
-	await client.addSource({ url: new URL("https://relay.example"), broadcast: "x", name: "Guest", scene: "Other" });
+	await client.addSource({
+		url: new URL("https://relay.example"),
+		broadcast: "x",
+		token: "secret",
+		name: "Guest",
+		scene: "Other",
+	});
 	const created = fake.log.filter((entry) => entry.type === "CreateInput").map((entry) => entry.data);
 	expect(created).toEqual([
 		{
@@ -488,7 +578,7 @@ test("adds a MoQ Source to the program scene", async () => {
 			sceneName: "Other",
 			inputName: "Guest",
 			inputKind: "moq_source",
-			inputSettings: { url: "https://relay.example/", broadcast: "x" },
+			inputSettings: { url: "https://relay.example/", broadcast: "x", bearer_token: "secret" },
 			sceneItemEnabled: true,
 		},
 	]);

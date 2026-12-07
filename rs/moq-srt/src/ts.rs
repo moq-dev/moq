@@ -47,7 +47,7 @@ pub struct Publisher {
 	// The importer's per-stream counters, logged as `moq import ts` logs them, under a
 	// span naming the path, since one server carries many ingests.
 	log: ts::stats::Log,
-	sampled: moq_net::time::Instant,
+	sampled: moq_net::clock::Instant,
 	span: tracing::Span,
 }
 
@@ -101,7 +101,7 @@ impl Publisher {
 		Ok(Self {
 			importer,
 			log: ts::stats::Log::default(),
-			sampled: moq_net::time::Instant::now(),
+			sampled: moq_net::clock::Instant::now(),
 			span: tracing::info_span!("srt", %path),
 		})
 	}
@@ -129,7 +129,7 @@ impl Publisher {
 			Importer::All(programs) => programs.decode(&data).map_err(moq_mux::Error::from)?,
 		}
 		if self.sampled.elapsed() >= ts::stats::Log::INTERVAL {
-			self.sampled = moq_net::time::Instant::now();
+			self.sampled = moq_net::clock::Instant::now();
 			let _span = self.span.enter();
 			self.log.sample(self.stats());
 		}
@@ -178,17 +178,6 @@ impl Publisher {
 		span.in_scope(|| log.finish(&stats));
 		Ok(moq_mux::Linger::new(broadcasts, ended, linger))
 	}
-
-	/// Abort the published tracks with `err` so subscribers see the real cause
-	/// (the SRT caller dropped, a demux error) rather than a generic `Error::Dropped`.
-	///
-	/// Consumes the publisher and closes the broadcasts.
-	pub fn abort(self, err: moq_net::Error) {
-		match self.importer {
-			Importer::One(republish) => republish.abort(err),
-			Importer::All(programs) => programs.abort(err),
-		}
-	}
 }
 
 /// The least delay an egress muxes at, `moq export ts`'s default: the send-ahead that fills a
@@ -227,9 +216,8 @@ impl Subscriber {
 	/// that far behind the source, a frame arriving later is dropped, and a stalled group is
 	/// skipped once it falls that far behind the newest content. We reuse the locally configured SRT receive latency for
 	/// it, the same budget an SRT hop gives a packet. It's the configured value,
-	/// not the handshake result (srt-tokio doesn't expose the negotiated latency),
-	/// so a peer that requests a higher receive latency gets a larger actual
-	/// buffer than this delay.
+	/// not the one the handshake negotiated, so a peer that requests a higher
+	/// receive latency gets a larger actual buffer than this delay.
 	///
 	/// Returns `Ok(None)` if the broadcast can never be served (path outside the
 	/// consumer's scope, or the origin closed). Otherwise waits for the broadcast
@@ -248,6 +236,8 @@ impl Subscriber {
 			Err(moq_net::Error::Closed) => return Ok(None),
 			Err(err) => return Err(err.into()),
 		};
+		// The first identity followed may be a cold claim's, which the catalog follows onto its
+		// job; the follower governs every change after that.
 		let source = moq_mux::Source::new(origin.clone(), broadcast);
 		let catalog = source.catalog::<ts::Ext>(moq_mux::catalog::CatalogFormat::Hang).await?;
 		let export = ts::Export::new(source, catalog, options.latency.max(MIN_DELAY));
@@ -257,7 +247,7 @@ impl Subscriber {
 		Ok(Some(Self { follower }))
 	}
 
-	/// Pull the next muxed frame (TS bytes + media timestamp), or `None` once the
+	/// Pull the next paced run (TS bytes + media timestamp), or `None` once the
 	/// broadcast ends with nothing to follow. Dropping the future before it resolves loses
 	/// nothing.
 	pub async fn next(&mut self) -> Result<Option<Frame>> {
@@ -279,14 +269,14 @@ impl Subscriber {
 #[cfg(test)]
 mod tests {
 	use kio::clock::timeout;
-	use moq_mux::catalog::hang::Container;
+	use moq_mux::catalog::hang::Wire;
 	use moq_mux::catalog::{CatalogFormat, Stream};
 
 	/// Build an origin producer, spawning its driver on the ambient runtime.
 	fn produce_origin() -> moq_net::origin::Producer {
 		let (producer, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
 		if tokio::runtime::Handle::try_current().is_ok() {
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 		} else {
 			// A sync test: nothing polls the driver, and dropping it would tear
 			// the origin down, so leak it and rely on the synchronous half.
@@ -666,7 +656,7 @@ mod tests {
 		assert!(
 			matches!(
 				origin.consume().request("ingest", None).await,
-				Err(moq_net::Error::Unroutable)
+				Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable))
 			),
 			"nothing is published on the bare path"
 		);
@@ -843,7 +833,7 @@ mod tests {
 		};
 
 		let track = broadcast.track(name.as_str()).unwrap().subscribe(None).await.unwrap();
-		let mut reader = moq_mux::container::Consumer::new(track, Container::legacy(moq_mux::container::Kind::Data));
+		let mut reader = moq_mux::container::Consumer::new(track, Wire::legacy(moq_mux::container::Kind::Data));
 		let cue = timeout(Duration::from_secs(5), next_frame(&mut reader))
 			.await
 			.expect("cue read timed out")
@@ -863,14 +853,13 @@ mod tests {
 			.unwrap()
 			.expect("the ingest broadcast is available for SRT egress");
 		let mut output = Vec::new();
-		loop {
-			match timeout(Duration::from_secs(10), subscriber.next()).await {
-				Ok(Ok(Some(frame))) => output.extend_from_slice(&frame.payload),
-				Ok(Ok(None)) => break,
-				Ok(Err(err)) => panic!("SRT egress failed: {err}"),
-				Err(_) => break,
+		// The still-open ingest keeps sending PCRs after the last cue.
+		let _ = timeout(Duration::from_secs(10), async {
+			while let Some(frame) = subscriber.next().await.expect("SRT egress failed") {
+				output.extend_from_slice(&frame.payload);
 			}
-		}
+		})
+		.await;
 		drop(publisher.finish(Duration::ZERO).unwrap());
 
 		let mut roundtrip = moq_net::broadcast::Info::new().produce();
@@ -898,7 +887,7 @@ mod tests {
 			})
 			.expect("SRT egress preserves the SCTE-35 track");
 		let track = roundtrip_consumer.track(name).unwrap().subscribe(None).await.unwrap();
-		let mut reader = moq_mux::container::Consumer::new(track, Container::legacy(moq_mux::container::Kind::Data));
+		let mut reader = moq_mux::container::Consumer::new(track, Wire::legacy(moq_mux::container::Kind::Data));
 		let cue = timeout(Duration::from_secs(5), next_frame(&mut reader))
 			.await
 			.expect("round-trip cue read timed out")
@@ -911,11 +900,11 @@ mod tests {
 	}
 
 	/// The next frame, passing over gaps and ends.
-	async fn next_frame(reader: &mut moq_mux::container::Consumer<Container>) -> Option<moq_mux::container::Frame> {
+	async fn next_frame(reader: &mut moq_mux::container::Consumer<Wire>) -> Option<moq_mux::container::Frame> {
 		loop {
 			match reader.read().await.unwrap()? {
 				moq_mux::container::Read::Frame { frame, .. } => return Some(frame),
-				moq_mux::container::Read::Gap { .. } | moq_mux::container::Read::End { .. } => continue,
+				_ => continue,
 			}
 		}
 	}

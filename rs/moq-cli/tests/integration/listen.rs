@@ -110,7 +110,7 @@ async fn connects(listening: &Listening, stage: &str) -> (moq_tokio::Connection,
 	} else {
 		client.with_publisher(origin)
 	};
-	let connection = kio::clock::timeout(TIMEOUT, client.connect(listening.url.clone()).established())
+	let connection = kio::clock::timeout(TIMEOUT, client.connect(listening.url.clone()))
 		.await
 		.unwrap()
 		.unwrap();
@@ -160,7 +160,6 @@ async fn an_export_stage_ending_during_drain_waits_for_every_session() {
 		.with_reconnect(false)
 		.with_publisher(origin)
 		.connect(listening.url.clone())
-		.established()
 		.await
 		.unwrap();
 	let mut demand = catalog.demand();
@@ -176,7 +175,6 @@ async fn an_export_stage_ending_during_drain_waits_for_every_session() {
 		.unwrap()
 		.with_reconnect(false)
 		.connect(listening.url.clone())
-		.established()
 		.await
 		.unwrap();
 	let draining = publisher.draining().unwrap();

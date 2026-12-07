@@ -3,6 +3,8 @@
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
+use crate::Size;
+
 /// Session and transport limits grouped by the authorized connection's role.
 #[derive(usage_rs::Args, Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -29,8 +31,8 @@ pub struct Client {
 		setting = "limits.client.announces"
 	)]
 	pub announces: usize,
-	/// Bytes the newest group of every track a client publishes may hold in all; 0 for no
-	/// bound.
+	/// Bytes the newest group of every track a client publishes may hold in all, e.g.
+	/// "256MiB", or "none" for no bound. A zero is refused.
 	///
 	/// The cache keeps each live track's newest group past its capacity, so this is what
 	/// bounds a client holding many quiet tracks. Past it, the client's own live edges are
@@ -39,24 +41,25 @@ pub struct Client {
 	#[usage(
 		long = "limits-client-live-edges",
 		env = "MOQ_LIMITS_CLIENT_LIVE_EDGES",
-		default = "268435456",
+		default = "256MiB",
 		setting = "limits.client.live_edges"
 	)]
-	pub live_edges: u64,
+	pub live_edges: Size,
 }
 
 impl Default for Client {
 	fn default() -> Self {
 		Self {
 			announces: 1000,
-			live_edges: 256 << 20,
+			live_edges: Size::from(256 << 20),
 		}
 	}
 }
 
 impl Client {
-	pub(crate) fn resolve(&self) -> moq_net::session::Limits {
-		resolve(self.announces, self.live_edges)
+	/// The session limits, refusing a zero `live_edges`.
+	pub(crate) fn resolve(&self) -> anyhow::Result<moq_net::session::Limits> {
+		resolve(self.announces, self.live_edges, "limits.client.live_edges")
 	}
 }
 
@@ -73,18 +76,18 @@ pub struct Peer {
 		setting = "limits.peer.announces"
 	)]
 	pub announces: usize,
-	/// Bytes the newest group of every track a peer relays to us may hold in all; 0 (the
-	/// default) for no bound.
+	/// Bytes the newest group of every track a peer relays to us may hold in all, or "none"
+	/// (the default) for no bound. A zero is refused.
 	///
 	/// A peer link carries every publisher behind it, so a bound here would let one of them
 	/// shed another's live edges: each publisher is bounded where it connects instead.
 	#[usage(
 		long = "limits-peer-live-edges",
 		env = "MOQ_LIMITS_PEER_LIVE_EDGES",
-		default = "0",
+		default = "none",
 		setting = "limits.peer.live_edges"
 	)]
-	pub live_edges: u64,
+	pub live_edges: Size,
 	/// QUIC limits a peer session widens to (`[limits.peer.quic]`).
 	#[usage(flatten)]
 	pub quic: Quic,
@@ -94,15 +97,16 @@ impl Default for Peer {
 	fn default() -> Self {
 		Self {
 			announces: 100000,
-			live_edges: 0,
+			live_edges: Size::NONE,
 			quic: Quic::default(),
 		}
 	}
 }
 
 impl Peer {
-	pub(crate) fn resolve(&self) -> moq_net::session::Limits {
-		resolve(self.announces, self.live_edges)
+	/// The session limits, refusing a zero `live_edges`.
+	pub(crate) fn resolve(&self) -> anyhow::Result<moq_net::session::Limits> {
+		resolve(self.announces, self.live_edges, "limits.peer.live_edges")
 	}
 }
 
@@ -135,6 +139,16 @@ pub struct Quic {
 		setting = "limits.peer.quic.send_window"
 	)]
 	pub send_window: std::num::NonZeroU64,
+	/// How long a peer link may go unheard before a PING probes it, in place of `[quic]`'s; the
+	/// link counts as stale, and its routes drain, once unheard for twice it. Unset (the
+	/// default) keeps `[quic]`'s cadence.
+	#[usage(
+		long = "limits-peer-quic-ping-interval",
+		env = "MOQ_LIMITS_PEER_QUIC_PING_INTERVAL",
+		setting = "limits.peer.quic.ping_interval"
+	)]
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub ping_interval: Option<moq_tokio::cli::Duration>,
 }
 
 impl Default for Quic {
@@ -148,6 +162,7 @@ impl Default for Quic {
 			max_streams: std::num::NonZeroU64::new(10 * moq_tokio::quic::DEFAULT_MAX_STREAMS).expect("non-zero"),
 			receive_window: window,
 			send_window: window,
+			ping_interval: None,
 		}
 	}
 }
@@ -171,21 +186,80 @@ impl Quic {
 		quic.max_streams = Some(self.max_streams.get());
 		quic.receive_window = Some(self.receive_window.get());
 		quic.send_window = Some(self.send_window.get());
+		if self.ping_interval.is_some() {
+			quic.ping_interval = self.ping_interval;
+		}
 	}
 
 	/// The limits an accepted peer connection widens to, as either QUIC runtime takes them.
-	pub(crate) fn limits(&self) -> moq_quic::Limits {
-		let mut limits = moq_quic::Limits::default();
+	pub(crate) fn limits(&self) -> kuic::Limits {
+		let mut limits = kuic::Limits::default();
 		limits.max_streams = Some(self.max_streams);
 		limits.receive_window = Some(self.receive_window);
 		limits.send_window = Some(self.send_window);
+		limits.ping_interval = self.ping_interval.map(Into::into);
 		limits
 	}
 }
 
-fn resolve(announces: usize, live_edges: u64) -> moq_net::session::Limits {
+fn resolve(announces: usize, live_edges: Size, key: &str) -> anyhow::Result<moq_net::session::Limits> {
+	// Zero live edges would shed every track's newest group, never what a relay wants.
 	let mut limits = moq_net::session::Limits::default();
 	limits.announces = announces;
-	limits.live_edges = (live_edges > 0).then_some(live_edges);
-	limits
+	limits.live_edges = live_edges.resolve_nonzero(key)?;
+	Ok(limits)
+}
+
+#[cfg(test)]
+mod tests {
+	use std::time::Duration;
+
+	use super::*;
+
+	/// Clients default to 256 MiB of live edges and peers to none, and a zero is refused
+	/// rather than read as no bound.
+	#[test]
+	fn live_edges_default_and_refuse_zero() {
+		assert_eq!(Client::default().resolve().unwrap().live_edges, Some(256 << 20));
+		assert_eq!(Peer::default().resolve().unwrap().live_edges, None);
+
+		let mut client = Client {
+			live_edges: Size::NONE,
+			..Default::default()
+		};
+		assert_eq!(client.resolve().unwrap().live_edges, None);
+		client.live_edges = Size::from(1024);
+		assert_eq!(client.resolve().unwrap().live_edges, Some(1024));
+		client.live_edges = Size::from(0);
+		let err = client.resolve().unwrap_err().to_string();
+		assert!(
+			err.contains("limits.client.live_edges") && err.contains("\"none\""),
+			"{err}"
+		);
+
+		let peer = Peer {
+			live_edges: "0".parse().unwrap(),
+			..Default::default()
+		};
+		assert!(peer.resolve().is_err());
+	}
+
+	/// A peer `ping_interval` reaches both accepted and dialed links; unset keeps `[quic]`'s.
+	#[test]
+	fn peer_ping_interval_applies_to_both_directions() {
+		let mut peer = Quic::default();
+		let mut quic = moq_tokio::quic::Config::default();
+		quic.ping_interval = Some(Duration::from_secs(4).into());
+		peer.dial(&mut quic);
+		assert_eq!(quic.ping_interval, Some(Duration::from_secs(4).into()));
+		assert_eq!(peer.limits().ping_interval, None);
+
+		peer.ping_interval = Some(Duration::from_millis(500).into());
+		peer.dial(&mut quic);
+		assert_eq!(quic.ping_interval, Some(Duration::from_millis(500).into()));
+		assert_eq!(peer.limits().ping_interval, Some(Duration::from_millis(500)));
+
+		peer.ping_interval = Some(Duration::ZERO.into());
+		assert!(peer.validate().is_err(), "a zero interval is refused");
+	}
 }

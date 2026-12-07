@@ -5,7 +5,7 @@ authors = ["Luke Curley"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.2.1"
+version = "0.22.0"
 edition = "2024"
 rust-version.workspace = true
 
@@ -30,6 +30,8 @@ client = [
     "dep:tracing",
     "dep:rand",
 ]
+# Run the lease driver on kio's deterministic simulator when one is active.
+test-support = ["client", "kio/sim"]
 # Exposes the `fuzz/` harness's target bodies and seeds through the `fuzz` module.
 fuzz = []
 # The reference auth server behind `moq auth serve`: the policy a relay held, on axum.
@@ -64,6 +66,7 @@ criterion = { package = "bench-harness", path = "../bench-harness" }
 kio = { path = "../kio", features = ["manual", "runtime", "sim"] }
 moq-auth = { path = ".", features = ["client", "serve"] }
 tempfile = { workspace = true }
+test-env = { path = "../test-env" }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 tracing-test = { workspace = true }
 wiremock = "0.6"

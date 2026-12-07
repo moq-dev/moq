@@ -8,6 +8,7 @@
 import { Duration } from "@moq/clock";
 import type { Identity, Path } from "@moq/net";
 import type * as Echo from "./echo.ts";
+import { toWire } from "./snapshot.ts";
 import type * as Stats from "./stats.ts";
 
 /** A grade, ordered by severity with `unknown` below every graded one. */
@@ -44,6 +45,24 @@ export interface Sample<S> {
 	age: Duration;
 }
 
+/**
+ * Diff `sample.current` against `previous`, over the time between the two reports' `transport.uptime`s.
+ * A report without one, or an uptime that did not advance, leaves no interval, so the pair grades no
+ * deltas but still reports a reset: arrival times say nothing about the time between the samples,
+ * since a congested report arrives late and in a burst.
+ */
+export function withUptime<S extends { transport?: Stats.Transport }>(
+	sample: Sample<S>,
+	previous: Report<S>,
+): Sample<S> {
+	const before = previous.snapshot.transport?.uptime;
+	const after = sample.current.snapshot.transport?.uptime;
+	if (before === undefined || after === undefined || after.le(before)) {
+		return { ...sample, previous, interval: Duration.ZERO };
+	}
+	return { ...sample, previous, interval: after.saturatingSub(before) };
+}
+
 /** The values at which an input grades degraded and unhealthy (below them, for `headroom`). */
 export interface Limits<T = number> {
 	/** Degraded from this value on. */
@@ -71,9 +90,9 @@ export interface Thresholds {
 export interface TransportThresholds {
 	/** Round-trip time. */
 	rtt: Limits<Duration>;
-	/** Transport bytes lost per media byte sent (publisher only). */
+	/** Transport bytes lost per byte the connection sent (publisher only). */
 	loss: Limits;
-	/** Estimated rate over the media bitrate sent (publisher only); lower is worse. */
+	/** Estimated rate over the bitrate the connection sent (publisher only); lower is worse. */
 	headroom: Limits;
 }
 
@@ -151,7 +170,7 @@ export interface Rendition {
 	frames?: number;
 	/** Media payload bytes sent or received over the interval. */
 	bytes?: number;
-	/** Media bitrate over the interval, in bits per second. */
+	/** Media bitrate over the interval, in bits per second; absent past u64. */
 	bitrate?: number;
 }
 
@@ -165,8 +184,8 @@ export interface Health {
 	verdict: Verdict;
 	/** The report is older than `stale`, so every verdict is unknown. */
 	stale?: true;
-	/** Milliseconds the deltas span, as Rust serializes it; absent without a previous report to diff against. */
-	interval?: number;
+	/** The interval the deltas span; absent without a previous report to diff against. Serialize through {@link toJSON}. */
+	interval?: Duration;
 	/** Why the deltas started over instead of spanning the interval. */
 	reset?: Reset;
 	/** The reporting connection. */
@@ -175,10 +194,15 @@ export interface Health {
 	renditions: Record<string, Rendition>;
 }
 
+/** `health` as Rust serializes it, ready for `JSON.stringify`: `interval` in whole milliseconds. */
+export function toJSON(health: Health): unknown {
+	return toWire(health);
+}
+
 /**
  * Grade a publisher's self-report.
- * Loss and headroom divide the connection's transport counters by this broadcast's media, so they
- * hold when the broadcast is the only one its connection publishes.
+ * Loss and headroom divide the connection's loss and rate by the bytes the connection sent, so they
+ * hold however many broadcasts it carries. A report without `sentBytes` grades them unknown.
  */
 export function publisher(sample: Sample<Stats.Snapshot>, thresholds: Thresholds = defaultThresholds()): Health {
 	return assess(sample, PUBLISHER, thresholds);
@@ -246,7 +270,7 @@ const VIEWER: Kind<Echo.Rendition> = {
 			(r) => r.late,
 			(r) => r.errors,
 			(r) => r.stalls,
-			(r) => r.stalled,
+			(r) => r.stalled?.asMillis(),
 			(r) => r.underruns,
 		]),
 	evidence: (delta, thresholds) => {
@@ -257,7 +281,7 @@ const VIEWER: Kind<Echo.Rendition> = {
 				count(delta, counter),
 				count(delta, (r) => r.frames),
 			);
-		const stalled = delta && count(delta, (r) => r.stalled) / delta.interval.asMillis();
+		const stalled = delta && count(delta, (r) => r.stalled?.asMillis()) / delta.interval.asMillis();
 		return [
 			above(
 				"late",
@@ -285,7 +309,6 @@ function assess<R>(sample: Sample<Snapshot<R>>, kind: Kind<R>, thresholds: Thres
 	}
 	const interval = previous ? sample.interval : undefined;
 
-	let sent = 0;
 	const entries: [string, Rendition][] = [];
 	for (const [id, rendition] of Object.entries(current.renditions ?? {})) {
 		const delta = previous && {
@@ -297,10 +320,10 @@ function assess<R>(sample: Sample<Snapshot<R>>, kind: Kind<R>, thresholds: Thres
 		const entry: Rendition = { verdict: worst(evidence), evidence };
 		if (delta && interval !== undefined) {
 			const bytes = count(delta, kind.bytes);
-			sent += bytes;
 			entry.frames = count(delta, kind.frames);
 			entry.bytes = bytes;
-			entry.bitrate = bitrate(bytes, interval);
+			const rate = bitrate(bytes, interval);
+			if (rate !== undefined) entry.bitrate = rate;
 		}
 		entries.push([id, entry]);
 	}
@@ -312,8 +335,7 @@ function assess<R>(sample: Sample<Snapshot<R>>, kind: Kind<R>, thresholds: Thres
 			current: current.transport ?? {},
 			previous: previous && (previous.transport ?? {}),
 			age: sample.age,
-			sent,
-			media: interval === undefined ? undefined : bitrate(sent, interval),
+			interval,
 		},
 		kind.role,
 		thresholds,
@@ -325,8 +347,7 @@ function assess<R>(sample: Sample<Snapshot<R>>, kind: Kind<R>, thresholds: Thres
 		transport,
 		renditions,
 	};
-	// Whole milliseconds, as Rust truncates the interval it serializes.
-	if (interval !== undefined) health.interval = Math.floor(interval.asMillis());
+	if (interval !== undefined) health.interval = interval;
 	if (reset) health.reset = reset;
 	if (sample.age.gt(thresholds.stale)) {
 		health.stale = true;
@@ -344,38 +365,43 @@ interface Link {
 	current: Stats.Transport;
 	previous?: Stats.Transport;
 	age: Duration;
-	sent: number;
-	media?: number;
+	interval?: Duration;
 }
 
 function connection(link: Link, role: Role, thresholds: Thresholds): Connection {
 	const limits = thresholds.transport;
 	const previous = link.previous;
-	const fresh =
-		previous && (previous.age === undefined || Duration.millis(previous.age).le(thresholds.stale))
-			? previous
-			: undefined;
-	const lost = (counter: (t: Stats.Transport) => number | undefined) => {
+	const fresh = previous && (previous.age === undefined || previous.age.le(thresholds.stale)) ? previous : undefined;
+	const delta = (counter: (t: Stats.Transport) => number | undefined) => {
 		const current = counter(link.current);
 		const previous = fresh && counter(fresh);
 		return current === undefined || previous === undefined ? undefined : Math.max(0, current - previous);
 	};
-	const lostBytes = lost((t) => t.lostBytes);
-	const lostPackets = lost((t) => t.lostPackets);
+	const lostBytes = delta((t) => t.lostBytes);
+	const lostPackets = delta((t) => t.lostPackets);
+	const sent = delta((t) => t.sentBytes);
 
 	const rtt = { degraded: limits.rtt.degraded.asMillis(), unhealthy: limits.rtt.unhealthy.asMillis() };
-	const evidence = [above("rtt", link.current.rtt, rtt)];
+	const evidence = [above("rtt", link.current.rtt?.asMillis(), rtt)];
 	if (role === "publisher") {
-		const loss = lostBytes === undefined ? undefined : ratio(lostBytes, link.sent);
+		const loss = lostBytes === undefined || sent === undefined ? undefined : ratio(lostBytes, sent);
+		// The counters were sampled `age` before each report, so they span the interval between the
+		// reports, widened by the earlier sample's age and narrowed by the later's.
+		const span =
+			fresh && link.interval
+				? link.interval
+						.saturatingAdd(fresh.age ?? Duration.ZERO)
+						.saturatingSub(link.current.age ?? Duration.ZERO)
+				: undefined;
+		const media = sent === undefined || !span || span.isZero() ? undefined : bitrate(sent, span);
 		const rate = link.current.rate;
-		const headroom = rate !== undefined && link.media ? rate / link.media : undefined;
+		const headroom = rate !== undefined && media ? rate / media : undefined;
 		evidence.push(above("loss", loss, limits.loss));
 		evidence.push(below("headroom", headroom, limits.headroom));
 	}
 
 	const result: Connection = { verdict: "unknown", evidence };
-	const age = link.current.age;
-	if (age !== undefined && Duration.millis(age).saturatingAdd(link.age).gt(thresholds.stale)) {
+	if (link.current.age?.saturatingAdd(link.age).gt(thresholds.stale)) {
 		result.stale = true;
 		for (const e of evidence) e.verdict = "unknown";
 	}
@@ -390,12 +416,12 @@ function sameObserver(a: Observer, b: Observer): boolean {
 }
 
 function decreased<R>(previous: Snapshot<R>, current: Snapshot<R>, kind: Kind<R>): boolean {
-	const lost = (counter: (t: Stats.Transport) => number | undefined) => {
+	const wentDown = (counter: (t: Stats.Transport) => number | undefined) => {
 		const before = previous.transport && counter(previous.transport);
 		const after = current.transport && counter(current.transport);
 		return before !== undefined && after !== undefined && after < before;
 	};
-	if (lost((t) => t.lostBytes) || lost((t) => t.lostPackets)) return true;
+	if (wentDown((t) => t.lostBytes) || wentDown((t) => t.lostPackets) || wentDown((t) => t.sentBytes)) return true;
 	return Object.entries(current.renditions ?? {}).some(([id, rendition]) => {
 		const before = own(previous.renditions, id);
 		return before !== undefined && kind.decreased(before, rendition);
@@ -410,11 +436,10 @@ function ratio(count: number, of: number): number | undefined {
 	return of > 0 ? count / of : undefined;
 }
 
-// Rust saturates a bitrate at u64::MAX, which is 2 ** 64 as a double.
-const U64_MAX = 2 ** 64;
-
-function bitrate(bytes: number, interval: Duration): number {
-	return Math.min(Math.floor((bytes * 8000) / interval.asMillis()), U64_MAX);
+// Absent past u64, as Rust's: only an interval of a few nanoseconds reaches it, with no bitrate to report.
+function bitrate(bytes: number, interval: Duration): number | undefined {
+	const bits = Math.floor((bytes * 8000) / interval.asMillis());
+	return bits < 2 ** 64 ? bits : undefined;
 }
 
 function grade(input: Input, value: number | undefined, verdict: Verdict): Evidence {

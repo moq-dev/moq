@@ -14,3 +14,17 @@ moq = "run --bin moq --"
 # `testing` builds).
 # Aliases resolve from the working directory, so run it inside the checkout.
 build-ffi = "build --locked --package moq-ffi --features openh264"
+
+# Android links the NDK's C++ runtime statically, so the bindings ship no
+# libc++_shared.so. OpenH264 is the only C++ in the graph, and moq-ffi exports
+# only C symbols, so its private copy never meets an app's own C++ runtime. cc
+# links `c++_static` but not the C++ ABI library it needs, so the link adds that,
+# and `--no-undefined` fails the link rather than the app's `dlopen` if anything
+# is still missing.
+[env]
+CXXSTDLIB_aarch64_linux_android = "c++_static"
+CXXSTDLIB_armv7_linux_androideabi = "c++_static"
+CXXSTDLIB_x86_64_linux_android = "c++_static"
+
+[target.'cfg(target_os = "android")']
+rustflags = ["-C", "link-arg=-lc++abi", "-C", "link-arg=-Wl,--no-undefined"]

@@ -7,15 +7,19 @@ public enum Video {
     public typealias FrameRate = MoqFFI.MoqVideoFrameRate
 
     /// The raw frame layout, resolution, and framerate the caller writes.
-    public typealias EncoderInput = VideoEncoderInput
+    public typealias EncoderInput = MoqFFI.MoqVideoEncoderInput
     /// The codec, bitrate, join interval, and backend preference.
-    public typealias EncoderOutput = VideoEncoderOutput
-    /// What a `Consumer` delivers: an optional resize, a delay, and the decoder's surface (macOS only).
-    public typealias DecoderOutput = VideoDecoderOutput
+    public typealias EncoderOutput = MoqFFI.MoqVideoEncoderOutput
+    /// Selects the decoder and configures what a `Consumer` delivers.
+    /// Set `backend: .software` to use OpenH264 for H.264.
+    public typealias DecoderOutput = MoqFFI.MoqVideoDecoderOutput
+    /// A specific encoder or decoder: `.hardware`, `.software`, or one `.named` backend. A `nil`
+    /// backend prefers a platform hardware codec, falling back to software.
+    public typealias Backend = MoqFFI.MoqVideoBackend
     /// One raw picture with its presentation timestamp.
-    public typealias Frame = VideoFrame
+    public typealias Frame = MoqFFI.MoqVideoFrame
     /// One item a `Consumer` reads, in delivery order: a decoded `.frame`, a `.gap`
-    /// where media was lost, or an `.end` where the publisher stopped its encoder.
+    /// where media was lost, an `.end` where the publisher stopped its encoder, or `.unknown`.
     public enum Read: Sendable {
         /// A decoded picture; release it promptly, since held frames stall the decoder.
         case frame(DecodedFrame)
@@ -23,17 +27,20 @@ public enum Video {
         case gap(timestamp: Timestamp, duration: TimeInterval)
         /// The publisher stopped its encoder at `end`; what follows comes from a fresh encoder.
         case end(Timestamp)
+        /// A kind this version cannot name yet, carrying no media: read past it.
+        case unknown
 
         init(_ read: MoqVideoRead) {
             switch read {
             case .frame(let frame): self = .frame(DecodedFrame(frame))
             case .gap(let timestamp, let duration): self = .gap(timestamp: timestamp, duration: duration)
             case .end(let end): self = .end(end)
+            case .unknown: self = .unknown
             }
         }
     }
 
-    /// One decoded picture, owning the decoder's surface until released;
+    /// One decoded picture, owning the decoder's surface until `close()` or release;
     /// `pixels(format:)` converts it to packed CPU pixels.
     public final class DecodedFrame: Sendable {
         let ffi: MoqVideoDecodedFrame
@@ -51,25 +58,31 @@ public enum Video {
         /// The decoded height in pixels.
         public func height() -> UInt32 { ffi.height() }
 
-        /// The picture converted to tightly packed CPU pixels in `format`.
+        /// The picture converted to tightly packed CPU pixels in `format`. Throws
+        /// `MoqError.Closed` after `close()`.
         public func pixels(format: PixelFormat) throws -> Data { try ffi.pixels(format: format) }
 
-        /// The decoder's platform surface, or `nil` when the frame is in CPU memory.
-        public func surface() -> Surface? { ffi.surface() }
+        /// The decoder's platform surface, or `nil` when the frame is in CPU memory. Throws
+        /// `MoqError.Closed` after `close()`.
+        public func surface() throws -> Surface? { try ffi.surface() }
+
+        /// Release the surface to the decoder's pool here, not when the frame is. Every `surface()`
+        /// handle is invalid afterward. Closing again is a no-op.
+        public func close() { ffi.close() }
     }
 
     /// The platform image backing a `DecodedFrame`, when `DecoderOutput` asked for one: a borrowed
-    /// `CVPixelBufferRef` address (`.pixelBuffer`), valid while its frame lives, or `.unknown` for a
+    /// `CVPixelBufferRef` address (`.pixelBuffer`), valid until its frame closes or is released, or `.unknown` for a
     /// kind this version cannot name yet.
     public typealias Surface = MoqVideoSurface
     /// One encoded access unit from an `Encoder`.
     public typealias Packet = MoqVideoPacket
     /// Selects the video encoder codec. Build one with `Codec.h264()` or `Codec.h265()`.
-    public typealias Codec = VideoCodec
+    public typealias Codec = MoqFFI.MoqVideoCodec
     /// A CPU pixel layout (I420 or RGBA).
-    public typealias PixelFormat = VideoPixelFormat
-    /// Which encoder implementation to use: automatic, hardware, software, or one named backend.
-    public typealias EncoderKind = VideoEncoderKind
+    public typealias PixelFormat = MoqFFI.MoqVideoPixelFormat
+    /// A catalog video rendition, its ID, and how to decode it.
+    public typealias TrackConfig = MoqFFI.MoqVideoTrackConfig
 
     /// Write side of a raw-video track. Pixels written here are encoded (H.264 or
     /// H.265) inside the FFI boundary per the `EncoderInput`/`EncoderOutput` given
@@ -89,9 +102,9 @@ public enum Video {
             track: String? = nil,
             bandwidth: Allocator? = nil,
             lower: Producer? = nil
-        ) throws {
+        ) async throws {
             try checkDuration(output.join, "join")
-            ffi = try MoqVideoProducer(
+            ffi = try await MoqVideoProducer.open(
                 catalog: catalog.ffi,
                 options: MoqVideoProducerOptions(
                     input: input, output: output, track: track, bandwidth: bandwidth?.ffi,
@@ -117,10 +130,10 @@ public enum Video {
             output: EncoderOutput,
             bandwidth: Allocator? = nil,
             lower: Producer? = nil
-        ) throws -> Producer {
+        ) async throws -> Producer {
             try checkDuration(output.join, "join")
             return Producer(
-                try MoqVideoProducer.requested(
+                try await MoqVideoProducer.requested(
                     catalog: catalog.ffi, request: request.ffi,
                     options: MoqVideoProducerOptions(
                         input: input, output: output, track: nil, bandwidth: bandwidth?.ffi,
@@ -135,9 +148,11 @@ public enum Video {
         /// Encode and publish one raw frame.
         ///
         /// A hardware encoder pipelines, so a call that puts nothing on the wire is
-        /// normal rather than an error.
-        public func write(_ frame: Frame) throws {
-            try ffi.write(frame: frame)
+        /// normal rather than an error. One call runs at a time: a call made while another
+        /// is in flight throws `Busy`, so a capture callback that outruns the encoder drops
+        /// the frame rather than queueing it.
+        public func write(_ frame: Frame) async throws {
+            try await ffi.write(frame: frame)
         }
 
         /// Start a new group at the next written frame.
@@ -147,8 +162,8 @@ public enum Video {
         /// boundaries yourself, aligning groups with something the encoder can't
         /// see such as a scene change. Throws if the selected encoder cannot force
         /// a keyframe; nothing is queued then and groups keep their interval.
-        public func cut() throws {
-            try ffi.cut()
+        public func cut() async throws {
+            try await ffi.cut()
         }
 
         /// Retune the live encoder, in bits per second.
@@ -156,8 +171,8 @@ public enum Video {
         /// Cheap enough to drive from a congestion controller: no keyframe is
         /// forced. Throws if this backend cannot retune while running. That is not
         /// fatal: the encoder keeps its current rate.
-        public func setBitrate(_ bitrate: UInt64) throws {
-            try ffi.setBitrate(bitrate: bitrate)
+        public func setBitrate(_ bitrate: UInt64) async throws {
+            try await ffi.setBitrate(bitrate: bitrate)
         }
 
         /// This encoder's bandwidth reservation, if published against a session allocator.
@@ -166,8 +181,8 @@ public enum Video {
         }
 
         /// Flush any frames the codec is holding and finalize the track.
-        public func finish() throws {
-            try ffi.finish()
+        public func finish() async throws {
+            try await ffi.finish()
         }
     }
 
@@ -185,21 +200,10 @@ public enum Video {
             self.ffi = ffi
         }
 
-        /// Subscribe to the catalog video rendition `id` and decode it.
-        public static func subscribe(
-            broadcast: BroadcastConsumer,
-            id: String,
-            rendition: Media.Video,
-            output: DecoderOutput = DecoderOutput()
-        ) async throws -> Consumer {
-            try checkDelay(output.delay)
-            return Consumer(
-                try await MoqVideoConsumer.subscribe(
-                    broadcast: broadcast.ffi,
-                    id: id,
-                    catalogVideo: rendition,
-                    output: output
-                ))
+        /// Subscribe to a catalog video rendition and decode it, following its broadcast and track.
+        public static func subscribe(broadcast: BroadcastConsumer, config: TrackConfig) async throws -> Consumer {
+            try checkDelay(config.output.delay)
+            return Consumer(try await MoqVideoConsumer.subscribe(broadcast: broadcast.ffi, config: config))
         }
 
         /// The next frame, gap, or end, or `nil` once the track ends or is closed.
@@ -221,29 +225,30 @@ public enum Video {
         }
     }
 
-    /// Encodes raw pictures without publishing them.
+    /// Encodes raw pictures without publishing them. One call runs at a time: a call made
+    /// while another is in flight throws `Busy`.
     public final class Encoder: Sendable {
         let ffi: MoqVideoEncoder
 
         /// Open a codec-only encoder.
-        public init(input: EncoderInput, output: EncoderOutput) throws {
+        public init(input: EncoderInput, output: EncoderOutput) async throws {
             try checkDuration(output.join, "join")
-            ffi = try MoqVideoEncoder(input: input, output: output)
+            ffi = try await MoqVideoEncoder.open(input: input, output: output)
         }
 
         /// Submit one picture, whose access units `receive` returns.
-        public func encode(_ frame: Frame) throws { try ffi.encode(frame: frame) }
+        public func encode(_ frame: Frame) async throws { try await ffi.encode(frame: frame) }
 
         /// Pop the oldest ready access unit, or nil while the codec holds the rest; call until nil.
         public func receive() throws -> Packet? { try ffi.receive() }
 
         /// Force the next encoded picture to start a new group.
-        public func cut() throws { try ffi.cut() }
+        public func cut() async throws { try await ffi.cut() }
 
         /// Retune the live encoder in bits per second.
-        public func setBitrate(_ bitrate: UInt64) throws { try ffi.setBitrate(bitrate: bitrate) }
+        public func setBitrate(_ bitrate: UInt64) async throws { try await ffi.setBitrate(bitrate: bitrate) }
 
         /// Mark the end of input, so `receive` returns every access unit the codec still holds, without closing the encoder.
-        public func flush() throws { try ffi.flush() }
+        public func flush() async throws { try await ffi.flush() }
     }
 }

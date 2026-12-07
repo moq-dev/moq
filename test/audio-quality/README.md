@@ -229,7 +229,7 @@ receives it, with the same transport, container, and codec-duration readers over
 on the delay, so the replay decides those again.
 
 `replay.ts` plays a trace through the player's own `Container.Consumer` and ring on a simulated
-clock ([`js/watch/src/audio/replay.ts`](../../js/watch/src/audio/replay.ts)), whose consumer reads
+clock ([`js/watch/src/audio/replay.test-util.ts`](../../js/watch/src/audio/replay.test-util.ts)), whose consumer reads
 the groups through an ordered reader and observes every arrival through a second subscription, as
 the browser player does, at the "auto" delay a
 real `Sync` resolves from the playout target that consumer measures, and reads each quantum through

@@ -6,6 +6,7 @@
 use crate::WithMax as _;
 use crate::support;
 use crate::support::EveryRange;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -15,7 +16,8 @@ use support::harness::{MockConnectOptions, connect_mock};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-const LITE: &[&str] = &["moq-lite-05", "moq-lite-06", "moq-lite-07-wip"];
+/// Lite-05/06 copies refuse a range naming a key, which their upstream numbers by sequence.
+const LITE: &[&str] = &["moq-lite-07"];
 
 const TRANSPORT: &[&str] = &["moq-transport-18", "moq-transport-22", "moq-transport-23"];
 
@@ -35,9 +37,8 @@ fn timed() -> Info {
 }
 
 fn write_group(track: &moq_net::track::Producer, key: u64) {
-	let mut group = track.create_group(moq_net::group::Info { start: key }).unwrap();
-	group
-		.write_frame(Timestamp::from_millis(key).unwrap(), &b"x"[..])
+	let group = track
+		.append_group(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
 		.unwrap();
 	group.finish().unwrap();
 }
@@ -174,7 +175,7 @@ async fn sparse_ranges_reach_the_publisher_on_lite07() {
 			.unwrap();
 		let asked = track.subscription().expect("the publisher holds the demand").ranges;
 		match *version {
-			"moq-lite-07-wip" => assert_eq!(asked, sparse, "{version}"),
+			"moq-lite-07" => assert_eq!(asked, sparse, "{version}"),
 			_ => assert_eq!(asked.len(), 1, "{version}: one span, got {asked:?}"),
 		}
 
@@ -194,7 +195,7 @@ async fn sparse_ranges_reach_the_publisher_on_lite07() {
 /// edge, not every group from the oldest, directly or through a relay.
 #[kio::test]
 async fn a_live_viewer_asks_lite07_upstream_for_the_live_edge() {
-	let version: Version = "moq-lite-07-wip".parse().unwrap();
+	let version: Version = "moq-lite-07".parse().unwrap();
 	for relay in [false, true] {
 		let publisher = produce_origin(1);
 		let broadcast = publisher
@@ -302,9 +303,8 @@ async fn range_fixture_history(version: &str, relay: bool, history: u64) -> Rang
 	let track = broadcast.broadcast().create_track("quiet", timed()).unwrap();
 	broadcast.announce().unwrap();
 	for key in 0..history {
-		let mut group = track.create_group(moq_net::group::Info { start: key }).unwrap();
-		group
-			.write_frame(Timestamp::from_millis(key).unwrap(), b"x".as_slice())
+		let group = track
+			.append_group(Frame::new(Timestamp::from_millis(key).unwrap(), b"x".as_slice()))
 			.unwrap();
 		group.finish().unwrap();
 	}
@@ -435,9 +435,9 @@ async fn draft22_updates_both_bounds_across_cached_groups() {
 		.await
 		.expect("the narrowed range never reached the publisher");
 		reader.update(initial.with_ranges([support::keys(0..)])).unwrap();
-		let mut group = fixture.track.create_group(moq_net::group::Info { start: 6 }).unwrap();
-		group
-			.write_frame(Timestamp::from_millis(6).unwrap(), b"later".as_slice())
+		let group = fixture
+			.track
+			.append_group(Frame::new(Timestamp::from_millis(6).unwrap(), b"later".as_slice()))
 			.unwrap();
 		group.finish().unwrap();
 		assert_eq!(next(&mut reader).await, Some(6), "relay={relay}");
@@ -463,11 +463,7 @@ async fn draft22_carries_time_ends_as_group_ids() {
 		seen.sort_unstable();
 		assert_eq!(seen, [2, 3, 5]);
 		reader
-			.update(initial.with_ranges([Range {
-				start: moq_net::track::Start::Time(0),
-				end: Some(2),
-				..Default::default()
-			}]))
+			.update(initial.with_ranges([Range::from(moq_net::track::Start::Time(0)).with_end(2)]))
 			.unwrap();
 		let mut got = vec![next(&mut reader).await.unwrap(), next(&mut reader).await.unwrap()];
 		got.sort_unstable();
@@ -488,11 +484,7 @@ async fn draft22_carries_time_ends_as_group_ids() {
 	// A cold copy holds none of the groups the end names.
 	let fixture = range_fixture(false).await;
 	let requested = Subscription::default()
-		.with_ranges([Range {
-			start: moq_net::track::Start::Time(0),
-			end: Some(2),
-			..Default::default()
-		}])
+		.with_ranges([Range::from(moq_net::track::Start::Time(0)).with_end(2)])
 		.with_max(None);
 	let mut reader = subscribe(&fixture.remote, requested).await;
 	let mut got = read_all(&mut reader).await;
@@ -506,9 +498,9 @@ async fn draft22_carries_time_ends_as_group_ids() {
 async fn draft22_can_widen_while_the_current_group_is_quiet() {
 	for relay in [false, true] {
 		let fixture = range_fixture(relay).await;
-		let mut quiet = fixture.track.create_group(moq_net::group::Info { start: 6 }).unwrap();
-		quiet
-			.write_frame(Timestamp::from_millis(6).unwrap(), b"head".as_slice())
+		let quiet = fixture
+			.track
+			.append_group(Frame::new(Timestamp::from_millis(6).unwrap(), b"head".as_slice()))
 			.unwrap();
 		let mut live = subscribe(&fixture.remote, live()).await;
 		let mut current = kio::clock::timeout(TIMEOUT, live.recv_group())
@@ -567,11 +559,7 @@ async fn draft18_updates_narrow_then_widen() {
 			.unwrap();
 		// Group 5 is the newest, so until a later one starts it holds time 6: the narrowed
 		// range still asks from it.
-		let narrowed = Range {
-			start: moq_net::track::Start::Time(5),
-			end: Some(6),
-			..Default::default()
-		};
+		let narrowed = Range::from(moq_net::track::Start::Time(5)).with_end(6);
 		kio::clock::timeout(
 			TIMEOUT,
 			kio::wait(|waiter| {
@@ -593,9 +581,12 @@ async fn draft18_updates_narrow_then_widen() {
 		.await
 		.unwrap_or_else(|_| panic!("{version} relay={relay}: narrowing did not reach the publisher"));
 		for key in 6..8 {
-			let mut group = fixture.track.create_group(moq_net::group::Info { start: key }).unwrap();
-			group
-				.write_frame(Timestamp::from_millis(key).unwrap(), key.to_be_bytes().as_slice())
+			let group = fixture
+				.track
+				.append_group(Frame::new(
+					Timestamp::from_millis(key).unwrap(),
+					key.to_be_bytes().as_slice(),
+				))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -645,9 +636,9 @@ async fn empty_ranges_retire_the_wire_and_can_widen_again() {
 				reader.poll_recv_group(&kio::Waiter::noop()),
 				std::task::Poll::Ready(Ok(None))
 			));
-			let mut group = fixture.track.create_group(moq_net::group::Info { start: 6 }).unwrap();
-			group
-				.write_frame(Timestamp::from_millis(6).unwrap(), b"sibling".as_slice())
+			let group = fixture
+				.track
+				.append_group(Frame::new(Timestamp::from_millis(6).unwrap(), b"sibling".as_slice()))
 				.unwrap();
 			group.finish().unwrap();
 			assert_eq!(next(&mut sibling).await, Some(6), "{version} relay={relay}");
@@ -674,9 +665,9 @@ async fn empty_ranges_retire_the_wire_and_can_widen_again() {
 			)
 			.await
 			.unwrap_or_else(|_| panic!("{version} relay={relay}: empty demand retained a wire subscription"));
-			let mut group = fixture.track.create_group(moq_net::group::Info { start: 7 }).unwrap();
-			group
-				.write_frame(Timestamp::from_millis(7).unwrap(), b"resumed".as_slice())
+			let group = fixture
+				.track
+				.append_group(Frame::new(Timestamp::from_millis(7).unwrap(), b"resumed".as_slice()))
 				.unwrap();
 			group.finish().unwrap();
 			reader.update(live).unwrap();
@@ -734,9 +725,12 @@ async fn draft22_cold_widening_finishes_the_largest_group() {
 			.await
 			.unwrap_or_else(|_| panic!("relay={relay}: narrowing to {future} stalled"));
 			for key in start..future {
-				let mut group = fixture.track.create_group(moq_net::group::Info { start: key }).unwrap();
-				group
-					.write_frame(Timestamp::from_millis(key).unwrap(), key.to_be_bytes().as_slice())
+				let group = fixture
+					.track
+					.append_group(Frame::new(
+						Timestamp::from_millis(key).unwrap(),
+						key.to_be_bytes().as_slice(),
+					))
 					.unwrap();
 				group.finish().unwrap();
 			}
@@ -850,7 +844,7 @@ async fn a_covered_bounded_subscription_stays_open() {
 async fn a_relay_with_holes_answers_a_wide_past_range_plus_live() {
 	// With no budget only SUBSCRIBE_DROP settles the holes, so that path is tested on its own.
 	for budget in [None, Some(BUDGET)] {
-		holes_through_a_relay("moq-lite-07-wip", budget).await;
+		holes_through_a_relay("moq-lite-07", budget).await;
 	}
 }
 
@@ -870,14 +864,14 @@ async fn holes_through_a_relay(version: &str, budget: Option<Duration>) {
 		let name = format!("{version} {order:?} budget={budget:?}");
 		let fixture = range_fixture_history(version, true, 0).await;
 		for key in (0..=9).filter(|key| *key != ABSENT) {
-			let mut group = fixture.track.create_group(moq_net::group::Info { start: key }).unwrap();
+			let group = fixture
+				.track
+				.append_group(Frame::new(Timestamp::from_millis(key).unwrap(), b"x".as_slice()))
+				.unwrap();
 			if key == DROPPED {
-				group.abort(moq_net::Error::App(1)).unwrap();
+				group.abort();
 				continue;
 			}
-			group
-				.write_frame(Timestamp::from_millis(key).unwrap(), b"x".as_slice())
-				.unwrap();
 			group.finish().unwrap();
 		}
 
@@ -918,12 +912,12 @@ async fn holes_through_a_relay(version: &str, budget: Option<Duration>) {
 		for _ in 0..WANT.len() - 1 {
 			got.extend(next(&mut reader).await);
 		}
-		let mut group = fixture
+		let group = fixture
 			.track
-			.create_group(moq_net::group::Info { start: LIVE_MILLIS })
-			.unwrap();
-		group
-			.write_frame(Timestamp::from_millis(LIVE_MILLIS).unwrap(), b"x".as_slice())
+			.append_group(Frame::new(
+				Timestamp::from_millis(LIVE_MILLIS).unwrap(),
+				b"x".as_slice(),
+			))
 			.unwrap();
 		group.finish().unwrap();
 		let _finished = fixture.track.clone().finish().unwrap();
@@ -953,9 +947,5 @@ async fn holes_through_a_relay(version: &str, budget: Option<Duration>) {
 
 /// The groups keyed in `range`, as a time range: a time end is the last key it holds.
 fn keys(range: std::ops::Range<u64>) -> Range {
-	Range {
-		start: moq_net::track::Start::Time(range.start),
-		end: Some(range.end - 1),
-		..Default::default()
-	}
+	Range::from(moq_net::track::Start::Time(range.start)).with_end(range.end - 1)
 }

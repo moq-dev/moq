@@ -216,19 +216,6 @@ pub(crate) struct Legacy {
 		name = "client-version",
 		long = "client-version",
 		env = "MOQ_CLIENT_VERSION",
-		choices(
-			"moq-lite-01",
-			"moq-lite-02",
-			"moq-lite-03",
-			"moq-lite-04",
-			"moq-lite-05",
-			"moq-lite-06",
-			"moq-lite-07-wip",
-			"moq-transport-18",
-			"moq-transport-20",
-			"moq-transport-22",
-			"moq-transport-23"
-		),
 		hide = true
 	)]
 	version: Vec<moq_net::Version>,
@@ -386,16 +373,16 @@ mod tests {
 	/// they configure nothing.
 	#[test]
 	fn released_toml_keys_are_reported_not_applied() {
-		let config: Config = toml::from_str(
+		let dial: Peer = toml::from_str(
 			r#"
 connect = "https://relay.example/anon"
 failover_delay = "1s"
 "#,
 		)
 		.expect("parse");
-		assert!(config.url.is_none());
-		assert_eq!(config.resolve().race, DEFAULT_RACE);
-		let reported = config.deprecated().to_string();
+		assert!(dial.target.url.is_none());
+		assert_eq!(dial.config.resolve().race, DEFAULT_RACE);
+		let reported = dial.deprecated().to_string();
 		assert!(reported.contains("connect -> url"), "{reported}");
 		assert!(reported.contains("failover_delay -> race"), "{reported}");
 	}
@@ -479,48 +466,16 @@ failover_delay = "1s"
 	}
 }
 
-/// The dial side of an endpoint: where to connect and how to get there.
+/// How to dial a peer: the template every dial starts from, whatever peer it reaches.
 ///
 /// Derives [`usage_rs::Args`], so flatten it into a binary's own parser with
-/// `#[usage(flatten)]`. The accept side is [`crate::listen::Config`].
+/// `#[usage(flatten)]`. Which peer to dial is a [`Target`]; a binary that dials one
+/// peer flattens both as a [`Peer`]. The accept side is [`crate::listen::Config`].
 #[derive(Clone, Debug, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde(deny_unknown_fields, default)]
 #[non_exhaustive]
 pub struct Config {
-	/// The URL to dial.
-	///
-	/// Supports WebTransport (`https`/`http`), WebSocket (`ws`/`wss`), raw QUIC
-	/// (`moqt`/`moql`), and qmux over `tcp`/`unix`. The URL path is the
-	/// request/auth path (e.g. `/anon` for a public relay) and `?jwt=` supplies a
-	/// token. `http://` first fetches `/certificate.sha256` for the (insecure)
-	/// self-signed fingerprint; `https://` connects directly. With a client
-	/// certificate set, dialing `http`, `ws`, `tcp`, or `unix` fails: none can present it.
-	#[serde(skip_serializing_if = "Option::is_none")]
-	#[usage(name = "connect", long = "connect", env = "MOQ_CONNECT", setting = "connect.url")]
-	pub url: Option<Url>,
-
-	/// Credentials to present on every dial, kept apart from the URL.
-	///
-	/// The first is the connection credential: it rides SETUP, and the URL query too
-	/// while an offered version can't carry it in SETUP (lite before 07). Each other
-	/// token rides its own AUTH stream, widening the session's grant. A URL that
-	/// already has a `?jwt=` keeps it as the connection credential, and then every
-	/// token rides AUTH. Replace a connection's through `Connection::tokens`.
-	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	#[usage(
-		name = "connect-token",
-		long = "connect-token",
-		env = "MOQ_CONNECT_TOKEN",
-		setting = "connect.tokens"
-	)]
-	pub tokens: Vec<moq_net::auth::Token>,
-
-	/// The released `connect` key, kept so [`deprecated`](Self::deprecated) can name [`url`](Self::url).
-	#[serde(default, skip_serializing)]
-	#[usage(skip)]
-	pub(crate) connect: Option<Url>,
-
 	/// Send from this local UDP address. Defaults to an ephemeral dual-stack port.
 	///
 	/// With port 0, two consecutive failed dial rounds give the reconnecting connection
@@ -548,7 +503,6 @@ pub struct Config {
 	///
 	/// This staggers the attempts within one connect; `--connect-timeout` bounds that
 	/// call as a whole.
-	/// `None` uses the default; zero disables this duration.
 	#[usage(
 		name = "connect-race",
 		long = "connect-race",
@@ -570,7 +524,6 @@ pub struct Config {
 	/// The full answer is authoritative, including which family to try first, so
 	/// this is how long the IPv4-only one waits for it before going ahead alone.
 	/// Defaults to 50ms; `0s` dials as soon as any address resolves.
-	/// `None` uses the default; zero disables this duration.
 	#[usage(
 		name = "connect-resolution-delay",
 		long = "connect-resolution-delay",
@@ -581,7 +534,7 @@ pub struct Config {
 	pub resolution_delay: Option<crate::cli::Duration>,
 
 	/// Maximum time for one connect, covering the dial and the MoQ
-	/// handshake. Defaults to 30 seconds; set to 0 to wait forever.
+	/// handshake. Defaults to 30 seconds; `none` waits forever, and zero is refused.
 	///
 	/// This has to live above the transports rather than inside one: QUIC bounds its
 	/// own dial, but the WebSocket fallback and the handshake that follows either
@@ -589,7 +542,6 @@ pub struct Config {
 	/// never speaks would hang the whole connect. The reconnect loop only re-arms
 	/// its backoff between attempts, so an attempt that never returns stalls the
 	/// retry loop indefinitely.
-	/// `None` uses the default; zero disables this duration.
 	#[usage(
 		name = "connect-timeout",
 		long = "connect-timeout",
@@ -597,12 +549,12 @@ pub struct Config {
 		setting = "connect.timeout"
 	)]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub timeout: Option<crate::cli::Duration>,
+	pub timeout: Option<crate::cli::Bound>,
 
 	/// Restrict the client to specific MoQ protocol version(s).
 	///
-	/// By default, the client offers every supported version except the opt-in `moq-lite-07-wip`
-	/// and lets the server choose.
+	/// By default, the client offers every supported version except the work-in-progress
+	/// `moq-lite-08-wip` and the partial `moq-transport-23`, newest first, and lets the server choose.
 	/// Use this to force a specific version, e.g. `--connect-version moq-lite-02`.
 	/// Can be specified multiple times to offer a subset of versions.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -619,7 +571,8 @@ pub struct Config {
 			"moq-lite-04",
 			"moq-lite-05",
 			"moq-lite-06",
-			"moq-lite-07-wip",
+			"moq-lite-07",
+			"moq-lite-08-wip",
 			"moq-transport-18",
 			"moq-transport-20",
 			"moq-transport-22",
@@ -628,9 +581,8 @@ pub struct Config {
 	)]
 	pub version: Vec<moq_net::Version>,
 
-	/// Offer the `ietf` extension on moq-lite-07. Behind the `relay` feature: moq-relay's
-	/// door for its own links, not a setting.
-	#[cfg(feature = "relay")]
+	/// Offer the `ietf` extension on moq-lite-07 for moq-relay's own links via the private `_relay` feature.
+	#[cfg(feature = "_relay")]
 	#[usage(skip)]
 	#[serde(skip)]
 	pub ietf: bool,
@@ -700,15 +652,12 @@ impl Config {
 	///
 	/// A binary checks this before anything else and exits when it isn't empty. The
 	/// old spellings are parsed so the process can name their replacement, not so it
-	/// can honor them: [`crate::Client::new`] rejects them too, so a config that
+	/// can honor them: [`crate::client::Config::init`] rejects them too, so a config that
 	/// skipped the check can't reach a dial that quietly ignored half of it.
 	pub fn deprecated(&self) -> crate::cli::Deprecated {
 		let mut found = self.legacy.deprecated();
 		found.extend(self.backoff.deprecated());
 		found.extend(self.goaway.deprecated());
-		if self.connect.is_some() {
-			found.toml("connect", "url", None);
-		}
 		if self.failover_delay.is_some() {
 			found.toml("failover_delay", "race", None);
 		}
@@ -740,7 +689,7 @@ impl Config {
 	/// Returns the configured versions, defaulting to all if none specified.
 	pub fn versions(&self) -> moq_net::Versions {
 		if self.version.is_empty() {
-			moq_net::Versions::all()
+			moq_net::Versions::default()
 		} else {
 			moq_net::Versions::from(self.version.clone())
 		}
@@ -759,8 +708,7 @@ impl Config {
 				.resolution_delay
 				.map(Into::into)
 				.unwrap_or(DEFAULT_RESOLUTION_DELAY),
-			// A configured zero turns the deadline off.
-			timeout: Some(self.timeout.map(Into::into).unwrap_or(DEFAULT_TIMEOUT)).filter(|timeout| !timeout.is_zero()),
+			timeout: self.timeout.map_or(Some(DEFAULT_TIMEOUT), Into::into),
 		}
 	}
 }
@@ -780,6 +728,127 @@ pub struct Resolved {
 	pub resolution_delay: std::time::Duration,
 	/// The deadline one connection attempt gets, dial and handshake together, or `None` for none.
 	pub timeout: Option<std::time::Duration>,
+}
+
+/// Which peer to dial: its URL and the credentials to present to it.
+///
+/// Derives [`usage_rs::Args`] for `--connect` and `--connect-token`; the dial
+/// template those flags combine with is [`Config`], and [`Peer`] holds both.
+#[derive(Clone, Debug, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
+#[usage(unknown_flags = "error", args_override_self = false)]
+#[serde(deny_unknown_fields, default)]
+#[non_exhaustive]
+pub struct Target {
+	/// The URL to dial.
+	///
+	/// Supports WebTransport (`https`/`http`), WebSocket (`ws`/`wss`), raw QUIC
+	/// (`moqt`/`moql`), and qmux over `tcp`/`unix`. The URL path is the
+	/// request/auth path (e.g. `/anon` for a public relay) and `?jwt=` supplies a
+	/// token. `http://` first fetches `/certificate.sha256` for the (insecure)
+	/// self-signed fingerprint; `https://` connects directly. With a client
+	/// certificate set, dialing `http`, `ws`, `tcp`, or `unix` fails: none can present it.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	#[usage(name = "connect", long = "connect", env = "MOQ_CONNECT", setting = "connect.url")]
+	pub url: Option<Url>,
+
+	/// Credentials to present on every dial, kept apart from the URL.
+	///
+	/// The first is the connection credential: it rides SETUP, and the URL query too
+	/// while an offered version can't carry it in SETUP (lite before 07). Each other
+	/// token rides its own AUTH stream, widening the session's grant. A URL that
+	/// already has a `?jwt=` keeps it as the connection credential, and then every
+	/// token rides AUTH. Replace a connection's through `Connection::tokens`.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	#[usage(
+		name = "connect-token",
+		long = "connect-token",
+		env = "MOQ_CONNECT_TOKEN",
+		setting = "connect.tokens"
+	)]
+	pub tokens: Vec<moq_net::auth::Token>,
+
+	/// The released `connect` key, kept so [`deprecated`](Self::deprecated) can name [`url`](Self::url).
+	#[serde(default, skip_serializing)]
+	#[usage(skip)]
+	pub(crate) connect: Option<Url>,
+}
+
+impl Target {
+	/// Every released spelling this target was parsed from, each paired with what replaced it.
+	pub fn deprecated(&self) -> crate::cli::Deprecated {
+		let mut found = crate::cli::Deprecated::default();
+		if self.connect.is_some() {
+			found.toml("connect", "url", None);
+		}
+		found
+	}
+}
+
+/// One peer to dial and how: the `[connect]` section of a binary that dials a single peer.
+///
+/// Flattens a [`Target`] and the [`Config`] template into one section, so a file
+/// writes `url`, `tokens`, and the dial knobs side by side. A key neither one knows
+/// is refused, as each refuses on its own.
+#[derive(Clone, Debug, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
+#[usage(unknown_flags = "error", args_override_self = false)]
+#[serde(try_from = "PeerFile")]
+#[non_exhaustive]
+pub struct Peer {
+	/// Which peer to dial (`--connect`, `--connect-token`).
+	#[usage(flatten)]
+	#[serde(flatten)]
+	pub target: Target,
+
+	/// How to dial it (`--connect-*`).
+	#[usage(flatten)]
+	#[serde(flatten)]
+	pub config: Config,
+}
+
+/// What a [`Peer`] section deserializes through: `deny_unknown_fields` cannot see past
+/// `flatten`, so the keys neither half took land in `unknown` and are refused here.
+#[derive(serde::Deserialize)]
+struct PeerFile {
+	#[serde(flatten)]
+	target: Target,
+	#[serde(flatten)]
+	config: Config,
+	#[serde(flatten)]
+	unknown: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
+}
+
+impl TryFrom<PeerFile> for Peer {
+	type Error = String;
+
+	fn try_from(file: PeerFile) -> Result<Self, Self::Error> {
+		if let Some(key) = file.unknown.keys().next() {
+			return Err(format!("unknown field `{key}`"));
+		}
+		Ok(Self {
+			target: file.target,
+			config: file.config,
+		})
+	}
+}
+
+impl Peer {
+	/// Every released spelling this section was parsed from, each paired with what replaced it.
+	pub fn deprecated(&self) -> crate::cli::Deprecated {
+		let mut found = self.target.deprecated();
+		found.extend(self.config.deprecated());
+		found
+	}
+
+	/// Build a [`crate::Client`] from the template whose connections start presenting the
+	/// target's tokens. Pass [`Target::url`] to [`Client::connect`](crate::Client::connect).
+	pub fn init(self, quic: crate::quic::Config) -> crate::Result<crate::Client> {
+		let deprecated = self.target.deprecated();
+		if !deprecated.is_empty() {
+			return Err(crate::Error::Deprecated(deprecated));
+		}
+		let client = self.config.init(quic)?;
+		Ok(client.with_credentials(self.target.tokens))
+	}
 }
 
 #[cfg(test)]
@@ -831,6 +900,6 @@ mod duration_tests {
 		timeout,
 		"--connect-timeout",
 		|c: &Config| c.resolve().timeout,
-		|d: std::time::Duration| Some(d).filter(|d| !d.is_zero())
+		Some
 	);
 }

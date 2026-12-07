@@ -5,39 +5,15 @@
 //! across the group.
 #![cfg(target_os = "linux")]
 
+use moq_net::frame::Frame;
 use std::time::Duration;
 
 use moq_relay::{Config, Relay};
 
-/// A millisecond track: the frames written here carry timestamps.
-fn timed() -> moq_net::track::Info {
-	moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)
-}
+use crate::{certificate, client, next_update, timed};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const WORKERS: u16 = 4;
-
-/// A self-signed certificate on disk. Workers refuse `listen.tls.generate`,
-/// since each would generate one of its own and serve a different identity.
-fn certificate(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
-	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("keypair");
-	let params = rcgen::CertificateParams::new(vec!["localhost".to_string()])
-		.map(|mut params| {
-			params.serial_number = Some(1u64.into());
-			params
-		})
-		.expect("cert params");
-	let cert = params.self_signed(&key).expect("self-signed cert");
-	let cert_path = dir.join("cert.pem");
-	let key_path = dir.join("key.pem");
-	std::fs::write(&cert_path, cert.pem()).expect("write cert");
-	std::fs::write(
-		&key_path,
-		pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
-	)
-	.expect("write key");
-	(cert_path, key_path)
-}
 
 /// A relay config serving QUIC from `workers` pinned-less worker threads.
 ///
@@ -54,18 +30,8 @@ fn worker_config(cert: &std::path::Path, key: &std::path::Path, workers: u16) ->
 	config
 }
 
-fn client() -> moq_tokio::Client {
-	let mut config = moq_tokio::connect::Config::default();
-	config.tls.insecure = Some(true);
-	config.bind = Some("127.0.0.1:0".parse().expect("parse bind"));
-	config
-		.init(Default::default())
-		.expect("client init")
-		.with_reconnect(false)
-}
-
 async fn connect(client: moq_tokio::Client, url: url::Url) -> moq_tokio::Connection {
-	kio::clock::timeout(TIMEOUT, client.with_reconnect(false).connect(url).established())
+	kio::clock::timeout(TIMEOUT, client.with_reconnect(false).connect(url))
 		.await
 		.expect("connect timeout")
 		.expect("connect failed")
@@ -87,7 +53,7 @@ async fn workers_serve_quic_and_share_one_origin() {
 	let config = worker_config(&cert, &key, WORKERS);
 
 	let relay = Relay::load(config).await.expect("load relay").with_signals(false);
-	let port = relay.addr().expect("workers bound an address").port();
+	let port = relay.quic_addr().expect("workers bound an address").port();
 
 	// The owner keeps the worker group; aborting this task is what joins them.
 	let running = tokio::spawn(relay.run());
@@ -103,12 +69,12 @@ async fn workers_serve_quic_and_share_one_origin() {
 		.broadcast()
 		.create_track("video", timed())
 		.expect("create track");
-	let mut group = track
-		.append_group(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap())
+	let group = track
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			b"hello".as_ref(),
+		))
 		.expect("append group");
-	group
-		.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), b"hello".as_ref())
-		.expect("write frame");
 	group.finish().expect("finish group");
 
 	let publisher = connect(client().with_publisher(&origin), url.clone()).await;
@@ -162,22 +128,4 @@ async fn workers_serve_quic_and_share_one_origin() {
 	drop(subscribers);
 	running.abort();
 	let _ = running.await;
-}
-
-/// The next route and whether it is active.
-async fn next_update(announced: &mut moq_net::origin::Routes) -> Option<(moq_net::announce::Announce, bool)> {
-	match announced.next().await? {
-		moq_net::origin::RouteEvent {
-			kind:
-				moq_net::origin::RouteKind::Start | moq_net::origin::RouteKind::Update | moq_net::origin::RouteKind::Restart,
-			announce: route,
-			..
-		} => Some((route, true)),
-		moq_net::origin::RouteEvent {
-			kind: moq_net::origin::RouteKind::End | moq_net::origin::RouteKind::Offline,
-			announce: route,
-			..
-		} => Some((route, false)),
-		other => panic!("unexpected route event {other:?}"),
-	}
 }

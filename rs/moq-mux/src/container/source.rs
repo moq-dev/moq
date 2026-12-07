@@ -23,7 +23,7 @@ use bytes::Bytes;
 use hang::catalog::{AudioConfig, Container, Reference, VideoCodec, VideoConfig};
 
 use super::consumer::{Event, Item, Reached};
-use crate::catalog::hang::Container as HangContainer;
+use crate::catalog::hang::Wire as HangWire;
 use crate::codec::annexb::{InBand, InBandCodec};
 use crate::codec::h264::Avc1;
 use crate::codec::h265::Hvc1;
@@ -55,22 +55,20 @@ impl VideoTransform {
 	}
 }
 
+/// Waiting for the target broadcast (the catalog broadcast, or a cross-broadcast reference) to
+/// resolve, then for [`Target::track`]'s subscription to (the publisher's SUBSCRIBE_OK),
+/// following a cold claim onto its job.
+struct Requesting {
+	binding: crate::Binding,
+	start: Start,
+	/// Opened on the first poll, once the start is configured.
+	subscribing: Option<crate::binding::Open<moq_net::track::Subscribing>>,
+}
+
 /// A subscription that resolves on first poll, then the live consumer.
 enum SourceState {
-	/// Waiting for the target broadcast (the catalog broadcast, or a cross-broadcast
-	/// reference) to resolve; [`Target::track`] is subscribed once it does.
-	Requesting { binding: crate::Binding, start: Start },
-	/// Waiting for the subscription to resolve (blocks on the publisher's SUBSCRIBE_OK).
-	Subscribing {
-		pending: Box<kio::Pending<moq_net::track::Subscribing>>,
-		media: HangContainer,
-		live: bool,
-		/// Hand out only groups from this one.
-		floor: Bound<u64>,
-		/// Where the groups read before ended.
-		reached: Reached,
-		identity: Option<moq_net::broadcast::Consumer>,
-	},
+	/// Waiting for the track's subscription to answer, boxed like [`SourceState::Active`].
+	Requesting(Box<Requesting>),
 	/// The resolved consumer, reading frames. Boxed because it's much larger than
 	/// the other variants (clippy `large_enum_variant`).
 	Active(Box<Active>),
@@ -84,7 +82,7 @@ enum SourceState {
 /// How a source subscribes, fixed before its first poll.
 struct Start {
 	/// Wire format the consumer decodes.
-	media: HangContainer,
+	media: HangWire,
 	/// Start at the newest group, rather than the oldest the max delay still reaches.
 	live: bool,
 	/// Read only groups from this one, so a resubscription skips groups already read.
@@ -95,7 +93,7 @@ struct Start {
 
 /// A resolved subscription.
 struct Active {
-	consumer: Consumer<HangContainer>,
+	consumer: Consumer<HangWire>,
 	/// Keeps the subscription's priority registered while it reads.
 	_priority: crate::source::Priority,
 	/// The sibling broadcast the rendition reads: its end ends the rendition.
@@ -118,16 +116,17 @@ impl Target {
 		})
 	}
 
-	fn request(&self, source: &crate::Source, media: HangContainer) -> SourceState {
-		SourceState::Requesting {
+	fn request(&self, source: &crate::Source, media: HangWire) -> SourceState {
+		SourceState::Requesting(Box::new(Requesting {
 			binding: source.request_path(&self.path),
+			subscribing: None,
 			start: Start {
 				media,
 				live: false,
 				floor: Bound::Unbounded,
 				reached: Reached::default(),
 			},
-		}
+		}))
 	}
 }
 
@@ -154,14 +153,10 @@ fn floor_range(floor: Bound<u64>, delay: crate::container::Delay) -> moq_net::tr
 	use moq_net::track::{Range, Start};
 	match (floor, delay.max) {
 		(Bound::Unbounded, _) => Range::ALL,
-		(_, Some(max)) => Range {
-			start: Start::Live {
-				min: None,
-				max: Some(max),
-			},
-			end: None,
-			..Default::default()
-		},
+		(_, Some(max)) => Range::from(Start::Live {
+			min: None,
+			max: Some(max),
+		}),
 		(Bound::Included(group) | Bound::Excluded(group), None) => Range::from(Start::Time(group)),
 	}
 }
@@ -324,7 +319,7 @@ impl ExportSource {
 		delay: crate::container::Delay,
 		transform: Option<VideoTransform>,
 	) -> Result<Option<Self>, crate::Error> {
-		let media: HangContainer = config.try_into()?;
+		let media: HangWire = config.try_into()?;
 		let Some(target) = Target::of(source, name, config) else {
 			return Ok(None);
 		};
@@ -348,7 +343,7 @@ impl ExportSource {
 		config: &AudioConfig,
 		delay: crate::container::Delay,
 	) -> Result<Option<Self>, crate::Error> {
-		let media: HangContainer = config.try_into()?;
+		let media: HangWire = config.try_into()?;
 		let Some(target) = Target::of(source, name, config) else {
 			return Ok(None);
 		};
@@ -356,6 +351,22 @@ impl ExportSource {
 		let mut export = Self::new(source, name, target, media, delay);
 		export.description = config.description.as_ref().filter(|b| !b.is_empty()).cloned();
 		Ok(Some(export))
+	}
+
+	/// Subscribe to a text rendition. Text has no codec-shape transform or description.
+	///
+	/// Rejects an escaping `broadcast` reference like [`Self::for_video`].
+	pub(crate) fn for_text(
+		source: &crate::Source,
+		name: &str,
+		config: &hang::catalog::TextConfig,
+		delay: crate::container::Delay,
+	) -> Result<Option<Self>, crate::Error> {
+		let media = HangWire::new(&config.container, crate::container::Kind::Data)?;
+		let Some(target) = Target::of(source, name, config) else {
+			return Ok(None);
+		};
+		Ok(Some(Self::new(source, name, target, media, delay)))
 	}
 
 	/// Subscribe to a verbatim `mpegts` stream rendition (SCTE-35, private PES, ...).
@@ -373,8 +384,22 @@ impl ExportSource {
 			path: source.path().clone(),
 			track: name.to_string(),
 		};
-		let media = HangContainer::legacy(crate::container::Kind::Data);
+		let media = HangWire::legacy(crate::container::Kind::Data);
 		Ok(Self::new(source, name, target, media, delay))
+	}
+
+	/// Read a whole-multiplex track as TS packet runs.
+	pub(crate) fn for_mpeg2ts(
+		source: &crate::Source,
+		name: &str,
+		path: moq_net::Path,
+		delay: crate::container::Delay,
+	) -> Self {
+		let target = Target {
+			path,
+			track: name.to_string(),
+		};
+		Self::new(source, name, target, HangWire::mpeg2ts(), delay)
 	}
 
 	/// A source of rendition `name` reading `target`, with no codec configuration yet.
@@ -382,7 +407,7 @@ impl ExportSource {
 		source: &crate::Source,
 		name: &str,
 		target: Target,
-		media: HangContainer,
+		media: HangWire,
 		delay: crate::container::Delay,
 	) -> Self {
 		Self {
@@ -504,7 +529,7 @@ impl ExportSource {
 	/// moved out of [`SourceState::Requesting`], since only the constructors hand one out.
 	fn start(&mut self) -> &mut Start {
 		match &mut self.state {
-			SourceState::Requesting { start, .. } => start,
+			SourceState::Requesting(requesting) => &mut requesting.start,
 			_ => unreachable!("configured after polling"),
 		}
 	}
@@ -691,75 +716,69 @@ impl ExportSource {
 
 	/// Read the track's normalized media or a clean group boundary.
 	fn poll_track(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<Event>>> {
-		// Resolve a cross-broadcast reference into a broadcast before subscribing.
-		if let SourceState::Requesting { binding, start } = &self.state {
-			let broadcast = ready!(binding.poll_broadcast(waiter))?;
-			let identity = binding.sibling().then(|| broadcast.clone());
-			let subscription =
-				moq_net::track::Subscription::default().with_ranges([floor_range(start.floor, self.delay)]);
-			// A live start reads from the newest group, so it joins there: history behind the edge
-			// would only be skipped, after crowding out the newest group on a narrow path.
-			let delay = match start.live {
-				true => self.delay.with_min(Duration::ZERO),
-				false => self.delay,
+		// Resolve a cross-broadcast reference into a broadcast, then the subscription, before
+		// reading any frames.
+		if let SourceState::Requesting(requesting) = &mut self.state {
+			let Requesting {
+				binding,
+				start,
+				subscribing,
+			} = &mut **requesting;
+			// A reference that cannot resolve fails the export.
+			ready!(binding.poll_broadcast(waiter))?;
+			let opening = match subscribing {
+				Some(opening) => opening,
+				None => {
+					let subscription =
+						moq_net::track::Subscription::default().with_ranges([floor_range(start.floor, self.delay)]);
+					// A live start reads from the newest group, so it joins there: history behind the
+					// edge would only be skipped, after crowding out the newest group on a narrow path.
+					let delay = match start.live {
+						true => self.delay.with_min(Duration::ZERO),
+						false => self.delay,
+					};
+					let subscription = self.source.subscription(delay.subscription(subscription));
+					subscribing.insert(binding.subscribe(&self.target.track, subscription).into_inner())
+				}
 			};
-			let subscription = delay.subscription(subscription);
-			let track = match broadcast.track(&self.target.track) {
-				Ok(track) => track,
-				Err(_) if identity.as_ref().is_some_and(|i| i.poll_closed(waiter).is_ready()) => return self.end(),
-				Err(err) => return Poll::Ready(Err(err.into())),
-			};
-			let pending = Box::new(track.subscribe(self.source.subscription(subscription)));
-			let SourceState::Requesting { start, .. } = std::mem::replace(&mut self.state, SourceState::Ended) else {
-				unreachable!("just matched Requesting");
-			};
-			self.state = SourceState::Subscribing {
-				pending,
-				media: start.media,
-				live: start.live,
-				floor: start.floor,
-				reached: start.reached,
-				identity,
-			};
-		}
-
-		// Resolve the subscription before reading any frames.
-		if let SourceState::Subscribing { pending, identity, .. } = &self.state {
-			let mut track = match pending.poll_ok(waiter) {
-				Poll::Ready(Ok(track)) => track,
-				Poll::Ready(Err(_)) | Poll::Pending
-					if identity.as_ref().is_some_and(|i| i.poll_closed(waiter).is_ready()) =>
-				{
+			let (broadcast, mut track) = match opening.poll_ok(waiter) {
+				Poll::Ready(Ok(opened)) => opened,
+				// The sibling identity going for good is the rendition's end, whatever its track did:
+				// a cold claim's broadcast closing hands off to its job instead.
+				Poll::Ready(Err(_)) | Poll::Pending if binding.sibling() && binding.poll_closed(waiter).is_ready() => {
 					return self.end();
 				}
-				Poll::Ready(Err(err)) => return self.lose(err.into()),
+				Poll::Ready(Err(err)) => return self.lose(err),
 				Poll::Pending => return Poll::Pending,
 			};
+			let identity = binding.sibling().then_some(broadcast);
 			let priority = self.source.control(track.control())?;
-			let SourceState::Subscribing {
+			let SourceState::Requesting(requesting) = std::mem::replace(&mut self.state, SourceState::Ended) else {
+				unreachable!("just matched Requesting");
+			};
+			let Start {
 				media,
 				live,
 				floor,
 				reached,
-				identity,
-				..
-			} = std::mem::replace(&mut self.state, SourceState::Ended)
-			else {
-				unreachable!("just matched Subscribing");
-			};
+			} = requesting.start;
 			let bill = match self.source.billed() {
 				true => track.bill(),
 				false => Default::default(),
 			};
-			let track = match floor {
-				Bound::Unbounded => track,
-				floor => track.with_range((floor, Bound::Unbounded)),
-			};
+			let opaque = media.is_mpeg2ts() && track.info().timescale.is_none();
 			// The subscription states no min once its range starts at a time, so the consumer
 			// takes the delay from here rather than from it.
 			let consumer = Consumer::new(track, media)
 				.continuing(reached)
-				.skipping_at(self.skip.unwrap_or(self.delay));
+				.skipping_at(self.skip.unwrap_or(self.delay))
+				.with_opaque_groups(opaque);
+			// The floor is local to this reader: the subscription keeps its live budget.
+			let consumer = match floor {
+				Bound::Included(group) => consumer.floored(group),
+				Bound::Excluded(group) => consumer.floored(group.saturating_add(1)),
+				Bound::Unbounded => consumer,
+			};
 			let consumer = match live {
 				true => consumer.live(),
 				false => consumer,
@@ -785,7 +804,7 @@ impl ExportSource {
 					// Only an orderly shutdown of the identity is its end: malformed media or a
 					// failed transport still fails the export.
 					Poll::Ready(Err(crate::Error::Moq(
-						moq_net::Error::Cancel
+						moq_net::Error::Stream(moq_net::StreamError::Cancel)
 						| moq_net::Error::Closed
 						| moq_net::Error::GoingAway
 						| moq_net::Error::Stream(moq_net::StreamError::Session(moq_net::SessionError::Cancel))
@@ -915,7 +934,9 @@ impl ExportSource {
 	#[cfg(test)]
 	fn identity_ended(&self, waiter: &kio::Waiter) -> bool {
 		let identity = match &self.state {
-			SourceState::Subscribing { identity, .. } => identity.as_ref(),
+			SourceState::Requesting(requesting) if requesting.binding.sibling() => {
+				return requesting.binding.poll_closed(waiter).is_ready();
+			}
 			SourceState::Active(active) => active.identity.as_ref(),
 			_ => None,
 		};
@@ -1020,7 +1041,7 @@ pub(crate) fn in_band_dimensions(
 	payload: &[u8],
 ) -> crate::Result<Option<(u32, u32)>> {
 	let (h265, length_size) = match codec {
-		VideoCodec::H264(h264) if h264.inline => (false, crate::codec::h264::avcc_params(description)?.0),
+		VideoCodec::H264(h264) if h264.in_band => (false, crate::codec::h264::avcc_params(description)?.0),
 		VideoCodec::H265(h265) if h265.in_band => (true, crate::codec::h265::hvcc_params(description)?.0),
 		_ => return Ok(None),
 	};
@@ -1088,6 +1109,7 @@ pub(crate) fn build_video_transform(config: &VideoConfig) -> Option<VideoTransfo
 
 #[cfg(test)]
 mod tests {
+	use crate::container::test_util::Lazy;
 	use hang::catalog::{AudioCodec, Container, H264};
 	use moq_net::path::Relative;
 
@@ -1099,7 +1121,7 @@ mod tests {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: true,
+			in_band: true,
 		});
 		config.container = Container::Legacy;
 		config.broadcast = broadcast.map(|rel| Relative::new(rel).unwrap());
@@ -1187,7 +1209,7 @@ mod tests {
 				.ok()
 				.map(|frame| frame.unwrap().map(|frame| frame.timestamp.as_micros().unwrap()))
 		};
-		let wire = || HangContainer::legacy(crate::container::Kind::Audio);
+		let wire = || HangWire::legacy(crate::container::Kind::Audio);
 		let info = || hang::container::track_info(hang::catalog::PRIORITY.audio);
 
 		assert_eq!(read().await, None, "nothing announces the sibling yet");
@@ -1225,13 +1247,13 @@ mod tests {
 	}
 
 	/// A sibling's failure still fails the export when its identity goes, whether its media is
-	/// malformed, its track is aborted with a protocol error, or its producers went away
-	/// unfinished: only an orderly shutdown of the identity is the rendition's end.
+	/// malformed or its producers went away unfinished: only an orderly shutdown of the identity
+	/// is the rendition's end.
 	#[tokio::test(start_paused = true)]
 	async fn a_sibling_failure_outlives_its_identity() {
 		use std::time::Duration;
 
-		for failure in ["malformed", "violation", "dropped"] {
+		for failure in ["malformed", "dropped"] {
 			let origin = crate::source::produce_origin();
 			let _catalog = origin.route("a/pub", Default::default()).unwrap();
 			tokio::task::yield_now().await;
@@ -1255,17 +1277,13 @@ mod tests {
 			// together.
 			let settle = kio::clock::timeout(Duration::from_millis(100), kio::wait(|waiter| export.poll_read(waiter)));
 			assert!(settle.await.is_err(), "nothing is written yet");
-			let mut group = track.append_group(moq_net::Timestamp::from_micros(0).unwrap()).unwrap();
+			let mut group = Lazy::new(&track);
 			let held = match failure {
 				"malformed" => {
 					// An empty Legacy audio frame is malformed.
 					group
 						.write_frame(moq_net::Timestamp::from_micros(0).unwrap(), bytes::Bytes::new())
 						.unwrap();
-					Some((group, track))
-				}
-				"violation" => {
-					track.clone().abort(moq_net::Error::ProtocolViolation).unwrap();
 					Some((group, track))
 				}
 				_ => {
@@ -1309,7 +1327,7 @@ mod tests {
 				.broadcast()
 				.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
 				.unwrap(),
-			HangContainer::legacy(crate::container::Kind::Audio),
+			HangWire::legacy(crate::container::Kind::Audio),
 		);
 		track.write(raw_frame(0, b"x", true)).unwrap();
 		let mut export = ExportSource::for_audio(
@@ -1332,6 +1350,41 @@ mod tests {
 		drop(sibling);
 		assert_eq!(read().await, None, "its end ends the rendition");
 		drop(track);
+	}
+
+	/// A rendition whose sibling is a cold on-demand path reached through a session reads the
+	/// job the claim starts, not the claim's broadcast its job supersedes.
+	#[tokio::test(start_paused = true)]
+	async fn a_cold_sibling_rendition_reads_the_job() {
+		use std::time::Duration;
+
+		use crate::container::test_util::{ColdWorker, Link};
+
+		let worker = ColdWorker::new();
+		let _catalog = worker.origin.route("room/pub", Default::default()).unwrap();
+		let viewer = crate::container::test_util::origin();
+		let _link = Link::new(&worker.origin, &viewer).await;
+		let consumer = viewer.consume();
+		let catalog = kio::clock::timeout(Duration::from_secs(5), consumer.request("room/pub", None))
+			.await
+			.expect("the catalog resolves")
+			.unwrap();
+		let source = crate::Source::new(consumer, catalog);
+		let mut export = ExportSource::for_audio(
+			&source,
+			"audio",
+			&audio(Some("../job/cam")),
+			crate::container::Delay::default().with_max(Duration::from_secs(10)),
+		)
+		.unwrap()
+		.unwrap();
+		let frame = kio::clock::timeout(Duration::from_secs(5), kio::wait(|waiter| export.poll_read(waiter)))
+			.await
+			.expect("the read settles")
+			.expect("the rendition follows onto the job")
+			.expect("a frame");
+		assert_eq!(frame.timestamp.as_micros().unwrap(), 0, "the first job's frame");
+		assert_eq!(worker.served(), 1);
 	}
 
 	/// The requested budget must be present on the first SUBSCRIBE, a live start's too. Updating
@@ -1440,10 +1493,11 @@ mod tests {
 		.live();
 
 		// One 24 ms frame per group, as the TS import publishes MPEG-1 audio.
-		let wire = HangContainer::legacy(crate::container::Kind::Audio);
+		let wire = HangWire::legacy(crate::container::Kind::Audio);
+		// Appended, as the importer appends them, so nothing falls between them.
 		let write = |sequence: u64| {
-			let mut group = track.create_group(moq_net::group::Info { start: sequence }).unwrap();
-			wire.write(&mut group, &[raw_frame(sequence * 24_000, b"audio", true)])
+			let mut group = Lazy::new(&track);
+			wire.write(&mut group.writer(), &[raw_frame(sequence * 24_000, b"audio", true)])
 				.unwrap();
 			group.finish().unwrap();
 		};
@@ -1522,11 +1576,11 @@ mod tests {
 			let source = crate::Source::new(consumer, remote);
 
 			// MPEG-1 audio from TS: one 24 ms frame per group, a PES of five written at once.
-			let wire = HangContainer::legacy(crate::container::Kind::Audio);
+			let wire = HangWire::legacy(crate::container::Kind::Audio);
 			let pes = |pes: u64| {
 				for sequence in pes * 5..pes * 5 + 5 {
-					let mut group = track.create_group(moq_net::group::Info { start: sequence }).unwrap();
-					wire.write(&mut group, &[raw_frame(sequence * 24_000, b"audio", true)])
+					let mut group = Lazy::new(&track);
+					wire.write(&mut group.writer(), &[raw_frame(sequence * 24_000, b"audio", true)])
 						.unwrap();
 					group.finish().unwrap();
 				}
@@ -1688,7 +1742,7 @@ mod tests {
 			);
 		export.state = SourceState::Active(Box::new(Active {
 			_priority: export.source.control(subscribed.control()).unwrap(),
-			consumer: Consumer::new(subscribed, HangContainer::legacy(crate::container::Kind::Audio)),
+			consumer: Consumer::new(subscribed, HangWire::legacy(crate::container::Kind::Audio)),
 			identity: None,
 		}));
 		(track, export)
@@ -1702,17 +1756,23 @@ mod tests {
 		use crate::container::test_util::raw_frame;
 
 		let (track, mut export) = audio_export().await;
-		let wire = HangContainer::legacy(crate::container::Kind::Audio);
-		let group = |sequence: u64, timestamp: u64| {
-			let mut group = track.create_group(moq_net::group::Info { start: sequence }).unwrap();
-			wire.write(&mut group, &[raw_frame(timestamp, b"audio", true)]).unwrap();
+		let wire = HangWire::legacy(crate::container::Kind::Audio);
+		// Held, so a missing run can be lost rather than skipped.
+		let requests = track.requests();
+		let group = |timestamp: u64| {
+			let mut group = Lazy::creating(&track, &requests);
+			wire.write(&mut group.writer(), &[raw_frame(timestamp, b"audio", true)])
+				.unwrap();
 			group
 		};
-		// Group 1 is missing whole; group 3 is cut short after its first frame.
-		group(0, 0).finish().unwrap();
-		group(2, 40_000).finish().unwrap();
-		let cut = group(3, 60_000);
-		group(4, 80_000).finish().unwrap();
+		// A group ending where the next starts leaves nothing between them. The group after the
+		// first is missing whole; the one at 60 ms is cut short after its first frame.
+		group(0).finish_at(20_000).unwrap();
+		requests.drop_groups(20_000..40_000).unwrap();
+		group(40_000).finish_at(60_000).unwrap();
+		let cut = group(60_000);
+		requests.drop_groups(60_001..80_000).unwrap();
+		group(80_000).finish().unwrap();
 		let _track = track.finish().unwrap();
 
 		let waiter = kio::Waiter::noop();
@@ -1725,7 +1785,7 @@ mod tests {
 		assert_eq!(read(&mut export), (0, 0, 0));
 		assert_eq!(read(&mut export), (40_000, 1, 0), "group 1 is missing whole");
 		assert_eq!(read(&mut export), (60_000, 1, 0));
-		cut.abort(moq_net::Error::Old).unwrap();
+		cut.abort();
 		assert_eq!(read(&mut export), (80_000, 2, 1), "group 3 was cut short");
 	}
 
@@ -1737,10 +1797,10 @@ mod tests {
 		use crate::container::test_util::raw_frame;
 
 		let (track, mut export) = audio_export().await;
-		let wire = HangContainer::legacy(crate::container::Kind::Audio);
-		let mut group = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
+		let wire = HangWire::legacy(crate::container::Kind::Audio);
+		let mut group = Lazy::new(&track);
 		let frames = [0, 20_000].map(|at| raw_frame(at, b"audio", at == 0));
-		wire.write(&mut group, &frames).unwrap();
+		wire.write(&mut group.writer(), &frames).unwrap();
 		let waiter = kio::Waiter::noop();
 		for _ in 0..2 {
 			assert!(matches!(
@@ -1748,7 +1808,7 @@ mod tests {
 				Poll::Ready(Ok(Some(Event::Frame { .. })))
 			));
 		}
-		group.abort(moq_net::Error::Old).unwrap();
+		group.abort();
 		while !matches!(export.poll_event(&waiter), Poll::Ready(Ok(Some(Event::Cut { .. })))) {}
 		assert_eq!(export.resume().cursor, Some(Cursor::Within { group: 0, taken: 2 }));
 		drop(track);
@@ -1760,10 +1820,14 @@ mod tests {
 		use crate::container::test_util::raw_frame;
 
 		let (track, mut export) = audio_export().await;
-		let wire = HangContainer::legacy(crate::container::Kind::Audio);
-		for (sequence, timestamp, payload) in [(0, 0, b"audio".as_slice()), (2, 1_000_000, b"".as_slice())] {
-			let mut group = track.create_group(moq_net::group::Info { start: sequence }).unwrap();
-			wire.write(&mut group, &[raw_frame(timestamp, payload, true)]).unwrap();
+		let wire = HangWire::legacy(crate::container::Kind::Audio);
+		// Held, so the run before the marker can be lost rather than skipped.
+		let requests = track.requests();
+		requests.drop_groups(1..1_000_000).unwrap();
+		for (timestamp, payload) in [(0, b"audio".as_slice()), (1_000_000, b"".as_slice())] {
+			let mut group = Lazy::creating(&track, &requests);
+			wire.write(&mut group.writer(), &[raw_frame(timestamp, payload, true)])
+				.unwrap();
 			group.finish().unwrap();
 		}
 		let _track = track.finish().unwrap();
@@ -1804,18 +1868,22 @@ mod tests {
 		use crate::container::test_util::raw_frame;
 
 		let (track, mut export) = audio_export().await;
-		let wire = HangContainer::legacy(crate::container::Kind::Audio);
-		for (sequence, frames) in [
-			(0, vec![raw_frame(0, b"audio", true)]),
+		let wire = HangWire::legacy(crate::container::Kind::Audio);
+		// Each group ends where the next starts, so nothing falls between them.
+		for (frames, end) in [
+			(vec![raw_frame(0, b"audio", true)], Some(50_000)),
 			(
-				1,
 				vec![raw_frame(50_000, b"", true), raw_frame(40_000, b"drain", false)],
+				Some(100_000),
 			),
-			(2, vec![raw_frame(100_000, b"resumed", true)]),
+			(vec![raw_frame(100_000, b"resumed", true)], None),
 		] {
-			let mut group = track.create_group(moq_net::group::Info { start: sequence }).unwrap();
-			wire.write(&mut group, &frames).unwrap();
-			group.finish().unwrap();
+			let mut group = Lazy::new(&track);
+			wire.write(&mut group.writer(), &frames).unwrap();
+			match end {
+				Some(end) => group.finish_at(end).unwrap(),
+				None => group.finish().unwrap(),
+			};
 		}
 		let _track = track.finish().unwrap();
 		let waiter = kio::Waiter::noop();

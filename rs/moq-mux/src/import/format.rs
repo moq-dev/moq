@@ -49,6 +49,67 @@ pub enum VideoFormat {
 	Vp9,
 }
 
+/// A video format whose raw byte stream delimits its own frames, so a
+/// [`TrackStream`](crate::import::TrackStream) can split it: the subset of [`VideoFormat`] that
+/// needs no length prefixes or out-of-band config record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum StreamFormat {
+	/// H.264, a raw Annex B elementary stream with inline SPS/PPS.
+	H264,
+	/// H.265, a raw Annex B elementary stream with inline parameter sets.
+	H265,
+	/// AV1, a stream of OBUs.
+	Av01,
+}
+
+impl From<StreamFormat> for VideoFormat {
+	fn from(format: StreamFormat) -> Self {
+		match format {
+			StreamFormat::H264 => VideoFormat::H264,
+			StreamFormat::H265 => VideoFormat::H265,
+			StreamFormat::Av01 => VideoFormat::Av01,
+		}
+	}
+}
+
+impl TryFrom<VideoFormat> for StreamFormat {
+	type Error = crate::Error;
+
+	/// Fails with [`NotSelfDescribing`](crate::Error::NotSelfDescribing) for a format whose frame
+	/// boundaries a raw byte stream doesn't carry.
+	fn try_from(format: VideoFormat) -> Result<Self, Self::Error> {
+		match format {
+			VideoFormat::H264 => Ok(StreamFormat::H264),
+			VideoFormat::H265 => Ok(StreamFormat::H265),
+			VideoFormat::Av01 => Ok(StreamFormat::Av01),
+			format => Err(crate::Error::NotSelfDescribing(format.to_string())),
+		}
+	}
+}
+
+impl fmt::Display for StreamFormat {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		VideoFormat::from(*self).fmt(f)
+	}
+}
+
+impl FromStr for StreamFormat {
+	type Err = crate::Error;
+
+	/// Parse a video format name, refusing one that isn't self-delimiting.
+	fn from_str(s: &str) -> Result<Self, Self::Err> {
+		s.parse::<VideoFormat>()?.try_into()
+	}
+}
+
+impl StreamFormat {
+	/// The suffix of a track named after this format; see [`VideoFormat::track_suffix`].
+	pub fn track_suffix(self) -> &'static str {
+		VideoFormat::from(self).track_suffix()
+	}
+}
+
 /// A container an importer can demux, which may publish more than one track.
 ///
 /// Names only the input the importer parses. Every container is demuxed into its tracks' frames;
@@ -88,7 +149,7 @@ pub enum Kind {
 	Audio,
 	/// A single video codec, imported by [`Track::video`](crate::import::Track::video).
 	Video,
-	/// A container that publishes its own tracks, imported by [`Container`](crate::import::Container).
+	/// A container that publishes its own tracks, imported by [`Demuxer`](crate::import::Demuxer).
 	Container,
 }
 

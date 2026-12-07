@@ -6,14 +6,6 @@ import { frameTime, startsPast } from "../time.ts";
 import { type Config as CodecConfig, type Encoded, Encoder } from "./encoder.ts";
 
 /**
- * A value its producer finished: it takes no more updates. {@link Producer.finish} returns it,
- * mirroring the Rust `snapshot::Finished`; the producer itself still refuses an update after the
- * finish.
- */
-// biome-ignore lint/suspicious/noEmptyInterface: nothing is left to call once the track is released.
-export interface Finished {}
-
-/**
  * Publishes a JSON value over a track, choosing snapshots and deltas automatically.
  *
  * An {@link Encoder} that owns its track: it writes each encoded frame and rolls a group whenever
@@ -51,6 +43,10 @@ export class Producer<T> {
 	#unwatch?: () => void;
 	// A scale-less refresh that waits for a key past the newest group's, which the next write answers.
 	#deferred = false;
+	// Whether the track already ended, cleanly or not, so a later finish or close changes nothing.
+	#closed = false;
+	// The refresh failure that stopped publishing, which every later update and finish reports.
+	#failed?: Error;
 
 	constructor(config: Producer.Config<T>) {
 		this.#track = config.track;
@@ -76,14 +72,22 @@ export class Producer<T> {
 		const frame = this.#encoder.snapshot();
 		if (!frame) return;
 
-		// Nobody awaits a refresh, so a failed write has no caller to report to. Abort the track rather
+		// Nobody awaits a refresh, so a failed write has no caller to report to. Stop publishing rather
 		// than leave its newest group without the value, where a latest-value subscriber would wait.
 		try {
 			this.#write(frame, at);
 			frame.commit();
 		} catch (err) {
-			this.#close(err instanceof Error ? err : new Error(String(err)));
+			this.#fail(err instanceof Error ? err : new Error(String(err)));
 		}
+	}
+
+	// Stop publishing with a failure nobody could return, which every later update and finish
+	// reports. The open group is given up and the track released, so a reader waiting past the last
+	// value ends rather than waiting on a producer that will never publish again.
+	#fail(err: Error): void {
+		this.#failed = err;
+		this.#close(false);
 	}
 
 	/**
@@ -117,6 +121,7 @@ export class Producer<T> {
 	 * which must pass every group the track holds, and a delta carries the open group's key.
 	 */
 	update(value: T, at: Time.Timestamp): void {
+		if (this.#failed) throw this.#failed;
 		const frame = this.#encoder.update(value);
 		if (!frame) return;
 
@@ -135,26 +140,17 @@ export class Producer<T> {
 		// replacement before the frame is written, so discovering the limit inside `writeFrame` would
 		// leave an empty newest group behind: a snapshot consumer jumps to the newest, so the last
 		// good value would vanish even though this update reported an error.
-		if (encoded.payload.byteLength > MAX_FRAME_BYTES) throw new Moq.Error.FrameTooLarge();
+		if (encoded.payload.byteLength > MAX_FRAME_BYTES) throw new Moq.Errors.FrameTooLarge();
 
 		if (encoded.keyframe) {
-			// Opened before the previous group finishes, so a key at or before the newest group's is
-			// refused with the previous group still open.
-			const group = this.#track.appendGroup(at);
+			// Opened with its frame before the previous group finishes, so a key at or before the
+			// newest group's, or a frame the track refuses, leaves the previous group still open.
+			const group = this.#track.appendGroup({ payload: encoded.payload, timestamp: at });
 			this.#largest = group.start;
 
 			// The previous group is complete; no more frames will be appended to it.
 			this.#group?.finish();
 			this.#group = undefined;
-			try {
-				group.writeFrame({ payload: encoded.payload, timestamp: at });
-			} catch (err) {
-				// The group carries no frames, so close it rather than leaving it open on the track. A
-				// rejected frame doesn't close the track, and a consumer that already advanced into this
-				// group would otherwise block until some later update opened a newer one.
-				group.finish();
-				throw err;
-			}
 
 			if (this.#deltas) {
 				// Keep the group open so future deltas can be appended.
@@ -210,28 +206,41 @@ export class Producer<T> {
 		this.update(value, at);
 	}
 
-	/** Finish the track, closing any open group, and return it as {@link Finished}. */
-	finish(): Finished {
-		this.#close();
-		return this;
+	/**
+	 * Finish the track, closing any open group. Idempotent; a later update throws. Throws the failure
+	 * that stopped a refresh instead, which already released the track.
+	 */
+	finish(): void {
+		if (this.#failed) throw this.#failed;
+		this.#close(true);
 	}
 
-	#close(abort?: Error): void {
+	/**
+	 * Release the track without finishing it, so readers see it end short rather than a clean end.
+	 * Idempotent, and a no-op after {@link finish}.
+	 */
+	close(): void {
+		this.#close(false);
+	}
+
+	#close(finish: boolean): void {
+		if (this.#closed) return;
 		this.#unwatch?.();
 		this.#unwatch = undefined;
-		if (abort) this.#group?.abort(abort);
-		else this.#group?.finish();
-		this.#group = undefined;
-
 		// The open group goes with the track, so the encoder must not keep emitting deltas into it.
 		// Any further update fails on the closed track, but it has to fail as a track error rather
 		// than as a delta with nowhere to put it.
 		this.#encoder.reset();
-		if (abort) this.#track.abort(abort);
-		else {
+		if (finish) {
+			this.#group?.finish();
 			this.#track.finish();
-			this.#track.close();
+		} else {
+			this.#group?.abort();
 		}
+		this.#track.close();
+		this.#group = undefined;
+		// Terminal only once the track ended, so a close after a failed finish still releases it.
+		this.#closed = true;
 	}
 }
 

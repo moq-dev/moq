@@ -15,7 +15,14 @@ Moved to m4 2026-11-12 (maintainer, /quest-audit): only the profiling remains, a
 The renewal half is gone: merged #7211 applies one rule to a REQUEST_UPDATE's
 AUTHORIZATION TOKEN whether the subscription is paused or forwarding, refusing a
 token on a request admitted without one (`TOKEN_ON_SESSION_REQUEST` in
-`rs/moq-net/src/ietf/publisher.rs`).
+`rs/moq-net/src/ietf/publisher.rs`). Superseded 2026-12-01 (maintainer,
+/quest-import of [#10144](https://github.com/moq-dev/moq/issues/10144)): a
+token on a subscribe-side request joins the session's scope instead, and the
+refusal goes, in [moq-dev/moq#10865](https://github.com/moq-dev/moq/pull/10865),
+which also trimmed the shared request-token machinery.
+The bench routes announces under route credentials
+(`RouteOptions::with_auth`), which keep their announce scope, so this profile
+still stands and measures what remains.
 
 - Single-token rounds match main; multi-token rounds are 1.5 to
   2.2x slower and grow with tokens times requests. The suspected cost is

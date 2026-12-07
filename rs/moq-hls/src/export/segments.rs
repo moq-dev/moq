@@ -167,9 +167,12 @@ pub(crate) struct Row {
 	/// Whether a later segment started after this one, so its groups are all complete. A gap has
 	/// no groups.
 	pub complete: bool,
-	/// Where its last group's content ends (the next group's pts), when known: a fallback for timing
-	/// its last sample when neither its codec nor a duration marker does.
+	/// Where its last group's content ends, when known: its GROUP_END, else the next group's or a
+	/// marker's pts. It times its last sample when neither its codec nor a duration marker does.
 	pub content: Option<Duration>,
+	/// A text segment's last group was still open when it was listed: how many of its frames the
+	/// segment reads, those its cues were settled from, so a fetch never waits on the publisher.
+	pub frames: Option<usize>,
 }
 
 /// A consistent read of the window, for rendering one playlist (the serve path only).
@@ -235,6 +238,18 @@ impl State {
 
 	fn live(&self) -> bool {
 		matches!(self.phase, Phase::Live)
+	}
+
+	/// Whether a row lists segment `at` of the track tagged `tag`, as [`Producer::row`] and
+	/// [`Producer::segment_number_at`] find it.
+	fn holds(&self, tag: &str, at: At) -> bool {
+		self.rows.iter().any(|row| {
+			&*row.tag == tag
+				&& match at {
+					At::Sequence(segment) => row.segment == segment,
+					At::Pts(time) => !row.stop && row.media.as_millis() == Ok(time as u128),
+				}
+		})
 	}
 
 	fn failure(&self) -> Option<crate::Error> {
@@ -421,6 +436,19 @@ impl Producer {
 		older.into_iter().chain([newest.1]).collect()
 	}
 
+	/// The oldest and newest segments listed, registering `waiter` to wake when the window changes.
+	pub fn poll_span(&self, waiter: &kio::Waiter) -> Option<(u64, u64)> {
+		let span = |state: &State| Some((state.rows.front()?.segment, state.rows.back()?.segment));
+		let mut listed = None;
+		match self.state.poll_ref(waiter, |state| {
+			listed = span(state);
+			Poll::<()>::Pending
+		}) {
+			Poll::Ready(Err(state)) => span(&state),
+			_ => listed,
+		}
+	}
+
 	/// Poll until the window lists a row, ends, fails, or closes.
 	pub fn poll_listed(&self, waiter: &kio::Waiter) -> Poll<()> {
 		match self
@@ -429,6 +457,25 @@ impl Producer {
 				true => Poll::Ready(()),
 				false => Poll::Pending,
 			}) {
+			Poll::Ready(_) => Poll::Ready(()),
+			Poll::Pending => Poll::Pending,
+		}
+	}
+
+	/// Poll until the window lists segment `at` of the track tagged `tag`, or never will: it lists
+	/// a later segment of that track, or stops listing.
+	#[cfg(feature = "server")]
+	pub fn poll_indexed(&self, waiter: &kio::Waiter, tag: &str, at: At) -> Poll<()> {
+		let reached = |row: &Row| match at {
+			At::Sequence(segment) => row.segment >= segment,
+			At::Pts(time) => !row.stop && row.media.as_millis().is_ok_and(|media| media >= u128::from(time)),
+		};
+		match self.state.poll_ref(waiter, |state| {
+			match !state.live() || state.rows.iter().any(|row| &*row.tag == tag && reached(row)) {
+				true => Poll::Ready(()),
+				false => Poll::Pending,
+			}
+		}) {
 			Poll::Ready(_) => Poll::Ready(()),
 			Poll::Pending => Poll::Pending,
 		}
@@ -454,9 +501,19 @@ impl Producer {
 
 	/// Whether the window lists segment `at` of the record track tagged `tag`.
 	pub fn holds(&self, tag: &str, at: At) -> bool {
-		match at {
-			At::Sequence(segment) => self.row(tag, segment).is_some(),
-			At::Pts(time) => self.segment_number_at(tag, time).is_some(),
+		self.state.read().holds(tag, at)
+	}
+
+	/// Poll until the window lists segment `at` of the track tagged `tag`.
+	#[cfg(feature = "server")]
+	pub fn poll_holds(&self, waiter: &kio::Waiter, tag: &str, at: At) -> Poll<()> {
+		match self.state.poll_ref(waiter, |state| match state.holds(tag, at) {
+			true => Poll::Ready(()),
+			false => Poll::Pending,
+		}) {
+			Poll::Ready(Ok(())) => Poll::Ready(()),
+			Poll::Ready(Err(state)) if state.holds(tag, at) => Poll::Ready(()),
+			_ => Poll::Pending,
 		}
 	}
 
@@ -759,6 +816,7 @@ mod tests {
 			stop: false,
 			complete: true,
 			content: None,
+			frames: None,
 		}
 	}
 

@@ -37,25 +37,9 @@ func (o *OriginProducer) Consume() *OriginConsumer {
 
 // RouteOptions is how a [Route] or [Claim] advertises itself. The zero value is visible at
 // once, at cost 0, under a fresh identity the route keeps for its lifetime, so a restarted
-// publisher is a new stream viewers restart onto.
-type RouteOptions struct {
-	// Hidden creates the route invisible and unroutable until [Route.Announce].
-	Hidden bool
-	// Cost is the static production cost: lower wins among routes covering the same prefix.
-	Cost uint64
-	// Identity is a stable stream to serve, or nil to mint a fresh one. Set it only for a
-	// publisher that continues its group starts across restarts and raises Epoch on each,
-	// or to forward an announced route's stream as is: readers stitch every route of one
-	// identity together, so restarting the starts under an old identity splices unrelated
-	// groups into their tracks.
-	Identity *Identity
-	// Epoch is which run of a stable Identity this is: only the highest is eligible. Ignored without one.
-	Epoch uint64
-}
-
-func (o RouteOptions) ffi() ffi.MoqRouteOptions {
-	return ffi.MoqRouteOptions{Hidden: o.Hidden, Cost: o.Cost, Identity: optional(o.Identity), Epoch: o.Epoch}
-}
+// publisher is a new stream viewers restart onto. Supply a [StableIdentity] from
+// [NewStableIdentity] when group starts continue across restarts, raising its epoch on each run.
+type RouteOptions = ffi.MoqRouteOptions
 
 // optional lowers a nil ffi object to the ffi's None.
 func optional[T any](object *T) **T {
@@ -74,7 +58,7 @@ func optional[T any](object *T) **T {
 // options names one. Keep the route reachable: [Route.Cancel], or the collector
 // reclaiming it, retracts it, and [BroadcastProducer.Close] ends both.
 func (o *OriginProducer) Route(path string, options RouteOptions) (*Route, error) {
-	inner, err := o.inner.Route(path, options.ffi())
+	inner, err := o.inner.Route(path, options)
 	if err != nil {
 		return nil, err
 	}
@@ -88,7 +72,7 @@ func (o *OriginProducer) Route(path string, options RouteOptions) (*Route, error
 // Answer each [Claim.Requested] request, and keep the claim reachable while it
 // should stay advertised.
 func (o *OriginProducer) Claim(prefix string, options RouteOptions) (*Claim, error) {
-	inner, err := o.inner.Claim(prefix, options.ffi())
+	inner, err := o.inner.Claim(prefix, options)
 	if err != nil {
 		return nil, err
 	}
@@ -114,22 +98,16 @@ func (r *Route) Broadcast() *BroadcastProducer {
 	return r.broadcast
 }
 
-// Identity returns the stream this route serves now. A named identity never
-// changes. A job's route takes its claim's current one when it first announces
-// or when this first reads it. Read first, the job announces under it, and
-// [Route.Announce] fails with Unroutable once the claim has moved past it, so a
-// signer built from it stays valid. Once cancelled, it is the last one read or
-// announced, or nil for a hidden route that did neither.
+// Identity returns the stream this route serves, minted at creation unless
+// [RouteOptions] named one, and kept once cancelled.
 func (r *Route) Identity() *Identity {
-	if identity := r.inner.Identity(); identity != nil {
-		return *identity
-	}
-	return nil
+	return r.inner.Identity()
 }
 
 // Announce makes the route visible, or keeps it so. A route from
 // [BroadcastRequest.Route] also answers the requesters waiting on its path.
-// Errors with ErrClosed once its broadcast is closed.
+// Errors with ErrClosed once its broadcast is closed, and Unroutable when a
+// job's route would cost more than its visible claim at the claim's own prefix.
 func (r *Route) Announce() error {
 	return r.inner.Announce()
 }
@@ -142,7 +120,9 @@ func (r *Route) Withdraw() error {
 }
 
 // SetCost re-prices the route in place: lower wins among routes covering the
-// same prefix. A hidden route keeps the price for when it next announces.
+// same prefix. A hidden route keeps the price for when it next announces. A
+// job's route fails Unroutable when it would cost more than its visible claim at
+// the claim's own prefix.
 func (r *Route) SetCost(cost uint64) error {
 	return r.inner.SetCost(cost)
 }
@@ -172,14 +152,15 @@ type Claim struct {
 	inner *ffi.MoqClaim
 }
 
-// Identity returns the stream this claim serves now. A named identity never
-// changes. Unnamed, the claim moves to a fresh one each time a job holding its
-// current one ends.
+// Identity returns the stream this claim serves, minted at creation unless
+// [RouteOptions] named one, and kept whatever its jobs do.
 func (c *Claim) Identity() *Identity {
 	return c.inner.Identity()
 }
 
-// Announce makes the claim visible, or keeps it so.
+// Announce makes the claim visible, or keeps it so. It fails Unroutable,
+// staying hidden, when the claim would cost less than a visible job's route at
+// its own prefix.
 func (c *Claim) Announce() error {
 	return c.inner.Announce()
 }
@@ -192,7 +173,9 @@ func (c *Claim) Withdraw() error {
 }
 
 // SetCost re-prices the claim in place: lower wins among routes covering the
-// same prefix. A hidden claim keeps the price for when it next announces.
+// same prefix. A hidden claim keeps the price for when it next announces. It
+// fails Unroutable when the claim would cost less than a visible job's route at
+// its own prefix.
 func (c *Claim) SetCost(cost uint64) error {
 	return c.inner.SetCost(cost)
 }
@@ -218,9 +201,9 @@ func (c *Claim) Requested(ctx context.Context) (*BroadcastRequest, error) {
 }
 
 // All ranges over requested broadcasts until the claim ends, a call errors, or
-// the loop breaks. Ending ctx stops the loop but leaves the claim advertised.
+// the loop breaks. A break leaves the claim advertised; ending ctx retracts it.
 func (c *Claim) All(ctx context.Context) iter.Seq2[*BroadcastRequest, error] {
-	return bridge.Seq(ctx, nil, c.Requested)
+	return bridge.Seq(ctx, c.inner.Cancel, c.Requested)
 }
 
 // Cancel retracts the claim now, rather than when the collector reclaims it.
@@ -241,15 +224,15 @@ func (r *BroadcastRequest) Path() (string, error) {
 
 // Route answers with the path's own exact route, owning a new broadcast.
 //
-// Unless options names an identity, it takes the one its claim lends when it
-// first announces or [Route.Identity] first reads it, so readers that resolved
-// the path through the claim continue on it; its end then moves the claim to a
-// fresh identity, so a restarted job is a new stream. A claim that names its
-// identity lends none, and the route mints its own. Created visible, it announces now and answers
-// the waiting requesters; created hidden, they wait
-// until [Route.Announce], so the job can fill its catalog first.
+// It mints its own identity unless options names one, so a restarted job is a
+// new stream and the claim keeps its identity. A reader that resolved the path
+// through the claim meets the job's identity as a new stream. Created visible,
+// it announces now and releases the waiting requesters, which resolve the job;
+// created hidden, they wait until [Route.Announce], so the job can fill its
+// catalog first. At the claim's own prefix the job may cost no more than the
+// claim: a pricier one fails Unroutable and refuses the requesters.
 func (r *BroadcastRequest) Route(options RouteOptions) (*Route, error) {
-	inner, err := r.inner.Route(options.ffi())
+	inner, err := r.inner.Route(options)
 	if err != nil {
 		return nil, err
 	}

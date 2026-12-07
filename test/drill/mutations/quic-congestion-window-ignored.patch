@@ -1,14 +1,14 @@
 # drill: tests::sim::random_workloads
 # expect: RFC 9002 §7
-# package: moq-quic
+# package: kuic
 # target: --lib
 #
 # Removes the congestion window's hold on new data. Pacing still spaces the
 # packets and every byte still arrives, so only the rule checker sees bytes in
 # flight run past the window.
-diff --git a/rs/moq-quic/src/connection/mod.rs b/rs/moq-quic/src/connection/mod.rs
---- a/rs/moq-quic/src/connection/mod.rs
-+++ b/rs/moq-quic/src/connection/mod.rs
+diff --git a/rs/kuic/src/connection/mod.rs b/rs/kuic/src/connection/mod.rs
+--- a/rs/kuic/src/connection/mod.rs
++++ b/rs/kuic/src/connection/mod.rs
 @@ -890,7 +890,8 @@
  					// `Ready::Blocked` does, not by the window or the pacer: only data it has to
  					// send counts for those.

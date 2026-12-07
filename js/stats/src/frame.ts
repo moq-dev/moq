@@ -1,7 +1,8 @@
 import * as z from "zod/mini";
 
 // A missing counter reads as zero, so a newer relay can add counters and an older one can omit them.
-const counter = z._default(z.number(), 0);
+const count = z.number().check(z.nonnegative(), z.refine(Number.isInteger));
+const counter = z._default(count, 0);
 // A missing nested object reads as all zeros. Every field defaults, so `{}` is a valid input,
 // which the generic shape cannot show the type checker.
 const zeros = <S extends z.core.$ZodLooseShape>(shape: S) => z.prefault(z.object(shape), {} as never);
@@ -80,6 +81,10 @@ export const PresenceSchema = zeros({
 	sessions_ended: counter,
 	sent_bytes: counter,
 	received_bytes: counter,
+	// Payload sent counted once it first went out, acknowledged or not. Absent, not zero, when a node
+	// behind the readout predates it. Overhead is the `wire_tx` delta minus this delta between two
+	// readouts that both carry it, never the difference of the absolute values.
+	transmitted_bytes: z.optional(count),
 	announces_peak: counter,
 	subscriptions_peak: counter,
 	wire_tx: counter,
@@ -91,15 +96,20 @@ export const PresenceSchema = zeros({
 	credit_held_evicted_us: counter,
 	cwnd_blocked_us: counter,
 	pacing_blocked_us: counter,
-	routes_refused: counter,
 	routes: RoutesSchema,
 });
 
 /** One tier's cumulative counters for a whole node: egress, ingress, and sessions. */
 export const TotalsSchema = zeros({ publisher: TrafficSchema, subscriber: TrafficSchema, sessions: PresenceSchema });
 
-/** Egress and ingress for one part of a prefix or one broadcast path. */
-export const UsageSchema = zeros({ publisher: TrafficSchema, subscriber: TrafficSchema });
+/**
+ * When each side of a bucket's path began holding it announced, in Unix milliseconds; a side that
+ * holds none is absent.
+ */
+export const AnnouncedSchema = zeros({ publisher: z.optional(z.number()), subscriber: z.optional(z.number()) });
+
+/** Egress and ingress for one part of a prefix or one broadcast path, and since when a path is announced. */
+export const UsageSchema = zeros({ publisher: TrafficSchema, subscriber: TrafficSchema, announced: AnnouncedSchema });
 
 /** One tier's counters for a broadcast prefix: its rollup, the broadcast at exactly it, and each direct child. */
 export const PrefixSchema = zeros({
@@ -156,6 +166,8 @@ export type Routes = z.infer<typeof RoutesSchema>;
 export type Presence = z.infer<typeof PresenceSchema>;
 /** One tier's node-wide totals. */
 export type Totals = z.infer<typeof TotalsSchema>;
+/** When each side of a path began holding it announced. */
+export type Announced = z.infer<typeof AnnouncedSchema>;
 /** Egress and ingress for one path or prefix part. */
 export type Usage = z.infer<typeof UsageSchema>;
 /** One tier's counters for a broadcast prefix. */

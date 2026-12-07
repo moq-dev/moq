@@ -101,6 +101,26 @@ pub(crate) fn duration(data: &[u8]) -> Option<Timestamp> {
 	Timestamp::from_scale(samples, config.sample_rate.into()).ok()
 }
 
+/// The length of the MPEG Layer III frame at the start of `data`, header included, from its
+/// header (ISO 11172-3 2.4.3.1, 13818-3 2.4.2.3). `None` when the header doesn't parse or names a
+/// free-format or invalid bitrate.
+pub(crate) fn frame_len(data: &[u8]) -> Option<usize> {
+	const MPEG1: [u32; 16] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0];
+	const MPEG2: [u32; 16] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0];
+	let config = Config::parse(data).ok()?;
+	let mpeg1 = (data[1] >> 3) & 0x03 == 0b11;
+	let (table, slots) = match mpeg1 {
+		true => (MPEG1, 144),
+		false => (MPEG2, 72),
+	};
+	let kbps = table[usize::from(data[2] >> 4)];
+	if kbps == 0 {
+		return None;
+	}
+	let padding = usize::from((data[2] >> 1) & 0x01);
+	Some((slots * kbps * 1000 / config.sample_rate) as usize + padding)
+}
+
 /// MP3 importer.
 ///
 /// Publishes raw MP3 frames to a single moq track. Build it with [`new`](Self::new),
@@ -109,11 +129,11 @@ pub(crate) fn duration(data: &[u8]) -> Option<Timestamp> {
 ///
 /// Every MP3 frame is independently decodable, so [`decode`](Self::decode) marks only the first
 /// frame of each group a keyframe (the rest extend it): frames accumulate into the current group
-/// until the caller [`cut`](Self::cut)s or [`seek`](Self::seek)s. The
+/// until the caller [`cut`](Self::cut)s. The
 /// [`import::Track`](crate::import::Track) facade cuts once a group holds 100 ms. MP3 carries its
 /// config in band, so the rendition has no out-of-band description.
 pub struct Import {
-	track: crate::container::Producer<crate::catalog::hang::Container, hang::catalog::AudioConfig>,
+	track: crate::container::Producer<crate::catalog::hang::Wire, hang::catalog::AudioConfig>,
 }
 
 impl Import {
@@ -129,7 +149,7 @@ impl Import {
 		tracing::debug!(name = ?track.name(), ?config, "starting track");
 		// The caller's config names the container; the writer is built from that same value so the
 		// wire cannot disagree with what the rendition advertises.
-		let wire = crate::catalog::hang::Container::try_from(&config)?;
+		let wire = crate::catalog::hang::Wire::try_from(&config)?;
 		// Build the writer before advertising the rendition: it is fallible (enrolling the track in
 		// the broadcast timeline can collide), and a rendition published for a track we then fail to
 		// produce would be advertised to consumers but never served.
@@ -145,17 +165,11 @@ impl Import {
 	/// Finish the track, flushing the current group, and return the [`Finished`](crate::container::Finished)
 	/// track, which keeps it and its catalog rendition published.
 	///
-	/// A finish that fails ends the track with the cause instead, so it can't be retried.
+	/// A finish that fails drops the track instead, so it can't be retried.
 	pub fn finish(
 		self,
-	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Container, hang::catalog::AudioConfig>> {
+	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire, hang::catalog::AudioConfig>> {
 		self.track.finish()
-	}
-
-	/// Abort the track with `err` instead of finishing it cleanly, so subscribers
-	/// see the real cause rather than [`moq_net::Error::Dropped`]. Consumes this importer.
-	pub fn abort(self, err: moq_net::Error) {
-		self.track.abort(err);
 	}
 
 	/// Close the current group at `end`, or without declaring an end when none is known, so the
@@ -178,17 +192,11 @@ impl Import {
 		self.track.discontinuity()
 	}
 
-	/// Close the current group and open the next one at `start`.
-	pub fn seek(&mut self, start: u64) -> crate::Result<()> {
-		self.track.seek(start)?;
-		Ok(())
-	}
-
 	/// Publish one MP3 frame, stamping `pts` or a wall clock when absent.
 	///
 	/// MP3 is independently decodable, so the frame is marked a keyframe only when it starts a group
 	/// (see [`Producer::needs_keyframe`](crate::container::Producer::needs_keyframe)); otherwise it
-	/// extends the current group. The caller bounds groups via [`cut`](Self::cut) / [`seek`](Self::seek).
+	/// extends the current group. The caller bounds groups via [`cut`](Self::cut).
 	pub fn decode<B: moq_net::IntoBytes>(&mut self, frame: B, pts: Option<Timestamp>) -> crate::Result<()> {
 		self.write(frame.into_bytes(), pts).map(|_| ())
 	}
@@ -267,6 +275,18 @@ mod tests {
 		// MPEG-2 at 24 kHz: 576 samples.
 		assert_eq!(micros([0xFF, 0xF3, 0x94, 0x44]), 24_000);
 		assert_eq!(duration(&[0xFF, 0xFD, 0x90, 0x44]), None, "a Layer II frame");
+	}
+
+	#[test]
+	fn frame_len_follows_the_bitrate_rate_and_padding() {
+		// MPEG-1, 128 kbps, 44.1 kHz: 144 * 128000 / 44100 = 417, plus a padding slot.
+		assert_eq!(frame_len(&[0xFF, 0xFB, 0x90, 0x44]), Some(417));
+		assert_eq!(frame_len(&[0xFF, 0xFB, 0x92, 0x44]), Some(418));
+		// MPEG-2, 80 kbps, 24 kHz: 72 * 80000 / 24000 = 240.
+		assert_eq!(frame_len(&[0xFF, 0xF3, 0x94, 0x44]), Some(240));
+		// Free format, and a Layer II header.
+		assert_eq!(frame_len(&[0xFF, 0xFB, 0x04, 0x44]), None);
+		assert_eq!(frame_len(&[0xFF, 0xFD, 0x90, 0x44]), None);
 	}
 
 	#[test]

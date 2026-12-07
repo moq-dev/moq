@@ -35,14 +35,14 @@ struct Wire {
 /// The broadcast's one continuous clock, advertised at the catalog root.
 ///
 /// [`wall`](Self::wall) is the wall-clock time of PTS zero since the moq epoch
-/// ([`moq_net::time::EPOCH`], 2020-01-01). Its embedded timescale is serialized beside it as
+/// ([`moq_net::clock::EPOCH`], 2020-01-01). Its embedded timescale is serialized beside it as
 /// `{ wall, timescale }`, preserving the catalog wire shape while keeping the pair inseparable in
 /// Rust. Every media track and every HLS record refer to this mapping after timescale conversion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Clock {
-	/// The wall-clock time of PTS zero since the moq epoch.
-	pub wall: moq_net::Timestamp,
+	// Private so every value passes `new`'s range and timescale checks.
+	wall: moq_net::Timestamp,
 }
 
 impl Clock {
@@ -62,6 +62,11 @@ impl Clock {
 			return Err(crate::Error::InvalidTimescale(scale.as_u64()));
 		}
 		Ok(Self { wall })
+	}
+
+	/// The wall-clock time of PTS zero since the moq epoch.
+	pub fn wall(&self) -> moq_net::Timestamp {
+		self.wall
 	}
 
 	/// The wall-clock time of `pts` under this fixed mapping.
@@ -92,7 +97,7 @@ impl Clock {
 		let nanos = (num % den).checked_mul(1_000_000_000).ok_or_else(overflow)? / den;
 		let since_moq_epoch = std::time::Duration::new(secs, nanos as u32);
 		// A catalog can name a wall beyond the clock's nanosecond range.
-		moq_net::time::EPOCH.checked_add(since_moq_epoch).ok_or_else(overflow)
+		moq_net::clock::EPOCH.checked_add(since_moq_epoch).ok_or_else(overflow)
 	}
 }
 
@@ -132,7 +137,7 @@ mod test {
 	#[test]
 	fn defaults_timescale_to_micros() {
 		let decoded: Clock = serde_json::from_str(r#"{"wall":1000}"#).unwrap();
-		assert_eq!(decoded.wall, moq_net::Timestamp::from_micros(1000).unwrap());
+		assert_eq!(decoded.wall(), moq_net::Timestamp::from_micros(1000).unwrap());
 		assert_eq!(
 			serde_json::to_string(&decoded).unwrap(),
 			r#"{"wall":1000,"timescale":1000000}"#
@@ -190,13 +195,13 @@ mod test {
 	#[test]
 	fn wall_clock_converts_across_timescales() {
 		let clock = Clock::new(moq_net::Timestamp::from_micros(1_000_000).unwrap()).unwrap();
-		let epoch = moq_net::time::EPOCH + std::time::Duration::from_millis(1_000);
+		let epoch = moq_net::clock::EPOCH + std::time::Duration::from_millis(1_000);
 		assert_eq!(
 			clock.wall_clock(moq_net::Timestamp::from_millis(0).unwrap()).unwrap(),
 			epoch
 		);
 
-		let second = moq_net::time::EPOCH + std::time::Duration::from_millis(2_000);
+		let second = moq_net::clock::EPOCH + std::time::Duration::from_millis(2_000);
 		assert_eq!(
 			clock
 				.wall_clock(moq_net::Timestamp::from_millis(1000).unwrap())
@@ -220,7 +225,7 @@ mod test {
 	/// Regression: the result was floored to the millisecond, dropping the sub-millisecond part.
 	#[test]
 	fn wall_clock_keeps_sub_millisecond_precision() {
-		let moq_epoch = moq_net::time::EPOCH;
+		let moq_epoch = moq_net::clock::EPOCH;
 		let micros = |v| moq_net::Timestamp::from_micros(v).unwrap();
 		let nanos = std::time::Duration::from_nanos;
 

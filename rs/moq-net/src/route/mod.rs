@@ -28,8 +28,8 @@ use crate::Path;
 
 pub(crate) use node::Node;
 #[cfg(feature = "async")]
-pub(crate) use prefix::{ancestors, heads, within};
-pub(crate) use relay::NodeId;
+pub(crate) use prefix::{ancestors, heads, within, within_any, within_set};
+pub(crate) use relay::NodeName;
 
 /// A claim's attributes as the router carries them down a stream.
 pub(crate) trait Item: Clone + Eq + fmt::Debug {
@@ -147,10 +147,6 @@ pub(crate) struct Event<A, K = Id> {
 	pub claim: Path,
 	pub kind: Kind,
 	pub item: A,
-	/// How many times this node forgot this claim, by collecting or retiring
-	/// it, before this event: fixtures excuse a stale replay only after one.
-	#[cfg(test)]
-	pub forgot: u32,
 }
 
 /// A refused input.

@@ -305,7 +305,7 @@ fn picture(yuv: &impl YUVSource, timestamp: Timestamp) -> Result<Frame, Error> {
 		uv_stride,
 		crate::Size::new(width as u32, height as u32),
 	)?;
-	Ok(Frame::new(Surface::I420(frame), timestamp))
+	Ok(Frame::new(timestamp, Surface::I420(frame)))
 }
 
 impl Backend for Openh264 {
@@ -567,14 +567,14 @@ mod tests {
 	/// A Main stream whose SPS rules reordering out comes out picture by
 	/// picture, as a Baseline one does, though openh264 itself would hold each
 	/// picture until the next: libx264's with picture order count type 2, and
-	/// moq-vaapi's with type 0 and a VUI that bounds reordering at 0 frames.
+	/// kodecs-vaapi's with type 0 and a VUI that bounds reordering at 0 frames.
 	/// The pictures are the ones openh264 decodes from the stream as it is.
 	#[test]
 	fn a_main_stream_without_reordering_is_not_held_back() {
 		for (name, stream) in [
 			("libx264", &include_bytes!("../test_data/main_64x64_yellow_5f.h264")[..]),
 			(
-				"moq-vaapi",
+				"kodecs-vaapi",
 				&include_bytes!("../test_data/main_poc0_64x64_pattern_5f.h264")[..],
 			),
 		] {

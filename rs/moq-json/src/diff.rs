@@ -303,7 +303,7 @@ fn entries(differ: Differ<'_>, memo: &mut Memo) -> Result<Node, Error> {
 				// Checked first, since a parse keeps the last of a repeated key where the value diff
 				// refuses it.
 				let value = &new[key_end + 1..end];
-				crate::strict::check(value, check).map_err(|err| Error(err.to_string()))?;
+				crate::strict::check(value, &mut check.borrow_mut()).map_err(|err| Error(err.to_string()))?;
 				let value: Value = serde_json::from_slice(value).map_err(|err| Error(err.to_string()))?;
 				let (child, existed) = differ.child(&key);
 				(value.serialize(child)?, existed)
@@ -503,7 +503,7 @@ fn replace(new: &[u8], patch: &mut Vec<u8>, forced: &mut bool, check: &RefCell<c
 	match new {
 		b"null" => *forced = true,
 		[b'{', ..] if new.windows(4).any(|window| window == b"null") => return None,
-		[b'{' | b'[', ..] if crate::strict::check(new, check).is_err() => return None,
+		[b'{' | b'[', ..] if crate::strict::check(new, &mut check.borrow_mut()).is_err() => return None,
 		_ => {}
 	}
 	patch.extend_from_slice(new);

@@ -125,7 +125,7 @@ class ReportTest(unittest.TestCase):
             "nextest-1.xml",
             [
                 (
-                    "moq-congestion",
+                    "kongest",
                     "bbr3::bench::benchmark_per_packet",
                     "\nrunning 1 test\nstate,size_bytes\npacket,40\n"
                     "steady,flight,cpu_ns,peak_bytes\nfalse,16,3170,1336\n"
@@ -134,7 +134,7 @@ class ReportTest(unittest.TestCase):
                 ),
                 # Another controller's benchmark, named alike in the same package.
                 (
-                    "moq-congestion",
+                    "kongest",
                     "gcc::bench::benchmark_per_packet",
                     "steady,flight,cpu_ns\nfalse,16,2210\n",
                 ),
@@ -160,14 +160,14 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(
             [(entry["name"], entry["unit"], entry["value"]) for entry in entries],
             [
-                ("rust-test/moq-congestion/bbr3/bench/benchmark_per_packet/state=packet/size_bytes", "bytes", 40),
-                ("rust-test/moq-congestion/bbr3/bench/benchmark_per_packet/steady=false/flight=16/cpu_ns", "ns", 3170),
+                ("rust-test/kongest/bbr3/bench/benchmark_per_packet/state=packet/size_bytes", "bytes", 40),
+                ("rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=false/flight=16/cpu_ns", "ns", 3170),
                 (
-                    "rust-test/moq-congestion/bbr3/bench/benchmark_per_packet/steady=false/flight=16/peak_bytes",
+                    "rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=false/flight=16/peak_bytes",
                     "bytes",
                     1336,
                 ),
-                ("rust-test/moq-congestion/gcc/bench/benchmark_per_packet/steady=false/flight=16/cpu_ns", "ns", 2210),
+                ("rust-test/kongest/gcc/bench/benchmark_per_packet/steady=false/flight=16/cpu_ns", "ns", 2210),
                 (
                     "rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/mib_per_s",
                     "MiB/s",
@@ -259,6 +259,35 @@ class ReportTest(unittest.TestCase):
                 {"name": "size/release/moq-relay/moq-relay.tar.gz", "unit": "bytes", "value": 900},
             ],
         )
+
+    def test_video_quality_records_each_rows_grade(self):
+        (self.root / "rows.json").write_text(
+            json.dumps(
+                {
+                    "rows": {
+                        "encode/openh264/zoom": {"vmaf_mean": 76.05, "vmaf_min": 68.64, "pop_ratio": 12.6},
+                        "transcode/openh264/zoom/240p": {"vmaf_mean": 39.7, "vmaf_min": 34.2, "pop_ratio": 1.28},
+                    }
+                }
+            )
+        )
+        entries = report.video_quality(self.root)
+        self.assertEqual(
+            entries[:3],
+            [
+                {"name": "video-quality/encode/openh264/zoom/pop_ratio", "unit": "x", "value": 12.6},
+                {"name": "video-quality/encode/openh264/zoom/vmaf_mean", "unit": "vmaf", "value": 76.05},
+                {"name": "video-quality/encode/openh264/zoom/vmaf_min", "unit": "vmaf", "value": 68.64},
+            ],
+        )
+        # A row's three columns are one Kixel Quest benchmark, VMAF bigger and pops smaller is better.
+        metrics = json.loads(report.kixel(entries, {}))
+        self.assertEqual(
+            metrics["samples"][0]["metrics"]["video-quality/encode/openh264/zoom"],
+            {"pop_ratio": {"value": 12.6}, "vmaf_mean": {"value": 76.05}, "vmaf_min": {"value": 68.64}},
+        )
+        self.assertIn("vmaf", report.BIGGER)
+        self.assertIn("x", report.SMALLER)
 
     def test_criterion_requires_fresh_measured_estimates(self):
         run = self.root / "runs" / "one"
@@ -502,6 +531,18 @@ class ReportTest(unittest.TestCase):
     def rows(self, commit=None):
         page = report.regressions(self.root, commit, now=START + 31 * DAY)
         return page, dict(re.findall(r'<tr><td>([^<]*)<td>[^<]*<td>[^<]*<td class="(\w*)">', page))
+
+    def test_moved_series_keep_their_history(self):
+        self.history(
+            "costs",
+            [
+                ("c1", 1, {"bench-rust-extra/rust/auth/verify": 100, "bench-rust-extra/rust/extra/x": 5}),
+                ("c2", 2, {"bench-rust-standalone/rust/auth/verify": 101, "bench-rust-extra/rust/extra/x": 6}),
+            ],
+        )
+        series = report.history(self.root)
+        self.assertEqual([point["value"] for point in series["bench-rust-standalone/rust/auth/verify"]], [100, 101])
+        self.assertEqual(sorted(series), ["bench-rust-extra/rust/extra/x", "bench-rust-standalone/rust/auth/verify"])
 
     def test_flags_beyond_each_series_noise(self):
         steady = [100, 101, 99, 100, 102, 98, 100]

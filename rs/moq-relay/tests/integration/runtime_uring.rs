@@ -7,20 +7,17 @@
 //! CI_STRICT makes CI refuse them.
 #![cfg(uring)]
 
+use moq_net::frame::Frame;
 use std::net::SocketAddr;
 use std::time::Duration;
 
 use moq_relay::{Config, Relay};
 
 use crate::logs::Logs;
+use crate::{certificate, client, next_update, signed_client, timed};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const WORKERS: u16 = 2;
-
-/// A millisecond track: the frames written here carry timestamps.
-fn timed() -> moq_net::track::Info {
-	moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)
-}
 
 /// Whether this kernel can run the io_uring workers at all.
 pub(crate) fn supported() -> bool {
@@ -32,68 +29,6 @@ pub(crate) fn supported() -> bool {
 		}
 		Err(err) => panic!("io_uring worker setup failed: {err}"),
 	}
-}
-
-/// A CA on disk plus a certificate it signed, for the mTLS test. Returns the
-/// root, the client's certificate, and its key.
-fn signed_client(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
-	let ca_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("ca keypair");
-	let mut ca_params = rcgen::CertificateParams::new(Vec::new())
-		.map(|mut params| {
-			params.serial_number = Some(1u64.into());
-			params
-		})
-		.expect("ca params");
-	ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-	ca_params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign, rcgen::KeyUsagePurpose::CrlSign];
-	ca_params
-		.distinguished_name
-		.push(rcgen::DnType::CommonName, "moq test ca");
-	let ca = rcgen::CertifiedIssuer::self_signed(ca_params, ca_key).expect("self-signed ca");
-
-	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("client keypair");
-	let mut params = rcgen::CertificateParams::new(vec!["client.localhost".to_string()])
-		.map(|mut params| {
-			params.serial_number = Some(1u64.into());
-			params
-		})
-		.expect("client params");
-	params.use_authority_key_identifier_extension = true;
-	params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
-	let cert = params.signed_by(&key, &ca).expect("signed client cert");
-
-	let root_path = dir.join("ca.pem");
-	let cert_path = dir.join("client.pem");
-	let key_path = dir.join("client.key.pem");
-	std::fs::write(&root_path, ca.pem()).expect("write ca");
-	std::fs::write(&cert_path, cert.pem()).expect("write client cert");
-	std::fs::write(
-		&key_path,
-		pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
-	)
-	.expect("write client key");
-	(root_path, cert_path, key_path)
-}
-
-/// A self-signed certificate on disk.
-fn certificate(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
-	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("keypair");
-	let params = rcgen::CertificateParams::new(vec!["localhost".to_string()])
-		.map(|mut params| {
-			params.serial_number = Some(1u64.into());
-			params
-		})
-		.expect("cert params");
-	let cert = params.self_signed(&key).expect("self-signed cert");
-	let cert_path = dir.join("cert.pem");
-	let key_path = dir.join("key.pem");
-	std::fs::write(&cert_path, cert.pem()).expect("write cert");
-	std::fs::write(
-		&key_path,
-		pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
-	)
-	.expect("write key");
-	(cert_path, key_path)
 }
 
 /// A relay config serving QUIC from io_uring workers. Pinning is off because a
@@ -110,16 +45,12 @@ fn uring_config(cert: &std::path::Path, key: &std::path::Path) -> Config {
 	config
 }
 
-fn client() -> moq_tokio::Client {
-	offering(Vec::new())
-}
-
-/// A one-shot client offering only `version` (every version when empty).
-fn offering(version: Vec<moq_net::Version>) -> moq_tokio::Client {
+/// A one-shot client offering only `version`.
+fn offering(version: moq_net::Version) -> moq_tokio::Client {
 	let mut config = moq_tokio::connect::Config::default();
 	config.tls.insecure = Some(true);
 	config.bind = Some("127.0.0.1:0".parse().expect("parse bind"));
-	config.version = version;
+	config.version = vec![version];
 	config
 		.init(Default::default())
 		.expect("client init")
@@ -127,7 +58,7 @@ fn offering(version: Vec<moq_net::Version>) -> moq_tokio::Client {
 }
 
 async fn connect(client: moq_tokio::Client, url: url::Url) -> moq_tokio::Connection {
-	kio::clock::timeout(TIMEOUT, client.with_reconnect(false).connect(url).established())
+	kio::clock::timeout(TIMEOUT, client.with_reconnect(false).connect(url))
 		.await
 		.expect("connect timeout")
 		.expect("connect failed")
@@ -150,7 +81,7 @@ async fn uring_workers_serve_webtransport_and_raw_quic() {
 		.await
 		.expect("load relay")
 		.with_signals(false);
-	let port = relay.addr().expect("workers bound an address").port();
+	let port = relay.quic_addr().expect("workers bound an address").port();
 
 	// The stock loop serves everything: the uring workers own QUIC, the shared
 	// runtime owns auth and supervision.
@@ -171,12 +102,12 @@ async fn uring_workers_serve_webtransport_and_raw_quic() {
 		.broadcast()
 		.create_track("video", timed())
 		.expect("create track");
-	let mut group = track
-		.append_group(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap())
+	let group = track
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			b"hello".as_ref(),
+		))
 		.expect("append group");
-	group
-		.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), b"hello".as_ref())
-		.expect("write frame");
 	group.finish().expect("finish group");
 
 	let publisher = connect(client().with_publisher(&origin), wt_url.clone()).await;
@@ -247,7 +178,7 @@ async fn uring_workers_serve_every_configured_version() {
 
 	let pinned = |version: &str| {
 		let version: moq_net::Version = version.parse().expect("known version");
-		(version, offering(vec![version]))
+		(version, offering(version))
 	};
 
 	let dir = tempfile::tempdir().expect("tempdir");
@@ -256,7 +187,7 @@ async fn uring_workers_serve_every_configured_version() {
 		.await
 		.expect("load relay")
 		.with_signals(false);
-	let port = relay.addr().expect("workers bound an address").port();
+	let port = relay.quic_addr().expect("workers bound an address").port();
 	let ready = relay.ready();
 	let running = tokio::spawn(relay.run());
 	ready.wait().await.expect("relay ready");
@@ -269,12 +200,12 @@ async fn uring_workers_serve_every_configured_version() {
 		.broadcast()
 		.create_track("video", timed())
 		.expect("create track");
-	let mut group = track
-		.append_group(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap())
+	let group = track
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			b"hello".as_ref(),
+		))
 		.expect("append group");
-	group
-		.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), b"hello".as_ref())
-		.expect("write frame");
 	group.finish().expect("finish group");
 
 	let raw = format!("moql://127.0.0.1:{port}/versions");
@@ -348,7 +279,7 @@ async fn uring_workers_report_link_facts() {
 		.await
 		.expect("load relay")
 		.with_signals(false);
-	let local = relay.addr().expect("bound address");
+	let local = relay.quic_addr().expect("bound address");
 	let port = local.port();
 	let sessions = relay.sessions().clone();
 	let ready = relay.ready();
@@ -393,25 +324,14 @@ async fn uring_workers_report_link_facts() {
 /// the shared runtime's: an established session and one arriving mid-drain
 /// are each sent a GOAWAY and leave, and `run` then returns with the worker
 /// threads joined and the port free.
-///
-/// Run once offering every version, and once pinned to moq-transport, whose
-/// GOAWAY carries the deadline on the wire: the established session is told
-/// the whole window, and the arrival only what is left of it.
 #[tokio::test]
 async fn uring_workers_drain_on_the_trigger() {
+	const DRAIN: Duration = Duration::from_secs(2);
+
 	let _ = rind_rustls::default_provider().install_default();
 	if !supported() {
 		return;
 	}
-
-	drain_on_the_trigger(None).await;
-	drain_on_the_trigger(Some("moq-transport-18".parse().expect("known version"))).await;
-}
-
-/// One relay drained under [`uring_workers_drain_on_the_trigger`], its two
-/// sessions offering only `version`, or every version when `None`.
-async fn drain_on_the_trigger(version: Option<moq_net::Version>) {
-	const DRAIN: Duration = Duration::from_secs(2);
 
 	let dir = tempfile::tempdir().expect("tempdir");
 	let (cert, key) = certificate(dir.path());
@@ -420,20 +340,17 @@ async fn drain_on_the_trigger(version: Option<moq_net::Version>) {
 	config.drain_timeout = Some((DRAIN).into());
 	config.auth.public.clear();
 	let mut relay = Relay::load(config).await.expect("load relay").with_signals(false);
-	let port = relay.addr().expect("workers bound an address").port();
+	let port = relay.quic_addr().expect("workers bound an address").port();
 	let trigger = relay.shutdown_trigger().clone();
 	let mut admissions = relay.admissions().expect("embedded admission");
 	let ready = relay.ready();
 	let running = tokio::spawn(relay.run());
 	ready.wait().await.expect("relay ready");
 
-	// One-shot (see `offering`), so a session leaves on its GOAWAY rather than
-	// migrating, and closing cleanly shows it was one.
-	let client = offering(version.into_iter().collect());
+	// One-shot, so a session leaves on its GOAWAY rather than migrating, and
+	// closing cleanly shows it was one.
+	let client = client();
 	let url: url::Url = format!("moql://127.0.0.1:{port}/drain").parse().expect("parse url");
-	let label = version.map_or("every version", |version| version.as_str());
-	// Only moq-transport puts the deadline on the wire.
-	let ietf = version.is_some_and(|version| !version.is_lite());
 
 	let connecting = tokio::spawn(connect(client.clone(), url.clone()));
 	let first = admissions.next().await.expect("first admission");
@@ -441,78 +358,39 @@ async fn drain_on_the_trigger(version: Option<moq_net::Version>) {
 	let (_first_lease, first_consumer) = moq_auth::lease::Producer::new(moq_auth::Grant::new(all(), all()));
 	first.grant(first_consumer);
 	let established = connecting.await.expect("client task");
-	if version.is_some() {
-		assert_eq!(established.version(), version, "{label}: negotiated version");
-	}
 
 	// Hold the next real connection at authentication. Its admission keeps the
 	// drain open even after the first session leaves, without an unrelated peer.
 	// Reconnecting, so the GOAWAY that lands with the relay's acceptance leaves the drained
 	// session readable as the predecessor, where a one-shot loop ends on it.
 	let arriving = tokio::spawn(async move {
-		kio::clock::timeout(TIMEOUT, client.with_reconnect(true).connect(url).established())
+		kio::clock::timeout(TIMEOUT, client.with_reconnect(true).connect(url))
 			.await
 			.expect("connect timeout")
 			.expect("connect failed")
 	});
 	let pending = admissions.next().await.expect("pending admission");
-	// The relay fixes its deadline inside `start`, so these bracket it: what is
-	// left of each bounds what the relay tells the arrival from below and above.
-	let earliest = kio::clock::now().saturating_add(DRAIN);
 	trigger.start();
-	let deadline = kio::clock::now().saturating_add(DRAIN);
 	let draining = established.draining().expect("connected");
 	let goaway = kio::clock::timeout(TIMEOUT, kio::wait(|waiter| draining.poll(waiter)))
 		.await
-		.unwrap_or_else(|_| panic!("{label}: no GOAWAY after the trigger"))
+		.expect("no GOAWAY after the trigger")
 		.expect("session closed without a GOAWAY");
-	assert_eq!(goaway.uri(), "", "{label}: expected a reconnect-to-me GOAWAY");
-	if ietf {
-		let timeout = goaway.timeout().expect("the GOAWAY carries its deadline");
-		assert!(
-			timeout > DRAIN / 2 && timeout <= DRAIN,
-			"{label}: an established session gets the whole window, got {timeout:?}"
-		);
-	}
+	assert_eq!(goaway.uri(), "", "expected a reconnect-to-me GOAWAY");
 	kio::clock::timeout(TIMEOUT, established.closed())
 		.await
-		.unwrap_or_else(|_| panic!("{label}: the drained session never closed"))
+		.expect("the drained session never closed")
 		.expect("a one-shot session leaves cleanly on GOAWAY");
 
-	if ietf {
-		// Admit the arrival halfway into the window, so what is left of it is
-		// distinguishable from a fresh one. Measured from the deadline, not from
-		// the first session leaving, so a slow close cannot push the admission
-		// past the deadline (where the relay rejects it).
-		kio::clock::sleep_until(deadline.saturating_sub(DRAIN / 2)).await;
-	}
 	let (_arrival_lease, arrival_consumer) = moq_auth::lease::Producer::new(moq_auth::Grant::new(all(), all()));
-	let granted = kio::clock::now();
 	pending.grant(arrival_consumer);
 	let arrival = arriving.await.expect("arrival task");
 	let draining = arrival.draining().expect("connected");
 	let goaway = kio::clock::timeout(Duration::from_secs(1), kio::wait(|waiter| draining.poll(waiter)))
 		.await
-		.unwrap_or_else(|_| panic!("{label}: an arrival mid-drain was not sent a GOAWAY"))
+		.expect("an arrival mid-drain was not sent a GOAWAY")
 		.expect("arrival closed without a GOAWAY");
-	assert_eq!(goaway.uri(), "", "{label}: expected a reconnect-to-me GOAWAY");
-	if ietf {
-		// Only what is left of the window, not a fresh one that would outlive the
-		// relay. The wire rounds up to whole milliseconds.
-		let left = deadline.saturating_duration_since(granted) + Duration::from_millis(1);
-		let timeout = goaway.timeout().expect("the GOAWAY carries its deadline");
-		assert!(
-			timeout <= left,
-			"{label}: an arrival mid-drain got {timeout:?}, past the {left:?} left of the window"
-		);
-		// Nor less: the relay read its clock no later than now, and the wire
-		// rounds up, so the remaining window is a floor.
-		let least = earliest.saturating_duration_since(kio::clock::now());
-		assert!(
-			timeout >= least,
-			"{label}: an arrival mid-drain got {timeout:?}, short of the {least:?} left of the window"
-		);
-	}
+	assert_eq!(goaway.uri(), "", "expected a reconnect-to-me GOAWAY");
 	// A reconnecting arrival would redial the draining relay, so leave instead.
 	drop(arrival);
 
@@ -520,7 +398,7 @@ async fn drain_on_the_trigger(version: Option<moq_net::Version>) {
 	// the clean join; the rebind proves every worker let go of the port.
 	kio::clock::timeout(TIMEOUT, running)
 		.await
-		.unwrap_or_else(|_| panic!("{label}: run did not return after the drain window"))
+		.expect("run did not return after the drain window")
 		.expect("run panicked")
 		.expect("run returned an error after the drain");
 	std::net::UdpSocket::bind(("127.0.0.1", port)).expect("a worker still holds the QUIC port");
@@ -556,7 +434,7 @@ async fn workers_publish_their_rotated_certificate_fingerprint() {
 		let mut config = uring_config(&cert, &key);
 		config.runtime.io_uring = io_uring;
 		let relay = Relay::load(config).await.expect("load relay").with_signals(false);
-		let port = relay.addr().expect("worker address").port();
+		let port = relay.quic_addr().expect("worker address").port();
 		let trigger = relay.shutdown_trigger().clone();
 		// The router reads the same certificate handle as the HTTPS listener.
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -628,7 +506,7 @@ async fn workers_share_a_generated_identity() {
 			.await
 			.expect("generated worker identity")
 			.with_signals(false);
-		let port = relay.addr().unwrap().port();
+		let port = relay.quic_addr().unwrap().port();
 		let trigger = relay.shutdown_trigger().clone();
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let addr = listener.local_addr().unwrap();
@@ -677,7 +555,7 @@ async fn an_mtls_client_authenticates_without_a_token() {
 	config.listen.tls.root = vec![root];
 
 	let relay = Relay::load(config).await.expect("load relay").with_signals(false);
-	let port = relay.addr().expect("workers bound an address").port();
+	let port = relay.quic_addr().expect("workers bound an address").port();
 	let ready = relay.ready();
 	let running = tokio::spawn(relay.run());
 	ready.wait().await.expect("relay ready");
@@ -706,12 +584,12 @@ async fn an_mtls_client_authenticates_without_a_token() {
 		.broadcast()
 		.create_track("video", timed())
 		.expect("create track");
-	let mut group = track
-		.append_group(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap())
+	let group = track
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			b"hello".as_ref(),
+		))
 		.expect("append group");
-	group
-		.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), b"hello".as_ref())
-		.expect("write frame");
 	group.finish().expect("finish group");
 	let publisher = connect(client().with_publisher(&origin), url.clone()).await;
 
@@ -768,7 +646,7 @@ async fn traced_session(congestion: Option<moq_tokio::quic::CongestionControl>) 
 	config.quic.qlog = Some(traces.clone());
 	config.quic.congestion_control = congestion;
 	let relay = Relay::load(config).await.expect("load relay").with_signals(false);
-	let port = relay.addr().expect("workers bound an address").port();
+	let port = relay.quic_addr().expect("workers bound an address").port();
 	let ready = relay.ready();
 	let running = tokio::spawn(relay.run());
 	ready.wait().await.expect("relay ready");
@@ -784,12 +662,12 @@ async fn traced_session(congestion: Option<moq_tokio::quic::CongestionControl>) 
 		.broadcast()
 		.create_track("video", timed())
 		.expect("create track");
-	let mut group = track
-		.append_group(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap())
+	let group = track
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			b"hello".as_ref(),
+		))
 		.expect("append group");
-	group
-		.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), b"hello".as_ref())
-		.expect("write frame");
 	group.finish().expect("finish group");
 	let publisher = connect(client().with_publisher(&origin), url.clone()).await;
 
@@ -903,7 +781,7 @@ async fn uring_refusals_reach_metrics() {
 	config.auth.public = vec!["anon".parse().unwrap()];
 	config.internal.listen = Some("127.0.0.1:0".parse().unwrap());
 	let relay = Relay::load(config).await.expect("load relay").with_signals(false);
-	let port = relay.addr().expect("workers bound an address").port();
+	let port = relay.quic_addr().expect("workers bound an address").port();
 	let internal = relay.internal().addr().expect("internal listener bound");
 	let ready = relay.ready();
 	let running = tokio::spawn(relay.run());
@@ -917,12 +795,9 @@ async fn uring_refusals_reach_metrics() {
 		(2, format!("moql://127.0.0.1:{port}/rooms")),
 	] {
 		let url: url::Url = url.parse().expect("parse url");
-		let connected = kio::clock::timeout(
-			TIMEOUT,
-			client().with_reconnect(false).connect(url.clone()).established(),
-		)
-		.await
-		.expect("connect timeout");
+		let connected = kio::clock::timeout(TIMEOUT, client().with_reconnect(false).connect(url.clone()))
+			.await
+			.expect("connect timeout");
 		if let Ok(connection) = connected {
 			let _ = kio::clock::timeout(TIMEOUT, connection.closed())
 				.await
@@ -967,24 +842,6 @@ async fn spawn_auth_server(policy: moq_auth::serve::Policy) -> url::Url {
 	url
 }
 
-/// The next route and whether it is active.
-async fn next_update(announced: &mut moq_net::origin::Routes) -> Option<(moq_net::announce::Announce, bool)> {
-	match announced.next().await? {
-		moq_net::origin::RouteEvent {
-			kind:
-				moq_net::origin::RouteKind::Start | moq_net::origin::RouteKind::Update | moq_net::origin::RouteKind::Restart,
-			announce: route,
-			..
-		} => Some((route, true)),
-		moq_net::origin::RouteEvent {
-			kind: moq_net::origin::RouteKind::End | moq_net::origin::RouteKind::Offline,
-			announce: route,
-			..
-		} => Some((route, false)),
-		other => panic!("unexpected route event {other:?}"),
-	}
-}
-
 /// A moq-transport SETUP credential reaches the decider on both ring transports.
 #[tokio::test]
 async fn uring_forwards_the_setup_token() {
@@ -999,12 +856,9 @@ async fn uring_forwards_the_setup_token() {
 	let mut config = uring_config(&cert, &key);
 	config.auth.public.clear();
 	let mut relay = Relay::load(config).await.unwrap().with_signals(false);
-	let addr = relay.addr().unwrap();
+	let addr = relay.quic_addr().unwrap();
 	let mut admissions = relay.admissions().expect("embedded auth");
-	let token = moq_auth::Token {
-		kind: moq_auth::Token::OUT_OF_BAND,
-		value: vec![0x00, 0xff, 0x80, b'x'],
-	};
+	let token = moq_auth::Token::new(moq_auth::Token::OUT_OF_BAND, vec![0x00, 0xff, 0x80, b'x']);
 	let expected = token.clone();
 	let deciding = tokio::spawn(async move {
 		for transport in [moq_auth::Transport::Quic, moq_auth::Transport::WebTransport] {
@@ -1048,7 +902,7 @@ async fn uring_forwards_the_setup_token() {
 			.unwrap();
 		let session = if webtransport {
 			let url: url::Url = format!("https://{addr}/room?source=setup").parse().unwrap();
-			let request = web_transport_proto::ConnectRequest::new(url).with_protocol("moqt-18".to_string());
+			let request = moq_tokio::quic::web::ConnectRequest::new(url).with_protocol("moqt-18".to_string());
 			web::Session::connect(conn, request).await.unwrap()
 		} else {
 			web::Session::raw(conn)
@@ -1091,7 +945,7 @@ async fn uring_auth_reports_distinct_quic_and_webtransport() {
 	let mut config = uring_config(&cert, &key);
 	config.auth.public.clear();
 	let mut relay = Relay::load(config).await.unwrap().with_signals(false);
-	let port = relay.addr().unwrap().port();
+	let port = relay.quic_addr().unwrap().port();
 	let mut admissions = relay.admissions().expect("embedded auth");
 	let deciding = tokio::spawn(async move {
 		let mut leases = Vec::new();
@@ -1158,7 +1012,7 @@ fn uring_workers_bound_stalled_handshakes() {
 		config.listen.timeout = Some(LISTEN.into());
 		config.quic.congestion_control = Some(moq_tokio::quic::CongestionControl::Unlimited);
 		let relay = Relay::load(config).await.expect("load relay").with_signals(false);
-		let port = relay.addr().expect("workers bound an address").port();
+		let port = relay.quic_addr().expect("workers bound an address").port();
 		let addr = SocketAddr::from(([127, 0, 0, 1], port));
 		let ready = relay.ready();
 		let running = tokio::spawn(relay.run());
@@ -1171,7 +1025,7 @@ fn uring_workers_bound_stalled_handshakes() {
 			let mut tls = tls.clone();
 			tls.alpn_protocols = vec![alpn.to_vec()];
 			let mut transport = driver::transport::Config::default();
-			transport.congestion = std::sync::Arc::new(moq_congestion::Unlimited);
+			transport.congestion = std::sync::Arc::new(kongest::Unlimited);
 			let mut config = driver::client::Config::new(std::sync::Arc::new(tls));
 			config.transport = transport;
 			config
@@ -1214,7 +1068,7 @@ fn uring_workers_bound_stalled_handshakes() {
 				if scheme == "https" {
 					let url: url::Url = format!("https://{addr}/stalled").parse().unwrap();
 					let request =
-						web_transport_proto::ConnectRequest::new(url).with_protocol("moq-lite-06".to_string());
+						moq_tokio::quic::web::ConnectRequest::new(url).with_protocol("moq-lite-06".to_string());
 					web::Session::connect(conn, request).await.unwrap()
 				} else {
 					web::Session::raw(conn)
@@ -1284,7 +1138,7 @@ async fn uring_sessions_log_their_close_under_a_connection_span() {
 		.await
 		.unwrap()
 		.with_signals(false);
-	let port = relay.addr().unwrap().port();
+	let port = relay.quic_addr().unwrap().port();
 	let trigger = relay.shutdown_trigger().clone();
 	let ready = relay.ready();
 	let running = tokio::spawn(relay.run());

@@ -24,7 +24,7 @@ Sites, with recommendations (re-grep each on the head):
   moqsink, so the producer is never asked. The same for `NotPublished` in
   `container/producer.rs`.
 - moq-transcode `choose_source` returns `Err(NoSource)` to mean "wait":
-  return `Result<Option<_>>`.
+  return `Result<Option<_>>`. Also remove the production `StreamError::NotFound` match in `rs/moq-transcode/src/rung.rs:898` (`locate`, turning `NotFound` into `Ok(None)`) and the test and benchmark track-polling loops matching `StreamError::NotFound` in `rs/moq-transcode/benches/ladder.rs:222` and `rs/moq-transcode/src/lib.rs` (folded 2026-12-02 from closed [moq-dev/moq#10329](https://github.com/moq-dev/moq/issues/10329)).
 - moq-hls `import.rs` matches `ResourceRefused`, `Decode`, and
   `PlaylistEnded` beside the existing `err.settled()`: fold them into it, or
   end the import on any error.
@@ -68,7 +68,7 @@ Sites, with recommendations (re-grep each on the head):
 Not here: moq-lite's control streams
 ([control-stream-recv](/quest/m3/control-stream-recv.md)), the moq-json
 stream producer and moqsink ([error-outcomes-rest](/quest/m3/error-outcomes-rest.md)),
-moq-quic's stream errors (reshaped in
+kuic's stream errors (reshaped in
 [moq-dev/moq#9152](https://github.com/moq-dev/moq/pull/9152)), `create_group`'s `Duplicate` (gone since
 [moq-dev/moq#9223](https://github.com/moq-dev/moq/pull/9223), which added
 `claim_group` for racing writers), and

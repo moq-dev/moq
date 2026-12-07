@@ -248,7 +248,7 @@ async fn read_exact(recv: &mut RecvStream, want: usize) -> Result<Bytes, Error> 
 }
 
 /// What `send` answers about the bytes below `offset`, without waiting.
-fn acked(send: &SendStream, offset: &moq_quic::send::Offset) -> Poll<Result<(), Error>> {
+fn acked(send: &SendStream, offset: &kuic::send::Offset) -> Poll<Result<(), Error>> {
 	send.poll_acked(&kio::Waiter::noop(), offset)
 }
 
@@ -340,6 +340,59 @@ impl Transport for Gated {
 	fn poll_close(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
 		self.inner.poll_close(waiter)
 	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn shorter_ping_deadline_wakes_a_flush_blocked_driver() {
+	use moq_net::transport::Liveness;
+
+	let mut config = config(Version::QMux02);
+	config.rtt_interval = None;
+	config.idle_timeout = None;
+	config.limits.ping_interval = Some(Duration::from_secs(30));
+	let gate = Arc::new(Gate::default());
+	let (client, server) = tokio::io::duplex(PIPE);
+	let (client, server) = tokio::join!(
+		Session::connect(
+			Gated {
+				inner: Stream::new(client),
+				gate: gate.clone(),
+			},
+			config.clone(),
+		),
+		Session::accept(Stream::new(server), config)
+	);
+	let client = spawn(client.unwrap());
+	let _server = spawn(server.unwrap());
+	gate.set(true);
+	client
+		.send_datagram(Bytes::from_static(b"blocked"), SendOptions::default())
+		.unwrap();
+	tokio::task::yield_now().await;
+	assert!(
+		gate.flush.lock().unwrap().take().is_some(),
+		"the driver is still flushing"
+	);
+	// Spend the transmit waiter. The next step only flushes and cannot take more records.
+	client
+		.send_datagram(Bytes::from_static(b"queued"), SendOptions::default())
+		.unwrap();
+	tokio::task::yield_now().await;
+	assert!(
+		gate.flush.lock().unwrap().is_some(),
+		"the driver parked without transmit room"
+	);
+
+	let mut limits = kuic::Limits::default();
+	limits.ping_interval = Some(Duration::from_secs(1));
+	client.set_limits(limits).unwrap();
+	let stale = kio::clock::timeout(
+		Duration::from_secs(3),
+		kio::wait(|waiter| client.poll_liveness(waiter, Liveness::Live)),
+	)
+	.await
+	.expect("the shortened deadline wakes the blocked driver");
+	assert_eq!(stale, Liveness::Stale);
 }
 
 /// What the transport only buffered is not yet sent: a stream's bytes and its finish count as
@@ -456,17 +509,17 @@ async fn partial_messages_evict_the_lowest_priority_stream() {
 #[tokio::test(start_paused = true)]
 async fn set_limits_widens_and_refuses_a_rate_cap() {
 	let (_client, server) = pair(config(Version::QMux02), config(Version::QMux02)).await;
-	let mut limits = moq_quic::Limits::default();
+	let mut limits = kuic::Limits::default();
 	limits.receive_window = std::num::NonZeroU64::new(16 << 20);
-	limits.receive_rate = Some(moq_quic::Rate::Unlimited);
-	limits.send_rate = Some(moq_quic::Rate::Unlimited);
+	limits.receive_rate = Some(kuic::Rate::Unlimited);
+	limits.send_rate = Some(kuic::Rate::Unlimited);
 	server.set_limits(limits).expect("unlimited rates");
 	assert_eq!(
 		poll::Session::receive_window(&server).unwrap().connection,
 		std::num::NonZeroU64::new(16 << 20)
 	);
 
-	limits.send_rate = Some(moq_quic::Rate::BytesPerSecond(std::num::NonZeroU64::new(1000).unwrap()));
+	limits.send_rate = Some(kuic::Rate::BytesPerSecond(std::num::NonZeroU64::new(1000).unwrap()));
 	assert!(matches!(server.set_limits(limits), Err(Error::InvalidConfig(_))));
 	limits.send_rate = None;
 	limits.receive_window = std::num::NonZeroU64::new(1024);
@@ -490,25 +543,25 @@ async fn the_transport_widens_the_window() {
 	);
 }
 
-/// A reset seen through a lease frees the stream while the reader still holds it, returning
-/// its stream credit and the connection credit its partial message withheld.
+/// An oversized request after a reset leaves a partial lease readable. Once its
+/// tail is taken, observing the reset returns the stream slot even for a large request.
 #[tokio::test(start_paused = true)]
-async fn a_reset_seen_by_a_lease_frees_the_stream() {
+async fn a_reset_seen_by_a_lease_frees_the_drained_stream() {
 	let mut server = config(Version::QMux02);
 	server.limits.max_streams = std::num::NonZeroU64::new(1);
 	let (client, server) = pair(config(Version::QMux02), server).await;
 
 	let mut first = client.open_uni(SendOptions::default()).await.unwrap();
-	write_all(&mut first, payload(1000, 0)).await;
+	write_all(&mut first, Bytes::from_static(b"hello")).await;
 	let mut recv = server.accept_uni().await.unwrap();
-	assert_eq!(lease(&mut recv, 1000).await.unwrap(), 1000, "a partial message, leased");
+	assert_eq!(lease(&mut recv, 5).await.unwrap(), 5);
+	assert_eq!(read_exact(&mut recv, 2).await.unwrap(), "he");
 	first.reset(3);
-	let err = lease(&mut recv, 2000).await.expect_err("reset");
-	assert!(matches!(err, Error::StreamReset(3)), "{err}");
+	assert!(matches!(lease(&mut recv, 4).await, Err(Error::StreamReset(3))));
+	assert_eq!(read_exact(&mut recv, 3).await.unwrap(), "llo");
+	assert!(matches!(lease(&mut recv, 4).await, Err(Error::StreamReset(3))));
 
-	// Still holding `recv`, the peer gets its stream back.
-	let opening = client.open_uni(SendOptions::default());
-	kio::clock::timeout(Duration::from_secs(1), opening)
+	kio::clock::timeout(Duration::from_secs(1), client.open_uni(SendOptions::default()))
 		.await
 		.expect("credit returned on the reset")
 		.unwrap();
@@ -675,34 +728,13 @@ async fn datagrams_need_records() {
 	));
 }
 
-/// A ping timeout that would expire before the first Pong could return is refused.
-#[tokio::test]
-async fn websocket_ping_needs_room_for_a_pong() {
-	use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
-
-	use crate::transport::WsTransport;
-	use crate::ws::Ping;
-
-	for (interval, timeout) in [(0, 30), (5, 5), (5, 1)] {
-		let (socket, _peer) = tokio::io::duplex(PIPE);
-		let ws = WebSocketStream::from_raw_socket(socket, Role::Client, None).await;
-		let ping = Ping::new(Duration::from_secs(interval), Duration::from_secs(timeout));
-		let result = WsTransport::new(ws, Address::Uri).with_ping(ping);
-		assert!(
-			matches!(result, Err(Error::InvalidConfig(_))),
-			"{interval}s / {timeout}s"
-		);
-	}
-}
-
 /// A sender that never runs out of output still sends its WebSocket Pings, so
 /// a peer that pings nothing and sends nothing back does not let it time out.
 #[tokio::test(start_paused = true)]
 async fn websocket_ping_runs_during_continuous_output() {
 	use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
 
-	use crate::transport::WsTransport;
-	use crate::ws::Ping;
+	use crate::transport::{Ping, WsTransport};
 
 	// The sender's direction drains at 4 KiB per millisecond, far below what it queues
 	let (a, a_relay) = tokio::io::duplex(PIPE);
@@ -726,9 +758,10 @@ async fn websocket_ping_runs_during_continuous_output() {
 	let mut config = config(Version::QMux02);
 	config.rtt_interval = None;
 	config.idle_timeout = None;
-	let a = WsTransport::new(a, Address::Uri)
-		.with_ping(Ping::new(Duration::from_millis(10), Duration::from_millis(500)))
-		.unwrap();
+	let a = WsTransport::new(a, Address::Uri).with_ping(Ping {
+		interval: Duration::from_millis(10),
+		timeout: Some(Duration::from_millis(500)),
+	});
 	let b = WsTransport::new(b, Address::Uri);
 	let sender = spawn(Session::new(a, Side::Client, config.clone()).unwrap());
 	let _receiver = spawn(Session::new(b, Side::Server, config).unwrap());
@@ -761,7 +794,7 @@ async fn an_application_close_is_delivered() {
 
 		for err in [server.closed().await, watcher.closed().await] {
 			assert!(
-				matches!(&err, Error::ConnectionClosed { code: 42, reason } if reason == "bye"),
+				matches!(&err, Error::ApplicationClosed { code: 42, reason } if reason == "bye"),
 				"{version:?}: got {err:?}"
 			);
 		}
@@ -780,7 +813,7 @@ async fn a_close_ends_an_unfinished_read_after_its_data() {
 	client.close(42, "bye");
 	assert!(matches!(
 		server.closed().await,
-		Error::ConnectionClosed { code: 42, .. }
+		Error::ApplicationClosed { code: 42, .. }
 	));
 
 	let mut data = BytesMut::new();
@@ -792,7 +825,7 @@ async fn a_close_ends_an_unfinished_read_after_its_data() {
 		}
 	};
 	assert_eq!(&data[..], b"tail");
-	assert!(matches!(err, Error::ConnectionClosed { code: 42, .. }), "got {err:?}");
+	assert!(matches!(err, Error::ApplicationClosed { code: 42, .. }), "got {err:?}");
 	drop(send);
 }
 
@@ -807,10 +840,13 @@ async fn a_local_close_ends_parked_waits() {
 	assert!(futures_poll_once(&mut reading).await.is_none());
 
 	server.close(42, "bye");
-	assert!(matches!(accepting.await, Err(Error::ConnectionClosed { code: 42, .. })));
+	assert!(matches!(
+		accepting.await,
+		Err(Error::ApplicationClosed { code: 42, .. })
+	));
 	let read = reading.await;
 	assert!(
-		matches!(read, Err(Error::ConnectionClosed { code: 42, .. })),
+		matches!(read, Err(Error::ApplicationClosed { code: 42, .. })),
 		"got {read:?}"
 	);
 }
@@ -820,7 +856,7 @@ async fn dropping_the_last_handle_closes_the_session() {
 	let (client, server) = pair(config(Version::QMux01), config(Version::QMux01)).await;
 	drop(client);
 	let err = server.closed().await;
-	assert!(matches!(err, Error::ConnectionClosed { code: 0, .. }), "got {err:?}");
+	assert!(matches!(err, Error::ApplicationClosed { code: 0, .. }), "got {err:?}");
 }
 
 /// A close stuck behind a peer that stopped reading gives up after [`CLOSE_TIMEOUT`]
@@ -839,7 +875,7 @@ async fn a_close_behind_a_stalled_peer_is_bounded() {
 	let start = kio::clock::now();
 	client.close(5, "stalled");
 	let err = client.closed().await;
-	assert!(matches!(err, Error::ConnectionClosed { code: 5, .. }), "got {err:?}");
+	assert!(matches!(err, Error::ApplicationClosed { code: 5, .. }), "got {err:?}");
 	assert!(
 		start.elapsed() <= CLOSE_TIMEOUT + Duration::from_millis(10),
 		"took {:?}",
@@ -1188,8 +1224,117 @@ async fn an_application_close_drains_the_peer() {
 		raw.shutdown().await.unwrap();
 		let err = session.closed().await;
 		assert!(
-			matches!(err, Error::ConnectionClosed { code: 42, .. }),
+			matches!(err, Error::ApplicationClosed { code: 42, .. }),
 			"{version:?}: got {err:?}"
 		);
 	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn consumed_fin_returns_the_stream_slot() {
+	for together in [true, false] {
+		let mut cfg = config(Version::QMux02);
+		cfg.limits.max_streams = std::num::NonZeroU64::new(1);
+		let (client, server) = pair(config(Version::QMux02), cfg).await;
+		let mut send = client.open_uni(Default::default()).await.unwrap();
+		write_all(&mut send, Bytes::from_static(b"abc")).await;
+		let mut recv = server.accept_uni().await.unwrap();
+		if together {
+			send.finish().unwrap();
+			kio::wait(|waiter| {
+				recv.poll_lease(waiter, 4).map_ok(|mut lease| {
+					assert!(poll::Lease::is_fin(&lease));
+					assert_eq!(lease.copy_to_bytes(3), &b"abc"[..]);
+					poll::Lease::release(lease);
+				})
+			})
+			.await
+			.unwrap();
+		} else {
+			assert_eq!(recv.read_chunk(3).await.unwrap().unwrap(), &b"abc"[..]);
+			send.finish().unwrap();
+		}
+		assert!(recv.read_chunk(1).await.unwrap().is_none());
+		assert_eq!(lease(&mut recv, 1).await.unwrap(), 0);
+		let next = client.open_uni(Default::default()).await.unwrap();
+		drop((recv, next));
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn fin_lease_survives_a_later_reset() {
+	for &version in Version::ALL {
+		let (client, server) = pair(config(version), config(version)).await;
+		let mut send = client.open_uni(Default::default()).await.unwrap();
+		write_all(&mut send, Bytes::from_static(b"abc")).await;
+		send.finish().unwrap();
+		let mut recv = server.accept_uni().await.unwrap();
+		kio::wait(|waiter| {
+			recv.poll_lease(waiter, 4).map_ok(|mut lease| {
+				assert!(poll::Lease::is_fin(&lease));
+				// RESET_STREAM on the first client unidirectional stream, code 7, final size 3.
+				let mut state = server.inner.lock();
+				state
+					.conn
+					.handle_record(Bytes::from_static(&[0x04, 2, 7, 3]), kio::clock::now());
+				assert!(!state.conn.is_closed());
+				drop(state);
+				assert_eq!(lease.copy_to_bytes(1), &b"a"[..]);
+				poll::Lease::release(lease);
+			})
+		})
+		.await
+		.unwrap();
+		assert!(recv.poll_reset(&kio::Waiter::noop()).is_pending());
+		assert_eq!(read_all(&mut recv).await.unwrap(), "bc");
+		assert!(recv.poll_reset(&kio::Waiter::noop()).is_pending());
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn oversized_lease_keeps_the_reset_code_and_reliable_bytes() {
+	let cfg = config(Version::QMux02);
+	let (client, server) = pair(cfg.clone(), cfg).await;
+	let mut send = client.open_uni(Default::default()).await.unwrap();
+	write_all(&mut send, Bytes::from_static(b"abc")).await;
+	let mut recv = server.accept_uni().await.unwrap();
+	send.reset_at(&send.offset(), 7);
+	assert!(matches!(lease(&mut recv, 4).await, Err(Error::StreamReset(7))));
+	assert_eq!(recv.read_chunk(3).await.unwrap().unwrap(), "abc");
+	assert!(matches!(recv.read_chunk(1).await, Err(Error::StreamReset(7))));
+}
+
+/// A paused group only watches for reset. Its unread reliable prefix holds
+/// connection credit until the caller abandons the group.
+#[tokio::test(start_paused = true)]
+async fn abandoning_a_paused_group_returns_its_reliable_prefix_credit() {
+	let window = moq_net::transport::MIN_RECEIVE_WINDOW;
+	let mut cfg = config(Version::QMux02);
+	cfg.limits.receive_window = std::num::NonZeroU64::new(window);
+	cfg.limits.stream_receive_window = std::num::NonZeroU64::new(window);
+	let (client, server) = pair(config(Version::QMux02), cfg).await;
+	let mut group = client.open_uni(Default::default()).await.unwrap();
+	write_all(&mut group, Bytes::from_static(b"group")).await;
+	let mut paused = server.accept_uni().await.unwrap();
+	assert_eq!(lease(&mut paused, 5).await.unwrap(), 5);
+	{
+		let reset = kio::wait(|waiter| paused.poll_reset(waiter));
+		tokio::pin!(reset);
+		assert!(futures_poll_once(&mut reset).await.is_none());
+		group.reset_at(&group.offset(), 7);
+		let err = kio::clock::timeout(Duration::from_secs(1), reset)
+			.await
+			.expect("paused reader notified");
+		assert!(matches!(err, Error::StreamReset(7)));
+	}
+	let mut next = client.open_uni(Default::default()).await.unwrap();
+	let writing = write_all(&mut next, payload(window as usize, 7));
+	tokio::pin!(writing);
+	assert!(futures_poll_once(&mut writing).await.is_none());
+	drop(paused);
+	kio::clock::timeout(Duration::from_secs(1), writing)
+		.await
+		.expect("next group regained credit");
+	let mut recv = server.accept_uni().await.unwrap();
+	assert_eq!(lease(&mut recv, window as usize).await.unwrap(), window as usize);
 }

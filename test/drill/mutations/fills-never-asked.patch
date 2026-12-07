@@ -1,0 +1,37 @@
+# drill: bursts_cross_a_cluster::loopback
+# expect: Unanswered
+#
+# Removes every way a fill asks upstream for an owed group. On lite-07 a fill's
+# owed groups join the upstream subscription's ranges (`RangeFills`), and a group
+# that subscription already accounted for or dropped as stale goes out on a
+# `Recovery` subscription of its own instead. The latest-only subscription
+# accounts for each burst group it passes over, so the edge relay recovers those
+# groups through `Recovery`; with both paths gone, the subscriber's request for a
+# group it skipped never reaches anything that could answer. The live
+# subscription still delivers each burst's newest group, so only the recovery of
+# the groups it skipped is removed.
+diff --git a/rs/moq-net/src/lite/subscriber/fills.rs b/rs/moq-net/src/lite/subscriber/fills.rs
+index 89818d53ed..d12456e4be 100644
+--- a/rs/moq-net/src/lite/subscriber/fills.rs
++++ b/rs/moq-net/src/lite/subscriber/fills.rs
+@@ -381,8 +381,8 @@ impl RangeFills {
+ 		for run in std::mem::take(&mut self.recover).iter() {
+ 			self.recovered.insert(run.clone());
+ 			self.recovering.insert(run.clone());
+-			self.recoveries
+-				.push(Recovery::new(serve, serving, run.clone(), priority));
++			// MUTATION: never open a recovery for an owed group either.
++			let _ = (serve, serving, priority);
+ 		}
+ 		// What a finished recovery did not deliver stands refused.
+ 		let mut done = Vec::new();
+@@ -469,7 +469,8 @@ impl RangeFills {
+ 				};
+ 				for run in asked {
+ 					for gap in waiting.gaps(&run) {
+-						ask.groups.insert(gap);
++						// MUTATION: never ask upstream for an owed group.
++						let _ = gap;
+ 					}
+ 				}
+ 				ask.add(fill);

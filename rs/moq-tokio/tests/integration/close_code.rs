@@ -48,13 +48,13 @@ async fn serve(case: Case) -> Server {
 			tokio::spawn(async move {
 				match case {
 					Case::Reject => {
-						request.reject(moq_net::SessionError::App(CODE)).await.ok();
+						request.reject(moq_net::SessionError::App(CODE));
 					}
 					Case::Abort | Case::AbortThenDrop => {
 						let Ok(session) = request.ok().await else {
 							return;
 						};
-						session.abort(moq_net::Error::App(CODE));
+						session.abort(moq_net::Error::Stream(moq_net::StreamError::App(CODE)));
 						if let Case::Abort = case {
 							// Hold the handle until the test's runtime shuts down.
 							std::future::pending::<()>().await;
@@ -78,7 +78,7 @@ async fn client_error(url: &str, websocket: bool) -> moq_tokio::Error {
 
 	let connection = client.with_reconnect(false).connect(url.parse::<url::Url>().unwrap());
 	kio::clock::timeout(Duration::from_secs(10), async {
-		match connection.established().await {
+		match connection.await {
 			Ok(connection) => connection.closed().await.expect_err("closed without an error"),
 			Err(err) => err,
 		}

@@ -238,22 +238,6 @@ static void *await(result *pending, const char *what)
 	return pending->value;
 }
 
-static void on_state(void *user_data, moq_error *error, moq_connection_state *value)
-{
-	on_value(user_data, error, value);
-}
-
-/* Waits for the state after `state`, which it frees. */
-static moq_connection_state *next_state(moq_session *session, moq_connection_state *state)
-{
-	result changed = {0};
-	moq_task *task = moq_session_state_changed(session, state->revision, on_state, &changed);
-	moq_connection_state *next = await(&changed, "state_changed");
-	moq_task_free(task);
-	moq_connection_state_free(state);
-	return next;
-}
-
 static void on_announce(void *user_data, moq_error *error, moq_announce_event *value)
 {
 	on_value(user_data, error, value);
@@ -412,14 +396,16 @@ int main(void)
 	/* Hidden until its track exists; the route keeps it announced while it is held. */
 	moq_route_options route_options = moq_route_options_default();
 	route_options.hidden = true;
+	moq_identity *camera = NULL;
+	ok(moq_identity_parse("camera", &camera), "parse camera identity");
+	moq_stable_identity stable = {.id = camera, .epoch = 1};
+	route_options.identity = &stable;
 	moq_route *route = NULL;
 	ok(moq_origin_producer_route(origin, "probe", &route_options, &route), "route");
 	moq_broadcast_producer *broadcast = moq_route_broadcast(route);
 	moq_identity *identity = moq_route_identity(route);
-	CHECK(identity && !moq_identity_is_minted(identity));
-	char *text = moq_identity_text(identity);
-	CHECK(text && text[0] != '\0');
-	moq_string_free(text);
+	CHECK(identity && moq_identity_eq(identity, camera));
+	moq_identity_free(camera);
 	moq_identity_free(identity);
 	moq_track_info info = moq_track_info_default();
 	info.timescale.has_value = true;
@@ -429,7 +415,7 @@ int main(void)
 	ok(moq_route_announce(route), "announce");
 
 	const char *generate[] = {"localhost"};
-	const char *versions[] = {"moq-lite-07-wip"};
+	const char *versions[] = {"moq-lite-07"};
 	moq_server_config server_config = moq_server_config_default();
 	server_config.bind = "127.0.0.1:0";
 	server_config.versions.data = versions;
@@ -549,8 +535,8 @@ int main(void)
 	moq_route_free(route);
 	moq_origin_producer_free(origin);
 
-	/* A first dial that fails still returns the session, whose state ends closed with the
-     * dial's error rather than retrying; the server is gone, so the dial fails. */
+	/* A first dial that fails ends the connect with its error rather than retrying; the server
+     * is gone, so the dial fails. */
 	moq_client_config retry_config = moq_client_config_default();
 	retry_config.timeout.has_value = true;
 	retry_config.timeout.value = 100000000; /* 100ms */
@@ -560,18 +546,14 @@ int main(void)
 	ok(moq_client_new(&retry_config, &retrying), "client new");
 	result dialing = {0};
 	task = moq_client_connect(retrying, url, on_session, &dialing);
-	moq_session *redialing = await(&dialing, "failing connect");
-	moq_task_free(task);
-	moq_connection_state *state = moq_session_state(redialing);
-	while (state->phase.tag != MOQ_CONNECTION_PHASE_CLOSED) {
-		CHECK(state->phase.tag == MOQ_CONNECTION_PHASE_CONNECTING);
-		state = next_state(redialing, state);
+	if (!pump(&dialing.done, 5000)) {
+		fprintf(stderr, "failing connect timed out\n");
+		abort();
 	}
-	CHECK(state->phase.closed.failure);
-	CHECK(state->phase.closed.failure->tag == MOQ_ERROR_CONNECT);
-	CHECK(state->connects == 0);
-	moq_connection_state_free(state);
-	moq_session_free(redialing);
+	moq_task_free(task);
+	CHECK(dialing.error);
+	CHECK(dialing.error->tag == MOQ_ERROR_CONNECT);
+	moq_error_free(dialing.error);
 	moq_client_free(retrying);
 
 	/* A read whose frame arrives just before shutdown has its callback in flight, so it may run

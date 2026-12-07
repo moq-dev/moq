@@ -58,9 +58,10 @@ class Session:
         A client session resolves when its connection stops for good: it raises the
         terminal error when the connection gave up, and returns normally after a local
         :meth:`cancel`. After :meth:`shutdown`, it waits for the drain and raises
-        delivery failures. Transient drops the reconnect loop rides out
-        do not resolve this; watch :meth:`state_changed` for those. A server-accepted session
-        reports a requested drain's result, otherwise raises the session's close reason."""
+        delivery failures, or raises the cancel's error if :meth:`cancel` came first.
+        Transient drops the reconnect loop rides out do not resolve this; watch
+        :meth:`state_changed` for those. A server-accepted session reports a requested
+        drain's result, otherwise raises the session's close reason."""
         await self._inner.closed()
 
     def state(self) -> ConnectionState:
@@ -82,6 +83,9 @@ class Session:
 
     def shutdown(self) -> None:
         """Request a draining close now; await :meth:`closed` for its result.
+
+        After :meth:`cancel` there is nothing to drain, and :meth:`closed` raises the
+        cancel's error (``Error.Closed`` for code 0, a clean close).
 
         ``moq-lite-05`` and newer wait for the peer to receive finished tails; older
         Lite versions and IETF wait only for transport ACKs.
@@ -159,7 +163,7 @@ class Session:
 class GrantConsumer:
     """Follows the grant a session's peer gave it, returned by :meth:`Session.grants`.
 
-    AUTH is only on ``moq-lite-07-wip``; elsewhere the grant stays ``None``. Iterate
+    AUTH is only on ``moq-lite-07``; elsewhere the grant stays ``None``. Iterate
     it for the current grant and then each change, until the session ends::
 
         async for grant in session.grants():
@@ -299,7 +303,7 @@ class Allocator:
 
         Every track producer hands out its ``demand()``. ``max_bps`` is a
         ceiling, not a measurement: reserve the most the track can ever send.
-        Drop the reservation to hand the room back.
+        Drop or cancel the reservation to hand the room back.
         """
         return Reservation(self._inner.reserve(demand._inner, max_bps))
 
@@ -320,8 +324,17 @@ class Reservation:
         return self._inner.rate()
 
     def update(self, max_bps: int) -> None:
-        """Change the ceiling, keeping the same claim."""
+        """Change the ceiling, keeping the same claim. Does nothing after :meth:`cancel`."""
         self._inner.update(max_bps)
+
+    def cancel(self) -> None:
+        """Let go of the claim now rather than when this handle is collected. Terminal.
+
+        One from :meth:`Allocator.reserve` returns its slice to the other reservations; a
+        producer's own claim stays the producer's, and only this view of it ends. :meth:`rate`
+        is ``None`` afterward.
+        """
+        self._inner.cancel()
 
 
 class Viewers:
@@ -338,7 +351,7 @@ class Viewers:
 
         ``max_bps`` is a ceiling: what the largest rendition the player would
         switch to needs, not what it is receiving. Drop the viewer once the
-        broadcast stops being watched. Holding one requests the receive
+        broadcast stops being watched, or cancel it. Holding one requests the receive
         estimate, like :meth:`Session.recv_bandwidth`. Raises
         ``moq.Error.OutOfRange``, watching nothing, when the ceilings would sum
         above ``2**53 - 1``.
@@ -372,9 +385,15 @@ class Viewer:
         """Change the ceiling, keeping the same claim.
 
         Raises ``moq.Error.OutOfRange``, keeping the previous ceiling, when the
-        ceilings would sum above ``2**53 - 1``.
+        ceilings would sum above ``2**53 - 1``, and ``moq.Error.Cancelled`` after :meth:`cancel`.
         """
         self._inner.update(max_bps)
+
+    def cancel(self) -> None:
+        """Stop watching now rather than when this handle is collected, returning its slice of
+        the receive estimate to the other viewers. :meth:`rate` is ``None`` afterward. Terminal.
+        """
+        self._inner.cancel()
 
 
 class RateControl:

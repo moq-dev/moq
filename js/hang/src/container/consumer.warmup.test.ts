@@ -2,6 +2,7 @@ import { expect, onTestFinished, spyOn, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { type Group, Time, Track } from "@moq/net";
+import { hooks } from "../../../net/src/internal.ts";
 import { within } from "../subscription.test-util.ts";
 import { Consumer, type Read } from "./consumer.ts";
 import { encodeFrame, Format } from "./legacy.ts";
@@ -16,7 +17,7 @@ function setup(delay = BUDGET, warmup = 0, min = delay, max: number | null = del
 	const installed = clock.install();
 	// Drain the in-memory readers and their continuations without moving time.
 	const flush = () => clock.advance(Duration.ZERO);
-	const track = new Track.Producer("video").accept({ timescale: Time.Timescale.MICRO, maxAge: null });
+	const track = new Track.Producer("video", { timescale: Time.Timescale.MICRO, maxAge: null });
 	if (owed !== undefined) track.requests();
 	// A null max delay sets no subscriber limit; an omitted one is zero.
 	const subscriber = track.subscribe(within(max === null ? null : Duration.millis(max + warmup)));
@@ -64,7 +65,7 @@ function write(group: Group.Producer, timestamp: number) {
 }
 
 function group(track: Track.Producer, sequence: bigint, timestamps: number[]): Group.Producer {
-	const group = track.createGroup(sequence);
+	const group = hooks.createEmpty(track, sequence);
 	for (const timestamp of timestamps) write(group, timestamp);
 	return group;
 }

@@ -36,7 +36,9 @@ pub mod send;
 use self::{recv::Stream as RecvStream, send::Stream as SendStream};
 
 mod error;
-pub use error::{Error, HandshakeError};
+mod message;
+pub use error::{ConnectError, Error, HandshakeError, SettingsError};
+pub use message::{ConnectRequest, ConnectResponse};
 
 /// The frame type WebTransport bidirectional streams lead with.
 const FRAME_WEBTRANSPORT: u64 = 0x41;
@@ -76,7 +78,7 @@ pub struct Request {
 	conn: Connection,
 	/// Closes the connection on every way out of here that is not an answer.
 	guard: Guard,
-	request: proto::ConnectRequest,
+	request: ConnectRequest,
 	send: driver_send::Stream,
 	recv: driver_recv::Stream,
 	/// What `recv` delivered past the CONNECT headers, such as a pipelined capsule, which
@@ -238,7 +240,7 @@ impl Request {
 	}
 
 	/// Reply to the CONNECT request with a successful WebTransport response.
-	pub async fn respond(mut self, response: impl Into<proto::ConnectResponse>) -> Result<Session, Error> {
+	pub async fn respond(mut self, response: impl Into<ConnectResponse>) -> Result<Session, Error> {
 		let response = response.into();
 		if response.status != http::StatusCode::OK {
 			return Err(HandshakeError::Status(response.status.as_u16()).into());
@@ -249,10 +251,15 @@ impl Request {
 			return Err(HandshakeError::Protocol(protocol.clone()).into());
 		}
 		let mut buf = Vec::new();
-		response.encode(&mut buf).map_err(HandshakeError::from)?;
+		response.to_proto().encode(&mut buf).map_err(Error::connect)?;
 		write_all(&mut self.send, &buf).await?;
 		self.guard.disarm();
 		Ok(Session::establish(self, response))
+	}
+
+	/// The client's CONNECT request.
+	pub fn request(&self) -> &ConnectRequest {
+		&self.request
 	}
 
 	/// The QUIC connection carrying this handshake.
@@ -262,10 +269,11 @@ impl Request {
 
 	/// Accept with a `200` and no subprotocol.
 	pub async fn ok(self) -> Result<Session, Error> {
-		self.respond(proto::ConnectResponse::OK).await
+		self.respond(ConnectResponse::new(http::StatusCode::OK)).await
 	}
 
-	/// Refuse with a 4xx or 5xx status code, ending the handshake.
+	/// Refuse with a 4xx or 5xx response, which may carry headers such as `Retry-After`,
+	/// ending the handshake.
 	///
 	/// Returns once the peer has the response, or after a grace period if it
 	/// never acknowledges one, and closes the connection deliberately. The
@@ -273,14 +281,18 @@ impl Request {
 	/// ours) stay open until then: RFC 9114 makes closing one a connection
 	/// error, so tearing them down here would show the peer an H3 failure
 	/// instead of the status it was sent.
-	pub async fn reject(mut self, status: u16) -> Result<(), Error> {
-		let code = http::StatusCode::from_u16(status)
-			.ok()
-			.filter(|code| code.is_client_error() || code.is_server_error())
-			.ok_or(HandshakeError::Status(status))?;
-		let response = proto::ConnectResponse::new(code);
+	pub async fn reject(mut self, response: impl Into<ConnectResponse>) -> Result<(), Error> {
+		let response = response.into();
+		if !response.status.is_client_error() && !response.status.is_server_error() {
+			return Err(HandshakeError::Status(response.status.as_u16()).into());
+		}
+		if let Some(protocol) = &response.protocol
+			&& !self.request.protocols.contains(protocol)
+		{
+			return Err(HandshakeError::Protocol(protocol.clone()).into());
+		}
 		let mut buf = Vec::new();
-		response.encode(&mut buf).map_err(HandshakeError::from)?;
+		response.to_proto().encode(&mut buf).map_err(Error::connect)?;
 		write_all(&mut self.send, &buf).await?;
 		let send = self.send.finish();
 
@@ -304,14 +316,7 @@ impl Request {
 	}
 }
 
-impl std::ops::Deref for Request {
-	type Target = proto::ConnectRequest;
-	fn deref(&self) -> &Self::Target {
-		&self.request
-	}
-}
-
-/// Safe to log: [`proto::ConnectRequest`]'s `Debug` redacts the URL's
+/// Safe to log: [`ConnectRequest`]'s `Debug` redacts the URL's
 /// userinfo, query, and fragment and every header value but `origin` and
 /// `user-agent`, so a `?jwt=` or `Authorization` credential stays out.
 impl std::fmt::Debug for Request {
@@ -333,9 +338,9 @@ struct Web {
 	/// `CloseWebTransportSession` capsule, or the local [`Session::close`].
 	/// First writer wins.
 	closed: RefCell<Option<Error>>,
-	request: proto::ConnectRequest,
+	request: ConnectRequest,
 	/// The response sent, with the subprotocol it selected.
-	response: proto::ConnectResponse,
+	response: ConnectResponse,
 }
 
 struct State {
@@ -421,7 +426,7 @@ impl Session {
 	}
 
 	/// Assemble the web flavor and spawn its capsule reader.
-	fn establish(request: Request, response: proto::ConnectResponse) -> Self {
+	fn establish(request: Request, response: ConnectResponse) -> Self {
 		let Request {
 			conn,
 			guard: _,
@@ -650,11 +655,11 @@ impl Session {
 			.saturating_sub(self.web.as_ref().map_or(0, |web| web.header_datagram.len()))
 	}
 	/// The CONNECT request, or `None` for raw QUIC.
-	pub fn request(&self) -> Option<&proto::ConnectRequest> {
+	pub fn request(&self) -> Option<&ConnectRequest> {
 		self.web.as_ref().map(|web| &web.request)
 	}
 	/// The CONNECT response, or `None` for raw QUIC.
-	pub fn response(&self) -> Option<&proto::ConnectResponse> {
+	pub fn response(&self) -> Option<&ConnectResponse> {
 		self.web.as_ref().map(|web| &web.response)
 	}
 	/// The negotiated WebTransport subprotocol, or raw QUIC ALPN.
@@ -681,7 +686,7 @@ impl Session {
 		Poll::Ready(self.map_err(err))
 	}
 	/// Return connection-level QUIC statistics.
-	pub fn stats(&self) -> moq_quic::connection::Stats {
+	pub fn stats(&self) -> kuic::connection::Stats {
 		self.conn.stats()
 	}
 	/// The QUIC connection carrying this session.
@@ -790,14 +795,9 @@ impl moq_net::transport::poll::Session for Session {
 		quic.receive_window = limits.receive_window;
 		Self::set_limits(self, quic).map_err(|err| moq_net::transport::LimitsError::Refused(err.to_string()))
 	}
-	/// The connection's keep-alive, which every WebTransport session on it shares.
-	fn set_keep_alive(
-		&self,
-		keep_alive: moq_net::transport::KeepAlive,
-	) -> Result<(), moq_net::transport::KeepAliveError> {
-		self.conn
-			.set_keep_alive(super::KeepAlive::new(keep_alive.soft, keep_alive.hard))
-			.map_err(|err| moq_net::transport::KeepAliveError::Refused(err.to_string()))
+	/// QUIC probes a quiet peer, so every WebTransport session on the connection shares its liveness.
+	fn probes(&self) -> bool {
+		true
 	}
 	fn poll_liveness(
 		&self,
@@ -1327,7 +1327,7 @@ async fn read_settings(recv: &mut driver_recv::Stream) -> Result<proto::Settings
 		match proto::Settings::decode(&mut peek) {
 			Ok(settings) => return Ok(settings),
 			Err(proto::SettingsError::UnexpectedEnd) => {}
-			Err(err) => return Err(HandshakeError::Settings(err).into()),
+			Err(err) => return Err(Error::settings(err)),
 		}
 		if !read_some(recv, &mut buf).await? {
 			return Err(HandshakeError::UnexpectedEnd.into());
@@ -1337,7 +1337,7 @@ async fn read_settings(recv: &mut driver_recv::Stream) -> Result<proto::Settings
 
 /// Read the CONNECT request off the first bidirectional stream, with whatever
 /// arrived after it.
-async fn read_connect(recv: &mut driver_recv::Stream) -> Result<(proto::ConnectRequest, BytesMut), Error> {
+async fn read_connect(recv: &mut driver_recv::Stream) -> Result<(ConnectRequest, BytesMut), Error> {
 	let mut buf = BytesMut::new();
 	loop {
 		if let Some(request) = take_connect(&mut buf)? {
@@ -1350,16 +1350,16 @@ async fn read_connect(recv: &mut driver_recv::Stream) -> Result<(proto::ConnectR
 }
 
 /// Split a whole CONNECT request off the front of `buf`, or `None` until one has arrived.
-fn take_connect(buf: &mut BytesMut) -> Result<Option<proto::ConnectRequest>, Error> {
+fn take_connect(buf: &mut BytesMut) -> Result<Option<ConnectRequest>, Error> {
 	let mut peek: &[u8] = buf;
 	match proto::ConnectRequest::decode(&mut peek) {
 		Ok(request) => {
 			let consumed = buf.len() - peek.len();
 			buf.advance(consumed);
-			Ok(Some(request))
+			Ok(Some(ConnectRequest::from_proto(request)))
 		}
 		Err(proto::ConnectError::UnexpectedEnd) => Ok(None),
-		Err(err) => Err(HandshakeError::Connect(err).into()),
+		Err(err) => Err(Error::connect(err)),
 	}
 }
 
@@ -1506,17 +1506,18 @@ mod tests {
 		assert_eq!(decode_stream_code(false, 5u32.into()), None);
 	}
 
-	/// The CONNECT request is logged here, so its `Debug` must keep credentials
-	/// out: `web-transport-proto` redacts them from 0.6.4.
+	/// The CONNECT request is logged here, so its `Debug` must keep credentials out.
 	#[test]
 	fn connect_debug_redacts_credentials() {
 		let url = url::Url::parse("https://user:hunter2@relay.example/anon?jwt=SECRET#SECRET").unwrap();
-		let request = proto::ConnectRequest::new(url)
-			.with_header(
-				http::header::AUTHORIZATION,
-				http::HeaderValue::from_static("Bearer SECRET"),
-			)
-			.with_header(http::header::COOKIE, http::HeaderValue::from_static("session=SECRET"));
+		let mut request = ConnectRequest::new(url);
+		request.headers.append(
+			http::header::AUTHORIZATION,
+			http::HeaderValue::from_static("Bearer SECRET"),
+		);
+		request
+			.headers
+			.append(http::header::COOKIE, http::HeaderValue::from_static("session=SECRET"));
 		let debug = format!("{request:?}");
 		assert!(debug.contains("relay.example/anon"), "{debug}");
 		for secret in ["SECRET", "hunter2", "jwt="] {

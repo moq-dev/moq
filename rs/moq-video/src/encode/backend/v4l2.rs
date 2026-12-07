@@ -6,7 +6,7 @@
 //! spends its CPU on openh264.
 //!
 //! Behind the opt-in `v4l2` feature. It costs nothing at build or run time (the
-//! interface is ioctls on a device node and `moq_v4l` checks its bindings in),
+//! interface is ioctls on a device node and `kodecs-v4l` checks its bindings in),
 //! and a host with no M2M node fails at open so automatic selection falls
 //! through to the next encoder.
 //!
@@ -39,13 +39,16 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use moq_net::Timestamp;
-use moq_v4l::sys::{
-	V4L2_CID_MPEG_VIDEO_BITRATE, V4L2_CID_MPEG_VIDEO_BITRATE_MODE, V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME,
-	V4L2_CID_MPEG_VIDEO_GOP_SIZE, V4L2_CID_MPEG_VIDEO_H264_LEVEL, V4L2_CID_MPEG_VIDEO_H264_PROFILE,
-	V4L2_CID_MPEG_VIDEO_HEADER_MODE, V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, V4L2_CID_MPEG_VIDEO_REPEAT_SEQ_HEADER,
-	V4L2_ENC_CMD_START, V4L2_ENC_CMD_STOP, v4l2_mpeg_video_bitrate_mode_V4L2_MPEG_VIDEO_BITRATE_MODE_CBR,
-	v4l2_mpeg_video_h264_level, v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_1_0,
+use kodecs_v4l::sys::{
+	V4L2_CID_MPEG_MFC51_VIDEO_FRAME_SKIP_MODE, V4L2_CID_MPEG_VIDEO_BITRATE, V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
+	V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, V4L2_CID_MPEG_VIDEO_FRAME_SKIP_MODE, V4L2_CID_MPEG_VIDEO_GOP_SIZE,
+	V4L2_CID_MPEG_VIDEO_H264_LEVEL, V4L2_CID_MPEG_VIDEO_H264_MAX_QP, V4L2_CID_MPEG_VIDEO_H264_MIN_QP,
+	V4L2_CID_MPEG_VIDEO_H264_PROFILE, V4L2_CID_MPEG_VIDEO_HEADER_MODE, V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR,
+	V4L2_CID_MPEG_VIDEO_REPEAT_SEQ_HEADER, V4L2_ENC_CMD_START, V4L2_ENC_CMD_STOP,
+	v4l2_mpeg_mfc51_video_frame_skip_mode_V4L2_MPEG_MFC51_VIDEO_FRAME_SKIP_MODE_DISABLED,
+	v4l2_mpeg_video_bitrate_mode_V4L2_MPEG_VIDEO_BITRATE_MODE_CBR,
+	v4l2_mpeg_video_frame_skip_mode_V4L2_MPEG_VIDEO_FRAME_SKIP_MODE_DISABLED, v4l2_mpeg_video_h264_level,
+	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_1_0,
 	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_1_1,
 	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_1_2,
 	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_1_3,
@@ -63,8 +66,9 @@ use moq_v4l::sys::{
 	v4l2_mpeg_video_h264_profile_V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE,
 	v4l2_mpeg_video_header_mode_V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME,
 };
+use moq_net::Timestamp;
 
-use super::super::encoder::{Applied, Codec, Config};
+use super::super::encoder::{Applied, Codec, Config, FrameDrops, Qp};
 use super::{Backend, Encoded, keyframe_annexb};
 use crate::v4l2::{self, Dequeue, Device, Dir, Planes, Queue, Rect, Request, Role};
 use crate::{Error, Frame, Size};
@@ -130,6 +134,13 @@ pub(crate) struct V4l2 {
 	/// open so a cut on a driver without it is refused up front rather than
 	/// discovered on the frame it was meant for.
 	cuts: bool,
+	/// Whether the driver may skip a frame to hold the rate: ruled out once it
+	/// took a frame-skip control set to disabled, which open requires under
+	/// [`FrameDrops::Never`].
+	frame_drops: FrameDrops,
+	/// The quantizer bounds the driver took, as [`Applied`] names them; empty
+	/// when [`Config::qp`] sets none.
+	qp: String,
 }
 
 /// Whether the queues stream.
@@ -179,6 +190,27 @@ impl V4l2 {
 			V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
 			v4l2_mpeg_video_bitrate_mode_V4L2_MPEG_VIDEO_BITRATE_MODE_CBR as i32,
 		);
+		// A driver that skips frames to hold the rate (s5p-mfc's level and buffer
+		// limits) does so by default, so only a request to rule skips out touches
+		// it. Both spellings, since s5p-mfc took the MFC51 one before the generic
+		// one existed. A driver that takes neither may still skip, so it refuses.
+		if config.frame_drops == FrameDrops::Never {
+			let disabled = device.try_control(
+				V4L2_CID_MPEG_VIDEO_FRAME_SKIP_MODE,
+				v4l2_mpeg_video_frame_skip_mode_V4L2_MPEG_VIDEO_FRAME_SKIP_MODE_DISABLED as i32,
+			) | device.try_control(
+				V4L2_CID_MPEG_MFC51_VIDEO_FRAME_SKIP_MODE,
+				v4l2_mpeg_mfc51_video_frame_skip_mode_V4L2_MPEG_MFC51_VIDEO_FRAME_SKIP_MODE_DISABLED as i32,
+			);
+			if !disabled {
+				return Err(super::refuse_frame_drops(
+					NAME,
+					"the driver took no frame-skip control set to disabled",
+				));
+			}
+		}
+		let frame_drops = config.frame_drops;
+		let qp = set_qp(&device, config.qp);
 
 		// The parameter sets belong in the first access unit rather than on a coded
 		// buffer of their own. A driver left in `HEADER_MODE_SEPARATE`, which is
@@ -281,6 +313,8 @@ impl V4l2 {
 			phase: Phase::Stopped,
 			drainable: true,
 			cuts,
+			frame_drops,
+			qp,
 		}))
 	}
 
@@ -409,7 +443,7 @@ impl V4l2 {
 				// whatever went in last, and the timestamp is that frame's own.
 				// Read from the bitstream: drivers set `V4L2_BUF_FLAG_KEYFRAME` unevenly.
 				let keyframe = keyframe_annexb(Codec::H264, &payload);
-				self.ready.push_back(Encoded::new(payload, timestamp, keyframe));
+				self.ready.push_back(Encoded::new(timestamp, payload, keyframe));
 			}
 
 			if buffer.last() {
@@ -617,8 +651,80 @@ impl Backend for V4l2 {
 	fn applied(&self) -> Applied {
 		// B-frames and the codec's queue depth are the driver's defaults: nothing
 		// here sets or reads them back.
-		Applied::unconfirmed("CBR; frame reordering and queue depth left to the driver")
+		let skipping = match self.frame_drops {
+			FrameDrops::Allowed => "",
+			FrameDrops::Never => ", no frame skipping",
+		};
+		Applied::unconfirmed(format!(
+			"CBR{}{skipping}; frame reordering and queue depth left to the driver",
+			self.qp
+		))
+		.with_frame_drops(self.frame_drops)
 	}
+}
+
+/// Ask the driver for the quantizer bounds `qp` sets, and read back what it
+/// took: a driver clamps a value to its own range. Names the outcome for
+/// [`Applied`], empty when `qp` sets neither bound.
+///
+/// A ceiling below the driver's current floor pulls the floor down to it, and
+/// the floor goes first then, since a driver that keeps the floor at or below
+/// the ceiling refuses the ceiling otherwise. Any other ceiling goes first, so
+/// a floor above the driver's default ceiling is not refused for crossing it.
+///
+/// A floor lowered only to make room for the ceiling is lowered only when the
+/// driver has a ceiling control, and is put back when the driver refuses the
+/// ceiling, so a ceiling that does not take leaves the floor as it was. A
+/// floor `qp` asks for itself stays set either way.
+fn set_qp(device: &Device, qp: Qp) -> String {
+	const FLOOR: u32 = V4L2_CID_MPEG_VIDEO_H264_MIN_QP;
+	const CEILING: u32 = V4L2_CID_MPEG_VIDEO_H264_MAX_QP;
+	// Writes `value` and names what the driver took, `None` when it refuses.
+	let write = |id: u32, value: u8, name: &str| {
+		device.try_control(id, value.into()).then(|| match device.control(id) {
+			Ok(took) => format!(", QP {name} {took}"),
+			Err(_) => format!(", QP {name} {value} unconfirmed"),
+		})
+	};
+	let bound = |id: u32, value: Option<u8>, name: &str| {
+		let value = value?;
+		if !device.has_control(id) {
+			return Some(format!(", no QP {name}"));
+		}
+		Some(write(id, value, name).unwrap_or_else(|| format!(", QP {name} {value} refused")))
+	};
+	// The driver's floor, read only when a ceiling might have to lower it.
+	let driver_floor = qp.max.and_then(|_| device.control(FLOOR).ok());
+	let lowered = qp.max.zip(driver_floor).filter(|&(max, floor)| floor > i32::from(max));
+	let (floor, ceiling) = match (qp.min, lowered) {
+		// Only the ceiling asked for, below the driver's floor.
+		(None, Some((max, was))) => {
+			if !device.has_control(CEILING) {
+				(None, Some(", no QP ceiling".to_string()))
+			} else {
+				let floor = bound(FLOOR, Some(max), "floor");
+				match write(CEILING, max, "ceiling") {
+					Some(ceiling) => (floor, Some(ceiling)),
+					None => {
+						let ceiling = Some(format!(", QP ceiling {max} refused"));
+						match device.try_control(FLOOR, was) {
+							true => (None, ceiling),
+							false => (floor, ceiling),
+						}
+					}
+				}
+			}
+		}
+		(Some(_), Some(_)) => {
+			let floor = bound(FLOOR, qp.min, "floor");
+			(floor, bound(CEILING, qp.max, "ceiling"))
+		}
+		(_, None) => {
+			let ceiling = bound(CEILING, qp.max, "ceiling");
+			(bound(FLOOR, qp.min, "floor"), ceiling)
+		}
+	};
+	[floor, ceiling].into_iter().flatten().collect()
 }
 
 /// The `struct timeval` a frame rides the driver under.
@@ -994,6 +1100,101 @@ mod tests {
 		pending.queued(key(timestamp).unwrap(), timestamp);
 	}
 
+	/// The quantizer bounds reach a driver that has the controls, read back off
+	/// it, and a driver without them says so. Skips without a V4L2 M2M H.264
+	/// encoder.
+	#[test]
+	fn the_qp_bounds_reach_the_driver() {
+		let config = Config {
+			backend: crate::encode::Backend::Named(NAME.into()),
+			qp: Qp::default().with_min(26).with_max(34),
+			..config(640, 360, 30)
+		};
+		let encoder = match crate::encode::Encoder::new(&config) {
+			Ok(encoder) => encoder,
+			Err(err) => {
+				eprintln!("skipping: no V4L2 H.264 encoder: {err}");
+				return;
+			}
+		};
+		let controls = encoder.applied().controls;
+		for name in ["floor", "ceiling"] {
+			assert!(reached(&controls, name), "{name}: {controls}");
+		}
+	}
+
+	/// Whether the report `controls` says the QP bound `name` reached the
+	/// driver: only a read-back value or a missing control counts, and a
+	/// refused or unconfirmed bound did not reach it.
+	fn reached(controls: &str, name: &str) -> bool {
+		let prefix = format!("QP {name} ");
+		let absent = format!("no QP {name}");
+		controls.split([',', ';']).map(str::trim).any(|part| {
+			part == absent
+				|| part
+					.strip_prefix(&prefix)
+					.is_some_and(|took| took.parse::<i32>().is_ok())
+		})
+	}
+
+	/// The report check accepts the strings [`set_qp`] and
+	/// [`Backend::applied`] write for a bound that reached the driver, with or
+	/// without the trailing note, and turns down the rest.
+	#[test]
+	fn the_qp_report_names_what_reached_the_driver() {
+		const NOTE: &str = "; frame reordering and queue depth left to the driver";
+		for tail in ["", NOTE] {
+			let report = |qp: &str| format!("CBR{qp}{tail}");
+			let read_back = report(", QP floor 26, QP ceiling 34");
+			assert!(reached(&read_back, "floor"), "{read_back}");
+			assert!(reached(&read_back, "ceiling"), "{read_back}");
+
+			let missing = report(", QP floor 26, no QP ceiling");
+			assert!(reached(&missing, "floor"), "{missing}");
+			assert!(reached(&missing, "ceiling"), "{missing}");
+
+			let refused = report(", QP floor 26, QP ceiling 34 refused");
+			assert!(reached(&refused, "floor"), "{refused}");
+			assert!(!reached(&refused, "ceiling"), "{refused}");
+
+			let unconfirmed = report(", QP floor 26 unconfirmed, QP ceiling 34");
+			assert!(!reached(&unconfirmed, "floor"), "{unconfirmed}");
+			assert!(reached(&unconfirmed, "ceiling"), "{unconfirmed}");
+
+			let unset = report("");
+			assert!(!reached(&unset, "floor"), "{unset}");
+			assert!(!reached(&unset, "ceiling"), "{unset}");
+		}
+	}
+
+	/// A still, detailed picture's periodic keyframe is held near the bitrate;
+	/// a ceiling keeps it sharp by spending past it instead. Skips without a
+	/// V4L2 M2M H.264 encoder, or one without a ceiling.
+	#[test]
+	fn a_qp_ceiling_keeps_a_still_keyframe_sharp() {
+		use super::super::test_util::still_keyframe;
+
+		let at = |qp| Config {
+			backend: crate::encode::Backend::Named(NAME.into()),
+			qp,
+			..config(640, 360, 30)
+		};
+		let Some((held, _)) = still_keyframe(&at(Qp::default())) else {
+			eprintln!("skipping: no V4L2 H.264 encoder");
+			return;
+		};
+		let (sharp, controls) = still_keyframe(&at(Qp::default().with_max(34))).unwrap();
+		if controls.contains("no QP ceiling") {
+			eprintln!("skipping: the driver has no quantizer ceiling ({controls})");
+			return;
+		}
+		eprintln!("second keyframe: {held} bytes without a ceiling, {sharp} with QP 34 ({controls})");
+		assert!(
+			sharp > 2 * held,
+			"the ceiling did not sharpen the keyframe: {held} -> {sharp}"
+		);
+	}
+
 	/// The level has to clear the resolution, or bcm2835-codec refuses the format
 	/// outright. Spot-checked against Table A-1 rather than the driver's menu, so
 	/// a driver with a different menu ordering still gets a correct level.
@@ -1229,5 +1430,29 @@ mod tests {
 		assert!(access_unit(&[0; 8], 8).is_empty());
 		// `bytesused` past the mapping is clamped rather than trusted.
 		assert_eq!(access_unit(&buffer, 64).len(), 6);
+	}
+
+	/// A driver that took the frame-skip control codes every frame, even under a
+	/// cap far below what fresh noise costs, and one without it refuses to open.
+	/// Skips without an M2M encoder node.
+	#[test]
+	fn a_driver_without_frame_skipping_codes_every_frame() {
+		use super::super::test_util::noise_units;
+
+		let config = Config {
+			backend: crate::encode::Backend::Named(NAME.into()),
+			bitrate: Some(moq_net::bandwidth::Rate::from_bps(50_000)),
+			frame_drops: FrameDrops::Never,
+			..config(320, 240, 30)
+		};
+		match crate::encode::Encoder::new(&config) {
+			Ok(encoder) => assert_eq!(encoder.applied().frame_drops, FrameDrops::Never),
+			Err(err) => {
+				eprintln!("skipping: no V4L2 H.264 encoder that rules out frame skipping: {err}");
+				return;
+			}
+		}
+		let (fed, units) = noise_units(&config, 30).unwrap();
+		assert_eq!(units, fed, "a frame dropped with frame skipping disabled");
 	}
 }

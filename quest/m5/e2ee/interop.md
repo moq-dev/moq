@@ -12,6 +12,7 @@ Ordinary relays forward, cache, and meter the proof without receiving a content 
 - Assert successful late subscription and decode, plaintext absence at the relay boundary, opaque physical names, deterministic failure under ciphertext or identity tampering, and that a restarted publisher lands under a new epoch that the old keys cannot open.
 - Exercise grouped frames and datagrams on both transport dialects against the shared known-answer and negative vectors, and exchange datagrams browser-to-CLI and CLI-to-browser, not only vectors. JavaScript carries MoQ Transport datagrams since [#4979](https://github.com/moq-dev/moq/pull/4979). Include relocation across tracks, groups, frames, epochs, and transport domains, plus replay-window and sequence-exhaustion cases.
 - Verify the documented browser queue and native processing bounds under 20 ms Opus and representative video. Keep the proof deterministic rather than choosing new implementation defaults or adding timing sleeps.
+- Keep a small Rust-to-browser live Opus case runnable on its own. Reuse Hang for the existing audio catalog, Opus packaging, and playback. Generate a synthetic tone, verify decoded samples rather than frame arrival alone, and assert that a deliberately wrong credential yields no decoded audio or plaintext fallback.
 
 ## Required
 

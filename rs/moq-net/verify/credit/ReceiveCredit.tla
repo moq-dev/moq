@@ -1,7 +1,7 @@
 ---------------------------- MODULE ReceiveCredit ----------------------------
 (***************************************************************************)
-(* One connection's receive credit, between moq-quic's leases and stuck-   *)
-(* window eviction (rs/moq-quic/src/connection/streams/lease.rs) and       *)
+(* One connection's receive credit, between kuic's leases and stuck-   *)
+(* window eviction (rs/kuic/src/connection/streams/lease.rs) and       *)
 (* moq-net's ingest, which paces each group stream by its group's fastest  *)
 (* reader (rs/moq-net/src/coding/reader.rs, transport/boxed.rs,            *)
 (* model/pace.rs).                                                         *)
@@ -23,11 +23,10 @@
 (* a reservation, it reads on. Ingest shapes each stream's window to the   *)
 (* room its group has left plus the allowance of the stream's slot.        *)
 (*                                                                         *)
-(* When the peer has no connection credit left, moq-quic evicts the lowest *)
+(* When the peer has no connection credit left, kuic evicts the lowest *)
 (* ranked stream holding credit, unless an evicted reader has yet to stop  *)
-(* its stream or some reader has data it has not looked at. Streams in     *)
-(* `Plain` are read with `read()` instead, returning credit as they read,  *)
-(* and the window may shrink once by `Shrink`, a debt that returned credit *)
+(* its stream or some reader has data it has not looked at. The            *)
+(* connection window may shrink once by `Shrink`, a debt that returned credit *)
 (* pays before the peer sees any.                                          *)
 (*                                                                         *)
 (* Each step is one poll of the code that handles one event, under the     *)
@@ -49,11 +48,10 @@ CONSTANTS
     Leave,      \* a group's last reader may leave
     Reopen,     \* a group nobody was owed may be owed again: a cursor widens back onto it, or a
                 \* new reader picks it up after its readers left
-    Plain,      \* streams read with `read()`, never leased
     Shrink      \* how far the connection window may shrink once, or 0
 
 ASSUME FrameLen % Seg = 0 /\ N >= 1 /\ Frames >= 1 /\ Seg >= 1 /\ SW >= 1 /\ W >= 1
-ASSUME Plain \subseteq 1..N /\ Shrink \in 0..(W - 1)
+ASSUME Shrink \in 0..(W - 1)
 
 Streams == 1..N
 None == -1
@@ -80,9 +78,9 @@ Allowance(slot) == Min(Cap \div ((slot + 1) * (slot + 2)), SW)
 Order == [i \in Streams |-> N + 1 - i]
 
 VARIABLES
-    \* moq-quic, one record per receive stream (`Recv` and its `Leased`)
+    \* kuic, one record per receive stream (`Recv` and its `Leased`)
     q,
-    \* moq-quic, the connection: credit returned to the peer, what had returned when the window
+    \* kuic, the connection: credit returned to the peer, what had returned when the window
     \* shrank (or None), and `stuck_waiting`
     credited,
     shrink,
@@ -104,7 +102,7 @@ VARIABLES
 vars == <<q, credited, shrink, stuckWaiting, pc, woken, charge, slot, wr, rd, held, refused>>
 
 (***************************************************************************)
-(* A receive stream in moq-quic.                                           *)
+(* A receive stream in kuic.                                           *)
 (*   arr:    units arrived (the stream's `end`)                            *)
 (*   filled: units moved into the lease (`assembler.bytes_read`)           *)
 (*   taken:  units the reader took and handed the lease back over          *)
@@ -309,7 +307,6 @@ Step(s) ==
         sealed == r.rel = r.taken
         sl == SlotOf(s)
     IN
-    /\ s \notin Plain
     /\ pc[s] \in {"loop", "paused"}
     /\ woken[s]
     /\ IF r.rdr = "evicted" \/ r.taken = Len
@@ -348,7 +345,11 @@ HandBack(s) ==
         sl == SlotOf(s)
         shaped == Shape(r, sl, Room(s, tk), Unsealed(tk))
         back == Queue([shaped EXCEPT !.out = FALSE, !.taken = tk, !.hand = 0])
-        released == [back EXCEPT !.rel = tk]
+        \* Releasing the last unit frees the receive half before ingest writes it.
+        released == IF tk = Len
+                    THEN [back EXCEPT !.rel = tk, !.rdr = "stopped", !.ranked = FALSE,
+                                      !.unl = FALSE, !.due = FALSE]
+                    ELSE [back EXCEPT !.rel = tk]
         passes == IF tk % Seg = 0 THEN Pass([q EXCEPT ![s] = released], credited + tk - r.rel)
                   ELSE IF stuckWaiting THEN Pass([q EXCEPT ![s] = back], credited)
                   ELSE Unpassed([q EXCEPT ![s] = back], credited)
@@ -366,24 +367,6 @@ Write(s) ==
        /\ wr' = [wr EXCEPT ![s] = w]
        /\ pc' = [pc EXCEPT ![s] = "loop"]
        /\ UNCHANGED <<q, credited, shrink, stuckWaiting, woken, charge, slot, rd, held, refused>>
-
-\* A `read()` of every unit that arrived on a `Plain` stream, whose `Chunks::finalize` returns
-\* their credit at once and reruns the pass, or parks for more, or ends the stream.
-Read(s) ==
-    LET r == q[s]
-        n == Unread(r)
-        read == Queue([r EXCEPT !.filled = r.arr, !.taken = r.arr, !.rel = r.arr])
-    IN /\ s \in Plain
-       /\ pc[s] = "loop"
-       /\ woken[s]
-       /\ IF r.taken = Len
-          THEN Stop(s)
-          ELSE IF n > 0
-          THEN /\ \E p \in Pass([q EXCEPT ![s] = read], credited + n) : Settle(p, woken)
-               /\ UNCHANGED <<shrink, pc, charge, slot, wr, rd, held, refused>>
-          ELSE /\ woken' = [woken EXCEPT ![s] = FALSE]
-               /\ UNCHANGED <<q, credited, shrink, stuckWaiting, pc, charge, slot, wr, rd, held,
-                              refused>>
 
 \* The application shrinks the connection window by `Shrink`, once: `set_receive_window`
 \* leaves the advertised limit as debt, and runs no pass, since what arrived and the limit stay.
@@ -481,17 +464,13 @@ Init ==
     /\ slot = [s \in Streams |-> None]
     /\ wr = [s \in Streams |-> 0]
     /\ rd = [s \in Streams |-> 0]
-    \* A `Plain` stream has no group: nothing paces it.
-    /\ held \in [Streams -> {"late", "held", "gone"}]
-    /\ \A s \in Streams : held[s] \in CASE s \in Plain -> {"gone"}
-                                       [] Late -> {"late", "held"}
-                                       [] OTHER -> {"held"}
+    /\ held \in [Streams -> IF Late THEN {"late", "held"} ELSE {"held"}]
     /\ refused = FALSE
 
 \* The steps weak fairness covers: all but a reader leaving, or the window shrinking, which may
 \* never happen.
 SystemOf(s) == Send(s) \/ Transmit(s) \/ Accept(s) \/ Step(s) \/ HandBack(s) \/ Write(s) \/ Take(s)
-               \/ Read(s) \/ Arrive(s) \/ PassOver(s)
+               \/ Arrive(s) \/ PassOver(s)
 System == \E s \in Streams : SystemOf(s)
 
 Next ==

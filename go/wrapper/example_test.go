@@ -111,10 +111,34 @@ func ExampleClient_Route() {
 	broadcast.Close()
 }
 
+// Publish a stream whose group starts continue across restarts.
+func ExampleNewStableIdentity() {
+	ctx := context.Background()
+
+	client, err := moq.Dial(ctx, "https://relay.example.com", moq.ClientConfig{})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer client.Close()
+
+	cam, err := moq.ParseIdentity("cam")
+	if err != nil {
+		log.Fatal(err)
+	}
+	// Raise the epoch on each run, such as from a counter persisted across restarts.
+	var epoch uint64 = 7
+	identity := moq.NewStableIdentity(cam, epoch)
+
+	route, err := client.Route("me/cam", moq.RouteOptions{Identity: &identity})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer route.Cancel()
+}
+
 // Connect with pinned TLS material and read a stats snapshot.
 func ExampleClient_Session_stats() {
 	ctx := context.Background()
-
 	systemRoots := true
 	client, err := moq.Dial(ctx, "https://relay.example.com", moq.ClientConfig{
 		TLS: moq.ClientTLS{
@@ -151,7 +175,7 @@ func Example_mediaVideoHint() {
 func ExampleListen() {
 	ctx := context.Background()
 
-	server, err := moq.Listen(ctx, "127.0.0.1:4443", moq.WithTLSGenerate("localhost"))
+	server, err := moq.Listen(ctx, moq.ServerConfig{Bind: "127.0.0.1:4443", TLS: moq.ServerTLS{Generate: []string{"localhost"}}})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -162,11 +186,34 @@ func ExampleListen() {
 	}
 }
 
+// Serve one broadcast to every session. Without a publish origin, each session gets its own.
+func ExampleListen_publish() {
+	ctx := context.Background()
+
+	origin := moq.NewOriginProducer()
+	server, err := moq.Listen(ctx, moq.ServerConfig{Bind: "127.0.0.1:4443", TLS: moq.ServerTLS{Generate: []string{"localhost"}}, Publish: origin})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer server.Close()
+
+	route, err := origin.Route("clock", moq.RouteOptions{})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer route.Cancel()
+	// Publish tracks on route.Broadcast() here.
+
+	if err := server.Serve(ctx); err != nil && !moq.IsShutdown(err) {
+		log.Fatal(err)
+	}
+}
+
 // Drive the accept loop directly to decide which sessions to admit.
 func ExampleServer_All() {
 	ctx := context.Background()
 
-	server, err := moq.Listen(ctx, "127.0.0.1:4443", moq.WithTLSGenerate("localhost"))
+	server, err := moq.Listen(ctx, moq.ServerConfig{Bind: "127.0.0.1:4443", TLS: moq.ServerTLS{Generate: []string{"localhost"}}})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -180,9 +227,10 @@ func ExampleServer_All() {
 			log.Fatal(err)
 		}
 
-		// Reject anything that didn't arrive over QUIC.
-		if req.Transport() != moq.TransportQUIC {
-			_ = req.Reject(ctx, 403)
+		// Refuse a request with no query, where this server expects its token (`?jwt=`).
+		// A real server verifies the token before accepting.
+		if req.Query() == nil {
+			_ = req.RejectUnauthorized(ctx)
 			continue
 		}
 

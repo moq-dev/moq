@@ -13,7 +13,7 @@ import type { TransportParams, WireFormat } from "./frame.ts";
 import * as Frame from "./frame.ts";
 import { DEFAULT_TRANSPORT_PARAMS, usesRecords } from "./frame.ts";
 import { Queue } from "./queue.ts";
-import { RecvStream } from "./recv.ts";
+import { type ReceiveStream, RecvStream } from "./recv.ts";
 import { RecvOpen } from "./recv-open.ts";
 import { BacklogSink, DEFAULT_SEND_ORDER, SendScheduler, type SendSink, WritableStreamSink } from "./scheduler.ts";
 import { SendHalf } from "./send.ts";
@@ -29,89 +29,118 @@ import {
 /** The QMux wire-format versions a caller can advertise. @reexport */
 export type Version = WireFormat;
 
-/** Options for a new outgoing stream. `@types/web` doesn't declare `waitUntilAvailable` yet. */
-export type SendStreamOptions = WebTransportSendStreamOptions & {
+/** Options for a new outgoing stream, the subset of W3C `WebTransportSendStreamOptions` QMux honors. */
+export interface SendStreamOptions {
+	/** Its priority against the session's other streams; higher sends first. */
+	sendOrder?: number;
 	/** Wait for the peer to grant stream credit (the default) instead of rejecting at once. */
 	waitUntilAvailable?: boolean;
-};
+}
 
-/** Configuration for a QMux session. */
+/** How a session closed, the shape of W3C `WebTransportCloseInfo`. */
+export interface CloseInfo {
+	/** The application close code. */
+	closeCode?: number;
+	/** The application close reason. */
+	reason?: string;
+}
+
+/** Configuration for a QMux session. Sizes and counts are non-negative safe integers. */
 export interface Config {
 	/** Max concurrent streams the peer can open, in each direction. */
-	maxStreams?: bigint;
+	maxStreams?: number;
 	/** Connection-level receive window in bytes. */
-	receiveWindow?: bigint;
+	receiveWindow?: number;
 	/** Receive window in bytes for every stream. */
-	streamReceiveWindow?: bigint;
+	streamReceiveWindow?: number;
 	/** Idle timeout, sent as whole milliseconds rounded up, or null to disable it; zero is refused. */
 	idleTimeout?: Duration | null;
 	/** How long `ready` waits for the peer's transport parameters, or null to wait indefinitely;
 	 *  zero is refused. The session closes when it passes. */
 	handshakeTimeout?: Duration | null;
 	/** Maximum QMux Record size in bytes (draft-01). */
-	maxRecordSize?: bigint;
+	maxRecordSize?: number;
 	/** Largest DATAGRAM *frame* (RFC 9221: type + length + payload) we advertise
 	 *  willingness to receive; null disables datagrams. This is a frame size, not a
 	 *  payload size; `Session.datagrams.maxDatagramSize` reports the usable payload
 	 *  (this value less framing overhead). Keep it at or below `maxRecordSize`.
 	 *  Datagrams are a record-framed-draft feature (qmux-01+); this is ignored on
 	 *  qmux-00. Defaults to a full record. */
-	maxDatagramFrameSize?: bigint | null;
+	maxDatagramFrameSize?: number | null;
 }
 
-/** How long a peer may go unheard: stale after `soft`, closed after `hard`. See {@link Session.keepAlive}. */
-export interface KeepAlive {
-	/** How long the peer may go unheard before it counts as stale. A QX_PING goes out every half of it while it stays unheard. */
-	soft: Duration;
-	/** How long the peer may go unheard before the session closes. */
-	hard: Duration;
+// `Config` resolved against its defaults, with sizes as the varints they go on the wire as.
+interface Resolved {
+	maxStreams: bigint;
+	receiveWindow: bigint;
+	streamReceiveWindow: bigint;
+	idleTimeout: Duration | null;
+	handshakeTimeout: Duration | null;
+	maxRecordSize: bigint;
+	maxDatagramFrameSize: bigint | null;
 }
 
-/** A keep-alive in force. */
-interface Liveness {
-	config: KeepAlive;
-	stale: boolean;
-	/** Ends the keep-alive's timer, when the session ends or another keep-alive replaces it. */
-	stop: AbortController;
-}
+/**
+ * The smallest idle timeout a session runs with, whatever the peer advertises.
+ *
+ * QMux has no probe timeout to floor it at, as QUIC does at three of them, so a peer advertising
+ * a tiny idle timeout would otherwise set our probe rate. Rust's kuic floors at the same value.
+ */
+const MIN_IDLE_TIMEOUT = Duration.secs(1);
+
+/** How many probe intervals the peer may go unheard before it counts as stale. */
+const STALE_INTERVALS = 2;
 
 const DEFAULT_CONFIG: Required<Config> = {
-	maxStreams: 100n,
-	receiveWindow: 1_048_576n,
-	streamReceiveWindow: 262_144n,
+	maxStreams: 100,
+	receiveWindow: 1_048_576,
+	streamReceiveWindow: 262_144,
 	idleTimeout: Duration.secs(30),
 	handshakeTimeout: Duration.secs(10),
-	maxRecordSize: Frame.DEFAULT_MAX_RECORD_SIZE,
+	maxRecordSize: Number(Frame.DEFAULT_MAX_RECORD_SIZE),
 	// Fill a full record by default; the record layer bounds the size.
-	maxDatagramFrameSize: Frame.DEFAULT_MAX_RECORD_SIZE,
+	maxDatagramFrameSize: Number(Frame.DEFAULT_MAX_RECORD_SIZE),
 };
 
-function resolveConfig(config?: Config): Required<Config> {
+// A non-negative safe integer is always a valid varint (2^53 < 2^62), so no further range check.
+function size(key: string, value: unknown): bigint {
+	if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+		throw new TypeError(`${key} must be a non-negative safe integer`);
+	}
+	return BigInt(value);
+}
+
+function resolveConfig(config?: Config): Resolved {
 	if (config !== undefined && (config === null || typeof config !== "object" || Array.isArray(config))) {
 		throw new TypeError("config must be an object");
 	}
-	const resolved = { ...DEFAULT_CONFIG };
+	const merged = { ...DEFAULT_CONFIG };
 	for (const key of Reflect.ownKeys(config ?? {})) {
 		if (typeof key !== "string" || !Object.hasOwn(DEFAULT_CONFIG, key)) {
 			throw new TypeError(`Unsupported QMux config setting: ${String(key)}`);
 		}
 		const value = config?.[key as keyof Config];
-		if (value !== undefined) Object.assign(resolved, { [key]: value });
+		if (value !== undefined) Object.assign(merged, { [key]: value });
 	}
-	for (const [key, value] of Object.entries(resolved)) {
-		if (key === "idleTimeout" || key === "handshakeTimeout") {
-			if (value !== null && (!(value instanceof Duration) || value.isZero())) {
-				throw new TypeError(`${key} must be a positive Duration or null`);
-			}
-			if (value !== null && !Number.isSafeInteger(Math.ceil(value.asMillis()))) {
-				throw new TypeError(`${key} exceeds the safe integer millisecond range`);
-			}
-		} else if (key !== "maxDatagramFrameSize" || value !== null) {
-			if (typeof value !== "bigint") throw new TypeError(`${key} must be a bigint`);
-			VarInt.from(value);
+	for (const key of ["idleTimeout", "handshakeTimeout"] as const) {
+		const value = merged[key];
+		if (value !== null && (!Duration.is(value) || value.isZero())) {
+			throw new TypeError(`${key} must be a positive Duration or null`);
+		}
+		if (value !== null && !Number.isSafeInteger(Math.ceil(value.asMillis()))) {
+			throw new TypeError(`${key} exceeds the safe integer millisecond range`);
 		}
 	}
-	if (resolved.maxStreams > Frame.MAX_STREAMS) throw new Error("maxStreams must be at most 2^60");
+	const resolved: Resolved = {
+		maxStreams: size("maxStreams", merged.maxStreams),
+		receiveWindow: size("receiveWindow", merged.receiveWindow),
+		streamReceiveWindow: size("streamReceiveWindow", merged.streamReceiveWindow),
+		idleTimeout: merged.idleTimeout,
+		handshakeTimeout: merged.handshakeTimeout,
+		maxRecordSize: size("maxRecordSize", merged.maxRecordSize),
+		maxDatagramFrameSize:
+			merged.maxDatagramFrameSize === null ? null : size("maxDatagramFrameSize", merged.maxDatagramFrameSize),
+	};
 	if (resolved.maxDatagramFrameSize === 0n) throw new Error("maxDatagramFrameSize must be positive or null");
 	if (resolved.maxRecordSize < Frame.DEFAULT_MAX_RECORD_SIZE) {
 		throw new Error(`maxRecordSize must be at least ${Frame.DEFAULT_MAX_RECORD_SIZE}`);
@@ -119,7 +148,7 @@ function resolveConfig(config?: Config): Required<Config> {
 	return resolved;
 }
 
-function configToTransportParams(config: Required<Config>): TransportParams {
+function configToTransportParams(config: Resolved): TransportParams {
 	return {
 		maxIdleTimeout: BigInt(config.idleTimeout === null ? 0 : Math.ceil(config.idleTimeout.asMillis())),
 		initialMaxData: config.receiveWindow,
@@ -145,13 +174,31 @@ function configToTransportParams(config: Required<Config>): TransportParams {
 
 // Only the session can construct or mutate the datagram transport.
 const datagramsKey = Symbol("Datagrams");
-let makeDatagrams: (send: (data: Uint8Array) => void) => Datagrams;
-let pushDatagram: (datagrams: Datagrams, data: Uint8Array) => void;
-let setMaxDatagramSize: (datagrams: Datagrams, size: number) => void;
-let closeDatagrams: (datagrams: Datagrams, err?: Error) => void;
+let makeDatagrams: (send: (data: Uint8Array) => void) => SessionDatagrams;
+let pushDatagram: (datagrams: SessionDatagrams, data: Uint8Array) => void;
+let setMaxDatagramSize: (datagrams: SessionDatagrams, size: number) => void;
+let closeDatagrams: (datagrams: SessionDatagrams, err?: Error) => void;
 
-/** WebTransport datagrams with a live inbound queue limit and no expiry. */
-class Datagrams implements WebTransportDatagramDuplexStream {
+/** A session's unreliable datagrams, the shape of W3C `WebTransportDatagramDuplexStream`. */
+export interface Datagrams {
+	/** The datagrams the peer sends. */
+	readonly readable: ReadableStream<Uint8Array>;
+	/** The datagrams to send to the peer. */
+	readonly writable: WritableStream<Uint8Array>;
+	/** The largest payload a datagram can carry, or 0 before the peer allows any. */
+	readonly maxDatagramSize: number;
+	/** The inbound queue limit, in datagrams. */
+	incomingHighWaterMark: number;
+	/** Inbound expiry in milliseconds, or null for none. */
+	incomingMaxAge: number | null;
+	/** The outbound queue limit, in datagrams. */
+	outgoingHighWaterMark: number;
+	/** Outbound expiry in milliseconds, or null for none. */
+	outgoingMaxAge: number | null;
+}
+
+/** QMux datagrams with a live inbound queue limit and no expiry. */
+class SessionDatagrams implements Datagrams {
 	/** The datagrams the peer sends. */
 	readonly readable: ReadableStream<Uint8Array>;
 	/** The datagrams to send to the peer. */
@@ -202,7 +249,7 @@ class Datagrams implements WebTransportDatagramDuplexStream {
 	}
 
 	static {
-		makeDatagrams = (send) => new Datagrams(datagramsKey, send);
+		makeDatagrams = (send) => new SessionDatagrams(datagramsKey, send);
 		pushDatagram = (datagrams, data) => datagrams.#push(data);
 		setMaxDatagramSize = (datagrams, size) => {
 			datagrams.#maxDatagramSize = size;
@@ -407,12 +454,13 @@ export interface SendStream extends WritableStream<Uint8Array> {
 }
 
 /** A bidirectional stream whose send half is a {@link SendStream}. */
-export interface BidirectionalStream extends WebTransportBidirectionalStream {
+export interface BidirectionalStream {
+	readonly readable: ReceiveStream;
 	readonly writable: SendStream;
 }
 
 /** Options for opening a QMux Session over WebSocket. */
-export interface SessionOptions extends WebTransportOptions {
+export interface SessionOptions {
 	/** Application-level subprotocols to advertise via `Sec-WebSocket-Protocol`.
 	 *
 	 * Each entry is either:
@@ -460,6 +508,12 @@ export interface SessionOptions extends WebTransportOptions {
 	 *  bandwidth-delay product (RTT × estimated throughput) and adjust it at
 	 *  runtime with {@link Session.setSendBufferSize}. */
 	sendBufferSize?: number;
+
+	/** From W3C `WebTransportOptions`: true throws, since every byte rides a reliable WebSocket. */
+	requireUnreliable?: boolean;
+
+	/** From W3C `WebTransportOptions`: a non-empty list throws, since a WebSocket can't pin certificates. */
+	serverCertificateHashes?: readonly unknown[];
 }
 
 // At least one byte, so a lone frame can always be written; non-finite sizes are a caller bug.
@@ -669,7 +723,7 @@ type End =
 	| { clean: false; cause: Error; send?: { code: number; reason: string } };
 
 /** A `WebTransport` session carried over a WebSocket, for hosts without native WebTransport. */
-export class Session implements WebTransport {
+export class Session {
 	/** The transport label MoQ reports, telling this session apart from native WebTransport. */
 	readonly transport = "websocket";
 	// The transport: a native `WebSocketStream` when the platform has one,
@@ -718,26 +772,26 @@ export class Session implements WebTransport {
 	#readyResolve: () => void;
 	#readyReject: (err: Error) => void;
 	/** Resolves with the close code and reason on a clean close, or rejects with a {@link SessionError}. */
-	readonly closed: Promise<WebTransportCloseInfo>;
-	#closedResolve: (info: WebTransportCloseInfo) => void;
+	readonly closed: Promise<CloseInfo>;
+	#closedResolve: (info: CloseInfo) => void;
 	#closedReject: (err: Error) => void;
 
 	/** Bidirectional streams the peer opens, in arrival order. */
 	readonly incomingBidirectionalStreams: ReadableStream<BidirectionalStream>;
 	#incomingBidirectionalQueue: IncomingStreamQueue<BidirectionalStream>;
 	/** Unidirectional streams the peer opens, in arrival order. */
-	readonly incomingUnidirectionalStreams: ReadableStream<ReadableStream<Uint8Array>>;
-	#incomingUnidirectionalQueue: IncomingStreamQueue<ReadableStream<Uint8Array>>;
+	readonly incomingUnidirectionalStreams: ReadableStream<ReceiveStream>;
+	#incomingUnidirectionalQueue: IncomingStreamQueue<ReceiveStream>;
 
 	readonly #datagrams = makeDatagrams((data) => this.#sendDatagram(data));
 
 	/** Unreliable datagrams sent and received as QMux DATAGRAM frames. */
-	get datagrams(): WebTransportDatagramDuplexStream {
+	get datagrams(): Datagrams {
 		return this.#datagrams;
 	}
 
 	// Flow control state
-	#config: Required<Config>;
+	#config: Resolved;
 	#ourParams: TransportParams;
 	#peerParams: TransportParams = { ...DEFAULT_TRANSPORT_PARAMS };
 	#paramsReceived = false;
@@ -769,8 +823,7 @@ export class Session implements WebTransport {
 	#sendResetAt = Instant.ZERO;
 	#sendCredit = true;
 	#nextPingSeq = 0;
-	// When the last keep-alive QX_PING went out, whichever loop sent it: one timestamp, so the
-	// idle loop and a keep-alive never both ping for the same silence.
+	// When the last keep-alive QX_PING went out.
 	#lastPingAt = Instant.ZERO;
 	// Highest sequence seen in a received QX_PING request (draft-02 requires them
 	// to strictly increase), which the response always answers. Undefined until the
@@ -778,7 +831,8 @@ export class Session implements WebTransport {
 	#lastPingRecv?: bigint;
 	// Stops the idle loop, which a restart or the session's end replaces.
 	#idleStop?: AbortController;
-	#liveness?: Liveness;
+	// The peer went unheard for STALE_INTERVALS probe intervals; see {@link stale}.
+	#stale = false;
 	// Settles on the next change to `stale`, or the session's end; see {@link staleChanged}.
 	#staleChanged = Promise.withResolvers<void>();
 
@@ -835,7 +889,7 @@ export class Session implements WebTransport {
 		// the caller attaches a handler; real awaiters still observe the rejection.
 		this.ready.catch(() => {});
 
-		const closed = Promise.withResolvers<WebTransportCloseInfo>();
+		const closed = Promise.withResolvers<CloseInfo>();
 		this.closed = closed.promise;
 		this.#closedResolve = closed.resolve;
 		this.#closedReject = closed.reject;
@@ -847,7 +901,7 @@ export class Session implements WebTransport {
 		this.#incomingBidirectionalQueue = new IncomingStreamQueue<BidirectionalStream>();
 		this.incomingBidirectionalStreams = this.#incomingBidirectionalQueue.readable;
 
-		this.#incomingUnidirectionalQueue = new IncomingStreamQueue<ReadableStream<Uint8Array>>();
+		this.#incomingUnidirectionalQueue = new IncomingStreamQueue<ReceiveStream>();
 		this.incomingUnidirectionalStreams = this.#incomingUnidirectionalQueue.readable;
 
 		this.#attach(
@@ -1025,7 +1079,7 @@ export class Session implements WebTransport {
 		// Our own idle deadline applies until the peer's parameters arrive, counted from the
 		// open rather than construction, so a slow WebSocket open doesn't eat the window.
 		this.#lastRecvAt = now();
-		this.#startIdleTimerIfEnabled();
+		this.#startIdleTimer();
 		// The handshake deadline also covers qmux-00 and a disabled idle timeout, so
 		// a peer that never sends its parameters can't hold `ready` forever.
 		const handshake = this.#config.handshakeTimeout;
@@ -1040,8 +1094,8 @@ export class Session implements WebTransport {
 	#onData(data: Uint8Array) {
 		this.#lastRecvAt = now();
 		this.#sendCredit = true;
-		if (this.#liveness?.stale) {
-			this.#liveness.stale = false;
+		if (this.#stale) {
+			this.#stale = false;
 			this.#notifyStale();
 		}
 		// The WebSocket binding makes an empty message a no-op on every version, unlike an
@@ -1232,45 +1286,28 @@ export class Session implements WebTransport {
 			stream.send.credit.increaseMax(sendLimit);
 		}
 
-		// The peer's limit may be shorter than ours.
-		this.#startIdleTimerIfEnabled();
+		// The peer's limit may be shorter than ours, and probing starts now.
+		this.#startIdleTimer();
 		this.#readyResolve();
 	}
 
 	/**
-	 * Probe a quiet peer and report it {@link stale} before closing on it.
-	 *
-	 * A QX_PING goes out each half of `soft` the peer stays unheard, {@link stale} turns true once
-	 * all of `soft` passes, and the session closes once `hard` does. Any frame the peer sends counts
-	 * as hearing it, so a busy session sends no probe. Replaces any keep-alive already running.
-	 *
-	 * Throws before {@link ready} resolves, on qmux-00, which has no QX_PING, on a `soft` under
-	 * 2 ns or longer than `hard`, and on a `hard` longer than the negotiated idle timeout, which
-	 * stays in force as a backstop.
+	 * Whether this session can probe a quiet peer and so report it {@link stale}: true once the
+	 * WebSocket opens on qmux-01 or later, false on qmux-00, which has no QX_PING. With neither
+	 * side's idle timeout it never probes, and the peer stays live.
 	 */
-	keepAlive(config: KeepAlive): void {
-		if (this.#closed) throw this.#closed;
-		if (!this.#paramsReceived) throw new Error("keep-alive needs the peer's transport parameters; await ready");
-		if (!usesRecords(this.#version)) throw new Error("qmux-00 has no QX_PING to probe the peer with");
-		// Mirrors Rust, where half of a 1 ns `soft` rounds to a zero probe interval.
-		if (config.soft.lt(Duration.nanos(2)) || config.soft.gt(config.hard)) {
-			throw new RangeError("keep-alive needs a soft limit of at least 2 ns and no longer than its hard limit");
-		}
-		const idle = this.#effectiveIdleTimeoutMs();
-		if (idle !== 0n && config.hard.gt(Duration.millis(Number(idle)))) {
-			throw new RangeError(`keep-alive hard limit ${config.hard} is longer than the idle timeout ${idle}ms`);
-		}
-		const previous = this.#liveness;
-		previous?.stop.abort();
-		const liveness: Liveness = { config, stale: false, stop: new AbortController() };
-		this.#liveness = liveness;
-		if (previous?.stale) this.#notifyStale();
-		void this.#keepAliveLoop(liveness);
+	get probes(): boolean {
+		return usesRecords(this.#version);
 	}
 
-	/** Whether the peer went unheard for the {@link keepAlive}'s `soft` limit. */
+	/**
+	 * Whether the peer went unheard for twice the probe interval; the next frame it sends makes
+	 * it live again. The session probes a peer unheard for 3/10 of the idle timeout, so one late
+	 * or lost probe doesn't turn it stale. Only the idle timeout closes the session. Always false
+	 * when {@link probes} is, and when neither side has an idle timeout, since nothing probes.
+	 */
 	get stale(): boolean {
-		return this.#liveness?.stale ?? false;
+		return this.#stale;
 	}
 
 	/** Settles once {@link stale} changes, or the session ends. */
@@ -1283,39 +1320,6 @@ export class Session implements WebTransport {
 		const changed = this.#staleChanged;
 		this.#staleChanged = Promise.withResolvers();
 		changed.resolve();
-	}
-
-	// Sleeps until the keep-alive's next deadline, reading when the peer was last heard on each
-	// wake: hearing only moves the deadlines later, so a sleep never needs cutting short.
-	async #keepAliveLoop(liveness: Liveness) {
-		const { soft, hard } = liveness.config;
-		const half = soft.div(2);
-		for (;;) {
-			if (this.#closed || this.#liveness !== liveness) return;
-			const at = now();
-			const heard = this.#lastRecvAt;
-			if (at.since(heard).ge(hard)) {
-				this.#end({ clean: false, cause: new Error("keep-alive timeout") });
-				return;
-			}
-			if (!liveness.stale && at.since(heard).ge(soft)) {
-				liveness.stale = true;
-				this.#notifyStale();
-			}
-			let probe = heard.max(this.#lastPingAt).saturatingAdd(half);
-			if (at.ge(probe)) {
-				this.#ping();
-				this.#lastPingAt = at;
-				probe = at.saturatingAdd(half);
-			}
-			let next = probe.min(heard.saturatingAdd(hard));
-			if (!liveness.stale) next = next.min(heard.saturatingAdd(soft));
-			try {
-				await sleepUntil(next, { signal: liveness.stop.signal, ref: false });
-			} catch {
-				return; // Replaced, or the session ended.
-			}
-		}
 	}
 
 	/** Send a QX_PING request. */
@@ -1334,12 +1338,12 @@ export class Session implements WebTransport {
 		}
 	}
 
-	/** Effective idle timeout in ms, or 0 if disabled.
+	/** Negotiated idle timeout in ms, or 0 if disabled.
 	 *
-	 * Per RFC 9000 §10.1, the effective value is `min(our, peer)` of the non-zero advertised values
+	 * Per RFC 9000 §10.1, the negotiated value is `min(our, peer)` of the non-zero advertised values
 	 * (or the single non-zero one). If both are zero, idle timeouts are disabled.
 	 */
-	#effectiveIdleTimeoutMs(): bigint {
+	#negotiatedIdleTimeoutMs(): bigint {
 		if (!usesRecords(this.#version)) return 0n;
 		const a = this.#ourParams.maxIdleTimeout;
 		const b = this.#peerParams.maxIdleTimeout;
@@ -1350,45 +1354,75 @@ export class Session implements WebTransport {
 		return a < b ? a : b;
 	}
 
-	#startIdleTimerIfEnabled() {
-		this.#idleStop?.abort();
-		this.#idleStop = undefined;
-		const timeoutMs = this.#effectiveIdleTimeoutMs();
-		if (timeoutMs === 0n) return;
-		const stop = new AbortController();
-		this.#idleStop = stop;
-		void this.#idleLoop(Duration.millis(Number(timeoutMs)), stop.signal);
+	/** The idle timeout this session runs with, floored at {@link MIN_IDLE_TIMEOUT}, or undefined if disabled. */
+	#idleTimeout(): Duration | undefined {
+		const ms = this.#negotiatedIdleTimeoutMs();
+		if (ms === 0n) return undefined;
+		return Duration.millis(Number(ms)).max(MIN_IDLE_TIMEOUT);
 	}
 
-	// Sleeps until the idle deadline or the next keep-alive probe, whichever is first, reading
-	// the activity on each wake: it only moves both later, so a sleep never needs cutting short.
-	async #idleLoop(timeout: Duration, stop: AbortSignal) {
-		const third = timeout.div(3);
+	/**
+	 * How long the peer may go unheard before a probe, or undefined until the peer's parameters
+	 * arrive on a draft that carries QX_PING: 3/10 of the idle timeout, so a lost probe has room
+	 * for another before either side times out, as QUIC derives its PING interval. With neither
+	 * side's idle timeout nothing probes, so a server that sleeps between messages stays asleep.
+	 */
+	#probeInterval(): Duration | undefined {
+		if (!this.#paramsReceived || !this.probes) return undefined;
+		return this.#idleTimeout()?.mul(3).div(10);
+	}
+
+	#startIdleTimer() {
+		this.#idleStop?.abort();
+		this.#idleStop = undefined;
+		const timeout = this.#idleTimeout();
+		const probe = this.#probeInterval();
+		if (timeout === undefined && probe === undefined) return;
+		const stop = new AbortController();
+		this.#idleStop = stop;
+		void this.#idleLoop(timeout, probe, stop.signal);
+	}
+
+	// Sleeps until the idle deadline, the next probe, or the peer turning stale, whichever is
+	// first, reading the activity on each wake: it only moves them later, so a sleep never needs
+	// cutting short.
+	async #idleLoop(timeout: Duration | undefined, probe: Duration | undefined, stop: AbortSignal) {
 		for (;;) {
 			if (this.#closed || stop.aborted) return;
 			const at = now();
-			const expiry = this.#idleActivityAt().saturatingAdd(timeout);
-			if (at.ge(expiry)) {
-				// No frames have been sent or received within the negotiated limit. Abnormal:
-				// without a rejection this is indistinguishable from a graceful close(), which
-				// also settles with closeCode 0.
-				this.#end({ clean: false, cause: new Error("idle timeout") });
-				return;
+			let next: Instant | undefined;
+			if (timeout !== undefined) {
+				const expiry = this.#idleActivityAt().saturatingAdd(timeout);
+				if (at.ge(expiry)) {
+					// No frames have been sent or received within the negotiated limit. Abnormal:
+					// without a rejection this is indistinguishable from a graceful close(), which
+					// also settles with closeCode 0.
+					this.#end({ clean: false, cause: new Error("idle timeout") });
+					return;
+				}
+				next = expiry;
 			}
-			let next = expiry;
-			// Keep-alive: probe the peer once it has been unheard for a third of the timeout,
-			// whatever we sent meanwhile, so even a one-way sender draws an answer before the
-			// deadline. Nothing to keep alive before the peer has spoken at all. A keepAlive()
-			// owns the probes instead: its `hard` is within this timeout, so they arrive in time.
-			if (this.#paramsReceived && !this.#liveness) {
-				let probe = this.#lastRecvAt.max(this.#lastPingAt).saturatingAdd(third);
-				if (at.ge(probe)) {
+			if (probe !== undefined) {
+				// Probe the peer once it has been unheard for the interval, whatever we sent
+				// meanwhile, so even a one-way sender draws an answer before the deadline.
+				let probeAt = this.#lastRecvAt.max(this.#lastPingAt).saturatingAdd(probe);
+				if (at.ge(probeAt)) {
 					this.#ping();
 					this.#lastPingAt = at;
-					probe = at.saturatingAdd(third);
+					probeAt = at.saturatingAdd(probe);
 				}
-				next = next.min(probe);
+				next = next === undefined ? probeAt : next.min(probeAt);
+				if (!this.#stale) {
+					const staleAt = this.#lastRecvAt.saturatingAdd(probe.mul(STALE_INTERVALS));
+					if (at.ge(staleAt)) {
+						this.#stale = true;
+						this.#notifyStale();
+					} else {
+						next = next.min(staleAt);
+					}
+				}
 			}
+			if (next === undefined) return;
 			try {
 				await sleepUntil(next, { signal: stop });
 			} catch {
@@ -1691,7 +1725,6 @@ export class Session implements WebTransport {
 	#maxStreamPayload(id: Stream.Id, offset: bigint): bigint {
 		const peerMax = Frame.maxStreamPayload(this.#version, this.#sendFrameBudget(), id, offset);
 		const compatibilityMax = BigInt(Frame.MAX_FRAME_PAYLOAD);
-		// biome-ignore lint/complexity/useMathMinMax: bigint operands; Math.min/max throw on bigint.
 		const max = peerMax < compatibilityMax ? peerMax : compatibilityMax;
 		// Unreachable with a conforming peer: max_record_size is validated against
 		// the draft-01 minimum on arrival. Guard anyway - a zero budget would make
@@ -1739,7 +1772,6 @@ export class Session implements WebTransport {
 			// apply the compatibility ceiling for released receivers.
 			const start = send.offset;
 			const payloadMax = this.#maxStreamPayload(id, start);
-			// biome-ignore lint/complexity/useMathMinMax: bigint operands; Math.min/max throw on bigint.
 			const chunkMax = payloadMax < remaining ? payloadMax : remaining;
 
 			const sendable = Number(await send.claim(chunkMax, this.#connCredit, signal));
@@ -1977,7 +2009,6 @@ export class Session implements WebTransport {
 
 		this.#idleStop?.abort();
 		this.#idleStop = undefined;
-		this.#liveness?.stop.abort();
 		this.#notifyStale();
 
 		// A clean end ends the incoming readables; an abort errors them with its cause.
@@ -2026,7 +2057,7 @@ export class Session implements WebTransport {
 	}
 
 	/** Close the session with an application code and reason; a no-op once closed. */
-	close(info?: { closeCode?: number; reason?: string }) {
+	close(info?: CloseInfo) {
 		this.#end({ clean: true, code: info?.closeCode ?? 0, reason: info?.reason ?? "", send: true });
 	}
 
@@ -2035,6 +2066,7 @@ export class Session implements WebTransport {
 	 *  set this to roughly the bandwidth-delay product (RTT × estimated
 	 *  throughput) to keep the pipe full while leaving as much queued data as
 	 *  possible reprioritizable by the send scheduler. */
+	// fallow-ignore-next-line unused-class-member
 	setSendBufferSize(bytes: number) {
 		this.#sendBufferSize = sendBufferSize(bytes);
 		this.#wss?.setHighWaterMark?.(this.#sendBufferSize);
@@ -2042,11 +2074,13 @@ export class Session implements WebTransport {
 	}
 
 	/** Always `"default"`: the underlying TCP connection does its own congestion control. */
-	get congestionControl(): WebTransportCongestionControl {
+	// fallow-ignore-next-line unused-class-member
+	get congestionControl(): "default" {
 		return "default";
 	}
 
 	/** Always `"reliable-only"`: datagrams ride the WebSocket, so nothing is unreliable. */
+	// fallow-ignore-next-line unused-class-member
 	get reliability() {
 		return "reliable-only" as const;
 	}

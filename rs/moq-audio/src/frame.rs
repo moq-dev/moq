@@ -30,7 +30,7 @@ pub struct Frame {
 
 impl Frame {
 	/// PCM shown at `timestamp`, classified [`Activity::Active`].
-	pub fn new(data: Bytes, timestamp: Timestamp) -> Self {
+	pub fn new(timestamp: Timestamp, data: Bytes) -> Self {
 		Self {
 			timestamp,
 			data,

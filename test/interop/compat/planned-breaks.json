@@ -1,10 +1,33 @@
 {
 	"moq-lite-07-wip": {
-		"reason": "Re-accepted by the maintainer (2026-10-13): this draft is unpublished and its wire is still changing. Current and released lite-07-wip framing may differ. Reassess against every affected release; the remeasurement PR body and logs record the failing media, publication, and FETCH cells, with stable lite versions and same-source media as controls.",
+		"reason": "Retired by the moq-lite-07 cut (maintainer, 2026-12-04): current builds speak the published moq-lite-07, and a wip peer and a final peer refuse each other by ALPN. Released builds still offer the wip draft, whose framing differs; the remeasurement PR body and logs record the failing cells, with stable lite versions and same-source media as controls.",
 		"releases": {
-			"moq-cli": "0.14.18",
-			"moq-relay": "0.17.18",
+			"moq-cli": "0.14.20",
+			"moq-relay": "0.17.19",
 			"@moq/net": "0.4.8"
+		}
+	},
+	"lite-05-06-fetch": {
+		"reason": "Accepted by the maintainer (quest lite06-refuse-anchors, 2026-11-29): a current relay refuses a moq-lite 05/06 FETCH with NOT_SUPPORTED, so the released `moq fetch` through it fails. A current `moq fetch` over 05/06 asks a SUBSCRIBE instead, which passes through either relay while the relay caches the group.",
+		"releases": {
+			"moq-cli": "0.14.20"
+		},
+		"cells": {
+			"lanes": ["fetch"],
+			"versions": ["moq-lite-05", "moq-lite-06"],
+			"relay": "current"
+		}
+	},
+	"lite-05-06-fetch-js-publish": {
+		"reason": "The same refusal as lite-05-06-fetch: the js-publish cell's reader is the released `moq fetch` only when the publisher is current.",
+		"releases": {
+			"moq-cli": "0.14.20"
+		},
+		"cells": {
+			"lanes": ["js-publish"],
+			"versions": ["moq-lite-05", "moq-lite-06"],
+			"relay": "current",
+			"publisher": "current"
 		}
 	}
 }

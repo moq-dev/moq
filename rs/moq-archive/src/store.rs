@@ -32,17 +32,12 @@ impl<T: ObjectStore> Store<T> {
 		&self.prefix
 	}
 
-	/// Create a track's `.info`, or accept an existing object with the same parsed properties.
-	///
-	/// An existing `.info` in another format version is refused with [`Error::Version`].
-	pub(crate) async fn put_info(&self, track: &str, info: &Info) -> Result<()> {
+	/// Write a track's `.info` with `mode`. A create accepts an existing object with the same
+	/// parsed properties, and refuses one in another format version with [`Error::Version`].
+	pub(crate) async fn put_info(&self, track: &str, info: &Info, mode: PutMode) -> Result<()> {
 		let path = self.info_path(track)?;
 		let bytes = info.encode()?;
-		match self
-			.inner
-			.put_opts(&path, PutPayload::from(bytes), PutMode::Create.into())
-			.await
-		{
+		match self.inner.put_opts(&path, PutPayload::from(bytes), mode.into()).await {
 			Ok(_) => Ok(()),
 			Err(object_store::Error::AlreadyExists { .. }) => {
 				let existing = Info::decode(&self.get_bytes(&path).await?)?;
@@ -81,6 +76,7 @@ impl<T: ObjectStore> Store<T> {
 
 #[cfg(test)]
 mod tests {
+	use moq_net::Timescale;
 	use object_store::memory::InMemory;
 
 	use super::*;
@@ -92,8 +88,8 @@ mod tests {
 	#[tokio::test]
 	async fn info_create_get_and_idempotent_retry() {
 		let store = memory();
-		let info = Info::new(1, Some(1_000)).unwrap();
-		store.put_info("catalog.json", &info).await.unwrap();
+		let info = Info::new(1, Some(Timescale::new(1_000).unwrap())).unwrap();
+		store.put_info("catalog.json", &info, PutMode::Create).await.unwrap();
 		assert_eq!(store.get_info("catalog.json").await.unwrap(), info);
 
 		let path = Path::from("rec/catalog%2Ejson/.info");
@@ -105,7 +101,7 @@ mod tests {
 			)
 			.await
 			.unwrap();
-		store.put_info("catalog.json", &info).await.unwrap();
+		store.put_info("catalog.json", &info, PutMode::Create).await.unwrap();
 		let kept = ObjectStoreExt::get(store.inner(), &path)
 			.await
 			.unwrap()
@@ -118,7 +114,7 @@ mod tests {
 	#[tokio::test]
 	async fn malformed_or_unsupported_existing_info_is_refused_and_kept() {
 		let store = memory();
-		let info = Info::new(0, Some(1_000)).unwrap();
+		let info = Info::new(0, Some(Timescale::new(1_000).unwrap())).unwrap();
 		for (track, existing, check) in [
 			(
 				"v1",
@@ -135,7 +131,7 @@ mod tests {
 		] {
 			let path = Path::from(format!("rec/{track}/.info"));
 			store.inner().put(&path, existing.to_vec().into()).await.unwrap();
-			let err = store.put_info(track, &info).await.unwrap_err();
+			let err = store.put_info(track, &info, PutMode::Create).await.unwrap_err();
 			assert!(check(&err), "{track}: {err}");
 			let kept = store.inner().get(&path).await.unwrap().bytes().await.unwrap();
 			assert_eq!(&kept[..], existing, "{track} is not rewritten");
@@ -146,26 +142,36 @@ mod tests {
 	async fn info_property_mismatch_is_a_hard_error() {
 		let store = memory();
 		store
-			.put_info("video", &Info::new(0, Some(1_000)).unwrap())
+			.put_info(
+				"video",
+				&Info::new(0, Some(Timescale::new(1_000).unwrap())).unwrap(),
+				PutMode::Create,
+			)
 			.await
 			.unwrap();
 		assert!(matches!(
-			store.put_info("video", &Info::new(1, Some(1_000)).unwrap()).await,
+			store
+				.put_info(
+					"video",
+					&Info::new(1, Some(Timescale::new(1_000).unwrap())).unwrap(),
+					PutMode::Create
+				)
+				.await,
 			Err(Error::Priority {
 				existing: 0,
 				intended: 1
 			})
 		));
 		assert!(matches!(
-			store.put_info("video", &Info::new(0, Some(2_000)).unwrap()).await,
+			store.put_info("video", &Info::new(0, Some(Timescale::new(2_000).unwrap())).unwrap(), PutMode::Create).await,
 			Err(Error::TimescaleMismatch {
-				existing: Some(1000),
-				intended: Some(2000)
-			})
+				existing: Some(existing),
+				intended: Some(intended)
+			}) if existing.as_u64() == 1000 && intended.as_u64() == 2000
 		));
 		assert_eq!(
 			store.get_info("video").await.unwrap(),
-			Info::new(0, Some(1_000)).unwrap()
+			Info::new(0, Some(Timescale::new(1_000).unwrap())).unwrap()
 		);
 	}
 }

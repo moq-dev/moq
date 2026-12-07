@@ -1,5 +1,6 @@
 package dev.moq
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -42,19 +43,31 @@ fun TrackConsumer.frames(): Flow<Frame> = pull({ cancel() }) { readFrame() }
 /** Stream of best-effort datagrams in arrival order. */
 fun DatagramConsumer.datagrams(): Flow<Datagram> = pull({ cancel() }) { recv() }
 
-/** Stream of tracks requested by subscribers. */
+/** Stream of tracks requested by subscribers, ending once the broadcast closes. */
 fun BroadcastRequests.requestedTracks(): Flow<TrackRequest> =
     pull({ cancel() }) { requestedTrack() }
 
-/** Stream of the fills readers of one track need. */
+/**
+ * Stream of the fills readers of one track need; an aborted track throws its cause, and a closed
+ * broadcast throws [MoqException.Cancelled] or completes. It completes once the track ends: when
+ * its producer closes unfinished, or for a finished track, which its broadcast keeps for late
+ * readers, when the broadcast closes. The handler doesn't keep the track open.
+ */
 fun TrackRequests.requestedFills(): Flow<Fill> = pull({ cancel() }) { requestedFill() }
 
 /**
  * Stream of broadcasts requested beneath a claim, ending once the claim is retracted or the origin
- * closes. Ending the collection leaves the claim advertised; close or cancel the claim to retract
- * it.
+ * closes. Ending the collection early leaves the claim advertised; cancelling it while it waits
+ * retracts the claim, matching every binding.
  */
-fun Claim.requestedBroadcasts(): Flow<BroadcastRequest> = pull { requested() }
+fun Claim.requestedBroadcasts(): Flow<BroadcastRequest> = pull {
+    try {
+        requested()
+    } catch (e: CancellationException) {
+        cancel()
+        throw e
+    }
+}
 
 /** Stream of timestamped raw frames within a group. */
 fun GroupConsumer.frames(): Flow<Frame> = pull({ cancel() }) { readFrame() }
@@ -111,6 +124,6 @@ internal fun <T : Any> pull(next: suspend () -> T?): Flow<T> = flow {
 internal fun <T : Any> pull(cancel: () -> Unit, next: suspend () -> T?): Flow<T> =
     pull(next).onCompletion { cancel() }
 
-/** Stream of datagram tracks requested by consumers. */
+/** Stream of datagram tracks requested by consumers, ending once the broadcast closes. */
 fun DatagramRequests.requestedDatagrams(): Flow<DatagramRequest> =
     pull({ cancel() }) { requested() }

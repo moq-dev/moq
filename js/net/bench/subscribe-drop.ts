@@ -2,9 +2,10 @@
 
 import { defined } from "../src/defined.test-util.ts";
 import { randomHop } from "../src/hop.ts";
+import { hooks } from "../src/internal.ts";
 import { Publisher } from "../src/lite/publisher.ts";
 import { decodeSubscribeResponseMaybe, Subscribe } from "../src/lite/subscribe.ts";
-import { ALPN_07_WIP, Version } from "../src/lite/version.ts";
+import { ALPN_07, Version } from "../src/lite/version.ts";
 import { createMockTransportPair, textFrame } from "../src/mock.ts";
 import { Producer as OriginProducer } from "../src/origin.ts";
 import * as Path from "../src/path.ts";
@@ -28,7 +29,7 @@ try {
 					const broadcast = broadcastRoute.broadcast;
 					const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
 					for (let sequence = 0n; sequence < BigInt(groups); sequence++) {
-						const group = track.createGroup(sequence);
+						const group = hooks.createEmpty(track, sequence);
 						// A timed group holds frames from its start up to the next group's.
 						group.writeFrame(textFrame("frame", Timestamp.fromMillis(Number(sequence))));
 						group.finish();
@@ -42,7 +43,7 @@ try {
 				await Promise.all(
 					origins.flatMap(({ origin }) =>
 						Array.from({ length: subscribers }, async () => {
-							const pair = createMockTransportPair(ALPN_07_WIP);
+							const pair = createMockTransportPair(ALPN_07);
 							pair.server.createUnidirectionalStream = async () => {
 								throw new Error("no stream slot");
 							};

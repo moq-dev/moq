@@ -23,7 +23,7 @@ use tokio::sync::watch;
 pub struct Trigger {
 	tx: watch::Sender<Option<Window>>,
 	drain_timeout: Duration,
-	admission: moq_net::server::Admission,
+	admission: moq_tokio::server::Admission,
 }
 
 impl Trigger {
@@ -166,7 +166,7 @@ struct Window {
 /// and drains itself via [`drain_session`](Self::drain_session) when it fires.
 #[derive(Clone)]
 pub struct Observer {
-	pub(crate) admission: moq_net::server::Admission,
+	pub(crate) admission: moq_tokio::server::Admission,
 	rx: watch::Receiver<Option<Window>>,
 	state: watch::Sender<State>,
 	changes: watch::Receiver<State>,
@@ -256,7 +256,7 @@ impl Observer {
 	}
 
 	/// The admission tracker the drain waits on; give it to your own listener's `Config::admission`.
-	pub fn admission(&self) -> &moq_net::server::Admission {
+	pub fn admission(&self) -> &moq_tokio::server::Admission {
 		&self.admission
 	}
 
@@ -388,7 +388,7 @@ impl Observer {
 	/// Drain `session` with an empty-URI GOAWAY ("reconnect to me"), waiting for
 	/// the peer to leave.
 	///
-	/// This force-closes with [`moq_net::Error::GoawayTimeout`] at the drain's
+	/// This force-closes with [`moq_net::SessionError::GoawayTimeout`] at the drain's
 	/// deadline: [`drain_timeout`](Self::drain_timeout) after the trigger fired, or
 	/// after this call if it has not. It does not rely on the driver's own GOAWAY
 	/// timer, which starts only once the message is on the wire, so a peer that
@@ -425,7 +425,7 @@ impl Observer {
 			() = kio::clock::sleep_until(deadline) => {}
 		}
 		tracing::debug!("peer did not leave before the drain deadline; closing");
-		session.abort(moq_net::Error::GoawayTimeout);
+		session.abort(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout));
 		session.closed().await;
 	}
 
@@ -462,7 +462,7 @@ impl Observer {
 pub struct Serving {
 	// `None` only once the drain closed admission, which the connection's own
 	// admission prevents while it is held before the SETUP reply.
-	_active: Option<moq_net::server::Admitted>,
+	_active: Option<moq_tokio::server::Admitted>,
 	count: Count,
 	/// A cluster link this relay dialed, counted in [`State::links`] while open.
 	link: bool,
@@ -603,7 +603,6 @@ mod tests {
 				.unwrap()
 				.with_reconnect(false)
 				.connect(url)
-				.established()
 				.await
 		});
 		let admission = admissions.next().await.unwrap();
@@ -622,7 +621,7 @@ mod tests {
 	async fn withheld_websocket_setup_ends_at_the_deadline() {
 		let window = Duration::from_secs(1);
 		let mut config = crate::Config::default();
-		config.listen.timeout = Some((Duration::ZERO).into());
+		config.listen.timeout = Some(moq_tokio::cli::Bound::NONE);
 		config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
 		config.listen.tls.generate = vec!["localhost".into()];
 		config.web.ws = true;
@@ -706,7 +705,6 @@ mod tests {
 				.unwrap()
 				.with_reconnect(false)
 				.connect(url)
-				.established()
 				.await
 		});
 		let mut admission = admissions.next().await.unwrap();
@@ -741,7 +739,6 @@ mod tests {
 				.unwrap()
 				.with_reconnect(false)
 				.connect(url)
-				.established()
 				.await
 		});
 		let admission = admissions.next().await.unwrap();

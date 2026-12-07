@@ -16,7 +16,7 @@ use crate::pcm;
 use crate::{Error, Format, Layout};
 
 /// Samples per channel in one AAC-LC frame.
-const AAC_FRAME_SIZE: usize = 1024;
+pub(super) const AAC_FRAME_SIZE: usize = 1024;
 
 /// The audioObjectType of AAC-LC (ISO 14496-3 Table 1.17), `mp4a.40.2`.
 const AAC_LC: u8 = 2;
@@ -141,10 +141,13 @@ pub struct Config {
 	/// Layout accepted by the codec.
 	///
 	/// AAC takes the layouts its channelConfiguration names: mono, stereo, 3.0,
-	/// 4.0, 5.0, 5.1, and 7.1.
+	/// 4.0, 5.0, 5.1, and 7.1. Windows' Media Foundation encoder codes mono,
+	/// stereo, and 5.1 of those.
 	pub layout: Layout,
 	/// Bitrate in bits per second. `None` lets the codec pick. PCM requires
 	/// `None` because its bitrate is fixed by the sample rate and channel count.
+	/// AAC through Media Foundation takes only a bitrate its encoder offers for
+	/// the rate and layout, and refuses any other.
 	///
 	/// Rates too low for Opus to code anything at the chosen
 	/// [`frame_duration`](Self::frame_duration) are rejected. The floor is 1200
@@ -201,7 +204,6 @@ impl Config {
 	/// Codec rules live here rather than in a backend, so every backend of a
 	/// codec refuses the same config.
 	fn frame_size(&self) -> Result<usize, Error> {
-		self.layout.validate()?;
 		let (rate, channels) = (self.sample_rate, self.layout.channels());
 
 		match self.codec {
@@ -263,7 +265,7 @@ fn aac_frame_duration(sample_rate: u32) -> Duration {
 /// one from a bare count would mislabel the rest: config 3 is 3.0 where the
 /// count's default layout is 2.1, and 6.1 has no config the encoder writes.
 /// 7.1 takes config 7, the one every decoder reads as eight channels.
-fn aac_config(config: &Config) -> Result<moq_mux::codec::aac::Config, Error> {
+pub(super) fn aac_config(config: &Config) -> Result<moq_mux::codec::aac::Config, Error> {
 	let layout = config.layout;
 	if !matches!(
 		layout,
@@ -701,7 +703,7 @@ mod tests {
 			assert_eq!(enc.frame_size(), samples);
 
 			let packet = crate::single(enc.encode_all(&vec![0.0f32; samples]).unwrap());
-			let coded = moq_opus::packet::samples_per_frame(&packet.payload, 48_000);
+			let coded = kodecs_opus::packet::samples_per_frame(&packet.payload, 48_000);
 			assert_eq!(coded, Some(samples), "{millis} ms packet");
 		}
 	}
@@ -863,7 +865,11 @@ mod tests {
 			assert!(matches!(err, Err(Error::Unsupported(_))), "{layout:?}");
 		}
 
-		for layout in [Layout::TwoPointOne, Layout::Quad, Layout::Discrete(3)] {
+		for layout in [
+			Layout::TwoPointOne,
+			Layout::Quad,
+			Layout::Discrete(3.try_into().unwrap()),
+		] {
 			let mut enc = Encoder::new(&Config {
 				codec: Codec::Pcm,
 				..Config::new(48_000, layout)
@@ -921,7 +927,7 @@ mod tests {
 		let err = Encoder::new(&Config {
 			codec: Codec::Pcm,
 			frame_duration: Duration::from_secs(1),
-			..Config::new(u32::MAX, Layout::Discrete(u32::MAX))
+			..Config::new(u32::MAX, Layout::Discrete(std::num::NonZeroU32::MAX))
 		});
 		assert!(matches!(err, Err(Error::Unsupported(_))));
 	}
@@ -932,7 +938,7 @@ mod tests {
 	fn pcm_passes_discrete_multichannel_samples_through() {
 		let config = Config {
 			codec: Codec::Pcm,
-			..Config::new(48_000, Layout::Discrete(3))
+			..Config::new(48_000, Layout::Discrete(3.try_into().unwrap()))
 		};
 		let mut encoder = Encoder::new(&config).unwrap();
 		let catalog = encoder.catalog();
@@ -950,7 +956,7 @@ mod tests {
 
 	#[test]
 	fn opus_refuses_discrete_layout() {
-		let config = Config::new(48_000, Layout::Discrete(2));
+		let config = Config::new(48_000, Layout::Discrete(2.try_into().unwrap()));
 		assert!(matches!(Encoder::new(&config), Err(Error::Unsupported(_))));
 	}
 
@@ -958,14 +964,17 @@ mod tests {
 		Config::from_input(Codec::Aac, &Input::new(48_000, layout))
 	}
 
-	/// Open `config` on the test stub, since this host has no AAC encoder.
+	/// Open `config` on the test stub, so these tests run the same with or without
+	/// a platform AAC encoder.
 	fn stub(config: &Config) -> Result<Encoder, Error> {
 		let _stub = backend::stub::install();
 		Encoder::new(config)
 	}
 
-	/// Without the stub, the public constructor sees the real tiers and refuses.
+	/// Without the stub, the public constructor sees the real tiers and refuses
+	/// where no platform encoder is compiled in.
 	#[test]
+	#[cfg(not(target_os = "windows"))]
 	fn aac_is_refused_without_an_encoder() {
 		let err = Encoder::new(&aac(Layout::Stereo))
 			.err()
@@ -1011,7 +1020,7 @@ mod tests {
 			Layout::TwoPointOne,
 			Layout::Quad,
 			Layout::SixPointOne,
-			Layout::Discrete(2),
+			Layout::Discrete(2.try_into().unwrap()),
 		] {
 			let result = stub(&aac(layout));
 			let detail = result.as_ref().err().map(ToString::to_string);

@@ -39,13 +39,11 @@ fn track_largest_and_group_ready() {
 	);
 	assert!(!present, "an empty track has no largest position");
 
-	let first = id(moq_publish_track_group_at(track, 3));
-	for part in [b"a".as_slice(), b"b"] {
-		assert_eq!(
-			unsafe { moq_publish_group_frame(first, part.as_ptr(), part.len(), &micros(0)) },
-			0
-		);
-	}
+	let first = id(unsafe { moq_publish_track_group(track, b"a".as_ptr(), 1, &micros(3)) });
+	assert_eq!(
+		unsafe { moq_publish_group_frame(first, b"b".as_ptr(), 1, &micros(3)) },
+		0
+	);
 	assert_eq!(
 		unsafe { moq_publish_track_largest(track, &mut group, &mut frame, &mut present) },
 		0
@@ -128,8 +126,8 @@ fn group_ready_across_a_broadcast_close() {
 	assert_eq!(moq_publish_track_finish_at(declared, 1), 0);
 
 	let (open_group, declared_group) = (
-		id(unsafe { moq_publish_track_group(open, &micros(0)) }),
-		id(moq_publish_track_group_at(declared, 0)),
+		id(unsafe { moq_publish_track_group(open, std::ptr::null(), 0, &micros(0)) }),
+		id(unsafe { moq_publish_track_group(declared, std::ptr::null(), 0, &micros(0)) }),
 	);
 	// Unread, so both waits park.
 	let (mut open_wait, mut declared_wait) = (ReadyWait::park(open_group), ReadyWait::park(declared_group));
@@ -149,8 +147,9 @@ fn group_ready_across_a_broadcast_close() {
 	assert_eq!(moq_publish_group_finish(declared_group), 0);
 	assert!(declared_wait.woken() && declared_wait.poll());
 
-	assert!(
-		moq_publish_group_abort(open_group, 0) < 0,
+	assert_eq!(
+		moq_publish_group_abort(open_group),
+		0,
 		"the close already ended the group; this only releases its handle"
 	);
 	assert_eq!(moq_origin_close(origin), 0);
@@ -244,15 +243,16 @@ fn session_tokens_and_grants() {
 		0
 	);
 
-	// The grant is delivered at once; the default protocol carries no AUTH, so it stays absent.
+	// The grant is delivered at once: lite-07's AUTH_OK lets the client subscribe to what the
+	// server serves and publish nothing.
 	let grants = Callback::new();
 	let watcher = id(unsafe { moq_session_grants(client, Some(channel_callback), grants.ptr) });
 	let grant = id(grants.recv());
 	let mut info: moq_grant = unsafe { std::mem::zeroed() };
 	info.present = true;
 	assert_eq!(unsafe { moq_grant_info(grant, &mut info) }, 0);
-	assert!(!info.present);
-	assert_eq!((info.publish_len, info.subscribe_len), (0, 0));
+	assert!(info.present);
+	assert_eq!((info.publish_len, info.subscribe_len), (0, 1));
 	assert_eq!(moq_grant_free(grant), 0);
 	assert!(moq_grant_free(grant) < 0);
 	assert_eq!(moq_session_grants_cancel(watcher), 0);
@@ -289,12 +289,25 @@ fn session_tokens_and_grants() {
 	assert_eq!(moq_origin_close(received), 0);
 }
 
+/// A rate Opus doesn't take snaps up to one it does, as for a producer's input.
+#[test]
+fn audio_encoder_snaps_an_opus_rate() {
+	let output = moq_audio_encoder_output {
+		codec: moq_audio_codec::MOQ_AUDIO_CODEC_OPUS as u32,
+		sample_rate: 44_100,
+		channels: 1,
+		bitrate: 0,
+		frame_duration_us: 0,
+	};
+	let encoder = id(unsafe { moq_audio_encoder_create(&output) });
+	assert_eq!(moq_audio_encoder_frame_size(encoder), 960, "20 ms at 48 kHz");
+	assert_eq!(moq_audio_encoder_free(encoder), 0);
+}
+
 #[test]
 fn audio_encoder_without_a_broadcast() {
-	let codec = b"opus";
 	let output = moq_audio_encoder_output {
-		codec: codec.as_ptr().cast(),
-		codec_len: codec.len(),
+		codec: moq_audio_codec::MOQ_AUDIO_CODEC_OPUS as u32,
 		sample_rate: 0,
 		channels: 0,
 		bitrate: 0,
@@ -356,7 +369,7 @@ fn video_encoder_without_a_broadcast() {
 		codec: moq_video_codec::MOQ_VIDEO_CODEC_H264 as u32,
 		bitrate: 0,
 		join_us: 0,
-		kind: moq_video_encoder_kind::MOQ_VIDEO_ENCODER_KIND_SOFTWARE as u32,
+		backend: moq_video_encoder_backend::MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE as u32,
 		encoder: std::ptr::null(),
 		encoder_len: 0,
 	};
@@ -409,6 +422,7 @@ fn native_surfaces_are_unsupported_off_apple() {
 		height: 0,
 		start: 0,
 		surface: true,
+		..Default::default()
 	};
 	assert_eq!(
 		unsafe { moq_decode_video(1, 0, &output, Some(ignore_callback), std::ptr::null_mut()) },

@@ -10,8 +10,8 @@ origin, muxes it back to FLV, and streams the tags down to the player. It's the
 sibling of `moq-srt`, `moq-cli` HLS import/export, and `moq-webrtc`'s WHIP/WHEP. Both
 legacy RTMP (H.264 + AAC) and enhanced RTMP (E-RTMP: HEVC, AV1, VP9, Opus, AC-3)
 work in each direction, since the codec handling lives in the `moq-mux` FLV
-demuxer/muxer. Pure Rust: the protocol is provided by `rml_rtmp`, with no librtmp
-or ffmpeg dependency.
+demuxer/muxer. Pure Rust: the protocol is provided by
+[`kodecs-rtmp`](https://github.com/moq-dev/kodecs/tree/main/kodecs-rtmp), with no librtmp or ffmpeg dependency.
 
 ## Library
 
@@ -27,7 +27,8 @@ policy live in your loop.
 ```rust
 let mut server = moq_rtmp::Server::bind("0.0.0.0:1935".parse()?).await?;
 let consumer = origin.consume(); // players are served out of this
-while let Some(request) = server.accept().await {
+loop {
+    let request = server.accept().await;
     let origin = origin.clone();
     let consumer = consumer.clone();
     // Spawn per connection: `accept` pumps media for the whole connection, so
@@ -54,15 +55,14 @@ while let Some(request) = server.accept().await {
 
 Two ways to serve `rtmps://`:
 
-- **Let the gateway terminate TLS.** Call `Server::with_tls` with a
-  `rustls::ServerConfig`, and the listener serves RTMPS alongside plaintext RTMP
-  on the same port: a client that opens with a TLS ClientHello is
-  TLS-terminated, any other is served as plaintext. Build the config from a
-  `moq_tokio::tls::Listen` instance (RTMPS has no ALPN), or supply any
-  `rustls::ServerConfig`. Call `Server::with_plaintext(false)` to serve RTMPS
-  only: a plaintext client is refused at its first byte, so stream keys never
-  cross the network unencrypted. Refusing plaintext without a TLS config makes
-  `accept` refuse to run.
+- **Let the gateway terminate TLS.** Call `Server::with_tls` with
+  `Tls::Optional` and a `rustls::ServerConfig`, and the listener serves RTMPS
+  alongside plaintext RTMP on the same port: a client that opens with a TLS
+  ClientHello is TLS-terminated, any other is served as plaintext. Build the
+  config from a `moq_tokio::tls::Listen` instance (RTMPS has no ALPN), or supply
+  any `rustls::ServerConfig`. `Tls::Required` serves RTMPS only: a plaintext
+  client is refused at its first byte, so stream keys never cross the network
+  unencrypted.
 
   ```rust
   let mut tls = moq_tokio::tls::Listen::default();
@@ -71,19 +71,18 @@ Two ways to serve `rtmps://`:
 
   let server = moq_rtmp::Server::bind("0.0.0.0:1935".parse()?)
       .await?
-      .with_tls(server_config) // Arc<rustls::ServerConfig>: rtmp:// and rtmps://
-      .with_plaintext(false); // optional: rtmps:// only
+      .with_tls(moq_rtmp::Tls::Required(server_config)); // or Tls::Optional: rtmp:// too
   ```
 
 - **Bring your own transport.** Accept the connection and complete the TLS
   handshake yourself (or use any other `AsyncRead + AsyncWrite` stream: a proxy
-  socket, a test pipe), then hand the established stream to `accept_stream`,
+  socket, a test pipe), then hand the established stream to `Request::handshake`,
   which runs the RTMP handshake and yields the same `Request`:
 
   ```rust
   moq_rtmp::configure_socket(&tcp, peer); // Nagle off, keepalive on
   let tls = acceptor.accept(tcp).await?; // your tokio_rustls TlsAcceptor
-  if let Some(request) = moq_rtmp::accept_stream(tls, peer).await? {
+  if let Some(request) = moq_rtmp::Request::handshake(tls, peer).await? {
       // authorize, then match on Request::Publish / Request::Play and accept it
   }
   ```
@@ -93,6 +92,44 @@ Two ways to serve `rtmps://`:
   only thing that reaps a **play** session whose viewer vanished without a FIN:
   a publisher that sends no media for 30 seconds is dropped, but a play session sitting on
   a quiet broadcast neither reads nor writes, so nothing else would notice.
+
+### Forwarding a publish
+
+`Publish::forward` tees an accepted publish: it publishes into the origin like
+`accept` and relays the client's audio, video, and AMF0 script data messages
+(captions and enhanced-RTMP multitrack included) to a remote server unchanged, with
+their timestamps. A data message `kodecs-rtmp` cannot decode as AMF0 (an AMF3 body,
+or AMF0 values such as dates and long strings) ends the publish, as it does for `accept`. It takes the remote publish still being opened and starts it once
+the broadcast path is reserved: the client hears it succeeded only once the
+remote agreed, is rejected when the remote refuses, and a client that leaves
+first drops the dial unfinished:
+
+```rust
+let dial = async {
+    let remote = moq_rtmp::Client::connect(moq_rtmp::Connect::new(url).with_tls(tls)).await?;
+    remote.forward(remote_stream_key).await
+};
+// One deadline over the whole dial. The refusal sent to the client when it fails
+// runs after it, under its own 5 second budget.
+let dial = async {
+    kio::clock::timeout(Duration::from_secs(5), dial)
+        .await
+        .map_err(|_| moq_rtmp::Error::Session("the remote did not accept in time".into()))?
+};
+publish.forward(moq_rtmp::Import::new(&origin, path), dial).await?;
+```
+
+Either side ending ends both: the remote failing or closing drops the client,
+and the client unpublishing or disconnecting does the same at the remote. The
+client runs at the remote's pace, as it would dialing the remote directly, and
+nothing is transcoded, so the remote must take the client's codecs and framing.
+
+For custom fanout, independent failure isolation, or mid-stream target switching,
+call `Publish::open` to read raw `Message`s (`Audio`, `Video`, `Data`) directly
+and feed them into any number of `Import::open` (`Importer`) and `Client::forward`
+(`Forward`) sinks under your own scheduling and failover policy. `open` tells the
+client its publish succeeded, so open the sinks it needs first (`Import::open`
+reserves the broadcast path) and `reject` the publish when one fails.
 
 ## CLI
 

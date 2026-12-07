@@ -3,7 +3,6 @@
 //! Control counters cross real protocol drivers, including legacy multiplexing.
 
 use crate::support::AppendNext;
-use crate::support::AtStart;
 use crate::support::{
 	harness::{MockConnectOptions, connect_mock, now, spawn, subscribed},
 	mock::create_mock_session_pair,
@@ -26,7 +25,7 @@ async fn control_classes_cross_lite_and_ietf_sessions_without_counting_payload()
 	for version in [
 		"moq-lite-03",
 		"moq-lite-06",
-		"moq-lite-07-wip",
+		"moq-lite-07",
 		"moq-transport-22",
 		"moq-transport-23",
 	] {
@@ -62,10 +61,7 @@ async fn control_classes_cross_lite_and_ietf_sessions_without_counting_payload()
 			.unwrap();
 		let mut sub = remote.track("video").unwrap().subscribe(None).await.unwrap();
 		subscribed(&track).await;
-		let mut group = track.append_next().unwrap();
-		group
-			.write_frame(group.at_start(), bytes::Bytes::from(vec![7; 64 * 1024]))
-			.unwrap();
+		let group = track.append_next(bytes::Bytes::from(vec![7; 64 * 1024])).unwrap();
 		group.finish().unwrap();
 		let mut group = sub.recv_group().await.unwrap().unwrap();
 		assert_eq!(group.read_frame().await.unwrap().unwrap().payload.len(), 64 * 1024);
@@ -89,7 +85,7 @@ async fn control_classes_cross_lite_and_ietf_sessions_without_counting_payload()
 /// admitted with, even for a session with neither origin.
 #[kio::test]
 async fn setup_counts_under_the_admitted_stats() {
-	for version in ["moq-lite-07-wip", "moq-transport-22", "moq-transport-23"] {
+	for version in ["moq-lite-07", "moq-transport-22", "moq-transport-23"] {
 		let version: moq_net::Version = version.parse().unwrap();
 		let registry = Registry::new(Default::default());
 		let tier = Tier::new(moq_net::Path::from_static("internal"));

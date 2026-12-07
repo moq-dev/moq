@@ -8,19 +8,17 @@
 //! for it, while L, which sent the GOAWAY, sends none. A reader at A reads L's
 //! broadcast, so a link stays up while it reads, and L exits once it stops.
 
+use moq_net::frame::Frame;
 use std::time::Duration;
 
 use moq_net::origin::{Cost, RouteKind};
 use moq_net::stats::{Registry, Routes, Withdrawal};
 use moq_relay::{Config, Relay, shutdown};
 
+use crate::timed;
+
 /// Only a hang reaches it.
 const TIMEOUT: Duration = Duration::from_secs(10);
-
-/// A millisecond track: the frames written here carry timestamps.
-fn timed() -> moq_net::track::Info {
-	moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)
-}
 
 /// One relay running on the test runtime.
 struct Node {
@@ -48,7 +46,7 @@ impl Node {
 		config.connect.tls.insecure = Some(true);
 		config.connect.websocket.enabled = Some(false);
 		// Only lite-07 carries the route layer, which a relay offers only when asked.
-		let lite07: moq_net::Version = "moq-lite-07-wip".parse().unwrap();
+		let lite07: moq_net::Version = "moq-lite-07".parse().unwrap();
 		config.listen.version = vec![lite07];
 		config.connect.version = vec![lite07];
 		config.cluster.connect = peers
@@ -68,7 +66,7 @@ impl Node {
 				leases.push(lease);
 			}
 		});
-		let port = relay.addr().expect("bound UDP").port();
+		let port = relay.quic_addr().expect("bound UDP").port();
 		let stats = relay.cluster().stats.clone();
 		let origin = relay.cluster().origin.clone();
 		let trigger = relay.shutdown_trigger().clone();
@@ -212,12 +210,12 @@ impl Mesh {
 	/// Write a group at L and wait for the reader at A to receive it.
 	async fn reads(&mut self) {
 		let sequence = self.track.largest().map_or(0, |largest| largest.group + 1);
-		let mut group = self
+		let group = self
 			.track
-			.append_group(moq_net::Timestamp::from_millis(sequence).unwrap())
-			.unwrap();
-		group
-			.write_frame(moq_net::Timestamp::from_millis(sequence).unwrap(), b"l".as_ref())
+			.append_group(Frame::new(
+				moq_net::Timestamp::from_millis(sequence).unwrap(),
+				b"l".as_ref(),
+			))
 			.unwrap();
 		group.finish().unwrap();
 		loop {
@@ -320,12 +318,12 @@ async fn a_dialed_link_still_read_at_the_deadline_is_forced() {
 }
 
 /// A publisher's session to the relay at `port`, publishing the broadcast `name`.
-fn publisher(port: u16, name: &str) -> (moq_tokio::Connection, moq_net::origin::Route) {
+async fn publisher(port: u16, name: &str) -> (moq_tokio::Connection, moq_net::origin::Route) {
 	let mut config = moq_tokio::connect::Config::default();
 	config.bind = Some("127.0.0.1:0".parse().unwrap());
 	config.tls.insecure = Some(true);
 	config.websocket.enabled = Some(false);
-	config.version = vec!["moq-lite-07-wip".parse().unwrap()];
+	config.version = vec!["moq-lite-07".parse().unwrap()];
 	let origin = moq_tokio::origin::spawn();
 	let broadcast = origin.route(name, moq_net::origin::RouteOptions::default()).unwrap();
 	let url: url::Url = format!("https://127.0.0.1:{port}/").parse().unwrap();
@@ -337,6 +335,10 @@ fn publisher(port: u16, name: &str) -> (moq_tokio::Connection, moq_net::origin::
 		// whose replacement relay has yet to come up.
 		.with_restart(moq_tokio::Restart::Handoff)
 		.connect(url);
+	let connection = kio::clock::timeout(TIMEOUT, connection)
+		.await
+		.expect("publisher connect timed out")
+		.expect("publisher connect failed");
 	(connection, broadcast)
 }
 
@@ -349,7 +351,7 @@ async fn a_dialed_link_announces_until_the_relays_publishers_leave() {
 	let Mesh { a, c, l, reader, .. } = Mesh::start(DRAIN).await;
 	drop(reader);
 
-	let (publisher, _broadcast) = publisher(l.port, "p");
+	let (publisher, _broadcast) = publisher(l.port, "p").await;
 	a.learns("p").await;
 	let mut routes = a.origin.consume().routes();
 

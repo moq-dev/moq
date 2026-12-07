@@ -134,8 +134,12 @@ class Runtime(unittest.TestCase):
     def test_workers_must_match_the_backend_and_count(self):
         with tempfile.TemporaryDirectory() as directory:
             tasks = Path(directory)
-            for backend, prefix in [("tokio-workers", "moq-quic"), ("io-uring-workers", "moq-uring")]:
-                with self.subTest(backend=backend):
+            for backend, prefix in [
+                ("tokio-workers", "kuic"),
+                ("tokio-workers", "moq-quic"),
+                ("io-uring-workers", "moq-uring"),
+            ]:
+                with self.subTest(backend=backend, prefix=prefix):
                     for path in tasks.glob("*/comm"):
                         path.unlink()
                     names = [f"{prefix}-0", f"{prefix}-1", "tokio-runtime-w", "moq-relay"]
@@ -148,7 +152,7 @@ class Runtime(unittest.TestCase):
                     for selected, count in [(other, 2), (backend, 1), (backend, 3)]:
                         with self.assertRaises(ValueError):
                             runtime.verify(tasks, selected, count)
-                    (tasks / "2/comm").write_text("moq-quic-2" if prefix == "moq-uring" else "moq-uring-2")
+                    (tasks / "2/comm").write_text("kuic-2" if prefix == "moq-uring" else "moq-uring-2")
                     with self.assertRaises(ValueError):
                         runtime.verify(tasks, backend, 2)
 
@@ -373,14 +377,14 @@ class Reduce(unittest.TestCase):
         ]
 
     def test_recorded_cpu_ignores_outer_schedstat_window(self):
-        result, _ = profile.reduce({"1": "moq-quic-0"}, self.records(), {"1": 0}, {"1": 999})
+        result, _ = profile.reduce({"1": "kuic-0"}, self.records(), {"1": 0}, {"1": 999})
         self.assertEqual(result["version"], 3)
         self.assertEqual(result["window_ns"], 30)
         # CPU ends at the sampled switch-out, where the wait begins, so the two tile the window.
         self.assertEqual(result["workers"]["1"]["cpu_ns"], 10)
         self.assertEqual(result["workers"]["1"]["other_off_cpu_ns"], 20)
         # A worker with recorded switches never uses schedstat, even if it did not advance.
-        unchanged, _ = profile.reduce({"1": "moq-quic-0"}, self.records(), {"1": 7}, {"1": 7})
+        unchanged, _ = profile.reduce({"1": "kuic-0"}, self.records(), {"1": 7}, {"1": 7})
         self.assertEqual(result, unchanged)
 
     def test_first_out_and_last_in_clip_to_shared_window(self):
@@ -389,7 +393,7 @@ class Reduce(unittest.TestCase):
             ("1", 16, "PERF_RECORD_SWITCH OUT preempt", []),
             ("1", 30, "PERF_RECORD_SWITCH IN", []),
         ]
-        result, _ = profile.reduce({"1": "moq-quic-0"}, records, {"1": 0}, {"1": 500})
+        result, _ = profile.reduce({"1": "kuic-0"}, records, {"1": 0}, {"1": 500})
         self.assertEqual(result["workers"]["1"]["cpu_ns"], 15)  # [10,15] + [30,40]
         self.assertEqual(result["workers"]["1"]["other_off_cpu_ns"], 15)
 
@@ -401,7 +405,7 @@ class Reduce(unittest.TestCase):
             ("1", 21, "PERF_RECORD_SWITCH OUT", []),
             ("2", 50, "PERF_RECORD_SWITCH IN", []),
         ]
-        result, _ = profile.reduce({"1": "moq-quic-0"}, records, {"1": 0}, {"1": 1000})
+        result, _ = profile.reduce({"1": "kuic-0"}, records, {"1": 0}, {"1": 1000})
         self.assertEqual(result["workers"]["1"]["cpu_ns"], 10)
         self.assertEqual(result["workers"]["1"]["other_off_cpu_ns"], 30)
 
@@ -409,7 +413,7 @@ class Reduce(unittest.TestCase):
         records = profile.parse(FIXTURE)
         start = min(row[1] for row in records) - 3000
         end = max(row[1] for row in records) + 3000
-        names = {IDLE: "moq-quic-0", MUTEX: "moq-quic-1", ALLOCATOR: "moq-quic-2"}
+        names = {IDLE: "kuic-0", MUTEX: "kuic-1", ALLOCATOR: "kuic-2"}
         # The historical stack fixture omits OUT sideband records; restore them beside samples.
         records += [(tid, at, "PERF_RECORD_SWITCH OUT", []) for tid, at, event, _ in records if event == profile.EVENT]
         records += [("outside", start, "PERF_RECORD_SWITCH IN", []), ("outside", end, "PERF_RECORD_SWITCH OUT", [])]
@@ -425,42 +429,40 @@ class Reduce(unittest.TestCase):
 
     def test_silent_worker_refused(self):
         with self.assertRaisesRegex(ValueError, "ambiguous"):
-            profile.reduce({"1": "moq-quic-0", "2": "moq-quic-1"}, self.records(), {"1": 0, "2": 0}, {"1": 1, "2": 1})
+            profile.reduce({"1": "kuic-0", "2": "kuic-1"}, self.records(), {"1": 0, "2": 0}, {"1": 1, "2": 1})
 
     def test_switches_without_samples_refused(self):
         records = [row for row in self.records() if row[2] != profile.EVENT]
         with self.assertRaisesRegex(ValueError, "no sampled switch-out"):
-            profile.reduce({"1": "moq-quic-0"}, records, {"1": 0}, {"1": 1})
+            profile.reduce({"1": "kuic-0"}, records, {"1": 0}, {"1": 1})
 
     def test_sleeping_worker_reported_idle(self):
-        result, _ = profile.reduce(
-            {"1": "moq-quic-0", "2": "moq-quic-1"}, self.records(), {"1": 0, "2": 7}, {"1": 1, "2": 7}
-        )
+        result, _ = profile.reduce({"1": "kuic-0", "2": "kuic-1"}, self.records(), {"1": 0, "2": 7}, {"1": 1, "2": 7})
         self.assertEqual(list(result["workers"]), ["1"])
-        self.assertEqual(result["idle"], ["moq-quic-1"])
+        self.assertEqual(result["idle"], ["kuic-1"])
         with self.assertRaisesRegex(ValueError, "no worker ran"):
-            profile.reduce({"2": "moq-quic-1"}, self.records(), {"2": 7}, {"2": 7})
+            profile.reduce({"2": "kuic-1"}, self.records(), {"2": 7}, {"2": 7})
 
     def test_unresolved_stacks_refused_per_worker(self):
         records = self.records() + self.records("2", ["[unknown]", "syscall"])
         with self.assertRaisesRegex(ValueError, "no resolved MoQ frames"):
-            profile.reduce({"1": "moq-quic-0", "2": "moq-quic-1"}, records, {"1": 0, "2": 0}, {"1": 1, "2": 1})
+            profile.reduce({"1": "kuic-0", "2": "kuic-1"}, records, {"1": 0, "2": 0}, {"1": 1, "2": 1})
 
     def test_duplicate_same_switch_is_idempotent(self):
         records = self.records()
-        expected, _ = profile.reduce({"1": "moq-quic-0"}, records, {"1": 0}, {"1": 1})
+        expected, _ = profile.reduce({"1": "kuic-0"}, records, {"1": 0}, {"1": 1})
         # Repeating either state at the same instant adds no interval.
         duplicate = records + [row for row in records if row[2].startswith("PERF_RECORD_SWITCH ")]
-        result, _ = profile.reduce({"1": "moq-quic-0"}, duplicate, {"1": 0}, {"1": 1})
+        result, _ = profile.reduce({"1": "kuic-0"}, duplicate, {"1": 0}, {"1": 1})
         self.assertEqual(result, expected)
 
     def test_invalid_switch_stream_refused(self):
         records = self.records() + [("1", 15, "PERF_RECORD_SWITCH IN", [])]
         with self.assertRaisesRegex(ValueError, "nonalternating"):
-            profile.reduce({"1": "moq-quic-0"}, records, {"1": 0}, {"1": 1})
+            profile.reduce({"1": "kuic-0"}, records, {"1": 0}, {"1": 1})
         for records in [[], [("1", 10, "PERF_RECORD_SWITCH IN", [])]]:
             with self.assertRaisesRegex(ValueError, "no recorded switch window"):
-                profile.reduce({"1": "moq-quic-0"}, records, {"1": 0}, {"1": 1})
+                profile.reduce({"1": "kuic-0"}, records, {"1": 0}, {"1": 1})
 
 
 CPU_FIXTURE = """\
@@ -468,7 +470,7 @@ CPU_FIXTURE = """\
 \t    ffffffff81000000 [unknown] ([kernel.kallsyms])
 \t    ffffffff81000100 [unknown] ([kernel.kallsyms])
 \t    7ffff7d2c07a sendmsg (/nix/store/glibc/lib/libc.so.6)
-\t    5555569d8ae4 <moq_quic::Endpoint>::send (/moq/moq-relay)
+\t    5555569d8ae4 <kuic::Endpoint>::send (/moq/moq-relay)
 \t    5555569d8608 std::thread::run (/moq/moq-relay)
 12 100.001000001: cpu-clock:
 \t    5555569d8ae4 <moq_net::Session>::poll (/moq/moq-relay)
@@ -487,13 +489,13 @@ class Cpu(unittest.TestCase):
         self.assertEqual(profile.parse(CPU_FIXTURE)[0][3][0], "sendmsg")
 
     def test_workers_fold_into_their_role(self):
-        names = {"11": "moq-quic-0", "12": "moq-quic-1"}
+        names = {"11": "kuic-0", "12": "kuic-1"}
         result, folded = profile.fold(names, profile.parse(CPU_FIXTURE, kernel=True), 0.5)
         self.assertEqual(result["samples"], 3)
-        self.assertEqual(result["threads"], {"moq-quic-0": 1, "moq-quic-1": 1, "tid-13": 1})
+        self.assertEqual(result["threads"], {"kuic-0": 1, "kuic-1": 1, "tid-13": 1})
         self.assertAlmostEqual(result["sampled_cores"], 3 / 999 / 0.5)
-        self.assertEqual(folded["moq-quic;std::thread::run;<moq_quic::Endpoint>::send;sendmsg;[kernel]"], 1)
-        self.assertEqual(folded["moq-quic;std::thread::run;<moq_net::Session>::poll"], 1)
+        self.assertEqual(folded["kuic;std::thread::run;<kuic::Endpoint>::send;sendmsg;[kernel]"], 1)
+        self.assertEqual(folded["kuic;std::thread::run;<moq_net::Session>::poll"], 1)
 
     def test_empty_or_unresolved_refused(self):
         with self.assertRaisesRegex(ValueError, "no CPU samples"):

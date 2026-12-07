@@ -20,7 +20,7 @@ console.log(obs.version.obs, obs.plugin); // "32.2.2", true when the MoQ plugin 
 // A dedicated "MoQ" profile, tuned for low latency, with three simulcast renditions.
 const { ignored } = await obs.configure({
 	destination: { kind: "moq", url: "https://relay.example.com/anon", broadcast: "me.hang", renditions: 3 },
-	video: { size: { width: 1920, height: 1080 }, fps: 30, bitrate: 6000 },
+	video: { size: { width: 1920, height: 1080 }, fps: 30, bitrate: 6_000_000 },
 });
 if (ignored.length > 0) console.warn("this encoder keeps its own", ignored);
 
@@ -45,5 +45,6 @@ Safari cannot reach OBS from an HTTPS page: it blocks `ws://` to loopback as mix
 
 `configure` refuses while any OBS output runs, and keeps the user's other profiles as they were.
 An RTMP(S) destination (`{ kind: "rtmp", server, key }`) works with a stock OBS; `moq` destinations
-and `addSource` need the [MoQ plugin](https://doc.moq.dev/bin/obs).
+and `addSource` need the [MoQ plugin](https://doc.moq.dev/bin/obs). `addSource` passes `token` through the
+source's bearer-token setting, so it stays out of the visible source URL.
 Whoever holds the password controls that OBS, so keep it only as long as the page needs it.

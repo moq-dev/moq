@@ -37,7 +37,7 @@ typealias Catalog = uniffi.moq.MoqCatalog
  */
 typealias MediaFrame = uniffi.moq.MoqMediaFrame
 
-/** One encoded frame, a gap, or an encoder end. */
+/** One encoded frame, a gap, an encoder end, or [ReadUnknown]. */
 typealias Read = uniffi.moq.MoqMediaRead
 
 /** An encoded frame and its container metadata. */
@@ -48,6 +48,9 @@ typealias ReadGap = uniffi.moq.MoqMediaRead.Gap
 
 /** Where a stopped encoder's media stops. */
 typealias ReadEnd = uniffi.moq.MoqMediaRead.End
+
+/** A kind of read this version cannot name yet; skip it. */
+typealias ReadUnknown = uniffi.moq.MoqMediaRead.Unknown
 
 /**
  * The catalog description of a video track, including whether it is enabled (a disabled one has no
@@ -140,14 +143,14 @@ fun CatalogConsumer.updates(): Flow<Catalog> = pull({ cancel() }) { next() }
  * returning. Convenience for callers that only need the current catalog rather than a stream of
  * updates (use [updates] for that).
  */
-suspend fun catalog(broadcast: dev.moq.BroadcastConsumer): Catalog {
-    val consumer = CatalogConsumer.subscribe(broadcast, java.time.Duration.ZERO)
-    try {
-        return consumer.next() ?: throw MoqException.Closed()
-    } finally {
-        consumer.cancel()
+suspend fun catalog(broadcast: dev.moq.BroadcastConsumer): Catalog =
+    CatalogConsumer.subscribe(broadcast, java.time.Duration.ZERO).use { consumer ->
+        try {
+            consumer.next() ?: throw MoqException.Closed()
+        } finally {
+            consumer.cancel()
+        }
     }
-}
 
 /** Stream of decoded frames from one finite media group. */
 fun GroupConsumer.frames(): Flow<MediaFrame> = pull({ cancel() }) { next() }

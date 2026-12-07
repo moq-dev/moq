@@ -1,14 +1,14 @@
 //! The container importer.
 //!
-//! [`Container`] decodes a container from chunks split anywhere: every container
+//! [`Demuxer`] decodes a container from chunks split anywhere: every container
 //! recovers its own framing. A container may publish more than one MoQ track, so
 //! it exposes no single-track demand/name handle.
 
 use super::{ContainerFormat, ContainerInit};
 use crate::Result;
 
-/// The concrete container importers [`Container`] dispatches to.
-enum ContainerImpl<E: crate::container::ts::Catalog = ()> {
+/// The concrete container importers [`Demuxer`] dispatches to.
+enum ContainerImpl<E: crate::catalog::hang::CatalogExt = ()> {
 	// Boxed because it's a large struct and clippy complains about the size.
 	Fmp4(Box<crate::container::fmp4::Import<E>>),
 	Mkv(Box<crate::container::mkv::Import<E>>),
@@ -16,12 +16,13 @@ enum ContainerImpl<E: crate::container::ts::Catalog = ()> {
 	Flv(Box<crate::container::flv::Import<E>>),
 }
 
-impl<E: crate::container::ts::Catalog> ContainerImpl<E> {
+impl<E: crate::catalog::hang::CatalogExt> ContainerImpl<E> {
 	fn new(
 		broadcast: moq_net::broadcast::Producer,
 		reserved: crate::catalog::Reserved<E>,
 		timebase: crate::catalog::Timebase<E>,
 		format: ContainerFormat,
+		mpegts: Option<crate::container::ts::Access<E>>,
 	) -> Self {
 		use crate::container::{flv, fmp4, mkv, ts};
 		match format {
@@ -29,7 +30,10 @@ impl<E: crate::container::ts::Catalog> ContainerImpl<E> {
 				Self::Fmp4(Box::new(fmp4::Import::new(broadcast, reserved).with_timebase(timebase)))
 			}
 			ContainerFormat::Mkv => Self::Mkv(Box::new(mkv::Import::new(broadcast, reserved).with_timebase(timebase))),
-			ContainerFormat::Ts => Self::Ts(Box::new(ts::Import::new(broadcast, reserved).with_timebase(timebase))),
+			// Records an `mpegts` section only when the init opted in with `with_mpegts`.
+			ContainerFormat::Ts => Self::Ts(Box::new(
+				ts::Import::with_access(broadcast, reserved, mpegts.unwrap_or(|_| None)).with_timebase(timebase),
+			)),
 			ContainerFormat::Flv => Self::Flv(Box::new(flv::Import::new(broadcast, reserved).with_timebase(timebase))),
 		}
 	}
@@ -52,15 +56,6 @@ impl<E: crate::container::ts::Catalog> ContainerImpl<E> {
 		})
 	}
 
-	fn abort(self, err: moq_net::Error) {
-		match self {
-			ContainerImpl::Fmp4(decoder) => decoder.abort(err),
-			ContainerImpl::Mkv(decoder) => decoder.abort(err),
-			ContainerImpl::Ts(decoder) => decoder.abort(err),
-			ContainerImpl::Flv(decoder) => decoder.abort(err),
-		}
-	}
-
 	fn cut(&mut self) -> Result<()> {
 		// Only fMP4 has a segment concept to declare. The others recover their own framing and
 		// group on what they find in it, so there is nothing for a caller to draw.
@@ -69,23 +64,14 @@ impl<E: crate::container::ts::Catalog> ContainerImpl<E> {
 			_ => Ok(()),
 		}
 	}
-
-	fn seek(&mut self, start: u64) -> Result<()> {
-		match self {
-			ContainerImpl::Fmp4(decoder) => decoder.seek(start),
-			ContainerImpl::Mkv(decoder) => decoder.seek(start),
-			ContainerImpl::Ts(decoder) => decoder.seek(start).map_err(Into::into),
-			ContainerImpl::Flv(decoder) => decoder.seek(start),
-		}
-	}
 }
 
 /// A container importer, fed chunks split anywhere. May publish more than one track.
-pub struct Container<E: crate::container::ts::Catalog = ()> {
+pub struct Demuxer<E: crate::catalog::hang::CatalogExt = ()> {
 	inner: ContainerImpl<E>,
 }
 
-impl<E: crate::container::ts::Catalog> Container<E> {
+impl<E: crate::catalog::hang::CatalogExt> Demuxer<E> {
 	/// Create a new container importer, decoding [`ContainerInit::data`] as the initial chunk.
 	///
 	/// The data may be empty, leaving every byte to [`Self::decode`]. It shifts through
@@ -97,7 +83,7 @@ impl<E: crate::container::ts::Catalog> Container<E> {
 		init: &ContainerInit<E>,
 	) -> Result<Self> {
 		let timebase = init.timebase.clone().unwrap_or_else(|| reserved.producer().timebase());
-		let mut inner = ContainerImpl::new(broadcast, reserved, timebase, init.format);
+		let mut inner = ContainerImpl::new(broadcast, reserved, timebase, init.format, init.mpegts);
 		inner.decode(&init.data)?;
 		Ok(Self { inner })
 	}
@@ -119,12 +105,6 @@ impl<E: crate::container::ts::Catalog> Container<E> {
 		})
 	}
 
-	/// Abort every published track with `err`, so subscribers see the real cause
-	/// rather than [`moq_net::Error::Dropped`]. Consumes the importer.
-	pub fn abort(self, err: moq_net::Error) {
-		self.inner.abort(err)
-	}
-
 	/// Declare that the next fragment starts a new segment, rolling a group on every track.
 	///
 	/// For a caller that knows the source's segmentation out of band (an HLS import following its
@@ -133,15 +113,11 @@ impl<E: crate::container::ts::Catalog> Container<E> {
 	pub fn cut(&mut self) -> Result<()> {
 		self.inner.cut()
 	}
-
-	/// Close the current group and open the next one at `start`.
-	pub fn seek(&mut self, start: u64) -> Result<()> {
-		self.inner.seek(start)
-	}
 }
 
-/// The finished importers [`Finished`] dispatches to.
-enum FinishedImpl<E: crate::container::ts::Catalog = ()> {
+/// The finished importers [`Finished`] holds, so their tracks stay published until it drops.
+#[expect(dead_code, reason = "held only to be dropped")]
+enum FinishedImpl<E: crate::catalog::hang::CatalogExt = ()> {
 	// Boxed like the importers they finished.
 	Fmp4(Box<crate::container::fmp4::Finished<E>>),
 	Mkv(Box<crate::container::mkv::Finished<E>>),
@@ -149,10 +125,10 @@ enum FinishedImpl<E: crate::container::ts::Catalog = ()> {
 	Flv(Box<crate::container::flv::Finished<E>>),
 }
 
-/// A container importer that [finished](Container::finish): every track has ended, and they can
-/// still be read or aborted, but it takes no more input.
+/// A container importer that [finished](Demuxer::finish): every track has ended, and they can
+/// still be read, but it takes no more input.
 ///
-/// Dropping it retires the tracks and their catalog renditions, as dropping the [`Container`]
+/// Dropping it retires the tracks and their catalog renditions, as dropping the [`Demuxer`]
 /// does.
 ///
 /// ```compile_fail,E0599
@@ -161,19 +137,17 @@ enum FinishedImpl<E: crate::container::ts::Catalog = ()> {
 /// # }
 /// ```
 #[must_use = "dropping it retires the tracks and their catalog renditions"]
-pub struct Finished<E: crate::container::ts::Catalog = ()> {
+pub struct Finished<E: crate::catalog::hang::CatalogExt = ()> {
 	inner: FinishedImpl<E>,
 }
 
-impl<E: crate::container::ts::Catalog> Finished<E> {
-	/// Abort every track with `err`. Readers still draining a track get its clean end instead once
-	/// every group below its end finished.
-	pub fn abort(self, err: moq_net::Error) {
-		match self.inner {
-			FinishedImpl::Fmp4(finished) => finished.abort(err),
-			FinishedImpl::Mkv(finished) => finished.abort(err),
-			FinishedImpl::Ts(finished) => finished.abort(err),
-			FinishedImpl::Flv(finished) => finished.abort(err),
+impl<E: crate::catalog::hang::CatalogExt> Finished<E> {
+	/// The tracks that failed on their own instead of ending cleanly, by name; see
+	/// [`fmp4::Finished::failed`](crate::container::fmp4::Finished::failed).
+	pub fn failed(&self) -> &[String] {
+		match &self.inner {
+			FinishedImpl::Fmp4(finished) => finished.failed(),
+			FinishedImpl::Mkv(_) | FinishedImpl::Ts(_) | FinishedImpl::Flv(_) => &[],
 		}
 	}
 }
@@ -194,7 +168,7 @@ mod tests {
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 
 		let init = ContainerInit::new(ContainerFormat::Fmp4, bytes::Bytes::new());
-		let mut stream: Container = Container::new(broadcast, catalog.reserve(), &init).unwrap();
+		let mut stream: Demuxer = Demuxer::new(broadcast, catalog.reserve(), &init).unwrap();
 
 		stream.decode(head).unwrap();
 		// The test file ends on a malformed fragment, so a trailing decode error is expected.

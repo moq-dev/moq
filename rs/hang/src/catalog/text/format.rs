@@ -1,5 +1,3 @@
-use crate::Error;
-
 use derive_more::Display;
 use std::str::FromStr;
 
@@ -30,6 +28,16 @@ pub enum TextFormat {
 	#[display("utf8")]
 	Utf8,
 
+	/// One JSON segment revision per frame, grouped by utterance.
+	#[display("transcript")]
+	Transcript,
+	/// Raw CEA-608 byte pairs for one caption channel (`CC1` to `CC4`, named by the rendition's
+	/// `channel`). Each payload holds one or more 2-byte pairs in presentation order, odd parity bits
+	/// kept as transmitted and padding pairs omitted. The decoder is stateful across frames and
+	/// groups, so a consumer resets it on a track switch, group gap, or discontinuity.
+	#[display("cea608")]
+	Cea608,
+
 	/// An unknown or unsupported format string, preserved verbatim so a newer format survives an
 	/// older consumer.
 	#[display("{_0}")]
@@ -37,13 +45,15 @@ pub enum TextFormat {
 }
 
 impl FromStr for TextFormat {
-	type Err = Error;
+	type Err = std::convert::Infallible;
 
 	fn from_str(s: &str) -> Result<Self, Self::Err> {
 		Ok(match s {
 			"vtt" => Self::Vtt,
 			"ttml" => Self::Ttml,
 			"utf8" => Self::Utf8,
+			"transcript" => Self::Transcript,
+			"cea608" => Self::Cea608,
 			_ => Self::Unknown(s.to_string()),
 		})
 	}
@@ -72,7 +82,7 @@ pub enum TextRole {
 }
 
 impl FromStr for TextRole {
-	type Err = Error;
+	type Err = std::convert::Infallible;
 
 	fn from_str(s: &str) -> Result<Self, Self::Err> {
 		Ok(match s {
@@ -92,6 +102,13 @@ mod tests {
 		let parsed = TextFormat::from_str("cea708").unwrap();
 		assert_eq!(parsed, TextFormat::Unknown("cea708".to_string()));
 		assert_eq!(parsed.to_string(), "cea708");
+	}
+
+	#[test]
+	fn format_cea608_round_trips() {
+		let parsed = TextFormat::from_str("cea608").unwrap();
+		assert_eq!(parsed, TextFormat::Cea608);
+		assert_eq!(parsed.to_string(), "cea608");
 	}
 
 	#[test]

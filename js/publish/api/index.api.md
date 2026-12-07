@@ -2,7 +2,7 @@
 
 ```ts
 export namespace Audio {
-	export type Aac = "aac" | Audio.AacConfig;
+	export type Aac = Audio.AacConfig | "aac";
 	export type AacConfig = {
 		bitrate?: number;
 		mime: "aac";
@@ -13,39 +13,43 @@ export namespace Audio {
 	}
 	export class Capture {
 		constructor(props?: Audio.CaptureProps);
-		channelCount: Signals.Signal<number | undefined>;
+		readonly channelCount: Signals.Signal<number | undefined>;
 		close(): void;
 		readonly in: Signals.Readonlys<Audio.CaptureInput>;
 		readonly out: Signals.Readonlys<Audio.CaptureOutput>;
-		sampleRate: Signals.Signal<number | undefined>;
+		readonly sampleRate: Signals.Signal<number | undefined>;
 	}
 	export type CaptureInput = {
 		enabled: Signals.Getter<boolean>;
 		source: Signals.Getter<Audio.Source | undefined>;
 	};
 	export type CaptureOutput = {
-		format: Signals.Signal<Audio.Format | undefined>;
-		frames: Signals.Signal<Fanout<Audio.AudioFrame> | undefined>;
-		root: Signals.Signal<AudioNode | undefined>;
+		format: Signals.Getter<Audio.Format | undefined>;
+		frames: Signals.Getter<Fanout<Audio.AudioFrame> | undefined>;
+		root: Signals.Getter<AudioNode | undefined>;
 	};
 	export type CaptureProps = Signals.Inputs<Audio.CaptureInput> & {
-		channelCount?: number | Signals.Signal<number | undefined>;
-		sampleRate?: number | Signals.Signal<number | undefined>;
+		channelCount?: Signals.Signal<number | undefined> | number;
+		sampleRate?: Signals.Signal<number | undefined> | number;
 	};
-	export type Codec = Audio.Opus | Audio.Aac;
-	export type CodecMime = "opus" | "aac";
+	export type Codec = Audio.Aac | Audio.Opus;
+	export type CodecMime = "aac" | "opus";
+	export interface Config {
+		codec?: Audio.Codec;
+		join?: Clock.Duration;
+		lang?: string;
+	}
 	export type Constraints = Omit<MediaTrackConstraints, "aspectRatio" | "backgroundBlur" | "displaySurface" | "facingMode" | "frameRate" | "height" | "width">;
 	export class Encoder {
 		constructor(name: string, props?: Audio.EncoderProps);
 		get capture(): Audio.Capture | undefined;
 		close(): void;
-		codec: Signals.Signal<Audio.Codec>;
+		readonly config: Signals.Signal<Audio.Config | undefined>;
 		readonly in: Signals.Readonlys<Audio.EncoderInput>;
-		join: Signals.Signal<Clock.Duration>;
-		muted: Signals.Signal<boolean>;
+		readonly muted: Signals.Signal<boolean>;
 		readonly name: string;
 		readonly out: Signals.Readonlys<Audio.EncoderOutput>;
-		volume: Signals.Signal<number>;
+		readonly volume: Signals.Signal<number>;
 	}
 	export type EncoderInput = {
 		bandwidth: Signals.Getter<Net.Bandwidth.Handle | undefined>;
@@ -54,24 +58,23 @@ export namespace Audio {
 		enabled: Signals.Getter<boolean>;
 	};
 	export type EncoderOutput = {
-		active: Signals.Signal<boolean>;
-		catalog: Signals.Signal<Hang.Catalog.AudioConfig | undefined>;
-		error: Signals.Signal<Error | undefined>;
-		root: Signals.Signal<AudioNode | undefined>;
-		stats: Signals.Signal<Audio.Stats>;
+		active: Signals.Getter<boolean>;
+		catalog: Signals.Getter<Hang.Catalog.AudioConfig | undefined>;
+		error: Signals.Getter<Error | undefined>;
+		root: Signals.Getter<AudioNode | undefined>;
+		stats: Signals.Getter<Audio.Stats>;
 	};
 	export type EncoderProps = Signals.Inputs<Audio.EncoderInput> & {
-		codec?: Audio.Codec | Signals.Signal<Audio.Codec>;
-		join?: Clock.Duration | Signals.Signal<Clock.Duration>;
-		muted?: boolean | Signals.Signal<boolean>;
-		volume?: number | Signals.Signal<number>;
+		config?: Audio.Config | Signals.Signal<Audio.Config | undefined>;
+		muted?: Signals.Signal<boolean> | boolean;
+		volume?: Signals.Signal<number> | number;
 	};
 	export interface Format {
 		channelCount: number;
 		sampleRate: number;
 	}
-	export type Kind = "voice" | "music";
-	export type Opus = "opus" | Audio.OpusConfig;
+	export type Kind = "music" | "voice";
+	export type Opus = Audio.OpusConfig | "opus";
 	export type OpusConfig = {
 		bitrate?: number;
 		complexity?: number;
@@ -87,12 +90,12 @@ export namespace Audio {
 		sampleRate: number;
 		samples: ReadableStream<AudioData>;
 	}
-	export type Source = Audio.StreamTrack | Audio.SourceConfig | Audio.SampleSource;
+	export type Source = Audio.SampleSource | Audio.SourceConfig | Audio.StreamTrack;
 	export interface SourceConfig {
 		kind?: Audio.Kind;
 		track: Audio.StreamTrack;
 	}
-	export type Stats = Required<Pick<Hang.Stats.RenditionInput, "frames" | "bytes">> & {
+	export type Stats = Required<Pick<Hang.Stats.RenditionInput, "bytes" | "frames">> & {
 		bitrate?: NonNullable<Hang.Stats.RenditionInput["bitrate"]>;
 	};
 	export interface StreamTrack extends MediaStreamTrack {
@@ -113,24 +116,23 @@ export namespace Audio {
 }
 
 export class Broadcast {
-	constructor(props?: Signals.Inputs<BroadcastInput>);
+	constructor(props?: BroadcastProps);
 	static readonly CATALOG_TRACK: "catalog.json";
 	audio(name: string): Rendition<Hang.Catalog.AudioConfig>;
 	readonly catalog: CatalogProducer;
 	close(): void;
 	readonly in: Signals.Readonlys<BroadcastInput>;
-	readonly join: Signals.Getter<Clock.Duration | undefined>;
-	readonly net: Signals.Getter<Net.Broadcast.Producer | undefined>;
+	readonly out: Signals.Readonlys<BroadcastOutput>;
 	text(name: string): Rendition<Hang.Catalog.TextConfig>;
 	video(name: string): Rendition<Hang.Catalog.VideoConfig>;
 }
 
 export type BroadcastInput = {
 	announce: Signals.Getter<boolean>;
-	display: Signals.Getter<{
+	display: Signals.Getter<undefined | {
 		height: number;
 		width: number;
-	} | undefined>;
+	}>;
 	echoPath: Signals.Getter<Net.Path.Relative | undefined>;
 	enabled: Signals.Getter<boolean>;
 	flip: Signals.Getter<boolean>;
@@ -140,13 +142,19 @@ export type BroadcastInput = {
 	origin: Signals.Getter<Net.Origin.Table | undefined>;
 	probe: Signals.Getter<Net.Connection.Probe | undefined>;
 	rotation: Signals.Getter<number>;
+	sample: Signals.Getter<Net.Connection.Sample | undefined>;
 	stats: Signals.Getter<boolean>;
 };
 
-export class CatalogProducer {
-	constructor();
+export type BroadcastOutput = {
+	active: Signals.Getter<Net.Broadcast.Producer | undefined>;
+	join: Signals.Getter<Clock.Duration | undefined>;
+};
+
+export type BroadcastProps = Signals.Inputs<BroadcastInput>;
+
+export interface CatalogProducer {
 	mutate(fn: (catalog: Hang.Catalog.Root) => void): void;
-	serve(track: Net.Track.Producer, effect: Signals.Effect): void;
 }
 
 export * as Clock from "@moq/clock";
@@ -157,7 +165,7 @@ export interface Fanout<T> {
 
 export * as Hang from "@moq/hang";
 
-export type Kind = "video" | "audio" | "text";
+export type Kind = "audio" | "text" | "video";
 
 export namespace MediaClock {
 	export function capture(at: Clock.Instant): Clock.Duration;
@@ -166,32 +174,34 @@ export namespace MediaClock {
 
 export * as Net from "@moq/net";
 
-export type OnDemand = "off" | "retain" | "all";
+export type OnDemand = "all" | "off" | "retain";
 
 export namespace Preview {
-	export { Backend } from "@moq/video";
-	export type Mode = "none" | "source" | "encoded";
+	export type Backend = "2d" | "auto" | "webgpu";
+	export type Canvas = HTMLCanvasElement | OffscreenCanvas;
+	export type Mode = "encoded" | "none" | "source";
 	export class Renderer {
 		constructor(props?: Preview.RendererProps);
 		close(): void;
 		readonly in: Signals.Readonlys<Preview.RendererInput>;
-		readonly out: Signals.Readonlys<{
-			error: Signals.Getter<Error | undefined>;
-		}>;
+		readonly out: Signals.Readonlys<Preview.RendererOutput>;
 	}
 	export type RendererInput = {
 		backend: Signals.Getter<Preview.Backend>;
-		canvas: Signals.Getter<HTMLCanvasElement | undefined>;
-		display: Signals.Getter<{
+		canvas: Signals.Getter<Preview.Canvas | undefined>;
+		display: Signals.Getter<undefined | {
 			height: number;
 			width: number;
-		} | undefined>;
+		}>;
 		enabled: Signals.Getter<boolean>;
 		encoder: Signals.Getter<Video.Encoder | undefined>;
 		flip: Signals.Getter<boolean>;
 		frames: Signals.Getter<Fanout<VideoFrame> | undefined>;
 		mode: Signals.Getter<Preview.Mode>;
 		rotation: Signals.Getter<number>;
+	};
+	export type RendererOutput = {
+		error: Signals.Getter<Error | undefined>;
 	};
 	export type RendererProps = Signals.Inputs<Preview.RendererInput>;
 }
@@ -202,13 +212,13 @@ export class Rendition<Config> {
 	readonly join: Signals.Signal<Clock.Duration | undefined>;
 	readonly kind: Kind;
 	readonly name: string;
-	readonly stats: Signals.Signal<{
-		bitrate?: number | null | undefined;
+	readonly stats: Signals.Signal<undefined | {
+		bitrate?: null | number | undefined;
 		bytes?: number | undefined;
 		frames?: number | undefined;
 		keyframes?: number | undefined;
 		skipped?: number | undefined;
-	} | undefined>;
+	}>;
 	readonly track: Signals.Getter<Net.Track.Producer | undefined>;
 }
 
@@ -219,7 +229,7 @@ export namespace Source {
 		constructor(props?: Source.CameraProps);
 		static readonly DEFAULT_CONSTRAINTS: Video.Constraints;
 		close(): void;
-		constraints: Signals.Signal<Video.Constraints | undefined>;
+		readonly constraints: Signals.Signal<Video.Constraints | undefined>;
 		readonly device: Source.Device<"video">;
 		readonly in: Signals.Readonlys<Source.CameraInput>;
 		readonly out: Signals.Readonlys<Source.CameraOutput>;
@@ -228,41 +238,48 @@ export namespace Source {
 		enabled: Signals.Getter<boolean>;
 	};
 	export type CameraOutput = {
-		error: Signals.Signal<Error | undefined>;
-		orientation: Signals.Signal<number>;
-		source: Signals.Signal<Source.Media | undefined>;
+		orientation: Signals.Getter<number>;
+		source: Signals.Getter<Source.Media | undefined>;
+		state: Signals.Getter<Source.State>;
 	};
 	export interface CameraProps extends Signals.Inputs<Source.CameraInput> {
-		constraints?: Video.Constraints | Signals.Signal<Video.Constraints | undefined>;
+		constraints?: Signals.Signal<Video.Constraints | undefined> | Video.Constraints;
 		device?: Source.DeviceProps;
 	}
 	export class Device<Kind extends "audio" | "video"> {
 		constructor(kind: Kind, props?: Source.DeviceProps);
-		capture(deviceId: string | undefined): Signals.Dispose;
 		close(): void;
 		readonly in: Signals.Readonlys<Source.DeviceInput>;
 		readonly kind: Kind;
 		readonly out: Signals.Readonlys<Source.DeviceOutput>;
-		preferred: Signals.Signal<string | undefined>;
+		readonly preferred: Signals.Signal<string | undefined>;
 		requestPermission(): void;
 	}
 	export type DeviceInput = {
 		enabled: Signals.Getter<boolean>;
 	};
 	export type DeviceOutput = {
-		active: Signals.Signal<string | undefined>;
-		available: Signals.Signal<MediaDeviceInfo[] | undefined>;
-		default: Signals.Signal<string | undefined>;
-		permission: Signals.Signal<boolean>;
-		requested: Signals.Signal<string | undefined>;
+		active: Signals.Getter<string | undefined>;
+		available: Signals.Getter<MediaDeviceInfo[] | undefined>;
+		default: Signals.Getter<string | undefined>;
+		permission: Signals.Getter<boolean>;
+		requested: Signals.Getter<string | undefined>;
 	};
 	export interface DeviceProps extends Signals.Inputs<Source.DeviceInput> {
-		preferred?: string | Signals.Signal<string | undefined>;
+		preferred?: Signals.Signal<string | undefined> | string;
 	}
+	export type End = {
+		error: Error;
+		reason: "error";
+	} | {
+		reason: "dismissed";
+	} | {
+		reason: "stopped";
+	};
 	export class File {
 		constructor(props?: Source.FileProps);
 		close(): void;
-		file: Signals.Signal<globalThis.File | undefined>;
+		readonly file: Signals.Signal<globalThis.File | undefined>;
 		readonly in: Signals.Readonlys<Source.FileInput>;
 		readonly out: Signals.Readonlys<Source.FileOutput>;
 		prompt(): void;
@@ -271,7 +288,8 @@ export namespace Source {
 		enabled: Signals.Getter<boolean>;
 	};
 	export type FileOutput = {
-		source: Signals.Signal<Source.Media | undefined>;
+		source: Signals.Getter<Source.Media | undefined>;
+		state: Signals.Getter<Source.State>;
 	};
 	export interface FileProps extends Signals.Inputs<Source.FileInput> {
 		file?: globalThis.File | Signals.Signal<globalThis.File | undefined>;
@@ -283,7 +301,7 @@ export namespace Source {
 	export class Microphone {
 		constructor(props?: Source.MicrophoneProps);
 		close(): void;
-		constraints: Signals.Signal<Audio.Constraints | undefined>;
+		readonly constraints: Signals.Signal<Audio.Constraints | undefined>;
 		readonly device: Source.Device<"audio">;
 		readonly in: Signals.Readonlys<Source.MicrophoneInput>;
 		readonly out: Signals.Readonlys<Source.MicrophoneOutput>;
@@ -292,8 +310,8 @@ export namespace Source {
 		enabled: Signals.Getter<boolean>;
 	};
 	export type MicrophoneOutput = {
-		error: Signals.Signal<Error | undefined>;
-		source: Signals.Signal<Source.Media | undefined>;
+		source: Signals.Getter<Source.Media | undefined>;
+		state: Signals.Getter<Source.State>;
 	};
 	export interface MicrophoneProps extends Signals.Inputs<Source.MicrophoneInput> {
 		constraints?: Audio.Constraints | Signals.Signal<Audio.Constraints | undefined>;
@@ -301,46 +319,38 @@ export namespace Source {
 	}
 	export class Screen {
 		constructor(props?: Source.ScreenProps);
-		audio: Signals.Signal<Audio.Constraints | boolean | undefined>;
+		readonly audio: Signals.Signal<Audio.Constraints | boolean | undefined>;
 		close(): void;
 		readonly in: Signals.Readonlys<Source.ScreenInput>;
 		readonly out: Signals.Readonlys<Source.ScreenOutput>;
-		video: Signals.Signal<Video.Constraints | boolean | undefined>;
+		readonly video: Signals.Signal<Video.Constraints | boolean | undefined>;
 	}
-	export type ScreenEnd = {
-		reason: "stopped";
-	} | {
-		reason: "dismissed";
-	} | {
-		error: Error;
-		reason: "error";
-	};
 	export type ScreenInput = {
 		enabled: Signals.Getter<boolean>;
 	};
 	export type ScreenOutput = {
 		source: Signals.Getter<Source.Media | undefined>;
-		state: Signals.Getter<Source.ScreenState>;
+		state: Signals.Getter<Source.State>;
 	};
 	export interface ScreenProps extends Signals.Inputs<Source.ScreenInput> {
-		audio?: Audio.Constraints | boolean | Signals.Signal<Audio.Constraints | boolean | undefined>;
-		video?: Video.Constraints | boolean | Signals.Signal<Video.Constraints | boolean | undefined>;
+		audio?: Audio.Constraints | Signals.Signal<Audio.Constraints | boolean | undefined> | boolean;
+		video?: Signals.Signal<Video.Constraints | boolean | undefined> | Video.Constraints | boolean;
 	}
-	export type ScreenState = {
-		kind: "off";
-	} | {
-		kind: "prompting";
-	} | {
+	export type State = {
+		kind: "ended";
+	} & Source.End | {
 		kind: "live";
 		media: Source.Media;
 	} | {
-		kind: "ended";
-	} & Source.ScreenEnd;
+		kind: "off";
+	} | {
+		kind: "prompting";
+	};
 }
 
 export namespace Video {
 	export class Capture {
-		constructor(props?: Signals.Inputs<Video.CaptureInput>);
+		constructor(props?: Video.CaptureProps);
 		close(): void;
 		readonly in: Signals.Readonlys<Video.CaptureInput>;
 		readonly out: Signals.Readonlys<Video.CaptureOutput>;
@@ -350,14 +360,15 @@ export namespace Video {
 		source: Signals.Getter<Video.Source | undefined>;
 	};
 	export type CaptureOutput = {
-		display: Signals.Signal<{
+		display: Signals.Getter<undefined | {
 			height: number;
 			scale?: number;
 			width: number;
-		} | undefined>;
-		frames: Signals.Signal<Fanout<VideoFrame> | undefined>;
-		rotation: Signals.Signal<number>;
+		}>;
+		frames: Signals.Getter<Fanout<VideoFrame> | undefined>;
+		rotation: Signals.Getter<number>;
 	};
+	export type CaptureProps = Signals.Inputs<Video.CaptureInput>;
 	export interface Config {
 		bitrateScale?: number;
 		codec?: string;
@@ -368,13 +379,13 @@ export namespace Video {
 		maxScale?: number;
 	}
 	export type Constraints = Omit<MediaTrackConstraints, "autoGainControl" | "channelCount" | "echoCancellation" | "noiseSuppression" | "sampleRate" | "sampleSize"> & {
-		resizeMode?: "none" | "crop-and-scale";
+		resizeMode?: "crop-and-scale" | "none";
 	};
 	export class Encoder {
 		constructor(name: string, props?: Video.EncoderProps);
 		get capture(): Video.Capture | undefined;
 		close(): void;
-		config: Signals.Signal<Video.Config | undefined>;
+		readonly config: Signals.Signal<Video.Config | undefined>;
 		cut(): void;
 		readonly in: Signals.Readonlys<Video.EncoderInput>;
 		readonly name: string;
@@ -387,26 +398,26 @@ export namespace Video {
 		enabled: Signals.Getter<boolean>;
 	};
 	export type EncoderOutput = {
-		active: Signals.Signal<boolean>;
-		catalog: Signals.Signal<Hang.Catalog.VideoConfig | undefined>;
-		error: Signals.Signal<Error | undefined>;
-		resolved: Signals.Signal<VideoEncoderConfig | undefined>;
-		stats: Signals.Signal<Video.Stats>;
+		active: Signals.Getter<boolean>;
+		catalog: Signals.Getter<Hang.Catalog.VideoConfig | undefined>;
+		error: Signals.Getter<Error | undefined>;
+		resolved: Signals.Getter<VideoEncoderConfig | undefined>;
+		stats: Signals.Getter<Video.Stats>;
 	};
 	export type EncoderProps = Signals.Inputs<Video.EncoderInput> & {
-		config?: Video.Config | Signals.Signal<Video.Config | undefined>;
+		config?: Signals.Signal<Video.Config | undefined> | Video.Config;
 	};
 	export interface FrameSource {
 		frameRate?: number;
 		frames: ReadableStream<VideoFrame>;
 	}
 	export type Rendition = import("@moq/publish").Rendition<Hang.Catalog.VideoConfig>;
-	export type Source = Video.StreamTrack | Video.SourceConfig | Video.FrameSource;
+	export type Source = Video.FrameSource | Video.SourceConfig | Video.StreamTrack;
 	export interface SourceConfig {
 		scale?: number;
 		track: Video.StreamTrack;
 	}
-	export type Stats = Required<Pick<Hang.Stats.RenditionInput, "frames" | "bytes" | "keyframes" | "skipped">> & {
+	export type Stats = Required<Pick<Hang.Stats.RenditionInput, "bytes" | "frames" | "keyframes" | "skipped">> & {
 		bitrate?: NonNullable<Hang.Stats.RenditionInput["bitrate"]>;
 	};
 	export interface StreamTrack extends MediaStreamTrack {
@@ -417,14 +428,14 @@ export namespace Video {
 	export interface TrackSettings {
 		aspectRatio: number;
 		deviceId: string;
-		facingMode: "user" | "environment" | "left" | "right";
+		facingMode: "environment" | "left" | "right" | "user";
 		frameRate?: number;
 		groupId: string;
 		height: number;
-		resizeMode: "none" | "crop-and-scale";
+		resizeMode: "crop-and-scale" | "none";
 		width: number;
 	}
 }
 
-export function assets(url: string | URL): void;
+export function assets(url: URL | string): void;
 ```

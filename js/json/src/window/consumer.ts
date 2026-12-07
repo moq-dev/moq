@@ -1,6 +1,6 @@
 import type * as Moq from "@moq/net";
 
-import { Decoder, type Event, type Group } from "./decoder.ts";
+import { Decoder, type Event, type Group, type Span } from "./decoder.ts";
 
 /**
  * Consumes a sliding window of JSON records from a track, yielding one event per change.
@@ -27,11 +27,13 @@ export class Consumer<T> {
 	#codec?: Group;
 	// Timestamp of the frame whose events the decoder is draining.
 	#at?: Moq.Time.Timestamp;
-	#reading = false;
+	// The read in flight: reads share the group and decoder, so each starts once the last settles.
+	#reading: Promise<unknown> = Promise.resolve();
+	#closed = false;
 
-	constructor(config: Consumer.Config) {
+	constructor(config: Consumer.Config<T>) {
 		this.#track = config.track.ordered();
-		this.#decoder = new Decoder();
+		this.#decoder = new Decoder({ schema: config.schema });
 	}
 
 	/** Absolute index of the oldest record in the window. */
@@ -40,33 +42,86 @@ export class Consumer<T> {
 		return this.#decoder.offset;
 	}
 
-	/** Get the next event and its frame's timestamp, or `undefined` once the track ends. */
+	/** Absolute index of the next record to arrive. */
+	// fallow-ignore-next-line unused-class-member
+	get end(): number {
+		return this.#decoder.end;
+	}
+
+	/** Absolute index of the oldest record in the window, and of the next to arrive. */
+	// fallow-ignore-next-line unused-class-member
+	get range(): Span {
+		return this.#decoder.range;
+	}
+
+	/** End the consumer's subscription; a pending or later read returns `undefined`. Idempotent. */
+	close(): void {
+		if (this.#closed) return;
+		this.#closed = true;
+		this.#group?.close();
+		this.#group = undefined;
+		this.#codec = undefined;
+		this.#track.close();
+	}
+
+	/**
+	 * Get the next event and its frame's timestamp, or `undefined` once the track ends. Overlapping
+	 * reads take turns in call order.
+	 */
 	next(): Promise<Moq.Timed<Event<T>> | undefined> {
-		if (this.#reading) throw new Error("multiple calls to next not supported");
-		this.#reading = true;
-		return this.#read().finally(() => {
-			this.#reading = false;
-		});
+		// A closed consumer has ended, even while a canceled read is still unwinding.
+		if (this.#closed) return Promise.resolve(undefined);
+		const read = this.#reading
+			.then(() => this.#read())
+			.then(
+				// A read the close interrupted ends quietly, even with a record in hand or a failed
+				// track, so this check settles last.
+				(record) => (this.#closed ? undefined : record),
+				(err: unknown) => {
+					if (this.#closed) return undefined;
+					throw err;
+				},
+			);
+		this.#reading = read.catch(() => undefined);
+		return read;
 	}
 
 	async #read(): Promise<Moq.Timed<Event<T>> | undefined> {
 		for (;;) {
+			if (this.#closed) return undefined;
+
 			// Drain what the last frame produced before reading more, so every queued event is that
 			// frame's and shares its timestamp.
-			const event = this.#decoder.next();
+			let event: Event<T> | undefined;
+			try {
+				event = this.#decoder.next();
+			} catch (err) {
+				// A schema failure ends delivery for good: stop receiving what nobody will read.
+				this.#group?.close();
+				this.#group = undefined;
+				this.#track.close();
+				throw err;
+			}
 			// An event follows the frame that produced it, so that frame's timestamp is set.
 			if (event && this.#at) return { value: event, at: this.#at };
 
 			if (!this.#group) {
-				this.#group = await this.#track.nextGroup();
-				if (!this.#group) return undefined;
+				const group = await this.#track.nextGroup();
+				if (this.#closed) {
+					group?.close();
+					return undefined;
+				}
+				if (!group) return undefined;
+				this.#group = group;
 				this.#codec = this.#decoder.group();
 			}
 
 			let frame: Moq.Group.Frame | undefined;
 			try {
 				frame = await this.#group.readFrame();
+				if (this.#closed) return undefined;
 			} catch {
+				if (this.#closed) return undefined;
 				// A failed group is that group's gap: the next group starts with a checkpoint that
 				// accounts for everything missed. Only the track's own error, from the next group
 				// read, ends the consumer.
@@ -102,5 +157,5 @@ export class Consumer<T> {
 /** Types for {@link Consumer}. */
 export namespace Consumer {
 	/** Window consumer options, including the source track. */
-	export type Config = { track: Moq.Track.Subscriber };
+	export type Config<T = unknown> = Decoder.Config<T> & { track: Moq.Track.Subscriber };
 }

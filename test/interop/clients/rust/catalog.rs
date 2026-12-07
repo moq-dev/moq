@@ -24,9 +24,7 @@ async fn main() -> anyhow::Result<()> {
 	ensure!(args.len() == 3, "usage: interop-catalog URL BROADCAST");
 	let url: url::Url = args[1].parse()?;
 	let mut config = moq_tokio::connect::Config::default();
-	config
-		.version
-		.push("moq-lite-07-wip".parse().map_err(anyhow::Error::msg)?);
+	config.version.push("moq-lite-07".parse().map_err(anyhow::Error::msg)?);
 	config.websocket.enabled = Some(false);
 	let client = config.init(Default::default())?.with_reconnect(false);
 	let origin = moq_tokio::origin::spawn();
@@ -51,12 +49,7 @@ async fn main() -> anyhow::Result<()> {
 	let mut group = local.recv_group().await?.context("no catalog group")?;
 	let bytes = group.read_frame().await?.context("no catalog snapshot")?.payload.len();
 
-	let session = client
-		.clone()
-		.with_publisher(&origin)
-		.connect(url)
-		.established()
-		.await?;
+	let session = client.clone().with_publisher(&origin).connect(url).await?;
 	println!("catalog bytes={bytes}");
 
 	// Keep the broadcast up until every reader has checked the catalog.

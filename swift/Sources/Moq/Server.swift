@@ -14,6 +14,8 @@ public final class Server: Sendable {
     ///   - tls: The served identity: PEM `cert`/`key` files, or hostnames to `generate`
     ///     a self-signed certificate for (clients then pin `certFingerprints` or skip verification).
     ///   - quic: QUIC tuning, such as each peer's inbound stream cap.
+    ///   - implementation: The caller's own space-separated product tokens (`myapp/1.2`),
+    ///     advertised in SETUP ahead of this package's.
     ///   - publish: The origin whose broadcasts are served to incoming sessions.
     ///   - consume: The origin that receives broadcasts published by incoming sessions.
     /// - Throws: `MoqError.Config` for a value the native side cannot use.
@@ -22,6 +24,7 @@ public final class Server: Sendable {
         versions: [String] = [],
         tls: ServerTls = ServerTls(),
         quic: QuicConfig = QuicConfig(),
+        implementation: String? = nil,
         publish: OriginProducer? = nil,
         consume: OriginProducer? = nil
     ) throws {
@@ -32,7 +35,7 @@ public final class Server: Sendable {
                 versions: versions,
                 tls: tls,
                 quic: quic,
-                implementation: implementation,
+                implementation: implementationTokens(implementation),
                 publish: publish?.ffi,
                 consume: consume?.ffi
             ))
@@ -104,9 +107,14 @@ public final class Request: Sendable {
         Session(try await ffi.accept(publish: publish?.ffi, consume: consume?.ffi))
     }
 
-    /// Reject the session with an application error code; 401 and 403 map to unauthorized.
+    /// Reject the session with an application error code, sent verbatim.
     public func reject(code: UInt16) async throws {
         try await ffi.reject(code: code)
+    }
+
+    /// Reject the session as unauthorized: its credentials don't grant what it asked for.
+    public func rejectUnauthorized() async throws {
+        try await ffi.rejectUnauthorized()
     }
 
     /// Cancel any in-flight `accept()` or `reject()` call.

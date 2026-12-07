@@ -54,7 +54,7 @@ async fn wire_sources(io_uring: bool) {
 		config.runtime.io_uring = true;
 	}
 	let relay = Relay::load(config).await.unwrap().with_signals(false);
-	let addr = relay.addr().unwrap();
+	let addr = relay.quic_addr().unwrap();
 	let tcp = relay.tcp_addr().unwrap();
 	let ws = relay.web_addrs().http.unwrap();
 	let metrics = format!("http://{}/metrics", relay.internal().addr().unwrap());
@@ -80,7 +80,7 @@ async fn wire_sources(io_uring: bool) {
 		// A closed session's final count stays in the row, so each must add to what's there.
 		let base = presence(&registry);
 		let url: url::Url = format!("{scheme}://{addr}/wire").parse().unwrap();
-		let connection = kio::clock::timeout(TIMEOUT, client.with_reconnect(false).connect(url).established())
+		let connection = kio::clock::timeout(TIMEOUT, client.with_reconnect(false).connect(url))
 			.await
 			.unwrap()
 			.unwrap();
@@ -91,7 +91,7 @@ async fn wire_sources(io_uring: bool) {
 					&& row.wire_tx > base.wire_tx
 					&& row.wire_rx > base.wire_rx
 					&& registry.snapshot().control().iter().any(|(_, class, bytes)| {
-						*class == moq_net::stats::Message::Announce && bytes.tx > 0 && bytes.rx > 0
+						*class == moq_net::stats::Message::Session && bytes.tx > 0 && bytes.rx > 0
 					}) {
 					break row;
 				}
@@ -119,7 +119,7 @@ async fn wire_sources(io_uring: bool) {
 			assert!(total > 0, "live {scheme} transport must reach the ops endpoint: {body}");
 		}
 		for direction in ["tx", "rx"] {
-			let prefix = format!("moq_relay_control_{direction}_bytes_total{{tier=\"\",class=\"announce\"}} ");
+			let prefix = format!("moq_relay_control_{direction}_bytes_total{{tier=\"\",class=\"session\"}} ");
 			let total: u64 = body
 				.lines()
 				.find_map(|line| line.strip_prefix(&prefix))

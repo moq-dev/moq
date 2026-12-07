@@ -18,7 +18,7 @@ Live media is built on top of this layer using something like [hang](https://git
 The `async` feature, off by default, includes Lite/IETF sessions, the async wrappers
 for the `poll_*` methods, and the announcement `Stream` adapter.
 Without it, use the model's `poll_*` APIs and origin driver, polled with explicit
-time without a native runtime. This excludes sessions and `time::run`; the origin's
+time without a native runtime. This excludes sessions and `clock::run`; the origin's
 core serving logic remains available.
 
 ## Examples

@@ -31,6 +31,23 @@ export function prefixes(texts: readonly string[] | undefined): Prefixes {
 }
 
 /**
+ * The fields of a key's scope as the wire spells them, before {@link ScopeSchema} reads them.
+ * `corpus.test.ts` checks its keys against the corpus `fields` list Rust checks too.
+ *
+ * @internal
+ */
+export const ScopeWireSchema = z.strictObject({
+	/** The root that `publish` and `subscribe` are relative to. Defaults to the empty string. */
+	root: z._default(z.string(), ""),
+	/** Prefixes this key may grant to publishers, relative to `root`. */
+	publish: z.optional(WirePrefixListSchema),
+	/** Prefixes this key may grant to subscribers, relative to `root`. */
+	subscribe: z.optional(WirePrefixListSchema),
+	put: z.optional(z.array(z.string())),
+	get: z.optional(z.array(z.string())),
+});
+
+/**
  * The immutable ceiling on what a key may grant, embedded in its JWK.
  *
  * `root` is optional on the wire to match the Rust `moq-auth` crate, which omits it
@@ -46,32 +63,18 @@ export function prefixes(texts: readonly string[] | undefined): Prefixes {
  * subtrees as the tokens the key signs. {@link Scope.allows} reads either spelling.
  */
 export const ScopeSchema = z.pipe(
-	z
-		.pipe(
-			z.strictObject({
-				/** The root that `publish` and `subscribe` are relative to. Defaults to the empty string. */
-				root: z._default(z.string(), ""),
-				/** Prefixes this key may grant to publishers, relative to `root`. */
-				publish: z.optional(WirePrefixListSchema),
-				/** Prefixes this key may grant to subscribers, relative to `root`. */
-				subscribe: z.optional(WirePrefixListSchema),
-				put: z.optional(z.array(z.string())),
-				get: z.optional(z.array(z.string())),
-			}),
-			z.transform(decodeGrants),
-		)
-		.check(
-			z.refine((data) => (data.publish?.length ?? 0) > 0 || (data.subscribe?.length ?? 0) > 0, {
-				message: "Either publish or subscribe must contain at least one prefix",
-			}),
-			z.superRefine((data, ctx) => {
-				try {
-					Path.validate(data.root);
-				} catch (error) {
-					ctx.addIssue({ code: "custom", message: error instanceof Error ? error.message : String(error) });
-				}
-			}),
-		),
+	z.pipe(ScopeWireSchema, z.transform(decodeGrants)).check(
+		z.refine((data) => (data.publish?.length ?? 0) > 0 || (data.subscribe?.length ?? 0) > 0, {
+			message: "Either publish or subscribe must contain at least one prefix",
+		}),
+		z.superRefine((data, ctx) => {
+			try {
+				Path.validate(data.root);
+			} catch (error) {
+				ctx.addIssue({ code: "custom", message: error instanceof Error ? error.message : String(error) });
+			}
+		}),
+	),
 	z.transform(writtenScope),
 );
 
@@ -119,7 +122,10 @@ export const ClaimsFieldsSchema = z
  * {@link Access} with a cap, `{"path": [...], "rate": bps}`. The times and ID are written
  * as the registered `exp`, `iat`, `nbf`, and `jti` claims.
  */
-export type Claims = z.output<typeof ClaimsFieldsSchema>;
+export type Claims = z.output<typeof ClaimsSchema>;
+
+/** {@link Claims} as {@link Key.sign} takes them: `root` may be omitted, meaning the empty root. */
+export type ClaimsInput = Omit<Claims, "root"> & { root?: string };
 
 // Registered claims that narrow nothing: an issuer's bookkeeping, read and dropped.
 // Every other claim is refused, since an unknown one may narrow the grant, and a

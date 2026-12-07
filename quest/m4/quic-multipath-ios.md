@@ -30,7 +30,10 @@ Recommended:
 
 Test on a device with Wi-Fi and cellular, since the simulator has no second
 interface: the second path validates, and turning Wi-Fi off mid-session
-leaves the session open with a bounded gap. Report the gap.
+keeps the original connection, with a bounded gap and media arriving over
+the cellular path. A session staying open proves nothing, since the FFI
+redials by default: check that `connects()` or the relay's handshake count
+stays at 1 (found re-reviewing [moq-dev/moq#9736](https://github.com/moq-dev/moq/pull/9736)). Report the gap.
 
 Public API: additive in moq-ffi and the Swift package. Wire: none.
 

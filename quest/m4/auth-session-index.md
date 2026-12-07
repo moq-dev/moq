@@ -2,7 +2,7 @@
 
 ## Goal
 
-With `--limit-token` or `--limit-remote` set, the auth server's `connect`, `end`, and `revalidate` cost the same at 16,384 live sessions as at 0, instead of scanning every live session under the server's one mutex. The session table keeps per-token and per-remote counts, and ages out sessions whose relay died from a time-ordered queue instead of a full sweep.
+With `--limits-token` or `--limits-remote` set, the auth server's `connect`, `end`, and `revalidate` cost the same at 16,384 live sessions as at 0, instead of scanning every live session under the server's one mutex. The session table keeps per-token and per-remote counts, and ages out sessions whose relay died from a time-ordered queue instead of a full sweep.
 
 ## Plan
 

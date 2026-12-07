@@ -23,6 +23,7 @@ pub enum KeyOperation {
 /// <https://datatracker.ietf.org/doc/html/rfc7518#section-6>
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kty")]
+#[non_exhaustive]
 pub enum KeyMaterial {
 	/// <https://datatracker.ietf.org/doc/html/rfc7518#section-6.2>
 	EC {
@@ -143,9 +144,6 @@ pub struct RsaPrivateKey {
 	/// The first CRT coefficient.
 	#[serde(serialize_with = "serialize_base64url", deserialize_with = "deserialize_base64url")]
 	pub qi: Vec<u8>,
-	/// Other prime information. Multi-prime RSA is refused on import.
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub oth: Option<Vec<RsaAdditionalPrime>>,
 }
 
 const RSA_PRIVATE_FIELDS: [&str; 6] = ["d", "p", "q", "dp", "dq", "qi"];
@@ -211,20 +209,6 @@ impl RsaPrivateKey {
 		};
 		encode().map_err(|e| crate::Error::Crypto(e.to_string()))
 	}
-}
-
-/// Additional prime information for multi-prime RSA keys.
-#[derive(Clone, Serialize, Deserialize)]
-pub struct RsaAdditionalPrime {
-	/// The prime factor.
-	#[serde(serialize_with = "serialize_base64url", deserialize_with = "deserialize_base64url")]
-	pub r: Vec<u8>,
-	/// The factor's CRT exponent.
-	#[serde(serialize_with = "serialize_base64url", deserialize_with = "deserialize_base64url")]
-	pub d: Vec<u8>,
-	/// The factor's CRT coefficient.
-	#[serde(serialize_with = "serialize_base64url", deserialize_with = "deserialize_base64url")]
-	pub t: Vec<u8>,
 }
 
 /// JWK, almost to spec (<https://datatracker.ietf.org/doc/html/rfc7517>) but not quite the same
@@ -303,14 +287,6 @@ impl Jwk {
 		}
 
 		self.validate_material()?;
-
-		if let KeyMaterial::RSA {
-			private: Some(private), ..
-		} = &self.material
-			&& private.oth.is_some()
-		{
-			return Err(crate::Error::Crypto("multi-prime RSA (oth) is unsupported".into()));
-		}
 
 		Ok(Key {
 			jwk: self,
@@ -466,8 +442,8 @@ impl Key {
 		std::fs::read_to_string(&path)?.parse()
 	}
 
-	/// Encode the key as base64url-encoded JSON.
-	pub fn to_str(&self) -> crate::Result<String> {
+	/// Encode the key as base64url-encoded JSON, the form [`to_file`](Self::to_file) writes.
+	pub fn to_base64(&self) -> crate::Result<String> {
 		let json = serde_json::to_string(self)?;
 		Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json.as_bytes()))
 	}
@@ -477,7 +453,7 @@ impl Key {
 	/// A key carrying private material is written owner-only (mode `0600` on Unix), including when
 	/// it overwrites a file that was more permissive.
 	pub fn to_file<P: AsRef<StdPath>>(&self, path: P) -> crate::Result<()> {
-		let encoded = self.to_str()?;
+		let encoded = self.to_base64()?;
 		crate::fs::write(path.as_ref(), &encoded, self.is_private())?;
 		Ok(())
 	}
@@ -623,7 +599,7 @@ impl Key {
 	pub(crate) fn verify_claims(&self, token: &str) -> crate::Result<Claims> {
 		self.check_kid(token)?;
 
-		let mut validation = jsonwebtoken::Validation::new(self.algorithm.into());
+		let mut validation = jsonwebtoken::Validation::new(self.algorithm.jwt());
 		validation.required_spec_claims = Default::default();
 		validation.validate_exp = false;
 		validation.validate_nbf = false;
@@ -664,7 +640,7 @@ impl Key {
 
 		let encode = self.to_encoding_key()?;
 
-		let mut header = Header::new(self.algorithm.into());
+		let mut header = Header::new(self.algorithm.jwt());
 		header.kid = self.kid.as_ref().map(|k| k.to_string());
 		let token = jsonwebtoken::encode(&header, &payload, encode)?;
 		Ok(token)
@@ -798,7 +774,7 @@ mod tests {
 	#[test]
 	fn verify_refuses_custom_payloads_and_checks_kid_and_algorithm() {
 		let key = create_test_key();
-		let mut header = Header::new(Algorithm::HS256.into());
+		let mut header = Header::new(Algorithm::HS256.jwt());
 		header.kid = key.kid.as_ref().map(ToString::to_string);
 		let payload = serde_json::json!({"custom": "accepted", "exp": 1, "aud": "other-service"});
 		let token = jsonwebtoken::encode(&header, &payload, key.to_encoding_key().unwrap()).unwrap();
@@ -820,7 +796,7 @@ mod tests {
 	#[test]
 	fn test_key_from_str_valid() {
 		let key = create_test_key();
-		let json = key.to_str().unwrap();
+		let json = key.to_base64().unwrap();
 		let loaded_key = Key::from_str(&json).unwrap();
 
 		assert_eq!(loaded_key.algorithm, key.algorithm);
@@ -909,9 +885,9 @@ mod tests {
 	}
 
 	#[test]
-	fn test_key_to_str() {
+	fn test_key_to_base64() {
 		let key = create_test_key();
-		let encoded = key.to_str().unwrap();
+		let encoded = key.to_base64().unwrap();
 
 		// Should be base64url, not raw JSON
 		assert!(!encoded.contains('{'));
@@ -1024,7 +1000,7 @@ mod tests {
 
 		// The derived key agrees with one parsed cold from the same JWK, and the original key
 		// rejects the token it did not sign.
-		let cold = Key::from_str(&derived.to_str().unwrap()).unwrap();
+		let cold = Key::from_str(&derived.to_base64().unwrap()).unwrap();
 		assert_eq!(derived_token, cold.sign(&claims).unwrap());
 		assert!(cold.verify(&derived_token).is_ok());
 		assert!(key.verify(&derived_token).is_err());
@@ -1130,7 +1106,7 @@ mod tests {
 
 	/// Sign an arbitrary payload with `key`, bypassing [`Claims`], as another issuer might.
 	fn sign_raw(key: &Key, payload: serde_json::Value) -> String {
-		let mut header = Header::new(key.algorithm.into());
+		let mut header = Header::new(key.algorithm.jwt());
 		header.kid = key.kid.as_ref().map(ToString::to_string);
 		jsonwebtoken::encode(&header, &payload, key.to_encoding_key().unwrap()).unwrap()
 	}
@@ -1576,22 +1552,8 @@ mod tests {
 	#[test]
 	fn private_rsa_rejects_other_primes() {
 		let key = Key::generate(Algorithm::RS256, None).unwrap();
-		let mut jwk = key.export();
-		let KeyMaterial::RSA {
-			private: Some(private), ..
-		} = &mut jwk.material
-		else {
-			unreachable!();
-		};
-		private.oth = Some(vec![]);
-		assert!(
-			jwk.clone()
-				.import()
-				.expect_err("oth must be refused")
-				.to_string()
-				.contains("oth")
-		);
-		let json = serde_json::to_value(jwk).unwrap();
+		let mut json = serde_json::to_value(&key).unwrap();
+		json["oth"] = serde_json::json!([]);
 		assert!(
 			serde_json::from_value::<Key>(json)
 				.expect_err("oth must be refused")

@@ -51,12 +51,6 @@ pub trait Bridge: Send {
 	/// Finish the published track after its final frame, returning what keeps serving it while
 	/// the finished broadcast is held.
 	fn finish(self: Box<Self>) -> Result<Finished>;
-
-	/// Abort the published track with `err` so subscribers see the real cause
-	/// (the peer disconnected, an ICE failure) rather than a bare `Error::Dropped`.
-	///
-	/// Consumes the bridge: the track is dead afterwards.
-	fn abort(self: Box<Self>, err: moq_net::Error);
 }
 
 /// A bridge's finished track, held so a finished broadcast keeps serving it.
@@ -74,10 +68,7 @@ pub(crate) trait DeferredImport: Send + Sized {
 	fn discontinuity(&mut self) -> moq_mux::Result<()>;
 
 	/// Finish the active media track.
-	fn finish(self) -> moq_mux::Result<moq_mux::container::Finished<moq_mux::catalog::hang::Container, VideoConfig>>;
-
-	/// Abort the active media track.
-	fn abort(self, err: moq_net::Error);
+	fn finish(self) -> moq_mux::Result<moq_mux::container::Finished<moq_mux::catalog::hang::Wire, VideoConfig>>;
 }
 
 impl DeferredImport for moq_mux::codec::vp8::Import {
@@ -89,16 +80,12 @@ impl DeferredImport for moq_mux::codec::vp8::Import {
 		moq_mux::codec::vp8::Import::decode(self, frame, Some(pts))
 	}
 
-	fn finish(self) -> moq_mux::Result<moq_mux::container::Finished<moq_mux::catalog::hang::Container, VideoConfig>> {
+	fn finish(self) -> moq_mux::Result<moq_mux::container::Finished<moq_mux::catalog::hang::Wire, VideoConfig>> {
 		moq_mux::codec::vp8::Import::finish(self)
 	}
 
 	fn discontinuity(&mut self) -> moq_mux::Result<()> {
 		moq_mux::codec::vp8::Import::discontinuity(self)
-	}
-
-	fn abort(self, err: moq_net::Error) {
-		moq_mux::codec::vp8::Import::abort(self, err);
 	}
 }
 
@@ -111,16 +98,12 @@ impl DeferredImport for moq_mux::codec::vp9::Import {
 		moq_mux::codec::vp9::Import::decode(self, frame, Some(pts))
 	}
 
-	fn finish(self) -> moq_mux::Result<moq_mux::container::Finished<moq_mux::catalog::hang::Container, VideoConfig>> {
+	fn finish(self) -> moq_mux::Result<moq_mux::container::Finished<moq_mux::catalog::hang::Wire, VideoConfig>> {
 		moq_mux::codec::vp9::Import::finish(self)
 	}
 
 	fn discontinuity(&mut self) -> moq_mux::Result<()> {
 		moq_mux::codec::vp9::Import::discontinuity(self)
-	}
-
-	fn abort(self, err: moq_net::Error) {
-		moq_mux::codec::vp9::Import::abort(self, err);
 	}
 }
 
@@ -132,7 +115,7 @@ struct PendingVideo {
 enum DeferredState<I> {
 	Pending(Box<PendingVideo>),
 	Active(Box<I>),
-	Failed(Box<moq_net::track::Producer>),
+	/// Failed or mid-transition: its track is already dropped.
 	Poisoned,
 }
 
@@ -164,14 +147,8 @@ impl<I: DeferredImport> DeferredVideo<I> {
 			return Err(crate::Error::BridgeFailed);
 		};
 		let reserved = pending.catalog.reserve();
-		let abort = pending.track.clone();
-		let import = match I::create(pending.track, reserved) {
-			Ok(import) => import,
-			Err(err) => {
-				self.state = DeferredState::Failed(Box::new(abort));
-				return Err(err.into());
-			}
-		};
+		// A refused importer drops the track with it, unfinished.
+		let import = I::create(pending.track, reserved)?;
 		self.state = DeferredState::Active(Box::new(import));
 		let DeferredState::Active(import) = &mut self.state else {
 			unreachable!();
@@ -192,24 +169,9 @@ impl<I: DeferredImport> DeferredVideo<I> {
 		Ok(match self.state {
 			DeferredState::Pending(pending) => Box::new(pending.track.finish()?),
 			DeferredState::Active(import) => Box::new(import.finish()?),
-			// The track already failed, so there is nothing clean to end.
-			DeferredState::Failed(track) => track,
+			// The track already failed and dropped, so there is nothing clean to end.
 			DeferredState::Poisoned => Box::new(()),
 		})
-	}
-
-	/// Abort the media track in either lifecycle state.
-	pub fn abort(self, err: moq_net::Error) {
-		match self.state {
-			DeferredState::Pending(pending) => {
-				let _ = pending.track.abort(err);
-			}
-			DeferredState::Active(import) => import.abort(err),
-			DeferredState::Failed(track) => {
-				let _ = track.abort(err);
-			}
-			DeferredState::Poisoned => {}
-		}
 	}
 }
 
@@ -236,7 +198,7 @@ pub struct PacketizedFrame {
 /// a pump task per track that polls [`Track::next`] and forwards frames to
 /// the session loop.
 pub struct Track {
-	consumer: moq_mux::container::Consumer<moq_mux::catalog::hang::Container>,
+	consumer: moq_mux::container::Consumer<moq_mux::catalog::hang::Wire>,
 	convert: TrackConvert,
 	/// Counts each frame's payload once written, so what a switch or an unready peer drops counts nothing.
 	bill: moq_net::stats::Bill,
@@ -259,7 +221,7 @@ enum TrackConvert {
 impl Track {
 	/// Audio track for an Opus rendition, from a subscribed `track` read in `config`'s container.
 	pub fn opus(mut track: moq_net::track::Subscriber, config: &AudioConfig) -> Result<Self> {
-		let container: moq_mux::catalog::hang::Container = config.try_into()?;
+		let container: moq_mux::catalog::hang::Wire = config.try_into()?;
 		let bill = track.bill();
 		let consumer = moq_mux::container::Consumer::new(track, container);
 		Ok(Self {
@@ -275,7 +237,7 @@ impl Track {
 	/// says whether the parameter sets may ride in band (avc3/hev1) or only in the
 	/// record (avc1/hvc1).
 	pub fn video(mut track: moq_net::track::Subscriber, config: &VideoConfig) -> Result<Self> {
-		let container: moq_mux::catalog::hang::Container = config.try_into()?;
+		let container: moq_mux::catalog::hang::Wire = config.try_into()?;
 		let bill = track.bill();
 		let consumer = moq_mux::container::Consumer::new(track, container);
 
@@ -283,7 +245,7 @@ impl Track {
 			hang::catalog::VideoCodec::VP8 => TrackConvert::Passthrough,
 			hang::catalog::VideoCodec::VP9(_) => TrackConvert::Passthrough,
 			hang::catalog::VideoCodec::AV1(_) => TrackConvert::Passthrough,
-			hang::catalog::VideoCodec::H264(h264) => h264_convert(config, h264.inline)?,
+			hang::catalog::VideoCodec::H264(h264) => h264_convert(config, h264.in_band)?,
 			hang::catalog::VideoCodec::H265(h265) => h265_convert(config, h265.in_band)?,
 			other => return Err(crate::Error::UnsupportedCodec(format!("{other:?}"))),
 		};
@@ -300,8 +262,8 @@ impl Track {
 		loop {
 			let frame = match self.consumer.read().await? {
 				Some(moq_mux::container::Read::Frame { frame, .. }) => frame,
-				// RTP sequence numbers and timestamps already show the hole to a receiver.
-				Some(moq_mux::container::Read::Gap { .. } | moq_mux::container::Read::End { .. }) => continue,
+				// RTP sequence numbers and timestamps already show a hole or an end to a receiver.
+				Some(_) => continue,
 				None => return Ok(None),
 			};
 			let read = frame.payload.len() as u64;
@@ -398,7 +360,7 @@ mod tests {
 
 	fn h264(inline: bool) -> H264 {
 		H264 {
-			inline,
+			in_band: inline,
 			profile: 0x42,
 			constraints: 0,
 			level: 0x1f,
@@ -411,7 +373,7 @@ mod tests {
 			profile_space: 0,
 			profile_idc: 1,
 			profile_compatibility_flags: [0; 4],
-			tier_flag: false,
+			tier: hang::catalog::Tier::Main,
 			level_idc: 0x5d,
 			constraint_flags: [0; 6],
 		}

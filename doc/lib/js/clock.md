@@ -73,6 +73,10 @@ Timer callbacks may arm timers, but must leave driving that clock to their calle
 wall time without the jitter of subtracting two live reads. On the host it is
 the realm's performance time origin; on a `Manual` it follows `stepWall()`.
 
+`Clock.current()` captures the installed clock, and its `now()` keeps reading
+that clock after another is installed or it is closed, like `kio::clock::Clock`.
+Use it for stamps that something long-lived compares later, such as an age.
+
 Installation is scoped to the current JS realm. Close the handle `install()`
 returns in `finally`, and keep tests sharing that realm serial. Timers remain bound to the clock on
 which they were created, even after restoration. Host timers used by a test
@@ -89,7 +93,7 @@ not cancel the operation. An already-ready operation wins a zero timeout.
 `until({ read, ready, watchdog, every })` waits on an observed state instead of
 a guess of how long a change takes: it calls `read` every `every` (one second by
 default, and never zero) until `ready` accepts the result, and returns it. The watchdog only ends
-a wait that never settles, returning an `Unsettled` error whose `last` is the
+a wait that never settles, rejecting with an `Unsettled` error whose `last` is the
 final state read, so the failure says what never arrived. `read` receives the
 remaining budget to bound its own requests, and the watchdog races it, so a
 read that ignores the budget still ends on time. A read that throws before the

@@ -42,7 +42,7 @@ try {
 		});
 		try {
 			const { compression } = await track.info();
-			assert.equal(compression, version === "moq-lite-07-wip" ? "deflate" : "none", "wrong compression metadata");
+			assert.equal(compression, version === "moq-lite-07" ? "deflate" : "none", "wrong compression metadata");
 			const root = (await consumer.latest())?.value;
 			assert(root, "catalog ended before a snapshot");
 			const video = Object.keys(root.video?.renditions ?? {}).sort();

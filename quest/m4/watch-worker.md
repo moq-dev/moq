@@ -18,12 +18,11 @@ then, the settled constraints in that quest apply here too.
 
 Adapt every consumer in the same PR: `<moq-watch>` and its UI, room, moq-boy,
 and `demo/web`. Update `doc/lib/js/watch.md` (and `room.md` if its API moves)
-inline with the threading model, the removed `frame` output, and any CSP
-requirement.
+inline with the threading model and any CSP requirement.
 
-Public API: removing `renderer.out.frame`, moving `Sync`, and changing what
-`Player` and the composable classes accept are breaks to the published
-`@moq/watch`. The `@moq/signals` bridge is additive.
+Public API: moving `Sync` and changing what `Player` and the composable
+classes accept may break the published `@moq/watch`, depending on the plan's
+handle design. The `@moq/signals` bridge is additive.
 Wire: none.
 
 Gate on the plan's jank harness and N-player sweep, both nightly.

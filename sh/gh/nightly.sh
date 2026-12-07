@@ -2,7 +2,7 @@
 # Keep benchmark builds together while unrelated Nightly workloads run independently.
 set -euo pipefail
 
-usage='usage: just gh nightly rust-test|rust-test-apps|rust-bench|rust-shared|rust-relay|rust-extra|rust-uring|js|bindings'
+usage='usage: just gh nightly rust-test|rust-test-apps|rust-bench|rust-shared|rust-relay|rust-extra|rust-standalone|rust-uring|js|bindings'
 if [[ $# != 1 ]]; then
     echo "$usage" >&2
     exit 2
@@ -11,7 +11,7 @@ fi
 # rust2 measures them (see bench/README.md).
 case "$1" in
     bindings) report= ;;
-    rust-bench | rust-shared | rust-relay | rust-extra | rust-uring) report=rust ;;
+    rust-bench | rust-shared | rust-relay | rust-extra | rust-standalone | rust-uring) report=rust ;;
     rust-test | rust-test-apps) report=rust-test ;;
     js) report=js ;;
     *)
@@ -115,8 +115,8 @@ case "$1" in
     rust-test)
         export NEXTEST_PROFILE=bench NEXTEST_TEST_THREADS=1
         nextest just rs bench-tests --no-fail-fast --run-ignored only \
-            -p moq-bench -p moq-congestion -p moq-quic -p moq-net -p moq-tokio -p moq-uring \
-            --features moq-net/async,moq-congestion/lab --lib --bin moq-bench --test integration \
+            -p moq-bench -p kongest -p kuic -p moq-net -p moq-tokio -p moq-uring \
+            --features moq-net/async,kongest/lab --lib --bin moq-bench --test integration \
             -E 'test(benchmark_observation_contention) | test(benchmark_readiness_establishment) | test(benchmark_per_packet) | test(benchmark_feed_fetch_wakes) | test(=mesh_sweep::benchmark_route_mesh) | test(benchmark_route_rules) | test(benchmark_route_churn) | test(benchmark_receive_credit) | test(benchmark_receive_windows) | test(benchmark_join_lag) | test(benchmark_datagram_delivery) | test(benchmark_socket_queues)'
         ;;
     rust-test-apps)
@@ -129,7 +129,7 @@ case "$1" in
     # Measured Cargo bench targets, all in the bench profile. A paired run builds and
     # measures each group twice, so the groups split across jobs to fit an hour each.
     rust-bench)
-        # Fuzz exposes moq-net's codec benches, and moq-quic's plaintext crypto in rust-shared.
+        # Fuzz exposes moq-net's codec benches, and kuic's plaintext crypto in rust-shared.
         criterion net --no-fail-fast -p moq-net --features fuzz --bench '*'
         # Measure the optional thread-CPU clock as well as the normal elapsed time, reusing that build.
         SESSION_CPU=1 criterion net-cpu -p moq-net --features fuzz --bench session -- session_delivery_group_cost_cpu
@@ -139,32 +139,38 @@ case "$1" in
     rust-shared)
         # One invocation unifies this release build instead of rebuilding shared crates
         # independently for each target. Keep the explicit targets: '*' would add coverage.
-        criterion shared --no-fail-fast -p moq-relay -p moq-stats -p moq-mux -p moq-rtmp -p moq-uring \
-            -p moq-quic --features moq-stats/bench,moq-quic/fuzz \
+        criterion shared --no-fail-fast -p moq-relay -p moq-stats -p moq-mux -p moq-uring \
+            -p kuic --features moq-stats/bench,kuic/fuzz \
             --bench http_idle --bench auth --bench http_auth --bench producer_tick --bench decode --bench aggregate \
             --bench catalog --bench ts_schedule --bench export --bench containers \
-            --bench chunk_interleaving --bench worker_turns \
+            --bench worker_turns \
             --bench streams --bench receive --bench endpoint --bench wire
         ;;
     rust-relay)
         criterion relay -p moq-relay --features test-support --bench session
         ;;
-    # Keep added coverage out of the rust-bench and rust-shared legs.
+    # Keep added coverage out of the rust-bench and rust-shared legs. A paired run of it
+    # outgrew one hour, so it splits in two of about equal build time: rust-extra's
+    # unified build and audio-capture, and rust-standalone's targets that each need a
+    # build of their own.
     rust-extra)
+        # The allocation/window/play-buffer/batch/receive-bursts/openh264 tables keep their stdout in the run;
+        # only Criterion estimates enter the trend report.
+        criterion extra --no-fail-fast -p moq-e2ee -p moq-json -p moq-archive -p moq-cli -p moq-mux -p moq-audio \
+            -p kuic -p kuic-sock -p moq-tokio -p moq-transcode -p moq-hls -p moq-video \
+            --features moq-json/bench,kuic/fuzz,moq-video/openh264 \
+            --bench protect --bench codec --bench table --bench allocations --bench window \
+            --bench producer --bench play_buffer --bench jitter --bench sync --bench decode_clock --bench ts_programs --bench ts_video \
+            --bench admission --bench bus --bench batches --bench parameter_sets --bench sent_packets --bench demux --bench receive_bursts --bench ladder --bench fanout --bench include \
+            --bench crypto --bench frames --bench mux --bench dos \
+            --bench openh264
+        criterion audio-capture -p moq-audio --features capture --bench capture
+        ;;
+    rust-standalone)
         criterion qmux --manifest-path rs/qmux/Cargo.toml --bench receive
         criterion msf -p moq-msf --bench catalog
         # moq-gst's catalog bench shares a target name with moq-mux's, so it runs on its own.
         criterion gst -p moq-gst --bench catalog
-        # The allocation/window/play-buffer/batch/receive-bursts/openh264 tables keep their stdout in the run;
-        # only Criterion estimates enter the trend report.
-        criterion extra --no-fail-fast -p moq-e2ee -p moq-json -p moq-archive -p moq-cli -p moq-mux -p moq-audio \
-            -p moq-quic -p moq-sock -p moq-tokio -p moq-transcode -p moq-hls -p moq-video \
-            --features moq-json/bench,moq-quic/fuzz,moq-video/openh264 \
-            --bench protect --bench codec --bench table --bench allocations --bench window \
-            --bench producer --bench play_buffer --bench jitter --bench sync --bench decode_clock --bench ts_programs --bench ts_video \
-            --bench bus --bench batches --bench parameter_sets --bench sent_packets --bench demux --bench receive_bursts --bench ladder --bench fanout --bench include \
-            --bench openh264
-        criterion audio-capture -p moq-audio --features capture --bench capture
         # moq-auth's published release is its own dev-dependency, so `-p moq-auth` is ambiguous.
         # The concurrent cases' latency percentiles stay in the run's stdout.
         criterion auth --manifest-path rs/moq-auth/Cargo.toml --bench verify --bench jwt
@@ -177,7 +183,7 @@ case "$1" in
         done
         ;;
     js)
-        for benchmark in broadcasts requests fills fill-probe forward reader frames drift ledger bandwidth replay varint lite-varint track resume priority subscribe-drop window-drop publisher-update refresh observed compression datagrams routed-claims; do
+        for benchmark in broadcasts requests fills fill-probe forward reader frames drift ledger bandwidth replay varint lite-varint track resume priority subscribe-drop window-drop publisher-update refresh observed compression datagrams routed-claims timed-joins; do
             javascript "$benchmark" just js bench "$benchmark"
         done
         javascript catalog just js catalog-bench

@@ -36,9 +36,12 @@ async def wait_phase(session: moq.Session, phase: type) -> moq.ConnectionState:
 
 async def test_server_client_roundtrip():
     """Server publishes a broadcast; a client connects and receives a frame."""
-    async with moq.Server("127.0.0.1:0", versions=["moq-lite-07-wip"], tls_generate=["localhost"]) as server:
+    origin = moq.OriginProducer()
+    async with moq.Server(
+        "127.0.0.1:0", versions=["moq-lite-07"], tls_generate=["localhost"], publish=origin
+    ) as server:
         # Publish a broadcast on the server side.
-        published = server.route("hello", hidden=True)
+        published = origin.route("hello", hidden=True)
         broadcast = published.broadcast
         media = moq.media.TrackProducer.audio(
             broadcast, moq.media.AudioInit(format=moq.media.AudioFormat.opus(), data=opus_head())
@@ -64,7 +67,8 @@ async def test_server_client_roundtrip():
                 f"https://{server.local_addr}",
                 tls=moq.ClientTls(insecure=True),
                 bind="127.0.0.1:0",
-                versions=["moq-lite-07-wip"],
+                versions=["moq-lite-07"],
+                implementation="test-app/1.0",
             ) as client:
                 async for announcement in routes(client.announced()):
                     assert announcement.prefix == "hello"
@@ -87,8 +91,9 @@ async def test_server_client_roundtrip():
 
                     break
 
-            # The wrapper names itself ahead of moq-ffi, so a server can tell bindings apart.
-            assert implementations[0].startswith("moq-py/")
+            # The caller's tokens, then the wrapper's ahead of moq-ffi's, so a server can tell
+            # applications and bindings apart.
+            assert implementations[0].startswith("test-app/1.0 moq-py/")
         finally:
             accept_task.cancel()
             try:
@@ -103,7 +108,8 @@ async def test_client_reconnects_and_resumes_announcements():
     """#2609: the client rides out a transport drop on its own. A broadcast
     published only after the server kills the first session still reaches the
     client's announcements; the old one-shot session stalled silently forever."""
-    async with moq.Server("127.0.0.1:0", tls_generate=["localhost"]) as server:
+    origin = moq.OriginProducer()
+    async with moq.Server("127.0.0.1:0", tls_generate=["localhost"], publish=origin) as server:
         sessions: list = []
         accepted = asyncio.Event()
         # Gate the redial. status() reports the current status rather than every
@@ -135,12 +141,13 @@ async def test_client_reconnects_and_resumes_announcements():
             ) as client:
                 session = client.session
                 assert session is not None
-                state = await wait_phase(session, moq.ConnectionPhase.CONNECTED)
+                # Entering returned once the relay accepted the session, so the drop below redials.
+                state = session.state()
+                assert isinstance(state.phase, moq.ConnectionPhase.CONNECTED)
                 assert state.connects == 1
                 assert session.stats().version is not None
 
-                # Kill the transport under the client, like a relay restart. CONNECTED
-                # means the peer accepted the session, so the drop redials.
+                # Kill the transport under the client, like a relay restart.
                 await asyncio.wait_for(accepted.wait(), timeout=10)
                 sessions[0].cancel(0)
 
@@ -158,7 +165,7 @@ async def test_client_reconnects_and_resumes_announcements():
                 assert state.connects == 2
 
                 # A broadcast published only after the reconnect still arrives.
-                published = server.route("after-reconnect")
+                published = origin.route("after-reconnect")
                 broadcast = published.broadcast
                 async for announcement in routes(client.announced()):
                     assert announcement.prefix == "after-reconnect"
@@ -172,8 +179,8 @@ async def test_client_reconnects_and_resumes_announcements():
                 pass
 
 
-async def test_session_state_names_a_failing_first_dial():
-    """A first dial that reaches no session ends the session with its error rather than retrying."""
+async def test_failing_first_dial_fails_enter():
+    """A first dial that reaches no session fails entering the client rather than retrying."""
     import socket
 
     # A socket that never answers holds the port, so the dial times out.
@@ -186,55 +193,52 @@ async def test_session_state_names_a_failing_first_dial():
             bind="127.0.0.1:0",
             timeout=timedelta(milliseconds=100),
             websocket=moq.WebSocketConfig(enabled=False),
-            backoff=moq.Backoff(
-                initial=timedelta(milliseconds=50),
-                multiplier=2,
-                max=timedelta(milliseconds=200),
-                timeout=None,
-            ),
         )
-        async with client:
-            session = client.session
-            assert session is not None
-            state = session.state()
-            assert isinstance(state.phase, moq.ConnectionPhase.CONNECTING)
-            assert state.connects == 0
-            state = await asyncio.wait_for(session.state_changed(state.revision), timeout=10)
-            assert isinstance(state.phase, moq.ConnectionPhase.CLOSED)
-            assert isinstance(state.phase.failure, moq.Error.Connect)
-            assert state.connects == 0
-            with pytest.raises(moq.Error.Connect):
-                await asyncio.wait_for(session.closed(), timeout=10)
+        with pytest.raises(moq.Error.Connect):
+            async with client:
+                pass
+        assert client.session is None
 
 
-async def test_viewer_holds_without_an_estimate():
-    """A viewer on a session that has not connected reads no estimate."""
-    import socket
-
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as silent:
-        silent.bind(("127.0.0.1", 0))
-        host, port = silent.getsockname()
-        client = moq.Client(
-            f"https://{host}:{port}",
-            tls=moq.ClientTls(insecure=True),
-            bind="127.0.0.1:0",
-            websocket=moq.WebSocketConfig(enabled=False),
-        )
-        async with client:
-            session = client.session
-            assert session is not None
-            viewers = session.viewers()
-            viewer = viewers.watch(1_000_000)
-            viewer.update(2_000_000)
-            viewers.set_target(0)
-            viewers.set_target(None)
-            assert viewer.rate() is None
-            # Past what a PROBE target carries: refused.
-            with pytest.raises(moq.Error.OutOfRange):
-                viewers.watch(2**53)
-            with pytest.raises(moq.Error.OutOfRange):
-                viewers.set_target(2**53)
-            session.cancel(0)
+async def test_viewers_watch_update_and_target():
+    """Viewers are wired through the session; the moq-ffi tests cover how the estimate divides."""
+    async with moq.Server("127.0.0.1:0", tls_generate=["localhost"]) as server:
+        serve_task = asyncio.create_task(server.serve())
+        try:
+            # The body closes with code 0, so the clean exit's drain reports that clean close.
+            with pytest.raises(moq.Error.Closed):
+                async with moq.Client(
+                    f"https://{server.local_addr}",
+                    tls=moq.ClientTls(insecure=True),
+                    bind="127.0.0.1:0",
+                    once=True,
+                ) as client:
+                    session = client.session
+                    assert session is not None
+                    viewers = session.viewers()
+                    viewer = viewers.watch(1_000_000)
+                    # Whether QUIC has a receive estimate yet varies, but a slice never exceeds its ceiling.
+                    assert (viewer.rate() or 0) <= 1_000_000
+                    viewer.update(500_000)
+                    assert (viewer.rate() or 0) <= 500_000
+                    viewers.set_target(0)
+                    viewers.set_target(None)
+                    viewer.cancel()
+                    assert viewer.rate() is None
+                    with pytest.raises(moq.Error.Cancelled):
+                        viewer.update(1)
+                    # Past what a PROBE target carries: refused.
+                    with pytest.raises(moq.Error.OutOfRange):
+                        viewers.watch(2**53)
+                    with pytest.raises(moq.Error.OutOfRange):
+                        viewers.set_target(2**53)
+                    session.cancel(0)
+        finally:
+            serve_task.cancel()
+            try:
+                await serve_task
+            except asyncio.CancelledError:
+                pass
 
 
 async def test_server_close_releases_port():
@@ -246,6 +250,45 @@ async def test_server_close_releases_port():
     # No retry: __aexit__ closed the socket, so this binds on the first try.
     async with moq.Server(addr, tls_generate=["localhost"]) as rebound:
         assert rebound.local_addr == addr
+
+
+@pytest.mark.parametrize("fail_during_handshake", [True, False])
+async def test_serve_reaps_session_tasks(monkeypatch, fail_during_handshake):
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    class Request:
+        def __init__(self, fails: bool):
+            self.fails = fails
+
+        async def accept(self):
+            if self.fails and fail_during_handshake:
+                raise RuntimeError("handshake failed")
+            return self
+
+        async def closed(self):
+            if self.fails:
+                raise RuntimeError("session failed")
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                stopped.set()
+
+    async def requests(_server):
+        yield Request(fails=True)
+        yield Request(fails=False)
+        # Keep accepting until the second task is running and needs cancellation.
+        await started.wait()
+
+    errors: list[dict[str, object]] = []
+    monkeypatch.setattr(asyncio.get_running_loop(), "call_exception_handler", errors.append)
+    monkeypatch.setattr(moq.Server, "__aiter__", requests)
+
+    await moq.Server().serve()
+
+    assert stopped.is_set(), "serve returned before its cancelled session task finished"
+    assert not errors
 
 
 async def test_nested_enter_is_refused():
@@ -279,12 +322,12 @@ async def test_nested_enter_is_refused():
 
 
 async def test_server_request_close():
-    """A session reports when the server rejects its request."""
+    """Connect raises an auth error when the server rejects its request as unauthorized."""
     async with moq.Server("127.0.0.1:0", tls_generate=["localhost"]) as server:
 
         async def reject_loop() -> None:
             async for request in server:
-                await request.reject(403)
+                await request.reject_unauthorized()
 
         reject_task = asyncio.create_task(reject_loop())
         try:
@@ -292,18 +335,12 @@ async def test_server_request_close():
                 moq_ffi.MoqClientConfig(
                     bind="127.0.0.1:0",
                     tls=moq_ffi.MoqClientTls(insecure=True),
-                    # One-shot, so this dial's outcome is what surfaces here rather than
-                    # whatever the reconnect loop eventually reports.
-                    once=True,
                 )
             )
-            # Network rejection belongs to the immediately returned session.
-            session = await asyncio.wait_for(client.connect(f"https://{server.local_addr}"), timeout=5.0)
-            with pytest.raises(moq_ffi.MoqError):  # type: ignore[arg-type]
-                await asyncio.wait_for(session.closed(), timeout=5.0)
-            state = session.state()
-            assert isinstance(state.phase, moq_ffi.MoqConnectionPhase.CLOSED)
-            assert state.phase.failure is not None
+            # The refusal fails the connect itself.
+            with pytest.raises(moq_ffi.MoqError) as refused:  # type: ignore[arg-type]
+                await asyncio.wait_for(client.connect(f"https://{server.local_addr}"), timeout=5.0)
+            assert moq.is_auth(refused.value)
         finally:
             reject_task.cancel()
             try:
@@ -365,7 +402,6 @@ async def test_client_connection_knobs():
                 resolution_delay=timedelta(0),
                 quic=moq.QuicConfig(
                     idle_timeout=timedelta(seconds=5),
-                    ping_interval=timedelta(0),
                     gso=False,
                     mtu_discovery=True,
                     congestion_control=moq.CongestionControl.cubic(),
@@ -398,12 +434,12 @@ async def test_invalid_config_fails_on_enter():
 
 
 async def test_server_keylog_requires_sslkeylogfile(monkeypatch):
-    """keylog reaches the native server, which refuses it without SSLKEYLOGFILE."""
+    """The QUIC config reaches the native server, which refuses keylog without SSLKEYLOGFILE."""
     monkeypatch.delenv("SSLKEYLOGFILE", raising=False)
-    async with moq.Server("127.0.0.1:0", tls_generate=["localhost"], keylog=False):
+    async with moq.Server("127.0.0.1:0", tls_generate=["localhost"], quic=moq.QuicConfig(keylog=False)):
         pass
     with pytest.raises(moq.Error.Config, match="SSLKEYLOGFILE"):
-        async with moq.Server("127.0.0.1:0", tls_generate=["localhost"], keylog=True):
+        async with moq.Server("127.0.0.1:0", tls_generate=["localhost"], quic=moq.QuicConfig(keylog=True)):
             pass
 
 
@@ -429,7 +465,7 @@ async def test_request_double_accept_returns_already_responded():
                 with pytest.raises(moq_ffi.MoqError):  # type: ignore[arg-type]
                     await request.accept()
                 with pytest.raises(moq_ffi.MoqError):  # type: ignore[arg-type]
-                    await request.reject(403)
+                    await request.reject_unauthorized()
                 break
 
         accept_task = asyncio.create_task(accept_once())
@@ -451,8 +487,9 @@ async def test_request_double_accept_returns_already_responded():
 
 async def test_serve_helper_accepts_clients():
     """Server.serve() accepts incoming sessions and holds them automatically."""
-    async with moq.Server("127.0.0.1:0", tls_generate=["localhost"]) as server:
-        published = server.route("via-serve")
+    origin = moq.OriginProducer()
+    async with moq.Server("127.0.0.1:0", tls_generate=["localhost"], publish=origin) as server:
+        published = origin.route("via-serve")
         broadcast = published.broadcast
 
         serve_task = asyncio.create_task(server.serve())
@@ -476,8 +513,9 @@ async def test_serve_helper_accepts_clients():
 
 async def test_broadcast_route_over_wire():
     """A route received over the wire exposes its cost and identity."""
-    async with moq.Server("127.0.0.1:0", tls_generate=["localhost"]) as server:
-        published = server.route("with-route")
+    origin = moq.OriginProducer()
+    async with moq.Server("127.0.0.1:0", tls_generate=["localhost"], publish=origin) as server:
+        published = origin.route("with-route")
         broadcast = published.broadcast
 
         serve_task = asyncio.create_task(server.serve())
@@ -506,8 +544,9 @@ async def test_broadcast_route_over_wire():
 async def test_a_minted_identity_pins_request_and_follow():
     """Over a wire that carries no identity, the announced one is minted and pins as is."""
     versions = ["moq-lite-06"]
-    async with moq.Server("127.0.0.1:0", versions=versions, tls_generate=["localhost"]) as server:
-        published = server.route("live")
+    origin = moq.OriginProducer()
+    async with moq.Server("127.0.0.1:0", versions=versions, tls_generate=["localhost"], publish=origin) as server:
+        published = origin.route("live")
         serve_task = asyncio.create_task(server.serve())
         try:
             async with moq.Client(
@@ -621,7 +660,7 @@ async def _await_grant(session: moq.Session, want: moq.Grant) -> None:
 
 async def test_session_auth_reads_the_grant():
     """Both sides read the grant their peer gave them; a peer that verifies no tokens refuses one."""
-    version = ["moq-lite-07-wip"]
+    version = ["moq-lite-07"]
     async with moq.Server("127.0.0.1:0", tls_generate=["localhost"], versions=version) as server:
         sessions: list = []
         accepted = asyncio.Event()
@@ -662,7 +701,7 @@ async def test_session_auth_reads_the_grant():
 
 async def test_session_credential_lifecycle():
     """A credential is answered by the peer, names a route and a claim, and cancels."""
-    version = ["moq-lite-07-wip"]
+    version = ["moq-lite-07"]
     async with moq.Server("127.0.0.1:0", tls_generate=["localhost"], versions=version) as server:
         sessions: list = []
 
@@ -709,3 +748,37 @@ async def test_session_credential_lifecycle():
                 pass
             for session in sessions:
                 session.cancel(0)
+
+
+async def test_proxy_origin_relays_between_sessions():
+    """A server relaying through one proxy origin forwards one client's broadcast to
+    another over moq-lite-07, which forwards only an origin's own broadcasts without it."""
+    versions = ["moq-lite-07"]
+    relay = moq.OriginProducer(proxy=True)
+    async with moq.Server(
+        "127.0.0.1:0", versions=versions, tls_generate=["localhost"], publish=relay, consume=relay
+    ) as server:
+        serve_task = asyncio.create_task(server.serve())
+        url = f"https://{server.local_addr}"
+        tls = moq.ClientTls(insecure=True)
+        try:
+            async with (
+                moq.Client(url, versions=versions, tls=tls, bind="127.0.0.1:0") as publisher,
+                moq.Client(url, versions=versions, tls=tls, bind="127.0.0.1:0") as viewer,
+            ):
+                published = publisher.route("relayed")
+                track = published.broadcast.publish_track("data", moq.TrackInfo(timescale=1_000_000))
+                async with viewer.follow("relayed") as following:
+                    broadcast = await asyncio.wait_for(following.available(), timeout=10)
+                    assert broadcast is not None
+                    reader = await asyncio.wait_for(broadcast.subscribe_track("data"), timeout=10)
+                    track.append_group(b"relayed", moq.Timestamp(0, 1_000_000)).finish()
+                    frame = await asyncio.wait_for(reader.read_frame(), timeout=10)
+                    assert frame is not None and frame.payload == b"relayed"
+                published.broadcast.close()
+        finally:
+            serve_task.cancel()
+            try:
+                await serve_task
+            except asyncio.CancelledError:
+                pass

@@ -4,6 +4,7 @@
 //! claim does, so the claim lands through the `fuzz` module.
 
 use crate::support::harness::{MockConnectOptions, connect_mock, spawn};
+use moq_net::frame::Frame;
 use moq_net::{Version, broadcast, origin};
 use std::sync::Arc;
 
@@ -48,7 +49,7 @@ async fn routing(version: &str, cluster: bool) {
 	let mut links = vec![connect_mock(options).await];
 	let downstream = if cluster {
 		let second = origin(3);
-		let mut options = MockConnectOptions::new("moq-lite-07-wip".parse().unwrap());
+		let mut options = MockConnectOptions::new("moq-lite-07".parse().unwrap());
 		options.server_publish = Some(relay.consume());
 		options.client_subscribe = Some(second.clone());
 		options.client_extensions.ietf = true;
@@ -73,9 +74,8 @@ async fn routing(version: &str, cluster: bool) {
 		.unwrap();
 	let mut subscription = remote.track("test").unwrap().subscribe(None).await.unwrap();
 	crate::support::harness::subscribed(&track).await;
-	let mut group = track.append_group(moq_net::Timestamp::unscaled(0)).unwrap();
-	group
-		.write_frame(moq_net::Timestamp::unscaled(0), &b"conformance"[..])
+	let group = track
+		.append_group(Frame::new(moq_net::Timestamp::unscaled(0), &b"conformance"[..]))
 		.unwrap();
 	group.finish().unwrap();
 	let track = track.finish().unwrap();

@@ -42,7 +42,8 @@ use objc2_core_video::{
 };
 use objc2_video_toolbox::{
 	VTDecodeFrameFlags, VTDecodeInfoFlags, VTDecompressionOutputCallbackRecord, VTDecompressionSession,
-	kVTCouldNotFindVideoDecoderErr, kVTVideoDecoderUnsupportedDataFormatErr,
+	kVTCouldNotFindVideoDecoderErr, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+	kVTVideoDecoderUnsupportedDataFormatErr,
 };
 
 use super::{Backend, Codec, Config, Stream};
@@ -228,7 +229,6 @@ impl VideoToolbox {
 			let split = Split::new(codec, parameter_sets.clone())?;
 			backend.ensure_session(split.vps, split.sps, split.pps)?;
 		}
-		tracing::info!(decoder = NAME, codec = ?codec, "opened video decoder");
 		Ok(backend)
 	}
 
@@ -316,6 +316,17 @@ impl VideoToolbox {
 				}
 			})?;
 
+		// Logged per session, not per backend: the session is what VideoToolbox picks a
+		// hardware or software decoder for, and it is built at the first access unit
+		// when the stream carried no parameter sets up front.
+		tracing::info!(
+			decoder = NAME,
+			codec = ?self.codec,
+			hardware = ?crate::vt::using_hardware(&session, unsafe {
+				kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder
+			}),
+			"opened video decoder"
+		);
 		self.session = Some(Session {
 			session,
 			format,
@@ -330,7 +341,7 @@ impl VideoToolbox {
 		let queued = sink.frames.drain(..).try_for_each(|(surface, sample)| {
 			let timestamp = take_timestamp(&mut self.pending, sample)?;
 			self.ready
-				.push_back(Frame::new(Surface::PixelBuffer(surface), timestamp));
+				.push_back(Frame::new(timestamp, Surface::PixelBuffer(surface)));
 			Ok(())
 		});
 		sink.frames.clear();
@@ -719,6 +730,30 @@ mod tests {
 	fn b_frames_come_out_in_presentation_order() {
 		let mut backend = VideoToolbox::new(&Codec::H264.into()).unwrap();
 		crate::decode::conformance::check_presentation_order(NAME, &mut backend);
+	}
+
+	/// Opening says whether VideoToolbox chose hardware, so a software fallback shows in logs.
+	#[test]
+	#[tracing_test::traced_test]
+	fn open_logs_whether_hardware_was_chosen() {
+		const SPS: &[u8] = &[
+			0x67, 0x64, 0x00, 0x0a, 0xac, 0xd9, 0x44, 0x26, 0xc0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03,
+			0x00, 0x08, 0x3c, 0x48, 0x96, 0x58,
+		];
+		const PPS: &[u8] = &[0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
+		let stream = Stream {
+			parameter_sets: Some(moq_mux::codec::annexb::build_prefix(&[
+				Bytes::from_static(SPS),
+				Bytes::from_static(PPS),
+			])),
+			..Codec::H264.into()
+		};
+		VideoToolbox::new(&stream).unwrap();
+		assert!(logs_contain("opened video decoder"));
+		assert!(
+			logs_contain("hardware=Some("),
+			"the session did not report hardware use"
+		);
 	}
 
 	#[test]

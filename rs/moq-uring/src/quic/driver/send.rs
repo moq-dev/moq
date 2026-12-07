@@ -1,8 +1,8 @@
 //! Outgoing streams and datagrams: their handles, scheduling, and errors.
 //!
-//! Single-threaded sans-IO means a write goes straight into moq-quic's send queue (no staging
+//! Single-threaded sans-IO means a write goes straight into kuic's send queue (no staging
 //! copy), which wakes the driver's transmit wait itself, and the handles wait through
-//! moq-quic's poll forms, which wake them.
+//! kuic's poll forms, which wake them.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -30,7 +30,7 @@ pub struct Finished(Half);
 
 /// A position in a [`Stream`]'s data, minted by [`Stream::offset()`] and good only on that
 /// stream, so it is never past the data written.
-pub use moq_quic::send::Offset;
+pub use kuic::send::Offset;
 
 /// What [`Stream`] and [`Finished`] share.
 struct Half {
@@ -87,17 +87,15 @@ impl Stream {
 		if let Some(err) = shared.closed() {
 			return Poll::Ready(Err(Error::Connection(err)));
 		}
-		// moq-quic wakes us once the stream is writable again, or stopped.
+		// kuic wakes us once the stream is writable again, or stopped.
 		let mut conn = shared.conn.borrow_mut();
 		let mut stream = conn.send_stream(id);
 		let err = match ready!(stream.poll_write(waiter, buf)) {
 			Ok(written) => return Poll::Ready(Ok(written)),
+			// An open stream fails only once the peer stopped it or the connection was lost.
+			Err(kuic::send::Error::Stopped(code)) => return Poll::Ready(Err(Error::Stopped(code))),
 			Err(err) => err,
 		};
-		// An open stream fails only once the peer stopped it or the connection was lost.
-		if let Ok(Some(code)) = stream.stopped() {
-			return Poll::Ready(Err(Error::Stopped(code)));
-		}
 		drop(conn);
 		match shared.closed() {
 			Some(closed) => Poll::Ready(Err(Error::Connection(closed))),
@@ -124,7 +122,7 @@ impl Stream {
 
 	/// Close the send stream immediately, but still deliver the data before `offset`.
 	///
-	/// See [`moq_quic::send::Stream::reset_at`].
+	/// See [`kuic::send::Stream::reset_at`].
 	///
 	/// # Panics
 	/// - when `offset` came from another stream
@@ -157,6 +155,11 @@ impl Stream {
 	/// How many leading bytes the peer acknowledged.
 	pub(crate) fn acked_len(&self) -> u64 {
 		self.0.acked_len()
+	}
+
+	/// How many leading bytes went out at least once. See [`kuic::send::Stream::sent_len`].
+	pub(crate) fn sent_len(&self) -> u64 {
+		self.0.sent_len()
 	}
 
 	/// Wait for the peer to acknowledge every byte before `offset`.
@@ -223,6 +226,11 @@ impl Finished {
 	/// How many leading bytes the peer acknowledged. See [`Stream::acked_len()`].
 	pub(crate) fn acked_len(&self) -> u64 {
 		self.0.acked_len()
+	}
+
+	/// How many leading bytes went out at least once. See [`Stream::sent_len()`].
+	pub(crate) fn sent_len(&self) -> u64 {
+		self.0.sent_len()
 	}
 
 	/// Wait for the peer to acknowledge every byte before `offset`. See [`Stream::poll_acked()`].
@@ -312,6 +320,11 @@ impl Half {
 		self.shared.conn.borrow_mut().send_stream(self.id).acked_len()
 	}
 
+	/// How many leading bytes went out at least once.
+	fn sent_len(&self) -> u64 {
+		self.shared.conn.borrow_mut().send_stream(self.id).sent_len()
+	}
+
 	/// Wait for the peer to acknowledge every byte before `offset`.
 	fn poll_acked(&self, waiter: &kio::Waiter, offset: Offset) -> Poll<Result<(), Error>> {
 		let mut conn = self.shared.conn.borrow_mut();
@@ -337,7 +350,7 @@ impl Half {
 	}
 }
 
-/// Wait for send stream `id` to end: moq-quic keeps how it ended until its handle releases it.
+/// Wait for send stream `id` to end: kuic keeps how it ended until its handle releases it.
 fn poll_closed(shared: &Shared, id: stream::Id, waiter: &kio::Waiter) -> Poll<Result<Option<VarInt>, Error>> {
 	let stopped = shared.conn.borrow_mut().send_stream(id).poll_stopped(waiter);
 	let err = match ready!(stopped) {
@@ -397,8 +410,8 @@ pub struct Options<'a> {
 
 impl<'a> Options<'a> {
 	/// The options as the connection knows them.
-	pub(crate) fn to_quic(self) -> moq_quic::send::Options<'a> {
-		moq_quic::send::Options {
+	pub(crate) fn to_quic(self) -> kuic::send::Options<'a> {
+		kuic::send::Options {
 			group: self.group.map(Group::id),
 			priority: self.priority,
 		}
@@ -412,7 +425,7 @@ impl<'a> Options<'a> {
 /// equal share of bytes however many streams each has queued. A stream's own priority orders it
 /// only against the group's other streams, and a datagram sent in the group is ordered among
 /// them by its priority. Streams and datagrams outside any group go before every group. See
-/// [`moq_quic::send::Groups`].
+/// [`kuic::send::Groups`].
 ///
 /// Clones share one group, released once the last clone is dropped and its streams finish
 /// and its datagrams are sent.
@@ -421,7 +434,7 @@ pub struct Group(Rc<GroupInner>);
 
 struct GroupInner {
 	shared: Shared,
-	group: Option<moq_quic::send::Group>,
+	group: Option<kuic::send::Group>,
 }
 
 impl Group {
@@ -449,7 +462,7 @@ impl Group {
 	}
 
 	/// The group as the connection knows it, which refuses it on any other connection.
-	fn id(&self) -> &moq_quic::send::Group {
+	fn id(&self) -> &kuic::send::Group {
 		self.0.group.as_ref().expect("only taken on drop")
 	}
 }
@@ -468,19 +481,13 @@ impl std::fmt::Debug for Group {
 	}
 }
 
-/// Errors from sending on a stream or as a datagram.
+/// Errors from sending on a stream.
 #[derive(Debug, thiserror::Error, Clone)]
 #[non_exhaustive]
 pub enum Error {
 	/// The peer is no longer accepting data on this stream, with its application error code.
 	#[error("sending stopped by peer: error {0}")]
 	Stopped(VarInt),
-	/// The datagram is larger than the connection can send.
-	#[error("datagram too large")]
-	TooLarge,
-	/// Datagrams are disabled locally or unsupported by the peer.
-	#[error("datagrams unsupported")]
-	Unsupported,
 	/// The connection was lost.
 	#[error("connection lost: {0}")]
 	Connection(#[from] ConnectionError),
@@ -490,8 +497,6 @@ impl From<Error> for std::io::Error {
 	fn from(x: Error) -> Self {
 		let kind = match x {
 			Error::Stopped(_) => std::io::ErrorKind::ConnectionReset,
-			Error::TooLarge => std::io::ErrorKind::InvalidInput,
-			Error::Unsupported => std::io::ErrorKind::Unsupported,
 			Error::Connection(_) => std::io::ErrorKind::NotConnected,
 		};
 		Self::new(kind, x)
@@ -504,7 +509,6 @@ impl From<Error> for ConnectionError {
 		match err {
 			Error::Stopped(code) => Self::Stop(code.into_inner()),
 			Error::Connection(err) => err,
-			err => Self::Quic(err.to_string()),
 		}
 	}
 }

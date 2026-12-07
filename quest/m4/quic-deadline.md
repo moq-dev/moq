@@ -16,14 +16,14 @@ congested viewer receives fresh datagrams rather than seconds-old ones.
 
 ## Plan
 
-Implement in `moq-quic`.
+Implement in `kuic`.
 
 - Add `set_deadline(Instant)` on `SendStream`. A stream without one behaves
   exactly as today.
 - On loss detection, before queueing a retransmission for a stream with a
   deadline, estimate the arrival instant as now plus the forward one-way
   delay. Start with `min_rtt / 2`, corrected by the peer's reported ACK delay.
-  Measure whether receive-time differences (`moq_congestion::Acked::received`,
+  Measure whether receive-time differences (`kongest::Acked::received`,
   from the [realtime epic](/quest/m5/quic-realtime.md)) improve that
   estimate, accounting for clock offset, drift, and uncertainty. They do not
   alone measure absolute one-way delay. If the estimate is past the deadline,
@@ -31,14 +31,14 @@ Implement in `moq-quic`.
   including bytes already lost, so flow control is returned in one step.
 - Proactive tail-loss probe: when the newest in-flight packet carries deadline
   data and `now + pto() > deadline - rtt`, send an `IMMEDIATE_ACK` (the
-  ACK-frequency extension `moq-quic` already implements) on the next packet and arm
+  ACK-frequency extension `kuic` already implements) on the next packet and arm
   a shortened probe at `max(deadline - rtt - now, min_pto)`. Never probe past
   the congestion window; the probe is a scheduling choice, not extra credit.
-- moq-net cannot call `moq-quic` directly, so the deadline crosses its own
+- moq-net cannot call `kuic` directly, so the deadline crosses its own
   `transport::poll::SendStream` trait, the way
   [the ACK hook](/quest/m4/quic-ack-hook.md) does: a method whose default
   reports unsupported, implemented by the moq-tokio and moq-uring adapters
-  over `moq-quic`. A backend without it sends as today.
+  over `kuic`. A backend without it sends as today.
 - moq-net: the per-group `GroupServe` machine in the lite and IETF
   publishers (`lite/publisher.rs`, `ietf/publisher.rs`) sets the deadline
   when it opens the stream, from the subscription's `max_delay` and the
@@ -59,7 +59,7 @@ or oldest-first within a subscription), the deadline was picked, because it
 uses the delay budget the subscriber already stated instead of a buffer size
 or ordering that suits only some rates.
 
-- moq-quic: a datagram carries an optional deadline, and the send path
+- kuic: a datagram carries an optional deadline, and the send path
   drops a queued datagram whose deadline has passed (counted, and reported
   in the connection's stats) before building a packet with it. A datagram
   without one behaves as today. The same estimate of forward delay applies:
@@ -101,4 +101,4 @@ measured.
 
 ## Related
 
-- [ACK hook](/quest/m4/quic-ack-hook.md) - the same pattern for a moq-net method backed by `moq-quic`
+- [ACK hook](/quest/m4/quic-ack-hook.md) - the same pattern for a moq-net method backed by `kuic`

@@ -158,18 +158,10 @@ Effects also provide lifecycle helpers that auto-cleanup:
 - **`effect.interval(fn, period)`** - run every `Duration` period on the `@moq/clock` clock, cancelled on cleanup
 - **`effect.animate(fn)`** - `requestAnimationFrame` that cancels on cleanup
 - **`effect.event(target, type, fn)`** - `addEventListener` that removes on cleanup/rerun via `AbortSignal`
-- **`effect.subscribe(signal, fn)`** - shorthand: run `fn` each time `signal` changes
+- **`effect.watch(signal, fn)`** - shorthand: run `fn` with `signal`'s value now and each time it changes
+- **`effect.race([promise, ...])`** - like `Promise.race`, but resolves `undefined` once the run is torn down
 - **`effect.getAll(signals)`** - get the values of multiple signals, only if they are all truthy
 
-## Framework Integrations
+## Frameworks
 
-### React
-
-```ts
-import { useValue, useSignal } from "@moq/signals/react";
-
-function Component() {
-  const value = useValue(count); // read-only
-  const [value2, setValue2] = useSignal(count); // read-write, like useState
-}
-```
+`@moq/signals` has no framework adapters. Bridge a signal to your framework with `subscribe` (or `effect.watch`) and `peek`, closing the subscription when the component unmounts.

@@ -24,7 +24,7 @@ nothing to do with route memory.
   - Tolerate and count.
 - Occurrences:
   - #7742's second current-source capture at 16 workers was refused with
-    `worker moq-quic-0 (1448077) has nonalternating switch records`. No
+    `worker kuic-0 (1448077) has nonalternating switch records`. No
     other agent was running, so outside load is not an established cause.
   - [moq-dev/moq#7533](https://github.com/moq-dev/moq/pull/7533) could not
     record base chat at 16 workers.

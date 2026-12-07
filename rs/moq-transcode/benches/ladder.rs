@@ -17,6 +17,7 @@
 use std::sync::Arc;
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
+use moq_mux::catalog::Stream as _;
 use moq_transcode::{Config, Ladder, Rung};
 
 /// The decoded source picture every rung is fed.
@@ -54,7 +55,7 @@ async fn open(rungs: usize, scale: Scale) -> Vec<(moq_video::Size, moq_video::en
 		let rung = size(rung);
 		let framerate = moq_video::FrameRate::new(30, 1).unwrap();
 		let mut config = moq_video::encode::Config::new(rung.width, rung.height, framerate);
-		config.kind = moq_video::encode::Kind::Software;
+		config.backend = moq_video::encode::Backend::Software;
 		config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(1_000_000));
 		// An unlabelled HD picture means BT.709, and its scaled copies keep that.
 		config.color = Some(moq_video::Color::infer(size(SOURCE)));
@@ -76,8 +77,8 @@ fn source_frame() -> Arc<moq_video::Frame> {
 	data.resize(size(SOURCE).pixels() as usize * 3 / 2, 128);
 	let i420 = moq_video::I420::new(size(SOURCE), data).unwrap();
 	Arc::new(moq_video::Frame::new(
-		moq_video::Surface::I420(i420),
 		moq_net::Timestamp::ZERO,
+		moq_video::Surface::I420(i420),
 	))
 }
 
@@ -175,7 +176,7 @@ impl Source {
 	/// Republish the rendition at `size`, as an importer does when the picture changes.
 	fn publish(&mut self, size: moq_video::Size) {
 		let mut video = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,
@@ -185,7 +186,7 @@ impl Source {
 		video.bitrate = Some(1_000_000);
 		video.framerate = Some(30.0);
 
-		let mut guard = self.catalog.modify(self.catalog.next_timestamp()).unwrap();
+		let mut guard = self.catalog.modify(None).unwrap();
 		guard.video = hang::catalog::Video::default();
 		guard.video.insert("video", video).unwrap();
 	}
@@ -208,8 +209,8 @@ fn flapping(c: &mut Criterion) {
 	let mut config = Config::default();
 	let rung = |short: u32| Rung::new(short, moq_net::bandwidth::Rate::from_bps(u64::from(short) * 2_000));
 	config.ladder = Ladder::new([480, 360, 240].map(rung)).unwrap();
-	config.encoder = moq_video::encode::Kind::Software;
-	config.decoder = moq_video::decode::Kind::Software;
+	config.encoder.backend = moq_video::encode::Backend::Software;
+	config.decoder.backend = moq_video::decode::Backend::Software;
 	config.source = None;
 	let output = moq_net::broadcast::Info::default().produce();
 	let consumer = output.consume();
@@ -219,11 +220,11 @@ fn flapping(c: &mut Criterion) {
 		let track = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(track);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(track);
 		let current = loop {
 			let snapshot = catalogs.next().await.unwrap().unwrap().value;
 			if !snapshot.video.renditions.is_empty() {

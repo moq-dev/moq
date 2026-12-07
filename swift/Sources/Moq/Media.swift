@@ -5,7 +5,7 @@ import MoqFFI
 public enum Media {
     /// A media frame whose keyframe flag marks a group start or video keyframe; audio flags only group starts.
     public typealias MediaFrame = MoqFFI.MoqMediaFrame
-    /// One encoded frame, a gap, or an encoder end.
+    /// One encoded frame, a gap, an encoder end, or `.unknown` for a kind this version cannot name yet.
     public typealias Read = MoqMediaRead
     /// The JSON manifest describing a broadcast's tracks: video and audio
     /// renditions, display geometry, and untyped application sections.
@@ -330,14 +330,6 @@ public enum Media {
             try ffi.cut()
         }
 
-        /// Draw a group boundary and start the next group at `start`.
-        ///
-        /// ``cut()`` with an explicit start, for a publisher whose group starts have to be
-        /// deterministic: two encoders aligning per GOP so a consumer can fail over between them.
-        public func seek(_ start: UInt64) throws {
-            try ffi.seek(start: start)
-        }
-
         /// Finish the track and finalize encoding.
         public func finish() throws {
             try ffi.finish()
@@ -370,11 +362,6 @@ public enum Media {
         /// doesn't; formats with no segment concept (MKV, TS, FLV) ignore it.
         public func cut() throws {
             try ffi.cut()
-        }
-
-        /// Start a new segment and start its groups at `start`.
-        public func seek(_ start: UInt64) throws {
-            try ffi.seek(start: start)
         }
 
         /// Finish every track this container publishes.

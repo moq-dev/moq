@@ -1,6 +1,7 @@
 // cargo run --example video
 use anyhow::Context;
 use bytes::Bytes;
+use moq_net::frame::Frame;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -33,7 +34,7 @@ async fn run_session(origin: moq_net::origin::Producer) -> anyhow::Result<()> {
 	// with_publisher() registers an OriginProducer. moq-net reads from its
 	// consumer view internally. Pair with with_subscriber() if you also want
 	// to subscribe to remote announcements.
-	let reconnect = client.with_publisher(&origin).connect(url);
+	let reconnect = client.with_publisher(&origin).connect(url).await?;
 
 	// Wait until the reconnect loop stops (e.g. timeout exceeded).
 	Ok(reconnect.closed().await?)
@@ -50,8 +51,8 @@ fn create_track(broadcast: &mut moq_net::broadcast::Producer) -> anyhow::Result<
 	let mut video_config = hang::catalog::VideoConfig::new(hang::catalog::H264 {
 		profile: 0x4D, // Main profile
 		constraints: 0,
-		level: 0x28,  // Level 4.0
-		inline: true, // SPS/PPS inline in bitstream (avc3)
+		level: 0x28,   // Level 4.0
+		in_band: true, // SPS/PPS inline in bitstream (avc3)
 	});
 	video_config.coded_width = Some(1920);
 	video_config.coded_height = Some(1080);
@@ -69,8 +70,7 @@ fn create_track(broadcast: &mut moq_net::broadcast::Producer) -> anyhow::Result<
 		.create_track(hang::Catalog::DEFAULT_NAME, hang::Catalog::default_track_info())
 		.context("the track already exists")?;
 	// This catalog never changes, so its one group starts at zero, where the media's timeline does.
-	let mut group = catalog_track.append_group(moq_net::Timestamp::ZERO)?;
-	group.write_frame(moq_net::Timestamp::ZERO, catalog.to_json()?)?;
+	let group = catalog_track.append_group(Frame::new(moq_net::Timestamp::ZERO, catalog.to_json()?))?;
 	group.finish()?;
 
 	// Actually create the media track now.
@@ -95,40 +95,33 @@ async fn run_broadcast(origin: moq_net::origin::Producer) -> anyhow::Result<()> 
 	// Wrap in a Producer for keyframe-based group management.
 	let mut producer = moq_mux::container::Producer::new(
 		track,
-		moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
+		moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 	);
 
 	// Not real frames of course. The first frame is a keyframe and starts the first group.
-	let frame = moq_mux::container::Frame {
-		timestamp: moq_net::Timestamp::from_secs(1).unwrap(),
-		decode: None,
-		payload: Bytes::from_static(b"keyframe NAL data"),
-		keyframe: true,
-		duration: None,
-	};
+	let frame = moq_mux::container::Frame::new(
+		moq_net::Timestamp::from_secs(1).unwrap(),
+		Bytes::from_static(b"keyframe NAL data"),
+	)
+	.with_keyframe(true);
 	producer.write(frame)?;
 
 	kio::clock::sleep(tokio::time::Duration::from_secs(1)).await;
 
-	let frame = moq_mux::container::Frame {
-		timestamp: moq_net::Timestamp::from_secs(2).unwrap(),
-		decode: None,
-		payload: Bytes::from_static(b"delta NAL data"),
-		keyframe: false,
-		duration: None,
-	};
+	let frame = moq_mux::container::Frame::new(
+		moq_net::Timestamp::from_secs(2).unwrap(),
+		Bytes::from_static(b"delta NAL data"),
+	);
 	producer.write(frame)?;
 
 	kio::clock::sleep(tokio::time::Duration::from_secs(1)).await;
 
 	// Marking this frame as a keyframe closes the current group and starts a new one.
-	let frame = moq_mux::container::Frame {
-		timestamp: moq_net::Timestamp::from_secs(3).unwrap(),
-		decode: None,
-		payload: Bytes::from_static(b"keyframe NAL data"),
-		keyframe: true,
-		duration: None,
-	};
+	let frame = moq_mux::container::Frame::new(
+		moq_net::Timestamp::from_secs(3).unwrap(),
+		Bytes::from_static(b"keyframe NAL data"),
+	)
+	.with_keyframe(true);
 	producer.write(frame)?;
 
 	// Sleep before exiting and closing the broadcast.

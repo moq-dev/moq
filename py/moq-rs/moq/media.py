@@ -13,15 +13,7 @@ from moq_ffi import (
     MoqAudioInit as AudioInit,
 )
 from moq_ffi import (
-    MoqCatalog as Catalog,
-)
-from moq_ffi import (
-    MoqContainer as Container,
-)
-from moq_ffi import (
-    MoqContainerFormat as ContainerFormat,
-)
-from moq_ffi import (
+    MoqCatalog,
     MoqContainerInit,
     MoqError,
     MoqMediaCatalogConsumer,
@@ -41,6 +33,12 @@ from moq_ffi import (
     MoqRendition,
     MoqVideoInit,
 )
+from moq_ffi import (
+    MoqContainer as Container,
+)
+from moq_ffi import (
+    MoqContainerFormat as ContainerFormat,
+)
 from moq_ffi import MoqDecodeStart as DecodeStart
 from moq_ffi import MoqDimensions as Dimensions
 from moq_ffi import MoqVideo as Video
@@ -51,7 +49,7 @@ from moq_ffi import (
 )
 
 from . import subscribe as _subscribe
-from ._read import End, Gap, _end, _gap
+from ._read import End, Gap, Unknown, _end, _gap
 from ._records import Frame, Subscription, Timestamp, _subscription
 from ._stream import _Stream
 from .publish import BroadcastProducer, TrackDemand, TrackRequest
@@ -141,8 +139,41 @@ class MediaFrame:
         return MediaFrame(frame.payload, Timestamp._from_ffi(frame.timestamp), frame.keyframe)
 
 
-Read = MediaFrame | Gap | End
-"""One encoded frame, a lost span, or an encoder end, in delivery order."""
+Read = MediaFrame | Gap | End | Unknown
+"""One encoded frame, a lost span, or an encoder end, in delivery order, or a read kind this version cannot name."""
+
+
+@dataclass(frozen=True)
+class Catalog:
+    """A catalog snapshot describing the broadcast's media renditions.
+
+    ``video`` and ``audio`` map catalog IDs to renditions. ``display``, ``rotation`` (clockwise
+    degrees), and ``flip`` (horizontal, after rotation) are ``None`` when unspecified.
+    ``sections`` holds the application's top-level catalog keys beyond ``video`` and ``audio``,
+    each value a JSON string to parse yourself. ``timestamp`` is when the catalog takes effect on
+    the media timeline: it describes media at and after it. On a scale-less catalog track it is
+    the :meth:`Timestamp.unscaled` group key, and the catalog applies on arrival.
+    """
+
+    video: dict[str, Video]
+    audio: dict[str, Audio]
+    display: Dimensions | None
+    rotation: float | None
+    flip: bool | None
+    sections: dict[str, str]
+    timestamp: Timestamp
+
+    @staticmethod
+    def _from_ffi(catalog: MoqCatalog) -> Catalog:
+        return Catalog(
+            video=catalog.video,
+            audio=catalog.audio,
+            display=catalog.display,
+            rotation=catalog.rotation,
+            flip=catalog.flip,
+            sections=catalog.sections,
+            timestamp=Timestamp._from_ffi(catalog.timestamp),
+        )
 
 
 class CatalogProducer:
@@ -227,15 +258,6 @@ class TrackProducer:
         """
         self._inner.cut()
 
-    def seek(self, start: int) -> None:
-        """Draw a group boundary and number the next group ``start``.
-
-        :meth:`cut` with an explicit start, for a publisher whose group
-        numbers have to be deterministic: two encoders aligning per GOP so a
-        consumer can fail over between them.
-        """
-        self._inner.seek(start)
-
     def finish(self) -> None:
         """Finish publishing and flush a clean end to subscribers."""
         self._inner.finish()
@@ -263,10 +285,6 @@ class ContainerProducer:
         (MKV, TS, FLV) ignore it.
         """
         self._inner.cut()
-
-    def seek(self, start: int) -> None:
-        """Start a new segment and number its groups ``start``."""
-        self._inner.seek(start)
 
     def finish(self) -> None:
         """Finish every track this container publishes."""
@@ -354,6 +372,8 @@ class TrackConsumer(_Stream[Read]):
             return _gap(value.timestamp, value.duration)
         if isinstance(value, MoqMediaRead.END):
             return _end(value.end)
+        if isinstance(value, MoqMediaRead.UNKNOWN):
+            return Unknown()
         raise TypeError(f"unknown media read: {value!r}")
 
     def cancel(self) -> None:
@@ -440,7 +460,8 @@ class CatalogConsumer(_Stream[Catalog]):
         self._inner = inner
 
     async def _next(self) -> Catalog | None:
-        return await self._inner.next()
+        catalog = await self._inner.next()
+        return None if catalog is None else Catalog._from_ffi(catalog)
 
     def cancel(self) -> None:
         """Cancel the catalog subscription and stop delivering updates."""
@@ -466,6 +487,7 @@ __all__ = [
     "Read",
     "Gap",
     "End",
+    "Unknown",
     "CatalogProducer",
     "CatalogConsumer",
     "TrackProducer",

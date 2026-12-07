@@ -34,7 +34,6 @@ async fn main() -> anyhow::Result<()> {
 		.clone()
 		.with_subscriber(origin)
 		.connect(url::Url::parse(&urls[0])?)
-		.established()
 		.await?;
 	ensure!(
 		connection.version() == Some(version.parse().map_err(anyhow::Error::msg)?),
@@ -45,7 +44,13 @@ async fn main() -> anyhow::Result<()> {
 	let mut track = broadcast.track("video")?.subscribe(None).await?;
 	let input = child.stdin.as_mut().context("stdin")?;
 	for sequence in 0..2 {
-		let mut group = track.recv_group().await?.context("reader ended during GOAWAY")?;
+		// The replacement may still hold a group read before the restart: pass it.
+		let mut group = loop {
+			let group = track.recv_group().await?.context("reader ended during GOAWAY")?;
+			if group.start >= sequence {
+				break group;
+			}
+		};
 		ensure!(group.start == sequence, "wrong group after migration");
 		ensure!(
 			group.read_frame().await?.context("empty group")?.payload.as_ref() == [sequence as u8; 32],
@@ -69,7 +74,7 @@ async fn main() -> anyhow::Result<()> {
 			);
 			let restarted = following.available().await?.context("went offline before serving")?;
 			ensure!(!restarted.is_clone(&broadcast), "redirect did not restart the identity");
-			track = restarted.track("video")?.subscribe(None).await?.with_range(1..);
+			track = restarted.track("video")?.subscribe(None).await?;
 			input.write_all(b"replacement ready\n").await?;
 		}
 	}

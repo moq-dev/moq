@@ -93,7 +93,7 @@ impl<T> Shared<T> {
 	}
 
 	/// Returns `true` if both handles share the same underlying state.
-	pub fn same_channel(&self, other: &Self) -> bool {
+	pub fn is_clone(&self, other: &Self) -> bool {
 		Arc::ptr_eq(&self.state, &other.state)
 	}
 }

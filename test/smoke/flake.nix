@@ -46,7 +46,7 @@
             # go client (go get moq.dev/moq); cgo links the prebuilt libmoq_ffi.a
             go
 
-            # kotlin client (dev.moq:moq from Maven Central) on the JVM
+            # kotlin client (dev.moq:moq from maven.moq.dev) on the JVM
             jdk
             gradle
 

@@ -10,7 +10,7 @@
 //! reports it [`Action::Established`], so a caller never shows a refusal as connected.
 //!
 //! The policy fails fast until a session is established: the peer accepts the connection
-//! credential (its SETUP, or on moq-lite-07-wip the AUTH_OK to the connection's own
+//! credential (its SETUP, or on moq-lite-07 the AUTH_OK to the connection's own
 //! credential) or drains the session with a GOAWAY. On moq-lite 03/04, which answer the
 //! credential with nothing, staying up past [`Backoff::healthy`] establishes it too; a
 //! version with an answer waits for it however long the session stays up. A failed walk,
@@ -20,9 +20,9 @@
 //! after connecting, as a relay rejecting a token on moq-lite 03 or later does. A client
 //! started before its peer is reachable therefore exits, for its supervisor or app to
 //! restart. Once a session has been established, a later failure backs off and retries
-//! under [`Backoff`], so restarts and redeploys still recover. A policy given [`Dials`] asks
-//! the caller at every dial instead, so it retries from the first failure: the caller reads why
-//! on [`Dial::failure`] and ends the policy by failing the dial.
+//! under [`Backoff`], so restarts and redeploys still recover. A policy given [`Dials`] fails fast
+//! the same way; once established, the caller reads why each redial follows a failure on
+//! [`Dial::failure`] and ends the policy by failing the dial.
 //!
 //! A caller whose session landed on a fallback transport says so with
 //! [`Reconnect::fallback`]. The machine then asks for [`Action::Probe`]s of the preferred
@@ -43,7 +43,7 @@ use std::{collections::VecDeque, task::Poll, time::Duration};
 use rand::RngExt;
 use url::Url;
 
-use crate::{Error, Session, auth, goaway, time::Instant};
+use crate::{Error, Session, auth, clock::Instant, goaway};
 use redirect::{Redirects, Shown, endpoint};
 
 /// How long one address gets before the walk moves to the peer's next one.
@@ -189,7 +189,8 @@ pub struct Config {
 	pub goaway: Handover,
 	/// What a GOAWAY naming no URI does.
 	pub restart: Restart,
-	/// The deadline for one dial and its handshake. `None` waits forever. Defaults to 30 s.
+	/// The deadline for one dial and its handshake, through the peer's answer to the credential
+	/// on a version that has one. `None` waits forever. Defaults to 30 s.
 	pub timeout: Option<Duration>,
 	/// End when the first session ends instead of redialing. Defaults to false.
 	///
@@ -305,6 +306,8 @@ pub struct Attempt<A> {
 	target: A,
 	/// The connection credential, from [`Reconnect::with_tokens`].
 	token: Option<String>,
+	/// A [`Dials`] signer made `token` for this dial alone.
+	signed: bool,
 	auth: Option<auth::Handle>,
 }
 
@@ -332,10 +335,14 @@ impl<A: Target> Attempt<A> {
 		let mut url = self.target.url().clone();
 		if let Some(token) = &self.token {
 			url = auth::locate(&url, token, &client.versions);
-			client = client.with_token(crate::setup::Token {
+			let token = crate::setup::Token {
 				kind: crate::setup::Token::OUT_OF_BAND,
 				value: token.clone().into_bytes(),
-			});
+			};
+			client = client.with_token(token);
+		}
+		if self.signed {
+			client = client.signed();
 		}
 		if let Some(auth) = &self.auth {
 			client = client.with_auth(auth.clone());
@@ -403,8 +410,8 @@ pub struct Reconnect<A, E> {
 	retry: Retry<E>,
 	redirects: Redirects,
 	phase: Phase<E>,
-	/// The failures of the walk under way.
-	walk: Walk<E>,
+	/// The latest failure of the walk under way that a retry may repair.
+	walk: Option<E>,
 	/// Whether any session was established: [`Action::Established`] was reported for it. Until
 	/// then, a failed walk or a closed session ends the policy.
 	established: bool,
@@ -449,6 +456,8 @@ struct Live<E> {
 	index: usize,
 	/// Whether [`Action::Established`] was reported for this session.
 	established: bool,
+	/// The dial's deadline, which still runs until a peer that answers the credential does.
+	deadline: Option<(Instant, Failure)>,
 	/// Dropped once a restart is waited out: it is a latch, so it would keep firing.
 	goaway: Option<goaway::Consumer>,
 	/// Set while the session runs on a fallback transport.
@@ -522,22 +531,6 @@ impl<E> Probe<E> {
 	}
 }
 
-struct Walk<E> {
-	/// The latest failure a retry may repair.
-	transient: Option<E>,
-	/// The latest failure of any kind.
-	last: Option<E>,
-}
-
-impl<E> Default for Walk<E> {
-	fn default() -> Self {
-		Self {
-			transient: None,
-			last: None,
-		}
-	}
-}
-
 /// Why a live session stopped being the live one.
 enum Ended {
 	Closed(Error),
@@ -564,7 +557,7 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 			failure: None,
 			redirects: Redirects::default(),
 			phase: Phase::Start,
-			walk: Walk::default(),
+			walk: None,
 			established: false,
 			predecessor: None,
 			queue: VecDeque::new(),
@@ -745,10 +738,32 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 					if !self.queue.is_empty() {
 						continue;
 					}
-					// An unestablished silent session is established by uptime at the latest.
+					// A peer that answers the credential and has not yet spends the dial's deadline,
+					// so a handshake that stalls before the peer's SETUP fails like any other. Checked
+					// after the GOAWAY and the close, which settle the session first. A silent session
+					// is established by uptime instead.
+					let deadline = live
+						.deadline
+						.as_ref()
+						.filter(|_| !live.established && healthy.is_none());
+					if let Some((at, failure)) = deadline
+						&& now >= *at
+					{
+						let failure = failure.clone();
+						let index = live.index;
+						// Released now rather than when the driver runs the abort, so the next
+						// address's session can attach to the same auth handle.
+						live.session.link().close(Error::Timeout);
+						live.session.abort(Error::Timeout);
+						self.phase = Phase::Start;
+						self.attempt_failed(now, index, failure.into(), Verdict::Retry);
+						continue;
+					}
+					let deadline = deadline.map(|(at, _)| *at);
+					// An unestablished session is established by uptime or times out at the latest.
 					let handover = match live.established {
 						true => handover,
-						false => earliest(healthy, handover),
+						false => earliest(earliest(healthy, deadline), handover),
 					};
 					// Only an established session is left for the preferred transport: one that may
 					// still be a refusal is no session to hand over.
@@ -805,13 +820,14 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 		if let Some(tokens) = &self.tokens {
 			tokens.connected(&session);
 		}
-		self.walk = Walk::default();
+		self.walk = None;
 		self.phase = Phase::Live(Box::new(Live {
 			goaway: Some(session.draining()),
 			session,
 			since: now,
 			index: dialing.index,
 			established: false,
+			deadline: dialing.deadline,
 			probe: None,
 		}));
 	}
@@ -925,6 +941,21 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 		}
 	}
 
+	/// Report that the peer refused the dial asked for with `err` before any session, such as
+	/// with HTTP 401, and why as `refusal`. The connection credential that dial carried takes
+	/// `refusal` as its verdict, and the walk settles as for [`Verdict::Settled`].
+	///
+	/// Ignored unless a dial is in flight, as after [`Action::Abandon`].
+	pub fn refused(&mut self, now: Instant, err: E, refusal: Error) {
+		if !matches!(self.phase, Phase::Dialing(_)) {
+			return;
+		}
+		if let Some(tokens) = &self.tokens {
+			tokens.refused(refusal);
+		}
+		self.fail(now, err, Verdict::Settled);
+	}
+
 	/// Start a walk, unless the tokens ended. Only a retry's backoff checks the window, so
 	/// the first dial of a run, a healthy migration, and a restart's redial always happen,
 	/// even under a zero window.
@@ -939,14 +970,27 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 		self.phase = Phase::Next { index: 0 };
 	}
 
-	/// The attempt dialing the target at `index`, and the tokens it presents, read without
-	/// touching the live session's tokens.
-	fn attempt(&self, index: usize) -> (Attempt<A>, Option<auth::Dial>) {
+	/// The attempt dialing the target at `index`, and the tokens it presents: the `signed` ones
+	/// a [`Dial`] answered with, or else the held ones, read without touching the live
+	/// session's tokens.
+	fn attempt(&self, index: usize, signed: Option<Vec<auth::Token>>) -> (Attempt<A>, Option<auth::Dial>) {
 		let target = self.targets[index].clone();
-		let presented = self.tokens.as_ref().map(|tokens| tokens.preview(target.url()));
+		let signing = signed.is_some();
+		let presented = match signed {
+			Some(tokens) => Some(auth::Tokens::preview_signed(target.url(), tokens)),
+			None => self.tokens.as_ref().map(|tokens| tokens.preview(target.url())),
+		};
 		let token = presented.as_ref().and_then(|presented| presented.token.clone());
 		let auth = self.tokens.as_ref().map(auth::Tokens::handle);
-		(Attempt { target, token, auth }, presented)
+		(
+			Attempt {
+				target,
+				token,
+				signed: signing,
+				auth,
+			},
+			presented,
+		)
 	}
 
 	/// Make `presented` the tokens' latest dial. Called before the dial's session driver
@@ -972,7 +1016,7 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 			self.set_probe(Probing::Signing { deadline, pending });
 			return None;
 		}
-		let (attempt, presented) = self.attempt(index);
+		let (attempt, presented) = self.attempt(index, None);
 		Some(self.probing(attempt, presented, deadline))
 	}
 
@@ -994,14 +1038,8 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 		let answer = std::task::ready!(poll_answer(pending, waiter));
 		match answer {
 			Ok(tokens) => {
-				let target = self.targets[index].clone();
-				let presented = auth::Tokens::preview_signed(target.url(), tokens);
-				let attempt = Attempt {
-					token: presented.token.clone(),
-					auth: self.tokens.as_ref().map(auth::Tokens::handle),
-					target,
-				};
-				Poll::Ready(Some(self.probing(attempt, Some(presented), deadline)))
+				let (attempt, presented) = self.attempt(index, Some(tokens));
+				Poll::Ready(Some(self.probing(attempt, presented, deadline)))
 			}
 			Err(err) => {
 				tracing::warn!(%err, "a probe's dial failed; skipping it");
@@ -1063,7 +1101,7 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 			return None;
 		}
 
-		let (dial, presented) = self.attempt(index);
+		let (dial, presented) = self.attempt(index, None);
 		Some(self.dialing(dial, presented, index, deadline))
 	}
 
@@ -1072,14 +1110,8 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 		let Phase::Signing { index, deadline, .. } = std::mem::replace(&mut self.phase, Phase::Start) else {
 			unreachable!("checked by the caller");
 		};
-		let target = self.targets[index].clone();
-		let presented = auth::Tokens::preview_signed(target.url(), tokens);
-		let dial = Attempt {
-			token: presented.token.clone(),
-			auth: self.tokens.as_ref().map(auth::Tokens::handle),
-			target,
-		};
-		self.dialing(dial, Some(presented), index, deadline)
+		let (dial, presented) = self.attempt(index, Some(tokens));
+		self.dialing(dial, presented, index, deadline)
 	}
 
 	/// Hand the caller `dial`, presenting `presented`, as the dial in flight.
@@ -1107,6 +1139,11 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 			Phase::Signing { index, .. } => index,
 			_ => unreachable!("checked by the caller"),
 		};
+		self.attempt_failed(now, index, err, verdict);
+	}
+
+	/// The attempt at the target at `index` failed: move on to the next target, or end the walk.
+	fn attempt_failed(&mut self, now: Instant, index: usize, err: E, verdict: Verdict) {
 		self.failure = Some(err.clone());
 		match verdict {
 			// The peer's answer, not this address's, so unless it invites another attempt it
@@ -1114,11 +1151,10 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 			// the peer's other addresses, and a later transport failure would overwrite the
 			// real reason.
 			Verdict::Settled => return self.walk_failed(now, err, verdict),
-			Verdict::Retry => self.walk.transient = Some(err.clone()),
+			Verdict::Retry => self.walk = Some(err.clone()),
 			Verdict::Unusable => {}
 		}
 		tracing::debug!(peer = %Shown(self.targets[index].url()), %err, "address unreachable");
-		self.walk.last = Some(err);
 
 		if index + 1 < self.targets.len() {
 			self.phase = Phase::Next { index: index + 1 };
@@ -1126,21 +1162,19 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 		}
 
 		// One unusable target must not turn another target's transient failure terminal.
-		let walk = std::mem::take(&mut self.walk);
-		match walk.transient {
-			Some(err) => self.walk_failed(now, err, Verdict::Retry),
-			None => self.walk_failed(now, walk.last.expect("a failed walk"), Verdict::Unusable),
+		match self.walk.take() {
+			Some(transient) => self.walk_failed(now, transient, Verdict::Retry),
+			None => self.walk_failed(now, err, Verdict::Unusable),
 		}
 	}
 
 	fn walk_failed(&mut self, now: Instant, err: E, verdict: Verdict) {
-		self.walk = Walk::default();
+		self.walk = None;
 		// Otherwise a walk fails fast until a session was established: a peer that never
 		// accepted one is more likely misconfigured (an unknown host, an untrusted certificate,
 		// no version in common) than restarting, and only the caller can fix that.
-		// After that, every failure retries, whatever its kind. With dials, the next dial's
-		// answer decides instead, so the walk retries.
-		if verdict == Verdict::Unusable || self.config.once || (!self.established && self.dials.is_none()) {
+		// After that, every failure retries, whatever its kind.
+		if verdict == Verdict::Unusable || self.config.once || !self.established {
 			return self.done(Err(err));
 		}
 		self.queue.push_back(Action::Retrying(err.clone()));
@@ -1187,7 +1221,7 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 			self.phase,
 			Phase::Dialing(_) | Phase::Signing { .. } | Phase::Next { .. }
 		) {
-			self.walk = Walk::default();
+			self.walk = None;
 		}
 		match self.phase {
 			Phase::Dialing(_) => {
@@ -1332,8 +1366,8 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 		// is how a peer refuses a session that is already live, such as a rejected credential
 		// on moq-lite 03 or later, closed before the peer's SETUP or AUTH_OK; redialing would
 		// offer the same credential forever. No error kind is read, and as for a refused dial,
-		// tokens replaced since change nothing. With dials, the next dial's answer decides.
-		if !self.established && self.dials.is_none() {
+		// tokens replaced since change nothing.
+		if !self.established {
 			return self.done(Err(err));
 		}
 
@@ -1413,23 +1447,13 @@ fn poll_answer<E: Clone + From<Failure>>(
 	pending: &dials::Pending<E>,
 	waiter: &kio::Waiter,
 ) -> Poll<Result<Vec<auth::Token>, E>> {
-	let taken = pending.poll(waiter, |answer| match answer.is_some() {
-		true => Poll::Ready(()),
-		false => Poll::Pending,
-	});
-	match taken {
-		Poll::Pending => Poll::Pending,
-		Poll::Ready(Err(_)) => Poll::Ready(Err(Failure::Unanswered.into())),
-		Poll::Ready(Ok(())) => {
-			// Read once: the dial that answered is gone, and the policy drops this right after.
-			let answer = pending.read();
-			Poll::Ready(match answer.as_ref() {
-				Some(dials::Answer::Present(tokens)) => Ok(tokens.clone()),
-				Some(dials::Answer::Fail(err)) => Err(err.clone()),
-				None => Err(Failure::Unanswered.into()),
-			})
-		}
-	}
+	let answer = std::task::ready!(pending.poll(waiter, |answer| match &**answer {
+		Some(dials::Answer::Present(tokens)) => Poll::Ready(Ok(tokens.clone())),
+		Some(dials::Answer::Fail(err)) => Poll::Ready(Err(err.clone())),
+		None => Poll::Pending,
+	}));
+	// Closed unanswered: the dial was dropped.
+	Poll::Ready(answer.unwrap_or_else(|_| Err(Failure::Unanswered.into())))
 }
 
 /// Between half of `delay` and all of it, so a fleet knocked offline together spreads out.
@@ -1536,7 +1560,7 @@ struct Redirected {
 impl Predecessor {
 	/// Close the old session now, whatever remains of its window.
 	fn retire(self) {
-		self.session.abort(Error::GoawayTimeout);
+		self.session.abort(Error::Session(crate::SessionError::GoawayTimeout));
 	}
 
 	/// Close the old session gracefully once it carries no subscription or fetch.
@@ -1560,7 +1584,7 @@ impl Predecessor {
 		}
 		if now >= self.deadline {
 			tracing::warn!("old session did not drain in time; closing");
-			self.session.abort(Error::GoawayTimeout);
+			self.session.abort(Error::Session(crate::SessionError::GoawayTimeout));
 			return true;
 		}
 		false

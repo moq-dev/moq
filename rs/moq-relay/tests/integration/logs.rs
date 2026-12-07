@@ -6,7 +6,7 @@ pub struct Logs {
 }
 
 impl Logs {
-	/// Capture this test's connection logs without installing a shared writer.
+	/// Capture this test's connection logs and the relay's warnings without installing a shared writer.
 	pub fn capture(&self) -> tracing::dispatcher::DefaultGuard {
 		use tracing_subscriber::layer::SubscriberExt;
 
@@ -23,7 +23,9 @@ impl Logs {
 			.with_writer(self.clone())
 			.finish()
 			.with(
-				tracing_subscriber::filter::Targets::new().with_target("moq_relay::connection", tracing::Level::INFO),
+				tracing_subscriber::filter::Targets::new()
+					.with_target("moq_relay::connection", tracing::Level::INFO)
+					.with_target("moq_relay::relay", tracing::Level::WARN),
 			);
 		tracing::subscriber::set_default(subscriber)
 	}

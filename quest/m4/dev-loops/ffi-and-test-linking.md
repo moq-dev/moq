@@ -8,7 +8,7 @@ Non-goals: changing release FFI staticlib packaging (`just rs package-ffi`, Go m
 
 ## Plan
 
-Baseline (2026-11-28 audit, `.github/compile-time-audit.json`):
+Baseline (2026-11-28 audit, [compile-time-audit.json](https://github.com/moq-dev/moq/blob/cb98f74a00/.github/compile-time-audit.json)):
 
 - Final binary/cdylib/staticlib linking is uncached by `mbx` and accounts for ~50% of every warm incremental Rust build (`10.8 to 13.3 s` of `22.0 to 25.0 s` unit-seconds).
 - On `rs/moq-ffi/` or workspace-wide edits, `just check`/`just ci` compiles and links `moq-ffi` twice into separate target directories (`target/debug` with `openh264` building both `cdylib` and huge `staticlib` `libmoq_ffi.a`, plus `target/ffi-testing` with `testing,openh264` for `py` and `dart`).
@@ -28,5 +28,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Adopt swole's fast linker, test runner, and polyglot diff-scoped checks](/quest/m4/dev-loops/adopt-swole-runner.md) - adds `mold`/`lld` on top of fewer link invocations
+- [Adopt swole's fast linker and test runner, and quest's cached polyglot checks](/quest/m4/dev-loops/adopt-swole-runner.md) - adds `mold`/`lld` on top of fewer link invocations
 - [Audit build and CI cost](/quest/m3/audit-cost.md) - tracks link and build CPU baselines

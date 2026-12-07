@@ -6,8 +6,8 @@
 
 use crate::WithMax as _;
 use crate::support;
+use moq_net::frame::Frame;
 use support::AppendNext;
-use support::AtStart;
 
 use std::time::Duration;
 
@@ -21,8 +21,7 @@ const BUDGET: Duration = Duration::from_millis(500);
 
 /// IETF peers negotiate the same superseded-group budget as Lite peers.
 const VERSIONS: &[&str] = &[
-	"moq-lite-06",
-	"moq-lite-07-wip",
+	"moq-lite-07",
 	"moq-transport-18",
 	"moq-transport-22",
 	"moq-transport-23",
@@ -74,8 +73,7 @@ async fn round(version: &str) -> Option<Ended> {
 	.expect("subscribe");
 	subscribed(&track).await;
 
-	let mut stalled = track.append_next().unwrap();
-	stalled.write_frame(stalled.at_start(), &b"head"[..]).unwrap();
+	let stalled = track.append_next(&b"head"[..]).unwrap();
 	let mut group = kio::clock::timeout(TIMEOUT, live.recv_group())
 		.await
 		.expect("group timeout")
@@ -87,8 +85,8 @@ async fn round(version: &str) -> Option<Ended> {
 	// The live edge moves a full second past the stalled group's reach.
 	kio::clock::sleep(Duration::from_secs(1)).await;
 	for millis in [1000, 2000] {
-		let mut next = track.append_next().unwrap();
-		next.write_frame(Timestamp::from_millis(millis).unwrap(), &b"edge"[..])
+		let next = track
+			.append_group(Frame::new(Timestamp::from_millis(millis).unwrap(), &b"edge"[..]))
 			.unwrap();
 		next.finish().unwrap();
 	}
@@ -116,7 +114,7 @@ async fn round(version: &str) -> Option<Ended> {
 		.unwrap()
 		.expect("a group");
 	if first.start != 0 {
-		stalled.abort(moq_net::Error::Cancel).unwrap();
+		stalled.abort();
 		return None;
 	}
 	let mut first = first;
@@ -131,7 +129,7 @@ async fn round(version: &str) -> Option<Ended> {
 			Err(err) => break Err(err),
 		}
 	};
-	stalled.abort(moq_net::Error::Cancel).unwrap();
+	stalled.abort();
 	Some((end, first.end()))
 }
 
@@ -143,7 +141,7 @@ async fn a_stalled_group_is_never_cached_downstream_as_finished() {
 		// Lite-07 says a group is whole with its end, which a closed one never has; earlier
 		// versions can't tell a closed group from a whole one, so only an error is safe.
 		let finished = matches!(
-			(&ended, version == &"moq-lite-07-wip"),
+			(&ended, version == &"moq-lite-07"),
 			(Some((_, Some(_))), _) | (Some((Ok(_), None)), false)
 		);
 		if finished {

@@ -4,6 +4,7 @@
 # Usage:
 #   release.sh parse-version <prefix>          - extract SemVer from GITHUB_REF given a tag prefix
 #   release.sh prev-tag <prefix>               - find the tag immediately before the current one
+#   release.sh notes <tag> [prev_tag]          - print the release notes for <tag> since [prev_tag]
 #   release.sh create <artifacts_dir>          - create or update a GitHub release with artifacts + checksum manifest
 #   release.sh git-tag-exists <repo> <tag>     - check whether a tag exists on a remote repo
 #   release.sh read-version <pyproject.toml>   - read `version = "x.y.z"` from a manifest
@@ -96,6 +97,30 @@ sha256() {
     fi
 }
 
+# GitHub's generated notes for <tag> since <prev_tag>, or a link to the full
+# diff when they exceed the 125,000 characters a release body may hold, as the
+# first release after a shared cut does across thousands of PRs.
+# Args: <tag> <prev_tag>
+release_notes() {
+    local tag="$1"
+    local prev_tag="$2"
+    local repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY must be set}"
+    local -a args=(-f "tag_name=$tag")
+    if [ -n "$prev_tag" ]; then
+        args+=(-f "previous_tag_name=$prev_tag")
+    fi
+    local body
+    body=$(gh api "repos/$repo/releases/generate-notes" "${args[@]}" --jq .body)
+    # Below the cap, since the body gains a trailing newline.
+    if ((${#body} < 125000)); then
+        printf '%s\n' "$body"
+    elif [ -n "$prev_tag" ]; then
+        printf '**Full Changelog**: https://github.com/%s/compare/%s...%s\n' "$repo" "$prev_tag" "$tag"
+    else
+        printf '**Full Changelog**: https://github.com/%s/commits/%s\n' "$repo" "$tag"
+    fi
+}
+
 # Create or update a GitHub release with artifacts and their checksum manifest.
 # Args: <artifacts_dir>
 # Reads tag/title/prev_tag from environment or step outputs.
@@ -112,18 +137,19 @@ create_release() {
     # create race is expected: fall back to uploading this job's assets.
     if ! gh release view "$tag" >/dev/null 2>&1; then
         echo "Creating new release..."
-        local -a notes=(--generate-notes)
-        if [ -n "$prev_tag" ]; then
-            notes+=(--notes-start-tag "$prev_tag")
-        fi
-
+        local notes="$artifacts_dir.notes.md"
+        release_notes "$tag" "$prev_tag" >"$notes"
         if gh release create "$tag" \
             --title "$title" \
-            "${notes[@]}" \
+            --notes-file "$notes" \
             "$artifacts_dir"/*; then
             return
         fi
-        echo "Create failed; another job likely won the race." >&2
+        if ! gh release view "$tag" >/dev/null 2>&1; then
+            echo "Create failed and no other job created $tag" >&2
+            exit 1
+        fi
+        echo "Create failed; another job won the race." >&2
     fi
 
     echo "Release exists, updating assets and metadata..."
@@ -207,27 +233,38 @@ pypi_exists() {
     echo "PyPI ${dist}==${version}: exists=${exists}"
 }
 
-# Check whether a Maven Central artifact version exists. Writes
-# exists=true|false to $GITHUB_OUTPUT. A 404 means unpublished; any other
-# non-200 status is fatal so an outage does not look like a fresh version.
+# Check whether maven.moq.dev publishes an artifact version: its
+# maven-metadata.xml lists it, which infra/maven/upload.py writes only after
+# every file. Writes exists=true|false to $GITHUB_OUTPUT. A 404 means the
+# artifact has no versions; any other non-200 status is fatal so an outage does
+# not look like a fresh version.
 maven_exists() {
     local group="$1"
     local artifact="$2"
     local version="$3"
-    local url="https://repo1.maven.org/maven2/${group//.//}/${artifact}/${version}/${artifact}-${version}.pom"
+    local url="https://maven.moq.dev/${group//.//}/${artifact}/maven-metadata.xml"
 
-    local code
-    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 --retry 3 --retry-connrefused "$url" 2>/dev/null || true)
+    local body code
+    body=$(mktemp)
+    # A transfer that dies mid-body exits nonzero even after a 200, and a
+    # truncated listing must not read as a missing version.
+    if ! code=$(curl -sS -o "$body" -w '%{http_code}' --max-time 10 --retry 3 --retry-connrefused "$url"); then
+        rm -f "$body"
+        echo "Failed to fetch $url" >&2
+        exit 1
+    fi
 
     local exists
     case "$code" in
-        200) exists=true ;;
+        200) if grep -qF "<version>${version}</version>" "$body"; then exists=true; else exists=false; fi ;;
         404) exists=false ;;
         *)
+            rm -f "$body"
             echo "Unexpected status $code querying $url" >&2
             exit 1
             ;;
     esac
+    rm -f "$body"
 
     if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
         echo "exists=${exists}" >>"$GITHUB_OUTPUT"
@@ -240,7 +277,7 @@ maven_exists() {
 # the published moq-ffi, so releasing one while this is true can ship calls to
 # FFI API that no published moq-ffi has. Callers defer instead: release-plz
 # bumps and tags moq-ffi, and each language's FFI release then publishes its
-# wrapper (Kotlin's monthly, right after its bindings, via release-kt.yml). A
+# wrapper (Kotlin's beside its bindings, in release-kt-ffi.yml). A
 # tag missing from the checkout (which needs fetch-depth: 0) means that release
 # is mid-flight, so it counts too.
 # Writes unreleased=true|false to $GITHUB_OUTPUT.
@@ -268,6 +305,7 @@ ffi_unreleased() {
 case "${1:-}" in
     parse-version) parse_version "$2" ;;
     prev-tag) prev_tag "$2" ;;
+    notes) release_notes "$2" "${3:-}" ;;
     create) create_release "$2" ;;
     git-tag-exists) git_tag_exists "$2" "$3" ;;
     read-version) read_version "$2" ;;
@@ -275,7 +313,7 @@ case "${1:-}" in
     maven-exists) maven_exists "$2" "$3" "$4" ;;
     ffi-unreleased) ffi_unreleased "$2" ;;
     *)
-        echo "Usage: $0 {parse-version|prev-tag|create|git-tag-exists|read-version|pypi-exists|maven-exists|ffi-unreleased} <args>" >&2
+        echo "Usage: $0 {parse-version|prev-tag|notes|create|git-tag-exists|read-version|pypi-exists|maven-exists|ffi-unreleased} <args>" >&2
         exit 1
         ;;
 esac

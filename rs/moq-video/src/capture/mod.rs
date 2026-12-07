@@ -411,7 +411,7 @@ impl Stream {
 			},
 		};
 		let surface = self.output.convert(frame.surface)?;
-		Ok(Some(Frame::new(surface, frame.timestamp)))
+		Ok(Some(Frame::new(frame.timestamp, surface)))
 	}
 
 	/// How many captured frames no [`read`](Self::read) returned, because a newer one replaced
@@ -678,7 +678,8 @@ pub async fn camera_modes(camera: Option<&str>) -> Result<Vec<Mode>, Error> {
 ///
 /// On Wayland the xdg-desktop-portal picker owns display selection, so there is
 /// no portal list or stable identifier to expose. When XWayland is available,
-/// its native displays are listed with stable X11 ids.
+/// its native displays are listed with X11 ids, which are enumeration indices
+/// and renumber when a monitor is added or removed.
 pub async fn displays() -> Result<Vec<Display>, Error> {
 	#[cfg(target_os = "macos")]
 	{
@@ -787,9 +788,26 @@ where
 	F: FnOnce() -> Result<T, Error> + Send + 'static,
 	T: Send + 'static,
 {
-	tokio::task::spawn_blocking(f)
-		.await
-		.map_err(|err| Error::codec(anyhow::anyhow!("capture enumeration thread failed: {err}")))?
+	#[cfg(target_os = "linux")]
+	{
+		tokio::task::spawn_blocking(f)
+			.await
+			.map_err(|err| Error::codec(anyhow::anyhow!("capture enumeration thread failed: {err}")))?
+	}
+	#[cfg(target_os = "windows")]
+	{
+		// WASAPI can leave a shared blocking worker in STA. A fresh thread
+		// lets Media Foundation open its MTA, while Win32 listings need no COM.
+		let (tx, rx) = tokio::sync::oneshot::channel();
+		std::thread::Builder::new()
+			.name("moq-video-enumeration".into())
+			.spawn(move || {
+				let _ = tx.send(f());
+			})
+			.map_err(|err| Error::codec(anyhow::anyhow!("spawn capture enumeration thread: {err}")))?;
+		rx.await
+			.map_err(|_| Error::codec(anyhow::anyhow!("capture enumeration thread exited without a result")))?
+	}
 }
 
 #[cfg(test)]

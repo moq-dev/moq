@@ -7,10 +7,117 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A video, audio, or raw track consumer of a rendition whose catalog names a sibling broadcast on a cold on-demand path follows the claim onto the job it started, instead of failing once the job announces.
+
 ### Changed
 
-- **Breaking:** raw and metadata reads are typed. `moq_consume_track_read` fills a `moq_raw_read` whose `kind` is `MOQ_RAW_READ_FRAME` (the payload in `frame`) or `MOQ_RAW_READ_GAP` (the groups read past in `gap`, with the failure's negative `code`, its `reason`, and any `protocol` error), and `moq_consume_track_read_free` frees it; they replace `moq_consume_track_frame` and `moq_consume_track_frame_free`. `moq_consume_meta` takes a `moq_meta_callback` that gets a `moq_meta_read` in place of a `moq_header_callback`.
+- [**breaking**] `moq_video_encoder_kind` is now `moq_video_encoder_backend` (`MOQ_VIDEO_ENCODER_BACKEND_*`), and `moq_video_encoder_output.kind` is now `backend`, matching the Rust API.
+- [**breaking**] raw and metadata reads are typed. `moq_consume_track_read` fills a `moq_raw_read` whose `kind` is `MOQ_RAW_READ_FRAME` (the payload in `frame`) or `MOQ_RAW_READ_GAP` (the groups read past in `gap`, with the failure's negative `code`, its `reason`, and any `protocol` error), and `moq_consume_track_read_free` frees it; they replace `moq_consume_track_frame` and `moq_consume_track_frame_free`. `moq_consume_meta` takes a `moq_meta_callback` that gets a `moq_meta_read` in place of a `moq_header_callback`.
 - A group that fails, whatever with, reaches a raw or metadata reader as a gap, and the reader reads on: a publisher's group abort no longer ends the track. A raw reader also reports the groups it skipped as gaps. A terminal callback means only that the track ended.
+
+## [0.7.0](https://github.com/moq-dev/moq/compare/libmoq-v0.6.1...libmoq-v0.7.0) - 2025-11-26
+
+### Other
+
+- Add initial C bindings for moq ([#722](https://github.com/kixelated/moq/pull/722))
+
+## [0.6.28](https://github.com/moq-dev/moq/compare/libmoq-v0.6.27...libmoq-v0.6.28) - 2026-12-01
+
+### Other
+
+- updated the following local packages: moq-video
+
+## [0.6.27](https://github.com/moq-dev/moq/compare/libmoq-v0.6.26...libmoq-v0.6.27) - 2026-11-23
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-tokio, moq-json, moq-mux, moq-audio, moq-video
+
+## [0.6.26](https://github.com/moq-dev/moq/compare/libmoq-v0.6.25...libmoq-v0.6.26) - 2026-11-15
+
+### Other
+
+- updated the following local packages: moq-tokio
+
+## [0.6.25](https://github.com/moq-dev/moq/compare/libmoq-v0.6.24...libmoq-v0.6.25) - 2026-11-11
+
+### Other
+
+- updated the following local packages: moq-net, moq-tokio, moq-json, hang, moq-mux, moq-audio, moq-video
+
+## [0.6.24](https://github.com/moq-dev/moq/compare/libmoq-v0.6.23...libmoq-v0.6.24) - 2026-11-08
+
+### Other
+
+- updated the following local packages: moq-net, moq-json, hang, moq-mux, moq-tokio, moq-audio, moq-video
+
+## [0.6.23](https://github.com/moq-dev/moq/compare/libmoq-v0.6.22...libmoq-v0.6.23) - 2026-11-05
+
+### Other
+
+- updated the following local packages: moq-net, moq-json, hang, moq-mux, moq-tokio, moq-audio, moq-video
+
+## [0.6.22](https://github.com/moq-dev/moq/compare/libmoq-v0.6.21...libmoq-v0.6.22) - 2026-11-03
+
+### Other
+
+- updated the following local packages: moq-net, moq-tokio, moq-json, hang, moq-mux, moq-audio, moq-video
+
+## [0.6.21](https://github.com/moq-dev/moq/compare/libmoq-v0.6.20...libmoq-v0.6.21) - 2026-11-03
+
+### Other
+
+- updated the following local packages: kio, moq-net, moq-mux, moq-tokio, moq-json, hang, moq-audio, moq-video
+
+## [0.6.20](https://github.com/moq-dev/moq/compare/libmoq-v0.6.19...libmoq-v0.6.20) - 2026-10-30
+
+### Other
+
+- updated the following local packages: moq-net, moq-mux, moq-tokio, moq-json, hang, moq-audio, moq-video
+
+## [0.6.19](https://github.com/moq-dev/moq/compare/libmoq-v0.6.18...libmoq-v0.6.19) - 2026-10-28
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux, moq-tokio, moq-json, moq-audio, moq-video
+
+## [0.6.18](https://github.com/moq-dev/moq/compare/libmoq-v0.6.17...libmoq-v0.6.18) - 2026-10-22
+
+### Other
+
+- updated the following local packages: kio, moq-net, moq-json, moq-mux, hang, moq-tokio, moq-audio, moq-video
+
+## [0.6.17](https://github.com/moq-dev/moq/compare/libmoq-v0.6.16...libmoq-v0.6.17) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net, moq-json, hang, moq-mux, moq-tokio, moq-audio, moq-video
+
+## [0.6.16](https://github.com/moq-dev/moq/compare/libmoq-v0.6.15...libmoq-v0.6.16) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net, moq-json, hang, moq-mux, moq-tokio, moq-audio, moq-video
+
+## [0.6.15](https://github.com/moq-dev/moq/compare/libmoq-v0.6.14...libmoq-v0.6.15) - 2026-10-14
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux, moq-tokio, moq-json, moq-audio, moq-video
+
+## [0.6.14](https://github.com/moq-dev/moq/compare/libmoq-v0.6.13...libmoq-v0.6.14) - 2026-10-13
+
+### Other
+
+- updated the following local packages: moq-net, moq-json, hang, moq-mux, moq-tokio, moq-audio, moq-video
+
+## [0.6.13](https://github.com/moq-dev/moq/compare/libmoq-v0.6.12...libmoq-v0.6.13) - 2026-10-11
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux, moq-tokio, moq-json, moq-audio, moq-video
 
 ## [0.6.12](https://github.com/moq-dev/moq/compare/libmoq-v0.6.11...libmoq-v0.6.12) - 2026-10-06
 
@@ -673,9 +780,3 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fix the include.h path ([#755](https://github.com/moq-dev/moq/pull/755))
 - kixelated -> moq-dev ([#749](https://github.com/moq-dev/moq/pull/749))
 - Revamp the C API and have it use hang/import ([#732](https://github.com/moq-dev/moq/pull/732))
-
-## [0.7.0](https://github.com/moq-dev/moq/compare/libmoq-v0.6.1...libmoq-v0.7.0) - 2025-11-26
-
-### Other
-
-- Add initial C bindings for moq ([#722](https://github.com/kixelated/moq/pull/722))

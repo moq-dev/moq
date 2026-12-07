@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type DefaultTheme, defineConfig } from "vitepress";
 import llmstxt from "vitepress-plugin-llms";
@@ -24,6 +25,12 @@ const reference = (items: DefaultTheme.SidebarItem[], parent?: string): DefaultT
 			return { ...item, link, items: item.items && reference(item.items, item.link) };
 		});
 const api = reference(JSON.parse(readFileSync(new URL("../lib/js/api/typedoc-sidebar.json", import.meta.url), "utf8")));
+
+const pythonGenerator = fileURLToPath(new URL("../lib/py/build-api.sh", import.meta.url));
+function buildPythonReference(output: string) {
+	rmSync(output, { recursive: true, force: true });
+	execFileSync("bash", [pythonGenerator, output], { stdio: "inherit" });
+}
 
 export default defineConfig({
 	title: "Media over QUIC",
@@ -227,13 +234,11 @@ export default defineConfig({
 								{ text: "@moq/hang", link: "/lib/js/hang" },
 								{ text: "@moq/watch", link: "/lib/js/watch" },
 								{ text: "@moq/publish", link: "/lib/js/publish" },
-								{ text: "@moq/video", link: "/lib/js/video" },
 								{ text: "@moq/room", link: "/lib/js/room" },
 								{ text: "@moq/auth", link: "/lib/js/auth" },
 								{ text: "@moq/signals", link: "/lib/js/signals" },
 								{ text: "@moq/clock", link: "/lib/js/clock" },
 								{ text: "@moq/json", link: "/lib/js/json" },
-								{ text: "@moq/stats", link: "/lib/js/api/stats" },
 								{ text: "@moq/obs", link: "/lib/js/api/obs" },
 								{ text: "API reference", link: "/lib/js/api/" },
 							],
@@ -307,6 +312,13 @@ export default defineConfig({
 	// .md twin of every page so agents can read the docs without the HTML.
 	vite: {
 		plugins: [
+			{
+				name: "moq-python-reference",
+				apply: "serve",
+				config() {
+					buildPythonReference(fileURLToPath(new URL("../public/lib/py/api/", import.meta.url)));
+				},
+			},
 			llmstxt({
 				domain: "https://doc.moq.dev",
 				// Static files are already served verbatim.
@@ -320,6 +332,11 @@ export default defineConfig({
 
 	// Agent instructions, not a page.
 	srcExclude: ["AGENTS.md"],
+
+	// A build writes into its own output so a running dev server keeps its reference.
+	buildEnd({ outDir }) {
+		buildPythonReference(join(outDir, "lib/py/api"));
+	},
 
 	ignoreDeadLinks: [
 		// Localhost URLs are intentional for development examples and aren't

@@ -43,3 +43,9 @@ package *args:
 [positional-arguments]
 check-poms +directories:
     python3 {{ quote(justfile_directory() / "sh/kt/check-poms.py") }} "$@"
+
+# Upload a staged Maven repository to maven.moq.dev (see infra/maven/upload.py).
+[no-cd]
+[positional-arguments]
+publish +args:
+    python3 {{ quote(justfile_directory() / "infra/maven/upload.py") }} "$@"

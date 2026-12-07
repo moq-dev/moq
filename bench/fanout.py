@@ -195,8 +195,21 @@ def kio_dependency_line(checkout):
     return None
 
 
+def write_feature(checkout):
+    """Name the harness feature for `checkout`'s group writes, or None where one `Frame` starts a group."""
+    track = checkout / "rs/moq-net/src/model/track.rs"
+    if not track.exists():
+        return None
+    signature = re.search(r"pub fn append_group(?:<[^>]*>)?\(([^)]*)\)", track.read_text())
+    if signature is None or "Frame" in signature.group(1):
+        return None
+    params = [param for param in signature.group(1).split(",") if param.strip()]
+    # `(&self, start)` then `write_frame(timestamp, data)`, or `(&self, timestamp, data)`.
+    return "write-split" if len(params) == 2 else "write-pair"
+
+
 def rewrite_manifest(manifest, checkout):
-    """Point a copied fan-out harness manifest at `checkout`'s local crates and `kio` source."""
+    """Point a copied fan-out harness manifest at `checkout`'s local crates, `kio` source, and write API."""
     text = manifest.read_text()
     rs_prefix = f"path = {json.dumps(str((checkout / 'rs').resolve()) + '/')[:-1]}"
     text = text.replace('path = "../../../rs/', rs_prefix)
@@ -205,6 +218,9 @@ def rewrite_manifest(manifest, checkout):
         text, replaced = re.subn(r"^kio = .*$", lambda _: kio_line, text, count=1, flags=re.M)
         if not replaced:
             raise ValueError(f"{manifest} has no `kio = ...` dependency line to rewrite")
+    feature = write_feature(checkout)
+    if feature is not None and f"\n{feature} = []\n" in text:
+        text = text.replace("\n[features]\n", f'\n[features]\ndefault = ["{feature}"]\n', 1)
     manifest.write_text(text)
 
 

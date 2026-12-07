@@ -12,6 +12,17 @@ async function settle(times = 5): Promise<void> {
 	for (let i = 0; i < times; i++) await flush();
 }
 
+test("a closed effect never calls new subscribers", async () => {
+	const effect = new Effect();
+	const signal = new Signal(1);
+	let calls = 0;
+	effect.close();
+	effect.watch(signal, () => calls++);
+	signal.set(2);
+	await settle();
+	expect(calls).toBe(0);
+});
+
 describe("Signal", () => {
 	test("peek returns the current value synchronously after set", () => {
 		const count = new Signal(0);
@@ -548,6 +559,23 @@ describe("Effect", () => {
 
 		parent.close();
 		expect(log.sort()).toEqual(["a", "b"]);
+	});
+
+	test("event types the listener from the target's on<type> handler", async () => {
+		class Pinger extends EventTarget {
+			onping: ((event: Event & { count: number }) => void) | null = null;
+		}
+		const target = new Pinger();
+		const counts: number[] = [];
+		const effect = new Effect((e) => {
+			e.event(target, "ping", (event) => counts.push(event.count));
+			// A type without a handler falls back to the generic listener's Event.
+			e.event(target, "pong", (event) => event satisfies Event);
+		});
+		await settle();
+		target.dispatchEvent(Object.assign(new Event("ping"), { count: 7 }));
+		expect(counts).toEqual([7]);
+		effect.close();
 	});
 
 	test("event-only effects do not warn and remove listeners on close", async () => {
@@ -1118,7 +1146,7 @@ describe("Effect", () => {
 				await gate.promise;
 				aborted = e.abort.aborted;
 				e.event(target, "ping", () => events++);
-				await e.race();
+				await e.race([]);
 				cancelled = true;
 			});
 		});
@@ -1464,6 +1492,14 @@ describe("effect.computed", () => {
 });
 
 describe("Once", () => {
+	test("rejects undefined, its pending sentinel, as a value type", () => {
+		// @ts-expect-error undefined would read as still pending
+		new Once<undefined>();
+		// @ts-expect-error neither can a union that includes it
+		new Once<number | undefined>();
+		new Once<null>().set(null);
+	});
+
 	test("awaits the settled value, immediately if already settled", async () => {
 		const { Once } = await import("./index.ts");
 		const once = new Once<string>();
@@ -1504,7 +1540,9 @@ describe("Once", () => {
 });
 
 // A GetPromise over a Once that counts the listeners currently attached to it.
-function counted<T>(once = new Once<T>()): GetPromise<T> & { listeners: number; once: Once<T> } {
+function counted<T extends NonNullable<unknown> | null>(
+	once = new Once<T>(),
+): GetPromise<T> & { listeners: number; once: Once<T> } {
 	const wrapper = {
 		once,
 		listeners: 0,
@@ -1512,6 +1550,7 @@ function counted<T>(once = new Once<T>()): GetPromise<T> & { listeners: number; 
 		changed: ((fn?: (value: T | undefined) => void) =>
 			fn ? track(once.changed(fn)) : once.changed()) as GetPromise<T>["changed"],
 		subscribe: (fn: (value: T | undefined) => void) => track(once.subscribe(fn)),
+		watch: (fn: (value: T | undefined) => void) => track(once.watch(fn)),
 		// biome-ignore lint/suspicious/noThenProperty: mirrors Once.
 		then: once.then.bind(once) as GetPromise<T>["then"],
 	};
@@ -1629,7 +1668,7 @@ describe("race", () => {
 describe("effect.race", () => {
 	test("resolves with the value while the run is live", async () => {
 		const effect = new Effect();
-		expect(await effect.race(Promise.resolve(5))).toBe(5);
+		expect(await effect.race([Promise.resolve(5)])).toBe(5);
 		effect.close();
 	});
 
@@ -1637,7 +1676,7 @@ describe("effect.race", () => {
 		const trigger = new Signal(0);
 		let result: Promise<unknown> | undefined;
 		const effect = new Effect((effect) => {
-			if (effect.get(trigger) === 0) result = effect.race(new Promise(() => {}));
+			if (effect.get(trigger) === 0) result = effect.race([new Promise(() => {})]);
 		});
 		await settle();
 		trigger.set(1);
@@ -1645,12 +1684,23 @@ describe("effect.race", () => {
 		effect.close();
 	});
 
+	test("takes an array, like the free race and Promise.race", async () => {
+		const effect = new Effect();
+		const promise = Promise.resolve(1);
+		// @ts-expect-error a bare promise would otherwise resolve to itself, never awaited
+		void effect.race(promise).catch(() => {});
+		// @ts-expect-error variadic values are not accepted either
+		void effect.race(promise, promise).catch(() => {});
+		expect(await effect.race([promise])).toBe(1);
+		effect.close();
+	});
+
 	test("resolves undefined on close, and at once after it", async () => {
 		const effect = new Effect();
-		const result = effect.race(new Promise(() => {}));
+		const result = effect.race([new Promise(() => {})]);
 		effect.close();
 		expect(await result).toBeUndefined();
-		expect(await effect.race(Promise.resolve(1))).toBeUndefined();
+		expect(await effect.race([Promise.resolve(1)])).toBeUndefined();
 	});
 
 	test("many races leave neither teardown nor the value with a listener", async () => {
@@ -1660,13 +1710,13 @@ describe("effect.race", () => {
 			const closed = counted<Error | null>();
 			const effect = new Effect();
 			for (let i = 0; i < 1000; i++) {
-				expect(await effect.race(Promise.resolve(i), closed)).toBe(i);
+				expect(await effect.race([Promise.resolve(i), closed])).toBe(i);
 			}
 			expect(closed.listeners).toBe(0);
 			expect(added.mock.calls.length).toBe(removed.mock.calls.length);
 
 			// A teardown that wins releases the value's listener too.
-			const pending = effect.race(closed);
+			const pending = effect.race([closed]);
 			expect(closed.listeners).toBe(1);
 			effect.close();
 			expect(await pending).toBeUndefined();
@@ -1725,6 +1775,24 @@ describe("spawn retention", () => {
 });
 
 describe("Signal.race", () => {
+	test.each(["subscribe", "changed", "watch"] as const)(
+		"skips a %s listener disposed during settlement",
+		async (method) => {
+			const source = new Signal(0);
+			const pending = Signal.race(source);
+			pending.subscribe(() => dispose());
+			const seen: (number | undefined)[] = [];
+			const dispose = pending[method]((value) => seen.push(value));
+			await flush();
+			const initial = method === "watch" ? [undefined] : [];
+			expect(seen).toEqual(initial);
+
+			source.set(1);
+			expect(await pending).toBe(1);
+			expect(seen).toEqual(initial);
+		},
+	);
+
 	test("starts lazily, shares listeners, and restarts after the last subscriber leaves", async () => {
 		const first = counted<number>();
 		const second = counted<string>();
@@ -1775,7 +1843,7 @@ describe("Signal.race", () => {
 	test("effect teardown releases every source", async () => {
 		const effect = new Effect();
 		const source = counted<number>();
-		const pending = effect.race(Signal.race(source));
+		const pending = effect.race([Signal.race(source)]);
 		expect(source.listeners).toBe(1);
 		effect.close();
 		expect(await pending).toBeUndefined();

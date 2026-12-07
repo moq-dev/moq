@@ -16,8 +16,9 @@ mod broadcast_close;
 mod catalog_acquisition;
 mod catalog_churn;
 mod catalog_handover;
-mod claim_continues;
+mod claim_jobs;
 mod claim_reach;
+mod claim_refused_exact_route;
 mod compress;
 mod control_stats;
 mod datagram;
@@ -25,8 +26,6 @@ mod dial_split_horizon;
 mod drained_claim;
 mod drop_record;
 mod egress_stats;
-mod empty_group;
-mod errored_end;
 mod extensions;
 mod failed_group;
 mod failover_chain;
@@ -34,6 +33,7 @@ mod fastest_reader;
 mod fetch_cancel;
 mod fetch_fanout;
 mod fetch_from_feed;
+mod fetch_idle;
 mod fetch_only;
 mod fetch_pipeline;
 mod finished_broadcast_mock;
@@ -54,7 +54,7 @@ mod implementation;
 mod late_lower_group;
 mod late_tail_reader;
 mod lazy_discovery;
-mod lite06_fill_walk;
+mod local_view;
 mod mesh_sweep;
 mod mesh_withdraw;
 mod min_age_join;
@@ -65,6 +65,7 @@ mod nested_claim;
 mod open_group_past_ceiling;
 mod partial_group;
 mod path_routes;
+mod publisher_accounting;
 mod quiet_catalog;
 mod range_anchors;
 mod range_fill;
@@ -108,6 +109,7 @@ mod switch_frame_cap;
 mod synced;
 mod time_keyed_start;
 mod time_start_fill;
+mod timestamp_ids;
 mod track_abort_over_session;
 mod track_info_cancel;
 mod track_stream_demand;
@@ -147,7 +149,7 @@ impl WithMax for moq_net::track::Subscription {
 					None => Start::Oldest,
 				},
 				Start::Live { min, .. } => Start::Live { min, max },
-				Start::Time(time) => Start::Time(time),
+				start => start,
 			};
 		}
 		self

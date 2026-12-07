@@ -69,13 +69,12 @@ impl Group {
 		self.handle.set_end_object(fields)
 	}
 
-	/// Move the writer and cancellation cleanup into its next frame.
+	/// Move the writer into its next frame.
 	pub fn create_object(&mut self, frame: frame::Header) -> Result<frame::Producer, Error> {
 		self.writer
 			.take()
 			.expect("group writer is available between frames")
 			.create_object(frame)
-			.map(frame::Producer::cancel_on_drop)
 	}
 
 	/// Poll until the writer may admit the frame `header` opens, its payload and metadata,
@@ -173,6 +172,13 @@ impl Group {
 	/// Abort with the receive error instead of cancellation.
 	pub fn abort(mut self, err: Error) -> Result<(), Error> {
 		self.armed = false;
+		self.handle.abort_received(err)
+	}
+
+	/// Abort with an error this side decided rather than the peer's, such as the transport
+	/// evicting the stream under receive pressure.
+	pub fn abort_local(mut self, err: Error) -> Result<(), Error> {
+		self.armed = false;
 		self.handle.abort(err)
 	}
 }
@@ -194,55 +200,10 @@ impl DerefMut for Group {
 impl Drop for Group {
 	fn drop(&mut self) {
 		if self.armed {
-			let _ = self.handle.abort(Error::Cancel);
+			let _ = self.handle.abort(Error::Stream(crate::StreamError::Cancel));
 		}
 	}
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn receive_frame_cancellation_keeps_a_terminal() {
-		let producer = group::Info { start: 0 }.produce();
-		let mut consumer = producer.consume();
-		let mut receiving = Group::new(producer);
-		let frame = receiving
-			.create_object(
-				crate::frame::Info {
-					size: 2,
-					timestamp: crate::Timestamp::ZERO,
-				}
-				.into(),
-			)
-			.unwrap();
-		drop(frame);
-		drop(receiving);
-		assert!(matches!(
-			consumer.poll_read_frame(&kio::Waiter::noop()),
-			std::task::Poll::Ready(Err(Error::Cancel))
-		));
-	}
-	#[test]
-	fn receive_frame_cancellation_preserves_an_explicit_abort() {
-		let producer = group::Info { start: 0 }.produce();
-		let mut consumer = producer.consume();
-		let mut receiving = Group::new(producer);
-		let frame = receiving
-			.create_object(
-				crate::frame::Info {
-					size: 2,
-					timestamp: crate::Timestamp::ZERO,
-				}
-				.into(),
-			)
-			.unwrap();
-		receiving.abort(Error::App(42)).unwrap();
-		drop(frame);
-		assert!(matches!(
-			consumer.poll_read_frame(&kio::Waiter::noop()),
-			std::task::Poll::Ready(Err(Error::App(42)))
-		));
-	}
-}
+mod tests;

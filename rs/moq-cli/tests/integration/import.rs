@@ -83,7 +83,6 @@ async fn import_delivers_the_catalog_finish_at_eof() {
 		.with_subscriber(origin)
 		.with_reconnect(false)
 		.connect(fixture.url.clone())
-		.established()
 		.await
 		.expect("subscriber connects");
 
@@ -129,7 +128,7 @@ async fn import_delivers_the_catalog_finish_at_eof() {
 
 /// About one second of CBR HEVC and Opus: shorter than the two-second mux-rate window, so
 /// the import ends before it records a rate.
-const SHORT: &[u8] = include_bytes!("../../../moq-mux/src/container/ts/test_data/bbb_cbr.ts")
+const SHORT: &[u8] = include_bytes!("../../../moq-mux/src/container/ts/test_data/bbb5s_cbr.ts")
 	.split_at(256 * 188)
 	.0;
 
@@ -158,7 +157,6 @@ async fn a_short_import_drains_its_media_to_a_waiting_subscriber() {
 		.with_subscriber(origin)
 		.with_reconnect(false)
 		.connect(fixture.url.clone())
-		.established()
 		.await
 		.expect("subscriber connects");
 

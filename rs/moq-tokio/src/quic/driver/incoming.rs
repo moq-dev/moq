@@ -1,7 +1,7 @@
 #[cfg(test)]
 use std::net::{IpAddr, SocketAddr};
 
-use moq_quic::connection::Error as ConnectionError;
+use kuic::connection::Error as ConnectionError;
 
 use crate::quic::driver::{connection::Connecting, endpoint::EndpointRef};
 
@@ -10,7 +10,7 @@ use crate::quic::driver::{connection::Connecting, endpoint::EndpointRef};
 pub struct Incoming(Option<State>);
 
 impl Incoming {
-	pub(crate) fn new(inner: moq_quic::endpoint::Incoming, endpoint: EndpointRef) -> Self {
+	pub(crate) fn new(inner: kuic::endpoint::Incoming, endpoint: EndpointRef) -> Self {
 		Self(Some(State { inner, endpoint }))
 	}
 
@@ -66,6 +66,6 @@ impl Drop for Incoming {
 
 #[derive(Debug)]
 struct State {
-	inner: moq_quic::endpoint::Incoming,
+	inner: kuic::endpoint::Incoming,
 	endpoint: EndpointRef,
 }

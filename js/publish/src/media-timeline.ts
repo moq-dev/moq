@@ -2,7 +2,7 @@
 // from it that the public namespace leaves out.
 
 import { Instant, now as instant, origin, wall } from "@moq/clock";
-import { Slew } from "./slew";
+import { Slew } from "./slew.ts";
 
 // The timeline, and the installed clock's origin it counts from: another clock starts a new one.
 let current: { origin: number; slew: Slew } | undefined;

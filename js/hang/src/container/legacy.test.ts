@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Duration, type Installed } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
-import { Error as NetError, Time, Track, Varint } from "@moq/net";
+import { Errors as NetError, Time, Track, Varint } from "@moq/net";
 import { Format, Producer } from "./legacy.ts";
 
 // Frozen: nothing here waits on time.
@@ -13,7 +13,7 @@ afterEach(() => installed.close());
 
 // A track at `scale` rather than hang's pinned microseconds, holding every group for the reader.
 function track(scale: Time.Timescale): Track.Producer {
-	return new Track.Producer("legacy").accept({ timescale: scale, maxAge: null });
+	return new Track.Producer("legacy", { timescale: scale, maxAge: null });
 }
 
 // Every group the producer wrote: its start, whole end, and each frame's wire timestamp.
@@ -258,13 +258,13 @@ test("Legacy Producer skips the keys below a non-microsecond track's first group
 	const producer = new Producer(media, new Format("video"));
 	producer.encode(new Uint8Array([1]), Duration.micros(5_500), true);
 	// A group at a skipped key is refused, so the skip covered every millisecond below 5.
-	expect(() => media.appendGroup(Time.Timestamp.fromMillis(4))).toThrow();
+	expect(() => media.appendGroup({ payload: new Uint8Array(), timestamp: Time.Timestamp.fromMillis(4) })).toThrow();
 	expect(media.largest()?.group).toBe(5n);
 	producer.finish();
 });
 
 test("Legacy Producer refuses a scale-less track", () => {
-	const media = new Track.Producer("legacy").accept({ timescale: null });
+	const media = new Track.Producer("legacy", { timescale: null });
 	const producer = new Producer(media, new Format("video"));
 	expect(() => producer.encode(new Uint8Array([1]), Duration.micros(0), true)).toThrow(NetError.TimestampMismatch);
 });

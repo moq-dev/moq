@@ -109,7 +109,7 @@ fn admission(c: &mut Criterion) {
 	let mut group = c.benchmark_group("http_admission");
 	for connections in [1, 16, 256] {
 		for pending in [0, 16, 256] {
-			let admission = moq_net::server::Admission::default();
+			let admission = moq_tokio::server::Admission::default();
 			let _held = (0..connections + pending)
 				.map(|_| admission.enter().unwrap())
 				.collect::<Vec<_>>();

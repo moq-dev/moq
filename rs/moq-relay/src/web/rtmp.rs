@@ -23,7 +23,7 @@ impl Incoming {
 	}
 }
 
-/// An RTMP connection, plaintext or with TLS already terminated, for `moq_rtmp::accept_stream`.
+/// An RTMP connection, plaintext or with TLS already terminated, for `moq_rtmp::Request::handshake`.
 pub struct Stream(crate::listener::Stream);
 
 impl Stream {

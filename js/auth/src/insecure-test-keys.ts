@@ -13,7 +13,7 @@
  * sign/verify coverage cost nothing; generation keeps its own dedicated test.
  *
  * Regenerated with the Rust CLI, one invocation per algorithm:
- * `moq auth generate --algorithm RS256 --id insecure-test-RS256 --out - --public -`
+ * `moq auth generate --algorithm RS256 --id insecure-test-RS256 --out private.jwk --public public.jwk`
  *
  * `tsconfig.build.json` excludes this file, so it never reaches `dist/` or a
  * published package.

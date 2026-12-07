@@ -6,7 +6,7 @@
 
 #![cfg(feature = "quic")]
 
-use crate::support;
+use crate::support::{self, within, worker};
 
 use std::net::UdpSocket;
 use std::sync::{Arc, Mutex};
@@ -14,18 +14,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use moq_net::transport::poll::SendStream as _;
-use moq_uring::{Config, Error, Worker, quic, udp};
-
-fn worker() -> Option<Worker> {
-	match Worker::new(Config::default()) {
-		Ok(worker) => Some(worker),
-		Err(Error::Unsupported(reason)) if std::env::var_os("CI_STRICT").is_none() => {
-			eprintln!("skipping io_uring endpoint test: {reason}");
-			None
-		}
-		Err(err) => panic!("worker setup failed: {err}"),
-	}
-}
+use moq_uring::{quic, udp};
 
 const ALPN: &str = "moq-uring-test";
 const CLOSE_CODE: u32 = 42;
@@ -45,7 +34,7 @@ fn dial_config() -> quic::client::Config {
 /// Every connection names its peer's socket, and an accepted one the SNI.
 #[test]
 fn dial_and_accept_share_one_socket() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("endpoint") else { return };
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 
@@ -106,7 +95,7 @@ fn an_explicit_raw_close_survives_the_last_session_drop() {
 }
 
 fn dropped_raw_session_closes(explicit: bool) {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("endpoint") else { return };
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 	let socket = || {
@@ -172,7 +161,7 @@ fn dropped_raw_session_closes(explicit: bool) {
 /// gone, rather than leaving the peer to idle out.
 #[test]
 fn dropping_the_last_connection_handle_closes_it() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("endpoint") else { return };
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 	let socket = || {
@@ -218,10 +207,10 @@ fn dropping_the_last_connection_handle_closes_it() {
 /// session machine waits on, and the peer reads the same one off the wire.
 #[test]
 fn a_close_reaches_both_ends_with_its_code() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("endpoint") else { return };
 	let handle = worker.handle();
-	let admission = moq_net::server::Admission::default();
-	let outgoing = moq_net::server::Admission::default();
+	let admission = kuic_sock::admission::Admission::default();
+	let outgoing = kuic_sock::admission::Admission::default();
 	let certs = support::certs().expect("certificates");
 
 	let socket = |handle: &moq_uring::Handle| {
@@ -242,7 +231,7 @@ fn a_close_reaches_both_ends_with_its_code() {
 				.connect(&dial_config(), server.local_addr(), "localhost")
 				.await
 				.expect("dial");
-			let closes = |admission: &moq_net::server::Admission| {
+			let closes = |admission: &kuic_sock::admission::Admission| {
 				let mut future = std::pin::pin!(admission.close());
 				std::future::Future::poll(
 					future.as_mut(),
@@ -284,7 +273,7 @@ fn a_close_reaches_both_ends_with_its_code() {
 /// junk stay silent.
 #[test]
 fn unsupported_version_is_negotiated_only_by_servers() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("endpoint") else { return };
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 
@@ -319,7 +308,7 @@ fn unsupported_version_is_negotiated_only_by_servers() {
 
 			// Junk first: it must not be fatal, and whatever answer it draws
 			// must be smaller than it was, so the socket is never an
-			// amplifier. moq-quic answers a packet naming no connection with a
+			// amplifier. kuic answers a packet naming no connection with a
 			// stateless reset, which is what tells a
 			// peer holding stale state to give up.
 			let junk = [0u8; 64];
@@ -334,7 +323,7 @@ fn unsupported_version_is_negotiated_only_by_servers() {
 			sock.set_read_timeout(Some(Duration::from_secs(5)))?;
 
 			// The long-header type bits are version-specific. These bits mean
-			// 0-RTT in v1, which moq-quic drops unanswered, so a reply proves we
+			// 0-RTT in v1, which kuic drops unanswered, so a reply proves we
 			// negotiate the version before interpreting them.
 			let mut packet = Vec::new();
 			packet.push(0xD0); // long header, fixed bit, unknown-version type
@@ -397,21 +386,6 @@ fn unsupported_version_is_negotiated_only_by_servers() {
 	drop((endpoint, dial_only));
 }
 
-/// Await `future`, failing loudly rather than hanging if it never resolves.
-async fn within<T>(handle: &moq_uring::Handle, what: &str, future: impl Future<Output = T>) -> T {
-	let mut deadline = moq_uring::Timer::after(handle, Duration::from_secs(5));
-	let mut future = std::pin::pin!(future);
-	kio::wait(|waiter| {
-		let mut cx = waiter.context();
-		if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
-			return Poll::Ready(Some(value));
-		}
-		deadline.poll(waiter).map(|()| None)
-	})
-	.await
-	.unwrap_or_else(|| panic!("timed out waiting for {what}"))
-}
-
 /// A peer's stop reaches the send half of the stream it accepted.
 ///
 /// The stop can be processed before or after the application takes the
@@ -420,7 +394,7 @@ async fn within<T>(handle: &moq_uring::Handle, what: &str, future: impl Future<O
 /// event that has already been and gone.
 #[test]
 fn a_peer_stop_reaches_the_accepted_stream() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("endpoint") else { return };
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 
@@ -478,7 +452,7 @@ fn timed_out(err: &std::io::Error) -> bool {
 /// must arm before polling, not after).
 #[test]
 fn an_unanswered_dial_times_out() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("endpoint") else { return };
 	let handle = worker.handle();
 
 	// A bound socket nobody reads: the Initial goes nowhere.
@@ -504,7 +478,7 @@ fn an_unanswered_dial_times_out() {
 /// touching the host's routes.
 #[test]
 fn an_unroutable_dial_fails_alone() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("endpoint") else { return };
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 
@@ -562,7 +536,7 @@ fn an_unroutable_dial_fails_alone() {
 /// is the forcing value, refusing every handshake outright.
 #[test]
 fn the_backlog_bounds_pending_handshakes() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("endpoint") else { return };
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 
@@ -600,7 +574,7 @@ fn the_backlog_bounds_pending_handshakes() {
 /// them, so finishing a handshake cannot make room for an unbounded queue.
 #[test]
 fn the_backlog_bounds_queued_connections() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("endpoint") else { return };
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 
@@ -642,7 +616,7 @@ fn the_backlog_bounds_queued_connections() {
 /// later connection's handshake. One buffer keeps the pool contended.
 #[test]
 fn connections_share_one_tx_buffer_fairly() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("endpoint") else { return };
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 
@@ -732,7 +706,7 @@ fn connections_share_one_tx_buffer_fairly() {
 				.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
 				.expect("second client socket");
 			let mut second_config = dial_config();
-			second_config.transport.idle_timeout = Duration::from_millis(500);
+			second_config.transport.idle_timeout = Some(Duration::from_millis(500));
 			let started = kio::clock::now();
 			let second = quic::client::connect(second_sock, &second_config, server, "localhost").await;
 			let elapsed = kio::clock::now() - started;
@@ -751,7 +725,7 @@ fn connections_share_one_tx_buffer_fairly() {
 /// A dial-only endpoint refuses to accept, loudly.
 #[test]
 fn accept_needs_a_server_config() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("endpoint") else { return };
 	let handle = worker.handle();
 
 	let sock = handle
@@ -767,7 +741,7 @@ fn accept_needs_a_server_config() {
 /// even though its driver and the endpoint remain alive for sibling dials.
 #[test]
 fn cancelling_a_dial_releases_its_connection() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("endpoint") else { return };
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 	let socket = |handle: &moq_uring::Handle| {
@@ -785,7 +759,7 @@ fn cancelling_a_dial_releases_its_connection() {
 	worker
 		.block_on(async {
 			let mut config = dial_config();
-			config.transport.idle_timeout = Duration::from_secs(30);
+			config.transport.idle_timeout = Some(Duration::from_secs(30));
 			let mut dial = Box::pin(client.connect(&config, server.local_addr(), "localhost"));
 			std::future::poll_fn(|cx| {
 				assert!(

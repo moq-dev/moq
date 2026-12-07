@@ -63,7 +63,7 @@ impl annexb::Codec for Codec {
 			None => None,
 			Some(avcc) => {
 				let params = super::Avcc::parse(avcc)?;
-				if matches!(&config.codec, hang::catalog::VideoCodec::H264(codec) if !codec.inline)
+				if matches!(&config.codec, hang::catalog::VideoCodec::H264(codec) if !codec.in_band)
 					&& (params.sps.is_empty() || params.pps.is_empty())
 				{
 					return Err(super::Error::MissingParamSets {
@@ -85,6 +85,7 @@ impl annexb::Codec for Codec {
 
 #[cfg(test)]
 mod tests {
+	use crate::container::test_util::Lazy;
 	use std::task::Poll;
 
 	use bytes::Bytes;
@@ -114,7 +115,7 @@ mod tests {
 			profile: 0x42,
 			constraints: 0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		config.coded_width = Some(320);
 		config.coded_height = Some(240);
@@ -133,7 +134,7 @@ mod tests {
 
 	/// Write a length-prefixed (4-byte) NAL frame onto a moq-net group via
 	/// the Legacy wire codec.
-	fn write_length_prefixed(group: &mut moq_net::group::Producer, timestamp_us: u64, nals: &[&[u8]]) {
+	fn write_length_prefixed(group: &mut Lazy, timestamp_us: u64, nals: &[&[u8]]) {
 		let mut payload = bytes::BytesMut::new();
 		for nal in nals {
 			payload.extend_from_slice(&(nal.len() as u32).to_be_bytes());
@@ -146,9 +147,9 @@ mod tests {
 			keyframe: false, // Legacy wire format drops this; Consumer reconstructs.
 			duration: None,
 		};
-		<crate::catalog::hang::Container as crate::container::Container>::write(
-			&crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
-			group,
+		<crate::catalog::hang::Wire as crate::container::Container>::write(
+			&crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
+			&mut group.writer(),
 			&[frame],
 		)
 		.unwrap();
@@ -170,7 +171,7 @@ mod tests {
 		first.track = Some("a".into());
 		moving
 			.catalog
-			.modify(moving.catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -191,7 +192,7 @@ mod tests {
 		assert_ne!(first_prefix, second_prefix);
 		moving
 			.catalog
-			.modify(moving.catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -222,14 +223,14 @@ mod tests {
 			.unwrap();
 
 		// Group 0 (keyframe-starting group): one IDR frame.
-		let mut g0 = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
+		let mut g0 = Lazy::new(&track);
 		write_length_prefixed(&mut g0, 0, &[idr]);
 		g0.finish().unwrap();
 
 		// Group 1 (next group): one P-slice. Consumer marks the first frame
 		// of every group as keyframe by protocol invariant, so the exporter
 		// MUST treat both group-starts as keyframes and inject SPS+PPS twice.
-		let mut g1 = track.create_group(moq_net::group::Info { start: 1 }).unwrap();
+		let mut g1 = Lazy::new(&track);
 		write_length_prefixed(&mut g1, 33_000, &[p_slice]);
 		g1.finish().unwrap();
 		let _track = track.finish().unwrap();
@@ -289,17 +290,12 @@ mod tests {
 		let primary = live.track.name().to_string();
 		let config = live.catalog.snapshot().video.renditions[&primary].clone();
 		let mut sibling = live.add_track(".sibling", |catalog, name| {
-			catalog
-				.modify(catalog.next_timestamp())
-				.unwrap()
-				.video
-				.renditions
-				.insert(name, config);
+			catalog.modify(None).unwrap().video.renditions.insert(name, config);
 		});
 		assert!(primary.as_str() < sibling.name(), "the primary is first by name");
 		let set_enabled = |live: &mut Live, enabled: bool| {
 			live.catalog
-				.modify(live.catalog.next_timestamp())
+				.modify(None)
 				.unwrap()
 				.video
 				.renditions
@@ -338,12 +334,7 @@ mod tests {
 		let mut config = live.catalog.snapshot().video.renditions[&primary].clone();
 		config.preference = 1;
 		let mut sibling = live.add_track(".sibling", |catalog, name| {
-			catalog
-				.modify(catalog.next_timestamp())
-				.unwrap()
-				.video
-				.renditions
-				.insert(name, config);
+			catalog.modify(None).unwrap().video.renditions.insert(name, config);
 		});
 		assert!(primary.as_str() < sibling.name(), "name order would pick the primary");
 		let mut export = Export::new(live.source().await, live.catalog_stream().await);
@@ -361,12 +352,12 @@ mod tests {
 			let hang::catalog::VideoCodec::H264(codec) = &mut config.codec else {
 				unreachable!()
 			};
-			codec.inline = in_band;
+			codec.in_band = in_band;
 			let broadcast = moq_net::broadcast::Info::new().produce();
 			let track = broadcast
 				.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
 				.unwrap();
-			let mut group = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
+			let mut group = Lazy::new(&track);
 			let nals: &[&[u8]] = &[&[0x67, 0x42, 0, 0x1f], &[0x68, 0xce], &[0x65, 0x88]];
 			write_length_prefixed(&mut group, 0, nals);
 			group.finish().unwrap();

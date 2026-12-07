@@ -19,7 +19,7 @@
  */
 
 import { Duration, type Instant } from "@moq/clock";
-import { read } from "./media-timeline";
+import { read } from "./media-timeline.ts";
 
 /** The current timestamp on the media clock, since instant zero. */
 export function now(): Duration {

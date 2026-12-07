@@ -34,7 +34,7 @@ pub struct Import {
 	/// The NALU length size for the avc1 shape, whose codec config is out-of-band (avcC), so
 	/// keyframes are not scanned for an inline SPS. `None` for Annex-B.
 	length_size: Option<usize>,
-	track: crate::container::Producer<crate::catalog::hang::Container, hang::catalog::VideoConfig>,
+	track: crate::container::Producer<crate::catalog::hang::Wire, hang::catalog::VideoConfig>,
 	catalog: crate::codec::video::Catalog,
 	last_sps: Option<Bytes>,
 	/// The avcC's config, held until the first keyframe says whether the stream also repeats its
@@ -55,7 +55,7 @@ impl Import {
 	) -> crate::Result<Self> {
 		// The hint names the container; the writer is built from that same value so the wire
 		// cannot disagree with what the rendition advertises.
-		let wire = crate::catalog::hang::Container::try_from(&hint)?;
+		let wire = crate::catalog::hang::Wire::try_from(&hint)?;
 		let catalog = crate::codec::video::Catalog::new(hint);
 		let track = reserved.video(track, wire, None)?;
 		let mut import = Self {
@@ -142,25 +142,24 @@ impl Import {
 	/// Finish the track, flushing the current group, and return the [`Finished`](crate::container::Finished)
 	/// track, which keeps it and its catalog rendition published.
 	///
-	/// A record no keyframe followed publishes as it stands. A finish that fails ends the track with
-	/// the cause instead, so it can't be retried.
+	/// A record no keyframe followed publishes as it stands. A finish that fails drops the track
+	/// instead, so it can't be retried.
 	pub fn finish(
 		mut self,
-	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Container, hang::catalog::VideoConfig>> {
-		match self.publish_pending() {
-			Ok(()) => self.track.finish(),
-			Err(err) => {
-				drop(self.track.fail(err.reason()));
-				Err(err)
-			}
-		}
+	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire, hang::catalog::VideoConfig>> {
+		self.publish_pending()?;
+		self.track.finish()
 	}
 
 	/// [`finish`](Self::finish) the track in place, for an owner that keeps this importer.
 	pub(crate) fn finish_in_place(&mut self) -> crate::Result<()> {
-		let published = self.publish_pending();
-		let ended = self.track.end_with(published.as_ref().err().map(crate::Error::reason));
-		published.and(ended)
+		match self.publish_pending() {
+			Ok(()) => self.track.finish_in_place(),
+			Err(err) => {
+				self.track.fail();
+				Err(err)
+			}
+		}
 	}
 
 	/// End the track unless it already ended, dropping a record no keyframe followed, for an owner
@@ -178,12 +177,6 @@ impl Import {
 		};
 		self.catalog.hdr(&mut self.track, Default::default(), true)?;
 		self.apply_config(config)
-	}
-
-	/// Abort the track with `err` instead of finishing it cleanly, so subscribers
-	/// see the real cause rather than [`moq_net::Error::Dropped`]. Consumes this importer.
-	pub fn abort(self, err: moq_net::Error) {
-		self.track.abort(err);
 	}
 
 	/// Cut the current group at `end` without finishing the track.
@@ -220,16 +213,10 @@ impl Import {
 		self.track.report_bitrate(bitrate);
 	}
 
-	/// Close the current group and open the next one at `start`.
-	pub fn seek(&mut self, start: u64) -> Result<()> {
-		self.track.seek(start)?;
-		Ok(())
-	}
-
 	/// Record a frame's reorder delay (`PTS - DTS`) so the catalog `jitter` reflects the
 	/// B-frame reorder depth (the decode buffer a transmuxer/player must hold). The
 	/// container supplies this since the elementary stream alone carries no decode time.
-	pub fn observe_reorder(&mut self, reorder: moq_net::Timestamp) -> crate::Result<()> {
+	pub fn observe_reorder(&mut self, reorder: std::time::Duration) -> crate::Result<()> {
 		self.track.reorder(reorder);
 		Ok(())
 	}
@@ -332,7 +319,7 @@ pub fn config(buf: &[u8]) -> Result<hang::catalog::VideoConfig> {
 }
 
 /// The config an `AVCDecoderConfigurationRecord` describes, stored verbatim as the `description`
-/// (`inline: false`, the avc1 shape).
+/// (`in_band: false`, the avc1 shape).
 pub(crate) fn config_from_avcc(avcc_bytes: &[u8]) -> Result<hang::catalog::VideoConfig> {
 	let avcc = super::Avcc::parse(avcc_bytes)?;
 
@@ -340,28 +327,30 @@ pub(crate) fn config_from_avcc(avcc_bytes: &[u8]) -> Result<hang::catalog::Video
 		profile: avcc.profile,
 		constraints: avcc.constraints,
 		level: avcc.level,
-		inline: false,
+		in_band: false,
 	});
 	config.coded_width = avcc.coded_width;
 	config.coded_height = avcc.coded_height;
-	config.interlaced = avcc.sps.first().and_then(|sps| super::sps_interlaced(sps)) == Some(true);
-	if let Some(vui) = avcc.sps.first().and_then(|sps| super::sps_vui(sps)) {
+	// The same SPS the coded size came from: the first that parses.
+	let sps = avcc.sps.iter().find(|nal| Sps::parse(nal).is_ok());
+	config.interlaced = sps.and_then(|sps| super::sps_interlaced(sps)) == Some(true);
+	if let Some(vui) = sps.and_then(|sps| super::sps_vui(sps)) {
 		vui.apply(&mut config);
 	}
 	config.description = Some(Bytes::copy_from_slice(avcc_bytes));
 	Ok(config)
 }
 
-/// The config an inline SPS describes (`inline: true`, the avc3 shape). No `description`: the
+/// The config an inline SPS describes (`in_band: true`, the avc3 shape). No `description`: the
 /// parameter sets ride with every keyframe.
-fn config_from_sps(sps_nal: &[u8]) -> Result<hang::catalog::VideoConfig> {
+pub(crate) fn config_from_sps(sps_nal: &[u8]) -> Result<hang::catalog::VideoConfig> {
 	let sps = Sps::parse(sps_nal)?;
 
 	let mut config = hang::catalog::VideoConfig::new(hang::catalog::H264 {
 		profile: sps.profile,
 		constraints: sps.constraints,
 		level: sps.level,
-		inline: true,
+		in_band: true,
 	});
 	config.coded_width = Some(sps.coded_width);
 	config.coded_height = Some(sps.coded_height);
@@ -768,7 +757,7 @@ mod tests {
 		let hang::catalog::VideoCodec::H264(h264) = &cfg.codec else {
 			panic!("expected H.264 codec")
 		};
-		assert!(!h264.inline, "parameter sets only in the avcC land as avc1");
+		assert!(!h264.in_band, "parameter sets only in the avcC land as avc1");
 		assert_eq!(h264.profile, 0x42);
 		assert_eq!(h264.level, 0x1f);
 		assert_eq!(cfg.description.as_ref().expect("description").as_ref(), avcc.as_slice());
@@ -873,7 +862,7 @@ mod tests {
 		let hang::catalog::VideoCodec::H264(h264) = &h264_cfg.codec else {
 			panic!("expected H.264 codec")
 		};
-		assert!(h264.inline, "avc3 source should land as inline=true");
+		assert!(h264.in_band, "avc3 source should land as inline=true");
 		assert!(h264_cfg.description.is_none(), "avc3 has no out-of-band description");
 		assert_eq!(h264.profile, sps[1]);
 		assert_eq!(h264.level, sps[3]);
@@ -917,7 +906,7 @@ mod tests {
 		let hang::catalog::VideoCodec::H264(h264) = &h264_cfg.codec else {
 			panic!("expected H.264 codec")
 		};
-		assert!(h264.inline, "avc3 source should land as inline=true");
+		assert!(h264.in_band, "avc3 source should land as inline=true");
 		assert_eq!(h264.profile, sps[1]);
 		assert_eq!(h264.level, sps[3]);
 	}

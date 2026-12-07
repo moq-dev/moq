@@ -34,20 +34,21 @@ export class ConnectError extends Error {
 export interface ConnectProps {
 	password?: string;
 	port?: number;
+	signal?: AbortSignal;
 }
 
-export type ConnectReason = "denied" | "unreachable" | "refused" | "blocked" | "unsupported";
+export type ConnectReason = "blocked" | "denied" | "refused" | "unreachable" | "unsupported";
 
 export type Destination = {
 	broadcast: string;
 	kind: "moq";
 	renditions?: number;
 	token?: string;
-	url: string | URL;
+	url: URL | string;
 } | {
 	key: string;
 	kind: "rtmp";
-	server: string | URL;
+	server: URL | string;
 };
 
 export type Ignored = "bframes" | "keyint" | "lookahead";
@@ -77,11 +78,12 @@ export interface Source {
 	broadcast: string;
 	name?: string;
 	scene?: string;
-	url: string | URL;
+	token?: string;
+	url: URL | string;
 }
 
 export interface Stats {
-	bitrate: number | undefined;
+	bitrate?: number;
 	bytes: number;
 	congestion: number;
 	frames: {
@@ -91,7 +93,7 @@ export interface Stats {
 	};
 }
 
-export type StreamState = "stopped" | "starting" | "live" | "reconnecting" | "stopping";
+export type StreamState = "live" | "reconnecting" | "starting" | "stopped" | "stopping";
 
 export interface Version {
 	obs: string;

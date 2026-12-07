@@ -1,12 +1,12 @@
-import { Effect, type Getter, getter, type Inputs, type Readonlys, readonlys, Signal } from "@moq/signals";
-import type * as Video from "../video";
-import { Device, type DeviceProps } from "./device";
-import { Retry } from "./retry";
-import type { Media } from "./types";
+import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
+import type * as Video from "../video/index.ts";
+import { captureDevice, Device, type DeviceProps } from "./device.ts";
+import { Retry } from "./retry.ts";
+import { ended, type Media, OFF, Phase, type State } from "./types.ts";
 
 /** Signals the camera reads. */
 export type CameraInput = {
-	// Whether to hold the camera open. Defaults to true. When false the track is stopped and `out.source` clears.
+	// Whether to hold the camera open. Defaults to true. When false the track is stopped and `out.state` turns `off`.
 	enabled: Getter<boolean>;
 };
 
@@ -20,13 +20,13 @@ export interface CameraProps extends Inputs<CameraInput> {
 
 /** Signals the camera derives. */
 export type CameraOutput = {
-	// The live camera track, or undefined while disabled or denied.
-	source: Signal<Media | undefined>;
+	// The capture's phase: `prompting` covers the permission prompt and any retry of a failed or lost device.
+	state: Getter<State>;
+	// The live camera track, otherwise undefined.
+	source: Getter<Media | undefined>;
 	// Clockwise turn a landscape picture needs to appear upright on this screen: 90 or 270 while the
 	// screen is portrait, otherwise 0. Feed it to a Video.Capture, which checks the live frames.
-	orientation: Signal<number>;
-	/** A terminal capture failure, cleared when a new capture attempt begins. */
-	error: Signal<Error | undefined>;
+	orientation: Getter<number>;
 };
 
 /** Captures video from a camera, tracking the available devices. */
@@ -52,15 +52,16 @@ export class Camera {
 	 * `facingMode` picks the front or rear camera, unless `device.preferred` names one that is
 	 * actually available: an explicit deviceId wins.
 	 */
-	constraints: Signal<Video.Constraints | undefined>;
+	readonly constraints: Signal<Video.Constraints | undefined>;
 
-	readonly #out: CameraOutput = {
-		source: new Signal<Media | undefined>(undefined),
+	readonly #state = new Phase();
+	readonly #out = {
+		state: this.#state.state,
+		source: this.#state.source,
 		orientation: new Signal(0),
-		error: new Signal<Error | undefined>(undefined),
 	};
 	/** The derived outputs, read-only. */
-	readonly out = readonlys(this.#out);
+	readonly out: Readonlys<CameraOutput> = this.#out;
 
 	#signals = new Effect();
 	#retry = new Retry();
@@ -91,7 +92,7 @@ export class Camera {
 		if (!enabled) {
 			// Being switched off is the app's reset, so a later enable starts with a full budget.
 			this.#retry.refund();
-			this.#out.error.set(undefined);
+			this.#state.set(OFF);
 			return;
 		}
 
@@ -101,26 +102,26 @@ export class Camera {
 		const constraints = effect.get(this.constraints);
 
 		if (!this.#retry.begin(effect, [device, constraints])) {
-			// `failure` is set only when nothing remains, so a backoff stays quiet.
+			// `failure` is set only when nothing remains, so a backoff stays prompting.
 			const failure = this.#retry.spent();
-			if (failure) this.#out.error.set(failure);
+			this.#state.set(failure ? ended(failure) : { kind: "prompting" });
 
 			// Waiting out a backoff, or out of budget entirely, with the same settings. Either way
 			// a change to what is plugged in is new information worth acting on now, so watch the
 			// device list here and not while healthy, where a rerun would restart a working capture
 			// for unrelated device churn.
 			const spent = this.device.out.available.peek();
-			effect.subscribe(this.device.out.available, (available) => {
+			effect.watch(this.device.out.available, (available) => {
 				if (available !== spent) this.#retry.refund();
 			});
 			const permitted = this.device.out.permission.peek();
-			effect.subscribe(this.device.out.permission, (granted) => {
+			effect.watch(this.device.out.permission, (granted) => {
 				if (granted && !permitted) this.#retry.refund();
 			});
 			return;
 		}
 
-		this.#out.error.set(undefined);
+		this.#state.set({ kind: "prompting" });
 
 		// Build final constraints with device selection, defaulting resolution unless overridden.
 		const finalConstraints: MediaTrackConstraints = {
@@ -145,11 +146,10 @@ export class Camera {
 
 			let stream: MediaStream | undefined;
 			try {
-				stream = await effect.race(media);
+				stream = await effect.race([media]);
 			} catch (error) {
-				if (effect.abort.aborted) return;
-				if (this.#retry.rejected(error)) return;
-				this.#out.error.set(error instanceof Error ? error : new Error(String(error)));
+				// Either outcome reruns this effect, which reports a spent budget as `ended`.
+				if (!effect.abort.aborted) this.#retry.rejected(error);
 				return;
 			}
 
@@ -159,7 +159,7 @@ export class Camera {
 			const source = stream.getVideoTracks()[0] as Video.StreamTrack | undefined;
 
 			// getUserMedia resolved, so we have permission even if no track came back.
-			effect.cleanup(this.device.capture(source?.getSettings().deviceId));
+			effect.cleanup(captureDevice(this.device, source?.getSettings().deviceId));
 
 			// A track that arrives dead already fired "ended", so nothing would ever rerun us.
 			if (!source || source.readyState === "ended") {
@@ -168,7 +168,7 @@ export class Camera {
 			}
 
 			this.#retry.succeeded(effect, source);
-			effect.set(this.#out.source, { video: source });
+			this.#state.set({ kind: "live", media: { video: source } });
 		});
 	}
 
@@ -176,6 +176,7 @@ export class Camera {
 	close() {
 		this.#signals.close();
 		this.device.close();
+		this.#state.set(OFF);
 	}
 }
 

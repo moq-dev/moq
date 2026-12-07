@@ -17,16 +17,19 @@ set working-directory := '.'
 qmux_examples := absolute_path(env("CARGO_TARGET_DIR", source_directory() / ".." / "target")) / "debug" / "examples"
 
 harness_browser_tests := '''
+    ./audio-unsupported.browser.ts
     ./capture-idle.browser.ts
     ./capture-channel-count.browser.ts
     ./encoded-preview.browser.ts
     ./harness.browser.ts
     ./net-cleanups.browser.ts
     ./open-gop.browser.ts
+    ./priming.browser.ts
     ./publish-ui.browser.ts
     ./qmux-datagrams.browser.ts
-    ./signals-dom.browser.ts
     ./source-selection.browser.ts
+    ./transcript.browser.ts
+    ./ui-dom.browser.ts
     ./tone.test.ts
     ./src/contract.test.ts
     ./src/resume.test.ts
@@ -47,12 +50,14 @@ default:
 harness:
     ./lib/harness.test.sh
     python3 lib/pulse.test.py
+    python3 lib/growth.test.py
     ./interop/relay-log.test.sh
     python3 interop/staging.test.py
     python3 ../rs/moq-gst/smoke.test.py
     python3 interop/report.test.py
     python3 interop/tone.test.py
     python3 mesh-replay/replay.test.py
+    python3 video-quality/analyze.test.py
     cd .. && bun test {{ replace(harness_compat_tests, "\n", " ") }}
     uv run --no-project python ../sh/js/install.py frozen
     cd interop/clients/js && bash ../../../../sh/local.sh bun test {{ replace(harness_browser_tests, "\n", " ") }}
@@ -75,7 +80,6 @@ interop *args:
         ietf_datagram_interop \
         ietf_track_status_interop \
         ietf_range_updates_interop \
-        padding_interop \
         tracks_interop \
         meta_interop \
         varint_interop \
@@ -102,7 +106,7 @@ wire-compat *args:
 ietf-conformance *args:
     ./ietf-conformance/run.sh "$@"
 
-# moq-quic against pinned QUIC stacks through the QUIC Interop Runner, both roles.
+# kuic against pinned QUIC stacks through the QUIC Interop Runner, both roles.
 # Narrow it with e.g. `--peers quic-go --cases handshake --roles server`.
 [positional-arguments]
 quic-interop *args:
@@ -175,6 +179,17 @@ native-play:
 [positional-arguments]
 audio-quality *args:
     ./audio-quality/run.sh "$@"
+
+# Encodes and transcodes each corpus clip through moq-video and moq-transcode, scores every
+# output frame with VMAF against its source, and grades each row's VMAF floors and GoP pop
+# ceilings in video-quality/budgets.json. Narrow it with `--clips screen --kinds encode`;
+# `--list` prints the rows, and `--enforce --host <host>` fails on a breach, as nightly does.
+# See video-quality/README.md.
+
+# Score encoded and transcoded video against its source with VMAF.
+[positional-arguments]
+video-quality *args:
+    cd {{ quote(invocation_directory()) }} && {{ quote(source_directory() / "video-quality" / "run.sh") }} "$@"
 
 # Measure 22 push-to-talk presses on the browser defaults over an ideal local path.
 push-to-talk:
@@ -268,6 +283,14 @@ ts-controls:
 drain *args:
     ./drain/run.sh {{ args }}
 
+# One steady passthrough broadcast (ffmpeg | import ts --passthrough -> relay -> export ts
+# --passthrough) at 60 groups/s, failing when any process's allocated heap keeps growing after
+# warm-up. Runs lite-07, then lite-06; `--version` picks one. See steady/README.md.
+
+# Memory growth on one steady broadcast.
+steady *args:
+    ./steady/run.sh {{ args }}
+
 # A browser tab reads 300 live tracks of mixed priority through a Rust relay over WebTransport,
 # past its ~100-stream cap: the top priority gets every group and nothing hangs. Runs lite-07 and
 # lite-06 in Chromium and Firefox; `--version` and `--engine` pick one. See stream-credit/README.md.
@@ -282,31 +305,12 @@ video:
     # A desktop display makes software Vulkan request unsupported window surfaces.
     cd video && bash ../../sh/local.sh env -u DISPLAY -u WAYLAND_DISPLAY bun test ./renderer.browser.ts
 
-# Optional publisher max age across Rust/JS sessions through a Rust relay.
-max-age:
+# Rust sessions with JavaScript peers: optional publisher max age, datagram tracks, qmux stream
+# limits over WebSocket, relay fills through a JavaScript relay, and receive credit recovery.
+js-peers:
     uv run --no-project python ../sh/js/install.py frozen
-    bash ../sh/local.sh cargo nextest run --locked -p moq-tokio --test integration -E 'test(/^max_age::/)' --run-ignored all
-
-# Datagram tracks between Rust and JavaScript on lite-07, direct and through a Rust relay.
-datagram-tracks:
-    uv run --no-project python ../sh/js/install.py frozen
-    bash ../sh/local.sh cargo nextest run --locked -p moq-tokio --test integration -E 'test(/^datagram_tracks::/)' --run-ignored only
-
-# JavaScript publisher and reader over WebSocket, through a Rust relay, past qmux's default stream limit.
-stream-limits:
-    uv run --no-project python ../sh/js/install.py frozen
-    bash ../sh/local.sh cargo nextest run --locked -p moq-tokio --test integration -E 'test(/^stream_limits::/)' --run-ignored only
-
-# A JavaScript relay between Rust peers FETCHes upstream what its copy misses, below its start and once evicted, and passes the lite-07 range table.
-relay-fill:
-    uv run --no-project python ../sh/js/install.py frozen
-    bash ../sh/local.sh cargo nextest run --locked -p moq-tokio --test integration -E 'test(/^relay_fill::/)' --run-ignored all
-
-# A JavaScript sender exhausts each native receiver's connection credit, which recovers.
-receive-credit:
-    uv run --no-project python ../sh/js/install.py frozen
-    bash ../sh/local.sh cargo nextest run --locked -p moq-tokio --test integration -E 'test(/^receive_credit::javascript_/)' --run-ignored only
-    bash ../sh/local.sh cargo nextest run --locked -p moq-uring --test integration -E 'test(/^receive_credit::javascript_/)' --run-ignored only
+    bash ../sh/local.sh cargo nextest run --locked --no-fail-fast -p moq-tokio -p moq-uring --test integration --run-ignored only \
+        -E 'test(/^(max_age|datagram_tracks|stream_limits|relay_fill)::/) | test(/^receive_credit::javascript_/)'
 
 # Cross-language subscription termination over in-memory transports.
 bare-fin:
@@ -333,7 +337,7 @@ route-proof:
 route-sweep:
     bash ../sh/local.sh bash route-sweep.sh
 
-# Print the route benchmarks' tables: the multicast bake-off, warmth, and node layers.
+# Print the route benchmarks' tables: the multicast router and warmth.
 route-bench:
     bash ../sh/local.sh bash route-bench.sh
 

@@ -7,6 +7,115 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Implement the finished profile `moq-e2ee-01`, which does not interoperate with `moq-e2ee-00`: keys and names bind the semantic broadcast name and the publisher's `moq_net::Identity`, each group and each run of `2^16` datagram timestamps has its own key, and the credential names its `Profile`.
+- `Epoch` and `Error::Exhausted` are removed; the wrappers take moq-net's names and shapes (`track(name)?.subscribe(..)`, `track::Subscriber`, `Frame.payload`, `abort(err)`), and a datagram consumer counts its rejects in `rejected()` in place of `datagram::Event`.
+
+### Added
+
+- `generation::Producer::{produce, produce_datagrams}` and `generation::Consumer::{consume, consume_datagrams}` are public, protecting a track under a semantic name whatever its wire name.
+
+## [0.0.26](https://github.com/moq-dev/moq/compare/moq-e2ee-v0.0.25...moq-e2ee-v0.0.26) - 2026-11-23
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.0.25](https://github.com/moq-dev/moq/compare/moq-e2ee-v0.0.24...moq-e2ee-v0.0.25) - 2026-11-11
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.0.24](https://github.com/moq-dev/moq/compare/moq-e2ee-v0.0.23...moq-e2ee-v0.0.24) - 2026-11-08
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.0.23](https://github.com/moq-dev/moq/compare/moq-e2ee-v0.0.22...moq-e2ee-v0.0.23) - 2026-11-06
+
+### Other
+
+- release
+- release
+- release
+- release
+- release
+- release
+- release
+- release
+- release
+- release
+- release
+
+## [0.0.22](https://github.com/moq-dev/moq/compare/moq-e2ee-v0.0.21...moq-e2ee-v0.0.22) - 2026-11-05
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.0.21](https://github.com/moq-dev/moq/compare/moq-e2ee-v0.0.20...moq-e2ee-v0.0.21) - 2026-11-03
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.0.20](https://github.com/moq-dev/moq/compare/moq-e2ee-v0.0.19...moq-e2ee-v0.0.20) - 2026-11-03
+
+### Other
+
+- updated the following local packages: kio, moq-net
+
+## [0.0.19](https://github.com/moq-dev/moq/compare/moq-e2ee-v0.0.18...moq-e2ee-v0.0.19) - 2026-10-30
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.0.18](https://github.com/moq-dev/moq/compare/moq-e2ee-v0.0.17...moq-e2ee-v0.0.18) - 2026-10-28
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.0.17](https://github.com/moq-dev/moq/compare/moq-e2ee-v0.0.16...moq-e2ee-v0.0.17) - 2026-10-22
+
+### Other
+
+- updated the following local packages: kio, moq-net
+
+## [0.0.16](https://github.com/moq-dev/moq/compare/moq-e2ee-v0.0.15...moq-e2ee-v0.0.16) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.0.15](https://github.com/moq-dev/moq/compare/moq-e2ee-v0.0.14...moq-e2ee-v0.0.15) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.0.14](https://github.com/moq-dev/moq/compare/moq-e2ee-v0.0.13...moq-e2ee-v0.0.14) - 2026-10-14
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.0.13](https://github.com/moq-dev/moq/compare/moq-e2ee-v0.0.12...moq-e2ee-v0.0.13) - 2026-10-13
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.0.12](https://github.com/moq-dev/moq/compare/moq-e2ee-v0.0.11...moq-e2ee-v0.0.12) - 2026-10-11
+
+### Other
+
+- updated the following local packages: moq-net
+
 ## [0.0.11](https://github.com/moq-dev/moq/compare/moq-e2ee-v0.0.10...moq-e2ee-v0.0.11) - 2026-10-05
 
 ### Other

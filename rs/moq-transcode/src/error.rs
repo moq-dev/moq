@@ -1,7 +1,7 @@
 //! Error type for the transcoder.
 
 /// Errors returned by `moq-transcode`.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
 	/// The source catalog has no rendition the transcoder can decode: it needs
