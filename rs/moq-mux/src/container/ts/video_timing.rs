@@ -43,6 +43,8 @@ pub(crate) struct Clock {
 	avc_ctx: Option<kodecs_h264::Parser>,
 	hevc_ctx: Option<Arc<kodecs_h265::Parser>>,
 	hevc_update: Option<Option<Arc<kodecs_h265::Parser>>>,
+	/// The retained parameter-set revision last offered by [`bootstrap`](Self::bootstrap).
+	bootstrapped: Option<u64>,
 }
 
 impl Clock {
@@ -53,9 +55,13 @@ impl Clock {
 		self.hevc_update = None;
 	}
 
-	/// Whether the clock holds a parser context; one that does not needs the retained parameter sets.
-	pub fn primed(&self) -> bool {
-		self.avc_ctx.is_some() || self.hevc_ctx.is_some()
+	/// Whether to parse the splitter's retained parameter sets, at `revision`, ahead of the next
+	/// access unit. Only a clock without a parser context needs them, and each revision is offered
+	/// once: sets the parser refuses would otherwise be re-parsed for every picture until new ones
+	/// arrive. Sets carried inline in an access unit are always parsed.
+	pub fn bootstrap(&mut self, revision: u64) -> bool {
+		let primed = self.avc_ctx.is_some() || self.hevc_ctx.is_some();
+		!primed && self.bootstrapped.replace(revision) != Some(revision)
 	}
 
 	pub fn commit(&mut self) {
@@ -601,39 +607,75 @@ mod tests {
 		}
 	}
 
+	// libx264's Constrained Baseline 64x64 stream: its SPS, PPS, and the start of its IDR slice.
+	const SPS: [u8; 23] = [
+		0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x04, 0x26, 0xc0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00,
+		0xf0, 0x3c, 0x48, 0x99, 0x20,
+	];
+	const PPS: [u8; 5] = [0x68, 0xcb, 0x83, 0xcb, 0x20];
+	const IDR: [u8; 12] = [0x65, 0x88, 0x84, 0x1d, 0xf1, 0x08, 0x8a, 0xb8, 0x30, 0x21, 0x69, 0xc0];
+
+	fn annexb(nals: &[&[u8]]) -> Vec<u8> {
+		nals.iter().flat_map(|nal| [&[0, 0, 0, 1][..], nal].concat()).collect()
+	}
+
+	fn unit(nals: &[&[u8]]) -> Unit {
+		Unit {
+			data: annexb(nals).into(),
+			pts: Some(Timestamp::from_micros(0).unwrap()),
+			reorder: None,
+			end_sequence: false,
+			_retained: super::super::Retained::new(Arc::default()),
+		}
+	}
+
 	/// Only parameter sets and slices reach the AVC parser, so an SEI with a damaged header
 	/// costs no access unit its clock.
 	#[test]
 	fn avc_skips_a_damaged_sei() {
-		// libx264's Constrained Baseline 64x64 stream: its SPS, PPS, and the start of its IDR slice.
-		const SPS: [u8; 23] = [
-			0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x04, 0x26, 0xc0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00,
-			0xf0, 0x3c, 0x48, 0x99, 0x20,
-		];
-		const PPS: [u8; 5] = [0x68, 0xcb, 0x83, 0xcb, 0x20];
-		const IDR: [u8; 12] = [0x65, 0x88, 0x84, 0x1d, 0xf1, 0x08, 0x8a, 0xb8, 0x30, 0x21, 0x69, 0xc0];
-		let unit = |nals: &[&[u8]], pts: Option<Timestamp>| {
-			let mut data = Vec::new();
-			for nal in nals {
-				data.extend_from_slice(&[0, 0, 0, 1]);
-				data.extend_from_slice(nal);
-			}
-			Unit {
-				data: data.into(),
-				pts,
-				reorder: None,
-				end_sequence: false,
-				_retained: super::super::Retained::new(Arc::default()),
-			}
-		};
-		let pts = Some(Timestamp::from_micros(0).unwrap());
-
 		// An SEI setting forbidden_zero_bit.
 		let mut clock = Clock::default();
 		clock
-			.avc(&unit(&[&SPS, &PPS, &[0x86, 0x05], &IDR], pts), std::iter::empty())
+			.avc(&unit(&[&SPS, &PPS, &[0x86, 0x05], &IDR]), std::iter::empty())
 			.unwrap();
 		assert!(clock.avc_ctx.is_some(), "the damaged SEI dropped the parser");
+	}
+
+	/// A retained set the parser refuses, here a PPS the splitter kept after reading only its id,
+	/// is parsed once per snapshot, not once per picture, and new retained sets are still taken.
+	#[test]
+	fn avc_bootstrap_parses_each_retained_snapshot_once() {
+		// pic_parameter_set_id 1, cut short after its first flags.
+		const TRUNCATED: [u8; 2] = [0x68, 0x4e];
+		let pts = Timestamp::from_micros(0).unwrap();
+		let mut split = crate::codec::h264::Split::new();
+		let decode = |split: &mut crate::codec::h264::Split, nals: &[&[u8]]| {
+			split.decode(&annexb(nals), pts).unwrap();
+			split.flush(pts).unwrap();
+		};
+		decode(&mut split, &[&SPS, &PPS, &TRUNCATED, &IDR]);
+
+		let mut clock = Clock::default();
+		clock
+			.avc(&unit(&[&SPS, &PPS, &TRUNCATED, &IDR]), std::iter::empty())
+			.unwrap();
+		assert!(clock.avc_ctx.is_none(), "the truncated PPS is refused");
+		let mut offered = 0;
+		for _ in 0..4 {
+			if clock.bootstrap(split.revision()) {
+				offered += 1;
+				clock.avc(&unit(&[&IDR]), split.params().nals()).unwrap();
+			}
+		}
+		assert_eq!(offered, 1);
+		assert!(clock.avc_ctx.is_none());
+
+		// A keyframe redefining the PPSs drops the truncated one, and the clock recovers from it.
+		decode(&mut split, &[&PPS, &IDR]);
+		assert!(clock.bootstrap(split.revision()));
+		clock.avc(&unit(&[&IDR]), split.params().nals()).unwrap();
+		assert!(clock.avc_ctx.is_some());
+		assert!(!clock.bootstrap(split.revision() + 1), "a primed clock needs no sets");
 	}
 
 	#[test]

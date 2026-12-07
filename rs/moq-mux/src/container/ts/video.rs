@@ -35,6 +35,18 @@ impl Codec {
 		}
 	}
 
+	/// The H.264 data partition this NAL is, if any.
+	fn partition(self, nal: &[u8]) -> Option<Partition> {
+		match self {
+			Self::Avc => match nal[0] & 31 {
+				2 => Some(Partition::A),
+				3 | 4 => Some(Partition::Rest),
+				_ => None,
+			},
+			Self::Hevc => None,
+		}
+	}
+
 	/// Whether this NAL begins a picture or its leading non-VCL data
 	/// (H.264 7.4.1.2.3, H.265 7.4.2.4.4 and F.7.4.2.4.4), and whether it is a slice.
 	fn boundary(self, nal: &[u8]) -> Result<(bool, bool)> {
@@ -94,6 +106,14 @@ impl Codec {
 	}
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Partition {
+	/// Partition A, which carries the slice header.
+	A,
+	/// Partition B or C, which must follow its partition A (7.4.1.2.4).
+	Rest,
+}
+
 struct Span {
 	len: usize,
 	pts: Option<Timestamp>,
@@ -121,6 +141,8 @@ pub(super) struct Assembly {
 	current: BytesMut,
 	stamp: Option<(Option<Timestamp>, Option<Timestamp>)>,
 	has_slice: bool,
+	/// The open AU holds an H.264 data partition A, which a partition B or C must follow.
+	has_partition_a: bool,
 	ending: bool,
 	retained: Option<Retained>,
 	/// No start code has been seen since a join or a break. ISO 13818-1 doesn't align PES to
@@ -140,6 +162,7 @@ impl Assembly {
 			current: BytesMut::new(),
 			stamp: None,
 			has_slice: false,
+			has_partition_a: false,
 			ending: false,
 			retained: None,
 			acquiring: true,
@@ -284,6 +307,20 @@ impl Assembly {
 			let nal = self.tail.copy_to_bytes(end - start);
 			let consumed = end;
 			self.searched = 0;
+			match self.codec.partition(&nal) {
+				Some(Partition::A) => self.has_partition_a = true,
+				// One whose partition A was lost belongs to no picture this AU holds.
+				Some(Partition::Rest) if !self.has_partition_a => {
+					self.spend(consumed);
+					if self.current.is_empty() {
+						// Its stamp opened no AU.
+						self.stamp = None;
+					}
+					self.account()?;
+					continue;
+				}
+				_ => {}
+			}
 			let (_, slice) = self.codec.boundary(&nal)?;
 			self.has_slice |= slice;
 			let (end, sequence) = self.codec.end(&nal);
@@ -335,6 +372,7 @@ impl Assembly {
 		let (pts, reorder) = self.stamp.take().expect("a picture has a first byte");
 		let data = std::mem::take(&mut self.current).freeze();
 		self.has_slice = false;
+		self.has_partition_a = false;
 		let retained = self
 			.retained
 			.as_mut()
@@ -362,6 +400,7 @@ impl Assembly {
 		self.current = BytesMut::new();
 		self.stamp = None;
 		self.has_slice = false;
+		self.has_partition_a = false;
 		self.ending = false;
 		self.retained = None;
 		self.acquiring = true;
@@ -406,7 +445,7 @@ macro_rules! publish {
 			while let Some(unit) = assembly.next(eof)? {
 				// A clock that lost its parser context takes the retained sets, whether or not this
 				// AU carries sets of its own, or it stays untimed until one does.
-				let params = (!assembly.clock.primed()).then(|| split.params());
+				let params = assembly.clock.bootstrap(split.revision()).then(|| split.params());
 				// No provisional timestamp reaches the producer: the AU's own replaces it below.
 				let provisional = unit.pts.unwrap_or(Timestamp::ZERO);
 				let mut frames = split
@@ -617,6 +656,52 @@ mod tests {
 				[START_CODE.as_ref(), &base, &START_CODE, &reserved].concat()
 			);
 		}
+	}
+
+	/// A partition B or C whose partition A was lost joins no AU, and its PES stamp stays with
+	/// the next AU that opens.
+	#[test]
+	fn avc_orphaned_data_partitions_are_dropped() {
+		let (p, a, b, c, aud) = (
+			[0x41, 0x80, 0x01],
+			[0x62, 0x80, 0x11],
+			[0x63, 0x80, 0x22],
+			[0x64, 0x80, 0x33],
+			[0x09, 0xf0, 0x00],
+		);
+		let annexb = |nals: &[&[u8]]| -> Vec<u8> {
+			nals.iter()
+				.flat_map(|nal| [START_CODE.as_ref(), nal].concat())
+				.collect()
+		};
+		let staging = Arc::default();
+		let mut assembly = Assembly::new(Codec::Avc);
+		for (pts, nals) in [
+			// Leading the stream, then behind an unpartitioned picture, then once an AUD has
+			// opened the next AU.
+			(9_000, &[&b[..], &c][..]),
+			(90_000, &[&p]),
+			(180_000, &[&b, &c]),
+			(270_000, &[&a, &b, &c]),
+			(360_000, &[&aud, &b, &c]),
+			(450_000, &[&a, &b, &c]),
+		] {
+			assembly.push(pending(&staging, &annexb(nals), Some(pts))).unwrap();
+		}
+		let mut units = Vec::new();
+		drain(&mut assembly, true, &mut units);
+		let got: Vec<_> = units
+			.iter()
+			.map(|unit| (unit.pts.unwrap().as_micros().unwrap(), unit.data.to_vec()))
+			.collect();
+		assert_eq!(
+			got,
+			[
+				(1_000_000, annexb(&[&p])),
+				(3_000_000, annexb(&[&a, &b, &c])),
+				(4_000_000, annexb(&[&aud, &a, &b, &c])),
+			]
+		);
 	}
 
 	/// Data partitions B and C open with slice_id, whose 0 sets the bit first_mb_in_slice 0
