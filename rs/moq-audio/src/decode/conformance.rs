@@ -1,4 +1,4 @@
-//! Committed CMAF and MPEG-TS inputs decoded independently by FFmpeg's native AAC and Opus decoders.
+//! Committed CMAF and MPEG-TS inputs decoded independently by FFmpeg's native decoders.
 //!
 //! `test_data/README.md` records generation, reference alignment, and measured tolerances.
 //! This lives under `backend` so every compiled candidate joins without exporting a test API.
@@ -14,12 +14,39 @@ struct Errors {
 	peak: f64,
 }
 
+/// How one backend's output relates to a vector's reference.
+#[derive(Clone, Copy, Debug)]
+struct Bound {
+	errors: Errors,
+	/// Frames this backend's output trails the reference by.
+	lag: usize,
+	/// Leading frames of silence this backend pads where FFmpeg emits decoder warmup.
+	silence: usize,
+}
+
+impl Bound {
+	/// Sample-aligned with the reference from the first frame to the last.
+	const fn exact(errors: Errors) -> Self {
+		Self {
+			errors,
+			lag: 0,
+			silence: 0,
+		}
+	}
+
+	/// Pads `silence` frames and trails the reference by `lag` frames.
+	const fn shifted(errors: Errors, silence: usize, lag: usize) -> Self {
+		Self { errors, lag, silence }
+	}
+}
+
 const fn power(bits: u32) -> f64 {
 	1.0 / (1u64 << bits) as f64
 }
 
 // Each bound is the next binary power above the largest measured reference
-// difference, including the consumer's preroll-trimmed result. See test_data/README.md.
+// difference for its backend, including the consumer's preroll-trimmed result.
+// See test_data/README.md.
 const SYMPHONIA: Errors = Errors {
 	rms: power(24),
 	peak: power(20),
@@ -47,25 +74,66 @@ const MEDIA_FOUNDATION_HE: Errors = Errors {
 /// How a backend handles a vector.
 #[derive(Clone, Copy, Debug)]
 enum Expect {
-	/// Decodes it to within these bounds of the reference.
-	Matches(Errors),
+	/// Decodes it to within this bound of the reference.
+	Matches(Bound),
 	/// Opens it and decodes only the AAC-LC core at half the rate: in-band SBR
 	/// looks like plain LC to a config.
 	Core,
 }
 
+// AudioToolbox is an independent AAC-LC implementation, so it differs from FFmpeg's by
+// more than symphonia's port does, though still about 40 dB below the signal. Its
+// HE-AAC, Dolby, and MP3 decoders agree with FFmpeg's far more closely, and FLAC is
+// lossless, so it must agree exactly. Measured on macOS 26 (Apple silicon).
+const AUDIOTOOLBOX_AAC: Errors = Errors {
+	rms: power(9),
+	peak: power(6),
+};
+const AUDIOTOOLBOX_HE: Errors = Errors {
+	rms: power(19),
+	peak: power(14),
+};
+const AUDIOTOOLBOX_DOLBY: Errors = Errors {
+	rms: power(13),
+	peak: power(10),
+};
+const AUDIOTOOLBOX_MP3: Errors = Errors {
+	rms: power(16),
+	peak: power(15),
+};
+const AUDIOTOOLBOX_FLAC: Errors = Errors { rms: 0.0, peak: 0.0 };
+
 /// Plain AAC-LC mono or stereo, which Media Foundation leaves to symphonia.
-const LC: &[(&str, Expect)] = &[("symphonia", Expect::Matches(SYMPHONIA))];
-/// HE-AAC signaled in its config, which only Media Foundation decodes.
-const HE: &[(&str, Expect)] = &[("mediafoundation", Expect::Matches(MEDIA_FOUNDATION_HE))];
-/// HE-AAC signaled only in band: its config looks like stereo AAC-LC, so symphonia
-/// takes it on every platform and plays the core.
-const HE_IN_BAND: &[(&str, Expect)] = &[("symphonia", Expect::Core)];
+const LC: &[(&str, Expect)] = &[
+	("symphonia", Expect::Matches(Bound::exact(SYMPHONIA))),
+	("audiotoolbox", Expect::Matches(Bound::exact(AUDIOTOOLBOX_AAC))),
+];
+/// Multichannel AAC-LC, which only a platform decoder opens.
+const SURROUND: &[(&str, Expect)] = &[
+	("mediafoundation", Expect::Matches(Bound::exact(MEDIA_FOUNDATION_LC))),
+	("audiotoolbox", Expect::Matches(Bound::exact(AUDIOTOOLBOX_AAC))),
+];
+/// HE-AAC signaled in its config, which only a platform decoder opens. AudioToolbox
+/// pads the 962 frames of SBR delay FFmpeg emits as warmup.
+const HE: &[(&str, Expect)] = &[
+	("mediafoundation", Expect::Matches(Bound::exact(MEDIA_FOUNDATION_HE))),
+	("audiotoolbox", Expect::Matches(Bound::shifted(AUDIOTOOLBOX_HE, 962, 0))),
+];
+/// HE-AAC signaled only in band: its config looks like stereo AAC-LC, so every
+/// backend that takes it plays the core.
+const HE_IN_BAND: &[(&str, Expect)] = &[("symphonia", Expect::Core), ("audiotoolbox", Expect::Core)];
+/// AC-3 and E-AC-3, which AudioToolbox opens. Media Foundation's Dolby decoder is only
+/// probed, since Windows 11's offers passthrough alone.
+const DOLBY: &[(&str, Expect)] = &[(
+	"audiotoolbox",
+	Expect::Matches(Bound::shifted(AUDIOTOOLBOX_DOLBY, 288, 32)),
+)];
 
 #[derive(Clone, Copy)]
 enum Container {
 	Cmaf(&'static [u8]),
 	Ts(&'static [u8]),
+	Flv(&'static [u8]),
 }
 
 struct Vector {
@@ -116,7 +184,7 @@ const VECTORS: &[Vector] = &[
 		reference: include_bytes!("test_data/aac-surround.f32"),
 		rate: 48_000,
 		channels: 6,
-		backends: &[("mediafoundation", Expect::Matches(MEDIA_FOUNDATION_LC))],
+		backends: SURROUND,
 		description: None,
 	},
 	// SBR signaled explicitly up front.
@@ -183,7 +251,7 @@ const VECTORS: &[Vector] = &[
 		reference: include_bytes!("test_data/opus-speech.f32"),
 		rate: 48_000,
 		channels: 1,
-		backends: &[("libopus", Expect::Matches(OPUS))],
+		backends: &[("libopus", Expect::Matches(Bound::exact(OPUS)))],
 		description: None,
 	},
 	Vector {
@@ -192,10 +260,59 @@ const VECTORS: &[Vector] = &[
 		reference: include_bytes!("test_data/opus-surround.f32"),
 		rate: 48_000,
 		channels: 6,
-		backends: &[("libopus", Expect::Matches(OPUS_SURROUND))],
+		backends: &[("libopus", Expect::Matches(Bound::exact(OPUS_SURROUND)))],
+		description: None,
+	},
+	Vector {
+		name: "ac3-surround",
+		container: Container::Ts(include_bytes!("test_data/ac3-surround.ts")),
+		reference: include_bytes!("test_data/ac3-surround.f32"),
+		rate: 48_000,
+		channels: 6,
+		backends: DOLBY,
+		description: None,
+	},
+	Vector {
+		name: "eac3-surround",
+		container: Container::Ts(include_bytes!("test_data/eac3-surround.ts")),
+		reference: include_bytes!("test_data/eac3-surround.f32"),
+		rate: 48_000,
+		channels: 6,
+		backends: DOLBY,
+		description: None,
+	},
+	Vector {
+		name: "mp3-stereo",
+		container: Container::Flv(include_bytes!("test_data/mp3-stereo.flv")),
+		reference: include_bytes!("test_data/mp3-stereo.f32"),
+		rate: 44_100,
+		channels: 2,
+		backends: &[(
+			"audiotoolbox",
+			Expect::Matches(Bound::shifted(AUDIOTOOLBOX_MP3, 529, 0)),
+		)],
+		description: None,
+	},
+	Vector {
+		name: "flac-stereo",
+		container: Container::Cmaf(include_bytes!("test_data/flac-stereo.mp4")),
+		reference: include_bytes!("test_data/flac-stereo.f32"),
+		rate: 48_000,
+		channels: 2,
+		backends: &[("audiotoolbox", Expect::Matches(Bound::exact(AUDIOTOOLBOX_FLAC)))],
 		description: None,
 	},
 ];
+
+impl Container {
+	/// How finely the container stamps packets: FLV counts whole milliseconds.
+	fn resolution(self) -> Duration {
+		match self {
+			Self::Cmaf(_) | Self::Ts(_) => Duration::from_micros(1),
+			Self::Flv(_) => Duration::from_millis(1),
+		}
+	}
+}
 
 impl Vector {
 	/// How `backend` handles this vector, or `None` when it must refuse it.
@@ -204,6 +321,11 @@ impl Vector {
 			.iter()
 			.find(|(name, _)| *name == backend)
 			.map(|(_, expect)| *expect)
+	}
+
+	/// The compiled candidates that advertise `config` and must decode this vector.
+	fn decoders(&self, config: &hang::catalog::AudioConfig) -> impl Iterator<Item = &'static Candidate> {
+		candidates(config).filter(|candidate| self.expect(candidate.name).is_some())
 	}
 }
 
@@ -221,13 +343,25 @@ fn samples(bytes: &[u8]) -> Vec<f32> {
 	words.iter().map(|word| f32::from_le_bytes(*word)).collect()
 }
 
-fn compare(vector: &Vector, name: &str, errors: Errors, got: &[f32]) {
+fn compare(vector: &Vector, name: &str, bound: Bound, got: &[f32]) {
+	let channels = vector.channels as usize;
 	let reference = samples(vector.reference);
 	assert_eq!(got.len(), reference.len(), "{} {name}: sample count", vector.name);
+	let (silence, got) = got.split_at(bound.silence * channels);
+	assert!(
+		silence.iter().all(|&sample| sample == 0.0),
+		"{} {name}: padded warmup is not silent",
+		vector.name
+	);
+	// A lagging backend never returns the reference's last `lag` frames.
+	let reference = &reference[(bound.silence - bound.lag) * channels..];
+	let reference = &reference[..got.len().min(reference.len())];
+	let got = &got[..reference.len()];
+	let errors = bound.errors;
 	let mut square = 0.0f64;
 	let mut peak = 0.0f64;
 	let mut signal = 0.0f64;
-	for (&got, &want) in got.iter().zip(&reference) {
+	for (&got, &want) in got.iter().zip(reference) {
 		assert!(got.is_finite(), "{} {name}: nonfinite sample", vector.name);
 		let error = (got as f64 - want as f64).abs();
 		square += error * error;
@@ -280,6 +414,11 @@ fn import(
 			importer.decode(bytes).unwrap();
 			Box::new(importer.finish().unwrap())
 		}
+		Container::Flv(bytes) => {
+			let mut importer = moq_mux::container::flv::Import::new(broadcast, catalog.reserve());
+			importer.decode(bytes).unwrap();
+			Box::new(importer.finish().unwrap())
+		}
 	};
 	let snapshot = catalog.snapshot();
 	let (name, config) = snapshot.audio.renditions.iter().next().expect("fixture audio");
@@ -316,6 +455,74 @@ async fn packets(vector: &Vector) -> (hang::catalog::AudioConfig, Vec<bytes::Byt
 		}
 	}
 	(config, packets)
+}
+
+/// Each packet readies one output of the same length after a flush or a reset as from a
+/// fresh decoder, so a backend that restarts its codec, as AudioToolbox does on either,
+/// pads its warmup again rather than shifting the timeline.
+#[tokio::test(start_paused = true)]
+async fn restarts_ready_the_same_outputs() {
+	for vector in VECTORS {
+		let (config, packets) = packets(vector).await;
+		for candidate in vector.decoders(&config) {
+			let mut decoder = (candidate.open)(&config).unwrap();
+			// Every output's length, through the flush that ends the pass.
+			let pass = |decoder: &mut Box<dyn Backend>| -> Vec<usize> {
+				let mut lengths = Vec::new();
+				for packet in &packets {
+					decoder.decode(packet).unwrap().unwrap();
+					lengths
+						.extend(std::iter::from_fn(|| decoder.receive().unwrap()).map(|output| output.samples.len()));
+				}
+				decoder.flush().unwrap();
+				lengths.extend(std::iter::from_fn(|| decoder.receive().unwrap()).map(|output| output.samples.len()));
+				lengths
+			};
+			let fresh = pass(&mut decoder);
+			assert_eq!(fresh.len(), packets.len(), "{} {}", vector.name, candidate.name);
+			assert_eq!(
+				pass(&mut decoder),
+				fresh,
+				"{} {}: after flush",
+				vector.name,
+				candidate.name
+			);
+			decoder.decode(&packets[0]).unwrap().unwrap();
+			decoder.reset().unwrap();
+			assert!(
+				decoder.receive().unwrap().is_none(),
+				"{} {}",
+				vector.name,
+				candidate.name
+			);
+			assert_eq!(
+				pass(&mut decoder),
+				fresh,
+				"{} {}: after reset",
+				vector.name,
+				candidate.name
+			);
+		}
+	}
+}
+
+/// A reduced-block E-AC-3 packet is refused alone: the decoder takes the next packet as if
+/// it never came, so `moq play` and OBS drop one packet instead of ending playback.
+#[tokio::test(start_paused = true)]
+async fn reduced_block_eac3_is_a_packet_error() {
+	let vector = VECTORS.iter().find(|vector| vector.name == "eac3-surround").unwrap();
+	let (config, packets) = packets(vector).await;
+	// numblkscod 0 (one block) in byte 4 of the first syncframe, which has bsid 16.
+	let mut reduced = packets[0].to_vec();
+	assert_eq!(reduced[5] >> 3, 16, "the fixture starts with an E-AC-3 syncframe");
+	reduced[4] &= !0b0011_0000;
+	for candidate in vector.decoders(&config) {
+		let mut decoder = (candidate.open)(&config).unwrap();
+		assert!(decoder.decode(&reduced).unwrap().is_err(), "{}", candidate.name);
+		assert!(decoder.receive().unwrap().is_none(), "{}", candidate.name);
+		decoder.decode(&packets[0]).unwrap().unwrap();
+		assert!(decoder.receive().unwrap().is_some(), "{}", candidate.name);
+	}
 }
 
 /// Independent references pin frequency, level, speaker order, packet history, and pre-skip.
@@ -366,7 +573,7 @@ async fn every_backend_matches_independent_reference() {
 			// only after later packets or the flush.
 			let mut outputs = Vec::new();
 			for packet in &packets {
-				decoder.decode(packet).unwrap();
+				decoder.decode(packet).unwrap().unwrap();
 				outputs.extend(std::iter::from_fn(|| decoder.receive().unwrap()));
 			}
 			decoder.flush().unwrap();
@@ -379,8 +586,8 @@ async fn every_backend_matches_independent_reference() {
 				candidate.name
 			);
 
-			let errors = match expect {
-				Expect::Matches(errors) => errors,
+			let bound = match expect {
+				Expect::Matches(bound) => bound,
 				// No reference at the core rate, but every packet decodes to one AAC frame.
 				Expect::Core => {
 					assert!(
@@ -395,7 +602,7 @@ async fn every_backend_matches_independent_reference() {
 				}
 			};
 			let pcm: Vec<f32> = outputs.into_iter().flat_map(|output| output.samples).collect();
-			compare(vector, candidate.name, errors, &pcm[delay..]);
+			compare(vector, candidate.name, bound, &pcm[delay..]);
 		}
 	}
 }
@@ -462,7 +669,7 @@ async fn consumer_preserves_reference_samples_and_timeline() {
 			continue;
 		};
 
-		let Expect::Matches(errors) = expect else {
+		let Expect::Matches(bound) = expect else {
 			continue;
 		};
 		let mut decoder = decode::Consumer::new(&broadcast, &config, name, options).await.unwrap();
@@ -483,7 +690,7 @@ async fn consumer_preserves_reference_samples_and_timeline() {
 					.checked_sub(Duration::try_from(start).unwrap())
 					.expect("monotonic PCM");
 				assert!(
-					actual.abs_diff(elapsed) <= Duration::from_micros(1),
+					actual.abs_diff(elapsed) <= vector.container.resolution(),
 					"{}: {:?} versus {:?}",
 					vector.name,
 					actual,
@@ -494,6 +701,6 @@ async fn consumer_preserves_reference_samples_and_timeline() {
 		}
 		// Decoded from the track's first packet, so no warmup is trimmed.
 		let name = format!("consumer ({})", decoder.name());
-		compare(vector, &name, errors, &pcm);
+		compare(vector, &name, bound, &pcm);
 	}
 }

@@ -56,3 +56,4 @@ implements [spec.md](/quest/m3/agent/spec.md).
 
 - [MoQ agent wire specification and hang catalog extension](/quest/m3/agent/spec.md) - the wire format and catalog extension this implements
 - [Implement the moq-agent Rust crate](/quest/m3/agent/rust.md) - the Rust peer for cross-language interop tests
+- [Players cut an unfinished audio track](/quest/0.22.x-later/player-unfinished-audio.md) - Watch cuts interrupted speech on barge-in

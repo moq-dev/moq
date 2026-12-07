@@ -25,7 +25,7 @@ sidecars). The exporters already write the text-native tracks themselves
 
 Decided 2026-12-02 (maintainer, `/quest-plan`):
 
-- ✅ Because [caption import](/quest/m3/transcribe/caption-import.md) leaves
+- ✅ Because [caption import](/rs/moq-mux/src/container/captions.rs) leaves
   A/53 caption SEI untouched in imported video, passthrough exports keep their
   original in-band captions without re-injection, and SEI insertion runs only
   for caption channels or services missing from the exported video bitstream
@@ -43,7 +43,7 @@ Decided 2026-12-02 (maintainer, `/quest-plan`):
   only WebVTT sidecars until a future 608-to-WebVTT sidecar decoder is added).
 - ✅ Read raw channel/service identity from the typed `TextConfig.channel`
   field (`"CC1"` to `"CC4"`, `"SERVICE1"` to `"SERVICE63"`) added by
-  [caption import](/quest/m3/transcribe/caption-import.md), keeping `label`
+  [caption import](/drafts/draft-lcurley-moq-hang.md), keeping `label`
   strictly for display.
 - ✅ Match passthrough H.264/H.265 video renditions to catalog `cea608` tracks
   by `video.broadcast == text.broadcast` (rejected: adding a source video track
@@ -149,7 +149,7 @@ was written.
 
 This quest adds the SEI NAL writer (with emulation-prevention escaping) in
 `rs/moq-mux/src/codec/annexb.rs` and the A/53 `GA94` `cc_data` packer in the
-codec layer (since [caption import](/quest/m3/transcribe/caption-import.md) is
+codec layer (since [caption import](/rs/moq-mux/src/codec/cea608.rs) is
 read-only), and invokes it before framing each H.264/H.265 access unit in the
 push container exporters: `rs/moq-mux/src/container/fmp4/export.rs`,
 `rs/moq-mux/src/container/ts/export.rs`,
@@ -205,7 +205,3 @@ renditions.
   ABR switching keeps working. Omit caption `Accessibility` on AV1/VP9 sets.
 
 Public API: none beyond the exporters' output. Wire: none.
-
-## Required
-
-- [Extract CEA-608 captions as text tracks](/quest/m3/transcribe/caption-import.md) - defines `format: "cea608"`, `TextConfig.channel`, and the read-only A/53 parser

@@ -45,7 +45,7 @@ use windows::Win32::System::Com::{CO_MTA_USAGE_COOKIE, CoDecrementMTAUsage, CoIn
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::core::{GUID, HRESULT, Interface, PCSTR, s, w};
 
-use super::Backend;
+use super::{Backend, Rejected, Submitted};
 use crate::decode::Decoded;
 use crate::{Activity, Error, Layout, aac};
 
@@ -55,12 +55,21 @@ pub(super) const NAME: &str = "mediafoundation";
 /// AC-3, E-AC-3, and the AAC [`aac::needs_platform`] names.
 pub(super) fn supports(catalog: &AudioConfig) -> bool {
 	match &catalog.codec {
-		AudioCodec::AAC(codec) => {
-			aac::config(catalog, codec.profile).is_ok_and(|(_, config)| aac::needs_platform(&config))
-		}
+		AudioCodec::AAC(codec) => description(catalog, codec.profile).is_ok_and(|asc| aac::needs_platform(&asc.config)),
 		AudioCodec::Ac3 | AudioCodec::Ec3 => true,
 		_ => false,
 	}
+}
+
+/// The AAC config to open, refusing a catalog without a description unless it is AAC-LC:
+/// ADTS declares only the LC core, and a synthesized SBR config is unverified here.
+fn description(catalog: &AudioConfig, profile: u8) -> Result<aac::Description, Error> {
+	if catalog.description.is_none() && profile != aac::PROFILE_LC {
+		return Err(Error::Unsupported(format!(
+			"Media Foundation needs an AudioSpecificConfig for mp4a.40.{profile}"
+		)));
+	}
+	aac::description(catalog, profile)
 }
 
 /// The most PCM one packet decodes to, in frames, for an MFT that reports no
@@ -72,8 +81,8 @@ pub(super) struct MediaFoundation {
 	sample_rate: u32,
 	layout: Layout,
 	format: Format,
-	/// The config ADTS headers must agree with, when the packets carry them.
-	adts: Option<moq_mux::codec::aac::Config>,
+	/// AAC only: the config the packets' ADTS headers, when they carry them, must agree with.
+	aac: Option<aac::Description>,
 	/// The output buffer to hand the MFT, which allocates none of its own.
 	output_size: u32,
 	/// The input sample count, stamped on each sample to keep them in order.
@@ -138,7 +147,7 @@ impl MediaFoundation {
 			sample_rate: output.sample_rate,
 			layout: output.layout,
 			format: output.format,
-			adts: input.adts,
+			aac: input.aac,
 			output_size,
 			submitted: 0,
 			discontinuity: false,
@@ -148,13 +157,7 @@ impl MediaFoundation {
 		}))
 	}
 
-	fn sample(&self, packet: &[u8]) -> Result<IMFSample, Error> {
-		let len = u32::try_from(packet.len()).map_err(|_| {
-			Error::Decode(format!(
-				"{} byte packet exceeds a Media Foundation buffer",
-				packet.len()
-			))
-		})?;
+	fn sample(&self, packet: &[u8], len: u32) -> Result<IMFSample, Error> {
 		let mfplat = self.runtime.mfplat;
 		let buffer = mfplat
 			.create_memory_buffer(len)
@@ -238,16 +241,25 @@ impl MediaFoundation {
 }
 
 impl Backend for MediaFoundation {
-	fn decode(&mut self, packet: &[u8]) -> Result<(), Error> {
-		let payload = match &self.adts {
-			Some(config) => aac::adts_payload(packet, config)?,
+	fn decode(&mut self, packet: &[u8]) -> Result<Submitted, Error> {
+		let payload = match &self.aac {
+			Some(description) => match description.payload(packet) {
+				Ok(payload) => payload,
+				Err(rejected) => return Ok(Err(rejected)),
+			},
 			None => packet,
 		};
 		if payload.is_empty() {
-			return Err(Error::Decode("Media Foundation decodes no empty packet".into()));
+			return Ok(Err(Rejected::decode("Media Foundation decodes no empty packet")));
 		}
+		let Ok(len) = u32::try_from(payload.len()) else {
+			return Ok(Err(Rejected::decode(format!(
+				"{} byte packet exceeds a Media Foundation buffer",
+				payload.len()
+			))));
+		};
 
-		let sample = self.sample(payload)?;
+		let sample = self.sample(payload, len)?;
 		loop {
 			match unsafe { self.transform.ProcessInput(0, &sample, 0) } {
 				Ok(()) => break,
@@ -259,13 +271,13 @@ impl Backend for MediaFoundation {
 						));
 					}
 				}
-				Err(err) => return Err(Error::Decode(format!("Media Foundation ProcessInput: {err}"))),
+				Err(err) => return Ok(Err(Rejected::decode(format!("Media Foundation ProcessInput: {err}")))),
 			}
 		}
 		self.discontinuity = false;
 		self.submitted += 1;
 		self.drain()?;
-		Ok(())
+		Ok(Ok(()))
 	}
 
 	fn receive(&mut self) -> Result<Option<Decoded>, Error> {
@@ -320,8 +332,8 @@ struct Input {
 	channels: u32,
 	/// `MF_MT_USER_DATA`, where the codec takes out-of-band config.
 	user_data: Option<Vec<u8>>,
-	/// AAC only: the config ADTS headers must agree with.
-	adts: Option<moq_mux::codec::aac::Config>,
+	/// AAC only: the config the packets' ADTS headers, when they carry them, must agree with.
+	aac: Option<aac::Description>,
 }
 
 impl Input {
@@ -338,16 +350,16 @@ impl Input {
 				sample_rate: catalog.sample_rate,
 				channels: catalog.channel_count,
 				user_data: None,
-				adts: None,
+				aac: None,
 			})
 		};
 
 		match &catalog.codec {
 			AudioCodec::AAC(codec) => {
-				let (description, config) = aac::config(catalog, codec.profile)?;
+				let asc = description(catalog, codec.profile)?;
 				// Refused before Media Foundation loads, so a track symphonia decodes never
 				// touches `mfplat.dll`.
-				if !aac::needs_platform(&config) {
+				if !aac::needs_platform(&asc.config) {
 					return Err(Error::Unsupported(
 						"Media Foundation decodes only HE-AAC and multichannel AAC; symphonia decodes mono and stereo AAC-LC".into(),
 					));
@@ -357,13 +369,13 @@ impl Input {
 				// core alone however the extension is signaled, so its input type always
 				// agrees with the config: the rate and layout it decodes to are the
 				// output type's.
-				let (description, input) = match aac::core(&description) {
+				let (description, input) = match aac::core(&asc.bytes) {
 					Some(core) => {
 						let parsed = moq_mux::codec::aac::Config::parse(&mut core.as_slice())
 							.map_err(|err| Error::Unsupported(format!("invalid AAC description: {err}")))?;
 						(core.to_vec(), parsed)
 					}
-					None => (description.to_vec(), config.clone()),
+					None => (asc.bytes.to_vec(), asc.config.clone()),
 				};
 				// HEAACWAVEINFO past its WAVEFORMATEX, then the AudioSpecificConfig:
 				// raw payloads (0), and no profile-level indication (0xFE).
@@ -374,7 +386,7 @@ impl Input {
 					sample_rate: input.sample_rate,
 					channels: input.channel_count,
 					user_data: Some(user_data),
-					adts: aac::adts(catalog).then_some(config),
+					aac: Some(asc),
 				})
 			}
 			AudioCodec::Ac3 => shape(MFAudioFormat_Dolby_AC3),
