@@ -13,6 +13,7 @@ import {
 	type Negotiated,
 } from "./publish_namespace.ts";
 import { type IetfVersion, isDraft23 } from "./version.ts";
+import { tokenIntoRequest } from "./token.ts";
 
 // SUBSCRIBE_NAMESPACE message (type 0x50).
 export class SubscribeNamespace {
@@ -23,14 +24,19 @@ export class SubscribeNamespace {
 	/** MoQ Hidden: also advertise hidden namespaces. Only sent to a peer that declared it. */
 	hidden: boolean;
 
+	/** The AUTHORIZATION TOKEN to send, the session credential. Decoding leaves it unset. */
+	token?: Uint8Array;
+
 	constructor({
 		namespace,
 		requestId,
 		hidden = false,
-	}: { namespace: Path.Valid; requestId: bigint; hidden?: boolean }) {
+		token,
+	}: { namespace: Path.Valid; requestId: bigint; hidden?: boolean; token?: Uint8Array }) {
 		this.namespace = namespace;
 		this.requestId = requestId;
 		this.hidden = hidden;
+		this.token = token;
 	}
 
 	async #encode(w: Writer, version: IetfVersion): Promise<void> {
@@ -38,6 +44,7 @@ export class SubscribeNamespace {
 		await Namespace.encode(w, this.namespace);
 		const params = new Parameters();
 		params.hidden = this.hidden;
+		if (this.token) tokenIntoRequest(params, this.token);
 		await params.encode(w, version);
 	}
 

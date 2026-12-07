@@ -253,6 +253,11 @@ export class Parameters {
 		this.#repeated.set(id, values);
 	}
 
+	/** Every AUTHORIZATION TOKEN the decoded block carried. */
+	get tokens(): readonly Token[] {
+		return this.#tokens;
+	}
+
 	/**
 	 * Whether the message carried a Range Filter. We advertise no MAX_FILTER_RANGES, so a
 	 * request with one is refused rather than served unfiltered.

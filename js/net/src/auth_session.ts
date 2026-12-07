@@ -349,6 +349,17 @@ export function ending(handle: Handle): Getter<Error | undefined> {
 }
 
 /**
+ * A token change: each active moq-transport session built on `handle` carries `token` as its
+ * session credential from here, unless its dial's URL brought its own.
+ *
+ * @internal
+ */
+export function renewCarried(handle: Handle, token: string | undefined) {
+	const bytes = token === undefined ? undefined : new TextEncoder().encode(token);
+	for (const session of stateOf(handle).sessions) session.renew(bytes);
+}
+
+/**
  * The tokens this side presents and the grant they earn, across every session built on it.
  *
  * A session made without one creates its own, returned by `Session.auth`, which ends with
@@ -662,6 +673,10 @@ export class AuthSession {
 	#accepted = new Signal(false);
 	#silent: boolean;
 	#closed = false;
+	// The session credential this side's moq-transport requests carry, and whether the dial's
+	// URL brought it, which a token change leaves.
+	#carried = new Signal<Uint8Array | undefined>(undefined);
+	#pinned = false;
 
 	// Whoever answers the peer's tokens is decided once, after the task that established
 	// the session: an app that calls requests() as soon as connect/accept resolves always
@@ -688,6 +703,28 @@ export class AuthSession {
 		// grant without waiting on the app.
 		if (wire) this.#present(wire, new Presented(new Uint8Array(), true));
 		for (const token of [...this.#state.tokens]) this.offer(token);
+	}
+
+	/** The session credential each of this side's moq-transport requests carries, if any. */
+	get sessionCredential(): Getter<Uint8Array | undefined> {
+		return this.#carried;
+	}
+
+	/**
+	 * Carry `token` on this session's moq-transport requests: the one SETUP carried, or a
+	 * `pinned` one the dial's URL brought, which a token change leaves.
+	 */
+	carry(token: Uint8Array | undefined, pinned: boolean): void {
+		if (!this.#requests) return;
+		this.#carried.set(token?.length ? token : undefined);
+		this.#pinned = pinned;
+	}
+
+	/** A token change: an active session carries `token` from here, unless its URL pinned its own. */
+	renew(token: Uint8Array | undefined): void {
+		if (!this.#requests || this.#pinned || !this.active) return;
+		if (sameBytes(this.#carried.peek(), token)) return;
+		this.#carried.set(token?.length ? token : undefined);
 	}
 
 	/** Whether the session still takes new work: open, neither closing nor past a GOAWAY. */
@@ -1228,4 +1265,9 @@ export async function enforceGrant({
 		dispose();
 		if (why === "closed") return;
 	}
+}
+
+function sameBytes(a: Uint8Array | undefined, b: Uint8Array | undefined): boolean {
+	if (a === undefined || b === undefined) return a === b;
+	return a.length === b.length && a.every((byte, i) => byte === b[i]);
 }

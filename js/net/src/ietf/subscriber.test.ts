@@ -3,6 +3,7 @@ import { Duration, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Once } from "@moq/signals";
 import type * as announce from "../announced.ts";
+import { AuthSession } from "../auth_session.ts";
 import { ProtocolViolation, StreamCode, Stream as StreamError, TimestampMismatch } from "../error.ts";
 import { type Hop, toHop, UNKNOWN_HOP } from "../hop.ts";
 import { hooks } from "../internal.ts";
@@ -22,6 +23,8 @@ import { type GroupFlags, Group as GroupMessage } from "./object.ts";
 import { Parameters } from "./parameters.ts";
 import type { Properties } from "./properties.ts";
 import { PublishNamespace, PublishNamespaceUpdate } from "./publish_namespace.ts";
+import * as Message from "./message.ts";
+import * as Namespace from "./namespace.ts";
 import { RequestError, RequestOk } from "./request.ts";
 import { NativeSession } from "./session.ts";
 import { Subscribe, SubscribeOk, SubscribeUpdate } from "./subscribe.ts";
@@ -751,6 +754,85 @@ async function subscribeTrack({
 
 	return { subscriber, track: consumer, pair };
 }
+
+/** The session credential `params` carry, as text. */
+function carried(params: Parameters): string | undefined {
+	const [token] = params.tokens;
+	return token === undefined ? undefined : new TextDecoder().decode(token.value);
+}
+
+/**
+ * A subscription carries the session credential on its SUBSCRIBE, and once the credential
+ * changes, REQUEST_UPDATE carries the new one: a previous-release acceptor renews only the
+ * request a token arrives on.
+ */
+test("a subscription carries and renews the session credential", async () => {
+	for (const version of VERSIONS) {
+		const pair = createMockTransportPair(ALPN.DRAFT_18);
+		const session = new NativeSession(pair.server, version, true);
+		const auth = new AuthSession({ requests: true, peerGrant: { publish: new Path.Prefixes(), subscribe: new Path.Prefixes() } });
+		auth.carry(new TextEncoder().encode("first"), false);
+		const subscriber = new Subscriber({ session, auth });
+		const consumer = subscriber.consume(Path.from("room")).track("video").subscribe();
+
+		const peer = await nextStream(pair.client, version);
+		expect(await peer.reader.u53()).toBe(Subscribe.id);
+		const subscribe = await Message.decode(peer.reader, async (r) => {
+			await r.u62();
+			await Namespace.decodeTrack(r);
+			return Parameters.decode(r, version, "subscribe");
+		});
+		expect(carried(subscribe)).toBe("first");
+		await peer.writer.u53(SubscribeOk.id);
+		await new SubscribeOk({ trackAlias: ALIAS }).encode(peer.writer, version);
+
+		auth.renew(new TextEncoder().encode("second"));
+		expect(await peer.reader.u53()).toBe(SubscribeUpdate.id);
+		const update = await SubscribeUpdate.decode(peer.reader, version);
+		expect(carried(update.parameters)).toBe("second");
+		expect(update.parameters.subscriberPriority).toBeUndefined();
+
+		consumer.close();
+		auth.close();
+	}
+});
+
+/** A SUBSCRIBE_NAMESPACE carries the session credential, and renews it as a subscription does. */
+test("a SUBSCRIBE_NAMESPACE carries and renews the session credential", async () => {
+	for (const version of VERSIONS) {
+		const pair = createMockTransportPair(ALPN.DRAFT_18);
+		const session = new NativeSession(pair.server, version, true);
+		const auth = new AuthSession({ requests: true, peerGrant: { publish: new Path.Prefixes(), subscribe: new Path.Prefixes() } });
+		auth.carry(new TextEncoder().encode("first"), false);
+		const subscriber = new Subscriber({ session, auth });
+		const announced = subscriber.routes();
+
+		const peer = await nextStream(pair.client, version);
+		expect(await peer.reader.u53()).toBe(SubscribeNamespace.id);
+		const request = await Message.decode(peer.reader, async (r) => {
+			await r.u62();
+			await Namespace.decode(r);
+			return Parameters.decode(r, version, "subscribe-namespace");
+		});
+		expect(carried(request)).toBe("first");
+		await peer.writer.u53(RequestOk.id);
+		await new RequestOk({}).encode(peer.writer, version);
+
+		auth.renew(new TextEncoder().encode("second"));
+		expect(await peer.reader.u53()).toBe(SubscribeUpdate.id);
+		const update = await SubscribeUpdate.decode(peer.reader, version);
+		expect(carried(update.parameters)).toBe("second");
+		// The answer is read in place of an entry.
+		await peer.writer.u53(RequestOk.id);
+		await new RequestOk({}).encode(peer.writer, version);
+		await peer.writer.u53(SubscribeNamespaceEntry.id);
+		await new SubscribeNamespaceEntry({ suffix: Path.from("x") }).encode(peer.writer, version);
+		expect(await announced.next()).toMatchObject({ prefix: Path.from("x"), kind: "start" });
+
+		announced.close();
+		auth.close();
+	}
+});
 
 // A refusal already ended the request: a reset back would tell the publisher we failed. The
 // track fails with what the refusal asked for, so a relay can pass its Retry Interval on.
