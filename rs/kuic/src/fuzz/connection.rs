@@ -16,10 +16,14 @@ use std::{
 use arbitrary::{Arbitrary, Unstructured};
 use bytes::{Buf, Bytes, BytesMut};
 
+mod extensions;
+
+pub(super) use extensions::PREFIX as EXTENSIONS;
+
 use super::plaintext::{Clear, Plaintext, TAG_LEN};
 use crate::{
-	Dir, Duration, Instant, Limits, Side, StreamId,
-	connection::Connection,
+	Dir, Duration, EcnCodepoint, Instant, Limits, Side, StreamId, Transmit,
+	connection::{Connection, send},
 	endpoint::{self, ConnectionHandle, DatagramEvent, Dial, Endpoint, Received},
 	frame::{self, Frame},
 	packet::{FixedLengthConnectionIdParser, PartialDecode},
@@ -45,9 +49,13 @@ const RECEIVE_WINDOW: u32 = 4 * MAX_WRITE as u32;
 
 /// Both sides' transport: a receive window a few writes fill, so leases that wait spend it and
 /// the stuck-window eviction runs.
-fn transport() -> transport::Config {
+fn transport(extensions: bool) -> transport::Config {
 	let mut transport = transport::Config::default();
 	transport.limits.receive_window = NonZeroU64::new(RECEIVE_WINDOW.into());
+	if extensions {
+		transport.ack_frequency = Some(Default::default());
+		transport.receive_timestamps = std::num::NonZeroU32::new(16);
+	}
 	transport
 }
 
@@ -188,6 +196,8 @@ struct Sent {
 #[derive(Clone)]
 struct Inbound {
 	data: BytesMut,
+	remote: SocketAddr,
+	ecn: Option<EcnCodepoint>,
 	/// The first byte a tamper op may have changed, tainting it once the connection takes it.
 	tampered: Option<usize>,
 }
@@ -204,6 +214,7 @@ struct Peer {
 	send: Vec<StreamId>,
 	/// Streams this side reads: accepted, or opened here bidirectional.
 	recv: Vec<StreamId>,
+	groups: Vec<send::Group>,
 	/// How far each stream has been read, in order.
 	read: HashMap<StreamId, u64>,
 	/// The length of each datagram this side sent, indexed by the sequence number it carries.
@@ -218,10 +229,10 @@ struct Peer {
 }
 
 impl Peer {
-	fn new(side: Side, port: u16) -> Self {
+	fn new(side: Side, port: u16, extensions: bool) -> Self {
 		let server = side.is_server().then(|| {
 			let mut config = Plaintext::server();
-			config.transport = transport();
+			config.transport = transport(extensions);
 			config
 		});
 		// A fixed seed per side keeps connection IDs and packet number skips stable across
@@ -240,6 +251,7 @@ impl Peer {
 			inbound: VecDeque::new(),
 			send: Vec::new(),
 			recv: Vec::new(),
+			groups: Vec::new(),
 			read: HashMap::new(),
 			datagrams_sent: Vec::new(),
 			datagrams_received: HashSet::new(),
@@ -324,18 +336,22 @@ struct Wire {
 
 impl Wire {
 	/// Queue what `from` transmitted toward `to`'s side, split into its datagrams.
-	fn send(&mut self, now: Instant, from: SocketAddr, to: &mut Peer, data: &[u8], segment_size: Option<usize>) {
-		for datagram in data.chunks(segment_size.unwrap_or(data.len()).max(1)) {
-			if let Err(violation) = self.rules.sent(now, from, to.addr, datagram) {
+	fn send(&mut self, now: Instant, from: SocketAddr, to: &mut Peer, data: &[u8], transmit: Transmit) {
+		for datagram in data.chunks(transmit.segment_size.unwrap_or(data.len()).max(1)) {
+			if let Err(violation) = self.rules.sent(now, from, transmit.remote, datagram) {
 				panic!("{violation}");
 			}
 			if let Some(capture) = &mut self.capture {
 				capture.push(datagram.to_vec());
 			}
-			to.inbound.push_back(Inbound {
-				data: BytesMut::from(datagram),
-				tampered: None,
-			});
+			if to.addr == transmit.remote {
+				to.inbound.push_back(Inbound {
+					data: BytesMut::from(datagram),
+					remote: from,
+					ecn: None,
+					tampered: None,
+				});
+			}
 		}
 	}
 }
@@ -343,10 +359,14 @@ impl Wire {
 impl Pair {
 	/// A client and server with a connection mid-handshake.
 	fn new() -> Self {
+		Self::with_extensions(false)
+	}
+
+	fn with_extensions(extensions: bool) -> Self {
 		let mut pair = Self {
 			now: Instant::ZERO.saturating_add(Duration::from_secs(1)),
-			client: Peer::new(Side::Client, 4433),
-			server: Peer::new(Side::Server, 4434),
+			client: Peer::new(Side::Client, 4433, extensions),
+			server: Peer::new(Side::Server, 4434, extensions),
 			sent: HashMap::new(),
 			wire: Wire {
 				capture: None,
@@ -355,7 +375,7 @@ impl Pair {
 		};
 
 		let mut config = Plaintext::client();
-		config.transport = transport();
+		config.transport = transport(extensions);
 		let (ch, conn) = pair
 			.client
 			.endpoint
@@ -443,20 +463,26 @@ impl Pair {
 		let (peer, other, wire) = self.split(side);
 		let mut buf = Vec::new();
 		for _ in 0..count {
-			let Some(Inbound { data, tampered }) = peer.inbound.pop_front() else {
+			let Some(Inbound {
+				data,
+				remote,
+				ecn,
+				tampered,
+			}) = peer.inbound.pop_front()
+			else {
 				break;
 			};
-			wire.rules.received(now, other.addr, peer.addr, &data);
+			wire.rules.received(now, remote, peer.addr, &data);
 			// Only what the connection takes can deliver frames; the endpoint drops the rest.
 			let tampered = tampered.map(|from| (data.clone(), from));
 			let event = peer.endpoint.handle(
 				now,
 				Received {
-					remote: other.addr,
+					remote,
 					local_ip: None,
-					ecn: None,
+					ecn,
 					data,
-					arrival: None,
+					arrival: Some(now),
 				},
 				&mut buf,
 			);
@@ -482,7 +508,7 @@ impl Pair {
 				}
 				Some(DatagramEvent::Response(transmit)) => {
 					let data = &buf[..transmit.size];
-					wire.send(now, peer.addr, other, data, transmit.segment_size);
+					wire.send(now, peer.addr, other, data, transmit);
 				}
 				None => {}
 			}
@@ -516,7 +542,7 @@ impl Pair {
 			}
 			while let Some(transmit) = conn.transmit(now, MAX_DATAGRAMS, &mut buf) {
 				progress = true;
-				wire.send(now, from, other, &buf[..transmit.size], transmit.segment_size);
+				wire.send(now, from, other, &buf[..transmit.size], transmit);
 				buf.clear();
 			}
 			if !progress {
@@ -629,13 +655,13 @@ impl Pair {
 				let (peer, sent) = self.writer(who);
 				if let Some(id) = pick(&peer.recv, stream) {
 					let want = if id.index() % 2 == 1 { max.into() } else { 1 };
-					lease(peer, sent, id, want, max.into());
+					lease(peer, sent, id, LeaseRead::release(want, max.into()));
 				}
 			}
 			Op::Release { who } => {
 				let (peer, sent) = self.writer(who);
 				for id in peer.recv.clone() {
-					lease(peer, sent, id, 1, usize::MAX);
+					lease(peer, sent, id, LeaseRead::release(1, usize::MAX));
 				}
 			}
 			Op::Stop { who, stream, code } => {
@@ -674,32 +700,7 @@ impl Pair {
 					conn.set_limits(limits).unwrap();
 				}
 			}
-			Op::Datagram { who, len, priority } => {
-				let peer = self.peer(who);
-				let seq = peer.datagrams_sent.len() as u64;
-				let Some(conn) = peer.conn() else {
-					return;
-				};
-				let data: Bytes = seq
-					.to_le_bytes()
-					.into_iter()
-					.chain((0..len).map(|i| datagram_byte(seq, i.into())))
-					.collect();
-				let size = data.len();
-				if conn
-					.datagrams()
-					.send(
-						data,
-						crate::send::Options {
-							group: None,
-							priority: priority.into(),
-						},
-					)
-					.is_ok()
-				{
-					peer.datagrams_sent.push(size);
-				}
-			}
+			Op::Datagram { who, len, priority } => self.datagram(who, len, priority, None),
 			Op::Ping { who } => {
 				if let Some(conn) = self.peer(who).conn() {
 					conn.ping();
@@ -742,8 +743,14 @@ impl Pair {
 				}
 			}
 			Op::Inject { to, data } => {
+				let remote = match to {
+					Who::Client => self.server.addr,
+					Who::Server => self.client.addr,
+				};
 				self.peer(to).inbound.push_back(Inbound {
 					data: BytesMut::from(&data[..]),
+					remote,
+					ecn: None,
 					tampered: Some(0),
 				});
 			}
@@ -776,6 +783,42 @@ impl Pair {
 		}
 	}
 
+	fn datagram(&mut self, who: Who, len: u16, priority: i8, group: Option<u8>) {
+		let peer = self.peer(who);
+		let Some((_, conn)) = &mut peer.conn else {
+			return;
+		};
+		let group = match group {
+			Some(index) => {
+				let Some(group) = select(&peer.groups, index) else {
+					return;
+				};
+				Some(group)
+			}
+			None => None,
+		};
+		let seq = peer.datagrams_sent.len() as u64;
+		let data: Bytes = seq
+			.to_le_bytes()
+			.into_iter()
+			.chain((0..len).map(|i| datagram_byte(seq, i.into())))
+			.collect();
+		let size = data.len();
+		if conn
+			.datagrams()
+			.send(
+				data,
+				send::Options {
+					group,
+					priority: priority.into(),
+				},
+			)
+			.is_ok()
+		{
+			peer.datagrams_sent.push(size);
+		}
+	}
+
 	/// Run out the network and every stream, accepting what is pending, and check all of it.
 	fn drain(&mut self) {
 		for _ in 0..ROUNDS {
@@ -787,7 +830,7 @@ impl Pair {
 					}
 				}
 				for id in peer.recv.clone() {
-					lease(peer, &self.sent, id, 1, usize::MAX);
+					lease(peer, &self.sent, id, LeaseRead::release(1, usize::MAX));
 				}
 			}
 			self.tick();
@@ -801,7 +844,11 @@ fn dir(uni: bool) -> Dir {
 }
 
 fn pick(streams: &[StreamId], index: u8) -> Option<StreamId> {
-	(!streams.is_empty()).then(|| streams[index as usize % streams.len()])
+	select(streams, index).copied()
+}
+
+fn select<T>(items: &[T], index: u8) -> Option<&T> {
+	(!items.is_empty()).then(|| &items[usize::from(index) % items.len()])
 }
 
 fn send_stream(peer: &mut Peer, index: u8) -> Option<(StreamId, &mut Connection)> {
@@ -809,16 +856,34 @@ fn send_stream(peer: &mut Peer, index: u8) -> Option<(StreamId, &mut Connection)
 	Some((id, peer.conn()?))
 }
 
+struct LeaseRead {
+	want: usize,
+	max: usize,
+	window: Option<u16>,
+	restore: bool,
+}
+
+impl LeaseRead {
+	fn release(want: usize, max: usize) -> Self {
+		Self {
+			want,
+			max,
+			window: None,
+			restore: false,
+		}
+	}
+}
+
 /// Lease a stream once `want` bytes arrived, then consume up to `max` bytes of it, checking each
 /// against what was sent unless a tampered packet carried data for it. An evicted stream is
 /// stopped, as moq-net does.
-fn lease(peer: &mut Peer, sent: &HashMap<(Side, StreamId), Sent>, id: StreamId, want: usize, max: usize) {
+fn lease(peer: &mut Peer, sent: &HashMap<(Side, StreamId), Sent>, id: StreamId, read: LeaseRead) {
 	let writer = !peer.side;
 	let forged = peer.forged_streams.contains(&id);
 	let Some((_, conn)) = &mut peer.conn else {
 		return;
 	};
-	let mut lease = match conn.recv_stream(id).try_lease(want) {
+	let mut lease = match conn.recv_stream(id).try_lease(read.want) {
 		Poll::Ready(Ok(lease)) => lease,
 		Poll::Ready(Err(recv::Error::Evicted)) => {
 			conn.recv_stream(id)
@@ -827,7 +892,7 @@ fn lease(peer: &mut Peer, sent: &HashMap<(Side, StreamId), Sent>, id: StreamId, 
 			return;
 		}
 		// Nothing was left before the reset, so the read freed the stream.
-		Poll::Ready(Err(recv::Error::Reset(_))) if want == 1 => {
+		Poll::Ready(Err(recv::Error::Reset(_))) if read.want == 1 => {
 			assert_eq!(conn.recv_stream(id).received_reset(), Err(recv::Error::Closed));
 			return;
 		}
@@ -835,7 +900,7 @@ fn lease(peer: &mut Peer, sent: &HashMap<(Side, StreamId), Sent>, id: StreamId, 
 		_ => return,
 	};
 	let offset = peer.read.entry(id).or_default();
-	let n = max.min(lease.remaining());
+	let n = read.max.min(lease.remaining());
 	if !forged {
 		let written = sent.get(&(writer, id)).map_or(0, |sent| sent.len);
 		assert!(
@@ -853,7 +918,14 @@ fn lease(peer: &mut Peer, sent: &HashMap<(Side, StreamId), Sent>, id: StreamId, 
 		assert!(sent.fin, "finished a stream never finished");
 		assert_eq!(sent.len, *offset, "finished before all data arrived");
 	}
-	conn.recv_stream(id).release(lease);
+	if let Some(window) = read.window {
+		lease.set_window(window.into());
+	}
+	if read.restore {
+		conn.recv_stream(id).restore(lease);
+	} else {
+		conn.recv_stream(id).release(lease);
+	}
 }
 
 /// The byte a writer puts at `offset` of a stream, unique enough to catch misplaced data.
@@ -890,17 +962,30 @@ fn check_datagram(datagram: &Bytes, sent: &[usize]) -> u64 {
 /// written, at the offset it was written to, except on the streams and datagrams a
 /// corrupted or injected packet carried.
 pub fn connection(data: &[u8]) -> bool {
-	let mut pair = Pair::new();
+	let extended = data.strip_prefix(EXTENSIONS);
+	let mut pair = Pair::with_extensions(extended.is_some());
+	let mut u = Unstructured::new(extended.unwrap_or(data));
+	if extended.is_some()
+		&& let Ok(mode) = u.arbitrary::<u8>()
+		&& mode & 4 != 0
+	{
+		extensions::perturb_handshake(&mut pair, mode);
+	}
 	if !pair.handshake() {
 		return false;
 	}
 
-	let mut u = Unstructured::new(data);
 	while !u.is_empty() {
-		let Ok(op) = Op::arbitrary(&mut u) else {
-			break;
-		};
-		pair.apply(op);
+		if extended.is_some() && u.arbitrary::<bool>().unwrap_or_default() {
+			if extensions::apply(&mut pair, &mut u).is_err() {
+				break;
+			}
+		} else {
+			let Ok(op) = Op::arbitrary(&mut u) else {
+				break;
+			};
+			pair.apply(op);
+		}
 		pair.check_leases();
 	}
 

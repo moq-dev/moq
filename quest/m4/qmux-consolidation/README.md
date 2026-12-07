@@ -20,4 +20,3 @@ Joins `m4` (behind the release cut) because consolidation and formal proofs are 
 ## Related
 
 - [A runtime-free QUIC driver](/quest/m4/quic-sansio-driver.md) - builds on the shared handle layer later
-- [Fuzz and benchmark coverage for kuic](/quest/m3/quic-fuzz-and-bench-coverage.md) - complementary `kuic` mux fuzz target
