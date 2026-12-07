@@ -342,9 +342,15 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 
 	/// Anchor the timebase on `pts`, placing the first at the send time if one is known.
 	fn anchor(&mut self, pts: Timestamp) -> Result<Offset> {
-		if let (None, Some(sent)) = (self.timebase.offset(), self.sent) {
-			// A refusal (an unset host wall clock) leaves the timebase to its arrival.
-			let _ = self.timebase.place(pts, sent);
+		// A refusal (an unset host wall clock) leaves the timebase to its arrival.
+		if let (None, Some(sent)) = (self.timebase.offset(), self.sent)
+			&& self.timebase.place(pts, sent).is_ok()
+		{
+			// A send time before a pinned clock's zero leaves the first timestamp unmappable. Refuse
+			// it here: a data-only program shifts no frame by it, and would drop its sections instead.
+			let offset = self.timebase.anchor(pts)?;
+			offset.apply(pts)?;
+			return Ok(offset);
 		}
 		Ok(self.timebase.anchor(pts)?)
 	}
@@ -8155,6 +8161,33 @@ pub(super) mod test {
 			breaks, 2,
 			"each break on the data track reads once, as its declared end"
 		);
+	}
+
+	/// On a pinned clock, a send time before the clock's zero cannot map the first timestamp, so a
+	/// data-only program refuses its first PCR, as a media program refuses its first PES. A send
+	/// time after the zero places it.
+	#[kio::test]
+	async fn a_send_time_before_a_pinned_clock_refuses_the_first_pcr() {
+		use super::super::catalog::Ext;
+		use super::super::fixture::{Flags, MS, Mux};
+		let clock = crate::Clock::new();
+		kio::clock::sleep(std::time::Duration::from_secs(10)).await;
+		let decode = |lag: std::time::Duration| {
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let config = crate::catalog::Config::default()
+				.with_catalog(crate::catalog::hang::Catalog::<Ext>::default())
+				.with_clock(clock.clone());
+			let catalog = crate::catalog::Producer::new(&mut broadcast, config).unwrap();
+			let mut import = super::Import::new(broadcast, catalog.reserve());
+			import.set_sent(kio::clock::wall().checked_sub(lag));
+			let mut mux = Mux::default();
+			mux.pat(&[(1, 0x20)])
+				.pmt(0x20, 1, PCR_PID, &[(0x05, 0x21)], 0)
+				.packet(PCR_PID, Flags::pcr(40 * MS));
+			import.decode(&mux.bytes())
+		};
+		decode(std::time::Duration::from_secs(1)).expect("sent after the clock's zero");
+		decode(std::time::Duration::from_secs(60)).expect_err("sent before the clock's zero");
 	}
 
 	#[tokio::test(start_paused = true)]
