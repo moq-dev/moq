@@ -61,9 +61,14 @@ old='export interface Options {
 new='export interface Options {
 	path: string;
 	wait?: boolean;
+}'
+check additions js "an optional property added to an interface"
+
+new='export interface Options {
+	path: string;
 	close(): void;
 }'
-check additions js "an optional property and a method added to an interface"
+check break js "a method added to an interface"
 
 new='export interface Options {
 	path: string;
@@ -109,6 +114,56 @@ new='export const AudioConfigSchema: ZodMiniObject<{
 	sampleRate: ZodMiniNumber<number>;
 }>;'
 check break js "a required zod field added to a schema"
+
+old='export interface Schemas {
+	label: ZodMiniOptional<ZodMiniString<string>>;
+}'
+new='export interface Schemas {
+	label: ZodMiniOptional<ZodMiniString<string>>;
+	lang: ZodMiniOptional<ZodMiniString<string>>;
+}'
+check break js "a zod schema property added to an interface"
+
+old='export abstract class Support {
+	constructor();
+	protected abstract detect(): void;
+}'
+new='export abstract class Support {
+	constructor();
+	protected abstract detect(): void;
+	protected abstract render(report: string): void;
+}'
+check break js "an abstract member added to a class"
+
+old='export namespace Frame {
+	export function encode(frame: Frame): Uint8Array;
+}
+
+export function decode(bytes: Uint8Array): Frame;'
+new='export namespace Frame {
+	export function encode(frame: Frame): Uint8Array;
+	export function encode(frame: Frame, out: Uint8Array): number;
+}
+
+export function decode(bytes: Uint8Array): Frame;'
+check break js "an overload added to a namespace function"
+
+new='export namespace Frame {
+	export function encode(frame: Frame): Uint8Array;
+}
+
+export function decode(bytes: Uint8Array): Frame;
+
+export function decode(bytes: Uint8Array, offset: number): Frame;'
+check break js "an overload added to a top-level function"
+
+new='export namespace Frame {
+	export function encode(frame: Frame): Uint8Array;
+	export function size(frame: Frame): number;
+}
+
+export function decode(bytes: Uint8Array): Frame;'
+check additions js "a function added to a namespace"
 
 old='export interface Options {
 	path: string;
