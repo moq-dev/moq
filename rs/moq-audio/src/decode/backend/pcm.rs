@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use super::Backend;
+use super::{Backend, Rejected, Submitted};
 use crate::decode::Decoded;
 use crate::{Activity, Error, Layout, pcm};
 
@@ -45,12 +45,13 @@ impl Pcm {
 }
 
 impl Backend for Pcm {
-	fn decode(&mut self, packet: &[u8]) -> Result<(), Error> {
+	fn decode(&mut self, packet: &[u8]) -> Result<Submitted, Error> {
 		if packet.is_empty() || !packet.len().is_multiple_of(self.bytes_per_frame) {
-			return Err(Error::Misaligned {
-				got: packet.len(),
-				expected: packet.len().max(1).next_multiple_of(self.bytes_per_frame),
-			});
+			return Ok(Err(Rejected(format!(
+				"pcm packet of {} bytes is not a whole number of {}-byte frames",
+				packet.len(),
+				self.bytes_per_frame
+			))));
 		}
 
 		let samples = packet
@@ -63,7 +64,7 @@ impl Backend for Pcm {
 			samples,
 			activity: Activity::Active,
 		});
-		Ok(())
+		Ok(Ok(()))
 	}
 
 	fn receive(&mut self) -> Result<Option<Decoded>, Error> {

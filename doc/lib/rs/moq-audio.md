@@ -55,6 +55,11 @@ silent: libopus decides when speech stops, the track declares the end as a
 push-to-talk mute does, and players fill the pause with comfort noise. There is no AAC encoder, so an
 AAC encode request is refused; AAC decode is for broadcasts from the ingest gateways.
 
+A `decode::Consumer` drops a packet its codec rejects (truncated, corrupt, or using a
+feature the codec lacks) and reads on, so one bad packet costs only its own media:
+it warns once per run of rejected packets and counts them in `Stats::errors`. Every
+error `read` returns ends the track.
+
 Playback writes never block: samples that do not fit are dropped and
 reported, and retrying them would only add latency. Voice activity is read off the Opus
 stream, so a call UI needs no second detector. Echo cancellation pairs one

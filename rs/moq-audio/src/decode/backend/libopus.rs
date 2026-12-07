@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 
-use super::Backend;
+use super::{Backend, Rejected, Submitted};
 use crate::decode::Decoded;
 use crate::{Error, Layout, opus};
 
@@ -123,20 +123,25 @@ impl Backend for Libopus {
 	/// held, in whichever mode (SILK, hybrid, or CELT) that packet used, and is
 	/// refused before any has. Loss during DTX remains classified as DTX, while
 	/// loss during active audio remains active.
-	fn decode(&mut self, packet: &[u8]) -> Result<(), Error> {
+	fn decode(&mut self, packet: &[u8]) -> Result<Submitted, Error> {
 		let channels = self.layout.channels() as usize;
 		// libopus conceals exactly `frame_size` samples for a lost packet, and
 		// the decoder can't know how long it was, so assume the last one's length.
 		// A real packet decodes into the most it can hold.
-		let frame_size = if packet.is_empty() {
-			self.last_frame_size.ok_or_else(|| {
-				Error::Decode("opus packet lost before any packet decoded, so no length to conceal".into())
-			})?
-		} else {
-			self.max_frame_size
+		let frame_size = match (packet.is_empty(), self.last_frame_size) {
+			(false, _) => self.max_frame_size,
+			(true, Some(last)) => last,
+			(true, None) => {
+				return Ok(Err(Rejected(
+					"opus packet lost before any packet decoded, so no length to conceal".into(),
+				)));
+			}
 		};
 		let mut out = vec![0.0f32; frame_size * channels];
-		let samples = self.inner.decode_float(packet, &mut out).map_err(opus::decode_error)?;
+		let samples = match self.inner.decode_float(packet, &mut out) {
+			Ok(samples) => samples,
+			Err(err) => return Ok(Err(opus::decode_error(err)?)),
+		};
 		if !packet.is_empty() {
 			self.last_frame_size = Some(samples);
 		}
@@ -155,7 +160,7 @@ impl Backend for Libopus {
 		let activity = opus::multistream_activity(packet, self.streams, self.in_dtx);
 		self.in_dtx = activity.is_dtx();
 		self.ready.push_back(Decoded { samples: out, activity });
-		Ok(())
+		Ok(Ok(()))
 	}
 
 	fn receive(&mut self) -> Result<Option<Decoded>, Error> {

@@ -26,6 +26,15 @@ mod libopus;
 mod pcm;
 mod symphonia;
 
+/// A packet the codec could not decode (truncated, corrupt, or using a feature it lacks),
+/// though it stays usable for the next one. Kept apart from [`Error`], which ends the
+/// decoder, so callers drop the packet without telling the two apart by variant.
+#[derive(Debug)]
+pub(crate) struct Rejected(pub(crate) String);
+
+/// Whether a submitted packet decoded or was [`Rejected`] alone.
+pub(crate) type Submitted = Result<(), Rejected>;
+
 /// An opened decoder: packets in, interleaved `f32` PCM out.
 ///
 /// Output comes back in stream order, but a codec that pipelines (MediaCodec)
@@ -33,8 +42,8 @@ mod symphonia;
 ///
 /// Unwind safe because the published `Decoder` that boxes it is.
 pub(crate) trait Backend: Send + std::panic::UnwindSafe + std::panic::RefUnwindSafe {
-	/// Submit one packet.
-	fn decode(&mut self, packet: &[u8]) -> Result<(), Error>;
+	/// Submit one packet: an [`Error`] ends the decoder, a [`Rejected`] packet only itself.
+	fn decode(&mut self, packet: &[u8]) -> Result<Submitted, Error>;
 
 	/// Pop the oldest ready output, interleaved at [`sample_rate`](Self::sample_rate)
 	/// and [`layout`](Self::layout) and untrimmed, or `None` while the codec holds the rest.
@@ -206,8 +215,8 @@ mod tests {
 	struct Stub(&'static str);
 
 	impl Backend for Stub {
-		fn decode(&mut self, _packet: &[u8]) -> Result<(), Error> {
-			Ok(())
+		fn decode(&mut self, _packet: &[u8]) -> Result<Submitted, Error> {
+			Ok(Ok(()))
 		}
 
 		fn receive(&mut self) -> Result<Option<Decoded>, Error> {

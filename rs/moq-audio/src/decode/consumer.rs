@@ -11,6 +11,7 @@ use bytes::Bytes;
 
 use super::backpressure::{self, Backpressure};
 use super::decoder::{Config, Decoder};
+use super::{Rejected, Submitted};
 use crate::jitter::{self, Target};
 use crate::resample::{Remix, Resampler};
 use crate::{Activity, Error, Format, Frame, Layout};
@@ -243,6 +244,8 @@ pub struct Consumer {
 	declared: Option<u64>,
 	/// What [`stats`](Self::stats) reports.
 	stats: Stats,
+	/// Whether the latest packet was rejected, so a run of rejections warns once.
+	rejecting: bool,
 }
 
 struct ActivitySpan {
@@ -383,6 +386,7 @@ impl Consumer {
 			frame: Duration::ZERO,
 			declared: None,
 			stats: Stats::default(),
+			rejecting: false,
 		})
 	}
 
@@ -496,6 +500,11 @@ impl Consumer {
 	/// side stay anchored to their own packet timeline, so the hole is there to
 	/// see. "Doesn't continue" allows for the quantization the stamps carry, which
 	/// on a millisecond-stamped ingest is most of a millisecond.
+	///
+	/// A packet the codec rejects (truncated, corrupt, or using a feature it lacks) is
+	/// dropped and logged, warning once per run of them, and counted in
+	/// [`Stats::errors`]; the media it held becomes such a hole. Every error returned
+	/// ends the track.
 	pub async fn read(&mut self) -> Result<Option<Read>, Error> {
 		loop {
 			if let Some(frame) = self.ready.pop_front() {
@@ -599,13 +608,22 @@ impl Consumer {
 				}
 			}
 
-			let decoded = self.decode(&mux_frame.payload, timestamp, track_start);
-			if decoded.is_ok() {
-				self.stats.decoded += 1;
-			} else {
-				self.stats.errors += 1;
+			// A packet the codec rejects leaves it usable: drop the packet and read on, and the
+			// next one that decodes starts past a hole in the timeline.
+			match self.decode(&mux_frame.payload, timestamp, track_start)? {
+				Ok(()) => {
+					self.stats.decoded += 1;
+					self.rejecting = false;
+				}
+				Err(Rejected(reason)) => {
+					self.stats.errors += 1;
+					if std::mem::replace(&mut self.rejecting, true) {
+						tracing::debug!(%reason, "dropping an audio packet the decoder rejected");
+					} else {
+						tracing::warn!(%reason, "dropping an audio packet the decoder rejected");
+					}
+				}
 			}
-			decoded?;
 		}
 	}
 
@@ -632,20 +650,32 @@ impl Consumer {
 		// stamp, which a coarse timescale would round down packet by packet.
 		let rate = self.decoder.sample_rate();
 		let samples = ((self.frame.as_nanos() * u128::from(rate) + 500_000_000) / 1_000_000_000) as usize;
-		for packet in 0..packets {
-			self.decode(&[], advance(start, packet * samples, rate)?, false)?;
+		// A codec that refuses to conceal one packet conceals none after it either.
+		let mut concealed = 0;
+		while concealed < packets
+			&& self
+				.decode(&[], advance(start, concealed * samples, rate)?, false)?
+				.is_ok()
+		{
+			concealed += 1;
 		}
-		let end = advance(start, packets * samples, rate)?;
+		if concealed == 0 {
+			return Ok(None);
+		}
+		let end = advance(start, concealed * samples, rate)?;
 		self.next_start = Some(end);
 		Ok(Some(end))
 	}
 
-	/// Decode one packet, an empty one concealing a lost packet, and queue its output.
-	fn decode(&mut self, payload: &[u8], timestamp: moq_net::Timestamp, track_start: bool) -> Result<(), Error> {
+	/// Decode one packet, an empty one concealing a lost packet, and queue its output, or
+	/// return why the codec rejected it, which changes nothing here.
+	fn decode(&mut self, payload: &[u8], timestamp: moq_net::Timestamp, track_start: bool) -> Result<Submitted, Error> {
 		let rate = self.decoder.sample_rate();
-		let epoch = *self.epoch.get_or_insert(timestamp);
 		let delay = self.decoder.delay_remaining();
-		self.decoder.decode(payload)?;
+		if let Err(rejected) = self.decoder.submit(payload)? {
+			return Ok(Err(rejected));
+		}
+		let epoch = *self.epoch.get_or_insert(timestamp);
 		// Each packet is placed by its own samples, which a decoder that holds or splits
 		// its output would hand back somewhere else.
 		let contract = |name: &str| {
@@ -710,7 +740,7 @@ impl Consumer {
 		// earlier because codec pre-skip is padding before the decoded epoch.
 		self.next_start = Some(advance(timestamp, frames + trimmed, rate)?);
 		if decoded.is_empty() {
-			return Ok(());
+			return Ok(Ok(()));
 		}
 
 		if self.resampler.is_none() && rate != self.resolved_sample_rate {
@@ -764,7 +794,7 @@ impl Consumer {
 		// over yet. Read on rather than returning a frame with no samples, which
 		// a caller would otherwise see as audio arriving.
 		if pcm.is_empty() {
-			return Ok(());
+			return Ok(Ok(()));
 		}
 
 		let activity = if resampled {
@@ -777,7 +807,7 @@ impl Consumer {
 		if let Some(frame) = self.frame(pcm, timestamp, activity)? {
 			self.ready.push_back(Read::Frame(frame));
 		}
-		Ok(())
+		Ok(Ok(()))
 	}
 
 	/// The next packet or boundary the gate admits, reading and observing every packet
@@ -1398,9 +1428,12 @@ mod tests {
 	}
 
 	/// Every packet read counts with its payload, and lands as decoded or refused, with the newest
-	/// one's media time as the arrival.
+	/// one's media time as the arrival. A refused packet is dropped, and reading goes on.
 	#[tokio::test(start_paused = true)]
 	async fn stats_count_read_decoded_and_refused_packets() {
+		use std::future::Future;
+		use std::task::Context;
+
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let track = broadcast
 			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
@@ -1419,11 +1452,15 @@ mod tests {
 				.write(moq_mux::container::Frame::new(timestamp, vec![0; bytes]).with_keyframe(true))
 				.unwrap();
 		};
-		// Not a whole sample frame, so the decoder refuses it.
+		// Not a whole sample frame, so the decoder refuses it, and the read waits for the next.
 		write(Timestamp::ZERO, 4);
-		assert!(matches!(consumer.read().await, Err(Error::Misaligned { .. })));
+		let read = std::pin::pin!(consumer.read()).poll(&mut Context::from_waker(std::task::Waker::noop()));
+		assert!(read.is_pending(), "{read:?}");
 		write(Timestamp::from_millis(20).unwrap(), 960 * 8 * 4);
-		assert!(matches!(consumer.read().await, Ok(Some(Read::Frame(_)))));
+		let Ok(Some(Read::Frame(frame))) = consumer.read().await else {
+			panic!("the refused packet ended the read");
+		};
+		assert_eq!(frame.timestamp.as_millis().unwrap(), 20);
 
 		let stats = consumer.stats();
 		assert_eq!((stats.frames, stats.bytes), (2, 4 + 960 * 8 * 4));
@@ -1465,7 +1502,9 @@ mod tests {
 			producer
 				.write(moq_mux::container::Frame::new(Timestamp::ZERO, vec![0; 4]).with_keyframe(true))
 				.unwrap();
-			assert!(matches!(consumer.read().await, Err(Error::Misaligned { .. })));
+			// The refused packet is dropped, and the read waits for the next.
+			let read = std::pin::pin!(consumer.read()).poll(&mut Context::from_waker(std::task::Waker::noop()));
+			assert!(read.is_pending(), "{read:?}");
 			assert!(consumer.resampler.is_none(), "a refused packet allocated the resampler");
 			producer
 				.write(moq_mux::container::Frame::new(Timestamp::ZERO, vec![0; 960 * 8 * 4]).with_keyframe(true))
@@ -2504,7 +2543,6 @@ mod tests {
 		)
 		.await
 		.unwrap();
-		assert!(next_frame(&mut consumer).await.is_err());
 		let mut stamps = Vec::new();
 		while let Some(frame) = next_frame(&mut consumer).await.unwrap() {
 			stamps.push(frame.timestamp.as_micros().unwrap());

@@ -40,7 +40,7 @@ use objc2_core_audio_types::{
 	kAudioFormatMPEG4AAC_HE_V2, kAudioFormatMPEGLayer3,
 };
 
-use super::Backend;
+use super::{Backend, Rejected, Submitted};
 use crate::decode::Decoded;
 use crate::layout::Speaker;
 use crate::{Activity, Error, Layout, aac};
@@ -256,8 +256,8 @@ impl AudioToolbox {
 	}
 
 	/// Run the converter until it asks for input it doesn't have, readying what it
-	/// decoded, and return whether that was anything.
-	fn pull(&mut self) -> Result<bool, Error> {
+	/// decoded, and return whether that was anything, or the status it refused the input with.
+	fn pull(&mut self) -> Result<Result<bool, Rejected>, Error> {
 		let channels = self.layout.channels();
 		let mut samples: Vec<f32> = Vec::new();
 
@@ -299,13 +299,13 @@ impl AudioToolbox {
 					// The converter may still point into the packet; a restart lets it go
 					// before the buffer is reused. Output already readied stays.
 					self.restart()?;
-					return Err(Error::Decode(format!("audiotoolbox: {}", fourcc(status))));
+					return Ok(Err(Rejected(format!("audiotoolbox: {}", fourcc(status)))));
 				}
 			}
 		}
 
 		if samples.is_empty() {
-			return Ok(false);
+			return Ok(Ok(false));
 		}
 		if self.pad > 0 {
 			samples.splice(0..0, std::iter::repeat_n(0.0, self.pad * channels as usize));
@@ -322,25 +322,31 @@ impl AudioToolbox {
 			samples,
 			activity: Activity::Active,
 		});
-		Ok(true)
+		Ok(Ok(true))
 	}
 }
 
 impl Backend for AudioToolbox {
-	fn decode(&mut self, packet: &[u8]) -> Result<(), Error> {
+	fn decode(&mut self, packet: &[u8]) -> Result<Submitted, Error> {
 		let payload = match &self.aac {
-			Some(description) => description.payload(packet)?,
+			Some(description) => match description.payload(packet) {
+				Ok(payload) => payload,
+				Err(rejected) => return Ok(Err(rejected)),
+			},
 			None => packet,
 		};
 		if payload.is_empty() {
-			return Err(Error::Decode("audiotoolbox cannot decode an empty packet".into()));
+			return Ok(Err(Rejected("audiotoolbox cannot decode an empty packet".into())));
 		}
 		if self.eac3 {
-			let blocks = eac3_blocks(payload)?;
-			if blocks != 6 {
-				return Err(Error::Decode(format!(
-					"audiotoolbox decodes E-AC-3 with 6 audio blocks per syncframe (got {blocks})"
-				)));
+			match eac3_blocks(payload) {
+				Ok(6) => {}
+				Ok(blocks) => {
+					return Ok(Err(Rejected(format!(
+						"audiotoolbox decodes E-AC-3 with 6 audio blocks per syncframe (got {blocks})"
+					))));
+				}
+				Err(rejected) => return Ok(Err(rejected)),
 			}
 		}
 
@@ -351,13 +357,14 @@ impl Backend for AudioToolbox {
 		self.input.feed = Feed::Packet;
 		// A packet it cannot parse, the converter drops without a word. Every codec here
 		// readies some output for each packet it decodes, the first included.
-		if !self.pull()? {
-			return Err(Error::Decode(format!(
+		match self.pull()? {
+			Ok(true) => Ok(Ok(())),
+			Ok(false) => Ok(Err(Rejected(format!(
 				"audiotoolbox decoded nothing from a {}-byte packet",
 				payload.len()
-			)));
+			)))),
+			Err(rejected) => Ok(Err(rejected)),
 		}
-		Ok(())
 	}
 
 	fn receive(&mut self) -> Result<Option<Decoded>, Error> {
@@ -366,7 +373,10 @@ impl Backend for AudioToolbox {
 
 	fn flush(&mut self) -> Result<(), Error> {
 		self.input.feed = Feed::End;
-		self.pull()?;
+		// A refused drain loses only what the converter held, and it restarts either way.
+		if let Err(Rejected(reason)) = self.pull()? {
+			tracing::warn!(%reason, "dropping what audiotoolbox held at a flush");
+		}
 		// A converter that has seen the end of input takes no more until it restarts.
 		self.restart()
 	}
@@ -407,7 +417,7 @@ fn latency(format: AudioFormatID) -> usize {
 /// frame shares. With fewer than six, a packet (256 to 768 frames) is shorter than
 /// the 288 frames the converter withholds after a start, so the first ones ready
 /// nothing and the silence `pull` puts back would no longer line up with them.
-fn eac3_blocks(packet: &[u8]) -> Result<u8, Error> {
+fn eac3_blocks(packet: &[u8]) -> Result<u8, Rejected> {
 	// Both syntaxes put bsid in the top five bits of byte 5. An E-AC-3 stream may start
 	// with an AC-3 core frame (bsid 10 or less), whose byte 4 is fscod and frmsizecod
 	// and which always carries six blocks. Otherwise byte 4 is fscod and numblkscod,
@@ -419,7 +429,7 @@ fn eac3_blocks(packet: &[u8]) -> Result<u8, Error> {
 			3 => 6,
 			_ => [1, 2, 3, 6][usize::from((info >> 4) & 0b11)],
 		}),
-		_ => Err(Error::Decode("E-AC-3 packet does not start with a syncframe".into())),
+		_ => Err(Rejected("E-AC-3 packet does not start with a syncframe".into())),
 	}
 }
 
@@ -959,8 +969,8 @@ mod tests {
 
 	#[test]
 	fn eac3_blocks_refuses_a_packet_without_bsi() {
-		assert!(matches!(eac3_blocks(&[0x0b, 0x77, 0, 0, 0]), Err(Error::Decode(_))));
-		assert!(matches!(eac3_blocks(&[0, 0, 0, 0, 0, 0]), Err(Error::Decode(_))));
+		assert!(eac3_blocks(&[0x0b, 0x77, 0, 0, 0]).is_err());
+		assert!(eac3_blocks(&[0, 0, 0, 0, 0, 0]).is_err());
 	}
 
 	#[test]

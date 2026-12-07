@@ -4,6 +4,7 @@
 //! through a platform backend and otherwise reads AAC that a gateway produced.
 
 use crate::Error;
+use crate::decode::Rejected;
 
 /// The audioObjectType of AAC-LC (ISO 14496-3 Table 1.17).
 pub(crate) const PROFILE_LC: u8 = 2;
@@ -103,13 +104,12 @@ impl Description {
 	///
 	/// The header describes the AAC-LC core, so under SBR it names half the output rate, and
 	/// under PS a mono core.
-	pub(crate) fn payload<'a>(&self, packet: &'a [u8]) -> Result<&'a [u8], Error> {
+	pub(crate) fn payload<'a>(&self, packet: &'a [u8]) -> Result<&'a [u8], Rejected> {
 		if !self.adts {
 			return Ok(packet);
 		}
 
-		let header =
-			moq_mux::codec::aac::adts::Header::parse(packet).map_err(|err| Error::Decode(format!("aac: {err}")))?;
+		let header = moq_mux::codec::aac::adts::Header::parse(packet).map_err(|err| Rejected(format!("aac: {err}")))?;
 		let (rate, channels) = match self.config.profile {
 			PROFILE_SBR => (self.config.sample_rate / 2, self.config.channel_count),
 			PROFILE_PS => (self.config.sample_rate / 2, 1),
@@ -125,13 +125,11 @@ impl Description {
 			|| header_channels != channels
 			|| header.blocks != 1
 		{
-			return Err(Error::Decode(
+			return Err(Rejected(
 				"ADTS header disagrees with the AAC catalog or carries multiple blocks".into(),
 			));
 		}
-		header
-			.payload(packet)
-			.map_err(|err| Error::Decode(format!("aac: {err}")))
+		header.payload(packet).map_err(|err| Rejected(format!("aac: {err}")))
 	}
 }
 

@@ -385,7 +385,7 @@ async fn restarts_ready_the_same_outputs() {
 				packets
 					.iter()
 					.map(|packet| {
-						decoder.decode(packet).unwrap();
+						decoder.decode(packet).unwrap().unwrap();
 						let output = decoder.receive().unwrap().expect("one output per packet");
 						assert!(decoder.receive().unwrap().is_none(), "one output per packet");
 						output.samples.len()
@@ -427,13 +427,9 @@ async fn reduced_block_eac3_is_a_packet_error() {
 	reduced[4] &= !0b0011_0000;
 	for candidate in compiled().filter(|candidate| vector.bounds.iter().any(|(name, _)| *name == candidate.name)) {
 		let mut decoder = (candidate.open)(&config).unwrap();
-		assert!(
-			matches!(decoder.decode(&reduced), Err(Error::Decode(_))),
-			"{}",
-			candidate.name
-		);
+		assert!(decoder.decode(&reduced).unwrap().is_err(), "{}", candidate.name);
 		assert!(decoder.receive().unwrap().is_none(), "{}", candidate.name);
-		decoder.decode(&packets[0]).unwrap();
+		decoder.decode(&packets[0]).unwrap().unwrap();
 		assert!(decoder.receive().unwrap().is_some(), "{}", candidate.name);
 	}
 }
@@ -473,7 +469,7 @@ async fn every_backend_matches_independent_reference() {
 
 			let mut pcm = Vec::new();
 			for packet in &packets {
-				decoder.decode(packet).unwrap();
+				decoder.decode(packet).unwrap().unwrap();
 				while let Some(output) = decoder.receive().unwrap() {
 					pcm.extend(output.samples);
 				}

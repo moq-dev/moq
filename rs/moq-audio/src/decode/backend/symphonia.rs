@@ -5,7 +5,7 @@ use symphonia_core::codecs::audio::AudioDecoder;
 
 use std::collections::VecDeque;
 
-use super::Backend;
+use super::{Backend, Rejected, Submitted};
 use crate::decode::Decoded;
 use crate::{Activity, Error, Layout, aac};
 
@@ -73,8 +73,11 @@ impl Symphonia {
 }
 
 impl Backend for Symphonia {
-	fn decode(&mut self, packet: &[u8]) -> Result<(), Error> {
-		let packet = self.description.payload(packet)?;
+	fn decode(&mut self, packet: &[u8]) -> Result<Submitted, Error> {
+		let packet = match self.description.payload(packet) {
+			Ok(packet) => packet,
+			Err(rejected) => return Ok(Err(rejected)),
+		};
 		// The container carries the timestamp; Symphonia reads only the raw AAC block.
 		let packet = symphonia_core::packet::PacketRef::new(
 			0,
@@ -83,10 +86,10 @@ impl Backend for Symphonia {
 			packet,
 		);
 
-		let decoded = self
-			.inner
-			.decode_ref(&packet)
-			.map_err(|err| Error::Decode(format!("aac: {err}")))?;
+		let decoded = match self.inner.decode_ref(&packet) {
+			Ok(decoded) => decoded,
+			Err(err) => return Ok(Err(Rejected(format!("aac: {err}")))),
+		};
 
 		let mut samples = Vec::new();
 		decoded.copy_to_vec_interleaved(&mut samples);
@@ -94,7 +97,7 @@ impl Backend for Symphonia {
 			samples,
 			activity: Activity::Active,
 		});
-		Ok(())
+		Ok(Ok(()))
 	}
 
 	fn receive(&mut self) -> Result<Option<Decoded>, Error> {
