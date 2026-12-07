@@ -18,6 +18,9 @@ on:
     # or its API shouldn't queue one.
     paths:
       - "rs/**"
+      # The Nix build plan, which no crate reads.
+      - "!rs/Cargo.nix"
+      - "!rs/crate-hashes.json"
       - "justfile"
       - "Cargo.toml"
       - "Cargo.lock"
