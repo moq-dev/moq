@@ -4564,7 +4564,8 @@ impl SubscribeOnce {
 			_ => None,
 		};
 		if let Some(staged) = staged {
-			staged.commit();
+			// `track`, a clone, keeps the committed track open.
+			let _ = staged.commit();
 		}
 		{
 			let mut state = this.state.lock();

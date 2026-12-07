@@ -56,7 +56,7 @@ impl<T> Lock<T> {
 
 	/// Lock the state, blocking until it is free.
 	pub fn lock(&self) -> LockGuard<'_, T> {
-		let held = order::acquire::<T>(self.site);
+		let held = order::acquire::<T>(&self.site);
 		LockGuard {
 			inner: self.inner.lock().unwrap_or_else(PoisonError::into_inner),
 			_held: held,
@@ -73,7 +73,7 @@ impl<T> Clone for Lock<T> {
 	fn clone(&self) -> Self {
 		Self {
 			inner: self.inner.clone(),
-			site: self.site,
+			site: self.site.clone(),
 		}
 	}
 }

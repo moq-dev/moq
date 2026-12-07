@@ -97,7 +97,7 @@ impl<T> Channel<T> {
 	/// other handle sharing this state, or into a double panic (and an abort) from a
 	/// `Drop` that locks it.
 	pub fn read(&self) -> Ref<'_, T> {
-		let held = order::acquire::<T>(self.site);
+		let held = order::acquire::<T>(&self.site);
 		Ref {
 			value: self.value.lock().unwrap_or_else(PoisonError::into_inner),
 			channel: self,

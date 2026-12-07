@@ -3413,7 +3413,7 @@ async fn a_huge_ceiling_keeps_an_unbounded_demand_unbounded() {
 	assert!(futures::poll!(waiting.as_mut()).is_pending());
 	let request = dynamic.requested_track().await.unwrap();
 	assert_eq!(request.subscription().unwrap().max_age(), None);
-	request.accept(Info::timed());
+	let _ = request.accept(Info::timed());
 	waiting.await.unwrap();
 }
 

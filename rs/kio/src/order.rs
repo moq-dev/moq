@@ -25,7 +25,7 @@ pub(crate) use unchecked::*;
 #[cfg(not(debug_assertions))]
 mod unchecked {
 	/// Where a lock was made, which release builds don't record.
-	#[derive(Clone, Copy)]
+	#[derive(Clone)]
 	pub(crate) struct Site;
 
 	impl Site {
@@ -44,7 +44,7 @@ mod unchecked {
 	}
 
 	#[inline(always)]
-	pub(crate) fn acquire<T: ?Sized>(_: Site) -> Held {
+	pub(crate) fn acquire<T: ?Sized>(_: &Site) -> Held {
 		Held
 	}
 }
@@ -55,6 +55,7 @@ mod checked {
 		backtrace::Backtrace,
 		cell::RefCell,
 		collections::{HashMap, HashSet, VecDeque},
+		hash::{BuildHasherDefault, Hasher},
 		io::Write,
 		panic::Location,
 		sync::{Mutex, OnceLock, PoisonError},
@@ -73,14 +74,21 @@ mod checked {
 	}
 
 	/// Where a lock was made, part of its class: one role made at one place, so two unrelated
-	/// locks of the same type made in different places stay apart.
-	#[derive(Clone, Copy)]
-	pub(crate) struct Site(&'static Location<'static>);
+	/// locks of the same type made in different places stay apart. Caches the class once
+	/// looked up, so a take hashes nothing.
+	#[derive(Clone)]
+	pub(crate) struct Site {
+		at: &'static Location<'static>,
+		class: OnceLock<Class>,
+	}
 
 	impl Site {
 		#[track_caller]
 		pub(crate) fn caller() -> Self {
-			Self(Location::caller())
+			Self {
+				at: Location::caller(),
+				class: OnceLock::new(),
+			}
 		}
 	}
 
@@ -183,10 +191,8 @@ mod checked {
 		/// The held locks' classes and tokens, in the order taken.
 		held: Vec<(Class, u64)>,
 		next_token: u64,
-		/// Classes by the addresses of their name's parts, which a lock repeats on every take.
-		classes: HashMap<(usize, usize, usize), Class>,
-		/// Edges already in the graph.
-		edges: HashSet<(Class, Class)>,
+		/// Edges already in the graph, as `held << 32 | taken`.
+		edges: HashSet<u64, BuildHasherDefault<Mix>>,
 	}
 
 	thread_local! {
@@ -216,37 +222,48 @@ mod checked {
 		}
 	}
 
+	/// One multiply per edge key, in place of SipHash: the keys are this process's own.
+	#[derive(Default)]
+	struct Mix(u64);
+
+	impl Hasher for Mix {
+		fn write(&mut self, bytes: &[u8]) {
+			for &byte in bytes {
+				self.write_u64(u64::from(byte));
+			}
+		}
+
+		fn write_u64(&mut self, value: u64) {
+			self.0 = (self.0 ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+		}
+
+		fn finish(&self) -> u64 {
+			self.0
+		}
+	}
+
 	/// Record taking a lock guarding a `T` made at `site`, before blocking on it.
-	pub(crate) fn acquire<T: ?Sized>(site: Site) -> Held {
+	pub(crate) fn acquire<T: ?Sized>(site: &Site) -> Held {
 		if !enabled() {
 			return Held(None);
 		}
-		let ty = std::any::type_name::<T>();
+		let class = *site.class.get_or_init(|| {
+			graph(|graph| {
+				graph.class(Name {
+					ty: std::any::type_name::<T>(),
+					site: (site.at.file(), site.at.line(), site.at.column()),
+				})
+			})
+		});
 		let token = LOCAL.try_with(|local| {
 			let mut local = local.borrow_mut();
-			let key = (ty.as_ptr() as usize, ty.len(), site.0 as *const _ as usize);
-			let class = match local.classes.get(&key) {
-				Some(&class) => class,
-				None => {
-					let name = Name {
-						ty,
-						site: (site.0.file(), site.0.line(), site.0.column()),
-					};
-					let class = graph(|graph| graph.class(name));
-					local.classes.insert(key, class);
-					class
+			let local = &mut *local;
+			for index in 0..local.held.len() {
+				let held = local.held[index].0;
+				let edge = u64::from(held) << 32 | u64::from(class);
+				if local.edges.insert(edge) {
+					graph(|graph| record(graph, held, class));
 				}
-			};
-
-			let mut fresh: Vec<Class> = Vec::new();
-			for &(held, _) in &local.held {
-				if !local.edges.contains(&(held, class)) && !fresh.contains(&held) {
-					fresh.push(held);
-				}
-			}
-			for held in fresh {
-				graph(|graph| record(graph, held, class));
-				local.edges.insert((held, class));
 			}
 
 			local.next_token += 1;

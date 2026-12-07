@@ -6332,11 +6332,12 @@ async fn establish_sends_one_registered_subscribe() {
 	assert_eq!(session.log.bi_opens(), 1);
 	assert!(subscribes.lock().contains_key(&0), "registered before the wire");
 
-	let Ok(mut open) = gate.write() else {
-		panic!("gate closed")
-	};
-	*open = true;
-	drop(open);
+	{
+		let Ok(mut open) = gate.write() else {
+			panic!("gate closed")
+		};
+		*open = true;
+	}
 
 	establish.await.unwrap();
 

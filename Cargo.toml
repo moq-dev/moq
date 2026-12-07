@@ -76,6 +76,10 @@ rust-version = "1.91"
 [workspace.lints.clippy]
 # Every suppression says why, so the next lint audit can judge it.
 allow_attributes_without_reason = "warn"
+# A guard held across an `.await` blocks every other task on its lock while this one sleeps,
+# and deadlocks one that takes it on the same thread; clippy.toml names kio's guards.
+await_holding_lock = "deny"
+await_holding_invalid_type = "deny"
 
 [workspace.dependencies]
 anyhow = "1"

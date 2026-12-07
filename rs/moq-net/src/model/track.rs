@@ -6750,7 +6750,13 @@ fn open_with(mut group: group::Producer, frame: frame::Frame) -> Result<group::P
 }
 
 /// A producer for a track, used to create new groups.
+///
+/// Clones share the track. [`Self::finish`] ends it cleanly; the last clone dropping
+/// unfinished ends it too, which its readers see as [`Error::Dropped`] (or
+/// [`StreamError::Unroutable`](crate::StreamError::Unroutable) once its broadcast closed), and
+/// a track served on request may be renewed under the same name.
 #[derive(Clone)]
+#[must_use = "dropping the last unfinished track producer ends its readers with `Dropped`; call `finish()` when done"]
 pub struct Producer {
 	name: Arc<str>,
 	info: Info,

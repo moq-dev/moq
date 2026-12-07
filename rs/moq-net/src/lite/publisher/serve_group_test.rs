@@ -1262,11 +1262,12 @@ async fn blocked_final_transport_chunk_expires_with_the_group() {
 		"waiting for the final byte"
 	);
 
-	let Ok(mut open) = gate.write() else {
-		panic!("transport gate closed");
-	};
-	*open = false;
-	drop(open);
+	{
+		let Ok(mut open) = gate.write() else {
+			panic!("transport gate closed");
+		};
+		*open = false;
+	}
 	frame.write(b"b".as_slice()).unwrap();
 	frame.finish().unwrap().finish().unwrap();
 	assert!(
@@ -7346,11 +7347,12 @@ async fn lite07_end_precedes_blocked_streams_and_reports_expiry() {
 		"the expired group is dropped and the end precedes stream credit"
 	);
 
-	let Ok(mut open) = gate.write() else {
-		panic!("transport gate closed");
-	};
-	*open = true;
-	drop(open);
+	{
+		let Ok(mut open) = gate.write() else {
+			panic!("transport gate closed");
+		};
+		*open = true;
+	}
 	assert!(futures::poll!(run.as_mut()).is_pending(), "the stream stays open");
 	assert_eq!(
 		*log.writes.lock().unwrap(),

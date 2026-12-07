@@ -4444,11 +4444,12 @@ async fn a_revoked_token_retracts_an_announce_whose_ok_is_blocked() {
 			"{version}: routed until the peer could be told"
 		);
 
-		let Ok(mut open) = gate.write() else {
-			panic!("request stream gate closed");
-		};
-		*open = true;
-		drop(open);
+		{
+			let Ok(mut open) = gate.write() else {
+				panic!("request stream gate closed");
+			};
+			*open = true;
+		}
 		let _ = kio::clock::timeout(std::time::Duration::from_secs(1), run.as_mut())
 			.await
 			.unwrap_or_else(|_| panic!("{version}: outlived its grant"));
