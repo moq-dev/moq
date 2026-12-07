@@ -244,6 +244,8 @@ Nothing is published until PAT, the clock program's PMT, and a PCR have been rea
 Thereafter, concatenating consecutive groups reproduces the input byte-for-byte without drops, reordering, or edits.
 
 ## Groups {#passthrough-groups}
+Here a program's video streams exclude temporal video subsets (stream types `0x25` and `0x34`), which have no random access points of their own.
+
 A new group starts at:
 
 - a packet with `random_access_indicator` set on the clock program's first video PID (or clock PID if there is no video);
@@ -369,6 +371,7 @@ A DVB broadcast with decoded video/audio, a verbatim SCTE-35 stream (`0x86`), an
 - MPEG-1/2 video and LATM AAC are named among `pesPacket` streams, and the DSM-CC types 0x0A to 0x0D among section-framed `verbatim` ones. A rebuilt PAT lists the network entry when the NIT is carried.
 - MPEG-1/2 video `pesPacket` frames group from one sequence header to the next, rather than one PES per group.
 - A `passthrough` track unwraps PCRs from its history, clamps extrapolated object times at a forward discontinuity, splices a flagged PCR step, a step back, or an unflagged one over 10 seconds forward rather than ending, and cuts a fallback group after one second. `randomAccess` covers every published group; `muxRate` follows the measured source rate.
+- A `passthrough` track counts no temporal video subset (`0x25`, `0x34`) as a video stream when grouping or setting `randomAccess`.
 - A `tracks` entry is never changed in place: a stream the PMT revises continues under a new name, and one it drops leaves the section. `programDescriptors` follows the PMT; `program`'s `transportStreamId` and `programNumber` do not change.
 - A consumer rebuilding a stream follows the catalog's revisions at the next PMT `version_number`, and carries a stream only while a PMT lists it.
 - `pmtPid` follows a PAT that moves the PMT, and a consumer rebuilding a stream moves the PMT behind a PAT at the next `version_number`.

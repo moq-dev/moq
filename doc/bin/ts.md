@@ -220,7 +220,9 @@ An importer joining a live feed waits for what it needs before publishing.
 A group boundary is where MoQ can start delivery; it is not a promise that a
 decoder can start there. The catalog's `randomAccess` is true only while the
 PAT lists one program with at most one video stream and every group so far
-began at a `random_access_indicator`. In an MPTS the programs' random access
+began at a `random_access_indicator`. A temporal video subset (stream type
+`0x25` or `0x34`) shares its base layer's random access points, so it counts
+as no video stream, here or for grouping. In an MPTS the programs' random access
 points rarely line up, so a group usually starts mid-GOP for some of them, and
 passthrough never inserts tables to help. Even a true `randomAccess` says
 nothing about whether the PAT, PMT, codec configuration, or clock reference has

@@ -302,11 +302,16 @@ impl<T: Followed> Follower<T> {
 								continue;
 							}
 							// The publisher left during this poll, so a return already on hand is
-							// carried on into now: nothing else wakes the follower for it.
-							if switching.is_none()
-								&& matches!(self.handed(), Some(Handed::Return(_)))
-								&& self.export.departed().is_some()
-							{
+							// carried on into now; or a replacement still being acquired gave way to
+							// the identity it was to replace, so a route handed out meanwhile is
+							// another stream to stitch into now. Nothing else wakes the follower for
+							// either.
+							let actionable = match self.handed() {
+								Some(Handed::Return(_)) => self.export.departed().is_some(),
+								Some(Handed::Other(_)) => self.stitch,
+								None => false,
+							};
+							if switching.is_none() && actionable {
 								self.state = State::Running { awaiting, switching };
 								continue;
 							}
