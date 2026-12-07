@@ -23,6 +23,7 @@ fn measure(flight: usize, batch: usize, steady: bool) -> (Duration, usize) {
         mtu: PACKET,
         rtt: Duration::from_millis(10),
         seed: 0,
+        connection: 0,
     };
     let mut bbr = Bbr3::new(Arc::new(config), init);
     let mut delivery = Delivery::default();

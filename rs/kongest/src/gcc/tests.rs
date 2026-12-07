@@ -65,6 +65,7 @@ impl Sim {
             mtu: MTU,
             rtt: Duration::from_millis(333),
             seed: 0,
+            connection: 0,
         });
         Self {
             gcc,
@@ -384,6 +385,7 @@ fn probe_inflight_rounds_up_to_a_packet() {
         mtu: MTU,
         rtt: Duration::from_millis(100),
         seed: 0,
+        connection: 0,
     });
     // 3000 bytes, two and a half packets
     gcc.prober
@@ -455,6 +457,7 @@ fn survives_hostile_receive_times() {
         mtu: MTU,
         rtt: Duration::from_millis(100),
         seed: 0,
+        connection: 0,
     });
     let times = [
         Some(Duration::ZERO),
@@ -506,6 +509,7 @@ fn window_floor_tracks_mtu() {
         mtu: LARGE,
         rtt: Duration::from_millis(10),
         seed: 0,
+        connection: 0,
     });
     for _ in 0..200 {
         now = now.saturating_add(Duration::from_millis(10));

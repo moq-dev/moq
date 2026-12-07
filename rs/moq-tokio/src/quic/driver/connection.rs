@@ -599,6 +599,11 @@ impl Connection {
 		self.0.stable_id()
 	}
 
+	/// See [`kuic::connection::Connection::tag`]
+	pub fn tag(&self) -> u64 {
+		self.0.state.lock().inner.tag()
+	}
+
 	/// See [`kuic::connection::Connection::set_limits`]
 	pub fn set_limits(&self, limits: kuic::Limits) -> Result<(), kuic::LimitsError> {
 		self.0.state.lock().inner.set_limits(limits)

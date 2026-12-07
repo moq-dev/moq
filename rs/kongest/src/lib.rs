@@ -363,16 +363,21 @@ pub struct Init {
     /// Seeds whatever the controller randomizes, such as BBR3's probe phases, so a seeded
     /// connection replays it.
     pub seed: u64,
+    /// Identifies the connection the controller serves: every controller one connection builds
+    /// gets the same value, and kuic gives each connection in a process its own.
+    pub connection: u64,
 }
 
 impl Init {
-    /// A path starting at `now` with `mtu` and an `rtt` estimate, seeded with zero.
+    /// A path starting at `now` with `mtu` and an `rtt` estimate, seeded with zero, on
+    /// connection zero.
     pub fn new(now: Instant, mtu: u16, rtt: Duration) -> Self {
         Self {
             now,
             mtu,
             rtt,
             seed: 0,
+            connection: 0,
         }
     }
 }
@@ -425,6 +430,7 @@ mod tests {
             mtu,
             rtt: Duration::from_millis(100),
             seed: 0,
+            connection: 0,
         }
     }
 

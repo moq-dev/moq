@@ -291,6 +291,12 @@ impl Connection {
 		route!(&self.inner, c => c.rtt())
 	}
 
+	/// Identifies this connection among every connection in the process, as the
+	/// [`congestion::Init::connection`] each of its controllers is built with
+	pub fn tag(&self) -> u64 {
+		route!(&self.inner, c => c.tag())
+	}
+
 	/// The connection's congestion controller
 	#[cfg(test)]
 	pub(crate) fn congestion_state(&self) -> &dyn congestion::Controller {

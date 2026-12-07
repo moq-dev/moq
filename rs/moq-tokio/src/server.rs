@@ -1311,6 +1311,10 @@ pub struct Link {
 	/// The negotiated application protocol: the TLS ALPN on raw QUIC, the chosen
 	/// sub-protocol on WebTransport and WebSocket.
 	pub alpn: Option<String>,
+	/// The QUIC connection's [`kongest::Init::connection`], which matches the session to the
+	/// controllers a [`CongestionControl::Custom`](crate::quic::CongestionControl::Custom)
+	/// factory built for it. `None` on the stream transports, which kuic does not drive.
+	pub connection: Option<u64>,
 }
 
 /// Changes one accepted QUIC connection's limits while its session runs, from
@@ -2075,6 +2079,7 @@ mod tests {
 			local: Some("127.0.0.1:443".parse().unwrap()),
 			server_name: Some("example.com".into()),
 			alpn: Some("qmux-01.moq-lite-06".into()),
+			connection: None,
 		};
 		options.identity = Some(crate::tls::PeerIdentity::from_chain(Vec::new()));
 		let accept = tokio::spawn(crate::websocket::accept_request(server, options));

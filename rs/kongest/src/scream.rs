@@ -594,6 +594,7 @@ mod tests {
                 mtu: MTU,
                 rtt: Duration::from_millis(333),
                 seed: 0,
+                connection: 0,
             },
         )
     }

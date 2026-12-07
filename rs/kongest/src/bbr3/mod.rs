@@ -2350,6 +2350,7 @@ mod test {
                 mtu,
                 rtt: Duration::from_millis(333),
                 seed: 0,
+                connection: 0,
             };
             Self {
                 bbr: Bbr3::new(config, init),
@@ -2774,6 +2775,7 @@ mod test {
             mtu: 2500,
             rtt: Duration::from_millis(333),
             seed: 17,
+            connection: 0,
         };
         let mut bbr3 = Bbr3::new(Arc::new(Config::default()), init);
         bbr3.pick_probe_wait();

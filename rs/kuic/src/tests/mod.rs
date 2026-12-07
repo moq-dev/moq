@@ -8888,6 +8888,40 @@ fn default_controller_supports_bandwidth_probing() {
 	assert!(controller.metrics().pacing_rate.is_some());
 }
 
+/// Records the connection every controller it builds is for.
+#[derive(Default)]
+struct ConnectionRecorder(Mutex<Vec<u64>>);
+
+impl Factory for ConnectionRecorder {
+	fn build(self: Arc<Self>, init: congestion::Init) -> Box<dyn Controller> {
+		self.0.lock().unwrap().push(init.connection);
+		Box::new(congestion::Unlimited)
+	}
+}
+
+#[test]
+fn controllers_carry_their_connection_tag() {
+	let _guard = subscribe();
+	let recorder = Arc::new(ConnectionRecorder::default());
+	let mut server = server_config();
+	server.transport.congestion = recorder.clone();
+	let mut pair = Pair::new(Default::default(), server);
+
+	let (client_ch, first) = pair.connect();
+	let first = pair.server_conn_mut(first).tag();
+
+	// A new path rebuilds the controller for the same connection.
+	pair.client.addr = SocketAddr::new(Ipv4Addr::new(127, 0, 0, 1).into(), pair.next_port());
+	pair.client_conn_mut(client_ch).ping();
+	pair.drive();
+
+	// A second connection from the same client address.
+	let (_, second) = pair.connect();
+	let second = pair.server_conn_mut(second).tag();
+	assert_ne!(first, second);
+	assert_eq!(*recorder.0.lock().unwrap(), [first, first, second]);
+}
+
 /// A local close owes the peer a CONNECTION_CLOSE until a transmit hands it over, and the peer it
 /// reaches owes none back
 #[test]

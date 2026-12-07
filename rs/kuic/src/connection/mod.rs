@@ -354,7 +354,15 @@ impl<R: Route> Conn<R> {
 			ack_heard: false,
 		});
 		let mut rng = StdRng::from_seed(rng_seed);
-		let path = PathData::new(remote, allow_mtud, None, 0, now, rng.random(), &config);
+		let streams = StreamsState::new(
+			side,
+			config.max_streams(),
+			config.max_streams(),
+			config.send_window(),
+			config.receive_window(),
+			config.stream_receive_window(),
+		);
+		let path = PathData::new(remote, allow_mtud, None, 0, now, rng.random(), streams.tag, &config);
 		let mut this = Self {
 			route: PhantomData,
 			grease_quic_bit,
@@ -435,14 +443,7 @@ impl<R: Route> Conn<R> {
 			bandwidth_probe: BandwidthProbe::new(&config, now),
 			receiving_ecn: false,
 
-			streams: StreamsState::new(
-				side,
-				config.max_streams(),
-				config.max_streams(),
-				config.send_window(),
-				config.receive_window(),
-				config.stream_receive_window(),
-			),
+			streams,
 			datagrams: DatagramState::default(),
 			config,
 			rem_cids: CidQueue::new(rem_cid),
@@ -1865,6 +1866,10 @@ impl<R: Route> Conn<R> {
 		self.path.rtt.get()
 	}
 
+	pub fn tag(&self) -> u64 {
+		self.streams.tag.0
+	}
+
 	#[cfg(test)]
 	pub fn congestion_state(&self) -> &dyn congestion::Controller {
 		self.path.congestion.as_ref()
@@ -1887,7 +1892,7 @@ impl<R: Route> Conn<R> {
 
 	#[cfg(test)]
 	pub(crate) fn path_changed(&mut self, now: Instant) {
-		self.path.reset(now, self.rng.random(), &self.config);
+		self.path.reset(now, self.rng.random(), self.streams.tag, &self.config);
 		bandwidth_probe::report_target(&mut *self.path.congestion, self.bandwidth_probe.target());
 		// The rebuilt controller never sees state the old one gave packets still in flight.
 		for space in SpaceId::iter() {
@@ -4056,6 +4061,7 @@ impl<R: Route> Conn<R> {
 				self.path_counter,
 				now,
 				self.rng.random(),
+				self.streams.tag,
 				&self.config,
 			)
 		};

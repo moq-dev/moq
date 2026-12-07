@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `server::Request::link`, the session's `server::Link`.
 
+- `server::Link::connection`, the QUIC connection's `kongest::Init::connection`, so a `quic::CongestionControl::Custom` factory's controllers can be matched to the sessions they serve.
+
 ### Deprecated
 
 - `server::Request::remote_addr`, `local_addr`, `server_name`, and `alpn`: read `link().remote`, `link().local`, `link().server_name`, and `link().alpn` instead.

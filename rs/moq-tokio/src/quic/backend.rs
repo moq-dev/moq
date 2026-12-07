@@ -877,6 +877,7 @@ pub(crate) async fn accept(
 		local: None,
 		server_name: (!host.is_empty()).then(|| host.clone()),
 		alpn: None,
+		connection: Some(conn.tag()),
 	};
 
 	match alpn.as_str() {

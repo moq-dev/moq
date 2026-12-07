@@ -3,6 +3,7 @@ use std::{cmp, net::SocketAddr};
 use tracing::trace;
 
 use super::{
+	ConnectionTag,
 	mtud::MtuDiscovery,
 	spaces::{PacketSpace, SentPacket},
 };
@@ -78,15 +79,26 @@ pub(super) struct PathData {
 	generation: u64,
 }
 
-/// Builds the configured congestion controller for a path starting now at `mtu`, randomized
-/// from `seed`.
-fn build_congestion(now: Instant, mtu: u16, seed: u64, config: &transport::Config) -> Box<dyn congestion::Controller> {
+/// Builds the configured congestion controller for `connection`'s path starting now at `mtu`,
+/// randomized from `seed`.
+fn build_congestion(
+	now: Instant,
+	mtu: u16,
+	seed: u64,
+	connection: ConnectionTag,
+	config: &transport::Config,
+) -> Box<dyn congestion::Controller> {
 	let mut init = congestion::Init::new(now, mtu, config.initial_rtt);
 	init.seed = seed;
+	init.connection = connection.0;
 	config.congestion.clone().build(init)
 }
 
 impl PathData {
+	#[expect(
+		clippy::too_many_arguments,
+		reason = "private plumbing; a single-use argument struct would only rename the parameters"
+	)]
 	pub(super) fn new(
 		remote: SocketAddr,
 		allow_mtud: bool,
@@ -94,6 +106,7 @@ impl PathData {
 		generation: u64,
 		now: Instant,
 		seed: u64,
+		connection: ConnectionTag,
 		config: &transport::Config,
 	) -> Self {
 		let initial_mtu = config.get_initial_mtu();
@@ -112,7 +125,7 @@ impl PathData {
 			rtt: RttEstimator::new(config.initial_rtt),
 			sending_ecn: true,
 			// Sized for the MTU discovery starts at, which a known peer limit may have lowered
-			congestion: build_congestion(now, mtud.current_mtu(), seed, config),
+			congestion: build_congestion(now, mtud.current_mtu(), seed, connection, config),
 			delivery: congestion::Delivery::default(),
 			challenge: None,
 			validated: false,
@@ -153,11 +166,11 @@ impl PathData {
 	///
 	/// This is useful when it is known the underlying path has changed.
 	#[cfg(test)]
-	pub(super) fn reset(&mut self, now: Instant, seed: u64, config: &transport::Config) {
+	pub(super) fn reset(&mut self, now: Instant, seed: u64, connection: ConnectionTag, config: &transport::Config) {
 		self.rtt = RttEstimator::new(config.initial_rtt);
 		self.reordering = config.packet_threshold;
 		self.mtud.reset(config.get_initial_mtu(), config.min_mtu);
-		self.congestion = build_congestion(now, self.mtud.current_mtu(), seed, config);
+		self.congestion = build_congestion(now, self.mtud.current_mtu(), seed, connection, config);
 		self.delivery = congestion::Delivery::default();
 	}
 

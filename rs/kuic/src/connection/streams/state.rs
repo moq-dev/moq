@@ -116,7 +116,7 @@ pub(crate) struct StreamsState {
 	#[cfg(test)]
 	pub(super) scans: usize,
 	/// Which connection the send groups, offsets, and leases handed out here belong to
-	pub(super) tag: ConnectionTag,
+	pub(crate) tag: ConnectionTag,
 	/// Total quantity of outgoing data retained in send buffers, including acknowledged data
 	pub(super) buffered_data: u64,
 	/// Configured upper bound for `buffered_data`.

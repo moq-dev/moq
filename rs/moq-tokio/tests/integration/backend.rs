@@ -1169,6 +1169,70 @@ async fn connect_once(
 	Ok((client, connection))
 }
 
+/// Records the connection every controller it builds is for.
+#[derive(Default)]
+struct ConnectionRecorder(std::sync::Mutex<Vec<u64>>);
+
+impl kongest::Factory for ConnectionRecorder {
+	fn build(self: std::sync::Arc<Self>, init: kongest::Init) -> Box<dyn kongest::Controller> {
+		self.0.lock().unwrap().push(init.connection);
+		Box::new(kongest::Unlimited)
+	}
+}
+
+/// Two sessions dialed at once from one client socket share a remote address, so the link's
+/// connection is what tells apart the controllers a custom factory built for each.
+#[tokio::test]
+async fn quic_link_names_the_controllers_connection() {
+	let recorder = std::sync::Arc::new(ConnectionRecorder::default());
+	let mut quic = moq_tokio::quic::Config::default();
+	quic.congestion_control = Some(moq_tokio::quic::CongestionControl::Custom(recorder.clone()));
+
+	let mut server_config = moq_tokio::listen::Config::default();
+	server_config.bind = Some("127.0.0.1:0".parse().unwrap());
+	server_config.tls.generate = vec!["localhost".into()];
+	let server = server_config.init(quic).expect("failed to init server");
+	let mut server = server.listen().await.expect("failed to listen");
+	let url: url::Url = format!("moqt://localhost:{}", server.local_addr().unwrap().port())
+		.parse()
+		.unwrap();
+
+	let mut client_config = moq_tokio::connect::Config::default();
+	client_config.tls.insecure = Some(true);
+	client_config.bind = Some("127.0.0.1:0".parse().unwrap());
+	let client = client_config
+		.init(Default::default())
+		.expect("failed to init client")
+		.with_subscriber(moq_tokio::origin::spawn());
+	let dials: Vec<_> = (0..2)
+		.map(|_| tokio::spawn(connect_once(client.clone(), url.clone())))
+		.collect();
+
+	let mut links = Vec::new();
+	let mut sessions = Vec::new();
+	for _ in &dials {
+		let request = kio::clock::timeout(TIMEOUT, server.accept())
+			.await
+			.expect("accept timed out")
+			.expect("no incoming connection");
+		links.push(request.link().clone());
+		sessions.push(request.ok().await.expect("server handshake failed"));
+	}
+	let mut connected = Vec::new();
+	for dial in dials {
+		let dialed = kio::clock::timeout(TIMEOUT, dial).await.expect("connect timed out");
+		connected.push(dialed.unwrap().expect("client connect failed"));
+	}
+
+	assert_eq!(links[0].remote, links[1].remote);
+	let mut connections: Vec<u64> = links.iter().map(|link| link.connection.unwrap()).collect();
+	assert_ne!(connections[0], connections[1]);
+	let mut built = recorder.0.lock().unwrap().clone();
+	connections.sort_unstable();
+	built.sort_unstable();
+	assert_eq!(built, connections);
+}
+
 // ── flow control ────────────────────────────────────────────────────
 
 /// Run a connect with the stream and send windows pinned well under the payload, so
