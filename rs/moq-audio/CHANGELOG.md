@@ -9,6 +9,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `Bus::tap` reads one source's own samples as `bus::Block`s stamped on the bus clock, as they enter the bus before the strip's sync delay, pan, gain, and mute, so a caller can time an event in that source (such as a clap, to calibrate `Strip::set_delay`). A tap that falls behind skips as a mix's `Reader` does; a source with no tap costs nothing extra.
 - `encode::Codec::Aac` encodes on Windows through Media Foundation's AAC encoder, in mono, stereo, or 5.1. A sample rate, layout, or bitrate outside the encoder's table is refused at construction, naming what it offers; an unset bitrate takes the lowest offered at or above 64 kbps per channel.
+- `encode::Publication::set_muted` mutes a capture publication without ending
+  its track. The track declares an end, as a voice encode's pause does, so
+  players stay subscribed and fill the pause with comfort noise. A buffer is
+  skipped, neither encoded nor retained, when its first sample's capture
+  instant falls in the mute, even when the capture hands it over after the
+  unmute; one that straddles the unmute is skipped whole. That instant is an
+  estimate that can run late (by a callback's delivery delay on cpal, and by
+  the whole delivery delay for a buffer without a usable host capture time),
+  so the first buffer published after an unmute can open with up to that much
+  audio from before it. `Publication::level` keeps measuring the input while
+  muted.
+- Capture audio without a usable host capture time (macOS system audio, a cpal
+  callback whose timestamp can't be placed, a WASAPI timestamp error) is
+  placed to end when the source receives it, rather than stamped when the
+  encode reads it. WASAPI packets that queued while the capture thread was
+  late are placed one behind another. A cpal callback whose host capture mark
+  falls nearer the callback than the buffer is long is likewise placed to end
+  no later than its arrival.
+- A microphone buffer with echo cancellation on is stamped at the capture
+  instant of the audio it carries, rather than up to 10 ms late: the canceller
+  hands back a partial frame it held from the previous callback.
+- `encode::Producer::discontinuity` bounds the open group where its last packet
+  ends before the marker, as a voice encode's pause does.
 - `decode::Consumer::from_binding` subscribes to a rendition through a `moq_mux::Binding`, which follows a cold on-demand claim onto the job it started.
 - `aec::Processor::reset` restores the state `new` built: it no longer hands the echo canceller a zero delay hint when no delay was ever set.
 - [**breaking**] `Layout::Discrete` holds a `NonZeroU32`, so a zero-channel layout can't be built.
