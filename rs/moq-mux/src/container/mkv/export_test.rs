@@ -1892,6 +1892,83 @@ async fn a_malformed_text_frame_ends_only_its_track() {
 	assert_eq!(blocks(out).len(), 4, "every video frame");
 }
 
+/// A text frame whose Legacy timestamp prefix is cut short ends only its subtitle track, like a
+/// malformed payload: every video frame is still written.
+#[tokio::test(start_paused = true)]
+async fn a_truncated_text_frame_ends_only_its_track() {
+	use hang::catalog::TextFormat;
+
+	let mut live = Live::avc3();
+	// A raw producer writes no prefix, so the Legacy reader takes `0xff` as an 8-byte varint.
+	let raw = crate::catalog::hang::Wire::raw(crate::container::Kind::Data);
+	let mut utf8 = live.add_track_in(".utf8", raw, |catalog, name| {
+		let mut config = hang::catalog::TextConfig::new(TextFormat::Utf8);
+		config.container = hang::catalog::Container::Legacy;
+		catalog.modify(None).unwrap().text.renditions.insert(name, config);
+	});
+	for ms in [0, 1000, 2000, 3000] {
+		live.track.write(video_frame(ms * 1000, true)).unwrap();
+	}
+	utf8.write(raw_frame(500_000, b"\xff", true)).unwrap();
+	live.track.finish_in_place().unwrap();
+	let _finished = utf8.finish().unwrap();
+	live.catalog.finish().unwrap();
+
+	let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+	let mut out = Vec::new();
+	while let Some(chunk) = export.next().await.unwrap() {
+		out.extend_from_slice(&chunk);
+	}
+
+	let (entries, text) = text_blocks(&out);
+	number_of(&entries, "S_TEXT/UTF8");
+	assert!(text.is_empty(), "{text:?}");
+	assert_eq!(blocks(out).len(), 4, "every video frame");
+}
+
+/// A text rendition in a container the export can't read, CMAF or one it doesn't know, is left
+/// out instead of failing the catalog update and with it the video.
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_text_container_is_ignored() {
+	use hang::catalog::TextFormat;
+
+	let mut live = Live::avc3();
+	let containers = [
+		hang::catalog::Container::Cmaf {
+			init: Bytes::from_static(b"not an init"),
+		},
+		serde_json::from_value(serde_json::json!({ "kind": "future" })).unwrap(),
+	];
+	let mut tracks = Vec::new();
+	for container in containers {
+		tracks.push(live.add_track(".vtt", |catalog, name| {
+			let mut config = hang::catalog::TextConfig::new(TextFormat::Vtt);
+			config.container = container;
+			catalog.modify(None).unwrap().text.renditions.insert(name, config);
+		}));
+	}
+	for ms in [0, 1000] {
+		live.track.write(video_frame(ms * 1000, true)).unwrap();
+	}
+	live.track.finish_in_place().unwrap();
+	for track in tracks {
+		let _finished = track.finish().unwrap();
+	}
+	live.catalog.finish().unwrap();
+
+	let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+	let mut out = Vec::new();
+	while let Some(chunk) = export.next().await.unwrap() {
+		out.extend_from_slice(&chunk);
+	}
+
+	let (entries, _) = text_blocks(&out);
+	assert_eq!(entries.len(), 1, "only the video: {entries:?}");
+	assert_eq!(blocks(out).len(), 2, "every video frame");
+}
+
 /// A text rendition sharing its name with a media one, as English audio and English captions both
 /// named `en` may, still gets its own subtitle track: tracks are keyed by kind and name.
 #[tokio::test(start_paused = true)]

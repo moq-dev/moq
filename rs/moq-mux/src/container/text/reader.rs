@@ -128,7 +128,9 @@ impl<S: Stream> Reader<S> {
 			.text
 			.renditions
 			.iter()
-			.filter(|(_, config)| Decoder::supports(&config.format))
+			.filter(|(name, config)| {
+				Decoder::supports(&config.format) && crate::catalog::hang::supported_text(name, &config.container)
+			})
 			.collect::<Vec<_>>();
 		if picked.len() > 1 {
 			tracing::warn!(

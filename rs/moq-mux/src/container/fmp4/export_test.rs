@@ -3406,6 +3406,51 @@ async fn a_malformed_text_frame_fails_only_its_track() {
 	assert_eq!(samples_per_track(&fragments).keys().collect::<Vec<_>>(), [&video]);
 }
 
+/// A text frame whose Legacy timestamp prefix is cut short fails the text track alone, like a
+/// frame its format refuses, and the video plays on.
+#[tokio::test(start_paused = true)]
+async fn a_truncated_text_frame_fails_only_its_track() {
+	let mut live = Live::avc3();
+	// A raw producer writes no prefix, so the Legacy reader takes `0xff` as an 8-byte varint.
+	let raw = crate::catalog::hang::Wire::raw(crate::container::Kind::Data);
+	let mut text = live.add_track_in(".text", raw, |catalog, name| {
+		let mut config = hang::catalog::TextConfig::new(hang::catalog::TextFormat::Utf8);
+		config.container = hang::catalog::Container::Legacy;
+		catalog.modify(None).unwrap().text.renditions.insert(name, config);
+	});
+	text.write(text_frame(0, b"\xff")).unwrap();
+	live.track.write(video_frame(0, true)).unwrap();
+	live.track.write(video_frame(1_000_000, true)).unwrap();
+	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+	let init = chunk_now(&mut exporter).await.init().expect("init");
+	let fragments = drain_now(&mut exporter).await;
+	let video = handler_trak(&init, b"vide").tkhd.track_id;
+	assert_eq!(samples_per_track(&fragments).keys().collect::<Vec<_>>(), [&video]);
+}
+
+/// A `vtt` rendition in a CMAF container, whose init the fMP4 wire refuses, is left out instead of
+/// failing the catalog update and with it the video.
+#[tokio::test(start_paused = true)]
+async fn a_cmaf_text_rendition_is_ignored() {
+	let mut live = Live::avc3();
+	let _text = live.add_track(".text", |catalog, name| {
+		let mut config = hang::catalog::TextConfig::new(hang::catalog::TextFormat::Vtt);
+		config.container = hang::catalog::Container::Cmaf {
+			init: Bytes::from_static(b"not an init"),
+		};
+		catalog.modify(None).unwrap().text.renditions.insert(name, config);
+	});
+	live.track.write(video_frame(0, true)).unwrap();
+	live.track.write(video_frame(1_000_000, true)).unwrap();
+	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+	let init = chunk_now(&mut exporter).await.init().expect("init");
+	let fragments = drain_now(&mut exporter).await;
+	let video = handler_trak(&init, b"vide").tkhd.track_id;
+	assert_eq!(samples_per_track(&fragments).keys().collect::<Vec<_>>(), [&video]);
+}
+
 /// The init is out, so a text rendition that joins later has no track; it is ignored rather than
 /// failing the export.
 #[tokio::test(start_paused = true)]

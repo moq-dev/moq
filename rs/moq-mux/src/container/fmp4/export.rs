@@ -637,8 +637,8 @@ impl Fmp4Track {
 	/// states its duration, so nothing read later changes it. Once the track reads no more, the
 	/// samples its cues reach are written out.
 	///
-	/// Returns the error a failed track ended with: its source was lost, or a frame its format
-	/// refuses, which fails the rendition alone.
+	/// Returns the error a failed track ended with, which fails the rendition alone: its source
+	/// was lost or unreadable, or a frame its format refuses.
 	fn read_text(&mut self, waiter: &kio::Waiter, waiting: bool) -> Result<Option<crate::Error>> {
 		let Self {
 			text: Some(text),
@@ -662,12 +662,14 @@ impl Fmp4Track {
 			let Phase::Reading(subscription) = phase else {
 				return Ok(None);
 			};
+			// Any failure reading captions ends only their track, like a frame its format refuses.
 			let event = match subscription.source.poll_event(waiter) {
-				Poll::Ready(Err(err)) if subscription.source.lost() => {
+				Poll::Ready(Err(err)) => {
 					phase.lose();
 					return Ok(Some(err));
 				}
-				event => event?,
+				Poll::Ready(Ok(event)) => Poll::Ready(event),
+				Poll::Pending => Poll::Pending,
 			};
 			let decoded = match event {
 				Poll::Ready(Some(Event::Frame { frame, .. })) => text.decode(&frame),
@@ -1273,7 +1275,7 @@ impl<S: Stream> Export<S> {
 			.renditions
 			.retain(|name, config| crate::catalog::hang::supported(name, &config.container));
 		catalog.text.renditions.retain(|name, config| {
-			super::wvtt::supports(&config.format) && crate::catalog::hang::supported(name, &config.container)
+			super::wvtt::supports(&config.format) && crate::catalog::hang::supported_text(name, &config.container)
 		});
 		self.source.retain_selectable(&mut catalog);
 

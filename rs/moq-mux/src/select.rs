@@ -16,7 +16,7 @@
 
 use hang::catalog::{AudioCodecKind, AudioConfig, TextConfig, VideoCodecKind, VideoConfig};
 
-use crate::catalog::hang::{Catalog, CatalogExt, supported};
+use crate::catalog::hang::{Catalog, CatalogExt, supported, supported_text};
 
 /// Which renditions of a broadcast to keep.
 ///
@@ -42,7 +42,7 @@ impl Broadcast {
 		self
 	}
 
-	/// Narrow text renditions by `text`; without it every text rendition in a known container is kept.
+	/// Narrow text renditions by `text`; without it every text rendition in a readable container is kept.
 	pub fn text(mut self, text: Text) -> Self {
 		self.text = Some(text);
 		self
@@ -74,7 +74,7 @@ impl Broadcast {
 				.retain(|name, config| audio.matches(name, config)),
 			None => catalog.audio.renditions.clear(),
 		}
-		// Without criteria every text rendition is kept, save one in a container no exporter reads.
+		// Without criteria every text rendition is kept, save one in a container no exporter reads (CMAF or unknown).
 		let text = self.text.clone().unwrap_or_default();
 		catalog
 			.text
@@ -153,7 +153,7 @@ impl Text {
 	}
 
 	fn matches(&self, name: &str, config: &TextConfig) -> bool {
-		supported(name, &config.container) && (self.name.is_empty() || self.name.iter().any(|n| n == name))
+		supported_text(name, &config.container) && (self.name.is_empty() || self.name.iter().any(|n| n == name))
 	}
 }
 
@@ -221,13 +221,18 @@ mod tests {
 	}
 
 	#[test]
-	fn text_keeps_every_rendition_in_a_known_container() {
+	fn text_keeps_every_rendition_in_a_readable_container() {
 		let mut catalog = catalog(vec![], vec![]);
 		let known = hang::catalog::TextConfig::new(hang::catalog::TextFormat::Vtt);
 		let mut future = known.clone();
 		future.container = serde_json::from_value(serde_json::json!({ "kind": "future" })).unwrap();
+		let mut cmaf = known.clone();
+		cmaf.container = hang::catalog::Container::Cmaf {
+			init: bytes::Bytes::from_static(b"init"),
+		};
 		catalog.text.renditions.insert("en".into(), known);
 		catalog.text.renditions.insert("fr".into(), future);
+		catalog.text.renditions.insert("de".into(), cmaf);
 		Broadcast::default().retain(&mut catalog);
 		assert_eq!(catalog.text.renditions.keys().collect::<Vec<_>>(), ["en"]);
 	}

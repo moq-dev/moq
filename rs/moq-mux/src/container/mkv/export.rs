@@ -58,13 +58,14 @@ const TIMESTAMP_SCALE_NS: u64 = 1_000_000;
 ///
 /// ## Text
 ///
-/// Every text rendition whose format has cues ([`Decoder::supports`]) becomes a subtitle track:
+/// Every text rendition whose format has cues ([`Decoder::supports`]), in a container other than
+/// CMAF, becomes a subtitle track (one in a CMAF or unknown container is ignored with a warning):
 /// `utf8` as `S_TEXT/UTF8` (SubRip text), and `vtt`, `ttml`, and `transcript` as `S_TEXT/WEBVTT`.
 /// Each cue is a BlockGroup with its duration, written once every cue starting before it is
 /// final, before the first media frame it does not follow. Text never holds media back: a cue
 /// that becomes final after media past its start went out joins the open cluster, starting before
 /// it, and is dropped with a warning once that is further back than a block timestamp reaches.
-/// A malformed text frame ends only its track, which keeps the cues it already wrote.
+/// A malformed or unreadable text frame ends only its track, which keeps the cues it already wrote.
 pub struct Export<S: Stream> {
 	source: crate::Source,
 	catalog: Option<S>,
@@ -284,12 +285,17 @@ impl MkvTrack {
 			return Ok(None);
 		};
 		while self.read == Read::Live && cues.bytes < crate::jitter::MAX_BYTES {
+			// Any failure reading captions ends only their track, like a malformed text frame.
 			let event = match self.source.poll_event(waiter) {
-				Poll::Ready(Err(err)) if self.source.lost() => {
+				Poll::Ready(Err(err)) => {
 					self.read = Read::Lost;
+					if !self.source.lost() {
+						self.source.stop();
+					}
 					return Ok(Some(err));
 				}
-				event => event?,
+				Poll::Ready(Ok(event)) => Poll::Ready(event),
+				Poll::Pending => Poll::Pending,
 			};
 			match event {
 				Poll::Ready(Some(Event::Frame { frame, .. })) => {
@@ -946,6 +952,11 @@ impl<S: Stream> Export<S> {
 
 	fn update_catalog(&mut self, mut catalog: Catalog) -> Result<()> {
 		self.source.retain_selectable(&mut catalog);
+		// Unlike media, a text rendition no exporter can read is ignored: captions never fail the export.
+		catalog
+			.text
+			.renditions
+			.retain(|name, config| crate::catalog::hang::supported_text(name, &config.container));
 
 		// Checked on every listing, so a rendition moved to a CMAF track is refused too.
 		let mut active: HashMap<String, ()> = HashMap::new();
