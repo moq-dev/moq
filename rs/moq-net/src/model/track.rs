@@ -9652,7 +9652,9 @@ impl Consumer {
 	/// aborted, or on a failed copy) needs the route. The fetch joins the copy's demand, so
 	/// a copy kept busy only by fetches stays cached at its session.
 	fn parked_whole(&self, key: u64, frame_start: u64) -> Option<(kio::Consumer<TrackState>, group::Consumer)> {
-		let copy = self.with_state(|state| state?.read().routes.as_ref()?.parked())?;
+		// The routes cloned out first, so the logical track's lock never nests the route's.
+		let routes = self.with_state(|state| state?.read().routes.clone())?;
+		let copy = routes.parked()?;
 		copy.with_state(|state| {
 			let state = state?;
 			let group = {
@@ -16047,10 +16049,13 @@ impl Subscriber {
 	pub(crate) fn join_start(&self, placed: u64, budget: Duration) -> u64 {
 		match &self.inner {
 			Inner::Plain(cursor) => cursor.state.read().join_start(placed, budget),
-			Inner::Resume(_, logical) => match logical.state.read().routes.clone() {
-				Some(routes) => routes.serving().map_or(placed, |copy| copy.join_start(placed, budget)),
-				None => placed,
-			},
+			// Cloned out first, so the logical track's lock is released before the copy's is taken.
+			Inner::Resume(_, logical) => {
+				let routes = logical.state.read().routes.clone();
+				routes
+					.and_then(|routes| routes.serving())
+					.map_or(placed, |copy| copy.join_start(placed, budget))
+			}
 		}
 	}
 
@@ -16060,12 +16065,12 @@ impl Subscriber {
 	pub(crate) fn fresh_start(&self, placed: u64, budget: Duration, cap: Option<u64>) -> u64 {
 		match &self.inner {
 			Inner::Plain(cursor) => cursor.state.read().fresh_start(placed, budget, cap),
-			Inner::Resume(_, logical) => match logical.state.read().routes.clone() {
-				Some(routes) => routes
-					.serving()
-					.map_or(placed, |copy| copy.fresh_start(placed, budget, cap)),
-				None => placed,
-			},
+			Inner::Resume(_, logical) => {
+				let routes = logical.state.read().routes.clone();
+				routes
+					.and_then(|routes| routes.serving())
+					.map_or(placed, |copy| copy.fresh_start(placed, budget, cap))
+			}
 		}
 	}
 

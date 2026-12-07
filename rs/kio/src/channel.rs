@@ -31,7 +31,10 @@ use std::{
 	task::Poll,
 };
 
-use crate::waiter::{Waiter, WaiterList};
+use crate::{
+	order,
+	waiter::{Waiter, WaiterList},
+};
 
 /// Set in [`Channel::version`] once the channel closes.
 const CLOSED: u64 = 1;
@@ -49,6 +52,8 @@ pub(crate) struct Channel<T> {
 	/// changes, so a poll can tell its waiter is still parked without that lock.
 	value_tag: AtomicU64,
 	waiters: Mutex<Waiters>,
+	/// Part of the value lock's class for the debug lock-order checker.
+	site: order::Site,
 }
 
 // SAFETY: every field but `value` is `Send + Sync` for any `T`, and `Mutex<T>` is both
@@ -73,19 +78,16 @@ pub(crate) struct Waiters {
 	pub consumer: WaiterList,
 }
 
-impl<T: Default> Default for Channel<T> {
-	fn default() -> Self {
-		Self::new(T::default())
-	}
-}
-
 impl<T> Channel<T> {
+	/// A channel holding `value`, its lock's class named by the caller's location in debug builds.
+	#[cfg_attr(debug_assertions, track_caller)]
 	pub fn new(value: T) -> Self {
 		Self {
 			value: Mutex::new(value),
 			version: AtomicU64::new(0),
 			value_tag: AtomicU64::new(0),
 			waiters: Mutex::default(),
+			site: order::Site::caller(),
 		}
 	}
 
@@ -95,9 +97,11 @@ impl<T> Channel<T> {
 	/// other handle sharing this state, or into a double panic (and an abort) from a
 	/// `Drop` that locks it.
 	pub fn read(&self) -> Ref<'_, T> {
+		let held = order::acquire::<T>(self.site);
 		Ref {
 			value: self.value.lock().unwrap_or_else(PoisonError::into_inner),
 			channel: self,
+			held,
 		}
 	}
 
@@ -298,6 +302,7 @@ pub struct Mut<'a, T> {
 	channel: &'a Channel<T>,
 	modified: bool,
 	closing: bool,
+	held: order::Held,
 }
 
 impl<'a, T> Mut<'a, T> {
@@ -307,6 +312,7 @@ impl<'a, T> Mut<'a, T> {
 			channel: guard.channel,
 			modified: false,
 			closing: false,
+			held: guard.held,
 		}
 	}
 
@@ -353,6 +359,7 @@ impl<T> Drop for Mut<'_, T> {
 		self.channel.publish(self.closing);
 		// Release the value's lock before waking, so a woken reader doesn't block on it.
 		drop(value);
+		self.held.release();
 		self.channel.wake(self.closing);
 	}
 }
@@ -363,6 +370,7 @@ impl<T> Drop for Mut<'_, T> {
 pub struct Ref<'a, T> {
 	value: MutexGuard<'a, T>,
 	channel: &'a Channel<T>,
+	held: order::Held,
 }
 
 impl<T> Ref<'_, T> {

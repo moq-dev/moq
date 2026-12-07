@@ -379,7 +379,9 @@ impl Held {
 	/// under [`Config::max_concurrent_uni_streams`] and [`Config::max_concurrent_bi_streams`].
 	pub(crate) fn streams(&self) -> usize {
 		let incoming = &self.conn.incoming[self.local];
-		*incoming.uni_open.read() + *incoming.bi_open.read()
+		// One at a time: two guards in one expression would hold both counts' locks at once.
+		let uni = *incoming.uni_open.read();
+		uni + *incoming.bi_open.read()
 	}
 }
 
