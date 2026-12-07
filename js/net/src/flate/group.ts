@@ -112,6 +112,14 @@ export class Compression {
 		this.bytes += entry.plain.length;
 	}
 
+	/** Advance the dictionary past a frame no reader inflated, keeping none of its plain bytes. */
+	#skip(entry: Entry): void {
+		this.#decoder ??= new Decoder();
+		this.#decoder.skip(entry.slice.payload, entry.slice.inflated);
+		this.#pending.shift();
+		this.#decoded = entry.index + 1;
+	}
+
 	/** Advance the dictionary through a shed prefix, retaining neither its slices nor plain bytes. */
 	shed(base: number): void {
 		while (this.#frames.first && this.#frames.first.index < base) {
@@ -119,7 +127,7 @@ export class Compression {
 			// Later slices depend on this dictionary even if no plain reader took the prefix.
 			if (entry.index >= this.#decoded && !this.#failed) {
 				try {
-					this.#decode(entry);
+					this.#skip(entry);
 				} catch (error) {
 					this.abort(error instanceof Error ? error : new Error(String(error)));
 					break;

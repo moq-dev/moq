@@ -87,16 +87,16 @@ impl Encoder {
 	}
 }
 
-/// The most bytes [`Encoder::frame`] or zlib's deflate yields for `len` plain bytes, at any
-/// level and whatever the window already holds.
+/// The most bytes [`Encoder::frame`] or any zlib-family deflate yields for `len` plain bytes,
+/// at any level, window, and memory level, whatever the window already holds.
 ///
-/// zlib's `deflateBound` at the default window and memory level, which zlib-rs and pako
-/// share: incompressible input falls back to stored blocks, 5 bytes per 16 KiB, and the
-/// constant covers the block headers and the flush, whose stripped marker only shrinks it.
+/// zlib's conservative `deflateBound` for non-default settings: fixed-Huffman blocks of 9-bit
+/// literals cost about 13%, more than the 127-byte stored blocks of `memLevel` 1. The constant
+/// covers the block headers and the sync flush, whose stripped marker only shrinks the slice.
 /// A receiver refuses a slice past the bound of its declared inflated size, which bounds a
 /// slice by the frame it carries rather than by a separate cap.
 pub(crate) const fn bound(len: u64) -> u64 {
-	len + (len >> 12) + (len >> 14) + (len >> 25) + 13
+	len + (len >> 3) + (len >> 8) + (len >> 9) + 13
 }
 
 /// Inflates a group's slices back into frames, in order.
@@ -412,16 +412,31 @@ mod test {
 			sizes.retain(|size| *size <= big);
 		}
 		let noisy = noise(big);
-		let mut enc = Encoder::new();
-		for size in sizes {
-			for frame in [noisy[..size].to_vec(), vec![7; size], noisy[big - size..].to_vec()] {
-				let slice = enc.frame(&frame);
-				assert!(
-					slice.len() as u64 <= bound(size as u64),
-					"a {size} byte frame encoded to {} bytes, past its bound {}",
-					slice.len(),
-					bound(size as u64)
-				);
+		// The default encoder, and the smallest window at the fastest and smallest levels.
+		let encoders = [
+			Encoder::new(),
+			Encoder(Box::new(Compress::new_with_window_bits(
+				flate2::Compression::new(1),
+				false,
+				9,
+			))),
+			Encoder(Box::new(Compress::new_with_window_bits(
+				flate2::Compression::new(9),
+				false,
+				9,
+			))),
+		];
+		for mut enc in encoders {
+			for &size in &sizes {
+				for frame in [noisy[..size].to_vec(), vec![7; size], noisy[big - size..].to_vec()] {
+					let slice = enc.frame(&frame);
+					assert!(
+						slice.len() as u64 <= bound(size as u64),
+						"a {size} byte frame encoded to {} bytes, past its bound {}",
+						slice.len(),
+						bound(size as u64)
+					);
+				}
 			}
 		}
 	}

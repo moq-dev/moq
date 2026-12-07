@@ -1255,9 +1255,9 @@ impl GroupState {
 	}
 
 	/// Shed the oldest committed frames until `extra` more bytes fit the live tail
-	/// ([`MAX_CACHE_BYTES`]) with their slots, or until none is left: a frame alone always
-	/// fits, since its own size is checked where it is created ([`check_size`]), and its
-	/// fields and slot are bounded beside it.
+	/// ([`MAX_CACHE_BYTES`]) with their slots, or until none is left. A lone frame is always
+	/// admitted, so the tail can pass the cap by what [`check_size`] lets a frame pass it
+	/// (a slice's DEFLATE overhead), plus its fields and slot, all bounded per frame.
 	///
 	/// Slots free a segment at a time, so each shed frame counts as one slot's worth.
 	fn trim(&mut self, extra: u64) {
@@ -3082,8 +3082,9 @@ impl Handle {
 		if state.outcome.frames().is_some() || state.relay.as_ref().is_some_and(|relay| relay.end_object.is_some()) {
 			return Err(Error::MalformedTrack);
 		}
+		// Terminal metadata is bounded like a frame's fields and ends the group, so it sheds
+		// nothing: trimming for it could evict a last frame no reader has taken yet.
 		let bytes = fields.heap();
-		state.trim(bytes);
 		state.charge.add(bytes);
 		let relay = state.relay();
 		relay.bytes += bytes;
@@ -9209,7 +9210,7 @@ mod test {
 		let opened = compressed_group(&pool).create_object(header(cap as usize, MAX_CACHE_BYTES));
 		assert!(opened.is_ok(), "a slice of a frame at the cap opens");
 
-		let res = compressed_group(&pool).create_object(header(1025, 1000));
+		let res = compressed_group(&pool).create_object(header(flate::bound(1000) as usize + 1, 1000));
 		assert!(matches!(res, Err(Error::Stream(StreamError::FrameTooLarge))));
 		let res = compressed_group(&pool).create_object(header(flate::bound(1000) as usize, 1000));
 		assert!(res.is_ok(), "a slice at its bound opens");
