@@ -26,7 +26,7 @@ fn timed() -> moq_net::track::Info {
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const LATENCY: Duration = Duration::from_millis(10);
-const VERSIONS: [&str; 3] = ["moq-lite-05", "moq-lite-06", "moq-lite-07-wip"];
+const VERSIONS: [&str; 3] = ["moq-lite-05", "moq-lite-06", "moq-lite-07"];
 /// How long the publisher takes to start a track once asked, like a transcoder spinning up.
 const STARTUP: Duration = Duration::from_millis(5);
 

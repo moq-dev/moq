@@ -735,7 +735,7 @@ mod lifecycle_tests {
 			.spawn(|| {
 				let server = MoqServer::new(MoqServerConfig {
 					bind: Some("127.0.0.1:0".into()),
-					versions: vec!["moq-lite-07-wip".into()],
+					versions: vec!["moq-lite-07".into()],
 					tls: MoqServerTls {
 						generate: vec!["localhost".into()],
 						..Default::default()
@@ -746,7 +746,7 @@ mod lifecycle_tests {
 				let addr = pollster::block_on(server.listen()).unwrap();
 				let client = crate::session::MoqClient::new(crate::session::MoqClientConfig {
 					bind: Some("127.0.0.1:0".into()),
-					versions: vec!["moq-lite-07-wip".into()],
+					versions: vec!["moq-lite-07".into()],
 					tls: crate::session::MoqClientTls {
 						insecure: true,
 						..Default::default()

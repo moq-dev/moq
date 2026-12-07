@@ -30,14 +30,26 @@ test("copies delay onto the hang rendition", () => {
 	expect(toHang(catalog).audio?.renditions.audio?.delay).toBe(u53(80));
 });
 
-test.each(["loc", "legacy"])("derives 80 ms Opus decoder warmup from %s MSF audio", (packaging) => {
+test.each(["loc", "legacy"])("reads language and derives Opus decoder warmup from %s MSF audio", (packaging) => {
 	for (const samplerate of [8000, 48000]) {
 		const catalog: Msf.Catalog = {
-			tracks: [{ name: "audio", packaging, role: "audio", codec: "opus", samplerate, delay: 3, jitter: 4 }],
+			tracks: [
+				{
+					name: "audio",
+					packaging,
+					role: "audio",
+					codec: "opus",
+					samplerate,
+					lang: "es-419",
+					delay: 3,
+					jitter: 4,
+				},
+			],
 		};
 		const audio = toHang(catalog).audio?.renditions.audio;
 		expect(audio?.warmup).toBe(u53(80));
 		expect(audio?.sampleRate).toBe(u53(samplerate));
+		expect(audio?.lang).toBe("es-419");
 		expect(audio?.delay).toBe(u53(3));
 		expect(audio?.jitter).toBe(u53(4));
 	}
@@ -69,6 +81,36 @@ test.each(["loc", "legacy", "raw", "cts"])("derives missing %s audio params from
 	expect(audio?.aac).toMatchObject({ sampleRate: u53(44100), numberOfChannels: u53(2) });
 	expect(audio?.opus).toMatchObject({ sampleRate: u53(48000), numberOfChannels: u53(1) });
 	expect(audio?.explicit).toMatchObject({ sampleRate: u53(48000), numberOfChannels: u53(1) });
+});
+
+test("rejects a zero dimension, sample rate, or channel count, or a negative frame rate", () => {
+	const video = { name: "video", packaging: "loc", role: "video", codec: "vp09.00.10.08" };
+	const audio = { name: "audio", packaging: "loc", role: "audio", codec: "opus" };
+	for (const bad of [
+		{ ...video, width: 0 },
+		{ ...video, height: 0 },
+		{ ...video, framerate: -1 },
+		{ ...video, framerate: Number.POSITIVE_INFINITY },
+		{ ...audio, samplerate: 0 },
+		{ ...audio, channelConfig: "0" },
+	]) {
+		expect(() => toHang({ tracks: [bad] })).toThrow("must be positive");
+	}
+
+	// A fractional frame rate is fine, a zero one is no hint, a signed count is a count, and a
+	// channelConfig that is not a count reads the default.
+	const hang = toHang({
+		tracks: [
+			{ ...video, framerate: 29.97 },
+			{ ...video, name: "still", framerate: 0 },
+			{ ...audio, channelConfig: "2.1" },
+			{ ...audio, name: "mono", channelConfig: "+1" },
+		],
+	});
+	expect(hang.video?.renditions.video?.framerate).toBe(29.97);
+	expect(hang.video?.renditions.still?.framerate).toBeUndefined();
+	expect(hang.audio?.renditions.audio?.numberOfChannels).toBe(u53(2));
+	expect(hang.audio?.renditions.mono?.numberOfChannels).toBe(u53(1));
 });
 
 test("rounds a fractional MSF delay up, drops zero, and rejects a negative one", () => {
@@ -218,7 +260,7 @@ test("custom roles map only when the codec identifies text", () => {
 		const catalog = toHang({ tracks: [{ name: "track", packaging: "legacy", role, codec: "opus" }] });
 		expect(catalog.text).toBeUndefined();
 	}
-	for (const codec of ["utf8", "transcript"]) {
+	for (const codec of ["utf8", "transcript", "cea608"]) {
 		const text = toHang({ tracks: [{ name: "text", packaging: "legacy", role: "commentary", codec }] });
 		expect(text.text?.renditions.text?.role).toBe("commentary");
 		expect(text.text?.renditions.text?.format).toBe(codec);

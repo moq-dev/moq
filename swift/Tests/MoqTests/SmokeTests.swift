@@ -178,6 +178,15 @@ final class SmokeTests: XCTestCase {
                 return XCTFail("expected OutOfRange, got \(error)")
             }
         }
+
+        // Cancelling lets go of the claim while the handle lives.
+        viewer.cancel()
+        XCTAssertNil(viewer.rate())
+        XCTAssertThrowsError(try viewer.update(maxBps: 500_000)) { error in
+            guard case MoqError.Cancelled = error else {
+                return XCTFail("expected Cancelled, got \(error)")
+            }
+        }
     }
 
     /// A value the native side cannot use throws from the constructor, not the dial.
@@ -238,28 +247,31 @@ final class SmokeTests: XCTestCase {
                     output: Video.EncoderOutput(codec: Video.Codec.h264(), join: bad, backend: .software))
                 XCTFail("video encoder accepted join \(bad)")
             } catch MoqError.Config {}
-            assertConfig(
-                { _ = try Audio.Encoder(output: Audio.EncoderOutput(codec: Audio.Codec.opus(), frameDuration: bad)) },
-                "audio frame duration \(bad)")
+            do {
+                _ = try await Audio.Encoder(output: Audio.EncoderOutput(codec: Audio.Codec.opus(), frameDuration: bad))
+                XCTFail("audio encoder accepted frame duration \(bad)")
+            } catch MoqError.Config {}
         }
     }
 
     /// Both sides read the grant their peer gave them, and a peer that verifies no
     /// tokens of its own refuses another one as unsupported.
     func testSessionAuthReadsTheGrant() async throws {
-        let version = ["moq-lite-07-wip"]
+        let version = ["moq-lite-07"]
         let server = try Server(bind: "127.0.0.1:0", versions: version, tls: ServerTls(generate: ["localhost"]))
         defer { server.cancel() }
         let addr = try await server.listen()
         async let acceptance = acceptNext(server)
 
-        let client = try Client(bind: "127.0.0.1:0", versions: version, tls: ClientTls(insecure: true), once: true)
+        let client = try Client(
+            bind: "127.0.0.1:0", versions: version, tls: ClientTls(insecure: true), once: true,
+            implementation: "app/1.0")
         defer { client.cancel() }
         let session = try await client.connect(to: "https://\(addr)")
         guard let accepted = try await acceptance else { return XCTFail("server closed before accept") }
-        // The wrapper names itself ahead of moq-ffi, so a server can tell bindings apart.
+        // The caller's tokens, then the wrapper's ahead of moq-ffi, so a server can tell bindings apart.
         XCTAssertTrue(
-            accepted.request.peerImplementation?.hasPrefix("moq-swift/") == true,
+            accepted.request.peerImplementation?.hasPrefix("app/1.0 moq-swift/") == true,
             "\(String(describing: accepted.request.peerImplementation))")
         let peer = accepted.session
 
@@ -294,7 +306,7 @@ final class SmokeTests: XCTestCase {
 
     /// A credential is answered by the peer, names a route and a claim, and cancels.
     func testSessionCredentialLifecycle() async throws {
-        let version = ["moq-lite-07-wip"]
+        let version = ["moq-lite-07"]
         let server = try Server(bind: "127.0.0.1:0", versions: version, tls: ServerTls(generate: ["localhost"]))
         defer { server.cancel() }
         let addr = try await server.listen()
@@ -863,8 +875,20 @@ final class SmokeTests: XCTestCase {
         try broadcast.close()
     }
 
-    /// Released once unwanted, a track ends; a reader that joined since is served by the next
-    /// request for it.
+    /// Subscribe to `name`, returning the request it makes and the subscribe its answer completes.
+    private func requested(
+        _ broadcast: BroadcastProducer, _ requests: BroadcastRequests, _ name: String
+    ) async throws -> (TrackRequest, Task<TrackConsumer, Error>) {
+        let consumer = try broadcast.consume()
+        let subscribe = Task { try await consumer.subscribeTrack(name: name) }
+        let asked = try await requests.requestedTrack()
+        let request = try XCTUnwrap(asked)
+        XCTAssertEqual(try request.name, name)
+        return (request, subscribe)
+    }
+
+    /// Released once unwanted, a track ends; a reader of one a request served is served by the
+    /// next request for it.
     func testReleaseEndsAnOnDemandTrack() async throws {
         let broadcast = try BroadcastProducer()
         let requests = try broadcast.requests()
@@ -878,10 +902,18 @@ final class SmokeTests: XCTestCase {
             XCTFail("the watcher outlived its released track")
         } catch MoqError.Closed {}
 
-        var track: TrackProducer? = try broadcast.publishTrack(name: "status")
-        let demand = try track!.demand()
-        while try await demand.wantedChanged() {}
-        let late = try await broadcast.consume().subscribeTrack(name: "status")
+        // Published upfront, a track is never asked for again: its reader fails.
+        var upfront: TrackProducer? = try broadcast.publishTrack(name: "upfront")
+        let reader = try await broadcast.consume().subscribeTrack(name: "upfront")
+        upfront = nil
+        do {
+            _ = try await reader.readFrame()
+            XCTFail("a reader of a released upfront track read on")
+        } catch MoqError.Dropped {}
+
+        let (served, subscribe) = try await requested(broadcast, requests, "status")
+        var track: TrackProducer? = try served.accept()
+        let late = try await subscribe.value
         track = nil
 
         let nextRequest = try await requests.requestedTrack()
@@ -896,18 +928,19 @@ final class SmokeTests: XCTestCase {
         try broadcast.close()
     }
 
-    /// A native encoder serves a track asked for again after its producer was released while
-    /// read, published with the same settings.
+    /// A native encoder serves a track asked for again after the producer serving its request
+    /// was released while read, given the same settings.
     func testNativeEncodersServeARenewal() async throws {
         let broadcast = try BroadcastProducer()
         let requests = try broadcast.requests()
         let catalog = try Media.CatalogProducer(broadcast: broadcast)
 
-        let mic = Audio.EncoderInput(format: .f32, sampleRate: 48_000, channels: 1)
+        let mic = Audio.EncoderInput(format: .f32(), sampleRate: 48_000, channels: 1)
         let opus = Audio.EncoderOutput(codec: Audio.Codec.opus())
-        var audio: Audio.Producer? = try Audio.Producer(
-            catalog: catalog, input: mic, output: opus, track: "mic")
-        var late = try await broadcast.consume().subscribeTrack(name: "mic")
+        let (micRequest, micSubscribe) = try await requested(broadcast, requests, "mic")
+        var audio: Audio.Producer? = try Audio.Producer.requested(
+            catalog: catalog, request: micRequest, input: mic, output: opus)
+        var late = try await micSubscribe.value
         audio = nil
         let nextRequest = try await requests.requestedTrack()
 
@@ -927,9 +960,10 @@ final class SmokeTests: XCTestCase {
             format: .rgba(), width: 320, height: 240,
             framerate: Video.FrameRate(numerator: 30, denominator: 1))
         let h264 = Video.EncoderOutput(codec: Video.Codec.h264(), backend: .software)
-        var video: Video.Producer? = try await Video.Producer(
-            catalog: catalog, input: camera, output: h264, track: "camera")
-        late = try await broadcast.consume().subscribeTrack(name: "camera")
+        let (cameraRequest, cameraSubscribe) = try await requested(broadcast, requests, "camera")
+        var video: Video.Producer? = try await Video.Producer.requested(
+            catalog: catalog, request: cameraRequest, input: camera, output: h264)
+        late = try await cameraSubscribe.value
         video = nil
         let renewal = try await requests.requestedTrack()
         request = try XCTUnwrap(renewal)
@@ -945,19 +979,16 @@ final class SmokeTests: XCTestCase {
         try broadcast.close()
     }
 
-    /// A released typed producer hands a reader that joined since to the next request, like a
+    /// A released typed producer serving a request hands its reader to the next request, like a
     /// raw one.
     func testJsonReleaseServesALateReader() async throws {
         let broadcast = try BroadcastProducer()
         let requests = try broadcast.requests()
         let info = TrackInfo(maxAge: nil, timescale: 1_000_000)
+        let (served, subscribe) = try await requested(broadcast, requests, "events")
         var producer: Json.StreamProducer<String>? = try Json.StreamProducer<String>(
-            broadcast: broadcast, track: try broadcast.publishTrack(name: "events", info: info))
-        let demand = try producer!.demand()
-        while try await demand.wantedChanged() {}
-
-        let late = try Json.StreamConsumer<String>(
-            track: try await broadcast.consume().subscribeTrack(name: "events"))
+            broadcast: broadcast, track: try served.accept(info: info))
+        let late = try Json.StreamConsumer<String>(track: try await subscribe.value)
         producer = nil
 
         let nextRequest = try await requests.requestedTrack()
@@ -1135,7 +1166,7 @@ final class SmokeTests: XCTestCase {
     /// is refused rather than silently rounded.
     func testEncodeAudioFrameDurations() throws {
         let broadcast = try BroadcastProducer()
-        let input = Audio.EncoderInput(format: .f32, sampleRate: 48_000, channels: 1)
+        let input = Audio.EncoderInput(format: .f32(), sampleRate: 48_000, channels: 1)
 
         let catalog = try Media.CatalogProducer(broadcast: broadcast)
         let fine = try Audio.Producer(
@@ -1172,7 +1203,7 @@ final class SmokeTests: XCTestCase {
         let broadcast = route.broadcast
         let audio = try Audio.Producer(
             catalog: Media.CatalogProducer(broadcast: broadcast),
-            input: Audio.EncoderInput(format: .f32, sampleRate: 48_000, channels: 1),
+            input: Audio.EncoderInput(format: .f32(), sampleRate: 48_000, channels: 1),
             output: Audio.EncoderOutput(codec: Audio.Codec.opus(), ),
             track: "mic"
         )
@@ -1188,12 +1219,16 @@ final class SmokeTests: XCTestCase {
         // No max delay: a zero one skips a group once its successor is a warmup old by the
         // native wall clock, so a read that starts late under load never returns.
         let fixed = try await Audio.Consumer.subscribe(
-            broadcast: consumer, id: "mic", rendition: rendition,
-            output: Audio.DecoderOutput(format: .f32, delay: Delay(min: 0.08, max: nil), estimate: false)
+            broadcast: consumer,
+            config: Audio.TrackConfig(
+                id: "mic", rendition: rendition,
+                output: Audio.DecoderOutput(format: .f32(), delay: Delay(min: 0.08, max: nil), estimate: false))
         )
         let estimated = try await Audio.Consumer.subscribe(
-            broadcast: consumer, id: "mic", rendition: rendition,
-            output: Audio.DecoderOutput(format: .f32, delay: Delay(min: 0, max: nil))
+            broadcast: consumer,
+            config: Audio.TrackConfig(
+                id: "mic", rendition: rendition,
+                output: Audio.DecoderOutput(format: .f32(), delay: Delay(min: 0, max: nil)))
         )
         XCTAssertEqual(fixed.delay, 0.08, accuracy: 1e-9)
         let initial = estimated.delay
@@ -1217,7 +1252,7 @@ final class SmokeTests: XCTestCase {
     }
 
     /// A decoded frame owns its picture: it converts to either CPU layout on
-    /// demand and stays readable after its consumer is cancelled.
+    /// demand and stays readable after its consumer is cancelled, until it is closed.
     func testDecodeVideoFrame() async throws {
         let origin = OriginProducer()
         let route = try origin.route(path: "video-decode-frame", hidden: true)
@@ -1250,7 +1285,7 @@ final class SmokeTests: XCTestCase {
         let delay = Delay(min: nil, max: nil)
         let output = Video.DecoderOutput(delay: delay, backend: .software)
         let decoder = try await Video.Consumer.subscribe(
-            broadcast: consumer, id: "camera", rendition: rendition, output: output)
+            broadcast: consumer, config: Video.TrackConfig(id: "camera", rendition: rendition, output: output))
 
         // Keep the encoder fed so the decoder sees frames after it joined.
         for i in 10..<40 {
@@ -1262,7 +1297,7 @@ final class SmokeTests: XCTestCase {
             return XCTFail("expected a decoded frame")
         }
         decoder.cancel()
-        XCTAssertNil(frame.surface())
+        XCTAssertNil(try frame.surface())
 
         let planar = try frame.pixels(format: .i420())
         XCTAssertEqual(planar.count, Int(frame.width()) * Int(frame.height()) * 3 / 2)
@@ -1271,13 +1306,22 @@ final class SmokeTests: XCTestCase {
         XCTAssertEqual(packed.count, Int(frame.width()) * Int(frame.height()) * 4)
         XCTAssertTrue(stride(from: 3, to: packed.count, by: 4).allSatisfy { packed[$0] == 0xFF })
 
+        // Closing releases the picture ahead of the handle; reading it afterward throws.
+        frame.close()
+        XCTAssertThrowsError(try frame.pixels(format: .rgba())) { error in
+            guard case MoqError.Closed = error else { return XCTFail("expected Closed, got \(error)") }
+        }
+        XCTAssertThrowsError(try frame.surface()) { error in
+            guard case MoqError.Closed = error else { return XCTFail("expected Closed, got \(error)") }
+        }
+
         try await video.finish()
         try broadcast.close()
     }
 
     func testEncodeAudioWithOpusObject() throws {
         // The config retains the codec, so releasing either first must still encode.
-        let input = Audio.EncoderInput(format: .f32, sampleRate: 48_000, channels: 1)
+        let input = Audio.EncoderInput(format: .f32(), sampleRate: 48_000, channels: 1)
         let silence = Audio.Frame(timestamp: micros(0), data: Data(count: 960 * 4))
 
         // Release the codec before encoding: `output` retains it.

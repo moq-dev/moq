@@ -208,6 +208,9 @@ impl Producer {
 						bandwidth: rendition.bandwidth(),
 						codec: rendition.codec.clone(),
 					}),
+					// An include's subtitles are not offered: its catalog may differ in language
+					// and role conventions, and nothing asks for them yet.
+					Kind::Text => {}
 				}
 			}
 		}
@@ -270,12 +273,15 @@ impl kio::Task for FollowIdentities {
 						.identity
 						.as_ref()
 						.map_or_else(|| super::token(&moq_net::Identity::random()), super::token);
-					let source = moq_mux::Source::new(self.context.origin.clone(), broadcast);
+					// The follower hands out each identity, so the source never moves off this one.
+					let source = moq_mux::Source::pinned(self.context.origin.clone(), broadcast.clone());
 					let renditions = renditions::Producer::lazy(self.context.window, self.context.spawner.clone());
 					let owner = self.context.spawner.lead(super::WatchCatalog::new(
 						source,
+						broadcast,
 						renditions.clone(),
 						super::Role::Include(self.context.root.consume()),
+						None,
 					));
 					Current::Online(Arc::new(Identity {
 						id,

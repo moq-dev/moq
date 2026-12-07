@@ -82,7 +82,7 @@ import {
 	type Within,
 } from "./internal.ts";
 import { grace } from "./ledger.ts";
-import { keyOf, type Lister, type Tracks, type TracksEvent } from "./listing.ts";
+import { type Kind, keyOf, type Lister, type Tracks, type TracksEvent } from "./listing.ts";
 import { Skips } from "./skips.ts";
 import type { Timescale } from "./time.ts";
 import * as track from "./track.ts";
@@ -177,14 +177,12 @@ const INFO_FIELDS = Object.keys({
 function compatible(a: track.Info, b: track.Info): boolean {
 	return INFO_FIELDS.every((field) => {
 		const [l, r] = [a[field], b[field]];
-		if (field === "refresh") return sameRefresh(a.refresh, b.refresh);
+		if (field === "refresh") {
+			const [x, y] = [a.refresh.interval, b.refresh.interval];
+			return a.refresh.ratio === b.refresh.ratio && (x === null || y === null ? x === y : x.eq(y));
+		}
 		return Duration.is(l) && Duration.is(r) ? l.eq(r) : l === r;
 	});
-}
-
-function sameRefresh(a: track.Refresh, b: track.Refresh): boolean {
-	const interval = a.interval === null || b.interval === null ? a.interval === b.interval : a.interval.eq(b.interval);
-	return a.ratio === b.ratio && interval;
 }
 
 /**
@@ -485,13 +483,9 @@ interface Copy {
 	 * One past the highest group the reader's window dropped from it, which it no longer offers
 	 * though a widened window may name it again: a resume point, as {@link Copy.floor} is.
 	 *
-	 * The Rust reader has no counterpart, since it never reaches this shape. Its front keeps a track
-	 * being read on its source until that copy ends, so a copy it replaced has stopped placing the
-	 * window by the time the next one subscribes. That copy subscribes with the window's resolution,
-	 * so its own ranges hold back what the window leaves out, still cached for a widening to offer.
-	 * This front moves a track being read as soon as a better route of its identity answers. A copy
-	 * it replaced, still delivering, can then place the window after the serving copy subscribed with
-	 * nothing resolved, and that copy offers a group the window leaves out: the reader takes it.
+	 * The Rust reader has no counterpart: its front moves a track only once the old copy ends. This
+	 * one moves as soon as a better route answers, so a replaced copy still delivering can place the
+	 * window after the serving copy subscribed with nothing resolved, offering a group it leaves out.
 	 */
 	dropped?: bigint;
 	/**
@@ -516,8 +510,8 @@ function subscribe(wire: BroadcastWire, name: string, subscription: track.Subscr
 	try {
 		return hooks.parked(wire.subscribe(name, subscription));
 	} catch (err) {
-		const failed = new track.Producer(name);
-		failed.abort(err instanceof Error ? err : new Error(String(err)));
+		const failed = hooks.pendingTrack(name);
+		hooks.abortTrack(failed, err instanceof Error ? err : new Error(String(err)));
 		return hooks.parked(failed.subscribe(subscription));
 	}
 }
@@ -610,8 +604,6 @@ class Reader implements ResumeSource {
 	 * copies agree.
 	 */
 	#declared?: track.Position;
-	// The error a copy's end carried, kept with the boundary so releasing that copy keeps it.
-	#declaredError?: Error;
 	/** The subscriber's record of groups handed out, as the last read passed it. */
 	#delivered = new Delivered();
 	/** Runs the serving copy gave up and the reader has yet to report; see {@link #tryDrop}. */
@@ -650,6 +642,7 @@ class Reader implements ResumeSource {
 		this.#shell = shell;
 		this.within = {
 			contains: (key) => this.#inWindow(key),
+			openFrom: () => this.#window().openFrom(),
 			budget: () => this.#readerBudget(),
 			end: () => shell.cursor.peek().end,
 			changed: [shell.cursor, shell.subscription],
@@ -1429,6 +1422,18 @@ class Reader implements ResumeSource {
 		return undefined;
 	}
 
+	// A frame's moq-timestamp Object ID follows from the group's content alone, so any copy that
+	// proves it gives the same answer: read from each copy's cached group, newest copy first,
+	// never mirrored, since a mirror replays every frame the group holds.
+	cachedTimedId(key: bigint, index: number, timescale: Timescale): bigint | undefined {
+		for (let at = this.#copies.length - 1; at >= 0; at--) {
+			const copy = this.#copies[at];
+			const id = copy && hooks.cachedTimedId(copy.sub, key, index, timescale);
+			if (id !== undefined) return id;
+		}
+		return undefined;
+	}
+
 	// A group a replaced copy delivered landed all the same, so every copy counts.
 	landed(start: bigint, end: bigint): Instant | undefined {
 		let landed: Instant | undefined;
@@ -2147,8 +2152,7 @@ class Reader implements ResumeSource {
 						hooks.peekLargest(copy.sub).ended &&
 						!(copy.sub.closed.peek() instanceof Error),
 				);
-			if (end && settled && !this.#declaredError && finalKey(end) <= owed)
-				return this.#conclude() ? { kind: "done" } : { kind: "idle" };
+			if (end && settled && finalKey(end) <= owed) return this.#conclude() ? { kind: "done" } : { kind: "idle" };
 			if (serving && this.#revert(serving, ended)) return { kind: "idle" };
 			// A refusal from a route that still serves is the track's answer.
 			if (!routeFailed(ended)) return this.#fail(ended);
@@ -2720,15 +2724,7 @@ class Reader implements ResumeSource {
 	#learnEnd(): track.Position | undefined {
 		for (const copy of this.#copies) {
 			const end = hooks.subscriberEnd(copy.sub);
-			if (!end) continue;
-			this.#declare(end);
-			// Only a copy at the end that stands says how the track ended there.
-			const declared = this.#declared;
-			const same =
-				declared !== undefined &&
-				((declared.group === end.group && declared.frame === end.frame) ||
-					(end.frame === 0 && finalKey(end) === finalKey(declared)));
-			if (same) this.#declaredError ??= hooks.subscriberEndError(copy.sub);
+			if (end) this.#declare(end);
 		}
 		return this.#declared;
 	}
@@ -2936,11 +2932,11 @@ class Reader implements ResumeSource {
 		return serving && hooks.servingEnd(serving.sub);
 	}
 
-	/** The error the logical track's end carries, if it does not end cleanly. */
-	endError(): Error | undefined {
+	/** The first group the logical track's declared end excludes whole, undefined while it is open ended. */
+	finalKey(): bigint | undefined {
 		this.sync();
-		this.#learnEnd();
-		return this.#declaredError;
+		const end = this.#learnEnd();
+		return end && finalKey(end);
 	}
 
 	async finished(): Promise<track.Position> {
@@ -3650,7 +3646,7 @@ export class Front {
 	async #list(lister: Lister): Promise<void> {
 		const closed = this.consumer.closed;
 		// What the front lists, by kind and name, the source being read, and its pending next event.
-		type Named = { name: string; datagrams?: boolean };
+		type Named = { name: string; type: Kind };
 		let listing:
 			| {
 					listed: Map<string, Named>;
@@ -3675,13 +3671,13 @@ export class Front {
 		const unlist = (
 			listed: Map<string, Named>,
 			stale: Map<string, Named>,
-			event: { kind: "removed" | "finished"; name: string; datagrams?: boolean },
+			event: { kind: "removed" | "finished"; name: string; type: Kind },
 		) => {
-			const key = keyOf(event.name, event.datagrams);
+			const key = keyOf(event.name, event.type);
 			stale.delete(key);
 			if (!listed.delete(key)) return;
-			if (event.kind === "finished") lister.finish(event.name, event.datagrams);
-			else lister.remove(event.name, event.datagrams);
+			if (event.kind === "finished") lister.finish(event.name, event.type);
+			else lister.remove(event.name, event.type);
 		};
 		try {
 			for (;;) {
@@ -3757,18 +3753,18 @@ export class Front {
 						lister.end();
 					}
 				} else if (event.kind === "added") {
-					const key = keyOf(event.name, event.datagrams);
+					const key = keyOf(event.name, event.type);
 					if (!listing.stale.delete(key) && !listing.listed.has(key)) {
-						listing.listed.set(key, { name: event.name, datagrams: event.datagrams });
+						listing.listed.set(key, { name: event.name, type: event.type });
 						lister.add(event.name, event);
 					}
 				} else if (event.kind === "removed" || event.kind === "finished") {
 					unlist(listing.listed, listing.stale, event);
 				} else {
 					// What the new source still lacks at its SYNCED is gone.
-					for (const [key, { name, datagrams }] of listing.stale) {
+					for (const [key, { name, type }] of listing.stale) {
 						listing.listed.delete(key);
-						lister.remove(name, datagrams);
+						lister.remove(name, type);
 					}
 					listing.stale.clear();
 					lister.synced();

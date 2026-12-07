@@ -11,15 +11,14 @@
 
 #![cfg(feature = "quic")]
 
-use crate::support;
+use crate::support::{self, within, worker};
 
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::Poll;
 use std::time::Duration;
 
-use moq_uring::{Config, Error, Worker, quic, udp};
+use moq_uring::{quic, udp};
 
 const ALPN: &str = "moq-uring-mtu";
 /// The UDP payload every QUIC path must carry, and kuic's floor.
@@ -31,17 +30,6 @@ const IPV6_MIN: usize = 1232;
 const ETHERNET: usize = 1472;
 /// Enough data for full GSO trains.
 const PAYLOAD: usize = 1 << 20;
-
-fn worker() -> Option<Worker> {
-	match Worker::new(Config::default()) {
-		Ok(worker) => Some(worker),
-		Err(Error::Unsupported(reason)) if std::env::var_os("CI_STRICT").is_none() => {
-			eprintln!("skipping io_uring MTU test: {reason}");
-			None
-		}
-		Err(err) => panic!("worker setup failed: {err}"),
-	}
-}
 
 /// What one direction of a [`Path`] forwarded.
 #[derive(Default)]
@@ -169,21 +157,6 @@ impl Drop for Path {
 	}
 }
 
-/// Await `future`, failing loudly rather than hanging if it never resolves.
-async fn within<T>(handle: &moq_uring::Handle, what: &str, future: impl Future<Output = T>) -> T {
-	let mut deadline = moq_uring::Timer::after(handle, Duration::from_secs(10));
-	let mut future = std::pin::pin!(future);
-	kio::wait(|waiter| {
-		let mut cx = waiter.context();
-		if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
-			return Poll::Ready(Some(value));
-		}
-		deadline.poll(waiter).map(|()| None)
-	})
-	.await
-	.unwrap_or_else(|| panic!("timed out waiting for {what}"))
-}
-
 /// A server endpoint and a dial-only client, both running `transport`, with
 /// the client's dial going through a path of `mtu`.
 fn endpoints(
@@ -252,7 +225,7 @@ async fn transfer(handle: &moq_uring::Handle, from: &mut quic::Connection, to: &
 /// connects and carries data.
 #[test]
 fn a_path_at_the_ipv6_minimum_connects() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("MTU") else { return };
 	let handle = worker.handle();
 	let (server, client, dial, path) = endpoints(&handle, &quic::transport::Config::default(), IPV6_MIN);
 	let remote = path.addr;
@@ -271,7 +244,7 @@ fn a_path_at_the_ipv6_minimum_connects() {
 /// path would carry.
 #[test]
 fn discovery_stays_off_by_default() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("MTU") else { return };
 	let handle = worker.handle();
 	let (server, client, dial, path) = endpoints(&handle, &quic::transport::Config::default(), ETHERNET);
 	let remote = path.addr;
@@ -306,7 +279,7 @@ async fn discover(handle: &moq_uring::Handle, from: &mut quic::Connection, to: &
 /// trains keep batching at the larger size.
 #[test]
 fn discovery_finds_a_larger_mtu() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("MTU") else { return };
 	let handle = worker.handle();
 	let mut transport = quic::transport::Config::default();
 	transport.mtu_discovery = true;
@@ -347,7 +320,7 @@ fn discovery_finds_a_larger_mtu() {
 /// the connection falls back to the floor instead of stalling.
 #[test]
 fn a_shrinking_path_falls_back_to_the_floor() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("MTU") else { return };
 	let handle = worker.handle();
 	let mut transport = quic::transport::Config::default();
 	transport.mtu_discovery = true;
@@ -370,7 +343,7 @@ fn a_shrinking_path_falls_back_to_the_floor() {
 fn fin_lease_survives_a_later_reset() {
 	use bytes::{Buf, Bytes};
 
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("MTU") else { return };
 	let handle = worker.handle();
 	let (server, client, dial, path) = endpoints(&handle, &Default::default(), ETHERNET);
 	worker

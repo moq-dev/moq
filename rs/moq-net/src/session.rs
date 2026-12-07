@@ -251,6 +251,8 @@ pub struct Session {
 	closed: kio::Consumer<Option<Ended>>,
 	stats: kio::Shared<StatsState>,
 	version: Version,
+	/// The node id this end assigned the peer; see [`Self::peer_node`].
+	peer_node: crate::NodeId,
 	/// What the peer's SETUP advertised, once it arrives.
 	peer_implementation: kio::Consumer<Option<Option<String>>>,
 	// Weak, so the sampler runs only while a caller holds a consumer.
@@ -289,6 +291,7 @@ impl std::fmt::Debug for Session {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_struct("Session")
 			.field("version", &self.version())
+			.field("peer_node", &self.peer_node)
 			.finish_non_exhaustive()
 	}
 }
@@ -297,6 +300,20 @@ impl Session {
 	/// Returns the negotiated protocol version.
 	pub fn version(&self) -> Version {
 		self.version
+	}
+
+	/// Returns the node id this end assigned the peer, which every route the session lands
+	/// on a [`Link::Peer`](crate::origin::Link::Peer) or
+	/// [`Link::Upstream`](crate::origin::Link::Upstream) origin reports from
+	/// [`RouteInfo::peer_node`](crate::origin::RouteInfo::peer_node).
+	///
+	/// It is the node passed to [`Client::with_peer_node`](crate::Client::with_peer_node) or
+	/// [`server::Handshake::with_peer_node`](crate::server::Handshake::with_peer_node), else
+	/// a fresh random one for this session. It is never the id the peer declares
+	/// ([`server::Handshake::declared_node`](crate::server::Handshake::declared_node)), so it
+	/// is the same on every protocol version.
+	pub fn peer_node(&self) -> crate::NodeId {
+		self.peer_node
 	}
 
 	/// The implementation the peer advertised in its SETUP, such as `moq-net-rs/0.3.10`.
@@ -328,7 +345,9 @@ impl Session {
 	/// Returns a consumer for the estimated send bitrate (from the congestion controller).
 	///
 	/// Returns `None` if the QUIC backend doesn't support bandwidth estimation.
-	/// Otherwise it holds an estimate from the start, the session's first sample.
+	/// Otherwise it holds an estimate from the start, the session's first sample. Holding one
+	/// keeps the session sampling; once none is held the estimate clears, so a consumer taken
+	/// later reads `None` until the next sample.
 	pub fn send_bandwidth(&self) -> Option<bandwidth::Consumer> {
 		self.send_bandwidth.as_ref().map(bandwidth::Weak::consume)
 	}
@@ -408,8 +427,7 @@ impl Session {
 	///
 	/// Waits until every stream still serving the peer (a subscription whose track
 	/// finished, a fetch, a track info reply) has written its data and FIN and the
-	/// transport acknowledged them, then closes the transport. Lite-05 and newer, including
-	/// the default lite-06, also wait for the subscriber to receive a subscription's tail.
+	/// transport acknowledged them, then closes the transport. Lite-05 and newer also wait for the subscriber to receive a subscription's tail.
 	/// Older Lite versions and IETF wait only for transport ACKs. Returns
 	/// [`Error::Timeout`] if that takes longer than one second, closing anyway, or
 	/// the session's terminal error if it ended some other way first. A track that
@@ -556,7 +574,7 @@ impl Session {
 	/// The handle passed to [`Client::with_auth`](crate::Client::with_auth), or else one
 	/// this session created for itself, which ends with it.
 	///
-	/// On moq-lite-07-wip each side presents its connection's credential right after setup.
+	/// On moq-lite-07 each side presents its connection's credential right after setup.
 	/// Older versions and moq-transport leave the grant `None`.
 	pub fn auth(&self) -> auth::Handle {
 		self.auth.clone()
@@ -568,7 +586,7 @@ impl Session {
 	}
 
 	/// Ready once the peer accepted the connection credential: with its SETUP, or on
-	/// moq-lite-07-wip the AUTH_OK to the connection's own credential. Ready at once when the
+	/// moq-lite-07 the AUTH_OK to the connection's own credential. Ready at once when the
 	/// handshake already carried that answer, and never on moq-lite 03/04, which have none.
 	pub(crate) fn poll_accepted(&self, waiter: &kio::Waiter) -> Poll<()> {
 		self.link.poll_accepted(waiter)
@@ -588,6 +606,8 @@ impl Session {
 
 /// The handles a protocol driver shares with its [`Session`].
 pub(super) struct Handles {
+	/// The node id the session assigned its peer.
+	pub peer_node: crate::NodeId,
 	pub stats: crate::stats::Session,
 	pub goaway: goaway::Handle,
 	pub auth: auth::Link,
@@ -619,6 +639,7 @@ impl Session {
 		handles: Handles,
 	) -> (Self, crate::Driver) {
 		let Handles {
+			peer_node,
 			goaway,
 			auth,
 			credential,
@@ -698,6 +719,7 @@ impl Session {
 			closed: closed_consumer,
 			stats,
 			version,
+			peer_node,
 			peer_implementation: peer_implementation.consume(),
 			send_bandwidth,
 			recv_bandwidth,
@@ -949,7 +971,10 @@ impl Supervisor {
 			self.goaway = None;
 			if let Some(timeout) = timeout {
 				tracing::warn!(?timeout, "peer did not leave before the GOAWAY deadline; closing");
-				self.close(Error::GoawayTimeout, &Error::GoawayTimeout.to_string());
+				self.close(
+					Error::Session(SessionError::GoawayTimeout),
+					&Error::Session(SessionError::GoawayTimeout).to_string(),
+				);
 			}
 		}
 
@@ -1058,18 +1083,11 @@ impl Supervisor {
 		true
 	}
 
-	/// Take one sample, publishing it to the bandwidth and estimate channels.
+	/// Take one sample, publishing it to the estimate channel.
 	fn sample(&mut self) -> Stats {
 		let now = self.runtime.now();
 		let sample = snapshot(&self.session, now);
 		self.sampled = Some(now);
-		if let Some(producer) = &self.send_bandwidth {
-			// An error means every consumer is gone for good; the stats cell
-			// still wants the sample.
-			if producer.set(sample.estimated_send_rate).is_err() {
-				self.send_bandwidth = None;
-			}
-		}
 		if let Some(estimate) = &self.estimate
 			&& let Ok(mut current) = estimate.write()
 		{
@@ -1083,8 +1101,19 @@ impl Supervisor {
 	}
 
 	/// Take one sample for the readers that asked, and arm the next deadline.
+	///
+	/// Only this publishes the send estimate, so while the sampler idles it stays cleared
+	/// (the setup seed included) through PROBE-driven samples, which nothing refreshes
+	/// once PROBE closes.
 	fn sample_demanded(&mut self) {
 		let sample = self.sample();
+		if let Some(producer) = &self.send_bandwidth {
+			// An error means every consumer is gone for good; the stats cell
+			// still wants the sample.
+			if producer.set(sample.estimated_send_rate).is_err() {
+				self.send_bandwidth = None;
+			}
+		}
 		let mut stats = self.stats.lock();
 		stats.sample = sample;
 		stats.demanded = false;
@@ -1122,6 +1151,14 @@ impl Supervisor {
 			// Not into the stats cell: writing it would wake this sampler's own
 			// registration there, and stats readers demand their own samples.
 			self.sample();
+			// Nothing demands the send estimate, so the setup seed is as stale as any
+			// idle sample: clear it so a later reader waits for its own sample.
+			if matches!(self.mode, SamplerMode::Idle)
+				&& let Some(producer) = &self.send_bandwidth
+				&& producer.set(None).is_err()
+			{
+				self.send_bandwidth = None;
+			}
 		}
 	}
 
@@ -1164,6 +1201,13 @@ impl Supervisor {
 						.as_ref()
 						.is_some_and(|producer| producer.demand().wanted());
 					if !wanted && !self.stats.read().demanded {
+						// Unsampled from here on, so a reader that returns waits for a fresh
+						// sample instead of acting on this one, however old it gets.
+						if let Some(producer) = &self.send_bandwidth
+							&& producer.set(None).is_err()
+						{
+							self.send_bandwidth = None;
+						}
 						self.mode = SamplerMode::Idle;
 						continue;
 					}

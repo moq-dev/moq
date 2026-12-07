@@ -1,14 +1,14 @@
 //! A bounded handoff from a realtime capture callback to the async capture loop.
 //!
 //! [`Sender::push`] never blocks: when the reader falls behind, the newest
-//! buffer is dropped and counted. The reader observes that as a
-//! [`gap`](Receiver::gap) and re-anchors its timeline, since the encoder's PTS
-//! advances by sample count and would otherwise compress the missing audio out
-//! and drift behind wall clock forever.
+//! buffer is dropped and counted, and the next buffer that fits carries the
+//! [`gap`](Receiver::gap) with the number of samples lost. The reader re-anchors its timeline there, since the
+//! encoder's PTS advances by sample count and would otherwise compress the
+//! missing audio out and drift behind wall clock forever.
 
 use std::sync::{
 	Arc,
-	atomic::{AtomicU64, Ordering},
+	atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::Duration;
 
@@ -34,11 +34,13 @@ pub(super) fn bounded<T>() -> (Sender<T>, Receiver<T>) {
 	let sender = Sender {
 		tx,
 		dropped: dropped.clone(),
+		pending: AtomicBool::new(false),
+		lost: AtomicU64::new(0),
 	};
 	let receiver = Receiver {
 		rx,
 		dropped,
-		gap: false,
+		gap: None,
 		unreported: 0,
 		last_report: None,
 	};
@@ -46,21 +48,45 @@ pub(super) fn bounded<T>() -> (Sender<T>, Receiver<T>) {
 	(sender, receiver)
 }
 
+/// One queued item and, when items were dropped just before it, how many
+/// samples they held.
+struct Item<T> {
+	value: T,
+	gap: Option<u64>,
+}
+
 /// The realtime end of the queue.
 pub(super) struct Sender<T> {
-	tx: mpsc::Sender<T>,
+	tx: mpsc::Sender<Item<T>>,
 	dropped: Arc<AtomicU64>,
+	/// An item was dropped and no later one has been queued to carry the gap.
+	pending: AtomicBool,
+	/// Samples in the items dropped since the last queued one.
+	lost: AtomicU64,
 }
 
 impl<T> Sender<T> {
 	/// Enqueue without ever blocking, dropping the newest item when the queue is
 	/// full. Drop-newest keeps the buffers already queued for the in-order
-	/// encoder; either choice leaves the same gap.
-	pub(super) fn push(&self, item: T) {
-		match self.tx.try_send(item) {
+	/// encoder; either choice leaves the same gap. `samples` is the item's length,
+	/// counted as lost if it is dropped.
+	pub(super) fn push(&self, value: T, samples: u64) {
+		let gap = self
+			.pending
+			.load(Ordering::Relaxed)
+			.then(|| self.lost.load(Ordering::Relaxed));
+		match self.tx.try_send(Item { value, gap }) {
+			Ok(()) => {
+				if gap.is_some() {
+					self.pending.store(false, Ordering::Relaxed);
+					self.lost.store(0, Ordering::Relaxed);
+				}
+			}
 			// A closed queue means the reader is gone, i.e. we're shutting down.
-			Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+			Err(mpsc::error::TrySendError::Closed(_)) => {}
 			Err(mpsc::error::TrySendError::Full(_)) => {
+				self.pending.store(true, Ordering::Relaxed);
+				self.lost.fetch_add(samples, Ordering::Relaxed);
 				self.dropped.fetch_add(1, Ordering::Relaxed);
 			}
 		}
@@ -69,9 +95,9 @@ impl<T> Sender<T> {
 
 /// The async end of the queue.
 pub(super) struct Receiver<T> {
-	rx: mpsc::Receiver<T>,
+	rx: mpsc::Receiver<Item<T>>,
 	dropped: Arc<AtomicU64>,
-	gap: bool,
+	gap: Option<u64>,
 	unreported: u64,
 	last_report: Option<Instant>,
 }
@@ -80,24 +106,21 @@ impl<T> Receiver<T> {
 	/// Await the next item, or `None` once the [`Sender`] is gone and the queue is
 	/// drained. Cancel-safe: drop the future to stop reading.
 	pub(super) async fn recv(&mut self) -> Option<T> {
-		let item = self.rx.recv().await;
-		self.observe();
-		item
+		let item = self.rx.recv().await?;
+		self.gap = item.gap;
+		self.report();
+		Some(item.value)
 	}
 
-	/// Whether anything was dropped since the last call, i.e. the item just
-	/// returned is not contiguous with the previous one. Clears the flag.
-	pub(super) fn gap(&mut self) -> bool {
+	/// The samples dropped just before the item just returned, or `None` if it is
+	/// contiguous with the previous one. Clears the gap.
+	pub(super) fn gap(&mut self) -> Option<u64> {
 		std::mem::take(&mut self.gap)
 	}
 
-	/// Fold any drops into the gap flag and the throttled log.
-	fn observe(&mut self) {
-		let dropped = self.dropped.swap(0, Ordering::Relaxed);
-		if dropped > 0 {
-			self.gap = true;
-			self.unreported += dropped;
-		}
+	/// Fold any drops into the throttled log.
+	fn report(&mut self) {
+		self.unreported += self.dropped.swap(0, Ordering::Relaxed);
 
 		if self.unreported == 0 {
 			return;
@@ -129,7 +152,7 @@ mod tests {
 	async fn drops_newest_when_full() {
 		let (tx, mut rx) = bounded();
 		for id in 0..DEPTH + 2 {
-			tx.push(id);
+			tx.push(id, 1);
 		}
 		drop(tx);
 
@@ -145,31 +168,40 @@ mod tests {
 	#[tokio::test]
 	async fn drop_marks_a_gap() {
 		let (tx, mut rx) = bounded();
-		for id in 0..DEPTH + 1 {
-			tx.push(id);
+		for id in 0..DEPTH + 2 {
+			tx.push(id, 10 + id as u64);
 		}
 
-		// The drop happened while these were queued, so it surfaces on the first
-		// read that observes it and only once.
+		// The dropped items were newer than everything queued, so the gap and
+		// their samples belong to the next item that fits, not to those already
+		// waiting.
 		assert_eq!(rx.recv().await, Some(0));
-		assert!(rx.gap());
-		assert_eq!(rx.recv().await, Some(1));
-		assert!(!rx.gap());
+		assert_eq!(rx.gap(), None);
+		tx.push(DEPTH + 2, 1);
+		for id in 1..DEPTH {
+			assert_eq!(rx.recv().await, Some(id));
+			assert_eq!(rx.gap(), None, "{id}");
+		}
+		assert_eq!(rx.recv().await, Some(DEPTH + 2));
+		assert_eq!(rx.gap(), Some(2 * 10 + DEPTH as u64 + DEPTH as u64 + 1));
+		tx.push(DEPTH + 3, 1);
+		assert_eq!(rx.recv().await, Some(DEPTH + 3));
+		assert_eq!(rx.gap(), None);
 	}
 
 	#[tokio::test]
 	async fn no_gap_without_drops() {
 		let (tx, mut rx) = bounded();
-		tx.push(1);
+		tx.push(1, 1);
 
 		assert_eq!(rx.recv().await, Some(1));
-		assert!(!rx.gap());
+		assert_eq!(rx.gap(), None);
 	}
 
 	#[tokio::test]
 	async fn close_returns_none_after_draining() {
 		let (tx, mut rx) = bounded();
-		tx.push(1);
+		tx.push(1, 1);
 		drop(tx);
 
 		// Buffered items drain first, then `None` signals the source ended.

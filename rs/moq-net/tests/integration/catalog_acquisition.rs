@@ -86,7 +86,7 @@ async fn acquisition(version: &str, carries_identity: bool) {
 		assert_eq!(group.read_frame().await.unwrap().unwrap().payload.as_ref(), b"catalog");
 	} else {
 		assert!(
-			matches!(result, Err(Error::Unroutable)),
+			matches!(result, Err(Error::Stream(moq_net::StreamError::Unroutable))),
 			"minted replacement: {:?}",
 			result.err()
 		);
@@ -102,5 +102,5 @@ async fn minted_replacement_refuses_pending_catalog() {
 
 #[kio::test]
 async fn carried_replacement_acquires_pending_catalog() {
-	acquisition("moq-lite-07-wip", true).await;
+	acquisition("moq-lite-07", true).await;
 }

@@ -130,10 +130,6 @@ impl Stats {
 			self.sections.get(),
 		);
 	}
-
-	pub fn abort(mut self, err: moq_net::Error) {
-		self.writer.abort(err);
-	}
 }
 
 /// An `export --echo` name: the one path segment a feedback broadcast is published at, before
@@ -396,9 +392,13 @@ async fn follow_report(
 		.await
 		.with_context(|| format!("failed to resolve broadcast `{path}`"))?
 		.context("went offline before serving")?;
-	let observer = hang::health::Observer::new(broadcast.info().path.clone(), broadcast.info().identity.clone());
-	let source = moq_mux::Source::new(origin, broadcast.clone());
+	// The first identity followed may be a cold claim's, which the catalog follows onto its job.
+	let source = moq_mux::Source::new(origin, broadcast);
 	let mut catalog = Some(source.catalog::<()>(CatalogFormat::Hang).await?);
+	// The catalog's answer settled the source, so the stats track and the observer read the
+	// identity that supplied it.
+	let broadcast = source.broadcast();
+	let observer = hang::health::Observer::new(broadcast.info().path.clone(), broadcast.info().identity.clone());
 
 	let mut named = None;
 	let mut track = None;
@@ -598,9 +598,10 @@ mod tests {
 	use super::*;
 	use tokio::io::{AsyncBufReadExt, BufReader};
 
-	/// Patches that grow a report past `MAX_REPORT` end the read instead of growing the sink.
+	/// A report past `MAX_REPORT` is skipped instead of growing the sink, and the read resyncs at
+	/// the next in-cap snapshot.
 	#[tokio::test]
-	async fn a_report_past_the_cap_ends_the_read() {
+	async fn a_report_past_the_cap_is_skipped() {
 		let track = moq_net::broadcast::Info::new()
 			.produce()
 			.create_track(hang::stats::TRACK, None)
@@ -613,7 +614,14 @@ mod tests {
 				moq_net::Timestamp::unscaled(0),
 			)
 			.unwrap();
-		assert!(matches!(read.next().await, Err(moq_json::Error::TooLarge(MAX_REPORT))));
+		assert!(futures::FutureExt::now_or_never(read.next()).is_none());
+
+		report.cut().unwrap();
+		report
+			.update(&serde_json::json!({ "ok": true }), moq_net::Timestamp::unscaled(1))
+			.unwrap();
+		let next = read.next().await.unwrap().unwrap();
+		assert_eq!(next.value, serde_json::json!({ "ok": true }));
 	}
 
 	/// A grade spans the time the reporter says its counters cover, over the connection's sent

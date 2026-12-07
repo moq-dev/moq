@@ -12,10 +12,13 @@ against any moq-transport relay (including
 implement in an afternoon. The wire spec is
 [draft-lcurley-moq-lite](/draft/moq-lite).
 
-Rust and TypeScript speak moq-lite 01 through 06 and moq-transport drafts 18
-through 22. Clients offer `moq-lite-06` first. moq-lite 07 is still in progress
-(`moq-lite-07-wip`, and only when both sides enable it). It is the version that
-carries [publisher identities](#publisher-identities).
+Rust and TypeScript speak moq-lite 01 through 07 and moq-transport drafts 18
+through 22. Clients offer `moq-lite-07` first and fall back to older versions.
+moq-lite 07 is the version that carries
+[publisher identities](#publisher-identities). moq-lite 08 is in progress as
+`moq-lite-08-wip`, offered only where a peer names it; its wire can change
+between any two builds, so pin it only between peers built from the same
+source.
 
 ## Terminology
 
@@ -95,10 +98,8 @@ and waits up to one second for them to be delivered. An abort skips that.
 
 A broadcast has no finished state. Online means announced, and offline means
 no route is left. The end of content is a track FIN: the publisher finishes
-each track, and a hang broadcast also finishes its catalog. A track can also
-finish with an error, such as a replayed recording whose source failed: readers
-get its groups, then the error. Only moq-lite-07 carries that error across a
-hop; older versions reset instead. A finished track stays servable to the subscribers it already has, including through a relay
+each track, and a hang broadcast also finishes its catalog. A track that stops
+without finishing is dropped instead, which subscribers see as an error, and relays as a lost route. A finished track stays servable to the subscribers it already has, including through a relay
 whose upstream session has since gone. How long a finished broadcast stays
 announced for late readers is the application's retention policy, such as the
 `--linger` of [`moq import`](/bin/cli), not a protocol state.
@@ -225,7 +226,7 @@ JS.
 
 ## Authorization
 
-On moq-lite 07 (`moq-lite-07-wip`, opt-in) each side presents a token on its
+On moq-lite 07 each side presents a token on its
 own Auth stream and learns what it may publish and subscribe to: a set of
 [path prefixes](#grants-and-listings), delivered exactly as issued. Right after setup both sides present the credential the connection
 already carried (the URL token, a client certificate, or nothing), so a
@@ -246,7 +247,9 @@ expires; under public rules or a client certificate it refuses them as
 
 A subscription or fetch that loses access resets with the `UNAUTHORIZED` stream
 code and the session stays up. A client that publishes outside its grant closes
-the session with `UNAUTHORIZED`, naming the path. A session whose last
+the session with `UNAUTHORIZED`, naming the path. A relay dialing another
+relay instead leaves that broadcast off the link and sends the rest, since
+its origin holds every publisher's broadcasts. A session whose last
 credential expires closes with `EXPIRED_AUTH_TOKEN` instead: refresh the token
 and reconnect, rather than treating the credential as invalid. Older versions
 and moq-transport have no grant; the URL token keeps working everywhere. On
@@ -391,7 +394,7 @@ A group ends one of three ways: finished at the time it ends, so it is whole;
 closed, so every frame written arrives but it may have held more, as when a
 relay stops sending a group that went stale; or aborted with an error. A
 finished group's end also bounds how long it stays fresh, so the last group of
-a paused track still ages out. Over the work-in-progress moq-lite 07 groups
+a paused track still ages out. Over moq-lite 07 groups
 never overlap: a group runs from its start to its end, and the time
 between one group's end and the next group's start belongs to no group and is
 reported as skipped, so a reader sees a gap at once. Older versions and
@@ -417,7 +420,7 @@ across its subscribers.
 A track is timed or untimed: it declares a timescale or none, and a frame that
 doesn't match is refused. No receiver fills in an arrival time, so an untimed
 track is judged by the wall clock alone. Tracks from moq-lite before 05, or from
-moq-transport without an `ID_TIMESCALE` (or `TIMESCALE` on pre-draft-23), arrive
+moq-transport without an `ID_TIMESCALE`, arrive
 untimed. moq-lite 05 and 06 cannot declare an untimed track, so there it goes
 out as milliseconds, each frame stamped 0; the work-in-progress 07 carries it
 without a timescale, each frame at its group's start.
@@ -431,14 +434,13 @@ moq-lite 07 sends each later one as an unsigned delta. moq-lite 05 and 06 number
 groups by sequence and carry no trusted media time, since an older publisher
 stamps an untimed track there with send times. A copy received over them keys
 each group by its sequence and drops the frame timestamps, so the track arrives
-untimed and its groups age by when they arrived. On moq-transport draft-23 and later, a timed frame's
+untimed and its groups age by when they arrived. On every moq-transport draft, a timed frame's
 timestamp is `Group ID + Object ID - TIMESTAMP_TIE` in the track's `ID_TIMESCALE`,
-and a group whose first object misses its Group ID is refused;
-earlier drafts use `TIMESCALE`, with every frame at its Group ID.
+and a group whose first object misses its Group ID is refused.
 
 A publisher may [compress](/concept/compression) a track, which pays off for
 repetitive data such as JSON and not for media. Each group's frames become one
-DEFLATE stream, which only the work-in-progress moq-lite 07 carries. A relay
+DEFLATE stream, which only moq-lite 07 carries. A relay
 forwards it as received and inflates each group once for every other
 subscriber, moq-transport included, so readers always see the original frames.
 
@@ -531,7 +533,7 @@ its newest source timestamp. Existing readers continue into that group too.
 
 Each relay judges a request against its own cache and clock and forwards it
 upstream when needed, all the way to the publisher. Carrying refresh across
-sessions requires opt-in moq-lite 07 (`moq-lite-07-wip`) at every hop. Older
+sessions requires moq-lite 07 at every hop. Older
 moq-lite versions do not carry refresh; moq-transport's dynamic-groups feature
 carries it with a ratio of zero, so any join after a delta asks for a new group.
 Tracks that opt out, JSON append streams, and importers that cannot force
@@ -549,7 +551,7 @@ datagram that doesn't fit isn't delivered.
 Datagram tracks have a namespace apart from stream tracks, so `audio` as
 datagrams and `audio` as streams are two independent tracks. A broadcast's
 track listing says which kind each track is, and lists datagram tracks only
-over the work-in-progress moq-lite 07; elsewhere the application knows the kind
+over moq-lite 07; elsewhere the application knows the kind
 from its catalog or by convention. In
 Rust, `broadcast.create_datagrams(name, info)` publishes one and
 `broadcast.datagrams(name)` reads it. In JavaScript use

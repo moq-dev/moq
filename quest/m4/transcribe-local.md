@@ -25,7 +25,3 @@ an utterance, each pause commits a segment that whisper decodes into its
 final, with an interim from a decode of the segment so far where the
 hardware keeps up, and the silence that ends the utterance finishes its
 group. It also identifies each segment's language, which whisper returns.
-
-## Required
-
-- [moq-transcribe with a Deepgram backend](/quest/m3/transcribe/crate.md) - the crate and backend interface this adds to

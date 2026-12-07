@@ -133,27 +133,27 @@ async fn takeover(version: &str, case: Case) {
 
 #[tokio::test(start_paused = true)]
 async fn unanswered_lite07() {
-	takeover("moq-lite-07-wip", Case::Unanswered).await;
+	takeover("moq-lite-07", Case::Unanswered).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn unanswered_unfinished() {
-	takeover("moq-lite-07-wip", Case::UnansweredUnfinished).await;
+	takeover("moq-lite-07", Case::UnansweredUnfinished).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn answered() {
-	takeover("moq-lite-07-wip", Case::Answered).await;
+	takeover("moq-lite-07", Case::Answered).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn finished_first() {
-	takeover("moq-lite-07-wip", Case::FinishedFirst).await;
+	takeover("moq-lite-07", Case::FinishedFirst).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn finished_settled() {
-	takeover("moq-lite-07-wip", Case::FinishedSettled).await;
+	takeover("moq-lite-07", Case::FinishedSettled).await;
 }
 
 /// Read `cursor` until it ends, asserting each segment carries only the old run's media.

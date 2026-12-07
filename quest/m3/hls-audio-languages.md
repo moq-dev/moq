@@ -32,7 +32,3 @@ URI-less entry.
 Public API: none (the audio `label` field already exists). Wire: more
 audio renditions in the catalog, and audio `lang` and `label` now set from
 `LANGUAGE` and `NAME`.
-
-## Required
-
-- [Audio renditions carry a language](/quest/m3/audio-lang.md) - adds the audio `lang` field this fills in

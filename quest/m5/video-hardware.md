@@ -20,7 +20,7 @@ by [VA-API external images](/quest/m5/vaapi-vulkan-import.md).
 
 Decided 2026-11-15 (maintainer, /quest-complete): ✅ split the items the
 `windows` host (RTX 2070, no camera) can run today, the Windows GPU probes and
-the two dx12 export tests, into [Windows GPU tests](/quest/m4/windows-gpu-tests.md)
+the two dx12 export tests, into [Windows GPU tests](/quest/m3/windows-gpu-tests.md)
 (rejected: splitting them into the lab; keeping everything here until the
 whole hardware set is on hand).
 
@@ -30,6 +30,17 @@ whole hardware set is on hand).
   arrives and the last leaves. NV12 delivery from MJPEG and YUY2 cameras,
   and the ignored `mediafoundation_camera_texture` encode test, which needs
   a camera and a GPU.
+- **Media Foundation texture encode on Intel and AMD**:
+  [moq-dev/moq#10565](https://github.com/moq-dev/moq/pull/10565) moved
+  `MFT_MESSAGE_SET_D3D_MANAGER` to the first frame, after the output type is
+  set at open (`rs/moq-video/src/encode/backend/mediafoundation.rs`). Only
+  NVIDIA's MFT was verified, and a refusal there ends the encoder with no
+  fallback. Run a hardware texture encode (H.264 and H.265) on an Intel and
+  an AMD GPU and confirm both MFTs accept that order. Decided 2026-12-05
+  (maintainer, feature review
+  [moq-dev/moq#10382](https://github.com/moq-dev/moq/pull/10382)): ✅ ship
+  the order in 0.22.0 and verify it here (rejected: clearing the output type
+  before `SET_D3D_MANAGER` before the cut, an untested change of its own).
 - **Windows.Graphics.Capture beyond one monitor**: run `just rs wgc` on a
   machine with two monitors and on a hybrid-GPU laptop (a monitor on each
   adapter), checking that `display:N` follows `moq devices` and that the
@@ -94,6 +105,6 @@ is not a bug any amount of review finds.
 
 ## Related
 
-- [Windows GPU tests](/quest/m4/windows-gpu-tests.md) - the Windows GPU probes and dx12 export tests split out to run on the `windows` host
+- [Windows GPU tests](/quest/m3/windows-gpu-tests.md) - the Windows GPU probes and dx12 export tests split out to run on the `windows` host
 - [#2819](/quest/m4/2819-moq-video-carry-pipewire-dma-bufs-safely-into-the-vulkan.md) - the DMA-BUF import validation this capture feeds
 - [Embedded video path](/quest/m5/video-embedded.md) - presenting on a Pi, which is a different gap

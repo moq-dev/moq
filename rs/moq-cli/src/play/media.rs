@@ -141,7 +141,9 @@ impl<O: Output> Media<O> {
 		broadcast: moq_net::broadcast::Consumer,
 		device: &tokio::sync::OnceCell<O::Speaker>,
 	) -> anyhow::Result<()> {
-		let source = moq_mux::Source::new(self.origin.clone(), broadcast.clone());
+		// The follower hands out each identity, so the source never moves off this one. The
+		// siblings its catalog names follow a cold claim onto its job.
+		let source = moq_mux::Source::pinned(self.origin.clone(), broadcast.clone());
 		let format = self.args.catalog_format(&self.broadcast);
 		let mut echo = self
 			.echo
@@ -177,6 +179,10 @@ impl<O: Output> Media<O> {
 		let mut speaker = None;
 		// Retired audio sinks still playing out what they hold.
 		let mut tails = tokio::task::JoinSet::new();
+		// The last audio rendition's track and where its media ended, which a replacement on the
+		// same broadcast's timeline resumes at: a join
+		// reaches back by the playout delay, which that rendition already played.
+		let mut resume: Option<(Track, Duration)> = None;
 		let mut viewport = self.viewport.clone();
 		// Cleared once the window is gone, or there never was one, which leaves the viewport as is.
 		let mut viewing = true;
@@ -233,7 +239,7 @@ impl<O: Output> Media<O> {
 								Kind::Audio => audio.is_current(task),
 							};
 							let finished = if current {
-								let (finished, sink) = result?;
+								let (finished, tail) = result?;
 								if kind == Kind::Audio {
 									// A replacement is a track boundary whose timestamps need not
 									// continue this one.
@@ -242,12 +248,14 @@ impl<O: Output> Media<O> {
 									// video's decoder and window are asleep on.
 									self.drained.notify_one();
 									self.output.send(Event::Wake);
+									resume = None;
 								}
 								// The retired sink still holds a delay of audio, and a replacement
 								// holds its own before its first sample sounds. Played one after
 								// the other, a rendition switch costs that delay in silence, so the
 								// tail plays out while the replacement fills.
-								if let Some(sink) = sink {
+								if let Some((Tail { sink, end }, track)) = tail {
+									resume = end.map(|end| (track, end));
 									tails.spawn(drain(sink));
 								}
 								finished
@@ -401,6 +409,10 @@ impl<O: Output> Media<O> {
 									changed: self.drained.clone(),
 									output: self.output.clone(),
 									stretch: self.args.stretch(),
+									resume: resume
+										.take()
+										.filter(|(track, _)| track.same_broadcast(&ready.reference))
+										.map(|(_, at)| at),
 								};
 								let (stop, stopped) = tokio::sync::oneshot::channel();
 								let retire = Arc::new(tokio::sync::Notify::new());
@@ -414,9 +426,12 @@ impl<O: Output> Media<O> {
 								demand.hold(&self.args, playback.latest().and_then(|snapshot| snapshot.audio.renditions.get(&demand.name)).and_then(|config| config.delay));
 								let consumer = ready.consumer;
 								let retired = retire.clone();
+								// The tail carries its own track, which the half may no longer hold
+								// as running by the time it is collected.
+								let track = ready.reference.clone();
 								tasks.spawn(async move {
 									let result = until_stopped(play_audio(consumer, player, retired.notified()), stopped).await;
-									(Kind::Audio, task, result)
+									(Kind::Audio, task, result.map(|(finished, tail)| (finished, tail.map(|tail| (tail, track)))))
 								});
 								let listening = Listening { demand, retire, outranked };
 								playback.started(&mut audio, Running { task, track: ready.reference, data: listening });
@@ -711,7 +726,7 @@ impl<O: Output> Media<O> {
 			source,
 			"video",
 			arranged,
-			|rendition, name, config, reference| async move {
+			|binding, name, config, reference| async move {
 				// The window's renderer refuses a GPU surface it cannot import, so
 				// the decoder downloads those instead, all of them on a device
 				// that imports none.
@@ -726,14 +741,15 @@ impl<O: Output> Media<O> {
 					max: Some(self.args.video_delay()),
 				};
 				let playout = moq_mux::container::Playout::new(delay, Duration::ZERO);
-				let track = rendition.track(hang::catalog::Reference::track(&config, &name))?;
 				// The whole delay from the first request, so a cold join never states a
 				// zero minimum before the container's update. A live join: the default
 				// range has no start, so the stated minimum places it behind each hop's
 				// live edge, never at a warm copy's backlog, so it names no cached group
-				// for the shared publisher subscription to rewind to.
-				let subscriber = track
+				// for the shared publisher subscription to rewind to. Through the binding,
+				// which follows a cold claim onto its job.
+				let (_, subscriber) = binding
 					.subscribe(
+						hang::catalog::Reference::track(&config, &name),
 						playout
 							.subscription(moq_net::track::Subscription::default().with_ranges([
 								moq_net::track::Range::ALL.with_priority(hang::catalog::PRIORITY.video),
@@ -776,7 +792,7 @@ impl<O: Output> Media<O> {
 			source,
 			"audio",
 			candidates,
-			|rendition, name, config, reference| async move {
+			|binding, name, config, reference| async move {
 				let mut decode = moq_audio::decode::Options::new();
 				decode.start = moq_audio::decode::Start::Latest;
 				// Floored: the speaker holds at least AUDIO_BUFFER_MIN whatever was
@@ -791,7 +807,8 @@ impl<O: Output> Media<O> {
 				// The sink and the frame-duration math below both assume f32,
 				// so ask for it rather than inheriting the decoder default.
 				decode.output.format = moq_audio::Format::F32;
-				let consumer = moq_audio::decode::Consumer::new(&rendition, &config, &name, decode).await?;
+				// Through the binding, which follows a cold claim onto its job.
+				let consumer = moq_audio::decode::Consumer::from_binding(&binding, &config, &name, decode).await?;
 				Ok(AudioReady {
 					name,
 					reference,
@@ -818,7 +835,7 @@ async fn open_first<C, T, F>(
 	source: &moq_mux::Source,
 	kind: &str,
 	candidates: Vec<(String, C, Track)>,
-	mut open: impl FnMut(moq_net::broadcast::Consumer, String, C, Track) -> F,
+	mut open: impl FnMut(moq_mux::Binding, String, C, Track) -> F,
 ) -> Opened<T>
 where
 	C: hang::catalog::Reference + Clone,
@@ -868,9 +885,9 @@ where
 					*attempt = Attempt::Rejected;
 					reject(name, &err);
 				}
-				Poll::Ready(Ok(rendition)) => {
+				Poll::Ready(Ok(_)) => {
 					*attempt = Attempt::Opening;
-					let opening = open(rendition, name.clone(), config.clone(), reference.clone());
+					let opening = open(binding.clone(), name.clone(), config.clone(), reference.clone());
 					attempts.push(Box::pin(async move { (index, opening.await) }));
 					break;
 				}
@@ -1156,6 +1173,16 @@ struct AudioPlayback<O: Output> {
 	stretch: Duration,
 	/// The rendition's feedback counters, when feedback is solicited.
 	report: Option<Arc<moq_mux::report::Received>>,
+	/// Where the media of the rendition this one replaces ended, so a join reaching back past
+	/// it resumes there rather than replay what that rendition already played.
+	resume: Option<Duration>,
+}
+
+/// What a played-out audio track leaves: its sink, still holding a delay of audio, and the
+/// media time where what it wrote ends.
+struct Tail<S> {
+	sink: S,
+	end: Option<Duration>,
 }
 
 /// An audio consumer whose counters reach its rendition's feedback: folded in after each read, and
@@ -1282,7 +1309,7 @@ async fn play_audio<O: Output>(
 	consumer: moq_audio::decode::Consumer,
 	playback: AudioPlayback<O>,
 	retired: impl Future<Output = ()>,
-) -> anyhow::Result<<O::Speaker as Speaker>::Sink> {
+) -> anyhow::Result<Tail<<O::Speaker as Speaker>::Sink>> {
 	let AudioPlayback {
 		changed,
 		speaker,
@@ -1293,6 +1320,7 @@ async fn play_audio<O: Output>(
 		delay: stated,
 		stretch,
 		report,
+		mut resume,
 	} = playback;
 
 	// The playout delay is the consumer's to size, from how unevenly packets arrive,
@@ -1310,6 +1338,15 @@ async fn play_audio<O: Output>(
 	let popped = tokio::sync::Notify::new();
 	let max_delay = consumer.max_delay();
 	let estimate = consumer.options().estimate;
+	// The furthest this track's Latest join reaches back: its playout delay, which an estimate
+	// keeps within DELAY_MAX, plus a warmup capped at DELAY_MAX.
+	let join_reach = consumer
+		.options()
+		.delay
+		.min
+		.unwrap_or_default()
+		.max(moq_mux::container::DELAY_MAX)
+		+ moq_mux::container::DELAY_MAX;
 	let sample_rate = consumer.sample_rate();
 	let layout = consumer.layout();
 	let channels = layout.channels();
@@ -1413,10 +1450,6 @@ async fn play_audio<O: Output>(
 		}
 	};
 
-	// Tracks whether the last read failed, so a stream the decoder can't read at
-	// all logs once rather than once per packet.
-	let mut dropping = false;
-
 	// The jitter target the last write held, so a rise in the stated delay applies
 	// at once rather than waiting on the next write.
 	let jitter = Mutex::new(None);
@@ -1440,6 +1473,8 @@ async fn play_audio<O: Output>(
 		// Declared ends no frame has crossed yet. A short utterance can declare its
 		// end before its first PCM, so ends queue until a frame crosses them.
 		let mut ends = VecDeque::new();
+		// The newest end the trimmed reach-back declared, until a trimmed frame crosses it.
+		let mut paused = None;
 		// The subscription reaches the estimator's ceiling past the shared delay wherever that
 		// moves, never below what it opened with, so every frame late enough to move the target
 		// is observed, whatever the stretch.
@@ -1483,23 +1518,48 @@ async fn play_audio<O: Output>(
 				}
 			};
 			consumer.fold();
-			let event = match event {
-				Err(err) if !matches!(err, moq_audio::Error::Decode(_)) => return Err(err.into()),
-				event => event,
+			let event = event?;
+			// The reach-back's ends and losses before the switch belong to media the retired
+			// rendition already played, so they go with its frames.
+			let event = match (event, resume) {
+				(Some(moq_audio::decode::Read::Frame(frame)), Some(at)) => {
+					let start = Duration::try_from(frame.timestamp)?;
+					match resumed(frame, at, join_reach, sample_rate, stride)? {
+						Some(frame) => {
+							resume = None;
+							// A declared silence no trimmed frame closed spans the switch, so the
+							// first frame after it still starts an utterance.
+							ends.extend(paused.take());
+							Some(moq_audio::decode::Read::Frame(frame))
+						}
+						None => {
+							paused = paused.filter(|end| start < *end);
+							continue;
+						}
+					}
+				}
+				(Some(moq_audio::decode::Read::Gap { .. }), Some(_)) => continue,
+				(Some(moq_audio::decode::Read::End { end, .. }), Some(at))
+					if (at.saturating_sub(join_reach)..=at).contains(&Duration::try_from(end)?) =>
+				{
+					paused = Some(Duration::try_from(end)?);
+					continue;
+				}
+				(event, _) => event,
 			};
-			let ended = matches!(event, Ok(None));
+			let ended = event.is_none();
 			let delay = consumer.delay();
 			let crossing = match &event {
-				Ok(Some(moq_audio::decode::Read::End { end, .. })) => {
+				Some(moq_audio::decode::Read::End { end, .. }) => {
 					ends.push_back(Duration::try_from(*end)?);
 					None
 				}
 				// Playback restarts at the frame after it, so that is what carries it.
-				Ok(Some(moq_audio::decode::Read::Gap { .. })) => {
+				Some(moq_audio::decode::Read::Gap { .. }) => {
 					lost = true;
 					continue;
 				}
-				Ok(Some(moq_audio::decode::Read::Frame(frame))) => {
+				Some(moq_audio::decode::Read::Frame(frame)) => {
 					let lost = std::mem::take(&mut lost);
 					// A frame at or past an end comes from the encoder that replaced it; one
 					// before it is the stopped encoder's drain. Ends it crosses together
@@ -1528,7 +1588,8 @@ async fn play_audio<O: Output>(
 			));
 			arrived.notify_one();
 			if ended {
-				return Ok::<_, anyhow::Error>(());
+				// A switch point no frame passed is still where the timeline was last heard.
+				return Ok::<_, anyhow::Error>(resume);
 			}
 		}
 	};
@@ -1597,7 +1658,7 @@ async fn play_audio<O: Output>(
 			// old floor and a target update after its initial silence was fixed.
 			input.latency = lead(delay);
 			let frame = match event {
-				Ok(Some(moq_audio::decode::Read::Frame(frame))) => {
+				Some(moq_audio::decode::Read::Frame(frame)) => {
 					match crossing {
 						Some(Crossing::Loss) => {
 							// What follows a declared silence starts the next utterance however many
@@ -1624,7 +1685,7 @@ async fn play_audio<O: Output>(
 				}
 				// An end read while already silent belongs to an utterance still to start,
 				// which its first frame's crossing carries.
-				Ok(Some(moq_audio::decode::Read::End { .. })) => {
+				Some(moq_audio::decode::Read::End { .. }) => {
 					// The stopped encoder's final frames may follow, and play before the silence.
 					if !silent {
 						sink.silence();
@@ -1633,25 +1694,11 @@ async fn play_audio<O: Output>(
 					continue;
 				}
 				// Never queued: receive folds it into the next frame's crossing.
-				Ok(Some(moq_audio::decode::Read::Gap { .. })) => continue,
+				Some(moq_audio::decode::Read::Gap { .. }) => continue,
 				// A read this player predates has nothing to play.
-				Ok(Some(_)) => continue,
-				Ok(None) => break,
-				// One bad packet is that packet's problem: the decoder stays usable, so
-				// skip it rather than ending playback and taking the video window down
-				// with it.
-				Err(err @ moq_audio::Error::Decode(_)) => {
-					if dropping {
-						tracing::debug!(%err, "dropping an audio frame");
-					} else {
-						tracing::warn!(%err, "dropping an audio frame");
-						dropping = true;
-					}
-					continue;
-				}
-				Err(err) => return Err(err.into()),
+				Some(_) => continue,
+				None => break,
 			};
-			dropping = false;
 
 			let length = frame.data.len() / stride;
 			let start = Duration::try_from(frame.timestamp)?;
@@ -1771,10 +1818,40 @@ async fn play_audio<O: Output>(
 			}
 		}
 
-		Ok::<_, anyhow::Error>(sink.into_inner())
+		let end = wrote.map(|(end, _)| Duration::try_from(end)).transpose()?;
+		Ok::<_, anyhow::Error>(Tail {
+			sink: sink.into_inner(),
+			end,
+		})
 	};
-	let (_, sink) = tokio::try_join!(receive, play)?;
-	Ok(sink)
+	let (unpassed, mut tail) = tokio::try_join!(receive, play)?;
+	// A replacement that wrote nothing hands on the switch point it inherited.
+	tail.end = tail.end.or(unpassed);
+	Ok(tail)
+}
+
+/// `frame` with whatever starts before `at` cut off, or `None` if all of it does. A frame
+/// starting more than `reach` before `at` is on a timeline that does not continue the one `at`
+/// is on, so it plays whole: no join reaches back that far.
+fn resumed(
+	mut frame: moq_audio::Frame,
+	at: Duration,
+	reach: Duration,
+	sample_rate: u32,
+	stride: usize,
+) -> anyhow::Result<Option<moq_audio::Frame>> {
+	let start = Duration::try_from(frame.timestamp)?;
+	if start >= at || start + reach < at {
+		return Ok(Some(frame));
+	}
+	let length = frame.data.len() / stride;
+	let skip = (((at - start).as_secs_f64() * sample_rate as f64).round() as usize).min(length);
+	if skip == length {
+		return Ok(None);
+	}
+	frame.data = frame.data.slice(skip * stride..);
+	frame.timestamp = moq_net::Timestamp::try_from(start + Duration::from_secs_f64(skip as f64 / sample_rate as f64))?;
+	Ok(Some(frame))
 }
 
 /// The highest output latency the device reported within [`OUTPUT_WINDOW`].
@@ -1889,13 +1966,13 @@ mod tests {
 		backpressure.set_latency(Duration::from_millis(100), Duration::from_secs(2));
 		let mut write = |index: u64| {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: moq_net::Timestamp::from_millis(index * 20).unwrap(),
-					decode: None,
-					duration: None,
-					payload: vec![0; 960 * 4].into(),
-					keyframe: true,
-				})
+				.write(
+					moq_mux::container::Frame::new(
+						moq_net::Timestamp::from_millis(index * 20).unwrap(),
+						vec![0; 960 * 4],
+					)
+					.with_keyframe(true),
+				)
 				.unwrap();
 		};
 		for index in 0..3u64 {
@@ -1958,6 +2035,33 @@ mod tests {
 			video.insert(name, config).unwrap();
 		}
 		video
+	}
+
+	/// A replacement resumes where the rendition it replaces ended: a frame wholly before that point
+	/// is dropped, one straddling it loses its head, and one past it or too far back to be a
+	/// reach-back plays whole.
+	#[test]
+	fn a_replacement_resumes_at_the_switch() {
+		// 20 ms mono frames at 48 kHz, so a sample is one f32.
+		let stride = size_of::<f32>();
+		let frame = |ms: u64| {
+			moq_audio::Frame::new(
+				moq_net::Timestamp::from_millis(ms).unwrap(),
+				Bytes::from(vec![0u8; 960 * stride]),
+			)
+		};
+		let at = Duration::from_millis(30_000);
+		let reach = Duration::from_secs(20);
+		let resume = |ms| resumed(frame(ms), at, reach, SAMPLE_RATE, stride).unwrap();
+
+		assert!(resume(29_600).is_none(), "a replayed frame played");
+		assert!(resume(29_980).is_none(), "a frame ending at the switch played");
+		let cut = resume(29_990).expect("its tail is past the switch");
+		assert_eq!(Duration::try_from(cut.timestamp).unwrap(), at);
+		assert_eq!(cut.data.len(), 480 * stride);
+		assert_eq!(resume(30_000).unwrap().data.len(), 960 * stride);
+		// Further back than any join reaches: another timeline, not a replay.
+		assert_eq!(resume(9_000).unwrap().data.len(), 960 * stride);
 	}
 
 	#[test]
@@ -2051,8 +2155,43 @@ mod tests {
 			latency: AUDIO_BUFFER_MIN,
 			output: recorder,
 			stretch: Duration::ZERO,
+			resume: None,
 		};
 		let _sink = play_audio(consumer, playback, std::future::ready(())).await.unwrap();
+	}
+
+	/// A replacement retired before it wrote anything hands on the switch point it inherited, so
+	/// the next one on the broadcast still resumes there.
+	#[tokio::test(start_paused = true)]
+	async fn a_silent_replacement_keeps_the_switch_point() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let _track = broadcast
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let consumer = moq_audio::decode::Consumer::new(
+			&broadcast.consume(),
+			&AudioConfig::new(AudioCodec::Pcm, SAMPLE_RATE, 1),
+			"audio",
+			moq_audio::decode::Options::new(),
+		)
+		.await
+		.unwrap();
+		let recorder = Recorder::default();
+		let at = Duration::from_secs(30);
+		let playback = AudioPlayback {
+			report: None,
+			delay: tokio::sync::watch::channel(None).1,
+			changed: Default::default(),
+			speaker: recorder.clone(),
+			presentation: Presentation::new(AUDIO_BUFFER_MIN),
+			playhead: Default::default(),
+			latency: AUDIO_BUFFER_MIN,
+			output: recorder,
+			stretch: Duration::ZERO,
+			resume: Some(at),
+		};
+		let tail = play_audio(consumer, playback, std::future::ready(())).await.unwrap();
+		assert_eq!(tail.end, Some(at));
 	}
 
 	#[tokio::test]
@@ -2090,11 +2229,13 @@ mod tests {
 			latency: AUDIO_BUFFER_MIN,
 			output: recorder.clone(),
 			stretch: Duration::ZERO,
+			resume: None,
 		};
 		let task = tokio::spawn(async move {
 			play_audio(consumer, playback, std::future::pending())
 				.await
 				.unwrap()
+				.sink
 				.finish()
 				.await;
 		});
@@ -2219,11 +2360,13 @@ mod tests {
 			latency: AUDIO_BUFFER_MIN,
 			output: recorder.clone(),
 			stretch: Duration::from_secs(5),
+			resume: None,
 		};
 		let task = tokio::spawn(async move {
 			play_audio(consumer, playback, std::future::pending())
 				.await
 				.unwrap()
+				.sink
 				.finish()
 				.await;
 		});
@@ -2297,11 +2440,13 @@ mod tests {
 			latency: AUDIO_BUFFER_MIN,
 			output: recorder.clone(),
 			stretch: Duration::ZERO,
+			resume: None,
 		};
 		let task = tokio::spawn(async move {
 			play_audio(consumer, playback, std::future::pending())
 				.await
 				.unwrap()
+				.sink
 				.finish()
 				.await;
 		});
@@ -2374,11 +2519,13 @@ mod tests {
 			latency: delay,
 			output: recorder.clone(),
 			stretch: Duration::ZERO,
+			resume: None,
 		};
 		let task = tokio::spawn(async move {
 			play_audio(consumer, playback, std::future::pending())
 				.await
 				.unwrap()
+				.sink
 				.finish()
 				.await;
 		});
@@ -2531,6 +2678,7 @@ mod tests {
 			latency: delay,
 			output: recorder.clone(),
 			stretch: Duration::ZERO,
+			resume: None,
 		};
 		let video_play = Video {
 			report: None,
@@ -2554,13 +2702,14 @@ mod tests {
 			if at % 20 == 0 && at < 1_200 {
 				let index = at / 20;
 				video
-					.write(moq_mux::container::Frame {
-						timestamp: moq_net::Timestamp::from_millis(at).unwrap(),
-						decode: None,
-						duration: Some(moq_net::Timestamp::from_millis(20).unwrap()),
-						keyframe: index == 0,
-						payload: Bytes::from_static(b"picture"),
-					})
+					.write(
+						moq_mux::container::Frame::new(
+							moq_net::Timestamp::from_millis(at).unwrap(),
+							Bytes::from_static(b"picture"),
+						)
+						.with_keyframe(index == 0)
+						.with_duration(Some(moq_net::Timestamp::from_millis(20).unwrap())),
+					)
 					.unwrap();
 				// Audio stops after 200 ms; its backlog lands in one late burst at 800 ms.
 				if !(10..=40).contains(&index) {
@@ -2674,6 +2823,7 @@ mod tests {
 			latency: audio_latency,
 			output: recorder.clone(),
 			stretch: Duration::ZERO,
+			resume: None,
 		};
 		let video_play = Video {
 			report: None,
@@ -2689,6 +2839,7 @@ mod tests {
 			play_audio(consumer, audio_play, std::future::pending())
 				.await
 				.unwrap()
+				.sink
 				.finish()
 				.await;
 		});
@@ -2696,12 +2847,13 @@ mod tests {
 			moq_mux::container::Consumer::new(subscriber, Wire::legacy(moq_mux::container::Kind::Video)),
 			Buffered(Vec::new(), Default::default()),
 		));
-		let picture = |index: u64, keyframe: bool| moq_mux::container::Frame {
-			timestamp: moq_net::Timestamp::from_millis(index * 20).unwrap(),
-			decode: None,
-			duration: Some(moq_net::Timestamp::from_millis(20).unwrap()),
-			keyframe,
-			payload: Bytes::from_static(b"picture"),
+		let picture = |index: u64, keyframe: bool| {
+			moq_mux::container::Frame::new(
+				moq_net::Timestamp::from_millis(index * 20).unwrap(),
+				Bytes::from_static(b"picture"),
+			)
+			.with_duration(moq_net::Timestamp::from_millis(20).unwrap())
+			.with_keyframe(keyframe)
 		};
 		for index in 0..3 {
 			let mut pcm = packet(index, 0.25);
@@ -2836,23 +2988,25 @@ mod tests {
 			latency: delay,
 			output: recorder.clone(),
 			stretch: Duration::ZERO,
+			resume: None,
 		};
 		let task = tokio::spawn(async move {
 			play_audio(consumer, playback, std::future::pending())
 				.await
 				.unwrap()
+				.sink
 				.finish()
 				.await;
 		});
-		let pcm = |micros: u64, samples: usize, sample: f32| moq_mux::container::Frame {
-			timestamp: moq_net::Timestamp::from_micros(micros).unwrap(),
-			decode: None,
-			duration: Some(moq_net::Timestamp::from_scale(samples as u64, 44_100).unwrap()),
-			keyframe: true,
-			payload: std::iter::repeat_n(sample.to_le_bytes(), samples)
-				.flatten()
-				.collect::<Vec<_>>()
-				.into(),
+		let pcm = |micros: u64, samples: usize, sample: f32| {
+			moq_mux::container::Frame::new(
+				moq_net::Timestamp::from_micros(micros).unwrap(),
+				std::iter::repeat_n(sample.to_le_bytes(), samples)
+					.flatten()
+					.collect::<Vec<_>>(),
+			)
+			.with_keyframe(true)
+			.with_duration(Some(moq_net::Timestamp::from_scale(samples as u64, 44_100).unwrap()))
 		};
 		for index in 0..4 {
 			producer.write(pcm(index * 23_220, 1024, 0.25)).unwrap();
@@ -2921,11 +3075,13 @@ mod tests {
 			latency: delay,
 			output: recorder.clone(),
 			stretch: Duration::ZERO,
+			resume: None,
 		};
 		let task = tokio::spawn(async move {
 			play_audio(consumer, playback, std::future::pending())
 				.await
 				.unwrap()
+				.sink
 				.finish()
 				.await;
 		});
@@ -2999,12 +3155,13 @@ mod tests {
 			moq_mux::container::Consumer::new(subscriber, Wire::legacy(moq_mux::container::Kind::Video)),
 			Passthrough(None),
 		));
-		let picture = |millis: u64, keyframe: bool| moq_mux::container::Frame {
-			timestamp: moq_net::Timestamp::from_millis(millis).unwrap(),
-			decode: None,
-			duration: Some(moq_net::Timestamp::from_millis(20).unwrap()),
-			keyframe,
-			payload: Bytes::from_static(b"picture"),
+		let picture = |millis: u64, keyframe: bool| {
+			moq_mux::container::Frame::new(
+				moq_net::Timestamp::from_millis(millis).unwrap(),
+				Bytes::from_static(b"picture"),
+			)
+			.with_keyframe(keyframe)
+			.with_duration(Some(moq_net::Timestamp::from_millis(20).unwrap()))
 		};
 		let mut video = Some(video);
 		let mut _finished = None;
@@ -3065,13 +3222,11 @@ mod tests {
 		let payload: Vec<u8> = std::iter::repeat_n(sample.to_le_bytes(), PACKET as usize)
 			.flatten()
 			.collect();
-		moq_mux::container::Frame {
-			timestamp: moq_net::Timestamp::from_scale(index * PACKET, SAMPLE_RATE as u64).unwrap(),
-			decode: None,
-			duration: None,
-			payload: Bytes::from(payload),
-			keyframe: true,
-		}
+		moq_mux::container::Frame::new(
+			moq_net::Timestamp::from_scale(index * PACKET, SAMPLE_RATE as u64).unwrap(),
+			Bytes::from(payload),
+		)
+		.with_keyframe(true)
 	}
 
 	fn media(origin: &moq_net::origin::Producer, delay: Duration, output: Recorder) -> Media<Recorder> {
@@ -3118,7 +3273,7 @@ mod tests {
 					// An unknown bitrate ranks below a known one without falsifying PCM metadata.
 					catalog.audio.renditions.get_mut("low").unwrap().bitrate = None;
 				},
-				catalog.next_timestamp(),
+				None,
 			)
 			.unwrap();
 		for index in 10..40 {
@@ -3152,7 +3307,7 @@ mod tests {
 					config.broadcast = Some(moq_net::path::Relative::new("./portrait").unwrap());
 					catalog.video.renditions.insert("tall".to_string(), config);
 				},
-				catalog.next_timestamp(),
+				None,
 			)
 			.unwrap();
 		let mut audio = rendition(broadcast.broadcast(), &catalog, "audio");
@@ -3189,7 +3344,7 @@ mod tests {
 				|catalog| {
 					catalog.audio.renditions.insert("high".to_string(), config);
 				},
-				catalog.next_timestamp(),
+				None,
 			)
 			.unwrap();
 
@@ -3419,7 +3574,7 @@ mod tests {
 					|catalog| {
 						catalog.audio.renditions.insert("main".to_string(), config);
 					},
-					catalog.next_timestamp(),
+					None,
 				)
 				.unwrap();
 		};
@@ -3688,7 +3843,7 @@ mod tests {
 				|catalog| {
 					catalog.audio.renditions.get_mut("audio").unwrap().bitrate = Some(u64::from(SAMPLE_RATE) * 32);
 				},
-				catalog.next_timestamp(),
+				None,
 			)
 			.unwrap();
 		let _finished = audio.finish().unwrap();
@@ -3892,6 +4047,8 @@ mod tests {
 
 	/// The 61-frame tune-in burst from #3946 must reach the clock before the
 	/// window drains its first picture, regardless of the raw queue's capacity.
+	// OpenH264 is the only software H.264 codec, and this test pins both ends to software.
+	#[cfg(feature = "openh264")]
 	#[tokio::test]
 	async fn a_wide_delay_observes_the_whole_tune_in_burst() {
 		tokio::time::pause();
@@ -3913,19 +4070,13 @@ mod tests {
 			encoder.encode(&frame).unwrap();
 			while let Some(encoded) = encoder.receive().unwrap() {
 				producer
-					.write(moq_mux::container::Frame {
-						timestamp: encoded.timestamp,
-						decode: None,
-						duration: None,
-						payload: encoded.payload,
-						keyframe: index == 0,
-					})
+					.write(moq_mux::container::Frame::new(encoded.timestamp, encoded.payload).with_keyframe(index == 0))
 					.unwrap();
 			}
 		}
 		let _finished = producer.finish().unwrap();
 		let catalog = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,

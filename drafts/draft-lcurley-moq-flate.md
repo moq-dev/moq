@@ -96,6 +96,7 @@ The object's wire payload length remains the compressed byte length.
 The same rules apply to subgroup streams and FETCH streams.
 
 A receiver MUST validate the declared inflated size against the same resource limits as an uncompressed payload before admitting it, and MUST NOT pre-allocate a buffer solely from that declaration.
+A receiver MAY refuse a compressed payload longer than `n + floor(n / 8) + floor(n / 256) + floor(n / 512) + 13` bytes for a declared inflated size of `n` (zlib's `deflateBound` for any level, window, and memory level, plus the sync flush), so the compressed length needs no limit of its own.
 A relay restates `INFLATED_SIZE` beside forwarded compressed objects and removes a mutable declaration beside inflated objects; a sealed declaration MUST match the inflated length, or the relay MUST refuse forwarding.
 
 

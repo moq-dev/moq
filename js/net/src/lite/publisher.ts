@@ -64,7 +64,7 @@ import { Datagram as DatagramMessage, type Datagrams, DatagramsInfo, DatagramsUp
 import { DatagramEnd } from "./datagram-end.ts";
 import { closeViolation, servedError } from "./error.ts";
 import { Group as GroupMessage } from "./group.ts";
-import { Probe } from "./probe.ts";
+import { Probe, probeBitrate } from "./probe.ts";
 import {
 	type Applied,
 	type Edge,
@@ -101,7 +101,6 @@ import {
 	hasCompression,
 	hasDatagrams,
 	hasDatagramTracks,
-	hasEndError,
 	hasGroupEnd,
 	hasLargest,
 	hasLengthFirst,
@@ -235,9 +234,9 @@ async function accounts(stream: Writer, held: boolean): Promise<boolean> {
 /** A listing event as TRACKS carries it: an added track's info as its kind's request would answer. */
 function tracksEvent(event: broadcast.TracksEvent, version: Version): TracksMessageEvent {
 	if (event.kind !== "added") return event;
-	if (event.datagrams)
-		return { kind: "added", name: event.name, datagrams: true, info: new DatagramsInfo(event.info) };
-	return { kind: "added", name: event.name, info: trackInfoMessage(event.info, version) };
+	if (event.type === "datagrams")
+		return { kind: "added", name: event.name, type: "datagrams", info: new DatagramsInfo(event.info) };
+	return { kind: "added", name: event.name, type: "track", info: trackInfoMessage(event.info, version) };
 }
 
 function trackInfoMessage(info: track.Info, version: Version): TrackInfoMessage {
@@ -2141,8 +2140,7 @@ export class Publisher {
 			return end ? finalKey(end) : (hooks.latestKey(track) ?? -1n) + 1n;
 		};
 
-		// Declare the boundary immediately; groups below it can still be in flight. Lite-07 carries
-		// an errored end's error with it, which older versions reset with once the end is reached.
+		// Declare the boundary immediately; groups below it can still be in flight.
 		const sendEnd = async (): Promise<boolean> => {
 			endSent = true;
 			if (!emitRange) return true;
@@ -2161,11 +2159,7 @@ export class Publisher {
 					if (!(await drop(from, to, dropHole()))) return false;
 				}
 			}
-			const endError = hooks.subscriberEndError(track);
-			const code = endError && hasEndError(this.version) ? toStreamCode(servedError(endError)) : undefined;
-			return controls.response(
-				encodeSubscribeResponse(stream, { end: new SubscribeEnd(end, code) }, this.version),
-			);
+			return controls.response(encodeSubscribeResponse(stream, { end: new SubscribeEnd(end) }, this.version));
 		};
 
 		// The FIN tells the subscriber every group is accounted for, so it waits until each group
@@ -2195,14 +2189,6 @@ export class Publisher {
 				for (const close of dispose) close();
 			}
 		};
-		// Before lite-07 an errored end is only the reset at that end: a clean SUBSCRIBE_END sent
-		// early could let the subscriber settle before the reset arrives. A subscription capped
-		// short of the end is owed no error, so its boundary goes out.
-		const declareEarly = () =>
-			hasEndError(this.version) ||
-			!hooks.subscriberEndError(track) ||
-			(bounds.endGroup !== undefined && bounds.endGroup + 1n < boundary());
-
 		// One ranking for the whole subscription, shared by every group it serves.
 		const priority = new Priority(track, publisher);
 		// Lite-07: the policy and budget of the live range with Range ID `id`, as the latest update
@@ -2472,7 +2458,7 @@ export class Publisher {
 							}
 						}
 						// A declared end goes out while lower groups are still being produced.
-						if (!endSent && hooks.subscriberEnd(track) !== undefined && declareEarly()) {
+						if (!endSent && hooks.subscriberEnd(track) !== undefined) {
 							if (!(await sendEnd())) return false;
 							continue;
 						}
@@ -2526,7 +2512,7 @@ export class Publisher {
 					case "boundary":
 						// The producer finished but is still holding groups above the cap.
 						// Declare the boundary, then wait for an update to release them.
-						if (!endSent && declareEarly()) {
+						if (!endSent) {
 							if (!(await sendEnd())) return false;
 							continue;
 						}
@@ -2555,13 +2541,6 @@ export class Publisher {
 						await park();
 						continue;
 					case "done": {
-						const endError = hooks.subscriberEndError(track);
-						if (
-							endError &&
-							!hasEndError(this.version) &&
-							(bounds.endGroup === undefined || bounds.endGroup + 1n >= boundary())
-						)
-							throw endError;
 						// A relay's copy places a range only as its upstream would, so one its upstream has yet
 						// to answer may start below every group held: nothing it owes is final until then.
 						if (awaitsUpstream()) {
@@ -2614,6 +2593,8 @@ export class Publisher {
 						finished = true;
 						return true;
 					}
+					case "group":
+						break;
 				}
 
 				const group = recv.group;
@@ -2635,8 +2616,18 @@ export class Publisher {
 						await park();
 						continue;
 					}
-					// A group given up, or held and not servable, cannot be where the feed starts.
-					const from = hooks.deliveryStart(track, { first: group.start, source, givenUp: answer.skipped });
+					// A group given up, or held and not servable, cannot be where the feed starts. A
+					// lite-06 live join with a bounded budget owes nothing that budget does not still
+					// read, so it starts at the lowest group held unread, never where a relay's copy
+					// started its feed, which would owe every drop above. An unbounded join reads all
+					// the copy vouches for, so the feed start stands. Mirrors the Rust `TrackRun::start`.
+					const boundedJoin =
+						resolvesStart(this.version) && bounds.startGroup === undefined && maxDelay !== null;
+					const from = hooks.deliveryStart(track, {
+						first: group.start,
+						source: boundedJoin ? undefined : source,
+						givenUp: answer.skipped,
+					});
 					// A later group above an explicit floor is still delivered, so the cursor stays put.
 					// A pre-06 subscribe that named no group is the exception: an absent
 					// Group Start is the latest group, and this key becomes the floor.
@@ -2872,7 +2863,8 @@ export class Publisher {
 	}
 
 	// Hold `consumer`'s track from its position for the SUBSCRIBE alongside until `hold`
-	// aborts, as a passive observer in place of `consumer`.
+	// aborts, as a passive observer in place of `consumer`. The track holds each datagram for
+	// only 20 ms, so a SUBSCRIBE arriving later skips what expired.
 	#holdDatagrams(consumer: datagram.Consumer, hold: AbortSignal) {
 		const held = hooks.observeDatagramConsumer(consumer);
 		consumer.close();
@@ -3403,7 +3395,7 @@ export class Publisher {
 				// fractional value. Round before it ever reaches `Probe`.
 				const rtt = stats.smoothedRtt != null ? Math.round(stats.smoothedRtt) : undefined;
 				const report = new Probe({
-					bitrate: stats.estimatedSendRate ?? undefined,
+					bitrate: probeBitrate(stats.estimatedSendRate),
 					rtt: hasProbeRtt(this.version) ? rtt : undefined,
 				});
 

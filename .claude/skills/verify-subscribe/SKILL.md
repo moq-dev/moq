@@ -1,6 +1,8 @@
 ---
 name: verify-subscribe
 description: Model-check lite-07 subscription group accounting and a relay's N-to-1 deduplication across per-range Priority, Group Order, and Max Age (`rs/moq-net/verify/subscribe/`) with TLA+. Use when changing `SUBSCRIBE_DROP`/`SKIP`/`OLD`, the Max Age `SUBSCRIBE_OLD` names, `GROUP_END`, group stream resets, preemption/expiry, per-group priority, demand folding (`demand/ranges.rs`), stale settlement and recovery at a relay, or subscriber tail in `rs/moq-net`.
+paths:
+  - "rs/moq-net/**"
 ---
 
 # Verify subscription accounting
@@ -31,7 +33,7 @@ Every config passes; none is an open finding.
 
 ## Reading a failure
 
-Follow `rs/moq-net/verify/README.md`. Replay accounting paths in `lite/publisher.rs` tests (`lite07_run`, `write_group`, `forward`, `drops`, `SinkSession::with_unacked_fin`) and `lite/subscriber.rs` tests (`lite07_serving`, `apply_response`, `GroupRecv`). Replay dedup paths at a relay with `tests/integration/widened_max_age.rs`, and the Max Age a drop names with `lite07_end_precedes_blocked_streams_and_reports_expiry` in `lite/publisher.rs` tests. In a dedup trace, compare `pubR` with `pubSnap` for what the fold dropped, read `verdict` for each group's decision and named Max Age, and `copy`, `rm`, `how` for what each reader took.
+Follow `rs/moq-net/verify/README.md`. Replay accounting paths in `lite/publisher/serve_group_test.rs` (`lite07_run`, `write_group`, `forward`, `drops`, `SinkSession::with_unacked_fin`) and `lite/subscriber/tests.rs` (`lite07_serving`, `apply_response`, `GroupRecv`). Replay dedup paths at a relay with `tests/integration/widened_max_age.rs`, and the Max Age a drop names with `lite07_end_precedes_blocked_streams_and_reports_expiry` in `lite/publisher/serve_group_test.rs`. In a dedup trace, compare `pubR` with `pubSnap` for what the fold dropped, read `verdict` for each group's decision and named Max Age, and `copy`, `rm`, `how` for what each reader took.
 
 ## Coverage
 

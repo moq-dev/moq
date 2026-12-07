@@ -2,7 +2,7 @@
 
 ## Goal
 
-A relay with demand for an Instance advertises it on the announce stream to
+A relay with demand for an Instance advertises it on Kixel's Route Stream (`kixel-00-wip`) to
 each peer or upstream that could take it. A relay with a reader of its own
 ranks it by its route cost to the Instance, then its Node ID, and every
 pull, advert, and subscribe answer carries the lowest rank its sender feeds.
@@ -13,8 +13,8 @@ publishers stop changing, the pulls settle. A later step lets an edge query
 its other upstreams when it gains demand, once the conditions below hold. A
 relay that sends no rank or warm signal is treated as cold and behaves as it
 does today, and a relay it pulls through takes its route. Relays export how many
-upstream copies they hold and what each choice was for. The wire targets the
-first wip version after lite-07, subject to the decision under Waiting.
+upstream copies they hold and what each choice was for. The wire targets
+`kixel-00-wip` (retargeted from `moq-lite-08-wip` on 2026-12-06), subject to the decision under Waiting.
 
 ## Plan
 
@@ -56,7 +56,7 @@ on warmth; starting only after the cut, as decided 2026-11-17). The cut now
 waits on the mesh replay (`test/mesh-replay/`) and the flaws the audit found, so the port has that long. If it has landed and been
 through the mesh replay when the cut is made, its wire is in lite-07; if
 not, lite-07 freezes without it and the wire moves to the next wip version.
-[The cut](/quest/m2/lite07-finalize.md) checks it as one of its steps. The
+[The cut](https://github.com/moq-dev/moq/pull/10595) checks it as one of its steps. The
 reason for the change: a deployment expects warm pulls to cut what its
 backbone carries by a large part, and a release is the only way its
 production mesh gets them.
@@ -290,7 +290,7 @@ query is the one part that only an edge with more than one upstream uses.
 
 | part | on the wire | relay state | bounded by | without it |
 |---|---|---|---|---|
-| advert | offer, path, mark, and rank on the announce stream, in order with the route messages, and its withdrawal | one heard per neighbour per Instance the relay has a route for | neighbours; the path by the hop limit | path joins: drones in turn 5 uplinks against 1, a ring 48 against 8, tiers 1191 against 1095 |
+| advert | opt-in multicast-demand offer, path, mark, and rank on Kixel's Route Stream (`kixel-00-wip`), in order with the route messages, and its withdrawal | one heard per neighbour per Instance the relay has a route for | neighbours; the path by the hop limit | path joins: drones in turn 5 uplinks against 1, a ring 48 against 8, tiers 1191 against 1095 |
 | the rank | a route cost and a Node ID on each SUBSCRIBE, advert, and subscribe answer, and an update message for a subscription's rank | one per served subscription and per heard advert or answer, and the rank last told on each pull | as the adverts | the rule never settles (`Orderless.cfg`); without moving for price at all, settled pulls drift +3.4% / +16.2% / +5.4% |
 | the route layer's mark on adverts | one bit on the advert, the answer, and the query's answer, as a route's offer carries | the bit with each heard advert and live pull | one per offer | an edge carries a copy between its cores, which no route would: 51 readers in 400 churned regions fed that way under the pick |
 | offer on the subscribe answer | a cost, path, mark, and rank on the answer, and an update on each change; none when the parent lost its upstream | one per pull | one per subscription | a relay cannot keep its current parent by its answer once that parent stops advertising to it, and a lost parent cannot say so |
@@ -323,11 +323,11 @@ outright.
 - **Adverts.** While R has demand for an Instance besides N, N has not
   marked R upstream, and R has not both marked N upstream and a copy whose
   mark is set, it tells N its offer and the lowest rank it feeds besides N on
-  the announce stream when `O(R→N) + cold(R, N)` is below N's route cost for
+  Kixel's Route Stream (`kixel-00-wip`) when `O(R→N) + cold(R, N)` is below N's route cost for
   the Instance, or equals it through a next hop other than R. It tells again
   on each change, and withdraws when the demand, its upstream, or that test
   ends. Adverts keep their order with the route layer's messages on the same
-  announce stream. The audience is priced from the publisher, unlike the
+  Kixel Route Stream. The audience is priced from the publisher, unlike the
   choice, so a warm core never tells another core whose own route is
   cheaper. R knows N's route cost from what N announces it, and computes it
   when N's route runs through R. The mark is the route layer's own rule:
@@ -407,11 +407,10 @@ uplink hands it to one other drone, not four (94 against settled pulls'
   and the churn sweep onto production relays: pops, drones in turn and at
   once, the lost uplink, the ring, the tiers, and random churned mesh 503.
 - Port the rule the `verify-warm` model checks as `Rule = "order"`, moved here
-  from [moq-net-reconnect-warm](/quest/m4/formal-invariants/moq-net-reconnect-warm.md)
+  from [moq-net-reconnect-warm](/quest/m3/formal-invariants/moq-net-reconnect-warm.md)
   after the 2026-11-29 decision on
   [moq-dev/moq#9992](https://github.com/moq-dev/moq/pull/9992):
-  - If [moq's model checks run on kla](/quest/m4/formal-invariants/kla.md)
-    has landed, replace `rs/moq-net/verify/warm/` (`WarmSettle.tla`) and
+  - Replace `rs/moq-net/verify/warm/` (`WarmSettle.tla`) and
     `.agents/skills/verify-warm/` with a pure `kla` liveness proof
     (`kla::live` checking `PullsQuiet` / `EventuallyFed` over bounded
     topologies including `Drones`, `Flap`, and `Mesh503`, plus negative
@@ -419,11 +418,6 @@ uplink hands it to one other drone, not four (94 against settled pulls'
     replaced the planned `kio::model` liveness checker (decided 2026-12-01,
     maintainer, /quest-import of
     [#10155](https://github.com/moq-dev/moq/issues/10155)).
-  - If it has not landed yet when this port runs (since `m3` cannot require
-    an `m4` quest), keep `verify-warm` (`WarmSettle.tla`) in step with the
-    port and move its Coverage table from the simulator onto the port;
-    [formal-invariants](/quest/m4/formal-invariants/README.md)'s closing work
-    then replaces `WarmSettle.tla` and retires `verify-warm` once it lands.
   - If the maintainer drops this quest under Waiting, retire
     `rs/moq-net/verify/warm/` and `.agents/skills/verify-warm/` in the dropping
     PR.
@@ -540,10 +534,14 @@ here, rather than as a separate quest):
     that claimant, which may keep it off a warm copy.
 
 Public API: report any relay configuration added, such as a warm cost per
-link. Wire, in the first wip version after lite-07 as decided 2026-11-20:
-an advert on the announce stream carrying an Instance's offer,
-path, mark, and rank, and its withdrawal, in order with the route messages
-there; a rank on the SUBSCRIBE and a message updating it; the same offer,
+link. Wire, originally targeting the first wip version after lite-07 as decided
+2026-11-20, and retargeted 2026-12-06 (maintainer, `/quest-plan` on
+[kixel-net](/quest/m3/kixel-net/moq-service.md)) to `kixel-00-wip` since
+`moq-lite-08-wip` strips relay routing:
+an opt-in multicast-demand advert on Kixel's Route Stream carrying an Instance's
+offer, path, mark, and rank, and its withdrawal, in order with the route messages
+there (keeping Kixel's core unicast FIB media-agnostic); a rank on the MoQ
+service's `SUBSCRIBE` and a message updating it; the same offer,
 path, mark, and rank on the subscribe answer and its updates; and, with the
 later step, a query naming an Instance, answered once with an offer, path,
 mark, and rank or none. A rank is a route cost and a Node ID. Nothing
@@ -551,14 +549,14 @@ lite-07 freezes changes.
 
 ## Waiting
 
-- Maintainer: once the deployment routes by latency link costs, whether to accept the warm discount's trade and build the port for the first wip version after the lite-07 cut, or drop it. Measured on the deployment's graph under latency costs: 20% fewer backbone link-groups at +7 to 21% mean reader latency with a warm price at a third of the cold, and 2% without one. Done when the answer is recorded in this Plan.
+- Maintainer: once the deployment routes by latency link costs, whether to accept the warm discount's trade and build the port on `kixel-00-wip` after the lite-07 cut, or drop it. Measured on the deployment's graph under latency costs: 20% fewer backbone link-groups at +7 to 21% mean reader latency with a warm price at a third of the cold, and 2% without one. Done when the answer is recorded in this Plan.
 
 ## Required
 
-- [The lite-07 cut](/quest/m2/lite07-finalize.md) - the port's wire goes in the first wip version after it
 - [Track failover](/quest/m3/route-health/failover.md) - owns the shared per-Instance copy layer below `Front` that ranked-reader routing reuses
+- [MoQ service](/quest/m3/kixel-net/moq-service.md) - defines the `kixel-00-wip` MoQ service framing that the rank on `SUBSCRIBE` extends
 
 ## Related
 
 - `test/mesh-replay/` - run the post-cut port against the mesh with `just test mesh-replay --new <its relay>`
-- [Reconnect and routing invariants](/quest/m4/formal-invariants/moq-net-reconnect-warm.md) - sibling `kio::model` verification quest; warm-pull liveness and `WarmSettle.tla` retirement moved here so reconnect verification is not blocked on this port
+- [Reconnect and routing invariants](/quest/m3/formal-invariants/moq-net-reconnect-warm.md) - sibling `kla` verification quest; warm-pull liveness and `WarmSettle.tla` retirement moved here so reconnect verification is not blocked on this port

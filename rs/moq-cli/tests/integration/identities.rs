@@ -9,7 +9,7 @@ use std::time::Duration;
 use moq_mux::catalog::Stream;
 use moq_net::{Identity, Timestamp, origin, track};
 
-const LITE_07: &str = "moq-lite-07-wip";
+const LITE_07: &str = "moq-lite-07";
 
 struct Relay {
 	url: url::Url,
@@ -98,7 +98,7 @@ fn publish(origin: &origin::Producer, identity: &Identity, tag: &str) -> Publish
 				audio.broadcast = Some(moq_net::path::Relative::new("./media").unwrap());
 				catalog.audio.renditions.insert("audio".into(), audio);
 			},
-			catalog.next_timestamp(),
+			None,
 		)
 		.unwrap();
 	Published {
@@ -216,7 +216,7 @@ async fn replacement(version: &str) {
 		.catalog
 		.mutate(
 			|catalog| catalog.audio.renditions.get_mut("audio").unwrap().bitrate = Some(64_000),
-			first.catalog.next_timestamp(),
+			None,
 		)
 		.unwrap();
 	let later = catalog.next().await.unwrap().unwrap().value;
@@ -315,7 +315,7 @@ macro_rules! versions {
 }
 
 versions! {
-	lite07: "moq-lite-07-wip",
+	lite07: "moq-lite-07",
 	ietf22: "moq-transport-22",
 }
 
@@ -356,7 +356,7 @@ impl Worker {
 									audio.broadcast = Some(moq_net::path::Relative::new("./media").unwrap());
 									catalog.audio.renditions.insert("audio".into(), audio);
 								},
-								catalog.next_timestamp(),
+								None,
 							)
 							.unwrap();
 						(Some(catalog), None)
@@ -505,4 +505,55 @@ async fn a_player_reads_a_claims_jobs_under_their_own_identities() {
 		["live/catalog.hang"],
 		"a pinned request woke the worker"
 	);
+}
+
+/// A player reads a worker's jobs over a real lite-07 relay without waking them first: the
+/// catalog and the media it references each resolve through the claim, whose broadcast each
+/// job's own route supersedes, and the source follows both onto their jobs. Each path wakes the
+/// worker once.
+#[tokio::test]
+async fn a_player_follows_a_cold_claim_onto_its_jobs() {
+	let watchdog = Duration::from_secs(10);
+	let relay = relay().await;
+	let worker_origin = moq_tokio::origin::spawn();
+	let worker = Worker::new(&worker_origin);
+	let routing = worker.claim.identity();
+	let _worker_connection = client(LITE_07)
+		.with_publisher(&worker_origin)
+		.connect(relay.url.clone())
+		.await
+		.unwrap();
+	let viewer_origin = moq_tokio::origin::spawn();
+	let viewer = viewer_origin.consume();
+	let mut routes = viewer.routes();
+	let _viewer_connection = client(LITE_07)
+		.with_subscriber(viewer_origin)
+		.connect(relay.url.clone())
+		.await
+		.unwrap();
+	assert!(matches!(
+		routes.next().await,
+		Some(origin::RouteEvent {
+			kind: origin::RouteKind::Start,
+			..
+		})
+	));
+
+	let cold = viewer.request("live/catalog.hang", None).await.unwrap();
+	let source = moq_mux::Source::new(viewer.clone(), cold);
+	let mut catalog = kio::clock::timeout(watchdog, source.catalog::<()>(moq_mux::catalog::CatalogFormat::Hang))
+		.await
+		.expect("the catalog hung")
+		.expect("the catalog follows onto its job");
+	assert_ne!(source.broadcast().info().identity.as_ref(), Some(&routing));
+	let snapshot = catalog.next().await.unwrap().unwrap().value;
+	let reference = &snapshot.audio.renditions["audio"];
+	let binding = source.bind(reference.broadcast.as_ref()).unwrap();
+	let (media, mut subscription) = kio::clock::timeout(watchdog, binding.subscribe("audio", None))
+		.await
+		.expect("the media hung")
+		.expect("the media follows onto its job");
+	assert_ne!(media.info().identity.as_ref(), Some(&routing));
+	assert_eq!(read(&mut subscription).await, "job:0");
+	assert_eq!(worker.answered(), ["live/catalog.hang", "live/media"]);
 }
