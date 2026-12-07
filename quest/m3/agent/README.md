@@ -46,9 +46,9 @@ Decided 2026-11-27 (maintainer, `/quest-plan`):
   transcripts, text prompts and replies, tool calls/results, and turn events
   (rejected: voice + transcripts + barge-in only).
 - ✅ Rotate the agent's audio track on barge-in (dropping the retired audio
-  producer from the catalog when unplayed audio is in flight, rewinding PTS
-  as specified in the [agent draft](/drafts/draft-lcurley-moq-agent.md), and opening a successor
-  `<track>-<n>`, while re-anchoring across idle turn gaps), matching the
+  producer without finishing it and withdrawing its rendition from the
+  catalog, then publishing a successor `<track>-<n>` anchored at the current
+  media time once its audio is ready, as after an idle turn gap), matching the
   proven Pipecat MoQ transport design (rejected: reusing one persistent audio
   track with one group per turn). Why: faster-than-real-time TTS writes
   future-dated timestamps seconds ahead, so reusing a monotonic track breaks

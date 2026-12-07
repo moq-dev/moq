@@ -1008,6 +1008,8 @@ describe("Decoder across a rendition's absence", () => {
 			const last = frameTimestamp;
 			expect(audioInputs).not.toContain(last);
 			playback.finishTrack();
+			// The FIN reaches the subscription before the catalog update.
+			await yieldNow();
 			if (coalesced) playback.successor();
 			else playback.remove();
 			await waitFor(playback.track, (value) => value === (coalesced ? "audio-2" : undefined));
@@ -1068,6 +1070,7 @@ describe("Decoder across a rendition's absence", () => {
 			await playback.caughtUp();
 			const last = frameTimestamp;
 			playback.finishTrack();
+			await yieldNow();
 			playback.successor("audio-2", { numberOfChannels: 1 });
 			// The decode loop flushes the finished track into the ring as it plays.
 			await playUntil(ring, () => contexts.length === 2);
@@ -1110,6 +1113,7 @@ describe("Decoder across a rendition's absence", () => {
 			for (let i = 0; i < 12; i++) playback.push(frame());
 			await playback.caughtUp();
 			playback.finishTrack();
+			await yieldNow();
 			playback.successor("audio-2", { numberOfChannels: 1 });
 			await playUntil(ring, () => contexts.length === 2);
 			expect(contexts[0].calls.close).toBe(0);

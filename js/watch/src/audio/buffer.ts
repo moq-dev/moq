@@ -341,6 +341,8 @@ export class AudioBuffer {
 	#backpressure: Backpressure;
 	// Whether an end was declared since the last reset, which the next audio follows.
 	#declared = false;
+	// Where the newest PCM written since the last reset ends, in microseconds.
+	#written?: number;
 	// Where the latest declared end stands, until a reset that is not the next utterance. Audio before
 	// it is a finite tail, which the ring plays out however far it trails the clock.
 	#tail?: number;
@@ -558,6 +560,7 @@ export class AudioBuffer {
 	insert(timestamp: number, data: Float32Array[]): void {
 		const end = timestamp + ((data[0]?.length ?? 0) / this.rate) * 1_000_000;
 		this.#backpressure.inserted(timestamp, end);
+		this.#written = Math.max(this.#written ?? end, end);
 		const msg: Data = { type: "data", data, timestamp };
 		// Transfer the ArrayBuffers to avoid a copy: the caller loses access to them.
 		this.#worklet.port.postMessage(
@@ -626,6 +629,11 @@ export class AudioBuffer {
 		this.#worklet.port.postMessage(msg);
 	}
 
+	/** Where the newest PCM written since the last reset ends, in microseconds. */
+	get written(): number | undefined {
+		return this.#written;
+	}
+
 	/** Whether an end was declared for the PCM still on this ring. */
 	get ending(): boolean {
 		return this.#declared;
@@ -647,7 +655,10 @@ export class AudioBuffer {
 
 	#reset(next: boolean): void {
 		this.#declared = false;
-		if (!next) this.#tail = undefined;
+		if (!next) {
+			this.#tail = undefined;
+			this.#written = undefined;
+		}
 		this.#epoch++;
 		const msg: Reset = {
 			type: "reset",

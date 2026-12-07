@@ -92,12 +92,11 @@ type Shape = {
 	channels: number;
 };
 
-// How the running subscription's track is ending: `finishing` once it declared a clean end, `drained`
-// once its reader flushed everything, and `abandoned` once it ended without finishing.
+// How the running subscription's track is ending: `finishing` once it declared a clean end, and
+// `drained` once its reader flushed everything.
 type Delivery = {
 	finishing: () => boolean;
 	drained: Signal<boolean>;
-	abandoned: Signal<boolean>;
 };
 
 // One shape's audio context, with the effect owning it, its worklet, and its ring once loaded.
@@ -461,23 +460,25 @@ export class Decoder {
 	#reshape(shape: Shape): void {
 		const graph = this.#graph;
 		const ring = graph?.ring;
-		// The decode buffer counts what reached the ring unplayed, which a clip flushed before the
-		// worklet reports it playing still holds.
-		const queued = this.#decodeBuffered.peek().length > 0 || (ring !== undefined && !ring.stalled.peek());
-		if (graph && ring && graph.context.state === "running" && !ring.silent.peek() && queued) {
+		// The decode buffer counts what reached the ring unplayed, which the worklet may not have
+		// reported yet: a clip flushed before it starts, or one after a silence it still reports.
+		const playing = ring !== undefined && !ring.stalled.peek() && !ring.silent.peek();
+		if (graph && ring && graph.context.state === "running" && (playing || this.#decodeBuffered.peek().length > 0)) {
 			graph.retained = true;
 			const release = () => {
 				if (!this.#tails.delete(ring)) return;
 				graph.effect.close();
 			};
 			this.#tails.set(ring, release);
-			// Played out once it reaches its declared end, or runs dry after it started.
-			let started = false;
+			// Played out once it falls silent or runs dry after playing, which a moved playhead shows even
+			// when the reports in between were coalesced.
+			let started = playing;
+			const from = ring.timestamp.peek();
 			graph.effect.run((effect) => {
-				const stalled = effect.get(ring.stalled);
-				started ||= !stalled;
+				const stopped = effect.get(ring.silent) || effect.get(ring.stalled);
+				started ||= !stopped || effect.get(ring.timestamp) !== from;
 				// Closed from outside the run that saw it end, which is still executing.
-				if (effect.get(ring.silent) || (started && stalled)) queueMicrotask(release);
+				if (started && stopped) queueMicrotask(release);
 			});
 		}
 		this.#shape.set(shape);
@@ -653,13 +654,12 @@ export class Decoder {
 		ring.setLatency(budget.delay, bound(budget));
 	}
 
-	// A withdrawn rendition whose track ended unfinished is cut as soon as both are known, even while a
-	// replacement's support probe holds the selection, which is when #runDecoder next runs and decides
-	// on whatever it knows by then.
+	// A catalog withdrawing an unfinished rendition cuts its audio at once, even while a replacement's
+	// support probe holds the selection, which is when #runDecoder next runs. One whose track already
+	// finished drains, which #runDecoder waits for.
 	#runWithdrawal(effect: Effect): void {
 		const phase = effect.get(this.#phase);
-		if (phase.kind !== "running" || phase.retiring) return;
-		if (!effect.get(phase.delivery.abandoned)) return;
+		if (phase.kind !== "running" || phase.retiring || phase.delivery.finishing()) return;
 		const broadcast = effect.get(this.source.in.broadcast);
 		const renditions = broadcast ? effect.get(broadcast.out.catalog)?.audio?.renditions : undefined;
 		const outgoing = renditions && Object.hasOwn(renditions, phase.key.id) ? renditions[phase.key.id] : undefined;
@@ -760,11 +760,7 @@ export class Decoder {
 		// replacement's first frame says where it starts.
 		this.#handover.opened();
 
-		const delivery: Delivery = {
-			finishing: (): boolean => false,
-			drained: new Signal(false),
-			abandoned: new Signal(false),
-		};
+		const delivery: Delivery = { finishing: (): boolean => false, drained: new Signal(false) };
 		// The attempt belongs to the decoder, so a catalog rerun can leave a clean tail decoding.
 		const close = this.#signals.run((run) => {
 			// A referenced broadcast is held by the selection effect. Keep its handle for a
@@ -811,7 +807,6 @@ export class Decoder {
 					finished = true;
 				} catch {
 					// A withdrawn subscription has no clean track end.
-					if (!run.abort.aborted) delivery.abandoned.set(true);
 				}
 			});
 
@@ -1341,10 +1336,11 @@ export class Decoder {
 		const takeover = this.#handover.takeover();
 		if (takeover) {
 			// A tail without a declared end stops where the replacement starts, as on a shared ring.
+			// Ended where its audio stops, so a tail short of its startup floor still plays out.
 			for (const tail of this.#tails.keys()) {
 				if (tail.ending) continue;
 				tail.truncate(timestamp);
-				tail.end(timestamp);
+				tail.end(Math.min(timestamp, tail.written ?? timestamp));
 			}
 			ring.truncate(timestamp);
 			// The truncate retired the declared end, but one the replacement read before this output is
