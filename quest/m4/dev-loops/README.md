@@ -11,7 +11,7 @@ Non-goals: changing GitHub merge-queue policy, runner concurrency, or `rs_cross`
 Decided 2026-11-28 (maintainer, `/quest-plan` 100x faster):
 
 - Scope: ✅ target both `moq-relay`'s media data plane and developer feedback loops (rejected: relay only, dev loops only, client/browser latency, `quest` CLI, drop).
-- Rust compile/link overhaul: ✅ full Rust overhaul ([split-moq-net-tests](/quest/m3/split-moq-net-tests.md) + [moq-wire split](/quest/m3/moq-wire-crate.md) + fast linker `mold`/`lld` + single `cdylib` FFI dev build + integration test binary consolidation), with anything generic planned and implemented in `kixel-ai/swole` (rejected: keeping `moq-net` one crate; skipping Rust build changes).
+- Rust compile/link overhaul: ✅ full Rust overhaul (split-moq-net-tests ([moq-dev/moq#10872](https://github.com/moq-dev/moq/pull/10872)) + [moq-wire split](/quest/m3/moq-wire-crate.md) + fast linker `mold`/`lld` + single `cdylib` FFI dev build + integration test binary consolidation), with anything generic planned and implemented in `kixel-ai/swole` (rejected: keeping `moq-net` one crate; skipping Rust build changes).
 - Workflow, queue, and JS/TS scope: ✅ local `just check`/Nix and incremental JS/TS only, leaving merge queue policy unchanged (rejected: changing merge queue batching/CI policy; merge queue only).
 - Cross-repo shared tooling home: ✅ grow `kixel-ai/swole` into the shared fast runner across `moq`, `moq.pro`, `studio`, `hang.live`, `kixel.quest`, `rind`, and `rust2` (fast-linker `mold`/`lld` support alongside `RUSTFLAGS`, `swole test`, diff-scoped polyglot repo lints over `mbx-cache`, and incremental Bun/TS checks), keeping `kixel-ai/quest` focused on quests and CPU admission, and keeping `moq`-specific wins here (rejected: splitting between `swole` and `quest`; creating a brand-new shared CLI repo; keeping `swole` Rust-only and optimizing only inside `moq`).
   Superseded 2026-11-28 in `kixel-ai/swole` (maintainer, `/quest-plan`, swole's `quest/m0/fast-linker.md`): the polyglot check/lint/JS runner over `mbx-cache` moved to `kixel-ai/quest`, which owns `quest run` ([its CI epic](https://github.com/kixel-ai/quest/blob/main/quest/m0/ci/README.md)), and caches by content rather than by diff; `swole` keeps the fast linker and `swole test`.
@@ -31,6 +31,5 @@ Once all children merge, record a before/after table of warm incremental Rust (`
 
 ## Related
 
-- [Move moq-net's black-box unit tests into external test crates](/quest/m3/split-moq-net-tests.md) - shortens `moq-net`'s unit-test build (the inline tests moved into their own files in [moq-dev/moq#10872](https://github.com/moq-dev/moq/pull/10872))
 - [Move wire protocols and sessions out of moq-net into moq-wire](/quest/m3/moq-wire-crate.md) - breaks the 41-crate rebuild cascade on wire/route edits
 - [Audit build and CI cost](/quest/m3/audit-cost.md) - recurring build and test cost audit
