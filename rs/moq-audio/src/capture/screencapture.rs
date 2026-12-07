@@ -205,11 +205,18 @@ struct StreamGuard {
 	_dispatch: DispatchRetained<DispatchQueue>,
 }
 
-// SAFETY: the guard only sends `stopCapture` from `Drop`, an asynchronous request
-// ScreenCaptureKit accepts from any thread, and the delegate is already called on
-// the dispatch queue while its owner runs elsewhere; its only state is a `Mutex`.
-// The objc handles are atomically reference counted. This keeps the capture
-// future `Send` so it can be spawned on a multi-threaded runtime.
+// SAFETY: invariant: nothing reads or calls through these fields except `Drop`,
+// which makes one `stopCaptureWithCompletionHandler(None)` call on `stream`. Keep
+// it that way: any new use of a field must itself be safe from any thread.
+// Moving the guard to another thread then only moves that call and the releases:
+// - `stopCapture` is an asynchronous request that ScreenCaptureKit accepts from
+//   any thread.
+// - `Delegate` is already called on `_dispatch` while the guard lives elsewhere,
+//   and its only state, a `Mutex<Option<Sender>>`, is `Send + Sync`, so its last
+//   release (and dealloc) may happen on any thread.
+// - `Retained`/`DispatchRetained` release via atomic reference counts.
+// Only `Send` is claimed, not `Sync`. This keeps the capture future `Send`, so it
+// can be spawned on a multi-threaded runtime.
 unsafe impl Send for StreamGuard {}
 
 impl Drop for StreamGuard {
