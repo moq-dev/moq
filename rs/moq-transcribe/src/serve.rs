@@ -201,17 +201,11 @@ async fn session(
 			tokio::select! {
 				chunk = reader.next(), if closing.is_none() => match chunk? {
 					Some(chunk) => {
-						// The backend hears no break in audio it was never sent: it is asked to
-						// finalize at audio the read skipped, as at a pause in delivery.
+						// The backend hears no break in audio it was never sent: at audio the read
+						// skipped it is asked to finalize, as at a pause in delivery.
 						if chunk.skipped && !finalized {
+							cut(&mut recognizer, &timeline);
 							sender.send(Command::Finalize).await?;
-							finalized = true;
-						}
-						// An utterance asked to finalize ends before the audio after the break. One
-						// still revising a segment ends at the backend's final, which answers the
-						// Finalize ahead of that audio; any other ends here.
-						if finalized && recognizer.open().is_some() && !recognizer.revising() {
-							writer.apply(recognizer.close())?;
 						}
 						timeline.push(chunk.timestamp, chunk.len());
 						sender.send(Command::Audio(chunk.samples)).await?;
@@ -245,7 +239,10 @@ async fn session(
 					// a segment is asked to finalize it, once; any other, or one asked already, ends
 					// with what was heard.
 					let command = match recognizer.open() {
-						Some(_) if recognizer.revising() && !finalized => Command::Finalize,
+						Some(_) if recognizer.revising() && !finalized => {
+							cut(&mut recognizer, &timeline);
+							Command::Finalize
+						}
 						Some(_) => {
 							writer.apply(recognizer.close())?;
 							Command::KeepAlive
@@ -274,6 +271,13 @@ async fn session(
 		hear(&ctx.store, start..end, &reader);
 	}
 	result.map(|()| finished)
+}
+
+/// Mark a break where the audio sent so far ends, before asking the backend to finalize there.
+fn cut(recognizer: &mut Recognizer, timeline: &Timeline) {
+	if let Some(end) = timeline.end() {
+		recognizer.cut(end);
+	}
 }
 
 /// Count `span` as heard, but for the audio `reader` skipped, which a later run may still get.
@@ -547,10 +551,8 @@ async fn run(ctx: &Context, source: &Source, run: Run) -> Result<Vec<(u64, Kept)
 				Some(chunk) if chunk.timestamp < ceiling => {
 					// As in a live session: no group spans audio the read skipped.
 					if chunk.skipped {
+						cut(&mut recognizer, &timeline);
 						sender.send(Command::Finalize).await?;
-						if recognizer.open().is_some() && !recognizer.revising() {
-							collector.apply(recognizer.close())?;
-						}
 					}
 					timeline.push(chunk.timestamp, chunk.len());
 					sender.send(Command::Audio(chunk.samples)).await?;

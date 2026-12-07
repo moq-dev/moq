@@ -317,8 +317,9 @@ async fn a_late_finalize_answer_closes_the_utterance_before_the_pause() {
 	);
 }
 
-#[tokio::test(start_paused = true)]
-async fn no_group_spans_skipped_audio_and_a_time_start_into_it_is_refused() {
+/// Speak `words` words, lose five packets, then speak on: the backend hears it as continuous, but
+/// the groups end at the lost audio. Returns the setup and where the lost audio starts.
+async fn speak_across_lost_audio(words: u64) -> (Source, moq_net::broadcast::Producer, fake::Backend, u64) {
 	let mut source = Source::new();
 	let (transcriber, output, fake) = transcriber(&source, |_| {});
 	tokio::spawn(transcriber.run());
@@ -331,9 +332,8 @@ async fn no_group_spans_skipped_audio_and_a_time_start_into_it_is_refused() {
 		source.publish(1, false);
 	}
 
-	// Speech runs on across audio the source lost, which the backend hears as continuous.
 	let first = source.at;
-	source.publish(3, true);
+	source.publish(words, true);
 	let skipped = source.at;
 	source.drop(5);
 	let second = source.at;
@@ -343,11 +343,17 @@ async fn no_group_spans_skipped_audio_and_a_time_start_into_it_is_refused() {
 	let mut group = subscriber.recv_group().await.unwrap().expect("the first utterance");
 	let before = frames(&mut group).await;
 	assert_eq!(group.start, first);
-	assert_eq!(texts(&before).split('|').next_back(), Some("w0 w1 w2"));
+	let spoken = (0..words).map(|word| format!("w{word}")).collect::<Vec<_>>().join(" ");
+	assert!(texts(&before).ends_with(&spoken), "{}", texts(&before));
 	assert_eq!(before.last().unwrap().1["end"], skipped as f64 / 1e6);
 	let mut group = subscriber.recv_group().await.unwrap().expect("the second utterance");
-	frames(&mut group).await;
+	let after = frames(&mut group).await;
 	assert_eq!(group.start, second);
+	assert!(
+		!texts(&after).contains(&format!("w{} ", words - 1)),
+		"{}",
+		texts(&after)
+	);
 
 	drop(group);
 	drop(subscriber);
@@ -355,6 +361,23 @@ async fn no_group_spans_skipped_audio_and_a_time_start_into_it_is_refused() {
 		kio::clock::sleep(Duration::from_millis(10)).await;
 		source.publish(1, false);
 	}
+	(source, output, fake, skipped)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_skip_while_a_segment_revises_ends_the_group_at_it() {
+	speak_across_lost_audio(3).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_skip_after_a_final_with_nothing_left_to_finalize_ends_the_group_at_it() {
+	// The fake's segment is final at five words: the Finalize at the skip finds nothing to answer.
+	speak_across_lost_audio(5).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_time_start_into_skipped_audio_is_refused() {
+	let (_source, output, _fake, skipped) = speak_across_lost_audio(3).await;
 
 	// Nothing heard the lost audio: a time start into it is refused for a later reader, not
 	// answered as silence.

@@ -105,6 +105,15 @@ struct Utterance {
 	ending: bool,
 }
 
+/// A break in the audio the backend heard, where it was asked to finalize.
+#[derive(Clone, Copy, Debug)]
+struct Cut {
+	/// Where the audio sent before the break ends.
+	at: u64,
+	/// An utterance was open at the break.
+	open: bool,
+}
+
 /// Recognition state for one backend session.
 #[derive(Debug, Default)]
 pub(crate) struct Recognizer {
@@ -119,6 +128,8 @@ pub(crate) struct Recognizer {
 	lang: Option<(String, u32)>,
 	/// Set once the rendition took a language.
 	agreed: bool,
+	/// The break no result past has arrived yet.
+	cut: Option<Cut>,
 }
 
 impl Recognizer {
@@ -144,12 +155,27 @@ impl Recognizer {
 			.is_some_and(|utterance| utterance.pending.is_some())
 	}
 
+	/// Mark a break at `at` in the audio sent, where the backend was asked to finalize: no group
+	/// spans it. The first result past it ends the utterance open before it, whether or not the
+	/// backend answered, and a result before it arriving once that utterance closed opens nothing.
+	/// A break marked while another awaits its first result past it merges into the earlier one.
+	pub fn cut(&mut self, at: u64) {
+		if self.cut.is_none() {
+			self.cut = Some(Cut {
+				at,
+				open: self.utterance.is_some(),
+			});
+		}
+	}
+
 	/// Handle one event, returning what to write.
 	pub fn event(&mut self, event: Event) -> Vec<Output> {
 		let mut out = Vec::new();
 		match event {
 			Event::Onset(at) => {
-				if self.utterance.is_none() && self.ceiling.is_none_or(|ceiling| at < ceiling) {
+				// Speech past a break starts the next utterance, even while the one before is open.
+				let free = self.utterance.is_none() || self.cut.is_some_and(|cut| at >= cut.at);
+				if free && self.ceiling.is_none_or(|ceiling| at < ceiling) {
 					self.onset = Some(at);
 				}
 			}
@@ -196,12 +222,24 @@ impl Recognizer {
 			return;
 		}
 
+		if let Some(cut) = self.cut {
+			if start >= cut.at {
+				// The first result past the break: the utterance open before it ends there.
+				self.cut = None;
+				if self.utterance.is_some() {
+					out.extend(self.close());
+				}
+			} else if cut.open && self.utterance.is_none() {
+				// A late answer for the utterance the break already closed.
+				return;
+			}
+		}
+
 		let utterance = match &mut self.utterance {
 			Some(utterance) => utterance,
 			None => {
-				// A result with nothing heard opens nothing, nor does a late one for audio a closed
-				// group already ended on, such as the answer to a Finalize after its group closed.
-				if (heard.text.is_empty() && heard.words.is_empty()) || end <= self.floor {
+				// A result with nothing heard opens nothing.
+				if heard.text.is_empty() && heard.words.is_empty() {
 					return;
 				}
 				// The onset starts the group when it belongs to this result's audio.
@@ -536,25 +574,62 @@ pub(crate) mod tests {
 	}
 
 	#[test]
-	fn a_late_final_for_a_closed_group_opens_none() {
+	fn a_late_final_for_a_group_closed_at_a_break_opens_none() {
 		let mut recognizer = Recognizer::default();
-		recognizer.event(Event::Heard(heard(false, vec![word("before", 1_000_000, 1_300_000)])));
+		recognizer.event(Event::Heard(heard(false, vec![word("before", 1_000_000, 1_900_000)])));
+		recognizer.cut(1_900_000);
 		// The group closes with its interim text, before the backend's final arrives.
 		let out = recognizer.close();
 		assert_eq!(
 			out[1],
 			Output::Finish {
 				group: 1_000_000,
-				end: 1_300_000
+				end: 1_900_000
 			}
 		);
-		let mut late = heard(true, vec![word("before", 1_000_000, 1_300_000)]);
+		// The final revises the word to end later, past the group's end.
+		let mut late = heard(true, vec![word("before", 1_000_000, 1_950_000)]);
 		late.finalized = true;
 		assert!(recognizer.event(Event::Heard(late)).is_empty());
 		assert_eq!(recognizer.open(), None);
-		// Speech past the closed group still opens the next.
-		let out = recognizer.event(Event::Heard(heard(false, vec![word("after", 2_000_000, 2_200_000)])));
-		assert!(matches!(out[..], [Output::Frame { group: 2_000_000, .. }]));
+		// Speech past the break opens the next group.
+		let out = recognizer.event(Event::Heard(heard(false, vec![word("after", 2_500_000, 2_700_000)])));
+		assert!(matches!(out[..], [Output::Frame { group: 2_500_000, .. }]));
+	}
+
+	#[test]
+	fn the_first_result_past_a_break_ends_the_utterance_before_it() {
+		let mut recognizer = Recognizer::default();
+		recognizer.event(Event::Heard(heard(false, vec![word("one", 1_000_000, 1_300_000)])));
+		recognizer.cut(1_500_000);
+		// A regular final already in flight ends the segment, and the Finalize finds nothing left.
+		recognizer.event(Event::Heard(heard(
+			true,
+			vec![word("one", 1_000_000, 1_300_000), word("two", 1_300_000, 1_500_000)],
+		)));
+		assert_eq!(recognizer.open(), Some(1_000_000));
+		recognizer.event(Event::Onset(2_000_000));
+		let mut three = heard(false, vec![word("three", 2_100_000, 2_300_000)]);
+		three.start = 2_000_000;
+		let out = recognizer.event(Event::Heard(three));
+		assert_eq!(
+			out[0],
+			Output::Finish {
+				group: 1_000_000,
+				end: 1_500_000
+			}
+		);
+		assert!(matches!(
+			out[1..],
+			[Output::Frame {
+				group: 2_000_000,
+				timestamp: 2_000_000,
+				..
+			}]
+		));
+		// The break is passed: later speech joins the new utterance.
+		recognizer.event(Event::Heard(heard(false, vec![word("four", 2_400_000, 2_600_000)])));
+		assert_eq!(recognizer.open(), Some(2_000_000));
 	}
 
 	#[test]
