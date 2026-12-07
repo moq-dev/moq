@@ -20,7 +20,7 @@ Baseline (2026-11-28): `rs/moq-net` holds 216,638 test/bench/fuzz lines (59.1% o
 
 Approach (following the [epic](/quest/m4/prune-tests/README.md) guardrails decided 2026-11-28):
 
-1. Start with `resume.rs`, `route/`, `track.rs`, and `lite/`/`ietf/` publisher and subscriber tests (where mutant-killing and copy-pasted per-version test cases accumulated most densely).
+1. Start with `model/resume/test.rs`, the `route/` tests, `model/track/test.rs`, and the `lite/`/`ietf/` publisher and subscriber test files (where mutant-killing and copy-pasted per-version test cases accumulated most densely).
 2. Merge duplicated per-version or per-case tests into parameterized helpers/tables, and delete narrow per-bug unit tests whose invariant is already covered by `verify/` TLA+ specs, `resume_model.rs`, fuzzers, or another broader test (accepting minor helper-line coverage drops when the invariant is proved elsewhere).
 3. Coordinate with [split-moq-net-tests](/quest/m3/split-moq-net-tests.md): if that quest has already moved suites into `rs/moq-net/tests/` or `rs/moq-net-tests/`, prune them there.
 4. Report before/after test LOC, `moq-net` coverage, and `cargo nextest run -p moq-net` runtime in `## Validation`.
