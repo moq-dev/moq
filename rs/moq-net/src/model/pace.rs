@@ -55,7 +55,6 @@ pub(crate) fn window(receive: Option<ReceiveWindow>) -> u64 {
 }
 
 /// One group copy's reader progress, shared by its writer and every cursor.
-#[derive(Default)]
 pub(super) struct Pace {
 	// Where the last frame the fastest reader took ends.
 	read: AtomicU64,
@@ -73,6 +72,24 @@ pub(super) struct Pace {
 	// Where each cursor of the copy reads next, as a frame index: weak, so a cursor dropping
 	// leaves nothing to deregister. Read only by a shed, under memory pressure.
 	readers: Mutex<Vec<Weak<Cursor>>>,
+	// The window the writer last paced at: [`AHEAD`] until it paces, the most any writer
+	// may run ahead of the fastest reader.
+	window: AtomicU64,
+}
+
+impl Default for Pace {
+	fn default() -> Self {
+		Self {
+			read: AtomicU64::default(),
+			written: AtomicU64::default(),
+			front: AtomicU64::default(),
+			parked: AtomicBool::default(),
+			writer: Mutex::default(),
+			report: OnceLock::default(),
+			readers: Mutex::default(),
+			window: AtomicU64::new(AHEAD),
+		}
+	}
 }
 
 /// One cursor's place, which its copy's [`Pace`] reads to find the slowest.
@@ -249,9 +266,23 @@ impl Pace {
 		read < written && read >= self.front.load(Ordering::SeqCst) && written.saturating_add(partial) - read > window
 	}
 
-	/// Whether the writer is paced, as [`Self::paced`] judges it now.
+	/// Whether the writer is paced, as [`Self::paced`] judges it now, recording `window` as
+	/// the one it paces at.
 	pub fn ahead(&self, partial: u64, window: u64) -> bool {
+		self.pace_at(window);
 		self.paced(self.read.load(Ordering::SeqCst), partial, window)
+	}
+
+	fn pace_at(&self, window: u64) {
+		if self.window.load(Ordering::Relaxed) != window {
+			self.window.store(window, Ordering::Relaxed);
+		}
+	}
+
+	/// How far the writer may run ahead of the fastest reader: the window it last paced at, or
+	/// [`AHEAD`] until it paces.
+	pub fn window(&self) -> u64 {
+		self.window.load(Ordering::Relaxed)
 	}
 
 	/// How many more bytes a writer `partial` bytes into an uncommitted frame may take
@@ -262,6 +293,7 @@ impl Pace {
 	/// Measured from where readers got even before one holds the group, since the first to
 	/// arrive starts there.
 	pub fn room(&self, partial: u64, window: u64, owed: impl FnOnce() -> bool) -> Option<u64> {
+		self.pace_at(window);
 		let read = self.read.load(Ordering::SeqCst);
 		if read < self.front.load(Ordering::SeqCst) {
 			return None;

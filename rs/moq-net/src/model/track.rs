@@ -4817,8 +4817,8 @@ impl TrackState {
 		paid
 	}
 
-	/// Drop the warm heads of the live edge's copies (Tier 1) while debt is owed, freeing at
-	/// most about `cap`; returns what it freed.
+	/// Drop the warm heads of the live edge's copies (Tier 1) while debt is owed, each once the
+	/// debt covers it, freeing at most about `cap`; returns what it freed.
 	fn drop_edge_warm(&mut self, cap: u64) -> u64 {
 		let Some(slot) = self
 			.latest_group
@@ -4832,7 +4832,7 @@ impl TrackState {
 			if self.debt == 0 || paid >= cap {
 				break;
 			}
-			let freed = group.drop_warm();
+			let freed = group.drop_warm(self.debt);
 			self.debt -= freed.min(self.debt);
 			paid = paid.saturating_add(freed);
 		}
@@ -6099,7 +6099,8 @@ fn board_at(track: &kio::Producer<TrackState>, key: u64, frame: u64, asking: Ask
 		order: Order::Ascending,
 		..asking
 	};
-	let join = fills.lock().fly(&fills, key, frame, asking)?;
+	// The flight may start a few frames before `frame`, which the reader then skips.
+	let (join, frame) = fills.lock().fly(&fills, key, frame, asking)?;
 	Some(Boarding {
 		join: Box::new(join),
 		key,

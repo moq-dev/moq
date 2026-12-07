@@ -79,9 +79,15 @@ const WARM_MAX: u64 = 2 * WARM;
 /// [`MAX_CACHE_BYTES`]: a reader joining later boards a flight for what it shed.
 pub(super) const FLOOR: u64 = 1024 * 1024;
 
-/// How far behind a copy's fastest reader a reader may board it: half the live tail, less
-/// the most one shed frees at once, since the other half may be all ahead of that reader.
-pub(super) const ADMIT: u64 = super::pace::AHEAD - kio::log::Writer::<Entry>::SEGMENT_HEAP as u64;
+/// How far behind a copy's fastest reader a reader may board it, when its writer runs up to
+/// `window` ahead of that reader: the live tail less that window, which may all be ahead of
+/// the reader, and less the most one shed frees at once. Half the tail for ingest at
+/// [`super::pace::AHEAD`]; nearly all of it for a local writer.
+pub(super) fn admit(window: u64) -> u64 {
+	MAX_CACHE_BYTES
+		.saturating_sub(window)
+		.saturating_sub(kio::log::Writer::<Entry>::SEGMENT_HEAP as u64)
+}
 
 /// Heap one cached group costs beyond its frame payloads, excluding the track-side
 /// bookkeeping in [`track::CACHE_OVERHEAD`].
@@ -1466,17 +1472,20 @@ impl GroupState {
 	///
 	/// A reflyable copy keeps its warm head, and once past the cap with nobody reading it any
 	/// more (a reader held it and every one left, `wanted` false) keeps only [`FLOOR`] of its
-	/// tail run beside that head: a reader arriving later boards a flight.
+	/// tail run beside that head from then on: a reader arriving later boards a flight.
 	fn trim(&mut self, extra: u64, wanted: bool) {
 		let mut tail = self.tail().saturating_add(extra);
 		let mut slots = self.slots();
-		if tail.saturating_add(slots) <= MAX_CACHE_BYTES {
-			return;
-		}
-		let cap = match self.reflies() && self.held.load(Ordering::Relaxed) && !wanted {
+		let over = tail.saturating_add(slots) > MAX_CACHE_BYTES;
+		// Past the cap once already when it shed its front.
+		let floor = (over || self.held() > 0) && self.reflies() && self.held.load(Ordering::Relaxed) && !wanted;
+		let cap = match floor {
 			true => FLOOR.saturating_add(self.warm_bytes()),
 			false => MAX_CACHE_BYTES,
 		};
+		if tail.saturating_add(slots) <= cap {
+			return;
+		}
 		let mut end = self.shed_start();
 		while tail.saturating_add(slots) > cap
 			&& let Some(entry) = self.entry(end)
@@ -3316,7 +3325,7 @@ impl Handle {
 	}
 
 	/// Whether `reader` may ride this copy at its frame: it holds the frame, no further
-	/// than [`ADMIT`] behind the end of the last frame its fastest reader took, so the
+	/// than [`admit`] behind the end of the last frame its fastest reader took, so the
 	/// front shedding as the writer runs a whole window ahead still leaves it in place.
 	pub(super) fn admits(&self, reader: &Consumer) -> bool {
 		let index = reader.cursor.index;
@@ -3339,7 +3348,7 @@ impl Handle {
 			None if index == state.committed() => state.pace.written(),
 			None => return false,
 		};
-		state.pace.read().saturating_sub(start) <= ADMIT
+		state.pace.read().saturating_sub(start) <= admit(state.pace.window())
 	}
 
 	/// One past the last frame this copy committed: how far its writer got.
@@ -3601,12 +3610,16 @@ impl Handle {
 		state.shed_below(end, debt, cap)
 	}
 
-	/// Drop this copy's warm head (Tier 1), returning the bytes freed: a reader joining at frame
-	/// 0 boards a flight from there instead.
-	pub(super) fn drop_warm(&self) -> u64 {
-		match self.state.write() {
-			Ok(mut state) => state.drop_warm(),
-			Err(_) => 0,
+	/// Drop this copy's warm head (Tier 1) toward `debt`, returning the bytes freed: a reader
+	/// joining at frame 0 boards a flight from there instead. A head larger than `debt` stays,
+	/// carrying the debt over as a whole group does, so a small write never costs one.
+	pub(super) fn drop_warm(&self, debt: u64) -> u64 {
+		let Ok(mut state) = self.state.write() else {
+			return 0;
+		};
+		match state.warm.is_empty() || state.warm_bytes() > debt {
+			true => 0,
+			false => state.drop_warm(),
 		}
 	}
 

@@ -26,6 +26,11 @@ use rangemap::{RangeMap, RangeSet};
 use super::{Info, Order, Position, TrackState, demand};
 use crate::{Error, Result, StreamError, group, util::SendCell};
 
+/// How many frames past a pending flight's start a reader may still share it, skipping what
+/// it already read rather than asking upstream again: joiners a few frames apart, such as
+/// viewers arriving together mid-group, share one flight.
+pub(super) const NEAR: u64 = 32;
+
 /// The fills a track's readers asked for, queued or taken by a handler, under one lock.
 #[derive(Default)]
 pub(in crate::model) struct FillState {
@@ -823,24 +828,31 @@ impl FillState {
 
 	/// Join or queue a flight of group `key` from `frame`: a fill answered with a copy
 	/// of its own, which no reader joins by key, since a copy shed past its readers
-	/// holds nothing for one asking earlier. Readers asking from the same frame before it is
-	/// answered share it. `None` while no handler can take it.
+	/// holds nothing for one asking earlier. A reader asking before it is answered shares
+	/// one starting at most [`NEAR`] frames before its own, the latest such, skipping what it
+	/// has already read. Returns the join and the frame the flight starts at, or `None` while
+	/// no handler can take it.
 	pub(super) fn fly(
 		&mut self,
 		shared: &kio::Shared<FillState>,
 		key: u64,
 		frame: u64,
 		asking: Asking,
-	) -> Option<Join> {
+	) -> Option<(Join, u64)> {
 		let groups = key..key.checked_add(1)?;
 		if !self.has_handlers() {
 			return None;
 		}
-		let boarding = self.pending.iter_mut().find(|(_, pending)| {
-			pending.flight
-				&& pending.start == Position { group: key, frame }
-				&& !pending.result.read().resolved.contains(&key)
-		});
+		let boarding = self
+			.pending
+			.iter_mut()
+			.filter(|(_, pending)| {
+				pending.flight
+					&& pending.start.group == key
+					&& frame.checked_sub(pending.start.frame).is_some_and(|behind| behind <= NEAR)
+					&& !pending.result.read().resolved.contains(&key)
+			})
+			.max_by_key(|(_, pending)| pending.start.frame);
 		let id = match boarding {
 			Some((id, pending)) => {
 				pending.want(groups.clone());
@@ -875,7 +887,7 @@ impl FillState {
 			}
 		};
 		let pending = &self.pending[&id];
-		Some(Join {
+		let join = Join {
 			fills: shared.clone(),
 			id,
 			held: RangeSet::from_iter([groups.clone()]),
@@ -886,7 +898,8 @@ impl FillState {
 			asks: pending.asks.clone(),
 			front: false,
 			alone: false,
-		})
+		};
+		Some((join, pending.start.frame))
 	}
 
 	/// Queue a fill of the group containing `time`, a reader's time start no held group

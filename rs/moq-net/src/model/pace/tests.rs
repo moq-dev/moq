@@ -550,3 +550,16 @@ fn room_runs_from_the_fastest_reader() {
 	group.handle().shed(u64::MAX, u64::MAX);
 	assert_eq!(group.room(0, AHEAD), None, "the reader fell off");
 }
+
+/// A writer paces at the window it last asked, ingest's [`AHEAD`] until it does, and how far
+/// behind a copy's fastest reader a rider may board follows it: a local writer, running only
+/// [`LOCAL`] ahead, leaves nearly the whole tail behind that reader.
+#[test]
+fn a_writer_paces_at_the_window_it_last_asked() {
+	let pace = Pace::default();
+	assert_eq!(pace.window(), AHEAD);
+	assert!(!pace.ahead(0, LOCAL));
+	assert_eq!(pace.window(), LOCAL);
+	assert!(group::admit(AHEAD) < AHEAD);
+	assert!(group::admit(LOCAL) > MAX_CACHE_BYTES - 2 * LOCAL);
+}
