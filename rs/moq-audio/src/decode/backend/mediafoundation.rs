@@ -13,26 +13,33 @@
 //! Each packet goes in as an `IMFSample` and the MFT hands back interleaved PCM in
 //! the WAVE channel-mask order, which is the order [`Layout`] interleaves in. The
 //! AAC decoder may hold a packet's output until the next packet or a flush.
+//!
+//! `mfplat.dll` is loaded at the first open rather than imported, so a binary
+//! linking this crate still starts where Media Foundation is absent (Windows N
+//! without the Media Feature Pack). There every open refuses with
+//! `Unsupported`, naming the missing library.
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
+use std::sync::OnceLock;
 
 use hang::catalog::{AudioCodec, AudioConfig};
+use windows::Win32::Foundation::{E_POINTER, HMODULE};
 use windows::Win32::Media::MediaFoundation::{
 	IMFActivate, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform, MF_E_NO_MORE_TYPES, MF_E_NOTACCEPTING,
 	MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION,
 	MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_CHANNEL_MASK, MF_MT_AUDIO_NUM_CHANNELS,
 	MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_USER_DATA, MF_VERSION, MFAudioFormat_AAC,
-	MFAudioFormat_Dolby_AC3, MFAudioFormat_Dolby_DDPlus, MFAudioFormat_Float, MFAudioFormat_PCM, MFCreateMediaType,
-	MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Audio, MFSTARTUP_LITE, MFSampleExtension_Discontinuity,
-	MFShutdown, MFStartup, MFT_CATEGORY_AUDIO_DECODER, MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER,
-	MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-	MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_DATA_BUFFER_INCOMPLETE,
-	MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx,
+	MFAudioFormat_Dolby_AC3, MFAudioFormat_Dolby_DDPlus, MFAudioFormat_Float, MFAudioFormat_PCM, MFMediaType_Audio,
+	MFSTARTUP_LITE, MFSampleExtension_Discontinuity, MFT_CATEGORY_AUDIO_DECODER, MFT_ENUM_FLAG_LOCALMFT,
+	MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH,
+	MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+	MFT_OUTPUT_DATA_BUFFER_INCOMPLETE, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO,
 };
 use windows::Win32::System::Com::{CO_MTA_USAGE_COOKIE, CoDecrementMTAUsage, CoIncrementMTAUsage, CoTaskMemFree};
-use windows::core::GUID;
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+use windows::core::{GUID, HRESULT, Interface, PCSTR, s, w};
 
 use super::Backend;
 use crate::decode::Decoded;
@@ -66,7 +73,7 @@ pub(super) struct MediaFoundation {
 	partial: Vec<f32>,
 	ready: VecDeque<Decoded>,
 	/// Declared last so the MFT is released before Media Foundation shuts down.
-	_runtime: Runtime,
+	runtime: Runtime,
 }
 
 // SAFETY: a synchronous MFT has no thread affinity: Media Foundation's own
@@ -79,10 +86,11 @@ impl MediaFoundation {
 	pub(super) fn open(catalog: &AudioConfig) -> Result<Box<dyn Backend>, Error> {
 		let input = Input::new(catalog)?;
 		let runtime = Runtime::new()?;
-		let transform = enumerate(input.subtype)?
+		let mfplat = runtime.mfplat;
+		let transform = enumerate(mfplat, input.subtype)?
 			.ok_or_else(|| Error::Unsupported(format!("no Media Foundation decoder for {}", catalog.codec)))?;
 
-		let media = input.media_type()?;
+		let media = input.media_type(mfplat)?;
 		unsafe { transform.SetInputType(0, &media, 0) }.map_err(|err| {
 			Error::Unsupported(format!(
 				"the Media Foundation {} decoder refused the track: {err}",
@@ -125,7 +133,7 @@ impl MediaFoundation {
 			discontinuity: false,
 			partial: Vec::new(),
 			ready: VecDeque::new(),
-			_runtime: runtime,
+			runtime,
 		}))
 	}
 
@@ -136,9 +144,12 @@ impl MediaFoundation {
 				packet.len()
 			))
 		})?;
-		let buffer = unsafe { MFCreateMemoryBuffer(len) }.map_err(|err| mf("MFCreateMemoryBuffer", err))?;
+		let mfplat = self.runtime.mfplat;
+		let buffer = mfplat
+			.create_memory_buffer(len)
+			.map_err(|err| mf("MFCreateMemoryBuffer", err))?;
 		Locked::new(&buffer)?.write(packet)?;
-		let sample = unsafe { MFCreateSample() }.map_err(|err| mf("MFCreateSample", err))?;
+		let sample = mfplat.create_sample().map_err(|err| mf("MFCreateSample", err))?;
 		unsafe {
 			buffer
 				.SetCurrentLength(len)
@@ -167,8 +178,11 @@ impl MediaFoundation {
 
 	/// One `ProcessOutput`: `false` once the MFT wants more input.
 	fn process_output(&mut self) -> Result<bool, Error> {
-		let buffer = unsafe { MFCreateMemoryBuffer(self.output_size) }.map_err(|err| mf("output buffer", err))?;
-		let sample = unsafe { MFCreateSample() }.map_err(|err| mf("output sample", err))?;
+		let mfplat = self.runtime.mfplat;
+		let buffer = mfplat
+			.create_memory_buffer(self.output_size)
+			.map_err(|err| mf("output buffer", err))?;
+		let sample = mfplat.create_sample().map_err(|err| mf("output sample", err))?;
 		unsafe { sample.AddBuffer(&buffer) }.map_err(|err| mf("output AddBuffer", err))?;
 
 		let mut data = [MFT_OUTPUT_DATA_BUFFER {
@@ -351,8 +365,8 @@ impl Input {
 		}
 	}
 
-	fn media_type(&self) -> Result<IMFMediaType, Error> {
-		let media = unsafe { MFCreateMediaType() }.map_err(|err| mf("MFCreateMediaType", err))?;
+	fn media_type(&self, mfplat: &Mfplat) -> Result<IMFMediaType, Error> {
+		let media = mfplat.create_media_type().map_err(|err| mf("MFCreateMediaType", err))?;
 		unsafe {
 			media
 				.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)
@@ -489,24 +503,28 @@ impl Format {
 
 /// The first synchronous decoder MFT the host registers for `subtype`, or
 /// `None` when it registers none.
-fn enumerate(subtype: GUID) -> Result<Option<IMFTransform>, Error> {
+fn enumerate(mfplat: &Mfplat, subtype: GUID) -> Result<Option<IMFTransform>, Error> {
 	let input = MFT_REGISTER_TYPE_INFO {
 		guidMajorType: MFMediaType_Audio,
 		guidSubtype: subtype,
 	};
 	let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
 	let mut count = 0;
+	let flags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER;
+	// SAFETY: the arguments match MFTEnumEx's signature, and both out-pointers are
+	// valid for writes.
 	unsafe {
-		MFTEnumEx(
+		(mfplat.enum_ex)(
 			MFT_CATEGORY_AUDIO_DECODER,
-			MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
-			Some(&input),
-			None,
+			flags.0 as u32,
+			&input,
+			std::ptr::null(),
 			&mut activates,
 			&mut count,
 		)
-		.map_err(|err| mf("MFTEnumEx", err))?;
 	}
+	.ok()
+	.map_err(|err| mf("MFTEnumEx", err))?;
 	if count == 0 || activates.is_null() {
 		return Ok(None);
 	}
@@ -541,27 +559,125 @@ fn enumerate(subtype: GUID) -> Result<Option<IMFTransform>, Error> {
 /// so it may be dropped on a thread other than the one that opened it, and
 /// `CoUninitialize` must run on the thread that initialized.
 struct Runtime {
+	mfplat: &'static Mfplat,
 	cookie: CO_MTA_USAGE_COOKIE,
 }
 
 impl Runtime {
 	fn new() -> Result<Self, Error> {
+		let mfplat = Mfplat::get()?;
 		let cookie = unsafe { CoIncrementMTAUsage() }.map_err(|err| mf("CoIncrementMTAUsage", err))?;
-		if let Err(err) = unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) } {
+		// SAFETY: MFStartup takes the version and flags by value.
+		if let Err(err) = unsafe { (mfplat.startup)(MF_VERSION, MFSTARTUP_LITE) }.ok() {
 			let _ = unsafe { CoDecrementMTAUsage(cookie) };
 			return Err(mf("MFStartup", err));
 		}
-		Ok(Self { cookie })
+		Ok(Self { mfplat, cookie })
 	}
 }
 
 impl Drop for Runtime {
 	fn drop(&mut self) {
+		// SAFETY: this balances the MFStartup in `new`.
 		unsafe {
-			let _ = MFShutdown();
+			let _ = (self.mfplat.shutdown)();
 			let _ = CoDecrementMTAUsage(self.cookie);
 		}
 	}
+}
+
+/// The `mfplat.dll` entry points this backend calls, resolved at runtime.
+///
+/// Importing them would make every binary linking this crate fail to start where
+/// the DLL is missing, even one that never decodes through Media Foundation.
+struct Mfplat {
+	startup: unsafe extern "system" fn(u32, u32) -> HRESULT,
+	shutdown: unsafe extern "system" fn() -> HRESULT,
+	create_media_type: unsafe extern "system" fn(*mut *mut c_void) -> HRESULT,
+	create_memory_buffer: unsafe extern "system" fn(u32, *mut *mut c_void) -> HRESULT,
+	create_sample: unsafe extern "system" fn(*mut *mut c_void) -> HRESULT,
+	enum_ex: MftEnumEx,
+}
+
+/// `MFTEnumEx`.
+type MftEnumEx = unsafe extern "system" fn(
+	GUID,
+	u32,
+	*const MFT_REGISTER_TYPE_INFO,
+	*const MFT_REGISTER_TYPE_INFO,
+	*mut *mut Option<IMFActivate>,
+	*mut u32,
+) -> HRESULT;
+
+impl Mfplat {
+	/// The process's copy, loaded on first use and never unloaded, or why it can't be.
+	fn get() -> Result<&'static Self, Error> {
+		static MFPLAT: OnceLock<Result<Mfplat, String>> = OnceLock::new();
+		MFPLAT.get_or_init(Self::load).as_ref().map_err(|err| {
+			Error::Unsupported(format!(
+				"Media Foundation is not installed (on Windows N, install the Media Feature Pack): {err}"
+			))
+		})
+	}
+
+	fn load() -> Result<Self, String> {
+		// System32 only, so no DLL beside the binary or in the working directory
+		// stands in for it.
+		let module = unsafe { LoadLibraryExW(w!("mfplat.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+			.map_err(|err| format!("loading mfplat.dll: {err}"))?;
+		// SAFETY: each field's type is its export's signature, as the windows crate
+		// declares it.
+		unsafe {
+			Ok(Self {
+				startup: export(module, s!("MFStartup"))?,
+				shutdown: export(module, s!("MFShutdown"))?,
+				create_media_type: export(module, s!("MFCreateMediaType"))?,
+				create_memory_buffer: export(module, s!("MFCreateMemoryBuffer"))?,
+				create_sample: export(module, s!("MFCreateSample"))?,
+				enum_ex: export(module, s!("MFTEnumEx"))?,
+			})
+		}
+	}
+
+	fn create_media_type(&self) -> windows::core::Result<IMFMediaType> {
+		// SAFETY: MFCreateMediaType writes one interface pointer.
+		created(|out| unsafe { (self.create_media_type)(out) })
+	}
+
+	fn create_memory_buffer(&self, len: u32) -> windows::core::Result<IMFMediaBuffer> {
+		// SAFETY: MFCreateMemoryBuffer writes one interface pointer.
+		created(|out| unsafe { (self.create_memory_buffer)(len, out) })
+	}
+
+	fn create_sample(&self) -> windows::core::Result<IMFSample> {
+		// SAFETY: MFCreateSample writes one interface pointer.
+		created(|out| unsafe { (self.create_sample)(out) })
+	}
+}
+
+/// `module`'s export `name`, as the function pointer type `F`.
+///
+/// # Safety
+///
+/// `F` must be the export's signature.
+unsafe fn export<F: Copy>(module: HMODULE, name: PCSTR) -> Result<F, String> {
+	const { assert!(size_of::<F>() == size_of::<usize>()) };
+	let Some(proc) = (unsafe { GetProcAddress(module, name) }) else {
+		return Err(format!("mfplat.dll exports no {}", unsafe { name.display() }));
+	};
+	// SAFETY: both are function pointers, and the caller vouches for the signature.
+	Ok(unsafe { std::mem::transmute_copy(&proc) })
+}
+
+/// The interface an `MFCreate*` call hands back through its out-pointer.
+fn created<T: Interface>(call: impl FnOnce(*mut *mut c_void) -> HRESULT) -> windows::core::Result<T> {
+	let mut raw = std::ptr::null_mut();
+	call(&mut raw).ok()?;
+	if raw.is_null() {
+		return Err(E_POINTER.into());
+	}
+	// SAFETY: a successful call hands over one reference to a `T`.
+	Ok(unsafe { T::from_raw(raw) })
 }
 
 /// An `IMFMediaBuffer` locked for access, unlocked on drop.

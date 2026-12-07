@@ -18368,8 +18368,10 @@ rec {
             packageId = "windows";
             target = { target, features }: ("windows" == target."os" or null);
             features = [
+              "Win32_Foundation"
               "Win32_Media_MediaFoundation"
               "Win32_System_Com"
+              "Win32_System_LibraryLoader"
             ];
           }
           {
@@ -18437,7 +18439,6 @@ rec {
             "dep:objc2-core-media"
             "dep:objc2-foundation"
             "dep:objc2-screen-capture-kit"
-            "windows/Win32_Foundation"
             "windows/Win32_Media_Audio"
             "windows/Win32_Security"
             "windows/Win32_Storage_Packaging_Appx"
