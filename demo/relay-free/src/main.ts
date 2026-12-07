@@ -29,15 +29,21 @@ function remember<T>(samples: Map<number, T>, key: number, value: T) {
 	if (!oldest.done) samples.delete(oldest.value);
 }
 
-function showTime(id: string, value?: number | null) {
-	document.querySelector<HTMLElement>(`#${id}`)!.textContent = value == null ? "-" : `${value.toFixed(1)} ms`;
+function requiredElement<T extends HTMLElement>(id: string): T {
+	const element = document.querySelector<T>(`#${id}`);
+	if (!element) throw new Error(`Missing element #${id}`);
+	return element;
 }
 
-const canvas = document.querySelector<HTMLCanvasElement>("#view")!;
-const status = document.querySelector<HTMLElement>("#status")!;
-const videoInfo = document.querySelector<HTMLElement>("#video-info")!;
-const latency = document.querySelector<HTMLOutputElement>("#latency")!;
-const timingStatus = document.querySelector<HTMLElement>("#timing-status")!;
+function showTime(id: string, value?: number | null) {
+	requiredElement(id).textContent = value == null ? "-" : `${value.toFixed(1)} ms`;
+}
+
+const canvas = requiredElement<HTMLCanvasElement>("view");
+const status = requiredElement("status");
+const videoInfo = requiredElement("video-info");
+const latency = requiredElement<HTMLOutputElement>("latency");
+const timingStatus = requiredElement("timing-status");
 const keys = new Set<string>();
 const controls = new Set(["KeyW", "KeyA", "KeyS", "KeyD", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"]);
 
@@ -91,7 +97,7 @@ async function main() {
 				? measured.totalMs - (match.waitMs + match.sceneMs + match.encodeMs + match.rttMs + measured.browserMs)
 				: undefined,
 		);
-		const panel = document.querySelector<HTMLElement>("#timings")!;
+		const panel = requiredElement("timings");
 		if (match) panel.dataset.sequence = String(match.sequence);
 		else delete panel.dataset.sequence;
 	};
@@ -157,8 +163,7 @@ async function main() {
 			latency.dataset.sequence = String(applied);
 			const timestampUs = timestamp.asMicros();
 			const timing = decodeTiming.get(timestampUs);
-			const bufferMs =
-				timing && timing.submitted.since(timing.arrived).add(timing.ready.since(timing.decoded)).asMillis();
+			const bufferMs = timing?.submitted.since(timing.arrived).add(timing.ready.since(timing.decoded)).asMillis();
 			const decodeMs = timing?.decoded.since(timing.submitted).asMillis();
 			const renderMs = timing && paintedAt.since(timing.ready).asMillis();
 			showTime("buffer-time", bufferMs);
