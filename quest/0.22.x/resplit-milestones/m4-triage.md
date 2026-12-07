@@ -14,7 +14,10 @@ Follow the shared rubric, downstream consumer map, and mechanical rules in
 [resplit-milestones](/quest/0.22.x/resplit-milestones/README.md).
 
 This quest runs after the four `m3` batches so cross-milestone `m4 -> m3`
-`Required` links already point to `0.22.x`..`0.24.0`.
+`Required` links already point to `0.22.x`..`0.24.0`. `0.22.0` already merged
+into `release` via [moq-dev/moq#10834](https://github.com/moq-dev/moq/pull/10834)
+(`c17e69b04d`), so promoting `m4` quests once the `m3` batches finish does not
+pull capacity away from the `0.22.0` cut.
 
 Concrete promotions surfaced from `moq.pro` and `kixel.ai` quest trees (verify
 each quest's breaking status and prerequisites before placing):
@@ -22,9 +25,8 @@ each quest's breaking status and prerequisites before placing):
   `archive-dvr.md` (if patch-safe).
 - Promote to `0.22.x-later` (needed by `moq.pro` `m2`-`m3` or `kixel.ai` `m2`):
   `gpu-health.md`, `capture-cursor.md`, `capture-portal-session.md`,
-  `hang-thumbnail.md`, `quic-deadline.md`, `quic-multipath-redundancy.md`,
-  `sim-adversarial-sweep.md`, `cluster-fault-schedules.md`, plus any
-  `perf/` / `relay-fast-path/` / `qmux-consolidation/` items that belong in
+  `hang-thumbnail.md`, `quic-deadline.md`, `quic-multipath-redundancy.md`, plus
+  any `perf/` / `relay-fast-path/` / `qmux-consolidation/` items that belong in
   Wave 2 hardening/perf rather than `0.24.0`.
 - Move remaining low-priority optimizations, benchmarks, and next-cycle features
   nobody waits on yet to `0.24.0` (or `parked` if speculative/outside-gated).

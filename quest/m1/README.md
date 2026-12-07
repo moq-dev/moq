@@ -58,7 +58,7 @@ the current claims).
 Decided 2026-11-05 (maintainer, milestone re-cut): m1 is the additive half
 of what was "everything before the cut" (2026-10-20). A quest stays here when
 it would need no breaking release if it landed right after the cut; the rest
-moved to [m2](/quest/m2/README.md), and m1's earlier decision log moved with
+moved to m2, and m1's earlier decision log moved with
 them, since it is the cut's. The cut no longer waits on m1: what lands before
 it ships with it, and the rest ships at a later cut or as a `release` patch.
 

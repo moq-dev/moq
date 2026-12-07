@@ -4,9 +4,10 @@
 
 Semver-breaking public API, CLI flag, config key, environment variable, and
 binding changes for `0.23.0` that make no wire changes (for example, switching
-bindings to `rust2`'s exporter and retiring `libmoq`, aligning gateway
+bindings to `rust2`'s exporter and generated `c/` bindings, aligning gateway
 `Import`/`Export` APIs, removing error-variant matches, splitting `moq-tokio`
-binary scaffolding, and non-wire `kixel-net` API seams).
+binary scaffolding, `embedder-slots` CID generator and external sockets, and
+non-wire `kixel-net` API seams).
 
 ## Plan
 
@@ -15,9 +16,10 @@ start breaking PRs while `just api-diff --deny` refuses them. The maintainer
 opens this milestone in the PR that sets `version.json` `phase = "api"` by
 removing `## Parked` below.
 
-API-only breaks may ship in an optional mid-cycle `0.23.0` cut or together with
-`0.23.0-wire` at the cycle cut. Retire this milestone with `quest rm` once empty
-after `0.23.0` ships.
+API-only breaks may ship in an optional mid-cycle `0.23.0` cut (which then
+advances the subsequent wire cut to `0.24.0`) or together with `0.23.0-wire`
+at the cycle cut. Retire this milestone with `quest rm` once empty after its
+cut ships.
 
 ## Parked
 

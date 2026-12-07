@@ -12,11 +12,15 @@ order, digits before letters), so finished version directories retire with
 `quest rm` instead of shifting hundreds of files at each cut:
 
 - [0-urgent](/quest/0-urgent/README.md) (permanent first milestone, replacing
-  `m0`): release blockers and urgent fixes that block every release (broken
-  release checks, regressions and flakes found in release-check suites by a
-  release check or Nightly batch, [kuic landing-count](/quest/m3/kuic-perf/landing.md)
+  retired `m0`): release blockers and urgent fixes that block every release
+  (broken release checks, regressions and flakes found in release-check suites
+  by a release check or Nightly batch, [kuic landing-count](/quest/m3/kuic-perf/landing.md)
   regressions, and fixes that cannot wait for their milestone, breaking or not).
-  Bot-filed `flaky/` and `red/` quests land here. Porting a fix onto `release`
+  `quest land` already targets the first milestone in `comparePaths` order
+  ([kixel-ai/quest#1391](https://github.com/kixel-ai/quest/issues/1391)), so
+  bot-filed `flaky/` and `red/` quests land here automatically. Until automated
+  `release` queue checks enforce it, every cut or backport confirms manually
+  that `main`'s `quest/0-urgent/` holds no quest. Porting a fix onto `release`
   is release work, not a blocker: the fix lands on `main` and deletes its
   `0-urgent` quest, and the port quest goes in the active patch milestone
   (`0.22.x`), so it never blocks the backport it describes.
@@ -42,22 +46,28 @@ order, digits before letters), so finished version directories retire with
   `phase = "wire"` and removes its `## Parked` heading.
 - [0.24.0](/quest/0.24.0/README.md) (next cycle and low-priority work):
   benchmarks, speculative optimizations, tooling, and features nobody waits on
-  yet (`moq.pro` `m4`-`m5`), plus the `0.23.0` cycle cut
-  (`/quest/0.24.0/cut-0.23.0.md`), recurring cycle audits, and post-publication
-  proofs for artifacts `0.23.0` will publish. Held behind `0.23.0` and
-  `0.23.0-wire`.
+  yet (`moq.pro` `m4`-`m5`), plus the current cycle's ending cut
+  (`/quest/0.24.0/cycle-cut.md`), recurring cycle audits, post-publication
+  proofs for artifacts the breaking cut will publish, and retirements waiting on
+  them. Held behind `0.23.0` and `0.23.0-wire`.
 - [parked](/quest/parked/README.md) (outside-gated and speculative work): work
   waiting on the outside world or speculative ideas with no named consumer
-  (`moq.pro` `m6`, `kixel.ai` `m3`), held behind the `0.23.0` cycle cut.
+  (`moq.pro` `m6`, `kixel.ai` `m3`), held behind the active cycle cut (each
+  cycle cut PR creates its successor and repoints `parked`'s `## Required` to it
+  before retiring the finished cut).
 
-Legacy `m0`-`m5` directories are being drained and retired by
+Empty `m0` and `m2` are retired; legacy `m1`, `m3`, `m4`, and `m5` are being
+drained and retired by
 [resplit-milestones](/quest/0.22.x/resplit-milestones/README.md) (decoupled
-from the `0.22.0` cut PR). Place every new quest directly in the versioned
-milestones above. Every quest is clamped by both release compatibility (per
+from the post-publication `0.22.0` cut PR
+[moq-dev/moq#10802](https://github.com/moq-dev/moq/pull/10802), which skips the
+legacy re-split). Place every new quest directly in the versioned milestones
+above. Every quest is clamped by both release compatibility (per
 [Releases](/RELEASE.md#releases)) and `Required` prerequisites (no quest may
-require a quest in a later milestone). After `0.23.0` publishes, create
-`0.23.x` / `0.23.x-later` / `0.24.0-wire` / `0.25.0` as needed and retire
-finished version directories with `quest rm`.
+require a quest in a later milestone). After each breaking cut publishes minor
+`<v>`, move the recurring on-demand cut into `<v>.x/release/cut.md`, create
+successor version milestones derived from `<v>` as needed, and retire finished
+version directories with `quest rm`.
 
 Historical notes below predate the 2026-12-06 switch to version-named
 milestones and stay for context:

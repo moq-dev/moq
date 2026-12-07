@@ -9,12 +9,15 @@ on-demand cuts, `release` backport ports, and bug fixes in shipped code.
 
 ## Plan
 
-Runs first after `0-urgent` while `version.json` `phase = "additive"` (Nightly
-and cuts run `just api-diff --deny`). Additive work ships on demand as `0.22.x`
+Runs first after `0-urgent` for `0.22.x` patch releases. Automated
+`just api-diff --deny` enforcement starts once
+[moq-dev/moq#10802](https://github.com/moq-dev/moq/pull/10802) sets
+`version.json` `phase = "additive"` on `main`; until then, reviewers enforce
+the patch-safe boundary by hand. Additive work ships on demand as `0.22.x`
 patch releases without breaking downstream consumers.
 
 Place a quest here only when it makes no public API break and no wire change
 (as [Releases](/RELEASE.md#releases) defines them) and has no `Required`
-prerequisite in a later milestone. Once this milestone empties and the `0.23.0`
-cycle moves on, retire it with `quest rm` and create `0.23.x` after `0.23.0`
-publishes.
+prerequisite in a later milestone. After the next breaking cut publishes and
+moves the recurring on-demand cut into its successor patch milestone (such as
+`0.23.x/release/cut.md`), retire this milestone with `quest rm` once empty.

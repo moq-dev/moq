@@ -10,8 +10,13 @@ that cannot wait for their milestone, breaking or not.
 ## Plan
 
 This is the permanent first milestone in `comparePaths` sort order, replacing
-legacy `m0` so urgent work sorts before version-named milestones (`0.22.x`,
-`0.23.0`) and receives bot-filed `flaky/` and `red/` quests.
+retired `m0` so urgent work sorts before version-named milestones (`0.22.x`,
+`0.23.0`). `quest land` already targets the first milestone in `comparePaths`
+order (`kixel-ai/quest#1391`), so bot-filed `flaky/` and `red/` quests land
+here automatically.
+
+Until automated `release` queue checks enforce it, every cut or backport
+confirms manually that `main`'s `quest/0-urgent/` holds no quest.
 
 Porting a fix onto `release` is release work, not a blocker: the fix lands on
 `main` and deletes its `0-urgent` quest, and the port quest goes in the active

@@ -2,56 +2,83 @@
 
 ## Goal
 
-Once the `0.22.0` cut PR merges and removes `/quest/m3/release/cut.md`, every
-remaining quest in `quest/m3/release/`, all nine `quest/m3/audit-*.md` quests,
-and any legacy quests blocked solely on `cut.md` are moved to the versioned
-milestones, and the recurring on-demand cut (`/quest/0.22.x/release/cut.md`)
-and `0.23.0` cycle cut (`/quest/0.24.0/cut-0.23.0.md`) carry updated
-versioned-milestone recurrence rules.
+Once the post-publication `0.22.0` cut PR on `main`
+([moq-dev/moq#10802](https://github.com/moq-dev/moq/pull/10802)) merges and
+removes `/quest/m3/release/cut.md`, every remaining quest in
+`quest/m3/release/`, all nine `quest/m3/audit-*.md` quests, and any legacy
+quests blocked solely on `cut.md` are moved to the versioned milestones, any
+legacy `m1`/`m3`/`m4` cut paths `#10802` re-created are replaced cleanly, and
+the recurring on-demand cut (`/quest/0.22.x/release/cut.md`) and ending cycle
+cut (`/quest/0.24.0/cycle-cut.md`) carry updated versioned-milestone recurrence
+rules.
 
 ## Plan
 
 Follow the shared rubric and mechanical rules in
 [resplit-milestones](/quest/0.22.x/resplit-milestones/README.md).
 
-Once [moq-dev/moq#10802](https://github.com/moq-dev/moq/pull/10802) merges:
-1. **Release epic (`quest/m3/release/`):**
+`0.22.0` already merged into `release` in
+[moq-dev/moq#10834](https://github.com/moq-dev/moq/pull/10834) (`c17e69b04d`);
+[moq-dev/moq#10802](https://github.com/moq-dev/moq/pull/10802) is the
+post-publication PR targeting `main` that deletes `/quest/m3/release/cut.md`
+and sets `version.json` `phase = "additive"`. Once `#10802` merges to `main`:
+
+1. **Reconcile legacy cut artifacts from `#10802`:**
+   - If `#10802` followed `cut.md`'s old wording and re-created
+     `/quest/m1/release/cut.md`, `/quest/m4/cycle-cut.md`, or
+     `/quest/m3/cut-gate/`, move or replace them with the versioned paths below
+     (`/quest/0.22.x/release/cut.md`, `/quest/0.24.0/cycle-cut.md`, and
+     `/quest/0.23.0-wire/cut-gate/` or `/quest/0.23.0/cut-gate/`) so no legacy
+     cut paths remain in `m1`, `m3`, or `m4`.
+2. **Release epic (`quest/m3/release/`):**
    - Move `0.22.0` post-publication proofs and adoption quests (`assets-release`,
      `cpp-release`, `dart-publish`, `demos-deploy`, `doc-markdown`,
      `moq-sh-deploy`, `qmux-js-retire`, `qmux-rs-retire`,
      `relay-loader-adoption`, `retired-names`, `runner-client-bump`,
      `smoke-bindings-rename`, plus `README.md`) into `quest/0.22.x/release/`.
-   - Move `c-retire.md` to `quest/0.23.0/` (breaking retirement of `libmoq`).
    - Move `c-publish.md` to `quest/0.24.0/` requiring
-     `/quest/0.24.0/cut-0.23.0.md` (verifies artifacts `0.23.0` will publish,
-     so it never sits inside `0.23.0` or blocks the cut that publishes them).
-2. **Recurring cut quests:**
+     `/quest/0.24.0/cycle-cut.md` (verifies artifacts the `0.23` breaking cut
+     publishes, so it never sits inside `0.23.0` or blocks the cut that
+     publishes them).
+   - Move `c-retire.md` to `quest/0.24.0/` keeping its `Required` on
+     `c-publish.md` (retiring `libmoq` runs in the next breaking API cycle
+     after generated `moq-c` publishes and passes `c-publish.md`, never in
+     `0.23.0` ahead of `c-publish.md`).
+3. **Recurring cut quests:**
    - Ensure `/quest/0.22.x/release/cut.md` exists as the recurring on-demand
      `additive` patch (or optional mid-cycle `api`) cut with `## Waiting` for
-     the maintainer's cut instruction.
-   - Ensure `/quest/0.24.0/cut-0.23.0.md` exists as the `0.23.0` cycle cut
-     requiring `/quest/0.23.0/README.md` and `/quest/0.23.0-wire/README.md`
-     (once populated; or note if `0.23.0`/`0.23.0-wire` still wait on another
-     batch) and rewrite its post-cut milestone instructions so future cuts
-     create `0.23.x` / `0.23.x-later` / `0.24.0-wire` / `0.25.0` and retire
-     finished version directories with `quest rm` instead of shifting `m1`-`m5`.
-3. **Recurring audits (`quest/m3/audit-*.md`):**
+     the maintainer's cut instruction, checking that `main`'s `quest/0-urgent/`
+     holds no quest before every cut.
+   - Ensure `/quest/0.24.0/cycle-cut.md` exists as the current cycle's ending
+     breaking/wire cut requiring `/quest/0.23.0/README.md` and
+     `/quest/0.23.0-wire/README.md` (once populated; if either is still empty
+     until another batch merges, let the closing sweep add the `Required` links)
+     with these updated versioned-milestone recurrence rules:
+     - Derive the cut's minor `<v>` from the last published minor (one minor up
+       per [Releases](/RELEASE.md#releases): `0.23.0` if no mid-cycle API cut
+       shipped, or `0.24.0` if an optional `0.23.0` API cut shipped first).
+     - Check that `main`'s `quest/0-urgent/` holds no quest before cutting.
+     - After `<v>` publishes, create successor milestones from `<v>` (`<v>.x`,
+       `<v>.x-later`, `<v+1>.0` parked, `<v+1>.0-wire` parked, `<v+2>.0`), move
+       the recurring on-demand cut into `<v>.x/release/cut.md`, create the
+       successor cycle cut `/quest/<v+2>.0/cycle-cut.md` and repoint
+       `quest/parked/README.md`'s `## Required` to it in the same PR (so
+       `parked` never unblocks when the old cut deletes itself), and retire
+       empty finished version directories (`0.22.x`, `0.22.x-later`, `0.23.0`,
+       `0.23.0-wire`) with `quest rm` instead of shifting `m1`-`m5`.
+4. **Recurring audits (`quest/m3/audit-*.md`):**
    - Move `audit-code.md`, `audit-cost.md`, `audit-deps.md`, `audit-docs.md`,
      `audit-instructions.md`, `audit-interop.md`, `audit-perf.md`,
      `audit-tests.md`, and `audit-tree.md` into `quest/0.22.x-later/` (and
      update each quest's next-run recurrence to `quest/0.24.0/` gated on
-     `/quest/0.24.0/cut-0.23.0.md`).
-4. **Cut-gated quests:**
+     `/quest/0.24.0/cycle-cut.md`).
+5. **Cut-gated quests:**
    - Move any unclaimed quests whose only prior blocker was
      `/quest/m3/release/cut.md` (`ffi-exporter.md`, `c/`, `cpp-ffi-reuse.md`,
      `crates-trusted-publisher.md`, `moq-wire-crate.md`, `kixel-net/`) into
      their target versioned milestones (`0.22.x`, `0.23.0`, or `0.23.0-wire`).
-5. Move with `quest mv` and verify with `quest check` and `just check`.
+6. Move with `quest mv` and verify with `quest check` and `just check`.
 
 ## Waiting
 
-- moq-dev/moq: [the 0.22.0 release cut PR](https://github.com/moq-dev/moq/pull/10802) merges and removes `/quest/m3/release/cut.md`. Check with `gh pr view 10802 --json state` (`MERGED`) and confirm `quest/m3/release/cut.md` no longer exists on `main`.
-
-## Related
-
-- [0.22.0 release cut](/quest/m3/release/cut.md) - must merge before `release/`, audits, and cut-gated quests move
+- moq-dev/moq: [the post-publication 0.22.0 cut PR on main](https://github.com/moq-dev/moq/pull/10802) merges to `main` and removes `/quest/m3/release/cut.md`. Check with `gh pr view 10802 --json state,baseRefName` (`MERGED` into `main`) and confirm `quest/m3/release/cut.md` no longer exists on `main`.
