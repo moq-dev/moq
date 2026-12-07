@@ -31,32 +31,32 @@ export namespace Agent {
 	export const CatalogSchema: ZodMiniObject<{
 		agent: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniObject<{
 			version: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
-		}, $loose>>, ZodMiniTransform<{
+		}, $loose>>, ZodMiniTransform<undefined | {
 			events: string;
 			role: "agent" | "participant";
 			timeline?: string | undefined;
 			tools: boolean;
 			version: U53;
-		} | undefined, {
+		}, null | {
 			[x: string]: unknown;
 			version: U53;
-		} | null>>>;
+		}>>>;
 		audio: ZodMiniOptional<ZodMiniObject<{
 			renditions: ZodMiniPipe<ZodMiniCustom<globalThis.Record<string, unknown>, globalThis.Record<string, unknown>>, ZodMiniTransform<globalThis.Record<string, {
 				bitrate?: U53 | undefined;
 				broadcast?: RelativeBroadcast | undefined;
 				codec: string;
 				container: {
-					kind: "legacy";
-				} | {
 					init: string;
 					kind: "cmaf";
+				} | {
+					kind: "cts";
+				} | {
+					kind: "legacy";
 				} | {
 					kind: "loc";
 				} | {
 					kind: "raw";
-				} | {
-					kind: "cts";
 				} | {
 					kind: "unknown";
 					raw: {
@@ -128,16 +128,16 @@ export namespace Agent {
 			renditions: ZodMiniPipe<ZodMiniCustom<globalThis.Record<string, unknown>, globalThis.Record<string, unknown>>, ZodMiniTransform<globalThis.Record<string, {
 				broadcast?: RelativeBroadcast | undefined;
 				container: {
-					kind: "legacy";
-				} | {
 					init: string;
 					kind: "cmaf";
+				} | {
+					kind: "cts";
+				} | {
+					kind: "legacy";
 				} | {
 					kind: "loc";
 				} | {
 					kind: "raw";
-				} | {
-					kind: "cts";
 				} | {
 					kind: "unknown";
 					raw: {
@@ -167,12 +167,12 @@ export namespace Agent {
 				codec: string;
 				codedHeight?: U53 | undefined;
 				codedWidth?: U53 | undefined;
-				color?: {
-					contentLight?: {
+				color?: undefined | {
+					contentLight?: undefined | {
 						maxCll: number;
 						maxFall: number;
-					} | undefined;
-					mastering?: {
+					};
+					mastering?: undefined | {
 						blue: {
 							x: number;
 							y: number;
@@ -191,23 +191,23 @@ export namespace Agent {
 							x: number;
 							y: number;
 						};
-					} | undefined;
+					};
 					matrix?: U8 | undefined;
 					primaries?: U8 | undefined;
 					range?: "full" | "limited" | undefined;
 					transfer?: U8 | undefined;
-				} | undefined;
+				};
 				container: {
-					kind: "legacy";
-				} | {
 					init: string;
 					kind: "cmaf";
+				} | {
+					kind: "cts";
+				} | {
+					kind: "legacy";
 				} | {
 					kind: "loc";
 				} | {
 					kind: "raw";
-				} | {
-					kind: "cts";
 				} | {
 					kind: "unknown";
 					raw: {
@@ -226,18 +226,18 @@ export namespace Agent {
 				label?: string | undefined;
 				optimizeForLatency?: boolean | undefined;
 				preference?: number | undefined;
-				projection?: {
-					kind: "rectilinear";
-				} | {
+				projection?: undefined | {
 					fov?: number | undefined;
 					kind: "equirectangular";
+				} | {
+					kind: "rectilinear";
 				} | {
 					kind: "unknown";
 					raw: {
 						[x: string]: unknown;
 						kind: string;
 					};
-				} | undefined;
+				};
 				reorder?: U8 | undefined;
 				stereo?: string | undefined;
 				track?: string | undefined;
@@ -252,7 +252,7 @@ export namespace Agent {
 			agent: "agent";
 			participant: "participant";
 		}>;
-		timeline: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniString<string>>, ZodMiniTransform<string | undefined, string | null>>>;
+		timeline: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniString<string>>, ZodMiniTransform<string | undefined, null | string>>>;
 		tools: ZodMiniBoolean<boolean>;
 		version: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
 	}, $strip>;
@@ -305,13 +305,13 @@ export namespace Agent {
 					speaking: "speaking";
 					thinking: "thinking";
 				}>;
-			}, $strip>>, ZodMiniTransform<{
+			}, $strip>>, ZodMiniTransform<undefined | {
 				id: string;
 				phase: "listening" | "speaking" | "thinking";
-			} | undefined, {
+			}, null | {
 				id: string;
 				phase: "listening" | "speaking" | "thinking";
-			} | null>>>;
+			}>>>;
 		}, $strip>, ZodMiniObject<{
 			kind: ZodMiniLiteral<"request">;
 			request: ZodMiniDiscriminatedUnion<[ZodMiniObject<{
