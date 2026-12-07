@@ -13,7 +13,7 @@ Decided 2026-11-28 (maintainer, `/quest-plan` on finding and proving implicit in
 - ✅ Retire `ReceiveCredit.tla` once the pure Rust `kio::model` machine matches every config in `rs/moq-net/verify/credit/ReceiveCredit*.cfg` (and delete `.agents/skills/verify-credit/` once both `ReceiveCredit.tla` and `SendCredit.tla` are retired).
 - ✅ Fix small non-breaking root causes inline; file reproducible fix quests for larger counterexamples.
 
-Decided 2026-12-01 (maintainer, /quest-import of [#10155](https://github.com/moq-dev/moq/issues/10155)): ✅ these checks run on `kla` once [moq's model checks run on kla](/quest/m3/formal-invariants/kla.md) lands, liveness (receive credit and PTO/recovery) with `kla::live` (rejected: a liveness checker built into `kio::model`; TLC for liveness).
+Decided 2026-12-01 (maintainer, /quest-import of [#10155](https://github.com/moq-dev/moq/issues/10155)): ✅ these checks run on `kla` once [moq's model checks run on kla](https://github.com/moq-dev/moq/pull/10047) lands, liveness (receive credit and PTO/recovery) with `kla::live` (rejected: a liveness checker built into `kio::model`; TLC for liveness).
 
 Scope of implicit invariants to extract and check:
 1. **Receive credit and stuck-window eviction (`ReceiveCredit.tla` replacement):** Check `kuic`'s stream leases, paused-stream budget, window shrinking, and lowest-ranked stream eviction (`Books`, `WithinWindow`, progress/no-deadlock) directly on the Rust state machine with `kla` (covering all scenarios from `ReceiveCredit*.cfg`, including `Owed`, `Mixed`, `Segments`, `Guards`, `Wide`).
@@ -26,11 +26,7 @@ Guidance:
 
 Public API: none. Wire: none.
 
-## Required
-
-- [moq's model checks run on kla](/quest/m3/formal-invariants/kla.md) - checks receive-credit and PTO/recovery liveness without TLC
-
 ## Related
 
 - [moq-net's send credit is a pure state machine checked in cargo test](/quest/m3/send-credit-machine.md) - retires `SendCredit.tla` alongside `ReceiveCredit.tla`
-- [Prove QMux connection liveness, driver flush ordering, and Rust-to-JS wire conformance](/quest/m4/qmux-consolidation/verify.md) - covers QMux state machines via `kio::model`
+- [Prove QMux connection liveness, driver flush ordering, and Rust-to-JS wire conformance](/quest/m4/qmux-consolidation/verify.md) - covers QMux state machines via `kla`

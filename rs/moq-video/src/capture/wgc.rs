@@ -11,7 +11,7 @@ use crate::Error;
 #[cfg(target_os = "windows")]
 mod native;
 #[cfg(target_os = "windows")]
-pub(super) use native::{displays, open, windows};
+pub(super) use native::open;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Event {
@@ -141,16 +141,6 @@ impl Pace {
 	}
 }
 
-fn display_index(selector: Option<&str>) -> Result<usize, Error> {
-	selector.map_or(Ok(0), |selector| {
-		selector
-			.strip_prefix("display:")
-			.unwrap_or(selector)
-			.parse()
-			.map_err(|_| Error::SourceUnavailable(format!("invalid Windows display selector {selector:?}")))
-	})
-}
-
 fn window_handle(selector: &str) -> Result<usize, Error> {
 	let value = selector
 		.strip_prefix("window:")
@@ -251,14 +241,8 @@ mod tests {
 
 	#[test]
 	fn selectors_preserve_native_ids_and_refuse_malformed_input() {
-		assert_eq!(display_index(None).unwrap(), 0);
-		assert_eq!(display_index(Some("display:2")).unwrap(), 2);
-		assert_eq!(display_index(Some("2")).unwrap(), 2);
 		assert_eq!(window_handle("window:1234").unwrap(), 1234);
 		assert_eq!(window_handle("1234").unwrap(), 1234);
-		for invalid in ["", "-1", "window:2", "display:"] {
-			assert!(display_index(Some(invalid)).is_err());
-		}
 		for invalid in ["0", "window:0", "-1", "display:1"] {
 			assert!(window_handle(invalid).is_err());
 		}
