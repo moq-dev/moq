@@ -54,3 +54,9 @@ delay the composition carries. Each child carries a priority and whether a
 viewer may toggle it; a player maps priority onto moq-lite's subscription
 priorities and unsubscribes a toggled-off child. m3: moq-dev/studio is the
 named consumer, and its side sits in its m2.
+
+Decided 2026-12-06 (maintainer, `/quest-import` of [moq-dev/moq#10930](https://github.com/moq-dev/moq/issues/10930)): ✅ key picture placements per orientation (landscape/portrait) matching the picked video rendition's aspect, with picture rendering falling back to the main rendition alone when no placement exists for that orientation while keeping unmuted child audio subscribed and mixed (rejected: keying placements by explicit video rendition name or arbitrary aspect shape). Child sound is independent of canvas orientation, so portrait viewers keep the composed sound from the one shared audio track without duplicating audio tracks or breaking single-canvas compositions.
+
+## Closes
+
+- [#10930](https://github.com/moq-dev/moq/issues/10930)

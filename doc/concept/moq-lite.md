@@ -15,7 +15,10 @@ implement in an afternoon. The wire spec is
 Rust and TypeScript speak moq-lite 01 through 07 and moq-transport drafts 18
 through 22. Clients offer `moq-lite-07` first and fall back to older versions.
 moq-lite 07 is the version that carries
-[publisher identities](#publisher-identities).
+[publisher identities](#publisher-identities). moq-lite 08 is in progress as
+`moq-lite-08-wip`, offered only where a peer names it; its wire can change
+between any two builds, so pin it only between peers built from the same
+source.
 
 ## Terminology
 
@@ -244,7 +247,9 @@ expires; under public rules or a client certificate it refuses them as
 
 A subscription or fetch that loses access resets with the `UNAUTHORIZED` stream
 code and the session stays up. A client that publishes outside its grant closes
-the session with `UNAUTHORIZED`, naming the path. A session whose last
+the session with `UNAUTHORIZED`, naming the path. A relay dialing another
+relay instead leaves that broadcast off the link and sends the rest, since
+its origin holds every publisher's broadcasts. A session whose last
 credential expires closes with `EXPIRED_AUTH_TOKEN` instead: refresh the token
 and reconnect, rather than treating the credential as invalid. Older versions
 and moq-transport have no grant; the URL token keeps working everywhere. On

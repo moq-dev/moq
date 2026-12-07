@@ -27,6 +27,11 @@ name: Nightly
 # exception: deterministic and seconds long, so `just ci` gates every diff that
 # can move them, and the `gate` job below reruns them over every package.
 #
+# `video-quality` scores OpenH264's encodes and transcodes of the video corpus with
+# VMAF, about five CPU-minutes over a few hundred megabytes of clips, which no merge
+# gate should carry; its pop metric and grade are unit-tested on every diff touching
+# test/video-quality/.
+#
 # `Mesh replay` runs real relays meshed over shaped links through link reopens, a
 # crash, and a roll between the newest release and this commit, about ten minutes a
 # cell. It reports what each fault cost rather than gating on it, so it belongs where
@@ -41,6 +46,11 @@ name: Nightly
 # timestamp arithmetic (rs/moq-net/src/model/time.rs, src/lite/group.rs), about a
 # minute. A proof only fails on a change to the code it covers, which review checks
 # (see rs/kio/verify/README.md and rs/moq-net/verify-verus/README.md).
+#
+# `kani` proves moq-net's Kani harnesses (the varint codecs, the decoder's bounds, the
+# lite size prefix and timestamp deltas, and the `varint` fuzz body) for every input up
+# to each harness's bound, a few minutes. Like the Verus proofs, one only fails on a
+# change to the code it covers, and only this job compiles them.
 #
 # `quic-interop` runs kuic against other QUIC stacks through the QUIC
 # Interop Runner, an hour of simulated links per peer, which only a kuic
@@ -325,7 +335,7 @@ jobs:
   # Explicit Pages deployment works with GITHUB_TOKEN; a branch push alone does not.
   benchmark-site:
     name: Benchmark site
-    needs: [nightly, sizes]
+    needs: [nightly, sizes, video-quality]
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
@@ -446,7 +456,8 @@ jobs:
         # `rs render-sw` renders through wgpu on Mesa's software Vulkan driver.
         # `test qmux` runs js/qmux against the in-tree Rust qmux, per draft.
         # `rs v4l2` streams moq-video V4L2 capture from the kernel's vivid
-        # virtual camera, a module load no pull request job should make.
+        # virtual camera and reloads it under a camera watch, module loads no
+        # pull request job should make.
         # `js worklet-matrix` loads `?worklet` output through the bundlers pinned in test/worklet.
         # `rs sweep` runs kio's suite under its adversarial sim schedules with the lost-wakeup probe.
         # `test steady` runs one passthrough broadcast at 60 groups/s for 15 minutes over lite-07,
@@ -605,6 +616,24 @@ jobs:
       - name: Prove
         run: nix develop .#verus --command just rs verify
 
+  kani:
+    name: Kani proofs
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/nix
+      # Pinned: a Kani release changes what its codegen accepts.
+      - name: Install Kani
+        run: |
+          cargo install --locked kani-verifier --version 0.68.0
+          cargo kani setup
+      - name: Prove
+        run: nix develop --command just rs kani
+
   # Media QA with a Firefox player against a Chromium fixture. The Chromium
   # player already runs in interop.yml, nightly. WebKit has
   # engine defects this cannot pass; see test/interop/README.md.
@@ -735,6 +764,86 @@ jobs:
           name: audio-quality-run
           path: ${{ runner.temp }}/moq-test-runs/
           retention-days: 7
+          if-no-files-found: ignore
+
+  # Encodes and transcodes the video corpus through OpenH264, scores every frame with
+  # VMAF, and grades each row against test/video-quality/budgets.json. Its scores join
+  # the benchmark table as the `bench-video-quality` source, and its per-frame reports
+  # and plots are kept as the `video-quality-run` artifact.
+  video-quality:
+    name: Video quality
+    runs-on: ubuntu-24.04-arm
+    # The private corpus's read key lives in the `corpus` Environment, which admits only
+    # `main`, so a dispatch on any other branch gets no key and leaves the private clips
+    # out. A job names one Environment, so this one reads the Rust cache without writing it.
+    environment: ${{ github.ref == 'refs/heads/main' && 'corpus' || '' }}
+    # About five CPU-minutes of encoding and scoring, plus the example built from source.
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/nix
+      - name: Rust cache
+        id: setup
+        uses: ./.github/actions/rust-cache
+        with:
+          access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
+          write: false
+      # Proves the Environment's key reads the private bucket, whether or not a private
+      # clip is listed yet.
+      - name: Read the private corpus
+        if: ${{ github.ref == 'refs/heads/main' }}
+        run: nix develop --command just test video-quality --probe
+        env:
+          CORPUS_R2_ACCESS_KEY_ID: ${{ secrets.CORPUS_R2_ACCESS_KEY_ID }}
+          CORPUS_R2_SECRET_ACCESS_KEY: ${{ secrets.CORPUS_R2_SECRET_ACCESS_KEY }}
+      - name: Video quality
+        id: workload
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: |
+          nix develop --command just test video-quality --enforce --host ubuntu-24.04-arm \
+            --report target/bench/video-quality ${PRIVATE:+"$PRIVATE"}
+        shell: bash -leo pipefail {0}
+        env:
+          PRIVATE: ${{ github.ref != 'refs/heads/main' && '--no-private' || '' }}
+          CORPUS_R2_ACCESS_KEY_ID: ${{ secrets.CORPUS_R2_ACCESS_KEY_ID }}
+          CORPUS_R2_SECRET_ACCESS_KEY: ${{ secrets.CORPUS_R2_SECRET_ACCESS_KEY }}
+          # Somewhere upload-artifact can reach; the harness default is the checkout's .tmp/.
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+          # A passing run is kept too: budgets.json is measured from these nights.
+          HARNESS_KEEP: 1
+      # The benchmark table records tonight's rows even when a budget breach fails the job.
+      - name: Convert video quality for the benchmark table
+        id: quality-table
+        if: ${{ !cancelled() && hashFiles('target/bench/video-quality/rows.json') != '' }}
+        run: nix develop --command just gh benchmark-report video-quality target/bench/video-quality target/bench/video-quality/report.json
+      - name: Record benchmark outcome
+        if: ${{ !cancelled() }}
+        run: nix develop --command just gh benchmark-report status "${{ steps.quality-table.outcome }}" target/bench/video-quality
+      - name: Preserve results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: bench-video-quality
+          path: target/bench/video-quality
+          retention-days: 45
+      # Each row's per-frame and per-GoP report and its VMAF plot. Only reports and plots:
+      # a failed run leaves its clips' raw frames behind, and a private clip's must never
+      # reach this public artifact.
+      - name: Keep the run
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: video-quality-run
+          path: |
+            ${{ runner.temp }}/moq-test-runs/**/*.json
+            ${{ runner.temp }}/moq-test-runs/**/*.svg
+            ${{ runner.temp }}/moq-test-runs/**/*.md
+            ${{ runner.temp }}/moq-test-runs/**/*.log
+          retention-days: 45
           if-no-files-found: ignore
 
   # Every release workflow, run against main with publishing skipped: the
@@ -938,7 +1047,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [lite, announce, ietf, varint, path, ingest, request, session_lite, session_ietf, packet, params, streamid, streams, frame, connection, fmp4, mkv, ts, flv, cmaf, annexb, catalog, mp4_repair, sock_cmsg, uring_cmsg, qmux, token, jwk, archive, loc]
+        target: [lite, announce, ietf, varint, path, ingest, request, session_lite, session_ietf, packet, params, streamid, streams, frame, connection, endpoint, mux_wire, fmp4, mkv, ts, flv, cmaf, annexb, catalog, mp4_repair, sock_cmsg, uring_cmsg, qmux, token, jwk, archive, loc]
         # A whole session runs at 50 to 90 inputs a second, and its coverage still climbs
         # after five minutes, so it gets fifteen.
         include:

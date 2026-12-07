@@ -158,13 +158,14 @@ regenerates the repository metadata, signs it, and uploads the diff.
 PRs land through GitHub's merge queue, one at a time, squashed on `main` and
 as merge commits on `release`. Each
 `merge_group` build runs `just ci "$BASE"` against the group's base on the
-self-hosted runners `nixos-moq-ci` and `nixos-moq-ci2` (label `moq-queue`, with
-their local caches and `/dev/kvm`), without secrets beyond the read-only job
+self-hosted `public` runners (labels `self-hosted` and `public`, with their
+local caches, `perf`, and `/dev/kvm`), without secrets beyond the read-only job
 token (a `release` group's API diff lists release assets with it), and read-only
-(`.github/workflows/queue.yml`, which calls main's `queue-build.yml`). Once
-kixel-ai/dotfiles registers them in moq-dev's `moq-queue` runner group, which
-admits only moq-dev/moq, and only `queue-build.yml` at `refs/heads/main`, no
-other workflow, a fork's included, reaches them. The `main` and `release`
+(`.github/workflows/queue.yml`, which calls main's `queue-build.yml`). The
+`public` runner group admits only allowlisted workflows (kixel-ai/dotfiles
+`nixos/modules/ci-public-workflows.nix`), this repository's `queue-build.yml`
+at `refs/heads/main` among them, so no workflow outside that list, a fork's
+included, reaches them. The `main` and `release`
 rulesets require the `Merge queue / CI` context, the build's own (which
 `queue-pr.yml` reports skipped on PRs), and the merge queue, so only the queue
 (or the administrator bypass) lands on either branch. A `release` group runs
@@ -569,14 +570,14 @@ release in flight between steps 3 and 5.
 
 ## Bootstrapping the video corpus
 
-The nightly video-quality job, which [the harness
-quest](../quest/m3/video-quality/harness.md) adds, reads its clips from two
-buckets.
+The nightly video-quality job ([`test/video-quality`](../test/video-quality/README.md))
+reads its clips from two buckets.
 `corpus-moq-dev` holds open clips and is public at `corpus.moq.dev`.
 `corpus-private-moq-dev` holds clips that cannot be redistributed. It has no
 custom domain and its r2.dev URL is off, since R2's public access exposes a
 whole bucket. The harness's manifest records each object's sha256, so a
-replaced clip fails the run. Uploading clips is a maintainer action.
+replaced clip fails the run. Uploading clips is a maintainer action; the
+harness README's "Adding an open clip" has the commands.
 
 The private bucket's read key lives in the `corpus` Environment, deployable
 from `main` only. A dispatched run uses the workflow file from the branch it

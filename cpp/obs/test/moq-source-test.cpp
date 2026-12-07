@@ -1574,7 +1574,7 @@ int main()
 		flac_audio.codec = "flac";
 		flac_audio.bitrate = 6000000;
 		catalog.audio.emplace("flac", flac_audio);
-		// HE-AAC: moq-ffi takes any AAC, but moq-audio decodes only AAC-LC.
+		// HE-AAC by name with no AudioSpecificConfig, which no decoder opens.
 		auto he_aac_audio = audio;
 		he_aac_audio.codec = "mp4a.40.5";
 		he_aac_audio.description.reset();
@@ -1585,23 +1585,24 @@ int main()
 		malformed_audio.description = std::vector<uint8_t>{};
 		malformed_audio.bitrate = 5600000;
 		catalog.audio.emplace("malformed", malformed_audio);
-		// AAC-LC by name, but its description declares SBR, which moq-audio refuses.
-		auto sbr_audio = audio;
-		sbr_audio.codec = "mp4a.40.2";
-		sbr_audio.description = std::vector<uint8_t>{0x12, 0x10, 0x56, 0xe5, 0x98};
-		sbr_audio.bitrate = 5400000;
-		catalog.audio.emplace("sbr", sbr_audio);
+		// AAC-LC by name, but its description declares AAC Main, which moq-audio refuses.
+		auto main_aac_audio = audio;
+		main_aac_audio.codec = "mp4a.40.2";
+		main_aac_audio.description = std::vector<uint8_t>{0x09, 0x90};
+		main_aac_audio.bitrate = 5400000;
+		catalog.audio.emplace("main-aac", main_aac_audio);
 		// Two bytes can still be malformed: this ASC promises a missing explicit sample rate.
 		auto truncated_aac_audio = audio;
 		truncated_aac_audio.codec = "mp4a.40.2";
 		truncated_aac_audio.description = std::vector<uint8_t>{0x17, 0x90};
 		truncated_aac_audio.bitrate = 5450000;
 		catalog.audio.emplace("truncated-aac", truncated_aac_audio);
-		// 5.1 AAC-LC: OBS has the layout, but moq-audio decodes AAC only in mono or stereo.
+		// Seven-channel AAC-LC: OBS places it on 7.1, but with no description and no
+		// channelConfiguration for seven channels, no decoder opens it.
 		auto surround_aac_audio = audio;
 		surround_aac_audio.codec = "mp4a.40.2";
 		surround_aac_audio.description.reset();
-		surround_aac_audio.channel_count = 6;
+		surround_aac_audio.channel_count = 7;
 		surround_aac_audio.bitrate = 5200000;
 		catalog.audio.emplace("surround-aac", surround_aac_audio);
 		auto unplaceable_audio = audio;

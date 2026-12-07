@@ -154,6 +154,8 @@
             glib
             libressl
             ffmpeg
+            # The `vmaf` CLI that scores test/video-quality's frames; it reads Y4M itself.
+            libvmaf
             # moq-video's `vpx` feature (VP8/VP9 software decode): libvpx-native-sys
             # finds it through pkg-config, and `VPX_STATIC` below links the archive
             # so nothing built here needs libvpx.so at runtime.

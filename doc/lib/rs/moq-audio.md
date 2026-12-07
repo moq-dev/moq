@@ -15,9 +15,9 @@ capture or playback is enabled.
 
 | Module | Does |
 | --- | --- |
-| `capture` | Microphones via CoreAudio, WASAPI, ALSA (and PipeWire/PulseAudio hosts), plus macOS system audio |
+| `capture` | Microphones via CoreAudio, WASAPI, ALSA (and PipeWire/PulseAudio hosts), plus system audio on macOS and Windows and one application's audio on Windows |
 | `encode` | PCM to Opus (mono or stereo, tuned for voice or music) or raw PCM |
-| `decode` | Opus (up to 7.1), PCM, and AAC-LC (mono or stereo) back to PCM, resampled to the rate you want |
+| `decode` | Opus (up to 7.1), PCM, and AAC-LC (mono or stereo) back to PCM, resampled to the rate you want; on Windows also HE-AAC v1 and v2 that the AudioSpecificConfig signals and multichannel AAC-LC, through Media Foundation (Windows N needs the Media Feature Pack for these; mono and stereo AAC-LC always decodes in software) |
 | `playback` | One output device mixing every track in a call, with click-free volume ramps, each track's received audio stretched onto the caller's clock (`Sink::due`) |
 | `aec` | Acoustic echo cancellation (a port of WebRTC's) for caller-supplied PCM or the built-in devices |
 | `bus` | Routes sources into several mixes, each with its own meter and mix-minus, advanced on the caller's clock |

@@ -141,7 +141,7 @@ pub enum moq_protocol_kind {
 	MOQ_PROTOCOL_KIND_UNSUPPORTED = 29,
 	/// A control request took too long to be answered; the stream counterpart to `TIMEOUT`.
 	MOQ_PROTOCOL_KIND_CONTROL_TIMEOUT = 30,
-	/// A group could not make room for a write, even by shedding its front, and was aborted.
+	/// A peer aborted a group it could not make room for.
 	MOQ_PROTOCOL_KIND_GROUP_TOO_LARGE = 31,
 	/// The publisher declared that no group will ever exist at these starts.
 	MOQ_PROTOCOL_KIND_SKIP = 32,

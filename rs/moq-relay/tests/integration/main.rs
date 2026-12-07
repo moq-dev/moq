@@ -27,6 +27,8 @@ mod drain;
 mod drain_dialed;
 mod embed;
 #[cfg(feature = "test-support")]
+mod federation;
+#[cfg(feature = "test-support")]
 mod goaway_cluster;
 mod handoff;
 mod hidden_cluster;
