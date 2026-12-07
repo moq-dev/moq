@@ -248,6 +248,12 @@ pub(crate) type Prober = dyn Fn(crate::connect::Addr) -> std::pin::Pin<Box<dyn F
 	+ Sync;
 
 impl Client {
+	/// Build a client from its config, binding the QUIC socket up front.
+	#[deprecated(note = "use `client::Config::init`")]
+	pub fn new(config: Config) -> crate::Result<Self> {
+		config.init()
+	}
+
 	/// Publish the given origin to every session this client opens.
 	pub fn with_publisher(mut self, publish: impl moq_net::Consume<moq_net::origin::Consumer>) -> Self {
 		self.moq = self.moq.with_publisher(publish);

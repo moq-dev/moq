@@ -15,14 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `server::Request::poll_expired` and `expired` resolve once the handshake deadline passes, having closed the session with the timeout code, so a caller races admission against them.
 
-### Changed
+- `server::Request::link`, the session's `server::Link`.
 
-- `server::Request::link` returns the session's `server::Link`, replacing `remote_addr`, `local_addr`, `server_name`, and `alpn`: read `link().remote`, `link().local`, `link().server_name`, and `link().alpn` instead.
+### Deprecated
 
-### Removed
-
+- `server::Request::remote_addr`, `local_addr`, `server_name`, and `alpn`: read `link().remote`, `link().local`, `link().server_name`, and `link().alpn` instead.
 - `Client::new` and `Server::new`; build them with `client::Config::init` and `server::Config::init`.
-- The warning that a zero `connect.backoff.max` or `connect.backoff.timeout` no longer turns its bound off. Zero has meant zero since 0.22, and `none` turns a bound off.
 
 ## [0.19.38](https://github.com/moq-dev/moq/compare/moq-tokio-v0.19.37...moq-tokio-v0.19.38) - 2026-11-23
 

@@ -276,6 +276,12 @@ pub struct Server {
 }
 
 impl Server {
+	/// Build a server from its config, binding the QUIC socket up front.
+	#[deprecated(note = "use `server::Config::init`")]
+	pub fn new(config: Config) -> crate::Result<Self> {
+		config.init()
+	}
+
 	/// [`Config::init`], for a caller that opens only some of the config's listeners.
 	pub(crate) fn build(config: Config, parts: Parts) -> crate::Result<Self> {
 		let Config {
@@ -1562,6 +1568,30 @@ impl Request {
 	/// The addresses, SNI, and negotiated protocol the transport could see.
 	pub fn link(&self) -> &Link {
 		&self.incoming.link
+	}
+
+	/// The peer's socket address, when the transport has one.
+	#[deprecated(note = "use `link().remote`")]
+	pub fn remote_addr(&self) -> Option<net::SocketAddr> {
+		self.link().remote
+	}
+
+	/// The address the session arrived on, when the transport has one.
+	#[deprecated(note = "use `link().local`")]
+	pub fn local_addr(&self) -> Option<net::SocketAddr> {
+		self.link().local
+	}
+
+	/// The SNI the client presented, when the transport carried TLS.
+	#[deprecated(note = "use `link().server_name`")]
+	pub fn server_name(&self) -> Option<&str> {
+		self.link().server_name.as_deref()
+	}
+
+	/// The negotiated application protocol.
+	#[deprecated(note = "use `link().alpn`")]
+	pub fn alpn(&self) -> Option<&str> {
+		self.link().alpn.as_deref()
 	}
 
 	/// The single direction the client advertised in its SETUP, or `None` for a
