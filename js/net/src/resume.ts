@@ -284,6 +284,8 @@ class Route {
 	staged?: Source;
 	/** Bumped on every change above, waking parked reads. */
 	readonly changed = new Signal(0);
+	/** Bumped whenever a reader's preferences change, which may move the readers' budget. */
+	readonly preferences = new Signal(0);
 	readonly readers = new Set<Reader>();
 	/** What any copy of the track declared skipped, which outlives that copy. */
 	readonly skips = new Skips();
@@ -654,7 +656,10 @@ class Reader implements ResumeSource {
 		this.#bounded = shell.cursor.peek();
 		route.readers.add(this);
 		this.#dispose.push(
-			shell.subscription.subscribe(() => this.#follow()),
+			shell.subscription.subscribe(() => {
+				this.#follow();
+				route.preferences.update((n) => n + 1);
+			}),
 			shell.cursor.subscribe(() => this.#follow()),
 		);
 		// A fork starts on its parent's newest copy, at that copy's generation: the copy keeps its
@@ -4119,6 +4124,8 @@ export class Front {
 		};
 		watch.wake = check;
 		disposes.push(route.changed.subscribe(check));
+		// The readers' budget, judged as it stands, moves with their edits.
+		disposes.push(route.preferences.subscribe(() => standby.wake()));
 		if (this.#alternates) disposes.push(this.#alternates.routes.subscribe(check));
 		try {
 			return await verdict;
@@ -4587,6 +4594,7 @@ class FrontConsumer extends broadcast.Consumer {
 			subscribe: (name, options) => front.subscribe(name, options),
 			resolveTrackInfo: (name, hold) => front.resolveTrackInfo(name, hold),
 			largest: (name, timescale) => front.largest(name, false, timescale),
+			cached: (name) => front.cached(name),
 			fetchGroup: (name, key, options) => front.fetchGroup(name, key, options),
 		};
 		// Each route's source decides which copy a metadata reader gets; the front keeps the two

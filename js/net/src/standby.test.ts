@@ -32,6 +32,17 @@ function manual(): Manual {
 	return clock;
 }
 
+/** Run `standby` against `copy`, reading its verdict so far. */
+function judge(standby: Standby, copy: () => track.Producer | undefined): () => Verdict | undefined | "pending" {
+	let verdict: Verdict | undefined | "pending" = "pending";
+	void standby
+		.verdict(copy, () => BUDGET)
+		.then((v) => {
+			verdict = v;
+		});
+	return () => verdict;
+}
+
 /** One route's copy of the track and the groups it is writing. */
 class Copy {
 	readonly broadcast = new BroadcastProducer();
@@ -67,15 +78,7 @@ function fixture(patience: number) {
 	const feed = alternate.broadcast.consume().meta("video").subscribe(live(BUDGET));
 	const standby = new Standby(feed, BUDGET, patience);
 	cleanups.push(() => standby.close());
-	let verdict: Verdict | undefined | "pending" = "pending";
-	void standby
-		.verdict(
-			() => copy.track,
-			() => BUDGET,
-		)
-		.then((v) => {
-			verdict = v;
-		});
+	const verdict = judge(standby, () => copy.track);
 	return {
 		clock,
 		alternate,
@@ -84,7 +87,7 @@ function fixture(patience: number) {
 		at: async (millis: number) => {
 			await clock.advance(Duration.millis(millis).saturatingSub(clock.now().since(Instant.ZERO)));
 			await yieldNow();
-			return verdict;
+			return verdict();
 		},
 	};
 }
@@ -133,23 +136,14 @@ test("silence on both routes reports quiet after its doubled patience", async ()
 test("a standby without a feed reports quiet however the copy progresses", async () => {
 	const clock = manual();
 	const copy = new Copy();
-	const standby = new Standby(undefined, BUDGET, 0);
-	let verdict: Verdict | undefined | "pending" = "pending";
-	void standby
-		.verdict(
-			() => copy.track,
-			() => BUDGET,
-		)
-		.then((v) => {
-			verdict = v;
-		});
+	const verdict = judge(new Standby(undefined, BUDGET, 0), () => copy.track);
 	for (let tick = 0n; tick < 19n; tick++) {
 		copy.write((tick / 10n) * 1_000n);
 		await clock.advance(Duration.millis(100));
-		expect(verdict).toBe("pending");
+		expect(verdict()).toBe("pending");
 	}
 	await clock.advance(Duration.millis(100));
-	expect(verdict).toBe("quiet");
+	expect(verdict()).toBe("quiet");
 });
 
 test("before the track has a copy, every report is owed", async () => {
@@ -158,20 +152,12 @@ test("before the track has a copy, every report is owed", async () => {
 	const feed = alternate.broadcast.consume().meta("video").subscribe(live(BUDGET));
 	const standby = new Standby(feed, BUDGET, 4);
 	cleanups.push(() => standby.close());
-	let verdict: Verdict | undefined | "pending" = "pending";
-	void standby
-		.verdict(
-			() => undefined,
-			() => BUDGET,
-		)
-		.then((v) => {
-			verdict = v;
-		});
+	const verdict = judge(standby, () => undefined);
 	alternate.write(0n);
 	await clock.advance(Duration.millis(1_999));
-	expect(verdict).toBe("pending");
+	expect(verdict()).toBe("pending");
 	await clock.advance(Duration.millis(1));
-	expect(verdict).toBe("lagged");
+	expect(verdict()).toBe("lagged");
 });
 
 test("closing a standby resolves its verdict undefined", async () => {

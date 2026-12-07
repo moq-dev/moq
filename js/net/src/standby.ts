@@ -258,6 +258,11 @@ export class Standby {
 		this.#wake?.();
 	}
 
+	/** Judge again now, as after the readers' budget moved. */
+	wake(): void {
+		this.#wake?.();
+	}
+
 	/** Close the standby's subscription; a pending {@link verdict} resolves undefined. Idempotent. */
 	close(): void {
 		if (this.#closed) return;
