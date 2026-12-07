@@ -1354,9 +1354,9 @@ impl Plan {
 	/// divide `estimate` among them.
 	fn new(registry: &kio::Consumer<Registry>, watch: &Arc<Watch>, estimate: Rate, epoch: u64) -> Self {
 		// Snapshot the registry so the tracks can be read without holding its lock.
-		let (generation, audience, claims): (u64, Option<track::Audience>, Vec<(Want, Option<track::Demand>)>) = {
+		let (generation, audience, claims) = {
 			let registry = registry.read();
-			let claims = registry
+			let claims: Vec<(Want, Option<track::Demand>)> = registry
 				.entries
 				.iter()
 				.map(|(id, entry)| {

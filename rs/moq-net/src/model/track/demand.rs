@@ -162,6 +162,8 @@ pub(crate) struct Audience(u64);
 
 impl Audience {
 	/// A connection no subscription counts for yet.
+	// Only sessions adopt an audience.
+	#[cfg(any(feature = "async", test))]
 	pub(crate) fn new() -> Self {
 		static NEXT: AtomicU64 = AtomicU64::new(0);
 		Self(NEXT.fetch_add(1, Ordering::Relaxed))
