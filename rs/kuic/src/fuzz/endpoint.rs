@@ -33,6 +33,9 @@ fn token_key() -> TokenKey {
 fn server() -> Endpoint {
 	let mut server = Plaintext::server();
 	server.token_key = Some(Arc::new(token_key()));
+	// Tokens are stamped with the host's wall time, so the Retry token a seed run issued must
+	// outlive every later replay of it.
+	server.retry_token_lifetime = crate::Duration::from_secs(100 * 365 * 24 * 60 * 60);
 	let mut config = endpoint::Config {
 		server: Some(server),
 		rng_seed: Some([1; 32]),
@@ -44,7 +47,8 @@ fn server() -> Endpoint {
 }
 
 /// A client dialing [`SERVER`] with zero-length connection IDs, which route the server's packets
-/// by address alone, so a seed run's packets reach a replay's connection; and its first datagram.
+/// by address alone, and a fixed Initial destination ID, which the server's parameters echo, so a
+/// seed run's packets reach and authenticate to a replay's connection; and its first datagram.
 fn client() -> (Endpoint, ConnectionHandle, Connection, Vec<u8>) {
 	let mut config = endpoint::Config {
 		rng_seed: Some([0; 32]),
@@ -52,11 +56,13 @@ fn client() -> (Endpoint, ConnectionHandle, Connection, Vec<u8>) {
 	};
 	config.cid_generator = Some(Arc::new(|| Box::new(RandomConnectionIdGenerator::new(0))));
 	let mut ep = Endpoint::new(config, true).unwrap();
+	let mut dial = Plaintext::client();
+	dial.initial_dst_cid_provider = Arc::new(|| ConnectionId::new(&[0x1d; CID_LEN]));
 	let (handle, mut conn) = ep
 		.connect(
 			Instant::ZERO,
 			Dial {
-				config: &Plaintext::client(),
+				config: &dial,
 				remote: SERVER,
 				server_name: "localhost",
 			},
@@ -219,15 +225,39 @@ mod tests {
 	use super::*;
 
 	/// The seeds reach past routing on a replay: each server datagram reaches the dialing client's
-	/// connection, and each token decodes.
+	/// connection without closing it, the Initial answering the Retry validates the client's
+	/// address, and each token decodes.
 	#[test]
 	fn seeds_replay() {
 		let seeds = seeds(&super::super::connection::datagrams());
+		let mut flight = 0;
+		let mut validated = false;
 		for seed in &seeds {
-			if matches!(seed.data[0], 1..=3) {
-				assert!(endpoint(&seed.data), "mode {} seed did not replay", seed.data[0]);
+			let (&mode, data) = seed.data.split_first().unwrap();
+			match mode {
+				0 => {
+					let mut buf = Vec::new();
+					if let Some(DatagramEvent::NewConnection(incoming)) =
+						server().handle(Instant::ZERO, received(CLIENT, data), &mut buf)
+					{
+						validated |= incoming.remote_address_validated();
+					}
+				}
+				1 => {
+					let (mut ep, _, mut conn, _) = client();
+					let Some(DatagramEvent::ConnectionEvent(_, event)) =
+						ep.handle(Instant::ZERO, received(SERVER, data), &mut Vec::new())
+					else {
+						panic!("a server datagram reached no connection");
+					};
+					conn.handle_event(event);
+					assert!(conn.error().is_none(), "the client refused a seed: {:?}", conn.error());
+					flight += 1;
+				}
+				_ => assert!(endpoint(&seed.data), "a mode {mode} seed did not decode"),
 			}
 		}
-		assert!(seeds.iter().filter(|seed| seed.data[0] == 1).count() >= 2);
+		assert!(flight >= 2, "the Retry and the server's first flight");
+		assert!(validated, "no Initial carried a valid Retry token");
 	}
 }
