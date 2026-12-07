@@ -14,12 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `transport::SETUP_RECEIVE_WINDOW`, the connection credit a server offers before it admits a session: enough for the SETUP and one in-band AUTH.
 - `Server::with_allocator`, the accepting mirror of `Client::with_allocator`: every session the server accepts reserves into one `bandwidth::Allocator` and probes for the sum, instead of each starting an empty registry.
 - `Reconnect::handover` hands the live session over to a successor, such as to present renewed tokens, while the old one serves as the predecessor. Calls during a dial, while a predecessor drains, or before a pending peer GOAWAY is acted on are held, and a session younger than `Backoff::healthy` leaves at once but dials its successor after the backoff's delay.
-- `Session::poll_synced` (and `synced`) is ready once the session holds its peer's initial announcements of every prefix it asked about.
+- `Session::poll_synced` (and `synced`) is ready once the session holds its peer's initial announcements of every prefix it asked about. On moq-lite-03/04 and moq-transport without MoQ Active Count, which mark no boundary, it is ready once each request is accepted, or sent when nothing answers; it is also ready once the session is gone, delivered or not.
 
 ### Changed
 
 - **Breaking:** `Reconnect::predecessor` returns the deadline as `Option<Instant>`: a handover this side starts (leaving the fallback, or `Reconnect::handover`) has no deadline until its successor is established, and `goaway.handover` counts from then.
-- A predecessor closes once it carries nothing and its successor has synced its peer's announcements, rather than as soon as the successor is established, so a broadcast on both sessions never reads as gone between them.
+- A predecessor closes once it carries nothing and its successor has synced its peer's announcements, rather than as soon as the successor is established, so a broadcast on both sessions no longer reads as gone between them before the handover window ends.
 
 ### Fixed
 

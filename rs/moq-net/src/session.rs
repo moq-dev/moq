@@ -555,11 +555,12 @@ impl Session {
 	/// Ready once the session has delivered the initial announcements of every prefix it
 	/// asked its peer about, and pending again while it asks about a new one.
 	///
-	/// Ready at once while it asks about nothing, as a session with no subscribe origin, and
-	/// once it closes. A version that marks no boundary (moq-lite-03/04, and moq-transport
-	/// without MoQ Active Count) is ready once the peer accepts each request, or once it is sent
-	/// when nothing answers, the same bound the origin's announce consumers sync on. A session
-	/// replacing another serves the same routes once this is ready, so the old one can close.
+	/// Ready at once while it asks about nothing, as a session with no subscribe origin, and once
+	/// the session and every snapshot it took are released, delivered or not. A version that marks
+	/// no boundary (moq-lite-03/04, and moq-transport without MoQ Active Count) is ready once the
+	/// peer accepts each request, or once it is sent when nothing answers, the same bound the
+	/// origin's announce consumers sync on. A session replacing another serves the same routes once
+	/// this is ready, so the old one can close.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_synced(&self, waiter: &kio::Waiter) -> Poll<()> {
 		match self.synced.poll(waiter, |count| match **count {

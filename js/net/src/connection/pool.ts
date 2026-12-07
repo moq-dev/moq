@@ -492,19 +492,21 @@ export class Connection {
 	}
 
 	/**
-	 * Move to a fresh session without a gap, as after renewing a credential the live session
-	 * cannot carry: dial a successor, signing fresh tokens through {@link Dials}, while the live
-	 * session serves on as its predecessor. Its routes rank as draining here, and at a peer that
-	 * hears our GOAWAY (moq-lite-04 and newer; the IETF layer sends none), so readers move to the
-	 * successor's as they land. It closes once it carries nothing and the successor has synced
-	 * its announcements, or once its handover window (`goaway.handover`) passes after the
-	 * successor serves. `status` stays `connected` throughout; a successor's failed dials show
-	 * on `failure` and retry on the backoff while the predecessor serves. A call during a dial
-	 * hands over once that dial's session serves, a call while a predecessor still drains once
-	 * it is gone, and calls coalesce until then. With neither a session nor a dial under way it
-	 * does nothing, since the next dial signs fresh tokens anyway. A session younger than the
-	 * backoff's healthy bar is left at once, but its successor dials after the backoff's next
-	 * delay, so repeated calls cannot spin the dials.
+	 * Move to a fresh session without a gap, as after renewing a credential the live session cannot
+	 * carry: dial a successor, signing fresh tokens through {@link Dials}, while the live session
+	 * serves on as its predecessor. Its routes rank as draining here, and at a peer that hears our
+	 * GOAWAY (moq-lite-04 and newer; the IETF layer sends none), so readers move to the successor's
+	 * as they land. Only moq-lite-07 and newer name a broadcast the same on both sessions; on older
+	 * versions and moq-transport each session names it afresh, so a reader stays on the predecessor
+	 * and ends with it. It closes once it carries nothing and the successor has synced its
+	 * announcements, or once its handover window (`goaway.handover`) passes after the successor
+	 * serves. `status` stays `connected` throughout; a successor's failed dials show on `failure`
+	 * and retry on the backoff while the predecessor serves. A call during a dial hands over once
+	 * that dial's session serves, a call while a predecessor still drains once it is gone, and
+	 * calls coalesce until then; any dial that signs fresh tokens meets every call made before it.
+	 * With neither a session nor a dial under way it does nothing, since the next dial signs fresh
+	 * tokens anyway. A session younger than the backoff's healthy bar is left at once, but its
+	 * successor dials after the backoff's next delay, so repeated calls cannot spin the dials.
 	 *
 	 * @throws On a handle that shares its connection with others, whose subscriptions it would
 	 * end: pass `share: false`, or any option that makes the connection private.

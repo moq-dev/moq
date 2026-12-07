@@ -1048,8 +1048,10 @@ export class Reload {
 	#retireSynced(draining: Draining, successor: Session): void {
 		draining.unsettle?.();
 		const check = () => {
-			// A successor that closed hands serving back, so only one still serving retires it.
+			// A successor that closed hands serving back, so only one still serving retires it. Its
+			// close settles before the reconnect loop hands serving back, so it is read too.
 			if (this.#draining !== draining || this.established.peek() !== successor) return;
+			if (successor.closed.peek() !== undefined) return;
 			if (!draining.connection.idle.peek() || !successor.synced.peek()) return;
 			console.debug("old session carries nothing and its replacement has synced; closing");
 			this.#endDraining();

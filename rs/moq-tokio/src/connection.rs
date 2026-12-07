@@ -1352,19 +1352,22 @@ impl Connection {
 	/// session keeps serving as its predecessor, its routes ranked as draining here and at the
 	/// peer. [`Monitor`] reports [`Phase::Migrating`] and then [`Phase::Connected`], as a GOAWAY
 	/// migration does, and the successor's failed dials report on [`Monitor::failure`] while the
-	/// predecessor serves. Readers move to the successor's routes as they land, and the
+	/// predecessor serves. Readers move to the successor's routes as they land, on moq-lite-07 and
+	/// newer, which name a broadcast the same on both sessions; on older versions and moq-transport
+	/// each session names it afresh, so a reader stays on the predecessor and ends with it. The
 	/// predecessor closes once it carries nothing and the successor has synced its peer's
 	/// announcements, or at the [handover cap](Handover::handover), counted from the successor's
 	/// connect.
 	///
 	/// During a dial (the first, a reconnect, or a successor), it hands over once that dial's
 	/// session is established, and while a predecessor still drains, once it is gone; repeated
-	/// calls until then make one handover. With neither a session nor a dial, as while backing
-	/// off, the next dial takes the latest tokens anyway, so it does nothing, as it does when
-	/// connecting once. A session younger than [`Backoff::healthy`] still leaves at once, but
-	/// its successor dials after the backoff's next delay, so repeated calls cannot spin-dial.
-	/// Hand over client sessions, not relay mesh links, whose peer names this node draining.
-	/// See [`moq_net::Reconnect::handover`].
+	/// calls until then make one handover, and any dial that takes the latest tokens meets every
+	/// call made before it. With neither a session nor a dial, as while backing off, the next dial
+	/// takes the latest tokens anyway, so it does nothing, as it does when connecting once. A
+	/// session younger than [`Backoff::healthy`] still leaves at once, but its successor dials
+	/// after the backoff's next delay, so repeated calls cannot spin-dial. Hand over client
+	/// sessions, not relay mesh links, whose peer names this node draining. See
+	/// [`moq_net::Reconnect::handover`].
 	pub fn handover(&self) {
 		if let Ok(mut count) = self.task.handovers.write() {
 			*count += 1;

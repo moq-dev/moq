@@ -934,19 +934,21 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 	/// The session sends its own GOAWAY naming no URI and keeps serving as the
 	/// [`predecessor`](Self::predecessor), its routes ranked as draining at both ends, while the
 	/// next poll dials the successor with the latest tokens, or with [`Dials`] asks for them,
-	/// queuing [`Action::Migrating`]. Readers move to the successor's routes as they land, and
-	/// the predecessor closes once it carries nothing and the successor has synced, or when
-	/// its handover ([`Config::goaway`]) ends, counted from the successor's establishment. A
-	/// successor that fails retries on the [`Backoff`] while the predecessor serves, until the
+	/// queuing [`Action::Migrating`]. Readers move to the successor's routes as they land, on
+	/// moq-lite-07 and newer, which name a broadcast the same on both sessions; on older versions
+	/// and moq-transport each session names it afresh, so a reader stays on the predecessor and
+	/// ends with it. The predecessor closes once it carries nothing and the successor has synced,
+	/// or when its handover ([`Config::goaway`]) ends, counted from the successor's establishment.
+	/// A successor that fails retries on the [`Backoff`] while the predecessor serves, until the
 	/// predecessor itself ends. A redirect the predecessor's peer sends meanwhile is followed.
 	///
-	/// During a dial, the first, a reconnect, or a successor, the handover happens once that
-	/// dial's session is established, and while a predecessor still drains, once it is gone;
-	/// repeated calls until then make one handover. With neither a session nor a dial, as while
-	/// backing off, the next dial takes the latest tokens anyway, so this does nothing, as it
-	/// does when connecting once. A session younger than [`Backoff::healthy`] still leaves at
-	/// once, but its successor dials after the backoff's next delay, so repeated calls cannot
-	/// spin-dial.
+	/// During a dial, the first, a reconnect, or a successor, the handover happens once that dial's
+	/// session is established, and while a predecessor still drains, once it is gone; repeated
+	/// calls until then make one handover, and any dial that takes the latest tokens meets every
+	/// call made before it. With neither a session nor a dial, as while backing off, the next dial
+	/// takes the latest tokens anyway, so this does nothing, as it does when connecting once. A
+	/// session younger than [`Backoff::healthy`] still leaves at once, but its successor dials
+	/// after the backoff's next delay, so repeated calls cannot spin-dial.
 	///
 	/// The peer can't tell our GOAWAY from a shutdown, so a relay peer routing through this
 	/// node names it draining to its mesh, its successor included: hand over client sessions,
