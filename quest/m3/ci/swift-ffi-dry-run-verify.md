@@ -24,4 +24,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Backport the Swift FFI smoke fix and ship moq-ffi 0.22.1](/quest/m3/release/swift-ffi-022-patch.md) - the `0.22.0` release failure that exposed this gap
+- [Backport the Swift FFI smoke fix and ship the next 0.22.x moq-ffi patch](/quest/m1/swift-ffi-022-patch.md) - the `0.22.0` release failure that exposed this gap
