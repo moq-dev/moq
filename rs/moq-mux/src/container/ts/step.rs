@@ -49,10 +49,20 @@ const PTS_WRAP: u64 = 1 << 33;
 pub(super) struct Restart {
 	/// How the source changed.
 	pub step: Step,
-	/// The input from the step on, which this import did not read.
-	pub remainder: Bytes,
-	/// When the transport says the input holding the step was sent, for the next identity's clock.
-	pub sent: Option<kio::clock::Wall>,
+	/// The input from the step on, which this import did not read, in the chunks it came in, each
+	/// with when the transport says it was sent, for the clock of the identity that reads it.
+	pub remainder: Vec<(Bytes, Option<kio::clock::Wall>)>,
+}
+
+#[cfg(test)]
+impl Restart {
+	/// The remainder's bytes, joined.
+	pub fn rest(&self) -> Vec<u8> {
+		self.remainder
+			.iter()
+			.flat_map(|(chunk, _)| chunk.iter().copied())
+			.collect()
+	}
 }
 
 /// How the source changed, ending an import's identity.

@@ -174,11 +174,14 @@ impl Republish {
 	/// Tell the importer the input passed to the next [`decode`](Self::decode) was sent `lag` ago,
 	/// as a transport that holds it (SRT's receive latency) knows, so call it before each chunk.
 	/// Each identity's first timestamp places its clock at the send time of the input that carried
-	/// it, instead of at its arrival; an identity opened at a step uses the send time of the input
-	/// holding the step, however long the step was judged. On a clock pinned with
+	/// it, instead of at its arrival. Input held while a step is judged keeps the send time of each
+	/// chunk it came in, so the identity opened at the step starts at its own first timestamp's send
+	/// time, however long the step was judged. On a clock pinned with
 	/// [`Config::with_clock`](catalog::Config::with_clock), a send time before the clock's zero
 	/// fails the decode.
 	pub fn set_lag(&mut self, lag: std::time::Duration) {
+		// Only a host wall clock reading less than `lag` past 1970 leaves no send time. It is
+		// unset, so a placement on it would be refused and the clock start at arrival anyway.
 		self.sent = kio::clock::wall().checked_sub(lag);
 	}
 
@@ -233,9 +236,9 @@ impl Republish {
 	fn republish(&mut self, restart: super::Restart) -> Result<Republished> {
 		let mux_rate = self.identity.catalog.snapshot().ext.mpegts.mux_rate;
 		let next = self.target.open(moq_net::origin::RouteOptions::hidden(), mux_rate)?;
-		// Ahead of any input still queued, which came after the chunk the step is in.
-		if !restart.remainder.is_empty() {
-			self.held.push_front((restart.remainder, restart.sent));
+		// Ahead of any input still queued, which came after the chunks the step was judged over.
+		for chunk in restart.remainder.into_iter().rev() {
+			self.held.push_front(chunk);
 		}
 		// The finished identity ends as it drops, withdrawing its announcement.
 		let finished = std::mem::replace(&mut self.identity, next).finish(false)?;
@@ -415,17 +418,19 @@ mod tests {
 	}
 
 	/// A transport that says when each input was sent places each identity's clock at that send
-	/// time. The identity opened at a step starts at the send time of the input holding the step,
-	/// though the step was judged over later input sent at another time.
+	/// time. The identity opened at a step starts at the send time of the input carrying its first
+	/// timestamp, though the step was judged over later input sent at another time.
 	#[kio::test]
 	async fn a_switch_places_the_next_clock_at_the_send_time() {
 		let switched = shift(CLIP, |_| -SWITCH);
 		let mut found = open();
 		assert!(found.decode(CLIP).unwrap().is_none());
-		assert!(found.decode(&switched).unwrap().is_some(), "a switch");
-		// Split just past the packet the step is at, so judging it waits on the second part.
-		let held: usize = found.held.iter().map(|(chunk, _)| chunk.len()).sum();
-		let (holding, after) = switched.split_at(switched.len() - held + 188);
+		// Split at the packet that decides the step, so judging it waits on the second part.
+		let decided = switched
+			.chunks(188)
+			.position(|packet| found.decode(packet).unwrap().is_some())
+			.expect("a switch");
+		let (holding, after) = switched.split_at(decided * 188);
 
 		// The wall clock of each identity's PTS zero, with each part sent `lags[i]` ago when given.
 		let clocks = |lags: [Option<std::time::Duration>; 3]| {
@@ -445,7 +450,46 @@ mod tests {
 		assert_eq!(
 			arrived[1] - sent[1],
 			secs(40).as_micros(),
-			"the next identity starts at the send time of the input holding the step"
+			"the next identity starts at the send time of the part holding the step"
+		);
+	}
+
+	/// Input held while a step is judged keeps the send time of each chunk it came in: a later
+	/// step in a later chunk starts the identity after it at that chunk's send time.
+	#[kio::test]
+	async fn a_step_in_input_held_while_judging_keeps_its_chunks_send_time() {
+		let switched = shift(CLIP, |_| -SWITCH);
+		let mut found = open();
+		assert!(found.decode(CLIP).unwrap().is_none());
+		// Split at the packet that decides the step, so judging it waits on the second part, which
+		// goes forward to the first encoder again.
+		let decided = switched
+			.chunks(188)
+			.position(|packet| found.decode(packet).unwrap().is_some())
+			.expect("a switch");
+		let (holding, after) = switched.split_at(decided * 188);
+		let mut after = after.to_vec();
+		after.extend(CLIP);
+
+		// The wall clock of the last identity's PTS zero, with each part sent `lags[i]` ago when
+		// given.
+		let last = |lags: [Option<std::time::Duration>; 3]| {
+			let mut republish = open();
+			assert!(!decode(&mut republish, CLIP, lags[0]));
+			assert!(!decode(&mut republish, holding, lags[1]), "the step is still judged");
+			assert!(decode(&mut republish, &after, lags[2]), "back");
+			assert!(decode(&mut republish, &[], None), "forward, in the second part");
+			assert!(!decode(&mut republish, &[], None));
+			clock(&republish)
+		};
+
+		let secs = std::time::Duration::from_secs;
+		let arrived = last([None; 3]);
+		let sent = last([Some(secs(60)), Some(secs(40)), Some(secs(20))]);
+		assert_eq!(
+			arrived - sent,
+			secs(20).as_micros(),
+			"the last identity starts at the send time of the part its step is in"
 		);
 	}
 

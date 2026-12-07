@@ -531,11 +531,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 					return Ok(None);
 				}
 				super::step::Verdict::Restart(step) => {
-					// Input held while the step was judged keeps the send time it came with.
-					let (remainder, sent) = demux.remainder();
+					// Input held while the step was judged keeps each chunk's send time.
+					let remainder = demux.remainder();
 					demux.drain();
 					self.flush_batch()?;
-					return Ok(Some(super::Restart { step, remainder, sent }));
+					return Ok(Some(super::Restart { step, remainder }));
 				}
 			}
 			let Some(packet) = demux.next() else { break };
@@ -6151,7 +6151,7 @@ pub(super) mod test {
 			"{restart:?}"
 		);
 		assert!(
-			looped.ends_with(&restart.remainder) && restart.remainder.len() <= data.len(),
+			looped.ends_with(&restart.rest()) && restart.rest().len() <= data.len(),
 			"the new identity starts at the wrap"
 		);
 		let _finished = import.finish().unwrap();
@@ -8396,7 +8396,7 @@ pub(super) mod test {
 				flagged: true
 			}
 		);
-		assert_eq!(restart.remainder, after, "the new identity starts at the break");
+		assert_eq!(restart.rest(), after, "the new identity starts at the break");
 		let _finished = import.finish().unwrap();
 	}
 
@@ -9948,7 +9948,7 @@ pub(super) mod test {
 			matches!(restart.step, crate::container::ts::Step::Rewind { flagged: true, .. }),
 			"{restart:?}"
 		);
-		assert_eq!(restart.remainder, mux.out[at..]);
+		assert_eq!(restart.rest(), mux.out[at..]);
 	}
 
 	/// The same restart unflagged, as a looping playout wraps to the top of its file.
@@ -11324,7 +11324,7 @@ pub(super) mod test {
 			.decode_or_restart(&mux.out[188..])
 			.unwrap()
 			.expect("new transport stream");
-		assert_eq!(restart.remainder.as_ref(), &mux.out[188..]);
+		assert_eq!(restart.rest(), &mux.out[188..]);
 		assert!(matches!(
 			restart.step,
 			super::super::Step::Identity {

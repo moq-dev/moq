@@ -123,7 +123,7 @@ fn feed(data: &[u8], chunk: usize) -> Result<Option<(Restart, Vec<u8>)>, super::
 	let (_catalog, mut import) = open();
 	for (index, piece) in data.chunks(chunk).enumerate() {
 		if let Some(restart) = import.decode_or_restart(piece)? {
-			let mut rest = restart.remainder.to_vec();
+			let mut rest = restart.rest();
 			rest.extend(data.chunks(chunk).skip(index + 1).flatten());
 			// The identity before the step ends cleanly.
 			let _finished = import.finish().unwrap();

@@ -163,16 +163,19 @@ impl Demux {
 		self.pat.clone()
 	}
 
-	/// The input pushed but not yet framed, what [`next`](Self::next) would read on, and when the
-	/// chunk holding its first byte was sent.
-	pub fn remainder(&self) -> (Bytes, Option<kio::clock::Wall>) {
-		let at = self.position + self.off as u64;
-		let sent = self
-			.arrivals
-			.iter()
-			.find(|&&(end, ..)| end > at)
-			.and_then(|&(.., sent)| sent);
-		(Bytes::copy_from_slice(&self.scratch[self.off..]), sent)
+	/// The input pushed but not yet framed, what [`next`](Self::next) would read on, split where
+	/// the chunks it was pushed in meet, each with when it was sent.
+	pub fn remainder(&self) -> Vec<(Bytes, Option<kio::clock::Wall>)> {
+		let mut at = self.off;
+		let mut chunks = Vec::new();
+		for &(end, _, sent) in &self.arrivals {
+			let end = usize::try_from(end - self.position).expect("an offset in the pushed input");
+			if end > at {
+				chunks.push((Bytes::copy_from_slice(&self.scratch[at..end]), sent));
+				at = end;
+			}
+		}
+		chunks
 	}
 
 	/// Drop the framed input, keeping a trailing partial packet for the next push.
