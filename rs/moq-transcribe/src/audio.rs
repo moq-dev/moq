@@ -49,10 +49,10 @@ impl Source {
 	pub async fn edge(&self) -> Result<Option<u64>, Error> {
 		let mut track = self.broadcast.track(&self.track)?;
 		let largest = match track.poll_largest(&kio::Waiter::noop()) {
-			std::task::Poll::Ready(largest) => largest,
-			// An idle feed reports no largest, as a relay's copy nobody reads: join at the newest
-			// group so the source says where its audio reaches.
-			std::task::Poll::Pending => {
+			std::task::Poll::Ready(Some(largest)) => Some(largest),
+			// An idle feed reports no largest, and a copy the origin dropped reports none: join at
+			// the newest group so the source says where its audio reaches.
+			_ => {
 				let range = Range::from(Start::LATEST).with_priority(hang::catalog::PRIORITY.audio);
 				let mut subscriber = track.subscribe(Subscription::default().with_ranges([range])).await?;
 				subscriber.largest().await
@@ -105,8 +105,13 @@ pub(crate) struct Reader {
 	decoder: moq_audio::decode::Decoder,
 	channels: usize,
 	rate: u32,
+	scale: moq_net::Timescale,
 	/// Decoded chunks not yet returned, from a packet that decoded to several outputs.
 	ready: std::collections::VecDeque<Chunk>,
+	/// Source audio this read gave up on, in microseconds, which it never heard.
+	skipped: Vec<std::ops::Range<u64>>,
+	/// Where a gap still running starts: it ends where the next group read starts.
+	gap: Option<u64>,
 }
 
 impl Reader {
@@ -120,9 +125,25 @@ impl Reader {
 			container: moq_mux::catalog::hang::Wire::try_from(&source.config)?,
 			channels: decoder.layout().channels() as usize,
 			rate: decoder.sample_rate(),
+			scale: source.scale,
 			decoder,
 			ready: Default::default(),
+			skipped: Vec::new(),
+			gap: None,
 		})
+	}
+
+	/// The source audio this read skipped before `end`, in microseconds, oldest first: groups it
+	/// gave up on, which a later read may still get.
+	pub fn skipped(&self, end: u64) -> impl Iterator<Item = std::ops::Range<u64>> + '_ {
+		self.skipped.iter().cloned().chain(self.gap.map(|start| start..end))
+	}
+
+	/// A group key in microseconds.
+	fn micros(&self, key: u64) -> Result<u64, Error> {
+		Ok(moq_net::Timestamp::new(key, self.scale)?
+			.convert(hang::container::TIMESCALE)?
+			.value())
 	}
 
 	/// The sample rate it decodes at, which the backend is sent.
@@ -137,8 +158,19 @@ impl Reader {
 				return Ok(Some(chunk));
 			}
 			let Some(group) = &mut self.group else {
-				match self.groups.next_group().await? {
-					Some(group) => self.group = Some(group),
+				match self.groups.next_item().await? {
+					Some(moq_net::track::Item::Group(group)) => {
+						if let Some(start) = self.gap.take() {
+							self.skipped.push(start..self.micros(group.start)?);
+						}
+						self.group = Some(group);
+					}
+					Some(moq_net::track::Item::Gap { range, .. }) => {
+						if self.gap.is_none() {
+							self.gap = Some(self.micros(range.start)?);
+						}
+					}
+					Some(_) => {}
 					None => return Ok(None),
 				}
 				continue;

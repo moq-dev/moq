@@ -198,6 +198,51 @@ async fn a_live_subscriber_gets_one_group_per_utterance_until_it_leaves() {
 	assert_eq!(fake.opened.load(Ordering::SeqCst), 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn speech_after_a_pause_in_delivery_starts_a_new_group() {
+	let mut source = Source::new();
+	let (transcriber, output, fake) = transcriber(&source, |_| {});
+	tokio::spawn(transcriber.run());
+	transcript_entry(&output).await;
+	source.publish(5, false);
+
+	let mut subscriber = output
+		.consume()
+		.track(catalog::TRACK)
+		.unwrap()
+		.subscribe(Subscription::default().with_ranges([Range::from(Start::Live {
+			min: Some(Duration::ZERO),
+			max: Some(hang::container::MAX_AGE),
+		})]))
+		.await
+		.unwrap();
+	while fake.opened.load(Ordering::SeqCst) == 0 {
+		kio::clock::sleep(Duration::from_millis(10)).await;
+		source.publish(1, false);
+	}
+
+	// Five words end in a final segment, then the source sends nothing for a while: the backend
+	// hears no pause in audio it was never sent, so no utterance end comes.
+	let first = source.at;
+	source.publish(5, true);
+	kio::clock::sleep(Duration::from_secs(4)).await;
+	let second = source.at;
+	source.publish(5, true);
+	source.publish(12, false);
+
+	let mut group = subscriber.recv_group().await.unwrap().expect("the first utterance");
+	frames(&mut group).await;
+	assert_eq!(group.start, first);
+	let mut group = kio::clock::timeout(Duration::from_secs(10), subscriber.recv_group())
+		.await
+		.expect("a second group, not speech joining the first")
+		.unwrap()
+		.expect("the second utterance");
+	let frames = frames(&mut group).await;
+	assert_eq!(group.start, second);
+	assert_eq!(frames[0].0, second);
+}
+
 /// Subscribe live until one utterance is published, so the track holds a group: a time start
 /// on a track holding none waits for one, as moq-net places a time among the groups held.
 async fn utter_live(source: &mut Source, output: &moq_net::broadcast::Producer, fake: &fake::Backend) {

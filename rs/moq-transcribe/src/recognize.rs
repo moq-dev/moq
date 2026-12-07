@@ -137,6 +137,13 @@ impl Recognizer {
 		self.utterance.as_ref().map(|utterance| utterance.start)
 	}
 
+	/// Whether the open utterance has a segment still being revised, which a final would end.
+	pub fn revising(&self) -> bool {
+		self.utterance
+			.as_ref()
+			.is_some_and(|utterance| utterance.pending.is_some())
+	}
+
 	/// Handle one event, returning what to write.
 	pub fn event(&mut self, event: Event) -> Vec<Output> {
 		let mut out = Vec::new();

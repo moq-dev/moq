@@ -20,7 +20,7 @@ use kio::clock::Instant;
 use moq_net::track::{FillGroups, Requests};
 
 use crate::Error;
-use crate::audio::Source;
+use crate::audio::{Reader, Source};
 use crate::backend::{self, Backend, Command, Format};
 use crate::recognize::{self, Output, Recognizer};
 use crate::store::{Kept, Live, Store};
@@ -170,27 +170,41 @@ async fn session(
 	claims: &Requests,
 ) -> Result<bool, Error> {
 	let mut reader = source.live().await?;
+	// Where the session hears from is marked before the backend handshake, so a run racing it
+	// stops short of the audio it joined at.
+	let first = tokio::select! {
+		chunk = reader.next() => chunk?,
+		_ = wanted(producer, false) => return Ok(false),
+	};
+	let Some(first) = first else {
+		return Ok(true);
+	};
+	let start = first.timestamp;
+	ctx.store.set_live(Some(Live::From(start)));
+
 	let (mut sender, mut receiver) = ctx.backend.open(&Format { rate: reader.rate() }).await?;
 	let mut timeline = Timeline::new(reader.rate());
 	// A run may have heard past where this session starts: its groups start no earlier.
 	let mut recognizer = Recognizer::new(ctx.store.end(), None);
 	let mut writer = Writer::new(claims, ctx);
-	let mut start = None;
 	let mut finished = false;
 
 	let result: Result<(), Error> = async {
+		timeline.push(first.timestamp, first.len());
+		sender.send(Command::Audio(first.samples)).await?;
 		let mut idle = kio::clock::now().saturating_add(KEEPALIVE);
 		// Whether the backend was asked to finalize since it last heard audio.
-		let mut finalized = true;
+		let mut finalized = false;
 		let mut closing: Option<Instant> = None;
 		loop {
 			let deadline = closing.unwrap_or(idle);
 			tokio::select! {
 				chunk = reader.next(), if closing.is_none() => match chunk? {
 					Some(chunk) => {
-						if start.is_none() {
-							start = Some(chunk.timestamp);
-							ctx.store.set_live(Some(Live::From(chunk.timestamp)));
+						// An utterance asked to finalize ends before speech resumes, answered or not:
+						// the backend hears no pause in audio it was never sent.
+						if finalized && recognizer.open().is_some() {
+							writer.apply(recognizer.close())?;
 						}
 						timeline.push(chunk.timestamp, chunk.len());
 						sender.send(Command::Audio(chunk.samples)).await?;
@@ -220,14 +234,16 @@ async fn session(
 					if closing.is_some() {
 						return Err(Error::Backend("the session did not close".into()));
 					}
-					// Asked to finalize a whole idle period ago, and still open: no result or
-					// utterance end is coming for it, so it ends with what was heard.
-					if recognizer.open().is_some() && finalized {
-						writer.apply(recognizer.close())?;
-					}
-					let command = match recognizer.open().is_some() && !finalized {
-						true => Command::Finalize,
-						false => Command::KeepAlive,
+					// Without audio the backend hears no utterance end. An utterance still revising
+					// a segment is asked to finalize it, once; any other, or one asked already, ends
+					// with what was heard.
+					let command = match recognizer.open() {
+						Some(_) if recognizer.revising() && !finalized => Command::Finalize,
+						Some(_) => {
+							writer.apply(recognizer.close())?;
+							Command::KeepAlive
+						}
+						None => Command::KeepAlive,
 					};
 					finalized = true;
 					sender.send(command).await?;
@@ -247,10 +263,20 @@ async fn session(
 			Some(writer.finished)
 		}
 	};
-	if let (Some(start), Some(end)) = (start, heard_to) {
-		ctx.store.hear(start..end);
+	if let Some(end) = heard_to {
+		hear(&ctx.store, start..end, &reader);
 	}
 	result.map(|()| finished)
+}
+
+/// Count `span` as heard, but for the audio `reader` skipped, which a later run may still get.
+fn hear(store: &Store, span: Range<u64>, reader: &Reader) {
+	let mut at = span.start;
+	for skipped in reader.skipped(span.end) {
+		store.hear(at..skipped.start.min(span.end));
+		at = at.max(skipped.end);
+	}
+	store.hear(at..span.end);
 }
 
 /// The fetch path: serve each fill as it arrives.
@@ -323,18 +349,11 @@ fn ceiling(ctx: &Context, time: u64, edge: u64) -> Option<Option<u64>> {
 async fn time_start(ctx: &Context, source: &Source, claims: &Requests, fill: &FillGroups) -> Result<(), Error> {
 	let time = fill.start().group;
 	let floor = fill.floor();
-	let heard = ctx.store.heard(time);
-	// A group ending at or before the time still answers it, once a run heard on to the time:
-	// the reader starts at its end.
-	if let Some((key, kept)) = ctx
-		.store
-		.newest(floor..=time)
-		.filter(|(_, kept)| kept.end > time || heard)
-	{
+	if let Some((key, kept)) = answer(ctx, floor, time) {
 		publish(claims, Some(fill), key, &kept)?;
 		return Ok(());
 	}
-	if heard {
+	if ctx.store.heard(time) {
 		// A run heard silence here.
 		fill.drop_groups(time..time + 1);
 		return Ok(());
@@ -365,18 +384,26 @@ async fn time_start(ctx: &Context, source: &Source, claims: &Requests, fill: &Fi
 	)
 	.await?;
 
-	let answer = heard
-		.iter()
-		.map(|(key, _)| *key)
-		.filter(|key| (floor..=time).contains(key))
-		.max();
+	// Asked of the store again, by the same rule, so the answer never depends on which run heard it.
+	let answer = answer(ctx, floor, time);
 	for (key, kept) in heard {
-		publish(claims, (Some(key) == answer).then_some(fill), key, &kept)?;
+		if answer.as_ref().is_none_or(|(answer, _)| *answer != key) {
+			publish(claims, None, key, &kept)?;
+		}
 	}
-	if answer.is_none() {
-		fill.drop_groups(time..time + 1);
+	match answer {
+		Some((key, kept)) => publish(claims, Some(fill), key, &kept)?,
+		None => fill.drop_groups(time..time + 1),
 	}
 	Ok(())
+}
+
+/// The kept group answering a time start: the newest starting from `floor` through `time`, once it
+/// holds the time or a run heard on from its end through the time, so the reader starts at its end.
+fn answer(ctx: &Context, floor: u64, time: u64) -> Option<(u64, Kept)> {
+	ctx.store
+		.newest(floor..=time)
+		.filter(|(_, kept)| kept.end > time || ctx.store.unheard(kept.end..time + 1).is_empty())
 }
 
 /// A run of keys: every kept group starting in it, transcribing the parts no run heard.
@@ -546,7 +573,7 @@ async fn run(ctx: &Context, source: &Source, run: Run) -> Result<Vec<(u64, Kept)
 	for (key, kept) in &collector.groups {
 		ctx.store.insert(*key, kept.clone());
 	}
-	ctx.store.hear(start..end);
+	hear(&ctx.store, start..end, &reader);
 	Ok(collector.groups)
 }
 
