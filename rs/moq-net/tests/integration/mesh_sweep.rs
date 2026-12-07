@@ -11,7 +11,8 @@
 //! messages each change cost are counted against [`budget`].
 //!
 //! `MOQ_ROUTE_SEED` and `MOQ_ROUTE_CASES` pick the cases; a failure prints the seed
-//! and case that replay it bit-exact. Nightly sweeps a fresh seed (`just test
+//! and case that regenerate it, though std hash order may still run it in another order
+//! (`kio::clock::sim::Replay` would fix that too). Nightly sweeps a fresh seed (`just test
 //! route-sweep`), and `benchmark_route_mesh` reports the counts per mesh size and
 //! change.
 

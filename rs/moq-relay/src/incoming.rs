@@ -84,7 +84,7 @@ impl Incoming for moq_tokio::server::Request {
 	type Driver = ();
 
 	fn remote(&self) -> Option<std::net::SocketAddr> {
-		self.remote_addr()
+		self.link().remote
 	}
 
 	fn transport(&self) -> &'static str {

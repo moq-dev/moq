@@ -165,7 +165,7 @@ fn h264(inline: bool, avcc: &mp4_atom::Avcc, visual: &mp4_atom::Visual, containe
 		profile: avcc.avc_profile_indication,
 		constraints: avcc.profile_compatibility,
 		level: avcc.avc_level_indication,
-		inline,
+		in_band: inline,
 	}
 	.into();
 	// An avc1 entry's SPS pins the size the decoder outputs, where the entry can disagree, as one
@@ -193,7 +193,10 @@ fn h265(in_band: bool, hvcc: &mp4_atom::Hvcc, visual: &mp4_atom::Visual, contain
 		profile_space: hvcc.general_profile_space,
 		profile_idc: hvcc.general_profile_idc,
 		profile_compatibility_flags: hvcc.general_profile_compatibility_flags,
-		tier_flag: hvcc.general_tier_flag,
+		tier: match hvcc.general_tier_flag {
+			true => hang::catalog::Tier::High,
+			false => hang::catalog::Tier::Main,
+		},
 		level_idc: hvcc.general_level_idc,
 		constraint_flags: hvcc.general_constraint_indicator_flags,
 	});

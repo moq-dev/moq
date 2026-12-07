@@ -73,7 +73,7 @@ pub enum MoqProtocolKind {
 	/// A control request took too long to be answered. Stream only; the session
 	/// counterpart is [`Self::Timeout`].
 	ControlTimeout,
-	/// A group could not make room for a write, even by shedding its front, and was aborted.
+	/// A peer aborted a group it could not make room for.
 	GroupTooLarge,
 	/// The publisher declared that no group will ever exist at these starts.
 	Skip,
@@ -507,9 +507,9 @@ impl From<moq_net::Error> for MoqError {
 			| moq_net::Error::Stream(moq_net::StreamError::Session(_)) => Self::Closed,
 			moq_net::Error::Stream(moq_net::StreamError::Unauthorized) => Self::Unauthorized,
 			moq_net::Error::Expired => Self::Expired,
-			moq_net::Error::Unsupported | moq_net::Error::Version => Self::Unsupported,
+			moq_net::Error::Stream(moq_net::StreamError::NotSupported) | moq_net::Error::Version => Self::Unsupported,
 			// The session's own close code, which this side sends when the drain runs out.
-			moq_net::Error::GoawayTimeout => Self::Protocol {
+			moq_net::Error::Session(moq_net::SessionError::GoawayTimeout) => Self::Protocol {
 				details: MoqProtocolError::from_session(&moq_net::SessionError::GoawayTimeout),
 			},
 			moq_net::Error::Session(err) => Self::Protocol {
@@ -517,10 +517,6 @@ impl From<moq_net::Error> for MoqError {
 			},
 			moq_net::Error::Stream(err) => Self::Protocol {
 				details: MoqProtocolError::from_stream(&err),
-			},
-			// Local abort/cancel uses `App` without a registry; abort APIs are stream-scoped.
-			moq_net::Error::App(app) => Self::Protocol {
-				details: MoqProtocolError::from_stream(&moq_net::StreamError::App(app)),
 			},
 			other => {
 				// Local stream conditions have a defined outgoing code. A failure without
@@ -924,7 +920,7 @@ mod tests {
 
 	#[test]
 	fn local_app_abort_is_a_stream_protocol_error() {
-		let err = MoqError::from(moq_net::Error::App(404));
+		let err = MoqError::from(moq_net::Error::Stream(moq_net::StreamError::App(404)));
 		match err {
 			MoqError::Protocol { details: protocol } => {
 				assert_eq!(protocol.scope, MoqErrorScope::Stream);
@@ -943,25 +939,20 @@ mod tests {
 			Error::Transport("reset".into()),
 			Error::IdleTimeout,
 			Error::Version,
+			Error::ProtocolViolation,
+			Error::TooManyRequests,
 			Error::UnexpectedStream,
 			Error::Duplicate,
 			Error::Skipped,
 			Error::Timeout,
-			Error::App(3),
 			Error::InvalidRange,
-			Error::Unroutable,
 			Error::WrongSize,
-			Error::ProtocolViolation,
 			Error::Expired,
 			Error::UnexpectedMessage,
-			Error::Unsupported,
-			Error::TooManyRequests,
 			Error::UnknownAlpn("x".into()),
 			Error::Closed,
 			Error::GoingAway,
-			Error::GoawayTimeout,
 			Error::Lagged,
-			Error::FrameTooLarge,
 			Error::Remote(0x7),
 			Error::Dropped,
 		];

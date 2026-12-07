@@ -1,5 +1,5 @@
 //! Test support, enabled by the `fuzz` feature: fuzz target bodies for the media parsers an
-//! untrusted publisher reaches and for the repair of a crashed recording, plus their seeds.
+//! untrusted publisher reaches (LOC frames included) and for the repair of a crashed recording, plus their seeds.
 //!
 //! Each target takes raw fuzzer bytes, drives one parser through its public entry point the way
 //! ingest or a subscriber does, and returns whether the input was accepted. [`run`] wraps a target
@@ -16,7 +16,7 @@ use std::task::Poll;
 use bytes::Bytes;
 
 pub use crate::allocation::{Counting, Usage, measure};
-use crate::import::{ContainerFormat, ContainerInit, Demuxer, TrackStream, VideoFormat, VideoInit};
+use crate::import::{ContainerFormat, ContainerInit, Demuxer, StreamFormat, TrackStream, VideoInit};
 
 /// One fuzz target body: it returns whether the input was accepted, which is what [`seeds`] is
 /// checked against.
@@ -33,6 +33,7 @@ pub const TARGETS: &[(&str, Target)] = &[
 	("annexb", annexb),
 	("catalog", catalog),
 	("mp4_repair", mp4_repair),
+	("loc", loc),
 ];
 
 /// Bytes a target may allocate per input byte, summed over the whole run.
@@ -172,7 +173,7 @@ pub fn cmaf(data: &[u8]) -> bool {
 }
 
 /// The codecs [`annexb`] splits, selected by the leading byte modulo their count.
-const STREAMS: &[VideoFormat] = &[VideoFormat::H264, VideoFormat::H265, VideoFormat::Av01];
+const STREAMS: &[StreamFormat] = &[StreamFormat::H264, StreamFormat::H265, StreamFormat::Av01];
 
 /// A raw byte stream of unknown frame boundaries: H.264 or H.265 Annex-B, or AV1 OBUs.
 ///
@@ -324,6 +325,24 @@ fn crashed_recording() -> Vec<u8> {
 	[ftyp, &crate::container::mp4::FREE[..], rest].concat()
 }
 
+/// A LOC frame, as a subscriber receives it.
+///
+/// A frame that decodes encodes to one that decodes to the same timestamp, timescale, and
+/// payload.
+pub fn loc(data: &[u8]) -> bool {
+	use crate::container::loc;
+
+	let Ok(frame) = loc::decode(Bytes::copy_from_slice(data)) else {
+		return false;
+	};
+	let encoded = loc::encode(&frame).unwrap_or_else(|err| panic!("{frame:?} does not encode: {err}"));
+	let again = loc::decode(encoded.clone()).unwrap_or_else(|err| panic!("{encoded:?} does not decode: {err}"));
+	assert_eq!(again.timestamp, frame.timestamp, "{data:?}");
+	assert_eq!(again.timescale, frame.timescale, "{data:?}");
+	assert_eq!(again.payload, frame.payload, "{data:?}");
+	true
+}
+
 /// One input to start a target from.
 pub struct Seed {
 	/// The target it feeds, a key of [`TARGETS`].
@@ -418,8 +437,9 @@ pub fn seeds() -> Vec<Seed> {
 			add(0, &[hang.as_bytes(), br#"{"user":{"name":"bunny"}}"#]);
 		}
 	}
-	add(0, &[include_bytes!("../../hang/fixtures/catalog-clock.json")]);
-	add(0, &[include_bytes!("../../hang/fixtures/catalog-stats-echo.json")]);
+	// Copies of hang's fixtures: the published crate only holds files beneath its own root.
+	add(0, &[include_bytes!("../fixtures/catalog-clock.json")]);
+	add(0, &[include_bytes!("../fixtures/catalog-stats-echo.json")]);
 
 	let crashed = crashed_recording();
 	for selector in [0, 1] {
@@ -437,6 +457,24 @@ pub fn seeds() -> Vec<Seed> {
 			});
 		}
 	}
+
+	// LOC frames the encoder writes, with and without a timescale, then properties
+	// [0x06 = 7] (a draft-03 timestamp) and [0x0d = 0xaa 0xbb, then a delta of 3 to 0x10 = 1]
+	// (a skipped Video Config).
+	for (timestamp, timescale) in [(0, None), (12_345, Some(90_000)), ((1 << 62) - 1, Some(1))] {
+		let mut frame = crate::container::loc::Frame::new(timestamp, Bytes::from_static(b"payload"));
+		frame.timescale = timescale.map(|scale| moq_net::Timescale::new(scale).expect("a nonzero timescale"));
+		let data = crate::container::loc::encode(&frame).expect("a seed encodes").to_vec();
+		seeds.push(Seed { target: "loc", data });
+	}
+	seeds.push(Seed {
+		target: "loc",
+		data: vec![2, 0x06, 7, b'x'],
+	});
+	seeds.push(Seed {
+		target: "loc",
+		data: vec![6, 0x0d, 2, 0xaa, 0xbb, 3, 1, b'x'],
+	});
 
 	seeds
 }
@@ -524,6 +562,18 @@ fn cmaf_fixtures() -> Vec<CmafFixture> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn catalog_fixtures_match_hang() {
+		assert_eq!(
+			include_bytes!("../fixtures/catalog-clock.json"),
+			include_bytes!("../../hang/fixtures/catalog-clock.json")
+		);
+		assert_eq!(
+			include_bytes!("../fixtures/catalog-stats-echo.json"),
+			include_bytes!("../../hang/fixtures/catalog-stats-echo.json")
+		);
+	}
 
 	fn target(name: &str) -> Target {
 		TARGETS

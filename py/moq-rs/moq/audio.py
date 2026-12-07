@@ -17,11 +17,12 @@ from moq_ffi import (
     MoqAudioProducer,
     MoqAudioProducerOptions,
     MoqAudioRead,
+    MoqAudioTrackConfig,
 )
 from moq_ffi import MoqAudioEncoderInput as EncoderInput
 from moq_ffi import MoqAudioSampleFormat as SampleFormat
 
-from ._read import End, Gap, _end, _gap
+from ._read import End, Gap, Unknown, _end, _gap
 from ._records import Delay, Timestamp
 from ._stream import _Stream
 from .media import Audio, AudioInit, CatalogProducer, DecodeStart
@@ -51,8 +52,9 @@ class Frame:
         return Frame(timestamp=Timestamp._from_ffi(value.timestamp), data=value.data)
 
 
-Read = Frame | Gap | End
-"""One item a :class:`Consumer` reads, in delivery order: decoded PCM, or a break in it."""
+Read = Frame | Gap | End | Unknown
+"""One item a :class:`Consumer` reads, in delivery order: decoded PCM, a break in it, or a read kind
+this version cannot name."""
 
 
 @dataclass(frozen=True)
@@ -209,7 +211,8 @@ class Consumer(_Stream[Read]):
         cls, broadcast: BroadcastConsumer, id: str, rendition: Audio, output: DecoderOutput
     ) -> Consumer:
         """Subscribe to the catalog audio rendition ``id`` and decode it."""
-        return cls(await MoqAudioConsumer.subscribe(broadcast._inner, id, rendition, output._ffi()))
+        config = MoqAudioTrackConfig(id=id, rendition=rendition, output=output._ffi())
+        return cls(await MoqAudioConsumer.subscribe(broadcast._inner, config))
 
     def __init__(self, inner: MoqAudioConsumer) -> None:
         self._inner = inner
@@ -224,6 +227,8 @@ class Consumer(_Stream[Read]):
             return _gap(value.timestamp, value.duration)
         if isinstance(value, MoqAudioRead.END):
             return _end(value.end)
+        if isinstance(value, MoqAudioRead.UNKNOWN):
+            return Unknown()
         raise TypeError(f"unknown audio read: {value!r}")
 
     @property
@@ -241,10 +246,19 @@ class Consumer(_Stream[Read]):
 
 
 class Encoder:
-    """Encode codec-sized interleaved f32 PCM without publishing it."""
+    """Encode codec-sized interleaved f32 PCM without publishing it. Construct it with :meth:`open`.
 
-    def __init__(self, output: EncoderOutput) -> None:
-        self._inner = MoqAudioEncoder(output._ffi())
+    Submit PCM with :meth:`encode` and pop packets with :meth:`receive` until it returns ``None``.
+    At the end of input, :meth:`finish` drains the rest and closes it.
+    """
+
+    def __init__(self, inner: MoqAudioEncoder) -> None:
+        self._inner = inner
+
+    @classmethod
+    async def open(cls, output: EncoderOutput) -> Encoder:
+        """Open an encoder for PCM encoded per ``output``."""
+        return cls(await MoqAudioEncoder.open(output._ffi()))
 
     @property
     def frame_size(self) -> int:
@@ -255,25 +269,25 @@ class Encoder:
         """The OpusHead or AudioSpecificConfig that publishes these packets via :meth:`TrackProducer.audio`."""
         return self._inner.track_init()
 
-    def set_bitrate(self, bitrate: int) -> None:
+    async def set_bitrate(self, bitrate: int) -> None:
         """Retune the live encoder in bits per second."""
-        self._inner.set_bitrate(bitrate)
+        await self._inner.set_bitrate(bitrate)
 
-    def encode(self, pcm: list[float]) -> None:
+    async def encode(self, pcm: list[float]) -> None:
         """Submit one full PCM frame, whose packet ``receive`` returns."""
-        self._inner.encode(pcm)
+        await self._inner.encode(pcm)
 
     def receive(self) -> Packet | None:
         """Pop the oldest ready packet, or ``None`` while the codec holds the rest; call until ``None``."""
         return self._inner.receive()
 
-    def flush(self) -> None:
+    async def flush(self) -> None:
         """Mark the end of input, so ``receive`` returns every packet the codec still holds."""
-        self._inner.flush()
+        await self._inner.flush()
 
-    def finish(self, pcm: list[float] | None = None) -> EncoderFinish:
-        """Pad an optional partial frame and drain the codec."""
-        return self._inner.finish(pcm or [])
+    async def finish(self, pcm: list[float] | None = None) -> EncoderFinish:
+        """Pad an optional partial frame and drain the codec, closing the encoder."""
+        return await self._inner.finish(pcm or [])
 
 
 __all__ = [
@@ -291,4 +305,5 @@ __all__ = [
     "Producer",
     "Read",
     "SampleFormat",
+    "Unknown",
 ]

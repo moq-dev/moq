@@ -5,7 +5,7 @@ import MoqFFI
 public enum Media {
     /// A media frame whose keyframe flag marks a group start or video keyframe; audio flags only group starts.
     public typealias MediaFrame = MoqFFI.MoqMediaFrame
-    /// One encoded frame, a gap, or an encoder end.
+    /// One encoded frame, a gap, an encoder end, or `.unknown` for a kind this version cannot name yet.
     public typealias Read = MoqMediaRead
     /// The JSON manifest describing a broadcast's tracks: video and audio
     /// renditions, display geometry, and untyped application sections.

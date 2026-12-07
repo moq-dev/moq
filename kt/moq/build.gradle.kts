@@ -61,7 +61,7 @@ val generateVersion =
 
 // The published POM admits newer bindings patches within the cut's minor.
 // Shared cuts move this range; raise its floor when newer FFI API is required.
-val MOQ_FFI_RANGE = "[0.4.3,0.5)"
+val MOQ_FFI_RANGE = "[0.22.0,0.23)"
 
 val androidEnabled = providers.gradleProperty("android.enabled").orNull == "true"
 

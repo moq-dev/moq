@@ -20,11 +20,11 @@ Baseline (2026-11-28): `rs/moq-net` holds 216,638 test/bench/fuzz lines (59.1% o
 
 Approach (following the [epic](/quest/m4/prune-tests/README.md) guardrails decided 2026-11-28):
 
-1. Start with `resume.rs`, `route/`, `track.rs`, and `lite/`/`ietf/` publisher and subscriber tests (where mutant-killing and copy-pasted per-version test cases accumulated most densely).
+1. Start with `model/resume/test.rs`, the `route/` tests, `model/track/test.rs`, and the `lite/`/`ietf/` publisher and subscriber test files (where mutant-killing and copy-pasted per-version test cases accumulated most densely).
 2. Merge duplicated per-version or per-case tests into parameterized helpers/tables, and delete narrow per-bug unit tests whose invariant is already covered by `verify/` TLA+ specs, `resume_model.rs`, fuzzers, or another broader test (accepting minor helper-line coverage drops when the invariant is proved elsewhere).
-3. Coordinate with [split-moq-net-tests](/quest/m3/split-moq-net-tests.md): if that quest has already moved suites into `rs/moq-net-tests/`, prune them there.
+3. Coordinate with [split-moq-net-tests](/quest/m3/split-moq-net-tests.md): if that quest has already moved suites into `rs/moq-net/tests/` or `rs/moq-net-tests/`, prune them there.
 4. Report before/after test LOC, `moq-net` coverage, and `cargo nextest run -p moq-net` runtime in `## Validation`.
-5. **Shrink `a_sparse_live_track_keeps_a_bounded_record` (folded 2026-12-02 from [moq-dev/moq#10255](https://github.com/moq-dev/moq/issues/10255)):** `rs/moq-net/src/model/track.rs` currently drives `GROUPS = 2000` across 5 reader modes x 2 producer paths x 2 configs (40,000 groups, 18 to 26 s on every merge-queue run). Scale down `GROUPS`, pool capacity, and freshness window together while verifying via a control/mutation check that disabling retirement or debt folding still fails the bound assertions across all modes and paths.
+5. **Shrink `a_sparse_live_track_keeps_a_bounded_record` (folded 2026-12-02 from [moq-dev/moq#10255](https://github.com/moq-dev/moq/issues/10255)):** `rs/moq-net/src/model/track/test.rs` currently drives `GROUPS = 2000` across 5 reader modes x 2 producer paths x 2 configs (40,000 groups, 18 to 26 s on every merge-queue run). Scale down `GROUPS`, pool capacity, and freshness window together while verifying via a control/mutation check that disabling retirement or debt folding still fails the bound assertions across all modes and paths.
 
 Public API: none. Wire: none.
 
@@ -34,4 +34,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Split moq-net unit tests out of rs/moq-net/src](/quest/m3/split-moq-net-tests.md) - may move these inline test modules into `rs/moq-net-tests` beforehand
+- [Move moq-net's black-box unit tests into external test crates](/quest/m3/split-moq-net-tests.md) - may move some of these suites into `rs/moq-net/tests` or `rs/moq-net-tests` beforehand

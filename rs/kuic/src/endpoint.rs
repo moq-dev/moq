@@ -693,7 +693,7 @@ impl Endpoint {
 		if crypto
 			.packet
 			.remote
-			.decrypt(packet_number, &packet.header_data, &mut packet.payload)
+			.decrypt(PathId::ZERO, packet_number, &packet.header_data, &mut packet.payload)
 			.is_err()
 		{
 			debug!(packet_number, "dropping initial that fails authentication");
@@ -1213,7 +1213,11 @@ impl Endpoint {
 		let max_len = INITIAL_MTU as usize - partial_encode.header_len - crypto.packet.local.tag_len();
 		frame::Close::from(reason).encode(buf, max_len);
 		buf.resize(buf.len() + crypto.packet.local.tag_len(), 0);
-		partial_encode.finish(buf, &*crypto.header.local, Some((0, &*crypto.packet.local)));
+		partial_encode.finish(
+			buf,
+			&*crypto.header.local,
+			Some((PathId::ZERO, 0, &*crypto.packet.local)),
+		);
 		Transmit {
 			remote: addresses.remote,
 			ecn: None,

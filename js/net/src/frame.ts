@@ -182,7 +182,6 @@ export class Producer {
 
 	static {
 		makeProducer = (info, ops) => new Producer(info, ops);
-		hooks.abortFrame = (frame, error) => frame.#fail(error);
 	}
 
 	/** Bytes still needed to complete the frame. */

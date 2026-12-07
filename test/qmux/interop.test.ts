@@ -23,8 +23,8 @@ const RESET_CODE = 7;
 // Small receive windows force the Rust sender to observe and react to
 // MAX_DATA/MAX_STREAM_DATA updates during the large transfer.
 const CONFIG = {
-	receiveWindow: 64n * 1024n,
-	streamReceiveWindow: 32n * 1024n,
+	receiveWindow: 64 * 1024,
+	streamReceiveWindow: 32 * 1024,
 };
 
 function payload(seed: number): Uint8Array {

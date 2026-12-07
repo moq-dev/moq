@@ -194,7 +194,7 @@ impl Output {
 			.range(queued..)
 			.any(|sample| sample.size as usize > fmp4::MAX_HELD_BYTES)
 		{
-			return Err(moq_net::Error::FrameTooLarge.into());
+			return Err(moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge).into());
 		}
 		if self.followed {
 			for sample in self.samples.range(queued..).filter(|sample| sample.keyframe) {
@@ -291,13 +291,6 @@ impl Media {
 		match self {
 			Self::Video(track) => track.end(),
 			Self::Audio(track) => track.end(),
-		}
-	}
-
-	fn abort(self, err: moq_net::Error) {
-		match self {
-			Self::Video(track) => track.abort(err),
-			Self::Audio(track) => track.abort(err),
 		}
 	}
 }
@@ -672,7 +665,7 @@ impl<E: CatalogExt> Import<E> {
 		Ok(Finished {
 			_broadcast: self.broadcast.clone(),
 			_catalog: self.catalog.clone(),
-			tracks,
+			_tracks: tracks,
 		})
 	}
 
@@ -725,14 +718,6 @@ impl<E: CatalogExt> Import<E> {
 				.into())
 			}
 			None => Ok(()),
-		}
-	}
-
-	/// Abort every track with `err` instead of finishing, so subscribers see the real cause rather
-	/// than [`moq_net::Error::Dropped`]. Consumes the importer.
-	pub fn abort(mut self, err: moq_net::Error) {
-		for track in self.file.tracks.take().into_iter().flatten() {
-			track.media.abort(err.clone());
 		}
 	}
 }
@@ -944,7 +929,7 @@ fn next(tracks: &[Output]) -> Option<usize> {
 }
 
 /// An MP4 import that [finished](Import::finish): every track has ended, and they can still be
-/// read or aborted, but it takes no more input.
+/// read, but it takes no more input.
 ///
 /// It holds the ended tracks and the broadcast and catalog handles that keep them reachable,
 /// none of the parser's state. Dropping it retires the tracks and their catalog renditions, as
@@ -960,17 +945,7 @@ pub struct Finished<E: CatalogExt = ()> {
 	/// Held so the finished tracks stay reachable.
 	_broadcast: moq_net::broadcast::Producer,
 	_catalog: crate::catalog::Producer<E>,
-	tracks: Vec<Media>,
-}
-
-impl<E: CatalogExt> Finished<E> {
-	/// Abort every track with `err`; see [`Import::abort`]. Readers still draining a track get its
-	/// clean end instead once every group below its end finished.
-	pub fn abort(self, err: moq_net::Error) {
-		for track in self.tracks {
-			track.abort(err.clone());
-		}
-	}
+	_tracks: Vec<Media>,
 }
 
 impl<E: CatalogExt> Drop for Import<E> {
@@ -2021,7 +1996,9 @@ mod tests {
 		let (mut import, _catalog, _consumer) = import();
 		assert!(matches!(
 			import.decode(&data),
-			Err(crate::Error::Moq(moq_net::Error::FrameTooLarge))
+			Err(crate::Error::Moq(moq_net::Error::Stream(
+				moq_net::StreamError::FrameTooLarge
+			)))
 		));
 	}
 
@@ -2044,7 +2021,9 @@ mod tests {
 		let (mut import, _catalog, _consumer) = import();
 		assert!(matches!(
 			import.decode(&data),
-			Err(crate::Error::Moq(moq_net::Error::FrameTooLarge))
+			Err(crate::Error::Moq(moq_net::Error::Stream(
+				moq_net::StreamError::FrameTooLarge
+			)))
 		));
 	}
 }

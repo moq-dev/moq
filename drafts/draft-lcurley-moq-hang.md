@@ -304,6 +304,7 @@ type AudioSchema = {
 }
 
 type AudioDecoderConfigExtensions = {
+  "lang": string | undefined,
   "layout": string | undefined,
   "warmup": number | undefined,
 }
@@ -312,6 +313,7 @@ type AudioDecoderConfigExtensions = {
 Each rendition extends {{webcodecs}} `AudioDecoderConfig` with {{common}} and `AudioDecoderConfigExtensions`.
 `sampleRate` and `numberOfChannels` describe decoded output (for HE-AAC, the SBR rate and 2 channels under parametric stereo).
 
+- `lang`: BCP-47 {{!RFC5646}} language tag, if known. MSF {{moqmsf}} conversion preserves it and assigns separate alternate groups to different audio languages.
 - `layout`: decoded channel layout (not part of track identity; absent = codec default; unrecognized MUST be treated as absent). `"ambisonic"` selects full-sphere AmbiX (ACN order, SN3D normalization) of order `N` where `numberOfChannels == (N+1)^2 >= 4` (otherwise malformed).
 - Opus timestamps include OpusHead pre-skip: consumers present decoded samples earlier by `pre_skip` at 48 kHz so the first kept sample plays at the first frame's timestamp.
 
@@ -607,6 +609,7 @@ This document has no IANA actions.
 ## moq-hang-04
 {:numbered="false"}
 
+- Added optional audio rendition `lang` and grouped MSF audio alternatives by language.
 - Added `transport.sentBytes` and `transport.uptime`.
 - `transport.rate` follows the direction of the reported media: a publisher's send estimate, a viewer's receive estimate.
 - A Group's transport timestamps never decrease: a `legacy` or `loc` publisher stamps a reordered frame at the newest presentation time so far in its Group while its prefix keeps its own.

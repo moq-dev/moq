@@ -1,4 +1,4 @@
-import { Assets } from "@moq/hang/util";
+import { Assets } from "@moq/browser";
 
 /** This package's hosted directory, set by {@link assets}. */
 export const hosted = new Assets.Directory();

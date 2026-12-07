@@ -345,11 +345,47 @@ impl Weak {
 /// than building one: an allocator from [`new`](Self::new) divides an estimate but
 /// probes for nothing.
 ///
+/// A held [`Reservation`] (or a [`Consumer`] read from one) is what requests the
+/// estimate, so a session samples its transport only while a sender reserves; holding
+/// the allocator alone is not demand, as holding [`Viewers`] is not.
+///
 /// Clones share one registry, so hand a clone to each sender.
 #[derive(Clone)]
 pub struct Allocator {
-	estimate: Consumer,
+	estimate: Source,
 	registry: kio::Producer<Registry>,
+}
+
+/// What an [`Allocator`] divides, held without requesting it: each reservation mints its own
+/// [`Consumer`].
+#[derive(Clone)]
+enum Source {
+	/// A whole estimate, read only through the consumers minted from it.
+	Whole(kio::ConsumerPassive<State>),
+	/// A reservation's slice, or nothing. A slice's demand is its reservation's.
+	Held(Consumer),
+}
+
+impl Source {
+	fn consume(&self) -> Consumer {
+		match self {
+			Self::Whole(state) => Consumer {
+				inner: Inner::Whole(state.consume()),
+				last: None,
+				probed: false,
+			},
+			Self::Held(consumer) => consumer.clone(),
+		}
+	}
+}
+
+impl From<Consumer> for Source {
+	fn from(consumer: Consumer) -> Self {
+		match &consumer.inner {
+			Inner::Whole(state) => Self::Whole(state.passive()),
+			Inner::Share(_) | Inner::Unavailable => Self::Held(consumer),
+		}
+	}
 }
 
 impl Allocator {
@@ -360,7 +396,7 @@ impl Allocator {
 	/// `Session::allocator` with the `async` feature.
 	pub fn new(estimate: Consumer) -> Self {
 		Self {
-			estimate,
+			estimate: estimate.into(),
 			registry: kio::Producer::default(),
 		}
 	}
@@ -370,11 +406,13 @@ impl Allocator {
 	// Sessions follow their allocator's target; a custom session has no public way to yet.
 	pub(crate) fn with_estimate(&self, estimate: Option<Consumer>) -> Self {
 		Self {
-			estimate: estimate.unwrap_or(Consumer {
-				inner: Inner::Unavailable,
-				last: None,
-				probed: false,
-			}),
+			estimate: estimate
+				.unwrap_or(Consumer {
+					inner: Inner::Unavailable,
+					last: None,
+					probed: false,
+				})
+				.into(),
 			registry: self.registry.clone(),
 		}
 	}
@@ -430,11 +468,11 @@ impl Allocator {
 	/// also [`Default`], so a config that never sets one encodes at its configured rate.
 	pub fn unlimited() -> Self {
 		Self {
-			estimate: Consumer {
+			estimate: Source::Held(Consumer {
 				inner: Inner::Unavailable,
 				last: None,
 				probed: false,
-			},
+			}),
 			registry: kio::Producer::default(),
 		}
 	}
@@ -477,7 +515,7 @@ impl Allocator {
 	pub fn reserve(&self, track: &track::Demand, max: Rate) -> Reservation {
 		// Read the track before taking the registry lock, so the two are never held
 		// at once and there's no order to get wrong.
-		let claimed = self.claim(self.estimate.clone(), Some(track.clone()), track.priority(), max);
+		let claimed = self.claim(self.estimate.consume(), Some(track.clone()), track.priority(), max);
 		let Ok(reservation) = claimed else {
 			unreachable!("an allocator's registry has no limit")
 		};
@@ -1325,814 +1363,4 @@ impl Consumer {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-	use crate::broadcast;
-
-	#[test]
-	fn a_limit_reports_each_change_to_every_clone() {
-		let cap = Cap::new(Rate::from_kbps(8));
-		let limit = Limit::default();
-		let mut watch = limit.clone();
-		assert_eq!(watch.get(), None);
-		assert!(watch.poll_changed(&kio::Waiter::noop()).is_pending());
-
-		limit.set(cap);
-		assert_eq!(watch.poll_changed(&kio::Waiter::noop()), Poll::Ready(Some(cap)));
-		assert!(watch.poll_changed(&kio::Waiter::noop()).is_pending());
-
-		// A clone starts at the current cap.
-		let mut late = limit.clone();
-		assert!(late.poll_changed(&kio::Waiter::noop()).is_pending());
-		limit.set(None);
-		assert_eq!(late.poll_changed(&kio::Waiter::noop()), Poll::Ready(None));
-	}
-
-	#[test]
-	fn a_limit_get_marks_the_cap_seen() {
-		let low = Cap::new(Rate::from_kbps(8));
-		let high = Cap::new(Rate::from_kbps(16));
-		let limit = Limit::new(low);
-		let mut watch = limit.clone();
-
-		// A cap read between the clone and a restore still reports the restore.
-		limit.set(high);
-		assert_eq!(watch.get(), Some(high));
-		limit.set(low);
-		assert_eq!(watch.poll_changed(&kio::Waiter::noop()), Poll::Ready(Some(low)));
-	}
-
-	/// Priorities matching `hang`'s, which is what the allocator sees in practice.
-	const AUDIO: i8 = 80;
-	const VIDEO: i8 = 60;
-
-	/// Divide `estimate` among `wants`, returning the slice for `id`, or `None` when `id`
-	/// isn't among them.
-	fn allocate(estimate: Rate, wants: &[Want], id: u64) -> Option<Rate> {
-		let entries = wants.iter().map(|want| (*want, track::DemandState::Active));
-		plan(estimate, entries).grant(id)
-	}
-
-	/// A division of `estimate` among `entries`, in registration order, with no tracks to watch.
-	fn plan(estimate: Rate, entries: impl IntoIterator<Item = (Want, track::DemandState)>) -> Plan {
-		let entries = entries
-			.into_iter()
-			.map(|(want, state)| Planned { want, state, grant: 0 })
-			.collect();
-		Plan::divided(estimate, 0, 0, entries, kio::Waiter::noop())
-	}
-
-	/// Bits per second, so the tables below stay readable.
-	fn bps(bps: u64) -> Rate {
-		Rate::from_bps(bps)
-	}
-
-	fn want(id: u64, priority: i8, max: u64) -> Want {
-		Want {
-			id,
-			priority,
-			max: bps(max),
-		}
-	}
-
-	/// A standalone track at `priority`, plus the broadcast keeping it alive.
-	fn track(priority: i8) -> (broadcast::Producer, track::Producer) {
-		let broadcast = broadcast::Info::default().produce();
-		let track = broadcast
-			.create_track("t", track::Info::timed().with_priority(priority))
-			.unwrap();
-		(broadcast, track)
-	}
-
-	#[test]
-	fn strict_priority_fills_the_top_tier_first() {
-		let wants = [want(0, AUDIO, 128_000), want(1, VIDEO, 4_000_000)];
-
-		// Audio takes its reservation off the top; video gets what's left. This is
-		// the job `rate::Policy::headroom` used to approximate with a flat 10%.
-		assert_eq!(allocate(bps(2_000_000), &wants, 0), Some(bps(128_000)));
-		assert_eq!(allocate(bps(2_000_000), &wants, 1), Some(bps(1_872_000)));
-	}
-
-	#[test]
-	fn a_starved_tier_gets_nothing() {
-		let wants = [want(0, AUDIO, 2_000_000), want(1, VIDEO, 4_000_000)];
-
-		assert_eq!(allocate(bps(1_000_000), &wants, 0), Some(bps(1_000_000)));
-		// Strict, not weighted: the lower tier is not owed a floor. Its encoder
-		// clamps to `rate::Policy::min` and the transport sheds what won't fit.
-		assert_eq!(allocate(bps(1_000_000), &wants, 1), Some(bps(0)));
-	}
-
-	/// A publisher that doesn't set [`track::Info::priority`] puts audio and video
-	/// in one tier. That has to come out right anyway, and it does: max-min fair
-	/// satisfies the small claim first, so audio still gets its full reservation
-	/// and video takes the rest. Priority only changes the answer once a tier's
-	/// smaller claims outgrow an even split.
-	#[test]
-	fn one_tier_still_serves_audio_before_video() {
-		let flat = [want(0, 0, 128_000), want(1, 0, 4_000_000)];
-		let tiered = [want(0, AUDIO, 128_000), want(1, VIDEO, 4_000_000)];
-
-		for wants in [flat, tiered] {
-			assert_eq!(allocate(bps(2_000_000), &wants, 0), Some(bps(128_000)));
-			assert_eq!(allocate(bps(2_000_000), &wants, 1), Some(bps(1_872_000)));
-		}
-	}
-
-	#[test]
-	fn an_even_tier_splits_evenly() {
-		let wants = [want(0, VIDEO, 4_000_000), want(1, VIDEO, 4_000_000)];
-
-		assert_eq!(allocate(bps(6_000_000), &wants, 0), Some(bps(3_000_000)));
-		assert_eq!(allocate(bps(6_000_000), &wants, 1), Some(bps(3_000_000)));
-	}
-
-	/// Max-min fair, not an even split: a 360p rung sharing with a 1080p one takes
-	/// only what it asked for and leaves the rest, instead of both being held to half.
-	#[test]
-	fn a_small_share_frees_what_it_does_not_want() {
-		let wants = [want(0, VIDEO, 1_000_000), want(1, VIDEO, 8_000_000)];
-
-		assert_eq!(allocate(bps(6_000_000), &wants, 0), Some(bps(1_000_000)));
-		assert_eq!(allocate(bps(6_000_000), &wants, 1), Some(bps(5_000_000)));
-	}
-
-	/// Capping at the reservation is what keeps an uncongested link encoding at
-	/// exactly the configured rate. Spreading the surplus instead would only matter
-	/// if senders scaled a fraction of their grant, which is what headroom did.
-	#[test]
-	fn surplus_is_left_unclaimed() {
-		assert_eq!(
-			allocate(bps(10_000_000), &[want(0, VIDEO, 4_000_000)], 0),
-			Some(bps(4_000_000))
-		);
-	}
-
-	#[test]
-	fn an_unregistered_share_has_no_grant() {
-		assert_eq!(allocate(bps(1_000_000), &[], 0), None);
-		assert_eq!(allocate(bps(1_000_000), &[want(0, VIDEO, 1_000)], 7), None);
-	}
-
-	/// One share's slice, dividing every tier again for it alone: the reference a shared
-	/// division is checked against.
-	fn sequential(estimate: Rate, wants: &[Want], id: u64) -> Option<Rate> {
-		let mut budget = estimate.as_bps();
-		let mut tier = wants.iter().map(|want| want.priority).max();
-		while let Some(priority) = tier {
-			let mut members: Vec<&Want> = wants.iter().filter(|want| want.priority == priority).collect();
-			members.sort_by_key(|want| want.max);
-			let mut remaining = members.len() as u64;
-			for want in members {
-				let grant = want.max.as_bps().min(budget / remaining);
-				if want.id == id {
-					return Some(Rate::from_bps(grant));
-				}
-				budget -= grant;
-				remaining -= 1;
-			}
-			tier = wants
-				.iter()
-				.map(|want| want.priority)
-				.filter(|other| *other < priority)
-				.max();
-		}
-		None
-	}
-
-	/// Every slice of one shared division, active or idle, matches dividing the table
-	/// again for that share alone, across tiers, tied ceilings and rounding.
-	#[test]
-	fn one_division_matches_each_share_dividing_alone() {
-		let mut seed = 42u64;
-		let mut next = |bound: u64| {
-			seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-			(seed >> 33) % bound
-		};
-		for _ in 0..2_000 {
-			let count = next(12) + 1;
-			let tiers = next(4) + 1;
-			let entries: Vec<(Want, bool)> = (0..count)
-				.map(|id| {
-					let want = want(id, next(tiers) as i8 - 1, next(5) * 300 + next(3));
-					(want, next(3) > 0)
-				})
-				.collect();
-			let estimate = bps(next(count * 1_600));
-			let active: Vec<Want> = entries
-				.iter()
-				.filter(|(_, active)| *active)
-				.map(|(want, _)| *want)
-				.collect();
-
-			let mut plan = plan(
-				estimate,
-				entries.iter().map(|(want, active)| {
-					let state = match active {
-						true => track::DemandState::Active,
-						false => track::DemandState::Idle,
-					};
-					(*want, state)
-				}),
-			);
-
-			// A cached order must also serve a new estimate and clear grants when a tier starves.
-			for estimate in [estimate, Rate::ZERO, bps(next(count * 1_600))] {
-				plan.divide(estimate);
-				for (want, is_active) in &entries {
-					let expected = match is_active {
-						true => sequential(estimate, &active, want.id),
-						false => {
-							let mut rejoined = active.clone();
-							rejoined.push(*want);
-							rejoined.sort_by_key(|want| want.id);
-							sequential(estimate, &rejoined, want.id)
-						}
-					};
-					assert_eq!(
-						plan.grant(want.id),
-						expected,
-						"{want:?} among {entries:?} sharing {estimate:?}"
-					);
-				}
-			}
-		}
-	}
-
-	/// The headline case: two encoders on one connection must not each target the
-	/// whole estimate.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn concurrent_tracks_split_the_estimate() {
-		let estimate = Producer::new();
-		let allocator = Allocator::new(estimate.consume());
-
-		let (_first_broadcast, first) = track(VIDEO);
-		let _first_sub = first.subscribe(None);
-		let first = allocator.reserve(&first.demand(), bps(4_000_000));
-		let mut first_share = first.consume();
-
-		estimate.set(Some(bps(2_000_000))).unwrap();
-		// Alone, it gets everything it asked for that the link can carry.
-		assert_eq!(first_share.changed().await.unwrap(), Some(bps(2_000_000)));
-
-		// A second encoder starts. The first must give half back without anyone
-		// telling it to, or the two together target 200% of the uplink.
-		let (_second_broadcast, second) = track(VIDEO);
-		let _second_sub = second.subscribe(None);
-		let second_share = allocator.reserve(&second.demand(), bps(4_000_000));
-
-		assert_eq!(first_share.changed().await.unwrap(), Some(bps(1_000_000)));
-		assert_eq!(second_share.rate(), Some(bps(1_000_000)));
-	}
-
-	/// An unwatched track releases its reservation to the others, since an on-demand sender
-	/// stops encoding entirely while nothing is subscribed, but still reads the slice it
-	/// would get back, which is what a stopped rendition its viewers left resumes on.
-	#[test]
-	fn an_idle_track_claims_nothing() {
-		let estimate = Producer::new();
-		let allocator = Allocator::new(estimate.consume());
-		estimate.set(Some(bps(2_000_000))).unwrap();
-
-		let (_watched_broadcast, watched) = track(VIDEO);
-		let _watched_sub = watched.subscribe(None);
-		let watched_share = allocator.reserve(&watched.demand(), bps(4_000_000));
-
-		let (_idle_broadcast, idle) = track(VIDEO);
-		let idle_share = allocator.reserve(&idle.demand(), bps(4_000_000));
-
-		assert_eq!(watched_share.rate(), Some(bps(2_000_000)));
-		// What it would get if a viewer joined: an even split with the watched track.
-		assert_eq!(idle_share.rate(), Some(bps(1_000_000)));
-
-		// It joins, and the split happens.
-		let _idle_sub = idle.subscribe(None);
-		assert_eq!(watched_share.rate(), Some(bps(1_000_000)));
-		assert_eq!(idle_share.rate(), Some(bps(1_000_000)));
-	}
-
-	/// Demand transitions have to wake a parked share, not just change what a later
-	/// `peek` would see; the encoder is sitting in a `select!` on `changed`.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn a_share_wakes_when_a_sibling_goes_idle() {
-		let estimate = Producer::new();
-		let allocator = Allocator::new(estimate.consume());
-		estimate.set(Some(bps(2_000_000))).unwrap();
-
-		let (_mine_broadcast, mine) = track(VIDEO);
-		let _mine_sub = mine.subscribe(None);
-		let mine_share_reserved = allocator.reserve(&mine.demand(), bps(4_000_000));
-		let mut mine_share = mine_share_reserved.consume();
-
-		let (_sibling_broadcast, sibling) = track(VIDEO);
-		let sibling_sub = sibling.subscribe(None);
-		let _sibling_share = allocator.reserve(&sibling.demand(), bps(4_000_000));
-
-		assert_eq!(mine_share.changed().await.unwrap(), Some(bps(1_000_000)));
-
-		// The sibling's last viewer leaves, so its half comes back to us.
-		drop(sibling_sub);
-		assert_eq!(mine_share.changed().await.unwrap(), Some(bps(2_000_000)));
-	}
-
-	/// Records whether a parked poll was actually woken, which re-reading state on a
-	/// fresh `poll` can't tell you: a lost wakeup still looks correct on the next poll
-	/// and only shows up as a task that never runs again.
-	#[derive(Default)]
-	#[cfg(feature = "async")]
-	struct Woken(std::sync::atomic::AtomicBool);
-
-	#[cfg(feature = "async")]
-	impl std::task::Wake for Woken {
-		fn wake(self: std::sync::Arc<Self>) {
-			self.wake_by_ref();
-		}
-
-		fn wake_by_ref(self: &std::sync::Arc<Self>) {
-			self.0.store(true, std::sync::atomic::Ordering::SeqCst);
-		}
-	}
-
-	#[cfg(feature = "async")]
-	impl Woken {
-		/// A flag and its waiter. Both are returned because a [`kio::WaiterList`]
-		/// holds only a `Weak`, so a waiter dropped at the end of the calling
-		/// statement takes its own registration with it and never fires.
-		fn new() -> (std::sync::Arc<Self>, kio::Waiter) {
-			let flag = std::sync::Arc::new(Self::default());
-			let waiter = kio::Waiter::new(std::task::Waker::from(flag.clone()));
-			(flag, waiter)
-		}
-
-		fn woken(&self) -> bool {
-			self.0.load(std::sync::atomic::Ordering::SeqCst)
-		}
-	}
-
-	/// Regression: a share whose slice didn't move still has to leave the estimate's
-	/// waker armed. Reservations cap the slice, so most estimate changes don't reach
-	/// it, and a poll that returned the value without arming anything would park the
-	/// encoder with nothing left to wake it.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn an_unchanged_slice_keeps_watching_the_estimate() {
-		let estimate = Producer::new();
-		let allocator = Allocator::new(estimate.consume());
-
-		let (_broadcast, track) = track(VIDEO);
-		let _sub = track.subscribe(None);
-		let share_reserved = allocator.reserve(&track.demand(), bps(4_000_000));
-		let mut share = share_reserved.consume();
-
-		estimate.set(Some(bps(10_000_000))).unwrap();
-		assert_eq!(share.changed().await.unwrap(), Some(bps(4_000_000)));
-
-		// Still miles above the reservation, so the slice holds at 4 Mbps: the share
-		// observes the change, decides it doesn't move, and parks.
-		let (woken, waiter) = Woken::new();
-		estimate.set(Some(bps(9_000_000))).unwrap();
-		assert!(share.poll_changed(&waiter).is_pending());
-
-		// The estimate finally drops past the reservation: this has to reach it.
-		estimate.set(Some(bps(1_000_000))).unwrap();
-		assert!(woken.woken(), "a parked share must be woken by the next estimate");
-		assert_eq!(share.changed().await.unwrap(), Some(bps(1_000_000)));
-	}
-
-	/// The same, for the other input: a sibling's demand.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn a_parked_share_is_woken_by_sibling_demand() {
-		let estimate = Producer::new();
-		let allocator = Allocator::new(estimate.consume());
-		estimate.set(Some(bps(2_000_000))).unwrap();
-
-		let (_mine_broadcast, mine) = track(VIDEO);
-		let _mine_sub = mine.subscribe(None);
-		let share_reserved = allocator.reserve(&mine.demand(), bps(4_000_000));
-		let mut share = share_reserved.consume();
-
-		let (_sibling_broadcast, sibling) = track(VIDEO);
-		let sibling_sub = sibling.subscribe(None);
-		let _sibling_share = allocator.reserve(&sibling.demand(), bps(4_000_000));
-
-		assert_eq!(share.changed().await.unwrap(), Some(bps(1_000_000)));
-
-		let (woken, waiter) = Woken::new();
-		assert!(share.poll_changed(&waiter).is_pending());
-		drop(sibling_sub);
-		assert!(woken.woken(), "a sibling going idle must wake a parked share");
-	}
-
-	/// A share follows the estimate's own lifecycle: unavailable while disconnected
-	/// (hold the current rate), terminal once the session is gone for good.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn a_share_follows_the_estimate_lifecycle() {
-		let estimate = Producer::new();
-		let allocator = Allocator::new(estimate.consume());
-
-		let (_broadcast, track) = track(VIDEO);
-		let _sub = track.subscribe(None);
-		let share_reserved = allocator.reserve(&track.demand(), bps(4_000_000));
-		let mut share = share_reserved.consume();
-
-		estimate.set(Some(bps(2_000_000))).unwrap();
-		assert_eq!(share.changed().await.unwrap(), Some(bps(2_000_000)));
-
-		estimate.set(None).unwrap();
-		assert_eq!(share.changed().await.unwrap(), None);
-
-		drop(estimate);
-		assert!(share.changed().await.is_err());
-		assert!(share.changed().await.is_err());
-	}
-
-	/// A closed track's entry can't linger: it would be walked on every poll for the
-	/// rest of the connection, and a long-lived publisher churns tracks.
-	#[test]
-	fn a_closed_track_is_pruned() {
-		let estimate = Producer::new();
-		let allocator = Allocator::new(estimate.consume());
-
-		// Both shares are held: dropping one releases its reservation on its own,
-		// which would prove nothing about pruning the track that closed.
-		let (_first_broadcast, first) = track(VIDEO);
-		let _first_share = allocator.reserve(&first.demand(), bps(4_000_000));
-		first.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
-
-		let (_second_broadcast, second) = track(VIDEO);
-		let _second_share = allocator.reserve(&second.demand(), bps(4_000_000));
-
-		assert_eq!(allocator.registry.read().entries.len(), 1);
-	}
-
-	/// Dropping the reservation hands the room back. The registry only ever prunes
-	/// tracks that have *closed*, so a claim left behind by a track that is still
-	/// publishing would stand for the rest of the connection.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn dropping_a_reservation_releases_it() {
-		let estimate = Producer::new();
-		let allocator = Allocator::new(estimate.consume());
-		estimate.set(Some(bps(2_000_000))).unwrap();
-
-		let (_first_broadcast, first) = track(VIDEO);
-		let _first_sub = first.subscribe(None);
-		let first_reserved = allocator.reserve(&first.demand(), bps(4_000_000));
-
-		let (_second_broadcast, second) = track(VIDEO);
-		let _second_sub = second.subscribe(None);
-		let second_reserved = allocator.reserve(&second.demand(), bps(4_000_000));
-		assert_eq!(second_reserved.rate(), Some(bps(1_000_000)));
-
-		// A read handle is not the claim: the reservation outliving it is what keeps the
-		// room, and the reservation going away is what returns it.
-		let mut orphan = first_reserved.consume();
-		assert_eq!(orphan.changed().await.unwrap(), Some(bps(1_000_000)));
-
-		drop(first_reserved);
-		assert_eq!(allocator.registry.read().entries.len(), 1);
-		assert_eq!(second_reserved.rate(), Some(bps(2_000_000)));
-
-		// The orphaned reader is woken and told, rather than being left parked on a slice
-		// that will never move again. It reports the same "hold your rate" as a missing
-		// estimate, not a grant of zero that would tell an encoder to stop.
-		assert_eq!(orphan.changed().await.unwrap(), None);
-		assert_eq!(orphan.peek(), None);
-	}
-
-	/// A sender whose ceiling moved (a capture reopening at a resolution it negotiated
-	/// with the device) changes the claim in place. Re-reserving instead would claim
-	/// twice, since nothing releases the first entry while the track is still alive.
-	#[test]
-	fn update_changes_the_claim_in_place() {
-		let estimate = Producer::new();
-		let allocator = Allocator::new(estimate.consume());
-		estimate.set(Some(bps(6_000_000))).unwrap();
-
-		let (_small_broadcast, small) = track(VIDEO);
-		let _small_sub = small.subscribe(None);
-		let small_reserved = allocator.reserve(&small.demand(), bps(1_000_000));
-
-		let (_large_broadcast, large) = track(VIDEO);
-		let _large_sub = large.subscribe(None);
-		let large_reserved = allocator.reserve(&large.demand(), bps(8_000_000));
-
-		// Max-min fair: the small claim is satisfied in full, the rest goes to the other.
-		assert_eq!(small_reserved.rate(), Some(bps(1_000_000)));
-		assert_eq!(large_reserved.rate(), Some(bps(5_000_000)));
-
-		// It reopens at a mode that can use much more, and the split follows without a
-		// second entry appearing.
-		small_reserved.update(bps(4_000_000));
-		assert_eq!(allocator.registry.read().entries.len(), 2);
-		assert_eq!(small_reserved.rate(), Some(bps(3_000_000)));
-		assert_eq!(large_reserved.rate(), Some(bps(3_000_000)));
-
-		// And back down, which has to release the difference rather than hold it.
-		small_reserved.update(bps(1_000_000));
-		assert_eq!(large_reserved.rate(), Some(bps(5_000_000)));
-	}
-
-	/// Collected-language callers can relinquish a ceiling before their retained
-	/// handle is finalized, without ending the track or waiting for its subscribers.
-	#[test]
-	fn zero_ceiling_releases_share_and_probe_target() {
-		let estimate = Producer::new();
-		let allocator = Allocator::new(estimate.consume());
-		estimate.set(Some(bps(3_000_000))).unwrap();
-		let mut target = allocator.target();
-		let waiter = kio::Waiter::noop();
-
-		let (_encoder_broadcast, encoder) = track(VIDEO);
-		let _encoder_sub = encoder.subscribe(None);
-		let retired = allocator.reserve(&encoder.demand(), bps(4_000_000));
-		let replacement = allocator.reserve(&encoder.demand(), bps(4_000_000));
-		let (_sibling_broadcast, sibling) = track(VIDEO);
-		let _sibling_sub = sibling.subscribe(None);
-		let sibling = allocator.reserve(&sibling.demand(), bps(4_000_000));
-		assert_eq!(sibling.rate(), Some(bps(1_000_000)));
-		assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(12_000_000)));
-
-		retired.update(Rate::ZERO);
-		assert_eq!(retired.rate(), Some(Rate::ZERO));
-		assert_eq!(replacement.rate(), Some(bps(1_500_000)));
-		assert_eq!(sibling.rate(), Some(bps(1_500_000)));
-		assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(8_000_000)));
-		retired.update(Rate::ZERO);
-		assert!(target.poll_changed(&waiter).is_pending());
-
-		// The registration remains usable, so an encoder may resume in place.
-		retired.update(bps(4_000_000));
-		assert_eq!(sibling.rate(), Some(bps(1_000_000)));
-		assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(12_000_000)));
-		assert!(encoder.demand().is_wanted());
-	}
-
-	/// A reader parked on `changed` has to be woken by its own reservation moving, not
-	/// just by the estimate or a sibling: the encoder is sitting in a `select!` on it.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn update_wakes_a_parked_reader() {
-		let estimate = Producer::new();
-		let allocator = Allocator::new(estimate.consume());
-		estimate.set(Some(bps(6_000_000))).unwrap();
-
-		let (_broadcast, producer) = track(VIDEO);
-		let _sub = producer.subscribe(None);
-		let reserved = allocator.reserve(&producer.demand(), bps(1_000_000));
-		let mut share = reserved.consume();
-		assert_eq!(share.changed().await.unwrap(), Some(bps(1_000_000)));
-
-		let (woken, waiter) = Woken::new();
-		assert!(share.poll_changed(&waiter).is_pending());
-
-		reserved.update(bps(4_000_000));
-		assert!(woken.woken(), "raising the ceiling must wake the reader");
-		assert_eq!(share.changed().await.unwrap(), Some(bps(4_000_000)));
-	}
-
-	/// The registry is the allocator's, not a share's: a share that outlives every
-	/// allocator reports the estimate as gone rather than keeping the channel open.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn a_share_outliving_the_allocator_reports_closed() {
-		let estimate = Producer::new();
-		let allocator = Allocator::new(estimate.consume());
-
-		let (_broadcast, producer) = track(VIDEO);
-		let _sub = producer.subscribe(None);
-		let share_reserved = allocator.reserve(&producer.demand(), bps(4_000_000));
-		let mut share = share_reserved.consume();
-
-		drop(allocator);
-		drop(estimate);
-		assert!(share.changed().await.is_err());
-	}
-
-	/// An unavailable estimate and a dead producer must not look alike: a caller
-	/// holds its rate for the former and stops watching for the latter.
-	/// Reporting closure as `Ok(None)` would spin any `select!` over `changed()`,
-	/// because a closed channel is always immediately ready.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn closed_is_distinct_from_unavailable() {
-		let producer = Producer::new();
-		let mut consumer = producer.consume();
-
-		producer.set(Some(bps(1_000_000))).unwrap();
-		assert_eq!(consumer.changed().await.unwrap(), Some(bps(1_000_000)));
-
-		// Live, but the estimate went away (e.g. disconnected): still watchable.
-		producer.set(None).unwrap();
-		assert_eq!(consumer.changed().await.unwrap(), None);
-
-		// Gone for good.
-		drop(producer);
-		assert!(consumer.changed().await.is_err());
-		// And it stays terminal rather than flapping back to a value.
-		assert!(consumer.changed().await.is_err());
-	}
-
-	/// The target sums every reservation, demanded or not, and follows each one
-	/// being added, moved, released, or pruned with its track, waking the session
-	/// that follows it.
-	#[test]
-	#[cfg(feature = "async")]
-	fn the_target_sums_every_reservation() {
-		let allocator = Allocator::unlimited();
-		let mut target = allocator.target();
-		let (woken, waiter) = Woken::new();
-		assert_eq!(target.poll_changed(&waiter), Poll::Ready(Rate::ZERO));
-		assert!(target.poll_changed(&waiter).is_pending());
-
-		let (_watched_broadcast, watched) = track(VIDEO);
-		let _sub = watched.subscribe(None);
-		let watched = allocator.reserve(&watched.demand(), bps(4_000_000));
-		assert!(woken.woken(), "a reservation must wake the session");
-		assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(4_000_000)));
-
-		// Nobody watches this one, which is exactly the rung that must still be funded.
-		let (_idle_broadcast, idle_track) = track(VIDEO);
-		let idle = allocator.reserve(&idle_track.demand(), bps(1_000_000));
-		assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(5_000_000)));
-
-		idle.update(bps(2_000_000));
-		assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(6_000_000)));
-
-		drop(watched);
-		assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(2_000_000)));
-
-		// A closed track's claim leaves with the next registration, even while its
-		// reservation is still held.
-		idle_track.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
-		let (_other_broadcast, other) = track(VIDEO);
-		let _other = allocator.reserve(&other.demand(), bps(500_000));
-		assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(500_000)));
-		drop(idle);
-		assert!(
-			target.poll_changed(&waiter).is_pending(),
-			"a pruned claim is not released twice"
-		);
-	}
-
-	/// A reservation is probed while a session follows its allocator's target, and a
-	/// reader parked on an unchanged slice is woken when that flips.
-	#[test]
-	#[cfg(feature = "async")]
-	fn a_following_session_marks_reservations_probed() {
-		let estimate = Producer::new();
-		estimate.set(Some(bps(2_000_000))).unwrap();
-		let allocator = Allocator::new(estimate.consume());
-		let (_broadcast, producer) = track(VIDEO);
-		let _sub = producer.subscribe(None);
-		let reservation = allocator.reserve(&producer.demand(), bps(4_000_000));
-		let mut grant = reservation.consume();
-		let (woken, waiter) = Woken::new();
-		assert!(matches!(grant.poll_changed(&waiter), Poll::Ready(Ok(Some(rate))) if rate == bps(2_000_000)));
-		assert!(!grant.probed());
-		assert!(grant.poll_changed(&waiter).is_pending());
-
-		let target = allocator.target();
-		assert!(woken.woken(), "a session starting to probe must wake the reader");
-		assert!(matches!(grant.poll_changed(&waiter), Poll::Ready(Ok(Some(rate))) if rate == bps(2_000_000)));
-		assert!(grant.probed());
-		assert!(grant.poll_changed(&waiter).is_pending());
-
-		// A zero target turns probing off, though the session still follows it.
-		let (woken, waiter) = Woken::new();
-		assert!(grant.poll_changed(&waiter).is_pending());
-		allocator.set_target(Some(Rate::ZERO));
-		assert!(woken.woken(), "turning probing off must wake the reader");
-		assert!(matches!(grant.poll_changed(&waiter), Poll::Ready(Ok(Some(rate))) if rate == bps(2_000_000)));
-		assert!(!grant.probed());
-		allocator.set_target(None);
-		assert!(matches!(grant.poll_changed(&waiter), Poll::Ready(Ok(Some(rate))) if rate == bps(2_000_000)));
-		assert!(grant.probed());
-
-		drop(target);
-		assert!(matches!(grant.poll_changed(&waiter), Poll::Ready(Ok(Some(rate))) if rate == bps(2_000_000)));
-		assert!(!grant.probed());
-		assert!(!estimate.consume().probed(), "a whole estimate is never probed");
-	}
-
-	/// The override replaces the sum for every clone until it is cleared.
-	#[test]
-	fn an_override_replaces_the_sum() {
-		let allocator = Allocator::unlimited();
-		let mut target = allocator.target();
-		let waiter = kio::Waiter::noop();
-
-		let (_broadcast, producer) = track(VIDEO);
-		let _reserved = allocator.reserve(&producer.demand(), bps(4_000_000));
-		assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(4_000_000)));
-
-		allocator.clone().set_target(Some(Rate::ZERO));
-		assert_eq!(target.poll_changed(&waiter), Poll::Ready(Rate::ZERO));
-
-		allocator.set_target(None);
-		assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(4_000_000)));
-	}
-
-	/// Several broadcasts on one connection each read their own slice of the receive
-	/// estimate, max-min fair by ceiling, so together they never claim more than it.
-	#[test]
-	fn viewers_split_the_estimate_max_min_fair() {
-		let estimate = Producer::new();
-		let viewers = Viewers::new(estimate.weak());
-		let small = viewers.watch(bps(1_000_000)).unwrap();
-		let large = viewers.watch(bps(8_000_000)).unwrap();
-		assert_eq!(small.rate(), None, "no estimate yet: hold the selection");
-
-		estimate.set(Some(bps(6_000_000))).unwrap();
-		assert_eq!(small.rate(), Some(bps(1_000_000)));
-		assert_eq!(large.rate(), Some(bps(5_000_000)));
-
-		let third = viewers.watch(bps(4_000_000)).unwrap();
-		let grants = [&small, &large, &third].map(|viewer| viewer.rate().unwrap());
-		assert_eq!(grants, [bps(1_000_000), bps(2_500_000), bps(2_500_000)]);
-		assert!(grants.iter().map(|rate| rate.as_bps()).sum::<u64>() <= 6_000_000);
-
-		// A viewer that leaves hands its slice back.
-		drop(third);
-		assert_eq!(large.rate(), Some(bps(5_000_000)));
-	}
-
-	/// The PROBE target sums every live viewer's ceiling until overridden.
-	#[test]
-	fn the_viewers_target_sums_their_ceilings() {
-		let viewers = Viewers::default();
-		let mut target = viewers.target();
-		let waiter = kio::Waiter::noop();
-		assert_eq!(target.poll_changed(&waiter), Poll::Ready(Rate::ZERO));
-
-		let first = viewers.watch(bps(3_000_000)).unwrap();
-		let second = viewers.clone().watch(bps(2_000_000)).unwrap();
-		assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(5_000_000)));
-		first.update(bps(1_000_000)).unwrap();
-		assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(3_000_000)));
-
-		viewers.set_target(Some(Rate::ZERO)).unwrap();
-		assert_eq!(target.poll_changed(&waiter), Poll::Ready(Rate::ZERO));
-		viewers.set_target(None).unwrap();
-		assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(3_000_000)));
-
-		drop(second);
-		assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(1_000_000)));
-		drop(first);
-		assert_eq!(target.poll_changed(&waiter), Poll::Ready(Rate::ZERO));
-	}
-
-	/// The viewers' ceilings sum to at most what every PROBE encoding carries: a viewer,
-	/// update, or override past it is refused and leaves the target as it was.
-	#[test]
-	fn viewer_targets_stay_encodable() {
-		let viewers = Viewers::default();
-		let mut target = viewers.target();
-		let waiter = kio::Waiter::noop();
-		let max = Viewers::MAX_TARGET.as_bps();
-		let bounds = |res: Result<()>| matches!(res, Err(Error::BoundsExceeded(_)));
-
-		assert!(bounds(viewers.watch(bps(max + 1)).map(drop)));
-		let first = viewers.watch(bps(max - 1)).unwrap();
-		assert!(bounds(viewers.watch(bps(2)).map(drop)), "the sum would pass the limit");
-		let second = viewers.watch(bps(1)).unwrap();
-		assert_eq!(target.poll_changed(&waiter), Poll::Ready(Viewers::MAX_TARGET));
-
-		assert!(bounds(second.update(bps(2))));
-		first.update(bps(1)).unwrap();
-		assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(2)));
-		second.update(bps(max - 1)).unwrap();
-		assert_eq!(target.poll_changed(&waiter), Poll::Ready(Viewers::MAX_TARGET));
-
-		viewers.set_target(Some(bps(1_000_000))).unwrap();
-		assert!(bounds(viewers.set_target(Some(bps(max + 1)))));
-		assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(1_000_000)));
-		viewers.set_target(Some(Viewers::MAX_TARGET)).unwrap();
-		assert_eq!(target.poll_changed(&waiter), Poll::Ready(Viewers::MAX_TARGET));
-	}
-
-	/// A held viewer is what requests the receive estimate (and so PROBE); the registry
-	/// alone is not, so a session holding one opens no PROBE stream.
-	#[test]
-	fn a_viewer_requests_the_estimate() {
-		let estimate = Producer::new();
-		let viewers = Viewers::new(estimate.weak());
-		assert!(!estimate.demand().wanted());
-
-		let viewer = viewers.watch(bps(1_000_000)).unwrap();
-		assert!(estimate.demand().wanted());
-		let grant = viewer.consume();
-		drop(viewer);
-		assert!(
-			estimate.demand().wanted(),
-			"a grant read from the viewer still wants it"
-		);
-		drop(grant);
-		assert!(!estimate.demand().wanted());
-	}
-}
+mod tests;

@@ -605,7 +605,7 @@ func (m *TrackStreamProducer) producer() ffi.MoqMediaProducer {
 	return ffi.MoqMediaProducerStream{Producer: m.inner}
 }
 
-// Read is one encoded frame, a ReadGap, or a ReadEnd, in delivery order.
+// Read is one encoded frame, a ReadGap, a ReadEnd, or a ReadUnknown, in delivery order.
 type Read interface{ read() }
 
 // ReadFrame is an encoded frame and its container metadata.
@@ -621,9 +621,13 @@ type ReadGap struct {
 // are its remaining media; the first at or past End comes from a fresh encoder.
 type ReadEnd struct{ End moq.Timestamp }
 
-func (ReadFrame) read() {}
-func (ReadGap) read()   {}
-func (ReadEnd) read()   {}
+// ReadUnknown is a read this version of the package cannot name yet; skip it.
+type ReadUnknown struct{}
+
+func (ReadFrame) read()   {}
+func (ReadGap) read()     {}
+func (ReadEnd) read()     {}
+func (ReadUnknown) read() {}
 
 func mediaRead(raw ffi.MoqMediaRead) (Read, error) {
 	switch read := raw.(type) {
@@ -633,6 +637,8 @@ func mediaRead(raw ffi.MoqMediaRead) (Read, error) {
 		return ReadGap{Timestamp: read.Timestamp, Duration: read.Duration}, nil
 	case ffi.MoqMediaReadEnd:
 		return ReadEnd{End: read.End}, nil
+	case ffi.MoqMediaReadUnknown:
+		return ReadUnknown{}, nil
 	}
 	return nil, fmt.Errorf("unknown media read: %T", raw)
 }

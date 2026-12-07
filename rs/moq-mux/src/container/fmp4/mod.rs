@@ -710,7 +710,7 @@ pub(crate) fn synthesize_video_trak(
 			// samples, so it stays avc1.
 			let catalog_record = config.description.as_ref().is_some_and(|d| !d.is_empty());
 			let empty = avcc.sequence_parameter_sets.is_empty() && avcc.picture_parameter_sets.is_empty();
-			if h264.inline && (catalog_record || empty) {
+			if h264.in_band && (catalog_record || empty) {
 				mp4_atom::Codec::from(mp4_atom::Avc3 {
 					visual,
 					avcc,

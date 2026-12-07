@@ -25,7 +25,7 @@ that head's `sh/dispatch.sh` and `sh/rs/select.sh`, rather than applying today's
 rules to old changes. Recover discarded groups with the REST compare and
 contents endpoints. Four attempts could not recover that dispatcher and diff,
 leaving 1,979 classified attempts. The
-[per-attempt evidence](ci-selection-audit.json) includes both SHAs,
+[per-attempt evidence](https://github.com/moq-dev/moq/blob/cb98f74a00/.github/ci-selection-audit.json) includes both SHAs,
 run IDs, conclusions, triggers, and observations. Run IDs resolve under
 `https://github.com/moq-dev/moq/actions/runs/<run_id>`.
 

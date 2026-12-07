@@ -49,7 +49,7 @@ from moq_ffi import (
 )
 
 from . import subscribe as _subscribe
-from ._read import End, Gap, _end, _gap
+from ._read import End, Gap, Unknown, _end, _gap
 from ._records import Frame, Subscription, Timestamp, _subscription
 from ._stream import _Stream
 from .publish import BroadcastProducer, TrackDemand, TrackRequest
@@ -139,8 +139,8 @@ class MediaFrame:
         return MediaFrame(frame.payload, Timestamp._from_ffi(frame.timestamp), frame.keyframe)
 
 
-Read = MediaFrame | Gap | End
-"""One encoded frame, a lost span, or an encoder end, in delivery order."""
+Read = MediaFrame | Gap | End | Unknown
+"""One encoded frame, a lost span, or an encoder end, in delivery order, or a read kind this version cannot name."""
 
 
 @dataclass(frozen=True)
@@ -372,6 +372,8 @@ class TrackConsumer(_Stream[Read]):
             return _gap(value.timestamp, value.duration)
         if isinstance(value, MoqMediaRead.END):
             return _end(value.end)
+        if isinstance(value, MoqMediaRead.UNKNOWN):
+            return Unknown()
         raise TypeError(f"unknown media read: {value!r}")
 
     def cancel(self) -> None:
@@ -485,6 +487,7 @@ __all__ = [
     "Read",
     "Gap",
     "End",
+    "Unknown",
     "CatalogProducer",
     "CatalogConsumer",
     "TrackProducer",
