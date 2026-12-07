@@ -34,6 +34,19 @@ pub(crate) struct Snapshot {
 	pub generation: Option<Arc<str>>,
 }
 
+/// What a media playlist's segments are.
+#[derive(Clone, Copy)]
+pub(crate) enum Format<'a> {
+	/// CMAF fragments (`.m4s`) decoding under the init `init.{init}.mp4`, except where a segment
+	/// names another [`map`](Segment::map).
+	Cmaf {
+		/// The hash naming the rendition's own init.
+		init: &'a str,
+	},
+	/// Standalone WebVTT files (`.vtt`), which map no init.
+	WebVtt,
+}
+
 /// One listed segment.
 pub(crate) struct Segment {
 	/// The source segment number; the URI is `seg/{tag}.{segment}.m4s`.
@@ -58,13 +71,12 @@ pub(crate) struct Segment {
 	pub program_date_time: Option<Wall>,
 }
 
-/// Render a media playlist for one rendition from a [`Snapshot`], mapping `init.{init}.mp4`
-/// except where a segment names another [`map`](Segment::map).
+/// Render a media playlist for one rendition from a [`Snapshot`] of segments in `format`.
 ///
 /// `query` is an optional query string (without the leading `?`, e.g. `jwt=<token>`)
 /// appended to every child URL (the init map and each segment), so a stock player that
 /// does not replay request headers still carries a credential on its follow-up requests.
-pub(crate) fn render_media(snapshot: &Snapshot, init: &str, query: Option<&str>) -> String {
+pub(crate) fn render_media(snapshot: &Snapshot, format: Format<'_>, query: Option<&str>) -> String {
 	let suffix = query.map(|q| format!("?{q}")).unwrap_or_default();
 	let generation = snapshot
 		.generation
@@ -93,8 +105,14 @@ pub(crate) fn render_media(snapshot: &Snapshot, init: &str, query: Option<&str>)
 	fn map<'a>(segment: &'a Segment, init: &'a str) -> &'a str {
 		segment.map.as_deref().unwrap_or(init)
 	}
-	let mut current = snapshot.segments.first().map_or(init, |segment| map(segment, init));
-	let _ = writeln!(out, "#EXT-X-MAP:URI=\"init.{current}.mp4{suffix}\"");
+	let (init, extension) = match format {
+		Format::Cmaf { init } => (Some(init), "m4s"),
+		Format::WebVtt => (None, "vtt"),
+	};
+	let mut current = init.map(|init| snapshot.segments.first().map_or(init, |segment| map(segment, init)));
+	if let Some(current) = current {
+		let _ = writeln!(out, "#EXT-X-MAP:URI=\"init.{current}.mp4{suffix}\"");
+	}
 
 	// The wall clock a player derives for the next segment from the last one stated.
 	let mut derived: Option<Wall> = None;
@@ -103,9 +121,11 @@ pub(crate) fn render_media(snapshot: &Snapshot, init: &str, query: Option<&str>)
 			let _ = writeln!(out, "#EXT-X-DISCONTINUITY");
 		}
 		// A new init follows the discontinuity its reconfigure starts (RFC 8216 4.3.2.5).
-		if map(segment, init) != current {
-			current = map(segment, init);
-			let _ = writeln!(out, "#EXT-X-MAP:URI=\"init.{current}.mp4{suffix}\"");
+		if let (Some(init), Some(mapped)) = (init, current.as_mut())
+			&& map(segment, init) != *mapped
+		{
+			*mapped = map(segment, init);
+			let _ = writeln!(out, "#EXT-X-MAP:URI=\"init.{mapped}.mp4{suffix}\"");
 		}
 		// Restated wherever it moves, so a segment keeps its wall clock whichever segment the
 		// window starts at.
@@ -123,7 +143,11 @@ pub(crate) fn render_media(snapshot: &Snapshot, init: &str, query: Option<&str>)
 			let _ = writeln!(out, "#EXT-X-GAP");
 		}
 		let _ = writeln!(out, "#EXTINF:{:.5},", segment.duration.as_secs_f64());
-		let _ = writeln!(out, "seg/{generation}{}.{}.m4s{suffix}", segment.tag, segment.segment);
+		let _ = writeln!(
+			out,
+			"seg/{generation}{}.{}.{extension}{suffix}",
+			segment.tag, segment.segment
+		);
 	}
 
 	if snapshot.finished {
@@ -169,7 +193,7 @@ mod tests {
 			generation: None,
 		};
 
-		let out = render_media(&snapshot, "0123abcd", None);
+		let out = render_media(&snapshot, Format::Cmaf { init: "0123abcd" }, None);
 		assert!(out.starts_with("#EXTM3U\n#EXT-X-VERSION:6\n"));
 		assert!(out.contains("#EXT-X-TARGETDURATION:2\n"));
 		assert!(out.contains("#EXT-X-MEDIA-SEQUENCE:10\n"));
@@ -181,7 +205,7 @@ mod tests {
 		assert!(!out.contains("#EXT-X-ENDLIST"));
 
 		// A credential rides every child URL so a header-less player keeps sending it.
-		let signed = render_media(&snapshot, "0123abcd", Some("jwt=abc.def"));
+		let signed = render_media(&snapshot, Format::Cmaf { init: "0123abcd" }, Some("jwt=abc.def"));
 		assert!(signed.contains("#EXT-X-MAP:URI=\"init.0123abcd.mp4?jwt=abc.def\"\n"));
 		assert!(signed.contains("\nseg/ab12cd34.10.m4s?jwt=abc.def\n"));
 		assert!(signed.contains("\nseg/ab12cd34.11.m4s?jwt=abc.def\n"));
@@ -215,7 +239,7 @@ mod tests {
 			generation: None,
 		};
 
-		let out = render_media(&snapshot, "0123abcd", None);
+		let out = render_media(&snapshot, Format::Cmaf { init: "0123abcd" }, None);
 		assert!(
 			out.contains(
 				"seg/ab12cd34.1.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:10.000Z\n#EXTINF:2.00000,\nseg/ab12cd34.2.m4s\n"
@@ -248,7 +272,7 @@ mod tests {
 			generation: None,
 		};
 
-		let out = render_media(&snapshot, "0123abcd", None);
+		let out = render_media(&snapshot, Format::Cmaf { init: "0123abcd" }, None);
 		let stated: Vec<_> = out
 			.lines()
 			.filter_map(|line| line.strip_prefix("#EXT-X-PROGRAM-DATE-TIME:"))
@@ -283,7 +307,7 @@ mod tests {
 			generation: Some("run-7".into()),
 		};
 
-		let out = render_media(&snapshot, "0123abcd", Some("jwt=x"));
+		let out = render_media(&snapshot, Format::Cmaf { init: "0123abcd" }, Some("jwt=x"));
 		assert!(out.contains("#EXT-X-MAP:URI=\"init.0123abcd.mp4?jwt=x\"\n"));
 		assert!(out.contains("\nseg/run-7.ab12cd34.0.m4s?jwt=x\n"));
 	}
@@ -307,7 +331,7 @@ mod tests {
 			generation: None,
 		};
 
-		let out = render_media(&snapshot, "0123abcd", None);
+		let out = render_media(&snapshot, Format::Cmaf { init: "0123abcd" }, None);
 		assert!(out.contains("#EXT-X-ENDLIST\n"));
 		assert!(!out.contains("PROGRAM-DATE-TIME"));
 	}
@@ -338,7 +362,7 @@ mod tests {
 			generation: None,
 		};
 
-		let out = render_media(&snapshot, "11111111", None);
+		let out = render_media(&snapshot, Format::Cmaf { init: "11111111" }, None);
 		assert!(
 			out.contains(
 				"#EXT-X-MAP:URI=\"init.00000000.mp4\"\n#EXTINF:2.00000,\nseg/ab12cd34.3.m4s\n#EXTINF:2.00000,\nseg/ab12cd34.4.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"init.11111111.mp4\"\n#EXTINF:2.00000,\nseg/ab12cd34.5.m4s\n"
