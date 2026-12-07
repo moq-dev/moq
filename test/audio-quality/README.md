@@ -348,7 +348,7 @@ player's own count, which its stats panel shows, is read alongside:
 - `recover_ms`: the longest audio took to return after a disturbance: from the ring stalling, or
   audio more than one codec frame off where it rested (its median lag over the 5 s before), either
   way, to audio back within a frame of that rest: how long a stall costs, which a player may trade
-  against the audio it keeps. Budgeted on every browser and native row with a 1000 ms hiccup.
+  against the audio it keeps. Budgeted on every browser and native row with a 1100 ms hiccup.
 - `converge_ms`: from first audio to the last time the target moved more than one 20 ms bucket from
   its final value.
 - `render_load`: Chromium's render capacity, the share of each quantum's budget the graph used.
