@@ -872,8 +872,8 @@ async fn reconfigured_zero_duration_drains_open_cluster() {
 	);
 }
 
-/// A cue that goes out before a frame, into the cluster a switch to a zero cap left open, closes
-/// that cluster and keeps the frame behind it.
+/// After a switch to a zero cap, the cluster it found open goes out first, then the cue that goes
+/// before a frame, then that frame.
 #[tokio::test(start_paused = true)]
 async fn reconfigured_zero_duration_keeps_the_frame_behind_a_cue() {
 	use hang::catalog::TextFormat;
