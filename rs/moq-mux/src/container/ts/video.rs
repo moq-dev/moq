@@ -19,12 +19,19 @@ pub(super) enum Codec {
 }
 
 impl Codec {
-	/// Whether this NAL ends the coded video sequence the picture clock times. In HEVC only the
-	/// base layer's does: an enhancement layer's EOS (F.7.4.2.4.4) ends that layer alone.
-	fn end(self, nal: &[u8]) -> bool {
+	/// Whether this NAL is an EOS or EOB, which ends its AU, and whether it ends the coded video
+	/// sequence the picture clock times. In HEVC only the base layer's does: an enhancement
+	/// layer's EOS (F.7.4.2.4.4) ends that layer alone.
+	fn end(self, nal: &[u8]) -> (bool, bool) {
 		match self {
-			Self::Avc => matches!(nal[0] & 31, 10 | 11),
-			Self::Hevc => matches!((nal[0] >> 1) & 63, 36 | 37) && crate::codec::h265::is_base_layer(nal),
+			Self::Avc => {
+				let end = matches!(nal[0] & 31, 10 | 11);
+				(end, end)
+			}
+			Self::Hevc => {
+				let end = matches!((nal[0] >> 1) & 63, 36 | 37);
+				(end, end && crate::codec::h265::is_base_layer(nal))
+			}
 		}
 	}
 
@@ -69,7 +76,8 @@ impl Codec {
 				let layer = crate::codec::h265::layer_id(nal)
 					.ok_or(crate::codec::h265::Error::NalTooShort)
 					.map_err(crate::Error::from)?;
-				let slice = kind <= 31;
+				// The slice types `h265::Split` frames: reserved VCL types open no picture.
+				let slice = matches!(kind, 0..=9 | 16..=23);
 				let first = if slice {
 					*nal.get(2)
 						.ok_or(crate::codec::h265::Error::NalTooShort)
@@ -278,19 +286,23 @@ impl Assembly {
 			self.searched = 0;
 			let (_, slice) = self.codec.boundary(&nal)?;
 			self.has_slice |= slice;
-			self.ending = self.codec.end(&nal);
+			let (end, sequence) = self.codec.end(&nal);
+			self.ending = sequence;
 			self.current.extend_from_slice(&START_CODE);
 			self.current.extend_from_slice(&nal);
 			self.spend(consumed);
 			self.account()?;
-			if self.ending {
+			if end {
 				if self.has_slice {
 					return self.emit();
 				}
+				// An end with no picture, such as a higher layer's EOS trailing the AU its base
+				// EOS already closed, joins no later AU.
 				self.current.clear();
 				self.stamp = None;
-				self.ending = false;
-				self.clock.reset();
+				if std::mem::take(&mut self.ending) {
+					self.clock.reset();
+				}
 				self.account()?;
 			}
 		}
@@ -556,6 +568,41 @@ mod tests {
 			);
 			assert!(!units[0].end_sequence);
 			assert_eq!(units[1].data.as_ref(), [START_CODE.as_ref(), &next].concat());
+		}
+
+		// A layer-1 EOS trailing the base EOS that closed the AU joins neither AU.
+		let (eos, layered_eos) = ([0x48, 0x01], [0x48, 0x09]);
+		let staging = Arc::default();
+		let mut assembly = Assembly::new(Codec::Hevc);
+		let data = [&[0, 0, 1][..], &base, &[0, 0, 1], &eos, &[0, 0, 1], &layered_eos, &[0, 0, 1], &next].concat();
+		assembly.push(pending(&staging, &data, Some(90_000))).unwrap();
+		let mut units = Vec::new();
+		drain(&mut assembly, true, &mut units);
+		assert_eq!(units.len(), 2);
+		assert_eq!(units[0].data.as_ref(), [START_CODE.as_ref(), &base, &START_CODE, &eos].concat());
+		assert!(units[0].end_sequence);
+		assert_eq!(units[1].data.as_ref(), [START_CODE.as_ref(), &next].concat());
+	}
+
+	/// A reserved VCL type opens no picture, as `h265::Split` frames it, even with the bit a
+	/// first slice segment sets.
+	#[test]
+	fn hevc_reserved_vcl_types_open_no_access_unit() {
+		let base = [0x26, 0x01, 0x80, 0xaa];
+		let next = [0x02, 0x01, 0x80, 0xcc];
+		for kind in [10u8, 15, 24, 31] {
+			let reserved = [kind << 1, 0x01, 0x80];
+			let staging = Arc::default();
+			let mut assembly = Assembly::new(Codec::Hevc);
+			let data = [&[0, 0, 1][..], &base, &[0, 0, 1], &reserved, &[0, 0, 1], &next].concat();
+			assembly.push(pending(&staging, &data, Some(90_000))).unwrap();
+			let mut units = Vec::new();
+			drain(&mut assembly, true, &mut units);
+			assert_eq!(units.len(), 2, "type {kind}");
+			assert_eq!(
+				units[0].data.as_ref(),
+				[START_CODE.as_ref(), &base, &START_CODE, &reserved].concat()
+			);
 		}
 	}
 
