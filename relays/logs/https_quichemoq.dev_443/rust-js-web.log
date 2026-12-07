@@ -5,13 +5,13 @@
 [page] https://quichemoq.dev:443 negotiated ALPN: moqt-22
 [page] peer SETUP options: vars=[] bytes=[0x7:27B]
 [page] subscribe_namespace written: requestId=0
-[page] announced: broadcast=smoke-rust-4159-2848.hang active=true
-[page] subscribe start: id=2 broadcast=smoke-rust-4159-2848.hang track=catalog.json
-[page] subscribe written: id=2 broadcast=smoke-rust-4159-2848.hang track=catalog.json
-[page] subscribe ok: id=2 broadcast=smoke-rust-4159-2848.hang track=catalog.json
-[page] received catalog hang smoke-rust-4159-2848.hang {video: Object, sync: Object}
-[page] subscribe start: id=4 broadcast=smoke-rust-4159-2848.hang track=0.avc3
-[page] subscribe written: id=4 broadcast=smoke-rust-4159-2848.hang track=0.avc3
-[page] subscribe ok: id=4 broadcast=smoke-rust-4159-2848.hang track=0.avc3
-[page] received catalog hang smoke-rust-4159-2848.hang {video: Object, sync: Object}
-decoded 11 frames from smoke-rust-4159-2848.hang (vite)
+[page] announced: broadcast=smoke-rust-4185-14001.hang active=true
+[page] subscribe start: id=2 broadcast=smoke-rust-4185-14001.hang track=catalog.json
+[page] subscribe written: id=2 broadcast=smoke-rust-4185-14001.hang track=catalog.json
+[page] subscribe ok: id=2 broadcast=smoke-rust-4185-14001.hang track=catalog.json
+[page] received catalog hang smoke-rust-4185-14001.hang {video: Object, sync: Object}
+[page] subscribe start: id=4 broadcast=smoke-rust-4185-14001.hang track=0.avc3
+[page] subscribe written: id=4 broadcast=smoke-rust-4185-14001.hang track=0.avc3
+[page] subscribe ok: id=4 broadcast=smoke-rust-4185-14001.hang track=0.avc3
+[page] received catalog hang smoke-rust-4185-14001.hang {video: Object, sync: Object}
+decoded 9 frames from smoke-rust-4185-14001.hang (vite)

@@ -1,21 +1,21 @@
-publishing smoke-js-web-4159-11840.hang (fake camera, vite) to https://34-72-6-160.sslip.io:443/moq-test
+publishing smoke-js-web-4185-7414.hang (fake camera, vite) to https://34-72-6-160.sslip.io:443/moq-test
+[page] encoding audio {codec: opus, sampleRate: 48000, numberOfChannels: 2, bitrate: 64000, opus: Object}
 [page] negotiated protocol: moq-lite-06
 [page] https://34-72-6-160.sslip.io:443 connected via WebTransport
 [page] https://34-72-6-160.sslip.io:443 negotiated ALPN: moq-lite-06
 [page] announce: prefix=
-[page] encoding audio {codec: opus, sampleRate: 48000, numberOfChannels: 2, bitrate: 64000, opus: Object}
-[page] announce: broadcast=smoke-js-web-4159-11840.hang active=true identity=4288ecc439833c9f8d6e513c1f872331
-[page] track info: broadcast=smoke-js-web-4159-11840.hang track=catalog.json
-[page] publish ok: broadcast=smoke-js-web-4159-11840.hang track=catalog.json
-[page] track info: broadcast=smoke-js-web-4159-11840.hang track=audio
-[page] track info: broadcast=smoke-js-web-4159-11840.hang track=video
-[page] publish ok: broadcast=smoke-js-web-4159-11840.hang track=video
-[page] publish ok: broadcast=smoke-js-web-4159-11840.hang track=audio
-[page] subscribe update: broadcast=smoke-js-web-4159-11840.hang track=audio
-[page] subscribe update: broadcast=smoke-js-web-4159-11840.hang track=video
-[page] subscribe update: broadcast=smoke-js-web-4159-11840.hang track=audio
-[page] subscribe update: broadcast=smoke-js-web-4159-11840.hang track=audio
-[page] subscribe update: broadcast=smoke-js-web-4159-11840.hang track=video
-[page] publish error: broadcast=smoke-js-web-4159-11840.hang track=video error=remote error: 1
-[page] publish error: broadcast=smoke-js-web-4159-11840.hang track=catalog.json error=remote error: 1
-[page] publish error: broadcast=smoke-js-web-4159-11840.hang track=audio error=remote error: 1
+[page] announce: broadcast=smoke-js-web-4185-7414.hang active=true identity=44fbe4dfee52dd2563a1bf02d5b55474
+[page] track info: broadcast=smoke-js-web-4185-7414.hang track=catalog.json
+[page] publish ok: broadcast=smoke-js-web-4185-7414.hang track=catalog.json
+[page] track info: broadcast=smoke-js-web-4185-7414.hang track=video
+[page] track info: broadcast=smoke-js-web-4185-7414.hang track=audio
+[page] publish ok: broadcast=smoke-js-web-4185-7414.hang track=video
+[page] publish ok: broadcast=smoke-js-web-4185-7414.hang track=audio
+[page] subscribe update: broadcast=smoke-js-web-4185-7414.hang track=audio
+[page] subscribe update: broadcast=smoke-js-web-4185-7414.hang track=video
+[page] subscribe update: broadcast=smoke-js-web-4185-7414.hang track=audio
+[page] subscribe update: broadcast=smoke-js-web-4185-7414.hang track=video
+[page] subscribe update: broadcast=smoke-js-web-4185-7414.hang track=audio
+[page] publish error: broadcast=smoke-js-web-4185-7414.hang track=video error=remote error: 1
+[page] publish error: broadcast=smoke-js-web-4185-7414.hang track=catalog.json error=remote error: 1
+[page] publish error: broadcast=smoke-js-web-4185-7414.hang track=audio error=remote error: 1

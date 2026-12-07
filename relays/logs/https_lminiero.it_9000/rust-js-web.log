@@ -1,17 +1,18 @@
 [page] No available adapters.
 [page] [video] rendering with Canvas2D: no adapter
+[page] https://lminiero.it:9000 WebTransport not open after 500ms; dialing a second
 [page] negotiated protocol: moqt-22
 [page] https://lminiero.it:9000 connected via WebTransport
 [page] https://lminiero.it:9000 negotiated ALPN: moqt-22
 [page] peer SETUP options: vars=[0x6=10, 0x8=1] bytes=[0x7:18B]
 [page] subscribe_namespace written: requestId=0
-[page] announced: broadcast=smoke-rust-4159-3401.hang active=true
-[page] subscribe start: id=2 broadcast=smoke-rust-4159-3401.hang track=catalog.json
-[page] subscribe written: id=2 broadcast=smoke-rust-4159-3401.hang track=catalog.json
-[page] subscribe ok: id=2 broadcast=smoke-rust-4159-3401.hang track=catalog.json
-[page] received catalog hang smoke-rust-4159-3401.hang {video: Object, sync: Object}
-[page] subscribe start: id=4 broadcast=smoke-rust-4159-3401.hang track=0.avc3
-[page] join head: group=10331 objects=1
-[page] subscribe written: id=4 broadcast=smoke-rust-4159-3401.hang track=0.avc3
-[page] subscribe ok: id=4 broadcast=smoke-rust-4159-3401.hang track=0.avc3
-decoded 8 frames from smoke-rust-4159-3401.hang (vite)
+[page] announced: broadcast=smoke-rust-4185-4576.hang active=true
+[page] subscribe start: id=2 broadcast=smoke-rust-4185-4576.hang track=catalog.json
+[page] subscribe written: id=2 broadcast=smoke-rust-4185-4576.hang track=catalog.json
+[page] subscribe ok: id=2 broadcast=smoke-rust-4185-4576.hang track=catalog.json
+[page] received catalog hang smoke-rust-4185-4576.hang {video: Object, sync: Object}
+[page] subscribe start: id=4 broadcast=smoke-rust-4185-4576.hang track=0.avc3
+[page] join head: group=10327 objects=1
+[page] subscribe written: id=4 broadcast=smoke-rust-4185-4576.hang track=0.avc3
+[page] subscribe ok: id=4 broadcast=smoke-rust-4185-4576.hang track=0.avc3
+decoded 14 frames from smoke-rust-4185-4576.hang (vite)
