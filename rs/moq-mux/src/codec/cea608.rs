@@ -41,22 +41,43 @@ pub(crate) fn h265_sei(header: u8) -> bool {
 	matches!((header >> 1) & 0x3f, 39 | 40)
 }
 
-/// The NAL shape of a captioned codec: its header length and which first bytes are SEI.
+/// The NAL shape of a captioned codec: its header length, which first bytes are SEI and SPS, and
+/// the reorder depth an SPS or a decoder configuration record declares.
 #[derive(Clone, Copy)]
 pub(crate) struct Codec {
 	pub header: usize,
 	pub sei: fn(u8) -> bool,
+	pub sps: fn(u8) -> bool,
+	/// The catalog `reorder` an SPS NAL unit declares.
+	pub reorder: fn(&[u8]) -> Option<u8>,
+	/// The catalog `reorder` an avcC or hvcC record declares.
+	pub record: fn(&[u8]) -> Option<u8>,
 }
 
 impl Codec {
 	pub const H264: Self = Self {
 		header: 1,
 		sei: h264_sei,
+		sps: |header| header & 0x1f == 7,
+		reorder: |nal| crate::codec::h264::config_from_sps(nal).ok()?.reorder,
+		record: |record| crate::codec::h264::config_from_avcc(record).ok()?.reorder,
 	};
 	pub const H265: Self = Self {
 		header: 2,
 		sei: h265_sei,
+		sps: |header| (header >> 1) & 0x3f == 33,
+		reorder: |nal| crate::codec::h265::config_from_sps(nal, true).ok()?.reorder,
+		record: |record| crate::codec::h265::config_from_hvcc(record).ok()?.reorder,
 	};
+}
+
+/// What an access unit's SEI and SPS NAL units carry.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Access {
+	/// Its valid 608 `cc_data` triples, up to [`MAX_TRIPLES`].
+	pub triples: Vec<Triple>,
+	/// The deepest reordering an SPS in it declares.
+	pub reorder: Option<u8>,
 }
 
 /// The NAL length prefix size an avcC record declares (validated by the caller).
@@ -69,10 +90,17 @@ pub(crate) fn hvcc_length_size(record: &[u8]) -> usize {
 	record.get(21).map_or(4, |byte| (byte & 0x03) as usize + 1)
 }
 
-/// Append the valid (non-padding) 608 `cc_data` triples of one SEI NAL unit to `out`, up to
-/// [`MAX_TRIPLES`].
-pub(crate) fn nal(nal: &[u8], codec: Codec, out: &mut Vec<Triple>) {
-	if nal.len() <= codec.header || !(codec.sei)(nal[0]) {
+/// Add what one NAL unit carries to `out`: an SEI's valid (non-padding) 608 `cc_data` triples, up
+/// to [`MAX_TRIPLES`], or the reorder depth an SPS declares.
+pub(crate) fn nal(nal: &[u8], codec: Codec, out: &mut Access) {
+	if nal.len() <= codec.header {
+		return;
+	}
+	if (codec.sps)(nal[0]) {
+		out.reorder = out.reorder.max((codec.reorder)(nal));
+		return;
+	}
+	if !(codec.sei)(nal[0]) {
 		return;
 	}
 	let Some(rbsp) = crate::codec::annexb::rbsp_bytes(nal, codec.header) else {
@@ -80,7 +108,7 @@ pub(crate) fn nal(nal: &[u8], codec: Codec, out: &mut Vec<Triple>) {
 	};
 	for (kind, payload) in crate::codec::annexb::sei_messages(&rbsp) {
 		if kind == SEI_USER_DATA_REGISTERED {
-			cc_data(payload, out);
+			cc_data(payload, &mut out.triples);
 		}
 	}
 }
@@ -119,9 +147,9 @@ fn cc_data(payload: &[u8], out: &mut Vec<Triple>) {
 	}
 }
 
-/// Append the valid triples of an access unit's SEI NAL units, which are Annex-B, or
+/// Add what an access unit's SEI and SPS NAL units carry to `out`. Its NAL units are Annex-B, or
 /// length-prefixed when `length_size` is set.
-pub(crate) fn access_unit(payload: &bytes::Bytes, length_size: Option<usize>, codec: Codec, out: &mut Vec<Triple>) {
+pub(crate) fn access_unit(payload: &bytes::Bytes, length_size: Option<usize>, codec: Codec, out: &mut Access) {
 	match length_size {
 		Some(size) => {
 			let Ok(nals) = crate::codec::annexb::length_prefixed_nals(payload, size) else {
@@ -144,8 +172,8 @@ pub(crate) fn access_unit(payload: &bytes::Bytes, length_size: Option<usize>, co
 	}
 }
 
-/// Reads the captions of length-prefixed access units that arrive in pieces, holding only SEI NAL
-/// units, so a sample streams through without being staged.
+/// Reads the captions and declared reordering of length-prefixed access units that arrive in
+/// pieces, holding only SEI and SPS NAL units, so a sample streams through without being staged.
 pub(crate) struct Scanner {
 	length_size: usize,
 	codec: Codec,
@@ -153,7 +181,7 @@ pub(crate) struct Scanner {
 	length: usize,
 	read: usize,
 	sei: Vec<u8>,
-	triples: Vec<Triple>,
+	access: Access,
 }
 
 enum Scan {
@@ -176,7 +204,7 @@ impl Scanner {
 			length: 0,
 			read: 0,
 			sei: Vec::new(),
-			triples: Vec::new(),
+			access: Access::default(),
 		}
 	}
 
@@ -198,7 +226,7 @@ impl Scanner {
 					}
 				}
 				Scan::Header(len) => {
-					let keep = (self.codec.sei)(data[0]) && len <= MAX_SEI;
+					let keep = ((self.codec.sei)(data[0]) || (self.codec.sps)(data[0])) && len <= MAX_SEI;
 					self.state = if keep {
 						self.sei.clear();
 						Scan::Keep(len)
@@ -212,7 +240,7 @@ impl Scanner {
 					data = &data[take..];
 					self.state = match remaining - take {
 						0 => {
-							nal(&self.sei, self.codec, &mut self.triples);
+							nal(&self.sei, self.codec, &mut self.access);
 							Scan::Length
 						}
 						left => Scan::Keep(left),
@@ -230,13 +258,13 @@ impl Scanner {
 		}
 	}
 
-	/// End the current sample and return its triples, ready for the next sample.
-	pub fn finish(&mut self) -> Vec<Triple> {
+	/// End the current sample and return what it carried, ready for the next sample.
+	pub fn finish(&mut self) -> Access {
 		self.state = Scan::Length;
 		self.length = 0;
 		self.read = 0;
 		self.sei.clear();
-		std::mem::take(&mut self.triples)
+		std::mem::take(&mut self.access)
 	}
 }
 
@@ -384,24 +412,24 @@ mod tests {
 			annexb.extend_from_slice(&[0, 0, 0, 1]);
 			annexb.extend_from_slice(nal);
 		}
-		let mut out = Vec::new();
+		let mut out = Access::default();
 		access_unit(&annexb.into(), None, Codec::H264, &mut out);
-		assert_eq!(out, want);
+		assert_eq!(out.triples, want);
 
 		let sample = prefixed(&[&idr, &sei]);
-		let mut out = Vec::new();
+		let mut out = Access::default();
 		access_unit(&sample.clone().into(), Some(4), Codec::H264, &mut out);
-		assert_eq!(out, want);
+		assert_eq!(out.triples, want);
 
 		// Whole, or split at every byte, the scanner finds the same triples.
 		let mut scanner = Scanner::new(4, Codec::H264);
 		scanner.push(&sample);
-		assert_eq!(scanner.finish(), want);
+		assert_eq!(scanner.finish().triples, want);
 		for byte in sample.chunks(1) {
 			scanner.push(byte);
 		}
-		assert_eq!(scanner.finish(), want);
-		assert!(scanner.finish().is_empty());
+		assert_eq!(scanner.finish().triples, want);
+		assert_eq!(scanner.finish(), Access::default());
 	}
 
 	#[test]
@@ -409,9 +437,9 @@ mod tests {
 		// A prefix SEI NAL unit header (type 39) in front of the same message.
 		let mut nal = vec![39 << 1, 0x01];
 		nal.extend_from_slice(&sei(&[(0, [0x94, 0x20])])[1..]);
-		let mut out = Vec::new();
+		let mut out = Access::default();
 		self::nal(&nal, Codec::H265, &mut out);
-		assert_eq!(out.len(), 1);
+		assert_eq!(out.triples.len(), 1);
 	}
 
 	#[test]
@@ -419,15 +447,15 @@ mod tests {
 		let mut nal = sei(&[(0, [0x94, 0x20])]);
 		// cc_valid cleared.
 		nal[13] = 0xf8;
-		let mut out = Vec::new();
+		let mut out = Access::default();
 		self::nal(&nal, Codec::H264, &mut out);
-		assert!(out.is_empty());
+		assert!(out.triples.is_empty());
 
 		// AFD (`DTG1`) is T.35 too.
 		let mut afd = sei(&[(0, [0x94, 0x20])]);
 		afd[6..10].copy_from_slice(b"DTG1");
 		self::nal(&afd, Codec::H264, &mut out);
-		assert!(out.is_empty());
+		assert!(out.triples.is_empty());
 	}
 
 	#[test]
@@ -435,13 +463,13 @@ mod tests {
 		let mut nal = sei(&[(0, [0x94, 0x20])]);
 		// Claim three triples where one is present.
 		nal[11] = 0x43;
-		let mut out = Vec::new();
+		let mut out = Access::default();
 		self::nal(&nal, Codec::H264, &mut out);
-		assert!(out.is_empty());
+		assert!(out.triples.is_empty());
 		// One without even its em_data byte.
 		let short = [0x06, 4, 9, 0xb5, 0x00, 0x31, b'G', b'A', b'9', b'4', 0x03, 0x43, 0x80];
 		self::nal(&short, Codec::H264, &mut out);
-		assert!(out.is_empty());
+		assert!(out.triples.is_empty());
 	}
 
 	#[test]
@@ -452,21 +480,38 @@ mod tests {
 			sample.extend_from_slice(&(sei.len() as u32).to_be_bytes());
 			sample.extend_from_slice(&sei);
 		}
-		let mut out = Vec::new();
+		let mut out = Access::default();
 		access_unit(&sample.clone().into(), Some(4), Codec::H264, &mut out);
-		assert_eq!(out.len(), MAX_TRIPLES);
+		assert_eq!(out.triples.len(), MAX_TRIPLES);
 		let mut scanner = Scanner::new(4, Codec::H264);
 		scanner.push(&sample);
-		assert_eq!(scanner.finish().len(), MAX_TRIPLES);
+		assert_eq!(scanner.finish().triples.len(), MAX_TRIPLES);
+	}
+
+	/// An SPS in the access unit declares its reorder depth, whether the unit is read whole or
+	/// streamed through the scanner.
+	#[test]
+	fn reads_the_declared_reorder_depth() {
+		let sps = crate::codec::h264::fixtures::SPS_PYRAMID;
+		let sample = prefixed(&[sps, &sei(&[(0, [0x94, 0x20])])]);
+		let mut out = Access::default();
+		access_unit(&sample.clone().into(), Some(4), Codec::H264, &mut out);
+		assert_eq!(out.reorder, Some(2));
+		assert_eq!(out.triples.len(), 1);
+		let mut scanner = Scanner::new(4, Codec::H264);
+		for byte in sample.chunks(1) {
+			scanner.push(byte);
+		}
+		assert_eq!(scanner.finish(), out);
 	}
 
 	#[test]
 	fn drops_708_triples() {
 		let nal = sei(&[(2, [0x01, 0x02]), (3, [0x03, 0x04]), (0, [0x94, 0x20])]);
-		let mut out = Vec::new();
+		let mut out = Access::default();
 		self::nal(&nal, Codec::H264, &mut out);
 		assert_eq!(
-			out,
+			out.triples,
 			[Triple {
 				kind: 0,
 				pair: [0x94, 0x20]

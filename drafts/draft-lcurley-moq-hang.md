@@ -146,7 +146,7 @@ A track name always refers to the same content. The following fields determine a
 
 - Video uses `codec`, `description`, `container`, `displayAspectWidth`, `displayAspectHeight`, and `interlaced`.
 - Audio uses `codec`, `description`, `container`, `sampleRate`, and `numberOfChannels`.
-- Text uses `format` and `container`.
+- Text uses `format`, `container`, and `channel`.
 
 Publishers MUST NOT change these fields for an existing track name, and MUST NOT reuse a removed track name with a different identity; identity changes require a new track name (optionally keeping the rendition ID via `track`) or a new broadcast Identity {{moql}}.
 Consumers MAY configure a decoder, demuxer, or cue parser once per track from the catalog.
@@ -622,7 +622,7 @@ This document has no IANA actions.
 - Added optional audio rendition `lang` and grouped MSF audio alternatives by language.
 - Added `transport.sentBytes` and `transport.uptime`.
 - `transport.rate` follows the direction of the reported media: a publisher's send estimate, a viewer's receive estimate.
-- Added the `cea608` text `format` and the text `channel` field.
+- Added the `cea608` text `format` and the text `channel` field, which is part of a text track's identity.
 - A Group's transport timestamps never decrease: a `legacy` or `loc` publisher stamps a reordered frame at the newest presentation time so far in its Group while its prefix keeps its own.
 - An HLS or DASH edge places a group on the segment grid by its start rather than its first frame's timestamp, and a hole between groups whose skipped starts the publisher declared is no playhead event.
 - A reader refuses a JSON frame in which an object repeats a member name.

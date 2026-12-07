@@ -4727,28 +4727,27 @@ async fn an_evicted_variant_hands_its_caption_channel_to_another() {
 }
 
 /// Signed composition offsets put a B-frame's decode time after its presentation time (a
-/// B-pyramid decoded I0 P8 B4 B2 B1 B3 B6 B5 B7). Its captions still publish in presentation order:
-/// only the first pyramid's B1, which arrives after B2 was written and shows how far decode leads,
-/// is lost.
+/// B-pyramid decoded I0 P4 B2 B1 B3). The SPS declares the pyramid's reorder depth (2), so every
+/// caption publishes in presentation order, the first pyramid's included.
 #[tokio::test(start_paused = true)]
 async fn captions_survive_negative_composition_offsets() {
 	const NON_SYNC: u32 = 0x0001_0000;
 	const TICK: u64 = 3000;
-	let order = [0u64, 8, 4, 2, 1, 3, 6, 5, 7];
+	let order = [0u64, 4, 2, 1, 3];
 	let mut presented = Vec::new();
 	let mut samples = Vec::new();
 	let mut step = 0u64;
-	for gop in 0..3u64 {
+	for gop in 0..4u64 {
 		for &frame in &order {
 			if gop > 0 && frame == 0 {
 				continue;
 			}
-			let pts = gop * 8 + frame;
+			let pts = gop * 4 + frame;
 			let pair = match pts {
 				0 => [0x94, 0x20],
 				_ => [0xc1, pts as u8 | 0x80],
 			};
-			let keyframe = frame % 8 == 0;
+			let keyframe = frame % 4 == 0;
 			let flags = if keyframe { 0 } else { NON_SYNC };
 			samples.push((
 				pts as i64 - step as i64,
@@ -4759,8 +4758,7 @@ async fn captions_survive_negative_composition_offsets() {
 			step += 1;
 		}
 	}
-	let samples: Vec<_> = samples
-		.iter()
+	let samples: Vec<_> = (samples.iter())
 		.map(|(cts, flags, sample)| (cts * TICK as i64, *flags, &sample[..]))
 		.collect();
 	for passthrough in [false, true] {
@@ -4769,7 +4767,7 @@ async fn captions_survive_negative_composition_offsets() {
 		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 		let mut importer = super::Import::new(broadcast, catalog.reserve()).with_cmaf(passthrough);
 		importer
-			.decode(&avc1_init(crate::codec::h264::fixtures::SPS_IPB, None))
+			.decode(&avc1_init(crate::codec::h264::fixtures::SPS_PYRAMID, None))
 			.unwrap();
 		importer.decode(&signed_fragment(1, 0, TICK, &samples)).unwrap();
 		let _finished = importer.finish().unwrap();
@@ -4779,7 +4777,7 @@ async fn captions_survive_negative_composition_offsets() {
 		let got: Vec<u64> = (tracks["CC1"].iter())
 			.map(|(at, _)| ((at - origin) * 90 + 500 * TICK) / (1000 * TICK))
 			.collect();
-		let mut want: Vec<u64> = presented.iter().copied().filter(|&pts| pts != 1).collect();
+		let mut want = presented.clone();
 		want.sort();
 		assert_eq!(got, want, "passthrough {passthrough}");
 	}

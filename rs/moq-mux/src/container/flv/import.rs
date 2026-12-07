@@ -135,11 +135,16 @@ struct Captioned {
 impl Captioned {
 	/// Read the captions of `frame`, once the video took it.
 	fn write(&mut self, frame: Frame, video: impl FnOnce(Frame) -> crate::Result<()>) -> crate::Result<()> {
-		let (payload, timestamp, decode, keyframe) =
-			(frame.payload.clone(), frame.timestamp, frame.decode, frame.keyframe);
+		// A tag with no composition offset decodes when it presents.
+		let (payload, timestamp, decode, keyframe) = (
+			frame.payload.clone(),
+			frame.timestamp,
+			frame.decode.unwrap_or(frame.timestamp),
+			frame.keyframe,
+		);
 		video(frame)?;
 		self.captions
-			.access_unit(&payload, Some(self.length_size), timestamp, decode, keyframe);
+			.access_unit(&payload, Some(self.length_size), timestamp, Some(decode), keyframe);
 		Ok(())
 	}
 }
@@ -252,7 +257,8 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// Select the container this importer wraps decoded media renditions in.
 	///
 	/// [`Legacy`](hang::catalog::Container::Legacy) unless selected. It applies to every rendition
-	/// this input demuxes, since the tracks are discovered rather than named by the caller.
+	/// this input demuxes, since the tracks are discovered rather than named by the caller, except
+	/// the `cea608` caption tracks extracted from the video, which are always Legacy.
 	pub fn with_container(mut self, container: hang::catalog::Container) -> Self {
 		self.container = container;
 		self
@@ -764,6 +770,22 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	}
 
 	fn build_record(&mut self, track_id: u8, fourcc: &[u8; 4], record: &[u8]) -> crate::Result<()> {
+		let (codec, length_size) = match fourcc {
+			b"hvc1" => (
+				crate::codec::cea608::Codec::H265,
+				crate::codec::cea608::hvcc_length_size(record),
+			),
+			_ => (
+				crate::codec::cea608::Codec::H264,
+				crate::codec::cea608::avcc_length_size(record),
+			),
+		};
+		// Joined before the old stream ends, so a codec switch hands its caption channels to this
+		// stream on the same tracks.
+		let captions = Box::new(Captioned {
+			length_size,
+			captions: crate::container::captions::Captions::new(self.catalog.clone(), codec, (codec.record)(record)),
+		});
 		let track = self.replace_video(track_id)?;
 		// Past the initial reservation, a fresh one still holds an unpublished catalog for this
 		// track's first keyframe, and holds nothing once the catalog went out.
@@ -776,22 +798,13 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			..Default::default()
 		};
 		let record = Bytes::copy_from_slice(record);
-		let captioned = |length_size, codec| {
-			Box::new(Captioned {
-				length_size,
-				captions: crate::container::captions::Captions::new(self.catalog.clone(), codec),
-			})
-		};
 		let stream = match fourcc {
 			b"hvc1" => {
 				let mut import = crate::codec::h265::Import::new(track, reserved, hint)?;
 				import.initialize(&record)?;
 				VideoStream::H265 {
 					import: Box::new(import),
-					captions: captioned(
-						crate::codec::cea608::hvcc_length_size(&record),
-						crate::codec::cea608::Codec::H265,
-					),
+					captions,
 					record,
 				}
 			}
@@ -800,10 +813,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				import.initialize(&record)?;
 				VideoStream::H264 {
 					import: Box::new(import),
-					captions: captioned(
-						crate::codec::cea608::avcc_length_size(&record),
-						crate::codec::cea608::Codec::H264,
-					),
+					captions,
 					record,
 				}
 			}

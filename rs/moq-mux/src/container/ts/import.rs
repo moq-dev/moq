@@ -352,7 +352,8 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// Select the container this importer wraps decoded media renditions in.
 	///
 	/// [`Legacy`](hang::catalog::Container::Legacy) unless selected. It applies to every rendition
-	/// this input demuxes, since the tracks are discovered rather than named by the caller.
+	/// this input demuxes, since the tracks are discovered rather than named by the caller, except
+	/// the `cea608` caption tracks extracted from the video, which are always Legacy.
 	pub fn with_container(mut self, container: hang::catalog::Container) -> Self {
 		self.container = container;
 		self
@@ -1018,6 +1019,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 					captions: Box::new(crate::container::captions::Captions::new(
 						self.catalog.clone(),
 						crate::codec::cea608::Codec::H264,
+						None,
 					)),
 				}
 			}
@@ -1032,6 +1034,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 					captions: Box::new(crate::container::captions::Captions::new(
 						self.catalog.clone(),
 						crate::codec::cea608::Codec::H265,
+						None,
 					)),
 				}
 			}

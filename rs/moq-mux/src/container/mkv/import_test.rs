@@ -2454,13 +2454,14 @@ async fn laced_audio_with_a_block_duration() {
 
 /// An H.264 video track numbered 1, with B-frames.
 fn avc_track() -> MatroskaSpec {
+	avc_track_with(crate::codec::h264::fixtures::SPS_IPB)
+}
+
+/// An H.264 track whose CodecPrivate carries `sps`.
+fn avc_track_with(sps: &'static [u8]) -> MatroskaSpec {
 	use crate::codec::h264;
 	use bytes::Bytes;
-	let avcc = h264::build_avcc(
-		&[Bytes::from_static(h264::fixtures::SPS_IPB)],
-		&[Bytes::from_static(h264::fixtures::PPS)],
-	)
-	.unwrap();
+	let avcc = h264::build_avcc(&[Bytes::from_static(sps)], &[Bytes::from_static(h264::fixtures::PPS)]).unwrap();
 	MatroskaSpec::TrackEntry(Master::Full(vec![
 		MatroskaSpec::TrackNumber(1),
 		MatroskaSpec::TrackUID(1),
@@ -2544,8 +2545,9 @@ async fn avc_sei_captions_become_cea608_tracks() {
 	}
 }
 
-/// MKV gives no decode times, so captions wait out the deepest reordering seen. B-frames
-/// reordered deeper than the initial bound still publish every caption in presentation order.
+/// MKV gives no decode times, so captions whose SPS declares no reorder depth (a field-capable
+/// one) wait out the deepest reordering seen. B-frames reordered deeper than the initial bound
+/// still publish every caption in presentation order.
 #[tokio::test(start_paused = true)]
 async fn captions_reordered_deeper_than_the_initial_bound_keep_presentation_order() {
 	// Decode order; each block's presentation time and its CC1 pair.
@@ -2560,7 +2562,7 @@ async fn captions_reordered_deeper_than_the_initial_bound_keep_presentation_orde
 		.header("matroska")
 		.segment_start()
 		.info(1_000_000)
-		.tracks(vec![avc_track()])
+		.tracks(vec![avc_track_with(crate::codec::h264::fixtures::SPS_FIELD)])
 		.cluster(0, || {
 			blocks
 				.iter()

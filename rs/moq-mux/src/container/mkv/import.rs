@@ -372,7 +372,8 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// Select the container this importer wraps decoded media renditions in.
 	///
 	/// [`Legacy`](hang::catalog::Container::Legacy) unless selected. It applies to every rendition
-	/// this input demuxes, since the tracks are discovered rather than named by the caller.
+	/// this input demuxes, since the tracks are discovered rather than named by the caller, except
+	/// the `cea608` caption tracks extracted from the video, which are always Legacy.
 	/// [`Cmaf`](hang::catalog::Container::Cmaf) is refused when the first track is declared, since a
 	/// block's payload streams into its frame.
 	pub fn with_container(mut self, container: hang::catalog::Container) -> Self {
@@ -721,7 +722,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				captions = captioned.map(|(length_size, codec)| {
 					Box::new(Captioned {
 						scanner: crate::codec::cea608::Scanner::new(length_size, codec),
-						captions: crate::container::captions::Captions::new(self.catalog.clone(), codec),
+						captions: crate::container::captions::Captions::new(
+							self.catalog.clone(),
+							codec,
+							config.reorder,
+						),
 						open: None,
 					})
 				});
@@ -986,8 +991,8 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			if let Some(captioned) = &mut track.captions
 				&& let Some((timestamp, keyframe)) = captioned.open.take()
 			{
-				let triples = captioned.scanner.finish();
-				captioned.captions.push(timestamp, None, keyframe, triples);
+				let access = captioned.scanner.finish();
+				captioned.captions.push(timestamp, None, keyframe, access);
 			}
 			if let Some(Record {
 				mut config,

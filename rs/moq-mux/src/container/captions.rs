@@ -3,17 +3,22 @@
 //! The SEI stays in the video. Each channel (`CC1` to `CC4`) gets its own track, opened when it
 //! first carries caption data, whose frames hold that channel's raw byte pairs at the presentation
 //! time of the access unit carrying them. Access units arrive in decode order, so each waits
-//! until no later one can present before it: until its presentation time, plus the most any
-//! decode time has led its presentation time, passes the latest decode time, or, for a source that
-//! gives none, until as many access units have followed it as the source has ever reordered
-//! across. Groups cut at the video's keyframes in presentation order.
+//! until no later one can present before it. When the SPS declares its reorder depth (H.264
+//! `max_num_reorder_frames`, HEVC `sps_max_num_reorder_pics`), that is until more than that many
+//! are held, as a decoder outputs pictures. Otherwise it is until its presentation time, plus the
+//! most any decode time has led its presentation time, passes the latest decode time, or, for a
+//! source that gives none, until as many access units have followed it as the source has ever
+//! reordered across. Groups cut at the video's keyframes in presentation order.
 //!
 //! A broadcast carries one track per channel, whichever of its video renditions carry it: the
 //! first to carry a channel publishes it, and when that rendition's captions end or are dropped
 //! (an HLS variant evicted, say), the next rendition carrying the channel takes over on the same
 //! track, so a player keeps the track it selected. The last rendition to end ends it. A source
 //! whose input stops without its captions ending or dropping (an HLS rendition whose playlist
-//! ended while its siblings carry on) keeps its channels until then.
+//! ended while its siblings carry on) keeps its channels until then. A source taking a channel
+//! over resumes from what it still holds, so pairs between the departed owner's last caption and
+//! the newcomer's next one are lost; the hand-off marks a discontinuity, so a reader resets its
+//! decoder there.
 //!
 //! Captions are optional to a broadcast, so nothing here fails the video: an access unit
 //! presenting before captions already written is skipped, and a caption track that refuses a
@@ -23,8 +28,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use crate::catalog::hang::{CatalogExt, Wire};
-use crate::codec::cea608::Codec;
-use crate::codec::cea608::{Demux, Triple};
+use crate::codec::cea608::{Access, Codec, Demux, Triple};
 
 /// The most access units held for reordering, whatever the decode times say, so a source whose
 /// decode times never pass its presentation times can't grow the queue without bound. H.264 and
@@ -138,6 +142,8 @@ enum State {
 #[derive(Default)]
 struct Live {
 	demux: Demux,
+	/// The deepest reordering the source's SPS declared, which bounds it exactly.
+	declared: Option<u8>,
 	/// Access units in presentation order.
 	held: VecDeque<Unit>,
 	/// The deepest reordering seen on a source without decode times: the most access units by
@@ -157,8 +163,9 @@ fn micros(timestamp: moq_net::Timestamp) -> Option<u128> {
 }
 
 impl Captions {
-	/// The captions of a video track publishing under `catalog`, whose NAL units are `codec`'s.
-	pub fn new<E: CatalogExt>(catalog: crate::catalog::Producer<E>, codec: Codec) -> Self {
+	/// The captions of a video track publishing under `catalog`, whose NAL units are `codec`'s and
+	/// whose decoder configuration record declares `reorder`, if it does.
+	pub fn new<E: CatalogExt>(catalog: crate::catalog::Producer<E>, codec: Codec, reorder: Option<u8>) -> Self {
 		let broadcast = catalog.broadcast();
 		let owners = catalog.caption_owners();
 		let open = move |channel: usize| open(&broadcast, &catalog, channel);
@@ -168,6 +175,7 @@ impl Captions {
 			owners,
 			codec,
 			state: State::Live(Live {
+				declared: reorder,
 				reorder: REORDER,
 				..Default::default()
 			}),
@@ -187,22 +195,24 @@ impl Captions {
 		if matches!(self.state, State::Left) {
 			return;
 		}
-		let mut triples = Vec::new();
-		crate::codec::cea608::access_unit(payload, length_size, self.codec, &mut triples);
-		self.push(pts, decode, keyframe, triples)
+		let mut access = Access::default();
+		crate::codec::cea608::access_unit(payload, length_size, self.codec, &mut access);
+		self.push(pts, decode, keyframe, access)
 	}
 
 	/// Take an access unit's captions, at its presentation time on the catalog clock and its
-	/// decode time, when that differs. A keyframe starts a group on every caption track. One that
-	/// presents before an access unit already written is dropped.
+	/// decode time, when the source gives one. A keyframe starts a group on every caption track.
+	/// One that presents before an access unit already written is dropped.
 	pub fn push(
 		&mut self,
 		pts: moq_net::Timestamp,
 		decode: Option<moq_net::Timestamp>,
 		keyframe: bool,
-		triples: Vec<Triple>,
+		access: Access,
 	) {
 		let State::Live(live) = &mut self.state else { return };
+		let Access { triples, reorder } = access;
+		live.declared = live.declared.max(reorder);
 		let index = live.count;
 		live.count += 1;
 		let at = live.held.partition_point(|unit| unit.pts <= pts);
@@ -237,15 +247,26 @@ impl Captions {
 				triples,
 			},
 		);
-		let result = match decode {
+		let result = match (live.declared, decode) {
+			// A decoder outputs the earliest picture once more than the declared depth wait.
+			(Some(declared), _) => {
+				let declared = usize::from(declared);
+				let held = live.held.len();
+				let mut ready = held.saturating_sub(declared);
+				self.release(|_| {
+					let go = ready > 0;
+					ready = ready.saturating_sub(1);
+					go
+				})
+			}
 			// Every later access unit decodes at or after this one, so presents no earlier than this
 			// decode time less the lag.
-			Some((decode, _)) => {
+			(None, Some((decode, _))) => {
 				let lag = live.lag;
 				self.release(|unit| micros(unit.pts).is_none_or(|pts| pts + lag <= decode))
 			}
 			// No later access unit presents before one followed by as many as the deepest reordering.
-			None => {
+			(None, None) => {
 				live.reorder = live.reorder.max(depth).min(MAX_HELD as u64);
 				let reorder = live.reorder;
 				self.release(|unit| index - unit.index >= reorder)
@@ -264,7 +285,7 @@ impl Captions {
 
 	/// Write the earliest held access units while `ready` says so, or while more than [`MAX_HELD`]
 	/// are held.
-	fn release(&mut self, ready: impl Fn(&Unit) -> bool) -> crate::Result<()> {
+	fn release(&mut self, mut ready: impl FnMut(&Unit) -> bool) -> crate::Result<()> {
 		loop {
 			let State::Live(live) = &mut self.state else {
 				return Ok(());
@@ -378,10 +399,10 @@ impl Captions {
 					slot.take();
 					Ok(())
 				}
-				// The next owner's pairs need not follow on from these, so the group ends at a loss.
+				// The next owner's pairs need not follow on from these, so a reader resets its decoder.
 				(_, _, false) => {
-					let result = match owned && !channel.track.needs_keyframe() {
-						true => channel.track.cut(None),
+					let result = match owned {
+						true => channel.track.discontinuity(),
 						false => Ok(()),
 					};
 					if owned {
@@ -409,10 +430,25 @@ impl Captions {
 		self.state = State::Left;
 	}
 
-	/// Write everything held and close each open group, without an end, for a source that
-	/// lost what came between.
+	/// Mark a discontinuity on every caption track this source writes, so a reader resets its
+	/// decoder. `timeline` says the timestamps start over, which lets earlier ones follow.
+	fn mark(&mut self, timeline: bool) -> crate::Result<()> {
+		let mut elected = self.owners.lock();
+		for channel in elected.channels.iter_mut().flatten() {
+			if channel.written_by(self.id) {
+				channel.track.discontinuity()?;
+				if timeline {
+					channel.written = None;
+				}
+			}
+		}
+		Ok(())
+	}
+
+	/// Write everything held and mark a discontinuity on every caption track this source writes,
+	/// for a source that lost what came between: the 608 state from before does not carry over.
 	pub fn rejoin(&mut self) {
-		let result = self.flush().and_then(|()| self.cut(None));
+		let result = self.flush().and_then(|()| self.mark(false));
 		if let State::Live(live) = &mut self.state {
 			live.demux.reset();
 		}
@@ -422,16 +458,7 @@ impl Captions {
 	/// Write everything held and mark a new timeline on every caption track this source writes.
 	/// The 608 state of the old timeline does not carry over.
 	pub fn discontinuity(&mut self) {
-		let result = self.flush().and_then(|()| {
-			let mut elected = self.owners.lock();
-			for channel in elected.channels.iter_mut().flatten() {
-				if channel.written_by(self.id) {
-					channel.track.discontinuity()?;
-					channel.written = None;
-				}
-			}
-			Ok(())
-		});
+		let result = self.flush().and_then(|()| self.mark(true));
 		if let State::Live(live) = &mut self.state {
 			live.released = None;
 			live.demux.reset();
@@ -554,6 +581,14 @@ mod tests {
 		Triple { kind: 0, pair }
 	}
 
+	/// An access unit carrying `pairs` on field 1.
+	fn au(pairs: &[[u8; 2]]) -> Access {
+		Access {
+			triples: pairs.iter().map(|&pair| triple(pair)).collect(),
+			reorder: None,
+		}
+	}
+
 	fn at(ms: u64) -> moq_net::Timestamp {
 		moq_net::Timestamp::from_millis(ms).unwrap()
 	}
@@ -567,12 +602,12 @@ mod tests {
 		let consumer = broadcast.consume();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 		let _reserved = catalog.reserve();
-		let mut high = Captions::new(catalog.clone(), Codec::H264);
-		let mut low = Captions::new(catalog.clone(), Codec::H264);
+		let mut high = Captions::new(catalog.clone(), Codec::H264, None);
+		let mut low = Captions::new(catalog.clone(), Codec::H264, None);
 
 		for (ms, keyframe, pair) in [(0, true, [0x94, 0x20]), (33, false, [0xc8, 0x49])] {
-			high.push(at(ms), Some(at(ms)), keyframe, vec![triple(pair)]);
-			low.push(at(ms), Some(at(ms)), keyframe, vec![triple(pair)]);
+			high.push(at(ms), Some(at(ms)), keyframe, au(&[pair]));
+			low.push(at(ms), Some(at(ms)), keyframe, au(&[pair]));
 		}
 		high.flush().unwrap();
 		low.flush().unwrap();
@@ -589,7 +624,7 @@ mod tests {
 		assert_eq!(catalog.snapshot().text.renditions.keys().collect::<Vec<_>>(), [&first]);
 
 		// The other rendition carries the channel on, through the same track.
-		low.push(at(66), Some(at(66)), true, vec![triple([0x94, 0x2f])]);
+		low.push(at(66), Some(at(66)), true, au(&[[0x94, 0x2f]]));
 		low.end();
 		let snapshot = catalog.snapshot();
 		assert_eq!(snapshot.text.renditions.len(), 1);
@@ -613,7 +648,7 @@ mod tests {
 		let consumer = broadcast.consume();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 		let _reserved = catalog.reserve();
-		let mut captions = Captions::new(catalog.clone(), Codec::H264);
+		let mut captions = Captions::new(catalog.clone(), Codec::H264, None);
 		// A frame every 25 ms and a keyframe every 100 ms; captions at 0 and 25 ms, then none
 		// through two keyframes until 300 ms.
 		let pairs = [
@@ -628,7 +663,7 @@ mod tests {
 				.filter(|(at, _)| *at == ms)
 				.map(|(_, pair)| triple(*pair))
 				.collect();
-			captions.push(at(ms), Some(at(ms)), ms % 100 == 0, triples);
+			captions.push(at(ms), Some(at(ms)), ms % 100 == 0, Access { triples, reorder: None });
 		}
 		captions.end();
 
@@ -660,18 +695,18 @@ mod tests {
 			let mut broadcast = moq_net::broadcast::Info::new().produce();
 			let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 			let _reserved = catalog.reserve();
-			let mut first = Captions::new(catalog.clone(), Codec::H264);
-			let mut second = Captions::new(catalog.clone(), Codec::H264);
-			first.push(at(0), Some(at(0)), true, vec![triple([0x94, 0x20])]);
+			let mut first = Captions::new(catalog.clone(), Codec::H264, None);
+			let mut second = Captions::new(catalog.clone(), Codec::H264, None);
+			first.push(at(0), Some(at(0)), true, au(&[[0x94, 0x20]]));
 			first.flush().unwrap();
-			second.push(at(0), Some(at(0)), true, vec![triple([0x94, 0x20])]);
+			second.push(at(0), Some(at(0)), true, au(&[[0x94, 0x20]]));
 			second.flush().unwrap();
 			assert!(!second.owns(0), "dropped {dropped}");
 			match dropped {
 				true => drop(first),
 				false => first.end(),
 			}
-			second.push(at(33), Some(at(33)), false, vec![triple([0xc8, 0x49])]);
+			second.push(at(33), Some(at(33)), false, au(&[[0xc8, 0x49]]));
 			second.flush().unwrap();
 			assert!(second.owns(0), "dropped {dropped}");
 		}
@@ -684,17 +719,17 @@ mod tests {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 		let _reserved = catalog.reserve();
-		let mut first = Captions::new(catalog.clone(), Codec::H264);
-		let mut lagging = Captions::new(catalog.clone(), Codec::H264);
-		let mut current = Captions::new(catalog.clone(), Codec::H264);
-		first.push(at(100), Some(at(100)), true, vec![triple([0x94, 0x20])]);
+		let mut first = Captions::new(catalog.clone(), Codec::H264, None);
+		let mut lagging = Captions::new(catalog.clone(), Codec::H264, None);
+		let mut current = Captions::new(catalog.clone(), Codec::H264, None);
+		first.push(at(100), Some(at(100)), true, au(&[[0x94, 0x20]]));
 		first.flush().unwrap();
 		drop(first);
 		// Its caption at 50 ms is behind the 100 ms already written.
-		lagging.push(at(50), Some(at(50)), true, vec![triple([0x94, 0x20])]);
+		lagging.push(at(50), Some(at(50)), true, au(&[[0x94, 0x20]]));
 		lagging.flush().unwrap();
 		assert!(!lagging.owns(0));
-		current.push(at(133), Some(at(133)), true, vec![triple([0x94, 0x20])]);
+		current.push(at(133), Some(at(133)), true, au(&[[0x94, 0x20]]));
 		current.flush().unwrap();
 		assert!(current.owns(0));
 	}
@@ -708,7 +743,7 @@ mod tests {
 		let consumer = broadcast.consume();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 		let _reserved = catalog.reserve();
-		let mut captions = Captions::new(catalog.clone(), Codec::H264);
+		let mut captions = Captions::new(catalog.clone(), Codec::H264, None);
 		// Each pyramid is 8 frames of 10 ms, its own presentation order 0, 8, 4, 2, 1, 3, 6, 5, 7.
 		let order = [0, 8, 4, 2, 1, 3, 6, 5, 7];
 		let mut written = Vec::new();
@@ -724,7 +759,7 @@ mod tests {
 					0 => [0x94, 0x20],
 					_ => [0xc1, (pts / 10) as u8 | 0x80],
 				};
-				captions.push(at(pts), Some(at(decode)), keyframe, vec![triple(pair)]);
+				captions.push(at(pts), Some(at(decode)), keyframe, au(&[pair]));
 				written.push(pts);
 			}
 		}
@@ -740,6 +775,78 @@ mod tests {
 		assert_eq!(got.iter().map(|at| at - origin).collect::<Vec<_>>(), want);
 	}
 
+	/// A loss and a hand-off each read as a declared end, so a reader resets its 608 decoder
+	/// rather than carry state the lost or departed source's pairs built.
+	#[tokio::test(start_paused = true)]
+	async fn a_loss_and_a_hand_off_reset_the_reader() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let consumer = broadcast.consume();
+		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let _reserved = catalog.reserve();
+		let mut first = Captions::new(catalog.clone(), Codec::H264, Some(0));
+		let mut second = Captions::new(catalog.clone(), Codec::H264, Some(0));
+		first.push(at(0), None, true, au(&[[0x94, 0x20]]));
+		first.rejoin();
+		first.push(at(100), None, true, au(&[[0x94, 0x20]]));
+		second.push(at(100), None, true, au(&[[0x94, 0x20]]));
+		drop(first);
+		second.push(at(200), None, true, au(&[[0x94, 0x2f]]));
+		second.end();
+
+		let name = catalog.snapshot().text.renditions.keys().next().unwrap().clone();
+		let track = consumer
+			.track(&name)
+			.unwrap()
+			.subscribe(moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL]))
+			.await
+			.unwrap();
+		let mut reader = crate::container::Consumer::new(track, Wire::legacy(crate::container::Kind::Data));
+		let mut reads = Vec::new();
+		while let Some(read) = reader.read().await.unwrap() {
+			reads.push(match read {
+				crate::container::Read::Frame { frame, .. } => format!("{:?}", frame.timestamp.as_millis().unwrap()),
+				crate::container::Read::Gap { .. } => "gap".to_string(),
+				crate::container::Read::End { .. } => "end".to_string(),
+			});
+		}
+		assert_eq!(reads, ["0", "end", "100", "end", "200"]);
+	}
+
+	/// A declared reorder depth (3 for an 8-frame B-pyramid) releases each access unit as a decoder
+	/// outputs it, so not even the first pyramid loses a caption, whatever the decode times say.
+	#[tokio::test(start_paused = true)]
+	async fn a_declared_reorder_depth_keeps_every_caption() {
+		for decoded in [false, true] {
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let consumer = broadcast.consume();
+			let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+			let _reserved = catalog.reserve();
+			let mut captions = Captions::new(catalog.clone(), Codec::H264, Some(3));
+			let order = [0, 8, 4, 2, 1, 3, 6, 5, 7];
+			let mut want = Vec::new();
+			for gop in 0..2u64 {
+				for (step, frame) in order.iter().enumerate() {
+					if gop > 0 && *frame == 0 {
+						continue;
+					}
+					let pts = (gop * 8 + frame) * 10;
+					let decode = decoded.then(|| at((gop * 8 + step as u64) * 10));
+					let pair = match pts {
+						0 => [0x94, 0x20],
+						_ => [0xc1, (pts / 10) as u8 | 0x80],
+					};
+					captions.push(at(pts), decode, *frame % 8 == 0, au(&[pair]));
+					want.push(pts);
+				}
+			}
+			captions.end();
+			want.sort();
+			let tracks = relative(read_cea608(&consumer, &catalog.snapshot().text).await);
+			let got: Vec<u64> = tracks["CC1"].iter().map(|(at, _)| *at / 1000).collect();
+			assert_eq!(got, want, "decoded {decoded}");
+		}
+	}
+
 	/// A keyframe that presents before an access unit already written can't cut a group below its
 	/// own frames: it is dropped, and the captions keep flowing.
 	#[tokio::test(start_paused = true)]
@@ -748,14 +855,14 @@ mod tests {
 		let consumer = broadcast.consume();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 		let _reserved = catalog.reserve();
-		let mut captions = Captions::new(catalog.clone(), Codec::H264);
-		captions.push(at(0), None, true, vec![triple([0x94, 0x20])]);
-		captions.push(at(40), None, false, vec![triple([0xc1, 0xc2])]);
-		captions.push(at(80), None, false, vec![triple([0xc3, 0xc4])]);
-		captions.push(at(120), None, false, vec![triple([0xc5, 0xc6])]);
+		let mut captions = Captions::new(catalog.clone(), Codec::H264, None);
+		captions.push(at(0), None, true, au(&[[0x94, 0x20]]));
+		captions.push(at(40), None, false, au(&[[0xc1, 0xc2]]));
+		captions.push(at(80), None, false, au(&[[0xc3, 0xc4]]));
+		captions.push(at(120), None, false, au(&[[0xc5, 0xc6]]));
 		// Reordered past the starting depth of 2: 0 and 40 ms are written by now.
-		captions.push(at(20), None, true, vec![triple([0xc7, 0xc8])]);
-		captions.push(at(160), None, true, vec![triple([0xc9, 0xca])]);
+		captions.push(at(20), None, true, au(&[[0xc7, 0xc8]]));
+		captions.push(at(160), None, true, au(&[[0xc9, 0xca]]));
 		captions.end();
 		let snapshot = catalog.snapshot();
 		let tracks = relative(read_cea608(&consumer, &snapshot.text).await);
@@ -771,9 +878,9 @@ mod tests {
 		let consumer = broadcast.consume();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 		let _reserved = catalog.reserve();
-		let mut broken = Captions::new(catalog.clone(), Codec::H264);
-		let mut other = Captions::new(catalog.clone(), Codec::H264);
-		broken.push(at(0), Some(at(0)), true, vec![triple([0x94, 0x20])]);
+		let mut broken = Captions::new(catalog.clone(), Codec::H264, None);
+		let mut other = Captions::new(catalog.clone(), Codec::H264, None);
+		broken.push(at(0), Some(at(0)), true, au(&[[0x94, 0x20]]));
 		broken.flush().unwrap();
 		let name = catalog.snapshot().text.renditions.keys().next().unwrap().clone();
 		let track = consumer
@@ -784,7 +891,7 @@ mod tests {
 			.unwrap();
 		broken.owners.lock().channels[0].as_mut().unwrap().track.fail();
 
-		broken.push(at(33), Some(at(33)), false, vec![triple([0xc8, 0x49])]);
+		broken.push(at(33), Some(at(33)), false, au(&[[0xc8, 0x49]]));
 		assert!(matches!(broken.state, State::Left));
 		assert!(broken.owners.lock().channels[0].is_none());
 		let mut reader = crate::container::Consumer::new(track, Wire::legacy(crate::container::Kind::Data));
@@ -796,7 +903,7 @@ mod tests {
 		};
 		assert!(ended.is_err(), "the failed track ends unfinished: {ended:?}");
 
-		other.push(at(66), Some(at(66)), true, vec![triple([0x94, 0x20])]);
+		other.push(at(66), Some(at(66)), true, au(&[[0x94, 0x20]]));
 		other.flush().unwrap();
 		assert!(other.owns(0));
 		let renditions = catalog.snapshot().text.renditions;

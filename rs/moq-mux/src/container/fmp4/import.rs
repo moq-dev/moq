@@ -106,14 +106,27 @@ struct Captioned {
 	captions: crate::container::captions::Captions,
 }
 
-/// The NAL length size and shape of a track whose SEI can carry CEA-608 captions.
-fn captioned(trak: &Trak) -> Option<(usize, crate::codec::cea608::Codec)> {
+/// The NAL length size, shape, and declared reorder depth of a track whose SEI can carry CEA-608
+/// captions.
+fn captioned(trak: &Trak) -> Option<(usize, crate::codec::cea608::Codec, Option<u8>)> {
 	use crate::codec::cea608::Codec;
 	match trak.mdia.minf.stbl.stsd.codecs.as_slice() {
-		[mp4_atom::Codec::Avc1(avc1)] => Some((avc1.avcc.length_size as usize, Codec::H264)),
-		[mp4_atom::Codec::Avc3(avc3)] => Some((avc3.avcc.length_size as usize, Codec::H264)),
-		[mp4_atom::Codec::Hev1(hev1)] => Some((hev1.hvcc.length_size_minus_one as usize + 1, Codec::H265)),
-		[mp4_atom::Codec::Hvc1(hvc1)] => Some((hvc1.hvcc.length_size_minus_one as usize + 1, Codec::H265)),
+		[mp4_atom::Codec::Avc1(mp4_atom::Avc1 { avcc, .. }) | mp4_atom::Codec::Avc3(mp4_atom::Avc3 { avcc, .. })] => {
+			let reorder = avcc
+				.sequence_parameter_sets
+				.iter()
+				.filter_map(|sps| (Codec::H264.reorder)(sps))
+				.max();
+			Some((avcc.length_size as usize, Codec::H264, reorder))
+		}
+		[mp4_atom::Codec::Hev1(mp4_atom::Hev1 { hvcc, .. }) | mp4_atom::Codec::Hvc1(mp4_atom::Hvc1 { hvcc, .. })] => {
+			let reorder = (hvcc.arrays.iter())
+				.filter(|array| array.nal_unit_type == 33)
+				.flat_map(|array| &array.nalus)
+				.filter_map(|sps| (Codec::H265.reorder)(sps))
+				.max();
+			Some((hvcc.length_size_minus_one as usize + 1, Codec::H265, reorder))
+		}
 		_ => None,
 	}
 }
@@ -750,15 +763,16 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				false => self.init_unwrap(trak, &moov, &reserved, kind)?,
 			};
 
-			let captions = (kind == Kind::Video)
-				.then(|| captioned(trak))
-				.flatten()
-				.map(|(length_size, codec)| {
-					Box::new(Captioned {
-						scanner: crate::codec::cea608::Scanner::new(length_size, codec),
-						captions: crate::container::captions::Captions::new(self.catalog.clone(), codec),
-					})
-				});
+			let captions =
+				(kind == Kind::Video)
+					.then(|| captioned(trak))
+					.flatten()
+					.map(|(length_size, codec, reorder)| {
+						Box::new(Captioned {
+							scanner: crate::codec::cea608::Scanner::new(length_size, codec),
+							captions: crate::container::captions::Captions::new(self.catalog.clone(), codec, reorder),
+						})
+					});
 
 			self.tracks.insert(
 				track_id,
@@ -1503,14 +1517,14 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 					if let Some(captioned) = &mut track.captions {
 						captioned.scanner.push(&data[..count]);
 						if complete {
-							let triples = captioned.scanner.finish();
+							let access = captioned.scanner.finish();
 							let sample = &pending.run.samples[*sample_index];
 							let offset = pending.placement.offset;
 							// The video already placed this sample on the catalog clock.
 							if let Ok(pts) = offset.apply(sample.timestamp) {
 								// A decode time before the clock's zero leaves only the presentation time to wait on.
 								let decode = sample.decode().and_then(|decode| offset.apply(decode).ok());
-								captioned.captions.push(pts, decode, sample.sync, triples);
+								captioned.captions.push(pts, decode, sample.sync, access);
 							}
 						}
 					}
