@@ -18318,6 +18318,18 @@ rec {
             target = { target, features }: ("macos" == target."os" or null);
           }
           {
+            name = "objc2-audio-toolbox";
+            packageId = "objc2-audio-toolbox";
+            usesDefaultFeatures = false;
+            target = { target, features }: (("macos" == target."os" or null) || ("ios" == target."os" or null));
+            features = [
+              "std"
+              "AudioConverter"
+              "AudioFormat"
+              "objc2-core-audio-types"
+            ];
+          }
+          {
             name = "objc2-av-foundation";
             packageId = "objc2-av-foundation";
             optional = true;
@@ -18326,8 +18338,7 @@ rec {
           {
             name = "objc2-core-audio-types";
             packageId = "objc2-core-audio-types";
-            optional = true;
-            target = { target, features }: ("macos" == target."os" or null);
+            target = { target, features }: (("macos" == target."os" or null) || ("ios" == target."os" or null));
           }
           {
             name = "objc2-core-media";
@@ -18401,7 +18412,6 @@ rec {
           {
             name = "tracing";
             packageId = "tracing";
-            optional = true;
           }
           {
             name = "windows";
@@ -18462,6 +18472,10 @@ rec {
             ];
           }
           {
+            name = "tracing-test";
+            packageId = "tracing-test";
+          }
+          {
             name = "workspace-hack";
             packageId = "workspace-hack";
           }
@@ -18470,12 +18484,10 @@ rec {
           "capture" = [
             "dep:cpal"
             "dep:tokio"
-            "dep:tracing"
             "dep:block2"
             "dep:dispatch2"
             "dep:objc2"
             "dep:objc2-av-foundation"
-            "dep:objc2-core-audio-types"
             "dep:objc2-core-media"
             "dep:objc2-foundation"
             "dep:objc2-screen-capture-kit"
@@ -18494,7 +18506,6 @@ rec {
           "playback" = [
             "dep:cpal"
             "dep:tokio"
-            "dep:tracing"
           ];
           "pulseaudio" = [ "cpal?/pulseaudio" ];
         };
@@ -29577,6 +29588,7 @@ rec {
           "AUComponent"
           "AudioCodec"
           "AudioComponent"
+          "AudioConverter"
           "AudioFormat"
           "AudioOutputUnit"
           "AudioServices"
@@ -62138,6 +62150,28 @@ rec {
             target = { target, features }: (target.name == "aarch64-apple-darwin");
           }
           {
+            name = "objc2-audio-toolbox";
+            packageId = "objc2-audio-toolbox";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [
+              "AUComponent"
+              "AudioCodec"
+              "AudioComponent"
+              "AudioConverter"
+              "AudioFormat"
+              "AudioOutputUnit"
+              "AudioServices"
+              "AudioSession"
+              "AudioUnitProperties"
+              "libc"
+              "objc2-core-audio"
+              "objc2-core-audio-types"
+              "objc2-core-foundation"
+              "std"
+            ];
+          }
+          {
             name = "objc2-av-foundation";
             packageId = "objc2-av-foundation";
             target = { target, features }: (target.name == "aarch64-apple-darwin");
@@ -63679,6 +63713,28 @@ rec {
             name = "objc2";
             packageId = "objc2 0.6.5";
             target = { target, features }: (target.name == "aarch64-apple-darwin");
+          }
+          {
+            name = "objc2-audio-toolbox";
+            packageId = "objc2-audio-toolbox";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [
+              "AUComponent"
+              "AudioCodec"
+              "AudioComponent"
+              "AudioConverter"
+              "AudioFormat"
+              "AudioOutputUnit"
+              "AudioServices"
+              "AudioSession"
+              "AudioUnitProperties"
+              "libc"
+              "objc2-core-audio"
+              "objc2-core-audio-types"
+              "objc2-core-foundation"
+              "std"
+            ];
           }
           {
             name = "objc2-av-foundation";
