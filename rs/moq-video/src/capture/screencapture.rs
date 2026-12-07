@@ -378,6 +378,8 @@ async fn shareable_content() -> Result<Retained<SCShareableContent>, Error> {
 		}
 	});
 	unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&handler) };
+	// The block is not Send; release it before the await so the future stays Send.
+	drop(handler);
 
 	match kio::clock::timeout(ASYNC_TIMEOUT, rx).await {
 		Ok(Ok(Ok(content))) => Ok(content.0),
@@ -400,6 +402,8 @@ async fn start_capture(stream: &SCStream) -> Result<(), Error> {
 		}
 	});
 	unsafe { stream.startCaptureWithCompletionHandler(Some(&handler)) };
+	// The block is not Send; release it before the await so the future stays Send.
+	drop(handler);
 
 	match kio::clock::timeout(ASYNC_TIMEOUT, rx).await {
 		Ok(Ok(None)) => Ok(()),

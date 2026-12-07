@@ -369,8 +369,7 @@ impl Producer {
 	}
 }
 
-/// Native device futures must remain spawnable wherever the backend permits it.
-#[cfg(not(target_os = "macos"))]
+/// Native device futures must remain spawnable on every backend.
 #[allow(dead_code, reason = "compile-time Send assertions, never called")]
 fn assert_capture_send(config: Config, producer: Producer) {
 	fn is_send<T: Send>(_: &T) {}
