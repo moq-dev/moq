@@ -7,10 +7,12 @@
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
-export LC_ALL=C
 
 # Tracked files deleted from the working tree are still listed, and Biome errors on them.
-comm -z -23 \
-    <(git ls-files -z --cached --others --exclude-standard | sort -zu) \
-    <(git ls-files -z --deleted | sort -zu) |
-    xargs -0 bun biome check --error-on-warnings "$@"
+# Filtering in Bash avoids `comm -z`, which BSD `comm` (macOS host toolchains) lacks.
+files=()
+while IFS= read -r -d '' file; do
+    if [[ -e "$file" ]]; then files+=("$file"); fi
+done < <(git ls-files -z --cached --others --exclude-standard)
+
+printf '%s\0' "${files[@]}" | xargs -0 bun biome check --error-on-warnings "$@"
