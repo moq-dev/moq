@@ -15389,7 +15389,7 @@ impl Subscriber {
 
 	/// Leave this reader's track's readers `debt` to pay, as a reclaim that found nothing cheaper
 	/// to shed would, so the next settle folds what each record settled for good.
-	#[cfg(test)]
+	#[cfg(all(test, feature = "async"))]
 	pub(crate) fn owe(&self, mut debt: u64) {
 		let cache = match &self.inner {
 			Inner::Plain(cursor) => cursor.state.read().cache.clone(),
