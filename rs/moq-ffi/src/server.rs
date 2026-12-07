@@ -688,9 +688,7 @@ impl MoqRequest {
 						.with_subscriber(subscribe.inner.clone())
 						.ok()
 						.await
-						.map_err(|err| MoqError::Connect {
-							reason: format!("{err}"),
-						});
+						.map_err(|err| crate::session::connect_failure(&err));
 					answering.settle(session.map(|session| Arc::new(MoqSession::accepted(session, publish, subscribe))))
 				})
 			})

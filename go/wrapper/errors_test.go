@@ -88,6 +88,7 @@ func TestErrorSentinels(t *testing.T) {
 		{"Dropped", ffi.NewMoqErrorDropped(), moq.ErrDropped},
 		{"Busy", ffi.NewMoqErrorBusy(), moq.ErrBusy},
 		{"Connect", ffi.NewMoqErrorConnect(""), moq.ErrConnect},
+		{"Refused", ffi.NewMoqErrorRefused(""), moq.ErrRefused},
 		{"Bind", ffi.NewMoqErrorBind(""), moq.ErrBind},
 		{"AlreadyResponded", ffi.NewMoqErrorAlreadyResponded(), moq.ErrAlreadyResponded},
 		{"Codec", ffi.NewMoqErrorCodec(""), moq.ErrCodec},
@@ -156,6 +157,8 @@ func TestRetryOf(t *testing.T) {
 		{fmt.Errorf("read: %w", ffi.NewMoqErrorDropped()), moq.RetrySame},
 		{ffi.NewMoqErrorBusy(), moq.RetrySame},
 		{ffi.NewMoqErrorNotFound(), moq.RetryNever},
+		{ffi.NewMoqErrorRefused("no backend"), moq.RetryNever},
+		{ffi.NewMoqErrorConnect("timeout"), moq.RetrySame},
 	}
 	for _, test := range tests {
 		if got, ok := moq.RetryOf(test.err); !ok || got != test.want {

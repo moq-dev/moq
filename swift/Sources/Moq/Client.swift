@@ -80,8 +80,9 @@ public final class Client: Sendable {
     /// credential or drained it with a GOAWAY, or, on moq-lite 03/04, which never answer it,
     /// it stayed up 1s.
     ///
-    /// Throws the first dial's error instead, such as `MoqError.Connect` or a refused credential
-    /// (see `isAuth`), and never retries it: call again to retry. Once established, the session
+    /// Throws the first dial's error instead, such as `MoqError.Connect`, `MoqError.Refused` for
+    /// one every later dial repeats, or a refused credential (see `isAuth`), and never retries it:
+    /// call again to retry. Once established, the session
     /// reconnects with backoff unless `once` is set. Cancelling the surrounding `Task`, or
     /// `cancel()`, stops the dial.
     public func connect(to url: String) async throws -> Session {

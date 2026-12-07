@@ -51,8 +51,10 @@ var (
 	ErrDropped = ffi.ErrMoqErrorDropped
 	// ErrBusy is returned when a call races an in-flight call on the same handle, such as a second video Write before the first returns.
 	ErrBusy = ffi.ErrMoqErrorBusy
-	// ErrConnect is returned when establishing a client session fails.
+	// ErrConnect is returned when establishing a client session fails this time; dialing again may succeed.
 	ErrConnect = ffi.ErrMoqErrorConnect
+	// ErrRefused is returned when establishing a client session fails in a way every later dial repeats, such as a URL no enabled transport dials, a refused redirect, or an HTTP status like 404; RetryOf answers RetryNever.
+	ErrRefused = ffi.ErrMoqErrorRefused
 	// ErrBind is returned when the server fails to bind its listening address.
 	ErrBind = ffi.ErrMoqErrorBind
 	// ErrAlreadyResponded is returned when a request is used after it was accepted or rejected.
