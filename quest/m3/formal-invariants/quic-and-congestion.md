@@ -4,12 +4,12 @@
 
 Every unverified implicit invariant in `rs/kuic` and `rs/kongest` (outside QMux, owned by [qmux-consolidation/verify](/quest/m4/qmux-consolidation/verify.md)) is systematically extracted and either proved at code level (`kla`, Verus, or Kani) or refuted with a concrete counterexample (fixed inline when small and non-breaking, or filed as a reproducible fix quest), and `rs/moq-net/verify/credit/ReceiveCredit.tla` is retired in favor of a pure `kla` check on the real receive-credit code.
 
-Boundaries and non-goals: QMux liveness/flush/reset proofs live in [qmux-consolidation/verify](/quest/m4/qmux-consolidation/verify.md); send-credit pure machine lives in [send-credit-machine](/quest/m3/send-credit-machine.md); varint/length codec proofs live in [codec-kani](/quest/m3/codec-kani.md); no new TLA+ models.
+Boundaries and non-goals: QMux liveness/flush/reset proofs live in [qmux-consolidation/verify](/quest/m4/qmux-consolidation/verify.md); send-credit pure machine lives in [send-credit-machine](/quest/m3/send-credit-machine.md); varint/length codec proofs live in codec-kani (finished in [moq-dev/moq#10864](https://github.com/moq-dev/moq/pull/10864)); no new TLA+ models.
 
 ## Plan
 
 Decided 2026-11-28 (maintainer, `/quest-plan` on finding and proving implicit invariants):
-- ✅ Pillar 2 (`kuic` + `kongest`) runs in `m4` using `kio::model`, Verus, and Kani (after [codec-kani](/quest/m3/codec-kani.md) lands Kani in CI), with no new TLA+ models.
+- ✅ Pillar 2 (`kuic` + `kongest`) runs in `m4` using `kio::model`, Verus, and Kani (after codec-kani (finished in [moq-dev/moq#10864](https://github.com/moq-dev/moq/pull/10864)) lands Kani in CI), with no new TLA+ models.
 - ✅ Retire `ReceiveCredit.tla` once the pure Rust `kio::model` machine matches every config in `rs/moq-net/verify/credit/ReceiveCredit*.cfg` (and delete `.agents/skills/verify-credit/` once both `ReceiveCredit.tla` and `SendCredit.tla` are retired).
 - ✅ Fix small non-breaking root causes inline; file reproducible fix quests for larger counterexamples.
 
@@ -22,13 +22,9 @@ Scope of implicit invariants to extract and check:
 4. **Congestion controllers** (`rs/kongest/src/`): BBR, Cubic, NewReno, and SCReAM arithmetic and state invariants (Kani/Verus proofs that cwnd, pacing rate, RTT estimators, and loss/ECN accounting never overflow, divide by zero, or collapse below minimum bounds on arbitrary peer ACKs/timestamps).
 
 Guidance:
-- Keep fast `kla` checks in `cargo nextest` (`just check`); place Verus proofs under Nightly `just rs verify` and Kani harnesses under Nightly `just rs kani` (matching [codec-kani](/quest/m3/codec-kani.md)).
+- Keep fast `kla` checks in `cargo nextest` (`just check`); place Verus proofs under Nightly `just rs verify` and Kani harnesses under Nightly `just rs kani` (matching codec-kani (finished in [moq-dev/moq#10864](https://github.com/moq-dev/moq/pull/10864))).
 
 Public API: none. Wire: none.
-
-## Required
-
-- [Kani proves the varint codecs and length arithmetic for every input](/quest/m3/codec-kani.md) - installs Kani and `just rs kani` in Nightly for congestion/arithmetic proofs
 
 ## Related
 

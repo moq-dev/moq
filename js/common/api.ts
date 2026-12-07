@@ -45,6 +45,7 @@ import {
 	type SomeType,
 	type TypeParameterReflection,
 } from "typedoc";
+import { bundleDeclarations } from "./bundled.ts";
 
 /**
  * Compare the built package in `dir` with its committed reports in `api/`, returning the stale
@@ -75,6 +76,7 @@ interface Manifest {
 	exports?: Record<string, string | { types?: string }>;
 	scripts?: Record<string, string>;
 	dependencies?: Record<string, string>;
+	devDependencies?: Record<string, string>;
 	peerDependencies?: Record<string, string>;
 	optionalDependencies?: Record<string, string>;
 }
@@ -873,10 +875,16 @@ function print(type: SomeType | undefined, indent: string, at: Position = "top")
 		case "intersection":
 			return wrap(type.types.map((member) => print(member, indent, "intersection")).join(" & "), ["operand"]);
 		case "union":
-			return wrap(type.types.map((member) => print(member, indent, "union")).join(" | "), [
-				"intersection",
-				"operand",
-			]);
+			// TypeScript orders a union's members by when the checker first created each type, which
+			// depends on what the program loaded first, so the same union reads differently from a
+			// built package and from a baseline's declarations. Sort them: the order means nothing.
+			return wrap(
+				type.types
+					.map((member) => print(member, indent, "union"))
+					.sort()
+					.join(" | "),
+				["intersection", "operand"],
+			);
 		case "intrinsic":
 			return type.name;
 		case "unknown":
@@ -972,6 +980,8 @@ function declare(dir: string, out: string, manifest: Manifest) {
 	for (const { types } of Object.values(exports)) {
 		if (!existsSync(join(out, types))) throw new Error(`${manifest.name} emitted no ${types}`);
 	}
+	// A private workspace dependency ships inside the package, as its release build bundles it.
+	bundleDeclarations(dir, out, manifest.devDependencies, false);
 	writeFileSync(join(out, "package.json"), JSON.stringify({ ...manifest, exports }));
 }
 

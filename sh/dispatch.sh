@@ -183,6 +183,10 @@ module dead_code '(\.([mc]?[jt]sx?|vue)|(^|/)package\.json|^bun\.lock|^\.fallowr
 # its own install lock so it can run beside js.
 module audio_quality '^(js/(hang|watch|net|signals|clock)/|test/audio-quality/|test/lib/|test/justfile$)' \
     tools='bun uv'
+# The video-quality pop metric and grade, on rows built by hand: the scoring itself
+# needs the corpus and minutes of CPU, so it runs nightly.
+module video_quality '^test/video-quality/' \
+    tools='python3'
 module kt '^(\.cargo/config\.toml$|kt/|sh/kt/|rs/moq-ffi/|rs/uniffi-bindgen/|doc/lib/kt/|doc/lib/samples\.sh$)' \
     tools='cargo gradle java ktfmt' compiles=check fix
 # Rust source is compiled below. Nix reads Cargo metadata, packaging inputs,
@@ -443,6 +447,7 @@ step() {
         check:quest) run bash sh/quest.sh check ;;
         check:tooling) run just gh test ;;
         check:audio_quality) run just test audio-quality --replays --enforce ;;
+        check:video_quality) run python3 test/video-quality/analyze.test.py ;;
         check:drill) run just test drill-sensitivity --apply-only ;;
         check:obs_compile) run just obs compile ;;
         check:flake)

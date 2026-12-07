@@ -25,8 +25,10 @@ let package = Package(
                 // declare, so an external linker has to name them. Mirrors
                 // rs/libmoq/native-libs/apple.txt, which solves the same problem for
                 // C consumers of libmoq. These cover moq-video / moq-audio: hardware
-                // H.264/H.265 encode and decode on macOS and iOS, plus capture on macOS
-                // only (AVFoundation, CoreGraphics, ScreenCaptureKit).
+                // H.264/H.265 encode and decode and audio decode (AudioToolbox) on macOS
+                // and iOS, plus capture on macOS only (AVFoundation, CoreGraphics,
+                // ScreenCaptureKit).
+                .linkedFramework("AudioToolbox", .when(platforms: [.macOS, .iOS])),
                 .linkedFramework("AVFoundation", .when(platforms: [.macOS])),
                 .linkedFramework("CoreGraphics", .when(platforms: [.macOS])),
                 .linkedFramework("CoreMedia", .when(platforms: [.macOS, .iOS])),

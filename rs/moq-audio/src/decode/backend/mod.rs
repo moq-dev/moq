@@ -5,10 +5,13 @@
 //! what every codec shares: trimming the startup delay a backend reports.
 //!
 //! [`open`] tries the platform decoders before the software ones, skipping any
-//! that does not advertise the catalog codec, and refuses when none opens the
-//! track. Which backend decodes a codec stays the library's choice. The software tier is libopus for Opus, a passthrough for PCM, and
-//! symphonia for AAC-LC mono and stereo. No platform
-//! decoder is wired in yet.
+//! that does not advertise the catalog rendition, and refuses when none opens
+//! the track. Which backend decodes a codec stays the library's choice. The
+//! platform tier is AudioToolbox on macOS and iOS, and on Windows Media
+//! Foundation, which advertises only what the software tier can't decode:
+//! HE-AAC signaled in its config, multichannel AAC-LC, and AC-3/E-AC-3. The
+//! software tier is libopus for Opus, a passthrough for PCM, and symphonia for
+//! AAC-LC mono and stereo.
 
 use hang::catalog::{AudioCodec, AudioConfig};
 
@@ -20,9 +23,30 @@ use crate::{Error, Layout};
 #[path = "../conformance.rs"]
 mod conformance;
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod audiotoolbox;
 mod libopus;
+#[cfg(target_os = "windows")]
+mod mediafoundation;
 mod pcm;
 mod symphonia;
+
+/// A packet the codec could not decode (truncated, corrupt, or using a feature it lacks),
+/// though it stays usable for the next one. Kept apart from an [`Error`] that ends the
+/// decoder, so callers drop the packet without telling the two apart by variant, while
+/// [`Decoder::decode`](super::Decoder::decode) still returns the [`Error`] it carries.
+#[derive(Debug)]
+pub(crate) struct Rejected(pub(crate) Error);
+
+impl Rejected {
+	/// A packet rejected as [`Error::Decode`].
+	pub(crate) fn decode(reason: impl Into<String>) -> Self {
+		Self(Error::Decode(reason.into()))
+	}
+}
+
+/// Whether a submitted packet decoded or was [`Rejected`] alone.
+pub(crate) type Submitted = Result<(), Rejected>;
 
 /// An opened decoder: packets in, interleaved `f32` PCM out.
 ///
@@ -31,8 +55,8 @@ mod symphonia;
 ///
 /// Unwind safe because the published `Decoder` that boxes it is.
 pub(crate) trait Backend: Send + std::panic::UnwindSafe + std::panic::RefUnwindSafe {
-	/// Submit one packet.
-	fn decode(&mut self, packet: &[u8]) -> Result<(), Error>;
+	/// Submit one packet: an [`Error`] ends the decoder, a [`Rejected`] packet only itself.
+	fn decode(&mut self, packet: &[u8]) -> Result<Submitted, Error>;
 
 	/// Pop the oldest ready output, interleaved at [`sample_rate`](Self::sample_rate)
 	/// and [`layout`](Self::layout) and untrimmed, or `None` while the codec holds the rest.
@@ -70,25 +94,38 @@ pub(crate) trait Backend: Send + std::panic::UnwindSafe + std::panic::RefUnwindS
 
 type Open = fn(&AudioConfig) -> Result<Box<dyn Backend>, Error>;
 
-/// A backend constructor: its name, the catalog codecs it advertises, and an opener.
+/// A backend constructor: its name, the catalog renditions it advertises, and an opener.
 struct Candidate {
 	name: &'static str,
-	supports: fn(&AudioCodec) -> bool,
+	supports: fn(&AudioConfig) -> bool,
 	open: Open,
 }
 
 /// Operating-system decoders, in priority order.
-const PLATFORM: &[Candidate] = &[];
+const PLATFORM: &[Candidate] = &[
+	#[cfg(any(target_os = "macos", target_os = "ios"))]
+	Candidate {
+		name: audiotoolbox::NAME,
+		supports: audiotoolbox::supports,
+		open: audiotoolbox::AudioToolbox::open,
+	},
+	#[cfg(target_os = "windows")]
+	Candidate {
+		name: mediafoundation::NAME,
+		supports: mediafoundation::supports,
+		open: mediafoundation::MediaFoundation::open,
+	},
+];
 
 const SOFTWARE: &[Candidate] = &[
 	Candidate {
 		name: libopus::NAME,
-		supports: |codec| matches!(codec, AudioCodec::Opus),
+		supports: |config| matches!(config.codec, AudioCodec::Opus),
 		open: libopus::Libopus::open,
 	},
 	Candidate {
 		name: pcm::NAME,
-		supports: |codec| matches!(codec, AudioCodec::Pcm),
+		supports: |config| matches!(config.codec, AudioCodec::Pcm),
 		open: pcm::Pcm::open,
 	},
 	// Claims every AAC profile and refuses at open what it can't decode: the
@@ -96,38 +133,76 @@ const SOFTWARE: &[Candidate] = &[
 	// contradict.
 	Candidate {
 		name: symphonia::NAME,
-		supports: |codec| matches!(codec, AudioCodec::AAC(_)),
+		supports: |config| matches!(config.codec, AudioCodec::AAC(_)),
 		open: symphonia::Symphonia::open,
 	},
 ];
 
-/// Open the first backend that advertises the catalog codec and accepts the track.
+/// Open the first backend that advertises the catalog rendition and accepts the track.
 pub(crate) fn open(catalog: &AudioConfig, config: &Config) -> Result<Box<dyn Backend>, Error> {
-	select(catalog, candidates(config.backend, PLATFORM, SOFTWARE))
+	let backend = select(catalog, candidates(config.backend, PLATFORM, SOFTWARE))?;
+	#[cfg(test)]
+	let backend = lag::wrap(backend);
+	Ok(backend)
+}
+
+/// A candidate to try, and whether it is a platform decoder.
+struct Attempt<'a> {
+	candidate: &'a Candidate,
+	platform: bool,
 }
 
 /// The candidates `choice` allows, in the order to try them.
 ///
 /// Takes the tiers as arguments so a test can supply stubs instead of whatever
 /// this host compiles in.
-fn candidates<'a>(choice: Choice, platform: &'a [Candidate], software: &'a [Candidate]) -> Vec<&'a Candidate> {
+fn candidates<'a>(choice: Choice, platform: &'a [Candidate], software: &'a [Candidate]) -> Vec<Attempt<'a>> {
+	let software = software.iter().map(|candidate| Attempt {
+		candidate,
+		platform: false,
+	});
 	match choice {
-		Choice::Software => software.iter().collect(),
-		Choice::Auto => platform.iter().chain(software).collect(),
+		Choice::Software => software.collect(),
+		Choice::Auto => platform
+			.iter()
+			.map(|candidate| Attempt {
+				candidate,
+				platform: true,
+			})
+			.chain(software)
+			.collect(),
 	}
 }
 
-fn select(catalog: &AudioConfig, candidates: Vec<&Candidate>) -> Result<Box<dyn Backend>, Error> {
-	let codec = &catalog.codec;
+fn select(catalog: &AudioConfig, attempts: Vec<Attempt>) -> Result<Box<dyn Backend>, Error> {
 	let mut refused = Vec::new();
+	// The platform decoders among `refused`, which the fallback warning names.
+	let mut skipped = Vec::new();
 
-	for candidate in candidates {
-		if !(candidate.supports)(codec) {
+	for Attempt { candidate, platform } in attempts {
+		if !(candidate.supports)(catalog) {
 			continue;
 		}
 		match (candidate.open)(catalog) {
-			Ok(backend) => return Ok(backend),
-			Err(err) => refused.push((candidate.name, err)),
+			Ok(backend) => {
+				// A platform decoder that refuses the track is otherwise invisible, since
+				// `Auto` hands back a working software decoder and says nothing more.
+				if !platform && !skipped.is_empty() {
+					tracing::warn!(
+						decoder = candidate.name,
+						skipped = %skipped.join(", "),
+						"no platform audio decoder opened the track, falling back to software"
+					);
+				}
+				return Ok(backend);
+			}
+			Err(err) => {
+				tracing::debug!(decoder = candidate.name, error = %err, "audio decoder unavailable, trying next");
+				if platform {
+					skipped.push(format!("{}: {err}", candidate.name));
+				}
+				refused.push((candidate.name, err));
+			}
 		}
 	}
 
@@ -150,7 +225,101 @@ fn select(catalog: &AudioConfig, candidates: Vec<&Candidate>) -> Result<Box<dyn 
 		return Err(Error::Unsupported(reasons.join(", ")));
 	}
 
-	Err(Error::Unsupported(format!("unsupported audio codec: {codec}")))
+	Err(Error::Unsupported(format!(
+		"unsupported audio codec: {}",
+		catalog.codec
+	)))
+}
+
+/// Test-only: every backend this thread opens, wrapped to conceal nothing and
+/// optionally to hold each packet's output until the next packet or the flush,
+/// the way Media Foundation does, so playback can be checked against a pipelining
+/// codec on any host.
+#[cfg(test)]
+pub(super) mod lag {
+	use std::cell::Cell;
+	use std::collections::VecDeque;
+
+	use super::{Backend, Submitted};
+	use crate::decode::Decoded;
+	use crate::{Error, Layout};
+
+	thread_local! {
+		static WRAP: Cell<Option<bool>> = const { Cell::new(None) };
+	}
+
+	/// Wrap what this thread opens from now on: `Some(true)` holds output, and
+	/// `Some(false)` only stops concealment. `None` stops wrapping.
+	pub(crate) fn set(wrap: Option<bool>) {
+		WRAP.set(wrap);
+	}
+
+	pub(super) fn wrap(inner: Box<dyn Backend>) -> Box<dyn Backend> {
+		match WRAP.get() {
+			Some(hold) => Box::new(Lagged {
+				inner,
+				hold,
+				held: None,
+				ready: VecDeque::new(),
+			}),
+			None => inner,
+		}
+	}
+
+	struct Lagged {
+		inner: Box<dyn Backend>,
+		hold: bool,
+		held: Option<Decoded>,
+		ready: VecDeque<Decoded>,
+	}
+
+	impl Backend for Lagged {
+		fn decode(&mut self, packet: &[u8]) -> Result<Submitted, Error> {
+			let submitted = self.inner.decode(packet)?;
+			while let Some(output) = self.inner.receive()? {
+				match self.hold {
+					true => self.ready.extend(self.held.replace(output)),
+					false => self.ready.push_back(output),
+				}
+			}
+			Ok(submitted)
+		}
+
+		fn receive(&mut self) -> Result<Option<Decoded>, Error> {
+			Ok(self.ready.pop_front())
+		}
+
+		fn flush(&mut self) -> Result<(), Error> {
+			self.inner.flush()?;
+			self.ready.extend(self.held.take());
+			while let Some(output) = self.inner.receive()? {
+				self.ready.push_back(output);
+			}
+			Ok(())
+		}
+
+		fn reset(&mut self) -> Result<(), Error> {
+			self.held = None;
+			self.ready.clear();
+			self.inner.reset()
+		}
+
+		fn sample_rate(&self) -> u32 {
+			self.inner.sample_rate()
+		}
+
+		fn layout(&self) -> Layout {
+			self.inner.layout()
+		}
+
+		fn delay(&self) -> usize {
+			self.inner.delay()
+		}
+
+		fn name(&self) -> &str {
+			self.inner.name()
+		}
+	}
 }
 
 #[cfg(test)]
@@ -161,8 +330,8 @@ mod tests {
 	struct Stub(&'static str);
 
 	impl Backend for Stub {
-		fn decode(&mut self, _packet: &[u8]) -> Result<(), Error> {
-			Ok(())
+		fn decode(&mut self, _packet: &[u8]) -> Result<Submitted, Error> {
+			Ok(Ok(()))
 		}
 
 		fn receive(&mut self) -> Result<Option<Decoded>, Error> {
@@ -192,7 +361,7 @@ mod tests {
 
 	const PLATFORM_STUB: Candidate = Candidate {
 		name: "platform",
-		supports: |codec| matches!(codec, AudioCodec::Opus),
+		supports: |config| matches!(config.codec, AudioCodec::Opus),
 		open: |_| Ok(Box::new(Stub("platform"))),
 	};
 
@@ -200,20 +369,20 @@ mod tests {
 	/// layout its framework does not open.
 	const REFUSING: Candidate = Candidate {
 		name: "refusing",
-		supports: |codec| matches!(codec, AudioCodec::Opus),
+		supports: |config| matches!(config.codec, AudioCodec::Opus),
 		open: |_| Err(Error::Unsupported("not this track".into())),
 	};
 
 	const SOFTWARE_STUB: Candidate = Candidate {
 		name: "software",
-		supports: |codec| matches!(codec, AudioCodec::Opus),
+		supports: |config| matches!(config.codec, AudioCodec::Opus),
 		open: |_| Ok(Box::new(Stub("software"))),
 	};
 
 	/// Advertises nothing but PCM, so an Opus track never reaches its opener.
 	const PCM_ONLY: Candidate = Candidate {
 		name: "pcm-only",
-		supports: |codec| matches!(codec, AudioCodec::Pcm),
+		supports: |config| matches!(config.codec, AudioCodec::Pcm),
 		open: |_| panic!("opened for a codec it does not advertise"),
 	};
 
@@ -232,10 +401,30 @@ mod tests {
 		assert_eq!(name, "platform");
 	}
 
+	#[tracing_test::traced_test]
 	#[test]
 	fn auto_falls_back_to_software() {
 		let name = pick(Choice::Auto, &[REFUSING], &[SOFTWARE_STUB]).unwrap();
 		assert_eq!(name, "software");
+
+		logs_assert(
+			|lines: &[&str]| match lines.iter().find(|line| line.contains("falling back to software")) {
+				Some(warning) if warning.contains("refusing: ") && warning.contains("not this track") => Ok(()),
+				Some(warning) => Err(format!("warning does not name the refusal: {warning}")),
+				None => Err("no fallback warning".to_owned()),
+			},
+		);
+	}
+
+	/// Software opening first, or past another software refusal, is no platform fallback.
+	#[tracing_test::traced_test]
+	#[test]
+	fn software_opening_first_does_not_warn() {
+		let name = pick(Choice::Auto, &[PCM_ONLY], &[SOFTWARE_STUB]).unwrap();
+		assert_eq!(name, "software");
+		let name = pick(Choice::Software, &[], &[REFUSING, SOFTWARE_STUB]).unwrap();
+		assert_eq!(name, "software");
+		assert!(!logs_contain("falling back to software"));
 	}
 
 	#[test]
@@ -264,7 +453,7 @@ mod tests {
 	fn a_fault_outranks_refusals() {
 		const FAULTY: Candidate = Candidate {
 			name: "faulty",
-			supports: |codec| matches!(codec, AudioCodec::Opus),
+			supports: |config| matches!(config.codec, AudioCodec::Opus),
 			open: |_| Err(Error::Codec("allocation failed".into())),
 		};
 

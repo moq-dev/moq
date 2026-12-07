@@ -29,8 +29,7 @@ their table to `.tmp/` and upload nothing.
   [moq-dev/moq#9643](https://github.com/moq-dev/moq/pull/9643)).
   moq-transcode's default prefers hardware, so a missing driver must fail
   the row, not fall back to OpenH264.
-- When [Vulkan Video encode on AMD](/quest/m3/vulkan-encode.md) lands, its
-  backend joins the desktop's rows. It encodes only an external
+- The Vulkan Video backend (`vulkan`) joins the desktop's rows. It encodes only an external
   `Surface::Vulkan` given through `encode::Config::input`, not the harness's
   Y4M CPU frames, so its rows create a Vulkan device, upload each frame to an
   exported `OPAQUE_FD` BGRA image with a timeline, set `Config::input`, and
@@ -40,6 +39,5 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Harness](/quest/m3/video-quality/harness.md) - the scorer and row format
 - [GPU CI](/quest/m3/gpu-ci.md) - the NVIDIA driver setup on `nixos`; its `public-nvidia` runner admits only queue workflows, not this nightly
 - [GPU runners](/quest/m3/video-quality/gpu-runners.md) - `nixos2` and the desktop host runners

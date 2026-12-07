@@ -19,7 +19,7 @@ Baseline (2026-11-28 workspace import audit):
 - ~25 workspace crates (`hang`, `moq-mux`, `moq-video`, `moq-audio`, `moq-transcode`, `moq-hls`, `moq-archive`, `moq-json`, `moq-e2ee`, `moq-rtmp`, `moq-rtsp`, `moq-srt`, `moq-webrtc`, `moq-gst`, `moq-bench`, `moq-boy`, `qmux`, etc.) depend on `moq-net` in production code for the data model (`origin`, `broadcast`, `track`, `group`, `frame`, `announce`, `time`, `bandwidth`, `Error`, `varint`).
 - `route::Node`, `transport`, `auth`, and `goaway` now live in `kixel-net` below `moq-net` (per the 2026-12-06 decision above), while `moq-net` keeps the MoQ data model and pluggable routing trait and `moq-wire` takes the MoQ wire-protocol engines (`lite/`, `ietf/`) and session drivers (no reverse dependency).
 - Only ~6 crates (`moq-tokio`, `moq-uring`, `moq-relay`, `moq-cli`, `moq-ffi`, `libmoq`) drive wire sessions (`Client`, `Server`, `Driver`, `Session`) in production.
-- Splitting after [split-moq-net-tests](/quest/m3/split-moq-net-tests.md) keeps the 240k LOC of inline tests out of the move and leaves both `moq-net` and `moq-wire` compact.
+- [moq-dev/moq#10872](https://github.com/moq-dev/moq/pull/10872) moved `moq-net`'s inline tests into their own files beside their modules, so the move carries each module's test files with it. The white-box suites (such as `ietf/publisher/serve_tests.rs` and `lite/subscriber/tests.rs`) stay in-crate and move with the wire code.
 
 Approach:
 
@@ -34,7 +34,7 @@ Public API: breaking move of `Client`, `Server`, `Session`, `Driver`, `ALPNS`, `
 ## Required
 
 - [Release cut](/quest/m3/release/cut.md) - `0.22.0` ships before this breaking crate split starts
-- [Split moq-net unit tests out of rs/moq-net/src](/quest/m3/split-moq-net-tests.md) - extract the 240k LOC of inline unit tests first so moving wire/session code is clean
+- [Move moq-net's black-box unit tests into external test crates](/quest/m3/split-moq-net-tests.md) - moves black-box suites out of `moq-net`'s unit-test target before the wire code moves (the inline tests already live in their own files since [moq-dev/moq#10872](https://github.com/moq-dev/moq/pull/10872))
 - [Single-session moq-net](/quest/m3/kixel-net/single-session.md) - extracts `kixel-net` below `moq-net` and decouples `Session` before moving MoQ wire/session engines up into `moq-wire`
 
 ## Related
