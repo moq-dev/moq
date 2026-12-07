@@ -3927,7 +3927,6 @@ impl TrackState {
 	/// Apply a scan previously selected by [`Self::expiry_scan`] or
 	/// [`Self::expiry_scan_drain`].
 	pub(super) fn evict_expired_scan(&mut self, scan: ExpiryScan) {
-		self.lapse_pins(self.cache.pool().now_wall());
 		let len = self.evict.len();
 		if len > 0 {
 			let start = scan.start % len;
@@ -4081,7 +4080,7 @@ impl TrackState {
 
 	/// How long the cache retains the track's groups: the pool's idle window (or
 	/// [`cache::DEFAULT_EXPIRY`] when it has none), clamped by the track's max age if set. What
-	/// a pin may hold and a floor may span.
+	/// a floor may span.
 	fn retention(&self) -> Duration {
 		let expiry = self.cache.pool().expiry().unwrap_or(cache::DEFAULT_EXPIRY);
 		self.info
@@ -4090,15 +4089,11 @@ impl TrackState {
 			.map_or(expiry, |max_age| max_age.min(expiry))
 	}
 
-	/// Pin the groups in `groups` cached now, within the pool's pin budget, for at most the
-	/// track's retention. Returns the pin's id, or `None` when the budget cannot fit the groups
+	/// Pin the groups in `groups` cached now, within the pool's pin budget, until
+	/// [`Self::unpin`]. Returns the pin's id, or `None` when the budget cannot fit the groups
 	/// no pin holds yet.
 	pub(super) fn pin(&mut self, groups: (ops::Bound<u64>, ops::Bound<u64>)) -> Option<u64> {
 		let pool = self.cache.pool().clone();
-		// Measured from when the pin is taken, on the wall clock: the pool's tick runs behind it
-		// between driver polls.
-		let now = pool.now_wall();
-		self.lapse_pins(now);
 		// An inverted range names no group, where `BTreeMap::range` would panic.
 		let inverted = match groups {
 			(ops::Bound::Excluded(start), ops::Bound::Excluded(end)) => start >= end,
@@ -4126,26 +4121,17 @@ impl TrackState {
 		if !pool.reserve_pins(size) {
 			return None;
 		}
-		let deadline = now.saturating_add(self.retention());
-		let (id, fresh) = self.pins.add(keys, deadline);
+		let (id, fresh) = self.pins.add(keys);
 		for key in fresh {
 			self.mark_kept(key, cache::Mark::Pinned, true);
 		}
 		pool.unreserve_pins(size);
-		self.cache.pin_due(deadline);
 		Some(id)
 	}
 
-	/// Drop pin `id`; a no-op once it lapsed.
+	/// Drop pin `id`; a no-op once the track ended.
 	pub(super) fn unpin(&mut self, id: u64) {
 		for key in self.pins.remove(id) {
-			self.mark_kept(key, cache::Mark::Pinned, false);
-		}
-	}
-
-	/// Drop the pins whose retention passed by the wall-clock instant `now`.
-	pub(super) fn lapse_pins(&mut self, now: crate::clock::Instant) {
-		for key in self.pins.lapse(now) {
 			self.mark_kept(key, cache::Mark::Pinned, false);
 		}
 	}
@@ -4224,7 +4210,8 @@ impl TrackState {
 		}
 		// An ended track keeps no floor and no pin: nothing would release the floor once the
 		// producer is gone, and it would keep billing the session's live-edge budget, while a
-		// pin's drop finds the track closed and its lapse needs a write the track never takes.
+		// pin's drop finds the track closed and takes no write, so it would keep spending the
+		// pin budget.
 		self.release_floor();
 		for key in self.pins.clear() {
 			self.mark_kept(key, cache::Mark::Pinned, false);
@@ -4807,7 +4794,6 @@ impl TrackState {
 	/// write retries it, and stops after the whole groups: with no write to pay for, nothing
 	/// justifies costing a reader its records or the frames it is reading.
 	fn pay_debt(&mut self, pool: &cache::Pool, cap: u64, payment: Payment) -> u64 {
-		self.lapse_pins(pool.now_wall());
 		let average = pool.average().unwrap_or(0);
 		// A write samples a handful of candidates; a shrink, which nothing retries, offers
 		// every one.
@@ -9373,13 +9359,13 @@ impl Consumer {
 
 impl Consumer {
 	/// Pin the groups in `groups` this track caches now, so pressure eviction passes over them
-	/// until the returned pin drops or the track's retention passes, whichever comes first.
+	/// until the returned pin drops or the track ends.
 	///
 	/// For a consumer in this process that still needs cached groups it has read past, such as
 	/// a segmenter whose playlist lists a segment, or a recorder that has yet to write a group
-	/// out. The retention is the cache's idle window, clamped by the track's
-	/// [`max_age`](Info::max_age) when set. Groups cached later, even within `groups`, are not
-	/// pinned, and idle expiry still reclaims a pinned group nobody touches for that window.
+	/// out. Groups cached later, even within `groups`, are not pinned, and idle expiry still
+	/// reclaims a pinned group nobody touches for the cache's idle window, so a consumer that
+	/// stalls holding a pin holds no memory past it.
 	/// The pin protects only this process's cache: on a relay, the copy serving the track
 	/// when it was taken.
 	///
@@ -9392,8 +9378,6 @@ impl Consumer {
 			return serving.pin(bounds);
 		}
 		let account = self.with_state(|state| Some(state?.read().cache.clone()))?;
-		// Pins lapsed anywhere in the pool stop spending the budget before this one reads it.
-		account.pool().lapse_pins();
 		let state = account.track()?;
 		let id = TrackState::modify(&state).ok()?.pin(bounds)?;
 		Some(cache::Pin::new(account, id))

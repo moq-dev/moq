@@ -441,10 +441,10 @@ then sheds live edges. With `live_edges = "none"`, floors are kept only while
 they fit the target beside everything else pressure keeps. A consumer running in
 the relay process (a segmenter, a recorder) can also pin cached groups it still
 needs, within `pins` (1% of memory by default; a pin past it is refused, `"0"`
-refuses every pin over cached groups, and `"none"` is refused at startup). A pin lapses on its own
-after the track's retention, so a stalled consumer cannot hold memory. Idle
-expiry still takes floors and pinned groups. A shrink below what pressure keeps
-evicts everything else and waits for pins to drop or lapse. The
+refuses every pin over cached groups, and `"none"` is refused at startup). A pin
+lasts until the consumer drops it. Idle expiry (`duration`) still takes floors and
+pinned groups, so a stalled consumer holds nothing past that window. A shrink below
+what pressure keeps evicts everything else and waits for pins to drop. The
 `moq_relay_cache_pinned_bytes` metric counts live edges, floors, and pins.
 
 While a group has readers, the relay receives at most 16 MB of it past the

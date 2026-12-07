@@ -2,7 +2,7 @@
 
 ## Goal
 
-A pin taken on any relay in a cluster protects the pinned groups on the relay that origin-serves the broadcast, under the same retention bound as a local pin, so a peer can refetch them while the origin holds the pin. A stateless HTTP front (such as `moq-hls` behind GeoDNS) that lists a segment only once the origin accepted its pin never 404s, within that pin's retention bound, when another relay fetches the segment's groups over the cluster from an origin under pressure.
+A pin taken on any relay in a cluster protects the pinned groups on the relay that origin-serves the broadcast for as long as the pinning relay holds it, as a local pin does, so a peer can refetch them while the origin holds the pin. A stateless HTTP front (such as `moq-hls` behind GeoDNS) that lists a segment only once the origin accepted its pin never 404s, while it holds that pin, when another relay fetches the segment's groups over the cluster from an origin under pressure.
 
 ## Plan
 
@@ -12,7 +12,7 @@ Open for the implementing session to ask: how the origin learns of a peer's pin.
 
 Steps:
 - Specify the pin in `drafts/draft-lcurley-moq-lite.md` (relay clusters run moq-lite) and implement it in `moq-net` (Rust; the JS client runs no cluster) on an unpublished `-wip` version, sent only to a peer that negotiated that version and hidden behind `moq-net`'s API so `moq-relay` never branches on the version.
-- The origin-serving relay holds a peer's pin with the local pin handle, under the same retention bound and charged against the relay-wide pin budget; a peer's pins are peer-controlled input, so bound them per peer session and refuse past the bound. A relay never forwards a pin past the relay that origin-serves the broadcast. The pinning relay learns whether the origin accepted or refused the pin, so a consumer can tell when the cross-relay guarantee holds.
+- The origin-serving relay holds a peer's pin with the local pin handle, released when the peer drops it or its session ends, charged against the relay-wide pin budget; a peer's pins are peer-controlled input, so bound them per peer session and refuse past the bound. A relay never forwards a pin past the relay that origin-serves the broadcast. The pinning relay learns whether the origin accepted or refused the pin, so a consumer can tell when the cross-relay guarantee holds.
 - Mixed versions: toward a relay on the previous release, which never negotiates the `-wip` version, no pin is sent and a pin protects only the relay that took it, as before.
 - Test across two relays under pressure, one origin-serving the broadcast and one fetching over the cluster: a consumer pins groups on either one, and a subscriber on the other still gets them after both caches evicted everything evictable. Run `just test interop --all`.
 

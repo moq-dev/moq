@@ -6,8 +6,9 @@
 //! over the groups they name when it pays the pool's debt. Neither stops idle expiry.
 //!
 //! A pin names the incarnations cached when it was taken, so a group evicted some other way
-//! and served again later is not pinned by it. It lapses once the track's retention passes,
-//! so a stalled consumer cannot hold memory indefinitely.
+//! and served again later is not pinned by it. It lasts until its handle drops or the track
+//! ends: the pool's pin budget bounds what pins hold, and idle expiry still reclaims a group
+//! a stalled consumer stops touching.
 //!
 //! The floor names the newest groups behind the live edge that the pool's floor duration
 //! spans, oldest first, on a track that entered on a local link. The track admits each group
@@ -16,8 +17,6 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use crate::clock::Instant;
-
 /// A cached group's key and the incarnation stamp of its slot.
 pub(super) type Key = (u64, u32);
 
@@ -25,17 +24,10 @@ pub(super) type Key = (u64, u32);
 #[derive(Default)]
 pub(super) struct Pins {
 	next: u64,
-	pins: BTreeMap<u64, Pin>,
+	/// The groups each pin holds.
+	pins: BTreeMap<u64, Vec<Key>>,
 	/// How many pins hold each group.
 	counts: BTreeMap<Key, u32>,
-	/// The earliest instant a pin lapses at, so a track with none due skips the walk.
-	earliest: Option<Instant>,
-}
-
-/// One pin: the groups it holds, and the instant it lapses at.
-struct Pin {
-	keys: Vec<Key>,
-	deadline: Instant,
 }
 
 impl Pins {
@@ -44,8 +36,8 @@ impl Pins {
 		self.counts.contains_key(&key)
 	}
 
-	/// Hold `keys` until `deadline`, returning the pin's id and the keys no pin held before.
-	pub fn add(&mut self, keys: Vec<Key>, deadline: Instant) -> (u64, Vec<Key>) {
+	/// Hold `keys`, returning the pin's id and the keys no pin held before.
+	pub fn add(&mut self, keys: Vec<Key>) -> (u64, Vec<Key>) {
 		let id = self.next;
 		self.next += 1;
 		let mut fresh = Vec::new();
@@ -56,45 +48,15 @@ impl Pins {
 			}
 			*count += 1;
 		}
-		self.pins.insert(id, Pin { keys, deadline });
-		self.earliest = Some(self.earliest.map_or(deadline, |earliest| earliest.min(deadline)));
+		self.pins.insert(id, keys);
 		(id, fresh)
 	}
 
-	/// Drop pin `id`, returning the keys no pin holds any more. A no-op once it lapsed.
+	/// Drop pin `id`, returning the keys no pin holds any more. A no-op once cleared.
 	pub fn remove(&mut self, id: u64) -> Vec<Key> {
-		let Some(pin) = self.pins.remove(&id) else {
+		let Some(keys) = self.pins.remove(&id) else {
 			return Vec::new();
 		};
-		self.release(pin.keys)
-	}
-
-	/// Drop every pin whose deadline is at or before `now`, returning the keys no pin holds
-	/// any more.
-	pub fn lapse(&mut self, now: Instant) -> Vec<Key> {
-		if self.earliest.is_none_or(|earliest| earliest > now) {
-			return Vec::new();
-		}
-		let mut keys = Vec::new();
-		self.pins.retain(|_, pin| {
-			let lapsed = pin.deadline <= now;
-			if lapsed {
-				keys.append(&mut pin.keys);
-			}
-			!lapsed
-		});
-		self.earliest = self.pins.values().map(|pin| pin.deadline).min();
-		self.release(keys)
-	}
-
-	/// Drop every pin, returning the keys they held.
-	pub fn clear(&mut self) -> Vec<Key> {
-		self.pins.clear();
-		self.earliest = None;
-		std::mem::take(&mut self.counts).into_keys().collect()
-	}
-
-	fn release(&mut self, keys: Vec<Key>) -> Vec<Key> {
 		let mut released = Vec::new();
 		for key in keys {
 			let Some(count) = self.counts.get_mut(&key) else {
@@ -107,6 +69,12 @@ impl Pins {
 			}
 		}
 		released
+	}
+
+	/// Drop every pin, returning the keys they held.
+	pub fn clear(&mut self) -> Vec<Key> {
+		self.pins.clear();
+		std::mem::take(&mut self.counts).into_keys().collect()
 	}
 }
 
@@ -158,17 +126,12 @@ impl Floor {
 mod test {
 	use super::*;
 
-	/// `secs` past the clock's zero.
-	fn at(secs: u64) -> Instant {
-		Instant::ZERO.saturating_add(std::time::Duration::from_secs(secs))
-	}
-
 	#[test]
 	fn overlapping_pins_hold_a_group_until_the_last_releases() {
 		let mut pins = Pins::default();
-		let (a, fresh) = pins.add(vec![(1, 0), (2, 0)], at(10));
+		let (a, fresh) = pins.add(vec![(1, 0), (2, 0)]);
 		assert_eq!(fresh, vec![(1, 0), (2, 0)]);
-		let (b, fresh) = pins.add(vec![(2, 0), (3, 0)], at(20));
+		let (b, fresh) = pins.add(vec![(2, 0), (3, 0)]);
 		assert_eq!(fresh, vec![(3, 0)], "group 2 was already pinned");
 
 		assert_eq!(pins.remove(a), vec![(1, 0)], "b still holds group 2");
@@ -179,15 +142,12 @@ mod test {
 	}
 
 	#[test]
-	fn pins_lapse_at_their_deadline() {
+	fn cleared_pins_release_nothing_on_drop() {
 		let mut pins = Pins::default();
-		let (early, _) = pins.add(vec![(1, 0)], at(10));
-		pins.add(vec![(2, 0)], at(20));
-		assert!(pins.lapse(at(9)).is_empty());
-		assert_eq!(pins.lapse(at(10)), vec![(1, 0)]);
-		assert!(pins.remove(early).is_empty(), "a lapsed pin's drop releases nothing");
-		assert!(pins.lapse(at(19)).is_empty());
-		assert_eq!(pins.lapse(at(20)), vec![(2, 0)]);
+		let (a, _) = pins.add(vec![(1, 0)]);
+		assert_eq!(pins.clear(), vec![(1, 0)]);
+		assert!(!pins.pinned((1, 0)));
+		assert!(pins.remove(a).is_empty(), "a cleared pin's drop releases nothing");
 	}
 
 	#[test]

@@ -45,7 +45,7 @@ async fn pins_and_the_floor_serve_a_subscriber_after_pressure() {
 		.route("cam", moq_net::origin::RouteOptions::default())
 		.expect("create broadcast");
 	// History a viewer may reach: an authored track's default max age serves only the edge,
-	// and the retention it clamps would leave nothing to pin or keep.
+	// and the retention it clamps would leave the floor nothing to keep.
 	let info = moq_net::track::Info::default()
 		.with_timescale(moq_net::Timescale::MILLI)
 		.with_max_age(None);

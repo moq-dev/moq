@@ -57,63 +57,69 @@ fn paced(producer: &mut Producer, pool: &cache::Pool, count: usize) {
 	}
 }
 
-/// A pinned group outlasts any shrink while the pin lives, and goes once its retention passes,
-/// with no drop and no write: a stalled consumer cannot hold memory indefinitely.
+/// A pinned group outlasts every shrink for as long as its pin lives, however long that is,
+/// and dropping the pin releases it at once.
 #[test]
-fn a_pin_survives_pressure_until_it_lapses() {
+fn a_pin_survives_pressure_until_it_drops() {
 	let pool = kept_pool(None, Duration::ZERO);
 	let mut producer = track_producer_pooled("video", pool.clone());
 	for _ in 0..8 {
 		finished_group(&mut producer, 10_000);
 	}
 	let pin = producer.consume().pin(2..4).expect("an unbounded budget fits it");
-	assert!(pool.pins() >= 2 * GROUP, "the pin counts its groups: {}", pool.pins());
-	assert!(pool.pinned() >= 3 * GROUP, "the metric counts pins: {}", pool.pinned());
+	let other = producer.consume().pin(4..5).expect("an unbounded budget fits it");
+	assert!(pool.pins() >= 3 * GROUP, "the pins count their groups: {}", pool.pins());
+	assert!(pool.pinned() >= 4 * GROUP, "the metric counts pins: {}", pool.pinned());
 
 	pool.resize(0);
-	assert_eq!(cached(&producer, 0..8), vec![2, 3, 7], "the shrink took all else");
+	assert_eq!(cached(&producer, 0..8), vec![2, 3, 4, 7], "the shrink took all else");
 
-	pool.step(cache::DEFAULT_EXPIRY - Duration::from_secs(1));
+	drop(other);
+	pool.resize(0);
+	assert_eq!(cached(&producer, 0..8), vec![2, 3, 7], "a dropped pin holds nothing");
+
+	pool.step(2 * cache::DEFAULT_EXPIRY);
 	pool.resize(0);
 	assert_eq!(
 		cached(&producer, 0..8),
 		vec![2, 3, 7],
-		"the pin holds within its retention"
+		"a pin has no deadline of its own"
 	);
 
-	pool.step(Duration::from_secs(1));
-	pool.resize(0);
-	assert_eq!(cached(&producer, 0..8), vec![7], "the pin lapsed with its retention");
-	assert_eq!(pool.pins(), 0);
 	drop(pin);
-	assert_eq!(pool.pins(), 0, "a lapsed pin's drop releases nothing more");
+	pool.resize(0);
+	assert_eq!(cached(&producer, 0..8), vec![7]);
+	assert_eq!(pool.pins(), 0);
 }
 
-/// A track's max age shortens what its pins may hold, and dropping a pin releases it at once.
+/// A pin never stops idle expiry: a consumer that stalls holding one loses its groups once
+/// nothing touches them for the pool's idle window, and with them the budget they spent.
 #[test]
-fn a_pin_lapses_at_the_tracks_max_age_and_releases_on_drop() {
-	let pool = kept_pool(None, Duration::ZERO);
-	let broadcast = Arc::new(broadcast::Info {
-		pool: pool.clone(),
-		..Default::default()
-	});
-	let mut producer = Producer::new(broadcast, "video", Info::timed().with_max_age(Duration::from_secs(2)));
-	for _ in 0..4 {
-		finished_group(&mut producer, 10_000);
+fn a_pin_never_stops_idle_expiry() {
+	let pool = kept_pool(Some(2 * GROUP + GROUP / 2), Duration::ZERO);
+	let mut stalled = track_producer_pooled("stalled", pool.clone());
+	let mut other = track_producer_pooled("other", pool.clone());
+	for _ in 0..3 {
+		finished_group(&mut stalled, 10_000);
 	}
-	let lapsing = producer.consume().pin(0..1).expect("fits");
-	let dropped = producer.consume().pin(1..2).expect("fits");
-	pool.resize(0);
-	assert_eq!(cached(&producer, 0..4), vec![0, 1, 3]);
+	let pin = stalled.consume().pin(0..2).expect("two groups fit");
 
-	drop(dropped);
-	pool.resize(0);
-	assert_eq!(cached(&producer, 0..4), vec![0, 3], "a dropped pin holds nothing");
+	pool.step(2 * cache::DEFAULT_EXPIRY);
+	pool.sweep();
+	assert_eq!(cached(&stalled, 0..3), vec![2], "idle expiry took the pinned groups");
+	assert_eq!(pool.pins(), 0, "the expired groups spend no budget");
 
-	pool.step(Duration::from_secs(2));
-	pool.resize(0);
-	assert_eq!(cached(&producer, 0..4), vec![3], "the max age bounds the pin");
-	drop(lapsing);
+	for _ in 0..3 {
+		finished_group(&mut other, 10_000);
+	}
+	let fresh = other.consume().pin(0..2).expect("the stalled pin spends nothing");
+	drop(pin);
+	assert!(
+		pool.pins() >= 2 * GROUP,
+		"dropping the stalled pin released nothing more"
+	);
+	drop(fresh);
+	assert_eq!(pool.pins(), 0);
 }
 
 /// A pin that would take consumer pins past the pool's budget is refused, pinning nothing,
@@ -432,34 +438,6 @@ fn a_pin_over_a_live_edge_or_floor_spends_the_budget() {
 	assert!(pool.pins() >= GROUP, "the floored group's pin counts: {}", pool.pins());
 	assert!(consumer.pin(3..4).is_none(), "the live edge is past the budget now");
 	drop(floored);
-	assert_eq!(pool.pins(), 0);
-}
-
-/// A lapsed pin stops spending the budget once a pin anywhere in the pool reads it, with no
-/// write, shrink, or sweep since: a quiet pool does not keep a stalled consumer's budget.
-#[test]
-fn a_lapsed_pin_frees_the_budget_on_a_quiet_pool() {
-	let pool = kept_pool(Some(2 * GROUP + GROUP / 2), Duration::ZERO);
-	let broadcast = Arc::new(broadcast::Info {
-		pool: pool.clone(),
-		..Default::default()
-	});
-	let mut lapsing = Producer::new(broadcast, "lapsing", Info::timed().with_max_age(Duration::from_secs(2)));
-	let mut other = track_producer_pooled("other", pool.clone());
-	for _ in 0..3 {
-		finished_group(&mut lapsing, 10_000);
-		finished_group(&mut other, 10_000);
-	}
-	let stalled = lapsing.consume().pin(0..2).expect("two groups fit");
-	assert!(other.consume().pin(0..1).is_none(), "the budget is full");
-
-	pool.step(Duration::from_secs(2));
-	let pin = other
-		.consume()
-		.pin(0..1)
-		.expect("the lapsed pin no longer spends the budget");
-	assert!(pool.pins() < 2 * GROUP, "only the new pin counts: {}", pool.pins());
-	drop((stalled, pin));
 	assert_eq!(pool.pins(), 0);
 }
 

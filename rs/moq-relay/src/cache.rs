@@ -23,7 +23,7 @@ mod psi;
 const DEFAULT_HEADROOM: &str = "10%";
 
 /// What in-process consumers may pin past pressure when `pins` is unset: a bounded
-/// overshoot past the target, which a shrink cannot reclaim until their pins drop or lapse.
+/// overshoot past the target, which a shrink cannot reclaim until their pins drop.
 const DEFAULT_PINS: &str = "1%";
 
 /// The recent history kept past pressure behind the live edge of every track a client or
@@ -109,10 +109,10 @@ pub struct Config {
 	/// all, e.g. "1GiB" or "5%". Defaults to "1%"; "0" refuses every pin over cached groups,
 	/// and "none" is refused: the budget must be finite.
 	///
-	/// A pin holds groups a consumer still needs for at most the track's retention
-	/// (`duration`, 30s by default, clamped by the track's max age), and a pin past this
-	/// budget is refused. Pinned bytes are a bounded overshoot past the target: a shrink
-	/// evicts everything else and waits for pins to drop or lapse.
+	/// A pin holds groups a consumer still needs until the consumer drops it, and a pin past
+	/// this budget is refused. Pins never stop idle expiry (`duration`), so a stalled consumer
+	/// holds nothing past that window. Pinned bytes are a bounded overshoot past the target:
+	/// a shrink evicts everything else and waits for pins to drop.
 	#[usage(long = "cache-pins", env = "MOQ_CACHE_PINS", setting = "cache.pins")]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub pins: Option<Size>,

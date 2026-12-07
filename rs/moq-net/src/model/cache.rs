@@ -50,8 +50,9 @@
 //! floors' protection, then sheds live edges. Floors with no budget over them are kept only
 //! while they fit the capacity beside everything else the pool spares. And a consumer in this
 //! process can [`Pin`] cached groups it still needs (a segmenter's listed segments, a
-//! recorder's unwritten groups), within the pool's pin budget ([`Config::with_pins`]) and
-//! for at most the track's retention, after which the pin lapses on its own.
+//! recorder's unwritten groups), within the pool's pin budget ([`Config::with_pins`]), for as
+//! long as it holds the pin. Since a pin never stops idle expiry, a consumer that stalls
+//! holding one loses its groups once nothing touches them for the pool's idle window.
 //!
 //! A bare pool is inert by default ([`Pool::unbounded`]): publishers and subscribers
 //! that never set a capacity or expiry pay only a couple of atomic counters, and
@@ -151,9 +152,8 @@ impl Config {
 	///
 	/// A pin that would take the pool past this budget is refused. Pinned groups that grow
 	/// afterwards (an open group still being written) can carry it past the budget until
-	/// their pins drop or lapse. Live edges and floors cost it nothing themselves, though a pin
-	/// over one spends it like any other. A pin past its retention stops spending it by the
-	/// next pin taken anywhere in the pool.
+	/// their pins drop. Live edges and floors cost it nothing themselves, though a pin over one
+	/// spends it like any other.
 	pub fn with_pins(mut self, budget: impl Into<Option<u64>>) -> Self {
 		self.pins = budget.into();
 		self
@@ -220,9 +220,6 @@ struct Inner {
 	pins: AtomicI64,
 	// What consumer pins may hold in all; `None` is unbounded.
 	pin_budget: Option<u64>,
-	// Each track's pin deadlines, on the wall clock, which the next pin lapses once due (see
-	// [`Pool::lapse_pins`]), so a lapsed pin stops spending the budget without a timer.
-	pin_deadlines: Mutex<BTreeMap<(crate::clock::Instant, Id), Weak<Track>>>,
 	// The recent groups a local track keeps past pressure; zero keeps none.
 	floor: Duration,
 	// The part of `used` the floors of sessions with no live-edge budget hold, apart from
@@ -311,7 +308,6 @@ impl Pool {
 				pinned: AtomicI64::new(0),
 				pins: AtomicI64::new(0),
 				pin_budget: config.pins,
-				pin_deadlines: Mutex::default(),
 				floor: config.floor,
 				floating: AtomicI64::new(0),
 				fill_held: AtomicI64::new(0),
@@ -425,27 +421,6 @@ impl Pool {
 				fits.then(|| pins.saturating_add(size.min(i64::MAX.unsigned_abs()).cast_signed()))
 			})
 			.is_ok()
-	}
-
-	/// Lapse every pin in the pool whose retention passed, so it stops spending the pin budget
-	/// before a new pin reads it, however quiet the pool. Each pin's deadline is visited once.
-	/// Takes track locks: call with none held.
-	pub(super) fn lapse_pins(&self) {
-		let now = self.now_wall();
-		let mut due = Vec::new();
-		{
-			let mut deadlines = self.inner.pin_deadlines.lock().unwrap_or_else(PoisonError::into_inner);
-			while let Some(entry) = deadlines.first_entry()
-				&& entry.key().0 <= now
-			{
-				due.push(entry.remove());
-			}
-		}
-		for track in due {
-			if let Some(track) = track.upgrade() {
-				track.lapse_pins();
-			}
-		}
 	}
 
 	/// Release a reservation [`Self::reserve_pins`] made.
@@ -1760,26 +1735,6 @@ impl Track {
 		self.edges.bounded() || self.pool.floors_fit()
 	}
 
-	/// Have [`Pool::lapse_pins`] visit the track once the wall clock reaches `deadline`.
-	pub(super) fn pin_due(self: &Arc<Self>, deadline: crate::clock::Instant) {
-		self.pool
-			.inner
-			.pin_deadlines
-			.lock()
-			.unwrap_or_else(PoisonError::into_inner)
-			.insert((deadline, self.id), Arc::downgrade(self));
-	}
-
-	/// Drop the track's pins whose retention passed. Takes the track lock: call with none
-	/// held.
-	fn lapse_pins(&self) {
-		if let Some(state) = self.state.upgrade()
-			&& let Ok(mut state) = state.write()
-		{
-			state.lapse_pins(self.pool.now_wall());
-		}
-	}
-
 	/// Give up the track's floor, its session past its budget. Takes the track lock: call
 	/// with none held.
 	fn release_floor(&self) {
@@ -2159,7 +2114,7 @@ impl Drop for Track {
 }
 
 /// A consumer's hold on cached groups of one track, which pressure eviction passes over until
-/// this drops or the track's retention passes since it was taken, whichever comes first.
+/// this drops or the track ends.
 ///
 /// Made by [`crate::track::Consumer::pin`]. It protects the groups only in this process's
 /// cache, never on the relays upstream. Idle expiry still reclaims a pinned group nobody
