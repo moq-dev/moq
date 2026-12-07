@@ -17,14 +17,16 @@ What already holds (fixed by swole's randomness and clock preload, 1 MiB launch 
 
 What remains:
 
-1. Make counts independent of the executable's path. Some counts follow the length of the bench executable's absolute path: `argv[0]` and CodSpeed's `/proc/self/exe` re-exec put it on the heap, and address-keyed work then moves, such as `stats.rs`'s `HashMap` keyed by `Arc::as_ptr`, or glibc's copy loops. The hosted runner's target directory (`/home/runner/work/moq/moq/target`, 32 characters) and a local `<checkout>/target` of another length disagreed on 14 of 1,173 counts (up to 0.25%): 9 in `stats.rs` and 5 `cmaf-interleaved` cases in `containers.rs`, all 14 equal once the lengths matched. Of the 35 counted in isolation, the same 10 differ whenever the lengths differ, and none when they match, whatever the checkout root. [kixel-ai/swole#121](https://github.com/kixel-ai/swole/issues/121) owns the fix: launch each counted process from a constant-length path, recorded in the fingerprint. Then bump the swole pin, and count every benchmark here and on the hosted runner from checkouts of different path lengths, finding every count equal.
+1. Make counts independent of the executable's path. Some counts follow the length of the bench's paths, since they reach the heap and address-keyed work then moves, such as `stats.rs`'s `HashMap` keyed by `Arc::as_ptr`, or glibc's copy loops.
+   - [kixel-ai/swole#149](https://github.com/kixel-ai/swole/pull/149) launches each counted process from a constant-length path (`argv[0]`, `/proc/self/exe`). This PR pins swole `c57d5b9d` (fingerprint `x86_64-fd41d3726523`) to take it. Counted 2026-12-06 on desktop, every benchmark with `--no-cache`, from two clones whose roots differ by 76 characters (`--jobs 4` and `--jobs 12`): 7 of 1,175 instruction counts still differed (5 in `stats.rs`, 1 `cmaf-interleaved` in `containers.rs`, 1 `session-report`), down from 14 before, and each repeated exactly in its own clone. 111 estimated-cycle counts differed.
+   - The rest follows Cargo's `LD_LIBRARY_PATH`, whose target-dir entries `ld.so` copies to the heap. [kixel-ai/swole#227](https://github.com/kixel-ai/swole/pull/227) (open) links them from constant-length paths: at its head `b8fe3bfa`, all 7 counted equal across the two clones. Once it lands, bump the swole pin again, and count every benchmark here and on the hosted runner (dispatch the Instructions workflow on the branch) from checkouts of different path lengths, finding every count equal.
 2. Once [moq-dev/moq#9854](https://github.com/moq-dev/moq/pull/9854) lands (it renames `.github/workflows/codspeed.yml` to `instructions.yml` and rewrites the same text), drop `--jobs 1` and its comment from the Instructions workflow, since counts no longer follow load, and the wall-clock and checkout-path caveats from `sh/rs/instructions.sh` and `bench/README.md`. Re-check after that PR that a swole-harness bench, which counts once in-process, repeats the same way.
 
 Public API: none. Wire: none.
 
 ## Waiting
 
-- kixel-ai/swole: fix [kixel-ai/swole#121](https://github.com/kixel-ai/swole/issues/121) (sim counts follow the bench executable's path length); check that the issue is closed and a swole commit with the fix exists to pin.
+- kixel-ai/swole: land [kixel-ai/swole#227](https://github.com/kixel-ai/swole/pull/227) (sim counts follow the target dir's length through `LD_LIBRARY_PATH`); check that the PR is merged, then bump the swole pin to a commit containing it.
 
 ## Related
 
