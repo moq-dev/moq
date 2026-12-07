@@ -5,7 +5,7 @@
 The exporters write every text-native rendition (`vtt`, `ttml`, `utf8`,
 `transcript`) as the text the container carries: an HLS subtitles rendition and
 a DASH text adaptation set of WebVTT segments beside the media, a `wvtt` track
-in fMP4, and `S_TEXT/WEBVTT` or `S_TEXT/UTF8` (SRT) in Matroska. `moq export vtt` and
+in fMP4 (every format but `ttml`, which waits for [stpp](/quest/m3/transcribe/export.md)), and `S_TEXT/WEBVTT` or `S_TEXT/UTF8` (SRT) in Matroska. `moq export vtt` and
 `moq export subrip` write one text rendition as a sidecar file, as `moq export
 h264` does for a video one; SubRip takes its full name because `moq export
 srt` is already the SRT transport. A transcript exports only its final segments;
@@ -28,7 +28,9 @@ which edge cases were deferred). It is breaking, so the PR title takes `!`
 and its Impact section carries the migration: handle `Kind::Text` in
 exhaustive matches, and pass `&[]` as `master::render`'s `subtitles` to keep
 the old output. Rewrite [stpp](/quest/m3/transcribe/export.md)'s "today"
-line if anything it names changed.
+line if anything it names changed. The re-land also brings back that PR's
+fix for a Matroska export switched to a zero cluster duration with a cluster
+open, which on 0.22.x holds the open cluster until the next frame.
 
 Public API: breaking in `moq-hls`, additive in `moq-mux` and the CLI. Wire:
 none.

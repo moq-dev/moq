@@ -24,7 +24,8 @@ does not reach the recorded file. Once mp4-atom releases an `Stpp` codec:
 - Bump `mp4-atom` in the workspace `Cargo.toml`.
 - Write an `stpp` `trak` for `ttml` beside `wvtt::trak` in
   `rs/moq-mux/src/container/fmp4/`, with the TTML namespace, and accept `ttml`
-  where `wvtt::supports` gates text tracks today. Each catalog frame is one
+  where `wvtt::supports` gates text tracks (both return with
+  [text export](/quest/0.23.0/text-export.md)). Each catalog frame is one
   sample carrying the TTML document, retimed only as ISO/IEC 14496-30
   requires (the inverse of the `ttml::rewrite` that `fmp4::Import` applies
   when it reads `stpp`).
