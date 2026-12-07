@@ -2163,13 +2163,15 @@ async fn request_token_lease_ends_before_the_connection_and_reopens_later() {
 			.unwrap()
 			.unwrap();
 	}
+	// The route token's, not the session credential each moq-transport request carries.
+	let shared = Some(moq_auth::Token::new(moq_auth::Token::OUT_OF_BAND, b"shared".to_vec()));
 	let attaches = || {
 		script
 			.seen
 			.lock()
 			.unwrap()
 			.iter()
-			.filter(|request| matches!(request.event, Event::Attach { .. }))
+			.filter(|request| matches!(request.event, Event::Attach { .. }) && request.token == shared)
 			.cloned()
 			.collect::<Vec<_>>()
 	};
