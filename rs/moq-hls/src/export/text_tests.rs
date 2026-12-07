@@ -277,36 +277,6 @@ async fn utf8_subtitles_line_up_with_the_video() {
 	}
 }
 
-/// A DASH player keeps the adaptation sets of the first manifest it loads, so the first one waits
-/// for each text rendition to list, which happens only once the media passed its declared lag.
-#[cfg(feature = "server")]
-#[tokio::test(start_paused = true)]
-async fn the_first_manifest_waits_for_the_subtitles() {
-	let mut config = TextConfig::new(TextFormat::Utf8);
-	config.delay = Some(Duration::from_secs(4));
-	let mut live = Live::new(config).await;
-	live.video_through(0, 4_000);
-	let (broadcaster, video, subs) = live.serve().await;
-	listed(&video, 1).await;
-	assert!(
-		subs.snapshot().segments.is_empty(),
-		"two segments of lag hold the first"
-	);
-	assert!(
-		kio::clock::timeout(Duration::from_millis(100), broadcaster.subtitled())
-			.await
-			.is_err(),
-		"the wait holds until the subtitles list"
-	);
-
-	live.video_through(6_000, 10_000);
-	kio::clock::timeout(Duration::from_secs(5), broadcaster.subtitled())
-		.await
-		.expect("the subtitles list once the media passed their lag");
-	let manifest = broadcaster.manifest(None).unwrap().expect("a manifest");
-	assert!(manifest.contains("<AdaptationSet contentType=\"text\""), "{manifest}");
-}
-
 /// A transcript exports only final segments, and a span waits for the segment still open in it,
 /// even while its utterance's group is open, whatever the media did.
 #[tokio::test(start_paused = true)]

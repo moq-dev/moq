@@ -566,14 +566,6 @@ impl Broadcaster {
 		self.renditions.poll_video_init(waiter)
 	}
 
-	/// Wait until every enabled text rendition lists a segment, so the first DASH manifest carries
-	/// its text adaptation sets. Bounding the wait is the caller's policy.
-	#[cfg(feature = "server")]
-	#[kio::wrapper]
-	pub(crate) fn poll_subtitled(&self, waiter: &kio::Waiter) -> Poll<()> {
-		self.renditions.poll_subtitled(waiter)
-	}
-
 	/// Resolve once the broadcast has something the DASH manifest lists (its first complete
 	/// segment, or an already-ended track); a reconfigured rendition's predecessor's segments
 	/// don't count. Renditions start their segments together, so the first rendition's readiness
