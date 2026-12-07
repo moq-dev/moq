@@ -197,6 +197,8 @@ pub struct Filter {
 	pub tls_fingerprint: Option<String>,
 	/// Certificate issuer DN.
 	pub tls_issuer: Option<String>,
+	/// The peer identity an embedder's transport verified; sessions without one never match.
+	pub identity: Option<String>,
 }
 
 /// An IP or a CIDR used to match a session's remote address.
@@ -294,6 +296,7 @@ impl Filter {
 				"tls.name" => filter.tls_name = Some(value.into_owned()),
 				"tls.fingerprint" => filter.tls_fingerprint = Some(value.into_owned()),
 				"tls.issuer" => filter.tls_issuer = Some(value.into_owned()),
+				"identity" => filter.identity = Some(value.into_owned()),
 				other => return Err(Error::Unknown(other.to_string())),
 			}
 			if !seen.insert(key.clone()) {
@@ -357,6 +360,9 @@ impl Filter {
 			return false;
 		}
 		if !tls_matches(&self.tls_issuer, request.tls.as_ref().map(|tls| tls.issuer.as_str())) {
+			return false;
+		}
+		if !tls_matches(&self.identity, request.identity.as_deref()) {
 			return false;
 		}
 		true
@@ -458,8 +464,8 @@ impl IntoResponse for Error {
 	}
 }
 
-/// One live session as the list route returns it: the request the server saw,
-/// minus its credentials (`query` and `token`), plus its admission and close times.
+/// One live session as the list route returns it: a subset of the request the server
+/// saw, never its credentials (`query` and `token`), plus its admission and close times.
 #[serde_as]
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -485,6 +491,8 @@ pub struct View {
 	pub role: Option<Role>,
 	/// The verified client certificate, when one was presented.
 	pub tls: Option<Peer>,
+	/// The peer identity an embedder's transport verified, when it reported one.
+	pub identity: Option<String>,
 	/// When the session was admitted, as unix seconds.
 	#[serde_as(as = "kio::clock::serde::UnixSeconds")]
 	pub started: Wall,
@@ -506,6 +514,7 @@ impl View {
 			path: request.path.clone(),
 			role: request.role,
 			tls: request.tls.clone(),
+			identity: request.identity.clone(),
 			started,
 			closed,
 		}
@@ -564,6 +573,7 @@ mod tests {
 			Transport::Srt,
 			Transport::WebRtc,
 			Transport::WebTransport,
+			Transport::Embedded,
 			Transport::Unknown,
 		] {
 			let filter = Filter::from_query(Some(&format!("transport={transport}"))).unwrap();
@@ -630,6 +640,29 @@ mod tests {
 		let json = serde_json::to_value(&list[0]).unwrap();
 		assert!(json.get("query").is_none());
 		assert!(json.get("token").is_none());
+	}
+
+	/// A verified identity an embedder reported is listed and filterable, like a
+	/// certificate's name.
+	#[test]
+	fn list_shows_and_filters_the_verified_identity() {
+		let registry = Registry::new();
+		let mut embedded = Request::new("relay-1", Transport::Embedded, "/room");
+		embedded.id = "a".into();
+		embedded.identity = Some("ed25519:9c41".into());
+		let _a = registry.register(embedded);
+		let _b = registry.register(request("b", "/room", "127.0.0.1:1"));
+
+		let filter = Filter::from_query(Some("identity=ed25519:9c41")).unwrap();
+		let list = registry.list(&filter);
+		assert_eq!(list.len(), 1);
+		assert_eq!(list[0].id, "a");
+		let json = serde_json::to_value(&list[0]).unwrap();
+		assert_eq!(json["identity"], "ed25519:9c41");
+
+		let all = registry.list(&Filter::default());
+		let unverified = all.iter().find(|view| view.id == "b").unwrap();
+		assert!(serde_json::to_value(unverified).unwrap().get("identity").is_none());
 	}
 
 	/// Two live sessions sharing an id are both listed and nudged, and ending one

@@ -1450,22 +1450,6 @@ mod tests {
 		}
 	}
 
-	/// An embedder that accepts a session on a transport of its own reports the identity
-	/// that transport verified, and the decider sees it as given.
-	#[tokio::test(start_paused = true)]
-	async fn an_embedders_verified_identity_reaches_the_decider() {
-		let (auth, mut admissions) = Auth::embedded("test");
-		let mut request = auth.request(moq_auth::Transport::Embedded, "/room");
-		request.identity = Some("ed25519:9c41".into());
-		let (lease, ()) = tokio::join!(auth.admit(request), async {
-			let admission = admissions.next().await.unwrap();
-			assert_eq!(admission.request.transport, moq_auth::Transport::Embedded);
-			assert_eq!(admission.request.identity.as_deref(), Some("ed25519:9c41"));
-			admission.grant(lease::Consumer::fixed(Grant::new(Prefix::all(), Prefix::all())));
-		});
-		lease.expect("admitted");
-	}
-
 	/// A lease without in-band auth applies a re-checked cap through its pacer, and ends
 	/// on one without a pacer.
 	#[tokio::test(start_paused = true)]

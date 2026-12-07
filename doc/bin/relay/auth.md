@@ -544,6 +544,9 @@ it in `identity` in whatever text form the transport names keys. The relay's
 own listeners never set it, so it is never client-chosen: it is as verified as
 the transport that reported it. Like a certificate, it admits nothing by
 itself: a custom auth server or an in-process `Admission` keys policy on it.
+A session handed to `Connection::accepted` (with the `test-support` feature)
+carries both the same way: `Accepted::new(handshake, transport, identity)`
+puts them in the request built from its SETUP.
 The reference server, `moq auth serve`, verifies tokens only and ignores
 `identity`. `Auth::admit` passes it to the server, or to the `Admission`,
 unchanged.

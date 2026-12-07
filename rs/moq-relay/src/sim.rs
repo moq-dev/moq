@@ -274,7 +274,7 @@ impl Net {
 					let Ok(handshake) = server.handshake(moq_net::clock::Instant::now(), link).await else {
 						return;
 					};
-					let request = Accepted::new(handshake, moq_auth::Transport::Quic);
+					let request = Accepted::new(handshake, moq_auth::Transport::Quic, None);
 					crate::connection::Serving::new(request, cluster, auth)
 						.map(|lifecycle| lifecycle.with_shutdown(shutdown))
 						.run()

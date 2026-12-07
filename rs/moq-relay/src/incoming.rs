@@ -10,13 +10,26 @@ use crate::auth;
 pub struct Accepted {
 	handshake: moq_net::server::Handshake,
 	transport: moq_auth::Transport,
+	identity: Option<String>,
 }
 
 #[cfg(feature = "test-support")]
 impl Accepted {
-	/// Wrap `handshake`, reported to the auth decider as arriving over `transport`.
-	pub fn new(handshake: moq_net::server::Handshake, transport: moq_auth::Transport) -> Self {
-		Self { handshake, transport }
+	/// Wraps `handshake`, reported to the auth decider as arriving over `transport`.
+	///
+	/// `identity` is the peer the transport's own handshake verified, which the decider
+	/// sees as [`moq_auth::Request::identity`]. Pass `None` for a transport that verifies
+	/// no peer, as the relay's own listeners do.
+	pub fn new(
+		handshake: moq_net::server::Handshake,
+		transport: moq_auth::Transport,
+		identity: Option<String>,
+	) -> Self {
+		Self {
+			handshake,
+			transport,
+			identity,
+		}
 	}
 }
 
@@ -175,7 +188,9 @@ impl Incoming for Accepted {
 	}
 
 	fn admission(&self, auth: &auth::Auth) -> moq_auth::Request {
-		auth::request_for_setup(auth, &self.handshake, self.transport)
+		let mut request = auth::request_for_setup(auth, &self.handshake, self.transport);
+		request.identity = self.identity.clone();
+		request
 	}
 
 	async fn expired(&mut self) {
