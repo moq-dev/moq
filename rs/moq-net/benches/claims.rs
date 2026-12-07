@@ -21,6 +21,18 @@ const BYTES: [usize; 2] = [16, 4_096];
 const HELD: usize = 1_000;
 
 fn bench(c: &mut Criterion) {
+	if let Ok(n) = std::env::var("CLAIMS_PROBE") {
+		let n: usize = n.parse().unwrap();
+		let t = std::time::Instant::now();
+		let mut bench = ClaimBench::new(n, ClaimShape::Shared, 16);
+		eprintln!("setup {n}: {:?}", t.elapsed());
+		for round in 0..10 {
+			let t = std::time::Instant::now();
+			for _ in 0..100 { bench.churn(); }
+			eprintln!("round {round}: {:?} per churn", t.elapsed() / 100);
+		}
+		std::process::exit(0);
+	}
 	let mut group = c.benchmark_group("claims");
 	// One END and one START.
 	group.throughput(Throughput::Elements(2));
