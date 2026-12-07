@@ -15,11 +15,11 @@ Decided 2026-11-15 (maintainer): a new flake joins this epic while it is open;
 once it completes, the next flake opens a fresh one. One child per flake,
 grouping only those that share a fixture.
 
-Decided 2026-12-01 (maintainer, `/quest-import` of
-[moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)): ✅ stays in m3
-with [interop green](/quest/m3/interop-green/README.md) (rejected: keeping both
-in m0). A flake in a suite the release checks run is filed in m0 instead
-([questline](/quest/README.md)).
+Decided 2026-12-06 (maintainer, `quest/README.md`): ✅ a flake that is not in a
+suite the release checks run joins this epic in the active patch milestone's
+`-later` wave; a flake in one is filed in `0-urgent` instead
+([questline](/quest/README.md)), and an Interop flake goes to
+[interop green](/quest/m3/interop-green/README.md).
 
 Rules every child keeps:
 

@@ -17,7 +17,7 @@ Public API: breaking in `kio` (lands in `phase = "api"`). Wire: none.
 
 ## Required
 
-- [Add Park::poll and deprecate Park::hold in kio 0.7.x](/quest/m3/kio-park-poll.md) - introduces `Park::poll` and migrates workspace callers
+- [Add Park::poll and deprecate Park::hold in kio 0.7.x](/quest/0.22.x-later/kio-park-poll.md) - introduces `Park::poll` and migrates workspace callers
 
 ## Related
 

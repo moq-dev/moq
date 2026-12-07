@@ -10,7 +10,7 @@ Non-goals: waiting on `emilk/egui#9018` before landing in `moq`.
 
 Imported 2026-12-06 from [moq-dev/moq#10830](https://github.com/moq-dev/moq/issues/10830).
 
-Root `Cargo.toml:253` pins `wgpu = "30"`, used behind `moq-video`'s `render` feature (`rs/moq-video/src/render/`) and `moq-cli`'s `play` feature (`rs/moq-cli/src/play/`). Because `moq_video::render::Renderer` exposes `wgpu::Device` and `wgpu::Texture` in its public API, this is a **breaking public API change** for `moq-video/render` and stays in `m3` for `phase = "api"` (after the `0.22.0` cut).
+Root `Cargo.toml:255` pins `wgpu = "30"`, used behind `moq-video`'s `render` feature (`rs/moq-video/src/render/`) and `moq-cli`'s `play` feature (`rs/moq-cli/src/play/`). Because `moq_video::render::Renderer` exposes `wgpu::Device` and `wgpu::Texture` in its public API, this is a **breaking public API change** for `moq-video/render` and stays in `m3` for `phase = "api"` (after the `0.22.0` cut).
 
 Steps:
 - Bump `wgpu` to `31` in root `Cargo.toml`, update `rs/moq-video/src/render/` and `rs/moq-cli/src/play/` for any `wgpu` 31 API changes, update `nix/Cargo.nix`, and add a `MIGRATE.md` entry in `rs/moq-video/MIGRATE.md`.

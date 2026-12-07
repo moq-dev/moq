@@ -4,7 +4,7 @@
 
 `kio::Park` exposes `Park::poll(&mut self, cx, |waiter| -> Poll<T>)` (releasing its held waiter automatically on `Poll::Ready`) and marks `Park::hold` `#[deprecated]`, unpinning idle stream wakers in `moq-tokio` and letting [moq-dev/web-transport#617](https://github.com/moq-dev/web-transport/issues/617) delete its duplicate `Parked` wrappers in `kio` 0.7.x.
 
-Non-goals: deleting `Park::hold` yet (done in [remove deprecated Park::hold in kio 0.8](/quest/m3/kio-drop-park-hold.md)); adding `Park::settle`.
+Non-goals: deleting `Park::hold` yet (done in [remove deprecated Park::hold in kio 0.8](/quest/0.23.0/kio-drop-park-hold.md)); adding `Park::settle`.
 
 ## Plan
 
@@ -17,7 +17,7 @@ Steps:
 - Migrate all workspace callers (`rs/kio`, `rs/moq-tokio/src/quic/driver/{recv,send,connection}.rs`, `rs/moq-net/src/{transport,server,model/track,util/idle}.rs`, benches, tests) to `Park::poll` (splitting fields or using `mem::take(&mut self.park)` where `&mut self` is needed; keep `Waiter` directly in `util/idle.rs` if cleaner).
 - Add unit tests proving `Park::poll` reuses its waiter across `Pending` polls and drops it (and its `WaiterList` registration) on `Ready`.
 
-Public API: additive in `kio` (`Park::poll` + `#[deprecated]` on `Park::hold`, sorts to `m2` additive). Wire: none.
+Public API: additive in `kio` (`Park::poll` + `#[deprecated]` on `Park::hold`). Wire: none.
 
 ## Closes
 
@@ -25,4 +25,4 @@ Public API: additive in `kio` (`Park::poll` + `#[deprecated]` on `Park::hold`, s
 
 ## Related
 
-- [Remove deprecated Park::hold in kio 0.8](/quest/m3/kio-drop-park-hold.md) - deletes `Park::hold` in `phase = "api"`
+- [Remove deprecated Park::hold in kio 0.8](/quest/0.23.0/kio-drop-park-hold.md) - deletes `Park::hold` in `phase = "api"`

@@ -17,7 +17,7 @@ Steps:
 - Update every binding wrapper and generated layer together: Python (`py/moq-ffi` + `py/moq-rs`), Go (`go/wrapper.Tokens` + generated bindings), Swift, Kotlin, Dart, C, and C++ (plus `rs/libmoq` if still active).
 - Add tests covering refusal and revocation identification across bindings, and run `just test interop --all`.
 
-Public API: additive across `moq-ffi` and all 7 binding wrappers (sorts to `m2` additive). Wire: none.
+Public API: additive across `moq-ffi` and all 7 binding wrappers. Wire: none.
 
 ## Closes
 

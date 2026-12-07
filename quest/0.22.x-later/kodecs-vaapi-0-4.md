@@ -10,7 +10,7 @@ Non-goals: changing non-VA-API video backends.
 
 Imported 2026-12-06 from [moq-dev/moq#10812](https://github.com/moq-dev/moq/issues/10812) (upstream [moq-dev/kodecs#184](https://github.com/moq-dev/kodecs/pull/184)).
 
-Root `Cargo.toml:144` currently pins `kodecs-vaapi = "0.3.0"`. Upgrading to `0.4` updates:
+Root `Cargo.toml:146` currently pins `kodecs-vaapi = "0.3.0"`. Upgrading to `0.4` updates:
 - `rs/moq-video/src/encode/backend/vaapi.rs`: `encode::Config` is a plain struct literal again (no `Config::new` / `#[non_exhaustive]`).
 - `rs/moq-video/src/frame/vaapi.rs`: `Display` is a cheap-clone handle without `Arc` in its signatures.
 - `rs/moq-video/src/decode/backend/vaapi.rs`: handle `DecodeExportedError::Decode` as a codec error even before the first exported picture (instead of flipping to `Export::Downloading` on a corrupt first access unit), call `flush()` after a failed `flush_exported` to download queued pictures instead of returning `Ok(())` with them still queued, and remove the obsolete "Losing the pictures of the call that found out" doc comment.

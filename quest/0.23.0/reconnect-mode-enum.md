@@ -8,7 +8,7 @@ Non-goals: changing reconnect runtime behavior.
 
 ## Plan
 
-Imported 2026-12-06 from [moq-dev/moq#10895](https://github.com/moq-dev/moq/issues/10895) (breaking public API half, staying in `m3` for `phase = "api"`).
+Imported 2026-12-06 from [moq-dev/moq#10895](https://github.com/moq-dev/moq/issues/10895) (breaking public API half, placed in `0.23.0` for `phase = "api"`).
 
 Decided 2026-12-06 (maintainer, `/quest-import` of [#10895](https://github.com/moq-dev/moq/issues/10895)): ✅ split the internal connection-layer cleanups into [net-connection-cleanups](/quest/m3/net-connection-cleanups.md) and propagate the breaking `Mode` enum with full API parity across `moq-net`, `moq-tokio`, `libmoq`, `moq-ffi` + all bindings (Python, Go, Swift, Kotlin, Dart, C, C++), and `moq-cli` (rejected: Rust and CLI only leaving `libmoq`/`moq-ffi` with `once: bool`).
 
@@ -22,10 +22,10 @@ Steps:
 
 Public API: breaking across `moq-net`, `moq-tokio`, `libmoq`, `moq-ffi`, all 7 bindings, and `moq-cli` (lands in `phase = "api"`). Wire: none.
 
-## Required
-
-- [Clean up moq-net session and reconnect internal state](/quest/m3/net-connection-cleanups.md) - lands the internal cleanups after [moq-dev/moq#10777](https://github.com/moq-dev/moq/pull/10777)
-
 ## Closes
 
 - [#10895](https://github.com/moq-dev/moq/issues/10895)
+
+## Related
+
+- [Clean up moq-net session and reconnect internal state](/quest/m3/net-connection-cleanups.md) - internal half of the same audit; both rewrite `reconnect.rs` and land after [moq-dev/moq#10777](https://github.com/moq-dev/moq/pull/10777), so whichever lands second rebases
