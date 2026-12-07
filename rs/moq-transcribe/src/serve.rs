@@ -16,8 +16,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
+use kio::clock::Instant;
 use moq_net::track::{FillGroups, Requests};
-use tokio::time::Instant;
 
 use crate::Error;
 use crate::audio::Source;
@@ -142,7 +142,7 @@ async fn session(
 	let mut finished = false;
 
 	let result: Result<(), Error> = async {
-		let mut idle = Instant::now() + KEEPALIVE;
+		let mut idle = kio::clock::now().saturating_add(KEEPALIVE);
 		// Whether the backend was asked to finalize since it last heard audio.
 		let mut finalized = true;
 		let mut closing: Option<Instant> = None;
@@ -157,14 +157,14 @@ async fn session(
 						}
 						timeline.push(chunk.timestamp, chunk.len());
 						sender.send(Command::Audio(chunk.samples)).await?;
-						idle = Instant::now() + KEEPALIVE;
+						idle = kio::clock::now().saturating_add(KEEPALIVE);
 						finalized = false;
 					}
 					// The source track ended.
 					None => {
 						finished = true;
 						sender.send(Command::Close).await?;
-						closing = Some(Instant::now() + DRAIN);
+						closing = Some(kio::clock::now().saturating_add(DRAIN));
 					}
 				},
 				event = receiver.recv() => match event? {
@@ -177,9 +177,9 @@ async fn session(
 				},
 				_ = wanted(producer, false), if closing.is_none() => {
 					sender.send(Command::Close).await?;
-					closing = Some(Instant::now() + DRAIN);
+					closing = Some(kio::clock::now().saturating_add(DRAIN));
 				}
-				() = tokio::time::sleep_until(deadline) => {
+				() = kio::clock::sleep_until(deadline) => {
 					if closing.is_some() {
 						return Err(Error::Backend("the session did not close".into()));
 					}
@@ -189,7 +189,7 @@ async fn session(
 					};
 					finalized = true;
 					sender.send(command).await?;
-					idle = Instant::now() + KEEPALIVE;
+					idle = kio::clock::now().saturating_add(KEEPALIVE);
 				}
 			}
 		}
@@ -420,7 +420,7 @@ async fn run(ctx: &Context, source: &Source, run: Run) -> Result<Vec<(u64, Kept)
 
 	let mut closing: Option<Instant> = None;
 	loop {
-		let deadline = closing.unwrap_or_else(|| Instant::now() + DRAIN);
+		let deadline = closing.unwrap_or_else(|| kio::clock::now().saturating_add(DRAIN));
 		tokio::select! {
 			chunk = reader.next(), if closing.is_none() => match chunk? {
 				Some(chunk) if chunk.timestamp < ceiling => {
@@ -430,7 +430,7 @@ async fn run(ctx: &Context, source: &Source, run: Run) -> Result<Vec<(u64, Kept)
 				// The span is read, or reached the next heard one.
 				_ => {
 					sender.send(Command::Close).await?;
-					closing = Some(Instant::now() + DRAIN);
+					closing = Some(kio::clock::now().saturating_add(DRAIN));
 				}
 			},
 			event = receiver.recv() => match event? {
@@ -442,12 +442,12 @@ async fn run(ctx: &Context, source: &Source, run: Run) -> Result<Vec<(u64, Kept)
 					let found = run.time.is_none_or(|time| collector.groups.iter().any(|(_, kept)| kept.end > time));
 					if closing.is_none() && past && found && recognizer.open().is_none() {
 						sender.send(Command::Close).await?;
-						closing = Some(Instant::now() + DRAIN);
+						closing = Some(kio::clock::now().saturating_add(DRAIN));
 					}
 				}
 				None => break,
 			},
-			() = tokio::time::sleep_until(deadline), if closing.is_some() => {
+			() = kio::clock::sleep_until(deadline), if closing.is_some() => {
 				return Err(Error::Backend("the session did not close".into()));
 			}
 		}

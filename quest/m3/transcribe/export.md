@@ -38,7 +38,7 @@ IMSC1 (`stpp`) unchanged, since converting it to WebVTT loses its styling.
 A segmented exporter writes a subtitle segment once every cue starting in its
 span is final. For a transcript that waits on the segment open at the span's
 end, not on its whole utterance, since the transcriber commits at pauses
-inside an utterance ([crate](/quest/m3/transcribe/crate.md)); only speech
+inside an utterance ([crate](/rs/moq-transcribe/README.md)); only speech
 with no pause at all holds the subtitles back longer. A cue that
 crosses a segment boundary repeats in each segment it overlaps, as HLS
 requires.

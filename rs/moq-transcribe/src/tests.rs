@@ -162,7 +162,7 @@ async fn a_live_subscriber_gets_one_group_per_utterance_until_it_leaves() {
 		.unwrap();
 	// The session opens once a subscriber reaches the live edge; give it the newest group.
 	while fake.opened.load(Ordering::SeqCst) == 0 {
-		tokio::time::sleep(Duration::from_millis(10)).await;
+		kio::clock::sleep(Duration::from_millis(10)).await;
 		source.publish(1, false);
 	}
 
@@ -192,7 +192,7 @@ async fn a_live_subscriber_gets_one_group_per_utterance_until_it_leaves() {
 	drop(group);
 	drop(subscriber);
 	while fake.open.load(Ordering::SeqCst) != 0 {
-		tokio::time::sleep(Duration::from_millis(10)).await;
+		kio::clock::sleep(Duration::from_millis(10)).await;
 		source.publish(1, false);
 	}
 	assert_eq!(fake.opened.load(Ordering::SeqCst), 1);
@@ -210,7 +210,7 @@ async fn utter_live(source: &mut Source, output: &moq_net::broadcast::Producer, 
 		.await
 		.unwrap();
 	while fake.opened.load(Ordering::SeqCst) == opened {
-		tokio::time::sleep(Duration::from_millis(10)).await;
+		kio::clock::sleep(Duration::from_millis(10)).await;
 		source.publish(1, false);
 	}
 	source.publish(5, true);
@@ -219,7 +219,7 @@ async fn utter_live(source: &mut Source, output: &moq_net::broadcast::Producer, 
 	frames(&mut group).await;
 	drop(subscriber);
 	while fake.open.load(Ordering::SeqCst) != 0 {
-		tokio::time::sleep(Duration::from_millis(10)).await;
+		kio::clock::sleep(Duration::from_millis(10)).await;
 		source.publish(1, false);
 	}
 }
@@ -294,7 +294,7 @@ async fn a_session_budget_holds_a_second_session_until_the_first_ends() {
 		.await
 		.unwrap();
 	while fake.open.load(Ordering::SeqCst) == 0 {
-		tokio::time::sleep(Duration::from_millis(10)).await;
+		kio::clock::sleep(Duration::from_millis(10)).await;
 		source.publish(1, false);
 	}
 	let b = second_output
@@ -305,14 +305,14 @@ async fn a_session_budget_holds_a_second_session_until_the_first_ends() {
 		.await
 		.unwrap();
 	for _ in 0..20 {
-		tokio::time::sleep(Duration::from_millis(10)).await;
+		kio::clock::sleep(Duration::from_millis(10)).await;
 		source.publish(1, false);
 	}
 	assert_eq!(second_fake.opened.load(Ordering::SeqCst), 0, "past the budget");
 
 	drop(a);
 	while second_fake.open.load(Ordering::SeqCst) == 0 {
-		tokio::time::sleep(Duration::from_millis(10)).await;
+		kio::clock::sleep(Duration::from_millis(10)).await;
 		source.publish(1, false);
 	}
 	drop(b);
@@ -334,12 +334,12 @@ async fn a_finished_source_track_finishes_the_transcript() {
 		.await
 		.unwrap();
 	while fake.opened.load(Ordering::SeqCst) == 0 {
-		tokio::time::sleep(Duration::from_millis(10)).await;
+		kio::clock::sleep(Duration::from_millis(10)).await;
 		source.publish(1, false);
 	}
 	source.publish(5, true);
 	source.publish(12, false);
-	source.track.finish().unwrap();
+	let _finished = source.track.finish().unwrap();
 
 	let mut group = subscriber.recv_group().await.unwrap().expect("the utterance");
 	frames(&mut group).await;

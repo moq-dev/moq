@@ -22240,6 +22240,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            features = [ "runtime" ];
           }
           {
             name = "moq-audio";

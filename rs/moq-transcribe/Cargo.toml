@@ -16,7 +16,7 @@ categories = ["multimedia", "multimedia::audio"]
 bytes = { workspace = true }
 futures = { workspace = true }
 hang = { workspace = true }
-kio = { workspace = true }
+kio = { workspace = true, features = ["runtime"] }
 moq-audio = { workspace = true }
 # The rustls provider the transport crates share, for the `wss://` dial to Deepgram.
 moq-crypto = { workspace = true, features = ["provider"] }

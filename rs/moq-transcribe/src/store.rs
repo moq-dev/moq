@@ -12,7 +12,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::time::Instant;
+use kio::clock::Instant;
 
 /// One published group: where it ends, and the frames it holds as written.
 #[derive(Clone, Debug)]
@@ -68,7 +68,7 @@ impl Store {
 
 	fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
 		let mut inner = self.inner.lock().expect("never poisoned");
-		inner.prune(Instant::now());
+		inner.prune(kio::clock::now());
 		inner
 	}
 
@@ -77,7 +77,7 @@ impl Store {
 		let end = kept.end;
 		{
 			let mut inner = self.lock();
-			let until = Instant::now() + inner.retention;
+			let until = kio::clock::now().saturating_add(inner.retention);
 			inner.groups.insert(start, Entry { value: kept, until });
 		}
 		self.hear(start..end);
@@ -89,7 +89,7 @@ impl Store {
 			return;
 		}
 		let mut inner = self.lock();
-		let until = Instant::now() + inner.retention;
+		let until = kio::clock::now().saturating_add(inner.retention);
 		let (mut start, mut end) = (span.start, span.end);
 		// Absorb every span this one overlaps or touches.
 		let touching: Vec<u64> = inner

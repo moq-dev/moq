@@ -9,7 +9,9 @@
 //     DEEPGRAM_API_KEY=... cargo run -p moq-transcribe --example latency -- --wav speech.wav
 
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use kio::clock::Instant;
 
 use anyhow::Context;
 use bytes::{BufMut, BytesMut};
@@ -117,7 +119,7 @@ async fn main() -> anyhow::Result<()> {
 		.encode(&mut buf)?;
 		let group = track.append_group(moq_net::frame::Frame::new(timestamp, buf.freeze()))?;
 		group.finish_at(at + (chunk.len() as u64 * 1_000_000 / u64::from(rate)))?;
-		published.insert(at, Instant::now());
+		published.insert(at, kio::clock::now());
 		Ok(())
 	};
 
@@ -152,7 +154,7 @@ async fn main() -> anyhow::Result<()> {
 		async move {
 			while let Ok(Some(mut group)) = subscriber.recv_group().await {
 				while let Ok(Some(frame)) = group.read_frame().await {
-					let now = Instant::now();
+					let now = kio::clock::now();
 					let frame = hang::container::Frame::decode(frame.payload).expect("hang framing");
 					let segment: serde_json::Value = serde_json::from_slice(&frame.payload).expect("a segment");
 					let id = segment["id"].as_u64().unwrap_or_default();
@@ -184,7 +186,7 @@ async fn main() -> anyhow::Result<()> {
 		let time = (args.unheard * 500_000.0) as u64;
 		tokio::spawn(async move {
 			let range = moq_net::track::Range::from(moq_net::track::Start::Time(time)).with_end(time);
-			let fetched = Instant::now();
+			let fetched = kio::clock::now();
 			let mut subscriber = output
 				.consume()
 				.track(&name)?
@@ -212,13 +214,13 @@ async fn main() -> anyhow::Result<()> {
 	});
 
 	// Play the rest in real time.
-	let started = Instant::now();
+	let started = kio::clock::now();
 	for (index, chunk) in packets.iter().enumerate().skip(unheard) {
-		let due = started + PACKET * (index - unheard) as u32;
-		tokio::time::sleep_until(due.into()).await;
+		let due = started.saturating_add(PACKET * (index - unheard) as u32);
+		kio::clock::sleep_until(due).await;
 		publish(index, chunk)?;
 	}
-	tokio::time::sleep(Duration::from_secs(5)).await;
+	kio::clock::sleep(Duration::from_secs(5)).await;
 	reader.abort();
 
 	// When the audio at `end` was published: with the packet holding it.
