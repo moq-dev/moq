@@ -1303,8 +1303,12 @@ impl Link {
 			return;
 		}
 		let verdict = self.verify_session(token, None);
-		if verdict.issue.is_none() {
-			return;
+		// An answered token (a late request carrying an older one) needs no slot: its grant
+		// outlives its lifetime, and taking the slot would withdraw a newer one still verifying.
+		match &verdict.issue {
+			None => return,
+			Some(issue) if answered(&issue.lock()) => return,
+			Some(_) => {}
 		}
 		let replaced = self.attached.session_tokens.lock().unwrap().background.replace(verdict);
 		// Outside the index's lock: the last lifetime out locks its issue.
@@ -4286,6 +4290,28 @@ mod request_token_tests {
 		// The same token again shares its standing verdict.
 		handle.verify_background(token(b"second", 0));
 		assert!(requests.poll_next(&kio::Waiter::noop()).is_pending(), "verified twice");
+	}
+
+	/// A late request carrying an answered token leaves the newer one verifying: the old
+	/// token's grant needs no slot, so it never withdraws the rotation in flight.
+	#[kio::test]
+	async fn an_answered_token_leaves_the_one_verifying() {
+		let handle = Link::new(true);
+		handle.handle().authorize(&Grant::default());
+		let mut requests = handle.handle().requests();
+
+		handle.verify_background(token(b"old", 0));
+		let _old = requests.next().await.unwrap().accept(subscribe_only("room/old"));
+		handle.verify_background(token(b"new", 0));
+		let new = requests.next().await.unwrap();
+		handle.verify_background(token(b"old", 0));
+		assert!(
+			new.closed().now_or_never().is_none(),
+			"a late old token withdrew the new one"
+		);
+		assert!(requests.poll_next(&kio::Waiter::noop()).is_pending(), "verified twice");
+		let _new = new.accept(subscribe_only("room/new"));
+		assert!(handle.allows(Direction::Publish, "room/new"));
 	}
 
 	/// The session closing ends every session token it holds, so the acceptor lets go.
