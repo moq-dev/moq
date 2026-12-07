@@ -1280,7 +1280,12 @@ async fn a_prefix_grant_admits_its_broadcast(version: &'static str) {
 }
 
 /// The moq-transport drafts we speak, each reading a token only from the requests carrying it.
-const MOQT_DRAFTS: [&str; 4] = ["moq-transport-18", "moq-transport-20", "moq-transport-22", "moq-transport-23"];
+const MOQT_DRAFTS: [&str; 4] = [
+	"moq-transport-18",
+	"moq-transport-20",
+	"moq-transport-22",
+	"moq-transport-23",
+];
 
 /// A served track the client reads through a moq-transport server that grants only what a
 /// token on a request does, with the tokens those requests carried so far.

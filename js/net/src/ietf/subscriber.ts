@@ -753,7 +753,12 @@ export class Subscriber {
 				tokenIntoRequest(parameters, credential);
 				owed += 1;
 				held = credential;
-				await Message.write(request.writer, SubscribeUpdate.id, new SubscribeUpdate({ requestId, parameters }), version);
+				await Message.write(
+					request.writer,
+					SubscribeUpdate.id,
+					new SubscribeUpdate({ requestId, parameters }),
+					version,
+				);
 			} catch {
 				// The request is ending, or the session is.
 				return;
@@ -1507,7 +1512,8 @@ export class Subscriber {
 			const wanted = toWire(rangesPolicy(subscription?.ranges ?? []).priority);
 			const reprice = subscription !== undefined && wanted !== sent;
 			const credential = this.#credential();
-			const renew = held !== undefined && credential !== undefined && credential !== held ? credential : undefined;
+			const renew =
+				held !== undefined && credential !== undefined && credential !== held ? credential : undefined;
 			if ((!reprice && !renew) || unanswered.peek() > 0) {
 				const disposes: Dispose[] = [];
 				const wake = new Promise<void>((resolve) => {
@@ -1515,7 +1521,8 @@ export class Subscriber {
 						hooks.requested(producer).changed(() => resolve()),
 						unanswered.changed(() => resolve()),
 					);
-					if (held !== undefined && this.#auth) disposes.push(this.#auth.sessionCredential.changed(() => resolve()));
+					if (held !== undefined && this.#auth)
+						disposes.push(this.#auth.sessionCredential.changed(() => resolve()));
 				});
 				await race([wake, stopped]);
 				for (const dispose of disposes) dispose();

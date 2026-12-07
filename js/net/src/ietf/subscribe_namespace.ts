@@ -12,8 +12,8 @@ import {
 	NEGOTIATED_NONE,
 	type Negotiated,
 } from "./publish_namespace.ts";
-import { type IetfVersion, isDraft23 } from "./version.ts";
 import { tokenIntoRequest } from "./token.ts";
+import { type IetfVersion, isDraft23 } from "./version.ts";
 
 // SUBSCRIBE_NAMESPACE message (type 0x50).
 export class SubscribeNamespace {

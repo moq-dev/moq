@@ -2815,7 +2815,10 @@ impl Gate {
 	/// [`verify`](Self::verify): its refusal refuses the request, while its grant has joined
 	/// the scope, which [`allows`](Self::allows) then judges the request by.
 	pub(crate) fn admit(&mut self, answer: std::result::Result<Grant, Refusal>) -> std::result::Result<(), Refusal> {
-		debug_assert!(matches!(self.direction, Direction::Publish), "only a session token is admitted");
+		debug_assert!(
+			matches!(self.direction, Direction::Publish),
+			"only a session token is admitted"
+		);
 		answer?;
 		self.within_limit = self.handle.within_limit(self.direction, self.path.as_str());
 		Ok(())
@@ -3949,15 +3952,7 @@ mod request_token_tests {
 			for verdict in [first, second] {
 				let answer = verdict.grant().await;
 				grants.push(
-					RequestGrant::new(
-						&runtime,
-						verdict,
-						answer,
-						subscribe_path(),
-						RequestKind::Publish,
-						None,
-					)
-					.unwrap(),
+					RequestGrant::new(&runtime, verdict, answer, subscribe_path(), RequestKind::Publish, None).unwrap(),
 				);
 			}
 			issued.update(grant_in(30));

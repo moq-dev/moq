@@ -7,8 +7,8 @@ import { type MessageLocation, Parameters } from "./parameters.ts";
 import * as Properties from "./properties.ts";
 import { RequestOk } from "./request.ts";
 import { Subscribe } from "./subscribe.ts";
-import type { IetfVersion } from "./version.ts";
 import { tokenIntoRequest } from "./token.ts";
+import type { IetfVersion } from "./version.ts";
 
 export class TrackStatusRequest {
 	static id = 0x0d;

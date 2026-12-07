@@ -19,12 +19,12 @@ import { RetiredTrackAlias } from "./aliases.ts";
 import type * as Cluster from "./cluster.ts";
 import { Connection } from "./connection.ts";
 import { Fetch } from "./fetch.ts";
+import * as Message from "./message.ts";
+import * as Namespace from "./namespace.ts";
 import { type GroupFlags, Group as GroupMessage } from "./object.ts";
 import { Parameters } from "./parameters.ts";
 import type { Properties } from "./properties.ts";
 import { PublishNamespace, PublishNamespaceUpdate } from "./publish_namespace.ts";
-import * as Message from "./message.ts";
-import * as Namespace from "./namespace.ts";
 import { RequestError, RequestOk } from "./request.ts";
 import { NativeSession } from "./session.ts";
 import { Subscribe, SubscribeOk, SubscribeUpdate } from "./subscribe.ts";
@@ -770,7 +770,10 @@ test("a subscription carries and renews the session credential", async () => {
 	for (const version of VERSIONS) {
 		const pair = createMockTransportPair(ALPN.DRAFT_18);
 		const session = new NativeSession(pair.server, version, true);
-		const auth = new AuthSession({ requests: true, peerGrant: { publish: new Path.Prefixes(), subscribe: new Path.Prefixes() } });
+		const auth = new AuthSession({
+			requests: true,
+			peerGrant: { publish: new Path.Prefixes(), subscribe: new Path.Prefixes() },
+		});
 		auth.carry(new TextEncoder().encode("first"), false);
 		const subscriber = new Subscriber({ session, auth });
 		const consumer = subscriber.consume(Path.from("room")).track("video").subscribe();
@@ -802,7 +805,10 @@ test("a SUBSCRIBE_NAMESPACE carries and renews the session credential", async ()
 	for (const version of VERSIONS) {
 		const pair = createMockTransportPair(ALPN.DRAFT_18);
 		const session = new NativeSession(pair.server, version, true);
-		const auth = new AuthSession({ requests: true, peerGrant: { publish: new Path.Prefixes(), subscribe: new Path.Prefixes() } });
+		const auth = new AuthSession({
+			requests: true,
+			peerGrant: { publish: new Path.Prefixes(), subscribe: new Path.Prefixes() },
+		});
 		auth.carry(new TextEncoder().encode("first"), false);
 		const subscriber = new Subscriber({ session, auth });
 		const announced = subscriber.routes();

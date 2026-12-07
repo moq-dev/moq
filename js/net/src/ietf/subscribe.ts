@@ -7,8 +7,8 @@ import * as Namespace from "./namespace.ts";
 import { type MessageLocation, Parameters } from "./parameters.ts";
 import { DEFAULT_WIRE } from "./priority.ts";
 import * as Properties from "./properties.ts";
-import type { IetfVersion } from "./version.ts";
 import { tokenIntoRequest } from "./token.ts";
+import type { IetfVersion } from "./version.ts";
 
 /**
  * The GROUP_ORDER wire values.

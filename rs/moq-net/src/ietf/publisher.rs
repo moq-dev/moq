@@ -11412,7 +11412,6 @@ mod serve_tests {
 		(h, requests, session, running, issued)
 	}
 
-
 	/// What [`token_namespaces`] returns: the serving harness, the acceptor's queue, the
 	/// request's stream, the running request, and the grant that admitted it.
 	type TokenNamespaces = (
@@ -11596,7 +11595,10 @@ mod serve_tests {
 			let request = taken_token(&mut running, &mut requests).await;
 			let _issued = request.accept(crate::auth::Grant::all());
 			for _ in 0..10 {
-				assert!(futures::poll!(running.as_mut()).is_pending(), "{version}: the request ended");
+				assert!(
+					futures::poll!(running.as_mut()).is_pending(),
+					"{version}: the request ended"
+				);
 				settle().await;
 			}
 			assert_eq!(
@@ -12076,7 +12078,10 @@ mod serve_tests {
 			});
 			assert_eq!(code, None);
 			assert!(futures::FutureExt::now_or_never(issued.closed()).is_none());
-			assert_eq!(answer_code(&h, track_status("room", true, version), version).await, None);
+			assert_eq!(
+				answer_code(&h, track_status("room", true, version), version).await,
+				None
+			);
 			issued.revoke(crate::SessionError::Expired, "expired");
 			let unauthorized = request::to_code(
 				&Error::Stream(StreamError::Unauthorized),

@@ -1151,7 +1151,10 @@ mod tests {
 		let session = dial(&set, false, true);
 		session.link.carry(Some(oob("first")), false);
 		let mut seen = 0;
-		assert_eq!(session.link.carried(&mut seen).map(|token| token.value), Some(b"first".to_vec()));
+		assert_eq!(
+			session.link.carried(&mut seen).map(|token| token.value),
+			Some(b"first".to_vec())
+		);
 		assert!(session.link.poll_carried(&mut seen, &kio::Waiter::noop()).is_pending());
 
 		set.set(tokens(&["second"]));
@@ -1181,5 +1184,4 @@ mod tests {
 		set.set(tokens(&["second"]));
 		assert_eq!(carried(&session.link), None);
 	}
-
 }

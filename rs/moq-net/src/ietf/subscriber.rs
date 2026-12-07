@@ -15,7 +15,9 @@ use crate::{
 	util::{TaskSet, Tasks},
 };
 
-use super::{Message, Version, cluster, error::request, group::ObjectExtensionsLength, peer, request_update, token::RequestToken};
+use super::{
+	Message, Version, cluster, error::request, group::ObjectExtensionsLength, peer, request_update, token::RequestToken,
+};
 use crate::tail::{Reading, Settle, Tail};
 use crate::util::Later;
 
@@ -1755,7 +1757,10 @@ impl Subscriber {
 					new_group: None,
 					fill: None,
 				};
-				request.stream.writer.buffer_message(ietf::SubscribeUpdate::ID, &update)?;
+				request
+					.stream
+					.writer
+					.buffer_message(ietf::SubscribeUpdate::ID, &update)?;
 				request.renewing = true;
 			}
 			let super::request_stream::Framed(type_id, body) =
@@ -4444,7 +4449,11 @@ impl SubscribeOnce {
 			"subscribe abandoned before it was accepted"
 		);
 		let Answering {
-			req, held, resumed, sent, ..
+			req,
+			held,
+			resumed,
+			sent,
+			..
 		} = answering;
 		// A held subscription is still the track's entry: pause it again, owing the
 		// answer to the resume as well.
@@ -4901,7 +4910,8 @@ impl SubscribeOnce {
 		} else {
 			None
 		};
-		if update.priority.is_none() && update.new_group.is_none() && update.filter.is_none() && update.token.is_none() {
+		if update.priority.is_none() && update.new_group.is_none() && update.filter.is_none() && update.token.is_none()
+		{
 			return Poll::Pending;
 		}
 		let update_id = this.control.next_request_id();
@@ -18443,11 +18453,23 @@ mod joining_fetch_tests {
 			let carried = |token: Option<RequestToken>| token.map(|token| token.0.value);
 			let subscribe =
 				ietf::Subscribe::decode_msg(&mut Decoder::new(&messages[0].1, version.into()), version).unwrap();
-			assert_eq!(carried(subscribe.authorization_token), Some(b"first".to_vec()), "{version}");
+			assert_eq!(
+				carried(subscribe.authorization_token),
+				Some(b"first".to_vec()),
+				"{version}"
+			);
 			let update =
 				ietf::SubscribeUpdate::decode_msg(&mut Decoder::new(&messages[1].1, version.into()), version).unwrap();
-			assert_eq!(carried(update.authorization_token), Some(b"second".to_vec()), "{version}");
-			assert_eq!((update.subscriber_priority, update.filter.is_some()), (None, false), "{version}");
+			assert_eq!(
+				carried(update.authorization_token),
+				Some(b"second".to_vec()),
+				"{version}"
+			);
+			assert_eq!(
+				(update.subscriber_priority, update.filter.is_some()),
+				(None, false),
+				"{version}"
+			);
 		}
 	}
 
@@ -19822,10 +19844,18 @@ mod joining_fetch_tests {
 			let sent = ietf::Fetch::decode_msg(&mut Decoder::new(&messages[1].1, version.into()), version).unwrap();
 			assert_eq!(sent.request_id, FETCH_ID, "{version}");
 			let carried = |token: Option<RequestToken>| token.map(|token| token.0.value);
-			assert_eq!(carried(sent.authorization_token), Some(b"credential".to_vec()), "{version}");
+			assert_eq!(
+				carried(sent.authorization_token),
+				Some(b"credential".to_vec()),
+				"{version}"
+			);
 			let status =
 				ietf::TrackStatus::decode_msg(&mut Decoder::new(&messages[0].1, version.into()), version).unwrap();
-			assert_eq!(carried(status.authorization_token), Some(b"credential".to_vec()), "{version}");
+			assert_eq!(
+				carried(status.authorization_token),
+				Some(b"credential".to_vec()),
+				"{version}"
+			);
 
 			// The fetch stream, as the peer would open it.
 			let (_, recv) = session.clone().open_bi(Default::default()).await.unwrap();

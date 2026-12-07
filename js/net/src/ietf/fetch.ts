@@ -9,8 +9,8 @@ import { DEFAULT_WIRE } from "./priority.ts";
 import * as Properties from "./properties.ts";
 import { RequestOk } from "./request.ts";
 import { GroupOrder } from "./subscribe.ts";
-import { type IetfVersion, isDraft23 } from "./version.ts";
 import { tokenIntoRequest } from "./token.ts";
+import { type IetfVersion, isDraft23 } from "./version.ts";
 
 /**
  * The header that begins a fetch stream (draft-22 section 11.4), naming the request it
