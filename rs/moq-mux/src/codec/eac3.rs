@@ -43,6 +43,12 @@ pub(crate) fn carried_header(data: &[u8]) -> legacy::Result<legacy::Header> {
 	}
 }
 
+/// The length of the E-AC-3 sync frame (of any substream) at the start of `data`, if its header
+/// parses.
+pub(crate) fn frame_len(data: &[u8]) -> Option<usize> {
+	sync_header(data).ok().map(|header| header.len)
+}
+
 /// Whether the sync frame at the start of `data` is AC-3 (bsid 10 or less), which an E-AC-3
 /// stream may carry as its independent substream 0 (ETSI TS 102 366 E.1.3.1.2).
 pub(crate) fn ac3_core(data: &[u8]) -> bool {

@@ -289,6 +289,28 @@ async fn eac3_without_substream_zero_refuses_only_its_pid() {
 	assert_eq!(imported.stats(AUDIO_PID).refused, 1);
 }
 
+/// A DVB AC-3 descriptor labelling an E-AC-3 stream refuses only that PID, rather than scanning
+/// past the resync budget and ending the import.
+#[tokio::test(start_paused = true)]
+async fn eac3_under_a_dvb_ac3_descriptor_refuses_only_its_pid() {
+	const DVB_AC3: &[u8] = &[0x6a, 0x01, 0x00];
+	let mut mux = program(&[(0x06, AUDIO_PID, DVB_AC3), (0x0f, OTHER_PID, &[])]);
+	let aac = adts_frame(&[&[0x30; 8]], false);
+	for i in 0..300 {
+		pes(
+			&mut mux,
+			AUDIO_PID,
+			90_000 + i * 2_880,
+			&eac3_frame(false, 0, 0x10).repeat(2),
+		);
+		pes(&mut mux, OTHER_PID, 90_000 + i * 1_920, &aac);
+	}
+
+	let imported = import(&mux.bytes());
+	assert_eq!(imported.codecs(), ["mp4a.40.2"]);
+	assert_eq!(imported.stats(AUDIO_PID).refused, 1);
+}
+
 /// E-AC-3's dependent substreams (7.1 and up) and additional programs are passed over whole: the
 /// track carries independent substream 0, which plays alone, at its own pace.
 #[tokio::test(start_paused = true)]

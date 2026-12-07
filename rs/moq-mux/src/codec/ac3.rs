@@ -13,7 +13,12 @@ pub(crate) static DESCRIPTOR: legacy::Descriptor = legacy::Descriptor {
 	min_header_len: 7,
 	parse: parse_header,
 	carried: legacy::every,
-	refused: None,
+	// A DVB AC-3 descriptor is known to label E-AC-3 too, and both share a sync word.
+	refused: Some(legacy::Refused {
+		codec: "E-AC-3",
+		frame_len: super::eac3::frame_len,
+		header_len: 6,
+	}),
 };
 
 // Bitrates in kbps indexed by frmsizecod >> 1 (A/52 Table 5.18).

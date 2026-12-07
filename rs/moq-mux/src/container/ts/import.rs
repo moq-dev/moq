@@ -4258,7 +4258,16 @@ impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 						}
 						// Carry it whole, like a frame too near the end to confirm. Should the next
 						// PES not confirm it, the scan resumes from here over the joined bytes.
-						Some(Foreign::Wait) if !self.resync.draining => break,
+						Some(Foreign::Wait) if !self.resync.draining => {
+							// An earlier candidate merely too long for the buffer still comes first.
+							if let Some(found) = fallback {
+								self.resync.refund(found.discarded);
+								offset = found.offset;
+								pts = found.pts;
+								pes = found.pes;
+							}
+							break;
+						}
 						Some(Foreign::Wait) | None => {}
 					}
 					// Sync is lost; scan to the next candidate. See `Resync`.

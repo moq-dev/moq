@@ -63,7 +63,8 @@ It refuses, with a warning and a `refused` count in the
 [stats](/concept/stats#mpeg-ts-sections): a scrambled stream; PES carrying an
 ESCR, pack header or TREF; a non-video PES with no length or a malformed
 header; `0x86` without a SCTE-35 registration, which may be DTS audio; MP3 on
-an MPEG audio stream type (`0x03`/`0x04`); ADTS frames of several raw data
+an MPEG audio stream type (`0x03`/`0x04`); E-AC-3 on an AC-3 stream, as a DVB AC-3
+descriptor sometimes mislabels it; ADTS frames of several raw data
 blocks without a CRC; and any stream in a program with no PCR. A PID no table claims, such as the CAT, conditional access or ATSC
 PSIP, is dropped with one warning and counted the same way.
 
