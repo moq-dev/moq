@@ -11,13 +11,13 @@ Decided 2026-12-07 (maintainer, `/quest-import` of [moq-dev/moq#11037](https://g
 - ✅ Scope `sh/api-diff/run.sh` to changed published crates plus transitive published dependents (Rust) and changed packages (JS/FFI), with persistent runner baseline caching and fail-closed retries on network errors (rejected: whole-backend `rust`/`js`/`ffi` scanning on every change).
 
 Implementation guidance:
-- Extend `sh/api-diff/run.sh` (and `sh/api-diff/ffi.sh`) with a scoped mode (for example `--changed <base>` or explicit crate/package selectors) that inspects the git diff against the merge-group base:
-  - **Rust**: map changed files to published workspace crates (excluding `version.json` `exemptions.rust`) plus their transitive published dependents; skip Rust if none changed.
-  - **JS**: map changed files under `js/` to published `@moq/*` packages (excluding `version.json` `exemptions.npm`) plus workspace dependents; skip JS if none changed.
+- Extend `sh/api-diff/run.sh` (and `sh/api-diff/ffi.sh`) with a scoped mode (for example `--changed <base>` or explicit crate/package selectors) that inspects the git diff against the merge-group base, scoping strictly by publication status and dependency reachability (do not skip `version.json` `exemptions.*`, which only govern shared minor versioning, so independently versioned packages such as `@moq/qmux`, `kuic`, and `kio` stay covered just like Nightly `api-diff`):
+  - **Rust**: map changed files to every published workspace library crate (`publish != []`) plus its transitive published dependents; skip Rust if none changed.
+  - **JS**: map changed files under `js/` to every published `@moq/*` package (including independently versioned ones such as `@moq/qmux`) plus its workspace dependents; skip JS if none changed.
   - **FFI**: run `ffi.sh` only when `rs/libmoq`, `rs/moq-ffi`, or their transitive workspace crates changed.
 - Cache downloaded crates.io baselines and `libmoq` / `moq-ffi` release header baselines on persistent runners (keyed by crate/tag version) and retry transient HTTPS failures before failing closed (never silently passing on a network error).
 - Update `.github/workflows/queue-build.yml` (around lines 87-100) so `API diff` runs on `refs/heads/release` (as today) and also on `refs/heads/main` when `jq -r '.phase // empty' version.json` equals `additive`.
-- Add unit tests for the scoping selector (including transitive published dependents, exempt crates, and doc/quest-only diffs that skip all three backends).
+- Add unit tests for the scoping selector (including independently versioned published packages such as `@moq/qmux`, transitive published dependents, unpublished crates, and doc/quest-only diffs that skip all three backends).
 
 Public API: none. Wire: none.
 

@@ -1,25 +1,22 @@
-# [S] Report accepted status for rotated tokens carried on moq-transport requests
+# [S] Keep rotated tokens on moq-transport pending until peer verdict instead of NotSupported
 
 ## Goal
 
-Rust `Tokens::watch`/`answered()` (`rs/moq-net`) and `@moq/net` `watch`/`answered()` (`js/net`) report accepted (not `NotSupported`/`Unsupported`) for a rotated token carried on a `moq-transport` session's requests, reserving `NotSupported` for tokens nothing can carry.
+Rust `Tokens::watch`/`answered()` (`rs/moq-net`) and `@moq/net` `watch`/`answered()` (`js/net`) stop mapping a rotated token carried on `moq-transport` requests directly to `NotSupported`/`Unsupported`, instead keeping it unanswered until the relevant peer response confirms or refuses it, and reserving `NotSupported` for tokens the session cannot carry.
 
 ## Plan
 
 Decided 2026-12-07 (maintainer, `/quest-import` of [moq-dev/moq#10954](https://github.com/moq-dev/moq/issues/10954)):
-- ✅ Plan in `0.22.x-later` waiting on [moq-dev/moq#10865](https://github.com/moq-dev/moq/pull/10865) (rejected: closing and letting `connection-credential-switch.md` needlessly redial `moq-transport` sessions on token rotation).
+- ✅ Plan in `0.22.x-later` (rejected: closing and letting `connection-credential-switch.md` needlessly redial `moq-transport` sessions on token rotation).
 
 Implementation guidance:
-- Currently `rs/moq-net/src/auth/tokens.rs:362-363,525,629-630` maps `Ok(Answer::Requests)` directly to `Err(Error::Stream(StreamError::NotSupported))` in both `Configured::verdict` (`answered()`) and `held_status` (`Tokens::watch`), and `js/net/src/connection/tokens.ts:234` does the same (`entry.answer = auth.inband ? null : new Unsupported()`).
-- Once [moq-dev/moq#10865](https://github.com/moq-dev/moq/pull/10865) lands session-credential renewal on `moq-transport` requests (`SUBSCRIBE`, `FETCH`, `TRACK_STATUS`, `SUBSCRIBE_NAMESPACE`, `REQUEST_UPDATE`), update both Rust `rs/moq-net` and TypeScript `js/net` (per `AGENTS.md` Cross-Package Sync) so a rotated token carried on requests reports accepted rather than `NotSupported`/`Unsupported`.
-- Check the multi-token edge case against `#10865`: if `Tokens::set([A, B])` sets multiple tokens on `moq-transport` and only the primary session credential rides requests, ensure uncarried extra tokens (`tokens[1..]`) still report `NotSupported`.
-- Add Rust and JS unit tests covering rotated token status on `moq-transport` (single token and multi-token) vs `lite-05`/`lite-06` (which still report `NotSupported`).
+- [moq-dev/moq#10865](https://github.com/moq-dev/moq/pull/10865) (merged at `8fde00537b`) already carries the rotated session credential on `moq-transport` requests (`SUBSCRIBE`, `FETCH`, `TRACK_STATUS`, `SUBSCRIBE_NAMESPACE`, `REQUEST_UPDATE`).
+- Currently `rs/moq-net/src/auth/tokens.rs:368,547,652` maps `Ok(Answer::Requests)` directly to `Err(Error::Stream(StreamError::NotSupported))` in both `Configured::verdict` (`answered()`) and `held_status` (`Tokens::watch`), and `js/net/src/connection/tokens.ts:234` does the same (`entry.answer = auth.inband ? null : new Unsupported()`).
+- Do **not** mark a rotated token accepted simply when sent: on `moq-transport`, a relay can refuse an expired replacement token on `SUBSCRIBE_NAMESPACE` (or another request) while the request continues under the old credential. Keep a carried replacement token pending/unanswered until a peer response settles its verdict (accepted or refused), and report `NotSupported`/`Unsupported` only when the session cannot carry the token (such as `lite-05`/`lite-06`, or extra tokens `tokens[1..]` if `moq-transport` only carries the primary session credential).
+- Update both Rust `rs/moq-net` and TypeScript `js/net` together per `AGENTS.md` Cross-Package Sync.
+- Add Rust and JS unit tests covering a rotated token carried on `moq-transport` requests (pending before response, accepted on peer confirmation, refused when rejected by the relay, and `NotSupported` for uncarried extra tokens or `lite-05`/`lite-06`).
 
 Public API: none (behavior fix on existing `Tokens` status). Wire: none.
-
-## Waiting
-
-- moq-dev/moq: [moq-dev/moq#10865](https://github.com/moq-dev/moq/pull/10865) lands session-credential renewal on `moq-transport` requests. Check it merged into `main`, then delete this item.
 
 ## Closes
 
@@ -27,5 +24,5 @@ Public API: none (behavior fix on existing `Tokens` status). Wire: none.
 
 ## Related
 
-- [moq-dev/moq#10865](https://github.com/moq-dev/moq/pull/10865) - prerequisite landing session-credential renewal on `moq-transport` requests
+- [moq-dev/moq#10865](https://github.com/moq-dev/moq/pull/10865) - prerequisite (merged) landing session-credential renewal on `moq-transport` requests
 - [Connection credential switch](/quest/m3/connection-credential-switch.md) - avoids needless `moq-transport` redials once this lands
