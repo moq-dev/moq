@@ -7,7 +7,7 @@
 
 use kio::clock::Instant;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 #[cfg(all(feature = "capture", feature = "playback"))]
 use std::sync::mpsc::TrySendError;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -31,15 +31,22 @@ use crate::{Error, Layout};
 const RETRY_MIN: Duration = Duration::from_millis(500);
 const RETRY_MAX: Duration = Duration::from_secs(4);
 
-/// Problems tolerated in [`ERROR_WINDOW`] before the stream is rebuilt.
-///
-/// Underruns get a long rope because a few are normal under load. Errors we
-/// can't classify get a short one: they may well be terminal, and without an
-/// escalation the stream would sit dead with nothing but a warning to show for
-/// it, since nothing else wakes the driver.
+/// Underruns tolerated in [`ERROR_WINDOW`] before the stream is rebuilt: a few
+/// are normal under load.
 const UNDERRUN_LIMIT: u32 = 20;
-const ERROR_LIMIT: u32 = 3;
 const ERROR_WINDOW: Duration = Duration::from_secs(5);
+
+/// How long a stream reporting errors we can't classify may go without a data
+/// callback before it is rebuilt.
+///
+/// An error count says nothing about whether the stream still plays: ALSA's
+/// PulseAudio plugin reports `EIO` from `snd_pcm_avail_delay` in a tight loop,
+/// thousands of times, until a fresh or re-prepared stream gets its first
+/// timing update, then plays on. Rebuilding then only starts that over. Whether
+/// callbacks resume is what tells a transient error from a dead stream, and this
+/// is long enough for that update under load while a dead stream still costs
+/// only a dropout.
+const STALL: Duration = Duration::from_millis(500);
 
 /// Device switches waiting while the driver is inside a host operation.
 ///
@@ -348,8 +355,9 @@ enum Work {
 	/// A sink was added or dropped. Drops whatever the mixer retired and retries
 	/// anything its command queue was too full to take.
 	Sync,
-	/// A failed start's backoff has run out.
-	Retry,
+	/// A deadline the driver set has passed: a failed start's backoff, or the
+	/// grace for an erroring stream to show it still plays.
+	Due,
 	/// The last [`Engine`](super::Engine) and [`Sink`](super::Sink) are gone.
 	Shutdown,
 }
@@ -519,7 +527,7 @@ impl Requests {
 		// Serving those first would let steady sink churn keep a dead device
 		// from ever being reopened.
 		if deadline.is_some_and(|at| Instant::now() >= at) {
-			return Some(Work::Retry);
+			return Some(Work::Due);
 		}
 
 		if signals.failed.swap(false, Ordering::AcqRel) {
@@ -631,6 +639,9 @@ struct Failures {
 	xruns: AtomicU32,
 	unclassified: AtomicU32,
 	last: AtomicU8,
+	/// Data callbacks the stream has completed, which is how the driver tells a
+	/// stream that plays through its errors from one that stopped.
+	played: AtomicU64,
 }
 
 impl Failures {
@@ -658,9 +669,10 @@ impl Failures {
 			realtime_denied: self.realtime_denied.swap(false, Ordering::AcqRel),
 			// Clamped here rather than on the way in: `fetch_add` is one
 			// instruction, where a saturating compare-exchange loop could spin
-			// on the audio thread.
+			// on the audio thread. Unclassified errors are only logged, so their
+			// count needs no clamp.
 			xruns: self.xruns.swap(0, Ordering::AcqRel).min(UNDERRUN_LIMIT + 1),
-			unclassified: self.unclassified.swap(0, Ordering::AcqRel).min(ERROR_LIMIT),
+			unclassified: self.unclassified.swap(0, Ordering::AcqRel),
 			last: named(self.last.swap(0, Ordering::AcqRel)),
 		}
 	}
@@ -714,9 +726,8 @@ pub(super) fn run(
 		retired: None,
 		failures: None,
 		retry: RETRY_MIN,
-		retry_at: None,
+		wake: None,
 		underruns: 0,
-		unclassified: 0,
 		window: Instant::now(),
 	};
 
@@ -731,8 +742,9 @@ pub(super) fn run(
 	}
 
 	loop {
-		// A failed start leaves a deadline to wake on; otherwise just block.
-		match requests.wait(driver.retry_at) {
+		// A failed start or an erroring stream leaves a deadline to wake on;
+		// otherwise just block.
+		match requests.wait(driver.wake.as_ref().map(Wake::at)) {
 			Work::Switch { device, reply } => {
 				driver.device = device;
 				let _ = reply.send(driver.restart());
@@ -743,8 +755,9 @@ pub(super) fn run(
 				}
 			}
 			Work::Sync => driver.sync(),
-			Work::Retry => {
-				if driver.restart().is_ok() {
+			Work::Due => {
+				let reopening = matches!(driver.wake, Some(Wake::Reopen(_)));
+				if driver.due() && driver.restart().is_ok() && reopening {
 					tracing::info!("audio output recovered");
 				}
 			}
@@ -768,13 +781,29 @@ struct Driver {
 	failures: Option<Arc<Failures>>,
 	/// Delay before reopening a device that would not start, doubling per failure.
 	retry: Duration,
-	/// When a failed start may be retried, and what the command wait times out
-	/// against. `None` while the stream is healthy.
-	retry_at: Option<Instant>,
+	/// What the command wait times out against. `None` while the stream is
+	/// healthy.
+	wake: Option<Wake>,
 	underruns: u32,
-	/// Errors whose kind we have no rule for, counted over the same window.
-	unclassified: u32,
 	window: Instant,
+}
+
+/// A deadline the driver set itself.
+#[derive(Debug)]
+enum Wake {
+	/// The device would not open; try again then.
+	Reopen(Instant),
+	/// The live stream reported errors we can't classify after completing
+	/// `played` callbacks; rebuild it then unless it has completed another.
+	Check { at: Instant, played: u64 },
+}
+
+impl Wake {
+	fn at(&self) -> Instant {
+		match self {
+			Self::Reopen(at) | Self::Check { at, .. } => *at,
+		}
+	}
 }
 
 impl Driver {
@@ -862,6 +891,7 @@ impl Driver {
 		let channels = config.channels as usize;
 		let sample_rate = config.sample_rate as f64;
 		let mut epoch = None;
+		let health = failures.failures.clone();
 
 		device
 			.build_output_stream::<T, _, _>(
@@ -878,6 +908,7 @@ impl Driver {
 					let delay = timestamp.playback.checked_duration_since(timestamp.callback);
 					mixer.latency(delay, data.len() / channels);
 					mixer.fill(data, played_at, crate::ring::host() + delay.unwrap_or_default());
+					health.played.fetch_add(1, Ordering::Relaxed);
 				},
 				move |error| {
 					failures.report(&error);
@@ -899,11 +930,11 @@ impl Driver {
 		self.stop();
 
 		let result = self.start();
-		self.retry_at = match &result {
+		self.wake = match &result {
 			Ok(()) => None,
 			Err(err) => {
 				tracing::debug!(%err, "audio output unavailable");
-				Some(self.schedule())
+				Some(Wake::Reopen(self.schedule()))
 			}
 		};
 
@@ -960,6 +991,9 @@ impl Driver {
 	/// Whether the failures the live stream has reported require a rebuild.
 	fn should_restart(&mut self) -> bool {
 		let Some(failures) = &self.failures else { return false };
+		// Read before the batch, so a callback racing it counts as progress
+		// after the errors rather than before them.
+		let played = failures.played.load(Ordering::Relaxed);
 		let failures = failures.take();
 		self.roll_window();
 
@@ -968,7 +1002,6 @@ impl Driver {
 		// escalation window: dropping them lets a stream that keeps failing
 		// after the rebuild sit dead longer than it otherwise would.
 		self.underruns = self.underruns.saturating_add(failures.xruns);
-		self.unclassified = self.unclassified.saturating_add(failures.unclassified);
 
 		// cpal documents both as survivable: the stream keeps running and needs
 		// no rebuild.
@@ -976,7 +1009,15 @@ impl Driver {
 			tracing::debug!("audio output changed underneath us");
 		}
 		if let Some(kind) = failures.last {
-			tracing::warn!(%kind, count = failures.unclassified, "audio output error");
+			tracing::debug!(%kind, count = failures.unclassified, "audio output error");
+			// Only a stream that stops playing is rebuilt, by [`Self::due`]. The
+			// first error starts the clock; later ones do not extend it.
+			if self.wake.is_none() {
+				self.wake = Some(Wake::Check {
+					at: Instant::now().saturating_add(STALL),
+					played,
+				});
+			}
 		}
 
 		if failures.unavailable || failures.invalidated {
@@ -992,20 +1033,30 @@ impl Driver {
 			return true;
 		}
 
-		if self.unclassified >= ERROR_LIMIT {
-			self.unclassified = 0;
-			tracing::warn!("restarting audio output after repeated unclassified errors");
-			return true;
-		}
-
 		false
+	}
+
+	/// Whether the deadline the driver set requires a rebuild, clearing it.
+	fn due(&mut self) -> bool {
+		match self.wake.take() {
+			Some(Wake::Reopen(_)) => true,
+			Some(Wake::Check { played, .. }) => {
+				let now = self.failures.as_ref().map_or(played, |f| f.played.load(Ordering::Relaxed));
+				if now > played {
+					tracing::debug!("audio output played through its errors");
+					return false;
+				}
+				tracing::warn!("restarting audio output that stopped playing after errors");
+				true
+			}
+			None => false,
+		}
 	}
 
 	/// Start a fresh counting window once the old one has run out.
 	fn roll_window(&mut self) {
 		if self.window.elapsed() > ERROR_WINDOW {
 			self.underruns = 0;
-			self.unclassified = 0;
 			self.window = Instant::now();
 		}
 	}
@@ -1194,7 +1245,7 @@ mod tests {
 		assert!(failures.changed);
 		assert!(failures.realtime_denied);
 		assert_eq!(failures.xruns, UNDERRUN_LIMIT + 1);
-		assert_eq!(failures.unclassified, ERROR_LIMIT);
+		assert_eq!(failures.unclassified, 1_000);
 		assert_eq!(failures.last, Some(cpal::ErrorKind::BackendError));
 	}
 
@@ -1314,7 +1365,7 @@ mod tests {
 			let stopped = loop {
 				match requests.wait(Some(deadline)) {
 					Work::Shutdown => break true,
-					Work::Retry => break false,
+					Work::Due => break false,
 					_ => continue,
 				}
 			};
@@ -1367,7 +1418,7 @@ mod tests {
 		for _ in 0..8 {
 			commands.sync();
 			assert!(
-				matches!(requests.wait(Some(due)), Work::Retry),
+				matches!(requests.wait(Some(due)), Work::Due),
 				"steady sink churn starved the device retry"
 			);
 		}
@@ -1411,43 +1462,98 @@ mod tests {
 		assert!(matches!(error, Error::Playback(message) if message.contains("stopped")));
 	}
 
-	/// Errors that arrive before a fatal one in the same batch still count.
-	/// Coalescing must not reset the escalation window that a stream failing
-	/// again after the rebuild depends on.
-	#[test]
-	fn a_fatal_batch_keeps_the_counts_that_preceded_it() {
+	/// A driver around `failures` as its live stream, with no device behind it.
+	fn driver(shared: Arc<Shared>, failures: &Arc<Failures>) -> Driver {
 		let (commands, _requests) = channel();
-		let failures = Arc::new(Failures::default());
-
-		let mut driver = Driver {
-			shared: Arc::new(Shared::default()),
+		Driver {
+			shared,
 			commands,
 			device: None,
 			stream: None,
 			retired: None,
 			failures: Some(failures.clone()),
 			retry: RETRY_MIN,
-			retry_at: None,
+			wake: None,
 			underruns: 0,
-			unclassified: 0,
 			window: Instant::now(),
-		};
+		}
+	}
 
-		// Two survivable errors, then the fatal one, all in one batch.
-		failures.record(cpal::ErrorKind::BackendError);
-		failures.record(cpal::ErrorKind::BackendError);
+	/// Underruns that arrive before a fatal one in the same batch still count.
+	/// Coalescing must not reset the escalation window that a stream failing
+	/// again after the rebuild depends on.
+	#[test]
+	fn a_fatal_batch_keeps_the_counts_that_preceded_it() {
+		let failures = Arc::new(Failures::default());
+		let mut driver = driver(Arc::new(Shared::default()), &failures);
+
+		// The whole underrun allowance, then the fatal error, all in one batch.
+		for _ in 0..UNDERRUN_LIMIT {
+			failures.record(cpal::ErrorKind::Xrun);
+		}
 		failures.record(cpal::ErrorKind::DeviceNotAvailable);
 		assert!(driver.should_restart(), "a lost device did not restart the stream");
 
-		// The replacement fails once more. That is the third unclassified error
-		// in the window, so it has to escalate rather than start over.
+		// The replacement underruns once more. That exceeds the allowance in
+		// the window, so it has to escalate rather than start over.
 		let replacement = Arc::new(Failures::default());
 		driver.failures = Some(replacement.clone());
-		replacement.record(cpal::ErrorKind::BackendError);
+		replacement.record(cpal::ErrorKind::Xrun);
 		assert!(
 			driver.should_restart(),
-			"the fatal restart threw away the errors before it"
+			"the fatal restart threw away the underruns before it"
 		);
+	}
+
+	/// ALSA's PulseAudio plugin reports thousands of `EIO`s while a stream waits
+	/// for its first timing update, then plays on. However many arrive, a stream
+	/// that keeps completing callbacks is left alone.
+	#[test]
+	fn errors_a_stream_plays_through_never_rebuild_it() {
+		let failures = Arc::new(Failures::default());
+		let mut driver = driver(Arc::new(Shared::default()), &failures);
+
+		for round in 0..3 {
+			for _ in 0..4_000 {
+				failures.record(cpal::ErrorKind::BackendError);
+			}
+			assert!(!driver.should_restart(), "round {round}: an error count rebuilt the stream");
+			assert!(
+				matches!(driver.wake, Some(Wake::Check { .. })),
+				"round {round}: nothing will check the stream recovered"
+			);
+
+			failures.played.fetch_add(1, Ordering::Relaxed);
+			assert!(!driver.due(), "round {round}: rebuilt a stream that kept playing");
+			assert!(driver.wake.is_none(), "round {round}: the check outlived its answer");
+		}
+	}
+
+	/// A stream that stops playing after an error is rebuilt once the grace runs
+	/// out, even if that was the only error it reported, including one that never
+	/// played at all.
+	#[test]
+	fn a_stream_that_stops_playing_after_an_error_is_rebuilt() {
+		for played in [0, 50] {
+			let failures = Arc::new(Failures::default());
+			failures.played.store(played, Ordering::Relaxed);
+			let mut driver = driver(Arc::new(Shared::default()), &failures);
+
+			let before = Instant::now();
+			failures.record(cpal::ErrorKind::BackendError);
+			assert!(!driver.should_restart());
+			let Some(Wake::Check { at, .. }) = driver.wake else {
+				panic!("an error left nothing to check the stream by");
+			};
+			assert!(at >= before.saturating_add(STALL), "the grace is shorter than STALL");
+
+			// Later errors neither extend the grace nor rebuild early.
+			failures.record(cpal::ErrorKind::BackendError);
+			assert!(!driver.should_restart());
+			assert!(matches!(driver.wake, Some(Wake::Check { at: later, .. }) if later == at));
+
+			assert!(driver.due(), "a stream that stopped playing ({played} callbacks) was kept");
+		}
 	}
 
 	/// A stream that has already been replaced can still report an error. Acting
@@ -1460,22 +1566,10 @@ mod tests {
 		let current = Arc::new(Failures::default());
 		let stale_reporter = FailureReporter {
 			failures: stale,
-			commands: commands.clone(),
+			commands,
 		};
 
-		let mut driver = Driver {
-			shared: w.shared,
-			commands: commands.clone(),
-			device: None,
-			stream: None,
-			retired: None,
-			failures: Some(current.clone()),
-			retry: RETRY_MIN,
-			retry_at: None,
-			underruns: 0,
-			unclassified: 0,
-			window: Instant::now(),
-		};
+		let mut driver = driver(w.shared, &current);
 
 		let lost = cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable);
 		stale_reporter.report(&lost);
