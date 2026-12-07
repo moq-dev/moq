@@ -179,13 +179,8 @@ pub fn frame(second: u64, payload: u8) -> moq_mux::container::Frame {
 		vec![0x31, 0x00, 0x00]
 	};
 	bytes.extend_from_slice(&[payload; 8]);
-	moq_mux::container::Frame {
-		timestamp: moq_net::Timestamp::from_secs(second).expect("timestamp"),
-		decode: None,
-		payload: bytes.into(),
-		keyframe,
-		duration: None,
-	}
+	moq_mux::container::Frame::new(moq_net::Timestamp::from_secs(second).expect("timestamp"), bytes)
+		.with_keyframe(keyframe)
 }
 
 /// The rendition `server` exports for `path` once its catalog lists it.

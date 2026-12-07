@@ -461,7 +461,7 @@ const ROUTE_LINGER: Duration = Duration::from_millis(32 * 25);
 /// Drop what a cell built on `rt`, if Criterion's filter ran it, and assert every task its
 /// sessions and origins spawned ends with it: a task that outlives its handles leaks for
 /// as long as a relay runs. The origins may first wait out [`ROUTE_LINGER`], on a paused
-/// clock so the wait costs nothing.
+/// clock so the wait costs nothing, or by moving a manual clock the runtime has installed.
 fn retire<T>(rt: &tokio::runtime::Runtime, built: Option<T>) {
 	let Some(built) = built else {
 		return;
@@ -480,7 +480,12 @@ fn retire<T>(rt: &tokio::runtime::Runtime, built: Option<T>) {
 			}
 		};
 		settle().await;
-		tokio::time::sleep(ROUTE_LINGER).await;
+		match kio::clock::Installed::current() {
+			Some(clock) => {
+				clock.advance(ROUTE_LINGER).expect("the linger fits the clock");
+			}
+			None => tokio::time::sleep(ROUTE_LINGER).await,
+		}
 		settle().await;
 	});
 	assert_eq!(rt.metrics().num_alive_tasks(), 0, "tasks outlived the cell's handles");
@@ -568,11 +573,7 @@ fn at(group: &group::Producer) -> Timestamp {
 
 /// The groups from the one starting at `key` onward.
 fn from(key: u64) -> track::Range {
-	track::Range {
-		start: track::Start::Time(key),
-		end: None,
-		..Default::default()
-	}
+	track::Range::from(track::Start::Time(key))
 }
 
 fn write_group(track: &track::Producer, payload: &Bytes, frames: usize) -> u64 {
@@ -1343,6 +1344,12 @@ fn delivery<B: Backend>(c: &mut Criterion, name: &str, shapes: impl IntoIterator
 	for version in VERSIONS {
 		for shape in shapes.iter().filter(|shape| shape.runs_on(version)) {
 			let rt = runtime();
+			// A datagram track ages what it holds on the clock it captured, here every track
+			// in the room: frozen, so a slow round measures its cost rather than losing the
+			// datagrams it held past their age. `retire` moves it past the route linger.
+			if shape.datagrams {
+				kio::clock::Manual::new().install(rt.handle());
+			}
 			// Built on first call: Criterion only calls a routine its filter
 			// selects, and calls it again for every sample.
 			let mut room = None;

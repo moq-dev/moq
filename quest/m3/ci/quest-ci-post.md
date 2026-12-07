@@ -2,7 +2,7 @@
 
 ## Goal
 
-Every moq job that uploads a `kixel-metrics*` artifact (`nightly.yml`, `codspeed.yml`, and moq's own `.github/workflows/platform.yml`) also posts its status, JUnit results, and benchmark points to the self-hosted visibility server with `quest ci post`, which replaces the legacy Kixel Quest Worker. The artifact uploads go once the Worker retires.
+Every moq job that uploads a `kixel-metrics*` artifact (`nightly.yml`, `codspeed.yml`, and moq's own `.github/workflows/platform.yml`) also posts its status, JUnit results, and benchmark points to the self-hosted visibility server with `quest ci post`, which replaces the legacy Kixel Quest Worker. The artifact uploads, except the [batch count](/quest/m3/landing-counts/batch-count.md) report, go once the Worker retires.
 
 ## Plan
 
@@ -11,7 +11,7 @@ Decided 2026-12-03 (maintainer, `/quest-import`): ✅ plan in m3's ci epic (reje
 Once `flake.lock` pins a quest release with `quest ci post`:
 - In each job that uploads a `kixel-metrics*` artifact, grant `permissions: id-token: write` and add a `quest ci post` step (`if: always()`, `continue-on-error: true`), as quest's README section "Post CI results" shows.
 - Give moq's `platform.yml` the same post step as quest's own copy.
-- Keep the artifact uploads until the legacy Worker retires ([kixel-ai/quest's retire-cf-worker quest](https://github.com/kixel-ai/quest/blob/main/quest/m0/visibility/retire-cf-worker.md)), then delete them. If the Worker hasn't retired when this lands, file an issue for the deletion.
+- Keep the artifact uploads until the legacy Worker retires ([kixel-ai/quest's retire-cf-worker quest](https://github.com/kixel-ai/quest/blob/main/quest/m0/visibility/retire-cf-worker.md)), then delete them, except the [batch count](/quest/m3/landing-counts/batch-count.md) report, which the red-suites filer reads. If the Worker hasn't retired when this lands, file an issue for the deletion.
 
 Public API: none. Wire: none.
 

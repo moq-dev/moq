@@ -120,7 +120,10 @@ async fn a_claim_is_shown_no_broader_than_its_grant_through_relays() {
 		let refused = kio::clock::timeout(Duration::from_secs(5), first(node, "a/q"))
 			.await
 			.expect("a request beside the grant waits");
-		assert!(matches!(refused, Err(Error::Unroutable)), "at {hop}: {refused:?}");
+		assert!(
+			matches!(refused, Err(Error::Stream(moq_net::StreamError::Unroutable))),
+			"at {hop}: {refused:?}"
+		);
 	}
 	// The claim answers with a job of its own identity, which resets the first subscription.
 	assert!(first(&two, "a/b/c").await.is_err());

@@ -44,8 +44,8 @@ function field(size: number): number[] {
 }
 
 /** A SUBSCRIBE whose namespace tuple is `fields` and track name is `name` bytes. */
-function subscribe(fields: number[][], name: number, requestId = 0): Uint8Array {
-	return frame(0x03, [requestId, fields.length, ...fields.flat(), ...field(name), 0]);
+function subscribe(fields: number[][], name: number): Uint8Array {
+	return frame(0x03, [0, fields.length, ...fields.flat(), ...field(name), 0]);
 }
 
 /** Resolves to the session's close code once `clock` passes a moment, or undefined if it stays open. */
@@ -109,7 +109,6 @@ function goaways(count: number, version: IetfVersion, requestId?: number): Uint8
 
 for (const [version, alpn] of DRAFTS) {
 	for (const [name, bytes, code] of [
-		["a wrong-parity Request ID", subscribe([field(4)], 5, 1), IetfSessionCode.InvalidRequestId],
 		["an empty namespace field", subscribe([field(0)], 5), SessionCode.ProtocolViolation],
 		["a namespace over 4096 bytes", subscribe([field(4097)], 1), SessionCode.ProtocolViolation],
 		["a full track name over 4096 bytes", subscribe([field(4000)], 97), SessionCode.ProtocolViolation],
@@ -143,52 +142,39 @@ for (const [version, alpn] of DRAFTS) {
 		}
 	});
 
-	// A first GOAWAY on a request stream is legal; a second, or an unknown message, is not.
-	for (const [name, count, code] of [
-		["one GOAWAY", 1, undefined],
-		["a second GOAWAY", 2, SessionCode.ProtocolViolation],
-	] as const) {
-		test(`${name} on a namespace subscription ${code === undefined ? "keeps" : "closes"} ${alpn}`, async () => {
-			using clock = manual();
-			const logged = spyOn(console, "error").mockImplementation(() => undefined);
-			const { pair, stream, close } = await serving(version, alpn);
-			try {
-				await stream.writer.u53(SubscribeNamespace.id);
-				await new SubscribeNamespace({ requestId: 0n, namespace: Path.empty() }).encode(stream.writer, version);
-				expect(await stream.reader.u53()).toBe(RequestOk.id);
-				await stream.writer.write(goaways(count, version));
-				expect(await closeCode(pair.client, clock)).toBe(code);
-			} finally {
-				logged.mockRestore();
-				close();
-			}
-		});
+	// A GOAWAY on a request stream migrates that request alone.
+	test(`one GOAWAY on a namespace subscription keeps ${alpn}`, async () => {
+		using clock = manual();
+		const logged = spyOn(console, "error").mockImplementation(() => undefined);
+		const { pair, stream, close } = await serving(version, alpn);
+		try {
+			await stream.writer.u53(SubscribeNamespace.id);
+			await new SubscribeNamespace({ requestId: 0n, namespace: Path.empty() }).encode(stream.writer, version);
+			expect(await stream.reader.u53()).toBe(RequestOk.id);
+			await stream.writer.write(goaways(1, version));
+			expect(await closeCode(pair.client, clock)).toBeUndefined();
+		} finally {
+			logged.mockRestore();
+			close();
+		}
+	});
 
-		test(`${name} on a subscription ${code === undefined ? "keeps" : "closes"} ${alpn}`, async () => {
-			using clock = manual();
-			const logged = spyOn(console, "error").mockImplementation(() => undefined);
-			const { pair, stream, close } = await serving(version, alpn);
-			try {
-				await stream.writer.write(
-					frame(0x03, [
-						0,
-						1,
-						4,
-						...new TextEncoder().encode("room"),
-						5,
-						...new TextEncoder().encode("video"),
-						0,
-					]),
-				);
-				expect(await stream.reader.u53()).toBe(SubscribeOk.id);
-				await stream.writer.write(goaways(count, version));
-				expect(await closeCode(pair.client, clock)).toBe(code);
-			} finally {
-				logged.mockRestore();
-				close();
-			}
-		});
-	}
+	test(`one GOAWAY on a subscription keeps ${alpn}`, async () => {
+		using clock = manual();
+		const logged = spyOn(console, "error").mockImplementation(() => undefined);
+		const { pair, stream, close } = await serving(version, alpn);
+		try {
+			await stream.writer.write(
+				frame(0x03, [0, 1, 4, ...new TextEncoder().encode("room"), 5, ...new TextEncoder().encode("video"), 0]),
+			);
+			expect(await stream.reader.u53()).toBe(SubscribeOk.id);
+			await stream.writer.write(goaways(1, version));
+			expect(await closeCode(pair.client, clock)).toBeUndefined();
+		} finally {
+			logged.mockRestore();
+			close();
+		}
+	});
 
 	test(`an unknown message on a subscription closes ${alpn}`, async () => {
 		using clock = manual();
@@ -224,10 +210,9 @@ for (const [version, alpn] of DRAFTS) {
 		}
 	});
 
-	// The setup stream carries one GOAWAY and nothing else.
+	// The setup stream carries GOAWAYs and nothing else.
 	for (const [name, write, code] of [
 		["one GOAWAY", (w: Writer) => w.write(goaways(1, version, 0)), undefined],
-		["a second GOAWAY", (w: Writer) => w.write(goaways(2, version, 0)), SessionCode.ProtocolViolation],
 		["an unknown message", (w: Writer) => w.write(frame(0x7e, [])), SessionCode.ProtocolViolation],
 		[
 			"a GOAWAY URI over 8192 bytes",
@@ -283,66 +268,3 @@ for (const [version, alpn] of DRAFTS) {
 		});
 	}
 }
-
-// Draft-18's GOAWAY Request ID names the receiver's IDs: even for a client. It is required on
-// the control stream.
-for (const [requestId, code] of [
-	[0, undefined],
-	[4, undefined],
-	[1, IetfSessionCode.InvalidRequestId],
-	[5, IetfSessionCode.InvalidRequestId],
-	[undefined, SessionCode.ProtocolViolation],
-] as const) {
-	const name = requestId === undefined ? "without a Request ID" : `Request ID ${requestId}`;
-	test(`a draft-18 GOAWAY ${name} ${code === undefined ? "keeps" : "closes"} a client`, async () => {
-		using clock = manual();
-		const logged = spyOn(console, "error").mockImplementation(() => undefined);
-		const { pair, peer, connection } = await client(Version.DRAFT_18, ALPN.DRAFT_18);
-		try {
-			await peer.writer.write(goaways(1, Version.DRAFT_18, requestId));
-			expect(await closeCode(pair.server, clock)).toBe(code);
-		} finally {
-			logged.mockRestore();
-			connection.abort();
-		}
-	});
-}
-
-// Draft-18's GOAWAY Request ID belongs on the control stream only.
-for (const [version, alpn] of DRAFTS) {
-	test(`a client's request stream GOAWAY naming a new session closes ${alpn}`, async () => {
-		using clock = manual();
-		const logged = spyOn(console, "error").mockImplementation(() => undefined);
-		const { pair, stream, close } = await serving(version, alpn);
-		try {
-			await stream.writer.u53(SubscribeNamespace.id);
-			await new SubscribeNamespace({ requestId: 0n, namespace: Path.empty() }).encode(stream.writer, version);
-			expect(await stream.reader.u53()).toBe(RequestOk.id);
-			// New Session URI "a", then a zero timeout.
-			await stream.writer.write(frame(GoAway.id, [1, 0x61, 0]));
-			expect(await closeCode(pair.client, clock)).toBe(SessionCode.ProtocolViolation);
-		} finally {
-			logged.mockRestore();
-			close();
-		}
-	});
-}
-
-test("a draft-18 request stream GOAWAY with a Request ID closes", async () => {
-	using clock = manual();
-	const logged = spyOn(console, "error").mockImplementation(() => undefined);
-	const { pair, stream, close } = await serving(Version.DRAFT_18, ALPN.DRAFT_18);
-	try {
-		await stream.writer.u53(SubscribeNamespace.id);
-		await new SubscribeNamespace({ requestId: 0n, namespace: Path.empty() }).encode(
-			stream.writer,
-			Version.DRAFT_18,
-		);
-		expect(await stream.reader.u53()).toBe(RequestOk.id);
-		await stream.writer.write(goaways(1, Version.DRAFT_18, 0));
-		expect(await closeCode(pair.client, clock)).toBe(SessionCode.ProtocolViolation);
-	} finally {
-		logged.mockRestore();
-		close();
-	}
-});

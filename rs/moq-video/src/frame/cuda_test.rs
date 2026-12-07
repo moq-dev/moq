@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use super::*;
 use crate::frame::vulkan::tests::Producer;
-use crate::frame::vulkan::{Format, Slot as VulkanSlot, Timeline};
+use crate::frame::vulkan::{Format, Timeline};
 use crate::{Frame as VideoFrame, Surface};
 
 /// A gradient with structure on both axes, so a pitch, plane, or channel-order
@@ -120,17 +120,17 @@ async fn vulkan_cuda_convert_resize_encode() {
 	let size = Size::new(320, 192);
 	let sd = Size::new(160, 96);
 	let color = Color::BT709;
-	let mut producer = Producer::new(size).expect("no Vulkan NVIDIA device: this opt-in test needs one");
+	let producer = Producer::new(size).expect("no Vulkan NVIDIA device: this opt-in test needs one");
 	let converter = Converter::new(0, color, NonZeroUsize::new(3).unwrap()).expect("CUDA converter");
 	assert_eq!(converter.color(), color);
 
 	// Round one, RGBA: conversion, resize, and the pool bound.
-	let image = producer.contract(Format::Rgba8);
-	let slot = VulkanSlot::new(producer.export(), image, ()).expect("import RGBA image");
+	let mut slot = producer.slot();
 	let rgba = gradient(size, Format::Rgba8, 0);
 	let expected = reference(&rgba, size, color);
-	producer.upload(&rgba, None, 1);
-	let (frame, completion) = slot.publish(Timeline::new(1, 2).unwrap()).unwrap();
+	slot.owner_mut().upload(&rgba, None, 1);
+	// SAFETY: the upload submitted the release and signals this timeline.
+	let (frame, completion) = unsafe { slot.publish(Timeline::new(1, 2).unwrap()) }.unwrap();
 
 	let converted = converter
 		.reserve()
@@ -215,8 +215,9 @@ async fn vulkan_cuda_convert_resize_encode() {
 
 	// Round two, BGRA: the same picture in the other channel order converts to
 	// the same samples, and both renditions encode through NVENC in place.
-	let image = producer.contract(Format::Bgra8);
-	let mut slot = VulkanSlot::new(producer.export(), image, ()).expect("import BGRA image");
+	let mut slot = Producer::on(size, 0x10de, Format::Bgra8)
+		.expect("NVIDIA BGRA producer")
+		.slot();
 	let mut hd = nvenc(size, color);
 	let mut sd_encoder = nvenc(sd, color);
 	assert_eq!(hd.name(), "nvenc");
@@ -231,10 +232,11 @@ async fn vulkan_cuda_convert_resize_encode() {
 	let mut expected = None;
 
 	for i in 0..8u64 {
-		let ready = 2 * i + 3;
+		let ready = 2 * i + 1;
 		let bgra = gradient(size, Format::Bgra8, i as usize * 4);
-		producer.upload(&bgra, Some(ready - 1), ready);
-		let (frame, completion) = slot.publish(Timeline::new(ready, ready + 1).unwrap()).unwrap();
+		slot.owner_mut().upload(&bgra, (i > 0).then_some(ready - 1), ready);
+		// SAFETY: the upload submitted the release and signals this timeline.
+		let (frame, completion) = unsafe { slot.publish(Timeline::new(ready, ready + 1).unwrap()) }.unwrap();
 
 		let converted = converter
 			.reserve()
@@ -399,11 +401,10 @@ async fn vulkan_cuda_three_view_workload() {
 
 	let mut views = Vec::new();
 	for _ in 0..VIEWS {
-		let mut producer = Producer::new(size).expect("no Vulkan NVIDIA device: this opt-in test needs one");
-		let image = producer.contract(Format::Rgba8);
-		let slot = VulkanSlot::new(producer.export(), image, ()).expect("import view");
-		producer.upload(&pictures[0], None, 1);
-		views.push((producer, Some(slot), nvenc(size, color), nvenc(sd, color), 1u64));
+		let producer = Producer::new(size).expect("no Vulkan NVIDIA device: this opt-in test needs one");
+		let mut slot = producer.slot();
+		slot.owner_mut().upload(&pictures[0], None, 1);
+		views.push((Some(slot), nvenc(size, color), nvenc(sd, color), 1u64));
 	}
 
 	let mut upload = Stage::default();
@@ -430,14 +431,16 @@ async fn vulkan_cuda_three_view_workload() {
 		let deadline = kio::clock::now().saturating_add(tick);
 		let timestamp = moq_net::Timestamp::from_micros(tick_index * 33_333).unwrap();
 
-		for (producer, slot, hd, small, signal) in &mut views {
-			let (frame, completion) = publish
-				.measure(|| {
+		for (slot, hd, small, signal) in &mut views {
+			let (frame, completion) = publish.measure(|| {
+				// SAFETY: this iteration's upload already submitted the release.
+				unsafe {
 					slot.take()
 						.unwrap()
 						.publish(Timeline::new(*signal, *signal + 1).unwrap())
-				})
-				.unwrap();
+				}
+				.unwrap()
+			});
 
 			let converted = convert
 				.measure(|| converter.reserve().expect("a free buffer").convert(&frame))
@@ -454,7 +457,7 @@ async fn vulkan_cuda_three_view_workload() {
 			bytes.1 += packets.iter().map(|p| p.payload.len()).sum::<usize>();
 
 			let (wall, cpu) = (kio::clock::now(), cpu_now());
-			let returned = completion.wait().await.expect("completion worker stopped");
+			let mut returned = completion.wait().await.expect("completion worker stopped");
 			complete.wall.push(wall.elapsed());
 			complete.cpu.push(cpu_now() - cpu);
 
@@ -462,7 +465,7 @@ async fn vulkan_cuda_three_view_workload() {
 			// signals the value the next publish declares ready.
 			*signal += 2;
 			let picture = &pictures[(tick_index as usize + 1) % pictures.len()];
-			upload.measure(|| producer.upload(picture, Some(*signal - 1), *signal));
+			upload.measure(|| returned.owner_mut().upload(picture, Some(*signal - 1), *signal));
 			*slot = Some(returned);
 		}
 
@@ -555,8 +558,8 @@ fn auto_external_captures_are_distinguishable() {
 async fn vulkan_cuda_auto_external_encode() {
 	let size = Size::new(320, 192);
 	let color = Color::BT709;
-	let mut producer = Producer::new(size).expect("NVIDIA Vulkan device required by opted-in test");
-	let device = producer.contract(Format::Rgba8).device;
+	let producer = Producer::new(size).expect("NVIDIA Vulkan device required by opted-in test");
+	let device = producer.contract().device;
 	let decode = crate::decode::Config {
 		backend: crate::decode::Backend::Software,
 		..crate::decode::Config::new()
@@ -578,16 +581,19 @@ async fn vulkan_cuda_auto_external_encode() {
 
 	let mut capture = 0u64;
 	for format in [Format::Rgba8, Format::Bgra8] {
-		let mut slot = VulkanSlot::new(producer.export(), producer.contract(format), ()).unwrap();
-		for _ in 0..3 {
-			let ready = capture * 2 + 1;
+		let mut slot = Producer::on(size, 0x10de, format)
+			.expect("NVIDIA Vulkan producer")
+			.slot();
+		for slot_frame in 0..3 {
+			let ready = slot_frame * 2 + 1;
 			let shift = capture_shift(size, capture);
-			producer.upload(
+			slot.owner_mut().upload(
 				&gradient(size, format, shift),
-				(capture > 0).then_some(ready - 1),
+				(slot_frame > 0).then_some(ready - 1),
 				ready,
 			);
-			let (image, completion) = slot.publish(Timeline::new(ready, ready + 1).unwrap()).unwrap();
+			// SAFETY: the upload submitted the release and signals this timeline.
+			let (image, completion) = unsafe { slot.publish(Timeline::new(ready, ready + 1).unwrap()) }.unwrap();
 			let timestamp = moq_net::Timestamp::from_micros(capture * 33_333).unwrap();
 			let frame = VideoFrame::new(timestamp, Surface::Vulkan(image));
 			for (encoder, decoder) in &mut renditions {

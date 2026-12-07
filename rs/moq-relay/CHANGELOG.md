@@ -23,6 +23,123 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Auth requests distinguish `webtransport` from native `quic`. Upgrade auth servers before relays: older servers reject the new value. Rust and JavaScript auth parsers now map future transport names to `unknown`.
 - `listen.timeout` bounds auth admission as part of the handshake, replacing the fixed ten-second admission timeout, so an auth server answering `connect` late is admitted within the deadline and `"0"` waits through admission too. HTTP reads bound admission by the web listener's timeout. `Auth::admit` and `Cluster::admit` no longer time out on their own; the caller owns the deadline. In-band token verification keeps its ten-second bound.
 
+## [0.17.19](https://github.com/moq-dev/moq/compare/moq-relay-v0.17.18...moq-relay-v0.17.19) - 2026-12-02
+
+### Fixed
+
+- *(relay)* drop result_large_err expects that http 1.6 no longer trips
+- *(relay)* keep test relays off process signals ([#6986](https://github.com/moq-dev/moq/pull/6986))
+
+## [0.17.18](https://github.com/moq-dev/moq/compare/moq-relay-v0.17.17...moq-relay-v0.17.18) - 2026-11-23
+
+### Fixed
+
+- *(relay)* redial a cluster peer from the first backoff ceiling once an attempt connected (backport)
+- *(moq-net)* an ended front bounces its path's announce
+
+## [0.17.17](https://github.com/moq-dev/moq/compare/moq-relay-v0.17.16...moq-relay-v0.17.17) - 2026-11-15
+
+### Other
+
+- update Cargo.toml dependencies
+
+## [0.17.16](https://github.com/moq-dev/moq/compare/moq-relay-v0.17.15...moq-relay-v0.17.16) - 2026-11-11
+
+### Other
+
+- updated the following local packages: moq-net, moq-tokio, moq-uring, moq-stats
+
+## [0.17.15](https://github.com/moq-dev/moq/compare/moq-relay-v0.17.14...moq-relay-v0.17.15) - 2026-11-08
+
+### Other
+
+- updated the following local packages: moq-net, moq-tokio, moq-uring, moq-stats
+
+## [0.17.14](https://github.com/moq-dev/moq/compare/moq-relay-v0.17.13...moq-relay-v0.17.14) - 2026-11-06
+
+### Other
+
+- update Cargo.lock dependencies
+
+## [0.17.13](https://github.com/moq-dev/moq/compare/moq-relay-v0.17.12...moq-relay-v0.17.13) - 2026-11-05
+
+### Fixed
+
+- *(relay)* backport HTTP response and ops-listener hardening
+
+## [0.17.12](https://github.com/moq-dev/moq/compare/moq-relay-v0.17.11...moq-relay-v0.17.12) - 2026-11-03
+
+### Other
+
+- Merge remote-tracking branch 'origin/release' into iter/log-secrets-release
+- Merge remote-tracking branch 'origin/release' into iter/log-secrets-release
+
+## [0.17.11](https://github.com/moq-dev/moq/compare/moq-relay-v0.17.10...moq-relay-v0.17.11) - 2026-11-03
+
+### Fixed
+
+- *(auth)* backport dot-segment and redirect refusals
+- *(tokio)* refuse SETUP paths on URI bindings and keep iroh keys private on release
+
+### Other
+
+- Merge remote-tracking branch 'origin/release' into backport/dot-segment-auth-redirect
+- Merge remote-tracking branch 'origin/release' into backport/outbound-trust
+
+## [0.17.10](https://github.com/moq-dev/moq/compare/moq-relay-v0.17.9...moq-relay-v0.17.10) - 2026-10-30
+
+### Added
+
+- *(relay)* bound advertised hop paths with a cluster setting (backport #6427)
+- *(relay)* expose control byte counters (backport #6235)
+- *(relay)* expose announce metrics (backport #5696)
+
+### Fixed
+
+- *(relay)* keep cluster peers on a draining relay until it closes (backport #6423)
+
+## [0.17.9](https://github.com/moq-dev/moq/compare/moq-relay-v0.17.8...moq-relay-v0.17.9) - 2026-10-28
+
+### Other
+
+- update Cargo.toml dependencies
+
+## [0.17.8](https://github.com/moq-dev/moq/compare/moq-relay-v0.17.7...moq-relay-v0.17.8) - 2026-10-22
+
+### Other
+
+- update Cargo.lock dependencies
+
+## [0.17.7](https://github.com/moq-dev/moq/compare/moq-relay-v0.17.6...moq-relay-v0.17.7) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net, moq-tokio, moq-uring, moq-stats
+
+## [0.17.6](https://github.com/moq-dev/moq/compare/moq-relay-v0.17.5...moq-relay-v0.17.6) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net, moq-tokio, moq-uring, moq-stats
+
+## [0.17.5](https://github.com/moq-dev/moq/compare/moq-relay-v0.17.4...moq-relay-v0.17.5) - 2026-10-14
+
+### Other
+
+- updated the following local packages: moq-net, moq-tokio, moq-uring, moq-stats
+
+## [0.17.4](https://github.com/moq-dev/moq/compare/moq-relay-v0.17.3...moq-relay-v0.17.4) - 2026-10-13
+
+### Other
+
+- updated the following local packages: moq-net, moq-tokio, moq-uring, moq-stats
+
+## [0.17.3](https://github.com/moq-dev/moq/compare/moq-relay-v0.17.2...moq-relay-v0.17.3) - 2026-10-11
+
+### Other
+
+- update Cargo.lock dependencies
+
 ## [0.17.2](https://github.com/moq-dev/moq/compare/moq-relay-v0.17.1...moq-relay-v0.17.2) - 2026-10-06
 
 ### Added

@@ -49,12 +49,11 @@ just test ts --headroom         # the same with four audio PIDs, muxed above the
 just test ts --leak             # 1080p video with no HRD, filling its level's 24 Mb/s leak
 just test ts --full             # the same with two audio PIDs, filling its multiplex with no nulls
 just test ts --fragment-pes    # legal headers split across packets, with FFmpeg/TSDuck grading
-just test ts --klv              # KLV and DVB AC-3 carried as whole PES, graded against the source
+just test ts --klv              # KLV carried as whole PES beside DVB AC-3, graded against the source
 just test ts --mpeg2            # MPEG-2 video carried as whole PES, decoded from the capture
 just test ts --revision         # the PMT revised mid-stream, a KLV stream joining and leaving
 just test ts --delay 2s         # pass the exporter's --delay
 just test ts --hrd --rate 7000000 # congest the subscriber's leg below the media rate
-just test ts --loss 1           # drop 1% of the relay's datagrams to the subscriber
 just test ts --passthrough      # carry the multiplex whole, grade it packet by packet
 just test ts --passthrough --mpts # the same with two programs on their own clocks
 just test ts --passthrough --splice [forward] # the same across an unflagged encoder switch
@@ -71,13 +70,14 @@ runs the same independent decode/content and transport checks as the default arm
 `--klv` muxes DVB AC-3 beside the AAC, several sync frames a PES, and `klv.py`
 fills null slots with asynchronous KLV (`stream_type` 0x06, `KLVA` registration, no
 PTS) and synchronous KLV (`stream_type` 0x15, `metadata_stream` 0xFC, a PTS per
-picture). The importer decodes none of them, so each PES rides its track whole.
+picture). The importer carries each KLV PES whole on its track, and decodes the
+AC-3 into its sync frames, which the export packs anew under its DVB descriptor.
 `klv.py grade` holds each KLV stream in the capture to its source: the same PID,
 `stream_type` and descriptors; every PES from the join to the end, in order and
 byte-equal outside its PTS and DTS, which move by one shift; none out before its
 source placement on the program clock, and none after its PTS; and FFmpeg reading
 each as KLV with the same PES and PTS. `holes.py` and the T-STD model grade the
-AC-3, whose buffer drains each sync frame at its own decode time.
+AC-3.
 
 `--mpeg2` publishes Main Profile at Main Level MPEG-2 video beside MPEG audio. The
 importer does not decode MPEG-2 video, so it rides its track whole while its PTS
@@ -649,8 +649,8 @@ runs `overhead.py` on the source and capture before the compliance report.
 
 ffmpeg pads its multiplex with nulls, so `drop_nulls.py` removes them before the PCRs
 are restamped at the rate the rest fill. Restamping alone would move each packet by the
-nulls' uneven spread before it, tens of milliseconds, and the DVB AC-3 the export carries
-at its source placement would arrive after it decodes. So every PID but the video keeps
+nulls' uneven spread before it, tens of milliseconds, and audio sent just in time would
+arrive after it decodes. So every PID but the video keeps
 its time in the padded clip, and the video, sent most of a second ahead, absorbs the rest.
 
 ```bash
@@ -661,11 +661,11 @@ It counts the packets on each audio PID and the PCR-only packets on each PID,
 scaling the capture's counts by how much of the source's elementary stream on the
 PID it carries, and fails when their total exceeds the source's.
 
-## Impaired path (`--rate`, `--loss`)
+## Impaired path (`--rate`)
 
-`--rate` and `--loss` put [`moq-shaper`](../../rs/moq-shaper/README.md) between
+`--rate` puts [`moq-shaper`](../../rs/moq-shaper/README.md) between
 the relay and the subscriber, with 25 ms each way. Unlike `netem` in two network
-namespaces, as moq-dev/moq#4613 built it, the shaper needs no privileges and
+namespaces, the shaper needs no privileges and
 leaves the host's network alone. The run prints the shaper's counters beside the
 exporter's `dropped` (missed their deadline), `trimmed` (before the output began)
 and `gaps` (skipped upstream).
@@ -772,17 +772,6 @@ Semantic loss also has paused-clock wire checks in `export_test.rs` and
 These run in `just rs test -p moq-mux --lib` and the selected Rust CI gate.
 The raw lane retains the unchanged-packet loss contract below.
 
-### Lossy path (`--loss`)
-
-`--loss <percent>` drops that share of the relay's datagrams at random.
-`TSC_SEED` (default 1) fixes which, not when the rest arrive, and the run fails
-if the shaper dropped none. Real paths do not lose datagrams independently of
-their load, so this proves correctness only: QUIC retransmits what the path drops,
-so a capture with a hole or a gap fails as on a clean path. It does not judge the
-export's quality or latency, and no CI step runs it. It cannot be combined with
-`--rate` or `--live`. Use `--rate` without random loss when grading quality or
-release timing on an impaired path.
-
 ## Passthrough (`--passthrough`, `passthrough.py`)
 
 `--passthrough` publishes with `import ts --passthrough` and captures with
@@ -839,7 +828,7 @@ timeout of whole seconds, and the importer holds its last object until its
 input ends, so the export runs at `--delay 2s` unless one is given: delay is
 buffer, not loss, so the bound does not move with it.
 
-A gap fails the run, `--loss` included, since QUIC retransmits what the path
+A gap fails the run, since QUIC retransmits what the path
 drops. A path that loses content, as `--rate` does, runs the grader with
 `--loss-ok`: gaps are reported and the checks run on the capture alone, since a
 gap can take part of a PES or the next table with it, and the source's packets

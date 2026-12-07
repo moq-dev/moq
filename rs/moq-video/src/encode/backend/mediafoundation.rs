@@ -56,7 +56,7 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_I4, VT_UI4, VariantClear};
 use windows::core::{GUID, Interface};
 
-use super::super::encoder::{Applied, Codec, Config, Qp};
+use super::super::encoder::{Applied, Codec, Config, FrameDrops, Qp};
 use super::{Backend, Encoded, keyframe_annexb};
 use crate::color::{Matrix, Primaries, Range, Transfer};
 use crate::frame::{Surface, interleave_uv};
@@ -154,6 +154,12 @@ enum Output {
 
 impl MediaFoundation {
 	pub(crate) fn open(config: &Config) -> Result<Box<dyn Backend>, Error> {
+		if config.frame_drops == FrameDrops::Never {
+			return Err(super::refuse_frame_drops(
+				NAME,
+				"no codec property governs the MFT's frame skipping",
+			));
+		}
 		let format = OutputFormat::for_codec(config.codec);
 		let com = ComGuard::new()?;
 		let transform = enumerate_encoder(format.subtype)?;
@@ -873,7 +879,7 @@ impl Backend for MediaFoundation {
 
 	fn applied(&self) -> Applied {
 		// `set_codec` only logs a refused knob, so nothing confirms low-latency
-		// mode took.
+		// mode took. Frame drops stay allowed: open refuses `FrameDrops::Never`.
 		Applied::unconfirmed(format!("AVLowLatencyMode requested, unconfirmed; {}", self.rate))
 	}
 }
