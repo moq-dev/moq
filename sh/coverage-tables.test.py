@@ -75,10 +75,14 @@ class CoverageTablesTests(unittest.TestCase):
             class Other { sync() {} }
         """,
         )
-        table = SKILL.replace(
-            "`src/lib.rs` `Reader::sync`",
-            "`lib.ts` `State` `run` `Reader.bound` `Reader.sync` `policy` `policy.bound` `policy.sync`",
-        ).replace(", `bound`", "").replace('"src/**"', '"**"')
+        table = (
+            SKILL.replace(
+                "`src/lib.rs` `Reader::sync`",
+                "`lib.ts` `State` `run` `Reader.bound` `Reader.sync` `policy` `policy.bound` `policy.sync`",
+            )
+            .replace(", `bound`", "")
+            .replace('"src/**"', '"**"')
+        )
         self.write(".claude/skills/verify-x/SKILL.md", table)
         result = self.check()
         self.assertEqual(result.returncode, 0, result.stderr)
