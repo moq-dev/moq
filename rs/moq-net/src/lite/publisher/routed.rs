@@ -1009,6 +1009,8 @@ impl Answer {
 			cost: 1,
 			priority: 0,
 			upstream: false,
+			local: false,
+			view_local: false,
 			role: relay::Role::Scoped(Vec::new()),
 		};
 		let main = origin.route_node().connect(lite::session_tag(), port).unwrap();
