@@ -89,10 +89,18 @@ the `release` merge queue (`just gate`): that step has never run (found by the
 [feature review](https://github.com/moq-dev/moq/pull/8764), 2026-11-14). The pipeline re-measures changed planned-break pins
 and requests landing through the main merge queue.
 The first release-plz PR after this cut
-([#10861](https://github.com/moq-dev/moq/pull/10861)) only bumped `kio` and
+([#10861](https://github.com/moq-dev/moq/pull/10861)) was triggered by `kio` and
 `kio-macros`, whose published sources were identical (a path-only dev-dependency
-changed), so it was closed; [#10892](https://github.com/moq-dev/moq/issues/10892)
-tracks making release-plz skip a crate until its published contents change.
+changed), and cascaded a patch bump to every crate that depends on them, so it was
+closed; [#10892](https://github.com/moq-dev/moq/issues/10892) tracks making
+release-plz skip a crate until its published contents change.
+
+Status (2026-12-06): the `0.22.0` cut is published, and `phase` is `additive`.
+The re-split below moved to
+[resplit-milestones](/quest/0.22.x/resplit-milestones/README.md)
+([moq-dev/moq#10907](https://github.com/moq-dev/moq/pull/10907)), whose
+[release-and-audits](/quest/0.22.x/resplit-milestones/release-and-audits.md)
+quest retires this file.
 
 This cut carries stats epochs, so it drops
 [#4810](https://github.com/moq-dev/moq/pull/4810)'s release-only wall-clock
