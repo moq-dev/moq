@@ -71,7 +71,8 @@ scopes tenants by hostname can read `host`; it is just as client-chosen.
 `{"reason":"expired","root":"rooms/123","tier":"edge"}`. The reason is
 `refused`, `forbidden`, `expired`, or `malformed` (the token does not parse);
 unknown reason strings read as `refused`.
-A legacy plain-text 401 or 403 still reads as `refused`. Optional `root` and
+A 401 without a JSON reason reads as `refused` (no valid credential), and a 403
+without one as `forbidden` (a valid credential that does not reach this path). Optional `root` and
 `tier` attribute refusal counters, with an absent tier using the default.
 Only name a root from a verified credential, including an expired token whose
 signature and key scope were verified. Never copy the unverified dialed path
@@ -79,7 +80,7 @@ into `root`: that would let callers create unbounded stats entries.
 Anything else,
 including a timeout, refuses and logs an error, so
 nothing is admitted because the server was down. A grant that names nothing
-refuses, and so does one already expired: expiry is exact, with no grace for
+refuses as `forbidden`, and so does one already expired: expiry is exact, with no grace for
 clock skew, so keep the auth server's clock in sync. A 2xx the relay cannot
 read or accept (an unknown field, a `revalidate` without `expires`, an invalid
 `tier` or `label`) is logged as the server's fault and refuses the session for
