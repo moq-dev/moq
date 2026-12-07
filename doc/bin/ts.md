@@ -53,8 +53,8 @@ decoder for each codec. Everything else it keeps rides through whole:
 | Source | Carried as |
 | --- | --- |
 | H.264, H.265 | Video renditions, with each PID and its descriptors |
-| AAC (ADTS), MP2, AC-3, E-AC-3, Opus | Audio renditions. The export labels Opus mono, stereo, or 3 to 8 channels in Vorbis order, and refuses other mapping families |
-| MPEG-2 video, LATM AAC, KLV and other metadata, DVB AC-3, subtitles, any other PES | Whole PES at their place on the program clock (PCR), PTS and DTS rebased. MPEG-2 video still paces the program, and a subscriber joins it at a sequence header |
+| AAC (ADTS), MP2, AC-3, E-AC-3 (ATSC or DVB), Opus | Audio renditions. E-AC-3 keeps its independent substream 0 and drops dependent substreams and other programs, so a 7.1 or wider E-AC-3 stream imports as 5.1. An AC-3 stream keeps only its AC-3 frames, so one a DVB AC-3 descriptor mislabels that carries an AC-3 core with E-AC-3 substreams imports as that core. A new channel layout or sample rate, including a changed AAC program config element, starts a new rendition. The export labels Opus mono, stereo, or 3 to 8 channels in Vorbis order, and refuses other mapping families |
+| MPEG-2 video, LATM AAC, KLV and other metadata, subtitles, any other PES | Whole PES at their place on the program clock (PCR), PTS and DTS rebased. MPEG-2 video still paces the program, and a subscriber joins it at a sequence header |
 | SCTE-35, DSM-CC, private sections | Whole sections; SCTE-35 `pts_adjustment` rebased |
 | DVB SI on PIDs 0x0010, 0x0011, 0x0012, 0x0014 | A snapshot track per PID and `table_id`; pending (`current_next_indicator` 0) sections are dropped |
 | Program identity, program and ES descriptors | Recorded in the catalog and followed through each PMT revision |
@@ -62,8 +62,10 @@ decoder for each codec. Everything else it keeps rides through whole:
 It refuses, with a warning and a `refused` count in the
 [stats](/concept/stats#mpeg-ts-sections): a scrambled stream; PES carrying an
 ESCR, pack header or TREF; a non-video PES with no length or a malformed
-header; `0x86` without a SCTE-35 registration, which may be DTS audio; and any
-stream in a program with no PCR. A PID no table claims, such as the CAT, conditional access or ATSC
+header; `0x86` without a SCTE-35 registration, which may be DTS audio; MP3 on
+an MPEG audio stream type (`0x03`/`0x04`); an AC-3 or E-AC-3 stream with none
+of the frames its track carries, such as pure E-AC-3 under a DVB AC-3 descriptor; ADTS frames of several raw data
+blocks without a CRC; and any stream in a program with no PCR. A PID no table claims, such as the CAT, conditional access or ATSC
 PSIP, is dropped with one warning and counted the same way.
 
 H.264/H.265 access units can span PES, and one PES can hold several. Each
@@ -267,9 +269,10 @@ details each grader and its negative controls.
 | --- | --- | --- |
 | H.264 and AAC decode to the source's frames and samples | `just test ts` ([decode.py](https://github.com/moq-dev/moq/blob/main/test/ts/decode.py)), `just test ts-controls` | Nightly |
 | H.264/H.265 survive repartitioned PES and POC-derived timing | [`import.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/src/container/ts/import.rs) `video_poc_repartition_preserves_frames_timestamps_and_export` | PR |
-| MP2, AC-3, E-AC-3 round-trip byte-exact | [`export_test.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/src/container/ts/export_test.rs) `mp2_kyrion_roundtrip_byte_exact`, `ac3_roundtrip_byte_exact`, `eac3_roundtrip_byte_exact` | PR |
+| MP2, AC-3, E-AC-3 round-trip byte-exact | [`export_test.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/src/container/ts/export_test.rs) `mp2_kyrion_roundtrip_byte_exact`, `ac3_roundtrip_byte_exact`, `eac3_roundtrip_byte_exact`, `dvb_ac3_roundtrips_as_private_data` | PR |
+| Broadcast audio events: ADTS raw data blocks, E-AC-3 substreams, MP3 refused per PID, padding PES | [`audio_test.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/src/container/ts/audio_test.rs) | PR |
 | Opus layouts export, and an unlabelled head refuses | [`export_test.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/src/container/ts/export_test.rs) `opus_export_import_roundtrip`, `opus_export_refuses_a_head_it_cannot_label` | PR |
-| Whole PES (KLV, DVB AC-3) come back byte-equal outside PTS/DTS, at their placement | `just test ts --klv --strict`; [`pes_packet_test.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/src/container/ts/pes_packet_test.rs) | Nightly, PR |
+| Whole PES (KLV) come back byte-equal outside PTS/DTS, at their placement | `just test ts --klv --strict`; [`pes_packet_test.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/src/container/ts/pes_packet_test.rs) | Nightly, PR |
 | MPEG-2 video decodes to the source's pictures | `just test ts --mpeg2`; [`routes_test.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/src/container/ts/routes_test.rs) `mpeg2_video_rides_whole_and_survives_a_round_trip` | Nightly, PR |
 | SCTE-35 and DSM-CC sections round-trip | [`export_test.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/src/container/ts/export_test.rs) `scte35_fixtures_survive_roundtrip`; [`routes_test.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/src/container/ts/routes_test.rs) `dsmcc_types_ride_as_sections` | PR |
 | Refusals: PES clock fields, scrambling, ambiguous `0x86`, unclaimed PIDs | [`pes_packet_test.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/src/container/ts/pes_packet_test.rs) `a_pes_with_a_field_no_rebase_reaches_refuses_its_stream`; [`routes_test.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/src/container/ts/routes_test.rs) `ambiguous_streams_are_refused_and_latm_rides_whole`, `unclaimed_pids_count_once_the_pmt_is_in`; [`import.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/src/container/ts/import.rs) `scrambled_pes_is_refused_until_clear` | PR |
