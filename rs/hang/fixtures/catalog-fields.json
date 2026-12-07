@@ -50,7 +50,18 @@
 			"warmup"
 		],
 		"text": ["renditions"],
-		"textConfig": ["broadcast", "container", "delay", "format", "jitter", "label", "lang", "role", "track"],
+		"textConfig": [
+			"broadcast",
+			"channel",
+			"container",
+			"delay",
+			"format",
+			"jitter",
+			"label",
+			"lang",
+			"role",
+			"track"
+		],
 		"json": ["tracks"],
 		"jsonConfig": ["bitrate", "broadcast", "delay", "jitter", "mode", "schema", "track"],
 		"binary": ["tracks"],
