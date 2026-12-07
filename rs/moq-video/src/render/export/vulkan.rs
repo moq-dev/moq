@@ -512,9 +512,9 @@ impl Export {
 			allocation_size: requirements.size,
 			format: Format::Rgba8,
 		};
-		// SAFETY: the exported handles and metadata come from this exact
+		// Slot contract: the exported handles and metadata come from this exact
 		// allocation. wgpu owns and retains the image through queued work.
-		unsafe { Slot::new(handles, image, target) }
+		Slot::new(handles, image, target)
 	}
 }
 
@@ -571,9 +571,9 @@ impl Copy {
 		unsafe { target.raw.signal_semaphore(&signal) }.map_err(|e| err(format!("Vulkan export signal: {e}")))?;
 		target.value = complete;
 		let slot = self.slot.take().expect("held until wait");
-		// SAFETY: the copy released ownership to EXTERNAL before the ready
+		// Slot contract: the copy released ownership to EXTERNAL before the ready
 		// signal. The next copy acquires only after completion returns the slot.
-		let (frame, completion) = match unsafe { slot.publish(timeline) } {
+		let (frame, completion) = match slot.publish(timeline) {
 			Ok(published) => published,
 			Err(e) => {
 				let (e, slot) = e.into_parts();
