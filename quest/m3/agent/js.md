@@ -16,7 +16,11 @@ or subscribe as read-only fanout spectators.
 Decided 2026-12-06 (maintainer):
 
 - Watch discards the queued audio of a withdrawn unfinished rendition and
-  re-anchors on the successor. Agent clients use the Hang catalog for
+  re-anchors on the successor, as the hang draft's
+  [rendition withdrawal](/drafts/draft-lcurley-moq-hang.md#audio-withdrawal)
+  specifies. That player behavior ships in
+  [Players cut an unfinished audio track](/quest/0.22.x-later/player-unfinished-audio.md),
+  not in today's `@moq/watch`. Agent clients use the Hang catalog for
   playout and the interruption event for conversation state.
 
 Decided 2026-11-27 (maintainer, `/quest-plan`):

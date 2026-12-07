@@ -36,6 +36,14 @@ normative:
 
 informative:
   moqmpegts: I-D.lcurley-moq-mpegts
+  moqagent:
+    title: "Media over QUIC - Conversational Agents"
+    target: https://datatracker.ietf.org/doc/draft-lcurley-moq-agent/
+    author:
+      -
+        ins: L. Curley
+        name: Luke Curley
+    date: false
   h273:
     title: "Coding-independent code points for video signal type identification"
     target: https://www.itu.int/rec/T-REC-H.273
@@ -114,7 +122,7 @@ type Catalog = {
 
 Every root member and field defined by this document MUST match its specified type and range; a consumer MUST refuse a catalog where a defined member or field has the wrong type, is `null`, or is out of range (except where explicitly treated as absent, and inside an entry skipped for its `version` ({{catalog-version}}), whose other fields a consumer never reads).
 
-Applications MAY add custom root sections using namespaced keys (e.g., reverse-DNS `com.example.telemetry`) and MUST NOT place custom data under keys this document defines.
+Applications MAY add custom root sections using namespaced keys (e.g., reverse-DNS `com.example.telemetry`) and MUST NOT place custom data under keys this document defines or under the root sections companion drafts define: `mpegts` ({{moqmpegts}}) and `agent` ({{moqagent}}).
 Dynamic data belongs in separate tracks ({{data}}), keeping catalog updates rare.
 
 ## Version {#catalog-version}
@@ -623,6 +631,7 @@ This document has no IANA actions.
 {:numbered="false"}
 
 - Defined when an audio track ending unfinished or a disabled rendition discards buffered samples, and when an end, a track remap, or a format change drains them.
+- Reserved the `mpegts` and `agent` root keys for their companion drafts.
 - Added optional audio rendition `lang` and grouped MSF audio alternatives by language.
 - Added `transport.sentBytes` and `transport.uptime`.
 - `transport.rate` follows the direction of the reported media: a publisher's send estimate, a viewer's receive estimate.

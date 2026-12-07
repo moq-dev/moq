@@ -23,6 +23,17 @@ updating [MoQ for AI](/doc/concept/use-case/ai.md) to show `moq-agent` and
 
 ## Plan
 
+Decided 2026-12-06 (maintainer,
+[moq-dev/moq#10817](https://github.com/moq-dev/moq/pull/10817#issuecomment-7463797613)):
+
+- ✅ On barge-in, drop the retired audio producer without finishing it and
+  withdraw its rendition from the catalog, then publish the successor
+  `<track>-<n>` anchored at the current media time once its audio is ready,
+  as after an idle turn gap. This replaces the PTS rewind below.
+
+The [agent draft](/drafts/draft-lcurley-moq-agent.md) settles the broadcast
+path extension below as the `.agent.hang` suffix.
+
 Decided 2026-11-27 (maintainer, `/quest-plan`):
 
 - ✅ Plan a generic MoQ-to-MoQ `moq-agent` wire spec, Rust crate
@@ -37,8 +48,8 @@ Decided 2026-11-27 (maintainer, `/quest-plan`):
   directly.
 - ✅ Build directly on `hang` broadcasts and `catalog.json`, adding a new
   catalog extension section for non-media agent metadata/tracks (turn state,
-  text/tool streams, capabilities) and using the `.agent.hang` broadcast
-  suffix from the [agent draft](/drafts/draft-lcurley-moq-agent.md), while putting anything media-specific
+  text/tool streams, capabilities) and choosing a clear broadcast path
+  extension (such as `.agent`), while putting anything media-specific
   into the `hang` spec itself so generic `@moq/watch` players support it
   (rejected: a standalone non-hang broadcast format or uncataloged fixed
   track names like `transcript.json.z`).
@@ -46,9 +57,9 @@ Decided 2026-11-27 (maintainer, `/quest-plan`):
   transcripts, text prompts and replies, tool calls/results, and turn events
   (rejected: voice + transcripts + barge-in only).
 - ✅ Rotate the agent's audio track on barge-in (dropping the retired audio
-  producer without finishing it and withdrawing its rendition from the
-  catalog, then publishing a successor `<track>-<n>` anchored at the current
-  media time once its audio is ready, as after an idle turn gap), matching the
+  producer from the catalog when unplayed audio is in flight, rewinding PTS,
+  and opening a successor `<track>-<n>`, while re-anchoring across idle turn
+  gaps), matching the
   proven Pipecat MoQ transport design (rejected: reusing one persistent audio
   track with one group per turn). Why: faster-than-real-time TTS writes
   future-dated timestamps seconds ahead, so reusing a monotonic track breaks
