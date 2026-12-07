@@ -33674,12 +33674,14 @@ mod test {
 	/// backlog in a single call.
 	#[test]
 	fn payment_capped_per_write() {
-		let (mut producer, pool) = pooled_producer(1 << 40);
+		// Opened in an inert pool, so no shrink reaches the track: only its writes pay.
+		let pool = cache::Pool::unbounded();
+		let mut producer = track_producer_pooled("test", pool.clone());
+		pool.resize(1 << 40);
 		for _ in 0..10 {
 			finished_group(&mut producer, 1_000);
 		}
 
-		// The governor slashes the target; nothing is reclaimed synchronously.
 		pool.resize(100);
 		let before = pool.used();
 
