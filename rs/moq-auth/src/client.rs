@@ -341,19 +341,8 @@ impl Server for Http {
 			.map_err(http_unavailable)?;
 		let status = response.status();
 		if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-			let refusal = reply(response)
-				.await
-				.ok()
-				.flatten()
-				.and_then(|body| serde_json::from_slice(&body).ok());
-			// Without a JSON reason the status tells them apart: a 403 knows the caller.
-			return Err(Failure::Refused(refusal.unwrap_or_else(|| Refusal {
-				reason: match status {
-					reqwest::StatusCode::FORBIDDEN => crate::refusal::Reason::Forbidden,
-					_ => crate::refusal::Reason::Refused,
-				},
-				..Default::default()
-			})));
+			let body = reply(response).await.ok().flatten().unwrap_or_default();
+			return Err(Failure::Refused(refused(status, &body)));
 		}
 		check(status)?;
 		// A reply over the bound is as unreadable as one that does not parse: asking again gets the same.
@@ -366,6 +355,27 @@ impl Server for Http {
 	async fn end(&self, request: &Request) -> crate::Result<()> {
 		let response = self.http.post(self.url.clone()).json(request).send().await?;
 		check(response.status()).map_err(Into::into)
+	}
+}
+
+/// Read a 401 or 403 body: the whole refusal, else its reason alone when its attribution
+/// does not parse, else the status, where a 403 knows the caller and a 401 does not.
+fn refused(status: reqwest::StatusCode, body: &[u8]) -> Refusal {
+	#[derive(serde::Deserialize)]
+	struct Reasoned {
+		reason: crate::refusal::Reason,
+	}
+	if let Ok(refusal) = serde_json::from_slice(body) {
+		return refusal;
+	}
+	let reason = match serde_json::from_slice::<Reasoned>(body) {
+		Ok(reasoned) => reasoned.reason,
+		Err(_) if status == reqwest::StatusCode::FORBIDDEN => crate::refusal::Reason::Forbidden,
+		Err(_) => crate::refusal::Reason::Refused,
+	};
+	Refusal {
+		reason,
+		..Default::default()
 	}
 }
 
@@ -1259,6 +1269,15 @@ mod tests {
 			};
 			assert_eq!(actual, expected, "{status}");
 		}
+		// Attribution that does not parse drops, keeping the explicit reason over the status.
+		let unattributed = server(Log::default(), |_| {
+			ResponseTemplate::new(403).set_body_json(serde_json::json!({"reason":"refused","tier":"a\"b"}))
+		})
+		.await;
+		let Error::Refused(actual) = client(&unattributed).connect(request()).await.unwrap_err() else {
+			panic!("expected refusal")
+		};
+		assert_eq!(actual, crate::Refusal::default());
 		let server = server(Log::default(), |_| {
 			ResponseTemplate::new(403)
 				.set_body_json(serde_json::json!({"reason":"future","root":"tenant","tier":"edge"}))
