@@ -196,20 +196,45 @@ pub(super) async fn refresh<S: ObjectStore>(store: &S, index: &Mutex<Index>, end
 	Ok(listed)
 }
 
-/// Drop the object starting at `missing`, which a read found gone, and with it every other
-/// object the store pruned, by listing the whole directory. Lists nothing when another read
-/// dropped it already. A listing that still holds it never adds it back.
-pub(super) async fn pruned<S: ObjectStore>(store: &S, index: &Mutex<Index>, missing: Start) -> Result<()> {
-	let (dir, from, through) = {
-		let mut index = index.lock().unwrap();
-		if index.objects.remove(&missing).is_none() {
-			return Ok(());
+/// Confirm that the object starting at `failed`, which a read failed on, is gone, and if so drop
+/// it and every other object the store pruned, by listing the whole directory. Returns whether
+/// it is gone; true without listing when another read dropped it already.
+///
+/// A store scoped to a prefix may refuse a read of a missing key rather than report it missing,
+/// and any read may fail for a while, so the failure itself proves nothing. Only a listing from
+/// the indexed object before it that ends without its key drops it; one that finds it stops
+/// there, keeping it for the next read without listing the whole track. A listing of the key
+/// itself would not do: some stores list under a prefix as a directory, finding nothing.
+pub(super) async fn pruned<S: ObjectStore>(store: &S, index: &Mutex<Index>, failed: Start) -> Result<bool> {
+	let (dir, offset, path) = {
+		let index = index.lock().unwrap();
+		let Some(path) = index.objects.get(&failed) else {
+			return Ok(true);
+		};
+		let offset = match index.objects.range(..failed).next_back() {
+			Some((_, before)) => before.clone(),
+			None => index.origin.clone(),
+		};
+		(index.dir.clone(), offset, path.clone())
+	};
+	// Object stores promise no listing order, so only the listing's end shows it gone.
+	let mut listing = store.list_with_offset(Some(&dir), &offset);
+	while let Some(meta) = listing.try_next().await? {
+		if meta.location == path {
+			return Ok(false);
 		}
-		(index.dir.clone(), index.origin.clone(), index.known)
+	}
+
+	let (from, through) = {
+		let mut index = index.lock().unwrap();
+		if index.objects.remove(&failed).is_none() {
+			return Ok(true);
+		}
+		(index.origin.clone(), index.known)
 	};
 	let listed = list(store, &dir, &from, false).await?;
 	index.lock().unwrap().reconcile(through, &listed.objects);
-	Ok(())
+	Ok(true)
 }
 
 /// List a track's directory after `cursor`, refusing anything the layout does not name, and
