@@ -20,8 +20,9 @@ mod psi;
 /// cache freely. Only a target: see [`governor`].
 const DEFAULT_HEADROOM: &str = "10%";
 
-/// How often the headroom governor re-samples system memory where no memory
-/// pressure trigger can wake it (any host but Linux with PSI).
+/// How often the headroom governor re-samples system memory where no memory pressure
+/// trigger watches this process's own cgroup (any host but Linux with PSI, or a cgroup
+/// it may not arm one on).
 const FALLBACK_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Bounds on the bytes charged into the pool between two governor samples, a quarter
@@ -61,8 +62,8 @@ pub struct Config {
 	///
 	/// Runs a background governor that re-sizes the cache as it grows (every
 	/// quarter of the headroom charged, between 1 MiB and 64 MiB) and, on Linux
-	/// with PSI, when memory pressure stalls this cgroup or the host; elsewhere it
-	/// also re-samples every five seconds. The cache soaks up idle memory but is the
+	/// with PSI, when memory pressure stalls this cgroup or the host; where it can't
+	/// arm a trigger on its own cgroup, it also re-samples every five seconds. The cache soaks up idle memory but is the
 	/// first thing reclaimed when the rest of the system needs it: a shrink evicts
 	/// idle groups at once. It is a target, not a guarantee: memory taken outside
 	/// the cache between samples can overshoot it, and the newest group of every

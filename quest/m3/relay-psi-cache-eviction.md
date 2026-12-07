@@ -12,7 +12,7 @@ Decided 2026-12-04 (maintainer, [review of moq-dev/moq#10391](https://github.com
 
 Decided 2026-12-06 (maintainer, [on moq-dev/moq#10871](https://github.com/moq-dev/moq/pull/10871#issuecomment-7469000886)):
 
-- ✅ [moq-dev/moq#10871](https://github.com/moq-dev/moq/pull/10871) lands the event-driven headroom governor (pool-growth step wakes, Linux PSI triggers, the 5 s timer only where no trigger arms) and prompt shrink eviction alone, and this quest is rewritten down to pins and the history floor (rejected: keeping everything in that PR, which held the governor on these API decisions).
+- ✅ [moq-dev/moq#10871](https://github.com/moq-dev/moq/pull/10871) lands the event-driven headroom governor (pool-growth step wakes, Linux PSI triggers, the 5 s timer wherever no trigger arms on the relay's own cgroup) and prompt shrink eviction alone, and this quest is rewritten down to pins and the history floor (rejected: keeping everything in that PR, which held the governor on these API decisions).
 - ✅ The pin handle is `track::Consumer::pin(groups: Range<u64>) -> Option<cache::Pin>`: one handle per segment's groups, unpinning on drop, lapsing after the track's retention, and `None` when the pin budget is full; a (broadcast, track, range) is what a cluster message can carry (rejected: `group::Consumer::pin() -> Option<cache::Pin>` per group, which needs one handle and one cluster message per group).
 - ✅ One new `[cache]` knob, `cache.pins`, a `Size` pin budget defaulting to "1%" of memory; the floor is fixed at min(5 s, retention) with no setting, charged to `live_edges`, which already bounds it per session (rejected: also a `cache.floor` duration, one more knob).
 - ✅ The Linux proof of the PSI wake stays a maintainer step (below) and does not hold that PR.

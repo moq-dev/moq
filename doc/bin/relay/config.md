@@ -378,7 +378,9 @@ With no settings, the relay targets 10% of system memory free (the cgroup limit
 when set). It checks again each time the cache grows by a quarter of the headroom
 (between 1 MiB and 64 MiB) and, on Linux with memory pressure stall information
 (PSI, unprivileged since kernel 6.5), whenever memory pressure stalls the relay's
-cgroup or the host; elsewhere it also checks every five seconds. A shrink evicts
+cgroup or the host. Where it can't watch its own cgroup's pressure (another OS, or a
+cgroup it may not write, such as under systemd's `ProtectControlGroups=yes`), it also
+checks every five seconds. A shrink evicts
 the stalest cached groups at once, even while publishers are idle. It is a
 target, not a hard bound: memory taken outside the cache between checks can
 overshoot it, and the newest group of every live track is kept
