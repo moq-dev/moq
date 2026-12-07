@@ -154,19 +154,19 @@ linux-raw-sys = { version = "0.12.1", features = ["ioctl"] }
 # `async` awaits the event channel instead of blocking a thread on it.
 mdns-sd = { version = "0.22", features = ["async"] }
 moq-archive = { version = "0.0.26", path = "rs/moq-archive" }
-moq-audio = { version = "0.22.0", path = "rs/moq-audio", default-features = false }
+moq-audio = { version = "0.22.1", path = "rs/moq-audio", default-features = false }
 moq-auth = { version = "0.22.0", path = "rs/moq-auth" }
 # default-features off: dependents opt into only the pieces they use, such as `cpu`.
 moq-crypto = { version = "0.22.0", path = "rs/moq-crypto", default-features = false }
-moq-hls = { version = "0.22.0", path = "rs/moq-hls", default-features = false }
+moq-hls = { version = "0.22.1", path = "rs/moq-hls", default-features = false }
 moq-json = { version = "0.22.0", path = "rs/moq-json" }
 moq-msf = { version = "0.22.0", path = "rs/moq-msf" }
-moq-mux = { version = "0.22.0", path = "rs/moq-mux" }
+moq-mux = { version = "0.22.1", path = "rs/moq-mux" }
 moq-net = { version = "0.22.0", path = "rs/moq-net" }
 moq-relay = { version = "0.22.0", path = "rs/moq-relay", default-features = false }
-moq-rtmp = { version = "0.22.0", path = "rs/moq-rtmp" }
-moq-rtsp = { version = "0.0.1", path = "rs/moq-rtsp" }
-moq-srt = { version = "0.22.0", path = "rs/moq-srt" }
+moq-rtmp = { version = "0.22.1", path = "rs/moq-rtmp" }
+moq-rtsp = { version = "0.0.2", path = "rs/moq-rtsp" }
+moq-srt = { version = "0.22.1", path = "rs/moq-srt" }
 moq-stats = { version = "0.22.0", path = "rs/moq-stats" }
 moq-tokio = { version = "0.22.0", path = "rs/moq-tokio", default-features = false }
 # Default features off on moq-transcode and moq-video so each workspace consumer
@@ -174,7 +174,7 @@ moq-tokio = { version = "0.22.0", path = "rs/moq-tokio", default-features = fals
 # each consumer forwards an `openh264` feature that release builds turn on.
 # NVIDIA and VAAPI dlopen their drivers and need nothing on the build host, so
 # the consumers that build video turn both on.
-moq-transcode = { version = "0.22.0", path = "rs/moq-transcode", default-features = false }
+moq-transcode = { version = "0.22.1", path = "rs/moq-transcode", default-features = false }
 # default-features off (the `quic` backend) so the consumer opts into the QUIC
 # stack the io_uring path compiles; cargo features are additive, so a default-on
 # backend could not be opted out of.
@@ -185,8 +185,8 @@ moq-uring = { version = "0.22.0", path = "rs/moq-uring", default-features = fals
 # whole device graph into every one of them. Codec features are independent of
 # that argument, so moq-ffi and libmoq opt NVIDIA and VAAPI back in (OpenH264
 # through their own `openh264` feature, which release builds enable).
-moq-video = { version = "0.22.0", path = "rs/moq-video", default-features = false }
-moq-webrtc = { version = "0.22.0", path = "rs/moq-webrtc" }
+moq-video = { version = "0.22.1", path = "rs/moq-video", default-features = false }
+moq-webrtc = { version = "0.22.1", path = "rs/moq-webrtc" }
 mp4-atom = "0.17.1"
 nix = { version = "0.32.0", features = ["net", "socket", "uio"] }
 num_enum = "0.7"

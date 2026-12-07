@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.1](https://github.com/moq-dev/moq/compare/libmoq-v0.22.0...libmoq-v0.22.1) - 2026-12-07
+
+### Other
+
+- updated the following local packages: moq-mux, moq-audio, moq-video
+
+## [0.22.0](https://github.com/moq-dev/moq/compare/libmoq-v0.6.28...libmoq-v0.22.0) - 2026-12-06
+
 ### Fixed
 
 - A video, audio, or raw track consumer of a rendition whose catalog names a sibling broadcast on a cold on-demand path follows the claim onto the job it started, instead of failing once the job announces.

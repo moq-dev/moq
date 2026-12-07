@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.1](https://github.com/moq-dev/moq/compare/moq-hls-v0.22.0...moq-hls-v0.22.1) - 2026-12-07
+
+### Other
+
+- updated the following local packages: moq-mux
+
+## [0.22.0](https://github.com/moq-dev/moq/compare/moq-hls-v0.5.25...moq-hls-v0.22.0) - 2026-12-06
+
 ### Fixed
 
 - The first master playlist request on a cold on-demand path serves the job the claim started instead of failing on the claim's broadcast. A `named` server refuses the job's minted identity without asking it for its catalog.

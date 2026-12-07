@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.1](https://github.com/moq-dev/moq/compare/moq-mux-v0.22.0...moq-mux-v0.22.1) - 2026-12-07
+
+### Fixed
+
+- *(mux)* seed the fuzz module from fixtures inside the crate
+
+## [0.22.0](https://github.com/moq-dev/moq/compare/moq-mux-v0.10.25...moq-mux-v0.22.0) - 2026-12-06
+
 ### Added
 
 - `Binding::subscribe` and `Binding::open` open a request on the bound broadcast and return the result with the broadcast that answered. Use them instead of `poll_broadcast` followed by `broadcast.track(name)`: on a path a cold on-demand claim answered through a session, they follow the claim onto the job that took the path over rather than failing `Unroutable` ([#10521](https://github.com/moq-dev/moq/issues/10521)). `subscribe` registers its track subscription at once, and `open` takes a closure on `&moq_net::broadcast::Consumer` returning a `kio::Task` for any other request (metadata, datagrams, fetches, or custom queries). Each returns an owned `kio::Pending` of a `binding::Open`, so dropping it releases the demand. `Binding` is now `Clone`.

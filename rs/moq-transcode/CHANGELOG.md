@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.1](https://github.com/moq-dev/moq/compare/moq-transcode-v0.22.0...moq-transcode-v0.22.1) - 2026-12-07
+
+### Other
+
+- updated the following local packages: moq-mux, moq-video
+
+## [0.22.0](https://github.com/moq-dev/moq/compare/moq-transcode-v0.1.25...moq-transcode-v0.22.0) - 2026-12-06
+
 ### Changed
 
 - [**breaking**] `Config` nests each codec's settings by role: `decoder` and `encoder` are `Decoder` and `Encoder`, each holding a `backend` and a `device`, replacing `decoder_device` and `encoder_device`.

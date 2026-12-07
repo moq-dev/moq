@@ -5,7 +5,7 @@ authors = ["Luke Curley"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.22.0"
+version = "0.22.1"
 edition = "2024"
 # gstreamer 0.25 needs 1.92, above the 1.91 workspace floor. moq-gst is a
 # plugin, not a library other crates build on, so the bump stays per-crate.
