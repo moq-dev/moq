@@ -699,6 +699,8 @@ fn route_port(role: crate::route::relay::Role) -> crate::route::relay::Port {
 		cost: 1,
 		priority: 0,
 		upstream: false,
+		local: false,
+		view_local: false,
 		role,
 	}
 }
@@ -755,7 +757,7 @@ impl RouteNode {
 		for i in 0..claims {
 			let path = Path::new(&format!("live/{i}")).unwrap();
 			let live = crate::route::relay::Change::Live(route_claim(0, 0));
-			node.own(false, (path, identity.clone()), live);
+			node.own(Default::default(), (path, identity.clone()), live);
 		}
 		let streams = (streams.iter().enumerate())
 			.map(|(i, prefix)| {
@@ -781,7 +783,7 @@ impl RouteNode {
 			false => crate::route::relay::Change::Ended,
 		};
 		let broadcast = (Path::new(path).unwrap(), self.identity.clone());
-		self.node.own(false, broadcast, change);
+		self.node.own(Default::default(), broadcast, change);
 	}
 
 	/// Take every output queued on the streams, returning how many there were.
