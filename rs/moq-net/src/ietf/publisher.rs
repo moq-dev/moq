@@ -16066,7 +16066,7 @@ mod serve_tests {
 			order: Order::Descending,
 		};
 		fetch
-			.answer(Admitted::new(gate, None, None, ranking), track, prepared, false, false)
+			.answer(Admitted::new(gate, None, ranking), track, prepared, false, false)
 			.unwrap();
 		let mut fetch = FetchServe::Open(fetch);
 		kio::wait(|waiter| fetch.poll(waiter)).await.unwrap();
