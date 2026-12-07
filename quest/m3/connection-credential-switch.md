@@ -42,10 +42,10 @@ refuses.
   first.
 - Keep in-band renewal as the path whenever the session carries it; this is
   the fallback when it cannot, by version or because the token rides the URL
-  (`urlAuth`, which needs a redial even on lite-07). Once
-  [the session credential quest](/quest/m3/ietf-session-credential.md) lands,
-  moq-transport renews in band too, by carrying the new credential on its next
-  request, leaving this fallback to lite-05/06 and `urlAuth`.
+  (`urlAuth`, which needs a redial even on lite-07). moq-transport renews in
+  band too ([moq-dev/moq#10865](https://github.com/moq-dev/moq/pull/10865)),
+  carrying the new credential on its next request and a REQUEST_UPDATE on each
+  live one, leaving this fallback to lite-05/06 and `urlAuth`.
 - Verify from a second client that the broadcast stays announced through the
   handover.
 
