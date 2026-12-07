@@ -190,6 +190,45 @@ fn presence_credit_counters_stay_off_the_wire_while_zero() {
 	assert_eq!(serde_json::from_value::<Presence>(output).unwrap(), presence);
 }
 
+/// `transmitted_bytes` round-trips, an older node's frame without it reads as unknown rather
+/// than zero, and a sum that mixes in an unknown stays unknown.
+#[test]
+fn presence_transmitted_bytes_tells_an_older_node_apart() {
+	let known = Presence {
+		transmitted_bytes: Some(5),
+		..Default::default()
+	};
+	let output = serde_json::to_value(known).unwrap();
+	assert_eq!(output["transmitted_bytes"], 5);
+	assert_eq!(serde_json::from_value::<Presence>(output).unwrap(), known);
+
+	let older: Presence = serde_json::from_str(r#"{"sessions_started":3}"#).unwrap();
+	assert_eq!(older.transmitted_bytes, None);
+	assert_eq!(Presence::default().transmitted_bytes, Some(0), "nothing counts as zero");
+
+	let mut sum = Presence::default();
+	sum.add(known);
+	assert_eq!(sum.transmitted_bytes, Some(5));
+	sum.add(older);
+	assert_eq!(sum.transmitted_bytes, None);
+}
+
+/// Payload counts as transmitted only on a context a wire counter reports, so a label that
+/// also serves requests, which have none, never reads their payload as missing overhead.
+#[test]
+fn transmitted_bytes_counts_only_beside_a_wire() {
+	let registry = test_stats();
+	let tier = registry.tier(Tier::default());
+	let request = tier.request(SessionInfo::new(crate::Path::from_static("root")));
+	request.egress(crate::Path::from_static("demo/bbb")).meter().bytes(7);
+	let session = tier.session(SessionInfo::new(crate::Path::from_static("root")));
+	let _wire = session.wire(crate::transport::Wire::new());
+	session.egress(crate::Path::from_static("demo/bbb")).meter().bytes(5);
+	let report = drain(&registry);
+	let row = report.sessions.iter().find(|row| row.label.as_str() == "root").unwrap();
+	assert_eq!((row.presence.sent_bytes, row.presence.transmitted_bytes), (12, Some(5)));
+}
+
 #[test]
 fn outcomes_survive_clones_tier_changes_and_pruning() {
 	let stats = test_stats();

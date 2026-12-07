@@ -2503,7 +2503,7 @@ fn a_taken_shed_drops_the_inflated_frames_a_reader_took() {
 	group.handle.shed_taken();
 	assert_eq!(plain.lock().base, 1, "only the frame its reader took went");
 	assert!(plain.bill.size() < billed, "the inflated frame was billed");
-	assert_eq!(plain.get(1).unwrap(), verbose(1), "an owed frame stayed");
+	assert_eq!(plain.get(1).unwrap().contiguous(0), verbose(1), "an owed frame stayed");
 
 	group.handle.state.read().pace.took(ends[3]);
 	group.handle.shed_taken();
@@ -2585,8 +2585,8 @@ fn a_taken_shed_leaves_the_frames_of_a_job_in_flight() {
 	group.handle.shed_taken();
 	assert_eq!(plain.lock().base, 2, "a frame the job needs went");
 	job.run(&stats::Meter::default());
-	assert_eq!(job.get(2).unwrap(), verbose(2));
-	assert_eq!(job.get(3).unwrap(), verbose(3));
+	assert_eq!(job.get(2).unwrap().contiguous(0), verbose(2));
+	assert_eq!(job.get(3).unwrap().contiguous(0), verbose(3));
 
 	drop(job);
 	group.handle.shed_taken();
@@ -2652,7 +2652,7 @@ fn reused_encoders_start_independent_group_streams() {
 			};
 			let slice = object.frame.payload.contiguous(0);
 			assert_eq!(slice, *expected, "reuse must emit a cold stream");
-			assert_eq!(decoder.frame(&slice, frame.len()).unwrap(), *frame);
+			assert_eq!(decoder.frame(&slice.into(), frame.len()).unwrap().contiguous(0), *frame);
 		}
 	}
 	concurrent
@@ -2745,8 +2745,9 @@ fn compressed_group_stores_slices_and_inflates_once() {
 		let size = object.inflated.expect("a stored slice carries its size");
 		assert_eq!(size, verbose(index).len() as u64);
 		let frame = decoder
-			.frame(&object.frame.payload.contiguous(0), size as usize)
-			.unwrap();
+			.frame(&object.frame.payload, size as usize)
+			.unwrap()
+			.contiguous(0);
 		assert_eq!(frame, verbose(index), "slice {index}");
 	}
 
@@ -2856,7 +2857,7 @@ fn inflation_is_shared_and_stops_at_release() {
 		stored + copy,
 		"the second reader inflates nothing"
 	);
-	assert_eq!(second.get(1).unwrap(), verbose(1));
+	assert_eq!(second.get(1).unwrap().contiguous(0), verbose(1));
 	assert_eq!(inflated(), plain, "each inflated byte counts once");
 
 	let group = write();
@@ -3201,6 +3202,28 @@ fn an_inflated_size_is_checked_on_open() {
 
 	let res = Info::from(0u64).produce_untimed().create_object(header(1));
 	assert!(matches!(res, Err(Error::ProtocolViolation)));
+}
+
+/// A slice is capped by the frame it declares, not by the plain cap: one as large as
+/// DEFLATE makes a frame at the cap opens, and one a byte past DEFLATE's bound of its
+/// declared size is refused before allocating.
+#[test]
+fn a_slice_is_capped_by_its_inflated_size() {
+	let header = |size, inflated| frame::Header {
+		info: untimed(size),
+		fields: None,
+		inflated: Some(inflated),
+	};
+	let pool = cache::Pool::unbounded();
+	let cap = flate::bound(MAX_CACHE_BYTES);
+	assert!(cap > MAX_CACHE_BYTES);
+	let opened = compressed_group(&pool).create_object(header(cap as usize, MAX_CACHE_BYTES));
+	assert!(opened.is_ok(), "a slice of a frame at the cap opens");
+
+	let res = compressed_group(&pool).create_object(header(flate::bound(1000) as usize + 1, 1000));
+	assert!(matches!(res, Err(Error::Stream(StreamError::FrameTooLarge))));
+	let res = compressed_group(&pool).create_object(header(flate::bound(1000) as usize, 1000));
+	assert!(res.is_ok(), "a slice at its bound opens");
 }
 
 /// A budget that gives up exactly when the test says so, waking the reads it judged as

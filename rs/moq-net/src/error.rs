@@ -196,7 +196,8 @@ pub enum StreamError {
 	#[error("frame too large")]
 	FrameTooLarge,
 
-	/// A group could not make room for a write, even by shedding its front, and was aborted.
+	/// A peer aborted a group it could not make room for. A group here always makes room
+	/// by shedding its front, since each frame's size is checked alone.
 	#[error("group too large")]
 	GroupTooLarge,
 

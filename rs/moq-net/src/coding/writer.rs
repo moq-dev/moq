@@ -73,6 +73,7 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 	fn ask(&mut self) {
 		if let (Some(billing), Some(stream)) = (&mut self.billing, &self.stream) {
 			billing.ask(stream, self.written, false);
+			billing.mark(stream, self.written);
 		}
 	}
 
@@ -384,6 +385,11 @@ impl<V> Writer<crate::transport::boxed::SendStream, V> {
 struct Billing<O> {
 	delivery: crate::stats::Delivery,
 	ack: Ack<O>,
+	/// An offset minted at the end of the newest write no ask covers while payload waited, with
+	/// the bytes the stream had taken then. [`Self::transmit`] asks about it or the newest ask,
+	/// never the stream's current offset, which a reset the session makes (a preemption) or a
+	/// lost connection shortens.
+	mark: Option<(O, u64)>,
 }
 
 /// What a [`Billing`] learned from the transport about acknowledgments.
@@ -404,6 +410,19 @@ impl<O> Billing<O> {
 		Self {
 			delivery: crate::stats::Delivery::new(meter),
 			ack: Ack::Asking(Default::default()),
+			mark: None,
+		}
+	}
+
+	/// Keep an offset at `written` for [`Self::transmit`] once `stream` took that much, while
+	/// payload it took waits to count as transmitted. An ask minted there already serves, and a
+	/// write ending outside every frame's payload, like a frame's header, adds nothing to count,
+	/// so only a write ending within a frame's payload mints one here.
+	fn mark<S: crate::transport::poll::SendStream<Offset = O>>(&mut self, stream: &S, written: u64) {
+		if matches!(&self.ack, Ack::Asking(asked) if asked.back().is_some_and(|&(_, at)| at == written)) {
+			self.mark = None;
+		} else if self.delivery.within(written) && self.delivery.untransmitted(written) {
+			self.mark = Some((stream.offset(), written));
 		}
 	}
 
@@ -426,8 +445,29 @@ impl<O> Billing<O> {
 		ask && asked.len() == 1
 	}
 
+	/// Count what `stream` put on the wire of the bytes it took through the newest mark as
+	/// transmitted. Checked before an acknowledgment can fail, since a reset keeps what went out.
+	///
+	/// The transport is asked nothing while no payload waits on it, since it may lock to answer.
+	fn transmit<S: crate::transport::poll::SendStream<Offset = O>>(&mut self, stream: &S) {
+		let asked = match &self.ack {
+			Ack::Asking(asked) => asked.back(),
+			Ack::Ended => None,
+		};
+		let newest = match (self.mark.as_ref(), asked) {
+			(Some(mark), Some(asked)) => Some(if mark.1 >= asked.1 { mark } else { asked }),
+			(mark, asked) => mark.or(asked),
+		};
+		if let Some((offset, through)) = newest
+			&& self.delivery.untransmitted(*through)
+		{
+			let unsent = stream.unsent(offset);
+			self.delivery.transmit(through.saturating_sub(unsent));
+		}
+	}
+
 	/// Bill what `stream` acknowledged of its `written` bytes, and register `waiter` for the
-	/// oldest offset still waiting.
+	/// oldest offset still waiting. Payload it transmitted counts as such meanwhile.
 	///
 	/// The transport is asked nothing while no frame waits, since it may lock to answer.
 	fn poll<S: crate::transport::poll::SendStream<Offset = O>>(
@@ -436,6 +476,7 @@ impl<O> Billing<O> {
 		written: u64,
 		waiter: &kio::Waiter,
 	) {
+		self.transmit(stream);
 		loop {
 			let Ack::Asking(asked) = &mut self.ack else {
 				return;
@@ -450,6 +491,12 @@ impl<O> Billing<O> {
 						asked.pop_front();
 					}
 					Poll::Ready(Err(_)) => {
+						// Keep the newest ask for what a reset still delivers afterwards.
+						if let Some(newest) = asked.pop_back()
+							&& self.mark.as_ref().is_none_or(|mark| mark.1 < newest.1)
+						{
+							self.mark = Some(newest);
+						}
 						self.ack = Ack::Ended;
 						break;
 					}

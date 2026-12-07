@@ -7494,6 +7494,10 @@ impl<T: crate::transport::poll::SendStream> crate::transport::poll::SendStream f
 		self.inner.lock().unwrap().stream.poll_acked(waiter, offset)
 	}
 
+	fn unsent(&self, offset: &Self::Offset) -> u64 {
+		self.inner.lock().unwrap().stream.unsent(offset)
+	}
+
 	fn poll_write(&mut self, waiter: &kio::Waiter, buf: &[u8]) -> Poll<Result<usize, Self::Error>> {
 		let inner = self.get_mut();
 		inner.follow(waiter);

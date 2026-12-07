@@ -12,6 +12,7 @@
 use bytes::Bytes;
 use flate2::{Compress, Decompress, FlushCompress, FlushDecompress, Status};
 
+use super::frame::{Payload, SEGMENT};
 use crate::{Error, Result};
 
 /// zlib's default level: a good size/speed balance for small, repetitive payloads.
@@ -86,6 +87,18 @@ impl Encoder {
 	}
 }
 
+/// The most bytes [`Encoder::frame`] or any zlib-family deflate yields for `len` plain bytes,
+/// at any level, window, and memory level, whatever the window already holds.
+///
+/// zlib's conservative `deflateBound` for non-default settings: fixed-Huffman blocks of 9-bit
+/// literals cost about 13%, more than the 127-byte stored blocks of `memLevel` 1. The constant
+/// covers the block headers and the sync flush, whose stripped marker only shrinks the slice.
+/// A receiver refuses a slice past the bound of its declared inflated size, which bounds a
+/// slice by the frame it carries rather than by a separate cap.
+pub(crate) const fn bound(len: u64) -> u64 {
+	len + (len >> 3) + (len >> 8) + (len >> 9) + 13
+}
+
 /// Inflates a group's slices back into frames, in order.
 pub(super) struct Decoder(Box<Decompress>);
 
@@ -97,58 +110,133 @@ impl Decoder {
 
 	/// Inflate the next frame's `slice`, which must produce exactly `size` bytes.
 	///
-	/// Output grows as it is produced and stops at `size`, so a slice that inflates past
-	/// its declaration costs no more than the declaration. [`Error::WrongSize`] if the
-	/// output differs from `size`, [`Error::MalformedTrack`] if the slice is not DEFLATE or
-	/// ends the stream, which a group never does.
-	pub(super) fn frame(&mut self, slice: &[u8], size: usize) -> Result<Bytes> {
+	/// Inflates as a stream into [`SEGMENT`] segments, allocating each only once output
+	/// reaches it, and fails the moment output passes `size`: a slice that inflates past its
+	/// declaration costs no more than the declaration, and one that falls short costs only
+	/// what it produced. [`Error::WrongSize`] if the output differs from `size`,
+	/// [`Error::MalformedTrack`] if the slice is not DEFLATE or ends the stream, which a group
+	/// never does.
+	pub(super) fn frame(&mut self, slice: &Payload, size: usize) -> Result<Payload> {
 		if slice.is_empty() {
 			return match size {
-				0 => Ok(Bytes::new()),
+				0 => Ok(Payload::default()),
 				_ => Err(Error::WrongSize),
 			};
 		}
 
-		let mut out = Vec::new();
-		let mut tmp = [0u8; CHUNK];
+		let mut out = Output::new(size);
+		let mut at = 0;
+		while at < slice.len() {
+			let chunk = slice.chunk_at(at);
+			at += chunk.len();
+			self.feed(&chunk, &mut out)?;
+		}
+		// The re-appended marker ends the frame and flushes its last bytes out of the
+		// inflate buffer.
+		self.feed(&SYNC_FLUSH_TAIL, &mut out)?;
+		out.finish()
+	}
 
-		// Feed the slice followed by the re-appended marker, which ends the frame and
-		// flushes its last bytes out of the inflate buffer.
-		for segment in [slice, &SYNC_FLUSH_TAIL] {
-			let mut input = segment;
-			loop {
-				let before_in = self.0.total_in();
-				let before_out = self.0.total_out();
-				let status = self
-					.0
-					.decompress(input, &mut tmp, FlushDecompress::Sync)
-					.map_err(|_| Error::MalformedTrack)?;
-				// A final block would let trailing bytes and every later frame go unread.
-				if matches!(status, Status::StreamEnd) {
-					return Err(Error::MalformedTrack);
-				}
-				let consumed = (self.0.total_in() - before_in) as usize;
-				let produced = (self.0.total_out() - before_out) as usize;
-				if out.len() + produced > size {
-					return Err(Error::WrongSize);
-				}
-				out.extend_from_slice(&tmp[..produced]);
-				input = &input[consumed..];
+	/// Inflate all of `input` into `out`, failing once output passes its declared size.
+	fn feed(&mut self, mut input: &[u8], out: &mut Output) -> Result<()> {
+		loop {
+			let before_in = self.0.total_in();
+			let before_out = self.0.total_out();
+			// Past the declared size, a one-byte probe shows whether any output is left
+			// without allocating for it.
+			let mut probe = [0u8; 1];
+			let dst = out.spare().unwrap_or(&mut probe);
+			let room = dst.len();
+			let status = self
+				.0
+				.decompress(input, dst, FlushDecompress::Sync)
+				.map_err(|_| Error::MalformedTrack)?;
+			// A final block would let trailing bytes and every later frame go unread.
+			if matches!(status, Status::StreamEnd) {
+				return Err(Error::MalformedTrack);
+			}
+			let consumed = (self.0.total_in() - before_in) as usize;
+			let produced = (self.0.total_out() - before_out) as usize;
+			out.advance(produced)?;
+			input = &input[consumed..];
 
-				if input.is_empty() && produced < tmp.len() {
-					break;
-				}
-				// No progress: the marker needed no further output.
-				if consumed == 0 && produced == 0 {
-					break;
-				}
+			// Room left over means the inflater has flushed everything this input yields.
+			if input.is_empty() && produced < room {
+				return Ok(());
+			}
+			// No progress: the marker needed no further output.
+			if consumed == 0 && produced == 0 {
+				return Ok(());
 			}
 		}
+	}
+}
 
-		if out.len() != size {
+/// A frame's inflated bytes as they are produced, in [`SEGMENT`] segments.
+struct Output {
+	// The declared size, which output never passes.
+	size: usize,
+	sealed: Vec<Bytes>,
+	// The segment being filled, allocated at its full length once output reaches it.
+	open: Vec<u8>,
+	// Bytes of `open` written.
+	filled: usize,
+}
+
+impl Output {
+	fn new(size: usize) -> Self {
+		Self {
+			size,
+			sealed: Vec::new(),
+			open: Vec::new(),
+			filled: 0,
+		}
+	}
+
+	/// Bytes written so far.
+	fn written(&self) -> usize {
+		self.sealed.len() * SEGMENT + self.filled
+	}
+
+	/// Room in the open segment, sealing a full one and opening the next, or none once every
+	/// declared byte is written.
+	fn spare(&mut self) -> Option<&mut [u8]> {
+		if self.filled == self.open.len() {
+			let written = self.written();
+			if written == self.size {
+				return None;
+			}
+			if self.filled > 0 {
+				self.sealed.push(Bytes::from(std::mem::take(&mut self.open)));
+				self.filled = 0;
+			}
+			self.open = vec![0; (self.size - written).min(SEGMENT)];
+		}
+		Some(&mut self.open[self.filled..])
+	}
+
+	/// Count `produced` bytes the inflater just wrote into [`Self::spare`], or into the probe
+	/// once nothing is spare.
+	fn advance(&mut self, produced: usize) -> Result<()> {
+		if produced == 0 {
+			return Ok(());
+		}
+		// Nothing was spare, so this is the probe: output past the declared size.
+		if self.filled == self.open.len() {
 			return Err(Error::WrongSize);
 		}
-		Ok(Bytes::from(out))
+		self.filled += produced;
+		Ok(())
+	}
+
+	fn finish(mut self) -> Result<Payload> {
+		if self.written() != self.size {
+			return Err(Error::WrongSize);
+		}
+		if self.filled > 0 {
+			self.sealed.push(Bytes::from(self.open));
+		}
+		Ok(Payload::from_segments(self.sealed))
 	}
 }
 
