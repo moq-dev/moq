@@ -8,7 +8,8 @@
 //! that X11 cannot reach is refused rather than handed to the portal.
 
 use kio::clock::Instant;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,11 +26,13 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 
 use super::channel::FrameChannel;
+use super::list::{self, Bounds, Screen};
 use super::pump::{self, Geometry};
 use super::settle::{Settle, Settled};
-use super::{Config, Display, Stream, Window};
-use crate::Error;
+use super::watch::{Pace, Publisher};
+use super::{Config, Desktop, Display, Icon, Stream, Watch, Window};
 use crate::frame::{I420, Surface};
+use crate::{Error, Size};
 
 const DEFAULT_FRAMERATE: u32 = 30;
 
@@ -43,77 +46,399 @@ fn selects_x11(selector: Option<&str>, wayland: bool) -> bool {
 	selector.is_some_and(|selector| selector.starts_with("x11:")) || !wayland
 }
 
-fn available() -> bool {
-	is_available(
-		std::env::var_os("WAYLAND_DISPLAY").is_some(),
-		std::env::var_os("DISPLAY").is_some(),
-	)
+/// Refuse to list on a Wayland session, even with XWayland running: the
+/// system picker owns windows and displays there, and XWayland's would pass
+/// for the whole desktop.
+pub(super) fn wayland_refused() -> Result<(), Error> {
+	refuse(std::env::var_os("WAYLAND_DISPLAY").is_some())
 }
 
-fn is_available(wayland: bool, x11: bool) -> bool {
-	x11 || !wayland
-}
-
-pub(super) fn displays() -> Result<Vec<Display>, Error> {
-	if !available() {
+fn refuse(wayland: bool) -> Result<(), Error> {
+	if wayland {
 		return Err(Error::Unsupported(
-			"listing displays on Wayland without XWayland; the desktop portal owns selection".to_string(),
+			"listing windows and displays on Wayland, where the system picker owns them; capture through Source::Portal"
+				.to_string(),
 		));
 	}
+	Ok(())
+}
+
+/// The atoms listing reads.
+struct Atoms {
+	client_list: u32,
+	client_list_stacking: u32,
+	name: u32,
+	utf8: u32,
+	icon: u32,
+	wm_state: u32,
+}
+
+impl Atoms {
+	fn intern(connection: &RustConnection) -> Result<Self, Error> {
+		Ok(Self {
+			client_list: intern(connection, b"_NET_CLIENT_LIST")?,
+			client_list_stacking: intern(connection, b"_NET_CLIENT_LIST_STACKING")?,
+			name: intern(connection, b"_NET_WM_NAME")?,
+			utf8: intern(connection, b"UTF8_STRING")?,
+			icon: intern(connection, b"_NET_WM_ICON")?,
+			wm_state: intern(connection, b"WM_STATE")?,
+		})
+	}
+}
+
+/// List the displays, windows, and apps.
+pub(super) fn desktop() -> Result<Desktop, Error> {
 	let (connection, screen) = connect()?;
 	let root = connection.setup().roots[screen].root;
-	let monitors = monitors(&connection, root)?;
-	Ok(monitors
-		.into_iter()
-		.enumerate()
-		.map(|(index, monitor)| Display {
-			id: format!("x11:{index}"),
-			name: monitor.name,
+	let atoms = Atoms::intern(&connection)?;
+	Ok(list(&connection, root, &atoms)?.0)
+}
+
+/// One listing, with every client window it looked at, listed or not.
+fn list(connection: &RustConnection, root: XWindow, atoms: &Atoms) -> Result<(Desktop, Clients), Error> {
+	let monitors = monitors(connection, root)?;
+	let ids: Vec<String> = monitors.iter().map(Monitor::id).collect();
+	let screens: Vec<Screen<'_>> = monitors
+		.iter()
+		.zip(&ids)
+		.map(|(monitor, id)| Screen {
+			id,
+			bounds: Bounds {
+				x: f64::from(monitor.x),
+				y: f64::from(monitor.y),
+				width: f64::from(monitor.width),
+				height: f64::from(monitor.height),
+			},
+			scale: 1.0,
+		})
+		.collect();
+	let clients = clients(connection, root, atoms)?;
+	let mut windows = Vec::new();
+	for &id in &clients.windows {
+		if let Some(window) = window(connection, root, atoms, id, &screens)? {
+			windows.push(window);
+		}
+	}
+	let apps = list::apps(&windows, |window| window.app.clone());
+	let displays = monitors
+		.iter()
+		.zip(ids)
+		.map(|(monitor, id)| Display {
+			id,
+			name: monitor.name.clone(),
 			width: monitor.width,
 			height: monitor.height,
 		})
-		.collect())
+		.collect();
+	Ok((
+		Desktop {
+			displays,
+			windows,
+			apps,
+		},
+		clients,
+	))
 }
 
-pub(super) fn windows() -> Result<Vec<Window>, Error> {
-	if !available() {
-		return Err(Error::Unsupported(
-			"listing windows on Wayland without XWayland; the desktop portal does not expose them".to_string(),
-		));
+/// The [`Window`] a client lists as, or `None` for one a picker should not
+/// offer: unmapped (minimized, or on another workspace), untitled, classless,
+/// empty, or gone.
+fn window(
+	connection: &RustConnection,
+	root: XWindow,
+	atoms: &Atoms,
+	id: XWindow,
+	screens: &[Screen<'_>],
+) -> Result<Option<Window>, Error> {
+	// A window can go between listing and asking; that is not a failure.
+	match connection.get_window_attributes(id).map_err(codec)?.reply() {
+		Ok(attributes) if attributes.map_state == MapState::VIEWABLE => {}
+		_ => return Ok(None),
 	}
+	let geometry = match connection.get_geometry(id).map_err(codec)?.reply() {
+		Ok(geometry) if geometry.width > 1 && geometry.height > 1 => geometry,
+		_ => return Ok(None),
+	};
+	let Ok(origin) = connection.translate_coordinates(id, root, 0, 0).map_err(codec)?.reply() else {
+		return Ok(None);
+	};
+	let title = title(connection, atoms, id).unwrap_or_default();
+	let app = class(connection, id).unwrap_or_default();
+	if title.is_empty() || app.is_empty() {
+		return Ok(None);
+	}
+	let bounds = Bounds {
+		x: f64::from(origin.dst_x),
+		y: f64::from(origin.dst_y),
+		width: f64::from(geometry.width),
+		height: f64::from(geometry.height),
+	};
+	Ok(Some(Window {
+		id: format!("x11:{id}"),
+		title,
+		app,
+		width: geometry.width.into(),
+		height: geometry.height.into(),
+		minimized: false,
+		placements: list::place(bounds, screens),
+	}))
+}
+
+fn title(connection: &RustConnection, atoms: &Atoms, window: XWindow) -> Option<String> {
+	property(connection, window, atoms.name, atoms.utf8)
+		.filter(|title| !title.is_empty())
+		.or_else(|| property(connection, window, AtomEnum::WM_NAME.into(), AtomEnum::STRING.into()))
+}
+
+/// A window's `WM_CLASS` class, the app identity on X11.
+fn class(connection: &RustConnection, window: XWindow) -> Option<String> {
+	property(connection, window, AtomEnum::WM_CLASS.into(), AtomEnum::STRING.into()).map(|value| wm_class(&value))
+}
+
+/// The most 32-bit units of `_NET_WM_ICON` read: 16 MiB, room for every size
+/// up to 1024 pixels square, so a window cannot make listing read without bound.
+const ICON_UNITS: u32 = 4 << 20;
+
+/// The icon an open window of the app sets, scaled to fit `size`.
+pub(super) fn icon(app: &str, size: u32) -> Result<Option<Icon>, Error> {
 	let (connection, screen) = connect()?;
 	let root = connection.setup().roots[screen].root;
-	let name_atom = intern(&connection, b"_NET_WM_NAME")?;
-	let utf8_atom = intern(&connection, b"UTF8_STRING")?;
-
-	let mut result = Vec::new();
-	for id in client_windows(&connection, root)? {
-		match connection.get_window_attributes(id).map_err(codec)?.reply() {
-			Ok(attributes) if attributes.map_state == MapState::VIEWABLE => {}
-			_ => continue,
-		}
-		let geometry = match connection.get_geometry(id).map_err(codec)?.reply() {
-			Ok(geometry) if geometry.width > 1 && geometry.height > 1 => geometry,
-			_ => continue,
-		};
-		let title = property(&connection, id, name_atom, utf8_atom)
-			.or_else(|| property(&connection, id, AtomEnum::WM_NAME.into(), AtomEnum::STRING.into()))
-			.unwrap_or_default();
-		if title.is_empty() {
+	let atoms = Atoms::intern(&connection)?;
+	let mut open = false;
+	for window in clients(&connection, root, &atoms)?.windows {
+		if class(&connection, window).as_deref() != Some(app) {
 			continue;
 		}
-		let app = property(&connection, id, AtomEnum::WM_CLASS.into(), AtomEnum::STRING.into())
-			.map(|value| wm_class(&value))
-			.unwrap_or_default();
-		result.push(Window {
-			id: format!("x11:{id}"),
-			title,
-			app,
-			width: geometry.width.into(),
-			height: geometry.height.into(),
-		});
+		open = true;
+		let Ok(reply) = connection
+			.get_property(false, window, atoms.icon, AtomEnum::CARDINAL, 0, ICON_UNITS)
+			.map_err(codec)?
+			.reply()
+		else {
+			continue;
+		};
+		let Some(data) = reply.value32() else { continue };
+		let data: Vec<u32> = data.collect();
+		if let Some((width, height, argb)) = best_icon(&data, size) {
+			let rgba: Vec<u8> = argb
+				.iter()
+				.flat_map(|pixel| {
+					let [alpha, red, green, blue] = pixel.to_be_bytes();
+					[red, green, blue, alpha]
+				})
+				.collect();
+			return Ok(Some(list::fit(width, height, &rgba, size)));
+		}
 	}
-	Ok(result)
+	if open {
+		Ok(None)
+	} else {
+		Err(Error::SourceUnavailable(format!("no open window of app {app:?}")))
+	}
+}
+
+/// The image among `_NET_WM_ICON`'s to scale to `size`: the smallest at
+/// least that large, else the largest. Each is a width, a height, and that
+/// many non-premultiplied ARGB pixels; a malformed one ends the list.
+fn best_icon(data: &[u32], size: u32) -> Option<(u32, u32, &[u32])> {
+	let mut images = Vec::new();
+	let mut rest = data;
+	while let [width, height, tail @ ..] = rest {
+		let Some(count) = (*width as usize).checked_mul(*height as usize) else {
+			break;
+		};
+		if count == 0 || count > tail.len() {
+			break;
+		}
+		images.push((*width, *height, &tail[..count]));
+		rest = &tail[count..];
+	}
+	let side = |image: &(u32, u32, &[u32])| image.0.max(image.1);
+	let larger = images
+		.iter()
+		.filter(|image| side(image) >= size)
+		.min_by_key(|image| side(image));
+	larger
+		.or_else(|| images.iter().max_by_key(|image| side(image)))
+		.copied()
+}
+
+/// Follow the desktop.
+pub(super) async fn watch() -> Result<Watch<Desktop>, Error> {
+	let (connection, screen) = super::blocking(connect).await?;
+	// SAFETY: the connection's socket stays open while it is borrowed here.
+	let server = unsafe { BorrowedFd::borrow_raw(connection.stream().as_raw_fd()) }
+		.try_clone_to_owned()
+		.map_err(codec)?;
+	let publisher = Arc::new(Publisher::new());
+	let (stop, stopped) = UnixStream::pair().map_err(codec)?;
+	let thread = std::thread::Builder::new()
+		.name("moq-x11-desktop".into())
+		.spawn({
+			let publisher = publisher.clone();
+			move || {
+				if let Err(error) = follow(&publisher, &stopped, connection, screen) {
+					publisher.fail(error);
+				}
+			}
+		})
+		.map_err(codec)?;
+	let follower = Follower {
+		stop: Some(stop),
+		server,
+		thread: Some(thread),
+	};
+	Watch::new(&publisher, Box::new(follower)).started().await
+}
+
+/// The desktop watch's thread, stopped by closing its end of a socket pair and
+/// joined on drop.
+struct Follower {
+	stop: Option<UnixStream>,
+	/// The thread's connection to the X server, shut down on drop so a reply
+	/// that never comes ends the thread too.
+	server: OwnedFd,
+	thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Follower {
+	fn drop(&mut self) {
+		drop(self.stop.take());
+		// SAFETY: `server` is a socket this owns; shutting it down ends any
+		// wait on it, including one in the thread, which reads it as gone.
+		unsafe { libc::shutdown(self.server.as_raw_fd(), libc::SHUT_RDWR) };
+		if let Some(thread) = self.thread.take() {
+			let _ = thread.join();
+		}
+	}
+}
+
+/// Run the desktop watch until `stop` closes: hear the client list, each
+/// client's title and geometry, and RandR's monitors change, and list again
+/// after each change, paced.
+fn follow(
+	publisher: &Publisher<Desktop>,
+	stop: &UnixStream,
+	connection: RustConnection,
+	screen: usize,
+) -> Result<(), Error> {
+	let root = connection.setup().roots[screen].root;
+	let atoms = Atoms::intern(&connection)?;
+	// The root reports its client list and, without a window manager, its
+	// children; with one, their frames moving, appearing, and going.
+	connection
+		.change_window_attributes(
+			root,
+			&ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE | EventMask::SUBSTRUCTURE_NOTIFY),
+		)
+		.map_err(source)?
+		.check()
+		.map_err(source)?;
+	select_randr(&connection, root)?;
+	// The events selected on each client and container, so a retitle is
+	// heard even for a window not yet listed.
+	let mut selected: std::collections::HashMap<XWindow, u32> = std::collections::HashMap::new();
+	let mut pace = Pace::default();
+	pace.changed();
+	loop {
+		while let Some(event) = connection.poll_for_event().map_err(gone)? {
+			if let Event::DestroyNotify(destroyed) = &event {
+				// The server may hand the id to a new window, which needs selecting.
+				selected.remove(&destroyed.window);
+			}
+			if relevant(&event, &atoms) {
+				pace.changed();
+			}
+		}
+		if pace.due(Instant::now()) {
+			let (desktop, clients) = list(&connection, root, &atoms)?;
+			let client = EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY;
+			// A container also reports the children mapped and unmapped in it.
+			let container = client | EventMask::SUBSTRUCTURE_NOTIFY;
+			let wanted = (clients.windows.iter().map(|&window| (window, client)))
+				.chain(clients.containers.iter().map(|&window| (window, container)));
+			for (window, mask) in wanted {
+				let had = selected.get(&window).copied().unwrap_or(0);
+				let mask = had | u32::from(mask);
+				if mask == had {
+					continue;
+				}
+				selected.insert(window, mask);
+				// Unchecked: a window gone by now reports an error event, ignored.
+				connection
+					.change_window_attributes(
+						window,
+						&ChangeWindowAttributesAux::new().event_mask(EventMask::from(mask)),
+					)
+					.map_err(gone)?;
+				// A change between reading the window and selecting its events
+				// went unheard, so list once more.
+				pace.changed();
+			}
+			connection.flush().map_err(gone)?;
+			publisher.publish(desktop);
+			// Listing may have read events off the socket; take them first.
+			continue;
+		}
+		let timeout = pace.timeout(Instant::now()).map_or(-1, |wait| {
+			// Round up, so a wait never ends just short of the deadline.
+			i32::try_from(wait.as_nanos().div_ceil(1_000_000)).unwrap_or(i32::MAX)
+		});
+		let mut fds = [
+			libc::pollfd {
+				fd: connection.stream().as_raw_fd(),
+				events: libc::POLLIN,
+				revents: 0,
+			},
+			libc::pollfd {
+				fd: stop.as_raw_fd(),
+				events: libc::POLLIN,
+				revents: 0,
+			},
+		];
+		// SAFETY: `fds` holds as many entries as it says, and outlives the call.
+		if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) } < 0 {
+			let error = std::io::Error::last_os_error();
+			if error.kind() != std::io::ErrorKind::Interrupted {
+				return Err(codec(error));
+			}
+		}
+		if fds[1].revents != 0 {
+			return Ok(());
+		}
+	}
+}
+
+/// Whether an event can change the listing. A property other than the client
+/// list, a title, a class, or `WM_STATE` (such as `_NET_WM_USER_TIME`, which
+/// changes on every keypress) cannot.
+fn relevant(event: &Event, atoms: &Atoms) -> bool {
+	match event {
+		Event::PropertyNotify(event) => {
+			let atom = event.atom;
+			[
+				atoms.client_list,
+				atoms.client_list_stacking,
+				atoms.name,
+				atoms.wm_state,
+			]
+			.contains(&atom)
+				|| atom == u32::from(AtomEnum::WM_NAME)
+				|| atom == u32::from(AtomEnum::WM_CLASS)
+		}
+		Event::MapNotify(_)
+		| Event::UnmapNotify(_)
+		| Event::DestroyNotify(_)
+		| Event::ConfigureNotify(_)
+		| Event::ReparentNotify(_)
+		| Event::RandrScreenChangeNotify(_)
+		| Event::RandrNotify(_) => true,
+		_ => false,
+	}
+}
+
+fn gone(error: impl std::fmt::Display) -> Error {
+	Error::SourceUnavailable(format!("the X server went away: {error}"))
 }
 
 pub(super) async fn open_display(config: &Config, selector: Option<&str>) -> Result<Stream, Error> {
@@ -125,8 +450,10 @@ pub(super) async fn open_display(config: &Config, selector: Option<&str>) -> Res
 			"{display} on Wayland; only XWayland `x11:` displays are capturable by id, and the system portal picker chooses Wayland screens"
 		)));
 	}
-	let selector = selector.map(|selector| parse_selector(selector, "x11:")).transpose()?;
-	open(config, Target::Display(selector)).await
+	// A display is named by its RandR monitor, which keeps its name whatever
+	// else is plugged in.
+	let name = selector.map(|selector| selector.strip_prefix("x11:").unwrap_or(selector).to_string());
+	open(config, Target::Display(name)).await
 }
 
 pub(super) async fn open_window(config: &Config, selector: &str) -> Result<Stream, Error> {
@@ -145,8 +472,8 @@ async fn open(config: &Config, target: Target) -> Result<Stream, Error> {
 		move || {
 			let capture = Capture::open(&config, target)?;
 			let geometry = Geometry {
-				width: capture.width,
-				height: capture.height,
+				width: capture.output.width,
+				height: capture.output.height,
 				framerate: Some(capture.framerate),
 				label: capture.name.clone(),
 			};
@@ -167,9 +494,10 @@ async fn open(config: &Config, target: Target) -> Result<Stream, Error> {
 	))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Target {
-	Display(Option<usize>),
+	/// A monitor by name, or the primary one.
+	Display(Option<String>),
 	Window(usize),
 }
 
@@ -180,6 +508,8 @@ struct Capture {
 	y: i16,
 	width: u32,
 	height: u32,
+	/// The size frames go out at: the size asked for, or the source's.
+	output: Size,
 	format: PixelFormat,
 	shm: Option<SharedMemory>,
 	rgb: Vec<u8>,
@@ -218,9 +548,10 @@ impl Capture {
 			Target::Display(selector) => {
 				watch_display(&connection, root)?;
 				let monitors = monitors(&connection, root)?;
-				let index = select_monitor(&monitors, selector).ok_or_else(|| match selector {
-					Some(index) => {
-						Error::SourceUnavailable(format!("no X11 display at index {index} ({} found)", monitors.len()))
+				let index = select_monitor(&monitors, selector.as_deref()).ok_or_else(|| match &selector {
+					Some(name) => {
+						let found: Vec<_> = monitors.iter().map(|monitor| monitor.name.as_str()).collect();
+						Error::SourceUnavailable(format!("no X11 display {name:?} (found: {})", found.join(", ")))
 					}
 					None => Error::SourceUnavailable("no X11 displays".to_string()),
 				})?;
@@ -233,10 +564,9 @@ impl Capture {
 					monitor.height,
 					root_depth,
 					root_visual,
-					format!("x11:{index}"),
+					monitor.id(),
 					Some(DisplayTarget {
 						selector,
-						index,
 						monitor: monitor.clone(),
 					}),
 				)
@@ -288,6 +618,7 @@ impl Capture {
 		if width == 0 || height == 0 {
 			return Err(Error::SourceUnavailable(format!("{name} has no capturable area")));
 		}
+		let output = picture(config, Size::new(width, height));
 		let format = PixelFormat::new(connection.setup(), depth, visual)?;
 		let shm = SharedMemory::open(connection.clone(), format.required_len(width, height)?)?;
 		tracing::debug!(source = %name, shared_memory = shm.is_some(), "X11 capture opened");
@@ -311,6 +642,7 @@ impl Capture {
 			y,
 			width,
 			height,
+			output,
 			format,
 			shm,
 			rgb: Vec::new(),
@@ -368,10 +700,13 @@ impl Capture {
 			let (x, y) = self.origin()?;
 			blend_cursor(&mut self.rgb, self.width, self.height, x, y, &cursor);
 		}
-		Ok(pump::Read::Frame(Surface::I420(I420::from_rgb(
-			&self.rgb,
-			crate::Size::new(self.width, self.height),
-		)?)))
+		let frame = I420::from_rgb(&self.rgb, Size::new(self.width, self.height))?;
+		let frame = if frame.size() == self.output {
+			frame
+		} else {
+			frame.resize(self.output)?
+		};
+		Ok(pump::Read::Frame(Surface::I420(frame)))
 	}
 
 	fn capture_image(&mut self, width: u16, height: u16) -> Result<(), Error> {
@@ -602,20 +937,18 @@ impl Drop for SharedMemory {
 }
 
 struct DisplayTarget {
-	selector: Option<usize>,
-	index: usize,
+	selector: Option<String>,
 	monitor: Monitor,
 }
 
 impl DisplayTarget {
+	/// Whether the selector still picks a monitor where the opened one was. A
+	/// monitor named outright keeps its name when others come and go, but the
+	/// primary may become another monitor.
 	fn matches(&self, monitors: &[Monitor]) -> bool {
-		let Some(index) = select_monitor(monitors, self.selector) else {
-			return false;
-		};
-		index == self.index
-			&& monitors
-				.get(index)
-				.is_some_and(|monitor| self.monitor.same_region(monitor))
+		select_monitor(monitors, self.selector.as_deref())
+			.and_then(|index| monitors.get(index))
+			.is_some_and(|monitor| self.monitor.same_region(monitor))
 	}
 }
 
@@ -630,6 +963,12 @@ struct Monitor {
 }
 
 impl Monitor {
+	/// The [`Display::id`]: RandR names each monitor after its output, such as
+	/// `DP-1`, unique on the screen.
+	fn id(&self) -> String {
+		format!("x11:{}", self.name)
+	}
+
 	fn same_region(&self, other: &Self) -> bool {
 		(self.x, self.y, self.width, self.height, &self.name)
 			== (other.x, other.y, other.width, other.height, &other.name)
@@ -668,21 +1007,34 @@ fn monitors(connection: &RustConnection, root: XWindow) -> Result<Vec<Monitor>, 
 		y: 0,
 		width: geometry.width.into(),
 		height: geometry.height.into(),
-		name: "X11 display".to_string(),
+		// What Xvfb's RandR names its one output.
+		name: "screen".to_string(),
 		primary: true,
 	}])
 }
 
-fn select_monitor(monitors: &[Monitor], selector: Option<usize>) -> Option<usize> {
-	selector
-		.filter(|index| *index < monitors.len())
-		.or_else(|| {
-			selector
-				.is_none()
-				.then(|| monitors.iter().position(|monitor| monitor.primary))
-				.flatten()
-		})
-		.or_else(|| selector.is_none().then_some(0).filter(|_| !monitors.is_empty()))
+/// The monitor `name` names, or with no name the primary one, else the first.
+fn select_monitor(monitors: &[Monitor], name: Option<&str>) -> Option<usize> {
+	match name {
+		Some(name) => monitors.iter().position(|monitor| monitor.name == name),
+		None => monitors
+			.iter()
+			.position(|monitor| monitor.primary)
+			.or_else(|| (!monitors.is_empty()).then_some(0)),
+	}
+}
+
+/// The size a capture of a `native`-sized source sends: the size asked for,
+/// where a missing side follows the source's aspect, rounded to even.
+fn picture(config: &Config, native: Size) -> Size {
+	let even = |value: f64| ((value / 2.0).round() as u32 * 2).max(2);
+	let aspect = f64::from(native.width) / f64::from(native.height.max(1));
+	match (config.width, config.height) {
+		(None, None) => native,
+		(Some(width), Some(height)) => Size::new(even(f64::from(width)), even(f64::from(height))),
+		(Some(width), None) => Size::new(even(f64::from(width)), even(f64::from(width) / aspect)),
+		(None, Some(height)) => Size::new(even(f64::from(height) * aspect), even(f64::from(height))),
+	}
 }
 
 impl Observed {
@@ -720,6 +1072,11 @@ fn watch_display(connection: &RustConnection, root: XWindow) -> Result<(), Error
 		.map_err(source)?
 		.check()
 		.map_err(source)?;
+	select_randr(connection, root)
+}
+
+/// Hear RandR's monitor changes on `root`, where the server has RandR.
+fn select_randr(connection: &RustConnection, root: XWindow) -> Result<(), Error> {
 	if connection
 		.extension_information(randr::X11_EXTENSION_NAME)
 		.map_err(source)?
@@ -746,36 +1103,92 @@ fn watch_display(connection: &RustConnection, root: XWindow) -> Result<(), Error
 	Ok(())
 }
 
-fn client_windows(connection: &RustConnection, root: XWindow) -> Result<Vec<XWindow>, Error> {
-	let clients_atom = intern(connection, b"_NET_CLIENT_LIST")?;
-	let clients = connection
-		.get_property(false, root, clients_atom, AtomEnum::WINDOW, 0, u32::MAX)
-		.map_err(codec)?
-		.reply()
-		.map_err(codec)?
-		.value32()
-		.map(|windows| windows.collect::<Vec<_>>())
-		.unwrap_or_default();
-	if !clients.is_empty() {
-		return Ok(clients);
-	}
+/// The client windows, and the windows looked inside to find them.
+#[derive(Default)]
+struct Clients {
+	/// Front to back.
+	windows: Vec<XWindow>,
+	/// Without the window manager's client lists: each window looked inside,
+	/// such as a frame, whose new children and `WM_STATE` the watch hears of.
+	containers: Vec<XWindow>,
+}
 
-	let mut windows = Vec::new();
-	let mut pending = connection
+/// The client windows, front to back: the window manager's stacking list
+/// reversed, else its client list, else the clients the root's children hold,
+/// top first.
+fn clients(connection: &RustConnection, root: XWindow, atoms: &Atoms) -> Result<Clients, Error> {
+	let read = |atom| -> Result<Vec<XWindow>, Error> {
+		Ok(connection
+			.get_property(false, root, atom, AtomEnum::WINDOW, 0, u32::MAX)
+			.map_err(codec)?
+			.reply()
+			.map_err(codec)?
+			.value32()
+			.map(|windows| windows.collect())
+			.unwrap_or_default())
+	};
+	let mut stacking = read(atoms.client_list_stacking)?;
+	if !stacking.is_empty() {
+		stacking.reverse();
+		return Ok(Clients {
+			windows: stacking,
+			containers: Vec::new(),
+		});
+	}
+	let windows = read(atoms.client_list)?;
+	if !windows.is_empty() {
+		return Ok(Clients {
+			windows,
+			containers: Vec::new(),
+		});
+	}
+	let mut children = connection
 		.query_tree(root)
 		.map_err(codec)?
 		.reply()
 		.map_err(codec)?
 		.children;
-	while let Some(window) = pending.pop() {
-		windows.push(window);
-		if let Ok(cookie) = connection.query_tree(window)
-			&& let Ok(tree) = cookie.reply()
-		{
-			pending.extend(tree.children);
-		}
+	children.reverse();
+	let mut clients = Clients::default();
+	for child in children {
+		held(connection, atoms, child, &mut clients)?;
 	}
-	Ok(windows)
+	Ok(clients)
+}
+
+/// Add the clients a top-level window holds, front to back: each window at or
+/// beneath it with `WM_STATE`, which a window manager sets on each client it
+/// manages, without looking inside a client. A window manager without the
+/// client lists frames each client in a window of its own, and may hold
+/// several frames in a virtual root. Holding none, as under no window
+/// manager, it is its own client.
+fn held(connection: &RustConnection, atoms: &Atoms, window: XWindow, clients: &mut Clients) -> Result<(), Error> {
+	// A window can go while this looks; it then holds nothing.
+	let managed = |window| -> Result<bool, Error> {
+		Ok(connection
+			.get_property(false, window, atoms.wm_state, AtomEnum::ANY, 0, 0)
+			.map_err(codec)?
+			.reply()
+			.is_ok_and(|reply| reply.type_ != u32::from(AtomEnum::NONE)))
+	};
+	let found = clients.windows.len();
+	let mut pending = vec![window];
+	while let Some(next) = pending.pop() {
+		if managed(next)? {
+			clients.windows.push(next);
+			continue;
+		}
+		clients.containers.push(next);
+		let Ok(tree) = connection.query_tree(next).map_err(codec)?.reply() else {
+			continue;
+		};
+		// Children come bottom first, and the stack hands back the last first.
+		pending.extend(tree.children);
+	}
+	if clients.windows.len() == found {
+		clients.windows.push(window);
+	}
+	Ok(())
 }
 
 fn blend_cursor(rgb: &mut [u8], width: u32, height: u32, origin_x: i32, origin_y: i32, cursor: &GetCursorImageReply) {
@@ -982,10 +1395,84 @@ mod tests {
 	}
 
 	#[test]
-	fn default_display_uses_primary_monitor() {
-		let monitors = [monitor(false), monitor(true), monitor(false)];
+	fn displays_open_by_name_and_default_to_the_primary_one() {
+		let mut monitors = [monitor(false), monitor(true), monitor(false)];
+		for (monitor, name) in monitors.iter_mut().zip(["DP-1", "eDP-1", "HDMI-1"]) {
+			monitor.name = name.to_string();
+		}
 		assert_eq!(select_monitor(&monitors, None), Some(1));
-		assert_eq!(select_monitor(&monitors, Some(0)), Some(0));
+		assert_eq!(select_monitor(&monitors, Some("HDMI-1")), Some(2));
+		assert_eq!(select_monitor(&monitors, Some("DP-2")), None);
+		// Unplugging the first keeps the name pointing at the same monitor.
+		assert_eq!(select_monitor(&monitors[1..], Some("HDMI-1")), Some(1));
+		assert_eq!(monitors[0].id(), "x11:DP-1");
+	}
+
+	#[test]
+	fn wayland_refuses_listing_even_with_xwayland() {
+		assert!(matches!(refuse(true), Err(Error::Unsupported(message)) if message.contains("Wayland")));
+		assert!(refuse(false).is_ok());
+	}
+
+	#[test]
+	fn a_picture_takes_the_asked_size_and_a_missing_side_follows_the_aspect() {
+		let native = Size::new(1920, 1080);
+		let config = |width, height| Config {
+			width,
+			height,
+			..Default::default()
+		};
+		assert_eq!(picture(&config(None, None), native), native);
+		assert_eq!(picture(&config(Some(320), Some(180)), native), Size::new(320, 180));
+		assert_eq!(picture(&config(Some(321), None), native), Size::new(322, 180));
+		assert_eq!(picture(&config(None, Some(90)), native), Size::new(160, 90));
+	}
+
+	#[test]
+	fn the_icon_nearest_above_the_asked_size_wins_and_bad_data_ends_the_list() {
+		let image = |side: u32| {
+			let mut data = vec![side, side];
+			data.extend(std::iter::repeat_n(side, (side * side) as usize));
+			data
+		};
+		let data = [image(16), image(48), image(32)].concat();
+		assert_eq!(best_icon(&data, 24).map(|icon| icon.0), Some(32));
+		assert_eq!(best_icon(&data, 48).map(|icon| icon.0), Some(48));
+		assert_eq!(best_icon(&data, 64).map(|icon| icon.0), Some(48), "else the largest");
+		// A size that overruns the data, or none at all, ends the list there.
+		let truncated = [image(16), vec![64, 64, 1, 2, 3], image(48)].concat();
+		assert_eq!(best_icon(&truncated, 48).map(|icon| icon.0), Some(16));
+		assert_eq!(best_icon(&[u32::MAX, u32::MAX], 16), None);
+		assert_eq!(best_icon(&[], 16), None);
+	}
+
+	#[test]
+	fn only_list_changes_wake_the_watch() {
+		let atoms = Atoms {
+			client_list: 1,
+			client_list_stacking: 2,
+			name: 3,
+			utf8: 4,
+			icon: 5,
+			wm_state: 6,
+		};
+		let property = |atom| {
+			Event::PropertyNotify(x11rb::protocol::xproto::PropertyNotifyEvent {
+				atom,
+				..Default::default()
+			})
+		};
+		for atom in [1, 2, 3, 6, AtomEnum::WM_NAME.into(), AtomEnum::WM_CLASS.into()] {
+			assert!(relevant(&property(atom), &atoms), "{atom}");
+		}
+		// `_NET_WM_USER_TIME` and the like change on every keypress.
+		assert!(!relevant(&property(99), &atoms));
+		assert!(
+			!relevant(&property(5), &atoms),
+			"an icon is fetched apart from the list"
+		);
+		assert!(relevant(&configure(7, 640, 480), &atoms));
+		assert!(!relevant(&Event::Unknown(Vec::new()), &atoms));
 	}
 
 	#[test]
@@ -993,7 +1480,6 @@ mod tests {
 		let initial = [monitor(true), monitor(false)];
 		let target = DisplayTarget {
 			selector: None,
-			index: 0,
 			monitor: initial[0].clone(),
 		};
 		assert!(target.matches(&initial));
@@ -1003,6 +1489,7 @@ mod tests {
 		assert!(!target.matches(&resized));
 
 		let mut primary_changed = initial;
+		primary_changed[1].name = "HDMI-1".to_string();
 		primary_changed[0].primary = false;
 		primary_changed[1].primary = true;
 		assert!(!target.matches(&primary_changed));
@@ -1027,8 +1514,7 @@ mod tests {
 	}
 
 	#[test]
-	fn xwayland_is_available_without_becoming_the_default() {
-		assert!(is_available(true, true));
+	fn xwayland_is_capturable_without_becoming_the_default() {
 		assert!(!selects_x11(None, true));
 		assert!(selects_x11(Some("x11:0"), true));
 		// A non-X11 id under Wayland is refused, never handed to the portal picker.
@@ -1313,6 +1799,455 @@ mod tests {
 			drawing.free_gc(black).unwrap().check().unwrap();
 			drawing.free_gc(white).unwrap().check().unwrap();
 			drawing.destroy_window(window).unwrap().check().unwrap();
+		}
+	}
+
+	/// Against a private X server with no window manager, as `just rs x11-list`
+	/// runs under Xvfb: windows are the root's children, placed where asked.
+	/// The tests share the server, so each keeps its windows apart from the
+	/// others', or a window on top would show in another's picture.
+	mod xvfb {
+		use x11rb::protocol::xproto::{ConfigureWindowAux, CreateWindowAux, PropMode, Rectangle, WindowClass};
+		use x11rb::wrapper::ConnectionExt as _;
+
+		use super::*;
+		use crate::capture::{Placement, Source};
+
+		struct Client {
+			connection: RustConnection,
+			screen: usize,
+			atoms: Atoms,
+		}
+
+		impl Client {
+			fn new() -> Self {
+				let (connection, screen) = connect().expect("an X server; run with just rs x11-list");
+				let atoms = Atoms::intern(&connection).unwrap();
+				Self {
+					connection,
+					screen,
+					atoms,
+				}
+			}
+
+			/// Open a window of `class` filled with `pixel`.
+			fn open(&self, class: &str, title: &str, at: Rectangle, pixel: u32) -> XWindow {
+				let root = self.connection.setup().roots[self.screen].root;
+				self.open_in(root, class, title, at, pixel)
+			}
+
+			fn root(&self) -> XWindow {
+				self.connection.setup().roots[self.screen].root
+			}
+
+			/// Open a client inside a frame in `parent`, as a window manager
+			/// without the EWMH client lists does: the frame, then the client.
+			fn framed(&self, parent: XWindow, class: &str, title: &str, at: Rectangle) -> (XWindow, XWindow) {
+				let frame = self.open_in(parent, "", "", at, 0);
+				let client = self.open_in(frame, class, title, inside(at), 0);
+				self.manage(client);
+				(frame, client)
+			}
+
+			/// Mark `window` a client the window manager manages.
+			fn manage(&self, window: XWindow) {
+				// `NormalState` and no icon window.
+				self.connection
+					.change_property32(
+						PropMode::REPLACE,
+						window,
+						self.atoms.wm_state,
+						self.atoms.wm_state,
+						&[1, 0],
+					)
+					.unwrap()
+					.check()
+					.unwrap();
+			}
+
+			fn open_in(&self, parent: XWindow, class: &str, title: &str, at: Rectangle, pixel: u32) -> XWindow {
+				let screen = &self.connection.setup().roots[self.screen];
+				let window = self.connection.generate_id().unwrap();
+				self.connection
+					.create_window(
+						screen.root_depth,
+						window,
+						parent,
+						at.x,
+						at.y,
+						at.width,
+						at.height,
+						0,
+						WindowClass::INPUT_OUTPUT,
+						screen.root_visual,
+						&CreateWindowAux::new().background_pixel(pixel),
+					)
+					.unwrap()
+					.check()
+					.unwrap();
+				let class = format!("{}\0{class}\0", class.to_lowercase());
+				self.connection
+					.change_property8(
+						PropMode::REPLACE,
+						window,
+						AtomEnum::WM_CLASS,
+						AtomEnum::STRING,
+						class.as_bytes(),
+					)
+					.unwrap();
+				self.retitle(window, title);
+				self.connection.map_window(window).unwrap().check().unwrap();
+				window
+			}
+
+			fn retitle(&self, window: XWindow, title: &str) {
+				self.connection
+					.change_property8(
+						PropMode::REPLACE,
+						window,
+						self.atoms.name,
+						self.atoms.utf8,
+						title.as_bytes(),
+					)
+					.unwrap()
+					.check()
+					.unwrap();
+			}
+
+			/// Set a square icon of one ARGB color.
+			fn icon(&self, window: XWindow, side: u32, argb: u32) {
+				let mut data = vec![side, side];
+				data.extend(std::iter::repeat_n(argb, (side * side) as usize));
+				self.connection
+					.change_property32(PropMode::REPLACE, window, self.atoms.icon, AtomEnum::CARDINAL, &data)
+					.unwrap()
+					.check()
+					.unwrap();
+			}
+
+			fn move_to(&self, window: XWindow, x: i32, y: i32) {
+				self.connection
+					.configure_window(window, &ConfigureWindowAux::new().x(x).y(y))
+					.unwrap()
+					.check()
+					.unwrap();
+			}
+
+			fn close(&self, window: XWindow) {
+				self.connection.destroy_window(window).unwrap().check().unwrap();
+			}
+		}
+
+		/// Where a frame at `at` holds its client: below a 20-pixel title bar.
+		fn inside(at: Rectangle) -> Rectangle {
+			Rectangle {
+				x: 0,
+				y: 20,
+				width: at.width,
+				height: at.height - 20,
+			}
+		}
+
+		fn listed(desktop: &Desktop, window: XWindow) -> Option<&Window> {
+			let id = format!("x11:{window}");
+			desktop.windows.iter().find(|listed| listed.id == id)
+		}
+
+		/// Wait for a list `check` accepts, failing after ten seconds.
+		async fn until(watch: &mut Watch<Desktop>, what: &str, check: impl Fn(&Desktop) -> bool) -> Desktop {
+			let deadline = Instant::now().saturating_add(Duration::from_secs(10));
+			loop {
+				let left = deadline.saturating_duration_since(Instant::now());
+				let desktop = kio::clock::timeout(left, watch.next())
+					.await
+					.unwrap_or_else(|_| panic!("the watch never saw {what}"))
+					.unwrap();
+				if check(&desktop) {
+					return desktop;
+				}
+			}
+		}
+
+		#[test]
+		#[ignore = "needs an X server without a window manager; run with just rs x11-list (also run in the X11 lane)"]
+		fn xvfb_lists_two_windows_of_one_class_as_one_app_with_its_icon() {
+			let client = Client::new();
+			let first = client.open(
+				"MoqList",
+				"first",
+				Rectangle {
+					x: 700,
+					y: 20,
+					width: 320,
+					height: 240,
+				},
+				0,
+			);
+			let second = client.open(
+				"MoqList",
+				"second",
+				Rectangle {
+					x: 1100,
+					y: 300,
+					width: 200,
+					height: 100,
+				},
+				0,
+			);
+			for window in [first, second] {
+				client.icon(window, 16, 0xffff_0000);
+			}
+			let desktop = desktop().unwrap();
+			let (one, two) = (listed(&desktop, first).unwrap(), listed(&desktop, second).unwrap());
+			assert_eq!((one.app.as_str(), two.app.as_str()), ("MoqList", "MoqList"));
+			let apps: Vec<_> = desktop.apps.iter().filter(|app| app.id == "MoqList").collect();
+			assert_eq!(apps.len(), 1, "two windows of one class list one app");
+			assert_eq!(apps[0].name, "MoqList");
+			assert!(apps[0].source().is_none(), "app capture is macOS-only");
+			let display = &desktop.displays[0];
+			assert_eq!((display.width, display.height), (1920, 1080));
+			assert_eq!(
+				one.placements,
+				[Placement {
+					display: display.id.clone(),
+					x: 700,
+					y: 20,
+					width: 320,
+					height: 240,
+				}]
+			);
+			// The display opens by the id it lists under.
+			let mut monitors =
+				monitors(&client.connection, client.connection.setup().roots[client.screen].root).unwrap();
+			assert_eq!(monitors.remove(0).id(), display.id);
+
+			for size in [16, 32] {
+				let icon = icon("MoqList", size).unwrap().expect("the windows' icon");
+				assert_eq!((icon.width, icon.height), (size, size));
+				assert!(
+					icon.rgba
+						.as_chunks::<4>()
+						.0
+						.iter()
+						.all(|pixel| *pixel == [255, 0, 0, 255])
+				);
+			}
+			client.close(first);
+			assert!(icon("MoqList", 16).unwrap().is_some(), "the other window still has it");
+			client.close(second);
+			assert!(matches!(icon("MoqList", 16), Err(Error::SourceUnavailable(_))));
+		}
+
+		#[test]
+		#[ignore = "needs an X server without a window manager; run with just rs x11-list (also run in the X11 lane)"]
+		fn xvfb_lists_the_clients_inside_frames_and_a_virtual_root() {
+			let client = Client::new();
+			let (frame, window) = client.framed(
+				client.root(),
+				"MoqFramed",
+				"framed",
+				Rectangle {
+					x: 300,
+					y: 600,
+					width: 300,
+					height: 220,
+				},
+			);
+			// A virtual root holds a frame per client.
+			let at = |x| Rectangle {
+				x,
+				y: 0,
+				width: 300,
+				height: 220,
+			};
+			let virtual_root = client.open_in(
+				client.root(),
+				"",
+				"",
+				Rectangle {
+					x: 700,
+					y: 830,
+					width: 700,
+					height: 240,
+				},
+				0,
+			);
+			let (_, left) = client.framed(virtual_root, "MoqVirtual", "left", at(0));
+			let (_, right) = client.framed(virtual_root, "MoqVirtual", "right", at(350));
+			let desktop = desktop().unwrap();
+			assert!(
+				listed(&desktop, frame).is_none(),
+				"the frame is not a window of its own"
+			);
+			let framed = listed(&desktop, window).expect("the client inside the frame");
+			assert_eq!((framed.app.as_str(), framed.title.as_str()), ("MoqFramed", "framed"));
+			assert_eq!(
+				framed.placements.first().map(|at| (at.x, at.y, at.width, at.height)),
+				Some((300, 620, 300, 200))
+			);
+			let titles = [left, right].map(|window| listed(&desktop, window).map(|listed| listed.title.as_str()));
+			assert_eq!(
+				titles,
+				[Some("left"), Some("right")],
+				"both clients in the virtual root"
+			);
+			client.close(frame);
+			client.close(virtual_root);
+		}
+
+		#[tokio::test]
+		#[ignore = "needs an X server without a window manager; run with just rs x11-list (also run in the X11 lane)"]
+		async fn xvfb_watch_hears_a_client_managed_inside_an_open_frame() {
+			kio::clock::host_time();
+			let client = Client::new();
+			let at = Rectangle {
+				x: 20,
+				y: 830,
+				width: 300,
+				height: 220,
+			};
+			let frame = client.open_in(client.root(), "", "", at, 0);
+			let mut watch = watch().await.unwrap();
+			watch.next().await.unwrap();
+			// The listing that follows the first selections comes within a
+			// pace; past it, only the frame's own events can report the client.
+			kio::clock::sleep(crate::capture::watch::PACE * 3).await;
+			// The window manager maps the client into its frame, then marks it
+			// managed, with nothing on the root to hear.
+			let window = client.open_in(frame, "MoqManaged", "managed", inside(at), 0);
+			client.manage(window);
+			until(&mut watch, "the managed client", |desktop| {
+				listed(desktop, window).is_some()
+			})
+			.await;
+			client.close(frame);
+			until(&mut watch, "the frame close", |desktop| {
+				listed(desktop, window).is_none()
+			})
+			.await;
+		}
+
+		#[tokio::test]
+		#[ignore = "needs an X server without a window manager; run with just rs x11-list (also run in the X11 lane)"]
+		async fn xvfb_a_window_of_one_color_pictures_in_that_color_at_the_asked_size() {
+			kio::clock::host_time();
+			let client = Client::new();
+			let green = 0x0000_c800;
+			let window = client.open(
+				"MoqPicture",
+				"picture",
+				Rectangle {
+					x: 0,
+					y: 0,
+					width: 640,
+					height: 480,
+				},
+				green,
+			);
+			let config = Config {
+				source: Source::Window(format!("x11:{window}")),
+				width: Some(160),
+				height: Some(120),
+				framerate: Some(crate::FrameRate::integer(2)),
+				cursor: crate::capture::Cursor::Hidden,
+				..Default::default()
+			};
+			let mut stream = open_window(&config, &format!("x11:{window}")).await.unwrap();
+			let frame = stream.read().await.unwrap().expect("a picture");
+			let size = Size::new(160, 120);
+			let Surface::I420(picture) = &frame.surface else {
+				panic!("X11 pictures are CPU pixels");
+			};
+			assert_eq!(picture.size(), size);
+			let expected = I420::from_rgb(&[0, 200, 0].repeat(160 * 120), size).unwrap();
+			let off = picture
+				.data()
+				.iter()
+				.zip(expected.data())
+				.filter(|(got, want)| got.abs_diff(**want) > 2)
+				.count();
+			assert_eq!(off, 0, "every sample is the window's color");
+			drop(stream);
+			client.close(window);
+		}
+
+		/// This process's CPU time, user plus system.
+		fn cpu() -> Duration {
+			let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+			// SAFETY: `usage` is writable and RUSAGE_SELF is valid.
+			assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) }, 0);
+			// SAFETY: getrusage filled it.
+			let usage = unsafe { usage.assume_init() };
+			let time = |t: libc::timeval| Duration::new(t.tv_sec as u64, t.tv_usec as u32 * 1000);
+			time(usage.ru_utime) + time(usage.ru_stime)
+		}
+
+		#[tokio::test]
+		#[ignore = "measures for five seconds; run with just rs x11-picture-cost"]
+		async fn xvfb_picture_cost() {
+			kio::clock::host_time();
+			let config = Config {
+				width: Some(320),
+				height: Some(180),
+				framerate: Some(crate::FrameRate::integer(1)),
+				cursor: crate::capture::Cursor::Hidden,
+				..Default::default()
+			};
+			let mut stream = open_display(&config, None).await.unwrap();
+			// The first frame comes at open; time the steady ones after it.
+			stream.read().await.unwrap().expect("a picture");
+			let start = (Instant::now(), cpu());
+			let mut frames = 0;
+			while Instant::now().saturating_duration_since(start.0) < Duration::from_secs(5) {
+				let frame = stream.read().await.unwrap().expect("a picture");
+				assert_eq!(frame.size(), Size::new(320, 180));
+				frames += 1;
+			}
+			let elapsed = Instant::now().saturating_duration_since(start.0);
+			let share = (cpu() - start.1).as_secs_f64() / elapsed.as_secs_f64();
+			eprintln!(
+				"X11 1920x1080 display picture at 320x180, 1 fps: {frames} frames, {:.2}% of a core",
+				share * 100.0
+			);
+		}
+
+		#[tokio::test]
+		#[ignore = "needs an X server without a window manager; run with just rs x11-list (also run in the X11 lane)"]
+		async fn xvfb_watch_sees_a_window_open_retitle_move_and_close() {
+			kio::clock::host_time();
+			let client = Client::new();
+			let mut watch = watch().await.unwrap();
+			let start = watch.next().await.unwrap();
+			let window = client.open(
+				"MoqWatch",
+				"opened",
+				Rectangle {
+					x: 1300,
+					y: 50,
+					width: 300,
+					height: 200,
+				},
+				0,
+			);
+			assert!(listed(&start, window).is_none());
+			until(&mut watch, "the window open", |desktop| {
+				listed(desktop, window).is_some()
+			})
+			.await;
+			client.retitle(window, "retitled");
+			until(&mut watch, "the retitle", |desktop| {
+				listed(desktop, window).is_some_and(|listed| listed.title == "retitled")
+			})
+			.await;
+			client.move_to(window, 1500, 700);
+			until(&mut watch, "the move", |desktop| {
+				listed(desktop, window)
+					.and_then(|listed| listed.placements.first())
+					.is_some_and(|placement| (placement.x, placement.y) == (1500, 700))
+			})
+			.await;
+			client.close(window);
+			until(&mut watch, "the close", |desktop| listed(desktop, window).is_none()).await;
 		}
 	}
 

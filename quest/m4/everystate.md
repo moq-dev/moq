@@ -85,5 +85,4 @@ Public API: none. Wire: none.
 ## Related
 
 - [Prove core implicit invariants and retire Rust TLA+ models](/quest/m3/formal-invariants/README.md) - shrinks the Rust config set this quest moves
-- [moq's model checks run on kla](/quest/m3/formal-invariants/kla.md) - the Rust checker replacing the Rust TLA+ models
 - [mattzcarey/everystate#63](https://github.com/mattzcarey/everystate/issues/63) - longer liveness counterexamples than TLC (not blocking)
