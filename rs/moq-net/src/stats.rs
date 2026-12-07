@@ -2338,6 +2338,15 @@ impl Delivery {
 		self.meter.delivered(bytes);
 	}
 
+	/// Whether stream offset `written` falls strictly within a waiting frame's payload.
+	pub(crate) fn within(&self, written: u64) -> bool {
+		self.frames
+			.iter()
+			.rev()
+			.find(|&&(start, ..)| start < written)
+			.is_some_and(|&(_, end, _)| end > written)
+	}
+
 	/// Whether a frame's payload the stream took before offset `written` has yet to count as
 	/// transmitted.
 	pub(crate) fn untransmitted(&self, written: u64) -> bool {

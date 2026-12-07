@@ -415,12 +415,13 @@ impl<O> Billing<O> {
 	}
 
 	/// Keep an offset at `written` for [`Self::transmit`] once `stream` took that much, while
-	/// payload it took waits to count as transmitted. An ask minted there already serves, so
-	/// only a write within a frame mints one here.
+	/// payload it took waits to count as transmitted. An ask minted there already serves, and a
+	/// write ending outside every frame's payload, like a frame's header, adds nothing to count,
+	/// so only a write ending within a frame's payload mints one here.
 	fn mark<S: crate::transport::poll::SendStream<Offset = O>>(&mut self, stream: &S, written: u64) {
 		if matches!(&self.ack, Ack::Asking(asked) if asked.back().is_some_and(|&(_, at)| at == written)) {
 			self.mark = None;
-		} else if self.delivery.untransmitted(written) {
+		} else if self.delivery.within(written) && self.delivery.untransmitted(written) {
 			self.mark = Some((stream.offset(), written));
 		}
 	}
@@ -716,6 +717,7 @@ mod tests {
 		unsupported: bool,
 		reset: bool,
 		waits: usize,
+		offsets: usize,
 	}
 
 	impl Acking {
@@ -745,6 +747,11 @@ mod tests {
 		fn waits(&self) -> usize {
 			std::mem::take(&mut self.0.lock().unwrap().waits)
 		}
+
+		/// The offsets minted since last asked, each a transport query.
+		fn offsets(&self) -> usize {
+			std::mem::take(&mut self.0.lock().unwrap().offsets)
+		}
 	}
 
 	impl crate::transport::poll::SendStream for Acking {
@@ -753,7 +760,9 @@ mod tests {
 		type Offset = u64;
 
 		fn offset(&self) -> u64 {
-			self.0.lock().unwrap().written
+			let mut state = self.0.lock().unwrap();
+			state.offsets += 1;
+			state.written
 		}
 
 		fn poll_acked(&self, _: &kio::Waiter, offset: &u64) -> Poll<Result<(), Self::Error>> {
@@ -1018,6 +1027,34 @@ mod tests {
 		writer.poll_settle(&kio::Waiter::noop());
 		let presence = readout();
 		assert_eq!((presence.sent_bytes, presence.transmitted_bytes), (0, Some(130)));
+	}
+
+	/// A frame's header flushed apart from its payload mints no offset: only the write ending
+	/// the frame does, and a write ending mid-payload, which a reset may cut.
+	#[test]
+	fn egress_mints_no_offset_for_a_header() {
+		let stream = Acking::default();
+		let (mut writer, readout, _session) = session_billing(&stream);
+		let waiter = &kio::Waiter::noop();
+		write_frame(&mut writer, 100, 100);
+		stream.offsets();
+
+		writer.buffer_varint(100).unwrap();
+		writer.frame(100);
+		assert!(writer.poll_flush(waiter).is_ready());
+		assert_eq!(stream.offsets(), 0, "the header alone");
+
+		writer.buffer_raw(&[b'x'; 40]);
+		assert!(writer.poll_flush(waiter).is_ready());
+		assert_eq!(stream.offsets(), 1, "the write within the payload");
+
+		writer.buffer_raw(&[b'x'; 60]);
+		assert!(writer.poll_flush(waiter).is_ready());
+		assert_eq!(stream.offsets(), 1, "the write ending the frame");
+
+		stream.send(1 + 2 * 102);
+		writer.poll_settle(waiter);
+		assert_eq!(readout().transmitted_bytes, Some(200));
 	}
 
 	/// A transport that cannot see transmissions counts the payload the stream took as sent.
