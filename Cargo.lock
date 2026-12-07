@@ -5065,6 +5065,7 @@ dependencies = [
  "linux-raw-sys 0.12.1",
  "moq-mux",
  "moq-net",
+ "naga",
  "ndk",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -10454,6 +10455,7 @@ name = "workspace-hack"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arrayvec",
  "base64 0.23.1",
  "bitflags 2.13.2",
  "block2 0.6.2",
@@ -10508,6 +10510,8 @@ dependencies = [
  "md-5 0.11.0",
  "memchr",
  "mio",
+ "naga",
+ "naga-types",
  "nom 7.1.3",
  "nom 8.0.0",
  "num-bigint",

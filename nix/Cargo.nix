@@ -18395,19 +18395,12 @@ rec {
           {
             name = "windows";
             packageId = "windows";
-            optional = true;
             target = { target, features }: ("windows" == target."os" or null);
             features = [
               "Win32_Foundation"
-              "Win32_Media_Audio"
-              "Win32_Security"
-              "Win32_Storage_Packaging_Appx"
+              "Win32_Media_MediaFoundation"
               "Win32_System_Com"
-              "Win32_System_Com_StructuredStorage"
-              "Win32_System_Diagnostics_ToolHelp"
-              "Win32_System_Performance"
-              "Win32_System_Threading"
-              "Win32_System_Variant"
+              "Win32_System_LibraryLoader"
             ];
           }
           {
@@ -18475,7 +18468,15 @@ rec {
             "dep:objc2-core-media"
             "dep:objc2-foundation"
             "dep:objc2-screen-capture-kit"
-            "dep:windows"
+            "windows/Win32_Media_Audio"
+            "windows/Win32_Security"
+            "windows/Win32_Storage_Packaging_Appx"
+            "windows/Win32_System_Com"
+            "windows/Win32_System_Com_StructuredStorage"
+            "windows/Win32_System_Diagnostics_ToolHelp"
+            "windows/Win32_System_Performance"
+            "windows/Win32_System_Threading"
+            "windows/Win32_System_Variant"
             "dep:windows-core"
           ];
           "pipewire" = [ "cpal?/pipewire" ];
@@ -22584,6 +22585,7 @@ rec {
             name = "bytemuck";
             packageId = "bytemuck";
             optional = true;
+            features = [ "derive" ];
           }
           {
             name = "bytes";
@@ -22681,6 +22683,16 @@ rec {
           {
             name = "moq-net";
             packageId = "moq-net";
+          }
+          {
+            name = "naga";
+            packageId = "naga";
+            optional = true;
+            target = { target, features }: ("linux" == target."os" or null);
+            features = [
+              "wgsl-in"
+              "spv-out"
+            ];
           }
           {
             name = "ndk";
@@ -22948,6 +22960,7 @@ rec {
             "nvidia"
             "v4l2"
             "vaapi"
+            "vulkan-video"
           ];
           "mediacodec" = [ "dep:ndk" ];
           "nvidia" = [
@@ -22977,6 +22990,11 @@ rec {
           "v4l2" = [ "dep:kodecs-v4l" ];
           "vaapi" = [ "dep:kodecs-vaapi" ];
           "vpx" = [ "dep:libvpx-native-sys" ];
+          "vulkan-video" = [
+            "dep:ash"
+            "dep:bytemuck"
+            "dep:naga"
+          ];
         };
         resolvedDefaultFeatures = [
           "capture"
@@ -22989,6 +23007,7 @@ rec {
           "v4l2"
           "vaapi"
           "vpx"
+          "vulkan-video"
         ];
       };
       "moq-webrtc" = rec {
@@ -61421,6 +61440,16 @@ rec {
             features = [ "backtrace" ];
           }
           {
+            name = "arrayvec";
+            packageId = "arrayvec";
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+          }
+          {
+            name = "arrayvec";
+            packageId = "arrayvec";
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+          }
+          {
             name = "base64";
             packageId = "base64 0.23.1";
           }
@@ -61974,6 +62003,42 @@ rec {
               "net"
               "os-ext"
             ];
+          }
+          {
+            name = "naga";
+            packageId = "naga";
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [
+              "glsl-out"
+              "hlsl-out"
+              "spv-out"
+              "wgsl-in"
+            ];
+          }
+          {
+            name = "naga";
+            packageId = "naga";
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+            features = [
+              "glsl-out"
+              "hlsl-out"
+              "spv-out"
+              "wgsl-in"
+            ];
+          }
+          {
+            name = "naga-types";
+            packageId = "naga-types";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [ "std" ];
+          }
+          {
+            name = "naga-types";
+            packageId = "naga-types";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+            features = [ "std" ];
           }
           {
             name = "nom";
@@ -62898,6 +62963,16 @@ rec {
             features = [ "backtrace" ];
           }
           {
+            name = "arrayvec";
+            packageId = "arrayvec";
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+          }
+          {
+            name = "arrayvec";
+            packageId = "arrayvec";
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+          }
+          {
             name = "base64";
             packageId = "base64 0.23.1";
           }
@@ -63471,6 +63546,42 @@ rec {
               "net"
               "os-ext"
             ];
+          }
+          {
+            name = "naga";
+            packageId = "naga";
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [
+              "glsl-out"
+              "hlsl-out"
+              "spv-out"
+              "wgsl-in"
+            ];
+          }
+          {
+            name = "naga";
+            packageId = "naga";
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+            features = [
+              "glsl-out"
+              "hlsl-out"
+              "spv-out"
+              "wgsl-in"
+            ];
+          }
+          {
+            name = "naga-types";
+            packageId = "naga-types";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [ "std" ];
+          }
+          {
+            name = "naga-types";
+            packageId = "naga-types";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+            features = [ "std" ];
           }
           {
             name = "nom";
