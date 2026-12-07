@@ -101,7 +101,10 @@ fn encode() -> anyhow::Result<Vec<Unit>> {
 	}
 	encoder.flush()?;
 	collect(&mut encoder)?;
-	anyhow::ensure!(clip.first().is_some_and(|unit| unit.keyframe), "the clip opens on a keyframe");
+	anyhow::ensure!(
+		clip.first().is_some_and(|unit| unit.keyframe),
+		"the clip opens on a keyframe"
+	);
 	Ok(clip)
 }
 
