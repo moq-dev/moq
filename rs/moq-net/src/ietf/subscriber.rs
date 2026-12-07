@@ -1703,7 +1703,8 @@ impl Subscriber {
 		}
 		tracing::debug!(%prefix, "unsubscribe_namespace");
 
-		let writer = match super::request_stream::fin_cancels(self.version) {
+		// A FIN behind a renewal still buffered would cut it short, so that resets instead.
+		let writer = match super::request_stream::fin_cancels(self.version) && writer.is_flushed() {
 			true => {
 				let _ = writer.finish();
 				Some(writer)
@@ -9127,6 +9128,76 @@ mod tests {
 					.any(|(_, sent)| matches!(sent, crate::lite::test_transport::Sent::Finish)),
 				"{version}: finished a truncated request"
 			);
+		}
+	}
+
+	/// A SUBSCRIBE_NAMESPACE whose credential renewal the peer's send window holds back
+	/// part-way ends by resetting its send side, never with a FIN that would cut the
+	/// REQUEST_UPDATE short.
+	#[kio::test]
+	async fn a_namespace_renewal_stalled_on_credit_resets_on_close() {
+		let token = |value: &[u8]| crate::setup::Token {
+			kind: crate::setup::Token::OUT_OF_BAND,
+			value: value.to_vec(),
+		};
+		for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
+			let response = namespace_response(version, "a").await;
+			let run_once = async |window: Option<usize>| {
+				let mut session = crate::lite::test_transport::ScriptedSession::new(response.clone());
+				if let Some(window) = window {
+					session = session.with_send_window(window);
+				}
+				let log = session.log.clone();
+				let (tasks, _task_set) = crate::util::TaskSet::new();
+				let credential = crate::auth::Link::ietf();
+				credential.carry(Some(token(b"first")), false);
+				let mut subscriber = Subscriber::new(
+					crate::clock::sim(),
+					crate::driver::Transport::new(session.clone()),
+					crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
+					Control::new(false),
+					crate::NodeId::TEST_PEER,
+					peer::PeerSetup::declared(peer::Peer::default()),
+					crate::Hop::new(1).unwrap(),
+					None,
+					version,
+					tasks,
+					Default::default(),
+				)
+				.with_auth(credential.clone());
+				let (cancel, live) = live();
+				let stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
+					.await
+					.unwrap();
+				let mut run = std::pin::pin!(subscriber.run_subscribe_namespace(
+					stream,
+					Path::from_static("room"),
+					crate::model::Snapshot::landed(),
+					live
+				));
+				assert!(futures::poll!(run.as_mut()).is_pending());
+				let sent = log.writes.lock().unwrap().len();
+				credential.carry(Some(token(b"second")), false);
+				assert!(futures::poll!(run.as_mut()).is_pending());
+				drop(cancel);
+				let _ = futures::poll!(run.as_mut());
+				(sent, log)
+			};
+			// Measure the request, then let only one byte of the renewal through.
+			let (sent, _) = run_once(None).await;
+			let (_, log) = run_once(Some(sent + 1)).await;
+			assert_eq!(
+				log.writes.lock().unwrap().len(),
+				sent + 1,
+				"{version}: stalled mid-renewal"
+			);
+			assert!(
+				!log.trail()
+					.iter()
+					.any(|(_, sent)| matches!(sent, crate::lite::test_transport::Sent::Finish)),
+				"{version}: finished a truncated renewal"
+			);
+			assert_eq!(log.resets(), vec![crate::ietf::error::CANCELLED], "{version}");
 		}
 	}
 

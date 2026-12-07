@@ -2007,13 +2007,16 @@ async fn an_unanswered_dial_times_out_and_a_dropped_one_ends_the_policy() {
 
 /// A dial a signer answered presents its proof once, in SETUP: its moq-transport requests
 /// carry no token, so a decider admitting a proof once never sees it again, and a token change
-/// brings none. A held token rides them instead.
+/// brings none, nor does a `jwt` its URL holds. A held token rides them instead.
 #[kio::test]
 async fn a_signed_dial_carries_no_token_on_its_requests() {
 	let version: crate::Version = "moq-transport-18".parse().unwrap();
-	for signed in [true, false] {
-		let peer = url("tcp://peer:1/");
-		let mut machine = Reconnect::new(config(INITIAL, None), vec![peer], kio::clock::now()).unwrap();
+	for (signed, peer) in [
+		(true, "tcp://peer:1/"),
+		(true, "tcp://peer:1/?jwt=url"),
+		(false, "tcp://peer:1/"),
+	] {
+		let mut machine = Reconnect::new(config(INITIAL, None), vec![url(peer)], kio::clock::now()).unwrap();
 		machine = match signed {
 			true => {
 				let dials = Dials::new();
@@ -2047,7 +2050,7 @@ async fn a_signed_dial_carries_no_token_on_its_requests() {
 		);
 		let carried = |session: &Session| session.link().carried(&mut 0).map(|token| token.value);
 		match signed {
-			true => assert_eq!(carried(&session), None, "a signed proof rides requests"),
+			true => assert_eq!(carried(&session), None, "{peer}: a signed dial carries a token"),
 			false => assert_eq!(carried(&session), Some(b"held".to_vec())),
 		}
 		tokens.set(vec!["changed".parse().unwrap()]);

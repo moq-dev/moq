@@ -339,10 +339,10 @@ impl<A: Target> Attempt<A> {
 				kind: crate::setup::Token::OUT_OF_BAND,
 				value: token.clone().into_bytes(),
 			};
-			client = match self.signed {
-				true => client.with_signed_token(token),
-				false => client.with_token(token),
-			};
+			client = client.with_token(token);
+		}
+		if self.signed {
+			client = client.signed();
 		}
 		if let Some(auth) = &self.auth {
 			client = client.with_auth(auth.clone());

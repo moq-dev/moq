@@ -922,9 +922,39 @@ struct SessionTokens {
 	/// new token amortized O(1).
 	survivors: usize,
 	/// The token verifying for requests the scope already covered, which went on without it.
-	/// One at a time: a newer token replaces it, withdrawing it unless a waiting request still
-	/// names it, so a peer rotating tokens never queues work at the acceptor.
+	/// A newer token replaces it, withdrawing it unless a waiting request still names it.
 	background: Option<RequestVerdict>,
+	/// The one background check the acceptor may be working on, charged until it answers or
+	/// lets go, so a peer rotating tokens never queues work at the acceptor.
+	slot: std::sync::Weak<BackgroundSlot>,
+	/// The newest token waiting for [`slot`](Self::slot) to free.
+	waiting: Option<Bytes>,
+}
+
+/// The [`Hold`] a background check keeps until the acceptor answers or lets go of it, which
+/// starts the token waiting behind it.
+struct BackgroundSlot {
+	handle: Handle,
+	attached: std::sync::Weak<Detach>,
+}
+
+impl Drop for BackgroundSlot {
+	fn drop(&mut self) {
+		let Some(attached) = self.attached.upgrade() else {
+			return;
+		};
+		let link = Link {
+			handle: self.handle.clone(),
+			attached,
+		};
+		let waiting = link.attached.session_tokens.lock().unwrap().waiting.take();
+		if let Some(token) = waiting {
+			link.verify_background(crate::setup::Token {
+				kind: crate::setup::Token::OUT_OF_BAND,
+				value: token.to_vec(),
+			});
+		}
+	}
 }
 
 /// One session token a moq-transport peer's requests carried.
@@ -1261,24 +1291,7 @@ impl Link {
 			match tokens.issues.get(&token).and_then(SessionToken::shared) {
 				Some((issue, lifetime)) => (issue, lifetime, false),
 				None => {
-					if tokens.issues.len() >= 2 * tokens.survivors.max(1) {
-						tokens.issues.retain(|_, token| !token.stale());
-						tokens.survivors = tokens.issues.len();
-					}
-					let issue = kio::Shared::new(Issue {
-						hold,
-						scoped: Some(Scoped::new(self, true)),
-						..Default::default()
-					});
-					let lifetime = std::sync::Arc::new(RequestLifetime {
-						issue: issue.clone(),
-						route: None,
-					});
-					let entry = SessionToken {
-						issue: issue.clone(),
-						lifetime: std::sync::Arc::downgrade(&lifetime),
-					};
-					tokens.issues.insert(token.clone(), entry);
+					let (issue, lifetime) = self.index_session_token(&mut tokens, &token, hold);
 					(issue, Some(lifetime), true)
 				}
 			}
@@ -1293,26 +1306,96 @@ impl Link {
 		}
 	}
 
+	/// Index a session token not yet verifying, held by `hold` until the acceptor answers.
+	fn index_session_token(
+		&self,
+		tokens: &mut SessionTokens,
+		token: &Bytes,
+		hold: Option<Hold>,
+	) -> (kio::Shared<Issue>, std::sync::Arc<RequestLifetime>) {
+		if tokens.issues.len() >= 2 * tokens.survivors.max(1) {
+			tokens.issues.retain(|_, token| !token.stale());
+			tokens.survivors = tokens.issues.len();
+		}
+		let issue = kio::Shared::new(Issue {
+			hold,
+			scoped: Some(Scoped::new(self, true)),
+			..Default::default()
+		});
+		let lifetime = std::sync::Arc::new(RequestLifetime {
+			issue: issue.clone(),
+			route: None,
+		});
+		let entry = SessionToken {
+			issue: issue.clone(),
+			lifetime: std::sync::Arc::downgrade(&lifetime),
+		};
+		tokens.issues.insert(token.clone(), entry);
+		(issue, lifetime)
+	}
+
 	/// Verify a session token a request carried that goes on without it: one the scope
 	/// already covers, a renewal of a live request, or a discovery request, which the scope
 	/// filters rather than refuses. A grant joins the scope for every request; a refusal ends
 	/// nothing, so a token only ever adds to what tokenless requests get. Nothing verifies
 	/// where tokens decide nothing ([`token_decides`](Self::token_decides)).
+	///
+	/// One check runs at a time, charged until the acceptor answers or lets go of it even once
+	/// withdrawn. A newer token withdraws it and waits behind it, replacing any older one
+	/// waiting, so a peer rotating tokens never queues work at the acceptor.
 	pub(crate) fn verify_background(&self, token: crate::setup::Token) {
-		if !self.token_decides(Direction::Publish) {
+		if !self.token_decides(Direction::Publish)
+			|| token.kind != crate::setup::Token::OUT_OF_BAND
+			|| token.value.is_empty()
+		{
 			return;
 		}
-		let verdict = self.verify_session(token, None);
-		// An answered token (a late request carrying an older one) needs no slot: its grant
-		// outlives its lifetime, and taking the slot would withdraw a newer one still verifying.
-		match &verdict.issue {
-			None => return,
-			Some(issue) if answered(&issue.lock()) => return,
-			Some(_) => {}
-		}
-		let replaced = self.attached.session_tokens.lock().unwrap().background.replace(verdict);
-		// Outside the index's lock: the last lifetime out locks its issue.
+		let Some(queue) = self.acceptor() else {
+			return;
+		};
+		let token = Bytes::from(token.value);
+		let (fresh, replaced) = {
+			let mut tokens = self.attached.session_tokens.lock().unwrap();
+			match tokens.issues.get(&token).and_then(SessionToken::shared) {
+				// An answered token (a late request carrying an older one) needs nothing: its
+				// grant outlives its lifetime, and replacing the background would withdraw a
+				// newer one still verifying.
+				Some((issue, _)) if answered(&issue.read()) => return,
+				// Verifying already, for a request or here: it outlives that request.
+				Some((issue, lifetime)) => {
+					let verdict = RequestVerdict {
+						issue: Some(issue),
+						_lifetime: lifetime,
+						seen: Default::default(),
+					};
+					(None, tokens.background.replace(verdict))
+				}
+				None if tokens.slot.upgrade().is_some() => {
+					tokens.waiting = Some(token);
+					(None, tokens.background.take())
+				}
+				None => {
+					let slot = std::sync::Arc::new(BackgroundSlot {
+						handle: self.handle.clone(),
+						attached: std::sync::Arc::downgrade(&self.attached),
+					});
+					tokens.slot = std::sync::Arc::downgrade(&slot);
+					let (issue, lifetime) = self.index_session_token(&mut tokens, &token, Some(slot));
+					let verdict = RequestVerdict {
+						issue: Some(issue.clone()),
+						_lifetime: Some(lifetime),
+						seen: Default::default(),
+					};
+					(Some(Request::new(token, issue)), tokens.background.replace(verdict))
+				}
+			}
+		};
+		// Outside the index's lock: the last lifetime out locks its issue, and a check it
+		// withdraws before the acceptor took it frees the slot for the one waiting.
 		drop(replaced);
+		if let Some(request) = fresh {
+			queue.push(request);
+		}
 	}
 
 	/// Decide who answers the peer's tokens: the app if it took the requests,
@@ -1770,6 +1853,7 @@ impl Link {
 		drop(lifetimes);
 		let (sessions, background) = {
 			let mut tokens = self.attached.session_tokens.lock().unwrap();
+			tokens.waiting = None;
 			(std::mem::take(&mut tokens.issues), tokens.background.take())
 		};
 		for token in sessions.values() {
@@ -2362,8 +2446,10 @@ impl Request {
 		let issue = self.issue.take().expect("answered once");
 		let mut locked = issue.lock();
 		locked.reply(Reply::Grant(grant));
-		locked.hold = None;
+		let hold = locked.hold.take();
 		drop(locked);
+		// Released outside the issue's lock: a background slot freeing starts the next check.
+		drop(hold);
 		Issued { issue }
 	}
 
@@ -2375,7 +2461,8 @@ impl Request {
 	pub fn reject(mut self, code: SessionError, reason: impl Into<String>) {
 		let issue = self.issue.take().expect("answered once");
 		refuse(&issue, code, reason.into());
-		issue.lock().hold = None;
+		let hold = issue.lock().hold.take();
+		drop(hold);
 	}
 }
 
@@ -2383,7 +2470,8 @@ impl Drop for Request {
 	fn drop(&mut self) {
 		if let Some(issue) = self.issue.take() {
 			refuse(&issue, SessionError::Unauthorized, "unanswered".to_string());
-			issue.lock().hold = None;
+			let hold = issue.lock().hold.take();
+			drop(hold);
 		}
 	}
 }
@@ -2453,9 +2541,12 @@ impl Drop for RequestLifetime {
 			return;
 		}
 		issue.peer.get_or_insert(Error::Stream(crate::StreamError::Cancel));
-		if !issue.taken {
-			issue.hold = None;
-		}
+		let hold = match issue.taken {
+			true => None,
+			false => issue.hold.take(),
+		};
+		drop(issue);
+		drop(hold);
 	}
 }
 
@@ -4290,6 +4381,36 @@ mod request_token_tests {
 		// The same token again shares its standing verdict.
 		handle.verify_background(token(b"second", 0));
 		assert!(requests.poll_next(&kio::Waiter::noop()).is_pending(), "verified twice");
+	}
+
+	/// A check the acceptor took stays charged until it answers, even once withdrawn: newer
+	/// tokens wait behind it, only the newest of them, so a peer rotating tokens on covered
+	/// requests never has more than one check in the acceptor's hands.
+	#[kio::test]
+	async fn a_taken_background_check_holds_the_next_until_answered() {
+		let handle = Link::new(true);
+		handle.handle().authorize(&Grant::default());
+		let mut requests = handle.handle().requests();
+
+		handle.verify_background(token(b"first", 0));
+		let first = requests.next().await.unwrap();
+		handle.verify_background(token(b"second", 0));
+		handle.verify_background(token(b"third", 0));
+		assert!(
+			first.closed().now_or_never().is_some(),
+			"a newer token left the old one unwithdrawn"
+		);
+		assert!(
+			requests.poll_next(&kio::Waiter::noop()).is_pending(),
+			"a second check reached the acceptor while the first was taken"
+		);
+
+		first.reject(SessionError::Unauthorized, "late");
+		let third = requests.next().await.unwrap();
+		assert_eq!(third.token().as_ref(), b"third", "an older waiting token was verified");
+		assert!(requests.poll_next(&kio::Waiter::noop()).is_pending(), "verified twice");
+		let _third = third.accept(subscribe_only("room/third"));
+		assert!(handle.allows(Direction::Publish, "room/third"));
 	}
 
 	/// A late request carrying an answered token leaves the newer one verifying: the old

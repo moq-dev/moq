@@ -188,11 +188,9 @@ impl Client {
 		self
 	}
 
-	/// Present `token` as [`with_token`](Self::with_token) does, as a proof a
-	/// [`Dials`](crate::reconnect::Dials) signer made for this dial alone: SETUP presents it
-	/// once, and requests never carry it.
-	pub(crate) fn with_signed_token(mut self, token: setup::Token) -> Self {
-		self = self.with_token(token);
+	/// Mark this dial as one a [`Dials`](crate::reconnect::Dials) signer made: its SETUP token,
+	/// if any, is presented once, and requests carry no credential, not even the URL's own.
+	pub(crate) fn signed(mut self) -> Self {
 		self.signed = true;
 		self
 	}
@@ -468,10 +466,10 @@ impl Client {
 				let auth = self.link(false, true)?;
 				// Each request also carries the session credential, for a peer that reads tokens only
 				// there: SETUP's, which a token change renews, or else the URL's own, which it leaves.
-				// An anonymous dial carries none until a token change brings one. A signed proof
-				// is presented once, so its requests carry nothing, whatever a token change brings.
+				// An anonymous dial carries none until a token change brings one. A signed dial's
+				// requests carry nothing, whatever its URL holds or a token change brings.
 				match &self.setup_token {
-					Some(_) if self.signed => auth.carry(None, true),
+					_ if self.signed => auth.carry(None, true),
 					Some(token) => auth.carry(Some(token.clone()), false),
 					None => {
 						let jwt = self.url.as_ref().and_then(crate::auth::jwt).map(|jwt| setup::Token {
