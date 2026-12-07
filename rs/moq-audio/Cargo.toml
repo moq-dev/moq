@@ -146,7 +146,7 @@ windows = { version = "0.62", optional = true, features = [
     "Win32_System_Threading",
     "Win32_System_Variant",
 ] }
-windows-core = { version = "0.62", optional = true }
+windows-core = { version = "0.100", optional = true }
 
 [dev-dependencies]
 criterion = { package = "bench-harness", path = "../bench-harness" }
