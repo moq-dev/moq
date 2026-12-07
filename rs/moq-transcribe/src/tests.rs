@@ -412,7 +412,7 @@ async fn a_finished_rendition_alone_leaves_the_transcript_open() {
 		1,
 		"no session reopens on the finished rendition"
 	);
-	let next = tokio::time::timeout(Duration::from_secs(5), subscriber.recv_group()).await;
+	let next = kio::clock::timeout(Duration::from_secs(5), subscriber.recv_group()).await;
 	assert!(next.is_err(), "the transcript stays open");
 }
 
