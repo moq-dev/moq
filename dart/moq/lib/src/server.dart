@@ -138,8 +138,8 @@ final class Server {
   /// `rejectUnauthorized()`; the returned session must be held to keep
   /// the connection alive. The stream ends when the server stops accepting.
   /// Cancelling releases only its pending accept; the server keeps listening.
-  /// Throws [StateError] after [close]; a stream listened to after [close]
-  /// errors with one.
+  /// Throws [StateError] after [close]; a stream it already returned ends
+  /// once the server closes, even if first listened to after.
   Stream<Request> requests() {
     _check();
     return _Requests(this).cast<Request>();
@@ -175,6 +175,10 @@ final class _Requests extends NativeStream<Request?> {
 
   @override
   bool finished(Request? value) => value == null;
+
+  /// Once the server closed, a read failing on its freed handle is the end.
+  @override
+  bool ended(Object error) => server._closed;
 
   @override
   void discard(Request? value) {

@@ -232,10 +232,15 @@ void main() {
         tlsGenerate: ['localhost'],
       ),
     );
-    final requests = server.requests().toList();
+    final pending = server.requests().toList();
+    // Let the first stream start its accept before the second is listened to.
+    await Future<void>.delayed(Duration.zero);
+    final unread = server.requests().toList();
     server.close();
-    // The pending accept ends cleanly, and a second close is a no-op.
-    expect(await requests, isEmpty);
+    // A pending accept and one never started both end cleanly, and a second
+    // close is a no-op.
+    expect(await pending, isEmpty);
+    expect(await unread, isEmpty);
     server.close();
     expect(server.requests, throwsStateError);
     expect(server.certFingerprints, throwsStateError);
