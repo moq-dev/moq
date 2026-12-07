@@ -1,7 +1,8 @@
 //! Random workloads over a seeded, impaired network, asserting what must hold on any path
 //!
 //! `MOQ_QUIC_SEED` and `MOQ_QUIC_CASES` pick the workloads, and `just rs quic-sim` sweeps a fresh
-//! seed. A failure prints the shrunken case, whose `seed` replays the run exactly.
+//! seed. A failure prints the shrunken case, whose `seed` regenerates the run, though std hash
+//! order may still run it in another order.
 
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngSeed, TestCaseError, TestCaseResult, TestRunner};
@@ -414,14 +415,14 @@ impl Peer {
 			let len = peer[index].spec.len;
 			let before = receiving.read;
 			let mut stream = conn.recv_stream(id);
-			let mut chunks = stream.read().unwrap();
+			let mut chunks = stream.test_reader();
 			loop {
 				match chunks.try_next(usize::MAX) {
 					Poll::Ready(Ok(Some(chunk))) => {
-						let end = receiving.read + chunk.bytes.len();
+						let end = receiving.read + chunk.len();
 						prop_assert!(end <= len, "stream {index} ran past its {len} bytes");
 						prop_assert!(
-							is_payload(index, receiving.read, &chunk.bytes),
+							is_payload(index, receiving.read, &chunk),
 							"stream {index} corrupted at {}",
 							receiving.read
 						);
@@ -438,7 +439,6 @@ impl Peer {
 					Poll::Ready(Err(error)) => panic!("reading stream {index}: {error}"),
 				}
 			}
-			chunks.finalize();
 
 			let burst = receiving.read - before;
 			prop_assert!(

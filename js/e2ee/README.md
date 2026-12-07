@@ -18,8 +18,9 @@ Experimental, and not yet published to npm.
 
 ## Shape
 
-The application distributes a `Credential { profile, context, kid, secret }` over its own
-authenticated channel. `credential.produce(broadcast, instance?)` binds it to the semantic
+The application distributes the credential's profile, context, and key over its own
+authenticated channel. The key pairs a `kid` with its `secret` for rotation.
+`credential.produce(broadcast, instance?)` binds the credential to the semantic
 broadcast name and the publisher's `@moq/net` identity, minting one when given none, and
 returns a `Generation.Producer`, which derives opaque track names and keys. Every group has a
 key of its own and every run of `2^16` datagram timestamps shares one, so a broadcast never runs
@@ -36,7 +37,7 @@ broadcast.
 import { Broadcast, Credential } from "@moq/e2ee";
 import { Time } from "@moq/net";
 
-const credential = new Credential({ profile: "moq-e2ee-01", context, kid, secret });
+const credential = new Credential({ profile: "moq-e2ee-01", context, key: { kid, secret } });
 const generation = credential.produce("meeting.hang");
 // The route announces the generation's instance, so subscribers bind the same one.
 const route = origin.route(await credential.path("meeting.hang"), {
@@ -83,10 +84,9 @@ never holds up another group's opens.
 Finish each group with `group.finish()` and declare the track's end with `track.finish()`.
 Groups already created remain writable until they finish or the track is released.
 `track.close()` releases the producer, draining a declared end; without `finish()` it
-cancels the unfinished track. Use `abort(error)` on a track, or `abort()` on a group, to end it,
-and await its `closed` outcome to observe completion. A group finish drains its queued writes
-unless the track aborts. A track's declared end remains abortable until its outcome settles or
-the producer is released.
+cancels the unfinished track, rejecting queued writes. Use `abort()` on a group to give it up,
+and await a track's `closed` outcome to observe completion. A group finish drains its queued
+writes unless the track is closed unfinished first.
 
 A grouped frame that fails to open ends the track with that `Failure`; a datagram that fails to
 open, or repeats a timestamp already opened, is dropped and counted in `rejected` while the track

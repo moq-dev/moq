@@ -178,17 +178,6 @@ impl Publisher {
 		span.in_scope(|| log.finish(&stats));
 		Ok(moq_mux::Linger::new(broadcasts, ended, linger))
 	}
-
-	/// Abort the published tracks with `err` so subscribers see the real cause
-	/// (the SRT caller dropped, a demux error) rather than a generic `Error::Dropped`.
-	///
-	/// Consumes the publisher and closes the broadcasts.
-	pub fn abort(self, err: moq_net::Error) {
-		match self.importer {
-			Importer::One(republish) => republish.abort(err),
-			Importer::All(programs) => programs.abort(err),
-		}
-	}
 }
 
 /// The least delay an egress muxes at, `moq export ts`'s default: the send-ahead that fills a
@@ -247,6 +236,8 @@ impl Subscriber {
 			Err(moq_net::Error::Closed) => return Ok(None),
 			Err(err) => return Err(err.into()),
 		};
+		// The first identity followed may be a cold claim's, which the catalog follows onto its
+		// job; the follower governs every change after that.
 		let source = moq_mux::Source::new(origin.clone(), broadcast);
 		let catalog = source.catalog::<ts::Ext>(moq_mux::catalog::CatalogFormat::Hang).await?;
 		let export = ts::Export::new(source, catalog, options.latency.max(MIN_DELAY));
@@ -256,7 +247,7 @@ impl Subscriber {
 		Ok(Some(Self { follower }))
 	}
 
-	/// Pull the next muxed frame (TS bytes + media timestamp), or `None` once the
+	/// Pull the next paced run (TS bytes + media timestamp), or `None` once the
 	/// broadcast ends with nothing to follow. Dropping the future before it resolves loses
 	/// nothing.
 	pub async fn next(&mut self) -> Result<Option<Frame>> {
@@ -665,7 +656,7 @@ mod tests {
 		assert!(
 			matches!(
 				origin.consume().request("ingest", None).await,
-				Err(moq_net::Error::Unroutable)
+				Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable))
 			),
 			"nothing is published on the bare path"
 		);
@@ -862,14 +853,13 @@ mod tests {
 			.unwrap()
 			.expect("the ingest broadcast is available for SRT egress");
 		let mut output = Vec::new();
-		loop {
-			match timeout(Duration::from_secs(10), subscriber.next()).await {
-				Ok(Ok(Some(frame))) => output.extend_from_slice(&frame.payload),
-				Ok(Ok(None)) => break,
-				Ok(Err(err)) => panic!("SRT egress failed: {err}"),
-				Err(_) => break,
+		// The still-open ingest keeps sending PCRs after the last cue.
+		let _ = timeout(Duration::from_secs(10), async {
+			while let Some(frame) = subscriber.next().await.expect("SRT egress failed") {
+				output.extend_from_slice(&frame.payload);
 			}
-		}
+		})
+		.await;
 		drop(publisher.finish(Duration::ZERO).unwrap());
 
 		let mut roundtrip = moq_net::broadcast::Info::new().produce();

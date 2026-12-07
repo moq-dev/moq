@@ -33,7 +33,7 @@ pub mod web;
 
 mod driver;
 
-pub use driver::{Connection, recv, send};
+pub use driver::{Connection, datagram, recv, send};
 pub use endpoint::Endpoint;
 /// The flow-control limits and bitrate caps a live connection can change; see
 /// [`Connection::set_limits`].

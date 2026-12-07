@@ -76,6 +76,15 @@ pub enum Error {
 	/// More segments than [`Path::MAX_PARTS`].
 	#[error("path has more than {} segments", Path::MAX_PARTS)]
 	TooDeep,
+
+	/// A `*`, which no [`Prefix`] can name, so the path could never be listed or granted on
+	/// its own. Refused where a broadcast or route is published.
+	#[error("path contains a `*`")]
+	Wildcard,
+
+	/// A literal `.` or `..` segment. Refused where a broadcast or route is published.
+	#[error("path contains a navigation segment")]
+	Navigation,
 }
 
 // How many segments `s` has; an escaped `/` splits none.
@@ -695,7 +704,9 @@ impl From<Error> for DecodeError {
 	fn from(err: Error) -> Self {
 		match err {
 			Error::TooLong | Error::TooDeep => DecodeError::BoundsExceeded,
-			Error::EmptySegment | Error::InvalidEscape => DecodeError::InvalidValue,
+			Error::EmptySegment | Error::InvalidEscape | Error::Wildcard | Error::Navigation => {
+				DecodeError::InvalidValue
+			}
 		}
 	}
 }
@@ -1328,74 +1339,33 @@ mod tests {
 	}
 
 	#[test]
-	fn test_resolve_replaces_base_name() {
-		let base = Path::from_static("a/b");
-		assert_eq!(base.resolve(&Relative::new("c").unwrap()).unwrap().as_str(), "a/c");
-		assert_eq!(base.resolve(&Relative::new("c/d").unwrap()).unwrap().as_str(), "a/c/d");
-		assert_eq!(
-			Path::from_static("foo.hang/catalog.pro")
-				.resolve(&Relative::new("./transcode.pro").unwrap())
-				.unwrap()
-				.as_str(),
-			"foo.hang/transcode.pro"
-		);
-	}
-
-	#[test]
-	fn test_resolve_empty_rel_returns_base() {
-		let base = Path::from_static("a/b");
-		assert_eq!(base.resolve(&Relative::new("").unwrap()).unwrap().as_str(), "a/b");
-	}
-
-	#[test]
-	fn test_resolve_single_dotdot() {
-		let base = Path::from_static("a/b/c");
-		assert_eq!(base.resolve(&Relative::new("../d").unwrap()).unwrap().as_str(), "a/d");
-		assert_eq!(base.resolve(&Relative::new("..").unwrap()).unwrap().as_str(), "a");
-	}
-
-	#[test]
-	fn test_resolve_multiple_dotdot() {
-		let base = Path::from_static("a/b/c");
-		assert_eq!(base.resolve(&Relative::new("../../x").unwrap()).unwrap().as_str(), "x");
-		assert_eq!(
-			base.resolve(&Relative::new("../../../x").unwrap()).unwrap().as_str(),
-			"x"
-		);
-	}
-
-	#[test]
-	fn test_resolve_dotdot_clamps_at_root() {
-		let base = Path::from_static("a");
-		// Excess `..` clamps at the root instead of escaping it.
-		assert_eq!(
-			base.resolve(&Relative::new("../../../foo").unwrap()).unwrap().as_str(),
-			"foo"
-		);
-		assert_eq!(base.resolve(&Relative::new("..").unwrap()).unwrap().as_str(), "");
-	}
-
-	#[test]
-	fn test_resolve_empty_base() {
-		let base = Path::empty();
-		assert_eq!(base.resolve(&Relative::new("foo").unwrap()).unwrap().as_str(), "foo");
-		assert_eq!(base.resolve(&Relative::new("..").unwrap()).unwrap().as_str(), "");
-	}
-
-	#[test]
-	fn test_resolve_dot_names_parent() {
-		let base = Path::from_static("a/b");
-		assert_eq!(base.resolve(&Relative::new(".").unwrap()).unwrap().as_str(), "a");
-		assert_eq!(base.resolve(&Relative::new("./c").unwrap()).unwrap().as_str(), "a/c");
-		assert_eq!(base.resolve(&Relative::new("./../c").unwrap()).unwrap().as_str(), "c");
-	}
-
-	#[test]
-	fn test_resolve_self_reference_via_sibling_name() {
-		// Naming the base within its parent yields the base unchanged, which lets the
-		// caller compare resolved == base to detect a self-reference.
-		let base = Path::from_static("a/b");
-		assert_eq!(base.resolve(&Relative::new("./b").unwrap()).unwrap().as_str(), "a/b");
+	fn test_resolve() {
+		for (base, rel, want) in [
+			// A relative path replaces the base's last segment.
+			("a/b", "c", "a/c"),
+			("a/b", "c/d", "a/c/d"),
+			("foo.hang/catalog.pro", "./transcode.pro", "foo.hang/transcode.pro"),
+			("a/b", "", "a/b"),
+			("a/b/c", "../d", "a/d"),
+			("a/b/c", "..", "a"),
+			("a/b/c", "../../x", "x"),
+			// Excess `..` clamps at the root instead of escaping it.
+			("a/b/c", "../../../x", "x"),
+			("a", "../../../foo", "foo"),
+			("a", "..", ""),
+			("", "foo", "foo"),
+			("", "..", ""),
+			// `.` names the base's parent.
+			("a/b", ".", "a"),
+			("a/b", "./c", "a/c"),
+			("a/b", "./../c", "c"),
+			// Naming the base within its parent yields the base unchanged, which lets the
+			// caller compare resolved == base to detect a self-reference.
+			("a/b", "./b", "a/b"),
+		] {
+			let resolved = p(base).resolve(&Relative::new(rel).unwrap()).unwrap();
+			assert_eq!(resolved.as_str(), want, "{base} + {rel}");
+		}
 	}
 
 	#[test]

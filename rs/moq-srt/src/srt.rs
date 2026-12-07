@@ -14,16 +14,15 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use kio::clock::{self, Instant};
+use kodecs_srt::access::RejectReason;
+use kodecs_srt::caller::{Connect, ConnectionResult};
 use kodecs_srt::connection::{self, ConnectionSettings, DuplexConnection};
 use kodecs_srt::listener::{
 	AccessControlRequest, AccessControlResponse, Action, Input, MultiplexListener, NextInputContext, SessionId,
 };
-use kodecs_srt::options::StreamId;
-use kodecs_srt::options::{OptionsError, SocketOptions};
-use kodecs_srt::packet::{Packet, ReceivePacketResult, RejectReason};
-use kodecs_srt::protocol::pending_connection::ConnectionResult;
-use kodecs_srt::protocol::pending_connection::connect::Connect;
-use kodecs_srt::settings::ConnInitSettings;
+use kodecs_srt::options::{OptionsError, SocketOptions, StreamId};
+use kodecs_srt::packet::{Packet, ReceivePacketResult};
+use kodecs_srt::settings::{ConnInitSettings, KeySettings};
 use kodecs_srt::statistics::SocketStatistics;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -45,6 +44,37 @@ const TICK: Duration = Duration::from_millis(100);
 /// The largest UDP payload, so no datagram is ever truncated into a different packet.
 const MAX_DATAGRAM: usize = 65_535;
 
+/// How long a caller's handshake may take, as libsrt's default `SRTO_CONNTIMEO`.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Converts between kio's clock, which the handles and timers use, and the time since an origin
+/// that kodecs-srt takes. A listener and every connection it opens share one origin.
+#[derive(Clone, Copy)]
+struct Clock {
+	origin: Instant,
+}
+
+impl Clock {
+	/// A clock whose origin is now.
+	fn start() -> Self {
+		Self { origin: Instant::now() }
+	}
+
+	fn now(self) -> kodecs_srt::Instant {
+		self.to_srt(Instant::now())
+	}
+
+	/// `at` for kodecs-srt. An instant before the origin is the origin, which is no later than
+	/// any connection's start, before which kodecs-srt stamps everything alike anyway.
+	fn to_srt(self, at: Instant) -> kodecs_srt::Instant {
+		kodecs_srt::Instant::from_elapsed(at.saturating_duration_since(self.origin))
+	}
+
+	fn to_kio(self, at: kodecs_srt::Instant) -> Instant {
+		self.origin.saturating_add(at.as_elapsed())
+	}
+}
+
 /// The handle to a task driving one open SRT connection.
 ///
 /// Dropping it closes the connection once what was sent has been delivered or given up on.
@@ -56,13 +86,14 @@ pub(crate) struct Connection {
 }
 
 impl Connection {
-	fn spawn(connection: connection::Connection, socket: Arc<UdpSocket>, packets: Packets) -> Self {
+	fn spawn(connection: connection::Connection, clock: Clock, socket: Arc<UdpSocket>, packets: Packets) -> Self {
 		let settings = connection.settings.clone();
 		let (send, outgoing) = mpsc::channel(DATA_QUEUE);
 		let (released, received) = mpsc::channel(DATA_QUEUE);
 		let (report, statistics) = watch::channel(SocketStatistics::default());
 		let task = Task {
 			connection: DuplexConnection::new(connection),
+			clock,
 			socket,
 			buffer: Vec::new(),
 			packets,
@@ -74,8 +105,8 @@ impl Connection {
 			let (held, released) = task.run().await;
 			// The connection is over and has let go of its socket, the network and the handle's
 			// sends, so the last payload waits only for the handle to take it or drop.
-			if let Some(data) = held {
-				let _ = released.send(data).await;
+			if let Some((at, payload)) = held {
+				let _ = released.send((clock.to_kio(at), payload)).await;
 			}
 		});
 		Self {
@@ -157,6 +188,7 @@ async fn send(socket: &UdpSocket, buffer: &mut Vec<u8>, (packet, to): &(Packet, 
 /// The task behind a [`Connection`].
 struct Task {
 	connection: DuplexConnection,
+	clock: Clock,
 	socket: Arc<UdpSocket>,
 	/// Reused to serialize each packet.
 	buffer: Vec<u8>,
@@ -173,13 +205,13 @@ impl Task {
 	/// rather than stalling the connection.
 	///
 	/// Returns the payload still waiting for room when the connection ended, with where it goes.
-	async fn run(mut self) -> (Option<(Instant, Bytes)>, mpsc::Sender<(Instant, Bytes)>) {
+	async fn run(mut self) -> (Option<(kodecs_srt::Instant, Bytes)>, mpsc::Sender<(Instant, Bytes)>) {
 		// Until the handle drops, which asks the connection to flush and close.
 		let mut sending = true;
 		// A payload TSBPD released, waiting for room in `released`.
 		let mut held = None;
 		loop {
-			let now = Instant::now();
+			let now = self.clock.now();
 			if self.connection.should_close(now) {
 				break;
 			}
@@ -203,17 +235,18 @@ impl Task {
 				_ = clock::sleep(wait) => {}
 				permit = self.released.reserve(), if held.is_some() => {
 					// The handle may be gone while the connection drains; the data has nowhere to go.
-					if let (Ok(permit), Some(data)) = (permit, held.take()) {
-						permit.send(data);
+					if let (Ok(permit), Some((at, payload))) = (permit, held.take()) {
+						permit.send((self.clock.to_kio(at), payload));
 					}
 				}
 				packet = self.packets.recv() => match packet {
-					Some(packet) => self.connection.handle_packet_input(Instant::now(), packet),
+					Some(packet) => self.connection.handle_packet_input(self.clock.now(), packet),
 					None => break,
 				},
 				data = self.outgoing.recv(), if sending => {
 					sending = data.is_some();
-					self.connection.handle_data_input(Instant::now(), data);
+					let data = data.map(|(at, payload)| (self.clock.to_srt(at), payload));
+					self.connection.handle_data_input(self.clock.now(), data);
 				}
 			}
 		}
@@ -254,10 +287,12 @@ impl Incoming {
 		self.request.stream_id.as_deref().map(String::as_str)
 	}
 
-	/// Accept the handshake, resolving once the connection is open.
-	pub async fn accept(mut self) -> io::Result<Connection> {
+	/// Accept the handshake, encrypting with `keys` when given, resolving once the connection is
+	/// open. Fails when the listener refuses the caller instead, such as for encryption that does
+	/// not match `keys`.
+	pub async fn accept(mut self, keys: Option<KeySettings>) -> io::Result<Connection> {
 		let (accepted, connection) = oneshot::channel();
-		self.answer(AccessControlResponse::Accepted(None), Some(accepted))?;
+		self.answer(AccessControlResponse::Accepted(keys), Some(accepted))?;
 		connection
 			.await
 			.map_err(|_| io::Error::new(io::ErrorKind::NotConnected, "the SRT handshake ended before opening"))
@@ -311,8 +346,10 @@ impl Listener {
 		let local_addr = socket.local_addr()?;
 		let (requests_tx, requests) = mpsc::channel(REQUEST_QUEUE);
 		let (responses_tx, responses) = mpsc::unbounded_channel();
+		let clock = Clock::start();
 		let task = ListenerTask {
-			listener: MultiplexListener::new(Instant::now(), local_addr, settings),
+			listener: MultiplexListener::new(clock.now(), local_addr, settings),
+			clock,
 			socket,
 			ipv6: local_addr.is_ipv6(),
 			requests: requests_tx,
@@ -340,6 +377,7 @@ impl Listener {
 /// The task behind a [`Listener`].
 struct ListenerTask {
 	listener: MultiplexListener,
+	clock: Clock,
 	socket: Arc<UdpSocket>,
 	ipv6: bool,
 	requests: mpsc::Sender<Incoming>,
@@ -365,8 +403,7 @@ impl ListenerTask {
 		// refuses it, in answer to that input alone.
 		let mut accepted = None;
 		loop {
-			let now = Instant::now();
-			let action = self.listener.handle_input(now, input);
+			let action = self.listener.handle_input(self.clock.now(), input);
 			let opening: Option<(SessionId, oneshot::Sender<Connection>)> = accepted.take();
 			let next = NextInputContext::for_action(&action);
 			let result = match action {
@@ -407,7 +444,8 @@ impl ListenerTask {
 						let _ = send(&self.socket, &mut out, &packet).await;
 					}
 					let (packets, queue) = mpsc::channel(PACKET_QUEUE);
-					let connection = Connection::spawn(connection, self.socket.clone(), Packets::Listener(queue));
+					let connection =
+						Connection::spawn(connection, self.clock, self.socket.clone(), Packets::Listener(queue));
 					// If the acceptor gave up, dropping the connection closes it.
 					if let Some((_, accepted)) = opening.filter(|(accepted, _)| *accepted == session) {
 						let _ = accepted.send(connection);
@@ -480,16 +518,16 @@ impl ListenerTask {
 /// handshake completes or failing after the connect timeout.
 ///
 /// A rejection fails with [`io::ErrorKind::ConnectionRefused`] around the
-/// [`ConnectionReject`](kodecs_srt::protocol::pending_connection::ConnectionReject).
+/// [`ConnectionReject`](kodecs_srt::caller::ConnectionReject).
 pub(crate) async fn call(remote: SocketAddr, stream_id: StreamId, options: SocketOptions) -> io::Result<Connection> {
 	let local: SocketAddr = match remote {
 		SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
 		SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
 	};
-	let timeout = options.connect.timeout;
 	let settings = ConnInitSettings::try_from(options).map_err(invalid_options)?;
 	let socket = Arc::new(UdpSocket::bind(local).await?);
-	let mut connect = Connect::new(remote, local.ip(), settings, Some(stream_id), rand::random());
+	let clock = Clock::start();
+	let mut connect = Connect::new(remote, local.ip(), settings, Some(stream_id));
 
 	let ipv6 = local.is_ipv6();
 	let handshake = async {
@@ -500,9 +538,9 @@ pub(crate) async fn call(remote: SocketAddr, stream_id: StreamId, options: Socke
 			let result = tokio::select! {
 				_ = clock::sleep_until(tick) => {
 					tick = Instant::now().saturating_add(TICK);
-					connect.handle_tick(Instant::now())
+					connect.handle_tick()
 				}
-				packet = receive(&socket, ipv6, &mut buffer) => connect.handle_packet(packet, Instant::now()),
+				packet = receive(&socket, ipv6, &mut buffer) => connect.handle_packet(packet, clock.now()),
 			};
 			match result {
 				ConnectionResult::SendPacket(packet) => {
@@ -526,11 +564,12 @@ pub(crate) async fn call(remote: SocketAddr, stream_id: StreamId, options: Socke
 			}
 		}
 	};
-	let connection = clock::timeout(timeout, handshake)
+	let connection = clock::timeout(CONNECT_TIMEOUT, handshake)
 		.await
 		.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the SRT handshake timed out"))??;
 	Ok(Connection::spawn(
 		connection,
+		clock,
 		socket.clone(),
 		Packets::Socket(socket, ipv6, Vec::new()),
 	))
@@ -553,7 +592,13 @@ mod tests {
 			.await
 			.unwrap();
 		let caller = tokio::spawn(call(listener.local_addr(), "flood".parse().unwrap(), options));
-		let mut quiet = listener.accept().await.expect("a handshake").accept().await.unwrap();
+		let mut quiet = listener
+			.accept()
+			.await
+			.expect("a handshake")
+			.accept(None)
+			.await
+			.unwrap();
 		let mut flood = caller.await.unwrap().unwrap();
 
 		let payload = Bytes::from_static(&[7; 1316]);
@@ -599,7 +644,13 @@ mod tests {
 			.await
 			.unwrap();
 		let caller = tokio::spawn(call(listener.local_addr(), "close".parse().unwrap(), options));
-		let mut receiver = listener.accept().await.expect("a handshake").accept().await.unwrap();
+		let mut receiver = listener
+			.accept()
+			.await
+			.expect("a handshake")
+			.accept(None)
+			.await
+			.unwrap();
 		let mut sender = caller.await.unwrap().unwrap();
 
 		let mut statistics = receiver.statistics();
@@ -649,7 +700,13 @@ mod tests {
 			.await
 			.unwrap();
 		let caller = tokio::spawn(call(listener.local_addr(), "report".parse().unwrap(), options));
-		let mut sender = listener.accept().await.expect("a handshake").accept().await.unwrap();
+		let mut sender = listener
+			.accept()
+			.await
+			.expect("a handshake")
+			.accept(None)
+			.await
+			.unwrap();
 		let mut receiver = caller.await.unwrap().unwrap();
 
 		let mut statistics = sender.statistics();

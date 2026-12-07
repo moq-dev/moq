@@ -178,21 +178,6 @@ export class Subscribe {
 		const subscriberPriority = params.subscriberPriority ?? DEFAULT_WIRE;
 		const groupOrder = decodeGroupOrder(params.groupOrder ?? GroupOrder.Descending);
 
-		// FILL_PARAMETERS, INCLUDE_PROPERTIES, and the Range Filters are draft-22
-		// additions. An unknown message parameter is a protocol violation, so
-		// they stay rejected on the drafts that predate them rather than being quietly
-		// tolerated.
-		const draft22 = Filter.isDraft20(version);
-		if ((params.fillParameters !== undefined || params.includeProperties !== undefined) && !draft22) {
-			throw new Error("FILL_PARAMETERS and INCLUDE_PROPERTIES need draft-22");
-		}
-		if (params.rangeFilters && !Filter.hasRangeFilters(version)) {
-			throw new Error("Range Filters need draft-22");
-		}
-		if (params.trackPropertyFilter) {
-			throw new Error("TRACK_PROPERTY_FILTER is not allowed on SUBSCRIBE");
-		}
-
 		// An absent LOCATION_FILTER means the subscription is unfiltered.
 		const filter = params.subscriptionFilter ?? { kind: "unfiltered" as const };
 		const rawFill = params.fillParameters;
@@ -261,7 +246,7 @@ export class SubscribeOk {
 		await params.encode(w, version);
 
 		// Track Properties are the final field, so nothing may follow.
-		await Properties.encode(w, this.properties, version);
+		await Properties.encode(w, this.properties);
 	}
 
 	async encode(w: Writer, version: IetfVersion): Promise<void> {
@@ -277,7 +262,7 @@ export class SubscribeOk {
 		// LARGEST_OBJECT is required once the track has content, so rejecting it would tear
 		// down a session over a parameter compliant publishers must send.
 		const params = await Parameters.decode(r, version, "subscribe-ok");
-		const properties = await Properties.decode(r, version);
+		const properties = await Properties.decode(r);
 
 		return new SubscribeOk({ trackAlias, largest: params.largest, properties });
 	}

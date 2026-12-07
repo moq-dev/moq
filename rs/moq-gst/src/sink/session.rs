@@ -33,7 +33,8 @@ pub(crate) static CAT: LazyLock<gst::DebugCategory> =
 /// `Disconnected` (a drop the reconnect loop is still retrying), so a consumer watching
 /// `notify::status` learns when a connection is newly established or permanently rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, glib::Enum)]
-#[enum_type(name = "GstMoqSinkConnectionStatus")]
+#[enum_type(name = "GstMoqConnectionStatus")]
+#[non_exhaustive]
 pub enum ConnectionStatus {
 	/// No live session: either the first connect is still pending or an established one dropped and a
 	/// reconnect is in flight.
@@ -498,7 +499,7 @@ async fn forward_registered(
 					// The closed phase tells a stop from a give-up. A stop is what `Session::stop` asked
 					// for: its abort cannot cancel a poll already in flight, so the loop's end can reach
 					// the task before the task ends. The loop closes its phase before its channel.
-					let Phase::Closed { failure: Some(err) } = monitor.state().phase else {
+					let Phase::Closed { failure: Some(err), .. } = monitor.state().phase else {
 						return;
 					};
 					// The reconnect loop stopped on a terminal error (a first session that never became

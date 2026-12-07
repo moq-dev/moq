@@ -21,10 +21,6 @@ Steps:
 
 Public API: none. Wire: none.
 
-## Required
-
-- [Make unaccounted producer groups impossible and unify local and relay cache parity](/quest/m2/moq-net-publisher-accounting.md) - establishes publisher accounting baseline
-
 ## Related
 
 - [Exact fill drops](/quest/m3/exact-fill-drops.md) - bounded fill-drop record retention

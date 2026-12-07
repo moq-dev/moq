@@ -11,7 +11,7 @@ use super::{Streams, send};
 use crate::{
 	Dir, Side, StreamId, VarInt,
 	connection::spaces::Retransmits,
-	frame::{self, Frame, StreamMeta},
+	frame::{self, Frame, StreamMeta, StreamMetaVec},
 	transport_parameters::TransportParameters,
 };
 
@@ -144,14 +144,14 @@ impl Sender {
 	fn packet_after(&mut self, prefix: &[u8], size: usize) -> Vec<StreamMeta> {
 		let mut buf = Vec::with_capacity(size);
 		buf.extend_from_slice(prefix);
-		let written = self.state.write_frames(&mut buf, 0..size, true);
-		let frames = written.streams;
+		let mut frames = StreamMetaVec::new();
+		self.state.write_frames(&mut buf, 0..size, true, &mut frames);
 
 		// The packet's frames in order, and the wire bytes its datagrams took.
 		let mut datagram_bytes = 0;
 		let frames_in = match buf.is_empty() {
 			true => None,
-			false => Some(frame::Iter::new(Bytes::from(buf.clone())).unwrap()),
+			false => Some(frame::Iter::new(Bytes::from(buf.clone()), false).unwrap()),
 		};
 		for frame in frames_in.into_iter().flatten() {
 			match frame.unwrap() {

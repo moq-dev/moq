@@ -5,7 +5,7 @@ authors = ["Luke Curley"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.3.10"
+version = "0.22.0"
 edition = "2024"
 rust-version.workspace = true
 
@@ -22,15 +22,15 @@ default = []
 # methods and explicit-time model drivers stay available without it.
 async = ["dep:futures", "kio/async", "kio/runtime"]
 
-# Exposes the wire codecs to the `fuzz/` harness and the announce, codec, path, varint, frame, canonical storage, and live-edge benches,
+# Exposes the wire codecs to the `fuzz/` harness and the announce, codec, path, varint, frame, canonical storage, live-edge, and standby benches,
 # session views of an origin to the viewers bench, the lite publisher's run loop to the
 # publisher bench, and a lite-07 publisher's frame bounds to the ranges bench, through the
 # `fuzz` module. Its session targets run on kio's simulated clock. Off by default.
 fuzz = ["async", "kio/sim"]
 
 # `Client::with_ietf` and `Server::with_ietf`, which offer the lite-07 `ietf` extension:
-# moq-relay's door for its own links, not an API. Off by default and left out of docs.rs.
-relay = []
+# private to moq-relay's own links. Off by default and left out of docs.rs.
+_relay = []
 
 # `Client::with_solicit` and `Server::with_solicit`, which let a test act as a moq-transport
 # peer without MoQ Solicit. Meant for dev-dependencies. Off by default and left out of docs.rs.
@@ -43,8 +43,7 @@ bytes = { workspace = true }
 # space left but the flush unfinished, silently truncating the frame.
 flate2 = { workspace = true, features = ["zlib-rs", "runtime_detection"] }
 futures = { workspace = true, optional = true }
-hashbrown = { workspace = true }
-hashlink = { workspace = true }
+hashbrown = { workspace = true, features = ["default-hasher"] }
 kio = { workspace = true, features = ["macros"] }
 num_enum = { workspace = true }
 rand = { workspace = true }
@@ -60,10 +59,12 @@ criterion = { package = "bench-harness", path = "../bench-harness" }
 # Runs the group log's deferred frees before the backing bench reads the live heap.
 crossbeam-epoch = "0.9.21"
 futures = { workspace = true }
-# The tests' executor, with simulated time, and the exhaustive model checker.
-kio = { path = "../kio", features = ["model", "runtime", "sim"] }
+# The tests' executor, with simulated time and the installed manual clock.
+kio = { path = "../kio", features = ["manual", "runtime", "sim"] }
+# The exhaustive model checker for the state-machine tests.
+kla = { workspace = true }
 # This crate's own doors, for its integration tests and benches.
-moq-net = { path = ".", default-features = false, features = ["relay", "test-support"] }
+moq-net = { path = ".", default-features = false, features = ["_relay", "test-support"] }
 proptest = { workspace = true }
 serde_json = { workspace = true }
 # The benches run on tokio, the session fanout bench across worker threads. test-util
@@ -248,6 +249,11 @@ required-features = ["fuzz"]
 
 [[bench]]
 name = "edges"
+harness = false
+required-features = ["fuzz"]
+
+[[bench]]
+name = "standby"
 harness = false
 required-features = ["fuzz"]
 

@@ -91,7 +91,7 @@ async fn wire_sources(io_uring: bool) {
 					&& row.wire_tx > base.wire_tx
 					&& row.wire_rx > base.wire_rx
 					&& registry.snapshot().control().iter().any(|(_, class, bytes)| {
-						*class == moq_net::stats::Message::Announce && bytes.tx > 0 && bytes.rx > 0
+						*class == moq_net::stats::Message::Session && bytes.tx > 0 && bytes.rx > 0
 					}) {
 					break row;
 				}
@@ -119,7 +119,7 @@ async fn wire_sources(io_uring: bool) {
 			assert!(total > 0, "live {scheme} transport must reach the ops endpoint: {body}");
 		}
 		for direction in ["tx", "rx"] {
-			let prefix = format!("moq_relay_control_{direction}_bytes_total{{tier=\"\",class=\"announce\"}} ");
+			let prefix = format!("moq_relay_control_{direction}_bytes_total{{tier=\"\",class=\"session\"}} ");
 			let total: u64 = body
 				.lines()
 				.find_map(|line| line.strip_prefix(&prefix))

@@ -10,6 +10,8 @@ from moq_ffi import (
     MoqClient,
     MoqClientConfig,
     MoqCongestionControl,
+    MoqIdleTimeouts,
+    moq_idle_timeout_defaults,
     moq_versions,
 )
 
@@ -17,9 +19,10 @@ from ._records import Backoff, ClientTls, QuicConfig, WebSocketConfig, _implemen
 from .origin import AnnounceConsumer, Following, OriginConsumer, OriginProducer, Route
 from .session import Session
 from .subscribe import BroadcastConsumer
-from .types import Identity
+from .types import Identity, StableIdentity
 
 CongestionControl = MoqCongestionControl
+IdleTimeouts = MoqIdleTimeouts
 
 
 class _Connected(NamedTuple):
@@ -34,6 +37,12 @@ class _Connected(NamedTuple):
 def versions() -> list[str]:
     """The protocol versions offered by default, most preferred first, as ``versions`` spells them."""
     return moq_versions()
+
+
+def idle_timeout_defaults() -> IdleTimeouts:
+    """The default idle timeouts for QUIC and QMux (including WebSocket), for display while
+    ``QuicConfig.idle_timeout`` is unset."""
+    return moq_idle_timeout_defaults()
 
 
 class Client:
@@ -84,6 +93,9 @@ class Client:
     ``race`` and ``resolution_delay`` pace Happy Eyeballs. ``tls`` sets certificate trust
     and the mTLS identity (:class:`ClientTls`), and ``quic`` tunes the transport
     (:class:`QuicConfig`). ``None`` keeps the library default throughout.
+
+    ``implementation`` names the application to the peer, such as ``"my-app/1.2"``: its product
+    tokens go ahead of this package's own.
     """
 
     def __init__(
@@ -102,6 +114,7 @@ class Client:
         websocket: WebSocketConfig | None = None,
         once: bool = False,
         backoff: Backoff | None = None,
+        implementation: str | None = None,
         publish: OriginProducer | None = None,
         consume: OriginProducer | None = None,
     ) -> None:
@@ -121,7 +134,7 @@ class Client:
             websocket=(websocket or WebSocketConfig())._ffi(),
             once=once,
             backoff=(backoff or Backoff())._ffi(),
-            implementation=_implementation(),
+            implementation=_implementation(implementation),
             publish=None if publish is None else publish._inner,
             consume=None if consume is None else consume._inner,
         )
@@ -163,14 +176,12 @@ class Client:
             self._state = None
             state.inner.cancel()
 
-    def route(
-        self, path: str, *, hidden: bool = False, cost: int = 0, identity: Identity | None = None, epoch: int = 0
-    ) -> Route:
+    def route(self, path: str, *, hidden: bool = False, cost: int = 0, identity: StableIdentity | None = None) -> Route:
         """Create a route at ``path`` owning a broadcast to fill; hold it to keep it announced.
 
         See :meth:`OriginProducer.route`.
         """
-        return self._connected().publisher.route(path, hidden=hidden, cost=cost, identity=identity, epoch=epoch)
+        return self._connected().publisher.route(path, hidden=hidden, cost=cost, identity=identity)
 
     def announced(self, prefix: str = "", *, hidden: bool = False) -> AnnounceConsumer:
         """Async-iterate broadcasts at or beneath ``prefix``.
@@ -219,6 +230,7 @@ def connect(
     websocket: WebSocketConfig | None = None,
     once: bool = False,
     backoff: Backoff | None = None,
+    implementation: str | None = None,
     publish: OriginProducer | None = None,
     consume: OriginProducer | None = None,
 ) -> Client:
@@ -243,6 +255,7 @@ def connect(
         websocket=websocket,
         once=once,
         backoff=backoff,
+        implementation=implementation,
         publish=publish,
         consume=consume,
     )

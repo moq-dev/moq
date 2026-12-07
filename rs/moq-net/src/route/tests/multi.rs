@@ -10,8 +10,8 @@
 //! says what became of it. There is no hold, no doubt, and no timer: [`Router`] has
 //! no clock.
 //!
-//! [`Tune`] holds what the bake-off tried on top of the rule as written, each
-//! switched on its own so its cost and gain are measured apart. None is a timer.
+//! [`Tune`] holds what the bake-off kept on top of the rule as written. None is a
+//! timer.
 //!
 //! Across a scoped grant only claims travel: the receiver announces each again
 //! under its own Node ID with the chain of nodes that did so, and refuses one whose
@@ -30,28 +30,9 @@ pub(super) type Identity = Id;
 /// What a reader asks for: an Identity at a path.
 pub(super) type Broadcast = (Identity, Path);
 
-/// What a closed session says about the node at its far end: every route through
-/// it ranks as draining until that node's own word about the session arrives, or a
-/// newer session to it shows on a path.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum Suspect {
-	/// Nothing: the epic's rule as written.
-	#[default]
-	Never,
-	/// The rank travels in the offer, as a drain does.
-	Flagged,
-	/// Each node ranks by what it heard itself, and offers say nothing of it.
-	Local,
-}
-
-/// What the prototype adds to the epic's rule as written, each measured on its own.
+/// What the prototype adds to the epic's rule as written.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Tune {
-	pub suspect: Suspect,
-	/// A node that knows a closed session sends no route until every neighbour that
-	/// offered one through it has said so too: it uses its new routes at once and
-	/// advertises them once the news has settled around it.
-	pub quiet: bool,
 	/// A node keeps, per pair of nodes it heard a closed session for, the highest
 	/// session known closed, and refuses any path naming that pair at or below it,
 	/// for good: sessions between a pair are numbered upward, so the fact carries
@@ -60,9 +41,6 @@ pub(super) struct Tune {
 	/// A node advertises once it has read everything delivered to it, not after
 	/// every message.
 	pub batch: bool,
-	/// A route through a neighbour is refused while that neighbour's own route to
-	/// the same node says otherwise.
-	pub agree: bool,
 	/// A node that sent GOAWAY is named once per neighbour, as a closed session is,
 	/// so every route through it ranks as draining at once.
 	pub drain: bool,
@@ -149,15 +127,13 @@ pub(super) struct Here<'a> {
 	pub tune: Tune,
 	pub closed: &'a BTreeMap<(Id, Id), (u64, u64)>,
 	pub dead: &'a BTreeMap<Hop, Id>,
-	pub suspects: &'a BTreeMap<Id, BTreeSet<Hop>>,
 	pub draining: &'a BTreeSet<Id>,
 }
 
 impl Here<'_> {
 	/// `offer`, heard from a neighbour on `port` that sent GOAWAY when `draining`, as
-	/// it stands here, and whether it crosses a suspected node; `None` when this node
-	/// refuses it.
-	pub fn arrive(&self, port: &Port, draining: bool, offer: &Offer) -> Option<(Offer, bool)> {
+	/// it stands here; `None` when this node refuses it.
+	pub fn arrive(&self, port: &Port, draining: bool, offer: &Offer) -> Option<Offer> {
 		let floored = offer.path.windows(2).any(|pair| {
 			let (key, at) = floor_of(self.tune, pair[1], pair[0].node);
 			self.closed.get(&key).is_some_and(|highest| at <= *highest)
@@ -169,17 +145,14 @@ impl Here<'_> {
 		{
 			return None;
 		}
-		let named = |nodes: &dyn Fn(&Id) -> bool| offer.path.iter().any(|hop| nodes(&hop.node));
-		let suspect = named(&|node| self.suspects.contains_key(node));
-		let flagged = suspect && self.tune.suspect == Suspect::Flagged;
-		let offer = Offer {
+		let crosses_draining = offer.path.iter().any(|hop| self.draining.contains(&hop.node));
+		Some(Offer {
 			path: offer.path.clone(),
-			draining: offer.draining || draining || flagged || named(&|node| self.draining.contains(node)),
+			draining: offer.draining || draining || crosses_draining,
 			priority: offer.priority.min(port.priority),
 			cost: offer.cost + port.cost,
 			marked: offer.marked || port.upstream,
-		};
-		Some((offer, suspect))
+		})
 	}
 }
 
@@ -298,14 +271,11 @@ struct Heard {
 pub(super) struct Best<N> {
 	pub via: N,
 	pub offer: Offer,
-	/// It crosses a node this node suspects, which no offer says.
-	pub suspect: bool,
 }
 
 impl<N> Best<N> {
 	pub fn rank(&self) -> (bool, Reverse<i8>, Metric) {
-		let (draining, priority, cost) = self.offer.rank();
-		(draining || self.suspect, priority, cost)
+		self.offer.rank()
 	}
 }
 
@@ -364,7 +334,7 @@ pub(super) struct Kept {
 	pub heard: usize,
 	/// Claims sent across scoped grants.
 	pub foreign: usize,
-	/// Dead hops and suspected nodes.
+	/// Dead hops and draining nodes.
 	pub pending: usize,
 	/// Pairs of nodes with a session known closed, kept for good.
 	pub closed: usize,
@@ -379,8 +349,6 @@ pub(super) struct Router<N> {
 	heard: BTreeMap<Id, BTreeMap<N, Heard>>,
 	/// Closed sessions some heard route still names, each with its far end.
 	dead: BTreeMap<Hop, Id>,
-	/// Nodes at the far end of a closed session, by the near ends that said so.
-	suspects: BTreeMap<Id, BTreeSet<Hop>>,
 	/// The highest session known closed that the first node held to the second, as
 	/// the start of the first and its session.
 	closed: BTreeMap<(Id, Id), (u64, u64)>,
@@ -411,8 +379,6 @@ pub(super) struct Router<N> {
 	ended: BTreeSet<Broadcast>,
 	out: Vec<(N, Msg)>,
 	events: Vec<Event>,
-	/// Routes and claims visited, to compare work.
-	work: usize,
 }
 
 impl<N: Key> Router<N> {
@@ -424,7 +390,6 @@ impl<N: Key> Router<N> {
 			peers: BTreeMap::new(),
 			heard: BTreeMap::new(),
 			dead: BTreeMap::new(),
-			suspects: BTreeMap::new(),
 			closed: BTreeMap::new(),
 			draining: BTreeSet::new(),
 			stale: BTreeSet::new(),
@@ -442,7 +407,6 @@ impl<N: Key> Router<N> {
 			ended: BTreeSet::new(),
 			out: Vec::new(),
 			events: Vec::new(),
-			work: 0,
 		};
 		router.known.insert(me, Known::default());
 		router
@@ -455,7 +419,6 @@ impl<N: Key> Router<N> {
 			tune: self.tune,
 			closed: &self.closed,
 			dead: &self.dead,
-			suspects: &self.suspects,
 			draining: &self.draining,
 		}
 	}
@@ -468,9 +431,6 @@ impl<N: Key> Router<N> {
 
 	/// Tell every neighbour of each route that changed.
 	fn advertise(&mut self) {
-		if self.tune.quiet && !self.dead.is_empty() {
-			return;
-		}
 		let peers: Vec<N> = self.peers.keys().copied().collect();
 		while let Some(origin) = self.stale.pop_first() {
 			for &peer in &peers {
@@ -491,10 +451,6 @@ impl<N: Key> Router<N> {
 		std::mem::take(&mut self.events)
 	}
 
-	pub fn work(&self) -> usize {
-		self.work
-	}
-
 	pub fn shown(&self, broadcast: &Broadcast) -> Option<bool> {
 		self.shown.get(broadcast).copied()
 	}
@@ -512,15 +468,6 @@ impl<N: Key> Router<N> {
 				draining: false,
 			},
 		);
-		// A session to a suspected node is its own word that it lives.
-		if let Some(nears) = self.suspects.get_mut(&id) {
-			let me = self.me;
-			nears.retain(|near| near.node != me);
-			if nears.is_empty() {
-				self.suspects.remove(&id);
-			}
-			self.reselect_all();
-		}
 		match port.role {
 			Role::Routing => {
 				let me = self.me;
@@ -600,7 +547,6 @@ impl<N: Key> Router<N> {
 
 	/// `node` is draining: `from` said so, or its own GOAWAY when `None`.
 	fn drains(&mut self, node: Id, from: Option<N>) {
-		self.work += 1;
 		if !self.draining.insert(node) {
 			return;
 		}
@@ -635,13 +581,11 @@ impl<N: Key> Router<N> {
 	}
 
 	fn route(&mut self, from: N, origin: Id, offer: Option<Offer>) {
-		self.work += 1;
 		if origin == self.me {
 			return;
 		}
 		match offer {
 			Some(offer) => {
-				self.vouch(&offer);
 				let offers = self.heard.entry(origin).or_default();
 				match offers.get_mut(&from) {
 					Some(heard) => {
@@ -672,29 +616,6 @@ impl<N: Key> Router<N> {
 		self.reselect(origin);
 	}
 
-	/// A path that crosses a suspected node and then a newer session of the near end
-	/// that cast the suspicion shows the two met again.
-	fn vouch(&mut self, offer: &Offer) {
-		if self.suspects.is_empty() {
-			return;
-		}
-		let mut lifted = false;
-		for pair in offer.path.windows(2) {
-			let (far, near) = (pair[0].node, pair[1]);
-			if let Some(nears) = self.suspects.get_mut(&far) {
-				let before = nears.len();
-				nears.retain(|cast| cast.node != near.node || cast.session >= near.session);
-				lifted |= nears.len() != before;
-				if nears.is_empty() {
-					self.suspects.remove(&far);
-				}
-			}
-		}
-		if lifted {
-			self.reselect_all();
-		}
-	}
-
 	/// `from` no longer offers `origin`: its copy of the claims went with the route.
 	fn unheard(&mut self, origin: Id, from: N) {
 		if let Some(known) = self.known.get_mut(&origin)
@@ -716,7 +637,6 @@ impl<N: Key> Router<N> {
 		let Some(heard) = self.heard.get_mut(&origin).and_then(|offers| offers.get_mut(&from)) else {
 			return;
 		};
-		self.work += changes.len();
 		for (broadcast, change) in &changes {
 			match change {
 				Change::Live(claim) => heard.items.insert(broadcast.clone(), claim.clone()),
@@ -749,7 +669,6 @@ impl<N: Key> Router<N> {
 							false => (broadcast.clone(), Change::Lost),
 						}),
 				);
-				self.work += heard.items.len();
 				diff
 			}
 		};
@@ -816,7 +735,6 @@ impl<N: Key> Router<N> {
 		let peer = &self.peers[&from];
 		let (cost, priority, scoped) = (peer.port.cost, peer.port.priority, peer.port.role == Role::Scoped);
 		for (broadcast, change) in changes {
-			self.work += 1;
 			let change = match change {
 				// A claim that already crossed this node came round a ring of grants.
 				Change::Live(claim) if claim.chain.contains(&self.me) => Change::Lost,
@@ -896,7 +814,6 @@ impl<N: Key> Router<N> {
 
 	/// A session closed: this node's own when `from` is `None`.
 	fn closed(&mut self, hop: Hop, far: Id, from: Option<N>) {
-		self.work += 1;
 		// The neighbour's word ends every route it offered through the session.
 		if let Some(from) = from {
 			for heard in self.heard.values_mut().filter_map(|offers| offers.get_mut(&from)) {
@@ -917,13 +834,6 @@ impl<N: Key> Router<N> {
 			})
 			.map(|(&peer, _)| peer)
 			.collect();
-		// The far end's own word about a session lifts what its near end cast on it.
-		if let Some(nears) = self.suspects.get_mut(&hop.node) {
-			nears.retain(|near| near.node != far);
-			if nears.is_empty() {
-				self.suspects.remove(&hop.node);
-			}
-		}
 		let news = !self.dead.contains_key(&hop) && (named || !tell.is_empty() || from.is_none());
 		if news {
 			if named {
@@ -939,21 +849,14 @@ impl<N: Key> Router<N> {
 					}
 				}
 			}
-			let answered = self
-				.dead
-				.iter()
-				.any(|(word, about)| word.node == far && *about == hop.node);
-			if self.tune.suspect != Suspect::Never && !answered {
-				self.suspects.entry(far).or_default().insert(hop);
-			}
 		}
 		self.forget();
 		self.reselect_all();
 	}
 
-	/// Forget each dead hop and suspected node no heard route names.
+	/// Forget each dead hop and draining node no heard route names.
 	fn forget(&mut self) {
-		if self.dead.is_empty() && self.suspects.is_empty() && self.draining.is_empty() {
+		if self.dead.is_empty() && self.draining.is_empty() {
 			return;
 		}
 		let mut hops = BTreeSet::new();
@@ -969,9 +872,7 @@ impl<N: Key> Router<N> {
 				nodes.insert(hop.node);
 			}
 		}
-		self.work += hops.len();
 		self.dead.retain(|hop, _| hops.contains(hop));
-		self.suspects.retain(|node, _| nodes.contains(node));
 		self.draining.retain(|node| nodes.contains(node));
 	}
 
@@ -989,11 +890,11 @@ impl<N: Key> Router<N> {
 			let Some(peer) = self.peers.get(&via) else {
 				continue;
 			};
-			if heard.ended || (self.tune.agree && !self.agrees(origin, via, &heard.offer)) {
+			if heard.ended {
 				continue;
 			}
-			if let Some((offer, suspect)) = here.arrive(&peer.port, peer.draining, &heard.offer) {
-				out.push(Best { via, offer, suspect });
+			if let Some(offer) = here.arrive(&peer.port, peer.draining, &heard.offer) {
+				out.push(Best { via, offer });
 			}
 		}
 		out
@@ -1007,7 +908,6 @@ impl<N: Key> Router<N> {
 	/// Pick the route to `origin` and tell every neighbour what changed.
 	fn reselect(&mut self, origin: Id) {
 		let current = self.best.get(&origin).map(|best| best.via);
-		self.work += self.heard.get(&origin).map_or(0, BTreeMap::len);
 		let pick = (self.candidates(origin).into_iter()).min_by_key(|best| order(best, current));
 		if self.best.get(&origin) == pick.as_ref() {
 			return;
@@ -1022,28 +922,9 @@ impl<N: Key> Router<N> {
 		if (was != now || moved)
 			&& let Some(known) = self.known.get(&origin)
 		{
-			self.work += known.items.len();
 			self.dirty.extend(known.items.keys().cloned());
 		}
 		self.stale.insert(origin);
-	}
-
-	/// Whether `offer`, heard from `via`, crosses no other neighbour whose own route
-	/// to `origin` differs: a neighbour's word about its route is newer than anyone's
-	/// copy of it.
-	fn agrees(&self, origin: Id, via: N, offer: &Offer) -> bool {
-		let Some(offers) = self.heard.get(&origin) else {
-			return true;
-		};
-		(offers.iter())
-			.filter(|(peer, own)| **peer != via && !own.ended)
-			.all(|(peer, own)| {
-				let id = self.peers[peer].id;
-				match offer.path.iter().position(|hop| hop.node == id) {
-					Some(at) => offer.path[..=at] == own.offer.path[..],
-					None => true,
-				}
-			})
 	}
 
 	/// What `peer` should hear of `origin` now.
@@ -1085,7 +966,6 @@ impl<N: Key> Router<N> {
 			&& let Some(known) = self.known.get(&origin)
 			&& known.floor > 0
 		{
-			self.work += known.items.len();
 			let changes = (known.items.iter())
 				.map(|(broadcast, claim)| (broadcast.clone(), Change::Live(claim.clone())))
 				.collect();
@@ -1167,7 +1047,6 @@ impl<N: Key> Router<N> {
 	/// Bring what a reader sees, and what scoped neighbours are told, up to date.
 	fn refresh(&mut self) {
 		while let Some(broadcast) = self.dirty.pop_first() {
-			self.work += 1;
 			let known = self.claimants.contains_key(&broadcast);
 			let available = self.closest(&broadcast).is_some();
 			let mut emit = |kind| {
@@ -1267,7 +1146,7 @@ impl<N: Key> Router<N> {
 			items: self.known.values().map(|known| known.items.len()).sum(),
 			heard: heard().map(|heard| heard.items.len()).sum(),
 			foreign: self.foreign.values().map(BTreeMap::len).sum(),
-			pending: self.dead.len() + self.suspects.len() + self.draining.len(),
+			pending: self.dead.len() + self.draining.len(),
 			closed: self.closed.len(),
 		}
 	}
@@ -1325,7 +1204,6 @@ pub(super) struct MultiSim {
 	lives: BTreeMap<Broadcast, u64>,
 	pub stats: Stats,
 	pub events: Vec<Seen>,
-	spent: usize,
 }
 
 impl MultiSim {
@@ -1344,7 +1222,6 @@ impl MultiSim {
 			lives: BTreeMap::new(),
 			stats: Stats::default(),
 			events: Vec::new(),
-			spent: 0,
 		}
 	}
 
@@ -1454,8 +1331,7 @@ impl MultiSim {
 			self.close(node, peer);
 		}
 		self.restarts[node] += 1;
-		if let Spot::Relay(router) = &self.spots[node] {
-			self.spent += router.work();
+		if matches!(self.spots[node], Spot::Relay(_)) {
 			self.spots[node] = Spot::Relay(Box::new(Router::new(hop(node, self.restarts[node]), self.tune)));
 		}
 	}
@@ -1639,14 +1515,6 @@ impl MultiSim {
 			}
 		}
 		Some((hops, false))
-	}
-
-	pub fn work(&self) -> usize {
-		self.spent
-			+ (0..self.spots.len())
-				.filter_map(|node| self.router(node))
-				.map(Router::work)
-				.sum::<usize>()
 	}
 
 	pub fn kept(&self) -> Kept {

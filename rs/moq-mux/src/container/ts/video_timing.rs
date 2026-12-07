@@ -30,8 +30,9 @@ pub(crate) struct Clock {
 	avc: AvcPoc,
 	hevc: Option<HevcPoc>,
 	anchor: Option<Anchor>,
-	avc_ctx: Option<Arc<kodecs_h264::Parser>>,
-	avc_update: Option<Option<Arc<kodecs_h264::Parser>>>,
+	/// Updated in place as each access unit parses, since kodecs-h264's parser has no `Clone` to
+	/// stage an update with, and dropped when one fails.
+	avc_ctx: Option<kodecs_h264::Parser>,
 	hevc_ctx: Option<Arc<kodecs_h265::Parser>>,
 	hevc_update: Option<Option<Arc<kodecs_h265::Parser>>>,
 }
@@ -41,14 +42,10 @@ impl Clock {
 		self.avc = AvcPoc::default();
 		self.hevc = None;
 		self.anchor = None;
-		self.avc_update = None;
 		self.hevc_update = None;
 	}
 
 	pub fn commit(&mut self) {
-		if let Some(ctx) = self.avc_update.take() {
-			self.avc_ctx = ctx;
-		}
 		if let Some(ctx) = self.hevc_update.take() {
 			self.hevc_ctx = ctx;
 		}
@@ -95,76 +92,72 @@ impl Clock {
 	}
 
 	pub fn avc<'a>(&mut self, unit: &Unit, params: impl Iterator<Item = &'a Bytes>) -> Result<Timestamp> {
+		let bootstrap: Vec<_> = match self.avc_ctx {
+			None => params.cloned().collect(),
+			Some(_) => Vec::new(),
+		};
+		// The assembly already bounds an access unit, so the parser needs no budget of its own.
+		let mut ctx = self
+			.avc_ctx
+			.take()
+			.unwrap_or_else(|| kodecs_h264::Parser::new(usize::MAX));
 		let parsed = (|| {
-			let mut ctx = self.avc_ctx.clone().unwrap_or_default();
-			let bootstrap: Vec<_> = if self.avc_ctx.is_none() {
-				params.cloned().collect()
-			} else {
-				Vec::new()
-			};
 			for bytes in bootstrap.into_iter().chain(nals(&unit.data)?) {
-				let nal = kodecs_h264::Nalu::new(&bytes).map_err(|err| err.to_string())?;
-				if bytes[0] & 0x80 != 0 {
-					return Err("AVC NAL sets forbidden_zero_bit".to_owned());
+				// Only parameter sets and slice headers (whole slices or data partition A) bear on
+				// timing; a damaged SEI or extension unit must not cost the access unit its clock.
+				if !matches!(bytes.first().map(|byte| byte & 0x1f), Some(1 | 2 | 5 | 7 | 8)) {
+					continue;
 				}
-				let header = nal.header;
-				match header.type_ {
-					kodecs_h264::NaluType::Sps => {
-						Arc::make_mut(&mut ctx).parse_sps(&nal).map_err(|err| err.to_string())?;
-					}
-					kodecs_h264::NaluType::Pps => {
-						Arc::make_mut(&mut ctx).parse_pps(&nal).map_err(|err| err.to_string())?;
-					}
-					kind if kind.is_slice() => {
-						// A slice brings the PPS it names up to date with a changed SPS.
-						let hdr = Arc::make_mut(&mut ctx)
-							.parse_slice_header(nal)
-							.map_err(|err| err.to_string())?
-							.header;
-						let pps = ctx.get_pps(hdr.pic_parameter_set_id).ok_or("missing AVC PPS")?;
-						let sps = &pps.sps;
-						let vui = &sps.vui_parameters;
-						let rate = (self.temporal_poc
-							&& sps.vui_parameters_present_flag
-							&& vui.timing_info_present_flag
-							&& vui.fixed_frame_rate_flag)
-							.then(|| Rate {
-								numerator: vui.num_units_in_tick.into(),
-								denominator: vui.time_scale,
-							});
-						let picture = AvcSlice {
-							idr: header.idr_pic_flag(),
-							reference: header.ref_idc != 0,
-							header: AvcHeader {
-								frame_num: hdr.frame_num,
-								pic_order_cnt_lsb: hdr.pic_order_cnt_lsb.into(),
-								field_pic_flag: hdr.field_pic_flag,
-								bottom_field_flag: hdr.bottom_field_flag,
-								delta_pic_order_cnt_bottom: hdr.delta_pic_order_cnt_bottom,
-								delta_pic_order_cnt: hdr.delta_pic_order_cnt,
-								mmco5: hdr
-									.dec_ref_pic_marking
-									.inner
-									.iter()
-									.any(|op| op.memory_management_control_operation == 5),
-							},
-						};
-						let sps = AvcSps::from(&**sps);
-						let (poc, mmco5) = self.avc.compute(&picture, &sps)?;
-						let idr = picture.idr;
-						self.avc_update = Some(Some(ctx));
-						return Ok((poc, rate, idr, mmco5));
-					}
-					_ => {}
-				}
+				let header = kodecs_h264::Nalu::new(&bytes, usize::MAX)
+					.map_err(|err| err.to_string())?
+					.header;
+				// Parameter sets are stored, and an updated SPS brings the PPSs naming it up to date.
+				let kodecs_h264::Unit::Slice { header: hdr, sps, .. } =
+					ctx.parse(&bytes).map_err(|err| err.to_string())?
+				else {
+					continue;
+				};
+				let rate = sps
+					.vui
+					.as_ref()
+					.and_then(|vui| vui.timing)
+					.filter(|timing| self.temporal_poc && timing.fixed_frame_rate)
+					.map(|timing| Rate {
+						numerator: timing.num_units_in_tick.into(),
+						denominator: timing.time_scale,
+					});
+				let picture = AvcSlice {
+					idr: header.type_ == kodecs_h264::NaluType::SliceIdr,
+					reference: header.ref_idc != 0,
+					header: AvcHeader {
+						frame_num: hdr.frame_num,
+						pic_order_cnt_lsb: hdr.pic_order_cnt_lsb,
+						field_pic: hdr.field_pic,
+						bottom_field: hdr.bottom_field,
+						delta_pic_order_cnt_bottom: hdr.delta_pic_order_cnt_bottom,
+						delta_pic_order_cnt: hdr.delta_pic_order_cnt,
+						mmco5: match &hdr.marking {
+							Some(kodecs_h264::Marking::Adaptive(ops)) => ops.contains(&kodecs_h264::Mmco::ForgetAll),
+							_ => false,
+						},
+					},
+				};
+				let sps = AvcSps {
+					log2_max_frame_num: sps.log2_max_frame_num,
+					pic_order_cnt: sps.pic_order_cnt.clone(),
+				};
+				let (poc, mmco5) = self.avc.compute(&picture, &sps)?;
+				return Ok((poc, rate, picture.idr, mmco5));
 			}
 			Err("missing AVC picture".to_owned())
 		})();
 		let (poc, rate, reset, mmco5) = match parsed {
-			Ok(parsed) => parsed,
+			Ok(parsed) => {
+				self.avc_ctx = Some(ctx);
+				parsed
+			}
 			Err(err) => {
 				self.reset();
-				self.avc_update = Some(None);
 				return unit
 					.pts
 					.ok_or_else(|| malformed!("TS video timestamp cannot be derived: {err}"));
@@ -206,9 +199,7 @@ impl Clock {
 						// A refused PPS whose id reads drops that id from the parser, so only slices
 						// naming it lose their clock; one without a readable id could leave any set stale.
 						if let Err(err) = Arc::make_mut(&mut ctx).parse_pps(&nal) {
-							kodecs_h264::BitReader::ebsp(nal.payload())
-								.read_ue_max::<u32>(63)
-								.map_err(|_| err.to_string())?;
+							kodecs_h265::Pps::peek_id(nal.payload()).map_err(|_| err.to_string())?;
 						}
 					}
 					kind if kind.is_vcl() => {
@@ -296,12 +287,12 @@ struct AvcPoc {
 	ref_msb: i64,
 	ref_lsb: i64,
 	ref_top: i64,
-	ref_bottom_field: bool,
 	ref_mmco5: bool,
 	mmco5: bool,
 }
 
 impl AvcPoc {
+	/// The picture order count of a frame or field (8.2.1).
 	fn compute(&mut self, slice: &AvcSlice, sps: &AvcSps) -> Result<(i64, bool), String> {
 		let hdr = &slice.header;
 		let idr = slice.idr;
@@ -311,22 +302,22 @@ impl AvcPoc {
 			0
 		} else if frame < self.frame_num {
 			self.frame_offset
-				.checked_add(1 << (sps.log2_max_frame_num_minus4 + 4))
+				.checked_add(1 << sps.log2_max_frame_num)
 				.ok_or("AVC frame number overflow")?
 		} else {
 			self.frame_offset
 		};
-		let (top, bottom, msb) = match sps.pic_order_cnt_type {
-			0 => {
+		let (top, bottom, msb) = match &sps.pic_order_cnt {
+			kodecs_h264::PicOrderCnt::Lsb { log2_max_lsb } => {
 				let (prev_msb, prev_lsb) = if idr {
 					(0, 0)
 				} else if self.ref_mmco5 {
-					(0, if self.ref_bottom_field { 0 } else { self.ref_top })
+					(0, self.ref_top)
 				} else {
 					(self.ref_msb, self.ref_lsb)
 				};
 				let lsb = i64::from(hdr.pic_order_cnt_lsb);
-				let max = 1 << (sps.log2_max_pic_order_cnt_lsb_minus4 + 4);
+				let max = 1 << *log2_max_lsb;
 				let msb = if lsb < prev_lsb && prev_lsb - lsb >= max / 2 {
 					prev_msb.checked_add(max)
 				} else if lsb > prev_lsb && lsb - prev_lsb > max / 2 {
@@ -337,68 +328,64 @@ impl AvcPoc {
 				.ok_or("AVC POC overflow")?;
 				let top = msb.checked_add(lsb).ok_or("AVC POC overflow")?;
 				let bottom = top
-					.checked_add(if hdr.field_pic_flag {
-						0
-					} else {
-						i64::from(hdr.delta_pic_order_cnt_bottom)
-					})
+					.checked_add(i64::from(hdr.delta_pic_order_cnt_bottom))
 					.ok_or("AVC POC overflow")?;
 				(top, bottom, msb)
 			}
-			1 | 2 => {
-				let mut abs = offset.checked_add(frame).ok_or("AVC POC overflow")?;
-				let base = if sps.pic_order_cnt_type == 2 {
-					if idr {
-						0
-					} else {
-						abs.checked_mul(2)
-							.and_then(|n| n.checked_sub(i64::from(!reference)))
-							.ok_or("AVC POC overflow")?
-					}
+			kodecs_h264::PicOrderCnt::Decode => {
+				let abs = offset.checked_add(frame).ok_or("AVC POC overflow")?;
+				let top = if idr {
+					0
 				} else {
-					let cycle = i64::from(sps.num_ref_frames_in_pic_order_cnt_cycle);
-					if cycle == 0 {
-						abs = 0;
-					}
-					if !reference && abs > 0 {
-						abs -= 1;
-					}
-					let mut expected = 0i64;
-					if abs > 0 {
-						let offsets = &sps.offset_for_ref_frame[..cycle as usize];
-						let sum: i64 = offsets.iter().map(|&n| i64::from(n)).sum();
-						expected = ((abs - 1) / cycle).checked_mul(sum).ok_or("AVC POC overflow")?;
-						for &n in &offsets[..=((abs - 1) % cycle) as usize] {
-							expected = expected.checked_add(n.into()).ok_or("AVC POC overflow")?;
-						}
-					}
-					if !reference {
-						expected = expected
-							.checked_add(sps.offset_for_non_ref_pic.into())
-							.ok_or("AVC POC overflow")?;
-					}
-					expected
+					abs.checked_mul(2)
+						.and_then(|n| n.checked_sub(i64::from(!reference)))
+						.ok_or("AVC POC overflow")?
 				};
-				let top = base
+				(top, top, 0)
+			}
+			kodecs_h264::PicOrderCnt::Cycle {
+				offset_for_non_ref_pic,
+				offset_for_top_to_bottom_field,
+				offset_for_ref_frame: offsets,
+				..
+			} => {
+				let mut abs = offset.checked_add(frame).ok_or("AVC POC overflow")?;
+				let cycle = offsets.len() as i64;
+				if cycle == 0 {
+					abs = 0;
+				}
+				if !reference && abs > 0 {
+					abs -= 1;
+				}
+				let mut expected = 0i64;
+				if abs > 0 {
+					let sum: i64 = offsets.iter().map(|&n| i64::from(n)).sum();
+					expected = ((abs - 1) / cycle).checked_mul(sum).ok_or("AVC POC overflow")?;
+					for &n in &offsets[..=((abs - 1) % cycle) as usize] {
+						expected = expected.checked_add(n.into()).ok_or("AVC POC overflow")?;
+					}
+				}
+				if !reference {
+					expected = expected
+						.checked_add((*offset_for_non_ref_pic).into())
+						.ok_or("AVC POC overflow")?;
+				}
+				let top = expected
 					.checked_add(i64::from(hdr.delta_pic_order_cnt[0]))
 					.ok_or("AVC POC overflow")?;
-				let bottom = if sps.pic_order_cnt_type == 2 {
-					Some(top)
-				} else if hdr.field_pic_flag {
-					top.checked_add(sps.offset_for_top_to_bottom_field.into())
-				} else {
-					top.checked_add(sps.offset_for_top_to_bottom_field.into())
-						.and_then(|n| n.checked_add(hdr.delta_pic_order_cnt[1].into()))
-				}
-				.ok_or("AVC POC overflow")?;
+				let bottom = top
+					.checked_add((*offset_for_top_to_bottom_field).into())
+					.and_then(|n| n.checked_add(hdr.delta_pic_order_cnt[1].into()))
+					.ok_or("AVC POC overflow")?;
 				(top, bottom, 0)
 			}
-			_ => return Err("invalid AVC POC type".to_owned()),
 		};
-		let poc = if hdr.field_pic_flag {
-			if hdr.bottom_field_flag { bottom } else { top }
-		} else {
-			top.min(bottom)
+		// A field omits the bottom deltas, which parse as 0, so the frame formulas give each field's
+		// count, and after MMCO 5 a field's `ref_top` is 0 as 8.2.1.1 sets for a bottom one.
+		let poc = match (hdr.field_pic, hdr.bottom_field) {
+			(false, _) => top.min(bottom),
+			(true, false) => top,
+			(true, true) => bottom,
 		};
 		let mmco5 = hdr.mmco5;
 		self.frame_num = if mmco5 { 0 } else { frame };
@@ -408,7 +395,6 @@ impl AvcPoc {
 			self.ref_msb = msb;
 			self.ref_lsb = hdr.pic_order_cnt_lsb.into();
 			self.ref_top = top - if mmco5 { poc } else { 0 };
-			self.ref_bottom_field = hdr.field_pic_flag && hdr.bottom_field_flag;
 			self.ref_mmco5 = mmco5;
 		}
 		Ok((poc, mmco5))
@@ -425,7 +411,7 @@ struct HevcPoc {
 mod tests {
 	use super::*;
 
-	fn slice(frame: u16, lsb: u16, reference: bool, idr: bool) -> AvcSlice {
+	fn slice(frame: u32, lsb: u16, reference: bool, idr: bool) -> AvcSlice {
 		AvcSlice {
 			header: AvcHeader {
 				frame_num: frame,
@@ -437,14 +423,18 @@ mod tests {
 		}
 	}
 
+	/// POC type 0 with a four-bit LSB, the narrowest the syntax allows.
+	fn lsb_sps() -> AvcSps {
+		AvcSps {
+			log2_max_frame_num: 4,
+			pic_order_cnt: kodecs_h264::PicOrderCnt::Lsb { log2_max_lsb: 4 },
+		}
+	}
+
 	#[test]
 	fn sparse_reordered_pocs_and_wrap_use_the_previous_reference() {
 		let mut state = AvcPoc::default();
-		let sps = AvcSps {
-			pic_order_cnt_type: 0,
-			log2_max_pic_order_cnt_lsb_minus4: 0,
-			..Default::default()
-		};
+		let sps = lsb_sps();
 		for (frame, lsb, reference, expected) in [
 			(0, 0, true, 0),
 			(1, 6, true, 6),
@@ -468,12 +458,14 @@ mod tests {
 	#[test]
 	fn poc_types_one_and_two_keep_cycle_offsets_and_nonreference_pictures() {
 		let mut sps = AvcSps {
-			pic_order_cnt_type: 1,
-			num_ref_frames_in_pic_order_cnt_cycle: 2,
-			offset_for_non_ref_pic: -1,
-			..Default::default()
+			log2_max_frame_num: 4,
+			pic_order_cnt: kodecs_h264::PicOrderCnt::Cycle {
+				delta_always_zero: false,
+				offset_for_non_ref_pic: -1,
+				offset_for_top_to_bottom_field: 0,
+				offset_for_ref_frame: vec![2, 4],
+			},
 		};
-		sps.offset_for_ref_frame = vec![2, 4];
 		let mut state = AvcPoc::default();
 		for (frame, reference, expected) in [(0, true, 0), (1, true, 2), (2, true, 6), (3, false, 5), (3, true, 8)] {
 			assert_eq!(
@@ -481,7 +473,7 @@ mod tests {
 				expected
 			);
 		}
-		sps.pic_order_cnt_type = 2;
+		sps.pic_order_cnt = kodecs_h264::PicOrderCnt::Decode;
 		let mut state = AvcPoc::default();
 		for (frame, reference, expected) in [
 			(0, true, 0),
@@ -502,11 +494,7 @@ mod tests {
 
 	#[test]
 	fn mmco_five_renumbers_future_pictures_without_reusing_the_old_clock() {
-		let sps = AvcSps {
-			pic_order_cnt_type: 0,
-			log2_max_pic_order_cnt_lsb_minus4: 0,
-			..Default::default()
-		};
+		let sps = lsb_sps();
 		let mut state = AvcPoc::default();
 		state.compute(&slice(0, 0, true, true), &sps).unwrap();
 		let mut reset = slice(1, 6, true, false);
@@ -537,6 +525,83 @@ mod tests {
 			clock.stamp(None, 1, None, false).is_err(),
 			"a missing clock never repeats an earlier PTS"
 		);
+	}
+
+	/// Each field of a pair takes its own count: the top field's, or the bottom's past
+	/// `offset_for_top_to_bottom_field`.
+	#[test]
+	fn fields_take_their_own_parity_count() {
+		let field = |frame, lsb, bottom, idr| {
+			let mut slice = slice(frame, lsb, true, idr);
+			slice.header.field_pic = true;
+			slice.header.bottom_field = bottom;
+			slice
+		};
+		let mut state = AvcPoc::default();
+		for (frame, lsb, bottom, expected) in [(0, 0, false, 0), (0, 1, true, 1), (1, 4, false, 4), (1, 5, true, 5)] {
+			assert_eq!(
+				state
+					.compute(&field(frame, lsb, bottom, expected == 0), &lsb_sps())
+					.unwrap()
+					.0,
+				expected
+			);
+		}
+		let sps = AvcSps {
+			log2_max_frame_num: 4,
+			pic_order_cnt: kodecs_h264::PicOrderCnt::Cycle {
+				delta_always_zero: true,
+				offset_for_non_ref_pic: 0,
+				offset_for_top_to_bottom_field: 1,
+				offset_for_ref_frame: vec![2],
+			},
+		};
+		let mut state = AvcPoc::default();
+		for (frame, bottom, expected) in [(0, false, 0), (0, true, 1), (1, false, 2), (1, true, 3)] {
+			assert_eq!(
+				state
+					.compute(&field(frame, 0, bottom, frame == 0 && !bottom), &sps)
+					.unwrap()
+					.0,
+				expected
+			);
+		}
+	}
+
+	/// Only parameter sets and slices reach the AVC parser, so an SEI with a damaged header
+	/// costs no access unit its clock.
+	#[test]
+	fn avc_skips_a_damaged_sei() {
+		// libx264's Constrained Baseline 64x64 stream: its SPS, PPS, and the start of its IDR slice.
+		const SPS: [u8; 23] = [
+			0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x04, 0x26, 0xc0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00,
+			0xf0, 0x3c, 0x48, 0x99, 0x20,
+		];
+		const PPS: [u8; 5] = [0x68, 0xcb, 0x83, 0xcb, 0x20];
+		const IDR: [u8; 12] = [0x65, 0x88, 0x84, 0x1d, 0xf1, 0x08, 0x8a, 0xb8, 0x30, 0x21, 0x69, 0xc0];
+		let unit = |nals: &[&[u8]], pts: Option<Timestamp>| {
+			let mut data = Vec::new();
+			for nal in nals {
+				data.extend_from_slice(&[0, 0, 0, 1]);
+				data.extend_from_slice(nal);
+			}
+			Unit {
+				data: data.into(),
+				pts,
+				reorder: None,
+				end_sequence: false,
+				parameters: false,
+				_retained: super::super::Retained::new(Arc::default()),
+			}
+		};
+		let pts = Some(Timestamp::from_micros(0).unwrap());
+
+		// An SEI setting forbidden_zero_bit.
+		let mut clock = Clock::default();
+		clock
+			.avc(&unit(&[&SPS, &PPS, &[0x86, 0x05], &IDR], pts), std::iter::empty())
+			.unwrap();
+		assert!(clock.avc_ctx.is_some(), "the damaged SEI dropped the parser");
 	}
 
 	#[test]
@@ -607,35 +672,15 @@ struct AvcSlice {
 }
 #[derive(Default)]
 struct AvcHeader {
-	frame_num: u16,
+	frame_num: u32,
 	pic_order_cnt_lsb: u32,
-	field_pic_flag: bool,
-	bottom_field_flag: bool,
+	field_pic: bool,
+	bottom_field: bool,
 	delta_pic_order_cnt_bottom: i32,
 	delta_pic_order_cnt: [i32; 2],
 	mmco5: bool,
 }
-#[derive(Default)]
 struct AvcSps {
-	pic_order_cnt_type: u8,
-	log2_max_frame_num_minus4: u8,
-	log2_max_pic_order_cnt_lsb_minus4: u8,
-	offset_for_non_ref_pic: i32,
-	offset_for_top_to_bottom_field: i32,
-	num_ref_frames_in_pic_order_cnt_cycle: u8,
-	offset_for_ref_frame: Vec<i32>,
-}
-impl From<&kodecs_h264::Sps> for AvcSps {
-	fn from(sps: &kodecs_h264::Sps) -> Self {
-		let cycle = usize::from(sps.num_ref_frames_in_pic_order_cnt_cycle);
-		Self {
-			pic_order_cnt_type: sps.pic_order_cnt_type,
-			log2_max_frame_num_minus4: sps.log2_max_frame_num_minus4,
-			log2_max_pic_order_cnt_lsb_minus4: sps.log2_max_pic_order_cnt_lsb_minus4,
-			offset_for_non_ref_pic: sps.offset_for_non_ref_pic,
-			offset_for_top_to_bottom_field: sps.offset_for_top_to_bottom_field,
-			num_ref_frames_in_pic_order_cnt_cycle: sps.num_ref_frames_in_pic_order_cnt_cycle,
-			offset_for_ref_frame: sps.offset_for_ref_frame[..cycle].to_vec(),
-		}
-	}
+	log2_max_frame_num: u8,
+	pic_order_cnt: kodecs_h264::PicOrderCnt,
 }

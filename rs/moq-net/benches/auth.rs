@@ -22,7 +22,7 @@ use support::{harness, mock::create_mock_session_pair};
 
 /// The one version that presents tokens in band: on moq-transport a token resolves at once
 /// and only rides the requests that name it, so no AUTH request ever reaches the peer.
-const INBAND: &str = "moq-lite-07-wip";
+const INBAND: &str = "moq-lite-07";
 
 struct Pair {
 	client: Session,

@@ -794,23 +794,6 @@ mod tests {
 		assert_eq!(decoded.properties.group_order, Some(GroupOrder::Descending));
 	}
 
-	#[test]
-	fn test_publish_ok_v18_round_trip() {
-		let msg = PublishOk {
-			forward: true,
-			subscriber_priority: Some(128),
-			group_order: Some(GroupOrder::Descending),
-			filter: Some(Filter::NextObject),
-			new_group: None,
-		};
-
-		let encoded = encode_message(&msg, Version::Draft18);
-		let decoded: PublishOk = decode_message(&encoded, Version::Draft18).unwrap();
-
-		assert!(decoded.forward);
-		assert_eq!(decoded.subscriber_priority, Some(128));
-	}
-
 	/// Draft-18 lets PUBLISH_OK carry EXPIRES; it is ignored rather than rejected.
 	#[test]
 	fn test_publish_ok_ignores_expires() {

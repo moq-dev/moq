@@ -78,7 +78,7 @@ const selectedNode = new Signals.Signal<string | undefined>(undefined);
 // The relay URL, editable at runtime (see the input binding below).
 const relayUrl = new Signals.Signal<URL | undefined>(new URL(RELAY_URL));
 // Stats tracks are found through the broadcast's track listing, which only moq-lite-07 carries.
-const connection = new Net.Connection({ url: relayUrl, versions: ["moq-lite-07-wip"] });
+const connection = new Net.Connection({ url: relayUrl, versions: ["moq-lite-07"] });
 
 // ---- Discover nodes + subscribe to each -----------------------------------
 
@@ -100,7 +100,7 @@ discovery.run((effect) => {
 
 	effect.spawn(async () => {
 		for (;;) {
-			const event = await effect.race(nodes.next());
+			const event = await effect.race([nodes.next()]);
 			if (!event) break;
 			const node = event.node;
 
@@ -149,7 +149,7 @@ function subscribeNode(effect: Signals.Effect, origin: Net.Origin.Reader, path: 
 			for (;;) {
 				let update: Stats.BucketUpdate | undefined;
 				try {
-					update = await instance.race(bucket.next());
+					update = await instance.race([bucket.next()]);
 				} catch (err) {
 					console.warn("stats: bucket track failed", node, err);
 					update = { kind: "ended" };

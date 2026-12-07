@@ -1,4 +1,4 @@
-import { Duration } from "@moq/clock";
+import { Duration, type Instant } from "@moq/clock";
 import type { Session } from "./session.ts";
 import { transportOf } from "./transport.ts";
 /**
@@ -26,10 +26,9 @@ import { transportOf } from "./transport.ts";
  */
 export interface Stats {
 	/**
-	 * Smoothed round-trip time estimate in milliseconds.
+	 * Smoothed round-trip time estimate.
 	 *
-	 * Usually absent: browsers don't report an RTT yet even though the W3C dictionary
-	 * has the field. Use {@link Probe.rtt}, which the peer measures.
+	 * Use {@link Probe.rtt} when the local transport omits it.
 	 */
 	rtt?: Duration;
 
@@ -62,6 +61,12 @@ export interface Stats {
 	datagramsUnrouted?: number;
 }
 
+/** Transport counters with their sampling instant. @public */
+export interface Sample extends Stats {
+	/** When the request for these counters began on the monotonic clock. */
+	at: Instant;
+}
+
 /**
  * Estimates measured by the peer and delivered over the MoQ PROBE stream.
  *
@@ -74,11 +79,10 @@ export interface Stats {
  */
 export interface Probe {
 	/**
-	 * Round-trip time in milliseconds.
+	 * Round-trip time.
 	 *
-	 * The only RTT available today, since browsers don't populate the transport's.
-	 * Measured through the peer's application layer, so it reads higher than a
-	 * transport-level RTT would.
+	 * Available on sessions whose peer reports it, even if the local transport has
+	 * no stats. It includes the peer's application-layer processing time.
 	 */
 	rtt?: Duration;
 
@@ -117,10 +121,10 @@ const stubs = new WeakSet<WebTransport>();
  * @internal
  */
 export async function inspect(quic: WebTransport): Promise<void> {
-	const getStats = (quic as { getStats?: () => Promise<TransportStats> }).getStats;
-	if (typeof getStats !== "function") return;
+	const getStats = statsOf(quic);
+	if (!getStats) return;
 	try {
-		const stats = await getStats.call(quic);
+		const stats = await getStats();
 		if (stats.smoothedRtt === 0 && stats.estimatedSendRate == null) stubs.add(quic);
 	} catch {
 		// A transport that can't answer now may later; `transportStats` handles the rejection.
@@ -166,8 +170,7 @@ export async function transportStats(quic: WebTransport): Promise<Stats> {
 
 /**
  * Whether `quic` can report a send-rate estimate: only a WebTransport session with a
- * real `getStats()`. The WebSocket fallback's qmux session reports no counters, shipping
- * Chromium implements none, and Safari's is a stub.
+ * real `getStats()`. The WebSocket fallback reports no estimate.
  *
  * @internal
  */

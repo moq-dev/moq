@@ -32,7 +32,7 @@ use crate::{
 	lite::{self, AnnounceBroadcast as Wire, Version, subscriber::route_stream::Writer},
 	origin,
 	route::{
-		self, NodeId,
+		self, NodeName,
 		node::{self, Change, Claim, Msg},
 		relay,
 	},
@@ -179,7 +179,7 @@ pub(in crate::lite) struct Answer {
 	parts: Option<Parts>,
 	encoder: lite::AnnounceEncoder,
 	/// The routes a routing peer holds.
-	routes: HashMap<NodeId, Sent>,
+	routes: HashMap<NodeName, Sent>,
 	next_route: u64,
 	/// Every claim the node told for any other peer, as the handle names it, before
 	/// filtering, with the key that told it.
@@ -807,7 +807,7 @@ impl Answer {
 	}
 
 	/// The node's route to `origin` changed: `None` ends it, and every claim under it.
-	fn route(&mut self, writer: &mut Writer, origin: NodeId, offer: Option<relay::Offer>) -> Result<(), Error> {
+	fn route(&mut self, writer: &mut Writer, origin: NodeName, offer: Option<relay::Offer>) -> Result<(), Error> {
 		match offer {
 			Some(offer) => {
 				let next = &mut self.next_route;
@@ -838,7 +838,7 @@ impl Answer {
 	fn claims(
 		&mut self,
 		writer: &mut Writer,
-		origin: NodeId,
+		origin: NodeName,
 		changes: Vec<(node::Broadcast, Change)>,
 		floor: route::Rev,
 	) -> Result<(), Error> {

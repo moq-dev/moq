@@ -12,7 +12,7 @@
 //!   the driver to drop rather than dropped here.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError};
 use std::time::Duration;
 
@@ -50,6 +50,8 @@ pub(super) const MAX_SINKS: usize = 64;
 /// publication of other memory.
 #[derive(Debug)]
 pub(super) struct Gain {
+	/// Contiguous playout gaps, read by [`Sink::stats`](super::Sink::stats).
+	underruns: AtomicU64,
 	/// Volume the audio thread ramps toward.
 	target: AtomicU32,
 	/// Loudest sample this sink contributed since the last [`Gain::peak`].
@@ -59,9 +61,15 @@ pub(super) struct Gain {
 impl Gain {
 	pub(super) fn new() -> Self {
 		Self {
+			underruns: AtomicU64::new(0),
 			target: AtomicU32::new(1.0f32.to_bits()),
 			peak: AtomicU32::new(0),
 		}
+	}
+
+	/// Contiguous playout gaps counted so far.
+	pub(super) fn underruns(&self) -> u64 {
+		self.underruns.load(Ordering::Relaxed)
 	}
 
 	pub(super) fn set_volume(&self, volume: f32) {
@@ -122,6 +130,7 @@ pub(super) struct Entry {
 	completion: Arc<super::sink::Completion>,
 	/// Device deadline of the last period containing this sink's samples.
 	played_at: Duration,
+	underrun: bool,
 	/// Gain actually applied, chasing [`Gain::target`] a step at a time.
 	applied: f32,
 	/// [`ring::Consumer::comfort`] as of the last read.
@@ -288,6 +297,7 @@ impl Mixer {
 						gain,
 						completion,
 						played_at: Duration::ZERO,
+						underrun: false,
 						applied: 0.0,
 					};
 
@@ -380,6 +390,13 @@ impl Mixer {
 					// A declared silence is played on purpose, so it is no gap.
 					Read::Ok | Read::Trimmed { .. } | Read::Comfort { .. } => Some(frames),
 				};
+				let missing = read
+					.filter(|_| entry.completion.writing())
+					.map_or(0, |read| frames - read);
+				if missing > 0 && !entry.underrun {
+					entry.gain.underruns.fetch_add(1, Ordering::Relaxed);
+				}
+				entry.underrun = missing > 0;
 				let comforted = entry.cons.comfort();
 				let filled = comforted - std::mem::replace(&mut entry.comfort, comforted);
 				let jumps = entry.cons.skips();

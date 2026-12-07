@@ -59,8 +59,10 @@ struct Net {
 }
 
 impl Net {
-	fn client(&self, config: moq_tokio::connect::Config) -> anyhow::Result<moq_tokio::Client> {
-		Ok(config.init(self.quic.clone())?)
+	/// A client dialing with `moq`'s template and presenting its `--connect-token`s.
+	fn client(&self, moq: &MoqSide) -> anyhow::Result<moq_tokio::Client> {
+		let client = moq.client.clone().init(self.quic.clone())?;
+		Ok(client.with_credentials(moq.target.tokens.clone()))
 	}
 
 	fn server(
@@ -87,7 +89,9 @@ async fn spawn_server(
 	directions: Directions,
 ) -> anyhow::Result<(moq_relay::cluster::Started, Option<Shutdown>)> {
 	if !moq.serves() {
-		let started = cluster.clone().start().await.context("cluster failed to start")?;
+		let started = boxed(|| cluster.clone().start())
+			.await
+			.context("cluster failed to start")?;
 		return Ok((started, None));
 	}
 
@@ -109,12 +113,14 @@ async fn spawn_server(
 	};
 	// Advertise before accepting, so a `/.cluster` dial is verified against a
 	// live credential rather than refused as "LAN discovery is not enabled".
-	let started = cluster.clone().start().await.context("cluster failed to start")?;
+	let started = boxed(|| cluster.clone().start())
+		.await
+		.context("cluster failed to start")?;
 
 	// Stream sockets bind asynchronously in `listen`, so this must finish before
 	// readiness is reported. The serve task only owns an already-bound
 	// listener and cannot discover a late bind failure.
-	let listener = server.listen().await.context("failed to bind listeners")?;
+	let listener = boxed(|| server.listen()).await.context("failed to bind listeners")?;
 	spawn_serve(
 		tasks,
 		listener,
@@ -341,11 +347,22 @@ fn main() -> anyhow::Result<()> {
 	result
 }
 
+/// Build a future straight onto the heap, outside the awaiting frame.
+///
+/// A debug build gives each temporary its own stack slot, so an async fn that builds a
+/// large future inline keeps a copy of it in its poll frame for as long as it is polled.
+/// The frames stack up to the capture encoders, which on Windows run on the main
+/// thread's 1 MiB. Built inside this synchronous call, the future costs the poll frame
+/// only a pointer.
+pub(crate) fn boxed<F: std::future::Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+	Box::pin(make())
+}
+
 async fn run() -> anyhow::Result<()> {
 	// The transport, reqwest, axum-server, and object_store all read rustls's process default.
 	moq_tokio::crypto::install_default();
 
-	let mut cli = Invocation::parse().await;
+	let mut cli = boxed(Invocation::parse).await;
 	cli.log.init()?;
 	cli.validate()?;
 
@@ -359,7 +376,7 @@ async fn run() -> anyhow::Result<()> {
 		match stages.remove(0) {
 			Command::Auth(auth) => {
 				cli.reject("auth")?;
-				return auth.run(&cli.settings).await;
+				return boxed(|| auth.run(&cli.settings)).await;
 			}
 			Command::Completion(completion) => {
 				cli.reject("completion")?;
@@ -367,12 +384,12 @@ async fn run() -> anyhow::Result<()> {
 			}
 			Command::Repair(repair) => {
 				cli.reject("repair")?;
-				return repair.run().await;
+				return boxed(|| repair.run()).await;
 			}
 			#[cfg(feature = "capture")]
 			Command::Devices => {
 				cli.reject("devices")?;
-				return devices::run().await;
+				return boxed(devices::run).await;
 			}
 			// Put it back: it needs the transport bound below.
 			other => stages.push(other),
@@ -399,23 +416,23 @@ async fn run() -> anyhow::Result<()> {
 	#[cfg(not(feature = "jemalloc"))]
 	let jemalloc = std::future::pending::<anyhow::Result<()>>();
 
-	let run = async move {
+	let run = boxed(move || async move {
 		// The verbs that own the process were refused alongside another stage, so a
 		// lone one of those runs by itself; everything else is a list of stages.
 		if stages.len() == 1 && !stages[0].is_stageable() {
 			match stages.remove(0) {
-				Command::Fetch(args) => return fetch::run(cli.moq, args, net).await,
-				Command::Announced(args) => return announced::run(cli.moq, args, net).await,
+				Command::Fetch(args) => return boxed(|| fetch::run(cli.moq, args, net)).await,
+				Command::Announced(args) => return boxed(|| announced::run(cli.moq, args, net)).await,
 				#[cfg(feature = "play")]
-				Command::Play(args) => return run_play(cli.moq, args, net).await,
+				Command::Play(args) => return boxed(|| run_play(cli.moq, args, net)).await,
 				#[cfg(feature = "transcode")]
-				Command::Transcode(args) => return transcode::run(cli.moq, args, net).await,
+				Command::Transcode(args) => return boxed(|| transcode::run(cli.moq, args, net)).await,
 				_ => unreachable!("the local verbs returned before the transport was bound"),
 			}
 		}
 
-		run_stages(cli.moq, stages, net).await
-	};
+		boxed(|| run_stages(cli.moq, stages, net)).await
+	});
 
 	tokio::select! {
 		result = run => result,
@@ -486,14 +503,14 @@ async fn spawn_moq(
 	// same `[connect]` config, so a second one would contend for a fixed bind port.
 	// Built before the listener so a bad config fails before readiness, but dialed
 	// only after it: a later startup failure would drop a live dial unclosed.
-	let dialer = match moq.client.url.clone() {
-		Some(url) => Some((url, net.client(moq.client.clone())?)),
+	let dialer = match moq.target.url.clone() {
+		Some(url) => Some((url, net.client(moq)?)),
 		None => None,
 	};
 
-	let (started, shutdown) = spawn_server(tasks, moq, &cluster, net, directions).await?;
+	let (started, shutdown) = boxed(|| spawn_server(tasks, moq, &cluster, net, directions)).await?;
 	// Even standalone: it is what reports a panic in a critical task.
-	tasks.spawn(async move { started.run().await });
+	tasks.spawn(boxed(|| started.run()));
 
 	let mut bandwidth = moq_net::bandwidth::Allocator::unlimited();
 	let mut connection = None;
@@ -507,16 +524,14 @@ async fn spawn_moq(
 			dialer = dialer.with_subscriber(origin.clone());
 		}
 
-		// Both directions ride one connection, so this dials directly rather than
-		// through `Client::publish` / `Client::consume`, which each attach a single
-		// direction and dial the same URL.
+		// Both directions ride one connection.
 		let reconnect = dialer.connect(url);
 		// Read before the handle moves into the task. This allocator is persistent: it
 		// survives reconnects, granting `None` while down, so it can be wired up before
 		// anything connects, and every session probes for its reservations.
 		bandwidth = reconnect.allocator();
 		let closed = reconnect.clone();
-		tasks.spawn(async move { Ok(closed.await?.closed().await?) });
+		tasks.spawn(boxed(|| async move { Ok(closed.await?.closed().await?) }));
 		connection = Some(reconnect);
 	}
 
@@ -550,14 +565,18 @@ async fn run_play(moq: MoqSide, args: play::Args, net: Net) -> anyhow::Result<()
 	// Before anything dials: a codec we can't decode is a blank window otherwise.
 	args.validate()?;
 
-	let (cluster, driver) = moq.cluster()?;
 	let name = moq.broadcast.clone().unwrap_or_default();
+	anyhow::ensure!(
+		args.echo.is_none() || args.catalog_format(&name) != moq_mux::catalog::CatalogFormat::Msf,
+		"--echo follows the hang catalog’s echo section, which the MSF catalog does not carry"
+	);
+	let (cluster, driver) = moq.cluster()?;
 	let mut tasks: JoinSet<anyhow::Result<()>> = JoinSet::new();
 	tasks.spawn(driver.run());
 
 	let directions = Directions {
 		consume: true,
-		..Default::default()
+		publish: args.echo.is_some(),
 	};
 	let Attached {
 		origin,
@@ -567,7 +586,12 @@ async fn run_play(moq: MoqSide, args: play::Args, net: Net) -> anyhow::Result<()
 	} = spawn_moq(&moq, &net, cluster.clone(), directions, &mut tasks).await?;
 	moq::notify_ready();
 
-	let result = play::run(origin.consume(), name, args, tasks).await;
+	let echo = args.echo.clone().map(|name| report::EchoTarget {
+		origin: origin.clone(),
+		name,
+		connection: connection.as_ref().map(moq_tokio::Connecting::monitor),
+	});
+	let result = play::run(origin.consume(), name, args, echo, tasks).await;
 	detach(connection, client, &cluster).await;
 	result
 }
@@ -580,10 +604,7 @@ async fn run_play(moq: MoqSide, args: play::Args, net: Net) -> anyhow::Result<()
 async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Result<()> {
 	let (cluster, driver) = moq.cluster()?;
 	let mut tasks: JoinSet<anyhow::Result<()>> = JoinSet::new();
-	tasks.spawn(driver.run());
-	// The stdin/capture pipelines run on this thread instead of the JoinSet: the
-	// platform capture stream is not Send, so their futures cannot be spawned.
-	let mut locals: Vec<Publish> = Vec::new();
+	tasks.spawn(boxed(|| driver.run()));
 	let mut recordings = Recordings::default();
 
 	// Before anything listens: a client can count its session established as soon
@@ -595,14 +616,14 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 	let mut client = None;
 	let mut connection = None;
 	let local = tokio::task::LocalSet::new();
-	let result = async {
+	let result = boxed(|| async {
 		let Attached {
 			bandwidth,
 			origin,
 			client: dialer,
 			connection: attached,
 			shutdown,
-		} = spawn_moq(&moq, &net, cluster.clone(), Directions::of(&stages), &mut tasks).await?;
+		} = boxed(|| spawn_moq(&moq, &net, cluster.clone(), Directions::of(&stages), &mut tasks)).await?;
 		client = dialer;
 		connection = attached;
 		// A signal while attaching drains once `drive` takes it, with no READY first.
@@ -611,67 +632,101 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 		}
 		moq::notify_ready();
 
-		// stdin and stdout are one resource each, so two stages can't share them.
-		let mut stdin = None;
-		let mut stdout = None;
-
-		// Each run publishes its own content and therefore mints its own identity.
-		let identity = moq_net::Identity::random();
-		tracing::info!(%identity, "publisher identity");
-
-		for stage in stages {
-			let name = stage.broadcast(&moq);
-			match stage {
-				Command::Import(import) => {
-					if import.source.stdin_format().is_some() {
-						claim("stdin", &mut stdin, &name)?;
-					}
-					let report = import.report;
-					let echo = import
-						.echo_path
-						.as_deref()
-						.map(moq_net::path::Relative::new)
-						.transpose()?
-						.map(hang::catalog::Echo::new);
-					if let Some(mut publish) =
-						spawn_import(&origin, import, name, identity.clone(), bandwidth.clone(), &mut tasks)?
-					{
-						// Before `run` declares a track, so the `stats` and `echo` sections ride the
-						// first catalog.
-						if report {
-							publish = publish.with_report(connection.as_ref().map(moq_tokio::Connecting::monitor))?;
-						}
-						if let Some(echo) = echo {
-							publish = publish.with_echo(echo)?;
-						}
-						locals.push(publish);
-					}
-				}
-				Command::Export(export) => {
-					if export.sink.is_stdout() {
-						claim("stdout", &mut stdout, &name)?;
-					}
-					let monitor = connection.as_ref().map(moq_tokio::Connecting::monitor);
-					spawn_export(&origin, export, name, monitor, &mut tasks, &mut recordings)?;
-				}
-				other => unreachable!("`{}` is not a stage", other.name()),
-			}
-		}
+		let locals = spawn_stages(
+			&moq,
+			stages,
+			&origin,
+			&bandwidth,
+			connection.as_ref(),
+			&mut tasks,
+			&mut recordings,
+		)?;
 
 		if locals.is_empty() {
-			drive(&mut tasks, &mut recordings, signals, shutdown).await
+			boxed(|| drive(&mut tasks, &mut recordings, signals, shutdown)).await
 		} else {
 			supervise(&local, locals.into_iter().map(Publish::run), &mut tasks);
-			local
-				.run_until(drive(&mut tasks, &mut recordings, signals, shutdown))
-				.await
+			boxed(|| local.run_until(drive(&mut tasks, &mut recordings, signals, shutdown))).await
 		}
-	}
+	})
 	.await;
 
 	// Even on a setup error.
-	stop(detach(connection, client, &cluster), &mut tasks, local).await;
+	boxed(|| stop(detach(connection, client, &cluster), &mut tasks, local)).await;
 	result
+}
+
+/// Start each stage's endpoint on the attached Origin, returning the stdin/capture pipelines.
+///
+/// Those run on this thread instead of the JoinSet: the platform capture stream is not Send,
+/// so their futures cannot be spawned. Synchronous so its temporaries never sit in the poll
+/// frame the pipelines run under.
+fn spawn_stages(
+	moq: &MoqSide,
+	stages: Vec<Command>,
+	origin: &moq_net::origin::Producer,
+	bandwidth: &moq_net::bandwidth::Allocator,
+	connection: Option<&moq_tokio::Connecting>,
+	tasks: &mut JoinSet<anyhow::Result<()>>,
+	recordings: &mut Recordings,
+) -> anyhow::Result<Vec<Publish>> {
+	let mut locals = Vec::new();
+	// stdin and stdout are one resource each, so two stages can't share them.
+	let mut stdin = None;
+	let mut stdout = None;
+
+	// Each run publishes its own content and therefore mints its own identity.
+	let identity = moq_net::Identity::random();
+	tracing::info!(%identity, "publisher identity");
+
+	for stage in stages {
+		let name = stage.broadcast(moq);
+		match stage {
+			Command::Import(import) => {
+				if import.source.stdin_format().is_some() {
+					claim("stdin", &mut stdin, &name)?;
+				}
+				let report = import.report;
+				let mut ingest = moq_mux::Ingest::default();
+				ingest.bandwidth = bandwidth.clone();
+				let echo = import
+					.echo_path
+					.as_deref()
+					.map(moq_net::path::Relative::new)
+					.transpose()?
+					.map(hang::catalog::Echo::new);
+				if import.source.stdin_format().is_none() && !import.source.is_capture() {
+					ingest.echo = echo.clone();
+					if report {
+						let reports = moq_mux::report::Reports::default();
+						let monitor = connection.map(moq_tokio::Connecting::monitor);
+						tasks.spawn(crate::report::gateway(reports.clone(), monitor));
+						ingest.report = Some(reports);
+					}
+				}
+				if let Some(mut publish) = spawn_import(origin, import, name, identity.clone(), ingest, tasks)? {
+					// Before `run` declares a track, so the `stats` and `echo` sections ride the
+					// first catalog.
+					if report {
+						publish = publish.with_report(connection.map(moq_tokio::Connecting::monitor))?;
+					}
+					if let Some(echo) = echo {
+						publish = publish.with_echo(echo)?;
+					}
+					locals.push(publish);
+				}
+			}
+			Command::Export(export) => {
+				if export.sink.is_stdout() {
+					claim("stdout", &mut stdout, &name)?;
+				}
+				let monitor = connection.map(moq_tokio::Connecting::monitor);
+				spawn_export(origin, export, name, monitor, tasks, recordings)?;
+			}
+			other => unreachable!("`{}` is not a stage", other.name()),
+		}
+	}
+	Ok(locals)
 }
 
 /// Leave the MoQ network, then stop the stages.
@@ -760,7 +815,7 @@ fn spawn_import(
 	import: Import,
 	name: String,
 	identity: moq_net::Identity,
-	bandwidth: moq_net::bandwidth::Allocator,
+	mut ingest: moq_mux::Ingest,
 	tasks: &mut JoinSet<anyhow::Result<()>>,
 ) -> anyhow::Result<Option<Publish>> {
 	if let ImportSource::Webrtc(webrtc) | ImportSource::Rtc(webrtc) = &import.source
@@ -769,14 +824,12 @@ fn spawn_import(
 		reject_listener_cors(&webrtc.cors, "import webrtc")?;
 	}
 
-	let mut ingest = moq_mux::Ingest::default();
 	if let Some(max_age) = import.max_age {
 		ingest.max_age = Some(max_age.into());
 	}
 	if let Some(linger) = import.linger {
 		ingest.linger = linger.into();
 	}
-	ingest.bandwidth = bandwidth;
 	// The MoQ side every gateway publishes into, minted per source since each takes it
 	// by value onto its own task.
 	let target = |name: String| crate::moq::ImportTarget {
@@ -996,6 +1049,7 @@ async fn run_container(
 		() = finish.cancelled() => return Ok(()),
 	};
 
+	// The first identity followed may be a cold claim's, which the catalog follows onto its job.
 	let subscribe = Subscribe::new(moq_mux::Source::new(consumer, broadcast), catalog, args).with_finish(finish);
 	let Some(echo) = echo else {
 		return subscribe.run().await;

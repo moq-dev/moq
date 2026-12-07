@@ -8,8 +8,10 @@
 and the repository no longer fetches Java, TLC, or the Community Modules jar.
 The PR shows everystate matches TLC on every config before TLC is removed.
 Non-goal: porting or retiring models. The Rust models still retire to `kla`
-under [formal-invariants](/quest/m4/formal-invariants/README.md), and
-whatever is left when this quest lands moves with the JS ones.
+under [formal-invariants](/quest/m3/formal-invariants/README.md), and the JS
+models retire to a TypeScript BFS checker under [js-verify-bfs](/quest/m3/js-verify-bfs.md)
+(decided 2026-12-04); this quest scopes only whatever `.tla` configs remain
+when it lands (and is dropped if none remain).
 
 ## Plan
 
@@ -82,6 +84,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Prove core implicit invariants and retire Rust TLA+ models](/quest/m4/formal-invariants/README.md) - shrinks the Rust config set this quest moves
-- [moq's model checks run on kla](/quest/m4/formal-invariants/kla.md) - the Rust checker replacing the Rust TLA+ models
+- [Prove core implicit invariants and retire Rust TLA+ models](/quest/m3/formal-invariants/README.md) - shrinks the Rust config set this quest moves
 - [mattzcarey/everystate#63](https://github.com/mattzcarey/everystate/issues/63) - longer liveness counterexamples than TLC (not blocking)

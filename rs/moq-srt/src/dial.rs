@@ -20,11 +20,11 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use kodecs_srt::options::StreamId;
+use kodecs_srt::options::{KeySize, MediaDirection, StreamId};
 
 use crate::server::{options, serve_publish, serve_subscribe, settled, track};
 use crate::srt::Connection;
-use crate::{Config, Export, Import, Result};
+use crate::{Config, Export, Import, Passphrase, Result};
 
 /// An SRT caller that can publish a MoQ broadcast or pull a remote stream.
 #[derive(Debug, Clone)]
@@ -69,7 +69,7 @@ impl Client {
 
 	/// Push the [`Export`]'s broadcast out to the remote as MPEG-TS until the broadcast ends.
 	pub async fn publish(&self, export: Export<'_>) -> Result<()> {
-		let socket = self.call(Mode::Publish).await?;
+		let socket = self.call(Mode::Publish, export.passphrase.as_ref()).await?;
 		let tracking = track(&socket, export.wire.clone());
 		let options = crate::ts::Options {
 			latency: self.latency,
@@ -95,8 +95,9 @@ impl Client {
 			ingest,
 			program,
 			wire,
+			passphrase,
 		} = import;
-		let socket = self.call(Mode::Request).await?;
+		let socket = self.call(Mode::Request, passphrase.as_ref()).await?;
 		let tracking = track(&socket, wire);
 		settled(
 			tracking,
@@ -105,17 +106,26 @@ impl Client {
 		.await
 	}
 
-	async fn call(&self, mode: Mode) -> Result<Connection> {
-		let stream_id = match mode {
-			Mode::Publish => &self.publish,
-			Mode::Request => &self.request,
+	/// Call the remote, encrypting with `passphrase` when there is one. It advertises AES-128,
+	/// the size it keys with, as libsrt does by default.
+	async fn call(&self, mode: Mode, passphrase: Option<&Passphrase>) -> Result<Connection> {
+		let (stream_id, direction) = match mode {
+			Mode::Publish => (&self.publish, MediaDirection::Send),
+			Mode::Request => (&self.request, MediaDirection::Receive),
 		};
-		let socket = crate::srt::call(self.addr, stream_id.clone(), options(self.latency)).await?;
+		let mut options = options(self.latency);
+		if let Some(passphrase) = passphrase {
+			options.encryption.direction = direction;
+			options.encryption.key_size = KeySize::AES128;
+			options.encryption.passphrase = Some(passphrase.options());
+		}
+		let socket = crate::srt::call(self.addr, stream_id.clone(), options).await?;
 		let settings = socket.settings();
 		tracing::info!(
 			addr = %self.addr,
 			resource = %self.resource,
 			mode = mode.as_str(),
+			encrypted = passphrase.is_some(),
 			send_latency = ?settings.send_tsbpd_latency,
 			recv_latency = ?settings.recv_tsbpd_latency,
 			"SRT caller connected",
@@ -162,7 +172,7 @@ mod tests {
 	use std::time::Duration;
 
 	use kodecs_srt::access::{RejectReason, ServerRejectReason};
-	use kodecs_srt::protocol::pending_connection::ConnectionReject;
+	use kodecs_srt::caller::ConnectionReject;
 
 	use super::*;
 	use crate::server::{Reject, Request, Server};
@@ -206,7 +216,7 @@ mod tests {
 		let caller = tokio::spawn(async move {
 			Client::new(addr, "cam0", Config::default())
 				.unwrap()
-				.call(Mode::Publish)
+				.call(Mode::Publish, None)
 				.await
 		});
 
@@ -251,7 +261,7 @@ mod tests {
 		let caller = tokio::spawn(async move {
 			Client::new(addr, "cam0", Config::default())
 				.unwrap()
-				.call(Mode::Request)
+				.call(Mode::Request, None)
 				.await
 		});
 
@@ -283,7 +293,7 @@ mod tests {
 					_ => panic!("request routed in the wrong direction"),
 				}
 			},
-			client.call(mode),
+			client.call(mode, None),
 		);
 
 		let err = match err {
@@ -299,6 +309,38 @@ mod tests {
 			Some(&ConnectionReject::Rejected(RejectReason::Server(expected)))
 		);
 		assert_eq!(i32::from(RejectReason::Server(expected)), code);
+	}
+
+	/// A caller's passphrase reaches the listener, which connects it.
+	#[tokio::test]
+	async fn a_passphrase_encrypts_the_call() {
+		const PASSPHRASE: &str = "correct horse battery";
+		let (mut server, addr) = loopback().await;
+		let origin = produce_origin();
+		let client = Client::new(addr, "cam0", Config::default()).unwrap();
+		let passphrase: Passphrase = PASSPHRASE.parse().unwrap();
+		let (_, called) = kio::clock::timeout(Duration::from_secs(10), async {
+			tokio::join!(
+				async {
+					let Request::Publish(publish) = server.accept().await.expect("a request") else {
+						panic!("m=publish must create a publish request");
+					};
+					let mut import = Import::new(&origin, moq_net::Path::from_static("ingested/cam0"));
+					import.ingest.linger = Duration::ZERO;
+					import.passphrase = Some(PASSPHRASE.parse().unwrap());
+					// Runs until the caller hangs up, which dropping its socket below does, and
+					// then fails for want of any media, which this test does not send.
+					publish.accept(import).await.ok();
+				},
+				async {
+					let called = client.call(Mode::Publish, Some(&passphrase)).await;
+					called.map(drop)
+				},
+			)
+		})
+		.await
+		.expect("the SRT handshake hung");
+		called.expect("the caller with the passphrase connects");
 	}
 
 	// libsrt puts a rejection on the wire as 1000 plus its reason, so its predefined

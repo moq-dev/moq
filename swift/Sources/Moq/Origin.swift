@@ -6,9 +6,12 @@ public final class OriginProducer: Sendable {
     let ffi: MoqOriginProducer
 
     /// Create a standalone origin, optionally capping its cache at `cacheCapacityBytes`
-    /// (nil uses the default capacity).
-    public init(cacheCapacityBytes: UInt64? = nil) {
-        ffi = MoqOriginProducer(config: MoqOriginConfig(cacheCapacityBytes: cacheCapacityBytes))
+    /// (nil uses the default capacity). Set `proxy` to forward broadcasts between sessions,
+    /// as a relay does: a moq-lite-07 peer then also sees broadcasts this origin learned from
+    /// its other sessions, not only those published on it.
+    public init(cacheCapacityBytes: UInt64? = nil, proxy: Bool = false) {
+        ffi = MoqOriginProducer(
+            config: MoqOriginConfig(cacheCapacityBytes: cacheCapacityBytes, proxy: proxy))
     }
 
     init(_ ffi: MoqOriginProducer) {
@@ -29,12 +32,12 @@ public final class OriginProducer: Sendable {
     /// it, lower wins. Hold the route: releasing or cancelling it retracts it, and
     /// `BroadcastProducer.close()` ends both.
     public func route(
-        path: String, hidden: Bool = false, cost: UInt64 = 0, identity: Identity? = nil, epoch: UInt64 = 0
+        path: String, hidden: Bool = false, cost: UInt64 = 0, identity: StableIdentity? = nil
     ) throws -> Route {
         Route(
             try ffi.route(
                 path: path,
-                options: MoqRouteOptions(hidden: hidden, cost: cost, identity: identity, epoch: epoch)))
+                options: MoqRouteOptions(hidden: hidden, cost: cost, identity: identity)))
     }
 
     /// Claim `prefix` and serve the requests beneath it.
@@ -44,12 +47,12 @@ public final class OriginProducer: Sendable {
     /// requested. Iterate the claim, or call `requested()`, to answer each request; hold
     /// it while it should stay advertised.
     public func claim(
-        prefix: String, hidden: Bool = false, cost: UInt64 = 0, identity: Identity? = nil, epoch: UInt64 = 0
+        prefix: String, hidden: Bool = false, cost: UInt64 = 0, identity: StableIdentity? = nil
     ) throws -> Claim {
         Claim(
             try ffi.claim(
                 prefix: prefix,
-                options: MoqRouteOptions(hidden: hidden, cost: cost, identity: identity, epoch: epoch)))
+                options: MoqRouteOptions(hidden: hidden, cost: cost, identity: identity)))
     }
 }
 
@@ -68,18 +71,18 @@ public final class BroadcastRequest: Sendable {
 
     /// Answer with the path's own exact route, owning a new broadcast.
     ///
-    /// Unless `identity` names one, it takes the identity its claim lends when it first
-    /// announces or `Route.identity` first reads it, so readers that resolved the path through
-    /// the claim continue on it; its end then moves the claim to a fresh identity, so a
-    /// restarted job is a new stream. A claim that names its identity lends none, and the route
-    /// mints its own.
-    /// Created visible, it announces now and answers the waiting requesters; created `hidden`, they wait until
-    /// `Route.announce()`, so the job can fill its catalog first.
+    /// It mints its own identity unless `identity` names one, so a restarted job is a new
+    /// stream and the claim keeps its identity. A reader that resolved the path through the
+    /// claim meets the job's identity as a new stream. Created visible, it announces now and
+    /// releases the waiting requesters, which resolve the job; created `hidden`, they wait
+    /// until `Route.announce()`, so the job can fill its catalog first. At the claim's own
+    /// prefix the job may cost no more than the claim: a pricier one throws `Unroutable` and
+    /// refuses the requesters.
     public func route(
-        hidden: Bool = false, cost: UInt64 = 0, identity: Identity? = nil, epoch: UInt64 = 0
+        hidden: Bool = false, cost: UInt64 = 0, identity: StableIdentity? = nil
     ) throws -> Route {
         Route(
-            try ffi.route(options: MoqRouteOptions(hidden: hidden, cost: cost, identity: identity, epoch: epoch)))
+            try ffi.route(options: MoqRouteOptions(hidden: hidden, cost: cost, identity: identity)))
     }
 
     /// Serve held content under the claim's continuous group starts, without an exact route.
@@ -108,14 +111,13 @@ public final class Route: Sendable {
         broadcast = BroadcastProducer(ffi.broadcast())
     }
 
-    /// The stream this route serves now, or once cancelled, the last one it reported or
-    /// announced under (`nil` for a hidden route that did neither). A named identity never
-    /// changes. A job's route takes its claim's current one when it first announces or when
-    /// this first reads it. Read first, the job announces under it, and `announce()` throws
-    /// `Unroutable` once the claim has moved past it, so a signer built from it stays valid.
-    public var identity: Identity? { ffi.identity() }
+    /// The stream this route serves, minted at creation unless one was named, and kept once
+    /// cancelled.
+    public var identity: Identity { ffi.identity() }
 
-    /// Make the route visible, or keep it so; throws `Closed` once its broadcast closed.
+    /// Make the route visible, or keep it so; throws `Closed` once its broadcast closed, and
+    /// `Unroutable` when a job's route would cost more than its visible claim at the claim's
+    /// own prefix.
     public func announce() throws {
         try ffi.announce()
     }
@@ -125,7 +127,9 @@ public final class Route: Sendable {
         try ffi.withdraw()
     }
 
-    /// Re-price the route in place: lower wins among routes covering the same prefix.
+    /// Re-price the route in place: lower wins among routes covering the same prefix. A job's
+    /// route throws `Unroutable` when it would cost more than its visible claim at the claim's
+    /// own prefix.
     public func setCost(_ cost: UInt64) throws {
         try ffi.setCost(cost: cost)
     }
@@ -161,11 +165,12 @@ public final class Claim: AsyncSequence, Sendable {
         self.ffi = ffi
     }
 
-    /// The stream this claim serves now. A named identity never changes. Unnamed, the claim
-    /// moves to a fresh one each time a job holding its current one ends.
+    /// The stream this claim serves, minted at creation unless one was named, and kept
+    /// whatever its jobs do.
     public var identity: Identity { ffi.identity() }
 
-    /// Make the claim visible, or keep it so.
+    /// Make the claim visible, or keep it so; throws `Unroutable`, staying hidden, when it
+    /// would cost less than a visible job's route at its own prefix.
     public func announce() throws {
         try ffi.announce()
     }
@@ -176,7 +181,8 @@ public final class Claim: AsyncSequence, Sendable {
         try ffi.withdraw()
     }
 
-    /// Re-price the claim in place: lower wins among routes covering the same prefix.
+    /// Re-price the claim in place: lower wins among routes covering the same prefix. Throws
+    /// `Unroutable` when the claim would cost less than a visible job's route at its own prefix.
     public func setCost(_ cost: UInt64) throws {
         try ffi.setCost(cost: cost)
     }

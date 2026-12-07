@@ -38,8 +38,6 @@
 		"doc/.vitepress/api/package.json"
 	],
 	"ignoreDependencies": [
-		// Replaces TypeScript's DOM lib, which `lib: ["dom"]` loads.
-		"@typescript/lib-dom",
 		// Used by path, never imported: justfiles run concurrently, sh/markdown.sh
 		// reads markdown-extensions, .remarkrc.mjs names its plugins as strings,
 		// test/worklet/matrix.ts resolves webpack with Bun.resolveSync, and doc runs

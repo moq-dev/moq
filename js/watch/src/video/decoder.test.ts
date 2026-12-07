@@ -12,16 +12,12 @@ import { AudioRingBuffer } from "../audio/ring-buffer.ts";
 import type { Broadcast } from "../broadcast.ts";
 import { defined } from "../defined.test-util.ts";
 import { type Delay, Sync, Track } from "../sync.ts";
+import { Timeline } from "../timeline.ts";
+import { waitFor } from "../wait-for.test-util.ts";
 import { stubSupport } from "../webcodecs.test-util.ts";
 import { Decoder } from "./decoder.ts";
 import { Source } from "./source.ts";
 import { supported } from "./supported.ts";
-
-const flush = () => yieldNow();
-
-async function settle(): Promise<void> {
-	for (let i = 0; i < 8; i++) await flush();
-}
 
 function config(fields: Record<string, unknown>): Catalog.VideoConfig {
 	return Catalog.VideoConfigSchema.parse({
@@ -56,9 +52,8 @@ async function play(catalog: Signal<Catalog.Root>): Promise<{
 	const broadcast = new Signal<Broadcast | undefined>(watchBroadcast(catalog));
 	const source = new Source({ broadcast });
 	const sync = new Sync({ delay: Duration.millis(0) });
-	await settle();
 	const decoder = new Decoder({ source, sync });
-	await settle();
+	await waitFor(decoder.out.jitter, (value) => value !== undefined);
 	return { broadcast, source, sync, decoder };
 }
 
@@ -81,7 +76,7 @@ describe("Decoder jitter across a source switch", () => {
 			outgoing.set({
 				video: { renditions: { video: config({ delay: 300, jitter: 60 }) } },
 			});
-			await settle();
+			await waitFor(decoder.out.jitter, (value) => value?.eq(Duration.millis(360)) === true);
 			expect(decoder.out.jitter.peek()).toEqual(Duration.millis(360));
 
 			broadcast.set(
@@ -91,7 +86,8 @@ describe("Decoder jitter across a source switch", () => {
 					}),
 				),
 			);
-			await settle();
+			// An incoming catalog with the same track name must leave the outgoing floor unchanged.
+			await yieldNow();
 			// The old frames are still on screen. The new catalog's same name is not their floor.
 			expect(decoder.out.jitter.peek()).toEqual(Duration.millis(360));
 		} finally {
@@ -116,21 +112,21 @@ describe("Decoder jitter across a source switch", () => {
 					}),
 				),
 			);
-			await settle();
+			await waitFor(decoder.out.jitter, (value) => value?.eq(Duration.millis(200)) === true);
 			expect(decoder.out.jitter.peek()).toEqual(Duration.millis(200));
 
 			const newest = new Signal<Catalog.Root>({
 				video: { renditions: { video: config({ delay: 500 }) } },
 			});
 			broadcast.set(watchBroadcast(newest));
-			await settle();
+			await waitFor(decoder.out.jitter, (value) => value?.eq(Duration.millis(500)) === true);
 			// The first switch is still pending, so the name did not change. The new catalog still has to win.
 			expect(decoder.out.jitter.peek()).toEqual(Duration.millis(500));
 
 			newest.set({
 				video: { renditions: { video: config({ delay: 700 }) } },
 			});
-			await settle();
+			await waitFor(decoder.out.jitter, (value) => value?.eq(Duration.millis(700)) === true);
 			expect(decoder.out.jitter.peek()).toEqual(Duration.millis(700));
 		} finally {
 			decoder.close();
@@ -154,7 +150,8 @@ describe("Decoder jitter across a source switch", () => {
 					}),
 				),
 			);
-			await settle();
+			// An incoming catalog with a different track name must leave the outgoing floor unchanged.
+			await yieldNow();
 			expect(decoder.out.jitter.peek()).toEqual(Duration.millis(260));
 		} finally {
 			decoder.close();
@@ -163,11 +160,6 @@ describe("Decoder jitter across a source switch", () => {
 		}
 	});
 });
-
-// Drain reactive work without advancing playback time.
-async function microtasks() {
-	for (let i = 0; i < 40; i++) await Promise.resolve();
-}
 
 class Picture {
 	closed = false;
@@ -259,7 +251,16 @@ async function guardedPlayback(
 		initial,
 		feeds,
 		priority,
-	}: { fields?: Partial<Catalog.VideoConfig>; initial?: Delay; feeds?: Feeds; priority?: Signal<number> } = {},
+		timeline,
+		clock,
+	}: {
+		fields?: Partial<Catalog.VideoConfig>;
+		initial?: Delay;
+		feeds?: Feeds;
+		priority?: Signal<number>;
+		timeline?: Timeline;
+		clock?: Catalog.Clock;
+	} = {},
 ) {
 	// Load the optional container before the fixture drains only reactive microtasks.
 	if (kind === "cmaf") await import("@moq/hang/cmaf");
@@ -275,6 +276,7 @@ async function guardedPlayback(
 	let resets = 0;
 	const errors: VideoDecoderInit["error"][] = [];
 	const frames: VideoDecoderInit["output"][] = [];
+	const closed = new Set<number>();
 	const configures: VideoDecoderConfig[] = [];
 	// A read that is an Error stands in for a malformed container read. Running out resets the
 	// subscription rather than finishing the track, which would flush the pictures a test holds.
@@ -342,6 +344,7 @@ async function guardedPlayback(
 		}
 		close() {
 			this.state = "closed";
+			closed.add(this.index);
 		}
 	}
 	Object.defineProperty(globalThis, "VideoDecoder", { configurable: true, value: Codec });
@@ -390,7 +393,7 @@ async function guardedPlayback(
 	};
 	const source = new Source({ broadcast });
 	const delay = new Signal<Delay>(initial ?? (lookahead ? Duration.millis(100) : "instant"));
-	const sync = new Sync({ delay, lookahead: Duration.millis(lookahead) });
+	const sync = new Sync({ delay, lookahead: Duration.millis(lookahead), timeline, clock });
 	const enabled = new Signal(true);
 	// Published before the decoder subscribes, since a broadcast with no request handler refuses
 	// an unknown track.
@@ -399,10 +402,29 @@ async function guardedPlayback(
 				mediaProducer.createTrack("video", { timescale: Moq.Time.Timescale.MILLI, maxAge: Container.MAX_AGE }),
 			)
 		: undefined;
+	const lastFrame = reads.findLast((read) => read.kind === "frame");
 	const decoder = new Decoder({ source, sync, enabled, priority });
 	// Another track on the same clock, whose arrivals the tests drive by hand.
 	const audio = sync.track({ target: new Signal<Duration | undefined>(undefined) });
-	await microtasks();
+	if (track) await waitFor(track.demand().wanted, Boolean);
+	else
+		await waitFor(
+			() => next.mock.calls.length,
+			(value) => value > 0,
+		);
+	if (
+		!live &&
+		!feeds &&
+		initial === undefined &&
+		!lookahead &&
+		lastFrame &&
+		!hold.includes(lastFrame.frame.timestamp.asMicros())
+	) {
+		await waitFor(
+			() => decoder.out.timestamp.peek()?.eq(lastFrame.frame.timestamp) || decoder.out.error.peek(),
+			Boolean,
+		);
+	}
 	return {
 		decoder,
 		audio,
@@ -413,6 +435,7 @@ async function guardedPlayback(
 		get codecs() {
 			return errors.length;
 		},
+		closed,
 		switchRendition(track = "replacement", fields: Partial<Catalog.VideoConfig> = {}) {
 			catalog.set({ video: { renditions: { [track]: { ...video, ...fields } } } });
 		},
@@ -492,7 +515,10 @@ for (const kind of ["legacy", "cmaf"] as const) {
 			try {
 				if (teardown === "replacement") {
 					playback.switchRendition();
-					await microtasks();
+					await waitFor(
+						() => playback.codecs,
+						(value) => value === 2,
+					);
 					playback.emit(2_000);
 				} else if (teardown === "disable") playback.enabled.set(false);
 				else if (teardown === "failure") playback.fail(new DOMException("decode failed"));
@@ -501,18 +527,24 @@ for (const kind of ["legacy", "cmaf"] as const) {
 					playback.emit(2_000);
 					playback.decoder.close();
 				}
-				await microtasks();
+				await waitFor(() => playback.closed.has(0), Boolean);
 
 				const poster = playback.decoder.out.frame.peek();
 				const count = playback.pictures.length;
 				playback.emit(900_000, 0);
-				await microtasks();
+				await waitFor(
+					() => playback.pictures.at(-1),
+					(value) => value?.closed === true,
+				);
 				expect(playback.decoder.out.frame.peek()).toBe(poster);
 				// Cancelled output owns only the incoming handle, never a new poster clone.
 				expect(playback.pictures.slice(count).map((frame) => frame.closed)).toEqual([true]);
 			} finally {
 				playback.close();
-				await microtasks();
+				await waitFor(
+					() => playback.pictures,
+					(value) => value.every((picture) => picture.closed),
+				);
 			}
 			expect(playback.pictures.filter((frame) => !frame.closed)).toEqual([]);
 		});
@@ -522,21 +554,25 @@ for (const kind of ["legacy", "cmaf"] as const) {
 // Signals compare a write against the value it replaced, so a range changed in place after delivery
 // is a change no subscriber hears about.
 it("never changes the buffered ranges it already reported", async () => {
-	const reads = Array.from({ length: 8 }, (_, i) => sample(0n, i * 20_000, i === 0));
-	const playback = await guardedPlayback("legacy", reads, [], false, 1000);
+	const clock = manualAt(0);
+	const feeds = new Feeds();
+	const playback = await guardedPlayback("legacy", [], [], false, 1000, { feeds });
 	const show = (ranges: Container.BufferedRanges) =>
 		ranges.map((r) => `${r.start.asMicros()}-${r.end.asMicros()}`).join();
 	const seen: [Container.BufferedRanges, string][] = [];
 	const dispose = playback.decoder.out.buffered.subscribe((ranges) => seen.push([ranges, show(ranges)]));
 	try {
-		await microtasks();
-		expect(seen.length).toBeGreaterThan(1);
+		feeds.push(0, sample(0n, 0), sample(0n, 20_000, false));
+		await waitFor(playback.decoder.out.buffered, (ranges) => ranges.at(-1)?.end.asMicros() === 20_000);
+		feeds.push(0, sample(0n, 40_000, false));
+		await waitFor(playback.decoder.out.buffered, (ranges) => ranges.at(-1)?.end.asMicros() === 40_000);
+		expect(seen.map(([, shown]) => shown)).toContain("0-20000");
 		for (const [ranges, shown] of seen) expect(show(ranges)).toBe(shown);
 		expect(show(playback.decoder.out.buffered.peek())).toBe(seen.at(-1)?.[1] ?? "");
 	} finally {
 		dispose();
 		playback.close();
-		await microtasks();
+		clock.installed.close();
 	}
 });
 
@@ -547,9 +583,12 @@ it("promoting from no active track holds its picture and timestamp until a frame
 		expect(held).toBeDefined();
 		expect(playback.decoder.out.timestamp.peek()).toEqual(Duration.millis(1));
 		playback.enabled.set(false);
-		await microtasks();
+		await waitFor(playback.decoder.out.stalled, (value) => value === false);
 		playback.enabled.set(true);
-		await microtasks();
+		await waitFor(
+			() => playback.codecs,
+			(value) => value === 2,
+		);
 		expect(playback.decoder.out.frame.peek()).toBe(held);
 		expect(playback.decoder.out.timestamp.peek()).toEqual(Duration.millis(1));
 		expect((held as unknown as Picture).closed).toBe(false);
@@ -580,7 +619,10 @@ it("decodes an interlaced rendition in software and marks its frames interlaced"
 
 		reads.push(sample(10n, 1000));
 		playback.switchRendition("video", { interlaced: true });
-		await microtasks();
+		await waitFor(
+			() => playback.configures.at(-1),
+			(value) => value?.hardwareAcceleration === "prefer-software",
+		);
 		expect(playback.configures.at(-1)?.hardwareAcceleration).toBe("prefer-software");
 		expect(playback.decoder.out.frame.peek()).toBeDefined();
 		expect(playback.decoder.out.interlaced.peek()).toBe(true);
@@ -598,7 +640,7 @@ it("switches to a republished broadcast at once, its timeline starting over", as
 
 		reads.push(sample(0n, 1000));
 		playback.republish();
-		await microtasks();
+		await waitFor(playback.decoder.out.timestamp, (value) => value?.eq(Duration.millis(1)) === true);
 
 		// Waiting to catch up to the old picture would hold it until the new timeline passed 10s.
 		expect(playback.decoder.out.timestamp.peek()).toEqual(Duration.millis(1));
@@ -616,7 +658,7 @@ it("switches at once when only the media a rendition reads is republished", asyn
 
 		reads.push(sample(0n, 1000));
 		playback.republishMedia();
-		await microtasks();
+		await waitFor(playback.decoder.out.timestamp, (value) => value?.eq(Duration.millis(1)) === true);
 
 		expect(playback.decoder.out.timestamp.peek()).toEqual(Duration.millis(1));
 		expect(reset).toHaveBeenCalledTimes(1);
@@ -632,7 +674,8 @@ it("keeps the clock when only the catalog's broadcast is republished", async () 
 		const reset = spyOn(playback.sync, "reset");
 
 		playback.republishCatalog();
-		await microtasks();
+		// Republishing only the catalog should leave the media clock unchanged.
+		await yieldNow();
 
 		// The media is the same identity, so its timeline did not start over.
 		expect(playback.decoder.out.timestamp.peek()).toEqual(Duration.millis(10_000));
@@ -649,7 +692,7 @@ it("clears the picture once no rendition is selectable", async () => {
 		expect(held).toBeDefined();
 
 		playback.catalog.set({});
-		await microtasks();
+		await waitFor(playback.decoder.out.frame, (value) => value === undefined);
 		expect(playback.decoder.out.frame.peek()).toBeUndefined();
 		expect(playback.decoder.out.timestamp.peek()).toBeUndefined();
 		expect((held as unknown as Picture).closed).toBe(true);
@@ -675,23 +718,31 @@ for (const kind of ["legacy", "cmaf"] as const) {
 		try {
 			playback.enabled.set(false);
 			playback.delay.set(Duration.millis(100));
-			await microtasks();
+			await waitFor(playback.decoder.out.stalled, (value) => value === false);
+			await waitFor(playback.sync.out.delay, (value) => value.eq(Duration.millis(100)));
 			reads.push(sample(1n, picture));
 			playback.enabled.set(true);
-			await microtasks();
+			await waitFor(
+				() => playback.submitted.length,
+				(value) => value >= 1,
+			);
 			expect(playback.outputs).toEqual(stage === "queued" ? [] : [picture]);
 			const before = playback.decoder.out.frame.peek();
 
 			playback.audio.received(Duration.millis(skipTo), Instant.ZERO.saturatingAdd(Duration.millis(5000)));
 			playback.release();
-			await microtasks();
+			// Let released pictures register with the manual clock before advancing it.
+			await clock.advance(0);
 			const due = playback.decoder.out.frame.peek();
 			await clock.advance(100);
 			const after = playback.decoder.out.frame.peek();
 			return { before, after, presented: after !== due };
 		} finally {
 			playback.close();
-			await microtasks();
+			await waitFor(
+				() => playback.pictures,
+				(value) => value.every((picture) => picture.closed),
+			);
 			expect(playback.pictures.filter((frame) => !frame.closed)).toEqual([]);
 			clock.installed.close();
 		}
@@ -720,7 +771,7 @@ for (const kind of ["legacy", "cmaf"] as const) {
 			// "instant" has no cap, so every newer frame skips the playhead without passing over anything.
 			playback.audio.received(Duration.millis(10_000), now());
 			playback.release();
-			await microtasks();
+			await waitFor(playback.decoder.out.timestamp, (value) => value?.eq(Duration.millis(1000)) === true);
 
 			expect(playback.decoder.out.timestamp.peek()).toEqual(Duration.millis(1000));
 		} finally {
@@ -797,11 +848,15 @@ for (const kind of ["legacy", "cmaf"] as const) {
 			try {
 				playback.enabled.set(false);
 				playback.delay.set(Duration.millis(1000));
-				await microtasks();
+				await waitFor(playback.decoder.out.stalled, (value) => value === false);
+				await waitFor(playback.sync.out.delay, (value) => value.eq(Duration.millis(1000)));
 				reads.push(sample(0n, 0), sample(0n, 100_000, false), boundary === "hole" ? gap : marker(0n, 200_000));
 				if (boundary === "hole") reads.push(sample(2n, 200_000));
 				playback.enabled.set(true);
-				await microtasks();
+				await waitFor(
+					() => playback.submitted,
+					(value) => value.includes(100_000),
+				);
 				expect(reset).not.toHaveBeenCalled();
 				expect(playback.pictures.find((picture) => picture.timestamp === 100_000)?.closed).toBe(false);
 				expect(playback.resets).toBe(0);
@@ -810,7 +865,6 @@ for (const kind of ["legacy", "cmaf"] as const) {
 			} finally {
 				reset.mockRestore();
 				playback.close();
-				await microtasks();
 				clock.installed.close();
 			}
 		});
@@ -849,7 +903,7 @@ it("subscribes at the hang video priority unless given one, and follows a change
 	try {
 		expect(playback.track?.subscription.peek()?.ranges?.[0]?.priority).toBe(127);
 		priority.set(-128);
-		await microtasks();
+		await waitFor(defined(playback.track).subscription, (value) => value?.ranges?.[0]?.priority === -128);
 		expect(playback.track?.subscription.peek()?.ranges?.[0]?.priority).toBe(-128);
 	} finally {
 		playback.close();
@@ -865,18 +919,20 @@ it("releases a failed video subscription and recovers only on a new source", asy
 		const resets = reset.mock.calls.length;
 		const failure = new DOMException("invalid encoded video", "EncodingError");
 		playback.fail(failure);
-		await microtasks();
+		await waitFor(playback.decoder.out.error, (value) => value === failure);
 		expect(playback.decoder.out.error.peek()).toBe(failure);
 		expect(close.mock.calls.length).toBeGreaterThan(before);
 		// Video's arrivals stop holding the shared clock.
 		expect(reset.mock.calls.length).toBeGreaterThan(resets);
 		playback.enabled.set(false);
-		await microtasks();
+		// Hiding the failed rendition should leave its error latched.
+		await yieldNow();
 		playback.enabled.set(true);
-		await microtasks();
+		// Showing the failed rendition again should leave its error latched.
+		await yieldNow();
 		expect(playback.decoder.out.error.peek()).toBe(failure);
 		playback.republish();
-		await microtasks();
+		await waitFor(playback.decoder.out.error, (value) => value === undefined);
 		expect(playback.decoder.out.error.peek()).toBeUndefined();
 	} finally {
 		playback.close();
@@ -890,14 +946,15 @@ it("clears a video failure when a source without video is selected while hidden"
 	try {
 		const failure = new DOMException("invalid encoded video", "EncodingError");
 		playback.fail(failure);
-		await microtasks();
+		await waitFor(playback.decoder.out.error, (value) => value === failure);
 		playback.enabled.set(false);
-		await microtasks();
+		// Hiding the rendition should leave its error latched.
+		await yieldNow();
 		expect(playback.decoder.out.error.peek()).toBe(failure);
 		// Another broadcast, one advertising no video rendition.
 		playback.republishCatalog();
 		playback.catalog.set({});
-		await microtasks();
+		await waitFor(playback.decoder.out.error, (value) => value === undefined);
 		expect(playback.decoder.out.error.peek()).toBeUndefined();
 	} finally {
 		playback.close();
@@ -909,11 +966,13 @@ it("keeps a video failure while the same rendition is muted by its publisher", a
 	try {
 		const failure = new DOMException("invalid encoded video", "EncodingError");
 		playback.fail(failure);
-		await microtasks();
+		await waitFor(playback.decoder.out.error, (value) => value === failure);
 		playback.catalog.set({});
-		await microtasks();
+		// Removing a failed rendition should leave the failure latched for its return.
+		await yieldNow();
 		playback.switchRendition("video");
-		await microtasks();
+		// Restoring the same failed rendition should keep its error and reuse its identity.
+		await yieldNow();
 		expect(playback.decoder.out.error.peek()).toBe(failure);
 		expect(playback.codecs).toBe(1);
 	} finally {
@@ -932,7 +991,7 @@ for (const kind of ["legacy", "cmaf"] as const) {
 			const close = spyOn(Moq.Track.Subscriber.prototype, "close");
 			const playback = await guardedPlayback(kind, [...reads]);
 			try {
-				await microtasks();
+				await waitFor(playback.decoder.out.error, (value) => value instanceof Error);
 				expect(playback.decoder.out.error.peek()).toBeInstanceOf(Error);
 				expect(close).toHaveBeenCalled();
 			} finally {
@@ -947,18 +1006,24 @@ for (const kind of ["legacy", "cmaf"] as const) {
 		try {
 			expect(playback.decoder.out.timestamp.peek()).toEqual(Duration.millis(100));
 			playback.switchRendition();
-			await microtasks();
+			await waitFor(
+				() => playback.codecs,
+				(value) => value === 2,
+			);
 			expect(playback.codecs).toBe(2);
 			const failure = new DOMException("outgoing decoder failed", "EncodingError");
 			playback.fail(failure, 0);
-			await microtasks();
+			await waitFor(playback.decoder.out.error, (value) => value === failure);
 			expect(playback.decoder.out.error.peek()).toBe(failure);
 			playback.emit(200_000, 1);
-			await microtasks();
+			await waitFor(playback.decoder.out.timestamp, (value) => value?.eq(Duration.millis(200)) === true);
 			expect(playback.decoder.out.timestamp.peek()).toEqual(Duration.millis(200));
 			expect(playback.decoder.out.error.peek()).toBeUndefined();
 			playback.switchRendition("video");
-			await microtasks();
+			await waitFor(
+				() => playback.codecs,
+				(value) => value === 3,
+			);
 			expect(playback.codecs).toBe(3);
 		} finally {
 			playback.close();
@@ -969,13 +1034,16 @@ for (const kind of ["legacy", "cmaf"] as const) {
 		const playback = await guardedPlayback(kind, [sample(1n, 100_000)]);
 		try {
 			playback.switchRendition();
-			await microtasks();
+			await waitFor(
+				() => playback.codecs,
+				(value) => value === 2,
+			);
 			const failure = new DOMException("outgoing decoder failed", "EncodingError");
 			playback.fail(failure, 0);
-			await microtasks();
+			await waitFor(playback.decoder.out.error, (value) => value === failure);
 			expect(playback.decoder.out.error.peek()).toBe(failure);
 			playback.catalog.set({});
-			await microtasks();
+			await waitFor(playback.decoder.out.error, (value) => value === undefined);
 			expect(playback.decoder.out.error.peek()).toBeUndefined();
 		} finally {
 			playback.close();
@@ -986,24 +1054,31 @@ for (const kind of ["legacy", "cmaf"] as const) {
 		const playback = await guardedPlayback(kind, [sample(1n, 100_000)]);
 		try {
 			playback.switchRendition();
-			await microtasks();
+			await waitFor(
+				() => playback.codecs,
+				(value) => value === 2,
+			);
 			const failure = new DOMException("replacement decoder failed", "EncodingError");
 			playback.fail(failure, 1);
-			await microtasks();
+			await waitFor(playback.decoder.out.error, (value) => value === failure);
 			expect(playback.decoder.out.error.peek()).toBe(failure);
 			// Healthy outgoing frames must not conceal the selected rendition's failure.
 			playback.emit(200_000, 0);
-			await microtasks();
+			// Output from the old codec should leave the selected rendition's failure visible.
+			await yieldNow();
 			expect(playback.decoder.out.error.peek()).toBe(failure);
 			playback.fail(new DOMException("outgoing decoder failed", "EncodingError"), 0);
-			await microtasks();
+			await waitFor(playback.decoder.out.timestamp, (value) => value === undefined);
+			await waitFor(playback.decoder.out.jitter, (value) => value === undefined);
 			expect(playback.decoder.out.jitter.peek()).toBeUndefined();
 			expect(playback.decoder.out.timestamp.peek()).toBeUndefined();
 			expect(playback.decoder.out.error.peek()).toBe(failure);
 			playback.enabled.set(false);
-			await microtasks();
+			// Hiding both failed codecs should leave the rendition latched.
+			await yieldNow();
 			playback.enabled.set(true);
-			await microtasks();
+			// Showing the same failed codecs should create no new codec.
+			await yieldNow();
 			expect(playback.codecs).toBe(2);
 		} finally {
 			playback.close();
@@ -1018,24 +1093,30 @@ it("a shared audio clock reset cannot present a parked video frame", async () =>
 	try {
 		playback.enabled.set(false);
 		playback.delay.set(Duration.millis(1000));
-		await microtasks();
+		await waitFor(playback.decoder.out.stalled, (value) => value === false);
+		await waitFor(playback.sync.out.delay, (value) => value.eq(Duration.millis(1000)));
 		reads.push(sample(0n, 0), sample(0n, 100_000, false));
 		playback.enabled.set(true);
-		await microtasks();
+		await waitFor(
+			() => playback.submitted.length,
+			(value) => value >= 2,
+		);
+		await waitFor(playback.decoder.out.timestamp, (value) => value?.eq(Duration.millis(0)) === true);
 		expect(playback.submitted).toEqual([0, 100_000]);
 		expect(playback.decoder.out.timestamp.peek()).toEqual(Duration.millis(0));
 		// Audio can reset the shared reference while this video's own container
 		// discontinuity remains unchanged.
 		playback.sync.reset();
-		await microtasks();
+		// Resetting the clock should leave the poster on screen.
+		await yieldNow();
 		expect(playback.decoder.out.timestamp.peek()).toEqual(Duration.millis(0));
 		// The next utterance anchors the clock past the parked frame's deadline.
 		playback.audio.received(Duration.millis(2000));
-		await microtasks();
+		// The next anchor should leave the old queued picture discarded.
+		await yieldNow();
 		expect(playback.decoder.out.timestamp.peek()).toEqual(Duration.millis(0));
 	} finally {
 		playback.close();
-		await microtasks();
 		clock.installed.close();
 	}
 });
@@ -1054,20 +1135,26 @@ it("closing the track releases a parked video wait", async () => {
 	try {
 		playback.enabled.set(false);
 		playback.delay.set(Duration.millis(1000));
-		await microtasks();
+		await waitFor(playback.decoder.out.stalled, (value) => value === false);
+		await waitFor(playback.sync.out.delay, (value) => value.eq(Duration.millis(1000)));
 		reads.push(sample(0n, 0), sample(0n, 100_000, false));
 		playback.enabled.set(true);
-		await microtasks();
+		await waitFor(
+			() => waits,
+			(value) => value.some((waiting) => Bun.peek.status(waiting) === "pending"),
+		);
 		expect(playback.submitted).toEqual([0, 100_000]);
 		expect(waits.map((waiting) => Bun.peek.status(waiting))).toContain("pending");
 		// Nothing moves the shared clock, but the closed track must not leave its wait behind.
 		playback.enabled.set(false);
-		await microtasks();
+		await waitFor(
+			() => waits,
+			(value) => value.every((waiting) => Bun.peek.status(waiting) !== "pending"),
+		);
 		expect(waits.map((waiting) => Bun.peek.status(waiting))).not.toContain("pending");
 	} finally {
 		wait.mockRestore();
 		playback.close();
-		await microtasks();
 		clock.installed.close();
 	}
 });
@@ -1079,21 +1166,23 @@ it("a reset drops a parked video frame even when the next anchor restores the re
 	try {
 		playback.enabled.set(false);
 		playback.delay.set(Duration.millis(1000));
-		await microtasks();
+		await waitFor(playback.decoder.out.stalled, (value) => value === false);
+		await waitFor(playback.sync.out.delay, (value) => value.eq(Duration.millis(1000)));
 		reads.push(sample(0n, 0), sample(0n, 100_000, false));
 		playback.enabled.set(true);
-		await microtasks();
+		await waitFor(
+			() => playback.submitted.length,
+			(value) => value >= 2,
+		);
 		expect(playback.submitted).toEqual([0, 100_000]);
 		// In one turn, so the reference never visibly changes and the parked sleep keeps its timer.
 		playback.sync.reset();
 		playback.audio.received(Duration.millis(0));
-		await microtasks();
 		// The parked sleep comes due; its frame belongs to the timeline the reset ended.
 		await clock.advance(1000);
 		expect(playback.decoder.out.timestamp.peek()).toEqual(Duration.millis(0));
 	} finally {
 		playback.close();
-		await microtasks();
 		clock.installed.close();
 	}
 });
@@ -1122,7 +1211,10 @@ for (const kind of ["legacy", "cmaf"] as const) {
 		];
 		const playback = await guardedPlayback(kind, reads);
 		try {
-			await microtasks();
+			await waitFor(
+				() => playback.submitted.length,
+				(value) => value >= 12,
+			);
 			expect(playback.submitted).toEqual([
 				1000, 1100, 2000, 1800, 1900, 2100, 4000, 4100, 5000, 4800, 4900, 5100,
 			]);
@@ -1166,8 +1258,7 @@ function liveVideo(clock: ReturnType<typeof manualAt>, track: Moq.Track.Producer
 				}
 				held = [];
 			}
-			await new Promise((resolve) => setImmediate(resolve));
-			await microtasks();
+			await clock.advance(0);
 		},
 	};
 }
@@ -1186,7 +1277,7 @@ it("a renamed video track keeps the delay, so audio neither skips nor goes silen
 	const samples = (RATE * STEP) / 1000;
 	const ring = new AudioRingBuffer({ rate: RATE, channels: 1, latency: STEP });
 	const follow = new Effect();
-	follow.subscribe(playback.sync.out.delay, (delay) => {
+	follow.watch(playback.sync.out.delay, (delay) => {
 		ring.setLatency((ringSamples(RATE, delay) / RATE) * 1000);
 	});
 
@@ -1211,7 +1302,6 @@ it("a renamed video track keeps the delay, so audio neither skips nor goes silen
 
 	try {
 		playback.delay.set("auto");
-		await microtasks();
 
 		// Long enough for the estimate to settle on the lateness this path shows.
 		await run(0, 20_000);
@@ -1242,7 +1332,6 @@ it("a renamed video track keeps the delay, so audio neither skips nor goes silen
 	} finally {
 		follow.close();
 		playback.close();
-		await microtasks();
 		clock.installed.close();
 	}
 });
@@ -1275,14 +1364,12 @@ it("a resumed video track keeps its estimate, so one late burst does not raise t
 					group?.writeFrame(legacyFrame(Duration.millis(media)));
 				}
 			}
-			await new Promise((resolve) => setImmediate(resolve));
-			await microtasks();
+			await clock.advance(0);
 		}
 	};
 
 	try {
 		playback.delay.set("auto");
-		await microtasks();
 
 		// Long enough for the estimate to settle on a path where every frame lands on time.
 		await run(20_000);
@@ -1304,7 +1391,6 @@ it("a resumed video track keeps its estimate, so one late burst does not raise t
 		expect(playback.sync.out.delay.peek().asMillis()).toBeLessThan(warm.asMillis() + 100);
 	} finally {
 		playback.close();
-		await microtasks();
 		clock.installed.close();
 	}
 });
@@ -1321,7 +1407,6 @@ it("a video track read from another path does not inherit the outgoing delay", a
 
 	try {
 		playback.delay.set("auto");
-		await microtasks();
 
 		await run(0, 20_000);
 		const warm = playback.sync.out.delay.peek();
@@ -1336,7 +1421,6 @@ it("a video track read from another path does not inherit the outgoing delay", a
 		expect(playback.sync.out.delay.peek().lt(warm)).toBe(true);
 	} finally {
 		playback.close();
-		await microtasks();
 		clock.installed.close();
 	}
 });
@@ -1350,9 +1434,8 @@ describe("Decoder stalls", () => {
 		const playback = await guardedPlayback("legacy", [], [], false, 0, { initial: Duration.millis(1000), feeds });
 		const stalls = () => playback.decoder.out.stats.peek()?.stalls ?? 0;
 		const feedback = () => playback.decoder.feedback(Moq.Path.from("watched")).video?.stalls ?? 0;
-		const close = async () => {
+		const close = () => {
 			playback.close();
-			await microtasks();
 			clock.installed.close();
 		};
 		return { clock, feeds, playback, stalls, feedback, close };
@@ -1363,12 +1446,15 @@ describe("Decoder stalls", () => {
 		try {
 			// Frames arrive in real time, each presenting a second after it arrives.
 			feeds.push(0, sample(0n, 0));
-			await microtasks();
+			await waitFor(playback.decoder.out.frame, (value) => value?.timestamp === 0);
 			expect(playback.decoder.out.frame.peek()?.timestamp).toBe(0);
 			for (let ms = 100; ms <= 2000; ms += 100) {
 				await clock.advance(100);
 				feeds.push(0, sample(0n, ms * 1000, false));
-				await microtasks();
+				await waitFor(
+					() => playback.submitted.at(-1),
+					(value) => value === ms * 1000,
+				);
 				// The poster waits a second for its turn, which is a startup.
 				if (ms === 900) expect(playback.decoder.out.stalled.peek()).toBe(true);
 			}
@@ -1390,11 +1476,14 @@ describe("Decoder stalls", () => {
 		const { clock, feeds, playback, stalls, close } = await cold();
 		try {
 			feeds.push(0, sample(0n, 0));
-			await microtasks();
+			await waitFor(playback.decoder.out.frame, (value) => value?.timestamp === 0);
 			for (let ms = 250; ms <= 5000; ms += 250) {
 				await clock.advance(250);
 				feeds.push(0, sample(0n, ms * 1000, false));
-				await microtasks();
+				await waitFor(
+					() => playback.submitted.at(-1),
+					(value) => value === ms * 1000,
+				);
 				// Past the poster's second-long wait, the picture plays.
 				if (ms >= 1500) expect(playback.decoder.out.stalled.peek()).toBe(false);
 			}
@@ -1412,7 +1501,10 @@ describe("Decoder stalls", () => {
 			for (let ms = 100; ms <= 2000; ms += 100) {
 				await clock.advance(100);
 				feeds.push(0, sample(0n, ms * 1000, false));
-				await microtasks();
+				await waitFor(
+					() => playback.submitted.at(-1),
+					(value) => value === ms * 1000,
+				);
 			}
 			// The publisher ends the media, and the last picture holds well past the buffering timeout.
 			feeds.push(0, marker(0n, 2_100_000));
@@ -1434,17 +1526,20 @@ describe("Decoder stalls", () => {
 			for (let ms = 100; ms <= 2000; ms += 100) {
 				await clock.advance(100);
 				feeds.push(0, sample(0n, ms * 1000, false));
-				await microtasks();
+				await waitFor(
+					() => playback.submitted.at(-1),
+					(value) => value === ms * 1000,
+				);
 			}
 			feeds.push(0, undefined);
-			await microtasks();
+			// A track end should leave the previously queued tail playing.
+			await clock.advance(0);
 			expect(playback.decoder.out.stalled.peek()).toBe(false);
 
 			// The tail still plays out a second behind.
 			await clock.advance(900);
 			expect(playback.decoder.out.ended.peek()).toBe(false);
 			await clock.advance(100);
-			await microtasks();
 			expect(playback.decoder.out.frame.peek()?.timestamp).toBe(2_000_000);
 			expect(playback.decoder.out.ended.peek()).toBe(true);
 
@@ -1452,6 +1547,31 @@ describe("Decoder stalls", () => {
 			expect(playback.decoder.out.stalled.peek()).toBe(false);
 			expect(stalls()).toBe(0);
 		} finally {
+			await close();
+		}
+	});
+
+	it("a pending rendition finishing before its first picture leaves the active one live on the clock", async () => {
+		const { clock, feeds, playback, close } = await cold();
+		// Every track on the clock shares the audio track's class; only video's could finish here.
+		const finish = spyOn(Object.getPrototypeOf(playback.audio), "finish");
+		try {
+			feeds.push(0, sample(0n, 0));
+			await yieldNow();
+			// A quality switch subscribes to a rendition whose publisher finishes before it supplies a picture.
+			playback.switchRendition();
+			await yieldNow();
+			feeds.push(1, undefined);
+			await yieldNow();
+			expect(playback.decoder.out.ended.peek()).toBe(false);
+			expect(finish).not.toHaveBeenCalled();
+			// The active rendition finishing ends video's timeline once its last picture is due.
+			feeds.push(0, undefined);
+			for (let i = 0; i < 12; i++) await clock.advance(100);
+			await waitFor(playback.decoder.out.ended, (ended) => ended);
+			expect(finish).toHaveBeenCalledTimes(1);
+		} finally {
+			finish.mockRestore();
 			await close();
 		}
 	});
@@ -1464,7 +1584,10 @@ describe("Decoder stalls", () => {
 			for (let ms = 100; ms <= 2000; ms += 100) {
 				await clock.advance(100);
 				feeds.push(0, sample(0n, ms * 1000, false));
-				await microtasks();
+				await waitFor(
+					() => playback.submitted.at(-1),
+					(value) => value === ms * 1000,
+				);
 			}
 			// The frames stop, and the last picture freezes into a stall.
 			for (let i = 0; i < 16; i++) await clock.advance(100);
@@ -1474,7 +1597,7 @@ describe("Decoder stalls", () => {
 
 			// The publisher then declares the end: the stall closes and its time stops growing.
 			feeds.push(0, marker(0n, 2_100_000));
-			await microtasks();
+			await waitFor(playback.decoder.out.stalled, (value) => value === false);
 			expect(playback.decoder.out.stalled.peek()).toBe(false);
 			const closed = stalled();
 			expect(closed).toBeGreaterThan(0);
@@ -1493,7 +1616,7 @@ describe("Decoder stalls", () => {
 		try {
 			expect(playback.decoder.out.stalled.peek()).toBe(true);
 			feeds.push(0, marker(0n, 0));
-			await microtasks();
+			await waitFor(playback.decoder.out.stalled, (value) => value === false);
 			expect(playback.decoder.out.frame.peek()).toBeUndefined();
 			expect(playback.decoder.out.stalled.peek()).toBe(false);
 			expect(stalls()).toBe(0);
@@ -1507,7 +1630,7 @@ describe("Decoder stalls", () => {
 		try {
 			expect(playback.decoder.out.stalled.peek()).toBe(true);
 			playback.enabled.set(false);
-			await microtasks();
+			await waitFor(playback.decoder.out.stalled, (value) => value === false);
 			expect(playback.decoder.out.stalled.peek()).toBe(false);
 		} finally {
 			await close();
@@ -1523,18 +1646,16 @@ it("buffered video holds its poster until its own span reaches the floor", async
 	try {
 		group.writeFrame(legacyFrame(Duration.micros(0)));
 		group.writeFrame(legacyFrame(Duration.micros(40_000)));
-		await microtasks();
+		await waitFor(playback.decoder.out.frame, (value) => value?.timestamp === 0);
 		expect(playback.decoder.out.frame.peek()?.timestamp).toBe(0);
 		await clock.advance(500);
 		expect(playback.decoder.out.frame.peek()?.timestamp).toBe(0);
 		group.writeFrame(legacyFrame(Duration.micros(100_000)));
-		await microtasks();
 		await clock.advance(40);
 		expect(playback.decoder.out.frame.peek()?.timestamp).toBe(40_000);
 	} finally {
 		group.finish();
 		playback.close();
-		await microtasks();
 		clock.installed.close();
 	}
 });
@@ -1546,12 +1667,10 @@ it("buffered video starts on a finished track shorter than its floor, and ends",
 	const playback = await guardedPlayback("legacy", [], [], false, 1000, { feeds, initial: Duration.millis(1000) });
 	try {
 		feeds.push(0, sample(0n, 0), sample(0n, 100_000, false));
-		await microtasks();
 		await clock.advance(100);
 		expect(playback.sync.playing.peek()).toBe(false);
 
 		feeds.push(0, undefined);
-		await microtasks();
 		await clock.advance(0);
 		expect(playback.sync.playing.peek()).toBe(true);
 		for (let i = 0; i < 15; i++) await clock.advance(100);
@@ -1559,7 +1678,6 @@ it("buffered video starts on a finished track shorter than its floor, and ends",
 		expect(playback.decoder.out.ended.peek()).toBe(true);
 	} finally {
 		playback.close();
-		await microtasks();
 		clock.installed.close();
 	}
 });
@@ -1578,12 +1696,10 @@ it("buffered video starts on a finished track whose holes park it at the max del
 		const second = hooks.createEmpty(playback.track, 2n);
 		second.writeFrame(legacyFrame(Duration.micros(2_000_000)));
 		second.finish();
-		await microtasks();
 		await clock.advance(100);
 		expect(playback.sync.playing.peek()).toBe(false);
 
 		playback.track.finish();
-		await microtasks();
 		await clock.advance(0);
 		expect(playback.sync.playing.peek()).toBe(true);
 		for (let i = 0; i < 40; i++) await clock.advance(100);
@@ -1591,7 +1707,6 @@ it("buffered video starts on a finished track whose holes park it at the max del
 		expect(playback.decoder.out.ended.peek()).toBe(true);
 	} finally {
 		playback.close();
-		await microtasks();
 		clock.installed.close();
 	}
 });
@@ -1606,7 +1721,7 @@ for (const kind of ["legacy", "cmaf"] as const) {
 		const reset = spyOn(playback.sync, "reset");
 		try {
 			playback.enabled.set(false);
-			await microtasks();
+			await waitFor(playback.decoder.out.stalled, (value) => value === false);
 			for (let group = 0n; group < 10n; group++) {
 				if (group) reads.push(gap);
 				reads.push(
@@ -1615,14 +1730,12 @@ for (const kind of ["legacy", "cmaf"] as const) {
 				);
 			}
 			playback.enabled.set(true);
-			await microtasks();
 			await clock.advance(0);
 			// Three received 40ms spans cover the 100ms floor; their holes count for nothing.
 			expect(playback.submitted).toEqual([0, 40_000, 100_000, 140_000, 200_000, 240_000]);
 			expect(playback.sync.playing.peek()).toBe(false);
 			expect(reset).not.toHaveBeenCalled();
 			audio.set({ start: Duration.millis(0), end: Duration.millis(100) });
-			await microtasks();
 			await clock.advance(0);
 			expect(playback.sync.playing.peek()).toBe(true);
 			expect(playback.submitted).toHaveLength(20);
@@ -1633,7 +1746,6 @@ for (const kind of ["legacy", "cmaf"] as const) {
 			remove.close();
 			reset.mockRestore();
 			playback.close();
-			await microtasks();
 			clock.installed.close();
 		}
 	});
@@ -1652,7 +1764,6 @@ for (const kind of ["legacy", "cmaf"] as const) {
 		const playback = await guardedPlayback(kind, reads, [], false, 1000);
 		const remove = playback.sync.track({ target: new Signal(Duration.millis(100)), startup: new Signal(null) });
 		try {
-			await microtasks();
 			await clock.advance(0);
 			// The 1100ms max delay holds the opening picture through the first one at or past it.
 			expect(playback.submitted).toHaveLength(29);
@@ -1661,7 +1772,6 @@ for (const kind of ["legacy", "cmaf"] as const) {
 		} finally {
 			remove.close();
 			playback.close();
-			await microtasks();
 			clock.installed.close();
 		}
 	});
@@ -1675,18 +1785,19 @@ it("bounds startup decoding while another track is missing and releases it on cl
 	const group = hooks.appendEmpty(playback.track, Moq.Time.Timestamp.fromMillis(0));
 	try {
 		for (let i = 0; i < 20; i++) group.writeFrame(legacyFrame(Duration.micros(i * 40_000)));
-		await microtasks();
 		await clock.advance(1000);
 		expect(playback.submitted).toEqual([0, 40_000, 80_000, 120_000]);
 		expect(playback.decoder.out.frame.peek()?.timestamp).toBe(0);
 		playback.close();
-		await microtasks();
+		await waitFor(
+			() => playback.pictures,
+			(value) => value.every((picture) => picture.closed),
+		);
 		expect(playback.pictures.every((frame) => frame.closed)).toBe(true);
 	} finally {
 		remove.close();
 		group.finish();
 		playback.close();
-		await microtasks();
 		clock.installed.close();
 	}
 });
@@ -1701,18 +1812,15 @@ it("resumes decoding the moment shared startup releases", async () => {
 	const group = hooks.appendEmpty(playback.track, Moq.Time.Timestamp.fromMillis(0));
 	try {
 		for (let i = 0; i < 8; i++) group.writeFrame(legacyFrame(Duration.micros(i * 40_000)));
-		await microtasks();
 		await clock.advance(0);
 		expect(playback.submitted).toEqual([0, 40_000, 80_000, 120_000]);
 		audio.set({ start: Duration.millis(0), end: Duration.millis(100) });
-		await microtasks();
 		await clock.advance(0);
 		expect(playback.submitted).toHaveLength(8);
 	} finally {
 		remove.close();
 		group.finish();
 		playback.close();
-		await microtasks();
 		clock.installed.close();
 	}
 });
@@ -1729,13 +1837,10 @@ it("refills the video floor after a discontinuity instead of waiting on the prev
 	const playback = await guardedPlayback("legacy", reads, [], false, 1000);
 	try {
 		await clock.advance(100);
-		await microtasks();
 		await clock.advance(100);
-		await microtasks();
 		expect(playback.decoder.out.frame.peek()?.timestamp).toBeGreaterThanOrEqual(1_000_000);
 	} finally {
 		playback.close();
-		await microtasks();
 		clock.installed.close();
 	}
 });
@@ -1749,19 +1854,16 @@ it("continues filling when the shared floor rises while video waits on audio", a
 	const group = hooks.appendEmpty(playback.track, Moq.Time.Timestamp.fromMillis(0));
 	try {
 		for (let i = 0; i < 7; i++) group.writeFrame(legacyFrame(Duration.micros(i * 40_000)));
-		await microtasks();
 		await clock.advance(0);
 		expect(playback.submitted).toEqual([0, 40_000, 80_000, 120_000]);
 		playback.delay.set(Duration.millis(200));
 		audio.set({ start: Duration.millis(0), end: Duration.millis(200) });
-		await microtasks();
 		await clock.advance(240);
 		expect(playback.decoder.out.frame.peek()?.timestamp).toBeGreaterThanOrEqual(200_000);
 	} finally {
 		remove.close();
 		group.finish();
 		playback.close();
-		await microtasks();
 		clock.installed.close();
 	}
 });
@@ -1773,13 +1875,11 @@ it("keeps feeding a decoder that has not output its first picture yet", async ()
 	const group = hooks.appendEmpty(playback.track, Moq.Time.Timestamp.fromMillis(0));
 	try {
 		for (let i = 0; i < 5; i++) group.writeFrame(legacyFrame(Duration.micros(i * 40_000)));
-		await microtasks();
 		await clock.advance(160);
 		expect(playback.decoder.out.frame.peek()?.timestamp).toBe(160_000);
 	} finally {
 		group.finish();
 		playback.close();
-		await microtasks();
 		clock.installed.close();
 	}
 });
@@ -1792,29 +1892,149 @@ for (const kind of ["legacy", "cmaf"] as const) {
 		const remove = playback.sync.track({ target: new Signal(Duration.millis(100)), startup: other });
 		try {
 			playback.release();
-			await microtasks();
+			// Releasing the held output should leave startup parked at the poster.
+			await clock.advance(0);
 			expect(playback.sync.playing.peek()).toBe(false);
 			expect(playback.decoder.out.frame.peek()?.timestamp).toBe(0);
 			playback.enabled.set(false);
-			await microtasks();
+			await waitFor(() => playback.closed.has(0), Boolean);
 			const poster = playback.decoder.out.frame.peek() as unknown as Picture;
 			expect(playback.pictures.filter((frame) => !frame.closed)).toEqual([poster]);
 			const codecs = playback.codecs;
 			playback.enabled.set(true);
-			await microtasks();
+			await waitFor(
+				() => playback.codecs,
+				(value) => value === codecs + 1,
+			);
 			expect(playback.codecs).toBe(codecs + 1);
 			// A late output from the cancelled codec must not replace the retained poster.
 			playback.emit(900_000, 0);
-			await microtasks();
+			// Output from the retired codec should leave the poster unchanged.
+			await yieldNow();
 			expect(playback.decoder.out.frame.peek()?.timestamp).toBe(0);
 			playback.close();
-			await microtasks();
+			await waitFor(
+				() => playback.pictures,
+				(value) => value.every((picture) => picture.closed),
+			);
 			expect(playback.pictures.filter((frame) => !frame.closed)).toEqual([]);
 		} finally {
 			remove.close();
 			playback.close();
-			await microtasks();
 			clock.installed.close();
 		}
 	});
 }
+
+describe("Decoder in a group", () => {
+	// A tile 3 s ahead of the group's slowest member waits that long for it: its frames wait encoded,
+	// and only those within its own target of their turn are decoded.
+	// A codec answering at once, and one that returns nothing for its first 2 s of input, as a hardware
+	// decoder may hold its first output: the gate keys on what was fed, so neither decodes the 3 s wait.
+	it.each([
+		["at once", 0],
+		["after 2 s of input", 60],
+	] as const)("holds a tile's wait for a slower one encoded, a codec answering %s", async (_, deferred) => {
+		const clock = manualAt(1000);
+		const group = new Timeline();
+		const zero = { wall: Catalog.u53(0), timescale: 1_000_000 };
+		const slow = new Sync({ timeline: group, clock: zero });
+		const behind = slow.track({ target: new Signal<Duration | undefined>(Duration.millis(20)), video: true });
+		const feeds = new Feeds();
+		const owed = Array.from({ length: deferred }, (_, i) => (Math.round((i * 1000) / 30) + 3000) * 1000);
+		const playback = await guardedPlayback("legacy", [], owed, false, 0, {
+			initial: "auto",
+			feeds,
+			timeline: group,
+			clock: zero,
+		});
+		// Decoded pictures still alive: those parked until their turn, plus the one on screen and its copy.
+		const held = () => playback.pictures.filter((picture) => !picture.closed).length;
+		const shown = new Set<number>();
+		const unsubscribe = playback.decoder.out.timestamp.subscribe((timestamp) => {
+			if (timestamp !== undefined) shown.add(timestamp.asMillis());
+		});
+		try {
+			let most = 0;
+			const sent: number[] = [];
+			// Six seconds at 30 fps, a keyframe each second: the slow member receives each capture 3 s
+			// after the tile does.
+			for (let i = 0; i < 180; i++) {
+				const ms = Math.round((i * 1000) / 30);
+				feeds.push(0, sample(BigInt(Math.floor(i / 30)), (ms + 3000) * 1000, i % 30 === 0));
+				sent.push(ms + 3000);
+				behind.received(Duration.millis(ms));
+				await clock.advance(1000 / 30);
+				most = Math.max(most, held());
+			}
+			expect(playback.sync.out.timeline.peek()).toEqual({ kind: "joined" });
+			expect(playback.sync.out.delay.peek().asMillis()).toBeGreaterThan(2900);
+			// It plays on: past its first picture by the 3 s it waited less the 6 s it received.
+			expect(playback.decoder.out.timestamp.peek()?.asMillis()).toBeGreaterThan(5500);
+			// About its own target's worth of frames, not the ~90 of the 3 s it waits.
+			expect(most).toBeLessThan(15);
+			// Every frame from its first picture on presented in turn: decoding later drops none.
+			const last = Math.max(...shown);
+			expect([...shown].sort((a, b) => a - b)).toEqual(
+				sent.filter((ms) => ms >= Math.min(...shown) && ms <= last),
+			);
+		} finally {
+			unsubscribe();
+			playback.close();
+			slow.close();
+			group.close();
+			clock.installed.close();
+		}
+	});
+
+	// A codec that returns nothing until it holds `deferred` chunks, as with B-frame reorder or Chrome
+	// holding pictures for a camera SPS (#9701), joining 3 s ahead of the group's slowest member: its
+	// own 100 ms target lets only the four chunks within it of the keyframe past the gate, so one
+	// needing a fifth would show nothing for the whole wait. Until it answers, up to 16 more chunks
+	// skip the gate.
+	it.each([
+		["at once", 0, 4],
+		["after a fifth chunk", 4, 5],
+		["after 30 chunks", 29, 20],
+	] as const)(
+		"shows a grouped tile's poster from a codec answering %s, priming at most 16 chunks",
+		async (_, deferred, fed) => {
+			const clock = manualAt(1000);
+			const group = new Timeline();
+			const zero = { wall: Catalog.u53(0), timescale: 1_000_000 };
+			const slow = new Sync({ timeline: group, clock: zero });
+			const behind = slow.track({ target: new Signal<Duration | undefined>(Duration.millis(20)), video: true });
+			const feeds = new Feeds();
+			const owed = Array.from({ length: deferred }, (_, i) => (Math.round(((i + 30) * 1000) / 30) + 3000) * 1000);
+			const playback = await guardedPlayback("legacy", [], owed, false, 0, {
+				initial: "auto",
+				feeds,
+				timeline: group,
+				clock: zero,
+			});
+			try {
+				// Its audio joins first, so the tile is in step before its first picture arrives; then one
+				// second of video at 30 fps, well inside the 3 s wait, so the gate releases none on its own.
+				for (let i = 0; i < 60; i++) {
+					const ms = Math.round((i * 1000) / 30);
+					if (i >= 30) feeds.push(0, sample(0n, (ms + 3000) * 1000, i === 30));
+					playback.audio.received(Duration.millis(ms + 3000));
+					behind.received(Duration.millis(ms));
+					await clock.advance(1000 / 30);
+				}
+				expect(playback.sync.out.delay.peek().asMillis()).toBeGreaterThan(2900);
+				// The chunks within its target of the keyframe, plus what priming let through until the codec
+				// answered or the allowance ran out.
+				expect(playback.submitted.length).toBe(fed);
+				// Answered, the poster shows at once; a codec needing more than the allowance still waits.
+				if (deferred < fed) expect(playback.decoder.out.frame.peek()?.timestamp).toBe(4_000_000);
+				else expect(playback.decoder.out.frame.peek()).toBeUndefined();
+			} finally {
+				playback.close();
+				slow.close();
+				group.close();
+				clock.installed.close();
+			}
+		},
+	);
+});

@@ -126,7 +126,7 @@ async fn wide_key_fails_only_its_subscription() {
 		.append_group(Frame::new(Timestamp::ZERO, b"narrow".as_ref()))
 		.unwrap();
 
-	let mut options = MockConnectOptions::new("moq-lite-07-wip".parse::<Version>().unwrap());
+	let mut options = MockConnectOptions::new("moq-lite-07".parse::<Version>().unwrap());
 	options.server_publish = Some(publisher.consume());
 	options.client_subscribe = Some(relay.clone());
 	let _upstream = connect_mock(options).await;
@@ -201,7 +201,7 @@ async fn a_later_wide_group_fails_only_that_subscription() {
 		.append_group(Frame::new(Timestamp::ZERO, b"narrow".as_ref()))
 		.unwrap();
 
-	let mut options = MockConnectOptions::new("moq-lite-07-wip".parse::<Version>().unwrap());
+	let mut options = MockConnectOptions::new("moq-lite-07".parse::<Version>().unwrap());
 	options.server_publish = Some(publisher.consume());
 	options.client_subscribe = Some(relay.clone());
 	let _upstream = connect_mock(options).await;

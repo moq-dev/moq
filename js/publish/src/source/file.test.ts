@@ -53,6 +53,20 @@ test.each(["close", "clear", "disable"])("%s during media import does not start 
 	}
 });
 
+test("exposes a decode error until the file is cleared", async () => {
+	const source = new FileSource({ file: new File(["invalid"], "broken.mp4") });
+	try {
+		let state = source.out.state.peek();
+		while (state.kind !== "ended") state = await source.out.state.changed();
+		expect(state).toMatchObject({ kind: "ended", reason: "error" });
+		source.file.set(undefined);
+		await settle();
+		expect(source.out.state.peek()).toEqual({ kind: "off" });
+	} finally {
+		source.close();
+	}
+});
+
 test("clearing a decoded file clears its published media", async () => {
 	const createImageBitmap = Object.getOwnPropertyDescriptor(globalThis, "createImageBitmap");
 	const videoFrame = Object.getOwnPropertyDescriptor(globalThis, "VideoFrame");

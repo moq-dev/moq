@@ -6,7 +6,7 @@
  * @module
  */
 import * as Moq from "@moq/net";
-import { Effect, readonlys, Signal } from "@moq/signals";
+import { Effect, type Getter, readonlys, Signal } from "@moq/signals";
 import * as Announce from "./announce.ts";
 import * as Audio from "./audio/index.ts";
 import { Broadcast } from "./broadcast.ts";
@@ -45,6 +45,9 @@ const OBSERVED = [
 	"versions",
 	"name",
 	"muted",
+	"visible",
+	// Replaced by `visible="never"`, observed only to refuse it: ignoring it would publish video.
+	// TODO: delete after 0.22.
 	"invisible",
 	"source",
 	"preview",
@@ -70,7 +73,13 @@ export type SourceType = "camera" | "screen" | "file";
 export type AnnounceMode = "always" | "source";
 
 /**
- * What a muted or invisible (idle) track does with its capture.
+ * Whether to publish video: `always` (the default) or `never`. Shares `<moq-watch visible>`'s
+ * keywords; a publisher has no viewport to measure, so it takes no CSS length.
+ */
+export type Visible = "always" | "never";
+
+/**
+ * What a muted or hidden (idle) track does with its capture.
  *
  * `hold` keeps the device open, so resuming is instant but the browser's capture indicator stays lit.
  * `release` closes it, so the indicator goes dark and resuming reopens it; the track reads as disabled
@@ -98,6 +107,13 @@ function parseAnnounce(value: string | null): AnnounceMode {
 	if (value === null) return "source";
 	if (value === "source" || value === "always") return value;
 	throw invalidAttribute("announce", value, '"source" or "always"');
+}
+
+function parseVisible(value: string | null): Visible {
+	if (value === null) return "always";
+	const trimmed = value.trim();
+	if (trimmed === "always" || trimmed === "never") return trimmed;
+	throw invalidAttribute("visible", value, '"always" or "never"');
 }
 
 function parseIdle(value: string | null): IdleMode {
@@ -155,26 +171,31 @@ export default class MoqPublish extends HTMLElement {
 	static observedAttributes: typeof OBSERVED = OBSERVED;
 
 	/**
-	 * The mutable user controls. As the top of the tree, this element owns the writable Signals
-	 * and wires read-only views into the pipeline. The UI and the attribute/property accessors
-	 * read and write these directly (e.g. effect.get(el.controls.source)).
+	 * The mutable user controls, nested by role as `<moq-watch>`'s are. As the top of the tree, this
+	 * element owns the writable Signals and wires read-only views into the pipeline. The UI and the
+	 * attribute/property accessors read and write these directly (e.g. effect.get(el.controls.source)).
 	 */
 	readonly controls = {
 		source: new Signal<SourceType | File | undefined>(undefined),
-		muted: new Signal(false),
-		invisible: new Signal(false),
-		// What a <canvas> preview renders: the raw capture, or a decoded copy of the encoded video.
-		preview: new Signal<Preview.Mode>("source"),
-		// Which graphics API draws a <canvas> preview.
-		backend: new Signal<Preview.Backend>("auto"),
 		// When to advertise the broadcast: always, or only once a source is live.
 		announce: new Signal<AnnounceMode>("source"),
 		// Whether to publish a stats track named in the catalog.
 		stats: new Signal(false),
 		// Where viewers may publish feedback, relative to the broadcast, or undefined to solicit none.
 		echoPath: new Signal<Moq.Path.Relative | undefined>(undefined),
-		// Whether a muted or invisible track keeps its capture open.
+		// Whether a muted or hidden track keeps its capture open.
 		idle: new Signal<IdleMode>("hold"),
+		video: {
+			// Whether to publish video. See {@link Visible}.
+			visible: new Signal<Visible>("always"),
+			// What a <canvas> preview renders: the raw capture, or a decoded copy of the encoded video.
+			preview: new Signal<Preview.Mode>("source"),
+			// Which graphics API draws a <canvas> preview.
+			backend: new Signal<Preview.Backend>("auto"),
+		},
+		audio: {
+			muted: new Signal(false),
+		},
 	};
 
 	/**
@@ -192,7 +213,7 @@ export default class MoqPublish extends HTMLElement {
 	 * the element and register your own encoders on a Broadcast via the JS API.
 	 */
 	readonly video: Video.Encoder;
-	/** The single audio encoder, tuned via its knobs (`codec`, `volume`, ...). */
+	/** The single audio encoder, tuned via `audio.config` (`codec`, `join`) and its `volume`. */
 	readonly audio: Audio.Encoder;
 
 	// The selected input sources: the Camera/Screen, Microphone/Screen, and File holders driving capture.
@@ -221,14 +242,14 @@ export default class MoqPublish extends HTMLElement {
 	// The preview element, either a <video> (raw source via srcObject) or a <canvas> (rendered frames).
 	#preview = new Signal<HTMLVideoElement | HTMLCanvasElement | undefined>(undefined);
 
-	// Whether each track publishes: connected and allowed by `muted` and `invisible`. Video encodes only
+	// Whether each track publishes: connected and allowed by `muted` and `visible`. Video encodes only
 	// while it does; muted audio stays served and sends nothing, so an unmute with its capture held needs
 	// no catalog update.
 	#videoEnabled = new Signal(false);
 	#audioEnabled = new Signal(false);
 
 	// Whether to capture each track: connected, and with `idle="release"` also allowed by `muted`
-	// and `invisible`. A screen share or file carries both tracks, so it captures while either does.
+	// and `visible`. A screen share or file carries both tracks, so it captures while either does.
 	#videoCapture = new Signal(false);
 	#audioCapture = new Signal(false);
 	#eitherCapture = new Signal(false);
@@ -239,18 +260,20 @@ export default class MoqPublish extends HTMLElement {
 	#invalid = new Signal<ReadonlySet<string>>(new Set());
 	// Whether to connect and capture: `#update` gates it on the element's state, and the page may turn it off.
 	#enabled = new Enabled();
-	#reflecting = false;
 
 	// Whether to advertise the broadcast, driven by the `announce` mode.
 	#announcing = new Signal(false);
 
 	/**
-	 * Effects owned by this element; media resources are suspended while disconnected.
-	 *
-	 * Public because the element is the top of the tree: it's where an application hangs its own
-	 * reactivity. The components underneath keep theirs private, so `close()` is the only handle.
+	 * Use this effect for subscriptions that should survive removing and reattaching the element.
+	 * The connection and media handles keep their identity across mounts. When discarding the
+	 * element permanently, call {@link close} to release its resources.
 	 */
 	readonly signals = new Effect();
+	#unmount?: () => void;
+	#closed = false;
+	// Each mirrored attribute's value as the property currently formats it.
+	#mirrors = new Map<(typeof OBSERVED)[number], () => string | undefined>();
 
 	constructor() {
 		super();
@@ -262,15 +285,15 @@ export default class MoqPublish extends HTMLElement {
 
 		this.signals.run((effect) => {
 			const enabled = effect.get(this.#enabled);
-			this.#videoEnabled.set(enabled && !effect.get(this.controls.invisible));
-			this.#audioEnabled.set(enabled && !effect.get(this.controls.muted));
+			this.#videoEnabled.set(enabled && effect.get(this.controls.video.visible) === "always");
+			this.#audioEnabled.set(enabled && !effect.get(this.controls.audio.muted));
 		});
 
 		this.signals.run((effect) => {
 			const enabled = effect.get(this.#enabled);
 			const hold = effect.get(this.controls.idle) === "hold";
-			const video = enabled && (hold || !effect.get(this.controls.invisible));
-			const audio = enabled && (hold || !effect.get(this.controls.muted));
+			const video = enabled && (hold || effect.get(this.controls.video.visible) === "always");
+			const audio = enabled && (hold || !effect.get(this.controls.audio.muted));
 			this.#videoCapture.set(video);
 			this.#audioCapture.set(audio);
 			this.#eitherCapture.set(video || audio);
@@ -296,6 +319,7 @@ export default class MoqPublish extends HTMLElement {
 			rotation: this.#capture.out.rotation,
 			stats: this.controls.stats,
 			probe: this.connection.probe,
+			sample: this.connection.sample,
 			echoPath: this.controls.echoPath,
 		});
 		this.signals.cleanup(() => this.broadcast.close());
@@ -311,7 +335,7 @@ export default class MoqPublish extends HTMLElement {
 		this.audio = new Audio.Encoder("audio", {
 			broadcast: this.broadcast,
 			enabled: this.#enabled,
-			muted: this.controls.muted,
+			muted: this.controls.audio.muted,
 			capture: audioCapture,
 			bandwidth: this.connection.allocator,
 		});
@@ -325,17 +349,37 @@ export default class MoqPublish extends HTMLElement {
 			video: { enabled: this.#videoEnabled, source: this.#videoSource, settled: this.video.settled },
 			audio: { enabled: this.#audioEnabled, source: this.#audioSource, settled: this.audio.settled },
 		});
+		this.signals.run(this.#runSource.bind(this));
+
+		this.signals.cleanup(() => this.#mirrors.clear());
+		this.#mirror("url", this.connection.url, (value) => value?.toString());
+		this.#mirror("versions", this.connection.versions, (value) => value?.join(","));
+		this.#mirror("name", this.#name, (value) => value.toString());
+		this.#mirror("muted", this.controls.audio.muted, (value) => (value ? "" : undefined));
+		this.#mirror("visible", this.controls.video.visible, (value) => value);
+		this.#mirror("source", this.controls.source, (value) => (value instanceof File ? "file" : value));
+		this.#mirror("preview", this.controls.video.preview, (value) => value);
+		this.#mirror("backend", this.controls.video.backend, (value) => value);
+		this.#mirror("announce", this.controls.announce, (value) => value);
+		this.#mirror("stats", this.controls.stats, (value) => (value ? "" : undefined));
+		this.#mirror("echo-path", this.controls.echoPath, (value) => value);
+		this.#mirror("idle", this.controls.idle, (value) => value);
+	}
+
+	#mount(scope: Effect) {
+		for (const name of this.#mirrors.keys()) this.#reconcile(name);
 
 		// Watch to see if the preview element is added or removed.
 		const setPreview = () => {
-			this.#preview.set(this.querySelector("video, canvas") as HTMLVideoElement | HTMLCanvasElement | undefined);
+			this.#preview.set(this.querySelector<HTMLVideoElement | HTMLCanvasElement>("video, canvas") ?? undefined);
 		};
 		const observer = new MutationObserver(setPreview);
 		observer.observe(this, { childList: true, subtree: true });
-		this.signals.cleanup(() => observer.disconnect());
+		scope.cleanup(() => observer.disconnect());
 		setPreview();
+		scope.cleanup(() => this.#preview.set(undefined));
 
-		this.signals.run((effect) => {
+		scope.run((effect) => {
 			const preview = effect.get(this.#preview);
 			if (!preview) return;
 			// A <canvas> renders the decoded frames; a <video> shows the raw source via srcObject.
@@ -362,7 +406,7 @@ export default class MoqPublish extends HTMLElement {
 					const display = inner.get(this.#capture.out.display);
 					preview.classList.toggle(
 						hidden,
-						!source || !display || inner.get(this.controls.preview) === "none",
+						!source || !display || inner.get(this.controls.video.preview) === "none",
 					);
 				});
 
@@ -376,9 +420,9 @@ export default class MoqPublish extends HTMLElement {
 						flip: this.#flip,
 						rotation: this.#capture.out.rotation,
 						encoder: this.video,
-						mode: this.controls.preview,
+						mode: this.controls.video.preview,
 						enabled: this.#videoEnabled,
-						backend: this.controls.backend,
+						backend: this.controls.video.backend,
 					});
 					active.cleanup(() => renderer.close());
 
@@ -399,7 +443,7 @@ export default class MoqPublish extends HTMLElement {
 			});
 
 			// preview="none" disables the preview entirely.
-			if (effect.get(this.controls.preview) === "none") {
+			if (effect.get(this.controls.video.preview) === "none") {
 				preview.style.display = "none";
 				return;
 			}
@@ -438,50 +482,41 @@ export default class MoqPublish extends HTMLElement {
 
 		// `encoded` decodes the wire output to a <canvas>; a <video> can only show the raw source.
 		// Warn once per state change rather than on every source/frame update.
-		this.signals.run((effect) => {
+		scope.run((effect) => {
 			if (!(effect.get(this.#preview) instanceof HTMLVideoElement)) return;
-			if (effect.get(this.controls.preview) !== "encoded") return;
+			if (effect.get(this.controls.video.preview) !== "encoded") return;
 			console.warn('moq-publish: preview="encoded" requires a <canvas> element; showing the raw source.');
 		});
-
-		// Reflect state without replaying its setters through attributeChangedCallback.
-		this.signals.run((effect) => this.#reflect(effect, "url", effect.get(this.connection.url)?.toString()));
-		this.signals.run((effect) =>
-			this.#reflect(effect, "versions", effect.get(this.connection.versions)?.join(",")),
-		);
-		this.signals.run((effect) => this.#reflect(effect, "name", effect.get(this.#name).toString()));
-		this.signals.run((effect) => this.#reflect(effect, "muted", effect.get(this.controls.muted) ? "" : undefined));
-		this.signals.run((effect) =>
-			this.#reflect(effect, "invisible", effect.get(this.controls.invisible) ? "" : undefined),
-		);
-		this.signals.run((effect) => {
-			const source = effect.get(this.controls.source);
-			this.#reflect(effect, "source", source instanceof File ? "file" : source);
-		});
-		this.signals.run((effect) => this.#reflect(effect, "preview", effect.get(this.controls.preview)));
-		this.signals.run((effect) => this.#reflect(effect, "backend", effect.get(this.controls.backend)));
-		this.signals.run((effect) => this.#reflect(effect, "announce", effect.get(this.controls.announce)));
-		this.signals.run((effect) => this.#reflect(effect, "stats", effect.get(this.controls.stats) ? "" : undefined));
-		this.signals.run((effect) => this.#reflect(effect, "echo-path", effect.get(this.controls.echoPath)));
-		this.signals.run((effect) => this.#reflect(effect, "idle", effect.get(this.controls.idle)));
-		this.signals.run(this.#runSource.bind(this));
 	}
 
 	/** Called by the browser when the element joins a document. */
 	connectedCallback() {
+		// A closed element has nothing left to mount.
+		if (this.#closed) return;
+		this.#unmount = this.signals.run((scope) => this.#mount(scope));
 		this.#root.set(this.getRootNode() as Document | ShadowRoot);
 		this.#update();
 	}
 
 	/** Called by the browser when the element leaves its document. */
 	disconnectedCallback() {
+		this.#unmount?.();
+		this.#unmount = undefined;
 		this.#root.set(undefined);
 		this.#update();
 	}
 
 	/** Called by the browser when an observed attribute changes. */
 	attributeChangedCallback(name: (typeof OBSERVED)[number], oldValue: string | null, newValue: string | null) {
-		if (this.#reflecting || oldValue === newValue) return;
+		if (oldValue === newValue) return;
+		// Our own reflection, or a value the property already holds. Reflecting drains the element's
+		// queued callbacks (such as other attributes during upgrade), so this compares values rather
+		// than skipping every callback while a reflection runs.
+		const current = this.#mirrors.get(name);
+		if (current && (current() ?? null) === newValue) {
+			this.#accept(name);
+			return;
+		}
 		try {
 			if (name === "url") this.url = parseUrl(newValue);
 			else if (name === "versions") this.versions = parseVersions(newValue);
@@ -489,7 +524,10 @@ export default class MoqPublish extends HTMLElement {
 			else if (name === "source") this.source = parseSource(newValue);
 			else if (name === "announce") this.announce = parseAnnounce(newValue);
 			else if (name === "muted") this.muted = parseBoolean(newValue, false);
-			else if (name === "invisible") this.invisible = parseBoolean(newValue, false);
+			else if (name === "visible") this.visible = parseVisible(newValue);
+			else if (name === "invisible" && newValue !== null)
+				throw new Error('moq-publish: `invisible` was replaced by `visible="never"`');
+			else if (name === "invisible") this.#accept("invisible");
 			else if (name === "preview") this.preview = parsePreview(newValue);
 			else if (name === "backend") this.backend = parseBackend(newValue);
 			else if (name === "stats") this.stats = parseBoolean(newValue, false);
@@ -506,31 +544,39 @@ export default class MoqPublish extends HTMLElement {
 		}
 	}
 
-	#accept(name: string) {
-		if (!this.#invalid.peek().has(name)) return;
-		this.#invalid.update((previous) => {
-			const next = new Set(previous);
-			next.delete(name);
-			return next;
-		});
-		this.#update();
+	#accept(name: (typeof OBSERVED)[number]) {
+		if (this.#invalid.peek().has(name)) {
+			this.#invalid.update((previous) => {
+				const next = new Set(previous);
+				next.delete(name);
+				return next;
+			});
+			this.#update();
+		}
+		this.#reconcile(name);
+		// A later write in this task can cancel the change, and the signal then notifies nobody.
+		queueMicrotask(() => this.#reconcile(name));
+	}
+
+	#reconcile(name: (typeof OBSERVED)[number]) {
+		const current = this.#mirrors.get(name);
+		if (current) this.#reflect(name, current());
 	}
 
 	#update() {
 		this.#enabled.run(this.#root.peek() !== undefined && this.#invalid.peek().size === 0);
 	}
 
-	#reflect(effect: Effect, name: (typeof OBSERVED)[number], value: string | undefined) {
-		// Keep refused markup observable until corrected. An echo must never reconfigure a File
-		// source or another control whose serialized value omits some of its state.
-		if (effect.get(this.#invalid).size) return;
-		this.#reflecting = true;
-		try {
-			if (value === undefined) this.removeAttribute(name);
-			else if (this.getAttribute(name) !== value) this.setAttribute(name, value);
-		} finally {
-			this.#reflecting = false;
-		}
+	#mirror<T>(name: (typeof OBSERVED)[number], signal: Getter<T>, format: (value: T) => string | undefined) {
+		// Subscribe only to changes. Writing defaults here would mutate a custom element during construction.
+		this.#mirrors.set(name, () => format(signal.peek()));
+		this.signals.cleanup(signal.subscribe(() => this.#reconcile(name)));
+	}
+
+	#reflect(name: (typeof OBSERVED)[number], value: string | undefined) {
+		if (this.#invalid.peek().has(name)) return;
+		if (value === undefined) this.removeAttribute(name);
+		else if (this.getAttribute(name) !== value) this.setAttribute(name, value);
 	}
 
 	#runSource(effect: Effect) {
@@ -546,7 +592,7 @@ export default class MoqPublish extends HTMLElement {
 		effect.set(this.#orientation, 0, 0);
 
 		// Sources stay alive while disconnected so device and file selections survive a reconnect;
-		// the connection gate releases their capture and device discovery. `muted` and `invisible`
+		// the connection gate releases their capture and device discovery. `muted` and `visible`
 		// release a device only with `idle="release"`.
 		if (!source) return;
 
@@ -669,28 +715,35 @@ export default class MoqPublish extends HTMLElement {
 	 * microphone stays open.
 	 */
 	get muted(): boolean {
-		return this.controls.muted.peek();
+		return this.controls.audio.muted.peek();
 	}
 
 	set muted(value: boolean) {
-		this.controls.muted.set(value);
+		this.controls.audio.muted.set(value);
 		this.#accept("muted");
 	}
 
 	/**
-	 * Whether video is hidden, mirrored by the `invisible` attribute. Hiding stops encoding and the
-	 * preview; `idle` decides whether the camera stays open.
+	 * Whether to publish video, mirrored by the `visible` attribute. `never` stops encoding and the
+	 * preview; `idle` decides whether the camera stays open. See {@link Visible}.
 	 */
-	get invisible(): boolean {
-		return this.controls.invisible.peek();
+	get visible(): Visible {
+		return this.controls.video.visible.peek();
 	}
 
-	set invisible(value: boolean) {
-		this.controls.invisible.set(value);
-		this.#accept("invisible");
+	set visible(value: Visible) {
+		this.controls.video.visible.set(parseVisible(value));
+		this.#accept("visible");
 	}
 
-	/** What a muted or invisible track does with its capture, mirrored by the `idle` attribute. */
+	/** @internal Replaced by {@link visible}; throws so a plain-JS caller can't publish video by mistake. TODO: delete after 0.22. */
+	set invisible(value: unknown) {
+		// Fail closed: hide the video the caller asked to hide before reporting the rename.
+		if (value) this.visible = "never";
+		throw new Error('moq-publish: `invisible` was replaced by `visible = "never"`');
+	}
+
+	/** What a muted or hidden track does with its capture, mirrored by the `idle` attribute. */
 	get idle(): IdleMode {
 		return this.controls.idle.peek();
 	}
@@ -702,21 +755,21 @@ export default class MoqPublish extends HTMLElement {
 
 	/** What a <canvas> preview renders, mirrored by the `preview` attribute. */
 	get preview(): Preview.Mode {
-		return this.controls.preview.peek();
+		return this.controls.video.preview.peek();
 	}
 
 	set preview(value: Preview.Mode) {
-		this.controls.preview.set(parsePreview(value));
+		this.controls.video.preview.set(parsePreview(value));
 		this.#accept("preview");
 	}
 
 	/** Which graphics API draws a <canvas> preview, mirrored by the `backend` attribute. */
 	get backend(): Preview.Backend {
-		return this.controls.backend.peek();
+		return this.controls.video.backend.peek();
 	}
 
 	set backend(value: Preview.Backend) {
-		this.controls.backend.set(parseBackend(value));
+		this.controls.video.backend.set(parseBackend(value));
 		this.#accept("backend");
 	}
 
@@ -732,8 +785,8 @@ export default class MoqPublish extends HTMLElement {
 
 	/**
 	 * Whether to publish a stats track, mirrored by the `stats` attribute. The catalog names it in its
-	 * `stats` section, and it reports what each rendition has sent plus the connection's PROBE
-	 * round-trip time, about once a second while someone subscribes.
+	 * `stats` section, and it reports what each rendition has sent, PROBE RTT, and available transport
+	 * counters, about once a second while someone subscribes.
 	 */
 	get stats(): boolean {
 		return this.controls.stats.peek();
@@ -756,6 +809,12 @@ export default class MoqPublish extends HTMLElement {
 	set echoPath(value: string | undefined) {
 		this.controls.echoPath.set(parseEchoPath(value ?? null));
 		this.#accept("echo-path");
+	}
+
+	/** Release the connection, capture, and broadcast for good; the element publishes nothing afterward. */
+	close(): void {
+		this.#closed = true;
+		this.signals.close();
 	}
 }
 

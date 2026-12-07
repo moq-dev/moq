@@ -65,16 +65,16 @@ impl Pending {
 	}
 }
 
-/// How a reader reported a run, and what its wire was told. Every wire report is final:
-/// served, skipped, or dropped (stale `OLD` included), so adjacent final runs coalesce in
-/// `reported`. Only an ordered reader's unreturned stale gap stays [`Self::Withdrawable`], so
-/// a wider budget can take it back before it is returned.
+/// How a reader reported a run, and what its wire was told. Every wire report is final once
+/// sent: served, skipped, or dropped (stale `OLD` included), so adjacent final runs coalesce in
+/// `reported`. An ordered reader's unreturned stale gap, and a lite-05/06 publisher's history
+/// drop still queued, stay [`Self::Withdrawable`], so an update can take them back first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Report {
 	/// Served, skipped, dropped on the wire, or returned as a gap.
 	Final,
-	/// Unreturned stale gap buffered for a key-order reader, which a wider budget may
-	/// withdraw before it is returned.
+	/// Not yet returned or sent: a key-order reader's buffered stale gap, which a wider budget
+	/// may withdraw, or a publisher's queued history drop, which an update judges again.
 	Withdrawable,
 }
 
@@ -99,7 +99,7 @@ impl Record {
 	/// The lowest pending run's first part nothing reported already, now reported, with why;
 	/// the rest of that run waits its turn.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub fn next_pending(&mut self) -> Option<(Range<u64>, Hole)> {
+	pub fn next_pending(&mut self, withdrawable: bool) -> Option<(Range<u64>, Hole)> {
 		while let Some((range, pending)) = self
 			.pending
 			.iter()
@@ -107,7 +107,7 @@ impl Record {
 			.map(|(range, pending)| (range.clone(), pending.clone()))
 		{
 			self.pending.remove(range.clone());
-			if let Some(gap) = self.report(range.clone(), &pending.hole, false) {
+			if let Some(gap) = self.report(range.clone(), &pending.hole, withdrawable) {
 				if gap.end < range.end {
 					self.pending.insert(gap.end..range.end, pending.clone());
 				}
