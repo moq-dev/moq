@@ -12,6 +12,10 @@ rust-version.workspace = true
 keywords = ["quic", "http3", "webtransport", "media", "audio"]
 categories = ["multimedia", "multimedia::audio", "multimedia::encoding"]
 
+# `windows-core` is reached only through the `implement` macro's expansion.
+[package.metadata.cargo-shear]
+ignored = ["windows-core"]
+
 [features]
 # Off by default: the device features, because on Linux cpal links libasound at
 # build time, the one system build dependency in this crate. macOS and Windows
@@ -24,7 +28,8 @@ categories = ["multimedia", "multimedia::audio", "multimedia::encoding"]
 default = []
 # Device capture. Microphones go through cpal (pure-Rust: CoreAudio / WASAPI /
 # ALSA); macOS system audio goes through ScreenCaptureKit, which is where Apple
-# puts it. On Linux cpal links libasound, the one system build dependency in
+# puts it, and Windows system and application audio through WASAPI process
+# loopback. On Linux cpal links libasound, the one system build dependency in
 # this crate, which is why `capture` and `playback` are opt-in. On macOS it
 # also pulls AVFoundation for the TCC permission pre-check (the objc deps below
 # are target-gated, so this is a no-op elsewhere).
@@ -40,6 +45,8 @@ capture = [
     "dep:objc2-core-media",
     "dep:objc2-foundation",
     "dep:objc2-screen-capture-kit",
+    "dep:windows",
+    "dep:windows-core",
 ]
 # Device playback. Mixes any number of `playback::Sink`s into one cpal output
 # stream (CoreAudio / WASAPI / ALSA). Same libasound build dependency on Linux
@@ -122,11 +129,31 @@ objc2-core-media = { workspace = true, features = [
 objc2-foundation = { workspace = true, optional = true }
 objc2-screen-capture-kit = { workspace = true, features = ["SCStream", "SCShareableContent"], optional = true }
 
+# Windows-only, and only pulled in by the `capture` feature. cpal reaches
+# microphones, but system and per-application audio need WASAPI process
+# loopback, which cpal does not expose. `windows-core` is named directly only
+# because the `implement` macro expands to paths in it.
+[target.'cfg(target_os="windows")'.dependencies]
+windows = { version = "0.62", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Security",
+    "Win32_Storage_Packaging_Appx",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Performance",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+] }
+windows-core = { version = "0.62", optional = true }
+
 [dev-dependencies]
 criterion = { package = "bench-harness", path = "../bench-harness" }
 kio = { workspace = true, features = ["sim"] }
-# An HLS-only viewer starting an on-demand capture.
-moq-hls = { workspace = true, features = ["async"] }
+# An HLS-only viewer starting an on-demand capture. Path-only, so `cargo publish` strips it:
+# moq-hls publishes after moq-audio, and a versioned dev-dependency must already be on crates.io.
+moq-hls = { path = "../moq-hls", default-features = false, features = ["async"] }
 # Reads the jitter conformance corpus at doc/concept/audio-jitter/.
 serde = { workspace = true }
 serde_json = { workspace = true }

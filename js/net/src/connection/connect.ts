@@ -134,6 +134,7 @@ export interface WebTransportProps extends Omit<WebTransportOptions, "serverCert
 // version code offered in SETUP, used when the transport negotiated `moql` or no ALPN at all;
 // moq-transport has no version list in SETUP.
 const VERSIONS: Record<string, { alpn: string; setup?: Lite.Version }> = {
+	"moq-lite-08-wip": { alpn: Lite.ALPN_08_WIP, setup: Lite.Version.DRAFT_08 },
 	"moq-lite-07": { alpn: Lite.ALPN_07, setup: Lite.Version.DRAFT_07 },
 	"moq-lite-06": { alpn: Lite.ALPN_06, setup: Lite.Version.DRAFT_06 },
 	"moq-lite-05": { alpn: Lite.ALPN_05, setup: Lite.Version.DRAFT_05 },
@@ -147,8 +148,8 @@ const VERSIONS: Record<string, { alpn: string; setup?: Lite.Version }> = {
 	"moq-transport-18": { alpn: Ietf.ALPN.DRAFT_18 },
 };
 
-// The partial draft-23 port is offered only when named.
-const OPT_IN = new Set(["moq-transport-23"]);
+// Work-in-progress lite-08 and the partial draft-23 port are offered only when named.
+const OPT_IN = new Set(["moq-lite-08-wip", "moq-transport-23"]);
 const DEFAULT_VERSIONS = Object.keys(VERSIONS).filter((name) => !OPT_IN.has(name));
 
 // moq-transport is pinned to qmux-01. Every other ALPN is currently
@@ -173,7 +174,8 @@ interface Offer {
 
 // moq-lite gained the SETUP token in lite-07; every moq-transport draft has one.
 function hasSetupToken(name: string): boolean {
-	return !name.startsWith("moq-lite-") || name === "moq-lite-07";
+	const setup = VERSIONS[name]?.setup;
+	return setup === undefined || Lite.hasAuth(setup);
 }
 
 function offer(versions?: readonly string[]): Offer {
@@ -241,10 +243,10 @@ export interface ConnectProps {
 
 	/**
 	 * Protocol versions to offer on every transport, most preferred first, spelled like
-	 * `moq-lite-07`. Defaults to every supported version except the partial
-	 * `moq-transport-23`; list every fallback you still want. With a peer that negotiates no
-	 * subprotocol (such as WebTransport in Firefox before 155), the version is negotiated in
-	 * SETUP instead, which moq-transport cannot do.
+	 * `moq-lite-07`. Defaults to every supported version except the work-in-progress
+	 * `moq-lite-08-wip` and the partial `moq-transport-23`; list every fallback you still want.
+	 * With a peer that negotiates no subprotocol (such as WebTransport in Firefox before 155),
+	 * the version is negotiated in SETUP instead, which moq-transport cannot do.
 	 */
 	versions?: readonly string[];
 
@@ -728,6 +730,8 @@ async function negotiate(
 						: undefined;
 	if (ietf !== undefined) {
 		return await handshakeAlpn(url, session, ietf, wiring);
+	} else if (protocol === Lite.ALPN_08_WIP) {
+		return new Lite.Connection({ url, quic: session, version: Lite.Version.DRAFT_08, ...wiring });
 	} else if (protocol === Lite.ALPN_07) {
 		return new Lite.Connection({ url, quic: session, version: Lite.Version.DRAFT_07, ...wiring });
 	} else if (protocol === Lite.ALPN_06) {

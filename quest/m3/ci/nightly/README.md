@@ -646,13 +646,49 @@ four crates; Drop).
   `rind::low::generic`. The faster crypto is intended. The next run compares against this point. The 30-day
   comparison, which starts once 11-18's point is the anchor, belongs to [the cost audit](/quest/m3/audit-cost.md).
 
+Triaged 2026-12-04 (agent, scheduled /quest-plan run), from Nightly
+[47365344448](https://github.com/moq-dev/moq/actions/runs/47365344448) (`01c79c6a8a`, read while its release
+builds still ran), Instructions [47365176069](https://github.com/moq-dev/moq/actions/runs/47365176069)
+(`01c79c6a8a`), and scheduled Interop [47080476045](https://github.com/moq-dev/moq/actions/runs/47080476045)
+(`848dc39221`, 12-03). TS and Smoke passed on 12-04 (`80db6dacda`); that day's Interop goes to the next triage. Decided 2026-12-06
+(maintainer, [moq-dev/moq#10626](https://github.com/moq-dev/moq/pull/10626)): ✅ land the children below as written
+in m3 (rejected: gate-py-readonly to m0; dropping the kuic child).
+
+Fixed in [moq-dev/moq#10625](https://github.com/moq-dev/moq/pull/10625):
+- Instructions and `Nightly (Rust supplemental benchmarks)`: `moq-mux`'s `parameter_sets` bench panicked on
+  `distinct[4096]` (`Annexb(ParameterSetId(8))`) once [moq-dev/moq#10499](https://github.com/moq-dev/moq/pull/10499)
+  bounded PPS ids at 255. The panic stopped the `extra` group before its paired comparison, so 12-03's hls, e2ee,
+  and decode-clock children got no verdict this night.
+- `Nightly (OBS)`: two `moq-source-test` audio cases waited for a consumer that, since
+  [moq-dev/moq#10576](https://github.com/moq-dev/moq/pull/10576) joins at the live edge, opens only after the
+  first group they had not yet written.
+
+New children:
+- [Gate's `check py` on a read-only cache](/quest/m3/ci/nightly/gate-py-readonly.md): repeated 12-03's
+  `not writeable` rmeta, exposed by [moq-dev/moq#9760](https://github.com/moq-dev/moq/pull/9760) moving Gate to
+  a hosted runner. Gate is a release-check member, but it stays in m3 under the 2026-12-03 rule.
+- [kuic's 256-stream cells](/quest/m3/ci/nightly/kuic-256-streams.md) in `Nightly (Rust shared bench targets)`,
+  +11% to +23%.
+- [A JS relay copy refills what it evicted](/quest/m3/interop-green/relay-fill-js-evict.md): Interop's
+  `relay_fill_javascript` lite-07 `evicted by the copy`, new in `caebaed0d3..848dc39221`.
+
+Owned elsewhere:
+- `Tests (test drill-sensitivity)`: [fills-never-asked](/quest/m3/ci/nightly/drill-fills-never-asked.md).
+- `Nightly (OBS TSan)`: the cache probe got six B2 `503 SlowDown`s before any test ran:
+  [the typed throttled verdict](/quest/m3/ci/mbx-doctor-throttled.md).
+- Interop's lite-07 stream-credit cells: [stream-credit fetches](/quest/m3/interop-green/stream-credit-fetch.md).
+
+Dropped as a one-night failure (re-check if it repeats): `platform / macOS`'s `just swift check`, where
+uniffi-bindgen's `cargo metadata` could not resolve `static.crates.io`. Passing `--metadata-no-deps` to
+`sh/swift/check.sh` and `sh/kt/generate.sh` would keep it off the network if it recurs.
+
 Triaged 2026-12-05 (agent, scheduled /quest-plan run), from Nightly
 [47539293240](https://github.com/moq-dev/moq/actions/runs/47539293240) (`8cdf41b658`), Instructions
 [47539295349](https://github.com/moq-dev/moq/actions/runs/47539295349) (`8cdf41b658`), and scheduled Interop
 [47378674576](https://github.com/moq-dev/moq/actions/runs/47378674576) (`80db6dacda`, 12-04) and
 [47544385080](https://github.com/moq-dev/moq/actions/runs/47544385080) (`4225487400`, 12-05). TS, Smoke, and Video
-passed on 12-05. This builds on the 12-04 triage in [moq-dev/moq#10626](https://github.com/moq-dev/moq/pull/10626),
-still open. Decided 2026-12-05 (maintainer, [moq-dev/moq#10741](https://github.com/moq-dev/moq/pull/10741)):
+passed on 12-05. This builds on the 12-04 triage in [moq-dev/moq#10626](https://github.com/moq-dev/moq/pull/10626).
+Decided 2026-12-05 (maintainer, [moq-dev/moq#10741](https://github.com/moq-dev/moq/pull/10741)):
 ✅ land the children below as written in m3 (rejected: fuzz-fill-history to m0; dropping the bench children).
 
 Owned by open PRs:

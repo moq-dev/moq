@@ -3,13 +3,12 @@
 //! [`Export`] subscribes to a MoQ broadcast and produces MPEG-TS: PAT/PMT program
 //! tables and PES packets, packetized into 188-byte TS packets, with a PCR on a
 //! fixed media-time grid. Output is sliced on that grid rather than per media
-//! frame (the schedule): each [`Frame`] is one slot, opened by its PCR, plus the
-//! bytes belonging to it. At a multiplex rate the PCR rides the adaptation field
+//! frame. Each slot opens with its PCR, followed by the bytes scheduled in it.
+//! At a multiplex rate the PCR rides the adaptation field
 //! of the clock PID's packet when one can open the slot; otherwise it takes an
-//! adaptation-field-only packet of its own. Each frame is stamped at the slot
-//! boundary, so the clock a receiver recovers from byte
-//! position agrees with the values, and a pacing caller releases each slot at
-//! the instant it asserts. Video is carried as Annex-B, audio as ADTS AAC.
+//! adaptation-field-only packet of its own. With a delay, each [`Frame`] is
+//! released and stamped at its first packet's time within the slot.
+//! Video is carried as Annex-B, audio as ADTS AAC.
 //!
 //! Every frame is muxed a fixed delay after its release time, its decode time less its
 //! send-ahead ([`Export::new`]), so tracks interleave in one order whatever the
@@ -23,7 +22,7 @@
 //! inline NALs on every keyframe. CMAF tracks are rejected with a clear error.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::task::Poll;
+use std::task::{Poll, ready};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -56,6 +55,7 @@ use crate::jitter::{self, Arrival, Push};
 use super::adts;
 use super::catalog;
 use super::psi;
+use super::release::{Spread, poll_deadline};
 use super::schedule::{self, Buffer, Schedule};
 
 /// PID of the single program's PMT.
@@ -87,17 +87,8 @@ pub(super) const NULL_PACKET: [u8; TsPacket::SIZE] = {
 };
 /// Upper bound on an accepted multiplex rate, in bits per second: far above any
 /// broadcast contribution multiplex, while bounding one slot's null allocation
-/// to a few megabytes. Zero and anything past it are refused where they enter,
-/// leaving the output unpadded.
+/// to a few megabytes.
 const MAX_MUX_RATE: u64 = 1_000_000_000;
-
-/// A multiplex rate from the builder override or the (untrusted) catalog is only
-/// worth padding to when it is a real rate: zero pads nothing, and anything past
-/// [`MAX_MUX_RATE`] would allocate unbounded nulls per slot. Invalid rates are
-/// refused, leaving the output unpadded.
-fn sanitize_mux_rate(rate: u64) -> Option<u64> {
-	(1..=MAX_MUX_RATE).contains(&rate).then_some(rate)
-}
 
 /// The multiplex a source that recorded `rate` is padded to: a packet a slot more, for the
 /// export's own framing. Every slot carries a clock, and a PES holds no more than the decoder
@@ -135,8 +126,7 @@ fn audio_floor(catalog: &Catalog<impl catalog::Catalog>) -> u64 {
 
 /// Subscribe to a broadcast and produce an MPEG-TS byte stream.
 ///
-/// Use [`poll_next`](Self::poll_next) to pull one [`Frame`] per PCR grid slot: its `payload`
-/// is the TS packets belonging to that slot, stamped at the slot's boundary. The
+/// Use [`poll_next`](Self::poll_next) to pull runs of TS packets paced on the PCR grid. The
 /// leading PAT/PMT rides on the first frame (so it inherits a real timestamp), and
 /// is re-emitted at video keyframes and periodically for mid-stream tune-in. SI and
 /// whole PES or sections wait until a PCR interval has followed it, since a reader
@@ -162,6 +152,8 @@ where
 	follow_timer: Option<std::pin::Pin<Box<kio::clock::Sleep>>>,
 	/// When a read last found nothing more due: the output had caught up then ([`Self::shed`]).
 	caught_up: Option<kio::clock::Instant>,
+	/// The current slot, whose bytes may leave across several reads.
+	spread: Option<(Spread, Tally)>,
 }
 
 /// Input and mux state belonging to one publisher identity. The release clock
@@ -220,7 +212,7 @@ where
 	last_pts: Option<Timestamp>,
 	/// The importer stamps SI with the last video PTS, even when audio follows it.
 	video_pts: Option<Timestamp>,
-	/// Timestamp of the last returned grid slot, shared by its trailing SI frame.
+	/// Timestamp of the last returned run, shared by its trailing SI frame.
 	last_output: Option<Timestamp>,
 	/// The trailing SI flush ran (once, just before end of stream).
 	si_flushed: bool,
@@ -239,9 +231,9 @@ where
 	/// Read each track from the oldest group the delay still reaches, rather than the live
 	/// edge: a test exporting a broadcast it wrote whole.
 	replay: bool,
-	/// Wakes the export when the next grid slot is due on the jitter buffer's clock.
+	/// Wakes the export when the next slot or run is due on the jitter buffer's clock.
 	slot_timer: Option<std::pin::Pin<Box<kio::clock::Sleep>>>,
-	/// Output frames ready to hand out, one per grid slot, each with what it tells
+	/// Output bytes ready to hand out, one frame per grid slot, each with what it tells
 	/// [`Export::stats`] once returned.
 	queue: VecDeque<(Frame, Tally)>,
 	/// The rate to pad the output to with null packets, in bits per second: the
@@ -300,15 +292,17 @@ enum Feed {
 /// What a queued output frame tells [`Export::stats`], applied only once the frame is
 /// returned: a rewind drops the queue unwritten.
 struct Tally {
-	/// The frame's PCR in 27 MHz ticks, and whether a declared marker, rewind, or program
-	/// switch started a new time base.
-	pcr: (u64, bool),
+	index: u128,
+	/// The rate used to lay out this slot, before any tables in it take effect.
+	rate: Option<u64>,
+	/// The frame's PCR in 27 MHz ticks.
+	pcr: u64,
 	/// The PID of each access unit whose packets begin in the frame.
 	units: Vec<u16>,
 	/// The last program tables to finish in the frame.
 	tables: Option<Laid>,
-	/// The payload of the frames whose units finish in the frame, counted once it goes out.
-	charges: Vec<schedule::Charge>,
+	/// Charges ordered by how many packets need to go out to complete their unit.
+	charges: schedule::Completions,
 }
 
 /// A video frame waiting on a decode clock, with the codec config it was read under.
@@ -1758,6 +1752,7 @@ where
 			follow_until: None,
 			follow_timer: None,
 			caught_up: None,
+			spread: None,
 		}
 	}
 
@@ -1766,17 +1761,20 @@ where
 	/// decides, a packet a slot faster for the export's own clock and framing, and a catalog
 	/// without one leaves the output unpadded.
 	///
-	/// Zero and absurd rates are refused with a warning, leaving the output
-	/// unpadded rather than allocating unbounded nulls.
-	pub fn with_mux_rate(mut self, mux_rate: u64) -> Self {
-		if sanitize_mux_rate(mux_rate).is_none() {
-			tracing::warn!(mux_rate, "ignoring invalid MPEG-TS multiplex rate override");
-		}
-		self.program.mux_rate_override = Some(mux_rate);
-		self.program.mux_rate = sanitize_mux_rate(mux_rate);
-		self.program.lead_rate(self.program.mux_rate);
-		self.program.schedule.set_rate(self.program.mux_rate);
-		self
+	/// Use zero for unpadded output. Returns an error for a nonzero rate at or below one PCR
+	/// packet per slot (60,160 b/s) or above 1 Gb/s.
+	pub fn with_mux_rate(mut self, rate: u64) -> crate::Result<Self> {
+		ensure_supported!(
+			rate == 0 || (schedule::PACKET + 1..=MAX_MUX_RATE).contains(&rate),
+			"MPEG-TS multiplex rate {rate} b/s must be 0 (unpadded) or {}..={MAX_MUX_RATE} b/s",
+			schedule::PACKET + 1
+		);
+		self.program.mux_rate_override = Some(rate);
+		let rate = (rate != 0).then_some(rate);
+		self.program.mux_rate = rate;
+		self.program.lead_rate(rate);
+		self.program.schedule.set_rate(rate);
+		Ok(self)
 	}
 
 	/// Start at once on a catalog that records no rate, for a test whose clock a wait would move.
@@ -1798,14 +1796,11 @@ where
 
 	/// Get the next muxed frame.
 	///
-	/// Each [`Frame`] carries one slice of the PCR grid in `payload`: the clock
-	/// packets that slice opens with, followed by the muxed bytes belonging to it.
-	/// With a [delay](Self::new), each slice is handed over at its time on the
-	/// jitter buffer's clock, which follows the source's, so a sink writes it as it
-	/// comes. It is stamped with the media time that slice starts at, for a transport
-	/// that stamps its own delivery, and `keyframe` marks the slice a video keyframe
-	/// begins in. The leading PAT/PMT rides on the first slice, and is
-	/// re-emitted at video keyframes and periodically for mid-stream tune-in.
+	/// With a [delay](Self::new), each PCR slot is spread across its interval, seven
+	/// packets at a time. Write each [`Frame`]'s `payload` on arrival. Its timestamp is
+	/// its first packet's media time and `keyframe` marks the first run of a slot that
+	/// carries a video keyframe. Overdue runs retain their own timestamps. With no
+	/// delay or no adjacent slot, a slot goes out whole.
 	/// Returns `None` when the broadcast ends. `duration` is always `None`: the
 	/// muxer has no use for it.
 	#[cfg_attr(feature = "async", kio::wrapper)]
@@ -1818,6 +1813,9 @@ where
 	}
 
 	fn poll_frame(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<Frame>>> {
+		if self.spread.is_some() {
+			return self.poll_output(waiter).map(Ok);
+		}
 		if self.pending.is_some() {
 			self.stop_old(waiter)?;
 		}
@@ -1887,14 +1885,16 @@ where
 		// 4. Mux each frame the jitter buffer lets go (the first carries the buffered
 		// PAT/PMT), then lay out every grid slot whose time has come ([`Self::lay_due`]).
 		// A shed makes room in each source's jitter window, so read them again.
-		if self.program.queue.is_empty()
-			&& self.shed()
-			&& let Err(err) = self.fill(waiter)
-		{
-			self.leave(err)?;
+		if self.program.queue.is_empty() {
+			self.skip_clock_hole();
+			if self.shed()
+				&& let Err(err) = self.fill(waiter)
+			{
+				self.leave(err)?;
+			}
 		}
 		loop {
-			if let Some(out) = self.pop() {
+			if let Some(out) = ready!(self.poll_output(waiter)) {
 				return Poll::Ready(Ok(Some(out)));
 			}
 			self.settle()?;
@@ -2001,7 +2001,7 @@ where
 		}
 		self.lay_due(waiter)?;
 		self.settle()?;
-		if let Some(out) = self.pop() {
+		if let Some(out) = ready!(self.poll_output(waiter)) {
 			return Poll::Ready(Ok(Some(out)));
 		}
 
@@ -2021,7 +2021,7 @@ where
 			if self.slot_due().is_none() {
 				self.lay(None)?;
 			}
-			if let Some(out) = self.pop() {
+			if let Some(out) = ready!(self.poll_output(waiter)) {
 				return Poll::Ready(Ok(Some(out)));
 			}
 			if !self.program.schedule.is_empty() {
@@ -2075,28 +2075,69 @@ where
 		Poll::Pending
 	}
 
-	/// Return the next queued frame, committing what it carries to the output boundary.
-	fn pop(&mut self) -> Option<Frame> {
-		let (out, tally) = self.program.queue.pop_front()?;
+	/// Write the next run, keeping the current slot on its own clock until it has gone out.
+	fn poll_output(&mut self, waiter: &kio::Waiter) -> Poll<Option<Frame>> {
+		if self.spread.is_none() {
+			let Some((frame, tally)) = self.program.queue.pop_front() else {
+				return Poll::Ready(None);
+			};
+			let index = tally.index;
+			let following = self
+				.program
+				.queue
+				.front()
+				.map(|(_, tally)| (tally.index, tally.rate))
+				.or_else(|| {
+					self.slot_settled()
+						.map(|(known, _)| (known - 1, self.program.schedule.rate()))
+				});
+			let now = kio::clock::now();
+			let (start, next) = match self.slot_at(index).filter(|at| *at <= now) {
+				Some(at) => {
+					let start = self.output_at(index, tally.rate).unwrap_or(at);
+					let next = following
+						.filter(|&(next, rate)| next == index + 1 && rate == tally.rate)
+						.and_then(|(next, rate)| self.output_at(next, rate).zip(slot_stamp(next, rate).ok()));
+					(start, next)
+				}
+				// A forced drain can lay a slot before it would have run on the clock.
+				None => (now, None),
+			};
+			self.spread = Some((Spread::paced(frame, start, next), tally));
+		}
+
+		let (spread, tally) = self.spread.as_mut().expect("a slot to write");
+		let opening = spread.sent() == 0;
+		let run = ready!(spread.poll_take(&mut self.program.slot_timer, waiter, false));
+		if opening {
+			if self.program.emitted_epoch != self.program.epoch {
+				self.program.liveness.discontinuity();
+				self.program.emitted_epoch = self.program.epoch;
+			}
+			self.program.liveness.written_pcr(tally.pcr);
+		}
+		let sent = spread.sent() / TsPacket::SIZE;
+		while tally.charges.front().is_some_and(|(through, _)| *through <= sent) {
+			let (_, charges) = tally.charges.pop_front().expect("a completed unit");
+			for (bill, bytes) in charges {
+				bill.deliver(bytes);
+			}
+		}
+		self.program.last_output = Some(run.timestamp);
+		if spread.deadline().is_some() {
+			return Poll::Ready(Some(run));
+		}
+
+		let (_, tally) = self.spread.take().expect("the finished slot");
 		if let Some(tables) = tally.tables
 			&& let Some(psi) = &mut self.program.psi
 		{
 			psi.out = Some(tables);
 		}
-		self.program.last_output = Some(out.timestamp);
-		self.program.emitted_epoch = self.program.epoch;
-		let (pcr, discontinuity) = tally.pcr;
-		if discontinuity {
-			self.program.liveness.discontinuity();
-		}
-		self.program.liveness.written_pcr(pcr);
 		for pid in tally.units {
 			self.program.liveness.delivered(pid, 1);
 		}
-		for (bill, bytes) in tally.charges {
-			bill.deliver(bytes);
-		}
-		Some(out)
+		Poll::Ready(Some(run))
 	}
 
 	/// The trailing SI frame for end of stream. Ordinary tables repeat once; clock
@@ -2467,30 +2508,27 @@ where
 		// `mpegts_mut`, and this snapshot is owned, so clone it out (`()` yields the
 		// empty default: no verbatim streams, no preserved PIDs/descriptors).
 		let mpegts = catalog.ext.mpegts_mut().cloned().unwrap_or_default();
+		let catalog_rate = mpegts.mux_rate.unwrap_or_default();
+		ensure_supported!(
+			self.program.mux_rate_override.is_some() || catalog_rate <= MAX_MUX_RATE - schedule::PACKET,
+			"catalog MPEG-TS multiplex rate {catalog_rate} b/s exceeds {} b/s with export framing",
+			MAX_MUX_RATE - schedule::PACKET
+		);
 		reject_ambiguous_tracks(&catalog, &mpegts)?;
 		self.program.source.retain_selectable(&mut catalog);
 
 		self.program.program_descriptors = mpegts.program_descriptors.clone();
 		self.program.program = mpegts.program.clone();
-		// An explicit override wins even when it is refused (leaving the output
-		// unpadded), so a bad flag cannot silently fall back to the catalog rate.
 		let mux_rate = match self.program.mux_rate_override {
-			Some(override_rate) => sanitize_mux_rate(override_rate),
-			None => mpegts
-				.mux_rate
-				.and_then(|rate| {
-					sanitize_mux_rate(rate).or_else(|| {
-						tracing::warn!(mux_rate = rate, "ignoring invalid MPEG-TS multiplex rate in catalog");
-						None
-					})
-				})
+			Some(rate) => (rate != 0).then_some(rate),
+			None => (catalog_rate != 0)
+				.then_some(catalog_rate)
 				.map(padded)
 				// Audio goes out at most half the delay ahead (`audio_reach`).
 				.map(|rate| match self.program.delay < 2 * PCR_INTERVAL {
 					true => rate.max(audio_floor(&catalog)),
 					false => rate,
-				})
-				.and_then(sanitize_mux_rate),
+				}),
 		};
 		// A revision is one boundary: the rate rides the next tables out.
 		let previous = self.program.mux_rate;
@@ -3070,15 +3108,27 @@ where
 			.is_some_and(|ready| self.pending.as_ref().is_some_and(|next| ready.track.program == next.id))
 	}
 
-	/// When the next queued frame is due, or the next grid slot while media is queued or
-	/// every source has finished and the tail runs out.
+	/// When the next read can make progress.
 	#[cfg(test)]
 	pub(super) fn next_due(&self) -> Option<kio::clock::Instant> {
+		self.next_deadline(false)
+	}
+
+	/// Whether any runs of the current slot still need to go out.
+	pub(super) fn spreading(&self) -> bool {
+		self.spread.is_some()
+	}
+
+	#[cfg(test)]
+	pub(super) fn next_deadline(&self, clock_only: bool) -> Option<kio::clock::Instant> {
+		if let Some((spread, _)) = &self.spread {
+			return spread.deadline();
+		}
 		let finished =
 			!self.program.tracks.is_empty() && self.program.tracks.values().all(|track| track.read != Read::Live);
 		let slot = self
 			.slot_due()
-			.filter(|_| self.program.schedule.queued() || self.packing() || finished)
+			.filter(|_| clock_only || self.program.schedule.queued() || self.packing() || finished)
 			.map(|(_, at)| at);
 		self.jitter.next_deadline().into_iter().chain(slot).min()
 	}
@@ -4189,26 +4239,48 @@ where
 		self.program.tracks.values().map(Track::drain).max().unwrap_or_default()
 	}
 
-	/// When the next grid slot is due on the jitter buffer's clock: once every frame that could
-	/// ride it has gone out of the jitter buffer, so its contents depend on the frames alone,
-	/// never on when they arrived, and the output keeps the clock's pace while media is queued
-	/// (in the schedule or still in the jitter buffer) or still to decode. `None` without a
-	/// delay, where frames settle the slots instead.
+	/// When the next grid slot is due on the jitter buffer's clock, once every frame
+	/// that could ride it has gone out of the jitter buffer.
 	fn slot_due(&self) -> Option<(u128, kio::clock::Instant)> {
-		let (known, settled) = self.slot_settled()?;
-		let settled = Timestamp::from_micros(u64::try_from(settled / 1_000).ok()?).ok()?;
-		// The tail of the generation still going out keeps its own clock after the next is acquired.
-		let settled = jitter::Decode::try_from(settled).ok()?;
-		Some((known, self.jitter.at(self.program.generation, settled)?))
+		let (known, _) = self.slot_settled()?;
+		Some((known, self.slot_at(known - 1)?))
+	}
+
+	fn slot_at(&self, index: u128) -> Option<kio::clock::Instant> {
+		if self.program.delay.is_zero() {
+			return None;
+		}
+		let settled = jitter::Decode::from_nanos(self.slot_key(index + 1).try_into().ok()?);
+		// The outgoing generation retains its clock while a successor acquires one.
+		self.jitter.at(self.program.generation, settled)
+	}
+
+	fn output_at(&self, index: u128, rate: Option<u64>) -> Option<kio::clock::Instant> {
+		let Some(rate) = rate else {
+			return self.slot_at(index);
+		};
+		let nominal = index * PCR_INTERVAL.as_nanos();
+		let exact = schedule::rate_time(index, rate) + schedule::rate_hold(rate);
+		let key = self.slot_key(index + 1) + exact - nominal;
+		self.jitter.at(
+			self.program.generation,
+			jitter::Decode::from_nanos(key.try_into().ok()?),
+		)
+	}
+
+	fn slot_key(&self, known: u128) -> u128 {
+		known * PCR_INTERVAL.as_nanos() + self.max_drain().as_nanos() + self.program.delay.as_nanos()
 	}
 
 	/// The `known` that settles the next grid slot, and the jitter buffer key, in nanoseconds,
 	/// by which every frame that could ride it has gone out of the jitter buffer. Keys run a
 	/// delay past release times ([`Track::release_key`]).
 	fn slot_settled(&self) -> Option<(u128, u128)> {
+		let live = self.clock_running();
 		if self.program.delay.is_zero()
 			|| self.program.psi.is_none()
-			|| (self.program.schedule.is_empty()
+			|| (!live
+				&& self.program.schedule.is_empty()
 				&& !self.packing()
 				&& (self.jitter.is_empty()
 					|| (self.pending.is_some()
@@ -4216,11 +4288,14 @@ where
 		{
 			return None;
 		}
-		let (_, known) = self.program.schedule.upcoming()?;
-		Some((
-			known,
-			known * PCR_INTERVAL.as_nanos() + self.max_drain().as_nanos() + self.program.delay.as_nanos(),
-		))
+		let (_, known) = self.program.schedule.upcoming(live)?;
+		Some((known, self.slot_key(known)))
+	}
+
+	fn clock_running(&self) -> bool {
+		!self.program.delay.is_zero()
+			&& !self.program.schedule.ended()
+			&& self.program.tracks.values().any(|track| track.read == Read::Live)
 	}
 
 	/// Whether a track holds frames packed for a PES still to go out.
@@ -4233,6 +4308,11 @@ where
 	/// exporter is polled.
 	fn lay_before(&mut self, key: u128) -> Result<()> {
 		while let Some((known, _)) = self.slot_settled().filter(|&(_, settled)| settled < key) {
+			if self.program.schedule.is_empty() && !self.packing() {
+				// The real-time slot timer owns empty intervals. Walking them up to an
+				// input frame's timestamp would backfill a gap in one burst.
+				break;
+			}
 			self.lay(Some(known))?;
 		}
 		Ok(())
@@ -4244,6 +4324,33 @@ where
 		self.program.delay / 2
 	}
 
+	/// Rejoin an empty clock grid after its input or reader stopped advancing it.
+	fn skip_clock_hole(&mut self) {
+		if !self.program.schedule.is_empty() || self.packing() || self.program.schedule.ended() || self.held.is_some() {
+			return;
+		}
+		let Some((known, due)) = self.slot_due() else {
+			return;
+		};
+		// Use the longest wall-clock slot so the new start is already due even
+		// if the source's clock runs slow.
+		let span = PCR_INTERVAL.mul_f64(1.0 + jitter::MAX_DRIFT).as_nanos();
+		// The packet schedule can be empty while media still waits in the jitter buffer.
+		let now = kio::clock::now();
+		let until = self
+			.jitter
+			.reporting()
+			.front_deadline()
+			.map_or(now, |media| now.min(media));
+		let skipped = until.saturating_duration_since(due).as_nanos() / span;
+		if skipped > 0 {
+			self.program.schedule.skip_empty(known - 1 + skipped);
+			// The program clock still maps to the same wall time. Only the PCR
+			// on the wire needs to declare the skipped bytes.
+			self.program.pcr_discontinuity = true;
+		}
+	}
+
 	/// Shed what a padded output fell more than [`Self::budget`] behind on, as when its sink
 	/// blocks or drains slower than the multiplex rate. Every slot it missed would otherwise go
 	/// out at once, and the frames it left unread would reach the jitter buffer as late as a
@@ -4252,45 +4359,40 @@ where
 	///
 	/// It is behind by how long the jitter buffer's front has been overdue since a read last
 	/// caught up: a frame held back while the output keeps up (for the program's tables, or a
-	/// generation still going out) is no lag of the sink's, and a source that fell silent leaves
-	/// nothing overdue.
+	/// generation still going out) is no lag of the sink's.
 	/// Returns whether it shed.
 	fn shed(&mut self) -> bool {
 		// Once every source has ended, the tail goes out late if it must.
 		if self.program.mux_rate.is_none() || self.held.is_some() || self.program.schedule.ended() {
 			return false;
 		}
-		let (Some(due), Some(caught_up)) = (self.jitter.front_deadline(), self.caught_up) else {
+		let Some(caught_up) = self.caught_up else {
 			return false;
 		};
-		let behind = kio::clock::now().saturating_duration_since(due.max(caught_up));
+		let now = kio::clock::now();
+		let Some(due) = self.jitter.front_deadline() else {
+			return false;
+		};
+		let behind = now.saturating_duration_since(due.max(caught_up));
 		if behind <= self.budget() {
 			return false;
 		}
 		tracing::warn!(?behind, "MPEG-TS output fell behind its multiplex rate, shedding");
-		self.jitter.shed(kio::clock::now());
+		self.jitter.shed(now);
 		self.rewind();
 		true
 	}
 
-	/// Lay out every grid slot whose time has come, and wake when the next one is due.
+	/// Lay out the next due slot, or wake at its deadline. An open source with no
+	/// media ready still gets a clock slot, with nulls if the output has a rate.
 	fn lay_due(&mut self, waiter: &kio::Waiter) -> Result<()> {
-		while let Some((known, at)) = self.slot_due() {
-			if kio::clock::now() < at {
-				let timer = self
-					.program
-					.slot_timer
-					.get_or_insert_with(|| Box::pin(kio::clock::sleep_until(at)));
-				if timer.deadline() != at {
-					timer.as_mut().reset(at);
-				}
-				if waiter.poll_future(timer.as_mut()).is_pending() {
-					return Ok(());
-				}
+		match self.slot_due() {
+			Some((known, at)) if poll_deadline(&mut self.program.slot_timer, at, waiter).is_ready() => {
+				self.lay(Some(known))?;
 			}
-			self.lay(Some(known))?;
+			Some(_) => (),
+			None => self.program.slot_timer = None,
 		}
-		self.program.slot_timer = None;
 		Ok(())
 	}
 
@@ -4302,8 +4404,8 @@ where
 	/// the clock PID's packet when one can go out there, else in a clock packet of its own.
 	/// At a multiplex rate its value is the time of its own byte position at the rate, so a
 	/// consumer holding only the byte stream (which is every MPEG-TS tool) recovers the same
-	/// clock the values assert. Each frame is stamped at its slot boundary, so a pacing
-	/// caller releases the clock at the instant it asserts.
+	/// clock the values assert. The release clock follows those byte positions at a fixed rate
+	/// and the nominal slot grid for unpadded output.
 	///
 	/// The PCR's value never comes from the PES units: a PCR sampled from the DTS would
 	/// step with the frame cadence, and no downstream CBR stage can repair that, because a
@@ -4317,21 +4419,22 @@ where
 		if known.is_none() {
 			self.flush_packs(|_, _| true)?;
 		}
+		let continuous = known.is_some() && self.clock_running();
 		let lead = schedule::slot(self.budget().as_nanos());
 		loop {
 			// A PES of packed frames goes out half the delay before its first is due, so it
 			// has that long to reach the decoder.
 			if known.is_some()
-				&& let Some((index, _)) = self.program.schedule.upcoming()
+				&& let Some((index, _)) = self.program.schedule.upcoming(continuous)
 			{
 				self.flush_packs(|_, due| due <= index + lead)?;
 			}
-			let Some(slot) = self.program.schedule.next(known)? else {
+			let Some(mut slot) = self.program.schedule.advance(known, continuous)? else {
 				break;
 			};
 			let clock = pcr_packet(slot.clock.context("a slot without a clock PID")?, slot.pcr)?;
 			let pmt_pid = self.pmt_pid();
-			let mut payload = slot.layout(&clock, pmt_pid, &NULL_PACKET);
+			let (mut payload, charges) = slot.layout(&clock, pmt_pid, &NULL_PACKET);
 			// The slot opens with its PCR, in the clock packet or the clock PID's packet that
 			// carries it, whose adaptation field flags the break.
 			let discontinuity = std::mem::take(&mut self.program.pcr_discontinuity);
@@ -4340,7 +4443,7 @@ where
 			}
 			self.number(&mut payload);
 			let frame = Frame {
-				timestamp: slot_stamp(slot.index)?,
+				timestamp: slot_stamp(slot.index, slot.rate)?,
 				decode: None,
 				duration: None,
 				payload: Bytes::from(payload),
@@ -4358,10 +4461,12 @@ where
 			let tables = (0..slot.tables).filter_map(|_| psi.sending.pop_front()).last();
 			// Skipped slots retain the source timeline, so silence statistics include the jump.
 			let tally = Tally {
-				pcr: (slot.pcr, discontinuity),
+				index: slot.index,
+				rate: slot.rate,
+				pcr: slot.pcr,
 				units: slot.units,
 				tables,
-				charges: slot.charges,
+				charges,
 			};
 			self.program.queue.push_back((frame, tally));
 			if !spent.is_empty() {
@@ -4766,8 +4871,11 @@ fn slot(timestamp: Timestamp, interval: Duration) -> u128 {
 }
 
 /// A repetition slot's boundary as a media timestamp.
-fn slot_stamp(index: u128) -> Result<Timestamp> {
-	stamp(index * PCR_INTERVAL.as_micros() * 1_000)
+fn slot_stamp(index: u128, rate: Option<u64>) -> Result<Timestamp> {
+	stamp(rate.map_or_else(
+		|| index * PCR_INTERVAL.as_nanos(),
+		|rate| schedule::rate_time(index, rate),
+	))
 }
 
 /// A nanosecond position on the media timeline as a microsecond [`Timestamp`], the
