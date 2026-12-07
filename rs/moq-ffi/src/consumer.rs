@@ -804,11 +804,9 @@ impl MoqTrackConsumer {
 	/// arrives through the normal reads, such as [`Self::next_group`]. Errors with
 	/// [`MoqError::Cancelled`] after [`Self::cancel`].
 	pub async fn refresh(&self) -> Result<(), MoqError> {
-		// The request owns no preferences, so it holds none of the track's demand past a cancel.
-		let refreshing = self
-			.reads
-			.peek(|inner| inner.control.refresh())
-			.ok_or(MoqError::Cancelled)?;
+		// Asked outside the state lock, since asking may wake a local publisher inline. The request
+		// owns no preferences, so dropping the clone leaves none of the track's demand past a cancel.
+		let refreshing = self.control()?.refresh();
 		crate::ffi::run(refreshing).await
 	}
 
