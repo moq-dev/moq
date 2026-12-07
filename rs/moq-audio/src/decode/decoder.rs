@@ -64,7 +64,7 @@ impl Decoder {
 		})
 	}
 
-	/// The decoder backend name in use, e.g. `"libopus"` or `"symphonia"`.
+	/// The decoder backend name in use, e.g. `"libopus"`, `"symphonia"`, or `"mediafoundation"`.
 	pub fn name(&self) -> &str {
 		self.backend.name()
 	}
@@ -108,9 +108,10 @@ impl Decoder {
 	/// Submit one packet, whose interleaved `f32` PCM [`receive`](Self::receive)
 	/// returns.
 	///
-	/// A codec that pipelines holds a packet's samples past later packets;
-	/// libopus, PCM, and symphonia ready exactly one output per packet at once.
-	/// Call [`flush`](Self::flush) after the last packet for whatever is still held.
+	/// Every packet comes out as exactly one output, in order. A codec that
+	/// pipelines (Media Foundation) holds a packet's samples past later packets;
+	/// libopus, PCM, and symphonia ready each packet's at once. Call
+	/// [`flush`](Self::flush) after the last packet for whatever is still held.
 	///
 	/// An empty Opus packet marks one lost packet and conceals as much audio as the
 	/// last packet that decoded held, so a lost 20 ms packet yields 20 ms. It is
@@ -186,6 +187,14 @@ pub(crate) mod tests {
 		b"\x01\x1e\x32\x89\xe2\x9d\x6b\x33\xe7\xff\xe2\xfe\xbf\xfa\xff\xe7\x2f\x8b\xd5\xd5\xe7\x5f\x3f\x59\xeb\xf1\xcb\xba\xa5\x5e\x52\x4a\xbd\x8d\x74\x50\x8c\x08\xa8\xa0\xd4\x51\x40\xa1\x86\x5d\x06\xb4\x6c\x32\xe6\x25\x9a\x66\x75\xcd\xf9\xbf\x6f\x83\xb7\x53\x80",
 		b"\x01\x1e\x32\x8a\x22\x7d\x40\x87\x48\xdb\xdf\xff\xf9\x4f\xff\x87\xde\xef\x8b\xeb\x1e\x77\x5d\xfc\x67\x8f\x8c\x77\x8a\xd6\x29\x96\x1f\x29\xe7\x39\xd4\x53\xcf\x3c\xf3\xce\x79\xd4\x27\x9c\xf5\x65\x2a\x9b\xe9\x80\xb7\xba\xa9\xf9\x58\xc7\x3c\x58\x27\x8a\x60\xa1\x57",
 	];
+
+	/// The software tier alone, so these AAC tests keep testing symphonia should a
+	/// platform decoder ever take mono or stereo AAC-LC.
+	fn symphonia() -> Config {
+		Config {
+			backend: Backend::Software,
+		}
+	}
 
 	fn aac_catalog() -> hang::catalog::AudioConfig {
 		let mut catalog = hang::catalog::AudioConfig::new(hang::catalog::AAC { profile: 2 }, 44_100, 1);
@@ -308,7 +317,7 @@ pub(crate) mod tests {
 
 	#[test]
 	fn aac_decodes_a_sine() {
-		let mut decoder = Decoder::new(&aac_catalog(), &Config::default()).unwrap();
+		let mut decoder = Decoder::new(&aac_catalog(), &symphonia()).unwrap();
 		assert_eq!(decoder.name(), "symphonia");
 		assert_eq!(decoder.sample_rate(), 44_100);
 		assert_eq!(decoder.layout(), Layout::Mono);
@@ -331,9 +340,20 @@ pub(crate) mod tests {
 		assert!((0.65..0.8).contains(&rms), "expected a full-scale sine, got {rms} RMS");
 	}
 
+	/// Mono and stereo AAC-LC decodes in software on every platform, with no
+	/// platform decoder ahead of it.
+	#[test]
+	fn plain_aac_lc_selects_symphonia() {
+		let stereo = hang::catalog::AudioConfig::new(hang::catalog::AAC { profile: 2 }, 48_000, 2);
+		for catalog in [aac_catalog(), stereo] {
+			let decoder = Decoder::new(&catalog, &Config::default()).unwrap();
+			assert_eq!(decoder.name(), "symphonia", "{catalog:?}");
+		}
+	}
+
 	#[test]
 	fn aac_reports_a_truncated_packet_as_decode() {
-		let mut decoder = Decoder::new(&aac_catalog(), &Config::default()).unwrap();
+		let mut decoder = Decoder::new(&aac_catalog(), &symphonia()).unwrap();
 
 		let truncated = &AAC_FRAMES[0][..16];
 		assert!(matches!(decoder.decode(truncated), Err(Error::Decode(_))));
@@ -344,7 +364,7 @@ pub(crate) mod tests {
 		let mut catalog = aac_catalog();
 		catalog.description = None;
 
-		let mut decoder = Decoder::new(&catalog, &Config::default()).unwrap();
+		let mut decoder = Decoder::new(&catalog, &symphonia()).unwrap();
 		assert_eq!(decoder.sample_rate(), 44_100);
 		assert!(matches!(decoder.decode(AAC_FRAMES[0]), Err(Error::Decode(_))));
 	}
@@ -354,8 +374,8 @@ pub(crate) mod tests {
 		let mut catalog = aac_catalog();
 		catalog.description = None;
 		for crc in [false, true] {
-			let mut adts = Decoder::new(&catalog, &Config::default()).unwrap();
-			let mut raw = Decoder::new(&aac_catalog(), &Config::default()).unwrap();
+			let mut adts = Decoder::new(&catalog, &symphonia()).unwrap();
+			let mut raw = Decoder::new(&aac_catalog(), &symphonia()).unwrap();
 			for frame in AAC_FRAMES {
 				let len = frame.len() + if crc { 9 } else { 7 };
 				let mut packet = vec![
@@ -400,7 +420,7 @@ pub(crate) mod tests {
 		catalog.container = hang::catalog::Container::Cmaf {
 			init: bytes::Bytes::new(),
 		};
-		let mut decoder = Decoder::new(&catalog, &Config::default()).unwrap();
+		let mut decoder = Decoder::new(&catalog, &symphonia()).unwrap();
 		assert_eq!(
 			crate::single(decoder.decode_all(AAC_FRAMES[0]).unwrap()).samples.len(),
 			1024

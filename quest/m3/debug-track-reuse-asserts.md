@@ -23,5 +23,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Delete track and datagram producer abort(err)](/quest/m2/drop-track-abort.md) - establishes the no-reuse-enforcement rule and removes `abandon()`
+- [Delete track and datagram producer abort(err)](https://github.com/moq-dev/moq/pull/10616) - establishes the no-reuse-enforcement rule and removes `abandon()`
 - [Keep non-live tracks lookup-able in their broadcast](/quest/m3/non-live-track-retention.md) - sibling `m3` retention work touching `BroadcastState::tracks`

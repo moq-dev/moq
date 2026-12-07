@@ -113,7 +113,7 @@ const required = (name: string) => {
 const publish = document.createElement("moq-publish") as MoqPublish;
 publish.url = required("relay");
 publish.name = "ptt.hang";
-publish.invisible = true;
+publish.visible = "never";
 publish.source = "camera";
 document.body.append(publish);
 

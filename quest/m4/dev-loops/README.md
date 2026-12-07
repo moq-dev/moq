@@ -25,6 +25,10 @@ Children in this epic cover the `moq`-specific wins and the adoption of `kixel-a
 
 Once all children merge, record a before/after table of warm incremental Rust (`moq-net`, `moq-wire`, `moq-ffi`), JS (`@moq/net`), and non-code `just check` wall and CPU times in the closing PR.
 
+## Closes
+
+- [#10647](https://github.com/moq-dev/moq/issues/10647)
+
 ## Related
 
 - [Split moq-net unit tests out of rs/moq-net/src](/quest/m3/split-moq-net-tests.md) - extracts 240k LOC of inline unit tests

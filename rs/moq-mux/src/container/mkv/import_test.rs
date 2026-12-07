@@ -2252,7 +2252,7 @@ async fn keyframe_decides_where_parameter_sets_live() {
 					.next()
 					.expect("the keyframe publishes the record");
 				let detected = match &config.codec {
-					VideoCodec::H264(codec) => codec.inline,
+					VideoCodec::H264(codec) => codec.in_band,
 					VideoCodec::H265(codec) => codec.in_band,
 					other => panic!("{other:?}"),
 				};

@@ -1,5 +1,5 @@
 {
-	"minor": null,
+	"minor": "0.22",
 	"phase": null,
 	"exemptions": {
 		"rust": ["kio", "kio-macros", "kongest", "kuic", "kuic-sock", "qmux"],

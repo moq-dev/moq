@@ -35,7 +35,7 @@ impl Live {
 			.unwrap();
 		insert(&mut catalog, track.name().to_string());
 		let kind = if catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -80,30 +80,20 @@ impl Live {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: true,
+			in_band: true,
 		});
 		config.coded_width = Some(320);
 		config.coded_height = Some(240);
 		config.framerate = Some(30.0);
 		config.container = Container::Legacy;
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.insert(name, config);
+		catalog.modify(None).unwrap().video.renditions.insert(name, config);
 	}
 
 	/// One Legacy audio rendition.
 	pub(crate) fn audio(mut config: AudioConfig) -> Self {
 		config.container = Container::Legacy;
 		Self::new(".audio", |catalog, name| {
-			catalog
-				.modify(catalog.next_timestamp())
-				.unwrap()
-				.audio
-				.renditions
-				.insert(name, config);
+			catalog.modify(None).unwrap().audio.renditions.insert(name, config);
 		})
 	}
 
@@ -216,7 +206,7 @@ impl Moving {
 	/// Point the rendition at `track` in `broadcast` (`live` when `None`), described by `sps`.
 	pub(crate) fn point(&mut self, track: &str, broadcast: Option<&str>, sps: &'static [u8]) {
 		let config = Self::config(track, broadcast, sps);
-		let mut catalog = self.catalog.modify(self.catalog.next_timestamp()).unwrap();
+		let mut catalog = self.catalog.modify(None).unwrap();
 		catalog.video.renditions.insert(Self::RENDITION.to_string(), config);
 	}
 
@@ -226,7 +216,7 @@ impl Moving {
 			profile: sps[1],
 			constraints: sps[2],
 			level: sps[3],
-			inline: false,
+			in_band: false,
 		});
 		config.coded_width = Some(320);
 		config.coded_height = Some(240);
@@ -393,6 +383,73 @@ pub(crate) fn origin() -> moq_net::origin::Producer {
 	let (producer, driver) = moq_net::origin::Producer::new(config);
 	tokio::spawn(moq_net::clock::run(driver));
 	producer
+}
+
+/// A worker claiming `job` behind a lite-07 session, answering each request with a job of its own
+/// identity. Each job serves a catalog, a timed `video` track carrying one finished group whose
+/// payload names the job (`job0`, `job1`, ...), and a legacy `audio` container track whose one
+/// frame is at the job's number in milliseconds.
+pub(crate) struct ColdWorker {
+	pub(crate) origin: moq_net::origin::Producer,
+	jobs: std::sync::Arc<std::sync::Mutex<Vec<ColdJob>>>,
+	_handler: tokio::task::JoinHandle<()>,
+}
+
+/// What one job of a [`ColdWorker`] publishes, held while the worker runs.
+struct ColdJob {
+	_route: moq_net::origin::Route,
+	_catalog: crate::catalog::Producer,
+	_video: moq_net::track::Producer,
+	_audio: crate::container::Producer<crate::catalog::hang::Wire>,
+}
+
+impl ColdWorker {
+	pub(crate) fn new() -> Self {
+		let origin = self::origin();
+		let claim = origin.claim("job", moq_net::origin::RouteOptions::default()).unwrap();
+		let jobs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+		let served = jobs.clone();
+		let handler = tokio::spawn(async move {
+			while let Some(request) = claim.requested().await {
+				let number = served.lock().unwrap().len();
+				let route = request.route(moq_net::origin::RouteOptions::hidden()).unwrap();
+				let mut broadcast = route.broadcast().clone();
+				let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
+				let video = broadcast
+					.create_track(
+						"video",
+						moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI),
+					)
+					.unwrap();
+				let frame = moq_net::frame::Frame::new(Timestamp::ZERO, format!("job{number}").into_bytes());
+				video.append_group(frame).unwrap().finish().unwrap();
+				let mut audio = crate::container::Producer::new(
+					broadcast
+						.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+						.unwrap(),
+					crate::catalog::hang::Wire::legacy(crate::container::Kind::Audio),
+				);
+				audio.write(raw_frame(number as u64 * 1000, b"x", true)).unwrap();
+				route.announce().unwrap();
+				served.lock().unwrap().push(ColdJob {
+					_route: route,
+					_catalog: catalog,
+					_video: video,
+					_audio: audio,
+				});
+			}
+		});
+		Self {
+			origin,
+			jobs,
+			_handler: handler,
+		}
+	}
+
+	/// How many jobs the worker started.
+	pub(crate) fn served(&self) -> usize {
+		self.jobs.lock().unwrap().len()
+	}
 }
 
 /// A lite-07 session over memory carrying `from`'s broadcasts into `to`, open while held.
@@ -626,6 +683,14 @@ impl std::task::Wake for Woken {
 	fn wake(self: std::sync::Arc<Self>) {
 		self.0.store(true, std::sync::atomic::Ordering::SeqCst);
 	}
+}
+
+/// A live join `delay` behind the live edge, also skipping ahead once it lags by more.
+pub(crate) fn live(delay: std::time::Duration) -> moq_net::track::Subscription {
+	moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(moq_net::track::Start::Live {
+		min: Some(delay),
+		max: Some(delay),
+	})])
 }
 
 /// A live join with no lag limit, so it takes each group still within `max` of the live edge:

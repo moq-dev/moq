@@ -6,7 +6,7 @@ A JavaScript `moq-transport` publisher (`js/net`, powering `@moq/publish`) answe
 
 ## Plan
 
-Decided 2026-12-04 (maintainer, `/quest-plan` for IETF `FETCH` parity after a user report against Cloudflare's pass-through `FETCH` relay, amended during review of [moq-dev/moq#10630](https://github.com/moq-dev/moq/pull/10630)): ✅ restore single-group `moq-transport` `FETCH` serving in `js/net` matching Rust's single-group rules (including [ietf-live-fetch-cap](/quest/m3/ietf-live-fetch-cap.md)'s implicit-`Largest` live-group cap and refusal of explicit whole-group/past-edge live `FETCH`es on all drafts), retain cleanly finished draft-18 joins past `PUBLISH_DONE` with a head pin released once answered or closed, and place in `m3` (rejected: keeping JS `FETCH` refused; capping explicit whole-group or past-edge live `FETCH`es on any draft; active-only draft-18 joins without post-`PUBLISH_DONE` retention; gating `0.22.0` in `m0`/`m2`; backporting to `release`).
+Decided 2026-12-04 (maintainer, `/quest-plan` for IETF `FETCH` parity after a user report against Cloudflare's pass-through `FETCH` relay, amended during review of [moq-dev/moq#10630](https://github.com/moq-dev/moq/pull/10630)): ✅ restore single-group `moq-transport` `FETCH` serving in `js/net` matching Rust's single-group rules (including [ietf-live-fetch-cap](https://github.com/moq-dev/moq/pull/10816)'s implicit-`Largest` live-group cap and refusal of explicit whole-group/past-edge live `FETCH`es on all drafts), retain cleanly finished draft-18 joins past `PUBLISH_DONE` with a head pin released once answered or closed, and place in `m3` (rejected: keeping JS `FETCH` refused; capping explicit whole-group or past-edge live `FETCH`es on any draft; active-only draft-18 joins without post-`PUBLISH_DONE` retention; gating `0.22.0` in `m0`/`m2`; backporting to `release`).
 
 Culprit PR: [moq-dev/moq#8445](https://github.com/moq-dev/moq/pull/8445) (`116a3d9cdd`), which removed JS `moq-transport` `FETCH` serving (and deleted `quest/m3/ietf-js-joining-fetch.md`) under the premise that a browser publisher had no `FETCH` callers. In the user report behind this quest, `@moq/publish` serves `catalog.json` through `Json.Snapshot.Producer({ deltas: false })` (`js/publish/src/catalog.ts:89`), which finishes each single-frame catalog group immediately (`group.finish()`). When a pass-through IETF relay (Cloudflare) already holds an upstream `SUBSCRIBE` from the first viewer, it passes a second viewer's `FETCH` straight to the JS publisher, which currently answers `NOT_SUPPORTED` (`js/net/src/ietf/connection.ts:413-419`). Because each `catalog.json` group is already finished (not an open live group), restoring single-group `FETCH` serving answers every single-group shape the relay or viewer can forward for that latest catalog group: draft-18 `Standalone { G, 0 }..{ G, 0 }` (whole group), bounded `Standalone { G, 0 }..{ G, 1 }`, `RelativeJoining { offset: 0 }`, and draft-20/22/23 `Filtered` (`Relative(1)`, `Absolute { start: { G, 0 }, end: Some({ G, None }) }`, `Absolute { start: { G, 0 }, end: None }`, and bounded `Absolute`). For open live media groups, draft-18 joining / bounded standalone (`<= edge`) and draft-20/22/23 implicit-`Largest` filters (`Relative(1)`, `Absolute { end: None }`, `Unfiltered`) also succeed. Inspect `116a3d9cdd^` as reference for what existed, adapting it to the current `js/net` track/group model rather than reverting blindly.
 
@@ -15,7 +15,7 @@ Culprit PR: [moq-dev/moq#8445](https://github.com/moq-dev/moq/pull/8445) (`116a3
 - **Dispatch (`js/net/src/ietf/connection.ts`):**
   - Route `Fetch.id` to `this.#publisher.runFetch(msg, stream)` instead of `#refuseUnsupported`.
 - **Publisher `FETCH` serving (`js/net/src/ietf/publisher.ts`):**
-  - Implement single-group `FETCH` matching Rust's rules settled in [ietf-live-fetch-cap](/quest/m3/ietf-live-fetch-cap.md):
+  - Implement single-group `FETCH` matching Rust's rules settled in [ietf-live-fetch-cap](https://github.com/moq-dev/moq/pull/10816):
     - Draft-18 `RelativeJoining` (`offset: 0` only; `offset > 0` refused `NOT_SUPPORTED`) and `AbsoluteJoining` (for the joined group; past it `INVALID_RANGE`, before it `NOT_SUPPORTED`). Exempt joining `FETCH`es from any live-group cap so they wait for their saved boundary and reject if the group finishes short of it.
     - Draft-18 `Standalone` (1 group) and draft-20/22/23 `Filtered` (1 group, including `Relative(1)`, `Absolute`, `Unfiltered` when single-group; multi-group refused `NOT_SUPPORTED`, range filters refused `INVALID_FILTER`, `Start > Largest` refused `INVALID_RANGE` when held or `DOES_NOT_EXIST` when past).
     - Enforce namespace reservation checks, publish grant checks (and mid-stream revocation/narrowing), `INCLUDE_PROPERTIES`, and `FILL_TIMEOUT` (accepted and ignored).
@@ -34,10 +34,6 @@ Culprit PR: [moq-dev/moq#8445](https://github.com/moq-dev/moq/pull/8445) (`116a3
 Non-goals: multi-group `FETCH` (owned by [ietf-range-fetch](/quest/m3/ietf-range-fetch.md) in Rust), JS upstream relay proxying, and backporting to `release`.
 
 Public API: none. Wire: none (existing moq-transport messages only).
-
-## Required
-
-- [Cap live-group moq-transport FETCH at Largest Object](/quest/m3/ietf-live-fetch-cap.md) - settles the live-group capping contract in Rust and the draft-23 subscriber truncation guard in Rust and JS first
 
 ## Related
 
