@@ -4097,12 +4097,24 @@ impl TrackState {
 		let pool = self.cache.pool().clone();
 		let now = pool.now();
 		self.lapse_pins(now);
-		let keys: Vec<kept::Key> = self
-			.lookup
-			.range(groups)
-			.filter(|(_, slot)| !slot.is_aborted())
-			.map(|(key, slot)| (*key, slot.stamp))
-			.collect();
+		// An inverted range names no group, where `BTreeMap::range` would panic.
+		let inverted = match groups {
+			(ops::Bound::Excluded(start), ops::Bound::Excluded(end)) => start >= end,
+			(
+				ops::Bound::Included(start) | ops::Bound::Excluded(start),
+				ops::Bound::Included(end) | ops::Bound::Excluded(end),
+			) => start > end,
+			_ => false,
+		};
+		let keys: Vec<kept::Key> = match inverted {
+			true => Vec::new(),
+			false => self
+				.lookup
+				.range(groups)
+				.filter(|(_, slot)| !slot.is_aborted())
+				.map(|(key, slot)| (*key, slot.stamp))
+				.collect(),
+		};
 		let size = keys
 			.iter()
 			.filter(|key| !self.pins.pinned(**key))
@@ -4205,6 +4217,9 @@ impl TrackState {
 			slot.cache_demote();
 			self.evict.push_back((latest, slot.stamp));
 		}
+		// An ended track keeps no floor: nothing would release it once the producer is gone,
+		// and it would keep billing the session's live-edge budget.
+		self.release_floor();
 	}
 
 	/// End the track abruptly with `err`: abort the open groups nobody will finish, keep the
@@ -5973,6 +5988,15 @@ impl TrackState {
 		// Settled first, like `commit_group`, which may evict the live slot itself.
 		self.charge_debt();
 		let protected = self.protects(key);
+		// What a consumer pin or the floor keeps of the slot's incarnation, which the new head
+		// inherits from the one it replaces.
+		let kept_marks = self.lookup.get(&key).map(|slot| {
+			let incarnation = (key, slot.stamp);
+			[
+				(cache::Mark::Pinned, self.pins.pinned(incarnation)),
+				(cache::Mark::Floor, self.floor.contains(incarnation)),
+			]
+		});
 		match self.lookup.get_mut(&key).filter(|slot| slot.is_live()) {
 			_ if kept => self.detach(&group.handle()),
 			Some(slot) => {
@@ -5983,11 +6007,19 @@ impl TrackState {
 				}
 				if let Some(head) = slot.head.replace(Box::new(group.handle())) {
 					head.cache_leave_edge();
-					head.cache_mark(cache::Mark::Held, false);
+					// Detached, nothing would clear its marks later.
+					for mark in cache::Mark::ALL {
+						head.cache_mark(mark, false);
+					}
 					self.detach(&head);
 				}
 				if self.fill_holds.holds(key) {
 					group.handle().cache_mark(cache::Mark::Held, true);
+				}
+				for (mark, on) in kept_marks.into_iter().flatten() {
+					if on {
+						group.handle().cache_mark(mark, true);
+					}
 				}
 				// A head holding frame 0 gives a group received past it a start.
 				self.fetched += 1;

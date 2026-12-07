@@ -368,3 +368,20 @@ fn a_session_past_its_budget_releases_floors_before_any_live_edge() {
 	pool.resize(0);
 	assert!(cached(&low, 0..8).len() < 6);
 }
+
+/// A track that ends gives up its floor, so it stops billing its session's budget even while
+/// readers keep its groups.
+#[test]
+fn an_ended_track_gives_up_its_floor() {
+	let pool = kept_pool(None, FLOOR);
+	let broadcast = session_broadcast(&pool, Some(1 << 30), origin::Link::Local);
+	let mut producer = Producer::new(broadcast.clone(), "video", Info::timed());
+	paced(&mut producer, &pool, 4);
+	let consumer = producer.consume();
+	assert_eq!(producer.state.read().floor_len(), 3);
+	assert!(broadcast.edges.used() >= 3 * GROUP);
+
+	drop(producer);
+	assert_eq!(broadcast.edges.used(), 0, "the floor went with the track");
+	drop(consumer);
+}

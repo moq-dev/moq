@@ -438,7 +438,7 @@ then sheds live edges. With `live_edges = "none"`, floors are kept only while
 they fit the target beside everything else pressure keeps. A consumer running in
 the relay process (a segmenter, a recorder) can also pin cached groups it still
 needs, within `pins` (1% of memory by default; a pin past it is refused, `"0"`
-refuses every pin, and `"none"` is refused at startup). A pin lapses on its own
+refuses every pin over cached groups, and `"none"` is refused at startup). A pin lapses on its own
 after the track's retention, so a stalled consumer cannot hold memory. Idle
 expiry still takes floors and pinned groups. A shrink below what pressure keeps
 evicts everything else and waits for pins to drop or lapse. The

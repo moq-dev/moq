@@ -106,8 +106,8 @@ pub struct Config {
 	pub duration: Option<moq_tokio::cli::Duration>,
 
 	/// Bytes in-process consumers (a segmenter, a recorder) may pin past cache pressure in
-	/// all, e.g. "1GiB" or "5%". Defaults to "1%"; "0" refuses every pin, and "none" is
-	/// refused: the budget must be finite.
+	/// all, e.g. "1GiB" or "5%". Defaults to "1%"; "0" refuses every pin over cached groups,
+	/// and "none" is refused: the budget must be finite.
 	///
 	/// A pin holds groups a consumer still needs for at most the track's retention
 	/// (`duration`, 30s by default, clamped by the track's max age), and a pin past this
@@ -431,7 +431,8 @@ mod tests {
 		assert_eq!(cache.duration, Some(duration));
 	}
 
-	/// In-process consumers pin within a finite budget, and a zero budget refuses every pin.
+	/// In-process consumers pin within a finite budget, and a zero budget refuses every pin
+	/// over cached groups.
 	#[test]
 	fn pins_need_a_finite_budget() {
 		let none = Config {
