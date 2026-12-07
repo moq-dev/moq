@@ -13,6 +13,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `track::Producer::abort_handle`, a `track::AbortHandle` that aborts the track, unlisting it first, without keeping it open, for an owner that hands the producer out and ends the track on its own shutdown.
 - `transport::SETUP_RECEIVE_WINDOW`, the connection credit a server offers before it admits a session: enough for the SETUP and one in-band AUTH.
 - `Server::with_allocator`, the accepting mirror of `Client::with_allocator`: every session the server accepts reserves into one `bandwidth::Allocator` and probes for the sum, instead of each starting an empty registry.
+- `Reconnect::handover` hands the live session over to a successor, such as to present renewed tokens, while the old one serves as the predecessor. Calls during a dial, while a predecessor drains, or before a pending peer GOAWAY is acted on are held, and a session younger than `Backoff::healthy` leaves at once but dials its successor after the backoff's delay.
+- `Session::poll_synced` (and `synced`) is ready once the session holds its peer's initial announcements of every prefix it asked about. On moq-lite-03/04 and moq-transport without MoQ Active Count, which mark no boundary, it is ready once each request is accepted, or sent when nothing answers; it is also ready once the session is gone, delivered or not.
+
+### Changed
+
+- **Breaking:** `Reconnect::predecessor` returns the deadline as `Option<Instant>`: a handover this side starts (leaving the fallback, or `Reconnect::handover`) has no deadline until its successor is established, and `goaway.handover` counts from then.
+- A predecessor closes once it carries nothing and its successor has synced its peer's announcements, rather than as soon as the successor is established, so a broadcast on both sessions no longer reads as gone between them before the handover window ends.
+
+### Fixed
+
+- A session's own GOAWAY ranks that session's routes as draining locally, so readers move to a replacement's routes as they land. Unlike the peer's GOAWAY, it names nothing draining to a lite-07 mesh, so a successor session to the same peer ranks as usual.
+- Leaving the WebSocket fallback no longer aborts open subscriptions with `GoawayTimeout` when the preferred transport's handshake is slow: the fallback serves until its successor is established ([#10372](https://github.com/moq-dev/moq/issues/10372)).
 
 ### Deprecated
 

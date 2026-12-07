@@ -233,10 +233,12 @@ export namespace Connection {
 		close(): Promise<void>;
 		readonly closed: Signals.GetPromise<Error | null>;
 		readonly draining: Signals.GetPromise<Connection.Goaway>;
+		readonly idle: Signals.Getter<boolean>;
 		readonly liveness: Signals.Getter<Connection.Liveness> | undefined;
 		readonly peerImplementation: Promise<string | undefined>;
 		readonly probe: Signals.Getter<Connection.Probe>;
 		stats(): Promise<Connection.Stats>;
+		readonly synced: Signals.Getter<boolean>;
 		readonly transport: Connection.Transport;
 		readonly url: URL;
 		readonly version: string;
@@ -289,6 +291,7 @@ export class Connection {
 	enabled: Signals.Signal<boolean>;
 	readonly error: Signals.Getter<Error | undefined>;
 	readonly failure: Signals.Getter<Error | undefined>;
+	handover(): void;
 	static readonly isWebTransportSupported: () => boolean;
 	readonly liveness: Signals.Getter<Connection.Liveness | undefined>;
 	readonly origin: Signals.Getter<Origin.Table | undefined>;

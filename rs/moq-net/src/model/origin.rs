@@ -2481,6 +2481,9 @@ pub struct Producer {
 	// [`Self::with_link`]).
 	link: Link,
 
+	// Counts the snapshots a session's requests through this handle have yet to land.
+	landing: Landing,
+
 	// The rank of that link; see [`Self::with_priority`].
 	priority: Priority,
 
@@ -2527,6 +2530,7 @@ impl Producer {
 			cache_duration: config.cache_duration,
 			stats: stats::Session::default(),
 			link: Link::Local,
+			landing: Landing::default(),
 			priority: Priority::default(),
 			proxy: config.proxy,
 			tasks,
@@ -2552,6 +2556,14 @@ impl Producer {
 	pub(crate) fn with_own_budgets(mut self, live_edges: Option<u64>) -> Self {
 		self.frames = Default::default();
 		self.edges = super::cache::Edges::new(live_edges);
+		self
+	}
+
+	/// Count the snapshots this handle (and any handle derived from it) takes on `landing`,
+	/// so its session can tell once its peer's initial announcements are all in.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn with_landing(mut self, landing: Landing) -> Self {
+		self.landing = landing;
 		self
 	}
 
@@ -2679,6 +2691,7 @@ impl Producer {
 			cache_duration: None,
 			stats: stats::Session::default(),
 			link: Link::Local,
+			landing: Landing::default(),
 			priority: Priority::default(),
 			proxy: false,
 			tasks,
@@ -2872,7 +2885,9 @@ impl Producer {
 			.root
 			.join(&prefix.try_into().expect("snapshot prefix"))
 			.expect("snapshot prefix fits");
-		self.shared.lock().snapshot(&self.shared, prefix, self.link)
+		self.shared
+			.lock()
+			.snapshot(&self.shared, prefix, self.link, &self.landing)
 	}
 
 	/// Hear what this handle's session should ask its peer about: the broadest
@@ -2892,6 +2907,7 @@ impl Producer {
 				.collect(),
 			allowed: self.scope.allowed.clone(),
 			link: self.link,
+			landing: self.landing.clone(),
 			queue: queue.clone(),
 		};
 		match state.closed {
@@ -2903,7 +2919,7 @@ impl Producer {
 						let Ok(absolute) = self.root.join(&relative) else {
 							continue;
 						};
-						let snapshot = state.snapshot(&self.shared, absolute, self.link);
+						let snapshot = state.snapshot(&self.shared, absolute, self.link, &self.landing);
 						let _ = queue.try_push(InterestChange {
 							prefix: relative,
 							wanted: true,
@@ -3047,6 +3063,7 @@ impl Producer {
 			cache_duration: self.cache_duration,
 			stats: self.stats.clone(),
 			link: self.link,
+			landing: self.landing.clone(),
 			priority: self.priority,
 			proxy: self.proxy,
 			tasks: self.tasks.clone(),
@@ -6371,6 +6388,8 @@ pub(crate) struct Snapshot {
 	shared: Option<SendCell<kio::Shared<OriginState>>>,
 	prefix: Path,
 	id: u64,
+	/// The session's count this snapshot is on, which its landing takes it off.
+	landing: Landing,
 }
 
 impl Snapshot {
@@ -6381,6 +6400,7 @@ impl Snapshot {
 			shared: None,
 			prefix: Path::default(),
 			id: 0,
+			landing: Landing::default(),
 		}
 	}
 }
@@ -6389,6 +6409,41 @@ impl Drop for Snapshot {
 	fn drop(&mut self) {
 		if let Some(shared) = self.shared.take() {
 			shared.lock().remove_snapshot(&self.prefix, self.id);
+			// After the cursors it held are released, so a session that reads as synced
+			// never has a reader that does not.
+			self.landing.land();
+		}
+	}
+}
+
+/// How many snapshots a session's announce requests have yet to land, which
+/// `Session::poll_synced` waits on. The default counts nothing.
+#[derive(Clone, Default)]
+pub(crate) struct Landing(Option<kio::Producer<usize>>);
+
+impl Landing {
+	/// A count starting at zero, and what reads it. The reader sees it closed once the
+	/// session and every snapshot it took are gone.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn new() -> (Self, kio::Consumer<usize>) {
+		let count = kio::Producer::new(0);
+		let consumer = count.consume();
+		(Self(Some(count)), consumer)
+	}
+
+	fn add(&self) {
+		if let Some(count) = &self.0
+			&& let Ok(mut count) = count.write()
+		{
+			*count += 1;
+		}
+	}
+
+	fn land(&self) {
+		if let Some(count) = &self.0
+			&& let Ok(mut count) = count.write()
+		{
+			*count -= 1;
 		}
 	}
 }
@@ -6429,6 +6484,8 @@ struct Listener {
 	allowed: Prefixes,
 	/// The link the session's routes arrive on, which its snapshots wait for.
 	link: Link,
+	/// Counts the session's snapshots still landing.
+	landing: Landing,
 	queue: kio::Queue<InterestChange>,
 }
 
@@ -7135,11 +7192,18 @@ impl OriginState {
 	}
 
 	/// Start a [`Snapshot`] at the absolute `prefix` for the routes arriving on `link`.
-	fn snapshot(&mut self, shared: &SendCell<kio::Shared<OriginState>>, prefix: Path, link: Link) -> Snapshot {
+	fn snapshot(
+		&mut self,
+		shared: &SendCell<kio::Shared<OriginState>>,
+		prefix: Path,
+		link: Link,
+		landing: &Landing,
+	) -> Snapshot {
 		// A prefix past the depth limit can carry no route, so nothing waits on it.
 		if prefix.depth() > Path::MAX_PARTS || self.closed {
 			return Snapshot::landed();
 		}
+		landing.add();
 		let id = self.next_snapshot;
 		self.next_snapshot += 1;
 		self.add_snapshot(
@@ -7154,6 +7218,7 @@ impl OriginState {
 			shared: Some(shared.clone()),
 			prefix,
 			id,
+			landing: landing.clone(),
 		}
 	}
 
@@ -7210,11 +7275,17 @@ impl OriginState {
 				let Ok(absolute) = listener.root.join(&relative) else {
 					continue;
 				};
-				changes.push((listener.queue.clone(), absolute, relative, listener.link));
+				changes.push((
+					listener.queue.clone(),
+					absolute,
+					relative,
+					listener.link,
+					listener.landing.clone(),
+				));
 			}
 		}
-		for (queue, absolute, prefix, link) in changes {
-			let snapshot = wanted.then(|| self.snapshot(shared, absolute, link));
+		for (queue, absolute, prefix, link, landing) in changes {
+			let snapshot = wanted.then(|| self.snapshot(shared, absolute, link, &landing));
 			// A listener still registered has an open queue, except after the teardown,
 			// whose snapshots are landed: dropping a refused one never takes this lock.
 			let _ = queue.try_push(InterestChange {

@@ -157,7 +157,9 @@ impl Machine {
 	}
 }
 
-pub fn start(config: Config) -> Result<(Driver, crate::goaway::Handle), Error> {
+/// Start the session's driver, returning it with the session-side GOAWAY halves and the count
+/// of announce snapshots still landing, for [`crate::Session::poll_synced`].
+pub fn start(config: Config) -> Result<(Driver, crate::goaway::Handle, kio::Consumer<usize>), Error> {
 	let Config {
 		runtime,
 		stats,
@@ -191,6 +193,8 @@ pub fn start(config: Config) -> Result<(Driver, crate::goaway::Handle), Error> {
 	// its origin's readers watch, a server or relay link about its whole scope. Decided
 	// now, so the origin's announce consumers never read as synced before a request goes
 	// out. An unset half asks nothing.
+	let (landing, synced) = crate::model::Landing::new();
+	let subscribe = subscribe.map(|origin| origin.with_landing(landing));
 	let discovery = subscribe
 		.as_ref()
 		.map(|origin| crate::discovery::Discovery::new(origin, client, runtime.clone()));
@@ -249,6 +253,7 @@ pub fn start(config: Config) -> Result<(Driver, crate::goaway::Handle), Error> {
 			park: Default::default(),
 		},
 		goaway_handle,
+		synced,
 	))
 }
 
@@ -1695,8 +1700,9 @@ impl<R: crate::transport::poll::RecvStream> ReadGoaways<R> {
 				.stats()
 				.control(crate::stats::Message::Goaway, body.0.len() + 2, true);
 
-			// The first GOAWAY stands: a repeat only hurts the peer's own drain, so it is ignored.
-			if !self.goaway.going_away.is_set() {
+			// The peer's first GOAWAY stands: a repeat only hurts its own drain, so it is ignored.
+			// Ours, sent first, says nothing about the peer's.
+			if !self.goaway.going_away.is_peer() {
 				tracing::info!(message = ?msg, "received GOAWAY");
 				let timeout = (msg.timeout > 0).then(|| std::time::Duration::from_millis(msg.timeout));
 				self.goaway.record(crate::goaway::Goaway {

@@ -36,6 +36,7 @@ import type { Timescale, Timestamp } from "../time.ts";
 import type * as track from "../track.ts";
 import { untilAborted } from "../util/abort.ts";
 import { closeUnwanted } from "../util/announce.ts";
+import { Count } from "../util/count.ts";
 import { Deadline } from "../util/deadline.ts";
 import { abandoned as demandAbandoned, isAbandoned, unwanted } from "../util/demand.ts";
 import { min } from "../util/key.ts";
@@ -249,8 +250,10 @@ export class Subscriber {
 	// Whether the peer understands the HIDDEN parameter (MoQ Hidden).
 	#hidden: boolean;
 
-	// Settles when the peer sends GOAWAY, ranking this session's routes last.
+	// Settles when the session departs (the peer's GOAWAY or our leaving), ranking its routes last.
 	#goaway?: GetPromise<Goaway>;
+	// The session's subscriptions and fetches, which the ones this side asks for join.
+	#work: Count;
 	// Our grant: a subscription it stops covering is cancelled. Undefined until
 	// the peer answers, which allows everything.
 	#grant?: Getter<Grant | undefined>;
@@ -269,6 +272,7 @@ export class Subscriber {
 		cluster,
 		hidden = false,
 		goaway,
+		work,
 		grant,
 		auth,
 		limits = LIMITS,
@@ -282,8 +286,10 @@ export class Subscriber {
 		cluster?: Cluster.Hops;
 		/** Whether the peer understands the HIDDEN parameter (MoQ Hidden). */
 		hidden?: boolean;
-		/** Settles when the peer sends GOAWAY. */
+		/** Settles when the session departs: the peer sends GOAWAY, or we leave. */
 		goaway?: GetPromise<Goaway>;
+		/** The session's subscriptions and fetches, which the ones this side asks for join. */
+		work?: Count;
 		/** The union of our tokens' grants, which bounds what we subscribe to. */
 		grant?: Getter<Grant | undefined>;
 		auth?: AuthSession;
@@ -299,6 +305,7 @@ export class Subscriber {
 		this.#cluster = cluster;
 		this.#hidden = hidden;
 		this.#goaway = goaway;
+		this.#work = work ?? new Count();
 		this.#grant = grant;
 		this.#auth = auth;
 		// A draining peer usually stops publishing namespaces, so rank its routes last from the
@@ -306,14 +313,14 @@ export class Subscriber {
 		void goaway?.then(() => this.#drainAnnounced());
 	}
 
-	// Whether the peer has sent GOAWAY. Requests keep opening here until a replacement
+	// Whether the session departs (the peer's GOAWAY or our leaving). Requests keep opening here until a replacement
 	// session's route outranks this one, deliberately past draft-22 section 9.2's SHOULD
 	// NOT: refusing them would fail requests that land before the replacement is up.
 	#goingAway(): boolean {
 		return this.#goaway?.peek() !== undefined;
 	}
 
-	// A route ranks below every available one, at its real cost, once the peer has asked us to leave.
+	// A route ranks below every available one, at its real cost, once the session departs.
 	#drained(route: WireRoute): WireRoute {
 		if (!this.#goingAway() || route.draining) return route;
 		return { ...route, draining: true };
@@ -739,14 +746,14 @@ export class Subscriber {
 				const request = await wireOf(consumer).requested();
 				if (!request) break;
 				this.#streamSources.set(request, consumer);
-				void this.#runSubscribe(path, request, identity.validity?.signal);
+				void this.#work.track(this.#runSubscribe(path, request, identity.validity?.signal));
 			}
 		})();
 		void (async () => {
 			for (;;) {
 				const request = await wireOf(consumer).requestedDatagrams();
 				if (!request) return;
-				void this.#runDatagram(consumer, request, identity.validity?.signal);
+				void this.#work.track(this.#runDatagram(consumer, request, identity.validity?.signal));
 			}
 		})();
 		return this.#consumes.insert(path, identity, consumer);

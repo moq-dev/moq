@@ -13,6 +13,7 @@ import type { Session } from "../src/connection/session.ts";
 import { WireRoute } from "../src/hop.ts";
 import { Producer } from "../src/origin.ts";
 import * as Path from "../src/path.ts";
+import { Count } from "../src/util/count.ts";
 import { registerWire } from "../src/wire.ts";
 
 const headCounts = [1, 4, 16];
@@ -36,6 +37,8 @@ class FakeSession {
 			consume: () => new BroadcastProducer().consume(),
 			exclusive: false,
 			leave: () => {},
+			work: new Count(),
+			announcing: new Count(),
 			auth: new AuthSession({ peerGrant: { publish: new Path.Prefixes(), subscribe: new Path.Prefixes() } }),
 		});
 		this.closed = new Promise((resolve) => {

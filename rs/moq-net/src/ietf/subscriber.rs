@@ -1174,7 +1174,7 @@ pub(super) struct Subscriber {
 	state: Lock<State>,
 	tasks: Tasks,
 	version: Version,
-	// Set once the peer sends a GOAWAY, or while it is stale; this session's routes then
+	// Set once either side sends a GOAWAY, or while the peer is stale; this session's routes then
 	// rank below every available route (draining), so a replacement session outranks it.
 	// Requests keep opening, deliberately past draft-22 section 9.2's SHOULD NOT: refusing
 	// them would fail requests that land before the replacement is up.

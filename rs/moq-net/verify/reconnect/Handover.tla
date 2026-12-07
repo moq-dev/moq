@@ -1,7 +1,8 @@
 ------------------------------ MODULE Handover ------------------------------
 (***************************************************************************)
-(* The client connect policy across GOAWAY handovers, closes, and the      *)
-(* fallback's probes: `Reconnect` (rs/moq-net/src/reconnect.rs) as         *)
+(* The client connect policy across GOAWAY handovers, closes, the          *)
+(* fallback's probes, and handovers the caller asks for: `Reconnect`       *)
+(* (rs/moq-net/src/reconnect.rs) as                                        *)
 (* `Connection::run` (rs/moq-tokio/src/connection.rs) drives it and        *)
 (* mirrors it into what a `Connection` handle reports.                     *)
 (*                                                                         *)
@@ -15,6 +16,12 @@
 (* that returns what it queued. The peer sends a GOAWAY or closes a        *)
 (* session at any time, and every deadline passes at any time, since the   *)
 (* configured durations can order them either way.                         *)
+(*                                                                         *)
+(* A handover this side starts (leaving the fallback, or                   *)
+(* `Reconnect::handover`, which `Connection::handover` asks for) has no    *)
+(* deadline until its successor is established, and a predecessor closes  *)
+(* gracefully only once it is idle and the serving successor has synced    *)
+(* its peer's announcements (`Session::poll_synced`).                      *)
 (*                                                                         *)
 (* `Connection::drain` stops the loop as `close` does, then sends the live *)
 (* session a GOAWAY and closes it once idle or at its deadline. That wait, *)
@@ -40,6 +47,7 @@ CONSTANTS
     Refused,      \* a GOAWAY URI `Redirect::target` refuses
     Restart,      \* `Config::restart`: "redial" or "handoff"
     Dials,        \* whether `Reconnect::with_dials` asks for each dial's tokens
+    Calls,        \* whether the caller calls `Reconnect::handover`
     MaxSessions   \* sessions that connect in one behaviour
 
 Sessions == 1..MaxSessions
@@ -69,12 +77,16 @@ VARIABLES
     started,   \* `Presence::sessions_started`
     ended,     \* `Presence::sessions_ended`
     misdials,  \* 1 once a dial went elsewhere than an unheeded redirect named
-    established \* `Reconnect::established`: a session was reported established
+    established, \* `Reconnect::established`: a session was reported established
+    requested, \* `Reconnect::requested`: a handover held for the dial or the predecessor
+    capped,    \* whether the predecessor's handover deadline runs (`Predecessor::deadline`)
+    cut        \* 1 once a handover the caller asked for cut short a predecessor still open
 
 policyVars == <<phase, live, watch, probe, pred, target, queue, sess, used, timer,
-                dial, dialTo, misdials>>
+                dial, dialTo, misdials, requested, capped, cut>>
 callerVars == <<lc, lcSess, migrating, spred, started, ended, probing>>
 lifeVars == <<established>>
+heldVars == <<requested, capped, cut>>
 vars == <<policyVars, callerVars, lifeVars>>
 
 \* A session: where it reached, whether it is open and who closed it ("peer",
@@ -86,11 +98,14 @@ vars == <<policyVars, callerVars, lifeVars>>
 \* whether the peer accepted its credential (`Session::poll_accepted`), which a
 \* close leaves as it was, whether its version never answers the credential
 \* (`Session::is_silent`), and whether the policy reported it established
-\* (`Live::established`), the only point a caller serves it from.
+\* (`Live::established`), the only point a caller serves it from, and whether it
+\* holds its peer's initial announcements (`Session::poll_synced`). Asking about a
+\* new prefix makes a session unsynced again; that is left out, which only drops
+\* orderings where a predecessor waits longer.
 Fresh(e) == [ep |-> e, open |-> TRUE, by |-> "", closing |-> FALSE,
              goaway |-> NoGoaway, age |-> 0, idle |-> FALSE, heeded |-> FALSE,
              sent |-> FALSE, watched |-> FALSE, accepted |-> FALSE, silent |-> FALSE,
-             served |-> FALSE]
+             served |-> FALSE, synced |-> FALSE]
 Unused == [Fresh(Start) EXCEPT !.open = FALSE]
 
 Timers == {"dial", "backoff", "probe", "handover"}
@@ -117,6 +132,9 @@ Init ==
     /\ ended = 0
     /\ misdials = 0
     /\ established = FALSE
+    /\ requested = FALSE
+    /\ capped = FALSE
+    /\ cut = 0
 
 Open(s) == s # None /\ sess[s].open
 Abort(sx, s) == IF s # None /\ sx[s].open
@@ -212,7 +230,7 @@ Pop ==
     /\ Emit(queue, pred)
     /\ UNCHANGED <<phase, live, watch, probe, pred, target, sess, used, timer,
                    dial, dialTo, misdials>>
-    /\ UNCHANGED lifeVars
+    /\ UNCHANGED <<lifeVars, heldVars>>
 
 \* A replacement serves only once established: until then it may be a refusal.
 Serving == phase = "live" /\ sess[live].served
@@ -223,8 +241,17 @@ Serving == phase = "live" /\ sess[live].served
 Healthy(s) == sess[s].silent /\ sess[s].age >= 1
 EstablishDue == phase = "live" /\ ~sess[live].served /\ (sess[live].accepted \/ Healthy(live))
 
-\* The predecessor closed or overstayed its handover: `Predecessor::poll`.
-PredDue == pred # None /\ (~sess[pred].open \/ timer["handover"])
+\* The predecessor closed or overstayed its handover: `Predecessor::poll`. One
+\* this side left has no deadline until its successor is established.
+PredDue == pred # None /\ (~sess[pred].open \/ (capped /\ timer["handover"]))
+
+\* The successor was established: a predecessor this side left starts its cap
+\* (`Predecessor::replaced`).
+Cap ==
+    IF pred # None /\ ~capped
+    THEN /\ capped' = TRUE
+         /\ timer' = [timer EXCEPT !["handover"] = FALSE]
+    ELSE UNCHANGED <<capped, timer>>
 
 Retire ==
     /\ queue = <<>>
@@ -234,15 +261,18 @@ Retire ==
     /\ Emit(IF Serving THEN <<"Retired">> ELSE <<"Retired", "Offline">>, None)
     /\ UNCHANGED <<phase, live, watch, probe, target, used, timer, dial, dialTo,
                    misdials>>
-    /\ UNCHANGED lifeVars
+    /\ UNCHANGED <<lifeVars, heldVars>>
 
-\* `Predecessor::poll_idle`, only while a replacement serves. It returns
+\* `Predecessor::poll_idle`, only while a replacement serves and has synced. It returns
 \* nothing, so it shares its pass with whatever the phase returns; it is a
 \* step of its own here, which only adds orderings.
 IdleClose ==
     /\ queue = <<>>
     /\ ~PredDue
     /\ Serving
+    \* A successor that closed released its snapshots unsynced: its close decides instead.
+    /\ sess[live].open
+    /\ sess[live].synced
     /\ pred # None
     /\ sess[pred].idle
     /\ ~sess[pred].closing
@@ -250,7 +280,7 @@ IdleClose ==
     /\ UNCHANGED <<phase, live, watch, probe, pred, target, queue, used, timer,
                    dial, dialTo, misdials>>
     /\ CallerSame
-    /\ UNCHANGED lifeVars
+    /\ UNCHANGED <<lifeVars, heldVars>>
 
 \* Whether a dial to `e` ignores a redirect that a session the policy still
 \* holds was told, and the policy never acted on.
@@ -289,8 +319,8 @@ FollowPred ==
             /\ UNCHANGED <<phase, target, timer, dial, probing>>
     /\ UNCHANGED <<live, watch, probe, pred, queue, used, dialTo, misdials,
                    lc, lcSess, migrating, spred, started, ended>>
-    \* Only an established session is probed, so the policy already is.
-    /\ UNCHANGED established
+    \* Only an established session leaves, so the policy already is.
+    /\ UNCHANGED <<established, heldVars>>
 
 \* A failure retries once a session was established, with `Dials` too
 \* (`walk_failed`, `closed`).
@@ -304,6 +334,8 @@ Dial ==
     /\ ~PredGoaway
     /\ phase = "start"
     /\ timer' = [timer EXCEPT !["dial"] = FALSE]
+    \* This dial takes the latest tokens: it is the successor any held handover asked for.
+    /\ requested' = FALSE
     /\ IF Dials
        THEN /\ phase' = "signing"
             /\ UNCHANGED <<dial, dialTo, misdials>>
@@ -311,7 +343,7 @@ Dial ==
             /\ dial' = "dial"
             /\ dialTo' = target
             /\ misdials' = IF Misdial(target) THEN 1 ELSE misdials
-    /\ UNCHANGED <<live, watch, probe, pred, target, queue, sess, used>>
+    /\ UNCHANGED <<live, watch, probe, pred, target, queue, sess, used, capped, cut>>
     /\ CallerSame
     /\ UNCHANGED lifeVars
 
@@ -328,7 +360,7 @@ Signed ==
     /\ misdials' = IF Misdial(target) THEN 1 ELSE misdials
     /\ UNCHANGED <<live, watch, probe, pred, target, queue, sess, used, timer>>
     /\ CallerSame
-    /\ UNCHANGED lifeVars
+    /\ UNCHANGED <<lifeVars, heldVars>>
 
 \* The caller failed the dial, or dropped it unanswered (`Failure::Unanswered`):
 \* the policy ends.
@@ -341,7 +373,7 @@ SignRefused ==
     /\ Done
     /\ Emit(<<"Done">>, None)
     /\ UNCHANGED <<watch, probe, target, sess, used, timer, dial, dialTo, misdials>>
-    /\ UNCHANGED lifeVars
+    /\ UNCHANGED <<lifeVars, heldVars>>
 
 \* The dial went unanswered past its deadline: `fail` with Retry. Nothing is in
 \* flight, so there is no `Action::Abandon`. Once a session was established the
@@ -363,7 +395,7 @@ SignExpires ==
             /\ Emit(<<"Done">>, None)
             /\ UNCHANGED <<timer, target>>
     /\ UNCHANGED <<watch, probe, sess, used, dial, dialTo, misdials>>
-    /\ UNCHANGED lifeVars
+    /\ UNCHANGED <<lifeVars, heldVars>>
 
 \* The dial outran its deadline: `fail` with Retry, then `Action::Abandon`,
 \* which drops the dial and the probe `run` holds. The `Retrying` it queues
@@ -389,6 +421,7 @@ Abandon ==
             /\ UNCHANGED <<timer, target>>
     /\ UNCHANGED <<watch, probe, sess, used, dialTo,
                    misdials, lc, lcSess, migrating, spred, started, ended, established>>
+    /\ UNCHANGED heldVars
 
 BackoffEnds ==
     /\ queue = <<>>
@@ -400,7 +433,7 @@ BackoffEnds ==
     /\ UNCHANGED <<live, watch, probe, pred, target, queue, sess, used, timer,
                    dial, dialTo, misdials>>
     /\ CallerSame
-    /\ UNCHANGED lifeVars
+    /\ UNCHANGED <<lifeVars, heldVars>>
 
 \* `Reconnect::end` for a GOAWAY naming `uri` off the live session `s`. The
 \* GOAWAY establishes the policy however soon it came, as `Reconnect::poll` does
@@ -414,12 +447,13 @@ EndGoaway(s, uri) ==
          /\ Emit(first \o <<"Done">>, s)
          /\ established' = TRUE
          /\ sess' = [sess EXCEPT ![s].served = TRUE]
-         /\ UNCHANGED <<watch, probe, target, timer>>
+         /\ UNCHANGED <<watch, probe, target, timer, capped>>
     ELSE /\ established' = TRUE
          /\ target' = IF uri = "" THEN target ELSE uri
          \* An older predecessor is retired outright, with no `Retired`.
          /\ sess' = [Abort(sess, pred) EXCEPT ![s].heeded = TRUE, ![s].served = TRUE]
          /\ pred' = s
+         /\ capped' = TRUE
          /\ live' = None
          \* A healthy session hands over at once; one that drained too soon backs off.
          /\ phase' = IF sess[s].age >= 1 THEN "start" ELSE "backoff"
@@ -467,9 +501,10 @@ Establish ==
     /\ EstablishDue
     /\ sess' = [sess EXCEPT ![live].served = TRUE]
     /\ established' = TRUE
+    /\ Cap
     /\ Emit(<<"Established">>, live)
-    /\ UNCHANGED <<phase, live, watch, probe, pred, target, used, timer, dial,
-                   dialTo, misdials>>
+    /\ UNCHANGED <<phase, live, watch, probe, pred, target, used, dial,
+                   dialTo, misdials, requested, cut>>
 
 LiveEnds ==
     /\ queue = <<>>
@@ -481,11 +516,12 @@ LiveEnds ==
           \* Drop the latch and serve until the peer closes. The GOAWAY establishes
           \* the policy here too, so that close retries.
           /\ watch' = FALSE
-          /\ UNCHANGED <<phase, live, probe, pred, target, timer>>
+          /\ UNCHANGED <<phase, live, probe, pred, target>>
           /\ IF sess[live].served
-             THEN /\ UNCHANGED <<queue, sess>>
+             THEN /\ UNCHANGED <<queue, sess, timer, capped>>
                   /\ CallerSame
              ELSE /\ sess' = [sess EXCEPT ![live].served = TRUE]
+                  /\ Cap
                   /\ Emit(<<"Established">>, live)
           /\ established' = TRUE
        \/ /\ Goaway(live)
@@ -494,7 +530,8 @@ LiveEnds ==
        \/ /\ ~Goaway(live)
           /\ ~sess[live].open
           /\ EndClosed
-    /\ UNCHANGED <<used, dial, dialTo, misdials>>
+          /\ UNCHANGED capped
+    /\ UNCHANGED <<used, dial, dialTo, misdials, requested, cut>>
 
 \* A live session whose peer answers the credential and has not by the dial's
 \* deadline: `poll` checks it after the acceptance, the GOAWAY, and the close,
@@ -523,6 +560,7 @@ LiveTimesOut ==
             /\ UNCHANGED <<timer, target>>
     /\ UNCHANGED <<watch, used, dial, dialTo, misdials, lc, lcSess, migrating, spred,
                    started, ended, probing, established>>
+    /\ UNCHANGED heldVars
 
 \* `Reconnect::probe`: ask for a probe of the preferred transport, only off an
 \* established session.
@@ -542,7 +580,7 @@ ProbeAsk ==
             /\ probing' = TRUE
     /\ UNCHANGED <<phase, live, watch, pred, target, queue, sess, used, dial,
                    dialTo, misdials, lc, lcSess, migrating, spred, started, ended>>
-    /\ UNCHANGED lifeVars
+    /\ UNCHANGED <<lifeVars, heldVars>>
 
 \* `Reconnect::probe_signed`: presented, the probe goes out on the deadline it
 \* started with; failed, dropped, or unanswered past that deadline
@@ -561,7 +599,7 @@ ProbeSigned ==
           /\ UNCHANGED probing
     /\ UNCHANGED <<phase, live, watch, pred, target, queue, sess, used, timer, dial,
                    dialTo, misdials, lc, lcSess, migrating, spred, started, ended>>
-    /\ UNCHANGED lifeVars
+    /\ UNCHANGED <<lifeVars, heldVars>>
 
 \* The probe outran its deadline: scored as failed, then `Action::Abandon`.
 ProbeAbandon ==
@@ -577,11 +615,41 @@ ProbeAbandon ==
     /\ dial' = "none"
     /\ UNCHANGED <<phase, live, watch, pred, target, queue, sess, used, timer,
                    dialTo, misdials, lc, lcSess, migrating, spred, started, ended>>
-    /\ UNCHANGED lifeVars
+    /\ UNCHANGED <<lifeVars, heldVars>>
+
+\* `Reconnect::leave`, then the rest of `hand_over`: the established live session
+\* sends its own GOAWAY and drains as the predecessor with no deadline, its
+\* redirect still watched, and its successor is dialed at once, or after the
+\* backoff when the session is younger than the healthy bar. An older
+\* predecessor still open is cut short.
+Leave ==
+    /\ cut' = IF Open(pred) THEN 1 ELSE cut
+    /\ sess' = [Abort(sess, pred) EXCEPT ![live].sent = TRUE, ![live].watched = watch]
+    /\ pred' = live
+    /\ capped' = FALSE
+    /\ live' = None
+    /\ probe' = "none"
+    /\ phase' = IF sess[live].age >= 1 THEN "start" ELSE "backoff"
+    /\ timer' = [timer EXCEPT !["backoff"] = FALSE, !["handover"] = FALSE]
+    /\ Emit(Append(queue, "Migrating"), live)
+
+\* `Phase::Live` makes a held handover once its session is established and no
+\* predecessor drains, after the GOAWAY and the close.
+HandOver ==
+    /\ queue = <<>>
+    /\ ~PredDue
+    /\ phase = "live"
+    /\ ~EstablishDue
+    /\ ~Goaway(live)
+    /\ sess[live].open
+    /\ requested /\ sess[live].served /\ pred = None
+    /\ requested' = FALSE
+    /\ Leave
+    /\ UNCHANGED <<watch, target, used, dial, dialTo, misdials, established>>
 
 Policy == Pop \/ Retire \/ IdleClose \/ FollowPred \/ Dial \/ Signed \/ SignRefused
           \/ SignExpires \/ Abandon \/ BackoffEnds \/ Establish \/ LiveEnds \/ LiveTimesOut \/ ProbeAsk
-          \/ ProbeSigned \/ ProbeAbandon
+          \/ ProbeSigned \/ ProbeAbandon \/ HandOver
 
 (***************************************************************************)
 (* What `run` reports back to the policy.                                   *)
@@ -611,7 +679,7 @@ Connected ==
                     probe' = IF fallback THEN "wait" ELSE "none"
           ELSE UNCHANGED <<phase, live, watch, queue, probe>>
     /\ UNCHANGED <<pred, target, timer, dialTo, probing, misdials>>
-    /\ UNCHANGED lifeVars
+    /\ UNCHANGED <<lifeVars, heldVars>>
 
 \* A dial failed. Once a session has been established, every
 \* failure retries whatever its error (an unusable address is out of scope);
@@ -632,6 +700,7 @@ Failed ==
                  /\ Emit(Append(queue, "Done"), None)
                  /\ UNCHANGED <<timer, target>>
     /\ UNCHANGED <<watch, probe, sess, used, dialTo, misdials, established>>
+    /\ UNCHANGED heldVars
 
 \* `Reconnect::probed`, and the dial `run` makes of a probe that got through.
 ProbeFails ==
@@ -640,7 +709,7 @@ ProbeFails ==
     /\ probe' = IF phase = "live" /\ probe = "dialing" THEN "wait" ELSE probe
     /\ UNCHANGED <<phase, live, watch, pred, target, queue, sess, used, timer,
                    dial, dialTo, misdials, lc, lcSess, migrating, spred, started, ended>>
-    /\ UNCHANGED lifeVars
+    /\ UNCHANGED <<lifeVars, heldVars>>
 
 ProbeGetsThrough ==
     /\ probing
@@ -653,7 +722,7 @@ ProbeGetsThrough ==
           /\ probe' = "wait"
           /\ probing' = FALSE
           /\ UNCHANGED <<phase, live, pred, queue, sess, timer, dial, dialTo,
-                         lc, lcSess, migrating, spred, started, ended, established>>
+                         lc, lcSess, migrating, spred, started, ended, established, capped>>
        \* The fallback sends its own GOAWAY and drains as the predecessor while
        \* the handshake over the preferred transport is the dial in flight.
        \/ /\ ~Goaway(live)
@@ -662,15 +731,33 @@ ProbeGetsThrough ==
           \* Its watcher moves with it, unless `WaitOut` dropped it.
           /\ sess' = [Abort(sess, pred) EXCEPT ![live].sent = TRUE, ![live].watched = watch]
           /\ pred' = live
+          \* No deadline until the handshake's session is established.
+          /\ capped' = FALSE
           /\ live' = None
           /\ probe' = "none"
           /\ dial' = "handshake"
           /\ dialTo' = sess[live].ep
           /\ Emit(Append(queue, "Migrating"), live)
           \* Only an established session is probed, so the policy already is.
-    /\ UNCHANGED <<watch, target, used, misdials, established>>
+    /\ UNCHANGED <<watch, target, used, misdials, established, requested, cut>>
 
-Caller == Connected \/ Failed \/ ProbeFails \/ ProbeGetsThrough
+\* `Connection::handover`, which `run` passes to `Reconnect::handover` before its
+\* next poll: an established live session with no predecessor draining hands
+\* over now; during a dial, while a predecessor drains, or while the policy has
+\* yet to act on the peer's GOAWAY, the request is held; anything else (no
+\* session nor dial, or the policy done) ignores it.
+HandoverCall ==
+    /\ Calls
+    /\ phase \in {"live", "dialing", "signing"}
+    /\ IF phase = "live" /\ sess[live].served /\ pred = None /\ ~Goaway(live)
+       THEN /\ Leave
+            /\ UNCHANGED requested
+       ELSE /\ ~requested
+            /\ requested' = TRUE
+            /\ UNCHANGED <<phase, live, probe, pred, queue, sess, timer, capped, cut, callerVars>>
+    /\ UNCHANGED <<watch, target, used, dial, dialTo, misdials, established>>
+
+Caller == Connected \/ Failed \/ ProbeFails \/ ProbeGetsThrough \/ HandoverCall
 
 (***************************************************************************)
 (* The peer and the clock.                                                  *)
@@ -690,8 +777,8 @@ PeerClose ==
                                 ![s].by = IF sess[s].closing THEN "drain" ELSE "peer"]
 
 \* The live session passes the healthy bar, its peer accepts its credential, or
-\* the predecessor stops carrying a subscription or fetch. Only the policy reads
-\* any of them, and only there.
+\* its peer's initial announcements land, or the predecessor stops carrying a
+\* subscription or fetch. Only the policy reads any of them, and only there.
 Ages ==
     \/ /\ Open(live) /\ sess[live].age = 0
        /\ sess' = [sess EXCEPT ![live].age = 1]
@@ -699,6 +786,8 @@ Ages ==
        /\ sess' = [sess EXCEPT ![live].accepted = TRUE]
     \/ /\ Open(pred) /\ ~sess[pred].idle
        /\ sess' = [sess EXCEPT ![pred].idle = TRUE]
+    \/ /\ Open(live) /\ ~sess[live].synced
+       /\ sess' = [sess EXCEPT ![live].synced = TRUE]
 
 Tick ==
     \/ /\ (phase \in {"signing", "dialing"} \/ Unanswered) /\ ~timer["dial"]
@@ -707,7 +796,7 @@ Tick ==
     \/ /\ phase = "backoff" /\ ~timer["backoff"]
        /\ timer' = [timer EXCEPT !["backoff"] = TRUE]
        /\ UNCHANGED probe
-    \/ /\ pred # None /\ ~timer["handover"]
+    \/ /\ pred # None /\ capped /\ ~timer["handover"]
        /\ timer' = [timer EXCEPT !["handover"] = TRUE]
        /\ UNCHANGED probe
     \/ /\ phase = "live" /\ probe \in {"signing", "dialing"} /\ ~timer["probe"]
@@ -725,14 +814,14 @@ Peer ==
     /\ UNCHANGED <<phase, live, watch, probe, pred, target, queue, used, timer,
                    dial, dialTo, misdials>>
     /\ CallerSame
-    /\ UNCHANGED lifeVars
+    /\ UNCHANGED <<lifeVars, heldVars>>
 
 Clock ==
     /\ Tick
     /\ UNCHANGED <<phase, live, watch, pred, target, queue, sess, used, dial,
                    dialTo, misdials>>
     /\ CallerSame
-    /\ UNCHANGED lifeVars
+    /\ UNCHANGED <<lifeVars, heldVars>>
 
 \* A finished run, so it is no deadlock.
 Finished ==
@@ -755,11 +844,11 @@ Due(t) ==
     CASE t = "dial" -> timer[t] /\ (phase \in {"signing", "dialing"} \/ Unanswered)
       [] t = "backoff" -> timer[t] /\ phase = "backoff"
       [] t = "probe" -> timer[t] /\ probe \in {"signing", "dialing"}
-      [] t = "handover" -> timer[t] /\ pred # None
+      [] t = "handover" -> timer[t] /\ pred # None /\ capped
 View ==
     <<phase, live, watch, probe, pred, target, queue, [s \in Sessions |-> Seen(s)],
       used, [t \in Timers |-> Due(t)], dial, IF dial = "none" THEN Start ELSE dialTo,
-      misdials, callerVars, established>>
+      misdials, callerVars, established, requested, pred # None /\ capped, cut>>
 
 (***************************************************************************)
 (* Rules. Each is checked where `run` waits, its queue drained, since that *)
@@ -819,6 +908,10 @@ PresenceBalanced ==
 FirstWalkFailsFast ==
     /\ phase = "backoff" => established
     /\ established => \E s \in 1..used : sess[s].served
+
+\* A handover the caller asks for never cuts short a predecessor still open:
+\* it waits for the one draining, so one successor is dialed at a time.
+NoCutPredecessor == cut = 0
 
 \* A dial never goes elsewhere than where a session the policy still holds
 \* was redirected and the policy never acted on it: the peer is leaving, and

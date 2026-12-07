@@ -390,6 +390,7 @@ impl Client {
 				viewers,
 				peer_implementation: start.peer_implementation,
 				datagrams_unrouted: start.datagrams_unrouted,
+				synced: start.synced,
 			},
 		))
 	}
@@ -454,7 +455,7 @@ impl Client {
 				// moq-transport carries no AUTH: a token rides the requests that name it.
 				let auth = self.link(false, true)?;
 				let peer_implementation = setup::PeerImplementation::default();
-				let (protocol, goaway) = ietf::start(ietf::Config {
+				let (protocol, goaway, synced) = ietf::start(ietf::Config {
 					runtime: runtime.clone(),
 					stats: self.stats.clone(),
 					limits: self.limits,
@@ -496,6 +497,7 @@ impl Client {
 						viewers: self.viewers(),
 						peer_implementation,
 						datagrams_unrouted: None,
+						synced,
 					},
 				))))
 			}

@@ -23,10 +23,14 @@ pub type Dials = moq_net::reconnect::Dials<Error>;
 /// One dial of a [`Connection`], waiting for the tokens it presents.
 pub type Dial = moq_net::reconnect::Dial<Error>;
 
-/// Close a predecessor still finishing a handover, aborting it at its deadline.
-async fn close_predecessor(predecessor: Option<(moq_net::Session, kio::clock::Instant)>) -> Result<(), moq_net::Error> {
+/// Close a predecessor still finishing a handover, aborting it at its deadline, if it has one yet.
+async fn close_predecessor(
+	predecessor: Option<(moq_net::Session, Option<kio::clock::Instant>)>,
+) -> Result<(), moq_net::Error> {
 	match predecessor {
-		Some((session, deadline)) => close_by(session, deadline).await,
+		Some((session, Some(deadline))) => close_by(session, deadline).await,
+		// A handover this side started, still waiting for its successor: the close's own bound applies.
+		Some((session, None)) => session.close().await,
 		None => Ok(()),
 	}
 }
@@ -478,7 +482,8 @@ type Predecessor = Box<Draining>;
 /// A session draining after a GOAWAY, which serves again if its replacement drops first.
 struct Draining {
 	session: moq_net::Session,
-	deadline: kio::clock::Instant,
+	/// `None` while a handover this side started waits for its replacement.
+	deadline: Option<kio::clock::Instant>,
 	transport: crate::Transport,
 	/// Its estimates when the GOAWAY arrived, restored if it serves again.
 	frozen: Estimates,
@@ -550,8 +555,14 @@ impl Shared {
 		}
 	}
 
-	/// A session is live and serving.
-	fn connected(&self, session: &moq_net::Session, transport: crate::Transport) {
+	/// A session is live and serving, and `handover` the deadline it armed for a predecessor
+	/// this side left, which had none until now.
+	fn connected(
+		&self,
+		session: &moq_net::Session,
+		transport: crate::Transport,
+		handover: Option<kio::clock::Instant>,
+	) {
 		// Held across the publish: see [`CloseGuard`]. A close that already ran is
 		// honored here rather than leaving this session parked in the final state.
 		let closed = self.closed.lock().unwrap();
@@ -575,6 +586,12 @@ impl Shared {
 				Lifecycle::Offline { predecessor, .. } => predecessor.take(),
 				Lifecycle::Closed(_) => unreachable!("the loop publishes nothing once it ends"),
 			};
+			let mut predecessor = predecessor;
+			if let Some(predecessor) = predecessor.as_mut()
+				&& handover.is_some()
+			{
+				predecessor.deadline = handover;
+			}
 			state.revision += 1;
 			state.connects += 1;
 			state.last_connected = Some(kio::clock::now());
@@ -597,7 +614,7 @@ impl Shared {
 	///
 	/// `frozen` is what the handle last published for the live session, which a predecessor keeps
 	/// to serve on again: once nothing reads its estimates, the session clears them.
-	fn migrating(&self, session: &moq_net::Session, deadline: kio::clock::Instant, frozen: Estimates) {
+	fn migrating(&self, session: &moq_net::Session, deadline: Option<kio::clock::Instant>, frozen: Estimates) {
 		let Ok(mut state) = self.state.write() else {
 			return;
 		};
@@ -1120,6 +1137,8 @@ impl std::future::IntoFuture for Connecting {
 /// last one drops.
 struct Task {
 	handle: Detached,
+	/// How many handovers [`Connection::handover`] asked for, which the loop passes on.
+	handovers: kio::Producer<u64>,
 	/// The loop's resources, which a graceful close retains while its sessions drain.
 	running: std::sync::Weak<Shared>,
 	closed: CloseGuard,
@@ -1227,12 +1246,14 @@ impl Connection {
 
 		let running = std::sync::Arc::new(shared);
 		let task_running = std::sync::Arc::downgrade(&running);
+		let handovers = kio::Producer::<u64>::default();
+		let requested = handovers.consume();
 		let task = Detached::spawn(async move {
 			let shared = &*running;
 			let reconnect = !client.policy.once;
 			// Isolated inside `shared`, so a panic still records a terminal error
 			// instead of closing the channels as if the caller had stopped it.
-			let res = crate::panic::isolate(Self::run(shared, client, policy))
+			let res = crate::panic::isolate(Self::run(shared, client, policy, requested))
 				.await
 				.unwrap_or(Err(Error::Panic));
 			if let Err(err) = res {
@@ -1249,6 +1270,7 @@ impl Connection {
 		Self {
 			task: std::sync::Arc::new(Task {
 				handle: task,
+				handovers,
 				running: task_running,
 				closed,
 				holds: kio::Producer::default(),
@@ -1323,6 +1345,35 @@ impl Connection {
 		Hold { holds }
 	}
 
+	/// Hand the live session over to a successor, such as after renewing the tokens.
+	///
+	/// Returns at once: the successor dials with the latest tokens, or with
+	/// [`Credentials::Dials`](crate::client::Credentials::Dials) asks for them, while the live
+	/// session keeps serving as its predecessor, its routes ranked as draining here and at the
+	/// peer. [`Monitor`] reports [`Phase::Migrating`] and then [`Phase::Connected`], as a GOAWAY
+	/// migration does, and the successor's failed dials report on [`Monitor::failure`] while the
+	/// predecessor serves. Readers move to the successor's routes as they land, on moq-lite-07 and
+	/// newer, which name a broadcast the same on both sessions; on older versions and moq-transport
+	/// each session names it afresh, so a reader stays on the predecessor and ends with it. The
+	/// predecessor closes once it carries nothing and the successor has synced its peer's
+	/// announcements, or at the [handover cap](Handover::handover), counted from the successor's
+	/// connect.
+	///
+	/// During a dial (the first, a reconnect, or a successor), it hands over once that dial's
+	/// session is established, and while a predecessor still drains, once it is gone; repeated
+	/// calls until then make one handover, and any dial that takes the latest tokens meets every
+	/// call made before it. With neither a session nor a dial, as while backing off, the next dial
+	/// takes the latest tokens anyway, so it does nothing, as it does when connecting once. A
+	/// session younger than [`Backoff::healthy`] still leaves at once, but its successor dials
+	/// after the backoff's next delay, so repeated calls cannot spin-dial. Hand over client
+	/// sessions, not relay mesh links, whose peer names this node draining. See
+	/// [`moq_net::Reconnect::handover`].
+	pub fn handover(&self) {
+		if let Ok(mut count) = self.task.handovers.write() {
+			*count += 1;
+		}
+	}
+
 	/// Stop the loop for every clone and drain the live session with an empty-URI
 	/// GOAWAY ("reconnect to me"), until the peer closes it or it carries no
 	/// subscription or fetch ([`moq_net::Session::idle`]) and no [`Hold`] is left,
@@ -1349,7 +1400,12 @@ impl Connection {
 			// by its handover deadline, but no later than this drain's.
 			let predecessor = predecessor
 				.filter(|(predecessor, _)| session.as_ref() != Some(predecessor))
-				.map(|(predecessor, handover)| (predecessor, handover.min(deadline)));
+				.map(|(predecessor, handover)| {
+					(
+						predecessor,
+						Some(handover.map_or(deadline, |handover| handover.min(deadline))),
+					)
+				});
 			let session = async move {
 				let Some(session) = session else {
 					return Ok(());
@@ -1384,8 +1440,8 @@ impl Connection {
 		self,
 		end: impl FnOnce(
 			Option<moq_net::Session>,
-			Option<(moq_net::Session, kio::clock::Instant)>,
-		) -> (F, Option<(moq_net::Session, kio::clock::Instant)>),
+			Option<(moq_net::Session, Option<kio::clock::Instant>)>,
+		) -> (F, Option<(moq_net::Session, Option<kio::clock::Instant>)>),
 	) -> crate::Result<()>
 	where
 		F: Future<Output = Result<(), moq_net::Error>>,
@@ -1408,7 +1464,7 @@ impl Connection {
 		&self,
 	) -> (
 		Option<moq_net::Session>,
-		Option<(moq_net::Session, kio::clock::Instant)>,
+		Option<(moq_net::Session, Option<kio::clock::Instant>)>,
 	) {
 		// Refuse redials and take the sessions under one lock: see [`CloseGuard`].
 		let taken = {
@@ -1448,8 +1504,11 @@ impl Connection {
 		shared: &Shared,
 		mut client: Client,
 		policy: crate::Result<moq_net::Reconnect<crate::connect::Addr, Error>>,
+		handovers: kio::Consumer<u64>,
 	) -> crate::Result<()> {
 		let mut policy = policy?;
+		// The handovers asked for so far, passed on to the policy as each arrives.
+		let mut handed = 0;
 		// The dial in flight, and the address it was asked for. It owns its client, so a
 		// fresh port can replace the loop's between walks.
 		let mut dial: Option<(url::Url, std::pin::Pin<Box<Handshake>>)> = None;
@@ -1469,6 +1528,14 @@ impl Connection {
 		loop {
 			let action = kio::wait(|waiter| {
 				loop {
+					// Several asked for since the last poll make one handover.
+					if let Poll::Ready(Ok(count)) = handovers.poll(waiter, |count| match **count != handed {
+						true => Poll::Ready(**count),
+						false => Poll::Pending,
+					}) {
+						handed = count;
+						policy.handover(kio::clock::now());
+					}
 					if let Some((_, attempt)) = dial.as_mut()
 						&& let Poll::Ready(res) = waiter.poll_future(attempt.as_mut())
 					{
@@ -1550,7 +1617,8 @@ impl Connection {
 				// The policy already counted the timeout; dropping the dial cancels it.
 				Action::Established(session) => {
 					if let Some(transport) = pending.take() {
-						shared.connected(&session, transport);
+						let handover = policy.predecessor().and_then(|(_, deadline)| deadline);
+						shared.connected(&session, transport, handover);
 						forward = Some(Forward::default());
 					}
 				}
@@ -3246,6 +3314,93 @@ mod tests {
 			.unwrap()
 			.unwrap();
 		assert_eq!(g1.start, 1, "the drained session stopped delivering");
+	}
+
+	/// [`Connection::handover`] dials a fresh session while the live one serves: the
+	/// monitor reports Migrating and then Connected on a new session, and a live
+	/// subscription reads every group across the move and past the old session's close.
+	#[tokio::test]
+	async fn a_handover_moves_a_live_subscription_to_a_fresh_session() {
+		kio::clock::host_time(); // real TCP sockets
+		const WAIT: Duration = Duration::from_secs(10);
+		// Long enough that only going idle closes the old session in time.
+		const HANDOVER: Duration = Duration::from_secs(5);
+
+		let origin = crate::origin::spawn();
+		let broadcast = origin.route("cam", moq_net::origin::RouteOptions::default()).unwrap();
+		let track = broadcast.broadcast().create_track("video", timed()).unwrap();
+		let (addr, mut accepted, _task) = serve(origin.clone()).await;
+
+		let subscriber = crate::origin::spawn();
+		let mut config = crate::connect::Config::default();
+		config.goaway.handover = Some((HANDOVER).into());
+		config.backoff.initial = Some((FAST).into());
+		config.backoff.healthy = Some((FAST).into());
+		let client = config
+			.init(Default::default())
+			.unwrap()
+			.with_subscriber(subscriber.clone());
+		let connection = client.connect(url(&format!("tcp://{addr}/"))).await.unwrap();
+		let monitor = connection.monitor();
+		let first = kio::clock::timeout(WAIT, accepted.recv()).await.unwrap().unwrap();
+
+		let cam = kio::clock::timeout(WAIT, subscriber.consume().follow("cam", None).unwrap().available())
+			.await
+			.unwrap()
+			.unwrap()
+			.unwrap();
+		let mut sub = cam.track("video").unwrap().subscribe(None).await.unwrap();
+		let mut live = async || {
+			let key = track.largest().map_or(0, |largest| largest.group + 1);
+			let group = track
+				.append_group(Frame::new(
+					moq_net::Timestamp::from_millis(key).unwrap(),
+					b"live".as_ref(),
+				))
+				.unwrap();
+			group.finish().unwrap();
+			let read = kio::clock::timeout(WAIT, sub.recv_group())
+				.await
+				.expect("the subscription stalled")
+				.expect("the subscription failed")
+				.expect("the subscription ended");
+			assert_eq!(read.start, key, "a group was lost");
+		};
+		live().await;
+
+		outlast_fast().await;
+		let left = kio::clock::now();
+		connection.handover();
+		let mut state = monitor.state();
+		let mut migrated = false;
+		while !matches!(state.phase, Phase::Connected { .. }) || state.connects < 2 {
+			state = kio::clock::timeout(WAIT, monitor.state_changed(state.revision))
+				.await
+				.unwrap()
+				.unwrap();
+			migrated |= matches!(state.phase, Phase::Migrating { .. });
+		}
+		assert!(migrated, "the monitor never reported the migration");
+		let _second = kio::clock::timeout(WAIT, accepted.recv()).await.unwrap().unwrap();
+
+		// Every group arrives while the old session drains, and after it closes.
+		let mut closed = false;
+		for _ in 0..(WAIT.as_millis() / FAST.as_millis()) {
+			live().await;
+			if closed {
+				break;
+			}
+			closed = kio::clock::timeout(FAST, first.closed()).await.is_ok();
+		}
+		assert!(closed, "the old session outlived its handover");
+		// The reader moved to the successor, so the idle predecessor closed well inside its cap.
+		assert!(left.elapsed() < HANDOVER, "the old session closed at its handover cap");
+		assert!(
+			kio::clock::timeout(FAST * 4, accepted.recv()).await.is_err(),
+			"one call handed over twice"
+		);
+		assert!(connection.connected());
+		assert_eq!(monitor.state().connects, 2);
 	}
 
 	/// A subscription to a track `origin` publishes, read through `subscriber`, so the

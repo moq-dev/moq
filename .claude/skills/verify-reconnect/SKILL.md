@@ -13,13 +13,15 @@ description: Model-check client reconnect and GOAWAY handovers (`rs/moq-net/src/
 quest gate just rs tla moq-net/verify/reconnect/Handover.tla
 quest gate just rs tla moq-net/verify/reconnect/Handover.tla -config rs/moq-net/verify/reconnect/RestartHandoff.cfg
 quest gate just rs tla moq-net/verify/reconnect/Handover.tla -config rs/moq-net/verify/reconnect/Dials.cfg
+quest gate just rs tla moq-net/verify/reconnect/Handover.tla -config rs/moq-net/verify/reconnect/Calls.cfg
 ```
 
 | Config | States, time |
 | --- | --- |
-| `Handover.cfg` (default) | about 29M, about 5 minutes |
-| `RestartHandoff.cfg` | about 4.2M, about a minute |
-| `Dials.cfg` | about 4.5M, about a minute |
+| `Handover.cfg` (default) | about 71M, about 15 minutes |
+| `RestartHandoff.cfg` | about 11M, about 2 minutes |
+| `Dials.cfg` | about 11M, about 2 minutes |
+| `Calls.cfg` | about 19M, about 4 minutes |
 
 All pass at the sync commit.
 
@@ -29,7 +31,7 @@ Follow `rs/moq-net/verify/README.md`. Replay on the policy with the helpers in `
 
 ## Coverage
 
-Sync commit: `686f74241399b7ca9d13471a8e973c918915ae81`. Run `git log 686f742413.. -- rs/moq-net/src/reconnect.rs rs/moq-net/src/reconnect/ rs/moq-tokio/src/connection.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function.
+Sync commit: `aa350d49e4f93261bd0479e78f2474e10ac0f918`. Run `git log aa350d49e4.. -- rs/moq-net/src/reconnect.rs rs/moq-net/src/reconnect/ rs/moq-tokio/src/connection.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function.
 
 | Code | Model |
 | --- | --- |
@@ -38,6 +40,7 @@ Sync commit: `686f74241399b7ca9d13471a8e973c918915ae81`. Run `git log 686f742413
 | `rs/moq-net/src/reconnect.rs` `connected`, `fallback`, `failed`, `probed` | `Connected`, `Failed`, `ProbeFails`, `ProbeGetsThrough` |
 | `rs/moq-net/src/reconnect.rs` `end`, `closed`, `done`, `Predecessor` | `EndGoaway`, `EndClosed`, `Done`, `Retire`, `IdleClose` |
 | `rs/moq-net/src/reconnect.rs` `dial`, `signed`, `probe`, `probe_signed`, `poll_answer`, and `walk_failed` and `closed` failing fast with dials until established | `Dial`, `Signed`, `SignRefused`, `SignExpires`, `ProbeAsk`, `ProbeSigned`, `Retries` with `Dials = TRUE` (`Dials.cfg`) |
+| `rs/moq-net/src/reconnect.rs` `handover`, `hand_over`, `leave`, `Predecessor::replaced`, `Predecessor::poll_idle` (gated on the successor's synced announcements) | `HandoverCall`, `HandOver`, `Leave`, `Cap`, `IdleClose`, `requested`, `capped`, the session's `synced`, `NoCutPredecessor` with `Calls = TRUE` (`Calls.cfg`) |
 | `rs/moq-net/src/reconnect.rs` `Restart::Handoff` | `LiveEnds` and `WaitOut` with `Restart = "handoff"` (`RestartHandoff.cfg`) |
 | `rs/moq-net/src/reconnect/redirect.rs` `Redirect::target` | `Refused` and `Endpoints` |
 | `rs/moq-tokio/src/connection.rs` `run`, `Shared::connected`, `migrating`, `retired`, `offline`, `end`; `Connection::stop`, which `close` and `drain` take the live session and predecessor through | `Connected`, `Apply`, `OnEstablished`, `OnMigrating`, `OnRetired`, `OnOffline`, `OnDone`, `spred` |

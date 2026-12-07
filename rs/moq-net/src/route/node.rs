@@ -653,6 +653,17 @@ impl Stream {
 		state.flush(&self.node);
 	}
 
+	/// This side sent the peer GOAWAY: what it gave ranks below everything else, without
+	/// naming the peer draining to the mesh.
+	pub fn leave(&self) {
+		let mut state = self.node.lock();
+		let now = self.now(&state);
+		state.router.clock(now);
+		state.router.leave(self.key);
+		state.note(Some(self.key));
+		state.flush(&self.node);
+	}
+
 	/// The peer turned stale, or was heard again: while stale, what it gave ranks below
 	/// everything else.
 	pub fn stale(&self, stale: bool) {

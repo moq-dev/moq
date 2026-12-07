@@ -263,6 +263,8 @@ export class Connection {
 	readonly #origin = new Signal<Origin.Producer | undefined>(undefined);
 	// The loop serving this handle, set only while enabled with a URL.
 	readonly #loop = new Signal<Reload | undefined>(undefined);
+	// Whether this handle runs its own loop rather than sharing one keyed by URL.
+	readonly #private: boolean;
 	readonly #error = new Signal<Error | undefined>(undefined);
 	readonly #failure = new Signal<Error | undefined>(undefined);
 	#signals: Effect;
@@ -281,6 +283,7 @@ export class Connection {
 		// later changes nothing. A live list is checked as it changes, failing on `error`.
 		const fixed = normalizeVersions({ ...props, versions: Array.isArray(given) ? given : undefined });
 		const isPrivate = refuse(props);
+		this.#private = isPrivate;
 		this.#signals = new Effect();
 		if (props?.tokens instanceof DialsClass) {
 			// One connection answers them: another would sign for this one's dials.
@@ -486,6 +489,31 @@ export class Connection {
 				closing();
 			}
 		}
+	}
+
+	/**
+	 * Move to a fresh session without a gap, as after renewing a credential the live session cannot
+	 * carry: dial a successor, signing fresh tokens through {@link Dials}, while the live session
+	 * serves on as its predecessor. Its routes rank as draining here, and at a peer that hears our
+	 * GOAWAY (moq-lite-04 and newer; the IETF layer sends none), so readers move to the successor's
+	 * as they land. Only moq-lite-07 and newer name a broadcast the same on both sessions; on older
+	 * versions and moq-transport each session names it afresh, so a reader stays on the predecessor
+	 * and ends with it. It closes once it carries nothing and the successor has synced its
+	 * announcements, or once its handover window (`goaway.handover`) passes after the successor
+	 * serves. `status` stays `connected` throughout; a successor's failed dials show on `failure`
+	 * and retry on the backoff while the predecessor serves. A call during a dial hands over once
+	 * that dial's session serves, a call while a predecessor still drains once it is gone, and
+	 * calls coalesce until then; any dial that signs fresh tokens meets every call made before it.
+	 * With neither a session nor a dial under way it does nothing, since the next dial signs fresh
+	 * tokens anyway. A session younger than the backoff's healthy bar is left at once, but its
+	 * successor dials after the backoff's next delay, so repeated calls cannot spin the dials.
+	 *
+	 * @throws On a handle that shares its connection with others, whose subscriptions it would
+	 * end: pass `share: false`, or any option that makes the connection private.
+	 */
+	handover(): void {
+		if (!this.#private) throw new Error("a shared connection cannot hand over; pass share: false");
+		this.#loop.peek()?.handover();
 	}
 
 	/**

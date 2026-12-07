@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `server::Request::link`, the session's `server::Link`.
 
+- `Connection::handover` hands the live session over to a successor dialing with the latest tokens, as after renewing them (after the backoff's next delay for a session younger than `Backoff::healthy`): `Monitor` reports `Migrating` and then `Connected`, and live subscriptions carry over on moq-lite-07 and newer.
+
 ### Deprecated
 
 - `server::Request::remote_addr`, `local_addr`, `server_name`, and `alpn`: read `link().remote`, `link().local`, `link().server_name`, and `link().alpn` instead.

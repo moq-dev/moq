@@ -526,6 +526,70 @@ async fn goaway_drains_routes(version: Version) {
 	.expect("test timed out (likely a route that never drained)");
 }
 
+/// A session's own GOAWAY drains its routes here as the peer's does: a primary that outranks
+/// its standby by preference ranks below it once this side leaves it, so readers move to the
+/// standby rather than holding the session until it closes. The peer sends nothing, so only
+/// the local signal can move the route, and the duplicate check on the peer's GOAWAY is
+/// untouched: the peer may still send its own.
+async fn our_goaway_drains_routes(version: Version) {
+	kio::clock::timeout(TEST_TIMEOUT, async {
+		let publish = || {
+			let origin = produce_origin();
+			let route = origin
+				.route("test", moq_net::origin::RouteOptions::hidden())
+				.expect("create broadcast");
+			route.announce().expect("announce");
+			(origin, route)
+		};
+
+		let sub_origin = produce_origin();
+		let mut announced = sub_origin.consume().routes();
+
+		let (standby_origin, _standby) = publish();
+		let mut opts = MockConnectOptions::new(version);
+		opts.server_publish = Some(standby_origin.consume());
+		opts.client_subscribe = Some(sub_origin.clone().with_priority(moq_net::origin::Priority::new(-1)));
+		let _standby_pair = connect_mock(opts).await;
+		let standby = route_at(&mut announced, |_| true).await.identity().clone();
+
+		let (primary_origin, _primary) = publish();
+		let mut opts = MockConnectOptions::new(version);
+		opts.server_publish = Some(primary_origin.consume());
+		opts.client_subscribe = Some(sub_origin.clone());
+		let MockPair { client, server, .. } = connect_mock(opts).await;
+		route_at(&mut announced, |route| *route.identity() != standby).await;
+
+		client.goaway(Goaway::new()).expect("send goaway");
+		route_at(&mut announced, |route| *route.identity() == standby).await;
+
+		// The peer's own GOAWAY is still its first, not a duplicate that closes the session.
+		server.goaway(Goaway::new()).expect("the peer sends its own");
+		client.draining().recv().await.expect("the peer's goaway");
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		assert!(
+			kio::clock::timeout(Duration::ZERO, client.closed()).await.is_err(),
+			"the peer's GOAWAY read as a duplicate"
+		);
+	})
+	.await
+	.expect("test timed out (likely a route that never drained)");
+}
+
+#[kio::test]
+async fn our_goaway_drains_routes_moq_lite_04() {
+	our_goaway_drains_routes("moq-lite-04".parse().unwrap()).await;
+}
+
+#[kio::test]
+async fn our_goaway_drains_routes_moq_lite_07() {
+	our_goaway_drains_routes("moq-lite-07".parse().unwrap()).await;
+}
+
+#[kio::test]
+async fn our_goaway_drains_routes_moq_transport_18() {
+	our_goaway_drains_routes("moq-transport-18".parse().unwrap()).await;
+}
+
 /// The next route `announced` delivers at `test` that `ready` accepts.
 async fn route_at(
 	announced: &mut moq_net::origin::Routes,

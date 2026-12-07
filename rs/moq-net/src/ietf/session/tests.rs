@@ -28,7 +28,7 @@ async fn announce_interest_waits_for_credit() {
 		let scripted = crate::lite::test_transport::ScriptedSession::new(Vec::new()).without_credit();
 		let log = scripted.log.clone();
 		let session = crate::driver::Transport::new(scripted.clone());
-		let (driver, _goaway) = start(Config {
+		let (driver, _goaway, _) = start(Config {
 			runtime: crate::clock::sim(),
 			stats: Default::default(),
 			session,
@@ -138,7 +138,7 @@ async fn a_namespace_without_a_hop_path_closes_the_session() {
 	let session = crate::lite::test_transport::ScriptedSession::new(namespace_without_hop_path(VERSION).await);
 	let log = session.log.clone();
 
-	let (driver, _goaway) = start(Config {
+	let (driver, _goaway, _) = start(Config {
 		runtime: crate::clock::sim(),
 		stats: Default::default(),
 		session: crate::driver::Transport::new(session.clone()),
@@ -204,7 +204,7 @@ async fn every_permitted_prefix_gets_its_own_subscribe_namespace() {
 	let session = crate::lite::test_transport::SinkSession::gated_bi(gate.consume());
 	let log = session.log.clone();
 
-	let (driver, _goaway) = start(Config {
+	let (driver, _goaway, _) = start(Config {
 		runtime: crate::clock::sim(),
 		stats: Default::default(),
 		session: crate::driver::Transport::new(session.clone()),
@@ -298,7 +298,7 @@ async fn client_on(
 	let log = session.log.clone();
 	let session = crate::driver::Transport::new(session);
 
-	let (driver, _goaway) = start(Config {
+	let (driver, _goaway, _) = start(Config {
 		runtime: crate::clock::sim(),
 		stats: Default::default(),
 		session,
@@ -459,7 +459,7 @@ async fn announce_occurrences(peer_declared: Option<peer::Peer>) -> usize {
 	let session = crate::lite::test_transport::SinkSession::gated_bi(gate.consume());
 	let log = session.log.clone();
 
-	let (driver, _goaway) = start(Config {
+	let (driver, _goaway, _) = start(Config {
 		runtime: crate::clock::sim(),
 		stats: Default::default(),
 		session: crate::driver::Transport::new(session.clone()),
@@ -554,7 +554,7 @@ fn auth_session() -> AuthSession {
 	let log = session.log.clone();
 
 	let handle = crate::auth::Link::ietf();
-	let (driver, goaway) = start(Config {
+	let (driver, goaway, _) = start(Config {
 		runtime: crate::clock::sim(),
 		stats: Default::default(),
 		session: crate::driver::Transport::new(session.clone()),
@@ -619,7 +619,7 @@ async fn our_setup(extensions: crate::setup::Extensions) -> bool {
 
 	let session = crate::lite::test_transport::ScriptedSession::new(Vec::new());
 	let log = session.log.clone();
-	let (driver, _goaway) = start(Config {
+	let (driver, _goaway, _) = start(Config {
 		runtime: crate::clock::sim(),
 		stats: Default::default(),
 		session: crate::driver::Transport::new(session.clone()),
@@ -702,7 +702,7 @@ async fn a_dead_incoming_stream_is_not_fatal(session: crate::lite::test_transpor
 	let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 	let log = session.log.clone();
 
-	let (driver, _goaway) = start(Config {
+	let (driver, _goaway, _) = start(Config {
 		runtime: crate::clock::sim(),
 		stats: Default::default(),
 		session: crate::driver::Transport::new(session.clone()),
@@ -749,7 +749,7 @@ async fn setup_carries_the_authority_and_token() {
 	let session = crate::lite::test_transport::ScriptedSession::new(Vec::new());
 	let log = session.log.clone();
 
-	let (driver, _goaway) = start(Config {
+	let (driver, _goaway, _) = start(Config {
 		runtime: crate::clock::sim(),
 		stats: Default::default(),
 		session: crate::driver::Transport::new(session.clone()),
@@ -1264,7 +1264,7 @@ async fn an_unknown_bidi_type_closes_the_session() {
 			let session =
 				crate::lite::test_transport::ScriptedSession::new(Vec::new()).with_incoming_bidis(vec![payload]);
 			let log = session.log.clone();
-			let (driver, _goaway) = start(Config {
+			let (driver, _goaway, _) = start(Config {
 				runtime: crate::clock::sim(),
 				stats: Default::default(),
 				session: crate::driver::Transport::new(session.clone()),
@@ -1337,7 +1337,7 @@ async fn an_invalid_group_order_closes_the_session() {
 			let session =
 				crate::lite::test_transport::ScriptedSession::new(Vec::new()).with_incoming_bidis(vec![payload]);
 			let log = session.log.clone();
-			let (driver, _goaway) = start(Config {
+			let (driver, _goaway, _) = start(Config {
 				runtime: crate::clock::sim(),
 				stats: Default::default(),
 				session: crate::driver::Transport::new(session.clone()),
@@ -1431,7 +1431,7 @@ async fn a_request_token_that_cannot_be_used_closes_the_session() {
 			let log = session.log.clone();
 			let session = crate::driver::Transport::new(session.clone());
 			let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
-			let (driver, _goaway) = start(Config {
+			let (driver, _goaway, _) = start(Config {
 				runtime: crate::clock::sim(),
 				stats: Default::default(),
 				session,
@@ -1647,7 +1647,7 @@ async fn the_session_closes_before_its_streams_reset() {
 		&[],
 	)]);
 	let log = session.log.clone();
-	let (driver, _goaway) = start(Config {
+	let (driver, _goaway, _) = start(Config {
 		runtime: crate::clock::sim(),
 		stats: Default::default(),
 		session: crate::driver::Transport::new(session.clone()),
@@ -1738,7 +1738,7 @@ async fn serve_bidis(version: Version, client: bool, payloads: Vec<Vec<u8>>) -> 
 	// The peer FINs each stream after its script, so a message it cuts short is malformed.
 	session.close(crate::lite::test_transport::Close::Fin);
 	let log = session.log.clone();
-	let (driver, _goaway) = start(Config {
+	let (driver, _goaway, _) = start(Config {
 		runtime: crate::clock::sim(),
 		stats: Default::default(),
 		session: crate::driver::Transport::new(session.clone()),
