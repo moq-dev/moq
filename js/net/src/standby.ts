@@ -1,0 +1,269 @@
+/**
+ * A track's standby: the evidence that the route a track reads lags another route to the same
+ * broadcast. Mirrors `model::standby` in `rs/moq-net`.
+ *
+ * A front with standbys on keeps, for each read payload track, a metadata subscription on an
+ * alternate route of its identity (see `resume.ts`). Every frame that subscription reports and the
+ * copy the track reads lacks is owed from the moment it was reported; while the track has no copy
+ * to compare, every reported frame is. Once the oldest still owed is older than the readers'
+ * budget, the track lags: the front moves it to the alternate. Comparison is the only evidence,
+ * never silence, so a quiet track is never a dead one, and a frame the copy gave up as stale
+ * (dropped, superseded, or cut) is owed no more: only a frame its readers still wait on ages.
+ *
+ * When neither the standby nor the copy shows progress for its patience, or the standby's feed
+ * ended or never opened, the standby reports quiet, so the front can open a fresh one, on another
+ * alternate if there is one, and doubles its patience.
+ *
+ * @module
+ */
+import { Duration, type Instant, now, sleepUntil } from "@moq/clock";
+import { race } from "@moq/signals";
+import { hooks, NO_MAX_DELAY } from "./internal.ts";
+import type * as Meta from "./meta.ts";
+import type * as track from "./track.ts";
+
+/** The budget a reader asking no max age, or a zero one, gets. */
+export const DEFAULT_BUDGET = Duration.secs(2);
+
+/**
+ * The owed frames reported within this fraction of the budget of each other share an entry, so a
+ * standby reporting frames fast costs a bounded number of entries per budget.
+ */
+const GRANULARITY = 64;
+
+/**
+ * At most this many owed entries are held. Past it, a newer report replaces the newest: the oldest
+ * still age toward the verdict, and the newest still holds what a copy catching up owes last.
+ */
+const MAX_OWED = 256;
+
+/** At most this many of the standby's open groups are read at once, the lowest let go first. */
+const MAX_GROUPS = 8;
+
+/** The most the patience doubles, so it never overflows. */
+const MAX_DOUBLINGS = 16;
+
+/**
+ * The staleness budget a lag is judged against, from the widest max age the readers ask in
+ * milliseconds ({@link NO_MAX_DELAY} for no limit): {@link DEFAULT_BUDGET} for readers asking none
+ * or zero.
+ */
+export function budget(widest: number): Duration {
+	return widest === 0 || widest >= NO_MAX_DELAY ? DEFAULT_BUDGET : Duration.millis(widest);
+}
+
+/** The live edge only, as far back as `budget`: an older frame says nothing of lag. */
+export function live(budget: Duration): track.Subscription {
+	return { ranges: [{ start: { live: { min: null, max: budget } } }] };
+}
+
+/**
+ * What a standby concluded: a frame it reported is still owed past the budget (`lagged`), or
+ * neither route showed progress for the patience, or the standby has no feed (`quiet`).
+ */
+export type Verdict = "lagged" | "quiet";
+
+/**
+ * Frames `first..=last` of `group` the standby reported and the copy lacked, the first of them
+ * reported at `at` and the last at `latest`, within the granularity of `at`.
+ */
+interface Owed {
+	group: bigint;
+	first: number;
+	last: number;
+	at: Instant;
+	latest: Instant;
+}
+
+/** What the standby reported that the copy lacks, against the readers' budget. */
+class Evidence {
+	owed: Owed[] = [];
+	budget: Duration;
+	/** How many frames the standby reported. */
+	reports = 0;
+
+	constructor(budget: Duration) {
+		this.budget = budget;
+	}
+
+	/** When a frame reported at `at` lags. */
+	due(at: Instant): Instant {
+		return at.saturatingAdd(this.budget);
+	}
+
+	/** The standby reported `frame` of `group` at `at`: owed if `copy` lacks it, or if there is no copy. */
+	report(copy: track.Producer | undefined, group: bigint, frame: number, at: Instant): void {
+		this.reports++;
+		if (copy) {
+			const lacking = hooks.cachedOwed(copy, group, frame);
+			if (lacking === undefined || lacking > frame) return;
+		}
+		const window = this.budget.div(GRANULARITY);
+		const last = this.owed.at(-1);
+		if (last && last.group === group && last.last + 1 === frame && at.since(last.at).le(window)) {
+			last.last = frame;
+			last.latest = at;
+			return;
+		}
+		if (this.owed.length >= MAX_OWED) this.owed.pop();
+		this.owed.push({ group, first: frame, last: frame, at, latest: at });
+	}
+
+	/**
+	 * Drop what `copy` no longer owes from the oldest entries. An entry it holds the start of keeps
+	 * the rest as if all reported at its latest report, so a lag is never judged early.
+	 */
+	settle(copy: track.Producer): void {
+		for (;;) {
+			const owed = this.owed[0];
+			if (!owed) return;
+			const lacking = hooks.cachedOwed(copy, owed.group, owed.first);
+			if (lacking !== undefined && lacking <= owed.first) return;
+			if (lacking !== undefined && lacking <= owed.last) {
+				owed.first = lacking;
+				owed.at = owed.latest;
+				return;
+			}
+			this.owed.shift();
+		}
+	}
+}
+
+/** One track's standby; see the module docs. */
+export class Standby {
+	/** The metadata subscription it reads, until it ends, fails, or never opened. */
+	#feed?: Meta.Subscriber;
+	#over: boolean;
+	#evidence: Evidence;
+	/** How many times the patience, starting at the budget, doubled. */
+	#doublings: number;
+	/** When either route last showed progress, the copy's progress then, and the reports seen. */
+	#progress: { at: Instant; copy?: string; reports: number };
+	/** Wakes the judge on a report, a budget change, or the close. */
+	#wake?: () => void;
+	/** The groups of the feed being read. */
+	#open = new Set<Meta.Group>();
+	#closed = false;
+
+	/**
+	 * A standby reading `feed`, a metadata subscription on an alternate's copy of the track
+	 * (undefined while its route is still asked, or when there is none, either leaving it nothing to
+	 * report), against the readers' `budget`, reporting quiet after `patience` doublings of it
+	 * without progress.
+	 */
+	constructor(feed: Meta.Subscriber | undefined, budget: Duration, patience: number) {
+		this.#feed = feed;
+		this.#over = feed === undefined;
+		this.#evidence = new Evidence(budget);
+		this.#doublings = patience;
+		this.#progress = { at: now(), reports: 0 };
+	}
+
+	/** How long it waits for progress before reporting quiet. */
+	#patience(): Duration {
+		return this.#evidence.budget.mul(2 ** Math.min(this.#doublings, MAX_DOUBLINGS));
+	}
+
+	/**
+	 * Resolve with a verdict, comparing what the standby reports with `copy()`, the copy the track
+	 * reads now, under the readers' budget as `budget()` has it. Resolves undefined once closed. A
+	 * frame keeps the time it was first reported when the budget moves. Runs once per standby.
+	 */
+	async verdict(copy: () => track.Producer | undefined, budget: () => Duration): Promise<Verdict | undefined> {
+		const reading = this.#read(copy);
+		try {
+			for (;;) {
+				if (this.#closed) return undefined;
+				const current = budget();
+				if (!current.eq(this.#evidence.budget)) {
+					this.#evidence.budget = current;
+					this.#feed?.update(live(current));
+				}
+				const at = now();
+				const held = copy();
+				if (held) this.#evidence.settle(held);
+				const oldest = this.#evidence.owed[0];
+				const lag = oldest && this.#evidence.due(oldest.at);
+				if (lag?.le(at)) return "lagged";
+				// A standby with no feed sees no progress: it reports quiet, and the front opens a
+				// fresh one, no sooner than the patience it doubles each time.
+				const seen = { copy: held && hooks.cachedProgress(held), reports: this.#evidence.reports };
+				if (!this.#over && (seen.copy !== this.#progress.copy || seen.reports !== this.#progress.reports)) {
+					this.#progress = { at, ...seen };
+				} else if (this.#progress.at.saturatingAdd(this.#patience()).le(at)) {
+					this.#progress.at = at;
+					this.#doublings++;
+					return "quiet";
+				}
+				const quiet = this.#progress.at.saturatingAdd(this.#patience());
+				const deadline = lag ? lag.min(quiet) : quiet;
+				const timer = new AbortController();
+				const woken = new Promise<void>((resolve) => {
+					this.#wake = resolve;
+				});
+				await race([sleepUntil(deadline, { signal: timer.signal }).catch(() => {}), woken]);
+				timer.abort();
+				this.#wake = undefined;
+			}
+		} finally {
+			this.close();
+			void reading;
+		}
+	}
+
+	/**
+	 * Take every header the standby reports, recording each the copy lacks. Each group is read as
+	 * it arrives, the lowest let go once more than {@link MAX_GROUPS} are open.
+	 */
+	async #read(copy: () => track.Producer | undefined): Promise<void> {
+		const feed = this.#feed;
+		if (!feed) return;
+		const open = this.#open;
+		const readers: Promise<void>[] = [];
+		const drain = async (group: Meta.Group) => {
+			try {
+				for (;;) {
+					const header = await group.nextHeader();
+					if (!header || this.#closed) return;
+					this.#evidence.report(copy(), group.start, group.index - 1, now());
+					this.#wake?.();
+				}
+			} catch {
+				// A group the standby's route gave up reports nothing more.
+			} finally {
+				open.delete(group);
+				group.close();
+			}
+		};
+		try {
+			for (;;) {
+				const group = await feed.recvGroup();
+				if (!group || this.#closed) {
+					group?.close();
+					break;
+				}
+				open.add(group);
+				readers.push(drain(group));
+				if (open.size > MAX_GROUPS) {
+					let lowest: Meta.Group | undefined;
+					for (const held of open) if (!lowest || held.start < lowest.start) lowest = held;
+					lowest?.close();
+				}
+			}
+		} catch {
+			// The feed failed: it reports nothing more.
+		}
+		await Promise.all(readers);
+		this.#over = true;
+		this.#wake?.();
+	}
+
+	/** Close the standby's subscription; a pending {@link verdict} resolves undefined. Idempotent. */
+	close(): void {
+		if (this.#closed) return;
+		this.#closed = true;
+		this.#feed?.close();
+		for (const group of this.#open) group.close();
+		this.#wake?.();
+	}
+}

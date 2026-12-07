@@ -2038,6 +2038,13 @@ export class Producer {
 			hooks.startTrack(producer, { ...served, restated: true });
 		};
 		hooks.cachedLargest = (producer, timescale) => producer.#cachedLargest(timescale);
+		hooks.cachedOwed = (producer, key, from) => producer.#owedFrom(key, from);
+		hooks.cachedProgress = (producer) => {
+			const key = producer.#state.latest;
+			const group = key === undefined ? undefined : producer.#cached.get(key)?.group;
+			const committed = group ? hooks.groupFrameCount(group) : 0;
+			return committed > 0 ? `${key}/${committed}` : undefined;
+		};
 		hooks.finishedTimedFrame = (producer, key, id, timescale) => {
 			const group = producer.#cached.get(key)?.group;
 			if (!group || group.closed.peek() !== null) return undefined;
@@ -2983,6 +2990,23 @@ export class Producer {
 			}
 		}
 		return largest;
+	}
+
+	// See `hooks.cachedOwed`. Unlike the Rust `owed_from`, a key below where the feed began is owed
+	// nothing even while a fill waits on it: a standby reports the live edge alone, which a feed
+	// begun past it never asked for.
+	#owedFrom(key: bigint, from: number): number | undefined {
+		if (this.#state.drops.at(key)) return undefined;
+		const entry = this.#cached.get(key);
+		if (entry) {
+			if (entry.group.closed.peek() !== undefined) return undefined;
+			return Math.max(from, hooks.groupFrameCount(entry.group));
+		}
+		const lowest = this.#arrivals.lowest();
+		if (lowest !== undefined && key < lowest) return undefined;
+		// Arrived and since let go, or a gap the live feed gave up on.
+		if (this.#arrivals.covers(key, key + 1n)) return undefined;
+		return from;
 	}
 
 	#advanceLargest(largest: Position | undefined): void {
