@@ -1745,8 +1745,8 @@ int main()
 		report(failure == 2 ? "failed video candidate preserves playback" : "video waits for decoded output");
 	}
 
-	// An audio replacement whose packets moq-audio refuses is dropped, and the current
-	// audio keeps playing.
+	// An audio replacement whose packets moq-audio refuses never takes over, and one that
+	// fails is dropped; the current audio keeps playing through both.
 	{
 		TestRelay relay;
 		reset(relay.Url());
@@ -1779,19 +1779,37 @@ int main()
 			g_candidate = {candidate, false};
 			return true;
 		}));
-		// Each cut opens a group, so each retry starts later than the last.
+		// moq-audio drops each refused packet and reads on, so the candidate neither fails
+		// nor decodes. Each cut opens a group, so each packet starts later than the last.
 		uint64_t bad_us = 1'000'000'000;
+		const int before = g_output_audio;
 		CHECK(publisher.WriteUntil([&] {
 			TestOk(replacement->write_frame(moq::Frame{BAD_OPUS, Micros(bad_us)}), "replacement frame");
 			TestOk(replacement->cut(), "replacement audio cut");
 			bad_us += 20'000;
-			std::lock_guard<std::mutex> lock(g_candidate_mutex);
-			return g_candidate.failed && candidate.expired();
+			return g_output_audio >= before + 3;
 		}));
+		{
+			std::lock_guard<std::mutex> lock(g_candidate_mutex);
+			CHECK(!g_candidate.failed);
+		}
 		{
 			std::lock_guard<std::mutex> lock(ctx->mutex);
 			auto playing = active.lock();
 			CHECK(playing && ctx->connection->audio == playing);
+			auto pending = candidate.lock();
+			CHECK(pending && ctx->connection->pending_audio == pending && !pending->decoding);
+			// A candidate failure, which no publisher input reaches once refused packets are dropped.
+			obs_source_audio out = {};
+			moq::expected<std::optional<moq::AudioRead>> failed =
+				moq::unexpected(moq::Error(moq::Error::kInternal{"candidate failed"}));
+			CHECK(!moq_source_on_audio_read(ctx, ctx->connection, pending, failed, out));
+			CHECK(!ctx->connection->pending_audio);
+			CHECK(ctx->connection->audio == playing);
+		}
+		{
+			std::lock_guard<std::mutex> lock(g_candidate_mutex);
+			CHECK(g_candidate.failed);
 		}
 		const int audio = g_output_audio;
 		CHECK(publisher.WriteUntil([&] { return g_output_audio >= audio + 3; }));
@@ -1800,8 +1818,9 @@ int main()
 	}
 	report("failed audio candidate preserves playback");
 
-	// A packet moq-audio refuses on the active audio track stops only that track; the
-	// pending replacement still takes over without another catalog update.
+	// A packet moq-audio refuses on the active audio track is dropped, and the track plays
+	// on. A failure of the active track stops only that track; the pending replacement still
+	// takes over without another catalog update.
 	{
 		TestRelay relay;
 		reset(relay.Url());
@@ -1824,16 +1843,36 @@ int main()
 			pending = ctx->connection->pending_audio;
 			return pending != nullptr;
 		}));
+		std::shared_ptr<Track> active;
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			active = ctx->connection->audio;
+		}
+		CHECK(active != nullptr);
 		TestOk(publisher.audio->write_frame(moq::Frame{BAD_OPUS, Micros(900'000'000)}), "malformed frame");
 		TestOk(publisher.audio->cut(), "malformed cut");
+		// The track plays on past the dropped packet, from frames after it.
+		const int before = g_output_audio;
+		uint64_t active_us = 900'020'000;
 		CHECK(WaitFor([&] {
-			std::lock_guard<std::mutex> lock(ctx->mutex);
-			return !ctx->connection->audio;
+			TestOk(publisher.audio->write_frame(moq::Frame{{0xfc, 0xff, 0xfe}, Micros(active_us)}),
+			       "active frame");
+			TestOk(publisher.audio->cut(), "active audio cut");
+			active_us += 20'000;
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			return g_output_audio >= before + 3;
 		}));
 		{
 			std::lock_guard<std::mutex> lock(ctx->mutex);
+			CHECK(ctx->connection->audio == active);
+			obs_source_audio out = {};
+			moq::expected<std::optional<moq::AudioRead>> failed =
+				moq::unexpected(moq::Error(moq::Error::kInternal{"track failed"}));
+			CHECK(!moq_source_on_audio_read(ctx, ctx->connection, active, failed, out));
+			CHECK(!ctx->connection->audio);
 			CHECK(ctx->connection->pending_audio == pending);
 		}
+		active.reset();
 		pending.reset();
 		uint64_t timestamp_us = 1'000'000'000;
 		CHECK(WaitFor([&] {
