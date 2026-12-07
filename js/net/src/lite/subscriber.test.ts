@@ -30,7 +30,7 @@ import { concat, Reader, Writer } from "../stream.ts";
 import { everyRange, withMax } from "../subscription.test-util.ts";
 import { Timestamp } from "../time.ts";
 import type { Producer } from "../track.ts";
-import { SEGMENT_BYTES } from "../util/limits.ts";
+import { LIMITS, type Limits, SEGMENT_BYTES } from "../util/limits.ts";
 import { Budget } from "../util/yield.ts";
 import {
 	type Add,
@@ -154,7 +154,12 @@ test("closing the subscriber suppresses probe stream warnings", async () => {
 // Drives a Subscriber's announce stream directly: the harness plays the peer, writing
 // forged announce messages into the stream the subscriber opens. On lite-07 they are the
 // peer's Announce Stream instead, delivered in order as the session does.
-function announceHarness(version: Version, origin = 1n, grant?: Signal<Grant | undefined>) {
+function announceHarness(
+	version: Version,
+	origin = 1n,
+	grant?: Signal<Grant | undefined>,
+	limits: Limits = LIMITS,
+) {
 	const routed = version === Version.DRAFT_07;
 	const reading = Promise.withResolvers<void>();
 	let inbound!: ReadableStreamDefaultController<Uint8Array>;
@@ -191,7 +196,7 @@ function announceHarness(version: Version, origin = 1n, grant?: Signal<Grant | u
 		},
 	} as unknown as WebTransport;
 
-	const subscriber = new Subscriber(quic, version, toHop(origin), undefined, undefined, undefined, grant);
+	const subscriber = new Subscriber(quic, version, toHop(origin), undefined, undefined, undefined, grant, limits);
 
 	const send = async (f: (w: Writer) => Promise<void>) => {
 		const written: Uint8Array[] = [];
@@ -672,6 +677,41 @@ test("a lite-07 unresolved claim outlives another prefix's removal", async () =>
 	// That retired the id, so naming it again is the violation.
 	await end();
 	expect((await sessionEnded())?.closeCode).toBe(SessionCode.ProtocolViolation);
+
+	a.close();
+	subscriber.close();
+});
+
+// A claim is charged the bytes of the path it resolves to, not of the message: a few bytes naming
+// a base past the session's byte budget close the session, and an ended claim gives its bytes back.
+test("a lite-07 claim is charged the bytes of its resolved path", async () => {
+	const v = Version.DRAFT_07;
+	const { subscriber, send, ok, settle, sessionEnded } = announceHarness(v, 1n, undefined, {
+		...LIMITS,
+		announceBytes: 100,
+	});
+	const a = subscriber.routes(Path.from("a"));
+	await settle();
+	await ok();
+
+	const long = Path.from(`a/${"x".repeat(60)}`);
+	const start = (suffix: Path.Valid, pathBase?: { distance: bigint; keep: number }) =>
+		send((w) =>
+			encodeAnnounceBroadcast(
+				w,
+				{ status: "start", suffix, pathBase, identity: Identity.random(), claim: ownClaim(0n) },
+				v,
+			),
+		);
+	const end = (id: bigint) => send((w) => encodeAnnounceBroadcast(w, { status: "endedId", id, lost: false }, v));
+	for (const id of [0n, 1n, 2n]) {
+		await start(long);
+		await end(id);
+	}
+	await start(long);
+	// Keeps both segments of the claim before it and adds one: three bytes on the wire for 64.
+	await expect(start(Path.from("y"), { distance: 1n, keep: 2 })).rejects.toThrow("too many announced path bytes");
+	expect((await sessionEnded())?.closeCode).toBe(SessionCode.TooManyRequests);
 
 	a.close();
 	subscriber.close();
