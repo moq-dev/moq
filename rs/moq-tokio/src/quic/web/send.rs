@@ -494,8 +494,6 @@ impl From<crate::quic::driver::send::Error> for Error {
 				}
 			}
 			crate::quic::driver::send::Error::Connection(e) => Error::Session(e.into()),
-			// Only datagrams fail otherwise, and they report a session error.
-			e => Error::Session(e.into()),
 		}
 	}
 }

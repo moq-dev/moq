@@ -16,8 +16,8 @@ checks a connection path against a token's claims exactly as `moq auth serve`
 does. A grant can label its session's stats independently of its authorization
 root. Tokens are interchangeable with the Rust side. Grants and claims are
 `Prefix` sets (from `@moq/net/prefix`, re-exported): `foo` covers `foo`
-and everything beneath it, and the empty prefix is everything. `Key.sign` and
-the CLI refuse a wildcard such as `foo/**` or `*`. A token, key scope, or grant
+and everything beneath it, and the empty prefix is everything. `Key.sign`
+refuses a wildcard such as `foo/**` or `*`. A token, key scope, or grant
 spells each prefix as the subtree pattern releases before 0.22 read, `foo/**`
 or `**`, and reads that spelling back as the prefix. A claim or grant role is
 an `Access`: its prefix array, or `{ path, rate }` with a bitrate cap. A
@@ -31,9 +31,9 @@ paths only.
 
 ```bash
 bun add @moq/auth
-bunx @moq/auth generate --out root.jwk
-bunx @moq/auth sign --key root.jwk --root "rooms/123" --publish alice
 ```
+
+For keys and tokens from a shell, use the [`moq` CLI](/bin/cli)'s `moq auth generate`, `sign`, and `verify`.
 
 Mint tokens on a server, never in the browser, and prefer asymmetric keys so
 the relay holds only the public half. Example:

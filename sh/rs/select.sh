@@ -85,6 +85,8 @@ select_packages() {
         sed -n 's/ library$//p' <<<"$readers"
         # The gate's Send-depth proof of moq-net's session driver is this script.
         sed -n 's|^sh/rs/send-depth\.sh$|moq-net|p' "$list"
+        # So is its proof that kuic's receive loop drops no decoded frame whole.
+        sed -n 's|^sh/rs/frame-drop\.sh$|kuic|p' "$list"
         # The gate compiles the C fixtures and doc samples against libmoq's header.
         sed -nE 's#^(sh/rs/c-tests\.sh|doc/lib/c/.*|doc/lib/samples\.sh)$#libmoq#p' "$list"
         jq -r --rawfile list "$list" '
@@ -215,6 +217,19 @@ has_benches_or_examples() {
         )'
 }
 
+# Prints `true` when any selected crate in $1 (or any non-fuzz crate under ALL)
+# has a library target, else `false`. `cargo clippy --lib` fails on a selection
+# of bin-only crates, such as moq-cli, rather than skipping them.
+has_lib() {
+    cargo metadata --locked --format-version 1 --no-deps | jq -r --arg names "$1" --arg all "$packages" '
+        ($names | split(" ") | map(select(. != ""))) as $want
+        | any(
+            .packages[];
+            (if $all == "ALL" then (.name | endswith("-fuzz") | not) else (.name as $n | $want | index($n) != null) end)
+            and any(.targets[]; .kind // [] | any(. == "lib" or . == "rlib" or . == "dylib" or . == "cdylib" or . == "staticlib" or . == "proc-macro"))
+        )'
+}
+
 case "$packages" in
     "")
         echo "rs: no crates affected; skipping."
@@ -298,6 +313,12 @@ case "$action" in
         if [[ "$fail" -eq 0 ]] && wants moq-net; then just rs no-async || fail=1; fi
         # moq-net's `fuzz` module without the `test-support` other builds unify in.
         if [[ "$fail" -eq 0 ]] && wants moq-net; then just rs net-fuzz || fail=1; fi
+        # kuic's receive loop drops no decoded `Frame` outside unwinding, a MIR
+        # property that its dependencies can change too (a field gaining drop glue).
+        # Matched as a whole name, since `wants` takes `kuic-sock` for kuic.
+        if [[ "$fail" -eq 0 && "$action" == lint ]] && [[ "$packages" == ALL || " $names" == *" kuic "* ]]; then
+            just rs frame-drop || fail=1
+        fi
         # Every C caller still matches libmoq's generated header. rs/libmoq/build.rs
         # generates moq.h from rs/libmoq/src alone, so transitive upstream edits
         # cannot alter the header (and `test rs` still compiles libmoq against them).
@@ -394,9 +415,11 @@ case "$action" in
         # moq-cli anyway.
         features=()
         if wants moq-cli; then features+=(moq-cli/play moq-cli/capture moq-cli/pipewire moq-cli/pulseaudio); fi
-        # `--all-targets` skips a target whose required features are off, such
-        # as moq-boy's binary without `openh264`, so turn those on for the
-        # selected crates, as the test build does. moq-gst is never built here.
+        # Cargo skips a target whose required features are off, such as moq-boy's
+        # binary without `openh264`, so turn those on for the selected crates,
+        # as the test build does. They also compile the library code behind
+        # them, which cross-lint.sh must reach even when only a test or bench
+        # needs the feature. moq-gst is never built here.
         building=$(tr ' ' '\n' <<<"$names" | grep -vx moq-gst | tr '\n' ' ' || true)
         required=$(
             set -e
@@ -407,6 +430,12 @@ case "$action" in
         done
         if ((${#features[@]})); then flags+=(--features "${features[*]}"); fi
         if [[ "$action" == cross ]]; then
+            # cross-lint.sh adds the bin and example targets.
+            has_lib=$(
+                set -e
+                has_lib "$building"
+            )
+            if [[ "$has_lib" == true ]]; then flags+=(--lib); fi
             sh/rs/cross-lint.sh "${flags[@]}"
         else
             cargo check --locked "${flags[@]}" --all-targets

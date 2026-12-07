@@ -48,9 +48,10 @@ Guidance:
   every destination kind. Decided 2026-11-15 (maintainer, /quest-complete):
   ✅ (a) a plain value type with no I/O in moq-net, which moq-webrtc and
   moq-rtmp both already depend on, each crate checking it at connect time.
-  A host passes it through moq-webrtc's `#[non_exhaustive]` `client::Config`
-  and moq-rtmp's `#[non_exhaustive]` `Connect`, so neither needs a second
-  break (rejected: (b) moq-tokio, beside its own dial dispatch, though
+  A host passes it through moq-rtmp's `#[non_exhaustive]` `Connect`, and
+  through a `client::Config` that moq-webrtc's `Client::new` takes again
+  (the empty one was deleted before `0.22.0`, decided 2026-12-04, so adding
+  it back is a break) (rejected: (b) moq-tokio, beside its own dial dispatch, though
   moq-rtmp uses moq-tokio only as a dev-dependency; (c) a crate of its own).
   A value the host builds, not a callback, per the root `AGENTS.md`.
 - A refusal is terminal for that URL, and its error is distinct from a

@@ -21,7 +21,7 @@ const input: {
 
 const versions: Record<string, Version> = {
 	"moq-lite-06": Version.DRAFT_06,
-	"moq-lite-07-wip": Version.DRAFT_07,
+	"moq-lite-07": Version.DRAFT_07,
 };
 const version = versions[input.version];
 assert(version !== undefined, `unknown version ${input.version}`);

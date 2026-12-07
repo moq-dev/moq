@@ -32,11 +32,12 @@ use crate::{
 		FixedLengthConnectionIdParser, Header, InitialHeader, InitialPacket, LongType, Packet, PacketNumber,
 		PartialDecode, SpaceId,
 	},
+	path::Id as PathId,
 	range_set::ArrayRangeSet,
 	server,
 	shared::{
 		ConnectionEvent, ConnectionEventInner, ConnectionId, DatagramConnectionEvent, EcnCodepoint, EndpointEvent,
-		EndpointEventInner,
+		EndpointEventInner, OtherEvent, PathDatagram,
 	},
 	token::{ResetToken, Token, TokenPayload},
 	transport,
@@ -54,9 +55,9 @@ use bandwidth_probe::BandwidthProbe;
 mod cid_state;
 use cid_state::CidState;
 
-mod datagrams;
-use datagrams::DatagramState;
-pub use datagrams::Datagrams;
+pub(crate) mod datagram;
+use datagram::DatagramState;
+pub use datagram::Datagrams;
 
 mod keep_alive;
 
@@ -117,7 +118,7 @@ pub(crate) use streams::{StreamsState, recv, send};
 mod timer;
 
 pub(crate) mod waits;
-use crate::congestion::{self, Controller};
+use crate::congestion;
 use timer::{Timer, TimerTable};
 
 /// Protocol state and logic for a single QUIC connection
@@ -133,8 +134,8 @@ use timer::{Timer, TimerTable};
 /// - B. Handlers for incoming events from the network or system, named `handle_*`.
 /// - C. State machine mutators, for incoming commands from the application. For convenience we
 ///   refer to this as "performing I/O" below, however as per the design of this library none of the
-///   functions actually perform system-level I/O. For example, [`read`](recv::Stream::read),
-///   but also things like [`reset`](send::Stream::reset).
+///   functions actually perform system-level I/O. Examples include releasing a [receive lease](recv::Stream::release)
+///   and [resetting a send stream](send::Stream::reset).
 /// - D. Polling functions for outgoing events or actions for the caller to
 ///   take, named `poll_*`.
 ///
@@ -1326,9 +1327,13 @@ impl<R: Route> Conn<R> {
 		self.app_limited =
 			rate_blocked || (space_idx == spaces.len() && !send_blocked && !self.streams.send_window_full());
 		if self.app_limited {
-			self.path.congestion.on_app_limited(self.path.in_flight.bytes);
+			self.path
+				.congestion
+				.on_app_limited(self.path.in_flight.bytes, &mut self.path.delivery);
 		} else if probe_filled {
-			self.path.congestion.on_probe_filled(self.path.in_flight.bytes);
+			self.path
+				.congestion
+				.on_probe_filled(self.path.in_flight.bytes, &mut self.path.delivery);
 		}
 
 		if cwnd_blocked {
@@ -1583,7 +1588,21 @@ impl<R: Route> Conn<R> {
 				}
 				self.observe_waits(now);
 			}
-			NewIdentifiers(ids, now) => {
+			Other(event) => self.handle_other(*event),
+		}
+	}
+
+	/// Handle an event besides a datagram on path 0, out of line, as it is rare
+	#[cold]
+	#[inline(never)]
+	fn handle_other(&mut self, event: OtherEvent) {
+		match event {
+			OtherEvent::NewIdentifiers(path, ids, now) => {
+				// This connection asks for path 0's alone
+				debug_assert_eq!(path, PathId::ZERO, "identifiers for a path never asked for");
+				if path != PathId::ZERO {
+					return;
+				}
 				self.local_cid_state.new_cids(&ids, now);
 				ids.into_iter().rev().for_each(|frame| {
 					self.spaces[SpaceId::Data].pending.new_cids.push(frame);
@@ -1592,6 +1611,11 @@ impl<R: Route> Conn<R> {
 				if self.timers.get(Timer::PushNewCid).is_none_or(|x| x <= now) {
 					self.reset_cid_retirement();
 				}
+			}
+			// This connection asks for no other path's connection IDs, so the endpoint routes it
+			// none of their datagrams
+			OtherEvent::PathDatagram(PathDatagram { path, .. }) => {
+				debug_assert!(false, "datagram for {path:?}, which this connection never opened");
 			}
 		}
 	}
@@ -1657,8 +1681,11 @@ impl<R: Route> Conn<R> {
 							"push a new cid to peer RETIRE_PRIOR_TO field {}",
 							self.local_cid_state.retire_prior_to()
 						);
-						self.endpoint_events
-							.push_back(EndpointEventInner::NeedIdentifiers(now, num_new_cid));
+						self.endpoint_events.push_back(EndpointEventInner::NeedIdentifiers(
+							PathId::ZERO,
+							now,
+							num_new_cid,
+						));
 					}
 				}
 				Timer::MaxAckDelay => {
@@ -1836,8 +1863,13 @@ impl<R: Route> Conn<R> {
 		self.path.rtt.get()
 	}
 
-	pub fn congestion_state(&self) -> &dyn Controller {
+	#[cfg(test)]
+	pub fn congestion_state(&self) -> &dyn congestion::Controller {
 		self.path.congestion.as_ref()
+	}
+
+	pub fn bandwidth_probes(&self) -> bool {
+		self.path.congestion.probes()
 	}
 
 	pub fn set_probe_target(&mut self, bytes_per_second: u64) {
@@ -1901,8 +1933,9 @@ impl<R: Route> Conn<R> {
 		std::num::NonZeroU64::new(self.streams.receive_window()).expect("receive windows are non-zero limits")
 	}
 
-	pub fn stream_receive_window(&self) -> u64 {
-		self.streams.peak_stream_receive_window()
+	pub fn stream_receive_window(&self) -> std::num::NonZeroU64 {
+		std::num::NonZeroU64::new(self.streams.peak_stream_receive_window())
+			.expect("stream receive windows are non-zero limits")
 	}
 
 	pub fn probes(&self) -> bool {
@@ -2087,13 +2120,10 @@ impl<R: Route> Conn<R> {
 		self.detect_lost_packets(now, space, true);
 
 		// After the RTT update and loss detection, as RFC 9002's OnAckReceived orders it.
-		self.path.congestion.on_ack(congestion::Ack {
-			now,
-			packets: &acked,
-			in_flight: self.path.in_flight.bytes,
-			app_limited: self.app_limited,
-			rtt: self.path.rtt.get(),
-		});
+		let mut event = congestion::Ack::new(now, &acked, self.path.in_flight.bytes, self.path.rtt.get());
+		event.app_limited = self.app_limited;
+		self.path.delivery.on_ack(&event);
+		self.path.congestion.on_ack(event, &mut self.path.delivery);
 		self.acked = acked;
 
 		if self.peer_completed_address_validation() {
@@ -2198,10 +2228,9 @@ impl<R: Route> Conn<R> {
 			Ok(true) if self.path.challenge.is_some() => {}
 			Ok(true) => {
 				self.stats.path.congestion_events += 1;
-				self.path.congestion.on_ce(congestion::Ce {
-					now,
-					sent: self.spaces[space].largest_acked_packet_sent,
-				});
+				self.path
+					.congestion
+					.on_ce(congestion::Ce::new(now, self.spaces[space].largest_acked_packet_sent));
 			}
 		}
 	}
@@ -2219,11 +2248,10 @@ impl<R: Route> Conn<R> {
 		let acked = info
 			.congestion
 			.filter(|_| self.path.challenge.is_none() && info.path_generation == self.path.generation())
-			.map(|packet| congestion::Acked {
-				sent: info.time_sent,
-				bytes: info.size,
-				packet,
-				received,
+			.map(|packet| {
+				let mut acked = congestion::Acked::new(info.time_sent, info.size, packet);
+				acked.received = received;
+				acked
 			});
 
 		// Update state for confirmed delivery of frames
@@ -2476,11 +2504,7 @@ impl<R: Route> Conn<R> {
 					.congestion
 					.filter(|_| self.path.challenge.is_none() && info.path_generation == generation);
 				if let Some(state) = state {
-					lost.push(congestion::Lost {
-						sent: info.time_sent,
-						bytes: info.size,
-						packet: state,
-					});
+					lost.push(congestion::Lost::new(info.time_sent, info.size, state));
 				}
 				self.qlog
 					.emit_packet_lost(packet, &info, loss_delay, pn_space, now, self.orig_rem_cid);
@@ -2527,12 +2551,10 @@ impl<R: Route> Conn<R> {
 			// Don't apply congestion penalty for lost ack-only packets
 			if !lost.is_empty() {
 				self.stats.path.congestion_events += 1;
-				self.path.congestion.on_loss(congestion::Loss {
-					now,
-					packets: &lost,
-					in_flight: self.path.in_flight.bytes,
-					persistent: in_persistent_congestion,
-				});
+				let mut event = congestion::Loss::new(now, &lost, self.path.in_flight.bytes);
+				event.persistent = in_persistent_congestion;
+				self.path.delivery.on_loss(&event);
+				self.path.congestion.on_loss(event, &self.path.delivery);
 			}
 		}
 
@@ -2975,8 +2997,8 @@ impl<R: Route> Conn<R> {
 			.map_err(|_| TransportError::INTERNAL_ERROR("too many gaps in crypto stream buffer"))?;
 
 		while let Some(chunk) = space.crypto_stream.read(usize::MAX) {
-			trace!("consumed {} CRYPTO bytes", chunk.bytes.len());
-			if self.crypto.read_handshake(&chunk.bytes)? {
+			trace!("consumed {} CRYPTO bytes", chunk.len());
+			if self.crypto.read_handshake(&chunk)? {
 				self.streams.waits.handshake_data();
 			}
 		}
@@ -3417,13 +3439,11 @@ impl<R: Route> Conn<R> {
 				if let Some(info) = space.sent_packets.remove(0)
 					&& let Some(acked) = self.on_packet_acked(info, None)
 				{
-					self.path.congestion.on_ack(congestion::Ack {
-						now,
-						packets: &[acked],
-						in_flight: self.path.in_flight.bytes,
-						app_limited: self.app_limited,
-						rtt: self.path.rtt.get(),
-					});
+					let acked = [acked];
+					let mut event = congestion::Ack::new(now, &acked, self.path.in_flight.bytes, self.path.rtt.get());
+					event.app_limited = self.app_limited;
+					self.path.delivery.on_ack(&event);
+					self.path.congestion.on_ack(event, &mut self.path.delivery);
 				};
 
 				self.discard_space(now, SpaceId::Initial); // Make sure we clean up after any retransmitted Initials
@@ -3485,8 +3505,11 @@ impl<R: Route> Conn<R> {
 					})?;
 
 					if let Some(token) = params.stateless_reset_token {
-						self.endpoint_events
-							.push_back(EndpointEventInner::ResetToken(self.path.remote, token));
+						self.endpoint_events.push_back(EndpointEventInner::ResetToken(
+							PathId::ZERO,
+							self.path.remote,
+							token,
+						));
 					}
 					self.handle_peer_params(params)?;
 					self.issue_first_cids(now);
@@ -3807,6 +3830,7 @@ impl<R: Route> Conn<R> {
 						.local_cid_state
 						.on_cid_retirement(sequence, self.peer_params.issue_cids_limit())?;
 					self.endpoint_events.push_back(EndpointEventInner::RetireConnectionId(
+						PathId::ZERO,
 						now,
 						sequence,
 						allow_more_cids,
@@ -3947,18 +3971,17 @@ impl<R: Route> Conn<R> {
 					trace!("handshake confirmed");
 				}
 				// `frame::Iter` refuses RFC 10069's frames without multipath, which nothing
-				// negotiates yet
-				Frame::PathAck(_)
-				| Frame::PathAbandon(_)
+				// negotiates yet. PATH_ACK needs dropping, so its arm moves it out rather than
+				// matching it (see `Frame`).
+				Frame::PathAck(ack) => return Err(multipath_frame(ack.ty())),
+				Frame::PathAbandon(_)
 				| Frame::PathStatus(_)
 				| Frame::MaxPathId(_)
 				| Frame::PathsBlocked(_)
 				| Frame::PathCidsBlocked { .. }
 				| Frame::NewConnectionId(NewConnectionId { path: Some(_), .. })
 				| Frame::RetireConnectionId(frame::RetireConnectionId { path: Some(_), .. }) => {
-					let mut err = TransportError::PROTOCOL_VIOLATION("multipath frame without multipath");
-					err.frame = Some(frame.ty());
-					return Err(err);
+					return Err(multipath_frame(frame.ty()));
 				}
 			}
 		}
@@ -4126,8 +4149,11 @@ impl<R: Route> Conn<R> {
 	}
 
 	fn set_reset_token(&mut self, reset_token: ResetToken) {
-		self.endpoint_events
-			.push_back(EndpointEventInner::ResetToken(self.path.remote, reset_token));
+		self.endpoint_events.push_back(EndpointEventInner::ResetToken(
+			PathId::ZERO,
+			self.path.remote,
+			reset_token,
+		));
 		self.peer_params.stateless_reset_token = Some(reset_token);
 	}
 
@@ -4146,7 +4172,7 @@ impl<R: Route> Conn<R> {
 			n -= 1;
 		}
 		self.endpoint_events
-			.push_back(EndpointEventInner::NeedIdentifiers(now, n));
+			.push_back(EndpointEventInner::NeedIdentifiers(PathId::ZERO, now, n));
 	}
 
 	fn populate_packet(
@@ -4811,7 +4837,7 @@ impl<R: Route> Conn<R> {
 	pub(crate) fn rotate_local_cid(&mut self, v: u64, now: Instant) {
 		let n = self.local_cid_state.assign_retire_seq(v);
 		self.endpoint_events
-			.push_back(EndpointEventInner::NeedIdentifiers(now, n));
+			.push_back(EndpointEventInner::NeedIdentifiers(PathId::ZERO, now, n));
 	}
 
 	#[cfg(test)]
@@ -5272,6 +5298,17 @@ fn min_packet_space(space: SpaceId) -> usize {
 	}
 }
 
+/// The error for a frame of `ty`, one of RFC 10069's, on a connection without multipath
+///
+/// Out of line: `frame::Iter` already refuses these frames, so `process_payload` never builds it.
+#[cold]
+#[inline(never)]
+fn multipath_frame(ty: frame::FrameType) -> TransportError {
+	let mut err = TransportError::PROTOCOL_VIOLATION("multipath frame without multipath");
+	err.frame = Some(ty);
+	err
+}
+
 /// Largest amount of space that could be occupied by a Handshake packet's header
 ///
 /// Excludes packet-type-specific fields such as packet number or Initial token
@@ -5433,7 +5470,7 @@ mod tests {
 			assert_eq!(packet.header_data.len(), 40 + token_len);
 			keys.packet
 				.remote
-				.decrypt(0, &packet.header_data, &mut packet.payload)
+				.decrypt(crate::path::Id::ZERO, 0, &packet.header_data, &mut packet.payload)
 				.unwrap();
 			let mut frames = frame::Iter::new(packet.payload.freeze(), false)
 				.unwrap()

@@ -37,4 +37,10 @@ forbid "em dashes are forbidden; replace them with plain punctuation (UI placeho
 forbid "#[doc(hidden)] is forbidden; make the item private, delete it, or document it." \
     -E 'doc[[:space:]]*\([^)]*hidden' -- '*.rs'
 
+# env! bakes the checkout's absolute path into the build, so every new worktree
+# misses mbx's cache for that target. Read it at run time instead. Lines with
+# include! stay allowed: a compile_fail doctest needs the path at compile time.
+forbid 'env!("CARGO_MANIFEST_DIR") bakes the checkout path into the build; read it at run time with std::env::var_os("CARGO_MANIFEST_DIR"), which cargo and nextest set for tests.' \
+    -E -e 'env![[:space:]]*\([[:space:]]*"CARGO_MANIFEST_DIR"' --and --not -e 'include!' -- 'rs/*.rs'
+
 exit "$failed"

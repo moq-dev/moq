@@ -10,7 +10,7 @@ Non-goals: changing `moq-lite` wire formats or breaking public `@moq/net` APIs.
 
 Split out of [moq-dev/moq#10178](https://github.com/moq-dev/moq/pull/10178), tracked in [moq-dev/moq#10299](https://github.com/moq-dev/moq/issues/10299) (imported into `m3` 2026-12-02 per maintainer rule that every open issue has a quest).
 
-`js/net/src/publisher_accounting.test.ts` currently pins 4 `known` divergences (`unreported` origin-front not-found gaps, evicted groups omitted locally or waiting until finish on relays, and `time in evicted` omitted on direct/cold relays or asked from `0` on warmed relays), and `Producer.#departed` (`js/net/src/track.ts`) does not yet drive publisher not-found gap accounting or `SourceStart::Named`.
+`js/net/src/publisher_accounting.test.ts` currently pins 2 `known` divergences (evicted groups omitted locally or waiting until finish on relays, and `time in evicted` omitted on direct/cold relays or asked from `0` on warmed relays; [moq-dev/moq#10496](https://github.com/moq-dev/moq/pull/10496) fixed the origin-front not-found gaps), and `Producer.#departed` (`js/net/src/track.ts`) does not yet drive publisher not-found gap accounting or `SourceStart::Named`.
 
 Steps:
 - Port Rust's departed-group gap accounting and `SourceStart::Named` behavior into `js/net/src/track.ts` and `js/net/src/lite/publisher.ts` (picking up any additional cases landed by `moq-net-publisher-accounting`).

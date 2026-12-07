@@ -206,25 +206,18 @@ impl Conn {
 /// done.
 type Credit = Arc<Opened>;
 
-/// The streams one side has open toward its peer in one direction.
-#[derive(Default)]
-struct Open {
-	count: usize,
-}
-
-/// Counted in an open-stream total until dropped.
-struct Opened(kio::Shared<Open>);
+/// Counted in the streams one side has open toward its peer in one direction until dropped.
+struct Opened(kio::Shared<usize>);
 
 impl Drop for Opened {
 	fn drop(&mut self) {
-		let mut open = self.0.lock();
-		open.count -= 1;
+		*self.0.lock() -= 1;
 	}
 }
 
 /// Take one stream credit of `max` from `open`, pending until the peer is done with one.
 fn poll_credit(
-	open: &kio::Shared<Open>,
+	open: &kio::Shared<usize>,
 	max: Option<usize>,
 	close: &Close,
 	waiter: &kio::Waiter,
@@ -235,14 +228,14 @@ fn poll_credit(
 	// Check the close first, so a credit granted before it is still taken below.
 	let closed = poll_close(close, waiter);
 	let Poll::Ready(mut taken) = open.poll(waiter, |open| {
-		if open.count < max {
+		if **open < max {
 			return Poll::Ready(());
 		}
 		Poll::Pending
 	}) else {
 		return closed.map(Err);
 	};
-	taken.count += 1;
+	*taken += 1;
 	Poll::Ready(Ok(Some(Arc::new(Opened(open.clone())))))
 }
 
@@ -250,10 +243,10 @@ fn poll_credit(
 struct Incoming {
 	uni: kio::Queue<RecvStream>,
 	/// The uni streams toward this side still open, against [`Config::max_concurrent_uni_streams`].
-	uni_open: kio::Shared<Open>,
+	uni_open: kio::Shared<usize>,
 	bi: kio::Queue<(SendStream, RecvStream)>,
 	/// The bidi streams toward this side still open, against [`Config::max_concurrent_bi_streams`].
-	bi_open: kio::Shared<Open>,
+	bi_open: kio::Shared<usize>,
 	datagrams: kio::Queue<Bytes>,
 }
 
@@ -386,7 +379,7 @@ impl Held {
 	/// under [`Config::max_concurrent_uni_streams`] and [`Config::max_concurrent_bi_streams`].
 	pub(crate) fn streams(&self) -> usize {
 		let incoming = &self.conn.incoming[self.local];
-		incoming.uni_open.read().count + incoming.bi_open.read().count
+		*incoming.uni_open.read() + *incoming.bi_open.read()
 	}
 }
 
@@ -550,15 +543,10 @@ impl Channel {
 		(lands > kio::clock::now()).then_some(lands)
 	}
 
-	/// Close with a reset or stop code and drop what is queued. An earlier end stands,
-	/// unless it was a finish the reader has not fully read.
-	fn abort(&mut self, end: End) {
-		self.abort_at(0, end);
-	}
-
-	/// [`Self::abort`], but keep the bytes before `offset` queued for the reader, unless a
-	/// stop already said it reads no more.
-	fn abort_at(&mut self, offset: u64, end: End) {
+	/// Close with a reset or stop code and drop what is queued, but the bytes before `offset`
+	/// unless a stop already said the reader reads no more. An earlier end stands, unless it
+	/// was a finish the reader has not fully read.
+	fn abort(&mut self, offset: u64, end: End) {
 		if self.end.is_none() || !self.messages.is_empty() {
 			self.end = Some(end);
 		}
@@ -719,7 +707,7 @@ impl poll::SendStream for SendStream {
 		// close is checked under the channel lock so a concurrent close can't land between.
 		let mut channel = self.channel.lock();
 		if closed(&self.close).is_none() {
-			channel.abort_at(*offset, End::Reset(code));
+			channel.abort(*offset, End::Reset(code));
 		}
 		drop(channel);
 		self.credit = None;
@@ -758,13 +746,6 @@ pub struct Chunks {
 	credit: Option<Credit>,
 	/// Armed while the next message or the finish is still in flight.
 	landing: Option<Pin<Box<kio::clock::Sleep>>>,
-}
-
-impl Chunks {
-	/// Let go of this stream's credit, returned to its writer's side once both halves have.
-	fn release(&mut self) {
-		self.credit = None;
-	}
 }
 
 impl poll::Chunks for Chunks {
@@ -825,7 +806,7 @@ impl poll::Chunks for Chunks {
 				channel.finished = None;
 			}
 			drop(channel);
-			self.release();
+			self.credit = None;
 			return Poll::Ready(match end {
 				End::Fin => Ok(None),
 				End::Reset(code) => Err(Error::Reset(code)),
@@ -850,10 +831,10 @@ impl poll::Chunks for Chunks {
 		// as in `reset`.
 		let mut channel = self.channel.lock();
 		if closed(&self.close).is_none() {
-			channel.abort(End::Stop(code));
+			channel.abort(0, End::Stop(code));
 		}
 		drop(channel);
-		self.release();
+		self.credit = None;
 	}
 
 	fn poll_reset(&mut self, waiter: &kio::Waiter) -> Poll<Error> {
@@ -863,9 +844,8 @@ impl poll::Chunks for Chunks {
 		if let Poll::Ready(err) = poll_close(&self.close, waiter) {
 			return Poll::Ready(err);
 		}
-		// A reset that still delivers bytes fails only once they were read, as QUIC's does.
 		let channel = ready!(self.channel.poll(waiter, |channel| match channel.end {
-			Some(End::Reset(_)) if channel.messages.is_empty() => Poll::Ready(()),
+			Some(End::Reset(_)) => Poll::Ready(()),
 			_ => Poll::Pending,
 		}));
 		let Some(End::Reset(code)) = channel.end else {
@@ -1118,7 +1098,10 @@ mod tests {
 		send.reset_at(&6, 7);
 		let at = 6;
 		assert!(send.poll_acked(&noop(), &at).is_pending(), "the prefix is still owed");
-		assert!(poll::RecvStream::poll_reset(&mut recv, &noop()).is_pending());
+		assert!(matches!(
+			poll::RecvStream::poll_reset(&mut recv, &noop()),
+			Poll::Ready(Error::Reset(7))
+		));
 		assert_eq!(ready(read(&mut recv, 4)).unwrap().unwrap(), "head");
 		assert_eq!(ready(read(&mut recv, usize::MAX)).unwrap().unwrap(), "er");
 		assert!(ready(send.poll_acked(&noop(), &at)).is_ok());

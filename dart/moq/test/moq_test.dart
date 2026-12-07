@@ -12,6 +12,21 @@ import 'package:test/test.dart' hide Retry;
 const timeout = Duration(seconds: 10);
 
 /// The next announce event.
+/// Subscribe to [name], returning the request it makes and the subscribe its answer completes.
+Future<(TrackRequest, Future<TrackConsumer>)> requested(
+  BroadcastProducer broadcast,
+  BroadcastRequests requests,
+  String name,
+) async {
+  final subscribe = broadcast
+      .consume()
+      .subscribeTrack(name: name, subscription: null)
+      .timeout(timeout);
+  final request = (await requests.requestedTrack().timeout(timeout))!;
+  expect(request.name(), name);
+  return (request, subscribe);
+}
+
 Future<AnnounceEvent> nextRoute(AnnounceConsumer announced) async {
   final event = await announced.next().timeout(timeout);
   if (event == null) throw StateError('announce stream ended');
@@ -202,7 +217,6 @@ void main() {
       ));
     }
     expect(headers, [(3, 0, 1000000), (0, 1, 1000000)]);
-    expect(read.index(), 2);
     expect(await meta.recvGroup().timeout(timeout), isNull);
     meta.cancel();
     broadcast.close();
@@ -221,13 +235,21 @@ void main() {
       throwsA(isA<ClosedMoqException>()),
     );
 
-    final track = broadcast.publishTrack(name: 'status', info: null);
-    final demand = track.demand();
-    while (await demand.wantedChanged().timeout(timeout)) {}
-    final late = await broadcast
+    // Published upfront, a track is never asked for again: its reader fails.
+    final upfront = broadcast.publishTrack(name: 'upfront', info: null);
+    final reader = await broadcast
         .consume()
-        .subscribeTrack(name: 'status', subscription: null)
+        .subscribeTrack(name: 'upfront', subscription: null)
         .timeout(timeout);
+    upfront.dispose();
+    await expectLater(
+      reader.readFrame().timeout(timeout),
+      throwsA(isA<DroppedMoqException>()),
+    );
+
+    final (served, subscribe) = await requested(broadcast, requests, 'status');
+    final track = served.accept(info: null);
+    final late = await subscribe;
     track.dispose();
 
     final request = (await requests.requestedTrack().timeout(timeout))!;
@@ -428,7 +450,7 @@ void main() {
   );
 
   test('both sides read the grant their peer gave them', () async {
-    const version = ['moq-lite-07-wip'];
+    const version = ['moq-lite-07'];
     final server = await listen(versions: version);
     final accepted = accept(server);
 
@@ -478,7 +500,7 @@ void main() {
   test(
     'a credential is answered, names a route and a claim, and cancels',
     () async {
-      const version = ['moq-lite-07-wip'];
+      const version = ['moq-lite-07'];
       final server = await listen(versions: version);
       final accepted = accept(server);
 
@@ -644,7 +666,7 @@ void main() {
       options: ListenOptions(
         bind: '127.0.0.1:0',
         tlsGenerate: const ['localhost'],
-        versions: const ['moq-lite-07-wip'],
+        versions: const ['moq-lite-07'],
         publish: origin,
       ),
     ).timeout(timeout);
@@ -652,8 +674,9 @@ void main() {
 
     final accepted = () async {
       final request = await server.requests().first.timeout(timeout);
-      // The wrapper names itself ahead of moq-ffi, so a server can tell bindings apart.
-      expect(request.peerImplementation(), startsWith('moq-dart/'));
+      // The caller's tokens, then the wrapper's, ahead of moq-ffi's, so a
+      // server can tell apps and bindings apart.
+      expect(request.peerImplementation(), startsWith('my-app/1.0 moq-dart/'));
       return request.accept().timeout(timeout);
     }();
 
@@ -664,7 +687,7 @@ void main() {
       options: ConnectOptions(
         tls: ClientTls(insecure: true, hostName: 'localhost'),
         bind: '127.0.0.1:0',
-        versions: const ['moq-lite-07-wip'],
+        versions: const ['moq-lite-07'],
         timeout: Duration(seconds: 5),
         race: Duration.zero,
         resolutionDelay: Duration.zero,
@@ -682,6 +705,7 @@ void main() {
           timeout: const Duration(milliseconds: 3),
         ),
         websocket: WebSocketConfig(enabled: false, delay: Duration.zero),
+        implementation: 'my-app/1.0',
       ),
     );
     final serverSession = await accepted;
@@ -1064,10 +1088,9 @@ void main() {
     final pending = origin.consume().request(path: 'live/cam');
     final request = (await dynamic.requested().timeout(timeout))!;
     expect(request.path(), 'live/cam');
-    // A hidden job route answers nobody until it announces, under the identity its
-    // claim lends.
+    // A hidden job route answers nobody until it announces, under its own identity.
     final served = request.route(options: RouteOptions(hidden: true));
-    expect(served.identity(), dynamic.identity());
+    expect(served.identity(), isNot(dynamic.identity()));
     served.announce();
     await pending.timeout(timeout);
     // Closing the job's broadcast ends its route.
@@ -1124,27 +1147,32 @@ void main() {
     final requests = broadcast.requests();
     final catalog = moq_media.CatalogProducer(broadcast: broadcast);
 
-    moq_audio.ProducerOptions mic(String? track) => moq_audio.ProducerOptions(
+    final mic = moq_audio.ProducerOptions(
       input: moq_audio.EncoderInput(
-        format: moq_audio.SampleFormat.f32,
+        format: moq_audio.SampleFormat.f32(),
         sampleRate: 48000,
         channels: 1,
       ),
       output: moq_audio.EncoderOutput(codec: moq_audio.Codec.opus()),
-      track: track,
     );
-    final audio = moq_audio.Producer(catalog: catalog, options: mic('mic'));
-    var late = await broadcast
-        .consume()
-        .subscribeTrack(name: 'mic', subscription: null)
-        .timeout(timeout);
+    final (micRequest, micSubscribe) = await requested(
+      broadcast,
+      requests,
+      'mic',
+    );
+    final audio = moq_audio.Producer.requested(
+      catalog: catalog,
+      request: micRequest,
+      options: mic,
+    );
+    var late = await micSubscribe;
     audio.dispose();
     var request = (await requests.requestedTrack().timeout(timeout))!;
     expect(request.name(), 'mic');
     final served = moq_audio.Producer.requested(
       catalog: catalog,
       request: request,
-      options: mic(null),
+      options: mic,
     );
     for (var i = 0; i < 3; i++) {
       served.write(
@@ -1157,35 +1185,36 @@ void main() {
     expect(await late.readFrame().timeout(timeout), isNotNull);
     late.cancel();
 
-    moq_video.ProducerOptions camera(String? track) =>
-        moq_video.ProducerOptions(
-          input: moq_video.EncoderInput(
-            format: moq_video.PixelFormat.rgba(),
-            width: 320,
-            height: 240,
-            framerate: moq_video.FrameRate(numerator: 30, denominator: 1),
-          ),
-          output: moq_video.EncoderOutput(
-            codec: moq_video.Codec.h264(),
-            backend: moq_video.SoftwareEncoder(),
-          ),
-          track: track,
-        );
-    final video = await moq_video.Producer.open(
-      catalog: catalog,
-      options: camera('camera'),
+    final camera = moq_video.ProducerOptions(
+      input: moq_video.EncoderInput(
+        format: moq_video.PixelFormat.rgba(),
+        width: 320,
+        height: 240,
+        framerate: moq_video.FrameRate(numerator: 30, denominator: 1),
+      ),
+      output: moq_video.EncoderOutput(
+        codec: moq_video.Codec.h264(),
+        backend: moq_video.Software(),
+      ),
     );
-    late = await broadcast
-        .consume()
-        .subscribeTrack(name: 'camera', subscription: null)
-        .timeout(timeout);
+    final (cameraRequest, cameraSubscribe) = await requested(
+      broadcast,
+      requests,
+      'camera',
+    );
+    final video = await moq_video.Producer.requested(
+      catalog: catalog,
+      request: cameraRequest,
+      options: camera,
+    );
+    late = await cameraSubscribe;
     video.dispose();
     request = (await requests.requestedTrack().timeout(timeout))!;
     expect(request.name(), 'camera');
     final next = await moq_video.Producer.requested(
       catalog: catalog,
       request: request,
-      options: camera(null),
+      options: camera,
     );
     await next.write(
       frame: moq_video.Frame(
@@ -1200,23 +1229,16 @@ void main() {
     broadcast.close();
   });
 
-  test('JSON release serves a reader that joined late', () async {
+  test('JSON release serves a reader of a requested track', () async {
     final broadcast = BroadcastProducer();
     final requests = broadcast.requests();
     final info = MoqTrackInfo(timescale: 1000000, refresh: MoqTrackRefresh());
+    final (served, subscribe) = await requested(broadcast, requests, 'events');
     final producer = moq_json.StreamProducer(
       broadcast: broadcast,
-      track: broadcast.publishTrack(name: 'events', info: info),
+      track: served.accept(info: info),
     );
-    final demand = producer.demand();
-    while (await demand.wantedChanged().timeout(timeout)) {}
-
-    final late = moq_json.StreamConsumer(
-      track: await broadcast
-          .consume()
-          .subscribeTrack(name: 'events', subscription: null)
-          .timeout(timeout),
-    );
+    final late = moq_json.StreamConsumer(track: await subscribe);
     producer.dispose();
 
     final request = (await requests.requestedTrack().timeout(timeout))!;
@@ -1303,8 +1325,7 @@ void main() {
         ),
         output: moq_video.EncoderOutput(
           codec: moq_video.Codec.h264(),
-
-          backend: moq_video.SoftwareEncoder(),
+          backend: moq_video.Software(),
         ),
         track: 'camera',
       ),
@@ -1330,11 +1351,13 @@ void main() {
     final catalog = await catalogs.next().timeout(timeout);
     final decoder = await moq_video.Consumer.subscribe(
       broadcast: consumer,
-      id: 'camera',
-      catalogVideo: catalog!.video['camera']!,
-      output: moq_video.DecoderOutput(
-        delay: Delay(max: null),
-        backend: moq_video.SoftwareDecoder(),
+      config: moq_video.TrackConfig(
+        id: 'camera',
+        rendition: catalog!.video['camera']!,
+        output: moq_video.DecoderOutput(
+          delay: Delay(max: null),
+          backend: moq_video.Software(),
+        ),
       ),
     ).timeout(timeout);
 
@@ -1363,6 +1386,14 @@ void main() {
       expect(packed[i], 0xFF);
     }
     expect(frame.surface(), isNull);
+    // Closing releases the picture before the handle goes.
+    frame.close();
+    frame.close();
+    expect(
+      () => frame.pixels(format: moq_video.PixelFormat.rgba()),
+      throwsA(isA<ClosedMoqException>()),
+    );
+    expect(frame.surface, throwsA(isA<ClosedMoqException>()));
     frame.dispose();
 
     await video.finish();
@@ -1385,7 +1416,7 @@ void main() {
         ),
         output: moq_video.EncoderOutput(
           codec: moq_video.Codec.h264(),
-          backend: moq_video.SoftwareEncoder(),
+          backend: moq_video.Software(),
         ),
         track: 'camera',
       ),
@@ -1415,7 +1446,7 @@ void main() {
       catalog: moq_media.CatalogProducer(broadcast: broadcast),
       options: moq_audio.ProducerOptions(
         input: moq_audio.EncoderInput(
-          format: moq_audio.SampleFormat.f32,
+          format: moq_audio.SampleFormat.f32(),
           sampleRate: 48000,
           channels: 1,
         ),
@@ -1434,23 +1465,27 @@ void main() {
     // No max delay: a zero one skips a group once its successor is a warmup old by the
     // native wall clock, so a read that starts late under load never returns.
     final fixedOutput = moq_audio.DecoderOutput(
-      format: moq_audio.SampleFormat.f32,
+      format: moq_audio.SampleFormat.f32(),
       delay: Delay(min: Duration(milliseconds: 80), max: null),
       estimate: false,
     );
     final fixed = await moq_audio.Consumer.subscribe(
       broadcast: consumer,
-      id: 'mic',
-      catalogAudio: rendition,
-      output: fixedOutput,
+      config: moq_audio.TrackConfig(
+        id: 'mic',
+        rendition: rendition,
+        output: fixedOutput,
+      ),
     ).timeout(timeout);
     final estimated = await moq_audio.Consumer.subscribe(
       broadcast: consumer,
-      id: 'mic',
-      catalogAudio: rendition,
-      output: moq_audio.DecoderOutput(
-        format: moq_audio.SampleFormat.f32,
-        delay: Delay(max: null),
+      config: moq_audio.TrackConfig(
+        id: 'mic',
+        rendition: rendition,
+        output: moq_audio.DecoderOutput(
+          format: moq_audio.SampleFormat.f32(),
+          delay: Delay(max: null),
+        ),
       ),
     ).timeout(timeout);
     expect(fixed.delay(), const Duration(milliseconds: 80));
@@ -1484,7 +1519,7 @@ void main() {
       catalog: moq_media.CatalogProducer(broadcast: broadcast),
       options: moq_audio.ProducerOptions(
         input: moq_audio.EncoderInput(
-          format: moq_audio.SampleFormat.f32,
+          format: moq_audio.SampleFormat.f32(),
           sampleRate: 48000,
           channels: 1,
         ),

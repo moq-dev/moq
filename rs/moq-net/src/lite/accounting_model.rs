@@ -1,5 +1,4 @@
-//! Lite-07 subscription accounting across a real session, checked exhaustively with
-//! [`kio::model`].
+//! Lite-07 subscription accounting across a real session, checked exhaustively with [`kla`].
 //!
 //! The publisher side's wire is checked against the draft in `publisher/accounting_model.rs`.
 //! This one checks what the subscriber makes of it: a history replays on a fresh origin
@@ -15,7 +14,7 @@
 
 use std::time::Duration;
 
-use kio::model::{self, Disabled, Explore, Machine};
+use kla::{Disabled, Explore, Machine};
 
 use crate::frame::Frame;
 use crate::model::ProduceTest;
@@ -155,7 +154,9 @@ async fn replay_in(ops: &[Op]) -> Option<Result<(), &'static str>> {
 	let mut written = Vec::new();
 	let mut aborted = Vec::new();
 	// Whether the reader moved to new ranges: a live join the publisher places after every
-	// group was aborted starts at the next group, so it reads nothing until one comes.
+	// group was aborted starts at the next group, so it reads nothing until one comes. An
+	// update to the ranges it already has moves nothing.
+	let mut ranges = Ranges::Back;
 	let mut updated = false;
 	let mut open: Option<group::Producer> = None;
 	let mut latest: Option<u64> = None;
@@ -197,9 +198,10 @@ async fn replay_in(ops: &[Op]) -> Option<Result<(), &'static str>> {
 				aborted.push(open.start);
 				open.abort();
 			}
-			Op::Update(ranges) => {
-				reader.update(ranges.subscription()).ok()?;
-				updated = true;
+			Op::Update(next) => {
+				reader.update(next.subscription()).ok()?;
+				updated |= next != ranges;
+				ranges = next;
 			}
 			Op::Deliver => kio::clock::sim::advance(LATENCY).await,
 		}
@@ -286,6 +288,15 @@ impl Machine for Session {
 }
 
 impl Explore for Session {
+	/// Only the depth bound ends a history: every shorter one has an event left to take.
+	fn quiet(&self) -> Result<(), &'static str> {
+		if self.ops.len() >= self.depth {
+			Ok(())
+		} else {
+			Err("Deadlock")
+		}
+	}
+
 	fn events(&self, out: &mut Vec<Op>) {
 		if self.ops.len() >= self.depth {
 			return;
@@ -312,11 +323,12 @@ fn the_reader_gets_every_start() {
 		depth: 3,
 		broken: replay(&[]).expect("the empty history replays"),
 	};
-	match model::check(init) {
+	match kla::checker(init).check() {
 		Ok(stats) => assert!(stats.distinct > 500, "{stats:?}"),
-		Err(violation) => {
-			let ops: Vec<Op> = violation.trace.steps.iter().map(|step| step.0).collect();
+		Err(kla::Error::Violation(violation)) => {
+			let ops: Vec<Op> = violation.trace.steps.iter().map(|step| step.event).collect();
 			panic!("{} after {ops:?}", violation.rule);
 		}
+		Err(err) => panic!("{err:?}"),
 	}
 }

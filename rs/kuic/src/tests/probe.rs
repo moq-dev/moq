@@ -383,11 +383,10 @@ fn run(scenario: &Scenario) -> Outcome {
 			}
 			if let Some(id) = *recv {
 				let mut stream = pair.server_recv(*server, id);
-				let mut chunks = stream.read().unwrap();
+				let mut chunks = stream.test_reader();
 				while let Poll::Ready(Ok(Some(chunk))) = chunks.try_next(usize::MAX) {
-					outcome.competitor += chunk.bytes.len() as u64;
+					outcome.competitor += chunk.len() as u64;
 				}
-				chunks.finalize();
 			}
 		}
 
@@ -541,32 +540,23 @@ fn receive(
 			continue;
 		}
 		let mut stream = conn.recv_stream(id);
-		let Ok(mut chunks) = stream.read() else {
-			reading.done = true;
-			continue;
-		};
-		let reset = loop {
+		let mut chunks = stream.test_reader();
+		loop {
 			match chunks.try_next(usize::MAX) {
-				Poll::Ready(Ok(Some(chunk))) => reading.read += chunk.bytes.len() as u64,
+				Poll::Ready(Ok(Some(chunk))) => reading.read += chunk.len() as u64,
 				Poll::Ready(Ok(None)) => {
 					reading.done = true;
-					break false;
+					break;
 				}
-				Poll::Pending => break false,
-				Poll::Ready(Err(_)) => {
+				Poll::Pending => break,
+				// Only an expiry ends a read early, and the read that reaches its reset frees the
+				// stream and the stream ID credit the sender opens later groups with.
+				Poll::Ready(Err(err)) => {
+					assert!(matches!(err, recv::Error::Reset(_)), "{err}");
 					reading.done = true;
-					break true;
+					break;
 				}
 			}
-		};
-		chunks.finalize();
-		// A read that reaches an expired group's reset keeps its stream, and the stream ID credit
-		// the sender opens later groups with, until the reset's code is asked for.
-		if reset {
-			assert!(
-				stream.received_reset().expect("an expiry ends a read early").is_some(),
-				"only an expiry ends a read early"
-			);
 		}
 
 		// The sender opens each group's stream in order, after any it opened before the media
@@ -1007,13 +997,11 @@ impl Cluster {
 }
 
 impl Controller for Cluster {
-	fn on_sent(&mut self, _sent: congestion::Sent) -> congestion::Packet {
-		Default::default()
-	}
+	fn on_sent(&mut self, _sent: congestion::Sent, _packet: &mut congestion::Packet) {}
 
-	fn on_ack(&mut self, _ack: congestion::Ack<'_>) {}
+	fn on_ack(&mut self, _ack: congestion::Ack<'_>, _delivery: &mut congestion::Delivery) {}
 
-	fn on_loss(&mut self, _loss: congestion::Loss<'_>) {}
+	fn on_loss(&mut self, _loss: congestion::Loss<'_>, _delivery: &congestion::Delivery) {}
 
 	fn on_ce(&mut self, _ce: congestion::Ce) {}
 
@@ -1032,11 +1020,9 @@ impl Controller for Cluster {
 	}
 
 	fn metrics(&self) -> congestion::Metrics {
-		congestion::Metrics {
-			congestion_window: self.window(),
-			probe_inflight: Some(Self::INFLIGHT),
-			..Default::default()
-		}
+		let mut metrics = congestion::Metrics::new(self.window());
+		metrics.probe_inflight = Some(Self::INFLIGHT);
+		metrics
 	}
 
 	fn probes(&self) -> bool {

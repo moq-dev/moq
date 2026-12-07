@@ -217,7 +217,8 @@ export type RendererProps = Inputs<RendererInput> & {
  *
  * There is no WebCodecs decoder for text, so this parses cue payloads directly. Cues are scheduled
  * against the shared {@link Sync} clock (not wall time) so they line up with the audio/video frames.
- * A caption-only broadcast (no audio/video to anchor the clock) shows nothing until media arrives.
+ * A caption-only broadcast (no audio/video to anchor the clock) shows nothing until media arrives,
+ * unless it follows a group's playhead, which places it on the shared timeline.
  */
 export class Renderer {
 	/** The source picking the caption track. */
@@ -334,11 +335,15 @@ export class Renderer {
 				broadcast: active,
 				track: Catalog.track(config, track),
 				priority: Catalog.PRIORITY.text,
-				delay: new Derived([this.sync.out.delay, this.sync.out.maxDelay], (min, max) => ({ min, max })),
+				delay: new Derived([this.sync.out.delay, this.sync.out.budget], (min, max) => ({ min, max })),
 			});
 			if (!sub) return;
 			const store: CueStore = { cues: [], clears: [] };
-			const commit = () => renderer?.changeTrack({ cues: store.cues, regions: cueRegions(store.cues) });
+			// A group task can finish after teardown destroyed the renderer, so it must not touch it then.
+			const commit = () => {
+				if (abort.aborted) return;
+				renderer?.changeTrack({ cues: store.cues, regions: cueRegions(store.cues) });
+			};
 
 			// Drive the caption clock off the shared media clock so cues line up with audio/video, and
 			// prune cues that have scrolled well past the playhead. Reschedules itself each frame.

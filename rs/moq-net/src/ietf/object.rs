@@ -232,7 +232,7 @@ pub(super) fn compression(data: Vec<u8>, version: Version, inflated: Option<u64>
 	if let Some(sealed) = parsed.sealed_inflated {
 		return match inflated == Some(sealed) {
 			true => serialize(&parsed.values, version),
-			false => Err(Error::Unsupported),
+			false => Err(Error::Stream(crate::StreamError::NotSupported)),
 		};
 	}
 	parsed.values.retain(|p| p.id != super::flate::INFLATED);
@@ -244,7 +244,7 @@ pub(super) fn compression(data: Vec<u8>, version: Version, inflated: Option<u64>
 	}
 	let out = serialize(&parsed.values, version)?;
 	if out.len() > MAX_BLOCK {
-		return Err(Error::Unsupported);
+		return Err(Error::Stream(crate::StreamError::NotSupported));
 	}
 	Ok(out)
 }
@@ -295,7 +295,7 @@ fn decode(data: &Bytes, version: Version, framed: bool) -> Result<Decoded, Error
 		block: block(&parsed.values, version)?,
 	};
 	if properties.heap() > MAX_BLOCK as u64 {
-		return Err(Error::Unsupported);
+		return Err(Error::Stream(crate::StreamError::NotSupported));
 	}
 	Ok(Decoded {
 		properties,
@@ -323,19 +323,19 @@ pub(crate) fn write(properties: &Properties, source: Option<Version>, version: V
 	}
 	let values = values(block, source)?;
 	if sealed_key(&values, source, 0x06)? {
-		return Err(Error::Unsupported);
+		return Err(Error::Stream(crate::StreamError::NotSupported));
 	}
 	let out = serialize(values.iter().filter(|property| property.id != 0x06), version)?;
 	// Another draft's varints can be wider, so a block re-encoded for it may not fit:
 	// refused, as the receiver would refuse it.
 	if out.len() > MAX_BLOCK {
-		return Err(Error::Unsupported);
+		return Err(Error::Stream(crate::StreamError::NotSupported));
 	}
 	Ok(out)
 }
 
-/// Like [`write`], additionally rewriting or stripping `TIMESTAMP_TIE` (`0x40B72`) when relaying
-/// across dense and `moq-timestamp` Object ID schemes.
+/// Like [`write`], additionally rewriting or stripping `TIMESTAMP_TIE` (`0x40B72`) for an object
+/// whose Object ID this node derived rather than relayed, so the source's tie may not hold.
 ///
 /// `tie = None` keeps the block as [`write`] does; `tie = Some(new_tie)` strips any existing
 /// mutable `TIMESTAMP_TIE` (refusing if sealed in `0x0b`) and inserts `new_tie` if `Some`.
@@ -355,10 +355,10 @@ pub(crate) fn write_with_tie(
 	let mut props = values(block, source)?;
 	let drop_delivery_timeout = has_delivery_timeout(source) != has_delivery_timeout(version);
 	if drop_delivery_timeout && sealed_key(&props, source, 0x06)? {
-		return Err(Error::Unsupported);
+		return Err(Error::Stream(crate::StreamError::NotSupported));
 	}
 	if sealed_key(&props, source, TIMESTAMP_TIE)? || sealed_key(&props, source, PRIOR_OBJECT_ID_GAP)? {
-		return Err(Error::Unsupported);
+		return Err(Error::Stream(crate::StreamError::NotSupported));
 	}
 	props.retain(|p| p.id != TIMESTAMP_TIE && p.id != PRIOR_OBJECT_ID_GAP && (!drop_delivery_timeout || p.id != 0x06));
 	if let Some(tie_val) = new_tie.filter(|v| *v > 0) {
@@ -370,7 +370,7 @@ pub(crate) fn write_with_tie(
 	}
 	let out = serialize(&props, version)?;
 	if out.len() > MAX_BLOCK {
-		return Err(Error::Unsupported);
+		return Err(Error::Stream(crate::StreamError::NotSupported));
 	}
 	Ok(out)
 }
@@ -523,12 +523,12 @@ mod tests {
 		);
 		assert!(matches!(
 			write(&decoded.properties, Some(Version::Draft22), Version::Draft18),
-			Err(Error::Unsupported)
+			Err(Error::Stream(crate::StreamError::NotSupported))
 		));
 		let legacy = read(&sealed, Version::Draft18).unwrap();
 		assert!(matches!(
 			write(&legacy.properties, Some(Version::Draft18), Version::Draft22),
-			Err(Error::Unsupported)
+			Err(Error::Stream(crate::StreamError::NotSupported))
 		));
 	}
 
@@ -568,7 +568,10 @@ mod compression_tests {
 			fields: None,
 			inflated: inflated(Some(crate::group::MAX_CACHE_BYTES + 1), true).unwrap(),
 		};
-		assert!(matches!(group.create_object(header), Err(Error::FrameTooLarge)));
+		assert!(matches!(
+			group.create_object(header),
+			Err(Error::Stream(crate::StreamError::FrameTooLarge))
+		));
 	}
 
 	fn property(id: u64, value: u64) -> Property {
@@ -624,16 +627,16 @@ mod compression_tests {
 			assert!(super::super::flate::egress_object(&decoded.properties, Some(version), true).is_ok());
 			assert!(matches!(
 				super::super::flate::egress_object(&decoded.properties, Some(version), false),
-				Err(Error::Unsupported)
+				Err(Error::Stream(crate::StreamError::NotSupported))
 			));
 			assert_eq!(compression(wire.clone(), version, Some(23)).unwrap(), wire);
 			assert!(matches!(
 				compression(wire.clone(), version, None),
-				Err(Error::Unsupported)
+				Err(Error::Stream(crate::StreamError::NotSupported))
 			));
 			assert!(matches!(
 				compression(wire.clone(), version, Some(24)),
-				Err(Error::Unsupported)
+				Err(Error::Stream(crate::StreamError::NotSupported))
 			));
 			let repeated = serialize([&sealed, &property(super::super::flate::INFLATED, 23)], version).unwrap();
 			assert!(read(&repeated.into(), version).is_err());

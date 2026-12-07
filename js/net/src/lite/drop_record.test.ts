@@ -19,7 +19,7 @@ import { Timescale, Timestamp } from "../time.ts";
 import type { Subscription, Subscriber as TrackSubscriber } from "../track.ts";
 import { wireOf } from "../wire.ts";
 import { SubscribeDrop, SubscribeOld, SubscribeSkip, SubscribeStart, SubscribeUpdate } from "./subscribe.ts";
-import { ALPN_06, ALPN_07_WIP, Version } from "./version.ts";
+import { ALPN_06, ALPN_07, Version } from "./version.ts";
 
 const url = new URL("https://localhost:4443/test");
 const path = Path.from("room");
@@ -124,15 +124,15 @@ function tap() {
  * relay and the viewer evict on the manual clock. Its groups are keyed in `timescale` units.
  */
 async function chain(up: Version, down: Version, timescale = Timescale.MILLI) {
-	const alpn = (version: Version) => (version === Version.DRAFT_07 ? ALPN_07_WIP : ALPN_06);
+	const alpn = (version: Version) => (version === Version.DRAFT_07 ? ALPN_07 : ALPN_06);
 	const upstream = createMockTransportPair(alpn(up));
 	const downstream = createMockTransportPair(alpn(down));
 	const source = new OriginProducer();
 	const relay = new OriginProducer();
 	const [publisher, ingest, serve, viewer] = await Promise.all([
 		connect({ url, transport: upstream.client, publish: source.consume() }),
-		accept({ transport: upstream.server, url, version: up }),
-		accept({ transport: downstream.server, url, version: down, publish: relay.consume() }),
+		accept({ transport: upstream.server, url }),
+		accept({ transport: downstream.server, url, publish: relay.consume() }),
 		connect({ url, transport: downstream.client }),
 	]);
 	const sessions = [publisher, ingest, serve, viewer];

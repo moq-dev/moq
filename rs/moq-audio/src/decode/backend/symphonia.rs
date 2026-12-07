@@ -15,7 +15,8 @@ pub(super) struct Symphonia {
 	inner: symphonia_codec_aac::AacDecoder,
 	sample_rate: u32,
 	layout: Layout,
-	adts: bool,
+	/// The synthesized config ADTS headers must agree with, when the packets carry them.
+	adts: Option<moq_mux::codec::aac::Config>,
 	/// Outputs submitted but not yet received, which reuse their slots across calls.
 	ready: VecDeque<Decoded>,
 }
@@ -37,7 +38,8 @@ impl Symphonia {
 		let hang::catalog::AudioCodec::AAC(codec) = &catalog.codec else {
 			return Err(Error::Unsupported(format!("symphonia cannot decode {}", catalog.codec)));
 		};
-		let description = aac::description(catalog, codec.profile)?;
+		let (description, config) = aac::description(catalog, codec.profile)?;
+		let adts = aac::adts(catalog).then_some(config);
 
 		let mut params = AudioCodecParameters::new();
 		params
@@ -63,7 +65,7 @@ impl Symphonia {
 			inner,
 			sample_rate,
 			layout: Layout::from_channels(channel_count as u32)?,
-			adts: catalog.description.is_none() && !matches!(catalog.container, hang::catalog::Container::Cmaf { .. }),
+			adts,
 			ready: VecDeque::new(),
 		}))
 	}
@@ -71,23 +73,9 @@ impl Symphonia {
 
 impl Backend for Symphonia {
 	fn decode(&mut self, packet: &[u8]) -> Result<(), Error> {
-		let packet = if self.adts {
-			let header =
-				moq_mux::codec::aac::adts::Header::parse(packet).map_err(|err| Error::Decode(format!("aac: {err}")))?;
-			if header.object_type != 2
-				|| header.sample_rate != self.sample_rate
-				|| u32::from(header.channel_config) != self.layout.channels()
-				|| header.blocks != 1
-			{
-				return Err(Error::Decode(
-					"ADTS header disagrees with the AAC-LC catalog or carries multiple blocks".into(),
-				));
-			}
-			header
-				.payload(packet)
-				.map_err(|err| Error::Decode(format!("aac: {err}")))?
-		} else {
-			packet
+		let packet = match &self.adts {
+			Some(config) => aac::adts_payload(packet, config)?,
+			None => packet,
 		};
 		// The container carries the timestamp; Symphonia reads only the raw AAC block.
 		let packet = symphonia_core::packet::PacketRef::new(

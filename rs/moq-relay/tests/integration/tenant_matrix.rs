@@ -22,14 +22,10 @@ use moq_auth::{Event, Grant, Prefixes, Request};
 use moq_relay::Relay;
 use moq_tokio::quic::driver;
 
-use crate::refusals::{client, config};
+use crate::refusals::config;
+use crate::{client, timed};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
-
-/// A millisecond track: the frames written here carry timestamps.
-fn timed() -> moq_net::track::Info {
-	moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)
-}
 
 /// Publish and subscribe everything under `root`, for an hour, without a re-check
 /// of its own: a test pushes one through `/sessions/revalidate` when it wants it.
@@ -540,13 +536,12 @@ async fn http_routes_keep_tenants_apart() {
 	let http = reqwest::Client::new();
 	let get = |path: &str| http.get(format!("http://{}{path}", relay.http)).send();
 
+	// The grant roots B at `tenant-b` whatever path it dials, so listing A's path is
+	// not refused: it answers with B's own root, which holds only the probe.
 	let announced = get("/announced/tenant-a?jwt=b").await.expect("announced request");
-	let status = announced.status();
+	assert_eq!(announced.status(), 200);
 	let body = announced.text().await.expect("announced body");
-	assert!(!body.contains("secret"), "{status}: {body}");
-	if status == 200 {
-		assert!(body.contains("probe"), "B's listing is not its own root: {body}");
-	}
+	assert_eq!(body, "probe", "B's listing is not its own root");
 
 	// A fetch serves the broadcast at its token's root, so B's lands on B's root,
 	// where a decoy waits, rather than on the dialed path, where A's secret is.

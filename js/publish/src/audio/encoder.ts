@@ -1,9 +1,9 @@
+import * as Browser from "@moq/browser";
 import type { Stats as Report } from "@moq/hang";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
-import * as Util from "@moq/hang/util";
 import type * as Moq from "@moq/net";
-import { type Computed, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
+import { type Computed, Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { hosted } from "../assets.ts";
 import type { Broadcast } from "../broadcast.ts";
 import { Estimator, type Order } from "../order.ts";
@@ -101,19 +101,69 @@ export type EncoderInput = {
 	bandwidth: Getter<Moq.Bandwidth.Handle | undefined>;
 };
 
+/** Encoder settings and catalog metadata. */
+export interface Config {
+	/** Codec selection plus its encoder settings. (default: "opus") */
+	codec?: Codec;
+
+	/** The BCP-47 language tag to advertise in the catalog, if known. */
+	lang?: string;
+
+	/**
+	 * The time between join points: the minimum audio each group carries. The frame that reaches it
+	 * closes the group, so the relay sees it finish without waiting for the next, and frames still
+	 * forward as they are encoded. A longer join costs the relay fewer streams but makes loss coarser:
+	 * a viewer that falls behind skips a whole group. Anything but a positive duration refuses the
+	 * rendition. (default: 100 ms, {@link Container.JOIN})
+	 */
+	join?: Duration;
+}
+
+// Keep live codec and join notifications in the same turn as the input, so a new broadcast's first
+// catalog can use the new spacing. A metadata edit alone does not restart a probe or a failed encoder.
+class Settings extends Derived<[Signal<Config | undefined>], Config | undefined> {
+	constructor(config: Signal<Config | undefined>) {
+		super([config], (value) => value);
+	}
+
+	override subscribe(fn: (value: Config | undefined) => void): () => void {
+		let lang = this.peek()?.lang;
+		let previous = tuning(this.peek());
+		return super.subscribe((config) => {
+			const next = tuning(config);
+			const changed = lang === config?.lang || !sameTuning(previous, next);
+			lang = config?.lang;
+			previous = next;
+			if (changed) fn(config);
+		});
+	}
+}
+
+function tuning(config: Config | undefined): Record<string, unknown> {
+	// Copy the codec knobs so `Signal.mutate()` still compares to the prior settings.
+	return { ...normalizeCodec(config?.codec ?? "opus"), join: config?.join };
+}
+
+function sameTuning(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
+	return (
+		Object.keys(a).length === Object.keys(b).length &&
+		Object.entries(a).every(([key, value]) => {
+			const other = b[key];
+			return Duration.is(value) && Duration.is(other) ? value.eq(other) : Object.is(value, other);
+		})
+	);
+}
+
 /** Constructor options: the wired inputs plus the live-editable tuning knobs. */
 export type EncoderProps = Inputs<EncoderInput> & {
-	// User tuning knobs. Seed a value or wire a Signal; also live-editable via the matching field.
+	// Linear gain applied before encoding. Seed a value or wire a Signal; also live-editable via `encoder.volume`.
 	volume?: number | Signal<number>;
 
 	// Send no audio while true, keeping the rendition enabled and its subscribers attached. Defaults to false.
 	muted?: boolean | Signal<boolean>;
 
-	// Codec selection plus encoder settings. Defaults to "opus".
-	codec?: Codec | Signal<Codec>;
-
-	// The time between join points: the frame that brings a group to this much audio closes it. Defaults to 100 ms.
-	join?: Duration | Signal<Duration>;
+	// Encoder settings and metadata. Seed a value or wire a Signal; also live-editable via `encoder.config`.
+	config?: Config | Signal<Config | undefined>;
 };
 
 /** Signals the encoder derives. */
@@ -124,9 +174,9 @@ export type EncoderOutput = {
 	// while there's no capture.
 	catalog: Getter<Catalog.AudioConfig | undefined>;
 	// The head of the capture graph, so callers can tap the raw capture. Volume is applied to the
-	// PCM rather than in the graph, so this is pre-gain. Its context renders to no device where the
-	// browser supports `sinkId`, so nothing connected to its destination is heard. Undefined for a
-	// source that isn't a track.
+	// PCM rather than in the graph, so this is pre-gain. On Windows and desktop Linux, its context
+	// renders to no device where the browser supports `sinkId`, so nothing connected to its destination
+	// is heard there. Undefined for a source that isn't a track.
 	root: Getter<AudioNode | undefined>;
 	// True while encoding capture: enabled and unmuted with a captured format and a track, which also
 	// takes a subscriber unless the broadcast's `onDemand` is `"off"`. Retained audio encoded for a
@@ -169,16 +219,9 @@ export class Encoder {
 	 * at once; each muted span is a declared end, which a player fills as intentional silence.
 	 */
 	readonly muted: Signal<boolean>;
-	/** The live-editable codec selection plus its encoder settings. */
-	readonly codec: Signal<Codec>;
-	/**
-	 * The time between join points: the minimum audio each group carries. The frame that reaches it
-	 * closes the group, so the relay sees it finish without waiting for the next, and frames still
-	 * forward as they are encoded. Defaults to 100 ms ({@link Container.JOIN}). A longer join costs
-	 * the relay fewer streams but makes loss coarser: a viewer that falls behind skips a whole group.
-	 * A join that is not a positive, finite duration refuses the rendition.
-	 */
-	readonly join: Signal<Duration>;
+	/** The live-editable settings and metadata. See {@link Config}. */
+	readonly config: Signal<Config | undefined>;
+	readonly #settings: Settings;
 
 	/**
 	 * The capture supplying this rendition, or undefined while none is wired.
@@ -272,13 +315,6 @@ export class Encoder {
 	#held = false;
 
 	constructor(name: string, props?: EncoderProps) {
-		// `source` moved to Audio.Capture, which renditions share. TypeScript catches this, but a
-		// plain JS caller would otherwise get an encoder with nothing attached: no catalog, no
-		// audio, and nothing to explain why.
-		if (props && "source" in props) {
-			throw new Error("Audio.Encoder: `source` moved to Audio.Capture; construct one and pass `capture`");
-		}
-
 		this.name = name;
 		this.in = {
 			enabled: getter(props?.enabled ?? true),
@@ -288,8 +324,8 @@ export class Encoder {
 		};
 		this.volume = Signal.from(props?.volume ?? 1);
 		this.muted = Signal.from(props?.muted ?? false);
-		this.codec = Signal.from<Codec>(props?.codec ?? "opus");
-		this.join = Signal.from(props?.join ?? Container.JOIN);
+		this.config = Signal.from(props?.config);
+		this.#settings = new Settings(this.config);
 
 		// Only the capture graph has a node to expose.
 		this.#signals.run((effect) => {
@@ -351,7 +387,7 @@ export class Encoder {
 
 		effect.spawn(async () => {
 			for (;;) {
-				const next = await effect.race(reader.read());
+				const next = await effect.race([reader.read()]);
 				if (!next?.value) break;
 
 				const format = capture.out.format.peek();
@@ -376,9 +412,9 @@ export class Encoder {
 		});
 	}
 
-	// Any notification of the encoder settings re-arms a failure, including a setting mutated in place.
+	// A settings notification re-arms a failure, including a setting mutated in place.
 	#runSettingsRecovery(effect: Effect): void {
-		effect.get(this.codec);
+		effect.get(this.#settings);
 		this.#rearm();
 	}
 
@@ -479,8 +515,8 @@ export class Encoder {
 			const capture = effect.get(this.in.capture);
 			const format = capture ? effect.get(capture.out.format) : undefined;
 			const track = effect.get(rendition.track);
-			// A dead encoder can't serve anyone: the broadcast aborts its track with the real error, so
-			// the current subscriber and every later one get it rather than a track that stays silent.
+			// A dead encoder can't serve anyone: the broadcast closes its track, so the current subscriber
+			// and every later one see it end rather than a track that stays silent.
 			const fatal = effect.get(this.#out.error);
 
 			const onDemand = effect.get(broadcast.in.onDemand) !== "off";
@@ -521,7 +557,7 @@ export class Encoder {
 				if (!effect.get(demanded)) return;
 
 				let reservation: Moq.Bandwidth.Reservation | undefined;
-				effect.subscribe(this.#config, (config) => {
+				effect.watch(this.#config, (config) => {
 					const bitrate = config?.catalog.bitrate;
 					if (bitrate === undefined) return;
 					if (!reservation) reservation = allocator.reserve(track.demand(), bitrate);
@@ -540,7 +576,9 @@ export class Encoder {
 	// rather than tearing down. A config probed once is reused, so the catalog flips back without
 	// waiting on a probe.
 	#runConfig(effect: Effect): void {
-		const join = effect.get(this.join);
+		const settings = effect.get(this.#settings);
+		const codec = settings?.codec ?? "opus";
+		const join = settings?.join ?? Container.JOIN;
 		if (!Duration.is(join) || join.isZero()) {
 			// The broadcast reads every registered rendition's spacing, listed or not.
 			this.#spacing.set(undefined);
@@ -555,13 +593,13 @@ export class Encoder {
 			return;
 		}
 
-		const resolved = resolve(captured, effect.get(this.codec));
+		const resolved = resolve(captured, codec);
 		// Set before the config is listed, so the catalog's first listing declares it.
 		this.#spacing.set(groupSpacing(join, resolved));
 		const source = capture ? effect.get(capture.in.source) : undefined;
 		const kind = source ? sourceKind(source) : undefined;
 		const voice = kind === "voice";
-		const encoderConfig = toEncoderConfig(resolved, kind, this.#opusOptions(effect));
+		const encoderConfig = toEncoderConfig(resolved, kind, this.#opusOptions(codec));
 		if (resolved.catalog.codec !== "opus") {
 			this.#config.set({ ...resolved, encoder: encoderConfig, voice });
 			return;
@@ -576,7 +614,7 @@ export class Encoder {
 		const superseded = effect.abort;
 		effect.spawn(async () => {
 			try {
-				await Util.Libav.polyfill(hosted.url);
+				await Browser.Libav.polyfill(hosted.url);
 				if (superseded.aborted) return;
 				let description: Catalog.Hex | undefined;
 				let failure: Error | undefined;
@@ -587,7 +625,7 @@ export class Encoder {
 						const bytes = ArrayBuffer.isView(source)
 							? new Uint8Array(source.buffer, source.byteOffset, source.byteLength)
 							: new Uint8Array(source);
-						description = Util.Hex.fromBytes(bytes);
+						description = Catalog.Hex.fromBytes(bytes);
 					},
 					error: (error) => {
 						failure = error;
@@ -613,7 +651,7 @@ export class Encoder {
 				} finally {
 					frame.close();
 				}
-				await effect.race(encoder.flush());
+				await effect.race([encoder.flush()]);
 				if (superseded.aborted) return;
 				if (failure) throw failure;
 				encoder.close();
@@ -639,6 +677,7 @@ export class Encoder {
 	// reopened capture reports its format, so a capture that never reopens leaves it disabled.
 	#runCatalog(effect: Effect): void {
 		const estimate = effect.get(this.#estimate);
+		const lang = effect.get(this.config)?.lang;
 		const enabled = effect.get(this.in.enabled) && !effect.get(this.#out.error);
 		const muted = effect.get(this.muted);
 		const slot = this.#current(effect);
@@ -647,7 +686,10 @@ export class Encoder {
 		if (!config) {
 			const last = this.#held ? slot.last : undefined;
 			const stillEnabled = enabled && muted;
-			effect.set(this.#out.catalog, last && { ...last, ...estimate, ...(!stillEnabled && { enabled: false }) });
+			effect.set(
+				this.#out.catalog,
+				last && { ...last, lang, ...estimate, ...(!stillEnabled && { enabled: false }) },
+			);
 			return;
 		}
 		this.#held = false;
@@ -656,14 +698,13 @@ export class Encoder {
 		// retunes the encoder without lowering what the catalog advertises.
 		slot.bitrate = Math.max(slot.bitrate, config.bitrate ?? 0);
 		const bitrate = slot.bitrate > 0 ? Catalog.u53(slot.bitrate) : undefined;
-		slot.last = { ...config, bitrate, ...estimate };
+		slot.last = { ...config, lang, bitrate, ...estimate };
 		effect.set(this.#out.catalog, slot.last);
 	}
 
-	// Collect the encode-only Opus knobs that are set, reading the codec through the effect so the
-	// encoder reconfigures when it changes. Undefined values are omitted so the browser keeps its defaults.
-	#opusOptions(effect: Effect): OpusEncoderConfigExt {
-		const codec = normalizeCodec(effect.get(this.codec));
+	// Omit unset encode-only knobs so the browser keeps its defaults.
+	#opusOptions(settings: Codec): OpusEncoderConfigExt {
+		const codec = normalizeCodec(settings);
 		const opus: OpusEncoderConfigExt = {};
 		if (codec.mime !== "opus") return opus;
 
@@ -701,7 +742,7 @@ export class Encoder {
 	}
 
 	// Encode captured audio frames into whichever track producer is live. The broadcast owns the
-	// track's lifetime, so this never closes it; a fatal encoder error aborts only the live track.
+	// track's lifetime, so this never closes it; a fatal encoder error closes only the live track.
 	#encode(order: Order, format: Format, retention: Duration, effect: Effect): void {
 		// The parent owns the config subscription before the async codec scope is opened.
 		const resolved = this.#config.peek();
@@ -711,7 +752,7 @@ export class Encoder {
 		effect.cleanup(() => order.leave(this.#estimator));
 		effect.spawn(async () => {
 			// We're using an async polyfill temporarily for Safari support.
-			await Util.Libav.polyfill(hosted.url);
+			await Browser.Libav.polyfill(hosted.url);
 
 			effect.run((effect: Effect) => {
 				const aborted = effect.abort;
@@ -990,7 +1031,7 @@ export class Encoder {
 		if (failure.peek()) return;
 		const cause = error instanceof Error ? error : new Error(String(error));
 		failure.set(cause);
-		this.#live?.track.abort(cause);
+		this.#live?.track.close();
 	}
 
 	/** Stop and release everything this holds. */
@@ -1040,7 +1081,7 @@ export function resolve(captured: Format, selected: Codec): Resolved {
 				bitrate: Catalog.u53(codec.bitrate ?? captured.channelCount * AAC_BITRATE_PER_CHANNEL),
 				container: { kind: "legacy" } as const,
 				// Frames are raw (no ADTS header), so the decoder needs the AudioSpecificConfig to init.
-				description: Util.Hex.fromBytes(Util.Aac.audioSpecificConfig(rate, captured.channelCount)),
+				description: Catalog.Hex.fromBytes(Catalog.Aac.audioSpecificConfig(rate, captured.channelCount)),
 			},
 		};
 	}
@@ -1055,7 +1096,7 @@ export function resolve(captured: Format, selected: Codec): Resolved {
 	return {
 		catalog: {
 			codec: "opus",
-			warmup: Catalog.u53(Util.Opus.WARMUP),
+			warmup: Catalog.u53(Catalog.Opus.WARMUP),
 			sampleRate,
 			numberOfChannels,
 			bitrate: Catalog.u53(codec.bitrate ?? captured.channelCount * OPUS_BITRATE_PER_CHANNEL),
@@ -1221,8 +1262,8 @@ function pickSampleRate(mime: CodecMime, requested: number | undefined): number 
 	const rate = requested !== undefined && Number.isFinite(requested) && requested > 0 ? requested : undefined;
 
 	// Opus only decodes at a handful of rates, and 44.1kHz is not one of them.
-	if (mime === "opus") return Util.Opus.pickRate(rate ?? Util.Opus.DEFAULT_SAMPLE_RATE);
+	if (mime === "opus") return Catalog.Opus.pickRate(rate ?? Catalog.Opus.DEFAULT_SAMPLE_RATE);
 
 	// The AAC table includes 44100, so an unknown rate can fall through to whatever we captured.
-	return rate !== undefined ? Util.Aac.pickRate(rate) : undefined;
+	return rate !== undefined ? Catalog.Aac.pickRate(rate) : undefined;
 }

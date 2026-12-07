@@ -40,9 +40,9 @@ export class Consumer<T> {
 	#decoder: Decoder<T>;
 
 	#group?: Moq.Group.Consumer;
-	// Whether a read is in flight, so a second concurrent one is refused rather than served wrong.
-	// Covers JSON validation too, so a schema cannot reenter this consumer.
-	#reading = false;
+	// The read in flight: overlapping reads take turns in call order, since two at once would await
+	// the same `recvGroup` and the second would take the first's group for a rolled log.
+	#reading: Promise<unknown> = Promise.resolve();
 	// Whether the log's one group has been taken, so a second is a rolled log rather than the first.
 	#taken = false;
 	#closed = false;
@@ -73,18 +73,15 @@ export class Consumer<T> {
 		this.#track.close();
 	}
 
-	/** Get the next record with its frame's timestamp, or `undefined` once the track ends. */
+	/**
+	 * Get the next record with its frame's timestamp, or `undefined` once the track ends. Overlapping
+	 * reads take turns in call order.
+	 */
 	next(): Promise<Timed<T> | undefined> {
-		// One reader at a time. Two concurrent calls await the same `recvGroup`, so the second would
-		// take the first's group for a rolled log and fail a perfectly good one.
 		// A closed consumer has ended, even while a canceled read is still unwinding.
 		if (this.#closed) return Promise.resolve(undefined);
-		if (this.#reading) throw new Error("multiple calls to next not supported");
-		this.#reading = true;
-		return this.#read()
-			.finally(() => {
-				this.#reading = false;
-			})
+		const read = this.#reading
+			.then(() => this.#read())
 			.then(
 				// A read the close interrupted ends quietly, even with a record in hand or a failed
 				// track, so this check settles last.
@@ -94,6 +91,8 @@ export class Consumer<T> {
 					throw err;
 				},
 			);
+		this.#reading = read.catch(() => undefined);
+		return read;
 	}
 
 	async #read(): Promise<Timed<T> | undefined> {
@@ -118,8 +117,8 @@ export class Consumer<T> {
 			}
 
 			const frame = await this.#readFrame(this.#group).catch((err: unknown) => {
-				// An aborted group carries no reason, but a producer that aborts it fails the track
-				// too, so a reader gets the producer's error rather than the group's bare cancel.
+				// An aborted group carries no reason, but a producer that gives it up closes the track
+				// too, so a reader gets the track's error rather than the group's bare cancel.
 				throw this.#track.closed.peek() ?? err;
 			});
 			if (this.#closed) return undefined;

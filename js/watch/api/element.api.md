@@ -11,11 +11,31 @@ import { Net } from "@moq/watch";
 import { Signals } from "@moq/watch";
 import { Sync } from "@moq/watch";
 import { Text } from "@moq/watch";
+import { Timeline } from "@moq/watch";
+import { TimelineDelay } from "@moq/watch";
 import { Video } from "@moq/watch";
+
+export class MoqSync extends HTMLElement {
+	constructor();
+	attributeChangedCallback(name: "cap" | "delay", oldValue: null | string, newValue: null | string): void;
+	get cap(): Clock.Duration;
+	set cap(value: Clock.Duration);
+	close(): void;
+	connectedCallback(): void;
+	readonly controls: {
+		cap: Signals.Signal<Clock.Duration>;
+		delay: Signals.Signal<TimelineDelay>;
+	};
+	get delay(): TimelineDelay;
+	set delay(value: TimelineDelay);
+	disconnectedCallback(): void;
+	static observedAttributes: readonly ["delay", "cap"];
+	get timeline(): Timeline;
+}
 
 export default class extends HTMLElement {
 	constructor();
-	attributeChangedCallback(name: "delay" | "lookahead" | "stretch" | "url" | "echo" | "name" | "follow" | "volume" | "muted" | "paused" | "visible" | "backend" | "versions" | "video-priority" | "audio-priority" | "announced" | "buffer" | "catalog-format" | "captions", oldValue: string | null, newValue: string | null): void;
+	attributeChangedCallback(name: "audio-priority" | "backend" | "captions" | "catalog-format" | "delay" | "echo" | "follow" | "lookahead" | "muted" | "name" | "paused" | "stretch" | "url" | "versions" | "video-priority" | "visible" | "volume", oldValue: null | string, newValue: null | string): void;
 	readonly audio: Audio.Decoder;
 	get audioPriority(): number;
 	set audioPriority(value: number);
@@ -28,6 +48,7 @@ export default class extends HTMLElement {
 	set catalog(value: Hang.Catalog.Root | undefined);
 	get catalogFormat(): CatalogFormat | undefined;
 	set catalogFormat(value: CatalogFormat | undefined);
+	close(): void;
 	connectedCallback(): void;
 	readonly connection: Net.Connection;
 	readonly controls: {
@@ -67,8 +88,8 @@ export default class extends HTMLElement {
 	get muted(): boolean;
 	set muted(value: boolean);
 	get name(): Net.Path.Valid;
-	set name(value: string | Net.Path.Valid);
-	static observedAttributes: readonly ["url", "versions", "name", "paused", "volume", "muted", "visible", "backend", "video-priority", "audio-priority", "follow", "announced", "buffer", "delay", "lookahead", "stretch", "catalog-format", "captions", "echo"];
+	set name(value: Net.Path.Valid | string);
+	static observedAttributes: readonly ["url", "versions", "name", "paused", "volume", "muted", "visible", "backend", "video-priority", "audio-priority", "follow", "delay", "lookahead", "stretch", "catalog-format", "captions", "echo"];
 	get paused(): boolean;
 	set paused(value: boolean);
 	readonly renderer: Video.Renderer;
@@ -80,7 +101,7 @@ export default class extends HTMLElement {
 	readonly text: Text.Source;
 	readonly textRenderer: Text.Renderer;
 	get url(): URL | undefined;
-	set url(value: string | URL | undefined);
+	set url(value: URL | string | undefined);
 	get versions(): readonly string[] | undefined;
 	set versions(value: readonly string[] | undefined);
 	readonly video: Video.Decoder;

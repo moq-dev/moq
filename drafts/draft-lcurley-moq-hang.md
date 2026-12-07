@@ -135,9 +135,14 @@ Publishers SHOULD emit lowercase hex; consumers MUST accept either case.
 In contrast, `cmaf` `init` ({{container}}) and {{moqmpegts}} binary fields use base64 ({{!RFC4648, Section 4}}).
 
 ## Track Identity {#identity}
-A track name always refers to the same content and decoder configuration: `codec`, `description`, `container`, plus `displayAspectWidth`, `displayAspectHeight`, and `interlaced` (video) or `sampleRate` and `numberOfChannels` (audio).
+A track name always refers to the same content. The following fields determine a rendition's track identity.
+
+- Video uses `codec`, `description`, `container`, `displayAspectWidth`, `displayAspectHeight`, and `interlaced`.
+- Audio uses `codec`, `description`, `container`, `sampleRate`, and `numberOfChannels`.
+- Text uses `format` and `container`.
+
 Publishers MUST NOT change these fields for an existing track name, and MUST NOT reuse a removed track name with a different identity; identity changes require a new track name (optionally keeping the rendition ID via `track`) or a new broadcast Identity {{moql}}.
-Consumers MAY configure a decoder once per track from the catalog.
+Consumers MAY configure a decoder, demuxer, or cue parser once per track from the catalog.
 
 All other rendition fields (`codedWidth`, `codedHeight`, `bitrate`, `framerate`, `enabled`, `preference`, `color`, `projection`, `stereo`, `layout`, `jitter`, `delay`) and video `display`/`rotation`/`flip` are live state and MAY update in place within their own rules (picture size changes require a keyframe and no out-of-band parameter sets in `description`, within the declared `codec` profile/level).
 
@@ -299,6 +304,7 @@ type AudioSchema = {
 }
 
 type AudioDecoderConfigExtensions = {
+  "lang": string | undefined,
   "layout": string | undefined,
   "warmup": number | undefined,
 }
@@ -307,6 +313,7 @@ type AudioDecoderConfigExtensions = {
 Each rendition extends {{webcodecs}} `AudioDecoderConfig` with {{common}} and `AudioDecoderConfigExtensions`.
 `sampleRate` and `numberOfChannels` describe decoded output (for HE-AAC, the SBR rate and 2 channels under parametric stereo).
 
+- `lang`: BCP-47 {{!RFC5646}} language tag, if known. MSF {{moqmsf}} conversion preserves it and assigns separate alternate groups to different audio languages.
 - `layout`: decoded channel layout (not part of track identity; absent = codec default; unrecognized MUST be treated as absent). `"ambisonic"` selects full-sphere AmbiX (ACN order, SN3D normalization) of order `N` where `numberOfChannels == (N+1)^2 >= 4` (otherwise malformed).
 - Opus timestamps include OpusHead pre-skip: consumers present decoded samples earlier by `pre_skip` at 48 kHz so the first kept sample plays at the first frame's timestamp.
 
@@ -357,7 +364,7 @@ Each frame replaces the preceding revision of the same segment in that group. A 
     {"text": "like", "start": 12.48, "end": 12.61, "confidence": 0.98},
     {"text": "a", "start": 12.62, "end": 12.70}
   ],
-  "entities": [{"label": "phrase", "value": "like a", "start_word": 0, "end_word": 2}]
+  "entities": [{"label": "phrase", "value": "like a", "words": {"start": 0, "end": 2}}]
 }
 ~~~
 
@@ -366,8 +373,8 @@ A player displaying live captions compares each revision's end with the shared p
 
 Optional members are a BCP-47 `lang`, nonnegative integer `speaker` local to this recognition session, `words`, and `entities`.
 Each word has `text`, `start` and `end`, and MAY have a `speaker` and a `confidence` from zero to one.
-Each entity has string `label` and `value`, integer word indices, and optional `confidence` in the same range.
-Readers MUST refuse a revision with entities unless it is final, words are present, and every entity satisfies `0 <= start_word < end_word <= words.length`.
+Each entity has string `label` and `value`, a `words` object, and optional `confidence` in the same range.
+An entity's `words.start` and `words.end` are integer word indices, not seconds. Readers MUST refuse a revision with entities unless it is final, words are present, and every entity satisfies `0 <= words.start < words.end <= n`, where `n` is the segment's word count.
 
 ## Data Tracks {#data}
 Non-media application tracks are split by payload encoding into `json` (UTF-8 JSON values) and `binary` (opaque bytes):
@@ -474,7 +481,7 @@ Rules:
 - Renditions are keyed by the soliciting catalog's unique rendition IDs (even for referenced broadcasts).
 - `frames`/`bytes` count cumulative media payload frames and bytes sent (publisher) or received (viewer); publisher `keyframes` counts sent keyframes and `skipped` frames skipped before sending; viewer `decoded`, `late`, and `errors` count decoded frames, frames too late for playout, and decode errors.
 - `stalls` counts playout stalls, `stalled` is cumulative stalled duration, and `underruns` counts audio buffer underruns; `bitrate` is the latest target encoder bitrate; `arrival` pairs the newest received media timestamp with its arrival wall time.
-- `transport` describes the reporting connection: latest round-trip time `rtt`, estimated bitrate `rate`, cumulative loss counters `lostBytes`/`lostPackets`, cumulative `sentBytes` the connection sent across every broadcast it carries (as its stack counts them), `uptime`, the milliseconds the reporter has run on its monotonic clock, and sample `age` at reporting time; gauges MUST NOT be summed across reports.
+- `transport` describes the reporting connection: latest round-trip time `rtt`, estimated bitrate `rate` in the direction the reported media crosses the connection (a publisher's send rate, a viewer's receive rate), cumulative loss counters `lostBytes`/`lostPackets`, cumulative `sentBytes` the connection sent across every broadcast it carries (as its stack counts them), `uptime`, the milliseconds the reporter has run on its monotonic clock, and sample `age` at reporting time; gauges MUST NOT be summed across reports.
 - MSF conversion carries neither `stats` nor `echo`.
 
 
@@ -566,7 +573,7 @@ An edge serves a broadcast as HLS/DASH using a fixed segment grid derived solely
 - **Segment length**: smallest whole multiple of `sync.interval` that is at least 1 second. Grid lines fall at every multiple of segment length in PTS time.
 - **Placement**: each group spans `[group_start, next_group_start)` (or first frame timestamp if untimed) and belongs to the segment of the first grid line it contains, or if it contains none, the line it starts after. Segments hold whole groups and share numbering across all renditions. A segment starts at its first group's start, or at its grid line when that group starts after it; a gap starts at its line; each lasts until the next segment starts. HLS addresses segments by segment number (media sequence and URL), DASH by `$Time$`.
 - **Gaps & overruns**: a grid line where no group starts a segment is emitted as HLS `EXT-X-GAP` and omitted from DASH `SegmentTimeline`. Overrunning groups stay at their first line; surrounding duration policy is up to the edge.
-- **Durations & listing**: `EXT-X-TARGETDURATION` is `ceil(2 * segment_length / 1000)` seconds (where `segment_length` is in milliseconds). A segment is listed once a later segment starts or the track ends (joining mid-segment waits for the next segment start). Backwards timestamps start a per-rendition discontinuity (`EXT-X-PROGRAM-DATE-TIME` resynchronizes across renditions).
+- **Durations & listing**: `EXT-X-TARGETDURATION` is `ceil(2 * segment_length / 1000)` seconds (where `segment_length` is in milliseconds). A segment is listed once a later segment starts and, where the edge learns where groups end, its last group has ended, or once the track ends (joining mid-segment waits for the next segment start), so its duration and its media agree on where its content ends. Backwards timestamps start a per-rendition discontinuity (`EXT-X-PROGRAM-DATE-TIME` resynchronizes across renditions).
 
 
 # MPEG-TS {#mpegts}
@@ -602,7 +609,9 @@ This document has no IANA actions.
 ## moq-hang-04
 {:numbered="false"}
 
+- Added optional audio rendition `lang` and grouped MSF audio alternatives by language.
 - Added `transport.sentBytes` and `transport.uptime`.
+- `transport.rate` follows the direction of the reported media: a publisher's send estimate, a viewer's receive estimate.
 - A Group's transport timestamps never decrease: a `legacy` or `loc` publisher stamps a reordered frame at the newest presentation time so far in its Group while its prefix keeps its own.
 - An HLS or DASH edge places a group on the segment grid by its start rather than its first frame's timestamp, and a hole between groups whose skipped starts the publisher declared is no playhead event.
 - A reader refuses a JSON frame in which an object repeats a member name.
@@ -620,7 +629,7 @@ This document has no IANA actions.
 - Added an optional `track` field to video, audio, text, `json`, and `binary` entries naming the track in its broadcast; the entry's key is its ID and names the track when `track` is absent. A consumer MUST reject a catalog using one ID for both a video and an audio rendition.
 - A `broadcast` reference and an echo `path` are spelled like a path: one with an empty segment or a lone `\` refuses the catalog instead of collapsing.
 - Specified conversion between relative broadcast references and MSF track namespaces without changing track identity.
-- Fixed a track's identity for its name ({{identity}}); every other field updates in place.
+- Fixed a track's identity for its name ({{identity}}), including `format` and `container` for text renditions. Other fields update in place within their own rules.
 - A malformed audio or video rendition ({{malformed}}) refuses the catalog.
 - Added the `transcript` text format ({{transcript}}).
 - Defined `bitrate`, `jitter`, `delay`, `enabled` (replacing `stalled`), video `preference`, `reorder`, `displayAspectWidth`/`displayAspectHeight`, `color`, `projection`, `stereo`, `interlaced`, audio `layout`, `warmup`, Opus pre-skip, ADTS vs raw AAC, `ttml` framing, and MSF text conversion.

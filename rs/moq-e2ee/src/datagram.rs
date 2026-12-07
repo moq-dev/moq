@@ -111,11 +111,6 @@ impl Producer {
 	pub fn finish(self) {
 		self.inner.finish();
 	}
-
-	/// Abort the track with `err`, consuming the handle.
-	pub fn abort(self, err: moq_net::Error) {
-		self.inner.abort(err);
-	}
 }
 
 impl fmt::Debug for Producer {

@@ -21,9 +21,9 @@ async function withClock(fn: (clock: { advance: (ms: number) => Promise<void> })
 
 // A track caching into `pool`, as a broadcast's tracks do.
 function pooled(pool: cache.Pool, name = "test"): TrackProducer {
-	const producer = new TrackProducer(name);
+	const producer = new TrackProducer(name, { maxAge: null });
 	hooks.poolTrack(producer, pool);
-	return producer.accept({ maxAge: null });
+	return producer;
 }
 
 function finished(producer: TrackProducer, size: number): bigint {
@@ -258,9 +258,7 @@ test("a forgotten skip below the start settles on the fill answer", async () => 
 
 // A forgotten skip under the start with unaccounted keys below it still settles a reader starting
 // inside it on the fill's answer: the copy accounts the skip's own keys, so the live feed owes none
-// of them. JS asks the evicted group as its own fill, as above. Mirrors Rust
-// `a_forgotten_skip_above_unaccounted_keys_settles_on_the_fill_answer` and
-// `a_forgotten_skip_under_the_start_accounts_its_keys_alone`.
+// of them. JS asks the evicted group as its own fill, as above.
 test("a forgotten skip above unaccounted keys settles on the fill answer", async () => {
 	await withClock(async (clock) => {
 		const pool = new cache.Pool({ expiry: Duration.millis(10_000) });
@@ -306,8 +304,7 @@ test("a forgotten skip above unaccounted keys settles on the fill answer", async
 
 // A forgotten skip under the start stays accounted once the feed's start moves below it: the
 // publisher reported it already and does not report it again, so a reader from below the old start
-// asks a fill for its keys rather than wait on the live feed for good. Mirrors Rust
-// `a_forgotten_skip_under_a_start_moved_below_it_settles_on_the_fill_answer`.
+// asks a fill for its keys rather than wait on the live feed for good.
 test("a forgotten skip under a start moved below it settles on the fill answer", async () => {
 	await withClock(async (clock) => {
 		const pool = new cache.Pool({ expiry: Duration.millis(10_000) });

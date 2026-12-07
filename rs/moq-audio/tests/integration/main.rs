@@ -4,5 +4,7 @@
 //! dependencies again, so add new integration tests here as a module.
 
 mod import;
+#[cfg(target_os = "windows")]
+mod mediafoundation;
 mod playback;
 mod roundtrip;

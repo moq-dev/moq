@@ -12,7 +12,7 @@ use kuic::{VarInt, recv, stream::Dir};
 )]
 mod common;
 
-use common::{Pair, Setup, Sink, ThreadCpu, WriteNow, payload};
+use common::{Pair, Setup, Sink, StreamsNow, ThreadCpu, WriteNow, payload};
 
 /// Stream data per packet, so a stream of `n` packets spans about `n` datagrams.
 const PACKET: usize = 1100;
@@ -43,7 +43,7 @@ fn bench_loss(c: &mut Criterion<ThreadCpu>) {
 							let target = pair.server.received.finished + streams as u64;
 							let conn = pair.client();
 							for _ in 0..streams {
-								let id = conn.streams().open(Dir::Uni, Default::default()).expect("stream limit");
+								let id = conn.streams().open_now(Dir::Uni, Default::default());
 								let mut stream = conn.send_stream(id);
 								assert_eq!(stream.write_now(&mut data.clone()), data.len());
 								stream.finish().unwrap();
@@ -79,7 +79,7 @@ fn bench_reset(c: &mut Criterion<ThreadCpu>) {
 						let conn = pair.client();
 						let ids: Vec<_> = (0..streams)
 							.map(|_| {
-								let id = conn.streams().open(Dir::Uni, Default::default()).expect("stream limit");
+								let id = conn.streams().open_now(Dir::Uni, Default::default());
 								assert_eq!(conn.send_stream(id).write_now(&mut data.clone()), bytes);
 								id
 							})
@@ -140,7 +140,7 @@ fn receive(pair: &mut Pair, data: &Bytes, streams: usize) {
 	let target = pair.server.received.finished + streams as u64;
 	let conn = pair.client();
 	for _ in 0..streams {
-		let id = conn.streams().open(Dir::Uni, Default::default()).expect("stream limit");
+		let id = conn.streams().open_now(Dir::Uni, Default::default());
 		let mut stream = conn.send_stream(id);
 		assert_eq!(stream.write_now(&mut data.clone()), data.len());
 		stream.finish().unwrap();
@@ -318,7 +318,7 @@ fn bench_reset_debt(c: &mut Criterion<ThreadCpu>) {
 							let conn = pair.client();
 							let ids: Vec<_> = (0..resets)
 								.map(|_| {
-									let id = conn.streams().open(Dir::Uni, Default::default()).expect("stream limit");
+									let id = conn.streams().open_now(Dir::Uni, Default::default());
 									assert_eq!(conn.send_stream(id).write_now(&mut data.clone()), PACKET);
 									id
 								})
@@ -335,15 +335,11 @@ fn bench_reset_debt(c: &mut Criterion<ThreadCpu>) {
 
 							// Read the resets, freeing the streams, and restore the window.
 							let conn = pair.server.conn();
-							while let Some(id) = conn.streams().accept(Dir::Uni) {
-								let mut stream = conn.recv_stream(id);
-								let mut chunks = stream.read().unwrap();
+							while let Some(id) = conn.streams().accept_now(Dir::Uni) {
 								assert!(matches!(
-									chunks.poll_next(&kio::Waiter::noop(), usize::MAX),
-									Poll::Ready(Err(recv::Error::Reset))
+									conn.recv_stream(id).poll_lease(&kio::Waiter::noop(), 1),
+									Poll::Ready(Err(recv::Error::Reset(_)))
 								));
-								chunks.finalize();
-								assert!(stream.received_reset().unwrap().is_some());
 							}
 							let mut limits = kuic::Limits::default();
 							limits.receive_window = std::num::NonZeroU64::new(window as u64);

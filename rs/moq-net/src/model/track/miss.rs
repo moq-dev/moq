@@ -2450,6 +2450,14 @@ impl Lost {
 		self.dropped.clear();
 	}
 
+	/// Forget every run the feed dropped from `from` on, past the track's end, where nothing
+	/// exists to ask for. Their entries in the order expire as usual, forgetting nothing then.
+	pub fn forget_dropped_from(&mut self, from: u64) {
+		if from < u64::MAX {
+			self.dropped.remove(from..u64::MAX);
+		}
+	}
+
 	/// The parts of `run` the feed has not itself dropped, even if its floor moved lower.
 	pub(super) fn not_dropped<'a>(&'a self, run: &'a ops::Range<u64>) -> impl Iterator<Item = ops::Range<u64>> + 'a {
 		self.dropped.gaps(run)
@@ -3515,7 +3523,7 @@ mod tests {
 					.map(|(&key, _)| key);
 				for at in cached.chain(std::iter::once(run.end)) {
 					for (part, budget) in drift.budget.runs(from..at) {
-						if state.poll_drifted(part.start, &drift.edge.servable, budget, None, &waiter) {
+						if state.poll_drifted_wall(part.start, &drift.edge.servable, budget, None, &waiter, |_| {}) {
 							stale.insert(part);
 						}
 					}
@@ -3857,7 +3865,8 @@ mod tests {
 		// One fill answers: only its join is looked at again, and the later task wakes.
 		let fill = std::future::poll_fn(|cx| requests.poll_requested_fill(&kio::Waiter::new(cx.waker().clone())))
 			.await
-			.unwrap();
+			.unwrap()
+			.expect("a live track");
 		let woken = second.0.load(Ordering::Relaxed);
 		fill.drop_groups(fill.start().group..fill.end());
 		assert!(
@@ -3934,7 +3943,8 @@ mod tests {
 
 		let fill = std::future::poll_fn(|cx| requests.poll_requested_fill(&kio::Waiter::new(cx.waker().clone())))
 			.await
-			.unwrap();
+			.unwrap()
+			.expect("a live track");
 		let (read_woken, drops_woken) = (read.0.load(Ordering::Relaxed), drops.0.load(Ordering::Relaxed));
 		fill.drop_groups(fill.start().group..fill.end());
 		assert!(read.0.load(Ordering::Relaxed) > read_woken, "the parked read wakes");

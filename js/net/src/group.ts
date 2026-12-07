@@ -7,7 +7,7 @@ import { type Instant, now } from "@moq/clock";
 import { Derived, type Dispose, type GetPromise, type Getter, Once, race, Signal } from "@moq/signals";
 import type { Charge } from "./cache.ts";
 import { FrameTooLarge, ProtocolViolation, StreamCode, StreamError, TimestampMismatch } from "./error.ts";
-import { Compression, encodable, stored } from "./flate/group.ts";
+import { acceptable, Compression, stored } from "./flate/group.ts";
 import {
 	Chunked,
 	chunkChanged,
@@ -37,7 +37,6 @@ import { rescaleIn } from "./rescale.ts";
 import { floorAt, type Timescale, type Timestamp } from "./time.ts";
 import type { Info as TrackInfo } from "./track.ts";
 import { checkKey, RESERVED } from "./util/key.ts";
-import { MAX_FRAME_BYTES } from "./util/limits.ts";
 import { watchVia } from "./util/watch.ts";
 
 // A live tail budget, including a conservative charge for each frame's object and queue slot.
@@ -153,6 +152,12 @@ class GroupState {
 	// The first frame the group teeing into this mirror wrote here. A copy that took over a failed
 	// one tees from where that one stopped, so the frames below came from the failed copy.
 	from = 0;
+	// The last frame whose moq-timestamp Object ID was derived from frame 0, with that ID, so a
+	// join's Largest Object resumes the derivation instead of redoing it (see `timedId`). Shared
+	// with every mirror, which holds the same frame objects at the same indices, so each join's
+	// fresh mirror resumes it too. Valid while that frame object still sits at its index: a
+	// mirror can drop a frame cut short. Weak, so a frame shed from the tail frees its payload.
+	timedLast: { current?: { timescale: Timescale; index: number; frame: WeakRef<Frame>; id: bigint } } = {};
 
 	constructor(start: bigint) {
 		this.start = start;
@@ -238,6 +243,37 @@ function timedIds(state: GroupState, timescale: Timescale): bigint[] | undefined
 		ids.push(timestampObjectId(state.start, prior, BigInt(floorAt(stamp, timescale))).id);
 	}
 	return ids;
+}
+
+/**
+ * The moq-timestamp Object ID of frame `index`, as `timedIds` derives it, resumed from the last
+ * one derived. Mirrors the Rust `GroupState::timed_id`.
+ */
+function timedId(state: GroupState, timescale: Timescale, index: number): bigint | undefined {
+	if (state.index !== 0 || index < 0) return undefined;
+	const frames = state.frames.peek();
+	const memo = state.timedLast.current;
+	const held = memo?.frame.deref();
+	const resume =
+		memo !== undefined &&
+		held !== undefined &&
+		memo.timescale === timescale &&
+		memo.index <= index &&
+		frames.at(memo.index) === held;
+	let prior = resume ? memo.id : undefined;
+	// The last queued frame derived, published once the scan ends: one weak reference per lookup.
+	let last: { index: number; frame: Frame; id: bigint } | undefined;
+	for (let at = resume ? memo.index + 1 : 0; at <= index; at++) {
+		const frame = frames.at(at);
+		// The open DEFLATE frame's header counts at its index before the frame enters the queue.
+		const header = at === frames.length ? state.pendingHeader : undefined;
+		const stamp = frame?.timestamp ?? header?.info.timestamp;
+		if (stamp?.scale === undefined) return undefined;
+		prior = timestampObjectId(state.start, prior, BigInt(floorAt(stamp, timescale))).id;
+		if (frame) last = { index: at, frame, id: prior };
+	}
+	if (last) state.timedLast.current = { timescale, index: last.index, frame: new WeakRef(last.frame), id: last.id };
+	return prior;
 }
 
 function appendFrame(state: GroupState, frame: Frame) {
@@ -373,9 +409,6 @@ export class Producer {
 			if (compressed && state.index !== 0) throw new ProtocolViolation("compressed group lacks its prefix");
 			if (compressed && Array.from(state.frames.peek()).some((frame) => frame instanceof Chunked))
 				throw new ProtocolViolation("compressed group holds a streamed frame");
-			// A frame written before the track chose compression is encoded and sent whole too.
-			if (compressed && Array.from(state.frames.peek()).some((frame) => !encodable(frame.payload.byteLength)))
-				throw new FrameTooLarge();
 			state.compressed = compressed;
 			if (!compressed) return;
 			const flate = new Compression();
@@ -486,7 +519,7 @@ export class Producer {
 			const state = group.#state;
 			const last = state.frameCount - 1;
 			if (last < 0) return undefined;
-			const id = timedIds(state, timescale)?.[last];
+			const id = timedId(state, timescale, last);
 			if (id !== undefined) return id;
 			// A copy without frame 0 answers its last timestamp's offset, which the ID is never below.
 			const latest = state.latestTimestamp;
@@ -494,6 +527,7 @@ export class Producer {
 			const offset = BigInt(floorAt(latest, timescale)) - state.start;
 			return offset > 0n ? offset : 0n;
 		};
+		hooks.groupSourceTimedId = (group, index, timescale) => timedId(group.#state, timescale, index);
 		hooks.groupTimedFrame = (group, id, timescale) => {
 			const state = group.#state;
 			const ids = timedIds(state, timescale);
@@ -574,6 +608,7 @@ export class Producer {
 		const dst = new GroupState(this.start);
 		dst.timestamp = this.#state.timestamp;
 		dst.latest = this.#state.latest;
+		dst.timedLast = this.#state.timedLast;
 		dst.flate = this.#state.flate;
 		dst.open = this.#state.open;
 		dst.compressed = this.#state.compressed;
@@ -669,8 +704,6 @@ export class Producer {
 		const frame = { payload: EMPTY, timestamp };
 		const flate = this.#state.flate;
 		if (flate) {
-			// A compressed frame is encoded whole once written, as `writeFrame` does.
-			if (!encodable(size)) throw new FrameTooLarge();
 			const scaled = this.#rescale(frame);
 			const commits = this.#admit(scaled);
 			const pending: OpenFrame = {
@@ -735,16 +768,13 @@ export class Producer {
 
 	#writeFrame(frame: Frame, inflated?: number) {
 		if (this.#meta) throw new Error("a metadata group holds no payload");
-		// A plain frame written whole is the writer's own buffer, at any size. A compressed one
-		// is sent whole, so its slice must fit: a received one as declared, a local one encoded.
-		const size = frame.payload.byteLength;
-		if (this.#state.flate && (inflated === undefined ? !encodable(size) : size > MAX_FRAME_BYTES))
-			throw new FrameTooLarge();
-		if ((inflated ?? 0) > MAX_FRAME_BYTES) throw new FrameTooLarge();
-		frame = this.#rescale(frame);
-		const commits = this.#admit(frame);
+		// A frame written whole is the writer's own buffer, at any size, compressed or not. A
+		// received slice is held to what its declared plain size allows.
 		if (inflated !== undefined && (!this.#state.flate || !Number.isSafeInteger(inflated) || inflated < 0))
 			throw new ProtocolViolation("unexpected inflated frame size");
+		if (inflated !== undefined && !acceptable(frame.payload.byteLength, inflated)) throw new FrameTooLarge();
+		frame = this.#rescale(frame);
+		const commits = this.#admit(frame);
 
 		const created = now();
 		frame = new Landed(frame, created);
@@ -923,8 +953,9 @@ export class Producer {
 	/**
 	 * Gives the group up for now, as dropping a Rust `group::Producer` unfinished does: readers that
 	 * have not drained it end with `StreamCode.Cancel`, and the track lets it go as it would an
-	 * evicted group, recording nothing, so a reader that still wants it asks a fill for it again. A
-	 * no-op once the group finished, aborted, or skipped. Mirrors the Rust `group::Producer::abort`.
+	 * evicted group, so a reader that still wants it asks a fill for it again, though an end declared
+	 * above it settles clean only once the group is created again whole, skipped, or dropped. A no-op
+	 * once the group finished, aborted, or skipped. Mirrors the Rust `group::Producer::abort`.
 	 */
 	abort(): void {
 		this.#end(new StreamError(StreamCode.Cancel, { message: "group aborted" }));
@@ -1470,7 +1501,7 @@ export class Consumer {
 			while (!group.#verdict.peek() && group.#readBufferedFrame(false, "stream")) {}
 		};
 		hooks.groupIndex = (group) => group.#index();
-		hooks.groupTimedId = (group, index, timescale) => timedIds(group.#state, timescale)?.[index];
+		hooks.groupTimedId = (group, index, timescale) => timedId(group.#state, timescale, index);
 		hooks.groupSettledFrames = (group) =>
 			group.#state.closed.peek() === null ? group.#state.total.peek() : undefined;
 		hooks.groupFirstFrame = (group) => group.#state.offset;
@@ -1925,18 +1956,6 @@ export class Consumer {
 			this.#refresh();
 			throw verdict;
 		}
-	}
-
-	/** Reads the next frame and decodes its payload as a UTF-8 string. */
-	async readString(): Promise<string | undefined> {
-		const frame = await this.readFrame();
-		return frame ? new TextDecoder().decode(frame.payload) : undefined;
-	}
-
-	/** Reads the next frame and parses its payload as JSON. */
-	async readJson(): Promise<unknown | undefined> {
-		const frame = await this.readString();
-		return frame !== undefined ? JSON.parse(frame) : undefined;
 	}
 
 	/**

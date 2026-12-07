@@ -10,6 +10,7 @@
 //! driver task per connection.
 
 mod connection;
+pub mod datagram;
 mod endpoint;
 pub mod recv;
 pub mod send;

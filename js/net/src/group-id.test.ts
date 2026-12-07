@@ -21,21 +21,21 @@ const MAX_QUIC = 2n ** 62n - 1n;
 
 const url = new URL("https://localhost:4443/test");
 
-/** A negotiated wire: the protocol to offer, an explicit version where no ALPN names one. */
+/** A negotiated wire: the protocol to offer, an explicit version list where no ALPN names one. */
 interface Wire {
 	name: string;
 	protocol: string;
-	version?: number;
+	versions?: string[];
 }
 
 const WIRES: Wire[] = [
-	{ name: "lite-01", protocol: "", version: Lite.Version.DRAFT_01 },
-	{ name: "lite-02", protocol: "", version: Lite.Version.DRAFT_02 },
+	{ name: "lite-01", protocol: "", versions: ["moq-lite-01"] },
+	{ name: "lite-02", protocol: "", versions: ["moq-lite-02"] },
 	{ name: "lite-03", protocol: Lite.ALPN_03 },
 	{ name: "lite-04", protocol: Lite.ALPN_04 },
 	{ name: "lite-05", protocol: Lite.ALPN_05 },
 	{ name: "lite-06", protocol: Lite.ALPN_06 },
-	{ name: "lite-07-wip", protocol: Lite.ALPN_07_WIP },
+	{ name: "lite-07", protocol: Lite.ALPN_07 },
 	{ name: "ietf-18", protocol: Ietf.ALPN.DRAFT_18 },
 	{ name: "ietf-20", protocol: Ietf.ALPN.DRAFT_20 },
 	{ name: "ietf-22", protocol: Ietf.ALPN.DRAFT_22 },
@@ -55,7 +55,7 @@ async function forward(input: BroadcastConsumer): Promise<BroadcastProducer> {
 			for (let frame = await group.readFrame(); frame; frame = await group.readFrame()) out.writeFrame(frame);
 			out.finish();
 		}
-	})().catch((err: unknown) => video.abort(err instanceof Error ? err : new Error(String(err))));
+	})().catch((err: unknown) => hooks.abortTrack(video, err instanceof Error ? err : new Error(String(err))));
 	return copy;
 }
 
@@ -67,8 +67,8 @@ for (const wire of WIRES) {
 		const relay = new OriginProducer();
 		const [publisher, ingest, serve, viewer] = await Promise.all([
 			connect({ url, transport: upstream.client, publish: source.consume() }),
-			accept({ transport: upstream.server, url, version: wire.version }),
-			accept({ transport: downstream.server, url, version: wire.version, publish: relay.consume() }),
+			accept({ transport: upstream.server, url, versions: wire.versions }),
+			accept({ transport: downstream.server, url, versions: wire.versions, publish: relay.consume() }),
 			connect({ url, transport: downstream.client }),
 		]);
 

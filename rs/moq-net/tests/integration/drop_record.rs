@@ -22,7 +22,8 @@ const GROUPS: u64 = 10;
 /// Reaches groups 6 and up: group 5 ends at 6s, a full 3s behind the 9s edge.
 const NARROW: Duration = Duration::from_millis(2500);
 
-const LITE07: &str = "moq-lite-07-wip";
+const LITE06: &str = "moq-lite-06";
+const LITE07: &str = "moq-lite-07";
 
 fn origin(hop: u64, pool: cache::Pool) -> origin::Producer {
 	let mut config = origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
@@ -483,10 +484,11 @@ async fn an_ordered_reader_is_told_of_every_group_the_origin_evicted() {
 	const EXPIRY: Duration = Duration::from_secs(10);
 	const PAYLOAD: usize = 16 * 1024;
 	const WRITTEN: u64 = 4;
-	for versions in [[LITE07, LITE07]] {
+	for versions in [[LITE07, LITE07], [LITE06, LITE06]] {
 		kio::clock::timeout(TIMEOUT * 10, async {
-			// One stream of credit past the Announce Stream that lite-07 holds: group 0's, held from the relay,
-			// so the rest queue.
+			// One stream of credit past the Announce Stream that lite-07 holds, taken by whichever
+			// group the origin serves first and held from the relay, so the rest queue. On
+			// lite-06 the relay reads the evicted groups as superseded, under no budget.
 			let credit = 2;
 			let chain = Chain::with_credit(versions, [expiring(EXPIRY), forever(), forever()], Some(credit)).await;
 			// A budget bounds the wait on a group a hop judged stale; none would fill it instead.
@@ -504,12 +506,6 @@ async fn an_ordered_reader_is_told_of_every_group_the_origin_evicted() {
 					))
 					.unwrap();
 				group.finish().unwrap();
-				// Newest first, the origin would serve the last written: let group 0 take the
-				// credit before the rest queue behind it. Time is simulated, so this only lets
-				// every task settle.
-				if key == 0 {
-					kio::clock::sleep(Duration::from_millis(1)).await;
-				}
 			}
 			// Nobody reads the queued groups, so the origin reclaims all but the newest.
 			kio::clock::sleep(EXPIRY * 3).await;

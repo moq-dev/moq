@@ -85,8 +85,8 @@ fn admission_case(c: &mut Criterion, skipped: bool) {
 								.unwrap();
 						}
 					}
-					while let Some(slot) = schedule.next(None).unwrap() {
-						black_box(slot.layout(&packet(1), 100, &packet(0x1fff)));
+					while let Some(mut slot) = schedule.next(None).unwrap() {
+						black_box(slot.layout(&packet(1), 100, &packet(0x1fff)).0);
 					}
 				});
 			});
@@ -148,8 +148,8 @@ fn tables(c: &mut Criterion) {
 								.unwrap();
 						}
 					}
-					while let Some(slot) = schedule.next(None).unwrap() {
-						black_box(slot.layout(&packet(1), 100, &packet(0x1fff)));
+					while let Some(mut slot) = schedule.next(None).unwrap() {
+						black_box(slot.layout(&packet(1), 100, &packet(0x1fff)).0);
 					}
 				});
 			});

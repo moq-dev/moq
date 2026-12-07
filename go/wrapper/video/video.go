@@ -37,23 +37,20 @@ func I420PixelFormat() PixelFormat { return ffi.MoqVideoPixelFormatI420() }
 // RgbaPixelFormat is tightly-packed RGBA, four bytes per pixel.
 func RgbaPixelFormat() PixelFormat { return ffi.MoqVideoPixelFormatRgba() }
 
-// EncoderBackend selects the encoder backend; build one with AutoEncoder, HardwareEncoder,
-// SoftwareEncoder, or NamedEncoder.
-type EncoderBackend = ffi.MoqVideoEncoderBackend
+// Backend selects a specific encoder or decoder backend; build one with HardwareBackend,
+// SoftwareBackend, or NamedBackend.
+type Backend = ffi.MoqVideoBackend
 
-// AutoEncoder prefers a platform hardware encoder, falling back to software.
-func AutoEncoder() EncoderBackend { return ffi.MoqVideoEncoderBackendAuto{} }
+// HardwareBackend requires a platform hardware codec, failing if none is available.
+func HardwareBackend() Backend { return ffi.MoqVideoBackendHardware{} }
 
-// HardwareEncoder requires a hardware encoder, failing if none is available.
-func HardwareEncoder() EncoderBackend { return ffi.MoqVideoEncoderBackendHardware{} }
+// SoftwareBackend requires the software codec (openh264, H.264 only).
+func SoftwareBackend() Backend { return ffi.MoqVideoBackendSoftware{} }
 
-// SoftwareEncoder requires the software encoder (openh264, H.264 only).
-func SoftwareEncoder() EncoderBackend { return ffi.MoqVideoEncoderBackendSoftware{} }
-
-// NamedEncoder selects a specific backend these bindings compile, such as "videotoolbox"
-// (macOS, iOS), "mediafoundation" (Windows), or "openh264" (software, everywhere). Naming
-// one this build lacks fails with a no-encoder error.
-func NamedEncoder(name string) EncoderBackend { return ffi.MoqVideoEncoderBackendNamed{Name: name} }
+// NamedBackend selects a specific backend these bindings compile, such as "videotoolbox"
+// (macOS, iOS), "mediafoundation" (Windows), "v4l2" (decode, Linux), or "openh264"
+// (software, everywhere). Naming one this build lacks fails with a no-codec error.
+func NamedBackend(name string) Backend { return ffi.MoqVideoBackendNamed{Name: name} }
 
 // FrameRate is an exact video frame rate in frames per second.
 type FrameRate = ffi.MoqVideoFrameRate
@@ -61,30 +58,31 @@ type FrameRate = ffi.MoqVideoFrameRate
 // EncoderInput declares the pixel layout, resolution, and framerate of written frames.
 type EncoderInput = ffi.MoqVideoEncoderInput
 
-// EncoderOutput configures the codec, bitrate, join, and backend preference; a nil Join keyframes every 2 seconds.
-type EncoderOutput = ffi.MoqVideoEncoderOutput
+// EncoderOutput configures the codec, bitrate, join, and backend preference.
+type EncoderOutput struct {
+	Codec Codec
+	// Bitrate is the target in bits per second; nil derives one from the resolution and framerate.
+	Bitrate *uint64
+	// Join is the time between join points; nil keyframes every 2 seconds.
+	Join *time.Duration
+	// Backend selects the encoder. Nil prefers a platform hardware encoder, falling back to
+	// software.
+	Backend Backend
+}
+
+func (o EncoderOutput) ffi() (ffi.MoqVideoEncoderOutput, error) {
+	var backend *Backend
+	if o.Backend != nil {
+		backend = &o.Backend
+	}
+	return ffi.MoqVideoEncoderOutput{Codec: o.Codec, Bitrate: o.Bitrate, Join: o.Join, Backend: backend}, bridge.NonNegative(o.Join, "join")
+}
 
 // Frame is one raw picture with its presentation timestamp.
 type Frame = ffi.MoqVideoFrame
 
 // Packet is one encoded access unit from an Encoder.
 type Packet = ffi.MoqVideoPacket
-
-// DecoderBackend selects the decoder backend; build one with AutoDecoder, HardwareDecoder,
-// SoftwareDecoder, or NamedDecoder.
-type DecoderBackend = ffi.MoqVideoDecoderBackend
-
-// AutoDecoder prefers a platform hardware decoder, falling back to software.
-func AutoDecoder() DecoderBackend { return ffi.MoqVideoDecoderBackendAuto{} }
-
-// HardwareDecoder requires a hardware decoder.
-func HardwareDecoder() DecoderBackend { return ffi.MoqVideoDecoderBackendHardware{} }
-
-// SoftwareDecoder requires a software decoder, such as OpenH264 for H.264.
-func SoftwareDecoder() DecoderBackend { return ffi.MoqVideoDecoderBackendSoftware{} }
-
-// NamedDecoder requires the named decoder, such as "openh264" or "v4l2".
-func NamedDecoder(name string) DecoderBackend { return ffi.MoqVideoDecoderBackendNamed{Name: name} }
 
 // DecoderOutput configures the decoder and how it delivers frames.
 type DecoderOutput struct {
@@ -95,11 +93,13 @@ type DecoderOutput struct {
 	Delay   moq.Delay
 	Surface bool
 	// Start is where to begin on a track that already holds groups; zero is media.DecodeStartOldest.
-	// A live player sets media.DecodeStartLatest so a reopened decoder skips the cached backlog.
+	// A live player sets media.DecodeStartLatest, which skips the cached backlog but reaches back by
+	// the playout delay, as far as the max delay and the track's max age keep groups, so a player
+	// switching renditions drops what it already showed.
 	Start media.DecodeStart
-	// Backend selects the decoder. Nil selects it automatically and may pick the
-	// higher-latency V4L2 decoder on a Raspberry Pi 4. Use SoftwareDecoder for OpenH264.
-	Backend DecoderBackend
+	// Backend selects the decoder. Nil prefers a platform hardware decoder, falling back to
+	// software, and may pick the higher-latency V4L2 decoder on a Raspberry Pi 4. Use SoftwareBackend for OpenH264.
+	Backend Backend
 }
 
 func (o DecoderOutput) ffi() (ffi.MoqVideoDecoderOutput, error) {
@@ -108,7 +108,7 @@ func (o DecoderOutput) ffi() (ffi.MoqVideoDecoderOutput, error) {
 	if o.Start != 0 {
 		start = &o.Start
 	}
-	var backend *DecoderBackend
+	var backend *Backend
 	if o.Backend != nil {
 		backend = &o.Backend
 	}
@@ -173,7 +173,8 @@ func NewRequestedProducer(ctx context.Context, catalog *media.CatalogProducer, r
 }
 
 func (o ProducerOptions) ffi() (ffi.MoqVideoProducerOptions, error) {
-	if err := bridge.NonNegative(o.Output.Join, "join"); err != nil {
+	output, err := o.Output.ffi()
+	if err != nil {
 		return ffi.MoqVideoProducerOptions{}, err
 	}
 	var bw **ffi.MoqAllocator
@@ -185,7 +186,7 @@ func (o ProducerOptions) ffi() (ffi.MoqVideoProducerOptions, error) {
 	if o.Lower != nil {
 		lower = &o.Lower.inner
 	}
-	return ffi.MoqVideoProducerOptions{Input: o.Input, Output: o.Output, Track: o.Track, Bandwidth: bw, Lower: lower}, nil
+	return ffi.MoqVideoProducerOptions{Input: o.Input, Output: output, Track: o.Track, Bandwidth: bw, Lower: lower}, nil
 }
 
 // Demand returns a watch-only handle to whether the track has subscribers.
@@ -233,11 +234,12 @@ type Encoder struct{ inner *ffi.MoqVideoEncoder }
 
 // NewEncoder opens a codec-only encoder, blocking while it starts.
 func NewEncoder(ctx context.Context, input EncoderInput, output EncoderOutput) (*Encoder, error) {
-	if err := bridge.NonNegative(output.Join, "join"); err != nil {
+	raw, err := output.ffi()
+	if err != nil {
 		return nil, err
 	}
 	inner, err := bridge.Call(ctx, nil, func(ctx context.Context) (*ffi.MoqVideoEncoder, error) {
-		return ffi.MoqVideoEncoderOpen(ctx, input, output)
+		return ffi.MoqVideoEncoderOpen(ctx, input, raw)
 	})
 	if err != nil {
 		return nil, err
@@ -271,20 +273,31 @@ func (e *Encoder) Close() { e.inner.Destroy() }
 // Consumer subscribes to a video rendition and yields decoded frames.
 type Consumer struct{ inner *ffi.MoqVideoConsumer }
 
-// Subscribe subscribes to the catalog rendition id, following its broadcast and track.
-func Subscribe(ctx context.Context, broadcast *moq.BroadcastConsumer, id string, rendition media.Video, output DecoderOutput) (*Consumer, error) {
-	out, err := output.ffi()
+// TrackConfig names a catalog rendition and how to decode it.
+type TrackConfig struct {
+	// ID is the rendition's key in the catalog.
+	ID string
+	// Rendition is the rendition configuration, from the catalog.
+	Rendition media.Video
+	// Output configures the decoder; the zero value takes the defaults.
+	Output DecoderOutput
+}
+
+// Subscribe subscribes to and decodes a catalog rendition, following its broadcast and track.
+func Subscribe(ctx context.Context, broadcast *moq.BroadcastConsumer, config TrackConfig) (*Consumer, error) {
+	out, err := config.Output.ffi()
 	if err != nil {
 		return nil, err
 	}
-	inner, err := ffi.MoqVideoConsumerSubscribe(ctx, bridge.BroadcastConsumer(broadcast), id, rendition, out)
+	inner, err := ffi.MoqVideoConsumerSubscribe(ctx, bridge.BroadcastConsumer(broadcast), ffi.MoqVideoTrackConfig{Id: config.ID, Rendition: config.Rendition, Output: out})
 	if err != nil {
 		return nil, err
 	}
 	return &Consumer{inner}, nil
 }
 
-// Read is one item a Consumer reads, in delivery order: a ReadFrame, ReadGap, or ReadEnd.
+// Read is one item a Consumer reads, in delivery order: a ReadFrame, ReadGap, ReadEnd, or
+// ReadUnknown.
 type Read interface{ read() }
 
 // ReadFrame is a decoded picture. Close its frame when done with it, since held
@@ -310,9 +323,13 @@ type ReadEnd struct {
 	End moq.Timestamp
 }
 
-func (ReadFrame) read() {}
-func (ReadGap) read()   {}
-func (ReadEnd) read()   {}
+// ReadUnknown is a read this version of the package cannot name yet; skip it.
+type ReadUnknown struct{}
+
+func (ReadFrame) read()   {}
+func (ReadGap) read()     {}
+func (ReadEnd) read()     {}
+func (ReadUnknown) read() {}
 
 // Next returns the next decoded frame, gap, or encoder end, or (nil, nil) when the
 // track ends. Close each frame when done with it.
@@ -328,6 +345,8 @@ func (d *Consumer) Next(ctx context.Context) (Read, error) {
 		return ReadGap{Timestamp: read.Timestamp, Duration: read.Duration}, nil
 	case ffi.MoqVideoReadEnd:
 		return ReadEnd{End: read.End}, nil
+	case ffi.MoqVideoReadUnknown:
+		return ReadUnknown{}, nil
 	}
 	return nil, fmt.Errorf("unknown video read: %T", *raw)
 }
@@ -369,14 +388,16 @@ func (f *DecodedFrame) Pixels(format PixelFormat) ([]byte, error) {
 
 // Surface borrows the decoder's surface, or returns nil when the frame is in CPU memory.
 // Only a Consumer with DecoderOutput.Surface set produces one, and it stays valid until Close.
-func (f *DecodedFrame) Surface() Surface {
-	if surface := f.inner.Surface(); surface != nil {
-		return *surface
+func (f *DecodedFrame) Surface() (Surface, error) {
+	surface, err := f.inner.Surface()
+	if err != nil || surface == nil {
+		return nil, err
 	}
-	return nil
+	return *surface, nil
 }
 
-// Close releases the frame's surface back to the decoder.
+// Close releases the frame's surface back to the decoder, on the calling goroutine. The
+// frame is unusable afterwards.
 func (f *DecodedFrame) Close() {
 	f.inner.Destroy()
 }

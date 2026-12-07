@@ -12,6 +12,7 @@
 use bytes::Bytes;
 use flate2::{Compress, Decompress, FlushCompress, FlushDecompress, Status};
 
+use super::frame::{Payload, SEGMENT};
 use crate::{Error, Result};
 
 /// zlib's default level: a good size/speed balance for small, repetitive payloads.
@@ -86,6 +87,18 @@ impl Encoder {
 	}
 }
 
+/// The most bytes [`Encoder::frame`] or any zlib-family deflate yields for `len` plain bytes,
+/// at any level, window, and memory level, whatever the window already holds.
+///
+/// zlib's conservative `deflateBound` for non-default settings: fixed-Huffman blocks of 9-bit
+/// literals cost about 13%, more than the 127-byte stored blocks of `memLevel` 1. The constant
+/// covers the block headers and the sync flush, whose stripped marker only shrinks the slice.
+/// A receiver refuses a slice past the bound of its declared inflated size, which bounds a
+/// slice by the frame it carries rather than by a separate cap.
+pub(crate) const fn bound(len: u64) -> u64 {
+	len + (len >> 3) + (len >> 8) + (len >> 9) + 13
+}
+
 /// Inflates a group's slices back into frames, in order.
 pub(super) struct Decoder(Box<Decompress>);
 
@@ -97,64 +110,145 @@ impl Decoder {
 
 	/// Inflate the next frame's `slice`, which must produce exactly `size` bytes.
 	///
-	/// Output grows as it is produced and stops at `size`, so a slice that inflates past
-	/// its declaration costs no more than the declaration. [`Error::WrongSize`] if the
-	/// output differs from `size`, [`Error::MalformedTrack`] if the slice is not DEFLATE or
-	/// ends the stream, which a group never does.
-	pub(super) fn frame(&mut self, slice: &[u8], size: usize) -> Result<Bytes> {
+	/// Inflates as a stream into [`SEGMENT`] segments, allocating each only once output
+	/// reaches it, and fails the moment output passes `size`: a slice that inflates past its
+	/// declaration costs no more than the declaration, and one that falls short costs only
+	/// what it produced. [`Error::WrongSize`] if the output differs from `size`,
+	/// [`Error::MalformedTrack`] if the slice is not DEFLATE or ends the stream, which a group
+	/// never does.
+	pub(super) fn frame(&mut self, slice: &Payload, size: usize) -> Result<Payload> {
 		if slice.is_empty() {
 			return match size {
-				0 => Ok(Bytes::new()),
+				0 => Ok(Payload::default()),
 				_ => Err(Error::WrongSize),
 			};
 		}
 
-		let mut out = Vec::new();
-		let mut tmp = [0u8; CHUNK];
+		let mut out = Output::new(size);
+		let mut at = 0;
+		while at < slice.len() {
+			let chunk = slice.chunk_at(at);
+			at += chunk.len();
+			self.feed(&chunk, &mut out)?;
+		}
+		// The re-appended marker ends the frame and flushes its last bytes out of the
+		// inflate buffer.
+		self.feed(&SYNC_FLUSH_TAIL, &mut out)?;
+		out.finish()
+	}
 
-		// Feed the slice followed by the re-appended marker, which ends the frame and
-		// flushes its last bytes out of the inflate buffer.
-		for segment in [slice, &SYNC_FLUSH_TAIL] {
-			let mut input = segment;
-			loop {
-				let before_in = self.0.total_in();
-				let before_out = self.0.total_out();
-				let status = self
-					.0
-					.decompress(input, &mut tmp, FlushDecompress::Sync)
-					.map_err(|_| Error::MalformedTrack)?;
-				// A final block would let trailing bytes and every later frame go unread.
-				if matches!(status, Status::StreamEnd) {
-					return Err(Error::MalformedTrack);
-				}
-				let consumed = (self.0.total_in() - before_in) as usize;
-				let produced = (self.0.total_out() - before_out) as usize;
-				if out.len() + produced > size {
-					return Err(Error::WrongSize);
-				}
-				out.extend_from_slice(&tmp[..produced]);
-				input = &input[consumed..];
+	/// Inflate all of `input` into `out`, failing once output passes its declared size.
+	fn feed(&mut self, mut input: &[u8], out: &mut Output) -> Result<()> {
+		loop {
+			let before_in = self.0.total_in();
+			let before_out = self.0.total_out();
+			// Past the declared size, a one-byte probe shows whether any output is left
+			// without allocating for it.
+			let mut probe = [0u8; 1];
+			let dst = out.spare().unwrap_or(&mut probe);
+			let room = dst.len();
+			let status = self
+				.0
+				.decompress(input, dst, FlushDecompress::Sync)
+				.map_err(|_| Error::MalformedTrack)?;
+			// A final block would let trailing bytes and every later frame go unread.
+			if matches!(status, Status::StreamEnd) {
+				return Err(Error::MalformedTrack);
+			}
+			let consumed = (self.0.total_in() - before_in) as usize;
+			let produced = (self.0.total_out() - before_out) as usize;
+			out.advance(produced)?;
+			input = &input[consumed..];
 
-				if input.is_empty() && produced < tmp.len() {
-					break;
-				}
-				// No progress: the marker needed no further output.
-				if consumed == 0 && produced == 0 {
-					break;
-				}
+			// Room left over means the inflater has flushed everything this input yields.
+			if input.is_empty() && produced < room {
+				return Ok(());
+			}
+			// No progress: the marker needed no further output.
+			if consumed == 0 && produced == 0 {
+				return Ok(());
 			}
 		}
+	}
+}
 
-		if out.len() != size {
+/// A frame's inflated bytes as they are produced, in [`SEGMENT`] segments.
+struct Output {
+	// The declared size, which output never passes.
+	size: usize,
+	sealed: Vec<Bytes>,
+	// The segment being filled, allocated at its full length once output reaches it.
+	open: Vec<u8>,
+	// Bytes of `open` written.
+	filled: usize,
+}
+
+impl Output {
+	fn new(size: usize) -> Self {
+		Self {
+			size,
+			sealed: Vec::new(),
+			open: Vec::new(),
+			filled: 0,
+		}
+	}
+
+	/// Bytes written so far.
+	fn written(&self) -> usize {
+		self.sealed.len() * SEGMENT + self.filled
+	}
+
+	/// Room in the open segment, sealing a full one and opening the next, or none once every
+	/// declared byte is written.
+	fn spare(&mut self) -> Option<&mut [u8]> {
+		if self.filled == self.open.len() {
+			let written = self.written();
+			if written == self.size {
+				return None;
+			}
+			if self.filled > 0 {
+				self.sealed.push(Bytes::from(std::mem::take(&mut self.open)));
+				self.filled = 0;
+			}
+			self.open = vec![0; (self.size - written).min(SEGMENT)];
+		}
+		Some(&mut self.open[self.filled..])
+	}
+
+	/// Count `produced` bytes the inflater just wrote into [`Self::spare`], or into the probe
+	/// once nothing is spare.
+	fn advance(&mut self, produced: usize) -> Result<()> {
+		if produced == 0 {
+			return Ok(());
+		}
+		// Nothing was spare, so this is the probe: output past the declared size.
+		if self.filled == self.open.len() {
 			return Err(Error::WrongSize);
 		}
-		Ok(Bytes::from(out))
+		self.filled += produced;
+		Ok(())
+	}
+
+	fn finish(mut self) -> Result<Payload> {
+		if self.written() != self.size {
+			return Err(Error::WrongSize);
+		}
+		if self.filled > 0 {
+			self.sealed.push(Bytes::from(self.open));
+		}
+		Ok(Payload::from_segments(self.sealed))
 	}
 }
 
 #[cfg(test)]
 mod test {
 	use super::*;
+
+	/// Inflate `slice` as one stored buffer, returning the frame in one.
+	fn inflate(dec: &mut Decoder, slice: &[u8], size: usize) -> Result<Bytes> {
+		let slice = Payload::from(Bytes::copy_from_slice(slice));
+		dec.frame(&slice, size).map(|frame| frame.contiguous(0))
+	}
 
 	/// Deterministic high-entropy bytes: they barely compress, so slices outgrow `CHUNK`.
 	fn noise(len: usize) -> Vec<u8> {
@@ -176,7 +270,7 @@ mod test {
 		let slices: Vec<Bytes> = frames.iter().map(|f| enc.frame(f)).collect();
 		let mut dec = Decoder::new();
 		for (frame, slice) in frames.iter().zip(&slices) {
-			assert_eq!(dec.frame(slice, frame.len()).unwrap(), *frame);
+			assert_eq!(inflate(&mut dec, slice, frame.len()).unwrap(), *frame);
 		}
 	}
 
@@ -203,7 +297,10 @@ mod test {
 			rest = next;
 			let slice = enc.frame(frame);
 			assert!(slice.len() > CHUNK);
-			assert!(dec.frame(&slice, len).unwrap() == frame, "{len} byte frame corrupted");
+			assert!(
+				inflate(&mut dec, &slice, len).unwrap() == frame,
+				"{len} byte frame corrupted"
+			);
 		}
 	}
 
@@ -212,9 +309,15 @@ mod test {
 	fn the_declared_size_must_match() {
 		let payload = vec![0u8; 1024];
 		let slice = Encoder::new().frame(&payload);
-		assert!(matches!(Decoder::new().frame(&slice, 512), Err(Error::WrongSize)));
-		assert!(matches!(Decoder::new().frame(&slice, 2048), Err(Error::WrongSize)));
-		assert!(matches!(Decoder::new().frame(b"", 1), Err(Error::WrongSize)));
+		assert!(matches!(
+			inflate(&mut Decoder::new(), &slice, 512),
+			Err(Error::WrongSize)
+		));
+		assert!(matches!(
+			inflate(&mut Decoder::new(), &slice, 2048),
+			Err(Error::WrongSize)
+		));
+		assert!(matches!(inflate(&mut Decoder::new(), b"", 1), Err(Error::WrongSize)));
 	}
 
 	/// A final block is malformed even when it inflates to the declared size.
@@ -228,7 +331,7 @@ mod test {
 			.unwrap();
 		assert!(matches!(status, Status::StreamEnd));
 		assert!(matches!(
-			Decoder::new().frame(&slice, payload.len()),
+			inflate(&mut Decoder::new(), &slice, payload.len()),
 			Err(Error::MalformedTrack)
 		));
 	}
@@ -236,8 +339,105 @@ mod test {
 	#[test]
 	fn garbage_is_malformed() {
 		assert!(matches!(
-			Decoder::new().frame(b"not a deflate stream at all", 64),
+			inflate(&mut Decoder::new(), b"not a deflate stream at all", 64),
 			Err(Error::MalformedTrack)
 		));
+	}
+
+	/// A frame past one segment inflates from a segmented slice into full segments, the
+	/// last one short.
+	#[test]
+	#[cfg_attr(miri, ignore = "inflates several MiB, past Miri's time budget")]
+	fn a_large_frame_inflates_into_segments() {
+		let size = 3 * SEGMENT + 5;
+		// Half noise so the slice spans segments too, half repetition so it compresses.
+		let mut frame = noise(size / 2);
+		frame.extend(super::super::frame::pattern(7, size - frame.len()));
+		let slice = Encoder::new().frame(&frame);
+		assert!(slice.len() > SEGMENT, "the slice spans segments");
+		let segments: Vec<Bytes> = slice.chunks(SEGMENT).map(Bytes::copy_from_slice).collect();
+		let slice = Payload::from_segments(segments);
+		assert!(matches!(slice, Payload::Chain(_)));
+
+		let out = Decoder::new().frame(&slice, size).unwrap();
+		let Payload::Chain(chain) = &out else {
+			panic!("a frame past one segment is a chain");
+		};
+		assert_eq!(chain.len(), size);
+		let mut at = 0;
+		while at < size {
+			let chunk = out.chunk_at(at);
+			assert_eq!(chunk.len(), SEGMENT.min(size - at), "segment at {at}");
+			assert!(chunk == frame[at..at + chunk.len()], "segment at {at} corrupted");
+			at += chunk.len();
+		}
+	}
+
+	/// A bomb stops inflating at its declared size: past it, the decoder produces at most
+	/// the one-byte probe, so no output is allocated beyond the declaration.
+	#[test]
+	fn a_bomb_stops_at_its_declaration() {
+		let real = if cfg!(miri) { 1 << 16 } else { 64 << 20 };
+		let declared = 3 * real / 64 + 1;
+		let slice = Encoder::new().frame(&vec![0; real]);
+		assert!(slice.len() < real / 512, "zeros compress");
+		let mut dec = Decoder::new();
+		let result = dec.frame(&Payload::from(slice), declared);
+		assert!(matches!(result, Err(Error::WrongSize)));
+		assert!(
+			dec.0.total_out() <= declared as u64 + 1,
+			"inflated {} bytes for a {declared} byte declaration",
+			dec.0.total_out()
+		);
+	}
+
+	/// A slice falling short of its declaration fails without growing to it.
+	#[test]
+	fn a_short_slice_is_the_wrong_size() {
+		let slice = Encoder::new().frame(&noise(1000));
+		let mut dec = Decoder::new();
+		assert!(matches!(
+			dec.frame(&Payload::from(slice), 4 * SEGMENT),
+			Err(Error::WrongSize)
+		));
+	}
+
+	/// Every slice fits [`bound`] of its frame, compressible or not, from a cold or warm
+	/// window, at sizes around zlib's 16 KiB stored blocks and past a segment.
+	#[test]
+	fn slices_fit_the_bound() {
+		let big = if cfg!(miri) { 1 << 14 } else { 2 * SEGMENT + 3 };
+		let mut sizes = vec![1, 2, 13, 255, 4096, 16383, 16384, 16385, 65535, 65536, 65537, big];
+		if cfg!(miri) {
+			sizes.retain(|size| *size <= big);
+		}
+		let noisy = noise(big);
+		// The default encoder, and the smallest window at the fastest and smallest levels.
+		let encoders = [
+			Encoder::new(),
+			Encoder(Box::new(Compress::new_with_window_bits(
+				flate2::Compression::new(1),
+				false,
+				9,
+			))),
+			Encoder(Box::new(Compress::new_with_window_bits(
+				flate2::Compression::new(9),
+				false,
+				9,
+			))),
+		];
+		for mut enc in encoders {
+			for &size in &sizes {
+				for frame in [noisy[..size].to_vec(), vec![7; size], noisy[big - size..].to_vec()] {
+					let slice = enc.frame(&frame);
+					assert!(
+						slice.len() as u64 <= bound(size as u64),
+						"a {size} byte frame encoded to {} bytes, past its bound {}",
+						slice.len(),
+						bound(size as u64)
+					);
+				}
+			}
+		}
 	}
 }

@@ -80,7 +80,7 @@ interface Measured {
 async function measure(t: Arrival[], budget: (target: Duration) => Duration): Promise<Measured> {
 	const clock = new Manual();
 	const installed = clock.install();
-	const track = new Track.Producer("audio");
+	const track = new Track.Producer("audio", { timescale: Time.Timescale.MICRO, maxAge: null });
 	// One budget for both, as the decoder keeps: the container skips at the max delay its live join
 	// asks. The join is at the live edge, so it places on the first group written.
 	const delay = new Signal<Container.Delay>({ max: budget(Duration.ZERO) });
@@ -114,8 +114,8 @@ async function measure(t: Arrival[], budget: (target: Duration) => Duration): Pr
 				group.finish();
 			}
 
-			// A macrotask boundary, so the group readers have observed everything written above.
-			await new Promise((resolve) => setImmediate(resolve));
+			// Drain readers at the group's recorded arrival time before measuring its effect.
+			await clock.advance(Duration.ZERO);
 
 			const current = target({ measured: consumer.spread.peek(), frame: Duration.millis(CHUNK_MS) });
 			result.targets.push(current.asMillis());

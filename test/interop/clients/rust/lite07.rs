@@ -25,7 +25,7 @@ use moq_net::{
 };
 use tokio::io::AsyncBufReadExt;
 
-const VERSION: &str = "moq-lite-07-wip";
+const VERSION: &str = "moq-lite-07";
 /// Each group's span, and the spacing of its frames.
 const SPAN: u64 = 1000;
 const FRAMES: [u64; 4] = [0, 250, 500, 750];
@@ -98,12 +98,10 @@ async fn drain(mut track: moq_net::track::Subscriber) -> anyhow::Result<BTreeSet
 }
 
 fn range(start: Start, end: Option<u64>, priority: i8, order: Order) -> Range {
-	Range {
-		start,
-		end,
-		priority,
-		order,
-	}
+	Range::from(start)
+		.with_end(end)
+		.with_priority(priority)
+		.with_order(order)
 }
 
 fn subscription(ranges: impl IntoIterator<Item = Range>) -> Subscription {

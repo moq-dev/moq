@@ -22,7 +22,8 @@ type (
 	OriginConfig = ffi.MoqOriginConfig
 	// RouteInfo is the read-only facts on a received route: the Identity of the stream it serves (routes with one identity are one continuous stream), its static production and link cost (lower wins), and whether a usable path reaches it (Available).
 	RouteInfo = ffi.MoqRouteInfo
-	// StableIdentity pairs a continuous stream with its publisher epoch.
+	// StableIdentity pairs a continuous stream with its publisher epoch. Build one with
+	// NewStableIdentity rather than a struct literal, which can leave Id nil.
 	StableIdentity = ffi.MoqStableIdentity
 	// Identity names one continuous stream at a path. Compare two with Eq: a session mints one
 	// for a route whose wire carries none, and it differs from a named identity with the same Text.
@@ -30,7 +31,8 @@ type (
 	// Announce is a route over a prefix: the origin-relative Prefix and the RouteInfo
 	// serving it. It carries no broadcast; resolve a path with [OriginConsumer.Request].
 	Announce = ffi.MoqAnnounce
-	// AnnounceEvent is what an AnnounceConsumer yields: AnnounceEventPresent or AnnounceEventAbsent.
+	// AnnounceEvent is what an AnnounceConsumer yields: AnnounceEventPresent, AnnounceEventAbsent,
+	// or AnnounceEventUnknown.
 	// Another publisher identity taking a path over keeps it present; see it with [OriginConsumer.Follow].
 	AnnounceEvent = ffi.MoqAnnounceEvent
 	// AnnounceEventPresent reports a route now covering a path that was absent; it may arrive unavailable.
@@ -38,6 +40,8 @@ type (
 	// AnnounceEventAbsent reports that no route covers a path any more, whether its origin withdrew it
 	// or this side let go of it, carrying its last route.
 	AnnounceEventAbsent = ffi.MoqAnnounceEventAbsent
+	// AnnounceEventUnknown is an event this version of the package cannot name yet; skip it.
+	AnnounceEventUnknown = ffi.MoqAnnounceEventUnknown
 	// Range is a span of a track to deliver: from the group containing Start through the group
 	// containing End, each an Unscaled Timestamp in the track's timescale (a scaled one is
 	// refused). Every start is the first frame of its group, and every end includes its whole
@@ -94,6 +98,14 @@ func UnlimitedCongestionControl() *CongestionControl {
 // ParseIdentity names an identity with text, failing with ErrInvalidIdentity when it is empty or longer than 256 UTF-8 bytes.
 func ParseIdentity(text string) (*Identity, error) {
 	return ffi.MoqIdentityParse(text)
+}
+
+// NewStableIdentity pairs the stream id with the publisher's epoch, which the caller raises on each restart. It panics if id is nil.
+func NewStableIdentity(id *Identity, epoch uint64) StableIdentity {
+	if id == nil {
+		panic("moq: NewStableIdentity with a nil identity")
+	}
+	return StableIdentity{Id: id, Epoch: epoch}
 }
 
 // Versions lists the protocol versions offered by default, most preferred
@@ -169,7 +181,7 @@ const (
 	ProtocolKindUnsupported = ffi.MoqProtocolKindUnsupported
 	// ProtocolKindControlTimeout identifies a control request that took too long to answer (stream only).
 	ProtocolKindControlTimeout = ffi.MoqProtocolKindControlTimeout
-	// ProtocolKindGroupTooLarge identifies a group that could not make room for a write and was aborted.
+	// ProtocolKindGroupTooLarge identifies a group a peer aborted because it could not make room for it.
 	ProtocolKindGroupTooLarge = ffi.MoqProtocolKindGroupTooLarge
 	// ProtocolKindSkip identifies a publisher declaring that no group will ever exist at these starts.
 	ProtocolKindSkip = ffi.MoqProtocolKindSkip

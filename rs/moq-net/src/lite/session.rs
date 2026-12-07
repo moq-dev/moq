@@ -171,9 +171,10 @@ pub struct Config {
 	/// Where the session's control traffic is counted, even with neither origin set.
 	pub stats: crate::stats::Session,
 
-	/// Whether we dialed the session. Only the dialing side aborts on a publication
-	/// its grant does not cover: a server's publish origin is everything the peer
-	/// may read, not what it intends to push.
+	/// Whether we dialed the session. Only the dialing side, publishing from a
+	/// `Link::Local` handle, aborts on a publication its grant does not cover: a
+	/// server's publish origin is everything the peer may read, not what it intends
+	/// to push.
 	pub client: bool,
 
 	/// The transport carrying the session. Cloned into every loop that outlives
@@ -192,9 +193,10 @@ pub struct Config {
 	/// `origin::{Consumer, Producer}::with_stats` before calling [`start`].
 	pub subscribe: Option<origin::Producer>,
 
-	/// The origin (hop) id assigned to the peer, used whenever the peer doesn't
-	/// declare one itself. See `Client::with_peer_node`.
-	pub peer_node: Option<Hop>,
+	/// The node id this end assigned the peer, which `Session::peer_node` reports: every
+	/// route the session lands is attributed to it, and it stands in for split horizon
+	/// wherever the peer declares no id of its own. See `Client::with_peer_node`.
+	pub peer_node: crate::NodeId,
 
 	/// The version of the protocol to use.
 	pub version: Version,
@@ -660,7 +662,7 @@ impl kio::Task for PresentToken {
 				// A peer that predates AUTH resets a stream type it does not know, and one
 				// that takes no tokens in band refuses the same way: either way, before any
 				// reply, this token earns nothing here.
-				Error::Stream(_) if !answered && !evicted => Error::Unsupported,
+				Error::Stream(_) if !answered && !evicted => Error::Stream(crate::StreamError::NotSupported),
 				// A malformed reply, truncated ones included, is the peer breaking the session
 				// protocol, not refusing a token.
 				err => crate::auth::protocol_error(err),
@@ -675,7 +677,7 @@ impl kio::Task for PresentToken {
 			}
 			match &err {
 				Error::Stream(crate::StreamError::Cancel)
-				| Error::Unsupported
+				| Error::Stream(crate::StreamError::NotSupported)
 				| Error::Transport(_)
 				| Error::IdleTimeout
 				| Error::Session(_) => {
@@ -736,7 +738,7 @@ impl PresentToken {
 							self.handle.finished(self.id);
 							return Poll::Ready(Error::Stream(crate::StreamError::Cancel));
 						}
-						Ok(None) => return Poll::Ready(Error::Unsupported),
+						Ok(None) => return Poll::Ready(Error::Stream(crate::StreamError::NotSupported)),
 						Err(err) => return Poll::Ready(err),
 					};
 					match reply {
@@ -767,11 +769,11 @@ impl PresentToken {
 								return Poll::Ready(Error::ProtocolViolation);
 							};
 							let err = match crate::SessionError::from_code(code) {
-								crate::SessionError::Unsupported => Error::Unsupported,
+								crate::SessionError::Unsupported => Error::Stream(crate::StreamError::NotSupported),
 								code => Error::Session(code),
 							};
 							tracing::warn!(%err, reason = %refused.reason, "auth token refused");
-							if !matches!(err, Error::Unsupported) {
+							if !matches!(err, Error::Stream(crate::StreamError::NotSupported)) {
 								self.handle.refused(self.id, refused.undecided());
 							}
 							*answered = true;
@@ -1013,7 +1015,7 @@ mod tests {
 			setup_stream: None,
 			publish: None,
 			subscribe: None,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			version: Version::Lite07,
 			our_setup: Setup::default(),
 			peer_setup: None,
@@ -1059,7 +1061,7 @@ mod tests {
 			setup_stream: None,
 			publish: None,
 			subscribe: None,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			version: Version::Lite07,
 			our_setup: Setup::default(),
 			peer_setup: None,
@@ -1157,7 +1159,7 @@ mod tests {
 				setup_stream: None,
 				publish: None,
 				subscribe: None,
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				version: Version::Lite07,
 				our_setup: Setup::default(),
 				peer_setup: None,
@@ -1245,7 +1247,7 @@ mod tests {
 			setup_stream: None,
 			publish: None,
 			subscribe: None,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			version: Version::Lite07,
 			our_setup,
 			peer_setup: None,
@@ -1315,7 +1317,7 @@ mod tests {
 					setup_stream: None,
 					publish: None,
 					subscribe: None,
-					peer_node: None,
+					peer_node: crate::NodeId::TEST_PEER,
 					version,
 					our_setup: Setup::default(),
 					peer_setup: None,
@@ -1371,7 +1373,7 @@ mod tests {
 					setup_stream: None,
 					publish: None,
 					subscribe: None,
-					peer_node: None,
+					peer_node: crate::NodeId::TEST_PEER,
 					version,
 					our_setup: Setup::default(),
 					peer_setup: None,
@@ -1406,7 +1408,7 @@ mod tests {
 			setup_stream: None,
 			publish: None,
 			subscribe: None,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			version,
 			our_setup: Setup::default(),
 			peer_setup,

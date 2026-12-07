@@ -22,7 +22,7 @@ import { Timescale, Timestamp } from "../time.ts";
 import type { InfoInit } from "../track.ts";
 import { trackMetaOf, wireOf } from "../wire.ts";
 import { Subscribe } from "./subscribe.ts";
-import { ALPN_06, ALPN_07_WIP, Version } from "./version.ts";
+import { ALPN_06, ALPN_07, Version } from "./version.ts";
 
 const url = new URL("https://localhost:4443/test");
 const path = Path.from("room");
@@ -62,7 +62,7 @@ function tap(): { heard: { version: Version; meta: boolean }[]; payloads: () => 
 // the relay serves the viewer its session's broadcast itself, or the logical front a route of that
 // broadcast lands in.
 async function chain(up: Version, down: Version, via: (typeof VIA)[number], info: InfoInit = {}) {
-	const alpn = (version: Version) => (version === Version.DRAFT_07 ? ALPN_07_WIP : ALPN_06);
+	const alpn = (version: Version) => (version === Version.DRAFT_07 ? ALPN_07 : ALPN_06);
 	const upstream = createMockTransportPair(alpn(up));
 	const downstream = createMockTransportPair(alpn(down));
 	const source = new OriginProducer();
@@ -70,8 +70,8 @@ async function chain(up: Version, down: Version, via: (typeof VIA)[number], info
 	const table = new OriginProducer();
 	const sessions = await Promise.all([
 		connect({ url, transport: upstream.client, publish: source.consume() }),
-		accept({ transport: upstream.server, url, version: up }),
-		accept({ transport: downstream.server, url, version: down, publish: relay.consume() }),
+		accept({ transport: upstream.server, url }),
+		accept({ transport: downstream.server, url, publish: relay.consume() }),
 		connect({ url, transport: downstream.client }),
 	]);
 	const [, ingest, , viewer] = sessions;
