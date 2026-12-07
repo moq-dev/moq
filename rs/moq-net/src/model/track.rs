@@ -3498,6 +3498,20 @@ impl TrackState {
 		servable.short(key).then(|| self.max_age_bound()).flatten()
 	}
 
+	/// Whether this received copy holds group `key` without the means to judge it against the
+	/// publisher's finite max age: neither its GROUP_END nor a successor (held or let go) ever
+	/// reached it, and no subscription upstream feeds it, whose live feed would bring the
+	/// successor. Upstream judges against its own successor and live edge, which may already
+	/// expire the group, so a fetch asks upstream again rather than answer from cache.
+	fn unproven_fresh(&self, key: u64) -> bool {
+		self.anchors.received()
+			&& !self.fed.covers(key)
+			&& self.info.as_ref().is_some_and(|info| info.max_age.is_some())
+			&& self.lookup.get(&key).is_some_and(|slot| slot.group.end().is_none())
+			&& self.arrival(key, &Servable::ALL).is_none()
+			&& self.departed_above(key, &Servable::ALL, None).is_none()
+	}
+
 	/// Whether `budget` gave up group `key`, whose head a fill still owes, parking `waiter` on
 	/// what may give it up later: a group landing above it, or the clock alone, which no fill
 	/// answering or track change marks. Judged whether or not the cache still holds the
@@ -9795,6 +9809,7 @@ impl Consumer {
 				judges_drift: true,
 				result: None,
 				hit: Some(Box::new(group)),
+				asks_again: false,
 				stats: self.stats.clone(),
 				resume: None,
 			});
@@ -9815,6 +9830,7 @@ impl Consumer {
 				judges_drift: true,
 				result: None,
 				hit: None,
+				asks_again: false,
 				stats: self.stats.clone(),
 				resume: Some(Box::new(resume.fetch_group(
 					key,
@@ -10427,6 +10443,9 @@ pub struct Fetching {
 	// The group already cached when the fetch was made, held so it stays wanted.
 	// Boxed: a group consumer dwarfs the rest of the handle.
 	hit: Option<Box<group::Consumer>>,
+	// Whether the cached group waits on upstream's answer to `result` before it is served:
+	// this copy cannot prove it fresh (see [`TrackState::unproven_fresh`]).
+	asks_again: bool,
 	// Egress stats scope, so the resolved group carries a payload meter (and counts
 	// as one delivered group). Empty (no-op) for an untagged track.
 	stats: stats::Scope,
@@ -10448,11 +10467,13 @@ impl Fetching {
 			start: request.options.frame_start,
 			end: request.end,
 		};
-		let (fills, cached) = {
+		let (fills, cached, asks_again) = {
 			let state = state.read();
-			(state.fills.clone(), state.poll_fetch_cached(key, frames))
+			let cached = state.poll_fetch_cached(key, frames);
+			let asks_again = matches!(cached, Poll::Ready(Ok(_))) && state.unproven_fresh(key);
+			(state.fills.clone(), cached, asks_again)
 		};
-		let result = match cached.is_pending() {
+		let result = match cached.is_pending() || asks_again {
 			true => queue(&fills, key, &request),
 			false => None,
 		};
@@ -10472,6 +10493,7 @@ impl Fetching {
 			judges_drift: true,
 			result,
 			hit,
+			asks_again,
 			stats,
 			resume: None,
 		}
@@ -10559,6 +10581,24 @@ impl Fetching {
 				.with_expiry(expiry.clone())
 		};
 		if let Some(group) = &self.hit {
+			// Upstream's refusal of a group this copy cannot prove fresh is the answer; its
+			// accept, or no upstream left to ask, serves the cached copy.
+			if self.asks_again
+				&& let Some(result) = result
+			{
+				let refused = match result.outcome().poll(waiter, |outcome| match outcome.refused(key) {
+					Some(err) => Poll::Ready(Some(err.clone())),
+					None if outcome.is_accepted(key) => Poll::Ready(None),
+					None => Poll::Pending,
+				}) {
+					Poll::Ready(Ok(refused)) => refused,
+					Poll::Ready(Err(_closed)) => None,
+					Poll::Pending => return Poll::Pending,
+				};
+				if let Some(err) = refused {
+					return Poll::Ready(Err(err));
+				}
+			}
 			return Poll::Ready(Ok(resolve((**group).clone())));
 		}
 
