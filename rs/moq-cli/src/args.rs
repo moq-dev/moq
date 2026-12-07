@@ -419,8 +419,10 @@ impl Invocation {
 				}
 			}
 			if let Some(stdout) = export.sink.container()
-				&& matches!(stdout.format, SubscribeFormat::H264 | SubscribeFormat::H265 | SubscribeFormat::Flv)
-			{
+				&& matches!(
+					stdout.format,
+					SubscribeFormat::H264 | SubscribeFormat::H265 | SubscribeFormat::Flv
+				) {
 				anyhow::ensure!(
 					export.select.text_name.is_none(),
 					"video elementary streams and FLV carry no text; remove --text-name"

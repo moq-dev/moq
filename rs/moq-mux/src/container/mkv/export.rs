@@ -1540,9 +1540,9 @@ fn build_text_track_entry(track_number: u64, config: &TextConfig) -> MatroskaSpe
 		entry.push(MatroskaSpec::Name(label.clone()));
 	}
 	// Without Language, readers take the track as English.
-	entry.push(MatroskaSpec::Language(crate::container::language::iso639_bibliographic(
-		config.lang.as_deref(),
-	)));
+	entry.push(MatroskaSpec::Language(
+		crate::container::language::iso639_bibliographic(config.lang.as_deref()),
+	));
 	if let Some(lang) = &config.lang {
 		// LanguageBCP47, which readers that know it read instead of Language.
 		entry.push(MatroskaSpec::LanguageIETF(lang.clone()));
