@@ -61,6 +61,47 @@ mod record_version {
 	}
 }
 
+// Tool JSON whose integral numbers stay within ±(2^53-1), so a JavaScript peer reads them exactly.
+mod tool_json {
+	use serde::{Deserialize, Serialize};
+	use serde_json::{Number, Value};
+
+	use crate::catalog::MAX_SAFE_INTEGER;
+
+	pub fn serialize<S: serde::Serializer>(value: &Value, serializer: S) -> Result<S::Ok, S::Error> {
+		check(value).map_err(serde::ser::Error::custom)?;
+		value.serialize(serializer)
+	}
+
+	pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Value, D::Error> {
+		let value = Value::deserialize(deserializer)?;
+		check(&value).map_err(serde::de::Error::custom)?;
+		Ok(value)
+	}
+
+	fn check(value: &Value) -> Result<(), String> {
+		match value {
+			Value::Number(number) if !safe(number) => Err(format!("integer {number} exceeds the JSON safe range")),
+			Value::Array(items) => items.iter().try_for_each(check),
+			Value::Object(members) => members.values().try_for_each(check),
+			_ => Ok(()),
+		}
+	}
+
+	fn safe(number: &Number) -> bool {
+		if let Some(value) = number.as_u64() {
+			value <= MAX_SAFE_INTEGER
+		} else if let Some(value) = number.as_i64() {
+			value.unsigned_abs() <= MAX_SAFE_INTEGER
+		} else {
+			// serde_json numbers are finite, so only an integral float can be out of range.
+			number
+				.as_f64()
+				.is_some_and(|value| value.fract() != 0.0 || value.abs() <= MAX_SAFE_INTEGER as f64)
+		}
+	}
+}
+
 /// The conversational role of the catalog's publisher.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -151,7 +192,8 @@ pub enum Request {
 		call: String,
 		/// The selected tool name.
 		name: String,
-		/// Arguments in the tool's application format.
+		/// Arguments in the tool's application format, with integers within ±(2^53-1).
+		#[serde(with = "tool_json")]
 		arguments: serde_json::Value,
 	},
 	/// A participant returns the result of a tool invocation.
@@ -162,7 +204,8 @@ pub enum Request {
 		call: String,
 		/// Whether the tool completed successfully.
 		ok: bool,
-		/// Application-defined result or error details.
+		/// Application-defined result or error details, with integers within ±(2^53-1).
+		#[serde(with = "tool_json")]
 		value: serde_json::Value,
 	},
 }
@@ -248,7 +291,7 @@ pub enum Event {
 /// A measurement in a publisher's latency timeline window.
 #[serde_with::serde_as]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Timeline {
+pub struct Measurement {
 	/// The timeline record format version, which must be [`VERSION`].
 	#[serde(with = "record_version")]
 	pub version: u64,
@@ -344,6 +387,37 @@ mod tests {
 	}
 
 	#[test]
+	fn tool_json_refuses_unsafe_integers_on_serialize() {
+		let to = Peer {
+			path: "room/input.hang".into(),
+			epoch: "input-1".into(),
+		};
+		let request = |arguments| Request::ToolCall {
+			to: to.clone(),
+			turn: "turn-1".into(),
+			call: "call-1".into(),
+			name: "lookup".into(),
+			arguments,
+		};
+		for unsafe_value in [
+			serde_json::json!(crate::catalog::MAX_SAFE_INTEGER + 1),
+			serde_json::json!({ "id": -(crate::catalog::MAX_SAFE_INTEGER as i64) - 1 }),
+			serde_json::json!([1e300]),
+		] {
+			assert!(
+				serde_json::to_value(request(unsafe_value.clone())).is_err(),
+				"{unsafe_value}"
+			);
+		}
+		let safe = serde_json::json!([
+			crate::catalog::MAX_SAFE_INTEGER,
+			-(crate::catalog::MAX_SAFE_INTEGER as i64),
+			0.5
+		]);
+		assert!(serde_json::to_value(request(safe)).is_ok());
+	}
+
+	#[test]
 	fn agent_json_matches_typescript() {
 		let fixture: Value = serde_json::from_str(include_str!("../fixtures/agent.json")).unwrap();
 		for value in fixture["catalogs"].as_array().unwrap() {
@@ -357,14 +431,14 @@ mod tests {
 			assert_eq!(&serde_json::to_value(record).unwrap(), value);
 		}
 		for value in fixture["timeline"].as_array().unwrap() {
-			let record: Timeline = serde_json::from_value(value.clone()).unwrap();
+			let record: Measurement = serde_json::from_value(value.clone()).unwrap();
 			assert_eq!(&serde_json::to_value(record).unwrap(), value);
 		}
 		for value in fixture["invalidEvents"].as_array().unwrap() {
 			assert!(serde_json::from_value::<Record>(value.clone()).is_err(), "{value}");
 		}
 		for value in fixture["invalidTimeline"].as_array().unwrap() {
-			assert!(serde_json::from_value::<Timeline>(value.clone()).is_err(), "{value}");
+			assert!(serde_json::from_value::<Measurement>(value.clone()).is_err(), "{value}");
 		}
 	}
 }

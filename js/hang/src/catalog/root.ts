@@ -54,9 +54,9 @@ const RootVersionSchema = VersionSchema.check(
  * ignores the extra sections; an extended consumer validates them with its own schema, typically
  * built via `z.extend(RootSchema, { ... })`. An application names its own sections with a
  * namespaced key (`com.example.telemetry`): every section defined here must have its shape when
- * present, or parsing refuses the whole catalog, the same as Rust. The `mpegts` section
- * (draft-lcurley-moq-mpegts) is an extension with a typed passthrough entry. Other MPEG-TS
- * metadata passes through unchanged.
+ * present, or parsing refuses the whole catalog, the same as Rust. The `agent` and `mpegts`
+ * sections belong to their companion drafts (draft-lcurley-moq-agent, draft-lcurley-moq-mpegts);
+ * `mpegts` has a typed passthrough entry, and other MPEG-TS metadata passes through unchanged.
  *
  * The root `version` is the oldest moq-hang draft that reads the catalog correctly, absent while
  * that is 3, and parsing throws {@link UnsupportedVersion} when it is above {@link VERSION}. Each

@@ -256,6 +256,54 @@ export namespace Agent {
 		tools: ZodMiniBoolean<boolean>;
 		version: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
 	}, $strip>;
+	export type Measurement = infer<typeof Agent.MeasurementSchema>;
+	export const MeasurementSchema: ZodMiniObject<{
+		at: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
+		event: ZodMiniDiscriminatedUnion<[ZodMiniObject<{
+			kind: ZodMiniLiteral<"frameArrival">;
+		}, $strip>, ZodMiniObject<{
+			active: ZodMiniBoolean<boolean>;
+			kind: ZodMiniLiteral<"vad">;
+		}, $strip>, ZodMiniObject<{
+			kind: ZodMiniLiteral<"turn">;
+			phase: ZodMiniEnum<{
+				listening: "listening";
+				speaking: "speaking";
+				thinking: "thinking";
+			}>;
+		}, $strip>, ZodMiniObject<{
+			kind: ZodMiniLiteral<"llmRequest">;
+		}, $strip>, ZodMiniObject<{
+			kind: ZodMiniLiteral<"llmFirstText">;
+		}, $strip>, ZodMiniObject<{
+			kind: ZodMiniLiteral<"llmEnd">;
+		}, $strip>, ZodMiniObject<{
+			kind: ZodMiniLiteral<"ttsRequest">;
+		}, $strip>, ZodMiniObject<{
+			kind: ZodMiniLiteral<"ttsFirstAudio">;
+		}, $strip>, ZodMiniObject<{
+			kind: ZodMiniLiteral<"ttsEnd">;
+		}, $strip>, ZodMiniObject<{
+			kind: ZodMiniLiteral<"audio">;
+			span: ZodMiniObject<{
+				end: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
+				start: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
+			}, $strip>;
+			track: ZodMiniString<string>;
+		}, $strip>, ZodMiniObject<{
+			kind: ZodMiniLiteral<"word">;
+			span: ZodMiniObject<{
+				end: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
+				start: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
+			}, $strip>;
+			text: ZodMiniString<string>;
+		}, $strip>, ZodMiniObject<{
+			kind: ZodMiniLiteral<"retire">;
+			track: ZodMiniString<string>;
+		}, $strip>], "kind">;
+		turn: ZodMiniString<string>;
+		version: ZodMiniLiteral<1>;
+	}, $strip>;
 	export type Record = infer<typeof Agent.RecordSchema>;
 	export const RecordSchema: ZodMiniObject<{
 		epoch: ZodMiniString<string>;
@@ -381,54 +429,6 @@ export namespace Agent {
 		seq: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
 	}, $strip>;
 	export const SUFFIX: ".agent.hang";
-	export type Timeline = infer<typeof Agent.TimelineSchema>;
-	export const TimelineSchema: ZodMiniObject<{
-		at: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
-		event: ZodMiniDiscriminatedUnion<[ZodMiniObject<{
-			kind: ZodMiniLiteral<"frameArrival">;
-		}, $strip>, ZodMiniObject<{
-			active: ZodMiniBoolean<boolean>;
-			kind: ZodMiniLiteral<"vad">;
-		}, $strip>, ZodMiniObject<{
-			kind: ZodMiniLiteral<"turn">;
-			phase: ZodMiniEnum<{
-				listening: "listening";
-				speaking: "speaking";
-				thinking: "thinking";
-			}>;
-		}, $strip>, ZodMiniObject<{
-			kind: ZodMiniLiteral<"llmRequest">;
-		}, $strip>, ZodMiniObject<{
-			kind: ZodMiniLiteral<"llmFirstText">;
-		}, $strip>, ZodMiniObject<{
-			kind: ZodMiniLiteral<"llmEnd">;
-		}, $strip>, ZodMiniObject<{
-			kind: ZodMiniLiteral<"ttsRequest">;
-		}, $strip>, ZodMiniObject<{
-			kind: ZodMiniLiteral<"ttsFirstAudio">;
-		}, $strip>, ZodMiniObject<{
-			kind: ZodMiniLiteral<"ttsEnd">;
-		}, $strip>, ZodMiniObject<{
-			kind: ZodMiniLiteral<"audio">;
-			span: ZodMiniObject<{
-				end: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
-				start: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
-			}, $strip>;
-			track: ZodMiniString<string>;
-		}, $strip>, ZodMiniObject<{
-			kind: ZodMiniLiteral<"word">;
-			span: ZodMiniObject<{
-				end: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
-				start: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
-			}, $strip>;
-			text: ZodMiniString<string>;
-		}, $strip>, ZodMiniObject<{
-			kind: ZodMiniLiteral<"retire">;
-			track: ZodMiniString<string>;
-		}, $strip>], "kind">;
-		turn: ZodMiniString<string>;
-		version: ZodMiniLiteral<1>;
-	}, $strip>;
 	export const VERSION: 1;
 }
 

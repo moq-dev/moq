@@ -61,7 +61,7 @@ The recommended suffix for agent output broadcasts is `.agent.hang`. Discovery M
 
 # Window Encoding {#window}
 
-Events and measurements use the `moq-json` window convention. A publisher compresses each track using {{moqflate}}.
+Events and measurements use the `moq-json` window convention. Publishers SHOULD compress each track ({{moqflate}}).
 Each item is a conversation record ({{events}}) or a latency measurement ({{timeline}}), according to the advertised track.
 Frame zero of each group is a snapshot of a retained suffix:
 
@@ -131,6 +131,7 @@ A participant sends a `prompt` or `toolResult` to the agent. An agent sends each
 | `toolCall` | `turn`, `call`, `name`: strings, `arguments`: JSON value |
 | `toolResult` | `call`: string, `ok`: boolean, `value`: JSON value |
 
+An integral number anywhere inside `arguments` or `value` MUST lie within ±(2^53-1). A sender carries a wider integer as a string, and a receiver MUST refuse a request holding one.
 The tool call ID is unique in the agent's epoch. The result's destination and `call` identify that invocation. A result is accepted only from the peer named by the call.
 A peer only acts on requests addressed to its own path and epoch. On learning a peer started a new epoch, a publisher retires requests addressed to the previous epoch.
 
@@ -182,9 +183,9 @@ A publisher retains only its current exchange or its most recent completed excha
 
 An agent can send synthesized audio ahead of its presentation time. It bounds this lead against the broadcast's media clock. A receiver uses its media lookahead to hold those future frames and measures jitter against their scheduled time. After an idle gap, the publisher anchors its next utterance to the current media time.
 
-On barge-in, the agent first drops the outgoing audio producer without a clean finish and publishes a catalog without that rendition. It publishes the successor `<name>-<n>` with a fresh track identity only when the next turn's first audio is ready. It anchors that audio to the media clock at publication time.
+On barge-in, the agent first drops the outgoing audio producer without a clean finish and publishes a catalog without that rendition. It publishes the successor `<name>-<n>` only when the next turn's first audio is ready. It anchors that audio to the media clock at publication time.
 Equivalently, for a write-ahead chunk with media PTS `p` mapped onto the publisher's pacing clock at `d`, the current media time is `p + (now - d)`. The publisher advances this mapping through any wait for the successor and does not carry the outgoing turn's future end forward.
-The agent leaves an interruptible utterance unfinished and sends no media end for it, so ending its track unfinished is what discards the queued audio. The discard and re-anchoring behavior is the Hang audio rendition lifecycle ({{hang}}).
+The agent leaves an interruptible utterance unfinished and sends no audio endpoint for it, so ending its track unfinished is what discards the queued audio. The discard and re-anchoring behavior is the Hang audio rendition lifecycle ({{hang}}).
 
 # Broadcast Discovery
 

@@ -13,10 +13,12 @@ const phase = z.enum(["listening", "thinking", "speaking"]);
 const turn = z.object({ id: z.string(), phase });
 const peer = z.object({ path: z.string(), epoch: z.string() });
 const receipt = z.object({ peer, through: u53Schema });
+// Tool JSON whose integers stay within ±(2^53-1): JSON.parse rounds a wider one, which then reads unsafe.
 function isJson(value: unknown, depth = 0): value is z.core.util.JSONType {
 	if (value === null || typeof value === "boolean" || typeof value === "string") return true;
-	if (typeof value === "number") return Number.isFinite(value);
-	// Match the container nesting bound enforced by the window parser.
+	if (typeof value === "number")
+		return Number.isInteger(value) ? Number.isSafeInteger(value) : Number.isFinite(value);
+	// Bound recursion over a value built in memory; parsed input is already bounded by its parser.
 	if (typeof value !== "object" || depth >= 128) return false;
 	const proto = Object.getPrototypeOf(value);
 	if (!Array.isArray(value) && proto !== Object.prototype && proto !== null) return false;
@@ -122,11 +124,11 @@ const milestone = z.discriminatedUnion("kind", [
 ]);
 
 /** A measurement in a publisher's latency timeline window. */
-export const TimelineSchema = z.object({
+export const MeasurementSchema = z.object({
 	version: z.literal(VERSION),
 	turn: z.string(),
 	at: u53Schema,
 	event: milestone,
 });
 /** A measurement in a publisher's latency timeline window. */
-export type Timeline = z.infer<typeof TimelineSchema>;
+export type Measurement = z.infer<typeof MeasurementSchema>;

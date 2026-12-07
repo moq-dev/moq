@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 /// (`json`, `binary`) for application tracks that aren't media, plus `stats` naming the
 /// publisher's media snapshot track, `echo` soliciting viewer feedback under a relative broadcast
 /// prefix, and `include` naming whole broadcasts for explicit selection.
-/// Applications extend it with their own root sections (e.g. `com.example.scte35`, or moq-mux's
-/// `mpegts`) through `E`. The catalog
+/// Applications extend it with their own root sections (e.g. `com.example.scte35`) through `E`;
+/// the `agent` and `mpegts` keys belong to their companion drafts. The catalog
 /// does not deny unknown fields, so a base consumer ignores the extra sections and an extended
 /// catalog stays wire-compatible. See the `extension_roundtrip` test.
 ///

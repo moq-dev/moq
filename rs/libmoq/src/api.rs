@@ -3702,7 +3702,9 @@ pub unsafe extern "C" fn moq_publish_audio_remove(broadcast: u32, name: *const c
 ///
 /// `json` is a JSON document (object, array, string, ...) as `json_len` bytes of
 /// UTF-8. Returns a zero on success, or a negative code on failure: invalid JSON
-/// yields a Json error (-37); a reserved `name` (`video`/`audio`) yields a mux error.
+/// yields a Json error (-37); a reserved HANG or MSF root `name` yields a mux error.
+/// The `agent` and `mpegts` sections are accepted but belong to their companion drafts;
+/// put private data under a namespaced key such as `com.example.telemetry`.
 ///
 /// # Safety
 /// - The caller must ensure that name is a valid pointer to name_len bytes of data.

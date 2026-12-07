@@ -53,6 +53,10 @@ Guidance:
   the [agent draft](/drafts/draft-lcurley-moq-agent.md). Provide an optional typed latency
   timeline producer/consumer (`moq-json` window) bounded to the latest
   exchange.
+  Compress both windows by default, but leave it the publisher's choice: the
+  draft makes compression a SHOULD, and moq-flate's rules decide when a
+  publisher must not compress (such as secrets beside attacker-influenced
+  text).
 - **Multi-input & worker spawning over `Origin` prefixes:**
   - **Room / multi-input mode:** subscribe to participant broadcasts matching
     an `Origin` prefix and yield typed per-participant input streams (audio,

@@ -331,8 +331,8 @@ On non-continuous joins, consumers MUST decode from group start, MUST NOT presen
 
 ### Rendition withdrawal {#audio-withdrawal}
 
-A consumer drains queued audio after observing a media end or a clean track finish.
-A track that ends unfinished discards the audio it queued, without ending playback of the broadcast, unless no audio followed its last media end.
+A consumer drains queued audio after observing an audio endpoint ({{legacy}}) or a clean track finish.
+A track that ends unfinished discards the audio it queued, without ending playback of the broadcast, unless no audio followed its last audio endpoint.
 Removing a rendition from the catalog discards nothing by itself: the consumer reads its track until the track ends, even when the same update names a replacement.
 Disabling a rendition stops it immediately and discards its queued audio on the same terms.
 Pointing an existing rendition at a different `track` is a switch, not a withdrawal: the old track's queued audio plays until the new track's first frame.

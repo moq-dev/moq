@@ -160,6 +160,27 @@
 			}
 		},
 		{
+			"epoch": "input-1",
+			"seq": 3,
+			"event": {
+				"kind": "request",
+				"request": {
+					"kind": "toolResult",
+					"to": {
+						"path": "room/reply.agent.hang",
+						"epoch": "reply-1"
+					},
+					"call": "call-2",
+					"ok": true,
+					"value": {
+						"id": 9007199254740991,
+						"floor": -9007199254740991,
+						"ratio": 0.5
+					}
+				}
+			}
+		},
+		{
 			"epoch": "reply-1",
 			"seq": 5,
 			"event": {
@@ -372,6 +393,43 @@
 					},
 					"call": "call-1",
 					"ok": true
+				}
+			}
+		},
+		{
+			"epoch": "reply-1",
+			"seq": 1,
+			"event": {
+				"kind": "request",
+				"request": {
+					"kind": "toolCall",
+					"to": {
+						"path": "room/input.hang",
+						"epoch": "input-1"
+					},
+					"turn": "turn-1",
+					"call": "call-1",
+					"name": "lookup",
+					"arguments": {
+						"id": 9007199254740993
+					}
+				}
+			}
+		},
+		{
+			"epoch": "input-1",
+			"seq": 1,
+			"event": {
+				"kind": "request",
+				"request": {
+					"kind": "toolResult",
+					"to": {
+						"path": "room/reply.agent.hang",
+						"epoch": "reply-1"
+					},
+					"call": "call-1",
+					"ok": true,
+					"value": [-9007199254740993]
 				}
 			}
 		}

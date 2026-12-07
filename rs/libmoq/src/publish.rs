@@ -810,8 +810,9 @@ impl Publish {
 	/// `value` is any JSON document. Errors if `name` is a HANG root (`video`, `audio`, `sync`, `text`,
 	/// `json`, `binary`, `stats`, `echo`, `include`, or the retired `archive`, `clock`,
 	/// `media`, and `timeline`) or an MSF root (`version`,
-	/// `generatedAt`, `isComplete`, `tracks`, or `initDataList`). The catalog is republished
-	/// automatically.
+	/// `generatedAt`, `isComplete`, `tracks`, or `initDataList`). The `agent` and `mpegts` sections
+	/// are accepted but belong to their companion drafts; put private data under a namespaced key
+	/// such as `com.example.telemetry`. The catalog is republished automatically.
 	pub fn catalog_section_set(&mut self, broadcast: Id, name: &str, value: serde_json::Value) -> Result<(), Error> {
 		let catalog = self.catalog(broadcast)?;
 		let mut guard = catalog.modify(None)?;

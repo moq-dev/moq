@@ -1680,7 +1680,9 @@ impl Guard<'_, Extra> {
 	///
 	/// Errors if `name` is a HANG root (`video`, `audio`, `sync`, `text`, `json`, `binary`,
 	/// `stats`, `echo`, `include`, or the retired `archive`, `clock`, `media`, and `timeline`) or an
-	/// MSF root (`version`, `generatedAt`, `isComplete`, `tracks`, or `initDataList`).
+	/// MSF root (`version`, `generatedAt`, `isComplete`, `tracks`, or `initDataList`). The `agent`
+	/// and `mpegts` sections are accepted but belong to their companion drafts; put private data
+	/// under a namespaced key such as `com.example.telemetry`.
 	pub fn set_section(&mut self, name: impl Into<String>, value: serde_json::Value) -> crate::Result<()> {
 		self.state.catalog.ext.set(name, value)?;
 		self.updated = true;
