@@ -1077,11 +1077,14 @@ impl MoqSink {
 						Some(state) if !sink_pad.lifecycle().is_released() => {
 							let mut finished = match restart {
 								true => {
-									if resets_time {
+									let ended = state.generation.completion.clone();
+									let finished = self.restart_locked(state, pads);
+									// A failed restart leaves the ended generation current, and its clock with it.
+									if resets_time && !std::sync::Arc::ptr_eq(&ended, &state.generation.completion) {
 										self.reset_running_time();
 										reset_time = true;
 									}
-									self.restart_locked(state, pads)
+									finished
 								}
 								false => Finished::default(),
 							};

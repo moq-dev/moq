@@ -86,8 +86,10 @@ default.
 
 Caps that only change what the bitstream already carries (a video resolution)
 keep the track live. A publication never publishes a track name it ended again: new
-codec config, a pad requested again, or a stream resumed after EOS publishes as
-`<track>/<n>`, which `track` reads back. Element properties:
+codec config, a pad requested again, or a pad's stream resumed after its EOS while
+siblings keep the publication open publishes as `<track>/<n>`, which `track` reads
+back. A publication started after the whole one ended (below) reuses the configured
+names. Element properties:
 `url`, `broadcast`, `linger`, `cache-expiry`, `connect-version`,
 `connect-websocket-enabled`, `connect-tls-insecure`, `connect-idle-timeout`,
 `quic-keylog`, `quic-ping-interval`, and read-only `status`, `connected`, `moq-version`, and
