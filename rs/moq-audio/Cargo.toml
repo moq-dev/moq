@@ -132,7 +132,7 @@ block2 = { workspace = true, optional = true }
 dispatch2 = { workspace = true, optional = true }
 objc2 = { workspace = true, optional = true }
 objc2-av-foundation = { workspace = true, optional = true }
-objc2-core-graphics = { version = "0.3.2", features = ["CGWindow"], optional = true }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGWindow"], optional = true }
 objc2-core-media = { workspace = true, features = [
     "CMSampleBuffer",
     "CMBlockBuffer",

@@ -18334,6 +18334,7 @@ rec {
             name = "objc2-core-graphics";
             packageId = "objc2-core-graphics";
             optional = true;
+            usesDefaultFeatures = false;
             target = { target, features }: ("macos" == target."os" or null);
             features = [ "CGWindow" ];
           }
