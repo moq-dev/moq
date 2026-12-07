@@ -73,6 +73,10 @@ Guidance:
   successor anchored at the media time its first audio is ready, idle
   re-anchoring, reconnect deduplication, multi-input attribution,
   fanout to multiple subscribers, and optional timeline window pruning.
+- **Agent draft follow-ups:** the draft froze with review notes left in
+  [moq-dev/moq#11031](https://github.com/moq-dev/moq/issues/11031) and schema
+  gaps in [moq-dev/moq#10941](https://github.com/moq-dev/moq/issues/10941);
+  settle them as this crate reads and writes the windows.
 
 Public API: a new `moq-agent` workspace crate. Wire: implements
 the [agent draft](/drafts/draft-lcurley-moq-agent.md).
