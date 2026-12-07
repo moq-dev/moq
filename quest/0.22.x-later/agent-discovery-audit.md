@@ -15,8 +15,9 @@ so it measures what users can install (rejected: quarterly; one-off).
 ### Setup
 
 - Run outside any checkout, so no `AGENTS.md` loads. Claude:
-  `claude -p --setting-sources project` from an empty directory (WebSearch and
-  WebFetch only for phases 1-2; full permissions for phase 3). Codex:
+  `claude -p --setting-sources project --tools WebSearch,WebFetch` for phases
+  1-2 from an empty directory (drop `--tools` and grant full permissions for
+  phase 3). Codex:
   `codex exec --skip-git-repo-check -c 'web_search="live"'` with a fresh
   `CODEX_HOME` holding only
   `auth.json` and the model and provider settings (no `AGENTS.md`, hooks, or
@@ -69,16 +70,23 @@ as an issue or a quest, and record the counts below for the next run.
 
 ### Next run
 
-Starts after the release cut below merges and every package version the run
-installs (crates.io and npm, including `@moq/libav`) is published; when this
-run finishes, re-gate the quest on the next cut. It recurs until the maintainer drops it.
+Starts after the release cut merges and every package version the run
+installs (crates.io and npm, including `@moq/libav`,
+[#10476](https://github.com/moq-dev/moq/issues/10476)) is published; when this
+run finishes, re-gate the quest on the next cut. It recurs until the maintainer
+drops it.
 
-## Required
+## Waiting
 
-- [Release cut](/quest/m3/release/cut.md) - measures what the release ships
+- moq-dev/moq: the release cut, `/quest/0.22.x/release/cut.md`, does not exist yet
+  (`resplit-milestones` creates it); once it does, replace this item with a
+  `## Required` link to it, since this audit measures what the release ships.
+- moq-dev/moq: `@moq/libav` is unpublished
+  ([#10476](https://github.com/moq-dev/moq/issues/10476), owned by the release
+  cut); the first run waits until it is on npm, then delete this item.
 
 ## Related
 
-- [Relay stack](/quest/m3/relay-windows-main-stack.md), [onboarding](/quest/m3/agent-onboarding.md), [comparison](/quest/m3/use-case-compare.md), [interactive](/quest/m3/use-case-interactive.md), [cameras](/quest/m3/use-case-cameras.md) - this baseline's fixes
+- [Relay stack](/quest/0.22.x/relay-windows-main-stack.md), [onboarding](/quest/0.22.x/agent-onboarding.md), [comparison](/quest/0.22.x-later/use-case-compare.md), [interactive](/quest/0.22.x-later/use-case-interactive.md), [cameras](/quest/0.22.x-later/use-case-cameras.md) - this baseline's fixes
 - [moq-dev/moq.dev#330](https://github.com/moq-dev/moq.dev/issues/330) - website fixes from this baseline
 - [#10476](https://github.com/moq-dev/moq/issues/10476) - `@moq/libav` publishing, owned by the release cut

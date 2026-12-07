@@ -25,4 +25,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Comparison page](/quest/m3/use-case-compare.md) - same doc set
+- [Comparison page](/quest/0.22.x-later/use-case-compare.md) - same doc set

@@ -28,9 +28,11 @@ also trimming the whole root `AGENTS.md`; leaving `AGENTS.md` unchanged).
   types and README).
 - `doc/setup/dev.md`: replace the `taskkill /IM` block, which stops every
   session's relay on the host, with stopping the demo from its own console
-  (Ctrl+C), or else stopping only this checkout's debug `moq-relay.exe` and
-  `moq.exe` (the ones that lock the rebuild) from PowerShell at the checkout root (for example `Get-Process
-  moq-relay, moq -ErrorAction SilentlyContinue | Where-Object Path -like "$PWD\target\debug\*" | Stop-Process`).
+  (Ctrl+C), or, for a demo launched in the background, recording the PID at
+  launch and stopping only that process tree (for example
+  `$p = Start-Process -PassThru bash -ArgumentList '-c','just dev'`, then
+  `taskkill /PID $p.Id /T /F`). Never match processes by name or path, which
+  can hit another session's relay.
 
 Public API: none. Wire: none.
 

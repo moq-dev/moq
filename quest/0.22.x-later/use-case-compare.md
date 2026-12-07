@@ -33,4 +33,4 @@ Public API: none. Wire: none.
 ## Related
 
 - [moq-dev/moq.dev#330](https://github.com/moq-dev/moq.dev/issues/330) - the site can link this page
-- [Agent discovery audit](/quest/m3/agent-discovery-audit.md) - measures whether it helps
+- [Agent discovery audit](/quest/0.22.x-later/agent-discovery-audit.md) - measures whether it helps

@@ -41,4 +41,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Agent discovery audit](/quest/m3/agent-discovery-audit.md) - found this
+- [Agent discovery audit](/quest/0.22.x-later/agent-discovery-audit.md) - found this
