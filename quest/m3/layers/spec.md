@@ -32,7 +32,6 @@ draft in [moq-dev/moq#10430](https://github.com/moq-dev/moq/pull/10430)):
   - `start`: required nonnegative JSON-safe integer in microseconds on the
     composition clock (anchor for keyframe `at` times so mid-animation updates
     such as drift patches do not restart animations).
-  - `canvas`: optional `{ width, height }` (positive unsigned 32-bit integers).
   - `sources`: optional map of source ID to `{ broadcast, offset?, priority?,
     toggle?, sound? }`:
     - `broadcast`: required relative broadcast path contained under the
@@ -53,12 +52,18 @@ draft in [moq-dev/moq#10430](https://github.com/moq-dev/moq/pull/10430)):
     - Listing a source never subscribes to it; each source keeps its own catalog
       and PTS timeline; multiple pictures referencing a source share one
       subscription.
-  - `pictures`: optional back-to-front array of `{ source, rect, visible?,
-    crop?, opacity?, keyframes? }` (uniform for all drawn sources, including
-    the broadcast's own media through an ordinary source whose `broadcast` is
-    `""`; omitting `canvas` and
-    `pictures` represents an audio-only mix; specifying non-empty `pictures`
-    without `canvas` is malformed):
+  - `layouts`: optional non-empty ordered array of `Layout`
+    (`Vec<Layout>` / `Layout[]`); omitting it represents an audio-only mix,
+    and an empty array is malformed (one representation per state). Each
+    `Layout` is `{ canvas, pictures? }`:
+    - `canvas`: required `{ width, height }` (positive unsigned 32-bit
+      integers), so pictures without a canvas are unrepresentable.
+    - `pictures`: optional back-to-front array (default empty) of `{ source,
+      rect, visible?, crop?, opacity?, keyframes? }`, uniform for all drawn
+      sources, including the broadcast's own media through an ordinary source
+      whose `broadcast` is `""`. A main-only portrait view is a one-picture
+      portrait layout.
+  - Each picture:
     - `source`: must name a key in `sources`.
     - `rect`: `{ x, y, width, height }` in canvas pixels (positive `width` and
       `height`).
@@ -71,17 +76,42 @@ draft in [moq-dev/moq#10430](https://github.com/moq-dev/moq/pull/10430)):
       `ease` (`linear`, `in`, `out`, `in_out` default), delta `x`/`y`/`width`/
       `height`, `crop`, and `opacity` (multiplying picture opacity, interpolated
       cleanly between poses).
+- **Layout selection (`select_layout` / `selectLayout`):** a pure helper in
+  `hang::compose` and `@moq/hang/compose` taking the layouts and an optional
+  viewport `{ width, height }` and returning the chosen layout's index (none
+  when `layouts` is omitted). It maximizes the fit
+  `min(a_L/a_V, a_V/a_L)` between layout canvas aspect `a_L = W/H` and
+  viewport aspect `a_V = w/h`, i.e. `min(W*h, w*H) / max(W*h, w*H)`, comparing
+  candidates `i` and `j` by exact integer cross-multiplication
+  (`min_i * max_j` vs `min_j * max_i`, each side a product of two `u64`s held
+  in `u128` in Rust and `BigInt` in JS, never floats) so both languages agree
+  bit for bit. The first entry wins ties and is chosen when no viewport is
+  given. Viewport dimensions are positive integers (`NonZeroU32` in Rust; JS
+  throws a `RangeError` on anything else), so a caller with a zero-size
+  element passes no viewport. Selection never reads the fallback
+  `catalog.json`; players letterbox or pillarbox the chosen canvas into the
+  viewport.
 - **Libraries & parity:** add `hang::compose` in `rs/hang` and
   `@moq/hang/compose` in `js/hang` with typed producer/consumer helpers over
   `moq-json` timed snapshots and shared cross-language parity fixtures covering
   PiP, split-screen/multiview, repeated source placement, a self source
-  (`broadcast: ""`), audio-only mix,
-  RFC 7396 merge-patch updates, and every malformed/refused case (escaping
-  paths, missing source, pictures without canvas, untimed track, unknown
-  version, duration strings, out-of-range fields). Keep `hang::catalog` and
+  (`broadcast: ""`), audio-only mix, RFC 7396 merge-patch updates,
+  `select_layout`/`selectLayout` cases (landscape and portrait layouts against
+  landscape, portrait, square, and absent viewports; exact aspect ties where
+  the first entry wins; near-ties that float rounding would misorder; maximal
+  `u32` dimensions; a single layout for every viewport), and every
+  malformed/refused case (escaping paths, missing source, a layout without
+  `canvas`, an empty `layouts` array, top-level `canvas`/`pictures`, untimed
+  track, unknown version, duration strings, out-of-range fields). Keep `hang::catalog` and
   `drafts/draft-lcurley-moq-hang.md` unchanged.
 
-Decided 2026-12-06 (maintainer, `/quest-import` of [moq-dev/moq#10930](https://github.com/moq-dev/moq/issues/10930)): ✅ support per-orientation picture placements (landscape/portrait) matched to the video rendition's aspect (rejected: keying placements by explicit rendition name or arbitrary aspect shape). Specify how a composition declares each orientation's canvas and picture placements, how a player selects the matching placement set for the rendition it picked, and that when a placement set for that orientation is absent, picture rendering falls back to the main rendition (the composition broadcast's optional fallback `catalog.json` video) alone while unmuted source audio remains subscribed and mixed.
+Orientation follows the epic's 2026-12-07 decision (revising the 2026-12-06
+[moq-dev/moq#10930](https://github.com/moq-dev/moq/issues/10930) import): the
+ordered `layouts` array and `select_layout`/`selectLayout` above replace
+per-orientation placements matched to the picked video rendition and the
+main-rendition fallback (rejected: optional `portrait` beside a default layout;
+a keyed `{ landscape?, portrait? }` map; orientation from the fallback
+`catalog.json` rendition).
 
 ## Waiting
 
