@@ -14,7 +14,7 @@ use url::Url;
 /// this pairs that half with the [`quic::Config`](crate::quic::Config) a binary shares
 /// between dialing and listening, because a `Client` needs both and neither owns the
 /// other. Grouping them here is what lets a future knob land as a field rather than as
-/// another [`Config::init`] parameter.
+/// another constructor parameter.
 ///
 /// Most callers want the [`crate::connect::Config::init`] shorthand instead.
 #[derive(Clone, Debug, Default)]
@@ -98,7 +98,7 @@ impl Config {
 			sim,
 		} = self;
 
-		// Refuse here rather than in `init`, so a caller that skipped its own check
+		// Refuse here, where every client is built, so a caller that skipped its own check
 		// can't reach a dial that quietly ignored half of what it was given.
 		let mut deprecated = config.deprecated();
 		deprecated.extend(quic.deprecated());

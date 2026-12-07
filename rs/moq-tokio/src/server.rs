@@ -161,7 +161,7 @@ impl Parts {
 /// this pairs that half with the [`quic::Config`](crate::quic::Config) a binary shares
 /// between listening and dialing, because a `Server` needs both and neither owns the
 /// other. Grouping them here is what lets a future knob land as a field rather than as
-/// another [`Config::init`] parameter. The mirror of [`crate::client::Config`].
+/// another constructor parameter. The mirror of [`crate::client::Config`].
 ///
 /// Most callers want the [`crate::listen::Config::init`] shorthand instead.
 #[derive(Default)]
