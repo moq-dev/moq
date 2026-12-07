@@ -400,11 +400,7 @@ export function connect(props: ConnectProps): Promise<Session> {
  *
  * @internal
  */
-export async function establish(
-	{ url, ...props }: ConnectProps,
-	reached?: Reached,
-	signed = false,
-): Promise<Session> {
+export async function establish({ url, ...props }: ConnectProps, reached?: Reached, signed = false): Promise<Session> {
 	if ("discovery" in props) throw new TypeError(DISCOVERY_REMOVED);
 	const offered = offer(normalizeVersions(props));
 	// A supplied transport is never dialed, so `urlAuth` would drop the credential, and the

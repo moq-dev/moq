@@ -9628,12 +9628,11 @@ mod serve_tests {
 				ServeRange::default(),
 			);
 			let mut finished = false;
-			let mut run = std::pin::pin!(h.publisher.run_subscription(
-				&mut stream,
-				&mut serving,
-				&mut finished,
-				&mut messages,
-			));
+			let mut run =
+				std::pin::pin!(
+					h.publisher
+						.run_subscription(&mut stream, &mut serving, &mut finished, &mut messages,)
+				);
 			assert_eq!(
 				futures::poll!(run.as_mut()).is_ready(),
 				super::super::request_stream::fin_cancels(version),
@@ -9670,9 +9669,9 @@ mod serve_tests {
 				ServeRange::default(),
 			);
 			let mut finished = false;
-			let run =
-				h.publisher
-					.run_subscription(&mut stream, &mut serving, &mut finished, &mut messages);
+			let run = h
+				.publisher
+				.run_subscription(&mut stream, &mut serving, &mut finished, &mut messages);
 			assert!(futures::poll!(std::pin::pin!(run)).is_ready(), "{version}");
 		}
 	}
@@ -9765,12 +9764,11 @@ mod serve_tests {
 			ServeRange::default(),
 		);
 		let mut finished = false;
-		let mut run = std::pin::pin!(h.publisher.run_subscription(
-			&mut stream,
-			&mut serving,
-			&mut finished,
-			&mut messages,
-		));
+		let mut run =
+			std::pin::pin!(
+				h.publisher
+					.run_subscription(&mut stream, &mut serving, &mut finished, &mut messages,)
+			);
 		assert!(futures::poll!(run.as_mut()).is_pending());
 		assert_eq!(h.track.subscription().unwrap().policy().priority, 117);
 		assert_eq!(occurrences(&session.log, &[0x07, 0, 1, 0]), 2);
@@ -9801,12 +9799,11 @@ mod serve_tests {
 		)
 		.ranked(queue);
 		let mut finished = false;
-		let mut run = std::pin::pin!(h.publisher.run_subscription(
-			&mut stream,
-			&mut serving,
-			&mut finished,
-			&mut messages,
-		));
+		let mut run =
+			std::pin::pin!(
+				h.publisher
+					.run_subscription(&mut stream, &mut serving, &mut finished, &mut messages,)
+			);
 
 		// An unfinished group keeps its stream open.
 		let mut group = h.track.create_empty(group::Info { start: 0 }).unwrap();
@@ -10902,12 +10899,11 @@ mod serve_tests {
 				ServeRange::default(),
 			);
 			let mut finished = false;
-			let mut run = std::pin::pin!(h.publisher.run_subscription(
-				&mut stream,
-				&mut serving,
-				&mut finished,
-				&mut messages
-			));
+			let mut run =
+				std::pin::pin!(
+					h.publisher
+						.run_subscription(&mut stream, &mut serving, &mut finished, &mut messages)
+				);
 			let mut served = None;
 			for _ in 0..50 {
 				if let std::task::Poll::Ready(done) = futures::poll!(run.as_mut()) {
@@ -17975,7 +17971,11 @@ mod serve_tests {
 			}
 			settle().await;
 		}
-		assert_eq!(answered.load(Ordering::Relaxed), 2, "the acceptor never saw the renewal");
+		assert_eq!(
+			answered.load(Ordering::Relaxed),
+			2,
+			"the acceptor never saw the renewal"
+		);
 		for _ in 0..20 {
 			let _ = futures::poll!(acceptor.as_mut());
 			assert!(
@@ -18390,7 +18390,10 @@ mod serve_tests {
 				.await
 				.unwrap();
 			let mut serving: Serving = Box::pin(h.publisher.clone().run_subscribe_stream(stream, token_subscribe()));
-			assert!(still_serving(&mut serving).await, "{limit:?}: a covered request is served");
+			assert!(
+				still_serving(&mut serving).await,
+				"{limit:?}: a covered request is served"
+			);
 		}
 
 		let h = serving_with(Some(crate::auth::Grant::default()));

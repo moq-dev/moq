@@ -2052,7 +2052,11 @@ async fn a_signed_dial_carries_no_token_on_its_requests() {
 		}
 		tokens.set(vec!["changed".parse().unwrap()]);
 		match signed {
-			true => assert_eq!(carried(&session), None, "a token change reached a signed dial's requests"),
+			true => assert_eq!(
+				carried(&session),
+				None,
+				"a token change reached a signed dial's requests"
+			),
 			false => assert_eq!(carried(&session), Some(b"changed".to_vec())),
 		}
 	}

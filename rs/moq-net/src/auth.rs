@@ -2187,8 +2187,7 @@ impl Scoped {
 
 	/// Whether a newer request-carried token's grant replaced this one's.
 	fn replaced(&self) -> bool {
-		self.request
-			&& (self.state.read().links.get(&self.link)).is_some_and(|link| link.newest_request > self.id)
+		self.request && (self.state.read().links.get(&self.link)).is_some_and(|link| link.newest_request > self.id)
 	}
 
 	/// Ready once a newer request-carried token's grant replaced this one's.
@@ -2933,9 +2932,9 @@ impl Gate {
 		if self.allows() {
 			return Ok(());
 		}
-		Err(answer.err().unwrap_or_else(|| {
-			Refusal::new(Error::Stream(crate::StreamError::Unauthorized), "not granted")
-		}))
+		Err(answer
+			.err()
+			.unwrap_or_else(|| Refusal::new(Error::Stream(crate::StreamError::Unauthorized), "not granted")))
 	}
 
 	/// Replace the session's authority with this request's token alone.
@@ -4110,7 +4109,9 @@ mod request_token_tests {
 		let mut requests = handle.handle().requests();
 		let mut gate = Gate::new(handle.clone(), subscribe_path(), Direction::Publish);
 		assert!(!gate.allows(), "nothing granted yet");
-		let verdict = gate.present(token(b"room", 0), None).expect("an uncovered request waits");
+		let verdict = gate
+			.present(token(b"room", 0), None)
+			.expect("an uncovered request waits");
 		let issued = requests.next().await.unwrap().accept(subscribe_only("room"));
 		gate.admit(verdict.grant().await).unwrap();
 		assert!(gate.allows(), "the grant joined the scope");
@@ -4147,7 +4148,10 @@ mod request_token_tests {
 		let mut requests = handle.handle().requests();
 
 		let covered = Gate::new(handle.clone(), subscribe_path(), Direction::Publish);
-		assert!(covered.present(token(b"bad", 0), None).is_none(), "a covered request waited");
+		assert!(
+			covered.present(token(b"bad", 0), None).is_none(),
+			"a covered request waited"
+		);
 		requests
 			.next()
 			.await
@@ -4219,18 +4223,27 @@ mod request_token_tests {
 		let second_issued = requests.next().await.unwrap().accept(subscribe_only("room/second"));
 		second.grant().await.unwrap();
 		assert!(handle.allows(Direction::Publish, "room/second"));
-		assert!(!handle.allows(Direction::Publish, "room/first"), "the older grant stayed");
+		assert!(
+			!handle.allows(Direction::Publish, "room/first"),
+			"the older grant stayed"
+		);
 		assert!(matches!(
 			first_issued.closed().now_or_never(),
 			Some(Error::Stream(crate::StreamError::Cancel))
 		));
 		first_issued.update(Grant::all());
-		assert!(!handle.allows(Direction::Publish, "room/first"), "a replaced grant came back");
+		assert!(
+			!handle.allows(Direction::Publish, "room/first"),
+			"a replaced grant came back"
+		);
 
 		// Presented before the newest, granted after it.
 		let late_issued = late_request.accept(subscribe_only("room/late"));
 		late.grant().await.unwrap();
-		assert!(!handle.allows(Direction::Publish, "room/late"), "an older token replaced a newer");
+		assert!(
+			!handle.allows(Direction::Publish, "room/late"),
+			"an older token replaced a newer"
+		);
 		assert!(late_issued.closed().now_or_never().is_some());
 		assert!(handle.allows(Direction::Publish, "room/second"));
 
@@ -4262,7 +4275,10 @@ mod request_token_tests {
 			Some(Error::Stream(crate::StreamError::Cancel))
 		));
 		let first = first.accept(subscribe_only("room/first"));
-		assert!(!handle.allows(Direction::Publish, "room/first"), "a withdrawn token joined");
+		assert!(
+			!handle.allows(Direction::Publish, "room/first"),
+			"a withdrawn token joined"
+		);
 		drop(first);
 
 		let _second = requests.next().await.unwrap().accept(subscribe_only("room/second"));
