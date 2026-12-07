@@ -20,7 +20,7 @@ export interface CloseInfo {
 export interface Config {
 	handshakeTimeout?: Duration | null;
 	idleTimeout?: Duration | null;
-	maxDatagramFrameSize?: number | null;
+	maxDatagramFrameSize?: null | number;
 	maxRecordSize?: number;
 	maxStreams?: number;
 	receiveWindow?: number;
@@ -29,10 +29,10 @@ export interface Config {
 
 export interface Datagrams {
 	incomingHighWaterMark: number;
-	incomingMaxAge: number | null;
+	incomingMaxAge: null | number;
 	readonly maxDatagramSize: number;
 	outgoingHighWaterMark: number;
-	outgoingMaxAge: number | null;
+	outgoingMaxAge: null | number;
 	readonly readable: ReadableStream<Uint8Array>;
 	readonly writable: WritableStream<Uint8Array>;
 }
@@ -60,7 +60,7 @@ export interface SendStreamStats {
 }
 
 export class Session {
-	constructor(source: string | URL | WebSocketLike | WebSocketStreamLike, options?: SessionOptions);
+	constructor(source: URL | WebSocketLike | WebSocketStreamLike | string, options?: SessionOptions);
 	static accept(socket: WebSocketLike | WebSocketStreamLike, options?: AcceptOptions): Session;
 	close(info?: CloseInfo): void;
 	readonly closed: Promise<CloseInfo>;
@@ -125,7 +125,7 @@ export interface WebSocketLike {
 	onopen: ((ev: unknown) => void) | null;
 	readonly protocol: string;
 	readonly readyState: number;
-	send(data: string | ArrayBufferLike | ArrayBufferView): void;
+	send(data: ArrayBufferLike | ArrayBufferView | string): void;
 	readonly url?: string;
 }
 
@@ -156,5 +156,5 @@ export interface WebSocketStreamOpenEvent {
 	writable: WritableStream<WebSocketStreamData>;
 }
 
-export function selectSubprotocol(offered: string | readonly string[] | null | undefined, options?: Pick<SessionOptions, "protocols" | "versions" | "requireProtocol">): string | undefined;
+export function selectSubprotocol(offered: null | readonly string[] | string | undefined, options?: Pick<SessionOptions, "protocols" | "requireProtocol" | "versions">): string | undefined;
 ```
