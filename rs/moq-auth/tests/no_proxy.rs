@@ -1,6 +1,6 @@
 //! The auth client never routes a credential-bearing request through an environment proxy.
 //!
-//! Proxy variables are process-global, so this is its own test binary and its only test.
+//! Proxy variables are process-global, so the test runs in a child process given them.
 
 use moq_auth::{Client, Grant, Prefix, Prefixes, Request, Transport};
 use tokio::net::TcpListener;
@@ -9,20 +9,21 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[test]
 fn environment_proxy_is_ignored() {
-	// The proxy is a listener that records any connection; a request sent to it is the bug.
-	let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-	proxy.set_nonblocking(true).unwrap();
-	let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+	// A free port for the proxy, chosen before the child starts with it in its environment.
+	let port = std::net::TcpListener::bind("127.0.0.1:0")
+		.unwrap()
+		.local_addr()
+		.unwrap()
+		.port();
+	let proxy_url = format!("http://127.0.0.1:{port}");
 
-	// SAFETY: nothing else runs yet: this is the process's only test, and the runtime that
-	// spawns threads is built after the environment is set.
-	unsafe {
-		for name in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
-			std::env::set_var(name, &proxy_url);
-		}
-		for name in ["NO_PROXY", "no_proxy"] {
-			std::env::remove_var(name);
-		}
+	let env = ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+		.into_iter()
+		.fold(test_env::Env::without(&["NO_PROXY", "no_proxy"]), |env, name| {
+			env.set(name, &proxy_url)
+		});
+	if !env.isolate() {
+		return;
 	}
 
 	let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -30,7 +31,8 @@ fn environment_proxy_is_ignored() {
 		.build()
 		.unwrap();
 	runtime.block_on(async {
-		let proxy = TcpListener::from_std(proxy).unwrap();
+		// The proxy is a listener that fails the test when anything reaches it.
+		let proxy = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
 
 		let server = MockServer::start().await;
 		let grant = Grant::new(Prefixes::from_iter(["".parse::<Prefix>().unwrap()]), Prefixes::new());
