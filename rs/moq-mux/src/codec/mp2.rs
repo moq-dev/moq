@@ -18,6 +18,7 @@ pub(crate) static DESCRIPTOR: legacy::Descriptor = legacy::Descriptor {
 	refused: Some(legacy::Refused {
 		codec: "MP3 (MPEG audio Layer III)",
 		frame_len: super::mp3::frame_len,
+		header_len: 4,
 	}),
 };
 

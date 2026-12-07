@@ -135,6 +135,8 @@ pub(crate) struct Refused {
 	pub codec: &'static str,
 	/// The length of the frame of that format at the start of the slice, if its header parses.
 	pub frame_len: fn(&[u8]) -> Option<usize>,
+	/// The bytes `frame_len` needs to judge a header.
+	pub header_len: usize,
 }
 
 /// [`Descriptor::carried`] for a codec whose every frame is the track's.

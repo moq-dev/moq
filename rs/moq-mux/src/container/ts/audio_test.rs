@@ -62,6 +62,13 @@ fn mp2_frame(fill: u8) -> Vec<u8> {
 	frame
 }
 
+/// One MPEG-1 Layer III frame (128 kbps, 44.1 kHz: 417 bytes).
+fn mp3_frame() -> Vec<u8> {
+	let mut frame = vec![0xFF, 0xFB, 0x90, 0x44];
+	frame.resize(417, 0x00);
+	frame
+}
+
 /// One E-AC-3 sync frame of 128 bytes (48 kHz, 6 blocks, 3/2 + LFE) of substream `id`, dependent
 /// or independent, filled with `fill`.
 fn eac3_frame(dependent: bool, id: u8, fill: u8) -> Vec<u8> {
@@ -200,14 +207,35 @@ async fn unprotected_adts_blocks_refuse_only_their_pid() {
 	assert_eq!(imported.frames("mp2").await.len(), 8);
 }
 
+/// One unprotected multi-block ADTS frame that a scan finds after damage, followed by a frame of
+/// the stream's own shape, is a chance header rather than the stream: the PID carries on.
+#[tokio::test(start_paused = true)]
+async fn a_lone_unprotected_adts_candidate_keeps_its_pid() {
+	let frame = adts_frame(&[&[0x10; 8]], false);
+	let lone = adts_frame(&[&[0x10; 6], &[0x20; 6]], false);
+	let mut mux = program(&[(0x0f, AUDIO_PID, &[])]);
+	pes(&mut mux, AUDIO_PID, 90_000, &[frame.as_slice(), &frame].concat());
+	pes(
+		&mut mux,
+		AUDIO_PID,
+		90_000 + 3_840,
+		&[&[0x00][..], &lone, &frame, &frame, &frame].concat(),
+	);
+	pes(&mut mux, AUDIO_PID, 90_000 + 4 * 3_840, &[frame.as_slice(), &frame].concat());
+
+	let imported = import(&mux.bytes());
+	assert_eq!(imported.stats(AUDIO_PID).refused, 0);
+	assert_eq!(imported.codecs(), ["mp4a.40.2"]);
+	assert!(imported.frames("mp4a.40.2").await.len() >= 6);
+}
+
 /// MP3 on an MPEG audio stream type (0x03 names every layer) refuses its PID once two of its frames
 /// line up, rather than scanning past the resync budget and ending the import. The program's other
 /// audio carries on.
 #[tokio::test(start_paused = true)]
 async fn mp3_on_an_mpeg_audio_stream_type_refuses_only_its_pid() {
-	// MPEG-1 Layer III, 128 kbps, 44.1 kHz: 417 bytes, well past the resync budget in all.
-	let mut mp3 = vec![0xFF, 0xFB, 0x90, 0x44];
-	mp3.resize(417, 0x00);
+	// Well past the resync budget in all.
+	let mp3 = mp3_frame();
 	let mut mux = program(&[(0x03, AUDIO_PID, &[]), (0x0f, OTHER_PID, &[])]);
 	let aac = adts_frame(&[&[0x30; 8]], false);
 	for i in 0..50 {
@@ -219,6 +247,41 @@ async fn mp3_on_an_mpeg_audio_stream_type_refuses_only_its_pid() {
 	assert_eq!(imported.codecs(), ["mp4a.40.2"]);
 	assert_eq!(imported.stats(AUDIO_PID).refused, 1);
 	assert_eq!(imported.frames("mp4a.40.2").await.len(), 50);
+}
+
+/// A mux sending one MP3 frame per PES refuses its PID all the same: the second frame, in the next
+/// PES, confirms the first.
+#[tokio::test(start_paused = true)]
+async fn mp3_one_frame_per_pes_refuses_only_its_pid() {
+	let mut mux = program(&[(0x03, AUDIO_PID, &[]), (0x0f, OTHER_PID, &[])]);
+	let aac = adts_frame(&[&[0x30; 8]], false);
+	// 200 frames, past the resync budget.
+	for i in 0..200 {
+		pes(&mut mux, AUDIO_PID, 90_000 + i * 2_351, &mp3_frame());
+		pes(&mut mux, OTHER_PID, 90_000 + i * 1_920, &aac);
+	}
+
+	let imported = import(&mux.bytes());
+	assert_eq!(imported.codecs(), ["mp4a.40.2"]);
+	assert_eq!(imported.stats(AUDIO_PID).refused, 1);
+}
+
+/// An E-AC-3 stream without the independent substream 0 its spec requires carries nothing, so its PID
+/// is refused once a resync budget of frames passes, rather than holding the catalog back forever.
+#[tokio::test(start_paused = true)]
+async fn eac3_without_substream_zero_refuses_only_its_pid() {
+	let mut mux = program(&[(0x87, AUDIO_PID, &[]), (0x0f, OTHER_PID, &[])]);
+	let aac = adts_frame(&[&[0x30; 8]], false);
+	let unit = [eac3_frame(false, 1, 0x30), eac3_frame(true, 1, 0x40)].concat();
+	// 300 units of 256 bytes, past the budget.
+	for i in 0..300 {
+		pes(&mut mux, AUDIO_PID, 90_000 + i * 2_880, &unit);
+		pes(&mut mux, OTHER_PID, 90_000 + i * 1_920, &aac);
+	}
+
+	let imported = import(&mux.bytes());
+	assert_eq!(imported.codecs(), ["mp4a.40.2"]);
+	assert_eq!(imported.stats(AUDIO_PID).refused, 1);
 }
 
 /// E-AC-3's dependent substreams (7.1 and up) and additional programs are passed over whole: the

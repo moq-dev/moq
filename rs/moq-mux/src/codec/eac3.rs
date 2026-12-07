@@ -34,6 +34,15 @@ fn frame_header(data: &[u8]) -> legacy::Result<legacy::Header> {
 	}
 }
 
+/// Parse the header of a frame an E-AC-3 track carries: independent substream 0, which may be an
+/// AC-3 frame.
+pub(crate) fn carried_header(data: &[u8]) -> legacy::Result<legacy::Header> {
+	match ac3_core(data) {
+		true => super::ac3::parse_header(data),
+		false => parse_header(data),
+	}
+}
+
 /// Whether the sync frame at the start of `data` is AC-3 (bsid 10 or less), which an E-AC-3
 /// stream may carry as its independent substream 0 (ETSI TS 102 366 E.1.3.1.2).
 pub(crate) fn ac3_core(data: &[u8]) -> bool {

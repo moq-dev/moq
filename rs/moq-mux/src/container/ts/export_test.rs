@@ -11812,7 +11812,8 @@ async fn placed_pes_refuses_an_ambiguous_entry() {
 	assert!(err.to_string().contains("media rendition"), "{err}");
 }
 
-/// DVB AC-3 carried whole keeps every sync frame of a PES in it, unsplit.
+/// DVB AC-3 carried whole, as imports before it was decoded wrote it, keeps every sync frame of a
+/// PES in it, unsplit.
 #[tokio::test(start_paused = true)]
 async fn placed_ac3_pes_keeps_its_sync_frames_together() {
 	let payload: Vec<u8> = (0..3).flat_map(ac3_frame).collect();

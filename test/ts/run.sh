@@ -25,7 +25,7 @@
 #   ./run.sh --full                # the same with two audio PIDs, filling its multiplex with no nulls
 #   ./run.sh --fragment-pes        # split generated clear PES headers across packets
 #   ./run.sh --clockless sections # sections, pes, or audio-scte35 without video
-#   ./run.sh --klv                 # add KLV and DVB AC-3, carried as whole PES, and grade them
+#   ./run.sh --klv                 # add KLV, carried as whole PES, beside DVB AC-3, and grade them
 #   ./run.sh --mpeg2               # MPEG-2 video, carried as whole PES, graded by decoding it
 #   ./run.sh --revision            # revise the PMT mid-stream, adding then dropping a KLV stream
 #   ./run.sh --delay 2s            # pass the exporter's --delay
@@ -94,7 +94,7 @@ LEAK=""         # publish video with no HRD at its level's leak, as a full-rate 
 FULL=""         # the same with audio, in a multiplex the source fills with no nulls
 FRAGMENT_PES="" # use following null slots for fragmented PES headers
 CLOCKLESS=""    # generated programs clocked by audio or a dedicated PCR-only PID
-KLV=""          # inject asynchronous and synchronous KLV beside DVB AC-3, and grade every PES
+KLV=""          # inject asynchronous and synchronous KLV beside DVB AC-3, and grade every KLV PES
 MPEG2=""        # publish MPEG-2 video, which the importer carries whole, and decode the capture
 REVISION=""     # revise the PMT twice mid-stream, and grade the export's revisions
 RATE=""         # bits/s moq-shaper carries from the relay to the subscriber, behind QUEUE
@@ -592,8 +592,7 @@ elif [[ -n "$FULL" ]]; then
     # against their group's keyframe. The video absorbs the time the nulls leave
     # (drop_nulls.py), since it goes out far enough ahead of its DTS for its packets to
     # arrive a little earlier or later: muxed at most 0.5 s ahead, it arrives up to about
-    # 0.65 s ahead once the nulls are gone. The audio keeps ffmpeg's placement, which the
-    # export keeps for the AC-3 it carries whole.
+    # 0.65 s ahead once the nulls are gone. The audio keeps ffmpeg's placement.
     PADDED_TS="$HARNESS_RUN/padded.ts"
     PADDED_RATE=27000000
     ffmpeg -y -hide_banner -loglevel error \
@@ -627,10 +626,10 @@ elif [[ -n "$CLOCKLESS" ]]; then
     python3 "$DIR/clockless.py" generate "$CLOCKLESS" "$SRC_TS" --duration "$DURATION" --bitrate "$BITRATE" "${AUDIO_ARGS[@]}"
 elif [[ -n "$KLV" ]]; then
     echo "### generating ~${DURATION}s clip with DVB AC-3 and KLV"
-    # The importer decodes neither DVB AC-3 (system_b's private data with an AC-3 descriptor)
-    # nor KLV, so it carries each PES whole. FFmpeg's default PES size puts several AC-3 sync
-    # frames in each, whose PTS times only the first: the export has to remove each from the
-    # T-STD buffer at its own decode time. klv.py then fills null slots with KLV.
+    # The importer carries KLV whole and decodes DVB AC-3 (system_b's private data with an
+    # AC-3 descriptor) into its sync frames, which the export packs anew and announces as DVB
+    # again. FFmpeg's default PES size puts several AC-3 sync frames in each, whose PTS times
+    # only the first. klv.py then fills null slots with KLV.
     ffmpeg -y -hide_banner -loglevel error \
         -f lavfi -i "testsrc=size=1280x720:rate=25" \
         -f lavfi -i "sine=frequency=1000:sample_rate=48000" \

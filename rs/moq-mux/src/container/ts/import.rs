@@ -1135,6 +1135,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	fn framed<F: Framing>(&self, pid: Pid, codec: F) -> Box<FramedStream<E, F>> {
 		Box::new(FramedStream {
 			resync: Resync::new(pid.as_u16(), codec.suffix()),
+			skipped: 0,
 			codec,
 			import: None,
 			broadcast: self.broadcast.clone(),
@@ -1597,6 +1598,9 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		};
 		self.streams
 			.insert(pid, if clock { Stream::Clock } else { Stream::Ignored });
+		// The refused stream may have been the last that moves the program clock, which the PCR
+		// then has to advance across a wrap for the streams left.
+		self.media_clock &= self.streams.values().any(Stream::media);
 		// A verbatim entry leaves with its stream; a decoded track's was recorded apart.
 		if let Some(name) = self.recorded_media.remove(&pid)
 			&& let Some(mpegts) = (self.mpegts)(&mut self.catalog.edit()?.ext)
@@ -2447,7 +2451,7 @@ fn adjust_splice(section: &mut [u8], offset: Offset) {
 }
 
 /// Publishes each PES of an elementary stream we don't decode (private data, teletext, DVB
-/// subtitles, DVB AC-3, DTS, ...) whole, as one frame on a track described by a
+/// subtitles, DTS, ...) whole, as one frame on a track described by a
 /// [`PesPacket`](catalog::PesPacket) record in the `mpegts` catalog section.
 ///
 /// A frame is the packet from its start code through its payload, its PTS and DTS moved onto the
@@ -3778,6 +3782,15 @@ impl AudioGroup {
 	}
 }
 
+/// What a frame of a sibling format, found where the stream's own format failed to parse, says.
+/// See [`Framing::foreign`].
+enum Foreign {
+	/// The stream is that format, so it can't be carried, for this reason.
+	Refused(String),
+	/// The frame ends past what the buffer holds, so the frame after it can't confirm it yet.
+	Wait,
+}
+
 /// What one self-describing audio codec contributes to a [`FramedStream`]: how its frames parse,
 /// and how the first one configures its importer.
 trait Framing {
@@ -3794,9 +3807,10 @@ trait Framing {
 	/// Parse the frame header at the start of `data`.
 	fn parse(&self, data: &[u8]) -> crate::Result<Parsed<Self::Header>>;
 
-	/// Why this stream can't be carried, if the frame at the start of `data`, which doesn't parse,
-	/// begins a run of a sibling format the stream type also names: two frames of it back to back.
-	fn foreign(&self, _data: &[u8]) -> Option<String> {
+	/// Whether the frame at the start of `data`, which doesn't parse, begins a run of a sibling
+	/// format the stream type also names (two frames of it back to back), or may once the next PES
+	/// arrives.
+	fn foreign(&self, _data: &[u8]) -> Option<Foreign> {
 		None
 	}
 
@@ -4033,15 +4047,20 @@ impl Framing for Legacy {
 		})
 	}
 
-	fn foreign(&self, data: &[u8]) -> Option<String> {
+	fn foreign(&self, data: &[u8]) -> Option<Foreign> {
 		let refused = self.descriptor.refused.as_ref()?;
 		let len = (refused.frame_len)(data)?;
-		// One header can turn up by chance in a damaged frame; two a frame apart are a stream.
-		(refused.frame_len)(data.get(len..)?)?;
-		Some(format!(
-			"{} on a {} stream type",
-			refused.codec, self.descriptor.track_suffix
-		))
+		// One header can turn up by chance in a damaged frame; two a frame apart are a stream. A mux
+		// sending one frame per PES puts the second in the next PES, so wait for it there.
+		let next = data.get(len..).unwrap_or_default();
+		match (refused.frame_len)(next) {
+			Some(_) => Some(Foreign::Refused(format!(
+				"{} on a {} stream type",
+				refused.codec, self.descriptor.track_suffix
+			))),
+			None if next.len() < refused.header_len => Some(Foreign::Wait),
+			None => None,
+		}
 	}
 
 	fn changed(&self, header: &legacy::Header, _frame: &[u8]) -> Result<bool> {
@@ -4096,6 +4115,9 @@ struct FramedStream<E: CatalogExt, F: Framing> {
 	/// Where in `tail` each PES begins whose PTS no frame has taken yet.
 	tail_pes: PesStarts,
 	resync: Resync,
+	/// Bytes of frames passed over as not the track's (see [`Parsed::carried`]) since the last that
+	/// was. A stream past [`Resync::BUDGET`] of them has nothing this track carries.
+	skipped: usize,
 	/// Completed audio duration since the last video PES, measured independently for each PID.
 	burst: std::time::Duration,
 	/// The PTS of the last frame `import` published: see [`forward`].
@@ -4204,7 +4226,19 @@ impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 						// the next PES extends the buffer, rather than trusting it now.
 						break;
 					} else {
-						self.codec.parse(&data[end..]).map(|_| (frame, end)).map_err(Some)
+						match self.codec.parse(&data[end..]) {
+							// A frame of a shape the importer refuses refuses the PID only once the
+							// frame after it is the same shape: a header a scan found by chance is
+							// no reason to drop a stream for good.
+							Ok(next)
+								if self.codec.unsupported(&frame.header).is_some()
+									&& self.codec.unsupported(&next.header).is_none() =>
+							{
+								Err(None)
+							}
+							Ok(_) => Ok((frame, end)),
+							Err(err) => Err(Some(err)),
+						}
 					}
 				}
 				Err(err) => Err(Some(err)),
@@ -4215,13 +4249,17 @@ impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 				Err(err) => {
 					// A run of a format the stream type also names is no loss of sync: no scan
 					// would ever find what this importer parses.
-					if err.is_some()
-						&& let Some(why) = self.codec.foreign(&data[offset..])
-					{
-						return Ok(Wrote {
-							units: published,
-							refused: Some(why),
-						});
+					match err.as_ref().and_then(|_| self.codec.foreign(&data[offset..])) {
+						Some(Foreign::Refused(why)) => {
+							return Ok(Wrote {
+								units: published,
+								refused: Some(why),
+							});
+						}
+						// Carry it whole, like a frame too near the end to confirm. Should the next
+						// PES not confirm it, the scan resumes from here over the joined bytes.
+						Some(Foreign::Wait) if !self.resync.draining => break,
+						Some(Foreign::Wait) | None => {}
 					}
 					// Sync is lost; scan to the next candidate. See `Resync`.
 					if self.resync.exhausted() {
@@ -4285,6 +4323,19 @@ impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 			// A substream beside the one the track carries shares its unit's time, so it is passed
 			// over whole without moving the clock. The stream is in sync all the same.
 			if !frame.carried {
+				self.skipped += frame.len;
+				if self.skipped > Resync::BUDGET {
+					// Such as an E-AC-3 stream with no independent substream 0, which the spec
+					// requires: refused rather than holding its catalog reservation forever.
+					return Ok(Wrote {
+						units: published,
+						refused: Some(format!(
+							"{} stream carried none of its frames in {} bytes",
+							self.codec.suffix(),
+							self.skipped
+						)),
+					});
+				}
 				self.resync.published(unvouched);
 				fallback = None;
 				offset = end;
@@ -4336,6 +4387,7 @@ impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 					}
 				}
 			};
+			self.skipped = 0;
 			// Each unit of a frame (an ADTS raw data block) is a frame of its own to the importer.
 			let units = self.codec.units(&frame.header);
 			let samples = frame.samples / u64::from(units);
