@@ -1005,7 +1005,7 @@ dependencies = [
 
 [[package]]
 name = "moq-mux"
-version = "0.22.0"
+version = "0.22.1"
 dependencies = [
  "base64",
  "bitstream-io",
@@ -1058,7 +1058,7 @@ dependencies = [
 
 [[package]]
 name = "moq-video"
-version = "0.22.0"
+version = "0.22.1"
 dependencies = [
  "anyhow",
  "ash",
