@@ -134,12 +134,13 @@ impl Live {
 					continue;
 				}
 				// Readers ask fills for everything older, which the held `requests` keeps owed.
-				// The archive holds nothing between consecutive entries, so the replay never
-				// produces it, as the end says of the tail.
+				// The archive holds nothing between consecutive entries, answered as a fill does.
 				if let Some(next) = next
 					&& next < entry.sequence
 				{
-					self.requests.skip_groups(next..entry.sequence);
+					let (lost, skipped) = hole(next, entry.sequence, entry.skipped);
+					self.requests.skip_groups(skipped);
+					self.requests.drop_groups(lost)?;
 				}
 				let first = match index {
 					0 => object.frame_start,
@@ -287,17 +288,52 @@ pub(super) async fn serve<S: ObjectStore>(
 	shared: Arc<Shared<S>>,
 	index: Arc<Mutex<Index>>,
 	reach: kio::Consumer<Reach>,
-	mut fill: FillGroups,
+	requests: track::Requests,
+	groups: FillGroups,
 ) {
-	while let Some(sequence) = fill.wanted_changed().await {
+	let mut fill = Fill { groups, requests };
+	while let Some(sequence) = fill.groups.wanted_changed().await {
+		let fill = &fill;
 		if sequence == fill.start().group && fill.floor() < sequence {
-			look_up(&shared, &index, &reach, &fill, sequence).await;
+			look_up(&shared, &index, &reach, fill, sequence).await;
 			continue;
 		}
-		if !serve_group(&shared, &index, &reach, &fill, sequence, sequence).await {
+		if !serve_group(&shared, &index, &reach, fill, sequence, sequence).await {
 			fill.drop_groups(sequence..sequence + 1);
 		}
 	}
+}
+
+/// A fill, with the track's requests it declares the source's skips through.
+pub(super) struct Fill {
+	groups: FillGroups,
+	requests: track::Requests,
+}
+
+impl std::ops::Deref for Fill {
+	type Target = FillGroups;
+
+	fn deref(&self) -> &FillGroups {
+		&self.groups
+	}
+}
+
+impl Fill {
+	/// Answer the keys `from..to`, which the archive holds nothing for, as the live feed does:
+	/// `to` is the next stored group, which records `skipped` keys below it.
+	fn hole(&self, from: u64, to: u64, skipped: u64) {
+		let (lost, skipped) = hole(from, to, skipped);
+		self.requests.skip_groups(skipped);
+		self.drop_groups(lost);
+	}
+}
+
+/// Split the keys `from..to` the archive holds nothing for, below a stored group `to` recording
+/// `skipped` keys below it, into those it can't account for, answered as not found, and the run
+/// the source declared skipped.
+fn hole(from: u64, to: u64, skipped: u64) -> (std::ops::Range<u64>, std::ops::Range<u64>) {
+	let skip = to.saturating_sub(skipped).max(from);
+	(from..skip, skip..to)
 }
 
 /// Answer `fill`'s start at `pts`, a time in the track's timescale, with the group containing
@@ -309,7 +345,7 @@ async fn look_up<S: ObjectStore>(
 	shared: &Shared<S>,
 	index: &Mutex<Index>,
 	reach: &kio::Consumer<Reach>,
-	fill: &FillGroups,
+	fill: &Fill,
 	pts: u64,
 ) {
 	loop {
@@ -413,7 +449,7 @@ async fn serve_group<S: ObjectStore>(
 	shared: &Shared<S>,
 	index: &Mutex<Index>,
 	reach: &kio::Consumer<Reach>,
-	fill: &FillGroups,
+	fill: &Fill,
 	key: u64,
 	sequence: u64,
 ) -> bool {
@@ -450,7 +486,7 @@ async fn serve_open<S: ObjectStore>(
 	shared: &Shared<S>,
 	index: &Mutex<Index>,
 	progress: &kio::Consumer<Progress>,
-	fill: &FillGroups,
+	fill: &Fill,
 	key: u64,
 	sequence: u64,
 	frame: u64,
@@ -586,7 +622,7 @@ fn media(producer: &group::Producer, frame: Frame) -> Result<moq_net::frame::Fra
 async fn serve_stored<S: ObjectStore>(
 	shared: &Shared<S>,
 	index: &Mutex<Index>,
-	fill: &FillGroups,
+	fill: &Fill,
 	key: u64,
 	sequence: u64,
 	settled: bool,
@@ -601,7 +637,6 @@ async fn serve_stored<S: ObjectStore>(
 		let (holding, after) = index.holding(sequence, if timed { 0 } else { frame });
 		(holding, after, timed, index.timescale)
 	};
-	let next = after.map_or(u64::MAX, |start| start.0);
 	// Past every group the index holds, which the recording may yet reach.
 	let ahead = after.is_none();
 
@@ -643,30 +678,30 @@ async fn serve_stored<S: ObjectStore>(
 	}
 
 	let Some(first) = objects.first() else {
-		if ahead {
+		let Some(after) = after else {
 			return false;
-		}
+		};
 		// Older than the oldest stored object: pruned, or never stored.
-		fill.drop_groups(0..next);
+		hole_before(shared, index, fill, key, 0, after).await;
 		return true;
 	};
 	let Some(position) = first.entries.iter().position(|entry| entry.sequence >= sequence) else {
-		if ahead {
+		let Some(after) = after else {
 			return false;
-		}
+		};
 		// A gap after the object's last entry.
 		let last = first.entries.last().map_or(0, |entry| entry.sequence + 1);
-		fill.drop_groups(last..next);
+		hole_before(shared, index, fill, key, last, after).await;
 		return true;
 	};
 	let found = &first.entries[position];
 	if found.sequence != sequence {
-		// A gap between two entries.
+		// A gap between two entries, whose first key the object holds only past its first.
 		let gap = match position {
 			0 => sequence,
 			_ => first.entries[position - 1].sequence + 1,
 		};
-		fill.drop_groups(gap..found.sequence);
+		fill.hole(gap, found.sequence, found.skipped);
 		return true;
 	}
 	let start = match position {
@@ -768,6 +803,37 @@ async fn serve_stored<S: ObjectStore>(
 	true
 }
 
+/// Answer the keys from `from` up to the object starting at `after`, which the archive holds
+/// nothing for, by the skip run its first entry records, or refuse `key` for now when the store
+/// fails.
+async fn hole_before<S: ObjectStore>(
+	shared: &Shared<S>,
+	index: &Mutex<Index>,
+	fill: &Fill,
+	key: u64,
+	from: u64,
+	after: Start,
+) {
+	let (holding, timed) = {
+		let index = index.lock().unwrap();
+		(index.at(after), index.timed())
+	};
+	let skipped = match holding {
+		// A continuation carries no skip run.
+		Some((start, path)) if start == after && after.1 == 0 => match load(shared, index, start, &path, timed).await {
+			Ok(object) => object.entries.first().map_or(0, |entry| entry.skipped),
+			// Pruned since it was listed: nothing accounts for any of it.
+			Err(Read::Missing) => 0,
+			Err(Read::Failed) => {
+				fill.refuse_groups(key..key + 1, moq_net::StreamError::Internal.into());
+				return;
+			}
+		},
+		_ => 0,
+	};
+	fill.hole(from, after.0, skipped);
+}
+
 fn finish(group: group::Producer, end: Option<u64>) -> moq_net::Result<group::Finished> {
 	match end {
 		Some(end) => group.finish_at(end),
@@ -813,6 +879,7 @@ mod tests {
 		let mut live = Live::new(live.clone(), live.requests());
 		let entry = Entry {
 			sequence: 0,
+			skipped: 0,
 			frames: vec![Frame {
 				timestamp: None,
 				payload: "frame".into(),

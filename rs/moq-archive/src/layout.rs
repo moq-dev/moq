@@ -11,6 +11,10 @@ use serde::{Deserialize, Serialize};
 use crate::path::{check_id, decode_track, encode_track, push};
 use crate::{Error, ID_MAX, ID_WIDTH, Result, VERSION};
 
+/// The object version a producer writes. Readers decode up to [`VERSION`] first, so a release
+/// that reads a new version ships before one that writes it.
+pub(crate) const WRITE_VERSION: u64 = 2;
+
 /// The broadcast's completion marker, beside its track segments.
 pub(crate) const BROADCAST_END: &str = ".end";
 /// A track's properties, which sort before every object key.
@@ -152,6 +156,10 @@ pub(crate) struct Frame {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Entry {
 	pub sequence: u64,
+	/// How many keys just below `sequence` the source declared it never produces: the run
+	/// `sequence - skipped..sequence`. Any other key between it and the entry before is one the
+	/// archive can't account for. Zero when an object version 2 stored it, which can't say.
+	pub skipped: u64,
 	pub frames: Vec<Frame>,
 	pub end: Option<u64>,
 }
@@ -207,11 +215,15 @@ impl Object {
 	}
 
 	/// The version, first frame index, and entry tables, followed by every payload in order.
-	pub(crate) fn encode(&self, timed: bool) -> Result<Bytes> {
+	/// Version 2 can't carry skip runs, so it leaves them out, and they read as unaccounted keys.
+	pub(crate) fn encode(&self, timed: bool, version: u64) -> Result<Bytes> {
+		if !(2..=VERSION).contains(&version) {
+			return Err(Error::Version(version));
+		}
 		self.validate(timed)?;
 
 		let mut table = BytesMut::new();
-		write(&mut table, VERSION)?;
+		write(&mut table, version)?;
 		write(&mut table, self.frame_start)?;
 		write(&mut table, self.entries.len() as u64)?;
 
@@ -224,6 +236,9 @@ impl Object {
 			};
 			prev = Some(entry.sequence);
 			write(&mut table, delta)?;
+			if version >= 3 {
+				write(&mut table, entry.skipped)?;
+			}
 			write(&mut table, u64::from(entry.end.is_some()))?;
 			if let Some(end) = entry.end {
 				table.put_u64(end);
@@ -250,8 +265,8 @@ impl Object {
 			return Err(Error::Version(version));
 		}
 		let frame_start = read(&mut buf)?;
-		// Each entry has at least a sequence, end presence, and frame count.
-		let count = read_count(&mut buf, 3)?;
+		// Each entry has at least a sequence, skip run from version 3, end presence, and frame count.
+		let count = read_count(&mut buf, if version >= 3 { 4 } else { 3 })?;
 
 		let per_frame = if timed { 2 } else { 1 };
 		let mut lengths = Vec::new();
@@ -268,6 +283,10 @@ impl Object {
 			};
 			check_id(sequence)?;
 			prev = Some(sequence);
+			let skipped = match version {
+				2 => 0,
+				_ => read(&mut buf)?,
+			};
 			let end = match read(&mut buf)? {
 				0 => None,
 				1 => Some(buf.try_get_u64().map_err(|_| Error::Table)?),
@@ -282,7 +301,7 @@ impl Object {
 				});
 				lengths.push(read(&mut buf)?);
 			}
-			raw.push((sequence, end, timestamps));
+			raw.push((sequence, skipped, end, timestamps));
 		}
 
 		let mut payload = buf.copy_to_bytes(buf.remaining());
@@ -297,8 +316,9 @@ impl Object {
 		let mut lengths = lengths.into_iter();
 		let entries = raw
 			.into_iter()
-			.map(|(sequence, end, timestamps)| Entry {
+			.map(|(sequence, skipped, end, timestamps)| Entry {
 				sequence,
+				skipped,
 				end,
 				frames: timestamps
 					.into_iter()
@@ -323,11 +343,21 @@ impl Object {
 			return Err(Error::Empty);
 		}
 		check_id(self.frame_start)?;
-		let mut prev = None;
+		let mut prev: Option<u64> = None;
 		for entry in &self.entries {
 			let sequence = check_id(entry.sequence)?;
 			if prev.is_some_and(|prev| sequence <= prev) {
 				return Err(Error::Sequence);
+			}
+			// A skip run lies in the hole below the entry, and belongs to the object holding the
+			// group's start, so a continuation carries none.
+			let hole = match prev {
+				Some(prev) => sequence - prev - 1,
+				None if self.frame_start > 0 => 0,
+				None => sequence,
+			};
+			if entry.skipped > hole {
+				return Err(Error::Table);
 			}
 			prev = Some(sequence);
 			if entry.frames.is_empty() && (entry.end.is_none() || self.entries.len() != 1 || self.frame_start == 0) {
@@ -450,17 +480,19 @@ mod tests {
 			entries: vec![
 				Entry {
 					sequence: 3,
+					skipped: 0,
 					end: Some(10),
 					frames: vec![frame(Some(10), b"a"), frame(Some(9), b"bb")],
 				},
 				Entry {
 					sequence: 7,
+					skipped: 0,
 					end: None,
 					frames: vec![frame(Some(12), b"ccc")],
 				},
 			],
 		};
-		let bytes = object.encode(true).unwrap();
+		let bytes = object.encode(true, WRITE_VERSION).unwrap();
 		assert_eq!(Object::decode(bytes.clone(), true).unwrap(), object);
 		assert!(Object::decode(bytes, false).is_err());
 		assert_eq!(object.start().unwrap(), Start { group: 3, frame: 4 });
@@ -475,20 +507,85 @@ mod tests {
 	}
 
 	#[test]
+	fn version_3_stores_skip_runs() {
+		let object = Object {
+			frame_start: 0,
+			entries: vec![
+				Entry {
+					sequence: 5,
+					skipped: 2,
+					end: None,
+					frames: vec![frame(None, b"a")],
+				},
+				Entry {
+					sequence: 9,
+					skipped: 3,
+					end: None,
+					frames: vec![frame(None, b"b")],
+				},
+			],
+		};
+		let bytes = object.encode(false, 3).unwrap();
+		// Version, frame start, two entries: each a sequence delta then its skip run.
+		assert_eq!(&bytes[..6], &[3, 0, 2, 5, 2, 0]);
+		assert_eq!(Object::decode(bytes, false).unwrap(), object);
+
+		// Version 2 can't say, so its holes are all unaccounted.
+		let v2 = Object::decode(object.encode(false, 2).unwrap(), false).unwrap();
+		assert!(v2.entries.iter().all(|entry| entry.skipped == 0));
+		assert!(matches!(object.encode(false, 4), Err(Error::Version(4))));
+	}
+
+	#[test]
+	fn a_skip_run_stays_in_its_hole() {
+		let entry = |sequence, skipped| Entry {
+			sequence,
+			skipped,
+			end: None,
+			frames: vec![frame(None, b"a")],
+		};
+		let object = |frame_start, entries| Object { frame_start, entries };
+		// Down to key 0 below the first entry, and to just past the entry before.
+		assert!(object(0, vec![entry(5, 5), entry(9, 3)]).encode(false, 3).is_ok());
+		assert!(matches!(
+			object(0, vec![entry(5, 6)]).encode(false, 3),
+			Err(Error::Table)
+		));
+		assert!(matches!(
+			object(0, vec![entry(5, 0), entry(9, 4)]).encode(false, 3),
+			Err(Error::Table)
+		));
+		// A continuation's run belongs to the object holding its group's start.
+		assert!(matches!(
+			object(2, vec![entry(5, 1)]).encode(false, 3),
+			Err(Error::Table)
+		));
+		// Refused on decode too.
+		assert!(matches!(
+			Object::decode(&[3, 0, 1, 5, 6, 0, 1, 1, b'a'][..], false),
+			Err(Error::Table)
+		));
+	}
+
+	#[test]
 	fn an_untimed_object_stores_no_timestamps() {
 		let object = Object {
 			frame_start: 0,
 			entries: vec![Entry {
 				sequence: 2,
+				skipped: 0,
 				end: None,
 				frames: vec![frame(None, b"x"), frame(None, b"yz")],
 			}],
 		};
-		let bytes = object.encode(false).unwrap();
+		let bytes = object.encode(false, WRITE_VERSION).unwrap();
 		// Version, frame start, one entry: sequence 2, no end, two frame lengths, then payloads.
-		assert_eq!(bytes.as_ref(), &[VERSION as u8, 0, 1, 2, 0, 2, 1, 2, b'x', b'y', b'z']);
+		assert_eq!(
+			bytes.as_ref(),
+			&[WRITE_VERSION as u8, 0, 1, 2, 0, 2, 1, 2, b'x', b'y', b'z']
+		);
 		assert_eq!(Object::decode(bytes.clone(), false).unwrap(), object);
-		assert!(matches!(object.encode(true), Err(Error::Timing)));
+		assert!(matches!(object.encode(true, WRITE_VERSION), Err(Error::Timing)));
 	}
 
 	#[test]
@@ -497,21 +594,25 @@ mod tests {
 			frame_start: 3,
 			entries: vec![Entry {
 				sequence: 7,
+				skipped: 0,
 				frames: Vec::new(),
 				end: Some(12),
 			}],
 		};
 		for timed in [false, true] {
-			let bytes = object.encode(timed).unwrap();
+			let bytes = object.encode(timed, WRITE_VERSION).unwrap();
 			assert_eq!(bytes.as_ref(), &[2, 3, 1, 7, 1, 0, 0, 0, 0, 0, 0, 0, 12, 0]);
 			assert_eq!(Object::decode(bytes, timed).unwrap(), object);
 		}
 		assert_eq!(object.start().unwrap(), Start { group: 7, frame: 3 });
 		assert_eq!(object.next().unwrap(), Position::group(8));
 		object.entries[0].end = Some(u64::MAX);
-		assert_eq!(Object::decode(object.encode(true).unwrap(), true).unwrap(), object);
+		assert_eq!(
+			Object::decode(object.encode(true, WRITE_VERSION).unwrap(), true).unwrap(),
+			object
+		);
 		object.entries[0].end = Some(6);
-		assert!(object.encode(true).is_err());
+		assert!(object.encode(true, WRITE_VERSION).is_err());
 		assert!(Object::decode(&[2, 3, 1, 7, 2, 12, 0][..], true).is_err());
 		assert!(Object::decode(&[2, 0, 1, 7, 1, 0, 0, 0, 0, 0, 0, 0, 12, 0][..], true).is_err());
 	}
@@ -519,44 +620,48 @@ mod tests {
 	#[test]
 	fn malformed_objects_are_refused() {
 		let empty = Object::default();
-		assert!(matches!(empty.encode(true), Err(Error::Empty)));
+		assert!(matches!(empty.encode(true, WRITE_VERSION), Err(Error::Empty)));
 
 		let descending = Object {
 			frame_start: 0,
 			entries: vec![
 				Entry {
 					sequence: 5,
+					skipped: 0,
 					end: None,
 					frames: vec![frame(None, b"a")],
 				},
 				Entry {
 					sequence: 5,
+					skipped: 0,
 					end: None,
 					frames: vec![frame(None, b"b")],
 				},
 			],
 		};
-		assert!(matches!(descending.encode(false), Err(Error::Sequence)));
+		assert!(matches!(descending.encode(false, WRITE_VERSION), Err(Error::Sequence)));
 
 		let no_frames = Object {
 			frame_start: 0,
 			entries: vec![Entry {
 				sequence: 5,
+				skipped: 0,
 				end: None,
 				frames: Vec::new(),
 			}],
 		};
-		assert!(matches!(no_frames.encode(false), Err(Error::Table)));
+		assert!(matches!(no_frames.encode(false, WRITE_VERSION), Err(Error::Table)));
 
 		let good = Object {
 			frame_start: 0,
 			entries: vec![Entry {
 				sequence: 1,
+				skipped: 0,
 				end: None,
 				frames: vec![frame(None, b"abc")],
 			}],
 		}
-		.encode(false)
+		.encode(false, WRITE_VERSION)
 		.unwrap();
 		// Truncated payload, trailing bytes, and an absurd count.
 		assert!(Object::decode(&good[..good.len() - 1], false).is_err());
@@ -567,8 +672,8 @@ mod tests {
 			Object::decode(&[VERSION as u8, 0, 0x7f][..], false),
 			Err(Error::Table)
 		));
-		// Release wrote version 1, and main builds before the format shipped wrote 3 and 4.
-		for version in [1, 3, 4] {
+		// Release wrote version 1, and main builds before the format shipped wrote 4.
+		for version in [1, 4] {
 			assert!(matches!(
 				Object::decode(&[version, 0, 0][..], false),
 				Err(Error::Version(v)) if v == version as u64
@@ -580,16 +685,17 @@ mod tests {
 			frame_start: ID_MAX,
 			entries: vec![Entry {
 				sequence: 1,
+				skipped: 0,
 				end: None,
 				frames: vec![frame(None, b"abc")],
 			}],
 		};
-		let at_max = past.encode(false).unwrap();
+		let at_max = past.encode(false, WRITE_VERSION).unwrap();
 		assert_eq!(Object::decode(at_max, false).unwrap(), past);
 		past.frame_start = ID_MAX + 1;
-		assert!(matches!(past.encode(false), Err(Error::Id(_))));
+		assert!(matches!(past.encode(false, WRITE_VERSION), Err(Error::Id(_))));
 		let mut table = BytesMut::new();
-		for value in [VERSION, ID_MAX + 1, 1, 1, 0, 1, 3] {
+		for value in [WRITE_VERSION, ID_MAX + 1, 1, 1, 0, 1, 3] {
 			write(&mut table, value).unwrap();
 		}
 		table.extend_from_slice(b"abc");

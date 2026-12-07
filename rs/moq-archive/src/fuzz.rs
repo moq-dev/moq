@@ -56,7 +56,7 @@ fn object(data: &[u8], timed: bool) -> bool {
 		return false;
 	};
 	let encoded = object
-		.encode(timed)
+		.encode(timed, crate::VERSION)
 		.unwrap_or_else(|err| panic!("{object:?} does not encode: {err}"));
 	let again =
 		Object::decode(encoded.clone(), timed).unwrap_or_else(|err| panic!("{encoded:?} does not decode: {err}"));
@@ -130,35 +130,54 @@ pub fn seeds() -> Vec<Seed> {
 		entries: vec![
 			Entry {
 				sequence: 3,
+				skipped: 0,
 				end: Some(10),
 				frames: vec![frame(Some(10), b"a"), frame(Some(9), b"bb")],
 			},
 			Entry {
 				sequence: 7,
+				skipped: 2,
 				end: None,
 				frames: vec![frame(Some(crate::ID_MAX), b"ccc")],
 			},
 		],
 	};
-	push(Kind::Timed, &timed.encode(true).expect("a seed encodes"));
+	push(
+		Kind::Timed,
+		&timed.encode(true, crate::VERSION).expect("a seed encodes"),
+	);
+	push(
+		Kind::Timed,
+		&timed
+			.encode(true, crate::layout::WRITE_VERSION)
+			.expect("a seed encodes"),
+	);
 	let untimed = Object {
 		frame_start: 0,
 		entries: vec![Entry {
 			sequence: crate::ID_MAX,
+			skipped: 0,
 			end: None,
 			frames: vec![frame(None, b"x"), frame(None, b"yz")],
 		}],
 	};
-	push(Kind::Untimed, &untimed.encode(false).expect("a seed encodes"));
+	push(
+		Kind::Untimed,
+		&untimed.encode(false, crate::VERSION).expect("a seed encodes"),
+	);
 	let end_only = Object {
 		frame_start: 3,
 		entries: vec![Entry {
 			sequence: 7,
+			skipped: 0,
 			end: Some(u64::MAX),
 			frames: Vec::new(),
 		}],
 	};
-	push(Kind::Untimed, &end_only.encode(false).expect("a seed encodes"));
+	push(
+		Kind::Untimed,
+		&end_only.encode(false, crate::VERSION).expect("a seed encodes"),
+	);
 
 	for at in [
 		At { group: 5, frame: 3 },

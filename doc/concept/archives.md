@@ -74,7 +74,11 @@ segment. Within one broadcast prefix:
 Objects coalesce content by duration, using media time for timed tracks and
 wall time for untimed ones. A flush deadline also stores idle tracks, splitting
 long groups between frames when needed. Groups, frame positions, timestamps,
-and payloads survive storage.
+and payloads survive storage. Playback answers a key between stored groups
+the same whether read live or later: as skipped when the object records that
+the publisher skipped it, and otherwise as not found. Readers decode the object
+version that records skips; recorders keep writing the previous version, which
+records none, until a later release.
 Run one recorder per prefix. The recorder writes `.info` and data objects
 create-only (`If-None-Match: *` on S3), so a write that would replace a `.info`
 or data object with different content fails instead.

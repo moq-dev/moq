@@ -69,6 +69,8 @@ pub struct Config {
 	/// writer is then not detected as [`Error::Conflict`], and may silently replace objects. Off by
 	/// default.
 	pub exclusive: bool,
+	/// The object version written, which only tests raise until readers of version 3 deploy.
+	pub(crate) version: u64,
 }
 
 impl Default for Config {
@@ -78,6 +80,7 @@ impl Default for Config {
 			flush: Duration::from_secs(4),
 			dvr: None,
 			exclusive: false,
+			version: layout::WRITE_VERSION,
 		}
 	}
 }

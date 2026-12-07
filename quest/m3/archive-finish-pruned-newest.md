@@ -2,7 +2,7 @@
 
 ## Goal
 
-A completed `moq-archive` replay that ends a track cleanly, at its stored `End::Finish` or, for a track with no stored `end`, just past its newest stored group, settles its track (`track.closed()` resolves, and readers waiting for arrivals see the end) even when its newest stored group is dropped (frame 0 pruned by retention, or its first frame not at its key), while fills still serve the retained history below. Non-goals: changing the replay's gap verdicts (see [archive-hole-verdicts](/quest/m3/archive-hole-verdicts.md)).
+A completed `moq-archive` replay that ends a track cleanly, at its stored `End::Finish` or, for a track with no stored `end`, just past its newest stored group, settles its track (`track.closed()` resolves, and readers waiting for arrivals see the end) even when its newest stored group is dropped (frame 0 pruned by retention, or its first frame not at its key), while fills still serve the retained history below. Non-goals: changing the replay's gap verdicts.
 
 ## Plan
 

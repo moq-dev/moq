@@ -1169,3 +1169,48 @@ async fn an_exclusive_producer_records_and_resumes_without_conditional_create() 
 	);
 	assert!(complete(&view).await);
 }
+
+/// The recorder stores the run of keys the source declared skipped just below each group, and
+/// leaves keys it dropped unaccounted, so a replay answers each as the source did.
+#[tokio::test(start_paused = true)]
+async fn skip_runs_are_recorded_below_their_groups() {
+	let store = store();
+	let broadcast = broadcast::Info::new().produce();
+	let video = broadcast.create_track("video", timed()).unwrap();
+	// Held, so a key below the newest group is owed until skipped; it answers every miss as dropped.
+	let writer = video.requests();
+	let handler = writer.clone();
+	tokio::spawn(async move {
+		while let Ok(Some(fill)) = handler.requested_fill().await {
+			fill.drop_groups(fill.start().group..fill.end());
+		}
+	});
+	let group = |pts: u64| {
+		let group = writer.create_group(Frame::new(ms(pts), format!("{pts}"))).unwrap();
+		group.finish().unwrap();
+	};
+	let mut config = config();
+	config.version = crate::VERSION;
+	let task = spawn(&store, &broadcast, config);
+	subscribed(&video).await;
+
+	// 1 and 2 dropped, 3 and 4 skipped; then 6 skipped, 7 dropped, 8 skipped.
+	group(0);
+	writer.skip_groups(3..5);
+	group(5);
+	writer.skip_groups(6..7);
+	writer.skip_groups(8..9);
+	group(9);
+	settle().await;
+	let _video = video.finish().unwrap();
+	broadcast.close();
+	finished(task).await;
+
+	let stored = objects(&store, "video", true).await;
+	let skipped: Vec<_> = stored
+		.values()
+		.flat_map(|object| &object.entries)
+		.map(|entry| (entry.sequence, entry.skipped))
+		.collect();
+	assert_eq!(skipped, [(0, 0), (5, 2), (9, 1)]);
+}

@@ -43,6 +43,8 @@ struct Track<S> {
 	timescale: Option<Timescale>,
 	/// The first position not stored yet, unknown until something is.
 	next: Option<Position>,
+	/// The run of keys just below the group being read that the source declared skipped.
+	skipped: u64,
 	/// The object being filled.
 	object: Option<Building>,
 	/// The newest media object and its end-only continuation, kept together by DVR.
@@ -84,6 +86,7 @@ impl<S: ObjectStore> Track<S> {
 			info: None,
 			timescale: None,
 			next: None,
+			skipped: 0,
 			object: None,
 			newest: Vec::new(),
 			superseded: VecDeque::new(),
@@ -249,6 +252,10 @@ impl<S: ObjectStore> Track<S> {
 						.next
 						.filter(|next| next.group == start)
 						.map_or(0, |next| next.frame);
+					self.skipped = match stored {
+						0 => skipped(&ordered, self.next, start),
+						_ => 0,
+					};
 					let group = Box::new(group.with_range(stored..));
 					current = Some(group);
 				}
@@ -323,6 +330,7 @@ impl<S: ObjectStore> Track<S> {
 				frame_start: index,
 				entries: vec![Entry {
 					sequence,
+					skipped: 0,
 					frames: Vec::new(),
 					end: Some(end),
 				}],
@@ -345,6 +353,8 @@ impl<S: ObjectStore> Track<S> {
 
 	/// Append one frame of `sequence`, cutting the object before it when due.
 	fn push(&mut self, sequence: u64, index: u64, frame: Frame, now: Instant) -> Result<()> {
+		// Only a group's first frame read opens its entry.
+		let skipped = std::mem::take(&mut self.skipped);
 		let config = &self.shared.config;
 		if let Some(building) = &self.object {
 			let last = building.object.entries.last().map(|entry| entry.sequence);
@@ -393,6 +403,12 @@ impl<S: ObjectStore> Track<S> {
 				building.run_at = now;
 				building.object.entries.push(Entry {
 					sequence,
+					// A group stored from past its head starts an object of its own, which can't
+					// carry the run below it.
+					skipped: match index {
+						0 => skipped,
+						_ => 0,
+					},
 					frames: vec![frame],
 					end: None,
 				});
@@ -431,7 +447,7 @@ impl<S: ObjectStore> Track<S> {
 	}
 
 	fn queue(&mut self, object: &Object) -> Result<Path> {
-		let bytes = object.encode(self.timescale.is_some())?;
+		let bytes = object.encode(self.timescale.is_some(), self.shared.config.version)?;
 		let path = crate::path::push(&self.dir, &object.start()?.name()?)?;
 		self.puts.push((path.clone(), bytes));
 		Ok(path)
@@ -479,6 +495,29 @@ impl<S: ObjectStore> Track<S> {
 		}
 		Ok(())
 	}
+}
+
+/// The longest run of keys just below `start` the source declared skipped, down to the first key
+/// not stored yet (`next`). Read once the ordered read handed out `start`, by which point every
+/// key below it is resolved: a run cut short by a gap, or a skip it doesn't know, is answered as
+/// unaccounted rather than skipped.
+fn skipped(ordered: &moq_net::track::Ordered, next: Option<Position>, start: u64) -> u64 {
+	let floor = match next {
+		Some(next) if next.frame > 0 => next.group.saturating_add(1),
+		Some(next) => next.group,
+		None => 0,
+	};
+	// Every range ending at `start` that starts at or above a skipped one is skipped too, so the
+	// lowest skipped start is found by bisection.
+	let (mut low, mut high) = (floor.min(start), start);
+	while low < high {
+		let mid = low + (high - low) / 2;
+		match ordered.is_skipped(mid..start) {
+			true => high = mid,
+			false => low = mid + 1,
+		}
+	}
+	start - low
 }
 
 /// `duration` in `timescale` units, saturating.

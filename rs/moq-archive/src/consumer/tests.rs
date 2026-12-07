@@ -34,11 +34,16 @@ impl Archive {
 
 	/// Store one object whose first entry starts at `frame_start`.
 	async fn object(&self, track: &str, frame_start: u64, entries: Vec<Entry>) {
+		self.object_as(crate::VERSION, track, frame_start, entries).await
+	}
+
+	/// Store one object encoded as `version`.
+	async fn object_as(&self, version: u64, track: &str, frame_start: u64, entries: Vec<Entry>) {
 		let timed = self.store.get_info(track).await.unwrap().timescale.is_some();
 		let object = Object { frame_start, entries };
 		let name = object.start().unwrap().name().unwrap();
 		let path = crate::path::push(&self.dir(track), &name).unwrap();
-		let bytes = object.encode(timed).unwrap();
+		let bytes = object.encode(timed, version).unwrap();
 		self.store.inner().put(&path, bytes.into()).await.unwrap();
 	}
 
@@ -92,6 +97,7 @@ fn frame(timed: bool, sequence: u64, index: u64) -> Frame {
 fn frames(timed: bool, sequence: u64, frames: std::ops::Range<u64>) -> Entry {
 	Entry {
 		sequence,
+		skipped: 0,
 		end: None,
 		frames: frames.map(|index| frame(timed, sequence, index)).collect(),
 	}
@@ -367,6 +373,7 @@ async fn a_fetch_during_refresh_waits_for_the_live_groups_end() {
 			1,
 			vec![Entry {
 				sequence: 1000,
+				skipped: 0,
 				frames: Vec::new(),
 				end: Some(1250),
 			}],
@@ -433,6 +440,7 @@ async fn a_fetch_fills_the_shed_head_of_an_open_group() {
 			6,
 			vec![Entry {
 				sequence: 1000,
+				skipped: 0,
 				frames: Vec::new(),
 				end: Some(1250),
 			}],
@@ -497,6 +505,7 @@ async fn a_decreasing_stored_group_is_refused() {
 	// Stamped in decode order with presentation times, as a `legacy` B-frame track was.
 	let stored = |start: u64| Entry {
 		sequence: start,
+		skipped: 0,
 		end: None,
 		frames: [(0, "a"), (2000, "b"), (1000, "c"), (3000, "d")]
 			.map(|(pts, payload)| Frame {
@@ -1233,6 +1242,7 @@ async fn a_continuation_does_not_bound_a_group_start() {
 			0,
 			vec![Entry {
 				sequence: 0,
+				skipped: 0,
 				end: None,
 				frames: vec![frame(0, 0, 0)],
 			}],
@@ -1245,11 +1255,13 @@ async fn a_continuation_does_not_bound_a_group_start() {
 			vec![
 				Entry {
 					sequence: 0,
+					skipped: 0,
 					end: None,
 					frames: vec![frame(0, 1, 1_000)],
 				},
 				Entry {
 					sequence: 500,
+					skipped: 0,
 					end: None,
 					frames: vec![frame(1, 0, 500)],
 				},
@@ -1276,6 +1288,7 @@ async fn a_group_whose_first_frame_is_not_at_its_key_is_refused() {
 	for (sequence, pts) in [(1_000, 1_000), (2_000, 2_500), (3_000, 3_000)] {
 		let entry = Entry {
 			sequence,
+			skipped: 0,
 			end: None,
 			frames: vec![frame(sequence, pts)],
 		};
@@ -1521,4 +1534,110 @@ async fn a_reader_follows_a_real_dvr_through_its_rotations() {
 	}
 	// Retention really rotated: the store held a few objects at a time, not all of them.
 	assert!(retained.iter().all(|count| *count <= 5), "{retained:?}");
+}
+
+/// How an ordered read answers a key the archive holds no group for.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum Verdict {
+	Skipped,
+	NotFound,
+}
+
+/// Read `reader` through the group at `last`, answering each key below it that held no group:
+/// a gap the read reports, which must be not found, or one the track declared skipped.
+async fn verdicts(reader: &mut track::Ordered, from: u64, last: u64) -> Vec<(u64, Verdict)> {
+	let mut groups = Vec::new();
+	let mut lost = Vec::new();
+	loop {
+		let item = timeout(Duration::from_secs(10), reader.next_item())
+			.await
+			.expect("an item arrives")
+			.unwrap()
+			.expect("the read continues");
+		match item {
+			track::Item::Group(group) if group.start == last => break,
+			track::Item::Group(group) => groups.push(group.start),
+			track::Item::Gap { range, error, .. } => {
+				assert!(
+					matches!(error, moq_net::Error::Stream(moq_net::StreamError::NotFound)),
+					"{range:?}: {error:?}"
+				);
+				lost.extend(range);
+			}
+			_ => unreachable!(),
+		}
+	}
+	(from..last)
+		.filter(|key| !groups.contains(key))
+		.map(|key| match lost.contains(&key) {
+			true => (key, Verdict::NotFound),
+			false => {
+				assert!(reader.is_skipped(key..key + 1), "key {key} is unanswered");
+				(key, Verdict::Skipped)
+			}
+		})
+		.collect()
+}
+
+/// Group `sequence`'s frame, recording the source skipped `skipped` keys just below it.
+fn skipping(sequence: u64, skipped: u64) -> Entry {
+	Entry {
+		skipped,
+		..frames(false, sequence, 0..1)
+	}
+}
+
+/// A hole between stored groups reads the same from the live feed as from a fill: the run the
+/// source declared skipped as skipped, any other key as not found, and every key of a hole a
+/// version 2 object leaves as not found.
+#[tokio::test(start_paused = true)]
+async fn holes_read_alike_live_and_historical() {
+	use Verdict::{NotFound, Skipped};
+	for version in [2, crate::VERSION] {
+		let skipped = |skip: bool| if skip && version >= 3 { Skipped } else { NotFound };
+		let archive = Archive::new();
+		archive.track("t", 0, false).await;
+		archive.object_as(version, "t", 0, vec![frames(false, 0, 0..1)]).await;
+
+		let (live, _run) = serve(&archive.store).await;
+		let mut reader = subscribe(&live, "t").await;
+		assert_eq!(sequence(&mut reader).await, Some(0));
+		// Fed live: a hole spanning two objects, then one inside an object.
+		archive
+			.object_as(version, "t", 0, vec![skipping(5, 2), skipping(9, 1)])
+			.await;
+		let expected: Vec<_> = [
+			(1, false),
+			(2, false),
+			(3, true),
+			(4, true),
+			(6, false),
+			(7, false),
+			(8, true),
+		]
+		.into_iter()
+		.map(|(key, skip)| (key, skipped(skip)))
+		.collect();
+		assert_eq!(verdicts(&mut reader, 1, 9).await, expected, "live, version {version}");
+
+		// Every key from a fill, as a reader arriving later finds them.
+		let (historical, _run) = serve(&archive.store).await;
+		let mut reader = subscribe(&historical, "t").await;
+		assert_eq!(sequence(&mut reader).await, Some(0));
+		assert_eq!(
+			verdicts(&mut reader, 1, 9).await,
+			expected,
+			"historical, version {version}"
+		);
+
+		// Below the oldest object, only the skip run it records is accounted for.
+		archive.track("oldest", 0, false).await;
+		archive
+			.object_as(version, "oldest", 0, vec![skipping(3, 1), skipping(4, 0)])
+			.await;
+		let (historical, _run) = serve(&archive.store).await;
+		let mut reader = subscribe(&historical, "oldest").await;
+		let expected = vec![(0, NotFound), (1, NotFound), (2, skipped(true))];
+		assert_eq!(verdicts(&mut reader, 0, 3).await, expected, "version {version}");
+	}
 }

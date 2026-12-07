@@ -42,7 +42,7 @@
 //!
 //! ```text
 //! Object {
-//!   Version (i) = 2,
+//!   Version (i) = 2 or 3,
 //!   Frame Start (i),      // the first group's first frame index, or the next unused index
 //!   Entry Count (i),
 //!   Entry (..) ...,
@@ -51,6 +51,7 @@
 //!
 //! Entry {
 //!   Group Start (i),      // absolute for the first entry, then current - previous - 1
+//!   [Skipped (i)],        // version 3: keys just below the group the source declared skipped
 //!   End Present (i),      // 0 or 1
 //!   [End (64)],           // absolute exclusive presentation end, in the track's units
 //!   Frame Count (i),      // 0 only in an end-only object
@@ -64,6 +65,13 @@
 //! ```
 //!
 //! An end-only object has one entry with a declared end and a nonzero Frame Start.
+//!
+//! Skipped counts the run of keys just below its group that the source declared it never
+//! produces, which a replay answers as skipped. It lies within the hole after the previous entry,
+//! or below the first, and is 0 on an object continuing a group. Any other key the archive holds
+//! nothing for, including every hole a version 2 object leaves, is answered as not found, live
+//! and historical alike. Producers still write version 2, so a reader that decodes version 3
+//! deploys before one that writes it.
 //!
 //! Track `.info` version 2 is independent of the binary object version. JSON readers ignore
 //! unknown members, so writers can add members that readers can safely skip.
@@ -97,8 +105,8 @@ pub use info::Info;
 pub use producer::Producer;
 pub use store::Store;
 
-/// The current binary object version.
-pub const VERSION: u64 = 2;
+/// The newest binary object version a reader decodes.
+pub const VERSION: u64 = 3;
 
 /// Largest group start, frame index, or frame timestamp the format allows (`2^53 - 1`).
 pub const ID_MAX: u64 = (1 << 53) - 1;

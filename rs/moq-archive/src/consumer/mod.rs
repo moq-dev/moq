@@ -197,7 +197,13 @@ impl<S: ObjectStore> Consumer<S> {
 			let event = kio::wait(|waiter| {
 				for track in self.tracks.values() {
 					while let Poll::Ready(Ok(Some(fill))) = track.dynamic.poll_requested_fill(waiter) {
-						let serve = track::serve(self.shared.clone(), track.index.clone(), track.live.reach(), fill);
+						let serve = track::serve(
+							self.shared.clone(),
+							track.index.clone(),
+							track.live.reach(),
+							track.dynamic.clone(),
+							fill,
+						);
 						fills.push(task(serve.boxed()));
 					}
 				}
