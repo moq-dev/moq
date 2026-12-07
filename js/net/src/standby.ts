@@ -219,7 +219,8 @@ export class Standby {
 		const feed = this.#feed;
 		if (!feed) return;
 		const open = this.#open;
-		const readers: Promise<void>[] = [];
+		// The drains still running, each dropped once it settles, so a feed open for hours holds only these.
+		const readers = new Set<Promise<void>>();
 		const drain = async (group: Meta.Group) => {
 			try {
 				for (;;) {
@@ -243,7 +244,9 @@ export class Standby {
 					break;
 				}
 				open.add(group);
-				readers.push(drain(group));
+				const reader = drain(group);
+				readers.add(reader);
+				void reader.then(() => readers.delete(reader));
 				if (open.size > MAX_GROUPS) {
 					let lowest: Meta.Group | undefined;
 					for (const held of open) if (!lowest || held.start < lowest.start) lowest = held;
@@ -253,7 +256,7 @@ export class Standby {
 		} catch {
 			// The feed failed: it reports nothing more.
 		}
-		await Promise.all(readers);
+		await Promise.all([...readers]);
 		this.#over = true;
 		this.#wake?.();
 	}

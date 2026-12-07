@@ -296,3 +296,35 @@ test("a moved track stays while its new route delivers, and returns once that ro
 	await clock.advance(Duration.millis(100));
 	expect(await read()).toEqual(["6:6"]);
 });
+
+test("a stalled route still yields to its standby once the publisher's epoch moves", async () => {
+	const { clock, origin, cheap, pricey, read, routes: closers } = await routes(true);
+	cheap.write(0n);
+	pricey.write(0n);
+	await clock.advance(Duration.millis(100));
+	expect(await read()).toEqual(["0:0"]);
+
+	// The publisher restarts under the same identity: both routes announce its next epoch, and the
+	// front keeps serving its readers.
+	const announce = (source: BroadcastProducer, cost: bigint) => {
+		const handle = wireOf(origin).receive(path, WireRoute.normalize({ identity: IDENTITY, epoch: 1n, cost }));
+		void (async () => {
+			for await (const request of handle.requested()) request.serve(source.consume());
+		})();
+		cleanups.push(() => handle.close());
+	};
+	announce(cheap.broadcast, 1n);
+	announce(pricey.broadcast, 5n);
+	closers.cheap();
+	closers.pricey();
+	await clock.advance(Duration.millis(100));
+	cheap.write(1n);
+	pricey.write(1n);
+	await clock.advance(Duration.millis(100));
+	expect(await read()).toEqual(["1:1"]);
+
+	// The serving route stalls: the new epoch's other route takes the track.
+	pricey.write(2n);
+	await clock.advance(Duration.millis(2_100));
+	expect(await read()).toEqual(["2:2"]);
+});

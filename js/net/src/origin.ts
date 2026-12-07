@@ -1102,8 +1102,9 @@ class OriginState {
 
 	/**
 	 * The routes a logical front of `identity` at `epoch` switches its tracks between at `path`,
-	 * for their standbys, until the returned `close`. Routes are named by their entries' refs, the
-	 * most specific claims first and then by rank. Mirrors the Rust front driver's alternates.
+	 * for their standbys, until the returned `close`; the returned `epoch` follows the front onto a
+	 * newer epoch it serves. Routes are named by their entries' refs, the most specific claims first
+	 * and then by rank. Mirrors the Rust front driver's alternates.
 	 */
 	alternates(
 		path: Path.Valid,
@@ -1111,6 +1112,7 @@ class OriginState {
 		epoch: bigint | undefined,
 	): {
 		alternates: Alternates;
+		epoch: (next: bigint | undefined) => void;
 		close: Dispose;
 	} {
 		let watch = this.watchers.get(path);
@@ -1137,14 +1139,20 @@ class OriginState {
 		};
 		const refs = () => entries().map((entry) => entry.ref);
 		const routes = new Signal<readonly object[]>(refs());
-		const unsubscribe = watched.version.subscribe(() => {
+		const update = () => {
 			const next = refs();
 			const current = routes.peek();
 			if (next.length !== current.length || next.some((ref, index) => ref !== current[index]))
 				routes.set(next, true);
-		});
+		};
+		const unsubscribe = watched.version.subscribe(update);
 		let closed = false;
 		return {
+			epoch: (next) => {
+				if ((next ?? 0n) === (epoch ?? 0n)) return;
+				epoch = next;
+				update();
+			},
 			alternates: {
 				routes,
 				request: (ref, signal) => {
@@ -2888,6 +2896,8 @@ export class Consumer implements Reader {
 		let logical: Front | undefined;
 		// Stops following the routes the logical front's standbys watch.
 		let closeAlternates: Dispose = () => {};
+		// Moves those routes onto a newer epoch of the identity the logical front serves.
+		let alternatesEpoch: (epoch: bigint | undefined) => void = () => {};
 		// Whether another identity than the one the handle reads wins the path, judged over every
 		// route the origin holds: a claim's refusal is then final. Mirrors the Rust `superseded`.
 		const superseded = () => {
@@ -2901,8 +2911,10 @@ export class Consumer implements Reader {
 			const front = identity === undefined || resolution?.identity === identity ? offered : undefined;
 			if (logical && source?.identity !== undefined && resolution?.identity === source.identity) {
 				// Between routes of the identity, readers wait for the next one to answer.
-				if (front) logical.serve(front, resolution?.local, resolution?.claim, resolution?.source);
-				else logical.park();
+				if (front) {
+					alternatesEpoch(resolution?.epoch);
+					logical.serve(front, resolution?.local, resolution?.claim, resolution?.source);
+				} else logical.park();
 				return handle;
 			}
 			if (front !== source?.front || resolution?.identity !== source?.identity) {
@@ -2918,6 +2930,7 @@ export class Consumer implements Reader {
 						? this.#state.alternates(path, resolution.identity as Identity.Valid, resolution.epoch)
 						: undefined;
 				closeAlternates = alternates?.close ?? (() => {});
+				alternatesEpoch = alternates?.epoch ?? (() => {});
 				logical = front && carried ? new Front(superseded, alternates?.alternates) : undefined;
 				logical?.serve(front as broadcast.Consumer, resolution?.local, resolution?.claim, resolution?.source);
 				handle = logical ? logical.consumer : front?.clone();

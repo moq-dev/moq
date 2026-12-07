@@ -284,7 +284,7 @@ class Route {
 	staged?: Source;
 	/** Bumped on every change above, waking parked reads. */
 	readonly changed = new Signal(0);
-	/** Bumped whenever a reader's preferences change, which may move the readers' budget. */
+	/** Bumped whenever a reader joins, leaves, or edits its preferences, which may move the readers' budget. */
 	readonly preferences = new Signal(0);
 	readonly readers = new Set<Reader>();
 	/** What any copy of the track declared skipped, which outlives that copy. */
@@ -422,7 +422,10 @@ class Route {
 	}
 
 	leave(reader: Reader): void {
-		if (!this.readers.delete(reader) || this.readers.size > 0) return;
+		if (!this.readers.delete(reader)) return;
+		// The readers' budget may narrow without the one that left.
+		this.preferences.update((n) => n + 1);
+		if (this.readers.size > 0) return;
 		// Nobody reads the track, so nothing is left to protect from the replacement.
 		this.#hold(undefined);
 		this.idle();
@@ -655,6 +658,7 @@ class Reader implements ResumeSource {
 		this.#mirrored = shell.subscription.peek();
 		this.#bounded = shell.cursor.peek();
 		route.readers.add(this);
+		route.preferences.update((n) => n + 1);
 		this.#dispose.push(
 			shell.subscription.subscribe(() => {
 				this.#follow();
@@ -4082,7 +4086,7 @@ export class Front {
 				}
 				standby = new Standby(feed, widest(), watch.explore);
 				const verdict = await this.#judge(standby, copy, widest, route, watch, stale);
-				if (verdict === "lagged") await this.#detour(route, watch, target, source);
+				if (verdict === "lagged") await this.#detour(route, watch, target, source, stale);
 				else if (verdict === "quiet") watch.explore++;
 				standby.close();
 			} finally {
@@ -4237,7 +4241,7 @@ export class Front {
 	 * serving until the alternate's answers, and the route it left serves it again only once the
 	 * alternate stops. Mirrors the Rust front's `lagged` and `alternate_info`.
 	 */
-	async #detour(route: Route, watch: Watch, target: object, source: Source): Promise<void> {
+	async #detour(route: Route, watch: Watch, target: object, source: Source, stale: () => boolean): Promise<void> {
 		const recorded = this.#info.get(route.name);
 		let info: track.Info;
 		try {
@@ -4250,7 +4254,8 @@ export class Front {
 			watch.shunned.add(target);
 			return;
 		}
-		if (!this.#watching(route) || route.refusal || this.#held.get(target)?.source !== source) return;
+		// The standby's pick moved while its copy answered, as its route left: it no longer stands.
+		if (stale() || route.refusal || this.#held.get(target)?.source !== source) return;
 		this.#record(route.name, info, source);
 		const from = watch.detour?.route ?? this.#servingRoute;
 		const previous = watch.detour;
@@ -4273,7 +4278,11 @@ export class Front {
 		if (!detour) return;
 		watch.detour = undefined;
 		watch.demoted.clear();
-		if (back && this.#source && route.source === detour.source) this.#splice(route, this.#source);
+		// A parked front's tracks wait for its next route, this one with them.
+		if (back && route.source === detour.source) {
+			if (this.#source) this.#splice(route, this.#source);
+			else route.park();
+		}
 		this.#release(detour.route);
 	}
 
