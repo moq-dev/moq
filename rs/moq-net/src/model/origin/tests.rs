@@ -9877,24 +9877,24 @@ fn ranked_entry(prefix: &Path, id: u64, seed: [u8; 8]) -> RouteEntry {
 		local: false,
 		link: Link::Peer,
 		marked: false,
-		node: (seed[3] % 3 != 0).then_some(crate::route::NodeName {
+		node: (!seed[3].is_multiple_of(3)).then_some(crate::route::NodeName {
 			relay: u64::from(seed[3] % 2),
 			marked: false,
 		}),
 		lane: Lane {
-			primary: seed[4] % 2 == 0,
+			primary: seed[4].is_multiple_of(2),
 			priority: None,
 			above: seed[5] % 3,
 			lifecycle: u64::from(seed[5] / 3 % 2),
 		},
-		draining: seed[6] % 4 == 0,
-		available: seed[6] % 5 != 0,
+		draining: seed[6].is_multiple_of(4),
+		available: !seed[6].is_multiple_of(5),
 		server: None,
 		job: None,
 		source: None,
-		advertised: seed[7] % 7 != 0,
-		stale: seed[7] % 11 == 0,
-		retired: seed[7] % 13 == 0,
+		advertised: !seed[7].is_multiple_of(7),
+		stale: seed[7].is_multiple_of(11),
+		retired: seed[7].is_multiple_of(13),
 	}
 }
 
