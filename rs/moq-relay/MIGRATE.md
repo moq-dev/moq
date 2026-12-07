@@ -23,6 +23,7 @@ A certificate-only peer the server does not mark gets `[limits.client]`, not `[l
 A client session may announce at most 1000 broadcasts (`limits.client.announces`, `--limits-client-announces`) and hold 256 MiB in the newest groups it publishes (`limits.client.live_edges`); a peer the auth server marks gets `[limits.peer]` (100000 announces, no live-edge bound).
 Past the announce limit a session is closed with `TOO_MANY_REQUESTS`. Raise the limits for a client that publishes more.
 `live_edges` takes a size such as `"512MiB"`, a percentage of memory, or `"none"` for no bound; a zero is refused.
+The paths a session's moq-lite-07 announcements name are bounded too (`limits.{client,peer}.announce_bytes`, 256 KiB for clients and 16 MiB for peers), closing a session past them with `TOO_MANY_REQUESTS`.
 
 ### The cache keeps 10% of memory free by default ([#9269](https://github.com/moq-dev/moq/pull/9269), [#10685](https://github.com/moq-dev/moq/pull/10685))
 

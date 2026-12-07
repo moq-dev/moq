@@ -132,6 +132,39 @@ async fn a_claim_is_served_as_it_arrives() {
 	cursor.expect_next_ended("room").await;
 }
 
+/// A claim is charged the bytes of the path it resolves to, not of the message: a few bytes
+/// naming a base past the session's byte budget close the session, however few claims it
+/// holds, and an ended claim gives its bytes back.
+#[kio::test]
+async fn claim_paths_are_charged_by_their_bytes() {
+	let (session, _consumer) = subscriber();
+	let mut routed = asking(&session, &Permit::default());
+	routed.bytes = crate::session::Slots::new(100);
+	let long = "x".repeat(60);
+	let start = |suffix: PathRef| Wire::Start {
+		suffix,
+		identity: Identity::random(),
+		claim: claim(0),
+	};
+	routed.receive(start(PathRef::literal(Path::new(&long).unwrap()))).unwrap();
+	// Keeps the whole 60-byte segment of the claim before it and adds two bytes.
+	let copy = || PathRef {
+		base: 1,
+		keep: 1,
+		rest: Path::from_static("y"),
+	};
+	routed.receive(start(copy())).unwrap_err();
+
+	// An ended claim's bytes go to the next.
+	let (session, _consumer) = subscriber();
+	let mut routed = asking(&session, &Permit::default());
+	routed.bytes = crate::session::Slots::new(100);
+	for id in 0..3 {
+		routed.receive(start(PathRef::literal(Path::new(&long).unwrap()))).unwrap();
+		routed.receive(Wire::End { id, lost: false }).unwrap();
+	}
+}
+
 /// A session whose peer declared no Node ID asks it only for what the origin's readers
 /// want, and for nothing once none does.
 #[kio::test]

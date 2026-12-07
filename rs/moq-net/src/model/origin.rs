@@ -8743,9 +8743,8 @@ impl Consumer {
 		}
 		let full = self.scope.resolve(&full)?;
 		let table = self.shared.lock();
-		table
-			.routes
-			.at(&full)
+		(table.routes.node(&full).into_iter())
+			.flat_map(|entries| entries.iter())
 			.filter(|entry| entry.local)
 			.min_by_key(|entry| (entry.lane.above, route_order(&entry.prefix, entry)))
 			.and_then(|entry| entry.source.clone())

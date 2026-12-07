@@ -57,6 +57,9 @@ pub(super) struct SubscriberConfig {
 	pub auth: crate::auth::Link,
 	/// Broadcasts the peer may have announced at once (`session::Limits::announces`).
 	pub announces: crate::session::Slots,
+	/// Bytes of path the peer's lite-07 claims may name at once
+	/// (`session::Limits::announce_bytes`).
+	pub announce_bytes: crate::session::Slots,
 	/// The viewers whose sum the PROBE stream sends as its target.
 	pub viewers: bandwidth::Viewers,
 }
@@ -146,6 +149,8 @@ pub(super) struct Shared {
 	auth: crate::auth::Link,
 	/// Broadcasts the peer may have announced at once (`session::Limits::announces`).
 	pub(super) announces: crate::session::Slots,
+	/// Bytes of path the peer's lite-07 claims may name at once.
+	announce_bytes: crate::session::Slots,
 	/// The viewers whose sum the PROBE stream sends as its target.
 	pub(super) viewers: bandwidth::Viewers,
 	/// The identities minted for the paths the peer advertises without one, shared by the
@@ -716,6 +721,7 @@ impl Subscriber {
 			draining,
 			auth: config.auth,
 			announces: config.announces,
+			announce_bytes: config.announce_bytes,
 			viewers: config.viewers,
 			minted: Default::default(),
 		}))

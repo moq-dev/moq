@@ -31,6 +31,17 @@ pub struct Client {
 		setting = "limits.client.announces"
 	)]
 	pub announces: usize,
+	/// Bytes of path a client's moq-lite-07 announcements may name in all, e.g. "256KiB".
+	///
+	/// An announcement may copy most of its path from another, so a few bytes on the wire
+	/// can name a long path; this bounds what those paths hold. A zero or "none" is refused.
+	#[usage(
+		long = "limits-client-announce-bytes",
+		env = "MOQ_LIMITS_CLIENT_ANNOUNCE_BYTES",
+		default = "256KiB",
+		setting = "limits.client.announce_bytes"
+	)]
+	pub announce_bytes: Size,
 	/// Bytes the newest group of every track a client publishes may hold in all, e.g.
 	/// "256MiB", or "none" for no bound. A zero is refused.
 	///
@@ -51,6 +62,7 @@ impl Default for Client {
 	fn default() -> Self {
 		Self {
 			announces: 1000,
+			announce_bytes: Size::from(256 << 10),
 			live_edges: Size::from(256 << 20),
 		}
 	}
@@ -59,7 +71,7 @@ impl Default for Client {
 impl Client {
 	/// The session limits, refusing a zero `live_edges`.
 	pub(crate) fn resolve(&self) -> anyhow::Result<moq_net::session::Limits> {
-		resolve(self.announces, self.live_edges, "limits.client.live_edges")
+		resolve(self.announces, self.announce_bytes, self.live_edges, "limits.client")
 	}
 }
 
@@ -76,6 +88,15 @@ pub struct Peer {
 		setting = "limits.peer.announces"
 	)]
 	pub announces: usize,
+	/// Bytes of path a peer's moq-lite-07 announcements may name in all, e.g. "16MiB". A zero
+	/// or "none" is refused.
+	#[usage(
+		long = "limits-peer-announce-bytes",
+		env = "MOQ_LIMITS_PEER_ANNOUNCE_BYTES",
+		default = "16MiB",
+		setting = "limits.peer.announce_bytes"
+	)]
+	pub announce_bytes: Size,
 	/// Bytes the newest group of every track a peer relays to us may hold in all, or "none"
 	/// (the default) for no bound. A zero is refused.
 	///
@@ -97,6 +118,7 @@ impl Default for Peer {
 	fn default() -> Self {
 		Self {
 			announces: 100000,
+			announce_bytes: Size::from(16 << 20),
 			live_edges: Size::NONE,
 			quic: Quic::default(),
 		}
@@ -106,7 +128,7 @@ impl Default for Peer {
 impl Peer {
 	/// The session limits, refusing a zero `live_edges`.
 	pub(crate) fn resolve(&self) -> anyhow::Result<moq_net::session::Limits> {
-		resolve(self.announces, self.live_edges, "limits.peer.live_edges")
+		resolve(self.announces, self.announce_bytes, self.live_edges, "limits.peer")
 	}
 }
 
@@ -202,11 +224,20 @@ impl Quic {
 	}
 }
 
-fn resolve(announces: usize, live_edges: Size, key: &str) -> anyhow::Result<moq_net::session::Limits> {
-	// Zero live edges would shed every track's newest group, never what a relay wants.
+fn resolve(
+	announces: usize,
+	announce_bytes: Size,
+	live_edges: Size,
+	section: &str,
+) -> anyhow::Result<moq_net::session::Limits> {
 	let mut limits = moq_net::session::Limits::default();
 	limits.announces = announces;
-	limits.live_edges = live_edges.resolve_nonzero(key)?;
+	// Announcements always hold their paths, so their bytes are always bounded.
+	let key = format!("{section}.announce_bytes");
+	let bytes = (announce_bytes.resolve_nonzero(&key)?).with_context(|| format!("{key} must be a byte count"))?;
+	limits.announce_bytes = usize::try_from(bytes).with_context(|| format!("{key} is too large"))?;
+	// Zero live edges would shed every track's newest group, never what a relay wants.
+	limits.live_edges = live_edges.resolve_nonzero(&format!("{section}.live_edges"))?;
 	Ok(limits)
 }
 
@@ -242,6 +273,21 @@ mod tests {
 			..Default::default()
 		};
 		assert!(peer.resolve().is_err());
+	}
+
+	/// Announced path bytes default per role, and must be a non-zero byte count.
+	#[test]
+	fn announce_bytes_default_and_refuse_unbounded() {
+		assert_eq!(Client::default().resolve().unwrap().announce_bytes, 256 << 10);
+		assert_eq!(Peer::default().resolve().unwrap().announce_bytes, 16 << 20);
+		for value in ["none", "0"] {
+			let client = Client {
+				announce_bytes: value.parse().unwrap(),
+				..Default::default()
+			};
+			let err = client.resolve().unwrap_err().to_string();
+			assert!(err.contains("limits.client.announce_bytes"), "{err}");
+		}
 	}
 
 	/// A peer `ping_interval` reaches both accepted and dialed links; unset keeps `[quic]`'s.
