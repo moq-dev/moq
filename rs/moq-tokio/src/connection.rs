@@ -44,25 +44,34 @@ async fn close_by(session: moq_net::Session, deadline: kio::clock::Instant) -> R
 	}
 }
 
-/// How a failed dial to `url` bears on the address walk.
+/// How a failed dial to `url` bears on the address walk, for a failure that is no auth
+/// rejection ([`Error::connect_error`]): the loop reports those as the peer's refusal, which
+/// settles the walk.
 ///
 /// An address no backend of `client` can dial never works. A status the peer actually sent
 /// is its answer, not this address's, so unless it invites another attempt it settles the
-/// walk. An auth rejection arrives as [`Error::Connect`] with its status already consumed,
-/// so it is checked alongside the statuses. An in-band code with no [`crate::ConnectError`],
-/// such as `EXPIRED_AUTH_TOKEN`, walks on like any other failure: settling it too would read
-/// the error's kind. Nothing else about the error's kind matters.
+/// walk. An in-band code with no [`crate::ConnectError`], such as `EXPIRED_AUTH_TOKEN`, walks
+/// on like any other failure: settling it too would read the error's kind. Nothing else about
+/// the error's kind matters.
 fn verdict(client: &Client, url: &url::Url, err: &Error) -> Verdict {
 	if !client.reaches(url) {
 		return Verdict::Unusable;
 	}
-	let answered = err.connect_error().is_some()
-		|| err
-			.status()
-			.is_some_and(|status| !crate::error::status_retryable(status));
-	match answered {
+	match err
+		.status()
+		.is_some_and(|status| !crate::error::status_retryable(status))
+	{
 		true => Verdict::Settled,
 		false => Verdict::Retry,
+	}
+}
+
+/// What the tokens report for `err` ending the connection or refusing a dial.
+fn auth_error(err: &Error) -> moq_net::Error {
+	match err {
+		Error::MoqNet(err) => err.clone(),
+		err if err.is_auth() => moq_net::Error::Stream(moq_net::StreamError::Unauthorized),
+		err => moq_net::Error::Transport(err.to_string()),
 	}
 }
 
@@ -701,9 +710,7 @@ impl Shared {
 		let err = err.filter(|_| aborted.is_none());
 		let auth_err = match (aborted, &err) {
 			(Some(err), _) => err,
-			(None, Some(Error::MoqNet(err))) => err.clone(),
-			(None, Some(err)) if err.is_auth() => moq_net::Error::Stream(moq_net::StreamError::Unauthorized),
-			(None, Some(err)) => moq_net::Error::Transport(err.to_string()),
+			(None, Some(err)) => auth_error(err),
 			(None, None) => moq_net::Error::Closed,
 		};
 		if let Ok(mut state) = self.state.write() {
@@ -1466,8 +1473,17 @@ impl Connection {
 							}
 							Err(err) => {
 								dial_failed = true;
-								let verdict = verdict(&client, &url, &err);
-								policy.failed(kio::clock::now(), err, verdict);
+								match err.connect_error() {
+									// The peer refused the credential this dial carried, which answers it.
+									Some(_) => {
+										let refusal = auth_error(&err);
+										policy.refused(kio::clock::now(), err, refusal);
+									}
+									None => {
+										let verdict = verdict(&client, &url, &err);
+										policy.failed(kio::clock::now(), err, verdict);
+									}
+								}
 							}
 						}
 					}
@@ -2814,27 +2830,13 @@ mod tests {
 		}
 	}
 
-	/// An auth rejection settles the walk like a status, an unreachable scheme is unusable, and
-	/// every other failure, a protocol violation included, is just a failed dial.
+	/// An unreachable scheme is unusable, and every other failure that is no auth rejection, a
+	/// protocol violation included, is just a failed dial.
 	#[test]
 	fn a_verdict_reads_the_address_and_the_answer_not_the_error_kind() {
 		let client = client();
 		let tcp = url("tcp://localhost:1/");
 		let verdict = |err: Error| verdict(&client, &tcp, &err);
-		assert_eq!(
-			verdict(Error::Connect(crate::ConnectError::Unauthorized)),
-			Verdict::Settled
-		);
-		assert_eq!(
-			verdict(Error::Connect(crate::ConnectError::Forbidden)),
-			Verdict::Settled
-		);
-		assert_eq!(
-			verdict(Error::MoqNet(moq_net::Error::Stream(
-				moq_net::StreamError::Unauthorized
-			))),
-			Verdict::Settled
-		);
 		assert_eq!(
 			verdict(Error::MoqNet(moq_net::Error::ProtocolViolation)),
 			Verdict::Retry

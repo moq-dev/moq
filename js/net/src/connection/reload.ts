@@ -2,7 +2,7 @@ import { Duration, type Instant, now, sleep } from "@moq/clock";
 import { Derived, Effect, type GetPromise, type Getter, Once, Signal } from "@moq/signals";
 import type * as Announce from "../announced.ts";
 import { Handle as AuthHandle } from "../auth.ts";
-import { ended } from "../auth_session.ts";
+import { ended, revision } from "../auth_session.ts";
 import { Allocator, reserved, Viewers } from "../bandwidth.ts";
 import { ConnectTimeout, error, reason } from "../error.ts";
 import type { Cost } from "../hop.ts";
@@ -18,6 +18,7 @@ import {
 	normalizeVersions,
 	Reached,
 	reachable,
+	refusedCredential,
 	type WebSocketProps,
 	type WebTransportProps,
 } from "./connect.ts";
@@ -29,7 +30,7 @@ import { checkCost, connectTimeout } from "./handshake.ts";
 import type { Session } from "./session.ts";
 import { estimates, type Probe, type Sample } from "./stats.ts";
 import { tick } from "./ticker.ts";
-import { heldOf, Verdict } from "./tokens.ts";
+import { heldOf, type TokenStatus, Verdict } from "./tokens.ts";
 
 /**
  * The wait before a session on the WebSocket fallback first probes WebTransport, before jitter.
@@ -691,6 +692,9 @@ export class Reload {
 					} catch (err) {
 						this.#setDialing(false);
 						redirectFailed = this.#redirect.peek() !== undefined;
+						// The peer refused the credential this dial carried, which answers it.
+						const refused = refusedCredential(err);
+						if (refused !== undefined) this.#verdict.refused(refused, error(err));
 						throw err;
 					}
 
@@ -1191,6 +1195,19 @@ export class Reload {
 	 */
 	answered(): Promise<void> {
 		return this.#verdict.answered();
+	}
+
+	/**
+	 * Watch the peer's verdict on configured `token` and the grant it holds, like Rust's
+	 * `Tokens::watch`: while it is in {@link tokens}, the connection credential the latest dial
+	 * carried, or a replaced token whose grant is still held. Any other token reads as unanswered
+	 * with no grant, and is watched again once a set presents it.
+	 *
+	 * Unlike {@link answered}, it follows the token past its first verdict: a revocation turns it
+	 * into a refusal, and it presents nothing new to the peer.
+	 */
+	watch(token: string): Getter<TokenStatus> {
+		return new Derived([this.#verdict.epoch, revision(this.auth)], () => this.#verdict.status(token));
 	}
 
 	/** Stop reconnecting, drain and close the current connection, and settle {@link Reload.closed}. Idempotent. */
