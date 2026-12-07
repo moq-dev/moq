@@ -720,7 +720,7 @@ impl Track {
 			}
 			Kind::Mp2 { .. } => crate::codec::mp2::parse_header,
 			Kind::Ac3 => crate::codec::ac3::parse_header,
-			Kind::Eac3 => crate::codec::eac3::parse_header,
+			Kind::Eac3 => crate::codec::eac3::carried_header,
 			_ => return None,
 		};
 		let header = parse(payload).ok()?;
@@ -1102,9 +1102,10 @@ enum Kind {
 	/// MP2, carried verbatim. The sample rate picks the stream type on the way
 	/// out (0x03 vs 0x04).
 	Mp2 { sample_rate: u32 },
-	/// AC-3 (ATSC stream_type 0x81), carried verbatim.
+	/// AC-3 (ATSC stream_type 0x81, or DVB private data 0x06 with its descriptor), carried verbatim.
 	Ac3,
-	/// E-AC-3 (ATSC stream_type 0x87), carried verbatim.
+	/// E-AC-3 (ATSC stream_type 0x87, or DVB private data 0x06 with its descriptor), carried
+	/// verbatim.
 	Eac3,
 	/// An undecoded elementary stream carried as private sections (SCTE-35, ...),
 	/// re-announced in the PMT with its recorded `stream_type`.
@@ -2792,9 +2793,13 @@ where
 					}
 				}
 			};
-			track.buffer = Some(audio_buffer(config, &kind));
+			let descriptors = track_descriptors(&mpegts, name);
+			track.buffer = Some(match kind {
+				Kind::Ac3 | Kind::Eac3 if dvb_dolby(&descriptors) => DVB_DOLBY_BUFFER,
+				_ => audio_buffer(config, &kind),
+			});
 			track.kind = kind;
-			self.refresh(name, track, pid, track_descriptors(&mpegts, name));
+			self.refresh(name, track, pid, descriptors);
 		}
 		for (name, entry) in mpegts.tracks.iter() {
 			let Some(&pid) = pids.get(name) else {
@@ -2906,7 +2911,7 @@ where
 		// The clock anchors on whichever track a source sends latest against its decode time
 		// (audio just in time while video runs most of a second ahead), so it waits to hear
 		// from each continuous one: audio, video, and the passthrough streams the schedule
-		// models (DVB AC-3, teletext). Not from sparse ones such as SCTE-35, subtitles or ID3,
+		// models (teletext). Not from sparse ones such as SCTE-35, subtitles or ID3,
 		// which would hold every join for the full bound.
 		let continuous = self
 			.program
@@ -3690,8 +3695,14 @@ where
 					true => t.kind.descriptors(),
 					false => t.descriptors.clone(),
 				};
+				// Dolby audio imported from DVB keeps its DVB descriptor, which names it as
+				// private data rather than under the ATSC stream types.
+				let stream_type = match t.kind {
+					Kind::Ac3 | Kind::Eac3 if dvb_dolby(&descriptors) => 0x06,
+					_ => t.kind.stream_type(),
+				};
 				Ok(super::psi::Es {
-					stream_type: t.kind.stream_type(),
+					stream_type,
 					pid: Pid::new(t.pid)?,
 					descriptors,
 				})
@@ -5261,6 +5272,24 @@ const AC3_DESCRIPTOR: u8 = 0x6a;
 /// The DVB Enhanced AC-3 descriptor's tag (ETSI EN 300 468 Annex D).
 const EAC3_DESCRIPTOR: u8 = 0x7a;
 
+/// Dolby audio's buffers as DVB private data: ETSI TS 101 154 V2.9.1 4.1.6.11 recommends 5,696 bytes
+/// for both codecs, smaller than ATSC's E-AC-3 buffer.
+const DVB_DOLBY_BUFFER: Buffer = Buffer {
+	rate: 2_000_000,
+	leak: None,
+	size: Some(5_696),
+	transport: 512,
+	reach: Duration::from_nanos(5_696 * 8 * 1_000_000_000 / 2_000_000),
+};
+
+/// Whether `descriptors` name Dolby audio as DVB private data rather than under the ATSC stream
+/// types.
+fn dvb_dolby(descriptors: &[catalog::Descriptor]) -> bool {
+	descriptors
+		.iter()
+		.any(|d| matches!(d.tag, AC3_DESCRIPTOR | EAC3_DESCRIPTOR))
+}
+
 /// The DVB teletext descriptor's tag (ETSI EN 300 468 6.2.43).
 const TELETEXT_DESCRIPTOR: u8 = 0x56;
 
@@ -5272,14 +5301,7 @@ fn verbatim_buffer(kind: &Kind, descriptors: &[catalog::Descriptor]) -> Option<B
 		return None;
 	};
 	descriptors.iter().find_map(|descriptor| match descriptor.tag {
-		// ETSI TS 101 154 V2.9.1 4.1.6.11 recommends 5,696 bytes for both DVB codecs.
-		AC3_DESCRIPTOR | EAC3_DESCRIPTOR => Some(Buffer {
-			rate: 2_000_000,
-			leak: None,
-			size: Some(5_696),
-			transport: 512,
-			reach: fill(5_696 * 8, 2_000_000),
-		}),
+		AC3_DESCRIPTOR | EAC3_DESCRIPTOR => Some(DVB_DOLBY_BUFFER),
 		TELETEXT_DESCRIPTOR => Some(Buffer {
 			rate: 6_750_000,
 			leak: None,
@@ -5320,7 +5342,7 @@ impl Dolby {
 	/// Parse the header of the sync frame at the start of `data`, of any substream.
 	fn parse(self, data: &[u8]) -> crate::codec::legacy::Result<crate::codec::legacy::Header> {
 		match self {
-			Self::Eac3 if !ac3_core(data) => crate::codec::eac3::sync_header(data),
+			Self::Eac3 if !crate::codec::eac3::ac3_core(data) => crate::codec::eac3::sync_header(data),
 			_ => crate::codec::ac3::parse_header(data),
 		}
 	}
@@ -5329,16 +5351,10 @@ impl Dolby {
 	/// unit rather than adding a substream to the one before it.
 	fn begins_unit(self, frame: &[u8]) -> bool {
 		match self {
-			Self::Eac3 if !ac3_core(frame) => crate::codec::eac3::begins_unit(frame),
+			Self::Eac3 if !crate::codec::eac3::ac3_core(frame) => crate::codec::eac3::begins_unit(frame),
 			_ => true,
 		}
 	}
-}
-
-/// Whether the sync frame at the start of `data` is AC-3 (bsid 10 or less), which an E-AC-3
-/// stream may carry as its independent substream 0 (ETSI TS 102 366 E.1.3.1.2).
-fn ac3_core(data: &[u8]) -> bool {
-	data.get(5).is_some_and(|byte| byte >> 3 <= 10)
 }
 
 /// Where the first Dolby sync frame in `payload` begins: a sync word whose header parses and
@@ -5407,9 +5423,10 @@ fn es_payload(kind: &Kind, description: Option<&Bytes>, frame: &Frame, pce: bool
 }
 
 /// The PES stream_id a frame of `kind` goes out under, `None` to derive it from whether it is
-/// video: Opus is private-data PES, carried under private_stream_1 like ffmpeg.
+/// video: Opus, AC-3 and E-AC-3 are private-data PES, carried under private_stream_1 (ATSC A/52
+/// Annex A, ETSI TS 102 366 Annex B, and ffmpeg for Opus).
 fn stream_id(kind: &Kind) -> Option<u8> {
-	matches!(kind, Kind::Opus { .. }).then_some(StreamId::PRIVATE_STREAM_1)
+	matches!(kind, Kind::Opus { .. } | Kind::Ac3 | Kind::Eac3).then_some(StreamId::PRIVATE_STREAM_1)
 }
 
 /// Whether a video frame is an HEVC RADL picture, which leads its keyframe but references only

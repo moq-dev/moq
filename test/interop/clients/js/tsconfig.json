@@ -16,8 +16,6 @@
 		"harness.browser.ts",
 		"open-gop.browser.ts",
 		"open-gop",
-		"sync-wall.browser.ts",
-		"sync-wall",
 		"capture-channel-count.browser.ts",
 		"buffering",
 		"watch-ui",

@@ -2218,29 +2218,6 @@ it.each([false, true])("releases shared startup across a hole in queued audio (C
 	}
 });
 
-// The coarse bound a group member asks upstream for moves with the group, but the ring's terms don't
-// depend on it: a change of it alone sends the ring no new latency, which would restart its smoothing.
-it("sends the ring no new latency when only the upstream bound moves", async () => {
-	const playback = await play(Duration.millis(100));
-	try {
-		await playback.play(12);
-		const worklet = worklets.at(-1);
-		if (!worklet) throw new Error("no worklet");
-		const post = worklet.port.postMessage;
-		let latencies = 0;
-		worklet.port.postMessage = (msg: Message) => {
-			if (msg.type === "latency") latencies++;
-			post(msg);
-		};
-		(playback.sync.out.budget as Signal<Duration>).set(Duration.millis(1500));
-		await yieldNow();
-		expect(latencies).toBe(0);
-	} finally {
-		playback.close();
-		await yieldNow();
-	}
-});
-
 // Audio may trail the clock by the stretch, or a buffered player's whole lookahead when that is longer,
 // and a zero stretch turns the time stretch off in either mode. The subscription reaches the
 // estimator's 2 s ceiling past the delay whatever the stretch is, while the ordered reader that

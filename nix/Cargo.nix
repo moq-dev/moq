@@ -16027,6 +16027,7 @@ rec {
             features = [
               "async"
               "manual"
+              "model"
               "sim"
               "serde"
             ];
@@ -16123,6 +16124,25 @@ rec {
           {
             name = "trybuild";
             packageId = "trybuild";
+          }
+        ];
+
+      };
+      "kla" = rec {
+        crateName = "kla";
+        version = "0.3.0";
+        edition = "2024";
+        sha256 = "16gjn3lb6hzvghbhdblmk4kpgi22clhsmfp3j74mlk508rjr6y40";
+        dependencies = [
+          {
+            name = "hashbrown";
+            packageId = "hashbrown 0.17.2";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "siphasher";
+            packageId = "siphasher";
+            usesDefaultFeatures = false;
           }
         ];
 
@@ -16604,6 +16624,7 @@ rec {
           "fuzz" = [
             "dep:arbitrary"
             "sim"
+            "_quiesce"
           ];
           "lab" = [ "kongest/lab" ];
         };
@@ -16626,8 +16647,18 @@ rec {
             requiredFeatures = [ ];
           }
           {
+            name = "endpoint";
+            path = "fuzz_targets/endpoint.rs";
+            requiredFeatures = [ ];
+          }
+          {
             name = "frame";
             path = "fuzz_targets/frame.rs";
+            requiredFeatures = [ ];
+          }
+          {
+            name = "mux_wire";
+            path = "fuzz_targets/mux_wire.rs";
             requiredFeatures = [ ];
           }
           {
@@ -18287,6 +18318,18 @@ rec {
             target = { target, features }: ("macos" == target."os" or null);
           }
           {
+            name = "objc2-audio-toolbox";
+            packageId = "objc2-audio-toolbox";
+            usesDefaultFeatures = false;
+            target = { target, features }: (("macos" == target."os" or null) || ("ios" == target."os" or null));
+            features = [
+              "std"
+              "AudioConverter"
+              "AudioFormat"
+              "objc2-core-audio-types"
+            ];
+          }
+          {
             name = "objc2-av-foundation";
             packageId = "objc2-av-foundation";
             optional = true;
@@ -18295,8 +18338,7 @@ rec {
           {
             name = "objc2-core-audio-types";
             packageId = "objc2-core-audio-types";
-            optional = true;
-            target = { target, features }: ("macos" == target."os" or null);
+            target = { target, features }: (("macos" == target."os" or null) || ("ios" == target."os" or null));
           }
           {
             name = "objc2-core-media";
@@ -18370,24 +18412,16 @@ rec {
           {
             name = "tracing";
             packageId = "tracing";
-            optional = true;
           }
           {
             name = "windows";
             packageId = "windows";
-            optional = true;
             target = { target, features }: ("windows" == target."os" or null);
             features = [
               "Win32_Foundation"
-              "Win32_Media_Audio"
-              "Win32_Security"
-              "Win32_Storage_Packaging_Appx"
+              "Win32_Media_MediaFoundation"
               "Win32_System_Com"
-              "Win32_System_Com_StructuredStorage"
-              "Win32_System_Diagnostics_ToolHelp"
-              "Win32_System_Performance"
-              "Win32_System_Threading"
-              "Win32_System_Variant"
+              "Win32_System_LibraryLoader"
             ];
           }
           {
@@ -18438,6 +18472,10 @@ rec {
             ];
           }
           {
+            name = "tracing-test";
+            packageId = "tracing-test";
+          }
+          {
             name = "workspace-hack";
             packageId = "workspace-hack";
           }
@@ -18446,23 +18484,28 @@ rec {
           "capture" = [
             "dep:cpal"
             "dep:tokio"
-            "dep:tracing"
             "dep:block2"
             "dep:dispatch2"
             "dep:objc2"
             "dep:objc2-av-foundation"
-            "dep:objc2-core-audio-types"
             "dep:objc2-core-media"
             "dep:objc2-foundation"
             "dep:objc2-screen-capture-kit"
-            "dep:windows"
+            "windows/Win32_Media_Audio"
+            "windows/Win32_Security"
+            "windows/Win32_Storage_Packaging_Appx"
+            "windows/Win32_System_Com"
+            "windows/Win32_System_Com_StructuredStorage"
+            "windows/Win32_System_Diagnostics_ToolHelp"
+            "windows/Win32_System_Performance"
+            "windows/Win32_System_Threading"
+            "windows/Win32_System_Variant"
             "dep:windows-core"
           ];
           "pipewire" = [ "cpal?/pipewire" ];
           "playback" = [
             "dep:cpal"
             "dep:tokio"
-            "dep:tracing"
           ];
           "pulseaudio" = [ "cpal?/pulseaudio" ];
         };
@@ -20603,10 +20646,13 @@ rec {
             packageId = "kio";
             features = [
               "manual"
-              "model"
               "runtime"
               "sim"
             ];
+          }
+          {
+            name = "kla";
+            packageId = "kla";
           }
           {
             name = "libc";
@@ -22172,6 +22218,15 @@ rec {
             features = [ "openh264" ];
           }
           {
+            name = "serde";
+            packageId = "serde";
+            features = [ "derive" ];
+          }
+          {
+            name = "serde_json";
+            packageId = "serde_json";
+          }
+          {
             name = "tokio";
             packageId = "tokio";
             features = [
@@ -22561,6 +22616,7 @@ rec {
             name = "bytemuck";
             packageId = "bytemuck";
             optional = true;
+            features = [ "derive" ];
           }
           {
             name = "bytes";
@@ -22658,6 +22714,16 @@ rec {
           {
             name = "moq-net";
             packageId = "moq-net";
+          }
+          {
+            name = "naga";
+            packageId = "naga";
+            optional = true;
+            target = { target, features }: ("linux" == target."os" or null);
+            features = [
+              "wgsl-in"
+              "spv-out"
+            ];
           }
           {
             name = "ndk";
@@ -22925,6 +22991,7 @@ rec {
             "nvidia"
             "v4l2"
             "vaapi"
+            "vulkan-video"
           ];
           "mediacodec" = [ "dep:ndk" ];
           "nvidia" = [
@@ -22954,6 +23021,11 @@ rec {
           "v4l2" = [ "dep:kodecs-v4l" ];
           "vaapi" = [ "dep:kodecs-vaapi" ];
           "vpx" = [ "dep:libvpx-native-sys" ];
+          "vulkan-video" = [
+            "dep:ash"
+            "dep:bytemuck"
+            "dep:naga"
+          ];
         };
         resolvedDefaultFeatures = [
           "capture"
@@ -22966,6 +23038,7 @@ rec {
           "v4l2"
           "vaapi"
           "vpx"
+          "vulkan-video"
         ];
       };
       "moq-webrtc" = rec {
@@ -29515,6 +29588,7 @@ rec {
           "AUComponent"
           "AudioCodec"
           "AudioComponent"
+          "AudioConverter"
           "AudioFormat"
           "AudioOutputUnit"
           "AudioServices"
@@ -61398,6 +61472,16 @@ rec {
             features = [ "backtrace" ];
           }
           {
+            name = "arrayvec";
+            packageId = "arrayvec";
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+          }
+          {
+            name = "arrayvec";
+            packageId = "arrayvec";
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+          }
+          {
             name = "base64";
             packageId = "base64 0.23.1";
           }
@@ -61953,6 +62037,42 @@ rec {
             ];
           }
           {
+            name = "naga";
+            packageId = "naga";
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [
+              "glsl-out"
+              "hlsl-out"
+              "spv-out"
+              "wgsl-in"
+            ];
+          }
+          {
+            name = "naga";
+            packageId = "naga";
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+            features = [
+              "glsl-out"
+              "hlsl-out"
+              "spv-out"
+              "wgsl-in"
+            ];
+          }
+          {
+            name = "naga-types";
+            packageId = "naga-types";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [ "std" ];
+          }
+          {
+            name = "naga-types";
+            packageId = "naga-types";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+            features = [ "std" ];
+          }
+          {
             name = "nom";
             packageId = "nom 7.1.3";
             rename = "nom-15128469a54ed75a";
@@ -62028,6 +62148,28 @@ rec {
             name = "objc2";
             packageId = "objc2 0.6.5";
             target = { target, features }: (target.name == "aarch64-apple-darwin");
+          }
+          {
+            name = "objc2-audio-toolbox";
+            packageId = "objc2-audio-toolbox";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [
+              "AUComponent"
+              "AudioCodec"
+              "AudioComponent"
+              "AudioConverter"
+              "AudioFormat"
+              "AudioOutputUnit"
+              "AudioServices"
+              "AudioSession"
+              "AudioUnitProperties"
+              "libc"
+              "objc2-core-audio"
+              "objc2-core-audio-types"
+              "objc2-core-foundation"
+              "std"
+            ];
           }
           {
             name = "objc2-av-foundation";
@@ -62875,6 +63017,16 @@ rec {
             features = [ "backtrace" ];
           }
           {
+            name = "arrayvec";
+            packageId = "arrayvec";
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+          }
+          {
+            name = "arrayvec";
+            packageId = "arrayvec";
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+          }
+          {
             name = "base64";
             packageId = "base64 0.23.1";
           }
@@ -63450,6 +63602,42 @@ rec {
             ];
           }
           {
+            name = "naga";
+            packageId = "naga";
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [
+              "glsl-out"
+              "hlsl-out"
+              "spv-out"
+              "wgsl-in"
+            ];
+          }
+          {
+            name = "naga";
+            packageId = "naga";
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+            features = [
+              "glsl-out"
+              "hlsl-out"
+              "spv-out"
+              "wgsl-in"
+            ];
+          }
+          {
+            name = "naga-types";
+            packageId = "naga-types";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [ "std" ];
+          }
+          {
+            name = "naga-types";
+            packageId = "naga-types";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+            features = [ "std" ];
+          }
+          {
             name = "nom";
             packageId = "nom 7.1.3";
             rename = "nom-15128469a54ed75a";
@@ -63525,6 +63713,28 @@ rec {
             name = "objc2";
             packageId = "objc2 0.6.5";
             target = { target, features }: (target.name == "aarch64-apple-darwin");
+          }
+          {
+            name = "objc2-audio-toolbox";
+            packageId = "objc2-audio-toolbox";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [
+              "AUComponent"
+              "AudioCodec"
+              "AudioComponent"
+              "AudioConverter"
+              "AudioFormat"
+              "AudioOutputUnit"
+              "AudioServices"
+              "AudioSession"
+              "AudioUnitProperties"
+              "libc"
+              "objc2-core-audio"
+              "objc2-core-audio-types"
+              "objc2-core-foundation"
+              "std"
+            ];
           }
           {
             name = "objc2-av-foundation";

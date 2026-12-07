@@ -430,9 +430,9 @@ fn frame(
 ) -> Result<(), (SessionId, anyhow::Error)> {
 	let (generation, number, timestamp_us) = (job.generation, job.frame, job.timestamp_us);
 	// Publish only a picture an encoder will read: an unread frame never signals
-	// completion, which loses its slot. Dropping the job instead hands the slot
-	// straight back, which is safe because the producer orders every copy into
-	// an image after its previous one.
+	// completion, which loses its slot. Dropping the job instead returns the
+	// slot as skipped, so the producer waits for its own `ready` and reacquires
+	// the image before copying into it again.
 	let Some(plan) = stream.plan(job.source().id, generation, timestamp_us) else {
 		return Ok(());
 	};

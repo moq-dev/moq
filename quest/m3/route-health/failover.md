@@ -19,7 +19,7 @@ itself, and another front of the same Instance reading that track over another
 route pulls it again.
 
 The JS origin (`js/net/src/origin.ts`, `js/net/src/resume.ts`) gets the same
-opt-in, named `standby` as in Rust, the relay, and the bindings, with the same
+opt-in, named `standby` as in Rust and the relay, with the same
 behavior: a metadata standby per read payload track on the next-best route to
 its Instance, a move once a frame the standby reported is missing past the
 readers' max age (2 s for none), and comparison as the only evidence.
@@ -50,4 +50,5 @@ that PR); ✅ port the JS standby here (rejected: porting it in that PR).
 
 ## Related
 
+- [standby bindings](/quest/m3/route-health/standby-bindings.md) - libmoq and the bindings re-add the opt-in once the API phase opens
 - [Ranked-reader route selection](/quest/m3/cache-routing/select.md) - also changes `Front` source selection and needs copies shared when tracks choose different routes to the same Instance

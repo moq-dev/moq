@@ -18,7 +18,7 @@ Scope:
 
 Notes:
 - Watch for Wave 1 `0.22.x` downstream priorities (`hls-archive-vod.md`,
-  `payload-send-counter.md`, `non-live-track-retention.md`, shipped bug fixes in
+  `non-live-track-retention.md`, shipped bug fixes in
   `hls-*`, `ietf-*`, `js-*`, `lite06-*`, `mp4-*`, `publish-*`) vs Wave 2
   `0.22.x-later` hardening/scale (`js-verify-bfs.md`, `js-tail-*`, `obs-*`) vs
   `0.23.0` breaking API (`idle-expiry-evicted.md`, `kio-drop-model.md`,

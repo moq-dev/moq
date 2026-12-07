@@ -50,6 +50,7 @@ cases!(
 	both_sides_learn_their_grant_from_scoped_origins,
 	a_publish_only_session_grants_no_subscribe,
 	an_out_of_scope_announce_aborts_with_the_path,
+	a_cluster_link_withholds_what_its_grant_leaves_out,
 	a_broadcast_published_before_the_grant_is_checked,
 	an_unanswered_token_holds_the_check,
 	a_broadcast_withdrawn_while_its_token_waits_is_not_refused,
@@ -614,6 +615,52 @@ async fn an_out_of_scope_announce_aborts_with_the_path(version: &'static str) {
 		let (code, reason) = pair.client_transport.close_reason().expect("closed");
 		assert_eq!(code, SessionError::Unauthorized.to_code());
 		assert_eq!(reason, "unauthorized: foo/bar");
+	})
+	.await
+	.expect("timed out");
+}
+
+/// A cluster link serves every broadcast its origin holds, so a grant narrower than that
+/// only bounds what crosses: a broadcast outside it stays here, and the session stays up.
+async fn a_cluster_link_withholds_what_its_grant_leaves_out(version: &'static str) {
+	within(async {
+		let publisher = produce_origin(2);
+		let relay = produce_origin(1);
+		let outside = publisher
+			.route("foo/bar", moq_net::origin::RouteOptions::hidden())
+			.unwrap();
+		outside.announce().unwrap();
+		// The relay accepts anything; only the grant it tells the client is narrow, so
+		// whatever stays out is the client's doing.
+		let mut pair = connect(Options {
+			version: Some(version),
+			client_publish: Some(publisher.clone().with_link(origin::Link::Peer)),
+			server_subscribe: Some(relay.clone()),
+			server_requests: true,
+			..Default::default()
+		})
+		.await;
+		let mut requests = pair.requests.take().unwrap();
+		let _issued = requests.next().await.expect("setup token").accept(grant(&["baz"], &[]));
+
+		let inside = publisher
+			.route("baz/ok", moq_net::origin::RouteOptions::hidden())
+			.unwrap();
+		inside.announce().unwrap();
+		wait_announced(&relay.consume(), "baz/ok", true).await;
+		let late = publisher
+			.route("foo/late", moq_net::origin::RouteOptions::hidden())
+			.unwrap();
+		late.announce().unwrap();
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		assert_eq!(pair.client_transport.close_reason(), None);
+		use futures::FutureExt;
+		assert!(pair.server.closed().now_or_never().is_none(), "the link closed");
+		let mut routes = relay.consume().routes();
+		let crossed: Vec<_> = std::iter::from_fn(|| routes.try_next())
+			.map(|event| event.announce.prefix.as_str().to_string())
+			.collect();
+		assert_eq!(crossed, ["baz/ok"]);
 	})
 	.await
 	.expect("timed out");

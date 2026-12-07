@@ -1089,7 +1089,7 @@ mod tests {
 	#[tokio::test]
 	async fn one_port_serves_quic_and_webrtc() {
 		let demux = crate::quic::demux::Demux::default();
-		let feed = demux.webrtc().unwrap();
+		let feed = demux.webrtc();
 		let counters = demux.counters().clone();
 		let quic = crate::quic::Config::default();
 		let config = listen::Config {

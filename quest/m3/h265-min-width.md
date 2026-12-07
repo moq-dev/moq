@@ -48,7 +48,3 @@ Public API: the encode error names the minimum size; the probe stays private. Wi
 ## Waiting
 
 - moq-dev/kodecs: [moq-dev/kodecs#93](https://github.com/moq-dev/kodecs/issues/93) reports the encode config's minimum surface size from kodecs-vaapi. Check with `cargo info kodecs-vaapi` for a release that includes it, then bump this repository to it.
-
-## Related
-
-- [Vulkan Video encode on AMD](/quest/m3/vulkan-encode.md) - may report a different minimum
