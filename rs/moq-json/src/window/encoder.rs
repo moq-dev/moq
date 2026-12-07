@@ -12,9 +12,8 @@ use super::op::{Header, Op};
 use crate::{Error, Result};
 
 /// Frames (header included) in one group before a new group is forced, matching
-/// [`snapshot`](crate::snapshot)'s cap. Kept well below moq-net's per-group frame cap so a late
-/// joiner can always read the header at frame 0, and so a roll always precedes
-/// [`moq_net::Error::GroupTooLarge`].
+/// [`snapshot`](crate::snapshot)'s cap. Kept small so a late joiner can always read the header
+/// at frame 0 before the group's live tail sheds it.
 pub(super) const MAX_GROUP_FRAMES: usize = 1024;
 
 /// Largest index represented exactly by both Rust and JavaScript implementations.
@@ -295,7 +294,7 @@ impl<T> Encoder<T> {
 	fn emit_header(&mut self, bytes: Vec<u8>) -> Result<Encoded> {
 		let payload = Bytes::from(bytes);
 		if payload.len() as u64 > self.max_group_bytes {
-			return Err(Error::Json("window header exceeds the group cache limit".into()));
+			return Err(moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge).into());
 		}
 
 		self.group_bytes = payload.len() as u64;
@@ -467,7 +466,13 @@ mod test {
 		let record = "x".repeat(BUDGET as usize);
 
 		let err = encoder.push(&record).err().expect("oversized header should fail");
-		assert!(err.to_string().contains("group cache limit"));
+		assert!(
+			matches!(
+				err,
+				Error::Net(moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge))
+			),
+			"{err}"
+		);
 		assert!(encoder.window().is_empty());
 
 		let frame = encoder.push(&"ok".to_string()).unwrap();

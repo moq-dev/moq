@@ -242,7 +242,7 @@ async fn run(relay: bool, js_publishes: bool) {
 }
 
 #[tokio::test]
-#[ignore = "requires Bun; run by just test datagram-tracks in the interop workflow"]
+#[ignore = "requires Bun; run by just test js-peers in the interop workflow"]
 async fn datagram_tracks_javascript() {
 	for relay in [false, true] {
 		for js_publishes in [false, true] {

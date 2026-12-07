@@ -492,7 +492,7 @@ class ServeState {
 			queue.delete(request);
 		});
 		this.rejected.delete(path);
-		finishRequest(request, unroutable());
+		finishRequest(request);
 	}
 
 	accept(request: Request, front: broadcast.Consumer): void {
@@ -552,16 +552,15 @@ class ServeState {
 
 	close(abort?: Error): void {
 		if (this.closed.peek() !== undefined) return;
-		const err = abort ?? unroutable();
-		this.closed.set(err);
-		this.reset(err);
+		this.closed.set(abort ?? unroutable());
+		this.reset();
 	}
 
 	/**
 	 * Release answers and the requests handlers hold when the publisher identity changes: a
 	 * handler's late answer is for the old one, and the requesters ask the new one again.
 	 */
-	reset(err: Error = unroutable()): void {
+	reset(): void {
 		this.resets++;
 		const queued = [...this.pending.values()];
 		this.pending.clear();
@@ -569,7 +568,7 @@ class ServeState {
 			queue.clear();
 		});
 		for (const request of queued) {
-			finishRequest(request, err);
+			finishRequest(request);
 		}
 		const served = [...this.served];
 		this.served.clear();
@@ -2071,8 +2070,6 @@ export class Producer implements Table {
 	/**
 	 * Register an attached session, counting it toward the `discovery` state. Returns the
 	 * detach; call it exactly once when the session dies.
-	 *
-	 * @internal
 	 */
 	#attach(discovery: boolean): Dispose {
 		if (this.#borrowed?.closed) return () => {};
@@ -2107,8 +2104,6 @@ export class Producer implements Table {
 	/**
 	 * Resolves once anything a serving session scans changes: the open requests, either
 	 * side of the routing table, or the attached sessions that decide which requests are blind.
-	 *
-	 * @internal
 	 */
 	#changed(): GetPromise<unknown> {
 		return Signal.race(
@@ -2128,8 +2123,6 @@ export class Producer implements Table {
 	 * withdraw releases the front and, if it was the standing answer, vacates the slot and
 	 * wakes the other serving loops so a standby session answers immediately; call it when
 	 * the session dies.
-	 *
-	 * @internal
 	 */
 	#answer(path: Path.Valid, front: broadcast.Consumer): Dispose | undefined {
 		const slot = this.#state.requests.peek().get(path);
@@ -2276,7 +2269,7 @@ let makeFollowing: (
 ) => Following;
 
 let makeRequest: (path: Path.Valid, server: ServeState) => Request;
-let finishRequest: (request: Request, err: Error) => void;
+let finishRequest: (request: Request) => void;
 let setRequestPublisher: (request: Request, publisher: Producer | undefined) => void;
 let jobPending: (request: Request) => boolean;
 let releaseJob: (request: Request) => void;
@@ -2497,8 +2490,6 @@ export class Consumer implements Reader {
 	 * Availability, not a handle: {@link request} is the only way to consume by path. A
 	 * request on a routed path resolves to that route and never to a blind answer, which is
 	 * why a serving session leaves it alone.
-	 *
-	 * @internal
 	 */
 	#routes(path: Path.Valid): boolean {
 		if (this.#state.local.peek().has(path)) return true;
@@ -3128,8 +3119,6 @@ export class Consumer implements Reader {
 	/**
 	 * Resolve `path` for serving: an announced local broadcast, or wait for an originated
 	 * dynamic to accept it. Undefined when nothing here can serve the path.
-	 *
-	 * @internal
 	 */
 	async #demand(
 		path: Path.Valid,
@@ -3539,10 +3528,9 @@ export class Request {
 		releaseJob = (request) => request.#server.release(request);
 		rejectJob = (request, err) => request.#server.reject(request, err);
 		jobServer = (request) => request.#server;
-		finishRequest = (request, err) => {
+		finishRequest = (request) => {
 			request.#state = "withdrawn";
 			if (request.#unwanted.peek() === undefined) request.#unwanted.set(true);
-			void err;
 		};
 	}
 

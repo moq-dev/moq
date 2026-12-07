@@ -292,7 +292,10 @@ pub(crate) fn config_from_sps(sps_nal: &[u8], in_band: bool) -> Result<hang::cat
 		profile_space: ptl.general.profile_space,
 		profile_idc: ptl.general.profile_idc,
 		profile_compatibility_flags: sps.profile_compatibility_flags(),
-		tier_flag: ptl.general.tier_flag,
+		tier: match ptl.general.tier_flag {
+			true => hang::catalog::Tier::High,
+			false => hang::catalog::Tier::Main,
+		},
 		level_idc: ptl.general_level_idc,
 		constraint_flags: sps.constraint_flags(),
 	});
@@ -549,7 +552,7 @@ pub(crate) fn catalog_hvcc(h265: &hang::catalog::H265) -> Option<Bytes> {
 	Some(encode_hvcc(&mp4_atom::Hvcc {
 		configuration_version: 1,
 		general_profile_space: h265.profile_space,
-		general_tier_flag: h265.tier_flag,
+		general_tier_flag: h265.tier == hang::catalog::Tier::High,
 		general_profile_idc: h265.profile_idc,
 		general_profile_compatibility_flags: h265.profile_compatibility_flags,
 		general_constraint_indicator_flags: h265.constraint_flags,
@@ -912,7 +915,7 @@ mod tests {
 			profile_space,
 			profile_idc,
 			profile_compatibility_flags: [0x60, 0, 0, 0],
-			tier_flag: false,
+			tier: hang::catalog::Tier::Main,
 			level_idc: 93,
 			constraint_flags: [0x90, 0, 0, 0, 0, 0],
 		}

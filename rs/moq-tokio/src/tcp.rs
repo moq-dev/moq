@@ -308,9 +308,10 @@ impl TlsAcceptor {
 				.alpn_protocol()
 				.and_then(|alpn| std::str::from_utf8(alpn).ok())
 				.map(str::to_owned);
+			let established = qmux::tls::Established::new(stream.get_ref().1);
 			let handshake = async {
 				self.qmux
-					.accept_established(stream, stats)
+					.accept_established(stream, established, stats)
 					.await
 					.map(crate::spawn_qmux)
 					.map_err(|err| Error::Accept(crate::error::message(err)))
@@ -630,7 +631,7 @@ mod tests {
 		let accept = tokio::spawn(async move {
 			let request = server.accept().await.unwrap();
 			let identity = request.peer_identity();
-			let sni = request.server_name().map(str::to_owned);
+			let sni = request.link().server_name.clone();
 			assert_eq!(request.authority(), sni.as_deref());
 			let session = request.ok().await.unwrap();
 			(server, identity, sni, session)

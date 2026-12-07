@@ -148,7 +148,7 @@ impl WithMax for moq_net::track::Subscription {
 					None => Start::Oldest,
 				},
 				Start::Live { min, .. } => Start::Live { min, max },
-				Start::Time(time) => Start::Time(time),
+				start => start,
 			};
 		}
 		self
