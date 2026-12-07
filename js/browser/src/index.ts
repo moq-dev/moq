@@ -1,0 +1,15 @@
+/**
+ * Browser-only helpers shared by `@moq/watch` and `@moq/publish`: self-hosted file directories,
+ * the libav WebCodecs polyfill, unlocking Web Audio on a user gesture, and engine detection.
+ *
+ * @module
+ */
+
+/** A package's directory of self-hosted files. */
+export * as Assets from "./assets.ts";
+/** Unlocking Web Audio on a user gesture. */
+export * as Gesture from "./gesture.ts";
+/** Browser detection for engine-specific workarounds. */
+export * as Hacks from "./hacks.ts";
+/** The libav WebCodecs polyfill. */
+export * as Libav from "./libav.ts";

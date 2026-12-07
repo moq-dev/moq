@@ -65,12 +65,10 @@ pub(super) struct RelaySim {
 	pub events: Vec<Seen>,
 	/// Every claim change delivered to an endpoint or across a grant, in order.
 	pub told: Vec<Told>,
-	spent: usize,
 	now: Instant,
 	debounce: Duration,
 	/// Each forwarding node's claims at every revision, kept past its restart.
 	histories: BTreeMap<NodeName, Vec<relay::Claims<Id, ()>>>,
-	mutant: Option<relay::Mutant>,
 	/// Whether each router rebuilds its indexes after every input to compare.
 	checked: bool,
 	/// Every router sends what it has after each change to the network, as the bake-off
@@ -111,11 +109,9 @@ impl RelaySim {
 			sent: BTreeMap::new(),
 			events: Vec::new(),
 			told: Vec::new(),
-			spent: 0,
 			now: Instant::ZERO,
 			debounce,
 			histories: BTreeMap::new(),
-			mutant: None,
 			checked: true,
 			auto: true,
 		};
@@ -137,9 +133,6 @@ impl RelaySim {
 	fn fresh(&self, node: Node) -> Router {
 		let mut router = Router::new(self.id(node), self.debounce);
 		router.clock(self.now);
-		if let Some(mutant) = self.mutant {
-			router.mutate(mutant);
-		}
 		if !self.checked {
 			router.unchecked();
 		}
@@ -153,16 +146,6 @@ impl RelaySim {
 		for node in 0..self.spots.len() {
 			if let Some(router) = self.relay(node) {
 				router.unchecked();
-			}
-		}
-	}
-
-	/// Plant `mutant` in every router, now and after a restart.
-	pub fn mutate(&mut self, mutant: relay::Mutant) {
-		self.mutant = Some(mutant);
-		for node in 0..self.spots.len() {
-			if let Some(router) = self.relay(node) {
-				router.mutate(mutant);
 			}
 		}
 	}
@@ -286,6 +269,8 @@ impl RelaySim {
 			cost,
 			priority: 0,
 			upstream,
+			local: false,
+			view_local: false,
 			role,
 		}
 	}
@@ -345,7 +330,6 @@ impl RelaySim {
 		}
 		self.restarts[node] += 1;
 		if let Spot::Relay(router) = &self.spots[node] {
-			self.spent += router.work_done();
 			for id in [router.me(), router.me_marked()] {
 				let history = router.history(id).expect("an identity of its own").to_vec();
 				self.histories.insert(id, history);
@@ -653,14 +637,6 @@ impl RelaySim {
 		Some((hops, false))
 	}
 
-	pub fn work(&self) -> usize {
-		self.spent
-			+ (0..self.spots.len())
-				.filter_map(|node| self.router(node))
-				.map(Router::work_done)
-				.sum::<usize>()
-	}
-
 	pub fn kept(&self) -> relay::Kept {
 		let mut out = relay::Kept::default();
 		for router in (0..self.spots.len()).filter_map(|node| self.router(node)) {
@@ -762,7 +738,6 @@ impl Net for RelaySim {
 			offers: kept.routes,
 			claims: kept.items + kept.heard + kept.told,
 			pending: kept.pending,
-			lasting: kept.closed,
 		}
 	}
 
@@ -778,10 +753,6 @@ impl Net for RelaySim {
 			false_ends: multi::false_ends(&self.events),
 			revivals: multi::revivals(&self.events),
 		}
-	}
-
-	fn work(&self) -> usize {
-		RelaySim::work(self)
 	}
 }
 
@@ -815,7 +786,7 @@ fn the_router_carries_every_failure_on_every_shape() {
 
 /// The same at the quest's largest size, where the debounce still outlasts every failure.
 #[test]
-#[ignore = "a sweep; Nightly runs it from test/route-sweep.sh"]
+#[ignore = "a sweep; run nightly by just test route-sweep"]
 fn sweep_the_router_carries_every_failure_at_32_relays() {
 	carries(Arm::RELAY, 32);
 	assert_eq!(flaps(Arm::RELAY, 32), Vec::<String>::new());
@@ -1547,7 +1518,7 @@ fn a_relay_that_leaves_for_good_takes_its_floors() {
 /// other half, which never restarts, holds on average after each round of restarts. A
 /// restart clears a relay's own table, so a restarted relay's says nothing about growth.
 #[test]
-#[ignore = "a benchmark; Nightly runs it from test/route-bench.sh"]
+#[ignore = "a benchmark; run nightly by just test route-bench"]
 fn benchmark_relay_floor_growth() {
 	println!("shape,relays,links,replaced,floors_per_lasting_relay");
 	for relays in [12, 32] {

@@ -31,12 +31,12 @@ std::optional<std::chrono::milliseconds> ParsePreset(const char *name)
 }
 
 // OBS settings carry kbps, as its other audio encoders do; 0 lets the codec pick.
-std::optional<uint32_t> Bitrate(obs_data_t *settings)
+std::optional<uint64_t> Bitrate(obs_data_t *settings)
 {
 	const long long kbps = obs_data_get_int(settings, "bitrate");
 	if (kbps <= 0)
 		return std::nullopt;
-	return static_cast<uint32_t>(kbps * 1000);
+	return static_cast<uint64_t>(kbps) * 1000;
 }
 
 struct MoQAudioEncoder {
@@ -70,7 +70,8 @@ void *Create(obs_data_t *settings, obs_encoder_t *encoder)
 	output.bitrate = Bitrate(settings);
 	output.frame_duration = *frame_duration;
 
-	auto codec = moq::AudioEncoder::init(output);
+	// OBS's encoder callbacks are synchronous and run off the moq executor, so they block.
+	auto codec = moq::AudioEncoder::open(output).get();
 	if (!codec) {
 		LOG_ERROR("Failed to create MoQ Opus encoder: %s", codec.error().to_string().c_str());
 		return nullptr;
@@ -109,7 +110,7 @@ bool Encode(void *data, struct encoder_frame *frame, struct encoder_packet *pack
 	const auto *samples = reinterpret_cast<const float *>(frame->data[0]);
 	enc->pcm.assign(samples, samples + enc->frame_size * enc->channels);
 
-	auto encoded = enc->codec->encode(enc->pcm);
+	auto encoded = enc->codec->encode(enc->pcm).get();
 	if (!encoded) {
 		LOG_ERROR("MoQ Opus encode failed: %s", encoded.error().to_string().c_str());
 		return false;
@@ -165,7 +166,7 @@ bool Update(void *data, obs_data_t *settings)
 	const auto bitrate = Bitrate(settings);
 	if (!bitrate)
 		return true;
-	if (auto result = enc->codec->set_bitrate(*bitrate); !result) {
+	if (auto result = enc->codec->set_bitrate(*bitrate).get(); !result) {
 		LOG_ERROR("Failed to retune MoQ Opus bitrate: %s", result.error().to_string().c_str());
 		return false;
 	}

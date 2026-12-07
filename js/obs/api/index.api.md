@@ -37,18 +37,18 @@ export interface ConnectProps {
 	signal?: AbortSignal;
 }
 
-export type ConnectReason = "denied" | "unreachable" | "refused" | "blocked" | "unsupported";
+export type ConnectReason = "blocked" | "denied" | "refused" | "unreachable" | "unsupported";
 
 export type Destination = {
 	broadcast: string;
 	kind: "moq";
 	renditions?: number;
 	token?: string;
-	url: string | URL;
+	url: URL | string;
 } | {
 	key: string;
 	kind: "rtmp";
-	server: string | URL;
+	server: URL | string;
 };
 
 export type Ignored = "bframes" | "keyint" | "lookahead";
@@ -79,7 +79,7 @@ export interface Source {
 	name?: string;
 	scene?: string;
 	token?: string;
-	url: string | URL;
+	url: URL | string;
 }
 
 export interface Stats {
@@ -93,7 +93,7 @@ export interface Stats {
 	};
 }
 
-export type StreamState = "stopped" | "starting" | "live" | "reconnecting" | "stopping";
+export type StreamState = "live" | "reconnecting" | "starting" | "stopped" | "stopping";
 
 export interface Version {
 	obs: string;

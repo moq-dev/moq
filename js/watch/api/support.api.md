@@ -23,7 +23,7 @@ export type Full = {
 	webtransport: Level;
 };
 
-export type Level = "full" | "partial" | "none";
+export type Level = "full" | "none" | "partial";
 
 export type Video = {
 	av1: Codec;

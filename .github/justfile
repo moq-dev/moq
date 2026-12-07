@@ -114,6 +114,7 @@ test:
     slot; run bun sh/gh/queue.test.ts & pids+=($!)
     slot; run python3 sh/gh/install-formula.test.py & pids+=($!)
     slot; run sh/gh/release.test.sh & pids+=($!)
+    slot; run sh/api-diff/breaks.test.sh & pids+=($!)
     slot; run python3 sh/gh/ffi.test.py & pids+=($!)
     slot; run bun test ./sh/gh/ffi.test.ts ./sh/gh/cpp.test.ts ./sh/gh/publish.test.ts & pids+=($!)
     slot; run python3 sh/rs/package-rename.test.py & pids+=($!)
@@ -123,6 +124,7 @@ test:
     slot; run python3 sh/rs/select.test.py & pids+=($!)
     slot; run python3 sh/rs/config.test.py & pids+=($!)
     slot; run python3 sh/rs/hakari.test.py & pids+=($!)
+    slot; run python3 sh/rs/arch.test.py & pids+=($!)
     slot; run python3 sh/rs/test-lints.test.py & pids+=($!)
     slot; run python3 sh/js/install.test.py & pids+=($!)
     slot; run python3 sh/js/workspace.test.py & pids+=($!)
@@ -133,10 +135,9 @@ test:
     for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
     exit "$fail"
 
-# Tooling integration tests and selector timing, run nightly outside the merge gate.
+# Tooling integration tests, run nightly outside the merge gate.
 test-integration:
     bash sh/local.sh python3 bench/build.slow.test.py
-    python3 sh/dispatch-query.test.py --bench
 
 # Have Maven Central's Portal validate a Maven repository with a rust2 checkout's ffi/release/central.sh, then drop it unpublished.
 [positional-arguments]

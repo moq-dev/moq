@@ -11,7 +11,7 @@ const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
 for (const count of [1, 16, 256]) {
 	test(`Consumer summarizes ${count} skipped groups once per catch-up`, async () => {
 		const warn = spyOn(console, "warn").mockImplementation(() => {});
-		const track = new Track.Producer("tone");
+		const track = hooks.pendingTrack("tone");
 		const delay = new Signal<Delay>({ max: Duration.millis(30_000) });
 		const consumer = new Consumer(track.subscribe({ ranges: [{}] }), {
 			format: new Format("data"),
@@ -61,7 +61,7 @@ for (const count of [1, 16, 256]) {
 for (const open of [true, false]) {
 	test(`a buffered backlog starts within the budget (sixth group ${open ? "open" : "finished"})`, async () => {
 		const warn = spyOn(console, "warn").mockImplementation(() => {});
-		const track = new Track.Producer("backlog");
+		const track = hooks.pendingTrack("backlog");
 		const consumer = new Consumer(track.subscribe({ ranges: [{}] }), {
 			format: new Format("data"),
 			delay: { max: Duration.millis(1500) },
@@ -101,7 +101,7 @@ for (const open of [true, false]) {
 // `a_backlog_start_waits_on_a_successor_without_frames` pairs this case.
 test("a backlog start waits on a successor without frames", async () => {
 	const warn = spyOn(console, "warn").mockImplementation(() => {});
-	const track = new Track.Producer("backlog");
+	const track = new Track.Producer("backlog", { timescale: Time.Timescale.MICRO, maxAge: null });
 	const consumer = new Consumer(track.subscribe({ ranges: [{}] }), {
 		format: new Format("data"),
 		delay: { max: Duration.millis(1500) },
@@ -145,7 +145,7 @@ test("a backlog start waits on a successor without frames", async () => {
 
 test("Consumer measures each skip's span over every group left, not just the new oldest", async () => {
 	const warn = spyOn(console, "warn").mockImplementation(() => {});
-	const track = new Track.Producer("tone");
+	const track = new Track.Producer("tone", { timescale: Time.Timescale.MICRO, maxAge: null });
 	const delay = new Signal<Delay>({ max: Duration.millis(30_000) });
 	const consumer = new Consumer(track.subscribe({ ranges: [{}] }), {
 		format: new Format("data"),
@@ -193,7 +193,7 @@ test("Consumer measures each skip's span over every group left, not just the new
 // a group arriving below the cursor never delivers.
 test("a blocking group is kept until its successor starts a budget behind the newest", async () => {
 	const warn = spyOn(console, "warn").mockImplementation(() => {});
-	const track = new Track.Producer("tone");
+	const track = new Track.Producer("tone", { timescale: Time.Timescale.MICRO, maxAge: null });
 	// An unserved fill owes the groups in flight, as a session's feed would.
 	track.requests();
 	const consumer = new Consumer(track.subscribe({ ranges: [{}] }), {
@@ -233,7 +233,7 @@ test("a blocking group is kept until its successor starts a budget behind the ne
 // past the head, and the unstamped one between ages out with it.
 test("a blocking group ages out past an unstamped successor", async () => {
 	const warn = spyOn(console, "warn").mockImplementation(() => {});
-	const track = new Track.Producer("tone");
+	const track = new Track.Producer("tone", { timescale: Time.Timescale.MICRO, maxAge: null });
 	const consumer = new Consumer(track.subscribe({ ranges: [{}] }), {
 		format: new Format("data"),
 		delay: { max: Duration.millis(150) },

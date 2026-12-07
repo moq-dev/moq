@@ -1,5 +1,5 @@
-// One page per package entrypoint, such as `net.md` for `@moq/net` and `net/zod.md` for
-// `@moq/net/zod`. Every symbol on it, namespace members included, gets an anchor.
+// One page per package entrypoint, such as `net.md` for `@moq/net` and `net/prefix.md` for
+// `@moq/net/prefix`. Every symbol on it, namespace members included, gets an anchor.
 import { type PageDefinition, PageKind, type Reflection, ReflectionKind, Slugger } from "typedoc";
 import { ModuleRouter } from "typedoc-plugin-markdown";
 

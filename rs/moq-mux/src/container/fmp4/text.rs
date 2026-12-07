@@ -193,7 +193,7 @@ impl Track {
 		self.ended = None;
 	}
 
-	/// End the track, or fail only this track with [`Error::UnendedTextSample`] if a cue never
+	/// End the track, or give up only this track ([`Error::UnendedTextSample`]) if a cue never
 	/// published: one is still held with nothing to end it, or a refused moof ended it before it
 	/// could flush. Returns whether it failed.
 	///
@@ -202,8 +202,8 @@ impl Track {
 		let unpublished = self.ended.take().is_some();
 		let held = matches!(self.held.take(), Some(Held::Arrived { .. }));
 		if unpublished || held {
-			let err: crate::Error = Error::UnendedTextSample.into();
-			self.producer.end_with(Some(err.reason()))?;
+			// Given up here; its owner drops it so its readers see it end unfinished.
+			self.producer.fail();
 			return Ok(true);
 		}
 		self.producer.end()?;
@@ -314,12 +314,12 @@ fn vtt(header: &str, mut data: &[u8], start: Timestamp, end: Timestamp) -> crate
 				};
 				text::append(
 					&mut output,
-					Cue {
+					&Cue {
 						start,
 						end,
-						body: &payload,
-						id: id.as_deref().unwrap_or_default(),
-						settings: settings.as_deref().unwrap_or_default(),
+						text: payload,
+						id: id.unwrap_or_default(),
+						settings: settings.unwrap_or_default(),
 					},
 				)
 				.map_err(Error::InvalidSubtitle)?;

@@ -58,13 +58,17 @@ impl Clock {
 	/// The wire `Timestamp Delta` of the next FRAME, at `timestamp`, advancing the clock: `None`
 	/// for lite-07's frame 0, which carries none.
 	///
-	/// [`Error::TimestampMismatch`] on lite-07 for frame 0 away from its group's start or a negative delta.
+	/// [`StreamError::TimestampMismatch`] on lite-07 for frame 0 away from its group's start or a negative delta.
 	/// [`Error::BoundsExceeded`] outside `i64` before lite-07.
 	pub fn encode_delta(&mut self, timestamp: u64) -> Result<Option<u64>, crate::Error> {
 		let delta = match (self.implicit, self.unsigned) {
-			(true, _) if timestamp != self.prev => return Err(crate::Error::TimestampMismatch),
+			(true, _) if timestamp != self.prev => {
+				return Err(crate::Error::Stream(crate::StreamError::TimestampMismatch));
+			}
 			(true, _) => None,
-			(false, true) => Some(since(self.prev, timestamp).ok_or(crate::Error::TimestampMismatch)?),
+			(false, true) => {
+				Some(since(self.prev, timestamp).ok_or(crate::Error::Stream(crate::StreamError::TimestampMismatch))?)
+			}
 			(false, false) => {
 				let signed = (timestamp as i128 - self.prev as i128)
 					.try_into()
@@ -189,102 +193,65 @@ impl<'a> Message<'a> for Group {
 	}
 }
 
-#[cfg(test)]
-mod test {
+/// Kani proofs over every input (`just rs kani`): each harness states its unwind bound.
+#[cfg(kani)]
+mod proofs {
 	use super::*;
+	use crate::coding::{Form, varint};
 
-	/// A partial group is self-describing: the stream says which frame it starts at.
-	#[test]
-	fn frame_start_roundtrips() {
-		let msg = Group {
-			subscribe: 1,
-			key: 7,
-			frame_start: 4,
-		};
-		for version in [Version::Lite06, Version::Lite07] {
-			let mut buf = Vec::new();
-			msg.encode_msg(&mut Encoder::new(&mut buf, version.into()), version)
-				.unwrap();
-			let got = crate::coding::decode_buf(&mut buf.as_slice(), version, |r, v| Group::decode_msg(r, v)).unwrap();
-			assert_eq!((got.key, got.frame_start), (7, 4), "{version:?}");
+	fn any_version() -> Version {
+		if kani::any() { Version::Lite06 } else { Version::Lite07 }
+	}
+
+	/// Any `Timestamp Delta` or GROUP_END delta a peer sends, from any clock state, decodes to
+	/// a timestamp or `None` without overflowing.
+	#[kani::proof]
+	fn decode_never_overflows() {
+		let mut clock = Clock::new(any_version(), kani::any(), kani::any());
+		clock.prev = kani::any();
+		let _ = clock.end(kani::any());
+		let _ = clock.decode_delta(kani::any());
+		let _ = clock.end(kani::any());
+	}
+
+	/// Whatever delta the clock writes for each of two frames, a receiving clock that
+	/// started alike reads back the same timestamps.
+	#[kani::proof]
+	#[kani::unwind(3)]
+	fn delta_round_trips() {
+		let mut sender = Clock::new(any_version(), kani::any(), kani::any());
+		let mut receiver = sender;
+		for timestamp in [kani::any(), kani::any()] {
+			match sender.encode_delta(timestamp) {
+				Ok(None) => {
+					assert!(receiver.implicit());
+					assert_eq!(receiver.decode_implicit(), timestamp);
+				}
+				Ok(Some(delta)) => {
+					assert!(!receiver.implicit());
+					assert_eq!(receiver.decode_delta(delta), Some(timestamp));
+				}
+				Err(_) => return,
+			}
 		}
 	}
 
-	/// An older peer would number the frames from 0 and silently misalign the group.
-	#[test]
-	fn frame_start_rejected_before_lite06() {
-		let msg = Group {
-			subscribe: 1,
-			key: 7,
-			frame_start: 4,
-		};
-		let mut buf = Vec::new();
-		assert!(
-			msg.encode_msg(&mut Encoder::new(&mut buf, Version::Lite05.into()), Version::Lite05)
-				.is_err()
-		);
-
-		let whole = Group { frame_start: 0, ..msg };
-		let mut buf = Vec::new();
-		whole
-			.encode_msg(&mut Encoder::new(&mut buf, Version::Lite05.into()), Version::Lite05)
-			.unwrap();
-		let got =
-			crate::coding::decode_buf(&mut buf.as_slice(), Version::Lite05, |r, v| Group::decode_msg(r, v)).unwrap();
-		assert_eq!(got.frame_start, 0);
-	}
-
-	/// The size cap admits the longest header every version can carry: each field at its
-	/// form's largest value, whose minimal encoding is already that form's longest. Lite-07
-	/// fills the cap exactly, and one byte more is refused at the length prefix.
-	#[test]
-	fn the_longest_header_reads_back_under_the_cap() {
-		let versions = [
-			Version::Lite01,
-			Version::Lite02,
-			Version::Lite03,
-			Version::Lite04,
-			Version::Lite05,
-			Version::Lite06,
-			Version::Lite07,
-		];
-		for version in versions {
-			let (max, longest) = match Form::from(version) {
-				Form::Quic => (crate::coding::varint::MAX_QUIC, 8),
-				Form::LeadingOnes => (u64::MAX, crate::coding::varint::MAX_LEN),
-			};
-			let fields = 2 + usize::from(version.has_frame_bounds());
-			let msg = Group {
-				subscribe: max,
-				key: max,
-				frame_start: if version.has_frame_bounds() { max } else { 0 },
-			};
-
-			let mut body = Vec::new();
-			msg.encode_msg(&mut Encoder::new(&mut body, version.into()), version)
-				.unwrap();
-			assert_eq!(body.len(), fields * longest, "{version:?}");
-			assert!(body.len() <= <Group as Message>::MAX_SIZE, "{version:?}");
-
-			let mut wire = Vec::new();
-			msg.encode(&mut Encoder::new(&mut wire, version.into()), version)
-				.unwrap();
-			let (got, used) = Group::decode_slice(&wire, version).unwrap();
-			assert_eq!(used, wire.len(), "{version:?}");
-			assert_eq!(
-				(got.subscribe, got.key, got.frame_start),
-				(msg.subscribe, msg.key, msg.frame_start),
-				"{version:?}"
-			);
+	/// Every delta between two timestamps within the 2^61 - 1 bound fits a QUIC varint, so a
+	/// relay can forward any timestamp onto lite-05/06's zigzag deltas, the first from 0.
+	#[kani::proof]
+	#[kani::unwind(3)]
+	fn bounded_timestamps_fit_quic_deltas() {
+		let bounded = |value: &u64| crate::Timestamp::new(*value, crate::Timescale::MICRO).is_ok();
+		let prev: u64 = kani::any_where(bounded);
+		let timestamp: u64 = kani::any_where(bounded);
+		for from in [0, prev] {
+			let mut clock = Clock::new(Version::Lite06, 0, 0);
+			clock.prev = from;
+			let delta = clock.encode_delta(timestamp).unwrap().unwrap();
+			assert!(varint::size(delta, Form::Quic).is_ok());
 		}
-
-		assert_eq!(<Group as Message>::MAX_SIZE, 27);
-		let over = <Group as Message>::MAX_SIZE + 1;
-		let mut wire = vec![over as u8];
-		wire.resize(1 + over, 0);
-		assert!(matches!(
-			Group::decode_slice(&wire, Version::Lite07),
-			Err(DecodeError::MessageTooLarge { size: 28, max: 27 })
-		));
 	}
 }
+
+#[cfg(test)]
+mod test;

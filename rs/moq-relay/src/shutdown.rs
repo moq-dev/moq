@@ -388,7 +388,7 @@ impl Observer {
 	/// Drain `session` with an empty-URI GOAWAY ("reconnect to me"), waiting for
 	/// the peer to leave.
 	///
-	/// This force-closes with [`moq_net::Error::GoawayTimeout`] at the drain's
+	/// This force-closes with [`moq_net::SessionError::GoawayTimeout`] at the drain's
 	/// deadline: [`drain_timeout`](Self::drain_timeout) after the trigger fired, or
 	/// after this call if it has not. It does not rely on the driver's own GOAWAY
 	/// timer, which starts only once the message is on the wire, so a peer that
@@ -425,7 +425,7 @@ impl Observer {
 			() = kio::clock::sleep_until(deadline) => {}
 		}
 		tracing::debug!("peer did not leave before the drain deadline; closing");
-		session.abort(moq_net::Error::GoawayTimeout);
+		session.abort(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout));
 		session.closed().await;
 	}
 

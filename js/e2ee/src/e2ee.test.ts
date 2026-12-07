@@ -1,15 +1,17 @@
 import { expect, spyOn, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
 import {
 	Broadcast,
 	Identity,
 	Datagram as NetDatagram,
 	Errors as NetError,
 	Group as NetGroup,
-	Track as NetTrack,
+	type Track as NetTrack,
 	StreamCode,
 	Time,
 } from "@moq/net";
 // Only a session mints an identity; @moq/net's own module builds one for the refusal test.
+import { hooks } from "../../net/src/internal.ts";
 import { mint } from "../../net/src/mint.ts";
 import * as Protected from "./broadcast.ts";
 import { Credential } from "./credential.ts";
@@ -65,6 +67,17 @@ function subscribe(net: NetTrack.Producer): NetTrack.Subscriber {
 	return net.subscribe({ ranges: [{ order: "ascending" }] });
 }
 
+// A datagram track ages what it holds for 20 ms on the clock it captured when created: a frozen
+// one here, so sealing and opening never outlast that age on a slow host.
+function netDatagrams(name: string, timed = true): NetDatagram.Producer {
+	const frozen = new Manual().install();
+	try {
+		return new NetDatagram.Producer(name, { timescale: timed ? Time.Timescale.MILLI : undefined });
+	} finally {
+		frozen.close();
+	}
+}
+
 interface Pair {
 	semantic: string;
 	generation: Generation.Producer;
@@ -81,7 +94,7 @@ async function pair(semantic: string, timed = true): Promise<Pair> {
 	const producer = await generation.produce(net, semantic);
 	const consuming = consume(generation);
 	const consumer = consuming.consume(subscribe(net), semantic);
-	const raw = new NetDatagram.Producer(net.name, { timescale: timed ? Time.Timescale.MILLI : undefined });
+	const raw = netDatagrams(net.name, timed);
 	const dg = {
 		net: raw,
 		producer: await generation.produceDatagrams(raw, semantic),
@@ -371,7 +384,7 @@ test("a plain-named track is protected alone", async () => {
 	expect(await failure((await recvGroup(other)).readFrame())).toBe("authentication");
 
 	// A datagram track the same way.
-	const raw = new NetDatagram.Producer("pings", { timescale: Time.Timescale.MILLI });
+	const raw = netDatagrams("pings");
 	const pings = await generation.produceDatagrams(raw, "pings");
 	const reader = consume(generation).consumeDatagrams(raw.consume(), "pings");
 	await pings.write({ timestamp: ms(3), payload: text("ping") });
@@ -465,7 +478,7 @@ test("a lone surrogate is refused rather than aliasing U+FFFD", async () => {
 	// Its UTF-8 would be U+FFFD's, so claiming it would share that track's key and nonces.
 	const aliased = netTrack(await generation.name("�"));
 	expect(await failure(generation.produce(aliased, "\ud800"))).toBe("identity");
-	expect(aliased.closed.peek()).toBeInstanceOf(Failure);
+	expect(aliased.closed.peek()).toMatchObject({ code: StreamCode.Cancel });
 });
 
 test("recovering a name claims nothing", async () => {
@@ -745,7 +758,7 @@ test("finish then release drains pending writes before the end", async () => {
 	).toBe("group is closed");
 });
 
-test("a declared track end leaves existing groups writable and abortable", async () => {
+test("a declared track end leaves existing groups writable", async () => {
 	const p = await pair("video");
 	const group = await p.producer.appendGroup({ timestamp: ms(1), payload: text("first") });
 	const received = await recvGroup(p.consumer);
@@ -755,53 +768,6 @@ test("a declared track end leaves existing groups writable and abortable", async
 	expect(await readText(received)).toBe("last");
 	expect(p.producer.closed.peek()).toBeUndefined();
 	await expect(p.producer.appendGroup({ timestamp: ms(3), payload: text("x") })).rejects.toThrow("track is closed");
-	const aborted = new Error("unfinished group");
-	p.producer.abort(aborted);
-	expect(await p.producer.closed).toBe(aborted);
-	expect(await group.closed).toBe(aborted);
-	await expect(received.readFrame()).rejects.toBe(aborted);
-});
-
-test("abort after declaring an end stops an in-flight seal and its queued writes", async () => {
-	const p = await pair("video");
-	const group = await p.producer.appendGroup({ timestamp: ms(1), payload: text("first") });
-	const encrypt = Key.prototype.encrypt;
-	let release!: () => void;
-	const gate = new Promise<void>((resolve) => {
-		release = resolve;
-	});
-	let entered!: () => void;
-	const sealing = new Promise<void>((resolve) => {
-		entered = resolve;
-	});
-	let seals = 0;
-	Key.prototype.encrypt = async function (this: Key, ...args: Parameters<Key["encrypt"]>) {
-		seals++;
-		entered();
-		await gate;
-		return encrypt.apply(this, args);
-	};
-	try {
-		const frame = group.writeFrame({ timestamp: ms(2), payload: text("in flight") });
-		await sealing;
-		const datagram = group.writeFrame({ timestamp: ms(3), payload: text("queued") });
-		const pending = Promise.allSettled([frame, datagram]);
-		p.producer.finish();
-		expect(p.producer.closed.peek()).toBeUndefined();
-		const aborted = new Error("cancel during encryption");
-		p.producer.abort(aborted);
-		release();
-		expect(await pending).toEqual([
-			{ status: "rejected", reason: aborted },
-			{ status: "rejected", reason: aborted },
-		]);
-		expect(seals).toBe(1);
-		expect(await group.closed).toBe(aborted);
-		expect(await p.producer.closed).toBe(aborted);
-	} finally {
-		Key.prototype.encrypt = encrypt;
-		release();
-	}
 });
 
 test("the pump keeps frame ordinals in submit order", async () => {
@@ -865,24 +831,24 @@ test("aborting a group rejects its pending writes", async () => {
 	expect(await readText(await recvGroup(p.consumer))).toBe("next");
 });
 
-test("aborting a track rejects pending writes on it and its groups", async () => {
+test("closing an unfinished track rejects pending writes on it and its groups", async () => {
 	const p = await pair("video");
 	const group = await p.producer.appendGroup({ timestamp: ms(1), payload: text("zero") });
 	const frame = group.writeFrame({ timestamp: ms(1), payload: text("a") });
 	const datagram = group.writeFrame({ timestamp: ms(2), payload: text("queued") });
 	const opening = p.producer.appendGroup({ timestamp: ms(3), payload: text("queued") });
-	const abort = new Error("cancelled");
-	p.producer.abort(abort);
+	p.producer.close();
+	const closed = p.net.closed.peek();
+	expect(closed).toMatchObject({ code: StreamCode.Cancel });
 	expect(await Promise.allSettled([frame, datagram, opening])).toEqual([
-		{ status: "rejected", reason: abort },
-		{ status: "rejected", reason: abort },
-		{ status: "rejected", reason: abort },
+		{ status: "rejected", reason: closed },
+		{ status: "rejected", reason: closed },
+		{ status: "rejected", reason: closed },
 	]);
-	await expect(p.producer.appendGroup({ timestamp: ms(4), payload: text("x") })).rejects.toBe(abort);
-	expect(p.net.closed.peek()).toBe(abort);
+	await expect(p.producer.appendGroup({ timestamp: ms(4), payload: text("x") })).rejects.toBe(closed);
 });
 
-test("an abort stops queued datagrams before they seal", async () => {
+test("closing stops queued datagrams before they seal", async () => {
 	const p = await pair("audio");
 	const encrypt = Key.prototype.encrypt;
 	let seals = 0;
@@ -891,10 +857,9 @@ test("an abort stops queued datagrams before they seal", async () => {
 		return encrypt.apply(this, args);
 	};
 	try {
-		const abort = new Error("abort");
 		const write = p.dg.producer.write({ timestamp: ms(1), payload: text("x") });
-		p.dg.producer.abort(abort);
-		await expect(write).rejects.toBe(abort);
+		p.dg.producer.close();
+		await expect(write).rejects.toMatchObject({ code: StreamCode.Cancel });
 		expect(seals).toBe(0);
 	} finally {
 		Key.prototype.encrypt = encrypt;
@@ -910,7 +875,6 @@ test("a finished group and a released declared track keep their promised drain",
 	const datagram = p.dg.producer.write({ timestamp: ms(2), payload: text("datagram") });
 	p.producer.finish();
 	p.producer.close();
-	p.producer.abort(new Error("late"));
 	await Promise.all([frame, datagram]);
 
 	expect(await p.net.closed).toBeNull();
@@ -937,7 +901,7 @@ test("a refused timestamp does not burn the frame", async () => {
 
 test("produce waits for an unaccepted track's timescale", async () => {
 	const generation = credential().produce("meeting.hang");
-	const net = new NetTrack.Producer(await generation.name("audio"));
+	const net = hooks.pendingTrack(await generation.name("audio"));
 	const consumer = consume(generation).consume(subscribe(net), "audio");
 	const producing = generation.produce(net, "audio");
 	net.accept({ timescale: Time.Timescale.MILLI });
@@ -953,10 +917,10 @@ test("produce waits for an unaccepted track's timescale", async () => {
 	expect(await readText(await recvGroup(consumer))).toBe("frame");
 
 	// A track closed before it is accepted never produces.
-	const closed = new NetTrack.Producer(await generation.name("video"));
+	const closed = hooks.pendingTrack(await generation.name("video"));
 	const refused = generation.produce(closed, "video");
-	closed.abort(new Error("gone"));
-	await expect(refused).rejects.toThrow("gone");
+	closed.close();
+	await expect(refused).rejects.toMatchObject({ code: StreamCode.Cancel });
 });
 
 test("a timestamp out of range at the track's timescale spends nothing", async () => {

@@ -22,6 +22,3 @@ Public API: none. Wire: none.
 
 - kixel-ai/quest: [kixel-ai/quest#1390](https://github.com/kixel-ai/quest/issues/1390) lands and releases decoupled check-only hooks, slimmed `quest context` without the subagent/repo-invariant conflict, and deduplicated `quest skill` outputs (verify via `quest context` byte size and `quest hook --help` after `nix flake update quest`)
 
-## Required
-
-- [Prune dead agent prose and add executable arch, unsafe, sideEffects, and auth Scope parity lints](/quest/m3/agent-instructions/prune-and-arch-lints.md) - baseline domain-only `AGENTS.md` and lints

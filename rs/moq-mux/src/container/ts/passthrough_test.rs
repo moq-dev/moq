@@ -536,14 +536,14 @@ fn a_catalog_without_the_section_is_refused() {
 /// The section describes the track for as long as the importer lives, however the track ends.
 #[tokio::test(start_paused = true)]
 async fn the_section_goes_with_the_importer() {
-	for abort in [false, true] {
+	for dropped in [false, true] {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, config()).unwrap();
 		let mut passthrough = Passthrough::new(broadcast.clone(), catalog.reserve()).unwrap();
 		passthrough.decode(KYRION_H264).unwrap();
-		assert!(catalog.snapshot().ext.mpegts.passthrough.is_some(), "abort {abort}");
-		if abort {
-			passthrough.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		assert!(catalog.snapshot().ext.mpegts.passthrough.is_some(), "dropped {dropped}");
+		if dropped {
+			drop(passthrough);
 		} else {
 			let passthrough = passthrough.finish().unwrap();
 			assert!(
@@ -552,7 +552,7 @@ async fn the_section_goes_with_the_importer() {
 			);
 			drop(passthrough);
 		}
-		assert!(catalog.snapshot().ext.mpegts.passthrough.is_none(), "abort {abort}");
+		assert!(catalog.snapshot().ext.mpegts.passthrough.is_none(), "dropped {dropped}");
 	}
 }
 
@@ -877,7 +877,13 @@ async fn a_clock_that_stops_is_refused_once_a_group_would_overflow() {
 		Ok(_) => panic!("an untimed run was accepted"),
 		Err(err) => err,
 	};
-	assert!(matches!(err, crate::Error::PcrGap { pid: 0x100, .. }), "{err:?}");
+	assert!(
+		matches!(
+			err,
+			crate::Error::Ts(crate::container::ts::Error::PcrGap { pid: 0x100, .. })
+		),
+		"{err:?}"
+	);
 }
 
 #[tokio::test(start_paused = true)]
@@ -914,13 +920,16 @@ async fn a_192_or_204_byte_source_is_refused() {
 			Ok(_) => panic!("{size}-byte packets were accepted"),
 			Err(err) => err,
 		};
-		assert!(matches!(err, crate::Error::TsPacketSize(got) if got == size), "{err:?}");
+		assert!(
+			matches!(err, crate::Error::Ts(crate::container::ts::Error::PacketSize(got)) if got == size),
+			"{err:?}"
+		);
 	}
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_cbr_source_records_its_mux_rate() {
-	let data = include_bytes!("test_data/bbb_cbr.ts");
+	let data = super::fixture::BBB_CBR;
 	let imported = import(data, data.len(), None).await.unwrap();
 	let rate = imported
 		.catalog
@@ -947,10 +956,7 @@ async fn a_passthrough_without_a_rate_keeps_the_recorded_one() {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let mut catalog = crate::catalog::Producer::new(&mut broadcast, config()).unwrap();
 	catalog
-		.mutate(
-			|catalog| catalog.ext.mpegts.mux_rate = Some(400_000),
-			catalog.next_timestamp(),
-		)
+		.mutate(|catalog| catalog.ext.mpegts.mux_rate = Some(400_000), None)
 		.unwrap();
 	let imported = import_onto(broadcast, catalog, &data, data.len(), None).await.unwrap();
 	assert!(imported.catalog.ext.mpegts.passthrough.is_some());
@@ -965,10 +971,7 @@ async fn a_vbr_passthrough_clears_a_recorded_rate() {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let mut catalog = crate::catalog::Producer::new(&mut broadcast, config()).unwrap();
 	catalog
-		.mutate(
-			|catalog| catalog.ext.mpegts.mux_rate = Some(400_000),
-			catalog.next_timestamp(),
-		)
+		.mutate(|catalog| catalog.ext.mpegts.mux_rate = Some(400_000), None)
 		.unwrap();
 	let imported = import_onto(broadcast, catalog, data, data.len(), None).await.unwrap();
 	assert_eq!(imported.catalog.ext.mpegts.mux_rate, None);

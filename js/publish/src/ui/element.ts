@@ -70,11 +70,11 @@ export default class MoqPublishUi extends HTMLElement {
 			this.#initialized = true;
 			const pristine =
 				publish.controls.source.peek() === undefined &&
-				!publish.controls.muted.peek() &&
-				!publish.controls.invisible.peek();
+				!publish.controls.audio.muted.peek() &&
+				publish.controls.video.visible.peek() === "always";
 			if (pristine) {
 				publish.muted = true;
-				publish.invisible = true;
+				publish.visible = "never";
 			}
 		}
 

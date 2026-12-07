@@ -10,14 +10,6 @@ const platform = await workflow("platform");
 const dart = await workflow("release-dart-ffi");
 const nightly = await workflow("nightly");
 
-function condition(expression: string, event: string, selected: boolean): unknown {
-	const source = expression.replace(/^\$\{\{\s*|\s*\}\}$/g, "");
-	const outputs = Object.fromEntries(
-		["needed", "rs", "swift", "cpp", "obs", "moq_sh"].map((key) => [key, String(selected)]),
-	);
-	return new Function("github", "needs", `return (${source});`)({ event_name: event }, { scope: { outputs } });
-}
-
 // No workflow lands around the merge queue.
 assert.equal(
 	await Bun.file(".github/workflows/land.yml").exists(),
@@ -27,7 +19,7 @@ assert.equal(
 
 // Queue is the one merge group build: the main and release rulesets require the
 // `Merge queue / CI` context, which queue-pr.yml reports (skipped) on their PRs and the build below
-// reports from the merge queue, on the host's runner, without secrets.
+// reports from the merge queue, on a `public` runner, without secrets.
 const queue = await workflow("queue");
 // Inside the call, github.workflow is this name, which rust-cache's self-hosted guard requires.
 assert.equal(queue.name, "Queue");
@@ -40,7 +32,7 @@ assert.equal(queue.jobs.build.name, "Merge queue");
 assert.equal(
 	queue.jobs.build.uses,
 	"moq-dev/moq/.github/workflows/queue-build.yml@main",
-	"the runner group admits only main's queue-build.yml",
+	"the `public` runner group admits this repository's queue-build.yml only at main",
 );
 assert.equal(queue.jobs.build.permissions, undefined, "the call inherits the read-only workflow token");
 assert.equal(queue.jobs.build.secrets, undefined, "the merge queue build gets no secrets");
@@ -110,15 +102,15 @@ try {
 	rmSync(dispatchStub, { recursive: true, force: true });
 }
 
-// queue-build.yml is the build queue.yml calls at main, the one workflow the
-// moq-queue runner group admits. Only that call runs it, and it builds
-// only in the merge queue, on the host's runner, read-only and without secrets.
+// queue-build.yml is the build queue.yml calls at main, the workflow the
+// `public` runner group admits for this repository. Only that call runs it, and it builds
+// only in the merge queue, on a `public` runner, read-only and without secrets.
 assert.deepEqual(Object.keys(build.on), ["workflow_call"]);
 assert.deepEqual(build.permissions, { contents: "read" });
 assert.deepEqual(Object.keys(build.jobs), ["build"]);
 assert.equal(build.jobs.build.name, "CI");
-assert.equal(build.jobs.build.if, "github.event_name == 'merge_group'");
-assert.deepEqual(build.jobs.build["runs-on"], ["self-hosted", "moq-queue"]);
+assert.equal(build.jobs.build.if, "github.repository == 'moq-dev/moq' && github.event_name == 'merge_group'");
+assert.deepEqual(build.jobs.build["runs-on"], ["self-hosted", "public"]);
 assert.equal(build.jobs.build.permissions, undefined, "the build keeps the workflow's read-only token");
 // A hung build must report before the queue's timeout: 90 minutes on main, 240 on
 // release, whose group runs every module and the API diff.
@@ -255,18 +247,12 @@ assert.ok(!enqueue.run.includes("quest land"), "Dependabot must not run the land
 assert.ok(!JSON.stringify(request).includes("gh pr merge"));
 
 // Platform runs its native suites over every package, and Nightly runs it on main.
-assert.deepEqual(Object.keys(platform.jobs).sort(), ["macos", "scope", "windows"]);
-// The selector runs before any toolchain, through the same query as the merge queue.
-assert.equal(platform.jobs.scope.steps.at(-1).run, 'just ci-select-platform --all >> "$GITHUB_OUTPUT"');
-for (const job of [platform.jobs.macos, platform.jobs.windows]) {
-	assert.equal(condition(job.if, "schedule", false), false);
-	assert.equal(condition(job.if, "schedule", true), true);
-}
+assert.deepEqual(Object.keys(platform.jobs).sort(), ["macos", "windows"]);
 assert.equal(nightly.jobs.platform.uses, "./.github/workflows/platform.yml");
 assert.deepEqual(platform.on.push.branches, ["release"]);
 
 // Nightly covers what the merge queue skips.
-for (const name of ["x11", "android", "cpp", "audio-quality", "oss-scanner", "runner-vm", "features"]) {
+for (const name of ["x11", "android", "cpp", "oss-scanner", "runner-vm", "features"]) {
 	assert.ok(
 		Object.values(nightly.jobs).some(
 			(job) => (job as { uses?: string }).uses === `./.github/workflows/${name}.yml`,

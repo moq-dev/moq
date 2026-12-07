@@ -85,6 +85,8 @@ fn port(rng: &mut Rng, role: Role) -> Port {
 		cost: 1 + rng.below(4),
 		priority: rng.pick(&PRIORITIES),
 		upstream: rng.one_in(3),
+		local: false,
+		view_local: false,
 		role,
 	}
 }
@@ -442,6 +444,8 @@ fn route_vectors() -> String {
 			cost: 0,
 			priority: i8::MAX,
 			upstream: true,
+			local: false,
+			view_local: false,
 			role: Role::Endpoint,
 		};
 		let own = claimed.then(|| Offer::own(ME, marked(ME), false)).flatten();

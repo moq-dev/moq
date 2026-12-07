@@ -53,4 +53,4 @@ waits table (entries live only while a waiter is), and `kongest::Lost`
 
 ## Related
 
-- [kuic's one-path route keeps its state per path](/quest/m3/quic-multipath/per-path-state.md) - splits `spaces.rs` into `PacketSpace` and `NumberSpace`, and [the multipath protocol](/quest/m3/quic-multipath/core.md) then puts per-path spaces behind the route with the handshake pair boxed on path 0: the same seam, so whichever lands second builds on the first's type
+- [kuic's packet-number spaces live on the path](/quest/m3/quic-multipath/number-spaces.md) - splits `spaces.rs` into `PacketSpace` and `NumberSpace`, and [the multipath protocol](/quest/m3/quic-multipath/core.md) then puts per-path spaces behind the route with the handshake pair boxed on path 0: the same seam, so whichever lands second builds on the first's type

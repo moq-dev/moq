@@ -1055,6 +1055,7 @@ Frame 0, the first `FRAME` of a stream from `Frame Start` 0, carries none: its t
 The first `FRAME` of a stream from a later `Frame Start` carries an unsigned delta from the Group Start, and every other `FRAME` an unsigned delta from the prior `FRAME`'s timestamp on this stream: a Group's timestamps never decrease, so a publisher MUST NOT write a frame below its predecessor.
 A receiver treats a delta that leaves the timestamp range as malformed.
 When compressed, receivers MUST check `Inflated Size` against resource limits before inflating and treat any mismatching inflated length as malformed.
+A receiver MAY inflate a payload incrementally, and MUST treat it as malformed as soon as its output passes `Inflated Size`, without inflating the rest.
 On a [metadata subscription](#metadata)'s Group Stream, a `FRAME` carries no `Inflated Size` and no `Payload`, and its `Payload Length` is the inflated size + 1, so an empty frame still reads `1` and `GROUP_END` keeps `0`.
 
 ### GROUP_END {#group-end}

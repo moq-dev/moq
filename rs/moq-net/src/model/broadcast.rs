@@ -19,6 +19,7 @@ use std::{
 
 use crate::Error;
 
+use super::slots::Slots;
 use super::{RequestQueue, WeakCache, WeakEntry};
 
 #[path = "listing.rs"]
@@ -129,7 +130,7 @@ struct BroadcastState {
 
 	// The tracks cached since each [`Demand`] handle last looked, by handle, so a
 	// handle watches each track once rather than rescanning the table.
-	demands: slab::Slab<Vec<track::TrackWeak>>,
+	demands: Slots<Vec<track::TrackWeak>>,
 
 	// Datagram tracks, a namespace apart from stream tracks: published, requested, or
 	// served. Weak, so a closed entry is reclaimed like a track's.
@@ -181,7 +182,7 @@ impl BroadcastState {
 		if let Some(live) = self.tracks.insert(weak.key().clone(), weak.clone()) {
 			return Some(live);
 		}
-		for (_, cached) in &mut self.demands {
+		for cached in self.demands.values_mut() {
 			// A handle that stops polling must not pin every track it was handed. Headroom
 			// for as many tracks as survive defers the next scan until the inbox doubles,
 			// so a full inbox losing one track doesn't rescan it on every insert.
@@ -209,7 +210,7 @@ impl BroadcastState {
 			request.reject(err.clone());
 		}
 		self.datagram_source = None;
-		for track in self.tracks.iter() {
+		for track in self.tracks.values() {
 			track.reject(err.clone());
 		}
 	}
@@ -219,7 +220,7 @@ impl BroadcastState {
 	fn close_listing(&mut self) {
 		let finished: HashSet<Arc<str>> = self
 			.tracks
-			.iter()
+			.values()
 			.filter(|track| !track.key().meta && track.is_finished())
 			.map(|track| track.name().clone())
 			.collect();
@@ -353,14 +354,23 @@ impl Producer {
 	/// Produce a new track and insert it into the broadcast, or `None` while a live track
 	/// holds the name.
 	///
-	/// A track whose last producer dropped while read keeps holding its name until the
-	/// broadcast's [`Requests`] handler answers the renewal. While the renewal is still queued,
+	/// A track a [`Requests`] handler served whose last producer dropped while read keeps holding
+	/// its name until the handler answers the renewal. While the renewal is still queued,
 	/// this fulfils it when `info` is the one the track was first accepted with, and otherwise
 	/// replaces it, ending its readers with [`Error::MalformedTrack`](crate::Error::MalformedTrack)
 	/// as an accept with another info would. Once the handler took it, this returns `None`.
 	///
 	/// Pass a name and an optional [`track::Info`], so a bare name works:
 	/// `create_track("video", None)` creates an untimed track.
+	///
+	/// A track created here is never asked for again: dropping it unfinished while read ends its
+	/// readers with [`Error::Dropped`](crate::Error::Dropped), or [`StreamError::Unroutable`](crate::StreamError::Unroutable)
+	/// once the broadcast closed. Only a track a [`Requests`] handler served is renewed.
+	///
+	/// A track name carries one content: recreating it with different content, restarting at
+	/// group 0 or continuing past its [`finish`](track::Producer::finish), is a protocol violation
+	/// moq-net does not enforce. A recreated track continuing past earlier groups a relay may still
+	/// hold calls [`track::Requests::drop_groups`]`(0..start)` before its first group at `start`.
 	pub fn create_track(
 		&self,
 		name: impl Into<Arc<str>>,
@@ -462,7 +472,9 @@ impl Producer {
 				request.with_stats(self.stats.clone()).accept(info)
 			}
 			None => {
-				let producer = datagram::Producer::new(name.clone(), Some(info)).with_stats(self.stats.clone());
+				let producer = datagram::Producer::new(name.clone(), Some(info))
+					.with_stats(self.stats.clone())
+					.homed(Home(self.state.clone()));
 				state.datagrams.insert(name.clone(), producer.weak());
 				producer
 			}
@@ -475,7 +487,7 @@ impl Producer {
 	}
 
 	/// Answer datagram lookups from `source`, the broadcast an origin's front serves from,
-	/// or refuse them with [`Error::Unroutable`] while it has none.
+	/// or refuse them with [`StreamError::Unroutable`] while it has none.
 	pub(super) fn serve_datagrams_from(&self, source: Option<Consumer>) {
 		self.state.lock().datagram_source = Some(source);
 	}
@@ -492,6 +504,9 @@ impl Producer {
 	/// Subscribers wait on the name until it is accepted, so a reservation the producer
 	/// ends up never filling has to be dropped or rejected. Ending the broadcast
 	/// resolves whatever is left.
+	///
+	/// Like [`Self::create_track`], the accepted track is never asked for again when it drops,
+	/// and the same rules for reusing its name apply.
 	pub fn reserve_track(&self, name: impl Into<Arc<str>>) -> Option<track::Request> {
 		let name = name.into();
 		let mut state = self.state.lock();
@@ -579,7 +594,7 @@ impl Producer {
 	/// Retracts its announcement and local discovery; a later [`super::origin::Route::announce`] fails
 	/// with [`Error::Closed`]. Tracks already handed out carry on and end with their
 	/// own finish or abort. Every later [`Consumer::track`], and every name reserved or
-	/// still queued for a handler, answers [`Error::Unroutable`]: the same answer an
+	/// still queued for a handler, answers [`StreamError::Unroutable`](crate::StreamError::Unroutable): the same answer an
 	/// origin gives for a path nobody publishes. A request a [`Requests`] already took is
 	/// left for that handler to answer.
 	///
@@ -653,7 +668,7 @@ impl Alive {
 			// A name that was reserved or queued but never served can't arrive now,
 			// and `Consumer::track` answers `Unroutable` for one asked about after this
 			// point. Say the same to whoever asked earlier.
-			state.reject_unserved(Error::Unroutable);
+			state.reject_unserved(Error::Stream(crate::StreamError::Unroutable));
 			state.close_listing();
 		}
 		let _ = self.token.close();
@@ -679,7 +694,7 @@ impl Alive {
 				kio::Unwanted::Closed => return true,
 			};
 			state.closing = true;
-			state.reject_unserved(Error::Unroutable);
+			state.reject_unserved(Error::Stream(crate::StreamError::Unroutable));
 			state.close_listing();
 			token
 		};
@@ -746,8 +761,12 @@ impl RequestValidity {
 
 	pub(crate) fn check(&self, waiter: &kio::Waiter) -> Result<(), crate::Error> {
 		match self {
-			Self::Route(route) if route.poll_closed(waiter).is_ready() => Err(crate::Error::Unroutable),
-			Self::Period(route, _, _) if route.poll_closed(waiter).is_ready() => Err(crate::Error::Unroutable),
+			Self::Route(route) if route.poll_closed(waiter).is_ready() => {
+				Err(crate::Error::Stream(crate::StreamError::Unroutable))
+			}
+			Self::Period(route, _, _) if route.poll_closed(waiter).is_ready() => {
+				Err(crate::Error::Stream(crate::StreamError::Unroutable))
+			}
 			Self::Selected(_) => self.start().check(waiter),
 			_ => Ok(()),
 		}
@@ -759,7 +778,9 @@ impl RequestValidity {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn check_unanswered(&self, waiter: &kio::Waiter) -> Result<(), crate::Error> {
 		match self {
-			Self::Period(_, answering, _) if answering.poll_closed(waiter).is_ready() => Err(crate::Error::Unroutable),
+			Self::Period(_, answering, _) if answering.poll_closed(waiter).is_ready() => {
+				Err(crate::Error::Stream(crate::StreamError::Unroutable))
+			}
 			Self::Selected(_) => self.start().check_unanswered(waiter),
 			_ => Ok(()),
 		}
@@ -840,6 +861,12 @@ impl SourceHandlers {
 /// [`track::Request::accept`]s it with a concrete [`track::Info`] or
 /// [`track::Request::reject`]s it. Dropped when no longer needed; pending requests
 /// are automatically aborted.
+///
+/// A track served here is asked for again, once per reader joining, when its last producer
+/// drops unfinished while a reader still wants it, so the reader carries on from the next
+/// producer. Tracks made with [`Producer::create_track`] or [`Producer::reserve_track`] never
+/// are. The next producer must continue the same content: see [`Producer::create_track`] for
+/// reusing a track name.
 #[derive(Clone)]
 pub struct Requests {
 	info: Arc<Info>,
@@ -888,24 +915,22 @@ impl Drop for Handler {
 	}
 }
 
-/// The broadcast a track was created or requested in, through which a track its last
-/// producer left while readers still want it is requested again.
+/// The broadcast a track was created or requested in: its closing ends a track still read when
+/// its last producer leaves with `Unroutable`, and a track a [`Requests`] handler served is
+/// requested again through it.
 #[derive(Clone)]
 pub(super) struct Home(kio::Shared<BroadcastState>);
 
 impl Home {
+	/// Whether the broadcast closed, taking no new track.
+	pub(super) fn closing(&self) -> bool {
+		self.0.read().closing
+	}
+
 	/// Whether a request queued now would reach a handler: the broadcast is open and one is live.
 	pub(super) fn serves(&self) -> bool {
 		let state = self.0.read();
 		!state.closing && state.requests.has_handlers()
-	}
-
-	/// List `name` again once its request is accepted.
-	pub(super) fn list_on_accept(&self, name: Arc<str>) -> ListOnAccept {
-		ListOnAccept {
-			state: self.0.clone(),
-			name,
-		}
 	}
 
 	/// Queue `request` for a [`Requests`] to serve, as a lookup of its name would, handing it
@@ -984,7 +1009,8 @@ impl Requests {
 		// in between rejects the request, as it would one still queued.
 		drop(state);
 		// Attribute the served track to this broadcast's ingress scope (no-op untagged).
-		Poll::Ready(Ok(pending.claim().with_stats(self.stats.clone())))
+		// Only a track a handler serves is asked for again when its producer drops while read.
+		Poll::Ready(Ok(pending.claim().with_stats(self.stats.clone()).renewable()))
 	}
 
 	/// Create a consumer that can subscribe to tracks in this broadcast.
@@ -1181,7 +1207,7 @@ impl Consumer {
 	/// Get a lazy handle to a track on this broadcast.
 	///
 	/// Nothing is requested until the handle queries, subscribes, or fetches, each of
-	/// which looks the name up again. Fails with [`Error::Unroutable`] once the broadcast
+	/// which looks the name up again. Fails with [`StreamError::Unroutable`](crate::StreamError::Unroutable) once the broadcast
 	/// has ended, and `Error::Stream(StreamError::NotFound)` when nothing publishes the track and no
 	/// [`Requests`] would serve a request for it.
 	pub fn track(&self, name: &str) -> Result<track::Consumer, Error> {
@@ -1210,7 +1236,7 @@ impl Consumer {
 			// the lookup answers what a fresh `request` for the path would.
 			// Tracks already handed out are untouched.
 			if state.closing {
-				return Err(Error::Unroutable);
+				return Err(Error::Stream(crate::StreamError::Unroutable));
 			}
 			let key = state.key(name.into(), meta);
 			let current = BroadcastState::peek(&mut state, &key);
@@ -1229,16 +1255,16 @@ impl Consumer {
 	/// Consume the datagram track `name`, live from now.
 	///
 	/// Joins the track a producer publishes, or asks a [`DatagramRequests`] handler for it,
-	/// whose answer the consumer reads. Fails with [`Error::Unroutable`] once the broadcast
+	/// whose answer the consumer reads. Fails with [`StreamError::Unroutable`](crate::StreamError::Unroutable) once the broadcast
 	/// has ended, and `Error::Stream(StreamError::NotFound)` when nothing publishes the track and no handler
 	/// would serve a request for it.
 	pub fn datagrams(&self, name: &str) -> Result<datagram::Consumer, Error> {
 		let mut state = self.state.lock();
 		if state.closing {
-			return Err(Error::Unroutable);
+			return Err(Error::Stream(crate::StreamError::Unroutable));
 		}
 		if let Some(source) = &state.datagram_source {
-			let source = source.clone().ok_or(Error::Unroutable)?;
+			let source = source.clone().ok_or(Error::Stream(crate::StreamError::Unroutable))?;
 			drop(state);
 			return Ok(source.datagrams(name)?.with_stats(self.stats.clone()));
 		}
@@ -1250,7 +1276,7 @@ impl Consumer {
 		if state.datagram_handlers == 0 {
 			return Err(Error::Stream(crate::StreamError::NotFound));
 		}
-		let request = datagram::Request::new(name.into());
+		let request = datagram::Request::new(name.into()).homed(Home(self.state.clone()));
 		let consumer = request
 			.weak()
 			.try_consume(self.stats.clone())
@@ -1345,7 +1371,7 @@ impl Consumer {
 			let mut state = self.state.lock();
 
 			if state.closing {
-				return Err(Error::Unroutable);
+				return Err(Error::Stream(crate::StreamError::Unroutable));
 			}
 
 			// Reuse a live producer if one is already publishing the track. A closed entry
@@ -1484,7 +1510,7 @@ pub struct Demand {
 	alive: kio::ConsumerPassive<()>,
 	state: kio::Shared<BroadcastState>,
 	// This handle's inbox in [`BroadcastState::demands`].
-	inbox: usize,
+	inbox: u64,
 	// One watcher per track, each counting its track in `wanted` while the track is wanted,
 	// so a reader coming or going re-polls only its own track.
 	watchers: kio::Tasks<Watcher>,
@@ -1505,7 +1531,7 @@ impl Demand {
 			let mut state = state.lock();
 			let open = state
 				.tracks
-				.iter()
+				.values()
 				.filter(|track| !track.is_closed())
 				.cloned()
 				.collect();
@@ -1527,7 +1553,7 @@ impl Demand {
 			return false;
 		}
 		let state = self.state.read();
-		!state.requests.is_empty() || state.tracks.iter().any(|track| track.is_wanted())
+		!state.requests.is_empty() || state.tracks.values().any(|track| track.is_wanted())
 	}
 
 	/// Resolves to [`wanted`](Self::wanted) once it differs from what this handle last
@@ -1635,1720 +1661,11 @@ impl Consumer {
 		self.state
 			.read()
 			.tracks
-			.iter()
+			.values()
 			.filter(|track| !track.is_closed())
 			.count()
 	}
 }
 
 #[cfg(test)]
-mod test {
-	use super::*;
-	use crate::frame::Frame;
-
-	#[test]
-	fn a_subscription_is_registered_before_its_request_is_visible() {
-		struct Serve {
-			dynamic: std::sync::Mutex<Requests>,
-			request: std::sync::Mutex<Option<track::Request>>,
-			subscription: std::sync::Mutex<Option<Option<track::Subscription>>>,
-		}
-		impl std::task::Wake for Serve {
-			fn wake(self: Arc<Self>) {
-				self.wake_by_ref();
-			}
-			fn wake_by_ref(self: &Arc<Self>) {
-				let Poll::Ready(Ok(request)) = self.dynamic.lock().unwrap().poll_requested_track(&kio::Waiter::noop())
-				else {
-					return;
-				};
-				*self.subscription.lock().unwrap() = Some(request.subscription());
-				*self.request.lock().unwrap() = Some(request);
-			}
-		}
-
-		let producer = Info::new().produce();
-		let serve = Arc::new(Serve {
-			dynamic: std::sync::Mutex::new(producer.requests()),
-			request: Default::default(),
-			subscription: Default::default(),
-		});
-		let consumer = producer.consume().track("catalog").unwrap();
-		let waiter = kio::Waiter::new(std::task::Waker::from(serve.clone()));
-		assert!(serve.dynamic.lock().unwrap().poll_requested_track(&waiter).is_pending());
-		let expected = track::Subscription::default().prioritized(3);
-		let _pending = consumer.subscribe(expected.clone());
-		assert_eq!(*serve.subscription.lock().unwrap(), Some(Some(expected)));
-	}
-
-	#[test]
-	fn a_subscription_is_registered_before_its_demand_is_visible() {
-		struct Inspect {
-			track: track::Producer,
-			seen: std::sync::Mutex<Option<Option<track::Subscription>>>,
-		}
-		impl std::task::Wake for Inspect {
-			fn wake(self: Arc<Self>) {
-				self.wake_by_ref();
-			}
-			fn wake_by_ref(self: &Arc<Self>) {
-				*self.seen.lock().unwrap() = Some(self.track.subscription());
-			}
-		}
-
-		for lookup in [false, true] {
-			let producer = Info::new().produce();
-			let inspect = Arc::new(Inspect {
-				track: producer.create_track("catalog", None).unwrap(),
-				seen: Default::default(),
-			});
-			let waiter = kio::Waiter::new(std::task::Waker::from(inspect.clone()));
-			assert_eq!(inspect.track.demand().poll_state(&waiter), track::DemandState::Idle);
-			let consumer = if lookup {
-				producer.consume().track("catalog").unwrap()
-			} else {
-				inspect.track.consume()
-			};
-			let expected = track::Subscription::default().prioritized(3);
-			let _pending = consumer.subscribe(expected.clone());
-			assert_eq!(*inspect.seen.lock().unwrap(), Some(Some(expected)), "lookup: {lookup}");
-		}
-	}
-
-	#[test]
-	fn a_subscription_wakes_its_observers_outside_the_broadcast_lock() {
-		struct Reenter {
-			broadcast: Consumer,
-			woken: std::sync::atomic::AtomicBool,
-		}
-		impl std::task::Wake for Reenter {
-			fn wake(self: Arc<Self>) {
-				self.wake_by_ref();
-			}
-			fn wake_by_ref(self: &Arc<Self>) {
-				// Deadlocks if the subscribe that woke us still holds the broadcast lock.
-				let _ = self.broadcast.track("other");
-				self.woken.store(true, std::sync::atomic::Ordering::Relaxed);
-			}
-		}
-
-		let producer = Info::new().produce();
-		let mut track = producer.create_track("catalog", None).unwrap();
-		let reenter = Arc::new(Reenter {
-			broadcast: producer.consume(),
-			woken: Default::default(),
-		});
-		let waiter = kio::Waiter::new(std::task::Waker::from(reenter.clone()));
-		assert!(track.poll_subscription_changed(&waiter).is_pending());
-		let consumer = producer.consume().track("catalog").unwrap();
-		let _pending = consumer.subscribe(track::Subscription::default().prioritized(3));
-		assert!(reenter.woken.load(std::sync::atomic::Ordering::Relaxed));
-	}
-
-	#[test]
-	fn unique_names_are_never_reused() {
-		let producer = Info::new().produce();
-		let name = producer.unique_name(".opus");
-		assert_eq!(name, "0.opus");
-		let track = producer
-			.create_track(name.clone(), crate::track::Info::timed())
-			.unwrap();
-		assert_eq!(producer.unique_name(".opus"), "1.opus");
-		drop(track);
-	}
-
-	#[test]
-	fn unique_names_survive_closed_track_pruning() {
-		let producer = Info::new().produce();
-		let consumer = producer.consume();
-		let track = producer.unique_track(".opus", crate::track::Info::timed());
-		assert_eq!(track.name(), "0.opus");
-		drop(track);
-		assert!(matches!(
-			consumer.track("0.opus"),
-			Err(Error::Stream(crate::StreamError::NotFound))
-		));
-		assert_eq!(producer.unique_name(".opus"), "1.opus");
-	}
-
-	/// A live track holds its name against every creator, a minted name skips it, and the
-	/// name frees once the track ends.
-	#[test]
-	fn a_live_name_is_taken_until_its_track_ends() {
-		let producer = Info::new().produce();
-		let track = producer.create_track("0.opus", crate::track::Info::timed()).unwrap();
-		assert!(producer.create_track("0.opus", None).is_none());
-		assert!(producer.reserve_track("0.opus").is_none());
-		assert!(producer.reserve_unlisted_track("0.opus").is_none());
-		assert_eq!(producer.unique_track(".opus", None).name(), "1.opus");
-
-		drop(track);
-		assert!(producer.create_track("0.opus", None).is_some());
-	}
-
-	/// A track handle reads what an open broadcast serves now, so a track that went away
-	/// reads empty rather than its stale cache.
-	#[test]
-	fn a_handle_forgets_a_track_its_open_broadcast_dropped() {
-		let producer = Info::new().produce();
-		let consumer = producer.consume();
-		let track = producer.create_track("a", crate::track::Info::timed()).unwrap();
-		let _open = track.append_next().unwrap();
-		let handle = consumer.track("a").unwrap();
-		assert_eq!(handle.latest_key(), Some(0));
-		drop(track);
-		assert_eq!(handle.latest_key(), None);
-	}
-
-	/// A handle's largest reads the identity its open broadcast serves now, without asking
-	/// for it, and ends once nothing is served under the name.
-	#[test]
-	fn a_handle_follows_the_largest_its_broadcast_serves() {
-		let producer = Info::new().produce();
-		let consumer = producer.consume();
-		let track = producer.create_track("a", crate::track::Info::default()).unwrap();
-		let mut group = track.append_next().unwrap();
-		group
-			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"a"[..]))
-			.unwrap();
-		let mut handle = consumer.track("a").unwrap();
-		let waiter = kio::Waiter::noop();
-		assert_eq!(
-			handle.poll_largest(&waiter),
-			std::task::Poll::Ready(Some(crate::track::Position { group: 0, frame: 0 }))
-		);
-		assert!(handle.poll_largest(&waiter).is_pending(), "nothing newer yet");
-		drop(group);
-		drop(track);
-		assert_eq!(handle.poll_largest(&waiter), std::task::Poll::Ready(None));
-	}
-
-	/// Once the broadcast ends, a handle keeps reading the track it saw when it was made.
-	#[test]
-	fn a_handle_keeps_its_track_once_the_broadcast_ends() {
-		let producer = Info::new().produce();
-		let consumer = producer.consume();
-		let track = producer.create_track("a", crate::track::Info::timed()).unwrap();
-		let _open = track.append_next().unwrap();
-		let handle = consumer.track("a").unwrap();
-		producer.close();
-		drop(track);
-		assert_eq!(handle.latest_key(), Some(0));
-	}
-
-	#[test]
-	fn unique_name_skips_a_live_collision() {
-		let producer = Info::new().produce();
-		let track = producer.create_track("0.opus", crate::track::Info::timed()).unwrap();
-		assert_eq!(producer.unique_name(".opus"), "1.opus");
-		drop(track);
-		assert_eq!(producer.unique_name(".opus"), "2.opus");
-	}
-
-	#[test]
-	fn unique_names_share_a_counter() {
-		let producer = Info::new().produce();
-		assert_eq!(producer.unique_name("-video"), "0-video");
-		assert_eq!(producer.clone().unique_name("-audio"), "1-audio");
-		assert_eq!(producer.unique_name("-video"), "2-video");
-	}
-
-	#[test]
-	fn unique_names_separate_numeric_suffixes() {
-		let producer = Info::new().produce();
-		assert_eq!(producer.unique_name(""), "0");
-		let name = producer.unique_name("2");
-		assert_eq!(name, "1-2");
-		for _ in 2..12 {
-			producer.unique_name("");
-		}
-		assert_eq!(producer.unique_name(""), "12");
-	}
-
-	/// Records whether it was woken.
-	#[derive(Default)]
-	struct Flag(std::sync::atomic::AtomicBool);
-
-	impl std::task::Wake for Flag {
-		fn wake(self: Arc<Self>) {
-			self.0.store(true, Ordering::Relaxed);
-		}
-	}
-
-	impl Flag {
-		fn waiter(self: &Arc<Self>) -> kio::Waiter {
-			kio::Waiter::new(self.clone().into())
-		}
-
-		fn take(&self) -> bool {
-			self.0.swap(false, Ordering::Relaxed)
-		}
-	}
-
-	/// Poll `demand` for a change with `waiter`, without waiting.
-	fn wanted_changed(demand: &mut Demand, waiter: &kio::Waiter) -> Option<bool> {
-		match demand.poll_wanted_changed(waiter) {
-			Poll::Ready(res) => Some(res.unwrap()),
-			Poll::Pending => None,
-		}
-	}
-
-	/// Looking up a track the broadcast holds live, whether a bare handle, a read through it,
-	/// or a subscription, only reads the table, so it wakes no [`Demand`] watcher.
-	#[test]
-	fn a_live_lookup_wakes_no_demand() {
-		let producer = Info::new().produce();
-		let consumer = producer.consume();
-		let video = producer.create_track("video", None).unwrap();
-		let _reader = video.subscribe(None);
-		let mut demand = producer.demand();
-		let flag = Arc::new(Flag::default());
-		let waiter = flag.waiter();
-		assert_eq!(wanted_changed(&mut demand, &waiter), Some(true));
-		assert_eq!(wanted_changed(&mut demand, &waiter), None);
-
-		let track = consumer.track("video").unwrap();
-		assert!(track.declared_end().is_none());
-		let _subscriber = track.subscribe(None);
-		assert!(!flag.take(), "a live lookup woke a demand watcher");
-		assert_eq!(wanted_changed(&mut demand, &waiter), None);
-	}
-
-	/// Any track's demand is the broadcast's, whether the track existed before the handle or
-	/// came after it, and a reader arriving straight through a track producer, which never
-	/// touches the broadcast's state, still wakes it. It stays wanted until the last wanted
-	/// track goes.
-	#[test]
-	fn demand_follows_every_track() {
-		let producer = Info::new().produce();
-		let video = producer.create_track("video", None).unwrap();
-		let mut demand = producer.demand();
-		let audio = producer.create_track("audio", None).unwrap();
-		let flag = Arc::new(Flag::default());
-		let waiter = flag.waiter();
-		assert_eq!(
-			wanted_changed(&mut demand, &waiter),
-			Some(false),
-			"the first call reports"
-		);
-
-		let _bare = producer.consume().track("audio").unwrap();
-		assert_eq!(
-			wanted_changed(&mut demand, &waiter),
-			None,
-			"a bare handle is not demand"
-		);
-
-		flag.take();
-		let reading_audio = audio.subscribe(None);
-		assert!(flag.take(), "a reader wakes the parked poll");
-		assert_eq!(wanted_changed(&mut demand, &waiter), Some(true));
-		assert!(demand.wanted());
-
-		let reading_video = video.subscribe(None);
-		assert_eq!(wanted_changed(&mut demand, &waiter), None, "already wanted");
-		drop(reading_audio);
-		assert_eq!(wanted_changed(&mut demand, &waiter), None, "video is still read");
-		flag.take();
-		drop(reading_video);
-		assert!(flag.take(), "the last reader leaving wakes the parked poll");
-		assert_eq!(wanted_changed(&mut demand, &waiter), Some(false));
-		assert!(!demand.wanted());
-
-		// A clone reports the current value first, whatever the original last returned.
-		let _reading = video.subscribe(None);
-		assert_eq!(wanted_changed(&mut demand.clone(), &waiter), Some(true));
-	}
-
-	/// A request waiting for a handler is demand, and handing it out moves that demand onto
-	/// the track it became without a gap, until its subscriber leaves.
-	#[test]
-	fn a_pending_request_is_demand_until_its_reader_leaves() {
-		let producer = Info::new().produce();
-		let mut requests = producer.requests();
-		let mut demand = producer.demand();
-		let waiter = kio::Waiter::noop();
-		assert_eq!(wanted_changed(&mut demand, &waiter), Some(false));
-
-		let subscribing = producer.consume().track("video").unwrap().subscribe(None);
-		assert_eq!(wanted_changed(&mut demand, &waiter), Some(true), "queued");
-
-		let Poll::Ready(Ok(request)) = requests.poll_requested_track(&waiter) else {
-			panic!("the request was not queued");
-		};
-		assert_eq!(wanted_changed(&mut demand, &waiter), None, "handed out, still read");
-		let _track = request.accept(None);
-		assert_eq!(wanted_changed(&mut demand, &waiter), None, "accepted, still read");
-
-		drop(subscribing);
-		assert_eq!(wanted_changed(&mut demand, &waiter), Some(false));
-	}
-
-	/// A closed track is never demand, even while a reader lingers to drain it.
-	#[test]
-	fn a_closed_track_is_not_demand() {
-		let producer = Info::new().produce();
-		let video = producer.create_track("video", None).unwrap();
-		let mut demand = producer.demand();
-		let _reading = video.subscribe(None);
-		let waiter = kio::Waiter::noop();
-		assert_eq!(wanted_changed(&mut demand, &waiter), Some(true));
-
-		video.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
-		assert_eq!(wanted_changed(&mut demand, &waiter), Some(false));
-		assert!(!demand.wanted());
-	}
-
-	/// The handle reports the broadcast closing, wanted or not.
-	#[test]
-	fn demand_errors_once_closed() {
-		let producer = Info::new().produce();
-		let video = producer.create_track("video", None).unwrap();
-		let _reading = video.subscribe(None);
-		let mut demand = producer.demand();
-		producer.close();
-		assert!(!demand.wanted());
-		assert!(matches!(
-			demand.poll_wanted_changed(&kio::Waiter::noop()),
-			Poll::Ready(Err(Error::Dropped))
-		));
-	}
-
-	/// A reader of a frame keeps its group wanted, the group its track, and the track the
-	/// broadcast, after every handle above it is gone.
-	#[test]
-	fn a_frame_read_keeps_the_broadcast_wanted() {
-		let producer = Info::new().produce();
-		let video = producer.create_track("video", track::Info::timed()).unwrap();
-		let mut demand = producer.demand();
-		let waiter = kio::Waiter::noop();
-		let mut subscriber = video.subscribe(None);
-		let mut writing = video.append_next().unwrap();
-		writing
-			.write_frame(Frame::new(crate::Timestamp::ZERO, &b"key"[..]))
-			.unwrap();
-		assert_eq!(wanted_changed(&mut demand, &waiter), Some(true));
-
-		let mut group = subscriber.assert_group();
-		drop(subscriber);
-		assert_eq!(wanted_changed(&mut demand, &waiter), None, "the group is read");
-		assert!(video.demand().wanted());
-
-		let Poll::Ready(Ok(Some(frame))) = group.poll_next_frame(&waiter) else {
-			panic!("the frame was written");
-		};
-		drop(group);
-		assert!(writing.demand().wanted(), "the frame's reader reads the group");
-		assert_eq!(wanted_changed(&mut demand, &waiter), None, "the frame is read");
-
-		drop(frame);
-		assert!(!writing.demand().wanted());
-		assert_eq!(video.demand().wanted_start(), None);
-		assert_eq!(wanted_changed(&mut demand, &waiter), Some(false));
-	}
-
-	/// Subscribe and assert the result hasn't resolved yet (it stays pending until
-	/// a publisher accepts). Returns the pending subscription to resolve after accepting.
-	macro_rules! subscribe_pending {
-		($consumer:expr, $name:expr) => {{
-			let pending = $consumer.track($name).unwrap().subscribe(None);
-			assert!(
-				pending.poll_ok(&kio::Waiter::noop()).is_pending(),
-				"subscribe should stay pending until the request is accepted"
-			);
-			pending
-		}};
-	}
-
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn insert() {
-		let mut producer = Info::new().produce();
-
-		// Create the track before any consumer exists.
-		let track1 = producer.assert_create_track("track1", crate::track::Info::timed());
-		track1.append_next().unwrap().finish().unwrap();
-
-		let consumer = producer.consume();
-
-		// The track already exists, so subscribe resolves immediately.
-		let mut track1_sub = consumer.track("track1").unwrap().subscribe(None).await.unwrap();
-		track1_sub.assert_group();
-
-		let track2 = producer.assert_create_track("track2", crate::track::Info::timed());
-
-		let consumer2 = producer.consume();
-		let mut track2_consumer = consumer2.track("track2").unwrap().subscribe(None).await.unwrap();
-		track2_consumer.assert_no_group();
-
-		track2.append_next().unwrap().finish().unwrap();
-
-		track2_consumer.assert_group();
-	}
-
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn closed() {
-		let mut producer = Info::new().produce();
-		let dynamic = producer.requests();
-
-		let consumer = producer.consume();
-		consumer.assert_not_closed();
-
-		// Create a new track and insert it into the broadcast (resolves immediately).
-		let track1 = producer.assert_create_track("track1", crate::track::Info::timed());
-		let mut track1c = consumer.track("track1").unwrap().subscribe(None).await.unwrap();
-
-		// A track nobody publishes stays pending until accepted.
-		let track2_fut = subscribe_pending!(consumer, "track2");
-
-		// Dropping the last dynamic handler rejects pending requests, but must NOT
-		// cascade to externally-owned tracks.
-		drop(dynamic);
-
-		// track2 was a pending dynamic request, so its subscribe surfaces the rejection.
-		assert!(track2_fut.await.is_err());
-
-		// track1's producer is held outside the broadcast, so it survives.
-		assert!(!track1.is_closed());
-		track1c.assert_not_closed();
-	}
-
-	/// `close()` ends the broadcast for every clone at once, and a second close is a no-op.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn close_ends_every_clone() {
-		let producer = Info::new().produce();
-		let clone = producer.clone();
-		let consumer = producer.consume();
-
-		producer.close();
-		consumer.closed().await;
-		assert!(matches!(consumer.track("video"), Err(Error::Unroutable)));
-		assert!(matches!(clone.consume().track("video"), Err(Error::Unroutable)));
-
-		clone.close();
-		producer.close();
-	}
-
-	/// Dropping the last producer ends the broadcast exactly like `close()`.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn drop_ends_like_close() {
-		let producer = Info::new().produce();
-		let consumer = producer.consume();
-		drop(producer);
-		consumer.closed().await;
-		assert!(matches!(consumer.track("video"), Err(Error::Unroutable)));
-	}
-
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn requests() {
-		let mut producer = Info::new().produce().requests();
-
-		let consumer = producer.consume();
-		let consumer2 = consumer.clone();
-
-		// Two subscribers to the same name coalesce into one request.
-		let track1_fut = subscribe_pending!(consumer, "track1");
-		let track2_fut = subscribe_pending!(consumer2, "track1");
-
-		// There should be exactly one request to serve.
-		let request = producer.assert_request();
-		producer.assert_no_request();
-		assert_eq!(request.name(), "track1");
-
-		// Accept it, which resolves both waiting subscribers.
-		let track3 = request.accept(crate::track::Info::timed());
-		let mut track1 = track1_fut.await.unwrap();
-		let mut track2 = track2_fut.await.unwrap();
-
-		track1.assert_not_closed();
-		track1.assert_is_clone(&track2);
-		track3.subscribe(None).assert_is_clone(&track1);
-
-		// Append a group and make sure they all get it.
-		track3.append_next().unwrap().finish().unwrap();
-		track1.assert_group();
-		track2.assert_group();
-
-		// A pending request is cancelled when the dynamic producer is dropped.
-		let track4_fut = subscribe_pending!(consumer, "track2");
-		drop(producer);
-		assert!(track4_fut.await.is_err());
-
-		// With no dynamic producer left, requesting the handle fails outright.
-		let track5 = consumer2.track("track3");
-		assert!(track5.is_err(), "should have errored");
-	}
-
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn stale_producer() {
-		let mut broadcast = Info::new().produce().requests();
-		let consumer = broadcast.consume();
-
-		// Subscribe to a track and serve it.
-		let track1_fut = subscribe_pending!(consumer, "track1");
-		let producer1 = broadcast.assert_request().accept(crate::track::Info::timed());
-		let mut track1 = track1_fut.await.unwrap();
-
-		// Close the producer (simulating publisher disconnect).
-		producer1.append_next().unwrap().finish().unwrap();
-		let producer1 = producer1.finish().unwrap();
-		drop(producer1);
-
-		// The consumer should see the track as closed.
-		track1.assert_closed();
-
-		// Subscribe again to the same track: should get a NEW producer, not the stale one.
-		let track2_fut = subscribe_pending!(consumer, "track1");
-		let producer2 = broadcast.assert_request().accept(crate::track::Info::timed());
-		let mut track2 = track2_fut.await.unwrap();
-		track2.assert_not_closed();
-		track2.assert_not_clone(&track1);
-
-		// The new consumer should receive the new group, which continues past the first's.
-		producer2
-			.create_empty(crate::group::Info { start: 1 })
-			.unwrap()
-			.finish()
-			.unwrap();
-		track2.assert_group();
-	}
-
-	/// A broadcast keeps nothing of a name once its track is gone: a replacement numbers and
-	/// times its groups from scratch, and the application owns keeping them past its
-	/// predecessor's.
-	#[test]
-	fn replacement_starts_over() {
-		let at = |millis| crate::Timestamp::from_millis(millis).unwrap();
-		let producer = Info::new().produce();
-		let mut dynamic = producer.requests();
-		let consumer = producer.consume();
-
-		let track = consumer.track("media").unwrap().subscribe(None);
-		let first = dynamic.assert_request().accept(crate::track::Info::timed());
-		let mut group = first.create_empty(crate::group::Info { start: 8 }).unwrap();
-		group.write_frame(Frame::new(at(1000), b"a".as_slice())).unwrap();
-		group.finish().unwrap();
-		let first = first.finish().unwrap();
-		drop((first, track));
-
-		let track = consumer.track("media").unwrap().subscribe(None);
-		let second = dynamic.assert_request().accept(crate::track::Info::timed());
-		let mut group = second.append_next().unwrap();
-		assert_eq!(group.start, 0);
-		group.write_frame(Frame::new(at(500), b"b".as_slice())).unwrap();
-		// Nobody reads it when it goes, so nothing asks for it again.
-		drop((track, group, second));
-
-		let mut third = producer.create_track("media", crate::track::Info::timed()).unwrap();
-		third.finish_at(crate::track::Position::group(0)).unwrap();
-	}
-
-	/// Names that are gone leave nothing behind, served or not, so churning distinct names
-	/// keeps the broadcast bounded by its live tracks.
-	#[test]
-	fn gone_names_are_forgotten() {
-		let producer = Info::new().produce();
-		let mut dynamic = producer.requests();
-		let consumer = producer.consume();
-		for i in 0..1000 {
-			let track = consumer.track(&format!("requested/{i}")).unwrap().subscribe(None);
-			let served = dynamic.assert_request().accept(crate::track::Info::timed());
-			served.append_next().unwrap().finish().unwrap();
-			drop((served, track));
-
-			let track = consumer.track(&format!("refused/{i}")).unwrap().subscribe(None);
-			drop((dynamic.assert_request(), track));
-
-			let created = producer
-				.create_track(format!("created/{i}"), crate::track::Info::timed())
-				.unwrap();
-			created.append_next().unwrap().finish().unwrap();
-		}
-		let state = producer.state.lock();
-		assert!(state.tracks.len() < 16, "{} names retained", state.tracks.len());
-	}
-
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn requested_unused() {
-		let mut broadcast = Info::new().produce().requests();
-		let bc = broadcast.consume();
-
-		// Subscribe to a track that doesn't exist yet, then serve it.
-		let c1_fut = subscribe_pending!(bc, "unknown_track");
-		let producer1 = broadcast.assert_request().accept(crate::track::Info::timed());
-		let consumer1 = c1_fut.await.unwrap();
-
-		// The producer should NOT be unused yet because there's a consumer.
-		assert!(producer1.demand().wanted(), "track producer should be used");
-
-		// A second subscriber reuses the live producer (fast path / dedup).
-		let consumer2 = bc.track("unknown_track").unwrap().subscribe(None).await.unwrap();
-		consumer2.assert_is_clone(&consumer1);
-
-		drop(consumer1);
-		assert!(producer1.demand().wanted(), "track producer should be used");
-
-		drop(consumer2);
-		assert!(
-			!producer1.demand().wanted(),
-			"track producer should be unused after all consumers are dropped"
-		);
-
-		// While the producer is still alive, re-subscribing to the same name reuses
-		// it (no new request). This is what lets the relay linger upstream
-		// subscriptions across transient consumer churn.
-		let consumer3 = bc.track("unknown_track").unwrap().subscribe(None).await.unwrap();
-		consumer3.assert_is_clone(&producer1.subscribe(None));
-		broadcast.assert_no_request();
-		drop(consumer3);
-
-		// Aborting the producer closes its lookup entry; the next subscribe sees the
-		// stale weak, evicts it, and creates a fresh request.
-		producer1.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
-
-		let c4_fut = subscribe_pending!(bc, "unknown_track");
-		let producer2 = broadcast.assert_request().accept(crate::track::Info::timed());
-		let consumer4 = c4_fut.await.unwrap();
-		drop(consumer4);
-		assert!(
-			!producer2.demand().wanted(),
-			"new track producer should be unused after its consumer is dropped"
-		);
-	}
-
-	/// Creating a track a consumer already requested fulfills that request: the
-	/// waiting subscriber resolves against the created producer, and no handler
-	/// ever sees the (now-taken) name. Without this the requester is stranded:
-	/// the name exists the moment the track does, so the queue entry could
-	/// never be served under it.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn create_track_fulfills_queued_request() {
-		let producer = Info::new().produce();
-		let mut dynamic = producer.requests();
-		let bc = dynamic.consume();
-
-		// Queue a request for a track that doesn't exist yet.
-		let subscribing = subscribe_pending!(bc, "video");
-
-		// The producer creates the track before any handler drains the queue.
-		let track = producer.create_track("video", crate::track::Info::timed()).unwrap();
-		let mut sub = subscribing.await.expect("fulfilled by create_track");
-
-		// The fulfilled subscription is live against this very producer.
-		track.append_next().unwrap().finish().unwrap();
-		sub.recv_group().await.expect("recv").expect("group");
-
-		// The handler never sees the request; a fresh subscribe reuses the track.
-		dynamic.assert_no_request();
-		let again = bc.track("video").unwrap().subscribe(None).await.unwrap();
-		again.assert_is_clone(&track.subscribe(None));
-	}
-
-	// Cloning a `Requests` and dropping the clone must not flip the handler
-	// count to zero. The relay's lite subscriber clones the
-	// dynamic per spawned subscribe; if Clone skipped the increment, the
-	// first finished subscribe would tear down the broadcast and any
-	// follow-up `track` would return `NotFound`.
-	#[test]
-	fn dynamic_clone_keeps_alive() {
-		let broadcast = Info::new().produce().requests();
-		let consumer = broadcast.consume();
-
-		let clone = broadcast.clone();
-		drop(clone);
-
-		// Original handle is still live, so the request registers (stays pending)
-		// instead of failing with NotFound.
-		let _fut = subscribe_pending!(consumer, "track1");
-	}
-
-	/// Closing an unheld broadcast yields to a consumer handle, and to a track a reader
-	/// asked for before letting go, which no handler has taken yet. A handle minted from a
-	/// weak once it closes sees it closed, so it never holds a broadcast that is ending.
-	#[test]
-	fn close_unheld_yields_to_holders() {
-		let producer = Info::new().produce();
-		let mut dynamic = producer.requests();
-		let consumer = producer.consume();
-		let weak = consumer.weak();
-		assert!(producer.is_held());
-		assert!(!producer.close_unheld(), "closed under a holder");
-
-		let track = consumer.track("video").unwrap();
-		drop(consumer);
-		assert!(producer.is_held(), "a track handle holds its broadcast");
-		let subscribing = track.subscribe(None);
-		drop(track);
-		drop(subscribing);
-		assert!(!producer.is_held());
-		assert!(!producer.close_unheld(), "closed under a track on its way");
-
-		let request = dynamic.assert_request();
-		drop(request);
-		assert!(producer.close_unheld());
-		assert!(weak.consume().is_closed());
-		assert!(producer.close_unheld(), "closing twice is a no-op");
-	}
-
-	/// A reserved name nobody accepts is the parking case a publisher has to be able to
-	/// end. Ending the broadcast is where it does: `Consumer::track` answers
-	/// `Unroutable` for a name asked about after this point, so whoever asked earlier gets
-	/// the same answer instead of waiting on info that can never arrive.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn close_resolves_a_reserved_name() {
-		let producer = Info::new().produce();
-		let consumer = producer.consume();
-
-		let _request = producer.reserve_track("track1").unwrap();
-		let pending = subscribe_pending!(consumer, "track1");
-
-		producer.close();
-		assert!(matches!(pending.await, Err(Error::Unroutable)));
-	}
-
-	/// A request still queued for a handler is the same parking case reached from the
-	/// consumer side, so it ends the same way.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn close_resolves_a_queued_request() {
-		let producer = Info::new().produce();
-		let dynamic = producer.requests();
-		let consumer = dynamic.consume();
-
-		let pending = subscribe_pending!(consumer, "track1");
-
-		producer.close();
-		assert!(matches!(pending.await, Err(Error::Unroutable)));
-		drop(dynamic);
-	}
-
-	/// A queued request answers the same when the broadcast ends by its last handle
-	/// dropping, even when that handle is the `Requests` that would have served it.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn dropping_the_last_handle_resolves_a_queued_request() {
-		let dynamic = Info::new().produce().requests();
-		let consumer = dynamic.consume();
-
-		let pending = subscribe_pending!(consumer, "track1");
-
-		drop(dynamic);
-		assert!(matches!(pending.await, Err(Error::Unroutable)));
-	}
-
-	/// A source that no longer names the identity that minted it takes no new track, even
-	/// from a handler that checks nothing: its request stream ends and every later request
-	/// answers `Unroutable`, while the track it accepted earlier runs on.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn a_lapsed_source_refuses_new_tracks() {
-		let route = kio::Producer::new(());
-		let producer = Info::new()
-			.produce()
-			.with_validity(RequestValidity::Route(route.consume()));
-		let mut dynamic = producer.requests();
-		let consumer = producer.consume();
-
-		let pending = subscribe_pending!(consumer, "accepted");
-		let served = dynamic.assert_request().accept(crate::track::Info::timed());
-		let mut accepted = pending.await.unwrap();
-		let queued = subscribe_pending!(consumer, "queued");
-
-		drop(route);
-		assert!(matches!(dynamic.requested_track().await, Err(Error::Closed)));
-		assert!(matches!(queued.await, Err(Error::Unroutable)));
-		assert!(matches!(consumer.track("later"), Err(Error::Unroutable)));
-
-		served.append_next().unwrap().finish().unwrap();
-		accepted.assert_group();
-	}
-
-	/// With a producer still alive, losing the last handler is not the broadcast ending:
-	/// the queued request fails as `Dropped`.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn dropping_the_last_handler_resolves_a_queued_request_dropped() {
-		let producer = Info::new().produce();
-		let dynamic = producer.requests();
-		let consumer = dynamic.consume();
-
-		let pending = subscribe_pending!(consumer, "track1");
-
-		drop(dynamic);
-		assert!(matches!(pending.await, Err(Error::Dropped)));
-		producer.close();
-	}
-
-	/// A request a handler already took is the handler's to answer: it may be in flight
-	/// to a peer, and a retraction does not disturb subscriptions already in flight.
-	/// Whatever the handler decides still reaches the consumer.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn close_leaves_a_claimed_request_to_its_handler() {
-		let producer = Info::new().produce();
-		let mut dynamic = producer.requests();
-		let consumer = dynamic.consume();
-
-		let accepted = subscribe_pending!(consumer, "track1");
-		let request = dynamic.requested_track().await.unwrap();
-		let dropped = subscribe_pending!(consumer, "track2");
-		let abandoned = dynamic.requested_track().await.unwrap();
-
-		producer.close();
-		assert!(
-			accepted.poll_ok(&kio::Waiter::noop()).is_pending(),
-			"close rejected a claimed request"
-		);
-		assert!(
-			dropped.poll_ok(&kio::Waiter::noop()).is_pending(),
-			"close rejected a claimed request"
-		);
-
-		let _track = request.accept(crate::track::Info::timed());
-		assert!(accepted.await.is_ok(), "the handler's accept reaches the consumer");
-		drop(abandoned);
-		assert!(dropped.await.is_err(), "the handler dropping it rejects the consumer");
-		drop(dynamic);
-	}
-
-	/// A reverse fetch can install the track metadata before the live request is
-	/// accepted, but it does not create a live publisher. Closing the broadcast
-	/// must still reject that name so an arrival-order subscriber does not park on
-	/// backfill that is deliberately absent from its queue.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn close_resolves_an_unaccepted_track_with_fetched_info() {
-		let producer = Info::new().produce();
-		let consumer = producer.consume();
-
-		let request = producer.reserve_track("track1").unwrap();
-		let dynamic = request.requests();
-		let track = consumer.track("track1").unwrap();
-		let pending_fetch = track.fetch_group(0, None);
-		let fetch = dynamic.requested_fill_group().await.unwrap();
-		let group = fetch
-			.accept(crate::track::Info::timed())
-			.unwrap()
-			.expect("a fresh group");
-		group.finish().unwrap();
-		pending_fetch.await.unwrap();
-
-		let mut subscriber = track.subscribe(None).await.unwrap();
-		producer.close();
-		assert!(matches!(subscriber.recv_group().await, Err(Error::Unroutable)));
-
-		let stale = request.accept(crate::track::Info::timed());
-		assert!(stale.append_next().is_err());
-	}
-
-	/// A staged track resolves no subscriber until it commits, and then with what was
-	/// written meanwhile.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn a_staged_track_resolves_subscribers_at_commit() {
-		let producer = Info::new().produce();
-		let request = producer.reserve_track("track1").unwrap();
-		let track = producer.consume().track("track1").unwrap();
-		let mut subscribing = std::pin::pin!(track.subscribe(None));
-		assert!(futures::poll!(subscribing.as_mut()).is_pending());
-
-		let mut staged = request.stage(crate::track::Info::timed());
-		staged
-			.write_frame(Frame::new(crate::Timestamp::ZERO, b"x".as_slice()))
-			.unwrap();
-		kio::clock::sim::yield_now().await;
-		assert!(futures::poll!(subscribing.as_mut()).is_pending(), "still staged");
-
-		let _track = staged.commit();
-		let mut subscriber = subscribing.await.unwrap();
-		assert_eq!(subscriber.recv_group().await.unwrap().unwrap().start, 0);
-	}
-
-	/// Dropping a staged track uncommitted rejects the request, so its subscribers fail
-	/// rather than wait on a track nobody will publish.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn dropping_a_staged_track_rejects_the_request() {
-		let producer = Info::new().produce();
-		let request = producer.reserve_track("track1").unwrap();
-		let track = producer.consume().track("track1").unwrap();
-		let subscribing = track.subscribe(None);
-
-		let mut staged = request.stage(crate::track::Info::timed());
-		staged
-			.write_frame(Frame::new(crate::Timestamp::ZERO, b"x".as_slice()))
-			.unwrap();
-		drop(staged);
-		assert!(matches!(subscribing.await, Err(Error::Dropped)));
-	}
-
-	/// Dropping a staged track uncommitted aborts a group still being written through it, so
-	/// its writer fails rather than fill a track nobody will read.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn dropping_a_staged_track_aborts_its_open_groups() {
-		let producer = Info::new().produce();
-		let request = producer.reserve_track("track1").unwrap();
-		let staged = request.stage(crate::track::Info::timed());
-		let mut group = staged.append_next().unwrap();
-		drop(staged);
-		let write = group.write_frame(Frame::new(crate::Timestamp::ZERO, b"x".as_slice()));
-		assert!(matches!(write, Err(Error::Dropped)), "{write:?}");
-	}
-
-	/// Ending the broadcast doesn't cascade into a track someone is publishing: it keeps
-	/// its cache and its publisher decides when it ends. Only a new lookup is refused.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn close_spares_a_served_track() {
-		let producer = Info::new().produce();
-		let consumer = producer.consume();
-
-		let track = producer.create_track("track1", crate::track::Info::timed()).unwrap();
-		let mut subscriber = consumer.track("track1").unwrap().subscribe(None).await.unwrap();
-
-		producer.close();
-		assert!(matches!(consumer.track("track1"), Err(Error::Unroutable)));
-
-		track.append_next().unwrap().finish().unwrap();
-		subscriber.assert_group();
-		let _track = track.finish().unwrap();
-	}
-
-	/// The publisher may still be holding the `track::Request` for a name the broadcast
-	/// just gave up on. Accepting it afterwards must not resurrect the track, or a
-	/// subscriber that was told `Unroutable` could be contradicted by a later one.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn close_leaves_a_stale_reservation_inert() {
-		let producer = Info::new().produce();
-		let consumer = producer.consume();
-
-		let request = producer.reserve_track("track1").unwrap();
-		let pending = subscribe_pending!(consumer, "track1");
-
-		producer.close();
-		assert!(matches!(pending.await, Err(Error::Unroutable)));
-
-		let track = request.accept(crate::track::Info::timed());
-		assert!(track.append_next().is_err());
-		let mut subscriber = track.subscribe(None);
-		assert!(matches!(subscriber.recv_group().await, Err(Error::Unroutable)));
-		assert!(consumer.track("track1").is_err());
-	}
-
-	/// Dropping a `track::Request` is not a verdict about the name, so it resolves as
-	/// `Dropped` (a handler lost to a crashed publisher or a dead transport), never as
-	/// `NotFound`. Only an explicit rejection may claim the track is absent.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn dropping_a_reserved_request_resolves_dropped() {
-		let producer = Info::new().produce();
-		let consumer = producer.consume();
-
-		let request = producer.reserve_track("track1").unwrap();
-		let pending = subscribe_pending!(consumer, "track1");
-
-		drop(request);
-		assert!(matches!(pending.await, Err(Error::Dropped)));
-		producer.close();
-	}
-
-	/// `track::Request::reject` carries its reason the same way, which is what lets a
-	/// subscriber tell "no such track" from "the publisher went away".
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn rejecting_a_reserved_request_carries_the_reason() {
-		let producer = Info::new().produce();
-		let consumer = producer.consume();
-
-		let request = producer.reserve_track("track1").unwrap();
-		let pending = subscribe_pending!(consumer, "track1");
-
-		request.reject(Error::Stream(crate::StreamError::NotFound));
-		assert!(matches!(
-			pending.await,
-			Err(Error::Stream(crate::StreamError::NotFound))
-		));
-		producer.close();
-	}
-
-	/// The interleave every unused-driven teardown has to survive: a wire subscriber
-	/// observes zero consumers, and a viewer looks the track up again before the
-	/// teardown commits. The returning viewer keeps the track alive, and once it
-	/// really does commit the cached handle is reclaimed rather than handed out
-	/// cancelled.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn an_idle_teardown_yields_to_a_returning_viewer() {
-		let producer = Info::new().produce();
-		let consumer = producer.consume();
-		let track = producer.create_track("video", crate::track::Info::timed()).unwrap();
-
-		// The unused wake a teardown acts on.
-		assert!(!track.demand().wanted());
-
-		// Demand returns in the gap before it commits.
-		let viewer = consumer.track("video").unwrap().subscribe(None);
-		let track = track
-			.abort_unwanted(Error::Stream(crate::StreamError::Cancel))
-			.expect_err("viewer keeps the track alive");
-
-		// So the viewer holds a live track, not a cancelled one.
-		assert!(!track.is_closed());
-		let mut subscriber = viewer.await.unwrap();
-		subscriber.assert_no_group();
-		track.append_next().unwrap().finish().unwrap();
-		assert!(subscriber.recv_group().await.unwrap().is_some());
-
-		// Once the viewer really leaves, the same teardown commits, and the lookup
-		// re-requests the track instead of resolving the closed one.
-		drop(subscriber);
-		assert!(track.abort_unwanted(Error::Stream(crate::StreamError::Cancel)).is_ok());
-		assert!(matches!(
-			consumer.track("video"),
-			Err(Error::Stream(crate::StreamError::NotFound))
-		));
-
-		producer.close();
-	}
-
-	/// The race a safe drop closes: the publisher sees nobody wants the track, a reader looks
-	/// it up before the producer drops, and the drop hands that reader to a fresh request
-	/// rather than failing it. A lookup handle made before the drop reads the replacement on
-	/// its next request too.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn a_drop_hands_a_joining_reader_to_the_next_producer() {
-		let producer = Info::new().produce();
-		let mut dynamic = producer.requests();
-		let consumer = producer.consume();
-		let handle = consumer.track("video").unwrap();
-
-		let first = handle.subscribe(None);
-		let track = dynamic.assert_request().accept(crate::track::Info::timed());
-		let mut first = first.await.unwrap();
-		track.append_next().unwrap().finish().unwrap();
-		assert_eq!(first.recv_group().await.unwrap().unwrap().start, 0);
-		drop(first);
-
-		// The idle report the publisher acts on, then a reader joining before the drop.
-		let mut demand = track.demand();
-		assert!(!demand.wanted_changed().await.unwrap());
-		let joined = consumer.track("video").unwrap().subscribe(None);
-		drop((demand, track));
-
-		let next = dynamic.assert_request().accept(crate::track::Info::timed());
-		dynamic.assert_no_request();
-		let mut joined = joined.await.unwrap();
-		next.append_next().unwrap().finish().unwrap();
-		let mut starts = Vec::new();
-		while starts.last() != Some(&1) {
-			starts.push(joined.recv_group().await.unwrap().unwrap().start);
-		}
-
-		let mut later = handle.subscribe(None).await.unwrap();
-		next.append_next().unwrap().finish().unwrap();
-		while later.recv_group().await.unwrap().unwrap().start != 2 {}
-		dynamic.assert_no_request();
-	}
-
-	/// A renewal accepted with an info its reader doesn't hold aborts the track with `MalformedTrack`,
-	/// for the reader and the producer alike, and a later lookup asks for the track afresh.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn a_renewal_with_another_info_aborts_the_track() {
-		let producer = Info::new().produce();
-		let mut dynamic = producer.requests();
-		let consumer = producer.consume();
-
-		let first = consumer.track("video").unwrap().subscribe(None);
-		let track = dynamic.assert_request().accept(crate::track::Info::timed());
-		drop(first);
-		let mut joined = consumer.track("video").unwrap().subscribe(None).await.unwrap();
-		drop(track);
-
-		let compressed = crate::track::Info::timed().with_compression(crate::track::Compression::Deflate);
-		let next = dynamic.assert_request().accept(compressed.clone());
-		assert!(matches!(next.append_next(), Err(Error::MalformedTrack)));
-		assert!(matches!(joined.recv_group().await, Err(Error::MalformedTrack)));
-
-		let later = consumer.track("video").unwrap().subscribe(None);
-		let _fresh = dynamic.assert_request().accept(compressed.clone());
-		assert_eq!(later.await.unwrap().info(), &compressed);
-	}
-
-	/// Creating a track whose renewal is still queued, with an info its reader doesn't hold,
-	/// replaces it: the reader ends as a conflicting accept ends it, and later ones read the new
-	/// track at once.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn creating_over_a_queued_renewal_with_another_info_replaces_it() {
-		let producer = Info::new().produce();
-		let mut dynamic = producer.requests();
-		let consumer = producer.consume();
-
-		let track = producer.create_track("video", crate::track::Info::timed()).unwrap();
-		let mut joined = consumer.track("video").unwrap().subscribe(None).await.unwrap();
-		drop(track);
-
-		let compressed = crate::track::Info::timed().with_compression(crate::track::Compression::Deflate);
-		let next = producer
-			.create_track("video", compressed.clone())
-			.expect("replaces the renewal");
-		assert!(matches!(joined.recv_group().await, Err(Error::MalformedTrack)));
-		dynamic.assert_no_request();
-
-		let mut later = consumer.track("video").unwrap().subscribe(None).await.unwrap();
-		assert_eq!(later.info(), &compressed);
-		next.append_next().unwrap().finish().unwrap();
-		assert_eq!(later.recv_group().await.unwrap().unwrap().start, 0);
-	}
-
-	/// A conflicting renewal also ends the unfinished groups its request filled before the
-	/// accept, so their readers read `MalformedTrack` instead of waiting on a writer nobody serves.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn a_conflicting_renewal_aborts_the_groups_its_request_filled() {
-		let producer = Info::new().produce();
-		let mut dynamic = producer.requests();
-		let consumer = producer.consume();
-
-		let first = consumer.track("video").unwrap().subscribe(None);
-		let track = dynamic.assert_request().accept(crate::track::Info::timed());
-		drop(first);
-		let handle = consumer.track("video").unwrap();
-		let _joined = handle.subscribe(None).await.unwrap();
-		drop(track);
-
-		let request = dynamic.assert_request();
-		let fills = request.requests();
-		let fetch = handle.fetch_group(5, None);
-		let fill = fills.requested_fill().await.unwrap();
-		let mut group = fill.accept(5, None).unwrap().expect("a fresh group");
-		group
-			.write_frame(Frame::new(crate::Timestamp::from_millis(5).unwrap(), b"a".as_slice()))
-			.unwrap();
-		let mut held = fetch.await.unwrap();
-		assert!(held.read_frame().await.unwrap().is_some());
-
-		let compressed = crate::track::Info::timed().with_compression(crate::track::Compression::Deflate);
-		let _next = request.accept(compressed);
-		assert!(matches!(held.read_frame().await, Err(Error::MalformedTrack)));
-		drop(group);
-	}
-
-	/// `create_track` with the info a queued renewal's reader holds fulfils it, so the reader
-	/// reads on.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn create_track_fulfils_a_renewal_with_the_same_info() {
-		let producer = Info::new().produce();
-		let _dynamic = producer.requests();
-		let consumer = producer.consume();
-		let track = producer.create_track("video", crate::track::Info::timed()).unwrap();
-		let mut reader = consumer.track("video").unwrap().subscribe(None).await.unwrap();
-		drop(track);
-
-		let next = producer.create_track("video", crate::track::Info::timed()).unwrap();
-		next.append_next().unwrap().finish().unwrap();
-		assert_eq!(reader.recv_group().await.unwrap().unwrap().start, 0);
-	}
-
-	/// `create_track` wakes a renewed track's reader once the broadcast unlocks, so an inline
-	/// executor can look the broadcast up again from the wake.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn create_track_wakes_a_renewed_reader_after_unlocking() {
-		struct Reenter {
-			consumer: Consumer,
-			woken: std::sync::atomic::AtomicBool,
-		}
-		impl std::task::Wake for Reenter {
-			fn wake(self: Arc<Self>) {
-				let _ = self.consumer.track("other");
-				self.woken.store(true, std::sync::atomic::Ordering::SeqCst);
-			}
-		}
-
-		let producer = Info::new().produce();
-		let _dynamic = producer.requests();
-		let consumer = producer.consume();
-		let track = producer.create_track("video", crate::track::Info::timed()).unwrap();
-		let mut reader = consumer.track("video").unwrap().subscribe(None).await.unwrap();
-		drop(track);
-
-		let reenter = Arc::new(Reenter {
-			consumer: consumer.clone(),
-			woken: false.into(),
-		});
-		let waiter = kio::Waiter::new(std::task::Waker::from(reenter.clone()));
-		assert!(reader.poll_recv_group(&waiter).is_pending());
-		let _next = producer.create_track("video", crate::track::Info::timed()).unwrap();
-		assert!(reenter.woken.load(std::sync::atomic::Ordering::SeqCst));
-	}
-
-	/// `unique_track` minting a name a consumer already requested fulfils that request, and
-	/// wakes its subscriber only once the broadcast unlocks.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn unique_track_wakes_a_queued_subscriber_after_unlocking() {
-		struct Reenter {
-			consumer: Consumer,
-			woken: std::sync::atomic::AtomicBool,
-		}
-		impl std::task::Wake for Reenter {
-			fn wake(self: Arc<Self>) {
-				let _ = self.consumer.track("other");
-				self.woken.store(true, std::sync::atomic::Ordering::SeqCst);
-			}
-		}
-
-		let producer = Info::new().produce();
-		let _dynamic = producer.requests();
-		let consumer = producer.consume();
-		let pending = consumer.track("0.opus").unwrap().subscribe(None);
-
-		let reenter = Arc::new(Reenter {
-			consumer: consumer.clone(),
-			woken: false.into(),
-		});
-		let waiter = kio::Waiter::new(std::task::Waker::from(reenter.clone()));
-		assert!(pending.poll_ok(&waiter).is_pending());
-		let track = producer.unique_track(".opus", crate::track::Info::timed());
-		assert_eq!(track.name(), "0.opus");
-		assert!(reenter.woken.load(std::sync::atomic::Ordering::SeqCst));
-	}
-
-	/// A reader that joined in the race and holds the group the producer left open reads that
-	/// group's end as superseded, as past a group gone old, then the next producer's group.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn a_joining_reader_moves_past_the_group_a_drop_left_open() {
-		let producer = Info::new().produce();
-		let mut dynamic = producer.requests();
-		let consumer = producer.consume();
-
-		let first = consumer.track("video").unwrap().subscribe(None);
-		let track = dynamic.assert_request().accept(crate::track::Info::timed());
-		drop(first);
-		let mut open = track.append_next().unwrap();
-		open.write_frame(Frame::new(crate::Timestamp::from_millis(0).unwrap(), b"a".as_slice()))
-			.unwrap();
-
-		let mut joined = consumer.track("video").unwrap().subscribe(None).await.unwrap();
-		let mut held = joined.recv_group().await.unwrap().unwrap();
-		assert!(held.read_frame().await.unwrap().is_some());
-		drop((track, open));
-
-		assert!(matches!(
-			held.read_frame().await,
-			Err(Error::Stream(crate::StreamError::Old))
-		));
-		let next = dynamic.assert_request().accept(crate::track::Info::timed());
-		next.append_next().unwrap().finish().unwrap();
-		assert_eq!(joined.recv_group().await.unwrap().unwrap().start, 1);
-	}
-
-	/// A track nobody wants ends cleanly when its producer drops, with no `Dropped` for a
-	/// handle still watching, and a later lookup asks for it afresh.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn an_unwanted_drop_ends_cleanly() {
-		let producer = Info::new().produce();
-		let mut dynamic = producer.requests();
-		let consumer = producer.consume();
-
-		let reader = consumer.track("video").unwrap().subscribe(None);
-		let track = dynamic.assert_request().accept(crate::track::Info::timed());
-		drop(reader.await.unwrap());
-		track.append_next().unwrap().finish().unwrap();
-		let open = track.append_next().unwrap();
-		let demand = track.demand();
-		drop(track);
-
-		assert!(matches!(demand.closed().await, Ok(())));
-		assert!(open.handle().is_aborted(), "nobody can finish the open group");
-		dynamic.assert_no_request();
-		let _again = consumer.track("video").unwrap().subscribe(None);
-		dynamic.assert_request();
-	}
-
-	/// An abandoned track ends as a drop does while nobody wants it: cleanly, and a later lookup
-	/// asks for it afresh. A clone or fill handler still held doesn't keep it open.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn an_unwanted_abandon_ends_cleanly() {
-		let producer = Info::new().produce();
-		let mut dynamic = producer.requests();
-		let consumer = producer.consume();
-
-		let reader = consumer.track("video").unwrap().subscribe(None);
-		let track = dynamic.assert_request().accept(crate::track::Info::timed());
-		drop(reader.await.unwrap());
-		let open = track.append_next().unwrap();
-		let demand = track.demand();
-		let (kept, _fills) = (track.clone(), track.requests());
-		track.abandon();
-
-		assert!(matches!(demand.closed().await, Ok(())));
-		assert!(open.handle().is_aborted(), "nobody can finish the open group");
-		assert!(kept.append_next().is_err(), "the clone can't extend it");
-		dynamic.assert_no_request();
-		let _again = consumer.track("video").unwrap().subscribe(None);
-		dynamic.assert_request();
-	}
-
-	/// Unlike a drop, abandoning a track a reader still wants is never asked for again: the
-	/// reader, and one holding only the open group, read `Dropped`, even while a clone or fill
-	/// handler is still held.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn an_abandoned_track_fails_its_reader_rather_than_renew() {
-		let producer = Info::new().produce();
-		let mut dynamic = producer.requests();
-		let consumer = producer.consume();
-
-		let reader = consumer.track("video").unwrap().subscribe(None);
-		let track = dynamic.assert_request().accept(crate::track::Info::timed());
-		let mut reader = reader.await.unwrap();
-		let mut open = track.append_next().unwrap();
-		open.write_frame(Frame::new(crate::Timestamp::from_millis(0).unwrap(), b"a".as_slice()))
-			.unwrap();
-		let mut held = reader.recv_group().await.unwrap().unwrap();
-		assert!(held.read_frame().await.unwrap().is_some());
-		let demand = track.demand();
-		let (kept, _fills) = (track.clone(), track.requests());
-		track.abandon();
-
-		dynamic.assert_no_request();
-		assert!(matches!(held.read_frame().await, Err(Error::Dropped)));
-		assert!(matches!(reader.recv_group().await, Err(Error::Dropped)));
-		assert!(matches!(demand.closed().await, Err(Error::Dropped)));
-		assert!(kept.append_next().is_err(), "the clone can't extend it");
-	}
-
-	/// A track the producer created follows the same rule: a reader still holding it when it
-	/// drops is served by the broadcast's handler, as a later lookup of the name would be.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn a_created_track_dropped_while_read_is_requested_again() {
-		let producer = Info::new().produce();
-		let mut dynamic = producer.requests();
-		let consumer = producer.consume();
-		let track = producer.create_track("video", crate::track::Info::timed()).unwrap();
-		let mut reader = consumer.track("video").unwrap().subscribe(None).await.unwrap();
-		drop(track);
-
-		let next = dynamic.assert_request().accept(crate::track::Info::timed());
-		next.append_next().unwrap().finish().unwrap();
-		assert_eq!(reader.recv_group().await.unwrap().unwrap().start, 0);
-	}
-
-	/// With no handler to ask, a reader still holding a dropped track reads `Dropped`, as before,
-	/// and so does one holding only the group the producer left open.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn a_drop_nothing_can_request_again_fails_its_reader() {
-		let producer = Info::new().produce();
-		let consumer = producer.consume();
-		let track = producer.create_track("video", crate::track::Info::timed()).unwrap();
-		let mut reader = consumer.track("video").unwrap().subscribe(None).await.unwrap();
-		let mut open = track.append_next().unwrap();
-		open.write_frame(Frame::new(crate::Timestamp::from_millis(0).unwrap(), b"a".as_slice()))
-			.unwrap();
-		let mut held = reader.recv_group().await.unwrap().unwrap();
-		assert!(held.read_frame().await.unwrap().is_some());
-		drop((track, open));
-		assert!(matches!(held.read_frame().await, Err(Error::Dropped)));
-		assert!(matches!(reader.recv_group().await, Err(Error::Dropped)));
-	}
-
-	/// A drop nothing can request again keeps the position its teardown found, so a replacement
-	/// route continues the group the producer left open rather than skip past it.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn a_refused_renewal_resumes_where_the_producer_stopped() {
-		let at = |millis| crate::Timestamp::from_millis(millis).unwrap();
-		let producer = Info::new().produce();
-		let consumer = producer.consume();
-		let track = producer.create_track("video", crate::track::Info::timed()).unwrap();
-		let handle = track.consume();
-		let _reader = consumer.track("video").unwrap().subscribe(None).await.unwrap();
-		let mut open = track.append_next().unwrap();
-		open.write_frame(Frame::new(at(0), b"a".as_slice())).unwrap();
-		open.write_frame(Frame::new(at(1), b"b".as_slice())).unwrap();
-		drop((track, open));
-		assert_eq!(
-			handle.resume_position(),
-			Some(crate::track::Position { group: 0, frame: 2 })
-		);
-	}
-
-	/// A renewal queued for a handler that then refuses it still resumes where the producer
-	/// stopped, though the group it stopped in is gone.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn a_queued_renewal_refused_later_resumes_where_the_producer_stopped() {
-		let at = |millis| crate::Timestamp::from_millis(millis).unwrap();
-		let producer = Info::new().produce();
-		let mut dynamic = producer.requests();
-		let consumer = producer.consume();
-		let track = producer.create_track("video", crate::track::Info::timed()).unwrap();
-		let handle = track.consume();
-		let _reader = consumer.track("video").unwrap().subscribe(None).await.unwrap();
-		let mut open = track.append_next().unwrap();
-		open.write_frame(Frame::new(at(0), b"a".as_slice())).unwrap();
-		open.write_frame(Frame::new(at(1), b"b".as_slice())).unwrap();
-		drop((track, open));
-
-		dynamic.assert_request().reject(Error::Unroutable);
-		assert_eq!(
-			handle.resume_position(),
-			Some(crate::track::Position { group: 0, frame: 2 })
-		);
-	}
-
-	/// A renewal spends the budget its readers' joins refilled, however much its producer then
-	/// writes: dropping that producer while the same reader still reads ends it with `Dropped`
-	/// instead of asking again, so a handler failing each time cannot loop. Another reader joining
-	/// refills the budget for one more renewal.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn a_renewal_is_asked_for_again_only_after_a_reader_joins() {
-		let producer = Info::new().produce();
-		let mut dynamic = producer.requests();
-		let consumer = producer.consume();
-		let track = producer.create_track("video", crate::track::Info::timed()).unwrap();
-		let mut reader = consumer.track("video").unwrap().subscribe(None).await.unwrap();
-		track.append_next().unwrap().finish().unwrap();
-		drop(track);
-
-		let next = dynamic.assert_request().accept(crate::track::Info::timed());
-		next.append_next().unwrap().finish().unwrap();
-		let mut joined = consumer.track("video").unwrap().subscribe(None).await.unwrap();
-		drop(next);
-
-		let last = dynamic.assert_request().accept(crate::track::Info::timed());
-		last.append_next().unwrap().finish().unwrap();
-		drop(last);
-		dynamic.assert_no_request();
-		for reader in [&mut reader, &mut joined] {
-			loop {
-				match reader.recv_group().await {
-					Ok(Some(_)) => continue,
-					result => break assert!(matches!(result, Err(Error::Dropped)), "{:?}", result.err()),
-				}
-			}
-		}
-
-		// A lookup after that asks for the track afresh.
-		let subscribing = subscribe_pending!(consumer, "video");
-		let fresh = dynamic.assert_request().accept(crate::track::Info::timed());
-		let mut reader = subscribing.await.unwrap();
-		fresh.append_next().unwrap().finish().unwrap();
-		assert_eq!(reader.recv_group().await.unwrap().unwrap().start, 0);
-	}
-
-	/// A renewal's producer replaying fewer frames of the group its predecessor left open does
-	/// not move the resume back, before or after it drops.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn a_renewal_replaying_fewer_frames_keeps_the_resume() {
-		let at = |millis| crate::Timestamp::from_millis(millis).unwrap();
-		let producer = Info::new().produce();
-		let mut dynamic = producer.requests();
-		let consumer = producer.consume();
-		let track = producer.create_track("video", crate::track::Info::timed()).unwrap();
-		let handle = track.consume();
-		let _reader = consumer.track("video").unwrap().subscribe(None).await.unwrap();
-		let mut open = track.append_next().unwrap();
-		open.write_frame(Frame::new(at(0), b"a".as_slice())).unwrap();
-		open.write_frame(Frame::new(at(1), b"b".as_slice())).unwrap();
-		drop((track, open));
-
-		let next = dynamic.assert_request().accept(crate::track::Info::timed());
-		let mut again = next.create_empty(crate::group::Info { start: 0 }).unwrap();
-		again.write_frame(Frame::new(at(0), b"a".as_slice())).unwrap();
-		let stopped = Some(crate::track::Position { group: 0, frame: 2 });
-		assert_eq!(handle.resume_position(), stopped);
-		drop((next, again));
-		assert_eq!(handle.resume_position(), stopped);
-	}
-
-	#[test]
-	fn abort_unwanted_accepts_an_already_closed_track_with_consumers() {
-		let producer = Info::new().produce();
-		let consumer = producer.consume();
-		let track = producer.create_track("video", crate::track::Info::timed()).unwrap();
-		let _viewer = consumer.track("video").unwrap().subscribe(None);
-		assert!(track.demand().is_wanted());
-		track.clone().abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
-		assert!(!track.demand().is_wanted());
-		assert!(track.abort_unwanted(Error::Stream(crate::StreamError::Cancel)).is_ok());
-		producer.close();
-	}
-
-	fn recv_datagram(consumer: &mut datagram::Consumer) -> Poll<Result<Option<crate::datagram::Datagram>, Error>> {
-		consumer.poll_recv(&kio::Waiter::noop())
-	}
-
-	fn received(consumer: &mut datagram::Consumer) -> u64 {
-		match recv_datagram(consumer) {
-			Poll::Ready(Ok(Some(datagram))) => datagram.timestamp.value(),
-			other => panic!("expected a datagram, got {other:?}"),
-		}
-	}
-
-	/// A datagram track shares no name with a stream track, and holds its own while live.
-	#[test]
-	fn datagram_tracks_are_a_namespace_apart() {
-		let producer = Info::new().produce();
-		let consumer = producer.consume();
-		let _track = producer.create_track("audio", crate::track::Info::timed()).unwrap();
-		let mut datagrams = producer.create_datagrams("audio", datagram::Info::default()).unwrap();
-		assert!(producer.create_datagrams("audio", datagram::Info::default()).is_none());
-
-		let mut reader = consumer.datagrams("audio").unwrap();
-		datagrams
-			.write(crate::datagram::Datagram::new(crate::Timestamp::unscaled(0), "x"))
-			.unwrap();
-		assert_eq!(received(&mut reader), 0);
-
-		// Once it ends, the name is free again, and a reader no longer joins it.
-		datagrams.finish();
-		assert!(matches!(recv_datagram(&mut reader), Poll::Ready(Ok(None))));
-		assert!(matches!(
-			consumer.datagrams("audio"),
-			Err(Error::Stream(crate::StreamError::NotFound))
-		));
-		producer.create_datagrams("audio", datagram::Info::default()).unwrap();
-	}
-
-	/// A datagram track nothing publishes is asked of a handler, once however many readers
-	/// want it, and the handler's answer reaches them all.
-	#[test]
-	fn a_datagram_request_resolves_with_its_answer() {
-		let producer = Info::new().produce();
-		let consumer = producer.consume();
-		assert!(matches!(
-			consumer.datagrams("audio"),
-			Err(Error::Stream(crate::StreamError::NotFound))
-		));
-
-		let mut handler = producer.requests().datagrams();
-		let requested = |handler: &mut DatagramRequests| handler.poll_requested(&kio::Waiter::noop());
-		let mut first = consumer.datagrams("audio").unwrap();
-		let mut second = consumer.datagrams("audio").unwrap();
-		assert!(first.poll_info(&kio::Waiter::noop()).is_pending());
-		let Poll::Ready(Ok(request)) = requested(&mut handler) else {
-			panic!("expected a request");
-		};
-		assert!(requested(&mut handler).is_pending(), "the readers share one request");
-		assert_eq!(request.name(), "audio");
-
-		let info = datagram::Info::default().with_priority(2);
-		let mut served = request.accept(info);
-		assert!(matches!(second.poll_info(&kio::Waiter::noop()), Poll::Ready(Ok(got)) if got == info));
-		served
-			.write(crate::datagram::Datagram::new(crate::Timestamp::unscaled(0), "x"))
-			.unwrap();
-		assert_eq!(received(&mut first), 0);
-		assert_eq!(received(&mut second), 0);
-
-		let mut refused = consumer.datagrams("video").unwrap();
-		let Poll::Ready(Ok(request)) = requested(&mut handler) else {
-			panic!("expected a request");
-		};
-		request.reject(Error::Stream(crate::StreamError::NotFound));
-		assert!(matches!(
-			recv_datagram(&mut refused),
-			Poll::Ready(Err(Error::Stream(crate::StreamError::NotFound)))
-		));
-	}
-
-	/// Creating a datagram track serves the readers already asking for it, before any
-	/// handler takes their request.
-	#[test]
-	fn create_datagrams_fulfills_a_queued_request() {
-		let producer = Info::new().produce();
-		let mut handler = producer.requests().datagrams();
-		let mut reader = producer.consume().datagrams("audio").unwrap();
-
-		let info = datagram::Info::default().with_priority(2);
-		let mut datagrams = producer.create_datagrams("audio", info).unwrap();
-		assert!(matches!(reader.poll_info(&kio::Waiter::noop()), Poll::Ready(Ok(got)) if got == info));
-		datagrams
-			.write(crate::datagram::Datagram::new(crate::Timestamp::unscaled(0), "x"))
-			.unwrap();
-		assert_eq!(received(&mut reader), 0);
-		assert!(handler.poll_requested(&kio::Waiter::noop()).is_pending());
-	}
-
-	/// Closing the broadcast refuses its queued datagram requests and every later one, and
-	/// ends its handlers.
-	#[test]
-	fn close_refuses_datagram_requests() {
-		let producer = Info::new().produce();
-		let mut handler = producer.requests().datagrams();
-		let consumer = producer.consume();
-		let mut queued = consumer.datagrams("audio").unwrap();
-
-		producer.close();
-		assert!(matches!(
-			recv_datagram(&mut queued),
-			Poll::Ready(Err(Error::Unroutable))
-		));
-		assert!(matches!(consumer.datagrams("audio"), Err(Error::Unroutable)));
-		assert!(matches!(
-			handler.poll_requested(&kio::Waiter::noop()),
-			Poll::Ready(Err(Error::Closed))
-		));
-	}
-
-	/// A request whose readers all left is withdrawn, so a handler that never polls holds
-	/// only the requests someone still waits for.
-	#[test]
-	fn a_datagram_request_nobody_waits_for_is_withdrawn() {
-		let producer = Info::new().produce();
-		let _handler = producer.requests().datagrams();
-		let consumer = producer.consume();
-		for name in ["a", "b", "c", "d"] {
-			let left = consumer.datagrams(name).unwrap();
-			drop(left);
-		}
-		let mut waiting = consumer.datagrams("e").unwrap();
-		assert_eq!(producer.state.lock().datagram_requests.len(), 1);
-		assert!(recv_datagram(&mut waiting).is_pending());
-		// A withdrawn name is asked for afresh.
-		let _again = consumer.datagrams("a").unwrap();
-		assert_eq!(producer.state.lock().datagram_requests.len(), 2);
-	}
-
-	/// Losing the last datagram handler drops the requests it never took, and readers find
-	/// nothing to ask after.
-	#[test]
-	fn dropping_the_datagram_handler_drops_its_queue() {
-		let producer = Info::new().produce();
-		let handler = producer.requests().datagrams();
-		let consumer = producer.consume();
-		let mut queued = consumer.datagrams("audio").unwrap();
-
-		drop(handler.clone());
-		assert!(recv_datagram(&mut queued).is_pending(), "a clone still handles it");
-		drop(handler);
-		assert!(matches!(recv_datagram(&mut queued), Poll::Ready(Err(Error::Dropped))));
-		assert!(matches!(
-			consumer.datagrams("audio"),
-			Err(Error::Stream(crate::StreamError::NotFound))
-		));
-	}
-}
+mod test;

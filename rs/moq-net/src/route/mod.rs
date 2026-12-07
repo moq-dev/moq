@@ -147,10 +147,6 @@ pub(crate) struct Event<A, K = Id> {
 	pub claim: Path,
 	pub kind: Kind,
 	pub item: A,
-	/// How many times this node forgot this claim, by collecting or retiring
-	/// it, before this event: fixtures excuse a stale replay only after one.
-	#[cfg(test)]
-	pub forgot: u32,
 }
 
 /// A refused input.

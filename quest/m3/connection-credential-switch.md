@@ -1,14 +1,14 @@
-# [M] A JS connection switches sessions without a gap when its credential changes
+# [M] A connection switches sessions without a gap when its credential changes
 
 ## Goal
 
-When a `@moq/net` connection's credential changes and the live session
-cannot carry it in band, the client establishes the session on the new
-credential before it closes the old one, so a room participant's broadcasts
-stay announced throughout, as a second client observes.
-Viewers' subscriptions on lite-06 may stay pinned to the old session's route,
-so closing it may still end them; whether they carry over is for the
-reproduction to measure, not a promise of this quest.
+When a connection's credential changes (a `tokens` Signal in `@moq/net`, the
+`Tokens` a `moq_tokio::Connection` presents) and the live session cannot
+carry it in band, the connection hands over through
+[`handover()`](/quest/m3/session-handover.md), establishing the session on
+the new credential before it closes the old one, so a room participant's
+broadcasts stay announced throughout, as a second client observes, and
+viewers' subscriptions carry over as the handover guarantees.
 
 ## Plan
 
@@ -25,20 +25,29 @@ other tabs for about 0.6s on each renewal. In-band renewal works only on
 `moq-lite-07-wip`, which the client takes only when asked and that pin's relay
 refuses.
 
-- Reproduce first as a `js/net` connection test: a credential replaced on a
+- Reproduce first as a connection test in each language: a credential replaced on a
   lite-06 session leaves a window with no established session.
-- Recommended fix: treat a credential the live session cannot carry like a
-  GOAWAY handover. Dial a successor with the new credential and drain the old
-  session only once the successor is established, reusing the predecessor
-  drain in `js/net/src/connection/` (see `migrate.test.ts` and
-  `reload.test.ts`). Replace the credential before the old token expires, so
-  the relay never closes the old session first.
+- Decided 2026-12-05 (maintainer, `/quest-plan` of
+  [the session handover](/quest/m3/session-handover.md)): ✅ the switch calls the
+  same path as the public `handover()`, which that quest builds, so a `tokens`
+  caller never decides itself whether the session carries the credential
+  (rejected: leaving `tokens` callers to call `handover()` themselves, which
+  makes them branch on the version and `urlAuth`). Mind the pitfalls found
+  while planning it: do not present the replacement on AUTH where the
+  session cannot carry it (or the `Unsupported` verdict in
+  `js/net/src/connection/tokens.ts` and `rs/moq-net/src/auth/tokens.rs` ends
+  `answered()`), and do not hand over on the internal `tokens` write a
+  `Dials` dial makes (`reload.ts`, `auth/tokens.rs`). Replace the credential
+  before the old token expires, so the relay never closes the old session
+  first.
 - Keep in-band renewal as the path whenever the session carries it; this is
   the fallback when it cannot, by version or because the token rides the URL
-  (`urlAuth`, which needs a redial even on lite-07). Once
-  [the session credential quest](/quest/m3/ietf-session-credential.md) lands,
-  moq-transport renews in band too, by carrying the new credential on its next
-  request, leaving this fallback to lite-05/06 and `urlAuth`.
+  (`urlAuth`, which needs a redial even on lite-07). moq-transport renews in
+  band too ([moq-dev/moq#10865](https://github.com/moq-dev/moq/pull/10865)),
+  carrying the new credential on its next request and a REQUEST_UPDATE on each
+  live subscription and SUBSCRIBE_NAMESPACE, leaving this fallback to
+  lite-05/06, `urlAuth`, and a moq-transport session with no live subscribe-side
+  request to carry it, such as a publish-only or FETCH-only one.
 - Verify from a second client that the broadcast stays announced through the
   handover.
 
@@ -48,4 +57,8 @@ blip, but not your own broadcast as others see it.
 [Rust tokens carry the credential in the URL](/quest/m4/tokens-url-auth.md) is
 the Rust side of replacing a credential on redial.
 
-Public API: none expected. Wire: none.
+Public API: none beyond the handover's. Wire: none.
+
+## Required
+
+- [Session handover](/quest/m3/session-handover.md) - the `handover()` path this calls

@@ -12,9 +12,10 @@ use rand_pcg::Pcg32;
 
 use crate::bbr3::max_filter::MaxFilter;
 use crate::pacer::{Pacer, Rate};
-use crate::rate::{Sample, Sampler};
+use crate::rate::Sample;
 use crate::{
-    Ack, BASE_DATAGRAM_SIZE, Ce, Controller, Factory, Init, Loss, Lost, Metrics, Packet, Sent,
+    Ack, BASE_DATAGRAM_SIZE, Ce, Controller, Delivery, Factory, Init, Loss, Lost, Metrics, Packet,
+    Sent,
 };
 use crate::{Duration, Instant};
 
@@ -197,10 +198,10 @@ pub(crate) struct Bbr3 {
     /// equivalent to C.InitialCwnd: The initial congestion window set by the transport protocol
     /// implementation for the connection at initialization time.
     initial_cwnd: u64,
-    /// equivalent to the C rate-sampling fields: C.delivered, C.delivered_time,
-    /// C.first_send_time, C.app_limited, and C.lost.
+    /// equivalent to C.delivered as of the last ACK, which alone counts deliveries, so the steps
+    /// after it (losses and CE marks included) read it without the transport's [`Delivery`].
     /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-4.1.1>
-    rate: Sampler,
+    delivered: u64,
     /// equivalent to C.inflight: The connection's best estimate of the number of bytes outstanding
     /// in the network. This includes the number of bytes that have been sent and have not been
     /// acknowledged or marked as lost since their last transmission (e.g. "pipe" from RFC6675
@@ -571,7 +572,7 @@ impl Bbr3 {
         Self {
             smss,
             initial_cwnd,
-            rate: Sampler::default(),
+            delivered: 0,
             inflight: 0,
             is_cwnd_limited: false,
             cwnd_limited_this_round: false,
@@ -688,6 +689,7 @@ impl Bbr3 {
         newly_acked: u64,
         app_limited: bool,
         now: Instant,
+        delivery: &mut Delivery,
     ) {
         self.update_latest_delivery_signals();
         self.update_congestion_signals(prior_delivered, app_limited, now);
@@ -697,7 +699,7 @@ impl Bbr3 {
         self.check_drain_done(now);
         self.update_probe_bw_cycle_phase(newly_acked, now);
         self.update_min_rtt(now);
-        self.check_probe_rtt(now);
+        self.check_probe_rtt(now, delivery);
         self.advance_latest_delivery_signals();
         self.bound_bw_for_model();
     }
@@ -713,7 +715,7 @@ impl Bbr3 {
             self.inflight_latest = Ord::max(self.inflight_latest, rate_sample.delivered);
 
             if rate_sample.prior_delivered >= self.loss_round_delivered {
-                self.loss_round_delivered = self.rate.delivered();
+                self.loss_round_delivered = self.delivered;
                 self.loss_round_start = true;
             }
         }
@@ -1282,7 +1284,7 @@ impl Bbr3 {
     }
 
     /// equivalent to BBRCheckProbeRTT <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.4.3>
-    fn check_probe_rtt(&mut self, now: Instant) {
+    fn check_probe_rtt(&mut self, now: Instant, delivery: &mut Delivery) {
         if self.state != BbrState::ProbeRtt && self.min_rtt_expired && !self.idle_restart {
             // A probe cut short here still owes its max-bw window advance, which the draft never
             // pays: the round ending its feedback finishes inside ProbeRTT, and the round after
@@ -1301,7 +1303,7 @@ impl Bbr3 {
             self.start_round();
         }
         if self.state == BbrState::ProbeRtt {
-            self.handle_probe_rtt(now);
+            self.handle_probe_rtt(now, delivery);
         }
         if let Some(rate_sample) = self.rs
             && rate_sample.delivered > 0
@@ -1311,10 +1313,10 @@ impl Bbr3 {
     }
 
     /// equivalent to BBRHandleProbeRTT <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.4.3>
-    fn handle_probe_rtt(&mut self, now: Instant) {
+    fn handle_probe_rtt(&mut self, now: Instant, delivery: &mut Delivery) {
         // Packets sent at the reduced ProbeRTT window do not measure the path's capacity, whether
         // or not inflight fills that window, so this skips the starvation check's cwnd guard.
-        self.rate.mark_app_limited(self.inflight);
+        delivery.mark_app_limited(self.inflight);
         if self.probe_rtt_done_stamp.is_none() && self.inflight <= self.probe_rtt_cwnd() {
             self.probe_rtt_done_stamp =
                 Some(now.checked_add(self.probe_rtt_duration).unwrap_or(now));
@@ -1399,9 +1401,10 @@ impl Bbr3 {
         self.probe_up_acked_per_inc = Ord::max(self.cwnd / growth_this_round, self.smss);
     }
 
-    /// equivalent to BBRHandleRestartFromIdle <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.4.1>
-    fn handle_restart_from_idle(&mut self, now: Instant) {
-        if self.inflight == 0 && self.rate.is_app_limited() {
+    /// equivalent to BBRHandleRestartFromIdle, given C.app_limited as `app_limited`
+    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.4.1>
+    fn handle_restart_from_idle(&mut self, now: Instant, app_limited: bool) {
+        if self.inflight == 0 && app_limited {
             self.idle_restart = true;
             // A new epoch: bytes delivered before the idle gap are not aggregation of the burst
             // after it, and the window they lift would feed them back.
@@ -1474,7 +1477,7 @@ impl Bbr3 {
         self.update_max_inflight();
         if self.full_bw_reached {
             self.cwnd = Ord::min(self.cwnd + newly_acked, self.max_inflight);
-        } else if self.cwnd < self.max_inflight || self.rate.delivered() < self.initial_cwnd {
+        } else if self.cwnd < self.max_inflight || self.delivered < self.initial_cwnd {
             self.cwnd += newly_acked;
         }
         self.cwnd = Ord::max(self.cwnd, self.min_pipe_cwnd);
@@ -1622,8 +1625,10 @@ impl Bbr3 {
     }
 
     /// equivalent to BBRHandleLostPacket <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.5.10.2>
-    fn process_lost_packet(&mut self, lost: &Lost, now: Instant) {
-        self.rate.on_lost(lost.bytes);
+    ///
+    /// `lost_total` is C.lost counting this packet and the ones before it in its loss, as the
+    /// draft counts each packet before handling it.
+    fn process_lost_packet(&mut self, lost: &Lost, now: Instant, lost_total: u64) {
         self.enter_recovery(now, lost.sent);
         self.note_loss();
         if !self.check_probe_loss {
@@ -1631,7 +1636,8 @@ impl Bbr3 {
         }
         // Loss has no delivery-rate observation. Only its own flight and app-limit labels
         // participate in the congestion check; the ACK sample stays untouched.
-        let mut rate_sample = Sample::lost(lost.packet, self.rate.lost_since(lost.packet));
+        let mut rate_sample =
+            Sample::lost(lost.packet, lost_total.saturating_sub(lost.packet.lost));
         if Self::inflight_too_high(rate_sample) {
             rate_sample.tx_in_flight = Self::inflight_at_loss(rate_sample, lost.bytes.into());
             self.handle_inflight_too_high(now, Some(rate_sample));
@@ -1653,7 +1659,7 @@ impl Bbr3 {
     /// does for loss, and denies a skip of the next ProbeRTT.
     fn start_congestion_round(&mut self) {
         if !self.loss_in_round && !self.ce_in_round {
-            self.loss_round_delivered = self.rate.delivered();
+            self.loss_round_delivered = self.delivered;
             if let Some(marks) = &mut self.loss_marks {
                 marks.loss_round = true;
             }
@@ -1812,7 +1818,7 @@ impl Bbr3 {
 
     /// equivalent to BBRStartRound <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.5.1>
     fn start_round(&mut self) {
-        self.next_round_delivered = self.rate.delivered();
+        self.next_round_delivered = self.delivered;
         if let Some(marks) = &mut self.loss_marks {
             marks.round = true;
         }
@@ -1903,7 +1909,7 @@ impl Bbr3 {
             BbrState::Startup | BbrState::Drain | BbrState::ProbeRtt => return,
         }
         self.bound_bw_for_model();
-        self.delay_round_delivered = self.rate.delivered();
+        self.delay_round_delivered = self.delivered;
     }
 
     /// Raises `bw_delay` to what Startup and ProbeBW_UP deliver without the queue growing: a
@@ -1924,17 +1930,15 @@ impl Bbr3 {
 }
 
 impl Controller for Bbr3 {
-    /// equivalent to BBROnTransmit and OnPacketSent: checks for a restart from idle, then takes
-    /// the packet's delivery snapshot.
+    /// equivalent to BBROnTransmit: checks for a restart from idle. The packet's stamp carries
+    /// C.app_limited as it stood, since stamping never changes it.
     /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.2.2>
-    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-4.1.2.2-4>
-    fn on_sent(&mut self, sent: Sent) -> Packet {
+    fn on_sent(&mut self, sent: Sent, packet: &mut Packet) {
         // The restart check reads C.inflight from before this packet.
         self.inflight = sent.in_flight.saturating_sub(sent.bytes.into());
-        self.handle_restart_from_idle(sent.now);
+        self.handle_restart_from_idle(sent.now, packet.is_app_limited);
         self.inflight = sent.in_flight;
         self.pacer.on_transmit(sent.bytes);
-        self.rate.on_sent(sent)
     }
 
     /// Feeds C.is_cwnd_limited, which the transport provides.
@@ -1946,11 +1950,11 @@ impl Controller for Bbr3 {
     /// equivalent to CheckIfApplicationLimited <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-4.1.2.4>
     ///
     /// A full window means the connection is window-limited, not starved, so it marks nothing.
-    fn on_app_limited(&mut self, in_flight: u64) {
+    fn on_app_limited(&mut self, in_flight: u64, delivery: &mut Delivery) {
         if in_flight >= self.cwnd {
             return;
         }
-        self.rate.mark_app_limited(in_flight);
+        delivery.mark_app_limited(in_flight);
         self.probe_rtt_skip_app_limited = true;
     }
 
@@ -1963,16 +1967,16 @@ impl Controller for Bbr3 {
     /// data filled. ProbeBW_UP leaves duplicates non-application-limited: its exit needs their
     /// plateau. As in [`Controller::on_app_limited`], a full window marks nothing; ProbeRTT's
     /// skip is left to the transport's own report.
-    fn on_probe_filled(&mut self, in_flight: u64) {
+    fn on_probe_filled(&mut self, in_flight: u64, delivery: &mut Delivery) {
         if self.state == BbrState::Startup && in_flight < self.cwnd {
-            self.rate.mark_app_limited(in_flight);
+            delivery.mark_app_limited(in_flight);
         }
     }
 
     /// equivalent to UpdateRateSample, GenerateRateSample, BBRUpdateModelAndState, and
     /// BBRUpdateControlParameters
     /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.2.3>
-    fn on_ack(&mut self, ack: Ack<'_>) {
+    fn on_ack(&mut self, ack: Ack<'_>, delivery: &mut Delivery) {
         // equivalent to RS.newly_acked. It is passed to the ACK's model steps rather than kept in
         // `rs`, so no later `set_cwnd` counts it again.
         let newly_acked = ack.packets.iter().map(|acked| u64::from(acked.bytes)).sum();
@@ -1983,13 +1987,19 @@ impl Controller for Bbr3 {
         self.inflight = ack.in_flight;
         // An ACK that delivered no packet has no sample, and a finished one is never folded
         // twice.
-        self.ack_rs = self.rate.on_ack(&ack, self.min_rtt);
+        // The transport's report starts an application-limited phase, which a skip needs.
+        if ack.app_limited {
+            delivery.mark_app_limited(ack.in_flight);
+            self.probe_rtt_skip_app_limited = true;
+        }
+        self.ack_rs = Sample::from_ack(delivery, &ack, self.min_rtt);
+        self.delivered = delivery.delivered();
         // Linux marks an ACK's losses after counting its deliveries, so the rounds they start
         // count those too: the ACK that revealed them never also ends them.
         if let Some(marks) = self.loss_marks.take()
             && marks.at == ack.now
         {
-            let delivered = self.rate.delivered();
+            let delivered = self.delivered;
             if marks.round {
                 self.next_round_delivered = delivered;
             }
@@ -1997,13 +2007,15 @@ impl Controller for Bbr3 {
                 self.loss_round_delivered = delivered;
             }
         }
-        // The sampler marks C.app_limited from the transport's report, which a skip needs
-        if ack.app_limited && self.rate.is_app_limited() {
-            self.probe_rtt_skip_app_limited = true;
-        }
         if let Some(rs) = self.ack_rs {
             self.rs = Some(rs);
-            self.update_model_and_state(rs.prior_delivered, newly_acked, ack.app_limited, ack.now);
+            self.update_model_and_state(
+                rs.prior_delivered,
+                newly_acked,
+                ack.app_limited,
+                ack.now,
+                delivery,
+            );
         }
         // The ACK that ends a loss round acknowledges the first packet sent after that round's
         // first loss, which is also what ends the recovery that loss began. The model steps
@@ -2029,7 +2041,7 @@ impl Controller for Bbr3 {
     /// collapses the window to the minimum, here BBR.MinPipeCwnd.
     /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.2.4>
     /// <https://datatracker.ietf.org/doc/html/rfc9002#section-7.6.2>
-    fn on_loss(&mut self, loss: Loss<'_>) {
+    fn on_loss(&mut self, loss: Loss<'_>, delivery: &Delivery) {
         // C.inflight excludes lost bytes, and the next ACK may come after the next send.
         self.inflight = loss.in_flight;
         self.loss_marks = Some(LossMarks {
@@ -2037,8 +2049,12 @@ impl Controller for Bbr3 {
             round: false,
             loss_round: false,
         });
+        // The accounting counted the whole loss; each packet sees C.lost as of its own turn.
+        let batch: u64 = loss.packets.iter().map(|lost| u64::from(lost.bytes)).sum();
+        let mut lost_total = delivery.lost().saturating_sub(batch);
         for lost in loss.packets {
-            self.process_lost_packet(lost, loss.now);
+            lost_total += u64::from(lost.bytes);
+            self.process_lost_packet(lost, loss.now, lost_total);
         }
         // No ACK may follow a loss timer, and a loss that ends ProbeBW_UP drops its gains.
         self.update_control_parameters(0);
@@ -2319,6 +2335,8 @@ mod test {
     #[derive(Debug, Clone)]
     struct Driver {
         bbr: Bbr3,
+        /// The path's delivery counters, which the transport keeps beside the controller.
+        delivery: Delivery,
         /// The packets in flight, by number.
         sent: BTreeMap<u64, Acked>,
         /// The packets the ACK being built acknowledges.
@@ -2335,6 +2353,7 @@ mod test {
             };
             Self {
                 bbr: Bbr3::new(config, init),
+                delivery: Delivery::default(),
                 sent: BTreeMap::new(),
                 acked: Vec::new(),
             }
@@ -2342,11 +2361,13 @@ mod test {
 
         /// Send packet `pn`, counting it in flight on top of what BBR last heard.
         fn send(&mut self, now: Instant, bytes: u16, pn: u64) {
-            let packet = self.bbr.on_sent(Sent {
+            let sent = Sent {
                 now,
                 bytes,
                 in_flight: self.bbr.inflight + u64::from(bytes),
-            });
+            };
+            let mut packet = self.delivery.on_sent(sent);
+            self.bbr.on_sent(sent, &mut packet);
             let acked = Acked {
                 sent: now,
                 bytes,
@@ -2384,13 +2405,35 @@ mod test {
         /// Deliver the ACK built since the last one.
         fn end_acks(&mut self, now: Instant, in_flight: u64, app_limited: bool) {
             let packets = std::mem::take(&mut self.acked);
-            self.bbr.on_ack(Ack {
+            self.on_ack(Ack {
                 now,
                 packets: &packets,
                 in_flight,
                 app_limited,
                 rtt: Duration::from_millis(10),
             });
+        }
+
+        /// Count an ACK in the path's counters, then hand it to BBR, as the transport does.
+        fn on_ack(&mut self, ack: Ack<'_>) {
+            self.delivery.on_ack(&ack);
+            self.bbr.on_ack(ack, &mut self.delivery);
+        }
+
+        /// Count a loss in the path's counters, then hand it to BBR, as the transport does.
+        fn on_loss(&mut self, loss: Loss<'_>) {
+            self.delivery.on_loss(&loss);
+            self.bbr.on_loss(loss, &self.delivery);
+        }
+
+        /// Report an empty transmit poll with `in_flight` bytes outstanding.
+        fn on_app_limited(&mut self, in_flight: u64) {
+            self.bbr.on_app_limited(in_flight, &mut self.delivery);
+        }
+
+        /// Report a transmit poll the bandwidth probe filled with `in_flight` bytes outstanding.
+        fn on_probe_filled(&mut self, in_flight: u64) {
+            self.bbr.on_probe_filled(in_flight, &mut self.delivery);
         }
 
         /// Declare packet `pn` lost on its own.
@@ -2401,10 +2444,11 @@ mod test {
                 bytes,
                 packet: acked.packet,
             };
-            self.bbr.on_loss(Loss {
+            let in_flight = self.bbr.inflight.saturating_sub(bytes.into());
+            self.on_loss(Loss {
                 now,
                 packets: &[lost],
-                in_flight: self.bbr.inflight.saturating_sub(bytes.into()),
+                in_flight,
                 persistent: false,
             });
         }
@@ -2910,7 +2954,7 @@ mod test {
                     // Emulate MarkConnectionAppLimited. `on_ack` only stamps the marker
                     // when the caller reports app-limited, so drive it here as a genuinely
                     // app-limited quinn connection would.
-                    bbr.bbr.rate.mark_app_limited(bbr.bbr.inflight);
+                    bbr.delivery.mark_app_limited(bbr.bbr.inflight);
                     pn += 1;
                 }
                 next_frame_ns += FRAME_NS;
@@ -3350,7 +3394,7 @@ mod test {
     fn loss_between_acks_preserves_ack_sample() {
         let mut sim = Sim::new(Config::default(), 1200, 1_250_000.0, 100 * MS);
         sim.send(0, 10);
-        sim.bbr.rate.app_limited = 1;
+        sim.bbr.delivery.app_limited = 1;
         sim.send(MS, 1);
         sim.ack(100 * MS, [0], false);
         let ack = sim.bbr.rs.unwrap();
@@ -3499,7 +3543,7 @@ mod test {
                 if app_limited_phase {
                     // Emulate MarkConnectionAppLimited so the next packet is stamped
                     // app-limited at send time. Same shape as A.2.
-                    bbr.bbr.rate.mark_app_limited(bbr.bbr.inflight);
+                    bbr.delivery.mark_app_limited(bbr.bbr.inflight);
                 }
 
                 // pace the next send at BBR's chosen pacing rate
@@ -3588,7 +3632,7 @@ mod test {
             *inflight += u64::from(MSS);
             // An application-limited sender, so only loss can end Startup
             let held = bbr.bbr.inflight;
-            bbr.bbr.rate.mark_app_limited(held);
+            bbr.delivery.mark_app_limited(held);
         };
 
         // An application-limited warmup, a round each 10ms
@@ -3744,7 +3788,7 @@ mod test {
                 // Emulate MarkConnectionAppLimited before the send, so this packet is
                 // stamped app-limited at send time: the app is limited from the very
                 // first packet on. Same shape as A.2/A.6.
-                bbr.bbr.rate.mark_app_limited(bbr.bbr.inflight);
+                bbr.delivery.mark_app_limited(bbr.bbr.inflight);
 
                 bbr.send(at(send_ns), MSS as u16, pn);
                 inflight += MSS;
@@ -4421,7 +4465,7 @@ mod test {
         // re-probe becomes due. Nothing is in flight, so no BBR callbacks fire; time just
         // advances. With no data to send during the gap, the connection is app-limited.
         now_ns = idle_start_ns + MIN_RTT_FILTER_LEN.as_nanos() as u64 + 2 * RTT_NS;
-        bbr.bbr.rate.mark_app_limited(bbr.bbr.inflight);
+        bbr.delivery.mark_app_limited(bbr.bbr.inflight);
         assert!(
             now_ns - idle_start_ns >= MIN_RTT_FILTER_LEN.as_nanos() as u64,
             "idle gap must exceed MinRTTFilterLen (10 s)"
@@ -6667,7 +6711,7 @@ mod test {
 
                 // Emulate MarkConnectionAppLimited so the next packet is stamped
                 // app-limited at send time (same shape as A.7).
-                bbr.bbr.rate.mark_app_limited(bbr.bbr.inflight);
+                bbr.delivery.mark_app_limited(bbr.bbr.inflight);
 
                 // pace the next send at BBR's chosen pacing rate
                 let pacing = bbr.pacing_rate.max(1.0);
@@ -6954,7 +6998,10 @@ mod test {
                             let inflight_prev =
                                 u64::from(lost.tx_in_flight).saturating_sub(MSS) as f64;
                             let lost_prev =
-                                bbr.rate.lost.saturating_sub(lost.lost).saturating_sub(MSS) as f64;
+                                bbr.delivery
+                                    .lost
+                                    .saturating_sub(lost.lost)
+                                    .saturating_sub(MSS) as f64;
                             let prefix =
                                 (LOSS_THRESH * inflight_prev - lost_prev) / (1.0 - LOSS_THRESH);
                             let txif = (inflight_prev + prefix) as u64;
@@ -7182,7 +7229,7 @@ mod test {
                 if app_limited_phase {
                     // Emulate MarkConnectionAppLimited so the next packet is stamped
                     // app-limited at send time. Same shape as A.2/A.6.
-                    bbr.bbr.rate.mark_app_limited(bbr.bbr.inflight);
+                    bbr.delivery.mark_app_limited(bbr.bbr.inflight);
                 }
 
                 // pace the next send at BBR's chosen pacing rate
@@ -7348,7 +7395,7 @@ mod test {
         // A 10 MB/s maximum whose filter window has passed.
         sim.bbr.max_bw = 10_000_000.0;
         // The application ran dry before packet 0.
-        sim.bbr.rate.app_limited = 1;
+        sim.bbr.delivery.app_limited = 1;
 
         sim.send(0, 1);
         sim.ack(10 * MS, [0], false);
@@ -7530,7 +7577,7 @@ mod test {
         let mut sim = scripted();
         sim.send(0, sim.bbr.cwnd.div_ceil(1200));
         sim.starve();
-        assert_eq!(sim.bbr.rate.app_limited, 0);
+        assert_eq!(sim.bbr.delivery.app_limited, 0);
     }
 
     /// Starvation with data in flight marks only packets sent after it, and the limited phase
@@ -7540,18 +7587,18 @@ mod test {
         let mut sim = scripted();
         sim.send(0, 3);
         sim.starve();
-        assert_eq!(sim.bbr.rate.app_limited, 3600);
+        assert_eq!(sim.bbr.delivery.app_limited, 3600);
 
         // A backlog then holds the sender back, so the ACKs are not app-limited.
         sim.send(2 * MS, 2);
         sim.ack(10 * MS, [0, 1], false);
         assert!(!sim.bbr.rs.unwrap().is_app_limited);
-        assert_eq!(sim.bbr.rate.app_limited, 3600);
+        assert_eq!(sim.bbr.delivery.app_limited, 3600);
 
         // Packet 4 is the batch's newest, so its label is the sample's.
         sim.ack(12 * MS, [2, 3, 4], false);
         assert!(sim.bbr.rs.unwrap().is_app_limited);
-        assert_eq!(sim.bbr.rate.app_limited, 0);
+        assert_eq!(sim.bbr.delivery.app_limited, 0);
     }
 
     /// The Startup pacing rate a 12 KB initial window takes from its first measured RTT.
@@ -7705,7 +7752,7 @@ mod test {
         let mut sim = probed();
         sim.bbr.start_probe_bw_up();
         sim.fill_probe();
-        assert!(!sim.bbr.rate.is_app_limited());
+        assert!(!sim.bbr.delivery.is_app_limited());
     }
 
     /// Run a round each 20ms that sends `count` packets, doubling each round, whose ACKs arrive
@@ -8017,7 +8064,7 @@ mod test {
 
         // One more round delivers past the protected interval, then 480 KB/s is a real sample.
         sim.round(now, 4, 10 * MS);
-        assert_eq!(sim.bbr.rate.app_limited, 0);
+        assert_eq!(sim.bbr.delivery.app_limited, 0);
         sim.round(now + 10 * MS, 4, 10 * MS);
         assert!(!sim.bbr.rs.unwrap().is_app_limited);
         assert_eq!(sim.bbr.max_bw, 480_000.0);
@@ -8555,7 +8602,7 @@ mod test {
         assert!(marked.bbr.window() * 2 < control.bbr.window());
         assert!(marked.bbr.pacing_rate * 2.0 < control.bbr.pacing_rate);
         // A mark is not a loss.
-        assert_eq!(marked.bbr.rate.lost, 0);
+        assert_eq!(marked.bbr.delivery.lost, 0);
         assert_eq!(marked.bbr.loss_events_in_round, 0);
     }
 
@@ -8787,7 +8834,7 @@ mod test {
         sim.lose(15 * MS, first);
         sim.ack_ce(20 * MS, first + 1..sim.pn);
         assert_ne!(sim.bbr.state, BbrState::Startup);
-        assert_eq!(sim.bbr.rate.lost, PACKET as u64);
+        assert_eq!(sim.bbr.delivery.lost, PACKET as u64);
         let (window, bound) = (sim.bbr.window(), sim.bbr.inflight_longterm);
 
         sim.bbr.on_spurious_loss();
@@ -8803,7 +8850,7 @@ mod test {
 
     /// Runs `sim` until `until_ns`, returning the bytes delivered meanwhile.
     fn run_until(sim: &mut Sim, until_ns: u64) -> u64 {
-        let start = sim.bbr.rate.delivered;
+        let start = sim.bbr.delivery.delivered;
         sim.run(
             10_000_000,
             |_| ControlFlow::Continue(()),
@@ -8812,7 +8859,7 @@ mod test {
                 false => ControlFlow::Continue(()),
             },
         );
-        sim.bbr.rate.delivered - start
+        sim.bbr.delivery.delivered - start
     }
 
     /// A bottleneck that marks CE above 5ms of queue, a quarter of the RTT, holds a shorter

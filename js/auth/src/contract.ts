@@ -9,6 +9,7 @@
 
 import { Prefix } from "@moq/net/prefix";
 import * as z from "zod/mini";
+import * as Path from "./path.ts";
 import {
 	paths,
 	UnixSecondsSchema,
@@ -31,6 +32,21 @@ const PathSchema = z.string().check(
 		},
 		{ message: "invalid path" },
 	),
+);
+
+// A refusal's root, attribution only: read normalized, and as absent when no path can spell it, so
+// a server copying a legacy token's root never costs the reason, as `moq_auth::Refusal` reads it.
+const RefusalRootSchema = z.pipe(
+	z.string(),
+	z.transform((root): string | undefined => {
+		const normalized = Path.normalize(root);
+		try {
+			Path.validate(normalized);
+			return normalized;
+		} catch {
+			return undefined;
+		}
+	}),
 );
 
 // A relay renders the tier as a metrics label; empty is the default tier.
@@ -206,7 +222,7 @@ export const RequestSchema = z.discriminatedUnion("event", [
 		event: z.literal("end"),
 		/** The attached credential that ended; absent when the connection did. */
 		auth: z.optional(z.string()),
-		/** Why it closed: `dropped`, `expired`, `refused`, `invalid`, `narrowed`, `shutdown`, `reconnect`, or the session's own classification. */
+		/** Why it closed: `dropped`, `expired`, `refused`, `forbidden` (a re-check found the credential no longer reaching this path), `invalid`, `narrowed`, `shutdown`, `reconnect`, or the session's own classification. */
 		reason: z.string(),
 		/** How long it was admitted, in seconds. */
 		duration: z.number().check(z.nonnegative()),
@@ -297,8 +313,8 @@ function linked<T extends { link?: Link; peer?: boolean }>({ link, peer, ...rest
 export const RefusalSchema = z.object({
 	/** Unknown reason strings read as `refused`. */
 	reason: z.pipe(z.string(), z.catch(z.enum(["refused", "forbidden", "expired", "malformed"]), "refused")),
-	/** A root named by a verified credential, never an unverified request path. */
-	root: z.optional(PathSchema),
+	/** A root named by a verified credential, never an unverified request path; read normalized, absent when no path can spell it. */
+	root: z.optional(RefusalRootSchema),
 	/** The tier resolved by the decider, as in a grant; absent uses the default tier. */
 	tier: z.optional(TierSchema),
 });

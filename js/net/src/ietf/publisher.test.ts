@@ -1,4 +1,4 @@
-import { expect, onTestFinished, spyOn, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Once, Signal } from "@moq/signals";
@@ -36,7 +36,7 @@ import { SubscribeRefused, toRequestCode } from "./error.ts";
 import { FetchHeader } from "./fetch.ts";
 import * as Filter from "./filter.ts";
 import { framed, unframed } from "./message.test-util.ts";
-import { decodeGroupGap, decodeObjectProperties, Frame, Group as GroupMessage } from "./object.ts";
+import { decodeObjectProperties, Frame, Group as GroupMessage } from "./object.ts";
 import { Parameters } from "./parameters.ts";
 import { toWire } from "./priority.ts";
 import { PublishDone, PublishDoneStatus } from "./publish.ts";
@@ -343,39 +343,6 @@ test("TRACK_STATUS outside the grant is refused on every draft", async () => {
 		grant.set(nothing());
 		await task;
 		expect(await refusalCode(narrowed.wire(), version)).toBe(unauthorized);
-
-		await requests.return?.();
-		origin.close();
-	}
-});
-
-// Nothing answers a SUBSCRIBE while its broadcast resolves, yet the request stream is still
-// read: a second GOAWAY then closes the session at once, not once an answer goes out.
-test("a second GOAWAY on an unanswered SUBSCRIBE closes the session", async () => {
-	for (const version of [Version.DRAFT_18, Version.DRAFT_20, Version.DRAFT_22, Version.DRAFT_23]) {
-		const pair = createMockTransportPair(ALPNS[version]);
-		const session = new NativeSession(pair.server, version, true);
-		const { pub, origin } = publisher(pair.server, { session });
-		const requests = origin.claim(Path.from("room")).requested();
-
-		const held = requestStream(version);
-		const task = pub.runSubscribe(
-			new Subscribe({
-				requestId: 0n,
-				trackNamespace: Path.from("room"),
-				trackName: "video",
-				subscriberPriority: 0,
-			}),
-			held.stream,
-		);
-		expect((await requests.next()).value?.path).toBe(Path.from("room"));
-		// GOAWAY with no new session and no timeout, twice.
-		held.send(Uint8Array.of(0x10, 0, 2, 0, 0, 0x10, 0, 2, 0, 0));
-
-		const closed = await pair.server.closed;
-		expect(closed.closeCode).toBe(SessionCode.ProtocolViolation);
-		await task;
-		expect(held.written).toEqual([]);
 
 		await requests.return?.();
 		origin.close();
@@ -2333,7 +2300,7 @@ test("subscription completion sends PUBLISH_DONE on every supported draft", asyn
 
 			expect(await client.reader.u53()).toBe(SubscribeOk.id);
 			await SubscribeOk.decode(client.reader, version);
-			if (abort) track.abort(abort);
+			if (abort) hooks.abortTrack(track, abort);
 			else {
 				track.finish();
 				track.close();
@@ -2400,6 +2367,8 @@ const ALPNS: Record<IetfVersion, string> = {
 	[Version.DRAFT_22]: ALPN.DRAFT_22,
 	[Version.DRAFT_23]: ALPN.DRAFT_23,
 };
+/** Every draft, labelled by its ALPN, for behavior that must not depend on the draft. */
+const EVERY_DRAFT = IETF_VERSIONS.map((version) => [ALPNS[version], version] as const);
 
 /**
  * A publisher serving one broadcast over `version` (draft-22 unless a test says otherwise),
@@ -2512,7 +2481,10 @@ async function readGroup(stream: ReadableStream<Uint8Array> | Reader): Promise<S
 		first = false;
 		if (header.flags.hasExtensions) {
 			const properties = await reader.read(await reader.u53());
-			const gap = new Cursor(properties, reader.version).exact(properties.byteLength, decodeGroupGap);
+			const gap = new Cursor(properties, reader.version).exact(
+				properties.byteLength,
+				decodeObjectProperties,
+			).groupGap;
 			if (gap !== undefined) gaps.set(id, gap);
 		}
 		const size = await reader.u53();
@@ -3070,7 +3042,7 @@ test("LARGEST_OBJECT is the live edge", async () => {
 	}
 });
 
-/** INCLUDE_PROPERTIES=0 opts the response out of Track Properties; draft-23 Object IDs stay timestamps either way. */
+/** INCLUDE_PROPERTIES=0 opts the response out of Track Properties; Object IDs stay timestamps either way. */
 test.each([
 	[ALPN.DRAFT_20, Version.DRAFT_20],
 	[ALPN.DRAFT_22, Version.DRAFT_22],
@@ -3099,11 +3071,11 @@ test.each([
 		const served = await nextUni(fx.uni);
 		const reader = new Reader(served, undefined, version);
 		const header = await GroupMessage.decode(reader, version);
-		const expectsTimedIds = version === Version.DRAFT_23;
-		expect(header.flags.hasExtensions).toBe(expectsTimedIds);
+		// A timed track's groups carry properties for TIMESTAMP_TIE on every draft.
+		expect(header.flags.hasExtensions).toBe(true);
 
 		await reader.u53(); // object id delta
-		if (expectsTimedIds) expect(await reader.u53()).toBe(0); // empty properties block
+		expect(await reader.u53()).toBe(0); // empty properties block
 		expect(await reader.read(await reader.u53())).toEqual(new TextEncoder().encode("0.0"));
 
 		fx.close();
@@ -4167,7 +4139,7 @@ test("a resume looks its datagram track up again once its stream track aborted",
 	};
 	try {
 		await forward(2n, false);
-		track.abort(new Error("gone"));
+		hooks.abortTrack(track, new Error("gone"));
 		// Only an abort evicts a track; its release settles asynchronously.
 		await Promise.resolve();
 		await forward(4n, true);
@@ -4461,30 +4433,6 @@ test("a counted answer names the NAMESPACEs that follow it", async () => {
 		origin.close();
 	}
 });
-
-/** ACTIVE_COUNT only answers SUBSCRIBE_NAMESPACE, so one on any other REQUEST_OK is a violation. */
-test.each([0, Number.MAX_SAFE_INTEGER + 2])(
-	"an ACTIVE_COUNT of %p answering a PUBLISH_NAMESPACE closes the session",
-	async (count) => {
-		const pair = createMockTransportPair(ALPN.DRAFT_18);
-		const { pub, origin } = publisher(pair.server, { activeCount: true });
-		const warn = spyOn(console, "warn").mockImplementation(() => void 0);
-		onTestFinished(() => warn.mockRestore());
-		void pub.runPublishNamespaces();
-		publish(origin, Path.from("a"));
-
-		const stream = await nextStream(pair.client);
-		expect(await readPublishNamespace(stream)).toBe(Path.from("a"));
-		const parameters = new Parameters();
-		parameters.activeCount = count;
-		await stream.writer.u53(RequestOk.id);
-		await new RequestOk({ parameters }).encode(stream.writer, VERSION);
-
-		const closed = await pair.server.closed;
-		expect(closed.closeCode).toBe(new ProtocolViolation("").code);
-		origin.close();
-	},
-);
 
 test("draft-22: a range update replaces the live subscription bounds", async () => {
 	const fx = fixture();
@@ -4847,52 +4795,6 @@ test("draft-22: cancellation resets a fill whose FIN is unacknowledged", async (
 	}
 });
 
-// A fill of a group still open ends at Largest Object, so a failure of a later frame upstream,
-// while its FIN waits on an acknowledgement, is outside what it served and leaves it whole.
-test("draft-22: a later frame failing leaves a fill whose FIN is unacknowledged", async () => {
-	const fx = fixture();
-	const finished = Promise.withResolvers<void>();
-	let reset = false;
-	const unacknowledged = new WritableStream<Uint8Array>({
-		start(controller) {
-			controller.signal.addEventListener("abort", () => {
-				reset = true;
-			});
-		},
-		close() {
-			finished.resolve();
-			return new Promise<void>(() => {});
-		},
-	});
-	spyOn(fx.pair.server, "createUnidirectionalStream").mockImplementationOnce(async () => unacknowledged);
-	const track = defined(fx.broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
-	const group = hooks.appendNext(track);
-	group.writeFrame({ payload: new TextEncoder().encode("0.0"), timestamp: Timestamp.fromMillis(0) });
-	const { client } = await runSubscribe(
-		fx,
-		new Subscribe({
-			requestId: 0n,
-			trackNamespace: Path.from("test"),
-			trackName: "video",
-			subscriberPriority: 0,
-			filter: { kind: "absolute", startGroup: 10n, startObject: 0n },
-			fill: { filter: { kind: "relative", groups: 1n }, rangeFilters: false },
-		}),
-	);
-	try {
-		await finished.promise;
-		hooks.abortGroup(group, new Error("upstream failed"));
-		// A task turn drains every microtask the failure schedules.
-		await yieldNow();
-		expect(reset).toBe(false);
-	} finally {
-		client.close();
-		track.finish();
-		track.close();
-		fx.close();
-	}
-});
-
 // A fill whose FIN waits on an acknowledgement resets once its group goes stale under the
 // subscription's budget, as the Rust fill does, rather than hold the connection for stale bytes.
 // Routed through an identity, the fill reads a resume reader whose own timeline stays empty, so
@@ -4980,55 +4882,6 @@ test("draft-22: a SUBSCRIBE's fill reads the cache at the converted subscriber p
 		track.finish();
 		track.close();
 		fx.close();
-	}
-});
-
-test("draft-22: an update's fill reads the cache at the converted subscriber priority", async () => {
-	for (const [wire, model] of [
-		[100, 27],
-		[191, -64],
-	]) {
-		const fx = fixture();
-		const parked = Promise.withResolvers<void>();
-		const stalled = new WritableStream<Uint8Array>({
-			write() {
-				parked.resolve();
-				return new Promise<void>(() => {});
-			},
-		});
-		const track = defined(fx.broadcast.createTrack("video", { timescale: Timescale.MILLI }));
-		writeGroup(track, 1);
-		const { client } = await runSubscribe(
-			fx,
-			new Subscribe({
-				requestId: 0n,
-				trackNamespace: Path.from("test"),
-				trackName: "video",
-				subscriberPriority: wire,
-				filter: { kind: "absolute", startGroup: 10n, startObject: 0n },
-			}),
-		);
-		try {
-			expect(topPolicy(track.subscription.peek())?.priority).toBe(model);
-			spyOn(fx.pair.server, "createUnidirectionalStream").mockImplementationOnce(async () => stalled);
-			const parameters = new Parameters();
-			parameters.fillParameters = Filter.encodeFill(
-				{ filter: { kind: "unfiltered" }, groupOrder: "ascending", rangeFilters: false },
-				fx.version,
-			);
-			await client.writer.u53(SubscribeUpdate.id);
-			await new SubscribeUpdate({ requestId: 2n, parameters }).encode(client.writer, fx.version);
-			expect(await client.reader.u53()).toBe(RequestOk.id);
-			await RequestOk.decode(client.reader, fx.version);
-			// The fill is parked writing its header, so the fork it reads through is still live.
-			await parked.promise;
-			expect(topPolicy(track.subscription.peek())?.priority, `wire ${wire}`).toBe(model);
-		} finally {
-			client.close();
-			track.finish();
-			track.close();
-			fx.close();
-		}
 	}
 });
 
@@ -5394,114 +5247,124 @@ test("a max age is never sent as MAX_CACHE_DURATION", () => {
 	expect(properties.maxCacheDuration).toBeUndefined();
 });
 
-test("draft-23: TRACK_STATUS reports sparse objectLargest whether or not properties are wanted", async () => {
-	const version = Version.DRAFT_23;
-	for (const propertiesWanted of [true, false]) {
-		const pair = createMockTransportPair(ALPNS[version]);
-		const session = new NativeSession(pair.server, version, true);
-		const { pub, origin } = publisher(pair.server, { session });
-		const broadcast = publish(origin, Path.from("room"));
-		const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
-		const group = hooks.createEmpty(track, 1000n);
-		group.writeFrame({ payload: new Uint8Array([1]), timestamp: Timestamp.fromMillis(1000) });
-		group.writeFrame({ payload: new Uint8Array([2]), timestamp: Timestamp.fromMillis(1033) });
+test.each(EVERY_DRAFT)(
+	"%s: TRACK_STATUS reports sparse objectLargest whether or not properties are wanted",
+	async (_alpn, version) => {
+		for (const propertiesWanted of [true, false]) {
+			const pair = createMockTransportPair(ALPNS[version]);
+			const session = new NativeSession(pair.server, version, true);
+			const { pub, origin } = publisher(pair.server, { session });
+			const broadcast = publish(origin, Path.from("room"));
+			const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
+			const group = hooks.createEmpty(track, 1000n);
+			group.writeFrame({ payload: new Uint8Array([1]), timestamp: Timestamp.fromMillis(1000) });
+			group.writeFrame({ payload: new Uint8Array([2]), timestamp: Timestamp.fromMillis(1033) });
 
-		const { stream, wire } = requestStream(version);
-		await pub.runTrackStatusRequest(trackStatus("room", propertiesWanted), stream);
-		const r = wire();
-		expect(await r.u53()).toBe(TrackStatusOk.id);
-		const ok = await TrackStatusOk.decode(r, version);
-		expect(ok.largest).toEqual({ groupId: 1000n, objectId: 33n });
-		origin.close();
-	}
-});
+			const { stream, wire } = requestStream(version);
+			await pub.runTrackStatusRequest(trackStatus("room", propertiesWanted), stream);
+			const r = wire();
+			expect(await r.u53()).toBe(TrackStatusOk.id);
+			const ok = await TrackStatusOk.decode(r, version);
+			expect(ok.largest).toEqual({ groupId: 1000n, objectId: 33n });
+			origin.close();
+		}
+	},
+);
 
-test("draft-23: bounded filter does not emit END_OF_TRACK from an excluded or truncated group", async () => {
-	const version = Version.DRAFT_23;
-	const fx = fixture(version);
-	const track = defined(fx.broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
-	const { client } = await runSubscribe(
-		fx,
-		new Subscribe({
-			requestId: 7n,
-			trackNamespace: Path.from("test"),
-			trackName: "video",
-			subscriberPriority: 0,
-			filter: { kind: "absolute", startGroup: 1000n, startObject: 0n, endGroup: 1000n, endObject: 10n },
-		}),
-	);
-	try {
-		const group = hooks.createEmpty(track, 1000n);
-		group.writeFrame({ payload: new TextEncoder().encode("f0"), timestamp: Timestamp.fromMillis(1000) });
-		group.writeFrame({ payload: new TextEncoder().encode("f1"), timestamp: Timestamp.fromMillis(1033) });
-		group.finish();
-		track.finish();
+test.each(EVERY_DRAFT)(
+	"%s: bounded filter does not emit END_OF_TRACK from an excluded or truncated group",
+	async (_alpn, version) => {
+		const fx = fixture(version);
+		const track = defined(fx.broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+		const { client } = await runSubscribe(
+			fx,
+			new Subscribe({
+				requestId: 7n,
+				trackNamespace: Path.from("test"),
+				trackName: "video",
+				subscriberPriority: 0,
+				filter: { kind: "absolute", startGroup: 1000n, startObject: 0n, endGroup: 1000n, endObject: 10n },
+			}),
+		);
+		try {
+			const group = hooks.createEmpty(track, 1000n);
+			group.writeFrame({ payload: new TextEncoder().encode("f0"), timestamp: Timestamp.fromMillis(1000) });
+			group.writeFrame({ payload: new TextEncoder().encode("f1"), timestamp: Timestamp.fromMillis(1033) });
+			group.finish();
+			track.finish();
 
-		const stream = await nextUni(fx.uni);
-		const reader = new Reader(stream, undefined, version);
-		const header = await GroupMessage.decode(reader, version);
-		expect(header.groupId).toBe(1000n);
-		const idDelta = await reader.u53();
-		expect(idDelta).toBe(0);
-		expect(await reader.u53()).toBe(0); // extensions len
-		expect(new TextDecoder().decode(await reader.read(await reader.u53()))).toBe("f0");
-		// Capped at endObject=10: stream closes right after f0 with no END_OF_TRACK status.
-		expect(await reader.done()).toBe(true);
-	} finally {
-		fx.close();
-		client.close();
-	}
-});
+			const stream = await nextUni(fx.uni);
+			const reader = new Reader(stream, undefined, version);
+			const header = await GroupMessage.decode(reader, version);
+			expect(header.groupId).toBe(1000n);
+			const idDelta = await reader.u53();
+			expect(idDelta).toBe(0);
+			expect(await reader.u53()).toBe(0); // extensions len
+			expect(new TextDecoder().decode(await reader.read(await reader.u53()))).toBe("f0");
+			// Capped at endObject=10: stream closes right after f0 with no END_OF_TRACK status.
+			expect(await reader.done()).toBe(true);
+		} finally {
+			fx.close();
+			client.close();
+		}
+	},
+);
 
 // Each Object ID is its frame's timestamp offset from the group start, computed in order from frame
 // 0: a tie takes one past the previous ID and says how far past in TIMESTAMP_TIE. Mirrors the Rust
 // `TimedIds`.
-test("draft-23: a group stream numbers tied frames past each other with TIMESTAMP_TIE", async () => {
-	const version = Version.DRAFT_23;
-	const fx = fixture(version);
-	const track = defined(fx.broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
-	const { client } = await runSubscribe(
-		fx,
-		new Subscribe({ requestId: 7n, trackNamespace: Path.from("test"), trackName: "video", subscriberPriority: 0 }),
-	);
-	try {
-		const group = hooks.createEmpty(track, 1000n);
-		for (const [ms, payload] of [
-			[1000, "f0"],
-			[1033, "f1"],
-			[1033, "f2"],
-			[1100, "f3"],
-		] as const)
-			group.writeFrame({ payload: new TextEncoder().encode(payload), timestamp: Timestamp.fromMillis(ms) });
-		group.finish();
+test.each(EVERY_DRAFT)(
+	"%s: a group stream numbers tied frames past each other with TIMESTAMP_TIE",
+	async (_alpn, version) => {
+		const fx = fixture(version);
+		const track = defined(fx.broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+		const { client } = await runSubscribe(
+			fx,
+			new Subscribe({
+				requestId: 7n,
+				trackNamespace: Path.from("test"),
+				trackName: "video",
+				subscriberPriority: 0,
+			}),
+		);
+		try {
+			const group = hooks.createEmpty(track, 1000n);
+			for (const [ms, payload] of [
+				[1000, "f0"],
+				[1033, "f1"],
+				[1033, "f2"],
+				[1100, "f3"],
+			] as const)
+				group.writeFrame({ payload: new TextEncoder().encode(payload), timestamp: Timestamp.fromMillis(ms) });
+			group.finish();
 
-		const reader = new Reader(await nextUni(fx.uni), undefined, version);
-		expect((await GroupMessage.decode(reader, version)).groupId).toBe(1000n);
-		const objects: { id: number; tie?: bigint; payload: string }[] = [];
-		let id = -1;
-		for (let i = 0; i < 4; i++) {
-			id += (await reader.u53()) + 1;
-			const properties = await reader.read(await reader.u53());
-			const { tie } = new Cursor(properties, version).exact(properties.byteLength, decodeObjectProperties);
-			const payload = new TextDecoder().decode(await reader.read(await reader.u53()));
-			objects.push(tie === undefined ? { id, payload } : { id, tie, payload });
+			const reader = new Reader(await nextUni(fx.uni), undefined, version);
+			expect((await GroupMessage.decode(reader, version)).groupId).toBe(1000n);
+			const objects: { id: number; tie?: bigint; payload: string }[] = [];
+			let id = -1;
+			for (let i = 0; i < 4; i++) {
+				id += (await reader.u53()) + 1;
+				const properties = await reader.read(await reader.u53());
+				const { tie } = new Cursor(properties, version).exact(properties.byteLength, decodeObjectProperties);
+				const payload = new TextDecoder().decode(await reader.read(await reader.u53()));
+				objects.push(tie === undefined ? { id, payload } : { id, tie, payload });
+			}
+			expect(objects).toEqual([
+				{ id: 0, payload: "f0" },
+				{ id: 33, payload: "f1" },
+				{ id: 34, tie: 1n, payload: "f2" },
+				{ id: 100, payload: "f3" },
+			]);
+		} finally {
+			fx.close();
+			client.close();
 		}
-		expect(objects).toEqual([
-			{ id: 0, payload: "f0" },
-			{ id: 33, payload: "f1" },
-			{ id: 34, tie: 1n, payload: "f2" },
-			{ id: 100, payload: "f3" },
-		]);
-	} finally {
-		fx.close();
-		client.close();
-	}
-});
+	},
+);
 
 // A copy that never held frame 0 can't prove the Object IDs its frames take, so it serves none
 // rather than guessing. Mirrors the Rust `TimedIds::at` refusing with Unsupported.
-test("draft-23: a group without its first frame is not served", async () => {
-	const version = Version.DRAFT_23;
+test.each(EVERY_DRAFT)("%s: a group without its first frame is not served", async (_alpn, version) => {
 	const fx = fixture(version);
 	const track = defined(fx.broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
 	const { client } = await runSubscribe(
@@ -5526,10 +5389,9 @@ test("draft-23: a group without its first frame is not served", async () => {
  * A timed stream starting past Object 0 still starts at frame 0 when frame 0's ID reaches the start,
  * whether frame 0 is written before the stream opens or after.
  */
-test.each([false, true])(
-	"draft-23: a timed filter past Object 0 that reaches frame 0 sets FIRST_OBJECT (late %p)",
-	async (late) => {
-		const version = Version.DRAFT_23;
+test.each(EVERY_DRAFT.flatMap(([alpn, version]) => [false, true].map((late) => [alpn, version, late] as const)))(
+	"%s: a timed filter past Object 0 that reaches frame 0 sets FIRST_OBJECT (late %p)",
+	async (_alpn, version, late) => {
 		const fx = fixture(version);
 		const track = defined(fx.broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
 		const group = hooks.createEmpty(track, 1000n);
@@ -5565,40 +5427,42 @@ test.each([false, true])(
 	},
 );
 
-test("draft-23: standalone END_OF_TRACK translates final frame ordinal to sparse wire Object ID", async () => {
-	const version = Version.DRAFT_23;
-	const fx = fixture(version);
-	const track = defined(fx.broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
-	const { client } = await runSubscribe(
-		fx,
-		new Subscribe({
-			requestId: 7n,
-			trackNamespace: Path.from("test"),
-			trackName: "video",
-			subscriberPriority: 0,
-		}),
-	);
-	try {
-		const group = hooks.createEmpty(track, 1000n);
-		group.writeFrame({ payload: new TextEncoder().encode("f0"), timestamp: Timestamp.fromMillis(1000) });
-		group.writeFrame({ payload: new TextEncoder().encode("f1"), timestamp: Timestamp.fromMillis(1033) });
-		group.finish();
-		// Drain the group stream before finishing the track so END_OF_TRACK goes standalone.
-		const groupStream = await nextUni(fx.uni);
-		await readGroup(groupStream);
+test.each(EVERY_DRAFT)(
+	"%s: standalone END_OF_TRACK translates final frame ordinal to sparse wire Object ID",
+	async (_alpn, version) => {
+		const fx = fixture(version);
+		const track = defined(fx.broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+		const { client } = await runSubscribe(
+			fx,
+			new Subscribe({
+				requestId: 7n,
+				trackNamespace: Path.from("test"),
+				trackName: "video",
+				subscriberPriority: 0,
+			}),
+		);
+		try {
+			const group = hooks.createEmpty(track, 1000n);
+			group.writeFrame({ payload: new TextEncoder().encode("f0"), timestamp: Timestamp.fromMillis(1000) });
+			group.writeFrame({ payload: new TextEncoder().encode("f1"), timestamp: Timestamp.fromMillis(1033) });
+			group.finish();
+			// Drain the group stream before finishing the track so END_OF_TRACK goes standalone.
+			const groupStream = await nextUni(fx.uni);
+			await readGroup(groupStream);
 
-		track.finishAt({ group: 1000n, frame: 2 });
-		const endStream = await nextUni(fx.uni);
-		const reader = new Reader(endStream, undefined, version);
-		const header = await GroupMessage.decode(reader, version);
-		expect(header.groupId).toBe(1000n);
-		// Frame 0 -> oid 0, frame 1 -> oid 33 => END_OF_TRACK at wire Object ID 34 (not ordinal 2).
-		expect(await reader.u53()).toBe(34);
-		expect(await reader.u53()).toBe(0);
-		expect(await reader.u53()).toBe(0x04);
-		expect(await reader.done()).toBe(true);
-	} finally {
-		fx.close();
-		client.close();
-	}
-});
+			track.finishAt({ group: 1000n, frame: 2 });
+			const endStream = await nextUni(fx.uni);
+			const reader = new Reader(endStream, undefined, version);
+			const header = await GroupMessage.decode(reader, version);
+			expect(header.groupId).toBe(1000n);
+			// Frame 0 -> oid 0, frame 1 -> oid 33 => END_OF_TRACK at wire Object ID 34 (not ordinal 2).
+			expect(await reader.u53()).toBe(34);
+			expect(await reader.u53()).toBe(0);
+			expect(await reader.u53()).toBe(0x04);
+			expect(await reader.done()).toBe(true);
+		} finally {
+			fx.close();
+			client.close();
+		}
+	},
+);

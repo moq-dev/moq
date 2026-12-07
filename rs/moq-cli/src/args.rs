@@ -206,6 +206,7 @@ impl Invocation {
 	pub fn dial_only(&self, command: &str, allow: &[&str]) -> anyhow::Result<()> {
 		let dials = |flag: &&&usage_rs::Flag<'_>| {
 			owns::<moq_tokio::connect::Config>(flag)
+				|| owns::<moq_tokio::connect::Target>(flag)
 				|| owns::<moq_tokio::quic::Config>(flag)
 				|| allow
 					.iter()
@@ -417,6 +418,22 @@ impl Invocation {
 					anyhow::bail!("a video elementary stream has no audio; remove {flag}");
 				}
 			}
+			if let Some(stdout) = export.sink.container()
+				&& matches!(
+					stdout.format,
+					SubscribeFormat::H264 | SubscribeFormat::H265 | SubscribeFormat::Flv
+				) {
+				anyhow::ensure!(
+					export.select.text_name.is_none(),
+					"video elementary streams and FLV carry no text; remove --text-name"
+				);
+			}
+			if let Some(stdout) = export.sink.container()
+				&& matches!(stdout.format, SubscribeFormat::Vtt | SubscribeFormat::Subrip)
+				&& let Some(flag) = export.select.media_flag()
+			{
+				anyhow::bail!("a text sidecar has no video or audio; remove {flag}");
+			}
 			if let Some(sink) = export.sink.ignores_selection()
 				&& let Some(flag) = export.select.flag()
 			{
@@ -493,7 +510,11 @@ pub struct MoqSide {
 	#[usage(long = "name", hide = true)]
 	name: Option<String>,
 
-	/// MoQ client config (`--connect`, `--connect-bind`, `--connect-tls-*`, ...).
+	/// The peer to dial (`--connect`, `--connect-token`).
+	#[usage(flatten)]
+	pub target: moq_tokio::connect::Target,
+
+	/// How to dial it, and the template cluster dials share (`--connect-bind`, `--connect-tls-*`, ...).
 	#[usage(flatten)]
 	pub client: moq_tokio::connect::Config,
 
@@ -526,7 +547,8 @@ pub struct MoqSide {
 impl MoqSide {
 	/// Every released spelling this invocation used, across all three sections.
 	fn deprecated(&self) -> moq_tokio::cli::Deprecated {
-		let mut found = self.client.deprecated();
+		let mut found = self.target.deprecated();
+		found.extend(self.client.deprecated());
 		found.extend(self.quic.deprecated());
 		found.extend(self.server.deprecated());
 		found.extend(self.cluster.deprecated());
@@ -583,13 +605,13 @@ impl MoqSide {
 	/// `devices` is exempt.
 	pub fn validate(&self) -> anyhow::Result<()> {
 		anyhow::ensure!(
-			self.client.url.is_some() || self.serves() || self.cluster_dials(),
+			self.target.url.is_some() || self.serves() || self.cluster_dials(),
 			"a MoQ side is required: pass --connect <url> to dial a relay, a --listen option to self-host, --cluster-lan to mesh over the LAN, or --cluster-connect to join a cluster"
 		);
 		// The `--connect` client and the cluster's WAN dials each bind
 		// `--connect-bind` for QUIC, so a fixed port would collide halfway through startup.
 		anyhow::ensure!(
-			!(self.client.url.is_some()
+			!(self.target.url.is_some()
 				&& self.cluster_dials()
 				&& self.client.bind.is_some_and(|bind| bind.port() != 0)),
 			"--connect-bind with a fixed port cannot serve both --connect and --cluster-connect / --cluster-api-url, which each bind it: use port 0, or drop --connect (unset MOQ_CONNECT if it supplies the URL)"
@@ -1063,7 +1085,9 @@ impl Export {
 			ExportSink::Mkv(args) => found.extend(args.container.deprecated()),
 			ExportSink::Ts(args) => found.extend(args.deprecated()),
 			ExportSink::Flv(args) => found.extend(args.deprecated()),
-			ExportSink::H264(args) | ExportSink::H265(args) => found.extend(args.deprecated()),
+			ExportSink::H264(args) | ExportSink::H265(args) | ExportSink::Vtt(args) | ExportSink::Subrip(args) => {
+				found.extend(args.deprecated())
+			}
 			ExportSink::Rtmp(rtmp) => found.extend(rtmp.deprecated()),
 			ExportSink::Hls(hls) => found.extend(hls.deprecated()),
 			ExportSink::Rtc(_) => found.flag("export rtc", None, "export webrtc"),
@@ -1091,6 +1115,10 @@ pub enum ExportSink {
 	H264(Container),
 	/// H.265 Annex-B elementary stream to stdout.
 	H265(Container),
+	/// One text rendition as a WebVTT file to stdout.
+	Vtt(Container),
+	/// One text rendition as a SubRip (`.srt`) file to stdout.
+	Subrip(Container),
 	/// Serve HLS / LL-HLS and DASH over HTTP.
 	Hls(crate::hls::ExportArgs),
 	/// RTMP: push to a remote (`--connect`) or serve plays (`--listen`).
@@ -1116,7 +1144,14 @@ impl ExportSink {
 	/// The sink's name when it doesn't apply selection, so the selection flags would be ignored.
 	fn ignores_selection(&self) -> Option<&'static str> {
 		Some(match self {
-			Self::Fmp4(_) | Self::Mp4(_) | Self::Mkv(_) | Self::Flv(_) | Self::H264(_) | Self::H265(_) => return None,
+			Self::Fmp4(_)
+			| Self::Mp4(_)
+			| Self::Mkv(_)
+			| Self::Flv(_)
+			| Self::H264(_)
+			| Self::H265(_)
+			| Self::Vtt(_)
+			| Self::Subrip(_) => return None,
 			Self::Ts(_) => "ts",
 			Self::Hls(_) => "hls",
 			Self::Rtmp(_) => "rtmp",
@@ -1194,6 +1229,8 @@ impl ExportSink {
 			Self::Flv(args) => buffered(SubscribeFormat::Flv, args),
 			Self::H264(args) => container(SubscribeFormat::H264, args),
 			Self::H265(args) => container(SubscribeFormat::H265, args),
+			Self::Vtt(args) => container(SubscribeFormat::Vtt, args),
+			Self::Subrip(args) => container(SubscribeFormat::Subrip, args),
 			_ => return None,
 		})
 	}
@@ -1317,8 +1354,8 @@ pub struct Transport {
 	/// Defaults to the multiplex rate the catalog recorded from a constant-rate
 	/// source (`mpegts.muxRate`), plus 60,160 b/s (a packet every 25 ms slot) for
 	/// the export's own clock and framing, and below 50 ms of `--delay` at least two
-	/// AAC frames a slot; without either the output is unpadded. A rate given here is
-	/// used as is.
+	/// AAC frames a slot. Use 0 to leave the output unpadded, even with a catalog rate.
+	/// Padded rates must be greater than 60,160 b/s and at most 1,000,000,000 b/s.
 	#[usage(long)]
 	pub mux_rate: Option<u64>,
 
@@ -1720,6 +1757,18 @@ mod tests {
 			let selection = export.select.selection(None);
 			assert!(selection.has_video());
 			assert!(selection.has_audio());
+		}
+	}
+
+	/// `--text-name` is refused by the sinks that carry no text, rather than ignored.
+	#[test]
+	fn text_name_needs_a_sink_with_text() {
+		for sink in ["h264", "h265", "flv"] {
+			let flags = ["--text-name", "captions", sink];
+			assert!(export(&flags).unwrap().validate().is_err(), "{flags:?} must be refused");
+		}
+		for sink in ["fmp4", "mkv", "vtt", "subrip"] {
+			export(&["--text-name", "captions", sink]).unwrap().validate().unwrap();
 		}
 	}
 
@@ -2373,7 +2422,7 @@ mod tests {
 
 		// The globals are read once, from the first chunk, and shared by every stage.
 		assert_eq!(
-			cli.moq.client.url.as_ref().map(ToString::to_string).as_deref(),
+			cli.moq.target.url.as_ref().map(ToString::to_string).as_deref(),
 			Some("http://localhost:4444/event")
 		);
 
@@ -2726,7 +2775,7 @@ mod tests {
 
 		let ambient = Invocation::try_parse_from(["moq", "auth", "generate"]).expect("parse");
 		assert!(
-			ambient.moq.client.url.is_some(),
+			ambient.moq.target.url.is_some(),
 			"the resolved side should still pick the variable up"
 		);
 		assert!(

@@ -26,28 +26,32 @@ static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 #[global_allocator]
 static ALLOCATOR: Counter = Counter;
 
-// Counting only. Every call forwards to the system allocator unchanged.
+// SAFETY: Counting only. Every call forwards to the system allocator unchanged.
 unsafe impl GlobalAlloc for Counter {
 	unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
 		LIVE.fetch_add(layout.size() as isize, Ordering::Relaxed);
 		ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+		// SAFETY: Forwarding the caller's GlobalAlloc contract to System.
 		unsafe { System.alloc(layout) }
 	}
 
 	unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
 		LIVE.fetch_add(layout.size() as isize, Ordering::Relaxed);
 		ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+		// SAFETY: Forwarding the caller's GlobalAlloc contract to System.
 		unsafe { System.alloc_zeroed(layout) }
 	}
 
 	unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
 		LIVE.fetch_add(new_size as isize - layout.size() as isize, Ordering::Relaxed);
 		ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+		// SAFETY: Forwarding the caller's GlobalAlloc contract to System.
 		unsafe { System.realloc(ptr, layout, new_size) }
 	}
 
 	unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
 		LIVE.fetch_sub(layout.size() as isize, Ordering::Relaxed);
+		// SAFETY: Forwarding the caller's GlobalAlloc contract to System.
 		unsafe { System.dealloc(ptr, layout) }
 	}
 }
