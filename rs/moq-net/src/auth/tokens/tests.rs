@@ -736,3 +736,67 @@ fn a_token_never_logs_its_value() {
 	assert_eq!(format!("{token:?}"), "Token(<6 bytes>)");
 	assert!("".parse::<Token>().is_err());
 }
+
+/// What `link`'s requests carry now.
+fn carried(link: &Link) -> Option<Vec<u8>> {
+	link.carried(&mut 0).map(|token| token.value)
+}
+
+fn oob(value: &str) -> crate::setup::Token {
+	crate::setup::Token {
+		kind: crate::setup::Token::OUT_OF_BAND,
+		value: value.as_bytes().to_vec(),
+	}
+}
+
+/// A token change becomes what an active moq-transport session's requests carry, and
+/// wakes the requests holding the old one.
+#[test]
+fn a_token_change_renews_the_carried_credential() {
+	let set = Tokens::new(tokens(&["first"]));
+	let session = dial(&set, false, true);
+	session.link.carry(Some(oob("first")), false);
+	let mut seen = 0;
+	assert_eq!(
+		session.link.carried(&mut seen).map(|token| token.value),
+		Some(b"first".to_vec())
+	);
+	assert!(session.link.poll_carried(&mut seen, &kio::Waiter::noop()).is_pending());
+
+	set.set(tokens(&["second"]));
+	match session.link.poll_carried(&mut seen, &kio::Waiter::noop()) {
+		Poll::Ready(token) => assert_eq!(token.map(|token| token.value), Some(b"second".to_vec())),
+		Poll::Pending => panic!("the change renews nothing"),
+	}
+	assert!(session.link.poll_carried(&mut seen, &kio::Waiter::noop()).is_pending());
+}
+
+/// A credential the dial's URL brought, as a cluster peer's does, outlives a token change.
+#[test]
+fn a_pinned_credential_outlives_a_token_change() {
+	let set = Tokens::new(tokens(&["configured"]));
+	let session = dial(&set, false, true);
+	session.link.carry(Some(oob("peer")), true);
+	set.set(tokens(&["rotated"]));
+	assert_eq!(carried(&session.link), Some(b"peer".to_vec()));
+}
+
+/// A dial that brought no credential carries the first one a token change sets.
+#[test]
+fn an_anonymous_session_carries_the_first_token_set() {
+	let set = Tokens::new(vec![]);
+	let session = dial(&set, false, true);
+	session.link.carry(None, false);
+	set.set(tokens(&["first"]));
+	assert_eq!(carried(&session.link), Some(b"first".to_vec()));
+}
+
+/// A version whose requests carry no token, such as moq-lite, carries no credential.
+#[test]
+fn a_session_without_request_tokens_carries_none() {
+	let set = Tokens::new(tokens(&["first"]));
+	let session = dial(&set, true, false);
+	session.link.carry(Some(oob("first")), false);
+	set.set(tokens(&["second"]));
+	assert_eq!(carried(&session.link), None);
+}
