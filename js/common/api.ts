@@ -849,6 +849,17 @@ function modifiers(item: Reflection): string {
 	return `${flags.isProtected ? "protected " : ""}${flags.isStatic ? "static " : ""}${flags.isAbstract ? "abstract " : ""}${flags.isReadonly ? "readonly " : ""}`;
 }
 
+// An object variant of a union sorts by its required literal properties, its discriminator such as
+// `kind: "joined"`, so a field added to one variant leaves it in place.
+function unionKey(member: SomeType): string | undefined {
+	if (member.type !== "reflection") return undefined;
+	const literals = (member.declaration.children ?? [])
+		.filter((child) => child.type?.type === "literal" && !child.flags.isOptional)
+		.map((child) => `${child.name}: ${print(child.type, "")}`)
+		.sort();
+	return literals.length ? `{ ${literals.join("; ")} }` : undefined;
+}
+
 // Where a type is printed, for the parentheses TypeScript's precedence needs there.
 type Position = "top" | "union" | "intersection" | "operand" | "check";
 
@@ -880,8 +891,12 @@ function print(type: SomeType | undefined, indent: string, at: Position = "top")
 			// built package and from a baseline's declarations. Sort them: the order means nothing.
 			return wrap(
 				type.types
-					.map((member) => print(member, indent, "union"))
-					.sort()
+					.map((member) => {
+						const text = print(member, indent, "union");
+						return { key: unionKey(member) ?? text, text };
+					})
+					.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+					.map((member) => member.text)
 					.join(" | "),
 				["intersection", "operand"],
 			);

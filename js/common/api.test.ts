@@ -256,6 +256,26 @@ export interface List extends Array<List | string> {}
 `);
 });
 
+test("a union sorts its members, and an object variant by its discriminator", async () => {
+	const directory = fixture({
+		"dist/index.d.ts": `/** A state. */
+export type State = { discontinuity?: boolean; kind: "group" } | { kind: "gap" };
+/** A name. */
+export type Name = "show" | "details";
+`,
+	});
+	await checkReports(directory);
+	expect(report(directory)).toBe(`export type Name = "details" | "show";
+
+export type State = {
+	kind: "gap";
+} | {
+	discontinuity?: boolean;
+	kind: "group";
+};
+`);
+});
+
 test("a deeply nested type is reported in full", async () => {
 	const depth = 12;
 	const type = `${"{ a: ".repeat(depth)}number${" }".repeat(depth)}`;
