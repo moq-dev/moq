@@ -126,9 +126,10 @@ struct State {
 	finished: Option<crate::Result<()>>,
 	// Cache catalog quality order without counting it as a holder.
 	audio: Vec<Weak<Rendition>>,
-	/// The renditions and audio order the catalog last listed, kept while an update has emptied
-	/// the set: a publisher that drops its tracks before its broadcast ends cleanly, and the set
-	/// takes them back on [`close`](Producer::close), so the ended tail serves what it listed.
+	/// The renditions and audio order the catalog last listed, kept while an update has left no
+	/// media: a publisher that drops its tracks before its broadcast ends cleanly, and the set
+	/// takes them back on [`close`](Producer::close), with any captions still listed, so the
+	/// ended tail serves what it listed.
 	emptied: Option<Listing>,
 	/// What the ended tail serves in place of the emptied set, once [`close`](Producer::close)
 	/// takes the emptied listing back. Kept apart from `renditions`, which a cursor reconciles
@@ -429,7 +430,16 @@ impl Producer {
 		let Ok(mut state) = self.state.write() else {
 			return;
 		};
-		state.tail = state.emptied.take();
+		// Captions still listed past their media's removal end with it in the tail.
+		state.tail = state.emptied.take().map(|(mut kept, audio)| {
+			kept.extend(
+				state
+					.renditions
+					.iter()
+					.map(|(key, rendition)| (key.clone(), rendition.clone())),
+			);
+			(kept, audio)
+		});
 		state.close();
 	}
 }
@@ -915,12 +925,16 @@ impl Producer {
 			.map(Arc::downgrade)
 			.collect();
 		let audio = std::mem::replace(&mut current.audio, audio);
-		// Only an update that empties the set keeps what it removed: while any rendition is
-		// listed, a removed one is gone for good.
-		if !current.renditions.is_empty() {
+		// Only an update that leaves no media keeps what it removed: while any video or audio is
+		// listed, a removed rendition is gone for good. Captions outliving their media, as a
+		// transcript's last ones do, add to what is kept.
+		if current.renditions.keys().any(|(kind, _)| *kind != Kind::Text) {
 			current.emptied = None;
 		} else if !removed.is_empty() {
-			current.emptied = Some((removed, audio));
+			match current.emptied.as_mut() {
+				Some((kept, _)) => kept.extend(removed),
+				None => current.emptied = Some((removed, audio)),
+			}
 		}
 	}
 }

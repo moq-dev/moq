@@ -3429,6 +3429,34 @@ async fn a_truncated_text_frame_fails_only_its_track() {
 	assert_eq!(samples_per_track(&fragments).keys().collect::<Vec<_>>(), [&video]);
 }
 
+/// A caption failing after the video ended still lets the last fragment out: captions never cost
+/// the media.
+#[tokio::test(start_paused = true)]
+async fn a_caption_failing_after_the_video_ends_keeps_the_last_fragment() {
+	let mut live = Live::avc3();
+	let raw = crate::catalog::hang::Wire::raw(crate::container::Kind::Data);
+	let mut text = live.add_track_in(".text", raw, |catalog, name| {
+		let mut config = hang::catalog::TextConfig::new(hang::catalog::TextFormat::Utf8);
+		config.container = hang::catalog::Container::Legacy;
+		catalog.modify(None).unwrap().text.renditions.insert(name, config);
+	});
+	for ms in [0, 1000, 2000] {
+		live.track.write(video_frame(ms * 1000, true)).unwrap();
+	}
+	live.track.finish_in_place().unwrap();
+	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+	let init = chunk_now(&mut exporter).await.init().expect("init");
+	let mut fragments = drain_now(&mut exporter).await;
+
+	text.write(text_frame(2500, b"\xff")).unwrap();
+	let _finished = text.finish().unwrap();
+	live.catalog.finish().unwrap();
+	fragments.extend(drain_now(&mut exporter).await);
+	let video = handler_trak(&init, b"vide").tkhd.track_id;
+	assert_eq!(samples_per_track(&fragments)[&video], 3, "every video frame");
+}
+
 /// A `vtt` rendition in a CMAF container, whose init the fMP4 wire refuses, is left out instead of
 /// failing the catalog update and with it the video.
 #[tokio::test(start_paused = true)]

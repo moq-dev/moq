@@ -276,8 +276,12 @@ impl MkvTrack {
 		if self.moved
 			&& let Some(catalog) = catalog
 		{
+			// A subtitle track its header entry no longer describes (a new format, label, or
+			// language) ends alone: captions never cost the media.
 			if Some(self.track_entry(catalog, &self.rendition)?) != self.entry {
-				return Err(Error::TrackChanged(name.to_string()).into());
+				self.read = Read::Lost;
+				self.source.stop();
+				return Ok(Some(Error::TrackChanged(name.to_string()).into()));
 			}
 			self.moved = false;
 		}
@@ -877,11 +881,22 @@ impl<S: Stream> Export<S> {
 	///
 	/// A spare of its kind continues it at once. Otherwise, while another track still reads,
 	/// only that rendition ends: a publisher that loses a source, such as a microphone, may
-	/// list a replacement, which continues it then. With nothing left reading, the failure is
-	/// the export's, as before. Returns whether a spare continued a track.
+	/// list a replacement, which continues it then. With no media left reading, a media failure is
+	/// the export's; a subtitle track's is only in an export without media. Returns whether a
+	/// spare continued a track.
 	fn survive(&mut self, key: &Key, err: crate::Error) -> Result<bool> {
 		let continued = self.settle_spares()?;
-		if self.tracks.values().all(MkvTrack::finished) {
+		// Captions never cost the media, even the last cluster as it ends, nor carry the export
+		// alone once the media fails: a text track's failure fails only an export without media,
+		// and a media track's once no media still reads.
+		let media = |track: &&MkvTrack| track.kind != TrackKind::Text;
+		let fatal = match key.kind {
+			TrackKind::Text => {
+				!self.tracks.values().any(|track| media(&track)) && self.tracks.values().all(MkvTrack::finished)
+			}
+			TrackKind::Video | TrackKind::Audio => self.tracks.values().filter(media).all(MkvTrack::finished),
+		};
+		if fatal {
 			return Err(err);
 		}
 		if self.tracks.get(key).is_some_and(|track| track.read == Read::Lost) {

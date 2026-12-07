@@ -1927,6 +1927,36 @@ async fn a_truncated_text_frame_ends_only_its_track() {
 	assert_eq!(blocks(out).len(), 4, "every video frame");
 }
 
+/// A caption failing after the video ended still lets the last cluster out: captions never cost
+/// the media.
+#[tokio::test(start_paused = true)]
+async fn a_caption_failing_after_the_video_ends_keeps_the_last_cluster() {
+	use hang::catalog::TextFormat;
+
+	let mut live = Live::avc3();
+	let raw = crate::catalog::hang::Wire::raw(crate::container::Kind::Data);
+	let mut utf8 = live.add_track_in(".utf8", raw, |catalog, name| {
+		let mut config = hang::catalog::TextConfig::new(TextFormat::Utf8);
+		config.container = hang::catalog::Container::Legacy;
+		catalog.modify(None).unwrap().text.renditions.insert(name, config);
+	});
+	let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+	for ms in [0, 1000, 2000] {
+		live.track.write(video_frame(ms * 1000, true)).unwrap();
+	}
+	live.track.finish_in_place().unwrap();
+	let mut out = drain_now(&mut export).await.unwrap();
+
+	utf8.write(raw_frame(2_500_000, b"\xff", true)).unwrap();
+	let _finished = utf8.finish().unwrap();
+	live.catalog.finish().unwrap();
+	while let Some(chunk) = export.next().await.unwrap() {
+		out.extend_from_slice(&chunk);
+	}
+	assert_eq!(blocks(out).len(), 3, "every video frame");
+}
+
 /// A text rendition in a container the export can't read, CMAF or one it doesn't know, is left
 /// out instead of failing the catalog update and with it the video.
 #[tokio::test(start_paused = true)]

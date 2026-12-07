@@ -665,6 +665,9 @@ impl Fmp4Track {
 			// Any failure reading captions ends only their track, like a frame its format refuses.
 			let event = match subscription.source.poll_event(waiter) {
 				Poll::Ready(Err(err)) => {
+					if !subscription.source.lost() {
+						subscription.source.stop();
+					}
 					phase.lose();
 					return Ok(Some(err));
 				}
@@ -685,6 +688,9 @@ impl Fmp4Track {
 				Poll::Pending => return Ok(None),
 			};
 			if let Err(err) = decoded {
+				if let Phase::Reading(subscription) = phase {
+					subscription.source.stop();
+				}
 				phase.lose();
 				return Ok(Some(err));
 			}
@@ -1420,11 +1426,16 @@ impl<S: Stream> Export<S> {
 			self.retired.insert(key.clone());
 		}
 		let continued = self.settle_spares()?;
-		if !self
-			.tracks
-			.values()
-			.any(|track| matches!(track.phase, Phase::Reading(_)))
-		{
+		// Captions never cost the media, even the last fragment as it ends, nor carry the export
+		// alone once the media fails: a text track's failure fails only an export without media,
+		// and a media track's once no media still reads.
+		let media = |track: &&Fmp4Track| track.medium != Medium::Text;
+		let reading = |track: &Fmp4Track| matches!(track.phase, Phase::Reading(_));
+		let fatal = match key.medium {
+			Medium::Text => !self.tracks.values().any(|track| media(&track)) && !self.tracks.values().any(reading),
+			Medium::Video | Medium::Audio => !self.tracks.values().filter(media).any(reading),
+		};
+		if fatal {
 			return Err(err);
 		}
 		if self.tracks.get(key).is_some_and(Fmp4Track::lost) {

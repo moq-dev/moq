@@ -248,7 +248,7 @@ impl Index {
 				oldest.max(newest.saturating_sub(reach))
 			}
 			(None, None, Some(earliest)) if ended => self.segment(earliest),
-			_ => return,
+			_ => return self.bound(rendition),
 		};
 		let mut next = next.max(claim.start);
 		// Spans more than a window behind the edge would slide out of every playlist before the
@@ -302,14 +302,22 @@ impl Index {
 			self.broken = false;
 			next += 1;
 			claim.next = next;
-			// What no later span can show is never read again; the group being read stays.
+			// What no later span can show is never read again; the group being read stays. A
+			// group reaching just to the line stays too: a `utf8` cue held there gets its end from
+			// a later frame.
 			let a = self.line(next);
-			while self.groups.len() > 1 && self.groups.front().is_some_and(|group| !group.shows(a, u128::MAX)) {
+			let behind = |group: &Indexed| !group.reach.is_some_and(|(_, hi)| hi >= a);
+			while self.groups.len() > 1 && self.groups.front().is_some_and(behind) {
 				self.groups.pop_front();
 			}
 		}
 		self.next = Some(next);
-		// A publisher that never lets a span settle can't grow the index past what one segment fetches.
+		self.bound(rendition);
+	}
+
+	/// A publisher that never lets a span settle, or text with no media to list against, can't
+	/// grow the index past what one segment fetches.
+	fn bound(&mut self, rendition: &Rendition) {
 		let max = usize::try_from(rendition.max_groups()).unwrap_or(usize::MAX);
 		while self.groups.len() > max {
 			self.groups.pop_front();

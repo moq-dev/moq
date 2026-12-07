@@ -1365,6 +1365,23 @@ mod tests {
 		relisted.close();
 		assert_eq!(listed(&relisted), ["audio0"]);
 
+		// Captions outliving their media, as a transcript's last ones do, keep it in the tail.
+		let mut captioned = both.clone();
+		let subs = hang::catalog::TextConfig::new(hang::catalog::TextFormat::Utf8);
+		captioned.text.renditions.insert("subs".to_string(), subs.clone());
+		let mut captions = none.clone();
+		captions.text.renditions.insert("subs".to_string(), subs);
+		let sorted = |renditions: &renditions::Producer| {
+			let mut names = listed(renditions);
+			names.sort();
+			names
+		};
+		for catalogs in [&[&captioned, &captions][..], &[&captioned, &captions, &none]] {
+			let outlived = set(catalogs);
+			outlived.close();
+			assert_eq!(sorted(&outlived), ["audio0", "subs", "video0"]);
+		}
+
 		let cleared = set(&[&both, &none]);
 		cleared.clear();
 		cleared.close();
