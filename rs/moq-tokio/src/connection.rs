@@ -555,8 +555,14 @@ impl Shared {
 		}
 	}
 
-	/// A session is live and serving.
-	fn connected(&self, session: &moq_net::Session, transport: crate::Transport) {
+	/// A session is live and serving, and `handover` the deadline it armed for a predecessor
+	/// this side left, which had none until now.
+	fn connected(
+		&self,
+		session: &moq_net::Session,
+		transport: crate::Transport,
+		handover: Option<kio::clock::Instant>,
+	) {
 		// Held across the publish: see [`CloseGuard`]. A close that already ran is
 		// honored here rather than leaving this session parked in the final state.
 		let closed = self.closed.lock().unwrap();
@@ -580,6 +586,12 @@ impl Shared {
 				Lifecycle::Offline { predecessor, .. } => predecessor.take(),
 				Lifecycle::Closed(_) => unreachable!("the loop publishes nothing once it ends"),
 			};
+			let mut predecessor = predecessor;
+			if let Some(predecessor) = predecessor.as_mut()
+				&& handover.is_some()
+			{
+				predecessor.deadline = handover;
+			}
 			state.revision += 1;
 			state.connects += 1;
 			state.last_connected = Some(kio::clock::now());
@@ -1351,6 +1363,7 @@ impl Connection {
 	/// off, the next dial takes the latest tokens anyway, so it does nothing, as it does when
 	/// connecting once. A session younger than [`Backoff::healthy`] still leaves at once, but
 	/// its successor dials after the backoff's next delay, so repeated calls cannot spin-dial.
+	/// Hand over client sessions, not relay mesh links, whose peer names this node draining.
 	/// See [`moq_net::Reconnect::handover`].
 	pub fn handover(&self) {
 		if let Ok(mut count) = self.task.handovers.write() {
@@ -1601,7 +1614,8 @@ impl Connection {
 				// The policy already counted the timeout; dropping the dial cancels it.
 				Action::Established(session) => {
 					if let Some(transport) = pending.take() {
-						shared.connected(&session, transport);
+						let handover = policy.predecessor().and_then(|(_, deadline)| deadline);
+						shared.connected(&session, transport, handover);
 						forward = Some(Forward::default());
 					}
 				}

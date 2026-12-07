@@ -635,8 +635,13 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 				// The replacement serves and holds every route its peer had when it asked, so
 				// a predecessor carrying nothing closes now: nothing reads as gone between them.
 				// Only polled once it serves, so a refusal never wakes the policy for it.
+				// A successor that closed released its snapshots without delivering them, so it
+				// reads as synced: its own close, handled below, decides what serves instead.
 				let synced = match &self.phase {
-					Phase::Live(live) if live.established => live.session.poll_synced(waiter).is_ready(),
+					Phase::Live(live) if live.established => {
+						live.session.poll_closed(&kio::Waiter::noop()).is_pending()
+							&& live.session.poll_synced(waiter).is_ready()
+					}
 					_ => false,
 				};
 				if synced {
@@ -942,6 +947,10 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 	/// does when connecting once. A session younger than [`Backoff::healthy`] still leaves at
 	/// once, but its successor dials after the backoff's next delay, so repeated calls cannot
 	/// spin-dial.
+	///
+	/// The peer can't tell our GOAWAY from a shutdown, so a relay peer routing through this
+	/// node names it draining to its mesh, its successor included: hand over client sessions,
+	/// not relay mesh links.
 	pub fn handover(&mut self, now: Instant) {
 		if self.config.once {
 			return;

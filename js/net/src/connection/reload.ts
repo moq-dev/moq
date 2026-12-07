@@ -615,6 +615,9 @@ export class Reload {
 					let connection: Session;
 					const reusing = reached;
 					reached = undefined;
+					// A dial signing now takes the latest tokens: it is the successor any handover
+					// asked so far wanted, as Rust's `dial` has it. Calls during it still queue.
+					if (!reusing) this.#handover.set(false);
 					try {
 						// A probe's dial already holds the tokens it signed.
 						const signed = reusing

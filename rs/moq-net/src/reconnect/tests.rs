@@ -1520,10 +1520,10 @@ async fn a_dropped_replacement_migrates_back_to_the_serving_predecessor() {
 	assert!(matches!(action, Action::Offline(None)), "{action:?}");
 }
 
-/// A replacement that drops while the predecessor closes gracefully, carrying nothing,
-/// leaves nothing serving: it reports [`Action::Offline`].
+/// A replacement that closes before its idle predecessor's close starts reads as synced, its
+/// snapshots released, but the predecessor serves again rather than closing over it.
 #[kio::test]
-async fn a_dropped_replacement_goes_offline_over_a_closing_predecessor() {
+async fn an_idle_predecessor_serves_again_when_its_replacement_closes_first() {
 	let a = url("tcp://peer:1/");
 	let mut machine: Reconnect<Url, TestError> =
 		Reconnect::new(Config::default(), vec![a.clone()], kio::clock::now()).unwrap();
@@ -1539,28 +1539,52 @@ async fn a_dropped_replacement_goes_offline_over_a_closing_predecessor() {
 	assert!(matches!(next(&mut machine).await, Action::Dial(_)));
 	let (replacement, replacement_server) = handshake().await;
 	machine.connected(kio::clock::now(), replacement.clone());
-	// Only an established replacement serves, which lets the idle predecessor close.
 	assert!(matches!(next_any(&mut machine).await, Action::Established(_)));
-	// The replacement is already closed when the next poll starts the idle predecessor's
-	// graceful close, so its close is seen over a predecessor that is closing, not retired.
 	drop(replacement_server);
 	replacement.closed().await;
 
 	let action = next(&mut machine).await;
-	assert!(matches!(action, Action::Offline(Some(_))), "{action:?}");
-	let (_, deadline) = machine.predecessor().expect("the predecessor is still closing");
-	// The graceful close then ends it well before its handover would.
-	let mut actions = Vec::new();
-	loop {
-		match next(&mut machine).await {
-			Action::Dial(_) => break,
-			Action::Retired => actions.push("retired"),
-			Action::Offline(None) => actions.push("offline"),
-			action => panic!("unexpected {action:?}"),
-		}
-	}
-	assert_eq!(actions, ["retired", "offline"]);
+	assert!(matches!(action, Action::Migrating), "{action:?}");
+	assert!(
+		machine.predecessor().is_some(),
+		"the predecessor closed over a closed replacement"
+	);
+}
+
+/// A replacement that drops once its idle predecessor has closed leaves nothing serving: it
+/// reports [`Action::Offline`] after the predecessor retires, and redials. Only an open
+/// replacement lets the idle predecessor close.
+#[kio::test]
+async fn a_dropped_replacement_goes_offline_after_its_idle_predecessor_closed() {
+	let a = url("tcp://peer:1/");
+	let mut machine: Reconnect<Url, TestError> =
+		Reconnect::new(Config::default(), vec![a.clone()], kio::clock::now()).unwrap();
+	let mut run = Run::default();
+	drive(&mut machine, &[(a, Peer::Serve)], &mut run, |run| {
+		!run.accepts.is_empty()
+	})
+	.await;
+
+	kio::clock::sleep(Duration::from_secs(2)).await;
+	run.servers[0].goaway(goaway::Goaway::new()).unwrap();
+	assert!(matches!(next(&mut machine).await, Action::Migrating));
+	assert!(matches!(next(&mut machine).await, Action::Dial(_)));
+	let (replacement, replacement_server) = handshake().await;
+	machine.connected(kio::clock::now(), replacement.clone());
+	assert!(matches!(next_any(&mut machine).await, Action::Established(_)));
+	let (_, deadline) = machine.predecessor().expect("the predecessor drains");
+	// A poll while the replacement serves, synced, starts the idle predecessor's close.
+	let action = machine.poll(kio::clock::now(), &kio::Waiter::noop());
+	assert!(matches!(action, Action::Wait(_)), "{action:?}");
+	replacement.abort(Error::Stream(crate::StreamError::Cancel));
+	drop(replacement_server);
+
+	assert!(matches!(next(&mut machine).await, Action::Retired));
+	// The graceful close ended it well before its handover would.
 	assert!(kio::clock::now() < deadline.expect("a GOAWAY sets the deadline"));
+	let action = next(&mut machine).await;
+	assert!(matches!(action, Action::Offline(Some(_))), "{action:?}");
+	assert!(matches!(next(&mut machine).await, Action::Dial(_)));
 }
 
 /// A target that never reaches the preferred transport keeps its fallback session and

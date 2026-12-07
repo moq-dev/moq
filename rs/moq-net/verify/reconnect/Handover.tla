@@ -270,6 +270,8 @@ IdleClose ==
     /\ queue = <<>>
     /\ ~PredDue
     /\ Serving
+    \* A successor that closed released its snapshots unsynced: its close decides instead.
+    /\ sess[live].open
     /\ sess[live].synced
     /\ pred # None
     /\ sess[pred].idle
