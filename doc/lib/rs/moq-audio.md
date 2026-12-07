@@ -37,7 +37,7 @@ on that clock, such as decoded media timed against its video; given a stretch
 bound, it glides onto positions that move with a playout target, as playback
 glides onto its clock, instead of writing silence or failing at each step.
 A tap reads one source's own samples, stamped on the same clock, as they
-enter the bus before its sync delay, gain, and mute, so a caller can time an
+enter the bus before its sync delay, pan, gain, and mute, so a caller can time an
 event in that source (a clap, for a sync calibration) against the clock.
 
 A capture encodes for the whole publish unless `encode::Capture::on_demand` is set. Then,

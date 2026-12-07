@@ -144,7 +144,7 @@ struct Mixer {
 	minuses: Vec<MinusState>,
 	/// Empty unless something reads a source's own samples, so an untapped
 	/// source costs nothing.
-	taps: Vec<TapState>,
+	taps: HashMap<StripKey, Vec<TapState>>,
 	/// One channel's share of a block, reused across blocks.
 	scratch: Vec<f32>,
 	/// Frames advanced so far: the position of the next block.
@@ -290,7 +290,6 @@ struct Routed {
 
 struct TapState {
 	id: u64,
-	strip: StripKey,
 	output: Output,
 }
 
@@ -302,33 +301,43 @@ struct MinusState {
 	output: Output,
 }
 
-/// One mix's block buffer, meter, and published history.
+/// One mix's or tap's block buffer, published history, and (for a mix) meter.
 struct Output {
 	buffer: Vec<f32>,
-	level: Arc<Meter>,
+	/// `None` for a tap, which nothing meters.
+	level: Option<Arc<Meter>>,
 	history: kio::Producer<History>,
 }
 
 impl Output {
+	/// A metered output, for a mix.
 	fn new(closed: bool) -> (Self, kio::Consumer<History>, Arc<Meter>) {
+		let (mut output, consumer) = Self::unmetered(closed);
+		let level = Arc::new(Meter::default());
+		output.level = Some(level.clone());
+		(output, consumer, level)
+	}
+
+	fn unmetered(closed: bool) -> (Self, kio::Consumer<History>) {
 		let history = kio::Producer::new(History::default());
 		if closed {
 			let _ = history.close();
 		}
 		let consumer = history.consume();
-		let level = Arc::new(Meter::default());
 		let output = Self {
 			buffer: Vec::new(),
-			level: level.clone(),
+			level: None,
 			history,
 		};
-		(output, consumer, level)
+		(output, consumer)
 	}
 
 	/// Meter the block in `buffer` and hand it to every reader.
 	fn publish(&mut self, position: u64, channels: usize, retention: usize) {
 		let frames = self.buffer.len() / channels;
-		self.level.record(Level::measure(&self.buffer));
+		if let Some(level) = &self.level {
+			level.record(Level::measure(&self.buffer));
+		}
 		let Ok(mut history) = self.history.write() else { return };
 		history.frames += frames;
 		history.blocks.push_back(Block {
@@ -388,7 +397,7 @@ impl Bus {
 				mixes: Vec::new(),
 				free: Vec::new(),
 				minuses: Vec::new(),
-				taps: Vec::new(),
+				taps: HashMap::new(),
 				scratch: Vec::new(),
 				position: 0,
 				closed: false,
@@ -606,19 +615,14 @@ impl Bus {
 	pub fn tap(&self, strip: &Strip) -> Tap {
 		let id = self.inner.next.fetch_add(1, Ordering::Relaxed);
 		let mut mixer = self.inner.mixer.lock().unwrap();
-		let (output, history, _) = Output::new(mixer.closed);
-		mixer.taps.push(TapState {
-			id,
-			strip: key(strip),
-			output,
-		});
+		let (output, history) = Output::unmetered(mixer.closed);
+		mixer.taps.entry(key(strip)).or_default().push(TapState { id, output });
 		drop(mixer);
 
 		Tap {
 			shared: Arc::new(TapShared {
 				id,
-				// Keeps the key from naming another strip while the tap lives.
-				_strip: strip.clone(),
+				strip: strip.clone(),
 				history,
 				bus: Arc::downgrade(&self.inner),
 			}),
@@ -677,21 +681,24 @@ impl Driver {
 
 		for (key, source) in sources.iter_mut() {
 			source.read(*position, samples, channels, stereo, scratch);
-			if taps.iter().any(|tap| tap.strip == *key) {
+			if taps.contains_key(key) {
 				source.tap(samples);
 			}
 			source.advance(samples, channels, stereo, sample_rate);
 		}
 
-		for tap in taps.iter_mut() {
-			let buffer = &mut tap.output.buffer;
-			buffer.clear();
-			match sources.get(&tap.strip) {
-				Some(source) => buffer.extend_from_slice(&source.input),
-				// No channel open on the strip: it enters the bus as silence.
-				None => buffer.resize(samples, 0.0),
+		for (key, taps) in taps.iter_mut() {
+			let source = sources.get(key);
+			for tap in taps {
+				let buffer = &mut tap.output.buffer;
+				buffer.clear();
+				match source {
+					Some(source) => buffer.extend_from_slice(&source.input),
+					// No channel open on the strip: it enters the bus as silence.
+					None => buffer.resize(samples, 0.0),
+				}
+				tap.output.publish(*position, channels, self.retention);
 			}
-			tap.output.publish(*position, channels, self.retention);
 		}
 
 		for routed in mixes.iter_mut().flatten() {
@@ -748,7 +755,7 @@ impl Drop for Driver {
 		for minus in &mixer.minuses {
 			let _ = minus.output.history.close();
 		}
-		for tap in &mixer.taps {
+		for tap in mixer.taps.values().flatten() {
 			let _ = tap.output.history.close();
 		}
 	}
@@ -1070,7 +1077,8 @@ pub struct Tap {
 
 struct TapShared {
 	id: u64,
-	_strip: Strip,
+	/// Keeps its key from naming another strip while the tap lives.
+	strip: Strip,
 	history: kio::Consumer<History>,
 	bus: Weak<Inner>,
 }
@@ -1078,7 +1086,14 @@ struct TapShared {
 impl Drop for TapShared {
 	fn drop(&mut self) {
 		let Some(bus) = self.bus.upgrade() else { return };
-		bus.mixer.lock().unwrap().taps.retain(|tap| tap.id != self.id);
+		let mut mixer = bus.mixer.lock().unwrap();
+		let key = key(&self.strip);
+		if let Some(taps) = mixer.taps.get_mut(&key) {
+			taps.retain(|tap| tap.id != self.id);
+			if taps.is_empty() {
+				mixer.taps.remove(&key);
+			}
+		}
 	}
 }
 
