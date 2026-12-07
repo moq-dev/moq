@@ -45,7 +45,9 @@ refuses.
   (`urlAuth`, which needs a redial even on lite-07). moq-transport renews in
   band too ([moq-dev/moq#10865](https://github.com/moq-dev/moq/pull/10865)),
   carrying the new credential on its next request and a REQUEST_UPDATE on each
-  live one, leaving this fallback to lite-05/06 and `urlAuth`.
+  live subscription and SUBSCRIBE_NAMESPACE, leaving this fallback to
+  lite-05/06, `urlAuth`, and a moq-transport session with no live subscribe-side
+  request to carry it, such as a publish-only or FETCH-only one.
 - Verify from a second client that the broadcast stays announced through the
   handover.
 

@@ -1688,12 +1688,14 @@ impl Subscriber {
 			messages,
 			prefix,
 			request_id,
+			renewing,
 			..
 		} = request;
 		// Nothing went out, so there is nothing to end.
 		request_id?;
-		// The request never reached the peer whole, so it holds nothing to wait on.
-		if !writer.is_flushed() {
+		// The request never reached the peer whole, so it holds nothing to wait on. A renewal
+		// goes out only once the peer answered, so one still buffered leaves the request live there.
+		if !writer.is_flushed() && !renewing {
 			tracing::debug!(%prefix, "subscribe_namespace abandoned before it was sent");
 			reader.abort(&Error::Stream(crate::StreamError::Cancel));
 			writer.abort(&Error::Stream(crate::StreamError::Cancel));

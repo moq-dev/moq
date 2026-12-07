@@ -708,8 +708,11 @@ export class Subscriber {
 				readLoop.catch((err: unknown) => request.abort(err));
 
 				// Wait for either the read loop or the announced to close
-				await race([readLoop, announced.closed]);
-				renewals.stop();
+				try {
+					await race([readLoop, announced.closed]);
+				} finally {
+					renewals.stop();
+				}
 				await end(readLoop);
 			};
 			await request.serve(run());
@@ -768,7 +771,7 @@ export class Subscriber {
 			// The credential may have changed again while this one went out.
 			void send();
 		};
-		const dispose = this.#auth?.sessionCredential.changed(() => void send());
+		const dispose = this.#auth?.sessionCredential.subscribe(() => void send());
 		// It may have changed while the request awaited its answer.
 		void send();
 		return {

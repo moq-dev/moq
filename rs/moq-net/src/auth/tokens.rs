@@ -1539,6 +1539,16 @@ mod tests {
 		assert_eq!(carried(&session.link), Some(b"peer".to_vec()));
 	}
 
+	/// A dial that brought no credential carries the first one a token change sets.
+	#[test]
+	fn an_anonymous_session_carries_the_first_token_set() {
+		let set = Tokens::new(vec![]);
+		let session = dial(&set, false, true);
+		session.link.carry(None, false);
+		set.set(tokens(&["first"]));
+		assert_eq!(carried(&session.link), Some(b"first".to_vec()));
+	}
+
 	/// A version whose requests carry no token, such as moq-lite, carries no credential.
 	#[test]
 	fn a_session_without_request_tokens_carries_none() {

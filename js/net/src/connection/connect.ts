@@ -25,7 +25,16 @@ import { after } from "../util/timer.ts";
 import { webTransportDialed } from "./browser.ts";
 import { parse, show } from "./endpoint.ts";
 import { DISCOVERY_REMOVED, forwardAnnounced } from "./forward.ts";
-import { checkCost, connectTimeout, handsOff, link, pinned, type SessionProps, VERSIONS } from "./handshake.ts";
+import {
+	type Carried,
+	checkCost,
+	connectTimeout,
+	handsOff,
+	link,
+	pinned,
+	type SessionProps,
+	VERSIONS,
+} from "./handshake.ts";
 import * as Liveness from "./liveness.ts";
 import type { Session } from "./session.ts";
 import { inspect } from "./stats.ts";
@@ -520,6 +529,7 @@ async function connectInner(
 		handle: props.auth,
 		client: true,
 		token: presented.setup === undefined ? undefined : new TextEncoder().encode(presented.setup),
+		carry: carried(presented),
 		implementation: props.implementation ?? IMPLEMENTATION,
 		probeTarget: props.viewers?.target,
 		...link(props),
@@ -567,6 +577,15 @@ async function connectInner(
 		void connection.closed.then(forget, forget);
 	}
 	return [connection, won];
+}
+
+/** What the requests of a session `presented` dialed carry, from the winning dial's own decision. */
+function carried(presented: Presentation): Carried {
+	const encode = (token: string) => new TextEncoder().encode(token);
+	if (presented.carried) return { pinned: true };
+	if (presented.setup !== undefined) return { token: encode(presented.setup), pinned: false };
+	if (presented.connection !== undefined) return { token: encode(presented.connection), pinned: true };
+	return { pinned: false };
 }
 
 /** Race WebTransport against the WebSocket fallback to `url`, resolving with the winner. */

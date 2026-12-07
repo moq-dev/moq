@@ -4,6 +4,7 @@ import * as announce from "../announced.ts";
 import type * as Auth from "../auth.ts";
 import { AuthSession } from "../auth_session.ts";
 import type { Goaway } from "../connection/goaway.ts";
+import type { Carried } from "../connection/handshake.ts";
 import type { Liveness } from "../connection/liveness.ts";
 import type { Session } from "../connection/session.ts";
 import { detect, type Probe, type Stats, transportStats } from "../connection/stats.ts";
@@ -137,7 +138,7 @@ export class Connection implements Session {
 		liveness,
 		linkCost,
 		priority = 0,
-		token,
+		carry,
 	}: {
 		url: URL;
 		quic: WebTransport;
@@ -170,8 +171,8 @@ export class Connection implements Session {
 		linkCost?: Cost;
 		/** This link's rank, which every route the peer sends carries. Defaults to 0. */
 		priority?: number;
-		/** The connection credential our SETUP presented, if any. */
-		token?: Uint8Array;
+		/** What this dialer's requests carry as the session credential. */
+		carry?: Carried;
 	}) {
 		this.liveness = liveness;
 		this.url = url;
@@ -197,13 +198,8 @@ export class Connection implements Session {
 			handle,
 			draining: () => this.#goaway.peek() !== undefined || this.#phase.kind !== "open",
 		});
-		// Each request also carries the session credential, for a peer that reads tokens only
-		// there: SETUP's, which a token change renews, or else the URL's own, which it leaves.
-		if (client) {
-			const jwt = url.searchParams.get("jwt");
-			if (token) this.#auth.carry(token, false);
-			else if (jwt) this.#auth.carry(new TextEncoder().encode(jwt), true);
-		}
+		// Each request also carries the session credential, for a peer that reads tokens only there.
+		if (client && carry) this.#auth.carry(carry.token, carry.pinned);
 		// Left before anything observes the close, so a successor on the same handle never
 		// finds this session still active.
 		const leave = () => this.#auth.close();
