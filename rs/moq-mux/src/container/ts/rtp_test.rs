@@ -41,6 +41,8 @@ struct Cbr {
 	jump: Option<(u64, i128)>,
 	/// A PCR packet flagged corrupt, its PCR half a packet off.
 	corrupt: Option<u64>,
+	/// A PCR packet whose adaptation field runs a byte past the packet, its PCR half a packet off.
+	malformed: Option<u64>,
 }
 
 impl Cbr {
@@ -53,6 +55,7 @@ impl Cbr {
 			jitter: |_| 0,
 			jump: None,
 			corrupt: None,
+			malformed: None,
 		}
 	}
 
@@ -72,7 +75,12 @@ impl Cbr {
 		let mut packet = [0xff; 188];
 		if i.is_multiple_of(self.every) {
 			let corrupt = self.corrupt == Some(i);
-			let off = if corrupt { PACKET / 2 / u128::from(self.rate) } else { 0 };
+			let malformed = self.malformed == Some(i);
+			let off = if corrupt || malformed {
+				PACKET / 2 / u128::from(self.rate)
+			} else {
+				0
+			};
 			let pcr = ((self.ticks(i) + off) % u128::from(WRAP)) as u64;
 			let (base, ext) = (pcr / 300, pcr % 300);
 			let flags = match self.jump {
@@ -80,7 +88,8 @@ impl Cbr {
 				_ => 0x10,
 			};
 			let tei = if corrupt { 0x80 } else { 0 };
-			packet[..6].copy_from_slice(&[0x47, tei | (PCR_PID >> 8) as u8, PCR_PID as u8, 0x20, 183, flags]);
+			let length = if malformed { 184 } else { 183 };
+			packet[..6].copy_from_slice(&[0x47, tei | (PCR_PID >> 8) as u8, PCR_PID as u8, 0x20, length, flags]);
 			packet[6..12].copy_from_slice(&[
 				(base >> 25) as u8,
 				(base >> 17) as u8,
@@ -388,6 +397,54 @@ async fn a_corrupt_pcr_is_not_read() {
 	let mut b = Leg::new(b_cbr, cbr.rate, Duration::ZERO);
 	b.read(0..40_000, 61).unwrap();
 	assert_eq!(a.payloads().len(), b.payloads().len());
+}
+
+/// A PCR in a malformed adaptation field is not read, as passthrough and the release do not:
+/// half a packet off, it would otherwise fail the export as a multiplex off its rate.
+#[kio::test]
+async fn a_pcr_in_a_malformed_adaptation_field_is_not_read() {
+	let mut cbr = Cbr::new(26_000_000);
+	cbr.malformed = Some(20_000);
+	let mut a = Leg::new(cbr, cbr.rate, Duration::ZERO);
+	a.read(0..40_000, 61).unwrap();
+	assert_eq!(a.packetizer.anchors(), 1);
+	let b_cbr = Cbr { malformed: None, ..cbr };
+	let mut b = Leg::new(b_cbr, cbr.rate, Duration::ZERO);
+	b.read(0..40_000, 61).unwrap();
+	assert_eq!(a.payloads().len(), b.payloads().len());
+}
+
+/// A PCR off the rate fails the run that holds it, but what the PCRs before it confirmed in that
+/// run is still sent.
+#[kio::test]
+async fn a_rate_failure_sends_what_was_confirmed() {
+	let mut cbr = Cbr::new(26_000_000);
+	// The ninth PCR, at packet 4,000, half a packet off: the eighth has anchored the export.
+	cbr.jitter = |n| if n == 8 { (PACKET / 2 / 26_000_000) as i64 } else { 0 };
+	let mut packetizer = Packetizer::new(cbr.rate, SSRC).unwrap();
+	let bytes: Vec<u8> = (0..5_000).flat_map(|i| cbr.packet(i)).collect();
+	let err = packetizer
+		.push(&bytes, PCR_PID, Instant::now(), cbr.wall(0, Duration::ZERO))
+		.unwrap_err();
+	assert!(err.to_string().contains("does not run at --rtp-rate"), "{err}");
+	assert_eq!(packetizer.anchors(), 1);
+	assert!(std::iter::from_fn(|| packetizer.pop()).count() >= 490);
+}
+
+/// Datagrams withheld past their send time are not sent, so a clock that later steps back
+/// over their numbers reuses none.
+#[kio::test]
+async fn a_step_back_over_withheld_datagrams_reuses_nothing() {
+	let mut cbr = Cbr::new(26_000_000);
+	// Back about 1,024 packets, behind the 500 the anchoring confirmed and withheld.
+	cbr.jump = Some((4_000, -1_600_000));
+	let mut leg = Leg::new(cbr, cbr.rate, Duration::ZERO);
+	leg.read(0..3_500, 61).unwrap();
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	leg.read(3_500..20_000, 61).unwrap();
+	assert!(leg.packetizer.withheld() >= 3_500, "{}", leg.packetizer.withheld());
+	assert_eq!(leg.packetizer.anchors(), 2);
+	assert!(leg.sent.len() > 1_500, "{}", leg.sent.len());
 }
 
 /// A multiplex 4 ppm off the rate given fails once its PCRs drift a quarter packet off their

@@ -930,8 +930,17 @@ fn spawn_import(
 
 /// The SSRC every leg exporting one broadcast over RTP derives alike: a hash of its path from
 /// the relay's root, however each leg splits that path between `--connect` and `--broadcast`.
+/// A `unix://` URL names that path in its `path` query, its own path being the socket's.
 fn default_ssrc(url: Option<&url::Url>, name: &str) -> u32 {
-	let root = url.map_or("", url::Url::path);
+	let root = match url {
+		Some(url) if url.scheme() == "unix" => url
+			.query_pairs()
+			.find(|(key, _)| key == "path")
+			.map(|(_, target)| target.split('?').next().unwrap_or_default().to_owned())
+			.unwrap_or_default(),
+		Some(url) => url.path().to_owned(),
+		None => String::new(),
+	};
 	let path: Vec<&str> = root
 		.split('/')
 		.chain(name.split('/'))
@@ -1866,5 +1875,11 @@ mod tests {
 			default_ssrc(Some(&url("https://relay/anon/event/")), "feed")
 		);
 		assert_ne!(default_ssrc(Some(&url("https://relay/")), "other"), event);
+		assert_eq!(default_ssrc(Some(&url("unix:///run/moq.sock?path=/event")), ""), event);
+		assert_eq!(
+			default_ssrc(Some(&url("unix:///run/moq.sock?path=/event%3Fjwt%3Dabc")), ""),
+			event
+		);
+		assert_eq!(default_ssrc(Some(&url("unix:///run/moq.sock")), "event"), event);
 	}
 }

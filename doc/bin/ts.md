@@ -196,8 +196,8 @@ was lost, 100 ms after its last packet's time. A datagram it cannot place as
 its partner does, at a join, around a loss, after a clock break or where the
 PCRs' phase crosses a packet boundary, it withholds, for the receiver to take
 from the other leg, as it does one already past its time when a PCR confirms
-it: the packets an anchoring waited on. A packet flagged with a transport error
-is carried, but its PCR is not read. It counts the PCR's 26.5 h wraps from the
+it: the packets an anchoring waited on. A packet flagged with a transport error,
+or whose adaptation field is malformed, is carried, but its PCR is not read. It counts the PCR's 26.5 h wraps from the
 wall clock, so the legs need clocks within a minute of each other, and it fails
 rather than number a multiplex apart from its partner: PCRs moving off
 `--rtp-rate` in step with the packets counted, or sitting within their jitter

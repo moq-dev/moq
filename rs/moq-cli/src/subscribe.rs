@@ -381,9 +381,10 @@ impl RtpSender {
 		let Some(pid) = pcr_pid else {
 			return Ok(());
 		};
-		self.packetizer.push(run, pid, kio::clock::now(), kio::clock::wall())?;
+		let pushed = self.packetizer.push(run, pid, kio::clock::now(), kio::clock::wall());
+		// A failing run still hands over what it confirmed, which `finish` sends.
 		self.queue.extend(std::iter::from_fn(|| self.packetizer.pop()));
-		Ok(())
+		pushed
 	}
 
 	/// When the next datagram is due.
@@ -837,6 +838,7 @@ mod tests {
 	/// report on its next send in place of sending it: every datagram is sent regardless.
 	#[tokio::test]
 	async fn a_receiver_not_listening_costs_no_send() {
+		kio::clock::host_time(); // a real socket, and the pause is real time
 		let closed = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
 		let mut sender = RtpSender::open(&RtpArgs {
 			destination: format!("udp://{closed}"),
@@ -859,5 +861,53 @@ mod tests {
 		unsent.send(|| Err(std::io::ErrorKind::WouldBlock.into()));
 		unsent.send(|| Ok(1));
 		assert_eq!(unsent.count, 1);
+	}
+
+	/// A run whose PCR fails the rate still queues what the PCRs before it confirmed, for
+	/// `finish` to send as the partner leg sends it.
+	#[tokio::test]
+	async fn a_rate_failure_queues_what_was_confirmed() {
+		const RATE: u128 = 26_000_000;
+		const WRAP: u128 = (1 << 33) * 300;
+		let mut sender = RtpSender::open(&RtpArgs {
+			destination: "udp://127.0.0.1:9".into(),
+			rate: RATE as u64,
+			ssrc: Some(1),
+		})
+		.await
+		.unwrap();
+		// PCRs every 500 packets, a third of a packet in, on the wall clock's place in the wrap.
+		let wall = kio::clock::wall().saturating_duration_since(kio::clock::Wall::UNIX_EPOCH);
+		let start = wall.as_nanos() * 27 / 1_000;
+		let mut run = Vec::new();
+		for i in 0..5_000u128 {
+			let mut packet = [0xff; 188];
+			if i % 500 == 0 {
+				// The ninth, at packet 4,000, sits half a packet off its place.
+				let off = if i == 4_000 { 1_504 * 27_000_000 / (2 * RATE) } else { 0 };
+				let pcr = (start + (3 * i + 1) * 1_504 * 27_000_000 / (3 * RATE) + off) % WRAP;
+				let (base, ext) = (pcr / 300, pcr % 300);
+				packet[..12].copy_from_slice(&[
+					0x47,
+					0x01,
+					0x00,
+					0x20,
+					183,
+					0x10,
+					(base >> 25) as u8,
+					(base >> 17) as u8,
+					(base >> 9) as u8,
+					(base >> 1) as u8,
+					((base & 1) << 7) as u8 | 0x7e | (ext >> 8) as u8,
+					ext as u8,
+				]);
+			} else {
+				packet[..4].copy_from_slice(&[0x47, 0x01, 0x01, 0x10 | (i % 16) as u8]);
+			}
+			run.extend_from_slice(&packet);
+		}
+		let err = sender.push(&run, Some(0x100)).unwrap_err();
+		assert!(err.to_string().contains("does not run at --rtp-rate"), "{err}");
+		assert!(sender.queue.len() >= 490, "{}", sender.queue.len());
 	}
 }

@@ -1366,8 +1366,8 @@ pub struct Transport {
 	/// their place on the source's PCR at `--rtp-rate`, so exports of one constant-rate source
 	/// through independent importers and relays send the same datagrams. A datagram the export
 	/// cannot place as its partner does, at a join, a loss or a clock break, is withheld. Each
-	/// goes out 100 ms after the time of its last packet, the most a PCR interval runs, or, if
-	/// released while the export anchors, once it has, up to seven PCR intervals on. Every
+	/// goes out 100 ms after the time of its last packet, the most a PCR interval runs; one
+	/// already past that when the PCRs confirm it, as while the export anchors, is withheld. Every
 	/// leg needs the same `--rtp-rate` and `--ssrc` and a wall clock within a minute of the
 	/// others', from which each counts the PCR's wraps.
 	#[usage(long, value_name = "URL", requires = "--passthrough")]
@@ -1378,8 +1378,8 @@ pub struct Transport {
 	#[usage(long, requires = "--rtp")]
 	pub rtp_rate: Option<u64>,
 
-	/// The SSRC `--rtp` sends under. Defaults to a hash of the broadcast's name, alike on every
-	/// leg exporting it under that name.
+	/// The SSRC `--rtp` sends under. Defaults to a hash of the broadcast's path from the relay's
+	/// root, alike on every leg exporting that broadcast.
 	#[usage(long, requires = "--rtp")]
 	pub ssrc: Option<u32>,
 

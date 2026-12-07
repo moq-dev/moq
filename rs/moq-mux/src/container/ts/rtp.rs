@@ -33,7 +33,7 @@ use kio::clock::{Instant, Wall};
 use mpeg2ts::ts::TsPacket;
 
 use super::error::unsupported;
-use super::import::{discontinuity_indicator, pcr};
+use super::import::{adaptation_valid, discontinuity_indicator, pcr};
 use super::mux_rate::PCR_WRAP;
 
 /// TS packets a datagram carries: the most a 1500-byte MTU takes (SMPTE ST 2022-2).
@@ -215,16 +215,22 @@ impl Packetizer {
 			self.restart(released)?;
 		}
 		for packet in packets {
-			// A packet the demodulator flagged corrupt is counted, but its clock is not read.
-			let clock = packet_pid(packet) == pcr_pid && packet[1] & 0x80 == 0;
+			// A packet flagged corrupt, or whose adaptation field is malformed, is counted, but its
+			// clock is not read.
+			let clock = packet_pid(packet) == pcr_pid && packet[1] & 0x80 == 0 && adaptation_valid(packet);
 			if clock && discontinuity_indicator(packet) {
 				self.restart(released)?;
 			}
 			let offset = self.pushed;
 			self.pushed += 1;
 			self.pending.push_back((*packet, released));
-			if clock && let Some(pcr) = pcr(packet) {
-				self.clock(offset, pcr, wall, released)?;
+			if clock
+				&& let Some(pcr) = pcr(packet)
+				&& let Err(err) = self.clock(offset, pcr, wall, released)
+			{
+				// What the PCRs before this one confirmed is still sent.
+				self.cut(released)?;
+				return Err(err);
 			}
 			// No PCR has confirmed a second of packets: what they hold is past placing.
 			if self.pending.len() as u64 > self.rate / PACKET_BITS {
@@ -418,6 +424,11 @@ impl Packetizer {
 			if front + PACKETS as u64 > confirmed {
 				return Ok(());
 			}
+			let released = self.pending[PACKETS - 1].1;
+			if released.saturating_add(HOLD) < now {
+				self.withhold(PACKETS);
+				continue;
+			}
 			if self.next.is_some_and(|next| index < next) {
 				return Err(unsupported!(
 					"an MPEG-TS PCR stepped back behind the RTP datagrams already sent, whose sequence numbers \
@@ -426,11 +437,6 @@ impl Packetizer {
 				.into());
 			}
 			self.next = Some(index + PACKETS as i128);
-			let released = self.pending[PACKETS - 1].1;
-			if released.saturating_add(HOLD) < now {
-				self.withhold(PACKETS);
-				continue;
-			}
 			let mut payload = Vec::with_capacity(HEADER + PACKETS * TsPacket::SIZE);
 			payload.extend_from_slice(&[VERSION, PAYLOAD_TYPE]);
 			payload.extend_from_slice(&sequence(index as u128).to_be_bytes());
