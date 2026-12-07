@@ -57,7 +57,7 @@ struct State {
 	frame: Option<Frame>,
 	/// Only a repeating channel holds one.
 	held: Option<Held>,
-	#[cfg(any(target_os = "linux", target_os = "windows", test))]
+	#[cfg(any(target_os = "linux", target_os = "windows", target_os = "android", test))]
 	native: Option<Native>,
 	closed: bool,
 	error: Option<Error>,
@@ -75,7 +75,7 @@ impl State {
 }
 
 /// How a device's own timeline maps onto this stream's.
-#[cfg(any(target_os = "linux", target_os = "windows", test))]
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "android", test))]
 #[derive(Clone, Copy)]
 struct Native {
 	/// A device timestamp and the local time it was anchored to.
@@ -110,7 +110,7 @@ impl FrameChannel {
 			state: Mutex::new(State {
 				frame: None,
 				held: None,
-				#[cfg(any(target_os = "linux", target_os = "windows", test))]
+				#[cfg(any(target_os = "linux", target_os = "windows", target_os = "android", test))]
 				native: None,
 				closed: false,
 				error: None,
@@ -124,29 +124,43 @@ impl FrameChannel {
 
 	/// Publish the latest frame, replacing one the consumer has not reached. Safe
 	/// to call from the foreign producer thread; a no-op once closed.
+	#[cfg_attr(
+		target_os = "android",
+		allow(
+			dead_code,
+			reason = "the Android camera stamps frames by its sensor and ends only by failing"
+		)
+	)]
 	pub(super) fn push(&self, frame: Surface) {
 		self.push_at(frame, Instant::now());
 	}
 
+	#[cfg_attr(
+		target_os = "android",
+		allow(
+			dead_code,
+			reason = "the Android camera stamps frames by its sensor and ends only by failing"
+		)
+	)]
 	pub(super) fn push_at(&self, surface: Surface, captured: Instant) {
 		self.publish(Frame::new(self.at(captured), surface));
 	}
 
 	/// Map a device-local timestamp into this stream's private timeline. The
 	/// source epoch never escapes: its first sample is anchored to arrival.
-	/// The blocking-device pump and WGC feed native timestamps; the mapping is
-	/// also compiled for its host-side tests.
+	/// The blocking-device pump, WGC, and Android cameras feed native
+	/// timestamps; the mapping is also compiled for its host-side tests.
 	///
 	/// A device timeline that steps back or stalls (a driver restarting its clock
 	/// at zero, or one reporting a constant) re-anchors that sample to arrival, or
 	/// just past the last delivered timestamp if that is later, so the stream
 	/// never rewinds or repeats a timestamp it already delivered.
-	#[cfg(any(target_os = "linux", target_os = "windows", test))]
+	#[cfg(any(target_os = "linux", target_os = "windows", target_os = "android", test))]
 	pub(super) fn push_native(&self, surface: Surface, source: Timestamp) {
 		self.push_native_at(surface, source, Instant::now());
 	}
 
-	#[cfg(any(target_os = "linux", target_os = "windows", test))]
+	#[cfg(any(target_os = "linux", target_os = "windows", target_os = "android", test))]
 	fn push_native_at(&self, surface: Surface, source: Timestamp, arrived: Instant) {
 		let arrived = self.at(arrived);
 		let mut state = self.state.lock().unwrap();
@@ -190,6 +204,13 @@ impl FrameChannel {
 		self.notify.notify_one();
 	}
 
+	#[cfg_attr(
+		target_os = "android",
+		allow(
+			dead_code,
+			reason = "the Android camera stamps frames by its sensor and ends only by failing"
+		)
+	)]
 	fn publish(&self, frame: Frame) {
 		let mut state = self.state.lock().unwrap();
 		if state.closed {
@@ -230,6 +251,13 @@ impl FrameChannel {
 	}
 
 	/// Mark the source ended, so a parked [`recv`](Self::recv) returns `None`.
+	#[cfg_attr(
+		target_os = "android",
+		allow(
+			dead_code,
+			reason = "the Android camera stamps frames by its sensor and ends only by failing"
+		)
+	)]
 	pub(super) fn close(&self) {
 		let mut state = self.state.lock().unwrap();
 		state.closed = true;

@@ -20,8 +20,10 @@
 //!   timeline semaphore. Encoders import and convert it on its device, with
 //!   no CPU download fallback, then return its producer slot after GPU completion.
 //! - `Surface::HardwareBuffer` is an Android `AHardwareBuffer`, produced by the
-//!   MediaCodec decoder rendering into an `ImageReader`. A GPU consumer imports
-//!   it as a GL or Vulkan image; `into_i420` reads the planes back instead.
+//!   MediaCodec decoder and camera capture, each delivering into an
+//!   `ImageReader`. The MediaCodec encoder draws it into its input surface on
+//!   the GPU, and other GPU consumers import it as a GL or Vulkan image;
+//!   `into_i420` reads the planes back instead.
 //! - `Surface::I420` is CPU-resident planar I420, for the CPU encode path and
 //!   platforms without a zero-copy capture.
 //!
@@ -465,7 +467,7 @@ pub enum Surface {
 	#[cfg(target_os = "linux")]
 	DmaBuf(DmaBuf),
 	/// Zero-copy GPU buffer (Android `AHardwareBuffer`, 4:2:0 8-bit). Produced
-	/// only by the MediaCodec decoder.
+	/// by the MediaCodec decoder and camera capture.
 	#[cfg(all(target_os = "android", feature = "mediacodec"))]
 	HardwareBuffer(android::HardwareBuffer),
 	/// CPU-resident planar I420.
@@ -513,7 +515,8 @@ impl Surface {
 
 	/// A second handle on this picture, which capture keeps to repeat a still
 	/// screen. A GPU surface is retained rather than copied. `None` for an Android
-	/// buffer, which holds a decoder's queue slot and never comes from capture.
+	/// buffer, which holds a slot in its producer's queue and comes only from a
+	/// camera, which delivers on its own cadence and is never repeated.
 	#[cfg(feature = "capture")]
 	pub(crate) fn retain(&self) -> Option<Self> {
 		Some(match self {
@@ -1380,8 +1383,13 @@ pub mod android {
 	// would claim concurrent acquires are sound when nothing performs them.
 
 	impl Reader {
-		pub(crate) fn new(reader: ImageReader) -> Self {
-			Self(reader)
+		/// Share `reader` between its producer and every frame acquired from it.
+		#[allow(
+			clippy::arc_with_non_send_sync,
+			reason = "each holder asserts its own thread safety, as the note above says"
+		)]
+		pub(crate) fn shared(reader: ImageReader) -> Arc<Self> {
+			Arc::new(Self(reader))
 		}
 	}
 
@@ -1393,31 +1401,42 @@ pub mod android {
 		}
 	}
 
-	/// A decoded picture still in GPU memory, as an Android `AHardwareBuffer`.
+	/// A picture still in GPU memory, as an Android `AHardwareBuffer`.
 	///
-	/// The MediaCodec decoder renders into an `ImageReader` and hands out the
-	/// images it acquires, so the picture reaches a GL or Vulkan consumer without
-	/// a CPU round trip. [`buffer`](Self::buffer) is that handle; everything else
-	/// goes through [`Surface::into_i420`](crate::Surface::into_i420), which reads
-	/// the planes back.
+	/// The MediaCodec decoder and camera capture both deliver into an
+	/// `ImageReader` and hand out the images they acquire, so the picture reaches
+	/// a GL or Vulkan consumer, the MediaCodec encoder included, without a CPU
+	/// round trip. [`buffer`](Self::buffer) is that handle; everything else goes
+	/// through [`Surface::into_i420`](crate::Surface::into_i420), which reads the
+	/// planes back.
 	///
-	/// A frame occupies a slot in the decoder's fixed-size buffer queue for as long
-	/// as it lives, and the decoder stalls once the queue is empty. Draw and drop
-	/// rather than holding a backlog.
+	/// A frame occupies a slot in its producer's fixed-size buffer queue for as
+	/// long as it lives, and the producer stalls once the queue is empty. Draw and
+	/// drop rather than holding a backlog.
 	pub struct HardwareBuffer {
 		/// The reader owns the queue each image is a slot in, and deleting it
 		/// invalidates images already acquired from it, so a frame outliving its
-		/// decoder has to keep the reader alive too.
+		/// producer has to keep the reader alive too.
 		_reader: Arc<Reader>,
 		image: Image,
 		/// The image's own `AHardwareBuffer`, borrowed: valid while `image` is.
 		buffer: NonNull<c_void>,
+		/// The whole allocation, which the visible rectangle sits inside: a GPU
+		/// consumer samples by it.
+		pub(crate) allocation: Size,
 		pub(crate) left: u32,
 		pub(crate) top: u32,
 		pub(crate) width: u32,
 		pub(crate) height: u32,
 		/// The space the samples are in, from the stream the decoder read.
 		pub(crate) color: Option<Color>,
+	}
+
+	#[cfg(test)]
+	thread_local! {
+		/// CPU read-backs made on this thread, so a test can prove a path it drove
+		/// never took one.
+		pub(crate) static DOWNLOADS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 	}
 
 	// SAFETY: an `AImage` is an owned handle to one buffer-queue slot, so it is not
@@ -1432,27 +1451,25 @@ pub mod android {
 	unsafe impl Sync for HardwareBuffer {}
 
 	impl HardwareBuffer {
+		/// Wrap an image acquired from `reader`, showing its visible rectangle.
+		///
 		/// Fails when the image has no hardware buffer behind it, which is what a
 		/// reader created without hardware buffer usage reports.
-		pub(crate) fn new(
-			reader: Arc<Reader>,
-			image: Image,
-			left: u32,
-			top: u32,
-			width: u32,
-			height: u32,
-		) -> Result<Self, Error> {
+		pub(crate) fn new(reader: Arc<Reader>, image: Image) -> Result<Self, Error> {
+			let (left, top, width, height) = visible(&image)?;
 			// The getter borrows: the handle belongs to the image and lives as long as it.
-			let buffer = image
+			let handle = image
 				.hardware_buffer()
 				.map_err(|e| Error::codec(anyhow::anyhow!("AImage_getHardwareBuffer failed: {e}")))?;
-			let buffer = NonNull::new(buffer.as_ptr())
+			let described = handle.describe();
+			let buffer = NonNull::new(handle.as_ptr())
 				.expect("AImage_getHardwareBuffer never returns null")
 				.cast();
 			Ok(Self {
 				_reader: reader,
 				image,
 				buffer,
+				allocation: Size::new(described.width, described.height),
 				left,
 				top,
 				width,
@@ -1503,6 +1520,8 @@ pub mod android {
 		/// both are read off the image rather than assumed, so a planar device and a
 		/// semi-planar one produce the same bytes here.
 		pub(crate) fn download_i420(&self) -> Result<I420, Error> {
+			#[cfg(test)]
+			DOWNLOADS.with(|downloads| downloads.set(downloads.get() + 1));
 			let (w, h) = (self.width as usize, self.height as usize);
 			let (cw, ch) = (w / 2, h / 2);
 
@@ -1592,6 +1611,45 @@ pub mod android {
 			}
 			Ok(())
 		}
+	}
+
+	/// The picture's visible rectangle as `(left, top, width, height)`, both
+	/// dimensions rounded down to even.
+	///
+	/// The crop rectangle rather than the buffer dimensions: a coded picture is
+	/// padded up to a macroblock multiple, so 1080 lines arrive as a 1088-line
+	/// buffer, and the crop is what says how much of it is the picture. A crop
+	/// that falls outside the buffer or is empty is ignored in favor of the whole
+	/// buffer.
+	fn visible(image: &Image) -> Result<(u32, u32, u32, u32), Error> {
+		let fail = |what: &str, e: ndk::media_error::MediaError| {
+			Error::codec(anyhow::anyhow!("failed to read an image's {what}: {e}"))
+		};
+		let width = image.width().map_err(|e| fail("width", e))?;
+		let height = image.height().map_err(|e| fail("height", e))?;
+		let crop = image.crop_rect().map_err(|e| fail("crop", e))?;
+
+		let (mut left, mut top, mut w, mut h) = (0, 0, width, height);
+		let (cropped_w, cropped_h) = (crop.right - crop.left, crop.bottom - crop.top);
+		if crop.left >= 0
+			&& crop.top >= 0
+			&& crop.right <= width
+			&& crop.bottom <= height
+			&& cropped_w > 0
+			&& cropped_h > 0
+		{
+			(left, top, w, h) = (crop.left, crop.top, cropped_w, cropped_h);
+		}
+
+		// 4:2:0 chroma is 2x2, so an odd dimension has no whole chroma sample to go
+		// with its last row or column.
+		let (w, h) = (w.max(0) as u32 & !1, h.max(0) as u32 & !1);
+		if w == 0 || h == 0 {
+			return Err(Error::codec(anyhow::anyhow!(
+				"an ImageReader produced a {width}x{height} image, which is not a picture"
+			)));
+		}
+		Ok((left as u32, top as u32, w, h))
 	}
 
 	#[cfg(test)]

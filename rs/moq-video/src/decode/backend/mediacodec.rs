@@ -30,7 +30,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use moq_net::Timestamp;
 use ndk::hardware_buffer::HardwareBufferUsage;
-use ndk::media::image_reader::{AcquireResult, Image, ImageFormat, ImageReader};
+use ndk::media::image_reader::{AcquireResult, ImageFormat, ImageReader};
 use ndk::media::media_codec::{self, DequeuedInputBufferResult, DequeuedOutputBufferInfoResult, MediaCodecDirection};
 use ndk::media::media_format::MediaFormat;
 use ndk::media_error::MediaError;
@@ -240,7 +240,7 @@ impl MediaCodec {
 		tracing::info!(decoder = NAME, codec = codec.label(), "opened video decoder");
 		Ok(Box::new(Self {
 			codec: decoder,
-			reader: Arc::new(Reader::new(reader)),
+			reader: Reader::shared(reader),
 			images,
 			image_generation: 0,
 			pending_images: 0,
@@ -378,8 +378,7 @@ impl MediaCodec {
 					// The codec's microseconds, scaled to nanoseconds, name the access
 					// unit whose exact timestamp the picture gets back.
 					let timestamp = self.submitted.restore(nanos.max(0) as u64 / 1_000)?;
-					let (left, top, width, height) = image_size(&image)?;
-					let buffer = HardwareBuffer::new(self.reader.clone(), image, left, top, width, height)?;
+					let buffer = HardwareBuffer::new(self.reader.clone(), image)?;
 					self.ready
 						.push_back(Frame::new(timestamp, Surface::HardwareBuffer(buffer)));
 				}
@@ -547,37 +546,6 @@ fn decoder_format(mime: &str, width: i32, height: i32) -> MediaFormat {
 	format
 }
 
-/// The picture's visible size, both dimensions rounded down to even.
-///
-/// The crop rectangle rather than the buffer dimensions: a coded picture is
-/// padded up to a macroblock multiple, so 1080 lines arrive as a 1088-line
-/// buffer, and the crop is what says how much of it is the picture. Taken only
-/// when the crop is anchored at the origin, since the read-back walks each plane
-/// from there; a decoder that offsets its crop gets the whole buffer rather than
-/// a picture shifted by the offset.
-fn image_size(image: &Image) -> Result<(u32, u32, u32, u32), Error> {
-	let width = image.width().map_err(|e| reader_err("read an image's width", e))?;
-	let height = image.height().map_err(|e| reader_err("read an image's height", e))?;
-	let crop = image.crop_rect().map_err(|e| reader_err("read an image's crop", e))?;
-
-	let (mut left, mut top, mut w, mut h) = (0, 0, width, height);
-	let (cropped_w, cropped_h) = (crop.right - crop.left, crop.bottom - crop.top);
-	if crop.left >= 0 && crop.top >= 0 && crop.right <= width && crop.bottom <= height && cropped_w > 0 && cropped_h > 0
-	{
-		(left, top, w, h) = (crop.left, crop.top, cropped_w, cropped_h);
-	}
-
-	// 4:2:0 chroma is 2x2, so an odd dimension has no whole chroma sample to go
-	// with its last row or column.
-	let (w, h) = (w.max(0) as u32 & !1, h.max(0) as u32 & !1);
-	if w == 0 || h == 0 {
-		return Err(Error::codec(anyhow::anyhow!(
-			"MediaCodec produced a {width}x{height} image, which is not a picture"
-		)));
-	}
-	Ok((left as u32, top as u32, w, h))
-}
-
 /// Wrap an NDK media error from the codec, naming the call that produced it.
 fn codec_err(what: &str, error: MediaError) -> Error {
 	Error::codec(anyhow::anyhow!("failed to {what} on the MediaCodec decoder: {error}"))
@@ -653,6 +621,118 @@ mod tests {
 		assert!(
 			luma.iter().all(|byte| byte.abs_diff(0x80) <= 8),
 			"the read-back luma plane should still be mid-gray",
+		);
+	}
+
+	/// The path the encoder's surface input exists for: a picture this decoder
+	/// left in a hardware buffer is drawn into a second encoder without a CPU
+	/// read-back, and decodes back upright, the dark half still on top.
+	#[test]
+	#[ignore = "needs an Android device or emulator: just rs android-test"]
+	fn reencodes_a_hardware_buffer_without_reading_it_back() {
+		use crate::encode::{Backend as EncodeBackend, Config as EncodeConfig, Encoder};
+
+		let size = crate::Size::new(320, 240);
+		let encoder = || {
+			let mut config = EncodeConfig::new(size.width, size.height, crate::FrameRate::new(30, 1).unwrap());
+			config.backend = EncodeBackend::Named(NAME.to_owned());
+			Encoder::new(&config).expect("a MediaCodec encoder")
+		};
+		let decoder = || MediaCodec::open(&Codec::H264.into(), &Config::new()).expect("a MediaCodec decoder");
+
+		// Dark on top, bright below, in studio range so neither end clips.
+		let mut data = vec![0x80; crate::I420::len(size).unwrap()];
+		let luma = (size.width * size.height) as usize;
+		data[..luma / 2].fill(0x30);
+		data[luma / 2..luma].fill(0xd0);
+		let picture = crate::I420::new(size, data).unwrap();
+
+		let mut first = encoder();
+		let mut units = Vec::new();
+		first.cut().unwrap();
+		for index in 0..10u64 {
+			let frame = Frame::new(
+				Timestamp::from_micros(index * 33_333).unwrap(),
+				Surface::I420(picture.clone()),
+			);
+			units.extend(first.encode_all(&frame).unwrap());
+		}
+		units.extend(first.flush_all().unwrap());
+
+		// Each decoded picture goes straight into the second encoder, so the
+		// decoder's few images are back in its queue before it needs them.
+		let mut decoder_a = decoder();
+		let mut second = encoder();
+		second.cut().unwrap();
+		let before = crate::frame::android::DOWNLOADS.get();
+		let mut drawn = 0;
+		let mut reencoded = Vec::new();
+		let mut reencode = |frame: Frame| {
+			assert!(
+				matches!(frame.surface, Surface::HardwareBuffer(_)),
+				"the decoder should hand over a hardware buffer",
+			);
+			drawn += 1;
+			reencoded.extend(second.encode_all(&frame).unwrap());
+			// A publisher flushes at each group's end, which retires the codec, and
+			// the next picture attaches a fresh one to the same input surface.
+			if drawn == 5 {
+				reencoded.extend(second.flush_all().unwrap());
+				second.cut().unwrap();
+			}
+		};
+		for unit in units {
+			for frame in decoder_a
+				.decode_all(unit.payload, unit.timestamp, unit.keyframe)
+				.unwrap()
+			{
+				reencode(frame);
+			}
+		}
+		for frame in decoder_a.flush_all().unwrap() {
+			reencode(frame);
+		}
+		reencoded.extend(second.flush_all().unwrap());
+		assert!(drawn > 5, "too little decoded from the first encode: {drawn}");
+		assert_eq!(
+			crate::frame::android::DOWNLOADS.get(),
+			before,
+			"a hardware buffer was read back to the CPU on its way into the encoder",
+		);
+
+		// One group before the flush and one after, each opening with a keyframe
+		// that carries its parameter sets.
+		let keyframes: Vec<_> = reencoded.iter().filter(|unit| unit.keyframe).collect();
+		assert!(keyframes.len() >= 2, "a keyframe opens each group");
+		assert!(reencoded[0].keyframe);
+		for keyframe in keyframes {
+			moq_mux::codec::h264::config(&keyframe.payload).expect("a keyframe carrying its own parameter sets");
+		}
+
+		let mut decoder_b = decoder();
+		let mut frames = Vec::new();
+		for unit in reencoded {
+			frames.extend(
+				decoder_b
+					.decode_all(unit.payload, unit.timestamp, unit.keyframe)
+					.unwrap(),
+			);
+		}
+		frames.extend(decoder_b.flush_all().unwrap());
+		let last = frames.into_iter().last().expect("the second encode decodes");
+		assert_eq!(last.size(), size);
+		let i420 = last.surface.into_i420().expect("read back to I420");
+		let mean = |rows: &[u8]| rows.iter().map(|&byte| u64::from(byte)).sum::<u64>() / rows.len() as u64;
+		// A margin of rows either side of the edge, where the codec may blur it.
+		let width = size.width as usize;
+		let half = luma / 2;
+		let top = mean(&i420.y()[..half - 16 * width]);
+		let bottom = mean(&i420.y()[half + 16 * width..luma]);
+		eprintln!("re-encoded luma: top {top}, bottom {bottom} (0x30 = 48 and 0xd0 = 208 in)");
+		assert!(top.abs_diff(0x30) <= 24, "the top should still be dark, read {top}");
+		assert!(
+			bottom.abs_diff(0xd0) <= 24,
+			"the bottom should still be bright, read {bottom}"
 		);
 	}
 }

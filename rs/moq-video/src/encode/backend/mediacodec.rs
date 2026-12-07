@@ -1,8 +1,14 @@
 //! Hardware H.264 / H.265 backend via Android MediaCodec (`AMediaCodec`).
 //!
-//! Runs the codec in synchronous ByteBuffer mode: each raw frame is written into
-//! a dequeued input buffer as NV12, and the finished access units are drained
-//! back out. MediaCodec emits Annex-B, which is what the matching catalog
+//! Runs the codec synchronously, taking each picture through whichever input
+//! suits it. A CPU frame is written into a dequeued input buffer as NV12. A GPU
+//! frame (`Surface::HardwareBuffer`, from camera capture or the MediaCodec
+//! decoder) is drawn into the codec's input surface instead (see [`gl`]), which
+//! scales it on the way and never reads it back to the CPU. The codec is
+//! configured for one input or the other, so a frame of the other kind ends the
+//! current codec's stream and opens one that takes it; a capture or a transcode
+//! settles on one kind from its first frame. Either way the finished access
+//! units are drained back out. MediaCodec emits Annex-B, which is what the matching catalog
 //! importer wants (`moq_mux` avc3 / hev1 mode), so unlike VideoToolbox there is
 //! no AVCC rewrite. The parameter sets arrive once as a codec-config buffer and
 //! are prepended to every keyframe that doesn't already carry them, which is
@@ -44,10 +50,15 @@ use ndk::media::media_codec::{
 use ndk::media::media_format::MediaFormat;
 use ndk::media_error::MediaError;
 
+use ndk::native_window::NativeWindow;
+
 use super::super::encoder::{Applied, Codec, Config, Qp};
 use super::{Backend, Encoded};
 use crate::color::{Matrix, Primaries, Range, Transfer};
-use crate::{Error, Frame, I420};
+use crate::frame::android::HardwareBuffer;
+use crate::{Error, Frame, I420, Size, Surface};
+
+mod gl;
 
 pub(crate) const NAME: &str = "mediacodec";
 
@@ -84,6 +95,9 @@ const KEY_VIDEO_QP_MAX: &str = "video-qp-max";
 /// interleaved chroma plane. The one raw format every MediaCodec encoder
 /// accepts.
 const COLOR_FORMAT_NV12: i32 = 21;
+
+/// `COLOR_FormatSurface`: the codec reads its pictures from an input surface.
+const COLOR_FORMAT_SURFACE: i32 = 0x7F00_0789;
 
 /// `BITRATE_MODE_CBR`. A live track is sized by its uplink, not by its content,
 /// so a constant rate is what the congestion controller's estimate means.
@@ -134,6 +148,10 @@ const DRAIN_ROUNDS: u32 = 20;
 
 pub(crate) struct MediaCodec {
 	session: Session,
+	/// The input surface GPU frames are drawn into, made by the first one and
+	/// kept for every codec after it. Declared after `session` so a codec
+	/// detaches from it before it goes.
+	surface: Option<gl::Input>,
 	/// What the codec is configured with, to open a fresh one after a flush.
 	format: MediaFormat,
 	/// Which codec's NAL headers to read, for spotting a keyframe that already
@@ -166,23 +184,42 @@ pub(crate) struct MediaCodec {
 
 /// Where the encoder is between opening and the end of its stream.
 enum Session {
-	/// A codec taking frames.
-	Open(media_codec::MediaCodec),
-	/// A flush took the codec through end of stream and released it, and the next
-	/// picture opens a fresh one. Android promises no way back out of end of
-	/// stream: Codec2's software AVC encoder (an emulator's) stays there through
-	/// both `AMediaCodec_flush` and a stop and restart, dropping the next pictures
-	/// and opening with a P-frame.
+	/// A codec taking frames through `Input`.
+	Open(media_codec::MediaCodec, Input),
+	/// A flush took the codec through end of stream and released it, or a frame
+	/// of the other kind retired it, and the next picture opens a fresh one.
+	/// Android promises no way back out of end of stream: Codec2's software AVC
+	/// encoder (an emulator's) stays there through both `AMediaCodec_flush` and a
+	/// stop and restart, dropping the next pictures and opening with a P-frame.
 	Drained,
 	/// A drain or a reopen failed, so it takes no more input.
 	Ended,
+}
+
+/// How a codec takes its pictures, fixed when it is configured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Input {
+	/// CPU NV12 written into its input buffers.
+	Buffers,
+	/// GPU pictures drawn into its input surface.
+	Surface,
+}
+
+impl Input {
+	/// The input a frame in `surface` goes through.
+	fn of(surface: &Surface) -> Self {
+		match surface {
+			Surface::HardwareBuffer(_) => Self::Surface,
+			_ => Self::Buffers,
+		}
+	}
 }
 
 impl Session {
 	/// The open codec, failing when there is none.
 	fn codec(&self) -> Result<&media_codec::MediaCodec, Error> {
 		match self {
-			Self::Open(codec) => Ok(codec),
+			Self::Open(codec, _) => Ok(codec),
 			Self::Drained => Err(Error::codec(anyhow::anyhow!(
 				"the MediaCodec encoder has no codec open after its flush"
 			))),
@@ -200,8 +237,11 @@ fn ended() -> Error {
 
 impl MediaCodec {
 	pub(crate) fn open(config: &Config) -> Result<Box<dyn Backend>, Error> {
+		// Opened on input buffers, so a device that cannot encode the config at all
+		// fails here, where selection can move on. A first frame on the GPU
+		// reconfigures it before anything is fed.
 		let format = encoder_format(config, mime(config.codec))?;
-		let codec = start(config.codec, &format)?;
+		let codec = start(config.codec, &format, None)?;
 
 		tracing::info!(
 			encoder = NAME,
@@ -211,7 +251,8 @@ impl MediaCodec {
 			"opened video encoder"
 		);
 		Ok(Box::new(Self {
-			session: Session::Open(codec),
+			session: Session::Open(codec, Input::Buffers),
+			surface: None,
 			format,
 			kind: config.codec,
 			width: config.width as usize,
@@ -247,8 +288,7 @@ impl MediaCodec {
 			.map_err(|e| codec_err("request a sync frame", e))
 	}
 
-	/// Write one frame into a free input buffer, dropping it if the codec is
-	/// backed up behind frames already in flight.
+	/// Hand one frame to the codec through the input it was opened for.
 	fn submit(&mut self, frame: &Frame, cut: bool) -> Result<(), Error> {
 		if cut {
 			// Keep the request pending until a frame is actually accepted. A full
@@ -258,8 +298,40 @@ impl MediaCodec {
 			self.request_keyframe()?;
 		}
 
-		let i420 = frame.surface.to_i420()?;
-		let size = I420::len(crate::Size::new(self.width as u32, self.height as u32))?;
+		let submitted = match &frame.surface {
+			Surface::HardwareBuffer(buffer) => self.draw(buffer)?,
+			surface => self.write(surface)?,
+		};
+		if !submitted {
+			tracing::debug!(encoder = NAME, "no input buffer available, dropping a frame");
+			return Ok(());
+		}
+
+		self.pending.push_back((self.sample_time(), frame.timestamp));
+		self.frame_index += 1;
+		self.keyframe_pending = false;
+		Ok(())
+	}
+
+	/// Draw a GPU frame into the input surface. Never drops it: queuing waits for
+	/// the codec to free a buffer instead (see [`gl::Input::draw`]).
+	fn draw(&mut self, buffer: &HardwareBuffer) -> Result<bool, Error> {
+		// The codec echoes this back in microseconds, so it pairs with `pending`
+		// exactly as an input buffer's sample time does.
+		let nanos = self.sample_time().saturating_mul(1_000);
+		let surface = self
+			.surface
+			.as_mut()
+			.ok_or_else(|| Error::codec(anyhow::anyhow!("the MediaCodec encoder has no input surface open")))?;
+		surface.draw(buffer, nanos)?;
+		Ok(true)
+	}
+
+	/// Write a CPU frame into a free input buffer, dropping it if the codec is
+	/// backed up behind frames already in flight.
+	fn write(&mut self, surface: &Surface) -> Result<bool, Error> {
+		let i420 = surface.to_i420()?;
+		let size = I420::len(Size::new(self.width as u32, self.height as u32))?;
 		let sample_time = self.sample_time();
 
 		// With nothing in flight the codec owes no output, so a missing input buffer
@@ -299,16 +371,7 @@ impl MediaCodec {
 			// the drain around this call is what frees a buffer for the next one.
 			DequeuedInputBufferResult::TryAgainLater => false,
 		};
-
-		if !submitted {
-			tracing::debug!(encoder = NAME, "no input buffer available, dropping a frame");
-			return Ok(());
-		}
-
-		self.pending.push_back((sample_time, frame.timestamp));
-		self.frame_index += 1;
-		self.keyframe_pending = false;
-		Ok(())
+		Ok(submitted)
 	}
 
 	/// Queue every access unit the codec has ready, waiting `timeout` on each
@@ -387,11 +450,15 @@ impl MediaCodec {
 		)))
 	}
 
-	/// Queue the empty buffer that marks the end of input.
-	///
-	/// ByteBuffer mode has no `AMediaCodec_signalEndOfInputStream`: that one is
-	/// for a codec fed through a surface.
+	/// Mark the end of input: `AMediaCodec_signalEndOfInputStream` on a codec fed
+	/// through its surface, or else an empty buffer flagged end of stream, since
+	/// that call is for a surface alone.
 	fn signal_end_of_input(&mut self) -> Result<(), Error> {
+		if let Session::Open(codec, Input::Surface) = &self.session {
+			return codec
+				.set_signal_end_of_input_stream()
+				.map_err(|e| codec_err("signal end of input", e));
+		}
 		let sample_time = self.sample_time();
 		for _ in 0..DRAIN_ROUNDS {
 			let codec = self.session.codec()?;
@@ -419,18 +486,64 @@ impl MediaCodec {
 			"MediaCodec never freed an input buffer for the end of stream"
 		)))
 	}
+
+	/// Retire a codec configured for the other input than `input`: drain its tail
+	/// if it holds one, as a flush does, then release it so the next picture opens
+	/// a fresh codec.
+	fn retire_unless(&mut self, input: Input) -> Result<(), Error> {
+		let Session::Open(_, open) = &self.session else {
+			return Ok(());
+		};
+		if *open == input {
+			return Ok(());
+		}
+		tracing::debug!(encoder = NAME, from = ?open, to = ?input, "switching the encoder's input");
+		self.flush()?;
+		// A flush with nothing in flight leaves the codec open, owing nothing.
+		if let Session::Open(..) = self.session {
+			self.session = Session::Drained;
+		}
+		Ok(())
+	}
+
+	/// Open a fresh codec taking pictures through `input`.
+	fn reopen(&mut self, input: Input) -> Result<(), Error> {
+		let codec = match input {
+			Input::Buffers => {
+				self.format.set_i32(KEY_COLOR_FORMAT, COLOR_FORMAT_NV12);
+				start(self.kind, &self.format, None)?
+			}
+			Input::Surface => {
+				self.format.set_i32(KEY_COLOR_FORMAT, COLOR_FORMAT_SURFACE);
+				match &self.surface {
+					Some(surface) => start(self.kind, &self.format, Some(surface.window()))?,
+					// The first: the surface is drawn into only once a codec has
+					// attached to it and sized its buffers.
+					None => {
+						let window = media_codec::MediaCodec::create_persistent_input_surface()
+							.map_err(|e| codec_err("create a persistent input surface", e))?;
+						let codec = start(self.kind, &self.format, Some(&window))?;
+						let size = Size::new(self.width as u32, self.height as u32);
+						self.surface = Some(gl::Input::new(window, size)?);
+						codec
+					}
+				}
+			}
+		};
+		self.session = Session::Open(codec, input);
+		Ok(())
+	}
 }
 
 impl Backend for MediaCodec {
 	fn encode(&mut self, frame: &Frame, cut: bool) -> Result<(), Error> {
-		if let Session::Drained = self.session {
-			self.session = match start(self.kind, &self.format) {
-				Ok(codec) => Session::Open(codec),
-				Err(err) => {
-					self.session = Session::Ended;
-					return Err(err);
-				}
-			};
+		let input = Input::of(&frame.surface);
+		self.retire_unless(input)?;
+		if let Session::Drained = self.session
+			&& let Err(err) = self.reopen(input)
+		{
+			self.session = Session::Ended;
+			return Err(err);
 		}
 		// Collect whatever the codec finished while the caller was elsewhere, so
 		// the input buffer asked for below isn't stuck behind an output nobody
@@ -477,7 +590,7 @@ impl Backend for MediaCodec {
 		// one that took, so a device that ignores this reports success.
 		let bitrate = clamp_i32(bitrate);
 		match &self.session {
-			Session::Open(codec) => {
+			Session::Open(codec, _) => {
 				let mut params = MediaFormat::new();
 				params.set_i32(KEY_VIDEO_BITRATE, bitrate);
 				codec
@@ -494,6 +607,11 @@ impl Backend for MediaCodec {
 
 	fn can_cut(&self) -> bool {
 		true
+	}
+
+	/// A GPU frame scales in the draw into the input surface.
+	fn scales(&self, surface: &Surface) -> bool {
+		matches!(surface, Surface::HardwareBuffer(_))
 	}
 
 	fn name(&self) -> &'static str {
@@ -534,14 +652,20 @@ fn mime(codec: Codec) -> &'static str {
 	}
 }
 
-/// Create, configure, and start the device's preferred encoder for `codec`.
-fn start(codec: Codec, format: &MediaFormat) -> Result<media_codec::MediaCodec, Error> {
+/// Create, configure, and start the device's preferred encoder for `codec`,
+/// reading from `surface`, a persistent input surface, when there is one.
+fn start(codec: Codec, format: &MediaFormat, surface: Option<&NativeWindow>) -> Result<media_codec::MediaCodec, Error> {
 	let mime = mime(codec);
 	let encoder = media_codec::MediaCodec::from_encoder_type(mime)
 		.ok_or_else(|| Error::codec(anyhow::anyhow!("no MediaCodec encoder for {mime}")))?;
 	encoder
 		.configure(format, None, MediaCodecDirection::Encoder)
 		.map_err(|e| codec_err("configure", e))?;
+	if let Some(surface) = surface {
+		encoder
+			.set_input_surface(surface)
+			.map_err(|e| codec_err("attach the input surface", e))?;
+	}
 	encoder.start().map_err(|e| codec_err("start", e))?;
 	Ok(encoder)
 }

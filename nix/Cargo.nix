@@ -22657,6 +22657,12 @@ rec {
             ];
           }
           {
+            name = "ndk-sys";
+            packageId = "ndk-sys";
+            optional = true;
+            target = { target, features }: ("android" == target."os" or null);
+          }
+          {
             name = "objc2";
             packageId = "objc2 0.6.5";
             target = { target, features }: ("macos" == target."os" or null);
@@ -22869,7 +22875,10 @@ rec {
             "v4l2"
             "vaapi"
           ];
-          "mediacodec" = [ "dep:ndk" ];
+          "mediacodec" = [
+            "dep:ndk"
+            "dep:ndk-sys"
+          ];
           "nvidia" = [
             "dep:ash"
             "dep:cudarc"

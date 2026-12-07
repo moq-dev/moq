@@ -37,8 +37,13 @@ Per-platform, picked at compile time:
   even dimensions. Builds before 19041 return `Error::Unsupported`, with no
   older capture fallback. The system capture border remains unless borderless
   access is available (build 20348+) and granted.
+- **Android** (with `mediacodec`, API 26+): Camera2 through the NDK (camera
+  only; the app holds `android.permission.CAMERA`), yielding `AHardwareBuffer`
+  surfaces that the MediaCodec encoder draws into its input surface on the GPU,
+  with no CPU copy. The default camera is the first facing back. Screen capture
+  is not supported yet.
 
-`capture::cameras()` lists AVFoundation, V4L2, or Media Foundation cameras with
+`capture::cameras()` lists AVFoundation, V4L2, Media Foundation, or Camera2 cameras with
 identifiers accepted by `capture::Source::Camera`. With the `pipewire` feature,
 a Linux webcam that PipeWire fronts lists as `pipewire:<node name>` rather than
 `/dev/videoN`, because PipeWire lets several clients share it, and the default

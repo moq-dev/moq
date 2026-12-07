@@ -5054,6 +5054,7 @@ dependencies = [
  "moq-mux",
  "moq-net",
  "ndk",
+ "ndk-sys",
  "objc2 0.6.5",
  "objc2-av-foundation",
  "objc2-core-foundation",
