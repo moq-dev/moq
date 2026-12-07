@@ -1130,6 +1130,10 @@ pub struct moq_origin_config {
 	/// the broadcasts this origin learned from its other sessions. Off, a moq-lite-07 peer
 	/// sees only broadcasts published on this origin. Older versions forward both either way.
 	pub proxy: bool,
+	/// Keep a standby for each track read through a peer, moving the track to the next-best
+	/// route to the same publisher once the route it reads falls behind by more than the
+	/// readers' max age.
+	pub standby: bool,
 }
 
 /// How a route advertises itself: its visibility at creation, a static cost and, optionally,
@@ -2377,6 +2381,7 @@ pub unsafe extern "C" fn moq_origin_create_with(config: *const moq_origin_config
 	let mut origin = moq_net::origin::Config::default();
 	if let Some(config) = unsafe { config.as_ref() } {
 		origin.proxy = config.proxy;
+		origin.standby = config.standby;
 	}
 	ffi::enter(move || State::lock().origin.create(origin))
 }

@@ -419,16 +419,12 @@ export class Listing {
 	}
 }
 
-let makeTracks: (listing: Listing, owner?: object) => Tracks;
-
 /**
  * List a broadcast's tracks, ending `owner`'s older listing of it with CANCELLED.
  *
  * @internal
  */
-export function listTracks(listing: Listing, owner?: object): Tracks {
-	return makeTracks(listing, owner);
-}
+export let listTracks: (listing: Listing, owner?: object) => Tracks;
 
 /**
  * The tracks a broadcast lists, from its consumer's `tracks()`.
@@ -452,7 +448,7 @@ export class Tracks {
 	}
 
 	static {
-		makeTracks = (listing, owner) => new Tracks(listing, owner);
+		listTracks = (listing, owner) => new Tracks(listing, owner);
 	}
 
 	/**

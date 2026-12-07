@@ -210,7 +210,7 @@ impl BroadcastState {
 			request.reject(err.clone());
 		}
 		self.datagram_source = None;
-		for track in self.tracks.iter() {
+		for track in self.tracks.values() {
 			track.reject(err.clone());
 		}
 	}
@@ -220,7 +220,7 @@ impl BroadcastState {
 	fn close_listing(&mut self) {
 		let finished: HashSet<Arc<str>> = self
 			.tracks
-			.iter()
+			.values()
 			.filter(|track| !track.key().meta && track.is_finished())
 			.map(|track| track.name().clone())
 			.collect();
@@ -1531,7 +1531,7 @@ impl Demand {
 			let mut state = state.lock();
 			let open = state
 				.tracks
-				.iter()
+				.values()
 				.filter(|track| !track.is_closed())
 				.cloned()
 				.collect();
@@ -1553,7 +1553,7 @@ impl Demand {
 			return false;
 		}
 		let state = self.state.read();
-		!state.requests.is_empty() || state.tracks.iter().any(|track| track.is_wanted())
+		!state.requests.is_empty() || state.tracks.values().any(|track| track.is_wanted())
 	}
 
 	/// Resolves to [`wanted`](Self::wanted) once it differs from what this handle last
@@ -1661,7 +1661,7 @@ impl Consumer {
 		self.state
 			.read()
 			.tracks
-			.iter()
+			.values()
 			.filter(|track| !track.is_closed())
 			.count()
 	}

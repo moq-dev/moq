@@ -21,7 +21,7 @@ Carried forward from deleted `quest/m3/verify-failover-source-closure.md` (cause
 
 Decided 2026-12-03 (maintainer, `/quest-import` of [#10493](https://github.com/moq-dev/moq/issues/10493)): ✅ the replacement machines model the temporary cutoff (`track::Producer::abort_at`, lite-07 `SUBSCRIBE_ABORT`) from [moq-dev/moq#10492](https://github.com/moq-dev/moq/pull/10492), which `ResumeReader.tla` and `FailoverChain.tla` only approximate as `Down(t)` and `Switch` (rejected: adding a cutoff transition to the `.tla` specs this quest deletes). Cover a source that repeats its cutoff without progress and one that continues past it: the front re-asks a received copy's source once per cutoff that moved further, never for a local candidate (`front.rs` `track_ended`); `origin.rs` `TrackIo::end` cuts the logical track off at the last cutoff; `Reader::poll_end` waits on a cut copy for the front; and `learn_end` latches only clean ends. This item assumes #10492 has merged by the time this quest starts. If it closed unmerged, drop the item; if it changed shape, model what landed.
 
-Decided 2026-12-04 (maintainer, `/quest-plan` on proving MoQ works): ✅ moved to `m3` and gated on [simplify-net-model](/quest/m3/simplify-net-model.md) and resume-track-consolidation (deleted 2026-12-06 as unimplementable as planned, so that gate is removed; the idea lives on in [moq-dev/moq#10821](https://github.com/moq-dev/moq/issues/10821)) so `moq-net/src/model` is simplified and consolidated into pure state machines before proving them (rejected: running in parallel with `simplify-net-model`).
+Decided 2026-12-04 (maintainer, `/quest-plan` on proving MoQ works): ✅ moved to `m3` and gated on `simplify-net-model` ([moq-dev/moq#10826](https://github.com/moq-dev/moq/pull/10826)) and resume-track-consolidation (deleted 2026-12-06 as unimplementable as planned, so that gate is removed; the idea lives on in [moq-dev/moq#10821](https://github.com/moq-dev/moq/issues/10821)) so `moq-net/src/model` is simplified and consolidated into pure state machines before proving them (rejected: running in parallel with `simplify-net-model`).
 
 Implicit invariants to extract and check beyond existing `.tla` rules:
 - Ordered reads, budgets/expiry, range edits, drops, refusals, caps, and multi-route group provenance across switches (the exact paths that historically caused multi-PR patch chains).
@@ -29,10 +29,6 @@ Implicit invariants to extract and check beyond existing `.tla` rules:
 - Verify every invariant previously in `ResumeReader.tla`, `FailoverChain.tla`, and `StaleRecover.tla` holds on the pure Rust machines (with `kla::live` replacing TLC's fairness configs), then delete `rs/moq-net/verify/{resume,failover,recover}/` and `.agents/skills/verify-{resume,failover}/` and remove their Nightly `tla` matrix legs.
 
 Public API: none. Wire: none.
-
-## Required
-
-- [Audit and simplify niche features in moq-net's model](/quest/m3/simplify-net-model.md) - cuts niche model abstractions before proving them
 
 ## Closes
 

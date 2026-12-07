@@ -164,6 +164,23 @@ pub struct Config {
 	/// A republish ranks the same and a restart carries a new identity, epoch, or
 	/// publisher, so neither waits. Zero disables this too.
 	pub(crate) update_hold: Duration,
+
+	/// Whether a track read here watches a second route to the same broadcast and moves to it
+	/// once its own stalls: off (the default) or on.
+	///
+	/// On, each track a reader here subscribes to for its payload holds a metadata-only
+	/// subscription, a standby, on the next-best route to the same broadcast identity. When a
+	/// frame the standby reported is still missing from the route the track reads after the
+	/// readers' budget (the widest max age they ask, or 2 s), that track alone moves to the
+	/// standby's route, resuming from its first missing frame, and the route it left serves it
+	/// again only once that one stops. This recovers a route that died without a close before
+	/// the transport's idle timeout, and one whose session stays up while its media stalls,
+	/// which nothing else does. A standby about doubles a track's subscription state and sends
+	/// its headers down a second path: a node on links that stall turns it on, a CDN tier
+	/// leaves it off. Off, it costs nothing. Only a route that carries the broadcast's identity
+	/// (moq-lite-07) can be a standby. A reader that only fetches groups, or only asks a
+	/// track's info, gets no standby: its track stays on its route as it would with this off.
+	pub standby: bool,
 }
 
 /// Lite-06 churn: the mitigations an announce cursor applies while a withdrawal hunts
@@ -228,6 +245,7 @@ impl Default for Config {
 			cache_duration: None,
 			proxy: false,
 			update_hold: DEFAULT_UPDATE_HOLD,
+			standby: false,
 		}
 	}
 }
@@ -2497,7 +2515,7 @@ impl Producer {
 		let (tasks, set) = TaskSet::new();
 		let scope = OriginScope::default();
 		let timers = Deadlines::new(Instant::ZERO);
-		let shared = SendCell::new(kio::Shared::new(OriginState::new(config.update_hold)));
+		let shared = SendCell::new(kio::Shared::new(OriginState::new(config.update_hold, config.standby)));
 		let pool = config.pool.clone();
 		let producer = Self {
 			node: config.node.unwrap_or_else(|| crate::NodeId::random().into()),
@@ -2618,6 +2636,7 @@ impl Producer {
 			cache_duration: self.cache_duration,
 			proxy: self.proxy,
 			update_hold: shared.update_hold,
+			standby: shared.standby,
 		}
 	}
 
@@ -2652,7 +2671,7 @@ impl Producer {
 			scope: OriginScope::empty(),
 			max_hops: MAX_HOP_LIMIT,
 			root: Path::default(),
-			shared: SendCell::new(kio::Shared::new(OriginState::new(DEFAULT_UPDATE_HOLD))),
+			shared: SendCell::new(kio::Shared::new(OriginState::new(DEFAULT_UPDATE_HOLD, false))),
 			pool: cache::Pool::default(),
 			cache_duration: None,
 			stats: stats::Session::default(),
@@ -4527,6 +4546,45 @@ struct TrackIo {
 	held: Option<super::resume::Held>,
 	/// Whether the track had a reader as of the last demand edge.
 	wanted: bool,
+	/// What the front asked the track's standby to watch; see [`super::standby`].
+	watch: Option<Watching>,
+}
+
+/// A track's standby as the front asked for it: on the alternate whose source is `source`
+/// (`None` while its route is still asked), reporting quiet after `patience` doublings.
+struct Watching {
+	source: Option<u64>,
+	patience: u32,
+	/// Open only while the track has a payload subscription: a reader holding the track
+	/// without one, such as a fetch or a downstream standby's metadata request, subscribes
+	/// nothing here.
+	standby: Option<super::standby::Standby>,
+}
+
+impl Watching {
+	/// Open the standby on `name`'s metadata copy from `sources` under `budget`.
+	fn open(
+		&self,
+		name: &track::Key,
+		sources: &HashMap<u64, broadcast::Consumer>,
+		budget: Duration,
+		timers: &Deadlines,
+	) -> super::standby::Standby {
+		let meta = track::Key {
+			name: name.name.clone(),
+			meta: true,
+		};
+		// No source yet: the standby reports only quiet, once its patience runs out with the
+		// route still unanswered.
+		let copy = (self.source)
+			.map(|source| {
+				(sources.get(&source))
+					.ok_or(Error::Stream(crate::StreamError::Unroutable))
+					.and_then(|source| source_track(source, &meta))
+			})
+			.transpose();
+		super::standby::Standby::new(copy, budget, self.patience, timers)
+	}
 }
 
 /// The logical track the front answers its readers with.
@@ -4852,6 +4910,32 @@ enum FrontStep {
 	/// Nobody lists the broadcast any more.
 	Unlisted,
 	Listed(Result<Option<broadcast::TracksEvent>, Error>),
+	/// The request through an alternate route resolved.
+	AlternateResolved(u64, Result<broadcast::Consumer, Error>),
+	/// A track's standby concluded.
+	Standby(track::Key, super::standby::Verdict),
+}
+
+/// What asking a route for the front's path came to at once.
+enum Ask {
+	/// A source, registered under this id.
+	Source(u64),
+	/// The route left the table or stopped serving: its refusal speaks for nobody.
+	Missing,
+	/// The route cannot serve, though it stands.
+	Refused,
+	/// Its claimant is asked; the answer arrives on the request.
+	Pending(FrontUpstream),
+}
+
+/// The candidate the machine knows `entry` by.
+fn candidate(entry: &RouteEntry) -> Candidate {
+	Candidate {
+		route: entry.id,
+		local: entry.local,
+		carried: !entry.identity.is_minted(),
+		claim: entry.node.is_some(),
+	}
 }
 
 /// A front's in-flight upstream request.
@@ -4897,6 +4981,10 @@ struct FrontServe {
 	ready: kio::Queue<track::Key>,
 	tracks: HashMap<track::Key, TrackIo>,
 	upstream: Option<FrontUpstream>,
+	/// The requests in flight through alternate routes, by route.
+	alternate_upstreams: HashMap<u64, FrontUpstream>,
+	/// The alternates last fed to the machine, and those a selection found changed since.
+	alternates: (Vec<Candidate>, Option<Vec<Candidate>>),
 	next_source: u64,
 	/// The identity and epoch each source's route served when it was asked: what its
 	/// content is from.
@@ -4944,6 +5032,7 @@ impl FrontServe {
 			.lister()
 			.expect("only the front answers its broadcast's listings");
 		let deadline = crate::clock::Deadline::new(&timers);
+		let standby = shared.read().standby;
 		broadcast.serve_datagrams_from(None);
 		let mut serve = Self {
 			park: kio::Park::default(),
@@ -4957,10 +5046,12 @@ impl FrontServe {
 			ready: kio::Queue::new(),
 			tracks: HashMap::new(),
 			upstream: None,
+			alternate_upstreams: HashMap::new(),
+			alternates: (Vec::new(), None),
 			next_source: 0,
 			identities: HashMap::new(),
 			sources: HashMap::new(),
-			front: Front::new(track::IDLE_LINGER),
+			front: Front::new(track::IDLE_LINGER).with_standby(standby),
 			listing: None,
 			lister,
 			dynamic,
@@ -5024,12 +5115,25 @@ impl FrontServe {
 		// Only a received route carries a hop chain or a claiming node: a local one needs
 		// no discovery.
 		let received = best.is_some_and(|entry| !entry.hops.is_empty() || entry.node.is_some());
-		let best = best.map(|entry| Candidate {
-			route: entry.id,
-			local: entry.local,
-			carried: !entry.identity.is_minted(),
-			claim: entry.node.is_some(),
-		});
+		// The other routes of the identity, which the tracks' standbys watch: only with standbys
+		// on, once the front resolved an identity that promises one key space across routes.
+		if self.front.standby()
+			&& let Some(identity) = self.resolved.as_ref().filter(|identity| !identity.is_minted())
+		{
+			let best = best.map(|entry| entry.id);
+			let alternates: Vec<Candidate> = (table.routes)
+				.ranked(&self.path, self.horizon, self.front.excluded_routes(), |entry| {
+					entry.identity == *identity
+				})
+				.into_iter()
+				.filter(|entry| Some(entry.id) != best)
+				.map(candidate)
+				.collect();
+			if alternates != self.alternates.0 {
+				self.alternates.1 = Some(alternates);
+			}
+		}
+		let best = best.map(candidate);
 		// No candidate irreversibly ends this front, unless it waits on a claim. Leave the
 		// cache under the same lock a lookup takes, before a route can return and a newcomer
 		// join the broadcast the end actions are about to close. Existing requesters keep
@@ -5101,6 +5205,99 @@ impl FrontServe {
 		})
 	}
 
+	/// Ask `route` for the front's path: a source it already serves, or a request to its
+	/// claimant. A route that materialized the path attaches without another round trip.
+	fn ask(&mut self, route: u64) -> Ask {
+		// The entry and what it serves.
+		let (found, published) = {
+			let table = self.shared.read();
+			let found = table
+				.routes
+				.covering(&self.path)
+				.find(|entry| entry.id == route && entry.live())
+				.map(|entry| {
+					let identity = (entry.identity.clone(), entry.epoch);
+					(entry.source.clone(), entry.server.clone(), identity)
+				});
+			let published = found
+				.as_ref()
+				.is_some_and(|(_, _, (identity, _))| publishes(&table, &self.path, identity));
+			(found, published)
+		};
+		let Some((source, server, identity)) = found else {
+			return Ask::Missing;
+		};
+		if let Some(source) = source {
+			return Ask::Source(self.register(source, identity));
+		}
+		let Some(server) = server else {
+			return Ask::Refused;
+		};
+		let mut serve = server.lock();
+		// Retracted under us, its handler dropped while the announcement stands, or an
+		// application claim asked while a broadcast this origin publishes wins the path (see
+		// [`Claim::poll_requested`]): it cannot serve. A retraction leaves the table before it
+		// closes the server, so the table tells it apart.
+		if serve.closed || (serve.publishing && published) {
+			return Ask::Refused;
+		}
+		// A source this route already materialized for the path attaches without another
+		// upstream round trip. Its session retires a source nothing holds, atomically with this
+		// mint, so one found closed is gone and the route is asked afresh.
+		if let Some(source) = serve
+			.served
+			.get(&self.path)
+			.map(|weak| weak.consume())
+			.filter(|source| !source.is_closed())
+		{
+			drop(serve);
+			return Ask::Source(self.register(source, identity));
+		}
+		// A request nobody waits on any more is final: its claimant may already be skipping it,
+		// so ask afresh rather than revive it. `join` refuses atomically, since its last reader
+		// leaves outside this lock.
+		let pending = match serve.requests.join(&self.path).map(|producer| producer.join()) {
+			Some(Some(consumer)) => consumer,
+			stale => {
+				if stale.is_some() {
+					serve.requests.take(&self.path);
+				}
+				let producer = kio::Producer::<PendingBroadcast>::default();
+				let consumer = producer.consume();
+				match serve.requests.insert(self.path.clone(), producer) {
+					Ok(()) => consumer,
+					// No live handler behind the route: it cannot serve, whatever the table says.
+					Err(_) => return Ask::Refused,
+				}
+			}
+		};
+		Ask::Pending(FrontUpstream {
+			route,
+			asked: identity,
+			pending,
+			renewals: serve.renewals.clone(),
+			asked_renewals: serve.renewals.load(Ordering::Acquire),
+		})
+	}
+
+	/// Register `source`, from the route's `identity` and epoch when asked, under a fresh id.
+	fn register(&mut self, source: broadcast::Consumer, identity: (Identity, u64)) -> u64 {
+		let id = self.next_source;
+		self.next_source += 1;
+		self.sources.insert(id, source);
+		self.identities.insert(id, identity);
+		id
+	}
+
+	/// Whether an answer the alternate `route` gave for `asked` would serve another identity
+	/// than the front's: the route moved off it, or the front resolved another.
+	fn alternate_stale(&self, route: u64, asked: &(Identity, u64)) -> bool {
+		let table = self.shared.read();
+		let entry = table.routes.covering(&self.path).find(|entry| entry.id == route);
+		entry.is_none_or(|entry| entry.identity != asked.0)
+			|| self.resolved.as_ref().is_some_and(|resolved| *resolved != asked.0)
+	}
+
 	/// Wait for the next thing to happen, the one place the front parks.
 	fn poll_step(&mut self, waiter: &kio::Waiter) -> Poll<FrontStep> {
 		if let Poll::Ready(Ok(request)) = self.dynamic.poll_requested_track(waiter) {
@@ -5117,6 +5314,26 @@ impl FrontServe {
 				// could not serve.
 				Err(_closed) => Err(Error::Stream(crate::StreamError::Unroutable)),
 			}));
+		}
+		for (route, upstream) in &self.alternate_upstreams {
+			if let Poll::Ready(result) = upstream.pending.poll(waiter, |p| match &p.resolved {
+				Some(result) => Poll::Ready(result.clone()),
+				None => Poll::Pending,
+			}) {
+				return Poll::Ready(FrontStep::AlternateResolved(
+					*route,
+					result.unwrap_or(Err(Error::Stream(crate::StreamError::Unroutable))),
+				));
+			}
+		}
+		for id in self.front.alternate_sources() {
+			if self
+				.sources
+				.get(&id)
+				.is_some_and(|source| source.poll_closed(waiter).is_ready())
+			{
+				return Poll::Ready(FrontStep::SourceClosed(id));
+			}
 		}
 		// The listing first: a source ends its listing before it closes, so this forwards
 		// the tracks it finished last before its close detaches it.
@@ -5209,6 +5426,28 @@ impl FrontServe {
 					let delivered = copy.latest_key().is_some();
 					return Some(FrontStep::Ended(name.clone(), *source, result, delivered));
 				}
+				if let Some(watch) = &mut io.watch {
+					// Judged against the readers' budget as it stands, which their edits move. Only
+					// a payload subscription opens one: a fetch or a downstream standby's info
+					// lookup holds the track without one, and gets no standby.
+					match io.weak.poll_budget(waiter) {
+						None => watch.standby = None,
+						Some(widest) => {
+							let budget = super::standby::budget(widest);
+							let standby = match &mut watch.standby {
+								Some(standby) => standby,
+								None => watch
+									.standby
+									.insert(watch.open(&name, &self.sources, budget, &self.timers)),
+							};
+							if let Poll::Ready(verdict) =
+								standby.poll(io.copy.as_ref().map(|(_, copy, _)| copy), budget, waiter)
+							{
+								return Some(FrontStep::Standby(name.clone(), verdict));
+							}
+						}
+					}
+				}
 				// Watch the demand edge in whichever direction is unmet (`TrackIo::read`).
 				// Only `Pending` parks, so an answer steps and the handler looks again,
 				// polling anew when nothing changed. Any other closed track is unread: it owes
@@ -5267,9 +5506,14 @@ impl kio::Task for FrontServe {
 				};
 				// Every transition, for telling how a front ended a track in a run that failed.
 				let traced = tracing::enabled!(tracing::Level::DEBUG).then(|| format!("{event:?}"));
+				let selected = matches!(event, Event::Selected { .. });
 				let actions = self.front.step(event);
 				if let Some(event) = traced {
 					tracing::debug!(path = %self.path, %event, ?actions, "front step");
+				}
+				if selected && let Some(routes) = self.alternates.1.take() {
+					self.alternates.0 = routes.clone();
+					self.events.push_front(Event::Alternates { routes });
 				}
 				for action in actions {
 					match action {
@@ -5278,123 +5522,57 @@ impl kio::Task for FrontServe {
 							self.events.push_back(event);
 						}
 						Action::Request { route } => {
-							// The entry and what it serves.
-							let (found, published) = {
-								let table = self.shared.read();
-								let found = table
-									.routes
-									.covering(&self.path)
-									.find(|entry| entry.id == route && entry.live())
-									.map(|entry| {
-										let identity = (entry.identity.clone(), entry.epoch);
-										(entry.source.clone(), entry.server.clone(), identity)
-									});
-								let published = found
-									.as_ref()
-									.is_some_and(|(_, _, (identity, _))| publishes(&table, &self.path, identity));
-								(found, published)
-							};
-							let Some((source, server, identity)) = found else {
-								self.events.push_back(Event::Resolved {
+							let event = match self.ask(route) {
+								Ask::Source(id) => Event::Resolved { route, result: Ok(id) },
+								Ask::Missing => Event::Resolved {
 									route,
 									result: Err(Refusal {
 										err: Error::Stream(crate::StreamError::Unroutable),
 										standing: false,
 									}),
-								});
-								continue;
-							};
-							if let Some(source) = source {
-								let id = self.next_source;
-								self.next_source += 1;
-								self.sources.insert(id, source);
-								self.identities.insert(id, identity);
-								self.events.push_back(Event::Resolved { route, result: Ok(id) });
-								continue;
-							}
-							let Some(server) = server else {
-								self.events.push_back(Event::Resolved {
+								},
+								Ask::Refused => Event::Resolved {
 									route,
 									result: Err(Refusal {
 										err: Error::Stream(crate::StreamError::Unroutable),
 										standing: self.standing(route),
 									}),
-								});
-								continue;
-							};
-							let mut serve = server.lock();
-							// Retracted under us, its handler dropped while the announcement
-							// stands, or an application claim asked while a broadcast this
-							// origin publishes wins the path (see [`Claim::poll_requested`]): it
-							// cannot serve.
-							if serve.closed || (serve.publishing && published) {
-								// A retraction leaves the table before it closes the
-								// server, so the table tells it apart.
-								drop(serve);
-								self.events.push_back(Event::Resolved {
-									route,
-									result: Err(Refusal {
-										err: Error::Stream(crate::StreamError::Unroutable),
-										standing: self.standing(route),
-									}),
-								});
-								continue;
-							}
-							// A source this route already materialized for the path
-							// attaches without another upstream round trip. Its session
-							// retires a source nothing holds, atomically with this mint, so
-							// one found closed is gone and the route is asked afresh.
-							if let Some(source) = serve
-								.served
-								.get(&self.path)
-								.map(|weak| weak.consume())
-								.filter(|source| !source.is_closed())
-							{
-								drop(serve);
-								let id = self.next_source;
-								self.next_source += 1;
-								self.sources.insert(id, source);
-								self.identities.insert(id, identity);
-								self.events.push_back(Event::Resolved { route, result: Ok(id) });
-								continue;
-							}
-							// A request nobody waits on any more is final: its claimant may
-							// already be skipping it, so ask afresh rather than revive it.
-							// `join` refuses atomically, since its last reader leaves outside
-							// this lock.
-							let pending = match serve.requests.join(&self.path).map(|producer| producer.join()) {
-								Some(Some(consumer)) => consumer,
-								stale => {
-									if stale.is_some() {
-										serve.requests.take(&self.path);
-									}
-									let producer = kio::Producer::<PendingBroadcast>::default();
-									let consumer = producer.consume();
-									match serve.requests.insert(self.path.clone(), producer) {
-										Ok(()) => consumer,
-										// No live handler behind the route: it cannot
-										// serve, whatever the table says.
-										Err(_) => {
-											drop(serve);
-											self.events.push_back(Event::Resolved {
-												route,
-												result: Err(Refusal {
-													err: Error::Stream(crate::StreamError::Unroutable),
-													standing: self.standing(route),
-												}),
-											});
-											continue;
-										}
-									}
+								},
+								Ask::Pending(upstream) => {
+									self.upstream = Some(upstream);
+									continue;
 								}
 							};
-							self.upstream = Some(FrontUpstream {
-								route,
-								asked: identity,
-								pending,
-								renewals: serve.renewals.clone(),
-								asked_renewals: serve.renewals.load(Ordering::Acquire),
+							self.events.push_back(event);
+						}
+						Action::RequestAlternate { route } => {
+							let result = match self.ask(route) {
+								Ask::Source(id) => Ok(id),
+								Ask::Missing | Ask::Refused => Err(Error::Stream(crate::StreamError::Unroutable)),
+								Ask::Pending(upstream) => {
+									self.alternate_upstreams.insert(route, upstream);
+									continue;
+								}
+							};
+							self.events.push_back(Event::AlternateResolved { route, result });
+						}
+						Action::Watch {
+							track: name,
+							source,
+							patience,
+						} => {
+							let Some(io) = self.tracks.get_mut(&name) else { continue };
+							io.ready.wake_by_ref();
+							io.watch = Some(Watching {
+								source,
+								patience,
+								standby: None,
 							});
+						}
+						Action::Unwatch { track: name } => {
+							if let Some(io) = self.tracks.get_mut(&name) {
+								io.watch = None;
+							}
 						}
 						Action::Detach { source, drain } => {
 							self.sources.remove(&source);
@@ -5430,6 +5608,12 @@ impl kio::Task for FrontServe {
 							if let Ok(mut pending) = self.request.write() {
 								pending.resolved.get_or_insert(Ok(identity));
 								pending.epoch = epoch;
+							}
+							// The identity names the routes standbys watch, which a selection
+							// before it could not: read them now, not on the table's next change.
+							if self.front.standby() {
+								let event = self.select();
+								self.events.push_back(event);
 							}
 						}
 						Action::Query { track: name, source } => {
@@ -5654,6 +5838,9 @@ impl kio::Task for FrontServe {
 						}
 					}
 				}
+				let front = &self.front;
+				self.alternate_upstreams
+					.retain(|route, _| front.asking_alternate(*route));
 				// The machine stopped asking the route this request went to, by asking another or
 				// giving the switch up: drop it, so its claimant learns nobody waits on it.
 				if self
@@ -5717,6 +5904,7 @@ impl kio::Task for FrontServe {
 							copy: None,
 							held: None,
 							wanted: false,
+							watch: None,
 						},
 					);
 					Event::TrackAssigned {
@@ -5758,13 +5946,10 @@ impl kio::Task for FrontServe {
 								standing: false,
 							}),
 						},
-						Ok(source) => {
-							let id = self.next_source;
-							self.next_source += 1;
-							self.sources.insert(id, source);
-							self.identities.insert(id, asked);
-							Event::Resolved { route, result: Ok(id) }
-						}
+						Ok(source) => Event::Resolved {
+							route,
+							result: Ok(self.register(source, asked)),
+						},
 						Err(err) => Event::Resolved {
 							route,
 							result: Err(Refusal {
@@ -5775,6 +5960,29 @@ impl kio::Task for FrontServe {
 					}
 				}
 				FrontStep::SourceClosed(source) => Event::SourceClosed { source },
+				FrontStep::AlternateResolved(route, result) => {
+					let Some(FrontUpstream {
+						asked,
+						renewals,
+						asked_renewals,
+						..
+					}) = self.alternate_upstreams.remove(&route)
+					else {
+						continue;
+					};
+					let released = renewals.load(Ordering::Acquire) != asked_renewals;
+					let result = match result {
+						_ if released => Err(Error::Stream(crate::StreamError::Unroutable)),
+						Ok(_) if self.alternate_stale(route, &asked) => {
+							Err(Error::Stream(crate::StreamError::Unroutable))
+						}
+						Ok(source) => Ok(self.register(source, asked)),
+						Err(err) => Err(err),
+					};
+					Event::AlternateResolved { route, result }
+				}
+				FrontStep::Standby(track, super::standby::Verdict::Lagged) => Event::Lagged { track },
+				FrontStep::Standby(track, super::standby::Verdict::Quiet) => Event::Quiet { track },
 				FrontStep::Info(name, source, result) => {
 					let Some(io) = self.tracks.get_mut(&name) else { continue };
 					let Some(asked) = io.query.take() else { continue };
@@ -6502,6 +6710,37 @@ impl RouteTable {
 			.min_by_key(|entry| route_order(path, entry))
 	}
 
+	/// Every route [`Self::best_route`] chooses among, best first: the most specific tier's
+	/// serving routes at their newest epoch.
+	fn ranked(
+		&self,
+		path: &Path,
+		horizon: Horizon,
+		excluded: &HashSet<u64>,
+		only: impl Fn(&RouteEntry) -> bool,
+	) -> Vec<&RouteEntry> {
+		let (above, at) = self.split(path);
+		let candidates = (above.iter().copied().chain(at).enumerate())
+			.flat_map(|(depth, node)| {
+				(node.entries.iter()).map(move |entry| (depth.saturating_sub(usize::from(entry.lane.above)), entry))
+			})
+			.filter(|(_, entry)| entry.live())
+			.filter(|(_, entry)| entry.authorizes(path))
+			.filter(|(_, entry)| horizon.admits(entry))
+			.filter(|(_, entry)| !excluded.contains(&entry.id))
+			.filter(|(_, entry)| only(entry));
+		let Some(specificity) = candidates.clone().map(|(specific, _)| specific).max() else {
+			return Vec::new();
+		};
+		let tier = (candidates.filter(|(specific, _)| *specific == specificity)).map(|(_, entry)| entry);
+		let epochs = Epochs::of(tier.clone());
+		let mut ranked: Vec<&RouteEntry> = (tier.filter(|entry| entry.serves(path)))
+			.filter(|entry| !epochs.superseded(entry))
+			.collect();
+		ranked.sort_by_cached_key(|entry| route_order(path, entry));
+		ranked
+	}
+
 	/// The nodes above `path` and the node at it, as far as the table has them.
 	/// The entries of those nodes are exactly the routes covering `path`.
 	fn split(&self, path: &Path) -> (Vec<&RouteNode>, Option<&RouteNode>) {
@@ -6730,11 +6969,15 @@ struct OriginState {
 	// driver owns; see [`Consumer::route_node`]. Weak, since the feeder's cursors hold
 	// this state.
 	route_node: Option<(crate::route::Node, std::sync::Weak<std::sync::Mutex<OwnClaims>>)>,
+
+	// Whether each front's read payload tracks keep a standby; see [`Config::standby`].
+	standby: bool,
 }
 
 impl OriginState {
-	fn new(update_hold: Duration) -> Self {
+	fn new(update_hold: Duration, standby: bool) -> Self {
 		Self {
+			standby,
 			update_hold,
 			routes: RouteTable::default(),
 			next_route: 0,
@@ -9494,6 +9737,7 @@ mod tests {
 				copy: None,
 				held: None,
 				wanted: true,
+				watch: None,
 			};
 			let mut subscriber = consumer.subscribe(None).now_or_never().unwrap().unwrap();
 			io.end(Ok(()), None);

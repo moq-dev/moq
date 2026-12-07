@@ -3675,6 +3675,7 @@ dependencies = [
  "serde_json",
  "serde_with",
  "smallvec",
+ "tempfile",
  "test-env",
  "tokio",
  "workspace-hack",

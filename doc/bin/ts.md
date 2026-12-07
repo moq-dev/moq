@@ -125,13 +125,17 @@ catalog recorded one, plus 60,160 b/s (a packet every 25 ms) for its own clock
 and PES framing, since a source such as FFmpeg's default audio-only output has
 no null packets to make room for them. Below 50 ms of `--delay`, audio can't
 go out a slot ahead, so a padded AAC export runs at least at the rate each slot
-needs for two AAC frames. Or it pads to `--mux-rate`, which is used as given, on a schedule an IRD or groomer can lock to, with each PCR within 500 ns
-of its byte position. A variable-rate source exports unpadded, with no mux-rate
-or system-buffer claim.
+needs for two AAC frames. Set `--mux-rate` to pad to an explicit rate with
+each PCR within 500 ns of its byte position. Variable-rate sources export
+unpadded by default. Use `--mux-rate 0` to disable padding for any source.
 
-Each frame goes out as early as the receiver's buffers admit, up to `--delay`
-(default 1 s) ahead of its decode time, so the output trails the source by
-`--delay`. Audio's decoder buffer fills no faster than the multiplex, so a slow
+Each media frame is placed as early as the receiver's buffers admit, up to
+`--delay` (default 1 s) ahead of its decode time. The export trails the source
+by that delay and releases the multiplex across each PCR interval in runs of
+up to seven packets. A slot goes out whole with `--delay 0` or without an
+adjacent successor at the same rate. Send each run as it arrives, for example with
+`tsp --realtime --max-input-packets 7 -I file - -O ip HOST:PORT`.
+Audio's decoder buffer fills no faster than the multiplex, so a slow
 padded multiplex sends audio up to half of `--delay` ahead, spreading it across
 slots, and a source that sends its audio only at its decode time adds that much
 latency. A frame that cannot arrive in time at the rate fails the export, as
@@ -221,15 +225,14 @@ Loss here means MoQ content that never arrives: a group skipped or expired at a
 relay, a group cut short, or a frame later than `--delay`. QUIC retransmits
 what the network drops, so random packet loss alone loses no content.
 
-- **Semantic:** a missing group leaves a hole in the media, not in the
-  multiplex: padding keeps the PCR on its continuous grid, unflagged. Only a
-  hole longer than the export can pad over skips PCR slots, and then the first
-  PCR after them flags the clock jump. PAT/PMT versions do not change either
-  way. A group cut short keeps what arrived. Video resumes at its next
+- **Semantic:** with a delay, the PCR continues on its grid through a media
+  hole while the source stays open. An empty slot carries its PCR and, if
+  padded, null packets. After a reader stall or a clock that stopped during a
+  publisher outage, the export skips overdue empty slots and flags the first
+  PCR after the jump. A group cut short keeps what arrived. Video resumes at its next
   keyframe, dropping H.264 and H.265 leading pictures that reference the group
   before; MPEG-2 video goes out whole. Other tracks carry on. On a path slower
-  than the media, whole groups are shed and the latency holds. After an outage that exhausts the buffered
-  media, overdue padding can arrive in a burst when media resumes.
+  than the media, whole groups are shed and the latency holds.
 - **Passthrough:** surviving packets go out unchanged, on their source schedule.
   A missing interval stays missing: the export never repairs continuity counters,
   inserts tables or stuffing, or closes the gap. Each skip counts in the

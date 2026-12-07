@@ -14,7 +14,7 @@ Decided 2026-11-28 (maintainer, `/quest-plan` on finding and proving implicit in
 
 Decided 2026-12-01 (maintainer, /quest-import of [#10155](https://github.com/moq-dev/moq/issues/10155)): ✅ these checks run on `kla` once [moq's model checks run on kla](https://github.com/moq-dev/moq/pull/10047) lands, liveness (`SubscribeDedup.tla`'s `PROPERTIES` and relay dedup settlement) with `kla::live` (rejected: a liveness checker built into `kio::model`; TLC for liveness).
 
-Decided 2026-12-04 (maintainer, `/quest-plan` on proving MoQ works): ✅ moved to `m3` and gated on [simplify-net-model](/quest/m3/simplify-net-model.md) and resume-track-consolidation (deleted 2026-12-06 as unimplementable as planned, so that gate is removed; the idea lives on in [moq-dev/moq#10821](https://github.com/moq-dev/moq/issues/10821)) so niche `moq-net/src/model` abstractions are cut before writing `kla` proofs for them (rejected: running in parallel with `simplify-net-model`).
+Decided 2026-12-04 (maintainer, `/quest-plan` on proving MoQ works): ✅ moved to `m3` and gated on `simplify-net-model` ([moq-dev/moq#10826](https://github.com/moq-dev/moq/pull/10826)) and resume-track-consolidation (deleted 2026-12-06 as unimplementable as planned, so that gate is removed; the idea lives on in [moq-dev/moq#10821](https://github.com/moq-dev/moq/issues/10821)) so niche `moq-net/src/model` abstractions are cut before writing `kla` proofs for them (rejected: running in parallel with `simplify-net-model`).
 
 Scope:
 1. Port every safety and liveness rule from `SubscribeAccounting.tla` (including cut `GROUP_END` and plain-reset/WebTransport cases) and `SubscribeDedup.tla` (per-range `Priority`, `Group Order`, `Max Age` demand folding and relay deduplication) onto pure `kla` state machines driven by the real Rust code, asserting witness reachability so rules have teeth.
@@ -26,10 +26,6 @@ Scope:
 4. Delete `rs/moq-net/verify/subscribe/` and `.agents/skills/verify-subscribe/` once the `kla` tests match or exceed their coverage, update dependent quests that still cite `SubscribeAccounting.tla` (`quest/m4/group-takeover.md`, `quest/m5/verus-subscribe.md`) to reference the replacement Rust checks, and update `sh/coverage-tables.py` / Nightly `tla` matrix if needed.
 
 Public API: none. Wire: none.
-
-## Required
-
-- [Audit and simplify niche features in moq-net's model](/quest/m3/simplify-net-model.md) - cuts niche model abstractions before proving them
 
 ## Closes
 

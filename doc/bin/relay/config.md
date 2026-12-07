@@ -17,7 +17,7 @@ Precedence is CLI, then env, then file, then defaults.
 ```toml
 [listen]
 bind = "[::]:443"                    # QUIC (UDP), as --listen. Omit for a stream-only relay.
-version = ["moq-lite-05"]            # Restrict accepted versions. Omit for all but moq-transport-23.
+version = ["moq-lite-05"]            # Restrict accepted versions. Omit for all but moq-lite-08-wip and moq-transport-23.
 timeout = "30s"                      # Handshake deadline. "none" waits forever; zero is refused.
 
 [listen.reset]
@@ -322,6 +322,7 @@ connect = ["https://us-east.example.com/?cost=10"]   # Peers to dial. ?cost pric
 node = "https://us-west.example.com/"                 # This relay's own URL.
 token = "cluster.jwt"                                 # JWT for dials without an inline ?jwt=.
 max_hops = 32                                         # Legacy: longest hop path on moq-lite-03 to 06 (1 to 32).
+standby = false                                       # Watch a second route per track and move off one that stalls.
 
 [cluster.api]
 url = "https://api.example.com/peers"                  # Live JSON peer list; a local file also works.
@@ -411,10 +412,14 @@ within 16 MB of a flight's fastest reader share it, and a reader leaves its
 flight for the live copy once that copy holds its frame within 16 MB of the live
 reader, which stops the flight. Each hop serves a flight from its own flights in
 turn, up to the publisher, which replays only if it serves past groups. A
-moq-transport hop streams a FETCH's objects after answering it, so it replays a
-finished group, but it refuses a FETCH of a live group that reaches past what
-the group holds, so a live group's replay stops there. When nothing replays it, a reader of a track's newest group asks for a
-new group on tracks that opt into refresh, and any other reader sees `Evicted`.
+moq-transport hop replays finished groups and waits for older groups still
+arriving to finish. Every supported draft refuses an explicit whole-group FETCH
+or a range past the edge of the live group, so live group replay stops there.
+On drafts 20, 22, and 23, a Rust publisher can serve a prefix through Largest
+Object when the FETCH leaves its end implicit and the track originates here or
+arrives over moq-lite. A reader who cannot replay the newest group asks for a
+new group on tracks that opt into refresh. Other readers who lose their group
+see `Evicted`.
 
 While a group has readers, the relay receives at most 16 MB of it past the
 fastest one, then stops reading its stream until that reader catches up, so
