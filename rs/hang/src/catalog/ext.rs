@@ -94,6 +94,9 @@ impl Extra {
 	/// The same sections ride both catalog tracks, so a name reserved on either is refused on
 	/// both. Without the MSF half a colliding name reaches that track as a duplicate JSON key,
 	/// which serde emits without complaint.
+	///
+	/// The `agent` and `mpegts` keys are accepted but belong to their companion drafts, so write
+	/// only those formats there; private data goes under a namespaced key (`com.example.telemetry`).
 	pub fn set(&mut self, name: impl Into<String>, value: serde_json::Value) -> crate::Result<()> {
 		let name = name.into();
 		if reserved(&name) {
