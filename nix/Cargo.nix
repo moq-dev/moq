@@ -22548,6 +22548,7 @@ rec {
             name = "bytemuck";
             packageId = "bytemuck";
             optional = true;
+            features = [ "derive" ];
           }
           {
             name = "bytes";

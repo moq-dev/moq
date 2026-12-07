@@ -498,20 +498,50 @@ mod tests {
 	#[test]
 	fn the_lowest_level_covers_size_rate_and_bitrate() {
 		let h264 = |width, height, fps, mbps| Level::h264(coded(width, height), &config(width, height, fps, mbps));
-		assert_eq!(h264(1920, 1088, 30, None), StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_4_0);
-		assert_eq!(h264(640, 368, 30, None), StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_3_0);
-		assert_eq!(h264(1920, 1088, 60, None), StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_4_2);
+		assert_eq!(
+			h264(1920, 1088, 30, None),
+			StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_4_0
+		);
+		assert_eq!(
+			h264(640, 368, 30, None),
+			StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_3_0
+		);
+		assert_eq!(
+			h264(1920, 1088, 60, None),
+			StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_4_2
+		);
 		// Bitrate alone raises it: 1080p30 at 30 Mbps exceeds 4.0's 20 Mbps.
-		assert_eq!(h264(1920, 1088, 30, Some(30)), StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_4_1);
+		assert_eq!(
+			h264(1920, 1088, 30, Some(30)),
+			StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_4_1
+		);
 		// So does one long side: 2048x64 fits 4.0's frame size but not 3.2's width.
-		assert_eq!(h264(4096, 64, 30, None), StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_4_0);
+		assert_eq!(
+			h264(4096, 64, 30, None),
+			StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_4_0
+		);
 		// Nothing covers it, so the highest.
-		assert_eq!(h264(8192, 8192, 120, None), StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_6_2);
+		assert_eq!(
+			h264(8192, 8192, 120, None),
+			StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_6_2
+		);
 
 		let h265 = |width, height, fps, mbps| Level::h265(coded(width, height), &config(width, height, fps, mbps));
-		assert_eq!(h265(1920, 1088, 30, None), StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_4_0);
-		assert_eq!(h265(640, 368, 30, None), StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_2_1);
-		assert_eq!(h265(3840, 2160, 30, None), StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_5_0);
-		assert_eq!(h265(1920, 1088, 30, Some(15)), StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_4_1);
+		assert_eq!(
+			h265(1920, 1088, 30, None),
+			StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_4_0
+		);
+		assert_eq!(
+			h265(640, 368, 30, None),
+			StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_2_1
+		);
+		assert_eq!(
+			h265(3840, 2160, 30, None),
+			StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_5_0
+		);
+		assert_eq!(
+			h265(1920, 1088, 30, Some(15)),
+			StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_4_1
+		);
 	}
 }
