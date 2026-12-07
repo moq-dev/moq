@@ -698,9 +698,23 @@ impl Producer {
 		encoder.encode(samples)?;
 		self.publish_ready(Some(stamp))?;
 		if ends && !self.decoder_boundary {
-			self.track.live()?.discontinuity()?;
-			self.decoder_boundary = true;
+			self.end_published()?;
 		}
+		Ok(())
+	}
+
+	/// Declare a break after the newest published packet, bounding its group there first, as a
+	/// voice encode's pause does, so the marker follows a group of known span.
+	/// A group ending in priming has no span to bound, so the marker closes it as it stands.
+	fn end_published(&mut self) -> Result<(), Error> {
+		let track = self.track.live()?;
+		if !track.needs_keyframe()
+			&& let Some(end) = self.published
+		{
+			track.cut(Some(end))?;
+		}
+		track.discontinuity()?;
+		self.decoder_boundary = true;
 		Ok(())
 	}
 
@@ -749,8 +763,7 @@ impl Producer {
 		// The frame that carried a break expired, yet the audio already replayed ahead of it still
 		// ends there: declare it now, since a muted capture writes nothing that would.
 		if self.backlog.take_ended() && !self.decoder_boundary {
-			self.track.live()?.discontinuity()?;
-			self.decoder_boundary = true;
+			self.end_published()?;
 		}
 		// Nothing reads on, so the open group ends where its last packet does: a reader of it,
 		// such as a fetch, finishes while the audio is retained. The epoch continues, so the
@@ -898,20 +911,18 @@ impl Producer {
 	/// and the next frame sets a fresh anchor. See
 	/// [`Producer::discontinuity`](moq_mux::container::Producer::discontinuity).
 	///
-	/// Unlike [`reanchor`](Self::reanchor), the marker closes the open group, so subscribers
-	/// hear the silence as declared from its start: the decoder reports it as
-	/// [`Read::End`](crate::decode::Read::End), and a player fills it with comfort noise
-	/// rather than counting a gap. With no retained history the marker goes out now.
-	/// Frames a capture retains for a later subscriber are kept, not dropped, and the
-	/// marker follows the newest of them: it goes out once that frame is replayed, or at
-	/// the next refresh after that frame expires unpublished.
+	/// Unlike [`reanchor`](Self::reanchor), the marker goes out now and closes the open group
+	/// where its last packet ends, so subscribers hear the silence as declared from its start:
+	/// the decoder reports it as [`Read::End`](crate::decode::Read::End), and a player fills it
+	/// with comfort noise rather than counting a gap.
 	pub fn discontinuity(&mut self) -> Result<(), Error> {
-		// Audio a capture retains for a later subscriber comes before the break, so the marker
-		// follows it out instead of going ahead of it now.
+		// Only a capture retains audio for a later subscriber, which comes before the break: the
+		// retained frames are kept, and the marker follows the newest of them out, once it is
+		// replayed or at the next refresh after it expires unpublished.
 		if !self.backlog.end() {
 			// A marker already ends what was published, such as a voice encode's pause.
 			if !self.decoder_boundary {
-				self.track.live()?.discontinuity()?;
+				self.end_published()?;
 			}
 			self.decoder_boundary = true;
 		}
@@ -1776,7 +1787,7 @@ mod tests {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let consumer = broadcast.consume();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-		let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 		let track = consumer
 			.track("audio")
 			.unwrap()

@@ -383,13 +383,19 @@ impl Driver {
 		let reader = &mut self.capture;
 		let muting = &mut self.muting;
 		let mut lost_remainder = 0;
+		// Whether a mute ended the audio since the last buffer published, so a loss reported now
+		// falls inside the end it declared rather than in published audio.
+		let mut paused = false;
 		retention.refresh(producer)?;
 		loop {
 			tokio::select! {
 				biased;
 				_ = track.closed() => return Ok(End::Closed),
 				// Ahead of the read, so a buffer waiting when the mute lands is not published.
-				ended = muting.changed() => if ended { producer.discontinuity()?; },
+				ended = muting.changed() => if ended {
+					producer.discontinuity()?;
+					paused = true;
+				},
 				samples = reader.read() => {
 					let samples = match samples {
 						Ok(samples) => samples,
@@ -398,19 +404,24 @@ impl Driver {
 					// A mute that landed while this buffer was read ends the audio before it.
 					if muting.check() {
 						producer.discontinuity()?;
+						paused = true;
 					}
 					// Unmuting needs nothing more: the anchor the mute dropped is taken from the
 					// first buffer published after it.
 					let muted = muting.skips(samples.captured);
+					paused |= muted;
 					// While muted nothing is published to lose, and the mute already dropped the anchor.
 					if samples.gap && !muted {
-						producer.report_capture_loss(reader.dropped_samples(), &mut lost_remainder);
+						if !paused {
+							producer.report_capture_loss(reader.dropped_samples(), &mut lost_remainder);
+						}
 						producer.reanchor();
 					}
 					if samples.data.is_empty() { continue; }
 					retention.level(Level::measure(&samples.data));
 					retention.refresh(producer)?;
 					if muted { continue; }
+					paused = false;
 					let timestamp = stamp(&retention.clock, samples.captured)?;
 					producer.write(&frame(&samples.data, timestamp)?)?;
 				}
@@ -1272,6 +1283,51 @@ mod tests {
 			.await;
 	}
 
+	/// Audio the capture lost while muted falls inside the end the mute declared, so it is not
+	/// counted as skipped packets when the loss reaches the driver only after the unmute.
+	#[tokio::test(start_paused = true)]
+	async fn a_loss_while_muted_is_not_reported_as_skipped() {
+		tokio::task::LocalSet::new()
+			.run_until(async {
+				let Fixture {
+					capture,
+					samples,
+					publication,
+					driver,
+					broadcast,
+					catalog,
+					epoch,
+				} = fixture(false);
+				let mut observer = capture.consume();
+				let capture_task = tokio::task::spawn_local(capture.run());
+				let encode_task = tokio::spawn(driver.run());
+				let mut track = subscribe(&broadcast, MAX).await;
+				let ms = Duration::from_millis;
+
+				push(&samples, &mut observer, epoch, ms(100), 0.25).await;
+				next_frame(&mut track).await;
+				publication.set_muted(true);
+				push(&samples, &mut observer, epoch, ms(120), 0.5).await;
+				measured(&publication, 0.5).await;
+				unmute(&publication, epoch, ms(2_000)).await;
+				// A second of audio lost during the mute, reported on the first buffer after it.
+				let mut block = Samples::plain(vec![0.75; 1920], true, 96_000);
+				block.captured = epoch.saturating_add(ms(2_000));
+				samples.try_push(Ok(block)).unwrap();
+				observer.read().await.unwrap();
+
+				let (ends, frame) = next_frame(&mut track).await;
+				assert_eq!((ends, frame.timestamp.as_micros().unwrap()), (1, 2_000_000));
+				assert_eq!(catalog.stats()["audio"].skipped, 0);
+
+				encode_task.abort();
+				assert!(encode_task.await.unwrap_err().is_cancelled());
+				capture_task.abort();
+				assert!(capture_task.await.unwrap_err().is_cancelled());
+			})
+			.await;
+	}
+
 	/// A mute set before the driver runs publishes nothing, so the first audio is the first buffer
 	/// captured after the unmute, with no end ahead of it. Clones share the mute, and a mute with
 	/// no audio since the last one declares no second end.
@@ -1309,10 +1365,6 @@ mod tests {
 				push(&samples, &mut observer, epoch, ms(2_000), 0.5).await;
 				measured(&publication, 0.5).await;
 				unmute(&publication, epoch, ms(3_000)).await;
-				// Let the driver see the unmute before the second mute, which then has nothing to end.
-				for _ in 0..32 {
-					tokio::task::yield_now().await;
-				}
 				publication.set_muted(true);
 				push(&samples, &mut observer, epoch, ms(3_000), 0.625).await;
 				measured(&publication, 0.625).await;
@@ -1363,8 +1415,15 @@ mod tests {
 				let mut track = subscribe(&broadcast, MAX).await;
 				let (ends, frame) = next_frame(&mut track).await;
 				assert_eq!((ends, frame.timestamp.as_micros().unwrap()), (0, 100_000));
+				// The end follows the retained audio's group, bounded where its packet ends.
+				let end = loop {
+					if let Some(Read::End { end, .. }) = track.read().await.unwrap() {
+						break end.as_micros().unwrap();
+					}
+				};
+				assert_eq!(end, 120_000);
 				let (ends, frame) = next_frame(&mut track).await;
-				assert_eq!((ends, frame.timestamp.as_micros().unwrap()), (1, 2_000_000));
+				assert_eq!((ends, frame.timestamp.as_micros().unwrap()), (0, 2_000_000));
 				assert!(values(&frame).iter().all(|value| *value == 0.75));
 
 				encode_task.abort();
