@@ -170,7 +170,9 @@ mod checked {
 				let (from, to) = (pair[0], pair[1]);
 				report.push_str(&format!(
 					"\n\n{} was taken while holding {} at:\n{}",
-					self.names[to as usize], self.names[from as usize], self.taken[&(from, to)]
+					self.names[to as usize],
+					self.names[from as usize],
+					self.taken[&(from, to)]
 				));
 			}
 			report.push_str(&format!(
