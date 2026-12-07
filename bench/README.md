@@ -208,7 +208,7 @@ tables and receive backings, per session. The shared source payload and runtime
 are excluded. This measures retained allocations, not RSS; allocator counters
 also run during timing. Every timed round reads and checks all payload bytes,
 returns lease credit, and fills each stream again. Throughput counts delivered
-payload once. Nightly's supplemental Rust benchmark leg records the series and
+payload once. Nightly's standalone Rust benchmark leg records the series and
 keeps the memory output with its raw results. The broader MoQ session transport
 and version sweep remains in [its quest](/quest/m5/bench-transport-sweep.md).
 

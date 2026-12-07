@@ -150,8 +150,9 @@ case "$1" in
         criterion relay -p moq-relay --features test-support --bench session
         ;;
     # Keep added coverage out of the rust-bench and rust-shared legs. A paired run of it
-    # outgrew one hour, so it splits in two of about equal build time: rust-extra's one
-    # unified build, and rust-standalone's targets that each need a build of their own.
+    # outgrew one hour, so it splits in two of about equal build time: rust-extra's
+    # unified build and audio-capture, and rust-standalone's targets that each need a
+    # build of their own.
     rust-extra)
         # The allocation/window/play-buffer/batch/receive-bursts/openh264 tables keep their stdout in the run;
         # only Criterion estimates enter the trend report.
