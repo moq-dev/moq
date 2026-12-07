@@ -26,8 +26,8 @@ can select the newest due picture without waiting and repeat it during a stall.
 
 Importers fill the catalog from the bitstream, split groups at keyframes, and
 publish the source's own timestamps, mapped to the wall time the first frame
-arrived. A single-program MPEG-TS import (`ts::Republish`) whose transport says
-when the input was sent, as SRT does, maps the first frame to that send time
+arrived. A single-program MPEG-TS import (`ts::Republish`) told when its input
+was sent with `set_lag`, as SRT does, maps the first frame to that send time
 instead, so the receive latency stays out of the clock; `ts::Programs` still
 anchors at arrival. The catalog clock never moves once something uses it: an
 importer that starts after a data track, a capture, another importer, or a

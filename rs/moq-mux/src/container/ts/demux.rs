@@ -36,7 +36,7 @@ pub(super) struct Demux {
 	pat_crc_error: u64,
 	/// The latest PCR on each PID, so a program whose PMT names its clock starts from the PCR
 	/// already seen. The 13-bit PID namespace bounds it.
-	pcrs: HashMap<u16, Sample>,
+	pcrs: HashMap<u16, Pcr>,
 	/// Reassemblers for the standalone SI PIDs, when anything reads them.
 	si: Option<HashMap<u16, SectionReassembler>>,
 	/// The SI sections the current packet completed.
@@ -47,6 +47,9 @@ pub(super) struct Demux {
 pub(super) struct Packet<'a> {
 	pub pkt: &'a [u8; TsPacket::SIZE],
 	pub arrival: kio::clock::Instant,
+	/// When the transport says the chunk that completed it was sent, as `arrival` is when that
+	/// chunk arrived.
+	pub sent: Option<kio::clock::Wall>,
 	pub pid: u16,
 	/// The packet's offset in the input.
 	pub offset: u64,
@@ -59,7 +62,14 @@ pub(super) struct Packet<'a> {
 	/// The SI sections this packet completed.
 	pub sections: &'a [Bytes],
 	/// The latest PCR on each PID, through this packet.
-	pub pcrs: &'a HashMap<u16, Sample>,
+	pub pcrs: &'a HashMap<u16, Pcr>,
+}
+
+/// A PCR the shared layer read, with the send time of the packet that carried it.
+#[derive(Clone, Copy)]
+pub(super) struct Pcr {
+	pub sample: Sample,
+	pub sent: Option<kio::clock::Wall>,
 }
 
 impl Demux {
@@ -91,6 +101,13 @@ impl Demux {
 		let pid = (u16::from(pkt[1] & 0x1f) << 8) | u16::from(pkt[2]);
 		let continuation = self.health.packet(pkt);
 
+		// Chunks that ended before this packet did are framed already: forget them.
+		let end = offset + TsPacket::SIZE as u64;
+		while self.arrivals.len() > 1 && self.arrivals[0].0 < end {
+			self.arrivals.pop_front();
+		}
+		let &(_, arrival, sent) = self.arrivals.front().expect("a packet was pushed");
+
 		// A retransmission repeats a clock sample rather than taking a new one, and a packet the
 		// demodulator flagged corrupt has an adaptation field as untrustworthy as its payload.
 		if continuation != Continuation::Duplicate
@@ -99,13 +116,11 @@ impl Demux {
 			&& adaptation_valid(pkt)
 			&& let Some(ticks) = pcr(pkt)
 		{
-			self.pcrs.insert(
-				pid,
-				Sample {
-					at: offset + PCR_OFFSET,
-					ticks,
-				},
-			);
+			let sample = Sample {
+				at: offset + PCR_OFFSET,
+				ticks,
+			};
+			self.pcrs.insert(pid, Pcr { sample, sent });
 		}
 
 		let mut pat = None;
@@ -120,16 +135,10 @@ impl Demux {
 			self.sections.extend(sections.into_iter().map(Bytes::from));
 		}
 
-		// Chunks that ended before this packet did are framed already: forget them.
-		let end = offset + TsPacket::SIZE as u64;
-		while self.arrivals.len() > 1 && self.arrivals[0].0 < end {
-			self.arrivals.pop_front();
-		}
-		let arrival = self.arrivals.front().expect("a packet was pushed").1;
-
 		Some(Packet {
 			pkt,
 			arrival,
+			sent,
 			pid,
 			offset,
 			count: self.packets,

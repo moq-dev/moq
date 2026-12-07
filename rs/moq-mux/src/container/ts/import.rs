@@ -24,7 +24,7 @@ use mpeg2ts::ts::{Pid, TsPacket};
 
 use super::adts;
 use super::catalog;
-use super::demux::{Demux, Packet};
+use super::demux::{Demux, Packet, Pcr};
 use super::error::{Context, Error, Result, bail, bail_unsupported, ensure, malformed};
 use super::health::{Continuation, Continuity, Health};
 use super::mux_rate::PCR_WRAP;
@@ -236,7 +236,8 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 	scrambled: HashSet<u16>,
 	/// Whether input is still accepted: [`finish`](Self::finish) or a failure ends it.
 	input: crate::container::Input,
-	/// When the transport says the input decoded next was sent; see [`set_sent`](Self::set_sent).
+	/// When the transport says the input decoded next was sent, for the demux to stamp its packets
+	/// with; see [`set_sent`](Self::set_sent).
 	sent: Option<kio::clock::Wall>,
 }
 
@@ -332,18 +333,19 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	}
 
 	/// Record when the input decoded next was sent, as a transport that holds it (SRT's receive
-	/// latency) knows. The first timestamp places the timebase at the send time of the input that
-	/// carried it instead of at its arrival here, keeping that hold out of the wall clock; later
-	/// calls change nothing once it is placed. Set through
-	/// [`Republish::set_lag`](super::Republish::set_lag).
+	/// latency) knows. Each packet keeps the send time of the input that completed it, and the
+	/// first timestamp places the timebase at its packet's send time instead of at its arrival
+	/// here, keeping that hold out of the wall clock, however long the packet waited to be read.
+	/// Set through [`Republish::set_lag`](super::Republish::set_lag).
 	pub(super) fn set_sent(&mut self, sent: Option<kio::clock::Wall>) {
 		self.sent = sent;
 	}
 
-	/// Anchor the timebase on `pts`, placing the first at the send time if one is known.
-	fn anchor(&mut self, pts: Timestamp) -> Result<Offset> {
+	/// Anchor the timebase on `pts`, placing the first at `sent`, the send time of the packet
+	/// carrying it, if one is known.
+	fn anchor(&mut self, pts: Timestamp, sent: Option<kio::clock::Wall>) -> Result<Offset> {
 		// A refusal (an unset host wall clock) leaves the timebase to its arrival.
-		if let (None, Some(sent)) = (self.timebase.offset(), self.sent)
+		if let (None, Some(sent)) = (self.timebase.offset(), sent)
 			&& self.timebase.place(pts, sent).is_ok()
 		{
 			// A send time before a pinned clock's zero leaves the first timestamp unmappable. Refuse
@@ -692,7 +694,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				self.timebase_break()?;
 			}
 			if let Some(pcr) = pcr(pkt) {
-				self.place_pcr(pcr, offset)?;
+				self.place_pcr(pcr, offset, packet.sent)?;
 				self.liveness.pcr(pcr);
 				self.si.pcr(pcr, packet.count);
 				if self.supports_mpegts && self.mux_rate.pcr(pcr, packet.count) {
@@ -776,7 +778,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			// their PMT.
 			match self.streams.get(&pid) {
 				None | Some(Stream::Ignored) => {}
-				Some(_) => self.pes_packet(pid, pkt, offset)?,
+				Some(_) => self.pes_packet(pid, pkt, offset, packet.sent)?,
 			}
 		}
 		Ok(())
@@ -811,10 +813,10 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		match self.pcr_pid {
 			Some(pid) => {
 				if let Some(since) = self.unclocked_since.take()
-					&& let Some(&sample) = packet.pcrs.get(&pid.as_u16())
+					&& let Some(&Pcr { sample, sent }) = packet.pcrs.get(&pid.as_u16())
 					&& sample.at - PCR_OFFSET >= since
 				{
-					self.place_pcr(sample.ticks, sample.at - PCR_OFFSET)?;
+					self.place_pcr(sample.ticks, sample.at - PCR_OFFSET, sent)?;
 				}
 			}
 			None => {
@@ -938,9 +940,15 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		})
 	}
 
-	/// Route one packet on an elementary stream PID, at input offset `offset`, into its PES
-	/// reassembly.
-	fn pes_packet(&mut self, pid: Pid, pkt: &[u8; TsPacket::SIZE], offset: u64) -> Result<()> {
+	/// Route one packet on an elementary stream PID, at input offset `offset` and sent at `sent`,
+	/// into its PES reassembly.
+	fn pes_packet(
+		&mut self,
+		pid: Pid,
+		pkt: &[u8; TsPacket::SIZE],
+		offset: u64,
+		sent: Option<kio::clock::Wall>,
+	) -> Result<()> {
 		let payload = match payload(pkt) {
 			Payload::None => return Ok(()),
 			Payload::Bytes(payload) => payload,
@@ -963,20 +971,26 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			// Taken here, not once the header is whole, so a PCR landing before the header's
 			// continuation is the one after it.
 			let span = self.placement.span(at);
-			return self.pes_header(pid, span, payload.to_vec());
+			return self.pes_header(pid, span, sent, payload.to_vec());
 		}
 		if let Some((span, mut header)) = self.headers.remove(&pid) {
 			header.extend_from_slice(payload);
-			self.pes_header(pid, span, header)
+			self.pes_header(pid, span, sent, header)
 		} else {
 			self.handle_pes_continuation(pid, payload)
 		}
 	}
 
 	/// Open the PES whose header `header` begins, placed by `span` from its start code, or hold
-	/// the header until the packets after it complete it. A header that arrived intact but does
-	/// not parse ends the import.
-	fn pes_header(&mut self, pid: Pid, span: Option<Span>, header: Vec<u8>) -> Result<()> {
+	/// the header until the packets after it complete it, the last sent at `sent`. A header that
+	/// arrived intact but does not parse ends the import.
+	fn pes_header(
+		&mut self,
+		pid: Pid,
+		span: Option<Span>,
+		sent: Option<kio::clock::Wall>,
+		header: Vec<u8>,
+	) -> Result<()> {
 		let malformed = |err| malformed!("PES header on PID {}: {err}", pid.as_u16());
 		let len = PesStart::header_len(&header).map_err(malformed)?;
 		if header.len() < len {
@@ -984,7 +998,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			return Ok(());
 		}
 		let pes = PesStart::parse(&header).map_err(malformed)?;
-		self.handle_pes_start(pid, pes, span)
+		self.handle_pes_start(pid, pes, span, sent)
 	}
 
 	fn ensure_stream(&mut self, pid: Pid, stream_type: u8, descriptors: &[catalog::Descriptor]) -> Result<()> {
@@ -1315,8 +1329,15 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		Some(section)
 	}
 
-	/// Open the PES whose header `pes` begins where `span` says, if any PCR came before it.
-	fn handle_pes_start(&mut self, pid: Pid, pes: PesStart, span: Option<Span>) -> Result<()> {
+	/// Open the PES whose header `pes` begins where `span` says, if any PCR came before it, the
+	/// header completed by a packet sent at `sent`.
+	fn handle_pes_start(
+		&mut self,
+		pid: Pid,
+		pes: PesStart,
+		span: Option<Span>,
+		sent: Option<kio::clock::Wall>,
+	) -> Result<()> {
 		// Finish the preceding PES before accepting another header.
 		if self.pending.contains_key(&pid) {
 			self.flush(pid)?;
@@ -1356,7 +1377,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 					*self.unplaced.entry(pid.as_u16()).or_default() += 1;
 					return Ok(());
 				};
-				let offset = self.anchor(Timestamp::from_scale(ticks, 90_000)?)?;
+				let offset = self.anchor(Timestamp::from_scale(ticks, 90_000)?, sent)?;
 				(Some(ticks), offset)
 			}
 			None => (None, Offset::default()),
@@ -1508,9 +1529,9 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		self.record_media_track(pid)
 	}
 
-	/// A PCR at input offset `offset`, its packet's, on the program's clock PID: it places every
-	/// whole PES and section begun since the last, and releases those complete.
-	fn place_pcr(&mut self, raw: u64, offset: u64) -> Result<()> {
+	/// A PCR at input offset `offset`, its packet's, sent at `sent`, on the program's clock PID: it
+	/// places every whole PES and section begun since the last, and releases those complete.
+	fn place_pcr(&mut self, raw: u64, offset: u64, sent: Option<kio::clock::Wall>) -> Result<()> {
 		if self.placement.rewinds(raw) {
 			// The clock stepped back without saying so: what it placed so far is placed by the
 			// old timebase, and the new one starts here.
@@ -1521,7 +1542,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			// including across a wrap before a later PMT adds a media stream.
 			self.pts.unwrap(raw / 300);
 			let ticks = u64::try_from(self.pts.pcr(raw)).map_err(|_| moq_net::TimeOverflow)?;
-			self.anchor(Timestamp::from_scale(ticks, PCR_HZ)?)?;
+			self.anchor(Timestamp::from_scale(ticks, PCR_HZ)?, sent)?;
 			self.initial_reservation = None;
 		}
 		let sample = self.placement.pcr(raw, offset + PCR_OFFSET);
@@ -8132,6 +8153,93 @@ pub(super) mod test {
 		decode(std::time::Duration::from_secs(60)).expect_err("sent before the clock's zero");
 	}
 
+	/// A fresh import with a catalog to read its clock from.
+	fn sent_import() -> (
+		crate::catalog::Producer<super::super::catalog::Ext>,
+		super::Import<super::super::catalog::Ext>,
+	) {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let config = crate::catalog::Config::default()
+			.with_catalog(crate::catalog::hang::Catalog::<super::super::catalog::Ext>::default());
+		let catalog = crate::catalog::Producer::new(&mut broadcast, config).unwrap();
+		let import = super::Import::new(broadcast, catalog.reserve());
+		(catalog, import)
+	}
+
+	/// The wall clock of the catalog's PTS zero, in microseconds.
+	fn clock_wall(catalog: &crate::catalog::Producer<super::super::catalog::Ext>) -> u128 {
+		let clock = catalog.snapshot().sync.clock.expect("a clock");
+		clock.wall().as_micros().unwrap()
+	}
+
+	/// A data-only program's first PCR, read before the PMT that names its clock, is placed at
+	/// the send time of the packet carrying it, not of the PMT's.
+	#[kio::test]
+	async fn a_pcr_read_before_its_pmt_is_placed_at_its_send_time() {
+		use super::super::fixture::{Flags, MS, Mux};
+		let mut mux = Mux::default();
+		mux.pat(&[(1, 0x20)]).packet(PCR_PID, Flags::pcr(40 * MS));
+		let split = mux.out.len();
+		mux.pmt(0x20, 1, PCR_PID, &[(0x05, 0x21)], 0);
+		let (pcr, pmt) = mux.out.split_at(split);
+
+		// The clock with the PCR sent `lag` ago and the PMT 20 s ago.
+		let secs = std::time::Duration::from_secs;
+		let clock = |lag| {
+			let (catalog, mut import) = sent_import();
+			for (data, lag) in [(pcr, lag), (pmt, secs(20))] {
+				import.set_sent(kio::clock::wall().checked_sub(lag));
+				import.decode(data).unwrap();
+			}
+			clock_wall(&catalog)
+		};
+		assert_eq!(clock(secs(20)) - clock(secs(60)), secs(40).as_micros());
+	}
+
+	/// Input held while a step is judged keeps its send time, whatever reads it: later input,
+	/// sent at another time, showing the step was false, or the end of input with the step still
+	/// judged. The first PES in it places the clock at its own send time.
+	#[kio::test]
+	async fn a_pes_held_while_a_step_is_judged_is_placed_at_its_send_time() {
+		use super::super::fixture::{ACCESS, Flags, MS, Mux};
+		let mut mux = Mux::default();
+		mux.pat(&[(1, 0x20)])
+			.pmt(0x20, 1, PCR_PID, &[(0x1b, 0x100)], 0)
+			.packet(PCR_PID, Flags::pcr(40 * MS))
+			// The clock leaps 20 s, holding what follows until the streams say whether they did too.
+			.packet(PCR_PID, Flags::pcr(20_040 * MS))
+			.pes(0x100, ACCESS, 9_000);
+		let split = mux.out.len();
+		// The clock 0.8 s on with no stream heard leaping, so the source did not change.
+		mux.packet(PCR_PID, Flags::pcr(20_840 * MS));
+		let (held, false_step) = mux.out.split_at(split);
+
+		let secs = std::time::Duration::from_secs;
+		for end in ["false step", "end of input"] {
+			// The clock with the held input sent `lag` ago.
+			let clock = |lag| {
+				let (catalog, mut import) = sent_import();
+				import.set_sent(kio::clock::wall().checked_sub(lag));
+				import.decode(held).unwrap();
+				assert!(import.timebase.offset().is_none(), "the PES is held");
+				match end {
+					"false step" => {
+						import.set_sent(kio::clock::wall().checked_sub(secs(5)));
+						import.decode(false_step).unwrap();
+					}
+					// As `Republish::finish` reads it, told no send time.
+					_ => {
+						import.set_sent(None);
+						assert!(import.settle().unwrap().is_none());
+					}
+				}
+				assert!(import.timebase.offset().is_some(), "the PES was read");
+				clock_wall(&catalog)
+			};
+			assert_eq!(clock(secs(20)) - clock(secs(60)), secs(40).as_micros(), "{end}");
+		}
+	}
+
 	#[tokio::test(start_paused = true)]
 	async fn data_only_pcr_era_is_shared_with_media_added_later() {
 		use super::super::catalog::Ext;
@@ -8439,7 +8547,7 @@ pub(super) mod test {
 				for part in [&header[..split], &header[split..], &data] {
 					for chunk in part.chunks(183) {
 						import
-							.pes_packet(pid, &pes_fragment(PID, cc == 0, cc, chunk), 0)
+							.pes_packet(pid, &pes_fragment(PID, cc == 0, cc, chunk), 0, None)
 							.unwrap();
 						cc += 1;
 					}
@@ -8471,7 +8579,7 @@ pub(super) mod test {
 		for end in ["loss", "start", "eof"] {
 			let mut import = ignored_pes_import();
 			import
-				.pes_packet(pid, &pes_fragment(0x50, true, 0, &header), 0)
+				.pes_packet(pid, &pes_fragment(0x50, true, 0, &header), 0, None)
 				.unwrap();
 			assert_eq!(import.headers[&pid].1.len(), 9);
 			match end {
@@ -8482,6 +8590,7 @@ pub(super) mod test {
 							pid,
 							&pes_fragment(0x50, true, 1, &[0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0xaa]),
 							0,
+							None,
 						)
 						.expect_err("an intact header cut short is the muxer's");
 					assert!(err.to_string().contains("truncated at the next start"), "{err}");
@@ -8491,7 +8600,7 @@ pub(super) mod test {
 			}
 			assert!(!import.headers.contains_key(&pid));
 			import
-				.pes_packet(pid, &pes_fragment(0x50, false, 1, &[0xff; 5]), 0)
+				.pes_packet(pid, &pes_fragment(0x50, false, 1, &[0xff; 5]), 0, None)
 				.unwrap();
 			assert!(
 				!import.pending.contains_key(&pid),
@@ -8645,10 +8754,10 @@ pub(super) mod test {
 				let mut import = ignored_pes_import();
 				let header = [0, 0, 1, id, 0, 3];
 				import
-					.pes_packet(pid, &pes_fragment(0x50, true, 0, &header[..split]), 0)
+					.pes_packet(pid, &pes_fragment(0x50, true, 0, &header[..split]), 0, None)
 					.unwrap();
 				import
-					.pes_packet(pid, &pes_fragment(0x50, false, 1, &header[split..]), 0)
+					.pes_packet(pid, &pes_fragment(0x50, false, 1, &header[split..]), 0, None)
 					.unwrap();
 				assert_eq!(import.pending[&pid].data_len, Some(3));
 				assert_eq!(import.pending[&pid].pts, None);
@@ -8666,7 +8775,7 @@ pub(super) mod test {
 		for bad in [&[1][..], &[0, 1][..], &[0, 0, 2][..]] {
 			let mut import = ignored_pes_import();
 			let err = import
-				.pes_packet(pid, &pes_fragment(0x50, true, 0, bad), 0)
+				.pes_packet(pid, &pes_fragment(0x50, true, 0, bad), 0, None)
 				.expect_err("a malformed prefix");
 			assert!(err.to_string().contains("start code prefix"), "{err}");
 			assert!(import.headers.is_empty());
@@ -8682,6 +8791,7 @@ pub(super) mod test {
 				pid,
 				&pes_fragment(0x50, true, 0, &[0, 0, 1, 0xe0, 0, 4, 0x80, 0x80, 255]),
 				0,
+				None,
 			)
 			.expect_err("a PES length shorter than its header");
 		assert!(err.to_string().contains("shorter than its header"), "{err}");
@@ -8703,7 +8813,7 @@ pub(super) mod test {
 			pes.extend_from_slice(&data);
 			for (cc, chunk) in pes.chunks(183).enumerate() {
 				import
-					.pes_packet(pid, &pes_fragment(0x50, cc == 0, cc as u8, chunk), 0)
+					.pes_packet(pid, &pes_fragment(0x50, cc == 0, cc as u8, chunk), 0, None)
 					.unwrap();
 			}
 			if end == "eof" {
@@ -8712,7 +8822,7 @@ pub(super) mod test {
 				let mut header = vec![0, 0, 1, 0xe0, 0, 0, 0x80, 0x80, 5];
 				header.extend_from_slice(&pes_timestamp(2, 180_000));
 				import
-					.pes_packet(pid, &pes_fragment(0x50, true, 1, &header), 0)
+					.pes_packet(pid, &pes_fragment(0x50, true, 1, &header), 0, None)
 					.unwrap();
 			}
 			assert_eq!(
@@ -8735,6 +8845,7 @@ pub(super) mod test {
 					pid,
 					&pes_fragment(pid.as_u16(), true, 0, &[0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0]),
 					0,
+					None,
 				)
 				.unwrap();
 			import
@@ -8840,13 +8951,15 @@ pub(super) mod test {
 							let pid = Pid::new(raw).unwrap();
 							if fragmented {
 								import
-									.pes_packet(pid, &pes_fragment(raw, true, 0, &header[..1]), 0)
+									.pes_packet(pid, &pes_fragment(raw, true, 0, &header[..1]), 0, None)
 									.unwrap();
 								import
-									.pes_packet(pid, &pes_fragment(raw, false, 1, &header[1..]), 0)
+									.pes_packet(pid, &pes_fragment(raw, false, 1, &header[1..]), 0, None)
 									.unwrap();
 							} else {
-								import.pes_packet(pid, &pes_fragment(raw, true, 0, &header), 0).unwrap();
+								import
+									.pes_packet(pid, &pes_fragment(raw, true, 0, &header), 0, None)
+									.unwrap();
 							}
 							for chunk in data.chunks(184) {
 								import
