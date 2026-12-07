@@ -716,8 +716,8 @@ function unlinkMirror(sink: TrackState, mirror: GroupConsumer): void {
 	lose(sink, mirror.start);
 }
 
-// Whether `next` asks for the same groups as `was`: only its policy may differ. Mirrors the Rust
-// `same_span`.
+// Whether `next` asks for the same groups as `was`: only its policy may differ. Mirrors the span the
+// Rust `widens` compares.
 function sameSpan(was: HeldRange, next: HeldRange): boolean {
 	const [a, b] = [was.range.start, next.range.start];
 	const start =
@@ -8240,6 +8240,13 @@ export class Subscriber {
 			// resolving, or an update widening the ranges, may take it in.
 			if (!this.#window.contains(group.start)) {
 				index++;
+				continue;
+			}
+			// Let go once past the max age with nothing to judge it, as #tryRecvGroup does: the cursor
+			// stays put, so the key reads as a miss a fill asks upstream.
+			if (this.#expires(group.start)) {
+				groups.splice(index, 1);
+				group.close();
 				continue;
 			}
 			// Every frame this group could still hold is past the budget, so keep

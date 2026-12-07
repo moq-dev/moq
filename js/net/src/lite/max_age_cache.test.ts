@@ -20,7 +20,9 @@ import * as Lite from "./index.ts";
 
 const url = new URL("https://localhost:4443/test");
 
-type Read = "fetch" | "range";
+// A range is read in arrival order (`recvGroup`) or key order (`ordered().nextGroup()`).
+type Read = "fetch" | "range" | "ordered";
+const READS: Read[] = ["fetch", "range", "ordered"];
 
 // A bounded read of the one group `key`.
 function bounded(key: bigint) {
@@ -78,9 +80,11 @@ async function read(read: Read, remote: Remote, key: bigint): Promise<bigint[] |
 		}
 	}
 	const sub = remote.track("video").subscribe(bounded(key));
+	const ordered = read === "ordered" ? sub.ordered() : undefined;
+	const next = () => (ordered ? ordered.nextGroup() : sub.recvGroup());
 	const got: bigint[] = [];
 	try {
-		for (let group = await sub.recvGroup(); group; group = await sub.recvGroup()) {
+		for (let group = await next(); group; group = await next()) {
 			got.push(group.start);
 			group.close();
 		}
@@ -116,7 +120,7 @@ async function hold(f: Awaited<ReturnType<typeof fixture>>): Promise<Subscriber>
 // often it is read, though the publisher already holds its successor: a hit never extends its life
 // past the max age. Once that passes, the copy asks upstream and answers as the publisher now does,
 // which a cold session shows.
-test.each<Read>(["fetch", "range"])("a fresh %s is served from cache until its max age", async (kind) => {
+test.each<Read>(READS)("a fresh %s is served from cache until its max age", async (kind) => {
 	await run(Duration.millis(10_000), async (f, clock) => {
 		f.write(0n);
 		f.write(1n);
@@ -139,7 +143,7 @@ test.each<Read>(["fetch", "range"])("a fresh %s is served from cache until its m
 
 // Under a max age of zero, a held group the copy cannot judge is past it at once: each read asks
 // upstream, so once the publisher moved on, the copy answers as a cold session does.
-test.each<Read>(["fetch", "range"])("an expired %s asks upstream", async (kind) => {
+test.each<Read>(READS)("an expired %s asks upstream", async (kind) => {
 	await run(Duration.ZERO, async (f, clock) => {
 		f.write(0n);
 		const held = await hold(f);
@@ -159,7 +163,7 @@ test.each<Read>(["fetch", "range"])("an expired %s asks upstream", async (kind) 
 
 // A copy fed live learns of each successor from its feed, so it serves the current group from cache
 // under a max age of zero without asking upstream, however long it has held it.
-test.each<Read>(["fetch", "range"])("a live copy serves a %s of the current group without asking", async (kind) => {
+test.each<Read>(READS)("a live copy serves a %s of the current group without asking", async (kind) => {
 	await run(Duration.ZERO, async (f, clock) => {
 		f.write(0n);
 		const live = f.warm.track("video").subscribe(withMax({ delay: { max: null } }));
