@@ -156,6 +156,8 @@ type Attempt = {
 	// The same track read in key order, which decides every hole.
 	ordered: Moq.Track.Ordered;
 	drained: Signal<boolean>;
+	// Aborts once the track ends unfinished, which decode admission hears while it holds a frame.
+	lost: AbortSignal;
 };
 
 // The newest container consumer, the path it reads, and its codec, whose estimate a replacement
@@ -349,10 +351,13 @@ export class Decoder {
 		this.#idle = this.#signals.computed((effect) => {
 			if (effect.get(this.source.out.config) !== undefined) return false;
 			const ring = effect.get(this.#ring);
+			// Read whatever the stall says: a retiring reader's next clip lands while the ring still reports
+			// an earlier pause's silence, and must wake a graph suspended for it.
+			const empty = effect.get(this.#decodeBuffered).length === 0;
 			// A ring still reporting the silence of an earlier pause can hold the next clip, so silence
 			// counts only once the playhead reached the end declared for what the ring holds.
 			return (
-				(effect.get(this.#out.stalled) && effect.get(this.#decodeBuffered).length === 0) ||
+				(effect.get(this.#out.stalled) && empty) ||
 				(!!ring && effect.get(ring.silent) && ring.played(effect.get(ring.timestamp)))
 			);
 		});
@@ -825,6 +830,12 @@ export class Decoder {
 			}
 
 			const ordered = read.ordered();
+			// Admission can hold the loop short of the read that would report the track's end, so it
+			// hears the subscription close unfinished directly.
+			const lost = new AbortController();
+			run.run((inner) => {
+				if (inner.get(read.closed) instanceof Error) lost.abort();
+			});
 
 			// A config the probe accepted can still fail to parse (a malformed init segment or Opus
 			// header). Report it like a decode failure, which also retires the outgoing estimate.
@@ -835,6 +846,7 @@ export class Decoder {
 				key: rendition,
 				ordered,
 				drained: delivery.drained,
+				lost: lost.signal,
 			};
 			spawnFatal(run, failure, async () => {
 				if (config.container.kind === "cmaf") await this.#runCmafDecoder(run, sub, props);
@@ -856,7 +868,7 @@ export class Decoder {
 	#runLegacyDecoder(
 		effect: Effect,
 		sub: Moq.Track.Subscriber,
-		{ config, failure, path, key, ordered, drained }: Attempt,
+		{ config, failure, path, key, ordered, drained, lost }: Attempt,
 	): void {
 		const preSkip =
 			config.codec === "opus" && config.description
@@ -912,27 +924,31 @@ export class Decoder {
 			decoder.configure(decoderConfig);
 
 			const order = this.#order();
-			const play = (reads: FrameRead[]) => {
+			const play = async (reads: FrameRead[]) => {
 				read.set({ newest: order.newest(reads), buffered: queuedRanges(reads, config) });
-				return this.#play(effect, decoder, decoderConfig, order, ordered, reads);
+				if (await this.#play(effect, decoder, decoderConfig, order, ordered, reads, lost)) return true;
+				// The track ended unfinished while admission held a frame, which cuts what it queued.
+				if (!effect.abort.aborted && lost.aborted && this.#discardUnfinished()) {
+					this.#track.reset();
+					drained.set(true);
+				}
+				return false;
 			};
 			for (;;) {
 				const next = await nextMedia(consumer, effect.abort);
 				if (effect.abort.aborted) return;
 				// The track ended unfinished, so what it queued is cut rather than played out, unless nothing
-				// followed its last declared end, without waiting for room to place the head it holds.
-				if (!next && this.#discardUnfinished()) {
-					this.#track.reset();
+				// followed its last declared end. A head it still holds followed every end it applied, so it
+				// is dropped unplayed without waiting for room to place it.
+				if (!next) {
+					order.flush();
+					if (this.#discardUnfinished()) this.#track.reset();
 					drained.set(true);
 					break;
 				}
-				if (next?.kind !== "frame") {
-					// The track ending, or a gap or end, cuts a held head short.
+				if (next.kind !== "frame") {
+					// A gap or end, or the track finishing, cuts a held head short.
 					if (!(await play(order.flush()))) return;
-					if (!next) {
-						drained.set(true);
-						break;
-					}
 					if (next.kind === "finish") {
 						await this.#onFinish(effect, decoder, () => written, drained);
 						break;
@@ -959,7 +975,7 @@ export class Decoder {
 	async #runCmafDecoder(
 		effect: Effect,
 		sub: Moq.Track.Subscriber,
-		{ config, failure, path, key, ordered, drained }: Attempt,
+		{ config, failure, path, key, ordered, drained, lost }: Attempt,
 	): Promise<void> {
 		if (config.container.kind !== "cmaf") return; // just to help typescript
 
@@ -1014,27 +1030,31 @@ export class Decoder {
 			decoder.configure(decoderConfig);
 
 			const order = this.#order();
-			const play = (reads: FrameRead[]) => {
+			const play = async (reads: FrameRead[]) => {
 				read.set({ newest: order.newest(reads), buffered: queuedRanges(reads, config) });
-				return this.#play(effect, decoder, decoderConfig, order, ordered, reads);
+				if (await this.#play(effect, decoder, decoderConfig, order, ordered, reads, lost)) return true;
+				// The track ended unfinished while admission held a frame, which cuts what it queued.
+				if (!effect.abort.aborted && lost.aborted && this.#discardUnfinished()) {
+					this.#track.reset();
+					drained.set(true);
+				}
+				return false;
 			};
 			for (;;) {
 				const next = await nextMedia(consumer, effect.abort);
 				if (effect.abort.aborted) return;
 				// The track ended unfinished, so what it queued is cut rather than played out, unless nothing
-				// followed its last declared end, without waiting for room to place the head it holds.
-				if (!next && this.#discardUnfinished()) {
-					this.#track.reset();
+				// followed its last declared end. A head it still holds followed every end it applied, so it
+				// is dropped unplayed without waiting for room to place it.
+				if (!next) {
+					order.flush();
+					if (this.#discardUnfinished()) this.#track.reset();
 					drained.set(true);
 					break;
 				}
-				if (next?.kind !== "frame") {
-					// The track ending, or a gap or end, cuts a held head short.
+				if (next.kind !== "frame") {
+					// A gap or end, or the track finishing, cuts a held head short.
 					if (!(await play(order.flush()))) return;
-					if (!next) {
-						drained.set(true);
-						break;
-					}
 					if (next.kind === "finish") {
 						await this.#onFinish(effect, decoder, () => written, drained);
 						break;
@@ -1071,6 +1091,7 @@ export class Decoder {
 		order: Order<FrameRead>,
 		ordered: Moq.Track.Ordered,
 		reads: FrameRead[],
+		lost: AbortSignal,
 	): Promise<boolean> {
 		for (const read of reads) {
 			if (!(await this.#apply(effect, decoder, config, order, ordered, read))) return false;
@@ -1078,7 +1099,7 @@ export class Decoder {
 			// A frame stating no duration, such as AAC's, runs the codec's frame length, as queuedRanges
 			// counts it.
 			const duration = packetDuration(config.codec, read.frame) ?? frameDuration(config);
-			if (!(await this.#decode(effect, decoder, read.frame, duration))) return false;
+			if (!(await this.#decode(effect, decoder, read.frame, duration, lost))) return false;
 		}
 		return true;
 	}
@@ -1111,12 +1132,14 @@ export class Decoder {
 	}
 
 	// Decode one frame once backpressure admits it, behind any pre-roll a gap left, reporting whether
-	// to keep going.
+	// to keep going: not once the track ended unfinished, which cuts what it queued, unless the ring
+	// holds audio the publisher declared an end for.
 	async #decode(
 		effect: Effect,
 		decoder: AudioDecoder,
 		frame: Container.ReceivedFrame,
 		duration: Duration | undefined,
+		lost: AbortSignal,
 	): Promise<boolean> {
 		const ring = await this.#ready(effect);
 		if (!ring) return false;
@@ -1124,8 +1147,14 @@ export class Decoder {
 		// Backpressure: this holds the encoded frame until the playhead nears it or, for the part of
 		// the target above the decoded floor, until enough media is queued behind it. A no-op for live
 		// playback whose whole target fits the floor.
-		await ring.wait(frame.timestamp.asMicros(), effect.abort);
+		const timestamp = frame.timestamp.asMicros();
+		await ring.wait(timestamp, AbortSignal.any([effect.abort, lost]));
 		if (effect.abort.aborted) return false;
+		if (lost.aborted) {
+			if (!ring.ending) return false;
+			await ring.wait(timestamp, effect.abort);
+			if (effect.abort.aborted) return false;
+		}
 
 		// A fatal decode error closes the decoder, so decoding again throws InvalidStateError out
 		// of the loop. Stop instead: the error callback already reported the real failure.

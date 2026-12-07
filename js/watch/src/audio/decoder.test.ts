@@ -284,6 +284,8 @@ function feed() {
 	const closed = new WeakSet<Container.Consumer>();
 	const queue: (Read | Error)[] = [];
 	const finished = new WeakSet<Container.Consumer>();
+	// Consumers whose track ended unfinished, each throwing once it read everything queued.
+	const aborted = new WeakMap<Container.Consumer, Error>();
 	let waiter:
 		| { consumer: Container.Consumer; resolve: (read: Read | undefined) => void; reject: (err: Error) => void }
 		| undefined;
@@ -294,6 +296,8 @@ function feed() {
 		const read = queue.shift();
 		if (read instanceof Error) return Promise.reject(read);
 		if (read || finished.has(this)) return Promise.resolve(read);
+		const abort = aborted.get(this);
+		if (abort) return Promise.reject(abort);
 		return new Promise<Read | undefined>((resolve, reject) => {
 			waiter = { consumer: this, resolve, reject };
 		});
@@ -322,9 +326,17 @@ function feed() {
 		waiter?.resolve(undefined);
 		waiter = undefined;
 	};
+	// End the current consumer's track unfinished, without leaving the error queued for the next one.
+	const abort = (err: Error) => {
+		const current = waiter;
+		waiter = undefined;
+		if (current) current.reject(err);
+		else if (currentConsumer) aborted.set(currentConsumer, err);
+	};
 	return {
 		push,
 		finish,
+		abort,
 		reading: () => waiter !== undefined,
 		// Network arrivals can advance while next() is held behind decoder backpressure.
 		buffered: (ranges: Container.BufferedRanges) => {
@@ -337,7 +349,7 @@ function feed() {
 async function play(initial: Delay, buffered = false, cmaf = false) {
 	// These cases test timeline handover after the optional decoder has loaded.
 	if (cmaf) await import("@moq/hang/cmaf");
-	const { push, finish, reading, buffered: queued } = feed();
+	const { push, finish, abort, reading, buffered: queued } = feed();
 	const truncate = spyOn(AudioRingBuffer.prototype, "truncate");
 	const reset = spyOn(AudioRingBuffer.prototype, "reset");
 	const insert = spyOn(AudioRingBuffer.prototype, "write");
@@ -429,10 +441,12 @@ async function play(initial: Delay, buffered = false, cmaf = false) {
 			finish();
 		},
 		// Drop the track's producer without finishing it, as a barge-in does, which resets the
-		// subscription reading it.
+		// subscription reading it, and publish a fresh one for the next subscription.
 		abandon: () => {
 			track.close();
-			push(new Moq.Errors.Stream(Moq.StreamCode.Cancel));
+			producer.removeTrack("audio");
+			track = publish();
+			abort(new Moq.Errors.Stream(Moq.StreamCode.Cancel));
 		},
 		queued,
 		enabled,
@@ -1157,6 +1171,92 @@ describe("Decoder across a rendition's absence", () => {
 			playback.successor();
 			await waitFor(playback.codecs, (value) => value === 2);
 			expect(playback.track()).toBe("audio-2");
+		} finally {
+			playback.close();
+		}
+	});
+
+	// A second group releases the held head into admission, which holds the loop short of the read that
+	// would report the track's end, so the loop must hear the unfinished end there.
+	it("cuts an utterance abandoned while admission holds its head in buffered playback", async () => {
+		const playback = await play(Duration.millis(2000), true);
+		try {
+			await playback.play(3);
+			const next = frame();
+			next.group = 1n;
+			playback.push(next);
+			await playback.caughtUp();
+			expect(playback.codecs()).toBe(1);
+			playback.abandon();
+			playback.successor();
+			await waitFor(playback.codecs, (value) => value === 2);
+			expect(playback.track()).toBe("audio-2");
+		} finally {
+			playback.close();
+		}
+	});
+
+	// Removing the rendition during a declared pause idles the graph, but the reader it keeps can still
+	// deliver a final clip, which must wake the graph though the ring still reports the pause's silence.
+	it("resumes a graph idled during a pause when the removed rendition's reader delivers another clip", async () => {
+		const playback = await play(Duration.millis(100));
+		try {
+			await playback.play(12);
+			const [ring] = playback.rings();
+			const end = frameTimestamp + 20_000;
+			playback.push({ kind: "end", group: 0n, end: Duration.micros(end) });
+			await playback.caughtUp();
+			expect(drain(ring)).toBeGreaterThan(0);
+			await yieldNow();
+			expect(ring.ring?.silent).toBe(true);
+
+			playback.remove();
+			const [context] = contexts;
+			await waitFor(
+				() => context.state,
+				(value) => value === "suspended",
+			);
+
+			frameTimestamp = end + 100_000;
+			const clip = frame();
+			clip.group = 1n;
+			playback.push(clip);
+			await waitFor(
+				() => context.state,
+				(value) => value === "running",
+			);
+			expect(playback.inserted()).toContain(clip.frame.timestamp.asMicros());
+		} finally {
+			playback.close();
+		}
+	});
+
+	// The ring still carries the outgoing track's declared end when the successor's held head is
+	// abandoned, but that head followed the end, so it is dropped rather than played.
+	it("drops a successor's held head abandoned after its predecessor's declared end", async () => {
+		const playback = await play(Duration.millis(100), true);
+		try {
+			await playback.play(12);
+			const [ring] = playback.rings();
+			expect(ring.read([new Float32Array(128), new Float32Array(128)])).toBe(128);
+			playback.push({ kind: "end", group: 0n, end: Duration.micros(frameTimestamp + 20_000) });
+			// Admission releases the rest of the utterance, and then its end, as the ring plays.
+			await playUntil(ring, () => ring.end !== undefined);
+			playback.successor("audio");
+			await waitFor(playback.subscriptions, (value) => value === 2);
+			const held = [frame(), frame()];
+			for (const read of held) {
+				playback.push(read);
+				await playback.caughtUp();
+			}
+			playback.abandon();
+			// The predecessor's tail up to its declared end still plays, and the head never does.
+			await yieldNow();
+			expect(playback.resets()).toBe(0);
+			expect(await playOut(ring)).toBeGreaterThan(0);
+			playback.successor();
+			await waitFor(playback.codecs, (value) => value === 3);
+			for (const read of held) expect(audioInputs).not.toContain(read.frame.timestamp.asMicros());
 		} finally {
 			playback.close();
 		}

@@ -415,7 +415,7 @@ impl<O: Output> Media<O> {
 										.map(|(_, at)| at),
 								};
 								let (stop, stopped) = tokio::sync::oneshot::channel();
-								let (retire, mut retired) = tokio::sync::watch::channel(None);
+								let (retire, retired) = tokio::sync::watch::channel(None);
 								let demand = Demand {
 									name: ready.name,
 									_stop: stop,
@@ -429,11 +429,7 @@ impl<O: Output> Media<O> {
 								// as running by the time it is collected.
 								let track = ready.reference.clone();
 								tasks.spawn(async move {
-									let retirement = async move {
-										let _ = retired.wait_for(Option::is_some).await;
-										retired.borrow().unwrap_or(Retirement::Drain)
-									};
-									let result = until_stopped(play_audio(consumer, player, retirement), stopped).await;
+									let result = until_stopped(play_audio(consumer, player, retired), stopped).await;
 									(Kind::Audio, task, result.map(|(_, output)| {
 										let (finished, tail) = output.unwrap_or_default();
 										(finished, tail.map(|tail| (tail, track)))
@@ -1331,15 +1327,34 @@ impl<S: Sink> Drop for Reported<S> {
 	}
 }
 
-/// Play a track until it ends, or until `retired` resolves, which ends it where
-/// it stands. Hand back the tail on a clean end, or drop the sink on a failed input.
+/// Wait for a retirement `accept` takes. A dropped sender means the rendition was stopped,
+/// which ends its task instead, so it never retires.
+async fn retirement(
+	retired: &mut tokio::sync::watch::Receiver<Option<Retirement>>,
+	accept: impl Fn(Retirement) -> bool,
+) -> Retirement {
+	if let Ok(reason) = retired.wait_for(|reason| reason.is_some_and(&accept)).await
+		&& let Some(reason) = *reason
+	{
+		return reason;
+	}
+	std::future::pending().await
+}
+
+/// Play a track until it ends, or until `retired` is set, which ends it where it stands.
+/// Hand back the tail on a clean end, or drop the sink on a failed input or a disable.
 async fn play_audio<O: Output>(
 	consumer: moq_audio::decode::Consumer,
 	playback: AudioPlayback<O>,
-	retired: impl Future<Output = Retirement>,
+	retired: tokio::sync::watch::Receiver<Option<Retirement>>,
 ) -> anyhow::Result<(bool, Option<Tail<<O::Speaker as Speaker>::Sink>>)> {
 	enum InputEnd {
-		Drain { resume: Option<Duration>, finished: bool },
+		/// What was read drains, up to a declared end when `declared`.
+		Drain {
+			resume: Option<Duration>,
+			finished: bool,
+			declared: bool,
+		},
 		Cut,
 	}
 
@@ -1498,9 +1513,12 @@ async fn play_audio<O: Output>(
 			output.send(Event::Wake);
 		}
 	};
+	// A disable reaches a drain that is already under way, which no longer reads `retired`.
+	let mut disabled = retired.clone();
 	let receive = async {
 		let mut stated = stated.clone();
-		let mut retired = std::pin::pin!(retired);
+		let mut retired = retired;
+		let mut retired = std::pin::pin!(retirement(&mut retired, |_| true));
 		// Packets the decoder refused so far, and whether the latest read followed a refusal.
 		let mut refused = consumer.stats().errors;
 		let mut refusing = false;
@@ -1650,7 +1668,11 @@ async fn play_audio<O: Output>(
 			arrived.notify_one();
 			if ended {
 				// A switch point no frame passed is still where the timeline was last heard.
-				return Ok::<_, anyhow::Error>(InputEnd::Drain { resume, finished });
+				return Ok::<_, anyhow::Error>(InputEnd::Drain {
+					resume,
+					finished,
+					declared: !ends.is_empty(),
+				});
 			}
 		}
 	};
@@ -1888,8 +1910,18 @@ async fn play_audio<O: Output>(
 	let mut play = std::pin::pin!(play);
 	tokio::select! {
 		end = receive => {
-			let InputEnd::Drain { resume, finished } = end? else { return Ok((false, None)) };
-			let mut tail = play.await?;
+			let InputEnd::Drain { resume, finished, declared } = end? else { return Ok((false, None)) };
+			// A disable still stops the drain now, unless the publisher declared where it ends.
+			let disable = async {
+				if declared {
+					return std::future::pending().await;
+				}
+				retirement(&mut disabled, |reason| reason == Retirement::Disable).await
+			};
+			let mut tail = tokio::select! {
+				tail = &mut play => tail?,
+				_ = disable => return Ok((false, None)),
+			};
 			// A replacement that wrote nothing hands on the switch point it inherited.
 			tail.end = tail.end.or(resume);
 			Ok((finished, Some(tail)))
@@ -1973,6 +2005,11 @@ mod tests {
 	use moq_net::frame::Frame;
 
 	use super::*;
+
+	/// A retirement watch already set to `reason`, or one that never retires.
+	fn retired(reason: Option<Retirement>) -> tokio::sync::watch::Receiver<Option<Retirement>> {
+		tokio::sync::watch::channel(reason).1
+	}
 
 	/// A sink's underruns reach the feedback however it goes: on a fold, dropped as a cancelled
 	/// track drops it mid-stall, and handed over at the track's end.
@@ -2226,7 +2263,7 @@ mod tests {
 			stretch: Duration::ZERO,
 			resume: None,
 		};
-		let _sink = play_audio(consumer, playback, std::future::ready(Retirement::Drain))
+		let _sink = play_audio(consumer, playback, retired(Some(Retirement::Drain)))
 			.await
 			.unwrap();
 	}
@@ -2261,7 +2298,7 @@ mod tests {
 			stretch: Duration::ZERO,
 			resume: Some(at),
 		};
-		let (finished, tail) = play_audio(consumer, playback, std::future::ready(Retirement::Drain))
+		let (finished, tail) = play_audio(consumer, playback, retired(Some(Retirement::Drain)))
 			.await
 			.unwrap();
 		assert!(!finished);
@@ -2306,7 +2343,7 @@ mod tests {
 			resume: None,
 		};
 		let task = tokio::spawn(async move {
-			play_audio(consumer, playback, std::future::pending())
+			play_audio(consumer, playback, retired(None))
 				.await
 				.unwrap()
 				.1
@@ -2336,6 +2373,63 @@ mod tests {
 			PACKET_DURATION
 		);
 		assert!(old.last().unwrap().to <= new.first().unwrap().from);
+	}
+
+	/// A finish under a shared delay past what the sink holds leaves play pacing the drain, and
+	/// moving and then disabling the rendition during it still stops it now.
+	#[tokio::test(start_paused = true)]
+	async fn a_disable_cuts_a_drain_play_still_paces() {
+		// The consumer holds more than the sink, which holds its latency and some room.
+		let budget = Duration::from_secs(4);
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let mut producer = moq_mux::container::Producer::new(track, Wire::legacy(moq_mux::container::Kind::Audio));
+		let mut options = moq_audio::decode::Options::new();
+		options.delay = moq_audio::decode::Delay {
+			min: Some(budget),
+			max: Some(budget),
+		};
+		options.estimate = false;
+		options.output.format = moq_audio::Format::F32;
+		let consumer = moq_audio::decode::Consumer::new(
+			&broadcast.consume(),
+			&AudioConfig::new(AudioCodec::Pcm, SAMPLE_RATE, 1),
+			"audio",
+			options,
+		)
+		.await
+		.unwrap();
+		let recorder = Recorder::default();
+		let playback = AudioPlayback {
+			report: None,
+			delay: tokio::sync::watch::channel(None).1,
+			changed: Default::default(),
+			speaker: recorder.clone(),
+			presentation: Presentation::new(budget),
+			playhead: Default::default(),
+			latency: AUDIO_BUFFER_MIN,
+			output: recorder.clone(),
+			stretch: Duration::ZERO,
+			resume: None,
+		};
+		let (retire, retired) = tokio::sync::watch::channel(None);
+		let task = tokio::spawn(play_audio(consumer, playback, retired));
+		for index in 0..250 {
+			producer.write(packet(index, 0.25)).unwrap();
+			kio::clock::sleep(PACKET_DURATION).await;
+		}
+		// The finish releases the media the consumer held encoded, due past what the sink holds.
+		let _finished = producer.finish().unwrap();
+		kio::clock::sleep(PACKET_DURATION).await;
+		retire.send_replace(Some(Retirement::Drain));
+		kio::clock::sleep(PACKET_DURATION).await;
+		assert!(!task.is_finished(), "play still paces the drain");
+		retire.send_replace(Some(Retirement::Disable));
+		let (finished, tail) = task.await.unwrap().unwrap();
+		assert!(!finished);
+		assert!(tail.is_none(), "the drain played on past the disable");
 	}
 
 	/// A video encoder delay past audio's own budget still plays audio in sync:
@@ -2439,7 +2533,7 @@ mod tests {
 			resume: None,
 		};
 		let task = tokio::spawn(async move {
-			play_audio(consumer, playback, std::future::pending())
+			play_audio(consumer, playback, retired(None))
 				.await
 				.unwrap()
 				.1
@@ -2521,7 +2615,7 @@ mod tests {
 			resume: None,
 		};
 		let task = tokio::spawn(async move {
-			play_audio(consumer, playback, std::future::pending())
+			play_audio(consumer, playback, retired(None))
 				.await
 				.unwrap()
 				.1
@@ -2602,7 +2696,7 @@ mod tests {
 			resume: None,
 		};
 		let task = tokio::spawn(async move {
-			play_audio(consumer, playback, std::future::pending())
+			play_audio(consumer, playback, retired(None))
 				.await
 				.unwrap()
 				.1
@@ -2773,7 +2867,7 @@ mod tests {
 			delay: tokio::sync::watch::channel(None).1,
 		};
 		let audio_task = tokio::spawn(async move {
-			play_audio(consumer, audio_play, std::future::pending()).await.unwrap();
+			play_audio(consumer, audio_play, retired(None)).await.unwrap();
 		});
 		let video_task = tokio::spawn(video_play.run(
 			moq_mux::container::Consumer::new(subscriber, Wire::legacy(moq_mux::container::Kind::Video)),
@@ -2918,7 +3012,7 @@ mod tests {
 			delay: tokio::sync::watch::channel(None).1,
 		};
 		let audio_task = tokio::spawn(async move {
-			play_audio(consumer, audio_play, std::future::pending())
+			play_audio(consumer, audio_play, retired(None))
 				.await
 				.unwrap()
 				.1
@@ -3075,7 +3169,7 @@ mod tests {
 			resume: None,
 		};
 		let task = tokio::spawn(async move {
-			play_audio(consumer, playback, std::future::pending())
+			play_audio(consumer, playback, retired(None))
 				.await
 				.unwrap()
 				.1
@@ -3164,7 +3258,7 @@ mod tests {
 			resume: None,
 		};
 		let task = tokio::spawn(async move {
-			play_audio(consumer, playback, std::future::pending())
+			play_audio(consumer, playback, retired(None))
 				.await
 				.unwrap()
 				.1
