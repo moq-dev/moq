@@ -1450,10 +1450,6 @@ async fn play_audio<O: Output>(
 		}
 	};
 
-	// Tracks whether the last read failed, so a stream the decoder can't read at
-	// all logs once rather than once per packet.
-	let mut dropping = false;
-
 	// The jitter target the last write held, so a rise in the stated delay applies
 	// at once rather than waiting on the next write.
 	let jitter = Mutex::new(None);
@@ -1522,14 +1518,11 @@ async fn play_audio<O: Output>(
 				}
 			};
 			consumer.fold();
-			let event = match event {
-				Err(err) if !matches!(err, moq_audio::Error::Decode(_)) => return Err(err.into()),
-				event => event,
-			};
+			let event = event?;
 			// The reach-back's ends and losses before the switch belong to media the retired
 			// rendition already played, so they go with its frames.
 			let event = match (event, resume) {
-				(Ok(Some(moq_audio::decode::Read::Frame(frame))), Some(at)) => {
+				(Some(moq_audio::decode::Read::Frame(frame)), Some(at)) => {
 					let start = Duration::try_from(frame.timestamp)?;
 					match resumed(frame, at, join_reach, sample_rate, stride)? {
 						Some(frame) => {
@@ -1537,7 +1530,7 @@ async fn play_audio<O: Output>(
 							// A declared silence no trimmed frame closed spans the switch, so the
 							// first frame after it still starts an utterance.
 							ends.extend(paused.take());
-							Ok(Some(moq_audio::decode::Read::Frame(frame)))
+							Some(moq_audio::decode::Read::Frame(frame))
 						}
 						None => {
 							paused = paused.filter(|end| start < *end);
@@ -1545,8 +1538,8 @@ async fn play_audio<O: Output>(
 						}
 					}
 				}
-				(Ok(Some(moq_audio::decode::Read::Gap { .. })), Some(_)) => continue,
-				(Ok(Some(moq_audio::decode::Read::End { end, .. })), Some(at))
+				(Some(moq_audio::decode::Read::Gap { .. }), Some(_)) => continue,
+				(Some(moq_audio::decode::Read::End { end, .. }), Some(at))
 					if (at.saturating_sub(join_reach)..=at).contains(&Duration::try_from(end)?) =>
 				{
 					paused = Some(Duration::try_from(end)?);
@@ -1554,19 +1547,19 @@ async fn play_audio<O: Output>(
 				}
 				(event, _) => event,
 			};
-			let ended = matches!(event, Ok(None));
+			let ended = event.is_none();
 			let delay = consumer.delay();
 			let crossing = match &event {
-				Ok(Some(moq_audio::decode::Read::End { end, .. })) => {
+				Some(moq_audio::decode::Read::End { end, .. }) => {
 					ends.push_back(Duration::try_from(*end)?);
 					None
 				}
 				// Playback restarts at the frame after it, so that is what carries it.
-				Ok(Some(moq_audio::decode::Read::Gap { .. })) => {
+				Some(moq_audio::decode::Read::Gap { .. }) => {
 					lost = true;
 					continue;
 				}
-				Ok(Some(moq_audio::decode::Read::Frame(frame))) => {
+				Some(moq_audio::decode::Read::Frame(frame)) => {
 					let lost = std::mem::take(&mut lost);
 					// A frame at or past an end comes from the encoder that replaced it; one
 					// before it is the stopped encoder's drain. Ends it crosses together
@@ -1665,7 +1658,7 @@ async fn play_audio<O: Output>(
 			// old floor and a target update after its initial silence was fixed.
 			input.latency = lead(delay);
 			let frame = match event {
-				Ok(Some(moq_audio::decode::Read::Frame(frame))) => {
+				Some(moq_audio::decode::Read::Frame(frame)) => {
 					match crossing {
 						Some(Crossing::Loss) => {
 							// What follows a declared silence starts the next utterance however many
@@ -1692,7 +1685,7 @@ async fn play_audio<O: Output>(
 				}
 				// An end read while already silent belongs to an utterance still to start,
 				// which its first frame's crossing carries.
-				Ok(Some(moq_audio::decode::Read::End { .. })) => {
+				Some(moq_audio::decode::Read::End { .. }) => {
 					// The stopped encoder's final frames may follow, and play before the silence.
 					if !silent {
 						sink.silence();
@@ -1701,25 +1694,11 @@ async fn play_audio<O: Output>(
 					continue;
 				}
 				// Never queued: receive folds it into the next frame's crossing.
-				Ok(Some(moq_audio::decode::Read::Gap { .. })) => continue,
+				Some(moq_audio::decode::Read::Gap { .. }) => continue,
 				// A read this player predates has nothing to play.
-				Ok(Some(_)) => continue,
-				Ok(None) => break,
-				// One bad packet is that packet's problem: the decoder stays usable, so
-				// skip it rather than ending playback and taking the video window down
-				// with it.
-				Err(err @ moq_audio::Error::Decode(_)) => {
-					if dropping {
-						tracing::debug!(%err, "dropping an audio frame");
-					} else {
-						tracing::warn!(%err, "dropping an audio frame");
-						dropping = true;
-					}
-					continue;
-				}
-				Err(err) => return Err(err.into()),
+				Some(_) => continue,
+				None => break,
 			};
-			dropping = false;
 
 			let length = frame.data.len() / stride;
 			let start = Duration::try_from(frame.timestamp)?;

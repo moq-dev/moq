@@ -418,6 +418,22 @@ impl Invocation {
 					anyhow::bail!("a video elementary stream has no audio; remove {flag}");
 				}
 			}
+			if let Some(stdout) = export.sink.container()
+				&& matches!(
+					stdout.format,
+					SubscribeFormat::H264 | SubscribeFormat::H265 | SubscribeFormat::Flv
+				) {
+				anyhow::ensure!(
+					export.select.text_name.is_none(),
+					"video elementary streams and FLV carry no text; remove --text-name"
+				);
+			}
+			if let Some(stdout) = export.sink.container()
+				&& matches!(stdout.format, SubscribeFormat::Vtt | SubscribeFormat::Subrip)
+				&& let Some(flag) = export.select.media_flag()
+			{
+				anyhow::bail!("a text sidecar has no video or audio; remove {flag}");
+			}
 			if let Some(sink) = export.sink.ignores_selection()
 				&& let Some(flag) = export.select.flag()
 			{
@@ -1069,7 +1085,9 @@ impl Export {
 			ExportSink::Mkv(args) => found.extend(args.container.deprecated()),
 			ExportSink::Ts(args) => found.extend(args.deprecated()),
 			ExportSink::Flv(args) => found.extend(args.deprecated()),
-			ExportSink::H264(args) | ExportSink::H265(args) => found.extend(args.deprecated()),
+			ExportSink::H264(args) | ExportSink::H265(args) | ExportSink::Vtt(args) | ExportSink::Subrip(args) => {
+				found.extend(args.deprecated())
+			}
 			ExportSink::Rtmp(rtmp) => found.extend(rtmp.deprecated()),
 			ExportSink::Hls(hls) => found.extend(hls.deprecated()),
 			ExportSink::Rtc(_) => found.flag("export rtc", None, "export webrtc"),
@@ -1097,6 +1115,10 @@ pub enum ExportSink {
 	H264(Container),
 	/// H.265 Annex-B elementary stream to stdout.
 	H265(Container),
+	/// One text rendition as a WebVTT file to stdout.
+	Vtt(Container),
+	/// One text rendition as a SubRip (`.srt`) file to stdout.
+	Subrip(Container),
 	/// Serve HLS / LL-HLS and DASH over HTTP.
 	Hls(crate::hls::ExportArgs),
 	/// RTMP: push to a remote (`--connect`) or serve plays (`--listen`).
@@ -1122,7 +1144,14 @@ impl ExportSink {
 	/// The sink's name when it doesn't apply selection, so the selection flags would be ignored.
 	fn ignores_selection(&self) -> Option<&'static str> {
 		Some(match self {
-			Self::Fmp4(_) | Self::Mp4(_) | Self::Mkv(_) | Self::Flv(_) | Self::H264(_) | Self::H265(_) => return None,
+			Self::Fmp4(_)
+			| Self::Mp4(_)
+			| Self::Mkv(_)
+			| Self::Flv(_)
+			| Self::H264(_)
+			| Self::H265(_)
+			| Self::Vtt(_)
+			| Self::Subrip(_) => return None,
 			Self::Ts(_) => "ts",
 			Self::Hls(_) => "hls",
 			Self::Rtmp(_) => "rtmp",
@@ -1200,6 +1229,8 @@ impl ExportSink {
 			Self::Flv(args) => buffered(SubscribeFormat::Flv, args),
 			Self::H264(args) => container(SubscribeFormat::H264, args),
 			Self::H265(args) => container(SubscribeFormat::H265, args),
+			Self::Vtt(args) => container(SubscribeFormat::Vtt, args),
+			Self::Subrip(args) => container(SubscribeFormat::Subrip, args),
 			_ => return None,
 		})
 	}
@@ -1323,8 +1354,8 @@ pub struct Transport {
 	/// Defaults to the multiplex rate the catalog recorded from a constant-rate
 	/// source (`mpegts.muxRate`), plus 60,160 b/s (a packet every 25 ms slot) for
 	/// the export's own clock and framing, and below 50 ms of `--delay` at least two
-	/// AAC frames a slot; without either the output is unpadded. A rate given here is
-	/// used as is.
+	/// AAC frames a slot. Use 0 to leave the output unpadded, even with a catalog rate.
+	/// Padded rates must be greater than 60,160 b/s and at most 1,000,000,000 b/s.
 	#[usage(long)]
 	pub mux_rate: Option<u64>,
 
@@ -1726,6 +1757,18 @@ mod tests {
 			let selection = export.select.selection(None);
 			assert!(selection.has_video());
 			assert!(selection.has_audio());
+		}
+	}
+
+	/// `--text-name` is refused by the sinks that carry no text, rather than ignored.
+	#[test]
+	fn text_name_needs_a_sink_with_text() {
+		for sink in ["h264", "h265", "flv"] {
+			let flags = ["--text-name", "captions", sink];
+			assert!(export(&flags).unwrap().validate().is_err(), "{flags:?} must be refused");
+		}
+		for sink in ["fmp4", "mkv", "vtt", "subrip"] {
+			export(&["--text-name", "captions", sink]).unwrap().validate().unwrap();
 		}
 	}
 

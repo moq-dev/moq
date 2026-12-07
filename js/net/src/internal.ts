@@ -13,7 +13,7 @@ import type * as datagram from "./datagram.ts";
 import type { Delivered, Judged } from "./delivered.ts";
 import type { Edit, Prefs, Subscriptions } from "./demand.ts";
 import { NotFound, StreamCode, StreamError, toStreamCode } from "./error.ts";
-import type { Consumer as FrameConsumer, Producer as FrameProducer } from "./frame.ts";
+import type { Consumer as FrameConsumer } from "./frame.ts";
 import type { Frame, Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import { isAnonymous, type WireRoute } from "./hop.ts";
 import * as Identity from "./identity.ts";
@@ -1726,8 +1726,6 @@ interface Hooks {
 	 * Rust `group::Handle::abort`; assigned by `group.ts`.
 	 */
 	abortGroup: (group: GroupProducer, error: Error) => void;
-	/** Fail a frame and its group with `error`, as {@link abortGroup} does; assigned by `frame.ts`. */
-	abortFrame: (frame: FrameProducer, error: Error) => void;
 	/** Whether a group's bytes after its first frame exceed `ratio` times the first frame. */
 	overRefresh: (group: GroupProducer, ratio: number) => boolean;
 	/** Keep a mirror of a group accepted unverified below its track's eviction watermark out of media-time expiry. */
@@ -1821,8 +1819,6 @@ interface Hooks {
 	refreshGroup: (group: GroupConsumer) => void;
 	/** Call `fn` synchronously when an open broadcast closes, from any handle. */
 	onClosed: (producer: BroadcastProducer, fn: () => void) => Dispose;
-	/** Reserve an on-demand track without listing it or enabling a request handler. */
-	reserveUnlistedTrack: (producer: BroadcastProducer, name: string) => Request;
 	/**
 	 * Answer an info lookup from the accepted copy of `name` a broadcast holds open, holding the copy
 	 * until `hold` aborts; undefined with no such copy. Assigned by `broadcast.ts`.

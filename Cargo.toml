@@ -124,6 +124,8 @@ jni = "0.22"
 jsonwebtoken = "12"
 kio = { version = "0.7.0", path = "rs/kio" }
 kio-macros = { version = "0.1.0", path = "rs/kio/macros" }
+# An exhaustive model checker for pure state machines, published from kixel-ai/rust2.
+kla = "0.3.0"
 # H.264 bitstream syntax, published from moq-dev/kodecs.
 kodecs-h264 = "0.3.0"
 # H.265 bitstream syntax, published from moq-dev/kodecs.
@@ -188,6 +190,7 @@ moq-uring = { version = "0.22.0", path = "rs/moq-uring", default-features = fals
 moq-video = { version = "0.22.0", path = "rs/moq-video", default-features = false }
 moq-webrtc = { version = "0.22.0", path = "rs/moq-webrtc" }
 mp4-atom = "0.17.1"
+naga = "30"
 nix = { version = "0.32.0", features = ["net", "socket", "uio"] }
 num_enum = "0.7"
 objc2 = "0.6.4"

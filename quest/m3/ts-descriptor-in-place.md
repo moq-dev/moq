@@ -8,7 +8,7 @@
 
 Decided 2026-12-01 (maintainer, `/quest-plan` of the MPEG-TS broadcast audit): ✅ update `drafts/draft-lcurley-moq-mpegts.md` (`## tracks`) so metadata-only ES descriptor edits update `mpegts.tracks[name].descriptors` in place rather than tearing down and rotating live MoQ tracks (rejected: rotating the MoQ track on every descriptor edit).
 
-Split into its own wire-phase `m3` quest (sorts into the wire phase after the `0.22.0` cut per [m3](/quest/m3/README.md)) so it neither blocks the `0.22.0` cut nor holds up the patch-shippable import bug fixes in [ts-import-bugs](/quest/m3/ts-import-bugs/README.md): an exporter built before this change keeps a listed track's `descriptors` fixed after creation (`ts::Export` in `rs/moq-mux/src/container/ts/export.rs`), so both sides update together in the wire phase.
+Split into its own wire-phase `m3` quest (sorts into the wire phase after the `0.22.0` cut per [m3](/quest/m3/README.md)) so it neither blocks the `0.22.0` cut nor holds up the patch-shippable import bug fixes in [ts-import-bugs](/quest/m3/ts-import-bugs/README.md): the draft relaxation is a wire change, and an exporter built before it keeps a listed track's `descriptors` fixed after creation (`ts::Export` in `rs/moq-mux/src/container/ts/export.rs`), so it shows stale descriptors until it rejoins: accepted as stale metadata, never a decode failure.
 
 Implementation guidance:
 - Update `drafts/draft-lcurley-moq-mpegts.md` (`## tracks`) to distinguish metadata-only ES descriptor updates (allowed in place on `mpegts.tracks[name].descriptors`) from `pid`, `stream_type`, carriage (`verbatim` / `pesPacket` / decoded), or codec/decoder-affecting changes (which still end the track and open a new track name).

@@ -92,15 +92,15 @@ export const ClaimsSchema: ZodMiniPipe<ZodMiniPipe<ZodMiniObject<{
 	id?: string | undefined;
 	issued?: number | undefined;
 	notBefore?: number | undefined;
-	publish?: string[] | {
+	publish?: string[] | undefined | {
 		path: string[];
 		rate: number;
-	} | undefined;
+	};
 	root?: string | undefined;
-	subscribe?: string[] | {
+	subscribe?: string[] | undefined | {
 		path: string[];
 		rate: number;
-	} | undefined;
+	};
 }, {
 	exp?: number | undefined;
 	get?: string | string[] | undefined;
@@ -108,17 +108,17 @@ export const ClaimsSchema: ZodMiniPipe<ZodMiniPipe<ZodMiniObject<{
 	iss?: unknown;
 	jti?: string | undefined;
 	nbf?: number | undefined;
-	publish?: string[] | {
+	publish?: string[] | undefined | {
 		path: string[];
 		rate: number;
-	} | undefined;
+	};
 	put?: string | string[] | undefined;
 	root?: string | undefined;
 	sub?: unknown;
-	subscribe?: string[] | {
+	subscribe?: string[] | undefined | {
 		path: string[];
 		rate: number;
-	} | undefined;
+	};
 }>>, ZodMiniObject<{
 	expires: ZodMiniOptional<ZodMiniInt>;
 	id: ZodMiniOptional<ZodMiniString<string>>;
@@ -178,17 +178,17 @@ export const GrantSchema: ZodMiniPipe<ZodMiniObject<{
 	link?: "peer" | "upstream" | undefined;
 	mounts?: Record<string, string> | undefined;
 	peer?: boolean | undefined;
-	publish?: string[] | {
+	publish?: string[] | undefined | {
 		exclude_hidden?: string[] | undefined;
 		path: string[];
 		rate?: number | undefined;
-	} | undefined;
+	};
 	revalidate?: number | undefined;
 	root?: string | undefined;
-	subscribe?: string[] | {
+	subscribe?: string[] | undefined | {
 		path: string[];
 		rate: number;
-	} | undefined;
+	};
 	tier?: string | undefined;
 }, {
 	expires?: number | undefined;
@@ -196,17 +196,17 @@ export const GrantSchema: ZodMiniPipe<ZodMiniObject<{
 	link?: "peer" | "upstream" | undefined;
 	mounts?: Record<string, string> | undefined;
 	peer?: boolean | undefined;
-	publish?: string[] | {
+	publish?: string[] | undefined | {
 		exclude_hidden?: string[] | undefined;
 		path: string[];
 		rate?: number | undefined;
-	} | undefined;
+	};
 	revalidate?: number | undefined;
 	root?: string | undefined;
-	subscribe?: string[] | {
+	subscribe?: string[] | undefined | {
 		path: string[];
 		rate: number;
-	} | undefined;
+	};
 	tier?: string | undefined;
 }>>;
 
@@ -734,7 +734,7 @@ export const PrefixListSchema: ZodMiniArray<ZodMiniString<string>>;
 
 export { Prefixes } from "@moq/net/prefix";
 
-export type PublicKey = Omit<AsymmetricKey, "d" | "p" | "q" | "dp" | "dq" | "qi">;
+export type PublicKey = Omit<AsymmetricKey, "d" | "dp" | "dq" | "p" | "q" | "qi">;
 
 export interface PublicKeySet {
 	keys: PublicKey[];

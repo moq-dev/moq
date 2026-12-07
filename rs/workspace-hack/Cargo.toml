@@ -221,6 +221,7 @@ hyper-util = { version = "0.1", default-features = false, features = ["client-le
 libc = { version = "0.2", features = ["extra_traits"] }
 num-traits = { version = "0.2", default-features = false, features = ["libm"] }
 objc2 = { version = "0.6" }
+objc2-audio-toolbox = { version = "0.3", default-features = false, features = ["AUComponent", "AudioCodec", "AudioComponent", "AudioConverter", "AudioFormat", "AudioOutputUnit", "AudioServices", "AudioSession", "AudioUnitProperties", "libc", "objc2-core-audio", "objc2-core-audio-types", "objc2-core-foundation", "std"] }
 objc2-av-foundation = { version = "0.3", features = ["objc2-core-media"] }
 objc2-core-audio = { version = "0.3", default-features = false, features = ["AudioHardware", "AudioHardwareDeprecated", "objc2", "objc2-core-audio-types", "objc2-foundation", "std"] }
 objc2-core-audio-types = { version = "0.3" }
@@ -253,6 +254,7 @@ hyper-util = { version = "0.1", default-features = false, features = ["client-le
 libc = { version = "0.2", features = ["extra_traits"] }
 num-traits = { version = "0.2", default-features = false, features = ["libm"] }
 objc2 = { version = "0.6" }
+objc2-audio-toolbox = { version = "0.3", default-features = false, features = ["AUComponent", "AudioCodec", "AudioComponent", "AudioConverter", "AudioFormat", "AudioOutputUnit", "AudioServices", "AudioSession", "AudioUnitProperties", "libc", "objc2-core-audio", "objc2-core-audio-types", "objc2-core-foundation", "std"] }
 objc2-av-foundation = { version = "0.3", features = ["objc2-core-media"] }
 objc2-core-audio = { version = "0.3", default-features = false, features = ["AudioHardware", "AudioHardwareDeprecated", "objc2", "objc2-core-audio-types", "objc2-foundation", "std"] }
 objc2-core-audio-types = { version = "0.3" }
@@ -273,6 +275,7 @@ tower-http = { version = "0.6", default-features = false, features = ["decompres
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
 
 [target.aarch64-unknown-linux-gnu.dependencies]
+arrayvec = { version = "0.7" }
 bitflags = { version = "2", default-features = false, features = ["std"] }
 bytemuck = { version = "1", default-features = false, features = ["aarch64_simd"] }
 crossbeam-epoch = { version = "0.9" }
@@ -287,6 +290,8 @@ hyper-util = { version = "0.1", default-features = false, features = ["client-le
 itertools = { version = "0.13" }
 libc = { version = "0.2", features = ["extra_traits"] }
 linux-raw-sys = { version = "0.12", features = ["auxvec", "elf", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"] }
+naga = { version = "30", features = ["glsl-out", "hlsl-out", "spv-out", "wgsl-in"] }
+naga-types = { version = "30", default-features = false, features = ["std"] }
 nom-15128469a54ed75a = { package = "nom", version = "7" }
 num-traits = { version = "0.2", default-features = false, features = ["libm"] }
 proc-macro2 = { version = "1" }
@@ -303,6 +308,7 @@ uuid = { version = "1", default-features = false, features = ["serde"] }
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
 
 [target.aarch64-unknown-linux-gnu.build-dependencies]
+arrayvec = { version = "0.7" }
 bitflags = { version = "2", default-features = false, features = ["std"] }
 bytemuck = { version = "1", default-features = false, features = ["aarch64_simd"] }
 crossbeam-epoch = { version = "0.9" }
@@ -317,6 +323,8 @@ hyper-util = { version = "0.1", default-features = false, features = ["client-le
 itertools = { version = "0.13" }
 libc = { version = "0.2", features = ["extra_traits"] }
 linux-raw-sys = { version = "0.12", features = ["auxvec", "elf", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"] }
+naga = { version = "30", features = ["glsl-out", "hlsl-out", "spv-out", "wgsl-in"] }
+naga-types = { version = "30", default-features = false, features = ["std"] }
 nom-15128469a54ed75a = { package = "nom", version = "7" }
 num-traits = { version = "0.2", default-features = false, features = ["libm"] }
 proc-macro2 = { version = "1" }
@@ -372,6 +380,7 @@ windows-sys-d4189bed749088b6 = { package = "windows-sys", version = "0.61", feat
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
 
 [target.x86_64-unknown-linux-gnu.dependencies]
+arrayvec = { version = "0.7" }
 bitflags = { version = "2", default-features = false, features = ["std"] }
 bytemuck = { version = "1", default-features = false, features = ["aarch64_simd"] }
 crossbeam-epoch = { version = "0.9" }
@@ -386,6 +395,8 @@ hyper-util = { version = "0.1", default-features = false, features = ["client-le
 itertools = { version = "0.13" }
 libc = { version = "0.2", features = ["extra_traits"] }
 linux-raw-sys = { version = "0.12", features = ["auxvec", "elf", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"] }
+naga = { version = "30", features = ["glsl-out", "hlsl-out", "spv-out", "wgsl-in"] }
+naga-types = { version = "30", default-features = false, features = ["std"] }
 nom-15128469a54ed75a = { package = "nom", version = "7" }
 num-traits = { version = "0.2", default-features = false, features = ["libm"] }
 proc-macro2 = { version = "1" }
@@ -402,6 +413,7 @@ uuid = { version = "1", default-features = false, features = ["serde"] }
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
 
 [target.x86_64-unknown-linux-gnu.build-dependencies]
+arrayvec = { version = "0.7" }
 bitflags = { version = "2", default-features = false, features = ["std"] }
 bytemuck = { version = "1", default-features = false, features = ["aarch64_simd"] }
 crossbeam-epoch = { version = "0.9" }
@@ -416,6 +428,8 @@ hyper-util = { version = "0.1", default-features = false, features = ["client-le
 itertools = { version = "0.13" }
 libc = { version = "0.2", features = ["extra_traits"] }
 linux-raw-sys = { version = "0.12", features = ["auxvec", "elf", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"] }
+naga = { version = "30", features = ["glsl-out", "hlsl-out", "spv-out", "wgsl-in"] }
+naga-types = { version = "30", default-features = false, features = ["std"] }
 nom-15128469a54ed75a = { package = "nom", version = "7" }
 num-traits = { version = "0.2", default-features = false, features = ["libm"] }
 proc-macro2 = { version = "1" }
