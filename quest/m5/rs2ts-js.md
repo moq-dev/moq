@@ -23,6 +23,11 @@ same `pub` API through rust2-wasm, through rust2-ts's translation, and
 hand-written `@moq/net`, on CPU time, shipped bytes, and startup, in Chrome
 and Firefox, and the maintainer decides from it.
 
+Decided 2026-12-07 (maintainer, `/quest-plan` backlog audit): deleted
+`rs2ts-model-subset` and `safe-path` rather than regressing Rust hot-path
+performance (`kio::log`, inline `Path`) to fit `rust2-ts`; evaluate WASM-first
+or `#[cfg]`-split alternatives in `kixel-ai/rust2` instead.
+
 Still decided 2026-10-31 (maintainer): moq's old wasm-bindgen support stays
 removed; rust2-wasm is the only WebAssembly route.
 

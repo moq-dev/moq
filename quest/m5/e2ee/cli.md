@@ -13,7 +13,7 @@ Existing plaintext commands remain the default; an explicit application credenti
 publisher [its follow-up](/quest/m3/e2ee-format.md) adds, so the published
 CLI can depend on it.
 
-- Wire `moq-e2ee`'s broadcast wrappers directly into the CLI publication and playback paths (the speculative `net-wrap` trait genericization epic was deleted on 2026-12-07). Keep codec, capture, playback, and synchronization logic outside the crypto layer.
+- Connect `moq-e2ee`'s broadcast wrappers into the CLI publication and playback paths using the integration shape settled under [e2ee README](/quest/m5/e2ee/README.md)'s `## Waiting` (the speculative `net-wrap` trait genericization epic was deleted on 2026-12-07). Keep codec, capture, playback, and synchronization logic outside the crypto layer.
 - Accept the credential through a dedicated file descriptor, otherwise-unused stdin, or a permission-checked file (`0600` on Unix), never a command argument or environment variable. Redact errors and tracing, zeroize owned secret bytes, and document shell-safe invocation.
 - Follow the approved protected naming contract for mux, video, audio,
   timeline, and catalog construction (`Credential::produce(semantic, instance)`

@@ -81,10 +81,6 @@ quest for moving publish onto the same worker if the handle model wins. That
 follow-up wires the capture worklet to the encoder worker with a
 `MessageChannel` too, so captured PCM also skips main.
 
-## Waiting
-
-- Maintainer (action): run a dedicated `/quest-plan` session to pick the worker ownership model (invisible worker vs application-spawned workers) or confirm the prototyping scope before starting (verify: model choice or concrete implementation plan is recorded and this wait is deleted).
-
 ## Related
 
 - [Watch worker](/quest/m4/watch-worker.md) - the implementation this rewrites

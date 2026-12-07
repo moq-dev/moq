@@ -9,9 +9,9 @@ reinvent decryption and physical-name mapping.
 ## Plan
 
 Decided 2026-12-07 (maintainer, `/quest-plan` backlog audit): the speculative
-`net-wrap` generic-trait epic was deleted; `moq_e2ee::broadcast::Consumer` and
-`@moq/e2ee` provide a direct shared consumer wrapper instead of genericizing
-every `moq-net` crate.
+`net-wrap` generic-trait epic was deleted; how `moq_e2ee::broadcast::Consumer`
+and `@moq/e2ee` connect to concrete Rust and JS players is gated on the
+integration design in [e2ee README](/quest/m5/e2ee/README.md) (`## Waiting`).
 
 What remains here:
 

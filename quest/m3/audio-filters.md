@@ -10,7 +10,7 @@ active. The
 configure it per source.
 
 Non-goals: third-party VST3 and CLAP plugin hosting (split into
-[out-of-process VST3 and CLAP hosting](/quest/m3/audio-plugin-host.md)).
+[out-of-process VST3 and CLAP hosting](/quest/0.24.0/audio-plugin-host.md)).
 
 ## Plan
 
@@ -32,7 +32,7 @@ its own; a compressor's makeup gain covers level fixes.
 Decided 2026-12-07 (maintainer, `/quest-plan` backlog audit): ✅ scope this quest
 to built-in DSP (noise suppression, gate, compressor, limiter) and cross-source
 sidechain ducking, and split out-of-process VST3/CLAP plugin hosting into
-[audio-plugin-host](/quest/m3/audio-plugin-host.md) (rejected: keeping plugin
+[audio-plugin-host](/quest/0.24.0/audio-plugin-host.md) (rejected: keeping plugin
 hosting bundled in one `[L]` quest; dropping plugin hosting from `moq-audio`).
 
 Prefer maintained crates, such as `nnnoiseless` for RNNoise suppression, over
@@ -41,4 +41,4 @@ shows up as a slope.
 
 ## Related
 
-- [Out-of-process VST3 and CLAP audio plugin hosting](/quest/m3/audio-plugin-host.md) - third-party plugin hosting split out of this quest
+- [Out-of-process VST3 and CLAP audio plugin hosting](/quest/0.24.0/audio-plugin-host.md) - third-party plugin hosting split out of this quest

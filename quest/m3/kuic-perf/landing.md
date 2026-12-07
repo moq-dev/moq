@@ -4,9 +4,10 @@
 
 Right after a landing that can move kuic's counts reaches `main`, an exact
 instruction count of kuic's counted rows runs against that landing's
-parent. A row over the bound names that PR, its moved rows, and the
-functions that moved, and files a `0-urgent` quest, within minutes of the landing
-and without a bisect. Nothing gates the merge queue.
+parent. A row over the bound (beyond any row-specific increase explicitly
+accepted on that PR) names that PR, its moved rows, and the
+functions that moved, and files a `0-urgent` quest, without a bisect. Nothing
+gates the merge queue.
 
 Non-goals: hardware counters or wall-clock timing per landing (the
 author's run under [the rule](/quest/m3/kuic-perf/README.md) and
@@ -47,12 +48,15 @@ Guidance, for the implementer to confirm against the tree:
 - **Where it runs.** Decided 2026-12-07 (maintainer, `/quest-plan` backlog
   audit): ✅ run on the generic `public` runner pool (per
   [ci/README.md](/quest/m3/ci/README.md)'s 2026-12-06 rule banning per-repo
-  pinned runners) rather than pinning a dedicated repository runner, and rely on
-  the runner's shared swole/build cache when present (rejected: pinning a
-  dedicated per-repo runner; deleting this quest in favor of `batch-count.md`
-  alone). Measured on the planning host, one side of kuic's counted rows builds
-  in about a minute and counts in about half a minute on 24 threads; a cold
-  side, as after a toolchain or `Cargo.lock` change, is a full fat-LTO build.
+  pinned runners) rather than pinning a dedicated repository runner (rejected:
+  pinning a dedicated per-repo runner; deleting this quest in favor of
+  `batch-count.md` alone). Instruction builds export `MBX_DISABLE=1`
+  (`sh/rs/instructions.sh:40`, per `rs/kuic/AGENTS.md:8`), so shared `mbx`
+  caches never serve them: a `public` host that lacks a kept local
+  `target/instructions` worktree pays a cold two-sided fat-LTO build (a few
+  minutes to ~10 minutes depending on runner load), while a host that happens
+  to reuse its local `target/instructions` builds a warm side in about a minute
+  and counts in half a minute on 24 threads.
 - **A miss** names the PR (from the squash commit's subject), the rows,
   and the functions that moved (Callgrind diff of the symbol builds), and
   fails the workflow. Kixel Quest's `quest land` files that red run in
@@ -63,11 +67,13 @@ Guidance, for the implementer to confirm against the tree:
   it cannot land one). The questline's `0-urgent` list in `quest/README.md` names
   the landing count. The quest holds every release until fixed, or until
   a maintainer accepts it by deleting it with the decision recorded. Decided
-  2026-12-07 (maintainer, `/quest-plan` backlog audit): ✅ skip filing a
-  `0-urgent` quest when the landing PR already carries an accepted instruction
-  cost decision under the rule (for example via a recorded PR decision or
-  allowance marker), avoiding repeated manual `0-urgent` deletions (rejected:
-  filing a `0-urgent` quest even on already-accepted PRs).
+  2026-12-07 (maintainer, `/quest-plan` backlog audit): ✅ suppress `0-urgent`
+  filing only for the specific rows and instruction increases covered by an
+  accepted cost decision recorded on the landing PR (per `rs/kuic/AGENTS.md:11`);
+  any row over the bound beyond its accepted allowance, or any unaccepted row,
+  still fails the workflow and files a `0-urgent` quest (rejected: skipping
+  the whole landing on any acceptance marker; filing `0-urgent` even on
+  already-accepted rows).
 - **One quest per regression.** The batch count later counts the same
   range. It skips kuic's rows for landings the landing count already
   judged (passed, filed, or accepted), so an accepted regression whose

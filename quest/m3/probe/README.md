@@ -3,16 +3,20 @@
 ## Goal
 
 A session occasionally probes its connection up to a target bitrate, so the
-congestion estimate can rise to fund what the session wants to send. A
+congestion estimate can rise to fund what the session wants to send. A native
 simulcast rendition stopped for lack of bandwidth can resume, and a viewer
 capped by a small rendition can up-switch. It works with several broadcasts
 on one connection, their targets summed transparently, and through origin
 fan-out, each hop probing for itself. Our publishers and players set targets
 by default; an application can override or disable them.
 
+Non-goals: browser publisher padding probes and browser-publisher simulcast
+rendition resume (dropped 2026-12-07 when `probe-padding` and
+`probe-rung-disable-js` were deleted).
+
 ## Plan
 
-Moved to m3 2026-11-12 (maintainer, /quest-audit): nothing left in it breaks, its one child waits on Chrome, and its own shaped-uplink test needs the parked padding probes, so the cut does not wait on it.
+Moved to m3 2026-11-12 (maintainer, /quest-audit): nothing left in it breaks, and its one child waits on Chrome, so the cut did not wait on it (browser padding probes were later deleted on 2026-12-07).
 
 The estimators stop learning once a connection is app-limited. kuic's
 BBR3 only raises `max_bw` from an app-limited sample above its current value;
