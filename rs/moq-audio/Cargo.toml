@@ -125,13 +125,6 @@ tracing = { workspace = true }
 objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = ["std", "AudioConverter", "AudioFormat", "objc2-core-audio-types"] }
 objc2-core-audio-types = "0.3.2"
 
-# Windows-only. The Media Foundation decoder MFTs (AAC, and whichever of AC-3
-# and E-AC-3 the host registers) load `mfplat.dll` at runtime through
-# LibraryLoader, so a binary still starts on Windows N without the Media Feature
-# Pack, and `windows` is not behind a feature.
-# The `capture` feature adds WASAPI process loopback for system and
-# per-application audio, which cpal does not expose. `windows-core` is named
-# directly only because the `implement` macro expands to paths in it.
 # Linux system and per-application audio, behind the `pipewire` feature: a
 # capture stream linked to the default sink's monitor or to an application's
 # playback streams. The same crate cpal's PipeWire host links. `libc` opens a
@@ -160,6 +153,13 @@ objc2-core-media = { workspace = true, features = [
 objc2-foundation = { workspace = true, optional = true }
 objc2-screen-capture-kit = { workspace = true, features = ["SCStream", "SCShareableContent"], optional = true }
 
+# Windows-only. The Media Foundation decoder MFTs (AAC, and whichever of AC-3
+# and E-AC-3 the host registers) and its AAC encoder MFT load `mfplat.dll` at
+# runtime through LibraryLoader, so a binary still starts on Windows N without
+# the Media Feature Pack, and `windows` is not behind a feature.
+# The `capture` feature adds WASAPI process loopback for system and
+# per-application audio, which cpal does not expose. `windows-core` is named
+# directly only because the `implement` macro expands to paths in it.
 [target.'cfg(target_os="windows")'.dependencies]
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_LibraryLoader"] }
 windows-core = { version = "0.62", optional = true }

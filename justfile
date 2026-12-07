@@ -138,12 +138,12 @@ ci-select $BASE="":
 # Check every supported source file; exclusions live in biome.jsonc.
 biome *args:
     uv run --no-project python sh/js/install.py frozen
-    bun biome check --error-on-warnings {{ args }} .
+    sh/js/biome.sh {{ args }}
 
 # Apply Biome's fixes; installs without a frozen lockfile, like the other fixers.
 biome-fix:
     uv run --no-project python sh/js/install.py update
-    bun biome check --error-on-warnings --write .
+    sh/js/biome.sh --write
 
 # Auto-fix lint and formatting for what the branch changed since BASE.
 fix $BASE="":
