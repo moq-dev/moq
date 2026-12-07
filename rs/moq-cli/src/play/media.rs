@@ -8,14 +8,10 @@ use std::time::Duration;
 
 use anyhow::Context;
 use hang::catalog::Orientation;
+use moq_audio::playout::Tail;
 use moq_mux::catalog::{self, Stream};
-// The ambient clock, which follows tokio's paused clock when a test drives the
-// playout clock itself.
-use kio::clock::Instant;
 
 use super::args::{Args, REACH};
-use moq_audio::playout::Tail;
-
 use super::output::{Output, Sink};
 use super::playback::{Half, Kind, Playback, Running, Switch, Track, joined};
 use super::timeline::Playhead;
@@ -1223,6 +1219,9 @@ mod tests {
 	use moq_mux::catalog::hang::Wire;
 
 	use super::*;
+	// The ambient clock, which follows tokio's paused clock when a test drives the
+	// playout clock itself.
+	use kio::clock::Instant;
 
 	/// A landscape program ranked first, beside a lower-ranked portrait one and a square one.
 	fn oriented() -> hang::catalog::Video {

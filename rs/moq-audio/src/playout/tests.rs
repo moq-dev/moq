@@ -28,10 +28,12 @@ fn playout(
 	resume: Option<Duration>,
 	catalog: Option<Duration>,
 ) -> Playout<Recorder> {
-	let mut config = Config::default();
-	config.latency = latency;
-	config.stretch = stretch;
-	config.resume = resume;
+	let config = Config {
+		latency,
+		stretch,
+		resume,
+		..Default::default()
+	};
 	let playout = Playout::new(consumer, clock, recorder.clone(), config);
 	playout.delay().set(catalog);
 	playout
@@ -64,7 +66,9 @@ async fn a_sinks_underruns_reach_the_feedback_however_it_goes() {
 	let underruns = || report.stats().underruns;
 
 	let mut sink = Reported::new(
-		recorder.sink(crate::playback::Input::default(), Duration::ZERO).unwrap(),
+		recorder
+			.sink(crate::playback::Input::default(), Duration::ZERO)
+			.unwrap(),
 		Some(report.clone()),
 	);
 	(*sink).underruns = 1;
@@ -76,7 +80,9 @@ async fn a_sinks_underruns_reach_the_feedback_however_it_goes() {
 	assert_eq!(underruns(), 3, "a dropped sink folds what it counted since");
 
 	let mut sink = Reported::new(
-		recorder.sink(crate::playback::Input::default(), Duration::ZERO).unwrap(),
+		recorder
+			.sink(crate::playback::Input::default(), Duration::ZERO)
+			.unwrap(),
 		Some(report.clone()),
 	);
 	(*sink).underruns = 2;
@@ -117,11 +123,8 @@ async fn a_cancelled_reads_packets_reach_the_feedback() {
 	let mut write = |index: u64| {
 		producer
 			.write(
-				moq_mux::container::Frame::new(
-					moq_net::Timestamp::from_millis(index * 20).unwrap(),
-					vec![0; 960 * 4],
-				)
-				.with_keyframe(true),
+				moq_mux::container::Frame::new(moq_net::Timestamp::from_millis(index * 20).unwrap(), vec![0; 960 * 4])
+					.with_keyframe(true),
 			)
 			.unwrap();
 	};
@@ -211,7 +214,15 @@ async fn an_unfed_catalog_needs_no_silence_buffer() {
 	.await
 	.unwrap();
 	let recorder = Recorder::default();
-	let playback = playout(consumer, &recorder, sync::Producer::new(MIN_LATENCY), MIN_LATENCY, Duration::ZERO, None, None);
+	let playback = playout(
+		consumer,
+		&recorder,
+		sync::Producer::new(MIN_LATENCY),
+		MIN_LATENCY,
+		Duration::ZERO,
+		None,
+		None,
+	);
 	let _sink = playback.run(std::future::ready(())).await.unwrap();
 }
 
@@ -233,7 +244,15 @@ async fn a_silent_replacement_keeps_the_switch_point() {
 	.unwrap();
 	let recorder = Recorder::default();
 	let at = Duration::from_secs(30);
-	let playback = playout(consumer, &recorder, sync::Producer::new(MIN_LATENCY), MIN_LATENCY, Duration::ZERO, Some(at), None);
+	let playback = playout(
+		consumer,
+		&recorder,
+		sync::Producer::new(MIN_LATENCY),
+		MIN_LATENCY,
+		Duration::ZERO,
+		Some(at),
+		None,
+	);
 	let tail = playback.run(std::future::ready(())).await.unwrap();
 	assert_eq!(tail.end, Some(at));
 }
@@ -263,14 +282,17 @@ async fn a_quick_audio_resume_preserves_the_old_speaker_tail() {
 	.await
 	.unwrap();
 	let recorder = Recorder::default();
-	let playback = playout(consumer, &recorder, sync::Producer::new(delay), MIN_LATENCY, Duration::ZERO, None, None);
+	let playback = playout(
+		consumer,
+		&recorder,
+		sync::Producer::new(delay),
+		MIN_LATENCY,
+		Duration::ZERO,
+		None,
+		None,
+	);
 	let task = tokio::spawn(async move {
-		playback.run(std::future::pending())
-			.await
-			.unwrap()
-			.sink
-			.finish()
-			.await;
+		playback.run(std::future::pending()).await.unwrap().sink.finish().await;
 	});
 	producer.write(packet(0, 0.25)).unwrap();
 	tokio::task::yield_now().await;
@@ -382,14 +404,17 @@ async fn a_hole_past_the_ring_is_skipped() {
 	.await
 	.unwrap();
 	let recorder = Recorder::default();
-	let playback = playout(consumer, &recorder, sync::Producer::new(jitter), MIN_LATENCY, Duration::from_secs(5), None, None);
+	let playback = playout(
+		consumer,
+		&recorder,
+		sync::Producer::new(jitter),
+		MIN_LATENCY,
+		Duration::from_secs(5),
+		None,
+		None,
+	);
 	let task = tokio::spawn(async move {
-		playback.run(std::future::pending())
-			.await
-			.unwrap()
-			.sink
-			.finish()
-			.await;
+		playback.run(std::future::pending()).await.unwrap().sink.finish().await;
 	});
 	for index in 0..30 {
 		producer.write(packet(index, 0.25)).unwrap();
@@ -449,14 +474,17 @@ async fn first_sound(min: Duration, max: Duration, catalog: Option<Duration>, vi
 		track
 	});
 	let recorder = Recorder::default();
-	let playback = playout(consumer, &recorder, presentation, MIN_LATENCY, Duration::ZERO, None, catalog);
+	let playback = playout(
+		consumer,
+		&recorder,
+		presentation,
+		MIN_LATENCY,
+		Duration::ZERO,
+		None,
+		catalog,
+	);
 	let task = tokio::spawn(async move {
-		playback.run(std::future::pending())
-			.await
-			.unwrap()
-			.sink
-			.finish()
-			.await;
+		playback.run(std::future::pending()).await.unwrap().sink.finish().await;
 	});
 	let start = Instant::now();
 	// Live, then a burst the track's end releases at once.
@@ -499,8 +527,7 @@ async fn mute(lost: bool) {
 	let track = broadcast
 		.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
 		.unwrap();
-	let mut producer =
-		moq_mux::container::Producer::new(track.clone(), Wire::legacy(moq_mux::container::Kind::Audio));
+	let mut producer = moq_mux::container::Producer::new(track.clone(), Wire::legacy(moq_mux::container::Kind::Audio));
 	let mut options = crate::decode::Options::new();
 	options.delay = crate::decode::Delay {
 		min: Some(delay),
@@ -517,15 +544,18 @@ async fn mute(lost: bool) {
 	.await
 	.unwrap();
 	let recorder = Recorder::default();
-	let mut playback = playout(consumer, &recorder, sync::Producer::new(delay), delay, Duration::ZERO, None, None);
+	let mut playback = playout(
+		consumer,
+		&recorder,
+		sync::Producer::new(delay),
+		delay,
+		Duration::ZERO,
+		None,
+		None,
+	);
 	let mut events = playback.events();
 	let task = tokio::spawn(async move {
-		playback.run(std::future::pending())
-			.await
-			.unwrap()
-			.sink
-			.finish()
-			.await;
+		playback.run(std::future::pending()).await.unwrap().sink.finish().await;
 	});
 	for index in 0..10 {
 		producer.write(packet(index, 0.25)).unwrap();
@@ -607,14 +637,17 @@ async fn an_end_before_its_first_pcm_still_resumes_that_timeline() {
 	.await
 	.unwrap();
 	let recorder = Recorder::default();
-	let playback = playout(consumer, &recorder, sync::Producer::new(delay), delay, Duration::ZERO, None, None);
+	let playback = playout(
+		consumer,
+		&recorder,
+		sync::Producer::new(delay),
+		delay,
+		Duration::ZERO,
+		None,
+		None,
+	);
 	let task = tokio::spawn(async move {
-		playback.run(std::future::pending())
-			.await
-			.unwrap()
-			.sink
-			.finish()
-			.await;
+		playback.run(std::future::pending()).await.unwrap().sink.finish().await;
 	});
 	let pcm = |micros: u64, samples: usize, sample: f32| {
 		moq_mux::container::Frame::new(
@@ -683,14 +716,17 @@ async fn joining_a_paused_track_resumes_on_its_first_frame() {
 	.await
 	.unwrap();
 	let recorder = Recorder::default();
-	let playback = playout(consumer, &recorder, sync::Producer::new(delay), delay, Duration::ZERO, None, None);
+	let playback = playout(
+		consumer,
+		&recorder,
+		sync::Producer::new(delay),
+		delay,
+		Duration::ZERO,
+		None,
+		None,
+	);
 	let task = tokio::spawn(async move {
-		playback.run(std::future::pending())
-			.await
-			.unwrap()
-			.sink
-			.finish()
-			.await;
+		playback.run(std::future::pending()).await.unwrap().sink.finish().await;
 	});
 	tokio::task::yield_now().await;
 	for index in 3..6 {
@@ -738,7 +774,6 @@ fn the_output_latency_holds_its_peak_for_the_window() {
 	assert_eq!(peak.observe(None, at(60)), Some(ms(40)));
 }
 
-
 /// Where on a bus each packet of a live track starts sounding, played through a [`Mix`]
 /// whose channel trails its positions by at most `stretch`: the bus position of each
 /// change in what one mix heard, while the bus advances a block every 10 ms of the clock.
@@ -776,24 +811,34 @@ async fn mixed(stretch: Duration) -> Vec<u64> {
 	program.route(&strip);
 	let mut reader = program.reader();
 	let start = Instant::now();
-	let mut config = Config::default();
-	config.latency = delay;
-	config.stretch = stretch;
-	let playout = Playout::new(consumer, sync::Producer::new(delay), Mix::new(bus, strip, start), config);
+	let config = Config {
+		latency: delay,
+		stretch,
+		..Default::default()
+	};
+	let playout = Playout::new(
+		consumer,
+		sync::Producer::new(delay),
+		Mix::new(bus, strip, start),
+		config,
+	);
 	let task = tokio::spawn(async move { playout.run(std::future::pending()).await.unwrap().sink.finish().await });
 
 	// Every packet's samples differ from the last's, so each one's start shows.
 	let mut heard = Vec::new();
 	let mut last = 0.0;
+	let mut _finished = None;
 	for tick in 0..150u64 {
 		if tick % 2 == 0 && tick / 2 < PACKETS {
 			let producer = producer.as_mut().expect("still live");
-			producer.write(packet(tick / 2, 0.1 + (tick / 2) as f32 / 100.0)).unwrap();
+			producer
+				.write(packet(tick / 2, 0.1 + (tick / 2) as f32 / 100.0))
+				.unwrap();
 		}
 		if tick / 2 == PACKETS
 			&& let Some(producer) = producer.take()
 		{
-			producer.finish().unwrap();
+			_finished = Some(producer.finish().unwrap());
 		}
 		kio::clock::sleep_until(start.saturating_add(Duration::from_millis(10 * (tick + 1)))).await;
 		driver.advance(BLOCK);

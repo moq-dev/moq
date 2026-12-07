@@ -118,9 +118,10 @@ impl Sink for Channel {
 			});
 		}
 		self.pending.extend_from_slice(samples);
-		let mut written = Write::default();
-		written.accepted_sample_frames = samples.len() / self.stride;
-		Ok(written)
+		Ok(Write {
+			accepted_sample_frames: samples.len() / self.stride,
+			..Default::default()
+		})
 	}
 
 	/// The positions carry the playout delay, so the channel holds no target of its own.

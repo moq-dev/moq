@@ -266,14 +266,15 @@ impl<O: Output> Playout<O> {
 		let sample_rate = consumer.sample_rate();
 		let layout = consumer.layout();
 		let channels = layout.channels();
-		let mut input = Input::default();
-		input.format = Format::F32;
-		input.sample_rate = sample_rate;
-		input.layout = layout;
-		// The floor the sink opens on, and what sizes its ring, so a fixed delay
-		// must fit from setup. An estimated target moves: update the callback's
-		// target on each write and let it stretch received PCM to converge.
-		input.latency = latency;
+		let mut input = Input {
+			format: Format::F32,
+			sample_rate,
+			layout,
+			// The floor the sink opens on, and what sizes its ring, so a fixed delay
+			// must fit from setup. An estimated target moves: update the callback's
+			// target on each write and let it stretch received PCM to converge.
+			latency,
+		};
 		let mut sink = Reported::new(output.sink(input.clone(), stretch)?, report.clone());
 
 		// One sample across every channel, the unit a write has to stay aligned to.

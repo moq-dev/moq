@@ -44,8 +44,6 @@ struct State {
 }
 
 impl Recorder {
-
-
 	/// Everything the speaker played, in write order.
 	pub fn played(&self) -> Vec<Played> {
 		self.state.lock().unwrap().played.clone()
@@ -54,7 +52,6 @@ impl Recorder {
 	pub fn latencies(&self) -> Vec<Duration> {
 		self.state.lock().unwrap().latencies.clone()
 	}
-
 }
 
 impl Output for Recorder {
@@ -277,4 +274,3 @@ impl Drop for FakeSink {
 		});
 	}
 }
-
