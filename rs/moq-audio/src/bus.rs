@@ -1130,26 +1130,66 @@ impl Positioned {
 	///
 	/// Refuses a NaN or infinite sample, as [`Live::write`] does.
 	pub fn write(&mut self, position: u64, data: &[u8]) -> Result<(), Error> {
+		self.place(position, data, false).map(|_| ())
+	}
+
+	/// The next frame the bus mixes, or `None` once the bus is gone.
+	#[cfg(feature = "playback")]
+	pub(crate) fn mixed(&self) -> Option<u64> {
+		let bus = self.port.bus.upgrade()?;
+		let mixer = bus.mixer.lock().unwrap();
+		(!mixer.closed).then_some(mixer.position)
+	}
+
+	/// [`write`](Self::write) as much of `data` as fits, returning how many of its
+	/// frames were mixed.
+	///
+	/// Without a stretch bound, the head the bus already mixed or this channel
+	/// already holds is cut. Either way, so is the tail past the bus's reach or
+	/// the channel's room. Checked under the mixer's lock, so the bus advancing
+	/// meanwhile only leaves more room.
+	#[cfg(feature = "playback")]
+	pub(crate) fn write_within(&mut self, position: u64, data: &[u8]) -> Result<usize, Error> {
+		self.place(position, data, true)
+	}
+
+	/// Mix `data` at `position`, refusing it whole or, when `within`, cutting what
+	/// does not fit. Returns how many input frames were mixed.
+	fn place(&mut self, position: u64, data: &[u8], within: bool) -> Result<usize, Error> {
 		let pcm = self.port.pcm(data)?;
 		let pcm = match &self.port.remix {
 			Some(remix) => remix.process(&pcm).into(),
 			None => pcm,
 		};
 		if pcm.is_empty() {
-			return Ok(());
+			return Ok(0);
 		}
 		let Some(bus) = self.port.bus.upgrade() else {
-			return Ok(());
+			return Ok(0);
 		};
 		let channels = bus.config.layout.channels() as usize;
 		let reach = frames(bus.config.sample_rate, REACH) as u64;
-		let frames = (pcm.len() / channels) as u64;
+		let mut frames = (pcm.len() / channels) as u64;
+		let mut pcm = &pcm[..];
+		let mut position = position;
 
 		let mut mixer = bus.mixer.lock().unwrap();
 		if mixer.closed {
-			return Ok(());
+			return Ok(0);
 		}
 		let next = mixer.position;
+		if within {
+			// The tail past the reach, or past what a stretched channel has room for.
+			let mut fits = (next + reach).saturating_sub(position);
+			if let Some(stretched) = &self.stretch {
+				fits = fits.min(stretched.prod.vacant() as u64);
+			}
+			frames = frames.min(fits);
+			if frames == 0 {
+				return Ok(0);
+			}
+			pcm = &pcm[..frames as usize * channels];
+		}
 		if position.saturating_add(frames) > next + reach {
 			return Err(Error::Unsupported(format!(
 				"a write of {frames} frames at bus position {position} ends past {}, the reach from {next}",
@@ -1183,16 +1223,26 @@ impl Positioned {
 				stretching.start = position.max(next);
 				stretching.origin = stretching.start.wrapping_sub(stretching.ring.consumed() as u64);
 			}
-			let _ = stretched.prod.push(&pcm);
+			let _ = stretched.prod.push(pcm);
 			let due = stretching.clock(position.wrapping_add(frames));
 			stretched.prod.due_frame(due, stretched.bound);
-			return Ok(());
+			return Ok(frames as usize);
 		}
 
 		let Queue::Positioned(queue) = &mut feed.queue else {
 			unreachable!("a positioned channel feeds a positioned queue");
 		};
 		let end = next + (queue.len() / channels) as u64;
+		if within && position < end {
+			// The head the bus already mixed, or that overlaps this channel's audio.
+			let cut = (end - position).min(frames);
+			pcm = &pcm[cut as usize * channels..];
+			frames -= cut;
+			position = end;
+		}
+		if frames == 0 {
+			return Ok(0);
+		}
 		if position < next {
 			return Err(Error::Unsupported(format!(
 				"bus position {position} is already mixed, up to {next}"
@@ -1205,7 +1255,7 @@ impl Positioned {
 		}
 		queue.extend(std::iter::repeat_n(0.0, (position - end) as usize * channels));
 		queue.extend(pcm.iter().copied());
-		Ok(())
+		Ok(frames as usize)
 	}
 
 	/// This source's gain, mute, pan, delay, and meter.

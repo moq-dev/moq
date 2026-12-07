@@ -4335,7 +4335,7 @@ mod tests {
 	}
 
 	/// `moq play`'s subscription reaches the estimator's 2 s ceiling past its delay, never below
-	/// the 2 s it opened with (`rs/moq-cli/src/play/media.rs`, here with audio's delay as the
+	/// the 2 s it opened with (`playout::Config::reach`, here with audio's delay as the
 	/// shared one), so a flush that starts after the target settled at its floor still lands
 	/// whole and moves it, as the browser's does.
 	#[tokio::test(start_paused = true)]
