@@ -1771,7 +1771,10 @@ async fn dvb_ac3_roundtrips_as_private_data() {
 		let pts = 90_000 + i * 3 * 2_880;
 		mux.packet(AUDIO_PID, super::fixture::Flags::pcr((pts - 9_000) * 300));
 		let payload: Vec<u8> = (0..3).flat_map(|k| ac3_frame((i * 3 + k) as u8)).collect();
-		mux.whole(AUDIO_PID, &pes_with(0xbd, 0x84, 0x80, &clock_field(0b0010, pts), 0, &payload));
+		mux.whole(
+			AUDIO_PID,
+			&pes_with(0xbd, 0x84, 0x80, &clock_field(0b0010, pts), 0, &payload),
+		);
 	}
 
 	let import = |data: &[u8]| {
@@ -1797,7 +1800,12 @@ async fn dvb_ac3_roundtrips_as_private_data() {
 	let (consumer, catalog, _import) = import(&mux.bytes());
 	let ingested = frames(&consumer, &catalog).await;
 	assert_eq!(ingested.len(), 24, "every sync frame");
-	assert!(ingested.iter().enumerate().all(|(k, frame)| *frame == ac3_frame(k as u8)));
+	assert!(
+		ingested
+			.iter()
+			.enumerate()
+			.all(|(k, frame)| *frame == ac3_frame(k as u8))
+	);
 
 	let ts = drain_with(
 		open_ts(

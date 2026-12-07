@@ -163,7 +163,11 @@ async fn adts_blocks_publish_one_frame_each() {
 	assert_eq!(payloads, blocks);
 	for (k, frame) in published.iter().enumerate() {
 		let expected = at(k as u64 * 1024 * 1_000_000 / 48_000);
-		let error = frame.timestamp.as_micros().unwrap().abs_diff(expected.as_micros().unwrap());
+		let error = frame
+			.timestamp
+			.as_micros()
+			.unwrap()
+			.abs_diff(expected.as_micros().unwrap());
 		assert!(error <= 1, "block {k} at {:?}, not {expected:?}", frame.timestamp);
 	}
 }
@@ -176,8 +180,18 @@ async fn unprotected_adts_blocks_refuse_only_their_pid() {
 	let frame = adts_frame(&[&[0x10; 6], &[0x20; 6]], false);
 	let mut mux = program(&[(0x0f, AUDIO_PID, &[]), (0x03, OTHER_PID, &[])]);
 	for i in 0..4 {
-		pes(&mut mux, AUDIO_PID, 90_000 + i * 3_840, &[frame.as_slice(), &frame].concat());
-		pes(&mut mux, OTHER_PID, 90_000 + i * 12_960, &[mp2_frame(1), mp2_frame(2)].concat());
+		pes(
+			&mut mux,
+			AUDIO_PID,
+			90_000 + i * 3_840,
+			&[frame.as_slice(), &frame].concat(),
+		);
+		pes(
+			&mut mux,
+			OTHER_PID,
+			90_000 + i * 12_960,
+			&[mp2_frame(1), mp2_frame(2)].concat(),
+		);
 	}
 
 	let imported = import(&mux.bytes());
@@ -215,7 +229,12 @@ async fn eac3_carries_independent_substream_zero() {
 	let mut expected = Vec::new();
 	for i in 0..4u8 {
 		let core = eac3_frame(false, 0, 0x10 + i);
-		let unit = [core.clone(), eac3_frame(true, 0, 0x20 + i), eac3_frame(false, 1, 0x30 + i)].concat();
+		let unit = [
+			core.clone(),
+			eac3_frame(true, 0, 0x20 + i),
+			eac3_frame(false, 1, 0x30 + i),
+		]
+		.concat();
 		pes(&mut mux, AUDIO_PID, 90_000 + u64::from(i) * 2_880, &unit);
 		expected.push(core);
 	}

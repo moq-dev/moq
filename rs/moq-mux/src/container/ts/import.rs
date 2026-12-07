@@ -42,10 +42,18 @@ mod video;
 /// Demuxes an MPEG-TS byte stream into a MoQ broadcast.
 ///
 /// Decodes H.264 (stream type 0x1B), H.265 (0x24), ADTS AAC (0x0F), MP2
-/// (0x03/0x04), AC-3 (0x81), and E-AC-3 (0x87). Each codec stream is fed to its importer, which
-/// manages the track, catalog config, and keyframe-based group boundaries. MPEG-1/2 video
-/// (0x01/0x02) is not decoded but still paces the program: its PTS anchors the timebase while
-/// its PES ride whole as below.
+/// (0x03/0x04), AC-3 (0x81, or DVB's 0x06 with an AC-3 descriptor), E-AC-3 (0x87, or 0x06 with
+/// an enhanced AC-3 descriptor), and Opus (0x06 with an 'Opus' registration). Each codec stream is
+/// fed to its importer, which manages the track, catalog config, and keyframe-based group
+/// boundaries. MPEG-1/2 video (0x01/0x02) is not decoded but still paces the program: its PTS
+/// anchors the timebase while its PES ride whole as below. A private stream's PTS is opaque and
+/// never moves the program's clock.
+///
+/// A self-describing audio stream rides out what broadcasts routinely do: a new sample rate,
+/// channel layout, or AAC program config element starts a new track; each raw data block of a
+/// protected ADTS frame is a frame of its own; E-AC-3 substreams beside independent substream 0
+/// are skipped; and padding PES are passed over. A shape it cannot carry, such as MP3 on an MPEG
+/// audio stream type or ADTS blocks without a CRC to split them by, refuses that PID alone.
 ///
 /// Video access units can span PES packets, and one PES can contain several. Its PTS
 /// stamps the AU whose required start-code prefix begins there, once. Later AUs need
@@ -4030,7 +4038,10 @@ impl Framing for Legacy {
 		let len = (refused.frame_len)(data)?;
 		// One header can turn up by chance in a damaged frame; two a frame apart are a stream.
 		(refused.frame_len)(data.get(len..)?)?;
-		Some(format!("{} on a {} stream type", refused.codec, self.descriptor.track_suffix))
+		Some(format!(
+			"{} on a {} stream type",
+			refused.codec, self.descriptor.track_suffix
+		))
 	}
 
 	fn changed(&self, header: &legacy::Header, _frame: &[u8]) -> Result<bool> {
@@ -7310,12 +7321,16 @@ pub(super) mod test {
 			..Default::default()
 		};
 		let cc = mux.cc(AAC_PID);
-		mux.out.extend(audio_pes_packet(AAC_PID, cc, 90_000, &[with, bare.clone()].concat()));
+		mux.out
+			.extend(audio_pes_packet(AAC_PID, cc, 90_000, &[with, bare.clone()].concat()));
 		import.decode(&mux.out).unwrap();
 		let first = catalog.snapshot().audio.renditions.keys().next().unwrap().clone();
 
 		mux.out.clear();
-		for (pts, unit) in [(180_000, [bare.as_slice(), &changed]), (270_000, [after.as_slice(), &after])] {
+		for (pts, unit) in [
+			(180_000, [bare.as_slice(), &changed]),
+			(270_000, [after.as_slice(), &after]),
+		] {
 			let cc = mux.cc(AAC_PID);
 			mux.out.extend(audio_pes_packet(AAC_PID, cc, pts, &unit.concat()));
 		}
@@ -7747,7 +7762,11 @@ pub(super) mod test {
 		import
 			.decode(&audio_pes_packet(DATA_PID, 0, 3_600 * 90_000, &[0xDE, 0xAD]))
 			.unwrap();
-		assert_eq!(catalog.snapshot().sync.clock, Some(provisional), "a PES's PTS is not the clock");
+		assert_eq!(
+			catalog.snapshot().sync.clock,
+			Some(provisional),
+			"a PES's PTS is not the clock"
+		);
 		assert_eq!(clocks.drain(), vec![], "nothing places the PES");
 		assert_eq!(import.stats().streams[&DATA_PID].unplaced, 1);
 
@@ -8545,7 +8564,8 @@ pub(super) mod test {
 				let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 				let mut import = super::Import::new(broadcast, catalog.reserve());
 				let pid = mpeg2ts::ts::Pid::new(PID).unwrap();
-				import.streams.insert(pid, super::Stream::Ignored);
+				// Decoded audio, so its PTS is media time the PES keeps; the unbounded PES never flushes.
+				import.ensure_stream(pid, StreamType::AdtsAac as u8, &[]).unwrap();
 				let mut cc = 0;
 				for part in [&header[..split], &header[split..], &data] {
 					for chunk in part.chunks(183) {
@@ -11928,5 +11948,20 @@ pub(super) mod test {
 			.unwrap();
 
 		assert!(catalog.snapshot().ext.mpegts.program_descriptors.is_empty());
+	}
+
+	/// A PTS read before the broadcast clock's zero leaves the unwrap history as it was, so the
+	/// next PTS still follows the last good one.
+	#[test]
+	fn a_pts_before_zero_leaves_the_unwrap_history() {
+		const WRAP: u64 = 1 << 33;
+		let mut pts = super::PtsUnwrap::default();
+		assert_eq!(pts.pts(90_000), Some(90_000));
+		assert_eq!(pts.pts(WRAP - 90_000), None, "a straggler behind the wrap");
+		assert_eq!((pts.last, pts.offset), (Some(90_000), 0));
+		assert_eq!(pts.pts(180_000), Some(180_000));
+		// A genuine wrap still carries into the next one.
+		assert_eq!(pts.pts(WRAP / 2 + 180_000), Some(WRAP / 2 + 180_000));
+		assert_eq!(pts.pts(1_000), Some(WRAP + 1_000));
 	}
 }
