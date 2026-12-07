@@ -844,11 +844,12 @@ impl Producer {
 		Ok(())
 	}
 
-	/// Publish terminal packets after an empty frame that carries their logical endpoint.
+	/// Publish terminal packets after an empty frame that carries their logical endpoint, returning
+	/// where their group ends.
 	fn publish_terminal(
 		track: &mut moq_mux::container::Producer<moq_mux::container::legacy::Wire, hang::catalog::AudioConfig>,
 		terminal: Terminal,
-	) -> Result<(), Error> {
+	) -> Result<Timestamp, Error> {
 		track.write(MuxFrame::new(terminal.end, Bytes::new()).with_keyframe(true))?;
 
 		// The group ends where the source does, unless the padding the codec needs to finish it
@@ -866,14 +867,17 @@ impl Producer {
 		}
 
 		track.cut(Some(end))?;
-		Ok(())
+		Ok(end)
 	}
 
-	/// Mark a break in the published timeline and reset codec state.
+	/// Publish every sample written so far, mark a break in the published timeline, and reset
+	/// codec state, keeping the track open.
 	///
-	/// Call this when capture stops rather than merely gapping between packets: going idle,
-	/// switching source, or anything else that resumes on a new anchor. Buffered samples
-	/// are dropped, and the next frame sets a fresh anchor. See
+	/// Call this when the source stops rather than merely gapping between packets: a clip
+	/// ending while the source stays live, going idle, switching source, or anything else that
+	/// resumes on a new anchor. The partial frame, resampler, and codec lookahead are flushed
+	/// as [`finish`](Self::finish) flushes them, so the end of the audio is heard, and the next
+	/// frame sets a fresh anchor no earlier than where the flushed audio ends. See
 	/// [`Producer::discontinuity`](moq_mux::container::Producer::discontinuity).
 	///
 	/// Unlike [`reanchor`](Self::reanchor), the marker goes out now and closes the
@@ -881,6 +885,16 @@ impl Producer {
 	/// decoder reports it as [`Read::End`](crate::decode::Read::End), and a player
 	/// fills it with comfort noise rather than counting a gap.
 	pub fn discontinuity(&mut self) -> Result<(), Error> {
+		self.check()?;
+		// Retained capture audio is not encoded yet, so the partial frame after it can't go out
+		// first; it drops with the rest of the epoch's input, as it always has.
+		if self.backlog.is_empty()
+			&& let Err(cause) = self.flush_held()
+		{
+			// The codec already moved past what failed to publish, so nothing could follow it.
+			self.fail_track(cause.clone());
+			return Err(cause);
+		}
 		// A marker already ends what was published, such as a voice encode's pause.
 		if !self.decoder_boundary {
 			self.track.live()?.discontinuity()?;
@@ -920,15 +934,21 @@ impl Producer {
 			self.track.live()?.history(raw.stamp.start);
 			self.encode_frame(&raw.samples, raw.stamp, raw.reset, raw.discontinuity)?;
 		}
+		self.flush_held()
+	}
+
+	/// Publish what the codec, resampler, and partial frame still hold, ending the epoch on the
+	/// encoder's terminal drain. Every retained frame must already be encoded.
+	fn flush_held(&mut self) -> Result<(), Error> {
 		if self.reset_pending {
 			self.encoder.reset();
 			self.in_flight.clear();
 		}
-		// Whatever the resampler still holds belongs to this track: its last partial
+		// Whatever the resampler still holds belongs to this epoch: its last partial
 		// chunk, plus the audio its filter is running behind on. Dropping it here
-		// would publish a track that ends before its source did.
-		if let Some(resampler) = self.resampler.take() {
-			self.pending.extend(resampler.flush()?);
+		// would end the epoch before its source did.
+		if let Some(resampler) = self.resampler.as_mut() {
+			self.pending.extend(resampler.drain()?);
 		}
 
 		// The drained resampler tail can span multiple frames. Publish those first
@@ -975,7 +995,7 @@ impl Producer {
 			return Ok(());
 		}
 		if discard_padding > 0 {
-			Self::publish_terminal(
+			let cut = Self::publish_terminal(
 				self.track.live()?,
 				Terminal {
 					packets,
@@ -985,6 +1005,10 @@ impl Producer {
 					codec_rate,
 				},
 			)?;
+			// What resumes after a discontinuity opens a group, which starts past the newest frame:
+			// the terminal's End, at or before where its group was cut.
+			self.stamped = self.stamped.max(cut.as_micros()? as u64 + 1);
+			self.decoder_boundary = false;
 		} else {
 			for packet in packets {
 				let stamp = self.stamp(anchor)?;
@@ -1883,6 +1907,91 @@ mod tests {
 			assert_eq!(decoded.len(), frames, "terminal padding extended the source");
 			let peak = decoded.iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()));
 			assert!(peak > 0.1, "the {frames}-frame Opus tail lost the impulse: peak {peak}");
+		}
+	}
+
+	/// A clip that ends while the source stays live is heard whole: `discontinuity` publishes its
+	/// partial last frame and the codec's lookahead, and the clip after it decodes on its own.
+	#[kio::test]
+	async fn discontinuity_publishes_the_clip_tail() {
+		for (codec, rate) in [(super::super::Codec::Opus, 48_000), (super::super::Codec::Pcm, 44_100)] {
+			let options = Options {
+				track: Some("audio".to_string()),
+				config: Config { codec, ..mono(None) },
+				..Options::default()
+			};
+			let mut decoder_config = Encoder::new(&options.config).unwrap().catalog();
+			decoder_config.warmup = None;
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+			let consumer = broadcast.consume();
+			let input = Input {
+				format: Format::F32,
+				sample_rate: rate,
+				layout: Layout::Mono,
+			};
+			let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
+			let mut audio = AudioConsumer::new(
+				&consumer,
+				&decoder_config,
+				"audio",
+				DecodeOptions {
+					delay: crate::decode::Delay::default().with_max(Duration::from_secs(60)),
+					..DecodeOptions::new()
+				},
+			)
+			.await
+			.unwrap();
+
+			// Not a whole number of codec frames, with an impulse in the partial last one.
+			let frames = rate as usize / 10 + 123;
+			let mut clip = vec![0.0f32; frames];
+			clip[frames - 50] = 1.0;
+			producer.write(&pcm_frame(&clip, 0)).unwrap();
+			producer.discontinuity().unwrap();
+			producer.write(&pcm_frame(&tone(), 50_000)).unwrap();
+			let _finished = producer.finish().unwrap();
+
+			// The clip's padded tail decodes after the End that bounds it, so its frames are told apart
+			// from the next clip's by where they start.
+			let clip_end = frames as u64 * 1_000_000 / u64::from(rate);
+			let (mut first, mut second, mut ends) = (Vec::new(), Vec::new(), 0);
+			let mut resumed_at = None;
+			while let Some(read) = audio.read().await.unwrap() {
+				match read {
+					crate::decode::Read::Frame(frame) => {
+						let pcm = Format::F32.as_interleaved_f32(&frame.data, 1).unwrap().into_owned();
+						if micros(frame.timestamp) < clip_end {
+							first.extend(pcm);
+						} else {
+							resumed_at.get_or_insert(micros(frame.timestamp));
+							second.extend(pcm);
+						}
+					}
+					crate::decode::Read::End { .. } => ends += 1,
+					crate::decode::Read::Gap { .. } => panic!("{codec:?}: the flush read as lost media"),
+				}
+			}
+			let output = audio.sample_rate() as usize;
+			let expected = frames * output / rate as usize;
+			assert!(
+				first.len().abs_diff(expected) <= 1,
+				"{codec:?}: the clip decoded {} of {expected} samples",
+				first.len()
+			);
+			let peak = first[first.len() - 200..]
+				.iter()
+				.fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+			assert!(peak > 0.1, "{codec:?}: the clip's tail lost its impulse: peak {peak}");
+			assert!(!second.is_empty(), "{codec:?}: nothing decoded after the discontinuity");
+			// The next clip was stamped inside the flushed one, so it starts right where that ends.
+			let resumed_at = resumed_at.unwrap();
+			assert!(
+				(clip_end..clip_end + 1_000).contains(&resumed_at),
+				"{codec:?}: resumed at {resumed_at} after a clip ending at {clip_end}"
+			);
+			// The clip's tail and the marker each end it, then the track's own finish does.
+			assert_eq!(ends, 3, "{codec:?}");
 		}
 	}
 
