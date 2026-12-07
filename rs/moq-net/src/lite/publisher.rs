@@ -6010,7 +6010,7 @@ impl TrackRun {
 	/// where delivery started, as one drop. The budget places delivery afresh, so a reader filling
 	/// below the new start (a relay whose reader reaches lower) learns nothing there exists, as the
 	/// join's [`Self::name_skipped`] tells it below the first start. Only the verdicts reaching up
-	/// to that group unbroken that no later update can reverse: drops and skips, never a cached
+	/// to that group unbroken that no later budget change can reverse: drops and skips, never a cached
 	/// group or a stale run, which a wider budget or a capped read may still serve, nor a key this
 	/// copy let go of, which upstream may still deliver. Naming every gap and group would cost a
 	/// drop each, and a lite-06 track keyed by timestamp holds a gap per group, thousands a minute;
@@ -6053,37 +6053,40 @@ impl TrackRun {
 		self.history.extend(history);
 	}
 
-	/// The lowest key of `keys` from which up to its end every key is a verdict no update reverses
-	/// (a drop or a skip, not a stale run), `None` when the key just below its end is not. Found by
-	/// a binary search, each probe walking the verdicts from it up, so a long history costs the
-	/// verdicts reaching the end times its key span's bits, never one lookup per gap below them.
+	/// The lowest key of `keys` from which up to its end every key is a verdict no budget change
+	/// reverses (a drop or a skip, not a stale run), `None` when the key just below its end is
+	/// not. Found by a binary search that walks each verdict at most once: a probe that reaches
+	/// the lowest key known to reach the end lowers it, and one that breaks rules out every key
+	/// up to the break. So a long history costs the verdicts walked, never one lookup per gap.
 	/// A front whose serving route has yet to answer knows no verdict, so nothing is final there.
 	fn final_reach(&self, keys: Range<u64>) -> Option<u64> {
 		let last = keys.end.checked_sub(1).filter(|last| *last >= keys.start)?;
-		let reaches = |from: u64| {
+		// Where a walk up from `from` over adjacent final verdicts stops: `to` or past it once it
+		// reaches it, else the first key none covers.
+		let walk = |from: u64, to: u64| {
 			let mut at = from;
-			while at < keys.end {
-				match self.track.next_settled_drop(at..keys.end, &kio::Waiter::noop()) {
+			while at < to {
+				match self.track.next_settled_drop(at..to, &kio::Waiter::noop()) {
 					Poll::Ready(Some((range, hole))) if range.start == at && hole.stale_budget().is_none() => {
 						at = range.end;
 					}
-					_ => return false,
+					_ => break,
 				}
 			}
-			true
+			at
 		};
-		if !reaches(last) {
+		if walk(last, keys.end) < keys.end {
 			return None;
 		}
-		let (mut low, mut high) = (keys.start, last);
-		while low < high {
-			let mid = low + (high - low) / 2;
-			match reaches(mid) {
-				true => high = mid,
-				false => low = mid + 1,
+		let (mut low, mut reach) = (keys.start, last);
+		while low < reach {
+			let mid = low + (reach - low) / 2;
+			match walk(mid, reach) {
+				stop if stop >= reach => reach = mid,
+				stop => low = stop + 1,
 			}
 		}
-		Some(high)
+		Some(reach)
 	}
 
 	/// Before lite-07, for a subscription naming no start: where delivery starts, below which no
