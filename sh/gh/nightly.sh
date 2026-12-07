@@ -143,7 +143,7 @@ case "$1" in
             --bench backing --bench group --bench tracks --bench demand --bench tail --bench publisher \
             --bench priority --bench schedule --bench stats --bench prefixes --bench refresh \
             --bench bandwidth --bench retirement --bench auth --bench memory --bench path --bench canonical \
-            --bench edges
+            --bench edges --bench standby
         swole kio -p kio --bench tasks --bench task_capacity --bench waiter --bench channel --bench contended
         ;;
     rust-session)
