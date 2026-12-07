@@ -232,11 +232,11 @@
         "rust-overlay": "rust-overlay_2"
       },
       "locked": {
-        "lastModified": 1796593153,
-        "narHash": "sha256-XjdvEdzG+9PSzslP90Qd55gmwZ1M6AlLakKq/pP0cLw=",
+        "lastModified": 1796625646,
+        "narHash": "sha256-VY7vS5oS62g3fbcLy8fZGL/kb/Jccb/kaXLIGj/oW7w=",
         "owner": "kixel-ai",
         "repo": "swole",
-        "rev": "c57d5b9d834965df9ab305f3c3aa140ef97d9586",
+        "rev": "a99275d290be26ef356f6423ab542c049ad98b38",
         "type": "github"
       },
       "original": {
