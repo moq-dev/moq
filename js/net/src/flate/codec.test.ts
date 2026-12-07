@@ -1,9 +1,11 @@
 import { expect, spyOn, test } from "bun:test";
+import { constants, createDeflateRaw, inflateRawSync } from "node:zlib";
 import { deflateRaw, Inflate } from "pako";
 import { Decoder } from "./decoder.ts";
 import { Encoder } from "./encoder.ts";
 
 const text = new TextEncoder();
+const SYNC_FLUSH_TAIL = new Uint8Array([0x00, 0x00, 0xff, 0xff]);
 
 test("group slices preserve a shared window across empty and nonempty frames", () => {
 	const frames = ["the quick brown fox", "", "the quick brown dog", "the lazy fox"];
@@ -56,15 +58,72 @@ test("a bomb stops inflating at the declaration plus one scratch chunk", () => {
 test("final blocks, malformed input, and a decoder already failed are refused", () => {
 	const frame = text.encode("final");
 	expect(() => new Decoder().frame(deflateRaw(frame), frame.length)).toThrow(/ended/);
+	expect(() => new Decoder().frame(deflateRaw(frame, { level: 0 }), frame.length)).toThrow(/ended/);
 	const decoder = new Decoder();
 	expect(() => decoder.frame(new Uint8Array(64).fill(0xff), 64)).toThrow();
 	expect(() => decoder.frame(new Uint8Array(), 0)).toThrow(/already failed/);
 });
 
 test("incompressible input stays within the worst-case bound, across stored-block boundaries", () => {
-	const encoder = new Encoder();
-	for (const size of [1, 4095, 4096, 16383, 16384, 16385, 65536, 100_003]) {
-		const payload = crypto.getRandomValues(new Uint8Array(size));
-		expect(encoder.frame(payload).length).toBeLessThanOrEqual(Encoder.bound(size));
+	for (const level of [0, 1, 6, 9]) {
+		const encoder = new Encoder({ level });
+		for (const size of [1, 2, 4095, 4096, 8192, 8193, 16384, 16385, 24577, 65536, 98305, 100_003, 300_000]) {
+			const payload = crypto.getRandomValues(new Uint8Array(size));
+			expect(encoder.frame(payload).length).toBeLessThanOrEqual(Encoder.bound(size));
+		}
+	}
+});
+
+// The JSON snapshot and deltas a compressed track carries, then every flush alignment.
+function corpus(): Uint8Array[][] {
+	const users = Array.from({ length: 40 }, (_, id) => ({ id, name: `user-${id}`, online: id % 3 === 0 }));
+	const deltas = Array.from({ length: 200 }, (_, i) =>
+		text.encode(JSON.stringify([{ op: "replace", path: `/users/${i % 40}/online`, value: i % 2 === 0 }])),
+	);
+	const runs = Array.from({ length: 300 }, (_, i) => [new Uint8Array(i + 1).fill(0x61), text.encode("x")]);
+	return [[text.encode(JSON.stringify({ users })), ...deltas], ...runs];
+}
+
+// A codec can round-trip its own corrupt output: fflate 0.8.3's sync flush misaligned its marker
+// (https://github.com/101arrowz/fflate/pull/286) yet passed self-tests, and only zlib caught it.
+test("zlib inflates every slice the encoder emits", () => {
+	for (const level of [1, 6, 9]) {
+		for (const frames of corpus()) {
+			const encoder = new Encoder({ level });
+			const stream: Uint8Array[] = [];
+			for (const frame of frames) if (frame.length > 0) stream.push(encoder.frame(frame), SYNC_FLUSH_TAIL);
+			const inflated = inflateRawSync(Buffer.concat(stream), { finishFlush: constants.Z_SYNC_FLUSH });
+			expect(new Uint8Array(inflated)).toEqual(new Uint8Array(Buffer.concat(frames)));
+		}
+	}
+});
+
+// The slices zlib emits with a sync flush per frame, marker stripped, as the Rust encoder sends.
+async function zlibSlices(frames: Uint8Array[]): Promise<Uint8Array[]> {
+	const deflate = createDeflateRaw();
+	const chunks: Buffer[] = [];
+	deflate.on("data", (chunk: Buffer) => chunks.push(chunk));
+	const slices: Uint8Array[] = [];
+	for (const frame of frames) {
+		if (frame.length === 0) {
+			slices.push(frame);
+			continue;
+		}
+		deflate.write(frame);
+		await new Promise<void>((resolve) => deflate.flush(constants.Z_SYNC_FLUSH, () => resolve()));
+		const out = Buffer.concat(chunks.splice(0));
+		expect(new Uint8Array(out.subarray(-4))).toEqual(SYNC_FLUSH_TAIL);
+		slices.push(new Uint8Array(out.subarray(0, -4)));
+	}
+	deflate.close();
+	return slices;
+}
+
+test("the decoder inflates zlib's slices, sharing one window", async () => {
+	const incompressible = crypto.getRandomValues(new Uint8Array(200_000));
+	for (const frames of [...corpus().slice(0, 20), [incompressible, new Uint8Array(), incompressible]]) {
+		const decoder = new Decoder();
+		const slices = await zlibSlices(frames);
+		for (const [i, frame] of frames.entries()) expect(decoder.frame(slices[i], frame.length)).toEqual(frame);
 	}
 });
