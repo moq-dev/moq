@@ -45,6 +45,7 @@ import {
 	type SomeType,
 	type TypeParameterReflection,
 } from "typedoc";
+import { bundleDeclarations } from "./bundled.ts";
 
 /**
  * Compare the built package in `dir` with its committed reports in `api/`, returning the stale
@@ -75,6 +76,7 @@ interface Manifest {
 	exports?: Record<string, string | { types?: string }>;
 	scripts?: Record<string, string>;
 	dependencies?: Record<string, string>;
+	devDependencies?: Record<string, string>;
 	peerDependencies?: Record<string, string>;
 	optionalDependencies?: Record<string, string>;
 }
@@ -972,6 +974,8 @@ function declare(dir: string, out: string, manifest: Manifest) {
 	for (const { types } of Object.values(exports)) {
 		if (!existsSync(join(out, types))) throw new Error(`${manifest.name} emitted no ${types}`);
 	}
+	// A private workspace dependency ships inside the package, as its release build bundles it.
+	bundleDeclarations(dir, out, manifest.devDependencies);
 	writeFileSync(join(out, "package.json"), JSON.stringify({ ...manifest, exports }));
 }
 
