@@ -16624,6 +16624,7 @@ rec {
           "fuzz" = [
             "dep:arbitrary"
             "sim"
+            "_quiesce"
           ];
           "lab" = [ "kongest/lab" ];
         };
@@ -16646,8 +16647,18 @@ rec {
             requiredFeatures = [ ];
           }
           {
+            name = "endpoint";
+            path = "fuzz_targets/endpoint.rs";
+            requiredFeatures = [ ];
+          }
+          {
             name = "frame";
             path = "fuzz_targets/frame.rs";
+            requiredFeatures = [ ];
+          }
+          {
+            name = "mux_wire";
+            path = "fuzz_targets/mux_wire.rs";
             requiredFeatures = [ ];
           }
           {
@@ -22194,6 +22205,15 @@ rec {
             name = "moq-video";
             packageId = "moq-video";
             features = [ "openh264" ];
+          }
+          {
+            name = "serde";
+            packageId = "serde";
+            features = [ "derive" ];
+          }
+          {
+            name = "serde_json";
+            packageId = "serde_json";
           }
           {
             name = "tokio";

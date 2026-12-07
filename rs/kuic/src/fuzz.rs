@@ -14,7 +14,9 @@
 //! [`Plaintext`] is the crypto the `connection` target and the benchmarks run on, and
 //! [`SentPackets`] is the sent-packet storage its benchmark drives.
 
+mod bench;
 mod connection;
+mod endpoint;
 mod plaintext;
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
@@ -34,7 +36,10 @@ use crate::{
 
 #[cfg(feature = "fuzz")]
 pub use crate::connection::BenchSentPackets as SentPackets;
+pub use crate::connection::mux::fuzz::mux_wire;
+pub use bench::{Protection, TokenLog, ack_receive_timestamps, decode_frames, stream_frames};
 pub use connection::connection;
+pub use endpoint::endpoint;
 pub use plaintext::Plaintext;
 
 /// Whether `conn` is still handshaking, for the benches to wait out.
@@ -74,6 +79,8 @@ pub const TARGETS: &[(&str, Target)] = &[
 	("streams", streams),
 	("frame", frame),
 	("connection", connection),
+	("endpoint", endpoint),
+	("mux_wire", mux_wire),
 ];
 
 /// A cid length byte, a grease byte, and a datagram: the unprotected packet header.
@@ -306,6 +313,14 @@ pub fn frame(data: &[u8]) -> bool {
 			assert!(range.end() < &floor, "ACK ranges overlap or ascend");
 			floor = *range.start();
 		}
+		if let Some(timestamps) = ack.receive_timestamps() {
+			let mut latest = u64::MAX;
+			for (packet, time) in timestamps {
+				assert!(packet <= ack.largest, "timestamp exceeds the largest ACKed packet");
+				assert!(time <= latest, "timestamps are out of arrival order");
+				latest = time;
+			}
+		}
 	}
 	decoded
 }
@@ -347,7 +362,9 @@ pub fn seeds() -> Vec<Seed> {
 
 	// Real datagrams from a handshake and a short exchange, so the packet target starts
 	// from every header form the endpoints actually send.
-	for datagram in connection::datagrams() {
+	let datagrams = connection::datagrams();
+	seeds.extend(endpoint::seeds(&datagrams));
+	for datagram in datagrams {
 		let mut data = vec![connection::CID_LEN as u8, 0];
 		data.extend_from_slice(&datagram);
 		seeds.push(Seed { target: "packet", data });
@@ -372,6 +389,23 @@ pub fn seeds() -> Vec<Seed> {
 			});
 		}
 	}
+	for ecn in [
+		None,
+		Some(frame::EcnCounts {
+			ect0: 3,
+			ect1: 2,
+			ce: 1,
+		}),
+	] {
+		let mut ranges = crate::range_set::ArrayRangeSet::new();
+		ranges.insert(0..6);
+		let mut data = Vec::new();
+		frame::Ack::encode(0, &ranges, ecn.as_ref(), true, &mut data);
+		frame::ReceiveTimestamps::encode(5, [(3, 500), (2, 499), (5, 490)].into_iter(), 64, &mut data);
+		seeds.push(Seed { target: "frame", data });
+	}
+
+	seeds.extend(crate::connection::mux::fuzz::seeds());
 
 	// The op-sequence targets read `arbitrary` structures, which have no byte layout
 	// worth writing by hand, so they start from noise of a few sizes.
@@ -379,6 +413,10 @@ pub fn seeds() -> Vec<Seed> {
 		for (seed, len) in [64, 256, 1024].into_iter().enumerate() {
 			let mut data = vec![0; len];
 			StdRng::seed_from_u64(seed as u64).fill_bytes(&mut data);
+			if target == "connection" {
+				let extended = [connection::EXTENSIONS, &data].concat();
+				seeds.push(Seed { target, data: extended });
+			}
 			seeds.push(Seed { target, data });
 		}
 	}
@@ -403,6 +441,8 @@ fn transport_parameters(side: Side) -> TransportParameters {
 		disable_active_migration: true,
 		grease_quic_bit: true,
 		min_ack_delay: Some(2_000u32.into()),
+		max_receive_timestamps_per_ack: 32u32.into(),
+		receive_timestamps_exponent: 3u32.into(),
 		reset_stream_at: true,
 		initial_max_path_id: Some(crate::path::Id(4)),
 		..TransportParameters::default()
@@ -422,11 +462,12 @@ fn transport_parameters(side: Side) -> TransportParameters {
 }
 
 /// Every frame type the decoder dispatches: RFC 9000's, RESET_STREAM_AT, IMMEDIATE_ACK,
-/// DATAGRAM, ACK_FREQUENCY, and RFC 10069's.
+/// DATAGRAM, ACK_FREQUENCY, ACK_RECEIVE_TIMESTAMPS, and RFC 10069's.
 fn frame_types() -> impl Iterator<Item = u64> {
 	(0x00..=0x1f)
 		.chain([0x24, 0x30, 0x31, 0x3e, 0x3f, 0xaf])
 		.chain(0x3e75..=0x3e7c)
+		.chain([0x03178307, 0x03178308])
 }
 
 /// Repeating one byte gives every field a small valid value: 0x00 an empty ACK block,

@@ -12,7 +12,7 @@ Decided 2026-12-04 (maintainer, `/quest-plan`): ✅ place client-side `moq-lite-
 
 ### Background
 
-[moq-dev/moq#10590](https://github.com/moq-dev/moq/pull/10590) (`e7da84db81`) removed ~700 LOC from `rs/moq-net/src/lite/subscriber.rs` (`FetchServeRun`) and ~380 LOC from `js/net/src/lite/subscriber.ts` (`#runFetch`). Without client-side `FETCH`, whole-group cache misses on a `lite-05/06` upstream go through `RangeFills` bounded `SUBSCRIBE` (`rs/moq-net/src/lite/subscriber.rs:16283-16303`), which fails only when:
+[moq-dev/moq#10590](https://github.com/moq-dev/moq/pull/10590) (`e7da84db81`) removed ~700 LOC from `rs/moq-net/src/lite/subscriber.rs` (`FetchServeRun`) and ~380 LOC from `js/net/src/lite/subscriber.ts` (`#runFetch`). Without client-side `FETCH`, whole-group cache misses on a `lite-05/06` upstream go through `RangeFills` bounded `SUBSCRIBE` (`rs/moq-net/src/lite/subscriber.rs:6634-6654`), which fails only when:
 
 1. the `lite-05/06` upstream is a `FETCH`-only history or archive publisher that does not answer past groups on bounded `SUBSCRIBE`;
 2. the `lite-05/06` upstream is a previous-release relay whose cache evicted the group (it answers `SUBSCRIBE` from cache only and does not chain-`FETCH` upstream); or

@@ -854,6 +854,10 @@ The table includes these measurements:
 - Shipping sizes, in bytes: the release artifacts and JS
   bundles the [size report](../sh/size/README.md) measures, recorded even on a
   night its growth check fails. Release build times stay out.
+- Video quality, from the [video-quality harness](../test/video-quality/README.md):
+  each row's mean and minimum VMAF (unit `vmaf`, higher is better) and its worst
+  GoP pop ratio (`x`, lower is better), recorded even on a night a budget breach
+  fails the job.
 
 Hosted runners vary across nights, so a trend flag prompts a look at the paired
 comparison rather than proving a regression.
@@ -892,7 +896,7 @@ JSON array of `{ "name": "case/dimensions", "unit": "ns", "value": 123 }`,
 and `outcome.json` containing `{ "status": "success" }`. Names must be unique
 within a source; dimensions belong in the name. Supported units are `ns`, `us`,
 `µs`, `ms`, `s`, `ms/MB`, `x`, `bytes`, `B`, `MiB`, `packets`, `messages`, `streams`,
-`instructions`, `MB/s`, `MiB/s`, `B/s`, `ops/s`, `frames/s`, and `frames`. Optional `range` and `extra` fields retain uncertainty
+`instructions`, `MB/s`, `MiB/s`, `B/s`, `ops/s`, `frames/s`, `frames`, and `vmaf`. Optional `range` and `extra` fields retain uncertainty
 and context. Validate and split sources into cost and throughput histories with
 `just gh benchmark-report prepare INPUT_DIRECTORY OUTPUT_DIRECTORY`; extending
 the table requires no new renderer or data branch. A source's `paired.json`, as
