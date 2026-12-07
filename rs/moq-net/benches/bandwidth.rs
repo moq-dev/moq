@@ -644,7 +644,11 @@ impl Lowest {
 			})
 			.collect();
 		let read = slices.iter().any(|(read, _)| *read);
-		let lowest = slices.iter().filter(|(reads, _)| *reads || !read).map(|(_, slice)| *slice).min();
+		let lowest = slices
+			.iter()
+			.filter(|(reads, _)| *reads || !read)
+			.map(|(_, slice)| *slice)
+			.min();
 		Rate::from_bps(lowest.expect("at least one connection"))
 	}
 
