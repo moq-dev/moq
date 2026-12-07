@@ -168,12 +168,15 @@ impl Pace {
 		self.time(self.before(index))
 	}
 
-	/// A fixed offset that keeps each byte-timed start at or after slot settlement: a slot's first
+	/// An offset that keeps slot `index`'s byte-timed start at or after its settlement: its first
 	/// byte trails its boundary by less than a packet at the rate, or for the first slot, by less
 	/// than one at the rate it took over from.
-	pub fn hold(&self) -> u128 {
+	pub fn hold(&self, index: u128) -> u128 {
 		let packet = (BITS * 1_000_000_000).div_ceil(u128::from(self.rate));
-		packet.max((self.from * PCR_INTERVAL.as_nanos()).saturating_sub(self.at))
+		match index == self.from {
+			true => packet.max((self.from * PCR_INTERVAL.as_nanos()).saturating_sub(self.at)),
+			false => packet,
+		}
 	}
 
 	/// The PCR that opens slot `index`: the time of its first byte, one slot behind like
@@ -1325,6 +1328,8 @@ impl Schedule {
 		self.system = None;
 		self.mb.clear();
 		self.next = None;
+		// A new timeline counts its rate from slot zero, as one set before any slot went out.
+		self.pace = self.pace.map(|pace| Pace::new(pace.rate));
 		self.busy_slots = 0;
 		self.horizon = None;
 		self.last = None;
@@ -4188,6 +4193,41 @@ mod tests {
 			}
 		}
 		assert!(changes > rates.len(), "every rate change is crossed: {changes}");
+	}
+
+	/// A cleared schedule starts a new timeline, which counts its rate from slot zero again
+	/// however the old one changed rate: counted on from a change later than its slots, each
+	/// would carry a single packet behind one stuck PCR.
+	#[test]
+	fn a_cleared_schedule_counts_its_rate_from_slot_zero() {
+		let rate = 7_300_001;
+		let mut schedule = Schedule::new(Duration::ZERO);
+		schedule.set_rate(Some(10_000_000));
+		schedule.set_buffer(1, VIDEO);
+		for at in 0..40 {
+			schedule.push(1, timing(1_000 + 25 * at), unit(1, 1), false).unwrap();
+		}
+		for _ in 0..20 {
+			schedule.next(Some(slot(ms(2_000)))).unwrap().expect("a slot");
+		}
+		schedule.set_rate(Some(rate));
+		while schedule.next(None).unwrap().is_some() {}
+		schedule.clear();
+		for at in 0..4 {
+			schedule.push(1, timing(200 + 25 * at), unit(1, 1), false).unwrap();
+		}
+		let mut laid = 0;
+		while let Some(slot) = schedule.next(None).unwrap() {
+			assert_eq!(slot.pace, Some(Pace::new(rate)), "slot {}", slot.index);
+			assert_eq!(
+				u128::from(slot.pcr),
+				Pace::new(rate).pcr(slot.index),
+				"slot {}",
+				slot.index
+			);
+			laid += 1;
+		}
+		assert!(laid > 0, "the new timeline lays slots");
 	}
 
 	/// A rate that turns up mid-stream takes over the queue from the next slot.

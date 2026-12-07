@@ -4353,7 +4353,7 @@ where
 			return self.slot_at(index);
 		};
 		let nominal = index * PCR_INTERVAL.as_nanos();
-		let exact = pace.opens(index) + pace.hold();
+		let exact = pace.opens(index) + pace.hold(index);
 		let key = self.slot_key(index + 1) + exact - nominal;
 		self.jitter.at(
 			self.program.generation,
