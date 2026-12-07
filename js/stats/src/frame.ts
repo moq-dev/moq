@@ -1,7 +1,8 @@
 import * as z from "zod/mini";
 
 // A missing counter reads as zero, so a newer relay can add counters and an older one can omit them.
-const counter = z._default(z.number().check(z.nonnegative(), z.refine(Number.isInteger)), 0);
+const count = z.number().check(z.nonnegative(), z.refine(Number.isInteger));
+const counter = z._default(count, 0);
 // A missing nested object reads as all zeros. Every field defaults, so `{}` is a valid input,
 // which the generic shape cannot show the type checker.
 const zeros = <S extends z.core.$ZodLooseShape>(shape: S) => z.prefault(z.object(shape), {} as never);
@@ -80,6 +81,10 @@ export const PresenceSchema = zeros({
 	sessions_ended: counter,
 	sent_bytes: counter,
 	received_bytes: counter,
+	// Payload sent counted once it first went out, acknowledged or not. Absent, not zero, when a node
+	// behind the readout predates it. Overhead is the `wire_tx` delta minus this delta between two
+	// readouts that both carry it, never the difference of the absolute values.
+	transmitted_bytes: z.optional(count),
 	announces_peak: counter,
 	subscriptions_peak: counter,
 	wire_tx: counter,

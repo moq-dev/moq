@@ -31,6 +31,6 @@ Once all children merge, record a before/after table of warm incremental Rust (`
 
 ## Related
 
-- [Split moq-net unit tests out of rs/moq-net/src](/quest/m3/split-moq-net-tests.md) - extracts 240k LOC of inline unit tests
+- [Move moq-net's black-box unit tests into external test crates](/quest/m3/split-moq-net-tests.md) - shortens `moq-net`'s unit-test build (the inline tests moved into their own files in [moq-dev/moq#10872](https://github.com/moq-dev/moq/pull/10872))
 - [Move wire protocols and sessions out of moq-net into moq-wire](/quest/m3/moq-wire-crate.md) - breaks the 41-crate rebuild cascade on wire/route edits
 - [Audit build and CI cost](/quest/m3/audit-cost.md) - recurring build and test cost audit

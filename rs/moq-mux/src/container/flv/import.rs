@@ -1083,7 +1083,7 @@ fn stated_duration(config: &AudioConfig, data: &[u8]) -> Option<Timestamp> {
 	let header = match &config.codec {
 		AudioCodec::Mp3 => return crate::codec::mp3::duration(data),
 		AudioCodec::Ac3 => crate::codec::ac3::parse_header(data).ok()?,
-		AudioCodec::Ec3 => crate::codec::eac3::parse_header(data).ok()?,
+		AudioCodec::Ec3 => crate::codec::eac3::carried_header(data).ok()?,
 		AudioCodec::AAC(_) => return crate::codec::aac::frame_duration(config.description.as_deref()?),
 		_ => return crate::container::legacy::Audio::new(config)?.duration(data),
 	};
@@ -1138,7 +1138,7 @@ fn config_from_ac3(frame: &[u8]) -> crate::Result<AudioConfig> {
 
 /// Build an audio config for E-AC-3 from a sync frame header.
 fn config_from_eac3(frame: &[u8]) -> crate::Result<AudioConfig> {
-	let header = crate::codec::eac3::parse_header(frame)?;
+	let header = crate::codec::eac3::carried_header(frame)?;
 	Ok(AudioConfig::new(
 		AudioCodec::Ec3,
 		header.sample_rate,

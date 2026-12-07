@@ -257,10 +257,10 @@ name = "standby"
 harness = false
 required-features = ["fuzz"]
 
-# Not the workspace's lints: Verus sets the cfgs below when it proves the timestamp
-# arithmetic (see verify-verus/). The clippy lints repeat the workspace's.
+# Not the workspace's lints: Verus sets the `verus_*` cfgs below when it proves the timestamp
+# arithmetic (see verify-verus/), and `cargo kani` sets `kani` for the proofs. The clippy lints repeat the workspace's.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)", "cfg(verus_keep_ghost)", "cfg(verus_keep_ghost_body)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(verus_only)", "cfg(verus_keep_ghost)", "cfg(verus_keep_ghost_body)"] }
 
 [lints.clippy]
 # Every suppression says why, so the next lint audit can judge it.

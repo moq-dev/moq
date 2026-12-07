@@ -29,13 +29,13 @@ import { infer } from "zod/mini";
 export namespace Aac {
 	export interface Config {
 		coreSampleRate: number;
-		frameSamples?: 960 | 1024;
+		frameSamples?: 1024 | 960;
 		numberOfChannels: number;
 		sampleRate: number;
 	}
 	export const SAMPLE_RATES: readonly number[];
 	export function audioSpecificConfig(sampleRate: number, channelCount: number): Uint8Array;
-	export function objectType(codec: string): 2 | 5 | 29 | undefined;
+	export function objectType(codec: string): 2 | 29 | 5 | undefined;
 	export function parseConfig(asc: Uint8Array): Aac.Config | undefined;
 	export function pickRate(rate: number): number;
 	export function supportsRate(rate: number): boolean;
@@ -95,16 +95,16 @@ export const AudioSchema: ZodMiniObject<{
 		broadcast?: RelativeBroadcast | undefined;
 		codec: string;
 		container: {
-			kind: "legacy";
-		} | {
 			init: string;
 			kind: "cmaf";
+		} | {
+			kind: "cts";
+		} | {
+			kind: "legacy";
 		} | {
 			kind: "loc";
 		} | {
 			kind: "raw";
-		} | {
-			kind: "cts";
 		} | {
 			kind: "unknown";
 			raw: {
@@ -362,16 +362,16 @@ export const RootSchema: ZodMiniObject<{
 			broadcast?: RelativeBroadcast | undefined;
 			codec: string;
 			container: {
-				kind: "legacy";
-			} | {
 				init: string;
 				kind: "cmaf";
+			} | {
+				kind: "cts";
+			} | {
+				kind: "legacy";
 			} | {
 				kind: "loc";
 			} | {
 				kind: "raw";
-			} | {
-				kind: "cts";
 			} | {
 				kind: "unknown";
 				raw: {
@@ -444,16 +444,16 @@ export const RootSchema: ZodMiniObject<{
 			broadcast?: RelativeBroadcast | undefined;
 			channel?: string | undefined;
 			container: {
-				kind: "legacy";
-			} | {
 				init: string;
 				kind: "cmaf";
+			} | {
+				kind: "cts";
+			} | {
+				kind: "legacy";
 			} | {
 				kind: "loc";
 			} | {
 				kind: "raw";
-			} | {
-				kind: "cts";
 			} | {
 				kind: "unknown";
 				raw: {
@@ -483,12 +483,12 @@ export const RootSchema: ZodMiniObject<{
 			codec: string;
 			codedHeight?: U53 | undefined;
 			codedWidth?: U53 | undefined;
-			color?: {
-				contentLight?: {
+			color?: undefined | {
+				contentLight?: undefined | {
 					maxCll: number;
 					maxFall: number;
-				} | undefined;
-				mastering?: {
+				};
+				mastering?: undefined | {
 					blue: {
 						x: number;
 						y: number;
@@ -507,23 +507,23 @@ export const RootSchema: ZodMiniObject<{
 						x: number;
 						y: number;
 					};
-				} | undefined;
+				};
 				matrix?: U8 | undefined;
 				primaries?: U8 | undefined;
 				range?: "full" | "limited" | undefined;
 				transfer?: U8 | undefined;
-			} | undefined;
+			};
 			container: {
-				kind: "legacy";
-			} | {
 				init: string;
 				kind: "cmaf";
+			} | {
+				kind: "cts";
+			} | {
+				kind: "legacy";
 			} | {
 				kind: "loc";
 			} | {
 				kind: "raw";
-			} | {
-				kind: "cts";
 			} | {
 				kind: "unknown";
 				raw: {
@@ -542,18 +542,18 @@ export const RootSchema: ZodMiniObject<{
 			label?: string | undefined;
 			optimizeForLatency?: boolean | undefined;
 			preference?: number | undefined;
-			projection?: {
-				kind: "rectilinear";
-			} | {
+			projection?: undefined | {
 				fov?: number | undefined;
 				kind: "equirectangular";
+			} | {
+				kind: "rectilinear";
 			} | {
 				kind: "unknown";
 				raw: {
 					[x: string]: unknown;
 					kind: string;
 				};
-			} | undefined;
+			};
 			reorder?: U8 | undefined;
 			stereo?: string | undefined;
 			track?: string | undefined;
@@ -630,16 +630,16 @@ export const TextSchema: ZodMiniObject<{
 		broadcast?: RelativeBroadcast | undefined;
 		channel?: string | undefined;
 		container: {
-			kind: "legacy";
-		} | {
 			init: string;
 			kind: "cmaf";
+		} | {
+			kind: "cts";
+		} | {
+			kind: "legacy";
 		} | {
 			kind: "loc";
 		} | {
 			kind: "raw";
-		} | {
-			kind: "cts";
 		} | {
 			kind: "unknown";
 			raw: {
@@ -732,12 +732,12 @@ export const Video: {
 			codec: string;
 			codedHeight?: U53 | undefined;
 			codedWidth?: U53 | undefined;
-			color?: {
-				contentLight?: {
+			color?: undefined | {
+				contentLight?: undefined | {
 					maxCll: number;
 					maxFall: number;
-				} | undefined;
-				mastering?: {
+				};
+				mastering?: undefined | {
 					blue: {
 						x: number;
 						y: number;
@@ -756,23 +756,23 @@ export const Video: {
 						x: number;
 						y: number;
 					};
-				} | undefined;
+				};
 				matrix?: U8 | undefined;
 				primaries?: U8 | undefined;
 				range?: "full" | "limited" | undefined;
 				transfer?: U8 | undefined;
-			} | undefined;
+			};
 			container: {
-				kind: "legacy";
-			} | {
 				init: string;
 				kind: "cmaf";
+			} | {
+				kind: "cts";
+			} | {
+				kind: "legacy";
 			} | {
 				kind: "loc";
 			} | {
 				kind: "raw";
-			} | {
-				kind: "cts";
 			} | {
 				kind: "unknown";
 				raw: {
@@ -791,18 +791,18 @@ export const Video: {
 			label?: string | undefined;
 			optimizeForLatency?: boolean | undefined;
 			preference?: number | undefined;
-			projection?: {
-				kind: "rectilinear";
-			} | {
+			projection?: undefined | {
 				fov?: number | undefined;
 				kind: "equirectangular";
+			} | {
+				kind: "rectilinear";
 			} | {
 				kind: "unknown";
 				raw: {
 					[x: string]: unknown;
 					kind: string;
 				};
-			} | undefined;
+			};
 			reorder?: U8 | undefined;
 			stereo?: string | undefined;
 			track?: string | undefined;
@@ -923,12 +923,12 @@ export const VideoSchema: ZodMiniObject<{
 		codec: string;
 		codedHeight?: U53 | undefined;
 		codedWidth?: U53 | undefined;
-		color?: {
-			contentLight?: {
+		color?: undefined | {
+			contentLight?: undefined | {
 				maxCll: number;
 				maxFall: number;
-			} | undefined;
-			mastering?: {
+			};
+			mastering?: undefined | {
 				blue: {
 					x: number;
 					y: number;
@@ -947,23 +947,23 @@ export const VideoSchema: ZodMiniObject<{
 					x: number;
 					y: number;
 				};
-			} | undefined;
+			};
 			matrix?: U8 | undefined;
 			primaries?: U8 | undefined;
 			range?: "full" | "limited" | undefined;
 			transfer?: U8 | undefined;
-		} | undefined;
+		};
 		container: {
-			kind: "legacy";
-		} | {
 			init: string;
 			kind: "cmaf";
+		} | {
+			kind: "cts";
+		} | {
+			kind: "legacy";
 		} | {
 			kind: "loc";
 		} | {
 			kind: "raw";
-		} | {
-			kind: "cts";
 		} | {
 			kind: "unknown";
 			raw: {
@@ -982,18 +982,18 @@ export const VideoSchema: ZodMiniObject<{
 		label?: string | undefined;
 		optimizeForLatency?: boolean | undefined;
 		preference?: number | undefined;
-		projection?: {
-			kind: "rectilinear";
-		} | {
+		projection?: undefined | {
 			fov?: number | undefined;
 			kind: "equirectangular";
+		} | {
+			kind: "rectilinear";
 		} | {
 			kind: "unknown";
 			raw: {
 				[x: string]: unknown;
 				kind: string;
 			};
-		} | undefined;
+		};
 		reorder?: U8 | undefined;
 		stereo?: string | undefined;
 		track?: string | undefined;

@@ -777,6 +777,68 @@ fn tone_power(samples: &[f32], frequency: f64) -> f64 {
 	previous * previous + older * older - coefficient * previous * older
 }
 
+/// A packet the codec rejects is dropped, as libmoq and `moq play` drop it, so reads go on to
+/// the packets after it rather than returning an error that ends a binding's audio track.
+#[tokio::test]
+async fn audio_consumer_drops_a_packet_the_codec_rejects() {
+	use crate::audio::*;
+	let broadcast = MoqBroadcastProducer::new().unwrap();
+	let consumer = broadcast.consume().unwrap();
+	let catalogs = MoqMediaCatalogConsumer::subscribe(&consumer, Duration::ZERO)
+		.await
+		.unwrap();
+	let media = MoqMediaTrackProducer::audio(
+		&broadcast,
+		MoqMediaTarget::Named {
+			name: Some("opus".into()),
+		},
+		audio_init(MoqAudioFormat::opus(), opus_head()),
+	)
+	.unwrap();
+	let snapshot = catalogs.next().await.unwrap().unwrap();
+	let decoder = MoqAudioConsumer::subscribe(
+		&consumer,
+		MoqAudioTrackConfig {
+			id: "opus".into(),
+			rendition: snapshot.audio["opus"].clone(),
+			output: MoqAudioDecoderOutput {
+				delay: Some(MoqDelay {
+					min: Some(Duration::ZERO),
+					max: Some(Duration::from_secs(30)),
+				}),
+				..audio_output()
+			},
+		},
+	)
+	.await
+	.unwrap();
+	// A 20 ms CELT packet with one empty frame, which libopus decodes, and the same
+	// configuration framed as code 3 with zero frames, which it refuses.
+	let good = [0xf8];
+	let bad = [0xfb, 0x00];
+	media.write_frame(frame(us(0), &good)).unwrap();
+	let first = kio::clock::timeout(TIMEOUT, decoder.next()).await.unwrap().unwrap();
+	assert!(matches!(first, Some(MoqAudioRead::Frame { .. })));
+	media.write_frame(frame(us(20_000), &bad)).unwrap();
+	media.write_frame(frame(us(40_000), &good)).unwrap();
+	media.write_frame(frame(us(60_000), &good)).unwrap();
+	// The rejected packet's 20 ms may come back concealed or as a gap; the reads go on to the
+	// packets after it rather than ending in an error.
+	loop {
+		let read = kio::clock::timeout(TIMEOUT, decoder.next())
+			.await
+			.expect("timed out reading past the rejected packet")
+			.expect("a rejected packet is dropped, not reported")
+			.expect("the track goes on after the rejected packet");
+		if let MoqAudioRead::Frame { frame } = read
+			&& micros(frame.timestamp) >= 40_000
+		{
+			break;
+		}
+	}
+	broadcast.close().unwrap();
+}
+
 /// PCM written and finished from separate host threads survives the binding's locking and drain.
 #[tokio::test]
 async fn audio_raw_publish_from_many_threads() {
@@ -11106,8 +11168,11 @@ async fn audio_subscribe_configuration_boundary() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let _track = broadcast.publish_track("audio".into(), None).unwrap();
 	let consumer = broadcast.consume().unwrap();
-	// The names alone cannot decide: the AAC-LC description may declare SBR,
-	// and a present, malformed OpusHead must never be replaced by catalog fields.
+	// The names alone cannot decide: an mp4a.40.2 description may declare another
+	// profile, and a present, malformed OpusHead must never be replaced by catalog
+	// fields. AudioToolbox decodes HE-AAC without a description on Apple platforms;
+	// every other refusal is one no backend opens on any platform.
+	let apple = cfg!(any(target_os = "macos", target_os = "ios"));
 	for (codec, description, channels, supported) in [
 		("opus", None, 2, true),
 		("opus", Some(opus_head()), 2, true),
@@ -11120,12 +11185,15 @@ async fn audio_subscribe_configuration_boundary() {
 		("unknown", None, 2, false),
 		("mp4a.40.bad", None, 2, false),
 		("mp4a.40.2", Some(vec![0x11, 0x90]), 2, true),
-		("mp4a.40.2", Some(vec![0x12, 0x10, 0x56, 0xe5, 0x98]), 2, false),
+		// AAC Main and LTP.
+		("mp4a.40.2", Some(vec![0x09, 0x90]), 2, false),
+		("mp4a.40.2", Some(vec![0x21, 0x90]), 2, false),
 		("mp4a.40.2", Some(vec![0x11]), 2, false),
 		// Frequency index 15 promises a 24-bit rate that is absent from these two bytes.
 		("mp4a.40.2", Some(vec![0x17, 0x90]), 2, false),
-		("mp4a.40.2", None, 6, false),
-		("mp4a.40.5", None, 2, false),
+		// Seven channels have no channelConfiguration to synthesize.
+		("mp4a.40.2", None, 7, false),
+		("mp4a.40.5", None, 2, apple),
 	] {
 		let mut config = sibling_audio("");
 		config.codec = codec.into();

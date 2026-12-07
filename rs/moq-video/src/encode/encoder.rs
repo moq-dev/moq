@@ -64,7 +64,7 @@ pub enum Backend {
 	/// Software only (OpenH264 for H.264 when its feature is enabled).
 	Software,
 	/// A specific backend by name, e.g. `"videotoolbox"`, `"mediacodec"`,
-	/// `"nvenc"`, `"vaapi"`, `"v4l2"`, or `"openh264"`.
+	/// `"nvenc"`, `"vaapi"`, `"vulkan"`, `"v4l2"`, or `"openh264"`.
 	Named(String),
 }
 
@@ -489,28 +489,40 @@ impl Config {
 	/// arrives. Publishing the probed rendition breaks that cycle without publishing a claim that
 	/// has to be corrected later, since it already says what the first keyframe will say.
 	///
-	/// Costs an encoder open and a single frame, so call it once per track. Call it *before*
-	/// opening the encoder you will actually use, so the two never hold a codec session at once.
+	/// Opens an encoder and reads its parameter sets, encoding a test frame when
+	/// necessary. Call it before opening the encoder you will actually use, so
+	/// the two never hold a codec session at once.
 	///
 	/// # Errors
 	///
 	/// Fails when this machine cannot encode the config at all, which makes it a fail-fast check:
 	/// better here than on the first frame of a track that is already advertised.
 	pub async fn probe(&self) -> Result<hang::catalog::VideoConfig, Error> {
+		let mut sink = super::Sink::open(self).await?;
+		#[cfg(all(target_os = "linux", feature = "vulkan-video"))]
+		if let Some(headers) = sink.parameter_sets() {
+			return self.probed_rendition(&sink, headers);
+		}
 		// Mid-gray, since the picture only has to make the encoder emit its parameter sets.
 		let size = self.size();
 		let i420 = crate::I420::new(size, vec![0x80u8; crate::I420::len(size)?])?;
 		let frame = Frame::new(moq_net::Timestamp::from_micros(0)?, crate::Surface::I420(i420));
-		Ok(self.probe_frame(frame).await?.0)
+		self.probe_sink(&mut sink, frame).await
 	}
 
 	/// [`probe`](Self::probe), encoding `frame` rather than a CPU picture and handing back the
 	/// throwaway encoder, so the probe also proves the encoder reads that kind of surface.
+	#[cfg(feature = "render")]
 	pub(crate) async fn probe_frame(&self, frame: Frame) -> Result<(hang::catalog::VideoConfig, super::Sink), Error> {
 		// A `Sink` rather than an `Encoder`: this runs on whatever executor thread the caller is on,
 		// and the Windows backend's COM apartment has to be opened and closed on one thread.
 		let mut sink = super::Sink::open(self).await?;
 
+		let rendition = self.probe_sink(&mut sink, frame).await?;
+		Ok((rendition, sink))
+	}
+
+	async fn probe_sink(&self, sink: &mut super::Sink, frame: Frame) -> Result<hang::catalog::VideoConfig, Error> {
 		// No cut: the first picture out of a fresh encoder is a keyframe on every backend, which
 		// is what carries the parameter sets, and a backend that cannot cut still probes.
 		sink.encode(frame).await?;
@@ -526,9 +538,13 @@ impl Config {
 			}
 		}
 
+		self.probed_rendition(sink, &annexb)
+	}
+
+	fn probed_rendition(&self, sink: &super::Sink, annexb: &[u8]) -> Result<hang::catalog::VideoConfig, Error> {
 		let parsed = match self.codec {
-			Codec::H264 => moq_mux::codec::h264::config(&annexb),
-			Codec::H265 => moq_mux::codec::h265::config(&annexb),
+			Codec::H264 => moq_mux::codec::h264::config(annexb),
+			Codec::H265 => moq_mux::codec::h265::config(annexb),
 		};
 		let mut rendition = parsed.map_err(|err| {
 			Error::codec(anyhow::anyhow!(
@@ -543,7 +559,7 @@ impl Config {
 		rendition.framerate.get_or_insert(self.framerate.as_f64());
 		rendition.reorder = sink.applied().reorder(rendition.reorder);
 		rendition.delay = sink.applied().delay();
-		Ok((rendition, sink))
+		Ok(rendition)
 	}
 
 	/// Resolved input color space: explicit override, or the size-based guess
@@ -665,6 +681,11 @@ impl Encoder {
 			cut: self.backend.can_cut(),
 			..self.backend.applied()
 		}
+	}
+
+	#[cfg(all(target_os = "linux", feature = "vulkan-video"))]
+	pub(crate) fn parameter_sets(&self) -> Option<bytes::Bytes> {
+		self.backend.parameter_sets()
 	}
 
 	/// The resolution this encoder emits; external Vulkan inputs may be larger.
@@ -2517,7 +2538,7 @@ mod tests {
 #[cfg(all(test, target_os = "linux"))]
 mod external_tests {
 	use super::*;
-	use crate::frame::vulkan::{Device, Format, Handles, Image, Memory, Slot, Timeline};
+	use crate::frame::vulkan::{Device, Format, Handles, Image, Memory};
 	use std::os::unix::net::UnixStream;
 
 	fn device() -> Device {
@@ -2552,7 +2573,8 @@ mod external_tests {
 		};
 		let mut encoder = Encoder::new(&config).unwrap();
 		let (memory, timeline) = UnixStream::pair().unwrap();
-		let slot = Slot::new(
+		// No Vulkan import is attempted: the encoder rejects the device first.
+		let (image, _) = crate::frame::vulkan::mock_frame(
 			Handles {
 				memory: memory.into(),
 				timeline: timeline.into(),
@@ -2564,10 +2586,7 @@ mod external_tests {
 				allocation_size: 4096,
 				format: Format::Rgba8,
 			},
-			(),
-		)
-		.unwrap();
-		let (image, _) = slot.publish(Timeline::new(1, 2).unwrap()).unwrap();
+		);
 		let frame = Frame::new(
 			moq_net::Timestamp::from_micros(0).unwrap(),
 			crate::Surface::Vulkan(image),
