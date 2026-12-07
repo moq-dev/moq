@@ -610,7 +610,7 @@ impl poll::SendStream for SendStream {
 		}
 	}
 
-	/// What the link has yet to take, as [`Self::poll_acked`] counts it: a record assembled but
+	/// What the link has yet to take, as `poll_acked` counts it: a record assembled but
 	/// still buffered ahead of the link's flush is not on the wire, and `wire_tx` counts only
 	/// what flushed.
 	fn unsent(&self, offset: &send::Offset) -> u64 {
