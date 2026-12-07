@@ -734,10 +734,12 @@ impl Consumer {
 		// past the hop the stretch leaves alone, whichever way it is off.
 		let clocked = self.shared.clocked.load(Ordering::Acquire);
 		let joined = self.joined;
-		self.joined |= clocked && self.prime == 0;
 		let skipped = self.skip(joined);
 		let padded = self.pad(joined, &mut output[..whole]);
 		let read = padded + self.fill(&mut output[padded..whole]);
+		// Judged after the read: one that snaps through the prime plays received
+		// audio on the clock, so the next must not snap again over what it heard.
+		self.joined |= clocked && self.prime == 0;
 		if read < whole {
 			if self.declared() {
 				self.comfort.fill(&mut output[read..whole]);
@@ -1886,6 +1888,32 @@ mod tests {
 		assert!(matches!(read, Read::Trimmed { .. }), "{read:?}");
 		assert_eq!(cons.skips(), 1);
 		assert!(cons.lag(0).0 <= 0);
+	}
+
+	/// A join that snaps through the prime plays received audio in that same
+	/// read, so a lag the next read finds is the stretch's: snapping again would
+	/// jump over audio just heard, a click right after onset.
+	#[test]
+	fn a_join_snaps_once() {
+		let rate = 48_000;
+		let (mut prod, mut cons, pcm) = tone(rate, Duration::from_millis(10));
+		let base = prod.base;
+		let mut out = vec![0.0; 480 * 2];
+		for _ in 0..100 {
+			assert_eq!(prod.push(&pcm), Push::Ok);
+		}
+		let bound = Duration::from_millis(1970);
+		// Two seconds queued, the last due in one: a join a second behind.
+		prod.due(base + Duration::from_secs(1), bound);
+		let read = pull(&mut cons, &mut out, base);
+		assert!(matches!(read, Read::Trimmed { .. }), "{read:?}");
+		assert!(out.iter().any(|&sample| sample != 0.0), "the join played no audio");
+		// The writer's next anchor has the reader trailing by 16 ms, past a hop
+		// but well inside the bound.
+		prod.due(base + Duration::from_millis(984), bound);
+		assert!(cons.lag(480).0 > crate::stretch::hop(rate) as i64);
+		assert_eq!(pull(&mut cons, &mut out, base + Duration::from_millis(10)), Read::Ok);
+		assert_eq!(cons.skips(), 1, "snapped again over audio already heard");
 	}
 
 	/// Reads are placed where they sound, so the queue holds the target less
