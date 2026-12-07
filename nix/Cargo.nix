@@ -23138,7 +23138,10 @@ rec {
           {
             name = "uuid";
             packageId = "uuid";
-            features = [ "v4" ];
+            features = [
+              "v7"
+              "v4"
+            ];
           }
         ];
         devDependencies = [
