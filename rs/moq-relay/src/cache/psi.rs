@@ -41,7 +41,10 @@ impl Watch {
 	/// arms, and start watching them. `None` when neither arms: no PSI, or not permitted.
 	pub(super) fn start() -> io::Result<Option<Self>> {
 		let cgroup = own_cgroup().map(|cgroup| cgroup.join("memory.pressure"));
-		let candidates = cgroup.map(|path| (path, true)).into_iter().chain([(PathBuf::from(HOST), false)]);
+		let candidates = cgroup
+			.map(|path| (path, true))
+			.into_iter()
+			.chain([(PathBuf::from(HOST), false)]);
 
 		let mut paths = Vec::new();
 		let mut files = Vec::new();
