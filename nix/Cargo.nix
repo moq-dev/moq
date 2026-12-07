@@ -21735,7 +21735,10 @@ rec {
           }
         ];
         features = {
-          "async" = [ "kio/async" ];
+          "async" = [
+            "kio/async"
+            "moq-net/async"
+          ];
           "bench" = [ "moq-net/fuzz" ];
         };
         resolvedDefaultFeatures = [
