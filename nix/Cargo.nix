@@ -18395,19 +18395,12 @@ rec {
           {
             name = "windows";
             packageId = "windows";
-            optional = true;
             target = { target, features }: ("windows" == target."os" or null);
             features = [
               "Win32_Foundation"
-              "Win32_Media_Audio"
-              "Win32_Security"
-              "Win32_Storage_Packaging_Appx"
+              "Win32_Media_MediaFoundation"
               "Win32_System_Com"
-              "Win32_System_Com_StructuredStorage"
-              "Win32_System_Diagnostics_ToolHelp"
-              "Win32_System_Performance"
-              "Win32_System_Threading"
-              "Win32_System_Variant"
+              "Win32_System_LibraryLoader"
             ];
           }
           {
@@ -18475,7 +18468,15 @@ rec {
             "dep:objc2-core-media"
             "dep:objc2-foundation"
             "dep:objc2-screen-capture-kit"
-            "dep:windows"
+            "windows/Win32_Media_Audio"
+            "windows/Win32_Security"
+            "windows/Win32_Storage_Packaging_Appx"
+            "windows/Win32_System_Com"
+            "windows/Win32_System_Com_StructuredStorage"
+            "windows/Win32_System_Diagnostics_ToolHelp"
+            "windows/Win32_System_Performance"
+            "windows/Win32_System_Threading"
+            "windows/Win32_System_Variant"
             "dep:windows-core"
           ];
           "pipewire" = [ "cpal?/pipewire" ];
