@@ -6,7 +6,6 @@ import { Timestamp } from "../time.ts";
 import { Producer as Track } from "../track.ts";
 import { Decoder } from "./decoder.ts";
 import { Encoder } from "./encoder.ts";
-import { encodable } from "./group.ts";
 
 const payload = new TextEncoder().encode("one shared compression window ".repeat(100));
 
@@ -128,9 +127,7 @@ test("a shared plain read cannot change a later synchronous write's admission", 
 	const track = new Track("compressed", { compression: "deflate" });
 	const group = hooks.appendNext(track);
 	const reader = group.mirror();
-	// The largest local frame whose worst-case slice fits the frame cap.
-	let size = 32 * 1024 * 1024;
-	while (!encodable(size)) size--;
+	const size = 32 * 1024 * 1024;
 	group.writeFrame({ payload: new Uint8Array(size), timestamp: Timestamp.unscaled(group.start) });
 	expect((await reader.readFrame())?.payload.length).toBe(size);
 	// The plain-byte budget is full, but another empty frame still fits, regardless of readers.

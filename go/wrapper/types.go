@@ -181,7 +181,7 @@ const (
 	ProtocolKindUnsupported = ffi.MoqProtocolKindUnsupported
 	// ProtocolKindControlTimeout identifies a control request that took too long to answer (stream only).
 	ProtocolKindControlTimeout = ffi.MoqProtocolKindControlTimeout
-	// ProtocolKindGroupTooLarge identifies a group that could not make room for a write and was aborted.
+	// ProtocolKindGroupTooLarge identifies a group a peer aborted because it could not make room for it.
 	ProtocolKindGroupTooLarge = ffi.MoqProtocolKindGroupTooLarge
 	// ProtocolKindSkip identifies a publisher declaring that no group will ever exist at these starts.
 	ProtocolKindSkip = ffi.MoqProtocolKindSkip

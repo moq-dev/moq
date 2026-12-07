@@ -33,11 +33,12 @@ class SliceFrame implements Frame {
 const slices = new WeakMap<Frame, Stored>();
 
 /**
- * Whether a local plain payload of `size` bytes encodes to a slice a peer accepts, whatever it
- * holds: checked before encoding, since an encoded frame has already advanced the dictionary.
+ * Whether a received slice of `size` bytes may carry `inflated` plain bytes: a plain frame's cap
+ * holds for the inflated size, and the slice is no larger than DEFLATE ever makes it, so a slice
+ * is capped by the frame it carries rather than by a cap of its own.
  */
-export function encodable(size: number): boolean {
-	return Encoder.bound(size) <= MAX_FRAME_BYTES;
+export function acceptable(size: number, inflated: number): boolean {
+	return inflated <= MAX_FRAME_BYTES && size <= Encoder.bound(inflated);
 }
 
 /** Read a compressed frame's stored form without inflating it. */
@@ -111,6 +112,14 @@ export class Compression {
 		this.bytes += entry.plain.length;
 	}
 
+	/** Advance the dictionary past a frame no reader inflated, keeping none of its plain bytes. */
+	#skip(entry: Entry): void {
+		this.#decoder ??= new Decoder();
+		this.#decoder.skip(entry.slice.payload, entry.slice.inflated);
+		this.#pending.shift();
+		this.#decoded = entry.index + 1;
+	}
+
 	/** Advance the dictionary through a shed prefix, retaining neither its slices nor plain bytes. */
 	shed(base: number): void {
 		while (this.#frames.first && this.#frames.first.index < base) {
@@ -118,7 +127,7 @@ export class Compression {
 			// Later slices depend on this dictionary even if no plain reader took the prefix.
 			if (entry.index >= this.#decoded && !this.#failed) {
 				try {
-					this.#decode(entry);
+					this.#skip(entry);
 				} catch (error) {
 					this.abort(error instanceof Error ? error : new Error(String(error)));
 					break;
@@ -130,6 +139,7 @@ export class Compression {
 			entry.plain = undefined;
 		}
 		this.#base = base;
+		if (this.#finished && this.#decoded === this.#next) this.#decoder = undefined;
 	}
 
 	/** Release cached content on an abort, failing every mirror's late read. */

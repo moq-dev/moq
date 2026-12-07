@@ -440,8 +440,8 @@ impl<T: Serialize> Encoder<T> {
 		}
 
 		// A delta is only readable while the group still holds the snapshot it applies to.
-		// Admitting a patch that pushes the group past that budget would abort it
-		// (`GroupTooLarge`), leaving a late subscriber with no value. Roll a fresh snapshot
+		// Admitting a patch that pushes the group past that budget would shed the snapshot
+		// from its live tail, leaving a late subscriber with no value. Roll a fresh snapshot
 		// instead, which is cheap next to losing the value.
 		let payload = Bytes::from(patch);
 		let charge = payload.len() as u64;
