@@ -324,14 +324,15 @@ On non-continuous joins, consumers MUST decode from group start, MUST NOT presen
 ### Rendition withdrawal {#audio-withdrawal}
 
 A consumer drains queued audio after observing a media end or a clean track finish.
-Removing or disabling an unfinished rendition discards its queued audio immediately.
-This applies even when a consumer sees the withdrawn rendition replaced in one catalog update.
+A track that ends unfinished discards the audio it queued past its last media end, without ending playback of the broadcast.
+Removing a rendition from the catalog discards nothing by itself: the consumer reads its track until the track ends, even when the same update names a replacement.
+Disabling a rendition stops it immediately, discarding its queued audio past its last media end.
 Pointing an existing rendition at a different `track` is a switch, not a withdrawal: the old track's queued audio plays until the new track's first frame.
 A drained tail keeps playing while its successor starts, even when the successor has a different sample rate or channel count.
 A replacement joining an empty playout buffer starts at its own first frame's PTS.
 
 Publishers that generate audio ahead of real time can bound that lead against the media clock.
-After an interruption, withdraw the old unfinished rendition and start a new track at the current media time when audio is ready, as after an idle pause.
+After an interruption, end the old track unfinished, remove its rendition, and start a new track at the current media time when audio is ready, as after an idle pause.
 
 ### PCM {#audio-pcm}
 Hang defines codec `"pcm"` for uncompressed interleaved little-endian IEEE 754 `binary32` samples (ordered by sample frame, then ascending channel).
@@ -621,7 +622,7 @@ This document has no IANA actions.
 ## moq-hang-04
 {:numbered="false"}
 
-- Defined when withdrawing an audio rendition discards buffered samples, and when an end, a track remap, or a format change drains them.
+- Defined when an audio track ending unfinished or a disabled rendition discards buffered samples, and when an end, a track remap, or a format change drains them.
 - Added optional audio rendition `lang` and grouped MSF audio alternatives by language.
 - Added `transport.sentBytes` and `transport.uptime`.
 - `transport.rate` follows the direction of the reported media: a publisher's send estimate, a viewer's receive estimate.

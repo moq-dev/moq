@@ -612,6 +612,7 @@ export class AudioBuffer {
 	truncate(timestamp: number): void {
 		this.#backpressure.truncated(timestamp);
 		if (this.#tail !== undefined) this.#tail = Math.min(this.#tail, timestamp);
+		if (this.#written !== undefined) this.#written = Math.min(this.#written, timestamp);
 		const msg: Truncate = { type: "truncate", timestamp };
 		this.#worklet.port.postMessage(msg);
 		if (this.#declared) this.next();
@@ -637,6 +638,17 @@ export class AudioBuffer {
 	/** Whether an end was declared for the PCM still on this ring. */
 	get ending(): boolean {
 		return this.#declared;
+	}
+
+	/** Whether the playhead at `timestamp` reached the end declared for the PCM on this ring. */
+	played(timestamp: number): boolean {
+		if (!this.#declared || this.#tail === undefined) return false;
+		if (this.#written === undefined) return true;
+		// The playhead stops where the audio does, and frames are placed contiguously rather than at
+		// their stamps, so it can stop up to the ring's timestamp jitter, a millisecond and two
+		// samples, short of the stamped end.
+		const end = Math.min(this.#tail, this.#written);
+		return timestamp >= end - 1_000 - (2 * 1_000_000) / this.rate;
 	}
 
 	/** Flush buffered samples and re-stall, ready to anchor the next utterance (buffered mode). */

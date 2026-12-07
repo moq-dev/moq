@@ -184,7 +184,7 @@ An agent can send synthesized audio ahead of its presentation time. It bounds th
 
 On barge-in, the agent first drops the outgoing audio producer without a clean finish and publishes a catalog without that rendition. It publishes the successor `<name>-<n>` with a fresh track identity only when the next turn's first audio is ready. It anchors that audio to the media clock at publication time.
 Equivalently, for a write-ahead chunk with media PTS `p` mapped onto the publisher's pacing clock at `d`, the current media time is `p + (now - d)`. The publisher advances this mapping through any wait for the successor and does not carry the outgoing turn's future end forward.
-The agent leaves an interruptible utterance unfinished and sends no media end for it. The removal, discard, and re-anchoring behavior is the Hang audio rendition lifecycle ({{hang}}).
+The agent leaves an interruptible utterance unfinished and sends no media end for it, so ending its track unfinished is what discards the queued audio. The discard and re-anchoring behavior is the Hang audio rendition lifecycle ({{hang}}).
 
 # Broadcast Discovery
 

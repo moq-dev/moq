@@ -153,7 +153,8 @@ impl<O: Output> Media<O> {
 		let mut catalogs = catalog::Consumer::<()>::new(&broadcast, self.args.catalog_format(&self.broadcast))
 			.await
 			.context("failed to subscribe to the catalog")?;
-		// Inspect disabled entries before filtering the catalog for new selections.
+		// Applied by hand rather than with `select`, which drops disabled renditions: a disabled
+		// rendition stops now, while one that leaves the catalog plays on until its track ends.
 		let selection = self.args.select.selection(None);
 		let mut tasks = tokio::task::JoinSet::new();
 		let mut playback = Playback::default();
@@ -506,6 +507,9 @@ impl<O: Output> Media<O> {
 								}) {
 									playback.stop(&mut video);
 								}
+								let disabled = audio.running().is_some_and(|running| {
+									snapshot.audio.renditions.get(&running.data.demand.name).is_some_and(|config| !config.enabled)
+								});
 								// An opening that would try a disabled rendition is picked again, even
 								// while the half waits for a stopped rendition to end.
 								if video.opening().is_some_and(|opening| {
@@ -559,19 +563,24 @@ impl<O: Output> Media<O> {
 										_ => {}
 									}
 								}
-								let retirement = audio.running().and_then(|running| {
+								// Audio plays out the tail of the track it left, then picks again. A
+								// removed rendition plays on until its track's own end decides between
+								// draining and cutting what it queued.
+								let moved = audio.running().is_some_and(|running| {
 									let name = &running.data.demand.name;
-									match snapshot.audio.renditions.get(name) {
-										None => Some(Retirement::Withdraw),
-										Some(config) if Track::of(&source, config, name) != running.track => Some(Retirement::Drain),
-										_ => None,
-									}
+									snapshot
+										.audio
+										.renditions
+										.get(name)
+										.is_some_and(|config| Track::of(&source, config, name) != running.track)
 								});
-								if let Some(retirement) = retirement
-									&& (retirement == Retirement::Withdraw || audio.retire())
+								if disabled && let Some(running) = audio.running() {
+									running.data.retire(Retirement::Disable);
+								} else if moved
+									&& audio.retire()
 									&& let Some(running) = audio.running()
 								{
-									running.data.retire(retirement);
+									running.data.retire(Retirement::Drain);
 								}
 								if let Some(running) = video.running() {
 									let demand = &running.data.demand;
@@ -1088,8 +1097,8 @@ impl Demand {
 enum Retirement {
 	/// A selection change lets already queued audio play through.
 	Drain,
-	/// A catalog withdrawal cuts audio unless the publisher committed an end.
-	Withdraw,
+	/// A disabled rendition stops now, cutting its audio unless the publisher declared its end.
+	Disable,
 }
 
 /// The audio rendition a half is playing, including how a catalog update can retire it.
@@ -1101,9 +1110,10 @@ struct Listening {
 }
 
 impl Listening {
+	/// Retire the rendition, a disable overriding a pending drain.
 	fn retire(&self, reason: Retirement) {
 		self.retire.send_if_modified(|pending| {
-			if pending.is_some_and(|current| current == reason || current == Retirement::Withdraw) {
+			if pending.is_some_and(|current| current == reason || current == Retirement::Disable) {
 				return false;
 			}
 			*pending = Some(reason);
@@ -1473,10 +1483,6 @@ async fn play_audio<O: Output>(
 		}
 	};
 
-	// Tracks whether the last read failed, so a stream the decoder can't read at
-	// all logs once rather than once per packet.
-	let mut dropping = false;
-
 	// The jitter target the last write held, so a rise in the stated delay applies
 	// at once rather than waiting on the next write.
 	let jitter = Mutex::new(None);
@@ -1495,7 +1501,9 @@ async fn play_audio<O: Output>(
 	let receive = async {
 		let mut stated = stated.clone();
 		let mut retired = std::pin::pin!(retired);
-		let mut withdrawing_finished = false;
+		// Packets the decoder refused so far, and whether the latest read followed a refusal.
+		let mut refused = consumer.stats().errors;
+		let mut refusing = false;
 		// Media went missing since the last frame, so the next one does not continue it.
 		let mut lost = false;
 		// Declared ends no frame has crossed yet. A short utterance can declare its
@@ -1528,14 +1536,10 @@ async fn play_audio<O: Output>(
 				.is_some_and(|(.., queued): &(_, _, _, Instant)| queued.elapsed() > max_delay + schedule.delay());
 			let (event, finished) = tokio::select! {
 				biased;
-				reason = &mut retired, if !withdrawing_finished => match reason {
+				reason = &mut retired => match reason {
 					Retirement::Drain => (Ok(None), false),
-					Retirement::Withdraw if consumer.track_finishing() => {
-						withdrawing_finished = true;
-						continue;
-					}
-					Retirement::Withdraw if !ends.is_empty() => (Ok(None), false),
-					Retirement::Withdraw => return Ok(InputEnd::Cut),
+					Retirement::Disable if !ends.is_empty() => (Ok(None), false),
+					Retirement::Disable => return Ok(InputEnd::Cut),
 				},
 				event = consumer.read(), if !held => {
 					let finished = matches!(event, Ok(None));
@@ -1553,20 +1557,33 @@ async fn play_audio<O: Output>(
 				}
 			};
 			consumer.fold();
+			// A stream the decoder can't read at all warns once rather than once per packet.
+			let errors = consumer.stats().errors;
+			if errors > refused {
+				refused = errors;
+				match std::mem::replace(&mut refusing, true) {
+					true => tracing::debug!(refused, "dropped an audio packet the decoder refused"),
+					false => tracing::warn!(refused, "dropped an audio packet the decoder refused"),
+				}
+			} else if matches!(event, Ok(Some(moq_audio::decode::Read::Frame(_)))) {
+				refusing = false;
+			}
+			// The decoder reports a refused packet as a gap, so an error is the track ending
+			// unfinished, which cuts what it queued unless that already declared its end.
 			let event = match event {
-				Err(err) if consumer.track_lost() => {
-					tracing::debug!(%err, "audio rendition stopped");
+				Err(err) => {
+					tracing::debug!(%err, "audio rendition ended unfinished");
 					if ends.is_empty() {
 						return Ok(InputEnd::Cut);
 					}
-					Ok(None)
+					None
 				}
-				event => event,
+				Ok(event) => event,
 			};
 			// The reach-back's ends and losses before the switch belong to media the retired
 			// rendition already played, so they go with its frames.
 			let event = match (event, resume) {
-				(Ok(Some(moq_audio::decode::Read::Frame(frame))), Some(at)) => {
+				(Some(moq_audio::decode::Read::Frame(frame)), Some(at)) => {
 					let start = Duration::try_from(frame.timestamp)?;
 					match resumed(frame, at, join_reach, sample_rate, stride)? {
 						Some(frame) => {
@@ -1574,7 +1591,7 @@ async fn play_audio<O: Output>(
 							// A declared silence no trimmed frame closed spans the switch, so the
 							// first frame after it still starts an utterance.
 							ends.extend(paused.take());
-							Ok(Some(moq_audio::decode::Read::Frame(frame)))
+							Some(moq_audio::decode::Read::Frame(frame))
 						}
 						None => {
 							paused = paused.filter(|end| start < *end);
@@ -1582,8 +1599,8 @@ async fn play_audio<O: Output>(
 						}
 					}
 				}
-				(Ok(Some(moq_audio::decode::Read::Gap { .. })), Some(_)) => continue,
-				(Ok(Some(moq_audio::decode::Read::End { end, .. })), Some(at))
+				(Some(moq_audio::decode::Read::Gap { .. }), Some(_)) => continue,
+				(Some(moq_audio::decode::Read::End { end, .. }), Some(at))
 					if (at.saturating_sub(join_reach)..=at).contains(&Duration::try_from(end)?) =>
 				{
 					paused = Some(Duration::try_from(end)?);
@@ -1591,19 +1608,19 @@ async fn play_audio<O: Output>(
 				}
 				(event, _) => event,
 			};
-			let ended = matches!(event, Ok(None));
+			let ended = event.is_none();
 			let delay = consumer.delay();
 			let crossing = match &event {
-				Ok(Some(moq_audio::decode::Read::End { end, .. })) => {
+				Some(moq_audio::decode::Read::End { end, .. }) => {
 					ends.push_back(Duration::try_from(*end)?);
 					None
 				}
 				// Playback restarts at the frame after it, so that is what carries it.
-				Ok(Some(moq_audio::decode::Read::Gap { .. })) => {
+				Some(moq_audio::decode::Read::Gap { .. }) => {
 					lost = true;
 					continue;
 				}
-				Ok(Some(moq_audio::decode::Read::Frame(frame))) => {
+				Some(moq_audio::decode::Read::Frame(frame)) => {
 					let lost = std::mem::take(&mut lost);
 					// A frame at or past an end comes from the encoder that replaced it; one
 					// before it is the stopped encoder's drain. Ends it crosses together
@@ -1702,7 +1719,7 @@ async fn play_audio<O: Output>(
 			// old floor and a target update after its initial silence was fixed.
 			input.latency = lead(delay);
 			let frame = match event {
-				Ok(Some(moq_audio::decode::Read::Frame(frame))) => {
+				Some(moq_audio::decode::Read::Frame(frame)) => {
 					match crossing {
 						Some(Crossing::Loss) => {
 							// What follows a declared silence starts the next utterance however many
@@ -1729,7 +1746,7 @@ async fn play_audio<O: Output>(
 				}
 				// An end read while already silent belongs to an utterance still to start,
 				// which its first frame's crossing carries.
-				Ok(Some(moq_audio::decode::Read::End { .. })) => {
+				Some(moq_audio::decode::Read::End { .. }) => {
 					// The stopped encoder's final frames may follow, and play before the silence.
 					if !silent {
 						sink.silence();
@@ -1738,25 +1755,11 @@ async fn play_audio<O: Output>(
 					continue;
 				}
 				// Never queued: receive folds it into the next frame's crossing.
-				Ok(Some(moq_audio::decode::Read::Gap { .. })) => continue,
+				Some(moq_audio::decode::Read::Gap { .. }) => continue,
 				// A read this player predates has nothing to play.
-				Ok(Some(_)) => continue,
-				Ok(None) => break,
-				// One bad packet is that packet's problem: the decoder stays usable, so
-				// skip it rather than ending playback and taking the video window down
-				// with it.
-				Err(err @ moq_audio::Error::Decode(_)) => {
-					if dropping {
-						tracing::debug!(%err, "dropping an audio frame");
-					} else {
-						tracing::warn!(%err, "dropping an audio frame");
-						dropping = true;
-					}
-					continue;
-				}
-				Err(err) => return Err(err.into()),
+				Some(_) => continue,
+				None => break,
 			};
-			dropping = false;
 
 			let length = frame.data.len() / stride;
 			let start = Duration::try_from(frame.timestamp)?;
@@ -3723,9 +3726,40 @@ mod tests {
 		assert_eq!(played(&recorder, NEW).0, 30 * PACKET_DURATION);
 	}
 
-	/// Catalog withdrawal reaches the speaker even when the old track's close has not arrived yet.
+	/// Removing a rendition cuts nothing by itself: a track that finished cleanly plays out
+	/// everything it queued, even when the removal reaches the player before the finish.
 	#[tokio::test(start_paused = true)]
-	async fn catalog_withdrawal_cuts_queued_audio_before_the_track_closes() {
+	async fn a_removed_rendition_drains_when_its_track_finishes() {
+		const OLD: f32 = 0.25;
+		let delay = Duration::from_millis(200);
+		let origin = moq_tokio::origin::spawn();
+		let (_route, mut catalog, mut old) = publish(&origin);
+		let recorder = Recorder::default();
+		let player = tokio::spawn(media(&origin, delay, recorder.clone()).run());
+
+		write(&mut old, 30, OLD).await;
+		for index in 30..60 {
+			old.write(packet(index, OLD)).unwrap();
+		}
+		kio::clock::sleep(PACKET_DURATION).await;
+		// The publisher's catalog update follows the finish before the player reads that far.
+		drop(old.finish().unwrap());
+		catalog
+			.mutate(
+				|catalog| {
+					catalog.audio.renditions.remove("audio");
+				},
+				None,
+			)
+			.unwrap();
+		settle(player, &recorder).await;
+
+		assert_eq!(played(&recorder, OLD).0, 60 * PACKET_DURATION);
+	}
+
+	/// Disabling a rendition stops it now, cutting the audio it queued with no declared end.
+	#[tokio::test(start_paused = true)]
+	async fn disabling_audio_cuts_queued_audio() {
 		const OLD: f32 = 0.25;
 		let delay = Duration::from_millis(200);
 		let origin = moq_tokio::origin::spawn();
@@ -3741,9 +3775,7 @@ mod tests {
 		let cut = Instant::now();
 		catalog
 			.mutate(
-				|catalog| {
-					catalog.audio.renditions.remove("audio");
-				},
+				|catalog| catalog.audio.renditions.get_mut("audio").unwrap().enabled = false,
 				None,
 			)
 			.unwrap();
