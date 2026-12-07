@@ -607,6 +607,36 @@ fn bounded_pools_sample_recency_without_expiration() {
 	);
 }
 
+/// A charge waiter wakes once the pool's gross charges reach its mark, and a waiter on a
+/// dropped pool hears it is gone.
+#[test]
+fn charged_wakes_at_the_mark_and_on_drop() {
+	let pool = Pool::unbounded();
+	let weak = pool.downgrade();
+	let (flag, waiter) = flag();
+
+	let mut charge = charge(&pool);
+	let start = pool.charged();
+	assert!(weak.poll_charged(&waiter, start + 1000).is_pending());
+	charge.add(500);
+	charge.sub(500);
+	assert!(!flag.0.load(Ordering::SeqCst), "half the step wakes nothing");
+	assert!(weak.poll_charged(&waiter, start + 1000).is_pending());
+	charge.add(500);
+	assert!(flag.0.load(Ordering::SeqCst), "the mark wakes the waiter");
+	assert_eq!(
+		weak.poll_charged(&waiter, start + 1000),
+		Poll::Ready(Some(start + 1000))
+	);
+
+	let (flag, waiter) = self::flag();
+	assert!(weak.poll_charged(&waiter, u64::MAX).is_pending());
+	drop(charge);
+	drop(pool);
+	assert!(flag.0.load(Ordering::SeqCst), "the drop wakes the waiter");
+	assert_eq!(weak.poll_charged(&waiter, u64::MAX), Poll::Ready(None));
+}
+
 #[test]
 fn resize() {
 	let pool = Pool::unbounded();
@@ -615,7 +645,7 @@ fn resize() {
 	let mut charge = charge(&pool);
 	charge.add(1000);
 
-	// Shrinking doesn't reclaim anything synchronously; writers accrue debt instead.
+	// A bare charge has no track for a shrink to reach; writers accrue debt instead.
 	pool.resize(100);
 	assert_eq!(pool.capacity(), Some(100));
 	assert!(pool.used() > 100);

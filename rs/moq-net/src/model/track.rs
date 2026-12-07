@@ -86,6 +86,17 @@ const EVICT_SLACK: usize = 64;
 /// groups, small enough that a write never scans a long queue.
 const EVICT_SCAN: usize = 4;
 
+/// What a debt payment may shed once no stale whole group is left to evict.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Payment {
+	/// A write's: the fronts of groups being read, the live edge, flights, then readers'
+	/// records, so a writing track never grows without bound.
+	Write,
+	/// A pool shrink's: nothing past whole groups. Records cost a reader a wait, a fill, or
+	/// a judgment, which only a write's growth justifies.
+	Shrink,
+}
+
 /// One pass over the eviction order at a fixed cache time.
 #[derive(Clone, Copy)]
 pub(super) struct ExpiryScan {
@@ -4576,12 +4587,26 @@ impl TrackState {
 				// Cap each payment at twice what was written so one write never dumps
 				// a deep backlog at once; the remainder carries to the next write.
 				let cap = written.saturating_mul(2);
-				self.pay_debt(pool, cap);
+				self.pay_debt(pool, cap, Payment::Write);
 			}
 			// Within its target there is nothing to work off, and stale debt would
 			// cause a spurious eviction burst at the next pressure spike.
 			None => self.debt = 0,
 		}
+	}
+
+	/// Pay up to `share` bytes of the pool's excess now, as [`cache::Pool::resize`] asks of
+	/// every track when it shrinks: stalest whole groups past the pool's mean access time,
+	/// never records, frames being read, or the live edge. Returns what it freed.
+	pub(super) fn reclaim(&mut self, share: u64) -> u64 {
+		let pool = self.cache.pool().clone();
+		// Paid from a budget of its own, so what the shrink leaves unpaid never becomes debt a
+		// later write pays by shedding what a shrink spares.
+		let owed = std::mem::replace(&mut self.debt, share.min(pool.reclaimable()));
+		let budget = self.debt;
+		let paid = self.pay_debt(&pool, share, Payment::Shrink);
+		self.debt = owed.saturating_sub(budget - self.debt);
+		paid
 	}
 
 	/// Whether this track's oldest evictable group was accessed at or before the
@@ -4612,8 +4637,18 @@ impl TrackState {
 	/// is larger than the remaining debt it is left in place and the debt carries
 	/// over, so a small write never evicts a huge group (once the debt does cover
 	/// it, that one victim may overshoot `cap`). Returns the bytes it freed.
-	fn pay_debt(&mut self, pool: &cache::Pool, cap: u64) -> u64 {
+	///
+	/// A [`Payment::Shrink`] offers every candidate rather than a handful, since no later
+	/// write retries it, and stops after the whole groups: with no write to pay for, nothing
+	/// justifies costing a reader its records or the frames it is reading.
+	fn pay_debt(&mut self, pool: &cache::Pool, cap: u64, payment: Payment) -> u64 {
 		let average = pool.average().unwrap_or(0);
+		// A write samples a handful of candidates; a shrink, which nothing retries, offers
+		// every one.
+		let scan = match payment {
+			Payment::Write => EVICT_SCAN,
+			Payment::Shrink => self.evict.len(),
+		};
 		let mut paid = 0u64;
 		let mut scanned = 0usize;
 		let mut fresh = Vec::new();
@@ -4621,7 +4656,7 @@ impl TrackState {
 		// itself cannot pay.
 		let mut swept = true;
 		for _ in 0..self.evict.len() {
-			if self.debt == 0 || paid >= cap || scanned >= EVICT_SCAN {
+			if self.debt == 0 || paid >= cap || scanned >= scan {
 				swept = self.debt == 0 || paid >= cap;
 				break;
 			}
@@ -4663,7 +4698,8 @@ impl TrackState {
 			// The full footprint including overhead, so even empty groups repay
 			// their share of the budget when evicted.
 			let size = slot.cache_size();
-			if size > self.debt {
+			// A shrink has no later write to carry the rest to, so its last victim may overshoot.
+			if size > self.debt && payment == Payment::Write {
 				self.evict.push_front((key, stamp));
 				return paid;
 			}
@@ -4676,6 +4712,9 @@ impl TrackState {
 			let freed = size.saturating_sub(self.lost_bill.size().saturating_sub(billed));
 			self.debt -= freed.min(self.debt);
 			paid = paid.saturating_add(size);
+		}
+		if payment == Payment::Shrink {
+			return paid;
 		}
 		// Then the arrivals' oldest gaps, which costs a reader only the wait for a late group, as
 		// the grace passing would.

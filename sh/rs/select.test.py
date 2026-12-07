@@ -189,6 +189,19 @@ class SelectTest(unittest.TestCase):
         # moq-tokio spawns the driver, so its own changes are proved too.
         self.assertIn("rs send-depth", self.selected("rs/moq-tokio/src/client.rs"))
 
+    def test_gate_proves_kuic_frame_drop(self):
+        # kuic and its dependencies can make its receive loop drop a decoded frame whole.
+        for path in ("rs/kuic/src/frame.rs", "rs/kio/src/lib.rs", "Cargo.lock"):
+            with self.subTest(path=path):
+                self.assertEqual(self.selected(path).count("rs frame-drop"), 1)
+        # The script that runs the proof selects kuic, so an edit to it is proved too.
+        self.assertIn("rs frame-drop", self.selected("sh/rs/frame-drop.sh"))
+        # Only the lint phase runs it, and only with kuic selected.
+        self.assertNotIn("rs frame-drop", self.selected("rs/kuic/src/frame.rs", action="test"))
+        self.assertNotIn("rs frame-drop", self.selected("rs/moq-auth/src/lib.rs"))
+        # kuic-sock's name contains kuic's, but kuic does not depend on it.
+        self.assertNotIn("rs frame-drop", self.selected("rs/kuic-sock/src/lib.rs"))
+
     def test_gate_compiles_c_callers_against_libmoq(self):
         # libmoq, the C callers' own inputs, and workspace-wide changes.
         for path in (

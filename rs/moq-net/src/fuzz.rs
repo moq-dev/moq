@@ -2501,5 +2501,20 @@ impl RequestValidity {
 	}
 }
 
+/// Kani proofs of the fuzz bodies over every input up to a bound (`just rs kani`): what
+/// the fuzzer samples, proved for every input. Each harness states its unwind bound.
+#[cfg(kani)]
+mod proofs {
+	/// The `varint` target, for every selector and every byte string up to the longest
+	/// encoding: it never panics, and its round-trip assertions hold.
+	#[kani::proof]
+	#[kani::unwind(11)]
+	fn varint_target() {
+		let bytes: [u8; 1 + crate::coding::varint::MAX_LEN] = kani::any();
+		let len: usize = kani::any_where(|&len| len <= bytes.len());
+		super::varint(&bytes[..len]);
+	}
+}
+
 #[cfg(test)]
 mod tests;
