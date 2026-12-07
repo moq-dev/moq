@@ -216,20 +216,6 @@ pub(crate) struct Legacy {
 		name = "client-version",
 		long = "client-version",
 		env = "MOQ_CLIENT_VERSION",
-		choices(
-			"moq-lite-01",
-			"moq-lite-02",
-			"moq-lite-03",
-			"moq-lite-04",
-			"moq-lite-05",
-			"moq-lite-06",
-			"moq-lite-07",
-			"moq-lite-08-wip",
-			"moq-transport-18",
-			"moq-transport-20",
-			"moq-transport-22",
-			"moq-transport-23"
-		),
 		hide = true
 	)]
 	version: Vec<moq_net::Version>,

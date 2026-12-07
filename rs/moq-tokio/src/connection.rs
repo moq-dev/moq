@@ -235,13 +235,6 @@ impl Backoff {
 		if self.resolve().healthy.is_zero() {
 			return Err(Error::BackoffHealthy);
 		}
-		// TODO(next release): delete, with `cli::bound::warn_zero`.
-		let zero: Vec<_> = [("max", self.max), ("timeout", self.timeout)]
-			.into_iter()
-			.filter(|(_, set)| set.and_then(Into::into).is_some_and(|set: Duration| set.is_zero()))
-			.map(|(name, _)| format!("connect.backoff.{name}"))
-			.collect();
-		crate::cli::bound::warn_zero(&zero);
 		Ok(())
 	}
 
@@ -1113,8 +1106,8 @@ impl std::future::IntoFuture for Connecting {
 /// last one drops.
 struct Task {
 	handle: Detached,
-	/// A graceful close retains the loop's resources while its sessions drain.
-	running: std::sync::Weak<Running>,
+	/// The loop's resources, which a graceful close retains while its sessions drain.
+	running: std::sync::Weak<Shared>,
 	closed: CloseGuard,
 	/// How many [`Hold`]s keep a drained session open while it is idle.
 	holds: kio::Producer<usize>,
@@ -1155,11 +1148,6 @@ impl Drop for Hold {
 	}
 }
 
-/// Resources owned by the loop, retained by a graceful close until its sessions drain.
-struct Running {
-	shared: Shared,
-}
-
 /// Serializes [`Connection::abort`] and [`Connection::close`] against the loop publishing a fresh session.
 ///
 /// Aborting the task doesn't interrupt it before its next yield, so a redial
@@ -1182,18 +1170,18 @@ impl Connection {
 	fn new(mut client: Client, addrs: Addrs) -> Self {
 		let producer = kio::Producer::<State>::default();
 		let state = producer.consume();
-		let fixed = match &client.credentials {
-			crate::client::Credentials::Tokens(tokens) => tokens.clone(),
+		let (fixed, dials) = match &client.credentials {
+			crate::client::Credentials::Tokens(tokens) => (tokens.clone(), None),
 			crate::client::Credentials::Setup(token) => {
 				client.moq = client.moq.clone().with_token(token.clone());
-				Vec::new()
+				(Vec::new(), None)
 			}
-			crate::client::Credentials::Dials(_) => Vec::new(),
+			crate::client::Credentials::Dials(dials) => (Vec::new(), Some(dials.clone())),
 		};
 		let tokens = moq_net::auth::Tokens::new(fixed);
 		let auth = tokens.handle();
 		// Built before the task, so dials it takes close with it even if the task never runs.
-		let policy = Self::policy(&client, &addrs, &tokens);
+		let policy = Self::policy(&client, &addrs, &tokens, dials);
 
 		// The loop feeds these across every reconnect, so a consumer's handle survives session churn
 		// (unlike a session's own bandwidth consumer, which dies with the session).
@@ -1223,10 +1211,10 @@ impl Connection {
 			auth: auth.clone(),
 		};
 
-		let running = std::sync::Arc::new(Running { shared });
+		let running = std::sync::Arc::new(shared);
 		let task_running = std::sync::Arc::downgrade(&running);
 		let task = Detached::spawn(async move {
-			let shared = &running.shared;
+			let shared = &*running;
 			let reconnect = !client.policy.once;
 			// Isolated inside `shared`, so a panic still records a terminal error
 			// instead of closing the channels as if the caller had stopped it.
@@ -1298,20 +1286,16 @@ impl Connection {
 	/// [`Client::close`], which closes the transport without waiting. Returns `Ok`
 	/// when nothing was live, and a session's error if it did not drain.
 	pub async fn close(self) -> crate::Result<()> {
-		// Abort stops redials, but the sessions still need their token grants until
-		// the drain completes. Dropping this owner also ends auth if close is cancelled.
-		let running = self.task.running.upgrade();
-		let (session, predecessor) = self.stop();
-		let session = async move {
-			match session {
-				Some(session) => session.close().await,
-				None => Ok(()),
-			}
-		};
-		let (session, predecessor) =
-			crate::runtime::scope(async { tokio::join!(session, close_predecessor(predecessor)) }).await;
-		drop(running);
-		Ok(session.and(predecessor)?)
+		self.end(|session, predecessor| {
+			let session = async move {
+				match session {
+					Some(session) => session.close().await,
+					None => Ok(()),
+				}
+			};
+			(session, predecessor)
+		})
+		.await
 	}
 
 	/// Keep a [`drain`](Self::drain) from closing the session for carrying nothing
@@ -1343,39 +1327,60 @@ impl Connection {
 	/// code, the close's result when the session went idle first, and
 	/// [`moq_net::SessionError::GoawayTimeout`] when `timeout` closed the session.
 	pub async fn drain(self, timeout: Duration) -> crate::Result<()> {
-		let running = self.task.running.upgrade();
 		let deadline = kio::clock::now().saturating_add(timeout);
 		let holds = self.task.holds.consume();
-		let (session, predecessor) = self.stop();
-		// A predecessor that still serves, its replacement not yet connected, drains as the
-		// live session rather than closing on its handover deadline. A distinct one closes
-		// by its handover deadline, but no later than this drain's.
-		let predecessor = predecessor
-			.filter(|(predecessor, _)| session.as_ref() != Some(predecessor))
-			.map(|(predecessor, handover)| (predecessor, handover.min(deadline)));
-		let session = async move {
-			let Some(session) = session else {
-				return Ok(());
+		self.end(|session, predecessor| {
+			// A predecessor that still serves, its replacement not yet connected, drains as the
+			// live session rather than closing on its handover deadline. A distinct one closes
+			// by its handover deadline, but no later than this drain's.
+			let predecessor = predecessor
+				.filter(|(predecessor, _)| session.as_ref() != Some(predecessor))
+				.map(|(predecessor, handover)| (predecessor, handover.min(deadline)));
+			let session = async move {
+				let Some(session) = session else {
+					return Ok(());
+				};
+				// A client never names a redirect, and the loop that could send another is
+				// stopped, so neither error is reachable; the deadline closes it regardless.
+				if let Err(err) = session.goaway(moq_net::goaway::Goaway::new().with_timeout(Some(timeout))) {
+					tracing::warn!(%err, "failed to drain session");
+				}
+				tokio::select! {
+					biased;
+					_ = session.closed() => Ok(()),
+					() = kio::clock::sleep_until(deadline) => {
+						session.abort(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout));
+						session.closed().await;
+						Err(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout))
+					}
+					() = kio::wait(|waiter| poll_released(&holds, waiter, |waiter| session.poll_idle(waiter))) => {
+						tracing::debug!("drained session carries nothing; closing");
+						close_by(session, deadline).await
+					}
+				}
 			};
-			// A client never names a redirect, and the loop that could send another is
-			// stopped, so neither error is reachable; the deadline closes it regardless.
-			if let Err(err) = session.goaway(moq_net::goaway::Goaway::new().with_timeout(Some(timeout))) {
-				tracing::warn!(%err, "failed to drain session");
-			}
-			tokio::select! {
-				biased;
-				_ = session.closed() => Ok(()),
-				() = kio::clock::sleep_until(deadline) => {
-					session.abort(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout));
-					session.closed().await;
-					Err(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout))
-				}
-				() = kio::wait(|waiter| poll_released(&holds, waiter, |waiter| session.poll_idle(waiter))) => {
-					tracing::debug!("drained session carries nothing; closing");
-					close_by(session, deadline).await
-				}
-			}
-		};
+			(session, predecessor)
+		})
+		.await
+	}
+
+	/// [`stop`](Self::stop) the loop, then run `end`'s close of the live session beside the
+	/// predecessor it returns, closed by its deadline. Tokens stay presented until both finish.
+	async fn end<F>(
+		self,
+		end: impl FnOnce(
+			Option<moq_net::Session>,
+			Option<(moq_net::Session, kio::clock::Instant)>,
+		) -> (F, Option<(moq_net::Session, kio::clock::Instant)>),
+	) -> crate::Result<()>
+	where
+		F: Future<Output = Result<(), moq_net::Error>>,
+	{
+		// Abort stops redials, but the sessions still need their token grants until
+		// the drain completes. Dropping this owner also ends auth if the close is cancelled.
+		let running = self.task.running.upgrade();
+		let (session, predecessor) = self.stop();
+		let (session, predecessor) = end(session, predecessor);
 		let (session, predecessor) =
 			crate::runtime::scope(async { tokio::join!(session, close_predecessor(predecessor)) }).await;
 		drop(running);
@@ -1413,13 +1418,14 @@ impl Connection {
 		client: &Client,
 		addrs: &Addrs,
 		tokens: &moq_net::auth::Tokens,
+		dials: Option<Dials>,
 	) -> crate::Result<moq_net::Reconnect<crate::connect::Addr, Error>> {
 		let policy = moq_net::Reconnect::new(client.policy, addrs.as_slice().to_vec(), kio::clock::now())
 			.map_err(|_| Error::BackoffHealthy)?
 			.with_tokens(tokens.clone());
-		Ok(match &client.credentials {
-			crate::client::Credentials::Dials(dials) => policy.with_dials(dials.clone()),
-			_ => policy,
+		Ok(match dials {
+			Some(dials) => policy.with_dials(dials),
+			None => policy,
 		})
 	}
 
@@ -1847,12 +1853,6 @@ fn poll_forward(bw: &mut Option<BandwidthConsumer>, out: &BandwidthProducer, wai
 	}
 }
 
-/// The terminal error read from a closed channel's final state.
-///
-/// No recorded error means the loop was stopped locally rather than giving up, so
-/// this reports [`Error::Stopped`]: [`Connection::closed`] treats that as the `Ok`
-/// it is, and a watcher that only has an error to go on can still tell it apart
-/// from a connection that failed.
 /// What [`Connecting::poll_established`] reports for a stopped loop: whether any session was.
 fn stopped(state: &State) -> crate::Result<()> {
 	match state.connects {
@@ -1861,6 +1861,12 @@ fn stopped(state: &State) -> crate::Result<()> {
 	}
 }
 
+/// The terminal error read from a closed channel's final state.
+///
+/// No recorded error means the loop was stopped locally rather than giving up, so
+/// this reports [`Error::Stopped`]: [`Connection::closed`] treats that as the `Ok`
+/// it is, and a watcher that only has an error to go on can still tell it apart
+/// from a connection that failed.
 fn terminal(state: &State) -> Error {
 	match &state.lifecycle {
 		Lifecycle::Closed(Some(err)) => err.clone(),
