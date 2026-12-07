@@ -63,7 +63,7 @@ and it answers sooner.
 
 The transcript rendition is an ordinary catalog text rendition, listed
 beside any captions the source already carries
-([caption import](/quest/m3/transcribe/caption-import.md)). It takes
+([caption import](/rs/moq-mux/src/container/captions.rs)). It takes
 `role: "caption"` and is labeled as generated, so a player's menu tells it
 apart from imported captions in the same language.
 
